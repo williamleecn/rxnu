@@ -1,0 +1,152 @@
+#!/usr/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${ROOT_DIR}"
+
+if [ -d "/tmp/cargo/bin" ]; then
+    export RUSTUP_HOME="/tmp/rustup"
+    export CARGO_HOME="/tmp/cargo"
+    export PATH="/tmp/cargo/bin:${PATH}"
+fi
+
+mkdir -p "${ROOT_DIR}/target" "${ROOT_DIR}/target/m15_macho"
+DISK_IMG="${ROOT_DIR}/target/apfs_sata_m15.img"
+USR_DISK_IMG="${ROOT_DIR}/target/userland_sata_m15.img"
+NVME_DISK_IMG="${ROOT_DIR}/target/nvme_apfs_m15.img"
+
+echo "=== [1/6] Running Host Unit Tests Across All 12 Testable Crates (Stage M15 v2.1.0) ==="
+RXNU_WRITE_M7_DISK="${DISK_IMG}" RXNU_WRITE_M12_NVME_DISK="${NVME_DISK_IMG}" cargo test \
+    -p rxnu-boot-proto \
+    -p rxnu-boot-oc-shim \
+    -p rxnu-hal \
+    -p rxnu-osserialize \
+    -p rxnu-mach \
+    -p rio-kit \
+    -p rxnu-mig-iokit \
+    -p rxnu-rkext-loader \
+    -p rxnu-storage \
+    -p rxnu-apfs \
+    -p rxnu-net \
+    -p rxnu-bsd
+
+echo "=== [2/6] Building Pure-Rust Darwin Userland v2.1.0 (libSystem.B.dylib + uname + rxsh + net_hid_diag + rxsshd) ==="
+cargo build --release -p elf2macho
+ELF2MACHO="${ROOT_DIR}/target/release/elf2macho"
+
+(
+    cd "${ROOT_DIR}/userspace"
+    RUSTFLAGS="-C relocation-model=pic" cargo build --release -p libsystem-darwin --target x86_64-unknown-none
+    ld.lld -m elf_x86_64 -static --gc-sections --no-rosegment \
+        -T dylib.ld \
+        -u _exit -u _fork -u _write -u _read -u _open -u _close -u _dup2 \
+        -u _fcntl -u _poll -u _mkdir -u _unlink -u _rename -u _chdir -u _getcwd \
+        -u _stat64 -u _fstat64 -u _getdirentries64 \
+        -u _execve -u _mmap -u _munmap -u _mprotect -u _ftruncate -u _pread -u _pwrite -u _nanosleep -u _gettimeofday \
+        -u _getpid -u _pipe2 -u _sysctl -u _posix_spawn_stdout -u _wait4 -u _puts \
+        -u _socket -u _bind -u _listen -u _connect -u _accept -u _sendto -u _recvfrom \
+        -u _shutdown -u _kqueue -u _kevent64 \
+        target/x86_64-unknown-none/release/liblibsystem_darwin.a \
+        -o target/libSystem.B.elf
+
+    for pkg in bin-uname bin-rxsh bin-net-hid bin-rxsshd; do
+        cargo rustc --release -p "${pkg}" --target x86_64-unknown-none -- \
+            -C relocation-model=pic \
+            -C link-arg=-Tuser_pie.ld \
+            -C link-arg=--no-rosegment
+    done
+)
+
+"${ELF2MACHO}" --mode dylib --install-name /usr/lib/libSystem.B.dylib \
+    --in "${ROOT_DIR}/userspace/target/libSystem.B.elf" \
+    --out "${ROOT_DIR}/target/m15_macho/libSystem.B.dylib"
+"${ELF2MACHO}" --mode pie-exe --dylib /usr/lib/libSystem.B.dylib --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-uname" \
+    --out "${ROOT_DIR}/target/m15_macho/uname"
+"${ELF2MACHO}" --mode pie-exe --dylib /usr/lib/libSystem.B.dylib --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxsh" \
+    --out "${ROOT_DIR}/target/m15_macho/rxsh"
+"${ELF2MACHO}" --mode pie-exe --dylib /usr/lib/libSystem.B.dylib --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-net-hid" \
+    --out "${ROOT_DIR}/target/m15_macho/net_hid_diag"
+"${ELF2MACHO}" --mode pie-exe --dylib /usr/lib/libSystem.B.dylib --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxsshd" \
+    --out "${ROOT_DIR}/target/m15_macho/rxsshd"
+"${ELF2MACHO}" --mode pack-gpt-apfs --out "${USR_DISK_IMG}" \
+    "/usr/lib/libSystem.B.dylib=${ROOT_DIR}/target/m15_macho/libSystem.B.dylib" \
+    "/bin/uname=${ROOT_DIR}/target/m15_macho/uname" \
+    "/bin/rxsh=${ROOT_DIR}/target/m15_macho/rxsh" \
+    "/bin/net_hid_diag=${ROOT_DIR}/target/m15_macho/net_hid_diag" \
+    "/sbin/rxsshd=${ROOT_DIR}/target/m15_macho/rxsshd"
+
+echo "=== [3/6] Building Pure-Rust UEFI Bootloader (x86_64-unknown-uefi) ==="
+cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
+
+echo "=== [4/6] Building Standalone Dynamic .rkext AHCI DMA Driver (ET_REL ELF64, Stage M15 v2.1.0 ABI) ==="
+CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
+RUSTFLAGS="-C relocation-model=pic" \
+    cargo build --release -p drv-q35-ahci-rkext --target x86_64-unknown-none
+
+RKEXT_A="${ROOT_DIR}/target/rkext_build/x86_64-unknown-none/release/libdrv_q35_ahci_rkext.a"
+RKEXT_ELF="${ROOT_DIR}/target/rkext_build/q35_ahci.rkext"
+
+ld.lld -m elf_x86_64 -r -S -T "${ROOT_DIR}/drivers/rkext.ld" \
+    -u __rkext_module_init \
+    -u __rkext_meta_header \
+    "${RKEXT_A}" \
+    -o "${RKEXT_ELF}"
+
+echo "=== [5/6] Building High-Half #![forbid(unsafe_code)] RXNU Kernel v2.1.0 (x86_64-unknown-none) ==="
+RUSTFLAGS="-C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
+    cargo build --release -p rxnu-kernel --target x86_64-unknown-none
+
+EFI_BIN="${ROOT_DIR}/target/x86_64-unknown-uefi/release/rxnu-boot-uefi.efi"
+KERNEL_ELF="${ROOT_DIR}/target/x86_64-unknown-none/release/rxnu-kernel"
+ESP_DIR="${ROOT_DIR}/target/esp_root_m15"
+
+echo "=== [6/6] Booting Dual-Core QEMU Q35 + Intel VT-d + PCIe NVMe + VirtIO-Net/HID + Stage M1..M15 v2.1.0 ==="
+rm -rf "${ESP_DIR}"
+mkdir -p "${ESP_DIR}/EFI/BOOT" "${ESP_DIR}/EFI/RXNU"
+cp "${EFI_BIN}" "${ESP_DIR}/EFI/BOOT/BOOTX64.EFI"
+cp "${KERNEL_ELF}" "${ESP_DIR}/EFI/RXNU/KERNEL.ELF"
+cp "${RKEXT_ELF}" "${ESP_DIR}/EFI/RXNU/INITRD.RKX"
+
+OVMF_CODE="/usr/share/OVMF/OVMF_CODE.fd"
+if [ ! -f "${OVMF_CODE}" ]; then
+    OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.fd"
+fi
+
+set +e
+timeout 35s qemu-system-x86_64 \
+    -machine q35 \
+    -device intel-iommu,intremap=off \
+    -smp 2 \
+    -cpu qemu64,+rdtscp \
+    -m 256M \
+    -vga std \
+    -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
+    -drive format=raw,file="fat:rw:${ESP_DIR}" \
+    -drive id=sata_apfs,if=none,format=raw,file="${DISK_IMG}" \
+    -device ide-hd,drive=sata_apfs,bus=ide.1 \
+    -drive id=sata_usr,if=none,format=raw,file="${USR_DISK_IMG}" \
+    -device ide-hd,drive=sata_usr,bus=ide.2 \
+    -drive id=nvme_disk,if=none,format=raw,file="${NVME_DISK_IMG}" \
+    -device nvme,drive=nvme_disk,serial=RXNU-NVME-12 \
+    -netdev user,id=net0 \
+    -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on \
+    -device virtio-keyboard-pci,disable-legacy=on,iommu_platform=on \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+    -serial stdio \
+    -display none \
+    -no-reboot
+QEMU_RC=$?
+set -e
+
+if [ "${QEMU_RC}" -eq 33 ]; then
+    echo "=== QEMU Dual-Core Q35 + Intel VT-d + PCIe NVMe + Stage M1..M15 v2.1.0 SUCCEEDED (exit code 33) ==="
+    exit 0
+else
+    echo "=== QEMU exited with unexpected status: ${QEMU_RC} ==="
+    exit 1
+fi

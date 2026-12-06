@@ -692,6 +692,57 @@ impl FdTable {
         }
     }
 
+
+    pub fn ftruncate(&mut self, fd: i32, new_len: usize) -> BsdResult<()> {
+        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        if (desc.flags & 0x3) == O_RDONLY {
+            return Err(Errno::Einval);
+        }
+        match &desc.entry {
+            VfsEntry::RegularFile(norm, buf) => {
+                buf.lock().resize(new_len, 0);
+                self.vfs.ubc.invalidate_file(norm);
+                Ok(())
+            }
+            _ => Err(Errno::Einval),
+        }
+    }
+
+    pub fn pread(&self, fd: i32, dst: &mut [u8], offset: usize) -> BsdResult<usize> {
+        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        if (desc.flags & 0x3) == O_WRONLY {
+            return Err(Errno::Ebadf);
+        }
+        match &desc.entry {
+            VfsEntry::RegularFile(norm, buf) => {
+                let g = buf.lock();
+                Ok(self.vfs.ubc.cached_read(norm, &g, offset, dst))
+            }
+            _ => Err(Errno::Espipe),
+        }
+    }
+
+    pub fn pwrite(&self, fd: i32, src: &[u8], offset: usize) -> BsdResult<usize> {
+        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        if (desc.flags & 0x3) == O_RDONLY {
+            return Err(Errno::Ebadf);
+        }
+        match &desc.entry {
+            VfsEntry::RegularFile(norm, buf) => {
+                let mut g = buf.lock();
+                let end = offset.saturating_add(src.len());
+                if end > g.len() {
+                    g.resize(end, 0);
+                }
+                g[offset..end].copy_from_slice(src);
+                drop(g);
+                self.vfs.ubc.invalidate_file(norm);
+                Ok(src.len())
+            }
+            _ => Err(Errno::Espipe),
+        }
+    }
+
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> BsdResult<u64> {
         let desc = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
         let VfsEntry::RegularFile(_, ref buf) = desc.entry else {

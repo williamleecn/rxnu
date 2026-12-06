@@ -960,6 +960,58 @@ impl TaskVmSpace {
         Ok(child)
     }
 
+
+    /// Clears all user-space regions and PTE mappings in place for `execve` (`#59`),
+    /// preserving the `TaskVmSpace` and its hardware `CR3` `UserPmap` root!
+    pub fn reset_for_execve(&mut self) {
+        let keys: Vec<u64> = self.regions.keys().copied().collect();
+        for k in keys {
+            if let Some(mut reg) = self.regions.remove(&k) {
+                self.cleanup_region_mappings(&mut reg);
+            }
+        }
+        self.next_vaddr = USER_TASK_VM_ALLOC_BASE;
+        self.demand_faults_resolved = 0;
+        self.cow_faults_resolved = 0;
+    }
+
+    /// Updates hardware PTE & logical permissions of `[vaddr .. vaddr + size_bytes]` (`mprotect` `#74`),
+    /// strictly enforcing `W^X`!
+    pub fn mprotect_region(
+        &mut self,
+        vaddr: u64,
+        size_bytes: usize,
+        prot: VmProt,
+    ) -> Result<(), KernReturn> {
+        if (vaddr & 0xFFF) != 0 || size_bytes == 0 {
+            return Err(KernReturn::InvalidArgument);
+        }
+        let new_perms = prot.to_page_perms()?;
+        let pmap = self.pmap_mode.clone();
+        let is_hw = pmap.is_hardware_backed();
+        let reg = self
+            .regions
+            .get_mut(&vaddr)
+            .ok_or(KernReturn::InvalidAddress)?;
+        let pages = ((size_bytes + PAGE_SIZE - 1) / PAGE_SIZE).min(reg.size_bytes / PAGE_SIZE);
+        if is_hw {
+            for i in 0..pages {
+                let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
+                if let Some(pa) = pmap.translate(va) {
+                    pmap.map_4k(va, pa & !0xFFFu64, new_perms)
+                        .map_err(|_| KernReturn::ProtectionFailure)?;
+                }
+            }
+        }
+        reg.perms = new_perms;
+        if prot.writable {
+            if let VmBacking::CowBuffer(ref arc_b) = reg.backing {
+                reg.backing = VmBacking::MutableBuffer((**arc_b).clone());
+            }
+        }
+        Ok(())
+    }
+
     pub fn unmap_region(&mut self, vaddr: u64) -> Result<(), KernReturn> {
         let mut reg = self
             .regions

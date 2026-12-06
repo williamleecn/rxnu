@@ -11,7 +11,7 @@ use rxnu_boot_proto::{
 
 pub const PAGE_SIZE: usize = 4096;
 const MIN_ALLOC_PHYS_ADDR: u64 = 0x0010_0000;
-const INITIAL_KERNEL_HEAP_PAGES: usize = 3072; // 12 MiB heap for M1..M10 subsystems
+const INITIAL_KERNEL_HEAP_PAGES: usize = 4096; // 16 MiB base arena + dynamic on-demand expansion
 const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 static GLOBAL_COMMPAGE_PHYS: AtomicU64 = AtomicU64::new(0);
@@ -753,6 +753,8 @@ mod heap_impl {
         free_lists: [*mut FreeBlock; NUM_SIZE_CLASSES],
         bump_cur: usize,
         bump_end: usize,
+        pub arenas_count: usize,
+        pub total_heap_bytes: usize,
     }
 
     unsafe impl Send for SlabBumpHeap {}
@@ -763,12 +765,23 @@ mod heap_impl {
                 free_lists: [core::ptr::null_mut(); NUM_SIZE_CLASSES],
                 bump_cur: 0,
                 bump_end: 0,
+                arenas_count: 0,
+                total_heap_bytes: 0,
             }
         }
 
         pub fn init(&mut self, start_vaddr: usize, size_bytes: usize) {
             self.bump_cur = start_vaddr;
             self.bump_end = start_vaddr + size_bytes;
+            self.arenas_count = 1;
+            self.total_heap_bytes = size_bytes;
+        }
+
+        pub fn install_new_arena(&mut self, start_vaddr: usize, size_bytes: usize) {
+            self.bump_cur = start_vaddr;
+            self.bump_end = start_vaddr + size_bytes;
+            self.arenas_count += 1;
+            self.total_heap_bytes += size_bytes;
         }
 
         fn size_class_index(layout: Layout) -> Option<usize> {
@@ -817,7 +830,21 @@ mod heap_impl {
 
     unsafe impl GlobalAlloc for LockedKernelHeap {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            self.0.lock().alloc(layout)
+            {
+                let mut g = self.0.lock();
+                let ptr = g.alloc(layout);
+                if !ptr.is_null() {
+                    return ptr;
+                }
+            }
+            let min_pages = ((layout.size() + layout.align() + PAGE_SIZE - 1) / PAGE_SIZE).max(512);
+            if let Ok(phys) = super::alloc_contiguous_phys(min_pages) {
+                let va = (rxnu_boot_proto::PHYS_DIRECT_MAP_BASE + phys) as usize;
+                let mut g = self.0.lock();
+                g.install_new_arena(va, min_pages * PAGE_SIZE);
+                return g.alloc(layout);
+            }
+            core::ptr::null_mut()
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             self.0.lock().dealloc(ptr, layout);
@@ -909,4 +936,16 @@ pub(crate) fn init_mm(boot_info: &RustBootInfo) -> Result<(), HalError> {
     let _ = heap_vaddr;
 
     Ok(())
+}
+
+pub fn kernel_heap_stats() -> (usize, usize) {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    {
+        let g = heap_impl::GLOBAL_KERNEL_HEAP.0.lock();
+        (g.arenas_count, g.total_heap_bytes)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
+    {
+        (1, INITIAL_KERNEL_HEAP_PAGES * PAGE_SIZE)
+    }
 }

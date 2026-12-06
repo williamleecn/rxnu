@@ -31,6 +31,15 @@ const SYS_RENAME: u32 = 128;
 const SYS_SENDTO: u32 = 133;
 const SYS_SHUTDOWN: u32 = 134;
 const SYS_MKDIR: u32 = 136;
+const SYS_EXECVE: u32 = 59;
+const SYS_MUNMAP: u32 = 73;
+const SYS_MPROTECT: u32 = 74;
+const SYS_GETTIMEOFDAY: u32 = 116;
+const SYS_PREAD: u32 = 153;
+const SYS_PWRITE: u32 = 154;
+const SYS_MMAP: u32 = 197;
+const SYS_FTRUNCATE: u32 = 201;
+const SYS_NANOSLEEP: u32 = 240;
 const SYS_SYSCTL: u32 = 202;
 const SYS_POLL: u32 = 230;
 const SYS_POSIX_SPAWN: u32 = 244;
@@ -457,6 +466,103 @@ pub unsafe extern "sysv64" fn _kevent64(
         flags as u64,
     ) {
         Ok(n) => n as i32,
+        Err(e) => -e,
+    }
+}
+
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _execve(
+    path: *const u8,
+    argv: *const *const u8,
+    envp: *const *const u8,
+) -> i32 {
+    match bsd_syscall4(SYS_EXECVE, path as u64, argv as u64, envp as u64, 0) {
+        Ok(v) => v as i32,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _mmap(
+    addr: *mut u8,
+    len: usize,
+    prot: i32,
+    flags: i32,
+    fd: i32,
+    offset: i64,
+) -> isize {
+    match bsd_syscall6(
+        SYS_MMAP,
+        addr as u64,
+        len as u64,
+        prot as u64,
+        flags as u64,
+        fd as u64,
+        offset as u64,
+    ) {
+        Ok(va) => va as isize,
+        Err(e) => -(e as isize),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _munmap(addr: *mut u8, len: usize) -> i32 {
+    match bsd_syscall4(SYS_MUNMAP, addr as u64, len as u64, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _mprotect(addr: *mut u8, len: usize, prot: i32) -> i32 {
+    match bsd_syscall4(SYS_MPROTECT, addr as u64, len as u64, prot as u64, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _ftruncate(fd: i32, length: i64) -> i32 {
+    match bsd_syscall4(SYS_FTRUNCATE, fd as u64, length as u64, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _pread(fd: i32, buf: *mut u8, nbyte: usize, offset: i64) -> isize {
+    match bsd_syscall4(SYS_PREAD, fd as u64, buf as u64, nbyte as u64, offset as u64) {
+        Ok(n) => n as isize,
+        Err(e) => -(e as isize),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _pwrite(
+    fd: i32,
+    buf: *const u8,
+    nbyte: usize,
+    offset: i64,
+) -> isize {
+    match bsd_syscall4(SYS_PWRITE, fd as u64, buf as u64, nbyte as u64, offset as u64) {
+        Ok(n) => n as isize,
+        Err(e) => -(e as isize),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _nanosleep(req: *const u8, rem: *mut u8) -> i32 {
+    match bsd_syscall4(SYS_NANOSLEEP, req as u64, rem as u64, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _gettimeofday(tv: *mut u8, tz: *mut u8) -> i32 {
+    match bsd_syscall4(SYS_GETTIMEOFDAY, tv as u64, tz as u64, 0, 0) {
+        Ok(_) => 0,
         Err(e) => -e,
     }
 }

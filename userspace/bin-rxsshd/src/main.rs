@@ -434,9 +434,9 @@ unsafe fn run_client_mode(banner_slice: &[u8]) -> i32 {
         return 26;
     }
     rxssh_crypt(sess_key, 2, &mut rep_body[..rep_len]);
-    let expected_uname =
-        b"Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 2.0.0: Pure-Rust x86_64 Framekernel x86_64\n";
-    if &rep_body[..rep_len] != expected_uname {
+    let pfx = b"Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version ";
+    let sfx = b": Pure-Rust x86_64 Framekernel x86_64\n";
+    if &rep_body[..pfx.len()] != pfx || &rep_body[rep_len - sfx.len()..rep_len] != sfx {
         return 27;
     }
     let _ = fn_close(ssh_fd);

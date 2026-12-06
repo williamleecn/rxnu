@@ -46,6 +46,16 @@ decl_imp!(__imp__stat64);
 decl_imp!(__imp__getdirentries64);
 decl_imp!(__imp__fcntl);
 decl_imp!(__imp__poll);
+decl_imp!(__imp__dup2);
+decl_imp!(__imp__execve);
+decl_imp!(__imp__mmap);
+decl_imp!(__imp__munmap);
+decl_imp!(__imp__mprotect);
+decl_imp!(__imp__ftruncate);
+decl_imp!(__imp__pread);
+decl_imp!(__imp__pwrite);
+decl_imp!(__imp__nanosleep);
+decl_imp!(__imp__gettimeofday);
 
 #[used]
 #[no_mangle]
@@ -71,6 +81,16 @@ type FnStat64 = unsafe extern "sysv64" fn(*const u8, *mut u8) -> i32;
 type FnGetdirentries64 = unsafe extern "sysv64" fn(i32, *mut u8, usize, *mut u64) -> isize;
 type FnFcntl = unsafe extern "sysv64" fn(i32, i32, u64) -> i32;
 type FnPoll = unsafe extern "sysv64" fn(*mut u8, u32, i32) -> i32;
+type FnDup2 = unsafe extern "sysv64" fn(i32, i32) -> i32;
+type FnExecve = unsafe extern "sysv64" fn(*const u8, *const *const u8, *const *const u8) -> i32;
+type FnMmap = unsafe extern "sysv64" fn(*mut u8, usize, i32, i32, i32, i64) -> isize;
+type FnMunmap = unsafe extern "sysv64" fn(*mut u8, usize) -> i32;
+type FnMprotect = unsafe extern "sysv64" fn(*mut u8, usize, i32) -> i32;
+type FnFtruncate = unsafe extern "sysv64" fn(i32, i64) -> i32;
+type FnPread = unsafe extern "sysv64" fn(i32, *mut u8, usize, i64) -> isize;
+type FnPwrite = unsafe extern "sysv64" fn(i32, *const u8, usize, i64) -> isize;
+type FnNanosleep = unsafe extern "sysv64" fn(*const u8, *mut u8) -> i32;
+type FnGettimeofday = unsafe extern "sysv64" fn(*mut u8, *mut u8) -> i32;
 
 const O_RDONLY: i32 = 0x0000;
 const O_RDWR: i32 = 0x0002;
@@ -132,6 +152,118 @@ fn append_usize_dec(dst: &mut [u8], cur: &mut usize, mut val: usize) {
         rlen -= 1;
         append_bytes(dst, cur, &rev[rlen..rlen + 1]);
     }
+}
+
+
+unsafe fn run_m15_async_exec_suite(prompt_prefix: &[u8]) -> i32 {
+    let fn_fork: FnFork = core::mem::transmute(read_volatile(&raw const __imp__fork));
+    let fn_dup2: FnDup2 = core::mem::transmute(read_volatile(&raw const __imp__dup2));
+    let fn_execve: FnExecve = core::mem::transmute(read_volatile(&raw const __imp__execve));
+    let fn_pipe2: FnPipe2 = core::mem::transmute(read_volatile(&raw const __imp__pipe2));
+    let fn_read: FnRead = core::mem::transmute(read_volatile(&raw const __imp__read));
+    let fn_write: FnWrite = core::mem::transmute(read_volatile(&raw const __imp__write));
+    let fn_open: FnOpen = core::mem::transmute(read_volatile(&raw const __imp__open));
+    let fn_close: FnClose = core::mem::transmute(read_volatile(&raw const __imp__close));
+    let fn_wait4: FnWait4 = core::mem::transmute(read_volatile(&raw const __imp__wait4));
+    let fn_exit: FnExit = core::mem::transmute(read_volatile(&raw const __imp__exit));
+    let fn_mmap: FnMmap = core::mem::transmute(read_volatile(&raw const __imp__mmap));
+    let fn_munmap: FnMunmap = core::mem::transmute(read_volatile(&raw const __imp__munmap));
+    let fn_mprotect: FnMprotect = core::mem::transmute(read_volatile(&raw const __imp__mprotect));
+    let fn_ftruncate: FnFtruncate = core::mem::transmute(read_volatile(&raw const __imp__ftruncate));
+    let fn_pread: FnPread = core::mem::transmute(read_volatile(&raw const __imp__pread));
+    let fn_pwrite: FnPwrite = core::mem::transmute(read_volatile(&raw const __imp__pwrite));
+    let fn_nanosleep: FnNanosleep = core::mem::transmute(read_volatile(&raw const __imp__nanosleep));
+    let fn_gettimeofday: FnGettimeofday =
+        core::mem::transmute(read_volatile(&raw const __imp__gettimeofday));
+
+    // 1. Verify `mmap(MAP_ANON, PROT_READ)` -> `mprotect(PROT_READ|PROT_WRITE)` -> write -> `munmap`!
+    let va = fn_mmap(core::ptr::null_mut(), 4096, 0x01, 0x1002, -1, 0);
+    if va <= 0 {
+        return 60;
+    }
+    let ptr = va as *mut u64;
+    if fn_mprotect(ptr as *mut u8, 4096, 0x03) != 0 {
+        return 61;
+    }
+    write_volatile(ptr, 0xCAFE_1500_2100_BEEF);
+    if read_volatile(ptr) != 0xCAFE_1500_2100_BEEF {
+        return 62;
+    }
+    if fn_munmap(ptr as *mut u8, 4096) != 0 {
+        return 63;
+    }
+
+    // 2. Verify `ftruncate` + `pwrite` + `pread` + `gettimeofday`!
+    let p_tmp = b"/tmp/m15_pread.dat\0";
+    let fd = fn_open(p_tmp.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if fd < 0 || fn_ftruncate(fd, 128) != 0 {
+        return 64;
+    }
+    if fn_pwrite(fd, b"M15_OK".as_ptr(), 6, 64) != 6 {
+        return 65;
+    }
+    let mut pr_buf = [0u8; 6];
+    if fn_pread(fd, pr_buf.as_mut_ptr(), 6, 64) != 6 || &pr_buf != b"M15_OK" {
+        return 66;
+    }
+    let _ = fn_close(fd);
+
+    let mut tv = [0u8; 16];
+    if fn_gettimeofday(tv.as_mut_ptr(), core::ptr::null_mut()) != 0 {
+        return 67;
+    }
+    let sec = i64::from_le_bytes([tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7]]);
+    if sec < 1_700_000_000 {
+        return 68;
+    }
+
+    // 3. Non-blocking preemptive `fork()` + child `nanosleep` + in-place `execve("/bin/uname", ["-a"])` + blocking `wait4`!
+    let mut pfds = [0i32; 2];
+    if fn_pipe2(pfds.as_mut_ptr()) != 0 {
+        return 69;
+    }
+    let pid = fn_fork();
+    if pid < 0 {
+        return 70;
+    }
+    if pid == 0 {
+        let _ = fn_close(pfds[0]);
+        let _ = fn_dup2(pfds[1], 1);
+        let _ = fn_close(pfds[1]);
+        let mut ts = [0u8; 16];
+        ts[8..16].copy_from_slice(&500_000i64.to_le_bytes()); // 500 us sleep so parent enters BlockedWait4!
+        let _ = fn_nanosleep(ts.as_ptr(), core::ptr::null_mut());
+        let upath = b"/bin/uname\0";
+        let uarg1 = b"-a\0";
+        let c_argv: [*const u8; 3] = [upath.as_ptr(), uarg1.as_ptr(), core::ptr::null()];
+        let _ = fn_execve(upath.as_ptr(), c_argv.as_ptr(), core::ptr::null());
+        fn_exit(99);
+    }
+
+    let _ = fn_close(pfds[1]);
+    let mut wst: i32 = -1;
+    if fn_wait4(pid, &mut wst, 0) != pid || ((wst >> 8) & 0xFF) != 0 {
+        return 71;
+    }
+    let mut cap = [0u8; 128];
+    let n = fn_read(pfds[0], cap.as_mut_ptr(), cap.len());
+    let _ = fn_close(pfds[0]);
+    if n != 92 {
+        return 72;
+    }
+
+    let mut line = [0u8; 160];
+    let mut c = 0usize;
+    append_bytes(&mut line, &mut c, prompt_prefix);
+    append_bytes(
+        &mut line,
+        &mut c,
+        b"async fork+execve('/bin/uname -a' => 92B) + wait4 + mmap/mprotect/nanosleep OK!\n",
+    );
+    if fn_write(1, line.as_ptr(), c) < 0 {
+        return 73;
+    }
+    0
 }
 
 unsafe fn run_m13_posix_and_fork_suite(prompt_prefix: &[u8]) -> i32 {
@@ -348,6 +480,9 @@ pub unsafe extern "sysv64" fn main(
 
     if trim_ascii(cmd_str) == b"posix-suite" {
         return run_m13_posix_and_fork_suite(prompt_prefix);
+    }
+    if trim_ascii(cmd_str) == b"async-exec-suite" {
+        return run_m15_async_exec_suite(prompt_prefix);
     }
 
     let pipe_pos = match cmd_str.iter().position(|&b| b == b'|') {

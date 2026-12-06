@@ -177,6 +177,21 @@ impl BsdProcess {
         self.next_tid.fetch_add(1, Ordering::Relaxed)
     }
 
+
+    /// Replaces the calling process's user VM address space in place (`execve` `#59`)
+    /// while preserving PID, open file descriptors, and current working directory!
+    pub fn execve_replace_image(
+        &self,
+        exec_path: &str,
+        argv: &[&str],
+        envp: &[&str],
+    ) -> BsdResult<ExecLaunchState> {
+        let _ = self.vfs.read_file_bytes(exec_path)?; // Verify target exists BEFORE wiping old VM!
+        self.task.vm.lock().reset_for_execve();
+        *self.cthread_tls_base.lock() = 0;
+        self.execve_from_vfs(exec_path, argv, envp)
+    }
+
     pub fn execve_from_vfs(
         &self,
         exec_path: &str,

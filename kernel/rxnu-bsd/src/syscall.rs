@@ -43,6 +43,9 @@ pub const SYS_PIPE: u32 = 42;
 pub const SYS_SIGACTION: u32 = 46;
 pub const SYS_SIGPROCMASK: u32 = 48;
 pub const SYS_IOCTL: u32 = 54;
+pub const SYS_EXECVE: u32 = 59;
+pub const SYS_MUNMAP: u32 = 73;
+pub const SYS_MPROTECT: u32 = 74;
 pub const SYS_RECVFROM: u32 = 29;
 pub const SYS_ACCEPT: u32 = 30;
 pub const SYS_ACCESS: u32 = 33;
@@ -53,15 +56,20 @@ pub const SYS_CONNECT: u32 = 98;
 pub const SYS_BIND: u32 = 104;
 pub const SYS_SETSOCKOPT: u32 = 105;
 pub const SYS_LISTEN: u32 = 106;
+pub const SYS_GETTIMEOFDAY: u32 = 116;
 pub const SYS_RENAME: u32 = 128;
 pub const SYS_SENDTO: u32 = 133;
 pub const SYS_SHUTDOWN: u32 = 134;
 pub const SYS_MKDIR: u32 = 136;
 pub const SYS_RMDIR: u32 = 137;
+pub const SYS_PREAD: u32 = 153;
+pub const SYS_PWRITE: u32 = 154;
 pub const SYS_SIGRETURN: u32 = 184;
 pub const SYS_MMAP: u32 = 197;
 pub const SYS_LSEEK: u32 = 199;
+pub const SYS_FTRUNCATE: u32 = 201;
 pub const SYS_SYSCTL: u32 = 202;
+pub const SYS_NANOSLEEP: u32 = 240;
 pub const SYS_POLL: u32 = 230;
 pub const SYS_POSIX_SPAWN: u32 = 244;
 pub const SYS_SHARED_REGION_CHECK_NP: u32 = 294;
@@ -248,6 +256,66 @@ impl XnuSyscallRouter {
 
                 // Darwin x86_64 fork parent: %rax = child_pid, %rdx = 0, CF = 0!
                 SyscallAction::ReturnDualToUser(child_pid as i64, 0)
+            }
+            XnuSyscall::UnixBsd(SYS_EXECVE) => {
+                stats.bsd_syscalls += 1;
+                let (exec_path, args_vec, envs_vec) = {
+                    let vm = proc.task.vm.lock();
+                    let raw_ep = match vm.read_user_cstring(frame.arg0_rdi, 512) {
+                        Ok(s) => s,
+                        Err(kr) => return SyscallAction::ReturnBsdError(Errno::from_kern_return(kr).code()),
+                    };
+                    let cwd = proc.cwd.lock().clone();
+                    let ep = match resolve_cwd_path(&cwd, &raw_ep) {
+                        Ok(p) => p,
+                        Err(e) => return SyscallAction::ReturnBsdError(e.code()),
+                    };
+                    let mut av = Vec::new();
+                    if frame.arg1_rsi != 0 {
+                        for idx in 0..16u64 {
+                            let Ok(pb) = vm.read_user_bytes(frame.arg1_rsi + idx * 8, 8) else { break };
+                            let sp = u64::from_le_bytes(pb.try_into().unwrap());
+                            if sp == 0 { break; }
+                            if let Ok(s) = vm.read_user_cstring(sp, 512) {
+                                av.push(s);
+                            }
+                        }
+                    }
+                    if av.is_empty() {
+                        av.push(ep.clone());
+                    }
+                    let mut ev = Vec::new();
+                    if frame.arg2_rdx != 0 {
+                        for idx in 0..16u64 {
+                            let Ok(pb) = vm.read_user_bytes(frame.arg2_rdx + idx * 8, 8) else { break };
+                            let sp = u64::from_le_bytes(pb.try_into().unwrap());
+                            if sp == 0 { break; }
+                            if let Ok(s) = vm.read_user_cstring(sp, 512) {
+                                ev.push(s);
+                            }
+                        }
+                    }
+                    (ep, av, ev)
+                };
+                let argv_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
+                let envp_refs: Vec<&str> = if envs_vec.is_empty() {
+                    vec!["PATH=/bin:/sbin:/usr/bin"]
+                } else {
+                    envs_vec.iter().map(|s| s.as_str()).collect()
+                };
+                match proc.execve_replace_image(&exec_path, &argv_refs, &envp_refs) {
+                    Ok(launch) => {
+                        let _ = set_active_syscall_user_gs_base(0);
+                        let new_ctx = rxnu_hal::arch::SavedRing3Context::new_entry(
+                            launch.entry_rip,
+                            launch.initial_user_rsp,
+                            launch.mh_execute_header_vaddr,
+                            proc.cr3_phys(),
+                        );
+                        SyscallAction::SwitchToRing3Context(new_ctx)
+                    }
+                    Err(e) => SyscallAction::ReturnBsdError(e.code()),
+                }
             }
             XnuSyscall::UnixBsd(SYS_PIPE) => {
                 stats.bsd_syscalls += 1;
@@ -797,6 +865,105 @@ impl XnuSyscallRouter {
                 Ok(pos as i64)
             }
 
+            SYS_MUNMAP => {
+                let addr = frame.arg0_rdi & !0xFFFu64;
+                proc.task
+                    .vm
+                    .lock()
+                    .unmap_region(addr)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(0)
+            }
+
+            SYS_MPROTECT => {
+                let addr = frame.arg0_rdi & !0xFFFu64;
+                let len = frame.arg1_rsi as usize;
+                let prot =
+                    VmProt::from_mach_prot(frame.arg2_rdx as i32).map_err(Errno::from_kern_return)?;
+                proc.task
+                    .vm
+                    .lock()
+                    .mprotect_region(addr, len, prot)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(0)
+            }
+
+            SYS_FTRUNCATE => {
+                proc.fds
+                    .lock()
+                    .ftruncate(frame.arg0_rdi as i32, frame.arg1_rsi as usize)?;
+                Ok(0)
+            }
+
+            SYS_PREAD => {
+                let fd = frame.arg0_rdi as i32;
+                let ubuf = frame.arg1_rsi;
+                let len = (frame.arg2_rdx as usize).min(65536);
+                let off = frame.arg3_r10 as usize;
+                let mut kbuf = vec![0u8; len];
+                let n = proc.fds.lock().pread(fd, &mut kbuf, off)?;
+                if n > 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(ubuf, &kbuf[..n])
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(n as i64)
+            }
+
+            SYS_PWRITE => {
+                let fd = frame.arg0_rdi as i32;
+                let ubuf = frame.arg1_rsi;
+                let len = (frame.arg2_rdx as usize).min(65536);
+                let off = frame.arg3_r10 as usize;
+                let kbuf = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(ubuf, len)
+                    .map_err(Errno::from_kern_return)?;
+                let n = proc.fds.lock().pwrite(fd, &kbuf, off)?;
+                Ok(n as i64)
+            }
+
+            SYS_GETTIMEOFDAY => {
+                let tv_va = frame.arg0_rdi;
+                if tv_va != 0 {
+                    let ns = monotonic_ns();
+                    let base_epoch: i64 = 1_796_550_000;
+                    let sec = base_epoch + ((ns / 1_000_000_000) as i64);
+                    let usec = ((ns % 1_000_000_000) / 1_000) as i32;
+                    let mut out = [0u8; 16];
+                    out[0..8].copy_from_slice(&sec.to_le_bytes());
+                    out[8..12].copy_from_slice(&usec.to_le_bytes());
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(tv_va, &out)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+
+            SYS_NANOSLEEP => {
+                let req_va = frame.arg0_rdi;
+                let raw = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(req_va, 16)
+                    .map_err(Errno::from_kern_return)?;
+                let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap()).max(0) as u64;
+                let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap()).max(0) as u64;
+                let wait_ns = (sec * 1_000_000_000 + nsec).min(50_000_000);
+                let deadline = monotonic_ns().saturating_add(wait_ns);
+                while monotonic_ns() < deadline {
+                    core::hint::spin_loop();
+                }
+                Ok(0)
+            }
+
             SYS_MMAP => {
                 let addr = frame.arg0_rdi;
                 let len = frame.arg1_rsi as usize;
@@ -849,7 +1016,7 @@ impl XnuSyscallRouter {
                 let val_bytes: Vec<u8> = match (c0, c1) {
                     (1, 1) => b"Darwin\0".to_vec(),
                     (1, 2) => b"24.0.0\0".to_vec(),
-                    (1, 4) => b"RXNU Kernel Version 2.0.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
+                    (1, 4) => b"RXNU Kernel Version 2.1.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
                     (1, 10) => b"rxnu-q35.local\0".to_vec(),
                     (6, 1) => b"x86_64\0".to_vec(),
                     (6, 3) => 2u32.to_le_bytes().to_vec(),

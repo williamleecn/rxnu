@@ -5,7 +5,8 @@
 use crate::commpage::update_global_commpage_preempt_ticks;
 use crate::errno::Errno;
 use crate::proc::{BsdProcess, ExecLaunchState};
-use crate::syscall::{SyscallStats, XnuSyscallRouter, SYS_EXIT};
+use crate::syscall::{SyscallStats, XnuSyscallRouter, SYS_EXECVE, SYS_EXIT, SYS_FORK, SYS_NANOSLEEP, SYS_WAIT4};
+use rxnu_hal::time::monotonic_ns;
 use alloc::sync::Arc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -29,6 +30,8 @@ pub enum SchedProcState {
     Ready,
     Running,
     BlockedUlock(u64),
+    BlockedWait4 { target_pid: i32, status_uptr: u64 },
+    SleepingUntilNs(u64),
     Exited(i32),
 }
 
@@ -74,6 +77,16 @@ impl SchedulerInner {
         None
     }
 
+    fn wake_expired_sleepers(&mut self, now_ns: u64) {
+        for t in &mut self.tasks {
+            if let SchedProcState::SleepingUntilNs(deadline) = t.state {
+                if now_ns >= deadline {
+                    t.state = SchedProcState::Ready;
+                }
+            }
+        }
+    }
+
     pub fn on_timer_tick(&mut self, interrupted_ctx: &SavedRing3Context) -> PreemptDecision {
         self.timer_ticks += 1;
         update_global_commpage_preempt_ticks(self.timer_ticks);
@@ -81,6 +94,7 @@ impl SchedulerInner {
         if self.tasks.is_empty() {
             return PreemptDecision::FinishSchedulerLoop(0);
         }
+        self.wake_expired_sleepers(monotonic_ns());
 
         let cur = self.current_idx;
         if self.tasks[cur].state == SchedProcState::Running {
@@ -99,6 +113,23 @@ impl SchedulerInner {
             }
         }
 
+        // If all non-exited tasks are sleeping, wake the earliest sleeper so we never exit early!
+        if let Some((sleep_idx, _)) = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| match t.state {
+                SchedProcState::SleepingUntilNs(d) => Some((i, d)),
+                _ => None,
+            })
+            .min_by_key(|&(_, d)| d)
+        {
+            self.tasks[sleep_idx].state = SchedProcState::Running;
+            self.current_idx = sleep_idx;
+            self.context_switches += 1;
+            return PreemptDecision::SwitchTo(self.tasks[sleep_idx].ctx);
+        }
+
         PreemptDecision::FinishSchedulerLoop(0)
     }
 
@@ -112,10 +143,25 @@ impl SchedulerInner {
                     t.state = SchedProcState::Exited(exit_code);
                 }
             }
-            self.tasks[cur]
-                .proc
-                .vfs
-                .record_child_exit(pid, (exit_code & 0xFF) << 8);
+            let enc_status = (exit_code & 0xFF) << 8;
+            let mut woke_waiter = false;
+            for t in &mut self.tasks {
+                if let SchedProcState::BlockedWait4 { target_pid, status_uptr } = t.state {
+                    if target_pid <= 0 || (target_pid as u32) == pid {
+                        if status_uptr != 0 {
+                            let _ = t.proc.task.vm.lock().write_user_bytes(status_uptr, &enc_status.to_le_bytes());
+                        }
+                        t.ctx.rax = pid as u64;
+                        t.ctx.rflags &= !1u64;
+                        t.state = SchedProcState::Ready;
+                        woke_waiter = true;
+                        break;
+                    }
+                }
+            }
+            if !woke_waiter {
+                self.tasks[cur].proc.vfs.record_child_exit(pid, enc_status);
+            }
         }
 
         if let Some(next_idx) = self.next_ready_after(cur) {
@@ -205,6 +251,136 @@ fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             let cur = sched.current_idx;
             sched.tasks[cur].syscalls_made += 1;
             return SyscallAction::ReturnToUser(sched.tasks[cur].tid as i64);
+        }
+        XnuSyscall::UnixBsd(SYS_FORK) => {
+            let proc = {
+                let mut g = GLOBAL_PREEMPT_SCHED.lock();
+                let Some(sched) = g.as_mut() else {
+                    return SyscallAction::ReturnBsdError(Errno::Esrch.code());
+                };
+                sched.stats.bsd_syscalls += 1;
+                sched.stats.spawned_children += 1;
+                let cur = sched.current_idx;
+                sched.tasks[cur].syscalls_made += 1;
+                Arc::clone(&sched.tasks[cur].proc)
+            };
+            let child_pid = proc.vfs.alloc_child_pid();
+            let child = match proc.fork_cow_child(child_pid) {
+                Ok(c) => c,
+                Err(e) => return SyscallAction::ReturnBsdError(e.code()),
+            };
+            let gs_now = current_syscall_user_gs_base();
+            let mut child_ctx =
+                frame.to_saved_ring3_context(proc.pid as u64, child.cr3_phys(), gs_now);
+            child_ctx.rdx = 1;
+            child_ctx.rflags |= 0x200; // Keep LAPIC timer preemption enabled in forked child!
+            let child_tid = ((child_pid as u64) << 16) | 1;
+            {
+                let mut g = GLOBAL_PREEMPT_SCHED.lock();
+                if let Some(sched) = g.as_mut() {
+                    sched.tasks.push(ScheduledProcess {
+                        proc: child,
+                        tid: child_tid,
+                        is_main_thread: true,
+                        ctx: child_ctx,
+                        state: SchedProcState::Ready,
+                        preemptions_taken: 0,
+                        syscalls_made: 0,
+                    });
+                }
+            }
+            return SyscallAction::ReturnDualToUser(child_pid as i64, 0);
+        }
+        XnuSyscall::UnixBsd(SYS_WAIT4) => {
+            let req_pid = frame.arg0_rdi as i32;
+            let status_uptr = frame.arg1_rsi;
+            let options = frame.arg2_rdx as i32;
+            let proc = {
+                let mut g = GLOBAL_PREEMPT_SCHED.lock();
+                let Some(sched) = g.as_mut() else {
+                    return SyscallAction::ReturnBsdError(Errno::Esrch.code());
+                };
+                sched.stats.bsd_syscalls += 1;
+                let cur = sched.current_idx;
+                sched.tasks[cur].syscalls_made += 1;
+                Arc::clone(&sched.tasks[cur].proc)
+            };
+            if let Some((reaped_pid, wait_st)) = proc.vfs.reap_child_exit(req_pid) {
+                if status_uptr != 0 {
+                    if proc.task.vm.lock().write_user_bytes(status_uptr, &wait_st.to_le_bytes()).is_err() {
+                        return SyscallAction::ReturnBsdError(Errno::Efault.code());
+                    }
+                }
+                return SyscallAction::ReturnToUser(reaped_pid as i64);
+            }
+            if (options & 1) != 0 {
+                return SyscallAction::ReturnToUser(0); // WNOHANG
+            }
+            let gs_now = current_syscall_user_gs_base();
+            let saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), gs_now);
+            let mut g = GLOBAL_PREEMPT_SCHED.lock();
+            if let Some(sched) = g.as_mut() {
+                let cur = sched.current_idx;
+                let has_matching_live = sched.tasks.iter().enumerate().any(|(i, t)| {
+                    i != cur
+                        && !matches!(t.state, SchedProcState::Exited(_))
+                        && (req_pid <= 0 || t.proc.pid == (req_pid as u32))
+                });
+                if !has_matching_live {
+                    return SyscallAction::ReturnBsdError(Errno::Echild.code());
+                }
+                if let Some(next_idx) = sched.next_ready_after(cur) {
+                    sched.tasks[cur].ctx = saved;
+                    sched.tasks[cur].state = SchedProcState::BlockedWait4 {
+                        target_pid: req_pid,
+                        status_uptr,
+                    };
+                    sched.current_idx = next_idx;
+                    sched.tasks[next_idx].state = SchedProcState::Running;
+                    sched.context_switches += 1;
+                    return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
+                }
+            }
+            return SyscallAction::ReturnBsdError(Errno::Echild.code());
+        }
+        XnuSyscall::UnixBsd(SYS_NANOSLEEP) => {
+            let proc = {
+                let mut g = GLOBAL_PREEMPT_SCHED.lock();
+                let Some(sched) = g.as_mut() else {
+                    return SyscallAction::ReturnToUser(0);
+                };
+                sched.stats.bsd_syscalls += 1;
+                let cur = sched.current_idx;
+                sched.tasks[cur].syscalls_made += 1;
+                Arc::clone(&sched.tasks[cur].proc)
+            };
+            let Ok(raw) = proc.task.vm.lock().read_user_bytes(frame.arg0_rdi, 16) else {
+                return SyscallAction::ReturnBsdError(Errno::Efault.code());
+            };
+            let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap()).max(0) as u64;
+            let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap()).max(0) as u64;
+            let wait_ns = (sec * 1_000_000_000 + nsec).min(20_000_000);
+            let deadline = monotonic_ns().saturating_add(wait_ns);
+            let gs_now = current_syscall_user_gs_base();
+            let saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), gs_now);
+            {
+                let mut g = GLOBAL_PREEMPT_SCHED.lock();
+                if let Some(sched) = g.as_mut() {
+                    let cur = sched.current_idx;
+                    if let Some(next_idx) = sched.next_ready_after(cur) {
+                        sched.tasks[cur].ctx = saved;
+                        sched.tasks[cur].state = SchedProcState::SleepingUntilNs(deadline);
+                        sched.current_idx = next_idx;
+                        sched.tasks[next_idx].state = SchedProcState::Running;
+                        sched.context_switches += 1;
+                        return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
+                    }
+                }
+            }
+            while monotonic_ns() < deadline {
+                core::hint::spin_loop();
+            }
+            return SyscallAction::ReturnToUser(0);
         }
         XnuSyscall::UnixBsd(SYS_BSDTHREAD_CREATE) => {
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
@@ -315,12 +491,19 @@ fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     };
 
     let mut local = SyscallStats::default();
-    let act = router.dispatch(&proc, frame, &mut local);
+    let mut act = router.dispatch(&proc, frame, &mut local);
     if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
         sched.stats.mach_traps += local.mach_traps;
         sched.stats.bsd_syscalls += local.bsd_syscalls;
         sched.stats.mdep_traps += local.mdep_traps;
         sched.stats.spawned_children += local.spawned_children;
+        if let SyscallAction::SwitchToRing3Context(ref mut new_ctx) = act {
+            if matches!(decoded, XnuSyscall::UnixBsd(SYS_EXECVE)) {
+                new_ctx.rflags |= 0x200; // Keep LAPIC preemptive interrupts enabled after execve!
+                let cur = sched.current_idx;
+                sched.tasks[cur].ctx = *new_ctx;
+            }
+        }
     }
     act
 }
