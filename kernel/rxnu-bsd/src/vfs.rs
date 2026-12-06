@@ -627,7 +627,6 @@ impl FdTable {
         if (desc.flags & 0x3) == O_WRONLY {
             return Err(Errno::Ebadf);
         }
-        let nonblock = (desc.flags & O_NONBLOCK) != 0;
         match &desc.entry {
             VfsEntry::RegularFile(norm, buf) => {
                 let g = buf.lock();
@@ -638,11 +637,12 @@ impl FdTable {
             VfsEntry::PipeRead(pipe) => pipe.read(dst),
             VfsEntry::PtyMaster(pty) => pty.read_master(dst),
             VfsEntry::PtySlave(pty) => pty.read_slave(dst),
-            VfsEntry::Socket(sid) => match self.vfs.net_stack.recvfrom(*sid, dst) {
-                Ok((0, _)) if nonblock => Err(Errno::Eagain),
-                Ok((n, _)) => Ok(n),
-                Err(e) => Err(Errno::from_net_error(e)),
-            },
+            VfsEntry::Socket(sid) => self
+                .vfs
+                .net_stack
+                .recvfrom(*sid, dst)
+                .map(|(n, _)| n)
+                .map_err(Errno::from_net_error),
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::CharConsole | VfsEntry::CharNull => Ok(0),
             VfsEntry::Directory(_) | VfsEntry::Kqueue(_) | VfsEntry::PipeWrite(_) => {

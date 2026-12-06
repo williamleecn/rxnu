@@ -5,6 +5,7 @@ members = [
     "bin-uname",
     "bin-rxsh",
     "bin-net-hid",
+    "bin-rxsshd",
 ]
 
 [profile.release]

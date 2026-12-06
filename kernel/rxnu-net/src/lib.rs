@@ -1,13 +1,17 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-net` — 100% `#![forbid(unsafe_code)]` Pure-Rust Network Stack (`Ethernet II` + `ARP` +
-//! `IPv4` + `ICMPv4` + `UDP` + `TCP` 3-way handshake/stream state machine) and Darwin `AF_INET`
-//! BSD Socket engine (`SOCK_STREAM` / `SOCK_DGRAM`).
+//! `rxnu-net` (v2.0.0) — 100% `#![forbid(unsafe_code)]` Production-Grade Pure-Rust Network Stack:
+//! - `Ethernet II` + `ARP` + `IPv4` + `ICMPv4` + `UDP`
+//! - `TCP` 3-way handshake, Sliding Window (`snd_una`/`snd_wnd`/`rcv_wnd`), Out-of-Order Reassembly
+//!   (`BTreeMap<u32, Vec<u8>>`), and RFC 6298 Jacobson/Karels Adaptive `RTO` Retransmission Queue
+//! - RFC 1035 UDP `DNS` Query/Response Wire Codec (with `0xC0` label compression pointers)
+//! - Darwin `AF_INET` BSD Socket engine (`SOCK_STREAM` / `SOCK_DGRAM`, `O_NONBLOCK` `EAGAIN`, `poll`/`kqueue`).
 
 extern crate alloc;
 
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use rxnu_hal::sync::IrqSpinLock;
@@ -28,6 +32,11 @@ pub const TCP_SYN: u8 = 0x02;
 pub const TCP_RST: u8 = 0x04;
 pub const TCP_PSH: u8 = 0x08;
 pub const TCP_ACK: u8 = 0x10;
+
+pub const DEFAULT_TCP_WINDOW: usize = 65535;
+pub const INITIAL_RTO_US: u64 = 200_000; // 200 ms initial RFC 6298 RTO
+pub const MIN_RTO_US: u64 = 50_000;      // 50 ms floor
+pub const MAX_RTO_US: u64 = 3_000_000;   // 3 s ceiling
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetError {
@@ -112,6 +121,164 @@ pub fn transport_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, segment: 
     }
 }
 
+/// Encodes an RFC 1035 DNS `A` (`QTYPE=1, QCLASS=1`) standard recursive query packet!
+pub fn build_dns_a_query(tx_id: u16, hostname: &str) -> Result<Vec<u8>, NetError> {
+    if hostname.is_empty() || hostname.len() > 253 {
+        return Err(NetError::BadPacket);
+    }
+    let mut pkt = Vec::with_capacity(32 + hostname.len());
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // Flags: RD=1
+    pkt.extend_from_slice(&1u16.to_be_bytes());      // QDCOUNT = 1
+    pkt.extend_from_slice(&0u16.to_be_bytes());      // ANCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes());      // NSCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes());      // ARCOUNT = 0
+    for label in hostname.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(NetError::BadPacket);
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A (1)
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN (1)
+    Ok(pkt)
+}
+
+fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Result<(String, usize), NetError> {
+    let mut name = String::new();
+    let mut jumped = false;
+    let mut end_pos = 0usize;
+    let mut hops = 0usize;
+
+    loop {
+        if pos >= pkt.len() || hops > 32 {
+            return Err(NetError::BadPacket);
+        }
+        let len_or_ptr = pkt[pos];
+        if len_or_ptr == 0 {
+            if !jumped {
+                end_pos = pos + 1;
+            }
+            break;
+        }
+        if (len_or_ptr & 0xC0) == 0xC0 {
+            if pos + 1 >= pkt.len() {
+                return Err(NetError::BadPacket);
+            }
+            if !jumped {
+                end_pos = pos + 2;
+                jumped = true;
+            }
+            pos = (((len_or_ptr & 0x3F) as usize) << 8) | (pkt[pos + 1] as usize);
+            hops += 1;
+            continue;
+        }
+        let l = len_or_ptr as usize;
+        if pos + 1 + l > pkt.len() {
+            return Err(NetError::BadPacket);
+        }
+        let s = core::str::from_utf8(&pkt[pos + 1..pos + 1 + l]).map_err(|_| NetError::BadPacket)?;
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(s);
+        pos += 1 + l;
+        hops += 1;
+    }
+    Ok((name, end_pos))
+}
+
+/// Parses an RFC 1035 DNS `A` query, returning `(tx_id, qname)`.
+pub fn parse_dns_a_query(pkt: &[u8]) -> Result<(u16, String), NetError> {
+    if pkt.len() < 17 {
+        return Err(NetError::BadPacket);
+    }
+    let tx_id = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    if qdcount < 1 {
+        return Err(NetError::BadPacket);
+    }
+    let (qname, after_name) = skip_dns_name(pkt, 12)?;
+    if after_name + 4 > pkt.len() {
+        return Err(NetError::BadPacket);
+    }
+    let qtype = u16::from_be_bytes([pkt[after_name], pkt[after_name + 1]]);
+    if qtype != 1 {
+        return Err(NetError::BadPacket);
+    }
+    Ok((tx_id, qname))
+}
+
+/// Builds a compressed RFC 1035 DNS `A` response (`0xC00C` name pointer) for `hostname -> ipv4`!
+pub fn build_dns_a_response(
+    tx_id: u16,
+    hostname: &str,
+    ipv4: [u8; 4],
+    ttl_secs: u32,
+) -> Result<Vec<u8>, NetError> {
+    let mut pkt = build_dns_a_query(tx_id, hostname)?;
+    pkt[2..4].copy_from_slice(&0x8180u16.to_be_bytes()); // QR=1, RD=1, RA=1, RCODE=0
+    pkt[6..8].copy_from_slice(&1u16.to_be_bytes());      // ANCOUNT = 1
+    // Answer RR using RFC 1035 `0xC00C` label compression pointer to Question @ +12!
+    pkt.extend_from_slice(&0xC00Cu16.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // TYPE = A (1)
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // CLASS = IN (1)
+    pkt.extend_from_slice(&ttl_secs.to_be_bytes());
+    pkt.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH = 4
+    pkt.extend_from_slice(&ipv4);
+    Ok(pkt)
+}
+
+/// Parses an RFC 1035 DNS response packet (including `0xC0` compressed names) and extracts `(tx_id, ipv4)`!
+pub fn parse_dns_a_response(pkt: &[u8]) -> Result<(u16, [u8; 4]), NetError> {
+    if pkt.len() < 12 {
+        return Err(NetError::BadPacket);
+    }
+    let tx_id = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    if (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return Err(NetError::BadPacket);
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let (_, next) = skip_dns_name(pkt, pos)?;
+        if next + 4 > pkt.len() {
+            return Err(NetError::BadPacket);
+        }
+        pos = next + 4;
+    }
+    for _ in 0..ancount {
+        let (_, next) = skip_dns_name(pkt, pos)?;
+        if next + 10 > pkt.len() {
+            return Err(NetError::BadPacket);
+        }
+        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+        let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
+        let rdata_off = next + 10;
+        if rdata_off + rdlen > pkt.len() {
+            return Err(NetError::BadPacket);
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            return Ok((
+                tx_id,
+                [
+                    pkt[rdata_off],
+                    pkt[rdata_off + 1],
+                    pkt[rdata_off + 2],
+                    pkt[rdata_off + 3],
+                ],
+            ));
+        }
+        pos = rdata_off + rdlen;
+    }
+    Err(NetError::BadPacket)
+}
+
 /// Builds a 42-byte Ethernet II + ARP Request (`Who has target_ip? Tell sender_ip`).
 pub fn build_ethernet_arp_request(
     sender_mac: [u8; 6],
@@ -119,15 +286,14 @@ pub fn build_ethernet_arp_request(
     target_ip: [u8; 4],
 ) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(42);
-    pkt.extend_from_slice(&[0xFF; 6]); // Broadcast dst MAC
+    pkt.extend_from_slice(&[0xFF; 6]);
     pkt.extend_from_slice(&sender_mac);
     pkt.extend_from_slice(&ETHERTYPE_ARP.to_be_bytes());
-    // ARP payload (28 bytes)
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // HTYPE = Ethernet (1)
-    pkt.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes()); // PTYPE = IPv4
-    pkt.push(6); // HLEN
-    pkt.push(4); // PLEN
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // OPER = Request (1)
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    pkt.push(6);
+    pkt.push(4);
+    pkt.extend_from_slice(&1u16.to_be_bytes());
     pkt.extend_from_slice(&sender_mac);
     pkt.extend_from_slice(&sender_ip);
     pkt.extend_from_slice(&[0u8; 6]);
@@ -242,7 +408,7 @@ pub fn build_ipv4_packet(
     ip[0] = 0x45;
     ip[2..4].copy_from_slice(&total_len.to_be_bytes());
     ip[4..6].copy_from_slice(&id.to_be_bytes());
-    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
     ip[8] = 64;
     ip[9] = proto;
     ip[12..16].copy_from_slice(&src_ip);
@@ -306,7 +472,7 @@ pub fn build_tcp_segment(
     seg[2..4].copy_from_slice(&dst_port.to_be_bytes());
     seg[4..8].copy_from_slice(&seq.to_be_bytes());
     seg[8..12].copy_from_slice(&ack.to_be_bytes());
-    seg[12] = 5 << 4; // data offset = 5 * 4 = 20 bytes
+    seg[12] = 5 << 4;
     seg[13] = flags;
     seg[14..16].copy_from_slice(&window.to_be_bytes());
     seg[20..].copy_from_slice(payload);
@@ -326,24 +492,110 @@ pub enum TcpState {
     FinWait1,
 }
 
+#[derive(Debug, Clone)]
+struct UnackedTcpSegment {
+    seq_end: u32,
+    sent_ts_us: u64,
+    deadline_us: u64,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    raw_tcp: Vec<u8>,
+}
+
 #[derive(Debug)]
 struct SocketEntry {
     sock_type: i32,
     local: Option<SockAddrIn>,
     remote: Option<SockAddrIn>,
     tcp_state: TcpState,
+    snd_una: u32,
     snd_nxt: u32,
+    snd_wnd: u16,
     rcv_nxt: u32,
+    rcv_wnd: u16,
+    srtt_us: u64,
+    rttvar_us: u64,
+    rto_us: u64,
+    unacked_queue: VecDeque<UnackedTcpSegment>,
+    ooo_segments: BTreeMap<u32, Vec<u8>>,
     accept_queue: VecDeque<u32>,
     rx_stream: VecDeque<u8>,
     rx_dgrams: VecDeque<(SockAddrIn, Vec<u8>)>,
     eof: bool,
 }
 
+impl SocketEntry {
+    fn new(id: u32, sock_type: i32) -> Self {
+        let iss = 0x1000_0000u32.wrapping_add(id.wrapping_mul(0x1_0000));
+        Self {
+            sock_type,
+            local: None,
+            remote: None,
+            tcp_state: TcpState::Closed,
+            snd_una: iss,
+            snd_nxt: iss,
+            snd_wnd: DEFAULT_TCP_WINDOW as u16,
+            rcv_nxt: 0,
+            rcv_wnd: DEFAULT_TCP_WINDOW as u16,
+            srtt_us: 0,
+            rttvar_us: 0,
+            rto_us: INITIAL_RTO_US,
+            unacked_queue: VecDeque::new(),
+            ooo_segments: BTreeMap::new(),
+            accept_queue: VecDeque::new(),
+            rx_stream: VecDeque::new(),
+            rx_dgrams: VecDeque::new(),
+            eof: false,
+        }
+    }
+
+    fn update_rcv_wnd(&mut self) {
+        self.rcv_wnd = DEFAULT_TCP_WINDOW.saturating_sub(self.rx_stream.len()) as u16;
+    }
+
+    /// RFC 6298 Jacobson/Karels adaptive RTO estimator!
+    fn record_ack_and_update_rto(&mut self, ack: u32, now_us: u64) {
+        let mut rtt_sample: Option<u64> = None;
+        while let Some(front) = self.unacked_queue.front() {
+            let diff = ack.wrapping_sub(front.seq_end) as i32;
+            if diff >= 0 {
+                let seg = self.unacked_queue.pop_front().unwrap();
+                rtt_sample = Some(now_us.saturating_sub(seg.sent_ts_us).max(50));
+            } else {
+                break;
+            }
+        }
+        if ack.wrapping_sub(self.snd_una) as i32 > 0 {
+            self.snd_una = ack;
+        }
+        if let Some(r) = rtt_sample {
+            if self.srtt_us == 0 {
+                self.srtt_us = r;
+                self.rttvar_us = r / 2;
+            } else {
+                let delta = self.srtt_us.abs_diff(r);
+                self.rttvar_us = (3 * self.rttvar_us + delta) / 4;
+                self.srtt_us = (7 * self.srtt_us + r) / 8;
+            }
+            let rto = self.srtt_us + (4 * self.rttvar_us).max(1_000);
+            self.rto_us = rto.clamp(MIN_RTO_US, MAX_RTO_US);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TcpTransportMetrics {
+    pub ooo_buffered: u64,
+    pub ooo_reassembled: u64,
+    pub retransmissions: u64,
+}
+
 struct NetStackInner {
     next_sock_id: u32,
     ephemeral_port: u16,
     ip_ident: u16,
+    clock_us: u64,
+    drop_next_tx_once: bool,
     local_mac: [u8; 6],
     local_ip: [u8; 4],
     arp_cache: BTreeMap<[u8; 4], [u8; 6]>,
@@ -351,6 +603,7 @@ struct NetStackInner {
     nic_tx_queue: VecDeque<Vec<u8>>,
     packets_routed: u64,
     tcp_handshakes_completed: u64,
+    tcp_metrics: TcpTransportMetrics,
 }
 
 /// Thread-safe Network Stack + BSD Socket Table (`AF_INET` TCP & UDP + ARP cache + NIC TX/RX queues).
@@ -367,6 +620,8 @@ impl NetStack {
                 next_sock_id: 1,
                 ephemeral_port: 49152,
                 ip_ident: 1,
+                clock_us: 1_000,
+                drop_next_tx_once: false,
                 local_mac,
                 local_ip,
                 arp_cache: arp,
@@ -374,6 +629,7 @@ impl NetStack {
                 nic_tx_queue: VecDeque::new(),
                 packets_routed: 0,
                 tcp_handshakes_completed: 0,
+                tcp_metrics: TcpTransportMetrics::default(),
             }),
         }
     }
@@ -400,6 +656,7 @@ impl NetStack {
     pub fn ingest_ethernet_frame(&self, frame: &[u8]) -> Result<ParsedEthEvent, NetError> {
         let ev = parse_ethernet_frame(frame)?;
         let mut g = self.inner.lock();
+        g.clock_us += 250;
         match ev {
             ParsedEthEvent::ArpReply {
                 sender_mac,
@@ -420,6 +677,75 @@ impl NetStack {
         Ok(ev)
     }
 
+    /// Injects a raw TCP segment directly into the IPv4/TCP state machine (used for out-of-order segment tests!).
+    pub fn inject_tcp_segment(
+        &self,
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        tcp_seg: &[u8],
+    ) -> Result<(), NetError> {
+        let mut g = self.inner.lock();
+        g.clock_us += 250;
+        Self::deliver_ipv4_locked(&mut g, src_ip, dst_ip, IPPROTO_TCP, tcp_seg)
+    }
+
+    /// Arms a deterministic single-packet loss fault on the next outgoing TCP data segment to test RTO retransmission!
+    pub fn set_drop_next_tx_once(&self) {
+        self.inner.lock().drop_next_tx_once = true;
+    }
+
+    /// Advances the TCP retransmission clock to `now_us`, retransmitting any unacknowledged segments
+    /// whose adaptive `RTO` deadline has expired with exponential backoff!
+    pub fn poll_retransmit_timers(&self, now_us: u64) -> usize {
+        let mut g = self.inner.lock();
+        if now_us > g.clock_us {
+            g.clock_us = now_us;
+        }
+        let cur_us = g.clock_us;
+        let mut due_list: Vec<([u8; 4], [u8; 4], Vec<u8>)> = Vec::new();
+
+        for sock in g.sockets.values_mut() {
+            if sock.unacked_queue.is_empty() {
+                continue;
+            }
+            let next_rto = (sock.rto_us * 2).min(MAX_RTO_US);
+            let mut fired_on_sock = false;
+            for seg in &mut sock.unacked_queue {
+                if cur_us >= seg.deadline_us {
+                    seg.deadline_us = cur_us + next_rto;
+                    due_list.push((seg.src_ip, seg.dst_ip, seg.raw_tcp.clone()));
+                    fired_on_sock = true;
+                }
+            }
+            if fired_on_sock {
+                sock.rto_us = next_rto;
+            }
+        }
+
+        let count = due_list.len();
+        g.tcp_metrics.retransmissions += count as u64;
+        for (sip, dip, raw_tcp) in due_list {
+            let _ = Self::route_ipv4_locked(&mut g, sip, dip, IPPROTO_TCP, &raw_tcp);
+        }
+        count
+    }
+
+    pub fn socket_tcp_info(&self, sid: u32) -> Option<(u16, u16, u64, u64, usize)> {
+        let g = self.inner.lock();
+        let s = g.sockets.get(&sid)?;
+        Some((
+            s.snd_wnd,
+            s.rcv_wnd,
+            s.srtt_us,
+            s.rto_us,
+            s.unacked_queue.len(),
+        ))
+    }
+
+    pub fn tcp_transport_metrics(&self) -> TcpTransportMetrics {
+        self.inner.lock().tcp_metrics
+    }
+
     pub fn stats(&self) -> (u64, u64) {
         let g = self.inner.lock();
         (g.packets_routed, g.tcp_handshakes_completed)
@@ -435,21 +761,7 @@ impl NetStack {
         let mut g = self.inner.lock();
         let id = g.next_sock_id;
         g.next_sock_id += 1;
-        g.sockets.insert(
-            id,
-            SocketEntry {
-                sock_type,
-                local: None,
-                remote: None,
-                tcp_state: TcpState::Closed,
-                snd_nxt: 0x1000_0000 + id * 0x10000,
-                rcv_nxt: 0,
-                accept_queue: VecDeque::new(),
-                rx_stream: VecDeque::new(),
-                rx_dgrams: VecDeque::new(),
-                eof: false,
-            },
-        );
+        g.sockets.insert(id, SocketEntry::new(id, sock_type));
         Ok(id)
     }
 
@@ -462,9 +774,10 @@ impl NetStack {
             addr.port = g.ephemeral_port;
             g.ephemeral_port = g.ephemeral_port.wrapping_add(1);
         }
-        let conflict = g.sockets.values().any(|s| {
-            s.local == Some(addr) && s.tcp_state == TcpState::Listen
-        });
+        let conflict = g
+            .sockets
+            .values()
+            .any(|s| s.local == Some(addr) && s.tcp_state == TcpState::Listen);
         if conflict {
             return Err(NetError::AddrInUse);
         }
@@ -491,7 +804,7 @@ impl NetStack {
         } else {
             g.local_ip
         };
-        let (sock_type, local_addr, syn_seq) = {
+        let (sock_type, local_addr, syn_seq, rcv_wnd) = {
             let sock = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
             if sock.local.is_none() {
                 sock.local = Some(SockAddrIn {
@@ -507,7 +820,7 @@ impl NetStack {
                 sock.tcp_state = TcpState::SynSent;
                 sock.snd_nxt = sock.snd_nxt.wrapping_add(1);
             }
-            (st, la, seq)
+            (st, la, seq, sock.rcv_wnd)
         };
         if local_addr.port == eph {
             g.ephemeral_port = g.ephemeral_port.wrapping_add(1);
@@ -516,7 +829,6 @@ impl NetStack {
             return Ok(());
         }
 
-        // Transmit real RFC 793 `SYN` TCP segment through IPv4 router!
         let syn_seg = build_tcp_segment(
             local_addr.ip,
             dst.ip,
@@ -525,7 +837,7 @@ impl NetStack {
             syn_seq,
             0,
             TCP_SYN,
-            65535,
+            rcv_wnd,
             &[],
         );
         Self::route_ipv4_locked(&mut g, local_addr.ip, dst.ip, IPPROTO_TCP, &syn_seg)?;
@@ -564,9 +876,12 @@ impl NetStack {
         dst_override: Option<SockAddrIn>,
     ) -> Result<usize, NetError> {
         let mut g = self.inner.lock();
+        g.clock_us += 500;
+        let now_us = g.clock_us;
         let eph = g.ephemeral_port;
         let def_ip = g.local_ip;
-        let (sock_type, local_addr, dst_addr, seq, ack) = {
+
+        let (sock_type, local_addr, dst_addr, seq, ack, rcv_wnd, rto_us) = {
             let sock = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
             let dst = dst_override.or(sock.remote).ok_or(NetError::NotConnected)?;
             if sock.local.is_none() {
@@ -578,14 +893,28 @@ impl NetStack {
                 sock.local = Some(SockAddrIn { ip, port: eph });
             }
             let la = sock.local.unwrap();
-            if sock.sock_type == SOCK_STREAM && sock.tcp_state != TcpState::Established {
-                return Err(NetError::NotConnected);
+            if sock.sock_type == SOCK_STREAM {
+                if sock.tcp_state != TcpState::Established {
+                    return Err(NetError::NotConnected);
+                }
+                let in_flight = sock.snd_nxt.wrapping_sub(sock.snd_una) as usize;
+                if in_flight.saturating_add(payload.len()) > (sock.snd_wnd as usize).max(1) {
+                    return Err(NetError::WouldBlock);
+                }
             }
             let sq = sock.snd_nxt;
             if sock.sock_type == SOCK_STREAM {
                 sock.snd_nxt = sock.snd_nxt.wrapping_add(payload.len() as u32);
             }
-            (sock.sock_type, la, dst, sq, sock.rcv_nxt)
+            (
+                sock.sock_type,
+                la,
+                dst,
+                sq,
+                sock.rcv_nxt,
+                sock.rcv_wnd,
+                sock.rto_us,
+            )
         };
         if local_addr.port == eph {
             g.ephemeral_port = g.ephemeral_port.wrapping_add(1);
@@ -609,10 +938,26 @@ impl NetStack {
                 seq,
                 ack,
                 TCP_PSH | TCP_ACK,
-                65535,
+                rcv_wnd,
                 payload,
             );
-            Self::route_ipv4_locked(&mut g, local_addr.ip, dst_addr.ip, IPPROTO_TCP, &tcp)?;
+            if !payload.is_empty() {
+                if let Some(sock) = g.sockets.get_mut(&sid) {
+                    sock.unacked_queue.push_back(UnackedTcpSegment {
+                        seq_end: seq.wrapping_add(payload.len() as u32),
+                        sent_ts_us: now_us,
+                        deadline_us: now_us + rto_us,
+                        src_ip: local_addr.ip,
+                        dst_ip: dst_addr.ip,
+                        raw_tcp: tcp.clone(),
+                    });
+                }
+            }
+            if g.drop_next_tx_once {
+                g.drop_next_tx_once = false;
+            } else {
+                Self::route_ipv4_locked(&mut g, local_addr.ip, dst_addr.ip, IPPROTO_TCP, &tcp)?;
+            }
         }
         Ok(payload.len())
     }
@@ -640,6 +985,7 @@ impl NetStack {
             for slot in dst.iter_mut().take(n) {
                 *slot = sock.rx_stream.pop_front().unwrap();
             }
+            sock.update_rcv_wnd();
             Ok((n, sock.remote))
         }
     }
@@ -654,12 +1000,18 @@ impl NetStack {
                 sock.tcp_state = TcpState::FinWait1;
                 let seq = sock.snd_nxt;
                 sock.snd_nxt = sock.snd_nxt.wrapping_add(1);
-                Some((sock.local.unwrap(), sock.remote.unwrap(), seq, sock.rcv_nxt))
+                Some((
+                    sock.local.unwrap(),
+                    sock.remote.unwrap(),
+                    seq,
+                    sock.rcv_nxt,
+                    sock.rcv_wnd,
+                ))
             } else {
                 None
             }
         };
-        if let Some((la, ra, seq, ack)) = fin_info {
+        if let Some((la, ra, seq, ack, wnd)) = fin_info {
             let fin = build_tcp_segment(
                 la.ip,
                 ra.ip,
@@ -668,7 +1020,7 @@ impl NetStack {
                 seq,
                 ack,
                 TCP_FIN | TCP_ACK,
-                65535,
+                wnd,
                 &[],
             );
             let _ = Self::route_ipv4_locked(&mut g, la.ip, ra.ip, IPPROTO_TCP, &fin);
@@ -679,7 +1031,7 @@ impl NetStack {
         Ok(())
     }
 
-    /// Returns `(readable_items_or_bytes, is_writable)` for `kqueue` `EVFILT_READ` / `EVFILT_WRITE`!
+    /// Returns `(readable_items_or_bytes, is_writable)` for `poll` and `kqueue` `EVFILT_READ` / `EVFILT_WRITE`!
     pub fn poll_readiness(&self, sid: u32) -> (usize, bool) {
         let g = self.inner.lock();
         let Some(sock) = g.sockets.get(&sid) else {
@@ -696,7 +1048,8 @@ impl NetStack {
             } else {
                 usize::from(sock.eof)
             };
-            let w = sock.tcp_state == TcpState::Established;
+            let in_flight = sock.snd_nxt.wrapping_sub(sock.snd_una) as usize;
+            let w = sock.tcp_state == TcpState::Established && in_flight < (sock.snd_wnd as usize);
             (r, w)
         }
     }
@@ -710,7 +1063,6 @@ impl NetStack {
     ) -> Result<(), NetError> {
         g.packets_routed += 1;
         if dst_ip[0] == 127 || dst_ip == g.local_ip {
-            // Verify full IPv4 wire serialization + header checksum even on loopback!
             let id = g.ip_ident;
             g.ip_ident = g.ip_ident.wrapping_add(1);
             let eth = build_ethernet_ipv4_frame(
@@ -811,6 +1163,7 @@ impl NetStack {
                 let ack = u32::from_be_bytes([l4[8], l4[9], l4[10], l4[11]]);
                 let doff = ((l4[12] >> 4) as usize) * 4;
                 let flags = l4[13];
+                let peer_wnd = u16::from_be_bytes([l4[14], l4[15]]);
                 if doff < 20 || doff > l4.len() {
                     return Err(NetError::BadPacket);
                 }
@@ -824,7 +1177,6 @@ impl NetStack {
                     port: dport,
                 };
 
-                // 1. Exact connected 4-tuple match first (`SynSent`, `SynReceived`, `Established`, `FinWait1`)
                 let connected_sid = g
                     .sockets
                     .iter()
@@ -837,12 +1189,23 @@ impl NetStack {
                     .map(|(&id, _)| id);
 
                 if let Some(cid) = connected_sid {
+                    g.clock_us += 150;
+                    let now_us = g.clock_us;
                     let mut reply_seg: Option<Vec<u8>> = None;
                     let mut completed_accept_for_listener = false;
+                    let mut ooo_buf_inc = 0u64;
+                    let mut ooo_reasm_inc = 0u64;
                     {
                         let sock = g.sockets.get_mut(&cid).unwrap();
+                        sock.snd_wnd = peer_wnd;
+                        if (flags & TCP_ACK) != 0 {
+                            sock.record_ack_and_update_rto(ack, now_us);
+                        }
+
                         match sock.tcp_state {
-                            TcpState::SynSent if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) => {
+                            TcpState::SynSent
+                                if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) =>
+                            {
                                 sock.rcv_nxt = seq.wrapping_add(1);
                                 sock.tcp_state = TcpState::Established;
                                 reply_seg = Some(build_tcp_segment(
@@ -853,18 +1216,41 @@ impl NetStack {
                                     sock.snd_nxt,
                                     sock.rcv_nxt,
                                     TCP_ACK,
-                                    65535,
+                                    sock.rcv_wnd,
                                     &[],
                                 ));
                             }
-                            TcpState::SynReceived if (flags & TCP_ACK) != 0 && ack == sock.snd_nxt => {
+                            TcpState::SynReceived
+                                if (flags & TCP_ACK) != 0 && ack == sock.snd_nxt =>
+                            {
                                 sock.tcp_state = TcpState::Established;
                                 completed_accept_for_listener = true;
                             }
                             TcpState::Established | TcpState::FinWait1 => {
-                                if !data.is_empty() && seq == sock.rcv_nxt {
-                                    sock.rx_stream.extend(data.iter().copied());
-                                    sock.rcv_nxt = sock.rcv_nxt.wrapping_add(data.len() as u32);
+                                if !data.is_empty() {
+                                    let seq_delta = seq.wrapping_sub(sock.rcv_nxt) as i32;
+                                    if seq_delta == 0 {
+                                        sock.rx_stream.extend(data.iter().copied());
+                                        sock.rcv_nxt = sock.rcv_nxt.wrapping_add(data.len() as u32);
+                                        // Drain contiguous Out-of-Order segments!
+                                        while let Some(contig) =
+                                            sock.ooo_segments.remove(&sock.rcv_nxt)
+                                        {
+                                            sock.rcv_nxt =
+                                                sock.rcv_nxt.wrapping_add(contig.len() as u32);
+                                            sock.rx_stream.extend(contig);
+                                            ooo_reasm_inc += 1;
+                                        }
+                                        sock.update_rcv_wnd();
+                                    } else if seq_delta > 0
+                                        && (seq_delta as usize) < (sock.rcv_wnd as usize)
+                                    {
+                                        // Out-of-order segment: buffer in `ooo_segments` & emit duplicate ACK!
+                                        sock.ooo_segments.entry(seq).or_insert_with(|| {
+                                            ooo_buf_inc += 1;
+                                            data.to_vec()
+                                        });
+                                    }
                                     reply_seg = Some(build_tcp_segment(
                                         dst_ip,
                                         src_ip,
@@ -873,7 +1259,7 @@ impl NetStack {
                                         sock.snd_nxt,
                                         sock.rcv_nxt,
                                         TCP_ACK,
-                                        65535,
+                                        sock.rcv_wnd,
                                         &[],
                                     ));
                                 }
@@ -893,7 +1279,7 @@ impl NetStack {
                                         sock.snd_nxt,
                                         sock.rcv_nxt,
                                         TCP_ACK,
-                                        65535,
+                                        sock.rcv_wnd,
                                         &[],
                                     ));
                                 }
@@ -901,6 +1287,9 @@ impl NetStack {
                             _ => {}
                         }
                     }
+                    g.tcp_metrics.ooo_buffered += ooo_buf_inc;
+                    g.tcp_metrics.ooo_reassembled += ooo_reasm_inc;
+
                     if completed_accept_for_listener {
                         g.tcp_handshakes_completed += 1;
                         if let Some(ls) = g.sockets.values_mut().find(|s| {
@@ -917,7 +1306,6 @@ impl NetStack {
                     return Ok(());
                 }
 
-                // 2. Fallback to `Listen` socket on `(dst_sa)` when `SYN` arrives!
                 if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
                     let has_listener = g.sockets.values().any(|s| {
                         s.sock_type == SOCK_STREAM
@@ -927,23 +1315,18 @@ impl NetStack {
                     if has_listener {
                         let new_id = g.next_sock_id;
                         g.next_sock_id += 1;
-                        let iss = 0x2000_0000 + new_id * 0x10000;
+                        let iss = 0x2000_0000u32.wrapping_add(new_id.wrapping_mul(0x1_0000));
                         let rcv_nxt = seq.wrapping_add(1);
-                        g.sockets.insert(
-                            new_id,
-                            SocketEntry {
-                                sock_type: SOCK_STREAM,
-                                local: Some(dst_sa),
-                                remote: Some(peer_sa),
-                                tcp_state: TcpState::SynReceived,
-                                snd_nxt: iss.wrapping_add(1),
-                                rcv_nxt,
-                                accept_queue: VecDeque::new(),
-                                rx_stream: VecDeque::new(),
-                                rx_dgrams: VecDeque::new(),
-                                eof: false,
-                            },
-                        );
+                        let mut srv_sock = SocketEntry::new(new_id, SOCK_STREAM);
+                        srv_sock.local = Some(dst_sa);
+                        srv_sock.remote = Some(peer_sa);
+                        srv_sock.tcp_state = TcpState::SynReceived;
+                        srv_sock.snd_una = iss;
+                        srv_sock.snd_nxt = iss.wrapping_add(1);
+                        srv_sock.snd_wnd = peer_wnd;
+                        srv_sock.rcv_nxt = rcv_nxt;
+                        g.sockets.insert(new_id, srv_sock);
+
                         let syn_ack = build_tcp_segment(
                             dst_ip,
                             src_ip,
@@ -952,7 +1335,7 @@ impl NetStack {
                             iss,
                             rcv_nxt,
                             TCP_SYN | TCP_ACK,
-                            65535,
+                            DEFAULT_TCP_WINDOW as u16,
                             &[],
                         );
                         Self::route_ipv4_locked(g, dst_ip, src_ip, IPPROTO_TCP, &syn_ack)?;
@@ -1031,25 +1414,116 @@ mod tests {
         let (accepted, peer) = stack.accept(srv).unwrap();
         assert_eq!(peer.ip, [127, 0, 0, 1]);
 
-        // Client -> Server stream
         stack.sendto(cli, b"GET / HTTP/1.0\r\n\r\n", None).unwrap();
         assert_eq!(stack.poll_readiness(accepted), (18, true));
         let mut req = [0u8; 64];
         let (rn, _) = stack.recvfrom(accepted, &mut req).unwrap();
         assert_eq!(&req[..rn], b"GET / HTTP/1.0\r\n\r\n");
 
-        // Server -> Client stream + FIN close
         stack.sendto(accepted, b"HTTP/1.0 200 OK", None).unwrap();
         stack.shutdown_or_close(accepted, true).unwrap();
 
         let mut resp = [0u8; 64];
-        let ( cn, _) = stack.recvfrom(cli, &mut resp).unwrap();
+        let (cn, _) = stack.recvfrom(cli, &mut resp).unwrap();
         assert_eq!(&resp[..cn], b"HTTP/1.0 200 OK");
-        // Next read observes clean TCP FIN EOF (`0` bytes)!
         let (eof_n, _) = stack.recvfrom(cli, &mut resp).unwrap();
         assert_eq!(eof_n, 0);
 
         let (routed, handshakes) = stack.stats();
         assert!(routed >= 7 && handshakes == 1);
+    }
+
+    #[test]
+    fn test_tcp_sliding_window_ooo_reassembly_and_rto_retransmit() {
+        let stack = NetStack::new([0x52, 0x54, 0x00, 0x14, 0x20, 0x00], [10, 0, 2, 15]);
+        let srv = stack.socket(AF_INET, SOCK_STREAM).unwrap();
+        let srv_addr = SockAddrIn {
+            ip: [127, 0, 0, 1],
+            port: 2222,
+        };
+        stack.bind(srv, srv_addr).unwrap();
+        stack.listen(srv).unwrap();
+
+        let cli = stack.socket(AF_INET, SOCK_STREAM).unwrap();
+        stack.connect(cli, srv_addr).unwrap();
+        let (acc, cli_peer) = stack.accept(srv).unwrap();
+
+        // 1. Test Adaptive RTO Retransmission on packet loss!
+        stack.set_drop_next_tx_once();
+        stack.sendto(cli, b"PART0_", None).unwrap();
+        let (_, _, _, _, unacked_before) = stack.socket_tcp_info(cli).unwrap();
+        assert_eq!(unacked_before, 1);
+        assert_eq!(stack.poll_readiness(acc).0, 0);
+
+        let retrans_cnt = stack.poll_retransmit_timers(500_000);
+        assert_eq!(retrans_cnt, 1);
+        let (_, _, srtt, _, unacked_after) = stack.socket_tcp_info(cli).unwrap();
+        assert_eq!(unacked_after, 0);
+        assert!(srtt > 0);
+
+        // 2. Test Out-of-Order TCP Segment Reassembly (`seq+12`, then `seq+6`, then `seq+0`)!
+        let rcv_base = stack.inner.lock().sockets.get(&acc).unwrap().rcv_nxt;
+        let seg_c = build_tcp_segment(
+            cli_peer.ip,
+            srv_addr.ip,
+            cli_peer.port,
+            srv_addr.port,
+            rcv_base + 12,
+            0,
+            TCP_PSH | TCP_ACK,
+            65535,
+            b"PART3!",
+        );
+        let seg_b = build_tcp_segment(
+            cli_peer.ip,
+            srv_addr.ip,
+            cli_peer.port,
+            srv_addr.port,
+            rcv_base + 6,
+            0,
+            TCP_PSH | TCP_ACK,
+            65535,
+            b"PART2_",
+        );
+        let seg_a = build_tcp_segment(
+            cli_peer.ip,
+            srv_addr.ip,
+            cli_peer.port,
+            srv_addr.port,
+            rcv_base,
+            0,
+            TCP_PSH | TCP_ACK,
+            65535,
+            b"PART1_",
+        );
+        stack.inject_tcp_segment(cli_peer.ip, srv_addr.ip, &seg_c).unwrap();
+        stack.inject_tcp_segment(cli_peer.ip, srv_addr.ip, &seg_b).unwrap();
+        // Before `seg_a` arrives, only `"PART0_"` (6 bytes) is readable!
+        assert_eq!(stack.poll_readiness(acc).0, 6);
+
+        stack.inject_tcp_segment(cli_peer.ip, srv_addr.ip, &seg_a).unwrap();
+        // Now all 4 segments (`24` bytes) are contiguously reassembled!
+        assert_eq!(stack.poll_readiness(acc).0, 24);
+        let mut out = [0u8; 32];
+        let (n, _) = stack.recvfrom(acc, &mut out).unwrap();
+        assert_eq!(&out[..n], b"PART0_PART1_PART2_PART3!");
+
+        let m = stack.tcp_transport_metrics();
+        assert_eq!(m.ooo_buffered, 2);
+        assert_eq!(m.ooo_reassembled, 2);
+        assert_eq!(m.retransmissions, 1);
+    }
+
+    #[test]
+    fn test_rfc1035_dns_wire_query_and_compressed_response() {
+        let q = build_dns_a_query(0x4D14, "rxnu-q35.local").unwrap();
+        let (qid, qname) = parse_dns_a_query(&q).unwrap();
+        assert_eq!(qid, 0x4D14);
+        assert_eq!(qname, "rxnu-q35.local");
+
+        let resp = build_dns_a_response(qid, &qname, [10, 0, 2, 15], 300).unwrap();
+        let (rid, ip) = parse_dns_a_response(&resp).unwrap();
+        assert_eq!(rid, 0x4D14);
+        assert_eq!(ip, [10, 0, 2, 15]);
     }
 }

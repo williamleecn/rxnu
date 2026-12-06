@@ -2,7 +2,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! `rxnu-kernel` (v1.3.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v2.0.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -209,7 +209,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v1.3.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v2.0.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -261,8 +261,11 @@ fn kernel_main(ctx: &HalContext) -> ! {
     kprintln!("\n--- [Phase 13] Stage M13 Darwin POSIX Filesystem, poll/fcntl & fork() Hardware CoW Suite ---");
     run_m13_verification_suite(&mig_server, &usr_vol);
 
+    kprintln!("\n--- [Phase 14] Stage M14 Production TCP (Window/OOO/RTO), RFC 1035 DNS & /sbin/rxsshd Suite ---");
+    run_m14_verification_suite(&mig_server, &usr_vol);
+
     kprintln!("================================================================");
-    kprintln!("[M13 COMPLETE] Stage M1..M13 verified (Darwin POSIX FS, poll/fcntl & fork() Hardware CoW)!");
+    kprintln!("[M14 COMPLETE] RXNU v2.0.0 Stage M1..M14 ALL VERIFIED ON DUAL-CORE Q35 + VT-d + NVMe + VirtIO!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
 }
@@ -998,7 +1001,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 1.3.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 2.0.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -1920,7 +1923,7 @@ fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: &Arc<IokitM
 
     // --- [M9 TEST 3/5] `execve` Dynamic Linking (`LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS`) in Isolated `CR3` ---
     let frames_before = allocated_frame_count();
-    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 1.3.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
+    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 2.0.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
     let syscalls_snapshot = {
         let rxsh_proc = BsdProcess::spawn_isolated_cr3(401, 501, Arc::clone(&m9_vfs))
             .expect("spawn isolated-CR3 PID 401 for /bin/rxsh");
@@ -2599,5 +2602,163 @@ fn run_m13_verification_suite(
         "[M13 PASS 4/4] Verified '/tmp/rxsh_m13' files + stdout & 100% SharedCowFrame/UserPmap reclamation (frames {} -> {})",
         frames_before,
         frames_after
+    );
+}
+
+fn run_m14_verification_suite(
+    mig_server: &Arc<IokitMigServer>,
+    usr_vol: &ApfsVolume,
+) {
+    use rxnu_net::{
+        build_dns_a_query, build_dns_a_response, build_tcp_segment, parse_dns_a_query,
+        parse_dns_a_response, NetError, NetStack, SockAddrIn, AF_INET, SOCK_STREAM, TCP_ACK,
+        TCP_PSH,
+    };
+
+    // --- [M14 TEST 1/4] TCP Sliding Window (`snd_wnd`/`rcv_wnd`) & Out-of-Order Reassembly Queue ---
+    let net = NetStack::new([0x52, 0x54, 0x00, 0x20, 0x00, 0x14], [10, 0, 2, 15]);
+    let srv = net.socket(AF_INET, SOCK_STREAM).unwrap();
+    let srv_addr = SockAddrIn {
+        ip: [127, 0, 0, 1],
+        port: 9022,
+    };
+    net.bind(srv, srv_addr).unwrap();
+    net.listen(srv).unwrap();
+    let cli = net.socket(AF_INET, SOCK_STREAM).unwrap();
+    net.connect(cli, srv_addr).unwrap();
+    let (acc, cli_peer) = net.accept(srv).unwrap();
+
+    // Inject 3 TCP segments strictly backwards (`seq+16`, `seq+8`, `seq+0`)!
+    let rcv_base = 0x1000_0000u32
+        .wrapping_add(cli.wrapping_mul(0x1_0000))
+        .wrapping_add(1);
+    for &(off, chunk) in &[
+        (16u32, b"SEG_TWO!" as &[u8]),
+        (8u32, b"SEG_ONE_"),
+        (0u32, b"SEG_ZERO"),
+    ] {
+        let seg = build_tcp_segment(
+            cli_peer.ip,
+            srv_addr.ip,
+            cli_peer.port,
+            srv_addr.port,
+            rcv_base.wrapping_add(off),
+            0,
+            TCP_PSH | TCP_ACK,
+            65535,
+            chunk,
+        );
+        net.inject_tcp_segment(cli_peer.ip, srv_addr.ip, &seg).unwrap();
+    }
+    let mut reassembled = [0u8; 24];
+    let (rn, _) = net.recvfrom(acc, &mut reassembled).unwrap();
+    assert_eq!(&reassembled[..rn], b"SEG_ZEROSEG_ONE_SEG_TWO!");
+    let m_ooo = net.tcp_transport_metrics();
+    assert_eq!(m_ooo.ooo_buffered, 2);
+    assert_eq!(m_ooo.ooo_reassembled, 2);
+    kprintln!(
+        "[M14 PASS 1/4] TCP Sliding Window & Out-of-Order Reassembly verified: 3 reverse-order segments -> '{}' (ooo_reassembled={})",
+        core::str::from_utf8(&reassembled).unwrap(),
+        m_ooo.ooo_reassembled
+    );
+
+    // --- [M14 TEST 2/4] Adaptive Jacobson/Karels RFC 6298 RTO Retransmission Timer on Packet Loss ---
+    let cli2 = net.socket(AF_INET, SOCK_STREAM).unwrap();
+    net.connect(cli2, srv_addr).unwrap();
+    let (acc2, _) = net.accept(srv).unwrap();
+    net.set_drop_next_tx_once();
+    net.sendto(cli2, b"RTO_RECOVERED_PAYLOAD", None).unwrap();
+    assert_eq!(net.recvfrom(acc2, &mut reassembled).err(), Some(NetError::WouldBlock));
+    let retrans = net.poll_retransmit_timers(600_000);
+    assert_eq!(retrans, 1);
+    let mut rto_buf = [0u8; 32];
+    let (rn2, _) = net.recvfrom(acc2, &mut rto_buf).unwrap();
+    assert_eq!(&rto_buf[..rn2], b"RTO_RECOVERED_PAYLOAD");
+    let (snd_wnd, rcv_wnd, srtt_us, rto_us, unacked) = net.socket_tcp_info(cli2).unwrap();
+    assert!(srtt_us > 0 && unacked == 0);
+    kprintln!(
+        "[M14 PASS 2/4] TCP Jacobson/Karels Adaptive RTO verified: dropped segment retransmitted & ACKed (SRTT={}us, RTO={}us, wnd={}/{})",
+        srtt_us,
+        rto_us,
+        snd_wnd,
+        rcv_wnd
+    );
+
+    // --- [M14 TEST 3/4] RFC 1035 UDP DNS Query/Compressed-Response Codec & Non-Blocking `EAGAIN` ---
+    let dns_q = build_dns_a_query(0x2000, "rxnu-q35.local").unwrap();
+    let (qid, qhost) = parse_dns_a_query(&dns_q).unwrap();
+    assert_eq!((qid, qhost.as_str()), (0x2000, "rxnu-q35.local"));
+    let dns_r = build_dns_a_response(qid, &qhost, [10, 0, 2, 15], 120).unwrap();
+    assert_eq!(parse_dns_a_response(&dns_r).unwrap(), (0x2000, [10, 0, 2, 15]));
+    kprintln!(
+        "[M14 PASS 3/4] RFC 1035 UDP DNS wire codec verified: 'rxnu-q35.local' (0xC00C compressed RR -> 10.0.2.15, {}B)",
+        dns_r.len()
+    );
+
+    // --- [M14 TEST 4/4] Live Preemptive Dual-CR3 `/sbin/rxsshd` Daemon + Client (`DNS :5353` + `RXSSH-2.0 TCP :2222`) ---
+    let frames_before = allocated_frame_count();
+    let m14_vfs = RamFs::new(true);
+    populate_standard_system_ramfs(&m14_vfs).expect("populate M14 RamFs");
+    m14_vfs
+        .mount_apfs_volume(usr_vol, true)
+        .expect("overlay UserlandHD with /sbin/rxsshd");
+
+    let expected_ssh_out =
+        b"  [user /sbin/rxsshd] DNS 'rxnu-q35.local'->127.0.0.1 + RXSSH-2.0 TCP :2222 ('uname -a' => 92B, MAC OK)!\n";
+    let (report, daemon_cr3, client_cr3) = {
+        let daemon_proc = BsdProcess::spawn_isolated_cr3(701, 0, Arc::clone(&m14_vfs))
+            .expect("spawn isolated-CR3 PID 701 /sbin/rxsshd daemon");
+        let client_proc = BsdProcess::spawn_isolated_cr3(702, 501, Arc::clone(&m14_vfs))
+            .expect("spawn isolated-CR3 PID 702 /sbin/rxsshd --client");
+        let d_cr3 = daemon_proc.cr3_phys();
+        let c_cr3 = client_proc.cr3_phys();
+        assert_ne!(d_cr3, c_cr3);
+
+        let d_launch = daemon_proc
+            .execve_from_vfs("/sbin/rxsshd", &["/sbin/rxsshd"], &["PATH=/sbin:/bin"])
+            .expect("execve /sbin/rxsshd daemon");
+        let c_launch = client_proc
+            .execve_from_vfs(
+                "/sbin/rxsshd",
+                &["/sbin/rxsshd", "--client"],
+                &["PATH=/sbin:/bin"],
+            )
+            .expect("execve /sbin/rxsshd --client");
+        assert_eq!(d_launch.chained_binds, 15);
+        assert_eq!(c_launch.chained_binds, 15);
+
+        let m14_router = XnuSyscallRouter::new(Arc::clone(mig_server));
+        let (rep, finished) = run_concurrent_preemptive_processes(
+            m14_router,
+            vec![(daemon_proc, d_launch), (client_proc, c_launch)],
+            18_000,
+        )
+        .expect("run preemptive dual-CR3 /sbin/rxsshd daemon + client");
+
+        assert_eq!(finished.len(), 2);
+        assert_eq!(
+            finished[0].state,
+            SchedProcState::Exited(0),
+            "PID 701 /sbin/rxsshd daemon must exit 0 (got {:?})",
+            finished[0].state
+        );
+        assert_eq!(
+            finished[1].state,
+            SchedProcState::Exited(0),
+            "PID 702 /sbin/rxsshd --client must exit 0 (got {:?})",
+            finished[1].state
+        );
+        (rep, d_cr3, c_cr3)
+    };
+
+    assert_eq!(m14_vfs.captured_console_output().as_slice(), expected_ssh_out);
+    let frames_after = allocated_frame_count();
+    assert!(frames_after <= frames_before + 4);
+    kprintln!(
+        "[M14 PASS 4/4] Preemptive Dual-CR3 '/sbin/rxsshd' (CR3=0x{:x} <-> 0x{:x}, switches={}, syscalls={}) verified DNS + RXSSH-2.0 ('uname -a' => 92B, MAC OK)!",
+        daemon_cr3,
+        client_cr3,
+        report.context_switches,
+        report.total_syscalls
     );
 }

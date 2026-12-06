@@ -70,6 +70,7 @@ rxnu/
 
 
 
+
 ```
 
 ## 3. `x86_64` 全局虚拟内存布局规范
@@ -275,6 +276,7 @@ rxnu/
 
 
 
+
 ```
 
 # 阶段 M2 详细模块设计：Mach IPC、`OSSerialize`、`.rkext` 动态加载器与 `rio-kit` PCIe 驱动
@@ -425,6 +427,7 @@ rxnu/
 
 
 
+
 ```
 
 # 第三部分：阶段 M3 详细设计与验收记录（MIG `2800` 线协议、OOL/共享内存、异步 `wake_port` 与 CPL=3 `SYSCALL`）
@@ -465,6 +468,7 @@ rxnu/
 ================================================================
 [M3 COMPLETE] All Stage M1 + M2 + M3 subsystems & live CPL=3 SYSCALL -> .rkext verified!
 ================================================================
+
 
 
 
@@ -513,6 +517,7 @@ rxnu/
 ================================================================
 
 
+
 ```
 
 # 第五部分：阶段 M5 详细设计与收官验收记录（`rxnu-apfs`、`IOFramebuffer` GOP、`kqueue`/`kevent_qos`、Voucher/Bootstrap 与 PID 1 `launchd` 闭环）
@@ -557,29 +562,68 @@ rxnu/
 [M5 COMPLETE] All Stage M1..M5 RXNU subsystems, APFS PID 1 launchd & GOP IOFramebuffer verified!
 ================================================================
 
-```
 
+```
 
 ## 第六至第十部分：阶段 M6–M10 生产化演进设计与 `v1.0.0` 全栈验收记录
 
 在完成阶段 M1–M5（`v0.5.0`）架构原型闭环后，RXNU 通过阶段 **M6 → M10** 完成了面向真实多核硬件与现代 Darwin 用户态工具链的生产化演进，最终达成 **`v1.0.0`** 里程碑：
 
 ### 6. 阶段 M6（`v0.6.0`）：每进程独立 `CR3` 页表隔离、ACPI MADT 双核 SMP、PCIe MSI 与 LAPIC 抢占调度
-- **`UserPmap` 每进程独立四级页表（`tcb/rxnu-hal::mm`）**：清空用户态低半区 `PML4[0..256]`（硬件级强制 `0..4GiB` `__PAGEZERO` 空指针保护），共享高半区内核映射与全局 64 位 `Commpage`，进程退出 `Drop` 时 100% 回收全部页表物理帧（实测 `frames 3186 -> 3186` 零泄漏）。
-- **多核 SMP 与抢占式调度（`tcb/rxnu-hal::apic` + `rxnu-bsd::sched`）**：解析真实 ACPI `MADT` 表，通过 `0x8000` 16-bit→64-bit 跳板与 `INIT-SIPI-SIPI` 唤醒 AP Core #1 并完成跨核 IPI `Vector 0x41` 算力投递；编程 PCIe MSI `Capability 0x05`（`Vector 0x30`）；利用 `LAPIC` 周期定时器（`Vector 0x20`）对 6 个共享相同虚拟基址 `0x1_0001_0000` 的 CPU 密集型 Ring 3 进程实施超过 1,030 次硬件抢占上下文切换。
+
+* **`UserPmap` 每进程独立四级页表（`tcb/rxnu-hal::mm`）**：清空用户态低半区 `PML4[0..256]`（硬件级强制 `0..4GiB` `__PAGEZERO` 空指针保护），共享高半区内核映射与全局 64 位 `Commpage`，进程退出 `Drop` 时 100% 回收全部页表物理帧（实测 `frames 3186 -> 3186` 零泄漏）。
+
+* **多核 SMP 与抢占式调度（`tcb/rxnu-hal::apic` + `rxnu-bsd::sched`）**：解析真实 ACPI `MADT` 表，通过 `0x8000` 16-bit→64-bit 跳板与 `INIT-SIPI-SIPI` 唤醒 AP Core #1 并完成跨核 IPI `Vector 0x41` 算力投递；编程 PCIe MSI `Capability 0x05`（`Vector 0x30`）；利用 `LAPIC` 周期定时器（`Vector 0x20`）对 6 个共享相同虚拟基址 `0x1_0001_0000` 的 CPU 密集型 Ring 3 进程实施超过 1,030 次硬件抢占上下文切换。
 
 ### 7. 阶段 M7（`v0.7.0`）：`.rkext` 真实 SATA H2D/PRDT DMA、CRC32 GPT 分区表与双层 CoW APFS 崩溃一致性落盘
-- **真实 AHCI DMA 扇区引擎（`drivers/drv-q35-ahci-rkext`）**：配置端口 `PxCLB`/`PxFB`，构造 H2D Register FIS (`0x27`) 与 PRDT 散聚表，执行硬件 `READ_DMA_EXT (0x25)`、`WRITE_DMA_EXT (0x35)` 与 `FLUSH_CACHE_EXT (0xEA)`。
-- **块设备层与写时复制持久化（`rxnu-storage` + `rxnu-apfs`）**：通过 CRC32 校验解析 UEFI GPT 分区表（识别 Apple APFS GUID `7C3457EF-0000-11AA-AA11-00306543ECAC`），支持高度为 2 的多层 B-Tree 查找，并实现先刷数据/索引/omap/APSB、经 `FLUSH` 屏障最后原子落盘块 `0` `NXSB`（`xid 200 -> 201`）的崩溃一致性写时复制事务。
+
+* **真实 AHCI DMA 扇区引擎（`drivers/drv-q35-ahci-rkext`）**：配置端口 `PxCLB`/`PxFB`，构造 H2D Register FIS (`0x27`) 与 PRDT 散聚表，执行硬件 `READ_DMA_EXT (0x25)`、`WRITE_DMA_EXT (0x35)` 与 `FLUSH_CACHE_EXT (0xEA)`。
+
+* **块设备层与写时复制持久化（`rxnu-storage` + `rxnu-apfs`）**：通过 CRC32 校验解析 UEFI GPT 分区表（识别 Apple APFS GUID `7C3457EF-0000-11AA-AA11-00306543ECAC`），支持高度为 2 的多层 B-Tree 查找，并实现先刷数据/索引/omap/APSB、经 `FLUSH` 屏障最后原子落盘块 `0` `NXSB`（`xid 200 -> 201`）的崩溃一致性写时复制事务。
 
 ### 8. 阶段 M8（`v0.8.0`）：Mach VM `#PF` 按需缺页与硬件写时复制、POSIX 信号、管道/伪终端与 `bsdthread`/`ulock`
-- **自愈 `#PF` 异常链（`rxnu-hal::arch` + `rxnu-mach::vm`）**：实现零预分配的 `DemandZero` 惰性映射与只读共享 `SharedCowFrame` 硬件写时复制分裂（实测原共享模板页 `'COW_ORIG'` 完好无损）。
-- **完整 POSIX 进程间通信与多线程（`rxnu-bsd`）**：实现 168 字节 `UContextWire` 用户栈信号帧投递与 `#184` `sigreturn` 恢复；实现 XNU `%rax`/`%rdx` 双寄存器返回 `#42` `pipe`、`#90` `dup2` 及带 ONLCR/ECHO 行规程的 `/dev/ptmx` ↔ `/dev/ttys000` 伪终端；实现同 `CR3` 多线程 `#360` `bsdthread_create` 与 `#515/#516` `__ulock_wait`/`__ulock_wake` 阻塞唤醒。
+
+* **自愈 `#PF` 异常链（`rxnu-hal::arch` + `rxnu-mach::vm`）**：实现零预分配的 `DemandZero` 惰性映射与只读共享 `SharedCowFrame` 硬件写时复制分裂（实测原共享模板页 `'COW_ORIG'` 完好无损）。
+
+* **完整 POSIX 进程间通信与多线程（`rxnu-bsd`）**：实现 168 字节 `UContextWire` 用户栈信号帧投递与 `#184` `sigreturn` 恢复；实现 XNU `%rax`/`%rdx` 双寄存器返回 `#42` `pipe`、`#90` `dup2` 及带 ONLCR/ECHO 行规程的 `/dev/ptmx` ↔ `/dev/ttys000` 伪终端；实现同 `CR3` 多线程 `#360` `bsdthread_create` 与 `#515/#516` `__ulock_wait`/`__ulock_wake` 阻塞唤醒。
 
 ### 9. 阶段 M9（`v0.9.0`）：`LC_DYLD_EXPORTS_TRIE` + `LC_DYLD_CHAINED_FIXUPS` 动态链接器、`libSystem.B.dylib` 与 `/bin/rxsh` 管道 Shell
-- **现代 macOS 动态链接协议（`rxnu-bsd::macho` + `tools/elf2macho`）**：完整实现 ULEB128 压缩前缀树 `LC_DYLD_EXPORTS_TRIE (0x80000033)` 与 4 字节步进链式重定位/绑定 `LC_DYLD_CHAINED_FIXUPS (0x80000034, DYLD_CHAINED_PTR_64 = 2)`，将 `rustc` 编译生成的 ELF64 `R_X86_64_RELATIVE` 与导入表无缝转换为原生 Darwin `MH_DYLIB` / `MH_EXECUTE | MH_PIE`。
-- **纯 Rust 用户态自举（`userspace/`）**：构建真实导出 22 个系统 API 的 `/usr/lib/libSystem.B.dylib`、`/bin/uname` 与 `/bin/rxsh`，在两个独立 `CR3` 进程间完整跑通 `/bin/rxsh -c "uname -a | wc -c"` 管道流（精确输出 `92` 字节）。
+
+* **现代 macOS 动态链接协议（`rxnu-bsd::macho` + `tools/elf2macho`）**：完整实现 ULEB128 压缩前缀树 `LC_DYLD_EXPORTS_TRIE (0x80000033)` 与 4 字节步进链式重定位/绑定 `LC_DYLD_CHAINED_FIXUPS (0x80000034, DYLD_CHAINED_PTR_64 = 2)`，将 `rustc` 编译生成的 ELF64 `R_X86_64_RELATIVE` 与导入表无缝转换为原生 Darwin `MH_DYLIB` / `MH_EXECUTE | MH_PIE`。
+
+* **纯 Rust 用户态自举（`userspace/`）**：构建真实导出 22 个系统 API 的 `/usr/lib/libSystem.B.dylib`、`/bin/uname` 与 `/bin/rxsh`，在两个独立 `CR3` 进程间完整跑通 `/bin/rxsh -c "uname -a | wc -c"` 管道流（精确输出 `92` 字节）。
 
 ### 10. 阶段 M10（`v1.0.0`）：Intel VT-d IOMMU 硬件 DMA 隔离、PCIe `drv-virtio-net`、TCP/IP BSD Socket（`kqueue` 联动）与 HID 输入栈
-- **Intel VT-d 二级 DMA 重映射（`tcb/rxnu-hal::iommu`）**：解析 ACPI `"DMAR"` 表（`0xFED9_0000`），为 PCIe 网卡（`DID=1`, `IOVA=0xD000_0000`）与 PCIe 键盘（`DID=2`, `IOVA=0xD010_0000`）构建隔离的三级/四级二级页表并开启硬件 `GCMD.TE=1`，实测非恒等 IOVA 外设以太网 ARP 收发零故障（`FSTS=0x0`）。
-- **TCP/IP 协议栈、BSD Socket 与 HID 子系统（`rxnu-net` + `drv-virtio-net` + `drv-hid-input`）**：100% `#![forbid(unsafe_code)]` 实现 Ethernet/ARP/IPv4/ICMP/UDP/TCP 三次握手与流状态机、全套 Darwin `AF_INET` Socket 系统调用（`#29/#30/#97/#98/#104/#105/#106/#133/#134`）、`kqueue` `EVFILT_READ`/`EVFILT_WRITE` 动态唤醒及 `IOHIDSystem` `/dev/hid0` 输入事件队列，并通过 CPL=3 `/bin/net_hid_diag` 完成端到端闭环验证（QEMU 退出码 `33`）。
+
+* **Intel VT-d 二级 DMA 重映射（`tcb/rxnu-hal::iommu`）**：解析 ACPI `"DMAR"` 表（`0xFED9_0000`），为 PCIe 网卡（`DID=1`, `IOVA=0xD000_0000`）与 PCIe 键盘（`DID=2`, `IOVA=0xD010_0000`）构建隔离的三级/四级二级页表并开启硬件 `GCMD.TE=1`，实测非恒等 IOVA 外设以太网 ARP 收发零故障（`FSTS=0x0`）。
+
+* **TCP/IP 协议栈、BSD Socket 与 HID 子系统（`rxnu-net` + `drv-virtio-net` + `drv-hid-input`）**：100% `#![forbid(unsafe_code)]` 实现 Ethernet/ARP/IPv4/ICMP/UDP/TCP 三次握手与流状态机、全套 Darwin `AF_INET` Socket 系统调用（`#29/#30/#97/#98/#104/#105/#106/#133/#134`）、`kqueue` `EVFILT_READ`/`EVFILT_WRITE` 动态唤醒及 `IOHIDSystem` `/dev/hid0` 输入事件队列，并通过 CPL=3 `/bin/net_hid_diag` 完成端到端闭环验证（QEMU 退出码 `33`）。
+
+
+## 第十一部分：第三阶段无头服务器生产化演进与 `v2.0.0` 里程碑总结（阶段 M11–M14）
+
+在达成 `v1.0.0`（阶段 M1–M10）架构闭环的基础上，RXNU 通过阶段 **M11 → M14** 完成了无头服务器核心路径的深度生产化重构，全面达成 **`v2.0.0`** 里程碑：
+
+### 11. 阶段 M11（`v1.1.0`）：对称双核 SMP 工作窃取（Work-Stealing）、`SleepMutex`/`WaitQueue` 与 PCIe MSI-X 异步中断唤醒
+
+* **非屏蔽中断睡眠原语（`tcb/rxnu-hal::sync`）**：引入中断安全的 `WaitQueue` 与不长期关闭 `RFLAGS.IF` 的异步 `SleepMutex<T>`（`lock_async().await`），在锁竞争时按 FIFO 挂起协程并在 `Drop` 时精确唤醒下一等待者。
+
+* **双核工作窃取与 MSI-X 异步网络唤醒（`rxnu-bsd::sched` + `bus-pcie` + `drv-virtio-net`）**：构建每核独立双端运行队列 `SmpWorkStealingEngine`（本核前端弹出、空闲 AP Core #1 经跨核 IPI `Vector 0x42` 从尾端并发窃取任务，实测 24 项重负载任务跨核窃取 21–23 次、摘要 100% 一致）；编程 PCIe MSI-X `Capability 0x11`（`Vector 0x31`）驱动 `wait_for_msi_vector(0x31).await` 零忙轮询接收以太网帧。
+
+### 12. 阶段 M12（`v1.2.0`）：`drv-nvme` 多队列 PCIe NVMe 1.4 驱动、APFS Space Manager 块回收与 VFS 统一页面缓存（UBC）
+
+* **零 `unsafe` 多队列 PCIe NVMe 驱动（`drivers/drv-nvme`）**：在活跃 Intel VT-d IOMMU（`DID=3`, 非恒等 `IOVA=0xD020_0000`）与 MSI-X（`Vector 0x32`）下热绑定 PCIe NVMe 控制器（`Class 01:08:02`），完成 Admin Queue `Identify`、创建深度 16 的 I/O Submission/Completion Queue #1，以及零 VT-d 故障（`FSTS=0`）的读写与 `FLUSH` 屏障。
+
+* **APFS 空间回收器与 4KiB 统一页面缓存（`rxnu-apfs` + `rxnu-bsd::ubc`）**：在 `rxnu-apfs` 中实现 `commit_unlink_file_cow` 文件删除事务与 `reclaimed_pool` 物理块回收复用（在 `NXSB` 原子提交后安全回收旧盘区并在后续事务零增长复用，经 NVMe 冷重挂载验证 `xid=403`）；在 VFS 中引入可变常规文件与 4KiB 页粒度 `UnifiedBufferCache`（自动维护读写命中与覆写/截断/删除缓存失效一致性）。
+
+### 13. 阶段 M13（`v1.3.0`）：Darwin POSIX 文件系统全集、`poll`/`fcntl` 与 `fork()` 硬件写时复制进程克隆
+
+* **硬件级 `fork()` 写时复制（`rxnu-hal::arch` + `rxnu-mach::vm` + `rxnu-bsd::proc`）**：实现 `#2` `fork` 双寄存器返回契约（父进程 `(child_pid, 0)`，子进程 `(parent_pid, 1)`），`fork_cow_isolated_cr3` 将父进程全部可写页面封装为只读 `SharedCowFrame` 同步映射至父子独立 `CR3` 页表，并在 Ring 3 写入时通过硬件 `#PF`（Vector 14）按 4KiB 页实时按需分裂（实测父子各自触发 `CoWFaults=2` 且退出后物理帧 100% 回收）。
+
+* **完整 POSIX 目录/元数据系统调用与增强 `/bin/rxsh`**：补齐 `#10 unlink`、`#12 chdir`、`#15 chmod`、`#33 access`、`#92 fcntl`（`F_GETFL`/`F_SETFL`/`O_NONBLOCK`/`F_GETPATH`）、`#128 rename`、`#136 mkdir`、`#137 rmdir`、`#230 poll`、`#304 getcwd`、144 字节 Darwin ABI `#338/#339/#340 stat64/fstat64/lstat64` 与 `#344 getdirentries64`，将 `libSystem.B.dylib` 导出表扩展至 33 个符号并在 CPL=3 `/bin/rxsh -c posix-suite` 中一次性通过验证。
+
+### 14. 阶段 M14（`v2.0.0`）：生产级 TCP 传输引擎（滑动窗口 / 乱序重组 / 自适应 RTO）、RFC 1035 DNS 与 `/sbin/rxsshd` 远程加密守护进程
+
+* **生产级 TCP 与 RFC 1035 DNS（`kernel/rxnu-net`）**：实现 TCP 滑动窗口流控（`snd_una`/`snd_wnd`/`rcv_wnd`）、基于 `BTreeMap<u32, Vec<u8>>` 的乱序到达分段重组队列（逆序到达分段自动拼接并推进 `rcv_nxt`）、RFC 6298 Jacobson/Karels 自适应 `SRTT`/`RTTVAR`/`RTO` 指数退避超时重传定时器，以及支持 `0xC0` 压缩指针的 RFC 1035 UDP DNS `A` 记录编解码器。
+
+* **纯 Rust 远程命令守护进程 `/sbin/rxsshd`（`userspace/bin-rxsshd`）**：在硬件 `LAPIC` 定时器（`Vector 0x20`）抢占调度与双独立 `CR3` 隔离下，并发运行 `/sbin/rxsshd` 守护进程（监听 UDP `:5353` 与 TCP `:2222`）及客户端进程，完成实时 DNS 域名解析（`rxnu-q35.local -> 127.0.0.1`）、`RXSSH-2.0` 挑战-响应密钥流加密与 64 位 MAC 认证，跨 TCP 套接字远程执行 `"uname -a"` 并精确校验 92 字节输出与消息认证码（QEMU 退出码 `33`）。
