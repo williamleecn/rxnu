@@ -1013,7 +1013,7 @@ impl XnuSyscallRouter {
                 let val_bytes: Vec<u8> = match (c0, c1) {
                     (1, 1) => b"Darwin\0".to_vec(),
                     (1, 2) => b"24.0.0\0".to_vec(),
-                    (1, 4) => b"RXNU Kernel Version 2.2.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
+                    (1, 4) => b"RXNU Kernel Version 2.3.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
                     (1, 10) => b"rxnu-q35.local\0".to_vec(),
                     (6, 1) => b"x86_64\0".to_vec(),
                     (6, 3) => 2u32.to_le_bytes().to_vec(),

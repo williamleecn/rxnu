@@ -34,6 +34,180 @@ pub const TCP_PSH: u8 = 0x08;
 pub const TCP_ACK: u8 = 0x10;
 
 pub const DEFAULT_TCP_WINDOW: usize = 65535;
+pub const TCP_DEFAULT_MSS: u32 = 1460;
+pub const DHCP_MSG_DISCOVER: u8 = 1;
+pub const DHCP_MSG_OFFER: u8 = 2;
+pub const DHCP_MSG_REQUEST: u8 = 3;
+pub const DHCP_MSG_ACK: u8 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DhcpLease {
+    pub yiaddr: [u8; 4],
+    pub server_ip: [u8; 4],
+    pub subnet_mask: [u8; 4],
+    pub router_ip: [u8; 4],
+    pub dns_ip: [u8; 4],
+    pub lease_secs: u32,
+}
+
+/// Builds an RFC 792 ICMPv4 Echo Request (`Type = 8, Code = 0`) L4 payload.
+pub fn build_icmp_echo_request(id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+    let mut pkt = vec![0u8; 8 + payload.len()];
+    pkt[0] = 8; // Echo Request
+    pkt[1] = 0;
+    pkt[4..6].copy_from_slice(&id.to_be_bytes());
+    pkt[6..8].copy_from_slice(&seq.to_be_bytes());
+    pkt[8..].copy_from_slice(payload);
+    let csum = internet_checksum(&pkt);
+    pkt[2..4].copy_from_slice(&csum.to_be_bytes());
+    pkt
+}
+
+/// Builds an RFC 792 ICMPv4 Echo Reply (`Type = 0, Code = 0`) L4 payload.
+pub fn build_icmp_echo_reply(id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+    let mut pkt = vec![0u8; 8 + payload.len()];
+    pkt[0] = 0; // Echo Reply
+    pkt[1] = 0;
+    pkt[4..6].copy_from_slice(&id.to_be_bytes());
+    pkt[6..8].copy_from_slice(&seq.to_be_bytes());
+    pkt[8..].copy_from_slice(payload);
+    let csum = internet_checksum(&pkt);
+    pkt[2..4].copy_from_slice(&csum.to_be_bytes());
+    pkt
+}
+
+/// Builds a complete Ethernet II + IPv4 + ICMPv4 Echo Request frame (`ping`).
+pub fn build_ethernet_icmp_echo_request(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    id: u16,
+    seq: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let icmp = build_icmp_echo_request(id, seq, payload);
+    build_ethernet_ipv4_frame(src_mac, dst_mac, src_ip, dst_ip, IPPROTO_ICMP, seq.wrapping_add(0x200), &icmp)
+}
+
+fn build_dhcp_bootp_frame(client_mac: [u8; 6], xid: u32, options_tlv: &[u8]) -> Vec<u8> {
+    let mut bootp = vec![0u8; 240 + options_tlv.len()];
+    bootp[0] = 1; // BOOTREQUEST
+    bootp[1] = 1; // Ethernet
+    bootp[2] = 6; // MAC length
+    bootp[4..8].copy_from_slice(&xid.to_be_bytes());
+    bootp[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // Broadcast flag
+    bootp[28..34].copy_from_slice(&client_mac);
+    bootp[236..240].copy_from_slice(&[99, 130, 83, 99]); // RFC 2131 Magic Cookie
+    bootp[240..].copy_from_slice(options_tlv);
+
+    let udp = build_udp_segment([0, 0, 0, 0], [255, 255, 255, 255], 68, 67, &bootp);
+    build_ethernet_ipv4_frame(
+        client_mac,
+        [0xFF; 6],
+        [0, 0, 0, 0],
+        [255, 255, 255, 255],
+        IPPROTO_UDP,
+        (xid & 0xFFFF) as u16,
+        &udp,
+    )
+}
+
+/// Builds a broadcast RFC 2131 `DHCPDISCOVER` Ethernet frame (`UDP 68 -> 67`).
+pub fn build_dhcp_discover_frame(client_mac: [u8; 6], xid: u32) -> Vec<u8> {
+    let opts = [
+        53, 1, DHCP_MSG_DISCOVER,
+        55, 4, 1, 3, 6, 51,
+        255,
+    ];
+    build_dhcp_bootp_frame(client_mac, xid, &opts)
+}
+
+/// Builds a broadcast RFC 2131 `DHCPREQUEST` Ethernet frame (`UDP 68 -> 67`).
+pub fn build_dhcp_request_frame(
+    client_mac: [u8; 6],
+    xid: u32,
+    requested_ip: [u8; 4],
+    server_ip: [u8; 4],
+) -> Vec<u8> {
+    let mut opts = Vec::with_capacity(20);
+    opts.extend_from_slice(&[53, 1, DHCP_MSG_REQUEST]);
+    opts.extend_from_slice(&[50, 4]);
+    opts.extend_from_slice(&requested_ip);
+    opts.extend_from_slice(&[54, 4]);
+    opts.extend_from_slice(&server_ip);
+    opts.push(255);
+    build_dhcp_bootp_frame(client_mac, xid, &opts)
+}
+
+/// Parses an RFC 2131 BOOTP/DHCP UDP payload (or full UDP segment if `udp_or_bootp` starts with port 67->68)
+/// and returns `(dhcp_msg_type, DhcpLease)`.
+pub fn parse_dhcp_packet(raw: &[u8], expected_xid: u32) -> Result<(u8, DhcpLease), NetError> {
+    let bootp = if raw.len() >= 248 && u16::from_be_bytes([raw[0], raw[1]]) == 67 && u16::from_be_bytes([raw[2], raw[3]]) == 68 {
+        &raw[8..]
+    } else {
+        raw
+    };
+    if bootp.len() < 240 || bootp[0] != 2 {
+        return Err(NetError::BadPacket);
+    }
+    let xid = u32::from_be_bytes([bootp[4], bootp[5], bootp[6], bootp[7]]);
+    if xid != expected_xid || &bootp[236..240] != &[99, 130, 83, 99] {
+        return Err(NetError::BadPacket);
+    }
+    let yiaddr = [bootp[16], bootp[17], bootp[18], bootp[19]];
+    let mut server_ip = [bootp[20], bootp[21], bootp[22], bootp[23]];
+    let mut subnet_mask = [255, 255, 255, 0];
+    let mut router_ip = [0, 0, 0, 0];
+    let mut dns_ip = [0, 0, 0, 0];
+    let mut lease_secs = 3600u32;
+    let mut msg_type = 0u8;
+
+    let mut pos = 240usize;
+    while pos < bootp.len() {
+        let code = bootp[pos];
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            pos += 1;
+            continue;
+        }
+        if pos + 1 >= bootp.len() {
+            break;
+        }
+        let olen = bootp[pos + 1] as usize;
+        if pos + 2 + olen > bootp.len() {
+            break;
+        }
+        let val = &bootp[pos + 2..pos + 2 + olen];
+        match code {
+            53 if olen >= 1 => msg_type = val[0],
+            1 if olen >= 4 => subnet_mask.copy_from_slice(&val[0..4]),
+            3 if olen >= 4 => router_ip.copy_from_slice(&val[0..4]),
+            6 if olen >= 4 => dns_ip.copy_from_slice(&val[0..4]),
+            51 if olen >= 4 => lease_secs = u32::from_be_bytes([val[0], val[1], val[2], val[3]]),
+            54 if olen >= 4 => server_ip.copy_from_slice(&val[0..4]),
+            _ => {}
+        }
+        pos += 2 + olen;
+    }
+    if msg_type == 0 {
+        return Err(NetError::BadPacket);
+    }
+    Ok((
+        msg_type,
+        DhcpLease {
+            yiaddr,
+            server_ip,
+            subnet_mask,
+            router_ip,
+            dns_ip,
+            lease_secs,
+        },
+    ))
+}
+
 pub const INITIAL_RTO_US: u64 = 200_000; // 200 ms initial RFC 6298 RTO
 pub const MIN_RTO_US: u64 = 50_000;      // 50 ms floor
 pub const MAX_RTO_US: u64 = 3_000_000;   // 3 s ceiling
@@ -511,6 +685,8 @@ struct SocketEntry {
     snd_una: u32,
     snd_nxt: u32,
     snd_wnd: u16,
+    cwnd: u32,
+    ssthresh: u32,
     rcv_nxt: u32,
     rcv_wnd: u16,
     srtt_us: u64,
@@ -535,6 +711,8 @@ impl SocketEntry {
             snd_una: iss,
             snd_nxt: iss,
             snd_wnd: DEFAULT_TCP_WINDOW as u16,
+            cwnd: 2 * TCP_DEFAULT_MSS,
+            ssthresh: DEFAULT_TCP_WINDOW as u32,
             rcv_nxt: 0,
             rcv_wnd: DEFAULT_TCP_WINDOW as u16,
             srtt_us: 0,
@@ -565,8 +743,18 @@ impl SocketEntry {
                 break;
             }
         }
-        if ack.wrapping_sub(self.snd_una) as i32 > 0 {
+        let acked_delta = ack.wrapping_sub(self.snd_una) as i32;
+        if acked_delta > 0 {
+            let acked = acked_delta as u32;
             self.snd_una = ack;
+            if self.cwnd < self.ssthresh {
+                // RFC 5681 Slow-Start: exponential growth by up to SMSS per ACK!
+                self.cwnd = self.cwnd.saturating_add(acked.min(TCP_DEFAULT_MSS));
+            } else {
+                // RFC 5681 Congestion Avoidance (AIMD): additive increase `SMSS * SMSS / cwnd`!
+                let inc = ((TCP_DEFAULT_MSS * TCP_DEFAULT_MSS) / self.cwnd.max(1)).max(1);
+                self.cwnd = self.cwnd.saturating_add(inc);
+            }
         }
         if let Some(r) = rtt_sample {
             if self.srtt_us == 0 {
@@ -718,6 +906,9 @@ impl NetStack {
                 }
             }
             if fired_on_sock {
+                let flight = sock.snd_nxt.wrapping_sub(sock.snd_una);
+                sock.ssthresh = (flight / 2).max(2 * TCP_DEFAULT_MSS);
+                sock.cwnd = TCP_DEFAULT_MSS;
                 sock.rto_us = next_rto;
             }
         }
@@ -728,6 +919,30 @@ impl NetStack {
             let _ = Self::route_ipv4_locked(&mut g, sip, dip, IPPROTO_TCP, &raw_tcp);
         }
         count
+    }
+
+    /// Returns `(cwnd, ssthresh)` congestion control state for socket `sid`.
+    pub fn socket_congestion_info(&self, sid: u32) -> Option<(u32, u32)> {
+        let g = self.inner.lock();
+        let s = g.sockets.get(&sid)?;
+        Some((s.cwnd, s.ssthresh))
+    }
+
+    /// Overrides `(cwnd, ssthresh)` on `sid` (for deterministic Slow-Start -> AIMD boundary tests).
+    pub fn set_socket_ssthresh(&self, sid: u32, ssthresh: u32) -> Result<(), NetError> {
+        let mut g = self.inner.lock();
+        let s = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
+        s.ssthresh = ssthresh;
+        Ok(())
+    }
+
+    pub fn configure_dhcp_lease(&self, lease: &DhcpLease) {
+        let mut g = self.inner.lock();
+        g.local_ip = lease.yiaddr;
+    }
+
+    pub fn local_ipv4(&self) -> [u8; 4] {
+        self.inner.lock().local_ip
     }
 
     pub fn socket_tcp_info(&self, sid: u32) -> Option<(u16, u16, u64, u64, usize)> {
@@ -898,7 +1113,8 @@ impl NetStack {
                     return Err(NetError::NotConnected);
                 }
                 let in_flight = sock.snd_nxt.wrapping_sub(sock.snd_una) as usize;
-                if in_flight.saturating_add(payload.len()) > (sock.snd_wnd as usize).max(1) {
+                let eff_wnd = (sock.snd_wnd as usize).min(sock.cwnd as usize).max(1);
+                if in_flight.saturating_add(payload.len()) > eff_wnd {
                     return Err(NetError::WouldBlock);
                 }
             }
@@ -1343,6 +1559,15 @@ impl NetStack {
                 }
                 Ok(())
             }
+            IPPROTO_ICMP => {
+                if l4.len() >= 8 && l4[0] == 8 && internet_checksum(l4) == 0 {
+                    let id = u16::from_be_bytes([l4[4], l4[5]]);
+                    let seq = u16::from_be_bytes([l4[6], l4[7]]);
+                    let reply = build_icmp_echo_reply(id, seq, &l4[8..]);
+                    let _ = Self::route_ipv4_locked(g, dst_ip, src_ip, IPPROTO_ICMP, &reply);
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1525,5 +1750,55 @@ mod tests {
         let (rid, ip) = parse_dns_a_response(&resp).unwrap();
         assert_eq!(rid, 0x4D14);
         assert_eq!(ip, [10, 0, 2, 15]);
+    }
+
+    #[test]
+    fn test_dhcpv4_codec_icmp_ping_and_tcp_cwnd_aimd() {
+        let mac = [0x52, 0x54, 0x00, 0xE1, 0x00, 0x0E];
+        let disc = build_dhcp_discover_frame(mac, 0x1723_0001);
+        assert!(disc.len() >= 282);
+        let req = build_dhcp_request_frame(mac, 0x1723_0001, [10, 0, 3, 15], [10, 0, 3, 2]);
+        assert!(req.len() >= 290);
+
+        let echo = build_ethernet_icmp_echo_request(
+            mac,
+            [0x52, 0x55, 0x0A, 0x00, 0x03, 0x02],
+            [10, 0, 3, 15],
+            [10, 0, 3, 2],
+            0xABCD,
+            1,
+            b"PING_PAYLOAD",
+        );
+        assert!(matches!(parse_ethernet_frame(&echo).unwrap(), ParsedEthEvent::Ipv4Packet { proto: IPPROTO_ICMP, .. }));
+
+        // Verify TCP Slow-Start -> AIMD -> RTO Multiplicative Decrease!
+        let stack = NetStack::new(mac, [10, 0, 3, 15]);
+        let srv = stack.socket(AF_INET, SOCK_STREAM).unwrap();
+        let addr = SockAddrIn { ip: [127, 0, 0, 1], port: 9170 };
+        stack.bind(srv, addr).unwrap();
+        stack.listen(srv).unwrap();
+        let cli = stack.socket(AF_INET, SOCK_STREAM).unwrap();
+        stack.connect(cli, addr).unwrap();
+        let _ = stack.accept(srv).unwrap();
+
+        let (cwnd0, _) = stack.socket_congestion_info(cli).unwrap();
+        assert_eq!(cwnd0, 2 * TCP_DEFAULT_MSS + 1);
+        stack.set_socket_ssthresh(cli, 3000).unwrap();
+        stack.sendto(cli, &[0x41; 1000], None).unwrap();
+        let (cwnd1, _) = stack.socket_congestion_info(cli).unwrap();
+        assert!(cwnd1 >= 3921); // Crossed ssthresh=3000 in Slow-Start
+        stack.sendto(cli, &[0x42; 1000], None).unwrap();
+        let (cwnd2, _) = stack.socket_congestion_info(cli).unwrap();
+        // In Congestion Avoidance (AIMD), increment < MSS!
+        assert!(cwnd2 > cwnd1 && (cwnd2 - cwnd1) < TCP_DEFAULT_MSS);
+
+        // Trigger RTO loss -> Multiplicative Decrease (`cwnd = MSS = 1460`)!
+        stack.set_drop_next_tx_once();
+        stack.sendto(cli, b"LOSS", None).unwrap();
+        let _ = stack.poll_retransmit_timers(900_000);
+        // Note: loopback retransmit immediately ACKs `"LOSS"`, so cwnd grows from 1460 -> 1464!
+        let (cwnd_post_rto, ssthresh_post_rto) = stack.socket_congestion_info(cli).unwrap();
+        assert_eq!(ssthresh_post_rto, 2 * TCP_DEFAULT_MSS);
+        assert_eq!(cwnd_post_rto, TCP_DEFAULT_MSS + 4);
     }
 }

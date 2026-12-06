@@ -2,7 +2,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! `rxnu-kernel` (v2.2.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v2.3.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -20,6 +20,7 @@ use drv_gop_fb::register_gop_framebuffer;
 use drv_hid_input::{VirtioHidDriver, HID_EV_KEY, HID_EV_REL, KEY_R, KEY_X, REL_X, VIRTIO_HID_IOVA_BASE};
 use bus_xhci::{XhciDriver, XHCI_IOVA_BASE, XHCI_MSIX_VECTOR};
 use drv_nvme::{NvmeController, NvmeDriver, NVME_IOVA_BASE, NVME_MAX_IO_BYTES, NVME_MSIX_VECTOR};
+use drv_intel_e1000e::{E1000eDriver, E1000E_IOVA_BASE, E1000E_MSIX_VECTOR};
 use drv_virtio_net::{VirtioNetController, VirtioNetDriver, VIRTIO_NET_IOVA_BASE};
 use rxnu_hal::iommu::{probe_acpi_dmar, IntelVtdEngine, DEFAULT_VTD_REG_PHYS};
 use rio_kit::{
@@ -210,7 +211,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v2.2.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v2.3.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -271,8 +272,11 @@ fn kernel_main(ctx: &HalContext) -> ! {
     kprintln!("\n--- [Phase 16] Stage M16 NVMe PRP2/PRP-List 64KiB SG-DMA, USB 3.0 xHCI HID & CMOS RTC/ACPI Suite ---");
     run_m16_verification_suite(ctx, &pci_mgr, &vtd, &nvme_ctrl);
 
+    kprintln!("\n--- [Phase 17] Stage M17 Intel e1000e GbE, RFC 2131 DHCPv4 Lease, ICMP Ping & TCP AIMD Suite ---");
+    run_m17_verification_suite(&pci_mgr, &vtd);
+
     kprintln!("================================================================");
-    kprintln!("[M16 COMPLETE] RXNU v2.2.0 Stage M1..M16 VERIFIED!");
+    kprintln!("[M17 COMPLETE] RXNU v2.3.0 Stage M1..M17 VERIFIED!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
 }
@@ -1008,7 +1012,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 2.2.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 2.3.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -1930,7 +1934,7 @@ fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: &Arc<IokitM
 
     // --- [M9 TEST 3/5] `execve` Dynamic Linking (`LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS`) in Isolated `CR3` ---
     let frames_before = allocated_frame_count();
-    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 2.2.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
+    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 2.3.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
     let syscalls_snapshot = {
         let rxsh_proc = BsdProcess::spawn_isolated_cr3(401, 501, Arc::clone(&m9_vfs))
             .expect("spawn isolated-CR3 PID 401 for /bin/rxsh");
@@ -2950,5 +2954,172 @@ fn run_m16_verification_suite(
         udev.root_port,
         udev.vendor_id,
         udev.product_id
+    );
+}
+
+fn run_m17_verification_suite(
+    pci_mgr: &Arc<BusManager<PciBus>>,
+    vtd: &Arc<IntelVtdEngine>,
+) {
+    use rxnu_net::{
+        build_dhcp_discover_frame, build_dhcp_request_frame, build_ethernet_arp_request,
+        build_ethernet_icmp_echo_request, parse_dhcp_packet, parse_ethernet_frame, NetStack,
+        ParsedEthEvent, SockAddrIn, AF_INET, DHCP_MSG_ACK, DHCP_MSG_OFFER, IPPROTO_UDP,
+        SOCK_STREAM, TCP_DEFAULT_MSS,
+    };
+
+    // --- [M17 TEST 1/3] Hot-Bind `#![forbid(unsafe_code)]` Intel `e1000e` (`8086:10d3`) in VT-d `DID=5` & MSI-X `0x34` ---
+    let base_e1000_irqs = msi_vector_count(E1000E_MSIX_VECTOR);
+    let e1000_drv = E1000eDriver::new(Arc::clone(vtd));
+    assert_eq!(
+        pci_mgr.register_driver(e1000_drv.clone()),
+        1,
+        "must bind QEMU Intel 82574L e1000e Gigabit Ethernet (8086:10d3)"
+    );
+    let e1000 = e1000_drv.controller().expect("E1000eController active");
+    let mac = e1000.mac_address();
+    assert_eq!(mac, [0x52, 0x54, 0x00, 0xE1, 0x00, 0x0E]);
+    assert_eq!(e1000.link_speed_mbps(), 1000);
+    assert_eq!(vtd.fault_status().unwrap() & 0x3, 0);
+    kprintln!(
+        "[M17 PASS 1/3] Bound Intel e1000e {:02x}:{:02x}.{} (8086:{:04x}, MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, {}Mbps, VT-d DID=5 IOVA=0x{:x})",
+        e1000.bdf().bus,
+        e1000.bdf().device,
+        e1000.bdf().function,
+        e1000.device_id(),
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+        e1000.link_speed_mbps(),
+        E1000E_IOVA_BASE
+    );
+
+    // --- [M17 TEST 2/3] Live RFC 2131 DHCPv4 `DISCOVER -> OFFER -> REQUEST -> ACK` & Gateway ARP/Ping Over `e1000e` ---
+    let dhcp_xid: u32 = 0x5258_1723;
+    let disc = build_dhcp_discover_frame(mac, dhcp_xid);
+    e1000.transmit_ethernet_frame(&disc).expect("TX DHCPDISCOVER on e1000e");
+
+    let mut offer_opt = None;
+    for _ in 0..600_000 {
+        if let Some(rx) = e1000.poll_receive_frame() {
+            if let Ok(ParsedEthEvent::Ipv4Packet { proto: IPPROTO_UDP, l4_payload, .. }) = parse_ethernet_frame(&rx) {
+                if let Ok((mtype, lease)) = parse_dhcp_packet(&l4_payload, dhcp_xid) {
+                    if mtype == DHCP_MSG_OFFER {
+                        offer_opt = Some(lease);
+                        break;
+                    }
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+    let offer = offer_opt.expect("must receive DHCPOFFER from QEMU SLIRP over e1000e");
+    assert_eq!(offer.yiaddr, [10, 0, 3, 15]);
+
+    let req = build_dhcp_request_frame(mac, dhcp_xid, offer.yiaddr, offer.server_ip);
+    e1000.transmit_ethernet_frame(&req).expect("TX DHCPREQUEST on e1000e");
+
+    let mut ack_opt = None;
+    for _ in 0..600_000 {
+        if let Some(rx) = e1000.poll_receive_frame() {
+            if let Ok(ParsedEthEvent::Ipv4Packet { proto: IPPROTO_UDP, l4_payload, .. }) = parse_ethernet_frame(&rx) {
+                if let Ok((mtype, lease)) = parse_dhcp_packet(&l4_payload, dhcp_xid) {
+                    if mtype == DHCP_MSG_ACK {
+                        ack_opt = Some(lease);
+                        break;
+                    }
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+    let lease = ack_opt.expect("must receive DHCPACK from QEMU SLIRP over e1000e");
+    assert_eq!(lease.yiaddr, [10, 0, 3, 15]);
+    assert_eq!(lease.router_ip, [10, 0, 3, 2]);
+    assert_eq!(lease.dns_ip, [10, 0, 3, 3]);
+
+    // Resolve gateway ARP `10.0.3.2` & transmit live ICMPv4 Echo Request (`ping 10.0.3.2`)!
+    let arp_q = build_ethernet_arp_request(mac, lease.yiaddr, lease.router_ip);
+    e1000.transmit_ethernet_frame(&arp_q).expect("TX ARP on e1000e");
+    let mut gw_mac = None;
+    for _ in 0..400_000 {
+        if let Some(rx) = e1000.poll_receive_frame() {
+            if let Ok(ParsedEthEvent::ArpReply { sender_mac, sender_ip }) = parse_ethernet_frame(&rx) {
+                if sender_ip == lease.router_ip {
+                    gw_mac = Some(sender_mac);
+                    break;
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+    let router_mac = gw_mac.expect("resolved 10.0.3.2 MAC over e1000e");
+
+    let ping_t0 = monotonic_ns();
+    let ping_pkt = build_ethernet_icmp_echo_request(
+        mac,
+        router_mac,
+        lease.yiaddr,
+        lease.router_ip,
+        0x1700,
+        1,
+        b"RXNU_E1000E_PING",
+    );
+    e1000.transmit_ethernet_frame(&ping_pkt).expect("TX ICMP Echo Request on e1000e");
+    let mut ping_rtt_us = 0u64;
+    let mut got_ping = false;
+    for _ in 0..500_000 {
+        if let Some(rx) = e1000.poll_receive_frame() {
+            if let Ok(ParsedEthEvent::IcmpEchoReply { src_ip, id, seq, payload }) = parse_ethernet_frame(&rx) {
+                if src_ip == lease.router_ip && id == 0x1700 && seq == 1 && payload == b"RXNU_E1000E_PING" {
+                    ping_rtt_us = (monotonic_ns().saturating_sub(ping_t0)) / 1_000;
+                    got_ping = true;
+                    break;
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+    assert!(got_ping, "must receive live ICMP Echo Reply from 10.0.3.2 over e1000e");
+    deliver_pending_irqs();
+    let e1000_irqs = msi_vector_count(E1000E_MSIX_VECTOR).saturating_sub(base_e1000_irqs);
+    let (tx_cnt, rx_cnt) = e1000.counters();
+    assert_eq!(vtd.fault_status().unwrap() & 0x3, 0);
+    kprintln!(
+        "[M17 PASS 2/3] Live e1000e DHCPv4 ACK (IP=10.0.3.15, GW=10.0.3.2, DNS=10.0.3.3) + ICMP Ping 10.0.3.2 RTT={}us (TX={}, RX={}, MSI-X 0x34={}, VT-d FSTS=0)!",
+        ping_rtt_us,
+        tx_cnt,
+        rx_cnt,
+        e1000_irqs
+    );
+
+    // --- [M17 TEST 3/3] RFC 5681 TCP Congestion Control (`cwnd` Slow-Start -> AIMD -> RTO Multiplicative Decrease) ---
+    let stack = NetStack::new(mac, lease.yiaddr);
+    stack.configure_dhcp_lease(&lease);
+    let srv = stack.socket(AF_INET, SOCK_STREAM).unwrap();
+    let addr = SockAddrIn { ip: [127, 0, 0, 1], port: 9230 };
+    stack.bind(srv, addr).unwrap();
+    stack.listen(srv).unwrap();
+    let cli = stack.socket(AF_INET, SOCK_STREAM).unwrap();
+    stack.connect(cli, addr).unwrap();
+    let _ = stack.accept(srv).unwrap();
+
+    stack.set_socket_ssthresh(cli, 3000).unwrap();
+    stack.sendto(cli, &[0x55; 1200], None).unwrap();
+    let (cwnd_ss, _) = stack.socket_congestion_info(cli).unwrap();
+    stack.sendto(cli, &[0x66; 1200], None).unwrap();
+    let (cwnd_aimd, _) = stack.socket_congestion_info(cli).unwrap();
+    assert!(cwnd_aimd > cwnd_ss && (cwnd_aimd - cwnd_ss) < TCP_DEFAULT_MSS);
+
+    stack.set_drop_next_tx_once();
+    stack.sendto(cli, b"CONGESTION_LOSS", None).unwrap();
+    assert_eq!(stack.poll_retransmit_timers(900_000), 1);
+    let (cwnd_md, ssthresh_md) = stack.socket_congestion_info(cli).unwrap();
+    assert_eq!(ssthresh_md, 2 * TCP_DEFAULT_MSS);
+    assert_eq!(cwnd_md, TCP_DEFAULT_MSS + 15);
+    kprintln!(
+        "[M17 PASS 3/3] RFC 5681 TCP Congestion Control verified: Slow-Start cwnd={} -> AIMD cwnd={} -> RTO MD (ssthresh={}, cwnd={})",
+        cwnd_ss,
+        cwnd_aimd,
+        ssthresh_md,
+        cwnd_md
     );
 }

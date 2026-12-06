@@ -20,6 +20,7 @@ members = [
     "drivers/drv-gop-fb",
     "drivers/drv-q35-ahci-rkext",
     "drivers/drv-virtio-net",
+    "drivers/drv-intel-e1000e",
     "drivers/drv-hid-input",
     "drivers/drv-nvme",
     "tools/elf2macho",
@@ -29,7 +30,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 
