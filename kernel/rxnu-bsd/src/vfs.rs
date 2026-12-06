@@ -335,6 +335,33 @@ impl FdTable {
         Ok(fd)
     }
 
+    pub fn clone_fd_entry(&self, fd: i32) -> BsdResult<OpenFileDesc> {
+        self.table.get(&fd).cloned().ok_or(Errno::Ebadf)
+    }
+
+    pub fn install_inherited_fd(&mut self, dst_fd: i32, desc: OpenFileDesc) -> BsdResult<()> {
+        if dst_fd < 0 || dst_fd >= 256 {
+            return Err(Errno::Ebadf);
+        }
+        if let Some(prev) = self.table.remove(&dst_fd) {
+            if let VfsEntry::PipeWrite(ref p) = prev.entry {
+                p.remove_writer();
+            }
+        }
+        if let VfsEntry::PipeWrite(ref p) = desc.entry {
+            p.add_writer();
+        }
+        self.table.insert(dst_fd, desc);
+        Ok(())
+    }
+
+    pub fn close_all(&mut self) {
+        let keys: Vec<i32> = self.table.keys().copied().collect();
+        for fd in keys {
+            let _ = self.close(fd);
+        }
+    }
+
     pub fn close(&mut self, fd: i32) -> BsdResult<()> {
         let removed = self.table.remove(&fd).ok_or(Errno::Ebadf)?;
         if let VfsEntry::PipeWrite(ref p) = removed.entry {

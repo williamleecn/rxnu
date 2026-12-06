@@ -2,7 +2,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! `rxnu-kernel` (v0.8.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v0.9.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -26,7 +26,8 @@ use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, StorageEr
 use rxnu_bsd::commpage::{update_global_commpage_cpus, MappedCommpage, COMM_PAGE64_SIGNATURE_BYTES, COMM_PAGE_THIS_VERSION};
 use rxnu_bsd::sched::{run_concurrent_preemptive_processes, SchedProcState};
 use rxnu_bsd::errno::Errno;
-use rxnu_bsd::proc::{BsdProcess, DEFAULT_PIE_SLIDE};
+use rxnu_bsd::macho::{lookup_exports_trie, parse_macho64, MH_DYLIB};
+use rxnu_bsd::proc::{BsdProcess, DEFAULT_DYLIB_BASE_X86_64, DEFAULT_PIE_SLIDE};
 use rxnu_bsd::shared_region::SHARED_REGION_BASE_X86_64;
 use rxnu_bsd::syscall::{SyscallStats, XnuSyscallRouter};
 use rxnu_bsd::user_images::{
@@ -42,7 +43,7 @@ use rxnu_hal::apic::{
 };
 use rxnu_hal::arch::{
     decode_xnu_syscall, encode_xnu_syscall, execute_ring3_trampoline, register_syscall_handler,
-    run_mapped_ring3_process, trigger_breakpoint_selftest, SyscallAction, SyscallFrame, XnuSyscall,
+    run_mapped_ring3_process, run_mapped_ring3_process_with_cr3, trigger_breakpoint_selftest, SyscallAction, SyscallFrame, XnuSyscall,
     MACH_TRAP_MACH_MSG, MACH_TRAP_MACH_MSG2, SYSCALL_CLASS_MACH, SYSCALL_CLASS_MDEP,
     SYSCALL_CLASS_UNIX,
 };
@@ -191,7 +192,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v0.8.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v0.9.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -228,8 +229,11 @@ fn kernel_main(ctx: &HalContext) -> ! {
     kprintln!("\n--- [Phase 8] Stage M8 #PF Demand Paging & CoW, POSIX Signals, Pipe/PTY & bsdthread/ulock Suite ---");
     run_m8_verification_suite(ctx, &mig_server);
 
+    kprintln!("\n--- [Phase 9] Stage M9 Exports Trie, Chained Fixups, libSystem.B.dylib & /bin/rxsh Pipeline Suite ---");
+    run_m9_verification_suite(&registry, &mig_server);
+
     kprintln!("================================================================");
-    kprintln!("[M8 COMPLETE] All Stage M1..M8 RXNU subsystems, #PF CoW/Demand, Signals, Pipe/PTY & Pthread/ulock verified!");
+    kprintln!("[M9 COMPLETE] All Stage M1..M9 RXNU subsystems, Chained Fixups, libSystem.B.dylib & /bin/rxsh pipeline verified!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
 }
@@ -965,7 +969,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 0.8.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 0.9.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -1796,5 +1800,182 @@ fn run_m8_verification_suite(ctx: &HalContext, mig_server: &Arc<IokitMigServer>)
     kprintln!(
         "[M8 PASS 5/5] Verified bsdthread_create (worker TID=0x{:x}) + __ulock_wait/__ulock_wake futex wakeup!",
         worker_tid
+    );
+}
+
+fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: &Arc<IokitMigServer>) {
+    // --- [M9 TEST 1/5] Mount SATA Port 2 (`ide.2`) GPT + Multi-Level APFS `"UserlandHD"` via `.rkext` DMA ---
+    let mut match_map = PropMap::new();
+    match_map.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
+    let ahci_entry = registry
+        .find_matching_services(&match_map.into_os_value())
+        .next()
+        .expect("Q35AhciController must be registered");
+    let conn_port = ahci_entry
+        .open_user_client(&TaskCredentials::KERNEL_SELF, 0, None)
+        .expect("open kernel UserClient on Q35AhciController for Port 2");
+    let KernelObject::IoUserClient(ref k_uc) = *conn_port.kobject() else {
+        panic!("expected IoUserClient");
+    };
+    let uc = Arc::clone(
+        k_uc.as_any()
+            .downcast_ref::<UserClientKObject>()
+            .unwrap()
+            .client(),
+    );
+
+    let usr_disk = Arc::new(RkextSataPortBlockDevice {
+        uc,
+        port_idx: 2, // AHCI Port 2 (`ide.2`) carrying rustc-compiled Mach-O userland!
+        total_sectors: 4096,
+        dma_reads: AtomicU64::new(0),
+        dma_writes: AtomicU64::new(0),
+    });
+
+    let gpt = parse_gpt_from_device(usr_disk.as_ref())
+        .expect("parse UEFI GPT on SATA Port 2 UserlandHD");
+    assert_eq!(gpt.partitions.len(), 1);
+    assert_eq!(gpt.partitions[0].name, "RXNU UserlandHD");
+    assert!(gpt.partitions[0].is_apple_apfs());
+
+    let usr_part = PartitionSlice::new(
+        usr_disk.clone() as Arc<dyn BlockDevice>,
+        gpt.partitions[0].first_lba,
+        gpt.partitions[0].last_lba,
+    )
+    .unwrap();
+    let usr_vol = ApfsVolume::mount_from_block_device(usr_part.as_ref())
+        .expect("mount 2-level APFS UserlandHD from SATA Port 2");
+    assert_eq!(usr_vol.volume_name(), "UserlandHD");
+    assert_eq!(usr_vol.transaction_xid(), 300);
+    assert_eq!(usr_vol.btree_height(), 2);
+
+    let m9_vfs = RamFs::new(true);
+    populate_standard_system_ramfs(&m9_vfs).expect("populate M9 base RamFs");
+    let overlaid = m9_vfs
+        .mount_apfs_volume(&usr_vol, true)
+        .expect("overlay UserlandHD Mach-O binaries into M9 VFS");
+    assert_eq!(overlaid, 3);
+    kprintln!(
+        "[M9 PASS 1/5] Mounted SATA Port 2 GPT+APFS 'UserlandHD' (xid=300, {} DMA reads) -> overlaid libSystem.B.dylib, /bin/uname & /bin/rxsh",
+        usr_disk.dma_reads.load(Ordering::Relaxed)
+    );
+
+    // --- [M9 TEST 2/5] Audit `libSystem.B.dylib` `MH_DYLIB` & ULEB128 `LC_DYLD_EXPORTS_TRIE` ---
+    let dylib_bytes = m9_vfs
+        .read_file_bytes("/usr/lib/libSystem.B.dylib")
+        .expect("read /usr/lib/libSystem.B.dylib");
+    let parsed_dylib = parse_macho64(&dylib_bytes).expect("parse MH_DYLIB");
+    assert_eq!(parsed_dylib.filetype, MH_DYLIB);
+    let trie_range = parsed_dylib
+        .exports_trie
+        .expect("libSystem.B.dylib must carry LC_DYLD_EXPORTS_TRIE");
+    let trie_slice =
+        &dylib_bytes[trie_range.dataoff as usize..(trie_range.dataoff + trie_range.datasize) as usize];
+    let off_pipe2 = lookup_exports_trie(trie_slice, "_pipe2")
+        .unwrap()
+        .expect("_pipe2 exported");
+    let off_spawn = lookup_exports_trie(trie_slice, "_posix_spawn_stdout")
+        .unwrap()
+        .expect("_posix_spawn_stdout exported");
+    let off_sysctl = lookup_exports_trie(trie_slice, "_sysctl")
+        .unwrap()
+        .expect("_sysctl exported");
+    assert!(off_pipe2 >= 0x400 && off_spawn >= 0x400 && off_sysctl >= 0x400);
+    kprintln!(
+        "[M9 PASS 2/5] Verified MH_DYLIB '/usr/lib/libSystem.B.dylib' LC_DYLD_EXPORTS_TRIE (_pipe2=+0x{:x}, _posix_spawn_stdout=+0x{:x}, _sysctl=+0x{:x})",
+        off_pipe2,
+        off_spawn,
+        off_sysctl
+    );
+
+    // --- [M9 TEST 3/5] `execve` Dynamic Linking (`LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS`) in Isolated `CR3` ---
+    let frames_before = allocated_frame_count();
+    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 0.9.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
+    let syscalls_snapshot = {
+        let rxsh_proc = BsdProcess::spawn_isolated_cr3(401, 501, Arc::clone(&m9_vfs))
+            .expect("spawn isolated-CR3 PID 401 for /bin/rxsh");
+        let launch = rxsh_proc
+            .execve_from_vfs(
+                "/bin/rxsh",
+                &["/bin/rxsh", "-c", "uname -a | wc -c"],
+                &["SHELL=/bin/rxsh", "PATH=/bin:/usr/bin"],
+            )
+            .expect("execve /bin/rxsh with LC_LOAD_DYLIB + LC_DYLD_CHAINED_FIXUPS");
+
+        assert_eq!(launch.loaded_dylib_count, 1);
+        assert_eq!(launch.chained_binds, 8);
+        assert!(launch.chained_rebases >= 10);
+        assert!(
+            rxsh_proc
+                .task
+                .vm
+                .lock()
+                .translate_vaddr(DEFAULT_DYLIB_BASE_X86_64)
+                .is_some(),
+            "libSystem.B.dylib must be mapped at 0x120000000 in rxsh UserPmap"
+        );
+        kprintln!(
+            "[M9 PASS 3/5] execve '/bin/rxsh' (CR3=0x{:x}): mapped libSystem.B.dylib @ 0x{:x}, applied ChainedBinds={} & ChainedRebases={}",
+            rxsh_proc.cr3_phys(),
+            DEFAULT_DYLIB_BASE_X86_64,
+            launch.chained_binds,
+            launch.chained_rebases
+        );
+
+        // --- [M9 TEST 4/5] Run CPL=3 `/bin/rxsh -c "uname -a | wc -c"` Spawning Isolated-CR3 `/bin/uname -a` Over Pipe ---
+        let m9_router = XnuSyscallRouter::new(Arc::clone(mig_server));
+        m9_router.push_active_process(Arc::clone(&rxsh_proc));
+        *ACTIVE_BSD_SESSION.lock() = Some(ActiveBsdProcessSession {
+            router: Arc::clone(&m9_router),
+            stats: SyscallStats::default(),
+        });
+        register_syscall_handler(m4_bsd_process_syscall_dispatcher);
+
+        let rxsh_exit = run_mapped_ring3_process_with_cr3(
+            launch.entry_rip,
+            launch.initial_user_rsp,
+            launch.mh_execute_header_vaddr,
+            rxsh_proc.cr3_phys(),
+            false,
+        )
+        .expect("run CPL=3 /bin/rxsh pipeline");
+
+        let _ = m9_router.pop_active_process();
+        rxsh_proc.fds.lock().close_all();
+        let child_proc = m9_router
+            .take_last_spawned_child()
+            .expect("/bin/rxsh must have spawned /bin/uname");
+        assert_ne!(
+            child_proc.cr3_phys(),
+            rxsh_proc.cr3_phys(),
+            "/bin/rxsh and /bin/uname must run in distinct hardware CR3 page tables!"
+        );
+        drop(child_proc);
+
+        let sess = ACTIVE_BSD_SESSION.lock().take().unwrap();
+        assert_eq!(rxsh_exit, 0, "/bin/rxsh must exit cleanly with status 0");
+        assert_eq!(sess.stats.spawned_children, 1);
+        kprintln!(
+            "[M9 PASS 4/5] CPL=3 \'/bin/rxsh -c \"uname -a | wc -c\"\' -> posix_spawn(\'/bin/uname -a\') across pipe exited 0 (bsd_syscalls={})",
+            sess.stats.bsd_syscalls
+        );
+        sess.stats.bsd_syscalls
+    };
+    assert!(syscalls_snapshot >= 18);
+
+    // --- [M9 TEST 5/5] Verify Exact Pipeline Output (`wc -c => 92`) & Full `UserPmap` Reclamation ---
+    assert_eq!(m9_vfs.captured_console_output().as_slice(), expected_output);
+    let frames_after = allocated_frame_count();
+    assert!(
+        frames_after <= frames_before + 4,
+        "All rxsh + uname UserPmap frames must be reclaimed (before={}, after={})",
+        frames_before,
+        frames_after
+    );
+    kprintln!(
+        "[M9 PASS 5/5] Verified exact pipeline stdout ('wc -c => 92') & 100% UserPmap reclamation (frames {} -> {})",
+        frames_before,
+        frames_after
     );
 }

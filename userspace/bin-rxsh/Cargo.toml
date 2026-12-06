@@ -1,0 +1,8 @@
+[package]
+name = "bin-rxsh"
+version = "0.9.0"
+edition = "2021"
+
+[[bin]]
+name = "bin-rxsh"
+path = "src/main.rs"

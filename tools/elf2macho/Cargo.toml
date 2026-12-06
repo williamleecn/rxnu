@@ -1,0 +1,10 @@
+[package]
+name = "elf2macho"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rxnu-apfs = { path = "../../kernel/rxnu-apfs" }
+rxnu-bsd = { path = "../../kernel/rxnu-bsd" }
+rxnu-storage = { path = "../../kernel/rxnu-storage" }

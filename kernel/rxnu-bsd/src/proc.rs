@@ -1,16 +1,19 @@
-//! `BsdProcess` & XNU-compliant `execve` image activator supporting both per-process
-//! isolated `CR3` (`UserPmap`, canonical VAs with zero slot limit) and shared-pmap slots.
+//! `BsdProcess` & XNU-compliant `execve` image activator supporting per-process
+//! isolated `CR3` (`UserPmap`), `LC_LOAD_DYLIB` (`MH_DYLIB`) loading, `LC_DYLD_EXPORTS_TRIE`
+//! resolution, and `LC_DYLD_CHAINED_FIXUPS` (`DYLD_CHAINED_PTR_64`) dynamic binding/rebasing.
 
 use crate::errno::{BsdResult, Errno};
-use crate::macho::{map_macho64_into_vm, parse_macho64};
+use crate::macho::{
+    apply_chained_fixups_in_vm, map_macho64_into_vm, parse_macho64, LoadedDylibExports,
+};
 use crate::shared_region::SharedRegionState;
 use crate::signal::SignalTable;
-use core::sync::atomic::{AtomicU64, Ordering};
 use crate::vfs::{FdTable, RamFs};
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::mm::PAGE_SIZE;
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::{MachTaskContext, TaskVmSpace, VmProt};
@@ -19,6 +22,7 @@ use rxnu_mach::{IpcPort, KernelObject, PortName};
 pub const USER_STACK_TOP_X86_64: u64 = 0x0000_7FFF_5FC0_0000;
 pub const USER_STACK_SIZE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_PIE_SLIDE: u64 = 0x0001_0000;
+pub const DEFAULT_DYLIB_BASE_X86_64: u64 = 0x0000_0001_2000_0000;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ExecLaunchState {
@@ -26,6 +30,9 @@ pub struct ExecLaunchState {
     pub entry_rip: u64,
     pub initial_user_rsp: u64,
     pub dyld_header_vaddr: Option<u64>,
+    pub loaded_dylib_count: usize,
+    pub chained_binds: usize,
+    pub chained_rebases: usize,
 }
 
 pub struct BsdProcess {
@@ -45,7 +52,13 @@ pub struct BsdProcess {
 }
 
 impl BsdProcess {
-    fn from_task(pid: u32, uid: u32, slot: u64, vfs: Arc<RamFs>, task: Arc<MachTaskContext>) -> Arc<Self> {
+    fn from_task(
+        pid: u32,
+        uid: u32,
+        slot: u64,
+        vfs: Arc<RamFs>,
+        task: Arc<MachTaskContext>,
+    ) -> Arc<Self> {
         let (host_self_port, task_self_port, thread_self_port) = {
             let mut ipc = task.ipc.lock();
             let hp = ipc
@@ -95,8 +108,6 @@ impl BsdProcess {
     }
 
     /// Spawns a process with its own dedicated hardware `CR3` 4-level page table (`UserPmap`).
-    /// Every isolated-`CR3` process uses canonical `slot = 0` virtual addresses (`0x1_0001_0000`,
-    /// `0x1_0800_0000`, `0x7FFF_5FC0_0000`) with zero address collision and no process count cap!
     pub fn spawn_isolated_cr3(pid: u32, uid: u32, vfs: Arc<RamFs>) -> BsdResult<Arc<Self>> {
         vfs.shared_region_vm.lock().set_use_hardware_pmap(true);
         let task = MachTaskContext::new_isolated_cr3(pid, uid).map_err(Errno::from_kern_return)?;
@@ -128,6 +139,49 @@ impl BsdProcess {
         let mut vm = self.task.vm.lock();
         let loaded_exe = map_macho64_into_vm(&exe_bytes, &parsed_exe, &mut vm, exe_slide)?;
 
+        // Load all dependent `MH_DYLIB` images (`LC_LOAD_DYLIB`) and apply `LC_DYLD_CHAINED_FIXUPS`!
+        let mut dylib_blobs: Vec<(u64, Arc<Vec<u8>>, usize, usize)> =
+            Vec::with_capacity(parsed_exe.loaded_dylibs.len());
+        for (idx, dylib_path) in parsed_exe.loaded_dylibs.iter().enumerate() {
+            let dylib_bytes = self.vfs.read_file_bytes(dylib_path)?;
+            let parsed_dylib = parse_macho64(&dylib_bytes)?;
+            let dylib_slide = DEFAULT_DYLIB_BASE_X86_64
+                + self.slot * 0x0100_0000
+                + (idx as u64) * 0x0020_0000;
+            let mapped_dylib =
+                map_macho64_into_vm(&dylib_bytes, &parsed_dylib, &mut vm, dylib_slide)?;
+            let (trie_off, trie_end) = if let Some(r) = parsed_dylib.exports_trie {
+                let s = r.dataoff as usize;
+                let e = s
+                    .checked_add(r.datasize as usize)
+                    .ok_or(Errno::Enoexec)?;
+                if e > dylib_bytes.len() {
+                    return Err(Errno::Enoexec);
+                }
+                (s, e)
+            } else {
+                (0, 0)
+            };
+            dylib_blobs.push((mapped_dylib.mh_header_vaddr, dylib_bytes, trie_off, trie_end));
+        }
+
+        let dylib_refs: Vec<LoadedDylibExports<'_>> = dylib_blobs
+            .iter()
+            .map(|(hdr_va, bytes, s, e)| LoadedDylibExports {
+                mh_header_vaddr: *hdr_va,
+                exports_trie: &bytes[*s..*e],
+            })
+            .collect();
+
+        let (chained_binds, chained_rebases) = apply_chained_fixups_in_vm(
+            &exe_bytes,
+            &parsed_exe,
+            loaded_exe.mh_header_vaddr,
+            loaded_exe.slide,
+            &dylib_refs,
+            &mut vm,
+        )?;
+
         let (entry_rip, dyld_header_vaddr) = if let Some(ref dyld_path) = loaded_exe.dylinker_path {
             let dyld_bytes = self.vfs.read_file_bytes(dyld_path)?;
             let parsed_dyld = parse_macho64(&dyld_bytes)?;
@@ -155,6 +209,9 @@ impl BsdProcess {
             entry_rip,
             initial_user_rsp,
             dyld_header_vaddr,
+            loaded_dylib_count: dylib_blobs.len(),
+            chained_binds,
+            chained_rebases,
         })
     }
 }
@@ -217,7 +274,8 @@ pub fn build_xnu_execve_stack_at(
     }
     arg_ptrs.reverse();
 
-    let mut words = Vec::with_capacity(2 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + apple_ptrs.len() + 1);
+    let mut words =
+        Vec::with_capacity(2 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + apple_ptrs.len() + 1);
     words.push(mh_execute_header_va);
     words.push(argv.len() as u64);
     words.extend_from_slice(&arg_ptrs);

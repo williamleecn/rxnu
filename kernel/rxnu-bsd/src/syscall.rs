@@ -6,12 +6,13 @@ use crate::errno::{BsdResult, Errno};
 use crate::kqueue::{Kevent64Wire, KeventQosWire};
 use crate::proc::BsdProcess;
 use crate::signal::{SigActionEntry, UContextWire};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::arch::{
-    current_syscall_user_gs_base, decode_xnu_syscall, run_mapped_ring3_process, set_active_syscall_user_gs_base, SyscallAction,
+    current_syscall_user_gs_base, decode_xnu_syscall, run_mapped_ring3_process, run_mapped_ring3_process_with_cr3, set_active_syscall_user_gs_base, SyscallAction,
     SyscallFrame, XnuSyscall, MACH_TRAP_HOST_CREATE_MACH_VOUCHER, MACH_TRAP_HOST_SELF,
     MACH_TRAP_MACH_MSG, MACH_TRAP_MACH_MSG2, MACH_TRAP_MACH_MSG_OVERWRITE,
     MACH_TRAP_MACH_VOUCHER_EXTRACT_ATTR_RECIPE, MACH_TRAP_REPLY_PORT, MACH_TRAP_TASK_SELF,
@@ -496,7 +497,10 @@ impl XnuSyscallRouter {
                 let val_bytes: Vec<u8> = match (c0, c1) {
                     (1, 1) => b"Darwin\0".to_vec(),
                     (1, 2) => b"24.0.0\0".to_vec(),
-                    (6, 3) => 1u32.to_le_bytes().to_vec(),
+                    (1, 4) => b"RXNU Kernel Version 0.9.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
+                    (1, 10) => b"rxnu-q35.local\0".to_vec(),
+                    (6, 1) => b"x86_64\0".to_vec(),
+                    (6, 3) => 2u32.to_le_bytes().to_vec(),
                     (6, 7) => 4096u32.to_le_bytes().to_vec(),
                     _ => return Err(Errno::Enoent),
                 };
@@ -700,36 +704,82 @@ impl XnuSyscallRouter {
             SYS_POSIX_SPAWN => {
                 let pid_out_uptr = frame.arg0_rdi;
                 let path_uptr = frame.arg1_rsi;
-                let exec_path = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_cstring(path_uptr, 512)
-                    .map_err(Errno::from_kern_return)?;
+                let stdout_fd_override = frame.arg2_rdx as i32;
+                let argv_uptr = frame.arg3_r10;
 
-                let use_hw_pmap = proc.task.vm.lock().uses_hardware_pmap();
+                let (exec_path, owned_argv, is_iso_cr3, use_hw_pmap) = {
+                    let vm = proc.task.vm.lock();
+                    let ep = vm
+                        .read_user_cstring(path_uptr, 512)
+                        .map_err(Errno::from_kern_return)?;
+                    let mut args_vec: Vec<String> = Vec::new();
+                    if argv_uptr != 0 {
+                        for idx in 0..16u64 {
+                            let ptr_bytes = vm
+                                .read_user_bytes(argv_uptr + idx * 8, 8)
+                                .map_err(Errno::from_kern_return)?;
+                            let s_ptr = u64::from_le_bytes(ptr_bytes.try_into().unwrap());
+                            if s_ptr == 0 {
+                                break;
+                            }
+                            let arg_s = vm
+                                .read_user_cstring(s_ptr, 512)
+                                .map_err(Errno::from_kern_return)?;
+                            args_vec.push(arg_s);
+                        }
+                    }
+                    if args_vec.is_empty() {
+                        args_vec.push(ep.clone());
+                    }
+                    (ep, args_vec, vm.is_isolated_cr3(), vm.uses_hardware_pmap())
+                };
+
                 let child_pid = proc.vfs.alloc_child_pid();
-                let child = BsdProcess::spawn_new(
-                    child_pid,
-                    proc.uid,
-                    Arc::clone(&proc.vfs),
-                    use_hw_pmap,
-                );
+                let child = if is_iso_cr3 {
+                    BsdProcess::spawn_isolated_cr3(child_pid, proc.uid, Arc::clone(&proc.vfs))?
+                } else {
+                    BsdProcess::spawn_new(
+                        child_pid,
+                        proc.uid,
+                        Arc::clone(&proc.vfs),
+                        use_hw_pmap,
+                    )
+                };
+
+                if stdout_fd_override > 0 {
+                    let inherited = proc.fds.lock().clone_fd_entry(stdout_fd_override)?;
+                    child.fds.lock().install_inherited_fd(1, inherited)?;
+                }
+
+                let argv_refs: Vec<&str> = owned_argv.iter().map(|s| s.as_str()).collect();
                 let launch = child.execve_from_vfs(
                     &exec_path,
-                    &[exec_path.as_str()],
-                    &["LAUNCHED_BY=launchd"],
+                    &argv_refs,
+                    &["LAUNCHED_BY=launchd", "PATH=/bin:/sbin:/usr/bin"],
                 )?;
 
                 stats.spawned_children += 1;
                 self.push_active_process(Arc::clone(&child));
-                let child_exit = run_mapped_ring3_process(
-                    launch.entry_rip,
-                    launch.initial_user_rsp,
-                    launch.mh_execute_header_vaddr,
-                )
-                .map_err(|_| Errno::Eio)?;
+                let child_cr3 = child.cr3_phys();
+                let child_exit = if child_cr3 != 0 {
+                    run_mapped_ring3_process_with_cr3(
+                        launch.entry_rip,
+                        launch.initial_user_rsp,
+                        launch.mh_execute_header_vaddr,
+                        child_cr3,
+                        false,
+                    )
+                    .map_err(|_| Errno::Eio)?
+                } else {
+                    run_mapped_ring3_process(
+                        launch.entry_rip,
+                        launch.initial_user_rsp,
+                        launch.mh_execute_header_vaddr,
+                    )
+                    .map_err(|_| Errno::Eio)?
+                };
                 let _ = self.pop_active_process();
+                child.fds.lock().close_all();
 
                 let encoded_wait_status = ((child_exit as i32) & 0xFF) << 8;
                 proc.vfs.record_child_exit(child_pid, encoded_wait_status);

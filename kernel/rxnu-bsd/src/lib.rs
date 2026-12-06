@@ -189,4 +189,111 @@ mod tests {
         assert_eq!(decoded.ctx.rip, 0x100010333);
         assert_eq!(decoded.prev_blocked_mask, 0x12);
     }
+
+    #[test]
+    fn test_macho_exports_trie_and_chained_fixups_bind_and_rebase() {
+        use super::macho::*;
+        use rxnu_mach::vm::{TaskVmSpace, VmProt};
+
+        // 1. Encode & lookup ULEB128 `LC_DYLD_EXPORTS_TRIE`
+        let trie = encode_exports_trie(&[
+            ("_write", 0x240),
+            ("_puts", 0x310),
+            ("_pipe2", 0x480),
+            ("_posix_spawn_stdout", 0x520),
+        ]);
+        assert_eq!(lookup_exports_trie(&trie, "_write").unwrap(), Some(0x240));
+        assert_eq!(lookup_exports_trie(&trie, "_puts").unwrap(), Some(0x310));
+        assert_eq!(lookup_exports_trie(&trie, "_pipe2").unwrap(), Some(0x480));
+        assert_eq!(
+            lookup_exports_trie(&trie, "_posix_spawn_stdout").unwrap(),
+            Some(0x520)
+        );
+        assert_eq!(lookup_exports_trie(&trie, "_nonexistent").unwrap(), None);
+
+        // 2. Construct a `LC_DYLD_CHAINED_FIXUPS` blob with 1 Bind (`_puts` + 0) at +0x00 and 1 Rebase (`0x1_0000_0440`) at +0x08!
+        let mut cf = alloc::vec::Vec::new();
+        // header (28 bytes): fixups_version=0, starts_offset=28, imports_offset=64, symbols_offset=68, imports_count=1, imports_format=1, symbols_format=0
+        cf.extend_from_slice(&0u32.to_le_bytes());
+        cf.extend_from_slice(&28u32.to_le_bytes());
+        cf.extend_from_slice(&64u32.to_le_bytes());
+        cf.extend_from_slice(&68u32.to_le_bytes());
+        cf.extend_from_slice(&1u32.to_le_bytes());
+        cf.extend_from_slice(&DYLD_CHAINED_IMPORT.to_le_bytes());
+        cf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(cf.len(), 28);
+
+        // starts_in_image at 28: seg_count=2, seg_info_offset=[0, 12] -> total 12 bytes (28..40)
+        cf.extend_from_slice(&2u32.to_le_bytes());
+        cf.extend_from_slice(&0u32.to_le_bytes());
+        cf.extend_from_slice(&12u32.to_le_bytes());
+        assert_eq!(cf.len(), 40);
+
+        // starts_in_segment at 40 (24 bytes -> 40..64):
+        // size=24, page_size=4096, pointer_format=2 (DYLD_CHAINED_PTR_64), segment_offset=0x1000, max_valid=0, page_count=1, page_start[0]=0
+        cf.extend_from_slice(&24u32.to_le_bytes());
+        cf.extend_from_slice(&4096u16.to_le_bytes());
+        cf.extend_from_slice(&DYLD_CHAINED_PTR_64.to_le_bytes());
+        cf.extend_from_slice(&0x1000u64.to_le_bytes());
+        cf.extend_from_slice(&0u32.to_le_bytes());
+        cf.extend_from_slice(&1u16.to_le_bytes());
+        cf.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(cf.len(), 64);
+
+        // imports[0] at 64: lib_ordinal=1, weak=0, name_offset=1 -> `(1 << 9) | 1`
+        let imp0: u32 = (1u32 << 9) | 1u32;
+        cf.extend_from_slice(&imp0.to_le_bytes());
+        // symbols at 68: `\0_puts\0`
+        cf.extend_from_slice(b"\0_puts\0\0");
+
+        let mut vm = TaskVmSpace::new(false);
+        let exe_hdr_va = 0x0000_0001_0001_0000u64;
+        let exe_slide = 0x0001_0000u64;
+        let mut data_page = alloc::vec![0u8; 4096];
+        // Slot 0 (+0x00): Bind ord=0 (`_puts`), next=2 (`+8` bytes), bit63=1
+        let bind_slot: u64 = (1u64 << 63) | (2u64 << 51) | 0u64;
+        // Slot 1 (+0x08): Rebase target=`0x0001_0000_0440`, next=0, bit63=0
+        let rebase_slot: u64 = 0x0001_0000_0440u64;
+        data_page[0..8].copy_from_slice(&bind_slot.to_le_bytes());
+        data_page[8..16].copy_from_slice(&rebase_slot.to_le_bytes());
+        vm.map_fixed_range(exe_hdr_va + 0x1000, 4096, &data_page, VmProt::RW)
+            .unwrap();
+
+        let fake_parsed = ParsedMachO64 {
+            filetype: MH_EXECUTE,
+            flags: MH_PIE,
+            segments: alloc::vec![],
+            dylinker_path: None,
+            loaded_dylibs: alloc::vec![alloc::string::String::from("/usr/lib/libSystem.B.dylib")],
+            exports_trie: None,
+            chained_fixups: Some(LinkeditBlobRange {
+                dataoff: 0,
+                datasize: cf.len() as u32,
+            }),
+            lc_main_entryoff: Some(0x400),
+            lc_main_stacksize: 65536,
+            unixthread_rip: None,
+            uuid: None,
+        };
+        let dylib_exp = [LoadedDylibExports {
+            mh_header_vaddr: 0x0000_0001_2000_0000,
+            exports_trie: &trie,
+        }];
+        let (binds, rebases) = apply_chained_fixups_in_vm(
+            &cf,
+            &fake_parsed,
+            exe_hdr_va,
+            exe_slide,
+            &dylib_exp,
+            &mut vm,
+        )
+        .unwrap();
+        assert_eq!((binds, rebases), (1, 1));
+
+        let patched = vm.read_user_bytes(exe_hdr_va + 0x1000, 16).unwrap();
+        let p_bind = u64::from_le_bytes(patched[0..8].try_into().unwrap());
+        let p_rebase = u64::from_le_bytes(patched[8..16].try_into().unwrap());
+        assert_eq!(p_bind, 0x0000_0001_2000_0310);
+        assert_eq!(p_rebase, 0x0000_0001_0001_0440);
+    }
 }

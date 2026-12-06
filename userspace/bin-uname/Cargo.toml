@@ -1,0 +1,8 @@
+[package]
+name = "bin-uname"
+version = "0.9.0"
+edition = "2021"
+
+[[bin]]
+name = "bin-uname"
+path = "src/main.rs"
