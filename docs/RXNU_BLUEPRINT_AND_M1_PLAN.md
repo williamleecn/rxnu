@@ -71,6 +71,7 @@ rxnu/
 
 
 
+
 ```
 
 ## 3. `x86_64` 全局虚拟内存布局规范
@@ -277,6 +278,7 @@ rxnu/
 
 
 
+
 ```
 
 # 阶段 M2 详细模块设计：Mach IPC、`OSSerialize`、`.rkext` 动态加载器与 `rio-kit` PCIe 驱动
@@ -428,6 +430,7 @@ rxnu/
 
 
 
+
 ```
 
 # 第三部分：阶段 M3 详细设计与验收记录（MIG `2800` 线协议、OOL/共享内存、异步 `wake_port` 与 CPL=3 `SYSCALL`）
@@ -468,6 +471,7 @@ rxnu/
 ================================================================
 [M3 COMPLETE] All Stage M1 + M2 + M3 subsystems & live CPL=3 SYSCALL -> .rkext verified!
 ================================================================
+
 
 
 
@@ -518,6 +522,7 @@ rxnu/
 
 
 
+
 ```
 
 # 第五部分：阶段 M5 详细设计与收官验收记录（`rxnu-apfs`、`IOFramebuffer` GOP、`kqueue`/`kevent_qos`、Voucher/Bootstrap 与 PID 1 `launchd` 闭环）
@@ -563,6 +568,7 @@ rxnu/
 ================================================================
 
 
+
 ```
 
 ## 第六至第十部分：阶段 M6–M10 生产化演进设计与 `v1.0.0` 全栈验收记录
@@ -599,7 +605,6 @@ rxnu/
 
 * **TCP/IP 协议栈、BSD Socket 与 HID 子系统（`rxnu-net` + `drv-virtio-net` + `drv-hid-input`）**：100% `#![forbid(unsafe_code)]` 实现 Ethernet/ARP/IPv4/ICMP/UDP/TCP 三次握手与流状态机、全套 Darwin `AF_INET` Socket 系统调用（`#29/#30/#97/#98/#104/#105/#106/#133/#134`）、`kqueue` `EVFILT_READ`/`EVFILT_WRITE` 动态唤醒及 `IOHIDSystem` `/dev/hid0` 输入事件队列，并通过 CPL=3 `/bin/net_hid_diag` 完成端到端闭环验证（QEMU 退出码 `33`）。
 
-
 ## 第十一部分：第三阶段无头服务器生产化演进与 `v2.0.0` 里程碑总结（阶段 M11–M14）
 
 在达成 `v1.0.0`（阶段 M1–M10）架构闭环的基础上，RXNU 通过阶段 **M11 → M14** 完成了无头服务器核心路径的深度生产化重构，全面达成 **`v2.0.0`** 里程碑：
@@ -627,3 +632,36 @@ rxnu/
 * **生产级 TCP 与 RFC 1035 DNS（`kernel/rxnu-net`）**：实现 TCP 滑动窗口流控（`snd_una`/`snd_wnd`/`rcv_wnd`）、基于 `BTreeMap<u32, Vec<u8>>` 的乱序到达分段重组队列（逆序到达分段自动拼接并推进 `rcv_nxt`）、RFC 6298 Jacobson/Karels 自适应 `SRTT`/`RTTVAR`/`RTO` 指数退避超时重传定时器，以及支持 `0xC0` 压缩指针的 RFC 1035 UDP DNS `A` 记录编解码器。
 
 * **纯 Rust 远程命令守护进程 `/sbin/rxsshd`（`userspace/bin-rxsshd`）**：在硬件 `LAPIC` 定时器（`Vector 0x20`）抢占调度与双独立 `CR3` 隔离下，并发运行 `/sbin/rxsshd` 守护进程（监听 UDP `:5353` 与 TCP `:2222`）及客户端进程，完成实时 DNS 域名解析（`rxnu-q35.local -> 127.0.0.1`）、`RXSSH-2.0` 挑战-响应密钥流加密与 64 位 MAC 认证，跨 TCP 套接字远程执行 `"uname -a"` 并精确校验 92 字节输出与消息认证码（QEMU 退出码 `33`）。
+## 第十二部分：第四阶段全栈生产级演进与 `v3.0.0` 正式版总结（阶段 M15–M20）
+
+在完成无头服务器基线 `v2.0.0`（阶段 M1–M14）后，RXNU 通过第四阶段 **M15 → M20** 彻底解除了内核并发模型、物理存储/外设/网卡驱动、用户态动态库与密码学安全链路的工程瓶颈，正式达成日常工作级操作系统 **`v3.0.0` GA（General Availability）**：
+
+### 15. 阶段 M15（`v2.1.0`）：异步抢占式进程表（`fork` + 原地 `execve` + `BlockedWait4`）、多 Arena 动态内核堆与按需流式 `rxnu-apfs`
+
+* **真正异步并发的进程生命周期（`rxnu-bsd::sched` + `proc`）**：彻底解耦抢占调度下的 `#2 fork`，子进程推入调度运行队列与父进程异步并行推进；新增原地替换用户地址空间的 `#59 execve`（`execve_replace_image`，保留 PID/打开文件表/当前目录）、支持 `BlockedWait4` 睡眠唤醒与 `WNOHANG` 的 `#7 wait4`、定时器轮睡眠唤醒 `#240 nanosleep`（`SleepingUntilNs`），以及 `#73 munmap`、`#74 mprotect`、`#201 ftruncate`、`#153/#154 pread/pwrite` 与 `#116 gettimeofday`。
+* **16 MiB+ 动态多 Arena 内核堆与零全盘拷贝 `ApfsStreamingVolume`**：`tcb/rxnu-hal::mm` 支持按需动态分配物理帧段扩展内核堆；`rxnu-apfs` 新增容量上限固定（LRU 置换）的按需 4KiB 块读取器 `ApfsStreamingVolume`，支持任意 GB/TB 级磁盘卷零全盘内存拷贝随机流式读取。
+
+### 16. 阶段 M16（`v2.2.0`）：`drv-nvme` 64 KiB `PRP2`/`PRP List` 散聚 DMA、USB 3.0 `bus-xhci` HID 驱动与 CMOS RTC/ACPI 电源管理
+
+* **跨页 NVMe 散聚大块 DMA（`drivers/drv-nvme`）**：在 Intel VT-d `DID=3`（`IOVA=0xD020_0000..0xD021_6000`）下支持双页直传 `PRP2`（8 KiB）与 4KiB `PRP List` 指针数组，单条 NVMe I/O 命令最高吞吐 **64 KiB（128 扇区）** 且 `VT-d FSTS=0`。
+* **`#![forbid(unsafe_code)]` USB 3.0 xHCI 主控与硬件实时钟/ACPI（`drivers/bus-xhci` + `tcb/rxnu-hal`）**：绑定 PCIe `Class 0C:03:30` xHCI 控制器（VT-d `DID=4` `IOVA=0xD030_0000`，MSI-X `Vector 0x33`），完成 `HCRST`、`DCBAAP`/`CRCR`/`ERST` 环配置、`Enable Slot`、`Address Device` 及 `EP0 GET_DESCRIPTOR`，成功枚举 USB HID Boot Keyboard（`0627:0001`）；同时读取 MC146818 CMOS RTC 真实 UTC 挂钟并解析 UEFI ACPI `"FACP"`（FADT `PM1a=0x604`、`PM_TMR=0x608` 3.579545 MHz 硬件计时器与 `S5` 软关机）。
+
+### 17. 阶段 M17（`v2.3.0`）：`#![forbid(unsafe_code)]` Intel `e1000e` 千兆物理网卡驱动、DHCPv4 动态租约、ICMP `ping` 与 TCP AIMD 拥塞控制
+
+* **物理千兆网卡驱动（`drivers/drv-intel-e1000e`）**：100% `#![forbid(unsafe_code)]` 驱动 Intel `82574L` PCIe 千兆以太网控制器（`8086:10d3`，VT-d `DID=5` `IOVA=0xD040_0000`，MSI-X `Vector 0x34`），管理 16 槽硬件 RX/TX 描述符环并建立 `1000 Mbps` 链路。
+* **完整外网接入与拥塞控制（`kernel/rxnu-net`）**：在 `e1000e` 物理链路上跑通 **RFC 2131 DHCPv4 `DISCOVER → OFFER → REQUEST → ACK`** 四步租约握手（动态获取 `10.0.3.15`、网关 `10.0.3.2`、DNS `10.0.3.3`）、**RFC 792 ICMPv4 Echo `ping`**（实测网关往返时延 ~250 µs），以及 **RFC 5681 TCP 拥塞窗口控制**（慢启动指数增长 + AIMD 线性拥塞避免 + 超时乘性减半）。
+
+### 18. 阶段 M18（`v2.4.0`）：完备化 `libSystem.B.dylib`（线程安全 `_mmap` 块堆分配器）、完整 `termios` 作业控制与 8×16 像素字体 VT100 帧缓冲终端
+
+* **零 GOT 线程安全用户态堆与扩展导出表（`userspace/libsystem-darwin`）**：内置基于 `AtomicU32` 自旋锁与 64KiB `_mmap` Arena 的自由链表块分配器（`_malloc`/`_calloc`/`_realloc`/`_free`，支持块切分与相邻空闲块合并），同步补齐 `_tcgetattr`/`_tcsetattr`/`_tcgetpgrp`/`_tcsetpgrp`/`_isatty`/`_ioctl`/`_setpgid`/`_getpgrp`/`_setsid`/`_kill`/`_sigaction`/`_lseek`/`_rmdir`/`_access`/`_chmod`。
+* **POSIX 终端行规程与图形控制台（`rxnu-bsd::ipc_tty` + `drivers/drv-gop-fb`）**：实现 72 字节 `DarwinTermios`（`ICANON` 退格行编辑与 Raw 原始模式透传、`ISIG` `Ctrl-C` 向控制终端前台进程组 `fg_pgid` 广播 `SIGINT`）；在 `1280×800×32bpp` UEFI GOP 物理显存（`0xC000_0000`）上实现内置 95 字符 **8×16 点阵字库**、`160×49` 字符网格、16 色 ANSI SGR 与整屏滚屏的 `Vt100FramebufferConsole`。
+
+### 19. 阶段 M19（`v2.5.0`）：通用 POSIX Shell `/bin/rxsh`、17 合一纯 Rust `/bin/corebox`（含 USTAR `tar`）与模态编辑器 `/bin/rxvi`
+
+* **通用词法语法 Shell 引擎（`userspace/bin-rxsh`）**：支持脚本文件执行（`/bin/rxsh script.sh`）、引号/注释/`$?` 展开、任意多级 `$PATH` 并发管道（`cmd1 | cmd2 | cmd3`）、输入/覆盖/追加文件重定向（`<`、`>`、`>>`）、内建 `cd`/`pwd`/`wait`/`exit` 以及后台异步作业 `&`。
+* **日常开发工具箱（`bin-corebox` + `bin-rxvi`）**：`/bin/corebox` 原生集成 `ls`、`cat`、`cp`、`mv`、`rm`、`mkdir`、`head`、`tail`、`wc`、`grep`、`find`、IEEE POSIX.1 512B USTAR `tar`（`-cf`/`-tf`/`-xf`）、`ps`、`top`、`df`、`free`、`kill`、`echo`；`/bin/rxvi` 基于 Raw `termios` 与动态堆缓冲实现 `Normal`（`h/j/k/l/0/$/x/dd/i/a/o`）、`Insert` 与 `Ex`（`:w`/`:q`/`:wq`/`:q!`）模态文件编辑。
+
+### 20. 阶段 M20（`v3.0.0` GA）：`#![forbid(unsafe_code)]` 现代密码学引擎 `rxnu-crypto`、`RXSSH-3.0` 安全远程终端与 `/bin/netbox` 网络套件
+
+* **零 `unsafe` 标准现代密码学子系统（`kernel/rxnu-crypto`）**：100% `#![no_std]` + `#![forbid(unsafe_code)]` 原生实现并通过 NIST FIPS / IETF RFC 官方测试向量校验的 **FIPS 180-4 SHA-256 / SHA-512**、**RFC 2104 HMAC-SHA256**、**RFC 5869 HKDF-SHA256**、**RFC 8439 ChaCha20-Poly1305 AEAD**（常数时间认证标签比对）、**RFC 7748 X25519** 前向安全椭圆曲线密钥交换与 **RFC 8032 Ed25519** 数字签名/验签。
+* **生产级远程加密终端与网络诊断套件（`bin-rxsshd` + `bin-netbox` + 63 符号 `libSystem.B.dylib`）**：导出第 63 个系统符号 `_getentropy (#500)`；`/sbin/rxsshd` 升级支持 `RXSSH-3.0`（双端随机 `X25519` ECDH + `Ed25519` 主机公钥签名验签 + `HKDF-SHA256` 双向会话密钥派生 + `ChaCha20-Poly1305` AEAD 加密认证）与 `:8088` HTTP/1.1 服务；新增 `/bin/netbox` 提供 `ifconfig`、经 PCIe `e1000e` 硬件收发的实时 `ping`、`rxcurl` HTTP/1.1 客户端与 `dig`，在双核 QEMU Q35 全硬件外设环境下一次性通过全部 M1–M20 共 20 个阶段联调验收（退出码 `33`）。

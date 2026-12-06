@@ -7,7 +7,7 @@ use crate::ipc_tty::{DarwinTermios, TIOCGETA, TIOCGPGRP, TIOCGWINSZ, TIOCSETA, T
 use crate::kqueue::{Kevent64Wire, KeventQosWire};
 use crate::proc::BsdProcess;
 use crate::signal::{SigActionEntry, UContextWire};
-use crate::vfs::{resolve_cwd_path, VfsEntry};
+use crate::vfs::{execute_hw_ping, query_hw_ifconfig, resolve_cwd_path, VfsEntry};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -1041,10 +1041,29 @@ impl XnuSyscallRouter {
                 let val_bytes: Vec<u8> = match (c0, c1) {
                     (1, 1) => b"Darwin\0".to_vec(),
                     (1, 2) => b"24.0.0\0".to_vec(),
-                    (1, 4) => b"RXNU Kernel Version 2.5.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
+                    (1, 4) => b"RXNU Kernel Version 3.0.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
                     (1, 10) => b"rxnu-q35.local\0".to_vec(),
                     (1, 14) => proc.vfs.format_proc_table(),
                     (3, 1) => proc.vfs.format_df_table(),
+                    (4, 17) => query_hw_ifconfig(),
+                    (4, 18) => {
+                        let ip = if namelen >= 3 {
+                            let raw_ip = i32::from_le_bytes(raw_mib[8..12].try_into().unwrap()) as u32;
+                            raw_ip.to_be_bytes()
+                        } else {
+                            [10, 0, 3, 2]
+                        };
+                        let seq = if namelen >= 4 {
+                            i32::from_le_bytes(raw_mib[12..16].try_into().unwrap()) as u16
+                        } else {
+                            1
+                        };
+                        let (ok, rtt_us) = execute_hw_ping(ip, seq);
+                        let mut b = Vec::with_capacity(16);
+                        b.extend_from_slice(&ok.to_le_bytes());
+                        b.extend_from_slice(&rtt_us.to_le_bytes());
+                        b
+                    }
                     (6, 1) => b"x86_64\0".to_vec(),
                     (6, 3) => 2u32.to_le_bytes().to_vec(),
                     (6, 7) => 4096u32.to_le_bytes().to_vec(),

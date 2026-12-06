@@ -952,3 +952,37 @@ impl FdTable {
         }
     }
 }
+
+pub type HwIfconfigFn = fn() -> String;
+pub type HwPingFn = fn([u8; 4], u16) -> Option<u64>;
+
+static GLOBAL_HW_IFCONFIG_HOOK: IrqSpinLock<Option<HwIfconfigFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_PING_HOOK: IrqSpinLock<Option<HwPingFn>> = IrqSpinLock::new(None);
+
+pub fn register_hw_network_hooks(ifcfg: Option<HwIfconfigFn>, ping: Option<HwPingFn>) {
+    *GLOBAL_HW_IFCONFIG_HOOK.lock() = ifcfg;
+    *GLOBAL_HW_PING_HOOK.lock() = ping;
+}
+
+pub fn query_hw_ifconfig() -> Vec<u8> {
+    if let Some(cb) = *GLOBAL_HW_IFCONFIG_HOOK.lock() {
+        return cb().into_bytes();
+    }
+    String::from(
+        "lo0: flags=8049<UP,LOOPBACK,RUNNING> mtu 65536 inet 127.0.0.1\n\
+         en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500 inet 10.0.2.15\n",
+    )
+    .into_bytes()
+}
+
+pub fn execute_hw_ping(target_ip: [u8; 4], seq: u16) -> (u64, u64) {
+    if target_ip == [127, 0, 0, 1] {
+        return (1, 8);
+    }
+    if let Some(cb) = *GLOBAL_HW_PING_HOOK.lock() {
+        if let Some(rtt_us) = cb(target_ip, seq) {
+            return (1, rtt_us);
+        }
+    }
+    (0, 0)
+}

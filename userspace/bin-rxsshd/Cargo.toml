@@ -1,8 +1,7 @@
 [package]
 name = "bin-rxsshd"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
 
-[[bin]]
-name = "bin-rxsshd"
-path = "src/main.rs"
+[dependencies]
+rxnu-crypto = { path = "../../kernel/rxnu-crypto" }

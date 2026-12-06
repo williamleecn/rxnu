@@ -11,12 +11,19 @@ name = "bin-net-hid"
 version = "1.0.0"
 
 [[package]]
+name = "bin-netbox"
+version = "3.0.0"
+
+[[package]]
 name = "bin-rxsh"
 version = "1.0.0"
 
 [[package]]
 name = "bin-rxsshd"
-version = "2.0.0"
+version = "3.0.0"
+dependencies = [
+ "rxnu-crypto",
+]
 
 [[package]]
 name = "bin-rxvi"
@@ -29,3 +36,7 @@ version = "1.0.0"
 [[package]]
 name = "libsystem-darwin"
 version = "1.0.0"
+
+[[package]]
+name = "rxnu-crypto"
+version = "3.0.0"

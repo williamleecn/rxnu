@@ -22,6 +22,7 @@ drv-virtio-net = { path = "../../drivers/drv-virtio-net" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-bsd = { path = "../rxnu-bsd" }
+rxnu-crypto = { path = "../rxnu-crypto" }
 rxnu-hal = { path = "../../tcb/rxnu-hal" }
 rxnu-mach = { path = "../rxnu-mach" }
 rxnu-mig-iokit = { path = "../rxnu-mig-iokit" }

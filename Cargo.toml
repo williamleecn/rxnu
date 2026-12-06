@@ -13,6 +13,7 @@ members = [
     "kernel/rxnu-storage",
     "kernel/rxnu-apfs",
     "kernel/rxnu-net",
+    "kernel/rxnu-crypto",
     "kernel/rxnu-bsd",
     "kernel/rxnu-kernel",
     "drivers/bus-pcie",
@@ -30,7 +31,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "2.5.0"
+version = "3.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

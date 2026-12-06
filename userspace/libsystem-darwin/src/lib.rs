@@ -1,6 +1,6 @@
 #![no_std]
 
-//! `/usr/lib/libSystem.B.dylib` (v2.4.0) — Production Pure-Rust Darwin `x86_64` System Library:
+//! `/usr/lib/libSystem.B.dylib` (v3.0.0) — Production Pure-Rust Darwin `x86_64` System Library:
 //! - Thread-safe `AtomicU32` + `_mmap` Arena Free-List Heap Allocator (`_malloc`, `_calloc`, `_realloc`, `_free`)
 //! - Full POSIX File/Directory/Metadata I/O, `termios` (`_tcgetattr`, `_tcsetattr`, `_tcgetpgrp`, `_tcsetpgrp`),
 //!   Job Control (`_getpgrp`, `_setpgid`, `_setsid`), Signals (`_kill`, `_sigaction`, `_sigreturn`),
@@ -62,6 +62,7 @@ const SYS_FSTAT64: u32 = 339;
 const SYS_GETDIRENTRIES64: u32 = 344;
 const SYS_KQUEUE: u32 = 362;
 const SYS_KEVENT64: u32 = 369;
+const SYS_GETENTROPY: u32 = 500;
 
 const TIOCGWINSZ: u64 = 0x4008_7468;
 const TIOCGETA: u64 = 0x4048_7413;
@@ -918,6 +919,14 @@ pub unsafe extern "sysv64" fn _nanosleep(req: *const u8, rem: *mut u8) -> i32 {
 #[no_mangle]
 pub unsafe extern "sysv64" fn _gettimeofday(tv: *mut u8, tz: *mut u8) -> i32 {
     match bsd_syscall4(SYS_GETTIMEOFDAY, tv as u64, tz as u64, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _getentropy(buf: *mut u8, len: usize) -> i32 {
+    match bsd_syscall4(SYS_GETENTROPY, buf as u64, len as u64, 0, 0) {
         Ok(_) => 0,
         Err(e) => -e,
     }
