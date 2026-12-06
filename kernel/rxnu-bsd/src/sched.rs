@@ -87,6 +87,31 @@ impl SchedulerInner {
         }
     }
 
+    fn next_ready_or_wake_sleeper_after(&mut self, from: usize) -> Option<usize> {
+        self.wake_expired_sleepers(monotonic_ns());
+        if let Some(idx) = self.next_ready_after(from) {
+            return Some(idx);
+        }
+        let earliest = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| match t.state {
+                SchedProcState::SleepingUntilNs(d) if i != from => Some((i, d)),
+                _ => None,
+            })
+            .min_by_key(|&(_, d)| d);
+        if let Some((sleep_idx, deadline)) = earliest {
+            while monotonic_ns() < deadline {
+                core::hint::spin_loop();
+            }
+            self.wake_expired_sleepers(monotonic_ns());
+            self.tasks[sleep_idx].state = SchedProcState::Ready;
+            return Some(sleep_idx);
+        }
+        None
+    }
+
     pub fn on_timer_tick(&mut self, interrupted_ctx: &SavedRing3Context) -> PreemptDecision {
         self.timer_ticks += 1;
         update_global_commpage_preempt_ticks(self.timer_ticks);
@@ -164,7 +189,7 @@ impl SchedulerInner {
             }
         }
 
-        if let Some(next_idx) = self.next_ready_after(cur) {
+        if let Some(next_idx) = self.next_ready_or_wake_sleeper_after(cur) {
             self.current_idx = next_idx;
             self.tasks[next_idx].state = SchedProcState::Running;
             self.context_switches += 1;
@@ -329,7 +354,7 @@ fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 if !has_matching_live {
                     return SyscallAction::ReturnBsdError(Errno::Echild.code());
                 }
-                if let Some(next_idx) = sched.next_ready_after(cur) {
+                if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
                     sched.tasks[cur].ctx = saved;
                     sched.tasks[cur].state = SchedProcState::BlockedWait4 {
                         target_pid: req_pid,

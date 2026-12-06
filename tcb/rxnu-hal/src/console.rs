@@ -1,4 +1,4 @@
-//! Safe early serial console (`COM1 0x3F8`), GOP visual status bar, and QEMU `isa-debug-exit`.
+//! Safe early serial console (`COM1 0x3F8`), GOP visual status bar, ACPI S5 poweroff, and QEMU `isa-debug-exit`.
 
 #[cfg(not(feature = "rkext-guest"))]
 use crate::sync::IrqSpinLock;
@@ -174,6 +174,20 @@ pub fn halt_or_qemu_exit(code: QemuExitCode) -> ! {
     }
 }
 
+/// Triggers ACPI S5 soft-off on `pm1a_cnt_blk` (`SLP_TYP=5` on QEMU ICH9/PIIX4 | `SLP_EN=1<<13`).
+pub fn acpi_s5_poweroff(pm1a_cnt_blk: u16) -> ! {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    unsafe {
+        if pm1a_cnt_blk != 0 {
+            outw(pm1a_cnt_blk, (5u16 << 10) | (1u16 << 13));
+            outw(pm1a_cnt_blk, 0x2000);
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    let _ = pm1a_cnt_blk;
+    halt_or_qemu_exit(QemuExitCode::Success)
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[inline]
 pub(crate) unsafe fn outb(port: u16, val: u8) {
@@ -185,5 +199,19 @@ pub(crate) unsafe fn outb(port: u16, val: u8) {
 pub(crate) unsafe fn inb(port: u16) -> u8 {
     let val: u8;
     core::arch::asm!("in al, dx", out("al") val, in("dx") port, options(nomem, nostack, preserves_flags));
+    val
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline]
+pub(crate) unsafe fn outw(port: u16, val: u16) {
+    core::arch::asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags));
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+#[inline]
+pub(crate) unsafe fn inl(port: u16) -> u32 {
+    let val: u32;
+    core::arch::asm!("in eax, dx", out("eax") val, in("dx") port, options(nomem, nostack, preserves_flags));
     val
 }

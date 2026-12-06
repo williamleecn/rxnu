@@ -3,7 +3,7 @@ name = "rxnu-kernel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "100% Safe Rust (#![forbid(unsafe_code)]) RXNU x86_64 kernel core (v1.0.0)"
+description = "100% Safe Rust (#![forbid(unsafe_code)]) RXNU x86_64 kernel core"
 
 [[bin]]
 name = "rxnu-kernel"
@@ -13,6 +13,7 @@ bench = false
 
 [dependencies]
 bus-pcie = { path = "../../drivers/bus-pcie" }
+bus-xhci = { path = "../../drivers/bus-xhci" }
 drv-gop-fb = { path = "../../drivers/drv-gop-fb" }
 drv-hid-input = { path = "../../drivers/drv-hid-input" }
 drv-nvme = { path = "../../drivers/drv-nvme" }

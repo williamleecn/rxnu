@@ -2,13 +2,15 @@
 #![forbid(unsafe_code)]
 
 //! `drv-nvme` — 100% `#![forbid(unsafe_code)]` PCIe NVMe 1.4 Multi-Queue Storage Driver
-//! (`Class 01:08:02`) with Admin & I/O Submission/Completion Queues, Intel VT-d IOMMU
-//! (`DID=3`, non-identity `IOVA = 0xD020_0000`), and PCIe MSI-X (`Vector 0x32`)!
+//! (`Class 01:08:02`) with Admin & I/O Submission/Completion Queues, Multi-Page `PRP1`/`PRP2`
+//! & 4KiB `PRP List` Scatter-Gather DMA (up to 64 KiB / 16 pages per single command),
+//! Intel VT-d IOMMU (`DID=3`, non-identity `IOVA = 0xD020_0000`), and PCIe MSI-X (`Vector 0x32`)!
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use bus_pcie::{PciBdf, PciBus, PciDevice, PciMatchRule};
 use core::sync::atomic::{AtomicU64, Ordering};
 use rio_kit::{Driver, ServiceInstance};
@@ -22,6 +24,12 @@ use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
 pub const NVME_VTD_DOMAIN_ID: u16 = 3;
 pub const NVME_IOVA_BASE: u64 = 0x0000_0000_D020_0000;
 pub const NVME_MSIX_VECTOR: u8 = 0x32;
+/// Maximum scatter-gather pages transferred in a single NVMe command (`16 * 4 KiB = 64 KiB`).
+pub const NVME_MAX_SG_PAGES: usize = 16;
+pub const NVME_MAX_IO_BYTES: usize = NVME_MAX_SG_PAGES * 4096;
+
+const NVME_PRP_LIST_IOVA: u64 = NVME_IOVA_BASE + 0x5000;
+const NVME_DATA_IOVA_START: u64 = NVME_IOVA_BASE + 0x6000;
 
 const NVME_REG_CAP: usize = 0x0000;
 const NVME_REG_VS: usize = 0x0008;
@@ -53,8 +61,10 @@ struct NvmeQueueState {
     _iocq_dma: DmaCoherent<[u8; 4096]>,
     iocq_io: IoMem,
     _ident_dma: DmaCoherent<[u8; 4096]>,
-    _data_dma: DmaCoherent<[u8; 4096]>,
-    data_io: IoMem,
+    _prp_list_dma: DmaCoherent<[u8; 4096]>,
+    prp_list_io: IoMem,
+    _data_dmas: Vec<DmaCoherent<[u8; 4096]>>,
+    data_ios: Vec<IoMem>,
     _vtd_domain: VtdDomain,
     admin_sq_tail: u16,
     admin_cq_head: u16,
@@ -66,12 +76,35 @@ struct NvmeQueueState {
 }
 
 impl NvmeQueueState {
+    /// Builds `PRP1` and `PRP2` (direct second-page IOVA or `PRP List` IOVA) for `chunk_bytes`.
+    fn build_prp_pointers(&mut self, chunk_bytes: usize) -> Result<(u64, u64, u8), StorageError> {
+        let num_pages = (chunk_bytes + 4095) / 4096;
+        if num_pages == 0 || num_pages > NVME_MAX_SG_PAGES {
+            return Err(StorageError::UnalignedBuffer);
+        }
+        let prp1 = NVME_DATA_IOVA_START;
+        if num_pages == 1 {
+            Ok((prp1, 0, 0))
+        } else if num_pages == 2 {
+            Ok((prp1, NVME_DATA_IOVA_START + 0x1000, 1))
+        } else {
+            for idx in 1..num_pages {
+                let page_iova = NVME_DATA_IOVA_START + (idx as u64) * 0x1000;
+                self.prp_list_io
+                    .write_u64((idx - 1) * 8, page_iova)
+                    .map_err(|_| StorageError::IoError)?;
+            }
+            Ok((prp1, NVME_PRP_LIST_IOVA, 2))
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn submit_and_poll_io(
         &mut self,
         opcode: u8,
         nsid: u32,
         prp1: u64,
+        prp2: u64,
         cdw10: u32,
         cdw11: u32,
         cdw12: u32,
@@ -94,6 +127,9 @@ impl NvmeQueueState {
             .map_err(|_| StorageError::IoError)?;
         self.iosq_io
             .write_u64(sq_off + 24, prp1)
+            .map_err(|_| StorageError::IoError)?;
+        self.iosq_io
+            .write_u64(sq_off + 32, prp2)
             .map_err(|_| StorageError::IoError)?;
         self.iosq_io
             .write_u32(sq_off + 40, cdw10)
@@ -218,6 +254,8 @@ pub struct NvmeController {
     ns1_sectors: u64,
     io_reads: AtomicU64,
     io_writes: AtomicU64,
+    prp2_direct_cmds: AtomicU64,
+    prp_list_cmds: AtomicU64,
     queues: IrqSpinLock<NvmeQueueState>,
 }
 
@@ -244,6 +282,14 @@ impl NvmeController {
             self.io_writes.load(Ordering::Acquire),
         )
     }
+
+    /// Returns `(prp2_direct_2page_cmds, prp_list_multipage_cmds)` scatter-gather DMA telemetry.
+    pub fn scatter_gather_counters(&self) -> (u64, u64) {
+        (
+            self.prp2_direct_cmds.load(Ordering::Acquire),
+            self.prp_list_cmds.load(Ordering::Acquire),
+        )
+    }
 }
 
 impl BlockDevice for NvmeController {
@@ -263,19 +309,43 @@ impl BlockDevice for NvmeController {
         let mut q = self.queues.lock();
         let mut off = 0usize;
         while off < dst.len() {
-            let chunk = (dst.len() - off).min(4096);
+            let chunk = (dst.len() - off).min(NVME_MAX_IO_BYTES);
             let nlb = (chunk / SECTOR_SIZE) as u32;
             let cur_lba = lba + ((off / SECTOR_SIZE) as u64);
+            let (prp1, prp2, mode) = q.build_prp_pointers(chunk)?;
             q.submit_and_poll_io(
                 NVM_OPC_READ,
                 1,
-                NVME_IOVA_BASE + 0x5000,
+                prp1,
+                prp2,
                 cur_lba as u32,
                 (cur_lba >> 32) as u32,
                 nlb - 1,
             )?;
-            for (i, b) in dst[off..off + chunk].iter_mut().enumerate() {
-                *b = q.data_io.read_u8(i).map_err(|_| StorageError::IoError)?;
+            if mode == 1 {
+                self.prp2_direct_cmds.fetch_add(1, Ordering::Relaxed);
+            } else if mode == 2 {
+                self.prp_list_cmds.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let mut copied = 0usize;
+            while copied < chunk {
+                let page_idx = copied / 4096;
+                let page_len = (chunk - copied).min(4096);
+                let dio = &q.data_ios[page_idx];
+                for i in (0..page_len).step_by(8) {
+                    if i + 8 <= page_len {
+                        let word = dio.read_u64(i).map_err(|_| StorageError::IoError)?;
+                        dst[off + copied + i..off + copied + i + 8]
+                            .copy_from_slice(&word.to_le_bytes());
+                    } else {
+                        for b in i..page_len {
+                            dst[off + copied + b] =
+                                dio.read_u8(b).map_err(|_| StorageError::IoError)?;
+                        }
+                    }
+                }
+                copied += page_len;
             }
             self.io_reads.fetch_add(1, Ordering::Relaxed);
             off += chunk;
@@ -295,20 +365,46 @@ impl BlockDevice for NvmeController {
         let mut q = self.queues.lock();
         let mut off = 0usize;
         while off < src.len() {
-            let chunk = (src.len() - off).min(4096);
+            let chunk = (src.len() - off).min(NVME_MAX_IO_BYTES);
             let nlb = (chunk / SECTOR_SIZE) as u32;
             let cur_lba = lba + ((off / SECTOR_SIZE) as u64);
-            for (i, &b) in src[off..off + chunk].iter().enumerate() {
-                q.data_io.write_u8(i, b).map_err(|_| StorageError::IoError)?;
+
+            let mut copied = 0usize;
+            while copied < chunk {
+                let page_idx = copied / 4096;
+                let page_len = (chunk - copied).min(4096);
+                let dio = &q.data_ios[page_idx];
+                for i in (0..page_len).step_by(8) {
+                    if i + 8 <= page_len {
+                        let mut bytes = [0u8; 8];
+                        bytes.copy_from_slice(&src[off + copied + i..off + copied + i + 8]);
+                        dio.write_u64(i, u64::from_le_bytes(bytes))
+                            .map_err(|_| StorageError::IoError)?;
+                    } else {
+                        for b in i..page_len {
+                            dio.write_u8(b, src[off + copied + b])
+                                .map_err(|_| StorageError::IoError)?;
+                        }
+                    }
+                }
+                copied += page_len;
             }
+
+            let (prp1, prp2, mode) = q.build_prp_pointers(chunk)?;
             q.submit_and_poll_io(
                 NVM_OPC_WRITE,
                 1,
-                NVME_IOVA_BASE + 0x5000,
+                prp1,
+                prp2,
                 cur_lba as u32,
                 (cur_lba >> 32) as u32,
                 nlb - 1,
             )?;
+            if mode == 1 {
+                self.prp2_direct_cmds.fetch_add(1, Ordering::Relaxed);
+            } else if mode == 2 {
+                self.prp_list_cmds.fetch_add(1, Ordering::Relaxed);
+            }
             self.io_writes.fetch_add(1, Ordering::Relaxed);
             off += chunk;
         }
@@ -317,7 +413,7 @@ impl BlockDevice for NvmeController {
 
     fn flush(&self) -> Result<(), StorageError> {
         let mut q = self.queues.lock();
-        q.submit_and_poll_io(NVM_OPC_FLUSH, 1, 0, 0, 0, 0)
+        q.submit_and_poll_io(NVM_OPC_FLUSH, 1, 0, 0, 0, 0, 0)
     }
 }
 
@@ -331,6 +427,7 @@ impl ServiceInstance for NvmeController {
         out.insert("Model", OsValue::string(&self.model));
         out.insert("SerialNumber", OsValue::string(&self.serial));
         out.insert("Namespace1Sectors", OsValue::u64(self.ns1_sectors));
+        out.insert("MaxTransferBytes", OsValue::u64(NVME_MAX_IO_BYTES as u64));
         out.insert("VtdDomainId", OsValue::u64(NVME_VTD_DOMAIN_ID as u64));
     }
 }
@@ -379,20 +476,31 @@ impl Driver<PciBus> for NvmeDriver {
 
         let bar0 = dev.map_bar_mmio(0).map_err(|_| KernReturn::Failure)?;
 
-        // Allocate 6 4KiB DMA pages in Intel VT-d Domain #3 (`IOVA 0xD020_0000..0xD020_6000`)!
+        // Allocate 6 queue/metadata pages + 16 scatter-gather data pages (`22 * 4 KiB` in VT-d Domain #3)!
         let asq_dma = DmaCoherent::<[u8; 4096]>::alloc_zeroed().map_err(|_| KernReturn::NoSpace)?;
         let acq_dma = DmaCoherent::<[u8; 4096]>::alloc_zeroed().map_err(|_| KernReturn::NoSpace)?;
         let iosq_dma = DmaCoherent::<[u8; 4096]>::alloc_zeroed().map_err(|_| KernReturn::NoSpace)?;
         let iocq_dma = DmaCoherent::<[u8; 4096]>::alloc_zeroed().map_err(|_| KernReturn::NoSpace)?;
         let ident_dma = DmaCoherent::<[u8; 4096]>::alloc_zeroed().map_err(|_| KernReturn::NoSpace)?;
-        let data_dma = DmaCoherent::<[u8; 4096]>::alloc_zeroed().map_err(|_| KernReturn::NoSpace)?;
+        let prp_list_dma =
+            DmaCoherent::<[u8; 4096]>::alloc_zeroed().map_err(|_| KernReturn::NoSpace)?;
 
         let asq_io = IoMem::from_phys_range(asq_dma.iova(), 4096).map_err(|_| KernReturn::Failure)?;
         let acq_io = IoMem::from_phys_range(acq_dma.iova(), 4096).map_err(|_| KernReturn::Failure)?;
         let iosq_io = IoMem::from_phys_range(iosq_dma.iova(), 4096).map_err(|_| KernReturn::Failure)?;
         let iocq_io = IoMem::from_phys_range(iocq_dma.iova(), 4096).map_err(|_| KernReturn::Failure)?;
         let ident_io = IoMem::from_phys_range(ident_dma.iova(), 4096).map_err(|_| KernReturn::Failure)?;
-        let data_io = IoMem::from_phys_range(data_dma.iova(), 4096).map_err(|_| KernReturn::Failure)?;
+        let prp_list_io =
+            IoMem::from_phys_range(prp_list_dma.iova(), 4096).map_err(|_| KernReturn::Failure)?;
+
+        let mut data_dmas = Vec::with_capacity(NVME_MAX_SG_PAGES);
+        let mut data_ios = Vec::with_capacity(NVME_MAX_SG_PAGES);
+        for _ in 0..NVME_MAX_SG_PAGES {
+            let d = DmaCoherent::<[u8; 4096]>::alloc_zeroed().map_err(|_| KernReturn::NoSpace)?;
+            let io = IoMem::from_phys_range(d.iova(), 4096).map_err(|_| KernReturn::Failure)?;
+            data_dmas.push(d);
+            data_ios.push(io);
+        }
 
         let domain = self
             .vtd
@@ -404,13 +512,18 @@ impl Driver<PciBus> for NvmeDriver {
             iosq_dma.iova(),
             iocq_dma.iova(),
             ident_dma.iova(),
-            data_dma.iova(),
+            prp_list_dma.iova(),
         ]
         .into_iter()
         .enumerate()
         {
             domain
                 .map_iova_4k(NVME_IOVA_BASE + (idx as u64) * 0x1000, pa, true, true)
+                .map_err(|_| KernReturn::Failure)?;
+        }
+        for (idx, d) in data_dmas.iter().enumerate() {
+            domain
+                .map_iova_4k(NVME_DATA_IOVA_START + (idx as u64) * 0x1000, d.iova(), true, true)
                 .map_err(|_| KernReturn::Failure)?;
         }
         self.vtd
@@ -424,7 +537,6 @@ impl Driver<PciBus> for NvmeDriver {
             let dstrd = ((cap >> 32) & 0xF) as usize;
             let stride = 4usize << dstrd;
 
-            // Reset controller (`CC.EN = 0` -> wait `CSTS.RDY == 0`)
             let cc0 = mmio.read_u32(NVME_REG_CC).map_err(|_| KernReturn::Failure)?;
             if (cc0 & 1) != 0 {
                 mmio.write_u32(NVME_REG_CC, cc0 & !1)
@@ -444,7 +556,6 @@ impl Driver<PciBus> for NvmeDriver {
             mmio.write_u64(NVME_REG_ACQ, NVME_IOVA_BASE + 0x1000)
                 .map_err(|_| KernReturn::Failure)?;
 
-            // Enable controller (`IOCQES=4 (16B)`, `IOSQES=6 (64B)`, `EN=1`)
             let cc_en: u32 = (4 << 20) | (6 << 16) | 1;
             mmio.write_u32(NVME_REG_CC, cc_en)
                 .map_err(|_| KernReturn::Failure)?;
@@ -473,8 +584,10 @@ impl Driver<PciBus> for NvmeDriver {
             _iocq_dma: iocq_dma,
             iocq_io,
             _ident_dma: ident_dma,
-            _data_dma: data_dma,
-            data_io,
+            _prp_list_dma: prp_list_dma,
+            prp_list_io,
+            _data_dmas: data_dmas,
+            data_ios: data_ios,
             _vtd_domain: domain,
             admin_sq_tail: 0,
             admin_cq_head: 0,
@@ -485,10 +598,10 @@ impl Driver<PciBus> for NvmeDriver {
             next_cid: 1,
         };
 
-        dev.enable_msix_entry(0, 0, NVME_MSIX_VECTOR).map_err(|_| KernReturn::Failure)?;
+        dev.enable_msix_entry(0, 0, NVME_MSIX_VECTOR)
+            .map_err(|_| KernReturn::Failure)?;
         let _ = dev.enable_msix_entry(1, 0, NVME_MSIX_VECTOR);
 
-        // 1. Identify Controller (`CNS = 1`)
         qstate.submit_and_poll_admin(ADMIN_OPC_IDENTIFY, 0, NVME_IOVA_BASE + 0x4000, 1, 0)?;
         let mut sn_raw = [0u8; 20];
         let mut mn_raw = [0u8; 40];
@@ -501,11 +614,9 @@ impl Driver<PciBus> for NvmeDriver {
         let serial = trim_ascii_str(&sn_raw);
         let model = trim_ascii_str(&mn_raw);
 
-        // 2. Identify Namespace 1 (`CNS = 0`, `NSID = 1`)
         qstate.submit_and_poll_admin(ADMIN_OPC_IDENTIFY, 1, NVME_IOVA_BASE + 0x4000, 0, 0)?;
         let ns1_sectors = ident_io.read_u64(0).map_err(|_| KernReturn::Failure)?;
 
-        // 3. Create I/O Completion Queue #1 (`QID = 1`, `IV = 1` MSI-X Vector `0x32`, `IEN = 1`, `PC = 1`)
         let cq_cdw10 = (((Q_DEPTH - 1) as u32) << 16) | 1;
         qstate.submit_and_poll_admin(
             ADMIN_OPC_CREATE_IO_CQ,
@@ -515,7 +626,6 @@ impl Driver<PciBus> for NvmeDriver {
             (1u32 << 16) | 0x0003,
         )?;
 
-        // 4. Create I/O Submission Queue #1 (`QID = 1`, `CQID = 1`, `PC = 1`)
         let sq_cdw10 = (((Q_DEPTH - 1) as u32) << 16) | 1;
         let sq_cdw11 = (1u32 << 16) | 1;
         qstate.submit_and_poll_admin(
@@ -534,6 +644,8 @@ impl Driver<PciBus> for NvmeDriver {
             ns1_sectors,
             io_reads: AtomicU64::new(0),
             io_writes: AtomicU64::new(0),
+            prp2_direct_cmds: AtomicU64::new(0),
+            prp_list_cmds: AtomicU64::new(0),
             queues: IrqSpinLock::new(qstate),
         });
         *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));

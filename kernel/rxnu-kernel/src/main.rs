@@ -2,7 +2,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! `rxnu-kernel` (v2.1.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v2.2.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -18,7 +18,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use bus_pcie::{enable_pcie_msi_for_device, enumerate_pcie_ecam, PciBus, PciRkextKernelApi};
 use drv_gop_fb::register_gop_framebuffer;
 use drv_hid_input::{VirtioHidDriver, HID_EV_KEY, HID_EV_REL, KEY_R, KEY_X, REL_X, VIRTIO_HID_IOVA_BASE};
-use drv_nvme::{NvmeDriver, NVME_IOVA_BASE, NVME_MSIX_VECTOR};
+use bus_xhci::{XhciDriver, XHCI_IOVA_BASE, XHCI_MSIX_VECTOR};
+use drv_nvme::{NvmeController, NvmeDriver, NVME_IOVA_BASE, NVME_MAX_IO_BYTES, NVME_MSIX_VECTOR};
 use drv_virtio_net::{VirtioNetController, VirtioNetDriver, VIRTIO_NET_IOVA_BASE};
 use rxnu_hal::iommu::{probe_acpi_dmar, IntelVtdEngine, DEFAULT_VTD_REG_PHYS};
 use rio_kit::{
@@ -209,7 +210,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v2.1.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v2.2.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -256,7 +257,7 @@ fn kernel_main(ctx: &HalContext) -> ! {
     run_m11_verification_suite(&nic);
 
     kprintln!("\n--- [Phase 12] Stage M12 PCIe NVMe 1.4 Multi-Queue Storage, APFS Space Manager & VFS UBC Suite ---");
-    run_m12_verification_suite(&pci_mgr, &vtd);
+    let nvme_ctrl = run_m12_verification_suite(&pci_mgr, &vtd);
 
     kprintln!("\n--- [Phase 13] Stage M13 Darwin POSIX Filesystem, poll/fcntl & fork() Hardware CoW Suite ---");
     run_m13_verification_suite(&mig_server, &usr_vol);
@@ -267,8 +268,11 @@ fn kernel_main(ctx: &HalContext) -> ! {
     kprintln!("\n--- [Phase 15] Stage M15 Async Preemptive fork+execve+wait4, Multi-Arena Heap & Streaming APFS Suite ---");
     run_m15_verification_suite(&mig_server, &usr_vol);
 
+    kprintln!("\n--- [Phase 16] Stage M16 NVMe PRP2/PRP-List 64KiB SG-DMA, USB 3.0 xHCI HID & CMOS RTC/ACPI Suite ---");
+    run_m16_verification_suite(ctx, &pci_mgr, &vtd, &nvme_ctrl);
+
     kprintln!("================================================================");
-    kprintln!("[M15 COMPLETE] RXNU v2.1.0 Stage M1..M15 VERIFIED!");
+    kprintln!("[M16 COMPLETE] RXNU v2.2.0 Stage M1..M16 VERIFIED!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
 }
@@ -1004,7 +1008,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 2.1.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 2.2.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -1926,7 +1930,7 @@ fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: &Arc<IokitM
 
     // --- [M9 TEST 3/5] `execve` Dynamic Linking (`LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS`) in Isolated `CR3` ---
     let frames_before = allocated_frame_count();
-    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 2.1.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
+    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 2.2.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
     let syscalls_snapshot = {
         let rxsh_proc = BsdProcess::spawn_isolated_cr3(401, 501, Arc::clone(&m9_vfs))
             .expect("spawn isolated-CR3 PID 401 for /bin/rxsh");
@@ -2323,7 +2327,7 @@ fn run_m11_verification_suite(nic: &Arc<VirtioNetController>) {
 fn run_m12_verification_suite(
     pci_mgr: &Arc<BusManager<PciBus>>,
     vtd: &Arc<IntelVtdEngine>,
-) {
+) -> Arc<NvmeController> {
     // --- [M12 TEST 1/4] Hot-Bind `drv-nvme` (`Class 01:08:02`) Under Active Intel VT-d (`DID=3`) & MSI-X (`Vector 0x32`) ---
     let baseline_nvme_irqs = msi_vector_count(NVME_MSIX_VECTOR);
     let nvme_drv = NvmeDriver::new(Arc::clone(vtd));
@@ -2472,6 +2476,7 @@ fn run_m12_verification_suite(
         misses,
         invs
     );
+    nvme
 }
 
 fn run_m13_verification_suite(
@@ -2830,5 +2835,120 @@ fn run_m15_verification_suite(
     assert_eq!(m15_vfs.read_file_bytes("/tmp/m15_pread.dat").unwrap().len(), 128);
     kprintln!(
         "[M15 PASS 3/3] Verified mmap/mprotect/munmap, ftruncate(128B)+pwrite/pread & exact 92B execve pipe capture!"
+    );
+}
+
+fn run_m16_verification_suite(
+    ctx: &HalContext,
+    pci_mgr: &Arc<BusManager<PciBus>>,
+    vtd: &Arc<IntelVtdEngine>,
+    nvme: &Arc<NvmeController>,
+) {
+    // --- [M16 TEST 1/3] Hardware MC146818 CMOS RTC UTC Wall-Clock & UEFI ACPI FADT/PM-Timer Discovery ---
+    let rtc = rxnu_hal::time::read_cmos_rtc();
+    let (tv_sec, tv_usec) = rxnu_hal::time::wall_clock_unix_us();
+    assert!(
+        rtc.year >= 2024 && tv_sec >= 1_700_000_000,
+        "CMOS RTC must provide valid UTC calendar year={} epoch={}",
+        rtc.year,
+        tv_sec
+    );
+    let rsdp_pa = ctx.boot_info().platform.acpi_rsdp_phys;
+    let fadt = rxnu_hal::time::probe_acpi_fadt(rsdp_pa)
+        .expect("ACPI FACP (FADT) table must be present on UEFI Q35");
+    assert!(fadt.pm1a_cnt_blk > 0 && fadt.pm_tmr_blk > 0);
+    let pmt0 = rxnu_hal::time::read_acpi_pm_timer(fadt.pm_tmr_blk);
+    for _ in 0..4000 {
+        core::hint::spin_loop();
+    }
+    let pmt1 = rxnu_hal::time::read_acpi_pm_timer(fadt.pm_tmr_blk);
+    assert_ne!(pmt0, pmt1, "3.579545 MHz ACPI PM Timer must advance");
+    kprintln!(
+        "[M16 PASS 1/3] CMOS RTC {:04}-{:02}-{:02} {:02}:{:02}:{:02}Z (epoch={}.{:06}s) & ACPI FADT (PM1a=0x{:x}, PM_TMR=0x{:x} delta={}) verified",
+        rtc.year,
+        rtc.month,
+        rtc.day,
+        rtc.hour,
+        rtc.minute,
+        rtc.second,
+        tv_sec,
+        tv_usec,
+        fadt.pm1a_cnt_blk,
+        fadt.pm_tmr_blk,
+        pmt1.wrapping_sub(pmt0) & 0x00FF_FFFF
+    );
+
+    // --- [M16 TEST 2/3] NVMe Multi-Page `PRP2` (8 KiB) & 4KiB `PRP List` (64 KiB Single-Cmd) Scatter-Gather DMA ---
+    let (rd0, wr0) = nvme.io_counters();
+    let (prp2_0, prplist_0) = nvme.scatter_gather_counters();
+
+    // 2-page (`8 KiB`) direct `PRP2` write + read at LBA 4096
+    let pat_8k: Vec<u8> = (0..8192).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
+    nvme.write_sectors(4096, &pat_8k).expect("8 KiB PRP2 NVMe write");
+    let mut got_8k = vec![0u8; 8192];
+    nvme.read_sectors(4096, &mut got_8k).expect("8 KiB PRP2 NVMe read");
+    assert_eq!(got_8k, pat_8k);
+
+    // 16-page (`64 KiB` = 128 sectors) single-command `PRP List` scatter-gather write + read at LBA 4200
+    let (rd1, wr1) = nvme.io_counters();
+    let pat_64k: Vec<u8> = (0..NVME_MAX_IO_BYTES)
+        .map(|i| (((i >> 8) ^ (i * 29 + 0x5A)) & 0xFF) as u8)
+        .collect();
+    nvme.write_sectors(4200, &pat_64k).expect("64 KiB PRP List NVMe single-cmd write");
+    let mut got_64k = vec![0u8; NVME_MAX_IO_BYTES];
+    nvme.read_sectors(4200, &mut got_64k).expect("64 KiB PRP List NVMe single-cmd read");
+    let (rd2, wr2) = nvme.io_counters();
+    let (prp2_1, prplist_1) = nvme.scatter_gather_counters();
+
+    assert_eq!(got_64k, pat_64k, "64 KiB PRP List scatter-gather payload must match byte-for-byte");
+    assert_eq!(wr2 - wr1, 1, "64 KiB write must execute in exactly 1 NVMe I/O command!");
+    assert_eq!(rd2 - rd1, 1, "64 KiB read must execute in exactly 1 NVMe I/O command!");
+    assert_eq!(prp2_1 - prp2_0, 2);
+    assert_eq!(prplist_1 - prplist_0, 2);
+    assert_eq!(vtd.fault_status().unwrap() & 0x3, 0, "VT-d FSTS must remain 0 during 64 KiB PRP List DMA");
+    kprintln!(
+        "[M16 PASS 2/3] NVMe Scatter-Gather DMA verified: 8KiB PRP2 (cmds={}) + 64KiB PRP-List in 1 I/O cmd (cmds={}, RD={}->{}, WR={}->{}, VT-d FSTS=0)",
+        prp2_1 - prp2_0,
+        prplist_1 - prplist_0,
+        rd0,
+        rd2,
+        wr0,
+        wr2
+    );
+
+    // --- [M16 TEST 3/3] Hot-Bind `#![forbid(unsafe_code)]` USB 3.0 `bus-xhci` (`Class 0C:03:30`) & Enumerate `usb-kbd` ---
+    let base_xhci_irqs = msi_vector_count(XHCI_MSIX_VECTOR);
+    let xhci_drv = XhciDriver::new(Arc::clone(vtd));
+    assert_eq!(
+        pci_mgr.register_driver(xhci_drv.clone()),
+        1,
+        "must bind QEMU PCIe USB 3.0 xHCI controller (Class 0C:03:30)"
+    );
+    let xhci = xhci_drv.controller().expect("XhciController active");
+    deliver_pending_irqs();
+    let xhci_irqs = msi_vector_count(XHCI_MSIX_VECTOR);
+    assert_eq!(
+        xhci.enumerated_devices().len(),
+        1,
+        "xHCI must enumerate attached USB HID keyboard on root hub"
+    );
+    let udev = xhci.enumerated_devices()[0];
+    assert_eq!(udev.vendor_id, 0x0627);
+    assert_eq!(udev.product_id, 0x0001);
+    assert!(udev.is_hid_boot_keyboard(), "USB device must report Class 03:01:01 HID Boot Keyboard");
+    assert_eq!(vtd.fault_status().unwrap() & 0x3, 0, "VT-d FSTS must remain 0 after xHCI Slot+EP0 DMA");
+    kprintln!(
+        "[M16 PASS 3/3] Bound USB 3.0 xHCI {:02x}:{:02x}.{} (HCI=0x{:04x}, ports={}, VT-d DID=4 IOVA=0x{:x}, MSI-X 0x33={}) -> Slot #{} Port #{} USB {:04x}:{:04x} HID Boot Keyboard!",
+        xhci.bdf().bus,
+        xhci.bdf().device,
+        xhci.bdf().function,
+        xhci.hci_version(),
+        xhci.max_ports(),
+        XHCI_IOVA_BASE,
+        xhci_irqs.saturating_sub(base_xhci_irqs),
+        udev.slot_id,
+        udev.root_port,
+        udev.vendor_id,
+        udev.product_id
     );
 }

@@ -88,7 +88,7 @@ pub fn bootstrap_and_enter(
 ) -> ! {
     console::init_serial();
     kprintln!("================================================================");
-    kprintln!(" RXNU (x86_64) Framekernel -- v2.1.0 TCB Bootstrap (`rxnu-hal`)");
+    kprintln!(" RXNU (x86_64) Framekernel -- v2.2.0 TCB Bootstrap (`rxnu-hal`)");
     kprintln!("================================================================");
 
     if !boot_info.is_valid() {
@@ -112,9 +112,10 @@ pub fn bootstrap_and_enter(
 
     time::init_tsc_calibration();
     kprintln!(
-        "[rxnu-hal] TSC calibrated at {} MHz (Commpage nt_scale=0x{:08x}).",
+        "[rxnu-hal] TSC calibrated at {} MHz (Commpage nt_scale=0x{:08x}, CMOS UTC epoch={}s).",
         time::tsc_freq_hz() / 1_000_000,
-        time::snapshot_commpage_time(1).nt_scale
+        time::snapshot_commpage_time(1).nt_scale,
+        time::boot_unix_epoch_sec()
     );
 
     let ctx = HalContext { boot_info };

@@ -930,10 +930,7 @@ impl XnuSyscallRouter {
             SYS_GETTIMEOFDAY => {
                 let tv_va = frame.arg0_rdi;
                 if tv_va != 0 {
-                    let ns = monotonic_ns();
-                    let base_epoch: i64 = 1_796_550_000;
-                    let sec = base_epoch + ((ns / 1_000_000_000) as i64);
-                    let usec = ((ns % 1_000_000_000) / 1_000) as i32;
+                    let (sec, usec) = rxnu_hal::time::wall_clock_unix_us();
                     let mut out = [0u8; 16];
                     out[0..8].copy_from_slice(&sec.to_le_bytes());
                     out[8..12].copy_from_slice(&usec.to_le_bytes());
@@ -1016,7 +1013,7 @@ impl XnuSyscallRouter {
                 let val_bytes: Vec<u8> = match (c0, c1) {
                     (1, 1) => b"Darwin\0".to_vec(),
                     (1, 2) => b"24.0.0\0".to_vec(),
-                    (1, 4) => b"RXNU Kernel Version 2.1.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
+                    (1, 4) => b"RXNU Kernel Version 2.2.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
                     (1, 10) => b"rxnu-q35.local\0".to_vec(),
                     (6, 1) => b"x86_64\0".to_vec(),
                     (6, 3) => 2u32.to_le_bytes().to_vec(),

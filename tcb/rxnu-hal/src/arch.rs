@@ -666,6 +666,10 @@ mod hw {
     define_isr_no_err!(isr_pcie_msi_30, 48);    // 0x30
     define_isr_no_err!(isr_pcie_msi_31, 49);    // 0x31
     define_isr_no_err!(isr_pcie_msi_32, 50);    // 0x32
+    define_isr_no_err!(isr_pcie_msi_33, 51);    // 0x33 (USB 3.0 xHCI)
+    define_isr_no_err!(isr_pcie_msi_34, 52);    // 0x34 (Intel e1000e)
+    define_isr_no_err!(isr_pcie_msi_35, 53);    // 0x35
+    define_isr_no_err!(isr_pcie_msi_36, 54);    // 0x36
     define_isr_no_err!(isr_smp_ipi_41, 65);     // 0x41
     define_isr_no_err!(isr_smp_work_42, 66);    // 0x42
     define_isr_no_err!(isr_lapic_spurious, 255);// 0xFF
@@ -958,6 +962,10 @@ mod hw {
         IDT[48] = IdtEntry::new_gate(isr_pcie_msi_30 as *const () as usize as u64, 0);
         IDT[49] = IdtEntry::new_gate(isr_pcie_msi_31 as *const () as usize as u64, 0);
         IDT[50] = IdtEntry::new_gate(isr_pcie_msi_32 as *const () as usize as u64, 0);
+        IDT[51] = IdtEntry::new_gate(isr_pcie_msi_33 as *const () as usize as u64, 0);
+        IDT[52] = IdtEntry::new_gate(isr_pcie_msi_34 as *const () as usize as u64, 0);
+        IDT[53] = IdtEntry::new_gate(isr_pcie_msi_35 as *const () as usize as u64, 0);
+        IDT[54] = IdtEntry::new_gate(isr_pcie_msi_36 as *const () as usize as u64, 0);
         IDT[65] = IdtEntry::new_gate(isr_smp_ipi_41 as *const () as usize as u64, 0);
         IDT[66] = IdtEntry::new_gate(isr_smp_work_42 as *const () as usize as u64, 0);
         IDT[255] = IdtEntry::new_gate(isr_lapic_spurious as *const () as usize as u64, 0);
