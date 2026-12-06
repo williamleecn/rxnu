@@ -4,6 +4,8 @@
 use crate::errno::{BsdResult, Errno};
 use crate::macho::{map_macho64_into_vm, parse_macho64};
 use crate::shared_region::SharedRegionState;
+use crate::signal::SignalTable;
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::vfs::{FdTable, RamFs};
 use alloc::format;
 use alloc::sync::Arc;
@@ -35,6 +37,8 @@ pub struct BsdProcess {
     pub fds: IrqSpinLock<FdTable>,
     pub shared_region: IrqSpinLock<SharedRegionState>,
     pub cthread_tls_base: IrqSpinLock<u64>,
+    pub signals: IrqSpinLock<SignalTable>,
+    next_tid: AtomicU64,
     pub host_self_port: PortName,
     pub task_self_port: PortName,
     pub thread_self_port: PortName,
@@ -68,6 +72,8 @@ impl BsdProcess {
             vfs,
             shared_region: IrqSpinLock::new(SharedRegionState::default()),
             cthread_tls_base: IrqSpinLock::new(0),
+            signals: IrqSpinLock::new(SignalTable::new()),
+            next_tid: AtomicU64::new(((pid as u64) << 16) | 2),
             host_self_port,
             task_self_port,
             thread_self_port,
@@ -100,6 +106,10 @@ impl BsdProcess {
     #[inline]
     pub fn cr3_phys(&self) -> u64 {
         self.task.vm.lock().cr3_phys()
+    }
+
+    pub fn alloc_tid(&self) -> u64 {
+        self.next_tid.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn execve_from_vfs(

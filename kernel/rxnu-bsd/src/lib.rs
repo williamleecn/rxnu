@@ -9,11 +9,13 @@ extern crate alloc;
 
 pub mod commpage;
 pub mod errno;
+pub mod ipc_tty;
 pub mod kqueue;
 pub mod macho;
 pub mod proc;
 pub mod sched;
 pub mod shared_region;
+pub mod signal;
 pub mod syscall;
 pub mod user_images;
 pub mod vfs;
@@ -27,6 +29,7 @@ mod tests {
     use super::shared_region::*;
     use super::user_images::*;
     use super::vfs::*;
+    use alloc::sync::Arc;
     use rxnu_apfs::ApfsVolume;
     use rxnu_mach::{IpcSpace, MachMessage, PortName};
 
@@ -153,5 +156,37 @@ mod tests {
         }];
         let ready = kq.process_qos_changes_and_poll(&ipc, &trig, 4);
         assert_eq!(ready.len(), 2);
+    }
+
+    #[test]
+    fn test_pipe_dup2_pty_and_signal_ucontext() {
+        let vfs = RamFs::new(false);
+        let mut fds = FdTable::new_with_stdio(Arc::clone(&vfs));
+        let (rfd, wfd) = fds.alloc_pipe_pair().unwrap();
+        assert_eq!(fds.write(wfd, b"HELLO_PIPE").unwrap(), 10);
+        fds.dup2(rfd, 12).unwrap();
+        let mut buf = [0u8; 10];
+        assert_eq!(fds.read(12, &mut buf).unwrap(), 10);
+        assert_eq!(&buf, b"HELLO_PIPE");
+
+        let mfd = fds.open("/dev/ptmx", O_RDWR).unwrap();
+        let sfd = fds.open("/dev/ttys000", O_RDWR).unwrap();
+        fds.write(mfd, b"ls\n").unwrap();
+        let mut sbuf = [0u8; 3];
+        assert_eq!(fds.read(sfd, &mut sbuf).unwrap(), 3);
+        assert_eq!(&sbuf, b"ls\n");
+        let mut echo_buf = [0u8; 4];
+        assert_eq!(fds.read(mfd, &mut echo_buf).unwrap(), 4);
+        assert_eq!(&echo_buf, b"ls\r\n");
+
+        let orig_ctx = rxnu_hal::arch::SavedRing3Context::new_entry(0x100010333, 0x7fff5fbf0000, 77, 0xabcd000);
+        let wire = crate::signal::UContextWire {
+            ctx: orig_ctx,
+            prev_blocked_mask: 0x12,
+        }
+        .encode();
+        let decoded = crate::signal::UContextWire::decode(&wire, 0xabcd000, 0).unwrap();
+        assert_eq!(decoded.ctx.rip, 0x100010333);
+        assert_eq!(decoded.prev_blocked_mask, 0x12);
     }
 }

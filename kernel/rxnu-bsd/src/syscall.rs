@@ -5,12 +5,13 @@
 use crate::errno::{BsdResult, Errno};
 use crate::kqueue::{Kevent64Wire, KeventQosWire};
 use crate::proc::BsdProcess;
+use crate::signal::{SigActionEntry, UContextWire};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::arch::{
-    decode_xnu_syscall, run_mapped_ring3_process, set_active_syscall_user_gs_base, SyscallAction,
+    current_syscall_user_gs_base, decode_xnu_syscall, run_mapped_ring3_process, set_active_syscall_user_gs_base, SyscallAction,
     SyscallFrame, XnuSyscall, MACH_TRAP_HOST_CREATE_MACH_VOUCHER, MACH_TRAP_HOST_SELF,
     MACH_TRAP_MACH_MSG, MACH_TRAP_MACH_MSG2, MACH_TRAP_MACH_MSG_OVERWRITE,
     MACH_TRAP_MACH_VOUCHER_EXTRACT_ATTR_RECIPE, MACH_TRAP_REPLY_PORT, MACH_TRAP_TASK_SELF,
@@ -30,6 +31,13 @@ pub const SYS_OPEN: u32 = 5;
 pub const SYS_CLOSE: u32 = 6;
 pub const SYS_WAIT4: u32 = 7;
 pub const SYS_GETPID: u32 = 20;
+pub const SYS_KILL: u32 = 37;
+pub const SYS_PIPE: u32 = 42;
+pub const SYS_SIGACTION: u32 = 46;
+pub const SYS_SIGPROCMASK: u32 = 48;
+pub const SYS_IOCTL: u32 = 54;
+pub const SYS_DUP2: u32 = 90;
+pub const SYS_SIGRETURN: u32 = 184;
 pub const SYS_MMAP: u32 = 197;
 pub const SYS_LSEEK: u32 = 199;
 pub const SYS_SYSCTL: u32 = 202;
@@ -37,6 +45,8 @@ pub const SYS_POSIX_SPAWN: u32 = 244;
 pub const SYS_SHARED_REGION_CHECK_NP: u32 = 294;
 pub const SYS_ISSETUGID: u32 = 327;
 pub const SYS_KQUEUE: u32 = 362;
+pub const SYS_WORKQ_OPEN: u32 = 366;
+pub const SYS_WORKQ_KERNRETURN: u32 = 368;
 pub const SYS_KEVENT64: u32 = 369;
 pub const SYS_KEVENT_QOS: u32 = 374;
 pub const SYS_GETENTROPY: u32 = 500;
@@ -128,10 +138,66 @@ impl XnuSyscallRouter {
                 stats.bsd_syscalls += 1;
                 SyscallAction::ExitRing3Session((frame.arg0_rdi as i32) as i64)
             }
+            XnuSyscall::UnixBsd(SYS_PIPE) => {
+                stats.bsd_syscalls += 1;
+                match proc.fds.lock().alloc_pipe_pair() {
+                    Ok((rfd, wfd)) => SyscallAction::ReturnDualToUser(rfd as i64, wfd as u64),
+                    Err(e) => SyscallAction::ReturnBsdError(e.code()),
+                }
+            }
+            XnuSyscall::UnixBsd(SYS_SIGRETURN) => {
+                stats.bsd_syscalls += 1;
+                let uctx_ptr = frame.arg0_rdi;
+                let raw = match proc.task.vm.lock().read_user_bytes(uctx_ptr, UContextWire::SIZE) {
+                    Ok(b) => b,
+                    Err(kr) => return SyscallAction::ReturnBsdError(Errno::from_kern_return(kr).code()),
+                };
+                let gs_now = current_syscall_user_gs_base();
+                match UContextWire::decode(&raw, proc.cr3_phys(), gs_now) {
+                    Ok(uctx) => {
+                        proc.signals.lock().blocked_mask = uctx.prev_blocked_mask;
+                        SyscallAction::SwitchToRing3Context(uctx.ctx)
+                    }
+                    Err(e) => SyscallAction::ReturnBsdError(e.code()),
+                }
+            }
             XnuSyscall::UnixBsd(num) => {
                 stats.bsd_syscalls += 1;
                 match self.handle_bsd_syscall(proc, num, frame, stats) {
-                    Ok(ret) => SyscallAction::ReturnToUser(ret),
+                    Ok(ret) => {
+                        // Check if any unmasked POSIX signal is pending for immediate delivery on return!
+                        let deliverable = proc.signals.lock().take_next_deliverable();
+                        if let Some((signo, act)) = deliverable {
+                            let gs_now = current_syscall_user_gs_base();
+                            let cr3 = proc.cr3_phys();
+                            let prev_mask = {
+                                let mut sigs = proc.signals.lock();
+                                let pm = sigs.blocked_mask;
+                                sigs.blocked_mask |= act.sa_mask | (1 << signo);
+                                pm
+                            };
+                            let saved_ctx = frame.to_saved_ring3_context(ret as u64, cr3, gs_now);
+                            let uctx_bytes = UContextWire {
+                                ctx: saved_ctx,
+                                prev_blocked_mask: prev_mask,
+                            }
+                            .encode();
+                            let uctx_va = (frame.user_rsp - 256) & !0xFu64;
+                            let sig_rsp = (uctx_va - 16) & !0xFu64; // ABI: 16B aligned before `call`, or `+8` on entry!
+                            if proc.task.vm.lock().write_user_bytes(uctx_va, &uctx_bytes).is_ok() {
+                                let mut sig_ctx = rxnu_hal::arch::SavedRing3Context::new_entry(
+                                    act.handler_rip,
+                                    sig_rsp - 8,
+                                    signo as u64,
+                                    cr3,
+                                );
+                                sig_ctx.rsi = uctx_va;
+                                sig_ctx.user_gs_base = gs_now;
+                                return SyscallAction::SwitchToRing3Context(sig_ctx);
+                            }
+                        }
+                        SyscallAction::ReturnToUser(ret)
+                    }
                     Err(errno) => SyscallAction::ReturnBsdError(errno.code()),
                 }
             }
@@ -446,6 +512,113 @@ impl XnuSyscallRouter {
                 }
                 Ok(0)
             }
+
+            SYS_DUP2 => {
+                let nfd = proc
+                    .fds
+                    .lock()
+                    .dup2(frame.arg0_rdi as i32, frame.arg1_rsi as i32)?;
+                Ok(nfd as i64)
+            }
+
+            SYS_IOCTL => {
+                let fd = frame.arg0_rdi as i32;
+                let cmd = frame.arg1_rsi;
+                let arg_uptr = frame.arg2_rdx;
+                let out = proc.fds.lock().ioctl(fd, cmd)?;
+                if arg_uptr != 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(arg_uptr, &out)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+
+            SYS_SIGACTION => {
+                let sig = frame.arg0_rdi as u32;
+                let act_uptr = frame.arg1_rsi;
+                let oact_uptr = frame.arg2_rdx;
+                let new_entry = if act_uptr != 0 {
+                    let b = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(act_uptr, 24)
+                        .map_err(Errno::from_kern_return)?;
+                    SigActionEntry {
+                        handler_rip: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+                        tramp_rip: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+                        sa_mask: u32::from_le_bytes(b[16..20].try_into().unwrap()),
+                        sa_flags: i32::from_le_bytes(b[20..24].try_into().unwrap()),
+                    }
+                } else {
+                    proc.signals.lock().set_action(sig, SigActionEntry::default())?
+                };
+                let prev = if act_uptr != 0 {
+                    proc.signals.lock().set_action(sig, new_entry)?
+                } else {
+                    new_entry
+                };
+                if oact_uptr != 0 {
+                    let mut ob = [0u8; 24];
+                    ob[0..8].copy_from_slice(&prev.handler_rip.to_le_bytes());
+                    ob[8..16].copy_from_slice(&prev.tramp_rip.to_le_bytes());
+                    ob[16..20].copy_from_slice(&prev.sa_mask.to_le_bytes());
+                    ob[20..24].copy_from_slice(&prev.sa_flags.to_le_bytes());
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(oact_uptr, &ob)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+
+            SYS_SIGPROCMASK => {
+                let how = frame.arg0_rdi as i32;
+                let set_uptr = frame.arg1_rsi;
+                let oset_uptr = frame.arg2_rdx;
+                let prev = proc.signals.lock().blocked_mask;
+                if set_uptr != 0 {
+                    let b = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(set_uptr, 4)
+                        .map_err(Errno::from_kern_return)?;
+                    let mask = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    let mut sigs = proc.signals.lock();
+                    match how {
+                        1 => sigs.blocked_mask |= mask,
+                        2 => sigs.blocked_mask &= !mask,
+                        3 => sigs.blocked_mask = mask,
+                        _ => return Err(Errno::Einval),
+                    }
+                }
+                if oset_uptr != 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(oset_uptr, &prev.to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+
+            SYS_KILL => {
+                let target_pid = frame.arg0_rdi as u32;
+                let sig = frame.arg1_rsi as u32;
+                if target_pid == proc.pid || target_pid == 0 {
+                    proc.signals.lock().post_signal(sig)?;
+                    Ok(0)
+                } else {
+                    Err(Errno::Esrch)
+                }
+            }
+
+            SYS_WORKQ_OPEN | SYS_WORKQ_KERNRETURN => Ok(0),
 
             SYS_KQUEUE => {
                 let fd = proc.fds.lock().alloc_kqueue()?;

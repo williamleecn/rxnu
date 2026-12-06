@@ -140,6 +140,7 @@ pub enum PreemptDecision {
 }
 
 pub type PreemptTimerFn = fn(&SavedRing3Context) -> PreemptDecision;
+pub type PageFaultHandlerFn = fn(u64, u64, u64) -> bool;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -162,9 +163,44 @@ pub struct SyscallFrame {
     pub r15: u64,
 }
 
+impl SyscallFrame {
+    pub const fn to_saved_ring3_context(
+        &self,
+        rax_ret: u64,
+        cr3_phys: u64,
+        user_gs_base: u64,
+    ) -> SavedRing3Context {
+        SavedRing3Context {
+            rax: rax_ret,
+            rbx: self.rbx,
+            rcx: self.user_rip,
+            rdx: self.arg2_rdx,
+            rsi: self.arg1_rsi,
+            rdi: self.arg0_rdi,
+            rbp: self.rbp,
+            r8: self.arg4_r8,
+            r9: self.arg5_r9,
+            r10: self.arg3_r10,
+            r11: self.user_rflags,
+            r12: self.r12,
+            r13: self.r13,
+            r14: self.r14,
+            r15: self.r15,
+            rip: self.user_rip,
+            cs: USER_CS64_RPL3,
+            rflags: self.user_rflags & !1u64,
+            rsp: self.user_rsp,
+            ss: USER_DS64_RPL3,
+            cr3_phys,
+            user_gs_base,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum SyscallAction {
     ReturnToUser(i64),
+    ReturnDualToUser(i64, u64),
     ReturnBsdError(u32),
     SwitchToRing3Context(SavedRing3Context),
     ExitRing3Session(i64),
@@ -177,6 +213,8 @@ static SYSCALL_HANDLER: IrqSpinLock<Option<SyscallDispatchFn>> = IrqSpinLock::ne
 
 #[cfg(not(feature = "rkext-guest"))]
 static PREEMPT_TIMER_HANDLER: IrqSpinLock<Option<PreemptTimerFn>> = IrqSpinLock::new(None);
+#[cfg(not(feature = "rkext-guest"))]
+static PAGE_FAULT_HANDLER: IrqSpinLock<Option<PageFaultHandlerFn>> = IrqSpinLock::new(None);
 
 #[cfg(not(feature = "rkext-guest"))]
 pub fn register_syscall_handler(handler: SyscallDispatchFn) {
@@ -188,11 +226,16 @@ pub fn register_preempt_timer_handler(handler: Option<PreemptTimerFn>) {
     *PREEMPT_TIMER_HANDLER.lock() = handler;
 }
 
+#[cfg(not(feature = "rkext-guest"))]
+pub fn register_page_fault_handler(handler: Option<PageFaultHandlerFn>) {
+    *PAGE_FAULT_HANDLER.lock() = handler;
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
 mod hw {
     use super::{
-        PreemptDecision, SavedRing3Context, SyscallAction, SyscallFrame, PREEMPT_TIMER_HANDLER,
-        SYSCALL_HANDLER,
+        PreemptDecision, SavedRing3Context, SyscallAction, SyscallFrame, PAGE_FAULT_HANDLER,
+        PREEMPT_TIMER_HANDLER, SYSCALL_HANDLER,
     };
     use crate::apic::{
         handle_msi_interrupt, handle_smp_ipi_on_ap, lapic_eoi, record_lapic_timer_tick,
@@ -452,6 +495,15 @@ mod hw {
                 unsafe {
                     asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
                 }
+                let pf_hook = *PAGE_FAULT_HANDLER.lock();
+                if let Some(handler) = pf_hook {
+                    if handler(cr2, frame.error_code, active_cr3()) {
+                        return IrqDispatchOutcome {
+                            rax_val: 0,
+                            exit_loop: 0,
+                        };
+                    }
+                }
                 kprintln!(
                     "[rxnu-hal] FATAL #PF Page Fault CR2=0x{:x}, err=0x{:x}, RIP=0x{:x}, CS=0x{:x}, CR3=0x{:x}",
                     cr2,
@@ -625,6 +677,14 @@ mod hw {
         match handler(frame) {
             SyscallAction::ReturnToUser(val) => {
                 frame.user_rflags &= !1u64;
+                RawSyscallOutcome {
+                    rax_val: val,
+                    mode: 0,
+                }
+            }
+            SyscallAction::ReturnDualToUser(val, rdx_val) => {
+                frame.user_rflags &= !1u64;
+                frame.arg2_rdx = rdx_val;
                 RawSyscallOutcome {
                     rax_val: val,
                     mode: 0,

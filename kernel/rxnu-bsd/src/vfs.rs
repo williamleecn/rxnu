@@ -1,7 +1,8 @@
-//! Modular capability-safe VFS (`RamFs` + mounted `rxnu-apfs` `ApfsVolume` + `KqueueInstance`)
+//! Modular capability-safe VFS (`RamFs` + mounted `rxnu-apfs` + `KqueueInstance` + `PipeBuffer` + `PtyPair`)
 //! and per-process `FdTable`.
 
 use crate::errno::{BsdResult, Errno};
+use crate::ipc_tty::{PipeBuffer, PtyPair, TIOCGWINSZ};
 use crate::kqueue::KqueueInstance;
 use crate::shared_region::SharedRegionState;
 use alloc::collections::BTreeMap;
@@ -31,6 +32,10 @@ pub enum VfsEntry {
     CharConsole,
     CharNull,
     Kqueue(Arc<KqueueInstance>),
+    PipeRead(Arc<PipeBuffer>),
+    PipeWrite(Arc<PipeBuffer>),
+    PtyMaster(Arc<PtyPair>),
+    PtySlave(Arc<PtyPair>),
 }
 
 pub fn normalize_vfs_path(path: &str) -> BsdResult<String> {
@@ -59,13 +64,13 @@ pub fn normalize_vfs_path(path: &str) -> BsdResult<String> {
     Ok(out)
 }
 
-/// Root VFS namespace (`RamFs` + mounted `ApfsVolume` + system-wide `dyld` Shared Region + child exit table).
 pub struct RamFs {
     files: IrqSpinLock<BTreeMap<String, VfsEntry>>,
     console_capture: IrqSpinLock<Vec<u8>>,
     echo_to_serial: bool,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
+    pub default_pty: Arc<PtyPair>,
     next_proc_slot: AtomicU64,
     next_spawn_pid: AtomicU32,
     exited_children: IrqSpinLock<BTreeMap<u32, i32>>,
@@ -73,15 +78,19 @@ pub struct RamFs {
 
 impl RamFs {
     pub fn new(echo_to_serial: bool) -> Arc<Self> {
+        let pty = PtyPair::new();
         let mut init = BTreeMap::new();
         init.insert(String::from("/dev/console"), VfsEntry::CharConsole);
         init.insert(String::from("/dev/null"), VfsEntry::CharNull);
+        init.insert(String::from("/dev/ptmx"), VfsEntry::PtyMaster(Arc::clone(&pty)));
+        init.insert(String::from("/dev/ttys000"), VfsEntry::PtySlave(Arc::clone(&pty)));
         Arc::new(Self {
             files: IrqSpinLock::new(init),
             console_capture: IrqSpinLock::new(Vec::new()),
             echo_to_serial,
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
+            default_pty: pty,
             next_proc_slot: AtomicU64::new(0),
             next_spawn_pid: AtomicU32::new(2),
             exited_children: IrqSpinLock::new(BTreeMap::new()),
@@ -111,8 +120,11 @@ impl RamFs {
         }
     }
 
-    /// Mounts a verified read-only `ApfsVolume` into VFS both under `/Volumes/<vol_tag>` and root overlay (`/`)!
-    pub fn mount_apfs_volume(&self, vol: &ApfsVolume, mount_as_root_overlay: bool) -> BsdResult<usize> {
+    pub fn mount_apfs_volume(
+        &self,
+        vol: &ApfsVolume,
+        mount_as_root_overlay: bool,
+    ) -> BsdResult<usize> {
         let exported = vol.export_all_files().map_err(|_| Errno::Eio)?;
         let clean_vol = vol.volume_name().replace(' ', "");
         let count = exported.len();
@@ -160,6 +172,7 @@ impl RamFs {
     }
 }
 
+#[derive(Clone)]
 pub struct OpenFileDesc {
     pub entry: VfsEntry,
     pub flags: i32,
@@ -206,12 +219,20 @@ impl FdTable {
         }
     }
 
-    pub fn alloc_kqueue(&mut self) -> BsdResult<i32> {
+    fn alloc_free_fd(&mut self) -> BsdResult<i32> {
         if self.table.len() >= 256 {
             return Err(Errno::Emfile);
         }
+        while self.table.contains_key(&self.next_fd) {
+            self.next_fd += 1;
+        }
         let fd = self.next_fd;
         self.next_fd += 1;
+        Ok(fd)
+    }
+
+    pub fn alloc_kqueue(&mut self) -> BsdResult<i32> {
+        let fd = self.alloc_free_fd()?;
         self.table.insert(
             fd,
             OpenFileDesc {
@@ -221,6 +242,60 @@ impl FdTable {
             },
         );
         Ok(fd)
+    }
+
+    pub fn alloc_pipe_pair(&mut self) -> BsdResult<(i32, i32)> {
+        let pipe = PipeBuffer::new();
+        let rfd = self.alloc_free_fd()?;
+        self.table.insert(
+            rfd,
+            OpenFileDesc {
+                entry: VfsEntry::PipeRead(Arc::clone(&pipe)),
+                flags: O_RDONLY,
+                offset: 0,
+            },
+        );
+        let wfd = self.alloc_free_fd()?;
+        self.table.insert(
+            wfd,
+            OpenFileDesc {
+                entry: VfsEntry::PipeWrite(pipe),
+                flags: O_WRONLY,
+                offset: 0,
+            },
+        );
+        Ok((rfd, wfd))
+    }
+
+    pub fn dup2(&mut self, old_fd: i32, new_fd: i32) -> BsdResult<i32> {
+        if new_fd < 0 || new_fd >= 256 {
+            return Err(Errno::Ebadf);
+        }
+        let desc = self.table.get(&old_fd).ok_or(Errno::Ebadf)?.clone();
+        if old_fd == new_fd {
+            return Ok(new_fd);
+        }
+        if let Some(prev) = self.table.remove(&new_fd) {
+            if let VfsEntry::PipeWrite(ref p) = prev.entry {
+                p.remove_writer();
+            }
+        }
+        if let VfsEntry::PipeWrite(ref p) = desc.entry {
+            p.add_writer();
+        }
+        self.table.insert(new_fd, desc);
+        Ok(new_fd)
+    }
+
+    pub fn ioctl(&self, fd: i32, cmd: u64) -> BsdResult<[u8; 8]> {
+        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match (&desc.entry, cmd) {
+            (VfsEntry::PtyMaster(pty) | VfsEntry::PtySlave(pty), TIOCGWINSZ) => {
+                Ok(pty.winsize_bytes())
+            }
+            (VfsEntry::CharConsole, TIOCGWINSZ) => Ok([25, 0, 80, 0, 0, 0, 0, 0]),
+            _ => Err(Errno::Enotty),
+        }
     }
 
     pub fn get_kqueue(&self, fd: i32) -> BsdResult<Arc<KqueueInstance>> {
@@ -240,9 +315,6 @@ impl FdTable {
     }
 
     pub fn open(&mut self, path: &str, flags: i32) -> BsdResult<i32> {
-        if self.table.len() >= 256 {
-            return Err(Errno::Emfile);
-        }
         let entry = match self.vfs.lookup(path) {
             Ok(e) => e,
             Err(Errno::Enoent) if (flags & O_CREAT) != 0 => {
@@ -251,9 +323,7 @@ impl FdTable {
             }
             Err(e) => return Err(e),
         };
-
-        let fd = self.next_fd;
-        self.next_fd += 1;
+        let fd = self.alloc_free_fd()?;
         self.table.insert(
             fd,
             OpenFileDesc {
@@ -266,7 +336,11 @@ impl FdTable {
     }
 
     pub fn close(&mut self, fd: i32) -> BsdResult<()> {
-        self.table.remove(&fd).map(|_| ()).ok_or(Errno::Ebadf)
+        let removed = self.table.remove(&fd).ok_or(Errno::Ebadf)?;
+        if let VfsEntry::PipeWrite(ref p) = removed.entry {
+            p.remove_writer();
+        }
+        Ok(())
     }
 
     pub fn read(&mut self, fd: i32, dst: &mut [u8]) -> BsdResult<usize> {
@@ -284,8 +358,11 @@ impl FdTable {
                 desc.offset += avail;
                 Ok(avail)
             }
+            VfsEntry::PipeRead(pipe) => pipe.read(dst),
+            VfsEntry::PtyMaster(pty) => pty.read_master(dst),
+            VfsEntry::PtySlave(pty) => pty.read_slave(dst),
             VfsEntry::CharConsole | VfsEntry::CharNull => Ok(0),
-            VfsEntry::Kqueue(_) => Err(Errno::Einval),
+            VfsEntry::Kqueue(_) | VfsEntry::PipeWrite(_) => Err(Errno::Einval),
         }
     }
 
@@ -300,7 +377,12 @@ impl FdTable {
                 Ok(src.len())
             }
             VfsEntry::CharNull => Ok(src.len()),
-            VfsEntry::RegularFile(_) | VfsEntry::Kqueue(_) => Err(Errno::Eacces),
+            VfsEntry::PipeWrite(pipe) => pipe.write(src),
+            VfsEntry::PtyMaster(pty) => pty.write_master(src),
+            VfsEntry::PtySlave(pty) => pty.write_slave(src),
+            VfsEntry::RegularFile(_) | VfsEntry::Kqueue(_) | VfsEntry::PipeRead(_) => {
+                Err(Errno::Eacces)
+            }
         }
     }
 

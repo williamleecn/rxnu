@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bus-pcie"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "drv-gop-fb"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "drv-q35-ahci-rkext"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "rio-kit"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -43,32 +43,32 @@ dependencies = [
 
 [[package]]
 name = "rxnu-apfs"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rxnu-storage",
 ]
 
 [[package]]
 name = "rxnu-boot-oc-shim"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-boot-proto"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "rxnu-boot-uefi"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-bsd"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rio-kit",
  "rxnu-apfs",
@@ -80,14 +80,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-hal"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-kernel"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bus-pcie",
  "drv-gop-fb",
@@ -104,14 +104,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-mach"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-mig-iokit"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -121,11 +121,11 @@ dependencies = [
 
 [[package]]
 name = "rxnu-osserialize"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "rxnu-rkext-loader"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-storage"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rxnu-hal",
 ]

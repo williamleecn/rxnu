@@ -2,7 +2,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! `rxnu-kernel` (v0.7.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v0.8.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -33,7 +33,7 @@ use rxnu_bsd::user_images::{
     build_macintosh_hd_apfs_container, populate_standard_system_ramfs, DYLD_LINK_BASE,
     DYLD_SHARED_CACHE_SLIDE, DYLD_TLS_CANARY, GFX_COMPOSITOR_STDOUT_BANNER, GOP_BLIT_PIXEL_COLOR,
     LAUNCHD_STDOUT_BANNER, PATH_IOKIT_DIAG, PATH_LAUNCHD, PATH_LAUNCHD_GFX_PLIST,
-    PATH_PREEMPT_WORKER, PREEMPT_TOKEN_MULTIPLIER, SHARED_CACHE_TAG_MAGIC, USER_STDOUT_BANNER,
+    M8_STDOUT_BANNER, PATH_M8_POSIX_SUITE, PATH_PREEMPT_WORKER, PREEMPT_TOKEN_MULTIPLIER, SHARED_CACHE_TAG_MAGIC, USER_STDOUT_BANNER,
 };
 use rxnu_bsd::vfs::{FdTable, RamFs, O_RDONLY, SEEK_SET};
 use rxnu_hal::apic::{
@@ -55,7 +55,7 @@ use rxnu_hal::mm::{alloc_frame, allocated_frame_count, dealloc_frame, PagePerms}
 use rxnu_hal::sync::{IrqSpinLock, Revocable};
 use rxnu_hal::time::{monotonic_ns, snapshot_commpage_time};
 use rxnu_hal::{kprintln, rxnu_entry, HalContext, HalError};
-use rxnu_mach::vm::MachTaskContext;
+use rxnu_mach::vm::{MachTaskContext, SharedCowFrame, VmProt};
 use rxnu_mach::wire::{
     decode_io_async_completion_payload, finalize_mach_msg_size, mach_msgh_bits,
     MachMsgHeaderWire, MachPortDescriptorWire, K_OS_NOTIFICATION_MESSAGE_ID,
@@ -191,7 +191,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v0.7.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v0.8.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -225,8 +225,11 @@ fn kernel_main(ctx: &HalContext) -> ! {
     kprintln!("\n--- [Phase 7] Stage M7 .rkext SATA H2D/PRDT DMA, UEFI GPT Partition & Multi-Level CoW APFS Disk Suite ---");
     run_m7_verification_suite(&registry);
 
+    kprintln!("\n--- [Phase 8] Stage M8 #PF Demand Paging & CoW, POSIX Signals, Pipe/PTY & bsdthread/ulock Suite ---");
+    run_m8_verification_suite(ctx, &mig_server);
+
     kprintln!("================================================================");
-    kprintln!("[M7 COMPLETE] All Stage M1..M7 RXNU subsystems & live SATA DMA -> GPT -> CoW APFS disk persistence verified!");
+    kprintln!("[M8 COMPLETE] All Stage M1..M8 RXNU subsystems, #PF CoW/Demand, Signals, Pipe/PTY & Pthread/ulock verified!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
 }
@@ -962,7 +965,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 0.7.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 0.8.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -1663,5 +1666,135 @@ fn run_m7_verification_suite(registry: &Arc<IoRegistry>) {
     fds.close(jfd).unwrap();
     kprintln!(
         "[M7 PASS 5/5] Mounted '/Volumes/DataHD' into VFS & verified PartitionSlice LBA out-of-bounds DMA guard"
+    );
+}
+
+fn run_m8_verification_suite(ctx: &HalContext, mig_server: &Arc<IokitMigServer>) {
+    let m8_vfs = RamFs::new(true);
+    populate_standard_system_ramfs(&m8_vfs).expect("populate M8 RamFs");
+
+    let proc = BsdProcess::spawn_isolated_cr3(301, 501, Arc::clone(&m8_vfs))
+        .expect("spawn isolated-CR3 PID 301");
+    let launch = proc
+        .execve_from_vfs(
+            PATH_M8_POSIX_SUITE,
+            &[PATH_M8_POSIX_SUITE],
+            &["TERM=xterm-256color", "DYLD_SHARED_REGION=use"],
+        )
+        .expect("execve /sbin/m8_posix_suite");
+
+    // --- [M8 TEST 1/5] Pre-stage Lazy Demand-Zero (`0x3_0000_0000`, 16KiB) & Hardware Read-Only CoW (`0x3_0001_0000`) ---
+    let cow_template = SharedCowFrame::alloc_with_data(b"COW_ORIG").expect("alloc SharedCowFrame");
+    let cow_template_pa = cow_template.phys_addr();
+    let frames_before_lazy = allocated_frame_count();
+    {
+        let mut vm = proc.task.vm.lock();
+        vm.map_lazy_demand_zero(0x0000_0003_0000_0000, 16384, VmProt::RW)
+            .expect("map 16KiB lazy demand-paged region");
+        assert_eq!(
+            allocated_frame_count(),
+            frames_before_lazy,
+            "lazy demand region must allocate 0 physical frames up front!"
+        );
+        vm.map_hardware_cow(0x0000_0003_0001_0000, vec![Arc::clone(&cow_template)])
+            .expect("map hardware CoW region");
+        assert_eq!(
+            vm.translate_vaddr(0x0000_0003_0001_0000),
+            Some(cow_template_pa),
+            "CoW region initially points to shared read-only physical frame"
+        );
+        assert!(vm.translate_vaddr(0x0000_0003_0000_2000).is_none());
+    }
+    kprintln!(
+        "[M8 PASS 1/5] Configured 16KiB lazy DemandZero @ 0x300000000 (0 upfront frames) & USER_RO CoW @ 0x300010000 (tmpl_pa=0x{:x})",
+        cow_template_pa
+    );
+
+    // --- [M8 TEST 2/5] Run CPL=3 `/sbin/m8_posix_suite` Exercising Live `#PF`, Signals, Pipe/PTY & `bsdthread`/`ulock` ---
+    let m8_router = XnuSyscallRouter::new(Arc::clone(mig_server));
+    let (report, finished_threads) = run_concurrent_preemptive_processes(
+        m8_router,
+        vec![(Arc::clone(&proc), launch)],
+        40_000,
+    )
+    .expect("run /sbin/m8_posix_suite with #PF + bsdthread + ulock");
+
+    assert_eq!(report.total_processes, 1);
+    assert_eq!(
+        finished_threads.len(),
+        2,
+        "must execute main thread + dynamically spawned bsdthread sharing same CR3!"
+    );
+    assert_eq!(finished_threads[0].state, SchedProcState::Exited(0));
+    assert_eq!(finished_threads[1].state, SchedProcState::Exited(0));
+    assert_eq!(finished_threads[0].ctx.cr3_phys, finished_threads[1].ctx.cr3_phys);
+    kprintln!(
+        "[M8 PASS 2/5] CPL=3 PID=301 main + worker bsdthread (shared CR3=0x{:x}) exited cleanly (switches={}, syscalls={})",
+        proc.cr3_phys(),
+        report.context_switches,
+        report.total_syscalls
+    );
+
+    // --- [M8 TEST 3/5] Verify Hardware `#PF` Demand Paging & Copy-on-Write Frame Split ---
+    {
+        let vm = proc.task.vm.lock();
+        assert_eq!(vm.demand_faults_resolved, 1, "only touched page +0x2000 must fault in!");
+        assert_eq!(vm.cow_faults_resolved, 1, "write to 0x300010000 must trigger 1 CoW split!");
+        assert!(
+            vm.translate_vaddr(0x0000_0003_0000_0000).is_none()
+                && vm.translate_vaddr(0x0000_0003_0000_2000).is_some(),
+            "untouched pages in lazy region remain unallocated while +0x2000 is mapped"
+        );
+        let new_cow_pa = vm.translate_vaddr(0x0000_0003_0001_0000).unwrap();
+        assert_ne!(new_cow_pa, cow_template_pa, "CoW write must allocate private physical frame");
+    }
+    let mut tmpl_check = [0u8; 8];
+    ctx.pmap()
+        .copy_from_mapped_vaddr(
+            rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + cow_template_pa,
+            &mut tmpl_check,
+        )
+        .unwrap();
+    assert_eq!(
+        &tmpl_check, b"COW_ORIG",
+        "original shared CoW template frame must remain unmodified ('COW_ORIG')!"
+    );
+    kprintln!(
+        "[M8 PASS 3/5] Live #PF handler resolved DemandFaults=1 & CowFaults=1 (template 0x{:x} 'COW_ORIG' untouched!)",
+        cow_template_pa
+    );
+
+    // --- [M8 TEST 4/5] Verify `SIGUSR1` Delivery + `sigreturn`, `pipe` + `dup2`, and PTY Echo ---
+    let exe_base = 0x0000_0001_0000_0000 + DEFAULT_PIE_SLIDE;
+    let obs = proc
+        .task
+        .vm
+        .lock()
+        .read_user_bytes(exe_base + 0x2000 + 0x400, 56)
+        .unwrap();
+    assert_eq!(&obs[0..8], b"COW_ORIG");
+    assert_eq!(&obs[8..16], b"COW_PRIV");
+    assert_eq!(&obs[16..24], b"DEMAND88");
+    let sig_flag = u64::from_le_bytes(obs[24..32].try_into().unwrap());
+    assert_eq!(sig_flag, 0x5160_0030);
+    assert_eq!(&obs[32..40], b"PIPE_OK!");
+    let pty_slave_n = u64::from_le_bytes(obs[40..48].try_into().unwrap());
+    let worker_tid = u64::from_le_bytes(obs[48..56].try_into().unwrap());
+    assert_eq!(pty_slave_n, 7);
+    assert_ne!(worker_tid, 0);
+
+    let mut pty_echo = [0u8; 8];
+    let echo_n = m8_vfs.default_pty.read_master(&mut pty_echo).unwrap();
+    assert_eq!(&pty_echo[..echo_n], b"pty_in\r\n");
+    kprintln!(
+        "[M8 PASS 4/5] Verified SIGUSR1->sigreturn (0x{:x}), dual-reg pipe+dup2 ('PIPE_OK!'), & PTY ONLCR echo ('pty_in\\r\\n')",
+        sig_flag
+    );
+
+    // --- [M8 TEST 5/5] Verify `bsdthread` TID + `__ulock_wait`/`__ulock_wake` Completion & Console Output ---
+    assert_eq!(m8_vfs.captured_console_output(), M8_STDOUT_BANNER);
+    kprintln!(
+        "[M8 PASS 5/5] Verified bsdthread_create (worker TID=0x{:x}) + __ulock_wait/__ulock_wake futex wakeup!",
+        worker_tid
     );
 }

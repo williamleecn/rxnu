@@ -19,7 +19,7 @@ use rxnu_mach::{IpcPort, KObjectOps, KernReturn, KernelObject, PortName};
 use rxnu_osserialize::{encode_binary, OsValue, PropMap};
 
 /// Stage M3 ABI & API contract fingerprint verified by `rxnu-rkext-loader`.
-pub const RIO_KIT_ABI_FINGERPRINT: u64 = 0x5258_4E55_4D37_0700;
+pub const RIO_KIT_ABI_FINGERPRINT: u64 = 0x5258_4E55_4D38_0800;
 
 #[derive(Debug, Clone)]
 pub struct TaskCredentials {

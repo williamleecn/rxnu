@@ -134,7 +134,41 @@ impl VmPmapMode {
     }
 }
 
-#[derive(Clone)]
+/// Reference-counted physical frame shared read-only across Copy-on-Write (`CoW`) VM regions.
+pub struct SharedCowFrame {
+    frame: Option<PhysFrame>,
+}
+
+impl SharedCowFrame {
+    pub fn alloc_with_data(init_bytes: &[u8]) -> Result<Arc<Self>, KernReturn> {
+        if init_bytes.len() > PAGE_SIZE {
+            return Err(KernReturn::InvalidArgument);
+        }
+        let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+        let pa = frame.phys_addr();
+        // Copy via direct-mapped KERNEL_PMAP (`PHYS_DIRECT_MAP_BASE` covers all `alloc_frame` RAM!)
+        let mut page = [0u8; PAGE_SIZE];
+        page[..init_bytes.len()].copy_from_slice(init_bytes);
+        KERNEL_PMAP
+            .copy_to_mapped_vaddr(rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa, &page)
+            .map_err(|_| KernReturn::Failure)?;
+        Ok(Arc::new(Self { frame: Some(frame) }))
+    }
+
+    #[inline]
+    pub fn phys_addr(&self) -> u64 {
+        self.frame.as_ref().map(|f| f.phys_addr()).unwrap_or(0)
+    }
+}
+
+impl Drop for SharedCowFrame {
+    fn drop(&mut self) {
+        if let Some(f) = self.frame.take() {
+            dealloc_frame(f);
+        }
+    }
+}
+
 enum VmBacking {
     CowBuffer(Arc<Vec<u8>>),
     MutableBuffer(Vec<u8>),
@@ -142,6 +176,10 @@ enum VmBacking {
         phys_addrs: Vec<u64>,
         writable: bool,
         mapped_in_pmap: bool,
+    },
+    DemandZero,
+    HardwareCow {
+        template_pages: Vec<Arc<SharedCowFrame>>,
     },
 }
 
@@ -158,6 +196,8 @@ pub struct TaskVmSpace {
     next_vaddr: u64,
     pmap_mode: VmPmapMode,
     regions: BTreeMap<u64, VmRegion>,
+    pub demand_faults_resolved: u64,
+    pub cow_faults_resolved: u64,
 }
 
 impl TaskVmSpace {
@@ -174,6 +214,8 @@ impl TaskVmSpace {
                 VmPmapMode::HostSimulated
             },
             regions: BTreeMap::new(),
+            demand_faults_resolved: 0,
+            cow_faults_resolved: 0,
         }
     }
 
@@ -184,6 +226,8 @@ impl TaskVmSpace {
             next_vaddr: USER_TASK_VM_ALLOC_BASE,
             pmap_mode: VmPmapMode::IsolatedCr3(Arc::new(up)),
             regions: BTreeMap::new(),
+            demand_faults_resolved: 0,
+            cow_faults_resolved: 0,
         })
     }
 
@@ -475,6 +519,17 @@ impl TaskVmSpace {
                     Err(KernReturn::InvalidAddress)
                 }
             }
+            VmBacking::DemandZero | VmBacking::HardwareCow { .. } => {
+                if self.uses_hardware_pmap() {
+                    let mut tmp = vec![0u8; size_bytes];
+                    self.pmap_mode
+                        .copy_from_mapped_vaddr(vaddr, &mut tmp)
+                        .map_err(|_| KernReturn::InvalidAddress)?;
+                    Ok(Arc::new(tmp))
+                } else {
+                    Err(KernReturn::InvalidAddress)
+                }
+            }
         }
     }
 
@@ -526,7 +581,7 @@ impl TaskVmSpace {
         match &reg.backing {
             VmBacking::CowBuffer(b) => Ok(b[offset..offset + len].to_vec()),
             VmBacking::MutableBuffer(b) => Ok(b[offset..offset + len].to_vec()),
-            VmBacking::SharedDriverPhys { .. } => Err(KernReturn::NotSupported),
+            VmBacking::SharedDriverPhys { .. } | VmBacking::DemandZero | VmBacking::HardwareCow { .. } => Err(KernReturn::NotSupported),
         }
     }
 
@@ -602,6 +657,124 @@ impl TaskVmSpace {
                 mapped_in_pmap,
             } => Some((phys_addrs.as_slice(), *writable, *mapped_in_pmap)),
             _ => None,
+        }
+    }
+
+
+    /// Reserves `[vaddr .. vaddr + size_bytes]` as a lazy Demand-Paged Zero region (`0` physical frames up front!).
+    pub fn map_lazy_demand_zero(
+        &mut self,
+        vaddr: u64,
+        size_bytes: usize,
+        prot: VmProt,
+    ) -> Result<usize, KernReturn> {
+        if (vaddr & 0xFFF) != 0 || size_bytes == 0 {
+            return Err(KernReturn::InvalidArgument);
+        }
+        let perms = prot.to_page_perms()?;
+        let pages = (size_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+        let aligned_size = pages * PAGE_SIZE;
+        self.check_no_overlap(vaddr, aligned_size)?;
+        self.regions.insert(
+            vaddr,
+            VmRegion {
+                start_vaddr: vaddr,
+                size_bytes: aligned_size,
+                perms,
+                backing: VmBacking::DemandZero,
+                owned_ool_frames: Vec::new(),
+            },
+        );
+        Ok(aligned_size)
+    }
+
+    /// Maps `template_pages` at `vaddr` initially with hardware `PagePerms::USER_RO` (`writable = false`),
+    /// while marking logical `reg.perms = PagePerms::USER_RW` so a CPL=3 write triggers a `#PF` CoW split!
+    pub fn map_hardware_cow(
+        &mut self,
+        vaddr: u64,
+        template_pages: Vec<Arc<SharedCowFrame>>,
+    ) -> Result<usize, KernReturn> {
+        if (vaddr & 0xFFF) != 0 || template_pages.is_empty() {
+            return Err(KernReturn::InvalidArgument);
+        }
+        let aligned_size = template_pages.len() * PAGE_SIZE;
+        self.check_no_overlap(vaddr, aligned_size)?;
+        if self.uses_hardware_pmap() {
+            for (i, sh) in template_pages.iter().enumerate() {
+                let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
+                self.pmap_mode
+                    .map_4k(va, sh.phys_addr(), PagePerms::USER_RO)
+                    .map_err(|_| KernReturn::ResourceShortage)?;
+            }
+        }
+        self.regions.insert(
+            vaddr,
+            VmRegion {
+                start_vaddr: vaddr,
+                size_bytes: aligned_size,
+                perms: PagePerms::USER_RW,
+                backing: VmBacking::HardwareCow { template_pages },
+                owned_ool_frames: Vec::new(),
+            },
+        );
+        Ok(aligned_size)
+    }
+
+    /// Resolves live `#PF` (`Vector 14`) hardware page faults for `DemandZero` and `HardwareCow` regions!
+    pub fn handle_page_fault(&mut self, fault_va: u64, error_code: u64) -> bool {
+        if !self.uses_hardware_pmap() {
+            return false;
+        }
+        let pmap_mode = self.pmap_mode.clone();
+        let page_va = fault_va & !0xFFFu64;
+        let Some((_, reg)) = self.regions.range_mut(..=page_va).next_back() else {
+            return false;
+        };
+        if page_va >= reg.start_vaddr + (reg.size_bytes as u64) {
+            return false;
+        }
+        let page_idx = ((page_va - reg.start_vaddr) as usize) / PAGE_SIZE;
+        let is_present = (error_code & 0x1) != 0;
+        let is_write = (error_code & 0x2) != 0;
+
+        match &mut reg.backing {
+            VmBacking::DemandZero if !is_present => {
+                let Ok(frame) = alloc_frame() else {
+                    return false;
+                };
+                if pmap_mode.map_4k(page_va, frame.phys_addr(), reg.perms).is_err() {
+                    dealloc_frame(frame);
+                    return false;
+                }
+                reg.owned_ool_frames.push(frame);
+                self.demand_faults_resolved += 1;
+                true
+            }
+            VmBacking::HardwareCow { template_pages } if is_present && is_write && reg.perms.writable => {
+                let Some(_tmpl) = template_pages.get(page_idx) else {
+                    return false;
+                };
+                let mut orig_bytes = [0u8; PAGE_SIZE];
+                if pmap_mode.copy_from_mapped_vaddr(page_va, &mut orig_bytes).is_err() {
+                    return false;
+                }
+                let Ok(priv_frame) = alloc_frame() else {
+                    return false;
+                };
+                if pmap_mode
+                    .map_4k(page_va, priv_frame.phys_addr(), PagePerms::USER_RW)
+                    .is_err()
+                {
+                    dealloc_frame(priv_frame);
+                    return false;
+                }
+                let _ = pmap_mode.copy_to_mapped_vaddr(page_va, &orig_bytes);
+                reg.owned_ool_frames.push(priv_frame);
+                self.cow_faults_resolved += 1;
+                true
+            }
+            _ => false,
         }
     }
 
