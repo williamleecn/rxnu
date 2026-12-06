@@ -44,6 +44,7 @@ pub struct BsdProcess {
     pub vfs: Arc<RamFs>,
     pub fds: IrqSpinLock<FdTable>,
     pub cwd: IrqSpinLock<String>,
+    pub comm: Arc<IrqSpinLock<String>>,
     pub shared_region: IrqSpinLock<SharedRegionState>,
     pub pgid: Arc<AtomicU32>,
     pub sid: AtomicU32,
@@ -81,8 +82,9 @@ impl BsdProcess {
         };
 
         let pgid = Arc::new(AtomicU32::new(pid));
+        let comm = Arc::new(IrqSpinLock::new(format!("proc-{}", pid)));
         let signals = Arc::new(IrqSpinLock::new(SignalTable::new()));
-        vfs.register_process_signals(pid, Arc::clone(&pgid), &signals);
+        vfs.register_process_signals(pid, uid, Arc::clone(&pgid), Arc::clone(&comm), &signals);
         Arc::new(Self {
             pid,
             uid,
@@ -90,6 +92,7 @@ impl BsdProcess {
             task,
             fds: IrqSpinLock::new(FdTable::new_with_stdio(Arc::clone(&vfs))),
             cwd: IrqSpinLock::new(String::from("/")),
+            comm,
             vfs,
             shared_region: IrqSpinLock::new(SharedRegionState::default()),
             pgid,
@@ -157,8 +160,15 @@ impl BsdProcess {
         let cloned_tls = *self.cthread_tls_base.lock();
         let cloned_sigs = Arc::new(IrqSpinLock::new(self.signals.lock().clone()));
         let child_pgid = Arc::new(AtomicU32::new(self.pgid.load(Ordering::Acquire)));
+        let child_comm = Arc::new(IrqSpinLock::new(self.comm.lock().clone()));
         let child_sid = self.sid.load(Ordering::Acquire);
-        self.vfs.register_process_signals(child_pid, Arc::clone(&child_pgid), &cloned_sigs);
+        self.vfs.register_process_signals(
+            child_pid,
+            self.uid,
+            Arc::clone(&child_pgid),
+            Arc::clone(&child_comm),
+            &cloned_sigs,
+        );
 
         Ok(Arc::new(Self {
             pid: child_pid,
@@ -168,6 +178,7 @@ impl BsdProcess {
             vfs: Arc::clone(&self.vfs),
             fds: IrqSpinLock::new(cloned_fds),
             cwd: IrqSpinLock::new(cloned_cwd),
+            comm: child_comm,
             shared_region: IrqSpinLock::new(cloned_sr),
             pgid: child_pgid,
             sid: AtomicU32::new(child_sid),
@@ -212,6 +223,7 @@ impl BsdProcess {
     ) -> BsdResult<ExecLaunchState> {
         let exe_bytes = self.vfs.read_file_bytes(exec_path)?;
         let parsed_exe = parse_macho64(&exe_bytes)?;
+        *self.comm.lock() = String::from(argv.first().copied().unwrap_or(exec_path));
 
         let exe_slide = DEFAULT_PIE_SLIDE + self.slot * 0x0010_0000;
         let dyld_slide = self.slot * 0x0010_0000;

@@ -1,0 +1,10 @@
+[package]
+name = "bin-rxvi"
+version = "2.5.0"
+edition = "2021"
+
+[[bin]]
+name = "bin-rxvi"
+path = "src/main.rs"
+test = false
+bench = false

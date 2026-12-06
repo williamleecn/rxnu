@@ -770,9 +770,9 @@ fn run() -> Result<(), String> {
                 builder.add_file(vfs_path, bytes);
             }
             let apfs_img = builder.build();
-            let mut gpt_disk = build_gpt_disk_with_apfs_partition("RXNU UserlandHD", &apfs_img, 32);
-            if gpt_disk.len() < 4096 * 512 {
-                gpt_disk.resize(4096 * 512, 0);
+            let mut gpt_disk = build_gpt_disk_with_apfs_partition("RXNU UserlandHD", &apfs_img, 96);
+            if gpt_disk.len() < 8192 * 512 {
+                gpt_disk.resize(8192 * 512, 0);
             }
             fs::write(&out_path, &gpt_disk)
                 .map_err(|e| format!("Failed to write {}: {}", out_path, e))?;

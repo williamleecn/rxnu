@@ -163,6 +163,7 @@ impl SchedulerInner {
         let pid = self.tasks[cur].proc.pid;
         self.tasks[cur].state = SchedProcState::Exited(exit_code);
         if terminate_whole_proc {
+            self.tasks[cur].proc.fds.lock().close_all();
             for t in &mut self.tasks {
                 if t.proc.pid == pid && !matches!(t.state, SchedProcState::Exited(_)) {
                     t.state = SchedProcState::Exited(exit_code);
@@ -392,7 +393,7 @@ fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 let mut g = GLOBAL_PREEMPT_SCHED.lock();
                 if let Some(sched) = g.as_mut() {
                     let cur = sched.current_idx;
-                    if let Some(next_idx) = sched.next_ready_after(cur) {
+                    if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
                         sched.tasks[cur].ctx = saved;
                         sched.tasks[cur].state = SchedProcState::SleepingUntilNs(deadline);
                         sched.current_idx = next_idx;

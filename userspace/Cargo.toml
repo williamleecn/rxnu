@@ -6,6 +6,8 @@ members = [
     "bin-rxsh",
     "bin-net-hid",
     "bin-rxsshd",
+    "bin-corebox",
+    "bin-rxvi",
 ]
 
 [profile.release]

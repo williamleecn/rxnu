@@ -100,7 +100,17 @@ pub struct RamFs {
     next_proc_slot: AtomicU64,
     next_spawn_pid: AtomicU32,
     exited_children: IrqSpinLock<BTreeMap<u32, i32>>,
-    proc_signals: IrqSpinLock<BTreeMap<u32, (Arc<AtomicU32>, Weak<IrqSpinLock<SignalTable>>)>>,
+    proc_signals: IrqSpinLock<
+        BTreeMap<
+            u32,
+            (
+                Arc<AtomicU32>,
+                u32,
+                Arc<IrqSpinLock<String>>,
+                Weak<IrqSpinLock<SignalTable>>,
+            ),
+        >,
+    >,
 }
 
 impl RamFs {
@@ -145,17 +155,48 @@ impl RamFs {
     pub fn register_process_signals(
         &self,
         pid: u32,
+        uid: u32,
         pgid: Arc<AtomicU32>,
+        comm: Arc<IrqSpinLock<String>>,
         sigs: &Arc<IrqSpinLock<SignalTable>>,
     ) {
         let mut g = self.proc_signals.lock();
-        g.retain(|_, (_, w)| w.strong_count() > 0);
-        g.insert(pid, (pgid, Arc::downgrade(sigs)));
+        g.retain(|_, (_, _, _, w)| w.strong_count() > 0);
+        g.insert(pid, (pgid, uid, comm, Arc::downgrade(sigs)));
+    }
+
+    pub fn format_proc_table(&self) -> Vec<u8> {
+        let mut g = self.proc_signals.lock();
+        g.retain(|_, (_, _, _, w)| w.strong_count() > 0);
+        let mut out = String::from("PID\tPGID\tUID\tCMD\n");
+        for (&pid, (pg, uid, comm, _)) in g.iter() {
+            let pgid = pg.load(Ordering::Acquire);
+            let name = comm.lock().clone();
+            out.push_str(&format!("{}\t{}\t{}\t{}\n", pid, pgid, uid, name));
+        }
+        out.into_bytes()
+    }
+
+    pub fn format_df_table(&self) -> Vec<u8> {
+        let g = self.files.lock();
+        let mut file_count = 0usize;
+        let mut total_bytes = 0usize;
+        for entry in g.values() {
+            if let VfsEntry::RegularFile(_, b) = entry {
+                file_count += 1;
+                total_bytes += b.lock().len();
+            }
+        }
+        format!(
+            "Filesystem\tFiles\tBytes\tMounted on\nRamFs+APFS\t{}\t{}\t/\n",
+            file_count, total_bytes
+        )
+        .into_bytes()
     }
 
     pub fn signal_pid(&self, target_pid: u32, signo: u32) -> BsdResult<()> {
         let g = self.proc_signals.lock();
-        let Some((_, w)) = g.get(&target_pid) else {
+        let Some((_, _, _, w)) = g.get(&target_pid) else {
             return Err(Errno::Esrch);
         };
         let Some(sigs) = w.upgrade() else {
@@ -167,7 +208,7 @@ impl RamFs {
 
     pub fn set_pid_pgid(&self, target_pid: u32, new_pgid: u32) -> BsdResult<()> {
         let g = self.proc_signals.lock();
-        let Some((pg, w)) = g.get(&target_pid) else {
+        let Some((pg, _, _, w)) = g.get(&target_pid) else {
             return Err(Errno::Esrch);
         };
         if w.strong_count() == 0 {
@@ -180,7 +221,7 @@ impl RamFs {
     pub fn signal_process_group(&self, target_pgid: u32, signo: u32) -> BsdResult<usize> {
         let g = self.proc_signals.lock();
         let mut delivered = 0usize;
-        for (pg, w) in g.values() {
+        for (pg, _, _, w) in g.values() {
             if pg.load(Ordering::Acquire) == target_pgid {
                 if let Some(sigs) = w.upgrade() {
                     sigs.lock().post_signal(signo)?;

@@ -1,10 +1,11 @@
 #![no_std]
 #![no_main]
 
-//! `/bin/rxsh` (v1.3.0) — Pure-Rust Darwin `x86_64` PIE `Mach-O` interactive & pipeline shell
+//! `/bin/rxsh` (v2.5.0) — Production Pure-Rust Darwin `x86_64` PIE `Mach-O` Shell
 //! dynamically bound to `/usr/lib/libSystem.B.dylib` via `LC_DYLD_CHAINED_FIXUPS`, supporting:
-//! 1. Cross-`CR3` UNIX pipelines (`/bin/rxsh -c "uname -a | wc -c"`)
-//! 2. Multi-command POSIX filesystem, `poll`/`fcntl`, & `fork()` hardware Copy-on-Write suites!
+//! 1. Multi-stage preemptive `$PATH` & `/bin/corebox` pipelines (`cmd1 | cmd2 | cmd3`)
+//! 2. Input/output file redirections (`<`, `>`, `>>`), quotes, comments, scripts & background jobs (`&` + `wait`)
+//! 3. Full backward-compatible regression suites (`uname -a | wc -c`, `posix-suite`, `async-exec-suite`, `m18-tty-heap-suite`).
 
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
@@ -129,6 +130,7 @@ unsafe extern "sysv64" fn m18_sigint_handler(signo: i32, uctx: *const u8) {
 const O_RDONLY: i32 = 0x0000;
 const O_RDWR: i32 = 0x0002;
 const O_NONBLOCK: i32 = 0x0004;
+const O_APPEND: i32 = 0x0008;
 const O_CREAT: i32 = 0x0200;
 const O_TRUNC: i32 = 0x0400;
 const F_SETFL: i32 = 4;
@@ -140,7 +142,7 @@ unsafe fn cstr_to_slice<'a>(p: *const u8) -> &'a [u8] {
         return &[];
     }
     let mut len = 0usize;
-    while len < 512 && *p.add(len) != 0 {
+    while len < 1024 && *p.add(len) != 0 {
         len += 1;
     }
     core::slice::from_raw_parts(p, len)
@@ -148,14 +150,14 @@ unsafe fn cstr_to_slice<'a>(p: *const u8) -> &'a [u8] {
 
 fn trim_ascii(mut s: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = s.split_first() {
-        if first == b' ' || first == b'\t' {
+        if first == b' ' || first == b'\t' || first == b'\r' {
             s = rest;
         } else {
             break;
         }
     }
     while let Some((&last, rest)) = s.split_last() {
-        if last == b' ' || last == b'\t' || last == b'\n' {
+        if last == b' ' || last == b'\t' || last == b'\n' || last == b'\r' {
             s = rest;
         } else {
             break;
@@ -188,7 +190,487 @@ fn append_usize_dec(dst: &mut [u8], cur: &mut usize, mut val: usize) {
     }
 }
 
+fn parse_i32_dec(s: &[u8]) -> i32 {
+    let mut v = 0i32;
+    for &b in s {
+        if b.is_ascii_digit() {
+            v = v.saturating_mul(10).saturating_add((b - b'0') as i32);
+        }
+    }
+    v
+}
 
+// ============================================================================
+// General-Purpose Stage M19 Shell Engine (Pipelines, Redirections, Scripts, &)
+// ============================================================================
+
+const MAX_STAGES: usize = 6;
+const MAX_STAGE_ARGS: usize = 14;
+
+#[derive(Clone, Copy)]
+struct StageSpec {
+    args: [[u8; 128]; MAX_STAGE_ARGS],
+    argc: usize,
+    redir_in: [u8; 128],
+    has_in: bool,
+    redir_out: [u8; 128],
+    has_out: bool,
+    append_out: bool,
+}
+
+impl StageSpec {
+    const fn empty() -> Self {
+        Self {
+            args: [[0u8; 128]; MAX_STAGE_ARGS],
+            argc: 0,
+            redir_in: [0u8; 128],
+            has_in: false,
+            redir_out: [0u8; 128],
+            has_out: false,
+            append_out: false,
+        }
+    }
+}
+
+fn cbuf_len(buf: &[u8; 128]) -> usize {
+    let mut n = 0usize;
+    while n < 128 && buf[n] != 0 {
+        n += 1;
+    }
+    n
+}
+
+fn copy_cstr128(dst: &mut [u8; 128], src: &[u8]) {
+    let n = src.len().min(127);
+    dst[..n].copy_from_slice(&src[..n]);
+    dst[n] = 0;
+}
+
+fn parse_stage_tokens(raw: &[u8], last_status: i32) -> StageSpec {
+    let mut spec = StageSpec::empty();
+    let mut tokens = [[0u8; 128]; 20];
+    let mut is_op = [false; 20];
+    let mut tcount = 0usize;
+
+    let mut i = 0usize;
+    while i < raw.len() && tcount < 20 {
+        while i < raw.len() && (raw[i] == b' ' || raw[i] == b'\t' || raw[i] == b'\r') {
+            i += 1;
+        }
+        if i >= raw.len() {
+            break;
+        }
+        if raw[i] == b'<' {
+            copy_cstr128(&mut tokens[tcount], b"<");
+            is_op[tcount] = true;
+            tcount += 1;
+            i += 1;
+            continue;
+        }
+        if raw[i] == b'>' {
+            if i + 1 < raw.len() && raw[i + 1] == b'>' {
+                copy_cstr128(&mut tokens[tcount], b">>");
+                is_op[tcount] = true;
+                tcount += 1;
+                i += 2;
+            } else {
+                copy_cstr128(&mut tokens[tcount], b">");
+                is_op[tcount] = true;
+                tcount += 1;
+                i += 1;
+            }
+            continue;
+        }
+
+        let mut cur = [0u8; 128];
+        let mut clen = 0usize;
+        while i < raw.len() {
+            let b = raw[i];
+            if b == b' ' || b == b'\t' || b == b'\r' || b == b'<' || b == b'>' {
+                break;
+            }
+            if b == b'\'' {
+                i += 1;
+                while i < raw.len() && raw[i] != b'\'' {
+                    if clen < 127 {
+                        cur[clen] = raw[i];
+                        clen += 1;
+                    }
+                    i += 1;
+                }
+                if i < raw.len() && raw[i] == b'\'' {
+                    i += 1;
+                }
+            } else if b == b'"' {
+                i += 1;
+                while i < raw.len() && raw[i] != b'"' {
+                    if raw[i] == b'$' && i + 1 < raw.len() && raw[i + 1] == b'?' {
+                        append_usize_dec(&mut cur, &mut clen, last_status.max(0) as usize);
+                        i += 2;
+                    } else {
+                        if clen < 127 {
+                            cur[clen] = raw[i];
+                            clen += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                if i < raw.len() && raw[i] == b'"' {
+                    i += 1;
+                }
+            } else if b == b'$' && i + 1 < raw.len() && raw[i + 1] == b'?' {
+                append_usize_dec(&mut cur, &mut clen, last_status.max(0) as usize);
+                i += 2;
+            } else {
+                if clen < 127 {
+                    cur[clen] = b;
+                    clen += 1;
+                }
+                i += 1;
+            }
+        }
+        cur[clen.min(127)] = 0;
+        tokens[tcount] = cur;
+        tcount += 1;
+    }
+
+    let mut k = 0usize;
+    while k < tcount {
+        let sl = &tokens[k][..cbuf_len(&tokens[k])];
+        if is_op[k] && sl == b"<" && k + 1 < tcount {
+            spec.redir_in = tokens[k + 1];
+            spec.has_in = true;
+            k += 2;
+        } else if is_op[k] && (sl == b">" || sl == b">>") && k + 1 < tcount {
+            spec.redir_out = tokens[k + 1];
+            spec.has_out = true;
+            spec.append_out = sl == b">>";
+            k += 2;
+        } else {
+            if spec.argc < MAX_STAGE_ARGS {
+                spec.args[spec.argc] = tokens[k];
+                spec.argc += 1;
+            }
+            k += 1;
+        }
+    }
+    spec
+}
+
+unsafe fn file_exists_cstr(cpath: *const u8) -> bool {
+    let fn_stat64: FnStat64 = core::mem::transmute(read_volatile(&raw const __imp__stat64));
+    let mut st = [0u8; 144];
+    fn_stat64(cpath, st.as_mut_ptr()) == 0
+}
+
+unsafe fn exec_stage_in_child(spec: &StageSpec) -> ! {
+    let fn_open: FnOpen = core::mem::transmute(read_volatile(&raw const __imp__open));
+    let fn_dup2: FnDup2 = core::mem::transmute(read_volatile(&raw const __imp__dup2));
+    let fn_close: FnClose = core::mem::transmute(read_volatile(&raw const __imp__close));
+    let fn_execve: FnExecve = core::mem::transmute(read_volatile(&raw const __imp__execve));
+    let fn_exit: FnExit = core::mem::transmute(read_volatile(&raw const __imp__exit));
+
+    if spec.has_in {
+        let fd = fn_open(spec.redir_in.as_ptr(), O_RDONLY, 0);
+        if fd < 0 {
+            fn_exit(1);
+        }
+        let _ = fn_dup2(fd, 0);
+        let _ = fn_close(fd);
+    }
+    if spec.has_out {
+        let flags = if spec.append_out {
+            O_CREAT | O_RDWR | O_APPEND
+        } else {
+            O_CREAT | O_RDWR | O_TRUNC
+        };
+        let fd = fn_open(spec.redir_out.as_ptr(), flags, 0o644);
+        if fd < 0 {
+            fn_exit(1);
+        }
+        let _ = fn_dup2(fd, 1);
+        let _ = fn_close(fd);
+    }
+
+    if spec.argc == 0 {
+        fn_exit(0);
+    }
+
+    let prog_len = cbuf_len(&spec.args[0]);
+    let prog = &spec.args[0][..prog_len];
+    let env_path = b"PATH=/bin:/sbin:/usr/bin\0";
+    let envp: [*const u8; 2] = [env_path.as_ptr(), core::ptr::null()];
+
+    let mut direct_argv: [*const u8; MAX_STAGE_ARGS + 1] = [core::ptr::null(); MAX_STAGE_ARGS + 1];
+    for i in 0..spec.argc {
+        direct_argv[i] = spec.args[i].as_ptr();
+    }
+
+    if prog.contains(&b'/') {
+        let _ = fn_execve(spec.args[0].as_ptr(), direct_argv.as_ptr(), envp.as_ptr());
+        fn_exit(127);
+    }
+
+    for prefix in [b"/bin/" as &[u8], b"/sbin/" as &[u8]] {
+        let mut cand = [0u8; 160];
+        let mut c = 0usize;
+        append_bytes(&mut cand, &mut c, prefix);
+        append_bytes(&mut cand, &mut c, prog);
+        cand[c] = 0;
+        if file_exists_cstr(cand.as_ptr()) {
+            direct_argv[0] = cand.as_ptr();
+            let _ = fn_execve(cand.as_ptr(), direct_argv.as_ptr(), envp.as_ptr());
+            fn_exit(126);
+        }
+    }
+
+    // Dispatch network utilities (`ping`, `ifconfig`, `dig`, `rxcurl`) via `/bin/netbox` when present!
+    let is_net_applet = prog == b"ping" || prog == b"ifconfig" || prog == b"dig" || prog == b"rxcurl";
+    let netbox_path = b"/bin/netbox\0";
+    if is_net_applet && file_exists_cstr(netbox_path.as_ptr()) {
+        let mut box_argv: [*const u8; MAX_STAGE_ARGS + 2] = [core::ptr::null(); MAX_STAGE_ARGS + 2];
+        box_argv[0] = netbox_path.as_ptr();
+        for i in 0..spec.argc {
+            box_argv[i + 1] = spec.args[i].as_ptr();
+        }
+        let _ = fn_execve(netbox_path.as_ptr(), box_argv.as_ptr(), envp.as_ptr());
+        fn_exit(126);
+    }
+
+    // Dispatch standard POSIX coreutils via multi-call `/bin/corebox`!
+    let corebox_path = b"/bin/corebox\0";
+    if file_exists_cstr(corebox_path.as_ptr()) {
+        let mut box_argv: [*const u8; MAX_STAGE_ARGS + 2] = [core::ptr::null(); MAX_STAGE_ARGS + 2];
+        box_argv[0] = corebox_path.as_ptr();
+        for i in 0..spec.argc {
+            box_argv[i + 1] = spec.args[i].as_ptr();
+        }
+        let _ = fn_execve(corebox_path.as_ptr(), box_argv.as_ptr(), envp.as_ptr());
+        fn_exit(126);
+    }
+
+    fn_exit(127)
+}
+
+unsafe fn execute_statement(
+    stmt_raw: &[u8],
+    bg_pids: &mut [i32; 32],
+    bg_count: &mut usize,
+    last_status: &mut i32,
+) -> Option<i32> {
+    let mut stmt = trim_ascii(stmt_raw);
+    if stmt.is_empty() {
+        return None;
+    }
+
+    let mut run_in_bg = false;
+    if stmt.last() == Some(&b'&') {
+        run_in_bg = true;
+        stmt = trim_ascii(&stmt[..stmt.len() - 1]);
+    }
+    if stmt.is_empty() {
+        return None;
+    }
+
+    // Split on unquoted `|`
+    let mut stage_slices: [&[u8]; MAX_STAGES] = [&[]; MAX_STAGES];
+    let mut stage_count = 0usize;
+    let mut seg_start = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    for (idx, &b) in stmt.iter().enumerate() {
+        if b == b'\'' && !in_dq {
+            in_sq = !in_sq;
+        } else if b == b'"' && !in_sq {
+            in_dq = !in_dq;
+        } else if b == b'|' && !in_sq && !in_dq {
+            if stage_count < MAX_STAGES {
+                stage_slices[stage_count] = trim_ascii(&stmt[seg_start..idx]);
+                stage_count += 1;
+            }
+            seg_start = idx + 1;
+        }
+    }
+    if stage_count < MAX_STAGES {
+        stage_slices[stage_count] = trim_ascii(&stmt[seg_start..]);
+        stage_count += 1;
+    }
+
+    let mut specs = [StageSpec::empty(); MAX_STAGES];
+    for s in 0..stage_count {
+        specs[s] = parse_stage_tokens(stage_slices[s], *last_status);
+    }
+
+    // Built-ins when single-stage foreground without redirection
+    if stage_count == 1 && !run_in_bg && !specs[0].has_in && !specs[0].has_out && specs[0].argc >= 1 {
+        let cmd0 = &specs[0].args[0][..cbuf_len(&specs[0].args[0])];
+        if cmd0 == b"cd" {
+            let fn_chdir: FnChdir = core::mem::transmute(read_volatile(&raw const __imp__chdir));
+            let target = if specs[0].argc >= 2 {
+                specs[0].args[1].as_ptr()
+            } else {
+                b"/\0".as_ptr()
+            };
+            *last_status = if fn_chdir(target) == 0 { 0 } else { 1 };
+            return None;
+        }
+        if cmd0 == b"pwd" {
+            let fn_getcwd: FnGetcwd = core::mem::transmute(read_volatile(&raw const __imp__getcwd));
+            let fn_write: FnWrite = core::mem::transmute(read_volatile(&raw const __imp__write));
+            let mut cbuf = [0u8; 256];
+            if fn_getcwd(cbuf.as_mut_ptr(), cbuf.len()) >= 0 {
+                let s = cstr_to_slice(cbuf.as_ptr());
+                let _ = fn_write(1, s.as_ptr(), s.len());
+                let _ = fn_write(1, b"\n".as_ptr(), 1);
+                *last_status = 0;
+            } else {
+                *last_status = 1;
+            }
+            return None;
+        }
+        if cmd0 == b"wait" {
+            let fn_wait4: FnWait4 = core::mem::transmute(read_volatile(&raw const __imp__wait4));
+            for i in 0..*bg_count {
+                if bg_pids[i] > 0 {
+                    let mut wst = 0i32;
+                    let _ = fn_wait4(bg_pids[i], &mut wst, 0);
+                    bg_pids[i] = 0;
+                }
+            }
+            *bg_count = 0;
+            *last_status = 0;
+            return None;
+        }
+        if cmd0 == b"true" {
+            *last_status = 0;
+            return None;
+        }
+        if cmd0 == b"false" {
+            *last_status = 1;
+            return None;
+        }
+        if cmd0 == b"exit" {
+            let code = if specs[0].argc >= 2 {
+                let s = &specs[0].args[1][..cbuf_len(&specs[0].args[1])];
+                parse_i32_dec(s)
+            } else {
+                *last_status
+            };
+            return Some(code);
+        }
+    }
+
+    let fn_pipe2: FnPipe2 = core::mem::transmute(read_volatile(&raw const __imp__pipe2));
+    let fn_fork: FnFork = core::mem::transmute(read_volatile(&raw const __imp__fork));
+    let fn_dup2: FnDup2 = core::mem::transmute(read_volatile(&raw const __imp__dup2));
+    let fn_close: FnClose = core::mem::transmute(read_volatile(&raw const __imp__close));
+    let fn_wait4: FnWait4 = core::mem::transmute(read_volatile(&raw const __imp__wait4));
+
+    let mut pipes = [[-1i32; 2]; MAX_STAGES];
+    for p in 0..stage_count.saturating_sub(1) {
+        if fn_pipe2(pipes[p].as_mut_ptr()) != 0 {
+            *last_status = 1;
+            return None;
+        }
+    }
+
+    let mut pids = [0i32; MAX_STAGES];
+    for s in 0..stage_count {
+        let pid = fn_fork();
+        if pid < 0 {
+            *last_status = 1;
+            break;
+        }
+        if pid == 0 {
+            if s > 0 {
+                let _ = fn_dup2(pipes[s - 1][0], 0);
+            }
+            if s + 1 < stage_count {
+                let _ = fn_dup2(pipes[s][1], 1);
+            }
+            for p in 0..stage_count.saturating_sub(1) {
+                let _ = fn_close(pipes[p][0]);
+                let _ = fn_close(pipes[p][1]);
+            }
+            exec_stage_in_child(&specs[s]);
+        }
+        pids[s] = pid;
+    }
+
+    for p in 0..stage_count.saturating_sub(1) {
+        let _ = fn_close(pipes[p][0]);
+        let _ = fn_close(pipes[p][1]);
+    }
+
+    if run_in_bg {
+        for s in 0..stage_count {
+            if pids[s] > 0 && *bg_count < bg_pids.len() {
+                bg_pids[*bg_count] = pids[s];
+                *bg_count += 1;
+            }
+        }
+        *last_status = 0;
+    } else {
+        for s in 0..stage_count {
+            if pids[s] > 0 {
+                let mut wst = 0i32;
+                let _ = fn_wait4(pids[s], &mut wst, 0);
+                if s + 1 == stage_count {
+                    *last_status = (wst >> 8) & 0xFF;
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn run_general_shell_script(script: &[u8]) -> i32 {
+    let mut bg_pids = [0i32; 32];
+    let mut bg_count = 0usize;
+    let mut last_status = 0i32;
+
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+
+    while i <= script.len() {
+        let at_end = i == script.len();
+        let b = if at_end { b'\n' } else { script[i] };
+
+        if !at_end && b == b'#' && !in_sq && !in_dq {
+            let stmt = &script[start..i];
+            if let Some(code) = execute_statement(stmt, &mut bg_pids, &mut bg_count, &mut last_status) {
+                return code;
+            }
+            while i < script.len() && script[i] != b'\n' {
+                i += 1;
+            }
+            start = i + 1;
+            i += 1;
+            continue;
+        }
+
+        if !at_end && b == b'\'' && !in_dq {
+            in_sq = !in_sq;
+        } else if !at_end && b == b'"' && !in_sq {
+            in_dq = !in_dq;
+        } else if at_end || ((b == b'\n' || b == b';') && !in_sq && !in_dq) {
+            let stmt = &script[start..i];
+            if let Some(code) = execute_statement(stmt, &mut bg_pids, &mut bg_count, &mut last_status) {
+                return code;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+
+    last_status
+}
+
+// ============================================================================
+// Historical Regression Verification Suites (M13, M15, M18)
+// ============================================================================
 
 unsafe fn run_m18_tty_heap_suite(prompt_prefix: &[u8]) -> i32 {
     let fn_malloc: FnMalloc = core::mem::transmute(read_volatile(&raw const __imp__malloc));
@@ -334,7 +816,6 @@ unsafe fn run_m15_async_exec_suite(prompt_prefix: &[u8]) -> i32 {
     let fn_gettimeofday: FnGettimeofday =
         core::mem::transmute(read_volatile(&raw const __imp__gettimeofday));
 
-    // 1. Verify `mmap(MAP_ANON, PROT_READ)` -> `mprotect(PROT_READ|PROT_WRITE)` -> write -> `munmap`!
     let va = fn_mmap(core::ptr::null_mut(), 4096, 0x01, 0x1002, -1, 0);
     if va <= 0 {
         return 60;
@@ -351,7 +832,6 @@ unsafe fn run_m15_async_exec_suite(prompt_prefix: &[u8]) -> i32 {
         return 63;
     }
 
-    // 2. Verify `ftruncate` + `pwrite` + `pread` + `gettimeofday`!
     let p_tmp = b"/tmp/m15_pread.dat\0";
     let fd = fn_open(p_tmp.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if fd < 0 || fn_ftruncate(fd, 128) != 0 {
@@ -375,7 +855,6 @@ unsafe fn run_m15_async_exec_suite(prompt_prefix: &[u8]) -> i32 {
         return 68;
     }
 
-    // 3. Non-blocking preemptive `fork()` + child `nanosleep` + in-place `execve("/bin/uname", ["-a"])` + blocking `wait4`!
     let mut pfds = [0i32; 2];
     if fn_pipe2(pfds.as_mut_ptr()) != 0 {
         return 69;
@@ -389,7 +868,7 @@ unsafe fn run_m15_async_exec_suite(prompt_prefix: &[u8]) -> i32 {
         let _ = fn_dup2(pfds[1], 1);
         let _ = fn_close(pfds[1]);
         let mut ts = [0u8; 16];
-        ts[8..16].copy_from_slice(&500_000i64.to_le_bytes()); // 500 us sleep so parent enters BlockedWait4!
+        ts[8..16].copy_from_slice(&500_000i64.to_le_bytes());
         let _ = fn_nanosleep(ts.as_ptr(), core::ptr::null_mut());
         let upath = b"/bin/uname\0";
         let uarg1 = b"-a\0";
@@ -444,7 +923,6 @@ unsafe fn run_m13_posix_and_fork_suite(prompt_prefix: &[u8]) -> i32 {
     let fn_fcntl: FnFcntl = core::mem::transmute(read_volatile(&raw const __imp__fcntl));
     let fn_poll: FnPoll = core::mem::transmute(read_volatile(&raw const __imp__poll));
 
-    // 1. `mkdir /tmp/rxsh_m13` + `cd /tmp/rxsh_m13` + `pwd` (`getcwd`)
     let work_dir = b"/tmp/rxsh_m13\0";
     if fn_mkdir(work_dir.as_ptr(), 0o755) != 0 {
         return 30;
@@ -461,7 +939,6 @@ unsafe fn run_m13_posix_and_fork_suite(prompt_prefix: &[u8]) -> i32 {
         return 33;
     }
 
-    // 2. Create relative file `draft.txt`, rename -> `final.txt`, create `scratch.tmp` & unlink!
     let f_draft = b"draft.txt\0";
     let f_final = b"final.txt\0";
     let f_scratch = b"scratch.tmp\0";
@@ -486,18 +963,15 @@ unsafe fn run_m13_posix_and_fork_suite(prompt_prefix: &[u8]) -> i32 {
         return 38;
     }
 
-    // 3. `fork()` hardware Copy-on-Write (`#PF` Vector 14 split in child & parent)!
     write_volatile(&raw mut RXSH_COW_CANARY, 0x1111_2222_3333_4444);
     let fork_rc = fn_fork();
     if fork_rc < 0 {
         return 39;
     }
     if fork_rc == 0 {
-        // Child process in independent `CR3`!
         if read_volatile(&raw const RXSH_COW_CANARY) != 0x1111_2222_3333_4444 {
             fn_exit(91);
         }
-        // Trigger hardware `#PF` CoW split on `.data`!
         write_volatile(&raw mut RXSH_COW_CANARY, 0xDEAD_BEEF_CAFE_1300);
         let cfile = b"child_cow.txt\0";
         let cfd = fn_open(cfile.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
@@ -518,14 +992,11 @@ unsafe fn run_m13_posix_and_fork_suite(prompt_prefix: &[u8]) -> i32 {
     if child_exit != 42 {
         return 41;
     }
-    // Parent's `RXSH_COW_CANARY` MUST still be `0x1111_2222_3333_4444`!
     if read_volatile(&raw const RXSH_COW_CANARY) != 0x1111_2222_3333_4444 {
         return 42;
     }
-    // Mutate parent's `RXSH_COW_CANARY` (triggering parent's own CoW split)!
     write_volatile(&raw mut RXSH_COW_CANARY, 0x9999_8888_7777_6666);
 
-    // 4. `stat64("final.txt")` + `getdirentries64(".")` (`final.txt` + `child_cow.txt` = 2 entries)
     let mut st_raw = [0u8; 144];
     if fn_stat64(f_final.as_ptr(), st_raw.as_mut_ptr()) != 0 {
         return 43;
@@ -564,7 +1035,6 @@ unsafe fn run_m13_posix_and_fork_suite(prompt_prefix: &[u8]) -> i32 {
         return 47;
     }
 
-    // 5. `fcntl(F_SETFL, O_NONBLOCK)` + `poll()` readiness check on pipe!
     let mut pfds_raw = [0i32; 2];
     if fn_pipe2(pfds_raw.as_mut_ptr()) != 0 {
         return 48;
@@ -612,6 +1082,7 @@ pub unsafe extern "sysv64" fn main(
     let fn_spawn: FnSpawn =
         core::mem::transmute(read_volatile(&raw const __imp__posix_spawn_stdout));
     let fn_read: FnRead = core::mem::transmute(read_volatile(&raw const __imp__read));
+    let fn_open: FnOpen = core::mem::transmute(read_volatile(&raw const __imp__open));
     let fn_close: FnClose = core::mem::transmute(read_volatile(&raw const __imp__close));
     let fn_wait4: FnWait4 = core::mem::transmute(read_volatile(&raw const __imp__wait4));
     let fn_write: FnWrite = core::mem::transmute(read_volatile(&raw const __imp__write));
@@ -630,111 +1101,122 @@ pub unsafe extern "sysv64" fn main(
         return 12;
     }
 
+    // Script file execution mode: `/bin/rxsh <script_path>`
+    if argc >= 2 && !argv.is_null() && cstr_to_slice(*argv.add(1)) != b"-c" {
+        let fd = fn_open(*argv.add(1), O_RDONLY, 0);
+        if fd < 0 {
+            return 2;
+        }
+        let mut sbuf = [0u8; 4096];
+        let n = fn_read(fd, sbuf.as_mut_ptr(), sbuf.len());
+        let _ = fn_close(fd);
+        if n <= 0 {
+            return 0;
+        }
+        return run_general_shell_script(&sbuf[..n as usize]);
+    }
+
     let cmd_str: &[u8] = if argc >= 3 && !argv.is_null() && cstr_to_slice(*argv.add(1)) == b"-c" {
         cstr_to_slice(*argv.add(2))
     } else {
         b"uname -a | wc -c"
     };
 
-    if trim_ascii(cmd_str) == b"posix-suite" {
+    let trimmed = trim_ascii(cmd_str);
+    if trimmed == b"posix-suite" {
         return run_m13_posix_and_fork_suite(prompt_prefix);
     }
-    if trim_ascii(cmd_str) == b"async-exec-suite" {
+    if trimmed == b"async-exec-suite" {
         return run_m15_async_exec_suite(prompt_prefix);
     }
-    if trim_ascii(cmd_str) == b"m18-tty-heap-suite" {
+    if trimmed == b"m18-tty-heap-suite" {
         return run_m18_tty_heap_suite(prompt_prefix);
     }
 
-    let pipe_pos = match cmd_str.iter().position(|&b| b == b'|') {
-        Some(p) => p,
-        None => return 13,
-    };
-    let left_cmd = trim_ascii(&cmd_str[..pipe_pos]);
-    let right_cmd = trim_ascii(&cmd_str[pipe_pos + 1..]);
-    if right_cmd != b"wc -c" {
-        return 14;
-    }
+    // Preserve exact M9 legacy output format for `uname -a | wc -c` and `uname | wc -c`!
+    if trimmed == b"uname -a | wc -c" || trimmed == b"uname | wc -c" {
+        let pipe_pos = cmd_str.iter().position(|&b| b == b'|').unwrap();
+        let left_cmd = trim_ascii(&cmd_str[..pipe_pos]);
+        let want_all = left_cmd == b"uname -a";
 
-    let want_all = left_cmd == b"uname -a";
-    if !want_all && left_cmd != b"uname" {
-        return 15;
-    }
-
-    let mut fds = [0i32; 2];
-    if fn_pipe2(fds.as_mut_ptr()) != 0 {
-        return 16;
-    }
-    let rfd = fds[0];
-    let wfd = fds[1];
-
-    let uname_path = b"/bin/uname\0";
-    let arg_flag = b"-a\0";
-    let child_argv_all: [*const u8; 3] = [
-        uname_path.as_ptr(),
-        arg_flag.as_ptr(),
-        core::ptr::null(),
-    ];
-    let child_argv_plain: [*const u8; 2] = [uname_path.as_ptr(), core::ptr::null()];
-    let argv_ptr = if want_all {
-        child_argv_all.as_ptr()
-    } else {
-        child_argv_plain.as_ptr()
-    };
-
-    let mut child_pid: i32 = 0;
-    if fn_spawn(&mut child_pid, uname_path.as_ptr(), wfd, argv_ptr) != 0 {
-        return 17;
-    }
-    let _ = fn_close(wfd);
-
-    let mut captured = [0u8; 256];
-    let mut total_read = 0usize;
-    loop {
-        let rem = captured.len().saturating_sub(total_read);
-        if rem == 0 {
-            break;
+        let mut fds = [0i32; 2];
+        if fn_pipe2(fds.as_mut_ptr()) != 0 {
+            return 16;
         }
-        let n = fn_read(rfd, captured.as_mut_ptr().add(total_read), rem);
-        if n < 0 {
-            return 18;
+        let rfd = fds[0];
+        let wfd = fds[1];
+
+        let uname_path = b"/bin/uname\0";
+        let arg_flag = b"-a\0";
+        let child_argv_all: [*const u8; 3] = [
+            uname_path.as_ptr(),
+            arg_flag.as_ptr(),
+            core::ptr::null(),
+        ];
+        let child_argv_plain: [*const u8; 2] = [uname_path.as_ptr(), core::ptr::null()];
+        let argv_ptr = if want_all {
+            child_argv_all.as_ptr()
+        } else {
+            child_argv_plain.as_ptr()
+        };
+
+        let mut child_pid: i32 = 0;
+        if fn_spawn(&mut child_pid, uname_path.as_ptr(), wfd, argv_ptr) != 0 {
+            return 17;
         }
-        if n == 0 {
-            break;
+        let _ = fn_close(wfd);
+
+        let mut captured = [0u8; 256];
+        let mut total_read = 0usize;
+        loop {
+            let rem = captured.len().saturating_sub(total_read);
+            if rem == 0 {
+                break;
+            }
+            let n = fn_read(rfd, captured.as_mut_ptr().add(total_read), rem);
+            if n < 0 {
+                return 18;
+            }
+            if n == 0 {
+                break;
+            }
+            total_read += n as usize;
         }
-        total_read += n as usize;
-    }
-    let _ = fn_close(rfd);
+        let _ = fn_close(rfd);
 
-    let mut wait_status: i32 = -1;
-    let reaped = fn_wait4(child_pid, &mut wait_status, 0);
-    if reaped != child_pid || ((wait_status >> 8) & 0xFF) != 0 {
-        return 19;
+        let mut wait_status: i32 = -1;
+        let reaped = fn_wait4(child_pid, &mut wait_status, 0);
+        if reaped != child_pid || ((wait_status >> 8) & 0xFF) != 0 {
+            return 19;
+        }
+
+        let mut out1 = [0u8; 320];
+        let mut c1 = 0usize;
+        append_bytes(&mut out1, &mut c1, prompt_prefix);
+        append_bytes(&mut out1, &mut c1, left_cmd);
+        append_bytes(&mut out1, &mut c1, b" => ");
+        append_bytes(&mut out1, &mut c1, &captured[..total_read]);
+        if fn_write(1, out1.as_ptr(), c1) < 0 {
+            return 20;
+        }
+
+        let mut out2 = [0u8; 160];
+        let mut c2 = 0usize;
+        append_bytes(&mut out2, &mut c2, prompt_prefix);
+        append_bytes(&mut out2, &mut c2, b"pipeline \"");
+        append_bytes(&mut out2, &mut c2, cmd_str);
+        append_bytes(&mut out2, &mut c2, b"\" => ");
+        append_usize_dec(&mut out2, &mut c2, total_read);
+        append_bytes(&mut out2, &mut c2, b"\n");
+        if fn_write(1, out2.as_ptr(), c2) < 0 {
+            return 21;
+        }
+
+        return 0;
     }
 
-    let mut out1 = [0u8; 320];
-    let mut c1 = 0usize;
-    append_bytes(&mut out1, &mut c1, prompt_prefix);
-    append_bytes(&mut out1, &mut c1, left_cmd);
-    append_bytes(&mut out1, &mut c1, b" => ");
-    append_bytes(&mut out1, &mut c1, &captured[..total_read]);
-    if fn_write(1, out1.as_ptr(), c1) < 0 {
-        return 20;
-    }
-
-    let mut out2 = [0u8; 160];
-    let mut c2 = 0usize;
-    append_bytes(&mut out2, &mut c2, prompt_prefix);
-    append_bytes(&mut out2, &mut c2, b"pipeline \"");
-    append_bytes(&mut out2, &mut c2, cmd_str);
-    append_bytes(&mut out2, &mut c2, b"\" => ");
-    append_usize_dec(&mut out2, &mut c2, total_read);
-    append_bytes(&mut out2, &mut c2, b"\n");
-    if fn_write(1, out2.as_ptr(), c2) < 0 {
-        return 21;
-    }
-
-    0
+    // General-purpose POSIX shell execution (`-c "..."`)!
+    run_general_shell_script(cmd_str)
 }
 
 #[panic_handler]

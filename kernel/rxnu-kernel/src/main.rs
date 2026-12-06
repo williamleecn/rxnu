@@ -2,7 +2,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! `rxnu-kernel` (v2.4.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v2.5.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -211,7 +211,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v2.4.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v2.5.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -278,8 +278,11 @@ fn kernel_main(ctx: &HalContext) -> ! {
     kprintln!("\n--- [Phase 18] Stage M18 62-Symbol libSystem.B.dylib, termios/JobControl & 8x16 VT100 GOP Console Suite ---");
     run_m18_verification_suite(ctx, &mig_server, &usr_vol);
 
+    kprintln!("\n--- [Phase 19] Stage M19 General /bin/rxsh Pipelines/Redirection/Scripts, /bin/corebox (17 Applets + USTAR tar) & Modal /bin/rxvi Suite ---");
+    run_m19_verification_suite(&mig_server, &usr_vol);
+
     kprintln!("================================================================");
-    kprintln!("[M18 COMPLETE] RXNU v2.4.0 Stage M1..M18 VERIFIED!");
+    kprintln!("[M19 COMPLETE] RXNU v2.5.0 Stage M1..M19 VERIFIED!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
 }
@@ -1015,7 +1018,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 2.4.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 2.5.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -1873,7 +1876,7 @@ fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: &Arc<IokitM
     let usr_disk = Arc::new(RkextSataPortBlockDevice {
         uc,
         port_idx: 2, // AHCI Port 2 (`ide.2`) carrying rustc-compiled Mach-O userland!
-        total_sectors: 4096,
+        total_sectors: 8192,
         dma_reads: AtomicU64::new(0),
         dma_writes: AtomicU64::new(0),
     });
@@ -1937,7 +1940,7 @@ fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: &Arc<IokitM
 
     // --- [M9 TEST 3/5] `execve` Dynamic Linking (`LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS`) in Isolated `CR3` ---
     let frames_before = allocated_frame_count();
-    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 2.4.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
+    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 2.5.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
     let syscalls_snapshot = {
         let rxsh_proc = BsdProcess::spawn_isolated_cr3(401, 501, Arc::clone(&m9_vfs))
             .expect("spawn isolated-CR3 PID 401 for /bin/rxsh");
@@ -3206,7 +3209,7 @@ fn run_m18_verification_suite(
         .expect("open 8x16 VT100 console on UEFI GOP VRAM");
     let (cols, rows) = vt.dimensions();
     assert!(cols >= 80 && rows >= 25);
-    vt.write_bytes(b"\x1b[2J\x1b[1;1H\x1b[1;32mRXNU v2.4.0 VT100\x1b[0m \x1b[36;44m[TTY0 READY]\x1b[0m\r\nrxnu# ");
+    vt.write_bytes(b"\x1b[2J\x1b[1;1H\x1b[1;32mRXNU v2.5.0 VT100\x1b[0m \x1b[36;44m[TTY0 READY]\x1b[0m\r\nrxnu# ");
     let (cur_c, cur_r) = vt.cursor();
     assert_eq!((cur_c, cur_r), (6, 1));
     let lit_px = vt.read_cell_pixel(0, 0, 0, 2).unwrap();
@@ -3220,5 +3223,120 @@ fn run_m18_verification_suite(
         ctx.boot_info().framebuffer.phys_addr,
         glyphs,
         lit_px
+    );
+}
+
+fn run_m19_verification_suite(
+    mig_server: &Arc<IokitMigServer>,
+    usr_vol: &ApfsVolume,
+) {
+    let m19_vfs = RamFs::new(false);
+    populate_standard_system_ramfs(&m19_vfs).expect("populate M19 RamFs");
+    let overlaid = m19_vfs.mount_apfs_volume(usr_vol, true).unwrap();
+    assert!(overlaid >= 7, "UserlandHD must contain libSystem + 6 Mach-O user binaries");
+
+    // --- [M19 TEST 1/3] Multi-Statement `/bin/rxsh <script.sh>` Exercising Redirections, 3-Stage Pipeline, `&` + `wait`, USTAR `tar`, `ps`/`df`/`free` ---
+    let script = b"# RXNU v2.5.0 Automated Shell + Corebox Build & Archive Script
+mkdir /tmp/m19_ws
+mkdir /tmp/m19_ws/src
+echo 'pub fn init_rxnu() {}' > /tmp/m19_ws/src/mod.rs
+echo '// helper comment' >> /tmp/m19_ws/src/mod.rs
+echo 'pub fn boot_v25() {}' >> /tmp/m19_ws/src/mod.rs
+cat /tmp/m19_ws/src/mod.rs | grep fn | wc -l > /tmp/m19_ws/fn_count.txt
+uname -a > /tmp/m19_ws/uname_bg.txt &
+wait
+tar -cf /tmp/m19_ws/src.tar /tmp/m19_ws/src/mod.rs /tmp/m19_ws/fn_count.txt
+mkdir /tmp/m19_ws/restore
+tar -xf /tmp/m19_ws/src.tar -C /tmp/m19_ws/restore
+ps > /tmp/m19_ws/ps.txt
+df > /tmp/m19_ws/df.txt
+free > /tmp/m19_ws/free.txt
+";
+    m19_vfs.insert_file("/tmp/m19_build.sh", script.to_vec()).unwrap();
+
+    let sh_proc = BsdProcess::spawn_isolated_cr3(951, 501, Arc::clone(&m19_vfs)).unwrap();
+    let sh_launch = sh_proc
+        .execve_from_vfs(
+            "/bin/rxsh",
+            &["/bin/rxsh", "/tmp/m19_build.sh"],
+            &["PATH=/bin:/sbin:/usr/bin"],
+        )
+        .expect("execve /bin/rxsh /tmp/m19_build.sh");
+    let m19_router = XnuSyscallRouter::new(Arc::clone(mig_server));
+    let (sh_rep, sh_tasks) =
+        run_concurrent_preemptive_processes(m19_router, vec![(sh_proc, sh_launch)], 18_000)
+            .expect("run preemptive M19 shell script");
+    assert_eq!(sh_tasks[0].state, SchedProcState::Exited(0), "script rxsh must exit 0");
+    assert_eq!(m19_vfs.read_file_bytes("/tmp/m19_ws/fn_count.txt").unwrap().as_slice(), b"2\n");
+    assert_eq!(m19_vfs.read_file_bytes("/tmp/m19_ws/uname_bg.txt").unwrap().len(), 92);
+    let orig_mod = m19_vfs.read_file_bytes("/tmp/m19_ws/src/mod.rs").unwrap();
+    let extracted_mod = m19_vfs
+        .read_file_bytes("/tmp/m19_ws/restore/tmp/m19_ws/src/mod.rs")
+        .expect("USTAR tar -xf restored mod.rs");
+    assert_eq!(orig_mod.as_slice(), extracted_mod.as_slice());
+    let ps_out = m19_vfs.read_file_bytes("/tmp/m19_ws/ps.txt").unwrap();
+    let df_out = m19_vfs.read_file_bytes("/tmp/m19_ws/df.txt").unwrap();
+    let free_out = m19_vfs.read_file_bytes("/tmp/m19_ws/free.txt").unwrap();
+    assert!(core::str::from_utf8(&ps_out).unwrap().contains("PID\tPGID\tUID\tCMD"));
+    assert!(core::str::from_utf8(&df_out).unwrap().contains("RamFs+APFS"));
+    assert!(core::str::from_utf8(&free_out).unwrap().contains("KernelHeapMiB:"));
+    kprintln!(
+        "[M19 PASS 1/3] Preemptive '/bin/rxsh /tmp/m19_build.sh' ({} processes, switches={}) verified > / >>, 3-stage pipe, '&'+wait, USTAR tar -cf/-xf & ps/df/free!",
+        sh_rep.total_processes,
+        sh_rep.context_switches
+    );
+
+    // --- [M19 TEST 2/3] CPL=3 Modal Terminal Editor `/bin/rxvi` (`Normal` -> `Insert` `i`/`o` -> `ESC` -> `Ex :wq`) ---
+    let vi_proc = BsdProcess::spawn_isolated_cr3(980, 501, Arc::clone(&m19_vfs)).unwrap();
+    let vi_launch = vi_proc
+        .execve_from_vfs(
+            "/bin/rxvi",
+            &[
+                "/bin/rxvi",
+                "/tmp/m19_ws/notes.txt",
+                "-e",
+                "iHello RXNU v2.5\x1boModal Editor OK\x1b:wq\n",
+            ],
+            &["TERM=xterm-256color"],
+        )
+        .expect("execve /bin/rxvi");
+    let vi_router = XnuSyscallRouter::new(Arc::clone(mig_server));
+    let (_, vi_tasks) =
+        run_concurrent_preemptive_processes(vi_router, vec![(vi_proc, vi_launch)], 18_000)
+            .expect("run /bin/rxvi");
+    assert_eq!(vi_tasks[0].state, SchedProcState::Exited(0));
+    let edited = m19_vfs.read_file_bytes("/tmp/m19_ws/notes.txt").unwrap();
+    assert_eq!(edited.as_slice(), b"Hello RXNU v2.5\nModal Editor OK\n");
+    kprintln!(
+        "[M19 PASS 2/3] CPL=3 '/bin/rxvi' modal editor verified Normal/Insert('i','o')/Ex(':wq') -> wrote {}B to /tmp/m19_ws/notes.txt!",
+        edited.len()
+    );
+
+    // --- [M19 TEST 3/3] Recursive `find` + `grep` + `wc -l` Multi-Stage Pipeline via `/bin/rxsh -c` ---
+    let p_vfs = RamFs::new(false);
+    populate_standard_system_ramfs(&p_vfs).unwrap();
+    p_vfs.mount_apfs_volume(usr_vol, true).unwrap();
+    p_vfs.insert_file("/tmp/m19_ws/a.rs", b"fn a(){}\n".to_vec()).unwrap();
+    p_vfs.insert_file("/tmp/m19_ws/sub/b.rs", b"fn b(){}\n".to_vec()).unwrap();
+    p_vfs.insert_file("/tmp/m19_ws/sub/readme.md", b"# doc\n".to_vec()).unwrap();
+
+    let pipe_proc = BsdProcess::spawn_isolated_cr3(990, 501, Arc::clone(&p_vfs)).unwrap();
+    let pipe_launch = pipe_proc
+        .execve_from_vfs(
+            "/bin/rxsh",
+            &["/bin/rxsh", "-c", "find /tmp/m19_ws -name .rs | grep sub | wc -l"],
+            &["PATH=/bin:/sbin:/usr/bin"],
+        )
+        .expect("execve /bin/rxsh -c find|grep|wc");
+    let pipe_router = XnuSyscallRouter::new(Arc::clone(mig_server));
+    let (p_rep, p_tasks) =
+        run_concurrent_preemptive_processes(pipe_router, vec![(pipe_proc, pipe_launch)], 18_000)
+            .expect("run find | grep | wc -l");
+    assert_eq!(p_tasks[0].state, SchedProcState::Exited(0));
+    assert_eq!(p_vfs.captured_console_output().as_slice(), b"1\n");
+    kprintln!(
+        "[M19 PASS 3/3] 3-stage $PATH/corebox pipeline 'find /tmp/m19_ws -name .rs | grep sub | wc -l' => '1' ({} processes, switches={})!",
+        p_rep.total_processes,
+        p_rep.context_switches
     );
 }

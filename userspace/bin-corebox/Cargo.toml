@@ -1,0 +1,10 @@
+[package]
+name = "bin-corebox"
+version = "2.5.0"
+edition = "2021"
+
+[[bin]]
+name = "bin-corebox"
+path = "src/main.rs"
+test = false
+bench = false

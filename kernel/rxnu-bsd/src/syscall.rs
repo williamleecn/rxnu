@@ -20,6 +20,8 @@ use rxnu_hal::arch::{
     MACH_TRAP_MACH_VOUCHER_EXTRACT_ATTR_RECIPE, MACH_TRAP_REPLY_PORT, MACH_TRAP_TASK_SELF,
     MACH_TRAP_THREAD_SELF, MDEP_THREAD_FAST_SET_CTHREAD_SELF64,
 };
+use rxnu_hal::apic::online_cpu_count;
+use rxnu_hal::mm::{allocated_frame_count, kernel_heap_stats};
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::vm::VmProt;
@@ -1039,11 +1041,22 @@ impl XnuSyscallRouter {
                 let val_bytes: Vec<u8> = match (c0, c1) {
                     (1, 1) => b"Darwin\0".to_vec(),
                     (1, 2) => b"24.0.0\0".to_vec(),
-                    (1, 4) => b"RXNU Kernel Version 2.4.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
+                    (1, 4) => b"RXNU Kernel Version 2.5.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
                     (1, 10) => b"rxnu-q35.local\0".to_vec(),
+                    (1, 14) => proc.vfs.format_proc_table(),
+                    (3, 1) => proc.vfs.format_df_table(),
                     (6, 1) => b"x86_64\0".to_vec(),
                     (6, 3) => 2u32.to_le_bytes().to_vec(),
                     (6, 7) => 4096u32.to_le_bytes().to_vec(),
+                    (6, 24) => {
+                        let (arenas, heap_b) = kernel_heap_stats();
+                        let mut hw = Vec::with_capacity(32);
+                        hw.extend_from_slice(&(allocated_frame_count() as u64).to_le_bytes());
+                        hw.extend_from_slice(&(arenas as u64).to_le_bytes());
+                        hw.extend_from_slice(&(heap_b as u64).to_le_bytes());
+                        hw.extend_from_slice(&(online_cpu_count() as u64).to_le_bytes());
+                        hw
+                    }
                     _ => return Err(Errno::Enoent),
                 };
 
