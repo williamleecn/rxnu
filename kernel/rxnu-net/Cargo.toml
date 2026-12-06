@@ -1,0 +1,8 @@
+[package]
+name = "rxnu-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rxnu-hal = { path = "../../tcb/rxnu-hal" }

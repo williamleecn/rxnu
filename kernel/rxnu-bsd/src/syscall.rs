@@ -24,6 +24,7 @@ use rxnu_mach::vm::VmProt;
 use rxnu_mach::wire::{finalize_mach_msg_size, MachMsgHeaderWire};
 use rxnu_mach::{IpcPort, KernReturn, KernelObject, MachMessage, PortName};
 use rxnu_mig_iokit::IokitMigServer;
+use rxnu_net::SockAddrIn;
 
 pub const SYS_EXIT: u32 = 1;
 pub const SYS_READ: u32 = 3;
@@ -37,7 +38,16 @@ pub const SYS_PIPE: u32 = 42;
 pub const SYS_SIGACTION: u32 = 46;
 pub const SYS_SIGPROCMASK: u32 = 48;
 pub const SYS_IOCTL: u32 = 54;
+pub const SYS_RECVFROM: u32 = 29;
+pub const SYS_ACCEPT: u32 = 30;
 pub const SYS_DUP2: u32 = 90;
+pub const SYS_SOCKET: u32 = 97;
+pub const SYS_CONNECT: u32 = 98;
+pub const SYS_BIND: u32 = 104;
+pub const SYS_SETSOCKOPT: u32 = 105;
+pub const SYS_LISTEN: u32 = 106;
+pub const SYS_SENDTO: u32 = 133;
+pub const SYS_SHUTDOWN: u32 = 134;
 pub const SYS_SIGRETURN: u32 = 184;
 pub const SYS_MMAP: u32 = 197;
 pub const SYS_LSEEK: u32 = 199;
@@ -497,7 +507,7 @@ impl XnuSyscallRouter {
                 let val_bytes: Vec<u8> = match (c0, c1) {
                     (1, 1) => b"Darwin\0".to_vec(),
                     (1, 2) => b"24.0.0\0".to_vec(),
-                    (1, 4) => b"RXNU Kernel Version 0.9.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
+                    (1, 4) => b"RXNU Kernel Version 1.0.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
                     (1, 10) => b"rxnu-q35.local\0".to_vec(),
                     (6, 1) => b"x86_64\0".to_vec(),
                     (6, 3) => 2u32.to_le_bytes().to_vec(),
@@ -514,6 +524,172 @@ impl XnuSyscallRouter {
                     vm.write_user_bytes(oldlenp, &(val_bytes.len() as u64).to_le_bytes())
                         .map_err(Errno::from_kern_return)?;
                 }
+                Ok(0)
+            }
+
+            SYS_SOCKET => {
+                let domain = frame.arg0_rdi as u8;
+                let sock_type = frame.arg1_rsi as i32;
+                let sid = proc
+                    .vfs
+                    .net_stack
+                    .socket(domain, sock_type)
+                    .map_err(Errno::from_net_error)?;
+                let fd = proc.fds.lock().alloc_socket_fd(sid)?;
+                Ok(fd as i64)
+            }
+
+            SYS_BIND => {
+                let fd = frame.arg0_rdi as i32;
+                let addr_va = frame.arg1_rsi;
+                let addr_len = frame.arg2_rdx as usize;
+                if addr_len < SockAddrIn::SIZE {
+                    return Err(Errno::Einval);
+                }
+                let sid = proc.fds.lock().get_socket_id(fd)?;
+                let raw = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(addr_va, SockAddrIn::SIZE)
+                    .map_err(Errno::from_kern_return)?;
+                let sa = SockAddrIn::decode_darwin(&raw).map_err(Errno::from_net_error)?;
+                proc.vfs
+                    .net_stack
+                    .bind(sid, sa)
+                    .map_err(Errno::from_net_error)?;
+                Ok(0)
+            }
+
+            SYS_SETSOCKOPT => {
+                let _sid = proc.fds.lock().get_socket_id(frame.arg0_rdi as i32)?;
+                Ok(0)
+            }
+
+            SYS_LISTEN => {
+                let sid = proc.fds.lock().get_socket_id(frame.arg0_rdi as i32)?;
+                proc.vfs
+                    .net_stack
+                    .listen(sid)
+                    .map_err(Errno::from_net_error)?;
+                Ok(0)
+            }
+
+            SYS_CONNECT => {
+                let fd = frame.arg0_rdi as i32;
+                let addr_va = frame.arg1_rsi;
+                let addr_len = frame.arg2_rdx as usize;
+                if addr_len < SockAddrIn::SIZE {
+                    return Err(Errno::Einval);
+                }
+                let sid = proc.fds.lock().get_socket_id(fd)?;
+                let raw = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(addr_va, SockAddrIn::SIZE)
+                    .map_err(Errno::from_kern_return)?;
+                let sa = SockAddrIn::decode_darwin(&raw).map_err(Errno::from_net_error)?;
+                proc.vfs
+                    .net_stack
+                    .connect(sid, sa)
+                    .map_err(Errno::from_net_error)?;
+                Ok(0)
+            }
+
+            SYS_ACCEPT => {
+                let fd = frame.arg0_rdi as i32;
+                let addr_va = frame.arg1_rsi;
+                let addrlen_va = frame.arg2_rdx;
+                let listen_sid = proc.fds.lock().get_socket_id(fd)?;
+                let (peer_sid, peer_sa) = proc
+                    .vfs
+                    .net_stack
+                    .accept(listen_sid)
+                    .map_err(Errno::from_net_error)?;
+                let new_fd = proc.fds.lock().alloc_socket_fd(peer_sid)?;
+                if addr_va != 0 {
+                    let mut vm = proc.task.vm.lock();
+                    vm.write_user_bytes(addr_va, &peer_sa.encode_darwin())
+                        .map_err(Errno::from_kern_return)?;
+                    if addrlen_va != 0 {
+                        vm.write_user_bytes(addrlen_va, &(SockAddrIn::SIZE as u32).to_le_bytes())
+                            .map_err(Errno::from_kern_return)?;
+                    }
+                }
+                Ok(new_fd as i64)
+            }
+
+            SYS_SENDTO => {
+                let fd = frame.arg0_rdi as i32;
+                let buf_va = frame.arg1_rsi;
+                let len = (frame.arg2_rdx as usize).min(65536);
+                let to_va = frame.arg4_r8;
+                let to_len = frame.arg5_r9 as usize;
+                let sid = proc.fds.lock().get_socket_id(fd)?;
+                let (kbuf, dst_opt) = {
+                    let vm = proc.task.vm.lock();
+                    let b = vm
+                        .read_user_bytes(buf_va, len)
+                        .map_err(Errno::from_kern_return)?;
+                    let d = if to_va != 0 && to_len >= SockAddrIn::SIZE {
+                        let raw_sa = vm
+                            .read_user_bytes(to_va, SockAddrIn::SIZE)
+                            .map_err(Errno::from_kern_return)?;
+                        Some(SockAddrIn::decode_darwin(&raw_sa).map_err(Errno::from_net_error)?)
+                    } else {
+                        None
+                    };
+                    (b, d)
+                };
+                let sent = proc
+                    .vfs
+                    .net_stack
+                    .sendto(sid, &kbuf, dst_opt)
+                    .map_err(Errno::from_net_error)?;
+                Ok(sent as i64)
+            }
+
+            SYS_RECVFROM => {
+                let fd = frame.arg0_rdi as i32;
+                let buf_va = frame.arg1_rsi;
+                let len = (frame.arg2_rdx as usize).min(65536);
+                let from_va = frame.arg4_r8;
+                let fromlen_va = frame.arg5_r9;
+                let sid = proc.fds.lock().get_socket_id(fd)?;
+                let mut kbuf = vec![0u8; len];
+                let (n, peer_opt) = proc
+                    .vfs
+                    .net_stack
+                    .recvfrom(sid, &mut kbuf)
+                    .map_err(Errno::from_net_error)?;
+                let mut vm = proc.task.vm.lock();
+                if n > 0 {
+                    vm.write_user_bytes(buf_va, &kbuf[..n])
+                        .map_err(Errno::from_kern_return)?;
+                }
+                if from_va != 0 {
+                    if let Some(peer) = peer_opt {
+                        vm.write_user_bytes(from_va, &peer.encode_darwin())
+                            .map_err(Errno::from_kern_return)?;
+                        if fromlen_va != 0 {
+                            vm.write_user_bytes(
+                                fromlen_va,
+                                &(SockAddrIn::SIZE as u32).to_le_bytes(),
+                            )
+                            .map_err(Errno::from_kern_return)?;
+                        }
+                    }
+                }
+                Ok(n as i64)
+            }
+
+            SYS_SHUTDOWN => {
+                let sid = proc.fds.lock().get_socket_id(frame.arg0_rdi as i32)?;
+                proc.vfs
+                    .net_stack
+                    .shutdown_or_close(sid, false)
+                    .map_err(Errno::from_net_error)?;
                 Ok(0)
             }
 
@@ -650,7 +826,11 @@ impl XnuSyscallRouter {
                     }
                 }
 
-                let ready = kq.process_kevent64_changes_and_poll(&proc.task.ipc.lock(), &changes, nevents);
+                let ready = {
+                    let fds_guard = proc.fds.lock();
+                    let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                    kq.process_kevent64_with_fd_poll(&proc.task.ipc.lock(), Some(&poll_cb), &changes, nevents)
+                };
                 if ev_ptr != 0 && !ready.is_empty() {
                     let mut out_bytes = Vec::with_capacity(ready.len() * Kevent64Wire::SIZE);
                     for ev in &ready {
@@ -686,7 +866,11 @@ impl XnuSyscallRouter {
                     }
                 }
 
-                let ready = kq.process_qos_changes_and_poll(&proc.task.ipc.lock(), &changes, nevents);
+                let ready = {
+                    let fds_guard = proc.fds.lock();
+                    let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                    kq.process_qos_with_fd_poll(&proc.task.ipc.lock(), Some(&poll_cb), &changes, nevents)
+                };
                 if ev_ptr != 0 && !ready.is_empty() {
                     let mut out_bytes = Vec::with_capacity(ready.len() * KeventQosWire::SIZE);
                     for ev in &ready {

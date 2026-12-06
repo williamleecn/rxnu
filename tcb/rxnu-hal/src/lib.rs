@@ -9,6 +9,7 @@ pub mod arch;
 pub mod console;
 pub mod executor;
 pub mod io;
+pub mod iommu;
 pub mod kmod;
 pub mod mm;
 pub mod sync;
@@ -87,7 +88,7 @@ pub fn bootstrap_and_enter(
 ) -> ! {
     console::init_serial();
     kprintln!("================================================================");
-    kprintln!(" RXNU (x86_64) Framekernel -- Stage M6 TCB Bootstrap (`rxnu-hal`)");
+    kprintln!(" RXNU (x86_64) Framekernel -- v1.0.0 TCB Bootstrap (`rxnu-hal`)");
     kprintln!("================================================================");
 
     if !boot_info.is_valid() {

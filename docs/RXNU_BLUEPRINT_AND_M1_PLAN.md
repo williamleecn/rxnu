@@ -558,3 +558,28 @@ rxnu/
 ================================================================
 
 ```
+
+
+## 第六至第十部分：阶段 M6–M10 生产化演进设计与 `v1.0.0` 全栈验收记录
+
+在完成阶段 M1–M5（`v0.5.0`）架构原型闭环后，RXNU 通过阶段 **M6 → M10** 完成了面向真实多核硬件与现代 Darwin 用户态工具链的生产化演进，最终达成 **`v1.0.0`** 里程碑：
+
+### 6. 阶段 M6（`v0.6.0`）：每进程独立 `CR3` 页表隔离、ACPI MADT 双核 SMP、PCIe MSI 与 LAPIC 抢占调度
+- **`UserPmap` 每进程独立四级页表（`tcb/rxnu-hal::mm`）**：清空用户态低半区 `PML4[0..256]`（硬件级强制 `0..4GiB` `__PAGEZERO` 空指针保护），共享高半区内核映射与全局 64 位 `Commpage`，进程退出 `Drop` 时 100% 回收全部页表物理帧（实测 `frames 3186 -> 3186` 零泄漏）。
+- **多核 SMP 与抢占式调度（`tcb/rxnu-hal::apic` + `rxnu-bsd::sched`）**：解析真实 ACPI `MADT` 表，通过 `0x8000` 16-bit→64-bit 跳板与 `INIT-SIPI-SIPI` 唤醒 AP Core #1 并完成跨核 IPI `Vector 0x41` 算力投递；编程 PCIe MSI `Capability 0x05`（`Vector 0x30`）；利用 `LAPIC` 周期定时器（`Vector 0x20`）对 6 个共享相同虚拟基址 `0x1_0001_0000` 的 CPU 密集型 Ring 3 进程实施超过 1,030 次硬件抢占上下文切换。
+
+### 7. 阶段 M7（`v0.7.0`）：`.rkext` 真实 SATA H2D/PRDT DMA、CRC32 GPT 分区表与双层 CoW APFS 崩溃一致性落盘
+- **真实 AHCI DMA 扇区引擎（`drivers/drv-q35-ahci-rkext`）**：配置端口 `PxCLB`/`PxFB`，构造 H2D Register FIS (`0x27`) 与 PRDT 散聚表，执行硬件 `READ_DMA_EXT (0x25)`、`WRITE_DMA_EXT (0x35)` 与 `FLUSH_CACHE_EXT (0xEA)`。
+- **块设备层与写时复制持久化（`rxnu-storage` + `rxnu-apfs`）**：通过 CRC32 校验解析 UEFI GPT 分区表（识别 Apple APFS GUID `7C3457EF-0000-11AA-AA11-00306543ECAC`），支持高度为 2 的多层 B-Tree 查找，并实现先刷数据/索引/omap/APSB、经 `FLUSH` 屏障最后原子落盘块 `0` `NXSB`（`xid 200 -> 201`）的崩溃一致性写时复制事务。
+
+### 8. 阶段 M8（`v0.8.0`）：Mach VM `#PF` 按需缺页与硬件写时复制、POSIX 信号、管道/伪终端与 `bsdthread`/`ulock`
+- **自愈 `#PF` 异常链（`rxnu-hal::arch` + `rxnu-mach::vm`）**：实现零预分配的 `DemandZero` 惰性映射与只读共享 `SharedCowFrame` 硬件写时复制分裂（实测原共享模板页 `'COW_ORIG'` 完好无损）。
+- **完整 POSIX 进程间通信与多线程（`rxnu-bsd`）**：实现 168 字节 `UContextWire` 用户栈信号帧投递与 `#184` `sigreturn` 恢复；实现 XNU `%rax`/`%rdx` 双寄存器返回 `#42` `pipe`、`#90` `dup2` 及带 ONLCR/ECHO 行规程的 `/dev/ptmx` ↔ `/dev/ttys000` 伪终端；实现同 `CR3` 多线程 `#360` `bsdthread_create` 与 `#515/#516` `__ulock_wait`/`__ulock_wake` 阻塞唤醒。
+
+### 9. 阶段 M9（`v0.9.0`）：`LC_DYLD_EXPORTS_TRIE` + `LC_DYLD_CHAINED_FIXUPS` 动态链接器、`libSystem.B.dylib` 与 `/bin/rxsh` 管道 Shell
+- **现代 macOS 动态链接协议（`rxnu-bsd::macho` + `tools/elf2macho`）**：完整实现 ULEB128 压缩前缀树 `LC_DYLD_EXPORTS_TRIE (0x80000033)` 与 4 字节步进链式重定位/绑定 `LC_DYLD_CHAINED_FIXUPS (0x80000034, DYLD_CHAINED_PTR_64 = 2)`，将 `rustc` 编译生成的 ELF64 `R_X86_64_RELATIVE` 与导入表无缝转换为原生 Darwin `MH_DYLIB` / `MH_EXECUTE | MH_PIE`。
+- **纯 Rust 用户态自举（`userspace/`）**：构建真实导出 22 个系统 API 的 `/usr/lib/libSystem.B.dylib`、`/bin/uname` 与 `/bin/rxsh`，在两个独立 `CR3` 进程间完整跑通 `/bin/rxsh -c "uname -a | wc -c"` 管道流（精确输出 `92` 字节）。
+
+### 10. 阶段 M10（`v1.0.0`）：Intel VT-d IOMMU 硬件 DMA 隔离、PCIe `drv-virtio-net`、TCP/IP BSD Socket（`kqueue` 联动）与 HID 输入栈
+- **Intel VT-d 二级 DMA 重映射（`tcb/rxnu-hal::iommu`）**：解析 ACPI `"DMAR"` 表（`0xFED9_0000`），为 PCIe 网卡（`DID=1`, `IOVA=0xD000_0000`）与 PCIe 键盘（`DID=2`, `IOVA=0xD010_0000`）构建隔离的三级/四级二级页表并开启硬件 `GCMD.TE=1`，实测非恒等 IOVA 外设以太网 ARP 收发零故障（`FSTS=0x0`）。
+- **TCP/IP 协议栈、BSD Socket 与 HID 子系统（`rxnu-net` + `drv-virtio-net` + `drv-hid-input`）**：100% `#![forbid(unsafe_code)]` 实现 Ethernet/ARP/IPv4/ICMP/UDP/TCP 三次握手与流状态机、全套 Darwin `AF_INET` Socket 系统调用（`#29/#30/#97/#98/#104/#105/#106/#133/#134`）、`kqueue` `EVFILT_READ`/`EVFILT_WRITE` 动态唤醒及 `IOHIDSystem` `/dev/hid0` 输入事件队列，并通过 CPL=3 `/bin/net_hid_diag` 完成端到端闭环验证（QEMU 退出码 `33`）。

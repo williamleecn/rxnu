@@ -11,7 +11,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use drv_hid_input::HidEventQueue;
 use rxnu_apfs::ApfsVolume;
+use rxnu_net::NetStack;
 use rxnu_hal::kprint;
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::TaskVmSpace;
@@ -36,6 +38,8 @@ pub enum VfsEntry {
     PipeWrite(Arc<PipeBuffer>),
     PtyMaster(Arc<PtyPair>),
     PtySlave(Arc<PtyPair>),
+    Socket(u32),
+    HidDevice(Arc<HidEventQueue>),
 }
 
 pub fn normalize_vfs_path(path: &str) -> BsdResult<String> {
@@ -71,6 +75,8 @@ pub struct RamFs {
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
+    pub default_hid: Arc<HidEventQueue>,
+    pub net_stack: Arc<NetStack>,
     next_proc_slot: AtomicU64,
     next_spawn_pid: AtomicU32,
     exited_children: IrqSpinLock<BTreeMap<u32, i32>>,
@@ -79,11 +85,14 @@ pub struct RamFs {
 impl RamFs {
     pub fn new(echo_to_serial: bool) -> Arc<Self> {
         let pty = PtyPair::new();
+        let hid = HidEventQueue::new();
+        let net_stack = Arc::new(NetStack::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56], [10, 0, 2, 15]));
         let mut init = BTreeMap::new();
         init.insert(String::from("/dev/console"), VfsEntry::CharConsole);
         init.insert(String::from("/dev/null"), VfsEntry::CharNull);
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtyMaster(Arc::clone(&pty)));
         init.insert(String::from("/dev/ttys000"), VfsEntry::PtySlave(Arc::clone(&pty)));
+        init.insert(String::from("/dev/hid0"), VfsEntry::HidDevice(Arc::clone(&hid)));
         Arc::new(Self {
             files: IrqSpinLock::new(init),
             console_capture: IrqSpinLock::new(Vec::new()),
@@ -91,6 +100,8 @@ impl RamFs {
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty,
+            default_hid: hid,
+            net_stack,
             next_proc_slot: AtomicU64::new(0),
             next_spawn_pid: AtomicU32::new(2),
             exited_children: IrqSpinLock::new(BTreeMap::new()),
@@ -231,6 +242,41 @@ impl FdTable {
         Ok(fd)
     }
 
+    pub fn alloc_socket_fd(&mut self, sid: u32) -> BsdResult<i32> {
+        let fd = self.alloc_free_fd()?;
+        self.table.insert(
+            fd,
+            OpenFileDesc {
+                entry: VfsEntry::Socket(sid),
+                flags: O_RDWR,
+                offset: 0,
+            },
+        );
+        Ok(fd)
+    }
+
+    pub fn get_socket_id(&self, fd: i32) -> BsdResult<u32> {
+        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match desc.entry {
+            VfsEntry::Socket(sid) => Ok(sid),
+            _ => Err(Errno::Enotsock),
+        }
+    }
+
+    pub fn poll_fd_readiness(&self, fd: i32) -> (usize, bool) {
+        let Some(desc) = self.table.get(&fd) else {
+            return (0, false);
+        };
+        match &desc.entry {
+            VfsEntry::Socket(sid) => self.vfs.net_stack.poll_readiness(*sid),
+            VfsEntry::PipeRead(p) => (p.readable_bytes(), false),
+            VfsEntry::PipeWrite(_) => (0, true),
+            VfsEntry::HidDevice(h) => (h.readable_bytes(), false),
+            VfsEntry::RegularFile(b) => (b.len().saturating_sub(desc.offset), false),
+            _ => (0, false),
+        }
+    }
+
     pub fn alloc_kqueue(&mut self) -> BsdResult<i32> {
         let fd = self.alloc_free_fd()?;
         self.table.insert(
@@ -364,8 +410,18 @@ impl FdTable {
 
     pub fn close(&mut self, fd: i32) -> BsdResult<()> {
         let removed = self.table.remove(&fd).ok_or(Errno::Ebadf)?;
-        if let VfsEntry::PipeWrite(ref p) = removed.entry {
-            p.remove_writer();
+        match removed.entry {
+            VfsEntry::PipeWrite(ref p) => p.remove_writer(),
+            VfsEntry::Socket(sid) => {
+                let still_ref = self
+                    .table
+                    .values()
+                    .any(|d| matches!(d.entry, VfsEntry::Socket(other) if other == sid));
+                if !still_ref {
+                    let _ = self.vfs.net_stack.shutdown_or_close(sid, true);
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -388,6 +444,13 @@ impl FdTable {
             VfsEntry::PipeRead(pipe) => pipe.read(dst),
             VfsEntry::PtyMaster(pty) => pty.read_master(dst),
             VfsEntry::PtySlave(pty) => pty.read_slave(dst),
+            VfsEntry::Socket(sid) => self
+                .vfs
+                .net_stack
+                .recvfrom(*sid, dst)
+                .map(|(n, _)| n)
+                .map_err(Errno::from_net_error),
+            VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::CharConsole | VfsEntry::CharNull => Ok(0),
             VfsEntry::Kqueue(_) | VfsEntry::PipeWrite(_) => Err(Errno::Einval),
         }
@@ -407,7 +470,12 @@ impl FdTable {
             VfsEntry::PipeWrite(pipe) => pipe.write(src),
             VfsEntry::PtyMaster(pty) => pty.write_master(src),
             VfsEntry::PtySlave(pty) => pty.write_slave(src),
-            VfsEntry::RegularFile(_) | VfsEntry::Kqueue(_) | VfsEntry::PipeRead(_) => {
+            VfsEntry::Socket(sid) => self
+                .vfs
+                .net_stack
+                .sendto(*sid, src, None)
+                .map_err(Errno::from_net_error),
+            VfsEntry::RegularFile(_) | VfsEntry::Kqueue(_) | VfsEntry::PipeRead(_) | VfsEntry::HidDevice(_) => {
                 Err(Errno::Eacces)
             }
         }

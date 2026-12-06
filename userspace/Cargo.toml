@@ -4,6 +4,7 @@ members = [
     "libsystem-darwin",
     "bin-uname",
     "bin-rxsh",
+    "bin-net-hid",
 ]
 
 [profile.release]

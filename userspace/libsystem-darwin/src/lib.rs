@@ -1,8 +1,8 @@
 #![no_std]
 
-//! `/usr/lib/libSystem.B.dylib` — Pure-Rust Darwin `x86_64` system library for RXNU,
-//! issuing real Class `0x02` BSD `syscall` instructions with `RFLAGS.CF` carry error decoding
-//! and exporting C-ABI `_`-prefixed symbols via `LC_DYLD_EXPORTS_TRIE`.
+//! `/usr/lib/libSystem.B.dylib` (v1.0.0) — Pure-Rust Darwin `x86_64` system library for RXNU,
+//! exporting POSIX I/O, Process, `sysctl`, `kqueue`/`kevent64`, and `AF_INET` BSD Socket C-ABI
+//! functions via `LC_DYLD_EXPORTS_TRIE`.
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -14,13 +14,31 @@ const SYS_OPEN: u32 = 5;
 const SYS_CLOSE: u32 = 6;
 const SYS_WAIT4: u32 = 7;
 const SYS_GETPID: u32 = 20;
+const SYS_RECVFROM: u32 = 29;
+const SYS_ACCEPT: u32 = 30;
 const SYS_PIPE: u32 = 42;
 const SYS_DUP2: u32 = 90;
+const SYS_SOCKET: u32 = 97;
+const SYS_CONNECT: u32 = 98;
+const SYS_BIND: u32 = 104;
+const SYS_LISTEN: u32 = 106;
+const SYS_SENDTO: u32 = 133;
+const SYS_SHUTDOWN: u32 = 134;
 const SYS_SYSCTL: u32 = 202;
 const SYS_POSIX_SPAWN: u32 = 244;
+const SYS_KQUEUE: u32 = 362;
+const SYS_KEVENT64: u32 = 369;
 
 #[inline(always)]
-unsafe fn bsd_syscall4(num: u32, a0: u64, a1: u64, a2: u64, a3: u64) -> Result<u64, i32> {
+unsafe fn bsd_syscall6(
+    num: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> Result<u64, i32> {
     let mut rax: u64 = 0x0200_0000u64 | (num as u64);
     let err: u8;
     asm!(
@@ -31,6 +49,8 @@ unsafe fn bsd_syscall4(num: u32, a0: u64, a1: u64, a2: u64, a3: u64) -> Result<u
         in("rsi") a1,
         in("rdx") a2,
         in("r10") a3,
+        in("r8") a4,
+        in("r9") a5,
         out("rcx") _,
         out("r11") _,
         err = out(reg_byte) err,
@@ -41,6 +61,11 @@ unsafe fn bsd_syscall4(num: u32, a0: u64, a1: u64, a2: u64, a3: u64) -> Result<u
     } else {
         Ok(rax)
     }
+}
+
+#[inline(always)]
+unsafe fn bsd_syscall4(num: u32, a0: u64, a1: u64, a2: u64, a3: u64) -> Result<u64, i32> {
+    bsd_syscall6(num, a0, a1, a2, a3, 0, 0)
 }
 
 #[no_mangle]
@@ -182,6 +207,131 @@ pub unsafe extern "sysv64" fn _puts(s: *const u8, len: usize) -> isize {
         return w2;
     }
     w1 + 1
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _socket(domain: i32, sock_type: i32, proto: i32) -> i32 {
+    match bsd_syscall4(SYS_SOCKET, domain as u64, sock_type as u64, proto as u64, 0) {
+        Ok(fd) => fd as i32,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _bind(fd: i32, addr: *const u8, addrlen: u32) -> i32 {
+    match bsd_syscall4(SYS_BIND, fd as u64, addr as u64, addrlen as u64, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _listen(fd: i32, backlog: i32) -> i32 {
+    match bsd_syscall4(SYS_LISTEN, fd as u64, backlog as u64, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _connect(fd: i32, addr: *const u8, addrlen: u32) -> i32 {
+    match bsd_syscall4(SYS_CONNECT, fd as u64, addr as u64, addrlen as u64, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _accept(fd: i32, addr: *mut u8, addrlen: *mut u32) -> i32 {
+    match bsd_syscall4(SYS_ACCEPT, fd as u64, addr as u64, addrlen as u64, 0) {
+        Ok(nfd) => nfd as i32,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _sendto(
+    fd: i32,
+    buf: *const u8,
+    len: usize,
+    flags: i32,
+    to: *const u8,
+    tolen: u32,
+) -> isize {
+    match bsd_syscall6(
+        SYS_SENDTO,
+        fd as u64,
+        buf as u64,
+        len as u64,
+        flags as u64,
+        to as u64,
+        tolen as u64,
+    ) {
+        Ok(n) => n as isize,
+        Err(e) => -(e as isize),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _recvfrom(
+    fd: i32,
+    buf: *mut u8,
+    len: usize,
+    flags: i32,
+    from: *mut u8,
+    fromlen: *mut u32,
+) -> isize {
+    match bsd_syscall6(
+        SYS_RECVFROM,
+        fd as u64,
+        buf as u64,
+        len as u64,
+        flags as u64,
+        from as u64,
+        fromlen as u64,
+    ) {
+        Ok(n) => n as isize,
+        Err(e) => -(e as isize),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _shutdown(fd: i32, how: i32) -> i32 {
+    match bsd_syscall4(SYS_SHUTDOWN, fd as u64, how as u64, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _kqueue() -> i32 {
+    match bsd_syscall4(SYS_KQUEUE, 0, 0, 0, 0) {
+        Ok(fd) => fd as i32,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _kevent64(
+    kq: i32,
+    changelist: *const u8,
+    nchanges: i32,
+    eventlist: *mut u8,
+    nevents: i32,
+    flags: u32,
+) -> i32 {
+    match bsd_syscall6(
+        SYS_KEVENT64,
+        kq as u64,
+        changelist as u64,
+        nchanges as u64,
+        eventlist as u64,
+        nevents as u64,
+        flags as u64,
+    ) {
+        Ok(n) => n as i32,
+        Err(e) => -e,
+    }
 }
 
 #[panic_handler]

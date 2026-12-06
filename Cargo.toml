@@ -12,11 +12,14 @@ members = [
     "kernel/rxnu-rkext-loader",
     "kernel/rxnu-storage",
     "kernel/rxnu-apfs",
+    "kernel/rxnu-net",
     "kernel/rxnu-bsd",
     "kernel/rxnu-kernel",
     "drivers/bus-pcie",
     "drivers/drv-gop-fb",
     "drivers/drv-q35-ahci-rkext",
+    "drivers/drv-virtio-net",
+    "drivers/drv-hid-input",
     "tools/elf2macho",
 ]
 exclude = [
@@ -24,7 +27,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "1.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

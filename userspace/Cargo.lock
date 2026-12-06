@@ -3,13 +3,17 @@
 version = 4
 
 [[package]]
+name = "bin-net-hid"
+version = "1.0.0"
+
+[[package]]
 name = "bin-rxsh"
-version = "0.9.0"
+version = "1.0.0"
 
 [[package]]
 name = "bin-uname"
-version = "0.9.0"
+version = "1.0.0"
 
 [[package]]
 name = "libsystem-darwin"
-version = "0.9.0"
+version = "1.0.0"

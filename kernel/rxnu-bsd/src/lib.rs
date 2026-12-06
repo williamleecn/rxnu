@@ -296,4 +296,64 @@ mod tests {
         assert_eq!(p_bind, 0x0000_0001_2000_0310);
         assert_eq!(p_rebase, 0x0000_0001_0001_0440);
     }
+
+    #[test]
+    fn test_bsd_sockets_hid_and_kqueue_evfilt_read_write() {
+        use drv_hid_input::{HID_EV_KEY, KEY_R};
+        use rxnu_net::{SockAddrIn, AF_INET, SOCK_STREAM};
+
+        let vfs = RamFs::new(false);
+        let mut fds = FdTable::new_with_stdio(Arc::clone(&vfs));
+
+        // 1. TCP Socket + kqueue EVFILT_READ / EVFILT_WRITE
+        let srv_sid = vfs.net_stack.socket(AF_INET, SOCK_STREAM).unwrap();
+        let _srv_fd = fds.alloc_socket_fd(srv_sid).unwrap();
+        let addr = SockAddrIn {
+            ip: [127, 0, 0, 1],
+            port: 9000,
+        };
+        vfs.net_stack.bind(srv_sid, addr).unwrap();
+        vfs.net_stack.listen(srv_sid).unwrap();
+
+        let cli_sid = vfs.net_stack.socket(AF_INET, SOCK_STREAM).unwrap();
+        let cli_fd = fds.alloc_socket_fd(cli_sid).unwrap();
+        vfs.net_stack.connect(cli_sid, addr).unwrap();
+        let (acc_sid, _) = vfs.net_stack.accept(srv_sid).unwrap();
+        let acc_fd = fds.alloc_socket_fd(acc_sid).unwrap();
+
+        fds.write(cli_fd, b"PING_M10").unwrap();
+        let kq_fd = fds.alloc_kqueue().unwrap();
+        let kq = fds.get_kqueue(kq_fd).unwrap();
+        let ipc = IpcSpace::new(1);
+        let changes = [
+            Kevent64Wire {
+                ident: acc_fd as u64,
+                filter: EVFILT_READ,
+                flags: EV_ADD | EV_ENABLE,
+                udata: 0xAA,
+                ..Default::default()
+            },
+            Kevent64Wire {
+                ident: cli_fd as u64,
+                filter: EVFILT_WRITE,
+                flags: EV_ADD | EV_ENABLE,
+                udata: 0xBB,
+                ..Default::default()
+            },
+        ];
+        let ready = {
+            let poll_cb = |fd: i32| fds.poll_fd_readiness(fd);
+            kq.process_kevent64_with_fd_poll(&ipc, Some(&poll_cb), &changes, 4)
+        };
+        assert_eq!(ready.len(), 2);
+
+        // 2. `/dev/hid0` event delivery & readback
+        vfs.default_hid.push_event(HID_EV_KEY, KEY_R, 1);
+        let hid_fd = fds.open("/dev/hid0", O_RDONLY).unwrap();
+        assert_eq!(fds.poll_fd_readiness(hid_fd), (16, false));
+        let mut hbuf = [0u8; 16];
+        assert_eq!(fds.read(hid_fd, &mut hbuf).unwrap(), 16);
+        assert_eq!(u16::from_le_bytes([hbuf[8], hbuf[9]]), HID_EV_KEY);
+        assert_eq!(u16::from_le_bytes([hbuf[10], hbuf[11]]), KEY_R);
+    }
 }

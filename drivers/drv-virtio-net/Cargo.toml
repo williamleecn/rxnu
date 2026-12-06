@@ -1,0 +1,12 @@
+[package]
+name = "drv-virtio-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bus-pcie = { path = "../bus-pcie" }
+rio-kit = { path = "../../kernel/rio-kit" }
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-mach = { path = "../../kernel/rxnu-mach" }
+rxnu-osserialize = { path = "../../kernel/rxnu-osserialize" }

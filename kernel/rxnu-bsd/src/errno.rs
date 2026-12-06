@@ -1,6 +1,7 @@
 //! Exact Darwin / XNU BSD `errno` constants (`xnu/bsd/sys/errno.h`).
 
 use rxnu_mach::KernReturn;
+use rxnu_net::NetError;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,19 @@ impl Errno {
     #[inline]
     pub const fn code(self) -> u32 {
         self as u32
+    }
+
+
+    pub const fn from_net_error(e: NetError) -> Self {
+        match e {
+            NetError::BadFamily => Self::Eafnosupport,
+            NetError::BadSockType | NetError::BadPacket | NetError::NotBound | NetError::NotListening => Self::Einval,
+            NetError::BadDescriptor => Self::Enotsock,
+            NetError::AddrInUse => Self::Eaddrinuse,
+            NetError::NotConnected => Self::Enotconn,
+            NetError::WouldBlock => Self::Eagain,
+            NetError::ConnRefused => Self::Econnrefused,
+        }
     }
 
     pub const fn from_kern_return(kr: KernReturn) -> Self {

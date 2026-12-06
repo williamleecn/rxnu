@@ -13,6 +13,7 @@ use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::{IpcSpace, PortName};
 
 pub const EVFILT_READ: i16 = -1;
+pub const EVFILT_WRITE: i16 = -2;
 pub const EVFILT_PROC: i16 = -5;
 pub const EVFILT_TIMER: i16 = -7;
 pub const EVFILT_MACHPORT: i16 = -8;
@@ -169,6 +170,16 @@ impl KqueueInstance {
         changes: &[KeventQosWire],
         max_events: usize,
     ) -> Vec<KeventQosWire> {
+        self.process_qos_with_fd_poll(ipc, None, changes, max_events)
+    }
+
+    pub fn process_qos_with_fd_poll(
+        &self,
+        ipc: &IpcSpace,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        changes: &[KeventQosWire],
+        max_events: usize,
+    ) -> Vec<KeventQosWire> {
         let mut g = self.notes.lock();
 
         for ch in changes {
@@ -223,6 +234,27 @@ impl KqueueInstance {
                     continue;
                 }
 
+                // Dynamically check `EVFILT_READ` / `EVFILT_WRITE` on sockets, pipes & `/dev/hid0`!
+                if let Some(poll_fn) = fd_poll {
+                    if kn.filter == EVFILT_READ {
+                        let (readable, _) = poll_fn(kn.ident as i32);
+                        if readable > 0 {
+                            kn.data = readable as i64;
+                            kn.triggered = true;
+                        } else {
+                            kn.triggered = false;
+                        }
+                    } else if kn.filter == EVFILT_WRITE {
+                        let (_, writable) = poll_fn(kn.ident as i32);
+                        if writable {
+                            kn.data = 4096;
+                            kn.triggered = true;
+                        } else {
+                            kn.triggered = false;
+                        }
+                    }
+                }
+
                 // Dynamically check `EVFILT_MACHPORT` pending queue depth in `IpcSpace`!
                 if kn.filter == EVFILT_MACHPORT {
                     let pname = PortName(kn.ident as u32);
@@ -272,6 +304,16 @@ impl KqueueInstance {
         changes: &[Kevent64Wire],
         max_events: usize,
     ) -> Vec<Kevent64Wire> {
+        self.process_kevent64_with_fd_poll(ipc, None, changes, max_events)
+    }
+
+    pub fn process_kevent64_with_fd_poll(
+        &self,
+        ipc: &IpcSpace,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        changes: &[Kevent64Wire],
+        max_events: usize,
+    ) -> Vec<Kevent64Wire> {
         let qos_changes: Vec<KeventQosWire> = changes
             .iter()
             .map(|c| KeventQosWire {
@@ -286,7 +328,7 @@ impl KqueueInstance {
                 ext: [c.ext[0], c.ext[1], 0, 0],
             })
             .collect();
-        self.process_qos_changes_and_poll(ipc, &qos_changes, max_events)
+        self.process_qos_with_fd_poll(ipc, fd_poll, &qos_changes, max_events)
             .into_iter()
             .map(|q| Kevent64Wire {
                 ident: q.ident,

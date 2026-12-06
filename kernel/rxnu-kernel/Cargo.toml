@@ -3,7 +3,7 @@ name = "rxnu-kernel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "100% Safe Rust (#![forbid(unsafe_code)]) RXNU x86_64 kernel core"
+description = "100% Safe Rust (#![forbid(unsafe_code)]) RXNU x86_64 kernel core (v1.0.0)"
 
 [[bin]]
 name = "rxnu-kernel"
@@ -12,14 +12,17 @@ test = false
 bench = false
 
 [dependencies]
-rxnu-hal = { path = "../../tcb/rxnu-hal" }
-rxnu-osserialize = { path = "../rxnu-osserialize" }
-rxnu-mach = { path = "../rxnu-mach" }
-rio-kit = { path = "../rio-kit" }
-rxnu-mig-iokit = { path = "../rxnu-mig-iokit" }
-rxnu-rkext-loader = { path = "../rxnu-rkext-loader" }
-rxnu-storage = { path = "../rxnu-storage" }
-rxnu-apfs = { path = "../rxnu-apfs" }
-rxnu-bsd = { path = "../rxnu-bsd" }
 bus-pcie = { path = "../../drivers/bus-pcie" }
 drv-gop-fb = { path = "../../drivers/drv-gop-fb" }
+drv-hid-input = { path = "../../drivers/drv-hid-input" }
+drv-virtio-net = { path = "../../drivers/drv-virtio-net" }
+rio-kit = { path = "../rio-kit" }
+rxnu-apfs = { path = "../rxnu-apfs" }
+rxnu-bsd = { path = "../rxnu-bsd" }
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-mach = { path = "../rxnu-mach" }
+rxnu-mig-iokit = { path = "../rxnu-mig-iokit" }
+rxnu-net = { path = "../rxnu-net" }
+rxnu-osserialize = { path = "../rxnu-osserialize" }
+rxnu-rkext-loader = { path = "../rxnu-rkext-loader" }
+rxnu-storage = { path = "../rxnu-storage" }

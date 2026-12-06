@@ -19,6 +19,19 @@ use rxnu_osserialize::{OsValue, PropMap};
 
 pub const PCI_CAP_ID_MSI: u8 = 0x05;
 pub const PCI_CAP_ID_VENDOR_VIRTIO: u8 = 0x09;
+pub const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
+pub const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
+pub const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
+pub const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+
+#[derive(Debug, Clone, Copy)]
+pub struct VirtioPciCap {
+    pub cfg_type: u8,
+    pub bar: u8,
+    pub offset: u32,
+    pub length: u32,
+    pub notify_off_multiplier: u32,
+}
 pub const PCI_CAP_ID_MSIX: u8 = 0x11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +113,45 @@ impl PciDevice {
                 return Ok(Some(ptr));
             }
             ptr = (cfg.read_u8(ptr + 1)? & !0x03u8) as usize;
+            hops += 1;
+        }
+        Ok(None)
+    }
+
+    /// Walks PCI Vendor-Specific Capabilities (`0x09`) to locate a VirtIO 1.0 `cfg_type` region!
+    pub fn find_virtio_pci_cap(&self, target_cfg_type: u8) -> Result<Option<VirtioPciCap>, HalError> {
+        let cfg = self.fn_cfg.try_access().ok_or(HalError::Revoked)?;
+        let status = cfg.read_u16(0x06)?;
+        if (status & (1 << 4)) == 0 {
+            return Ok(None);
+        }
+        let mut ptr = (cfg.read_u8(0x34)? & !0x03u8) as usize;
+        let mut hops = 0usize;
+        while ptr >= 0x40 && ptr <= 0xEC && hops < 48 {
+            let cap_id = cfg.read_u8(ptr)?;
+            let next = (cfg.read_u8(ptr + 1)? & !0x03u8) as usize;
+            let cap_len = cfg.read_u8(ptr + 2)? as usize;
+            if cap_id == PCI_CAP_ID_VENDOR_VIRTIO && cap_len >= 16 && ptr + cap_len <= 256 {
+                let ctype = cfg.read_u8(ptr + 3)?;
+                if ctype == target_cfg_type {
+                    let bar = cfg.read_u8(ptr + 4)?;
+                    let offset = cfg.read_u32(ptr + 8)?;
+                    let length = cfg.read_u32(ptr + 12)?;
+                    let mult = if ctype == VIRTIO_PCI_CAP_NOTIFY_CFG && cap_len >= 20 {
+                        cfg.read_u32(ptr + 16)?
+                    } else {
+                        0
+                    };
+                    return Ok(Some(VirtioPciCap {
+                        cfg_type: ctype,
+                        bar,
+                        offset,
+                        length,
+                        notify_off_multiplier: mult,
+                    }));
+                }
+            }
+            ptr = next;
             hops += 1;
         }
         Ok(None)
