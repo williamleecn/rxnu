@@ -1,7 +1,4 @@
 //! Exact 64-bit XNU `Commpage` builder & hardware `Pmap` mapper (`0x0000_7FFF_FFE0_0000`).
-//!
-//! Verified byte-for-byte against `xnu/osfmk/i386/cpu_capabilities.h` (`_COMM_PAGE_THIS_VERSION = 14`)
-//! and `xnu/osfmk/i386/commpage/commpage.c` (`"commpage 64-bit"`).
 
 use rxnu_hal::boot_proto::COMM_PAGE64_BASE_ADDR;
 use rxnu_hal::mm::{alloc_frame, PagePerms, PhysFrame, KERNEL_PMAP, PAGE_SIZE};
@@ -28,6 +25,7 @@ pub const COMM_PAGE_NT_NS_BASE_OFFSET: usize = 0x060;
 pub const COMM_PAGE_NT_GENERATION_OFFSET: usize = 0x068;
 pub const COMM_PAGE_CONT_TIMEBASE_OFFSET: usize = 0x0C0;
 pub const COMM_PAGE_BOOTTIME_USEC_OFFSET: usize = 0x0C8;
+pub const COMM_PAGE_PREEMPT_TICKS_OFFSET: usize = 0x0E0;
 pub const COMM_PAGE_DYLD_FLAGS_OFFSET: usize = 0x100;
 
 pub const COMM_PAGE_THIS_VERSION: u16 = 14;
@@ -42,12 +40,13 @@ pub fn build_commpage64_bytes(
     let mut page = [0u8; PAGE_SIZE];
     let cpus = logical_cpus.max(1);
 
-    // 1. 16-byte signature: `"commpage 64-bit\0"`
     page[COMM_PAGE_SIGNATURE_OFFSET..COMM_PAGE_SIGNATURE_OFFSET + 16]
         .copy_from_slice(COMM_PAGE64_SIGNATURE_BYTES);
 
-    // 2. CPU capabilities (`k64Bit | kHasSSE4_2 | kFastThreadLocalStorage | kUP` baseline)
-    let caps64: u64 = (1 << 15) | (1 << 9) | (1 << 14);
+    let mut caps64: u64 = (1 << 15) | (1 << 9);
+    if cpus == 1 {
+        caps64 |= 1 << 14;
+    }
     page[COMM_PAGE_CPU_CAPABILITIES64_OFFSET..COMM_PAGE_CPU_CAPABILITIES64_OFFSET + 8]
         .copy_from_slice(&caps64.to_le_bytes());
     page[COMM_PAGE_VERSION_OFFSET..COMM_PAGE_VERSION_OFFSET + 2]
@@ -55,7 +54,6 @@ pub fn build_commpage64_bytes(
     page[COMM_PAGE_CPU_CAPABILITIES_OFFSET..COMM_PAGE_CPU_CAPABILITIES_OFFSET + 4]
         .copy_from_slice(&(caps64 as u32).to_le_bytes());
 
-    // 3. Topology, cacheline & VM page shift metadata
     page[COMM_PAGE_NCPUS_OFFSET] = cpus;
     page[COMM_PAGE_CACHE_LINESIZE_OFFSET..COMM_PAGE_CACHE_LINESIZE_OFFSET + 2]
         .copy_from_slice(&64u16.to_le_bytes());
@@ -68,7 +66,6 @@ pub fn build_commpage64_bytes(
     page[COMM_PAGE_KERNEL_PAGE_SHIFT_OFFSET] = 12;
     page[COMM_PAGE_USER_PAGE_SHIFT_64_OFFSET] = 12;
 
-    // 4. Calibrated TSC nanotime snapshot (`generation = 2` non-zero -> valid stable snapshot!)
     let snap = snapshot_commpage_time(2);
     page[COMM_PAGE_NT_TSC_BASE_OFFSET..COMM_PAGE_NT_TSC_BASE_OFFSET + 8]
         .copy_from_slice(&snap.nt_tsc_base.to_le_bytes());
@@ -81,11 +78,26 @@ pub fn build_commpage64_bytes(
     page[COMM_PAGE_NT_GENERATION_OFFSET..COMM_PAGE_NT_GENERATION_OFFSET + 4]
         .copy_from_slice(&snap.nt_generation.to_le_bytes());
 
-    // 5. `dyld` system flags (`+0x100`)
     page[COMM_PAGE_DYLD_FLAGS_OFFSET..COMM_PAGE_DYLD_FLAGS_OFFSET + 8]
         .copy_from_slice(&dyld_system_flags.to_le_bytes());
 
     page
+}
+
+/// Updates the global `Commpage` preemption epoch (`+0x0E0`) via direct-mapped physical memory
+/// so every Ring 3 process across all `UserPmap` `CR3`s observes hardware preemption ticks live!
+pub fn update_global_commpage_preempt_ticks(ticks: u64) {
+    let _ = KERNEL_PMAP.write_u64_checked(
+        COMM_PAGE64_BASE_ADDR + (COMM_PAGE_PREEMPT_TICKS_OFFSET as u64),
+        ticks,
+    );
+}
+
+/// Updates the logical CPU count advertised in the global `Commpage` (`+0x022`, `+0x034..+0x036`).
+pub fn update_global_commpage_cpus(logical_cpus: u8) {
+    let c = logical_cpus.max(1);
+    let _ = KERNEL_PMAP.copy_to_mapped_vaddr(COMM_PAGE64_BASE_ADDR + 0x022, &[c]);
+    let _ = KERNEL_PMAP.copy_to_mapped_vaddr(COMM_PAGE64_BASE_ADDR + 0x034, &[c, c, c]);
 }
 
 /// Live hardware-mapped `Commpage` handle holding the backing physical frame for `0x0000_7FFF_FFE0_0000`.
@@ -94,8 +106,6 @@ pub struct MappedCommpage {
 }
 
 impl MappedCommpage {
-    /// Allocates, populates, and maps the global 64-bit `Commpage` at `0x0000_7FFF_FFE0_0000`
-    /// with `PagePerms::USER_RO_COMMPAGE` (`PTE_USER | R-X`, non-writable).
     pub fn install_global(
         total_ram_bytes: u64,
         logical_cpus: u8,

@@ -12,6 +12,7 @@ pub mod errno;
 pub mod kqueue;
 pub mod macho;
 pub mod proc;
+pub mod sched;
 pub mod shared_region;
 pub mod syscall;
 pub mod user_images;

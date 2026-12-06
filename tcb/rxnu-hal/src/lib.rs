@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+pub mod apic;
 pub mod arch;
 pub mod console;
 pub mod executor;
@@ -58,8 +59,6 @@ impl HalContext {
         if end > self.boot_info.phys_direct_map_limit {
             return None;
         }
-        // SAFETY: `boot_archive` was loaded into dedicated `KernelAndModules` physical pages
-        // before `ExitBootServices` and resides within the immutable high-half direct map.
         Some(unsafe {
             core::slice::from_raw_parts(
                 (PHYS_DIRECT_MAP_BASE + ba.phys_addr) as *const u8,
@@ -74,7 +73,6 @@ pub extern "sysv64" fn kmod_shared_log(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 || len > 4096 {
         return;
     }
-    // SAFETY: Verified `.rkext` code passes valid `&str` bytes from its mapped `.rodata` / stack.
     let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
     if let Ok(s) = core::str::from_utf8(bytes) {
         kprintln!("[rkext] {}", s);
@@ -89,7 +87,7 @@ pub fn bootstrap_and_enter(
 ) -> ! {
     console::init_serial();
     kprintln!("================================================================");
-    kprintln!(" RXNU (x86_64) Framekernel -- Stage M5 TCB Bootstrap (`rxnu-hal`)");
+    kprintln!(" RXNU (x86_64) Framekernel -- Stage M6 TCB Bootstrap (`rxnu-hal`)");
     kprintln!("================================================================");
 
     if !boot_info.is_valid() {
@@ -100,14 +98,14 @@ pub fn bootstrap_and_enter(
     console::paint_gop_banner(&boot_info.framebuffer, boot_info.phys_direct_map_limit);
 
     arch::init_arch();
-    kprintln!("[rxnu-hal] GDT, 64-bit TSS (IST1 #DF), IDT & SYSCALL MSRs initialized.");
+    kprintln!("[rxnu-hal] GDT, 64-bit TSS, Preemptive IRQ IDT & SYSCALL MSRs initialized.");
 
     if let Err(e) = mm::init_mm(boot_info) {
         kprintln!("[rxnu-hal] FATAL: Memory subsystem bootstrap failed: {:?}", e);
         halt_or_qemu_exit(QemuExitCode::Failed);
     }
     kprintln!(
-        "[rxnu-hal] FrameAllocator, W^X Pmap (PML4=0x{:x}) & 8 MiB Kernel Heap initialized.",
+        "[rxnu-hal] FrameAllocator, W^X Pmap/UserPmap (PML4=0x{:x}) & 12 MiB Kernel Heap initialized.",
         boot_info.pml4_phys_addr
     );
 

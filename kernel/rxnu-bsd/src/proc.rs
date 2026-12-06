@@ -1,4 +1,5 @@
-//! `BsdProcess` & XNU-compliant `execve` image activator supporting multi-process VA slot isolation.
+//! `BsdProcess` & XNU-compliant `execve` image activator supporting both per-process
+//! isolated `CR3` (`UserPmap`, canonical VAs with zero slot limit) and shared-pmap slots.
 
 use crate::errno::{BsdResult, Errno};
 use crate::macho::{map_macho64_into_vm, parse_macho64};
@@ -40,17 +41,7 @@ pub struct BsdProcess {
 }
 
 impl BsdProcess {
-    pub fn spawn_new(
-        pid: u32,
-        uid: u32,
-        vfs: Arc<RamFs>,
-        use_hardware_pmap: bool,
-    ) -> Arc<Self> {
-        let slot = vfs.alloc_proc_slot();
-        if use_hardware_pmap {
-            vfs.shared_region_vm.lock().set_use_hardware_pmap(true);
-        }
-        let task = MachTaskContext::new_with_slot(pid, uid, use_hardware_pmap, slot);
+    fn from_task(pid: u32, uid: u32, slot: u64, vfs: Arc<RamFs>, task: Arc<MachTaskContext>) -> Arc<Self> {
         let (host_self_port, task_self_port, thread_self_port) = {
             let mut ipc = task.ipc.lock();
             let hp = ipc
@@ -81,6 +72,34 @@ impl BsdProcess {
             task_self_port,
             thread_self_port,
         })
+    }
+
+    pub fn spawn_new(
+        pid: u32,
+        uid: u32,
+        vfs: Arc<RamFs>,
+        use_hardware_pmap: bool,
+    ) -> Arc<Self> {
+        let slot = vfs.alloc_proc_slot();
+        if use_hardware_pmap {
+            vfs.shared_region_vm.lock().set_use_hardware_pmap(true);
+        }
+        let task = MachTaskContext::new_with_slot(pid, uid, use_hardware_pmap, slot);
+        Self::from_task(pid, uid, slot, vfs, task)
+    }
+
+    /// Spawns a process with its own dedicated hardware `CR3` 4-level page table (`UserPmap`).
+    /// Every isolated-`CR3` process uses canonical `slot = 0` virtual addresses (`0x1_0001_0000`,
+    /// `0x1_0800_0000`, `0x7FFF_5FC0_0000`) with zero address collision and no process count cap!
+    pub fn spawn_isolated_cr3(pid: u32, uid: u32, vfs: Arc<RamFs>) -> BsdResult<Arc<Self>> {
+        vfs.shared_region_vm.lock().set_use_hardware_pmap(true);
+        let task = MachTaskContext::new_isolated_cr3(pid, uid).map_err(Errno::from_kern_return)?;
+        Ok(Self::from_task(pid, uid, 0, vfs, task))
+    }
+
+    #[inline]
+    pub fn cr3_phys(&self) -> u64 {
+        self.task.vm.lock().cr3_phys()
     }
 
     pub fn execve_from_vfs(
@@ -160,53 +179,56 @@ pub fn build_xnu_execve_stack_at(
     let mut str_cursor = USER_STACK_SIZE_BYTES - PAGE_SIZE / 2;
 
     let mut push_cstr = |s: &str| -> BsdResult<u64> {
-        let bytes = s.as_bytes();
-        let needed = bytes.len() + 1;
-        if str_cursor < needed + 4096 {
+        let needed = s.len() + 1;
+        if str_cursor < PAGE_SIZE * 2 + needed {
             return Err(Errno::Enomem);
         }
         str_cursor -= needed;
-        stack_buf[str_cursor..str_cursor + bytes.len()].copy_from_slice(bytes);
-        stack_buf[str_cursor + bytes.len()] = 0;
+        stack_buf[str_cursor..str_cursor + s.len()].copy_from_slice(s.as_bytes());
+        stack_buf[str_cursor + s.len()] = 0;
         Ok(stack_base + (str_cursor as u64))
     };
 
-    let mut argv_ptrs = Vec::with_capacity(argv.len());
-    for &a in argv {
-        argv_ptrs.push(push_cstr(a)?);
-    }
-    let mut envp_ptrs = Vec::with_capacity(envp.len());
-    for &e in envp {
-        envp_ptrs.push(push_cstr(e)?);
-    }
     let mut apple_ptrs = Vec::with_capacity(apple.len());
-    for &ap in apple {
-        apple_ptrs.push(push_cstr(ap)?);
+    for &a in apple.iter().rev() {
+        apple_ptrs.push(push_cstr(a)?);
     }
+    apple_ptrs.reverse();
 
-    let mut qwords = Vec::new();
-    qwords.push(mh_execute_header_va);
-    qwords.push(argv_ptrs.len() as u64);
-    qwords.extend_from_slice(&argv_ptrs);
-    qwords.push(0);
-    qwords.extend_from_slice(&envp_ptrs);
-    qwords.push(0);
-    qwords.extend_from_slice(&apple_ptrs);
-    qwords.push(0);
+    let mut env_ptrs = Vec::with_capacity(envp.len());
+    for &e in envp.iter().rev() {
+        env_ptrs.push(push_cstr(e)?);
+    }
+    env_ptrs.reverse();
 
-    let frame_bytes = qwords.len() * 8;
-    let rsp_off = (str_cursor.saturating_sub(frame_bytes + 64)) & !0xFusize;
-    if rsp_off < PAGE_SIZE {
+    let mut arg_ptrs = Vec::with_capacity(argv.len());
+    for &a in argv.iter().rev() {
+        arg_ptrs.push(push_cstr(a)?);
+    }
+    arg_ptrs.reverse();
+
+    let mut words = Vec::with_capacity(2 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + apple_ptrs.len() + 1);
+    words.push(mh_execute_header_va);
+    words.push(argv.len() as u64);
+    words.extend_from_slice(&arg_ptrs);
+    words.push(0);
+    words.extend_from_slice(&env_ptrs);
+    words.push(0);
+    words.extend_from_slice(&apple_ptrs);
+    words.push(0);
+
+    let frame_bytes = words.len() * 8;
+    let raw_sp_off = (str_cursor - frame_bytes) & !0xFusize;
+    if raw_sp_off < PAGE_SIZE {
         return Err(Errno::Enomem);
     }
-
-    for (i, &val) in qwords.iter().enumerate() {
-        let off = rsp_off + i * 8;
-        stack_buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    for (i, &w) in words.iter().enumerate() {
+        let off = raw_sp_off + i * 8;
+        stack_buf[off..off + 8].copy_from_slice(&w.to_le_bytes());
     }
 
     vm.map_fixed_range(stack_base, USER_STACK_SIZE_BYTES, &stack_buf, VmProt::RW)
         .map_err(Errno::from_kern_return)?;
 
-    Ok(stack_base + (rsp_off as u64))
+    Ok(stack_base + (raw_sp_off as u64))
 }

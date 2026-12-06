@@ -1,7 +1,7 @@
 //! Per-Task Virtual Memory Space (`TaskVmSpace`) supporting:
-//! 1. Fixed-address `Mach-O` segment (`LC_SEGMENT_64`), `execve` stack, `mmap`, and `dyld` Shared Region mappings.
-//! 2. Zero-copy Out-of-Line (`OOL`) Mach VM buffers (`> 4096B` payloads for `io_connect_method` & `get_properties_bin`).
-//! 3. Hardware `Pmap`-backed shared memory grants (`IOConnectMapMemory64` / MIG `2863`).
+//! 1. Independent per-process 4-level `CR3` hardware page tables (`UserPmap`) OR shared kernel `Pmap`.
+//! 2. Fixed-address `Mach-O` segment (`LC_SEGMENT_64`), `execve` stack, `mmap`, and `dyld` Shared Region mappings.
+//! 3. Zero-copy Out-of-Line (`OOL`) Mach VM buffers (`> 4096B` payloads) and `IOConnectMapMemory64` shared grants.
 
 use crate::KernReturn;
 use alloc::collections::BTreeMap;
@@ -10,8 +10,11 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use rxnu_hal::arch::USER_CANONICAL_LIMIT;
-use rxnu_hal::mm::{alloc_frame, dealloc_frame, PagePerms, PhysFrame, KERNEL_PMAP, PAGE_SIZE};
+use rxnu_hal::mm::{
+    alloc_frame, dealloc_frame, PagePerms, PhysFrame, UserPmap, KERNEL_PMAP, PAGE_SIZE,
+};
 use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::HalError;
 
 /// User-space dynamic VM allocation base (`8 GiB`, cleanly above 4GiB `__PAGEZERO` and executable segment).
 pub const USER_TASK_VM_ALLOC_BASE: u64 = 0x0000_0002_0000_0000;
@@ -69,6 +72,69 @@ impl VmProt {
 }
 
 #[derive(Clone)]
+pub enum VmPmapMode {
+    HostSimulated,
+    SharedKernelPmap,
+    IsolatedCr3(Arc<UserPmap>),
+}
+
+impl VmPmapMode {
+    #[inline]
+    pub const fn is_hardware_backed(&self) -> bool {
+        !matches!(self, Self::HostSimulated)
+    }
+
+    #[inline]
+    pub fn cr3_phys(&self) -> u64 {
+        match self {
+            Self::HostSimulated => 0,
+            Self::SharedKernelPmap => KERNEL_PMAP.pml4_phys(),
+            Self::IsolatedCr3(up) => up.cr3_phys(),
+        }
+    }
+
+    fn map_4k(&self, vaddr: u64, phys_addr: u64, perms: PagePerms) -> Result<(), HalError> {
+        match self {
+            Self::HostSimulated => Ok(()),
+            Self::SharedKernelPmap => KERNEL_PMAP.map_4k(vaddr, phys_addr, perms),
+            Self::IsolatedCr3(up) => up.map_4k(vaddr, phys_addr, perms),
+        }
+    }
+
+    fn unmap_4k(&self, vaddr: u64) -> Result<u64, HalError> {
+        match self {
+            Self::HostSimulated => Ok(0),
+            Self::SharedKernelPmap => KERNEL_PMAP.unmap_4k(vaddr),
+            Self::IsolatedCr3(up) => up.unmap_4k(vaddr),
+        }
+    }
+
+    pub fn translate(&self, vaddr: u64) -> Option<u64> {
+        match self {
+            Self::HostSimulated => None,
+            Self::SharedKernelPmap => KERNEL_PMAP.translate(vaddr),
+            Self::IsolatedCr3(up) => up.translate(vaddr),
+        }
+    }
+
+    fn copy_from_mapped_vaddr(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), HalError> {
+        match self {
+            Self::HostSimulated => Err(HalError::NotInitialized),
+            Self::SharedKernelPmap => KERNEL_PMAP.copy_from_mapped_vaddr(vaddr, dst),
+            Self::IsolatedCr3(up) => up.copy_from_mapped_vaddr(vaddr, dst),
+        }
+    }
+
+    fn copy_to_mapped_vaddr(&self, vaddr: u64, src: &[u8]) -> Result<(), HalError> {
+        match self {
+            Self::HostSimulated => Err(HalError::NotInitialized),
+            Self::SharedKernelPmap => KERNEL_PMAP.copy_to_mapped_vaddr(vaddr, src),
+            Self::IsolatedCr3(up) => up.copy_to_mapped_vaddr(vaddr, src),
+        }
+    }
+}
+
+#[derive(Clone)]
 enum VmBacking {
     CowBuffer(Arc<Vec<u8>>),
     MutableBuffer(Vec<u8>),
@@ -82,6 +148,7 @@ enum VmBacking {
 struct VmRegion {
     start_vaddr: u64,
     size_bytes: usize,
+    perms: PagePerms,
     backing: VmBacking,
     owned_ool_frames: Vec<PhysFrame>,
 }
@@ -89,7 +156,7 @@ struct VmRegion {
 /// Manages a user task's Mach VM allocations, `Mach-O` segments, `dyld` shared cache, OOL slices, and shared driver pages.
 pub struct TaskVmSpace {
     next_vaddr: u64,
-    use_hardware_pmap: bool,
+    pmap_mode: VmPmapMode,
     regions: BTreeMap<u64, VmRegion>,
 }
 
@@ -101,18 +168,105 @@ impl TaskVmSpace {
     pub fn with_slot(use_hardware_pmap: bool, slot: u64) -> Self {
         Self {
             next_vaddr: USER_TASK_VM_ALLOC_BASE + slot * 0x0100_0000,
-            use_hardware_pmap,
+            pmap_mode: if use_hardware_pmap {
+                VmPmapMode::SharedKernelPmap
+            } else {
+                VmPmapMode::HostSimulated
+            },
             regions: BTreeMap::new(),
         }
     }
 
+    /// Creates a `TaskVmSpace` backed by its own dedicated hardware `CR3` 4-level page table (`UserPmap`)!
+    pub fn new_isolated_cr3() -> Result<Self, KernReturn> {
+        let up = UserPmap::new().map_err(|_| KernReturn::ResourceShortage)?;
+        Ok(Self {
+            next_vaddr: USER_TASK_VM_ALLOC_BASE,
+            pmap_mode: VmPmapMode::IsolatedCr3(Arc::new(up)),
+            regions: BTreeMap::new(),
+        })
+    }
+
     pub fn set_use_hardware_pmap(&mut self, enabled: bool) {
-        self.use_hardware_pmap = enabled;
+        if enabled {
+            if matches!(self.pmap_mode, VmPmapMode::HostSimulated) {
+                self.pmap_mode = VmPmapMode::SharedKernelPmap;
+            }
+        } else {
+            self.pmap_mode = VmPmapMode::HostSimulated;
+        }
     }
 
     #[inline]
     pub const fn uses_hardware_pmap(&self) -> bool {
-        self.use_hardware_pmap
+        self.pmap_mode.is_hardware_backed()
+    }
+
+    #[inline]
+    pub const fn is_isolated_cr3(&self) -> bool {
+        matches!(self.pmap_mode, VmPmapMode::IsolatedCr3(_))
+    }
+
+    #[inline]
+    pub fn cr3_phys(&self) -> u64 {
+        self.pmap_mode.cr3_phys()
+    }
+
+    #[inline]
+    pub fn translate_vaddr(&self, vaddr: u64) -> Option<u64> {
+        self.pmap_mode.translate(vaddr)
+    }
+
+    /// Exports `(vaddr, phys_addr, perms)` of all hardware-mapped pages in this `TaskVmSpace`
+    /// (used to mirror slid `dyld_shared_cache` pages into isolated `CR3` processes without copying!).
+    pub fn export_physical_mappings(&self) -> Vec<(u64, u64, PagePerms)> {
+        let mut out = Vec::new();
+        if !self.uses_hardware_pmap() {
+            return out;
+        }
+        for reg in self.regions.values() {
+            let pages = (reg.size_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+            for i in 0..pages {
+                let va = reg.start_vaddr + (i as u64) * (PAGE_SIZE as u64);
+                if let Some(pa) = self.pmap_mode.translate(va) {
+                    out.push((va, pa & !0xFFFu64, reg.perms));
+                }
+            }
+        }
+        out
+    }
+
+    /// Mirrors shared physical pages (such as `dyld_shared_cache` at `0x7FF8_0020_0000`) into this `TaskVmSpace`!
+    pub fn mirror_shared_phys_mappings(
+        &mut self,
+        pages: &[(u64, u64, PagePerms)],
+    ) -> Result<(), KernReturn> {
+        if !self.is_isolated_cr3() {
+            return Ok(());
+        }
+        for &(va, pa, perms) in pages {
+            if self.regions.contains_key(&va) {
+                continue;
+            }
+            self.pmap_mode
+                .map_4k(va, pa, perms)
+                .map_err(|_| KernReturn::ResourceShortage)?;
+            self.regions.insert(
+                va,
+                VmRegion {
+                    start_vaddr: va,
+                    size_bytes: PAGE_SIZE,
+                    perms,
+                    backing: VmBacking::SharedDriverPhys {
+                        phys_addrs: vec![pa],
+                        writable: perms.writable,
+                        mapped_in_pmap: true,
+                    },
+                    owned_ool_frames: Vec::new(),
+                },
+            );
+        }
+        Ok(())
     }
 
     fn reserve_va_range(&mut self, size_bytes: usize) -> u64 {
@@ -138,8 +292,6 @@ impl TaskVmSpace {
         Ok(())
     }
 
-    /// Maps an exact page-aligned virtual address range `[vaddr, vaddr + page_align(size_bytes))`
-    /// with strict `W^X` protection, copying `init_data` and zero-filling any trailing `.bss` bytes.
     pub fn map_fixed_range(
         &mut self,
         vaddr: u64,
@@ -159,15 +311,15 @@ impl TaskVmSpace {
         buf[..init_data.len()].copy_from_slice(init_data);
 
         let mut owned_ool_frames = Vec::new();
-        if self.use_hardware_pmap {
+        if self.uses_hardware_pmap() {
             for i in 0..pages {
                 let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
                 let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-                KERNEL_PMAP
+                self.pmap_mode
                     .map_4k(va, frame.phys_addr(), perms)
                     .map_err(|_| KernReturn::ResourceShortage)?;
                 let start = i * PAGE_SIZE;
-                KERNEL_PMAP
+                self.pmap_mode
                     .copy_to_mapped_vaddr(va, &buf[start..start + PAGE_SIZE])
                     .map_err(|_| KernReturn::Failure)?;
                 owned_ool_frames.push(frame);
@@ -185,6 +337,7 @@ impl TaskVmSpace {
             VmRegion {
                 start_vaddr: vaddr,
                 size_bytes: aligned_size,
+                perms,
                 backing,
                 owned_ool_frames,
             },
@@ -192,7 +345,6 @@ impl TaskVmSpace {
         Ok(aligned_size)
     }
 
-    /// Dynamic `mmap` helper: allocates a fresh user virtual range if `hint_vaddr == 0`, or maps at `hint_vaddr`.
     pub fn map_anonymous_or_file(
         &mut self,
         hint_vaddr: u64,
@@ -220,17 +372,17 @@ impl TaskVmSpace {
         let vaddr = self.reserve_va_range(size);
         let mut owned_ool_frames = Vec::new();
 
-        if self.use_hardware_pmap {
+        if self.uses_hardware_pmap() {
             let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
             for i in 0..pages {
                 let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
                 let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-                KERNEL_PMAP
+                self.pmap_mode
                     .map_4k(va, frame.phys_addr(), PagePerms::USER_RO)
                     .map_err(|_| KernReturn::ResourceShortage)?;
                 let chunk_start = i * PAGE_SIZE;
                 let chunk_end = (chunk_start + PAGE_SIZE).min(size);
-                KERNEL_PMAP
+                self.pmap_mode
                     .copy_to_mapped_vaddr(va, &data[chunk_start..chunk_end])
                     .map_err(|_| KernReturn::Failure)?;
                 owned_ool_frames.push(frame);
@@ -242,6 +394,7 @@ impl TaskVmSpace {
             VmRegion {
                 start_vaddr: vaddr,
                 size_bytes: size,
+                perms: PagePerms::USER_RO,
                 backing: VmBacking::CowBuffer(data),
                 owned_ool_frames,
             },
@@ -256,12 +409,12 @@ impl TaskVmSpace {
         let vaddr = self.reserve_va_range(size_bytes);
         let mut owned_ool_frames = Vec::new();
 
-        if self.use_hardware_pmap {
+        if self.uses_hardware_pmap() {
             let pages = (size_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
             for i in 0..pages {
                 let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
                 let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-                KERNEL_PMAP
+                self.pmap_mode
                     .map_4k(va, frame.phys_addr(), PagePerms::USER_RW)
                     .map_err(|_| KernReturn::ResourceShortage)?;
                 owned_ool_frames.push(frame);
@@ -273,6 +426,7 @@ impl TaskVmSpace {
             VmRegion {
                 start_vaddr: vaddr,
                 size_bytes,
+                perms: PagePerms::USER_RW,
                 backing: VmBacking::MutableBuffer(vec![0u8; size_bytes]),
                 owned_ool_frames,
             },
@@ -300,9 +454,9 @@ impl TaskVmSpace {
                 Ok(Arc::new(arc_buf[offset..offset + size_bytes].to_vec()))
             }
             VmBacking::MutableBuffer(buf) => {
-                if self.use_hardware_pmap {
+                if self.uses_hardware_pmap() {
                     let mut tmp = vec![0u8; size_bytes];
-                    KERNEL_PMAP
+                    self.pmap_mode
                         .copy_from_mapped_vaddr(vaddr, &mut tmp)
                         .map_err(|_| KernReturn::InvalidAddress)?;
                     Ok(Arc::new(tmp))
@@ -311,9 +465,9 @@ impl TaskVmSpace {
                 }
             }
             VmBacking::SharedDriverPhys { .. } => {
-                if self.use_hardware_pmap {
+                if self.uses_hardware_pmap() {
                     let mut tmp = vec![0u8; size_bytes];
-                    KERNEL_PMAP
+                    self.pmap_mode
                         .copy_from_mapped_vaddr(vaddr, &mut tmp)
                         .map_err(|_| KernReturn::InvalidAddress)?;
                     Ok(Arc::new(tmp))
@@ -325,6 +479,8 @@ impl TaskVmSpace {
     }
 
     pub fn write_user_bytes(&mut self, vaddr: u64, data: &[u8]) -> Result<(), KernReturn> {
+        let pmap_mode = self.pmap_mode.clone();
+        let is_hw = pmap_mode.is_hardware_backed();
         let Some((_, reg)) = self.regions.range_mut(..=vaddr).next_back() else {
             return Err(KernReturn::InvalidAddress);
         };
@@ -335,11 +491,17 @@ impl TaskVmSpace {
         match &mut reg.backing {
             VmBacking::MutableBuffer(buf) => {
                 buf[offset..offset + data.len()].copy_from_slice(data);
-                if self.use_hardware_pmap {
-                    KERNEL_PMAP
+                if is_hw {
+                    pmap_mode
                         .copy_to_mapped_vaddr(vaddr, data)
                         .map_err(|_| KernReturn::ProtectionFailure)?;
                 }
+                Ok(())
+            }
+            VmBacking::SharedDriverPhys { writable: true, .. } if is_hw => {
+                pmap_mode
+                    .copy_to_mapped_vaddr(vaddr, data)
+                    .map_err(|_| KernReturn::ProtectionFailure)?;
                 Ok(())
             }
             _ => Err(KernReturn::ProtectionFailure),
@@ -354,9 +516,9 @@ impl TaskVmSpace {
         if offset.saturating_add(len) > reg.size_bytes {
             return Err(KernReturn::InvalidAddress);
         }
-        if self.use_hardware_pmap {
+        if self.uses_hardware_pmap() {
             let mut out = vec![0u8; len];
-            KERNEL_PMAP
+            self.pmap_mode
                 .copy_from_mapped_vaddr(vaddr, &mut out)
                 .map_err(|_| KernReturn::InvalidAddress)?;
             return Ok(out);
@@ -368,7 +530,6 @@ impl TaskVmSpace {
         }
     }
 
-    /// Reads a NUL-terminated UTF-8 path/string (`<= max_len` bytes) from mapped user memory.
     pub fn read_user_cstring(&self, vaddr: u64, max_len: usize) -> Result<String, KernReturn> {
         let Some((_, reg)) = self.regions.range(..=vaddr).next_back() else {
             return Err(KernReturn::InvalidAddress);
@@ -400,16 +561,16 @@ impl TaskVmSpace {
         }
         let size_bytes = phys_addrs.len() * PAGE_SIZE;
         let vaddr = self.reserve_va_range(size_bytes);
+        let perms = if writable {
+            PagePerms::USER_RW
+        } else {
+            PagePerms::USER_RO
+        };
 
-        if self.use_hardware_pmap {
-            let perms = if writable {
-                PagePerms::USER_RW
-            } else {
-                PagePerms::USER_RO
-            };
+        if self.uses_hardware_pmap() {
             for (i, &pa) in phys_addrs.iter().enumerate() {
                 let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-                KERNEL_PMAP
+                self.pmap_mode
                     .map_4k(va, pa, perms)
                     .map_err(|_| KernReturn::ProtectionFailure)?;
             }
@@ -420,10 +581,11 @@ impl TaskVmSpace {
             VmRegion {
                 start_vaddr: vaddr,
                 size_bytes,
+                perms,
                 backing: VmBacking::SharedDriverPhys {
                     phys_addrs,
                     writable,
-                    mapped_in_pmap: self.use_hardware_pmap,
+                    mapped_in_pmap: self.uses_hardware_pmap(),
                 },
                 owned_ool_frames: Vec::new(),
             },
@@ -453,10 +615,12 @@ impl TaskVmSpace {
     }
 
     fn cleanup_region_mappings(&self, reg: &mut VmRegion) {
-        if self.use_hardware_pmap {
+        if self.uses_hardware_pmap() {
             let pages = (reg.size_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
             for i in 0..pages {
-                let _ = KERNEL_PMAP.unmap_4k(reg.start_vaddr + (i as u64) * (PAGE_SIZE as u64));
+                let _ = self
+                    .pmap_mode
+                    .unmap_4k(reg.start_vaddr + (i as u64) * (PAGE_SIZE as u64));
             }
         }
         while let Some(f) = reg.owned_ool_frames.pop() {
@@ -498,12 +662,13 @@ impl MachTaskContext {
         })
     }
 
-    fn _unused_orig_new(pid: u32, uid: u32, use_hardware_pmap: bool) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new_isolated_cr3(pid: u32, uid: u32) -> Result<Arc<Self>, KernReturn> {
+        let vm = TaskVmSpace::new_isolated_cr3()?;
+        Ok(Arc::new(Self {
             pid,
             uid,
             ipc: IrqSpinLock::new(crate::IpcSpace::new(pid)),
-            vm: IrqSpinLock::new(TaskVmSpace::new(use_hardware_pmap)),
-        })
+            vm: IrqSpinLock::new(vm),
+        }))
     }
 }

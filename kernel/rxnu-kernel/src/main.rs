@@ -2,7 +2,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! `rxnu-kernel` (v0.5.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v0.6.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -15,14 +15,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use bus_pcie::{enumerate_pcie_ecam, PciBus, PciRkextKernelApi};
+use bus_pcie::{enable_pcie_msi_for_device, enumerate_pcie_ecam, PciBus, PciRkextKernelApi};
 use drv_gop_fb::register_gop_framebuffer;
 use rio_kit::{
     dispatch_sync_checked, BusManager, Driver, IoRegistry, MethodArgs, RegistryEntry,
     RegistryIterator, TaskCredentials, UserClientKObject,
 };
 use rxnu_apfs::{ApfsError, ApfsVolume};
-use rxnu_bsd::commpage::{MappedCommpage, COMM_PAGE64_SIGNATURE_BYTES, COMM_PAGE_THIS_VERSION};
+use rxnu_bsd::commpage::{update_global_commpage_cpus, MappedCommpage, COMM_PAGE64_SIGNATURE_BYTES, COMM_PAGE_THIS_VERSION};
+use rxnu_bsd::sched::{run_concurrent_preemptive_processes, SchedProcState};
 use rxnu_bsd::errno::Errno;
 use rxnu_bsd::proc::{BsdProcess, DEFAULT_PIE_SLIDE};
 use rxnu_bsd::shared_region::SHARED_REGION_BASE_X86_64;
@@ -31,9 +32,13 @@ use rxnu_bsd::user_images::{
     build_macintosh_hd_apfs_container, populate_standard_system_ramfs, DYLD_LINK_BASE,
     DYLD_SHARED_CACHE_SLIDE, DYLD_TLS_CANARY, GFX_COMPOSITOR_STDOUT_BANNER, GOP_BLIT_PIXEL_COLOR,
     LAUNCHD_STDOUT_BANNER, PATH_IOKIT_DIAG, PATH_LAUNCHD, PATH_LAUNCHD_GFX_PLIST,
-    SHARED_CACHE_TAG_MAGIC, USER_STDOUT_BANNER,
+    PATH_PREEMPT_WORKER, PREEMPT_TOKEN_MULTIPLIER, SHARED_CACHE_TAG_MAGIC, USER_STDOUT_BANNER,
 };
 use rxnu_bsd::vfs::{FdTable, RamFs, O_RDONLY, SEEK_SET};
+use rxnu_hal::apic::{
+    init_bsp_lapic_and_smp, msi_dispatch_count, online_cpu_count, register_msi_handler,
+    send_ipi_and_run_on_ap, trigger_msi_vector_30_live, IRQ_VECTOR_PCIE_MSI_BASE,
+};
 use rxnu_hal::arch::{
     decode_xnu_syscall, encode_xnu_syscall, execute_ring3_trampoline, register_syscall_handler,
     run_mapped_ring3_process, trigger_breakpoint_selftest, SyscallAction, SyscallFrame, XnuSyscall,
@@ -185,7 +190,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v0.5.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v0.6.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -213,8 +218,11 @@ fn kernel_main(ctx: &HalContext) -> ! {
     kprintln!("\n--- [Phase 5] Stage M5 APFS, UEFI GOP IOFramebuffer, kqueue/kevent_qos, Voucher/Bootstrap & PID 1 launchd Suite ---");
     run_m5_verification_suite(ctx, &registry, &mig_server);
 
+    kprintln!("\n--- [Phase 6] Stage M6 Isolated CR3 UserPmap, ACPI MADT SMP, PCIe MSI & Preemptive LAPIC Scheduler Suite ---");
+    run_m6_verification_suite(ctx, &mig_server);
+
     kprintln!("================================================================");
-    kprintln!("[M5 COMPLETE] All Stage M1..M5 RXNU subsystems, APFS PID 1 launchd & GOP IOFramebuffer verified!");
+    kprintln!("[M6 COMPLETE] All Stage M1..M6 RXNU subsystems, Dual-Core SMP IPI, PCIe MSI & 6-Proc Preemptive CR3 Suite verified!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
 }
@@ -950,7 +958,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 0.5.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 0.6.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -1293,5 +1301,166 @@ fn run_m5_verification_suite(
         p1_ipc_msgh_id,
         gop_phys_base,
         vram_probe.read_u32(0).unwrap()
+    );
+}
+
+static M6_MSI_CALLBACK_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn m6_msi_vec30_callback(vec: u8) {
+    if vec == IRQ_VECTOR_PCIE_MSI_BASE {
+        M6_MSI_CALLBACK_HITS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn run_m6_verification_suite(ctx: &HalContext, mig_server: &Arc<IokitMigServer>) {
+    // --- [M6 TEST 1/5] ACPI `MADT` Dual-Core Discovery, AP Core #1 Long-Mode Wakeup & Cross-Core IPI (`0x41`) ---
+    let madt = init_bsp_lapic_and_smp(ctx.boot_info().platform.acpi_rsdp_phys)
+        .expect("init BSP LAPIC & wake SMP Application Processors");
+    let cpus_online = online_cpu_count();
+    assert!(
+        madt.cpus.len() >= 2 && cpus_online >= 2,
+        "QEMU -smp 2 must advertise & bring online >= 2 x86_64 cores"
+    );
+    update_global_commpage_cpus(cpus_online as u8);
+
+    let ipi_seed: u64 = 0x1234_5678_9ABC_DEF0;
+    let ap_apic_id = madt.cpus[1].apic_id;
+    let ipi_result = send_ipi_and_run_on_ap(ap_apic_id, ipi_seed)
+        .expect("dispatch cross-core IPI Vector 0x41 to AP Core #1");
+    let expected_ipi = ipi_seed.wrapping_mul(0x5851_F42D_4C95_7F2D)
+        ^ ((ap_apic_id as u64) << 48)
+        ^ 0xA9C0_DE06;
+    assert_eq!(ipi_result, expected_ipi);
+    kprintln!(
+        "[M6 PASS 1/5] ACPI MADT={} CPUs, SMP Online={} cores (AP#{} woke via 0x8000 SIPI -> 64-bit Long Mode, IPI 0x41 res=0x{:016x})",
+        madt.cpus.len(),
+        cpus_online,
+        ap_apic_id,
+        ipi_result
+    );
+
+    // --- [M6 TEST 2/5] PCIe MSI (`Capability 0x05`) Hardware Programming on Q35 AHCI `8086:2922` ---
+    register_msi_handler(IRQ_VECTOR_PCIE_MSI_BASE, m6_msi_vec30_callback)
+        .expect("register MSI vector 0x30 handler");
+    let (msi_bdf, msi_cap_off, msi_addr) = enable_pcie_msi_for_device(
+        ctx.boot_info().platform.pcie_ecam_phys,
+        0x8086,
+        0x2922,
+        0,
+        IRQ_VECTOR_PCIE_MSI_BASE,
+    )
+    .expect("enable PCIe MSI on ICH9 AHCI 8086:2922");
+    assert_eq!(msi_addr, 0xFEE0_0000);
+    trigger_msi_vector_30_live();
+    assert_eq!(M6_MSI_CALLBACK_HITS.load(Ordering::SeqCst), 1);
+    assert!(msi_dispatch_count() >= 1);
+    kprintln!(
+        "[M6 PASS 2/5] PCIe MSI enabled on {:02x}:{:02x}.{} (cap=0x{:x}, addr=0x{:08x}, vec=0x{:x}) & live IRQ callback verified",
+        msi_bdf.bus,
+        msi_bdf.device,
+        msi_bdf.function,
+        msi_cap_off,
+        msi_addr,
+        IRQ_VECTOR_PCIE_MSI_BASE
+    );
+
+    // --- [M6 TEST 3/5] 6 Concurrent Processes (`PID 201..206`) with Independent `CR3` (`UserPmap`) at Identical VAs ---
+    let frames_baseline = allocated_frame_count();
+    {
+        let m6_vfs = RamFs::new(false);
+        populate_standard_system_ramfs(&m6_vfs).expect("populate M6 RamFs");
+
+        let mut ready_batch = Vec::with_capacity(6);
+        let mut cr3_set = Vec::with_capacity(6);
+        let canonical_exe_va = 0x0000_0001_0000_0000 + DEFAULT_PIE_SLIDE;
+
+        for i in 0..6u32 {
+            let pid = 201 + i;
+            let proc = BsdProcess::spawn_isolated_cr3(pid, 501, Arc::clone(&m6_vfs))
+                .expect("spawn isolated CR3 process");
+            let cr3 = proc.cr3_phys();
+            assert!(cr3 != 0 && cr3 != ctx.pmap().pml4_phys());
+            assert!(!cr3_set.contains(&cr3), "every process must own a distinct CR3 PML4");
+            cr3_set.push(cr3);
+
+            // `__PAGEZERO` (`0..4GiB`) must be strictly unmapped in `UserPmap`!
+            assert!(proc.task.vm.lock().translate_vaddr(0x0000_8000).is_none());
+
+            let launch = proc
+                .execve_from_vfs(
+                    PATH_PREEMPT_WORKER,
+                    &[PATH_PREEMPT_WORKER],
+                    &["DYLD_SHARED_REGION=use"],
+                )
+                .expect("execve /sbin/preempt_worker in isolated CR3");
+            assert_eq!(launch.mh_execute_header_vaddr, canonical_exe_va);
+            assert_eq!(launch.dyld_header_vaddr, Some(DYLD_LINK_BASE));
+            ready_batch.push((proc, launch));
+        }
+
+        kprintln!(
+            "[M6 PASS 3/5] Spawned 6 isolated-CR3 processes (PID 201..206) all sharing canonical VA 0x{:x} (__PAGEZERO unmapped)",
+            canonical_exe_va
+        );
+
+        // --- [M6 TEST 4/5] Hardware `LAPIC` Timer (`0x20`) Preemptive Round-Robin Execution ---
+        let m6_router = XnuSyscallRouter::new(Arc::clone(mig_server));
+        let (report, finished_tasks) =
+            run_concurrent_preemptive_processes(m6_router, ready_batch, 18_000)
+                .expect("run 6 concurrent CPU-bound processes under LAPIC timer preemption");
+
+        assert_eq!(report.total_processes, 6);
+        assert!(
+            report.timer_ticks >= 6 && report.context_switches >= 10,
+            "LAPIC timer must preempt CPU-bound Ring 3 loops (ticks={}, switches={})",
+            report.timer_ticks,
+            report.context_switches
+        );
+        kprintln!(
+            "[M6 PASS 4/5] LAPIC Timer (vec 0x20) preemptively scheduled 6 processes: TimerTicks={}, ContextSwitches={}, Syscalls={}",
+            report.timer_ticks,
+            report.context_switches,
+            report.total_syscalls
+        );
+
+        // --- [M6 TEST 5/5] Audit Per-CR3 Memory Isolation & Preemption Counts Across All 6 Processes ---
+        let mut total_user_observed_preemptions = 0u64;
+        for (idx, item) in finished_tasks.iter().enumerate() {
+            let expected_pid = 201 + (idx as u32);
+            assert_eq!(item.state, SchedProcState::Exited(0));
+            let bss_obs = item
+                .proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(canonical_exe_va + 0x2000 + 0x400, 40)
+                .unwrap();
+            let obs_pid = u64::from_le_bytes(bss_obs[0..8].try_into().unwrap());
+            let obs_token = u64::from_le_bytes(bss_obs[8..16].try_into().unwrap());
+            let obs_iters = u64::from_le_bytes(bss_obs[24..32].try_into().unwrap());
+            let obs_preempts = u64::from_le_bytes(bss_obs[32..40].try_into().unwrap());
+
+            let expected_token = (expected_pid as u64).wrapping_mul(PREEMPT_TOKEN_MULTIPLIER);
+            assert_eq!(obs_pid, expected_pid as u64);
+            assert_eq!(obs_token, expected_token);
+            assert_eq!(obs_iters, 400_000);
+            total_user_observed_preemptions += obs_preempts;
+        }
+        assert!(total_user_observed_preemptions > 0);
+    }
+
+    // Verify 100% of all 6 `UserPmap` PML4/PDPT/PD/PT & user data frames were reclaimed on Drop
+    // (only the 2 shared_region_vm pages in `KERNEL_PMAP` may have been cleaned up too)!
+    let frames_after = allocated_frame_count();
+    assert!(
+        frames_after <= frames_baseline + 4,
+        "UserPmap Drop must reclaim all per-process page tables (before={}, after={})",
+        frames_baseline,
+        frames_after
+    );
+    kprintln!(
+        "[M6 PASS 5/5] Verified 6x400k isolated-CR3 iterations at identical VA 0x100012408 & clean UserPmap reclamation (frames {} -> {})",
+        frames_baseline,
+        frames_after
     );
 }

@@ -1,11 +1,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `bus-pcie` — 100% `#![forbid(unsafe_code)]` PCIe ECAM enumerator & `PciBus` implementation.
-//!
-//! Uses `rxnu_hal::io::IoMem::map_mmio` + `Revocable<IoMem>` to scan PCIe configuration space,
-//! decode 32/64-bit Memory BARs, enable BusMaster/MemSpace when requested, and publish standard
-//! Apple `IOPCIDevice` properties (`vendor-id`, `device-id`, `class-code`, `IOName`) to `IoRegistry`.
+//! `bus-pcie` — 100% `#![forbid(unsafe_code)]` PCIe ECAM enumerator, `PciBus` implementation,
+//! and PCIe MSI (`Capability 0x05`) hardware interrupt programmer.
 
 extern crate alloc;
 
@@ -19,6 +16,10 @@ use rxnu_hal::io::IoMem;
 use rxnu_hal::sync::Revocable;
 use rxnu_hal::HalError;
 use rxnu_osserialize::{OsValue, PropMap};
+
+pub const PCI_CAP_ID_MSI: u8 = 0x05;
+pub const PCI_CAP_ID_VENDOR_VIRTIO: u8 = 0x09;
+pub const PCI_CAP_ID_MSIX: u8 = 0x11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PciBdf {
@@ -70,6 +71,70 @@ impl PciDevice {
         let cmd_status = cfg.read_u32(0x04)?;
         let new_cmd = cmd_status | (1 << 1) | (1 << 2);
         cfg.write_u32(0x04, new_cmd)
+    }
+
+    /// Reads a 32-bit word from the function's 4KiB PCIe ECAM configuration space.
+    pub fn read_cfg_u32(&self, offset: usize) -> Result<u32, HalError> {
+        let cfg = self.fn_cfg.try_access().ok_or(HalError::Revoked)?;
+        cfg.read_u32(offset)
+    }
+
+    /// Reads an 8-bit byte from the function's 4KiB PCIe ECAM configuration space.
+    pub fn read_cfg_u8(&self, offset: usize) -> Result<u8, HalError> {
+        let cfg = self.fn_cfg.try_access().ok_or(HalError::Revoked)?;
+        cfg.read_u8(offset)
+    }
+
+    /// Walks the PCI Capabilities linked list (`Status bit 4`, `CapPtr 0x34`) to find `target_cap_id`.
+    pub fn find_capability(&self, target_cap_id: u8) -> Result<Option<usize>, HalError> {
+        let cfg = self.fn_cfg.try_access().ok_or(HalError::Revoked)?;
+        let status = cfg.read_u16(0x06)?;
+        if (status & (1 << 4)) == 0 {
+            return Ok(None);
+        }
+        let mut ptr = (cfg.read_u8(0x34)? & !0x03u8) as usize;
+        let mut hops = 0usize;
+        while ptr >= 0x40 && ptr <= 0xFC && hops < 48 {
+            let cap_id = cfg.read_u8(ptr)?;
+            if cap_id == target_cap_id {
+                return Ok(Some(ptr));
+            }
+            ptr = (cfg.read_u8(ptr + 1)? & !0x03u8) as usize;
+            hops += 1;
+        }
+        Ok(None)
+    }
+
+    /// Programs PCIe MSI (`Capability 0x05`) targeting `apic_id` and IDT `vector`,
+    /// masking legacy `INTx` (`Command bit 10 = 1`) and returning the MSI capability offset!
+    pub fn enable_msi(&self, apic_id: u8, vector: u8) -> Result<usize, HalError> {
+        let cap_off = self
+            .find_capability(PCI_CAP_ID_MSI)?
+            .ok_or(HalError::NotInitialized)?;
+        let cfg = self.fn_cfg.try_access().ok_or(HalError::Revoked)?;
+
+        let msg_ctl = cfg.read_u16(cap_off + 2)?;
+        let is_64bit = (msg_ctl & (1 << 7)) != 0;
+        let msi_addr_lo: u32 = 0xFEE0_0000 | ((apic_id as u32) << 12);
+        let msi_data: u16 = vector as u16; // Fixed delivery, edge-triggered
+
+        cfg.write_u32(cap_off + 4, msi_addr_lo)?;
+        if is_64bit {
+            cfg.write_u32(cap_off + 8, 0)?;
+            cfg.write_u16(cap_off + 12, msi_data)?;
+        } else {
+            cfg.write_u16(cap_off + 8, msi_data)?;
+        }
+
+        // Single-message enable (`MME = 000b`, `MSI Enable = bit 0`)
+        let new_ctl = (msg_ctl & !(0x7u16 << 4)) | 0x0001;
+        cfg.write_u16(cap_off + 2, new_ctl)?;
+
+        // Disable legacy INTx pin assertion (`PCI Command bit 10`)
+        let cmd = cfg.read_u16(0x04)?;
+        cfg.write_u16(0x04, cmd | (1 << 10))?;
+
+        Ok(cap_off)
     }
 
     #[inline]
@@ -254,6 +319,51 @@ pub fn enumerate_pcie_ecam(
     }
 
     Ok(found)
+}
+
+/// Enables PCIe MSI on a specific `(vendor_id, device_id)` function directly via ECAM `0xb000_0000`
+/// and returns `(bdf, msi_cap_offset, programmed_msg_addr)`!
+pub fn enable_pcie_msi_for_device(
+    ecam_phys_base: u64,
+    vendor_id: u16,
+    device_id: u16,
+    apic_id: u8,
+    vector: u8,
+) -> Result<(PciBdf, usize, u32), HalError> {
+    let bus_io = IoMem::map_mmio(ecam_phys_base, 1024 * 1024)?;
+    for dev in 0..32u8 {
+        for func in 0..8u8 {
+            let fn_off = ((dev as usize) << 15) | ((func as usize) << 12);
+            let id = bus_io.read_u32(fn_off)?;
+            let v = (id & 0xFFFF) as u16;
+            let d = (id >> 16) as u16;
+            if v == vendor_id && d == device_id {
+                let fn_cfg = IoMem::map_mmio(ecam_phys_base + (fn_off as u64), 4096)?;
+                let pdev = PciDevice {
+                    bdf: PciBdf {
+                        bus: 0,
+                        device: dev,
+                        function: func,
+                    },
+                    vendor_id: v,
+                    device_id: d,
+                    revision_id: 0,
+                    prog_if: 0,
+                    subclass: 0,
+                    class_code: 0,
+                    bars: [None; 6],
+                    fn_cfg: Revocable::new(fn_cfg),
+                };
+                let cap_off = pdev.enable_msi(apic_id, vector)?;
+                let readback_addr = pdev.read_cfg_u32(cap_off + 4)?;
+                return Ok((pdev.bdf, cap_off, readback_addr));
+            }
+            if func == 0 && (bus_io.read_u8(fn_off + 0x0E)? & 0x80) == 0 {
+                break;
+            }
+        }
+    }
+    Err(HalError::NotInitialized)
 }
 
 fn probe_type0_bars(fn_cfg: &IoMem) -> Result<[Option<PciBar>; 6], HalError> {

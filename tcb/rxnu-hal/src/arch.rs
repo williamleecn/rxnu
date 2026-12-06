@@ -1,6 +1,6 @@
-//! `x86_64` GDT, 64-bit TSS, IDT exception handlers, re-entrant Ring 3 <-> Ring 0
-//! `SYSCALL`/`SYSRETQ` context switch (supporting nested `posix_spawn` parent->child sessions),
-//! XNU BSD `RFLAGS.CF` error ABI, and `thread_fast_set_cthread_self64` `%gs` TLS support.
+//! `x86_64` GDT, 64-bit TSS, IDT exception & hardware interrupt gates (`LAPIC Timer 0x20`,
+//! `PCIe MSI 0x30`, `SMP IPI 0x41`), full hardware-preemptive Ring 3 context switch (`CR3` + GPRs + `%gs` TLS),
+//! re-entrant `SYSCALL`/`SYSRETQ` sessions, and BSD `RFLAGS.CF` error ABI.
 
 #[cfg(not(feature = "rkext-guest"))]
 use crate::sync::IrqSpinLock;
@@ -29,6 +29,9 @@ pub const MACH_TRAP_IOKIT_USER_CLIENT: u32 = 100;
 pub const MDEP_THREAD_FAST_SET_CTHREAD_SELF64: u32 = 3;
 
 pub const USER_CANONICAL_LIMIT: u64 = 0x0000_8000_0000_0000;
+pub const USER_CS64_RPL3: u64 = 0x28 | 3;
+pub const USER_DS64_RPL3: u64 = 0x20 | 3;
+pub const USER_RFLAGS_IF_ENABLED: u64 = 0x202;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XnuSyscall {
@@ -66,6 +69,78 @@ pub const fn encode_xnu_syscall(class: u8, index: u32) -> u64 {
     ((class as u64) << SYSCALL_CLASS_SHIFT) | ((index as u64) & SYSCALL_NUMBER_MASK)
 }
 
+/// Complete architectural Ring 3 thread state (`15 GPRs + RIP/CS/RFLAGS/RSP/SS + CR3 + %gs TLS`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SavedRing3Context {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+    pub cr3_phys: u64,
+    pub user_gs_base: u64,
+}
+
+impl SavedRing3Context {
+    pub const fn new_entry(
+        entry_rip: u64,
+        initial_rsp: u64,
+        arg0_rdi: u64,
+        cr3_phys: u64,
+    ) -> Self {
+        Self {
+            rax: 0,
+            rbx: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: arg0_rdi,
+            rbp: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rip: entry_rip,
+            cs: USER_CS64_RPL3,
+            rflags: USER_RFLAGS_IF_ENABLED,
+            rsp: initial_rsp,
+            ss: USER_DS64_RPL3,
+            cr3_phys,
+            user_gs_base: 0,
+        }
+    }
+}
+
+/// Decision returned by the preemptive `LAPIC` timer callback (`Vector 0x20`).
+#[derive(Debug, Clone, Copy)]
+pub enum PreemptDecision {
+    ContinueCurrent,
+    SwitchTo(SavedRing3Context),
+    FinishSchedulerLoop(i64),
+}
+
+pub type PreemptTimerFn = fn(&SavedRing3Context) -> PreemptDecision;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct SyscallFrame {
@@ -79,12 +154,19 @@ pub struct SyscallFrame {
     pub user_rip: u64,
     pub user_rflags: u64,
     pub user_rsp: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum SyscallAction {
     ReturnToUser(i64),
     ReturnBsdError(u32),
+    SwitchToRing3Context(SavedRing3Context),
     ExitRing3Session(i64),
 }
 
@@ -94,15 +176,32 @@ pub type SyscallDispatchFn = fn(&SyscallFrame) -> SyscallAction;
 static SYSCALL_HANDLER: IrqSpinLock<Option<SyscallDispatchFn>> = IrqSpinLock::new(None);
 
 #[cfg(not(feature = "rkext-guest"))]
+static PREEMPT_TIMER_HANDLER: IrqSpinLock<Option<PreemptTimerFn>> = IrqSpinLock::new(None);
+
+#[cfg(not(feature = "rkext-guest"))]
 pub fn register_syscall_handler(handler: SyscallDispatchFn) {
     *SYSCALL_HANDLER.lock() = Some(handler);
 }
 
+#[cfg(not(feature = "rkext-guest"))]
+pub fn register_preempt_timer_handler(handler: Option<PreemptTimerFn>) {
+    *PREEMPT_TIMER_HANDLER.lock() = handler;
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
 mod hw {
-    use super::{SyscallAction, SyscallFrame, SYSCALL_HANDLER};
+    use super::{
+        PreemptDecision, SavedRing3Context, SyscallAction, SyscallFrame, PREEMPT_TIMER_HANDLER,
+        SYSCALL_HANDLER,
+    };
+    use crate::apic::{
+        handle_msi_interrupt, handle_smp_ipi_on_ap, lapic_eoi, record_lapic_timer_tick,
+        stop_lapic_timer, IRQ_VECTOR_LAPIC_SPURIOUS, IRQ_VECTOR_LAPIC_TIMER,
+        IRQ_VECTOR_PCIE_MSI_BASE, IRQ_VECTOR_SMP_IPI,
+    };
     use crate::console::{halt_or_qemu_exit, QemuExitCode};
     use crate::kprintln;
+    use crate::mm::{active_cr3, restore_kernel_cr3, switch_cr3};
     use core::arch::{asm, naked_asm};
 
     const KERNEL_CS: u16 = 0x08;
@@ -110,7 +209,7 @@ mod hw {
     const USER_CS32_COMPAT: u16 = 0x18;
     const USER_DS_RPL3: u16 = 0x20 | 3;
     const TSS_SEL: u16 = 0x30;
-    const MAX_RING3_NESTING: usize = 4;
+    const MAX_RING3_NESTING: usize = 8;
 
     #[repr(C, packed)]
     struct Tss64 {
@@ -138,12 +237,15 @@ mod hw {
     #[no_mangle]
     static mut __rxnu_ring0_saved_rsp: u64 = 0;
 
+    #[no_mangle]
+    static mut __rxnu_switch_iret_buf: [u64; 20] = [0; 20];
+
     static mut BSP_TSS: Tss64 = Tss64 {
         reserved0: 0,
         rsp: [0; 3],
         reserved1: 0,
         ist: [0; 7],
-        reserved2: 0,
+        reserved2: u64::MIN,
         reserved3: 0,
         iomap_base: core::mem::size_of::<Tss64>() as u16,
     };
@@ -203,8 +305,15 @@ mod hw {
 
     static mut IDT: [IdtEntry; 256] = [IdtEntry::MISSING; 256];
 
+    /// Full 15-GPR + hardware IRET frame pushed by `isr_common_trampoline`!
     #[repr(C)]
     pub struct TrapFrame {
+        pub r15: u64,
+        pub r14: u64,
+        pub r13: u64,
+        pub r12: u64,
+        pub rbp: u64,
+        pub rbx: u64,
         pub r11: u64,
         pub r10: u64,
         pub r9: u64,
@@ -223,25 +332,133 @@ mod hw {
         pub ss: u64,
     }
 
-    extern "sysv64" fn dispatch_exception(frame: &TrapFrame) {
-        match frame.vector {
+    /// Return code from `dispatch_exception_or_irq`:
+    /// - `exit_loop == 0`: normal `iretq` (possibly with updated `TrapFrame` + `CR3`!)
+    /// - `exit_loop == 1`: all scheduled tasks done; unwind to `__rxnu_ring0_saved_rsp` with `rax_val`!
+    #[repr(C)]
+    struct IrqDispatchOutcome {
+        rax_val: i64,
+        exit_loop: u64,
+    }
+
+    extern "sysv64" fn dispatch_exception_or_irq(frame: &mut TrapFrame) -> IrqDispatchOutcome {
+        let vec_u8 = frame.vector as u8;
+        match vec_u8 {
             3 => {
                 kprintln!(
                     "[rxnu-hal] Live IDT check: caught #BP (int3) at RIP=0x{:x}, resuming cleanly.",
                     frame.rip
                 );
+                IrqDispatchOutcome {
+                    rax_val: 0,
+                    exit_loop: 0,
+                }
             }
+            IRQ_VECTOR_LAPIC_TIMER => {
+                let _ticks = record_lapic_timer_tick();
+                lapic_eoi();
+                if (frame.cs & 3) == 3 {
+                    let hook_opt = *PREEMPT_TIMER_HANDLER.lock();
+                    if let Some(hook) = hook_opt {
+                        let cur_gs = unsafe { rdmsr(0xC000_0102) };
+                        let cur_ctx = SavedRing3Context {
+                            rax: frame.rax,
+                            rbx: frame.rbx,
+                            rcx: frame.rcx,
+                            rdx: frame.rdx,
+                            rsi: frame.rsi,
+                            rdi: frame.rdi,
+                            rbp: frame.rbp,
+                            r8: frame.r8,
+                            r9: frame.r9,
+                            r10: frame.r10,
+                            r11: frame.r11,
+                            r12: frame.r12,
+                            r13: frame.r13,
+                            r14: frame.r14,
+                            r15: frame.r15,
+                            rip: frame.rip,
+                            cs: frame.cs,
+                            rflags: frame.rflags,
+                            rsp: frame.rsp,
+                            ss: frame.ss,
+                            cr3_phys: active_cr3(),
+                            user_gs_base: cur_gs,
+                        };
+                        match hook(&cur_ctx) {
+                            PreemptDecision::ContinueCurrent => {}
+                            PreemptDecision::SwitchTo(next) => {
+                                switch_cr3(next.cr3_phys);
+                                unsafe {
+                                    wrmsr(0xC000_0102, next.user_gs_base);
+                                }
+                                frame.rax = next.rax;
+                                frame.rbx = next.rbx;
+                                frame.rcx = next.rcx;
+                                frame.rdx = next.rdx;
+                                frame.rsi = next.rsi;
+                                frame.rdi = next.rdi;
+                                frame.rbp = next.rbp;
+                                frame.r8 = next.r8;
+                                frame.r9 = next.r9;
+                                frame.r10 = next.r10;
+                                frame.r11 = next.r11;
+                                frame.r12 = next.r12;
+                                frame.r13 = next.r13;
+                                frame.r14 = next.r14;
+                                frame.r15 = next.r15;
+                                frame.rip = next.rip;
+                                frame.cs = next.cs;
+                                frame.rflags = next.rflags;
+                                frame.rsp = next.rsp;
+                                frame.ss = next.ss;
+                            }
+                            PreemptDecision::FinishSchedulerLoop(rc) => {
+                                stop_lapic_timer();
+                                restore_kernel_cr3();
+                                return IrqDispatchOutcome {
+                                    rax_val: rc,
+                                    exit_loop: 1,
+                                };
+                            }
+                        }
+                    }
+                }
+                IrqDispatchOutcome {
+                    rax_val: 0,
+                    exit_loop: 0,
+                }
+            }
+            v if v >= IRQ_VECTOR_PCIE_MSI_BASE && v < IRQ_VECTOR_PCIE_MSI_BASE + 16 => {
+                handle_msi_interrupt(v);
+                IrqDispatchOutcome {
+                    rax_val: 0,
+                    exit_loop: 0,
+                }
+            }
+            IRQ_VECTOR_SMP_IPI => {
+                handle_smp_ipi_on_ap();
+                IrqDispatchOutcome {
+                    rax_val: 0,
+                    exit_loop: 0,
+                }
+            }
+            IRQ_VECTOR_LAPIC_SPURIOUS => IrqDispatchOutcome {
+                rax_val: 0,
+                exit_loop: 0,
+            },
             14 => {
                 let cr2: u64;
                 unsafe {
                     asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
                 }
                 kprintln!(
-                    "[rxnu-hal] FATAL #PF Page Fault CR2=0x{:x}, err=0x{:x}, RIP=0x{:x}, CS=0x{:x}",
+                    "[rxnu-hal] FATAL #PF Page Fault CR2=0x{:x}, err=0x{:x}, RIP=0x{:x}, CS=0x{:x}, CR3=0x{:x}",
                     cr2,
                     frame.error_code,
                     frame.rip,
-                    frame.cs
+                    frame.cs,
+                    active_cr3()
                 );
                 halt_or_qemu_exit(QemuExitCode::Failed);
             }
@@ -285,9 +502,16 @@ mod hw {
         };
     }
 
+    /// Unified exception & IRQ trampoline handling BOTH Ring 0 (`CS & 3 == 0`) AND Ring 3 (`CS & 3 == 3`)
+    /// interrupts cleanly with conditional `swapgs` and full 15-GPR context switching!
     #[unsafe(naked)]
     unsafe extern "C" fn isr_common_trampoline() {
         naked_asm!(
+            // On entry, stack is `[vector, err_code, rip, cs, rflags, rsp, ss]`, so `cs` is at `[rsp + 24]`!
+            "test byte ptr [rsp + 24], 3",
+            "jz 1f",
+            "swapgs",
+            "1:",
             "push rax",
             "push rcx",
             "push rdx",
@@ -297,11 +521,53 @@ mod hw {
             "push r9",
             "push r10",
             "push r11",
+            "push rbx",
+            "push rbp",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "mov ax, 0x10",
+            "mov ds, ax",
+            "mov es, ax",
             "mov rdi, rsp",
             "mov rbp, rsp",
             "and rsp, -16",
             "call {dispatch}",
             "mov rsp, rbp",
+            "test rdx, rdx",
+            "jnz 3f",
+            // Check target `cs` at `[rsp + 15*8 + 24]` = `[rsp + 144]`
+            "test byte ptr [rsp + 144], 3",
+            "jz 2f",
+            "mov dx, 0x23",
+            "mov ds, dx",
+            "mov es, dx",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rdi",
+            "pop rsi",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
+            "swapgs",
+            "add rsp, 16",
+            "iretq",
+            "2:",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
             "pop r11",
             "pop r10",
             "pop r9",
@@ -313,7 +579,20 @@ mod hw {
             "pop rax",
             "add rsp, 16",
             "iretq",
-            dispatch = sym dispatch_exception,
+            // `3:`: Exit preemptive scheduler loop back to Ring 0 caller!
+            "3:",
+            "swapgs",
+            "movabs r11, offset {r0_rsp}",
+            "mov rsp, [r11]",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "ret",
+            dispatch = sym dispatch_exception_or_irq,
+            r0_rsp = sym __rxnu_ring0_saved_rsp,
         );
     }
 
@@ -323,11 +602,15 @@ mod hw {
     define_isr_with_err!(isr_double_fault, 8);
     define_isr_with_err!(isr_general_protection, 13);
     define_isr_with_err!(isr_page_fault, 14);
+    define_isr_no_err!(isr_lapic_timer, 32);    // 0x20
+    define_isr_no_err!(isr_pcie_msi_30, 48);    // 0x30
+    define_isr_no_err!(isr_smp_ipi_41, 65);     // 0x41
+    define_isr_no_err!(isr_lapic_spurious, 255);// 0xFF
 
     #[repr(C)]
     struct RawSyscallOutcome {
         rax_val: i64,
-        exit_session: u64,
+        mode: u64, // 0 = normal sysretq, 1 = exit session, 2 = switch to `__rxnu_switch_iret_buf` via iretq
     }
 
     extern "sysv64" fn rust_syscall_dispatch_bridge(frame: &mut SyscallFrame) -> RawSyscallOutcome {
@@ -336,7 +619,7 @@ mod hw {
             frame.user_rflags |= 1;
             return RawSyscallOutcome {
                 rax_val: 78,
-                exit_session: 0,
+                mode: 0,
             };
         };
         match handler(frame) {
@@ -344,19 +627,50 @@ mod hw {
                 frame.user_rflags &= !1u64;
                 RawSyscallOutcome {
                     rax_val: val,
-                    exit_session: 0,
+                    mode: 0,
                 }
             }
             SyscallAction::ReturnBsdError(errno) => {
                 frame.user_rflags |= 1u64;
                 RawSyscallOutcome {
                     rax_val: errno as i64,
-                    exit_session: 0,
+                    mode: 0,
+                }
+            }
+            SyscallAction::SwitchToRing3Context(next) => {
+                switch_cr3(next.cr3_phys);
+                unsafe {
+                    wrmsr(0xC000_0102, next.user_gs_base);
+                    let buf = core::ptr::addr_of_mut!(__rxnu_switch_iret_buf) as *mut u64;
+                    buf.add(0).write(next.r15);
+                    buf.add(1).write(next.r14);
+                    buf.add(2).write(next.r13);
+                    buf.add(3).write(next.r12);
+                    buf.add(4).write(next.rbp);
+                    buf.add(5).write(next.rbx);
+                    buf.add(6).write(next.r11);
+                    buf.add(7).write(next.r10);
+                    buf.add(8).write(next.r9);
+                    buf.add(9).write(next.r8);
+                    buf.add(10).write(next.rdi);
+                    buf.add(11).write(next.rsi);
+                    buf.add(12).write(next.rdx);
+                    buf.add(13).write(next.rcx);
+                    buf.add(14).write(next.rax);
+                    buf.add(15).write(next.rip);
+                    buf.add(16).write(next.cs);
+                    buf.add(17).write(next.rflags);
+                    buf.add(18).write(next.rsp);
+                    buf.add(19).write(next.ss);
+                }
+                RawSyscallOutcome {
+                    rax_val: 0,
+                    mode: 2,
                 }
             }
             SyscallAction::ExitRing3Session(code) => RawSyscallOutcome {
                 rax_val: code,
-                exit_session: 1,
+                mode: 1,
             },
         }
     }
@@ -367,6 +681,7 @@ mod hw {
             "swapgs",
             "mov gs:[8], rsp",
             "mov rsp, gs:[0]",
+            // Match `SyscallFrame` order (`[raw_rax .. r15]` from lowest to highest address!)
             "push r15",
             "push r14",
             "push r13",
@@ -392,8 +707,10 @@ mod hw {
             "movabs r11, offset {bridge}",
             "call r11",
             "mov rsp, rbp",
-            "test rdx, rdx",
-            "jnz 2f",
+            "cmp rdx, 1",
+            "je 2f",
+            "cmp rdx, 2",
+            "je 3f",
             "add rsp, 8",
             "pop rdi",
             "pop rsi",
@@ -419,6 +736,7 @@ mod hw {
             "mov rsp, gs:[8]",
             "swapgs",
             "sysretq",
+            // `2:`: Exit Ring 3 session back to Ring 0 caller!
             "2:",
             "swapgs",
             "movabs r11, offset {r0_rsp}",
@@ -430,8 +748,32 @@ mod hw {
             "pop rbp",
             "pop rbx",
             "ret",
+            // `3:`: Switch to next `SavedRing3Context` in `__rxnu_switch_iret_buf` via `iretq`!
+            "3:",
+            "mov ax, 0x23",
+            "mov ds, ax",
+            "mov es, ax",
+            "movabs rsp, offset {sw_buf}",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rdi",
+            "pop rsi",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
+            "swapgs",
+            "iretq",
             bridge = sym rust_syscall_dispatch_bridge,
             r0_rsp = sym __rxnu_ring0_saved_rsp,
+            sw_buf = sym __rxnu_switch_iret_buf,
         );
     }
 
@@ -450,6 +792,39 @@ mod hw {
     unsafe fn ring0_stack_top(slot: usize) -> u64 {
         let base = core::ptr::addr_of!(SYSCALL_RING0_STACKS[slot]) as u64;
         base + (core::mem::size_of::<AlignedStack32K>() as u64)
+    }
+
+    pub unsafe fn load_gdt_and_idt_on_secondary_cpu() {
+        let gdt_ptr = DescriptorTablePtr {
+            limit: (core::mem::size_of_val(&*core::ptr::addr_of!(GDT)) - 1) as u16,
+            base: core::ptr::addr_of!(GDT) as u64,
+        };
+        let idt_ptr = DescriptorTablePtr {
+            limit: (core::mem::size_of_val(&*core::ptr::addr_of!(IDT)) - 1) as u16,
+            base: core::ptr::addr_of!(IDT) as u64,
+        };
+        asm!(
+            "lgdt [{gdt}]",
+            "push {kcs}",
+            "lea {tmp}, [rip + 2f]",
+            "push {tmp}",
+            "retfq",
+            "2:",
+            "mov ax, {kds}",
+            "mov ds, ax",
+            "mov es, ax",
+            "mov ss, ax",
+            "xor ax, ax",
+            "mov fs, ax",
+            "mov gs, ax",
+            "lidt [{idt}]",
+            gdt = in(reg) &gdt_ptr,
+            idt = in(reg) &idt_ptr,
+            kcs = const KERNEL_CS as u64,
+            kds = const KERNEL_DS,
+            tmp = out(reg) _,
+            out("rax") _,
+        );
     }
 
     pub unsafe fn init_cpu_tables_and_syscalls() {
@@ -508,6 +883,10 @@ mod hw {
         IDT[8] = IdtEntry::new_gate(isr_double_fault as *const () as usize as u64, 1);
         IDT[13] = IdtEntry::new_gate(isr_general_protection as *const () as usize as u64, 0);
         IDT[14] = IdtEntry::new_gate(isr_page_fault as *const () as usize as u64, 0);
+        IDT[32] = IdtEntry::new_gate(isr_lapic_timer as *const () as usize as u64, 0);
+        IDT[48] = IdtEntry::new_gate(isr_pcie_msi_30 as *const () as usize as u64, 0);
+        IDT[65] = IdtEntry::new_gate(isr_smp_ipi_41 as *const () as usize as u64, 0);
+        IDT[255] = IdtEntry::new_gate(isr_lapic_spurious as *const () as usize as u64, 0);
 
         let idt_ptr = DescriptorTablePtr {
             limit: (core::mem::size_of_val(&*core::ptr::addr_of!(IDT)) - 1) as u16,
@@ -535,6 +914,7 @@ mod hw {
         arg0_rdi: u64,
         arg1_rsi: u64,
         arg2_rdx: u64,
+        user_rflags: u64,
     ) -> i64 {
         naked_asm!(
             "push rbx",
@@ -545,13 +925,13 @@ mod hw {
             "push r15",
             "movabs r11, offset {r0_rsp}",
             "mov [r11], rsp",
+            "mov r11, r9",
             "mov r9, rdi",
             "mov r10, rsi",
             "mov rdi, rdx",
             "mov rsi, rcx",
             "mov rdx, r8",
             "mov rcx, r9",
-            "mov r11, 0x002",
             "mov ax, {uds}",
             "mov ds, ax",
             "mov es, ax",
@@ -562,14 +942,14 @@ mod hw {
         );
     }
 
-    /// Re-entrant Ring 3 launcher preserving outer Ring 0 syscall stack, saved `rsp`, and GS MSRs
-    /// when a parent Ring 3 process spawns a child Ring 3 process inside `posix_spawn` (`#244`).
     pub unsafe fn enter_ring3_reentrant(
         user_rip: u64,
         user_rsp: u64,
         arg0_rdi: u64,
         arg1_rsi: u64,
         arg2_rdx: u64,
+        cr3_phys: u64,
+        enable_interrupts: bool,
     ) -> Result<i64, crate::HalError> {
         let depth = CURRENT_NEST_DEPTH;
         if depth >= MAX_RING3_NESTING {
@@ -581,6 +961,7 @@ mod hw {
         let prev_saved_r0_rsp = __rxnu_ring0_saved_rsp;
         let prev_gs_base = rdmsr(0xC000_0101);
         let prev_kernel_gs_base = rdmsr(0xC000_0102);
+        let prev_cr3 = active_cr3();
 
         CURRENT_NEST_DEPTH = depth + 1;
         let child_krsp = ring0_stack_top(depth);
@@ -588,11 +969,17 @@ mod hw {
         BSP_TSS.rsp[0] = child_krsp;
 
         let scratch_va = core::ptr::addr_of!(BSP_GS_SCRATCH) as u64;
-        wrmsr(0xC000_0101, 0);          // Child user GS.base = 0 initially
-        wrmsr(0xC000_0102, scratch_va); // KernelGSBase = &BSP_GS_SCRATCH for child's `swapgs`
+        wrmsr(0xC000_0101, 0);
+        wrmsr(0xC000_0102, scratch_va);
+        if cr3_phys != 0 {
+            switch_cr3(cr3_phys);
+        }
 
-        let exit_code = enter_ring3_raw(user_rip, user_rsp, arg0_rdi, arg1_rsi, arg2_rdx);
+        let rflags = if enable_interrupts { 0x202 } else { 0x002 };
+        let exit_code = enter_ring3_raw(user_rip, user_rsp, arg0_rdi, arg1_rsi, arg2_rdx, rflags);
 
+        stop_lapic_timer();
+        switch_cr3(prev_cr3);
         CURRENT_NEST_DEPTH = depth;
         BSP_GS_SCRATCH.kernel_rsp = prev_krsp;
         BSP_GS_SCRATCH.user_rsp = prev_ursp;
@@ -607,6 +994,11 @@ mod hw {
     #[inline]
     pub unsafe fn set_swapped_user_gs_base(user_tls_vaddr: u64) {
         wrmsr(0xC000_0102, user_tls_vaddr);
+    }
+
+    #[inline]
+    pub unsafe fn get_swapped_user_gs_base() -> u64 {
+        rdmsr(0xC000_0102)
     }
 
     #[inline]
@@ -631,6 +1023,14 @@ pub(crate) fn init_arch() {
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn load_kernel_gdt_and_idt_on_ap() {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    unsafe {
+        hw::load_gdt_and_idt_on_secondary_cpu();
+    }
+}
+
 pub fn trigger_breakpoint_selftest() {
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     unsafe {
@@ -651,10 +1051,33 @@ pub fn set_active_syscall_user_gs_base(user_tls_vaddr: u64) -> Result<(), crate:
 }
 
 #[cfg(not(feature = "rkext-guest"))]
+pub fn current_syscall_user_gs_base() -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    unsafe {
+        hw::get_swapped_user_gs_base()
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        0
+    }
+}
+
+#[cfg(not(feature = "rkext-guest"))]
 pub fn run_mapped_ring3_process(
     entry_rip: u64,
     initial_user_rsp: u64,
     arg0_rdi: u64,
+) -> Result<i64, crate::HalError> {
+    run_mapped_ring3_process_with_cr3(entry_rip, initial_user_rsp, arg0_rdi, 0, false)
+}
+
+#[cfg(not(feature = "rkext-guest"))]
+pub fn run_mapped_ring3_process_with_cr3(
+    entry_rip: u64,
+    initial_user_rsp: u64,
+    arg0_rdi: u64,
+    cr3_phys: u64,
+    enable_interrupts: bool,
 ) -> Result<i64, crate::HalError> {
     use crate::mm::KERNEL_PMAP;
     use crate::HalError;
@@ -666,19 +1089,30 @@ pub fn run_mapped_ring3_process(
     {
         return Err(HalError::InvalidArgument);
     }
-    if KERNEL_PMAP.translate(entry_rip).is_none()
-        || KERNEL_PMAP.translate(initial_user_rsp - 8).is_none()
+    if cr3_phys == 0
+        && (KERNEL_PMAP.translate(entry_rip).is_none()
+            || KERNEL_PMAP.translate(initial_user_rsp - 8).is_none())
     {
         return Err(HalError::NotMapped);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
-        unsafe { hw::enter_ring3_reentrant(entry_rip, initial_user_rsp, arg0_rdi, 0, 0) }
+        unsafe {
+            hw::enter_ring3_reentrant(
+                entry_rip,
+                initial_user_rsp,
+                arg0_rdi,
+                0,
+                0,
+                cr3_phys,
+                enable_interrupts,
+            )
+        }
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     {
-        let _ = arg0_rdi;
+        let _ = (arg0_rdi, enable_interrupts);
         Ok(0)
     }
 }
@@ -721,8 +1155,9 @@ pub fn execute_ring3_trampoline(
     let user_rsp_top = user_stack_vaddr + (PAGE_SIZE as u64) - 16;
 
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    let exit_res =
-        unsafe { hw::enter_ring3_reentrant(user_code_vaddr, user_rsp_top, arg0, arg1, arg2) };
+    let exit_res = unsafe {
+        hw::enter_ring3_reentrant(user_code_vaddr, user_rsp_top, arg0, arg1, arg2, 0, false)
+    };
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     let exit_res = {
         let _ = (user_rsp_top, arg0, arg1, arg2);
