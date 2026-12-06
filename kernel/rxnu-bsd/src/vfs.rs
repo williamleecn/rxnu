@@ -1,10 +1,11 @@
-//! Modular capability-safe VFS (`RamFs` + mounted `rxnu-apfs` + `KqueueInstance` + `PipeBuffer` + `PtyPair`)
+//! Modular capability-safe VFS (`RamFs` + `UnifiedBufferCache` + mounted `rxnu-apfs` + `KqueueInstance` + `PipeBuffer` + `PtyPair`)
 //! and per-process `FdTable`.
 
 use crate::errno::{BsdResult, Errno};
 use crate::ipc_tty::{PipeBuffer, PtyPair, TIOCGWINSZ};
 use crate::kqueue::KqueueInstance;
 use crate::shared_region::SharedRegionState;
+use crate::ubc::UnifiedBufferCache;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -13,14 +14,16 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use drv_hid_input::HidEventQueue;
 use rxnu_apfs::ApfsVolume;
-use rxnu_net::NetStack;
 use rxnu_hal::kprint;
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::TaskVmSpace;
+use rxnu_net::NetStack;
 
 pub const O_RDONLY: i32 = 0x0000;
 pub const O_WRONLY: i32 = 0x0001;
 pub const O_RDWR: i32 = 0x0002;
+pub const O_NONBLOCK: i32 = 0x0004;
+pub const O_APPEND: i32 = 0x0008;
 pub const O_CREAT: i32 = 0x0200;
 pub const O_TRUNC: i32 = 0x0400;
 
@@ -30,7 +33,8 @@ pub const SEEK_END: i32 = 2;
 
 #[derive(Clone)]
 pub enum VfsEntry {
-    RegularFile(Arc<Vec<u8>>),
+    RegularFile(String, Arc<IrqSpinLock<Vec<u8>>>),
+    Directory(String),
     CharConsole,
     CharNull,
     Kqueue(Arc<KqueueInstance>),
@@ -68,10 +72,24 @@ pub fn normalize_vfs_path(path: &str) -> BsdResult<String> {
     Ok(out)
 }
 
+pub fn resolve_cwd_path(cwd: &str, path: &str) -> BsdResult<String> {
+    if path.is_empty() {
+        return Err(Errno::Enoent);
+    }
+    if path.starts_with('/') {
+        normalize_vfs_path(path)
+    } else if cwd == "/" {
+        normalize_vfs_path(&format!("/{}", path))
+    } else {
+        normalize_vfs_path(&format!("{}/{}", cwd, path))
+    }
+}
+
 pub struct RamFs {
     files: IrqSpinLock<BTreeMap<String, VfsEntry>>,
     console_capture: IrqSpinLock<Vec<u8>>,
     echo_to_serial: bool,
+    pub ubc: UnifiedBufferCache,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -88,6 +106,9 @@ impl RamFs {
         let hid = HidEventQueue::new();
         let net_stack = Arc::new(NetStack::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56], [10, 0, 2, 15]));
         let mut init = BTreeMap::new();
+        init.insert(String::from("/"), VfsEntry::Directory(String::from("/")));
+        init.insert(String::from("/dev"), VfsEntry::Directory(String::from("/dev")));
+        init.insert(String::from("/tmp"), VfsEntry::Directory(String::from("/tmp")));
         init.insert(String::from("/dev/console"), VfsEntry::CharConsole);
         init.insert(String::from("/dev/null"), VfsEntry::CharNull);
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtyMaster(Arc::clone(&pty)));
@@ -97,6 +118,7 @@ impl RamFs {
             files: IrqSpinLock::new(init),
             console_capture: IrqSpinLock::new(Vec::new()),
             echo_to_serial,
+            ubc: UnifiedBufferCache::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty,
@@ -149,12 +171,134 @@ impl RamFs {
         Ok(count)
     }
 
+    fn ensure_parent_dirs(map: &mut BTreeMap<String, VfsEntry>, norm: &str) {
+        let mut acc = String::new();
+        let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() <= 1 {
+            return;
+        }
+        for seg in &parts[..parts.len() - 1] {
+            acc.push('/');
+            acc.push_str(seg);
+            map.entry(acc.clone())
+                .or_insert_with(|| VfsEntry::Directory(acc.clone()));
+        }
+    }
+
     pub fn insert_file(&self, path: &str, contents: Vec<u8>) -> BsdResult<()> {
         let norm = normalize_vfs_path(path)?;
-        self.files
-            .lock()
-            .insert(norm, VfsEntry::RegularFile(Arc::new(contents)));
+        self.ubc.invalidate_file(&norm);
+        let mut g = self.files.lock();
+        Self::ensure_parent_dirs(&mut g, &norm);
+        g.insert(
+            norm.clone(),
+            VfsEntry::RegularFile(norm, Arc::new(IrqSpinLock::new(contents))),
+        );
         Ok(())
+    }
+
+    pub fn mkdir(&self, path: &str) -> BsdResult<()> {
+        let norm = normalize_vfs_path(path)?;
+        let mut g = self.files.lock();
+        if g.contains_key(&norm) {
+            return Err(Errno::Einval);
+        }
+        Self::ensure_parent_dirs(&mut g, &norm);
+        g.insert(norm.clone(), VfsEntry::Directory(norm));
+        Ok(())
+    }
+
+    pub fn unlink(&self, path: &str) -> BsdResult<()> {
+        let norm = normalize_vfs_path(path)?;
+        let mut g = self.files.lock();
+        match g.get(&norm) {
+            Some(VfsEntry::RegularFile(_, _)) => {
+                g.remove(&norm);
+                drop(g);
+                self.ubc.invalidate_file(&norm);
+                Ok(())
+            }
+            Some(VfsEntry::Directory(_)) => Err(Errno::Eperm),
+            Some(_) => Err(Errno::Eperm),
+            None => Err(Errno::Enoent),
+        }
+    }
+
+    pub fn rmdir(&self, path: &str) -> BsdResult<()> {
+        let norm = normalize_vfs_path(path)?;
+        if norm == "/" {
+            return Err(Errno::Eperm);
+        }
+        let prefix = format!("{}/", norm);
+        let mut g = self.files.lock();
+        if !matches!(g.get(&norm), Some(VfsEntry::Directory(_))) {
+            return Err(Errno::Enoent);
+        }
+        if g.keys().any(|k| k.starts_with(&prefix)) {
+            return Err(Errno::Einval);
+        }
+        g.remove(&norm);
+        Ok(())
+    }
+
+    pub fn rename(&self, old_path: &str, new_path: &str) -> BsdResult<()> {
+        let old_norm = normalize_vfs_path(old_path)?;
+        let new_norm = normalize_vfs_path(new_path)?;
+        if old_norm == new_norm {
+            return Ok(());
+        }
+        let mut g = self.files.lock();
+        let removed = g.remove(&old_norm).ok_or(Errno::Enoent)?;
+        Self::ensure_parent_dirs(&mut g, &new_norm);
+        let updated = match removed {
+            VfsEntry::RegularFile(_, buf) => VfsEntry::RegularFile(new_norm.clone(), buf),
+            VfsEntry::Directory(_) => VfsEntry::Directory(new_norm.clone()),
+            other => other,
+        };
+        g.insert(new_norm.clone(), updated);
+        drop(g);
+        self.ubc.invalidate_file(&old_norm);
+        self.ubc.invalidate_file(&new_norm);
+        Ok(())
+    }
+
+    /// Lists immediate children `(name, is_dir, size_bytes)` under `dir_path`.
+    pub fn list_dir_entries(&self, dir_path: &str) -> BsdResult<Vec<(String, bool, u64)>> {
+        let norm = normalize_vfs_path(dir_path)?;
+        let g = self.files.lock();
+        if !matches!(g.get(&norm), Some(VfsEntry::Directory(_))) {
+            return Err(Errno::Enoent);
+        }
+        let prefix = if norm == "/" {
+            String::from("/")
+        } else {
+            format!("{}/", norm)
+        };
+        let mut seen: BTreeMap<String, (bool, u64)> = BTreeMap::new();
+        for (k, entry) in g.iter() {
+            if k == &norm || !k.starts_with(&prefix) {
+                continue;
+            }
+            let rest = &k[prefix.len()..];
+            if rest.is_empty() {
+                continue;
+            }
+            if let Some(slash_idx) = rest.find('/') {
+                let child_dir = String::from(&rest[..slash_idx]);
+                seen.entry(child_dir).or_insert((true, 0));
+            } else {
+                let (is_dir, sz) = match entry {
+                    VfsEntry::Directory(_) => (true, 0),
+                    VfsEntry::RegularFile(_, b) => (false, b.lock().len() as u64),
+                    _ => (false, 0),
+                };
+                seen.insert(String::from(rest), (is_dir, sz));
+            }
+        }
+        Ok(seen
+            .into_iter()
+            .map(|(n, (d, sz))| (n, d, sz))
+            .collect())
     }
 
     pub fn lookup(&self, path: &str) -> BsdResult<VfsEntry> {
@@ -164,7 +308,7 @@ impl RamFs {
 
     pub fn read_file_bytes(&self, path: &str) -> BsdResult<Arc<Vec<u8>>> {
         match self.lookup(path)? {
-            VfsEntry::RegularFile(bytes) => Ok(bytes),
+            VfsEntry::RegularFile(_, bytes) => Ok(Arc::new(bytes.lock().clone())),
             _ => Err(Errno::Einval),
         }
     }
@@ -230,6 +374,21 @@ impl FdTable {
         }
     }
 
+    pub fn clone_for_fork(&self) -> Self {
+        let mut cloned = BTreeMap::new();
+        for (&fd, desc) in &self.table {
+            if let VfsEntry::PipeWrite(ref p) = desc.entry {
+                p.add_writer();
+            }
+            cloned.insert(fd, desc.clone());
+        }
+        Self {
+            vfs: Arc::clone(&self.vfs),
+            next_fd: self.next_fd,
+            table: cloned,
+        }
+    }
+
     fn alloc_free_fd(&mut self) -> BsdResult<i32> {
         if self.table.len() >= 256 {
             return Err(Errno::Emfile);
@@ -263,6 +422,16 @@ impl FdTable {
         }
     }
 
+    pub fn get_fd_flags(&self, fd: i32) -> BsdResult<i32> {
+        Ok(self.table.get(&fd).ok_or(Errno::Ebadf)?.flags)
+    }
+
+    pub fn set_fd_flags(&mut self, fd: i32, flags: i32) -> BsdResult<()> {
+        let desc = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
+        desc.flags = (desc.flags & 0x3) | (flags & !0x3);
+        Ok(())
+    }
+
     pub fn poll_fd_readiness(&self, fd: i32) -> (usize, bool) {
         let Some(desc) = self.table.get(&fd) else {
             return (0, false);
@@ -272,7 +441,8 @@ impl FdTable {
             VfsEntry::PipeRead(p) => (p.readable_bytes(), false),
             VfsEntry::PipeWrite(_) => (0, true),
             VfsEntry::HidDevice(h) => (h.readable_bytes(), false),
-            VfsEntry::RegularFile(b) => (b.len().saturating_sub(desc.offset), false),
+            VfsEntry::RegularFile(_, b) => (b.lock().len().saturating_sub(desc.offset), true),
+            VfsEntry::CharConsole | VfsEntry::CharNull => (0, true),
             _ => (0, false),
         }
     }
@@ -369,13 +539,24 @@ impl FdTable {
             }
             Err(e) => return Err(e),
         };
+
+        let mut init_offset = 0usize;
+        if let VfsEntry::RegularFile(ref norm, ref buf) = entry {
+            if (flags & O_TRUNC) != 0 && (flags & 0x3) != O_RDONLY {
+                buf.lock().clear();
+                self.vfs.ubc.invalidate_file(norm);
+            } else if (flags & O_APPEND) != 0 {
+                init_offset = buf.lock().len();
+            }
+        }
+
         let fd = self.alloc_free_fd()?;
         self.table.insert(
             fd,
             OpenFileDesc {
                 entry,
                 flags,
-                offset: 0,
+                offset: init_offset,
             },
         );
         Ok(fd)
@@ -431,28 +612,27 @@ impl FdTable {
         if (desc.flags & 0x3) == O_WRONLY {
             return Err(Errno::Ebadf);
         }
+        let nonblock = (desc.flags & O_NONBLOCK) != 0;
         match &desc.entry {
-            VfsEntry::RegularFile(buf) => {
-                if desc.offset >= buf.len() {
-                    return Ok(0);
-                }
-                let avail = (buf.len() - desc.offset).min(dst.len());
-                dst[..avail].copy_from_slice(&buf[desc.offset..desc.offset + avail]);
+            VfsEntry::RegularFile(norm, buf) => {
+                let g = buf.lock();
+                let avail = self.vfs.ubc.cached_read(norm, &g, desc.offset, dst);
                 desc.offset += avail;
                 Ok(avail)
             }
             VfsEntry::PipeRead(pipe) => pipe.read(dst),
             VfsEntry::PtyMaster(pty) => pty.read_master(dst),
             VfsEntry::PtySlave(pty) => pty.read_slave(dst),
-            VfsEntry::Socket(sid) => self
-                .vfs
-                .net_stack
-                .recvfrom(*sid, dst)
-                .map(|(n, _)| n)
-                .map_err(Errno::from_net_error),
+            VfsEntry::Socket(sid) => match self.vfs.net_stack.recvfrom(*sid, dst) {
+                Ok((0, _)) if nonblock => Err(Errno::Eagain),
+                Ok((n, _)) => Ok(n),
+                Err(e) => Err(Errno::from_net_error(e)),
+            },
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::CharConsole | VfsEntry::CharNull => Ok(0),
-            VfsEntry::Kqueue(_) | VfsEntry::PipeWrite(_) => Err(Errno::Einval),
+            VfsEntry::Directory(_) | VfsEntry::Kqueue(_) | VfsEntry::PipeWrite(_) => {
+                Err(Errno::Einval)
+            }
         }
     }
 
@@ -462,6 +642,21 @@ impl FdTable {
             return Err(Errno::Ebadf);
         }
         match &desc.entry {
+            VfsEntry::RegularFile(norm, buf) => {
+                let mut g = buf.lock();
+                if (desc.flags & O_APPEND) != 0 {
+                    desc.offset = g.len();
+                }
+                let end = desc.offset.saturating_add(src.len());
+                if end > g.len() {
+                    g.resize(end, 0);
+                }
+                g[desc.offset..end].copy_from_slice(src);
+                desc.offset = end;
+                drop(g);
+                self.vfs.ubc.invalidate_file(norm);
+                Ok(src.len())
+            }
             VfsEntry::CharConsole => {
                 self.vfs.write_console(src);
                 Ok(src.len())
@@ -475,21 +670,23 @@ impl FdTable {
                 .net_stack
                 .sendto(*sid, src, None)
                 .map_err(Errno::from_net_error),
-            VfsEntry::RegularFile(_) | VfsEntry::Kqueue(_) | VfsEntry::PipeRead(_) | VfsEntry::HidDevice(_) => {
-                Err(Errno::Eacces)
-            }
+            VfsEntry::Directory(_)
+            | VfsEntry::Kqueue(_)
+            | VfsEntry::PipeRead(_)
+            | VfsEntry::HidDevice(_) => Err(Errno::Eacces),
         }
     }
 
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> BsdResult<u64> {
         let desc = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
-        let VfsEntry::RegularFile(ref buf) = desc.entry else {
+        let VfsEntry::RegularFile(_, ref buf) = desc.entry else {
             return Err(Errno::Espipe);
         };
+        let len = buf.lock().len() as i64;
         let base: i64 = match whence {
             SEEK_SET => 0,
             SEEK_CUR => desc.offset as i64,
-            SEEK_END => buf.len() as i64,
+            SEEK_END => len,
             _ => return Err(Errno::Einval),
         };
         let new_pos = base.checked_add(offset).ok_or(Errno::Einval)?;
@@ -503,8 +700,17 @@ impl FdTable {
     pub fn get_regular_file_bytes(&self, fd: i32) -> BsdResult<Arc<Vec<u8>>> {
         let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         match &desc.entry {
-            VfsEntry::RegularFile(b) => Ok(Arc::clone(b)),
+            VfsEntry::RegularFile(_, b) => Ok(Arc::new(b.lock().clone())),
             _ => Err(Errno::Einval),
+        }
+    }
+
+    pub fn stat_fd(&self, fd: i32) -> BsdResult<(bool, u64)> {
+        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &desc.entry {
+            VfsEntry::Directory(_) => Ok((true, 0)),
+            VfsEntry::RegularFile(_, b) => Ok((false, b.lock().len() as u64)),
+            _ => Ok((false, 0)),
         }
     }
 }

@@ -15,6 +15,7 @@ bench = false
 bus-pcie = { path = "../../drivers/bus-pcie" }
 drv-gop-fb = { path = "../../drivers/drv-gop-fb" }
 drv-hid-input = { path = "../../drivers/drv-hid-input" }
+drv-nvme = { path = "../../drivers/drv-nvme" }
 drv-virtio-net = { path = "../../drivers/drv-virtio-net" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }

@@ -1,14 +1,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-apfs` — 100% `#![forbid(unsafe_code)]` Apple File System (APFS) multi-level B-Tree
-//! and Copy-on-Write (`CoW`) transactional volume driver:
+//! `rxnu-apfs` — 100% `#![forbid(unsafe_code)]` Apple File System (APFS) multi-level B-Tree,
+//! Space Manager block recycler, and Copy-on-Write (`CoW`) transactional volume driver:
 //! - `obj_phys_t` (32-byte header with live **Fletcher-64** checksum over `[8..4096]`)
 //! - `nx_superblock_t` (`NX_MAGIC = 0x4253_584E` `"NXSB"`, block 0)
 //! - `omap_phys_t` + internal/leaf B-Tree (`(oid, xid) -> paddr` object map resolution)
 //! - `apfs_superblock_t` (`APFS_MAGIC = 0x4253_5041` `"APSB"`, volume name at `+0x2C0`)
 //! - Multi-level FS Root B-Tree (`BTNODE_ROOT` internal index nodes -> `BTNODE_LEAF` leaf nodes)
-//! - Crash-consistent Copy-on-Write (`CoW`, `xid -> xid + 1`) file create/overwrite flushed to `BlockDevice`!
+//! - Space Manager reclaimed-block recycler (`reclaimed_pool`) & `commit_unlink_file_cow`
+//! - Crash-consistent Copy-on-Write (`CoW`, `xid -> xid + 1`) file create/overwrite/unlink flushed to `BlockDevice`!
 
 extern crate alloc;
 #[cfg(test)]
@@ -136,7 +137,8 @@ struct FileExtent {
     phys_block: u64,
 }
 
-/// Mounted APFS Volume supporting multi-level B-Tree reads AND Copy-on-Write (`CoW`) write transactions!
+/// Mounted APFS Volume supporting multi-level B-Tree reads, Space Manager block recycling,
+/// AND Copy-on-Write (`CoW`) write/unlink transactions!
 pub struct ApfsVolume {
     blocks: Vec<u8>,
     block_count: u64,
@@ -148,6 +150,9 @@ pub struct ApfsVolume {
     inodes: BTreeMap<u64, ApfsInode>,
     dir_entries: BTreeMap<(u64, String), u64>,
     extents: BTreeMap<u64, Vec<FileExtent>>,
+    reclaimed_pool: Vec<u64>,
+    reclaimed_blocks_total: u64,
+    reused_blocks_total: u64,
 }
 
 impl ApfsVolume {
@@ -173,7 +178,7 @@ impl ApfsVolume {
         Ok(&self.blocks[start..start + APFS_BLOCK_SIZE])
     }
 
-    /// Mounts an APFS container directly off any `BlockDevice` (e.g. `PartitionSlice` on `q35_ahci.rkext` SATA DMA)!
+    /// Mounts an APFS container directly off any `BlockDevice` (`q35_ahci.rkext` SATA DMA or `drv-nvme` PCIe NVMe)!
     pub fn mount_from_block_device(dev: &dyn BlockDevice) -> Result<Self, ApfsError> {
         let total_secs = dev.total_sectors();
         if total_secs < SECTORS_PER_APFS_BLOCK {
@@ -191,8 +196,6 @@ impl ApfsVolume {
         let max_dev_blocks = total_secs / SECTORS_PER_APFS_BLOCK;
         let cap_blocks = max_dev_blocks.max(nx_block_count);
 
-        // Read the container's active blocks (`nx_block_count`) via 4KiB DMA transfers,
-        // while keeping `cap_blocks` capacity in `self.blocks` for future CoW writes!
         let read_blocks = nx_block_count.min(max_dev_blocks) as usize;
         let mut image = vec![0u8; (cap_blocks as usize) * APFS_BLOCK_SIZE];
         image[..APFS_BLOCK_SIZE].copy_from_slice(&blk0);
@@ -228,6 +231,9 @@ impl ApfsVolume {
             inodes: BTreeMap::new(),
             dir_entries: BTreeMap::new(),
             extents: BTreeMap::new(),
+            reclaimed_pool: Vec::new(),
+            reclaimed_blocks_total: 0,
+            reused_blocks_total: 0,
         };
 
         let nxsb = vol.get_verified_block(0)?;
@@ -311,7 +317,6 @@ impl ApfsVolume {
         }
 
         if (flags & BTNODE_LEAF) == 0 {
-            // Internal index node: each KV entry has `val = child_paddr (u64)`!
             let mut pos = 56usize;
             for _ in 0..nkeys {
                 if pos + 12 > APFS_BLOCK_SIZE {
@@ -417,6 +422,15 @@ impl ApfsVolume {
         self.btree_height
     }
 
+    #[inline]
+    pub fn space_manager_stats(&self) -> (usize, u64, u64) {
+        (
+            self.reclaimed_pool.len(),
+            self.reclaimed_blocks_total,
+            self.reused_blocks_total,
+        )
+    }
+
     pub fn stat_path(&self, path: &str) -> Result<&ApfsInode, ApfsError> {
         let mut cur_oid = APFS_ROOT_DIR_OID;
         for comp in path.split('/') {
@@ -433,6 +447,23 @@ impl ApfsVolume {
                 .ok_or(ApfsError::NotFound)?;
         }
         self.inodes.get(&cur_oid).ok_or(ApfsError::NotFound)
+    }
+
+    pub fn list_directory(&self, path: &str) -> Result<Vec<(String, u64, u16)>, ApfsError> {
+        let dir_ino = self.stat_path(path)?;
+        if (dir_ino.mode & 0o170000) != S_IFDIR {
+            return Err(ApfsError::NotADirectory);
+        }
+        let dir_oid = dir_ino.oid;
+        let mut entries = Vec::new();
+        for ((parent_oid, name), &child_oid) in &self.dir_entries {
+            if *parent_oid == dir_oid {
+                if let Some(c_ino) = self.inodes.get(&child_oid) {
+                    entries.push((name.clone(), child_oid, c_ino.mode));
+                }
+            }
+        }
+        Ok(entries)
     }
 
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, ApfsError> {
@@ -463,108 +494,42 @@ impl ApfsVolume {
         Ok(out)
     }
 
-    /// Commits a crash-consistent Copy-on-Write (`CoW`, `xid -> xid + 1`) file create/overwrite transaction!
-    /// Never overwrites old data extents or active B-Tree/omap/APSB blocks in place:
-    /// 1. Allocates fresh data blocks + 2-level FS B-Tree + vol_omap + APSB + nx_omap at `self.used_blocks..`
-    /// 2. Flushes all new CoW blocks to `target_dev` FIRST, then atomically writes `NXSB` (block `0`) + `flush()`!
-    pub fn commit_write_file_cow(
-        &mut self,
-        path: &str,
-        data: Vec<u8>,
-        target_dev: Option<&dyn BlockDevice>,
-    ) -> Result<u64, ApfsError> {
-        let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        if comps.is_empty() {
-            return Err(ApfsError::NotARegularFile);
+    fn alloc_cow_block(&mut self, cursor: &mut u64) -> Result<u64, ApfsError> {
+        if let Some(reused_pa) = self.reclaimed_pool.pop() {
+            self.reused_blocks_total += 1;
+            return Ok(reused_pa);
         }
-
-        // Ensure parent directories exist in memory tree
-        let mut cur_dir = APFS_ROOT_DIR_OID;
-        for &dname in &comps[..comps.len() - 1] {
-            let key = (cur_dir, String::from(dname));
-            if let Some(&existing) = self.dir_entries.get(&key) {
-                cur_dir = existing;
-            } else {
-                let d_oid = self.next_oid;
-                self.next_oid += 1;
-                self.dir_entries.insert(key, d_oid);
-                self.inodes.insert(
-                    d_oid,
-                    ApfsInode {
-                        oid: d_oid,
-                        parent_id: cur_dir,
-                        mode: S_IFDIR | 0o755,
-                        size_bytes: 0,
-                    },
-                );
-                cur_dir = d_oid;
-            }
-        }
-
-        let fname = String::from(comps[comps.len() - 1]);
-        let file_oid = if let Some(&oid) = self.dir_entries.get(&(cur_dir, fname.clone())) {
-            oid
-        } else {
-            let oid = self.next_oid;
-            self.next_oid += 1;
-            self.dir_entries.insert((cur_dir, fname), oid);
-            oid
-        };
-
-        let data_blks = if data.is_empty() {
-            0usize
-        } else {
-            (data.len() + APFS_BLOCK_SIZE - 1) / APFS_BLOCK_SIZE
-        };
-        // Needed CoW blocks: `data_blks` + 3 (2-level FS B-Tree: leaf0, leaf1, root_idx) + 2 (vol_omap) + 1 (APSB) + 2 (nx_omap) = data_blks + 8
-        let needed_cow = (data_blks as u64) + 8;
-        if self.used_blocks + needed_cow > self.block_count {
+        if *cursor >= self.block_count {
             return Err(ApfsError::NoSpace);
         }
+        let pa = *cursor;
+        *cursor += 1;
+        Ok(pa)
+    }
 
-        let new_xid = self.xid + 1;
-        let mut alloc_cursor = self.used_blocks;
-        let mut dirty_blocks: Vec<(u64, [u8; APFS_BLOCK_SIZE])> = Vec::new();
-
-        // 1. Write new Copy-on-Write data extent blocks
-        self.extents.remove(&file_oid);
-        if data_blks > 0 {
-            let start_paddr = alloc_cursor;
-            for i in 0..data_blks {
-                let mut dblk = [0u8; APFS_BLOCK_SIZE];
-                let s = i * APFS_BLOCK_SIZE;
-                let e = (s + APFS_BLOCK_SIZE).min(data.len());
-                dblk[..e - s].copy_from_slice(&data[s..e]);
-                dirty_blocks.push((alloc_cursor, dblk));
-                alloc_cursor += 1;
+    fn collect_extent_blocks(ext_list: &[FileExtent]) -> Vec<u64> {
+        let mut out = Vec::new();
+        for ext in ext_list {
+            let blks = ((ext.length_bytes as usize) + APFS_BLOCK_SIZE - 1) / APFS_BLOCK_SIZE;
+            for i in 0..blks {
+                out.push(ext.phys_block + (i as u64));
             }
-            self.extents.insert(
-                file_oid,
-                vec![FileExtent {
-                    logical_off: 0,
-                    length_bytes: (data_blks * APFS_BLOCK_SIZE) as u64,
-                    phys_block: start_paddr,
-                }],
-            );
         }
+        out
+    }
 
-        self.inodes.insert(
-            file_oid,
-            ApfsInode {
-                oid: file_oid,
-                parent_id: cur_dir,
-                mode: S_IFREG | 0o644,
-                size_bytes: data.len() as u64,
-            },
-        );
-
-        // 2. Build 2-level CoW FS Root B-Tree (`leaf0` = inodes, `leaf1` = dir_recs + extents, `root_idx` = internal level 1)
-        let leaf0_pa = alloc_cursor;
-        alloc_cursor += 1;
-        let leaf1_pa = alloc_cursor;
-        alloc_cursor += 1;
-        let root_idx_pa = alloc_cursor;
-        alloc_cursor += 1;
+    fn commit_metadata_tree_cow(
+        &mut self,
+        new_xid: u64,
+        alloc_cursor: &mut u64,
+        mut dirty_blocks: Vec<(u64, [u8; APFS_BLOCK_SIZE])>,
+        pending_reclaim: Vec<u64>,
+        target_dev: Option<&dyn BlockDevice>,
+    ) -> Result<u64, ApfsError> {
+        // Build 2-level CoW FS Root B-Tree (`leaf0` = inodes, `leaf1` = dir_recs + extents, `root_idx` = internal level 1)
+        let leaf0_pa = self.alloc_cow_block(alloc_cursor)?;
+        let leaf1_pa = self.alloc_cow_block(alloc_cursor)?;
+        let root_idx_pa = self.alloc_cow_block(alloc_cursor)?;
 
         let mut leaf0 = [0u8; APFS_BLOCK_SIZE];
         let mut cur0 = 56usize;
@@ -608,6 +573,9 @@ impl ApfsVolume {
             for ext in ext_list {
                 let hdr = f_oid | ((APFS_TYPE_FILE_EXTENT as u64) << 60);
                 let mut k = [0u8; 16];
+                if nk1 == 0 {
+                    first_k1 = hdr.to_le_bytes();
+                }
                 k[0..8].copy_from_slice(&hdr.to_le_bytes());
                 k[8..16].copy_from_slice(&ext.logical_off.to_le_bytes());
                 let mut v = [0u8; 16];
@@ -625,9 +593,11 @@ impl ApfsVolume {
         let mut cur_r = 56usize;
         let mut nk_r = 0u32;
         push_kv_record(&mut root_idx, &mut cur_r, &mut nk_r, &first_k0, &leaf0_pa.to_le_bytes())?;
-        push_kv_record(&mut root_idx, &mut cur_r, &mut nk_r, &first_k1, &leaf1_pa.to_le_bytes())?;
-        root_idx[32..34].copy_from_slice(&BTNODE_ROOT.to_le_bytes()); // Internal root (`BTNODE_LEAF` clear!)
-        root_idx[34..36].copy_from_slice(&1u16.to_le_bytes());        // `btn_level = 1` (height = 2!)
+        if nk1 > 0 {
+            push_kv_record(&mut root_idx, &mut cur_r, &mut nk_r, &first_k1, &leaf1_pa.to_le_bytes())?;
+        }
+        root_idx[32..34].copy_from_slice(&BTNODE_ROOT.to_le_bytes());
+        root_idx[34..36].copy_from_slice(&1u16.to_le_bytes());
         root_idx[36..40].copy_from_slice(&nk_r.to_le_bytes());
         write_obj_header_and_sign(&mut root_idx, 0x402, new_xid, OBJECT_TYPE_BTREE);
 
@@ -635,13 +605,10 @@ impl ApfsVolume {
         dirty_blocks.push((leaf1_pa, leaf1));
         dirty_blocks.push((root_idx_pa, root_idx));
 
-        // 3. CoW Volume `omap` (`0x402 -> root_idx_pa`) & `APSB`
-        let vol_omap_pa = alloc_cursor;
-        alloc_cursor += 1;
-        let vol_omap_tree_pa = alloc_cursor;
-        alloc_cursor += 1;
-        let apsb_pa = alloc_cursor;
-        alloc_cursor += 1;
+        // CoW Volume `omap` (`0x402 -> root_idx_pa`) & `APSB`
+        let vol_omap_pa = self.alloc_cow_block(alloc_cursor)?;
+        let vol_omap_tree_pa = self.alloc_cow_block(alloc_cursor)?;
+        let apsb_pa = self.alloc_cow_block(alloc_cursor)?;
 
         let mut vol_omap = [0u8; APFS_BLOCK_SIZE];
         vol_omap[48..56].copy_from_slice(&vol_omap_tree_pa.to_le_bytes());
@@ -669,11 +636,9 @@ impl ApfsVolume {
         dirty_blocks.push((vol_omap_tree_pa, vol_omap_tree));
         dirty_blocks.push((apsb_pa, apsb));
 
-        // 4. CoW Container `omap` (`0x400 -> apsb_pa`) & atomic `NXSB` (block `0`)
-        let nx_omap_pa = alloc_cursor;
-        alloc_cursor += 1;
-        let nx_omap_tree_pa = alloc_cursor;
-        alloc_cursor += 1;
+        // CoW Container `omap` (`0x400 -> apsb_pa`) & atomic `NXSB` (block `0`)
+        let nx_omap_pa = self.alloc_cow_block(alloc_cursor)?;
+        let nx_omap_tree_pa = self.alloc_cow_block(alloc_cursor)?;
 
         let mut nx_omap = [0u8; APFS_BLOCK_SIZE];
         nx_omap[48..56].copy_from_slice(&nx_omap_tree_pa.to_le_bytes());
@@ -691,15 +656,16 @@ impl ApfsVolume {
         dirty_blocks.push((nx_omap_pa, nx_omap));
         dirty_blocks.push((nx_omap_tree_pa, nx_omap_tree));
 
+        let high_water = (*alloc_cursor).max(self.used_blocks);
         let mut nxsb = [0u8; APFS_BLOCK_SIZE];
         nxsb[32..36].copy_from_slice(&NX_MAGIC.to_le_bytes());
         nxsb[36..40].copy_from_slice(&(APFS_BLOCK_SIZE as u32).to_le_bytes());
-        nxsb[40..48].copy_from_slice(&alloc_cursor.to_le_bytes());
+        nxsb[40..48].copy_from_slice(&high_water.to_le_bytes());
         nxsb[160..168].copy_from_slice(&nx_omap_pa.to_le_bytes());
         nxsb[184..192].copy_from_slice(&0x400u64.to_le_bytes());
         write_obj_header_and_sign(&mut nxsb, 1, new_xid, OBJECT_TYPE_NX_SUPERBLOCK);
 
-        // Apply to local block cache AND flush CoW blocks to `BlockDevice` BEFORE updating Block 0 (`NXSB`)!
+        // Flush CoW blocks to `BlockDevice` FIRST, then atomically write Block 0 (`NXSB`) + `flush()`!
         for &(pa, ref blk) in &dirty_blocks {
             let off = (pa as usize) * APFS_BLOCK_SIZE;
             self.blocks[off..off + APFS_BLOCK_SIZE].copy_from_slice(blk);
@@ -715,10 +681,175 @@ impl ApfsVolume {
         }
         self.blocks[0..APFS_BLOCK_SIZE].copy_from_slice(&nxsb);
         self.xid = new_xid;
-        self.used_blocks = alloc_cursor;
+        self.used_blocks = high_water;
         self.btree_height = 2;
 
+        // Only AFTER `NXSB` is committed do we release old CoW extent blocks into Space Manager!
+        if !pending_reclaim.is_empty() {
+            self.reclaimed_blocks_total += pending_reclaim.len() as u64;
+            self.reclaimed_pool.extend(pending_reclaim);
+        }
+
         Ok(new_xid)
+    }
+
+    /// Commits a crash-consistent Copy-on-Write (`CoW`, `xid -> xid + 1`) file create/overwrite transaction!
+    /// Reuses blocks from Space Manager `reclaimed_pool` when available, and recycles overwritten extents AFTER `NXSB` commit!
+    pub fn commit_write_file_cow(
+        &mut self,
+        path: &str,
+        data: Vec<u8>,
+        target_dev: Option<&dyn BlockDevice>,
+    ) -> Result<u64, ApfsError> {
+        let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if comps.is_empty() {
+            return Err(ApfsError::NotARegularFile);
+        }
+
+        let mut cur_dir = APFS_ROOT_DIR_OID;
+        for &dname in &comps[..comps.len() - 1] {
+            let key = (cur_dir, String::from(dname));
+            if let Some(&existing) = self.dir_entries.get(&key) {
+                cur_dir = existing;
+            } else {
+                let d_oid = self.next_oid;
+                self.next_oid += 1;
+                self.dir_entries.insert(key, d_oid);
+                self.inodes.insert(
+                    d_oid,
+                    ApfsInode {
+                        oid: d_oid,
+                        parent_id: cur_dir,
+                        mode: S_IFDIR | 0o755,
+                        size_bytes: 0,
+                    },
+                );
+                cur_dir = d_oid;
+            }
+        }
+
+        let fname = String::from(comps[comps.len() - 1]);
+        let file_oid = if let Some(&oid) = self.dir_entries.get(&(cur_dir, fname.clone())) {
+            oid
+        } else {
+            let oid = self.next_oid;
+            self.next_oid += 1;
+            self.dir_entries.insert((cur_dir, fname), oid);
+            oid
+        };
+
+        let data_blks = if data.is_empty() {
+            0usize
+        } else {
+            (data.len() + APFS_BLOCK_SIZE - 1) / APFS_BLOCK_SIZE
+        };
+
+        let total_needed = (data_blks as u64) + 8;
+        let avail_from_pool = self.reclaimed_pool.len() as u64;
+        let fresh_needed = total_needed.saturating_sub(avail_from_pool);
+        if self.used_blocks + fresh_needed > self.block_count {
+            return Err(ApfsError::NoSpace);
+        }
+
+        let new_xid = self.xid + 1;
+        let mut alloc_cursor = self.used_blocks;
+        let mut dirty_blocks: Vec<(u64, [u8; APFS_BLOCK_SIZE])> = Vec::new();
+
+        let pending_reclaim = self
+            .extents
+            .remove(&file_oid)
+            .map(|old| Self::collect_extent_blocks(&old))
+            .unwrap_or_default();
+
+        if data_blks > 0 {
+            let mut new_exts = Vec::new();
+            for i in 0..data_blks {
+                let blk_pa = self.alloc_cow_block(&mut alloc_cursor)?;
+                let mut dblk = [0u8; APFS_BLOCK_SIZE];
+                let s = i * APFS_BLOCK_SIZE;
+                let e = (s + APFS_BLOCK_SIZE).min(data.len());
+                dblk[..e - s].copy_from_slice(&data[s..e]);
+                dirty_blocks.push((blk_pa, dblk));
+                new_exts.push(FileExtent {
+                    logical_off: (i * APFS_BLOCK_SIZE) as u64,
+                    length_bytes: APFS_BLOCK_SIZE as u64,
+                    phys_block: blk_pa,
+                });
+            }
+            self.extents.insert(file_oid, new_exts);
+        }
+
+        self.inodes.insert(
+            file_oid,
+            ApfsInode {
+                oid: file_oid,
+                parent_id: cur_dir,
+                mode: S_IFREG | 0o644,
+                size_bytes: data.len() as u64,
+            },
+        );
+
+        self.commit_metadata_tree_cow(
+            new_xid,
+            &mut alloc_cursor,
+            dirty_blocks,
+            pending_reclaim,
+            target_dev,
+        )
+    }
+
+    /// Commits a Copy-on-Write file deletion (`unlink`) transaction and recycles the file's
+    /// physical data extent blocks into the Space Manager `reclaimed_pool`!
+    pub fn commit_unlink_file_cow(
+        &mut self,
+        path: &str,
+        target_dev: Option<&dyn BlockDevice>,
+    ) -> Result<u64, ApfsError> {
+        let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if comps.is_empty() {
+            return Err(ApfsError::NotFound);
+        }
+
+        let mut cur_dir = APFS_ROOT_DIR_OID;
+        for &dname in &comps[..comps.len() - 1] {
+            cur_dir = *self
+                .dir_entries
+                .get(&(cur_dir, String::from(dname)))
+                .ok_or(ApfsError::NotFound)?;
+        }
+        let fname = String::from(comps[comps.len() - 1]);
+        let file_oid = *self
+            .dir_entries
+            .get(&(cur_dir, fname.clone()))
+            .ok_or(ApfsError::NotFound)?;
+
+        let ino = self.inodes.get(&file_oid).ok_or(ApfsError::NotFound)?;
+        if (ino.mode & 0o170000) != S_IFREG {
+            return Err(ApfsError::NotARegularFile);
+        }
+
+        let fresh_needed = 8u64.saturating_sub(self.reclaimed_pool.len() as u64);
+        if self.used_blocks + fresh_needed > self.block_count {
+            return Err(ApfsError::NoSpace);
+        }
+
+        self.dir_entries.remove(&(cur_dir, fname));
+        self.inodes.remove(&file_oid);
+        let pending_reclaim = self
+            .extents
+            .remove(&file_oid)
+            .map(|old| Self::collect_extent_blocks(&old))
+            .unwrap_or_default();
+
+        let new_xid = self.xid + 1;
+        let mut alloc_cursor = self.used_blocks;
+        self.commit_metadata_tree_cow(
+            new_xid,
+            &mut alloc_cursor,
+            Vec::new(),
+            pending_reclaim,
+            target_dev,
+        )
     }
 
     pub fn export_all_files(&self) -> Result<Vec<(String, Vec<u8>)>, ApfsError> {
@@ -886,7 +1017,6 @@ impl ApfsImageBuilder {
         write_obj_header_and_sign(&mut disk[5], 5, self.xid, OBJECT_TYPE_BTREE);
 
         if self.multilevel_btree {
-            // Block 6 = Root Index Node (`level = 1`), Block 7 = Leaf 0 (Inodes), Block 8 = Leaf 1 (DirRecs + Extents)
             let mut cur7 = 56usize;
             let mut nk7 = 0u32;
             let mut first_k7 = [0u8; 8];
@@ -998,7 +1128,9 @@ impl ApfsImageBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rxnu_storage::{build_gpt_disk_with_apfs_partition, parse_gpt_from_device, PartitionSlice, RamBlockDevice};
+    use rxnu_storage::{
+        build_gpt_disk_with_apfs_partition, parse_gpt_from_device, PartitionSlice, RamBlockDevice,
+    };
 
     #[test]
     fn test_apfs_mount_fletcher64_and_nested_read() {
@@ -1059,7 +1191,6 @@ mod tests {
             .unwrap();
         assert_eq!(new_xid, 201);
 
-        // Cold re-mount from `PartitionSlice`!
         let remounted = ApfsVolume::mount_from_block_device(part.as_ref()).unwrap();
         assert_eq!(remounted.transaction_xid(), 201);
         assert_eq!(remounted.btree_height(), 2);
@@ -1070,6 +1201,59 @@ mod tests {
         assert_eq!(
             remounted.read_file("/etc/motd").unwrap(),
             b"Welcome to RXNU APFS M7!\n"
+        );
+    }
+
+    #[test]
+    fn test_apfs_space_manager_unlink_and_block_reuse() {
+        let mut b = ApfsImageBuilder::new_multilevel("NvmeWorkHD", 400);
+        b.add_file("/etc/nvme.conf", b"NVME_QUEUE_DEPTH=16\n".to_vec());
+        let apfs_img = b.build();
+
+        let gpt_img = build_gpt_disk_with_apfs_partition("RXNU NvmeWorkHD", &apfs_img, 64);
+        let ram_disk = RamBlockDevice::from_bytes(gpt_img);
+        let gpt = parse_gpt_from_device(ram_disk.as_ref()).unwrap();
+        let part = PartitionSlice::new(
+            ram_disk.clone(),
+            gpt.partitions[0].first_lba,
+            gpt.partitions[0].last_lba,
+        )
+        .unwrap();
+
+        let mut vol = ApfsVolume::mount_from_block_device(part.as_ref()).unwrap();
+        // Write a 2-block (8KiB) temporary file, then unlink it so Space Manager reclaims 2 blocks!
+        vol.commit_write_file_cow("/tmp/scratch.bin", vec![0xAB; 6000], Some(part.as_ref()))
+            .unwrap();
+        assert_eq!(vol.list_directory("/tmp").unwrap().len(), 1);
+
+        vol.commit_unlink_file_cow("/tmp/scratch.bin", Some(part.as_ref()))
+            .unwrap();
+        assert_eq!(vol.read_file("/tmp/scratch.bin").err(), Some(ApfsError::NotFound));
+        let (pool_len, reclaimed, reused_before) = vol.space_manager_stats();
+        assert_eq!(pool_len, 2);
+        assert_eq!(reclaimed, 2);
+        assert_eq!(reused_before, 0);
+
+        // Write a new file — Space Manager MUST recycle the 2 reclaimed blocks!
+        vol.commit_write_file_cow(
+            "/var/log/nvme_audit.log",
+            b"NVME_COW_REUSED_BLOCKS_OK".to_vec(),
+            Some(part.as_ref()),
+        )
+        .unwrap();
+        let (pool_after, _, reused_after) = vol.space_manager_stats();
+        assert_eq!(pool_after, 0);
+        assert_eq!(reused_after, 2);
+
+        let cold = ApfsVolume::mount_from_block_device(part.as_ref()).unwrap();
+        assert_eq!(cold.transaction_xid(), 403);
+        assert_eq!(
+            cold.read_file("/var/log/nvme_audit.log").unwrap(),
+            b"NVME_COW_REUSED_BLOCKS_OK"
+        );
+        assert_eq!(
+            cold.read_file("/etc/nvme.conf").unwrap(),
+            b"NVME_QUEUE_DEPTH=16\n"
         );
     }
 
@@ -1087,6 +1271,23 @@ mod tests {
         }
         if let Ok(out_path) = std::env::var("RXNU_WRITE_M7_DISK") {
             std::fs::write(out_path, &gpt_disk).expect("write M7 SATA GPT disk image");
+        }
+    }
+
+    #[test]
+    fn test_generate_m12_qemu_nvme_disk_image() {
+        let mut b = ApfsImageBuilder::new_multilevel("NvmeWorkHD", 400);
+        b.add_file(
+            "/etc/nvme.conf",
+            b"STORAGE_BACKEND=PCIE_NVME_VTD_DID3_MSIX32_M12\n".to_vec(),
+        );
+        let apfs_img = b.build();
+        let mut gpt_disk = build_gpt_disk_with_apfs_partition("RXNU NvmeWorkHD", &apfs_img, 96);
+        if gpt_disk.len() < 8192 * 512 {
+            gpt_disk.resize(8192 * 512, 0); // 4 MiB NVMe Namespace 1 image
+        }
+        if let Ok(out_path) = std::env::var("RXNU_WRITE_M12_NVME_DISK") {
+            std::fs::write(out_path, &gpt_disk).expect("write M12 NVMe GPT disk image");
         }
     }
 }

@@ -2,7 +2,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! `rxnu-kernel` (v1.1.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v1.2.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use bus_pcie::{enable_pcie_msi_for_device, enumerate_pcie_ecam, PciBus, PciRkextKernelApi};
 use drv_gop_fb::register_gop_framebuffer;
 use drv_hid_input::{VirtioHidDriver, HID_EV_KEY, HID_EV_REL, KEY_R, KEY_X, REL_X, VIRTIO_HID_IOVA_BASE};
+use drv_nvme::{NvmeDriver, NVME_IOVA_BASE, NVME_MSIX_VECTOR};
 use drv_virtio_net::{VirtioNetController, VirtioNetDriver, VIRTIO_NET_IOVA_BASE};
 use rxnu_hal::iommu::{probe_acpi_dmar, IntelVtdEngine, DEFAULT_VTD_REG_PHYS};
 use rio_kit::{
@@ -39,7 +40,7 @@ use rxnu_bsd::user_images::{
     LAUNCHD_STDOUT_BANNER, PATH_IOKIT_DIAG, PATH_LAUNCHD, PATH_LAUNCHD_GFX_PLIST,
     M8_STDOUT_BANNER, PATH_M8_POSIX_SUITE, PATH_PREEMPT_WORKER, PREEMPT_TOKEN_MULTIPLIER, SHARED_CACHE_TAG_MAGIC, USER_STDOUT_BANNER,
 };
-use rxnu_bsd::vfs::{FdTable, RamFs, O_RDONLY, SEEK_SET};
+use rxnu_bsd::vfs::{FdTable, RamFs, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, SEEK_SET};
 use rxnu_hal::apic::{
     deliver_pending_irqs, init_bsp_lapic_and_smp, last_ap_apic_id, msi_dispatch_count,
     msi_vector_count, online_cpu_count, register_ap_work_callback, register_msi_handler,
@@ -197,7 +198,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v1.1.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v1.2.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -238,13 +239,16 @@ fn kernel_main(ctx: &HalContext) -> ! {
     let usr_vol = run_m9_verification_suite(&registry, &mig_server);
 
     kprintln!("\n--- [Phase 10] Stage M10 Intel VT-d IOMMU, PCIe VirtIO-Net, TCP/IP BSD Sockets & HID Input Suite ---");
-    let nic = run_m10_verification_suite(ctx, &registry, &pci_mgr, &mig_server, &usr_vol);
+    let (nic, vtd) = run_m10_verification_suite(ctx, &registry, &pci_mgr, &mig_server, &usr_vol);
 
     kprintln!("\n--- [Phase 11] Stage M11 Symmetric SMP Work-Stealing, SleepMutex/WaitQueue & MSI-X Async I/O Suite ---");
     run_m11_verification_suite(&nic);
 
+    kprintln!("\n--- [Phase 12] Stage M12 PCIe NVMe 1.4 Multi-Queue Storage, APFS Space Manager & VFS UBC Suite ---");
+    run_m12_verification_suite(&pci_mgr, &vtd);
+
     kprintln!("================================================================");
-    kprintln!("[M11 COMPLETE] Stage M1..M11 verified (Per-CPU Work-Stealing, SleepMutex & PCIe MSI-X Async I/O)!");
+    kprintln!("[M12 COMPLETE] Stage M1..M12 verified (PCIe NVMe 1.4, APFS Space Manager & VFS UBC Cache)!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
 }
@@ -980,7 +984,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 1.1.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 1.2.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -1902,7 +1906,7 @@ fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: &Arc<IokitM
 
     // --- [M9 TEST 3/5] `execve` Dynamic Linking (`LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS`) in Isolated `CR3` ---
     let frames_before = allocated_frame_count();
-    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 1.1.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
+    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 1.2.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
     let syscalls_snapshot = {
         let rxsh_proc = BsdProcess::spawn_isolated_cr3(401, 501, Arc::clone(&m9_vfs))
             .expect("spawn isolated-CR3 PID 401 for /bin/rxsh");
@@ -1998,7 +2002,7 @@ fn run_m10_verification_suite(
     pci_mgr: &Arc<BusManager<PciBus>>,
     mig_server: &Arc<IokitMigServer>,
     usr_vol: &ApfsVolume,
-) -> Arc<VirtioNetController> {
+) -> (Arc<VirtioNetController>, Arc<IntelVtdEngine>) {
     // --- [M10 TEST 1/5] ACPI `DMAR` Discovery & Intel VT-d IOMMU Engine Init ---
     let rsdp_pa = ctx.boot_info().platform.acpi_rsdp_phys;
     let dmar = probe_acpi_dmar(rsdp_pa).expect("ACPI DMAR table must be present on Q35 + intel-iommu");
@@ -2160,7 +2164,7 @@ fn run_m10_verification_suite(
         frames_before,
         frames_after
     );
-    nic
+    (nic, vtd)
 }
 
 static GLOBAL_SMP_STEAL_ENGINE: SmpWorkStealingEngine = SmpWorkStealingEngine::new(2);
@@ -2293,5 +2297,159 @@ fn run_m11_verification_suite(nic: &Arc<VirtioNetController>) {
         "[M11 PASS 4/4] Hardware MSI-X Vector 0x31 fired (count={}) -> woke KernelExecutor Future & drained {}B RX frame!",
         irq_cnt,
         rx_bytes
+    );
+}
+
+fn run_m12_verification_suite(
+    pci_mgr: &Arc<BusManager<PciBus>>,
+    vtd: &Arc<IntelVtdEngine>,
+) {
+    // --- [M12 TEST 1/4] Hot-Bind `drv-nvme` (`Class 01:08:02`) Under Active Intel VT-d (`DID=3`) & MSI-X (`Vector 0x32`) ---
+    let baseline_nvme_irqs = msi_vector_count(NVME_MSIX_VECTOR);
+    let nvme_drv = NvmeDriver::new(Arc::clone(vtd));
+    assert_eq!(
+        pci_mgr.register_driver(nvme_drv.clone()),
+        1,
+        "must bind QEMU PCIe NVMe controller (Class 01:08:02)"
+    );
+    let nvme = nvme_drv.controller().expect("NvmeController active");
+    assert_eq!(nvme.serial(), "RXNU-NVME-12");
+    assert_eq!(nvme.total_sectors(), 8192);
+    let fsts0 = vtd.fault_status().unwrap();
+    assert_eq!(fsts0 & 0x3, 0, "VT-d FSTS must report 0 faults during NVMe Admin Identify + Create I/O SQ/CQ");
+    kprintln!(
+        "[M12 PASS 1/4] Bound PCIe NVMe {:02x}:{:02x}.{} (v0x{:x}, model='{}', sn='{}', {} sectors, VT-d DID=3 IOVA=0x{:x}, MSI-X=0x{:x})",
+        nvme.bdf().bus,
+        nvme.bdf().device,
+        nvme.bdf().function,
+        nvme.version(),
+        nvme.model(),
+        nvme.serial(),
+        nvme.total_sectors(),
+        NVME_IOVA_BASE,
+        NVME_MSIX_VECTOR
+    );
+
+    // --- [M12 TEST 2/4] Live PCIe NVMe Namespace 1 GPT + Multi-Level APFS `'NvmeWorkHD'` Mount & MSI-X IRQ Audit ---
+    let gpt = parse_gpt_from_device(nvme.as_ref())
+        .expect("parse UEFI GPT over live PCIe NVMe Namespace 1");
+    assert_eq!(gpt.partitions.len(), 1);
+    assert_eq!(gpt.partitions[0].name, "RXNU NvmeWorkHD");
+    assert!(gpt.partitions[0].is_apple_apfs());
+
+    let nvme_part = PartitionSlice::new(
+        nvme.clone() as Arc<dyn BlockDevice>,
+        gpt.partitions[0].first_lba,
+        gpt.partitions[0].last_lba,
+    )
+    .expect("create NVMe APFS PartitionSlice");
+
+    let mut nvme_vol = ApfsVolume::mount_from_block_device(nvme_part.as_ref())
+        .expect("mount 2-level APFS NvmeWorkHD from PCIe NVMe");
+    assert_eq!(nvme_vol.volume_name(), "NvmeWorkHD");
+    assert_eq!(nvme_vol.transaction_xid(), 400);
+    assert_eq!(nvme_vol.btree_height(), 2);
+    assert_eq!(
+        nvme_vol.read_file("/etc/nvme.conf").unwrap(),
+        b"STORAGE_BACKEND=PCIE_NVME_VTD_DID3_MSIX32_M12\n"
+    );
+    deliver_pending_irqs();
+    let nvme_irqs = msi_vector_count(NVME_MSIX_VECTOR);
+    assert!(
+        nvme_irqs > baseline_nvme_irqs,
+        "NVMe I/O CQ #1 completion must assert MSI-X Vector 0x32 (irqs={})",
+        nvme_irqs
+    );
+    kprintln!(
+        "[M12 PASS 2/4] Mounted GPT+APFS '{}' (xid=400, height=2) over PCIe NVMe I/O Queue #1 (MSI-X 0x32 count={})",
+        nvme_vol.volume_name(),
+        nvme_irqs
+    );
+
+    // --- [M12 TEST 3/4] APFS Space Manager CoW Write -> Unlink Block Reclamation -> Reuse -> Cold NVMe Re-Mount ---
+    let xid1 = nvme_vol
+        .commit_write_file_cow(
+            "/tmp/nvme_scratch.bin",
+            vec![0xCD; 6000],
+            Some(nvme_part.as_ref()),
+        )
+        .expect("write 2-block scratch file on NVMe APFS");
+    assert_eq!(xid1, 401);
+    assert_eq!(nvme_vol.list_directory("/tmp").unwrap().len(), 1);
+
+    let xid2 = nvme_vol
+        .commit_unlink_file_cow("/tmp/nvme_scratch.bin", Some(nvme_part.as_ref()))
+        .expect("unlink scratch file & reclaim 2 blocks");
+    assert_eq!(xid2, 402);
+    let (pool_avail, reclaimed_total, _) = nvme_vol.space_manager_stats();
+    assert_eq!(pool_avail, 2);
+    assert_eq!(reclaimed_total, 2);
+
+    let audit_msg = b"NVME_SPACE_MANAGER_REUSED_EXTENT_XID_403\n".to_vec();
+    let xid3 = nvme_vol
+        .commit_write_file_cow(
+            "/var/log/nvme_reused.log",
+            audit_msg.clone(),
+            Some(nvme_part.as_ref()),
+        )
+        .expect("commit reused-block CoW transaction to NVMe");
+    assert_eq!(xid3, 403);
+    let (_, _, reused_total) = nvme_vol.space_manager_stats();
+    assert_eq!(reused_total, 2, "Space Manager must recycle both reclaimed physical blocks");
+    drop(nvme_vol);
+
+    let cold_vol = ApfsVolume::mount_from_block_device(nvme_part.as_ref())
+        .expect("cold re-mount NvmeWorkHD from physical PCIe NVMe");
+    assert_eq!(cold_vol.transaction_xid(), 403);
+    assert_eq!(cold_vol.read_file("/tmp/nvme_scratch.bin").err(), Some(ApfsError::NotFound));
+    assert_eq!(cold_vol.read_file("/var/log/nvme_reused.log").unwrap(), audit_msg);
+    let (nvme_rd, nvme_wr) = nvme.io_counters();
+    assert_eq!(vtd.fault_status().unwrap() & 0x3, 0);
+    kprintln!(
+        "[M12 PASS 3/4] APFS Space Manager reclaimed=2 & reused=2 blocks -> cold NVMe re-mount verified xid=403 (NVMe RD={}, WR={}, VT-d FSTS=0)",
+        nvme_rd,
+        nvme_wr
+    );
+
+    // --- [M12 TEST 4/4] VFS Mutable Regular Files & 4KiB Unified Buffer Cache (`UBC`) Coherence ---
+    let m12_vfs = RamFs::new(false);
+    let mounted = m12_vfs.mount_apfs_volume(&cold_vol, false).unwrap();
+    assert_eq!(mounted, 2);
+    let mut fds = FdTable::new_with_stdio(Arc::clone(&m12_vfs));
+
+    let log_fd = fds
+        .open("/Volumes/NvmeWorkHD/var/log/nvme_reused.log", O_RDWR)
+        .unwrap();
+    let mut rbuf = [0u8; 64];
+    let n1 = fds.read(log_fd, &mut rbuf).unwrap();
+    assert_eq!(&rbuf[..n1], audit_msg.as_slice());
+    fds.lseek(log_fd, 0, SEEK_SET).unwrap();
+    let n2 = fds.read(log_fd, &mut rbuf).unwrap();
+    assert_eq!(n1, n2);
+    let (hits_before, misses_before, _) = m12_vfs.ubc.stats();
+    assert_eq!((hits_before, misses_before), (1, 1));
+
+    let mfd = fds
+        .open("/tmp/ubc_live.txt", O_CREAT | O_RDWR | O_TRUNC)
+        .unwrap();
+    fds.write(mfd, b"UBC_COHERENT_V1").unwrap();
+    fds.lseek(mfd, 0, SEEK_SET).unwrap();
+    let mut mbuf = [0u8; 15];
+    assert_eq!(fds.read(mfd, &mut mbuf).unwrap(), 15);
+    assert_eq!(&mbuf, b"UBC_COHERENT_V1");
+    fds.lseek(mfd, 0, SEEK_SET).unwrap();
+    fds.write(mfd, b"UBC_COHERENT_V2").unwrap();
+    fds.lseek(mfd, 0, SEEK_SET).unwrap();
+    assert_eq!(fds.read(mfd, &mut mbuf).unwrap(), 15);
+    assert_eq!(&mbuf, b"UBC_COHERENT_V2");
+    let (hits, misses, invs) = m12_vfs.ubc.stats();
+    assert!(hits >= 1 && misses >= 2 && invs >= 1);
+    fds.close(log_fd).unwrap();
+    fds.close(mfd).unwrap();
+    kprintln!(
+        "[M12 PASS 4/4] Verified VFS mutable regular files & 4KiB UBC coherence (hits={}, misses={}, invalidations={})",
+        hits,
+        misses,
+        invs
     );
 }

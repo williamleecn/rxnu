@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 
 //! `rxnu-bsd` — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
-//! modular `RamFs` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`, 64-bit `Mach-O` + `/usr/lib/dyld`,
-//! `dyld` Shared Region (`#294`/`#536`), and multi-process `posix_spawn` (`#244`) + `wait4` (`#7`).
+//! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
+//! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region (`#294`/`#536`), and multi-process `posix_spawn`/`fork`/`wait4`.
 
 extern crate alloc;
 
@@ -17,6 +17,7 @@ pub mod sched;
 pub mod shared_region;
 pub mod signal;
 pub mod syscall;
+pub mod ubc;
 pub mod user_images;
 pub mod vfs;
 
@@ -102,7 +103,6 @@ mod tests {
 
     #[test]
     fn test_kqueue_qos_user_and_machport_and_apfs_mount() {
-        // 1. Mount Macintosh HD APFS volume into RamFs
         let apfs_img = build_macintosh_hd_apfs_container();
         let vol = ApfsVolume::mount_container_volume0(apfs_img).unwrap();
         let vfs = RamFs::new(false);
@@ -111,7 +111,6 @@ mod tests {
         assert!(vfs.read_file_bytes("/sbin/launchd").is_ok());
         assert!(vfs.read_file_bytes("/Volumes/MacintoshHD/sbin/gfx_compositor").is_ok());
 
-        // 2. Verify 72-byte `kevent_qos_s` on `EVFILT_USER` + `EVFILT_MACHPORT`!
         let mut ipc = IpcSpace::new(1);
         let port = ipc.allocate_receive_port();
         let kq = KqueueInstance::new();
@@ -136,7 +135,6 @@ mod tests {
         ];
         assert!(kq.process_qos_changes_and_poll(&ipc, &reg, 4).is_empty());
 
-        // Queue a Mach message on `port` and trigger `EVFILT_USER`!
         ipc.post_message(
             port,
             MachMessage {
@@ -195,7 +193,6 @@ mod tests {
         use super::macho::*;
         use rxnu_mach::vm::{TaskVmSpace, VmProt};
 
-        // 1. Encode & lookup ULEB128 `LC_DYLD_EXPORTS_TRIE`
         let trie = encode_exports_trie(&[
             ("_write", 0x240),
             ("_puts", 0x310),
@@ -211,9 +208,7 @@ mod tests {
         );
         assert_eq!(lookup_exports_trie(&trie, "_nonexistent").unwrap(), None);
 
-        // 2. Construct a `LC_DYLD_CHAINED_FIXUPS` blob with 1 Bind (`_puts` + 0) at +0x00 and 1 Rebase (`0x1_0000_0440`) at +0x08!
         let mut cf = alloc::vec::Vec::new();
-        // header (28 bytes): fixups_version=0, starts_offset=28, imports_offset=64, symbols_offset=68, imports_count=1, imports_format=1, symbols_format=0
         cf.extend_from_slice(&0u32.to_le_bytes());
         cf.extend_from_slice(&28u32.to_le_bytes());
         cf.extend_from_slice(&64u32.to_le_bytes());
@@ -223,14 +218,11 @@ mod tests {
         cf.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(cf.len(), 28);
 
-        // starts_in_image at 28: seg_count=2, seg_info_offset=[0, 12] -> total 12 bytes (28..40)
         cf.extend_from_slice(&2u32.to_le_bytes());
         cf.extend_from_slice(&0u32.to_le_bytes());
         cf.extend_from_slice(&12u32.to_le_bytes());
         assert_eq!(cf.len(), 40);
 
-        // starts_in_segment at 40 (24 bytes -> 40..64):
-        // size=24, page_size=4096, pointer_format=2 (DYLD_CHAINED_PTR_64), segment_offset=0x1000, max_valid=0, page_count=1, page_start[0]=0
         cf.extend_from_slice(&24u32.to_le_bytes());
         cf.extend_from_slice(&4096u16.to_le_bytes());
         cf.extend_from_slice(&DYLD_CHAINED_PTR_64.to_le_bytes());
@@ -240,19 +232,15 @@ mod tests {
         cf.extend_from_slice(&0u16.to_le_bytes());
         assert_eq!(cf.len(), 64);
 
-        // imports[0] at 64: lib_ordinal=1, weak=0, name_offset=1 -> `(1 << 9) | 1`
         let imp0: u32 = (1u32 << 9) | 1u32;
         cf.extend_from_slice(&imp0.to_le_bytes());
-        // symbols at 68: `\0_puts\0`
         cf.extend_from_slice(b"\0_puts\0\0");
 
         let mut vm = TaskVmSpace::new(false);
         let exe_hdr_va = 0x0000_0001_0001_0000u64;
         let exe_slide = 0x0001_0000u64;
         let mut data_page = alloc::vec![0u8; 4096];
-        // Slot 0 (+0x00): Bind ord=0 (`_puts`), next=2 (`+8` bytes), bit63=1
         let bind_slot: u64 = (1u64 << 63) | (2u64 << 51) | 0u64;
-        // Slot 1 (+0x08): Rebase target=`0x0001_0000_0440`, next=0, bit63=0
         let rebase_slot: u64 = 0x0001_0000_0440u64;
         data_page[0..8].copy_from_slice(&bind_slot.to_le_bytes());
         data_page[8..16].copy_from_slice(&rebase_slot.to_le_bytes());
@@ -305,7 +293,6 @@ mod tests {
         let vfs = RamFs::new(false);
         let mut fds = FdTable::new_with_stdio(Arc::clone(&vfs));
 
-        // 1. TCP Socket + kqueue EVFILT_READ / EVFILT_WRITE
         let srv_sid = vfs.net_stack.socket(AF_INET, SOCK_STREAM).unwrap();
         let _srv_fd = fds.alloc_socket_fd(srv_sid).unwrap();
         let addr = SockAddrIn {
@@ -347,7 +334,6 @@ mod tests {
         };
         assert_eq!(ready.len(), 2);
 
-        // 2. `/dev/hid0` event delivery & readback
         vfs.default_hid.push_event(HID_EV_KEY, KEY_R, 1);
         let hid_fd = fds.open("/dev/hid0", O_RDONLY).unwrap();
         assert_eq!(fds.poll_fd_readiness(hid_fd), (16, false));
@@ -355,5 +341,36 @@ mod tests {
         assert_eq!(fds.read(hid_fd, &mut hbuf).unwrap(), 16);
         assert_eq!(u16::from_le_bytes([hbuf[8], hbuf[9]]), HID_EV_KEY);
         assert_eq!(u16::from_le_bytes([hbuf[10], hbuf[11]]), KEY_R);
+    }
+
+    #[test]
+    fn test_ubc_cache_hits_and_mutable_regular_file_invalidation() {
+        let vfs = RamFs::new(false);
+        let mut fds = FdTable::new_with_stdio(Arc::clone(&vfs));
+
+        let wfd = fds.open("/tmp/ubc_test.txt", O_CREAT | O_RDWR | O_TRUNC).unwrap();
+        assert_eq!(fds.write(wfd, b"ALPHA_V1").unwrap(), 8);
+        fds.lseek(wfd, 0, SEEK_SET).unwrap();
+
+        let mut buf = [0u8; 8];
+        assert_eq!(fds.read(wfd, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, b"ALPHA_V1");
+        let (hits1, misses1, _) = vfs.ubc.stats();
+        assert_eq!((hits1, misses1), (0, 1));
+
+        // Second read hits UBC 4KiB page cache!
+        fds.lseek(wfd, 0, SEEK_SET).unwrap();
+        assert_eq!(fds.read(wfd, &mut buf).unwrap(), 8);
+        let (hits2, misses2, _) = vfs.ubc.stats();
+        assert_eq!((hits2, misses2), (1, 1));
+
+        // Overwrite invalidates cached UBC page so subsequent read observes fresh data!
+        fds.lseek(wfd, 0, SEEK_SET).unwrap();
+        assert_eq!(fds.write(wfd, b"BRAVO_V2").unwrap(), 8);
+        fds.lseek(wfd, 0, SEEK_SET).unwrap();
+        assert_eq!(fds.read(wfd, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, b"BRAVO_V2");
+        let (_, _, invs) = vfs.ubc.stats();
+        assert!(invs >= 1);
     }
 }

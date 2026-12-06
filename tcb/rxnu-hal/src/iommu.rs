@@ -382,6 +382,31 @@ impl IntelVtdEngine {
             core::ptr::write_volatile((ctx_entry_va + 8) as *mut u64, ctx_hi);
             core::ptr::write_volatile(ctx_entry_va as *mut u64, ctx_lo);
         }
+        drop(ctx_list);
+        if self.is_translation_enabled().unwrap_or(false) {
+            self.flush_caches()?;
+        }
+        Ok(())
+    }
+
+    pub fn flush_caches(&self) -> Result<(), HalError> {
+        self.mmio
+            .write_u64(VTD_CCMD_REG, (1u64 << 63) | (1u64 << 61))?;
+        for _ in 0..100_000 {
+            if (self.mmio.read_u64(VTD_CCMD_REG)? & (1u64 << 63)) == 0 {
+                break;
+            }
+        }
+        let iro_off = (((self.ecap >> 8) & 0x3FF) as usize) * 16 + 8;
+        if iro_off + 8 <= 4096 {
+            self.mmio
+                .write_u64(iro_off, (1u64 << 63) | (1u64 << 60))?;
+            for _ in 0..100_000 {
+                if (self.mmio.read_u64(iro_off)? & (1u64 << 63)) == 0 {
+                    break;
+                }
+            }
+        }
         Ok(())
     }
 
