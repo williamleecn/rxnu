@@ -1,0 +1,11 @@
+[package]
+name = "bus-pcie"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe Rust PCIe ECAM bus enumerator and IOPCIDevice provider for RXNU rio-kit"
+
+[dependencies]
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-osserialize = { path = "../../kernel/rxnu-osserialize" }
+rio-kit = { path = "../../kernel/rio-kit" }

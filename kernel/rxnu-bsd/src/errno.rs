@@ -1,0 +1,48 @@
+//! Exact Darwin / XNU BSD `errno` constants (`xnu/bsd/sys/errno.h`).
+
+use rxnu_mach::KernReturn;
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Errno {
+    Eperm = 1,
+    Enoent = 2,
+    Esrch = 3,
+    Eio = 5,
+    Enoexec = 8,
+    Ebadf = 9,
+    Enomem = 12,
+    Eacces = 13,
+    Efault = 14,
+    Eexist = 17,
+    Enodev = 19,
+    Enotdir = 20,
+    Eisdir = 21,
+    Einval = 22,
+    Emfile = 24,
+    Enospc = 28,
+    Espipe = 29,
+    Enametoolong = 63,
+    Enosys = 78,
+}
+
+impl Errno {
+    #[inline]
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
+
+    pub const fn from_kern_return(kr: KernReturn) -> Self {
+        match kr {
+            KernReturn::InvalidAddress => Self::Efault,
+            KernReturn::ProtectionFailure => Self::Eacces,
+            KernReturn::NoSpace | KernReturn::ResourceShortage => Self::Enomem,
+            KernReturn::InvalidArgument | KernReturn::InvalidValue => Self::Einval,
+            KernReturn::InvalidName | KernReturn::InvalidRight => Self::Ebadf,
+            KernReturn::NotSupported => Self::Enosys,
+            _ => Self::Eio,
+        }
+    }
+}
+
+pub type BsdResult<T> = Result<T, Errno>;

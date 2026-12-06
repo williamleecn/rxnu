@@ -1,0 +1,259 @@
+//! Bounds-checked MMIO region (`IoMem`), dynamic uncacheable MMIO mapper, and `DmaCoherent<T>`.
+
+use crate::mm::{
+    alloc_frame, dealloc_frame, direct_map_limit, PagePerms, PhysFrame, KERNEL_PMAP, PAGE_SIZE,
+};
+use crate::HalError;
+use core::sync::atomic::{AtomicU64, Ordering};
+use rxnu_boot_proto::PHYS_DIRECT_MAP_BASE;
+
+/// Dedicated kernel virtual address window for uncacheable (`PCD|PWT|NX`) PCIe ECAM & BAR MMIO mappings.
+const MMIO_VM_BASE: u64 = 0xFFFF_FF00_0000_0000;
+const MMIO_VM_LIMIT: u64 = 0xFFFF_FF7F_0000_0000;
+static NEXT_MMIO_VADDR: AtomicU64 = AtomicU64::new(MMIO_VM_BASE);
+
+/// Marker trait for plain-old-data types safe for DMA / MMIO transfer.
+///
+/// # Safety
+/// Implementors must be `Copy + 'static` with no pointers or invalid bit patterns.
+pub unsafe trait Pod: Copy + Send + Sync + 'static {}
+
+unsafe impl Pod for u8 {}
+unsafe impl Pod for u16 {}
+unsafe impl Pod for u32 {}
+unsafe impl Pod for u64 {}
+unsafe impl Pod for usize {}
+unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
+
+/// Capability-checked MMIO / device register window.
+pub struct IoMem {
+    base_vaddr: usize,
+    size_bytes: usize,
+    owned_backing: Option<PhysFrame>,
+    mmio_unmap_range: Option<(u64, usize)>,
+}
+
+// SAFETY: `IoMem` represents a fixed MMIO or pinned physical window; register accesses are volatile.
+unsafe impl Send for IoMem {}
+unsafe impl Sync for IoMem {}
+
+impl IoMem {
+    /// Dynamically maps any 32-bit or 64-bit physical MMIO range (PCIe ECAM or device BAR, even > 4 GiB)
+    /// with hardware uncacheable (`PCD | PWT | NX`) page attributes.
+    pub fn map_mmio(phys_addr: u64, size_bytes: usize) -> Result<Self, HalError> {
+        let mut base_va = 0usize;
+        let mut page_va = 0u64;
+        let mut pages = 0usize;
+        #[cfg(not(feature = "rkext-guest"))]
+        let rc = kmod_shared_map_mmio(phys_addr, size_bytes, &mut base_va, &mut page_va, &mut pages);
+        #[cfg(feature = "rkext-guest")]
+        let rc = unsafe { __rxnu_sym_map_mmio(phys_addr, size_bytes, &mut base_va, &mut page_va, &mut pages) };
+        if rc != 0 {
+            return Err(HalError::InvalidArgument);
+        }
+        Ok(Self {
+            base_vaddr: base_va,
+            size_bytes,
+            owned_backing: None,
+            mmio_unmap_range: Some((page_va, pages)),
+        })
+    }
+
+    /// Creates a sub-window view or direct-map window when already covered by the direct map.
+    pub fn from_phys_range(phys_addr: u64, size_bytes: usize) -> Result<Self, HalError> {
+        if size_bytes == 0 {
+            return Err(HalError::InvalidArgument);
+        }
+        let end = phys_addr
+            .checked_add(size_bytes as u64)
+            .ok_or(HalError::OutOfBounds)?;
+        if end > direct_map_limit() {
+            return Err(HalError::OutOfBounds);
+        }
+        Ok(Self {
+            base_vaddr: (PHYS_DIRECT_MAP_BASE + phys_addr) as usize,
+            size_bytes,
+            owned_backing: None,
+            mmio_unmap_range: None,
+        })
+    }
+
+    /// Allocates a real 4KiB physical frame wrapped as an `IoMem` window for deterministic self-tests.
+    pub fn alloc_ram_backed_test_window(size_bytes: usize) -> Result<Self, HalError> {
+        if size_bytes == 0 || size_bytes > PAGE_SIZE {
+            return Err(HalError::InvalidArgument);
+        }
+        let frame = alloc_frame()?;
+        let vaddr = frame.direct_map_vaddr() as usize;
+        Ok(Self {
+            base_vaddr: vaddr,
+            size_bytes,
+            owned_backing: Some(frame),
+            mmio_unmap_range: None,
+        })
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.size_bytes
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.size_bytes == 0
+    }
+
+    #[inline]
+    fn check_access(&self, offset: usize, width: usize) -> Result<usize, HalError> {
+        if (offset & (width - 1)) != 0 {
+            return Err(HalError::MisalignedAccess);
+        }
+        let end = offset.checked_add(width).ok_or(HalError::OutOfBounds)?;
+        if end > self.size_bytes {
+            return Err(HalError::OutOfBounds);
+        }
+        Ok(self.base_vaddr + offset)
+    }
+
+    pub fn read_u8(&self, offset: usize) -> Result<u8, HalError> {
+        let addr = self.check_access(offset, 1)?;
+        Ok(unsafe { core::ptr::read_volatile(addr as *const u8) })
+    }
+
+    pub fn read_u16(&self, offset: usize) -> Result<u16, HalError> {
+        let addr = self.check_access(offset, 2)?;
+        Ok(unsafe { core::ptr::read_volatile(addr as *const u16) })
+    }
+
+    pub fn read_u32(&self, offset: usize) -> Result<u32, HalError> {
+        let addr = self.check_access(offset, 4)?;
+        Ok(unsafe { core::ptr::read_volatile(addr as *const u32) })
+    }
+
+    pub fn write_u32(&self, offset: usize, val: u32) -> Result<(), HalError> {
+        let addr = self.check_access(offset, 4)?;
+        unsafe {
+            core::ptr::write_volatile(addr as *mut u32, val);
+        }
+        Ok(())
+    }
+
+    pub fn read_u64(&self, offset: usize) -> Result<u64, HalError> {
+        let addr = self.check_access(offset, 8)?;
+        Ok(unsafe { core::ptr::read_volatile(addr as *const u64) })
+    }
+
+    pub fn write_u64(&self, offset: usize, val: u64) -> Result<(), HalError> {
+        let addr = self.check_access(offset, 8)?;
+        unsafe {
+            core::ptr::write_volatile(addr as *mut u64, val);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for IoMem {
+    fn drop(&mut self) {
+        if let Some((vaddr_page, num_pages)) = self.mmio_unmap_range.take() {
+            #[cfg(not(feature = "rkext-guest"))]
+            kmod_shared_unmap_mmio(vaddr_page, num_pages);
+            #[cfg(feature = "rkext-guest")]
+            unsafe { __rxnu_sym_unmap_mmio(vaddr_page, num_pages); }
+        }
+        if let Some(frame) = self.owned_backing.take() {
+            dealloc_frame(frame);
+        }
+    }
+}
+
+/// Coherent DMA buffer backed by a dedicated zeroed physical frame.
+pub struct DmaCoherent<T: Pod> {
+    frame: Option<PhysFrame>,
+    iova: u64,
+    _marker: core::marker::PhantomData<T>,
+}
+
+impl<T: Pod> DmaCoherent<T> {
+    pub fn alloc_zeroed() -> Result<Self, HalError> {
+        if core::mem::size_of::<T>() > PAGE_SIZE || core::mem::align_of::<T>() > PAGE_SIZE {
+            return Err(HalError::InvalidArgument);
+        }
+        let frame = alloc_frame()?;
+        let iova = frame.phys_addr();
+        Ok(Self {
+            frame: Some(frame),
+            iova,
+            _marker: core::marker::PhantomData,
+        })
+    }
+
+    #[inline]
+    pub const fn iova(&self) -> u64 {
+        self.iova
+    }
+
+    pub fn read(&self) -> T {
+        let vaddr = self.frame.as_ref().unwrap().direct_map_vaddr() as *const T;
+        unsafe { core::ptr::read_volatile(vaddr) }
+    }
+
+    pub fn write(&mut self, value: T) {
+        let vaddr = self.frame.as_ref().unwrap().direct_map_vaddr() as *mut T;
+        unsafe {
+            core::ptr::write_volatile(vaddr, value);
+        }
+    }
+}
+
+impl<T: Pod> Drop for DmaCoherent<T> {
+    fn drop(&mut self) {
+        if let Some(f) = self.frame.take() {
+            dealloc_frame(f);
+        }
+    }
+}
+
+#[cfg(feature = "rkext-guest")]
+extern "sysv64" {
+    fn __rxnu_sym_map_mmio(phys: u64, size: usize, out_base_va: *mut usize, out_page_va: *mut u64, out_pages: *mut usize) -> i32;
+    fn __rxnu_sym_unmap_mmio(page_va: u64, pages: usize);
+}
+
+pub extern "sysv64" fn kmod_shared_map_mmio(
+    phys_addr: u64,
+    size_bytes: usize,
+    out_base_va: *mut usize,
+    out_page_va: *mut u64,
+    out_pages: *mut usize,
+) -> i32 {
+    if size_bytes == 0 {
+        return -1;
+    }
+    let phys_page = phys_addr & !0xFFFu64;
+    let page_offset = (phys_addr - phys_page) as usize;
+    let Some(total_len) = page_offset.checked_add(size_bytes) else { return -1; };
+    let num_pages = (total_len + PAGE_SIZE - 1) / PAGE_SIZE;
+    let span_bytes = (num_pages as u64) * (PAGE_SIZE as u64);
+    let vaddr_page = NEXT_MMIO_VADDR.fetch_add(span_bytes + PAGE_SIZE as u64, Ordering::Relaxed);
+    if vaddr_page + span_bytes > MMIO_VM_LIMIT {
+        return -1;
+    }
+    for i in 0..num_pages {
+        let off = (i as u64) * (PAGE_SIZE as u64);
+        if KERNEL_PMAP.map_4k(vaddr_page + off, phys_page + off, PagePerms::KERNEL_MMIO_UC).is_err() {
+            return -1;
+        }
+    }
+    unsafe {
+        *out_base_va = (vaddr_page as usize) + page_offset;
+        *out_page_va = vaddr_page;
+        *out_pages = num_pages;
+    }
+    0
+}
+
+pub extern "sysv64" fn kmod_shared_unmap_mmio(vaddr_page: u64, num_pages: usize) {
+    for i in 0..num_pages {
+        let _ = KERNEL_PMAP.unmap_4k(vaddr_page + (i as u64) * (PAGE_SIZE as u64));
+    }
+}

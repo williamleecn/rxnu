@@ -1,0 +1,12 @@
+[package]
+name = "rxnu-mig-iokit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% Safe Rust MIG 2800 (iokit) binary wire-protocol server & client codecs for RXNU"
+
+[dependencies]
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-osserialize = { path = "../rxnu-osserialize" }
+rxnu-mach = { path = "../rxnu-mach" }
+rio-kit = { path = "../rio-kit" }

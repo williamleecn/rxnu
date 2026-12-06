@@ -1,0 +1,6 @@
+[package]
+name = "rxnu-boot-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified boot handoff protocol between UEFI / OpenCore bootloaders and RXNU kernel"

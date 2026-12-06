@@ -1,0 +1,9 @@
+# Rust / Cargo build outputs & QEMU staging directories
+/target/
+**/*.rs.bk
+*.pdb
+
+# OS / Editor metadata
+.DS_Store
+*.swp
+*~

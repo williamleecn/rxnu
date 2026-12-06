@@ -1,0 +1,16 @@
+[package]
+name = "drv-q35-ahci-rkext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dynamically loaded #![forbid(unsafe_code)] .rkext PCIe driver for Intel ICH9 AHCI controller"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+rxnu-hal = { path = "../../tcb/rxnu-hal", features = ["rkext-guest"] }
+rxnu-osserialize = { path = "../../kernel/rxnu-osserialize" }
+rxnu-mach = { path = "../../kernel/rxnu-mach" }
+rio-kit = { path = "../../kernel/rio-kit" }
+bus-pcie = { path = "../bus-pcie" }

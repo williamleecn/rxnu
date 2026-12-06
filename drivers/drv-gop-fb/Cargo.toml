@@ -1,0 +1,12 @@
+[package]
+name = "drv-gop-fb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% Safe Rust (#![forbid(unsafe_code)]) AppleGOPFramebuffer / IOFramebuffer driver with IOConnectMapMemory64 user VRAM sharing"
+
+[dependencies]
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-osserialize = { path = "../../kernel/rxnu-osserialize" }
+rxnu-mach = { path = "../../kernel/rxnu-mach" }
+rio-kit = { path = "../../kernel/rio-kit" }

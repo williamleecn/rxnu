@@ -1,0 +1,9 @@
+[package]
+name = "rxnu-mach"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% Safe Rust generational Mach IPC Port, IpcSpace, TaskVmSpace, and Mach/MIG binary wire codec"
+
+[dependencies]
+rxnu-hal = { path = "../../tcb/rxnu-hal" }

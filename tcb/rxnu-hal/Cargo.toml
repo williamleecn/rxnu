@@ -1,0 +1,13 @@
+[package]
+name = "rxnu-hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal Trusted Computing Base (OSTD/HAL) isolating all unsafe hardware primitives for RXNU"
+
+[features]
+default = []
+rkext-guest = []
+
+[dependencies]
+rxnu-boot-proto = { path = "../../boot/rxnu-boot-proto" }

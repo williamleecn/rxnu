@@ -1,0 +1,96 @@
+# RXNU (`x86_64`) 全 Rust 内核与模块化驱动总蓝图及路线图
+
+## 1. 项目定位与核心设计决策
+
+**RXNU** 是面向 `x86_64` 架构从零构建的全 Rust 现代混合内核（对标重构 Apple XNU：Mach + BSD + IOKit），在彻底甩掉内核态历史 C/C++ 包袱的同时，对用户态保持原版 macOS 二进制级兼容。
+
+### 六大架构基石
+
+1. **用户层二进制级兼容（Mach-O + `IOKit.framework` 原生运行）**
+   - 完整保留 `x86_64` Syscall 分类编码（`%rax >> 24`：`0x01` Mach Trap、`0x02` BSD/POSIX、`0x03` Machine-Dependent）、用户态只读共享页 `Commpage`（`0x0000_7fff_ffe0_0000`）与 `dyld` 共享缓存映射（BSD `#294` / `#536`）。
+   - 完整实现 MIG `iokit` 子系统（编号 `2800`–`2890`，核心含 `2862` `io_service_open_extended`、`2863` `io_connect_map_memory_into_task`、`2865` `io_connect_method`、`2866` `io_connect_async_method`、`2872` `io_connect_method_var_output`、`2878`/`2881` 二进制属性与匹配查询）以及极低延迟寄存器直通入口 **Mach Trap `#100` (`iokit_user_client_trap`)**。
+   - 纯 Rust 实现 `OSSerialize`（XML 与 `kOSSerializeBinarySignature = 0x000000d3` 二进制格式）双向编解码，对外与 `IOKitUser` 无缝对话，对内不暴露任何 C++ 对象。
+
+2. **Framekernel 框内核安全隔离（借鉴 Asterinas OSTD）**
+   - 将所有 `unsafe` 硬件特权指令、页表管理、上下文切换、MMIO 映射、IOMMU/DMA 与异常恢复收敛在极小的可审计可信计算基 **`rxnu-hal`** 中。
+   - 上层 `rxnu-mach`、`rxnu-bsd`、`rio-kit` 驱动框架以及全部内置/动态驱动模块统一运行在 Ring 0，并在编译器级别强制开启 `#![forbid(unsafe_code)]`，兼顾微内核级内存安全与宏内核级零上下文切换性能。
+
+3. **无 C/C++ 包袱的编译期泛型驱动架构 `rio-kit`**
+   - 彻底废除 `libkern` C++ 运行时、`OSObject` 手工引用计数、`OSMetaClass` 虚表与 `OSDynamicCast`。
+   - 采用泛型 `Bus` Trait（关联 `Device` 与 `MatchRule`）与 `Driver<B: Bus>` Trait，在编译期消除跨总线类型误配。
+
+4. **热插拔生命周期安全（借鉴 Linux Rust `Devres` + `Revocable`）**
+   - 设备相关的 `IoMem` 与硬件资源统一封装进基于世代/RCU 读锁保护的 `Revocable<T>` 与 `Devres<T>`。当 PCIe/USB 外设发生热拔出或解绑时，底层同步吊销访问凭证，正在执行的读端安全排空，后续访问立即返回 `Err(HalError::Revoked)`，从根源消灭 Use-After-Free。
+
+5. **快慢双路径混合并发模型（替代 `IOWorkLoop` + `IOCommandGate`）**
+   - **同步零分配快径**：高频同步 `IOConnectCallMethod` 与 Trap `#100` 直接持 `RevocableGuard` 无锁执行（如写 NVMe/GPU Doorbell 寄存器）。
+   - **每设备无栈异步慢径**：耗时硬件探测、DMA 传输等待、MSI-X 中断下半部与 `IOConnectCallAsyncMethod` 统一运行在内核多核无栈 `async/await` 执行器上，完成后自动向用户态 `wake_port` 投递 `OSNotificationHeader64` 消息。
+
+6. **同工具链原生 `.rkext` ELF 动态驱动模块（借鉴 Theseus）**
+   - 绑定固定 `rustc` 工具链与 `rio-kit` 接口 AST 指纹（`ABI_FINGERPRINT`），支持编译期静态内置与运行期动态加载 `ET_REL` ELF64 `.rkext` 模块，经白名单符号重定位与 `W^X` 页权限收紧后直接传递 Rust `Arc<dyn Trait>`，零 FFI 胶水开销。
+
+---
+
+## 2. 仓库目录拓扑与安全域边界
+
+```text
+rxnu/
+├── Cargo.toml                  # Workspace 顶层编排与统一编译安全等级
+├── rust-toolchain.toml         # 固定工具链通道与裸机/UEFI Target 声明
+├── docs/
+│   ├── ARCHITECTURE_AND_ROADMAP.md
+│   └── M1_PLAN.md
+├── scripts/
+│   └── run_qemu_m1.sh          # 构建 UEFI ESP 镜像并通过 QEMU Q35 + OVMF 启动验证
+├── boot/
+│   ├── rxnu-boot-proto/        # 零依赖统一引导契约 RustBootInfo（UEFI 与 OpenCore 共用）
+│   ├── rxnu-boot-uefi/         # 纯 Rust UEFI 引导器（采集 ACPI/GOP/ECAM/MemMap，加载 ELF 内核并建立高半核页表）
+│   └── rxnu-boot-oc-shim/      # OpenCore / Apple boot.efi 标准 boot_args 转换垫片
+├── tcb/
+│   └── rxnu-hal/               # 最小可信硬件抽象底座（唯一允许受控 unsafe 的 crate）
+├── kernel/
+│   ├── rxnu-kernel/            # #![forbid(unsafe_code)] 内核主入口、子系统编排与内核自检套件
+│   ├── rxnu-mach/              # [M2+] 类型化 IpcSpace/Port、Mach VM、MIG 2800 路由
+│   ├── rxnu-osserialize/       # [M2+] 纯 Rust OSSerialize XML/Binary 编解码器
+│   ├── rxnu-rkext-loader/      # [M2+] 原生 Rust ELF (.rkext) 符号白名单重定位加载器
+│   ├── rio-kit/                # [M2+] 泛型 Bus/Driver、IORegistry 平面树与快慢双径 UserClient
+│   └── rxnu-bsd/               # [M4+] BSD 进程、POSIX Syscall、VFS、Mach-O 与 dyld 共享缓存
+└── drivers/                    # [M2+] 全部 #![forbid(unsafe_code)] 的内置及动态 .rkext 驱动
+```
+
+---
+
+## 3. `x86_64` 全局虚拟内存布局规范
+
+| 虚拟地址范围 | 容量 | 映射属性 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `0x0000_0000_0000_0000` .. `0x0000_0000_ffff_ffff` | 4 GiB | Unmapped (`__PAGEZERO`) | 拦截用户态空指针访问 |
+| `0x0000_0001_0000_0000` .. `0x0000_7fff_fdff_ffff` | ~128 TiB | User `R/W/X` (SMEP/SMAP 隔离) | Mach-O 可执行体、堆、栈、`dyld` Shared Region |
+| `0x0000_7fff_ffe0_0000` .. `0x0000_7fff_ffe0_3fff` | 16 KiB | User `R--` (`_COMM_PAGE64_BASE_ADDRESS`) | 内核实时更新的 TSC 时间基准、原子特征位与版本签名 |
+| `0xffff_8000_0000_0000` .. `0xffff_807f_ffff_ffff` | 512 GiB | Kernel `RW- NX` (`PHYS_DIRECT_MAP_BASE`) | 物理内存高半核线性直映窗口（含 MMIO 受控映射） |
+| `0xffff_ff7f_8000_0000` .. `0xffff_ff7f_ffff_ffff` | 2 GiB | Kernel `R-X` / `R--` (`RKEXT_LOAD_BASE`) | `.rkext` 动态 ELF 模块重定位映射窗口（兼容 32 位 PC 相对偏移） |
+| `0xffff_ff80_0000_0000` .. `0xffff_ffff_ffff_efff` | 512 GiB | Kernel `R-X` / `RW- NX` (`KERNEL_VM_BASE`) | 对齐 XNU `VM_MIN_KERNEL_ADDRESS`，承载 `rxnu` 内核 ELF 段与内核堆 |
+
+---
+
+## 4. 五阶段里程碑路线图（M1 – M5）
+
+### 阶段 M1：双入口 EFI 引导与最小可信基 `rxnu-hal` 闭环（当前阶段）
+- **目标**：打通从 UEFI 固件启动高半核 ELF64 内核全链路，完成 `rxnu-hal` 核心硬件安全原语，并在 `#![forbid(unsafe_code)]` 的 `rxnu-kernel` 中通过 QEMU Q35 + OVMF 实机级仿真自检。
+- **核心交付物**：
+  1. `rxnu-boot-proto`：`RustBootInfo`（物理内存图、ACPI RSDP、PCIe MCFG/ECAM 探测、GOP 帧缓冲、BootArchive 切片、高半核偏移）。
+  2. `rxnu-boot-uefi` + `rxnu-boot-oc-shim`：原生 UEFI `.efi` 引导器（含极简零外部依赖或轻量化 ELF64 加载器与 4 级页表构建）及 OpenCore `boot_args` 转换器。
+  3. `rxnu-hal`：串口与 GOP 早期控制台、GDT/TSS/IDT 异常与缺页捕获、`SYSCALL` MSR 初始化与 XNU 系统调用号解码器（区分 Mach `0x01` / BSD `0x02` / Mdep `0x03` / Trap `#100`）、物理页帧分配器、4 级页表 `Pmap`、内核堆分配器、边界安全 `IoMem`、`Revocable<T>` 热插拔吊销原语、受控 `DmaBuffer<T>`、TSC 时间基准计算器与无栈 `async/await` 内核执行器。
+  4. `rxnu-kernel`：100% Safe Rust 内核入口与自动化 M1 内核自检套件（QEMU 启动自动运行并通过串口输出验证报告）。
+
+### 阶段 M2：Mach IPC、动态 `.rkext` 加载器与 `rio-kit` 总线/驱动底座
+- **目标**：构建类型化 `IpcSpace` 与 `KernelObject` 句柄系统；实现 `rxnu-osserialize`（XML + Binary `0xd3` 格式）；实现 `rxnu-rkext-loader` 加载首个编译为 `.rkext` 的 `bus-pcie` 与 `drv-virtio` / `drv-nvme` Safe Rust 驱动，生成内存态 `IORegistry` 设备树。
+
+### 阶段 M3：`IOConnectCall` 全链路二进制协议面打通
+- **目标**：完成 MIG `2800` 子系统路由与编解码器（`2804`/`2881` 匹配、`2862` 打开连接、`2863` 共享内存映射、`2865` 同步调用、`2866` 异步 `wake_port` 通知、`2872` 变长输出）与 Mach Trap `#100` 快路径，实现 Inband (`<=4096B`) 与 OOL (`>4096B` VM COW) 零拷贝传递。
+
+### 阶段 M4：BSD 子系统、Mach-O / `dyld` 与原生 `IOKit.framework` 用户态点亮
+- **目标**：实现 `Commpage` 映射、Mach-O 64 位加载器、BSD 核心系统调用、`shared_region_map_and_slide_2_np` (`#536`) 与模块化 VFS（Ramdisk / VirtioFS），启动真实 macOS 用户态测试二进制及原版 `ioreg` 完成跨态 `IOConnectCallMethod` 实测。
+
+### 阶段 M5：`launchd` 完整用户态生态、原生 Rust APFS 与真机硬件扩展
+- **目标**：完善 `kqueue` / `kevent_qos` / Mach Voucher 支撑 `libdispatch` 与 PID 1 `launchd`，实现纯 Rust APFS 卷驱动、XHCI USB 及图形帧缓冲/加速驱动，适配物理 `x86_64` PC / Intel Mac 硬件。

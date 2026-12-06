@@ -1,0 +1,11 @@
+[package]
+name = "rio-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Type-safe pure-Rust driver framework replacing legacy C++ IOKit, with full IORegistry & IOConnectCall semantics"
+
+[dependencies]
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-osserialize = { path = "../rxnu-osserialize" }
+rxnu-mach = { path = "../rxnu-mach" }

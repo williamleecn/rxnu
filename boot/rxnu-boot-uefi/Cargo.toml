@@ -1,0 +1,13 @@
+[package]
+name = "rxnu-boot-uefi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust x86_64 UEFI bootloader for RXNU"
+
+[[bin]]
+name = "rxnu-boot-uefi"
+path = "src/main.rs"
+
+[dependencies]
+rxnu-boot-proto = { path = "../rxnu-boot-proto" }

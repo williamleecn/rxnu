@@ -1,0 +1,650 @@
+//! Unified `#![forbid(unsafe_code)]` Multi-Class XNU Syscall Router (`Mach 0x01` + `BSD 0x02` + `Mdep 0x03`)
+//! supporting `kqueue`/`kevent64`/`kevent_qos`, Mach Vouchers (`#70`/`#72`), cross-task Mach IPC,
+//! and nested multi-process `posix_spawn` (`#244`) + `wait4` (`#7`).
+
+use crate::errno::{BsdResult, Errno};
+use crate::kqueue::{Kevent64Wire, KeventQosWire};
+use crate::proc::BsdProcess;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use rxnu_hal::arch::{
+    decode_xnu_syscall, run_mapped_ring3_process, set_active_syscall_user_gs_base, SyscallAction,
+    SyscallFrame, XnuSyscall, MACH_TRAP_HOST_CREATE_MACH_VOUCHER, MACH_TRAP_HOST_SELF,
+    MACH_TRAP_MACH_MSG, MACH_TRAP_MACH_MSG2, MACH_TRAP_MACH_MSG_OVERWRITE,
+    MACH_TRAP_MACH_VOUCHER_EXTRACT_ATTR_RECIPE, MACH_TRAP_REPLY_PORT, MACH_TRAP_TASK_SELF,
+    MACH_TRAP_THREAD_SELF, MDEP_THREAD_FAST_SET_CTHREAD_SELF64,
+};
+use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::time::monotonic_ns;
+use rxnu_mach::vm::VmProt;
+use rxnu_mach::wire::{finalize_mach_msg_size, MachMsgHeaderWire};
+use rxnu_mach::{IpcPort, KernReturn, KernelObject, MachMessage, PortName};
+use rxnu_mig_iokit::IokitMigServer;
+
+pub const SYS_EXIT: u32 = 1;
+pub const SYS_READ: u32 = 3;
+pub const SYS_WRITE: u32 = 4;
+pub const SYS_OPEN: u32 = 5;
+pub const SYS_CLOSE: u32 = 6;
+pub const SYS_WAIT4: u32 = 7;
+pub const SYS_GETPID: u32 = 20;
+pub const SYS_MMAP: u32 = 197;
+pub const SYS_LSEEK: u32 = 199;
+pub const SYS_SYSCTL: u32 = 202;
+pub const SYS_POSIX_SPAWN: u32 = 244;
+pub const SYS_SHARED_REGION_CHECK_NP: u32 = 294;
+pub const SYS_ISSETUGID: u32 = 327;
+pub const SYS_KQUEUE: u32 = 362;
+pub const SYS_KEVENT64: u32 = 369;
+pub const SYS_KEVENT_QOS: u32 = 374;
+pub const SYS_GETENTROPY: u32 = 500;
+pub const SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP: u32 = 536;
+
+pub const MAP_ANON: i32 = 0x1000;
+pub const MAP_FIXED: i32 = 0x0010;
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct SyscallStats {
+    pub mach_traps: u64,
+    pub bsd_syscalls: u64,
+    pub mdep_traps: u64,
+    pub spawned_children: u64,
+}
+
+pub struct XnuSyscallRouter {
+    mig_server: Arc<IokitMigServer>,
+    entropy_state: AtomicU64,
+    active_proc_stack: IrqSpinLock<Vec<Arc<BsdProcess>>>,
+    last_spawned_child: IrqSpinLock<Option<Arc<BsdProcess>>>,
+}
+
+impl XnuSyscallRouter {
+    pub fn new(mig_server: Arc<IokitMigServer>) -> Arc<Self> {
+        Arc::new(Self {
+            mig_server,
+            entropy_state: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
+            active_proc_stack: IrqSpinLock::new(Vec::new()),
+            last_spawned_child: IrqSpinLock::new(None),
+        })
+    }
+
+    pub fn push_active_process(&self, proc: Arc<BsdProcess>) {
+        self.active_proc_stack.lock().push(proc);
+    }
+
+    pub fn pop_active_process(&self) -> Option<Arc<BsdProcess>> {
+        self.active_proc_stack.lock().pop()
+    }
+
+    pub fn current_active_process(&self) -> Option<Arc<BsdProcess>> {
+        self.active_proc_stack.lock().last().cloned()
+    }
+
+    pub fn take_last_spawned_child(&self) -> Option<Arc<BsdProcess>> {
+        self.last_spawned_child.lock().take()
+    }
+
+    pub fn dispatch_active(&self, frame: &SyscallFrame, stats: &mut SyscallStats) -> SyscallAction {
+        let Some(proc) = self.current_active_process() else {
+            return SyscallAction::ReturnBsdError(Errno::Esrch.code());
+        };
+        self.dispatch(&proc, frame, stats)
+    }
+
+    pub fn dispatch(
+        &self,
+        proc: &Arc<BsdProcess>,
+        frame: &SyscallFrame,
+        stats: &mut SyscallStats,
+    ) -> SyscallAction {
+        match decode_xnu_syscall(frame.raw_rax) {
+            XnuSyscall::IokitUserClientTrap => {
+                stats.mach_traps += 1;
+                let conn = PortName(frame.arg0_rdi as u32);
+                let index = frame.arg1_rsi as u32;
+                match self.mig_server.handle_fast_trap_100(
+                    &proc.task,
+                    conn,
+                    index,
+                    frame.arg2_rdx,
+                    frame.arg3_r10,
+                    frame.arg4_r8,
+                    frame.arg5_r9,
+                    0,
+                    0,
+                ) {
+                    Ok(v) => SyscallAction::ReturnToUser(v as i64),
+                    Err(kr) => SyscallAction::ReturnToUser(kr.code() as i64),
+                }
+            }
+            XnuSyscall::MachTrap(num) => {
+                stats.mach_traps += 1;
+                let rc = self.handle_mach_trap(proc, num, frame);
+                SyscallAction::ReturnToUser(rc)
+            }
+            XnuSyscall::UnixBsd(SYS_EXIT) => {
+                stats.bsd_syscalls += 1;
+                SyscallAction::ExitRing3Session((frame.arg0_rdi as i32) as i64)
+            }
+            XnuSyscall::UnixBsd(num) => {
+                stats.bsd_syscalls += 1;
+                match self.handle_bsd_syscall(proc, num, frame, stats) {
+                    Ok(ret) => SyscallAction::ReturnToUser(ret),
+                    Err(errno) => SyscallAction::ReturnBsdError(errno.code()),
+                }
+            }
+            XnuSyscall::MachineDep(MDEP_THREAD_FAST_SET_CTHREAD_SELF64) => {
+                stats.mdep_traps += 1;
+                match set_active_syscall_user_gs_base(frame.arg0_rdi) {
+                    Ok(()) => {
+                        *proc.cthread_tls_base.lock() = frame.arg0_rdi;
+                        SyscallAction::ReturnToUser(0)
+                    }
+                    Err(_) => SyscallAction::ReturnToUser(KernReturn::InvalidAddress.code() as i64),
+                }
+            }
+            XnuSyscall::MachineDep(_)
+            | XnuSyscall::Diagnostics(_)
+            | XnuSyscall::MachIpc(_)
+            | XnuSyscall::Invalid { .. } => SyscallAction::ReturnBsdError(Errno::Enosys.code()),
+        }
+    }
+
+    fn handle_mach_trap(&self, proc: &Arc<BsdProcess>, num: u32, frame: &SyscallFrame) -> i64 {
+        match num {
+            MACH_TRAP_REPLY_PORT => proc.task.ipc.lock().allocate_receive_port().raw() as i64,
+            MACH_TRAP_THREAD_SELF => proc.thread_self_port.raw() as i64,
+            MACH_TRAP_TASK_SELF => proc.task_self_port.raw() as i64,
+            MACH_TRAP_HOST_SELF => proc.host_self_port.raw() as i64,
+
+            MACH_TRAP_HOST_CREATE_MACH_VOUCHER => {
+                let recipes_va = frame.arg1_rsi;
+                let recipes_sz = frame.arg2_rdx as usize;
+                let out_voucher_va = frame.arg3_r10;
+                if recipes_sz == 0 || recipes_sz > 4096 {
+                    return KernReturn::InvalidArgument.code() as i64;
+                }
+                let recipe_bytes = match proc.task.vm.lock().read_user_bytes(recipes_va, recipes_sz) {
+                    Ok(b) => b,
+                    Err(kr) => return kr.code() as i64,
+                };
+                let vport = IpcPort::new_kobject(KernelObject::Voucher(Arc::new(recipe_bytes)));
+                let vname = match proc.task.ipc.lock().insert_send_right(vport) {
+                    Ok(n) => n,
+                    Err(kr) => return kr.code() as i64,
+                };
+                if let Err(kr) = proc
+                    .task
+                    .vm
+                    .lock()
+                    .write_user_bytes(out_voucher_va, &vname.raw().to_le_bytes())
+                {
+                    return kr.code() as i64;
+                }
+                KernReturn::Success.code() as i64
+            }
+
+            MACH_TRAP_MACH_VOUCHER_EXTRACT_ATTR_RECIPE => {
+                let vname = PortName(frame.arg0_rdi as u32);
+                let out_recipe_va = frame.arg2_rdx;
+                let inout_sz_va = frame.arg3_r10;
+
+                let port = match proc.task.ipc.lock().lookup_send(vname) {
+                    Ok(p) => p,
+                    Err(kr) => return kr.code() as i64,
+                };
+                let KernelObject::Voucher(ref recipe) = *port.kobject() else {
+                    return KernReturn::InvalidRight.code() as i64;
+                };
+                let sz_raw = match proc.task.vm.lock().read_user_bytes(inout_sz_va, 4) {
+                    Ok(b) => b,
+                    Err(kr) => return kr.code() as i64,
+                };
+                let max_sz = u32::from_le_bytes([sz_raw[0], sz_raw[1], sz_raw[2], sz_raw[3]]) as usize;
+                if recipe.len() > max_sz {
+                    return KernReturn::NoSpace.code() as i64;
+                }
+                let mut vm = proc.task.vm.lock();
+                if let Err(kr) = vm.write_user_bytes(out_recipe_va, recipe) {
+                    return kr.code() as i64;
+                }
+                if let Err(kr) =
+                    vm.write_user_bytes(inout_sz_va, &(recipe.len() as u32).to_le_bytes())
+                {
+                    return kr.code() as i64;
+                }
+                KernReturn::Success.code() as i64
+            }
+
+            MACH_TRAP_MACH_MSG | MACH_TRAP_MACH_MSG_OVERWRITE | MACH_TRAP_MACH_MSG2 => {
+                let msg_va = frame.arg0_rdi;
+                let options = frame.arg1_rsi;
+                let send_size = frame.arg2_rdx as usize;
+                let rcv_limit = frame.arg3_r10 as usize;
+                let rcv_port = PortName(frame.arg4_r8 as u32);
+
+                if (options & 0x1) != 0 {
+                    if send_size < MachMsgHeaderWire::SIZE || send_size > 65536 {
+                        return KernReturn::InvalidArgument.code() as i64;
+                    }
+                    let req = match proc.task.vm.lock().read_user_bytes(msg_va, send_size) {
+                        Ok(b) => b,
+                        Err(kr) => return kr.code() as i64,
+                    };
+                    let Ok(hdr) = MachMsgHeaderWire::decode(&req) else {
+                        return KernReturn::MigBadArguments.code() as i64;
+                    };
+
+                    // Check if `msgh_remote_port` is a user-to-user message queue (`KernelObject::None`)!
+                    let is_user_queue = {
+                        let ipc = proc.task.ipc.lock();
+                        ipc.lookup_receive_or_send(hdr.msgh_remote_port)
+                            .map(|p| matches!(p.kobject(), KernelObject::None))
+                            .unwrap_or(false)
+                    };
+
+                    if is_user_queue {
+                        let res = proc.task.ipc.lock().post_message(
+                            hdr.msgh_remote_port,
+                            MachMessage {
+                                msgh_bits: hdr.msgh_bits,
+                                msgh_id: hdr.msgh_id,
+                                remote_port: hdr.msgh_remote_port,
+                                local_port: hdr.msgh_local_port,
+                                payload: req[MachMsgHeaderWire::SIZE..].to_vec(),
+                            },
+                        );
+                        if let Err(kr) = res {
+                            return kr.code() as i64;
+                        }
+                        if (options & 0x2) == 0 {
+                            return KernReturn::Success.code() as i64;
+                        }
+                    } else {
+                        let reply = self.mig_server.handle_request_packet(&proc.task, &req);
+                        if (options & 0x2) != 0 {
+                            if reply.len() > rcv_limit {
+                                return KernReturn::NoSpace.code() as i64;
+                            }
+                            if let Err(kr) = proc.task.vm.lock().write_user_bytes(msg_va, &reply) {
+                                return kr.code() as i64;
+                            }
+                        }
+                        return KernReturn::Success.code() as i64;
+                    }
+                }
+
+                if (options & 0x2) != 0 {
+                    let msg_opt = match proc.task.ipc.lock().try_recv_message(rcv_port) {
+                        Ok(m) => m,
+                        Err(kr) => return kr.code() as i64,
+                    };
+                    let Some(msg) = msg_opt else {
+                        return KernReturn::Failure.code() as i64;
+                    };
+                    let mut wire = Vec::with_capacity(MachMsgHeaderWire::SIZE + msg.payload.len());
+                    MachMsgHeaderWire {
+                        msgh_bits: msg.msgh_bits,
+                        msgh_size: 0,
+                        msgh_remote_port: msg.local_port,
+                        msgh_local_port: msg.remote_port,
+                        msgh_voucher_port: 0,
+                        msgh_id: msg.msgh_id,
+                    }
+                    .encode(&mut wire);
+                    wire.extend_from_slice(&msg.payload);
+                    finalize_mach_msg_size(&mut wire);
+                    if wire.len() > rcv_limit {
+                        return KernReturn::NoSpace.code() as i64;
+                    }
+                    if let Err(kr) = proc.task.vm.lock().write_user_bytes(msg_va, &wire) {
+                        return kr.code() as i64;
+                    }
+                    return KernReturn::Success.code() as i64;
+                }
+
+                KernReturn::InvalidArgument.code() as i64
+            }
+            _ => KernReturn::NotSupported.code() as i64,
+        }
+    }
+
+    fn handle_bsd_syscall(
+        &self,
+        proc: &Arc<BsdProcess>,
+        num: u32,
+        frame: &SyscallFrame,
+        stats: &mut SyscallStats,
+    ) -> BsdResult<i64> {
+        match num {
+            SYS_GETPID => Ok(proc.pid as i64),
+            SYS_ISSETUGID => Ok(0),
+
+            SYS_OPEN => {
+                let path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let flags = frame.arg1_rsi as i32;
+                let fd = proc.fds.lock().open(&path, flags)?;
+                Ok(fd as i64)
+            }
+
+            SYS_CLOSE => {
+                proc.fds.lock().close(frame.arg0_rdi as i32)?;
+                Ok(0)
+            }
+
+            SYS_READ => {
+                let fd = frame.arg0_rdi as i32;
+                let ubuf = frame.arg1_rsi;
+                let len = (frame.arg2_rdx as usize).min(65536);
+                let mut kbuf = vec![0u8; len];
+                let n = proc.fds.lock().read(fd, &mut kbuf)?;
+                if n > 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(ubuf, &kbuf[..n])
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(n as i64)
+            }
+
+            SYS_WRITE => {
+                let fd = frame.arg0_rdi as i32;
+                let ubuf = frame.arg1_rsi;
+                let len = (frame.arg2_rdx as usize).min(65536);
+                let kbuf = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(ubuf, len)
+                    .map_err(Errno::from_kern_return)?;
+                let n = proc.fds.lock().write(fd, &kbuf)?;
+                Ok(n as i64)
+            }
+
+            SYS_LSEEK => {
+                let pos = proc.fds.lock().lseek(
+                    frame.arg0_rdi as i32,
+                    frame.arg1_rsi as i64,
+                    frame.arg2_rdx as i32,
+                )?;
+                Ok(pos as i64)
+            }
+
+            SYS_MMAP => {
+                let addr = frame.arg0_rdi;
+                let len = frame.arg1_rsi as usize;
+                let prot_raw = frame.arg2_rdx as i32;
+                let flags = frame.arg3_r10 as i32;
+                let fd = frame.arg4_r8 as i32;
+                let file_off = frame.arg5_r9 as usize;
+
+                let prot = VmProt::from_mach_prot(prot_raw).map_err(Errno::from_kern_return)?;
+                let hint = if (flags & MAP_FIXED) != 0 { addr } else { 0 };
+
+                let init_slice: Vec<u8> = if (flags & MAP_ANON) != 0 {
+                    Vec::new()
+                } else {
+                    let fbytes = proc.fds.lock().get_regular_file_bytes(fd)?;
+                    if file_off >= fbytes.len() {
+                        Vec::new()
+                    } else {
+                        let take = (fbytes.len() - file_off).min(len);
+                        fbytes[file_off..file_off + take].to_vec()
+                    }
+                };
+
+                let mapped_va = proc
+                    .task
+                    .vm
+                    .lock()
+                    .map_anonymous_or_file(hint, len, &init_slice, prot)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(mapped_va as i64)
+            }
+
+            SYS_SYSCTL => {
+                let name_ptr = frame.arg0_rdi;
+                let namelen = frame.arg1_rsi as usize;
+                let oldp = frame.arg2_rdx;
+                let oldlenp = frame.arg3_r10;
+                if namelen < 2 || namelen > 8 {
+                    return Err(Errno::Einval);
+                }
+                let raw_mib = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(name_ptr, namelen * 4)
+                    .map_err(Errno::from_kern_return)?;
+                let c0 = i32::from_le_bytes(raw_mib[0..4].try_into().unwrap());
+                let c1 = i32::from_le_bytes(raw_mib[4..8].try_into().unwrap());
+
+                let val_bytes: Vec<u8> = match (c0, c1) {
+                    (1, 1) => b"Darwin\0".to_vec(),
+                    (1, 2) => b"24.0.0\0".to_vec(),
+                    (6, 3) => 1u32.to_le_bytes().to_vec(),
+                    (6, 7) => 4096u32.to_le_bytes().to_vec(),
+                    _ => return Err(Errno::Enoent),
+                };
+
+                let mut vm = proc.task.vm.lock();
+                if oldp != 0 {
+                    vm.write_user_bytes(oldp, &val_bytes)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                if oldlenp != 0 {
+                    vm.write_user_bytes(oldlenp, &(val_bytes.len() as u64).to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+
+            SYS_KQUEUE => {
+                let fd = proc.fds.lock().alloc_kqueue()?;
+                Ok(fd as i64)
+            }
+
+            SYS_KEVENT64 => {
+                let kq_fd = frame.arg0_rdi as i32;
+                let ch_ptr = frame.arg1_rsi;
+                let nchanges = (frame.arg2_rdx as usize).min(64);
+                let ev_ptr = frame.arg3_r10;
+                let nevents = (frame.arg4_r8 as usize).min(64);
+
+                let kq = proc.fds.lock().get_kqueue(kq_fd)?;
+                let mut changes = Vec::with_capacity(nchanges);
+                if ch_ptr != 0 && nchanges > 0 {
+                    let raw = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(ch_ptr, nchanges * Kevent64Wire::SIZE)
+                        .map_err(Errno::from_kern_return)?;
+                    for chunk in raw.chunks_exact(Kevent64Wire::SIZE) {
+                        changes.push(Kevent64Wire::decode(chunk)?);
+                    }
+                }
+
+                let ready = kq.process_kevent64_changes_and_poll(&proc.task.ipc.lock(), &changes, nevents);
+                if ev_ptr != 0 && !ready.is_empty() {
+                    let mut out_bytes = Vec::with_capacity(ready.len() * Kevent64Wire::SIZE);
+                    for ev in &ready {
+                        ev.encode(&mut out_bytes);
+                    }
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(ev_ptr, &out_bytes)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(ready.len() as i64)
+            }
+
+            SYS_KEVENT_QOS => {
+                let kq_fd = frame.arg0_rdi as i32;
+                let ch_ptr = frame.arg1_rsi;
+                let nchanges = (frame.arg2_rdx as usize).min(64);
+                let ev_ptr = frame.arg3_r10;
+                let nevents = (frame.arg4_r8 as usize).min(64);
+
+                let kq = proc.fds.lock().get_kqueue(kq_fd)?;
+                let mut changes = Vec::with_capacity(nchanges);
+                if ch_ptr != 0 && nchanges > 0 {
+                    let raw = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(ch_ptr, nchanges * KeventQosWire::SIZE)
+                        .map_err(Errno::from_kern_return)?;
+                    for chunk in raw.chunks_exact(KeventQosWire::SIZE) {
+                        changes.push(KeventQosWire::decode(chunk)?);
+                    }
+                }
+
+                let ready = kq.process_qos_changes_and_poll(&proc.task.ipc.lock(), &changes, nevents);
+                if ev_ptr != 0 && !ready.is_empty() {
+                    let mut out_bytes = Vec::with_capacity(ready.len() * KeventQosWire::SIZE);
+                    for ev in &ready {
+                        ev.encode(&mut out_bytes);
+                    }
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(ev_ptr, &out_bytes)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(ready.len() as i64)
+            }
+
+            SYS_POSIX_SPAWN => {
+                let pid_out_uptr = frame.arg0_rdi;
+                let path_uptr = frame.arg1_rsi;
+                let exec_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(path_uptr, 512)
+                    .map_err(Errno::from_kern_return)?;
+
+                let use_hw_pmap = proc.task.vm.lock().uses_hardware_pmap();
+                let child_pid = proc.vfs.alloc_child_pid();
+                let child = BsdProcess::spawn_new(
+                    child_pid,
+                    proc.uid,
+                    Arc::clone(&proc.vfs),
+                    use_hw_pmap,
+                );
+                let launch = child.execve_from_vfs(
+                    &exec_path,
+                    &[exec_path.as_str()],
+                    &["LAUNCHED_BY=launchd"],
+                )?;
+
+                stats.spawned_children += 1;
+                self.push_active_process(Arc::clone(&child));
+                let child_exit = run_mapped_ring3_process(
+                    launch.entry_rip,
+                    launch.initial_user_rsp,
+                    launch.mh_execute_header_vaddr,
+                )
+                .map_err(|_| Errno::Eio)?;
+                let _ = self.pop_active_process();
+
+                let encoded_wait_status = ((child_exit as i32) & 0xFF) << 8;
+                proc.vfs.record_child_exit(child_pid, encoded_wait_status);
+                proc.fds
+                    .lock()
+                    .notify_kqueues_proc_exit(child_pid, encoded_wait_status);
+                *self.last_spawned_child.lock() = Some(child);
+
+                if pid_out_uptr != 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(pid_out_uptr, &(child_pid as i32).to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+
+            SYS_WAIT4 => {
+                let req_pid = frame.arg0_rdi as i32;
+                let status_uptr = frame.arg1_rsi;
+                let (reaped_pid, wait_status) =
+                    proc.vfs.reap_child_exit(req_pid).ok_or(Errno::Esrch)?;
+                if status_uptr != 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(status_uptr, &wait_status.to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(reaped_pid as i64)
+            }
+
+            SYS_GETENTROPY => {
+                let ubuf = frame.arg0_rdi;
+                let len = frame.arg1_rsi as usize;
+                if len > 256 {
+                    return Err(Errno::Einval);
+                }
+                let mut out = Vec::with_capacity(len);
+                while out.len() < len {
+                    let prev = self
+                        .entropy_state
+                        .fetch_add(monotonic_ns() ^ 0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+                    let mut z = prev.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^= z >> 31;
+                    for &b in &z.to_le_bytes() {
+                        if out.len() < len {
+                            out.push(b);
+                        }
+                    }
+                }
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(ubuf, &out)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(0)
+            }
+
+            SYS_SHARED_REGION_CHECK_NP => {
+                let mut vm = proc.task.vm.lock();
+                proc.vfs
+                    .shared_region_state
+                    .lock()
+                    .check_np(&mut vm, frame.arg0_rdi)?;
+                Ok(0)
+            }
+
+            SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP => {
+                let fds = proc.fds.lock();
+                let caller_vm = proc.task.vm.lock();
+                let mut sr_vm = proc.vfs.shared_region_vm.lock();
+                proc.vfs.shared_region_state.lock().map_and_slide_2_np_into(
+                    &caller_vm,
+                    &mut sr_vm,
+                    &fds,
+                    frame.arg0_rdi as u32,
+                    frame.arg1_rsi,
+                    frame.arg2_rdx as u32,
+                    frame.arg3_r10,
+                )?;
+                Ok(0)
+            }
+
+            _ => Err(Errno::Enosys),
+        }
+    }
+}

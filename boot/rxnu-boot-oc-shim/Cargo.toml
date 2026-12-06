@@ -1,0 +1,9 @@
+[package]
+name = "rxnu-boot-oc-shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Translates XNU / OpenCore x86_64 boot_args into RXNU RustBootInfo"
+
+[dependencies]
+rxnu-boot-proto = { path = "../rxnu-boot-proto" }

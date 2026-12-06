@@ -1,0 +1,14 @@
+[package]
+name = "rxnu-bsd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% Safe Rust (#![forbid(unsafe_code)]) BSD/POSIX subsystem, Commpage, VFS+APFS, kqueue/kevent_qos, Mach-O/dyld, shared_region & posix_spawn"
+
+[dependencies]
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-osserialize = { path = "../rxnu-osserialize" }
+rxnu-mach = { path = "../rxnu-mach" }
+rxnu-mig-iokit = { path = "../rxnu-mig-iokit" }
+rxnu-apfs = { path = "../rxnu-apfs" }
+rio-kit = { path = "../rio-kit" }
