@@ -64,6 +64,8 @@ struct VirtioNetHwState {
 }
 
 pub struct VirtioNetController {
+    pci_dev: Arc<PciDevice>,
+    common_cfg_off: usize,
     bdf: PciBdf,
     mac: [u8; 6],
     state: IrqSpinLock<VirtioNetHwState>,
@@ -76,6 +78,26 @@ impl VirtioNetController {
 
     pub fn mac_address(&self) -> [u8; 6] {
         self.mac
+    }
+
+    /// Programs PCIe MSI-X Entry 0 -> `(apic_id, vector)` and binds VirtIO `rxq` (`0`) & `txq` (`1`) `queue_msix_vector = 0`!
+    pub fn enable_msix_interrupt_vector(&self, apic_id: u8, vector: u8) -> Result<(usize, u8), KernReturn> {
+        let (cap_off, bir) = self
+            .pci_dev
+            .enable_msix_entry(0, apic_id, vector)
+            .map_err(|_| KernReturn::Failure)?;
+        let st = self.state.lock();
+        let mmio = st.bar_mmio.try_access().ok_or(KernReturn::Failure)?;
+        let c_off = self.common_cfg_off;
+        for q in [0u16, 1u16] {
+            mmio.write_u16(c_off + 0x16, q).map_err(|_| KernReturn::Failure)?;
+            mmio.write_u16(c_off + 0x1A, 0).map_err(|_| KernReturn::Failure)?;
+            let readback = mmio.read_u16(c_off + 0x1A).map_err(|_| KernReturn::Failure)?;
+            if readback == 0xFFFF {
+                return Err(KernReturn::Failure);
+            }
+        }
+        Ok((cap_off, bir))
     }
 
     pub fn counters(&self) -> (u64, u64) {
@@ -392,6 +414,8 @@ impl Driver<PciBus> for VirtioNetDriver {
         };
 
         let ctrl = Arc::new(VirtioNetController {
+            pci_dev: Arc::clone(dev),
+            common_cfg_off: c_off,
             bdf: dev.bdf,
             mac,
             state: IrqSpinLock::new(VirtioNetHwState {

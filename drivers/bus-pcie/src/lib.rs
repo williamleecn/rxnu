@@ -157,6 +157,42 @@ impl PciDevice {
         Ok(None)
     }
 
+    /// Programs PCIe MSI-X (`Capability 0x11`) Table entry `entry_idx` -> `(apic_id, vector)`!
+    pub fn enable_msix_entry(&self, entry_idx: usize, apic_id: u8, vector: u8) -> Result<(usize, u8), HalError> {
+        let cap_off = self
+            .find_capability(PCI_CAP_ID_MSIX)?
+            .ok_or(HalError::NotInitialized)?;
+        let cfg = self.fn_cfg.try_access().ok_or(HalError::Revoked)?;
+        let msg_ctl = cfg.read_u16(cap_off + 2)?;
+        let table_size = ((msg_ctl & 0x07FF) as usize) + 1;
+        if entry_idx >= table_size {
+            return Err(HalError::InvalidArgument);
+        }
+        let table_off_bir = cfg.read_u32(cap_off + 4)?;
+        let bir = (table_off_bir & 0x7) as usize;
+        let table_off = (table_off_bir & !0x7u32) as usize;
+
+        let bar_io = self.map_bar_mmio(bir)?;
+        {
+            let tbl = bar_io.try_access().ok_or(HalError::Revoked)?;
+            let e_off = table_off + entry_idx * 16;
+            let msg_addr_lo: u32 = 0xFEE0_0000 | ((apic_id as u32) << 12);
+            tbl.write_u32(e_off, msg_addr_lo)?;
+            tbl.write_u32(e_off + 4, 0)?;
+            tbl.write_u32(e_off + 8, vector as u32)?;
+            tbl.write_u32(e_off + 12, 0)?; // Vector Control: bit 0 = 0 (unmasked)
+        }
+
+        // Disable legacy INTx (`bit 10`) & enable Bus Master + Memory Space
+        let cmd = cfg.read_u16(0x04)?;
+        cfg.write_u16(0x04, cmd | (1 << 10) | (1 << 2) | (1 << 1))?;
+
+        // Enable MSI-X (`bit 15 = 1`) and clear Function Mask (`bit 14 = 0`)
+        let new_ctl = (msg_ctl & !(1 << 14)) | (1 << 15);
+        cfg.write_u16(cap_off + 2, new_ctl)?;
+        Ok((cap_off, bir as u8))
+    }
+
     /// Programs PCIe MSI (`Capability 0x05`) targeting `apic_id` and IDT `vector`,
     /// masking legacy `INTx` (`Command bit 10 = 1`) and returning the MSI capability offset!
     pub fn enable_msi(&self, apic_id: u8, vector: u8) -> Result<usize, HalError> {

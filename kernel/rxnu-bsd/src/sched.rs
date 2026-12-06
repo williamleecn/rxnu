@@ -7,7 +7,9 @@ use crate::errno::Errno;
 use crate::proc::{BsdProcess, ExecLaunchState};
 use crate::syscall::{SyscallStats, XnuSyscallRouter, SYS_EXIT};
 use alloc::sync::Arc;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::arch::{
     current_syscall_user_gs_base, decode_xnu_syscall, register_page_fault_handler,
     register_preempt_timer_handler, register_syscall_handler, run_mapped_ring3_process_with_cr3,
@@ -406,6 +408,99 @@ pub fn run_concurrent_preemptive_processes(
     Ok((report, finished.tasks))
 }
 
+
+#[derive(Debug, Clone, Copy)]
+pub struct SmpComputeJob {
+    pub job_id: u32,
+    pub seed: u64,
+    pub rounds: u32,
+}
+
+impl SmpComputeJob {
+    pub fn execute(&self, cpu_apic_id: u8) -> u64 {
+        let mut x = self.seed ^ ((self.job_id as u64) << 32);
+        for r in 0..self.rounds {
+            x = x
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F ^ (r as u64));
+            x ^= x >> 33;
+        }
+        let _ = cpu_apic_id;
+        x
+    }
+}
+
+/// Symmetric Multi-Core Per-CPU RunQueue + Chase-Lev-style Back-Stealing Engine (`Stage M11`).
+pub struct SmpWorkStealingEngine {
+    queues: [IrqSpinLock<VecDeque<SmpComputeJob>>; 4],
+    num_cpus: usize,
+    pub per_cpu_completed: [AtomicU64; 4],
+    pub steals_performed: AtomicU64,
+    pub combined_digest: AtomicU64,
+}
+
+impl SmpWorkStealingEngine {
+    pub const fn new(num_cpus: usize) -> Self {
+        Self {
+            queues: [
+                IrqSpinLock::new(VecDeque::new()),
+                IrqSpinLock::new(VecDeque::new()),
+                IrqSpinLock::new(VecDeque::new()),
+                IrqSpinLock::new(VecDeque::new()),
+            ],
+            num_cpus,
+            per_cpu_completed: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            steals_performed: AtomicU64::new(0),
+            combined_digest: AtomicU64::new(0),
+        }
+    }
+
+    pub fn enqueue_on_cpu(&self, cpu_slot: usize, job: SmpComputeJob) {
+        self.queues[cpu_slot % self.num_cpus].lock().push_back(job);
+    }
+
+    /// Pops from local front first; if empty, steals from the back of the busiest peer CPU queue!
+    pub fn pop_local_or_steal(&self, cpu_slot: usize) -> Option<(SmpComputeJob, bool)> {
+        let me = cpu_slot % self.num_cpus;
+        if let Some(job) = self.queues[me].lock().pop_front() {
+            return Some((job, false));
+        }
+
+        let mut best_peer = None;
+        let mut best_len = 0usize;
+        for peer in 0..self.num_cpus {
+            if peer == me {
+                continue;
+            }
+            let len = self.queues[peer].lock().len();
+            if len > best_len {
+                best_len = len;
+                best_peer = Some(peer);
+            }
+        }
+        let peer_idx = best_peer?;
+        let stolen = self.queues[peer_idx].lock().pop_back()?;
+        self.steals_performed.fetch_add(1, Ordering::AcqRel);
+        Some((stolen, true))
+    }
+
+    pub fn drain_worker_loop(&self, cpu_slot: usize, apic_id: u8) -> u64 {
+        let mut ran = 0u64;
+        while let Some((job, _stole)) = self.pop_local_or_steal(cpu_slot) {
+            let digest = job.execute(apic_id);
+            self.combined_digest.fetch_xor(digest, Ordering::AcqRel);
+            self.per_cpu_completed[cpu_slot % self.num_cpus].fetch_add(1, Ordering::AcqRel);
+            ran += 1;
+        }
+        ran
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +558,36 @@ mod tests {
         }
         assert_eq!(sched.tasks[0].ctx.rip, 0x1055);
         assert_eq!(sched.context_switches, 1);
+    }
+
+    #[test]
+    fn test_smp_work_stealing_load_balance() {
+        let eng = SmpWorkStealingEngine::new(2);
+        // Enqueue all 6 jobs exclusively on CPU 0 (`[6, 0]` severe imbalance!)
+        let mut expected_xor = 0u64;
+        for id in 0..6u32 {
+            let job = SmpComputeJob {
+                job_id: id,
+                seed: 0xABCD_0000 + (id as u64),
+                rounds: 64,
+            };
+            expected_xor ^= job.execute(0);
+            eng.enqueue_on_cpu(0, job);
+        }
+
+        // CPU 1 steals from back of CPU 0 while CPU 0 pops from front!
+        let (j_c1, stole1) = eng.pop_local_or_steal(1).unwrap();
+        assert!(stole1 && j_c1.job_id == 5);
+        eng.combined_digest.fetch_xor(j_c1.execute(1), Ordering::SeqCst);
+        eng.per_cpu_completed[1].fetch_add(1, Ordering::SeqCst);
+
+        eng.drain_worker_loop(0, 0);
+        assert_eq!(eng.steals_performed.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            eng.per_cpu_completed[0].load(Ordering::SeqCst)
+                + eng.per_cpu_completed[1].load(Ordering::SeqCst),
+            6
+        );
+        assert_eq!(eng.combined_digest.load(Ordering::SeqCst), expected_xor);
     }
 }

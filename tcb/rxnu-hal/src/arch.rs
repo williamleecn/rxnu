@@ -238,9 +238,10 @@ mod hw {
         PREEMPT_TIMER_HANDLER, SYSCALL_HANDLER,
     };
     use crate::apic::{
-        handle_msi_interrupt, handle_smp_ipi_on_ap, lapic_eoi, record_lapic_timer_tick,
-        stop_lapic_timer, IRQ_VECTOR_LAPIC_SPURIOUS, IRQ_VECTOR_LAPIC_TIMER,
-        IRQ_VECTOR_PCIE_MSI_BASE, IRQ_VECTOR_SMP_IPI,
+        handle_msi_interrupt, handle_smp_ipi_on_ap, handle_smp_work_steal_ipi, lapic_eoi,
+        record_lapic_timer_tick, stop_lapic_timer, IRQ_VECTOR_LAPIC_SPURIOUS,
+        IRQ_VECTOR_LAPIC_TIMER, IRQ_VECTOR_PCIE_MSI_BASE, IRQ_VECTOR_SMP_IPI,
+        IRQ_VECTOR_SMP_WORK_STEAL,
     };
     use crate::console::{halt_or_qemu_exit, QemuExitCode};
     use crate::kprintln;
@@ -486,6 +487,13 @@ mod hw {
                     exit_loop: 0,
                 }
             }
+            IRQ_VECTOR_SMP_WORK_STEAL => {
+                handle_smp_work_steal_ipi();
+                IrqDispatchOutcome {
+                    rax_val: 0,
+                    exit_loop: 0,
+                }
+            }
             IRQ_VECTOR_LAPIC_SPURIOUS => IrqDispatchOutcome {
                 rax_val: 0,
                 exit_loop: 0,
@@ -656,7 +664,10 @@ mod hw {
     define_isr_with_err!(isr_page_fault, 14);
     define_isr_no_err!(isr_lapic_timer, 32);    // 0x20
     define_isr_no_err!(isr_pcie_msi_30, 48);    // 0x30
+    define_isr_no_err!(isr_pcie_msi_31, 49);    // 0x31
+    define_isr_no_err!(isr_pcie_msi_32, 50);    // 0x32
     define_isr_no_err!(isr_smp_ipi_41, 65);     // 0x41
+    define_isr_no_err!(isr_smp_work_42, 66);    // 0x42
     define_isr_no_err!(isr_lapic_spurious, 255);// 0xFF
 
     #[repr(C)]
@@ -945,7 +956,10 @@ mod hw {
         IDT[14] = IdtEntry::new_gate(isr_page_fault as *const () as usize as u64, 0);
         IDT[32] = IdtEntry::new_gate(isr_lapic_timer as *const () as usize as u64, 0);
         IDT[48] = IdtEntry::new_gate(isr_pcie_msi_30 as *const () as usize as u64, 0);
+        IDT[49] = IdtEntry::new_gate(isr_pcie_msi_31 as *const () as usize as u64, 0);
+        IDT[50] = IdtEntry::new_gate(isr_pcie_msi_32 as *const () as usize as u64, 0);
         IDT[65] = IdtEntry::new_gate(isr_smp_ipi_41 as *const () as usize as u64, 0);
+        IDT[66] = IdtEntry::new_gate(isr_smp_work_42 as *const () as usize as u64, 0);
         IDT[255] = IdtEntry::new_gate(isr_lapic_spurious as *const () as usize as u64, 0);
 
         let idt_ptr = DescriptorTablePtr {

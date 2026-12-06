@@ -2,7 +2,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! `rxnu-kernel` (v1.0.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v1.1.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use bus_pcie::{enable_pcie_msi_for_device, enumerate_pcie_ecam, PciBus, PciRkextKernelApi};
 use drv_gop_fb::register_gop_framebuffer;
 use drv_hid_input::{VirtioHidDriver, HID_EV_KEY, HID_EV_REL, KEY_R, KEY_X, REL_X, VIRTIO_HID_IOVA_BASE};
-use drv_virtio_net::{VirtioNetDriver, VIRTIO_NET_IOVA_BASE};
+use drv_virtio_net::{VirtioNetController, VirtioNetDriver, VIRTIO_NET_IOVA_BASE};
 use rxnu_hal::iommu::{probe_acpi_dmar, IntelVtdEngine, DEFAULT_VTD_REG_PHYS};
 use rio_kit::{
     dispatch_sync_checked, BusManager, Driver, IoRegistry, MethodArgs, RegistryEntry,
@@ -27,7 +27,7 @@ use rio_kit::{
 use rxnu_apfs::{ApfsError, ApfsVolume};
 use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, StorageError, SECTOR_SIZE};
 use rxnu_bsd::commpage::{update_global_commpage_cpus, MappedCommpage, COMM_PAGE64_SIGNATURE_BYTES, COMM_PAGE_THIS_VERSION};
-use rxnu_bsd::sched::{run_concurrent_preemptive_processes, SchedProcState};
+use rxnu_bsd::sched::{run_concurrent_preemptive_processes, SchedProcState, SmpComputeJob, SmpWorkStealingEngine};
 use rxnu_bsd::errno::Errno;
 use rxnu_bsd::macho::{lookup_exports_trie, parse_macho64, MH_DYLIB};
 use rxnu_bsd::proc::{BsdProcess, DEFAULT_DYLIB_BASE_X86_64, DEFAULT_PIE_SLIDE};
@@ -41,8 +41,10 @@ use rxnu_bsd::user_images::{
 };
 use rxnu_bsd::vfs::{FdTable, RamFs, O_RDONLY, SEEK_SET};
 use rxnu_hal::apic::{
-    init_bsp_lapic_and_smp, msi_dispatch_count, online_cpu_count, register_msi_handler,
-    send_ipi_and_run_on_ap, trigger_msi_vector_30_live, IRQ_VECTOR_PCIE_MSI_BASE,
+    deliver_pending_irqs, init_bsp_lapic_and_smp, last_ap_apic_id, msi_dispatch_count,
+    msi_vector_count, online_cpu_count, register_ap_work_callback, register_msi_handler,
+    send_ipi_and_run_on_ap, trigger_ap_work_steal_ipi, trigger_msi_vector_30_live,
+    wait_for_msi_vector, IRQ_VECTOR_PCIE_MSI_BASE,
 };
 use rxnu_hal::arch::{
     decode_xnu_syscall, encode_xnu_syscall, execute_ring3_trampoline, register_syscall_handler,
@@ -56,7 +58,7 @@ use rxnu_hal::executor::{KernelExecutor, YieldOnce};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::kmod::{default_kernel_symbol_allowlist, RKEXT_DYNAMIC_WINDOW_START};
 use rxnu_hal::mm::{alloc_frame, allocated_frame_count, dealloc_frame, PagePerms};
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqSpinLock, Revocable, SleepMutex};
 use rxnu_hal::time::{monotonic_ns, snapshot_commpage_time};
 use rxnu_hal::{kprintln, rxnu_entry, HalContext, HalError};
 use rxnu_mach::vm::{MachTaskContext, SharedCowFrame, VmProt};
@@ -195,7 +197,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v1.0.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v1.1.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -236,10 +238,13 @@ fn kernel_main(ctx: &HalContext) -> ! {
     let usr_vol = run_m9_verification_suite(&registry, &mig_server);
 
     kprintln!("\n--- [Phase 10] Stage M10 Intel VT-d IOMMU, PCIe VirtIO-Net, TCP/IP BSD Sockets & HID Input Suite ---");
-    run_m10_verification_suite(ctx, &registry, &pci_mgr, &mig_server, &usr_vol);
+    let nic = run_m10_verification_suite(ctx, &registry, &pci_mgr, &mig_server, &usr_vol);
+
+    kprintln!("\n--- [Phase 11] Stage M11 Symmetric SMP Work-Stealing, SleepMutex/WaitQueue & MSI-X Async I/O Suite ---");
+    run_m11_verification_suite(&nic);
 
     kprintln!("================================================================");
-    kprintln!("[RXNU v1.0.0 COMPLETE] All Stage M1..M10 subsystems (Mach/BSD/IOKit/SMP/APFS/Signal/Dyld/VT-d/Net/HID) verified!");
+    kprintln!("[M11 COMPLETE] Stage M1..M11 verified (Per-CPU Work-Stealing, SleepMutex & PCIe MSI-X Async I/O)!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
 }
@@ -975,7 +980,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 1.0.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 1.1.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -1897,7 +1902,7 @@ fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: &Arc<IokitM
 
     // --- [M9 TEST 3/5] `execve` Dynamic Linking (`LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS`) in Isolated `CR3` ---
     let frames_before = allocated_frame_count();
-    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 1.0.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
+    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 1.1.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
     let syscalls_snapshot = {
         let rxsh_proc = BsdProcess::spawn_isolated_cr3(401, 501, Arc::clone(&m9_vfs))
             .expect("spawn isolated-CR3 PID 401 for /bin/rxsh");
@@ -1993,7 +1998,7 @@ fn run_m10_verification_suite(
     pci_mgr: &Arc<BusManager<PciBus>>,
     mig_server: &Arc<IokitMigServer>,
     usr_vol: &ApfsVolume,
-) {
+) -> Arc<VirtioNetController> {
     // --- [M10 TEST 1/5] ACPI `DMAR` Discovery & Intel VT-d IOMMU Engine Init ---
     let rsdp_pa = ctx.boot_info().platform.acpi_rsdp_phys;
     let dmar = probe_acpi_dmar(rsdp_pa).expect("ACPI DMAR table must be present on Q35 + intel-iommu");
@@ -2154,5 +2159,139 @@ fn run_m10_verification_suite(
         routed_pkts,
         frames_before,
         frames_after
+    );
+    nic
+}
+
+static GLOBAL_SMP_STEAL_ENGINE: SmpWorkStealingEngine = SmpWorkStealingEngine::new(2);
+
+fn m11_ap_work_steal_entry(apic_id: u8) {
+    let _ = GLOBAL_SMP_STEAL_ENGINE.drain_worker_loop(1, apic_id);
+}
+
+fn run_m11_verification_suite(nic: &Arc<VirtioNetController>) {
+    // --- [M11 TEST 1/4] Contended `SleepMutex<T>` + `WaitQueue` Cooperative Wakeup ---
+    let mtx = Arc::new(SleepMutex::new(100u64));
+    let guard = mtx.try_lock().expect("acquire SleepMutex initial guard");
+    let exec = KernelExecutor::new();
+    let m_waiter1 = Arc::clone(&mtx);
+    let m_waiter2 = Arc::clone(&mtx);
+    exec.spawn(async move {
+        let mut g = m_waiter1.lock_async().await;
+        *g += 50;
+    });
+    exec.spawn(async move {
+        let mut g = m_waiter2.lock_async().await;
+        *g *= 2;
+    });
+    exec.run_until_idle();
+    assert_eq!(mtx.contention_count(), 2, "both async tasks must suspend cleanly on WaitQueue");
+    drop(guard);
+    exec.run_until_idle();
+    assert_eq!(*mtx.try_lock().unwrap(), 300);
+    kprintln!(
+        "[M11 PASS 1/4] SleepMutex + WaitQueue verified: 2 contended async waiters suspended & woke in FIFO order (val=300)"
+    );
+
+    // --- [M11 TEST 2/4] Symmetric Dual-Core Per-CPU RunQueue + Live Cross-Core Work-Stealing (`IPI 0x42`) ---
+    let mut expected_digest = 0u64;
+    for jid in 0..24u32 {
+        let job = SmpComputeJob {
+            job_id: jid,
+            seed: 0x5258_4E55_1100_0000 + (jid as u64),
+            rounds: 25_000,
+        };
+        expected_digest ^= job.execute(0);
+        // Intentionally enqueue all 24 heavy jobs on CPU #0 (`[24, 0]`) so AP Core #1 steals live!
+        GLOBAL_SMP_STEAL_ENGINE.enqueue_on_cpu(0, job);
+    }
+
+    register_ap_work_callback(m11_ap_work_steal_entry);
+    let ap_id = last_ap_apic_id() as u8;
+    trigger_ap_work_steal_ipi(ap_id);
+    // Let AP Core #1 start stealing from the back while BSP drains from the front!
+    for _ in 0..8_000 {
+        core::hint::spin_loop();
+    }
+    let _ = GLOBAL_SMP_STEAL_ENGINE.drain_worker_loop(0, 0);
+
+    for _ in 0..5_000_000 {
+        let done = GLOBAL_SMP_STEAL_ENGINE.per_cpu_completed[0].load(Ordering::Acquire)
+            + GLOBAL_SMP_STEAL_ENGINE.per_cpu_completed[1].load(Ordering::Acquire);
+        if done == 24 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let c0 = GLOBAL_SMP_STEAL_ENGINE.per_cpu_completed[0].load(Ordering::Acquire);
+    let c1 = GLOBAL_SMP_STEAL_ENGINE.per_cpu_completed[1].load(Ordering::Acquire);
+    let steals = GLOBAL_SMP_STEAL_ENGINE.steals_performed.load(Ordering::Acquire);
+    let digest = GLOBAL_SMP_STEAL_ENGINE.combined_digest.load(Ordering::Acquire);
+    assert_eq!(c0 + c1, 24);
+    assert!(c1 >= 1 && steals >= 1, "AP Core #1 must steal >= 1 job from CPU #0 (c0={}, c1={}, steals={})", c0, c1, steals);
+    assert_eq!(digest, expected_digest);
+    kprintln!(
+        "[M11 PASS 2/4] Live Dual-Core SMP Work-Stealing verified: CPU#0={} jobs, CPU#1={} jobs, Steals={}, Digest=0x{:016x}",
+        c0,
+        c1,
+        steals,
+        digest
+    );
+
+    // --- [M11 TEST 3/4] Program PCIe MSI-X (`Capability 0x11`, `Vector 0x31`) on `virtio-net-pci` ---
+    let msix_vec: u8 = 0x31;
+    let baseline_31 = msi_vector_count(msix_vec);
+    let (msix_cap, msix_bir) = nic
+        .enable_msix_interrupt_vector(0, msix_vec)
+        .expect("program PCIe MSI-X entry 0 -> Vector 0x31 on virtio-net-pci");
+    kprintln!(
+        "[M11 PASS 3/4] Enabled PCIe MSI-X (cap=0x{:x}, BAR={}) -> IDT Vector 0x{:x} on VirtIO-Net {:02x}:{:02x}.{}",
+        msix_cap,
+        msix_bir,
+        msix_vec,
+        nic.bdf().bus,
+        nic.bdf().device,
+        nic.bdf().function
+    );
+
+    // --- [M11 TEST 4/4] Interrupt-Driven Async Network I/O (`wait_for_msi_vector(0x31).await` + Zero Busy-Polling) ---
+    let io_exec = KernelExecutor::new();
+    let irq_rx_done = Arc::new(AtomicU64::new(0));
+    let done_clone = Arc::clone(&irq_rx_done);
+    let nic_clone = Arc::clone(nic);
+    io_exec.spawn(async move {
+        let new_cnt = wait_for_msi_vector(msix_vec, baseline_31).await;
+        if let Some(pkt) = nic_clone.poll_receive_ethernet_frame() {
+            done_clone.store((new_cnt << 32) | (pkt.len() as u64), Ordering::Release);
+        } else {
+            done_clone.store(new_cnt << 32, Ordering::Release);
+        }
+    });
+
+    // Park task on MSI WaitQueue first
+    io_exec.run_until_idle();
+    assert_eq!(irq_rx_done.load(Ordering::Acquire), 0);
+
+    // Transmit ARP Request to SLIRP `10.0.2.2`; QEMU `virtio-net-pci` asserts MSI-X `Vector 0x31`!
+    let arp_frame = rxnu_net::build_ethernet_arp_request(nic.mac_address(), [10, 0, 2, 15], [10, 0, 2, 2]);
+    nic.transmit_ethernet_frame(&arp_frame)
+        .expect("transmit ARP over MSI-X VirtIO-Net");
+
+    for _ in 0..200_000 {
+        deliver_pending_irqs();
+        io_exec.run_until_idle();
+        if irq_rx_done.load(Ordering::Acquire) != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let outcome = irq_rx_done.load(Ordering::Acquire);
+    let irq_cnt = outcome >> 32;
+    let rx_bytes = outcome & 0xFFFF_FFFF;
+    assert!(irq_cnt > baseline_31, "hardware MSI-X Vector 0x31 must fire and wake async Future!");
+    kprintln!(
+        "[M11 PASS 4/4] Hardware MSI-X Vector 0x31 fired (count={}) -> woke KernelExecutor Future & drained {}B RX frame!",
+        irq_cnt,
+        rx_bytes
     );
 }

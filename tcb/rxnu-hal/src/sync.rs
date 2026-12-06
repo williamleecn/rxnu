@@ -2,7 +2,11 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use alloc::collections::VecDeque;
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
 
 #[inline]
 fn save_and_disable_irq() -> bool {
@@ -190,6 +194,157 @@ impl<T> Drop for RevocableGuard<'_, T> {
     }
 }
 
+
+/// IRQ-safe wait queue waking suspended async `Future` tasks upon hardware MSI/timer or lock events.
+pub struct WaitQueue {
+    seq: AtomicU64,
+    wakers: IrqSpinLock<VecDeque<Waker>>,
+}
+
+impl WaitQueue {
+    pub const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            wakers: IrqSpinLock::new(VecDeque::new()),
+        }
+    }
+
+    #[inline]
+    pub fn sequence(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    pub fn register(&self, waker: &Waker) {
+        let mut q = self.wakers.lock();
+        if !q.iter().any(|w| w.will_wake(waker)) {
+            q.push_back(waker.clone());
+        }
+    }
+
+    pub fn wake_one(&self) -> bool {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        let w_opt = self.wakers.lock().pop_front();
+        if let Some(w) = w_opt {
+            w.wake();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn wake_all(&self) -> usize {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        let drained: alloc::vec::Vec<Waker> = self.wakers.lock().drain(..).collect();
+        let n = drained.len();
+        for w in drained {
+            w.wake();
+        }
+        n
+    }
+}
+
+impl Default for WaitQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Non-IRQ-masking sleepable mutex yielding contended callers onto a `WaitQueue`.
+pub struct SleepMutex<T> {
+    locked: AtomicBool,
+    waiters: WaitQueue,
+    contentions: AtomicU64,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: `SleepMutex` enforces exclusive mutable access to `T` when `T: Send`.
+unsafe impl<T: Send> Sync for SleepMutex<T> {}
+unsafe impl<T: Send> Send for SleepMutex<T> {}
+
+impl<T> SleepMutex<T> {
+    pub const fn new(val: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            waiters: WaitQueue::new(),
+            contentions: AtomicU64::new(0),
+            data: UnsafeCell::new(val),
+        }
+    }
+
+    pub fn try_lock(&self) -> Option<SleepMutexGuard<'_, T>> {
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(SleepMutexGuard { mutex: self })
+        } else {
+            None
+        }
+    }
+
+    pub fn lock_async(&self) -> SleepMutexLockFuture<'_, T> {
+        SleepMutexLockFuture {
+            mutex: self,
+            counted_contention: false,
+        }
+    }
+
+    #[inline]
+    pub fn contention_count(&self) -> u64 {
+        self.contentions.load(Ordering::Acquire)
+    }
+}
+
+pub struct SleepMutexGuard<'a, T> {
+    mutex: &'a SleepMutex<T>,
+}
+
+impl<T> Deref for SleepMutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.mutex.data.get() }
+    }
+}
+
+impl<T> DerefMut for SleepMutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.mutex.data.get() }
+    }
+}
+
+impl<T> Drop for SleepMutexGuard<'_, T> {
+    fn drop(&mut self) {
+        self.mutex.locked.store(false, Ordering::Release);
+        let _ = self.mutex.waiters.wake_one();
+    }
+}
+
+pub struct SleepMutexLockFuture<'a, T> {
+    mutex: &'a SleepMutex<T>,
+    counted_contention: bool,
+}
+
+impl<'a, T> Future for SleepMutexLockFuture<'a, T> {
+    type Output = SleepMutexGuard<'a, T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(g) = self.mutex.try_lock() {
+            return Poll::Ready(g);
+        }
+        if !self.counted_contention {
+            self.counted_contention = true;
+            self.mutex.contentions.fetch_add(1, Ordering::Relaxed);
+        }
+        self.mutex.waiters.register(cx.waker());
+        if let Some(g) = self.mutex.try_lock() {
+            Poll::Ready(g)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +372,31 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(!rev.revoke());
         assert!(rev.try_access().is_none());
+    }
+
+    #[test]
+    fn test_sleep_mutex_contention_and_waitqueue_wakeup() {
+        use crate::executor::KernelExecutor;
+        use alloc::sync::Arc;
+
+        let mtx = Arc::new(SleepMutex::new(10u64));
+        let held = mtx.try_lock().expect("initial lock succeeds");
+        assert!(mtx.try_lock().is_none(), "second try_lock must contend");
+
+        let exec = KernelExecutor::new();
+        let m2 = Arc::clone(&mtx);
+        exec.spawn(async move {
+            let mut g = m2.lock_async().await;
+            *g += 32;
+        });
+
+        // First poll while `held` is still alive -> records contention and suspends on WaitQueue!
+        exec.run_until_idle();
+        assert_eq!(mtx.contention_count(), 1);
+
+        // Dropping `held` wakes the waiter on `WaitQueue`!
+        drop(held);
+        exec.run_until_idle();
+        assert_eq!(*mtx.try_lock().unwrap(), 42);
     }
 }

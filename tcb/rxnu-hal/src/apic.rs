@@ -5,7 +5,10 @@
 
 use crate::io::IoMem;
 use crate::mm::{alloc_contiguous_phys, direct_map_limit, KERNEL_PMAP};
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, WaitQueue};
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use crate::HalError;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -14,6 +17,7 @@ use rxnu_boot_proto::PHYS_DIRECT_MAP_BASE;
 pub const IRQ_VECTOR_LAPIC_TIMER: u8 = 0x20;
 pub const IRQ_VECTOR_PCIE_MSI_BASE: u8 = 0x30;
 pub const IRQ_VECTOR_SMP_IPI: u8 = 0x41;
+pub const IRQ_VECTOR_SMP_WORK_STEAL: u8 = 0x42;
 pub const IRQ_VECTOR_LAPIC_SPURIOUS: u8 = 0xFF;
 
 pub const DEFAULT_LAPIC_PHYS: u64 = 0xFEE0_0000;
@@ -243,6 +247,20 @@ static SMP_IPI_COUNT: AtomicU64 = AtomicU64::new(0);
 pub type MsiIrqHandler = fn(u8);
 static MSI_HANDLERS: IrqSpinLock<[Option<MsiIrqHandler>; 16]> = IrqSpinLock::new([None; 16]);
 static MSI_DISPATCH_COUNT: AtomicU64 = AtomicU64::new(0);
+static MSI_VECTOR_COUNTS: [AtomicU64; 16] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+static MSI_WAIT_QUEUES: [WaitQueue; 16] = [
+    WaitQueue::new(), WaitQueue::new(), WaitQueue::new(), WaitQueue::new(),
+    WaitQueue::new(), WaitQueue::new(), WaitQueue::new(), WaitQueue::new(),
+    WaitQueue::new(), WaitQueue::new(), WaitQueue::new(), WaitQueue::new(),
+    WaitQueue::new(), WaitQueue::new(), WaitQueue::new(), WaitQueue::new(),
+];
+pub type ApWorkCallback = fn(u8);
+static AP_WORK_CALLBACK: IrqSpinLock<Option<ApWorkCallback>> = IrqSpinLock::new(None);
 
 #[inline]
 unsafe fn lapic_read(reg: usize) -> u32 {
@@ -304,12 +322,85 @@ pub fn msi_dispatch_count() -> u64 {
 pub(crate) fn handle_msi_interrupt(vector: u8) {
     MSI_DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed);
     if vector >= IRQ_VECTOR_PCIE_MSI_BASE && vector < IRQ_VECTOR_PCIE_MSI_BASE + 16 {
-        let h_opt = MSI_HANDLERS.lock()[(vector - IRQ_VECTOR_PCIE_MSI_BASE) as usize];
+        let idx = (vector - IRQ_VECTOR_PCIE_MSI_BASE) as usize;
+        MSI_VECTOR_COUNTS[idx].fetch_add(1, Ordering::AcqRel);
+        let h_opt = MSI_HANDLERS.lock()[idx];
         if let Some(h) = h_opt {
             h(vector);
         }
+        let _ = MSI_WAIT_QUEUES[idx].wake_all();
     }
     lapic_eoi();
+}
+
+pub fn msi_vector_count(vector: u8) -> u64 {
+    if vector >= IRQ_VECTOR_PCIE_MSI_BASE && vector < IRQ_VECTOR_PCIE_MSI_BASE + 16 {
+        MSI_VECTOR_COUNTS[(vector - IRQ_VECTOR_PCIE_MSI_BASE) as usize].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
+pub struct MsiIrqFuture {
+    vector: u8,
+    baseline_count: u64,
+}
+
+impl Future for MsiIrqFuture {
+    type Output = u64;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let idx = (self.vector - IRQ_VECTOR_PCIE_MSI_BASE) as usize;
+        let now = MSI_VECTOR_COUNTS[idx].load(Ordering::Acquire);
+        if now > self.baseline_count {
+            return Poll::Ready(now);
+        }
+        MSI_WAIT_QUEUES[idx].register(cx.waker());
+        let now2 = MSI_VECTOR_COUNTS[idx].load(Ordering::Acquire);
+        if now2 > self.baseline_count {
+            Poll::Ready(now2)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+pub fn wait_for_msi_vector(vector: u8, baseline_count: u64) -> MsiIrqFuture {
+    MsiIrqFuture {
+        vector,
+        baseline_count,
+    }
+}
+
+#[inline]
+pub fn current_apic_id() -> u8 {
+    unsafe { (lapic_read(LAPIC_REG_ID) >> 24) as u8 }
+}
+
+pub fn register_ap_work_callback(cb: ApWorkCallback) {
+    *AP_WORK_CALLBACK.lock() = Some(cb);
+}
+
+pub fn trigger_ap_work_steal_ipi(target_apic_id: u8) {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    unsafe {
+        lapic_write(LAPIC_REG_ICR_HIGH, (target_apic_id as u32) << 24);
+        lapic_write(
+            LAPIC_REG_ICR_LOW,
+            0x0000_4000 | (IRQ_VECTOR_SMP_WORK_STEAL as u32),
+        );
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
+    let _ = target_apic_id;
+}
+
+pub(crate) fn handle_smp_work_steal_ipi() {
+    let apic_id = current_apic_id();
+    let cb_opt = *AP_WORK_CALLBACK.lock();
+    lapic_eoi();
+    if let Some(cb) = cb_opt {
+        cb(apic_id);
+    }
 }
 
 pub(crate) fn handle_smp_ipi_on_ap() {
@@ -501,6 +592,16 @@ pub fn trigger_msi_vector_30_live() {
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     unsafe {
         core::arch::asm!("int 0x30", options(nostack));
+    }
+}
+
+
+/// Briefly opens `RFLAGS.IF` in Ring 0 so any pending Local APIC MSI/MSI-X interrupt in `IRR`
+/// dispatches immediately through the IDT and wakes its registered `WaitQueue`!
+pub fn deliver_pending_irqs() {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    unsafe {
+        core::arch::asm!("sti", "nop", "nop", "cli", options(nomem, nostack));
     }
 }
 

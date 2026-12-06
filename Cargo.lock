@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bus-pcie"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "drv-gop-fb"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "drv-hid-input"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "drv-q35-ahci-rkext"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-net"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "elf2macho"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rxnu-apfs",
  "rxnu-bsd",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "rio-kit"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -74,32 +74,32 @@ dependencies = [
 
 [[package]]
 name = "rxnu-apfs"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rxnu-storage",
 ]
 
 [[package]]
 name = "rxnu-boot-oc-shim"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-boot-proto"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "rxnu-boot-uefi"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-bsd"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "drv-hid-input",
  "rio-kit",
@@ -113,14 +113,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-hal"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-kernel"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bus-pcie",
  "drv-gop-fb",
@@ -140,14 +140,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-mach"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-mig-iokit"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -157,18 +157,18 @@ dependencies = [
 
 [[package]]
 name = "rxnu-net"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-osserialize"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "rxnu-rkext-loader"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-storage"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rxnu-hal",
 ]
