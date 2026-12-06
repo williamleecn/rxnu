@@ -3,6 +3,7 @@ name = "rxnu-apfs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "100% Safe Rust (#![forbid(unsafe_code)]) Apple File System (APFS) read-only container/volume driver with Fletcher-64 verification"
+description = "100% Safe Rust (#![forbid(unsafe_code)]) APFS multi-level B-Tree & Copy-on-Write volume driver"
 
 [dependencies]
+rxnu-storage = { path = "../rxnu-storage" }

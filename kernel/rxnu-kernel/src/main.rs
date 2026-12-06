@@ -2,7 +2,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! `rxnu-kernel` (v0.6.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v0.7.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -22,6 +22,7 @@ use rio_kit::{
     RegistryIterator, TaskCredentials, UserClientKObject,
 };
 use rxnu_apfs::{ApfsError, ApfsVolume};
+use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, StorageError, SECTOR_SIZE};
 use rxnu_bsd::commpage::{update_global_commpage_cpus, MappedCommpage, COMM_PAGE64_SIGNATURE_BYTES, COMM_PAGE_THIS_VERSION};
 use rxnu_bsd::sched::{run_concurrent_preemptive_processes, SchedProcState};
 use rxnu_bsd::errno::Errno;
@@ -190,7 +191,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v0.6.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v0.7.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -221,8 +222,11 @@ fn kernel_main(ctx: &HalContext) -> ! {
     kprintln!("\n--- [Phase 6] Stage M6 Isolated CR3 UserPmap, ACPI MADT SMP, PCIe MSI & Preemptive LAPIC Scheduler Suite ---");
     run_m6_verification_suite(ctx, &mig_server);
 
+    kprintln!("\n--- [Phase 7] Stage M7 .rkext SATA H2D/PRDT DMA, UEFI GPT Partition & Multi-Level CoW APFS Disk Suite ---");
+    run_m7_verification_suite(&registry);
+
     kprintln!("================================================================");
-    kprintln!("[M6 COMPLETE] All Stage M1..M6 RXNU subsystems, Dual-Core SMP IPI, PCIe MSI & 6-Proc Preemptive CR3 Suite verified!");
+    kprintln!("[M7 COMPLETE] All Stage M1..M7 RXNU subsystems & live SATA DMA -> GPT -> CoW APFS disk persistence verified!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
 }
@@ -958,7 +962,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 0.6.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 0.7.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -1462,5 +1466,202 @@ fn run_m6_verification_suite(ctx: &HalContext, mig_server: &Arc<IokitMigServer>)
         "[M6 PASS 5/5] Verified 6x400k isolated-CR3 iterations at identical VA 0x100012408 & clean UserPmap reclamation (frames {} -> {})",
         frames_baseline,
         frames_after
+    );
+}
+
+struct RkextSataPortBlockDevice {
+    uc: Arc<dyn rio_kit::UserClient>,
+    port_idx: u64,
+    total_sectors: u64,
+    dma_reads: AtomicU64,
+    dma_writes: AtomicU64,
+}
+
+impl BlockDevice for RkextSataPortBlockDevice {
+    fn total_sectors(&self) -> u64 {
+        self.total_sectors
+    }
+
+    fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), StorageError> {
+        if dst.is_empty() || (dst.len() % SECTOR_SIZE) != 0 {
+            return Err(StorageError::UnalignedBuffer);
+        }
+        let mut offset = 0usize;
+        while offset < dst.len() {
+            let chunk = (dst.len() - offset).min(4096);
+            let cur_lba = lba + ((offset / SECTOR_SIZE) as u64);
+            let mut sc_out = Vec::new();
+            let mut st_out = Vec::new();
+            let in_sc = [self.port_idx, cur_lba, chunk as u64];
+            let mut args = MethodArgs {
+                scalars_in: &in_sc,
+                struct_in: &[],
+                scalars_out: &mut sc_out,
+                struct_out: &mut st_out,
+            };
+            dispatch_sync_checked(self.uc.as_ref(), 4, &mut args)
+                .map_err(|_| StorageError::IoError)?;
+            if st_out.len() != chunk {
+                return Err(StorageError::IoError);
+            }
+            dst[offset..offset + chunk].copy_from_slice(&st_out);
+            self.dma_reads.fetch_add(1, Ordering::Relaxed);
+            offset += chunk;
+        }
+        Ok(())
+    }
+
+    fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), StorageError> {
+        if src.is_empty() || (src.len() % SECTOR_SIZE) != 0 {
+            return Err(StorageError::UnalignedBuffer);
+        }
+        let mut offset = 0usize;
+        while offset < src.len() {
+            let chunk = (src.len() - offset).min(4096);
+            let cur_lba = lba + ((offset / SECTOR_SIZE) as u64);
+            let mut sc_out = Vec::new();
+            let mut st_out = Vec::new();
+            let in_sc = [self.port_idx, cur_lba];
+            let mut args = MethodArgs {
+                scalars_in: &in_sc,
+                struct_in: &src[offset..offset + chunk],
+                scalars_out: &mut sc_out,
+                struct_out: &mut st_out,
+            };
+            dispatch_sync_checked(self.uc.as_ref(), 5, &mut args)
+                .map_err(|_| StorageError::IoError)?;
+            self.dma_writes.fetch_add(1, Ordering::Relaxed);
+            offset += chunk;
+        }
+        Ok(())
+    }
+}
+
+fn run_m7_verification_suite(registry: &Arc<IoRegistry>) {
+    // Locate dynamically loaded `Q35AhciController` (.rkext) and bind SATA Port 1 (`ide.1` GPT disk)!
+    let mut match_map = PropMap::new();
+    match_map.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
+    let ahci_entry = registry
+        .find_matching_services(&match_map.into_os_value())
+        .next()
+        .expect("Q35AhciController must be registered");
+    let conn_port = ahci_entry
+        .open_user_client(&TaskCredentials::KERNEL_SELF, 0, None)
+        .expect("open kernel UserClient on Q35AhciController");
+    let KernelObject::IoUserClient(ref k_uc) = *conn_port.kobject() else {
+        panic!("expected IoUserClient");
+    };
+    let uc = Arc::clone(
+        k_uc.as_any()
+            .downcast_ref::<UserClientKObject>()
+            .unwrap()
+            .client(),
+    );
+
+    let sata_disk = Arc::new(RkextSataPortBlockDevice {
+        uc,
+        port_idx: 1, // AHCI Port 1 (`ide.1` attached in QEMU)
+        total_sectors: 4096, // 2 MiB raw GPT disk
+        dma_reads: AtomicU64::new(0),
+        dma_writes: AtomicU64::new(0),
+    });
+
+    // --- [M7 TEST 1/5] Live `.rkext` SATA Port 1 DMA Read + CRC32 UEFI GPT Partition Discovery ---
+    let gpt = parse_gpt_from_device(sata_disk.as_ref())
+        .expect("parse UEFI GPT over live q35_ahci.rkext SATA Port 1 DMA");
+    assert_eq!(gpt.partitions.len(), 1);
+    let p0 = &gpt.partitions[0];
+    assert!(p0.is_apple_apfs(), "GPT partition 0 must carry Apple APFS Type GUID");
+    assert_eq!(p0.name, "RXNU DataHD");
+    assert_eq!(p0.first_lba, 64);
+
+    let apfs_part = PartitionSlice::new(
+        sata_disk.clone() as Arc<dyn BlockDevice>,
+        p0.first_lba,
+        p0.last_lba,
+    )
+    .expect("create bounds-checked APFS PartitionSlice");
+    kprintln!(
+        "[M7 PASS 1/5] q35_ahci.rkext SATA Port 1 DMA parsed CRC32 GPT: part0='{}' (Apple APFS GUID, LBA {}..={})",
+        p0.name,
+        p0.first_lba,
+        p0.last_lba
+    );
+
+    // --- [M7 TEST 2/5] Mount Multi-Level (Height=2) APFS `"DataHD"` Volume Directly Off SATA Disk ---
+    let mut disk_vol = ApfsVolume::mount_from_block_device(apfs_part.as_ref())
+        .expect("mount 2-level B-Tree APFS DataHD from SATA Port 1");
+    assert_eq!(disk_vol.volume_name(), "DataHD");
+    assert_eq!(disk_vol.transaction_xid(), 200);
+    assert_eq!(disk_vol.btree_height(), 2);
+    let conf_bytes = disk_vol
+        .read_file("/etc/storage.conf")
+        .expect("read /etc/storage.conf from 2-level APFS B-Tree");
+    assert_eq!(conf_bytes, b"STORAGE_BACKEND=AHCI_DMA_GPT_APFS_M7\n");
+    kprintln!(
+        "[M7 PASS 2/5] Mounted multi-level APFS '{}' (xid={}, B-Tree height={}, Fletcher-64 OK) via {} SATA DMA reads",
+        disk_vol.volume_name(),
+        disk_vol.transaction_xid(),
+        disk_vol.btree_height(),
+        sata_disk.dma_reads.load(Ordering::Relaxed)
+    );
+
+    // --- [M7 TEST 3/5] Commit Crash-Consistent Copy-on-Write (`CoW`, `xid 200 -> 201`) Transaction to SATA Disk ---
+    let cow_payload = b"COW_PERSISTED_ON_SATA_PORT1_M7_XID_201\n".to_vec();
+    let committed_xid = disk_vol
+        .commit_write_file_cow(
+            "/var/db/cow_journal.log",
+            cow_payload.clone(),
+            Some(apfs_part.as_ref()),
+        )
+        .expect("commit APFS CoW write transaction to SATA Port 1");
+    assert_eq!(committed_xid, 201);
+    let writes_done = sata_disk.dma_writes.load(Ordering::Relaxed);
+    assert!(writes_done >= 9, "CoW commit must flush new extent + B-Tree + omap + APSB + NXSB via SATA DMA");
+    drop(disk_vol);
+    kprintln!(
+        "[M7 PASS 3/5] Committed APFS Copy-on-Write tx (xid=200 -> 201) to physical SATA Port 1 ({} 4KiB DMA writes + FLUSH)",
+        writes_done
+    );
+
+    // --- [M7 TEST 4/5] Cold Re-Mount from Physical SATA Disk & Verify Persisted CoW State ---
+    let remounted_vol = ApfsVolume::mount_from_block_device(apfs_part.as_ref())
+        .expect("cold re-mount APFS DataHD after CoW flush");
+    assert_eq!(remounted_vol.transaction_xid(), 201);
+    assert_eq!(remounted_vol.btree_height(), 2);
+    assert_eq!(
+        remounted_vol.read_file("/var/db/cow_journal.log").unwrap(),
+        cow_payload
+    );
+    assert_eq!(
+        remounted_vol.read_file("/etc/storage.conf").unwrap(),
+        b"STORAGE_BACKEND=AHCI_DMA_GPT_APFS_M7\n"
+    );
+    kprintln!(
+        "[M7 PASS 4/5] Cold SATA DMA re-mount verified xid=201, '/var/db/cow_journal.log' ({}B) & untouched '/etc/storage.conf'",
+        cow_payload.len()
+    );
+
+    // --- [M7 TEST 5/5] VFS `/Volumes/DataHD` Overlay & PartitionSlice Out-of-Bounds DMA Protection ---
+    let mut oob_buf = [0u8; 512];
+    assert_eq!(
+        apfs_part.read_sectors(apfs_part.total_sectors(), &mut oob_buf),
+        Err(StorageError::OutOfBounds)
+    );
+    let data_vfs = RamFs::new(false);
+    let exported_cnt = data_vfs
+        .mount_apfs_volume(&remounted_vol, false)
+        .expect("mount DataHD under /Volumes/DataHD");
+    assert_eq!(exported_cnt, 2);
+    let mut fds = FdTable::new_with_stdio(data_vfs);
+    let jfd = fds
+        .open("/Volumes/DataHD/var/db/cow_journal.log", O_RDONLY)
+        .unwrap();
+    let mut jbuf = [0u8; 64];
+    let n = fds.read(jfd, &mut jbuf).unwrap();
+    assert_eq!(&jbuf[..n], cow_payload.as_slice());
+    fds.close(jfd).unwrap();
+    kprintln!(
+        "[M7 PASS 5/5] Mounted '/Volumes/DataHD' into VFS & verified PartitionSlice LBA out-of-bounds DMA guard"
     );
 }

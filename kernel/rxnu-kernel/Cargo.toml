@@ -18,6 +18,7 @@ rxnu-mach = { path = "../rxnu-mach" }
 rio-kit = { path = "../rio-kit" }
 rxnu-mig-iokit = { path = "../rxnu-mig-iokit" }
 rxnu-rkext-loader = { path = "../rxnu-rkext-loader" }
+rxnu-storage = { path = "../rxnu-storage" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-bsd = { path = "../rxnu-bsd" }
 bus-pcie = { path = "../../drivers/bus-pcie" }

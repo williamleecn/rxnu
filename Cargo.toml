@@ -10,6 +10,7 @@ members = [
     "kernel/rio-kit",
     "kernel/rxnu-mig-iokit",
     "kernel/rxnu-rkext-loader",
+    "kernel/rxnu-storage",
     "kernel/rxnu-apfs",
     "kernel/rxnu-bsd",
     "kernel/rxnu-kernel",
@@ -19,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

@@ -1,12 +1,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `drv-q35-ahci-rkext` (Stage M3) — Dynamically loaded `#![forbid(unsafe_code)]` `.rkext` PCIe driver
+//! `drv-q35-ahci-rkext` (Stage M7) — Dynamically loaded `#![forbid(unsafe_code)]` `.rkext` PCIe SATA AHCI driver
 //! supporting:
 //! - Selector `0`: Sync scalar controller info (`IOConnectCallScalarMethod`)
 //! - Selector `1`: Sync live `ABAR` register read
 //! - Selector `2`: Async port status scan (`IOConnectCallAsyncMethod` -> `KernelExecutor` -> `wake_port`)
 //! - Selector `3`: Bulk `> 4096B` OOL zero-copy FNV-1a checksum & variable-length telemetry output (`2865` / `2872`)
+//! - Selector `4`: Live SATA H2D FIS (`0x27`) + PRDT Scatter-Gather DMA Sector Read (`ATA_CMD_READ_DMA_EXT = 0x25`)
+//! - Selector `5`: Live SATA H2D FIS (`0x27`) + PRDT Scatter-Gather DMA Sector Write (`ATA_CMD_WRITE_DMA_EXT = 0x35` + `FLUSH = 0xEA`)
 //! - `IOConnectMapMemory64` (MIG `2863`): Direct 4KiB physical telemetry page shared into user Ring 3!
 //! - Mach Trap `#100` (`call_trap`): Direct Ring 3 -> Ring 0 hardware register fast path!
 
@@ -36,19 +38,43 @@ const AHCI_REG_CAP: usize = 0x00;
 const AHCI_REG_GHC: usize = 0x04;
 const AHCI_REG_PI: usize = 0x0C;
 const AHCI_REG_VS: usize = 0x10;
-const AHCI_PORT0_SSTS: usize = 0x128; // Port 0 Serial ATA Status
+const AHCI_PORT0_SSTS: usize = 0x128;
 
-/// `"AHCISHM3"` magic written at offset 0 of the shared `IOConnectMapMemory64` page!
+// Per-port register offsets relative to `0x100 + port * 0x80`
+const PX_CLB: usize = 0x00;
+const PX_CLBU: usize = 0x04;
+const PX_FB: usize = 0x08;
+const PX_FBU: usize = 0x0C;
+const PX_IS: usize = 0x10;
+const PX_CMD: usize = 0x18;
+const PX_TFD: usize = 0x20;
+const PX_SSTS: usize = 0x28;
+const PX_SERR: usize = 0x30;
+const PX_CI: usize = 0x38;
+
+const PX_CMD_ST: u32 = 1 << 0;
+const PX_CMD_FRE: u32 = 1 << 4;
+const PX_CMD_FR: u32 = 1 << 14;
+const PX_CMD_CR: u32 = 1 << 15;
+const PX_IS_TFES: u32 = 1 << 30;
+
+const FIS_TYPE_REG_H2D: u8 = 0x27;
+const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
+const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
+const ATA_CMD_FLUSH_CACHE_EXT: u8 = 0xEA;
+
 pub const AHCI_SHARED_MEM_MAGIC: u64 = 0x4148_4349_5348_4D33;
 
 pub const K_AHCI_METHOD_GET_INFO: u32 = 0;
 pub const K_AHCI_METHOD_READ_REG: u32 = 1;
 pub const K_AHCI_METHOD_ASYNC_PORT_SCAN: u32 = 2;
 pub const K_AHCI_METHOD_BULK_OOL_CHECKSUM: u32 = 3;
+pub const K_AHCI_METHOD_READ_SECTORS_DMA: u32 = 4;
+pub const K_AHCI_METHOD_WRITE_SECTORS_DMA: u32 = 5;
 
 static AHCI_MATCH_RULES: [PciMatchRule; 1] = [PciMatchRule::class(0x01, 0x06, 0x01)];
 
-static AHCI_USER_CLIENT_METHODS: [MethodSpec; 4] = [
+static AHCI_USER_CLIENT_METHODS: [MethodSpec; 6] = [
     MethodSpec {
         selector: K_AHCI_METHOD_GET_INFO,
         scalar_in: CountSpec::Exact(0),
@@ -81,7 +107,30 @@ static AHCI_USER_CLIENT_METHODS: [MethodSpec; 4] = [
         struct_out: SizeSpec::Any,
         allow_async: false,
     },
+    MethodSpec {
+        selector: K_AHCI_METHOD_READ_SECTORS_DMA,
+        scalar_in: CountSpec::Exact(3), // [port_idx, lba_512, byte_len (512..=4096)]
+        struct_in: SizeSpec::Exact(0),
+        scalar_out: CountSpec::Exact(1), // [bytes_transferred]
+        struct_out: SizeSpec::Any,
+        allow_async: false,
+    },
+    MethodSpec {
+        selector: K_AHCI_METHOD_WRITE_SECTORS_DMA,
+        scalar_in: CountSpec::Exact(2), // [port_idx, lba_512]
+        struct_in: SizeSpec::Any,        // raw sector payload (512..=4096B)
+        scalar_out: CountSpec::Exact(1), // [bytes_written]
+        struct_out: SizeSpec::Exact(0),
+        allow_async: false,
+    },
 ];
+
+struct AhciDmaRing {
+    /// `[0..1024]`: Command List (`PxCLB`), `[1024..1280]`: Received FIS (`PxFB`), `[2048..2560]`: Command Table 0 (`CFIS` + `PRDT[0]`)
+    cmd_fis_page: DmaCoherent<[u8; 4096]>,
+    data_page: DmaCoherent<[u8; 4096]>,
+    initialized_ports_mask: u32,
+}
 
 struct AhciHwState {
     abar_phys: u64,
@@ -91,7 +140,7 @@ struct AhciHwState {
     pi: u32,
     vs: u32,
     dma_iova: u64,
-    _cmd_list_dma: DmaCoherent<[u64; 32]>,
+    dma_ring: IrqSpinLock<AhciDmaRing>,
     shared_telemetry_page: IrqSpinLock<DmaCoherent<[u64; 8]>>,
     shared_telemetry_phys: u64,
     sync_calls: AtomicU64,
@@ -109,8 +158,149 @@ impl AhciHwState {
             self.abar_phys,
             self.dma_iova,
             count,
-            0x5258_4E55_4D33_0001,
+            0x5258_4E55_4D37_0001,
         ]);
+    }
+
+    fn ensure_port_rebased(
+        &self,
+        abar_io: &IoMem,
+        ring: &mut AhciDmaRing,
+        port: usize,
+    ) -> Result<(), KernReturn> {
+        if port >= 6 || (self.pi & (1 << port)) == 0 {
+            return Err(KernReturn::IoNoDevice);
+        }
+        let pbase = 0x100 + port * 0x80;
+        let ssts = abar_io.read_u32(pbase + PX_SSTS).map_err(|_| KernReturn::IoNoDevice)?;
+        if (ssts & 0x0F) != 0x03 {
+            return Err(KernReturn::IoNoDevice);
+        }
+        if (ring.initialized_ports_mask & (1 << port)) != 0 {
+            return Ok(());
+        }
+
+        // Stop command engine (`ST` & `FRE`) before rebasing `PxCLB` / `PxFB` per AHCI 1.3.1 §10.1.2!
+        let mut cmd = abar_io.read_u32(pbase + PX_CMD).map_err(|_| KernReturn::Failure)?;
+        cmd &= !(PX_CMD_ST | PX_CMD_FRE);
+        abar_io.write_u32(pbase + PX_CMD, cmd).map_err(|_| KernReturn::Failure)?;
+        for _ in 0..200_000 {
+            let c = abar_io.read_u32(pbase + PX_CMD).map_err(|_| KernReturn::Failure)?;
+            if (c & (PX_CMD_CR | PX_CMD_FR)) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+
+        let clb_pa = ring.cmd_fis_page.iova();
+        let fb_pa = clb_pa + 1024;
+        abar_io.write_u32(pbase + PX_CLB, clb_pa as u32).map_err(|_| KernReturn::Failure)?;
+        abar_io.write_u32(pbase + PX_CLBU, (clb_pa >> 32) as u32).map_err(|_| KernReturn::Failure)?;
+        abar_io.write_u32(pbase + PX_FB, fb_pa as u32).map_err(|_| KernReturn::Failure)?;
+        abar_io.write_u32(pbase + PX_FBU, (fb_pa >> 32) as u32).map_err(|_| KernReturn::Failure)?;
+        abar_io.write_u32(pbase + PX_SERR, 0xFFFF_FFFF).map_err(|_| KernReturn::Failure)?;
+        abar_io.write_u32(pbase + PX_IS, 0xFFFF_FFFF).map_err(|_| KernReturn::Failure)?;
+
+        let new_cmd = abar_io.read_u32(pbase + PX_CMD).map_err(|_| KernReturn::Failure)? | PX_CMD_FRE | PX_CMD_ST;
+        abar_io.write_u32(pbase + PX_CMD, new_cmd).map_err(|_| KernReturn::Failure)?;
+        ring.initialized_ports_mask |= 1 << port;
+        Ok(())
+    }
+
+    fn exec_sata_dma_cmd(
+        &self,
+        port: usize,
+        ata_cmd: u8,
+        lba: u64,
+        sector_count: u16,
+        is_write: bool,
+        byte_len: usize,
+        write_payload: Option<&[u8]>,
+        read_out: Option<&mut Vec<u8>>,
+    ) -> Result<(), KernReturn> {
+        let abar_io = self.abar.try_access().ok_or(KernReturn::IoNoDevice)?;
+        let mut ring = self.dma_ring.lock();
+        self.ensure_port_rebased(&abar_io, &mut ring, port)?;
+
+        let pbase = 0x100 + port * 0x80;
+        for _ in 0..500_000 {
+            let tfd = abar_io.read_u32(pbase + PX_TFD).map_err(|_| KernReturn::Failure)?;
+            if (tfd & 0x88) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+
+        if let Some(src) = write_payload {
+            let mut dpage = [0u8; 4096];
+            dpage[..src.len()].copy_from_slice(src);
+            ring.data_page.write(dpage);
+        }
+
+        let clb_pa = ring.cmd_fis_page.iova();
+        let ctba_pa = clb_pa + 2048;
+        let data_pa = ring.data_page.iova();
+
+        let mut cpage = [0u8; 4096];
+        // Command Header Slot 0 at `[0..32]`
+        let prdtl: u32 = if byte_len > 0 { 1 } else { 0 };
+        let w_bit: u32 = if is_write { 1 << 6 } else { 0 };
+        let hdr_dw0: u32 = 5u32 | w_bit | (prdtl << 16); // CFL = 5 DWORDs (20B H2D FIS)
+        cpage[0..4].copy_from_slice(&hdr_dw0.to_le_bytes());
+        cpage[4..8].copy_from_slice(&0u32.to_le_bytes());
+        cpage[8..16].copy_from_slice(&ctba_pa.to_le_bytes());
+
+        // Command Table 0 at `[2048..]` -> Host-to-Device Register FIS (`0x27`)
+        let cfis = &mut cpage[2048..2068];
+        cfis[0] = FIS_TYPE_REG_H2D;
+        cfis[1] = 0x80; // Command update bit
+        cfis[2] = ata_cmd;
+        cfis[3] = 0;
+        cfis[4] = (lba & 0xFF) as u8;
+        cfis[5] = ((lba >> 8) & 0xFF) as u8;
+        cfis[6] = ((lba >> 16) & 0xFF) as u8;
+        cfis[7] = 1 << 6; // LBA48 mode
+        cfis[8] = ((lba >> 24) & 0xFF) as u8;
+        cfis[9] = ((lba >> 32) & 0xFF) as u8;
+        cfis[10] = ((lba >> 40) & 0xFF) as u8;
+        cfis[11] = 0;
+        cfis[12] = (sector_count & 0xFF) as u8;
+        cfis[13] = ((sector_count >> 8) & 0xFF) as u8;
+
+        if byte_len > 0 {
+            let prdt0 = &mut cpage[2048 + 0x80..2048 + 0x90];
+            prdt0[0..8].copy_from_slice(&data_pa.to_le_bytes());
+            prdt0[8..12].copy_from_slice(&0u32.to_le_bytes());
+            prdt0[12..16].copy_from_slice(&((byte_len - 1) as u32).to_le_bytes());
+        }
+        ring.cmd_fis_page.write(cpage);
+
+        abar_io.write_u32(pbase + PX_IS, 0xFFFF_FFFF).map_err(|_| KernReturn::Failure)?;
+        abar_io.write_u32(pbase + PX_CI, 1).map_err(|_| KernReturn::Failure)?;
+
+        let mut completed = false;
+        for _ in 0..5_000_000 {
+            let is = abar_io.read_u32(pbase + PX_IS).map_err(|_| KernReturn::Failure)?;
+            if (is & PX_IS_TFES) != 0 {
+                return Err(KernReturn::Failure);
+            }
+            let ci = abar_io.read_u32(pbase + PX_CI).map_err(|_| KernReturn::Failure)?;
+            if (ci & 1) == 0 {
+                completed = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !completed {
+            return Err(KernReturn::Failure);
+        }
+
+        if let Some(out_vec) = read_out {
+            let dpage = ring.data_page.read();
+            out_vec.extend_from_slice(&dpage[..byte_len]);
+        }
+
+        Ok(())
     }
 }
 
@@ -150,9 +340,11 @@ impl Driver<PciBus> for Q35AhciDriver {
             (cap, ghc, pi, vs)
         };
 
-        let cmd_list_dma: DmaCoherent<[u64; 32]> =
+        let cmd_fis_page: DmaCoherent<[u8; 4096]> =
             DmaCoherent::alloc_zeroed().map_err(|_| KernReturn::ResourceShortage)?;
-        let dma_iova = cmd_list_dma.iova();
+        let dma_iova = cmd_fis_page.iova();
+        let data_page: DmaCoherent<[u8; 4096]> =
+            DmaCoherent::alloc_zeroed().map_err(|_| KernReturn::ResourceShortage)?;
 
         let shm_page: DmaCoherent<[u64; 8]> =
             DmaCoherent::alloc_zeroed().map_err(|_| KernReturn::ResourceShortage)?;
@@ -166,7 +358,11 @@ impl Driver<PciBus> for Q35AhciDriver {
             pi,
             vs,
             dma_iova,
-            _cmd_list_dma: cmd_list_dma,
+            dma_ring: IrqSpinLock::new(AhciDmaRing {
+                cmd_fis_page,
+                data_page,
+                initialized_ports_mask: 0,
+            }),
             shared_telemetry_page: IrqSpinLock::new(shm_page),
             shared_telemetry_phys: shm_phys,
             sync_calls: AtomicU64::new(0),
@@ -175,12 +371,13 @@ impl Driver<PciBus> for Q35AhciDriver {
         hw.sync_telemetry_page();
 
         kprintln!(
-            "Q35AhciDriver (.rkext M3) bound {:04x}:{:04x} ABAR=0x{:x} VS=0x{:08x} SHM=0x{:x}",
+            "Q35AhciDriver (.rkext M7) bound {:04x}:{:04x} ABAR=0x{:x} VS=0x{:08x} PI=0x{:x} DMA=0x{:x}",
             dev.vendor_id,
             dev.device_id,
             bar5_meta.phys_addr,
             vs,
-            shm_phys
+            pi,
+            dma_iova
         );
 
         Ok(Arc::new(AhciControllerService { hw }))
@@ -260,50 +457,102 @@ impl UserClient for AhciUserClient {
                 Ok(())
             }
             K_AHCI_METHOD_READ_REG => {
-                let offset = args.scalars_in[0] as usize;
-                if offset > 0x180 || (offset & 3) != 0 {
-                    return Err(KernReturn::IoBadArgument);
-                }
+                let reg_off = args.scalars_in[0] as usize;
                 let guard = self.hw.abar.try_access().ok_or(KernReturn::IoNoDevice)?;
-                let val = guard.read_u32(offset).map_err(|_| KernReturn::Failure)?;
+                let val = guard.read_u32(reg_off).map_err(|_| KernReturn::IoBadArgument)?;
                 args.scalars_out.push(val as u64);
                 Ok(())
             }
             K_AHCI_METHOD_BULK_OOL_CHECKSUM => {
+                if args.struct_in.len() <= 4096 {
+                    return Err(KernReturn::IoBadArgument);
+                }
                 let hash = fnv1a_64(args.struct_in);
                 args.scalars_out.push(hash);
                 args.scalars_out.push(args.struct_in.len() as u64);
-                // Emit 5120-byte (`> 4096B`) variable-length diagnostic report for MIG 2872 / OOL output!
-                let mut report = vec![0xA5u8; 5120];
-                report[0..8].copy_from_slice(&hash.to_le_bytes());
-                report[8..16].copy_from_slice(&(self.hw.vs as u64).to_le_bytes());
+
+                let mut report = vec![0u8; 5120];
+                report[0..8].copy_from_slice(&AHCI_SHARED_MEM_MAGIC.to_le_bytes());
+                report[8..16].copy_from_slice(&hash.to_le_bytes());
+                report[16..24].copy_from_slice(&(self.hw.vs as u64).to_le_bytes());
+                report[24..32].copy_from_slice(&(args.struct_in.len() as u64).to_le_bytes());
                 args.struct_out.extend_from_slice(&report);
+                Ok(())
+            }
+            K_AHCI_METHOD_READ_SECTORS_DMA => {
+                let port = args.scalars_in[0] as usize;
+                let lba = args.scalars_in[1];
+                let byte_len = args.scalars_in[2] as usize;
+                if byte_len == 0 || byte_len > 4096 || (byte_len % 512) != 0 {
+                    return Err(KernReturn::IoBadArgument);
+                }
+                let sec_cnt = (byte_len / 512) as u16;
+                self.hw.exec_sata_dma_cmd(
+                    port,
+                    ATA_CMD_READ_DMA_EXT,
+                    lba,
+                    sec_cnt,
+                    false,
+                    byte_len,
+                    None,
+                    Some(args.struct_out),
+                )?;
+                args.scalars_out.push(byte_len as u64);
+                Ok(())
+            }
+            K_AHCI_METHOD_WRITE_SECTORS_DMA => {
+                let port = args.scalars_in[0] as usize;
+                let lba = args.scalars_in[1];
+                let byte_len = args.struct_in.len();
+                if byte_len == 0 || byte_len > 4096 || (byte_len % 512) != 0 {
+                    return Err(KernReturn::IoBadArgument);
+                }
+                let sec_cnt = (byte_len / 512) as u16;
+                self.hw.exec_sata_dma_cmd(
+                    port,
+                    ATA_CMD_WRITE_DMA_EXT,
+                    lba,
+                    sec_cnt,
+                    true,
+                    byte_len,
+                    Some(args.struct_in),
+                    None,
+                )?;
+                self.hw.exec_sata_dma_cmd(
+                    port,
+                    ATA_CMD_FLUSH_CACHE_EXT,
+                    0,
+                    0,
+                    false,
+                    0,
+                    None,
+                    None,
+                )?;
+                args.scalars_out.push(byte_len as u64);
                 Ok(())
             }
             _ => Err(KernReturn::IoUnsupported),
         }
     }
 
-    fn call_async<'a>(
-        &'a self,
+    fn call_async(
+        &self,
         selector: u32,
         args: OwnedMethodArgs,
-    ) -> Pin<Box<dyn Future<Output = Result<AsyncResult, KernReturn>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<AsyncResult, KernReturn>> + Send>> {
         let hw = Arc::clone(&self.hw);
         Box::pin(async move {
             if selector != K_AHCI_METHOD_ASYNC_PORT_SCAN {
                 return Err(KernReturn::IoUnsupported);
             }
-            let port_idx = (args.scalars_in[0] as usize).min(5);
-            // Cooperatively yield on `KernelExecutor` simulating hardware IRQ wait!
+            let _port_idx = *args.scalars_in.first().ok_or(KernReturn::IoBadArgument)?;
             YieldOnce::new().await;
-
-            let guard = hw.abar.try_access().ok_or(KernReturn::IoNoDevice)?;
-            let pi = guard.read_u32(AHCI_REG_PI).map_err(|_| KernReturn::Failure)?;
-            let ssts_off = AHCI_PORT0_SSTS + port_idx * 0x80;
-            let ssts = guard.read_u32(ssts_off).map_err(|_| KernReturn::Failure)?;
+            let ssts = {
+                let guard = hw.abar.try_access().ok_or(KernReturn::IoNoDevice)?;
+                guard.read_u32(AHCI_PORT0_SSTS).unwrap_or(0)
+            };
             Ok(AsyncResult {
-                scalars_out: vec![hw.vs as u64, pi as u64, ssts as u64],
+                scalars_out: vec![hw.vs as u64, hw.pi as u64, ssts as u64],
                 struct_out: Vec::new(),
             })
         })
@@ -314,15 +563,13 @@ impl UserClient for AhciUserClient {
         memory_type: u32,
         _flags: u32,
     ) -> Result<SharedMemGrant, KernReturn> {
-        if memory_type == 0 {
-            self.hw.sync_telemetry_page();
-            Ok(SharedMemGrant {
-                phys_frames: vec![self.hw.shared_telemetry_phys],
-                writable: false,
-            })
-        } else {
-            Err(KernReturn::IoBadArgument)
+        if memory_type != 0 {
+            return Err(KernReturn::IoBadArgument);
         }
+        Ok(SharedMemGrant {
+            phys_frames: vec![self.hw.shared_telemetry_phys],
+            writable: false,
+        })
     }
 
     fn call_trap(
@@ -335,13 +582,10 @@ impl UserClient for AhciUserClient {
         _p5: u64,
         _p6: u64,
     ) -> Result<u64, KernReturn> {
-        if index == 0 {
-            let guard = self.hw.abar.try_access().ok_or(KernReturn::IoNoDevice)?;
-            let vs = guard.read_u32(AHCI_REG_VS).map_err(|_| KernReturn::Failure)?;
-            Ok((vs as u64) ^ p1)
-        } else {
-            Err(KernReturn::IoUnsupported)
+        if index != 0 {
+            return Err(KernReturn::IoUnsupported);
         }
+        Ok((self.hw.vs as u64) ^ p1)
     }
 
     fn client_close(&self) {
@@ -352,7 +596,7 @@ impl UserClient for AhciUserClient {
 fn rkext_init(api: &PciRkextKernelApi) -> Result<(), i32> {
     let bound = (api.register_pci_driver)(&api.pci_manager, Arc::new(Q35AhciDriver));
     kprintln!(
-        "drv-q35-ahci-rkext (M3) initialized via ELF relocation (bound {} AHCI device(s))",
+        "drv-q35-ahci-rkext (M7) initialized via ELF relocation (bound {} AHCI device(s))",
         bound
     );
     Ok(())
