@@ -3,6 +3,7 @@
 //! and nested multi-process `posix_spawn` (`#244`) + `wait4` (`#7`).
 
 use crate::errno::{BsdResult, Errno};
+use crate::ipc_tty::{DarwinTermios, TIOCGETA, TIOCGPGRP, TIOCGWINSZ, TIOCSETA, TIOCSETAF, TIOCSETAW, TIOCSPGRP, TIOCSWINSZ};
 use crate::kqueue::{Kevent64Wire, KeventQosWire};
 use crate::proc::BsdProcess;
 use crate::signal::{SigActionEntry, UContextWire};
@@ -46,6 +47,9 @@ pub const SYS_IOCTL: u32 = 54;
 pub const SYS_EXECVE: u32 = 59;
 pub const SYS_MUNMAP: u32 = 73;
 pub const SYS_MPROTECT: u32 = 74;
+pub const SYS_GETPGRP: u32 = 81;
+pub const SYS_SETPGID: u32 = 82;
+pub const SYS_SETSID: u32 = 147;
 pub const SYS_RECVFROM: u32 = 29;
 pub const SYS_ACCEPT: u32 = 30;
 pub const SYS_ACCESS: u32 = 33;
@@ -565,6 +569,28 @@ impl XnuSyscallRouter {
     ) -> BsdResult<i64> {
         match num {
             SYS_GETPID => Ok(proc.pid as i64),
+            SYS_GETPGRP => Ok(proc.pgid.load(Ordering::Acquire) as i64),
+            SYS_SETPGID => {
+                let raw_pid = frame.arg0_rdi as i32;
+                let raw_pgid = frame.arg1_rsi as i32;
+                if raw_pid < 0 || raw_pgid < 0 {
+                    return Err(Errno::Einval);
+                }
+                let target_pid = if raw_pid == 0 { proc.pid } else { raw_pid as u32 };
+                let new_pgid = if raw_pgid == 0 { target_pid } else { raw_pgid as u32 };
+                if target_pid == proc.pid {
+                    proc.pgid.store(new_pgid, Ordering::Release);
+                    Ok(0)
+                } else {
+                    proc.vfs.set_pid_pgid(target_pid, new_pgid)?;
+                    Ok(0)
+                }
+            }
+            SYS_SETSID => {
+                proc.sid.store(proc.pid, Ordering::Release);
+                proc.pgid.store(proc.pid, Ordering::Release);
+                Ok(proc.pid as i64)
+            }
             SYS_ISSETUGID => Ok(0),
 
             SYS_OPEN => {
@@ -1013,7 +1039,7 @@ impl XnuSyscallRouter {
                 let val_bytes: Vec<u8> = match (c0, c1) {
                     (1, 1) => b"Darwin\0".to_vec(),
                     (1, 2) => b"24.0.0\0".to_vec(),
-                    (1, 4) => b"RXNU Kernel Version 2.3.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
+                    (1, 4) => b"RXNU Kernel Version 2.4.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
                     (1, 10) => b"rxnu-q35.local\0".to_vec(),
                     (6, 1) => b"x86_64\0".to_vec(),
                     (6, 3) => 2u32.to_le_bytes().to_vec(),
@@ -1211,15 +1237,86 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 let cmd = frame.arg1_rsi;
                 let arg_uptr = frame.arg2_rdx;
-                let out = proc.fds.lock().ioctl(fd, cmd)?;
-                if arg_uptr != 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(arg_uptr, &out)
-                        .map_err(Errno::from_kern_return)?;
+                let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
+                match cmd {
+                    TIOCGWINSZ => {
+                        let out = if let Some(pty) = pty_opt {
+                            pty.winsize_bytes()
+                        } else {
+                            [25, 0, 80, 0, 0, 0, 0, 0]
+                        };
+                        if arg_uptr != 0 {
+                            proc.task
+                                .vm
+                                .lock()
+                                .write_user_bytes(arg_uptr, &out)
+                                .map_err(Errno::from_kern_return)?;
+                        }
+                        Ok(0)
+                    }
+                    TIOCSWINSZ => {
+                        let raw = proc
+                            .task
+                            .vm
+                            .lock()
+                            .read_user_bytes(arg_uptr, 8)
+                            .map_err(Errno::from_kern_return)?;
+                        if let Some(pty) = pty_opt {
+                            pty.set_winsize_bytes(&raw)?;
+                        }
+                        Ok(0)
+                    }
+                    TIOCGETA => {
+                        let t = pty_opt.map(|p| p.get_termios()).unwrap_or_default();
+                        proc.task
+                            .vm
+                            .lock()
+                            .write_user_bytes(arg_uptr, &t.encode())
+                            .map_err(Errno::from_kern_return)?;
+                        Ok(0)
+                    }
+                    TIOCSETA | TIOCSETAW | TIOCSETAF => {
+                        let raw = proc
+                            .task
+                            .vm
+                            .lock()
+                            .read_user_bytes(arg_uptr, DarwinTermios::SIZE)
+                            .map_err(Errno::from_kern_return)?;
+                        let decoded = DarwinTermios::decode(&raw)?;
+                        if let Some(pty) = pty_opt {
+                            pty.set_termios(decoded, cmd == TIOCSETAF);
+                        }
+                        Ok(0)
+                    }
+                    TIOCGPGRP => {
+                        let fg = pty_opt
+                            .map(|p| p.foreground_pgid())
+                            .unwrap_or_else(|| proc.pgid.load(Ordering::Acquire));
+                        proc.task
+                            .vm
+                            .lock()
+                            .write_user_bytes(arg_uptr, &(fg as i32).to_le_bytes())
+                            .map_err(Errno::from_kern_return)?;
+                        Ok(0)
+                    }
+                    TIOCSPGRP => {
+                        let raw = proc
+                            .task
+                            .vm
+                            .lock()
+                            .read_user_bytes(arg_uptr, 4)
+                            .map_err(Errno::from_kern_return)?;
+                        let pgid = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                        if pgid <= 0 {
+                            return Err(Errno::Einval);
+                        }
+                        if let Some(pty) = pty_opt {
+                            pty.set_foreground_pgid(pgid as u32);
+                        }
+                        Ok(0)
+                    }
+                    _ => Err(Errno::Einval),
                 }
-                Ok(0)
             }
 
             SYS_SIGACTION => {
@@ -1294,13 +1391,23 @@ impl XnuSyscallRouter {
             }
 
             SYS_KILL => {
-                let target_pid = frame.arg0_rdi as u32;
+                let raw_pid = frame.arg0_rdi as i32;
                 let sig = frame.arg1_rsi as u32;
-                if target_pid == proc.pid || target_pid == 0 {
+                if raw_pid == (proc.pid as i32) {
                     proc.signals.lock().post_signal(sig)?;
                     Ok(0)
+                } else if raw_pid == 0 {
+                    let pg = proc.pgid.load(Ordering::Acquire);
+                    proc.vfs.signal_process_group(pg, sig)?;
+                    Ok(0)
+                } else if raw_pid < -1 {
+                    proc.vfs.signal_process_group((-raw_pid) as u32, sig)?;
+                    Ok(0)
+                } else if raw_pid > 0 {
+                    proc.vfs.signal_pid(raw_pid as u32, sig)?;
+                    Ok(0)
                 } else {
-                    Err(Errno::Esrch)
+                    Err(Errno::Einval)
                 }
             }
 

@@ -3,6 +3,8 @@
 
 use crate::errno::{BsdResult, Errno};
 use crate::ipc_tty::{PipeBuffer, PtyPair, TIOCGWINSZ};
+use crate::signal::SignalTable;
+use alloc::sync::Weak;
 use crate::kqueue::KqueueInstance;
 use crate::shared_region::SharedRegionState;
 use crate::ubc::UnifiedBufferCache;
@@ -98,6 +100,7 @@ pub struct RamFs {
     next_proc_slot: AtomicU64,
     next_spawn_pid: AtomicU32,
     exited_children: IrqSpinLock<BTreeMap<u32, i32>>,
+    proc_signals: IrqSpinLock<BTreeMap<u32, (Arc<AtomicU32>, Weak<IrqSpinLock<SignalTable>>)>>,
 }
 
 impl RamFs {
@@ -127,6 +130,7 @@ impl RamFs {
             next_proc_slot: AtomicU64::new(0),
             next_spawn_pid: AtomicU32::new(2),
             exited_children: IrqSpinLock::new(BTreeMap::new()),
+            proc_signals: IrqSpinLock::new(BTreeMap::new()),
         })
     }
 
@@ -136,6 +140,59 @@ impl RamFs {
 
     pub fn alloc_child_pid(&self) -> u32 {
         self.next_spawn_pid.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn register_process_signals(
+        &self,
+        pid: u32,
+        pgid: Arc<AtomicU32>,
+        sigs: &Arc<IrqSpinLock<SignalTable>>,
+    ) {
+        let mut g = self.proc_signals.lock();
+        g.retain(|_, (_, w)| w.strong_count() > 0);
+        g.insert(pid, (pgid, Arc::downgrade(sigs)));
+    }
+
+    pub fn signal_pid(&self, target_pid: u32, signo: u32) -> BsdResult<()> {
+        let g = self.proc_signals.lock();
+        let Some((_, w)) = g.get(&target_pid) else {
+            return Err(Errno::Esrch);
+        };
+        let Some(sigs) = w.upgrade() else {
+            return Err(Errno::Esrch);
+        };
+        let res = sigs.lock().post_signal(signo);
+        res
+    }
+
+    pub fn set_pid_pgid(&self, target_pid: u32, new_pgid: u32) -> BsdResult<()> {
+        let g = self.proc_signals.lock();
+        let Some((pg, w)) = g.get(&target_pid) else {
+            return Err(Errno::Esrch);
+        };
+        if w.strong_count() == 0 {
+            return Err(Errno::Esrch);
+        }
+        pg.store(new_pgid, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn signal_process_group(&self, target_pgid: u32, signo: u32) -> BsdResult<usize> {
+        let g = self.proc_signals.lock();
+        let mut delivered = 0usize;
+        for (pg, w) in g.values() {
+            if pg.load(Ordering::Acquire) == target_pgid {
+                if let Some(sigs) = w.upgrade() {
+                    sigs.lock().post_signal(signo)?;
+                    delivered += 1;
+                }
+            }
+        }
+        if delivered == 0 {
+            Err(Errno::Esrch)
+        } else {
+            Ok(delivered)
+        }
     }
 
     pub fn record_child_exit(&self, pid: u32, exit_code: i32) {
@@ -457,6 +514,8 @@ impl FdTable {
             VfsEntry::PipeWrite(_) => (0, true),
             VfsEntry::HidDevice(h) => (h.readable_bytes(), false),
             VfsEntry::RegularFile(_, b) => (b.lock().len().saturating_sub(desc.offset), true),
+            VfsEntry::PtyMaster(pty) => (pty.readable_master_bytes(), true),
+            VfsEntry::PtySlave(pty) => (pty.readable_slave_bytes(), true),
             VfsEntry::CharConsole | VfsEntry::CharNull => (0, true),
             _ => (0, false),
         }
@@ -525,6 +584,15 @@ impl FdTable {
                 Ok(pty.winsize_bytes())
             }
             (VfsEntry::CharConsole, TIOCGWINSZ) => Ok([25, 0, 80, 0, 0, 0, 0, 0]),
+            _ => Err(Errno::Enotty),
+        }
+    }
+
+    pub fn get_tty_pty(&self, fd: i32) -> BsdResult<Option<Arc<PtyPair>>> {
+        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &desc.entry {
+            VfsEntry::PtyMaster(pty) | VfsEntry::PtySlave(pty) => Ok(Some(Arc::clone(pty))),
+            VfsEntry::CharConsole => Ok(None),
             _ => Err(Errno::Enotty),
         }
     }
@@ -678,7 +746,13 @@ impl FdTable {
             }
             VfsEntry::CharNull => Ok(src.len()),
             VfsEntry::PipeWrite(pipe) => pipe.write(src),
-            VfsEntry::PtyMaster(pty) => pty.write_master(src),
+            VfsEntry::PtyMaster(pty) => {
+                let (n, sigs) = pty.write_master_with_signals(src)?;
+                for (pgid, signo) in sigs {
+                    let _ = self.vfs.signal_process_group(pgid, signo);
+                }
+                Ok(n)
+            }
             VfsEntry::PtySlave(pty) => pty.write_slave(src),
             VfsEntry::Socket(sid) => self
                 .vfs

@@ -56,6 +56,22 @@ decl_imp!(__imp__pread);
 decl_imp!(__imp__pwrite);
 decl_imp!(__imp__nanosleep);
 decl_imp!(__imp__gettimeofday);
+decl_imp!(__imp__malloc);
+decl_imp!(__imp__calloc);
+decl_imp!(__imp__realloc);
+decl_imp!(__imp__free);
+decl_imp!(__imp__setpgid);
+decl_imp!(__imp__getpgrp);
+decl_imp!(__imp__tcgetattr);
+decl_imp!(__imp__tcsetattr);
+decl_imp!(__imp__tcgetpgrp);
+decl_imp!(__imp__tcsetpgrp);
+decl_imp!(__imp__sigaction);
+decl_imp!(__imp__sigreturn);
+
+#[used]
+#[no_mangle]
+pub static mut M18_SIGINT_FLAG: u64 = 0;
 
 #[used]
 #[no_mangle]
@@ -91,6 +107,24 @@ type FnPread = unsafe extern "sysv64" fn(i32, *mut u8, usize, i64) -> isize;
 type FnPwrite = unsafe extern "sysv64" fn(i32, *const u8, usize, i64) -> isize;
 type FnNanosleep = unsafe extern "sysv64" fn(*const u8, *mut u8) -> i32;
 type FnGettimeofday = unsafe extern "sysv64" fn(*mut u8, *mut u8) -> i32;
+type FnMalloc = unsafe extern "sysv64" fn(usize) -> *mut u8;
+type FnCalloc = unsafe extern "sysv64" fn(usize, usize) -> *mut u8;
+type FnRealloc = unsafe extern "sysv64" fn(*mut u8, usize) -> *mut u8;
+type FnFree = unsafe extern "sysv64" fn(*mut u8);
+type FnSetpgid = unsafe extern "sysv64" fn(i32, i32) -> i32;
+type FnGetpgrp = unsafe extern "sysv64" fn() -> i32;
+type FnTcgetattr = unsafe extern "sysv64" fn(i32, *mut u8) -> i32;
+type FnTcsetattr = unsafe extern "sysv64" fn(i32, i32, *const u8) -> i32;
+type FnTcgetpgrp = unsafe extern "sysv64" fn(i32) -> i32;
+type FnTcsetpgrp = unsafe extern "sysv64" fn(i32, i32) -> i32;
+type FnSigaction = unsafe extern "sysv64" fn(i32, *const u8, *mut u8) -> i32;
+type FnSigreturn = unsafe extern "sysv64" fn(*const u8) -> i32;
+
+unsafe extern "sysv64" fn m18_sigint_handler(signo: i32, uctx: *const u8) {
+    write_volatile(&raw mut M18_SIGINT_FLAG, 0x5160_0000u64 | (signo as u64));
+    let fn_sigret: FnSigreturn = core::mem::transmute(read_volatile(&raw const __imp__sigreturn));
+    let _ = fn_sigret(uctx);
+}
 
 const O_RDONLY: i32 = 0x0000;
 const O_RDWR: i32 = 0x0002;
@@ -154,6 +188,130 @@ fn append_usize_dec(dst: &mut [u8], cur: &mut usize, mut val: usize) {
     }
 }
 
+
+
+unsafe fn run_m18_tty_heap_suite(prompt_prefix: &[u8]) -> i32 {
+    let fn_malloc: FnMalloc = core::mem::transmute(read_volatile(&raw const __imp__malloc));
+    let fn_calloc: FnCalloc = core::mem::transmute(read_volatile(&raw const __imp__calloc));
+    let fn_realloc: FnRealloc = core::mem::transmute(read_volatile(&raw const __imp__realloc));
+    let fn_free: FnFree = core::mem::transmute(read_volatile(&raw const __imp__free));
+    let fn_open: FnOpen = core::mem::transmute(read_volatile(&raw const __imp__open));
+    let fn_read: FnRead = core::mem::transmute(read_volatile(&raw const __imp__read));
+    let fn_write: FnWrite = core::mem::transmute(read_volatile(&raw const __imp__write));
+    let fn_close: FnClose = core::mem::transmute(read_volatile(&raw const __imp__close));
+    let fn_setpgid: FnSetpgid = core::mem::transmute(read_volatile(&raw const __imp__setpgid));
+    let fn_getpgrp: FnGetpgrp = core::mem::transmute(read_volatile(&raw const __imp__getpgrp));
+    let fn_tcgetattr: FnTcgetattr = core::mem::transmute(read_volatile(&raw const __imp__tcgetattr));
+    let fn_tcsetattr: FnTcsetattr = core::mem::transmute(read_volatile(&raw const __imp__tcsetattr));
+    let fn_tcgetpgrp: FnTcgetpgrp = core::mem::transmute(read_volatile(&raw const __imp__tcgetpgrp));
+    let fn_tcsetpgrp: FnTcsetpgrp = core::mem::transmute(read_volatile(&raw const __imp__tcsetpgrp));
+    let fn_sigaction: FnSigaction = core::mem::transmute(read_volatile(&raw const __imp__sigaction));
+
+    let p1 = fn_calloc(32, 8);
+    if p1.is_null() {
+        return 80;
+    }
+    for i in 0..256 {
+        if *p1.add(i) != 0 {
+            return 81;
+        }
+        *p1.add(i) = (i & 0xFF) as u8;
+    }
+    let p1_big = fn_realloc(p1, 2048);
+    if p1_big.is_null() {
+        return 82;
+    }
+    for i in 0..256 {
+        if *p1_big.add(i) != ((i & 0xFF) as u8) {
+            return 83;
+        }
+    }
+    let p2 = fn_malloc(512);
+    if p2.is_null() {
+        return 84;
+    }
+    fn_free(p1_big);
+    fn_free(p2);
+    let p3 = fn_malloc(2400);
+    if p3.is_null() {
+        return 85;
+    }
+    fn_free(p3);
+
+    if fn_setpgid(0, 1800) != 0 || fn_getpgrp() != 1800 {
+        return 86;
+    }
+    let mfd = fn_open(b"/dev/ptmx\0".as_ptr(), O_RDWR, 0);
+    let sfd = fn_open(b"/dev/ttys000\0".as_ptr(), O_RDWR, 0);
+    if mfd < 0 || sfd < 0 {
+        return 87;
+    }
+    if fn_tcsetpgrp(sfd, 1800) != 0 || fn_tcgetpgrp(sfd) != 1800 {
+        return 88;
+    }
+
+    let _ = fn_write(mfd, b"helo\x7flo\n".as_ptr(), 8);
+    let mut cbuf = [0u8; 16];
+    let cn = fn_read(sfd, cbuf.as_mut_ptr(), cbuf.len());
+    if cn != 6 || &cbuf[..6] != b"hello\n" {
+        return 89;
+    }
+
+    let mut tios = [0u8; 72];
+    if fn_tcgetattr(sfd, tios.as_mut_ptr()) != 0 {
+        return 90;
+    }
+    let mut lflag = u64::from_le_bytes([
+        tios[24], tios[25], tios[26], tios[27], tios[28], tios[29], tios[30], tios[31],
+    ]);
+    lflag &= !(0x0008u64 | 0x0100u64);
+    tios[24..32].copy_from_slice(&lflag.to_le_bytes());
+    if fn_tcsetattr(sfd, 0, tios.as_ptr()) != 0 {
+        return 91;
+    }
+    let _ = fn_write(mfd, b"\x1b[A".as_ptr(), 3);
+    let rn = fn_read(sfd, cbuf.as_mut_ptr(), 3);
+    if rn != 3 || &cbuf[..3] != b"\x1b[A" {
+        return 92;
+    }
+
+    write_volatile(&raw mut M18_SIGINT_FLAG, 0);
+    let mut sa = [0u8; 24];
+    let h_rip: u64;
+    core::arch::asm!(
+        "lea {out}, [rip + {sym}]",
+        out = out(reg) h_rip,
+        sym = sym m18_sigint_handler,
+        options(pure, nomem, nostack),
+    );
+    sa[0..8].copy_from_slice(&h_rip.to_le_bytes());
+    if fn_sigaction(2, sa.as_ptr(), core::ptr::null_mut()) != 0 {
+        return 93;
+    }
+    let _ = fn_write(mfd, b"\x03".as_ptr(), 1);
+    if read_volatile(&raw const M18_SIGINT_FLAG) != 0x5160_0002 {
+        return 94;
+    }
+
+    lflag |= 0x0008u64 | 0x0100u64;
+    tios[24..32].copy_from_slice(&lflag.to_le_bytes());
+    let _ = fn_tcsetattr(sfd, 2, tios.as_ptr());
+    let _ = fn_close(sfd);
+    let _ = fn_close(mfd);
+
+    let mut line = [0u8; 160];
+    let mut c = 0usize;
+    append_bytes(&mut line, &mut c, prompt_prefix);
+    append_bytes(
+        &mut line,
+        &mut c,
+        b"malloc/realloc/free + termios(ICANON/Raw) + pgid=1800 Ctrl-C(SIGINT) OK!\n",
+    );
+    if fn_write(1, line.as_ptr(), c) < 0 {
+        return 95;
+    }
+    0
+}
 
 unsafe fn run_m15_async_exec_suite(prompt_prefix: &[u8]) -> i32 {
     let fn_fork: FnFork = core::mem::transmute(read_volatile(&raw const __imp__fork));
@@ -483,6 +641,9 @@ pub unsafe extern "sysv64" fn main(
     }
     if trim_ascii(cmd_str) == b"async-exec-suite" {
         return run_m15_async_exec_suite(prompt_prefix);
+    }
+    if trim_ascii(cmd_str) == b"m18-tty-heap-suite" {
+        return run_m18_tty_heap_suite(prompt_prefix);
     }
 
     let pipe_pos = match cmd_str.iter().position(|&b| b == b'|') {

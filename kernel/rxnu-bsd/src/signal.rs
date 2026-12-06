@@ -9,6 +9,8 @@ pub const SIGINT: u32 = 2;
 pub const SIGKILL: u32 = 9;
 pub const SIGPIPE: u32 = 13;
 pub const SIGTERM: u32 = 15;
+pub const SIGTSTP: u32 = 18;
+pub const SIGCONT: u32 = 19;
 pub const SIGCHLD: u32 = 20;
 pub const SIGUSR1: u32 = 30;
 pub const SIGUSR2: u32 = 31;
@@ -22,7 +24,7 @@ pub struct UContextWire {
 }
 
 impl UContextWire {
-    pub const SIZE: usize = 168; // 20 * 8 (GPRs + rip/cs/rflags/rsp/ss) + 8 (mask + magic)
+    pub const SIZE: usize = 168;
 
     pub fn encode(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
@@ -47,7 +49,7 @@ impl UContextWire {
             self.ctx.rflags,
             self.ctx.rsp,
             self.ctx.ss,
-            (self.prev_blocked_mask as u64) | (0x5349_4755u64 << 32), // "SIGU" magic guard!
+            (self.prev_blocked_mask as u64) | (0x5349_4755u64 << 32),
         ];
         for (i, &w) in words.iter().enumerate() {
             b[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());

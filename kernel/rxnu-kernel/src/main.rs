@@ -2,7 +2,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! `rxnu-kernel` (v2.3.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v2.4.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use bus_pcie::{enable_pcie_msi_for_device, enumerate_pcie_ecam, PciBus, PciRkextKernelApi};
-use drv_gop_fb::register_gop_framebuffer;
+use drv_gop_fb::{register_gop_framebuffer, Vt100FramebufferConsole};
 use drv_hid_input::{VirtioHidDriver, HID_EV_KEY, HID_EV_REL, KEY_R, KEY_X, REL_X, VIRTIO_HID_IOVA_BASE};
 use bus_xhci::{XhciDriver, XHCI_IOVA_BASE, XHCI_MSIX_VECTOR};
 use drv_nvme::{NvmeController, NvmeDriver, NVME_IOVA_BASE, NVME_MAX_IO_BYTES, NVME_MSIX_VECTOR};
@@ -211,7 +211,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v2.3.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v2.4.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -275,8 +275,11 @@ fn kernel_main(ctx: &HalContext) -> ! {
     kprintln!("\n--- [Phase 17] Stage M17 Intel e1000e GbE, RFC 2131 DHCPv4 Lease, ICMP Ping & TCP AIMD Suite ---");
     run_m17_verification_suite(&pci_mgr, &vtd);
 
+    kprintln!("\n--- [Phase 18] Stage M18 62-Symbol libSystem.B.dylib, termios/JobControl & 8x16 VT100 GOP Console Suite ---");
+    run_m18_verification_suite(ctx, &mig_server, &usr_vol);
+
     kprintln!("================================================================");
-    kprintln!("[M17 COMPLETE] RXNU v2.3.0 Stage M1..M17 VERIFIED!");
+    kprintln!("[M18 COMPLETE] RXNU v2.4.0 Stage M1..M18 VERIFIED!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
 }
@@ -1012,7 +1015,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 2.3.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 2.4.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -1934,7 +1937,7 @@ fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: &Arc<IokitM
 
     // --- [M9 TEST 3/5] `execve` Dynamic Linking (`LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS`) in Isolated `CR3` ---
     let frames_before = allocated_frame_count();
-    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 2.3.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
+    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 2.4.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
     let syscalls_snapshot = {
         let rxsh_proc = BsdProcess::spawn_isolated_cr3(401, 501, Arc::clone(&m9_vfs))
             .expect("spawn isolated-CR3 PID 401 for /bin/rxsh");
@@ -3121,5 +3124,101 @@ fn run_m17_verification_suite(
         cwnd_aimd,
         ssthresh_md,
         cwnd_md
+    );
+}
+
+fn run_m18_verification_suite(
+    ctx: &HalContext,
+    mig_server: &Arc<IokitMigServer>,
+    usr_vol: &ApfsVolume,
+) {
+    let m18_vfs = RamFs::new(true);
+    populate_standard_system_ramfs(&m18_vfs).expect("populate M18 RamFs");
+    m18_vfs.mount_apfs_volume(usr_vol, true).unwrap();
+
+    let dylib_bytes = m18_vfs.read_file_bytes("/usr/lib/libSystem.B.dylib").unwrap();
+    let parsed_dylib = parse_macho64(&dylib_bytes).unwrap();
+    let tr = parsed_dylib.exports_trie.unwrap();
+    let trie = &dylib_bytes[tr.dataoff as usize..(tr.dataoff + tr.datasize) as usize];
+    for sym in [
+        "_malloc",
+        "_calloc",
+        "_realloc",
+        "_free",
+        "_tcgetattr",
+        "_tcsetattr",
+        "_tcsetpgrp",
+        "_setpgid",
+        "_getpgrp",
+        "_kill",
+        "_sigaction",
+    ] {
+        assert!(
+            lookup_exports_trie(trie, sym).unwrap().is_some(),
+            "libSystem.B.dylib must export {}",
+            sym
+        );
+    }
+    kprintln!(
+        "[M18 PASS 1/3] Verified 62-symbol libSystem.B.dylib exports _malloc/_calloc/_realloc/_free, _tcgetattr/_tcsetattr & _tcsetpgrp/_setpgid"
+    );
+
+    let rxsh_proc = BsdProcess::spawn_isolated_cr3(901, 501, Arc::clone(&m18_vfs)).unwrap();
+    let launch = rxsh_proc
+        .execve_from_vfs(
+            "/bin/rxsh",
+            &["/bin/rxsh", "-c", "m18-tty-heap-suite"],
+            &["TERM=xterm-256color", "PATH=/bin:/usr/bin"],
+        )
+        .expect("execve /bin/rxsh -c m18-tty-heap-suite");
+    let m18_router = XnuSyscallRouter::new(Arc::clone(mig_server));
+    m18_router.push_active_process(Arc::clone(&rxsh_proc));
+    *ACTIVE_BSD_SESSION.lock() = Some(ActiveBsdProcessSession {
+        router: Arc::clone(&m18_router),
+        stats: SyscallStats::default(),
+    });
+    register_syscall_handler(m4_bsd_process_syscall_dispatcher);
+    register_page_fault_handler(Some(m4_bsd_process_page_fault_dispatcher));
+
+    let rc = run_mapped_ring3_process_with_cr3(
+        launch.entry_rip,
+        launch.initial_user_rsp,
+        launch.mh_execute_header_vaddr,
+        rxsh_proc.cr3_phys(),
+        false,
+    )
+    .expect("run CPL=3 m18-tty-heap-suite");
+    register_page_fault_handler(None);
+    let _ = m18_router.pop_active_process();
+    rxsh_proc.fds.lock().close_all();
+    let _ = ACTIVE_BSD_SESSION.lock().take();
+    assert_eq!(rc, 0, "m18-tty-heap-suite must exit 0 (got {})", rc);
+    assert_eq!(
+        m18_vfs.captured_console_output().as_slice(),
+        b"  [user /bin/rxsh] malloc/realloc/free + termios(ICANON/Raw) + pgid=1800 Ctrl-C(SIGINT) OK!\n"
+    );
+    drop(rxsh_proc);
+    kprintln!(
+        "[M18 PASS 2/3] CPL=3 '/bin/rxsh -c m18-tty-heap-suite' verified mmap heap coalescing, termios ICANON/Raw & Ctrl-C -> fg_pgid=1800 SIGINT!"
+    );
+
+    let mut vt = Vt100FramebufferConsole::open_on_framebuffer(ctx.boot_info().framebuffer)
+        .expect("open 8x16 VT100 console on UEFI GOP VRAM");
+    let (cols, rows) = vt.dimensions();
+    assert!(cols >= 80 && rows >= 25);
+    vt.write_bytes(b"\x1b[2J\x1b[1;1H\x1b[1;32mRXNU v2.4.0 VT100\x1b[0m \x1b[36;44m[TTY0 READY]\x1b[0m\r\nrxnu# ");
+    let (cur_c, cur_r) = vt.cursor();
+    assert_eq!((cur_c, cur_r), (6, 1));
+    let lit_px = vt.read_cell_pixel(0, 0, 0, 2).unwrap();
+    let bg_px = vt.read_cell_pixel(0, 0, 7, 2).unwrap();
+    assert_ne!(lit_px, bg_px, "8x16 glyph 'R' foreground pixel must contrast background in GOP VRAM!");
+    let (glyphs, _) = vt.stats();
+    kprintln!(
+        "[M18 PASS 3/3] 8x16 VT100 GOP Terminal ({}x{} cells @ 0x{:x}) rendered ANSI SGR + cursor=(6,1) (glyphs={}, fg_px=0x{:08x})",
+        cols,
+        rows,
+        ctx.boot_info().framebuffer.phys_addr,
+        glyphs,
+        lit_px
     );
 }

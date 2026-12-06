@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rxnu_hal::mm::PAGE_SIZE;
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::{MachTaskContext, TaskVmSpace, VmProt};
@@ -45,8 +45,10 @@ pub struct BsdProcess {
     pub fds: IrqSpinLock<FdTable>,
     pub cwd: IrqSpinLock<String>,
     pub shared_region: IrqSpinLock<SharedRegionState>,
+    pub pgid: Arc<AtomicU32>,
+    pub sid: AtomicU32,
     pub cthread_tls_base: IrqSpinLock<u64>,
-    pub signals: IrqSpinLock<SignalTable>,
+    pub signals: Arc<IrqSpinLock<SignalTable>>,
     next_tid: AtomicU64,
     pub host_self_port: PortName,
     pub task_self_port: PortName,
@@ -78,6 +80,9 @@ impl BsdProcess {
             (hp, tp, thp)
         };
 
+        let pgid = Arc::new(AtomicU32::new(pid));
+        let signals = Arc::new(IrqSpinLock::new(SignalTable::new()));
+        vfs.register_process_signals(pid, Arc::clone(&pgid), &signals);
         Arc::new(Self {
             pid,
             uid,
@@ -87,8 +92,10 @@ impl BsdProcess {
             cwd: IrqSpinLock::new(String::from("/")),
             vfs,
             shared_region: IrqSpinLock::new(SharedRegionState::default()),
+            pgid,
+            sid: AtomicU32::new(pid),
             cthread_tls_base: IrqSpinLock::new(0),
-            signals: IrqSpinLock::new(SignalTable::new()),
+            signals,
             next_tid: AtomicU64::new(((pid as u64) << 16) | 2),
             host_self_port,
             task_self_port,
@@ -148,7 +155,10 @@ impl BsdProcess {
         let cloned_cwd = self.cwd.lock().clone();
         let cloned_sr = self.shared_region.lock().clone();
         let cloned_tls = *self.cthread_tls_base.lock();
-        let cloned_sigs = self.signals.lock().clone();
+        let cloned_sigs = Arc::new(IrqSpinLock::new(self.signals.lock().clone()));
+        let child_pgid = Arc::new(AtomicU32::new(self.pgid.load(Ordering::Acquire)));
+        let child_sid = self.sid.load(Ordering::Acquire);
+        self.vfs.register_process_signals(child_pid, Arc::clone(&child_pgid), &cloned_sigs);
 
         Ok(Arc::new(Self {
             pid: child_pid,
@@ -159,8 +169,10 @@ impl BsdProcess {
             fds: IrqSpinLock::new(cloned_fds),
             cwd: IrqSpinLock::new(cloned_cwd),
             shared_region: IrqSpinLock::new(cloned_sr),
+            pgid: child_pgid,
+            sid: AtomicU32::new(child_sid),
             cthread_tls_base: IrqSpinLock::new(cloned_tls),
-            signals: IrqSpinLock::new(cloned_sigs),
+            signals: cloned_sigs,
             next_tid: AtomicU64::new(((child_pid as u64) << 16) | 2),
             host_self_port: hp,
             task_self_port: tp,
