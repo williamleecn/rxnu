@@ -1,31 +1,43 @@
 #![no_std]
 
-//! `/usr/lib/libSystem.B.dylib` (v1.0.0) — Pure-Rust Darwin `x86_64` system library for RXNU,
-//! exporting POSIX I/O, Process, `sysctl`, `kqueue`/`kevent64`, and `AF_INET` BSD Socket C-ABI
-//! functions via `LC_DYLD_EXPORTS_TRIE`.
+//! `/usr/lib/libSystem.B.dylib` (v1.3.0) — Pure-Rust Darwin `x86_64` system library for RXNU,
+//! exporting POSIX I/O, Filesystem (`mkdir`/`unlink`/`rename`/`chdir`/`getcwd`/`stat64`/`fstat64`/`getdirentries64`),
+//! `fcntl`/`poll`, `fork`/`posix_spawn`/`wait4`, `sysctl`, `kqueue`/`kevent64`, and `AF_INET` BSD Sockets
+//! via `LC_DYLD_EXPORTS_TRIE`.
 
 use core::arch::asm;
 use core::panic::PanicInfo;
 
 const SYS_EXIT: u32 = 1;
+const SYS_FORK: u32 = 2;
 const SYS_READ: u32 = 3;
 const SYS_WRITE: u32 = 4;
 const SYS_OPEN: u32 = 5;
 const SYS_CLOSE: u32 = 6;
 const SYS_WAIT4: u32 = 7;
+const SYS_UNLINK: u32 = 10;
+const SYS_CHDIR: u32 = 12;
 const SYS_GETPID: u32 = 20;
 const SYS_RECVFROM: u32 = 29;
 const SYS_ACCEPT: u32 = 30;
 const SYS_PIPE: u32 = 42;
 const SYS_DUP2: u32 = 90;
+const SYS_FCNTL: u32 = 92;
 const SYS_SOCKET: u32 = 97;
 const SYS_CONNECT: u32 = 98;
 const SYS_BIND: u32 = 104;
 const SYS_LISTEN: u32 = 106;
+const SYS_RENAME: u32 = 128;
 const SYS_SENDTO: u32 = 133;
 const SYS_SHUTDOWN: u32 = 134;
+const SYS_MKDIR: u32 = 136;
 const SYS_SYSCTL: u32 = 202;
+const SYS_POLL: u32 = 230;
 const SYS_POSIX_SPAWN: u32 = 244;
+const SYS_GETCWD: u32 = 304;
+const SYS_STAT64: u32 = 338;
+const SYS_FSTAT64: u32 = 339;
+const SYS_GETDIRENTRIES64: u32 = 344;
 const SYS_KQUEUE: u32 = 362;
 const SYS_KEVENT64: u32 = 369;
 
@@ -77,6 +89,30 @@ pub unsafe extern "sysv64" fn _exit(code: i32) -> ! {
 }
 
 #[no_mangle]
+pub unsafe extern "sysv64" fn _fork() -> i32 {
+    let mut rax: u64 = 0x0200_0000u64 | (SYS_FORK as u64);
+    let rdx_out: u64;
+    let err: u8;
+    asm!(
+        "syscall",
+        "setc {err}",
+        inout("rax") rax,
+        out("rdx") rdx_out,
+        out("rcx") _,
+        out("r11") _,
+        err = out(reg_byte) err,
+        options(nostack),
+    );
+    if err != 0 {
+        -(rax as i32)
+    } else if rdx_out != 0 {
+        0 // Child process (`%rdx == 1` in Darwin x86_64 ABI)
+    } else {
+        rax as i32 // Parent receives `child_pid`
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "sysv64" fn _write(fd: i32, buf: *const u8, len: usize) -> isize {
     match bsd_syscall4(SYS_WRITE, fd as u64, buf as u64, len as u64, 0) {
         Ok(n) => n as isize,
@@ -113,6 +149,97 @@ pub unsafe extern "sysv64" fn _dup2(oldfd: i32, newfd: i32) -> i32 {
     match bsd_syscall4(SYS_DUP2, oldfd as u64, newfd as u64, 0, 0) {
         Ok(fd) => fd as i32,
         Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _fcntl(fd: i32, cmd: i32, arg: u64) -> i32 {
+    match bsd_syscall4(SYS_FCNTL, fd as u64, cmd as u64, arg, 0) {
+        Ok(v) => v as i32,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _poll(fds: *mut u8, nfds: u32, timeout: i32) -> i32 {
+    match bsd_syscall4(SYS_POLL, fds as u64, nfds as u64, timeout as u64, 0) {
+        Ok(n) => n as i32,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _mkdir(path: *const u8, mode: i32) -> i32 {
+    match bsd_syscall4(SYS_MKDIR, path as u64, mode as u64, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _unlink(path: *const u8) -> i32 {
+    match bsd_syscall4(SYS_UNLINK, path as u64, 0, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _rename(old_path: *const u8, new_path: *const u8) -> i32 {
+    match bsd_syscall4(SYS_RENAME, old_path as u64, new_path as u64, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _chdir(path: *const u8) -> i32 {
+    match bsd_syscall4(SYS_CHDIR, path as u64, 0, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _getcwd(buf: *mut u8, size: usize) -> isize {
+    match bsd_syscall4(SYS_GETCWD, buf as u64, size as u64, 0, 0) {
+        Ok(v) => v as isize,
+        Err(e) => -(e as isize),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _stat64(path: *const u8, buf: *mut u8) -> i32 {
+    match bsd_syscall4(SYS_STAT64, path as u64, buf as u64, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _fstat64(fd: i32, buf: *mut u8) -> i32 {
+    match bsd_syscall4(SYS_FSTAT64, fd as u64, buf as u64, 0, 0) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "sysv64" fn _getdirentries64(
+    fd: i32,
+    buf: *mut u8,
+    nbytes: usize,
+    basep: *mut u64,
+) -> isize {
+    match bsd_syscall4(
+        SYS_GETDIRENTRIES64,
+        fd as u64,
+        buf as u64,
+        nbytes as u64,
+        basep as u64,
+    ) {
+        Ok(n) => n as isize,
+        Err(e) => -(e as isize),
     }
 }
 

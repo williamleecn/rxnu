@@ -180,6 +180,7 @@ enum VmBacking {
     DemandZero,
     HardwareCow {
         template_pages: Vec<Arc<SharedCowFrame>>,
+        split_pages: BTreeMap<usize, bool>,
     },
 }
 
@@ -559,6 +560,39 @@ impl TaskVmSpace {
                     .map_err(|_| KernReturn::ProtectionFailure)?;
                 Ok(())
             }
+            VmBacking::HardwareCow { split_pages, .. } if is_hw && reg.perms.writable => {
+                if !data.is_empty() {
+                    let first_page = offset / PAGE_SIZE;
+                    let last_page = (offset + data.len() - 1) / PAGE_SIZE;
+                    for pidx in first_page..=last_page {
+                        if !split_pages.contains_key(&pidx) {
+                            let p_va = reg.start_vaddr + (pidx as u64) * (PAGE_SIZE as u64);
+                            let mut orig = [0u8; PAGE_SIZE];
+                            pmap_mode
+                                .copy_from_mapped_vaddr(p_va, &mut orig)
+                                .map_err(|_| KernReturn::ProtectionFailure)?;
+                            let priv_f = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                            if pmap_mode
+                                .map_4k(p_va, priv_f.phys_addr(), PagePerms::USER_RW)
+                                .is_err()
+                            {
+                                dealloc_frame(priv_f);
+                                return Err(KernReturn::ResourceShortage);
+                            }
+                            pmap_mode
+                                .copy_to_mapped_vaddr(p_va, &orig)
+                                .map_err(|_| KernReturn::ProtectionFailure)?;
+                            reg.owned_ool_frames.push(priv_f);
+                            split_pages.insert(pidx, true);
+                            self.cow_faults_resolved += 1;
+                        }
+                    }
+                    pmap_mode
+                        .copy_to_mapped_vaddr(vaddr, data)
+                        .map_err(|_| KernReturn::ProtectionFailure)?;
+                }
+                Ok(())
+            }
             _ => Err(KernReturn::ProtectionFailure),
         }
     }
@@ -714,7 +748,10 @@ impl TaskVmSpace {
                 start_vaddr: vaddr,
                 size_bytes: aligned_size,
                 perms: PagePerms::USER_RW,
-                backing: VmBacking::HardwareCow { template_pages },
+                backing: VmBacking::HardwareCow {
+                    template_pages,
+                    split_pages: BTreeMap::new(),
+                },
                 owned_ool_frames: Vec::new(),
             },
         );
@@ -751,7 +788,7 @@ impl TaskVmSpace {
                 self.demand_faults_resolved += 1;
                 true
             }
-            VmBacking::HardwareCow { template_pages } if is_present && is_write && reg.perms.writable => {
+            VmBacking::HardwareCow { template_pages, split_pages } if is_present && is_write && reg.perms.writable => {
                 let Some(_tmpl) = template_pages.get(page_idx) else {
                     return false;
                 };
@@ -771,11 +808,156 @@ impl TaskVmSpace {
                 }
                 let _ = pmap_mode.copy_to_mapped_vaddr(page_va, &orig_bytes);
                 reg.owned_ool_frames.push(priv_frame);
+                split_pages.insert(page_idx, true);
                 self.cow_faults_resolved += 1;
                 true
             }
             _ => false,
         }
+    }
+
+
+    /// Clones this `TaskVmSpace` into a brand-new isolated `CR3` (`UserPmap`), converting all
+    /// writable `MutableBuffer` / `HardwareCow` pages into shared hardware read-only `SharedCowFrame`s
+    /// across BOTH parent and child `CR3` page tables!
+    pub fn fork_cow_isolated_cr3(&mut self) -> Result<Self, KernReturn> {
+        if !self.uses_hardware_pmap() {
+            return Err(KernReturn::NotSupported);
+        }
+        let mut child = Self::new_isolated_cr3()?;
+        child.next_vaddr = self.next_vaddr;
+        let parent_pmap = self.pmap_mode.clone();
+
+        let keys: Vec<u64> = self.regions.keys().copied().collect();
+        for start_va in keys {
+            let reg = self.regions.get_mut(&start_va).unwrap();
+            let pages = (reg.size_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+            match &mut reg.backing {
+                VmBacking::CowBuffer(arc_buf) => {
+                    let arc_clone = Arc::clone(arc_buf);
+                    let mut c_frames = Vec::new();
+                    for i in 0..pages {
+                        let f = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                        let va = start_va + (i as u64) * (PAGE_SIZE as u64);
+                        child
+                            .pmap_mode
+                            .map_4k(va, f.phys_addr(), reg.perms)
+                            .map_err(|_| KernReturn::ResourceShortage)?;
+                        let mut page_bytes = [0u8; PAGE_SIZE];
+                        parent_pmap
+                            .copy_from_mapped_vaddr(va, &mut page_bytes)
+                            .map_err(|_| KernReturn::Failure)?;
+                        child
+                            .pmap_mode
+                            .copy_to_mapped_vaddr(va, &page_bytes)
+                            .map_err(|_| KernReturn::Failure)?;
+                        c_frames.push(f);
+                    }
+                    child.regions.insert(
+                        start_va,
+                        VmRegion {
+                            start_vaddr: start_va,
+                            size_bytes: reg.size_bytes,
+                            perms: reg.perms,
+                            backing: VmBacking::CowBuffer(arc_clone),
+                            owned_ool_frames: c_frames,
+                        },
+                    );
+                }
+                VmBacking::MutableBuffer(_) => {
+                    let mut templates = Vec::with_capacity(pages);
+                    for i in 0..pages {
+                        let va = start_va + (i as u64) * (PAGE_SIZE as u64);
+                        let mut page_bytes = [0u8; PAGE_SIZE];
+                        parent_pmap
+                            .copy_from_mapped_vaddr(va, &mut page_bytes)
+                            .map_err(|_| KernReturn::Failure)?;
+                        let sh = SharedCowFrame::alloc_with_data(&page_bytes)?;
+                        parent_pmap
+                            .map_4k(va, sh.phys_addr(), PagePerms::USER_RO)
+                            .map_err(|_| KernReturn::ResourceShortage)?;
+                        templates.push(sh);
+                    }
+                    while let Some(old_f) = reg.owned_ool_frames.pop() {
+                        dealloc_frame(old_f);
+                    }
+                    reg.backing = VmBacking::HardwareCow {
+                        template_pages: templates.clone(),
+                        split_pages: BTreeMap::new(),
+                    };
+                    child.map_hardware_cow(start_va, templates)?;
+                }
+                VmBacking::HardwareCow {
+                    template_pages,
+                    split_pages,
+                } => {
+                    let mut new_templates = Vec::with_capacity(pages);
+                    for i in 0..pages {
+                        let va = start_va + (i as u64) * (PAGE_SIZE as u64);
+                        if split_pages.contains_key(&i) {
+                            let mut page_bytes = [0u8; PAGE_SIZE];
+                            parent_pmap
+                                .copy_from_mapped_vaddr(va, &mut page_bytes)
+                                .map_err(|_| KernReturn::Failure)?;
+                            let sh = SharedCowFrame::alloc_with_data(&page_bytes)?;
+                            parent_pmap
+                                .map_4k(va, sh.phys_addr(), PagePerms::USER_RO)
+                                .map_err(|_| KernReturn::ResourceShortage)?;
+                            new_templates.push(sh);
+                        } else {
+                            new_templates.push(Arc::clone(&template_pages[i]));
+                        }
+                    }
+                    while let Some(old_f) = reg.owned_ool_frames.pop() {
+                        dealloc_frame(old_f);
+                    }
+                    *template_pages = new_templates.clone();
+                    split_pages.clear();
+                    child.map_hardware_cow(start_va, new_templates)?;
+                }
+                VmBacking::SharedDriverPhys {
+                    phys_addrs,
+                    writable,
+                    mapped_in_pmap,
+                } => {
+                    let pas = phys_addrs.clone();
+                    let w = *writable;
+                    let m = *mapped_in_pmap;
+                    if m {
+                        for (i, &pa) in pas.iter().enumerate() {
+                            let va = start_va + (i as u64) * (PAGE_SIZE as u64);
+                            child
+                                .pmap_mode
+                                .map_4k(va, pa, reg.perms)
+                                .map_err(|_| KernReturn::ResourceShortage)?;
+                        }
+                    }
+                    child.regions.insert(
+                        start_va,
+                        VmRegion {
+                            start_vaddr: start_va,
+                            size_bytes: reg.size_bytes,
+                            perms: reg.perms,
+                            backing: VmBacking::SharedDriverPhys {
+                                phys_addrs: pas,
+                                writable: w,
+                                mapped_in_pmap: m,
+                            },
+                            owned_ool_frames: Vec::new(),
+                        },
+                    );
+                }
+                VmBacking::DemandZero => {
+                    let prot = VmProt {
+                        readable: true,
+                        writable: reg.perms.writable,
+                        executable: reg.perms.executable,
+                    };
+                    child.map_lazy_demand_zero(start_va, reg.size_bytes, prot)?;
+                }
+            }
+        }
+        Ok(child)
     }
 
     pub fn unmap_region(&mut self, vaddr: u64) -> Result<(), KernReturn> {
@@ -844,4 +1026,15 @@ impl MachTaskContext {
             vm: IrqSpinLock::new(vm),
         }))
     }
+
+    pub fn fork_cow_from(&self, child_pid: u32) -> Result<Arc<Self>, KernReturn> {
+        let child_vm = self.vm.lock().fork_cow_isolated_cr3()?;
+        Ok(Arc::new(Self {
+            pid: child_pid,
+            uid: self.uid,
+            ipc: IrqSpinLock::new(crate::IpcSpace::new(child_pid)),
+            vm: IrqSpinLock::new(child_vm),
+        }))
+    }
+
 }

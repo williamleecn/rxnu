@@ -6,13 +6,14 @@ use crate::errno::{BsdResult, Errno};
 use crate::kqueue::{Kevent64Wire, KeventQosWire};
 use crate::proc::BsdProcess;
 use crate::signal::{SigActionEntry, UContextWire};
+use crate::vfs::{resolve_cwd_path, VfsEntry};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::arch::{
-    current_syscall_user_gs_base, decode_xnu_syscall, run_mapped_ring3_process, run_mapped_ring3_process_with_cr3, set_active_syscall_user_gs_base, SyscallAction,
+    current_syscall_user_gs_base, decode_xnu_syscall, run_forked_ring3_context, run_mapped_ring3_process, run_mapped_ring3_process_with_cr3, set_active_syscall_user_gs_base, SyscallAction,
     SyscallFrame, XnuSyscall, MACH_TRAP_HOST_CREATE_MACH_VOUCHER, MACH_TRAP_HOST_SELF,
     MACH_TRAP_MACH_MSG, MACH_TRAP_MACH_MSG2, MACH_TRAP_MACH_MSG_OVERWRITE,
     MACH_TRAP_MACH_VOUCHER_EXTRACT_ATTR_RECIPE, MACH_TRAP_REPLY_PORT, MACH_TRAP_TASK_SELF,
@@ -27,11 +28,15 @@ use rxnu_mig_iokit::IokitMigServer;
 use rxnu_net::SockAddrIn;
 
 pub const SYS_EXIT: u32 = 1;
+pub const SYS_FORK: u32 = 2;
 pub const SYS_READ: u32 = 3;
 pub const SYS_WRITE: u32 = 4;
 pub const SYS_OPEN: u32 = 5;
 pub const SYS_CLOSE: u32 = 6;
 pub const SYS_WAIT4: u32 = 7;
+pub const SYS_UNLINK: u32 = 10;
+pub const SYS_CHDIR: u32 = 12;
+pub const SYS_CHMOD: u32 = 15;
 pub const SYS_GETPID: u32 = 20;
 pub const SYS_KILL: u32 = 37;
 pub const SYS_PIPE: u32 = 42;
@@ -40,21 +45,32 @@ pub const SYS_SIGPROCMASK: u32 = 48;
 pub const SYS_IOCTL: u32 = 54;
 pub const SYS_RECVFROM: u32 = 29;
 pub const SYS_ACCEPT: u32 = 30;
+pub const SYS_ACCESS: u32 = 33;
 pub const SYS_DUP2: u32 = 90;
+pub const SYS_FCNTL: u32 = 92;
 pub const SYS_SOCKET: u32 = 97;
 pub const SYS_CONNECT: u32 = 98;
 pub const SYS_BIND: u32 = 104;
 pub const SYS_SETSOCKOPT: u32 = 105;
 pub const SYS_LISTEN: u32 = 106;
+pub const SYS_RENAME: u32 = 128;
 pub const SYS_SENDTO: u32 = 133;
 pub const SYS_SHUTDOWN: u32 = 134;
+pub const SYS_MKDIR: u32 = 136;
+pub const SYS_RMDIR: u32 = 137;
 pub const SYS_SIGRETURN: u32 = 184;
 pub const SYS_MMAP: u32 = 197;
 pub const SYS_LSEEK: u32 = 199;
 pub const SYS_SYSCTL: u32 = 202;
+pub const SYS_POLL: u32 = 230;
 pub const SYS_POSIX_SPAWN: u32 = 244;
 pub const SYS_SHARED_REGION_CHECK_NP: u32 = 294;
+pub const SYS_GETCWD: u32 = 304;
 pub const SYS_ISSETUGID: u32 = 327;
+pub const SYS_STAT64: u32 = 338;
+pub const SYS_FSTAT64: u32 = 339;
+pub const SYS_LSTAT64: u32 = 340;
+pub const SYS_GETDIRENTRIES64: u32 = 344;
 pub const SYS_KQUEUE: u32 = 362;
 pub const SYS_WORKQ_OPEN: u32 = 366;
 pub const SYS_WORKQ_KERNRETURN: u32 = 368;
@@ -65,6 +81,39 @@ pub const SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP: u32 = 536;
 
 pub const MAP_ANON: i32 = 0x1000;
 pub const MAP_FIXED: i32 = 0x0010;
+
+pub const F_DUPFD: i32 = 0;
+pub const F_GETFD: i32 = 1;
+pub const F_SETFD: i32 = 2;
+pub const F_GETFL: i32 = 3;
+pub const F_SETFL: i32 = 4;
+pub const F_GETPATH: i32 = 50;
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLNVAL: i16 = 0x0020;
+
+fn encode_darwin_stat64(is_dir: bool, is_chr: bool, ino: u64, uid: u32, size: u64) -> [u8; 144] {
+    let mut b = [0u8; 144];
+    let mode: u16 = if is_dir {
+        0o040755
+    } else if is_chr {
+        0o020666
+    } else {
+        0o100644
+    };
+    b[0..4].copy_from_slice(&1i32.to_le_bytes()); // st_dev
+    b[4..6].copy_from_slice(&mode.to_le_bytes()); // st_mode
+    b[6..8].copy_from_slice(&1u16.to_le_bytes()); // st_nlink
+    b[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
+    b[16..20].copy_from_slice(&uid.to_le_bytes()); // st_uid
+    b[20..24].copy_from_slice(&20u32.to_le_bytes()); // st_gid
+    b[96..104].copy_from_slice(&(size as i64).to_le_bytes()); // st_size
+    let blocks = ((size + 511) / 512) as i64;
+    b[104..112].copy_from_slice(&blocks.to_le_bytes()); // st_blocks
+    b[112..116].copy_from_slice(&4096i32.to_le_bytes()); // st_blksize
+    b
+}
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct SyscallStats {
@@ -101,6 +150,23 @@ impl XnuSyscallRouter {
 
     pub fn current_active_process(&self) -> Option<Arc<BsdProcess>> {
         self.active_proc_stack.lock().last().cloned()
+    }
+
+
+    pub fn resolve_page_fault(&self, cr2: u64, err_code: u64, cr3_phys: u64) -> bool {
+        let matched = {
+            let stack = self.active_proc_stack.lock();
+            stack
+                .iter()
+                .rev()
+                .find(|p| cr3_phys == 0 || p.cr3_phys() == cr3_phys)
+                .cloned()
+        };
+        if let Some(p) = matched {
+            p.task.vm.lock().handle_page_fault(cr2, err_code)
+        } else {
+            false
+        }
     }
 
     pub fn take_last_spawned_child(&self) -> Option<Arc<BsdProcess>> {
@@ -148,6 +214,40 @@ impl XnuSyscallRouter {
             XnuSyscall::UnixBsd(SYS_EXIT) => {
                 stats.bsd_syscalls += 1;
                 SyscallAction::ExitRing3Session((frame.arg0_rdi as i32) as i64)
+            }
+            XnuSyscall::UnixBsd(SYS_FORK) => {
+                stats.bsd_syscalls += 1;
+                let child_pid = proc.vfs.alloc_child_pid();
+                let child = match proc.fork_cow_child(child_pid) {
+                    Ok(c) => c,
+                    Err(e) => return SyscallAction::ReturnBsdError(e.code()),
+                };
+                let gs_now = current_syscall_user_gs_base();
+                let mut child_ctx =
+                    frame.to_saved_ring3_context(proc.pid as u64, child.cr3_phys(), gs_now);
+                child_ctx.rdx = 1; // Darwin x86_64 fork child: %rax = ppid, %rdx = 1, CF = 0!
+
+                stats.spawned_children += 1;
+                self.push_active_process(Arc::clone(&child));
+                let child_exit = match run_forked_ring3_context(&child_ctx) {
+                    Ok(rc) => rc,
+                    Err(_) => {
+                        let _ = self.pop_active_process();
+                        return SyscallAction::ReturnBsdError(Errno::Eio.code());
+                    }
+                };
+                let _ = self.pop_active_process();
+                child.fds.lock().close_all();
+
+                let encoded_wait_status = ((child_exit as i32) & 0xFF) << 8;
+                proc.vfs.record_child_exit(child_pid, encoded_wait_status);
+                proc.fds
+                    .lock()
+                    .notify_kqueues_proc_exit(child_pid, encoded_wait_status);
+                *self.last_spawned_child.lock() = Some(child);
+
+                // Darwin x86_64 fork parent: %rax = child_pid, %rdx = 0, CF = 0!
+                SyscallAction::ReturnDualToUser(child_pid as i64, 0)
             }
             XnuSyscall::UnixBsd(SYS_PIPE) => {
                 stats.bsd_syscalls += 1;
@@ -400,15 +500,257 @@ impl XnuSyscallRouter {
             SYS_ISSETUGID => Ok(0),
 
             SYS_OPEN => {
-                let path = proc
+                let raw_path = proc
                     .task
                     .vm
                     .lock()
                     .read_user_cstring(frame.arg0_rdi, 1024)
                     .map_err(Errno::from_kern_return)?;
+                let cwd = proc.cwd.lock().clone();
+                let path = resolve_cwd_path(&cwd, &raw_path)?;
                 let flags = frame.arg1_rsi as i32;
                 let fd = proc.fds.lock().open(&path, flags)?;
                 Ok(fd as i64)
+            }
+
+            SYS_MKDIR => {
+                let raw_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let cwd = proc.cwd.lock().clone();
+                let path = resolve_cwd_path(&cwd, &raw_path)?;
+                proc.vfs.mkdir(&path)?;
+                Ok(0)
+            }
+
+            SYS_RMDIR => {
+                let raw_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let cwd = proc.cwd.lock().clone();
+                let path = resolve_cwd_path(&cwd, &raw_path)?;
+                proc.vfs.rmdir(&path)?;
+                Ok(0)
+            }
+
+            SYS_UNLINK => {
+                let raw_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let cwd = proc.cwd.lock().clone();
+                let path = resolve_cwd_path(&cwd, &raw_path)?;
+                proc.vfs.unlink(&path)?;
+                Ok(0)
+            }
+
+            SYS_RENAME => {
+                let (old_raw, new_raw) = {
+                    let vm = proc.task.vm.lock();
+                    let o = vm
+                        .read_user_cstring(frame.arg0_rdi, 1024)
+                        .map_err(Errno::from_kern_return)?;
+                    let n = vm
+                        .read_user_cstring(frame.arg1_rsi, 1024)
+                        .map_err(Errno::from_kern_return)?;
+                    (o, n)
+                };
+                let cwd = proc.cwd.lock().clone();
+                let old_p = resolve_cwd_path(&cwd, &old_raw)?;
+                let new_p = resolve_cwd_path(&cwd, &new_raw)?;
+                proc.vfs.rename(&old_p, &new_p)?;
+                Ok(0)
+            }
+
+            SYS_CHDIR => {
+                let raw_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let cur_cwd = proc.cwd.lock().clone();
+                let norm = resolve_cwd_path(&cur_cwd, &raw_path)?;
+                match proc.vfs.lookup(&norm)? {
+                    VfsEntry::Directory(_) => {
+                        *proc.cwd.lock() = norm;
+                        Ok(0)
+                    }
+                    _ => Err(Errno::Einval),
+                }
+            }
+
+            SYS_GETCWD => {
+                let buf_va = frame.arg0_rdi;
+                let max_sz = frame.arg1_rsi as usize;
+                let cwd = proc.cwd.lock().clone();
+                if cwd.len() + 1 > max_sz {
+                    return Err(Errno::Einval);
+                }
+                let mut bytes = cwd.into_bytes();
+                bytes.push(0);
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(buf_va, &bytes)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(buf_va as i64)
+            }
+
+            SYS_ACCESS | SYS_CHMOD => {
+                let raw_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let cwd = proc.cwd.lock().clone();
+                let norm = resolve_cwd_path(&cwd, &raw_path)?;
+                let _ = proc.vfs.lookup(&norm)?;
+                Ok(0)
+            }
+
+            SYS_STAT64 | SYS_LSTAT64 => {
+                let raw_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let stat_va = frame.arg1_rsi;
+                let cwd = proc.cwd.lock().clone();
+                let norm = resolve_cwd_path(&cwd, &raw_path)?;
+                let (is_dir, is_chr, ino, sz) = proc.vfs.stat_path(&norm)?;
+                let wire = encode_darwin_stat64(is_dir, is_chr, ino, proc.uid, sz);
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(stat_va, &wire)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(0)
+            }
+
+            SYS_FSTAT64 => {
+                let fd = frame.arg0_rdi as i32;
+                let stat_va = frame.arg1_rsi;
+                let (is_dir, sz) = proc.fds.lock().stat_fd(fd)?;
+                let wire = encode_darwin_stat64(is_dir, false, 0x1000 + (fd as u64), proc.uid, sz);
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(stat_va, &wire)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(0)
+            }
+
+            SYS_GETDIRENTRIES64 => {
+                let fd = frame.arg0_rdi as i32;
+                let buf_va = frame.arg1_rsi;
+                let bufsize = (frame.arg2_rdx as usize).min(65536);
+                let basep_va = frame.arg3_r10;
+                let (bytes, base_off) = proc.fds.lock().read_direntries64(fd, bufsize)?;
+                let mut vm = proc.task.vm.lock();
+                if !bytes.is_empty() {
+                    vm.write_user_bytes(buf_va, &bytes)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                if basep_va != 0 {
+                    vm.write_user_bytes(basep_va, &base_off.to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(bytes.len() as i64)
+            }
+
+            SYS_FCNTL => {
+                let fd = frame.arg0_rdi as i32;
+                let cmd = frame.arg1_rsi as i32;
+                let arg = frame.arg2_rdx;
+                match cmd {
+                    F_DUPFD => {
+                        let min_fd = arg as i32;
+                        let nfd = proc.fds.lock().dup2(fd, min_fd.max(3))?;
+                        Ok(nfd as i64)
+                    }
+                    F_GETFD => {
+                        let _ = proc.fds.lock().get_fd_flags(fd)?;
+                        Ok(0)
+                    }
+                    F_SETFD => {
+                        let _ = proc.fds.lock().get_fd_flags(fd)?;
+                        Ok(0)
+                    }
+                    F_GETFL => Ok(proc.fds.lock().get_fd_flags(fd)? as i64),
+                    F_SETFL => {
+                        proc.fds.lock().set_fd_flags(fd, arg as i32)?;
+                        Ok(0)
+                    }
+                    F_GETPATH => {
+                        let p = proc.fds.lock().get_fd_path(fd)?;
+                        let mut bytes = p.into_bytes();
+                        bytes.push(0);
+                        proc.task
+                            .vm
+                            .lock()
+                            .write_user_bytes(arg, &bytes)
+                            .map_err(Errno::from_kern_return)?;
+                        Ok(0)
+                    }
+                    _ => Err(Errno::Einval),
+                }
+            }
+
+            SYS_POLL => {
+                let fds_va = frame.arg0_rdi;
+                let nfds = (frame.arg1_rsi as usize).min(64);
+                if nfds == 0 {
+                    return Ok(0);
+                }
+                let mut raw = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(fds_va, nfds * 8)
+                    .map_err(Errno::from_kern_return)?;
+                let mut ready_cnt = 0i64;
+                {
+                    let fds_guard = proc.fds.lock();
+                    for chunk in raw.chunks_exact_mut(8) {
+                        let fd = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        let events = i16::from_le_bytes([chunk[4], chunk[5]]);
+                        let mut revents = 0i16;
+                        if fd >= 0 {
+                            if fds_guard.get_fd_flags(fd).is_err() {
+                                revents = POLLNVAL;
+                            } else {
+                                let (rd_avail, wr_ok) = fds_guard.poll_fd_readiness(fd);
+                                if (events & POLLIN) != 0 && rd_avail > 0 {
+                                    revents |= POLLIN;
+                                }
+                                if (events & POLLOUT) != 0 && wr_ok {
+                                    revents |= POLLOUT;
+                                }
+                            }
+                        }
+                        chunk[6..8].copy_from_slice(&revents.to_le_bytes());
+                        if revents != 0 {
+                            ready_cnt += 1;
+                        }
+                    }
+                }
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(fds_va, &raw)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(ready_cnt)
             }
 
             SYS_CLOSE => {
@@ -507,7 +849,7 @@ impl XnuSyscallRouter {
                 let val_bytes: Vec<u8> = match (c0, c1) {
                     (1, 1) => b"Darwin\0".to_vec(),
                     (1, 2) => b"24.0.0\0".to_vec(),
-                    (1, 4) => b"RXNU Kernel Version 1.2.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
+                    (1, 4) => b"RXNU Kernel Version 1.3.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
                     (1, 10) => b"rxnu-q35.local\0".to_vec(),
                     (6, 1) => b"x86_64\0".to_vec(),
                     (6, 3) => 2u32.to_le_bytes().to_vec(),

@@ -114,6 +114,7 @@ pub struct SigActionEntry {
     pub sa_flags: i32,
 }
 
+#[derive(Clone)]
 pub struct SignalTable {
     actions: [SigActionEntry; 32],
     pub pending_mask: u32,

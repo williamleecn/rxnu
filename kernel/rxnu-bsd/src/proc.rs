@@ -10,6 +10,7 @@ use crate::shared_region::SharedRegionState;
 use crate::signal::SignalTable;
 use crate::vfs::{FdTable, RamFs};
 use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -42,6 +43,7 @@ pub struct BsdProcess {
     pub task: Arc<MachTaskContext>,
     pub vfs: Arc<RamFs>,
     pub fds: IrqSpinLock<FdTable>,
+    pub cwd: IrqSpinLock<String>,
     pub shared_region: IrqSpinLock<SharedRegionState>,
     pub cthread_tls_base: IrqSpinLock<u64>,
     pub signals: IrqSpinLock<SignalTable>,
@@ -82,6 +84,7 @@ impl BsdProcess {
             slot,
             task,
             fds: IrqSpinLock::new(FdTable::new_with_stdio(Arc::clone(&vfs))),
+            cwd: IrqSpinLock::new(String::from("/")),
             vfs,
             shared_region: IrqSpinLock::new(SharedRegionState::default()),
             cthread_tls_base: IrqSpinLock::new(0),
@@ -112,6 +115,57 @@ impl BsdProcess {
         vfs.shared_region_vm.lock().set_use_hardware_pmap(true);
         let task = MachTaskContext::new_isolated_cr3(pid, uid).map_err(Errno::from_kern_return)?;
         Ok(Self::from_task(pid, uid, 0, vfs, task))
+    }
+
+
+    /// Clones this `BsdProcess` via hardware Copy-on-Write (`fork` `#2`), sharing all writable
+    /// pages as read-only `SharedCowFrame`s across parent & child isolated `CR3` page tables!
+    pub fn fork_cow_child(&self, child_pid: u32) -> BsdResult<Arc<Self>> {
+        let child_task = self
+            .task
+            .fork_cow_from(child_pid)
+            .map_err(Errno::from_kern_return)?;
+        let (hp, tp, thp) = {
+            let mut ipc = child_task.ipc.lock();
+            let h = ipc
+                .insert_send_right(IpcPort::new_kobject(KernelObject::Host))
+                .unwrap();
+            let t = ipc
+                .insert_send_right(IpcPort::new_kobject(KernelObject::Task {
+                    pid: child_pid,
+                    uid: self.uid,
+                }))
+                .unwrap();
+            let th = ipc
+                .insert_send_right(IpcPort::new_kobject(KernelObject::Thread {
+                    tid: ((child_pid as u64) << 8) | 1,
+                    pid: child_pid,
+                }))
+                .unwrap();
+            (h, t, th)
+        };
+        let cloned_fds = self.fds.lock().clone_for_fork();
+        let cloned_cwd = self.cwd.lock().clone();
+        let cloned_sr = self.shared_region.lock().clone();
+        let cloned_tls = *self.cthread_tls_base.lock();
+        let cloned_sigs = self.signals.lock().clone();
+
+        Ok(Arc::new(Self {
+            pid: child_pid,
+            uid: self.uid,
+            slot: self.slot,
+            task: child_task,
+            vfs: Arc::clone(&self.vfs),
+            fds: IrqSpinLock::new(cloned_fds),
+            cwd: IrqSpinLock::new(cloned_cwd),
+            shared_region: IrqSpinLock::new(cloned_sr),
+            cthread_tls_base: IrqSpinLock::new(cloned_tls),
+            signals: IrqSpinLock::new(cloned_sigs),
+            next_tid: AtomicU64::new(((child_pid as u64) << 16) | 2),
+            host_self_port: hp,
+            task_self_port: tp,
+            thread_self_port: thp,
+        }))
     }
 
     #[inline]

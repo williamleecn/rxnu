@@ -373,4 +373,27 @@ mod tests {
         let (_, _, invs) = vfs.ubc.stats();
         assert!(invs >= 1);
     }
+
+    #[test]
+    fn test_m13_posix_mkdir_rename_unlink_direntries_and_fcntl_nonblock() {
+        let vfs = RamFs::new(false);
+        vfs.mkdir("/tmp/proj").unwrap();
+        let mut fds = FdTable::new_with_stdio(Arc::clone(&vfs));
+        let fd = fds.open("/tmp/proj/a.txt", O_CREAT | O_RDWR | O_TRUNC).unwrap();
+        fds.write(fd, b"HELLO_M13").unwrap();
+        fds.close(fd).unwrap();
+
+        vfs.rename("/tmp/proj/a.txt", "/tmp/proj/b.txt").unwrap();
+        let (is_dir, _, _, sz) = vfs.stat_path("/tmp/proj/b.txt").unwrap();
+        assert!(!is_dir && sz == 9);
+
+        let dfd = fds.open("/tmp/proj", O_RDONLY).unwrap();
+        let (raw_dents, _) = fds.read_direntries64(dfd, 256).unwrap();
+        assert!(!raw_dents.is_empty());
+        fds.close(dfd).unwrap();
+
+        vfs.unlink("/tmp/proj/b.txt").unwrap();
+        assert_eq!(vfs.lookup("/tmp/proj/b.txt").err(), Some(Errno::Enoent));
+        vfs.rmdir("/tmp/proj").unwrap();
+    }
 }

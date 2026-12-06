@@ -1016,6 +1016,108 @@ mod hw {
         );
     }
 
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn enter_forked_ring3_raw() -> i64 {
+        naked_asm!(
+            "push rbx",
+            "push rbp",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "movabs r11, offset {r0_rsp}",
+            "mov [r11], rsp",
+            "mov ax, {uds}",
+            "mov ds, ax",
+            "mov es, ax",
+            "movabs rsp, offset {sw_buf}",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rdi",
+            "pop rsi",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
+            "swapgs",
+            "iretq",
+            r0_rsp = sym __rxnu_ring0_saved_rsp,
+            sw_buf = sym __rxnu_switch_iret_buf,
+            uds = const USER_DS_RPL3,
+        );
+    }
+
+    pub unsafe fn enter_forked_ring3_reentrant(
+        ctx: &SavedRing3Context,
+    ) -> Result<i64, crate::HalError> {
+        let depth = CURRENT_NEST_DEPTH;
+        if depth >= MAX_RING3_NESTING {
+            return Err(crate::HalError::OutOfMemory);
+        }
+
+        let prev_krsp = BSP_GS_SCRATCH.kernel_rsp;
+        let prev_ursp = BSP_GS_SCRATCH.user_rsp;
+        let prev_saved_r0_rsp = __rxnu_ring0_saved_rsp;
+        let prev_gs_base = rdmsr(0xC000_0101);
+        let prev_kernel_gs_base = rdmsr(0xC000_0102);
+        let prev_cr3 = active_cr3();
+
+        CURRENT_NEST_DEPTH = depth + 1;
+        let child_krsp = ring0_stack_top(depth);
+        BSP_GS_SCRATCH.kernel_rsp = child_krsp;
+        BSP_TSS.rsp[0] = child_krsp;
+
+        let scratch_va = core::ptr::addr_of!(BSP_GS_SCRATCH) as u64;
+        wrmsr(0xC000_0101, scratch_va);
+        wrmsr(0xC000_0102, ctx.user_gs_base);
+        if ctx.cr3_phys != 0 {
+            switch_cr3(ctx.cr3_phys);
+        }
+
+        let buf = core::ptr::addr_of_mut!(__rxnu_switch_iret_buf) as *mut u64;
+        buf.add(0).write(ctx.r15);
+        buf.add(1).write(ctx.r14);
+        buf.add(2).write(ctx.r13);
+        buf.add(3).write(ctx.r12);
+        buf.add(4).write(ctx.rbp);
+        buf.add(5).write(ctx.rbx);
+        buf.add(6).write(ctx.r11);
+        buf.add(7).write(ctx.r10);
+        buf.add(8).write(ctx.r9);
+        buf.add(9).write(ctx.r8);
+        buf.add(10).write(ctx.rdi);
+        buf.add(11).write(ctx.rsi);
+        buf.add(12).write(ctx.rdx);
+        buf.add(13).write(ctx.rcx);
+        buf.add(14).write(ctx.rax);
+        buf.add(15).write(ctx.rip);
+        buf.add(16).write(ctx.cs);
+        buf.add(17).write(ctx.rflags);
+        buf.add(18).write(ctx.rsp);
+        buf.add(19).write(ctx.ss);
+
+        let exit_code = enter_forked_ring3_raw();
+
+        stop_lapic_timer();
+        switch_cr3(prev_cr3);
+        CURRENT_NEST_DEPTH = depth;
+        BSP_GS_SCRATCH.kernel_rsp = prev_krsp;
+        BSP_GS_SCRATCH.user_rsp = prev_ursp;
+        BSP_TSS.rsp[0] = prev_krsp;
+        __rxnu_ring0_saved_rsp = prev_saved_r0_rsp;
+        wrmsr(0xC000_0101, prev_gs_base);
+        wrmsr(0xC000_0102, prev_kernel_gs_base);
+
+        Ok(exit_code)
+    }
+
     pub unsafe fn enter_ring3_reentrant(
         user_rip: u64,
         user_rsp: u64,
@@ -1133,6 +1235,21 @@ pub fn current_syscall_user_gs_base() -> u64 {
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     {
         0
+    }
+}
+
+#[cfg(not(feature = "rkext-guest"))]
+pub fn run_forked_ring3_context(ctx: &SavedRing3Context) -> Result<i64, crate::HalError> {
+    if ctx.rip == 0 || ctx.rip >= USER_CANONICAL_LIMIT || ctx.rsp < 16 || ctx.rsp >= USER_CANONICAL_LIMIT {
+        return Err(crate::HalError::InvalidArgument);
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        unsafe { hw::enter_forked_ring3_reentrant(ctx) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        Ok(0)
     }
 }
 

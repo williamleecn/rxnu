@@ -301,6 +301,21 @@ impl RamFs {
             .collect())
     }
 
+
+    pub fn stat_path(&self, path: &str) -> BsdResult<(bool, bool, u64, u64)> {
+        let norm = normalize_vfs_path(path)?;
+        let mut ino_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in norm.as_bytes() {
+            ino_hash ^= b as u64;
+            ino_hash = ino_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        match self.lookup(&norm)? {
+            VfsEntry::Directory(_) => Ok((true, false, ino_hash, 0)),
+            VfsEntry::RegularFile(_, b) => Ok((false, false, ino_hash, b.lock().len() as u64)),
+            _ => Ok((false, true, ino_hash, 0)),
+        }
+    }
+
     pub fn lookup(&self, path: &str) -> BsdResult<VfsEntry> {
         let norm = normalize_vfs_path(path)?;
         self.files.lock().get(&norm).cloned().ok_or(Errno::Enoent)
@@ -703,6 +718,63 @@ impl FdTable {
             VfsEntry::RegularFile(_, b) => Ok(Arc::new(b.lock().clone())),
             _ => Err(Errno::Einval),
         }
+    }
+
+
+    pub fn get_fd_path(&self, fd: i32) -> BsdResult<String> {
+        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &desc.entry {
+            VfsEntry::RegularFile(p, _) | VfsEntry::Directory(p) => Ok(p.clone()),
+            VfsEntry::CharConsole => Ok(String::from("/dev/console")),
+            VfsEntry::CharNull => Ok(String::from("/dev/null")),
+            _ => Err(Errno::Einval),
+        }
+    }
+
+    pub fn read_direntries64(&mut self, fd: i32, max_bytes: usize) -> BsdResult<(Vec<u8>, u64)> {
+        let (dir_path, cur_idx) = {
+            let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+            match &desc.entry {
+                VfsEntry::Directory(p) => (p.clone(), desc.offset),
+                _ => return Err(Errno::Einval),
+            }
+        };
+        let entries = self.vfs.list_dir_entries(&dir_path)?;
+        let base_off = cur_idx as u64;
+        if cur_idx >= entries.len() {
+            return Ok((Vec::new(), base_off));
+        }
+
+        let mut out = Vec::new();
+        let mut idx = cur_idx;
+        while idx < entries.len() {
+            let (ref name, is_dir, _) = entries[idx];
+            let namlen = name.len().min(255);
+            let reclen = (21 + namlen + 1 + 7) & !7usize;
+            if out.len() + reclen > max_bytes {
+                break;
+            }
+            let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in name.as_bytes() {
+                ino ^= b as u64;
+                ino = ino.wrapping_mul(0x0100_0000_01b3);
+            }
+            let seekoff = (idx + 1) as u64;
+            let dtype: u8 = if is_dir { 4 } else { 8 };
+            let start = out.len();
+            out.resize(start + reclen, 0);
+            out[start..start + 8].copy_from_slice(&ino.to_le_bytes());
+            out[start + 8..start + 16].copy_from_slice(&seekoff.to_le_bytes());
+            out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
+            out[start + 18..start + 20].copy_from_slice(&(namlen as u16).to_le_bytes());
+            out[start + 20] = dtype;
+            out[start + 21..start + 21 + namlen].copy_from_slice(&name.as_bytes()[..namlen]);
+            idx += 1;
+        }
+        if let Some(desc) = self.table.get_mut(&fd) {
+            desc.offset = idx;
+        }
+        Ok((out, base_off))
     }
 
     pub fn stat_fd(&self, fd: i32) -> BsdResult<(bool, u64)> {
