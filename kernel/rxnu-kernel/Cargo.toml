@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "100% Safe Rust (#![forbid(unsafe_code)]) RXNU x86_64 kernel core"
 
+[features]
+default = []
+interactive-shell = []
+
 [[bin]]
 name = "rxnu-kernel"
 path = "src/main.rs"

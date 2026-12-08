@@ -39,6 +39,32 @@ impl Serial16550 {
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         let _ = b;
     }
+
+    fn has_rx_byte(&self) -> bool {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        unsafe {
+            (inb(0x3F8 + 5) & 0x01) != 0
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        {
+            false
+        }
+    }
+
+    fn try_read_byte(&mut self) -> Option<u8> {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        unsafe {
+            if (inb(0x3F8 + 5) & 0x01) != 0 {
+                Some(inb(0x3F8))
+            } else {
+                None
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        {
+            None
+        }
+    }
 }
 
 #[cfg(not(feature = "rkext-guest"))]
@@ -60,6 +86,48 @@ static CONSOLE_LOCK: IrqSpinLock<Serial16550> = IrqSpinLock::new(Serial16550);
 pub(crate) fn init_serial() {
     #[cfg(not(feature = "rkext-guest"))]
     CONSOLE_LOCK.lock().init();
+}
+
+/// Non-destructively checks whether COM1 (`0x3F8`) has a received input byte ready.
+pub fn has_serial_rx_byte() -> bool {
+    #[cfg(not(feature = "rkext-guest"))]
+    {
+        CONSOLE_LOCK.lock().has_rx_byte()
+    }
+    #[cfg(feature = "rkext-guest")]
+    {
+        false
+    }
+}
+
+/// Pops a single byte from COM1 (`0x3F8`) if available without blocking.
+pub fn try_read_serial_byte() -> Option<u8> {
+    #[cfg(not(feature = "rkext-guest"))]
+    {
+        CONSOLE_LOCK.lock().try_read_byte()
+    }
+    #[cfg(feature = "rkext-guest")]
+    {
+        None
+    }
+}
+
+/// Writes raw bytes to COM1 (`0x3F8`), translating `\n` to `\r\n` for terminal compatibility.
+pub fn write_serial_bytes(bytes: &[u8]) {
+    #[cfg(not(feature = "rkext-guest"))]
+    {
+        let mut guard = CONSOLE_LOCK.lock();
+        for &b in bytes {
+            if b == b'\n' {
+                guard.write_byte(b'\r');
+            }
+            guard.write_byte(b);
+        }
+    }
+    #[cfg(feature = "rkext-guest")]
+    {
+        let _ = bytes;
+    }
 }
 
 pub(crate) fn paint_gop_banner(fb: &FramebufferInfo, direct_map_limit: u64) {

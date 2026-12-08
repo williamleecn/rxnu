@@ -5,6 +5,7 @@
 
 # OS / Editor metadata
 .DS_Store
+.idea/
 *.swp
 *~
 userspace/target/

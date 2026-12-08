@@ -60,9 +60,34 @@ struct SchedulerInner {
     context_switches: u64,
     timer_ticks: u64,
     stats: SyscallStats,
+    prune_exited: bool,
 }
 
 impl SchedulerInner {
+    /// Drops already-exited tasks whose `CR3` is not currently active on this CPU.
+    fn prune_inactive_exited_tasks(&mut self) {
+        if !self.prune_exited || self.tasks.len() <= 1 {
+            return;
+        }
+        let cur_idx = self.current_idx;
+        let cur_cr3 = self.tasks[cur_idx].ctx.cr3_phys;
+        let mut new_cur = cur_idx;
+        let mut idx = 0usize;
+        while idx < self.tasks.len() {
+            let can_drop = idx != new_cur
+                && matches!(self.tasks[idx].state, SchedProcState::Exited(_))
+                && self.tasks[idx].ctx.cr3_phys != cur_cr3;
+            if can_drop {
+                self.tasks.remove(idx);
+                if idx < new_cur {
+                    new_cur -= 1;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        self.current_idx = new_cur;
+    }
     fn next_ready_after(&self, from: usize) -> Option<usize> {
         let n = self.tasks.len();
         if n == 0 {
@@ -119,6 +144,7 @@ impl SchedulerInner {
         if self.tasks.is_empty() {
             return PreemptDecision::FinishSchedulerLoop(0);
         }
+        self.prune_inactive_exited_tasks();
         self.wake_expired_sleepers(monotonic_ns());
 
         let cur = self.current_idx;
@@ -332,6 +358,9 @@ fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 Arc::clone(&sched.tasks[cur].proc)
             };
             if let Some((reaped_pid, wait_st)) = proc.vfs.reap_child_exit(req_pid) {
+                if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                    sched.prune_inactive_exited_tasks();
+                }
                 if status_uptr != 0 {
                     if proc.task.vm.lock().write_user_bytes(status_uptr, &wait_st.to_le_bytes()).is_err() {
                         return SyscallAction::ReturnBsdError(Errno::Efault.code());
@@ -541,6 +570,28 @@ pub fn run_concurrent_preemptive_processes(
     ready_list: Vec<(Arc<BsdProcess>, ExecLaunchState)>,
     lapic_initial_count: u32,
 ) -> Result<(PreemptSchedulerReport, Vec<ScheduledProcess>), HalError> {
+    run_preemptive_processes_inner(router, ready_list, lapic_initial_count, false)
+}
+
+/// Runs an interactive isolated-`CR3` session (e.g. `/bin/rxsh -i`), automatically pruning exited
+/// child tasks after `CR3` switches so memory frames and `ps` stay clean over long sessions.
+pub fn run_interactive_preemptive_process(
+    router: Arc<XnuSyscallRouter>,
+    proc: Arc<BsdProcess>,
+    launch: ExecLaunchState,
+    lapic_initial_count: u32,
+) -> Result<PreemptSchedulerReport, HalError> {
+    let (rep, _) =
+        run_preemptive_processes_inner(router, alloc::vec![(proc, launch)], lapic_initial_count, true)?;
+    Ok(rep)
+}
+
+fn run_preemptive_processes_inner(
+    router: Arc<XnuSyscallRouter>,
+    ready_list: Vec<(Arc<BsdProcess>, ExecLaunchState)>,
+    lapic_initial_count: u32,
+    prune_exited: bool,
+) -> Result<(PreemptSchedulerReport, Vec<ScheduledProcess>), HalError> {
     if ready_list.is_empty() {
         return Err(HalError::InvalidArgument);
     }
@@ -580,6 +631,7 @@ pub fn run_concurrent_preemptive_processes(
         context_switches: 0,
         timer_ticks: 0,
         stats: SyscallStats::default(),
+        prune_exited,
     });
 
     register_page_fault_handler(Some(preempt_page_fault_bridge));
@@ -755,6 +807,7 @@ mod tests {
             context_switches: 0,
             timer_ticks: 0,
             stats: SyscallStats::default(),
+            prune_exited: false,
         };
 
         let c0 = SavedRing3Context::new_entry(0x1055, 0x8FF0, 1, 0xA000);

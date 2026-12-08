@@ -13,7 +13,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use drv_hid_input::HidEventQueue;
 use rxnu_apfs::ApfsVolume;
 use rxnu_hal::kprint;
@@ -91,6 +91,7 @@ pub struct RamFs {
     files: IrqSpinLock<BTreeMap<String, VfsEntry>>,
     console_capture: IrqSpinLock<Vec<u8>>,
     echo_to_serial: bool,
+    interactive_serial_in: AtomicBool,
     pub ubc: UnifiedBufferCache,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
@@ -131,6 +132,7 @@ impl RamFs {
             files: IrqSpinLock::new(init),
             console_capture: IrqSpinLock::new(Vec::new()),
             echo_to_serial,
+            interactive_serial_in: AtomicBool::new(false),
             ubc: UnifiedBufferCache::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
@@ -426,7 +428,19 @@ impl RamFs {
         }
     }
 
+    pub fn set_interactive_serial_input(&self, enabled: bool) {
+        self.interactive_serial_in.store(enabled, Ordering::Release);
+    }
+
+    pub fn is_interactive_serial_input(&self) -> bool {
+        self.interactive_serial_in.load(Ordering::Acquire)
+    }
+
     pub fn write_console(&self, data: &[u8]) {
+        if self.is_interactive_serial_input() {
+            rxnu_hal::console::write_serial_bytes(data);
+            return;
+        }
         self.console_capture.lock().extend_from_slice(data);
         if self.echo_to_serial {
             if let Ok(s) = core::str::from_utf8(data) {
@@ -557,7 +571,17 @@ impl FdTable {
             VfsEntry::RegularFile(_, b) => (b.lock().len().saturating_sub(desc.offset), true),
             VfsEntry::PtyMaster(pty) => (pty.readable_master_bytes(), true),
             VfsEntry::PtySlave(pty) => (pty.readable_slave_bytes(), true),
-            VfsEntry::CharConsole | VfsEntry::CharNull => (0, true),
+            VfsEntry::CharConsole => {
+                let rd = if self.vfs.is_interactive_serial_input()
+                    && rxnu_hal::console::has_serial_rx_byte()
+                {
+                    1
+                } else {
+                    0
+                };
+                (rd, true)
+            }
+            VfsEntry::CharNull => (0, true),
             _ => (0, false),
         }
     }
@@ -753,7 +777,32 @@ impl FdTable {
                 .map(|(n, _)| n)
                 .map_err(Errno::from_net_error),
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
-            VfsEntry::CharConsole | VfsEntry::CharNull => Ok(0),
+            VfsEntry::CharConsole => {
+                if !self.vfs.is_interactive_serial_input() || dst.is_empty() {
+                    return Ok(0);
+                }
+                if (desc.flags & O_NONBLOCK) != 0 {
+                    match rxnu_hal::console::try_read_serial_byte() {
+                        Some(b) => {
+                            dst[0] = b;
+                            Ok(1)
+                        }
+                        None => Err(Errno::Eagain),
+                    }
+                } else {
+                    loop {
+                        if let Some(b) = rxnu_hal::console::try_read_serial_byte() {
+                            if b == 0x04 {
+                                return Ok(0);
+                            }
+                            dst[0] = b;
+                            return Ok(1);
+                        }
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            VfsEntry::CharNull => Ok(0),
             VfsEntry::Directory(_) | VfsEntry::Kqueue(_) | VfsEntry::PipeWrite(_) => {
                 Err(Errno::Einval)
             }

@@ -438,8 +438,26 @@ unsafe fn exec_stage_in_child(spec: &StageSpec) -> ! {
     }
 
     // Dispatch standard POSIX coreutils via multi-call `/bin/corebox`!
+    let is_core_applet = prog == b"ls"
+        || prog == b"cat"
+        || prog == b"cp"
+        || prog == b"mv"
+        || prog == b"rm"
+        || prog == b"mkdir"
+        || prog == b"head"
+        || prog == b"tail"
+        || prog == b"wc"
+        || prog == b"grep"
+        || prog == b"find"
+        || prog == b"tar"
+        || prog == b"ps"
+        || prog == b"top"
+        || prog == b"df"
+        || prog == b"free"
+        || prog == b"kill"
+        || prog == b"echo";
     let corebox_path = b"/bin/corebox\0";
-    if file_exists_cstr(corebox_path.as_ptr()) {
+    if is_core_applet && file_exists_cstr(corebox_path.as_ptr()) {
         let mut box_argv: [*const u8; MAX_STAGE_ARGS + 2] = [core::ptr::null(); MAX_STAGE_ARGS + 2];
         box_argv[0] = corebox_path.as_ptr();
         for i in 0..spec.argc {
@@ -449,6 +467,10 @@ unsafe fn exec_stage_in_child(spec: &StageSpec) -> ! {
         fn_exit(126);
     }
 
+    let fn_write: FnWrite = core::mem::transmute(read_volatile(&raw const __imp__write));
+    let _ = fn_write(2, b"rxsh: command not found: ".as_ptr(), 25);
+    let _ = fn_write(2, prog.as_ptr(), prog.len());
+    let _ = fn_write(2, b"\n".as_ptr(), 1);
     fn_exit(127)
 }
 
@@ -511,7 +533,29 @@ unsafe fn execute_statement(
             } else {
                 b"/\0".as_ptr()
             };
-            *last_status = if fn_chdir(target) == 0 { 0 } else { 1 };
+            if fn_chdir(target) == 0 {
+                *last_status = 0;
+            } else {
+                let fn_write: FnWrite = core::mem::transmute(read_volatile(&raw const __imp__write));
+                let _ = fn_write(2, b"rxsh: cd: no such directory\n".as_ptr(), 28);
+                *last_status = 1;
+            }
+            return None;
+        }
+        if cmd0 == b"clear" {
+            let fn_write: FnWrite = core::mem::transmute(read_volatile(&raw const __imp__write));
+            let _ = fn_write(1, b"\x1b[2J\x1b[H".as_ptr(), 7);
+            *last_status = 0;
+            return None;
+        }
+        if cmd0 == b"help" {
+            let fn_write: FnWrite = core::mem::transmute(read_volatile(&raw const __imp__write));
+            let msg = b"Builtins: cd pwd wait true false clear help exit\n\
+Coreutils: ls cat cp mv rm mkdir head tail wc grep find tar ps top df free kill echo\n\
+System/Net: uname ifconfig ping dig rxcurl rxvi rxsshd rxsh\n\
+Syntax: pipelines (|), redirects (< > >>), lists (;), background (&), $?\n";
+            let _ = fn_write(1, msg.as_ptr(), msg.len());
+            *last_status = 0;
             return None;
         }
         if cmd0 == b"pwd" {
@@ -624,11 +668,12 @@ unsafe fn execute_statement(
     None
 }
 
-unsafe fn run_general_shell_script(script: &[u8]) -> i32 {
-    let mut bg_pids = [0i32; 32];
-    let mut bg_count = 0usize;
-    let mut last_status = 0i32;
-
+unsafe fn execute_script_with_state(
+    script: &[u8],
+    bg_pids: &mut [i32; 32],
+    bg_count: &mut usize,
+    last_status: &mut i32,
+) -> Option<i32> {
     let mut start = 0usize;
     let mut i = 0usize;
     let mut in_sq = false;
@@ -640,8 +685,8 @@ unsafe fn run_general_shell_script(script: &[u8]) -> i32 {
 
         if !at_end && b == b'#' && !in_sq && !in_dq {
             let stmt = &script[start..i];
-            if let Some(code) = execute_statement(stmt, &mut bg_pids, &mut bg_count, &mut last_status) {
-                return code;
+            if let Some(code) = execute_statement(stmt, bg_pids, bg_count, last_status) {
+                return Some(code);
             }
             while i < script.len() && script[i] != b'\n' {
                 i += 1;
@@ -657,15 +702,153 @@ unsafe fn run_general_shell_script(script: &[u8]) -> i32 {
             in_dq = !in_dq;
         } else if at_end || ((b == b'\n' || b == b';') && !in_sq && !in_dq) {
             let stmt = &script[start..i];
-            if let Some(code) = execute_statement(stmt, &mut bg_pids, &mut bg_count, &mut last_status) {
-                return code;
+            if let Some(code) = execute_statement(stmt, bg_pids, bg_count, last_status) {
+                return Some(code);
             }
             start = i + 1;
         }
         i += 1;
     }
 
+    None
+}
+
+unsafe fn run_general_shell_script(script: &[u8]) -> i32 {
+    let mut bg_pids = [0i32; 32];
+    let mut bg_count = 0usize;
+    let mut last_status = 0i32;
+    if let Some(code) = execute_script_with_state(script, &mut bg_pids, &mut bg_count, &mut last_status) {
+        return code;
+    }
     last_status
+}
+
+unsafe fn print_interactive_prompt(fn_write: FnWrite, fn_getcwd: FnGetcwd) {
+    let mut cbuf = [0u8; 256];
+    let _ = fn_write(1, b"root@rxnu:".as_ptr(), 10);
+    if fn_getcwd(cbuf.as_mut_ptr(), cbuf.len()) >= 0 {
+        let cwd = cstr_to_slice(cbuf.as_ptr());
+        let _ = fn_write(1, cwd.as_ptr(), cwd.len());
+    } else {
+        let _ = fn_write(1, b"/".as_ptr(), 1);
+    }
+    let _ = fn_write(1, b"# ".as_ptr(), 2);
+}
+
+unsafe fn run_interactive_repl() -> i32 {
+    let fn_read: FnRead = core::mem::transmute(read_volatile(&raw const __imp__read));
+    let fn_write: FnWrite = core::mem::transmute(read_volatile(&raw const __imp__write));
+    let fn_poll: FnPoll = core::mem::transmute(read_volatile(&raw const __imp__poll));
+    let fn_nanosleep: FnNanosleep =
+        core::mem::transmute(read_volatile(&raw const __imp__nanosleep));
+    let fn_getcwd: FnGetcwd = core::mem::transmute(read_volatile(&raw const __imp__getcwd));
+
+    let banner = b"\n================================================================\n\
+ RXNU v3.0.0 Interactive Shell (/bin/rxsh - COM1 Serial)\n\
+ Type 'help' for commands, 'exit' or Ctrl-D to power off QEMU.\n\
+================================================================\n";
+    let _ = fn_write(1, banner.as_ptr(), banner.len());
+
+    let mut bg_pids = [0i32; 32];
+    let mut bg_count = 0usize;
+    let mut last_status = 0i32;
+
+    let mut line_buf = [0u8; 512];
+    let mut line_len = 0usize;
+    let mut esc_state: u8 = 0;
+    let mut last_was_cr = false;
+
+    let mut ts = [0u8; 16];
+    ts[8..16].copy_from_slice(&2_000_000i64.to_le_bytes()); // 2ms poll sleep
+
+    print_interactive_prompt(fn_write, fn_getcwd);
+
+    loop {
+        let mut pfd = [0u8; 8];
+        pfd[0..4].copy_from_slice(&0i32.to_le_bytes());
+        pfd[4..6].copy_from_slice(&POLLIN.to_le_bytes());
+        let ready = fn_poll(pfd.as_mut_ptr(), 1, 0);
+        if ready <= 0 {
+            let _ = fn_nanosleep(ts.as_ptr(), core::ptr::null_mut());
+            continue;
+        }
+
+        let mut ch = 0u8;
+        let n = fn_read(0, &mut ch, 1);
+        if n <= 0 {
+            if line_len == 0 {
+                let _ = fn_write(1, b"exit\n".as_ptr(), 5);
+                return last_status;
+            }
+            continue;
+        }
+
+        if esc_state == 1 {
+            if ch == b'[' || ch == b'O' {
+                esc_state = 2;
+            } else {
+                esc_state = 0;
+            }
+            continue;
+        }
+        if esc_state == 2 {
+            if (0x40..=0x7E).contains(&ch) {
+                esc_state = 0;
+            }
+            continue;
+        }
+        if ch == 0x1B {
+            esc_state = 1;
+            continue;
+        }
+
+        if ch == b'\n' && last_was_cr {
+            last_was_cr = false;
+            continue;
+        }
+        last_was_cr = false;
+
+        match ch {
+            0x03 => {
+                // Ctrl-C
+                let _ = fn_write(1, b"^C\n".as_ptr(), 3);
+                line_len = 0;
+                last_status = 130;
+                print_interactive_prompt(fn_write, fn_getcwd);
+            }
+            0x08 | 0x7F => {
+                // Backspace / DEL
+                if line_len > 0 {
+                    line_len -= 1;
+                    let _ = fn_write(1, b"\x08 \x08".as_ptr(), 3);
+                }
+            }
+            b'\r' | b'\n' => {
+                if ch == b'\r' {
+                    last_was_cr = true;
+                }
+                let _ = fn_write(1, b"\n".as_ptr(), 1);
+                if let Some(exit_code) = execute_script_with_state(
+                    &line_buf[..line_len],
+                    &mut bg_pids,
+                    &mut bg_count,
+                    &mut last_status,
+                ) {
+                    return exit_code;
+                }
+                line_len = 0;
+                print_interactive_prompt(fn_write, fn_getcwd);
+            }
+            0x20..=0x7E | b'\t' => {
+                if line_len + 1 < line_buf.len() {
+                    line_buf[line_len] = ch;
+                    line_len += 1;
+                    let _ = fn_write(1, &ch, 1);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ============================================================================
@@ -1099,6 +1282,17 @@ pub unsafe extern "sysv64" fn main(
     let prompt_prefix = core::slice::from_raw_parts(prompt_va as *const u8, 19);
     if prompt_prefix != b"  [user /bin/rxsh] " {
         return 12;
+    }
+
+    // Interactive COM1 serial REPL mode: `/bin/rxsh -i` (or invoked as `bash` / `sh` with no args)
+    if argc >= 2 && !argv.is_null() && cstr_to_slice(*argv.add(1)) == b"-i" {
+        return run_interactive_repl();
+    }
+    if argc == 1 && !argv.is_null() {
+        let a0 = cstr_to_slice(*argv);
+        if a0 == b"/bin/bash" || a0 == b"bash" || a0 == b"/bin/sh" || a0 == b"sh" {
+            return run_interactive_repl();
+        }
     }
 
     // Script file execution mode: `/bin/rxsh <script_path>`

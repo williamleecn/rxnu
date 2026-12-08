@@ -1,4 +1,4 @@
-#!/usr/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,6 +10,48 @@ if [ -d "/tmp/cargo/bin" ]; then
     export CARGO_HOME="/tmp/cargo"
     export PATH="/tmp/cargo/bin:${PATH}"
 fi
+
+# Auto-discover standard Cargo and Homebrew LLD/LLVM/QEMU paths (macOS & Linux)
+for extra_bin in \
+    "${HOME}/.cargo/bin" \
+    "/opt/homebrew/opt/lld/bin" \
+    "/opt/homebrew/opt/lld@20/bin" \
+    "/opt/homebrew/opt/llvm/bin" \
+    "/opt/homebrew/bin" \
+    "/usr/local/opt/lld/bin" \
+    "/usr/local/opt/lld@20/bin" \
+    "/usr/local/opt/llvm/bin" \
+    "/usr/local/bin"; do
+    if [ -d "${extra_bin}" ] && [[ ":${PATH}:" != *":${extra_bin}:"* ]]; then
+        export PATH="${extra_bin}:${PATH}"
+    fi
+done
+
+run_with_timeout() {
+    local secs="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "${secs}s" "$@"
+        return $?
+    elif command -v gtimeout >/dev/null 2>&1; then
+        gtimeout "${secs}s" "$@"
+        return $?
+    fi
+    "$@" &
+    local pid=$!
+    (
+        sleep "${secs}"
+        kill -TERM "${pid}" 2>/dev/null || true
+        sleep 2
+        kill -KILL "${pid}" 2>/dev/null || true
+    ) &
+    local watcher=$!
+    local rc=0
+    wait "${pid}" || rc=$?
+    kill "${watcher}" 2>/dev/null || true
+    wait "${watcher}" 2>/dev/null || true
+    return "${rc}"
+}
 
 mkdir -p "${ROOT_DIR}/target" "${ROOT_DIR}/target/m20_macho"
 DISK_IMG="${ROOT_DIR}/target/apfs_sata_m20.img"
@@ -129,13 +171,27 @@ cp "${EFI_BIN}" "${ESP_DIR}/EFI/BOOT/BOOTX64.EFI"
 cp "${KERNEL_ELF}" "${ESP_DIR}/EFI/RXNU/KERNEL.ELF"
 cp "${RKEXT_ELF}" "${ESP_DIR}/EFI/RXNU/INITRD.RKX"
 
-OVMF_CODE="/usr/share/OVMF/OVMF_CODE.fd"
-if [ ! -f "${OVMF_CODE}" ]; then
-    OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.fd"
+OVMF_CODE="${OVMF_CODE:-}"
+if [ -z "${OVMF_CODE}" ]; then
+    for cand in \
+        "/usr/share/OVMF/OVMF_CODE.fd" \
+        "/usr/share/OVMF/OVMF_CODE_4M.fd" \
+        "/opt/homebrew/share/qemu/edk2-x86_64-code.fd" \
+        "/usr/local/share/qemu/edk2-x86_64-code.fd"; do
+        if [ -f "${cand}" ]; then
+            OVMF_CODE="${cand}"
+            break
+        fi
+    done
+fi
+if [ -z "${OVMF_CODE}" ] || [ ! -f "${OVMF_CODE}" ]; then
+    echo "ERROR: Could not locate OVMF/EDK2 firmware (set OVMF_CODE=/path/to/edk2-x86_64-code.fd)." >&2
+    exit 1
 fi
 
+QEMU_TIMEOUT="${QEMU_TIMEOUT:-90}"
 set +e
-timeout 45s qemu-system-x86_64 \
+run_with_timeout "${QEMU_TIMEOUT}" qemu-system-x86_64 \
     -machine q35 \
     -device intel-iommu,intremap=off \
     -smp 2 \
