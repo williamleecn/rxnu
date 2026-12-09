@@ -1,78 +1,29 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `drv-intel-e1000e` — 100% `#![forbid(unsafe_code)]` Intel `82574L` (`8086:10d3`) / `82540EM` (`8086:100e`)
-//! PCIe Gigabit Ethernet Driver operating over Intel VT-d IOMMU (`DID=5`, `IOVA = 0xD040_0000`),
-//! PCIe MSI-X (`Vector 0x34`), and 16-entry Hardware RX/TX Descriptor Rings!
+//! `drv-intel-e1000e` — 100% `#![forbid(unsafe_code)]` Intel `82574L` (`8086:10d3`), `82540EM` (`8086:100e`),
+//! and PCH `I217`/`I218`/`I219-LM/V` PCIe Gigabit Ethernet Driver operating over Intel VT-d IOMMU
+//! (`DID=5`, `IOVA = 0xD040_0000`), PCIe MSI-X (`Vector 0x34`), and 16-entry Hardware RX/TX Descriptor Rings!
 
 extern crate alloc;
+
+pub mod consts;
 
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use bus_pcie::{PciBdf, PciBus, PciDevice, PciMatchRule};
+pub use consts::{
+    is_intel_pch_lpt_i219, E1000E_82574L_DEV_ID, E1000E_IOVA_BASE, E1000E_MSIX_VECTOR,
+    E1000E_VTD_DOMAIN_ID, E1000_82540EM_DEV_ID, INTEL_VENDOR_ID,
+};
+use consts::*;
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
 use rxnu_hal::sync::{IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
-
-pub const INTEL_VENDOR_ID: u16 = 0x8086;
-pub const E1000E_82574L_DEV_ID: u16 = 0x10D3;
-pub const E1000_82540EM_DEV_ID: u16 = 0x100E;
-
-pub const E1000E_VTD_DOMAIN_ID: u16 = 5;
-pub const E1000E_IOVA_BASE: u64 = 0x0000_0000_D040_0000;
-pub const E1000E_MSIX_VECTOR: u8 = 0x34;
-
-const IOVA_RX_RING: u64 = E1000E_IOVA_BASE;
-const IOVA_TX_RING: u64 = E1000E_IOVA_BASE + 0x1000;
-const IOVA_RX_BUFS_BASE: u64 = E1000E_IOVA_BASE + 0x2000; // 8 pages = 16 * 2048B RX buffers
-const IOVA_TX_BUF_PAGE: u64 = E1000E_IOVA_BASE + 0xA000;
-
-const RING_LEN: usize = 16;
-
-// Intel e1000e MMIO CSR offsets
-const REG_CTRL: usize = 0x0000;
-const REG_STATUS: usize = 0x0008;
-const REG_CTRL_EXT: usize = 0x0018;
-const REG_ICR: usize = 0x00C0;
-const REG_IMS: usize = 0x00D0;
-const REG_IMC: usize = 0x00D8;
-const REG_IVAR: usize = 0x00E4;
-const REG_RCTL: usize = 0x0100;
-const REG_TCTL: usize = 0x0400;
-const REG_TIPG: usize = 0x0410;
-const REG_RDBAL: usize = 0x2800;
-const REG_RDBAH: usize = 0x2804;
-const REG_RDLEN: usize = 0x2808;
-const REG_RDH: usize = 0x2810;
-const REG_RDT: usize = 0x2818;
-const REG_TDBAL: usize = 0x3800;
-const REG_TDBAH: usize = 0x3804;
-const REG_TDLEN: usize = 0x3808;
-const REG_TDH: usize = 0x3810;
-const REG_TDT: usize = 0x3818;
-const REG_RAL0: usize = 0x5400;
-const REG_RAH0: usize = 0x5404;
-
-const CTRL_SLU: u32 = 1 << 6;
-const CTRL_RST: u32 = 1 << 26;
-
-const RCTL_EN: u32 = 1 << 1;
-const RCTL_SBP: u32 = 1 << 2;
-const RCTL_UPE: u32 = 1 << 3;
-const RCTL_MPE: u32 = 1 << 4;
-const RCTL_BAM: u32 = 1 << 15;
-const RCTL_SECRC: u32 = 1 << 26;
-
-const TCTL_EN: u32 = 1 << 1;
-const TCTL_PSP: u32 = 1 << 3;
-
-const TX_CMD_EOP: u8 = 1 << 0;
-const TX_CMD_IFCS: u8 = 1 << 1;
-const TX_CMD_RS: u8 = 1 << 3;
 
 struct E1000eHwState {
     bar0: Revocable<IoMem>,
@@ -183,7 +134,6 @@ impl E1000eController {
             *b = st.rx_buf_ios[page_idx].read_u8(page_off + i).ok()?;
         }
 
-        // Rearm descriptor (`Status = 0`) and advance `RDT`!
         let _ = st.rx_ring_io.write_u8(d_off + 12, 0);
         st.rx_cur = (slot + 1) % RING_LEN;
         if let Some(mmio) = st.bar0.try_access() {
@@ -226,10 +176,41 @@ impl E1000eDriver {
     }
 }
 
-static E1000E_MATCH_RULES: [PciMatchRule; 2] = [
+pub static E1000E_MATCH_RULES: [PciMatchRule; 16] = [
     PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_82574L_DEV_ID),
     PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000_82540EM_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I217_LM_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I217_V_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I218_LM_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I218_V_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I219_LM_SKL_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I219_V_SKL_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I219_LM_KBL_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I219_V_KBL_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I219_LM_CNL_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I219_V_CNL_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I219_LM_CML_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I219_V_CML_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I219_LM_ADL_DEV_ID),
+    PciMatchRule::vendor_device(INTEL_VENDOR_ID, E1000E_I219_V_ADL_DEV_ID),
 ];
+
+/// Acquires PCH `EXTCNF_CTRL.SWFLAG` (`bit 5`) before resetting/configuring Intel `I217`/`I218`/`I219`.
+fn pch_acquire_swflag(mmio: &IoMem) {
+    for _ in 0..50_000 {
+        let cur = mmio.read_u32(REG_EXTCNF_CTRL).unwrap_or(0);
+        let _ = mmio.write_u32(REG_EXTCNF_CTRL, cur | EXTCNF_CTRL_SWFLAG);
+        if (mmio.read_u32(REG_EXTCNF_CTRL).unwrap_or(0) & EXTCNF_CTRL_SWFLAG) != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn pch_release_swflag(mmio: &IoMem) {
+    let cur = mmio.read_u32(REG_EXTCNF_CTRL).unwrap_or(0);
+    let _ = mmio.write_u32(REG_EXTCNF_CTRL, cur & !EXTCNF_CTRL_SWFLAG);
+}
 
 impl Driver<PciBus> for E1000eDriver {
     fn driver_name(&self) -> &'static str {
@@ -249,7 +230,6 @@ impl Driver<PciBus> for E1000eDriver {
             .map_err(|_| KernReturn::Failure)?;
         let bar0 = dev.map_bar_mmio(0).map_err(|_| KernReturn::Failure)?;
 
-        // Allocate 11 4KiB DMA pages (`RX_RING`, `TX_RING`, `8 * RX_BUF`, `TX_BUF`) in VT-d Domain #5!
         let mut dma_pages = Vec::with_capacity(11);
         let mut ios = Vec::with_capacity(11);
         for _ in 0..11 {
@@ -285,7 +265,6 @@ impl Driver<PciBus> for E1000eDriver {
         }
         let tx_buf_io = ios_iter.next().unwrap();
 
-        // Populate 16 RX Descriptors pointing to `IOVA_RX_BUFS_BASE + slot * 2048`
         for slot in 0..RING_LEN {
             let d_off = slot * 16;
             let buf_iova = IOVA_RX_BUFS_BASE + (slot as u64) * 2048;
@@ -297,11 +276,15 @@ impl Driver<PciBus> for E1000eDriver {
                 .map_err(|_| KernReturn::Failure)?;
         }
 
+        let is_pch = is_intel_pch_lpt_i219(dev.device_id);
         let (mac, link_speed_mbps) = {
             let mmio = bar0.try_access().ok_or(KernReturn::Failure)?;
             mmio.write_u32(REG_IMC, 0xFFFF_FFFF)
                 .map_err(|_| KernReturn::Failure)?;
 
+            if is_pch {
+                pch_acquire_swflag(&mmio);
+            }
             let ctrl0 = mmio.read_u32(REG_CTRL).map_err(|_| KernReturn::Failure)?;
             mmio.write_u32(REG_CTRL, ctrl0 | CTRL_RST)
                 .map_err(|_| KernReturn::Failure)?;
@@ -313,6 +296,9 @@ impl Driver<PciBus> for E1000eDriver {
                     break;
                 }
             }
+            if is_pch {
+                pch_release_swflag(&mmio);
+            }
 
             mmio.write_u32(REG_IMC, 0xFFFF_FFFF)
                 .map_err(|_| KernReturn::Failure)?;
@@ -322,7 +308,6 @@ impl Driver<PciBus> for E1000eDriver {
             mmio.write_u32(REG_CTRL, ctrl1 | CTRL_SLU)
                 .map_err(|_| KernReturn::Failure)?;
 
-            // Read station MAC address from `RAL0` / `RAH0`
             let ral = mmio.read_u32(REG_RAL0).map_err(|_| KernReturn::Failure)?;
             let rah = mmio.read_u32(REG_RAH0).map_err(|_| KernReturn::Failure)?;
             let mac = [
@@ -334,12 +319,10 @@ impl Driver<PciBus> for E1000eDriver {
                 ((rah >> 8) & 0xFF) as u8,
             ];
 
-            // Clear Multicast Table Array (`0x5200..0x5400`)
             for moff in (0x5200..0x5400).step_by(4) {
                 let _ = mmio.write_u32(moff, 0);
             }
 
-            // Program RX Ring (`RDBAL/RDBAH/RDLEN/RDH/RDT/RCTL`)
             mmio.write_u32(REG_RDBAL, IOVA_RX_RING as u32)
                 .map_err(|_| KernReturn::Failure)?;
             mmio.write_u32(REG_RDBAH, (IOVA_RX_RING >> 32) as u32)
@@ -356,7 +339,6 @@ impl Driver<PciBus> for E1000eDriver {
             )
             .map_err(|_| KernReturn::Failure)?;
 
-            // Program TX Ring (`TDBAL/TDBAH/TDLEN/TDH/TDT/TIPG/TCTL`)
             mmio.write_u32(REG_TDBAL, IOVA_TX_RING as u32)
                 .map_err(|_| KernReturn::Failure)?;
             mmio.write_u32(REG_TDBAH, (IOVA_TX_RING >> 32) as u32)
@@ -372,9 +354,12 @@ impl Driver<PciBus> for E1000eDriver {
             mmio.write_u32(REG_TCTL, TCTL_EN | TCTL_PSP | (0x10 << 4) | (0x40 << 12))
                 .map_err(|_| KernReturn::Failure)?;
 
-            // Route 82574L MSI-X RXQ0/TXQ0/Other -> MSI-X Entry 0 (`Vector 0x34`) & unmask IMS!
+            // Notify firmware (`DRV_LOAD = bit 28` on PCH/82574L) & route MSI-X Entry 0 (`0x34`)!
             let cext = mmio.read_u32(REG_CTRL_EXT).unwrap_or(0);
-            let _ = mmio.write_u32(REG_CTRL_EXT, cext | (1 << 31) | (1 << 27) | (1 << 24));
+            let _ = mmio.write_u32(
+                REG_CTRL_EXT,
+                cext | (1 << 31) | (1 << 28) | (1 << 27) | (1 << 24),
+            );
             let _ = mmio.write_u32(REG_IVAR, 0x8008_0808);
             mmio.write_u32(REG_IMS, 0x01F0_009D)
                 .map_err(|_| KernReturn::Failure)?;

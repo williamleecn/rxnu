@@ -7,6 +7,8 @@
 
 use crate::errno::{BsdResult, Errno};
 use crate::kqueue::KqueueInstance;
+use crate::mach_fat::{unwrap_fat_macho_bytes, unwrap_fat_macho_source};
+use crate::psynch::PsynchTable;
 use crate::macho::{
     apply_chained_fixups_in_vm, map_macho64_into_vm, map_macho64_lazy_from_source,
     parse_macho64, parse_macho64_from_source, LoadedDylibExports, ParsedMachO64, MH_DYLINKER,
@@ -32,6 +34,15 @@ pub const NATIVE_USER_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PIE_SLIDE: u64 = 0x0001_0000;
 pub const NATIVE_DYLD_BASE_X86_64: u64 = 0x0000_0001_0800_0000;
 pub const DEFAULT_DYLIB_BASE_X86_64: u64 = 0x0000_0001_2000_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BsdThreadMeta {
+    pub tid: u64,
+    pub is_main: bool,
+    pub user_gs_base: u64,
+    pub last_cpu_slot: usize,
+    pub active: bool,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PthreadRegistration {
@@ -82,6 +93,8 @@ pub struct BsdProcess {
     pub thread_self_port: PortName,
     pub workq_kqueue: IrqSpinLock<Arc<KqueueInstance>>,
     pub workloop_kqueues: IrqSpinLock<BTreeMap<u64, Arc<KqueueInstance>>>,
+    pub threads: IrqSpinLock<Vec<BsdThreadMeta>>,
+    pub psynch: PsynchTable,
 }
 
 impl BsdProcess {
@@ -157,6 +170,14 @@ impl BsdProcess {
             thread_self_port,
             workq_kqueue: IrqSpinLock::new(KqueueInstance::new()),
             workloop_kqueues: IrqSpinLock::new(BTreeMap::new()),
+            threads: IrqSpinLock::new(vec![BsdThreadMeta {
+                tid: ((pid as u64) << 16) | 1,
+                is_main: true,
+                user_gs_base: 0,
+                last_cpu_slot: 0,
+                active: true,
+            }]),
+            psynch: PsynchTable::new(),
         })
     }
 
@@ -264,6 +285,14 @@ impl BsdProcess {
             thread_self_port: thp,
             workq_kqueue: IrqSpinLock::new(KqueueInstance::new()),
             workloop_kqueues: IrqSpinLock::new(BTreeMap::new()),
+            threads: IrqSpinLock::new(vec![BsdThreadMeta {
+                tid: ((child_pid as u64) << 16) | 1,
+                is_main: true,
+                user_gs_base: 0,
+                last_cpu_slot: 0,
+                active: true,
+            }]),
+            psynch: PsynchTable::new(),
         }))
     }
 
@@ -273,6 +302,41 @@ impl BsdProcess {
     }
 
     #[inline]
+
+    pub fn register_thread(&self, tid: u64, user_gs_base: u64) {
+        let mut g = self.threads.lock();
+        if let Some(existing) = g.iter_mut().find(|t| t.tid == tid) {
+            existing.user_gs_base = user_gs_base;
+            existing.active = true;
+        } else {
+            g.push(BsdThreadMeta {
+                tid,
+                is_main: tid == self.main_tid(),
+                user_gs_base,
+                last_cpu_slot: 0,
+                active: true,
+            });
+        }
+    }
+
+    pub fn record_thread_cpu(&self, tid: u64, cpu_slot: usize) {
+        let mut g = self.threads.lock();
+        if let Some(t) = g.iter_mut().find(|t| t.tid == tid) {
+            t.last_cpu_slot = cpu_slot;
+        }
+    }
+
+    pub fn terminate_thread(&self, tid: u64) {
+        let mut g = self.threads.lock();
+        if let Some(t) = g.iter_mut().find(|t| t.tid == tid) {
+            t.active = false;
+        }
+    }
+
+    pub fn active_thread_count(&self) -> usize {
+        self.threads.lock().iter().filter(|t| t.active).count()
+    }
+
     pub fn main_tid(&self) -> u64 {
         ((self.pid as u64) << 16) | 1
     }
@@ -299,7 +363,8 @@ impl BsdProcess {
             let (interp, _) = parse_shebang_line(&head[..got])?;
             let _ = self.vfs.open_file_page_source(&interp)?;
         } else {
-            let _ = parse_macho64_from_source(&probe_src)?;
+            let unwrapped_probe = unwrap_fat_macho_source(probe_src)?;
+            let _ = parse_macho64_from_source(&unwrapped_probe)?;
         }
 
         self.task.vm.lock().reset_for_execve();
@@ -353,7 +418,8 @@ impl BsdProcess {
             .vfs
             .resolve_path_with_symlinks(exec_path, true)
             .unwrap_or_else(|_| String::from(exec_path));
-        let exe_source = self.vfs.open_file_page_source(&resolved_exec)?;
+        let raw_exe_source = self.vfs.open_file_page_source(&resolved_exec)?;
+        let exe_source = unwrap_fat_macho_source(raw_exe_source)?;
         let parsed_exe = parse_macho64_from_source(&exe_source)?;
 
         *self.comm.lock() = String::from(argv.first().copied().unwrap_or(exec_path));
@@ -386,7 +452,8 @@ impl BsdProcess {
 
         // Legacy RXNU synthetic `MH_DYLINKER` / kernel pre-linking path (preserves M4–M22 100% untouched!)
         self.task.set_single_user_null_bootstrap(false);
-        let exe_bytes = self.vfs.read_file_bytes(&resolved_exec)?;
+        let raw_exe_arc = self.vfs.read_file_bytes(&resolved_exec)?;
+        let exe_bytes = unwrap_fat_macho_bytes(&raw_exe_arc)?;
         let exe_slide = DEFAULT_PIE_SLIDE + self.slot * 0x0010_0000;
         let dyld_slide = self.slot * 0x0010_0000;
         let stack_top = USER_STACK_TOP_X86_64 - self.slot * 0x0002_0000;
@@ -398,7 +465,8 @@ impl BsdProcess {
         let mut dylib_blobs: Vec<(u64, Arc<Vec<u8>>, usize, usize)> =
             Vec::with_capacity(parsed_exe.loaded_dylibs.len());
         for (idx, dylib_path) in parsed_exe.loaded_dylibs.iter().enumerate() {
-            let dylib_bytes = self.vfs.read_file_bytes(dylib_path)?;
+            let raw_dylib_arc = self.vfs.read_file_bytes(dylib_path)?;
+            let dylib_bytes = Arc::new(unwrap_fat_macho_bytes(&raw_dylib_arc)?.to_vec());
             let parsed_dylib = parse_macho64(&dylib_bytes)?;
             let dylib_slide = DEFAULT_DYLIB_BASE_X86_64
                 + self.slot * 0x0100_0000
@@ -438,9 +506,10 @@ impl BsdProcess {
         )?;
 
         let (entry_rip, dyld_header_vaddr) = if let Some(ref dyld_path) = loaded_exe.dylinker_path {
-            let dyld_bytes = self.vfs.read_file_bytes(dyld_path)?;
-            let parsed_dyld = parse_macho64(&dyld_bytes)?;
-            let loaded_dyld = map_macho64_into_vm(&dyld_bytes, &parsed_dyld, &mut vm, dyld_slide)?;
+            let raw_dyld = self.vfs.read_file_bytes(dyld_path)?;
+            let dyld_slice = unwrap_fat_macho_bytes(&raw_dyld)?;
+            let parsed_dyld = parse_macho64(dyld_slice)?;
+            let loaded_dyld = map_macho64_into_vm(dyld_slice, &parsed_dyld, &mut vm, dyld_slide)?;
             let rip = loaded_dyld.direct_entry_rip.ok_or(Errno::Enoexec)?;
             (rip, Some(loaded_dyld.mh_header_vaddr))
         } else {

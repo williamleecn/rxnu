@@ -1,0 +1,171 @@
+//! VFS Demand-Paged `FilePageSource` Adapters, Directory Entries, Stat Metadata & Path Normalization.
+
+use super::*;
+
+/// `FilePageSource` backed by an in-memory `RamFs` regular file buffer, rotating `cache_id`
+/// and invalidating `GLOBAL_FILE_PAGE_CACHE` whenever the file is mutated.
+pub struct RamFsPageSource {
+    pub(super) cache_id: Arc<AtomicU64>,
+    pub(super) buf: Arc<IrqSpinLock<Vec<u8>>>,
+}
+
+impl FilePageSource for RamFsPageSource {
+    fn cache_id(&self) -> u64 {
+        self.cache_id.load(Ordering::Acquire)
+    }
+
+    fn file_len(&self) -> u64 {
+        self.buf.lock().len() as u64
+    }
+
+    fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
+        let g = self.buf.lock();
+        let off = file_offset as usize;
+        if off >= g.len() || dst.is_empty() {
+            return Ok(0);
+        }
+        let take = (g.len() - off).min(dst.len());
+        dst[..take].copy_from_slice(&g[off..off + take]);
+        Ok(take)
+    }
+}
+
+/// Zero-copy `FilePageSource` backed by a read-only `ApfsStreamingVolume` inode (`oid`),
+/// streaming 4 KiB chunks directly from SATA/NVMe into `GLOBAL_FILE_PAGE_CACHE` on `#PF`!
+pub struct StreamingApfsPageSource {
+    pub(super) cache_id: u64,
+    pub(super) vol: Arc<IrqSpinLock<ApfsStreamingVolume>>,
+    pub(super) oid: u64,
+    size_bytes: u64,
+}
+
+impl StreamingApfsPageSource {
+    pub fn new(vol: Arc<IrqSpinLock<ApfsStreamingVolume>>, oid: u64, size_bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            cache_id: alloc_file_page_cache_id(),
+            vol,
+            oid,
+            size_bytes,
+        })
+    }
+
+    pub const fn oid(&self) -> u64 {
+        self.oid
+    }
+}
+
+impl FilePageSource for StreamingApfsPageSource {
+    fn cache_id(&self) -> u64 {
+        self.cache_id
+    }
+
+    fn file_len(&self) -> u64 {
+        self.size_bytes
+    }
+
+    fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
+        self.vol
+            .lock()
+            .stream_read_oid_range(self.oid, file_offset as usize, dst)
+            .map_err(|_| KernReturn::Failure)
+    }
+}
+
+#[derive(Clone)]
+pub enum VfsEntry {
+    RegularFile {
+        path: String,
+        buf: Arc<IrqSpinLock<Vec<u8>>>,
+        cache_id: Arc<AtomicU64>,
+        mode: u16,
+    },
+    StreamingApfsFile {
+        path: String,
+        source: Arc<StreamingApfsPageSource>,
+        mode: u16,
+    },
+    Symlink {
+        path: String,
+        target: String,
+    },
+    Directory(String),
+    CharConsole,
+    CharNull,
+    CharZero,
+    CharRandom,
+    Kqueue(Arc<KqueueInstance>),
+    PipeRead(Arc<PipeBuffer>),
+    PipeWrite(Arc<PipeBuffer>),
+    PtyMaster(Arc<PtyPair>),
+    PtySlave(Arc<PtyPair>),
+    Socket(u32),
+    HidDevice(Arc<HidEventQueue>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VfsStatInfo {
+    pub mode: u16,
+    pub ino: u64,
+    pub size: u64,
+}
+
+pub fn normalize_vfs_path(path: &str) -> BsdResult<String> {
+    if path.is_empty() || !path.starts_with('/') {
+        return Err(Errno::Einval);
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            let _ = parts.pop();
+        } else {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        return Ok(String::from("/"));
+    }
+    let mut out = String::new();
+    for seg in parts {
+        out.push('/');
+        out.push_str(seg);
+    }
+    Ok(out)
+}
+
+pub fn resolve_cwd_path(cwd: &str, path: &str) -> BsdResult<String> {
+    if path.is_empty() {
+        return Err(Errno::Enoent);
+    }
+    if path.starts_with('/') {
+        normalize_vfs_path(path)
+    } else if cwd == "/" {
+        normalize_vfs_path(&format!("/{}", path))
+    } else {
+        normalize_vfs_path(&format!("{}/{}", cwd, path))
+    }
+}
+
+pub(super) fn fnv1a_ino(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+pub struct RegisteredProcMeta {
+    pub ppid: u32,
+    pub pgid: Arc<AtomicU32>,
+    pub uid: Arc<AtomicU32>,
+    pub gid: Arc<AtomicU32>,
+    pub comm: Arc<IrqSpinLock<String>>,
+    pub exec_path: Arc<IrqSpinLock<String>>,
+    pub argv: Arc<IrqSpinLock<Vec<String>>>,
+    pub start_sec: i64,
+    pub start_usec: i32,
+    pub sigs: Weak<IrqSpinLock<SignalTable>>,
+}

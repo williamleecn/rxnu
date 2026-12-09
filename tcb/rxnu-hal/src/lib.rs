@@ -12,6 +12,8 @@ pub mod io;
 pub mod iommu;
 pub mod kmod;
 pub mod mm;
+pub mod smp_tlb;
+pub mod sparse_mm;
 pub mod sync;
 pub mod time;
 
@@ -88,7 +90,7 @@ pub fn bootstrap_and_enter(
 ) -> ! {
     console::init_serial();
     kprintln!("================================================================");
-    kprintln!(" RXNU (x86_64) Framekernel -- v4.0.0 TCB Bootstrap (`rxnu-hal`)");
+    kprintln!(" RXNU (x86_64) Framekernel -- v5.0.0 GA TCB Bootstrap (`rxnu-hal`)");
     kprintln!("================================================================");
 
     if !boot_info.is_valid() {

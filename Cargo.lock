@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bus-pcie"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "bus-xhci"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "drv-gop-fb"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "drv-hid-input"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -45,7 +45,18 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-e1000e"
-version = "4.0.0"
+version = "5.0.0"
+dependencies = [
+ "bus-pcie",
+ "rio-kit",
+ "rxnu-hal",
+ "rxnu-mach",
+ "rxnu-osserialize",
+]
+
+[[package]]
+name = "drv-intel-igc"
+version = "5.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -56,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "drv-nvme"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -68,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "drv-q35-ahci-rkext"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -78,8 +89,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "drv-usb-storage"
+version = "5.0.0"
+dependencies = [
+ "bus-xhci",
+ "rio-kit",
+ "rxnu-fat32",
+ "rxnu-hal",
+ "rxnu-mach",
+ "rxnu-osserialize",
+ "rxnu-storage",
+]
+
+[[package]]
 name = "drv-virtio-net"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -90,16 +114,17 @@ dependencies = [
 
 [[package]]
 name = "elf2macho"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rxnu-apfs",
  "rxnu-bsd",
+ "rxnu-fat32",
  "rxnu-storage",
 ]
 
 [[package]]
 name = "rio-kit"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -108,36 +133,37 @@ dependencies = [
 
 [[package]]
 name = "rxnu-apfs"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rxnu-storage",
 ]
 
 [[package]]
 name = "rxnu-boot-oc-shim"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-boot-proto"
-version = "4.0.0"
+version = "5.0.0"
 
 [[package]]
 name = "rxnu-boot-uefi"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-bsd"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "drv-hid-input",
  "rio-kit",
  "rxnu-apfs",
+ "rxnu-fat32",
  "rxnu-hal",
  "rxnu-mach",
  "rxnu-mig-iokit",
@@ -148,31 +174,43 @@ dependencies = [
 
 [[package]]
 name = "rxnu-crypto"
-version = "3.0.0"
+version = "5.0.0"
+
+[[package]]
+name = "rxnu-fat32"
+version = "5.0.0"
+dependencies = [
+ "rxnu-hal",
+ "rxnu-storage",
+]
 
 [[package]]
 name = "rxnu-hal"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-kernel"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "bus-pcie",
  "bus-xhci",
  "drv-gop-fb",
  "drv-hid-input",
  "drv-intel-e1000e",
+ "drv-intel-igc",
  "drv-nvme",
+ "drv-usb-storage",
  "drv-virtio-net",
  "rio-kit",
  "rxnu-apfs",
  "rxnu-bsd",
  "rxnu-crypto",
+ "rxnu-fat32",
  "rxnu-hal",
+ "rxnu-launchd",
  "rxnu-mach",
  "rxnu-mig-iokit",
  "rxnu-net",
@@ -182,15 +220,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rxnu-launchd"
+version = "5.0.0"
+dependencies = [
+ "rxnu-hal",
+ "rxnu-mach",
+]
+
+[[package]]
 name = "rxnu-mach"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-mig-iokit"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -200,18 +246,18 @@ dependencies = [
 
 [[package]]
 name = "rxnu-net"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-osserialize"
-version = "4.0.0"
+version = "5.0.0"
 
 [[package]]
 name = "rxnu-rkext-loader"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -219,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-storage"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "rxnu-hal",
 ]

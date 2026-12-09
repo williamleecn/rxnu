@@ -15,20 +15,16 @@
 //!   Base System directory tree (preserving all regular files, permissions, directories, and symbolic links)
 //!   into a `512 MiB` CRC32-verified UEFI GPT + multi-leaf Fletcher-64 APFS rootfs disk image.
 
-use rxnu_apfs::ApfsImageBuilder;
+mod disk_pack;
 use rxnu_bsd::macho::{
     encode_exports_trie, CPU_TYPE_X86_64, DYLD_CHAINED_IMPORT, DYLD_CHAINED_PTR_64,
     DYLD_CHAINED_PTR_START_NONE, LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE, LC_ID_DYLIB,
     LC_LOAD_DYLIB, LC_LOAD_DYLINKER, LC_MAIN, LC_SEGMENT_64, LC_UUID, MH_DYLIB, MH_EXECUTE,
     MH_MAGIC_64, MH_PIE,
 };
-use rxnu_storage::build_gpt_disk_with_apfs_partition;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::process;
 
 const PT_LOAD: u32 = 1;
@@ -40,7 +36,6 @@ const STT_FUNC: u8 = 2;
 
 const EXE_BASE_VA: u64 = 0x0000_0001_0000_0000;
 const PAGE_SIZE: usize = 4096;
-const MACOS_ROOTFS_DISK_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB GPT+APFS disk
 
 #[derive(Debug, Clone)]
 struct ElfLoadSeg {
@@ -701,73 +696,11 @@ fn convert_to_pie_exe(
     Ok(out)
 }
 
-fn walk_host_rootfs_recursive(
-    host_dir: &Path,
-    vfs_prefix: &str,
-    builder: &mut ApfsImageBuilder,
-    file_cnt: &mut usize,
-    symlink_cnt: &mut usize,
-    dir_cnt: &mut usize,
-    total_bytes: &mut u64,
-) -> Result<(), String> {
-    let rd = fs::read_dir(host_dir)
-        .map_err(|e| format!("Failed to read directory '{}': {}", host_dir.display(), e))?;
-    let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
-    for entry_res in rd {
-        let entry = entry_res.map_err(|e| format!("Dir entry error: {}", e))?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| String::from("Non-UTF8 filename in rootfs"))?;
-        if name == ".DS_Store" {
-            continue;
-        }
-        entries.push((name, entry.path()));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (name, child_host) in entries {
-        let child_vfs = format!("{}/{}", vfs_prefix, name);
-        let meta = fs::symlink_metadata(&child_host)
-            .map_err(|e| format!("symlink_metadata '{}' failed: {}", child_host.display(), e))?;
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            let link_target = fs::read_link(&child_host)
-                .map_err(|e| format!("read_link '{}' failed: {}", child_host.display(), e))?;
-            let target_str = link_target
-                .to_str()
-                .ok_or_else(|| format!("Non-UTF8 symlink target in '{}'", child_host.display()))?;
-            builder.add_symlink(&child_vfs, target_str);
-            *symlink_cnt += 1;
-        } else if ft.is_dir() {
-            builder.add_dir(&child_vfs);
-            *dir_cnt += 1;
-            walk_host_rootfs_recursive(
-                &child_host,
-                &child_vfs,
-                builder,
-                file_cnt,
-                symlink_cnt,
-                dir_cnt,
-                total_bytes,
-            )?;
-        } else if ft.is_file() {
-            let perm = (meta.permissions().mode() & 0o7777) as u16;
-            let bytes = fs::read(&child_host)
-                .map_err(|e| format!("Failed to read '{}': {}", child_host.display(), e))?;
-            *total_bytes += bytes.len() as u64;
-            builder.add_file_with_mode(&child_vfs, perm, bytes);
-            *file_cnt += 1;
-        }
-    }
-    Ok(())
-}
-
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         return Err(String::from(
-            "Usage:\n  elf2macho --mode dylib --install-name <path> --in <in.elf> --out <out.dylib>\n  elf2macho --mode pie-exe --dylib <path> --entry <sym> --in <in.elf> --out <out.macho>\n  elf2macho --mode pack-gpt-apfs --out <disk.img> <vfs_path=host_path>...\n  elf2macho --mode pack-macos-rootfs --dir <rootfs_dir> --out <disk.img>",
+            "Usage:\n  elf2macho --mode dylib --install-name <path> --in <in.elf> --out <out.dylib>\n  elf2macho --mode pie-exe --dylib <path> --entry <sym> --in <in.elf> --out <out.macho>\n  elf2macho --mode pack-gpt-apfs --out <disk.img> <vfs_path=host_path>...\n  elf2macho --mode pack-macos-rootfs --dir <rootfs_dir> --out <disk.img>\n  elf2macho --mode pack-gpt-fat32 --label <LABEL> --sectors <N> --out <disk.img> <vfs_path=host_path>...\n  elf2macho --mode pack-bootable-usb --esp <esp_dir> [--dir <rootfs_dir>] --sectors <N> --out <usb.img>",
         ));
     }
 
@@ -775,6 +708,9 @@ fn run() -> Result<(), String> {
     let mut in_path = String::new();
     let mut out_path = String::new();
     let mut rootfs_dir = String::new();
+    let mut esp_dir = String::new();
+    let mut vol_label = String::from("RXNU_DATA");
+    let mut sectors: u64 = 16_384;
     let mut install_name = String::from("/usr/lib/libSystem.B.dylib");
     let mut dylib_dep = String::from("/usr/lib/libSystem.B.dylib");
     let mut entry_sym = String::from("main");
@@ -783,34 +719,19 @@ fn run() -> Result<(), String> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--mode" => {
+            "--mode" => { i += 1; mode = args.get(i).ok_or("Missing --mode val")?.clone(); }
+            "--in" => { i += 1; in_path = args.get(i).ok_or("Missing --in val")?.clone(); }
+            "--out" => { i += 1; out_path = args.get(i).ok_or("Missing --out val")?.clone(); }
+            "--dir" => { i += 1; rootfs_dir = args.get(i).ok_or("Missing --dir val")?.clone(); }
+            "--esp" => { i += 1; esp_dir = args.get(i).ok_or("Missing --esp val")?.clone(); }
+            "--label" => { i += 1; vol_label = args.get(i).ok_or("Missing --label val")?.clone(); }
+            "--sectors" => {
                 i += 1;
-                mode = args.get(i).ok_or("Missing --mode val")?.clone();
+                sectors = args.get(i).ok_or("Missing --sectors val")?.parse::<u64>().map_err(|_| "Invalid --sectors")?;
             }
-            "--in" => {
-                i += 1;
-                in_path = args.get(i).ok_or("Missing --in val")?.clone();
-            }
-            "--out" => {
-                i += 1;
-                out_path = args.get(i).ok_or("Missing --out val")?.clone();
-            }
-            "--dir" => {
-                i += 1;
-                rootfs_dir = args.get(i).ok_or("Missing --dir val")?.clone();
-            }
-            "--install-name" => {
-                i += 1;
-                install_name = args.get(i).ok_or("Missing --install-name val")?.clone();
-            }
-            "--dylib" => {
-                i += 1;
-                dylib_dep = args.get(i).ok_or("Missing --dylib val")?.clone();
-            }
-            "--entry" => {
-                i += 1;
-                entry_sym = args.get(i).ok_or("Missing --entry val")?.clone();
-            }
+            "--install-name" => { i += 1; install_name = args.get(i).ok_or("Missing --install-name val")?.clone(); }
+            "--dylib" => { i += 1; dylib_dep = args.get(i).ok_or("Missing --dylib val")?.clone(); }
+            "--entry" => { i += 1; entry_sym = args.get(i).ok_or("Missing --entry val")?.clone(); }
             spec if spec.contains('=') => {
                 let (vp, hp) = spec.split_once('=').unwrap();
                 pack_specs.push((String::from(vp), String::from(hp)));
@@ -825,90 +746,20 @@ fn run() -> Result<(), String> {
             let raw = fs::read(&in_path).map_err(|e| format!("Failed to read {}: {}", in_path, e))?;
             let elf = parse_elf64(&raw)?;
             let macho = convert_to_mh_dylib(&elf, &install_name)?;
-            fs::write(&out_path, &macho)
-                .map_err(|e| format!("Failed to write {}: {}", out_path, e))?;
+            fs::write(&out_path, &macho).map_err(|e| format!("Failed to write {}: {}", out_path, e))?;
         }
         "pie-exe" => {
             let raw = fs::read(&in_path).map_err(|e| format!("Failed to read {}: {}", in_path, e))?;
             let elf = parse_elf64(&raw)?;
             let macho = convert_to_pie_exe(&elf, &entry_sym, &dylib_dep)?;
-            fs::write(&out_path, &macho)
-                .map_err(|e| format!("Failed to write {}: {}", out_path, e))?;
+            fs::write(&out_path, &macho).map_err(|e| format!("Failed to write {}: {}", out_path, e))?;
         }
-        "pack-gpt-apfs" => {
-            let mut builder = ApfsImageBuilder::new_multilevel("UserlandHD", 300);
-            for (vfs_path, host_path) in &pack_specs {
-                let bytes = fs::read(host_path)
-                    .map_err(|e| format!("Failed to read {}: {}", host_path, e))?;
-                builder.add_file(vfs_path, bytes);
-            }
-            let apfs_img = builder.build();
-            let mut gpt_disk = build_gpt_disk_with_apfs_partition("RXNU UserlandHD", &apfs_img, 96);
-            if gpt_disk.len() < 8192 * 512 {
-                gpt_disk.resize(8192 * 512, 0);
-            }
-            fs::write(&out_path, &gpt_disk)
-                .map_err(|e| format!("Failed to write {}: {}", out_path, e))?;
-            println!(
-                "  [elf2macho] Packed {} Mach-O files into GPT+APFS disk '{}' ({} KiB)",
-                pack_specs.len(),
-                out_path,
-                gpt_disk.len() / 1024
-            );
-        }
-        "pack-macos-rootfs" => {
-            if rootfs_dir.is_empty() || out_path.is_empty() {
-                return Err(String::from(
-                    "pack-macos-rootfs requires --dir <rootfs_dir> and --out <disk.img>",
-                ));
-            }
-            let root_path = Path::new(&rootfs_dir);
-            if !root_path.is_dir() {
-                return Err(format!("Rootfs directory '{}' does not exist", rootfs_dir));
-            }
-            let mut builder = ApfsImageBuilder::new_multilevel("macOSBaseHD", 2400);
-            let mut file_cnt = 0usize;
-            let mut symlink_cnt = 0usize;
-            let mut dir_cnt = 0usize;
-            let mut total_bytes = 0u64;
-            walk_host_rootfs_recursive(
-                root_path,
-                "",
-                &mut builder,
-                &mut file_cnt,
-                &mut symlink_cnt,
-                &mut dir_cnt,
-                &mut total_bytes,
-            )?;
-            let apfs_img = builder.build();
-            let apfs_len = apfs_img.len();
-            let gpt_disk =
-                build_gpt_disk_with_apfs_partition("macOS 15.2 BaseHD", &apfs_img, 2048);
-            drop(apfs_img);
-
-            let mut out_file = fs::File::create(&out_path)
-                .map_err(|e| format!("Failed to create {}: {}", out_path, e))?;
-            out_file
-                .write_all(&gpt_disk)
-                .map_err(|e| format!("Failed to write {}: {}", out_path, e))?;
-            if (gpt_disk.len() as u64) < MACOS_ROOTFS_DISK_BYTES {
-                out_file
-                    .set_len(MACOS_ROOTFS_DISK_BYTES)
-                    .map_err(|e| format!("Failed to set_len on {}: {}", out_path, e))?;
-            }
-            println!(
-                "  [elf2macho] Packed macOS 15.2 rootfs ({} regular files, {} symlinks, {} dirs, {:.2} MiB payload -> {:.2} MiB APFS) into 512 MiB GPT+APFS disk '{}'",
-                file_cnt,
-                symlink_cnt,
-                dir_cnt,
-                (total_bytes as f64) / (1024.0 * 1024.0),
-                (apfs_len as f64) / (1024.0 * 1024.0),
-                out_path
-            );
-        }
+        "pack-gpt-apfs" => disk_pack::run_pack_gpt_apfs(&out_path, &pack_specs)?,
+        "pack-macos-rootfs" => disk_pack::run_pack_macos_rootfs(&rootfs_dir, &out_path)?,
+        "pack-gpt-fat32" => disk_pack::run_pack_gpt_fat32(&vol_label, sectors, &out_path, &pack_specs)?,
+        "pack-bootable-usb" => disk_pack::run_pack_bootable_usb(&esp_dir, &rootfs_dir, sectors, &out_path, &pack_specs)?,
         _ => return Err(format!("Unsupported --mode '{}'", mode)),
     }
-
     Ok(())
 }
 

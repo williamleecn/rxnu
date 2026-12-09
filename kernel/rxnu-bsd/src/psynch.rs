@@ -1,0 +1,251 @@
+//! Stage M28 (`v4.2.0`) — Apple `libpthread` `ksyn_wait_queue` Kernel Synchronization Engine
+//! (`#301..#312` `psynch_mutex*`, `psynch_cv*`, `psynch_rw_*`) & `#367/#368` Multi-Core `workq` Pool.
+
+use crate::errno::{BsdResult, Errno};
+use crate::psynch_consts::*;
+use alloc::collections::{BTreeMap, VecDeque};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use rxnu_hal::sync::IrqSpinLock;
+
+#[derive(Default)]
+struct KsynQueue {
+    /// Latest lock sequence generation observed (`LVAL` upper bits).
+    lseq: u32,
+    /// Latest unlock sequence generation observed (`UVAL` upper bits).
+    useq: u32,
+    /// Preposted wakeups when `mutexdrop` / `cvsignal` arrives ahead of `mutexwait` / `cvwait`.
+    preposts: u32,
+    /// Ordered FIFO of waiting thread IDs (`tid`).
+    waiters: VecDeque<u64>,
+    /// Active shared readers on an `rwlock`.
+    rw_readers: u32,
+    /// Active exclusive writer on an `rwlock`.
+    rw_writer: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PsynchMetrics {
+    pub mutex_waits: u64,
+    pub mutex_drops: u64,
+    pub cv_waits: u64,
+    pub cv_signals: u64,
+    pub rw_acquires: u64,
+    pub workq_requested_threads: u32,
+    pub workq_parked_threads: u32,
+}
+
+/// Per-Task (`BsdProcess`) `ksyn_wait_queue` & `workq` coordinator (`#![forbid(unsafe_code)]`).
+pub struct PsynchTable {
+    queues: IrqSpinLock<BTreeMap<u64, KsynQueue>>,
+    mutex_waits: AtomicU64,
+    mutex_drops: AtomicU64,
+    cv_waits: AtomicU64,
+    cv_signals: AtomicU64,
+    rw_acquires: AtomicU64,
+    workq_opened: AtomicBool,
+    workq_requested_threads: AtomicU32,
+    workq_parked_threads: AtomicU32,
+}
+
+impl Default for PsynchTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PsynchTable {
+    pub fn new() -> Self {
+        Self {
+            queues: IrqSpinLock::new(BTreeMap::new()),
+            mutex_waits: AtomicU64::new(0),
+            mutex_drops: AtomicU64::new(0),
+            cv_waits: AtomicU64::new(0),
+            cv_signals: AtomicU64::new(0),
+            rw_acquires: AtomicU64::new(0),
+            workq_opened: AtomicBool::new(false),
+            workq_requested_threads: AtomicU32::new(0),
+            workq_parked_threads: AtomicU32::new(0),
+        }
+    }
+
+    pub fn snapshot_metrics(&self) -> PsynchMetrics {
+        PsynchMetrics {
+            mutex_waits: self.mutex_waits.load(Ordering::Acquire),
+            mutex_drops: self.mutex_drops.load(Ordering::Acquire),
+            cv_waits: self.cv_waits.load(Ordering::Acquire),
+            cv_signals: self.cv_signals.load(Ordering::Acquire),
+            rw_acquires: self.rw_acquires.load(Ordering::Acquire),
+            workq_requested_threads: self.workq_requested_threads.load(Ordering::Acquire),
+            workq_parked_threads: self.workq_parked_threads.load(Ordering::Acquire),
+        }
+    }
+
+    /// `#301 __psynch_mutexwait(mutex, mgen, ugen, tid, flags)`
+    /// Returns updated `updatebits` (`(mgen & PTHRW_COUNT_MASK) | PTH_RWL_KBIT | [PTH_RWL_EBIT]`).
+    pub fn mutex_wait(&self, uaddr: u64, mgen: u32, ugen: u32, tid: u64) -> u32 {
+        self.mutex_waits.fetch_add(1, Ordering::AcqRel);
+        let mut g = self.queues.lock();
+        let q = g.entry(uaddr).or_default();
+        q.lseq = mgen & PTHRW_COUNT_MASK;
+        q.useq = ugen & PTHRW_COUNT_MASK;
+
+        if q.preposts > 0 {
+            q.preposts -= 1;
+        } else {
+            // Remove duplicate registration if retrying after signal/preemption
+            q.waiters.retain(|&w| w != tid);
+        }
+        let low_bits = if q.waiters.is_empty() {
+            PTH_RWL_KBIT
+        } else {
+            PTH_RWL_KBIT | PTH_RWL_EBIT
+        };
+        (mgen & PTHRW_COUNT_MASK) | low_bits
+    }
+
+    /// Enqueues `tid` as a blocked mutex waiter when contended in multi-core mode.
+    pub fn enqueue_mutex_waiter(&self, uaddr: u64, mgen: u32, tid: u64) -> bool {
+        let mut g = self.queues.lock();
+        let q = g.entry(uaddr).or_default();
+        q.lseq = mgen & PTHRW_COUNT_MASK;
+        if q.preposts > 0 {
+            q.preposts -= 1;
+            return false; // Preposted drop already arrived: acquire immediately without blocking!
+        }
+        if !q.waiters.contains(&tid) {
+            q.waiters.push_back(tid);
+        }
+        true
+    }
+
+    /// `#302 __psynch_mutexdrop(mutex, mgen, ugen, tid, flags)`
+    /// Wakes the head waiting `tid` (if any) or records a prepost, returning `(next_updatebits, woken_tid)`.
+    pub fn mutex_drop(&self, uaddr: u64, mgen: u32, ugen: u32) -> (u32, Option<u64>) {
+        self.mutex_drops.fetch_add(1, Ordering::AcqRel);
+        let mut g = self.queues.lock();
+        let q = g.entry(uaddr).or_default();
+        let next_u = if ugen != 0 {
+            ugen & PTHRW_COUNT_MASK
+        } else {
+            (mgen & PTHRW_COUNT_MASK).wrapping_add(PTHRW_INC)
+        };
+        q.useq = next_u;
+
+        let woken = q.waiters.pop_front();
+        if woken.is_none() {
+            q.preposts = q.preposts.saturating_add(1).min(64);
+        }
+        let bits = if q.waiters.is_empty() {
+            next_u | PTH_RWL_KBIT
+        } else {
+            next_u | PTH_RWL_KBIT | PTH_RWL_EBIT
+        };
+        (bits, woken)
+    }
+
+    /// `#305 __psynch_cvwait(cv, lgenval, ugen, mutex, mugen, flags, sec, nsec)`
+    /// Registers or consumes a preposted condition-variable signal. Returns `true` if prepost satisfied immediately.
+    pub fn cv_wait(&self, cv_uaddr: u64, tid: u64) -> bool {
+        self.cv_waits.fetch_add(1, Ordering::AcqRel);
+        let mut g = self.queues.lock();
+        let q = g.entry(cv_uaddr).or_default();
+        if q.preposts > 0 {
+            q.preposts -= 1;
+            return true;
+        }
+        if !q.waiters.contains(&tid) {
+            q.waiters.push_back(tid);
+        }
+        false
+    }
+
+    /// `#304 __psynch_cvsignal` (`broadcast = false`) & `#303 __psynch_cvbroad` (`broadcast = true`).
+    /// Returns `(retval, woken_count)` following `kern/kern_synch.c` (`KWQ_CV_WOKE_THREAD` = `0x100` per woken waiter).
+    pub fn cv_wake(&self, cv_uaddr: u64, broadcast: bool) -> (u32, usize) {
+        self.cv_signals.fetch_add(1, Ordering::AcqRel);
+        let mut g = self.queues.lock();
+        let q = g.entry(cv_uaddr).or_default();
+        if q.waiters.is_empty() {
+            q.preposts = q.preposts.saturating_add(1).min(64);
+            return (0, 0);
+        }
+        if broadcast {
+            let n = q.waiters.len();
+            q.waiters.clear();
+            ((n as u32) * KWQ_CV_WOKE_THREAD, n)
+        } else {
+            let _ = q.waiters.pop_front();
+            (KWQ_CV_WOKE_THREAD, 1)
+        }
+    }
+
+    /// `#312 __psynch_cvclrprepost(cv, cvgen, cvugen, cvsgen, prepocnt, preposeq, flags)`
+    pub fn cv_clear_prepost(&self, cv_uaddr: u64) -> u32 {
+        let mut g = self.queues.lock();
+        if let Some(q) = g.get_mut(&cv_uaddr) {
+            q.preposts = 0;
+            q.waiters.clear();
+        }
+        0
+    }
+
+    /// `#306 __psynch_rw_rdlock` & `#307 __psynch_rw_wrlock`
+    pub fn rw_lock(&self, rw_uaddr: u64, lgenval: u32, exclusive: bool, tid: u64) -> u32 {
+        self.rw_acquires.fetch_add(1, Ordering::AcqRel);
+        let mut g = self.queues.lock();
+        let q = g.entry(rw_uaddr).or_default();
+        if exclusive {
+            q.rw_writer = Some(tid);
+            (lgenval & PTHRW_COUNT_MASK) | PTH_RWL_KBIT | PTH_RWL_EBIT
+        } else {
+            q.rw_readers = q.rw_readers.saturating_add(1);
+            (lgenval & PTHRW_COUNT_MASK) | PTH_RWL_KBIT
+        }
+    }
+
+    /// `#308 __psynch_rw_unlock` & `#309 __psynch_rw_unlock2`
+    pub fn rw_unlock(&self, rw_uaddr: u64, lgenval: u32) -> u32 {
+        let mut g = self.queues.lock();
+        let q = g.entry(rw_uaddr).or_default();
+        if q.rw_writer.is_some() {
+            q.rw_writer = None;
+        } else if q.rw_readers > 0 {
+            q.rw_readers -= 1;
+        }
+        (lgenval & PTHRW_COUNT_MASK) | PTH_RWL_KBIT
+    }
+
+    /// `#367 workq_open()`
+    pub fn workq_open(&self) -> i64 {
+        self.workq_opened.store(true, Ordering::Release);
+        0
+    }
+
+    /// `#368 workq_kernreturn(options, item, affinity, prio)`
+    pub fn workq_kernreturn(&self, options: i32, _item: u64, affinity: i32, _prio: i32) -> BsdResult<i64> {
+        self.workq_opened.store(true, Ordering::Release);
+        if (options & (WQOPS_QUEUE_REQTHREADS | WQOPS_QUEUE_REQTHREADS2)) != 0 {
+            let add_cnt = (affinity.max(1) as u32).min(MAX_WORKQ_THREADS_PER_PROC);
+            let prev = self.workq_requested_threads.load(Ordering::Acquire);
+            let next = prev.saturating_add(add_cnt).min(MAX_WORKQ_THREADS_PER_PROC);
+            self.workq_requested_threads.store(next, Ordering::Release);
+            return Ok(0);
+        }
+        if (options & WQOPS_THREAD_RETURN) != 0 || (options & 0x0100) != 0 {
+            let cur = self.workq_parked_threads.load(Ordering::Acquire);
+            self.workq_parked_threads
+                .store(cur.saturating_add(1).min(MAX_WORKQ_THREADS_PER_PROC), Ordering::Release);
+            return Ok(0);
+        }
+        if (options
+            & (WQOPS_QUEUE_NEWSPISUPP | WQOPS_SET_EVENT_MANAGER_PRIORITY | WQOPS_SETUP_WQ))
+            != 0
+        {
+            return Ok(0);
+        }
+        if options < 0 {
+            return Err(Errno::Einval);
+        }
+        Ok(0)
+    }
+}

@@ -1,0 +1,304 @@
+//! Darwin 144-byte `stat64`, `statfs64`, 648-byte `kinfo_proc` & `sysctl` MIB Evaluators.
+
+use super::*;
+
+pub(super) fn encode_darwin_stat64_info(info: VfsStatInfo, uid: u32, gid: u32) -> [u8; 144] {
+    let mut b = [0u8; 144];
+    b[0..4].copy_from_slice(&1i32.to_le_bytes()); // st_dev = 1 (matches `executable_file=0x0000000000000001,...`)
+    b[4..6].copy_from_slice(&info.mode.to_le_bytes()); // st_mode
+    b[6..8].copy_from_slice(&1u16.to_le_bytes()); // st_nlink
+    b[8..16].copy_from_slice(&info.ino.to_le_bytes()); // st_ino
+    b[16..20].copy_from_slice(&uid.to_le_bytes()); // st_uid
+    b[20..24].copy_from_slice(&gid.to_le_bytes()); // st_gid
+    let sec: i64 = 1_733_529_600; // Deterministic inode mtime (prevents dyld FileValidationInfo mid-load second-tick mismatch)
+    b[32..40].copy_from_slice(&sec.to_le_bytes()); // st_atimespec.tv_sec
+    b[48..56].copy_from_slice(&sec.to_le_bytes()); // st_mtimespec.tv_sec
+    b[64..72].copy_from_slice(&sec.to_le_bytes()); // st_ctimespec.tv_sec
+    b[80..88].copy_from_slice(&sec.to_le_bytes()); // st_birthtimespec.tv_sec
+    b[96..104].copy_from_slice(&(info.size as i64).to_le_bytes()); // st_size
+    let blocks = ((info.size + 511) / 512) as i64;
+    b[104..112].copy_from_slice(&blocks.to_le_bytes()); // st_blocks
+    b[112..116].copy_from_slice(&4096i32.to_le_bytes()); // st_blksize
+    b
+}
+
+/// Encodes exact 2168-byte (`0x878`) Darwin `struct statfs64` (`bsd/sys/mount.h`).
+pub(super) fn encode_darwin_statfs64() -> [u8; 2168] {
+    let mut s = [0u8; 2168];
+    s[0..4].copy_from_slice(&4096u32.to_le_bytes()); // f_bsize
+    s[4..8].copy_from_slice(&4096i32.to_le_bytes()); // f_iosize
+    s[8..16].copy_from_slice(&131072u64.to_le_bytes()); // f_blocks
+    s[16..24].copy_from_slice(&65536u64.to_le_bytes()); // f_bfree
+    s[24..32].copy_from_slice(&65536u64.to_le_bytes()); // f_bavail
+    s[32..40].copy_from_slice(&65536u64.to_le_bytes()); // f_files
+    s[40..48].copy_from_slice(&32768u64.to_le_bytes()); // f_ffree
+    s[48..52].copy_from_slice(&1i32.to_le_bytes()); // f_fsid.val[0]
+    s[52..56].copy_from_slice(&1i32.to_le_bytes()); // f_fsid.val[1]
+    s[56..60].copy_from_slice(&0u32.to_le_bytes()); // f_owner
+    s[60..64].copy_from_slice(&0x1Au32.to_le_bytes()); // f_type (apfs)
+    s[64..68].copy_from_slice(&0x0000_D000u32.to_le_bytes()); // MNT_LOCAL | MNT_ROOTFS | MNT_JOURNALED
+    s[68..72].copy_from_slice(&1u32.to_le_bytes()); // f_fssubtype
+    s[72..77].copy_from_slice(b"apfs\0");
+    s[88..90].copy_from_slice(b"/\0");
+    s[1112..1125].copy_from_slice(b"/dev/disk0s1\0");
+    s
+}
+
+pub(super) fn resolve_dirfd_path(proc: &BsdProcess, dirfd: i32, raw_path: &str) -> BsdResult<String> {
+    if raw_path.starts_with('/') {
+        return resolve_cwd_path("/", raw_path);
+    }
+    if dirfd == AT_FDCWD_DARWIN || dirfd == -100 {
+        let cwd = proc.cwd.lock().clone();
+        return resolve_cwd_path(&cwd, raw_path);
+    }
+    let base = proc.fds.lock().get_fd_path(dirfd)?;
+    resolve_cwd_path(&base, raw_path)
+}
+
+pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
+    match name {
+        "kern.ostype" => Some(&[1, 1]),
+        "kern.osrelease" => Some(&[1, 2]),
+        "kern.osrevision" => Some(&[1, 3]),
+        "kern.version" => Some(&[1, 4]),
+        "kern.maxvnodes" => Some(&[1, 5]),
+        "kern.maxproc" => Some(&[1, 6]),
+        "kern.maxfiles" => Some(&[1, 7]),
+        "kern.argmax" => Some(&[1, 8]),
+        "kern.securelevel" => Some(&[1, 9]),
+        "kern.hostname" => Some(&[1, 10]),
+        "kern.hostid" => Some(&[1, 11]),
+        "kern.boottime" => Some(&[1, 21]),
+        "kern.ngroups" => Some(&[1, 18]),
+        "kern.saved_ids" => Some(&[1, 20]),
+        "kern.osversion" => Some(&[1, 65]),
+        "kern.usrstack64" => Some(&[1, 59]),
+        "kern.osproductversion" => Some(&[1, 101]),
+        "kern.bootargs" => Some(&[1, 102]),
+        "kern.uuid" => Some(&[1, 103]),
+        "kern.secure_kernel" => Some(&[1, 104]),
+        "kern.singleuser" => Some(&[1, 105]),
+        "kern.hv_vmm_present" => Some(&[1, 106]),
+        "hw.machine" => Some(&[6, 1]),
+        "hw.model" => Some(&[6, 2]),
+        "hw.ncpu" => Some(&[6, 3]),
+        "hw.byteorder" => Some(&[6, 4]),
+        "hw.physmem" => Some(&[6, 5]),
+        "hw.usermem" => Some(&[6, 6]),
+        "hw.pagesize" | "hw.pagesize_compat" => Some(&[6, 7]),
+        "hw.memsize" => Some(&[6, 240]),
+        "hw.activecpu" | "hw.logicalcpu" | "hw.logicalcpu_max" | "hw.physicalcpu"
+        | "hw.physicalcpu_max" => Some(&[6, 25]),
+        "hw.cputype" => Some(&[6, 101]),
+        "hw.cpusubtype" => Some(&[6, 102]),
+        "hw.cpu64bit_capable" => Some(&[6, 103]),
+        "hw.cpufamily" => Some(&[6, 104]),
+        "hw.cachelinesize" | "hw.cachelinesize_compat" => Some(&[6, 105]),
+        "hw.l1icachesize" | "hw.l1dcachesize" => Some(&[6, 106]),
+        "hw.l2cachesize" => Some(&[6, 107]),
+        "hw.packages" => Some(&[6, 108]),
+        "hw.target" | "hw.product" => Some(&[6, 2]),
+        "hw.optional.sse2"
+        | "hw.optional.sse3"
+        | "hw.optional.supplementalsse3"
+        | "hw.optional.sse4_1"
+        | "hw.optional.sse4_2"
+        | "hw.optional.x86_64"
+        | "hw.optional.floatingpoint"
+        | "hw.optional.mmx" => Some(&[6, 103]),
+        "hw.optional.avx1_0" | "hw.optional.avx2_0" | "hw.optional.avx512f" | "hw.optional.aes"
+        | "hw.optional.rdrand" | "hw.optional.bmi1" | "hw.optional.bmi2" => Some(&[6, 109]),
+        "machdep.cpu.brand_string" => Some(&[6, 110]),
+        "security.mac.amfi.developer_mode_status" => Some(&[1, 106]),
+        "security.mac.sandbox.sentinel" => Some(&[1, 107]),
+        "vm.pagesize" => Some(&[6, 7]),
+        _ => None,
+    }
+}
+
+pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: bool) -> BsdResult<(Vec<u8>, bool)> {
+    if mib.len() < 2 {
+        return Err(Errno::Einval);
+    }
+    match (mib[0], mib[1]) {
+        (1, 1) => Ok((b"Darwin\0".to_vec(), false)),
+        (1, 2) => Ok((if is_native { b"24.2.0\0".to_vec() } else { b"24.0.0\0".to_vec() }, false)),
+        (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
+        (1, 4) => Ok((
+            b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
+            false,
+        )),
+        (1, 5) => Ok((4096i32.to_le_bytes().to_vec(), true)),
+        (1, 6) => Ok((512i32.to_le_bytes().to_vec(), true)),
+        (1, 7) => Ok((4096i32.to_le_bytes().to_vec(), true)),
+        (1, 8) => Ok(((262_144i32).to_le_bytes().to_vec(), true)), // KERN_ARGMAX
+        (1, 9) => Ok((0i32.to_le_bytes().to_vec(), true)),
+        (1, 10) => Ok((b"rxnu-q35.local\0".to_vec(), false)),
+        (1, 11) => Ok((0i32.to_le_bytes().to_vec(), true)),
+        (1, 14) => {
+            if mib.len() == 2 && !is_native {
+                Ok((proc.vfs.format_proc_table(), false))
+            } else {
+                let what = mib.get(2).copied().unwrap_or(0);
+                let arg = mib.get(3).copied().unwrap_or(0);
+                Ok((proc.vfs.encode_darwin_kinfo_procs(what, arg), false))
+            }
+        }
+        (1, 18) => Ok((16i32.to_le_bytes().to_vec(), true)),
+        (1, 20) => Ok((1i32.to_le_bytes().to_vec(), true)),
+        (1, 21) => {
+            let (sec, _) = rxnu_hal::time::wall_clock_unix_us();
+            let mut tv = [0u8; 16];
+            tv[0..8].copy_from_slice(&sec.saturating_sub(5).to_le_bytes());
+            Ok((tv.to_vec(), false))
+        }
+        (1, 29) => Ok((256i32.to_le_bytes().to_vec(), true)), // KERN_MAXFILESPERPROC
+        (1, 38) => {
+            let target_pid = mib.get(2).copied().unwrap_or(proc.pid as i32) as u32;
+            Ok((proc.vfs.encode_darwin_procargs2(target_pid)?, false))
+        }
+        (1, 59) => {
+            let ustack = proc.user_stack_top.load(Ordering::Acquire);
+            Ok((ustack.to_le_bytes().to_vec(), true))
+        }
+        (1, 65) => Ok((b"24C101\0".to_vec(), false)),
+        (1, 101) => Ok((b"15.2\0".to_vec(), false)),
+        (1, 102) => Ok((b"-v\0".to_vec(), false)),
+        (1, 103) => Ok((b"52584E55-1502-4000-8000-001122334455\0".to_vec(), false)),
+        (1, 104) | (1, 105) => Ok((0i32.to_le_bytes().to_vec(), true)),
+        (1, 106) => Ok((1i32.to_le_bytes().to_vec(), true)),
+        (1, 107) => Ok((b"\0".to_vec(), false)),
+        (3, 1) => Ok((proc.vfs.format_df_table(), false)),
+        (4, 17) => Ok((query_hw_ifconfig(), false)),
+        (4, 18) => {
+            let ip = if mib.len() >= 3 {
+                (mib[2] as u32).to_be_bytes()
+            } else {
+                [10, 0, 3, 2]
+            };
+            let seq = if mib.len() >= 4 { mib[3] as u16 } else { 1 };
+            let (ok, rtt_us) = execute_hw_ping(ip, seq);
+            let mut b = Vec::with_capacity(16);
+            b.extend_from_slice(&ok.to_le_bytes());
+            b.extend_from_slice(&rtt_us.to_le_bytes());
+            Ok((b, false))
+        }
+        (6, 1) => Ok((b"x86_64\0".to_vec(), false)),
+        (6, 2) => Ok((b"MacPro7,1\0".to_vec(), false)),
+        (6, 3) | (6, 25) => {
+            let cpus = (online_cpu_count().max(1) as u64).to_le_bytes();
+            Ok((cpus.to_vec(), true))
+        }
+        (6, 4) => Ok((1234i32.to_le_bytes().to_vec(), true)),
+        (6, 5) | (6, 6) => Ok(((1024u64 * 1024 * 1024).to_le_bytes().to_vec(), true)),
+        (6, 7) => Ok((4096u64.to_le_bytes().to_vec(), true)),
+        (6, 24) => {
+            if !is_native {
+                let (arenas, heap_b) = kernel_heap_stats();
+                let mut hw = Vec::with_capacity(32);
+                hw.extend_from_slice(&(allocated_frame_count() as u64).to_le_bytes());
+                hw.extend_from_slice(&(arenas as u64).to_le_bytes());
+                hw.extend_from_slice(&(heap_b as u64).to_le_bytes());
+                hw.extend_from_slice(&(online_cpu_count() as u64).to_le_bytes());
+                Ok((hw, false))
+            } else {
+                // Standard Darwin `HW_MEMSIZE` IS `[6, 24]` (`1 GiB`)!
+                Ok(((1024u64 * 1024 * 1024).to_le_bytes().to_vec(), true))
+            }
+        }
+        (6, 240) => Ok(((1024u64 * 1024 * 1024).to_le_bytes().to_vec(), true)),
+        (6, 101) => Ok((0x0100_0007u32.to_le_bytes().to_vec(), true)), // CPU_TYPE_X86_64
+        (6, 102) => Ok((3u32.to_le_bytes().to_vec(), true)),           // CPU_SUBTYPE_X86_64_ALL
+        (6, 103) => Ok((1u32.to_le_bytes().to_vec(), true)),
+        (6, 104) => Ok((0x6B5A_4CD2u32.to_le_bytes().to_vec(), true)), // CPUFAMILY_INTEL_SKYLAKE
+        (6, 105) => Ok((64u64.to_le_bytes().to_vec(), true)),
+        (6, 106) => Ok((32768u64.to_le_bytes().to_vec(), true)),
+        (6, 107) => Ok((262144u64.to_le_bytes().to_vec(), true)),
+        (6, 108) => Ok((1u32.to_le_bytes().to_vec(), true)),
+        (6, 109) => Ok((0u32.to_le_bytes().to_vec(), true)),
+        (6, 110) => Ok((b"RXNU Virtual x86_64 CPU\0".to_vec(), false)),
+        _ => Err(Errno::Enoent),
+    }
+}
+
+pub(super) fn write_sysctl_output(
+    proc: &BsdProcess,
+    oldp: u64,
+    oldlenp: u64,
+    val_bytes: &[u8],
+    is_numeric: bool,
+) -> BsdResult<i64> {
+    let mut vm = proc.task.vm.lock();
+    let caller_cap = if oldlenp != 0 {
+        let b = vm
+            .read_user_bytes(oldlenp, 8)
+            .map_err(Errno::from_kern_return)?;
+        Some(u64::from_le_bytes(b.try_into().unwrap()) as usize)
+    } else {
+        None
+    };
+
+    if oldp == 0 {
+        let reported = if is_numeric {
+            if let Some(cap) = caller_cap {
+                if cap == 4 || cap == 8 {
+                    cap
+                } else {
+                    val_bytes.len()
+                }
+            } else {
+                val_bytes.len()
+            }
+        } else {
+            val_bytes.len()
+        };
+        if oldlenp != 0 {
+            vm.write_user_bytes(oldlenp, &(reported as u64).to_le_bytes())
+                .map_err(Errno::from_kern_return)?;
+        }
+        return Ok(0);
+    }
+
+    if is_numeric {
+        let cap = caller_cap.unwrap_or(val_bytes.len());
+        if cap == 4 && val_bytes.len() >= 4 {
+            vm.write_user_bytes(oldp, &val_bytes[0..4])
+                .map_err(Errno::from_kern_return)?;
+            if oldlenp != 0 {
+                vm.write_user_bytes(oldlenp, &4u64.to_le_bytes())
+                    .map_err(Errno::from_kern_return)?;
+            }
+            return Ok(0);
+        } else if cap >= 8 && val_bytes.len() == 4 {
+            let mut ext = [0u8; 8];
+            ext[0..4].copy_from_slice(val_bytes);
+            vm.write_user_bytes(oldp, &ext)
+                .map_err(Errno::from_kern_return)?;
+            if oldlenp != 0 {
+                vm.write_user_bytes(oldlenp, &8u64.to_le_bytes())
+                    .map_err(Errno::from_kern_return)?;
+            }
+            return Ok(0);
+        }
+    }
+
+    let copy_len = match caller_cap {
+        Some(cap) => val_bytes.len().min(cap),
+        None => val_bytes.len(),
+    };
+    if copy_len > 0 {
+        vm.write_user_bytes(oldp, &val_bytes[..copy_len])
+            .map_err(Errno::from_kern_return)?;
+    }
+    if oldlenp != 0 {
+        vm.write_user_bytes(oldlenp, &(val_bytes.len() as u64).to_le_bytes())
+            .map_err(Errno::from_kern_return)?;
+    }
+    if let Some(cap) = caller_cap {
+        if cap < val_bytes.len() {
+            return Err(Errno::Enomem);
+        }
+    }
+    Ok(0)
+}

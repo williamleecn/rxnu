@@ -63,14 +63,14 @@ pub struct PreemptSchedulerReport {
     pub total_syscalls: u64,
 }
 
-struct SchedulerInner {
-    router: Arc<XnuSyscallRouter>,
-    tasks: Vec<ScheduledProcess>,
-    current_idx: usize,
-    context_switches: u64,
-    timer_ticks: u64,
-    stats: SyscallStats,
-    prune_exited: bool,
+pub struct SchedulerInner {
+    pub router: Arc<XnuSyscallRouter>,
+    pub tasks: Vec<ScheduledProcess>,
+    pub current_idx: usize,
+    pub context_switches: u64,
+    pub timer_ticks: u64,
+    pub stats: SyscallStats,
+    pub prune_exited: bool,
 }
 
 impl SchedulerInner {
@@ -939,187 +939,8 @@ fn run_preemptive_processes_inner(
     Ok((report, finished.tasks))
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct SmpComputeJob {
-    pub job_id: u32,
-    pub seed: u64,
-    pub rounds: u32,
-}
 
-impl SmpComputeJob {
-    pub fn execute(&self, cpu_apic_id: u8) -> u64 {
-        let mut x = self.seed ^ ((self.job_id as u64) << 32);
-        for r in 0..self.rounds {
-            x = x
-                .wrapping_mul(0x5851_F42D_4C95_7F2D)
-                .wrapping_add(0x1405_7B7E_F767_814F ^ (r as u64));
-            x ^= x >> 33;
-        }
-        let _ = cpu_apic_id;
-        x
-    }
-}
-
-/// Symmetric Multi-Core Per-CPU RunQueue + Chase-Lev-style Back-Stealing Engine (`Stage M11`).
-pub struct SmpWorkStealingEngine {
-    queues: [IrqSpinLock<VecDeque<SmpComputeJob>>; 4],
-    num_cpus: usize,
-    pub per_cpu_completed: [AtomicU64; 4],
-    pub steals_performed: AtomicU64,
-    pub combined_digest: AtomicU64,
-}
-
-impl SmpWorkStealingEngine {
-    pub const fn new(num_cpus: usize) -> Self {
-        Self {
-            queues: [
-                IrqSpinLock::new(VecDeque::new()),
-                IrqSpinLock::new(VecDeque::new()),
-                IrqSpinLock::new(VecDeque::new()),
-                IrqSpinLock::new(VecDeque::new()),
-            ],
-            num_cpus,
-            per_cpu_completed: [
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-            ],
-            steals_performed: AtomicU64::new(0),
-            combined_digest: AtomicU64::new(0),
-        }
-    }
-
-    pub fn enqueue_on_cpu(&self, cpu_slot: usize, job: SmpComputeJob) {
-        self.queues[cpu_slot % self.num_cpus].lock().push_back(job);
-    }
-
-    /// Pops from local front first; if empty, steals from the back of the busiest peer CPU queue!
-    pub fn pop_local_or_steal(&self, cpu_slot: usize) -> Option<(SmpComputeJob, bool)> {
-        let me = cpu_slot % self.num_cpus;
-        if let Some(job) = self.queues[me].lock().pop_front() {
-            return Some((job, false));
-        }
-
-        let mut best_peer = None;
-        let mut best_len = 0usize;
-        for peer in 0..self.num_cpus {
-            if peer == me {
-                continue;
-            }
-            let len = self.queues[peer].lock().len();
-            if len > best_len {
-                best_len = len;
-                best_peer = Some(peer);
-            }
-        }
-        let peer_idx = best_peer?;
-        let stolen = self.queues[peer_idx].lock().pop_back()?;
-        self.steals_performed.fetch_add(1, Ordering::AcqRel);
-        Some((stolen, true))
-    }
-
-    pub fn drain_worker_loop(&self, cpu_slot: usize, apic_id: u8) -> u64 {
-        let mut ran = 0u64;
-        while let Some((job, _stole)) = self.pop_local_or_steal(cpu_slot) {
-            let digest = job.execute(apic_id);
-            self.combined_digest.fetch_xor(digest, Ordering::AcqRel);
-            self.per_cpu_completed[cpu_slot % self.num_cpus].fetch_add(1, Ordering::AcqRel);
-            ran += 1;
-        }
-        ran
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::vfs::RamFs;
-    use rio_kit::IoRegistry;
-    use rxnu_hal::executor::KernelExecutor;
-    use rxnu_mig_iokit::IokitMigServer;
-
-    #[test]
-    fn test_round_robin_preempt_state_machine() {
-        let vfs = RamFs::new(false);
-        let p1 = BsdProcess::spawn_new(201, 501, Arc::clone(&vfs), false);
-        let p2 = BsdProcess::spawn_new(202, 501, Arc::clone(&vfs), false);
-
-        let reg = IoRegistry::new();
-        let exec = Arc::new(KernelExecutor::new());
-        let mig = IokitMigServer::new(reg, exec);
-        let router = XnuSyscallRouter::new(mig);
-
-        let mut sched = SchedulerInner {
-            router,
-            tasks: alloc::vec![
-                ScheduledProcess {
-                    proc: p1,
-                    tid: 1,
-                    is_main_thread: true,
-                    ctx: SavedRing3Context::new_entry(0x1000, 0x9000, 1, 0xA000),
-                    state: SchedProcState::Running,
-                    preemptions_taken: 0,
-                    syscalls_made: 0,
-                    io_wait_deadline_ns: None,
-                },
-                ScheduledProcess {
-                    proc: p2,
-                    tid: 2,
-                    is_main_thread: true,
-                    ctx: SavedRing3Context::new_entry(0x2000, 0x9000, 2, 0xB000),
-                    state: SchedProcState::Ready,
-                    preemptions_taken: 0,
-                    syscalls_made: 0,
-                    io_wait_deadline_ns: None,
-                },
-            ],
-            current_idx: 0,
-            context_switches: 0,
-            timer_ticks: 0,
-            stats: SyscallStats::default(),
-            prune_exited: false,
-        };
-
-        let c0 = SavedRing3Context::new_entry(0x1055, 0x8FF0, 1, 0xA000);
-        match sched.on_timer_tick(&c0) {
-            PreemptDecision::SwitchTo(next) => {
-                assert_eq!(next.cr3_phys, 0xB000);
-                sched.current_idx = 1;
-            }
-            _ => panic!("expected SwitchTo task 1"),
-        }
-        assert_eq!(sched.tasks[0].ctx.rip, 0x1055);
-        assert_eq!(sched.context_switches, 1);
-    }
-
-    #[test]
-    fn test_smp_work_stealing_load_balance() {
-        let eng = SmpWorkStealingEngine::new(2);
-        let mut expected_xor = 0u64;
-        for id in 0..6u32 {
-            let job = SmpComputeJob {
-                job_id: id,
-                seed: 0xABCD_0000 + (id as u64),
-                rounds: 64,
-            };
-            expected_xor ^= job.execute(0);
-            eng.enqueue_on_cpu(0, job);
-        }
-
-        let (j_c1, stole1) = eng.pop_local_or_steal(1).unwrap();
-        assert!(stole1 && j_c1.job_id == 5);
-        eng.combined_digest
-            .fetch_xor(j_c1.execute(1), Ordering::SeqCst);
-        eng.per_cpu_completed[1].fetch_add(1, Ordering::SeqCst);
-
-        eng.drain_worker_loop(0, 0);
-        assert_eq!(eng.steals_performed.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            eng.per_cpu_completed[0].load(Ordering::SeqCst)
-                + eng.per_cpu_completed[1].load(Ordering::SeqCst),
-            6
-        );
-        assert_eq!(eng.combined_digest.load(Ordering::SeqCst), expected_xor);
-    }
-}
+mod smp_work;
+pub use smp_work::*;
+pub mod smp_ring3;
+pub use smp_ring3::*;

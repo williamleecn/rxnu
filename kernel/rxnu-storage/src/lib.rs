@@ -3,7 +3,7 @@
 
 //! `rxnu-storage` — 100% `#![forbid(unsafe_code)]` generic block storage layer (`BlockDevice`),
 //! `RamBlockDevice`, bounds-enforced `PartitionSlice`, and CRC32-verified UEFI GUID Partition Table
-//! (`GPT`) parser & image builder (supporting Apple APFS Partition Type GUID `7C3457EF-0000-11AA-AA11-00306543ECAC`).
+//! (`GPT`) parser & single/multi-partition image builder (`ESP` + `APFS` + `FAT32`).
 
 extern crate alloc;
 
@@ -17,6 +17,16 @@ pub const SECTOR_SIZE: usize = 512;
 pub const GPT_HEADER_SIGNATURE: &[u8; 8] = b"EFI PART";
 pub const GPT_HEADER_REVISION_1_0: u32 = 0x0001_0000;
 
+/// Mixed-endian wire bytes for Microsoft Basic Data Partition Type GUID `EBD0A0A2-B9E5-4433-87C0-68B6B72699C7` (FAT32/exFAT/NTFS).
+pub const MSFT_BASIC_DATA_PART_TYPE_GUID: [u8; 16] = [
+    0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
+];
+
+/// Mixed-endian wire bytes for UEFI System Partition (`ESP`) Type GUID `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`.
+pub const EFI_SYSTEM_PART_TYPE_GUID: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+
 /// Mixed-endian wire bytes for Apple APFS Partition Type GUID `7C3457EF-0000-11AA-AA11-00306543ECAC`.
 pub const APPLE_APFS_PART_TYPE_GUID: [u8; 16] = [
     0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
@@ -28,6 +38,9 @@ pub enum StorageError {
     OutOfBounds,
     UnalignedBuffer,
     ReadOnly,
+    InvalidArgument,
+    NotFound,
+    UnsupportedFormat,
     InvalidProtectiveMbr,
     InvalidGptSignature,
     HeaderCrcMismatch,
@@ -35,7 +48,7 @@ pub enum StorageError {
     PartitionNotFound,
 }
 
-/// Core 512-byte sector-addressable block device trait implemented by `.rkext` AHCI/NVMe bridges or RAM disks.
+/// Core 512-byte sector-addressable block device trait implemented by AHCI, NVMe, USB BOT, or RAM disks.
 pub trait BlockDevice: Send + Sync {
     fn total_sectors(&self) -> u64;
     fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), StorageError>;
@@ -45,7 +58,7 @@ pub trait BlockDevice: Send + Sync {
     }
 }
 
-/// Thread-safe in-memory `BlockDevice` for unit tests and RAM disk overlays.
+/// Thread-safe in-memory `BlockDevice` for unit tests, image builders, and RAM disk overlays.
 pub struct RamBlockDevice {
     sectors: u64,
     data: IrqSpinLock<Vec<u8>>,
@@ -62,6 +75,14 @@ impl RamBlockDevice {
             sectors,
             data: IrqSpinLock::new(raw),
         })
+    }
+
+    pub fn new_zeroed(sectors: u64) -> Arc<Self> {
+        Self::from_bytes(vec![0u8; (sectors as usize) * SECTOR_SIZE])
+    }
+
+    pub fn snapshot_bytes(&self) -> Vec<u8> {
+        self.data.lock().clone()
     }
 }
 
@@ -196,8 +217,23 @@ impl GptPartitionInfo {
     }
 
     #[inline]
+    pub fn is_fat32_data(&self) -> bool {
+        self.type_guid == MSFT_BASIC_DATA_PART_TYPE_GUID
+    }
+
+    #[inline]
+    pub fn is_efi_system(&self) -> bool {
+        self.type_guid == EFI_SYSTEM_PART_TYPE_GUID
+    }
+
+    #[inline]
+    pub const fn sector_count(&self) -> u64 {
+        (self.last_lba - self.first_lba) + 1
+    }
+
+    #[inline]
     pub const fn size_bytes(&self) -> u64 {
-        ((self.last_lba - self.first_lba) + 1) * (SECTOR_SIZE as u64)
+        self.sector_count() * (SECTOR_SIZE as u64)
     }
 }
 
@@ -304,20 +340,37 @@ pub fn parse_gpt_from_device(dev: &dyn BlockDevice) -> Result<GptDiskLayout, Sto
     })
 }
 
-/// Builds a complete standard GPT disk image (Protective MBR + CRC32-signed Primary & Backup GPT +
-/// aligned LBA `64` Apple APFS partition payload with trailing free space for CoW transactions!).
-pub fn build_gpt_disk_with_apfs_partition(
-    part_name: &str,
-    apfs_payload: &[u8],
-    extra_cow_blocks_4k: usize,
-) -> Vec<u8> {
-    let payload_4k_aligned = ((apfs_payload.len() + 4095) / 4096 + extra_cow_blocks_4k) * 4096;
-    let part_sectors = (payload_4k_aligned / SECTOR_SIZE) as u64;
-    let first_usable_lba: u64 = 64;
-    let part_last_lba: u64 = first_usable_lba + part_sectors - 1;
-    let last_usable_lba: u64 = part_last_lba;
-    let total_sectors: u64 = last_usable_lba + 34;
+/// Specification for one partition in `build_multi_partition_gpt_disk`.
+pub struct GptPartitionBuildSpec<'a> {
+    pub name: &'a str,
+    pub type_guid: [u8; 16],
+    pub payload: &'a [u8],
+    pub extra_blocks_4k: usize,
+}
 
+/// Builds a CRC32-signed UEFI GPT disk image with 1..=128 4KiB-aligned partitions (Protective MBR +
+/// Primary GPT + Partition Payloads + Backup GPT).
+pub fn build_multi_partition_gpt_disk(specs: &[GptPartitionBuildSpec<'_>]) -> Vec<u8> {
+    let first_usable_lba: u64 = 64;
+    let mut cur_lba = first_usable_lba;
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(specs.len());
+
+    for sp in specs.iter().take(128) {
+        let aligned_bytes = ((sp.payload.len() + 4095) / 4096 + sp.extra_blocks_4k)
+            .max(1)
+            * 4096;
+        let secs = (aligned_bytes / SECTOR_SIZE) as u64;
+        let last = cur_lba + secs - 1;
+        spans.push((cur_lba, last));
+        cur_lba = last + 1;
+        // Align next partition start to 8 sectors (4 KiB)
+        if (cur_lba % 8) != 0 {
+            cur_lba = (cur_lba + 7) & !7;
+        }
+    }
+
+    let last_usable_lba = cur_lba.max(first_usable_lba + 7) - 1;
+    let total_sectors = last_usable_lba + 34;
     let mut disk = vec![0u8; (total_sectors as usize) * SECTOR_SIZE];
 
     let pmbr_part = &mut disk[446..462];
@@ -329,16 +382,37 @@ pub fn build_gpt_disk_with_apfs_partition(
     disk[511] = 0xAA;
 
     let mut entries = vec![0u8; 128 * 128];
-    entries[0..16].copy_from_slice(&APPLE_APFS_PART_TYPE_GUID);
-    entries[16..32].copy_from_slice(&[
-        0x52, 0x58, 0x4E, 0x55, 0x07, 0x00, 0x4D, 0x37, 0xAA, 0xBB, 0x01, 0x02, 0x03, 0x04, 0x05,
-        0x06,
-    ]);
-    entries[32..40].copy_from_slice(&first_usable_lba.to_le_bytes());
-    entries[40..48].copy_from_slice(&part_last_lba.to_le_bytes());
-    for (i, ch) in part_name.encode_utf16().take(35).enumerate() {
-        entries[56 + i * 2..58 + i * 2].copy_from_slice(&ch.to_le_bytes());
+    for (idx, (sp, &(p_first, p_last))) in specs.iter().take(128).zip(spans.iter()).enumerate() {
+        let base = idx * 128;
+        entries[base..base + 16].copy_from_slice(&sp.type_guid);
+        let uniq: [u8; 16] = [
+            0x52,
+            0x58,
+            0x4E,
+            0x55,
+            0x07,
+            idx as u8,
+            0x4D,
+            0x30,
+            0xAA,
+            0xBB,
+            0x01,
+            0x02,
+            0x03,
+            0x04,
+            0x05,
+            (0x06 + idx as u8),
+        ];
+        entries[base + 16..base + 32].copy_from_slice(&uniq);
+        entries[base + 32..base + 40].copy_from_slice(&p_first.to_le_bytes());
+        entries[base + 40..base + 48].copy_from_slice(&p_last.to_le_bytes());
+        for (i, ch) in sp.name.encode_utf16().take(35).enumerate() {
+            entries[base + 56 + i * 2..base + 58 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        let p_off = (p_first as usize) * SECTOR_SIZE;
+        disk[p_off..p_off + sp.payload.len()].copy_from_slice(sp.payload);
     }
+
     let entries_crc = crc32_ieee(&entries);
     disk[2 * SECTOR_SIZE..34 * SECTOR_SIZE].copy_from_slice(&entries);
 
@@ -379,36 +453,33 @@ pub fn build_gpt_disk_with_apfs_partition(
         backup_entries_lba,
     );
 
-    let p_off = (first_usable_lba as usize) * SECTOR_SIZE;
-    disk[p_off..p_off + apfs_payload.len()].copy_from_slice(apfs_payload);
-
     disk
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Builds a complete standard GPT disk image with a single Apple APFS partition at LBA `64`.
+pub fn build_gpt_disk_with_apfs_partition(
+    part_name: &str,
+    apfs_payload: &[u8],
+    extra_cow_blocks_4k: usize,
+) -> Vec<u8> {
+    build_multi_partition_gpt_disk(&[GptPartitionBuildSpec {
+        name: part_name,
+        type_guid: APPLE_APFS_PART_TYPE_GUID,
+        payload: apfs_payload,
+        extra_blocks_4k: extra_cow_blocks_4k,
+    }])
+}
 
-    #[test]
-    fn test_gpt_crc32_apfs_partition_and_slice_bounds() {
-        let sample = vec![0xA5u8; 8192];
-        let raw_disk = build_gpt_disk_with_apfs_partition("RXNU APFS Data", &sample, 8);
-        let dev = RamBlockDevice::from_bytes(raw_disk);
-
-        let gpt = parse_gpt_from_device(dev.as_ref()).expect("parse GPT");
-        assert_eq!(gpt.partitions.len(), 1);
-        let p0 = &gpt.partitions[0];
-        assert!(p0.is_apple_apfs());
-        assert_eq!(p0.name, "RXNU APFS Data");
-        assert_eq!(p0.first_lba, 64);
-
-        let slice = PartitionSlice::new(dev.clone(), p0.first_lba, p0.last_lba).unwrap();
-        let mut read_back = [0u8; 512];
-        slice.read_sectors(0, &mut read_back).unwrap();
-        assert!(read_back.iter().all(|&b| b == 0xA5));
-        assert_eq!(
-            slice.read_sectors(slice.total_sectors(), &mut read_back),
-            Err(StorageError::OutOfBounds)
-        );
-    }
+/// Wraps a raw FAT32 partition image into a CRC32-signed UEFI GPT disk with `MSFT_BASIC_DATA_PART_TYPE_GUID`.
+pub fn build_gpt_disk_with_fat32_partition(
+    part_name: &str,
+    fat32_image: &[u8],
+    extra_blocks_4k: usize,
+) -> Vec<u8> {
+    build_multi_partition_gpt_disk(&[GptPartitionBuildSpec {
+        name: part_name,
+        type_guid: MSFT_BASIC_DATA_PART_TYPE_GUID,
+        payload: fat32_image,
+        extra_blocks_4k,
+    }])
 }

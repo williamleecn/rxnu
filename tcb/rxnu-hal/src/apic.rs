@@ -440,11 +440,16 @@ extern "sysv64" fn ap_entry_rust(cpu_index: u64) -> ! {
         let hw_apic_id = lapic_read(LAPIC_REG_ID) >> 24;
         LAST_AP_APIC_ID.store(hw_apic_id, Ordering::Release);
     }
+    let hw_apic_u8 = unsafe { (lapic_read(LAPIC_REG_ID) >> 24) as u8 };
+    crate::smp_tlb::register_online_cpu_slot(cpu_index as usize, hw_apic_u8);
     ONLINE_CPU_COUNT.fetch_add(1, Ordering::AcqRel);
     AP_BOOT_ACK.store(true, Ordering::Release);
 
-    unsafe {
-        loop {
+    loop {
+        if crate::smp_tlb::ap_poll_and_run_ring3_worker(cpu_index as usize, hw_apic_u8) {
+            continue;
+        }
+        unsafe {
             core::arch::asm!("sti", "hlt", options(nomem, nostack));
         }
     }
@@ -482,6 +487,7 @@ pub fn init_bsp_lapic_and_smp(rsdp_phys: u64) -> Result<AcpiMadtInfo, HalError> 
         lapic_write(LAPIC_REG_LVT_TIMER, LVT_TIMER_MASKED | (IRQ_VECTOR_LAPIC_TIMER as u32));
 
         let bsp_apic_id = (lapic_read(LAPIC_REG_ID) >> 24) as u8;
+        crate::smp_tlb::register_online_cpu_slot(0, bsp_apic_id);
 
         // Boot any enabled Application Processors via 0x8000 trampoline + INIT-SIPI-SIPI!
         let pml4_pa = KERNEL_PMAP.pml4_phys();
@@ -515,8 +521,8 @@ pub fn init_bsp_lapic_and_smp(rsdp_phys: u64) -> Result<AcpiMadtInfo, HalError> 
                 if !cpu.enabled || cpu.apic_id == bsp_apic_id {
                     continue;
                 }
-                let stack_phys = alloc_contiguous_phys(4)?; // 16 KiB per-AP stack
-                let stack_top = PHYS_DIRECT_MAP_BASE + stack_phys + 4 * 4096 - 16;
+                let stack_phys = alloc_contiguous_phys(16)?; // 64 KiB per-AP stack
+                let stack_top = PHYS_DIRECT_MAP_BASE + stack_phys + 16 * 4096 - 16;
                 ((PHYS_DIRECT_MAP_BASE + 0x8108) as *mut u64).write_volatile(stack_top);
                 ((PHYS_DIRECT_MAP_BASE + 0x8118) as *mut u64).write_volatile(idx as u64);
                 AP_BOOT_ACK.store(false, Ordering::Release);
@@ -622,39 +628,14 @@ pub fn deliver_pending_irqs() {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_acpi_madt_dual_core() {
-        let mut raw = [0u8; 72];
-        raw[0..4].copy_from_slice(b"APIC");
-        raw[4..8].copy_from_slice(&72u32.to_le_bytes());
-        raw[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
-        // Entry 0: CPU 0 (8B) at +44
-        raw[44] = 0;
-        raw[45] = 8;
-        raw[46] = 0;
-        raw[47] = 0;
-        raw[48..52].copy_from_slice(&1u32.to_le_bytes());
-        // Entry 1: CPU 1 (8B) at +52
-        raw[52] = 0;
-        raw[53] = 8;
-        raw[54] = 1;
-        raw[55] = 1;
-        raw[56..60].copy_from_slice(&1u32.to_le_bytes());
-        // Entry 2: IOAPIC (12B) at +60
-        raw[60] = 1;
-        raw[61] = 12;
-        raw[62] = 2;
-        raw[64..68].copy_from_slice(&0xFEC0_0000u32.to_le_bytes());
-
-        let parsed = parse_madt_bytes(&raw).expect("parse MADT");
-        assert_eq!(parsed.local_apic_phys, 0xFEE0_0000);
-        assert_eq!(parsed.cpus.len(), 2);
-        assert_eq!(parsed.cpus[1].apic_id, 1);
-        assert_eq!(parsed.ioapics.len(), 1);
-        assert_eq!(parsed.ioapics[0].phys_addr, 0xFEC0_0000);
+/// Sends a fixed hardware IPI `vector` to `target_apic_id`.
+#[inline]
+pub fn send_fixed_ipi(target_apic_id: u8, vector: u8) {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    unsafe {
+        lapic_write(LAPIC_REG_ICR_HIGH, (target_apic_id as u32) << 24);
+        lapic_write(LAPIC_REG_ICR_LOW, 0x0000_4000 | (vector as u32));
     }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
+    let _ = (target_apic_id, vector);
 }

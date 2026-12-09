@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 rxnu-apfs = { path = "../../kernel/rxnu-apfs" }
 rxnu-bsd = { path = "../../kernel/rxnu-bsd" }
+rxnu-fat32 = { path = "../../kernel/rxnu-fat32" }
 rxnu-storage = { path = "../../kernel/rxnu-storage" }

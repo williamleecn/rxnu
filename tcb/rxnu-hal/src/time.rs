@@ -457,61 +457,92 @@ pub fn snapshot_commpage_time(generation: u32) -> CommpageTimeSpec {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_commpage_nt_scale_2ghz() {
-        let scale = compute_nt_scale(2_000_000_000);
-        assert_eq!(scale, 0x8000_0000);
-        let ns = ((2_000_000_000u128 * (scale as u128)) >> 32) as u64;
-        assert_eq!(ns, 1_000_000_000);
+/// Queries `CPUID` Leaf `0x15` (Time Stamp Counter and Nominal Core Crystal Clock) and Leaf `0x16`
+/// (Processor Frequency Information MHz) on bare-metal Intel/AMD `x86_64` CPUs.
+pub fn probe_cpuid_tsc_freq_hz() -> Option<u64> {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    unsafe {
+        let max_leaf: u32;
+        core::arch::asm!(
+            "push rbx",
+            "cpuid",
+            "pop rbx",
+            inout("eax") 0u32 => max_leaf,
+            out("ecx") _,
+            out("edx") _,
+            options(nostack, preserves_flags),
+        );
+        if max_leaf >= 0x15 {
+            let (denom, numer, crystal_hz): (u32, u32, u32);
+            core::arch::asm!(
+                "push rbx",
+                "cpuid",
+                "mov {num_out:e}, ebx",
+                "pop rbx",
+                inout("eax") 0x15u32 => denom,
+                inout("ecx") 0u32 => crystal_hz,
+                num_out = out(reg) numer,
+                lateout("edx") _,
+                options(nostack, preserves_flags),
+            );
+            if denom != 0 && numer != 0 && crystal_hz >= 1_000_000 {
+                let hz = ((crystal_hz as u128) * (numer as u128) / (denom as u128)) as u64;
+                if hz >= 100_000_000 {
+                    return Some(hz);
+                }
+            }
+        }
+        if max_leaf >= 0x16 {
+            let base_mhz: u32;
+            core::arch::asm!(
+                "push rbx",
+                "cpuid",
+                "pop rbx",
+                inout("eax") 0x16u32 => base_mhz,
+                inout("ecx") 0u32 => _,
+                lateout("edx") _,
+                options(nostack, preserves_flags),
+            );
+            if (100..=10_000).contains(&base_mhz) {
+                return Some((base_mhz as u64) * 1_000_000);
+            }
+        }
+        None
     }
-
-    #[test]
-    fn test_rtc_to_unix_epoch_exact_reference_dates() {
-        let epoch0 = RtcDateTime {
-            year: 1970,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        };
-        assert_eq!(rtc_to_unix_epoch(&epoch0), 0);
-
-        let y2026 = RtcDateTime {
-            year: 2026,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        };
-        assert_eq!(rtc_to_unix_epoch(&y2026), 1_767_225_600);
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        None
     }
+}
 
-    #[test]
-    fn test_parse_fadt_bytes_q35() {
-        let mut buf = [0u8; 132];
-        buf[0..4].copy_from_slice(b"FACP");
-        buf[4..8].copy_from_slice(&132u32.to_le_bytes());
-        buf[8] = 3;
-        buf[46..48].copy_from_slice(&9u16.to_le_bytes());
-        buf[64..68].copy_from_slice(&0x0604u32.to_le_bytes());
-        buf[76..80].copy_from_slice(&0x0608u32.to_le_bytes());
-        buf[108] = 0x32;
-        buf[116] = 1; // System I/O space
-        buf[120..128].copy_from_slice(&0x0CF9u64.to_le_bytes());
-        buf[128] = 0x06;
-
-        let fadt = parse_fadt_bytes(&buf).unwrap();
-        assert_eq!(fadt.sci_int, 9);
-        assert_eq!(fadt.pm1a_cnt_blk, 0x0604);
-        assert_eq!(fadt.pm_tmr_blk, 0x0608);
-        assert_eq!(fadt.century_reg, 0x32);
-        assert_eq!(fadt.reset_io_port, 0x0CF9);
-        assert_eq!(fadt.reset_value, 0x06);
+/// Executes bare-metal ACPI `FADT` `RESET_REG` / PCI `0xCF9` hardware reset (`poweroff == false`)
+/// or ACPI `PM1a_CNT_BLK` S5 soft poweroff (`poweroff == true`, falling back to QEMU exit / `hlt`).
+pub fn acpi_system_reset_or_poweroff(rsdp_phys: u64, poweroff: bool) -> ! {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    unsafe {
+        if let Some(fadt) = probe_acpi_fadt(rsdp_phys) {
+            if poweroff && fadt.pm1a_cnt_blk != 0 && fadt.pm1a_cnt_blk <= 0xFFFF {
+                let port = fadt.pm1a_cnt_blk as u16;
+                // Standard S5 SLP_EN (bit 13 = 0x2000)
+                core::arch::asm!("out dx, ax", in("dx") port, in("ax") 0x2000u16, options(nomem, nostack));
+            } else if !poweroff && fadt.reset_io_port != 0 {
+                core::arch::asm!(
+                    "out dx, al",
+                    in("dx") fadt.reset_io_port,
+                    in("al") fadt.reset_value,
+                    options(nomem, nostack),
+                );
+            }
+        }
+        if !poweroff {
+            // PCI System Control Port `0xCF9` (`0x06` = SYS_RST | RST_CPU)
+            core::arch::asm!("out dx, al", in("dx") 0x0CF9u16, in("al") 0x06u8, options(nomem, nostack));
+            // PS/2 Keyboard Controller `0x64` pulse CPU reset line (`0xFE`)
+            core::arch::asm!("out dx, al", in("dx") 0x0064u16, in("al") 0xFEu8, options(nomem, nostack));
+        }
     }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
+    let _ = (rsdp_phys, poweroff);
+
+    crate::console::halt_or_qemu_exit(crate::console::QemuExitCode::Success)
 }

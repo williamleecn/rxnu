@@ -1,0 +1,680 @@
+//! Darwin Process Credentials, `rlimit`/`rusage`, `mmap`, `sysctl`, `proc_info`, `bsdthread`/`psynch` & `csops` Syscalls.
+
+use super::*;
+
+impl XnuSyscallRouter {
+    pub(super) fn try_handle_info_sync_syscall(
+        &self,
+        proc: &Arc<BsdProcess>,
+        num: u32,
+        frame: &SyscallFrame,
+        _stats: &mut SyscallStats,
+        is_native: bool,
+    ) -> Option<BsdResult<i64>> {
+        let _ = is_native;
+        let mut handled = true;
+        let res: BsdResult<i64> = (|| {
+            match num {
+            SYS_REBOOT => {
+                if proc.euid.load(Ordering::Acquire) != 0 {
+                    return Err(Errno::Eperm);
+                }
+                let howto = frame.arg0_rdi as i32;
+                rxnu_hal::time::acpi_system_reset_or_poweroff(0, (howto & RB_HALT) != 0);
+            }
+            SYS_GETPID => Ok(proc.pid as i64),
+            SYS_GETPPID => Ok(proc.ppid as i64),
+            SYS_THREAD_SELFID_BSD => Ok(self.current_active_tid().unwrap_or_else(|| proc.main_tid()) as i64),
+            SYS_GETUID => Ok(proc.uid as i64),
+            SYS_GETEUID => Ok(proc.euid.load(Ordering::Acquire) as i64),
+            SYS_GETGID => Ok(proc.gid.load(Ordering::Acquire) as i64),
+            SYS_GETEGID => Ok(proc.egid.load(Ordering::Acquire) as i64),
+            SYS_SETUID | SYS_SETEUID => {
+                proc.euid.store(frame.arg0_rdi as u32, Ordering::Release);
+                Ok(0)
+            }
+            SYS_SETREUID => {
+                let euid = frame.arg1_rsi as u32;
+                if euid != u32::MAX {
+                    proc.euid.store(euid, Ordering::Release);
+                }
+                Ok(0)
+            }
+            SYS_SETGID | SYS_SETEGID => {
+                let g = frame.arg0_rdi as u32;
+                if num == SYS_SETGID {
+                    proc.gid.store(g, Ordering::Release);
+                }
+                proc.egid.store(g, Ordering::Release);
+                Ok(0)
+            }
+            SYS_SETREGID => {
+                let rg = frame.arg0_rdi as u32;
+                let eg = frame.arg1_rsi as u32;
+                if rg != u32::MAX {
+                    proc.gid.store(rg, Ordering::Release);
+                }
+                if eg != u32::MAX {
+                    proc.egid.store(eg, Ordering::Release);
+                }
+                Ok(0)
+            }
+            SYS_GETGROUPS => {
+                let max_cnt = frame.arg0_rdi as usize;
+                let list_va = frame.arg1_rsi;
+                let gid = proc.gid.load(Ordering::Acquire);
+                if max_cnt == 0 {
+                    return Ok(1);
+                }
+                if list_va != 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(list_va, &gid.to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(1)
+            }
+            SYS_SETGROUPS
+            | SYS_INITGROUPS
+            | SYS_SETTID
+            | SYS_SETSGROUPS
+            | SYS_SETWGROUPS
+            | SYS_SETTID_WITH_PID => Ok(0),
+            SYS_GETTID => {
+                if frame.arg0_rdi != 0 {
+                    let _ = proc.task.vm.lock().write_user_bytes(
+                        frame.arg0_rdi,
+                        &proc.euid.load(Ordering::Acquire).to_le_bytes(),
+                    );
+                }
+                if frame.arg1_rsi != 0 {
+                    let _ = proc.task.vm.lock().write_user_bytes(
+                        frame.arg1_rsi,
+                        &proc.egid.load(Ordering::Acquire).to_le_bytes(),
+                    );
+                }
+                Ok(0)
+            }
+            SYS_GETSGROUPS | SYS_GETWGROUPS => Ok(0),
+            SYS_GETLOGIN => {
+                let buf_va = frame.arg0_rdi;
+                let max_len = (frame.arg1_rsi as usize).min(64);
+                let login = b"root\0";
+                if buf_va != 0 && max_len >= login.len() {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(buf_va, login)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+            SYS_SETLOGIN => Ok(0),
+            SYS_UMASK | SYS_UMASK_EXTENDED => Ok(0o022),
+            SYS_GETDTABLESIZE => Ok(1024),
+            SYS_SETPRIORITY | SYS_GETPRIORITY => Ok(0),
+            SYS_GETPGRP => Ok(proc.pgid.load(Ordering::Acquire) as i64),
+            SYS_GETPGID => {
+                let raw_pid = frame.arg0_rdi as i32;
+                if raw_pid == 0 || (raw_pid as u32) == proc.pid {
+                    Ok(proc.pgid.load(Ordering::Acquire) as i64)
+                } else {
+                    Ok(raw_pid as i64)
+                }
+            }
+            SYS_GETSID => Ok(proc.sid.load(Ordering::Acquire) as i64),
+            SYS_SETPGID => {
+                let raw_pid = frame.arg0_rdi as i32;
+                let raw_pgid = frame.arg1_rsi as i32;
+                if raw_pid < 0 || raw_pgid < 0 {
+                    return Err(Errno::Einval);
+                }
+                let target_pid = if raw_pid == 0 {
+                    proc.pid
+                } else {
+                    raw_pid as u32
+                };
+                let new_pgid = if raw_pgid == 0 {
+                    target_pid
+                } else {
+                    raw_pgid as u32
+                };
+                if target_pid == proc.pid {
+                    proc.pgid.store(new_pgid, Ordering::Release);
+                    Ok(0)
+                } else {
+                    proc.vfs.set_pid_pgid(target_pid, new_pgid)?;
+                    Ok(0)
+                }
+            }
+            SYS_SETSID => {
+                proc.sid.store(proc.pid, Ordering::Release);
+                proc.pgid.store(proc.pid, Ordering::Release);
+                Ok(proc.pid as i64)
+            }
+            SYS_ISSETUGID => Ok(0),
+
+            SYS_GETRLIMIT => {
+                let resource = (frame.arg0_rdi as u32) & !0x1000;
+                let rlp_va = frame.arg1_rsi;
+                let (cur, max): (u64, u64) = match resource {
+                    3 => (8 * 1024 * 1024, 64 * 1024 * 1024), // RLIMIT_STACK
+                    4 => (0, 0x7FFF_FFFF_FFFF_FFFF),          // RLIMIT_CORE
+                    8 => (1024, 10240),                       // RLIMIT_NOFILE
+                    _ => (0x7FFF_FFFF_FFFF_FFFF, 0x7FFF_FFFF_FFFF_FFFF),
+                };
+                let mut rl = [0u8; 16];
+                rl[0..8].copy_from_slice(&cur.to_le_bytes());
+                rl[8..16].copy_from_slice(&max.to_le_bytes());
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(rlp_va, &rl)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(0)
+            }
+            SYS_SETRLIMIT | SYS_PROC_RLIMIT_CONTROL => Ok(0),
+
+            SYS_GETRUSAGE => {
+                let ru_va = frame.arg1_rsi;
+                if ru_va != 0 {
+                    let mut ru = [0u8; 144];
+                    ru[8..16].copy_from_slice(&1000i64.to_le_bytes()); // ru_utime.tv_usec
+                    ru[32..40].copy_from_slice(&(2i64 * 1024 * 1024).to_le_bytes()); // ru_maxrss
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(ru_va, &ru)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+
+            SYS_SETITIMER | SYS_GETITIMER => {
+                let out_va = if num == SYS_SETITIMER {
+                    frame.arg2_rdx
+                } else {
+                    frame.arg1_rsi
+                };
+                if out_va != 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(out_va, &[0u8; 32])
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+
+            SYS_GETTIMEOFDAY => {
+                let tv_va = frame.arg0_rdi;
+                let (sec, usec) = rxnu_hal::time::wall_clock_unix_us();
+                if tv_va != 0 {
+                    let mut out = [0u8; 16];
+                    out[0..8].copy_from_slice(&sec.to_le_bytes());
+                    out[8..12].copy_from_slice(&usec.to_le_bytes());
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(tv_va, &out)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                if frame.arg1_rsi != 0 {
+                    let _ = proc
+                        .task
+                        .vm
+                        .lock()
+                        .write_user_bytes(frame.arg1_rsi, &[0u8; 8]);
+                }
+                Ok(0)
+            }
+            SYS_NTP_GETTIME => {
+                if frame.arg0_rdi != 0 {
+                    let _ = proc
+                        .task
+                        .vm
+                        .lock()
+                        .write_user_bytes(frame.arg0_rdi, &[0u8; 72]);
+                }
+                Ok(0)
+            }
+
+            SYS_NANOSLEEP => {
+                if is_native {
+                    // On real Darwin XNU, BSD `#240` is `listxattr` (`0` extended attributes)!
+                    return Ok(0);
+                }
+                let req_va = frame.arg0_rdi;
+                let raw = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(req_va, 16)
+                    .map_err(Errno::from_kern_return)?;
+                let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap()).max(0) as u64;
+                let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap()).max(0) as u64;
+                let wait_ns = (sec * 1_000_000_000 + nsec).min(50_000_000);
+                let deadline = monotonic_ns().saturating_add(wait_ns);
+                while monotonic_ns() < deadline {
+                    pump_hw_network_io();
+                    core::hint::spin_loop();
+                }
+                Ok(0)
+            }
+
+            SYS_SEMWAIT_SIGNAL | SYS_SEMWAIT_SIGNAL_NOCANCEL => {
+                let sec = (frame.arg4_r8 as i64).max(0) as u64;
+                let nsec = (frame.arg5_r9 as i64).max(0) as u64;
+                let wait_ns = sec
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(nsec)
+                    .min(20_000_000);
+                let deadline = monotonic_ns().saturating_add(wait_ns);
+                while monotonic_ns() < deadline {
+                    pump_hw_network_io();
+                    core::hint::spin_loop();
+                }
+                Ok(0)
+            }
+
+            SYS_MMAP => {
+                let addr = frame.arg0_rdi;
+                let len = frame.arg1_rsi as usize;
+                let prot_raw = (frame.arg2_rdx as i32) & 0x07;
+                let flags = frame.arg3_r10 as i32;
+                let fd = frame.arg4_r8 as i32;
+                let file_off = frame.arg5_r9;
+
+                if len == 0 {
+                    return Err(Errno::Einval);
+                }
+                let prot = VmProt::from_mach_prot(prot_raw).map_err(Errno::from_kern_return)?;
+                let is_fixed = (flags & MAP_FIXED) != 0;
+
+                let mapped_va = if (flags & MAP_ANON) != 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .map_mmap_anonymous_lazy(addr, is_fixed, len, prot)
+                        .map_err(Errno::from_kern_return)?
+                } else {
+                    let source = proc.fds.lock().get_file_page_source(fd)?;
+                    let valid_bytes = source
+                        .file_len()
+                        .saturating_sub(file_off)
+                        .min(len as u64);
+                    proc.task
+                        .vm
+                        .lock()
+                        .map_mmap_file_lazy(
+                            addr,
+                            is_fixed,
+                            len,
+                            prot,
+                            source,
+                            file_off,
+                            valid_bytes,
+                        )
+                        .map_err(Errno::from_kern_return)?
+                };
+                Ok(mapped_va as i64)
+            }
+
+            SYS_SYSCTL => {
+                let name_ptr = frame.arg0_rdi;
+                let namelen = frame.arg1_rsi as usize;
+                let oldp = frame.arg2_rdx;
+                let oldlenp = frame.arg3_r10;
+                let newp = frame.arg4_r8;
+                let newlen = frame.arg5_r9 as usize;
+                if !(2..=12).contains(&namelen) {
+                    return Err(Errno::Einval);
+                }
+                let raw_mib = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(name_ptr, namelen * 4)
+                    .map_err(Errno::from_kern_return)?;
+                let mut mib = Vec::with_capacity(namelen);
+                for ch in raw_mib.chunks_exact(4) {
+                    mib.push(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                }
+
+                // `CTL_SYSCTL` `[0, 3]` (`sysctl.name2oid`) used by `libsystem_c` `sysctlbyname()`!
+                if mib[0] == 0 && mib[1] == 3 {
+                    if newp == 0 || newlen == 0 || newlen > 256 {
+                        return Err(Errno::Einval);
+                    }
+                    let raw_str = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(newp, newlen)
+                        .map_err(Errno::from_kern_return)?;
+                    let clean_end = raw_str.iter().position(|&b| b == 0).unwrap_or(raw_str.len());
+                    let s = core::str::from_utf8(&raw_str[..clean_end])
+                        .map_err(|_| Errno::Einval)?;
+                    let oid = map_sysctl_name_to_mib(s).ok_or(Errno::Enoent)?;
+                    let mut oid_bytes = Vec::with_capacity(oid.len() * 4);
+                    for &v in oid {
+                        oid_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    return write_sysctl_output(proc, oldp, oldlenp, &oid_bytes, false);
+                }
+
+                let (val_bytes, is_num) = evaluate_sysctl_mib(proc, &mib, is_native)?;
+                write_sysctl_output(proc, oldp, oldlenp, &val_bytes, is_num)
+            }
+
+            SYS_SYSCTLBYNAME => {
+                let name_ptr = frame.arg0_rdi;
+                let namelen = (frame.arg1_rsi as usize).min(256);
+                let oldp = frame.arg2_rdx;
+                let oldlenp = frame.arg3_r10;
+                if name_ptr == 0 || namelen == 0 {
+                    return Err(Errno::Einval);
+                }
+                let raw_str = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(name_ptr, namelen)
+                    .map_err(Errno::from_kern_return)?;
+                let clean_end = raw_str.iter().position(|&b| b == 0).unwrap_or(raw_str.len());
+                let s = core::str::from_utf8(&raw_str[..clean_end]).map_err(|_| Errno::Einval)?;
+                let oid = map_sysctl_name_to_mib(s).ok_or(Errno::Enoent)?;
+                let (val_bytes, is_num) = evaluate_sysctl_mib(proc, oid, is_native)?;
+                write_sysctl_output(proc, oldp, oldlenp, &val_bytes, is_num)
+            }
+
+            SYS_PROC_INFO | SYS_PROC_INFO_EXTENDED_ID => {
+                let callnum = frame.arg0_rdi as i32;
+                let pid = frame.arg1_rsi as i32;
+                let flavor = frame.arg2_rdx as i32;
+                let buf_va = frame.arg4_r8;
+                let bufsize = if buf_va == 0 {
+                    0
+                } else {
+                    (frame.arg5_r9 as usize).min(65536)
+                };
+                let (bytes, ret) = proc.vfs.query_proc_info(callnum, pid, flavor, bufsize)?;
+                if buf_va != 0 && !bytes.is_empty() {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(buf_va, &bytes)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(ret)
+            }
+
+            SYS_BSDTHREAD_REGISTER => {
+                if !is_native {
+                    return Ok(0);
+                }
+                *proc.pthread_reg.lock() = PthreadRegistration {
+                    threadstart: frame.arg0_rdi,
+                    wqthread: frame.arg1_rsi,
+                    pthsize: frame.arg2_rdx as u32,
+                    stack_addr_hint: 0x0000_7000_0000_0000,
+                    targetconc_ptr: frame.arg3_r10,
+                    dispatchqueue_offset: frame.arg5_r9 as u32,
+                };
+                if frame.arg3_r10 != 0 && (frame.arg4_r8 as usize) >= 0x2c {
+                    let hint: u64 = 0x0000_7000_0000_0000;
+                    let _ = proc
+                        .task
+                        .vm
+                        .lock()
+                        .write_user_bytes(frame.arg3_r10 + 0x24, &hint.to_le_bytes());
+                }
+                Ok(0x4000_00DF)
+            }
+            SYS_WORKQ_OPEN => Ok(proc.psynch.workq_open()),
+            SYS_WORKQ_KERNRETURN => proc.psynch.workq_kernreturn(
+                frame.arg0_rdi as i32,
+                frame.arg1_rsi,
+                frame.arg2_rdx as i32,
+                frame.arg3_r10 as i32,
+            ),
+            SYS_BSDTHREAD_CTL | SYS_KQUEUE_WORKLOOP_CTL => Ok(0),
+            SYS_WORK_INTERVAL_CTL => Err(Errno::Enotsup),
+
+            SYS_PSYNCH_MUTEXWAIT => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                let bits = proc.psynch.mutex_wait(
+                    frame.arg0_rdi,
+                    frame.arg1_rsi as u32,
+                    frame.arg2_rdx as u32,
+                    tid,
+                );
+                Ok(bits as i64)
+            }
+            SYS_PSYNCH_MUTEXDROP => {
+                let (bits, _woken) = proc.psynch.mutex_drop(
+                    frame.arg0_rdi,
+                    frame.arg1_rsi as u32,
+                    frame.arg2_rdx as u32,
+                );
+                Ok(bits as i64)
+            }
+            SYS_PSYNCH_CVBROAD => {
+                let (ret, _) = proc.psynch.cv_wake(frame.arg0_rdi, true);
+                Ok(ret as i64)
+            }
+            SYS_PSYNCH_CVSIGNAL => {
+                let (ret, _) = proc.psynch.cv_wake(frame.arg0_rdi, false);
+                Ok(ret as i64)
+            }
+            SYS_PSYNCH_CVWAIT => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                let _ = proc.psynch.cv_wait(frame.arg0_rdi, tid);
+                Ok(0)
+            }
+            SYS_PSYNCH_CVCLRPREPOST => Ok(proc.psynch.cv_clear_prepost(frame.arg0_rdi) as i64),
+            SYS_PSYNCH_RW_RDLOCK => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                Ok(proc.psynch.rw_lock(frame.arg0_rdi, frame.arg1_rsi as u32, false, tid) as i64)
+            }
+            SYS_PSYNCH_RW_WRLOCK => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                Ok(proc.psynch.rw_lock(frame.arg0_rdi, frame.arg1_rsi as u32, true, tid) as i64)
+            }
+            SYS_PSYNCH_RW_UNLOCK | SYS_PSYNCH_RW_UNLOCK2 => {
+                Ok(proc.psynch.rw_unlock(frame.arg0_rdi, frame.arg1_rsi as u32) as i64)
+            }
+            297..=300 => Ok(0),
+            SYS_ULOCK_WAIT_BSD | SYS_ULOCK_WAKE_BSD | SYS_ULOCK_WAIT2_BSD => Ok(0),
+
+            SYS_PTHREAD_KILL | SYS_DISABLE_THREADSIGNAL | SYS_PTHREAD_MARKCANCEL => Ok(0),
+            SYS_PTHREAD_CANCELED => {
+                if frame.arg0_rdi == 0 {
+                    Err(Errno::Einval)
+                } else {
+                    Ok(0)
+                }
+            }
+            SYS_PTHREAD_SIGMASK => {
+                let how = frame.arg0_rdi as i32;
+                let set_uptr = frame.arg1_rsi;
+                let oset_uptr = frame.arg2_rdx;
+                let prev = proc.signals.lock().blocked_mask;
+                if set_uptr != 0 {
+                    let b = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(set_uptr, 4)
+                        .map_err(Errno::from_kern_return)?;
+                    let mask = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    let mut sigs = proc.signals.lock();
+                    match how {
+                        1 => sigs.blocked_mask |= mask,
+                        2 => sigs.blocked_mask &= !mask,
+                        3 => sigs.blocked_mask = mask,
+                        _ => return Err(Errno::Einval),
+                    }
+                }
+                if oset_uptr != 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(oset_uptr, &prev.to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+            SYS_SIGALTSTACK => {
+                if frame.arg1_rsi != 0 {
+                    let mut oss = [0u8; 24];
+                    oss[16..20].copy_from_slice(&4i32.to_le_bytes()); // SS_DISABLE
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(frame.arg1_rsi, &oss)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+            SYS_SIGPENDING => {
+                if frame.arg0_rdi != 0 {
+                    let p = proc.signals.lock().pending_mask;
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(frame.arg0_rdi, &p.to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+
+            SYS_CSOPS | SYS_CSOPS_AUDITTOKEN => {
+                let op = frame.arg1_rsi as u32;
+                let uaddr = frame.arg2_rdx;
+                let usize_b = frame.arg3_r10 as usize;
+                match op {
+                    0 => {
+                        if uaddr != 0 && usize_b >= 4 {
+                            let flags: u32 = 0x2400_0001; // CS_VALID | CS_PLATFORM_BINARY | CS_SIGNED
+                            proc.task
+                                .vm
+                                .lock()
+                                .write_user_bytes(uaddr, &flags.to_le_bytes())
+                                .map_err(Errno::from_kern_return)?;
+                        }
+                        Ok(0)
+                    }
+                    5 => {
+                        if uaddr != 0 && usize_b > 0 {
+                            proc.task
+                                .vm
+                                .lock()
+                                .write_user_bytes(uaddr, &vec![0u8; usize_b.min(20)])
+                                .map_err(Errno::from_kern_return)?;
+                        }
+                        Ok(0)
+                    }
+                    17 => {
+                        if uaddr != 0 && usize_b >= 4 {
+                            proc.task
+                                .vm
+                                .lock()
+                                .write_user_bytes(uaddr, &1u32.to_le_bytes())
+                                .map_err(Errno::from_kern_return)?;
+                        }
+                        Ok(0)
+                    }
+                    7 | 8 | 11 | 14 | 16 => Err(Errno::Einval),
+                    _ => {
+                        if uaddr != 0 && usize_b > 0 {
+                            let _ = proc
+                                .task
+                                .vm
+                                .lock()
+                                .write_user_bytes(uaddr, &vec![0u8; usize_b.min(64)]);
+                        }
+                        Ok(0)
+                    }
+                }
+            }
+            SYS_CSRCTL => {
+                if frame.arg0_rdi == 1 && frame.arg1_rsi != 0 && (frame.arg2_rdx as usize) >= 4 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(frame.arg1_rsi, &0u32.to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+            380..=390 | 424..=426 => Ok(0),
+            538 | 539 => {
+                // `task_inspect_for_pid` (#538) / `task_read_for_pid` (#539): write task port to `*t` (%rdx)
+                if frame.arg2_rdx != 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(frame.arg2_rdx, &proc.task_self_port.raw().to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
+            }
+            SYS_GETHOSTUUID => {
+                let uuid: [u8; 16] = [
+                    0x52, 0x58, 0x4E, 0x55, 0x15, 0x02, 0x40, 0x00, 0x80, 0x00, 0x00, 0x11, 0x22,
+                    0x33, 0x44, 0x55,
+                ];
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(frame.arg0_rdi, &uuid)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(0)
+            }
+            SYS_KDEBUG_TYPEFILTER => Err(Errno::Einval),
+            SYS_KDEBUG_TRACE_STRING | SYS_KDEBUG_TRACE64 | SYS_KDEBUG_TRACE => Ok(0),
+            SYS_SHM_OPEN => Err(Errno::Enoent),
+            SYS_NECP_OPEN
+            | SYS_NECP_CLIENT_ACTION
+            | SYS_NECP_MATCH_POLICY
+            | SYS_NECP_SESSION_OPEN
+            | SYS_NECP_SESSION_ACTION => Err(Errno::Enosys),
+            SYS_IOPOLICYSYS
+            | SYS_PROCESS_POLICY
+            | SYS_LEDGER
+            | SYS_AUDITON
+            | SYS_GETAUID
+            | SYS_GETAUDIT_ADDR
+            | SYS_AUDIT_SESSION_SELF
+            | SYS_KAS_INFO
+            | SYS_MEMORYSTATUS_CONTROL
+            | SYS_MEMORYSTATUS_GET_LEVEL
+            | SYS_MEMORYSTATUS_AVAILABLE_MEMORY
+            | SYS_TELEMETRY
+            | SYS_PROC_UUID_POLICY
+            | SYS_SFI_CTL
+            | SYS_COALITION
+            | SYS_COALITION_INFO
+            | SYS_PROC_TRACE_LOG
+            | SYS_PERSONA
+            | SYS_REGISTER_UEXC_HANDLER
+            | SYS_NET_QOS_GUIDELINE
+            | SYS_OS_FAULT_WITH_PAYLOAD
+            | SYS_LOG_DATA
+            | SYS_OBJC_BP_ASSIST_CFG_NP
+            | SYS_DEBUG_SYSCALL_REJECT
+            | SYS_DEBUG_SYSCALL_REJECT_CONFIG
+            | SYS_RECORD_SYSTEM_EVENT
+            | SYS_THREAD_SELFCOUNTS => Ok(0),
+
+                _ => {
+                    handled = false;
+                    Ok(0)
+                }
+            }
+        })();
+        if handled { Some(res) } else { None }
+    }
+}

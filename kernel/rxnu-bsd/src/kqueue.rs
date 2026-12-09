@@ -18,6 +18,13 @@ pub const EVFILT_PROC: i16 = -5;
 pub const EVFILT_TIMER: i16 = -7;
 pub const EVFILT_MACHPORT: i16 = -8;
 pub const EVFILT_USER: i16 = -10;
+pub const EVFILT_WORKLOOP: i16 = -17;
+
+pub const NOTE_WL_THREAD_REQUEST: u32 = 0x0000_0001;
+pub const NOTE_WL_SYNC_WAIT: u32 = 0x0000_0004;
+pub const NOTE_WL_SYNC_WAKE: u32 = 0x0000_0008;
+pub const NOTE_WL_END_OWNERSHIP: u32 = 0x0000_0010;
+pub const MACH_RCV_MSG_FFLAG: u32 = 0x0000_0002;
 
 pub const EV_ADD: u16 = 0x0001;
 pub const EV_DELETE: u16 = 0x0002;
@@ -177,6 +184,7 @@ struct Knote {
     udata: u64,
     fflags: u32,
     data: i64,
+    ext: [u64; 4],
     triggered: bool,
     enabled: bool,
 }
@@ -252,14 +260,28 @@ impl KqueueInstance {
                     udata: ch.udata,
                     fflags: ch.fflags & !NOTE_TRIGGER,
                     data: ch.data,
+                    ext: ch.ext,
                     triggered: is_timer,
                     enabled: true,
                 });
                 entry.flags = ch.flags;
                 entry.qos = ch.qos;
                 entry.udata = ch.udata;
+                entry.fflags = ch.fflags & !NOTE_TRIGGER;
+                entry.ext = ch.ext;
                 if (ch.flags & EV_ENABLE) != 0 {
                     entry.enabled = true;
+                }
+            }
+            if ch.filter == EVFILT_WORKLOOP {
+                if let Some(kn) = g.get_mut(&key) {
+                    if (ch.fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_SYNC_WAKE)) != 0 {
+                        kn.triggered = true;
+                        kn.fflags = ch.fflags;
+                    }
+                    if (ch.fflags & NOTE_WL_END_OWNERSHIP) != 0 {
+                        kn.triggered = false;
+                    }
                 }
             }
             if ch.filter == EVFILT_USER && (ch.fflags & NOTE_TRIGGER) != 0 {
@@ -323,12 +345,15 @@ impl KqueueInstance {
                 // Dynamically check `EVFILT_MACHPORT` pending queue depth in `IpcSpace`!
                 if kn.filter == EVFILT_MACHPORT {
                     let pname = PortName(kn.ident as u32);
-                    if let Ok(port) = ipc.lookup_receive_or_send(pname) {
-                        let pending = port.pending_messages();
-                        if pending > 0 {
-                            kn.data = pending as i64;
-                            kn.triggered = true;
-                        }
+                    let pending = ipc
+                        .pending_messages_on_port_or_pset(pname)
+                        .or_else(|_| ipc.lookup_receive_or_send(pname).map(|p| p.pending_messages()))
+                        .unwrap_or(0);
+                    if pending > 0 {
+                        kn.data = pending as i64;
+                        kn.triggered = true;
+                    } else {
+                        kn.triggered = false;
                     }
                 }
 
@@ -345,10 +370,10 @@ impl KqueueInstance {
                     fflags: kn.fflags,
                     xflags: 0,
                     data: kn.data,
-                    ext: [0; 4],
+                    ext: kn.ext,
                 });
 
-                if (kn.flags & EV_CLEAR) != 0 || kn.filter == EVFILT_MACHPORT || kn.filter == EVFILT_USER {
+                if (kn.flags & EV_CLEAR) != 0 || kn.filter == EVFILT_MACHPORT || kn.filter == EVFILT_USER || kn.filter == EVFILT_WORKLOOP {
                     kn.triggered = false;
                 }
                 if (kn.flags & EV_DISPATCH) != 0 {

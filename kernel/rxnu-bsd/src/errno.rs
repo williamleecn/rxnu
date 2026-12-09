@@ -17,6 +17,7 @@ pub enum Errno {
     Enomem = 12,
     Eacces = 13,
     Efault = 14,
+    Ebusy = 16,
     Eexist = 17,
     Enodev = 19,
     Enotdir = 20,
@@ -44,7 +45,9 @@ pub enum Errno {
     Eloop = 62,
     Enametoolong = 63,
     Ehostunreach = 65,
+    Enotempty = 66,
     Enosys = 78,
+    Ebadarch = 86,
     Enoattr = 93,
 }
 

@@ -12,16 +12,20 @@ members = [
     "kernel/rxnu-rkext-loader",
     "kernel/rxnu-storage",
     "kernel/rxnu-apfs",
+    "kernel/rxnu-fat32",
+    "kernel/rxnu-launchd",
     "kernel/rxnu-net",
     "kernel/rxnu-crypto",
     "kernel/rxnu-bsd",
     "kernel/rxnu-kernel",
     "drivers/bus-pcie",
     "drivers/bus-xhci",
+    "drivers/drv-usb-storage",
     "drivers/drv-gop-fb",
     "drivers/drv-q35-ahci-rkext",
     "drivers/drv-virtio-net",
     "drivers/drv-intel-e1000e",
+    "drivers/drv-intel-igc",
     "drivers/drv-hid-input",
     "drivers/drv-nvme",
     "tools/elf2macho",
@@ -31,7 +35,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "4.0.0"
+version = "5.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

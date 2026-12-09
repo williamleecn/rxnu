@@ -1,0 +1,13 @@
+[package]
+name = "drv-intel-igc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% Safe Rust (#![forbid(unsafe_code)]) Intel I225/I226 (igc) 2.5GbE PCIe Ethernet Driver"
+
+[dependencies]
+bus-pcie = { path = "../bus-pcie" }
+rio-kit = { path = "../../kernel/rio-kit" }
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-mach = { path = "../../kernel/rxnu-mach" }
+rxnu-osserialize = { path = "../../kernel/rxnu-osserialize" }

@@ -1,6 +1,6 @@
 [package]
 name = "rxnu-crypto"
-version = "3.0.0"
+version.workspace = true
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

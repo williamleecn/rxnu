@@ -1,0 +1,346 @@
+//! Stage M29 (`v4.3.0`) — Mach Port Sets (`xnu/osfmk/ipc/ipc_pset.c`), Lifecycle Notifications
+//! (`MACH_NOTIFY_NO_SENDERS = 70`, `MACH_NOTIFY_SEND_ONCE = 71`, `MACH_NOTIFY_DEAD_NAME = 72` per
+//! `xnu/osfmk/ipc/ipc_notify.c`), and 32-byte `AuditToken` (`audit_token_t`).
+
+use crate::wire::NDR_RECORD_X86_64;
+use crate::{IpcPort, IpcSpace, KernReturn, MachMessage, PortEntry, PortName, MACH_PORT_NULL};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+pub const MACH_PORT_RIGHT_SEND: u32 = 0;
+pub const MACH_PORT_RIGHT_RECEIVE: u32 = 1;
+pub const MACH_PORT_RIGHT_SEND_ONCE: u32 = 2;
+pub const MACH_PORT_RIGHT_PORT_SET: u32 = 3;
+pub const MACH_PORT_RIGHT_DEAD_NAME: u32 = 4;
+
+pub const MACH_PORT_TYPE_PORT_SET: u32 = 0x0008_0000;
+
+pub const MACH_NOTIFY_FIRST: i32 = 64;
+pub const MACH_NOTIFY_PORT_DELETED: i32 = 65;
+pub const MACH_NOTIFY_SEND_POSSIBLE: i32 = 66;
+pub const MACH_NOTIFY_PORT_DESTROYED: i32 = 69;
+pub const MACH_NOTIFY_NO_SENDERS: i32 = 70;
+pub const MACH_NOTIFY_SEND_ONCE: i32 = 71;
+pub const MACH_NOTIFY_DEAD_NAME: i32 = 72;
+
+static NEXT_AUDIT_PIDVERSION: AtomicU32 = AtomicU32::new(1);
+
+/// 32-byte Darwin `audit_token_t` (`[auid, euid, egid, ruid, rgid, pid, asid, pidversion]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditToken {
+    pub vals: [u32; 8],
+}
+
+impl Default for AuditToken {
+    fn default() -> Self {
+        Self { vals: [0; 8] }
+    }
+}
+
+impl AuditToken {
+    pub fn for_task(pid: u32, uid: u32, gid: u32) -> Self {
+        let pv = NEXT_AUDIT_PIDVERSION.fetch_add(1, Ordering::Relaxed);
+        Self {
+            vals: [uid, uid, gid, uid, gid, pid, 100_000, pv],
+        }
+    }
+
+    pub fn to_le_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, &w) in self.vals.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Synthesizes a 12-byte MIG body (`[NDR_record_t (8B), arg_u32 (4B)]`) for `MACH_NOTIFY_NO_SENDERS` (`not_count`)
+/// or `MACH_NOTIFY_DEAD_NAME` (`not_port`), yielding a 36-byte total Mach notification message (`24B hdr + 12B body`).
+pub fn build_mach_notify_message(notify_id: i32, arg_u32: u32) -> MachMessage {
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(&NDR_RECORD_X86_64);
+    body.extend_from_slice(&arg_u32.to_le_bytes());
+    MachMessage {
+        msgh_bits: 0x12, // MACH_MSG_TYPE_MOVE_SEND_ONCE local right
+        msgh_id: notify_id,
+        remote_port: PortName::NULL,
+        local_port: PortName::NULL,
+        payload: body,
+    }
+}
+
+impl IpcPort {
+    /// Registers a `MACH_NOTIFY_NO_SENDERS` (`70`) send-once target on `self` (`xnu/osfmk/ipc/ipc_notify.c`).
+    /// Returns any superseded notification port. If `send_right_holders == 0` and `mscount == 0` (or `>= make_send_count`),
+    /// fires immediately!
+    pub fn register_no_senders_notify(
+        &self,
+        notify_port: Arc<IpcPort>,
+        mscount: u32,
+    ) -> Option<Arc<IpcPort>> {
+        let prev = self
+            .no_senders_notify
+            .lock()
+            .replace((Arc::clone(&notify_port), mscount))
+            .map(|(p, _)| p);
+        if self.send_right_holders.load(Ordering::Acquire) == 0 {
+            if let Some((np, msc)) = self.no_senders_notify.lock().take() {
+                let _ = np.enqueue_message(build_mach_notify_message(
+                    MACH_NOTIFY_NO_SENDERS,
+                    msc.max(1),
+                ));
+            }
+        }
+        prev
+    }
+
+    /// Registers a `MACH_NOTIFY_DEAD_NAME` (`72`) watcher `(notify_port, watched_name)` on `self`.
+    pub fn register_dead_name_watcher(
+        &self,
+        notify_port: Arc<IpcPort>,
+        watched_name: PortName,
+    ) -> Option<Arc<IpcPort>> {
+        if !self.is_active() {
+            let _ = notify_port.enqueue_message(build_mach_notify_message(
+                MACH_NOTIFY_DEAD_NAME,
+                watched_name.raw(),
+            ));
+            return None;
+        }
+        let mut g = self.dead_name_watchers.lock();
+        let mut old = None;
+        if let Some(pos) = g.iter().position(|(_, wn)| *wn == watched_name) {
+            old = Some(g.remove(pos).0);
+        }
+        g.push((notify_port, watched_name));
+        old
+    }
+
+    pub(crate) fn fire_no_senders_if_registered(&self) {
+        let taken = self.no_senders_notify.lock().take();
+        if let Some((np, msc)) = taken {
+            let _ = np.enqueue_message(build_mach_notify_message(
+                MACH_NOTIFY_NO_SENDERS,
+                msc.max(1),
+            ));
+        }
+    }
+
+    /// Marks the receive right destroyed (`active = false`) and broadcasts `MACH_NOTIFY_DEAD_NAME` (`72`)
+    /// to every registered dead-name watcher!
+    pub(crate) fn mark_receive_dead_and_notify(&self) {
+        let was_active = self.active.swap(false, Ordering::AcqRel);
+        if was_active {
+            let watchers: Vec<(Arc<IpcPort>, PortName)> =
+                core::mem::take(&mut *self.dead_name_watchers.lock());
+            for (np, watched_name) in watchers {
+                let _ = np.enqueue_message(build_mach_notify_message(
+                    MACH_NOTIFY_DEAD_NAME,
+                    watched_name.raw(),
+                ));
+            }
+        }
+    }
+}
+
+impl IpcSpace {
+    /// Allocates a new Mach Port Set (`MACH_PORT_RIGHT_PORT_SET = 3`, `xnu/osfmk/ipc/ipc_pset.c`).
+    pub fn allocate_port_set(&mut self) -> PortName {
+        let dummy_port = IpcPort::new_message_queue();
+        self.alloc_slot(PortEntry {
+            port: dummy_port,
+            send_urefs: 0,
+            send_once_urefs: 0,
+            has_receive: false,
+            is_port_set: true,
+            pset_members: Vec::new(),
+            pset_rr_cursor: 0,
+        })
+    }
+
+    /// Inserts `member` receive right into `pset` (`#22 _kernelrpc_mach_port_insert_member_trap`).
+    pub fn insert_pset_member(&mut self, member: PortName, pset: PortName) -> Result<(), KernReturn> {
+        let m_idx = member.slot_index().ok_or(KernReturn::InvalidName)?;
+        let m_slot = self.slots.get(m_idx).ok_or(KernReturn::InvalidName)?;
+        if m_slot.generation != member.generation() {
+            return Err(KernReturn::InvalidName);
+        }
+        let m_ent = m_slot.entry.as_ref().ok_or(KernReturn::InvalidName)?;
+        if !m_ent.has_receive || m_ent.is_port_set {
+            return Err(KernReturn::InvalidRight);
+        }
+
+        let p_idx = pset.slot_index().ok_or(KernReturn::InvalidName)?;
+        let p_slot = self.slots.get_mut(p_idx).ok_or(KernReturn::InvalidName)?;
+        if p_slot.generation != pset.generation() {
+            return Err(KernReturn::InvalidName);
+        }
+        let p_ent = p_slot.entry.as_mut().ok_or(KernReturn::InvalidName)?;
+        if !p_ent.is_port_set {
+            return Err(KernReturn::InvalidRight);
+        }
+        if !p_ent.pset_members.contains(&member) {
+            p_ent.pset_members.push(member);
+        }
+        Ok(())
+    }
+
+    /// Extracts `member` from `pset` (`#23 _kernelrpc_mach_port_extract_member_trap`).
+    pub fn extract_pset_member(&mut self, member: PortName, pset: PortName) -> Result<(), KernReturn> {
+        let p_idx = pset.slot_index().ok_or(KernReturn::InvalidName)?;
+        let p_slot = self.slots.get_mut(p_idx).ok_or(KernReturn::InvalidName)?;
+        if p_slot.generation != pset.generation() {
+            return Err(KernReturn::InvalidName);
+        }
+        let p_ent = p_slot.entry.as_mut().ok_or(KernReturn::InvalidName)?;
+        if !p_ent.is_port_set {
+            return Err(KernReturn::InvalidRight);
+        }
+        let before = p_ent.pset_members.len();
+        p_ent.pset_members.retain(|&m| m != member);
+        if p_ent.pset_members.len() == before {
+            return Err(KernReturn::InvalidArgument);
+        }
+        Ok(())
+    }
+
+    /// Moves `member` to `after_pset` (or removes from all Port Sets if `after_pset == MACH_PORT_NULL`)
+    /// per `#20 _kernelrpc_mach_port_move_member_trap`.
+    pub fn move_pset_member(&mut self, member: PortName, after_pset: PortName) -> Result<(), KernReturn> {
+        let m_idx = member.slot_index().ok_or(KernReturn::InvalidName)?;
+        let m_slot = self.slots.get(m_idx).ok_or(KernReturn::InvalidName)?;
+        if m_slot.generation != member.generation() {
+            return Err(KernReturn::InvalidName);
+        }
+        let m_ent = m_slot.entry.as_ref().ok_or(KernReturn::InvalidName)?;
+        if !m_ent.has_receive || m_ent.is_port_set {
+            return Err(KernReturn::InvalidRight);
+        }
+
+        for slot in &mut self.slots {
+            if let Some(ref mut e) = slot.entry {
+                if e.is_port_set {
+                    e.pset_members.retain(|&m| m != member);
+                }
+            }
+        }
+        if after_pset.raw() != MACH_PORT_NULL {
+            self.insert_pset_member(member, after_pset)?;
+        }
+        Ok(())
+    }
+
+    /// Returns total queued Mach messages across either a single receive port OR all active members of a Port Set!
+    pub fn pending_messages_on_port_or_pset(&self, name: PortName) -> Result<usize, KernReturn> {
+        let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
+        let slot = self.slots.get(idx).ok_or(KernReturn::InvalidName)?;
+        if slot.generation != name.generation() {
+            return Err(KernReturn::InvalidName);
+        }
+        let entry = slot.entry.as_ref().ok_or(KernReturn::InvalidName)?;
+        if entry.is_port_set {
+            let mut sum = 0usize;
+            for &m in &entry.pset_members {
+                if let Ok(p) = self.lookup_receive_or_send(m) {
+                    sum += p.pending_messages();
+                }
+            }
+            Ok(sum)
+        } else if entry.has_receive {
+            Ok(entry.port.pending_messages())
+        } else {
+            Err(KernReturn::InvalidRight)
+        }
+    }
+
+    /// Dequeues one message from a receive port OR round-robins across members of a Port Set,
+    /// returning `(MachMessage, actual_member_port_name, port_context)`!
+    pub fn try_recv_from_port_or_pset(
+        &mut self,
+        recv_or_pset: PortName,
+    ) -> Result<Option<(MachMessage, PortName, u64)>, KernReturn> {
+        let idx = recv_or_pset.slot_index().ok_or(KernReturn::InvalidName)?;
+        let (is_pset, members, cursor) = {
+            let slot = self.slots.get(idx).ok_or(KernReturn::InvalidName)?;
+            if slot.generation != recv_or_pset.generation() {
+                return Err(KernReturn::InvalidName);
+            }
+            let entry = slot.entry.as_ref().ok_or(KernReturn::InvalidName)?;
+            if entry.is_port_set {
+                (true, entry.pset_members.clone(), entry.pset_rr_cursor)
+            } else if entry.has_receive {
+                (false, vec![recv_or_pset], 0)
+            } else {
+                return Err(KernReturn::InvalidRight);
+            }
+        };
+
+        if members.is_empty() {
+            return Ok(None);
+        }
+
+        let n = members.len();
+        for step in 0..n {
+            let m_pos = (cursor + step) % n;
+            let m_name = members[m_pos];
+            let Some(m_idx) = m_name.slot_index() else {
+                continue;
+            };
+            let Some(m_slot) = self.slots.get(m_idx) else {
+                continue;
+            };
+            if m_slot.generation != m_name.generation() {
+                continue;
+            }
+            let Some(ref m_ent) = m_slot.entry else {
+                continue;
+            };
+            if !m_ent.has_receive {
+                continue;
+            }
+            if let Some(mut msg) = m_ent.port.dequeue_message() {
+                let ctx = m_ent.port.context();
+                if msg.remote_port == PortName::NULL {
+                    msg.remote_port = m_name;
+                }
+                if is_pset {
+                    if let Some(ref mut p_ent) = self.slots[idx].entry {
+                        p_ent.pset_rr_cursor = (m_pos + 1) % n;
+                    }
+                }
+                return Ok(Some((msg, m_name, ctx)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// MIG `3213` `mach_port_request_notification(task, name, msgid, sync, notify_port)`.
+    pub fn request_port_notification(
+        &mut self,
+        target_name: PortName,
+        msgid: i32,
+        sync: u32,
+        notify_name: PortName,
+    ) -> Result<Option<PortName>, KernReturn> {
+        let notify_port = self.lookup_receive_or_send(notify_name)?;
+        let target_port = self.lookup_receive_or_send(target_name)?;
+        let prev_opt = match msgid {
+            MACH_NOTIFY_NO_SENDERS => Some(target_port.register_no_senders_notify(notify_port, sync)),
+            MACH_NOTIFY_DEAD_NAME => {
+                Some(target_port.register_dead_name_watcher(notify_port, target_name))
+            }
+            MACH_NOTIFY_PORT_DESTROYED | MACH_NOTIFY_SEND_ONCE | MACH_NOTIFY_PORT_DELETED => None,
+            _ => return Err(KernReturn::InvalidArgument),
+        };
+        if let Some(Some(prev_port)) = prev_opt {
+            if prev_port.is_active() {
+                if let Ok(pn) = self.insert_send_right(prev_port) {
+                    return Ok(Some(pn));
+                }
+            }
+        }
+        Ok(None)
+    }
+}

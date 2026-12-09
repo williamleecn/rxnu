@@ -21,13 +21,17 @@ bus-xhci = { path = "../../drivers/bus-xhci" }
 drv-gop-fb = { path = "../../drivers/drv-gop-fb" }
 drv-hid-input = { path = "../../drivers/drv-hid-input" }
 drv-intel-e1000e = { path = "../../drivers/drv-intel-e1000e" }
+drv-intel-igc = { path = "../../drivers/drv-intel-igc" }
 drv-nvme = { path = "../../drivers/drv-nvme" }
+drv-usb-storage = { path = "../../drivers/drv-usb-storage" }
 drv-virtio-net = { path = "../../drivers/drv-virtio-net" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-bsd = { path = "../rxnu-bsd" }
 rxnu-crypto = { path = "../rxnu-crypto" }
+rxnu-fat32 = { path = "../rxnu-fat32" }
 rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-launchd = { path = "../rxnu-launchd" }
 rxnu-mach = { path = "../rxnu-mach" }
 rxnu-mig-iokit = { path = "../rxnu-mig-iokit" }
 rxnu-net = { path = "../rxnu-net" }

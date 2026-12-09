@@ -6,7 +6,7 @@ use crate::HalError;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_boot_proto::{
-    PhysMemKind, PhysMemRegion, RustBootInfo, COMM_PAGE64_BASE_ADDR, MAX_PHYS_MEM_REGIONS,
+    PhysMemRegion, RustBootInfo, COMM_PAGE64_BASE_ADDR, MAX_PHYS_MEM_REGIONS,
     PHYS_DIRECT_MAP_BASE,
 };
 
@@ -65,28 +65,12 @@ impl FrameAllocInner {
     }
 
     fn init(&mut self, boot_info: &RustBootInfo) {
+        let _ = MIN_ALLOC_PHYS_ADDR;
         self.direct_map_limit = boot_info.phys_direct_map_limit;
-        for r in boot_info.mem_regions() {
-            if r.kind != PhysMemKind::Usable {
-                continue;
-            }
-            let start = ((r.phys_start.max(MIN_ALLOC_PHYS_ADDR)) + 0xFFF) & !0xFFFu64;
-            let end = (r.phys_end() & !0xFFFu64).min(self.direct_map_limit);
-            if end <= start {
-                continue;
-            }
-            if self.region_count < self.regions.len() {
-                let sz = end - start;
-                self.regions[self.region_count] = PhysMemRegion {
-                    phys_start: start,
-                    size_bytes: sz,
-                    kind: PhysMemKind::Usable,
-                    reserved: 0,
-                };
-                self.total_managed_frames += (sz / (PAGE_SIZE as u64)) as usize;
-                self.region_count += 1;
-            }
-        }
+        let (norm_regs, cnt, total_frames) = crate::sparse_mm::normalize_sparse_usable_regions(boot_info);
+        self.regions = norm_regs;
+        self.region_count = cnt;
+        self.total_managed_frames = total_frames;
     }
 
     fn alloc_one(&mut self) -> Result<PhysFrame, HalError> {
@@ -635,13 +619,25 @@ impl UserPmap {
     }
 
     pub fn set_perms_4k(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
-        let g = self.inner.lock();
-        unsafe { raw_set_perms_4k_in_pml4(g.pml4_frame.phys_addr(), vaddr, perms) }
+        let pml4_pa = {
+            let g = self.inner.lock();
+            let pa = g.pml4_frame.phys_addr();
+            unsafe { raw_set_perms_4k_in_pml4(pa, vaddr, perms)? };
+            pa
+        };
+        let _ = crate::smp_tlb::shootdown_tlb_for_cr3(pml4_pa, vaddr, 1);
+        Ok(())
     }
 
     pub fn unmap_4k(&self, vaddr: u64) -> Result<u64, HalError> {
-        let g = self.inner.lock();
-        unsafe { raw_unmap_4k_in_pml4(g.pml4_frame.phys_addr(), vaddr) }
+        let (pml4_pa, old_pa) = {
+            let g = self.inner.lock();
+            let pa = g.pml4_frame.phys_addr();
+            let old = unsafe { raw_unmap_4k_in_pml4(pa, vaddr)? };
+            (pa, old)
+        };
+        let _ = crate::smp_tlb::shootdown_tlb_for_cr3(pml4_pa, vaddr, 1);
+        Ok(old_pa)
     }
 
     pub fn translate(&self, vaddr: u64) -> Option<u64> {
@@ -694,9 +690,12 @@ pub fn active_cr3() -> u64 {
 pub fn switch_cr3(pml4_phys: u64) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
-        if pml4_phys != 0 && active_cr3() != pml4_phys {
-            unsafe {
-                core::arch::asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
+        if pml4_phys != 0 {
+            crate::smp_tlb::record_cpu_active_cr3(crate::smp_tlb::current_cpu_slot(), pml4_phys);
+            if active_cr3() != pml4_phys {
+                unsafe {
+                    core::arch::asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
+                }
             }
         }
     }

@@ -1,0 +1,17 @@
+[package]
+name = "drv-usb-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% Safe Rust (#![forbid(unsafe_code)]) USB 3.x Mass Storage Bulk-Only Transport (BOT 1.0) & SCSI SBC-3 Block Driver"
+
+[dependencies]
+bus-xhci = { path = "../bus-xhci" }
+rio-kit = { path = "../../kernel/rio-kit" }
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-mach = { path = "../../kernel/rxnu-mach" }
+rxnu-osserialize = { path = "../../kernel/rxnu-osserialize" }
+rxnu-storage = { path = "../../kernel/rxnu-storage" }
+
+[dev-dependencies]
+rxnu-fat32 = { path = "../../kernel/rxnu-fat32" }

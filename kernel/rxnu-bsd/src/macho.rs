@@ -345,7 +345,8 @@ pub fn apply_chained_fixups_in_vm(
 }
 
 /// Parses and validates a 64-bit `x86_64` `Mach-O` image (`mach_header_64` + load commands).
-pub fn parse_macho64(bytes: &[u8]) -> BsdResult<ParsedMachO64> {
+pub fn parse_macho64(raw_bytes: &[u8]) -> BsdResult<ParsedMachO64> {
+    let bytes = crate::mach_fat::unwrap_fat_macho_bytes(raw_bytes)?;
     if bytes.len() < 32 {
         return Err(Errno::Enoexec);
     }
