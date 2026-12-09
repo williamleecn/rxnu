@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! `elf2macho` — 100% `#![forbid(unsafe_code)]` Darwin `x86_64` `Mach-O` (`0xFEEDFACF`) linker/converter
-//! and APFS+GPT disk image packager for RXNU Stage M9+:
+//! and APFS+GPT disk image packager for RXNU Stage M9..M26:
 //! - `--mode dylib`: Converts a `rustc` + `ld.lld` PIC ELF64 library into a native `MH_DYLIB` image
 //!   carrying `LC_ID_DYLIB`, `LC_SEGMENT_64` (`__TEXT`, `__DATA`, `__LINKEDIT`), and a ULEB128
 //!   Radix-Trie `LC_DYLD_EXPORTS_TRIE` (`0x80000033`) exporting all global `_`-prefixed symbols.
@@ -11,6 +11,9 @@
 //!   (`0x80000034`, `DYLD_CHAINED_PTR_64 = 2`) chaining both `__imp_<sym>` Binds and `__rebase_<sym>` Rebases!
 //! - `--mode pack-gpt-apfs`: Packs compiled Mach-O files into a CRC32-verified UEFI GPT + 2-level
 //!   Fletcher-64 APFS disk image for live QEMU Q35 SATA AHCI DMA mounting.
+//! - `--mode pack-macos-rootfs --dir <extracted_rootfs> --out <disk.img>`: Packs an extracted macOS
+//!   Base System directory tree (preserving all regular files, permissions, directories, and symbolic links)
+//!   into a `512 MiB` CRC32-verified UEFI GPT + multi-leaf Fletcher-64 APFS rootfs disk image.
 
 use rxnu_apfs::ApfsImageBuilder;
 use rxnu_bsd::macho::{
@@ -23,6 +26,9 @@ use rxnu_storage::build_gpt_disk_with_apfs_partition;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process;
 
 const PT_LOAD: u32 = 1;
@@ -34,6 +40,7 @@ const STT_FUNC: u8 = 2;
 
 const EXE_BASE_VA: u64 = 0x0000_0001_0000_0000;
 const PAGE_SIZE: usize = 4096;
+const MACOS_ROOTFS_DISK_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB GPT+APFS disk
 
 #[derive(Debug, Clone)]
 struct ElfLoadSeg {
@@ -216,10 +223,10 @@ fn emit_dylib_cmd(out: &mut Vec<u8>, cmd: u32, path: &str) {
     let mut buf = vec![0u8; cmdsize];
     buf[0..4].copy_from_slice(&cmd.to_le_bytes());
     buf[4..8].copy_from_slice(&(cmdsize as u32).to_le_bytes());
-    buf[8..12].copy_from_slice(&24u32.to_le_bytes()); // name offset
-    buf[12..16].copy_from_slice(&2u32.to_le_bytes()); // timestamp
-    buf[16..20].copy_from_slice(&0x051E_0000u32.to_le_bytes()); // current_version (1310.0.0)
-    buf[20..24].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // compatibility_version (1.0.0)
+    buf[8..12].copy_from_slice(&24u32.to_le_bytes());
+    buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+    buf[16..20].copy_from_slice(&0x051E_0000u32.to_le_bytes());
+    buf[20..24].copy_from_slice(&0x0001_0000u32.to_le_bytes());
     buf[24..24 + pb.len()].copy_from_slice(pb);
     out.extend_from_slice(&buf);
 }
@@ -275,12 +282,17 @@ fn convert_to_mh_dylib(elf: &ParsedElf64, install_name: &str) -> Result<Vec<u8>,
         (text_vmsize as u64, PAGE_SIZE as u64, vec![0u8; PAGE_SIZE])
     };
 
-    // Collect all global `_`-prefixed functions for `LC_DYLD_EXPORTS_TRIE`!
     let mut exports_owned: Vec<(String, u64)> = Vec::new();
     for sym in &elf.syms {
         let bind = sym.info >> 4;
         let stype = sym.info & 0xF;
-        if sym.shndx != 0 && bind == STB_GLOBAL && stype == STT_FUNC && sym.name.starts_with('_') && !sym.name.starts_with("_ZN") && !sym.name.starts_with("__") {
+        if sym.shndx != 0
+            && bind == STB_GLOBAL
+            && stype == STT_FUNC
+            && sym.name.starts_with('_')
+            && !sym.name.starts_with("_ZN")
+            && !sym.name.starts_with("__")
+        {
             exports_owned.push((sym.name.clone(), sym.value));
         }
     }
@@ -443,7 +455,6 @@ fn convert_to_pie_exe(
         .checked_sub(EXE_BASE_VA)
         .ok_or("Entry symbol below EXE_BASE_VA")?;
 
-    // Discover all `__imp_<sym>` Binds and `__rebase_<target_sym>` Rebases in `__DATA`!
     let mut imports_list: Vec<String> = Vec::new();
     let mut slots_by_off: BTreeMap<usize, ChainedSlot> = BTreeMap::new();
 
@@ -505,7 +516,6 @@ fn convert_to_pie_exe(
         }
     }
 
-    // Encode `DYLD_CHAINED_PTR_64` chains page-by-page across `__DATA`!
     let page_count = data_filesz / PAGE_SIZE;
     let mut page_starts = vec![DYLD_CHAINED_PTR_START_NONE; page_count];
     let mut total_binds = 0usize;
@@ -546,17 +556,15 @@ fn convert_to_pie_exe(
         }
     }
 
-    // Build `LC_DYLD_CHAINED_FIXUPS` payload (`header` + `starts_in_image` + `starts_in_segment` + `imports` + `symbols`)
     let mut cf = vec![0u8; 28];
     let starts_offset = cf.len();
-    // 4 segments: 0=__PAGEZERO, 1=__TEXT, 2=__DATA, 3=__LINKEDIT -> seg_count=4 (4 + 16 = 20 bytes, pad to 24)
     let seg_info_rel_data: u32 = 24;
     cf.extend_from_slice(&4u32.to_le_bytes());
-    cf.extend_from_slice(&0u32.to_le_bytes()); // __PAGEZERO
-    cf.extend_from_slice(&0u32.to_le_bytes()); // __TEXT
-    cf.extend_from_slice(&seg_info_rel_data.to_le_bytes()); // __DATA
-    cf.extend_from_slice(&0u32.to_le_bytes()); // __LINKEDIT
-    cf.extend_from_slice(&0u32.to_le_bytes()); // 8-byte pad
+    cf.extend_from_slice(&0u32.to_le_bytes());
+    cf.extend_from_slice(&0u32.to_le_bytes());
+    cf.extend_from_slice(&seg_info_rel_data.to_le_bytes());
+    cf.extend_from_slice(&0u32.to_le_bytes());
+    cf.extend_from_slice(&0u32.to_le_bytes());
     assert_eq!(cf.len() - starts_offset, seg_info_rel_data as usize);
 
     let seg_struct_start = cf.len();
@@ -576,12 +584,11 @@ fn convert_to_pie_exe(
     }
 
     let imports_offset = cf.len();
-    let mut symbols_pool = vec![0u8]; // leading NUL
+    let mut symbols_pool = vec![0u8];
     for imp_name in &imports_list {
         let name_off = symbols_pool.len() as u32;
         symbols_pool.extend_from_slice(imp_name.as_bytes());
         symbols_pool.push(0);
-        // lib_ordinal = 1 (`LC_LOAD_DYLIB #1`), weak = 0, name_offset in bits 9..32
         let raw_imp: u32 = (name_off << 9) | 1u32;
         cf.extend_from_slice(&raw_imp.to_le_bytes());
     }
@@ -591,7 +598,6 @@ fn convert_to_pie_exe(
         cf.push(0);
     }
 
-    // Fill `dyld_chained_fixups_header`
     cf[0..4].copy_from_slice(&0u32.to_le_bytes());
     cf[4..8].copy_from_slice(&(starts_offset as u32).to_le_bytes());
     cf[8..12].copy_from_slice(&(imports_offset as u32).to_le_bytes());
@@ -695,17 +701,80 @@ fn convert_to_pie_exe(
     Ok(out)
 }
 
+fn walk_host_rootfs_recursive(
+    host_dir: &Path,
+    vfs_prefix: &str,
+    builder: &mut ApfsImageBuilder,
+    file_cnt: &mut usize,
+    symlink_cnt: &mut usize,
+    dir_cnt: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    let rd = fs::read_dir(host_dir)
+        .map_err(|e| format!("Failed to read directory '{}': {}", host_dir.display(), e))?;
+    let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry_res in rd {
+        let entry = entry_res.map_err(|e| format!("Dir entry error: {}", e))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| String::from("Non-UTF8 filename in rootfs"))?;
+        if name == ".DS_Store" {
+            continue;
+        }
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, child_host) in entries {
+        let child_vfs = format!("{}/{}", vfs_prefix, name);
+        let meta = fs::symlink_metadata(&child_host)
+            .map_err(|e| format!("symlink_metadata '{}' failed: {}", child_host.display(), e))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let link_target = fs::read_link(&child_host)
+                .map_err(|e| format!("read_link '{}' failed: {}", child_host.display(), e))?;
+            let target_str = link_target
+                .to_str()
+                .ok_or_else(|| format!("Non-UTF8 symlink target in '{}'", child_host.display()))?;
+            builder.add_symlink(&child_vfs, target_str);
+            *symlink_cnt += 1;
+        } else if ft.is_dir() {
+            builder.add_dir(&child_vfs);
+            *dir_cnt += 1;
+            walk_host_rootfs_recursive(
+                &child_host,
+                &child_vfs,
+                builder,
+                file_cnt,
+                symlink_cnt,
+                dir_cnt,
+                total_bytes,
+            )?;
+        } else if ft.is_file() {
+            let perm = (meta.permissions().mode() & 0o7777) as u16;
+            let bytes = fs::read(&child_host)
+                .map_err(|e| format!("Failed to read '{}': {}", child_host.display(), e))?;
+            *total_bytes += bytes.len() as u64;
+            builder.add_file_with_mode(&child_vfs, perm, bytes);
+            *file_cnt += 1;
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         return Err(String::from(
-            "Usage:\n  elf2macho --mode dylib --install-name <path> --in <in.elf> --out <out.dylib>\n  elf2macho --mode pie-exe --dylib <path> --entry <sym> --in <in.elf> --out <out.macho>\n  elf2macho --mode pack-gpt-apfs --out <disk.img> <vfs_path=host_path>...",
+            "Usage:\n  elf2macho --mode dylib --install-name <path> --in <in.elf> --out <out.dylib>\n  elf2macho --mode pie-exe --dylib <path> --entry <sym> --in <in.elf> --out <out.macho>\n  elf2macho --mode pack-gpt-apfs --out <disk.img> <vfs_path=host_path>...\n  elf2macho --mode pack-macos-rootfs --dir <rootfs_dir> --out <disk.img>",
         ));
     }
 
     let mut mode = String::new();
     let mut in_path = String::new();
     let mut out_path = String::new();
+    let mut rootfs_dir = String::new();
     let mut install_name = String::from("/usr/lib/libSystem.B.dylib");
     let mut dylib_dep = String::from("/usr/lib/libSystem.B.dylib");
     let mut entry_sym = String::from("main");
@@ -725,6 +794,10 @@ fn run() -> Result<(), String> {
             "--out" => {
                 i += 1;
                 out_path = args.get(i).ok_or("Missing --out val")?.clone();
+            }
+            "--dir" => {
+                i += 1;
+                rootfs_dir = args.get(i).ok_or("Missing --dir val")?.clone();
             }
             "--install-name" => {
                 i += 1;
@@ -781,6 +854,56 @@ fn run() -> Result<(), String> {
                 pack_specs.len(),
                 out_path,
                 gpt_disk.len() / 1024
+            );
+        }
+        "pack-macos-rootfs" => {
+            if rootfs_dir.is_empty() || out_path.is_empty() {
+                return Err(String::from(
+                    "pack-macos-rootfs requires --dir <rootfs_dir> and --out <disk.img>",
+                ));
+            }
+            let root_path = Path::new(&rootfs_dir);
+            if !root_path.is_dir() {
+                return Err(format!("Rootfs directory '{}' does not exist", rootfs_dir));
+            }
+            let mut builder = ApfsImageBuilder::new_multilevel("macOSBaseHD", 2400);
+            let mut file_cnt = 0usize;
+            let mut symlink_cnt = 0usize;
+            let mut dir_cnt = 0usize;
+            let mut total_bytes = 0u64;
+            walk_host_rootfs_recursive(
+                root_path,
+                "",
+                &mut builder,
+                &mut file_cnt,
+                &mut symlink_cnt,
+                &mut dir_cnt,
+                &mut total_bytes,
+            )?;
+            let apfs_img = builder.build();
+            let apfs_len = apfs_img.len();
+            let gpt_disk =
+                build_gpt_disk_with_apfs_partition("macOS 15.2 BaseHD", &apfs_img, 2048);
+            drop(apfs_img);
+
+            let mut out_file = fs::File::create(&out_path)
+                .map_err(|e| format!("Failed to create {}: {}", out_path, e))?;
+            out_file
+                .write_all(&gpt_disk)
+                .map_err(|e| format!("Failed to write {}: {}", out_path, e))?;
+            if (gpt_disk.len() as u64) < MACOS_ROOTFS_DISK_BYTES {
+                out_file
+                    .set_len(MACOS_ROOTFS_DISK_BYTES)
+                    .map_err(|e| format!("Failed to set_len on {}: {}", out_path, e))?;
+            }
+            println!(
+                "  [elf2macho] Packed macOS 15.2 rootfs ({} regular files, {} symlinks, {} dirs, {:.2} MiB payload -> {:.2} MiB APFS) into 512 MiB GPT+APFS disk '{}'",
+                file_cnt,
+                symlink_cnt,
+                dir_cnt,
+                (total_bytes as f64) / (1024.0 * 1024.0),
+                (apfs_len as f64) / (1024.0 * 1024.0),
+                out_path
             );
         }
         _ => return Err(format!("Unsupported --mode '{}'", mode)),

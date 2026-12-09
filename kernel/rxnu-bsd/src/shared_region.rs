@@ -95,7 +95,7 @@ impl SharedRegionState {
     #[allow(clippy::too_many_arguments)]
     pub fn map_and_slide_2_np_into(
         &mut self,
-        caller_vm: &TaskVmSpace,
+        caller_vm: &mut TaskVmSpace,
         shared_region_vm: &mut TaskVmSpace,
         fds: &FdTable,
         files_count: u32,

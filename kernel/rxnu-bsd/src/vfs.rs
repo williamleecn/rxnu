@@ -1,24 +1,29 @@
-//! Modular capability-safe VFS (`RamFs` + `UnifiedBufferCache` + mounted `rxnu-apfs` + `KqueueInstance` + `PipeBuffer` + `PtyPair`)
+//! Modular capability-safe VFS (`RamFs` + `UnifiedBufferCache` + Streaming `rxnu-apfs` Overlay +
+//! POSIX Symbolic Links (`<= 16` hops) + `FilePageSource` + `KqueueInstance` + `PipeBuffer` + `PtyPair`)
 //! and per-process `FdTable`.
 
 use crate::errno::{BsdResult, Errno};
 use crate::ipc_tty::{PipeBuffer, PtyPair, TIOCGWINSZ};
-use crate::signal::SignalTable;
-use alloc::sync::Weak;
 use crate::kqueue::KqueueInstance;
 use crate::shared_region::SharedRegionState;
+use crate::signal::SignalTable;
 use crate::ubc::UnifiedBufferCache;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use drv_hid_input::HidEventQueue;
-use rxnu_apfs::ApfsVolume;
+use rxnu_apfs::{ApfsCatalogEntry, ApfsStreamingVolume, ApfsVolume};
 use rxnu_hal::kprint;
 use rxnu_hal::sync::IrqSpinLock;
-use rxnu_mach::vm::TaskVmSpace;
+use rxnu_hal::time::monotonic_ns;
+use rxnu_mach::vm::{
+    alloc_file_page_cache_id, invalidate_global_page_cache_file, FilePageSource, TaskVmSpace,
+};
+use rxnu_mach::KernReturn;
 use rxnu_net::NetStack;
 
 pub const O_RDONLY: i32 = 0x0000;
@@ -26,19 +31,108 @@ pub const O_WRONLY: i32 = 0x0001;
 pub const O_RDWR: i32 = 0x0002;
 pub const O_NONBLOCK: i32 = 0x0004;
 pub const O_APPEND: i32 = 0x0008;
+pub const O_NOFOLLOW: i32 = 0x0100;
 pub const O_CREAT: i32 = 0x0200;
 pub const O_TRUNC: i32 = 0x0400;
+pub const O_SYMLINK: i32 = 0x0020_0000;
 
 pub const SEEK_SET: i32 = 0;
 pub const SEEK_CUR: i32 = 1;
 pub const SEEK_END: i32 = 2;
 
+pub const MAX_SYMLINK_HOPS: usize = 16;
+
+/// `FilePageSource` backed by an in-memory `RamFs` regular file buffer, rotating `cache_id`
+/// and invalidating `GLOBAL_FILE_PAGE_CACHE` whenever the file is mutated.
+pub struct RamFsPageSource {
+    cache_id: Arc<AtomicU64>,
+    buf: Arc<IrqSpinLock<Vec<u8>>>,
+}
+
+impl FilePageSource for RamFsPageSource {
+    fn cache_id(&self) -> u64 {
+        self.cache_id.load(Ordering::Acquire)
+    }
+
+    fn file_len(&self) -> u64 {
+        self.buf.lock().len() as u64
+    }
+
+    fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
+        let g = self.buf.lock();
+        let off = file_offset as usize;
+        if off >= g.len() || dst.is_empty() {
+            return Ok(0);
+        }
+        let take = (g.len() - off).min(dst.len());
+        dst[..take].copy_from_slice(&g[off..off + take]);
+        Ok(take)
+    }
+}
+
+/// Zero-copy `FilePageSource` backed by a read-only `ApfsStreamingVolume` inode (`oid`),
+/// streaming 4 KiB chunks directly from SATA/NVMe into `GLOBAL_FILE_PAGE_CACHE` on `#PF`!
+pub struct StreamingApfsPageSource {
+    cache_id: u64,
+    vol: Arc<IrqSpinLock<ApfsStreamingVolume>>,
+    oid: u64,
+    size_bytes: u64,
+}
+
+impl StreamingApfsPageSource {
+    pub fn new(vol: Arc<IrqSpinLock<ApfsStreamingVolume>>, oid: u64, size_bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            cache_id: alloc_file_page_cache_id(),
+            vol,
+            oid,
+            size_bytes,
+        })
+    }
+
+    pub const fn oid(&self) -> u64 {
+        self.oid
+    }
+}
+
+impl FilePageSource for StreamingApfsPageSource {
+    fn cache_id(&self) -> u64 {
+        self.cache_id
+    }
+
+    fn file_len(&self) -> u64 {
+        self.size_bytes
+    }
+
+    fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
+        self.vol
+            .lock()
+            .stream_read_oid_range(self.oid, file_offset as usize, dst)
+            .map_err(|_| KernReturn::Failure)
+    }
+}
+
 #[derive(Clone)]
 pub enum VfsEntry {
-    RegularFile(String, Arc<IrqSpinLock<Vec<u8>>>),
+    RegularFile {
+        path: String,
+        buf: Arc<IrqSpinLock<Vec<u8>>>,
+        cache_id: Arc<AtomicU64>,
+        mode: u16,
+    },
+    StreamingApfsFile {
+        path: String,
+        source: Arc<StreamingApfsPageSource>,
+        mode: u16,
+    },
+    Symlink {
+        path: String,
+        target: String,
+    },
     Directory(String),
     CharConsole,
     CharNull,
+    CharZero,
+    CharRandom,
     Kqueue(Arc<KqueueInstance>),
     PipeRead(Arc<PipeBuffer>),
     PipeWrite(Arc<PipeBuffer>),
@@ -46,6 +140,13 @@ pub enum VfsEntry {
     PtySlave(Arc<PtyPair>),
     Socket(u32),
     HidDevice(Arc<HidEventQueue>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VfsStatInfo {
+    pub mode: u16,
+    pub ino: u64,
+    pub size: u64,
 }
 
 pub fn normalize_vfs_path(path: &str) -> BsdResult<String> {
@@ -87,11 +188,21 @@ pub fn resolve_cwd_path(cwd: &str, path: &str) -> BsdResult<String> {
     }
 }
 
+fn fnv1a_ino(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 pub struct RamFs {
     files: IrqSpinLock<BTreeMap<String, VfsEntry>>,
     console_capture: IrqSpinLock<Vec<u8>>,
     echo_to_serial: bool,
     interactive_serial_in: AtomicBool,
+    rng_state: AtomicU64,
     pub ubc: UnifiedBufferCache,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
@@ -118,21 +229,41 @@ impl RamFs {
     pub fn new(echo_to_serial: bool) -> Arc<Self> {
         let pty = PtyPair::new();
         let hid = HidEventQueue::new();
-        let net_stack = Arc::new(NetStack::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56], [10, 0, 2, 15]));
+        let net_stack = Arc::new(NetStack::new(
+            [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            [10, 0, 2, 15],
+        ));
         let mut init = BTreeMap::new();
         init.insert(String::from("/"), VfsEntry::Directory(String::from("/")));
-        init.insert(String::from("/dev"), VfsEntry::Directory(String::from("/dev")));
-        init.insert(String::from("/tmp"), VfsEntry::Directory(String::from("/tmp")));
+        init.insert(
+            String::from("/dev"),
+            VfsEntry::Directory(String::from("/dev")),
+        );
+        init.insert(
+            String::from("/tmp"),
+            VfsEntry::Directory(String::from("/tmp")),
+        );
         init.insert(String::from("/dev/console"), VfsEntry::CharConsole);
+        init.insert(String::from("/dev/tty"), VfsEntry::CharConsole);
         init.insert(String::from("/dev/null"), VfsEntry::CharNull);
+        init.insert(String::from("/dev/zero"), VfsEntry::CharZero);
+        init.insert(String::from("/dev/urandom"), VfsEntry::CharRandom);
+        init.insert(String::from("/dev/random"), VfsEntry::CharRandom);
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtyMaster(Arc::clone(&pty)));
-        init.insert(String::from("/dev/ttys000"), VfsEntry::PtySlave(Arc::clone(&pty)));
-        init.insert(String::from("/dev/hid0"), VfsEntry::HidDevice(Arc::clone(&hid)));
+        init.insert(
+            String::from("/dev/ttys000"),
+            VfsEntry::PtySlave(Arc::clone(&pty)),
+        );
+        init.insert(
+            String::from("/dev/hid0"),
+            VfsEntry::HidDevice(Arc::clone(&hid)),
+        );
         Arc::new(Self {
             files: IrqSpinLock::new(init),
             console_capture: IrqSpinLock::new(Vec::new()),
             echo_to_serial,
             interactive_serial_in: AtomicBool::new(false),
+            rng_state: AtomicU64::new(0x6A09_E667_F3BC_C908),
             ubc: UnifiedBufferCache::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
@@ -144,6 +275,23 @@ impl RamFs {
             exited_children: IrqSpinLock::new(BTreeMap::new()),
             proc_signals: IrqSpinLock::new(BTreeMap::new()),
         })
+    }
+
+    pub fn fill_random_bytes(&self, dst: &mut [u8]) {
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let prev = self
+                .rng_state
+                .fetch_add(monotonic_ns() ^ 0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+            let mut z = prev.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let bytes = z.to_le_bytes();
+            let take = (dst.len() - pos).min(8);
+            dst[pos..pos + take].copy_from_slice(&bytes[..take]);
+            pos += take;
+        }
     }
 
     pub fn alloc_proc_slot(&self) -> u64 {
@@ -182,11 +330,18 @@ impl RamFs {
     pub fn format_df_table(&self) -> Vec<u8> {
         let g = self.files.lock();
         let mut file_count = 0usize;
-        let mut total_bytes = 0usize;
+        let mut total_bytes = 0u64;
         for entry in g.values() {
-            if let VfsEntry::RegularFile(_, b) = entry {
-                file_count += 1;
-                total_bytes += b.lock().len();
+            match entry {
+                VfsEntry::RegularFile { buf, .. } => {
+                    file_count += 1;
+                    total_bytes += buf.lock().len() as u64;
+                }
+                VfsEntry::StreamingApfsFile { source, .. } => {
+                    file_count += 1;
+                    total_bytes += source.file_len();
+                }
+                _ => {}
             }
         }
         format!(
@@ -271,6 +426,91 @@ impl RamFs {
         Ok(count)
     }
 
+    /// Mounts a large `ApfsStreamingVolume` (such as the `204.2 MiB` macOS 15.2 Base System)
+    /// into `/Volumes/<VolumeName>` (and optionally overlays `/`) with **zero** upfront file
+    /// data blocks read into RAM!
+    ///
+    /// Returns `(regular_file_count, symlink_count, directory_count)`.
+    pub fn mount_streaming_apfs_volume(
+        &self,
+        vol: Arc<IrqSpinLock<ApfsStreamingVolume>>,
+        mount_as_root_overlay: bool,
+    ) -> BsdResult<(usize, usize, usize)> {
+        let (clean_vol, catalog) = {
+            let vg = vol.lock();
+            let cv = vg.volume_name().replace(' ', "");
+            let cat = vg.export_catalog_entries().map_err(|_| Errno::Eio)?;
+            (cv, cat)
+        };
+
+        let mut reg_cnt = 0usize;
+        let mut sym_cnt = 0usize;
+        let mut dir_cnt = 0usize;
+        let mut g = self.files.lock();
+
+        for item in catalog {
+            match item {
+                ApfsCatalogEntry::Directory { path, .. } => {
+                    dir_cnt += 1;
+                    let vp = format!("/Volumes/{}{}", clean_vol, path);
+                    Self::ensure_parent_dirs(&mut g, &vp);
+                    g.entry(vp.clone())
+                        .or_insert_with(|| VfsEntry::Directory(vp));
+                    if mount_as_root_overlay && path != "/dev" {
+                        Self::ensure_parent_dirs(&mut g, &path);
+                        // If `/tmp` was pre-seeded as an empty Directory, allow rootfs `/tmp -> private/tmp` symlink to replace it,
+                        // or keep Directory if rootfs also has Directory.
+                        g.entry(path.clone())
+                            .or_insert_with(|| VfsEntry::Directory(path));
+                    }
+                }
+                ApfsCatalogEntry::Symlink { path, target, .. } => {
+                    sym_cnt += 1;
+                    let vp = format!("/Volumes/{}{}", clean_vol, path);
+                    Self::ensure_parent_dirs(&mut g, &vp);
+                    g.insert(
+                        vp.clone(),
+                        VfsEntry::Symlink {
+                            path: vp,
+                            target: target.clone(),
+                        },
+                    );
+                    if mount_as_root_overlay && !path.starts_with("/dev/") {
+                        Self::ensure_parent_dirs(&mut g, &path);
+                        g.insert(path.clone(), VfsEntry::Symlink { path, target });
+                    }
+                }
+                ApfsCatalogEntry::RegularFile {
+                    path,
+                    oid,
+                    mode,
+                    size_bytes,
+                } => {
+                    reg_cnt += 1;
+                    let src = StreamingApfsPageSource::new(Arc::clone(&vol), oid, size_bytes);
+                    let vp = format!("/Volumes/{}{}", clean_vol, path);
+                    Self::ensure_parent_dirs(&mut g, &vp);
+                    g.insert(
+                        vp.clone(),
+                        VfsEntry::StreamingApfsFile {
+                            path: vp,
+                            source: Arc::clone(&src),
+                            mode,
+                        },
+                    );
+                    if mount_as_root_overlay && !path.starts_with("/dev/") {
+                        Self::ensure_parent_dirs(&mut g, &path);
+                        g.insert(
+                            path.clone(),
+                            VfsEntry::StreamingApfsFile { path, source: src, mode },
+                        );
+                    }
+                }
+            }
+        }
+        Ok((reg_cnt, sym_cnt, dir_cnt))
+    }
+
     fn ensure_parent_dirs(map: &mut BTreeMap<String, VfsEntry>, norm: &str) {
         let mut acc = String::new();
         let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
@@ -285,23 +525,167 @@ impl RamFs {
         }
     }
 
-    pub fn insert_file(&self, path: &str, contents: Vec<u8>) -> BsdResult<()> {
-        let norm = normalize_vfs_path(path)?;
-        self.ubc.invalidate_file(&norm);
+    /// Resolves `path` inside `map` traversing up to `MAX_SYMLINK_HOPS` (`16`) symbolic links.
+    /// Non-leaf directory symlinks (e.g. `/etc -> private/etc` in `/etc/passwd`) are ALWAYS traversed;
+    /// the final leaf component is traversed iff `follow_leaf == true`.
+    fn resolve_in_map(
+        map: &BTreeMap<String, VfsEntry>,
+        path: &str,
+        follow_leaf: bool,
+    ) -> BsdResult<String> {
+        if path.is_empty() || !path.starts_with('/') {
+            return Err(Errno::Einval);
+        }
+        let mut pending: Vec<String> = path
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .rev()
+            .map(String::from)
+            .collect();
+        let mut resolved: Vec<String> = Vec::new();
+        let mut hops = 0usize;
+
+        while let Some(seg) = pending.pop() {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                let _ = resolved.pop();
+                continue;
+            }
+
+            let is_last = pending.is_empty();
+            let mut cand = String::new();
+            for r in &resolved {
+                cand.push('/');
+                cand.push_str(r);
+            }
+            cand.push('/');
+            cand.push_str(&seg);
+
+            if (!is_last || follow_leaf)
+                && matches!(map.get(&cand), Some(VfsEntry::Symlink { .. }))
+            {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(Errno::Eloop);
+                }
+                let Some(VfsEntry::Symlink { target, .. }) = map.get(&cand) else {
+                    unreachable!()
+                };
+                if target.starts_with('/') {
+                    resolved.clear();
+                }
+                for t_seg in target
+                    .split('/')
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .rev()
+                {
+                    pending.push(String::from(t_seg));
+                }
+            } else {
+                resolved.push(seg);
+            }
+        }
+
+        if resolved.is_empty() {
+            return Ok(String::from("/"));
+        }
+        let mut out = String::new();
+        for r in resolved {
+            out.push('/');
+            out.push_str(&r);
+        }
+        Ok(out)
+    }
+
+    pub fn resolve_path_with_symlinks(&self, path: &str, follow_leaf: bool) -> BsdResult<String> {
+        let g = self.files.lock();
+        Self::resolve_in_map(&g, path, follow_leaf)
+    }
+
+    pub fn insert_symlink(&self, path: &str, target: &str) -> BsdResult<()> {
         let mut g = self.files.lock();
+        let norm = Self::resolve_in_map(&g, path, false)?;
         Self::ensure_parent_dirs(&mut g, &norm);
         g.insert(
             norm.clone(),
-            VfsEntry::RegularFile(norm, Arc::new(IrqSpinLock::new(contents))),
+            VfsEntry::Symlink {
+                path: norm,
+                target: String::from(target),
+            },
         );
         Ok(())
     }
 
-    pub fn mkdir(&self, path: &str) -> BsdResult<()> {
-        let norm = normalize_vfs_path(path)?;
+    pub fn insert_file(&self, path: &str, contents: Vec<u8>) -> BsdResult<()> {
+        self.insert_file_with_mode(path, 0o100755, contents)
+    }
+
+    pub fn insert_file_with_mode(
+        &self,
+        path: &str,
+        mode: u16,
+        contents: Vec<u8>,
+    ) -> BsdResult<()> {
         let mut g = self.files.lock();
+        let norm = Self::resolve_in_map(&g, path, true)?;
+        if let Some(VfsEntry::RegularFile { cache_id, .. }) = g.get(&norm) {
+            invalidate_global_page_cache_file(cache_id.load(Ordering::Acquire));
+        }
+        Self::ensure_parent_dirs(&mut g, &norm);
+        g.insert(
+            norm.clone(),
+            VfsEntry::RegularFile {
+                path: norm.clone(),
+                buf: Arc::new(IrqSpinLock::new(contents)),
+                cache_id: Arc::new(AtomicU64::new(alloc_file_page_cache_id())),
+                mode: 0o100000 | (mode & 0o7777),
+            },
+        );
+        drop(g);
+        self.ubc.invalidate_file(&norm);
+        Ok(())
+    }
+
+    /// Promotes a read-only `StreamingApfsFile` into an in-memory mutable `RegularFile` on first write open (`copy-up`).
+    pub fn copy_up_streaming_file_for_write(&self, resolved_path: &str) -> BsdResult<VfsEntry> {
+        let src_opt = {
+            let g = self.files.lock();
+            match g.get(resolved_path) {
+                Some(VfsEntry::StreamingApfsFile { source, mode, .. }) => {
+                    Some((Arc::clone(source), *mode))
+                }
+                Some(other) => return Ok(other.clone()),
+                None => None,
+            }
+        };
+        let Some((source, mode)) = src_opt else {
+            return Err(Errno::Enoent);
+        };
+        let len = source.file_len() as usize;
+        let mut bytes = vec![0u8; len];
+        if len > 0 {
+            let _ = source
+                .read_at(0, &mut bytes)
+                .map_err(Errno::from_kern_return)?;
+        }
+        let mut g = self.files.lock();
+        let entry = VfsEntry::RegularFile {
+            path: String::from(resolved_path),
+            buf: Arc::new(IrqSpinLock::new(bytes)),
+            cache_id: Arc::new(AtomicU64::new(alloc_file_page_cache_id())),
+            mode,
+        };
+        g.insert(String::from(resolved_path), entry.clone());
+        Ok(entry)
+    }
+
+    pub fn mkdir(&self, path: &str) -> BsdResult<()> {
+        let mut g = self.files.lock();
+        let norm = Self::resolve_in_map(&g, path, false)?;
         if g.contains_key(&norm) {
-            return Err(Errno::Einval);
+            return Err(Errno::Eexist);
         }
         Self::ensure_parent_dirs(&mut g, &norm);
         g.insert(norm.clone(), VfsEntry::Directory(norm));
@@ -309,10 +693,18 @@ impl RamFs {
     }
 
     pub fn unlink(&self, path: &str) -> BsdResult<()> {
-        let norm = normalize_vfs_path(path)?;
         let mut g = self.files.lock();
+        let norm = Self::resolve_in_map(&g, path, false)?;
         match g.get(&norm) {
-            Some(VfsEntry::RegularFile(_, _)) => {
+            Some(VfsEntry::RegularFile { cache_id, .. }) => {
+                let cid = cache_id.load(Ordering::Acquire);
+                g.remove(&norm);
+                drop(g);
+                invalidate_global_page_cache_file(cid);
+                self.ubc.invalidate_file(&norm);
+                Ok(())
+            }
+            Some(VfsEntry::StreamingApfsFile { .. }) | Some(VfsEntry::Symlink { .. }) => {
                 g.remove(&norm);
                 drop(g);
                 self.ubc.invalidate_file(&norm);
@@ -325,12 +717,12 @@ impl RamFs {
     }
 
     pub fn rmdir(&self, path: &str) -> BsdResult<()> {
-        let norm = normalize_vfs_path(path)?;
+        let mut g = self.files.lock();
+        let norm = Self::resolve_in_map(&g, path, false)?;
         if norm == "/" {
             return Err(Errno::Eperm);
         }
         let prefix = format!("{}/", norm);
-        let mut g = self.files.lock();
         if !matches!(g.get(&norm), Some(VfsEntry::Directory(_))) {
             return Err(Errno::Enoent);
         }
@@ -342,16 +734,35 @@ impl RamFs {
     }
 
     pub fn rename(&self, old_path: &str, new_path: &str) -> BsdResult<()> {
-        let old_norm = normalize_vfs_path(old_path)?;
-        let new_norm = normalize_vfs_path(new_path)?;
+        let mut g = self.files.lock();
+        let old_norm = Self::resolve_in_map(&g, old_path, false)?;
+        let new_norm = Self::resolve_in_map(&g, new_path, false)?;
         if old_norm == new_norm {
             return Ok(());
         }
-        let mut g = self.files.lock();
         let removed = g.remove(&old_norm).ok_or(Errno::Enoent)?;
         Self::ensure_parent_dirs(&mut g, &new_norm);
         let updated = match removed {
-            VfsEntry::RegularFile(_, buf) => VfsEntry::RegularFile(new_norm.clone(), buf),
+            VfsEntry::RegularFile {
+                buf,
+                cache_id,
+                mode,
+                ..
+            } => VfsEntry::RegularFile {
+                path: new_norm.clone(),
+                buf,
+                cache_id,
+                mode,
+            },
+            VfsEntry::StreamingApfsFile { source, mode, .. } => VfsEntry::StreamingApfsFile {
+                path: new_norm.clone(),
+                source,
+                mode,
+            },
+            VfsEntry::Symlink { target, .. } => VfsEntry::Symlink {
+                path: new_norm.clone(),
+                target,
+            },
             VfsEntry::Directory(_) => VfsEntry::Directory(new_norm.clone()),
             other => other,
         };
@@ -362,10 +773,23 @@ impl RamFs {
         Ok(())
     }
 
-    /// Lists immediate children `(name, is_dir, size_bytes)` under `dir_path`.
-    pub fn list_dir_entries(&self, dir_path: &str) -> BsdResult<Vec<(String, bool, u64)>> {
-        let norm = normalize_vfs_path(dir_path)?;
+    /// Reads the raw symbolic link target of `path` (`follow_leaf = false`).
+    /// Per POSIX/Darwin `readlink(2)`, returns `ENOENT` if `path` does not exist and `EINVAL` if it is not a symlink.
+    pub fn readlink(&self, path: &str) -> BsdResult<String> {
         let g = self.files.lock();
+        let norm = Self::resolve_in_map(&g, path, false)?;
+        match g.get(&norm) {
+            Some(VfsEntry::Symlink { target, .. }) => Ok(target.clone()),
+            Some(_) => Err(Errno::Einval),
+            None => Err(Errno::Enoent),
+        }
+    }
+
+    /// Lists immediate children `(name, dtype, size_bytes)` under `dir_path`, where `dtype` is
+    /// Darwin `DT_CHR (2)`, `DT_DIR (4)`, `DT_REG (8)`, or `DT_LNK (10)`.
+    pub fn list_dir_entries_typed(&self, dir_path: &str) -> BsdResult<Vec<(String, u8, u64)>> {
+        let g = self.files.lock();
+        let norm = Self::resolve_in_map(&g, dir_path, true)?;
         if !matches!(g.get(&norm), Some(VfsEntry::Directory(_))) {
             return Err(Errno::Enoent);
         }
@@ -374,7 +798,7 @@ impl RamFs {
         } else {
             format!("{}/", norm)
         };
-        let mut seen: BTreeMap<String, (bool, u64)> = BTreeMap::new();
+        let mut seen: BTreeMap<String, (u8, u64)> = BTreeMap::new();
         for (k, entry) in g.iter() {
             if k == &norm || !k.starts_with(&prefix) {
                 continue;
@@ -385,45 +809,109 @@ impl RamFs {
             }
             if let Some(slash_idx) = rest.find('/') {
                 let child_dir = String::from(&rest[..slash_idx]);
-                seen.entry(child_dir).or_insert((true, 0));
+                seen.entry(child_dir).or_insert((4, 0));
             } else {
-                let (is_dir, sz) = match entry {
-                    VfsEntry::Directory(_) => (true, 0),
-                    VfsEntry::RegularFile(_, b) => (false, b.lock().len() as u64),
-                    _ => (false, 0),
+                let (dtype, sz) = match entry {
+                    VfsEntry::Directory(_) => (4, 0),
+                    VfsEntry::RegularFile { buf, .. } => (8, buf.lock().len() as u64),
+                    VfsEntry::StreamingApfsFile { source, .. } => (8, source.file_len()),
+                    VfsEntry::Symlink { target, .. } => (10, target.len() as u64),
+                    _ => (2, 0),
                 };
-                seen.insert(String::from(rest), (is_dir, sz));
+                seen.insert(String::from(rest), (dtype, sz));
             }
         }
         Ok(seen
             .into_iter()
-            .map(|(n, (d, sz))| (n, d, sz))
+            .map(|(n, (dt, sz))| (n, dt, sz))
             .collect())
     }
 
+    /// Lists immediate children `(name, is_dir, size_bytes)` under `dir_path`.
+    pub fn list_dir_entries(&self, dir_path: &str) -> BsdResult<Vec<(String, bool, u64)>> {
+        Ok(self
+            .list_dir_entries_typed(dir_path)?
+            .into_iter()
+            .map(|(n, dt, sz)| (n, dt == 4, sz))
+            .collect())
+    }
+
+    pub fn stat_path_ex(&self, path: &str, follow_leaf: bool) -> BsdResult<VfsStatInfo> {
+        let g = self.files.lock();
+        let norm = Self::resolve_in_map(&g, path, follow_leaf)?;
+        let entry = g.get(&norm).ok_or(Errno::Enoent)?;
+        let ino = fnv1a_ino(&norm);
+        let info = match entry {
+            VfsEntry::Directory(_) => VfsStatInfo {
+                mode: 0o040755,
+                ino,
+                size: 0,
+            },
+            VfsEntry::RegularFile { buf, mode, .. } => VfsStatInfo {
+                mode: *mode,
+                ino,
+                size: buf.lock().len() as u64,
+            },
+            VfsEntry::StreamingApfsFile { source, mode, .. } => VfsStatInfo {
+                mode: *mode,
+                ino,
+                size: source.file_len(),
+            },
+            VfsEntry::Symlink { target, .. } => VfsStatInfo {
+                mode: 0o120777,
+                ino,
+                size: target.len() as u64,
+            },
+            _ => VfsStatInfo {
+                mode: 0o020666,
+                ino,
+                size: 0,
+            },
+        };
+        Ok(info)
+    }
 
     pub fn stat_path(&self, path: &str) -> BsdResult<(bool, bool, u64, u64)> {
-        let norm = normalize_vfs_path(path)?;
-        let mut ino_hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in norm.as_bytes() {
-            ino_hash ^= b as u64;
-            ino_hash = ino_hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        match self.lookup(&norm)? {
-            VfsEntry::Directory(_) => Ok((true, false, ino_hash, 0)),
-            VfsEntry::RegularFile(_, b) => Ok((false, false, ino_hash, b.lock().len() as u64)),
-            _ => Ok((false, true, ino_hash, 0)),
-        }
+        let info = self.stat_path_ex(path, true)?;
+        let ftype = info.mode & 0o170000;
+        Ok((ftype == 0o040000, ftype == 0o020000, info.ino, info.size))
+    }
+
+    pub fn lookup_ex(&self, path: &str, follow_leaf: bool) -> BsdResult<VfsEntry> {
+        let g = self.files.lock();
+        let norm = Self::resolve_in_map(&g, path, follow_leaf)?;
+        g.get(&norm).cloned().ok_or(Errno::Enoent)
     }
 
     pub fn lookup(&self, path: &str) -> BsdResult<VfsEntry> {
-        let norm = normalize_vfs_path(path)?;
-        self.files.lock().get(&norm).cloned().ok_or(Errno::Enoent)
+        self.lookup_ex(path, true)
+    }
+
+    /// Returns a lazy `FilePageSource` for `path` (following symlinks) without reading file bytes!
+    pub fn open_file_page_source(&self, path: &str) -> BsdResult<Arc<dyn FilePageSource>> {
+        match self.lookup_ex(path, true)? {
+            VfsEntry::RegularFile { buf, cache_id, .. } => Ok(Arc::new(RamFsPageSource {
+                cache_id,
+                buf,
+            })),
+            VfsEntry::StreamingApfsFile { source, .. } => Ok(source),
+            _ => Err(Errno::Einval),
+        }
     }
 
     pub fn read_file_bytes(&self, path: &str) -> BsdResult<Arc<Vec<u8>>> {
-        match self.lookup(path)? {
-            VfsEntry::RegularFile(_, bytes) => Ok(Arc::new(bytes.lock().clone())),
+        match self.lookup_ex(path, true)? {
+            VfsEntry::RegularFile { buf, .. } => Ok(Arc::new(buf.lock().clone())),
+            VfsEntry::StreamingApfsFile { source, .. } => {
+                let len = source.file_len() as usize;
+                let mut out = vec![0u8; len];
+                if len > 0 {
+                    let _ = source
+                        .read_at(0, &mut out)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(Arc::new(out))
+            }
             _ => Err(Errno::Einval),
         }
     }
@@ -452,6 +940,11 @@ impl RamFs {
     pub fn captured_console_output(&self) -> Vec<u8> {
         self.console_capture.lock().clone()
     }
+}
+
+fn rotate_regular_file_cache_id(cache_id: &AtomicU64) {
+    let prev = cache_id.swap(alloc_file_page_cache_id(), Ordering::AcqRel);
+    invalidate_global_page_cache_file(prev);
 }
 
 #[derive(Clone)]
@@ -568,7 +1061,12 @@ impl FdTable {
             VfsEntry::PipeRead(p) => (p.readable_bytes(), false),
             VfsEntry::PipeWrite(_) => (0, true),
             VfsEntry::HidDevice(h) => (h.readable_bytes(), false),
-            VfsEntry::RegularFile(_, b) => (b.lock().len().saturating_sub(desc.offset), true),
+            VfsEntry::RegularFile { buf, .. } => {
+                (buf.lock().len().saturating_sub(desc.offset), true)
+            }
+            VfsEntry::StreamingApfsFile { source, .. } => {
+                ((source.file_len() as usize).saturating_sub(desc.offset), true)
+            }
             VfsEntry::PtyMaster(pty) => (pty.readable_master_bytes(), true),
             VfsEntry::PtySlave(pty) => (pty.readable_slave_bytes(), true),
             VfsEntry::CharConsole => {
@@ -582,6 +1080,7 @@ impl FdTable {
                 (rd, true)
             }
             VfsEntry::CharNull => (0, true),
+            VfsEntry::CharZero | VfsEntry::CharRandom => (4096, true),
             _ => (0, false),
         }
     }
@@ -623,7 +1122,7 @@ impl FdTable {
     }
 
     pub fn dup2(&mut self, old_fd: i32, new_fd: i32) -> BsdResult<i32> {
-        if new_fd < 0 || new_fd >= 256 {
+        if !(0..256).contains(&new_fd) {
             return Err(Errno::Ebadf);
         }
         let desc = self.table.get(&old_fd).ok_or(Errno::Ebadf)?.clone();
@@ -679,20 +1178,42 @@ impl FdTable {
     }
 
     pub fn open(&mut self, path: &str, flags: i32) -> BsdResult<i32> {
-        let entry = match self.vfs.lookup(path) {
+        let follow_leaf = (flags & (O_NOFOLLOW | O_SYMLINK)) == 0;
+        let resolved = self.vfs.resolve_path_with_symlinks(path, follow_leaf)?;
+
+        let mut entry = match self.vfs.lookup_ex(&resolved, false) {
+            Ok(VfsEntry::Symlink { .. }) if (flags & O_NOFOLLOW) != 0 => {
+                return Err(Errno::Eloop);
+            }
             Ok(e) => e,
             Err(Errno::Enoent) if (flags & O_CREAT) != 0 => {
-                self.vfs.insert_file(path, Vec::new())?;
-                self.vfs.lookup(path)?
+                self.vfs
+                    .insert_file_with_mode(&resolved, 0o100644, Vec::new())?;
+                self.vfs.lookup_ex(&resolved, false)?
             }
             Err(e) => return Err(e),
         };
 
+        // Writable overlay copy-up if opening a read-only `StreamingApfsFile` for writing!
+        if (flags & 0x3) != O_RDONLY {
+            if let VfsEntry::StreamingApfsFile { ref path, .. } = entry {
+                let p = path.clone();
+                entry = self.vfs.copy_up_streaming_file_for_write(&p)?;
+            }
+        }
+
         let mut init_offset = 0usize;
-        if let VfsEntry::RegularFile(ref norm, ref buf) = entry {
+        if let VfsEntry::RegularFile {
+            ref path,
+            ref buf,
+            ref cache_id,
+            ..
+        } = entry
+        {
             if (flags & O_TRUNC) != 0 && (flags & 0x3) != O_RDONLY {
                 buf.lock().clear();
-                self.vfs.ubc.invalidate_file(norm);
+                rotate_regular_file_cache_id(cache_id);
+                self.vfs.ubc.invalidate_file(path);
             } else if (flags & O_APPEND) != 0 {
                 init_offset = buf.lock().len();
             }
@@ -715,7 +1236,7 @@ impl FdTable {
     }
 
     pub fn install_inherited_fd(&mut self, dst_fd: i32, desc: OpenFileDesc) -> BsdResult<()> {
-        if dst_fd < 0 || dst_fd >= 256 {
+        if !(0..256).contains(&dst_fd) {
             return Err(Errno::Ebadf);
         }
         if let Some(prev) = self.table.remove(&dst_fd) {
@@ -761,11 +1282,18 @@ impl FdTable {
             return Err(Errno::Ebadf);
         }
         match &desc.entry {
-            VfsEntry::RegularFile(norm, buf) => {
+            VfsEntry::RegularFile { path, buf, .. } => {
                 let g = buf.lock();
-                let avail = self.vfs.ubc.cached_read(norm, &g, desc.offset, dst);
+                let avail = self.vfs.ubc.cached_read(path, &g, desc.offset, dst);
                 desc.offset += avail;
                 Ok(avail)
+            }
+            VfsEntry::StreamingApfsFile { source, .. } => {
+                let n = source
+                    .read_at(desc.offset as u64, dst)
+                    .map_err(Errno::from_kern_return)?;
+                desc.offset += n;
+                Ok(n)
             }
             VfsEntry::PipeRead(pipe) => pipe.read(dst),
             VfsEntry::PtyMaster(pty) => pty.read_master(dst),
@@ -803,9 +1331,18 @@ impl FdTable {
                 }
             }
             VfsEntry::CharNull => Ok(0),
-            VfsEntry::Directory(_) | VfsEntry::Kqueue(_) | VfsEntry::PipeWrite(_) => {
-                Err(Errno::Einval)
+            VfsEntry::CharZero => {
+                dst.fill(0);
+                Ok(dst.len())
             }
+            VfsEntry::CharRandom => {
+                self.vfs.fill_random_bytes(dst);
+                Ok(dst.len())
+            }
+            VfsEntry::Directory(_)
+            | VfsEntry::Symlink { .. }
+            | VfsEntry::Kqueue(_)
+            | VfsEntry::PipeWrite(_) => Err(Errno::Einval),
         }
     }
 
@@ -815,7 +1352,12 @@ impl FdTable {
             return Err(Errno::Ebadf);
         }
         match &desc.entry {
-            VfsEntry::RegularFile(norm, buf) => {
+            VfsEntry::RegularFile {
+                path,
+                buf,
+                cache_id,
+                ..
+            } => {
                 let mut g = buf.lock();
                 if (desc.flags & O_APPEND) != 0 {
                     desc.offset = g.len();
@@ -827,14 +1369,15 @@ impl FdTable {
                 g[desc.offset..end].copy_from_slice(src);
                 desc.offset = end;
                 drop(g);
-                self.vfs.ubc.invalidate_file(norm);
+                rotate_regular_file_cache_id(cache_id);
+                self.vfs.ubc.invalidate_file(path);
                 Ok(src.len())
             }
             VfsEntry::CharConsole => {
                 self.vfs.write_console(src);
                 Ok(src.len())
             }
-            VfsEntry::CharNull => Ok(src.len()),
+            VfsEntry::CharNull | VfsEntry::CharZero | VfsEntry::CharRandom => Ok(src.len()),
             VfsEntry::PipeWrite(pipe) => pipe.write(src),
             VfsEntry::PtyMaster(pty) => {
                 let (n, sigs) = pty.write_master_with_signals(src)?;
@@ -849,13 +1392,14 @@ impl FdTable {
                 .net_stack
                 .sendto(*sid, src, None)
                 .map_err(Errno::from_net_error),
+            VfsEntry::StreamingApfsFile { .. } => Err(Errno::Erofs),
             VfsEntry::Directory(_)
+            | VfsEntry::Symlink { .. }
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeRead(_)
             | VfsEntry::HidDevice(_) => Err(Errno::Eacces),
         }
     }
-
 
     pub fn ftruncate(&mut self, fd: i32, new_len: usize) -> BsdResult<()> {
         let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
@@ -863,9 +1407,15 @@ impl FdTable {
             return Err(Errno::Einval);
         }
         match &desc.entry {
-            VfsEntry::RegularFile(norm, buf) => {
+            VfsEntry::RegularFile {
+                path,
+                buf,
+                cache_id,
+                ..
+            } => {
                 buf.lock().resize(new_len, 0);
-                self.vfs.ubc.invalidate_file(norm);
+                rotate_regular_file_cache_id(cache_id);
+                self.vfs.ubc.invalidate_file(path);
                 Ok(())
             }
             _ => Err(Errno::Einval),
@@ -878,10 +1428,13 @@ impl FdTable {
             return Err(Errno::Ebadf);
         }
         match &desc.entry {
-            VfsEntry::RegularFile(norm, buf) => {
+            VfsEntry::RegularFile { path, buf, .. } => {
                 let g = buf.lock();
-                Ok(self.vfs.ubc.cached_read(norm, &g, offset, dst))
+                Ok(self.vfs.ubc.cached_read(path, &g, offset, dst))
             }
+            VfsEntry::StreamingApfsFile { source, .. } => source
+                .read_at(offset as u64, dst)
+                .map_err(Errno::from_kern_return),
             _ => Err(Errno::Espipe),
         }
     }
@@ -892,7 +1445,12 @@ impl FdTable {
             return Err(Errno::Ebadf);
         }
         match &desc.entry {
-            VfsEntry::RegularFile(norm, buf) => {
+            VfsEntry::RegularFile {
+                path,
+                buf,
+                cache_id,
+                ..
+            } => {
                 let mut g = buf.lock();
                 let end = offset.saturating_add(src.len());
                 if end > g.len() {
@@ -900,7 +1458,8 @@ impl FdTable {
                 }
                 g[offset..end].copy_from_slice(src);
                 drop(g);
-                self.vfs.ubc.invalidate_file(norm);
+                rotate_regular_file_cache_id(cache_id);
+                self.vfs.ubc.invalidate_file(path);
                 Ok(src.len())
             }
             _ => Err(Errno::Espipe),
@@ -909,10 +1468,11 @@ impl FdTable {
 
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> BsdResult<u64> {
         let desc = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
-        let VfsEntry::RegularFile(_, ref buf) = desc.entry else {
-            return Err(Errno::Espipe);
+        let len: i64 = match &desc.entry {
+            VfsEntry::RegularFile { buf, .. } => buf.lock().len() as i64,
+            VfsEntry::StreamingApfsFile { source, .. } => source.file_len() as i64,
+            _ => return Err(Errno::Espipe),
         };
-        let len = buf.lock().len() as i64;
         let base: i64 = match whence {
             SEEK_SET => 0,
             SEEK_CUR => desc.offset as i64,
@@ -927,21 +1487,55 @@ impl FdTable {
         Ok(new_pos as u64)
     }
 
-    pub fn get_regular_file_bytes(&self, fd: i32) -> BsdResult<Arc<Vec<u8>>> {
+    /// Returns a lazy `FilePageSource` for `fd` without copying or reading any file data blocks!
+    pub fn get_file_page_source(&self, fd: i32) -> BsdResult<Arc<dyn FilePageSource>> {
         let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        if (desc.flags & 0x3) == O_WRONLY {
+            return Err(Errno::Eacces);
+        }
         match &desc.entry {
-            VfsEntry::RegularFile(_, b) => Ok(Arc::new(b.lock().clone())),
+            VfsEntry::RegularFile { buf, cache_id, .. } => Ok(Arc::new(RamFsPageSource {
+                cache_id: Arc::clone(cache_id),
+                buf: Arc::clone(buf),
+            })),
+            VfsEntry::StreamingApfsFile { source, .. } => {
+                Ok(Arc::clone(source) as Arc<dyn FilePageSource>)
+            }
             _ => Err(Errno::Einval),
         }
     }
 
+    pub fn get_regular_file_bytes(&self, fd: i32) -> BsdResult<Arc<Vec<u8>>> {
+        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &desc.entry {
+            VfsEntry::RegularFile { buf, .. } => Ok(Arc::new(buf.lock().clone())),
+            VfsEntry::StreamingApfsFile { source, .. } => {
+                let len = source.file_len() as usize;
+                let mut out = vec![0u8; len];
+                if len > 0 {
+                    let _ = source
+                        .read_at(0, &mut out)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(Arc::new(out))
+            }
+            _ => Err(Errno::Einval),
+        }
+    }
 
     pub fn get_fd_path(&self, fd: i32) -> BsdResult<String> {
         let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         match &desc.entry {
-            VfsEntry::RegularFile(p, _) | VfsEntry::Directory(p) => Ok(p.clone()),
+            VfsEntry::RegularFile { path, .. }
+            | VfsEntry::StreamingApfsFile { path, .. }
+            | VfsEntry::Symlink { path, .. }
+            | VfsEntry::Directory(path) => Ok(path.clone()),
             VfsEntry::CharConsole => Ok(String::from("/dev/console")),
             VfsEntry::CharNull => Ok(String::from("/dev/null")),
+            VfsEntry::CharZero => Ok(String::from("/dev/zero")),
+            VfsEntry::CharRandom => Ok(String::from("/dev/urandom")),
+            VfsEntry::PtyMaster(_) => Ok(String::from("/dev/ptmx")),
+            VfsEntry::PtySlave(_) => Ok(String::from("/dev/ttys000")),
             _ => Err(Errno::Einval),
         }
     }
@@ -954,7 +1548,7 @@ impl FdTable {
                 _ => return Err(Errno::Einval),
             }
         };
-        let entries = self.vfs.list_dir_entries(&dir_path)?;
+        let entries = self.vfs.list_dir_entries_typed(&dir_path)?;
         let base_off = cur_idx as u64;
         if cur_idx >= entries.len() {
             return Ok((Vec::new(), base_off));
@@ -963,19 +1557,14 @@ impl FdTable {
         let mut out = Vec::new();
         let mut idx = cur_idx;
         while idx < entries.len() {
-            let (ref name, is_dir, _) = entries[idx];
+            let (ref name, dtype, _) = entries[idx];
             let namlen = name.len().min(255);
             let reclen = (21 + namlen + 1 + 7) & !7usize;
             if out.len() + reclen > max_bytes {
                 break;
             }
-            let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
-            for &b in name.as_bytes() {
-                ino ^= b as u64;
-                ino = ino.wrapping_mul(0x0100_0000_01b3);
-            }
+            let ino = fnv1a_ino(name);
             let seekoff = (idx + 1) as u64;
-            let dtype: u8 = if is_dir { 4 } else { 8 };
             let start = out.len();
             out.resize(start + reclen, 0);
             out[start..start + 8].copy_from_slice(&ino.to_le_bytes());
@@ -992,13 +1581,45 @@ impl FdTable {
         Ok((out, base_off))
     }
 
-    pub fn stat_fd(&self, fd: i32) -> BsdResult<(bool, u64)> {
+    pub fn stat_fd_ex(&self, fd: i32) -> BsdResult<VfsStatInfo> {
         let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        match &desc.entry {
-            VfsEntry::Directory(_) => Ok((true, 0)),
-            VfsEntry::RegularFile(_, b) => Ok((false, b.lock().len() as u64)),
-            _ => Ok((false, 0)),
-        }
+        let info = match &desc.entry {
+            VfsEntry::Directory(p) => VfsStatInfo {
+                mode: 0o040755,
+                ino: fnv1a_ino(p),
+                size: 0,
+            },
+            VfsEntry::RegularFile {
+                path, buf, mode, ..
+            } => VfsStatInfo {
+                mode: *mode,
+                ino: fnv1a_ino(path),
+                size: buf.lock().len() as u64,
+            },
+            VfsEntry::StreamingApfsFile {
+                path, source, mode, ..
+            } => VfsStatInfo {
+                mode: *mode,
+                ino: fnv1a_ino(path),
+                size: source.file_len(),
+            },
+            VfsEntry::Symlink { path, target } => VfsStatInfo {
+                mode: 0o120777,
+                ino: fnv1a_ino(path),
+                size: target.len() as u64,
+            },
+            _ => VfsStatInfo {
+                mode: 0o020666,
+                ino: 0x1000 + (fd as u64),
+                size: 0,
+            },
+        };
+        Ok(info)
+    }
+
+    pub fn stat_fd(&self, fd: i32) -> BsdResult<(bool, u64)> {
+        let info = self.stat_fd_ex(fd)?;
+        Ok(((info.mode & 0o170000) == 0o040000, info.size))
     }
 }
 
@@ -1034,4 +1655,85 @@ pub fn execute_hw_ping(target_ip: [u8; 4], seq: u16) -> (u64, u64) {
         }
     }
     (0, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rxnu_apfs::ApfsImageBuilder;
+    use rxnu_storage::{
+        build_gpt_disk_with_apfs_partition, parse_gpt_from_device, PartitionSlice, RamBlockDevice,
+    };
+
+    #[test]
+    fn test_vfs_symlinks_eloop_streaming_apfs_overlay_and_dev_urandom() {
+        let mut b = ApfsImageBuilder::new_multilevel("macOSBaseHD", 2201);
+        b.add_symlink("/etc", "private/etc");
+        b.add_symlink("/tmp", "private/tmp");
+        b.add_dir("/private/tmp");
+        b.add_file_with_mode("/private/etc/passwd", 0o644, b"root:*:0:0:System Administrator:/var/root:/bin/sh\n".to_vec());
+        b.add_file_with_mode("/usr/lib/dyld", 0o755, b"\xCF\xFA\xED\xFEDYLD_STUB".to_vec());
+        b.add_symlink("/usr/lib/libalias.dylib", "dyld");
+        let apfs_img = b.build();
+
+        let gpt_img = build_gpt_disk_with_apfs_partition("macOS 15.2 BaseHD", &apfs_img, 64);
+        let ram_disk = RamBlockDevice::from_bytes(gpt_img);
+        let gpt = parse_gpt_from_device(ram_disk.as_ref()).unwrap();
+        let part = PartitionSlice::new(
+            ram_disk,
+            gpt.partitions[0].first_lba,
+            gpt.partitions[0].last_lba,
+        )
+        .unwrap();
+        let sv = Arc::new(IrqSpinLock::new(
+            ApfsStreamingVolume::open_streaming(part).unwrap(),
+        ));
+
+        let vfs = RamFs::new(false);
+        let (reg, sym, _dirs) = vfs.mount_streaming_apfs_volume(Arc::clone(&sv), true).unwrap();
+        assert_eq!((reg, sym), (2, 3));
+
+        // Zero file extent blocks were read during mount!
+        assert_eq!(vfs.readlink("/etc").unwrap(), "private/etc");
+        assert_eq!(vfs.readlink("/private/etc/passwd").err(), Some(Errno::Einval));
+        let lstat_etc = vfs.stat_path_ex("/etc", false).unwrap();
+        assert_eq!(lstat_etc.mode & 0o170000, 0o120000);
+        let stat_etc = vfs.stat_path_ex("/etc", true).unwrap();
+        assert_eq!(stat_etc.mode & 0o170000, 0o040000);
+
+        // Traverse `/etc/passwd -> /private/etc/passwd` and relative `/usr/lib/libalias.dylib -> /usr/lib/dyld`
+        let pw = vfs.read_file_bytes("/etc/passwd").unwrap();
+        assert!(pw.starts_with(b"root:*:0:0:"));
+        let dyld_via_alias = vfs.read_file_bytes("/usr/lib/libalias.dylib").unwrap();
+        assert_eq!(&dyld_via_alias[0..4], b"\xCF\xFA\xED\xFE");
+
+        // Writable overlay creation through `/tmp -> private/tmp` + copy-up write on `/etc/passwd`
+        let mut fds = FdTable::new_with_stdio(Arc::clone(&vfs));
+        let tfd = fds.open("/tmp/overlay_test.txt", O_CREAT | O_RDWR).unwrap();
+        fds.write(tfd, b"OVERLAY_OK").unwrap();
+        fds.close(tfd).unwrap();
+        assert_eq!(
+            vfs.read_file_bytes("/private/tmp/overlay_test.txt")
+                .unwrap()
+                .as_slice(),
+            b"OVERLAY_OK"
+        );
+
+        // `/dev/urandom` & `/dev/zero`
+        let rfd = fds.open("/dev/urandom", O_RDONLY).unwrap();
+        let mut rnd = [0u8; 32];
+        assert_eq!(fds.read(rfd, &mut rnd).unwrap(), 32);
+        assert!(rnd.iter().any(|&x| x != 0));
+        fds.close(rfd).unwrap();
+
+        let zfd = fds.open("/dev/zero", O_RDONLY).unwrap();
+        assert_eq!(fds.read(zfd, &mut rnd).unwrap(), 32);
+        assert!(rnd.iter().all(|&x| x == 0));
+        fds.close(zfd).unwrap();
+
+        // Symlink loop -> `Errno::Eloop`
+        vfs.insert_symlink("/tmp/loop_a", "loop_b").unwrap();
+        vfs.insert_symlink("/tmp/loop_b", "loop_a").unwrap();
+        assert_eq!(vfs.stat_path_ex("/tmp/loop_a", true).err(), Some(Errno::Eloop));
+    }
 }

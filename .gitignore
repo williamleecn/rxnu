@@ -1,11 +1,13 @@
 # Rust / Cargo build outputs & QEMU staging directories
 /target/
+userspace/target/
 **/*.rs.bk
 *.pdb
+*.img
+macos15_base/
 
 # OS / Editor metadata
 .DS_Store
 .idea/
 *.swp
 *~
-userspace/target/

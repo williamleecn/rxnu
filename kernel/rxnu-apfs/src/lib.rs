@@ -2,12 +2,14 @@
 #![forbid(unsafe_code)]
 
 //! `rxnu-apfs` — 100% `#![forbid(unsafe_code)]` Apple File System (APFS) multi-level B-Tree,
+//! symbolic link (`S_IFLNK` / `APFS_TYPE_SYMLINK_TARGET`), dynamic multi-leaf B-Tree splitter,
 //! Space Manager block recycler, and Copy-on-Write (`CoW`) transactional volume driver:
 //! - `obj_phys_t` (32-byte header with live **Fletcher-64** checksum over `[8..4096]`)
 //! - `nx_superblock_t` (`NX_MAGIC = 0x4253_584E` `"NXSB"`, block 0)
 //! - `omap_phys_t` + internal/leaf B-Tree (`(oid, xid) -> paddr` object map resolution)
 //! - `apfs_superblock_t` (`APFS_MAGIC = 0x4253_5041` `"APSB"`, volume name at `+0x2C0`)
-//! - Multi-level FS Root B-Tree (`BTNODE_ROOT` internal index nodes -> `BTNODE_LEAF` leaf nodes)
+//! - Multi-level FS Root B-Tree (`BTNODE_ROOT` internal index nodes -> dynamic `N` `BTNODE_LEAF` leaf nodes)
+//! - Native symbolic links (`S_IFLNK = 0o120000`, `APFS_TYPE_SYMLINK_TARGET = 10`) & zero-data-read catalog export
 //! - Space Manager reclaimed-block recycler (`reclaimed_pool`) & `commit_unlink_file_cow`
 //! - Crash-consistent Copy-on-Write (`CoW`, `xid -> xid + 1`) file create/overwrite/unlink flushed to `BlockDevice`!
 
@@ -15,6 +17,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -39,10 +42,13 @@ pub const BTNODE_LEAF: u16 = 0x0002;
 pub const APFS_TYPE_INODE: u8 = 3;
 pub const APFS_TYPE_FILE_EXTENT: u8 = 8;
 pub const APFS_TYPE_DIR_REC: u8 = 9;
+pub const APFS_TYPE_SYMLINK_TARGET: u8 = 10;
 
 pub const APFS_ROOT_DIR_OID: u64 = 2;
+pub const S_IFMT: u16 = 0o170000;
 pub const S_IFDIR: u16 = 0o040000;
 pub const S_IFREG: u16 = 0o100000;
+pub const S_IFLNK: u16 = 0o120000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApfsError {
@@ -57,6 +63,28 @@ pub enum ApfsError {
     NotFound,
     NotADirectory,
     NotARegularFile,
+    NotASymlink,
+}
+
+/// Metadata-only catalog entry exported by `ApfsStreamingVolume::export_catalog_entries()`
+/// without reading any file extent blocks into RAM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApfsCatalogEntry {
+    Directory {
+        path: String,
+        oid: u64,
+    },
+    Symlink {
+        path: String,
+        oid: u64,
+        target: String,
+    },
+    RegularFile {
+        path: String,
+        oid: u64,
+        mode: u16,
+        size_bytes: u64,
+    },
 }
 
 /// Computes the exact APFS Fletcher-64 checksum over `data` (normally `&block[8..4096]`).
@@ -123,6 +151,125 @@ fn push_kv_record(
     Ok(())
 }
 
+/// Packs `(key, val)` records into 1 or more 4 KiB `BTNODE_LEAF` blocks (returns `(first_key_8B, raw_leaf_block)`).
+/// Always produces at least 1 leaf block even if `records` is empty.
+fn pack_records_into_leaves(records: &[(Vec<u8>, Vec<u8>)]) -> Vec<([u8; 8], [u8; APFS_BLOCK_SIZE])> {
+    if records.is_empty() {
+        let mut blk = [0u8; APFS_BLOCK_SIZE];
+        blk[32..34].copy_from_slice(&BTNODE_LEAF.to_le_bytes());
+        blk[34..36].copy_from_slice(&0u16.to_le_bytes());
+        blk[36..40].copy_from_slice(&0u32.to_le_bytes());
+        return vec![([0u8; 8], blk)];
+    }
+
+    let mut out: Vec<([u8; 8], [u8; APFS_BLOCK_SIZE])> = Vec::new();
+    let mut cur_blk = [0u8; APFS_BLOCK_SIZE];
+    let mut cur_off = 56usize;
+    let mut cur_nk = 0u32;
+    let mut first_k = [0u8; 8];
+
+    for (k, v) in records {
+        let rec_sz = 4 + k.len() + v.len();
+        if cur_nk > 0 && cur_off + rec_sz > APFS_BLOCK_SIZE {
+            cur_blk[32..34].copy_from_slice(&BTNODE_LEAF.to_le_bytes());
+            cur_blk[34..36].copy_from_slice(&0u16.to_le_bytes());
+            cur_blk[36..40].copy_from_slice(&cur_nk.to_le_bytes());
+            out.push((first_k, cur_blk));
+            cur_blk = [0u8; APFS_BLOCK_SIZE];
+            cur_off = 56;
+            cur_nk = 0;
+        }
+        if cur_nk == 0 {
+            first_k = [0u8; 8];
+            let take = k.len().min(8);
+            first_k[..take].copy_from_slice(&k[..take]);
+        }
+        push_kv_record(&mut cur_blk, &mut cur_off, &mut cur_nk, k, v)
+            .expect("single APFS B-Tree KV record must fit in 4 KiB leaf");
+    }
+
+    if cur_nk > 0 {
+        cur_blk[32..34].copy_from_slice(&BTNODE_LEAF.to_le_bytes());
+        cur_blk[34..36].copy_from_slice(&0u16.to_le_bytes());
+        cur_blk[36..40].copy_from_slice(&cur_nk.to_le_bytes());
+        out.push((first_k, cur_blk));
+    }
+    out
+}
+
+fn count_leaves_for_record_sizes(sizes: &[usize]) -> usize {
+    if sizes.is_empty() {
+        return 1;
+    }
+    let mut leaves = 1usize;
+    let mut cur_off = 56usize;
+    let mut cur_nk = 0u32;
+    for &rec_sz in sizes {
+        if cur_nk > 0 && cur_off + rec_sz > APFS_BLOCK_SIZE {
+            leaves += 1;
+            cur_off = 56;
+            cur_nk = 0;
+        }
+        cur_off += rec_sz;
+        cur_nk += 1;
+    }
+    leaves
+}
+
+fn collect_catalog_recursive(
+    dir_oid: u64,
+    prefix: &str,
+    inodes: &BTreeMap<u64, ApfsInode>,
+    dir_entries: &BTreeMap<(u64, String), u64>,
+    symlinks: &BTreeMap<u64, String>,
+    out: &mut Vec<ApfsCatalogEntry>,
+) -> Result<(), ApfsError> {
+    for ((parent, name), &child_oid) in dir_entries {
+        if *parent != dir_oid {
+            continue;
+        }
+        let full_path = alloc::format!("{}/{}", prefix, name);
+        let inode = inodes.get(&child_oid).ok_or(ApfsError::NotFound)?;
+        match inode.mode & S_IFMT {
+            S_IFDIR => {
+                out.push(ApfsCatalogEntry::Directory {
+                    path: full_path.clone(),
+                    oid: child_oid,
+                });
+                collect_catalog_recursive(
+                    child_oid,
+                    &full_path,
+                    inodes,
+                    dir_entries,
+                    symlinks,
+                    out,
+                )?;
+            }
+            S_IFLNK => {
+                let target = symlinks
+                    .get(&child_oid)
+                    .cloned()
+                    .ok_or(ApfsError::CorruptBTree)?;
+                out.push(ApfsCatalogEntry::Symlink {
+                    path: full_path,
+                    oid: child_oid,
+                    target,
+                });
+            }
+            S_IFREG => {
+                out.push(ApfsCatalogEntry::RegularFile {
+                    path: full_path,
+                    oid: child_oid,
+                    mode: inode.mode,
+                    size_bytes: inode.size_bytes,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct ApfsInode {
     pub oid: u64,
@@ -138,7 +285,7 @@ struct FileExtent {
     phys_block: u64,
 }
 
-/// Mounted APFS Volume supporting multi-level B-Tree reads, Space Manager block recycling,
+/// Mounted APFS Volume supporting multi-level B-Tree reads, symbolic links, Space Manager block recycling,
 /// AND Copy-on-Write (`CoW`) write/unlink transactions!
 pub struct ApfsVolume {
     blocks: Vec<u8>,
@@ -151,6 +298,7 @@ pub struct ApfsVolume {
     inodes: BTreeMap<u64, ApfsInode>,
     dir_entries: BTreeMap<(u64, String), u64>,
     extents: BTreeMap<u64, Vec<FileExtent>>,
+    symlinks: BTreeMap<u64, String>,
     reclaimed_pool: Vec<u64>,
     reclaimed_blocks_total: u64,
     reused_blocks_total: u64,
@@ -232,6 +380,7 @@ impl ApfsVolume {
             inodes: BTreeMap::new(),
             dir_entries: BTreeMap::new(),
             extents: BTreeMap::new(),
+            symlinks: BTreeMap::new(),
             reclaimed_pool: Vec::new(),
             reclaimed_blocks_total: 0,
             reused_blocks_total: 0,
@@ -338,7 +487,7 @@ impl ApfsVolume {
 
         let mut pos = 56usize;
         for _ in 0..nkeys {
-            if pos + 12 > APFS_BLOCK_SIZE {
+            if pos + 8 > APFS_BLOCK_SIZE {
                 return Err(ApfsError::CorruptBTree);
             }
             let key_len = read_u16(&blk, pos)? as usize;
@@ -402,6 +551,13 @@ impl ApfsVolume {
                         phys_block,
                     });
                 }
+                APFS_TYPE_SYMLINK_TARGET => {
+                    let end = val.iter().position(|&b| b == 0).unwrap_or(val.len());
+                    let target = String::from(
+                        core::str::from_utf8(&val[..end]).map_err(|_| ApfsError::CorruptBTree)?,
+                    );
+                    self.symlinks.insert(oid, target);
+                }
                 _ => {}
             }
         }
@@ -439,7 +595,7 @@ impl ApfsVolume {
                 continue;
             }
             let dir_inode = self.inodes.get(&cur_oid).ok_or(ApfsError::NotFound)?;
-            if (dir_inode.mode & 0o170000) != S_IFDIR {
+            if (dir_inode.mode & S_IFMT) != S_IFDIR {
                 return Err(ApfsError::NotADirectory);
             }
             cur_oid = *self
@@ -450,9 +606,33 @@ impl ApfsVolume {
         self.inodes.get(&cur_oid).ok_or(ApfsError::NotFound)
     }
 
+    pub fn read_symlink(&self, path: &str) -> Result<String, ApfsError> {
+        let inode = self.stat_path(path)?;
+        if (inode.mode & S_IFMT) != S_IFLNK {
+            return Err(ApfsError::NotASymlink);
+        }
+        self.symlinks
+            .get(&inode.oid)
+            .cloned()
+            .ok_or(ApfsError::NotFound)
+    }
+
+    pub fn export_catalog_entries(&self) -> Result<Vec<ApfsCatalogEntry>, ApfsError> {
+        let mut out = Vec::new();
+        collect_catalog_recursive(
+            APFS_ROOT_DIR_OID,
+            "",
+            &self.inodes,
+            &self.dir_entries,
+            &self.symlinks,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
     pub fn list_directory(&self, path: &str) -> Result<Vec<(String, u64, u16)>, ApfsError> {
         let dir_ino = self.stat_path(path)?;
-        if (dir_ino.mode & 0o170000) != S_IFDIR {
+        if (dir_ino.mode & S_IFMT) != S_IFDIR {
             return Err(ApfsError::NotADirectory);
         }
         let dir_oid = dir_ino.oid;
@@ -469,7 +649,7 @@ impl ApfsVolume {
 
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, ApfsError> {
         let inode = self.stat_path(path)?;
-        if (inode.mode & 0o170000) != S_IFREG {
+        if (inode.mode & S_IFMT) != S_IFREG {
             return Err(ApfsError::NotARegularFile);
         }
         let total_size = inode.size_bytes as usize;
@@ -527,83 +707,79 @@ impl ApfsVolume {
         pending_reclaim: Vec<u64>,
         target_dev: Option<&dyn BlockDevice>,
     ) -> Result<u64, ApfsError> {
-        // Build 2-level CoW FS Root B-Tree (`leaf0` = inodes, `leaf1` = dir_recs + extents, `root_idx` = internal level 1)
-        let leaf0_pa = self.alloc_cow_block(alloc_cursor)?;
-        let leaf1_pa = self.alloc_cow_block(alloc_cursor)?;
-        let root_idx_pa = self.alloc_cow_block(alloc_cursor)?;
-
-        let mut leaf0 = [0u8; APFS_BLOCK_SIZE];
-        let mut cur0 = 56usize;
-        let mut nk0 = 0u32;
-        let mut first_k0 = [0u8; 8];
-        for (idx, ino) in self.inodes.values().enumerate() {
+        let mut inode_recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(self.inodes.len());
+        for ino in self.inodes.values() {
             let hdr = ino.oid | ((APFS_TYPE_INODE as u64) << 60);
-            let k = hdr.to_le_bytes();
-            if idx == 0 {
-                first_k0 = k;
-            }
             let mut v = [0u8; 26];
             v[0..8].copy_from_slice(&ino.parent_id.to_le_bytes());
             v[8..16].copy_from_slice(&ino.oid.to_le_bytes());
             v[16..18].copy_from_slice(&ino.mode.to_le_bytes());
             v[18..26].copy_from_slice(&ino.size_bytes.to_le_bytes());
-            push_kv_record(&mut leaf0, &mut cur0, &mut nk0, &k, &v)?;
+            inode_recs.push((hdr.to_le_bytes().to_vec(), v.to_vec()));
         }
-        leaf0[32..34].copy_from_slice(&BTNODE_LEAF.to_le_bytes());
-        leaf0[34..36].copy_from_slice(&0u16.to_le_bytes());
-        leaf0[36..40].copy_from_slice(&nk0.to_le_bytes());
-        write_obj_header_and_sign(&mut leaf0, leaf0_pa, new_xid, OBJECT_TYPE_BTREE_NODE);
 
-        let mut leaf1 = [0u8; APFS_BLOCK_SIZE];
-        let mut cur1 = 56usize;
-        let mut nk1 = 0u32;
-        let mut first_k1 = [0u8; 8];
-        for (idx, ((parent_oid, name), &child_oid)) in self.dir_entries.iter().enumerate() {
+        let mut other_recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for ((parent_oid, name), &child_oid) in &self.dir_entries {
             let hdr = *parent_oid | ((APFS_TYPE_DIR_REC as u64) << 60);
-            if idx == 0 {
-                first_k1 = hdr.to_le_bytes();
-            }
             let mut k = Vec::with_capacity(9 + name.len());
             k.extend_from_slice(&hdr.to_le_bytes());
             k.extend_from_slice(name.as_bytes());
             k.push(0);
-            let v = child_oid.to_le_bytes();
-            push_kv_record(&mut leaf1, &mut cur1, &mut nk1, &k, &v)?;
+            other_recs.push((k, child_oid.to_le_bytes().to_vec()));
+        }
+        for (&s_oid, target) in &self.symlinks {
+            let hdr = s_oid | ((APFS_TYPE_SYMLINK_TARGET as u64) << 60);
+            let mut v = Vec::with_capacity(target.len() + 1);
+            v.extend_from_slice(target.as_bytes());
+            v.push(0);
+            other_recs.push((hdr.to_le_bytes().to_vec(), v));
         }
         for (&f_oid, ext_list) in &self.extents {
             for ext in ext_list {
                 let hdr = f_oid | ((APFS_TYPE_FILE_EXTENT as u64) << 60);
                 let mut k = [0u8; 16];
-                if nk1 == 0 {
-                    first_k1 = hdr.to_le_bytes();
-                }
                 k[0..8].copy_from_slice(&hdr.to_le_bytes());
                 k[8..16].copy_from_slice(&ext.logical_off.to_le_bytes());
                 let mut v = [0u8; 16];
                 v[0..8].copy_from_slice(&ext.length_bytes.to_le_bytes());
                 v[8..16].copy_from_slice(&ext.phys_block.to_le_bytes());
-                push_kv_record(&mut leaf1, &mut cur1, &mut nk1, &k, &v)?;
+                other_recs.push((k.to_vec(), v.to_vec()));
             }
         }
-        leaf1[32..34].copy_from_slice(&BTNODE_LEAF.to_le_bytes());
-        leaf1[34..36].copy_from_slice(&0u16.to_le_bytes());
-        leaf1[36..40].copy_from_slice(&nk1.to_le_bytes());
-        write_obj_header_and_sign(&mut leaf1, leaf1_pa, new_xid, OBJECT_TYPE_BTREE_NODE);
+
+        let inode_leaves = pack_records_into_leaves(&inode_recs);
+        let other_leaves = pack_records_into_leaves(&other_recs);
 
         let mut root_idx = [0u8; APFS_BLOCK_SIZE];
         let mut cur_r = 56usize;
         let mut nk_r = 0u32;
-        push_kv_record(&mut root_idx, &mut cur_r, &mut nk_r, &first_k0, &leaf0_pa.to_le_bytes())?;
-        if nk1 > 0 {
-            push_kv_record(&mut root_idx, &mut cur_r, &mut nk_r, &first_k1, &leaf1_pa.to_le_bytes())?;
+
+        for (first_k, mut leaf_blk) in inode_leaves {
+            let leaf_pa = self.alloc_cow_block(alloc_cursor)?;
+            write_obj_header_and_sign(&mut leaf_blk, leaf_pa, new_xid, OBJECT_TYPE_BTREE_NODE);
+            push_kv_record(&mut root_idx, &mut cur_r, &mut nk_r, &first_k, &leaf_pa.to_le_bytes())?;
+            dirty_blocks.push((leaf_pa, leaf_blk));
         }
+        if !other_recs.is_empty() {
+            for (first_k, mut leaf_blk) in other_leaves {
+                let leaf_pa = self.alloc_cow_block(alloc_cursor)?;
+                write_obj_header_and_sign(&mut leaf_blk, leaf_pa, new_xid, OBJECT_TYPE_BTREE_NODE);
+                push_kv_record(&mut root_idx, &mut cur_r, &mut nk_r, &first_k, &leaf_pa.to_le_bytes())?;
+                dirty_blocks.push((leaf_pa, leaf_blk));
+            }
+        } else {
+            let unused_leaf_pa = self.alloc_cow_block(alloc_cursor)?;
+            let mut empty_leaf = [0u8; APFS_BLOCK_SIZE];
+            empty_leaf[32..34].copy_from_slice(&BTNODE_LEAF.to_le_bytes());
+            write_obj_header_and_sign(&mut empty_leaf, unused_leaf_pa, new_xid, OBJECT_TYPE_BTREE_NODE);
+            dirty_blocks.push((unused_leaf_pa, empty_leaf));
+        }
+
+        let root_idx_pa = self.alloc_cow_block(alloc_cursor)?;
         root_idx[32..34].copy_from_slice(&BTNODE_ROOT.to_le_bytes());
         root_idx[34..36].copy_from_slice(&1u16.to_le_bytes());
         root_idx[36..40].copy_from_slice(&nk_r.to_le_bytes());
         write_obj_header_and_sign(&mut root_idx, 0x402, new_xid, OBJECT_TYPE_BTREE);
-
-        dirty_blocks.push((leaf0_pa, leaf0));
-        dirty_blocks.push((leaf1_pa, leaf1));
         dirty_blocks.push((root_idx_pa, root_idx));
 
         // CoW Volume `omap` (`0x402 -> root_idx_pa`) & `APSB`
@@ -756,6 +932,7 @@ impl ApfsVolume {
         let mut alloc_cursor = self.used_blocks;
         let mut dirty_blocks: Vec<(u64, [u8; APFS_BLOCK_SIZE])> = Vec::new();
 
+        self.symlinks.remove(&file_oid);
         let pending_reclaim = self
             .extents
             .remove(&file_oid)
@@ -825,7 +1002,7 @@ impl ApfsVolume {
             .ok_or(ApfsError::NotFound)?;
 
         let ino = self.inodes.get(&file_oid).ok_or(ApfsError::NotFound)?;
-        if (ino.mode & 0o170000) != S_IFREG {
+        if (ino.mode & S_IFMT) != S_IFREG {
             return Err(ApfsError::NotARegularFile);
         }
 
@@ -871,9 +1048,9 @@ impl ApfsVolume {
             }
             let full_path = alloc::format!("{}/{}", prefix, name);
             let inode = self.inodes.get(&child_oid).ok_or(ApfsError::NotFound)?;
-            if (inode.mode & 0o170000) == S_IFDIR {
+            if (inode.mode & S_IFMT) == S_IFDIR {
                 self.walk_export(child_oid, &full_path, out)?;
-            } else if (inode.mode & 0o170000) == S_IFREG {
+            } else if (inode.mode & S_IFMT) == S_IFREG {
                 let data = self.read_file(&full_path)?;
                 out.push((full_path, data));
             }
@@ -882,16 +1059,15 @@ impl ApfsVolume {
     }
 }
 
-
-pub const STREAMING_LRU_CAPACITY_BLOCKS: usize = 64; // Bounded 256 KiB LRU cache for arbitrarily large NVMe volumes!
+pub const STREAMING_LRU_CAPACITY_BLOCKS: usize = 128; // Bounded 512 KiB LRU cache for arbitrarily large SATA/NVMe volumes!
 
 struct LruBlockSlot {
     paddr: u64,
     last_tick: u64,
-    data: [u8; APFS_BLOCK_SIZE],
+    data: Box<[u8; APFS_BLOCK_SIZE]>,
 }
 
-/// Zero-full-volume-RAM-copy Streaming APFS driver backed by a fixed 64-slot (256 KiB) 4KiB LRU Block Cache!
+/// Zero-full-volume-RAM-copy Streaming APFS driver backed by a fixed 128-slot (512 KiB) 4KiB LRU Block Cache!
 pub struct ApfsStreamingVolume {
     dev: Arc<dyn BlockDevice>,
     total_blocks: u64,
@@ -900,6 +1076,7 @@ pub struct ApfsStreamingVolume {
     inodes: BTreeMap<u64, ApfsInode>,
     dir_entries: BTreeMap<(u64, String), u64>,
     extents: BTreeMap<u64, Vec<FileExtent>>,
+    symlinks: BTreeMap<u64, String>,
     lru: Vec<LruBlockSlot>,
     clock: u64,
     pub cache_hits: u64,
@@ -921,6 +1098,7 @@ impl ApfsStreamingVolume {
             inodes: BTreeMap::new(),
             dir_entries: BTreeMap::new(),
             extents: BTreeMap::new(),
+            symlinks: BTreeMap::new(),
             lru: Vec::with_capacity(STREAMING_LRU_CAPACITY_BLOCKS),
             clock: 0,
             cache_hits: 0,
@@ -953,20 +1131,21 @@ impl ApfsStreamingVolume {
         Ok(s)
     }
 
-    fn read_block_lru(&mut self, paddr: u64) -> Result<[u8; APFS_BLOCK_SIZE], ApfsError> {
+    fn read_block_lru_ref(&mut self, paddr: u64) -> Result<&[u8; APFS_BLOCK_SIZE], ApfsError> {
         if paddr >= self.total_blocks {
             return Err(ApfsError::InvalidImageSize);
         }
         self.clock += 1;
-        if let Some(slot) = self.lru.iter_mut().find(|e| e.paddr == paddr) {
-            slot.last_tick = self.clock;
+        if let Some(idx) = self.lru.iter().position(|e| e.paddr == paddr) {
+            self.lru[idx].last_tick = self.clock;
             self.cache_hits += 1;
-            return Ok(slot.data);
+            return Ok(&self.lru[idx].data);
         }
         self.cache_misses += 1;
-        let mut buf = [0u8; APFS_BLOCK_SIZE];
+        let mut boxed_buf: Box<[u8; APFS_BLOCK_SIZE]> =
+            vec![0u8; APFS_BLOCK_SIZE].into_boxed_slice().try_into().unwrap();
         self.dev
-            .read_sectors(paddr * SECTORS_PER_APFS_BLOCK, &mut buf)
+            .read_sectors(paddr * SECTORS_PER_APFS_BLOCK, &mut boxed_buf[..])
             .map_err(|_| ApfsError::IoError)?;
         if self.lru.len() >= STREAMING_LRU_CAPACITY_BLOCKS {
             let evict_idx = self
@@ -979,25 +1158,27 @@ impl ApfsStreamingVolume {
             self.lru[evict_idx] = LruBlockSlot {
                 paddr,
                 last_tick: self.clock,
-                data: buf,
+                data: boxed_buf,
             };
             self.cache_evictions += 1;
+            Ok(&self.lru[evict_idx].data)
         } else {
             self.lru.push(LruBlockSlot {
                 paddr,
                 last_tick: self.clock,
-                data: buf,
+                data: boxed_buf,
             });
+            let last = self.lru.len() - 1;
+            Ok(&self.lru[last].data)
         }
-        Ok(buf)
     }
 
-    fn read_verified_meta_block(&mut self, paddr: u64) -> Result<[u8; APFS_BLOCK_SIZE], ApfsError> {
-        let blk = self.read_block_lru(paddr)?;
-        if read_u64(&blk, 0)? != fletcher64_apfs(&blk[8..]) {
+    fn read_verified_meta_block(&mut self, paddr: u64) -> Result<Vec<u8>, ApfsError> {
+        let blk = self.read_block_lru_ref(paddr)?;
+        if read_u64(blk, 0)? != fletcher64_apfs(&blk[8..]) {
             return Err(ApfsError::ChecksumMismatch { block: paddr });
         }
-        Ok(blk)
+        Ok(blk.to_vec())
     }
 
     fn lookup_omap_streaming(&mut self, omap_pa: u64, target_oid: u64) -> Result<u64, ApfsError> {
@@ -1086,6 +1267,13 @@ impl ApfsStreamingVolume {
                         phys_block: read_u64(val, 8)?,
                     });
                 }
+                APFS_TYPE_SYMLINK_TARGET => {
+                    let end = val.iter().position(|&b| b == 0).unwrap_or(val.len());
+                    let target = String::from(
+                        core::str::from_utf8(&val[..end]).map_err(|_| ApfsError::CorruptBTree)?,
+                    );
+                    self.symlinks.insert(oid, target);
+                }
                 _ => {}
             }
         }
@@ -1104,7 +1292,72 @@ impl ApfsStreamingVolume {
         self.lru.len()
     }
 
-    /// Streams `[offset .. offset + dst.len()]` of `path` on demand through the 64-block LRU cache!
+    pub fn inode_count(&self) -> usize {
+        self.inodes.len()
+    }
+
+    pub fn symlink_count(&self) -> usize {
+        self.symlinks.len()
+    }
+
+    /// Exports every directory, symbolic link, and `(path, oid, mode, size_bytes)` regular file
+    /// descriptor from the in-memory B-Tree catalog without reading a single file data block!
+    pub fn export_catalog_entries(&self) -> Result<Vec<ApfsCatalogEntry>, ApfsError> {
+        let mut out = Vec::new();
+        collect_catalog_recursive(
+            APFS_ROOT_DIR_OID,
+            "",
+            &self.inodes,
+            &self.dir_entries,
+            &self.symlinks,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    /// Direct `O(log N)` streaming read of `[offset .. offset + dst.len()]` by `oid` through the LRU block cache!
+    pub fn stream_read_oid_range(
+        &mut self,
+        oid: u64,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, ApfsError> {
+        let ino = self.inodes.get(&oid).ok_or(ApfsError::NotFound)?;
+        if (ino.mode & S_IFMT) != S_IFREG {
+            return Err(ApfsError::NotARegularFile);
+        }
+        let fsize = ino.size_bytes as usize;
+        if offset >= fsize || dst.is_empty() {
+            return Ok(0);
+        }
+        let want = (fsize - offset).min(dst.len());
+        dst[..want].fill(0);
+        let ext_clone = self.extents.get(&oid).cloned().unwrap_or_default();
+        for ext in ext_clone {
+            let ext_start = ext.logical_off as usize;
+            let ext_end = ext_start + (ext.length_bytes as usize);
+            let req_end = offset + want;
+            if ext_end <= offset || ext_start >= req_end {
+                continue;
+            }
+            let ov_start = offset.max(ext_start);
+            let ov_end = req_end.min(ext_end);
+            let mut pos = ov_start;
+            while pos < ov_end {
+                let rel = pos - ext_start;
+                let blk_idx = rel / APFS_BLOCK_SIZE;
+                let blk_off = rel % APFS_BLOCK_SIZE;
+                let take = (ov_end - pos).min(APFS_BLOCK_SIZE - blk_off);
+                let blk = self.read_block_lru_ref(ext.phys_block + (blk_idx as u64))?;
+                let dst_pos = pos - offset;
+                dst[dst_pos..dst_pos + take].copy_from_slice(&blk[blk_off..blk_off + take]);
+                pos += take;
+            }
+        }
+        Ok(want)
+    }
+
+    /// Streams `[offset .. offset + dst.len()]` of `path` on demand through the LRU block cache!
     pub fn stream_read_range(
         &mut self,
         path: &str,
@@ -1121,47 +1374,30 @@ impl ApfsStreamingVolume {
                 .get(&(cur_oid, String::from(comp)))
                 .ok_or(ApfsError::NotFound)?;
         }
-        let ino = self.inodes.get(&cur_oid).ok_or(ApfsError::NotFound)?;
-        if (ino.mode & 0o170000) != S_IFREG {
-            return Err(ApfsError::NotARegularFile);
-        }
-        let fsize = ino.size_bytes as usize;
-        if offset >= fsize || dst.is_empty() {
-            return Ok(0);
-        }
-        let want = (fsize - offset).min(dst.len());
-        dst[..want].fill(0);
-        let ext_clone = self.extents.get(&cur_oid).cloned().unwrap_or_default();
-        for ext in ext_clone {
-            let ext_start = ext.logical_off as usize;
-            let ext_end = ext_start + (ext.length_bytes as usize);
-            let req_end = offset + want;
-            if ext_end <= offset || ext_start >= req_end {
-                continue;
-            }
-            let ov_start = offset.max(ext_start);
-            let ov_end = req_end.min(ext_end);
-            let mut pos = ov_start;
-            while pos < ov_end {
-                let rel = pos - ext_start;
-                let blk_idx = rel / APFS_BLOCK_SIZE;
-                let blk_off = rel % APFS_BLOCK_SIZE;
-                let take = (ov_end - pos).min(APFS_BLOCK_SIZE - blk_off);
-                let blk = self.read_block_lru(ext.phys_block + (blk_idx as u64))?;
-                let dst_pos = pos - offset;
-                dst[dst_pos..dst_pos + take].copy_from_slice(&blk[blk_off..blk_off + take]);
-                pos += take;
-            }
-        }
-        Ok(want)
+        self.stream_read_oid_range(cur_oid, offset, dst)
     }
+}
+
+enum BuilderItem {
+    Dir {
+        path: String,
+    },
+    File {
+        path: String,
+        mode: u16,
+        data: Vec<u8>,
+    },
+    Symlink {
+        path: String,
+        target: String,
+    },
 }
 
 pub struct ApfsImageBuilder {
     volume_name: String,
     xid: u64,
     multilevel_btree: bool,
-    files: Vec<(String, Vec<u8>)>,
+    items: Vec<BuilderItem>,
 }
 
 impl ApfsImageBuilder {
@@ -1170,7 +1406,7 @@ impl ApfsImageBuilder {
             volume_name: String::from(volume_name),
             xid,
             multilevel_btree: false,
-            files: Vec::new(),
+            items: Vec::new(),
         }
     }
 
@@ -1179,12 +1415,60 @@ impl ApfsImageBuilder {
             volume_name: String::from(volume_name),
             xid,
             multilevel_btree: true,
-            files: Vec::new(),
+            items: Vec::new(),
         }
     }
 
+    pub fn add_dir(&mut self, path: &str) {
+        self.items.push(BuilderItem::Dir {
+            path: String::from(path),
+        });
+    }
+
     pub fn add_file(&mut self, path: &str, data: Vec<u8>) {
-        self.files.push((String::from(path), data));
+        self.add_file_with_mode(path, 0o755, data);
+    }
+
+    pub fn add_file_with_mode(&mut self, path: &str, perm_bits: u16, data: Vec<u8>) {
+        self.items.push(BuilderItem::File {
+            path: String::from(path),
+            mode: S_IFREG | (perm_bits & 0o7777),
+            data,
+        });
+    }
+
+    pub fn add_symlink(&mut self, path: &str, target: &str) {
+        self.items.push(BuilderItem::Symlink {
+            path: String::from(path),
+            target: String::from(target),
+        });
+    }
+
+    fn ensure_parent_chain(
+        comps: &[&str],
+        dirs: &mut BTreeMap<(u64, String), u64>,
+        inodes: &mut Vec<ApfsInode>,
+        next_oid: &mut u64,
+    ) -> u64 {
+        let mut cur_dir = APFS_ROOT_DIR_OID;
+        for &dir_name in comps {
+            let key = (cur_dir, String::from(dir_name));
+            cur_dir = if let Some(&existing) = dirs.get(&key) {
+                existing
+            } else {
+                let d_oid = *next_oid;
+                *next_oid += 1;
+                dirs.insert(key, d_oid);
+                inodes.push(ApfsInode {
+                    oid: d_oid,
+                    parent_id: cur_dir,
+                    mode: S_IFDIR | 0o755,
+                    size_bytes: 0,
+                });
+                d_oid
+            };
+        }
+        cur_dir
     }
 
     pub fn build(self) -> Vec<u8> {
@@ -1197,137 +1481,200 @@ impl ApfsImageBuilder {
             mode: S_IFDIR | 0o755,
             size_bytes: 0,
         }];
-        let mut extents: Vec<(u64, FileExtent)> = Vec::new();
-        let meta_blocks: usize = if self.multilevel_btree { 9 } else { 7 };
+        let mut symlinks: Vec<(u64, String)> = Vec::new();
+        // `(file_oid, data_block_rel_index, num_blks)` — shifted by `meta_blocks` once leaf count is known!
+        let mut raw_extents: Vec<(u64, u64, u64)> = Vec::new();
 
-        for (path, bytes) in self.files {
-            let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-            let mut cur_dir = APFS_ROOT_DIR_OID;
-            for &dir_name in &comps[..comps.len() - 1] {
-                let key = (cur_dir, String::from(dir_name));
-                cur_dir = if let Some(&existing) = dirs.get(&key) {
-                    existing
-                } else {
-                    let d_oid = next_oid;
-                    next_oid += 1;
-                    dirs.insert(key, d_oid);
-                    inodes.push(ApfsInode {
-                        oid: d_oid,
-                        parent_id: cur_dir,
-                        mode: S_IFDIR | 0o755,
-                        size_bytes: 0,
-                    });
-                    d_oid
-                };
-            }
-            let file_name = comps[comps.len() - 1];
-            let f_oid = next_oid;
-            next_oid += 1;
-            dirs.insert((cur_dir, String::from(file_name)), f_oid);
-            inodes.push(ApfsInode {
-                oid: f_oid,
-                parent_id: cur_dir,
-                mode: S_IFREG | 0o755,
-                size_bytes: bytes.len() as u64,
-            });
-
-            if !bytes.is_empty() {
-                let start_paddr = (meta_blocks as u64) + (data_blocks.len() as u64);
-                let num_blks = (bytes.len() + APFS_BLOCK_SIZE - 1) / APFS_BLOCK_SIZE;
-                for i in 0..num_blks {
-                    let mut dblk = [0u8; APFS_BLOCK_SIZE];
-                    let s = i * APFS_BLOCK_SIZE;
-                    let e = (s + APFS_BLOCK_SIZE).min(bytes.len());
-                    dblk[..e - s].copy_from_slice(&bytes[s..e]);
-                    data_blocks.push(dblk);
+        for item in self.items {
+            match item {
+                BuilderItem::Dir { path } => {
+                    let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+                    if !comps.is_empty() {
+                        let _ = Self::ensure_parent_chain(&comps, &mut dirs, &mut inodes, &mut next_oid);
+                    }
                 }
-                extents.push((
-                    f_oid,
-                    FileExtent {
-                        logical_off: 0,
-                        length_bytes: (num_blks * APFS_BLOCK_SIZE) as u64,
-                        phys_block: start_paddr,
-                    },
-                ));
+                BuilderItem::Symlink { path, target } => {
+                    let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+                    if comps.is_empty() {
+                        continue;
+                    }
+                    let cur_dir = Self::ensure_parent_chain(
+                        &comps[..comps.len() - 1],
+                        &mut dirs,
+                        &mut inodes,
+                        &mut next_oid,
+                    );
+                    let link_name = comps[comps.len() - 1];
+                    let s_oid = next_oid;
+                    next_oid += 1;
+                    dirs.insert((cur_dir, String::from(link_name)), s_oid);
+                    inodes.push(ApfsInode {
+                        oid: s_oid,
+                        parent_id: cur_dir,
+                        mode: S_IFLNK | 0o777,
+                        size_bytes: target.len() as u64,
+                    });
+                    symlinks.push((s_oid, target));
+                }
+                BuilderItem::File { path, mode, data } => {
+                    let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+                    if comps.is_empty() {
+                        continue;
+                    }
+                    let cur_dir = Self::ensure_parent_chain(
+                        &comps[..comps.len() - 1],
+                        &mut dirs,
+                        &mut inodes,
+                        &mut next_oid,
+                    );
+                    let file_name = comps[comps.len() - 1];
+                    let f_oid = next_oid;
+                    next_oid += 1;
+                    dirs.insert((cur_dir, String::from(file_name)), f_oid);
+                    inodes.push(ApfsInode {
+                        oid: f_oid,
+                        parent_id: cur_dir,
+                        mode,
+                        size_bytes: data.len() as u64,
+                    });
+
+                    if !data.is_empty() {
+                        let rel_start = data_blocks.len() as u64;
+                        let num_blks = (data.len() + APFS_BLOCK_SIZE - 1) / APFS_BLOCK_SIZE;
+                        for i in 0..num_blks {
+                            let mut dblk = [0u8; APFS_BLOCK_SIZE];
+                            let s = i * APFS_BLOCK_SIZE;
+                            let e = (s + APFS_BLOCK_SIZE).min(data.len());
+                            dblk[..e - s].copy_from_slice(&data[s..e]);
+                            data_blocks.push(dblk);
+                        }
+                        raw_extents.push((f_oid, rel_start, num_blks as u64));
+                    }
+                }
             }
         }
 
+        // Compute exact number of leaf blocks required (`num_inode_leaves` + `num_other_leaves`).
+        // For small volumes (`<= ~100` inodes), `num_inode_leaves == 1` and `num_other_leaves == 1`,
+        // preserving exact `meta_blocks = 9` compatibility with Stage M7..M21!
+        let meta_blocks: usize = if self.multilevel_btree {
+            let inode_rec_sizes: Vec<usize> = vec![4 + 8 + 26; inodes.len()];
+            let mut other_rec_sizes: Vec<usize> =
+                Vec::with_capacity(dirs.len() + symlinks.len() + raw_extents.len());
+            for ((_, name), _) in &dirs {
+                other_rec_sizes.push(4 + (9 + name.len()) + 8);
+            }
+            for (_, target) in &symlinks {
+                other_rec_sizes.push(4 + 8 + (target.len() + 1));
+            }
+            for _ in &raw_extents {
+                other_rec_sizes.push(4 + 16 + 16);
+            }
+            let n_ino_leaves = count_leaves_for_record_sizes(&inode_rec_sizes);
+            let n_other_leaves = count_leaves_for_record_sizes(&other_rec_sizes);
+            7 + n_ino_leaves + n_other_leaves
+        } else {
+            7
+        };
+
+        let extents: Vec<(u64, FileExtent)> = raw_extents
+            .into_iter()
+            .map(|(f_oid, rel_start, num_blks)| {
+                (
+                    f_oid,
+                    FileExtent {
+                        logical_off: 0,
+                        length_bytes: num_blks * (APFS_BLOCK_SIZE as u64),
+                        phys_block: (meta_blocks as u64) + rel_start,
+                    },
+                )
+            })
+            .collect();
+
         let total_blocks = meta_blocks + data_blocks.len();
-        let mut disk = vec![[0u8; APFS_BLOCK_SIZE]; total_blocks];
+        let mut flat = vec![0u8; total_blocks * APFS_BLOCK_SIZE];
+        let write_blk = |flat_buf: &mut [u8], idx: usize, blk: &[u8; APFS_BLOCK_SIZE]| {
+            let off = idx * APFS_BLOCK_SIZE;
+            flat_buf[off..off + APFS_BLOCK_SIZE].copy_from_slice(blk);
+        };
 
-        disk[0][32..36].copy_from_slice(&NX_MAGIC.to_le_bytes());
-        disk[0][36..40].copy_from_slice(&(APFS_BLOCK_SIZE as u32).to_le_bytes());
-        disk[0][40..48].copy_from_slice(&(total_blocks as u64).to_le_bytes());
-        disk[0][160..168].copy_from_slice(&1u64.to_le_bytes());
-        disk[0][184..192].copy_from_slice(&0x400u64.to_le_bytes());
-        write_obj_header_and_sign(&mut disk[0], 1, self.xid, OBJECT_TYPE_NX_SUPERBLOCK);
+        let mut b0 = [0u8; APFS_BLOCK_SIZE];
+        b0[32..36].copy_from_slice(&NX_MAGIC.to_le_bytes());
+        b0[36..40].copy_from_slice(&(APFS_BLOCK_SIZE as u32).to_le_bytes());
+        b0[40..48].copy_from_slice(&(total_blocks as u64).to_le_bytes());
+        b0[160..168].copy_from_slice(&1u64.to_le_bytes());
+        b0[184..192].copy_from_slice(&0x400u64.to_le_bytes());
+        write_obj_header_and_sign(&mut b0, 1, self.xid, OBJECT_TYPE_NX_SUPERBLOCK);
+        write_blk(&mut flat, 0, &b0);
 
-        disk[1][48..56].copy_from_slice(&2u64.to_le_bytes());
-        write_obj_header_and_sign(&mut disk[1], 2, self.xid, OBJECT_TYPE_OMAP);
+        let mut b1 = [0u8; APFS_BLOCK_SIZE];
+        b1[48..56].copy_from_slice(&2u64.to_le_bytes());
+        write_obj_header_and_sign(&mut b1, 2, self.xid, OBJECT_TYPE_OMAP);
+        write_blk(&mut flat, 1, &b1);
 
-        disk[2][32..34].copy_from_slice(&(BTNODE_ROOT | BTNODE_LEAF).to_le_bytes());
-        disk[2][36..40].copy_from_slice(&1u32.to_le_bytes());
-        disk[2][56..64].copy_from_slice(&0x400u64.to_le_bytes());
-        disk[2][64..72].copy_from_slice(&self.xid.to_le_bytes());
-        disk[2][76..80].copy_from_slice(&(APFS_BLOCK_SIZE as u32).to_le_bytes());
-        disk[2][80..88].copy_from_slice(&3u64.to_le_bytes());
-        write_obj_header_and_sign(&mut disk[2], 3, self.xid, OBJECT_TYPE_BTREE);
+        let mut b2 = [0u8; APFS_BLOCK_SIZE];
+        b2[32..34].copy_from_slice(&(BTNODE_ROOT | BTNODE_LEAF).to_le_bytes());
+        b2[36..40].copy_from_slice(&1u32.to_le_bytes());
+        b2[56..64].copy_from_slice(&0x400u64.to_le_bytes());
+        b2[64..72].copy_from_slice(&self.xid.to_le_bytes());
+        b2[76..80].copy_from_slice(&(APFS_BLOCK_SIZE as u32).to_le_bytes());
+        b2[80..88].copy_from_slice(&3u64.to_le_bytes());
+        write_obj_header_and_sign(&mut b2, 3, self.xid, OBJECT_TYPE_BTREE);
+        write_blk(&mut flat, 2, &b2);
 
-        disk[3][32..36].copy_from_slice(&APFS_MAGIC.to_le_bytes());
-        disk[3][128..136].copy_from_slice(&4u64.to_le_bytes());
-        disk[3][136..144].copy_from_slice(&0x402u64.to_le_bytes());
+        let mut b3 = [0u8; APFS_BLOCK_SIZE];
+        b3[32..36].copy_from_slice(&APFS_MAGIC.to_le_bytes());
+        b3[128..136].copy_from_slice(&4u64.to_le_bytes());
+        b3[136..144].copy_from_slice(&0x402u64.to_le_bytes());
         let vnb = self.volume_name.as_bytes();
         let vn_len = vnb.len().min(255);
-        disk[3][704..704 + vn_len].copy_from_slice(&vnb[..vn_len]);
-        write_obj_header_and_sign(&mut disk[3], 0x400, self.xid, OBJECT_TYPE_FS);
+        b3[704..704 + vn_len].copy_from_slice(&vnb[..vn_len]);
+        write_obj_header_and_sign(&mut b3, 0x400, self.xid, OBJECT_TYPE_FS);
+        write_blk(&mut flat, 3, &b3);
 
-        disk[4][48..56].copy_from_slice(&5u64.to_le_bytes());
-        write_obj_header_and_sign(&mut disk[4], 4, self.xid, OBJECT_TYPE_OMAP);
+        let mut b4 = [0u8; APFS_BLOCK_SIZE];
+        b4[48..56].copy_from_slice(&5u64.to_le_bytes());
+        write_obj_header_and_sign(&mut b4, 4, self.xid, OBJECT_TYPE_OMAP);
+        write_blk(&mut flat, 4, &b4);
 
-        disk[5][32..34].copy_from_slice(&(BTNODE_ROOT | BTNODE_LEAF).to_le_bytes());
-        disk[5][36..40].copy_from_slice(&1u32.to_le_bytes());
-        disk[5][56..64].copy_from_slice(&0x402u64.to_le_bytes());
-        disk[5][64..72].copy_from_slice(&self.xid.to_le_bytes());
-        disk[5][76..80].copy_from_slice(&(APFS_BLOCK_SIZE as u32).to_le_bytes());
-        disk[5][80..88].copy_from_slice(&6u64.to_le_bytes());
-        write_obj_header_and_sign(&mut disk[5], 5, self.xid, OBJECT_TYPE_BTREE);
+        let mut b5 = [0u8; APFS_BLOCK_SIZE];
+        b5[32..34].copy_from_slice(&(BTNODE_ROOT | BTNODE_LEAF).to_le_bytes());
+        b5[36..40].copy_from_slice(&1u32.to_le_bytes());
+        b5[56..64].copy_from_slice(&0x402u64.to_le_bytes());
+        b5[64..72].copy_from_slice(&self.xid.to_le_bytes());
+        b5[76..80].copy_from_slice(&(APFS_BLOCK_SIZE as u32).to_le_bytes());
+        b5[80..88].copy_from_slice(&6u64.to_le_bytes());
+        write_obj_header_and_sign(&mut b5, 5, self.xid, OBJECT_TYPE_BTREE);
+        write_blk(&mut flat, 5, &b5);
 
         if self.multilevel_btree {
-            let mut cur7 = 56usize;
-            let mut nk7 = 0u32;
-            let mut first_k7 = [0u8; 8];
-            for (idx, ino) in inodes.iter().enumerate() {
+            let mut inode_recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(inodes.len());
+            for ino in &inodes {
                 let hdr = ino.oid | ((APFS_TYPE_INODE as u64) << 60);
-                let k = hdr.to_le_bytes();
-                if idx == 0 {
-                    first_k7 = k;
-                }
                 let mut v = [0u8; 26];
                 v[0..8].copy_from_slice(&ino.parent_id.to_le_bytes());
                 v[8..16].copy_from_slice(&ino.oid.to_le_bytes());
                 v[16..18].copy_from_slice(&ino.mode.to_le_bytes());
                 v[18..26].copy_from_slice(&ino.size_bytes.to_le_bytes());
-                push_kv_record(&mut disk[7], &mut cur7, &mut nk7, &k, &v).unwrap();
+                inode_recs.push((hdr.to_le_bytes().to_vec(), v.to_vec()));
             }
-            disk[7][32..34].copy_from_slice(&BTNODE_LEAF.to_le_bytes());
-            disk[7][34..36].copy_from_slice(&0u16.to_le_bytes());
-            disk[7][36..40].copy_from_slice(&nk7.to_le_bytes());
-            write_obj_header_and_sign(&mut disk[7], 7, self.xid, OBJECT_TYPE_BTREE_NODE);
 
-            let mut cur8 = 56usize;
-            let mut nk8 = 0u32;
-            let mut first_k8 = [0u8; 8];
-            for (idx, ((parent_oid, name), &child_oid)) in dirs.iter().enumerate() {
+            let mut other_recs: Vec<(Vec<u8>, Vec<u8>)> =
+                Vec::with_capacity(dirs.len() + symlinks.len() + extents.len());
+            for ((parent_oid, name), &child_oid) in &dirs {
                 let hdr = *parent_oid | ((APFS_TYPE_DIR_REC as u64) << 60);
-                if idx == 0 {
-                    first_k8 = hdr.to_le_bytes();
-                }
                 let mut k = Vec::with_capacity(9 + name.len());
                 k.extend_from_slice(&hdr.to_le_bytes());
                 k.extend_from_slice(name.as_bytes());
                 k.push(0);
-                let v = child_oid.to_le_bytes();
-                push_kv_record(&mut disk[8], &mut cur8, &mut nk8, &k, &v).unwrap();
+                other_recs.push((k, child_oid.to_le_bytes().to_vec()));
+            }
+            for (s_oid, target) in &symlinks {
+                let hdr = *s_oid | ((APFS_TYPE_SYMLINK_TARGET as u64) << 60);
+                let mut v = Vec::with_capacity(target.len() + 1);
+                v.extend_from_slice(target.as_bytes());
+                v.push(0);
+                other_recs.push((hdr.to_le_bytes().to_vec(), v));
             }
             for &(f_oid, ext) in &extents {
                 let hdr = f_oid | ((APFS_TYPE_FILE_EXTENT as u64) << 60);
@@ -1337,22 +1684,44 @@ impl ApfsImageBuilder {
                 let mut v = [0u8; 16];
                 v[0..8].copy_from_slice(&ext.length_bytes.to_le_bytes());
                 v[8..16].copy_from_slice(&ext.phys_block.to_le_bytes());
-                push_kv_record(&mut disk[8], &mut cur8, &mut nk8, &k, &v).unwrap();
+                other_recs.push((k.to_vec(), v.to_vec()));
             }
-            disk[8][32..34].copy_from_slice(&BTNODE_LEAF.to_le_bytes());
-            disk[8][34..36].copy_from_slice(&0u16.to_le_bytes());
-            disk[8][36..40].copy_from_slice(&nk8.to_le_bytes());
-            write_obj_header_and_sign(&mut disk[8], 8, self.xid, OBJECT_TYPE_BTREE_NODE);
 
+            let inode_leaves = pack_records_into_leaves(&inode_recs);
+            let other_leaves = pack_records_into_leaves(&other_recs);
+            assert_eq!(
+                7 + inode_leaves.len() + other_leaves.len(),
+                meta_blocks,
+                "leaf block count must match precomputed meta_blocks"
+            );
+
+            let mut b6 = [0u8; APFS_BLOCK_SIZE];
             let mut cur6 = 56usize;
             let mut nk6 = 0u32;
-            push_kv_record(&mut disk[6], &mut cur6, &mut nk6, &first_k7, &7u64.to_le_bytes()).unwrap();
-            push_kv_record(&mut disk[6], &mut cur6, &mut nk6, &first_k8, &8u64.to_le_bytes()).unwrap();
-            disk[6][32..34].copy_from_slice(&BTNODE_ROOT.to_le_bytes());
-            disk[6][34..36].copy_from_slice(&1u16.to_le_bytes());
-            disk[6][36..40].copy_from_slice(&nk6.to_le_bytes());
-            write_obj_header_and_sign(&mut disk[6], 0x402, self.xid, OBJECT_TYPE_BTREE);
+            let mut next_leaf_pa = 7usize;
+
+            for (first_k, mut leaf_blk) in inode_leaves.into_iter().chain(other_leaves.into_iter())
+            {
+                let paddr = next_leaf_pa as u64;
+                next_leaf_pa += 1;
+                write_obj_header_and_sign(
+                    &mut leaf_blk,
+                    paddr,
+                    self.xid,
+                    OBJECT_TYPE_BTREE_NODE,
+                );
+                write_blk(&mut flat, paddr as usize, &leaf_blk);
+                push_kv_record(&mut b6, &mut cur6, &mut nk6, &first_k, &paddr.to_le_bytes())
+                    .expect("root B-Tree index block holds up to 202 leaf pointers");
+            }
+
+            b6[32..34].copy_from_slice(&BTNODE_ROOT.to_le_bytes());
+            b6[34..36].copy_from_slice(&1u16.to_le_bytes());
+            b6[36..40].copy_from_slice(&nk6.to_le_bytes());
+            write_obj_header_and_sign(&mut b6, 0x402, self.xid, OBJECT_TYPE_BTREE);
+            write_blk(&mut flat, 6, &b6);
         } else {
+            let mut b6 = [0u8; APFS_BLOCK_SIZE];
             let mut cursor = 56usize;
             let mut nkeys = 0u32;
             for ino in &inodes {
@@ -1363,7 +1732,7 @@ impl ApfsImageBuilder {
                 v[8..16].copy_from_slice(&ino.oid.to_le_bytes());
                 v[16..18].copy_from_slice(&ino.mode.to_le_bytes());
                 v[18..26].copy_from_slice(&ino.size_bytes.to_le_bytes());
-                push_kv_record(&mut disk[6], &mut cursor, &mut nkeys, &k, &v).unwrap();
+                push_kv_record(&mut b6, &mut cursor, &mut nkeys, &k, &v).unwrap();
             }
             for ((parent_oid, name), &child_oid) in &dirs {
                 let hdr = *parent_oid | ((APFS_TYPE_DIR_REC as u64) << 60);
@@ -1372,7 +1741,14 @@ impl ApfsImageBuilder {
                 k.extend_from_slice(name.as_bytes());
                 k.push(0);
                 let v = child_oid.to_le_bytes();
-                push_kv_record(&mut disk[6], &mut cursor, &mut nkeys, &k, &v).unwrap();
+                push_kv_record(&mut b6, &mut cursor, &mut nkeys, &k, &v).unwrap();
+            }
+            for (s_oid, target) in &symlinks {
+                let hdr = *s_oid | ((APFS_TYPE_SYMLINK_TARGET as u64) << 60);
+                let mut v = Vec::with_capacity(target.len() + 1);
+                v.extend_from_slice(target.as_bytes());
+                v.push(0);
+                push_kv_record(&mut b6, &mut cursor, &mut nkeys, &hdr.to_le_bytes(), &v).unwrap();
             }
             for &(f_oid, ext) in &extents {
                 let hdr = f_oid | ((APFS_TYPE_FILE_EXTENT as u64) << 60);
@@ -1382,20 +1758,16 @@ impl ApfsImageBuilder {
                 let mut v = [0u8; 16];
                 v[0..8].copy_from_slice(&ext.length_bytes.to_le_bytes());
                 v[8..16].copy_from_slice(&ext.phys_block.to_le_bytes());
-                push_kv_record(&mut disk[6], &mut cursor, &mut nkeys, &k, &v).unwrap();
+                push_kv_record(&mut b6, &mut cursor, &mut nkeys, &k, &v).unwrap();
             }
-            disk[6][32..34].copy_from_slice(&(BTNODE_ROOT | BTNODE_LEAF).to_le_bytes());
-            disk[6][36..40].copy_from_slice(&nkeys.to_le_bytes());
-            write_obj_header_and_sign(&mut disk[6], 0x402, self.xid, OBJECT_TYPE_BTREE);
+            b6[32..34].copy_from_slice(&(BTNODE_ROOT | BTNODE_LEAF).to_le_bytes());
+            b6[36..40].copy_from_slice(&nkeys.to_le_bytes());
+            write_obj_header_and_sign(&mut b6, 0x402, self.xid, OBJECT_TYPE_BTREE);
+            write_blk(&mut flat, 6, &b6);
         }
 
-        for (i, dblk) in data_blocks.into_iter().enumerate() {
-            disk[meta_blocks + i] = dblk;
-        }
-
-        let mut flat = Vec::with_capacity(total_blocks * APFS_BLOCK_SIZE);
-        for blk in disk {
-            flat.extend_from_slice(&blk);
+        for (i, dblk) in data_blocks.iter().enumerate() {
+            write_blk(&mut flat, meta_blocks + i, dblk);
         }
         flat
     }
@@ -1497,7 +1869,6 @@ mod tests {
         .unwrap();
 
         let mut vol = ApfsVolume::mount_from_block_device(part.as_ref()).unwrap();
-        // Write a 2-block (8KiB) temporary file, then unlink it so Space Manager reclaims 2 blocks!
         vol.commit_write_file_cow("/tmp/scratch.bin", vec![0xAB; 6000], Some(part.as_ref()))
             .unwrap();
         assert_eq!(vol.list_directory("/tmp").unwrap().len(), 1);
@@ -1510,7 +1881,6 @@ mod tests {
         assert_eq!(reclaimed, 2);
         assert_eq!(reused_before, 0);
 
-        // Write a new file — Space Manager MUST recycle the 2 reclaimed blocks!
         vol.commit_write_file_cow(
             "/var/log/nvme_audit.log",
             b"NVME_COW_REUSED_BLOCKS_OK".to_vec(),
@@ -1560,7 +1930,7 @@ mod tests {
         let apfs_img = b.build();
         let mut gpt_disk = build_gpt_disk_with_apfs_partition("RXNU NvmeWorkHD", &apfs_img, 96);
         if gpt_disk.len() < 8192 * 512 {
-            gpt_disk.resize(8192 * 512, 0); // 4 MiB NVMe Namespace 1 image
+            gpt_disk.resize(8192 * 512, 0);
         }
         if let Ok(out_path) = std::env::var("RXNU_WRITE_M12_NVME_DISK") {
             std::fs::write(out_path, &gpt_disk).expect("write M12 NVMe GPT disk image");
@@ -1570,7 +1940,7 @@ mod tests {
     #[test]
     fn test_apfs_streaming_volume_zero_full_ram_copy() {
         let mut b = ApfsImageBuilder::new_multilevel("StreamHD", 500);
-        let mut big = vec![0u8; 40_960]; // 10 blocks (40 KiB)
+        let mut big = vec![0u8; 40_960];
         for (i, byte) in big.iter_mut().enumerate() {
             *byte = ((i * 7 + 3) & 0xFF) as u8;
         }
@@ -1595,5 +1965,77 @@ mod tests {
         assert_eq!(&win[..], &big[12_000..12_512]);
         let _ = sv.stream_read_range("/var/big_stream.bin", 12_000, &mut win).unwrap();
         assert!(sv.cache_hits >= 1);
+    }
+
+    #[test]
+    fn test_apfs_symlinks_and_multi_leaf_btree_scaling() {
+        let mut b = ApfsImageBuilder::new_multilevel("macOSBaseHD", 2200);
+        b.add_symlink("/etc", "private/etc");
+        b.add_symlink("/tmp", "private/tmp");
+        b.add_symlink("/var", "private/var");
+        for idx in 0..240u32 {
+            let p = alloc::format!("/usr/lib/system/libtest_{:03}.dylib", idx);
+            let payload = alloc::format!("MACHO_DYLIB_PAYLOAD_{:03}", idx).into_bytes();
+            b.add_file_with_mode(&p, 0o755, payload);
+        }
+        for idx in 0..95u32 {
+            let lp = alloc::format!("/usr/lib/libalias_{:03}.dylib", idx);
+            let lt = alloc::format!("system/libtest_{:03}.dylib", idx);
+            b.add_symlink(&lp, &lt);
+        }
+
+        let apfs_img = b.build();
+        let vol = ApfsVolume::mount_container_volume0(apfs_img.clone()).unwrap();
+        assert_eq!(vol.volume_name(), "macOSBaseHD");
+        assert_eq!(vol.btree_height(), 2);
+        assert_eq!(vol.read_symlink("/etc").unwrap(), "private/etc");
+        assert_eq!(
+            vol.read_symlink("/usr/lib/libalias_094.dylib").unwrap(),
+            "system/libtest_094.dylib"
+        );
+        assert_eq!(
+            vol.read_file("/usr/lib/system/libtest_239.dylib").unwrap(),
+            b"MACHO_DYLIB_PAYLOAD_239"
+        );
+
+        let gpt_img = build_gpt_disk_with_apfs_partition("macOS 15.2 BaseHD", &apfs_img, 128);
+        let ram_disk = RamBlockDevice::from_bytes(gpt_img);
+        let gpt = parse_gpt_from_device(ram_disk.as_ref()).unwrap();
+        let part = PartitionSlice::new(
+            ram_disk,
+            gpt.partitions[0].first_lba,
+            gpt.partitions[0].last_lba,
+        )
+        .unwrap();
+
+        let mut sv = ApfsStreamingVolume::open_streaming(part).unwrap();
+        assert_eq!(sv.symlink_count(), 98);
+        let catalog = sv.export_catalog_entries().unwrap();
+        let reg_cnt = catalog
+            .iter()
+            .filter(|e| matches!(e, ApfsCatalogEntry::RegularFile { .. }))
+            .count();
+        let sym_cnt = catalog
+            .iter()
+            .filter(|e| matches!(e, ApfsCatalogEntry::Symlink { .. }))
+            .count();
+        assert_eq!(reg_cnt, 240);
+        assert_eq!(sym_cnt, 98);
+
+        let entry239 = catalog
+            .iter()
+            .find_map(|e| match e {
+                ApfsCatalogEntry::RegularFile { path, oid, .. }
+                    if path == "/usr/lib/system/libtest_239.dylib" =>
+                {
+                    Some(*oid)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let mut buf = [0u8; 23];
+        let n = sv.stream_read_oid_range(entry239, 0, &mut buf).unwrap();
+        assert_eq!(n, 23);
+        assert_eq!(&buf, b"MACHO_DYLIB_PAYLOAD_239");
     }
 }

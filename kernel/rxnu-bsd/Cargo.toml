@@ -14,3 +14,6 @@ rxnu-mach = { path = "../rxnu-mach" }
 rxnu-mig-iokit = { path = "../rxnu-mig-iokit" }
 rxnu-net = { path = "../rxnu-net" }
 rxnu-osserialize = { path = "../rxnu-osserialize" }
+
+[dev-dependencies]
+rxnu-storage = { path = "../rxnu-storage" }

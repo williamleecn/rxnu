@@ -26,13 +26,18 @@ pub enum Errno {
     Enotty = 25,
     Enospc = 28,
     Espipe = 29,
+    Erofs = 30,
     Epipe = 32,
     Eagain = 35,
+    Einprogress = 36,
+    Ealready = 37,
     Enotsock = 38,
+    Enotsup = 45,
     Eafnosupport = 47,
     Eaddrinuse = 48,
     Enotconn = 57,
     Econnrefused = 61,
+    Eloop = 62,
     Enametoolong = 63,
     Enosys = 78,
 }
@@ -42,7 +47,6 @@ impl Errno {
     pub const fn code(self) -> u32 {
         self as u32
     }
-
 
     pub const fn from_net_error(e: NetError) -> Self {
         match e {

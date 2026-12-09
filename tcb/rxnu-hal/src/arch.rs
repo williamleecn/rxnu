@@ -369,15 +369,15 @@ mod hw {
     }
 
     #[repr(C, align(16))]
-    struct AlignedStack16K([u8; 16384]);
+    struct AlignedStack32K([u8; 32768]);
 
     #[repr(C, align(16))]
     #[derive(Clone, Copy)]
-    struct AlignedStack32K([u8; 32768]);
+    struct AlignedStack128K([u8; 131072]);
 
-    static mut DF_IST_STACK: AlignedStack16K = AlignedStack16K([0; 16384]);
-    static mut SYSCALL_RING0_STACKS: [AlignedStack32K; MAX_RING3_NESTING] =
-        [AlignedStack32K([0; 32768]); MAX_RING3_NESTING];
+    static mut DF_IST_STACK: AlignedStack32K = AlignedStack32K([0; 32768]);
+    static mut SYSCALL_RING0_STACKS: [AlignedStack128K; MAX_RING3_NESTING] =
+        [AlignedStack128K([0; 131072]); MAX_RING3_NESTING];
     static mut SYSCALL_FXSAVE_SLOTS: [FxsaveArea; MAX_RING3_NESTING] =
         [FxsaveArea::new_default(); MAX_RING3_NESTING];
     static mut ALIGNED_FX_SCRATCH: FxsaveArea = FxsaveArea::new_default();
@@ -1083,7 +1083,7 @@ mod hw {
     #[inline]
     unsafe fn ring0_stack_top(slot: usize) -> u64 {
         let base = core::ptr::addr_of!(SYSCALL_RING0_STACKS[slot]) as u64;
-        base + (core::mem::size_of::<AlignedStack32K>() as u64)
+        base + (core::mem::size_of::<AlignedStack128K>() as u64)
     }
 
     pub unsafe fn load_gdt_and_idt_on_secondary_cpu(cpu_slot: u16) {
@@ -1125,7 +1125,7 @@ mod hw {
         enable_cpu_simd_and_fpu();
 
         let df_stack_top = (core::ptr::addr_of!(DF_IST_STACK) as u64)
-            + (core::mem::size_of::<AlignedStack16K>() as u64);
+            + (core::mem::size_of::<AlignedStack32K>() as u64);
         let sys_stack_top = ring0_stack_top(0);
 
         BSP_TSS.ist[0] = df_stack_top;
