@@ -26,8 +26,47 @@ pub const EV_ONESHOT: u16 = 0x0010;
 pub const EV_CLEAR: u16 = 0x0020;
 pub const EV_RECEIPT: u16 = 0x0040;
 pub const EV_DISPATCH: u16 = 0x0080;
+pub const EV_ERROR: u16 = 0x4000;
 
 pub const NOTE_TRIGGER: u32 = 0x0100_0000;
+
+/// 32-byte Darwin x86_64 `struct kevent` (`#363 kevent`, `#pragma pack(4)`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeventWire {
+    pub ident: u64,
+    pub filter: i16,
+    pub flags: u16,
+    pub fflags: u32,
+    pub data: i64,
+    pub udata: u64,
+}
+
+impl KeventWire {
+    pub const SIZE: usize = 32;
+
+    pub fn decode(b: &[u8]) -> BsdResult<Self> {
+        if b.len() < Self::SIZE {
+            return Err(Errno::Efault);
+        }
+        Ok(Self {
+            ident: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            filter: i16::from_le_bytes([b[8], b[9]]),
+            flags: u16::from_le_bytes([b[10], b[11]]),
+            fflags: u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            data: i64::from_le_bytes(b[16..24].try_into().unwrap()),
+            udata: u64::from_le_bytes(b[24..32].try_into().unwrap()),
+        })
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.ident.to_le_bytes());
+        out.extend_from_slice(&self.filter.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.fflags.to_le_bytes());
+        out.extend_from_slice(&self.data.to_le_bytes());
+        out.extend_from_slice(&self.udata.to_le_bytes());
+    }
+}
 pub const NOTE_EXIT: u32 = 0x8000_0000;
 
 /// 48-byte `struct kevent64_s` (`bsd/sys/event.h`).
@@ -181,11 +220,26 @@ impl KqueueInstance {
         max_events: usize,
     ) -> Vec<KeventQosWire> {
         let mut g = self.notes.lock();
+        let mut ready = Vec::new();
 
         for ch in changes {
             let key = (ch.filter, ch.ident);
+
             if (ch.flags & EV_DELETE) != 0 {
                 g.remove(&key);
+                if max_events > 0 && ready.len() < max_events && (ch.flags & EV_RECEIPT) != 0 {
+                    ready.push(KeventQosWire {
+                        ident: ch.ident,
+                        filter: ch.filter,
+                        flags: EV_ERROR,
+                        qos: ch.qos,
+                        udata: ch.udata,
+                        fflags: 0,
+                        xflags: 0,
+                        data: 0,
+                        ext: [0; 4],
+                    });
+                }
                 continue;
             }
             if (ch.flags & EV_ADD) != 0 {
@@ -214,13 +268,24 @@ impl KqueueInstance {
                     kn.fflags |= ch.fflags & 0x00FF_FFFF;
                 }
             }
+            if max_events > 0 && ready.len() < max_events && (ch.flags & EV_RECEIPT) != 0 {
+                ready.push(KeventQosWire {
+                    ident: ch.ident,
+                    filter: ch.filter,
+                    flags: EV_ERROR,
+                    qos: ch.qos,
+                    udata: ch.udata,
+                    fflags: 0,
+                    xflags: 0,
+                    data: 0,
+                    ext: [0; 4],
+                });
+            }
         }
 
         if max_events == 0 {
             return Vec::new();
         }
-
-        let mut ready = Vec::new();
         let keys: Vec<(i16, u64)> = g.keys().copied().collect();
         for key in keys {
             if ready.len() >= max_events {
@@ -338,6 +403,40 @@ impl KqueueInstance {
                 data: q.data,
                 udata: q.udata,
                 ext: [q.ext[0], q.ext[1]],
+            })
+            .collect()
+    }
+
+    pub fn process_kevent_with_fd_poll(
+        &self,
+        ipc: &IpcSpace,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        changes: &[KeventWire],
+        max_events: usize,
+    ) -> Vec<KeventWire> {
+        let qos_changes: Vec<KeventQosWire> = changes
+            .iter()
+            .map(|c| KeventQosWire {
+                ident: c.ident,
+                filter: c.filter,
+                flags: c.flags,
+                qos: 0,
+                udata: c.udata,
+                fflags: c.fflags,
+                xflags: 0,
+                data: c.data,
+                ext: [0; 4],
+            })
+            .collect();
+        self.process_qos_with_fd_poll(ipc, fd_poll, &qos_changes, max_events)
+            .into_iter()
+            .map(|q| KeventWire {
+                ident: q.ident,
+                filter: q.filter,
+                flags: q.flags,
+                fflags: q.fflags,
+                data: q.data,
+                udata: q.udata,
             })
             .collect()
     }

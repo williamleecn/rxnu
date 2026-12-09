@@ -1,14 +1,20 @@
-//! `BsdProcess` & XNU-compliant `execve` image activator supporting per-process
-//! isolated `CR3` (`UserPmap`), `LC_LOAD_DYLIB` (`MH_DYLIB`) loading, `LC_DYLD_EXPORTS_TRIE`
-//! resolution, and `LC_DYLD_CHAINED_FIXUPS` (`DYLD_CHAINED_PTR_64`) dynamic binding/rebasing.
+//! `BsdProcess` & Dual-Mode XNU-compliant `execve` image activator supporting:
+//! 1. Native Apple `dyld4` (`dyld-1241.17`) dual-image demand-paged 6-segment activation
+//!    (`0` upfront file reads, `0` kernel `__DATA` modification, `8 MiB` lazy user stack,
+//!    and exact 8-key `apple[]` + `KernelArgs` ABI -> `dyld_base + 0x5000`).
+//! 2. `#!` shebang script interpreter activation (`#!/bin/bash`, `#!/bin/sh`).
+//! 3. Legacy RXNU synthetic `MH_DYLINKER` / kernel `LC_DYLD_CHAINED_FIXUPS` pre-linking for M4–M22 regression suites.
 
 use crate::errno::{BsdResult, Errno};
+use crate::kqueue::KqueueInstance;
 use crate::macho::{
-    apply_chained_fixups_in_vm, map_macho64_into_vm, parse_macho64, LoadedDylibExports,
+    apply_chained_fixups_in_vm, map_macho64_into_vm, map_macho64_lazy_from_source,
+    parse_macho64, parse_macho64_from_source, LoadedDylibExports, ParsedMachO64, MH_DYLINKER,
 };
 use crate::shared_region::SharedRegionState;
 use crate::signal::SignalTable;
 use crate::vfs::{FdTable, RamFs};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -17,13 +23,25 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rxnu_hal::mm::PAGE_SIZE;
 use rxnu_hal::sync::IrqSpinLock;
-use rxnu_mach::vm::{MachTaskContext, TaskVmSpace, VmProt};
+use rxnu_mach::vm::{FilePageSource, MachTaskContext, TaskVmSpace, VmProt};
 use rxnu_mach::{IpcPort, KernelObject, PortName};
 
 pub const USER_STACK_TOP_X86_64: u64 = 0x0000_7FFF_5FC0_0000;
 pub const USER_STACK_SIZE_BYTES: usize = 64 * 1024;
+pub const NATIVE_USER_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PIE_SLIDE: u64 = 0x0001_0000;
+pub const NATIVE_DYLD_BASE_X86_64: u64 = 0x0000_0001_0800_0000;
 pub const DEFAULT_DYLIB_BASE_X86_64: u64 = 0x0000_0001_2000_0000;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PthreadRegistration {
+    pub threadstart: u64,
+    pub wqthread: u64,
+    pub pthsize: u32,
+    pub stack_addr_hint: u64,
+    pub targetconc_ptr: u64,
+    pub dispatchqueue_offset: u32,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ExecLaunchState {
@@ -38,27 +56,38 @@ pub struct ExecLaunchState {
 
 pub struct BsdProcess {
     pub pid: u32,
+    pub ppid: u32,
     pub uid: u32,
+    pub euid: Arc<AtomicU32>,
+    pub gid: Arc<AtomicU32>,
+    pub egid: AtomicU32,
     pub slot: u64,
     pub task: Arc<MachTaskContext>,
     pub vfs: Arc<RamFs>,
     pub fds: IrqSpinLock<FdTable>,
     pub cwd: IrqSpinLock<String>,
     pub comm: Arc<IrqSpinLock<String>>,
+    pub exec_path: Arc<IrqSpinLock<String>>,
+    pub cmdline_args: Arc<IrqSpinLock<Vec<String>>>,
     pub shared_region: IrqSpinLock<SharedRegionState>,
     pub pgid: Arc<AtomicU32>,
     pub sid: AtomicU32,
     pub cthread_tls_base: IrqSpinLock<u64>,
+    pub pthread_reg: IrqSpinLock<PthreadRegistration>,
+    pub user_stack_top: AtomicU64,
     pub signals: Arc<IrqSpinLock<SignalTable>>,
     next_tid: AtomicU64,
     pub host_self_port: PortName,
     pub task_self_port: PortName,
     pub thread_self_port: PortName,
+    pub workq_kqueue: IrqSpinLock<Arc<KqueueInstance>>,
+    pub workloop_kqueues: IrqSpinLock<BTreeMap<u64, Arc<KqueueInstance>>>,
 }
 
 impl BsdProcess {
     fn from_task(
         pid: u32,
+        ppid: u32,
         uid: u32,
         slot: u64,
         vfs: Arc<RamFs>,
@@ -74,35 +103,60 @@ impl BsdProcess {
                 .unwrap();
             let thp = ipc
                 .insert_send_right(IpcPort::new_kobject(KernelObject::Thread {
-                    tid: ((pid as u64) << 8) | 1,
+                    tid: ((pid as u64) << 16) | 1,
                     pid,
                 }))
                 .unwrap();
             (hp, tp, thp)
         };
 
+        let init_gid = if uid == 0 { 0 } else { 20 };
+        let euid = Arc::new(AtomicU32::new(uid));
+        let gid = Arc::new(AtomicU32::new(init_gid));
         let pgid = Arc::new(AtomicU32::new(pid));
         let comm = Arc::new(IrqSpinLock::new(format!("proc-{}", pid)));
+        let exec_path = Arc::new(IrqSpinLock::new(String::new()));
+        let cmdline_args = Arc::new(IrqSpinLock::new(Vec::new()));
         let signals = Arc::new(IrqSpinLock::new(SignalTable::new()));
-        vfs.register_process_signals(pid, uid, Arc::clone(&pgid), Arc::clone(&comm), &signals);
+        vfs.register_process_meta(
+            pid,
+            ppid,
+            Arc::clone(&euid),
+            Arc::clone(&gid),
+            Arc::clone(&pgid),
+            Arc::clone(&comm),
+            Arc::clone(&exec_path),
+            Arc::clone(&cmdline_args),
+            &signals,
+        );
         Arc::new(Self {
             pid,
+            ppid,
             uid,
+            euid,
+            gid,
+            egid: AtomicU32::new(init_gid),
             slot,
             task,
             fds: IrqSpinLock::new(FdTable::new_with_stdio(Arc::clone(&vfs))),
             cwd: IrqSpinLock::new(String::from("/")),
             comm,
+            exec_path,
+            cmdline_args,
             vfs,
             shared_region: IrqSpinLock::new(SharedRegionState::default()),
             pgid,
             sid: AtomicU32::new(pid),
             cthread_tls_base: IrqSpinLock::new(0),
+            pthread_reg: IrqSpinLock::new(PthreadRegistration::default()),
+            user_stack_top: AtomicU64::new(USER_STACK_TOP_X86_64),
             signals,
             next_tid: AtomicU64::new(((pid as u64) << 16) | 2),
             host_self_port,
             task_self_port,
             thread_self_port,
+            workq_kqueue: IrqSpinLock::new(KqueueInstance::new()),
+            workloop_kqueues: IrqSpinLock::new(BTreeMap::new()),
         })
     }
 
@@ -117,16 +171,15 @@ impl BsdProcess {
             vfs.shared_region_vm.lock().set_use_hardware_pmap(true);
         }
         let task = MachTaskContext::new_with_slot(pid, uid, use_hardware_pmap, slot);
-        Self::from_task(pid, uid, slot, vfs, task)
+        Self::from_task(pid, 1, uid, slot, vfs, task)
     }
 
     /// Spawns a process with its own dedicated hardware `CR3` 4-level page table (`UserPmap`).
     pub fn spawn_isolated_cr3(pid: u32, uid: u32, vfs: Arc<RamFs>) -> BsdResult<Arc<Self>> {
         vfs.shared_region_vm.lock().set_use_hardware_pmap(true);
         let task = MachTaskContext::new_isolated_cr3(pid, uid).map_err(Errno::from_kern_return)?;
-        Ok(Self::from_task(pid, uid, 0, vfs, task))
+        Ok(Self::from_task(pid, 1, uid, 0, vfs, task))
     }
-
 
     /// Clones this `BsdProcess` via hardware Copy-on-Write (`fork` `#2`), sharing all writable
     /// pages as read-only `SharedCowFrame`s across parent & child isolated `CR3` page tables!
@@ -135,6 +188,9 @@ impl BsdProcess {
             .task
             .fork_cow_from(child_pid)
             .map_err(Errno::from_kern_return)?;
+        let cur_uid = self.euid.load(Ordering::Acquire);
+        let cur_gid = self.gid.load(Ordering::Acquire);
+        let cur_egid = self.egid.load(Ordering::Acquire);
         let (hp, tp, thp) = {
             let mut ipc = child_task.ipc.lock();
             let h = ipc
@@ -143,12 +199,12 @@ impl BsdProcess {
             let t = ipc
                 .insert_send_right(IpcPort::new_kobject(KernelObject::Task {
                     pid: child_pid,
-                    uid: self.uid,
+                    uid: cur_uid,
                 }))
                 .unwrap();
             let th = ipc
                 .insert_send_right(IpcPort::new_kobject(KernelObject::Thread {
-                    tid: ((child_pid as u64) << 8) | 1,
+                    tid: ((child_pid as u64) << 16) | 1,
                     pid: child_pid,
                 }))
                 .unwrap();
@@ -158,36 +214,56 @@ impl BsdProcess {
         let cloned_cwd = self.cwd.lock().clone();
         let cloned_sr = self.shared_region.lock().clone();
         let cloned_tls = *self.cthread_tls_base.lock();
+        let cloned_pth = *self.pthread_reg.lock();
+        let cloned_ustack = self.user_stack_top.load(Ordering::Acquire);
         let cloned_sigs = Arc::new(IrqSpinLock::new(self.signals.lock().clone()));
+        let child_euid = Arc::new(AtomicU32::new(cur_uid));
+        let child_gid = Arc::new(AtomicU32::new(cur_gid));
         let child_pgid = Arc::new(AtomicU32::new(self.pgid.load(Ordering::Acquire)));
         let child_comm = Arc::new(IrqSpinLock::new(self.comm.lock().clone()));
+        let child_exec = Arc::new(IrqSpinLock::new(self.exec_path.lock().clone()));
+        let child_argv = Arc::new(IrqSpinLock::new(self.cmdline_args.lock().clone()));
         let child_sid = self.sid.load(Ordering::Acquire);
-        self.vfs.register_process_signals(
+        self.vfs.register_process_meta(
             child_pid,
-            self.uid,
+            self.pid,
+            Arc::clone(&child_euid),
+            Arc::clone(&child_gid),
             Arc::clone(&child_pgid),
             Arc::clone(&child_comm),
+            Arc::clone(&child_exec),
+            Arc::clone(&child_argv),
             &cloned_sigs,
         );
 
         Ok(Arc::new(Self {
             pid: child_pid,
-            uid: self.uid,
+            ppid: self.pid,
+            uid: cur_uid,
+            euid: child_euid,
+            gid: child_gid,
+            egid: AtomicU32::new(cur_egid),
             slot: self.slot,
             task: child_task,
             vfs: Arc::clone(&self.vfs),
             fds: IrqSpinLock::new(cloned_fds),
             cwd: IrqSpinLock::new(cloned_cwd),
             comm: child_comm,
+            exec_path: child_exec,
+            cmdline_args: child_argv,
             shared_region: IrqSpinLock::new(cloned_sr),
             pgid: child_pgid,
             sid: AtomicU32::new(child_sid),
             cthread_tls_base: IrqSpinLock::new(cloned_tls),
+            pthread_reg: IrqSpinLock::new(cloned_pth),
+            user_stack_top: AtomicU64::new(cloned_ustack),
             signals: cloned_sigs,
             next_tid: AtomicU64::new(((child_pid as u64) << 16) | 2),
             host_self_port: hp,
             task_self_port: tp,
             thread_self_port: thp,
+            workq_kqueue: IrqSpinLock::new(KqueueInstance::new()),
+            workloop_kqueues: IrqSpinLock::new(BTreeMap::new()),
         }))
     }
 
@@ -196,10 +272,14 @@ impl BsdProcess {
         self.task.vm.lock().cr3_phys()
     }
 
+    #[inline]
+    pub fn main_tid(&self) -> u64 {
+        ((self.pid as u64) << 16) | 1
+    }
+
     pub fn alloc_tid(&self) -> u64 {
         self.next_tid.fetch_add(1, Ordering::Relaxed)
     }
-
 
     /// Replaces the calling process's user VM address space in place (`execve` `#59`)
     /// while preserving PID, open file descriptors, and current working directory!
@@ -209,9 +289,24 @@ impl BsdProcess {
         argv: &[&str],
         envp: &[&str],
     ) -> BsdResult<ExecLaunchState> {
-        let _ = self.vfs.read_file_bytes(exec_path)?; // Verify target exists BEFORE wiping old VM!
+        // Validate target file (and any `#!` interpreter) BEFORE wiping the caller's address space!
+        let probe_src = self.vfs.open_file_page_source(exec_path)?;
+        let mut head = [0u8; 256];
+        let got = probe_src
+            .read_at(0, &mut head)
+            .map_err(Errno::from_kern_return)?;
+        if got >= 2 && &head[0..2] == b"#!" {
+            let (interp, _) = parse_shebang_line(&head[..got])?;
+            let _ = self.vfs.open_file_page_source(&interp)?;
+        } else {
+            let _ = parse_macho64_from_source(&probe_src)?;
+        }
+
         self.task.vm.lock().reset_for_execve();
         *self.cthread_tls_base.lock() = 0;
+        *self.pthread_reg.lock() = PthreadRegistration::default();
+        *self.workq_kqueue.lock() = KqueueInstance::new();
+        self.workloop_kqueues.lock().clear();
         self.execve_from_vfs(exec_path, argv, envp)
     }
 
@@ -221,18 +316,85 @@ impl BsdProcess {
         argv: &[&str],
         envp: &[&str],
     ) -> BsdResult<ExecLaunchState> {
-        let exe_bytes = self.vfs.read_file_bytes(exec_path)?;
-        let parsed_exe = parse_macho64(&exe_bytes)?;
-        *self.comm.lock() = String::from(argv.first().copied().unwrap_or(exec_path));
+        let exe_source = self.vfs.open_file_page_source(exec_path)?;
 
+        // Check for `#!` shebang script (`#!/bin/bash`, `#!/bin/sh`, etc.)
+        let mut sb_probe = [0u8; 256];
+        let sb_n = exe_source
+            .read_at(0, &mut sb_probe)
+            .map_err(Errno::from_kern_return)?;
+        if sb_n >= 2 && &sb_probe[0..2] == b"#!" {
+            let (interp, opt_arg) = parse_shebang_line(&sb_probe[..sb_n])?;
+            let mut new_argv_owned: Vec<String> = Vec::with_capacity(argv.len() + 2);
+            new_argv_owned.push(interp.clone());
+            if let Some(a) = opt_arg {
+                new_argv_owned.push(a);
+            }
+            new_argv_owned.push(String::from(exec_path));
+            if argv.len() > 1 {
+                for &rest in &argv[1..] {
+                    new_argv_owned.push(String::from(rest));
+                }
+            }
+            let refs: Vec<&str> = new_argv_owned.iter().map(|s| s.as_str()).collect();
+            return self.execve_macho_inner(&interp, &refs, envp);
+        }
+
+        self.execve_macho_inner(exec_path, argv, envp)
+    }
+
+    fn execve_macho_inner(
+        &self,
+        exec_path: &str,
+        argv: &[&str],
+        envp: &[&str],
+    ) -> BsdResult<ExecLaunchState> {
+        let resolved_exec = self
+            .vfs
+            .resolve_path_with_symlinks(exec_path, true)
+            .unwrap_or_else(|_| String::from(exec_path));
+        let exe_source = self.vfs.open_file_page_source(&resolved_exec)?;
+        let parsed_exe = parse_macho64_from_source(&exe_source)?;
+
+        *self.comm.lock() = String::from(argv.first().copied().unwrap_or(exec_path));
+        *self.exec_path.lock() = resolved_exec.clone();
+        *self.cmdline_args.lock() = if argv.is_empty() {
+            vec![String::from(exec_path)]
+        } else {
+            argv.iter().map(|&s| String::from(s)).collect()
+        };
+
+        // Detect real Apple `dyld4` (`MH_DYLINKER` carrying `LC_DYLD_CHAINED_FIXUPS`, e.g. `dyld-1241.17`)!
+        if let Some(ref dyld_path) = parsed_exe.dylinker_path {
+            if let Ok(dyld_source) = self.vfs.open_file_page_source(dyld_path) {
+                if let Ok(parsed_dyld) = parse_macho64_from_source(&dyld_source) {
+                    if parsed_dyld.filetype == MH_DYLINKER && parsed_dyld.chained_fixups.is_some() {
+                        return self.execve_native_dyld4(
+                            &resolved_exec,
+                            &exe_source,
+                            &parsed_exe,
+                            dyld_path,
+                            &dyld_source,
+                            &parsed_dyld,
+                            argv,
+                            envp,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Legacy RXNU synthetic `MH_DYLINKER` / kernel pre-linking path (preserves M4–M22 100% untouched!)
+        self.task.set_single_user_null_bootstrap(false);
+        let exe_bytes = self.vfs.read_file_bytes(&resolved_exec)?;
         let exe_slide = DEFAULT_PIE_SLIDE + self.slot * 0x0010_0000;
         let dyld_slide = self.slot * 0x0010_0000;
         let stack_top = USER_STACK_TOP_X86_64 - self.slot * 0x0002_0000;
+        self.user_stack_top.store(stack_top, Ordering::Release);
 
         let mut vm = self.task.vm.lock();
         let loaded_exe = map_macho64_into_vm(&exe_bytes, &parsed_exe, &mut vm, exe_slide)?;
 
-        // Load all dependent `MH_DYLIB` images (`LC_LOAD_DYLIB`) and apply `LC_DYLD_CHAINED_FIXUPS`!
         let mut dylib_blobs: Vec<(u64, Arc<Vec<u8>>, usize, usize)> =
             Vec::with_capacity(parsed_exe.loaded_dylibs.len());
         for (idx, dylib_path) in parsed_exe.loaded_dylibs.iter().enumerate() {
@@ -286,7 +448,7 @@ impl BsdProcess {
             (rip, None)
         };
 
-        let apple_entry = format!("executable_path={}", exec_path);
+        let apple_entry = format!("executable_path={}", resolved_exec);
         let apple_slice = [apple_entry.as_str()];
         let initial_user_rsp = build_xnu_execve_stack_at(
             &mut vm,
@@ -307,6 +469,209 @@ impl BsdProcess {
             chained_rebases,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execve_native_dyld4(
+        &self,
+        resolved_exec: &str,
+        exe_source: &Arc<dyn FilePageSource>,
+        parsed_exe: &ParsedMachO64,
+        dyld_path: &str,
+        dyld_source: &Arc<dyn FilePageSource>,
+        parsed_dyld: &ParsedMachO64,
+        argv: &[&str],
+        envp: &[&str],
+    ) -> BsdResult<ExecLaunchState> {
+        self.task.set_single_user_null_bootstrap(true);
+
+        let exe_ino = self
+            .vfs
+            .stat_path_ex(resolved_exec, true)
+            .map(|s| s.ino)
+            .unwrap_or(1);
+        let dyld_ino = self
+            .vfs
+            .stat_path_ex(dyld_path, true)
+            .map(|s| s.ino)
+            .unwrap_or(2);
+
+        let exe_slide = DEFAULT_PIE_SLIDE + self.slot * 0x0010_0000;
+        let first_dyld_va = parsed_dyld
+            .segments
+            .iter()
+            .find(|s| s.segname != "__PAGEZERO" && s.vmsize > 0)
+            .map(|s| s.vmaddr)
+            .unwrap_or(0);
+        let dyld_slide = if first_dyld_va == 0 {
+            NATIVE_DYLD_BASE_X86_64 + self.slot * 0x0040_0000
+        } else {
+            self.slot * 0x0040_0000
+        };
+        let stack_top = USER_STACK_TOP_X86_64 - self.slot * 0x0090_0000;
+        let stack_size = NATIVE_USER_STACK_SIZE_BYTES as u64;
+        let stack_base = stack_top - stack_size;
+        self.user_stack_top.store(stack_top, Ordering::Release);
+
+        // Draw fresh per-execve random tokens (`stack_guard`, `malloc_entropy`, `ptr_munge`)
+        let mut rnd = [0u8; 32];
+        self.vfs.fill_random_bytes(&mut rnd);
+        let raw_guard = u64::from_le_bytes(rnd[0..8].try_into().unwrap())
+            & 0x00FF_FFFF_FFFF_FF00
+            | 0x0052_584E_5500_0100;
+        let ent0 = u64::from_le_bytes(rnd[8..16].try_into().unwrap()) | 1;
+        let ent1 = u64::from_le_bytes(rnd[16..24].try_into().unwrap()) | 3;
+        let munge = u64::from_le_bytes(rnd[24..32].try_into().unwrap()) | 0x5258_4E55_0000_0001;
+
+        let apple_owned = [
+            format!("executable_path={}", resolved_exec),
+            format!("executable_file=0x0000000000000001,0x{:016x}", exe_ino),
+            format!("dyld_file=0x0000000000000001,0x{:016x}", dyld_ino),
+            format!(
+                "main_stack=0x{:x},0x{:x},0x{:x},0x{:x}",
+                stack_top, stack_size, stack_base, stack_size
+            ),
+            format!("stack_guard=0x{:016x}", raw_guard),
+            format!("malloc_entropy=0x{:016x},0x{:016x}", ent0, ent1),
+            format!("ptr_munge=0x{:016x}", munge),
+            format!("th_port=0x{:x}", self.thread_self_port.raw()),
+        ];
+        let apple_refs: Vec<&str> = apple_owned.iter().map(|s| s.as_str()).collect();
+
+        let eff_argv_owned;
+        let argv_slice: &[&str] = if argv.is_empty() {
+            eff_argv_owned = [resolved_exec];
+            &eff_argv_owned
+        } else {
+            argv
+        };
+
+        let mut vm = self.task.vm.lock();
+        let loaded_exe = map_macho64_lazy_from_source(exe_source, parsed_exe, &mut vm, exe_slide)?;
+        let loaded_dyld =
+            map_macho64_lazy_from_source(dyld_source, parsed_dyld, &mut vm, dyld_slide)?;
+        let entry_rip = loaded_dyld.direct_entry_rip.ok_or(Errno::Enoexec)?;
+
+        let initial_user_rsp = build_xnu_lazy_execve_stack_at(
+            &mut vm,
+            stack_top,
+            NATIVE_USER_STACK_SIZE_BYTES,
+            loaded_exe.mh_header_vaddr,
+            argv_slice,
+            envp,
+            &apple_refs,
+        )?;
+
+        Ok(ExecLaunchState {
+            mh_execute_header_vaddr: loaded_exe.mh_header_vaddr,
+            entry_rip,
+            initial_user_rsp,
+            dyld_header_vaddr: Some(loaded_dyld.mh_header_vaddr),
+            loaded_dylib_count: 0,
+            chained_binds: 0,
+            chained_rebases: 0,
+        })
+    }
+}
+
+fn parse_shebang_line(buf: &[u8]) -> BsdResult<(String, Option<String>)> {
+    let line_end = buf
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r' || b == 0)
+        .unwrap_or(buf.len());
+    let line = core::str::from_utf8(&buf[2..line_end])
+        .map_err(|_| Errno::Enoexec)?
+        .trim();
+    if line.is_empty() || !line.starts_with('/') {
+        return Err(Errno::Enoexec);
+    }
+    let mut parts = line.splitn(2, |c: char| c == ' ' || c == '\t');
+    let interp = String::from(parts.next().ok_or(Errno::Enoexec)?);
+    let opt_arg = parts
+        .next()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Ok((interp, opt_arg))
+}
+
+/// Maps an `8 MiB` lazy demand-zero user stack VMA `[stack_top - stack_size .. stack_top)`
+/// and populates ONLY the top `32 KiB` frame holding `[mh_execute_header_va, argc, argv..., 0, envp..., 0, apple..., 0]`!
+pub fn build_xnu_lazy_execve_stack_at(
+    vm: &mut TaskVmSpace,
+    stack_top: u64,
+    stack_size: usize,
+    mh_execute_header_va: u64,
+    argv: &[&str],
+    envp: &[&str],
+    apple: &[&str],
+) -> BsdResult<u64> {
+    let top_window: usize = 32 * 1024;
+    if stack_size < top_window {
+        return Err(Errno::Einval);
+    }
+    let stack_base = stack_top - (stack_size as u64);
+    vm.map_mmap_anonymous_lazy(stack_base, true, stack_size, VmProt::RW)
+        .map_err(Errno::from_kern_return)?;
+
+    let window_base_va = stack_top - (top_window as u64);
+    let mut top_buf = vec![0u8; top_window];
+    let mut str_cursor = top_window - 256;
+
+    let mut push_cstr = |s: &str| -> BsdResult<u64> {
+        let needed = s.len() + 1;
+        if str_cursor < PAGE_SIZE + needed {
+            return Err(Errno::Enomem);
+        }
+        str_cursor -= needed;
+        top_buf[str_cursor..str_cursor + s.len()].copy_from_slice(s.as_bytes());
+        top_buf[str_cursor + s.len()] = 0;
+        Ok(window_base_va + (str_cursor as u64))
+    };
+
+    let mut apple_ptrs = Vec::with_capacity(apple.len());
+    for &a in apple.iter().rev() {
+        apple_ptrs.push(push_cstr(a)?);
+    }
+    apple_ptrs.reverse();
+
+    let mut env_ptrs = Vec::with_capacity(envp.len());
+    for &e in envp.iter().rev() {
+        env_ptrs.push(push_cstr(e)?);
+    }
+    env_ptrs.reverse();
+
+    let mut arg_ptrs = Vec::with_capacity(argv.len());
+    for &a in argv.iter().rev() {
+        arg_ptrs.push(push_cstr(a)?);
+    }
+    arg_ptrs.reverse();
+
+    let mut words =
+        Vec::with_capacity(2 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + apple_ptrs.len() + 1);
+    words.push(mh_execute_header_va);
+    words.push(argv.len() as u64);
+    words.extend_from_slice(&arg_ptrs);
+    words.push(0);
+    words.extend_from_slice(&env_ptrs);
+    words.push(0);
+    words.extend_from_slice(&apple_ptrs);
+    words.push(0);
+
+    let frame_bytes = words.len() * 8;
+    let raw_sp_off = (str_cursor.checked_sub(frame_bytes).ok_or(Errno::Enomem)?) & !0xFusize;
+    if raw_sp_off < 64 {
+        return Err(Errno::Enomem);
+    }
+    for (i, &w) in words.iter().enumerate() {
+        let off = raw_sp_off + i * 8;
+        top_buf[off..off + 8].copy_from_slice(&w.to_le_bytes());
+    }
+
+    let write_va = window_base_va + (raw_sp_off as u64);
+    vm.write_user_bytes(write_va, &top_buf[raw_sp_off..])
+        .map_err(Errno::from_kern_return)?;
+
+    Ok(write_va)
 }
 
 pub fn build_xnu_execve_stack(

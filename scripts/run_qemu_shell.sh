@@ -5,6 +5,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT_DIR}"
 
+USE_MACOS_BASH=0
+for arg in "$@"; do
+    case "${arg}" in
+        --macos-bash)
+            USE_MACOS_BASH=1
+            ;;
+    esac
+done
+
 if [ -d "/tmp/cargo/bin" ]; then
     export RUSTUP_HOME="/tmp/rustup"
     export CARGO_HOME="/tmp/cargo"
@@ -34,6 +43,8 @@ mkdir -p "${ROOT_DIR}/target" "${ROOT_DIR}/target/m20_macho"
 DISK_IMG="${ROOT_DIR}/target/apfs_sata_m20.img"
 USR_DISK_IMG="${ROOT_DIR}/target/userland_sata_m20.img"
 NVME_DISK_IMG="${ROOT_DIR}/target/nvme_apfs_m20.img"
+MACOS15_DISK_IMG="${MACOS15_DISK_IMG:-${ROOT_DIR}/target/macos15_rootfs.img}"
+MACOS15_ROOTFS_DIR="${MACOS15_ROOTFS_DIR:-$(cd "${ROOT_DIR}/.." && pwd)/macos15_base/extracted}"
 
 # Generate SATA DataHD / NVMe APFS images if not yet created
 if [ ! -f "${DISK_IMG}" ] || [ ! -f "${NVME_DISK_IMG}" ]; then
@@ -42,7 +53,7 @@ if [ ! -f "${DISK_IMG}" ] || [ ! -f "${NVME_DISK_IMG}" ]; then
         cargo test -p rxnu-apfs --quiet
 fi
 
-echo "=== [2/5] Building Userland Darwin Mach-O Binaries (including interactive /bin/rxsh) ==="
+echo "=== [2/5] Building Userland Darwin Mach-O Binaries ==="
 cargo build --release -p elf2macho
 ELF2MACHO="${ROOT_DIR}/target/release/elf2macho"
 
@@ -107,6 +118,20 @@ ELF2MACHO="${ROOT_DIR}/target/release/elf2macho"
     "/bin/net_hid_diag=${ROOT_DIR}/target/m20_macho/net_hid_diag" \
     "/sbin/rxsshd=${ROOT_DIR}/target/m20_macho/rxsshd"
 
+EXTRA_DRIVE_ARGS=()
+if [ "${USE_MACOS_BASH}" -eq 1 ]; then
+    if [ ! -f "${MACOS15_DISK_IMG}" ]; then
+        echo "=== Packing 512 MiB GPT+APFS macOS 15.2 Base System Rootfs (${MACOS15_DISK_IMG}) ==="
+        "${ELF2MACHO}" --mode pack-macos-rootfs \
+            --dir "${MACOS15_ROOTFS_DIR}" \
+            --out "${MACOS15_DISK_IMG}"
+    fi
+    EXTRA_DRIVE_ARGS+=(
+        -drive "id=sata_macos15,if=none,format=raw,snapshot=on,file=${MACOS15_DISK_IMG}"
+        -device "ide-hd,drive=sata_macos15,bus=ide.3"
+    )
+fi
+
 echo "=== [3/5] Building UEFI Bootloader & Dynamic .rkext AHCI Driver ==="
 cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 
@@ -123,7 +148,7 @@ ld.lld -m elf_x86_64 -r -S -T "${ROOT_DIR}/drivers/rkext.ld" \
     "${RKEXT_A}" \
     -o "${RKEXT_ELF}"
 
-echo "=== [4/5] Building RXNU Kernel (--features interactive-shell) ==="
+echo "=== [4/5] Building RXNU Kernel v4.0.0 (--features interactive-shell) ==="
 CARGO_TARGET_DIR="${ROOT_DIR}/target/shell_build" \
 RUSTFLAGS="-C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --features interactive-shell --target x86_64-unknown-none
@@ -161,7 +186,7 @@ if [ -t 0 ]; then
     SERIAL_OPT="mon:stdio"
 fi
 
-echo "=== [5/5] Booting RXNU v3.0.0 Interactive Shell on COM1 Serial (Ctrl-A x to force quit) ==="
+echo "=== [5/5] Booting RXNU v4.0.0 GA Interactive Shell on COM1 Serial (Ctrl-A x to force quit) ==="
 set +e
 qemu-system-x86_64 \
     -machine q35 \
@@ -176,6 +201,7 @@ qemu-system-x86_64 \
     -device ide-hd,drive=sata_apfs,bus=ide.1 \
     -drive id=sata_usr,if=none,format=raw,file="${USR_DISK_IMG}" \
     -device ide-hd,drive=sata_usr,bus=ide.2 \
+    "${EXTRA_DRIVE_ARGS[@]}" \
     -drive id=nvme_disk,if=none,format=raw,file="${NVME_DISK_IMG}" \
     -device nvme,drive=nvme_disk,serial=RXNU-NVME-12 \
     -device qemu-xhci,id=xhci0 \

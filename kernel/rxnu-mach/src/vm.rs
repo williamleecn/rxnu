@@ -82,6 +82,13 @@ impl VmProt {
         !self.readable && !self.writable && !self.executable
     }
 
+    #[inline]
+    pub const fn to_mach_prot(self) -> i32 {
+        (if self.readable { 1 } else { 0 })
+            | (if self.writable { 2 } else { 0 })
+            | (if self.executable { 4 } else { 0 })
+    }
+
     pub const fn from_mach_prot(prot: i32) -> Result<Self, KernReturn> {
         let readable = (prot & 0x01) != 0;
         let writable = (prot & 0x02) != 0;
@@ -619,10 +626,27 @@ impl TaskVmSpace {
         }
     }
 
-    /// Finds a non-overlapping canonical user virtual address range of `size_bytes`.
-    fn reserve_va_range(&mut self, size_bytes: usize) -> Result<u64, KernReturn> {
+    /// Queries the first VMA whose `[start_vaddr, end_vaddr)` has `end_vaddr > query_addr`
+    /// (implementing XNU `mach_vm_region` / `mach_vm_region_recurse` semantics).
+    pub fn query_vm_region(&self, query_addr: u64) -> Option<(u64, u64, VmProt)> {
+        if let Some(vma) = self.find_vma_containing(query_addr) {
+            return Some((vma.start_vaddr, vma.size_bytes as u64, vma.prot));
+        }
+        let (_, next_vma) = self.vmas.range(query_addr..).next()?;
+        Some((next_vma.start_vaddr, next_vma.size_bytes as u64, next_vma.prot))
+    }
+
+    /// Finds a non-overlapping canonical user virtual address range of `size_bytes` satisfying `(addr & align_mask) == 0`.
+    pub fn reserve_va_range_aligned(&mut self, size_bytes: usize, align_mask: u64) -> Result<u64, KernReturn> {
         let aligned = align_up_page(size_bytes.max(PAGE_SIZE));
-        let mut cand = (self.next_vaddr.max(USER_TASK_VM_ALLOC_BASE) + 0xFFF) & !0xFFFu64;
+        let eff_mask = if align_mask <= 0xFFF {
+            0xFFFu64
+        } else {
+            let next_pow2 = (align_mask.saturating_add(1)).next_power_of_two();
+            next_pow2.saturating_sub(1).max(0xFFF)
+        };
+        let base_start = self.next_vaddr.max(USER_TASK_VM_ALLOC_BASE);
+        let mut cand = base_start.checked_add(eff_mask).ok_or(KernReturn::NoSpace)? & !eff_mask;
         loop {
             let end = cand
                 .checked_add(aligned as u64)
@@ -630,16 +654,27 @@ impl TaskVmSpace {
             if end > USER_CANONICAL_LIMIT {
                 return Err(KernReturn::NoSpace);
             }
-            // Check if any existing VMA overlaps `[cand, end)`
             if let Some((_, vma)) = self.vmas.range(..end).next_back() {
                 if vma.end_vaddr() > cand {
-                    cand = (vma.end_vaddr() + (PAGE_SIZE as u64) + 0xFFF) & !0xFFFu64;
+                    cand = vma
+                        .end_vaddr()
+                        .saturating_add(PAGE_SIZE as u64)
+                        .checked_add(eff_mask)
+                        .ok_or(KernReturn::NoSpace)?
+                        & !eff_mask;
                     continue;
                 }
             }
-            self.next_vaddr = end.saturating_add(PAGE_SIZE as u64);
+            if eff_mask <= 0x1F_FFFF {
+                self.next_vaddr = end.saturating_add(PAGE_SIZE as u64);
+            }
             return Ok(cand);
         }
+    }
+
+    /// Finds a non-overlapping canonical user virtual address range of `size_bytes`.
+    fn reserve_va_range(&mut self, size_bytes: usize) -> Result<u64, KernReturn> {
+        self.reserve_va_range_aligned(size_bytes, 0xFFF)
     }
 
     fn check_no_overlap(&self, vaddr: u64, aligned_size: usize) -> Result<(), KernReturn> {
@@ -886,6 +921,61 @@ impl TaskVmSpace {
 
     /// Maps an anonymous zero-filled VMA lazily (`0` physical frames up front!), supporting
     /// `PROT_NONE` reservations (`dyld` dylib span reservation) and `MAP_FIXED` sub-range overwrite!
+    /// Implements `_kernelrpc_mach_vm_allocate_trap` (`#10`) and `_kernelrpc_mach_vm_map_trap` (`#15`)
+    /// with support for `anywhere`, `fixed_overwrite`, exact non-overwrite fixed allocation, and `align_mask`.
+    pub fn map_mach_vm_anonymous_lazy(
+        &mut self,
+        addr_hint: u64,
+        anywhere: bool,
+        fixed_overwrite: bool,
+        size_bytes: usize,
+        align_mask: u64,
+        prot: VmProt,
+    ) -> Result<u64, KernReturn> {
+        if size_bytes == 0 {
+            return Err(KernReturn::InvalidArgument);
+        }
+        let _ = prot.to_page_perms()?;
+        let aligned_size = align_up_page(size_bytes);
+        let target_va = if !anywhere {
+            let page_va = addr_hint & !0xFFFu64;
+            if page_va == 0 {
+                return Err(KernReturn::InvalidAddress);
+            }
+            let end = page_va
+                .checked_add(aligned_size as u64)
+                .ok_or(KernReturn::InvalidAddress)?;
+            if end > USER_CANONICAL_LIMIT {
+                return Err(KernReturn::InvalidAddress);
+            }
+            if fixed_overwrite {
+                self.unmap_range(page_va, aligned_size)?;
+            } else {
+                self.check_no_overlap(page_va, aligned_size)?;
+            }
+            page_va
+        } else if addr_hint != 0
+            && (addr_hint & align_mask.max(0xFFF)) == 0
+            && self.check_no_overlap(addr_hint, aligned_size).is_ok()
+        {
+            addr_hint
+        } else {
+            self.reserve_va_range_aligned(aligned_size, align_mask)?
+        };
+
+        self.vmas.insert(
+            target_va,
+            VmaArea {
+                start_vaddr: target_va,
+                size_bytes: aligned_size,
+                unaligned_len: size_bytes,
+                prot,
+                source: VmaSource::AnonymousZero,
+            },
+        );
+        Ok(target_va)
+    }
+
     pub fn map_mmap_anonymous_lazy(
         &mut self,
         addr_hint: u64,
@@ -1908,6 +1998,8 @@ pub struct MachTaskContext {
     pub uid: u32,
     pub ipc: IrqSpinLock<crate::IpcSpace>,
     pub vm: IrqSpinLock<TaskVmSpace>,
+    single_user_null_bootstrap: core::sync::atomic::AtomicBool,
+    dyld_all_image_info: IrqSpinLock<(u64, u64)>,
 }
 
 impl MachTaskContext {
@@ -1921,6 +2013,8 @@ impl MachTaskContext {
             uid,
             ipc: IrqSpinLock::new(crate::IpcSpace::new(pid)),
             vm: IrqSpinLock::new(TaskVmSpace::with_slot(use_hardware_pmap, slot)),
+            single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(false),
+            dyld_all_image_info: IrqSpinLock::new((0, 0)),
         })
     }
 
@@ -1931,17 +2025,44 @@ impl MachTaskContext {
             uid,
             ipc: IrqSpinLock::new(crate::IpcSpace::new(pid)),
             vm: IrqSpinLock::new(vm),
+            single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(false),
+            dyld_all_image_info: IrqSpinLock::new((0, 0)),
         }))
     }
 
     pub fn fork_cow_from(&self, child_pid: u32) -> Result<Arc<Self>, KernReturn> {
         let child_vm = self.vm.lock().fork_cow_isolated_cr3()?;
+        let su = self.is_single_user_null_bootstrap();
+        let di = *self.dyld_all_image_info.lock();
         Ok(Arc::new(Self {
             pid: child_pid,
             uid: self.uid,
             ipc: IrqSpinLock::new(crate::IpcSpace::new(child_pid)),
             vm: IrqSpinLock::new(child_vm),
+            single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(su),
+            dyld_all_image_info: IrqSpinLock::new(di),
         }))
+    }
+
+    #[inline]
+    pub fn set_single_user_null_bootstrap(&self, enabled: bool) {
+        self.single_user_null_bootstrap
+            .store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_single_user_null_bootstrap(&self) -> bool {
+        self.single_user_null_bootstrap.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_dyld_all_image_info(&self, addr: u64, size: u64) {
+        *self.dyld_all_image_info.lock() = (addr, size);
+    }
+
+    #[inline]
+    pub fn dyld_all_image_info(&self) -> (u64, u64) {
+        *self.dyld_all_image_info.lock()
     }
 }
 

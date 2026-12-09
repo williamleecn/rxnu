@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(feature = "interactive-shell", allow(dead_code, unused_imports))]
 
-//! `rxnu-kernel` (v3.2.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v4.0.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -216,7 +216,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v3.2.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v4.0.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -298,10 +298,16 @@ fn kernel_main(ctx: &HalContext) -> ! {
     run_m21_verification_suite(ctx, &mig_server);
 
     kprintln!("\n--- [Phase 22] Stage M22 VMA Interval Tree, Lazy File mmap + SharedFilePageCache & Streaming macOS 15.2 Rootfs Suite ---");
-    let _ahci_vtd_domain = run_m22_verification_suite(&registry, &mig_server, &vtd);
+    let (_ahci_vtd_domain, macos_vfs) = run_m22_verification_suite(&registry, &mig_server, &vtd);
+
+    kprintln!("\n--- [Phase 23..25] Stage M23..M25 Native Apple dyld-1241.17, libSystem/libobjc/CF, /bin/ps & /bin/bash Suite ---");
+    run_m23_m24_m25_verification_suite(&mig_server, &macos_vfs);
+
+    kprintln!("\n--- [Phase 26] Stage M26 Live e1000e BSD Socket Bridge & Native Apple /usr/bin/curl HTTP/HTTPS GA Suite ---");
+    run_m26_verification_suite(&mig_server, &macos_vfs, &vtd);
 
     kprintln!("================================================================");
-    kprintln!("[M22 COMPLETE] RXNU v3.2.0 Framekernel Stage M1..M22 ALL VERIFIED!");
+    kprintln!("[M26 COMPLETE] RXNU Framekernel Stage M1..M26 (v4.0.0 GA) ALL VERIFIED!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
     }
@@ -386,7 +392,7 @@ fn boot_interactive_shell(ctx: &HalContext) -> ! {
 
     // Optional DataHD on SATA Port 1
     let data_disk = Arc::new(RkextSataPortBlockDevice {
-        uc,
+        uc: Arc::clone(&uc),
         port_idx: 1,
         total_sectors: 4096,
         dma_reads: AtomicU64::new(0),
@@ -407,17 +413,81 @@ fn boot_interactive_shell(ctx: &HalContext) -> ! {
         }
     }
 
-    // Provide `/bin/sh` and `/bin/bash` aliases backed by `/bin/rxsh`
+    // Provide default `/bin/sh` and `/bin/bash` aliases backed by `/bin/rxsh` (overridden if macOSBaseHD is present)
     if let Ok(rxsh_bytes) = shell_vfs.read_file_bytes("/bin/rxsh") {
         let _ = shell_vfs.insert_file("/bin/sh", (*rxsh_bytes).clone());
         let _ = shell_vfs.insert_file("/bin/bash", (*rxsh_bytes).clone());
     }
 
-    // 4. Optional Intel VT-d IOMMU + Intel e1000e Gigabit Ethernet + live DHCPv4 Lease
+    // Optional macOS 15.2 Base System (`macOSBaseHD`) on SATA Port 3 (`./scripts/run_qemu_shell.sh --macos-bash`)
+    let mut use_native_macos_bash = false;
+    let macos_disk = Arc::new(RkextSataPortBlockDevice {
+        uc: Arc::clone(&uc),
+        port_idx: 3,
+        total_sectors: 1_048_576,
+        dma_reads: AtomicU64::new(0),
+        dma_writes: AtomicU64::new(0),
+    });
+    if let Ok(macos_gpt) = parse_gpt_from_device(macos_disk.as_ref()) {
+        if let Some(p0) = macos_gpt.partitions.first() {
+            if p0.is_apple_apfs() {
+                if let Ok(macos_part) = PartitionSlice::new(
+                    macos_disk as Arc<dyn BlockDevice>,
+                    p0.first_lba,
+                    p0.last_lba,
+                ) {
+                    if let Ok(svol) = ApfsStreamingVolume::open_streaming(macos_part) {
+                        let svol_arc = Arc::new(IrqSpinLock::new(svol));
+                        if let Ok((fc, sc, dc)) =
+                            shell_vfs.mount_streaming_apfs_volume(svol_arc, true)
+                        {
+                            let _ = shell_vfs.mkdir("/private");
+                            let _ = shell_vfs.mkdir("/private/tmp");
+                            let _ = shell_vfs.mkdir("/private/var");
+                            let _ = shell_vfs.mkdir("/private/var/root");
+                            let _ = shell_vfs.mkdir("/private/etc");
+                            let _ = shell_vfs.insert_file(
+                                "/private/etc/hosts",
+                                b"127.0.0.1	localhost
+10.0.3.2	rxnu-host.test
+".to_vec(),
+                            );
+                            let _ = shell_vfs.insert_file(
+                                "/private/etc/resolv.conf",
+                                b"nameserver 10.0.3.3
+".to_vec(),
+                            );
+                            use_native_macos_bash = true;
+                            kprintln!(
+                                "[rxnu-shell] Mounted streaming macOS 15.2 APFS 'macOSBaseHD' ({} files, {} symlinks, {} dirs)!",
+                                fc, sc, dc
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Optional Intel VT-d IOMMU (including SATA AHCI DID=6 for streaming demand-paging) + Intel e1000e DHCPv4
+    let ahci_dma_pa_opt = match ahci_entry.snapshot_properties().get("CommandListIOVA") {
+        Some(OsValue::Number { value, .. }) => Some(*value),
+        _ => None,
+    };
     if let Some(dmar) = probe_acpi_dmar(ctx.boot_info().platform.acpi_rsdp_phys) {
         if let Some(drhd) = dmar.drhd_units.first() {
             if let Ok(vtd_raw) = IntelVtdEngine::init_from_drhd(drhd.register_base_phys) {
                 let vtd = Arc::new(vtd_raw);
+                if let Some(ahci_dma_pa) = ahci_dma_pa_opt {
+                    if let Ok(ahci_dom) = vtd.create_domain(6) {
+                        let map_base = (ahci_dma_pa & !0xFFFu64).saturating_sub(0x4000);
+                        for p in 0..12u64 {
+                            let pa = map_base + p * 0x1000;
+                            let _ = ahci_dom.map_iova_4k(pa, pa, true, true);
+                        }
+                        let _ = vtd.attach_pci_device(0, 0x1f, 2, &ahci_dom);
+                    }
+                }
                 let _ = vtd.enable_translation();
                 let e1000_drv = E1000eDriver::new(Arc::clone(&vtd));
                 if pci_mgr.register_driver(e1000_drv.clone()) >= 1 {
@@ -503,8 +573,9 @@ fn boot_interactive_shell(ctx: &HalContext) -> ! {
                                     Some(kernel_hw_ifconfig_report),
                                     Some(kernel_hw_e1000e_ping),
                                 );
+                                let _ = bind_vfs_net_stack_to_live_e1000e(&shell_vfs);
                                 kprintln!(
-                                    "[rxnu-shell] e1000e en1 online via DHCPv4: {}.{}.{}.{} (gw {}.{}.{}.{})",
+                                    "[rxnu-shell] e1000e en1 online via DHCPv4 & bridged to BSD sockets: {}.{}.{}.{} (gw {}.{}.{}.{})",
                                     lease.yiaddr[0],
                                     lease.yiaddr[1],
                                     lease.yiaddr[2],
@@ -522,22 +593,44 @@ fn boot_interactive_shell(ctx: &HalContext) -> ! {
         }
     }
 
-    // 5. Enable interactive COM1 serial input & launch `/bin/rxsh -i` as PID 1!
+    // 5. Enable interactive COM1 serial input & launch official Apple `/bin/bash -i` (if macOSBaseHD attached) or `/bin/rxsh -i`!
     shell_vfs.set_interactive_serial_input(true);
 
-    let sh_proc = BsdProcess::spawn_isolated_cr3(1, 0, Arc::clone(&shell_vfs))
-        .expect("spawn isolated-CR3 PID 1 for /bin/rxsh");
-    let sh_launch = sh_proc
-        .execve_from_vfs(
-            "/bin/rxsh",
-            &["/bin/rxsh", "-i"],
-            &[
-                "PATH=/bin:/sbin:/usr/bin",
-                "SHELL=/bin/rxsh",
-                "TERM=xterm-256color",
-            ],
-        )
-        .expect("execve /bin/rxsh -i");
+    let init_pid = if use_native_macos_bash { 100 } else { 1 };
+    let sh_proc = BsdProcess::spawn_isolated_cr3(init_pid, 0, Arc::clone(&shell_vfs))
+        .expect("spawn isolated-CR3 PID 1 for interactive shell");
+    let sh_launch = if use_native_macos_bash {
+        kprintln!("[rxnu-shell] Launching official Apple macOS 15.2 /bin/bash (/bin/ps & /usr/bin/curl ready)...");
+        sh_proc
+            .execve_from_vfs(
+                "/bin/bash",
+                &["/bin/bash", "--noprofile", "--norc", "-i"],
+                &[
+                    "PATH=/bin:/sbin:/usr/bin",
+                    "HOME=/var/root",
+                    "USER=root",
+                    "LOGNAME=root",
+                    "SHELL=/bin/bash",
+                    "TERM=vt100",
+                    "PS1=rxnu-macos15# ",
+                    "XPC_NULL_BOOTSTRAP=1",
+                    "CURL_SSL_BACKEND=openssl",
+                ],
+            )
+            .expect("execve official Apple /bin/bash -i")
+    } else {
+        sh_proc
+            .execve_from_vfs(
+                "/bin/rxsh",
+                &["/bin/rxsh", "-i"],
+                &[
+                    "PATH=/bin:/sbin:/usr/bin",
+                    "SHELL=/bin/rxsh",
+                    "TERM=xterm-256color",
+                ],
+            )
+            .expect("execve /bin/rxsh -i")
+    };
 
     let sh_router = XnuSyscallRouter::new(Arc::clone(&mig_server));
     let _ = run_interactive_preemptive_process(sh_router, sh_proc, sh_launch, 18_000);
@@ -1277,7 +1370,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 3.2.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 4.0.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -2199,7 +2292,7 @@ fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: &Arc<IokitM
 
     // --- [M9 TEST 3/5] `execve` Dynamic Linking (`LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS`) in Isolated `CR3` ---
     let frames_before = allocated_frame_count();
-    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 3.2.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
+    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
     let syscalls_snapshot = {
         let rxsh_proc = BsdProcess::spawn_isolated_cr3(401, 501, Arc::clone(&m9_vfs))
             .expect("spawn isolated-CR3 PID 401 for /bin/rxsh");
@@ -3476,7 +3569,7 @@ fn run_m18_verification_suite(
         .expect("open 8x16 VT100 console on UEFI GOP VRAM");
     let (cols, rows) = vt.dimensions();
     assert!(cols >= 80 && rows >= 25);
-    vt.write_bytes(b"\x1b[2J\x1b[1;1H\x1b[1;32mRXNU v3.2.0 VT100\x1b[0m \x1b[36;44m[TTY0 READY]\x1b[0m\r\nrxnu# ");
+    vt.write_bytes(b"\x1b[2J\x1b[1;1H\x1b[1;32mRXNU v4.0.0 VT100\x1b[0m \x1b[36;44m[TTY0 READY]\x1b[0m\r\nrxnu# ");
     let (cur_c, cur_r) = vt.cursor();
     assert_eq!((cur_c, cur_r), (6, 1));
     let lit_px = vt.read_cell_pixel(0, 0, 0, 2).unwrap();
@@ -3503,7 +3596,7 @@ fn run_m19_verification_suite(
     assert!(overlaid >= 7, "UserlandHD must contain libSystem + 6 Mach-O user binaries");
 
     // --- [M19 TEST 1/3] Multi-Statement `/bin/rxsh <script.sh>` Exercising Redirections, 3-Stage Pipeline, `&` + `wait`, USTAR `tar`, `ps`/`df`/`free` ---
-    let script = b"# RXNU v3.2.0 Automated Shell + Corebox Build & Archive Script
+    let script = b"# RXNU v4.0.0 Automated Shell + Corebox Build & Archive Script
 mkdir /tmp/m19_ws
 mkdir /tmp/m19_ws/src
 echo 'pub fn init_rxnu() {}' > /tmp/m19_ws/src/mod.rs
@@ -3610,6 +3703,69 @@ free > /tmp/m19_ws/free.txt
 
 type LiveE1000eTuple = (Arc<E1000eController>, [u8; 6], [u8; 4], [u8; 6], [u8; 4]);
 static LIVE_E1000E_STATE: IrqSpinLock<Option<LiveE1000eTuple>> = IrqSpinLock::new(None);
+static BOUND_E1000E_SOCKET_BRIDGE: IrqSpinLock<Option<(Arc<E1000eController>, Arc<rxnu_net::NetStack>, u64)>> =
+    IrqSpinLock::new(None);
+
+fn kernel_hw_e1000e_socket_pump() {
+    let Some((nic, stack, last_rto_us)) = BOUND_E1000E_SOCKET_BRIDGE.lock().clone() else {
+        return;
+    };
+    let now_us = monotonic_ns() / 1_000;
+    stack.sync_clock_us(now_us);
+
+    for tx in stack.drain_nic_tx_frames() {
+        let _ = nic.transmit_ethernet_frame(&tx);
+    }
+    for _ in 0..32 {
+        let Some(rx) = nic.poll_receive_frame() else {
+            break;
+        };
+        let _ = stack.ingest_ethernet_frame(&rx);
+    }
+    if now_us >= last_rto_us.saturating_add(25_000) {
+        let _ = stack.poll_retransmit_timers(now_us);
+        if let Some(ref mut slot) = *BOUND_E1000E_SOCKET_BRIDGE.lock() {
+            slot.2 = now_us;
+        }
+    }
+    for tx in stack.drain_nic_tx_frames() {
+        let _ = nic.transmit_ethernet_frame(&tx);
+    }
+    for _ in 0..16 {
+        let Some(rx) = nic.poll_receive_frame() else {
+            break;
+        };
+        let _ = stack.ingest_ethernet_frame(&rx);
+    }
+    for tx in stack.drain_nic_tx_frames() {
+        let _ = nic.transmit_ethernet_frame(&tx);
+    }
+}
+
+fn bind_vfs_net_stack_to_live_e1000e(vfs: &Arc<RamFs>) -> Option<([u8; 4], [u8; 4], [u8; 6])> {
+    use rxnu_bsd::vfs::register_hw_net_pump_hook;
+    use rxnu_net::DhcpLease;
+
+    let (nic, mac, local_ip, gw_mac, gw_ip) = LIVE_E1000E_STATE.lock().clone()?;
+    let now_us = monotonic_ns() / 1_000;
+    vfs.net_stack.set_local_mac(mac);
+    vfs.net_stack.configure_dhcp_lease(&DhcpLease {
+        yiaddr: local_ip,
+        server_ip: gw_ip,
+        subnet_mask: [255, 255, 255, 0],
+        router_ip: gw_ip,
+        dns_ip: [gw_ip[0], gw_ip[1], gw_ip[2], 3],
+        lease_secs: 86_400,
+    });
+    vfs.net_stack.insert_arp_entry(gw_ip, gw_mac);
+    vfs.net_stack
+        .insert_arp_entry([gw_ip[0], gw_ip[1], gw_ip[2], 3], gw_mac);
+    vfs.net_stack.sync_clock_us(now_us);
+
+    *BOUND_E1000E_SOCKET_BRIDGE.lock() = Some((Arc::clone(&nic), Arc::clone(&vfs.net_stack), now_us));
+    register_hw_net_pump_hook(Some(kernel_hw_e1000e_socket_pump));
+    Some((local_ip, gw_ip, gw_mac))
+}
 
 fn kernel_hw_ifconfig_report() -> alloc::string::String {
     if let Some((ref nic, mac, ip, _, gw)) = *LIVE_E1000E_STATE.lock() {
@@ -3676,17 +3832,17 @@ fn run_m20_verification_suite(
     let shared_ab = x25519(&sk_a, &pk_b);
     assert_eq!(shared_ab, x25519(&sk_b, &pk_a));
 
-    let ed_seed = *b"RXNU-v3.2.0-KernelRootSignSeed!!";
+    let ed_seed = *b"RXNU-v4.0.0-KernelRootSignSeed!!";
     let ed_pk = ed25519_public_key(&ed_seed);
     let ed_sig = ed25519_sign(&ed_seed, &shared_ab);
     assert!(ed25519_verify(&ed_pk, &shared_ab, &ed_sig));
 
     let nonce = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-    let mut pt = *b"RXNU-v3.2.0-AEAD-PAYLOAD";
+    let mut pt = *b"RXNU-v4.0.0-AEAD-PAYLOAD";
     let tag = chacha20_poly1305_encrypt_in_place(&shared_ab, &nonce, b"aad", &mut pt);
-    assert_ne!(&pt, b"RXNU-v3.2.0-AEAD-PAYLOAD");
+    assert_ne!(&pt, b"RXNU-v4.0.0-AEAD-PAYLOAD");
     assert!(chacha20_poly1305_decrypt_in_place(&shared_ab, &nonce, b"aad", &mut pt, &tag));
-    assert_eq!(&pt, b"RXNU-v3.2.0-AEAD-PAYLOAD");
+    assert_eq!(&pt, b"RXNU-v4.0.0-AEAD-PAYLOAD");
     kprintln!(
         "[M20 PASS 1/3] #![forbid(unsafe_code)] rxnu-crypto verified: FIPS SHA-256, RFC 7748 X25519, RFC 8032 Ed25519 & RFC 8439 ChaCha20-Poly1305 AEAD!"
     );
@@ -4104,7 +4260,7 @@ fn run_m22_verification_suite(
     registry: &Arc<IoRegistry>,
     mig_server: &Arc<IokitMigServer>,
     vtd: &Arc<IntelVtdEngine>,
-) -> rxnu_hal::iommu::VtdDomain {
+) -> (rxnu_hal::iommu::VtdDomain, Arc<RamFs>) {
     use rxnu_bsd::macho::build_macho64_pie_executable;
     use rxnu_mach::vm::global_page_cache_stats;
 
@@ -4308,5 +4464,311 @@ fn run_m22_verification_suite(
         0,
         "Intel VT-d FSTS must report 0 DMA faults on AHCI DID=6"
     );
-    ahci_vtd_domain
+    (ahci_vtd_domain, m22_vfs)
+}
+
+fn run_m23_m24_m25_verification_suite(
+    mig_server: &Arc<IokitMigServer>,
+    macos_vfs: &Arc<RamFs>,
+) {
+    use rxnu_mach::vm::global_page_cache_stats;
+
+    // Remove synthetic M22 test binary and ensure `/var/root` exists in writable overlay
+    let _ = macos_vfs.unlink("/sbin/m22_vma_dyld_test");
+    let _ = macos_vfs.mkdir("/private/var/root");
+
+    // --- [M23 + M24 + M25 TEST 1/2] Launch Unmodified Official Apple `/bin/ps` via `/usr/lib/dyld` (`dyld-1241.17`) ---
+    let ps_proc = BsdProcess::spawn_isolated_cr3(2301, 0, Arc::clone(macos_vfs))
+        .expect("spawn isolated-CR3 PID 2301 for native Apple /bin/ps");
+    let ps_env = [
+        "PATH=/bin:/sbin:/usr/bin",
+        "HOME=/var/root",
+        "USER=root",
+        "LOGNAME=root",
+        "SHELL=/bin/bash",
+        "TERM=vt100",
+        "XPC_NULL_BOOTSTRAP=1",
+    ];
+    let ps_launch = ps_proc
+        .execve_from_vfs("/bin/ps", &["/bin/ps", "-ax"], &ps_env)
+        .expect("native dyld4 execve of Apple /bin/ps");
+    assert_eq!(
+        ps_launch.dyld_header_vaddr,
+        Some(0x0000_0001_0800_0000),
+        "execve must map unmodified Apple /usr/lib/dyld at 0x108000000"
+    );
+    assert_eq!(
+        ps_launch.entry_rip,
+        0x0000_0001_0800_5000,
+        "entry RIP must target real _dyld_start (dyld_base + 0x5000)"
+    );
+    assert_eq!(
+        ps_launch.loaded_dylib_count, 0,
+        "kernel must perform zero dylib pre-linking for native dyld4 activation"
+    );
+    kprintln!(
+        "[M23 PASS 1/1] Native XNU dual-image execve prepared Apple /bin/ps (mh=0x{:x}) + /usr/lib/dyld (0x108000000 -> _dyld_start 0x{:x}, rsp=0x{:x})!",
+        ps_launch.mh_execute_header_vaddr,
+        ps_launch.entry_rip,
+        ps_launch.initial_user_rsp
+    );
+
+    let router1 = XnuSyscallRouter::new(Arc::clone(mig_server));
+    let (ps_rep, ps_tasks) =
+        run_concurrent_preemptive_processes(router1, vec![(ps_proc, ps_launch)], 18_000)
+            .expect("execute Apple dyld-1241.17 + libSystem + /bin/ps in Ring 3");
+    let ps_console_bytes = macos_vfs.captured_console_output();
+    let ps_stdout = core::str::from_utf8(&ps_console_bytes).unwrap_or("<non-utf8>");
+    kprintln!("  [Apple /bin/ps -ax stdout]\n{}", ps_stdout.trim_end());
+    assert_eq!(
+        ps_tasks[0].state,
+        SchedProcState::Exited(0),
+        "Official Apple /bin/ps must exit 0 (got {:?})",
+        ps_tasks[0].state
+    );
+    assert!(
+        ps_stdout.contains("PID") && ps_stdout.contains("2301"),
+        "Apple /bin/ps output must list header PID and running PID 2301"
+    );
+    drop(ps_tasks);
+    let (cache_pages_ps, cache_hits_ps, _) = global_page_cache_stats();
+    kprintln!(
+        "[M24 PASS 1/1] Apple dyld-1241.17 + libSystem.B + libobjc.A + CoreFoundation + libxpc (XPC_NULL_BOOTSTRAP) initialized cleanly into main() ({} syscalls, page_cache={} pages / {} hits)!",
+        ps_rep.total_syscalls,
+        cache_pages_ps,
+        cache_hits_ps
+    );
+
+    // --- [M25 TEST 2/2] Launch Unmodified Official Apple `/bin/bash` via `#!/bin/bash` Shebang Script with Pipelines, `$(...)`, and Subprocess `/bin/ps` ---
+    let bash_script = b"#!/bin/bash
+set -e
+echo \"BASH_VERSION=${BASH_VERSION}\" > /tmp/m25_bash_ver.txt
+/bin/ps -ax > /tmp/m25_ps.txt
+SUB_OUT=$(echo rxnu_macos15_pipeline | /bin/bash -c 'read line; echo \"GOT:${line}\"')
+echo \"${SUB_OUT}:$$\" > /tmp/m25_done.txt
+";
+    macos_vfs
+        .insert_file_with_mode("/tmp/m25_verify.sh", 0o100755, bash_script.to_vec())
+        .expect("write executable #!/bin/bash script into /tmp -> /private/tmp");
+
+    let bash_proc = BsdProcess::spawn_isolated_cr3(2501, 0, Arc::clone(macos_vfs))
+        .expect("spawn isolated-CR3 PID 2501 for #!/bin/bash script");
+    let bash_launch = bash_proc
+        .execve_from_vfs("/tmp/m25_verify.sh", &["/tmp/m25_verify.sh"], &ps_env)
+        .expect("shebang execve -> Apple /bin/bash");
+    let router2 = XnuSyscallRouter::new(Arc::clone(mig_server));
+    let (bash_rep, bash_tasks) =
+        run_concurrent_preemptive_processes(router2, vec![(bash_proc, bash_launch)], 18_000)
+            .expect("execute Apple /bin/bash script with fork + pipe + $(...) + /bin/ps");
+
+    let all_console = macos_vfs.captured_console_output();
+    if all_console.len() > ps_console_bytes.len() {
+        let extra = core::str::from_utf8(&all_console[ps_console_bytes.len()..]).unwrap_or("");
+        if !extra.trim().is_empty() {
+            kprintln!("  [Apple /bin/bash console] {}", extra.trim());
+        }
+    }
+    assert_eq!(
+        bash_tasks[0].state,
+        SchedProcState::Exited(0),
+        "Official Apple /bin/bash script must exit 0 (got {:?})",
+        bash_tasks[0].state
+    );
+    let ver_txt = macos_vfs
+        .read_file_bytes("/tmp/m25_bash_ver.txt")
+        .expect("read /tmp/m25_bash_ver.txt");
+    let ver_str = core::str::from_utf8(&ver_txt).unwrap_or("").trim();
+    let done_txt = macos_vfs
+        .read_file_bytes("/tmp/m25_done.txt")
+        .expect("read /tmp/m25_done.txt");
+    let done_str = core::str::from_utf8(&done_txt).unwrap_or("").trim();
+    let ps_txt = macos_vfs
+        .read_file_bytes("/tmp/m25_ps.txt")
+        .expect("read /tmp/m25_ps.txt");
+    let ps_file_str = core::str::from_utf8(&ps_txt).unwrap_or("");
+    kprintln!("  [Apple /bin/bash verified] {} | {}", ver_str, done_str);
+    assert!(
+        ver_str.starts_with("BASH_VERSION=3.2"),
+        "Apple /bin/bash must report GNU bash 3.2.57 (got '{}')",
+        ver_str
+    );
+    assert_eq!(
+        done_str, "GOT:rxnu_macos15_pipeline:2501",
+        "Apple /bin/bash command substitution + pipeline + $$ PID expansion must match"
+    );
+    assert!(
+        ps_file_str.contains("2501") && ps_file_str.contains("bash"),
+        "Subprocess /bin/ps inside /bin/bash must list parent /bin/bash PID 2501 (got '{}')",
+        ps_file_str
+    );
+    drop(bash_tasks);
+    kprintln!(
+        "[M25 PASS 1/1] Official Apple /bin/bash ({}) & /bin/ps verified end-to-end: #!/bin/bash shebang, fork+execve+wait4_nocancel, pipe + $(...) command substitution ({} total processes, {} syscalls)!",
+        ver_str,
+        bash_rep.total_processes,
+        bash_rep.total_syscalls
+    );
+}
+
+fn run_m26_verification_suite(
+    mig_server: &Arc<IokitMigServer>,
+    macos_vfs: &Arc<RamFs>,
+    vtd: &Arc<IntelVtdEngine>,
+) {
+    use rxnu_bsd::vfs::pump_hw_network_io;
+    use rxnu_net::{build_dns_a_query, parse_dns_a_response, SockAddrIn, AF_INET, SOCK_DGRAM};
+
+    let (local_ip, gw_ip, gw_mac) = bind_vfs_net_stack_to_live_e1000e(macos_vfs)
+        .expect("LIVE_E1000E_STATE must be initialized from Stage M17");
+    let (nic, _, _, _, _) = LIVE_E1000E_STATE.lock().clone().unwrap();
+    let (tx_before, rx_before) = nic.counters();
+
+    // Seed Darwin `/private/etc/hosts` & `/private/etc/resolv.conf` into writable VFS overlay!
+    let _ = macos_vfs.mkdir("/private/etc");
+    macos_vfs
+        .insert_file(
+            "/private/etc/hosts",
+            b"127.0.0.1	localhost
+10.0.3.2	rxnu-host.test
+".to_vec(),
+        )
+        .expect("seed /private/etc/hosts");
+    macos_vfs
+        .insert_file(
+            "/private/etc/resolv.conf",
+            b"nameserver 10.0.3.3
+".to_vec(),
+        )
+        .expect("seed /private/etc/resolv.conf");
+
+    // --- [M26 TEST 1/3] Live RFC 1035 UDP DNS `A` Query/Response over Hardware `e1000e` BSD `SOCK_DGRAM` Socket ---
+    let dns_sid = macos_vfs
+        .net_stack
+        .socket(AF_INET, SOCK_DGRAM)
+        .expect("open UDP DNS socket");
+    let dns_q = build_dns_a_query(0x4026, "rxnu-host.test").unwrap();
+    let dns_srv = SockAddrIn {
+        ip: gw_ip,
+        port: 15353,
+    };
+    macos_vfs
+        .net_stack
+        .sendto(dns_sid, &dns_q, Some(dns_srv))
+        .expect("send UDP DNS query to 10.0.3.2:15353");
+    let mut dns_resolved_ip = None;
+    let dns_deadline = monotonic_ns().saturating_add(2_500_000_000);
+    let mut dns_rx_buf = [0u8; 512];
+    while monotonic_ns() < dns_deadline {
+        pump_hw_network_io();
+        if let Ok((n, _)) = macos_vfs.net_stack.recvfrom(dns_sid, &mut dns_rx_buf) {
+            if let Ok((tx_id, ans_ip)) = parse_dns_a_response(&dns_rx_buf[..n]) {
+                if tx_id == 0x4026 {
+                    dns_resolved_ip = Some(ans_ip);
+                    break;
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+    let _ = macos_vfs.net_stack.shutdown_or_close(dns_sid, true);
+    let resolved_ip = dns_resolved_ip.expect(
+        "must receive live RFC 1035 UDP DNS A reply from host responder over e1000e (10.0.3.2:15353)",
+    );
+    assert_eq!(resolved_ip, [10, 0, 3, 2]);
+    kprintln!(
+        "[M26 PASS 1/3] Bound VFS NetStack ({}.{}.{}.{}) <-> e1000e (gw {}.{}.{}.{} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}) & verified live UDP DNS 'rxnu-host.test' -> 10.0.3.2!",
+        local_ip[0], local_ip[1], local_ip[2], local_ip[3],
+        gw_ip[0], gw_ip[1], gw_ip[2], gw_ip[3],
+        gw_mac[0], gw_mac[1], gw_mac[2], gw_mac[3], gw_mac[4], gw_mac[5]
+    );
+
+    // --- [M26 TEST 2/3 & 3/3] Unmodified Official Apple `/bin/bash` + `/usr/bin/curl` HTTP/1.1 & LibreSSL HTTPS (X.509 CA Verified!) ---
+    let curl_script = b"#!/bin/bash
+set -e
+export CURL_SSL_BACKEND=openssl
+HTTP_OUT=$(/usr/bin/curl -fsS --connect-timeout 5 http://rxnu-host.test:18080/health)
+echo \"${HTTP_OUT}\" > /tmp/m26_http.txt
+/usr/bin/curl -fsS --connect-timeout 5 http://rxnu-host.test:18080/ca.pem -o /tmp/m26_ca.pem
+HTTPS_OUT=$(/usr/bin/curl -fsS --connect-timeout 5 --cacert /tmp/m26_ca.pem https://rxnu-host.test:18443/secure)
+echo \"${HTTPS_OUT}\" > /tmp/m26_https.txt
+";
+    macos_vfs
+        .insert_file_with_mode("/tmp/m26_curl_verify.sh", 0o100755, curl_script.to_vec())
+        .expect("stage /tmp/m26_curl_verify.sh");
+
+    let curl_env = [
+        "PATH=/bin:/sbin:/usr/bin",
+        "HOME=/var/root",
+        "USER=root",
+        "LOGNAME=root",
+        "SHELL=/bin/bash",
+        "TERM=vt100",
+        "XPC_NULL_BOOTSTRAP=1",
+        "CURL_SSL_BACKEND=openssl",
+    ];
+    let console_before = macos_vfs.captured_console_output().len();
+    let sh_proc = BsdProcess::spawn_isolated_cr3(2601, 0, Arc::clone(macos_vfs))
+        .expect("spawn isolated-CR3 PID 2601 for Apple /bin/bash -> /usr/bin/curl");
+    let sh_launch = sh_proc
+        .execve_from_vfs("/tmp/m26_curl_verify.sh", &["/tmp/m26_curl_verify.sh"], &curl_env)
+        .expect("shebang execve /tmp/m26_curl_verify.sh");
+
+    let router = XnuSyscallRouter::new(Arc::clone(mig_server));
+    let (curl_rep, curl_tasks) =
+        run_concurrent_preemptive_processes(router, vec![(sh_proc, sh_launch)], 18_000)
+            .expect("run unmodified Apple /bin/bash + /usr/bin/curl over live e1000e HTTP & HTTPS");
+
+    let all_con = macos_vfs.captured_console_output();
+    if all_con.len() > console_before {
+        let extra = core::str::from_utf8(&all_con[console_before..]).unwrap_or("");
+        if !extra.trim().is_empty() {
+            kprintln!("  [Apple /usr/bin/curl console]
+{}", extra.trim_end());
+        }
+    }
+    assert_eq!(
+        curl_tasks[0].state,
+        SchedProcState::Exited(0),
+        "Apple /bin/bash + /usr/bin/curl HTTP/HTTPS script must exit 0 (got {:?})",
+        curl_tasks[0].state
+    );
+
+    let http_bytes = macos_vfs
+        .read_file_bytes("/tmp/m26_http.txt")
+        .expect("read /tmp/m26_http.txt");
+    let http_str = core::str::from_utf8(&http_bytes).unwrap_or("").trim();
+    assert_eq!(
+        http_str, "RXNU_V4_MACOS15_CURL_HTTP_OK",
+        "Apple /usr/bin/curl HTTP/1.1 response mismatch"
+    );
+    kprintln!(
+        "[M26 PASS 2/3] Unmodified Official Apple '/usr/bin/curl http://rxnu-host.test:18080/health' succeeded over live e1000e TCP ('{}')!",
+        http_str
+    );
+
+    let https_bytes = macos_vfs
+        .read_file_bytes("/tmp/m26_https.txt")
+        .expect("read /tmp/m26_https.txt");
+    let https_str = core::str::from_utf8(&https_bytes).unwrap_or("").trim();
+    assert_eq!(
+        https_str, "RXNU_V4_MACOS15_CURL_HTTPS_TLS_OK",
+        "Apple /usr/bin/curl LibreSSL HTTPS response mismatch"
+    );
+    let (tx_after, rx_after) = nic.counters();
+    assert_eq!(
+        vtd.fault_status().unwrap() & 0x3,
+        0,
+        "Intel VT-d FSTS must report 0 DMA faults across live e1000e TLS traffic"
+    );
+    drop(curl_tasks);
+    kprintln!(
+        "[M26 PASS 3/3] Unmodified Official Apple '/usr/bin/curl --cacert /tmp/m26_ca.pem https://rxnu-host.test:18443/secure' (LibreSSL X.509 CA + SAN verified) succeeded ('{}', e1000e TX {}->{}, RX {}->{}, procs={}, syscalls={}, VT-d FSTS=0)!",
+        https_str,
+        tx_before,
+        tx_after,
+        rx_before,
+        rx_after,
+        curl_rep.total_processes,
+        curl_rep.total_syscalls
+    );
 }

@@ -16,15 +16,56 @@ pub const SYSCALL_CLASS_MDEP: u8 = 3;
 pub const SYSCALL_CLASS_DIAG: u8 = 4;
 pub const SYSCALL_CLASS_IPC: u8 = 5;
 
+pub const MACH_TRAP_KERNELRPC_VM_ALLOCATE: u32 = 10;
+pub const MACH_TRAP_KERNELRPC_VM_PURGABLE_CONTROL: u32 = 11;
+pub const MACH_TRAP_KERNELRPC_VM_DEALLOCATE: u32 = 12;
+pub const MACH_TRAP_TASK_DYLD_PROCESS_INFO_NOTIFY_GET: u32 = 13;
+pub const MACH_TRAP_KERNELRPC_VM_PROTECT: u32 = 14;
+pub const MACH_TRAP_KERNELRPC_VM_MAP: u32 = 15;
+pub const MACH_TRAP_KERNELRPC_PORT_ALLOCATE: u32 = 16;
+pub const MACH_TRAP_KERNELRPC_PORT_DEALLOCATE: u32 = 18;
+pub const MACH_TRAP_KERNELRPC_PORT_MOD_REFS: u32 = 19;
+pub const MACH_TRAP_KERNELRPC_PORT_MOVE_MEMBER: u32 = 20;
+pub const MACH_TRAP_KERNELRPC_PORT_INSERT_RIGHT: u32 = 21;
+pub const MACH_TRAP_KERNELRPC_PORT_INSERT_MEMBER: u32 = 22;
+pub const MACH_TRAP_KERNELRPC_PORT_EXTRACT_MEMBER: u32 = 23;
+pub const MACH_TRAP_KERNELRPC_PORT_CONSTRUCT: u32 = 24;
+pub const MACH_TRAP_KERNELRPC_PORT_DESTRUCT: u32 = 25;
 pub const MACH_TRAP_REPLY_PORT: u32 = 26;
 pub const MACH_TRAP_THREAD_SELF: u32 = 27;
 pub const MACH_TRAP_TASK_SELF: u32 = 28;
 pub const MACH_TRAP_HOST_SELF: u32 = 29;
 pub const MACH_TRAP_MACH_MSG: u32 = 31;
 pub const MACH_TRAP_MACH_MSG_OVERWRITE: u32 = 32;
+pub const MACH_TRAP_SEMAPHORE_SIGNAL: u32 = 33;
+pub const MACH_TRAP_SEMAPHORE_SIGNAL_ALL: u32 = 34;
+pub const MACH_TRAP_SEMAPHORE_SIGNAL_THREAD: u32 = 35;
+pub const MACH_TRAP_SEMAPHORE_WAIT: u32 = 36;
+pub const MACH_TRAP_SEMAPHORE_WAIT_SIGNAL: u32 = 37;
+pub const MACH_TRAP_SEMAPHORE_TIMEDWAIT: u32 = 38;
+pub const MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES_40: u32 = 40;
+pub const MACH_TRAP_KERNELRPC_PORT_GUARD: u32 = 41;
+pub const MACH_TRAP_KERNELRPC_PORT_UNGUARD: u32 = 42;
+pub const MACH_TRAP_GENERATE_ACTIVITY_ID: u32 = 43;
+pub const MACH_TRAP_TASK_NAME_FOR_PID: u32 = 44;
+pub const MACH_TRAP_TASK_FOR_PID: u32 = 45;
+pub const MACH_TRAP_PID_FOR_TASK: u32 = 46;
 pub const MACH_TRAP_MACH_MSG2: u32 = 47;
+pub const MACH_TRAP_THREAD_GET_SPECIAL_REPLY_PORT: u32 = 50;
+pub const MACH_TRAP_SWTCH_PRI: u32 = 59;
+pub const MACH_TRAP_SWTCH: u32 = 60;
+pub const MACH_TRAP_THREAD_SWITCH: u32 = 61;
+pub const MACH_TRAP_CLOCK_SLEEP: u32 = 62;
 pub const MACH_TRAP_HOST_CREATE_MACH_VOUCHER: u32 = 70;
 pub const MACH_TRAP_MACH_VOUCHER_EXTRACT_ATTR_RECIPE: u32 = 72;
+pub const MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES: u32 = 76;
+pub const MACH_TRAP_KERNELRPC_PORT_TYPE: u32 = 77;
+pub const MACH_TRAP_MACH_TIMEBASE_INFO: u32 = 89;
+pub const MACH_TRAP_MACH_WAIT_UNTIL: u32 = 90;
+pub const MACH_TRAP_MK_TIMER_CREATE: u32 = 91;
+pub const MACH_TRAP_MK_TIMER_DESTROY: u32 = 92;
+pub const MACH_TRAP_MK_TIMER_ARM: u32 = 93;
+pub const MACH_TRAP_MK_TIMER_CANCEL: u32 = 94;
 pub const MACH_TRAP_IOKIT_USER_CLIENT: u32 = 100;
 
 pub const MDEP_THREAD_FAST_SET_CTHREAD_SELF64: u32 = 3;
@@ -732,12 +773,33 @@ mod hw {
             }
             v => {
                 kprintln!(
-                    "[rxnu-hal] FATAL Exception Vector {} (err=0x{:x}) at RIP=0x{:x}, CS=0x{:x}",
+                    "[rxnu-hal] FATAL Exception Vector {} (err=0x{:x}) at RIP=0x{:x}, CS=0x{:x}, RSP=0x{:x}, RBP=0x{:x}",
                     v,
                     frame.error_code,
                     frame.rip,
-                    frame.cs
+                    frame.cs,
+                    frame.rsp,
+                    frame.rbp
                 );
+                kprintln!(
+                    "  GPRs: RAX=0x{:x} RBX=0x{:x} RCX=0x{:x} RDX=0x{:x} RDI=0x{:x} RSI=0x{:x} R12=0x{:x} R13=0x{:x} R14=0x{:x} R15=0x{:x}",
+                    frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rdi, frame.rsi, frame.r12, frame.r13, frame.r14, frame.r15
+                );
+                if (frame.cs & 3) == 3 {
+                    let mut bp = frame.rbp;
+                    for depth in 0..10 {
+                        if !(0x1_0000_0000..0x7FFF_FFFF_F000).contains(&bp) || (bp & 7) != 0 {
+                            break;
+                        }
+                        let next_bp = unsafe { *(bp as *const u64) };
+                        let ret_rip = unsafe { *((bp + 8) as *const u64) };
+                        kprintln!("  bt[{}]: rbp=0x{:x} -> ret_rip=0x{:x}", depth, bp, ret_rip);
+                        if next_bp <= bp {
+                            break;
+                        }
+                        bp = next_bp;
+                    }
+                }
                 halt_or_qemu_exit(QemuExitCode::Failed);
             }
         }

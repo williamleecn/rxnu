@@ -421,4 +421,26 @@ mod tests {
         assert_eq!(vfs.lookup("/tmp/proj/b.txt").err(), Some(Errno::Enoent));
         vfs.rmdir("/tmp/proj").unwrap();
     }
+
+    #[test]
+    fn test_m26_posix_lowest_fd_reuse_and_socketpair_setsockopt() {
+        let vfs = RamFs::new(false);
+        let mut fds = FdTable::new_with_stdio(Arc::clone(&vfs));
+        // Repeatedly opening & closing 1100 descriptors must always reuse fd 3 (< FD_SETSIZE 1024)!
+        for _ in 0..1100 {
+            let fd = fds.open("/dev/null", O_RDONLY).unwrap();
+            assert_eq!(fd, 3);
+            fds.close(fd).unwrap();
+        }
+        let (s0, s1) = vfs.net_stack.socketpair(1).unwrap();
+        let fd0 = fds.alloc_socket_fd(s0).unwrap();
+        let fd1 = fds.alloc_socket_fd(s1).unwrap();
+        assert_eq!((fd0, fd1), (3, 4));
+        assert_eq!(fds.get_socket_id(fd0).unwrap(), s0);
+        assert_eq!(fds.get_socket_id(fd1).unwrap(), s1);
+        assert_eq!(fds.write(fd0, b"WAKE").unwrap(), 4);
+        let mut out = [0u8; 4];
+        assert_eq!(fds.read(fd1, &mut out).unwrap(), 4);
+        assert_eq!(&out, b"WAKE");
+    }
 }

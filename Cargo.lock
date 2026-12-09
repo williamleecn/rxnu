@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bus-pcie"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "bus-xhci"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "drv-gop-fb"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "drv-hid-input"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-e1000e"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "drv-nvme"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "drv-q35-ahci-rkext"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-net"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "elf2macho"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rxnu-apfs",
  "rxnu-bsd",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "rio-kit"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -108,32 +108,32 @@ dependencies = [
 
 [[package]]
 name = "rxnu-apfs"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rxnu-storage",
 ]
 
 [[package]]
 name = "rxnu-boot-oc-shim"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-boot-proto"
-version = "3.2.0"
+version = "4.0.0"
 
 [[package]]
 name = "rxnu-boot-uefi"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-bsd"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "drv-hid-input",
  "rio-kit",
@@ -152,14 +152,14 @@ version = "3.0.0"
 
 [[package]]
 name = "rxnu-hal"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-kernel"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "bus-pcie",
  "bus-xhci",
@@ -183,14 +183,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-mach"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-mig-iokit"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -200,18 +200,18 @@ dependencies = [
 
 [[package]]
 name = "rxnu-net"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-osserialize"
-version = "3.2.0"
+version = "4.0.0"
 
 [[package]]
 name = "rxnu-rkext-loader"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-storage"
-version = "3.2.0"
+version = "4.0.0"
 dependencies = [
  "rxnu-hal",
 ]

@@ -67,33 +67,41 @@ impl PortName {
     pub const NULL: Self = Self(MACH_PORT_NULL);
     pub const DEAD: Self = Self(MACH_PORT_DEAD);
 
+    /// Encodes `(slot, generation)` per official Darwin XNU `osfmk/ipc/ipc_entry.h` (`MACH_PORT_MAKE`):
+    /// - Bits `8..31`: `MACH_PORT_INDEX(name)` (`slot + 1`, non-zero)
+    /// - Bits `2..7`: 6-bit generation counter (`1..=63`)
+    /// - Bits `0..1`: `0x3` (`IE_BITS_ROLL_MASK`), satisfying both `os_unfair_lock`
+    ///   (`_OS_UNFAIR_LOCK_NO_WAITERS_BIT = 0x1`) and `libdispatch`
+    ///   (`_dispatch_lock_owner(v & 0xfffffffc) == (v | 0x3) == name`).
     #[inline]
     pub fn from_slot_and_gen(slot: usize, generation: u8) -> Self {
-        let low24 = ((slot + 1) as u32) & 0x00FF_FFFF;
-        let safe_gen = if generation == 0xFF && low24 == 0x00FF_FFFF {
-            0xFE
-        } else {
-            generation
-        };
-        Self(((safe_gen as u32) << 24) | low24)
+        let idx_plus_1 = ((slot + 1) as u32) & 0x00FF_FFFF;
+        let mut gen6 = (generation & 0x3F) as u32;
+        if gen6 == 0 {
+            gen6 = 1;
+        }
+        if idx_plus_1 == 0x00FF_FFFF && gen6 == 0x3F {
+            gen6 = 0x3E;
+        }
+        Self((idx_plus_1 << 8) | (gen6 << 2) | 0x03)
     }
 
     #[inline]
     pub const fn slot_index(self) -> Option<usize> {
-        if self.0 == MACH_PORT_NULL || self.0 == MACH_PORT_DEAD {
+        if self.0 == MACH_PORT_NULL || self.0 == MACH_PORT_DEAD || (self.0 & 0x03) != 0x03 {
             return None;
         }
-        let low24 = self.0 & 0x00FF_FFFF;
-        if low24 == 0 {
+        let idx_plus_1 = self.0 >> 8;
+        if idx_plus_1 == 0 {
             None
         } else {
-            Some((low24 - 1) as usize)
+            Some((idx_plus_1 - 1) as usize)
         }
     }
 
     #[inline]
     pub const fn generation(self) -> u8 {
-        (self.0 >> 24) as u8
+        ((self.0 >> 2) & 0x3F) as u8
     }
 
     #[inline]
@@ -185,6 +193,7 @@ pub struct IpcPort {
     kuid: u64,
     active: AtomicBool,
     send_right_holders: AtomicU32,
+    context: AtomicU64,
     kobject: KernelObject,
     mqueue: IrqSpinLock<VecDeque<MachMessage>>,
 }
@@ -195,6 +204,7 @@ impl IpcPort {
             kuid: NEXT_PORT_KUID.fetch_add(1, Ordering::Relaxed),
             active: AtomicBool::new(true),
             send_right_holders: AtomicU32::new(0),
+            context: AtomicU64::new(0),
             kobject,
             mqueue: IrqSpinLock::new(VecDeque::new()),
         })
@@ -217,6 +227,16 @@ impl IpcPort {
     #[inline]
     pub fn kobject(&self) -> &KernelObject {
         &self.kobject
+    }
+
+    #[inline]
+    pub fn context(&self) -> u64 {
+        self.context.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_context(&self, ctx: u64) {
+        self.context.store(ctx, Ordering::Release);
     }
 
     pub fn enqueue_message(&self, msg: MachMessage) -> Result<(), KernReturn> {
@@ -282,7 +302,10 @@ impl IpcSpace {
     fn alloc_slot(&mut self, entry: PortEntry) -> PortName {
         if let Some(idx) = self.free_slots.pop() {
             let slot = &mut self.slots[idx];
-            slot.generation = slot.generation.wrapping_add(1);
+            slot.generation = (slot.generation.wrapping_add(1)) & 0x3F;
+            if slot.generation == 0 {
+                slot.generation = 1;
+            }
             slot.entry = Some(Box::new(entry));
             PortName::from_slot_and_gen(idx, slot.generation)
         } else {
@@ -427,6 +450,78 @@ impl IpcSpace {
         Ok(entry.port.dequeue_message())
     }
 
+    /// Returns XNU `mach_port_type_t` bitmask (`SEND=0x10000`, `RECEIVE=0x20000`, `SEND_ONCE=0x40000`).
+    pub fn port_type_mask(&self, name: PortName) -> Result<u32, KernReturn> {
+        let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
+        let slot = self.slots.get(idx).ok_or(KernReturn::InvalidName)?;
+        if slot.generation != name.generation() {
+            return Err(KernReturn::InvalidName);
+        }
+        let entry = slot.entry.as_ref().ok_or(KernReturn::InvalidName)?;
+        if !entry.port.is_active() {
+            return Ok(0x0010_0000); // MACH_PORT_TYPE_DEAD_NAME
+        }
+        let mut mask = 0u32;
+        if entry.send_urefs > 0 {
+            mask |= 0x0001_0000;
+        }
+        if entry.has_receive {
+            mask |= 0x0002_0000;
+        }
+        if entry.send_once_urefs > 0 {
+            mask |= 0x0004_0000;
+        }
+        Ok(mask)
+    }
+
+    /// Modifies user reference counts on `name` (`MACH_PORT_RIGHT_SEND=0`, `RECEIVE=1`, `SEND_ONCE=2`).
+    pub fn mod_refs(&mut self, name: PortName, right: u32, delta: i32) -> Result<(), KernReturn> {
+        if name.raw() == MACH_PORT_NULL || name.raw() == MACH_PORT_DEAD || delta == 0 {
+            return Ok(());
+        }
+        let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
+        let slot = self.slots.get_mut(idx).ok_or(KernReturn::InvalidName)?;
+        if slot.generation != name.generation() {
+            return Err(KernReturn::InvalidName);
+        }
+        let entry = slot.entry.as_mut().ok_or(KernReturn::InvalidName)?;
+        match right {
+            0 => {
+                if delta > 0 {
+                    if entry.send_urefs == 0 {
+                        entry.port.inc_senders();
+                    }
+                    entry.send_urefs = entry.send_urefs.saturating_add(delta as u32);
+                } else {
+                    let sub = (-delta) as u32;
+                    entry.send_urefs = entry.send_urefs.saturating_sub(sub);
+                    if entry.send_urefs == 0 {
+                        entry.port.dec_senders();
+                    }
+                }
+            }
+            1 => {
+                if delta < 0 && entry.has_receive {
+                    entry.has_receive = false;
+                    entry.port.active.store(false, Ordering::Release);
+                }
+            }
+            2 => {
+                if delta > 0 {
+                    entry.send_once_urefs = entry.send_once_urefs.saturating_add(delta as u32);
+                } else {
+                    entry.send_once_urefs = entry.send_once_urefs.saturating_sub((-delta) as u32);
+                }
+            }
+            _ => {}
+        }
+        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive {
+            slot.entry = None;
+            self.free_slots.push(idx);
+        }
+        Ok(())
+    }
+
     pub fn deallocate_port(&mut self, name: PortName) -> Result<(), KernReturn> {
         let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
         let slot = self.slots.get_mut(idx).ok_or(KernReturn::InvalidName)?;
@@ -534,5 +629,20 @@ mod tests {
         let got = task_a.try_recv_message(rcv_a).unwrap().unwrap();
         assert_eq!(got.msgh_id, 9001);
         assert_eq!(got.payload, alloc::vec![0x42, 0x99]);
+    }
+
+    #[test]
+    fn test_xnu_mach_port_make_lock_owner_invariant_and_context() {
+        let mut space = IpcSpace::new(400);
+        for slot_idx in 0..32usize {
+            let p = space.allocate_receive_port();
+            // `osfmk/ipc/ipc_entry.h` & `libdispatch` `_dispatch_lock_owner`:
+            assert_eq!(p.raw() & 0x03, 0x03);
+            assert_eq!((p.raw() & 0xFFFF_FFFC) | 0x03, p.raw());
+            assert_eq!((p.raw() >> 8) as usize, slot_idx + 1);
+            let obj = space.lookup_receive_or_send(p).unwrap();
+            obj.set_context(0xDEAD_BEEF_0000_0000 | (slot_idx as u64));
+            assert_eq!(obj.context(), 0xDEAD_BEEF_0000_0000 | (slot_idx as u64));
+        }
     }
 }

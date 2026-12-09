@@ -150,6 +150,10 @@ impl PipeBuffer {
     pub fn readable_bytes(&self) -> usize {
         self.inner.lock().buf.len()
     }
+
+    pub fn has_open_writers(&self) -> bool {
+        self.inner.lock().writers_open > 0
+    }
 }
 
 struct PtyInner {

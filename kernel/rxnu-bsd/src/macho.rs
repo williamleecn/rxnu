@@ -6,7 +6,8 @@ use crate::errno::{BsdResult, Errno};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use rxnu_mach::vm::{TaskVmSpace, VmProt};
+use alloc::sync::Arc;
+use rxnu_mach::vm::{FilePageSource, TaskVmSpace, VmProt};
 
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub const CPU_TYPE_X86_64: u32 = 0x0100_0007;
@@ -502,6 +503,94 @@ pub struct LoadedMachImage {
     pub slide: u64,
     pub direct_entry_rip: Option<u64>,
     pub dylinker_path: Option<String>,
+}
+
+/// Parses a 64-bit `x86_64` `Mach-O` header & load commands by reading only up to the first `32 KiB`
+/// from `source` (`0` full-file heap allocation!).
+pub fn parse_macho64_from_source(source: &Arc<dyn FilePageSource>) -> BsdResult<ParsedMachO64> {
+    let file_len = source.file_len() as usize;
+    if file_len < 32 {
+        return Err(Errno::Enoexec);
+    }
+    let probe_len = file_len.min(32 * 1024);
+    let mut hdr_buf = vec![0u8; probe_len];
+    let got = source
+        .read_at(0, &mut hdr_buf)
+        .map_err(Errno::from_kern_return)?;
+    hdr_buf.truncate(got);
+    parse_macho64(&hdr_buf)
+}
+
+/// Maps a 64-bit `Mach-O` (`MH_EXECUTE` or Apple's 6-segment `MH_DYLINKER` `/usr/lib/dyld`) into `vm`
+/// using 100% demand-paged `FilePageSource` VMAs (`0` physical frames pre-allocated, `0` kernel modification
+/// of `__DATA` chained pointer slots, automatic BSS tail zero-fill, and `GLOBAL_FILE_PAGE_CACHE` sharing)!
+pub fn map_macho64_lazy_from_source(
+    source: &Arc<dyn FilePageSource>,
+    parsed: &ParsedMachO64,
+    vm: &mut TaskVmSpace,
+    pie_slide: u64,
+) -> BsdResult<LoadedMachImage> {
+    if (pie_slide & 0xFFF) != 0 {
+        return Err(Errno::Einval);
+    }
+    let slide = if (parsed.flags & MH_PIE) != 0
+        || parsed.filetype == MH_DYLINKER
+        || parsed.filetype == MH_DYLIB
+    {
+        pie_slide
+    } else {
+        0
+    };
+
+    let file_len = source.file_len();
+    let mut mh_header_vaddr = None;
+
+    for seg in &parsed.segments {
+        if seg.segname == "__PAGEZERO" || seg.vmsize == 0 {
+            continue;
+        }
+        if seg.fileoff.saturating_add(seg.filesize) > file_len || seg.filesize > seg.vmsize {
+            return Err(Errno::Enoexec);
+        }
+        let target_va = seg.vmaddr.checked_add(slide).ok_or(Errno::Enoexec)?;
+        let prot = VmProt::from_mach_prot(seg.initprot & 0x07).map_err(Errno::from_kern_return)?;
+
+        if seg.fileoff == 0 && seg.filesize >= 32 {
+            mh_header_vaddr = Some(target_va);
+        }
+
+        if prot.is_none() || seg.filesize == 0 {
+            vm.map_mmap_anonymous_lazy(target_va, true, seg.vmsize as usize, prot)
+                .map_err(Errno::from_kern_return)?;
+        } else {
+            vm.map_mmap_file_lazy(
+                target_va,
+                true,
+                seg.vmsize as usize,
+                prot,
+                Arc::clone(source),
+                seg.fileoff,
+                seg.filesize,
+            )
+            .map_err(Errno::from_kern_return)?;
+        }
+    }
+
+    let header_va = mh_header_vaddr.ok_or(Errno::Enoexec)?;
+    let direct_entry_rip = if let Some(ut_rip) = parsed.unixthread_rip {
+        Some(ut_rip.wrapping_add(slide))
+    } else if parsed.dylinker_path.is_none() {
+        parsed.lc_main_entryoff.map(|off| header_va.wrapping_add(off))
+    } else {
+        None
+    };
+
+    Ok(LoadedMachImage {
+        mh_header_vaddr: header_va,
+        slide,
+        direct_entry_rip,
+        dylinker_path: parsed.dylinker_path.clone(),
+    })
 }
 
 pub fn map_macho64_into_vm(

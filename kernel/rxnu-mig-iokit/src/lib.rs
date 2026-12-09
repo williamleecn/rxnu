@@ -57,9 +57,62 @@ pub const MIG_IOKIT_REGISTRY_ENTRY_GET_ID: i32 = 2871;
 pub const MIG_IOKIT_CONNECT_METHOD_VAR_OUTPUT: i32 = 2872;
 pub const MIG_IOKIT_REGISTRY_ENTRY_GET_PROPERTIES_BIN: i32 = 2878;
 pub const MIG_IOKIT_GET_MATCHING_SERVICES_BIN: i32 = 2881;
-pub const MIG_TASK_GET_SPECIAL_PORT: i32 = 3409;
+pub const MIG_HOST_INFO: i32 = 200;
+pub const MIG_HOST_KERNEL_VERSION: i32 = 201;
+pub const MIG_HOST_PAGE_SIZE: i32 = 202;
+pub const MIG_HOST_GET_IO_MAIN: i32 = 205;
+pub const MIG_HOST_GET_CLOCK_SERVICE: i32 = 206;
+pub const MIG_HOST_STATISTICS: i32 = 216;
+pub const MIG_HOST_REQUEST_NOTIFICATION: i32 = 217;
+pub const MIG_HOST_STATISTICS64: i32 = 219;
 pub const MIG_BOOTSTRAP_REGISTER: i32 = 404;
 pub const MIG_BOOTSTRAP_LOOK_UP: i32 = 405;
+pub const MIG_HOST_GET_CLOCK_CONTROL: i32 = 408;
+pub const MIG_HOST_GET_SPECIAL_PORT: i32 = 412;
+pub const MIG_CLOCK_GET_TIME: i32 = 1000;
+pub const MIG_MACH_PORT_TYPE: i32 = 3201;
+pub const MIG_MACH_PORT_ALLOCATE: i32 = 3204;
+pub const MIG_MACH_PORT_DESTROY: i32 = 3205;
+pub const MIG_MACH_PORT_DEALLOCATE: i32 = 3206;
+pub const MIG_MACH_PORT_GET_REFS: i32 = 3207;
+pub const MIG_MACH_PORT_MOD_REFS: i32 = 3208;
+pub const MIG_MACH_PORT_REQUEST_NOTIFICATION: i32 = 3213;
+pub const MIG_MACH_PORT_GET_ATTRIBUTES: i32 = 3217;
+pub const MIG_MACH_PORT_SET_ATTRIBUTES: i32 = 3218;
+pub const MIG_MACH_PORT_GET_CONTEXT: i32 = 3228;
+pub const MIG_TASK_THREADS: i32 = 3402;
+pub const MIG_TASK_INFO: i32 = 3405;
+pub const MIG_TASK_SET_INFO: i32 = 3406;
+pub const MIG_TASK_GET_SPECIAL_PORT: i32 = 3409;
+pub const MIG_TASK_SET_SPECIAL_PORT: i32 = 3410;
+pub const MIG_SEMAPHORE_CREATE: i32 = 3418;
+pub const MIG_SEMAPHORE_DESTROY: i32 = 3419;
+pub const MIG_TASK_POLICY_SET: i32 = 3420;
+pub const MIG_TASK_POLICY_GET: i32 = 3421;
+pub const MIG_TASK_GET_MACH_VOUCHER: i32 = 3439;
+pub const MIG_TASK_SET_MACH_VOUCHER: i32 = 3440;
+pub const MIG_TASK_SWAP_MACH_VOUCHER: i32 = 3441;
+pub const MIG_TASK_REGISTER_DYLD_IMAGE_INFOS: i32 = 3444;
+pub const MIG_TASK_IS_SELF: i32 = 3455;
+pub const MIG_TASK_DYLD_INFO_NOTIFY_REGISTER: i32 = 3456;
+pub const MIG_THREAD_GET_STATE: i32 = 3603;
+pub const MIG_THREAD_GET_SPECIAL_PORT: i32 = 3610;
+pub const MIG_THREAD_SET_SPECIAL_PORT: i32 = 3611;
+pub const MIG_THREAD_INFO: i32 = 3612;
+pub const MIG_THREAD_POLICY: i32 = 3616;
+pub const MIG_THREAD_POLICY_SET: i32 = 3617;
+pub const MIG_THREAD_POLICY_GET: i32 = 3618;
+pub const MIG_THREAD_SET_POLICY: i32 = 3624;
+pub const MIG_THREAD_GET_MACH_VOUCHER: i32 = 3625;
+pub const MIG_THREAD_SET_MACH_VOUCHER: i32 = 3626;
+pub const MIG_THREAD_SWAP_MACH_VOUCHER: i32 = 3627;
+pub const MIG_MACH_VM_ALLOCATE: i32 = 4800;
+pub const MIG_MACH_VM_DEALLOCATE: i32 = 4801;
+pub const MIG_MACH_VM_PROTECT: i32 = 4802;
+pub const MIG_MACH_VM_MAP: i32 = 4811;
+pub const MIG_MACH_VM_REGION_RECURSE: i32 = 4815;
+pub const MIG_MACH_VM_REGION: i32 = 4816;
+pub const MIG_MACH_VM_PURGABLE_CONTROL: i32 = 4818;
 
 pub const IO_STRUCT_INBAND_MAX: usize = 4096;
 pub const IO_SCALAR_INBAND_MAX: usize = 16;
@@ -165,7 +218,129 @@ impl IokitMigServer {
             MIG_IOKIT_GET_MATCHING_SERVICES_BIN => {
                 self.srv_2881_matching_bin(task, &req_hdr, body)
             }
+            MIG_HOST_INFO | MIG_HOST_STATISTICS | MIG_HOST_STATISTICS64 => {
+                self.srv_200_host_info(&req_hdr, body)
+            }
+            MIG_HOST_KERNEL_VERSION => self.srv_201_host_kernel_version(&req_hdr),
+            MIG_HOST_PAGE_SIZE => self.srv_202_host_page_size(&req_hdr),
+            MIG_HOST_GET_CLOCK_SERVICE
+            | MIG_HOST_GET_IO_MAIN
+            | MIG_HOST_GET_CLOCK_CONTROL
+            | MIG_SEMAPHORE_CREATE => task
+                .ipc
+                .lock()
+                .insert_send_right(IpcPort::new_kobject(KernelObject::Host))
+                .map(|pname| Self::encode_single_port_complex_reply(&req_hdr, pname, None)),
+            MIG_HOST_GET_SPECIAL_PORT
+            | MIG_MACH_PORT_REQUEST_NOTIFICATION
+            | MIG_TASK_GET_MACH_VOUCHER
+            | MIG_TASK_SWAP_MACH_VOUCHER
+            | MIG_THREAD_GET_SPECIAL_PORT
+            | MIG_THREAD_GET_MACH_VOUCHER
+            | MIG_THREAD_SWAP_MACH_VOUCHER => {
+                Ok(Self::encode_single_port_complex_reply(&req_hdr, PortName::NULL, None))
+            }
+            MIG_CLOCK_GET_TIME => self.srv_1000_clock_get_time(&req_hdr),
+            MIG_MACH_PORT_TYPE => self.srv_3206_mach_port_type(task, &req_hdr, body),
+            MIG_MACH_PORT_ALLOCATE => {
+                let p = task.ipc.lock().allocate_receive_port();
+                Ok(Self::encode_single_u32_reply(&req_hdr, p.raw()))
+            }
+            MIG_MACH_PORT_DESTROY | MIG_MACH_PORT_DEALLOCATE => {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                if r.skip_ndr().is_ok() {
+                    if let Ok(raw_p) = r.read_u32() {
+                        let _ = task.ipc.lock().deallocate_port(PortName(raw_p));
+                    }
+                }
+                Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success))
+            }
+            MIG_MACH_PORT_GET_REFS => Ok(Self::encode_single_u32_reply(&req_hdr, 1)),
+            MIG_MACH_PORT_GET_ATTRIBUTES => self.srv_3218_mach_port_get_attributes(&req_hdr, body),
+            MIG_MACH_PORT_GET_CONTEXT => {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                let ctx = if r.skip_ndr().is_ok() {
+                    r.read_u32()
+                        .ok()
+                        .and_then(|raw| task.ipc.lock().lookup_receive_or_send(PortName(raw)).ok())
+                        .map(|p| p.context())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                Ok(Self::encode_single_u64_reply(&req_hdr, ctx))
+            }
+            3229 => {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                if r.skip_ndr().is_ok() {
+                    if let (Ok(raw), Ok(ctx)) = (r.read_u32(), r.read_u64()) {
+                        if let Ok(p) = task.ipc.lock().lookup_receive_or_send(PortName(raw)) {
+                            p.set_context(ctx);
+                        }
+                    }
+                }
+                Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success))
+            }
+            3234 => {
+                // `mach_port_construct` (`osfmk/mach/mach_port.defs`): options.flags at NDR+0
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                let flags = if r.skip_ndr().is_ok() {
+                    r.read_u32().unwrap_or(0)
+                } else {
+                    0
+                };
+                let p = {
+                    let mut ipc = task.ipc.lock();
+                    let pname = ipc.allocate_receive_port();
+                    if (flags & 0x10) != 0 {
+                        let _ = ipc.make_send_from_receive(pname);
+                    }
+                    pname
+                };
+                Ok(Self::encode_single_u32_reply(&req_hdr, p.raw()))
+            }
+            3202 | MIG_MACH_PORT_MOD_REFS | 3210 | 3212 | 3214 | 3216
+            | MIG_MACH_PORT_SET_ATTRIBUTES | 3226 | 3227 | 3232 | 3233 | 3235 | 3236
+            | 3237 | 3238 => Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success)),
+            MIG_TASK_INFO | MIG_TASK_POLICY_GET => self.srv_3405_task_info(task, &req_hdr, body),
             MIG_TASK_GET_SPECIAL_PORT => self.srv_3409_task_get_special_port(task, &req_hdr, body),
+            MIG_TASK_IS_SELF => Ok(Self::encode_single_u32_reply(&req_hdr, 1)),
+            MIG_HOST_REQUEST_NOTIFICATION
+            | 3403
+            | MIG_TASK_SET_INFO
+            | MIG_TASK_SET_SPECIAL_PORT
+            | 3413
+            | MIG_SEMAPHORE_DESTROY
+            | MIG_TASK_POLICY_SET
+            | 3423
+            | 3432
+            | 3435
+            | MIG_TASK_SET_MACH_VOUCHER
+            | 3445
+            | 3447..=3449
+            | 3453
+            | MIG_TASK_DYLD_INFO_NOTIFY_REGISTER
+            | 3459 | 8000 | 8001 => Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success)),
+            MIG_TASK_REGISTER_DYLD_IMAGE_INFOS => {
+                self.srv_3439_register_dyld_image_infos(task, &req_hdr, body)
+            }
+            MIG_THREAD_GET_STATE | MIG_THREAD_INFO | MIG_THREAD_POLICY_GET => {
+                self.srv_3612_thread_info_or_state(&req_hdr, body)
+            }
+            3604 | 3609 | MIG_THREAD_SET_SPECIAL_PORT | 3613 | MIG_THREAD_POLICY
+            | MIG_THREAD_POLICY_SET | MIG_THREAD_SET_POLICY | MIG_THREAD_SET_MACH_VOUCHER => {
+                Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success))
+            }
+            MIG_MACH_VM_ALLOCATE => self.srv_4800_mach_vm_allocate(task, &req_hdr, body),
+            MIG_MACH_VM_DEALLOCATE => self.srv_4801_mach_vm_deallocate(task, &req_hdr, body),
+            MIG_MACH_VM_PROTECT => self.srv_4802_mach_vm_protect(task, &req_hdr, body),
+            4803 | 4809 | 4810 | 4812 => Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success)),
+            MIG_MACH_VM_MAP => self.srv_4811_mach_vm_map(task, &req_hdr, body),
+            MIG_MACH_VM_REGION_RECURSE => self.srv_4815_mach_vm_region_recurse(task, &req_hdr, body),
+            MIG_MACH_VM_REGION => self.srv_4816_mach_vm_region(task, &req_hdr, body),
+            MIG_MACH_VM_PURGABLE_CONTROL => Ok(Self::encode_single_u32_reply(&req_hdr, 0)),
+            3404 => Err(KernReturn::Failure),
+            4822..=4825 => Err(KernReturn::NotSupported),
             MIG_BOOTSTRAP_REGISTER => self.srv_404_bootstrap_register(task, &req_hdr, body),
             MIG_BOOTSTRAP_LOOK_UP => self.srv_405_bootstrap_look_up(task, &req_hdr, body),
             _ => Err(KernReturn::MigBadId),
@@ -902,6 +1077,503 @@ impl IokitMigServer {
         Ok(Self::encode_single_ool_complex_reply(req_hdr, ool_va, len, None))
     }
 
+    fn encode_simple_word_array_reply(
+        req_hdr: &MachMsgHeaderWire,
+        words: &[u32],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(40 + words.len() * 4);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        finalize_mach_msg_size(&mut out);
+        out
+    }
+
+    fn srv_200_host_info(
+        &self,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let flavor = r.read_u32()?;
+        let req_cnt = (r.read_u32()? as usize).min(68);
+        let mut words = alloc::vec![0u32; req_cnt];
+        if req_hdr.msgh_id == MIG_HOST_INFO {
+            match flavor {
+                1 => {
+                    // HOST_BASIC_INFO (up to 12 words)
+                    let vals: [u32; 12] = [
+                        2,                 // max_cpus
+                        2,                 // avail_cpus
+                        0x4000_0000,       // memory_size (1 GiB)
+                        0x0100_0007,       // CPU_TYPE_X86_64
+                        3,                 // CPU_SUBTYPE_X86_64_ALL
+                        3,                 // thread_cpu_subtype
+                        2,                 // physical_cpu
+                        2,                 // physical_cpu_max
+                        2,                 // logical_cpu
+                        2,                 // logical_cpu_max
+                        0x4000_0000,       // max_mem low 32
+                        0,                 // max_mem high 32
+                    ];
+                    let n = req_cnt.min(vals.len());
+                    words[..n].copy_from_slice(&vals[..n]);
+                }
+                5 => {
+                    // HOST_PRIORITY_INFO (8 words)
+                    let vals: [u32; 8] = [80, 63, 63, 31, 0, 0, 0, 63];
+                    let n = req_cnt.min(vals.len());
+                    words[..n].copy_from_slice(&vals[..n]);
+                }
+                _ => {
+                    if !words.is_empty() {
+                        words[0] = 180_000; // free_count for VM info
+                    }
+                }
+            }
+        } else if !words.is_empty() {
+            words[0] = 180_000; // free_count
+            if words.len() > 1 {
+                words[1] = 16_000; // active_count
+            }
+        }
+        Ok(Self::encode_simple_word_array_reply(req_hdr, &words))
+    }
+
+    fn srv_201_host_kernel_version(&self, req_hdr: &MachMsgHeaderWire) -> Result<Vec<u8>, KernReturn> {
+        let mut out = Vec::with_capacity(560);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        let ver = b"Darwin Kernel Version 24.2.0: RXNU Pure-Rust x86_64 Framekernel\0";
+        out.extend_from_slice(&0u32.to_le_bytes()); // mig string offset
+        out.extend_from_slice(&(ver.len() as u32).to_le_bytes());
+        let mut padded = [0u8; 512];
+        padded[..ver.len()].copy_from_slice(ver);
+        out.extend_from_slice(&padded);
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
+    fn encode_single_u32_reply(req_hdr: &MachMsgHeaderWire, val: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(40);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        out
+    }
+
+    fn encode_single_u64_reply(req_hdr: &MachMsgHeaderWire, val: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(44);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        out
+    }
+
+    fn srv_1000_clock_get_time(&self, req_hdr: &MachMsgHeaderWire) -> Result<Vec<u8>, KernReturn> {
+        let (sec, usec) = rxnu_hal::time::wall_clock_unix_us();
+        let packed = (sec as u64 & 0xFFFF_FFFF) | (((usec as u64) * 1000) << 32);
+        Ok(Self::encode_single_u64_reply(req_hdr, packed))
+    }
+
+    fn srv_202_host_page_size(&self, req_hdr: &MachMsgHeaderWire) -> Result<Vec<u8>, KernReturn> {
+        let mut out = Vec::with_capacity(40);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&4096u32.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
+    fn srv_3206_mach_port_type(
+        &self,
+        task: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let pname = PortName(r.read_u32()?);
+        let ptype = task.ipc.lock().port_type_mask(pname).unwrap_or(0);
+        let mut out = Vec::with_capacity(40);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&ptype.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
+    fn srv_3218_mach_port_get_attributes(
+        &self,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let _name = r.read_u32()?;
+        let _flavor = r.read_u32()?;
+        let cnt = (r.read_u32()? as usize).min(17);
+        let mut words = alloc::vec![0u32; cnt];
+        if !words.is_empty() {
+            words[0] = 5; // qlimit = MACH_PORT_QLIMIT_DEFAULT
+        }
+        Ok(Self::encode_simple_word_array_reply(req_hdr, &words))
+    }
+
+    fn srv_3405_task_info(
+        &self,
+        task: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let flavor = r.read_u32()?;
+        let cnt = (r.read_u32()? as usize).min(94);
+        let mut words = alloc::vec![0u32; cnt];
+        if flavor == 15 && cnt >= 8 {
+            // TASK_AUDIT_TOKEN (`audit_token_t`: [auid, euid, egid, ruid, rgid, pid, asid, pidversion])
+            words[0] = task.uid;
+            words[1] = task.uid;
+            words[2] = 0;
+            words[3] = task.uid;
+            words[4] = 0;
+            words[5] = task.pid;
+            words[6] = 100_000;
+            words[7] = 1;
+        } else if flavor == 17 && cnt >= 5 {
+            // TASK_DYLD_INFO
+            let (addr, sz) = task.dyld_all_image_info();
+            words[0] = addr as u32;
+            words[1] = (addr >> 32) as u32;
+            words[2] = sz as u32;
+            words[3] = (sz >> 32) as u32;
+            words[4] = 1; // TASK_DYLD_ALL_IMAGE_INFO_64
+        } else if flavor == 22 && cnt >= 6 {
+            // TASK_VM_INFO: virtual_size(u64), region_count(i32), page_size(i32), resident_size(u64)
+            let (vmas, res) = {
+                let vm = task.vm.lock();
+                (vm.vma_count() as u32, vm.resident_page_count() as u64)
+            };
+            let res_bytes = res * 4096;
+            words[2] = vmas;
+            words[3] = 4096;
+            words[4] = res_bytes as u32;
+            words[5] = (res_bytes >> 32) as u32;
+        }
+        Ok(Self::encode_simple_word_array_reply(req_hdr, &words))
+    }
+
+    fn srv_3439_register_dyld_image_infos(
+        &self,
+        task: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let addr = r.read_u64().unwrap_or(0);
+        let size = r.read_u64().unwrap_or(0);
+        task.set_dyld_all_image_info(addr, size);
+        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+    }
+
+    fn srv_3612_thread_info_or_state(
+        &self,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let _flavor = r.read_u32().unwrap_or(0);
+        let cnt = (r.read_u32().unwrap_or(32) as usize).min(144);
+        let words = alloc::vec![0u32; cnt];
+        Ok(Self::encode_simple_word_array_reply(req_hdr, &words))
+    }
+
+    fn srv_4800_mach_vm_allocate(
+        &self,
+        task: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let addr_in = r.read_u64()?;
+        let size = r.read_u64()? as usize;
+        let flags = r.read_u32()? as i32;
+        let anywhere = (flags & 0x0001) != 0;
+        let overwrite = (flags & 0x4000) != 0;
+        let out_va = task.vm.lock().map_mach_vm_anonymous_lazy(
+            addr_in,
+            anywhere,
+            overwrite,
+            size.max(4096),
+            0xFFF,
+            rxnu_mach::vm::VmProt::RW,
+        )?;
+        let mut out = Vec::with_capacity(48);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&out_va.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
+    fn srv_4801_mach_vm_deallocate(
+        &self,
+        task: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let addr = r.read_u64()?;
+        let size = r.read_u64()? as usize;
+        if size > 0 {
+            let page_va = addr & !0xFFFu64;
+            let span = size.saturating_add((addr & 0xFFF) as usize);
+            let _ = task.vm.lock().unmap_range(page_va, span);
+        }
+        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+    }
+
+    fn srv_4802_mach_vm_protect(
+        &self,
+        task: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let addr = r.read_u64()?;
+        let size = r.read_u64()? as usize;
+        let _set_max = r.read_u32()?;
+        let new_prot = (r.read_u32()? as i32) & 0x07;
+        if size > 0 {
+            let prot = rxnu_mach::vm::VmProt::from_mach_prot(new_prot)?;
+            let page_va = addr & !0xFFFu64;
+            let span = size.saturating_add((addr & 0xFFF) as usize);
+            task.vm.lock().mprotect_region(page_va, span, prot)?;
+        }
+        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+    }
+
+    fn srv_4811_mach_vm_map(
+        &self,
+        task: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let start = if req_hdr.is_complex() {
+            MachMsgHeaderWire::SIZE + 4 + MachPortDescriptorWire::SIZE
+        } else {
+            MachMsgHeaderWire::SIZE
+        };
+        let mut r = WireReader::new(body, start);
+        r.skip_ndr()?;
+        let addr_in = r.read_u64()?;
+        let size = r.read_u64()? as usize;
+        let mask = r.read_u64()?;
+        let flags = r.read_u32()? as i32;
+        let _offset = r.read_u64()?;
+        let _copy = r.read_u32()?;
+        let cur_prot = (r.read_u32()? as i32) & 0x07;
+        let prot = rxnu_mach::vm::VmProt::from_mach_prot(cur_prot)?;
+        let anywhere = (flags & 0x0001) != 0;
+        let overwrite = (flags & 0x4000) != 0;
+        let out_va = task.vm.lock().map_mach_vm_anonymous_lazy(
+            addr_in,
+            anywhere,
+            overwrite,
+            size.max(4096),
+            mask,
+            prot,
+        )?;
+        let mut out = Vec::with_capacity(48);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&out_va.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
+    fn srv_4815_mach_vm_region_recurse(
+        &self,
+        task: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let query_addr = r.read_u64()?;
+        let _depth = r.read_u32()?;
+        let req_cnt = (r.read_u32()? as usize).min(19);
+        let Some((vma_start, vma_sz, vma_prot)) = task.vm.lock().query_vm_region(query_addr) else {
+            return Err(KernReturn::InvalidAddress);
+        };
+        let mut words = alloc::vec![0u32; req_cnt];
+        if !words.is_empty() {
+            words[0] = vma_prot.to_mach_prot() as u32;
+        }
+        if words.len() > 1 {
+            words[1] = 7; // max_protection
+        }
+        if words.len() > 2 {
+            words[2] = 1; // VM_INHERIT_COPY
+        }
+        let mut out = Vec::with_capacity(60 + words.len() * 4);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&vma_start.to_le_bytes());
+        out.extend_from_slice(&vma_sz.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // nesting_depth = 0
+        out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        for &w in &words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
+    fn srv_4816_mach_vm_region(
+        &self,
+        task: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let query_addr = r.read_u64()?;
+        let _flavor = r.read_u32()?;
+        let req_cnt = (r.read_u32()? as usize).min(10);
+        let Some((vma_start, vma_sz, vma_prot)) = task.vm.lock().query_vm_region(query_addr) else {
+            return Err(KernReturn::InvalidAddress);
+        };
+        let mut words = alloc::vec![0u32; req_cnt];
+        if !words.is_empty() {
+            words[0] = vma_prot.to_mach_prot() as u32;
+        }
+        if words.len() > 1 {
+            words[1] = 7; // max_protection
+        }
+        if words.len() > 2 {
+            words[2] = 1; // VM_INHERIT_COPY
+        }
+        let mut out = Vec::with_capacity(68 + words.len() * 4);
+        MachMsgHeaderWire {
+            msgh_bits: MACH_MSGH_BITS_COMPLEX | mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&1u32.to_le_bytes()); // 1 port descriptor (`object_name = NULL`)
+        MachPortDescriptorWire {
+            name: PortName::NULL,
+            disposition: MACH_MSG_TYPE_MOVE_SEND,
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&vma_start.to_le_bytes());
+        out.extend_from_slice(&vma_sz.to_le_bytes());
+        out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        for &w in &words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
     fn srv_3409_task_get_special_port(
         &self,
         task: &MachTaskContext,
@@ -911,6 +1583,13 @@ impl IokitMigServer {
         let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
         r.skip_ndr()?;
         let which = r.read_u32()? as i32;
+        if which == TASK_BOOTSTRAP_PORT && task.is_single_user_null_bootstrap() {
+            return Ok(Self::encode_single_port_complex_reply(
+                req_hdr,
+                PortName::NULL,
+                None,
+            ));
+        }
         let kobj = match which {
             TASK_BOOTSTRAP_PORT => KernelObject::Bootstrap(Arc::clone(&self.bootstrap)),
             TASK_KERNEL_PORT => KernelObject::Task {
@@ -918,6 +1597,13 @@ impl IokitMigServer {
                 uid: task.uid,
             },
             TASK_HOST_PORT => KernelObject::Host,
+            1..=32 => {
+                return Ok(Self::encode_single_port_complex_reply(
+                    req_hdr,
+                    PortName::NULL,
+                    None,
+                ))
+            }
             _ => return Err(KernReturn::InvalidArgument),
         };
         let port_name = task.ipc.lock().insert_send_right(IpcPort::new_kobject(kobj))?;

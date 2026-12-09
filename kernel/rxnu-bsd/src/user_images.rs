@@ -512,7 +512,7 @@ pub fn build_m8_posix_suite_macho_image() -> Vec<u8> {
 }
 
 pub fn populate_standard_system_ramfs(vfs: &RamFs) -> BsdResult<()> {
-    vfs.insert_file("/etc/rxnu-release", b"RXNU 3.2.0 (Darwin 24.0.0 ABI)\n".to_vec())?;
+    vfs.insert_file("/etc/rxnu-release", b"RXNU 4.0.0 (Darwin 24.0.0 ABI)\n".to_vec())?;
     vfs.insert_file(PATH_DYLD_SHARED_CACHE, build_dyld_shared_cache_image())?;
     vfs.insert_file(PATH_DYLD, build_dyld_macho_image())?;
     vfs.insert_file(PATH_IOKIT_DIAG, build_iokit_diag_macho_image())?;

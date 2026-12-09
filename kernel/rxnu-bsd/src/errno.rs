@@ -32,14 +32,20 @@ pub enum Errno {
     Einprogress = 36,
     Ealready = 37,
     Enotsock = 38,
+    Enoprotoopt = 42,
     Enotsup = 45,
     Eafnosupport = 47,
     Eaddrinuse = 48,
+    Econnreset = 54,
+    Eisconn = 56,
     Enotconn = 57,
+    Etimedout = 60,
     Econnrefused = 61,
     Eloop = 62,
     Enametoolong = 63,
+    Ehostunreach = 65,
     Enosys = 78,
+    Enoattr = 93,
 }
 
 impl Errno {
@@ -51,12 +57,18 @@ impl Errno {
     pub const fn from_net_error(e: NetError) -> Self {
         match e {
             NetError::BadFamily => Self::Eafnosupport,
-            NetError::BadSockType | NetError::BadPacket | NetError::NotBound | NetError::NotListening => Self::Einval,
+            NetError::BadSockType
+            | NetError::BadPacket
+            | NetError::NotBound
+            | NetError::NotListening => Self::Einval,
             NetError::BadDescriptor => Self::Enotsock,
             NetError::AddrInUse => Self::Eaddrinuse,
             NetError::NotConnected => Self::Enotconn,
             NetError::WouldBlock => Self::Eagain,
             NetError::ConnRefused => Self::Econnrefused,
+            NetError::AlreadyConnecting => Self::Ealready,
+            NetError::AlreadyConnected => Self::Eisconn,
+            NetError::ConnReset => Self::Econnreset,
         }
     }
 

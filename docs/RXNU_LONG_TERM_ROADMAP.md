@@ -1,8 +1,8 @@
 # RXNU 长期架构演进与工程实施总计划（v3.0 → v6.0）
 
-**文档版本**：2026-12-09 修订版
+**文档版本**：2026-12-09 `v4.0.0` GA 达成版
 
-**当前代码基线**：`v3.0.0` + `8406101`（全工程 `39,211` 行纯 Rust，已完成阶段 M1–M20 及 `COM1` 交互式 `/bin/rxsh`）
+**当前代码基线**：`v4.0.0` GA（已完成阶段 **M1–M26**，含自研纯 Rust 用户态及一字不改原生引导苹果官方 `macOS 15.2` `/usr/lib/dyld`、`/bin/ps`、`/bin/bash` 与 `/usr/bin/curl` HTTP/HTTPS）
 
 **目标用户态基线**：`macOS 15.2 (Build 24C101)` Base System 最小根文件系统（`rxnu_macos15_base.zip`，`185` 个常规文件 + `90` 个符号链接 = `204.20 MiB`）
 
@@ -42,7 +42,7 @@
 
 | 大阶段 | 目标版本 | 里程碑跨度 | 核心达成目标 | 预计新增代码量 | 预估工程周期 | 
 | ----- | ----- | ----- | ----- | ----- | ----- | 
-| **第五阶段（Phase V）** | **`v4.0.0` GA** | **M21 → M26** | 原生引导 `macOS 15.2` Base System，一字不改点亮苹果原版 `/usr/lib/dyld`、`/bin/bash`、`/bin/ps` 与 `/usr/bin/curl`（含实机网卡 HTTP/HTTPS） | \~`4,200` 行 Rust | 5 – 7 周 | 
+| **第五阶段（Phase V，已完成 ✅）** | **`v4.0.0` GA** | **M21 → M26** | 原生引导 `macOS 15.2` Base System，一字不改点亮苹果原版 `/usr/lib/dyld` (`dyld-1241.17`)、`/bin/bash` (`3.2.57(1)-release`)、`/bin/ps` 与 `/usr/bin/curl`（实机 `e1000e` HTTP/1.1 + `LibreSSL` X.509 HTTPS） | 已交付并通过双核 QEMU Q35 全量验收 | **已完成（`v4.0.0` GA）** | 
 | **第六阶段（Phase VI）** | **`v5.0.0` GA** | **M27 → M30** | 双核/多核对称 Ring 3 抢占调度、`Fat Mach-O` 与 Homebrew 开发工具链兼容（`git`/`clang`/`python3`）、`EVFILT_WORKLOOP` + 原生 `launchd` 服务总线与 `x86_64` 物理真机引导 | \~`5,500` 行 Rust | 7 – 10 周 | 
 | **第七阶段（Phase VII）** | **`v6.0.0` GA** | **M31 → M34** | APFS `decmpfs` 透明压缩与大盘直挂、`IOSurface` 零拷贝共享显存、轻量 Quartz/CoreGraphics 窗口合成器、音频子系统与 MAC 代码签名沙箱 | \~`6,500` 行 Rust | 10 – 14 周 | 
 
@@ -147,6 +147,17 @@
   3. **HTTP 与 HTTPS 端到端闭环**：在 `/private/etc/profile` 默认导出 `CURL_SSL_BACKEND=openssl`（引导 `libcurl.4.dylib` 启用内置纯用户态 `LibreSSL` 后端与 `/private/etc/ssl/cert.pem` 根证书包，配合 `#500 getentropy` 与 `/dev/urandom` 硬件熵源），无需 `trustd` 守护进程即可完成完整 TLS 1.2 / 1.3 证书链校验与加密传输。
 
 * **验收门禁（`v4.0.0` GA 发布标志）**：在双核 QEMU Q35 的苹果原版 `/bin/bash` 交互环境中，直接执行 `/usr/bin/curl -v http://...` 与 `/usr/bin/curl -v https://...` 经 `e1000e` 千兆网卡成功抓取外部及本地服务响应并校验退出码 `0`。
+
+### 4.7 第五阶段（M21 → M26，`v4.0.0` GA）实机 QEMU Q35 验收实测记录（已全部达成 ✅）
+
+在双核 QEMU Q35（`-smp 2 -m 1024M -device intel-iommu` + `NVMe` + `xHCI` + `Intel e1000e` + 512 MiB 流式 APFS `macOSBaseHD`）环境下，52 项主机单元测试与 Phases 1–26 全量硬件闭环测试一次性通过（`exit code 33`，上层 crate 100% `#![forbid(unsafe_code)]`，0 编译警告）：
+
+* **M21 (`v3.1.0`)**：BSP+AP 双核 `FXSAVE64`/`FXRSTOR64` 512B 向量上下文、XNU `SIDT` CPU 编号、`Commpage` v14 全部 19 处偏移与 `1 GiB` 物理内存验证通过。
+* **M22 (`v3.2.0`)**：VMA 区间拆分合并、按需文件 `#PF` `mmap` + 跨进程 `SharedFilePageCache`、16 层 `S_IFLNK` 软链解析与 512 MiB 流式 APFS `macOSBaseHD` 挂载（仅读取 19 个元数据块 / 25 次 DMA、0 文件帧预拷贝）验证通过。
+* **M23 (`v3.3.0`)**：标准 XNU 双镜像按需缺页 `execve`（`MH_EXECUTE` + `/usr/lib/dyld @ 0x108000000 -> _dyld_start 0x108005000`、`8 MiB` 惰性用户栈、8 键 `apple[]`）与 `#520/#521` 明文诊断器验证通过，苹果原版 `dyld-1241.17` 磁盘回退动态链接成功。
+* **M24 (`v3.4.0`)**：严格遵循 XNU `osfmk/ipc/ipc_entry.h` `MACH_PORT_MAKE` 编码（满足 `os_unfair_lock` 与 `libdispatch` `DLOCK_OWNER_MASK`）、`_kernelrpc` Mach Traps（含 `#50 thread_get_special_reply_port`、`#41/#42` `ip_context` 与 `mach_msg_mac_trailer_t`）、5 大 Mach MIG 子系统（含 `TASK_AUDIT_TOKEN`）与 `XPC_NULL_BOOTSTRAP` 单用户初始化全部跑通，`libSystem.B` + `libobjc.A` + `CoreFoundation` + `libxpc` 零崩溃进入 `main()`。
+* **M25 (`v3.5.0`)**：精确对齐 Darwin 16B `struct sigaction` `oact` ABI 与 648B `struct kinfo_proc` `sysctl` + `KERN_PROCARGS2` + `#336 proc_info`；一字不改运行苹果原版 `/bin/ps -ax` 与 `/bin/bash`（`BASH_VERSION=3.2.57(1)-release`，验证 `#!/bin/bash` shebang、`fork+execve+wait4_nocancel`、多级管道 `|` 与 `$(...)` 命令替换）并以退出码 `0` 完成。
+* **M26 (`v4.0.0` GA)**：打通 `rxnu-net::NetStack` (`10.0.3.15`) ↔ `drv-intel-e1000e` 物理网卡实时收发桥接（含 ARP 自动应答、网关路由、多 MSS `<=1400B` TCP 分段、POSIX `fdalloc` 最小空闲 FD 复用、全双工 `socketpair`、LP64 32 位 `timeval.tv_usec` 与进程级隐式 `KEVENT_FLAG_WORKQ` `kqueue`）；一字不改通过苹果原版 `/bin/bash` 调用 `/usr/bin/curl` 完成实机 `e1000e` UDP DNS、HTTP/1.1 以及 `LibreSSL` X.509 根证书 + SAN 严格验签的 HTTPS 加密抓取（`Intel VT-d FSTS = 0`）。
 
 ## 五、第六阶段远期规划：多核对称调度、开发工具链与 `launchd` 服务生态（M27 → M30，`v5.0.0`）
 
