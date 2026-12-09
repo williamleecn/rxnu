@@ -1,6 +1,7 @@
 //! `x86_64` GDT, 64-bit TSS, IDT exception & hardware interrupt gates (`LAPIC Timer 0x20`,
-//! `PCIe MSI 0x30`, `SMP IPI 0x41`), full hardware-preemptive Ring 3 context switch (`CR3` + GPRs + `%gs` TLS),
-//! re-entrant `SYSCALL`/`SYSRETQ` sessions, and BSD `RFLAGS.CF` error ABI.
+//! `PCIe MSI 0x30`, `SMP IPI 0x41`), x87/SSE/SIMD `CR0`/`CR4` + 512-byte `FXSAVE64`/`FXRSTOR64`
+//! hardware-preemptive Ring 3 context switch (`CR3` + GPRs + `%gs` TLS + `XMM0..XMM15`),
+//! XNU `SIDT` `_os_cpu_number()` ABI, re-entrant `SYSCALL`/`SYSRETQ` sessions, and BSD `RFLAGS.CF` error ABI.
 
 #[cfg(not(feature = "rkext-guest"))]
 use crate::sync::IrqSpinLock;
@@ -32,6 +33,98 @@ pub const USER_CANONICAL_LIMIT: u64 = 0x0000_8000_0000_0000;
 pub const USER_CS64_RPL3: u64 = 0x28 | 3;
 pub const USER_DS64_RPL3: u64 = 0x20 | 3;
 pub const USER_RFLAGS_IF_ENABLED: u64 = 0x202;
+
+pub const DEFAULT_X87_FCW: u16 = 0x037F;
+pub const DEFAULT_SSE_MXCSR: u32 = 0x1F80;
+pub const SAFE_SSE_MXCSR_MASK: u32 = 0x0000_FFFF;
+
+/// 16-byte-aligned 512-byte `FXSAVE64` / `FXRSTOR64` architectural x87 FPU + SSE (`XMM0..XMM15` + `MXCSR`) state.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FxsaveArea(pub [u8; 512]);
+
+impl FxsaveArea {
+    pub const SIZE: usize = 512;
+
+    /// Clean IEEE-754 initial FPU/SSE state (`FCW = 0x037F`, `MXCSR = 0x1F80`, `XMM0..XMM15 = 0`).
+    pub const fn new_default() -> Self {
+        let mut b = [0u8; 512];
+        b[0] = (DEFAULT_X87_FCW & 0xFF) as u8;
+        b[1] = (DEFAULT_X87_FCW >> 8) as u8;
+        b[24] = (DEFAULT_SSE_MXCSR & 0xFF) as u8;
+        b[25] = ((DEFAULT_SSE_MXCSR >> 8) & 0xFF) as u8;
+        b[26] = 0;
+        b[27] = 0;
+        b[28] = 0xFF;
+        b[29] = 0xFF;
+        b[30] = 0;
+        b[31] = 0;
+        Self(b)
+    }
+
+    /// Decodes a 512-byte user `FXSAVE64` image (e.g. from `SYS_sigreturn`) while clearing reserved
+    /// upper bits (`16..31`) of `MXCSR` so `FXRSTOR64` can never raise `#GP(0)` in Ring 0.
+    pub fn from_untrusted_bytes(src: &[u8]) -> Self {
+        let mut area = Self::new_default();
+        let copy_len = src.len().min(Self::SIZE);
+        area.0[..copy_len].copy_from_slice(&src[..copy_len]);
+        let raw_mxcsr = u32::from_le_bytes([area.0[24], area.0[25], area.0[26], area.0[27]]);
+        let safe_mxcsr = raw_mxcsr & SAFE_SSE_MXCSR_MASK;
+        area.0[24..28].copy_from_slice(&safe_mxcsr.to_le_bytes());
+        area.0[28..32].copy_from_slice(&SAFE_SSE_MXCSR_MASK.to_le_bytes());
+        area
+    }
+
+    #[inline]
+    pub fn mxcsr(&self) -> u32 {
+        u32::from_le_bytes([self.0[24], self.0[25], self.0[26], self.0[27]])
+    }
+
+    #[inline]
+    pub fn fcw(&self) -> u16 {
+        u16::from_le_bytes([self.0[0], self.0[1]])
+    }
+
+    #[inline]
+    pub fn xmm_u128(&self, reg_idx: usize) -> u128 {
+        let base = 160 + (reg_idx & 15) * 16;
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&self.0[base..base + 16]);
+        u128::from_le_bytes(b)
+    }
+
+    #[inline]
+    pub fn set_xmm_u128(&mut self, reg_idx: usize, val: u128) {
+        let base = 160 + (reg_idx & 15) * 16;
+        self.0[base..base + 16].copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+impl Default for FxsaveArea {
+    fn default() -> Self {
+        Self::new_default()
+    }
+}
+
+/// Hardware CPUID + Control Register FPU/SIMD & XNU `SIDT` CPU-number snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuSimdCapabilities {
+    pub has_mmx: bool,
+    pub has_sse: bool,
+    pub has_sse2: bool,
+    pub has_sse3: bool,
+    pub has_ssse3: bool,
+    pub has_sse4_1: bool,
+    pub has_sse4_2: bool,
+    pub has_aes: bool,
+    pub has_pclmulqdq: bool,
+    pub has_rdrand: bool,
+    pub cr0_mp_enabled: bool,
+    pub cr0_em_cleared: bool,
+    pub cr4_osfxsr_enabled: bool,
+    pub cr4_osxmmexcpt_enabled: bool,
+    pub sidt_cpu_number: u16,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XnuSyscall {
@@ -69,8 +162,8 @@ pub const fn encode_xnu_syscall(class: u8, index: u32) -> u64 {
     ((class as u64) << SYSCALL_CLASS_SHIFT) | ((index as u64) & SYSCALL_NUMBER_MASK)
 }
 
-/// Complete architectural Ring 3 thread state (`15 GPRs + RIP/CS/RFLAGS/RSP/SS + CR3 + %gs TLS`).
-#[repr(C)]
+/// Complete architectural Ring 3 thread state (`15 GPRs + RIP/CS/RFLAGS/RSP/SS + CR3 + %gs TLS + 512B FXSAVE64`).
+#[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SavedRing3Context {
     pub rax: u64,
@@ -95,6 +188,7 @@ pub struct SavedRing3Context {
     pub ss: u64,
     pub cr3_phys: u64,
     pub user_gs_base: u64,
+    pub fxsave: FxsaveArea,
 }
 
 impl SavedRing3Context {
@@ -127,6 +221,7 @@ impl SavedRing3Context {
             ss: USER_DS64_RPL3,
             cr3_phys,
             user_gs_base: 0,
+            fxsave: FxsaveArea::new_default(),
         }
     }
 }
@@ -164,12 +259,17 @@ pub struct SyscallFrame {
 }
 
 impl SyscallFrame {
-    pub const fn to_saved_ring3_context(
+    pub fn to_saved_ring3_context(
         &self,
         rax_ret: u64,
         cr3_phys: u64,
         user_gs_base: u64,
     ) -> SavedRing3Context {
+        #[cfg(not(feature = "rkext-guest"))]
+        let fxsave = current_syscall_fxsave();
+        #[cfg(feature = "rkext-guest")]
+        let fxsave = FxsaveArea::new_default();
+
         SavedRing3Context {
             rax: rax_ret,
             rbx: self.rbx,
@@ -193,6 +293,7 @@ impl SyscallFrame {
             ss: USER_DS64_RPL3,
             cr3_phys,
             user_gs_base,
+            fxsave,
         }
     }
 }
@@ -234,8 +335,9 @@ pub fn register_page_fault_handler(handler: Option<PageFaultHandlerFn>) {
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
 mod hw {
     use super::{
-        PreemptDecision, SavedRing3Context, SyscallAction, SyscallFrame, PAGE_FAULT_HANDLER,
-        PREEMPT_TIMER_HANDLER, SYSCALL_HANDLER,
+        CpuSimdCapabilities, FxsaveArea, PreemptDecision, SavedRing3Context, SyscallAction,
+        SyscallFrame, DEFAULT_SSE_MXCSR, PAGE_FAULT_HANDLER, PREEMPT_TIMER_HANDLER,
+        SYSCALL_HANDLER,
     };
     use crate::apic::{
         handle_msi_interrupt, handle_smp_ipi_on_ap, handle_smp_work_steal_ipi, lapic_eoi,
@@ -276,6 +378,9 @@ mod hw {
     static mut DF_IST_STACK: AlignedStack16K = AlignedStack16K([0; 16384]);
     static mut SYSCALL_RING0_STACKS: [AlignedStack32K; MAX_RING3_NESTING] =
         [AlignedStack32K([0; 32768]); MAX_RING3_NESTING];
+    static mut SYSCALL_FXSAVE_SLOTS: [FxsaveArea; MAX_RING3_NESTING] =
+        [FxsaveArea::new_default(); MAX_RING3_NESTING];
+    static mut ALIGNED_FX_SCRATCH: FxsaveArea = FxsaveArea::new_default();
     static mut CURRENT_NEST_DEPTH: usize = 0;
 
     #[no_mangle]
@@ -347,7 +452,104 @@ mod hw {
         }
     }
 
-    static mut IDT: [IdtEntry; 256] = [IdtEntry::MISSING; 256];
+    // 257 entries (`0x1010` bytes) so XNU `IDT.limit = 0x1000 | cpu_id` stays within valid zeroed memory
+    // while Ring 3 `sidt` (`limit & 0x0FFF`) returns exact logical CPU ID `0..N-1` (`libsystem_malloc`!).
+    static mut IDT: [IdtEntry; 257] = [IdtEntry::MISSING; 257];
+
+    #[inline]
+    pub unsafe fn hw_fxsave64(dst: &mut FxsaveArea) {
+        let ptr = dst.0.as_mut_ptr();
+        if (ptr as usize & 0xF) == 0 {
+            asm!("fxsave64 [{}]", in(reg) ptr, options(nostack, preserves_flags));
+        } else {
+            let scratch = core::ptr::addr_of_mut!(ALIGNED_FX_SCRATCH) as *mut u8;
+            asm!("fxsave64 [{}]", in(reg) scratch, options(nostack, preserves_flags));
+            core::ptr::copy_nonoverlapping(scratch, ptr, FxsaveArea::SIZE);
+        }
+    }
+
+    #[inline]
+    pub unsafe fn hw_fxrstor64(src: &FxsaveArea) {
+        let ptr = src.0.as_ptr();
+        if (ptr as usize & 0xF) == 0 {
+            asm!("fxrstor64 [{}]", in(reg) ptr, options(nostack, preserves_flags));
+        } else {
+            let scratch = core::ptr::addr_of_mut!(ALIGNED_FX_SCRATCH) as *mut u8;
+            core::ptr::copy_nonoverlapping(ptr, scratch, FxsaveArea::SIZE);
+            asm!("fxrstor64 [{}]", in(reg) scratch, options(nostack, preserves_flags));
+        }
+    }
+
+    #[inline]
+    pub unsafe fn enable_cpu_simd_and_fpu() {
+        let mut cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        // Clear CR0.EM (bit 2) & CR0.TS (bit 3); set CR0.MP (bit 1) & CR0.NE (bit 5)
+        cr0 = (cr0 & !((1 << 2) | (1 << 3))) | (1 << 1) | (1 << 5);
+        asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack, preserves_flags));
+
+        let mut cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        // Set CR4.OSFXSR (bit 9) & CR4.OSXMMEXCPT (bit 10)
+        cr4 |= (1 << 9) | (1 << 10);
+        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+
+        let mxcsr: u32 = DEFAULT_SSE_MXCSR;
+        asm!("fninit", options(nomem, nostack));
+        asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, preserves_flags));
+    }
+
+    #[inline]
+    unsafe fn raw_cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+        let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
+        asm!(
+            "mov {tmp:r}, rbx",
+            "cpuid",
+            "mov {ebx_out:e}, ebx",
+            "mov rbx, {tmp:r}",
+            inout("eax") leaf => eax,
+            inout("ecx") subleaf => ecx,
+            ebx_out = out(reg) ebx,
+            out("edx") edx,
+            tmp = out(reg) _,
+            options(nomem, nostack, preserves_flags),
+        );
+        (eax, ebx, ecx, edx)
+    }
+
+    pub unsafe fn probe_cpu_simd_capabilities() -> CpuSimdCapabilities {
+        let (_eax, _ebx, ecx, edx) = raw_cpuid(1, 0);
+        let (mut cr0, mut cr4): (u64, u64);
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        let mut idtr = DescriptorTablePtr { limit: 0, base: 0 };
+        asm!("sidt [{}]", in(reg) &mut idtr, options(nostack, preserves_flags));
+        let sidt_lim = core::ptr::addr_of!(idtr.limit).read_unaligned();
+
+        CpuSimdCapabilities {
+            has_mmx: (edx & (1 << 23)) != 0,
+            has_sse: (edx & (1 << 25)) != 0,
+            has_sse2: (edx & (1 << 26)) != 0,
+            has_sse3: (ecx & (1 << 0)) != 0,
+            has_pclmulqdq: (ecx & (1 << 1)) != 0,
+            has_ssse3: (ecx & (1 << 9)) != 0,
+            has_sse4_1: (ecx & (1 << 19)) != 0,
+            has_sse4_2: (ecx & (1 << 20)) != 0,
+            has_aes: (ecx & (1 << 25)) != 0,
+            has_rdrand: (ecx & (1 << 30)) != 0,
+            cr0_mp_enabled: (cr0 & (1 << 1)) != 0,
+            cr0_em_cleared: (cr0 & (1 << 2)) == 0,
+            cr4_osfxsr_enabled: (cr4 & (1 << 9)) != 0,
+            cr4_osxmmexcpt_enabled: (cr4 & (1 << 10)) != 0,
+            sidt_cpu_number: sidt_lim & 0x0FFF,
+        }
+    }
+
+    #[inline]
+    pub unsafe fn get_current_syscall_fxsave() -> FxsaveArea {
+        let slot = CURRENT_NEST_DEPTH.saturating_sub(1).min(MAX_RING3_NESTING - 1);
+        SYSCALL_FXSAVE_SLOTS[slot]
+    }
 
     /// Full 15-GPR + hardware IRET frame pushed by `isr_common_trampoline`!
     #[repr(C)]
@@ -405,6 +607,10 @@ mod hw {
                     let hook_opt = *PREEMPT_TIMER_HANDLER.lock();
                     if let Some(hook) = hook_opt {
                         let cur_gs = unsafe { rdmsr(0xC000_0102) };
+                        let mut cur_fx = FxsaveArea::new_default();
+                        unsafe {
+                            hw_fxsave64(&mut cur_fx);
+                        }
                         let cur_ctx = SavedRing3Context {
                             rax: frame.rax,
                             rbx: frame.rbx,
@@ -428,6 +634,7 @@ mod hw {
                             ss: frame.ss,
                             cr3_phys: active_cr3(),
                             user_gs_base: cur_gs,
+                            fxsave: cur_fx,
                         };
                         match hook(&cur_ctx) {
                             PreemptDecision::ContinueCurrent => {}
@@ -435,6 +642,7 @@ mod hw {
                                 switch_cr3(next.cr3_phys);
                                 unsafe {
                                     wrmsr(0xC000_0102, next.user_gs_base);
+                                    hw_fxrstor64(&next.fxsave);
                                 }
                                 frame.rax = next.rax;
                                 frame.rbx = next.rbx;
@@ -659,9 +867,12 @@ mod hw {
     define_isr_no_err!(isr_divide_error, 0);
     define_isr_no_err!(isr_breakpoint, 3);
     define_isr_no_err!(isr_invalid_opcode, 6);
+    define_isr_no_err!(isr_device_not_available, 7);
     define_isr_with_err!(isr_double_fault, 8);
     define_isr_with_err!(isr_general_protection, 13);
     define_isr_with_err!(isr_page_fault, 14);
+    define_isr_no_err!(isr_x87_fpu_error, 16);
+    define_isr_no_err!(isr_simd_fp_exception, 19);
     define_isr_no_err!(isr_lapic_timer, 32);    // 0x20
     define_isr_no_err!(isr_pcie_msi_30, 48);    // 0x30
     define_isr_no_err!(isr_pcie_msi_31, 49);    // 0x31
@@ -681,6 +892,11 @@ mod hw {
     }
 
     extern "sysv64" fn rust_syscall_dispatch_bridge(frame: &mut SyscallFrame) -> RawSyscallOutcome {
+        unsafe {
+            let slot = CURRENT_NEST_DEPTH.saturating_sub(1).min(MAX_RING3_NESTING - 1);
+            hw_fxsave64(&mut SYSCALL_FXSAVE_SLOTS[slot]);
+        }
+
         let handler_opt = *SYSCALL_HANDLER.lock();
         let Some(handler) = handler_opt else {
             frame.user_rflags |= 1;
@@ -716,6 +932,7 @@ mod hw {
                 switch_cr3(next.cr3_phys);
                 unsafe {
                     wrmsr(0xC000_0102, next.user_gs_base);
+                    hw_fxrstor64(&next.fxsave);
                     let buf = core::ptr::addr_of_mut!(__rxnu_switch_iret_buf) as *mut u64;
                     buf.add(0).write(next.r15);
                     buf.add(1).write(next.r14);
@@ -869,13 +1086,15 @@ mod hw {
         base + (core::mem::size_of::<AlignedStack32K>() as u64)
     }
 
-    pub unsafe fn load_gdt_and_idt_on_secondary_cpu() {
+    pub unsafe fn load_gdt_and_idt_on_secondary_cpu(cpu_slot: u16) {
+        enable_cpu_simd_and_fpu();
+
         let gdt_ptr = DescriptorTablePtr {
             limit: (core::mem::size_of_val(&*core::ptr::addr_of!(GDT)) - 1) as u16,
             base: core::ptr::addr_of!(GDT) as u64,
         };
         let idt_ptr = DescriptorTablePtr {
-            limit: (core::mem::size_of_val(&*core::ptr::addr_of!(IDT)) - 1) as u16,
+            limit: 0x1000u16 | (cpu_slot & 0x0FFF),
             base: core::ptr::addr_of!(IDT) as u64,
         };
         asm!(
@@ -903,6 +1122,8 @@ mod hw {
     }
 
     pub unsafe fn init_cpu_tables_and_syscalls() {
+        enable_cpu_simd_and_fpu();
+
         let df_stack_top = (core::ptr::addr_of!(DF_IST_STACK) as u64)
             + (core::mem::size_of::<AlignedStack16K>() as u64);
         let sys_stack_top = ring0_stack_top(0);
@@ -955,9 +1176,12 @@ mod hw {
         IDT[0] = IdtEntry::new_gate(isr_divide_error as *const () as usize as u64, 0);
         IDT[3] = IdtEntry::new_gate(isr_breakpoint as *const () as usize as u64, 0);
         IDT[6] = IdtEntry::new_gate(isr_invalid_opcode as *const () as usize as u64, 0);
+        IDT[7] = IdtEntry::new_gate(isr_device_not_available as *const () as usize as u64, 0);
         IDT[8] = IdtEntry::new_gate(isr_double_fault as *const () as usize as u64, 1);
         IDT[13] = IdtEntry::new_gate(isr_general_protection as *const () as usize as u64, 0);
         IDT[14] = IdtEntry::new_gate(isr_page_fault as *const () as usize as u64, 0);
+        IDT[16] = IdtEntry::new_gate(isr_x87_fpu_error as *const () as usize as u64, 0);
+        IDT[19] = IdtEntry::new_gate(isr_simd_fp_exception as *const () as usize as u64, 0);
         IDT[32] = IdtEntry::new_gate(isr_lapic_timer as *const () as usize as u64, 0);
         IDT[48] = IdtEntry::new_gate(isr_pcie_msi_30 as *const () as usize as u64, 0);
         IDT[49] = IdtEntry::new_gate(isr_pcie_msi_31 as *const () as usize as u64, 0);
@@ -970,8 +1194,9 @@ mod hw {
         IDT[66] = IdtEntry::new_gate(isr_smp_work_42 as *const () as usize as u64, 0);
         IDT[255] = IdtEntry::new_gate(isr_lapic_spurious as *const () as usize as u64, 0);
 
+        // XNU `SIDT` convention: BSP = CPU 0 -> `IDT.limit = 0x1000 | 0`, so `limit & 0x0FFF == 0`!
         let idt_ptr = DescriptorTablePtr {
-            limit: (core::mem::size_of_val(&*core::ptr::addr_of!(IDT)) - 1) as u16,
+            limit: 0x1000,
             base: core::ptr::addr_of!(IDT) as u64,
         };
         asm!("lidt [{}]", in(reg) &idt_ptr, options(nostack));
@@ -1076,6 +1301,9 @@ mod hw {
         let prev_gs_base = rdmsr(0xC000_0101);
         let prev_kernel_gs_base = rdmsr(0xC000_0102);
         let prev_cr3 = active_cr3();
+        let prev_slot_fx = SYSCALL_FXSAVE_SLOTS[depth];
+        let mut prev_live_fx = FxsaveArea::new_default();
+        hw_fxsave64(&mut prev_live_fx);
 
         CURRENT_NEST_DEPTH = depth + 1;
         let child_krsp = ring0_stack_top(depth);
@@ -1088,6 +1316,7 @@ mod hw {
         if ctx.cr3_phys != 0 {
             switch_cr3(ctx.cr3_phys);
         }
+        hw_fxrstor64(&ctx.fxsave);
 
         let buf = core::ptr::addr_of_mut!(__rxnu_switch_iret_buf) as *mut u64;
         buf.add(0).write(ctx.r15);
@@ -1116,6 +1345,8 @@ mod hw {
         stop_lapic_timer();
         switch_cr3(prev_cr3);
         CURRENT_NEST_DEPTH = depth;
+        SYSCALL_FXSAVE_SLOTS[depth] = prev_slot_fx;
+        hw_fxrstor64(&prev_live_fx);
         BSP_GS_SCRATCH.kernel_rsp = prev_krsp;
         BSP_GS_SCRATCH.user_rsp = prev_ursp;
         BSP_TSS.rsp[0] = prev_krsp;
@@ -1146,6 +1377,9 @@ mod hw {
         let prev_gs_base = rdmsr(0xC000_0101);
         let prev_kernel_gs_base = rdmsr(0xC000_0102);
         let prev_cr3 = active_cr3();
+        let prev_slot_fx = SYSCALL_FXSAVE_SLOTS[depth];
+        let mut prev_live_fx = FxsaveArea::new_default();
+        hw_fxsave64(&mut prev_live_fx);
 
         CURRENT_NEST_DEPTH = depth + 1;
         let child_krsp = ring0_stack_top(depth);
@@ -1158,6 +1392,8 @@ mod hw {
         if cr3_phys != 0 {
             switch_cr3(cr3_phys);
         }
+        let clean_fx = FxsaveArea::new_default();
+        hw_fxrstor64(&clean_fx);
 
         let rflags = if enable_interrupts { 0x202 } else { 0x002 };
         let exit_code = enter_ring3_raw(user_rip, user_rsp, arg0_rdi, arg1_rsi, arg2_rdx, rflags);
@@ -1165,6 +1401,8 @@ mod hw {
         stop_lapic_timer();
         switch_cr3(prev_cr3);
         CURRENT_NEST_DEPTH = depth;
+        SYSCALL_FXSAVE_SLOTS[depth] = prev_slot_fx;
+        hw_fxrstor64(&prev_live_fx);
         BSP_GS_SCRATCH.kernel_rsp = prev_krsp;
         BSP_GS_SCRATCH.user_rsp = prev_ursp;
         BSP_TSS.rsp[0] = prev_krsp;
@@ -1208,10 +1446,51 @@ pub(crate) fn init_arch() {
 }
 
 #[allow(dead_code)]
-pub(crate) fn load_kernel_gdt_and_idt_on_ap() {
+pub(crate) fn load_kernel_gdt_and_idt_on_ap(cpu_slot: u16) {
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     unsafe {
-        hw::load_gdt_and_idt_on_secondary_cpu();
+        hw::load_gdt_and_idt_on_secondary_cpu(cpu_slot);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
+    let _ = cpu_slot;
+}
+
+pub fn query_cpu_simd_capabilities() -> CpuSimdCapabilities {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    unsafe {
+        return hw::probe_cpu_simd_capabilities();
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
+    {
+        CpuSimdCapabilities {
+            has_mmx: true,
+            has_sse: true,
+            has_sse2: true,
+            has_sse3: true,
+            has_ssse3: true,
+            has_sse4_1: true,
+            has_sse4_2: true,
+            has_aes: false,
+            has_pclmulqdq: false,
+            has_rdrand: false,
+            cr0_mp_enabled: true,
+            cr0_em_cleared: true,
+            cr4_osfxsr_enabled: true,
+            cr4_osxmmexcpt_enabled: true,
+            sidt_cpu_number: 0,
+        }
+    }
+}
+
+#[cfg(not(feature = "rkext-guest"))]
+pub fn current_syscall_fxsave() -> FxsaveArea {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    unsafe {
+        hw::get_current_syscall_fxsave()
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        FxsaveArea::new_default()
     }
 }
 
@@ -1248,7 +1527,11 @@ pub fn current_syscall_user_gs_base() -> u64 {
 
 #[cfg(not(feature = "rkext-guest"))]
 pub fn run_forked_ring3_context(ctx: &SavedRing3Context) -> Result<i64, crate::HalError> {
-    if ctx.rip == 0 || ctx.rip >= USER_CANONICAL_LIMIT || ctx.rsp < 16 || ctx.rsp >= USER_CANONICAL_LIMIT {
+    if ctx.rip == 0
+        || ctx.rip >= USER_CANONICAL_LIMIT
+        || ctx.rsp < 16
+        || ctx.rsp >= USER_CANONICAL_LIMIT
+    {
         return Err(crate::HalError::InvalidArgument);
     }
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -1397,5 +1680,29 @@ mod tests {
             decode_xnu_syscall(0x0000_0010),
             XnuSyscall::Invalid { .. }
         ));
+    }
+
+    #[test]
+    fn test_fxsave_area_alignment_and_mxcsr_sanitization() {
+        assert_eq!(core::mem::align_of::<FxsaveArea>(), 16);
+        assert_eq!(core::mem::size_of::<FxsaveArea>(), 512);
+        let mut fx = FxsaveArea::new_default();
+        assert_eq!(fx.fcw(), DEFAULT_X87_FCW);
+        assert_eq!(fx.mxcsr(), DEFAULT_SSE_MXCSR);
+        fx.set_xmm_u128(15, 0xCAFE_BABE_1234_5678_90AB_CDEF_0123_4567);
+        assert_eq!(
+            fx.xmm_u128(15),
+            0xCAFE_BABE_1234_5678_90AB_CDEF_0123_4567
+        );
+
+        let mut dirty = fx.0;
+        // Inject illegal reserved MXCSR upper bits (`0xFFFF_1F80`) that would `#GP(0)` on raw `fxrstor64`
+        dirty[24..28].copy_from_slice(&0xFFFF_1F80u32.to_le_bytes());
+        let sanitized = FxsaveArea::from_untrusted_bytes(&dirty);
+        assert_eq!(sanitized.mxcsr(), 0x0000_1F80);
+        assert_eq!(
+            sanitized.xmm_u128(15),
+            0xCAFE_BABE_1234_5678_90AB_CDEF_0123_4567
+        );
     }
 }

@@ -6,12 +6,12 @@
 use crate::io::IoMem;
 use crate::mm::{alloc_contiguous_phys, direct_map_limit, KERNEL_PMAP};
 use crate::sync::{IrqSpinLock, WaitQueue};
-use core::future::Future;
-use core::pin::Pin;
-use core::task::{Context, Poll};
 use crate::HalError;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::task::{Context, Poll};
 use rxnu_boot_proto::PHYS_DIRECT_MAP_BASE;
 
 pub const IRQ_VECTOR_LAPIC_TIMER: u8 = 0x20;
@@ -239,6 +239,8 @@ static LAPIC_WINDOW_KEEPALIVE: IrqSpinLock<Option<IoMem>> = IrqSpinLock::new(Non
 static LAPIC_TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static ONLINE_CPU_COUNT: AtomicU32 = AtomicU32::new(1);
 static LAST_AP_APIC_ID: AtomicU32 = AtomicU32::new(0);
+static LAST_AP_SIDT_CPU_NUM: AtomicU32 = AtomicU32::new(0);
+static LAST_AP_SIMD_READY: AtomicBool = AtomicBool::new(false);
 static AP_BOOT_ACK: AtomicBool = AtomicBool::new(false);
 static SMP_IPI_ARG: AtomicU64 = AtomicU64::new(0);
 static SMP_IPI_RESULT: AtomicU64 = AtomicU64::new(0);
@@ -305,6 +307,16 @@ pub fn online_cpu_count() -> u32 {
 #[inline]
 pub fn last_ap_apic_id() -> u32 {
     LAST_AP_APIC_ID.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn last_ap_sidt_cpu_number() -> u32 {
+    LAST_AP_SIDT_CPU_NUM.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn last_ap_simd_ready() -> bool {
+    LAST_AP_SIMD_READY.load(Ordering::Acquire)
 }
 
 pub fn register_msi_handler(vector: u8, handler: MsiIrqHandler) -> Result<(), HalError> {
@@ -414,8 +426,14 @@ pub(crate) fn handle_smp_ipi_on_ap() {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
-extern "sysv64" fn ap_entry_rust(_cpu_index: u64) -> ! {
-    crate::arch::load_kernel_gdt_and_idt_on_ap();
+extern "sysv64" fn ap_entry_rust(cpu_index: u64) -> ! {
+    crate::arch::load_kernel_gdt_and_idt_on_ap(cpu_index as u16);
+    let ap_caps = crate::arch::query_cpu_simd_capabilities();
+    LAST_AP_SIDT_CPU_NUM.store(ap_caps.sidt_cpu_number as u32, Ordering::Release);
+    LAST_AP_SIMD_READY.store(
+        ap_caps.cr0_mp_enabled && ap_caps.cr4_osfxsr_enabled && ap_caps.cr4_osxmmexcpt_enabled,
+        Ordering::Release,
+    );
     unsafe {
         lapic_write(LAPIC_REG_TPR, 0);
         lapic_write(LAPIC_REG_SVR, 0x100 | (IRQ_VECTOR_LAPIC_SPURIOUS as u32));
@@ -594,7 +612,6 @@ pub fn trigger_msi_vector_30_live() {
         core::arch::asm!("int 0x30", options(nostack));
     }
 }
-
 
 /// Briefly opens `RFLAGS.IF` in Ring 0 so any pending Local APIC MSI/MSI-X interrupt in `IRR`
 /// dispatches immediately through the IDT and wakes its registered `WaitQueue`!

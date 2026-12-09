@@ -1,8 +1,9 @@
 //! `rxnu-bsd::signal` — 100% `#![forbid(unsafe_code)]` POSIX Signals (`sigaction` `#46`,
-//! `kill` `#37`, `sigprocmask` `#48`, `sigreturn` `#184`) and 16-byte-aligned `UContextWire`!
+//! `kill` `#37`, `sigprocmask` `#48`, `sigreturn` `#184`) and 16-byte-aligned 688-byte `UContextWire`
+//! (15 GPRs + hardware IRET frame + signal mask + 512-byte `FXSAVE64` x87/SSE/XMM state)!
 
 use crate::errno::{BsdResult, Errno};
-use rxnu_hal::arch::SavedRing3Context;
+use rxnu_hal::arch::{FxsaveArea, SavedRing3Context};
 
 pub const SIGHUP: u32 = 1;
 pub const SIGINT: u32 = 2;
@@ -15,8 +16,8 @@ pub const SIGCHLD: u32 = 20;
 pub const SIGUSR1: u32 = 30;
 pub const SIGUSR2: u32 = 31;
 
-/// 168-byte saved user context pushed onto the Ring 3 stack before entering a signal handler,
-/// and restored verbatim by `SYS_sigreturn (#184)`!
+/// 688-byte (16-byte-aligned: `176B GPR/mask header + 512B FXSAVE64`) saved user context pushed onto
+/// the Ring 3 stack before entering a signal handler, and restored verbatim by `SYS_sigreturn (#184)`!
 #[derive(Debug, Clone, Copy)]
 pub struct UContextWire {
     pub ctx: SavedRing3Context,
@@ -24,11 +25,12 @@ pub struct UContextWire {
 }
 
 impl UContextWire {
-    pub const SIZE: usize = 168;
+    pub const GPR_HEADER_SIZE: usize = 176;
+    pub const SIZE: usize = Self::GPR_HEADER_SIZE + FxsaveArea::SIZE; // 688 bytes (16B aligned)
 
     pub fn encode(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
-        let words: [u64; 21] = [
+        let words: [u64; 22] = [
             self.ctx.rax,
             self.ctx.rbx,
             self.ctx.rcx,
@@ -50,10 +52,12 @@ impl UContextWire {
             self.ctx.rsp,
             self.ctx.ss,
             (self.prev_blocked_mask as u64) | (0x5349_4755u64 << 32),
+            0x4658_5356_3634_4F4Bu64, // "FXSV64OK" alignment padding word at +168..+176
         ];
         for (i, &w) in words.iter().enumerate() {
             b[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
         }
+        b[Self::GPR_HEADER_SIZE..Self::SIZE].copy_from_slice(&self.ctx.fxsave.0);
         b
     }
 
@@ -78,6 +82,7 @@ impl UContextWire {
         if (tail >> 32) != 0x5349_4755 {
             return Err(Errno::Einval);
         }
+        let fxsave = FxsaveArea::from_untrusted_bytes(&b[Self::GPR_HEADER_SIZE..Self::SIZE]);
         Ok(Self {
             ctx: SavedRing3Context {
                 rax: u64_at(0),
@@ -102,6 +107,7 @@ impl UContextWire {
                 ss: u64_at(19),
                 cr3_phys,
                 user_gs_base,
+                fxsave,
             },
             prev_blocked_mask: tail as u32,
         })

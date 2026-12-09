@@ -88,7 +88,7 @@ pub fn bootstrap_and_enter(
 ) -> ! {
     console::init_serial();
     kprintln!("================================================================");
-    kprintln!(" RXNU (x86_64) Framekernel -- v3.0.0 TCB Bootstrap (`rxnu-hal`)");
+    kprintln!(" RXNU (x86_64) Framekernel -- v3.1.0 TCB Bootstrap (`rxnu-hal`)");
     kprintln!("================================================================");
 
     if !boot_info.is_valid() {
@@ -99,14 +99,18 @@ pub fn bootstrap_and_enter(
     console::paint_gop_banner(&boot_info.framebuffer, boot_info.phys_direct_map_limit);
 
     arch::init_arch();
-    kprintln!("[rxnu-hal] GDT, 64-bit TSS, Preemptive IRQ IDT & SYSCALL MSRs initialized.");
+    kprintln!(
+        "[rxnu-hal] GDT, 64-bit TSS, Preemptive IRQ IDT (XNU SIDT ABI), FPU/SSE4.2 FXSAVE64 & SYSCALL MSRs initialized."
+    );
 
     if let Err(e) = mm::init_mm(boot_info) {
         kprintln!("[rxnu-hal] FATAL: Memory subsystem bootstrap failed: {:?}", e);
         halt_or_qemu_exit(QemuExitCode::Failed);
     }
     kprintln!(
-        "[rxnu-hal] FrameAllocator, W^X Pmap/UserPmap (PML4=0x{:x}) & 16 MiB+ Dynamic Multi-Arena Kernel Heap initialized.",
+        "[rxnu-hal] FrameAllocator ({} frames / {} MiB usable), W^X Pmap/UserPmap (PML4=0x{:x}) & Dynamic Kernel Heap initialized.",
+        mm::total_managed_frame_count(),
+        (mm::total_managed_frame_count() * mm::PAGE_SIZE) / (1024 * 1024),
         boot_info.pml4_phys_addr
     );
 

@@ -367,7 +367,7 @@ impl XnuSyscallRouter {
                                 prev_blocked_mask: prev_mask,
                             }
                             .encode();
-                            let uctx_va = (frame.user_rsp - 256) & !0xFu64;
+                            let uctx_va = (frame.user_rsp.saturating_sub((UContextWire::SIZE as u64) + 128)) & !0xFu64;
                             let sig_rsp = (uctx_va - 16) & !0xFu64; // ABI: 16B aligned before `call`, or `+8` on entry!
                             if proc.task.vm.lock().write_user_bytes(uctx_va, &uctx_bytes).is_ok() {
                                 let mut sig_ctx = rxnu_hal::arch::SavedRing3Context::new_entry(
@@ -1041,7 +1041,7 @@ impl XnuSyscallRouter {
                 let val_bytes: Vec<u8> = match (c0, c1) {
                     (1, 1) => b"Darwin\0".to_vec(),
                     (1, 2) => b"24.0.0\0".to_vec(),
-                    (1, 4) => b"RXNU Kernel Version 3.0.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
+                    (1, 4) => b"RXNU Kernel Version 3.1.0: Pure-Rust x86_64 Framekernel\0".to_vec(),
                     (1, 10) => b"rxnu-q35.local\0".to_vec(),
                     (1, 14) => proc.vfs.format_proc_table(),
                     (3, 1) => proc.vfs.format_df_table(),

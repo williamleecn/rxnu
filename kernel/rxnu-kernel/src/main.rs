@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(feature = "interactive-shell", allow(dead_code, unused_imports))]
 
-//! `rxnu-kernel` (v3.0.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
+//! `rxnu-kernel` (v3.1.0) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry,
 //! covering Stage M1 TCB, Stage M2 Mach/OSSerialize/PCIe/.rkext, Stage M3 MIG 2800/OOL/Shared-VM/Async,
 //! Stage M4 BSD/VFS + Commpage + `Mach-O`/`/usr/lib/dyld` + `#536` Shared Cache,
 //! and Stage M5 Capstone (`rxnu-apfs` + `drv-gop-fb` + `kqueue`/`kevent_qos` + Voucher/Bootstrap + PID 1 `launchd`).
@@ -216,7 +216,7 @@ fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v3.0.0)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v3.1.0)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -294,8 +294,11 @@ fn kernel_main(ctx: &HalContext) -> ! {
     kprintln!("\n--- [Phase 20] Stage M20 rxnu-crypto (X25519 + Ed25519 + ChaCha20-Poly1305 + SHA-256), RXSSH-3.0 & /bin/netbox (rxcurl/ping/ifconfig) GA Suite ---");
     run_m20_verification_suite(&mig_server, &usr_vol);
 
+    kprintln!("\n--- [Phase 21] Stage M21 CPU FPU/SSE4.2 512B FXSAVE64 Context, Full 19-Offset Commpage v14 & 1 GiB RAM Suite ---");
+    run_m21_verification_suite(ctx, &mig_server);
+
     kprintln!("================================================================");
-    kprintln!("[M20 GA COMPLETE] RXNU v3.0.0 Production Framekernel Stage M1..M20 ALL VERIFIED!");
+    kprintln!("[M21 COMPLETE] RXNU v3.1.0 Framekernel Stage M1..M21 ALL VERIFIED!");
     kprintln!("================================================================");
     halt_or_qemu_exit(QemuExitCode::Success)
     }
@@ -1271,7 +1274,7 @@ fn run_m4_verification_suite(
         let fd = fds.open("/etc/rxnu-release", O_RDONLY).unwrap();
         let mut buf = [0u8; 64];
         let n = fds.read(fd, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 3.0.0"));
+        assert!(core::str::from_utf8(&buf[..n]).unwrap().starts_with("RXNU 3.1.0"));
         assert_eq!(fds.lseek(fd, 0, SEEK_SET), Ok(0));
         fds.close(fd).unwrap();
     }
@@ -2193,7 +2196,7 @@ fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: &Arc<IokitM
 
     // --- [M9 TEST 3/5] `execve` Dynamic Linking (`LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS`) in Isolated `CR3` ---
     let frames_before = allocated_frame_count();
-    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 3.0.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
+    let expected_output = b"  [user /bin/rxsh] uname -a => Darwin rxnu-q35.local 24.0.0 RXNU Kernel Version 3.1.0: Pure-Rust x86_64 Framekernel x86_64\n  [user /bin/rxsh] pipeline \"uname -a | wc -c\" => 92\n";
     let syscalls_snapshot = {
         let rxsh_proc = BsdProcess::spawn_isolated_cr3(401, 501, Arc::clone(&m9_vfs))
             .expect("spawn isolated-CR3 PID 401 for /bin/rxsh");
@@ -3470,7 +3473,7 @@ fn run_m18_verification_suite(
         .expect("open 8x16 VT100 console on UEFI GOP VRAM");
     let (cols, rows) = vt.dimensions();
     assert!(cols >= 80 && rows >= 25);
-    vt.write_bytes(b"\x1b[2J\x1b[1;1H\x1b[1;32mRXNU v3.0.0 VT100\x1b[0m \x1b[36;44m[TTY0 READY]\x1b[0m\r\nrxnu# ");
+    vt.write_bytes(b"\x1b[2J\x1b[1;1H\x1b[1;32mRXNU v3.1.0 VT100\x1b[0m \x1b[36;44m[TTY0 READY]\x1b[0m\r\nrxnu# ");
     let (cur_c, cur_r) = vt.cursor();
     assert_eq!((cur_c, cur_r), (6, 1));
     let lit_px = vt.read_cell_pixel(0, 0, 0, 2).unwrap();
@@ -3497,7 +3500,7 @@ fn run_m19_verification_suite(
     assert!(overlaid >= 7, "UserlandHD must contain libSystem + 6 Mach-O user binaries");
 
     // --- [M19 TEST 1/3] Multi-Statement `/bin/rxsh <script.sh>` Exercising Redirections, 3-Stage Pipeline, `&` + `wait`, USTAR `tar`, `ps`/`df`/`free` ---
-    let script = b"# RXNU v3.0.0 Automated Shell + Corebox Build & Archive Script
+    let script = b"# RXNU v3.1.0 Automated Shell + Corebox Build & Archive Script
 mkdir /tmp/m19_ws
 mkdir /tmp/m19_ws/src
 echo 'pub fn init_rxnu() {}' > /tmp/m19_ws/src/mod.rs
@@ -3670,17 +3673,17 @@ fn run_m20_verification_suite(
     let shared_ab = x25519(&sk_a, &pk_b);
     assert_eq!(shared_ab, x25519(&sk_b, &pk_a));
 
-    let ed_seed = *b"RXNU-v3.0.0-KernelRootSignSeed!!";
+    let ed_seed = *b"RXNU-v3.1.0-KernelRootSignSeed!!";
     let ed_pk = ed25519_public_key(&ed_seed);
     let ed_sig = ed25519_sign(&ed_seed, &shared_ab);
     assert!(ed25519_verify(&ed_pk, &shared_ab, &ed_sig));
 
     let nonce = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-    let mut pt = *b"RXNU-v3.0.0-AEAD-PAYLOAD";
+    let mut pt = *b"RXNU-v3.1.0-AEAD-PAYLOAD";
     let tag = chacha20_poly1305_encrypt_in_place(&shared_ab, &nonce, b"aad", &mut pt);
-    assert_ne!(&pt, b"RXNU-v3.0.0-AEAD-PAYLOAD");
+    assert_ne!(&pt, b"RXNU-v3.1.0-AEAD-PAYLOAD");
     assert!(chacha20_poly1305_decrypt_in_place(&shared_ab, &nonce, b"aad", &mut pt, &tag));
-    assert_eq!(&pt, b"RXNU-v3.0.0-AEAD-PAYLOAD");
+    assert_eq!(&pt, b"RXNU-v3.1.0-AEAD-PAYLOAD");
     kprintln!(
         "[M20 PASS 1/3] #![forbid(unsafe_code)] rxnu-crypto verified: FIPS SHA-256, RFC 7748 X25519, RFC 8032 Ed25519 & RFC 8439 ChaCha20-Poly1305 AEAD!"
     );
@@ -3778,5 +3781,268 @@ fn run_m20_verification_suite(
     kprintln!(
         "[M20 PASS 3/3] CPL=3 '/bin/netbox' verified live 'ifconfig' (en1 1000baseT 10.0.3.15) & hardware e1000e 'ping 10.0.3.2' -> {}",
         ping_str.trim()
+    );
+}
+
+const M21_SIMD_TORTURE_TEXT_CODE: [u8; 718] = [
+    0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0x2d, 0x00, 0x00, 0x00,
+    0x00, 0x48, 0x81, 0xe5, 0x00, 0xf0, 0xff, 0xff, 0x4c, 0x8d, 0xa5, 0x00, 0x20, 0x00, 0x00, 0x41,
+    0x0f, 0x01, 0x8c, 0x24, 0x00, 0x01, 0x00, 0x00, 0x41, 0x0f, 0xb7, 0x84, 0x24, 0x00, 0x01, 0x00,
+    0x00, 0x25, 0xff, 0x0f, 0x00, 0x00, 0x49, 0x89, 0x04, 0x24, 0x83, 0xf8, 0x40, 0x0f, 0x83, 0x21,
+    0x02, 0x00, 0x00, 0x48, 0xbb, 0x00, 0x00, 0xe0, 0xff, 0xff, 0x7f, 0x00, 0x00, 0x48, 0x8b, 0x43,
+    0x10, 0xb9, 0x0e, 0x0d, 0x00, 0x00, 0x48, 0x89, 0xc2, 0x21, 0xca, 0x39, 0xca, 0x0f, 0x85, 0x08,
+    0x02, 0x00, 0x00, 0xf6, 0x43, 0x17, 0x40, 0x0f, 0x85, 0xfe, 0x01, 0x00, 0x00, 0x81, 0x7b, 0x40,
+    0xd2, 0x4c, 0x5a, 0x6b, 0x0f, 0x85, 0xf1, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x43, 0x38, 0x48, 0xc7,
+    0xc1, 0x00, 0x00, 0x40, 0x38, 0x48, 0x39, 0xc8, 0x0f, 0x82, 0xdd, 0x01, 0x00, 0x00, 0xd9, 0xe8,
+    0xd9, 0xe8, 0xde, 0xc1, 0x41, 0xdd, 0x5c, 0x24, 0x08, 0x48, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x40, 0x49, 0x39, 0x4c, 0x24, 0x08, 0x0f, 0x85, 0xc4, 0x01, 0x00, 0x00, 0xb8, 0x14,
+    0x00, 0x00, 0x02, 0x0f, 0x05, 0x49, 0x89, 0xc5, 0x4d, 0x89, 0x6c, 0x24, 0x10, 0xba, 0x78, 0x56,
+    0x34, 0x12, 0xf2, 0x49, 0x0f, 0x38, 0xf1, 0xd5, 0x49, 0x89, 0x54, 0x24, 0x18, 0x4c, 0x89, 0xe8,
+    0x48, 0x69, 0xc0, 0x01, 0x00, 0x01, 0x00, 0x49, 0x89, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x4c,
+    0x89, 0xe9, 0x48, 0x69, 0xc9, 0x03, 0x00, 0x02, 0x00, 0x49, 0x89, 0x8c, 0x24, 0x88, 0x00, 0x00,
+    0x00, 0x4d, 0x89, 0xac, 0x24, 0x90, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xea, 0x48, 0x6b, 0xd2, 0x03,
+    0x49, 0x89, 0x94, 0x24, 0x98, 0x00, 0x00, 0x00, 0xf3, 0x41, 0x0f, 0x6f, 0x84, 0x24, 0x80, 0x00,
+    0x00, 0x00, 0xf3, 0x41, 0x0f, 0x6f, 0x8c, 0x24, 0x90, 0x00, 0x00, 0x00, 0xf3, 0x41, 0x0f, 0x6f,
+    0xbc, 0x24, 0x80, 0x00, 0x00, 0x00, 0xf3, 0x45, 0x0f, 0x6f, 0xb4, 0x24, 0x80, 0x00, 0x00, 0x00,
+    0xf3, 0x45, 0x0f, 0x6f, 0xbc, 0x24, 0x80, 0x00, 0x00, 0x00, 0x66, 0x4c, 0x0f, 0x3a, 0x16, 0xf8,
+    0x01, 0x48, 0x39, 0xc8, 0x0f, 0x85, 0x28, 0x01, 0x00, 0x00, 0x48, 0x8d, 0x05, 0x3f, 0x01, 0x00,
+    0x00, 0x49, 0x89, 0x84, 0x24, 0x20, 0x01, 0x00, 0x00, 0x49, 0xc7, 0x84, 0x24, 0x28, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x49, 0xc7, 0x84, 0x24, 0x30, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0xbf, 0x1e, 0x00, 0x00, 0x00, 0x49, 0x8d, 0xb4, 0x24, 0x20, 0x01, 0x00, 0x00, 0x31, 0xd2,
+    0xb8, 0x2e, 0x00, 0x00, 0x02, 0x0f, 0x05, 0x0f, 0x82, 0xec, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xef,
+    0xbe, 0x1e, 0x00, 0x00, 0x00, 0xb8, 0x25, 0x00, 0x00, 0x02, 0x0f, 0x05, 0x0f, 0x82, 0xd7, 0x00,
+    0x00, 0x00, 0x49, 0x81, 0x7c, 0x24, 0x20, 0x5a, 0xf8, 0x60, 0x51, 0x0f, 0x85, 0xc8, 0x00, 0x00,
+    0x00, 0xb9, 0xc0, 0xd4, 0x01, 0x00, 0x66, 0x0f, 0xd4, 0xc1, 0x66, 0x0f, 0xd4, 0xf9, 0x66, 0x44,
+    0x0f, 0xef, 0xf1, 0x66, 0x44, 0x0f, 0xd4, 0xf9, 0xf3, 0x90, 0xff, 0xc9, 0x75, 0xe8, 0xf3, 0x41,
+    0x0f, 0x7f, 0x44, 0x24, 0x30, 0xf3, 0x41, 0x0f, 0x7f, 0x7c, 0x24, 0x40, 0xf3, 0x45, 0x0f, 0x7f,
+    0x74, 0x24, 0x50, 0xf3, 0x45, 0x0f, 0x7f, 0x7c, 0x24, 0x60, 0x4c, 0x89, 0xe8, 0x48, 0x69, 0xc0,
+    0x01, 0x00, 0x01, 0x00, 0x4c, 0x89, 0xea, 0x48, 0x69, 0xd2, 0xc0, 0xd4, 0x01, 0x00, 0x48, 0x01,
+    0xd0, 0x4c, 0x89, 0xe9, 0x48, 0x69, 0xc9, 0x03, 0x00, 0x02, 0x00, 0x4c, 0x89, 0xea, 0x48, 0x69,
+    0xd2, 0x40, 0x7e, 0x05, 0x00, 0x48, 0x01, 0xd1, 0x49, 0x39, 0x44, 0x24, 0x30, 0x75, 0x61, 0x49,
+    0x39, 0x4c, 0x24, 0x38, 0x75, 0x5a, 0x49, 0x39, 0x44, 0x24, 0x40, 0x75, 0x53, 0x49, 0x39, 0x4c,
+    0x24, 0x48, 0x75, 0x4c, 0x49, 0x39, 0x44, 0x24, 0x60, 0x75, 0x45, 0x49, 0x39, 0x4c, 0x24, 0x68,
+    0x75, 0x3e, 0x49, 0x8b, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x49, 0x8b, 0x8c, 0x24, 0x88, 0x00,
+    0x00, 0x00, 0x49, 0x39, 0x44, 0x24, 0x50, 0x75, 0x27, 0x49, 0x39, 0x4c, 0x24, 0x58, 0x75, 0x20,
+    0x31, 0xc0, 0xeb, 0x21, 0xb8, 0x71, 0x00, 0x00, 0x00, 0xeb, 0x1a, 0xb8, 0x72, 0x00, 0x00, 0x00,
+    0xeb, 0x13, 0xb8, 0x73, 0x00, 0x00, 0x00, 0xeb, 0x0c, 0xb8, 0x74, 0x00, 0x00, 0x00, 0xeb, 0x05,
+    0xb8, 0x75, 0x00, 0x00, 0x00, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3,
+    0x66, 0x0f, 0x76, 0xc0, 0x66, 0x0f, 0x76, 0xc9, 0x66, 0x0f, 0x76, 0xff, 0x66, 0x45, 0x0f, 0x76,
+    0xf6, 0x66, 0x45, 0x0f, 0x76, 0xff, 0xd9, 0xee, 0xdd, 0xd8, 0x48, 0x8d, 0x05, 0x00, 0x00, 0x00,
+    0x00, 0x48, 0x25, 0x00, 0xf0, 0xff, 0xff, 0x48, 0xc7, 0x80, 0x20, 0x20, 0x00, 0x00, 0x5a, 0xf8,
+    0x60, 0x51, 0x48, 0x89, 0xf7, 0xb8, 0xb8, 0x00, 0x00, 0x02, 0x0f, 0x05, 0x0f, 0x0b,
+];
+
+fn run_m21_verification_suite(
+    ctx: &HalContext,
+    mig_server: &Arc<IokitMigServer>,
+) {
+    use rxnu_bsd::commpage::{
+        COMM_PAGE_ACTIVE_CPUS_OFFSET, COMM_PAGE_BOOTTIME_USEC_OFFSET,
+        COMM_PAGE_CACHE_LINESIZE_OFFSET, COMM_PAGE_CONT_TIMEBASE_OFFSET,
+        COMM_PAGE_CPUFAMILY_OFFSET, COMM_PAGE_CPU_CAPABILITIES64_OFFSET,
+        COMM_PAGE_CPU_CAPABILITIES_OFFSET, COMM_PAGE_CPU_TO_CLUSTER_OFFSET,
+        COMM_PAGE_DTRACE_DOF_ENABLED_OFFSET, COMM_PAGE_DYLD_FLAGS_OFFSET,
+        COMM_PAGE_KERNEL_PAGE_SHIFT_OFFSET, COMM_PAGE_MEMORY_SIZE_OFFSET,
+        COMM_PAGE_NCPUS_OFFSET, COMM_PAGE_NEWTIMEOFDAY_DATA_OFFSET,
+        COMM_PAGE_NT_GENERATION_OFFSET, COMM_PAGE_USER_PAGE_SHIFT_64_OFFSET,
+        COMM_PAGE_VERSION_OFFSET, CPUFAMILY_INTEL_NEHALEM, K_64_BIT, K_CACHE_64,
+        K_FAST_THREAD_LOCAL_STORAGE, K_HAS_MMX, K_HAS_SSE, K_HAS_SSE2, K_HAS_SSE3,
+        K_HAS_SSE4_1, K_HAS_SSE4_2, K_HAS_SUPPLEMENTAL_SSE3, K_IS_TRANSLATED, K_UP,
+    };
+    use rxnu_bsd::macho::build_macho64_pie_executable;
+    use rxnu_bsd::user_images::PATH_DYLD;
+    use rxnu_hal::apic::{last_ap_sidt_cpu_number, last_ap_simd_ready};
+    use rxnu_hal::arch::query_cpu_simd_capabilities;
+    use rxnu_hal::mm::{total_managed_frame_count, KERNEL_PMAP, PAGE_SIZE};
+
+    // --- [M21 TEST 1/3] 1 GiB Physical RAM, BSP+AP FPU/SSE4.2 Control Registers & XNU `SIDT` CPU Number ABI ---
+    let usable_ram = ctx.boot_info().total_usable_ram_bytes();
+    let managed_frames = total_managed_frame_count();
+    assert!(
+        usable_ram >= 900 * 1024 * 1024 && managed_frames >= 200_000,
+        "QEMU -m 1024M must expose >= 900 MiB usable physical RAM (got {} bytes / {} frames)",
+        usable_ram,
+        managed_frames
+    );
+    let simd = query_cpu_simd_capabilities();
+    assert!(
+        simd.cr0_mp_enabled
+            && simd.cr0_em_cleared
+            && simd.cr4_osfxsr_enabled
+            && simd.cr4_osxmmexcpt_enabled,
+        "BSP CR0.MP + CR4.OSFXSR/OSXMMEXCPT must be active"
+    );
+    assert!(
+        simd.has_mmx
+            && simd.has_sse
+            && simd.has_sse2
+            && simd.has_sse3
+            && simd.has_ssse3
+            && simd.has_sse4_1
+            && simd.has_sse4_2,
+        "QEMU CPU must expose MMX + SSE..SSE4.2"
+    );
+    assert_eq!(simd.sidt_cpu_number, 0, "BSP SIDT (limit & 0x0FFF) must equal CPU 0");
+    assert_eq!(last_ap_sidt_cpu_number(), 1, "AP Core 1 SIDT (limit & 0x0FFF) must equal CPU 1");
+    assert!(last_ap_simd_ready(), "AP Core 1 must also have CR0.MP + CR4.OSFXSR/OSXMMEXCPT active");
+    kprintln!(
+        "[M21 PASS 1/3] 1 GiB Physical RAM ({} MiB / {} frames), BSP+AP FPU/SSE4.2 (CR0.MP+CR4.OSFXSR/OSXMMEXCPT) & XNU SIDT CPU IDs (BSP=0, AP=1) verified!",
+        (managed_frames * PAGE_SIZE) / (1024 * 1024),
+        managed_frames
+    );
+
+    // --- [M21 TEST 2/3] Live Global 64-Bit XNU `Commpage` v14 (`0x0000_7FFF_FFE0_0000`) 19-Offset Audit ---
+    let mut cp = [0u8; 512];
+    KERNEL_PMAP
+        .copy_from_mapped_vaddr(COMM_PAGE64_BASE_ADDR, &mut cp)
+        .expect("read live mapped Commpage v14");
+    assert_eq!(&cp[0..16], COMM_PAGE64_SIGNATURE_BYTES);
+    let caps64 = u64::from_le_bytes(
+        cp[COMM_PAGE_CPU_CAPABILITIES64_OFFSET..COMM_PAGE_CPU_CAPABILITIES64_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let caps32 = u32::from_le_bytes(
+        cp[COMM_PAGE_CPU_CAPABILITIES_OFFSET..COMM_PAGE_CPU_CAPABILITIES_OFFSET + 4]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(caps32, caps64 as u32, "low 32-bit COMM_PAGE_CPU_CAPABILITIES must match caps64 without 0x022 clobber");
+    let req_caps = K_HAS_MMX
+        | K_HAS_SSE
+        | K_HAS_SSE2
+        | K_HAS_SSE3
+        | K_HAS_SUPPLEMENTAL_SSE3
+        | K_HAS_SSE4_1
+        | K_HAS_SSE4_2
+        | K_CACHE_64
+        | K_FAST_THREAD_LOCAL_STORAGE
+        | K_64_BIT;
+    assert_eq!(caps64 & req_caps, req_caps);
+    assert_eq!(caps64 & (K_IS_TRANSLATED | K_UP), 0, "Dual-core native x86_64 must have kIsTranslated=0 and kUP=0");
+    assert_eq!(
+        u16::from_le_bytes([cp[COMM_PAGE_VERSION_OFFSET], cp[COMM_PAGE_VERSION_OFFSET + 1]]),
+        COMM_PAGE_THIS_VERSION
+    );
+    assert_eq!(cp[COMM_PAGE_NCPUS_OFFSET], 2);
+    assert_eq!(
+        u16::from_le_bytes([
+            cp[COMM_PAGE_CACHE_LINESIZE_OFFSET],
+            cp[COMM_PAGE_CACHE_LINESIZE_OFFSET + 1],
+        ]),
+        64
+    );
+    assert_eq!(
+        &cp[COMM_PAGE_ACTIVE_CPUS_OFFSET..COMM_PAGE_ACTIVE_CPUS_OFFSET + 4],
+        &[2, 2, 2, 1]
+    );
+    let cp_mem = u64::from_le_bytes(
+        cp[COMM_PAGE_MEMORY_SIZE_OFFSET..COMM_PAGE_MEMORY_SIZE_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    );
+    assert!(cp_mem >= 900 * 1024 * 1024);
+    assert_eq!(
+        u32::from_le_bytes(
+            cp[COMM_PAGE_CPUFAMILY_OFFSET..COMM_PAGE_CPUFAMILY_OFFSET + 4]
+                .try_into()
+                .unwrap()
+        ),
+        CPUFAMILY_INTEL_NEHALEM
+    );
+    assert_eq!(cp[COMM_PAGE_DTRACE_DOF_ENABLED_OFFSET], 0);
+    assert_eq!(cp[COMM_PAGE_KERNEL_PAGE_SHIFT_OFFSET], 12);
+    assert_eq!(cp[COMM_PAGE_USER_PAGE_SHIFT_64_OFFSET], 12);
+    assert_eq!(
+        u32::from_le_bytes(
+            cp[COMM_PAGE_NT_GENERATION_OFFSET..COMM_PAGE_NT_GENERATION_OFFSET + 4]
+                .try_into()
+                .unwrap()
+        ),
+        2
+    );
+    assert_eq!(
+        u64::from_le_bytes(
+            cp[COMM_PAGE_CONT_TIMEBASE_OFFSET..COMM_PAGE_CONT_TIMEBASE_OFFSET + 8]
+                .try_into()
+                .unwrap()
+        ),
+        0
+    );
+    assert!(
+        u64::from_le_bytes(
+            cp[COMM_PAGE_BOOTTIME_USEC_OFFSET..COMM_PAGE_BOOTTIME_USEC_OFFSET + 8]
+                .try_into()
+                .unwrap()
+        ) >= 1_733_700_000_000_000
+    );
+    assert_eq!(
+        u64::from_le_bytes(
+            cp[COMM_PAGE_NEWTIMEOFDAY_DATA_OFFSET..COMM_PAGE_NEWTIMEOFDAY_DATA_OFFSET + 8]
+                .try_into()
+                .unwrap()
+        ),
+        0
+    );
+    assert_eq!(
+        u64::from_le_bytes(
+            cp[COMM_PAGE_DYLD_FLAGS_OFFSET..COMM_PAGE_DYLD_FLAGS_OFFSET + 8]
+                .try_into()
+                .unwrap()
+        ),
+        1
+    );
+    assert_eq!(&cp[COMM_PAGE_CPU_TO_CLUSTER_OFFSET..COMM_PAGE_CPU_TO_CLUSTER_OFFSET + 2], &[0, 0]);
+    kprintln!(
+        "[M21 PASS 2/3] Live 64-bit Commpage v14 all 19 macOS 15.2 offsets verified (caps64=0x{:x}, CPUFAMILY=0x{:08x}, mem={} MiB)!",
+        caps64,
+        CPUFAMILY_INTEL_NEHALEM,
+        cp_mem / (1024 * 1024)
+    );
+
+    // --- [M21 TEST 3/3] Preemptive Dual-Process Ring 3 x87 + SSE2/SSE4.1/SSE4.2 + SIGUSR1 512B `FXSAVE64`/`FXRSTOR64` Torture ---
+    let m21_vfs = RamFs::new(false);
+    populate_standard_system_ramfs(&m21_vfs).expect("populate M21 RamFs");
+    let simd_macho = build_macho64_pie_executable(
+        PATH_DYLD,
+        &M21_SIMD_TORTURE_TEXT_CODE,
+        &[0u8; 0x1000],
+        [0x52, 0x58, 0x4E, 0x55, 0x00, 0x21, 0x53, 0x49, 0x4D, 0x44, 1, 2, 3, 4, 5, 6],
+    );
+    m21_vfs
+        .insert_file("/sbin/m21_simd_torture", simd_macho)
+        .unwrap();
+
+    let p1 = BsdProcess::spawn_isolated_cr3(1101, 501, Arc::clone(&m21_vfs)).unwrap();
+    let l1 = p1
+        .execve_from_vfs("/sbin/m21_simd_torture", &["/sbin/m21_simd_torture"], &[])
+        .unwrap();
+    let p2 = BsdProcess::spawn_isolated_cr3(1102, 501, Arc::clone(&m21_vfs)).unwrap();
+    let l2 = p2
+        .execve_from_vfs("/sbin/m21_simd_torture", &["/sbin/m21_simd_torture"], &[])
+        .unwrap();
+
+    let m21_router = XnuSyscallRouter::new(Arc::clone(mig_server));
+    let (rep, tasks) =
+        run_concurrent_preemptive_processes(m21_router, vec![(p1, l1), (p2, l2)], 4_096)
+            .expect("run preemptive M21 SIMD torture processes");
+    assert_eq!(
+        tasks[0].state,
+        SchedProcState::Exited(0),
+        "PID 1101 SIMD + SIGUSR1 torture must exit 0"
+    );
+    assert_eq!(
+        tasks[1].state,
+        SchedProcState::Exited(0),
+        "PID 1102 SIMD + SIGUSR1 torture must exit 0"
+    );
+    assert!(
+        rep.context_switches >= 2,
+        "LAPIC periodic timer must preempt mid-XMM loop across PID 1101 & PID 1102"
+    );
+    kprintln!(
+        "[M21 PASS 3/3] Preemptive 2-CR3 Ring 3 x87 + SSE2/SSE4.1/SSE4.2 (XMM0..XMM15) + SIGUSR1 sigreturn FXSAVE64/FXRSTOR64 verified (ticks={}, switches={})!",
+        rep.timer_ticks,
+        rep.context_switches
     );
 }

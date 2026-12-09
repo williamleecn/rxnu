@@ -9,6 +9,9 @@ if [ -d "/tmp/cargo/bin" ]; then
     export RUSTUP_HOME="/tmp/rustup"
     export CARGO_HOME="/tmp/cargo"
     export PATH="/tmp/cargo/bin:${PATH}"
+elif [ -d "/usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" ]; then
+    export RUSTUP_HOME="/usr/local/rustup"
+    export PATH="/usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:${PATH}"
 fi
 
 # Auto-discover standard Cargo and Homebrew LLD/LLVM/QEMU paths (macOS & Linux)
@@ -164,8 +167,8 @@ qemu-system-x86_64 \
     -machine q35 \
     -device intel-iommu,intremap=off \
     -smp 2 \
-    -cpu qemu64,+rdtscp \
-    -m 256M \
+    -cpu qemu64,+ssse3,+sse4.1,+sse4.2,+rdtscp \
+    -m 1024M \
     -vga std \
     -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
     -drive format=raw,file="fat:rw:${ESP_DIR}" \

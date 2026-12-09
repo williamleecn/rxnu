@@ -1,12 +1,13 @@
-//! Physical frame allocator, safe 4-level kernel `Pmap`, per-process isolated `UserPmap` (`CR3`),
-//! and global kernel slab/bump heap.
+//! Physical frame allocator (supporting 1 GiB+ / 64 GiB physical RAM), safe 4-level kernel `Pmap`,
+//! per-process isolated `UserPmap` (`CR3`), and global kernel slab/bump heap.
 
 use crate::sync::IrqSpinLock;
 use crate::HalError;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_boot_proto::{
-    PhysMemKind, PhysMemRegion, RustBootInfo, COMM_PAGE64_BASE_ADDR, PHYS_DIRECT_MAP_BASE,
+    PhysMemKind, PhysMemRegion, RustBootInfo, COMM_PAGE64_BASE_ADDR, MAX_PHYS_MEM_REGIONS,
+    PHYS_DIRECT_MAP_BASE,
 };
 
 pub const PAGE_SIZE: usize = 4096;
@@ -39,24 +40,26 @@ struct RecycledNode {
 }
 
 struct FrameAllocInner {
-    regions: [PhysMemRegion; 64],
+    regions: [PhysMemRegion; MAX_PHYS_MEM_REGIONS],
     region_count: usize,
     cur_region: usize,
     cur_offset: u64,
     recycled_head: Option<u64>,
     direct_map_limit: u64,
+    total_managed_frames: usize,
     allocated_frames: usize,
 }
 
 impl FrameAllocInner {
     const fn new() -> Self {
         Self {
-            regions: [PhysMemRegion::EMPTY; 64],
+            regions: [PhysMemRegion::EMPTY; MAX_PHYS_MEM_REGIONS],
             region_count: 0,
             cur_region: 0,
             cur_offset: 0,
             recycled_head: None,
             direct_map_limit: 0,
+            total_managed_frames: 0,
             allocated_frames: 0,
         }
     }
@@ -73,12 +76,14 @@ impl FrameAllocInner {
                 continue;
             }
             if self.region_count < self.regions.len() {
+                let sz = end - start;
                 self.regions[self.region_count] = PhysMemRegion {
                     phys_start: start,
-                    size_bytes: end - start,
+                    size_bytes: sz,
                     kind: PhysMemKind::Usable,
                     reserved: 0,
                 };
+                self.total_managed_frames += (sz / (PAGE_SIZE as u64)) as usize;
                 self.region_count += 1;
             }
         }
@@ -201,6 +206,10 @@ pub(crate) fn alloc_contiguous_phys(pages: usize) -> Result<u64, HalError> {
 
 pub fn allocated_frame_count() -> usize {
     FRAME_ALLOCATOR.lock().allocated_frames
+}
+
+pub fn total_managed_frame_count() -> usize {
+    FRAME_ALLOCATOR.lock().total_managed_frames
 }
 
 pub(crate) fn direct_map_limit() -> u64 {

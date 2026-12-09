@@ -36,15 +36,34 @@ mod tests {
 
     #[test]
     fn test_commpage64_v14_layout() {
-        let page = build_commpage64_bytes(256 * 1024 * 1024, 4, 0x1234);
+        let ram = 1024u64 * 1024 * 1024;
+        let page = build_commpage64_bytes(ram, 4, 0x1234);
         assert_eq!(&page[0..16], b"commpage 64-bit\0");
+        let caps64 = u64::from_le_bytes(page[0x10..0x18].try_into().unwrap());
+        let caps32 = u32::from_le_bytes(page[0x20..0x24].try_into().unwrap());
+        assert_eq!(caps32, caps64 as u32);
+        assert_ne!(caps64 & (K_HAS_SSE2 | K_HAS_SSE4_2 | K_64_BIT | K_CACHE_64), 0);
+        assert_eq!(caps64 & (K_IS_TRANSLATED | K_UP | K_SLOW), 0);
+        assert_eq!(page[0x17] & 0x40, 0);
         let ver = u16::from_le_bytes([page[0x1E], page[0x1F]]);
         assert_eq!(ver, 14);
-        assert_eq!(page[0x22], 4);
+        assert_eq!(page[COMM_PAGE_NCPUS_OFFSET], 4);
+        assert_eq!(u16::from_le_bytes([page[0x26], page[0x27]]), 64);
+        assert_eq!(&page[0x34..0x38], &[4, 4, 4, 1]);
+        assert_eq!(u64::from_le_bytes(page[0x38..0x40].try_into().unwrap()), ram);
+        assert_eq!(
+            u32::from_le_bytes(page[0x40..0x44].try_into().unwrap()),
+            CPUFAMILY_INTEL_NEHALEM
+        );
+        assert_eq!(page[0x4C], 0);
         assert_eq!(page[0x4D], 12);
         assert_eq!(page[0x4E], 12);
         let gen = u32::from_le_bytes([page[0x68], page[0x69], page[0x6A], page[0x6B]]);
         assert_eq!(gen, 2);
+        assert!(u64::from_le_bytes(page[0xC8..0xD0].try_into().unwrap()) >= 1_733_700_000_000_000);
+        assert_eq!(u64::from_le_bytes(page[0xD0..0xD8].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(page[0x100..0x108].try_into().unwrap()), 0x1234);
+        assert_eq!(page[0x108], 0);
     }
 
     #[test]
@@ -177,15 +196,21 @@ mod tests {
         assert_eq!(fds.read(mfd, &mut echo_buf).unwrap(), 4);
         assert_eq!(&echo_buf, b"ls\r\n");
 
-        let orig_ctx = rxnu_hal::arch::SavedRing3Context::new_entry(0x100010333, 0x7fff5fbf0000, 77, 0xabcd000);
+        let mut orig_ctx = rxnu_hal::arch::SavedRing3Context::new_entry(0x100010333, 0x7fff5fbf0000, 77, 0xabcd000);
+        orig_ctx.fxsave.set_xmm_u128(7, 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210);
         let wire = crate::signal::UContextWire {
             ctx: orig_ctx,
             prev_blocked_mask: 0x12,
         }
         .encode();
+        assert_eq!(wire.len(), 688);
         let decoded = crate::signal::UContextWire::decode(&wire, 0xabcd000, 0).unwrap();
         assert_eq!(decoded.ctx.rip, 0x100010333);
         assert_eq!(decoded.prev_blocked_mask, 0x12);
+        assert_eq!(
+            decoded.ctx.fxsave.xmm_u128(7),
+            0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210
+        );
     }
 
     #[test]
