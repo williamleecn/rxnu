@@ -31,6 +31,7 @@ pub enum Errno {
     Espipe = 29,
     Erofs = 30,
     Epipe = 32,
+    Erange = 34,
     Eagain = 35,
     Einprogress = 36,
     Ealready = 37,

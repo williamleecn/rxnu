@@ -293,7 +293,7 @@ fn test_synthetic_hfsplus_btree_overflow_extents_symlinks_and_hardlinks() {
     let (canon, info) = vol.lookup_path("/BIN/BIG.BIN", true).expect("lookup big.bin");
     assert_eq!(canon, "/bin/big.bin");
     assert_eq!(info.size, 9 * 4096);
-    let HfsNodeKind::RegularFile { data_fork } = info.kind else {
+    let HfsNodeKind::RegularFile { data_fork, .. } = info.kind else {
         panic!("expected regular file");
     };
     let page_src = vol.make_page_source(info.cnid, data_fork);

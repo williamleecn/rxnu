@@ -37,6 +37,7 @@ mod hfsplus_mount;
 mod fd_table;
 mod open_file;
 pub mod posix_shm;
+pub mod xattr_firmlink;
 mod types;
 pub use posix_shm::PosixShmObject;
 
@@ -68,6 +69,10 @@ pub struct RamFs {
     hfs_root: IrqSpinLock<Option<Arc<HfsPlusVolume>>>,
     hfs_whiteouts: IrqSpinLock<BTreeSet<String>>,
     posix_shm: IrqSpinLock<BTreeMap<String, Arc<PosixShmObject>>>,
+    #[allow(clippy::type_complexity)]
+    xattr_overlay: IrqSpinLock<BTreeMap<String, BTreeMap<String, Option<Vec<u8>>>>>,
+    mtime_overrides: IrqSpinLock<BTreeMap<String, i64>>,
+    data_firmlinks_active: AtomicBool,
 }
 
 impl RamFs {
@@ -126,6 +131,9 @@ impl RamFs {
             hfs_root: IrqSpinLock::new(None),
             hfs_whiteouts: IrqSpinLock::new(BTreeSet::new()),
             posix_shm: IrqSpinLock::new(BTreeMap::new()),
+            xattr_overlay: IrqSpinLock::new(BTreeMap::new()),
+            mtime_overrides: IrqSpinLock::new(BTreeMap::new()),
+            data_firmlinks_active: AtomicBool::new(false),
         })
     }
 

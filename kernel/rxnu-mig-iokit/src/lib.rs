@@ -48,6 +48,7 @@ pub mod client_wire;
 pub mod consts;
 mod core_mach_mig;
 mod launchd_mach_mig;
+mod registry_mig;
 
 pub use consts::*;
 
@@ -121,7 +122,13 @@ impl IokitMigServer {
             MIG_IOKIT_GET_MATCHING_SERVICES_BIN => {
                 self.srv_2881_matching_bin(task, &req_hdr, body)
             }
-            _ => self.dispatch_core_and_launchd_mig(task, &req_hdr, body, packet),
+            _ => {
+                if let Some(reg_res) = self.try_handle_registry_mig(task, &req_hdr, body) {
+                    reg_res
+                } else {
+                    self.dispatch_core_and_launchd_mig(task, &req_hdr, body, packet)
+                }
+            }
         };
 
         match outcome {

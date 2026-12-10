@@ -148,8 +148,10 @@ pub enum HfsCatalogRecord {
         inode_or_special: u32,
         finder_type: u32,
         finder_creator: u32,
+        bsd_user_flags: u32,
         mtime_hfs: u32,
         data_fork: HfsForkData,
+        resource_fork: HfsForkData,
     },
     Thread {
         is_folder: bool,
@@ -199,11 +201,17 @@ impl HfsCatalogRecord {
                 let mtime_hfs = u32::from_be_bytes(val[16..20].try_into().unwrap());
                 let uid = u32::from_be_bytes(val[32..36].try_into().unwrap());
                 let gid = u32::from_be_bytes(val[36..40].try_into().unwrap());
+                let bsd_user_flags = val[41] as u32;
                 let raw_mode = u16::from_be_bytes([val[42], val[43]]);
                 let inode_or_special = u32::from_be_bytes(val[44..48].try_into().unwrap());
                 let finder_type = u32::from_be_bytes(val[48..52].try_into().unwrap());
                 let finder_creator = u32::from_be_bytes(val[52..56].try_into().unwrap());
                 let data_fork = HfsForkData::parse_be(&val[88..168])?;
+                let resource_fork = if val.len() >= 248 {
+                    HfsForkData::parse_be(&val[168..248])?
+                } else {
+                    HfsForkData::default()
+                };
                 let mode = if raw_mode == 0 {
                     S_IFREG | 0o644
                 } else if (raw_mode & S_IFMT) == 0 {
@@ -219,8 +227,10 @@ impl HfsCatalogRecord {
                     inode_or_special,
                     finder_type,
                     finder_creator,
+                    bsd_user_flags,
                     mtime_hfs,
                     data_fork,
+                    resource_fork,
                 })
             }
             RECORD_FOLDER_THREAD | RECORD_FILE_THREAD => {

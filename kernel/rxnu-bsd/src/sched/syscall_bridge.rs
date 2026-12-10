@@ -495,8 +495,12 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             if matches!(decoded, XnuSyscall::UnixBsd(SYS_NANOSLEEP))
                 && proc.task.is_single_user_null_bootstrap()
             {
-                // On real Darwin XNU (`bsd/kern/syscalls.master`), BSD `#240` is `listxattr` (`0` xattrs).
-                return SyscallAction::ReturnToUser(0);
+                let router = {
+                    let g = GLOBAL_PREEMPT_SCHED.lock();
+                    Arc::clone(&g.as_ref().unwrap().router)
+                };
+                let mut local_stats = SyscallStats::default();
+                return router.dispatch(&proc, frame, &mut local_stats);
             }
             let wait_ns = if matches!(decoded, XnuSyscall::UnixBsd(SYS_NANOSLEEP)) {
                 let Ok(raw) = proc.task.vm.lock().read_user_bytes(frame.arg0_rdi, 16) else {

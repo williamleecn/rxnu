@@ -1,0 +1,381 @@
+//! Stage M38 (`v6.3.0`) — VFS Extended Attributes (`getxattr`/`setxattr`/`listxattr`/`removexattr`),
+//! macOS 15 `/System/Volumes/Data` Firmlink Architecture (`/Users`, `/Library`, `/private`, `/usr/local`),
+//! Multi-Mount `statfs64` / `fstatfs64` / `getfsstat64` Table (`/`, `/dev`, `/System/Volumes/Data`, FAT32),
+//! and Per-Path Mutable `mtime` Persistence (`utimes`/`futimes`/`setattrlist`/`fsetattrlist`/`setattrlistat`).
+
+use super::*;
+use rxnu_hfsplus::xattr_decmpfs::DECMPFS_XATTR_NAME;
+
+pub const XATTR_NOFOLLOW: i32 = 0x0001;
+pub const XATTR_CREATE: i32 = 0x0002;
+pub const XATTR_REPLACE: i32 = 0x0004;
+pub const XATTR_SHOWCOMPRESSION: i32 = 0x0020;
+
+const DARWIN_MNT_LOCAL: u32 = 0x0000_1000;
+const DARWIN_MNT_ROOTFS: u32 = 0x0000_4000;
+const DARWIN_MNT_JOURNALED: u32 = 0x0080_0000;
+const DARWIN_MNT_DONTBROWSE: u32 = 0x0010_0000;
+
+/// Canonical macOS 15 (`/usr/share/firmlinks`) bidirectional root-to-Data Firmlink prefixes!
+pub const MACOS_FIRMLINK_PREFIXES: &[&str] = &[
+    "/Users",
+    "/Library",
+    "/private",
+    "/usr/local",
+];
+
+pub const DATA_VOLUME_MOUNT_POINT: &str = "/System/Volumes/Data";
+
+#[derive(Debug, Clone)]
+pub struct VfsMountStatEntry {
+    pub fstype_id: u32,
+    pub fstype_name: &'static [u8],
+    pub mnton: String,
+    pub mntfrom: String,
+    pub bsize: u32,
+    pub blocks: u64,
+    pub bfree: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub fsid0: i32,
+    pub flags: u32,
+}
+
+impl VfsMountStatEntry {
+    /// Encodes a 2168-byte Darwin LP64 `struct statfs64` (`xnu/bsd/sys/mount.h`)!
+    pub fn encode_statfs64(&self) -> [u8; 2168] {
+        let mut s = [0u8; 2168];
+        s[0..4].copy_from_slice(&self.bsize.to_le_bytes()); // f_bsize
+        s[4..8].copy_from_slice(&(self.bsize.max(4096) as i32).to_le_bytes()); // f_iosize
+        s[8..16].copy_from_slice(&self.blocks.to_le_bytes()); // f_blocks
+        s[16..24].copy_from_slice(&self.bfree.to_le_bytes()); // f_bfree
+        s[24..32].copy_from_slice(&self.bfree.to_le_bytes()); // f_bavail
+        s[32..40].copy_from_slice(&self.files.to_le_bytes()); // f_files
+        s[40..48].copy_from_slice(&self.ffree.to_le_bytes()); // f_ffree
+        s[48..52].copy_from_slice(&self.fsid0.to_le_bytes()); // f_fsid[0]
+        s[52..56].copy_from_slice(&(self.fstype_id as i32).to_le_bytes()); // f_fsid[1]
+        s[56..60].copy_from_slice(&0u32.to_le_bytes()); // f_owner = root
+        s[60..64].copy_from_slice(&self.fstype_id.to_le_bytes()); // f_type
+        s[64..68].copy_from_slice(&self.flags.to_le_bytes()); // f_flags
+        s[68..72].copy_from_slice(&0u32.to_le_bytes()); // f_fssubtype
+        let ft_len = self.fstype_name.len().min(15);
+        s[72..72 + ft_len].copy_from_slice(&self.fstype_name[..ft_len]);
+        let on_bytes = self.mnton.as_bytes();
+        let on_len = on_bytes.len().min(1023);
+        s[88..88 + on_len].copy_from_slice(&on_bytes[..on_len]);
+        let from_bytes = self.mntfrom.as_bytes();
+        let from_len = from_bytes.len().min(1023);
+        s[1112..1112 + from_len].copy_from_slice(&from_bytes[..from_len]);
+        s
+    }
+}
+
+/// Translates `/System/Volumes/Data/<firmlink_prefix>/...` -> `/<firmlink_prefix>/...` so both views
+/// share the exact same live writable storage!
+pub fn translate_data_firmlink_to_canonical(norm_path: &str) -> Option<String> {
+    let rest = norm_path.strip_prefix(DATA_VOLUME_MOUNT_POINT)?;
+    if rest.is_empty() {
+        return None;
+    }
+    for &pfx in MACOS_FIRMLINK_PREFIXES {
+        if rest == pfx || (rest.starts_with(pfx) && rest.as_bytes().get(pfx.len()) == Some(&b'/')) {
+            return Some(String::from(rest));
+        }
+    }
+    None
+}
+
+/// Maps a Firmlinked canonical path (e.g. `/Users/root`, `/private/tmp/a`) to its physical Data volume path
+/// (`/System/Volumes/Data/Users/root`, `/System/Volumes/Data/private/tmp/a`) for `F_GETPATH_NOFIRMLINK`!
+pub fn map_canonical_to_nofirmlink_data_path(norm_path: &str) -> Option<String> {
+    for &pfx in MACOS_FIRMLINK_PREFIXES {
+        if norm_path == pfx
+            || (norm_path.starts_with(pfx) && norm_path.as_bytes().get(pfx.len()) == Some(&b'/'))
+        {
+            return Some(format!("{}{}", DATA_VOLUME_MOUNT_POINT, norm_path));
+        }
+    }
+    None
+}
+
+impl RamFs {
+    /// Enables the macOS 15 `/System/Volumes/Data` Firmlink mount hierarchy (`/Users`, `/Library`, `/private`, `/usr/local`).
+    pub fn enable_data_volume_firmlinks(&self) {
+        self.data_firmlinks_active.store(true, Ordering::Release);
+        let _ = self.mkdir("/System");
+        let _ = self.mkdir("/System/Volumes");
+        let _ = self.mkdir(DATA_VOLUME_MOUNT_POINT);
+        let _ = self.mkdir("/Users");
+        let _ = self.mkdir("/Library");
+        let _ = self.mkdir("/private");
+        let _ = self.mkdir("/private/tmp");
+        let _ = self.mkdir("/private/var");
+        let _ = self.mkdir("/usr");
+        let _ = self.mkdir("/usr/local");
+    }
+
+    #[inline]
+    pub fn has_data_volume_firmlinks(&self) -> bool {
+        self.data_firmlinks_active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn fold_firmlink_path(&self, norm_path: &str) -> String {
+        if self.has_data_volume_firmlinks() {
+            if let Some(mapped) = translate_data_firmlink_to_canonical(norm_path) {
+                return mapped;
+            }
+        }
+        String::from(norm_path)
+    }
+
+    pub fn getpath_nofirmlink(&self, path: &str) -> String {
+        if self.has_data_volume_firmlinks() {
+            if let Some(phys) = map_canonical_to_nofirmlink_data_path(path) {
+                return phys;
+            }
+        }
+        String::from(path)
+    }
+
+    /// Sets/updates the custom `mtime_sec` for `path` (`utimes`, `futimes`, `setattrlist`, `fsetattrlist`).
+    pub fn set_path_mtime(&self, raw_path: &str, mtime_sec: i64, follow_leaf: bool) -> BsdResult<()> {
+        let resolved = self.resolve_path_with_symlinks(raw_path, follow_leaf)?;
+        let folded = self.fold_firmlink_path(&resolved);
+        let _ = self.stat_path_ex(&folded, false)?;
+        self.mtime_overrides.lock().insert(folded, mtime_sec);
+        Ok(())
+    }
+
+    pub(super) fn effective_mtime(&self, folded_path: &str, default_mtime: i64) -> i64 {
+        self.mtime_overrides
+            .lock()
+            .get(folded_path)
+            .copied()
+            .unwrap_or(default_mtime)
+    }
+
+    /// Reads extended attribute `attr_name` (`getxattr` `#234` / `fgetxattr` `#235`).
+    pub fn get_xattr(&self, raw_path: &str, attr_name: &str, options: i32) -> BsdResult<Vec<u8>> {
+        if attr_name.is_empty() || attr_name.len() > 128 {
+            return Err(Errno::Einval);
+        }
+        if attr_name == DECMPFS_XATTR_NAME && (options & XATTR_SHOWCOMPRESSION) == 0 {
+            return Err(Errno::Enoattr);
+        }
+        let follow = (options & XATTR_NOFOLLOW) == 0;
+        let resolved = self.resolve_path_with_symlinks(raw_path, follow)?;
+        let folded = self.fold_firmlink_path(&resolved);
+        let _ = self.stat_path_ex(&folded, false)?;
+
+        if let Some(per_file) = self.xattr_overlay.lock().get(&folded) {
+            if let Some(opt_val) = per_file.get(attr_name) {
+                return match opt_val {
+                    Some(v) => Ok(v.clone()),
+                    None => Err(Errno::Enoattr),
+                };
+            }
+        }
+        if let Some(hfs) = self.mounted_hfsplus_root() {
+            if let Ok(Some(val)) = hfs.get_xattr(&folded, attr_name, false) {
+                return Ok(val);
+            }
+        }
+        Err(Errno::Enoattr)
+    }
+
+    /// Sets extended attribute `attr_name` (`setxattr` `#236` / `fsetxattr` `#237`).
+    pub fn set_xattr(
+        &self,
+        raw_path: &str,
+        attr_name: &str,
+        value: Vec<u8>,
+        options: i32,
+    ) -> BsdResult<()> {
+        if attr_name.is_empty() || attr_name.len() > 128 {
+            return Err(Errno::Einval);
+        }
+        let exists = self.get_xattr(raw_path, attr_name, options & XATTR_NOFOLLOW).is_ok();
+        if (options & XATTR_CREATE) != 0 && exists {
+            return Err(Errno::Eexist);
+        }
+        if (options & XATTR_REPLACE) != 0 && !exists {
+            return Err(Errno::Enoattr);
+        }
+        let follow = (options & XATTR_NOFOLLOW) == 0;
+        let resolved = self.resolve_path_with_symlinks(raw_path, follow)?;
+        let folded = self.fold_firmlink_path(&resolved);
+        let _ = self.stat_path_ex(&folded, false)?;
+        self.xattr_overlay
+            .lock()
+            .entry(folded)
+            .or_default()
+            .insert(String::from(attr_name), Some(value));
+        Ok(())
+    }
+
+    /// Removes extended attribute `attr_name` (`removexattr` `#238` / `fremovexattr` `#239`).
+    pub fn remove_xattr(&self, raw_path: &str, attr_name: &str, options: i32) -> BsdResult<()> {
+        let _ = self.get_xattr(raw_path, attr_name, options)?;
+        let follow = (options & XATTR_NOFOLLOW) == 0;
+        let resolved = self.resolve_path_with_symlinks(raw_path, follow)?;
+        let folded = self.fold_firmlink_path(&resolved);
+        self.xattr_overlay
+            .lock()
+            .entry(folded)
+            .or_default()
+            .insert(String::from(attr_name), None);
+        Ok(())
+    }
+
+    /// Lists NUL-separated extended attribute names (`listxattr` `#240` / `flistxattr` `#241`).
+    pub fn list_xattrs_nul_blob(&self, raw_path: &str, options: i32) -> BsdResult<Vec<u8>> {
+        let follow = (options & XATTR_NOFOLLOW) == 0;
+        let show_comp = (options & XATTR_SHOWCOMPRESSION) != 0;
+        let resolved = self.resolve_path_with_symlinks(raw_path, follow)?;
+        let folded = self.fold_firmlink_path(&resolved);
+        let _ = self.stat_path_ex(&folded, false)?;
+
+        let mut names = BTreeSet::new();
+        if let Some(hfs) = self.mounted_hfsplus_root() {
+            if let Ok(hfs_list) = hfs.list_xattrs(&folded, false) {
+                for n in hfs_list {
+                    if n != DECMPFS_XATTR_NAME || show_comp {
+                        names.insert(n);
+                    }
+                }
+            }
+        }
+        if let Some(per_file) = self.xattr_overlay.lock().get(&folded) {
+            for (k, v_opt) in per_file {
+                match v_opt {
+                    Some(_) => {
+                        if k != DECMPFS_XATTR_NAME || show_comp {
+                            names.insert(k.clone());
+                        }
+                    }
+                    None => {
+                        names.remove(k);
+                    }
+                }
+            }
+        }
+        let mut blob = Vec::new();
+        for n in names {
+            blob.extend_from_slice(n.as_bytes());
+            blob.push(0);
+        }
+        Ok(blob)
+    }
+
+    /// Returns the live multi-volume mount table backing `/sbin/mount`, `/bin/df`, `statfs64`, and `getfsstat64`!
+    pub fn active_mount_entries(&self) -> Vec<VfsMountStatEntry> {
+        let mut list = Vec::with_capacity(4);
+        if let Some(hfs) = self.mounted_hfsplus_root() {
+            let total_files = (hfs.file_count() as u64) + (hfs.folder_count() as u64);
+            list.push(VfsMountStatEntry {
+                fstype_id: 0x11,
+                fstype_name: b"hfs",
+                mnton: String::from("/"),
+                mntfrom: String::from("/dev/disk0s2"),
+                bsize: hfs.block_size() as u32,
+                blocks: hfs.total_blocks() as u64,
+                bfree: hfs.free_blocks() as u64,
+                files: total_files.max(1024),
+                ffree: 32_768,
+                fsid0: 0x0100_0002,
+                flags: DARWIN_MNT_LOCAL | DARWIN_MNT_ROOTFS | DARWIN_MNT_JOURNALED,
+            });
+        } else {
+            let file_cnt = self.files.lock().len() as u64;
+            list.push(VfsMountStatEntry {
+                fstype_id: 0x1A,
+                fstype_name: b"apfs",
+                mnton: String::from("/"),
+                mntfrom: String::from("/dev/disk0s1"),
+                bsize: 4096,
+                blocks: 262_144,
+                bfree: 196_608,
+                files: file_cnt + 4096,
+                ffree: 4096,
+                fsid0: 0x0100_0001,
+                flags: DARWIN_MNT_LOCAL | DARWIN_MNT_ROOTFS | DARWIN_MNT_JOURNALED,
+            });
+        }
+
+        list.push(VfsMountStatEntry {
+            fstype_id: 0x13,
+            fstype_name: b"devfs",
+            mnton: String::from("/dev"),
+            mntfrom: String::from("devfs"),
+            bsize: 512,
+            blocks: 2,
+            bfree: 0,
+            files: 64,
+            ffree: 0,
+            fsid0: 0x0200_0001,
+            flags: DARWIN_MNT_LOCAL | DARWIN_MNT_DONTBROWSE,
+        });
+
+        if self.has_data_volume_firmlinks() {
+            let data_files = self.files.lock().len() as u64;
+            list.push(VfsMountStatEntry {
+                fstype_id: 0x1A,
+                fstype_name: b"apfs",
+                mnton: String::from(DATA_VOLUME_MOUNT_POINT),
+                mntfrom: String::from("/dev/disk1s1"),
+                bsize: 4096,
+                blocks: 524_288,
+                bfree: 516_096,
+                files: data_files + 8192,
+                ffree: 8192,
+                fsid0: 0x0100_0010,
+                flags: DARWIN_MNT_LOCAL | DARWIN_MNT_JOURNALED,
+            });
+        }
+
+        for (idx, (mp, fat_vol)) in self.fat32_mounts.lock().iter().enumerate() {
+            let _ = fat_vol;
+            list.push(VfsMountStatEntry {
+                fstype_id: 0x10,
+                fstype_name: b"msdos",
+                mnton: mp.clone(),
+                mntfrom: format!("/dev/disk{}s1", idx + 2),
+                bsize: 4096,
+                blocks: 2048,
+                bfree: 1536,
+                files: 512,
+                ffree: 480,
+                fsid0: 0x0300_0001 + (idx as i32),
+                flags: DARWIN_MNT_LOCAL,
+            });
+        }
+        list
+    }
+
+    /// Selects the most specific `VfsMountStatEntry` matching `path` (including Firmlink Data paths!).
+    pub fn statfs_for_path(&self, raw_path: &str) -> VfsMountStatEntry {
+        let entries = self.active_mount_entries();
+        if self.has_data_volume_firmlinks()
+            && (raw_path == DATA_VOLUME_MOUNT_POINT
+                || raw_path.starts_with("/System/Volumes/Data/")
+                || map_canonical_to_nofirmlink_data_path(raw_path).is_some())
+        {
+            if let Some(d) = entries.iter().find(|e| e.mnton == DATA_VOLUME_MOUNT_POINT) {
+                return d.clone();
+            }
+        }
+        let mut best = &entries[0];
+        for ent in &entries[1..] {
+            if raw_path == ent.mnton
+                || (raw_path.starts_with(&ent.mnton)
+                    && raw_path.as_bytes().get(ent.mnton.len()) == Some(&b'/'))
+            {
+                if ent.mnton.len() > best.mnton.len() {
+                    best = ent;
+                }
+            }
+        }
+        best.clone()
+    }
+}

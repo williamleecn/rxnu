@@ -190,7 +190,7 @@ fn test_m36_dual_mode_positive_negative_path_cache_and_64kib_cluster_readahead()
 
     // First 4 KiB page fault on the 64 KiB contiguous file triggers a single 64 KiB (`65,536` B) cluster read-ahead,
     // serving all remaining 15 4 KiB pages from `block_cache` with **0** additional disk reads!
-    let HfsNodeKind::RegularFile { data_fork } = info0.kind else {
+    let HfsNodeKind::RegularFile { data_fork, .. } = info0.kind else {
         panic!("expected regular file");
     };
     let page_src = vol.make_page_source(info0.cnid, data_fork);

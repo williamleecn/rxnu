@@ -333,8 +333,24 @@ impl XnuSyscallRouter {
 
             SYS_NANOSLEEP => {
                 if is_native {
-                    // On real Darwin XNU, BSD `#240` is `listxattr` (`0` extended attributes)!
-                    return Ok(0);
+                    // On real Darwin XNU (`bsd/kern/syscalls.master`), BSD `#240` is `listxattr`!
+                    let rp = proc.task.vm.lock().read_user_cstring(frame.arg0_rdi, 1024).map_err(Errno::from_kern_return)?;
+                    let cwd = proc.cwd.lock().clone();
+                    let path = resolve_cwd_path(&cwd, &rp)?;
+                    let buf_va = frame.arg1_rsi;
+                    let cap = frame.arg2_rdx as usize;
+                    let opts = frame.arg3_r10 as i32;
+                    let blob = proc.vfs.list_xattrs_nul_blob(&path, opts)?;
+                    if buf_va == 0 {
+                        return Ok(blob.len() as i64);
+                    }
+                    if cap < blob.len() {
+                        return Err(Errno::Erange);
+                    }
+                    if !blob.is_empty() {
+                        proc.task.vm.lock().write_user_bytes(buf_va, &blob).map_err(Errno::from_kern_return)?;
+                    }
+                    return Ok(blob.len() as i64);
                 }
                 let req_va = frame.arg0_rdi;
                 let raw = proc

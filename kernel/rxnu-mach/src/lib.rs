@@ -49,6 +49,7 @@ pub enum KernReturn {
     IoNotOpen = -536870195,
     IoBadArgument = -536870206,
     IoNotPrivileged = -536870207,
+    IoNotFound = -536870160,
     IoNoDevice = -536870208,
 }
 

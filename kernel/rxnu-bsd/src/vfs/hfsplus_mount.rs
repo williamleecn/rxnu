@@ -34,8 +34,11 @@ fn is_overlay_free_canonical_hfs_candidate(
     {
         return false;
     }
+    if path == "/System/Volumes/Data" || path.starts_with("/System/Volumes/Data/") {
+        return false;
+    }
     for (idx, b) in path.bytes().enumerate().skip(1) {
-        if b == b'/' && map.contains_key(&path[..idx]) {
+        if b == b'/' && matches!(map.get(&path[..idx]), Some(VfsEntry::Symlink { .. })) {
             return false;
         }
     }
@@ -178,7 +181,7 @@ impl RamFs {
             out.push('/');
             out.push_str(&r);
         }
-        Ok(out)
+        Ok(self.fold_firmlink_path(&out))
     }
 
     pub(super) fn lookup_hfs_fallback(&self, norm_path: &str) -> Option<VfsEntry> {
@@ -193,8 +196,8 @@ impl RamFs {
                 path: canon,
                 target,
             }),
-            HfsNodeKind::RegularFile { data_fork } => {
-                let src: Arc<dyn FilePageSource> = hfs.make_page_source(info.cnid, data_fork);
+            HfsNodeKind::RegularFile { .. } => {
+                let src: Arc<dyn FilePageSource> = hfs.make_node_page_source(&info).ok()?;
                 Some(VfsEntry::StreamingApfsFile {
                     path: canon,
                     source: src,
@@ -214,7 +217,7 @@ impl RamFs {
             mode: info.mode,
             ino: info.cnid as u64,
             size: info.size,
-            mtime_sec: info.mtime_unix,
+            mtime_sec: self.effective_mtime(norm_path, info.mtime_unix),
         })
     }
 

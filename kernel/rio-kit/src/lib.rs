@@ -275,6 +275,7 @@ pub struct RegistryEntry {
     class_name: String,
     static_props: IrqSpinLock<PropMap>,
     service: IrqSpinLock<Option<Arc<dyn ServiceInstance>>>,
+    self_weak: IrqSpinLock<Weak<RegistryEntry>>,
     parent: IrqSpinLock<Option<Weak<RegistryEntry>>>,
     children: IrqSpinLock<Vec<Arc<RegistryEntry>>>,
 }
@@ -284,15 +285,18 @@ impl RegistryEntry {
         let entry_id = NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
         props.insert("IOClass", OsValue::sym(class_name));
         props.insert("IORegistryEntryID", OsValue::u64(entry_id));
-        Arc::new(Self {
+        let arc = Arc::new(Self {
             entry_id,
             name: name.to_string(),
             class_name: class_name.to_string(),
             static_props: IrqSpinLock::new(props),
             service: IrqSpinLock::new(None),
+            self_weak: IrqSpinLock::new(Weak::new()),
             parent: IrqSpinLock::new(None),
             children: IrqSpinLock::new(Vec::new()),
-        })
+        });
+        *arc.self_weak.lock() = Arc::downgrade(&arc);
+        arc
     }
 
     pub fn with_service(
@@ -326,6 +330,14 @@ impl RegistryEntry {
     pub fn attach_child(parent: &Arc<Self>, child: Arc<Self>) {
         *child.parent.lock() = Some(Arc::downgrade(parent));
         parent.children.lock().push(child);
+    }
+
+    pub fn upgrade_self(&self) -> Option<Arc<RegistryEntry>> {
+        self.self_weak.lock().upgrade()
+    }
+
+    pub fn parent(&self) -> Option<Arc<RegistryEntry>> {
+        self.parent.lock().as_ref().and_then(|w| w.upgrade())
     }
 
     pub fn children(&self) -> Vec<Arc<RegistryEntry>> {
@@ -372,37 +384,78 @@ impl KObjectOps for RegistryEntry {
 }
 
 pub struct RegistryIterator {
-    items: Vec<Arc<RegistryEntry>>,
-    cursor: IrqSpinLock<usize>,
+    initial_items: Vec<Arc<RegistryEntry>>,
+    recursive: bool,
+    frames: IrqSpinLock<Vec<(Vec<Arc<RegistryEntry>>, usize)>>,
+    last_returned: IrqSpinLock<Option<Arc<RegistryEntry>>>,
 }
 
 impl RegistryIterator {
     pub fn new(items: Vec<Arc<RegistryEntry>>) -> Arc<Self> {
+        Self::new_tree(items, false)
+    }
+
+    pub fn new_tree(items: Vec<Arc<RegistryEntry>>, recursive: bool) -> Arc<Self> {
         Arc::new(Self {
-            items,
-            cursor: IrqSpinLock::new(0),
+            initial_items: items.clone(),
+            recursive,
+            frames: IrqSpinLock::new(alloc::vec![(items, 0)]),
+            last_returned: IrqSpinLock::new(None),
         })
     }
 
     pub fn next(&self) -> Option<Arc<RegistryEntry>> {
-        let mut cur = self.cursor.lock();
-        let item = self.items.get(*cur).cloned();
-        if item.is_some() {
-            *cur += 1;
+        let mut stack = self.frames.lock();
+        loop {
+            let top = stack.last_mut()?;
+            if top.1 < top.0.len() {
+                let item = Arc::clone(&top.0[top.1]);
+                top.1 += 1;
+                if self.recursive {
+                    let kids = item.children();
+                    if !kids.is_empty() {
+                        stack.push((kids, 0));
+                    }
+                }
+                *self.last_returned.lock() = Some(Arc::clone(&item));
+                return Some(item);
+            }
+            if !self.recursive || stack.len() <= 1 {
+                return None;
+            }
+            let _ = stack.pop();
         }
-        item
+    }
+
+    pub fn enter_entry(&self) {
+        if let Some(last) = self.last_returned.lock().clone() {
+            self.frames.lock().push((last.children(), 0));
+        }
+    }
+
+    pub fn exit_entry(&self) -> bool {
+        let mut stack = self.frames.lock();
+        if stack.len() > 1 {
+            let _ = stack.pop();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn reset(&self) {
-        *self.cursor.lock() = 0;
+        let mut stack = self.frames.lock();
+        stack.clear();
+        stack.push((self.initial_items.clone(), 0));
+        *self.last_returned.lock() = None;
     }
 
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.initial_items.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.initial_items.is_empty()
     }
 
     pub fn into_iterator_port(self: &Arc<Self>) -> Arc<IpcPort> {

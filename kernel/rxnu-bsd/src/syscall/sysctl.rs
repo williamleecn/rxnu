@@ -1,4 +1,4 @@
-//! Darwin 144-byte `stat64`, `statfs64`, 648-byte `kinfo_proc` & `sysctl` MIB Evaluators
+//! Darwin 144-byte `stat64`, 648-byte `kinfo_proc` & `sysctl` MIB Evaluators
 //! (including macOS 15.2 `BaseSystem` `/sbin/launchd` & `libsystem_darwin` `os_variant` MIBs).
 
 use super::*;
@@ -31,28 +31,6 @@ pub(super) fn encode_darwin_stat64_info(info: VfsStatInfo, uid: u32, gid: u32) -
     b[104..112].copy_from_slice(&blocks.to_le_bytes());
     b[112..116].copy_from_slice(&4096i32.to_le_bytes());
     b
-}
-
-/// Encodes exact 2168-byte (`0x878`) Darwin `struct statfs64` (`bsd/sys/mount.h`).
-pub(super) fn encode_darwin_statfs64() -> [u8; 2168] {
-    let mut s = [0u8; 2168];
-    s[0..4].copy_from_slice(&4096u32.to_le_bytes()); // f_bsize
-    s[4..8].copy_from_slice(&4096i32.to_le_bytes()); // f_iosize
-    s[8..16].copy_from_slice(&702_132u64.to_le_bytes()); // f_blocks
-    s[16..24].copy_from_slice(&142_094u64.to_le_bytes()); // f_bfree
-    s[24..32].copy_from_slice(&142_094u64.to_le_bytes()); // f_bavail
-    s[32..40].copy_from_slice(&67_386u64.to_le_bytes()); // f_files
-    s[40..48].copy_from_slice(&32_768u64.to_le_bytes()); // f_ffree
-    s[48..52].copy_from_slice(&1i32.to_le_bytes());
-    s[52..56].copy_from_slice(&1i32.to_le_bytes());
-    s[56..60].copy_from_slice(&0u32.to_le_bytes());
-    s[60..64].copy_from_slice(&0x11u32.to_le_bytes()); // f_type (hfs)
-    s[64..68].copy_from_slice(&0x0000_D000u32.to_le_bytes()); // MNT_LOCAL | MNT_ROOTFS | MNT_JOURNALED
-    s[68..72].copy_from_slice(&1u32.to_le_bytes());
-    s[72..76].copy_from_slice(b"hfs\0");
-    s[88..90].copy_from_slice(b"/\0");
-    s[1112..1125].copy_from_slice(b"/dev/disk0s1\0");
-    s
 }
 
 pub(super) fn resolve_dirfd_path(proc: &BsdProcess, dirfd: i32, raw_path: &str) -> BsdResult<String> {
@@ -184,7 +162,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v6.2.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v6.3.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },

@@ -11,7 +11,9 @@ extern crate alloc;
 pub mod btree;
 mod cache;
 pub mod consts;
+pub mod deflate_lzvn;
 pub mod unicode;
+pub mod xattr_decmpfs;
 
 use alloc::format;
 use alloc::string::String;
@@ -58,6 +60,8 @@ pub enum HfsNodeKind {
     },
     RegularFile {
         data_fork: HfsForkData,
+        resource_fork: HfsForkData,
+        is_decmpfs: bool,
     },
     Symlink {
         target: String,
@@ -98,8 +102,10 @@ pub struct HfsPlusVolume {
     folder_count: u32,
     catalog_fork: HfsForkData,
     extents_fork: HfsForkData,
+    attributes_fork: HfsForkData,
     catalog_bt: BtHeader,
     extents_bt: Option<BtHeader>,
+    attributes_bt: Option<BtHeader>,
     private_meta_dir_cnid: Option<u32>,
     block_cache: IrqSpinLock<BlockLruCache>,
     btree_cache: IrqSpinLock<BTreeNodeLruCache>,
@@ -152,6 +158,7 @@ impl HfsPlusVolume {
 
         let extents_fork = HfsForkData::parse_be(&vh[192..272])?;
         let catalog_fork = HfsForkData::parse_be(&vh[272..352])?;
+        let attributes_fork = HfsForkData::parse_be(&vh[352..432])?;
 
         let volume_cache_ns = (alloc_file_page_cache_id() & 0x7FFF_FFFF) << 32;
         let mut tmp_vol = Self {
@@ -168,6 +175,7 @@ impl HfsPlusVolume {
             folder_count,
             catalog_fork,
             extents_fork,
+            attributes_fork,
             catalog_bt: BtHeader {
                 tree_depth: 0,
                 root_node: 0,
@@ -181,6 +189,7 @@ impl HfsPlusVolume {
                 attributes: BT_BIG_KEYS_MASK,
             },
             extents_bt: None,
+            attributes_bt: None,
             private_meta_dir_cnid: None,
             block_cache: IrqSpinLock::new(BlockLruCache::new()),
             btree_cache: IrqSpinLock::new(BTreeNodeLruCache::new()),
@@ -199,6 +208,16 @@ impl HfsPlusVolume {
                 .is_ok()
             {
                 tmp_vol.extents_bt = BtHeader::parse_from_node0(&ext_n0).ok();
+            }
+        }
+
+        if attributes_fork.logical_size >= 512 {
+            let mut attr_n0 = vec![0u8; 512];
+            if tmp_vol
+                .read_fork_range(CNID_ATTRIBUTES_FILE, &attributes_fork, 0, &mut attr_n0)
+                .is_ok()
+            {
+                tmp_vol.attributes_bt = BtHeader::parse_from_node0(&attr_n0).ok();
             }
         }
 
@@ -293,6 +312,7 @@ impl HfsPlusVolume {
     fn resolve_file_alloc_run(
         &self,
         cnid: u32,
+        fork_type: u8,
         fork: &HfsForkData,
         file_block_idx: u32,
     ) -> HfsResult<(u32, u32)> {
@@ -320,7 +340,7 @@ impl HfsPlusVolume {
                     self.read_btree_node(CNID_EXTENTS_FILE, &self.extents_fork, ext_hdr, node_num)
                 },
                 cnid,
-                FORK_TYPE_DATA,
+                fork_type,
                 cursor,
             )?
             else {
@@ -353,6 +373,17 @@ impl HfsPlusVolume {
         offset: u64,
         dst: &mut [u8],
     ) -> HfsResult<usize> {
+        self.read_fork_range_typed(cnid, FORK_TYPE_DATA, fork, offset, dst)
+    }
+
+    pub fn read_fork_range_typed(
+        &self,
+        cnid: u32,
+        fork_type: u8,
+        fork: &HfsForkData,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> HfsResult<usize> {
         if offset >= fork.logical_size || dst.is_empty() {
             return Ok(0);
         }
@@ -367,7 +398,7 @@ impl HfsPlusVolume {
             let in_blk_off = (cur_off % (bsz as u64)) as usize;
             let chunk = (bsz - in_blk_off).min(max_avail - copied);
 
-            let (alloc_blk, ext_rem) = self.resolve_file_alloc_run(cnid, fork, file_blk)?;
+            let (alloc_blk, ext_rem) = self.resolve_file_alloc_run(cnid, fork_type, fork, file_blk)?;
             let fork_rem = total_fork_blks.saturating_sub(file_blk).max(1);
             let run = ext_rem.min(fork_rem).min(MAX_CLUSTER_READAHEAD_BLOCKS);
             let blk = self.read_alloc_block_cluster(alloc_blk, run)?;
@@ -486,8 +517,10 @@ impl HfsPlusVolume {
                 uid,
                 gid,
                 mode,
+                bsd_user_flags,
                 mtime_hfs,
                 data_fork,
+                resource_fork,
                 ..
             } => {
                 let mtime_unix = (mtime_hfs as i64).saturating_sub(2_082_844_800).max(0);
@@ -506,14 +539,27 @@ impl HfsPlusVolume {
                         kind: HfsNodeKind::Symlink { target },
                     })
                 } else {
+                    let decmpfs_opt = if (bsd_user_flags & xattr_decmpfs::UF_COMPRESSED) != 0 {
+                        self.probe_decmpfs_header(cnid)
+                    } else {
+                        None
+                    };
+                    let (eff_size, is_decmpfs) = match decmpfs_opt {
+                        Some((_, uncomp_sz)) => (uncomp_sz, true),
+                        None => (data_fork.logical_size, false),
+                    };
                     Ok(HfsNodeInfo {
                         cnid,
                         mode,
                         uid,
                         gid,
-                        size: data_fork.logical_size,
+                        size: eff_size,
                         mtime_unix,
-                        kind: HfsNodeKind::RegularFile { data_fork },
+                        kind: HfsNodeKind::RegularFile {
+                            data_fork,
+                            resource_fork,
+                            is_decmpfs,
+                        },
                     })
                 }
             }
@@ -678,28 +724,51 @@ impl HfsPlusVolume {
         Ok(entries)
     }
 
-    /// Reads up to `dst.len()` bytes from regular file `path` at `offset`.
+    /// Reads up to `dst.len()` bytes from regular file `path` at `offset` (transparently decompressing `decmpfs`!).
     pub fn read_file_at(&self, path: &str, offset: u64, dst: &mut [u8]) -> HfsResult<usize> {
         let (_, info) = self.lookup_path(path, true)?;
         match info.kind {
-            HfsNodeKind::RegularFile { ref data_fork } => {
-                self.read_fork_range(info.cnid, data_fork, offset, dst)
+            HfsNodeKind::RegularFile {
+                ref data_fork,
+                ref resource_fork,
+                is_decmpfs,
+            } => {
+                if is_decmpfs {
+                    let full = self.decompress_decmpfs_file(info.cnid, resource_fork)?;
+                    let off = offset as usize;
+                    if off >= full.len() || dst.is_empty() {
+                        return Ok(0);
+                    }
+                    let take = (full.len() - off).min(dst.len());
+                    dst[..take].copy_from_slice(&full[off..off + take]);
+                    Ok(take)
+                } else {
+                    self.read_fork_range(info.cnid, data_fork, offset, dst)
+                }
             }
             HfsNodeKind::Directory { .. } => Err(HfsError::IsADirectory),
             HfsNodeKind::Symlink { .. } => Err(HfsError::NotFound),
         }
     }
 
-    /// Reads an entire regular file into a `Vec<u8>`.
+    /// Reads an entire regular file into a `Vec<u8>` (transparently decompressing `decmpfs`!).
     pub fn read_all(&self, path: &str) -> HfsResult<Vec<u8>> {
         let (_, info) = self.lookup_path(path, true)?;
         match info.kind {
-            HfsNodeKind::RegularFile { ref data_fork } => {
-                let mut out = vec![0u8; data_fork.logical_size as usize];
-                if !out.is_empty() {
-                    let _ = self.read_fork_range(info.cnid, data_fork, 0, &mut out)?;
+            HfsNodeKind::RegularFile {
+                ref data_fork,
+                ref resource_fork,
+                is_decmpfs,
+            } => {
+                if is_decmpfs {
+                    self.decompress_decmpfs_file(info.cnid, resource_fork)
+                } else {
+                    let mut out = vec![0u8; data_fork.logical_size as usize];
+                    if !out.is_empty() {
+                        let _ = self.read_fork_range(info.cnid, data_fork, 0, &mut out)?;
+                    }
+                    Ok(out)
                 }
-                Ok(out)
             }
             HfsNodeKind::Directory { .. } => Err(HfsError::IsADirectory),
             HfsNodeKind::Symlink { .. } => Err(HfsError::NotFound),

@@ -38,7 +38,7 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v6.2.0 Kernel ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v6.3.0 Kernel ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
@@ -206,6 +206,12 @@ echo "open" | /usr/sbin/scutil
 /sbin/route -n get default
 /sbin/ping -c 1 -W 1000 127.0.0.1
 /sbin/ping -c 1 -W 1000 10.0.3.2
+echo "=== [M38-CHECK 6] Firmlinks (/System/Volumes/Data), /sbin/mount, /bin/df -h & /usr/sbin/ioreg ==="
+echo "FIRMLINK_DATA_OK" > /Users/m38_firmlink.txt
+/bin/cat /System/Volumes/Data/Users/m38_firmlink.txt
+/sbin/mount
+/bin/df -h
+/usr/sbin/ioreg -b -n "macOS Base System@2"
 echo "=== [V6-ALL-CHECKS-PASSED] Halting System via /sbin/reboot -q ==="
 /sbin/reboot -q
 GUEST_CMDS
@@ -250,6 +256,9 @@ GUEST_CMDS
         "inet 10.0.3.15" \
         "gateway: 10.0.3.2" \
         "bytes from 10.0.3.2" \
+        "FIRMLINK_DATA_OK" \
+        "/System/Volumes/Data" \
+        "disk0s2" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2

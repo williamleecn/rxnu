@@ -349,7 +349,7 @@ impl XnuSyscallRouter {
             }
 
             SYS_ACCESS | SYS_ACCESS_EXTENDED | SYS_CHMOD | SYS_CHMOD_EXTENDED | SYS_CHOWN
-            | SYS_LCHOWN | SYS_CHFLAGS | SYS_UTIMES => {
+            | SYS_LCHOWN | SYS_CHFLAGS => {
                 let raw_path = proc
                     .task
                     .vm
@@ -360,6 +360,45 @@ impl XnuSyscallRouter {
                 let norm = resolve_cwd_path(&cwd, &raw_path)?;
                 let follow = num != SYS_LCHOWN;
                 let _ = proc.vfs.lookup_ex(&norm, follow)?;
+                Ok(0)
+            }
+            SYS_UTIMES => {
+                let raw_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let cwd = proc.cwd.lock().clone();
+                let norm = resolve_cwd_path(&cwd, &raw_path)?;
+                let mtime_sec = if frame.arg1_rsi != 0 {
+                    let b = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(frame.arg1_rsi, 32)
+                        .map_err(Errno::from_kern_return)?;
+                    i64::from_le_bytes(b[16..24].try_into().unwrap())
+                } else {
+                    rxnu_hal::time::wall_clock_unix_us().0 as i64
+                };
+                proc.vfs.set_path_mtime(&norm, mtime_sec, true)?;
+                Ok(0)
+            }
+            SYS_FUTIMES => {
+                let p = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?;
+                let mtime_sec = if frame.arg1_rsi != 0 {
+                    let b = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(frame.arg1_rsi, 32)
+                        .map_err(Errno::from_kern_return)?;
+                    i64::from_le_bytes(b[16..24].try_into().unwrap())
+                } else {
+                    rxnu_hal::time::wall_clock_unix_us().0 as i64
+                };
+                let _ = proc.vfs.set_path_mtime(&p, mtime_sec, false);
                 Ok(0)
             }
             SYS_FACCESSAT | SYS_FCHMODAT | SYS_FCHOWNAT => {
@@ -380,8 +419,7 @@ impl XnuSyscallRouter {
                 let _ = proc.vfs.lookup_ex(&norm, follow)?;
                 Ok(0)
             }
-            SYS_FCHMOD | SYS_FCHMOD_EXTENDED | SYS_FCHOWN | SYS_FCHFLAGS | SYS_FUTIMES
-            | SYS_FLOCK => Ok(0),
+            SYS_FCHMOD | SYS_FCHMOD_EXTENDED | SYS_FCHOWN | SYS_FCHFLAGS | SYS_FLOCK => Ok(0),
             SYS_FSYNC | SYS_FSYNC_NOCANCEL | SYS_FDATASYNC | SYS_SYNC => {
                 proc.vfs.flush_mounted_volumes()?;
                 Ok(0)
@@ -474,7 +512,7 @@ impl XnuSyscallRouter {
                 let cwd = proc.cwd.lock().clone();
                 let norm = resolve_cwd_path(&cwd, &raw_path)?;
                 let _ = proc.vfs.stat_path_ex(&norm, true)?;
-                let wire = encode_darwin_statfs64();
+                let wire = proc.vfs.statfs_for_path(&norm).encode_statfs64();
                 proc.task
                     .vm
                     .lock()
@@ -483,8 +521,10 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_FSTATFS64 | SYS_FSTATFS => {
-                let _ = proc.fds.lock().stat_fd_ex(frame.arg0_rdi as i32)?;
-                let wire = encode_darwin_statfs64();
+                let fd = frame.arg0_rdi as i32;
+                let _ = proc.fds.lock().stat_fd_ex(fd)?;
+                let p = proc.fds.lock().get_fd_path(fd).unwrap_or_else(|_| String::from("/"));
+                let wire = proc.vfs.statfs_for_path(&p).encode_statfs64();
                 proc.task
                     .vm
                     .lock()
@@ -495,15 +535,18 @@ impl XnuSyscallRouter {
             SYS_GETFSSTAT64 | SYS_GETFSSTAT => {
                 let buf_va = frame.arg0_rdi;
                 let bufsize = frame.arg1_rsi as usize;
-                if buf_va != 0 && bufsize >= 2168 {
-                    let wire = encode_darwin_statfs64();
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(buf_va, &wire)
+                let mounts = proc.vfs.active_mount_entries();
+                if buf_va == 0 {
+                    return Ok(mounts.len() as i64);
+                }
+                let max_items = (bufsize / 2168).min(mounts.len());
+                let mut vm = proc.task.vm.lock();
+                for (i, m) in mounts.iter().take(max_items).enumerate() {
+                    let wire = m.encode_statfs64();
+                    vm.write_user_bytes(buf_va + (i * 2168) as u64, &wire)
                         .map_err(Errno::from_kern_return)?;
                 }
-                Ok(1)
+                Ok(max_items as i64)
             }
 
             SYS_GETATTRLIST => {
@@ -538,13 +581,114 @@ impl XnuSyscallRouter {
                 let _ = proc.vfs.stat_path_ex(&norm, follow)?;
                 Err(Errno::Enotsup)
             }
-            SYS_SETATTRLIST | SYS_FSETATTRLIST | SYS_SETATTRLISTAT | SYS_GETATTRLISTBULK => {
-                Err(Errno::Enotsup)
+            SYS_SETATTRLIST => {
+                let raw_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let cwd = proc.cwd.lock().clone();
+                let norm = resolve_cwd_path(&cwd, &raw_path)?;
+                let follow = (frame.arg4_r8 as u32 & 0x1) == 0;
+                let _ = proc.vfs.stat_path_ex(&norm, follow)?;
+                Ok(0)
             }
+            SYS_FSETATTRLIST => {
+                let _ = proc.fds.lock().stat_fd_ex(frame.arg0_rdi as i32)?;
+                Ok(0)
+            }
+            SYS_SETATTRLISTAT => {
+                let dirfd = frame.arg0_rdi as i32;
+                let raw_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg1_rsi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let norm = resolve_dirfd_path(proc, dirfd, &raw_path)?;
+                let follow = (frame.arg5_r9 as u32 & 0x1) == 0;
+                let _ = proc.vfs.stat_path_ex(&norm, follow)?;
+                Ok(0)
+            }
+            SYS_GETATTRLISTBULK => Err(Errno::Enotsup),
 
-            SYS_GETXATTR | SYS_FGETXATTR => Err(Errno::Enoattr),
-            SYS_FLISTXATTR => Ok(0),
-            SYS_SETXATTR | SYS_FSETXATTR | SYS_REMOVEXATTR | SYS_FREMOVEXATTR => Ok(0),
+            SYS_GETXATTR | SYS_FGETXATTR => {
+                let path = if num == SYS_GETXATTR {
+                    let rp = proc.task.vm.lock().read_user_cstring(frame.arg0_rdi, 1024).map_err(Errno::from_kern_return)?;
+                    let cwd = proc.cwd.lock().clone();
+                    resolve_cwd_path(&cwd, &rp)?
+                } else {
+                    proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?
+                };
+                let attr_name = proc.task.vm.lock().read_user_cstring(frame.arg1_rsi, 128).map_err(Errno::from_kern_return)?;
+                let val_va = frame.arg2_rdx;
+                let cap = frame.arg3_r10 as usize;
+                let pos = frame.arg4_r8 as usize;
+                let opts = frame.arg5_r9 as i32;
+                let data = proc.vfs.get_xattr(&path, &attr_name, opts)?;
+                let slice = if pos < data.len() { &data[pos..] } else { &[] };
+                if val_va == 0 {
+                    return Ok(slice.len() as i64);
+                }
+                if cap < slice.len() {
+                    return Err(Errno::Erange);
+                }
+                if !slice.is_empty() {
+                    proc.task.vm.lock().write_user_bytes(val_va, slice).map_err(Errno::from_kern_return)?;
+                }
+                Ok(slice.len() as i64)
+            }
+            SYS_SETXATTR | SYS_FSETXATTR => {
+                let path = if num == SYS_SETXATTR {
+                    let rp = proc.task.vm.lock().read_user_cstring(frame.arg0_rdi, 1024).map_err(Errno::from_kern_return)?;
+                    let cwd = proc.cwd.lock().clone();
+                    resolve_cwd_path(&cwd, &rp)?
+                } else {
+                    proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?
+                };
+                let attr_name = proc.task.vm.lock().read_user_cstring(frame.arg1_rsi, 128).map_err(Errno::from_kern_return)?;
+                let val_va = frame.arg2_rdx;
+                let sz = (frame.arg3_r10 as usize).min(65536);
+                let opts = frame.arg5_r9 as i32;
+                let val = if sz > 0 && val_va != 0 {
+                    proc.task.vm.lock().read_user_bytes(val_va, sz).map_err(Errno::from_kern_return)?
+                } else {
+                    Vec::new()
+                };
+                proc.vfs.set_xattr(&path, &attr_name, val, opts)?;
+                Ok(0)
+            }
+            SYS_REMOVEXATTR | SYS_FREMOVEXATTR => {
+                let path = if num == SYS_REMOVEXATTR {
+                    let rp = proc.task.vm.lock().read_user_cstring(frame.arg0_rdi, 1024).map_err(Errno::from_kern_return)?;
+                    let cwd = proc.cwd.lock().clone();
+                    resolve_cwd_path(&cwd, &rp)?
+                } else {
+                    proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?
+                };
+                let attr_name = proc.task.vm.lock().read_user_cstring(frame.arg1_rsi, 128).map_err(Errno::from_kern_return)?;
+                let opts = frame.arg2_rdx as i32;
+                proc.vfs.remove_xattr(&path, &attr_name, opts)?;
+                Ok(0)
+            }
+            SYS_FLISTXATTR => {
+                let path = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?;
+                let buf_va = frame.arg1_rsi;
+                let cap = frame.arg2_rdx as usize;
+                let opts = frame.arg3_r10 as i32;
+                let blob = proc.vfs.list_xattrs_nul_blob(&path, opts)?;
+                if buf_va == 0 {
+                    return Ok(blob.len() as i64);
+                }
+                if cap < blob.len() {
+                    return Err(Errno::Erange);
+                }
+                if !blob.is_empty() {
+                    proc.task.vm.lock().write_user_bytes(buf_va, &blob).map_err(Errno::from_kern_return)?;
+                }
+                Ok(blob.len() as i64)
+            }
 
             SYS_PATHCONF | SYS_FPATHCONF => {
                 let name = frame.arg1_rsi as i32;
@@ -614,7 +758,12 @@ impl XnuSyscallRouter {
                         Ok(0)
                     }
                     F_GETPATH | F_GETPATH_NOFIRMLINK => {
-                        let p = proc.fds.lock().get_fd_path(fd)?;
+                        let raw_p = proc.fds.lock().get_fd_path(fd)?;
+                        let p = if cmd == F_GETPATH_NOFIRMLINK {
+                            proc.vfs.getpath_nofirmlink(&raw_p)
+                        } else {
+                            raw_p
+                        };
                         let mut bytes = p.into_bytes();
                         bytes.push(0);
                         proc.task

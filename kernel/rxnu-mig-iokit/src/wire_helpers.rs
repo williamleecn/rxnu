@@ -21,6 +21,11 @@ impl<'a> WireReader<'a> {
         Ok(s)
     }
 
+    #[inline]
+    pub(crate) fn position(&self) -> usize {
+        self.pos
+    }
+
     pub(crate) fn align4(&mut self) {
         self.pos = (self.pos + 3) & !3;
     }

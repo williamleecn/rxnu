@@ -502,7 +502,7 @@ impl RamFs {
             }
         }
         let ino = fnv1a_ino(&norm);
-        let mtime_sec = 1_733_529_600;
+        let mtime_sec = self.effective_mtime(&norm, 1_733_529_600);
         let info = match entry {
             VfsEntry::Directory(_) => VfsStatInfo {
                 mode: 0o040755,

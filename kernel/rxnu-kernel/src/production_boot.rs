@@ -420,7 +420,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v6.2.0 (M37) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v6.3.0 (M38) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -510,6 +510,27 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     }
 
     if mounted_hfs {
+        root_vfs.enable_data_volume_firmlinks();
+        let mut disk0_props = PropMap::new();
+        disk0_props.insert("BSD Name", OsValue::string("disk0s2"));
+        disk0_props.insert("Content", OsValue::string("48465300-0000-11AA-AA11-00306543ECAC"));
+        disk0_props.insert("Size", OsValue::u64(2_147_483_648));
+        disk0_props.insert("Whole", OsValue::Bool(false));
+        disk0_props.insert("Leaf", OsValue::Bool(true));
+        disk0_props.insert("Writable", OsValue::Bool(false));
+        let media0 = rio_kit::RegistryEntry::new("macOS Base System@2", "IOMedia", disk0_props);
+        rio_kit::RegistryEntry::attach_child(registry.root(), media0);
+
+        let mut disk1_props = PropMap::new();
+        disk1_props.insert("BSD Name", OsValue::string("disk1s1"));
+        disk1_props.insert("Content", OsValue::string("7C3457EF-0000-11AA-AA11-00306543ECAC"));
+        disk1_props.insert("Size", OsValue::u64(2_147_483_648));
+        disk1_props.insert("Whole", OsValue::Bool(false));
+        disk1_props.insert("Leaf", OsValue::Bool(true));
+        disk1_props.insert("Writable", OsValue::Bool(true));
+        let media1 = rio_kit::RegistryEntry::new("Macintosh HD - Data@1", "IOMedia", disk1_props);
+        rio_kit::RegistryEntry::attach_child(registry.root(), media1);
+
         provision_basesystem_launchd_overlay(&root_vfs);
         root_vfs.set_interactive_serial_input(true);
     } else {
