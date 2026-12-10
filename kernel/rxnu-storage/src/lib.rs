@@ -32,6 +32,11 @@ pub const APPLE_APFS_PART_TYPE_GUID: [u8; 16] = [
     0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
 ];
 
+/// Mixed-endian wire bytes for Apple HFS+ Partition Type GUID `48465300-0000-11AA-AA11-00306543ECAC`.
+pub const APPLE_HFS_PLUS_PART_TYPE_GUID: [u8; 16] = [
+    0x00, 0x53, 0x46, 0x48, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
     IoError,
@@ -214,6 +219,11 @@ impl GptPartitionInfo {
     #[inline]
     pub fn is_apple_apfs(&self) -> bool {
         self.type_guid == APPLE_APFS_PART_TYPE_GUID
+    }
+
+    #[inline]
+    pub fn is_apple_hfsplus(&self) -> bool {
+        self.type_guid == APPLE_HFS_PLUS_PART_TYPE_GUID
     }
 
     #[inline]

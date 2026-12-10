@@ -65,9 +65,13 @@ pub const MACH_TRAP_IOKIT_USER_CLIENT: u32 = 100;
 pub const MDEP_THREAD_FAST_SET_CTHREAD_SELF64: u32 = 3;
 
 pub const USER_CANONICAL_LIMIT: u64 = 0x0000_8000_0000_0000;
+/// Guard page below `0x0000_8000_0000_0000` mitigating Intel `SYSRETQ` boundary `#GP` (CVE-2012-0217).
+pub const USER_SYSRET_RIP_LIMIT: u64 = 0x0000_7FFF_FFFF_F000;
 pub const USER_CS64_RPL3: u64 = 0x28 | 3;
 pub const USER_DS64_RPL3: u64 = 0x20 | 3;
 pub const USER_RFLAGS_IF_ENABLED: u64 = 0x202;
+/// Allowed user-controlled `RFLAGS` bits (`CF|PF|AF|ZF|SF|TF|DF|OF|AC|ID`); strips `IOPL`, `NT`, `VM`, `VIF`, `VIP`!
+pub const USER_RFLAGS_SAFE_MASK: u64 = 0x0024_0DD5;
 
 pub const DEFAULT_X87_FCW: u16 = 0x037F;
 pub const DEFAULT_SSE_MXCSR: u32 = 0x1F80;

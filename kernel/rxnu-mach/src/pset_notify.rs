@@ -61,9 +61,11 @@ impl AuditToken {
 pub fn build_mach_notify_message(notify_id: i32, arg_u32: u32) -> MachMessage {
     let mut body = Vec::with_capacity(12);
     body.extend_from_slice(&NDR_RECORD_X86_64);
-    body.extend_from_slice(&arg_u32.to_le_bytes());
+    if notify_id != MACH_NOTIFY_SEND_ONCE {
+        body.extend_from_slice(&arg_u32.to_le_bytes());
+    }
     MachMessage {
-        msgh_bits: 0x12, // MACH_MSG_TYPE_MOVE_SEND_ONCE local right
+        msgh_bits: 18u32 << 8, // MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND_ONCE)
         msgh_id: notify_id,
         remote_port: PortName::NULL,
         local_port: PortName::NULL,
@@ -72,6 +74,12 @@ pub fn build_mach_notify_message(notify_id: i32, arg_u32: u32) -> MachMessage {
 }
 
 impl IpcPort {
+    /// Non-destructively restores an unconsumed `QueuedKmsg` to the head of `self.mqueue`
+    /// when `MACH_RCV_LARGE` (`0x4`) probes a message larger than `rcv_limit` (`xnu/osfmk/ipc/ipc_mqueue.c`).
+    pub fn requeue_kmsg_front(&self, qmsg: crate::kmsg::QueuedKmsg) {
+        self.mqueue.lock().push_front(qmsg);
+    }
+
     /// Registers a `MACH_NOTIFY_NO_SENDERS` (`70`) send-once target on `self` (`xnu/osfmk/ipc/ipc_notify.c`).
     /// Returns any superseded notification port. If `send_right_holders == 0` and `mscount == 0` (or `>= make_send_count`),
     /// fires immediately!
@@ -85,11 +93,13 @@ impl IpcPort {
             .lock()
             .replace((Arc::clone(&notify_port), mscount))
             .map(|(p, _)| p);
-        if self.send_right_holders.load(Ordering::Acquire) == 0 {
-            if let Some((np, msc)) = self.no_senders_notify.lock().take() {
+        let cur_msc = self.make_send_count.load(Ordering::Acquire);
+        if self.send_right_holders.load(Ordering::Acquire) == 0 && mscount <= cur_msc {
+            let notify_opt = self.no_senders_notify.lock().take();
+            if let Some((np, msc)) = notify_opt {
                 let _ = np.enqueue_message(build_mach_notify_message(
                     MACH_NOTIFY_NO_SENDERS,
-                    msc.max(1),
+                    cur_msc.max(msc).max(1),
                 ));
             }
         }
@@ -121,9 +131,10 @@ impl IpcPort {
     pub(crate) fn fire_no_senders_if_registered(&self) {
         let taken = self.no_senders_notify.lock().take();
         if let Some((np, msc)) = taken {
+            let cur_msc = self.make_send_count.load(Ordering::Acquire);
             let _ = np.enqueue_message(build_mach_notify_message(
                 MACH_NOTIFY_NO_SENDERS,
-                msc.max(1),
+                cur_msc.max(msc).max(1),
             ));
         }
     }
@@ -257,10 +268,32 @@ impl IpcSpace {
 
     /// Dequeues one message from a receive port OR round-robins across members of a Port Set,
     /// returning `(MachMessage, actual_member_port_name, port_context)`!
+    pub fn get_pset_members(&self, pset: PortName) -> Result<Vec<u32>, KernReturn> {
+        let idx = pset.slot_index().ok_or(KernReturn::InvalidName)?;
+        let slot = self.slots.get(idx).ok_or(KernReturn::InvalidName)?;
+        if slot.generation != pset.generation() {
+            return Err(KernReturn::InvalidName);
+        }
+        let ent = slot.entry.as_ref().ok_or(KernReturn::InvalidName)?;
+        if !ent.is_port_set {
+            return Err(KernReturn::InvalidRight);
+        }
+        Ok(ent.pset_members.iter().map(|m| m.raw()).collect())
+    }
+
     pub fn try_recv_from_port_or_pset(
         &mut self,
         recv_or_pset: PortName,
     ) -> Result<Option<(MachMessage, PortName, u64)>, KernReturn> {
+        Ok(self
+            .try_recv_kmsg_from_port_or_pset(recv_or_pset)?
+            .map(|(q, pn, ctx)| (q.msg, pn, ctx)))
+    }
+
+    pub fn try_recv_kmsg_from_port_or_pset(
+        &mut self,
+        recv_or_pset: PortName,
+    ) -> Result<Option<(crate::kmsg::QueuedKmsg, PortName, u64)>, KernReturn> {
         let idx = recv_or_pset.slot_index().ok_or(KernReturn::InvalidName)?;
         let (is_pset, members, cursor) = {
             let slot = self.slots.get(idx).ok_or(KernReturn::InvalidName)?;
@@ -300,17 +333,17 @@ impl IpcSpace {
             if !m_ent.has_receive {
                 continue;
             }
-            if let Some(mut msg) = m_ent.port.dequeue_message() {
+            if let Some(mut qmsg) = m_ent.port.dequeue_kmsg() {
                 let ctx = m_ent.port.context();
-                if msg.remote_port == PortName::NULL {
-                    msg.remote_port = m_name;
+                if qmsg.msg.remote_port == PortName::NULL {
+                    qmsg.msg.remote_port = m_name;
                 }
                 if is_pset {
                     if let Some(ref mut p_ent) = self.slots[idx].entry {
                         p_ent.pset_rr_cursor = (m_pos + 1) % n;
                     }
                 }
-                return Ok(Some((msg, m_name, ctx)));
+                return Ok(Some((qmsg, m_name, ctx)));
             }
         }
         Ok(None)
@@ -342,5 +375,66 @@ impl IpcSpace {
             }
         }
         Ok(None)
+    }
+
+    /// XNU `ipc_right_destruct` (`#25 _kernelrpc_mach_port_destruct_trap`):
+    /// Atomically destroys the receive right on `name` (removing it from any port sets)
+    /// and applies `srdelta` (`<= 0`) to `send_urefs` without firing a bogus `SEND_ONCE` to self.
+    pub fn destruct_port(&mut self, name: PortName, srdelta: i32) -> Result<(), KernReturn> {
+        let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
+        let had_receive = {
+            let slot = self.slots.get_mut(idx).ok_or(KernReturn::InvalidName)?;
+            if slot.generation != name.generation() {
+                return Err(KernReturn::InvalidName);
+            }
+            let entry = slot.entry.as_mut().ok_or(KernReturn::InvalidName)?;
+            let was_rcv = entry.has_receive;
+            if entry.has_receive {
+                entry.has_receive = false;
+                entry.port.mark_receive_dead_and_notify();
+            }
+            if srdelta < 0 && entry.send_urefs > 0 {
+                let sub = ((-srdelta) as u32).min(entry.send_urefs);
+                entry.send_urefs -= sub;
+                if entry.send_urefs == 0 {
+                    entry.port.dec_senders();
+                }
+            }
+            if entry.send_urefs == 0
+                && entry.send_once_urefs == 0
+                && !entry.has_receive
+                && !entry.is_port_set
+            {
+                slot.entry = None;
+                self.free_slots.push(idx);
+            }
+            was_rcv
+        };
+        if had_receive {
+            for slot in &mut self.slots {
+                if let Some(ref mut pset_ent) = slot.entry {
+                    if pset_ent.is_port_set {
+                        pset_ent.pset_members.retain(|&m| m != name);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when `recv_or_pset` names a live receive right or port set in this `IpcSpace`.
+    pub fn is_active_receive_or_pset(&self, recv_or_pset: PortName) -> bool {
+        let Some(idx) = recv_or_pset.slot_index() else {
+            return false;
+        };
+        let Some(slot) = self.slots.get(idx) else {
+            return false;
+        };
+        if slot.generation != recv_or_pset.generation() {
+            return false;
+        }
+        slot.entry
+            .as_ref()
+            .map_or(false, |e| e.is_port_set || e.has_receive)
     }
 }

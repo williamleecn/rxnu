@@ -69,9 +69,12 @@ pub struct BsdProcess {
     pub pid: u32,
     pub ppid: u32,
     pub uid: u32,
+    pub ruid: AtomicU32,
+    pub suid: AtomicU32,
     pub euid: Arc<AtomicU32>,
     pub gid: Arc<AtomicU32>,
     pub egid: AtomicU32,
+    pub sgid: AtomicU32,
     pub slot: u64,
     pub task: Arc<MachTaskContext>,
     pub vfs: Arc<RamFs>,
@@ -142,13 +145,19 @@ impl BsdProcess {
             Arc::clone(&cmdline_args),
             &signals,
         );
+        vfs.set_registered_task(pid, &task);
+        let init_wkq = KqueueInstance::new();
+        vfs.register_kqueue_watcher(&init_wkq);
         Arc::new(Self {
             pid,
             ppid,
             uid,
+            ruid: AtomicU32::new(uid),
+            suid: AtomicU32::new(uid),
             euid,
             gid,
             egid: AtomicU32::new(init_gid),
+            sgid: AtomicU32::new(init_gid),
             slot,
             task,
             fds: IrqSpinLock::new(FdTable::new_with_stdio(Arc::clone(&vfs))),
@@ -168,7 +177,7 @@ impl BsdProcess {
             host_self_port,
             task_self_port,
             thread_self_port,
-            workq_kqueue: IrqSpinLock::new(KqueueInstance::new()),
+            workq_kqueue: IrqSpinLock::new(init_wkq),
             workloop_kqueues: IrqSpinLock::new(BTreeMap::new()),
             threads: IrqSpinLock::new(vec![BsdThreadMeta {
                 tid: ((pid as u64) << 16) | 1,
@@ -187,19 +196,38 @@ impl BsdProcess {
         vfs: Arc<RamFs>,
         use_hardware_pmap: bool,
     ) -> Arc<Self> {
+        Self::spawn_new_with_ppid(pid, 1, uid, vfs, use_hardware_pmap)
+    }
+
+    pub fn spawn_new_with_ppid(
+        pid: u32,
+        ppid: u32,
+        uid: u32,
+        vfs: Arc<RamFs>,
+        use_hardware_pmap: bool,
+    ) -> Arc<Self> {
         let slot = vfs.alloc_proc_slot();
         if use_hardware_pmap {
             vfs.shared_region_vm.lock().set_use_hardware_pmap(true);
         }
         let task = MachTaskContext::new_with_slot(pid, uid, use_hardware_pmap, slot);
-        Self::from_task(pid, 1, uid, slot, vfs, task)
+        Self::from_task(pid, ppid, uid, slot, vfs, task)
     }
 
     /// Spawns a process with its own dedicated hardware `CR3` 4-level page table (`UserPmap`).
     pub fn spawn_isolated_cr3(pid: u32, uid: u32, vfs: Arc<RamFs>) -> BsdResult<Arc<Self>> {
+        Self::spawn_isolated_cr3_with_ppid(pid, 1, uid, vfs)
+    }
+
+    pub fn spawn_isolated_cr3_with_ppid(
+        pid: u32,
+        ppid: u32,
+        uid: u32,
+        vfs: Arc<RamFs>,
+    ) -> BsdResult<Arc<Self>> {
         vfs.shared_region_vm.lock().set_use_hardware_pmap(true);
         let task = MachTaskContext::new_isolated_cr3(pid, uid).map_err(Errno::from_kern_return)?;
-        Ok(Self::from_task(pid, 1, uid, 0, vfs, task))
+        Ok(Self::from_task(pid, ppid, uid, 0, vfs, task))
     }
 
     /// Clones this `BsdProcess` via hardware Copy-on-Write (`fork` `#2`), sharing all writable
@@ -209,9 +237,12 @@ impl BsdProcess {
             .task
             .fork_cow_from(child_pid)
             .map_err(Errno::from_kern_return)?;
+        let cur_ruid = self.ruid.load(Ordering::Acquire);
+        let cur_suid = self.suid.load(Ordering::Acquire);
         let cur_uid = self.euid.load(Ordering::Acquire);
         let cur_gid = self.gid.load(Ordering::Acquire);
         let cur_egid = self.egid.load(Ordering::Acquire);
+        let cur_sgid = self.sgid.load(Ordering::Acquire);
         let (hp, tp, thp) = {
             let mut ipc = child_task.ipc.lock();
             let h = ipc
@@ -256,14 +287,20 @@ impl BsdProcess {
             Arc::clone(&child_argv),
             &cloned_sigs,
         );
+        self.vfs.set_registered_task(child_pid, &child_task);
+        self.vfs
+            .broadcast_proc_kevent(self.pid, crate::kqueue::NOTE_FORK, child_pid as i64);
 
         Ok(Arc::new(Self {
             pid: child_pid,
             ppid: self.pid,
-            uid: cur_uid,
+            uid: cur_ruid,
+            ruid: AtomicU32::new(cur_ruid),
+            suid: AtomicU32::new(cur_suid),
             euid: child_euid,
             gid: child_gid,
             egid: AtomicU32::new(cur_egid),
+            sgid: AtomicU32::new(cur_sgid),
             slot: self.slot,
             task: child_task,
             vfs: Arc::clone(&self.vfs),
@@ -283,7 +320,11 @@ impl BsdProcess {
             host_self_port: hp,
             task_self_port: tp,
             thread_self_port: thp,
-            workq_kqueue: IrqSpinLock::new(KqueueInstance::new()),
+            workq_kqueue: {
+                let wkq = KqueueInstance::new();
+                self.vfs.register_kqueue_watcher(&wkq);
+                IrqSpinLock::new(wkq)
+            },
             workloop_kqueues: IrqSpinLock::new(BTreeMap::new()),
             threads: IrqSpinLock::new(vec![BsdThreadMeta {
                 tid: ((child_pid as u64) << 16) | 1,
@@ -367,12 +408,19 @@ impl BsdProcess {
             let _ = parse_macho64_from_source(&unwrapped_probe)?;
         }
 
+        self.fds.lock().close_cloexec_on_exec();
+        self.signals.lock().reset_for_exec();
         self.task.vm.lock().reset_for_execve();
         *self.cthread_tls_base.lock() = 0;
         *self.pthread_reg.lock() = PthreadRegistration::default();
-        *self.workq_kqueue.lock() = KqueueInstance::new();
+        let new_wkq = KqueueInstance::new();
+        self.vfs.register_kqueue_watcher(&new_wkq);
+        *self.workq_kqueue.lock() = new_wkq;
         self.workloop_kqueues.lock().clear();
-        self.execve_from_vfs(exec_path, argv, envp)
+        let launch = self.execve_from_vfs(exec_path, argv, envp)?;
+        self.vfs
+            .broadcast_proc_kevent(self.pid, crate::kqueue::NOTE_EXEC, 0);
+        Ok(launch)
     }
 
     pub fn execve_from_vfs(

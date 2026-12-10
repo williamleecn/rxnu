@@ -7,6 +7,7 @@ use crate::{KernReturn, PortName};
 use alloc::vec::Vec;
 
 pub const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
+pub const MACH_MSG_TYPE_MOVE_RECEIVE: u8 = 16;
 pub const MACH_MSG_TYPE_MOVE_SEND: u8 = 17;
 pub const MACH_MSG_TYPE_MOVE_SEND_ONCE: u8 = 18;
 pub const MACH_MSG_TYPE_COPY_SEND: u8 = 19;
@@ -15,6 +16,7 @@ pub const MACH_MSG_TYPE_MAKE_SEND_ONCE: u8 = 21;
 
 pub const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
 pub const MACH_MSG_OOL_DESCRIPTOR: u8 = 1;
+pub const MACH_MSG_OOL_PORTS_DESCRIPTOR: u8 = 2;
 pub const MACH_MSG_PHYSICAL_COPY: u8 = 0;
 pub const MACH_MSG_VIRTUAL_COPY: u8 = 1;
 

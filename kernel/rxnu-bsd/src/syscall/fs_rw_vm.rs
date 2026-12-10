@@ -1,0 +1,407 @@
+//! Darwin File I/O (`read`/`write`/`pread`/`pwrite`/`lseek`/`close`), `select`/`poll`, and VM (`munmap`/`mprotect`) Syscalls.
+
+use super::*;
+
+impl XnuSyscallRouter {
+    pub(super) fn try_handle_fs_rw_vm_syscall(
+        &self,
+        proc: &Arc<BsdProcess>,
+        num: u32,
+        frame: &SyscallFrame,
+        _stats: &mut SyscallStats,
+        _is_native: bool,
+    ) -> Option<BsdResult<i64>> {
+        let mut handled = true;
+        let res: BsdResult<i64> = (|| {
+            match num {
+            SYS_SELECT | SYS_SELECT_NOCANCEL | SYS_PSELECT | SYS_PSELECT_NOCANCEL => {
+                let is_p = num == SYS_PSELECT || num == SYS_PSELECT_NOCANCEL;
+                let (mut ready, wait_ns) = self.evaluate_select(proc, frame, is_p, false)?;
+                if ready == 0 && wait_ns > 0 {
+                    let deadline = monotonic_ns().saturating_add(wait_ns);
+                    while monotonic_ns() < deadline {
+                        pump_hw_network_io();
+                        if proc.signals.lock().has_deliverable_signal() {
+                            return Err(Errno::Eintr);
+                        }
+                        let (r_now, _) = self.evaluate_select(proc, frame, is_p, false)?;
+                        if r_now > 0 {
+                            return Ok(r_now);
+                        }
+                        rxnu_hal::arch::wait_for_interrupt_once();
+                    }
+                    let (r_final, _) = self.evaluate_select(proc, frame, is_p, true)?;
+                    ready = r_final;
+                }
+                Ok(ready)
+            }
+
+            SYS_POLL | SYS_POLL_NOCANCEL => {
+                let (mut ready, wait_ns) = self.evaluate_poll(proc, frame)?;
+                if ready == 0 && wait_ns > 0 {
+                    let deadline = monotonic_ns().saturating_add(wait_ns);
+                    while monotonic_ns() < deadline {
+                        pump_hw_network_io();
+                        if proc.signals.lock().has_deliverable_signal() {
+                            return Err(Errno::Eintr);
+                        }
+                        let (r_now, _) = self.evaluate_poll(proc, frame)?;
+                        if r_now > 0 {
+                            ready = r_now;
+                            break;
+                        }
+                        rxnu_hal::arch::wait_for_interrupt_once();
+                    }
+                }
+                Ok(ready)
+            }
+
+            SYS_CLOSE | SYS_CLOSE_NOCANCEL => {
+                proc.fds.lock().close(frame.arg0_rdi as i32)?;
+                pump_hw_network_io();
+                Ok(0)
+            }
+            SYS_GUARDED_CLOSE_NP => {
+                let guard_id = if frame.arg1_rsi != 0 {
+                    let gb = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(frame.arg1_rsi, 8)
+                        .map_err(Errno::from_kern_return)?;
+                    u64::from_le_bytes(gb.try_into().unwrap())
+                } else {
+                    0
+                };
+                proc.fds
+                    .lock()
+                    .guarded_close(frame.arg0_rdi as i32, guard_id)?;
+                pump_hw_network_io();
+                Ok(0)
+            }
+
+            SYS_READ | SYS_READ_NOCANCEL => {
+                pump_hw_network_io();
+                let fd = frame.arg0_rdi as i32;
+                let ubuf = frame.arg1_rsi;
+                let len = (frame.arg2_rdx as usize).min(65536);
+                let mut kbuf = vec![0u8; len];
+                let n = proc.fds.lock().read(fd, &mut kbuf)?;
+                if n > 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(ubuf, &kbuf[..n])
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(n as i64)
+            }
+
+            SYS_READV | SYS_READV_NOCANCEL => {
+                pump_hw_network_io();
+                let fd = frame.arg0_rdi as i32;
+                let iov_va = frame.arg1_rsi;
+                let iovcnt = (frame.arg2_rdx as usize).min(64);
+                let raw_iov = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(iov_va, iovcnt * 16)
+                    .map_err(Errno::from_kern_return)?;
+                let mut total = 0usize;
+                for chunk in raw_iov.chunks_exact(16) {
+                    let base = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                    let ilen = (u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize)
+                        .min(65536);
+                    if ilen == 0 {
+                        continue;
+                    }
+                    let mut kbuf = vec![0u8; ilen];
+                    match proc.fds.lock().read(fd, &mut kbuf) {
+                        Ok(n) => {
+                            if n > 0 {
+                                proc.task
+                                    .vm
+                                    .lock()
+                                    .write_user_bytes(base, &kbuf[..n])
+                                    .map_err(Errno::from_kern_return)?;
+                                total += n;
+                            }
+                            if n < ilen {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if total > 0 {
+                                break;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(total as i64)
+            }
+
+            SYS_WRITE | SYS_WRITE_NOCANCEL | SYS_GUARDED_WRITE_NP => {
+                let fd = frame.arg0_rdi as i32;
+                let (ubuf, len) = if num == SYS_GUARDED_WRITE_NP {
+                    (frame.arg2_rdx, (frame.arg3_r10 as usize).min(65536))
+                } else {
+                    (frame.arg1_rsi, (frame.arg2_rdx as usize).min(65536))
+                };
+                let kbuf = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(ubuf, len)
+                    .map_err(Errno::from_kern_return)?;
+                let n = match proc.fds.lock().write(fd, &kbuf) {
+                    Ok(v) => v,
+                    Err(Errno::Epipe) => {
+                        let _ = proc.signals.lock().post_signal(crate::signal::SIGPIPE);
+                        return Err(Errno::Epipe);
+                    }
+                    Err(e) => return Err(e),
+                };
+                pump_hw_network_io();
+                Ok(n as i64)
+            }
+
+            SYS_WRITEV | SYS_WRITEV_NOCANCEL | SYS_GUARDED_WRITEV_NP => {
+                let fd = frame.arg0_rdi as i32;
+                let (iov_va, iovcnt) = if num == SYS_GUARDED_WRITEV_NP {
+                    (frame.arg2_rdx, (frame.arg3_r10 as usize).min(64))
+                } else {
+                    (frame.arg1_rsi, (frame.arg2_rdx as usize).min(64))
+                };
+                let raw_iov = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(iov_va, iovcnt * 16)
+                    .map_err(Errno::from_kern_return)?;
+                let mut total = 0usize;
+                for chunk in raw_iov.chunks_exact(16) {
+                    let base = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                    let ilen = (u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize)
+                        .min(65536);
+                    if ilen == 0 {
+                        continue;
+                    }
+                    let kbuf = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(base, ilen)
+                        .map_err(Errno::from_kern_return)?;
+                    let n = match proc.fds.lock().write(fd, &kbuf) {
+                        Ok(v) => v,
+                        Err(Errno::Epipe) => {
+                            let _ = proc.signals.lock().post_signal(crate::signal::SIGPIPE);
+                            if total > 0 {
+                                break;
+                            }
+                            return Err(Errno::Epipe);
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    total += n;
+                    if n < ilen {
+                        break;
+                    }
+                }
+                pump_hw_network_io();
+                Ok(total as i64)
+            }
+
+            SYS_LSEEK => {
+                let pos = proc.fds.lock().lseek(
+                    frame.arg0_rdi as i32,
+                    frame.arg1_rsi as i64,
+                    frame.arg2_rdx as i32,
+                )?;
+                Ok(pos as i64)
+            }
+
+            SYS_MUNMAP => {
+                let addr = frame.arg0_rdi;
+                let len = frame.arg1_rsi as usize;
+                if len == 0 {
+                    return Err(Errno::Einval);
+                }
+                let start = addr & !0xFFFu64;
+                let end = (addr.saturating_add(len as u64).saturating_add(0xFFF)) & !0xFFFu64;
+                proc.task
+                    .vm
+                    .lock()
+                    .unmap_range(start, (end - start) as usize)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(0)
+            }
+
+            SYS_MPROTECT => {
+                let addr = frame.arg0_rdi;
+                let len = frame.arg1_rsi;
+                if len == 0 {
+                    return Ok(0);
+                }
+                let start = addr & !0xFFFu64;
+                let end = (addr.saturating_add(len).saturating_add(0xFFF)) & !0xFFFu64;
+                let prot = VmProt::from_mach_prot((frame.arg2_rdx as i32) & 0x07)
+                    .map_err(Errno::from_kern_return)?;
+                proc.task
+                    .vm
+                    .lock()
+                    .mprotect_region(start, (end - start) as usize, prot)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(0)
+            }
+
+            SYS_MADVISE | SYS_MINCORE | SYS_MLOCK | SYS_MUNLOCK | SYS_MLOCKALL
+            | SYS_MUNLOCKALL | SYS_MINHERIT => Ok(0),
+            SYS_MSYNC | SYS_MSYNC_NOCANCEL => {
+                proc.vfs.flush_mounted_volumes()?;
+                Ok(0)
+            }
+
+            SYS_FTRUNCATE => {
+                proc.fds
+                    .lock()
+                    .ftruncate(frame.arg0_rdi as i32, frame.arg1_rsi as usize)?;
+                Ok(0)
+            }
+            SYS_TRUNCATE => {
+                let raw_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let cwd = proc.cwd.lock().clone();
+                let path = resolve_cwd_path(&cwd, &raw_path)?;
+                let fd = proc.fds.lock().open(&path, 0x0002)?;
+                let res = proc.fds.lock().ftruncate(fd, frame.arg1_rsi as usize);
+                let _ = proc.fds.lock().close(fd);
+                res?;
+                Ok(0)
+            }
+
+            SYS_PREAD | SYS_PREAD_NOCANCEL => {
+                let fd = frame.arg0_rdi as i32;
+                let ubuf = frame.arg1_rsi;
+                let len = (frame.arg2_rdx as usize).min(65536);
+                let off = frame.arg3_r10 as usize;
+                let mut kbuf = vec![0u8; len];
+                let n = proc.fds.lock().pread(fd, &mut kbuf, off)?;
+                if n > 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(ubuf, &kbuf[..n])
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(n as i64)
+            }
+
+            SYS_PWRITE | SYS_PWRITE_NOCANCEL | SYS_GUARDED_PWRITE_NP => {
+                let fd = frame.arg0_rdi as i32;
+                let (ubuf, len, off) = if num == SYS_GUARDED_PWRITE_NP {
+                    (
+                        frame.arg2_rdx,
+                        (frame.arg3_r10 as usize).min(65536),
+                        frame.arg4_r8 as usize,
+                    )
+                } else {
+                    (
+                        frame.arg1_rsi,
+                        (frame.arg2_rdx as usize).min(65536),
+                        frame.arg3_r10 as usize,
+                    )
+                };
+                let kbuf = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(ubuf, len)
+                    .map_err(Errno::from_kern_return)?;
+                let n = proc.fds.lock().pwrite(fd, &kbuf, off)?;
+                Ok(n as i64)
+            }
+
+            SYS_PREADV | SYS_PREADV_NOCANCEL => {
+                let fd = frame.arg0_rdi as i32;
+                let iov_va = frame.arg1_rsi;
+                let iovcnt = (frame.arg2_rdx as usize).min(64);
+                let mut off = frame.arg3_r10 as usize;
+                let raw_iov = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(iov_va, iovcnt * 16)
+                    .map_err(Errno::from_kern_return)?;
+                let mut total = 0usize;
+                for chunk in raw_iov.chunks_exact(16) {
+                    let base = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                    let ilen = (u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize)
+                        .min(65536);
+                    if ilen == 0 {
+                        continue;
+                    }
+                    let mut kbuf = vec![0u8; ilen];
+                    let n = proc.fds.lock().pread(fd, &mut kbuf, off)?;
+                    if n > 0 {
+                        proc.task
+                            .vm
+                            .lock()
+                            .write_user_bytes(base, &kbuf[..n])
+                            .map_err(Errno::from_kern_return)?;
+                        off += n;
+                        total += n;
+                    }
+                    if n < ilen {
+                        break;
+                    }
+                }
+                Ok(total as i64)
+            }
+            SYS_PWRITEV | SYS_PWRITEV_NOCANCEL => {
+                let fd = frame.arg0_rdi as i32;
+                let iov_va = frame.arg1_rsi;
+                let iovcnt = (frame.arg2_rdx as usize).min(64);
+                let mut off = frame.arg3_r10 as usize;
+                let raw_iov = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(iov_va, iovcnt * 16)
+                    .map_err(Errno::from_kern_return)?;
+                let mut total = 0usize;
+                for chunk in raw_iov.chunks_exact(16) {
+                    let base = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                    let ilen = (u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize)
+                        .min(65536);
+                    if ilen == 0 {
+                        continue;
+                    }
+                    let kbuf = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(base, ilen)
+                        .map_err(Errno::from_kern_return)?;
+                    let n = proc.fds.lock().pwrite(fd, &kbuf, off)?;
+                    off += n;
+                    total += n;
+                }
+                Ok(total as i64)
+            }
+
+                _ => {
+                    handled = false;
+                    Ok(0)
+                }
+            }
+        })();
+        if handled { Some(res) } else { None }
+    }
+}

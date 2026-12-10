@@ -25,37 +25,122 @@ impl XnuSyscallRouter {
             SYS_GETPID => Ok(proc.pid as i64),
             SYS_GETPPID => Ok(proc.ppid as i64),
             SYS_THREAD_SELFID_BSD => Ok(self.current_active_tid().unwrap_or_else(|| proc.main_tid()) as i64),
-            SYS_GETUID => Ok(proc.uid as i64),
+            SYS_GETUID => Ok(proc.ruid.load(Ordering::Acquire) as i64),
             SYS_GETEUID => Ok(proc.euid.load(Ordering::Acquire) as i64),
             SYS_GETGID => Ok(proc.gid.load(Ordering::Acquire) as i64),
             SYS_GETEGID => Ok(proc.egid.load(Ordering::Acquire) as i64),
-            SYS_SETUID | SYS_SETEUID => {
-                proc.euid.store(frame.arg0_rdi as u32, Ordering::Release);
-                Ok(0)
+            SYS_SETUID => {
+                let target = frame.arg0_rdi as u32;
+                let cur_euid = proc.euid.load(Ordering::Acquire);
+                let cur_ruid = proc.ruid.load(Ordering::Acquire);
+                let cur_suid = proc.suid.load(Ordering::Acquire);
+                if cur_euid == 0 {
+                    proc.ruid.store(target, Ordering::Release);
+                    proc.euid.store(target, Ordering::Release);
+                    proc.suid.store(target, Ordering::Release);
+                    Ok(0)
+                } else if target == cur_ruid || target == cur_suid || target == cur_euid {
+                    proc.euid.store(target, Ordering::Release);
+                    Ok(0)
+                } else {
+                    Err(Errno::Eperm)
+                }
+            }
+            SYS_SETEUID => {
+                let target = frame.arg0_rdi as u32;
+                let cur_euid = proc.euid.load(Ordering::Acquire);
+                let cur_ruid = proc.ruid.load(Ordering::Acquire);
+                let cur_suid = proc.suid.load(Ordering::Acquire);
+                if cur_euid == 0 || target == cur_ruid || target == cur_suid || target == cur_euid {
+                    proc.euid.store(target, Ordering::Release);
+                    Ok(0)
+                } else {
+                    Err(Errno::Eperm)
+                }
             }
             SYS_SETREUID => {
-                let euid = frame.arg1_rsi as u32;
-                if euid != u32::MAX {
-                    proc.euid.store(euid, Ordering::Release);
+                let ruid_req = frame.arg0_rdi as u32;
+                let euid_req = frame.arg1_rsi as u32;
+                let cur_euid = proc.euid.load(Ordering::Acquire);
+                let cur_ruid = proc.ruid.load(Ordering::Acquire);
+                let cur_suid = proc.suid.load(Ordering::Acquire);
+                if cur_euid != 0 {
+                    if ruid_req != u32::MAX && ruid_req != cur_ruid && ruid_req != cur_euid {
+                        return Err(Errno::Eperm);
+                    }
+                    if euid_req != u32::MAX
+                        && euid_req != cur_ruid
+                        && euid_req != cur_euid
+                        && euid_req != cur_suid
+                    {
+                        return Err(Errno::Eperm);
+                    }
+                }
+                if ruid_req != u32::MAX {
+                    proc.ruid.store(ruid_req, Ordering::Release);
+                }
+                if euid_req != u32::MAX {
+                    proc.euid.store(euid_req, Ordering::Release);
+                    if ruid_req != u32::MAX {
+                        proc.suid.store(euid_req, Ordering::Release);
+                    }
                 }
                 Ok(0)
             }
-            SYS_SETGID | SYS_SETEGID => {
+            SYS_SETGID => {
                 let g = frame.arg0_rdi as u32;
-                if num == SYS_SETGID {
+                let cur_euid = proc.euid.load(Ordering::Acquire);
+                let cur_rgid = proc.gid.load(Ordering::Acquire);
+                let cur_egid = proc.egid.load(Ordering::Acquire);
+                let cur_sgid = proc.sgid.load(Ordering::Acquire);
+                if cur_euid == 0 {
                     proc.gid.store(g, Ordering::Release);
+                    proc.egid.store(g, Ordering::Release);
+                    proc.sgid.store(g, Ordering::Release);
+                    Ok(0)
+                } else if g == cur_rgid || g == cur_sgid || g == cur_egid {
+                    proc.egid.store(g, Ordering::Release);
+                    Ok(0)
+                } else {
+                    Err(Errno::Eperm)
                 }
-                proc.egid.store(g, Ordering::Release);
-                Ok(0)
+            }
+            SYS_SETEGID => {
+                let g = frame.arg0_rdi as u32;
+                let cur_euid = proc.euid.load(Ordering::Acquire);
+                let cur_rgid = proc.gid.load(Ordering::Acquire);
+                let cur_egid = proc.egid.load(Ordering::Acquire);
+                let cur_sgid = proc.sgid.load(Ordering::Acquire);
+                if cur_euid == 0 || g == cur_rgid || g == cur_sgid || g == cur_egid {
+                    proc.egid.store(g, Ordering::Release);
+                    Ok(0)
+                } else {
+                    Err(Errno::Eperm)
+                }
             }
             SYS_SETREGID => {
                 let rg = frame.arg0_rdi as u32;
                 let eg = frame.arg1_rsi as u32;
+                let cur_euid = proc.euid.load(Ordering::Acquire);
+                let cur_rgid = proc.gid.load(Ordering::Acquire);
+                let cur_egid = proc.egid.load(Ordering::Acquire);
+                let cur_sgid = proc.sgid.load(Ordering::Acquire);
+                if cur_euid != 0 {
+                    if rg != u32::MAX && rg != cur_rgid && rg != cur_egid {
+                        return Err(Errno::Eperm);
+                    }
+                    if eg != u32::MAX && eg != cur_rgid && eg != cur_egid && eg != cur_sgid {
+                        return Err(Errno::Eperm);
+                    }
+                }
                 if rg != u32::MAX {
                     proc.gid.store(rg, Ordering::Release);
                 }
                 if eg != u32::MAX {
                     proc.egid.store(eg, Ordering::Release);
+                    if rg != u32::MAX {
+                        proc.sgid.store(eg, Ordering::Release);
+                    }
                 }
                 Ok(0)
             }
@@ -75,12 +160,13 @@ impl XnuSyscallRouter {
                 }
                 Ok(1)
             }
-            SYS_SETGROUPS
-            | SYS_INITGROUPS
-            | SYS_SETTID
-            | SYS_SETSGROUPS
-            | SYS_SETWGROUPS
-            | SYS_SETTID_WITH_PID => Ok(0),
+            SYS_SETGROUPS | SYS_INITGROUPS => {
+                if proc.euid.load(Ordering::Acquire) != 0 {
+                    return Err(Errno::Eperm);
+                }
+                Ok(0)
+            }
+            SYS_SETTID | SYS_SETSGROUPS | SYS_SETWGROUPS | SYS_SETTID_WITH_PID => Ok(0),
             SYS_GETTID => {
                 if frame.arg0_rdi != 0 {
                     let _ = proc.task.vm.lock().write_user_bytes(
@@ -110,7 +196,12 @@ impl XnuSyscallRouter {
                 }
                 Ok(0)
             }
-            SYS_SETLOGIN => Ok(0),
+            SYS_SETLOGIN => {
+                if proc.euid.load(Ordering::Acquire) != 0 {
+                    return Err(Errno::Eperm);
+                }
+                Ok(0)
+            }
             SYS_UMASK | SYS_UMASK_EXTENDED => Ok(0o022),
             SYS_GETDTABLESIZE => Ok(1024),
             SYS_SETPRIORITY | SYS_GETPRIORITY => Ok(0),
@@ -254,26 +345,21 @@ impl XnuSyscallRouter {
                     .map_err(Errno::from_kern_return)?;
                 let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap()).max(0) as u64;
                 let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap()).max(0) as u64;
-                let wait_ns = (sec * 1_000_000_000 + nsec).min(50_000_000);
+                let wait_ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
                 let deadline = monotonic_ns().saturating_add(wait_ns);
-                while monotonic_ns() < deadline {
-                    pump_hw_network_io();
-                    core::hint::spin_loop();
+                if crate::sched::sleep_until_deadline_or_signal(deadline, proc) {
+                    return Err(Errno::Eintr);
                 }
                 Ok(0)
             }
 
             SYS_SEMWAIT_SIGNAL | SYS_SEMWAIT_SIGNAL_NOCANCEL => {
                 let sec = (frame.arg4_r8 as i64).max(0) as u64;
-                let nsec = (frame.arg5_r9 as i64).max(0) as u64;
-                let wait_ns = sec
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(nsec)
-                    .min(20_000_000);
+                let nsec = (frame.arg5_r9 as i32).max(0) as u64;
+                let wait_ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
                 let deadline = monotonic_ns().saturating_add(wait_ns);
-                while monotonic_ns() < deadline {
-                    pump_hw_network_io();
-                    core::hint::spin_loop();
+                if crate::sched::sleep_until_deadline_or_signal(deadline, proc) {
+                    return Err(Errno::Eintr);
                 }
                 Ok(0)
             }
@@ -364,6 +450,7 @@ impl XnuSyscallRouter {
                     return write_sysctl_output(proc, oldp, oldlenp, &oid_bytes, false);
                 }
 
+                apply_sysctl_write_if_any(proc, &mib, newp, newlen);
                 let (val_bytes, is_num) = evaluate_sysctl_mib(proc, &mib, is_native)?;
                 write_sysctl_output(proc, oldp, oldlenp, &val_bytes, is_num)
             }
@@ -385,6 +472,7 @@ impl XnuSyscallRouter {
                 let clean_end = raw_str.iter().position(|&b| b == 0).unwrap_or(raw_str.len());
                 let s = core::str::from_utf8(&raw_str[..clean_end]).map_err(|_| Errno::Einval)?;
                 let oid = map_sysctl_name_to_mib(s).ok_or(Errno::Enoent)?;
+                apply_sysctl_write_if_any(proc, oid, frame.arg4_r8, frame.arg5_r9 as usize);
                 let (val_bytes, is_num) = evaluate_sysctl_mib(proc, oid, is_native)?;
                 write_sysctl_output(proc, oldp, oldlenp, &val_bytes, is_num)
             }
@@ -396,6 +484,8 @@ impl XnuSyscallRouter {
                 let buf_va = frame.arg4_r8;
                 let bufsize = if buf_va == 0 {
                     0
+                } else if callnum == 9 {
+                    512
                 } else {
                     (frame.arg5_r9 as usize).min(65536)
                 };
@@ -433,12 +523,14 @@ impl XnuSyscallRouter {
                 Ok(0x4000_00DF)
             }
             SYS_WORKQ_OPEN => Ok(proc.psynch.workq_open()),
-            SYS_WORKQ_KERNRETURN => proc.psynch.workq_kernreturn(
-                frame.arg0_rdi as i32,
-                frame.arg1_rsi,
-                frame.arg2_rdx as i32,
-                frame.arg3_r10 as i32,
-            ),
+            SYS_WORKQ_KERNRETURN => {
+                proc.psynch.workq_kernreturn(
+                    frame.arg0_rdi as i32,
+                    frame.arg1_rsi,
+                    frame.arg2_rdx as i32,
+                    frame.arg3_r10 as i32,
+                )
+            }
             SYS_BSDTHREAD_CTL | SYS_KQUEUE_WORKLOOP_CTL => Ok(0),
             SYS_WORK_INTERVAL_CTL => Err(Errno::Enotsup),
 
@@ -510,12 +602,13 @@ impl XnuSyscallRouter {
                         .map_err(Errno::from_kern_return)?;
                     let mask = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                     let mut sigs = proc.signals.lock();
-                    match how {
-                        1 => sigs.blocked_mask |= mask,
-                        2 => sigs.blocked_mask &= !mask,
-                        3 => sigs.blocked_mask = mask,
+                    let next = match how {
+                        1 => sigs.blocked_mask | mask,
+                        2 => sigs.blocked_mask & !mask,
+                        3 => mask,
                         _ => return Err(Errno::Einval),
-                    }
+                    };
+                    sigs.set_blocked_mask(next);
                 }
                 if oset_uptr != 0 {
                     proc.task
@@ -611,12 +704,31 @@ impl XnuSyscallRouter {
             }
             380..=390 | 424..=426 => Ok(0),
             538 | 539 => {
-                // `task_inspect_for_pid` (#538) / `task_read_for_pid` (#539): write task port to `*t` (%rdx)
+                // `task_inspect_for_pid` (#538) / `task_read_for_pid` (#539): `(target_tport, pid, *t)`
+                let target_pid = frame.arg1_rsi as u32;
+                let port_raw = if target_pid == 0 || target_pid == proc.pid {
+                    proc.task_self_port.raw()
+                } else {
+                    let uid = self
+                        .mig_server
+                        .lookup_task_by_pid(target_pid)
+                        .map(|t| t.uid)
+                        .unwrap_or(0);
+                    proc.task
+                        .ipc
+                        .lock()
+                        .insert_send_right(IpcPort::new_kobject(KernelObject::Task {
+                            pid: target_pid,
+                            uid,
+                        }))
+                        .map(|p| p.raw())
+                        .unwrap_or(proc.task_self_port.raw())
+                };
                 if frame.arg2_rdx != 0 {
                     proc.task
                         .vm
                         .lock()
-                        .write_user_bytes(frame.arg2_rdx, &proc.task_self_port.raw().to_le_bytes())
+                        .write_user_bytes(frame.arg2_rdx, &port_raw.to_le_bytes())
                         .map_err(Errno::from_kern_return)?;
                 }
                 Ok(0)

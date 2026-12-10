@@ -1,23 +1,29 @@
-//! `rxnu-bsd::ipc_tty` — 100% `#![forbid(unsafe_code)]` Anonymous POSIX Pipes (`pipe` `#42`)
-//! and Master/Slave Pseudo-Terminal (`pty`: `/dev/ptmx` <-> `/dev/ttys000`) with full 72-byte
-//! Darwin `struct termios` (`ICANON` line-editing vs Raw mode, `ECHO`, `ISIG` `Ctrl-C`/`Ctrl-Z`,
-//! and job-control foreground process group `TIOCGPGRP`/`TIOCSPGRP`)!
+//! `rxnu-bsd::ipc_tty` — 100% `#![forbid(unsafe_code)]` Anonymous POSIX Pipes (`pipe` `#42` with
+//! dual reader/writer reference counting & `EPIPE`) and Multi-Instance Master/Slave Pseudo-Terminals
+//! (`pty`: `/dev/ptmx` <-> `/dev/ttys000 .. /dev/ttys063`, `TIOCPTYGNAME`/`TIOCPTYGRANT`/`TIOCPTYUNLK`)
+//! with full 72-byte Darwin `struct termios` (`ICANON`, `ECHO`, `ISIG`, `TIOCGPGRP`/`TIOCSPGRP`)!
 
 use crate::errno::{BsdResult, Errno};
 use crate::signal::{SIGINT, SIGTSTP};
 use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rxnu_hal::sync::IrqSpinLock;
 
-pub const TIOCGWINSZ: u64 = 0x4008_7468; // Darwin `_IOR('t', 104, struct winsize)`
-pub const TIOCSWINSZ: u64 = 0x8008_7467; // Darwin `_IOW('t', 103, struct winsize)`
-pub const TIOCGETA: u64 = 0x4048_7413;   // Darwin `_IOR('t', 19, struct termios)` (72B)
-pub const TIOCSETA: u64 = 0x8048_7414;   // Darwin `_IOW('t', 20, struct termios)`
-pub const TIOCSETAW: u64 = 0x8048_7415;  // Darwin `_IOW('t', 21, struct termios)`
-pub const TIOCSETAF: u64 = 0x8048_7416;  // Darwin `_IOW('t', 22, struct termios)`
-pub const TIOCGPGRP: u64 = 0x4004_7477;  // Darwin `_IOR('t', 119, int)`
-pub const TIOCSPGRP: u64 = 0x8004_7476;  // Darwin `_IOW('t', 118, int)`
+pub const TIOCGWINSZ: u64 = 0x4008_7468;   // Darwin `_IOR('t', 104, struct winsize)`
+pub const TIOCSWINSZ: u64 = 0x8008_7467;   // Darwin `_IOW('t', 103, struct winsize)`
+pub const TIOCGETA: u64 = 0x4048_7413;     // Darwin `_IOR('t', 19, struct termios)` (72B)
+pub const TIOCSETA: u64 = 0x8048_7414;     // Darwin `_IOW('t', 20, struct termios)`
+pub const TIOCSETAW: u64 = 0x8048_7415;    // Darwin `_IOW('t', 21, struct termios)`
+pub const TIOCSETAF: u64 = 0x8048_7416;    // Darwin `_IOW('t', 22, struct termios)`
+pub const TIOCGPGRP: u64 = 0x4004_7477;    // Darwin `_IOR('t', 119, int)`
+pub const TIOCSPGRP: u64 = 0x8004_7476;    // Darwin `_IOW('t', 118, int)`
+pub const TIOCSCTTY: u64 = 0x2000_7461;    // Darwin `_IO('t', 97)`
+pub const TIOCPTYUNLK: u64 = 0x2000_7452;  // Darwin `_IO('t', 82)` (`unlockpt`)
+pub const TIOCPTYGNAME: u64 = 0x8080_7453; // Darwin `_IOC(IOC_OUT, 't', 83, 128)` (`ptsname`)
+pub const TIOCPTYGRANT: u64 = 0x2000_7454; // Darwin `_IO('t', 84)` (`grantpt`)
 
 // Darwin `c_iflag`, `c_oflag`, `c_lflag` constants
 pub const ICRNL: u64 = 0x0000_0100;
@@ -49,7 +55,7 @@ impl Default for DarwinTermios {
         Self {
             c_iflag: ICRNL,
             c_oflag: ONLCR,
-            c_cflag: 0x0000_4B00, // CS8 | CREAD
+            c_cflag: 0x0000_4B00,
             c_lflag: ECHO | ICANON | ISIG,
             c_cc: cc,
             c_ispeed: 115_200,
@@ -93,22 +99,50 @@ impl DarwinTermios {
 
 struct PipeInner {
     buf: VecDeque<u8>,
+    readers_open: usize,
     writers_open: usize,
 }
 
-/// Thread-safe POSIX anonymous pipe buffer (`PIPE_BUF = 16384`).
+/// Thread-safe POSIX anonymous pipe buffer (`PIPE_BUF = 16384`, max buffered `256 KiB`)
+/// with exact reader & writer `OpenFile` endpoint reference counting (`EOF` when `writers_open == 0`,
+/// `Errno::Epipe` + `SIGPIPE` when `readers_open == 0`).
 pub struct PipeBuffer {
     inner: IrqSpinLock<PipeInner>,
 }
 
 impl PipeBuffer {
+    pub const MAX_PIPE_BUFFER_BYTES: usize = 256 * 1024;
+
+    /// Creates an unbound `PipeBuffer` (`readers_open = 0`, `writers_open = 0`); wrapping its ends
+    /// in `OpenFile::new(VfsEntry::PipeRead(..))` and `OpenFile::new(VfsEntry::PipeWrite(..))`
+    /// increments each counter to `1` and decrements on `OpenFile::drop`.
+    pub fn new_unbound() -> Arc<Self> {
+        Arc::new(Self {
+            inner: IrqSpinLock::new(PipeInner {
+                buf: VecDeque::with_capacity(4096),
+                readers_open: 0,
+                writers_open: 0,
+            }),
+        })
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: IrqSpinLock::new(PipeInner {
                 buf: VecDeque::with_capacity(4096),
+                readers_open: 1,
                 writers_open: 1,
             }),
         })
+    }
+
+    pub fn add_reader(&self) {
+        self.inner.lock().readers_open += 1;
+    }
+
+    pub fn remove_reader(&self) {
+        let mut g = self.inner.lock();
+        g.readers_open = g.readers_open.saturating_sub(1);
     }
 
     pub fn add_writer(&self) {
@@ -122,10 +156,21 @@ impl PipeBuffer {
 
     pub fn write(&self, src: &[u8]) -> BsdResult<usize> {
         let mut g = self.inner.lock();
-        for &b in src {
+        if g.readers_open == 0 {
+            return Err(Errno::Epipe);
+        }
+        if src.is_empty() {
+            return Ok(0);
+        }
+        let space = Self::MAX_PIPE_BUFFER_BYTES.saturating_sub(g.buf.len());
+        if space == 0 {
+            return Err(Errno::Eagain);
+        }
+        let take = src.len().min(space);
+        for &b in &src[..take] {
             g.buf.push_back(b);
         }
-        Ok(src.len())
+        Ok(take)
     }
 
     pub fn read(&self, dst: &mut [u8]) -> BsdResult<usize> {
@@ -154,6 +199,10 @@ impl PipeBuffer {
     pub fn has_open_writers(&self) -> bool {
         self.inner.lock().writers_open > 0
     }
+
+    pub fn has_open_readers(&self) -> bool {
+        self.inner.lock().readers_open > 0
+    }
 }
 
 struct PtyInner {
@@ -166,14 +215,20 @@ struct PtyInner {
     cols: u16,
 }
 
-/// Master/Slave Pseudo-Terminal (`/dev/ptmx` <-> `/dev/ttys000`) with full `termios` line discipline!
+/// Multi-instance Master/Slave Pseudo-Terminal (`/dev/ptmx` <-> `/dev/ttys00N`) with full `termios`!
 pub struct PtyPair {
+    tty_index: u32,
     inner: IrqSpinLock<PtyInner>,
 }
 
 impl PtyPair {
     pub fn new() -> Arc<Self> {
+        Self::new_with_index(0)
+    }
+
+    pub fn new_with_index(tty_index: u32) -> Arc<Self> {
         Arc::new(Self {
+            tty_index,
             inner: IrqSpinLock::new(PtyInner {
                 master_to_slave: VecDeque::with_capacity(1024),
                 slave_to_master: VecDeque::with_capacity(1024),
@@ -186,8 +241,24 @@ impl PtyPair {
         })
     }
 
-    /// Writes keystrokes from PTY Master (`/dev/ptmx`) into Slave input queue and returns any
-    /// `(fg_pgid, signo)` signals generated by `ISIG` (`Ctrl-C` -> `SIGINT`, `Ctrl-Z` -> `SIGTSTP`).
+    #[inline]
+    pub const fn tty_index(&self) -> u32 {
+        self.tty_index
+    }
+
+    pub fn slave_dev_path(&self) -> String {
+        format!("/dev/ttys{:03}", self.tty_index)
+    }
+
+    pub fn slave_dev_name_128(&self) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        let p = self.slave_dev_path();
+        let bytes = p.as_bytes();
+        let copy_len = bytes.len().min(127);
+        out[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        out
+    }
+
     pub fn write_master_with_signals(&self, src: &[u8]) -> BsdResult<(usize, Vec<(u32, u32)>)> {
         let mut g = self.inner.lock();
         let mut generated_sigs = Vec::new();
@@ -230,7 +301,6 @@ impl PtyPair {
                     g.slave_to_master.push_back(norm);
                 }
                 if norm == 0x04 {
-                    // VEOF flushes pending canonical line without appending '^D'
                     let flushed = core::mem::take(&mut g.canon_line_buf);
                     g.master_to_slave.extend(flushed);
                 } else {
@@ -241,7 +311,6 @@ impl PtyPair {
                     }
                 }
             } else {
-                // Raw mode: deliver byte immediately to slave!
                 g.master_to_slave.push_back(norm);
                 if echo {
                     if norm == b'\n' && onlcr {

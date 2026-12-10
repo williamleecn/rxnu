@@ -1,7 +1,10 @@
-//! Bounds-checked MMIO region (`IoMem`), dynamic uncacheable MMIO mapper, and `DmaCoherent<T>`.
+//! Bounds-checked MMIO region (`IoMem`), RAM-excluded dynamic uncacheable MMIO mapper, and `DmaCoherent<T>`.
 
+#[cfg(not(feature = "rkext-guest"))]
+use crate::mm::is_protected_kernel_phys_range;
 use crate::mm::{
-    alloc_frame, dealloc_frame, direct_map_limit, PagePerms, PhysFrame, KERNEL_PMAP, PAGE_SIZE,
+    alloc_frame, dealloc_frame, direct_map_limit, is_usable_ram_or_protected_phys_range,
+    PagePerms, PhysFrame, KERNEL_PMAP, PAGE_SIZE,
 };
 use crate::HalError;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +41,9 @@ unsafe impl Send for IoMem {}
 unsafe impl Sync for IoMem {}
 
 impl IoMem {
+    /// Maps a hardware MMIO physical aperture (`PCIe ECAM`, `BAR`, `LAPIC`, `VT-d`, `GOP VRAM`)
+    /// with uncacheable (`PCD|PWT|NX`) kernel attributes, strictly rejecting any overlap with
+    /// usable system RAM or protected kernel text/data/page-table/heap memory!
     pub fn map_mmio(phys_addr: u64, size_bytes: usize) -> Result<Self, HalError> {
         let mut base_va = 0usize;
         let mut page_va = 0u64;
@@ -59,6 +65,9 @@ impl IoMem {
         })
     }
 
+    /// Creates a bounds-checked volatile window over an allocated DMA buffer physical range,
+    /// strictly rejecting any overlap with protected static kernel physical ranges
+    /// (low 1 MiB, kernel `.text`/`.data`, root `PML4`, initial kernel heap, and boot archive).
     pub fn from_phys_range(phys_addr: u64, size_bytes: usize) -> Result<Self, HalError> {
         if size_bytes == 0 {
             return Err(HalError::InvalidArgument);
@@ -68,6 +77,10 @@ impl IoMem {
             .ok_or(HalError::OutOfBounds)?;
         if end > direct_map_limit() {
             return Err(HalError::OutOfBounds);
+        }
+        #[cfg(not(feature = "rkext-guest"))]
+        if is_protected_kernel_phys_range(phys_addr, size_bytes) {
+            return Err(HalError::InvalidArgument);
         }
         Ok(Self {
             base_vaddr: (PHYS_DIRECT_MAP_BASE + phys_addr) as usize,
@@ -253,7 +266,7 @@ pub extern "sysv64" fn kmod_shared_map_mmio(
     out_page_va: *mut u64,
     out_pages: *mut usize,
 ) -> i32 {
-    if size_bytes == 0 {
+    if size_bytes == 0 || out_base_va.is_null() || out_page_va.is_null() || out_pages.is_null() {
         return -1;
     }
     let phys_page = phys_addr & !0xFFFu64;
@@ -263,6 +276,12 @@ pub extern "sysv64" fn kmod_shared_map_mmio(
     };
     let num_pages = (total_len + PAGE_SIZE - 1) / PAGE_SIZE;
     let span_bytes = (num_pages as u64) * (PAGE_SIZE as u64);
+
+    // Block mapping usable system RAM or protected kernel physical memory via `map_mmio`!
+    if is_usable_ram_or_protected_phys_range(phys_page, span_bytes as usize) {
+        return -1;
+    }
+
     let vaddr_page = NEXT_MMIO_VADDR.fetch_add(span_bytes + PAGE_SIZE as u64, Ordering::Relaxed);
     if vaddr_page + span_bytes > MMIO_VM_LIMIT {
         return -1;

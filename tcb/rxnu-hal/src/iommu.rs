@@ -13,6 +13,7 @@ use crate::io::IoMem;
 use crate::mm::{alloc_frame, direct_map_limit, PhysFrame};
 use crate::sync::IrqSpinLock;
 use crate::HalError;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rxnu_boot_proto::PHYS_DIRECT_MAP_BASE;
 
@@ -179,7 +180,7 @@ pub struct VtdDomain {
     domain_id: u16,
     levels: usize, // 3 (39-bit, AW=1) or 4 (48-bit, AW=2)
     root_slpt_pa: u64,
-    owned_frames: IrqSpinLock<Vec<PhysFrame>>,
+    owned_frames: Arc<IrqSpinLock<Vec<PhysFrame>>>,
 }
 
 impl VtdDomain {
@@ -195,7 +196,7 @@ impl VtdDomain {
             domain_id,
             levels,
             root_slpt_pa: root_pa,
-            owned_frames: IrqSpinLock::new(owned),
+            owned_frames: Arc::new(IrqSpinLock::new(owned)),
         })
     }
 
@@ -296,6 +297,8 @@ pub struct IntelVtdEngine {
     slpt_levels: usize,
     root_table: PhysFrame,
     ctx_tables: IrqSpinLock<Vec<BusContextTable>>,
+    #[allow(clippy::type_complexity)]
+    attached_domains: IrqSpinLock<Vec<((u8, u8, u8), Arc<IrqSpinLock<Vec<PhysFrame>>>)>>,
 }
 
 impl IntelVtdEngine {
@@ -324,6 +327,7 @@ impl IntelVtdEngine {
             slpt_levels,
             root_table,
             ctx_tables: IrqSpinLock::new(Vec::new()),
+            attached_domains: IrqSpinLock::new(Vec::new()),
         })
     }
 
@@ -383,6 +387,14 @@ impl IntelVtdEngine {
             core::ptr::write_volatile(ctx_entry_va as *mut u64, ctx_lo);
         }
         drop(ctx_list);
+        {
+            let mut attached = self.attached_domains.lock();
+            if let Some(slot) = attached.iter_mut().find(|(bdf, _)| *bdf == (bus, device, function)) {
+                slot.1 = Arc::clone(&domain.owned_frames);
+            } else {
+                attached.push(((bus, device, function), Arc::clone(&domain.owned_frames)));
+            }
+        }
         if self.is_translation_enabled().unwrap_or(false) {
             self.flush_caches()?;
         }

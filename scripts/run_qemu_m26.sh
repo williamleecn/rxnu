@@ -169,7 +169,7 @@ ld.lld -m elf_x86_64 -r -S -T "${ROOT_DIR}/drivers/rkext.ld" \
 
 echo "=== [6/8] Building High-Half #![forbid(unsafe_code)] RXNU Kernel v4.0.0 GA (x86_64-unknown-none) ==="
 RUSTFLAGS="-C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
-    cargo build --release -p rxnu-kernel --target x86_64-unknown-none
+    cargo build --release -p rxnu-kernel --features ktest --target x86_64-unknown-none
 
 echo "=== [7/8] Starting Ephemeral ECDSA P-256 Root CA + Local UDP DNS (:15353), HTTP (:18080) & TLS HTTPS (:18443) Endpoint ==="
 TLS_DIR="$(mktemp -d)"

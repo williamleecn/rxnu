@@ -2,10 +2,132 @@
 
 use super::*;
 
-pub(super) extern "sysv64" fn dispatch_exception_or_irq(frame: &mut TrapFrame) -> IrqDispatchOutcome {
+#[inline]
+fn capture_ring3_ctx_from_trap_frame(frame: &TrapFrame) -> SavedRing3Context {
+    let cur_gs = unsafe { rdmsr(0xC000_0102) };
+    let mut cur_fx = FxsaveArea::new_default();
+    unsafe {
+        hw_fxsave64(&mut cur_fx);
+    }
+    SavedRing3Context {
+        rax: frame.rax,
+        rbx: frame.rbx,
+        rcx: frame.rcx,
+        rdx: frame.rdx,
+        rsi: frame.rsi,
+        rdi: frame.rdi,
+        rbp: frame.rbp,
+        r8: frame.r8,
+        r9: frame.r9,
+        r10: frame.r10,
+        r11: frame.r11,
+        r12: frame.r12,
+        r13: frame.r13,
+        r14: frame.r14,
+        r15: frame.r15,
+        rip: frame.rip,
+        cs: frame.cs,
+        rflags: frame.rflags,
+        rsp: frame.rsp,
+        ss: frame.ss,
+        cr3_phys: active_cr3(),
+        user_gs_base: cur_gs,
+        fxsave: cur_fx,
+    }
+}
+
+#[inline]
+fn apply_sanitized_ring3_ctx_to_trap_frame(frame: &mut TrapFrame, raw_next: &SavedRing3Context) {
+    let next = raw_next.sanitized_for_ring3();
+    switch_cr3(next.cr3_phys);
+    unsafe {
+        wrmsr(0xC000_0102, next.user_gs_base);
+        hw_fxrstor64(&next.fxsave);
+    }
+    frame.rax = next.rax;
+    frame.rbx = next.rbx;
+    frame.rcx = next.rcx;
+    frame.rdx = next.rdx;
+    frame.rsi = next.rsi;
+    frame.rdi = next.rdi;
+    frame.rbp = next.rbp;
+    frame.r8 = next.r8;
+    frame.r9 = next.r9;
+    frame.r10 = next.r10;
+    frame.r11 = next.r11;
+    frame.r12 = next.r12;
+    frame.r13 = next.r13;
+    frame.r14 = next.r14;
+    frame.r15 = next.r15;
+    frame.rip = next.rip;
+    frame.cs = next.cs;
+    frame.rflags = next.rflags;
+    frame.rsp = next.rsp;
+    frame.ss = next.ss;
+}
+
+#[inline]
+unsafe fn write_sanitized_switch_iret_buf(raw_next: &SavedRing3Context) {
+    let next = raw_next.sanitized_for_ring3();
+    switch_cr3(next.cr3_phys);
+    wrmsr(0xC000_0102, next.user_gs_base);
+    hw_fxrstor64(&next.fxsave);
+    let cpu = current_cpu_slot();
+    PER_CPU_GS_SCRATCH[cpu].switch_buf_ptr =
+        core::ptr::addr_of!(PER_CPU_GS_SCRATCH[cpu].switch_iret_buf) as u64;
+    let buf = core::ptr::addr_of_mut!(PER_CPU_GS_SCRATCH[cpu].switch_iret_buf) as *mut u64;
+    buf.add(0).write(next.r15);
+    buf.add(1).write(next.r14);
+    buf.add(2).write(next.r13);
+    buf.add(3).write(next.r12);
+    buf.add(4).write(next.rbp);
+    buf.add(5).write(next.rbx);
+    buf.add(6).write(next.r11);
+    buf.add(7).write(next.r10);
+    buf.add(8).write(next.r9);
+    buf.add(9).write(next.r8);
+    buf.add(10).write(next.rdi);
+    buf.add(11).write(next.rsi);
+    buf.add(12).write(next.rdx);
+    buf.add(13).write(next.rcx);
+    buf.add(14).write(next.rax);
+    buf.add(15).write(next.rip);
+    buf.add(16).write(next.cs);
+    buf.add(17).write(next.rflags);
+    buf.add(18).write(next.rsp);
+    buf.add(19).write(next.ss);
+}
+
+pub(super) extern "sysv64" fn dispatch_exception_or_irq(
+    frame: &mut TrapFrame,
+) -> IrqDispatchOutcome {
     let vec_u8 = frame.vector as u8;
     match vec_u8 {
         3 => {
+            if (frame.cs & 3) == 3 {
+                let uexc_opt = *USER_EXCEPTION_HANDLER.lock();
+                if let Some(uexc) = uexc_opt {
+                    let cur_ctx = capture_ring3_ctx_from_trap_frame(frame);
+                    match uexc(vec_u8, frame.error_code, frame.rip, &cur_ctx) {
+                        UserExceptionAction::SwitchTo(next) => {
+                            apply_sanitized_ring3_ctx_to_trap_frame(frame, &next);
+                            return IrqDispatchOutcome {
+                                rax_val: 0,
+                                exit_loop: 0,
+                            };
+                        }
+                        UserExceptionAction::ExitSession(rc) => {
+                            stop_lapic_timer();
+                            restore_kernel_cr3();
+                            return IrqDispatchOutcome {
+                                rax_val: rc,
+                                exit_loop: 1,
+                            };
+                        }
+                        UserExceptionAction::Unhandled => {}
+                    }
+                }
+            }
             kprintln!(
                 "[rxnu-hal] Live IDT check: caught #BP (int3) at RIP=0x{:x}, resuming cleanly.",
                 frame.rip
@@ -21,64 +143,11 @@ pub(super) extern "sysv64" fn dispatch_exception_or_irq(frame: &mut TrapFrame) -
             if (frame.cs & 3) == 3 {
                 let hook_opt = *PREEMPT_TIMER_HANDLER.lock();
                 if let Some(hook) = hook_opt {
-                    let cur_gs = unsafe { rdmsr(0xC000_0102) };
-                    let mut cur_fx = FxsaveArea::new_default();
-                    unsafe {
-                        hw_fxsave64(&mut cur_fx);
-                    }
-                    let cur_ctx = SavedRing3Context {
-                        rax: frame.rax,
-                        rbx: frame.rbx,
-                        rcx: frame.rcx,
-                        rdx: frame.rdx,
-                        rsi: frame.rsi,
-                        rdi: frame.rdi,
-                        rbp: frame.rbp,
-                        r8: frame.r8,
-                        r9: frame.r9,
-                        r10: frame.r10,
-                        r11: frame.r11,
-                        r12: frame.r12,
-                        r13: frame.r13,
-                        r14: frame.r14,
-                        r15: frame.r15,
-                        rip: frame.rip,
-                        cs: frame.cs,
-                        rflags: frame.rflags,
-                        rsp: frame.rsp,
-                        ss: frame.ss,
-                        cr3_phys: active_cr3(),
-                        user_gs_base: cur_gs,
-                        fxsave: cur_fx,
-                    };
+                    let cur_ctx = capture_ring3_ctx_from_trap_frame(frame);
                     match hook(&cur_ctx) {
                         PreemptDecision::ContinueCurrent => {}
                         PreemptDecision::SwitchTo(next) => {
-                            switch_cr3(next.cr3_phys);
-                            unsafe {
-                                wrmsr(0xC000_0102, next.user_gs_base);
-                                hw_fxrstor64(&next.fxsave);
-                            }
-                            frame.rax = next.rax;
-                            frame.rbx = next.rbx;
-                            frame.rcx = next.rcx;
-                            frame.rdx = next.rdx;
-                            frame.rsi = next.rsi;
-                            frame.rdi = next.rdi;
-                            frame.rbp = next.rbp;
-                            frame.r8 = next.r8;
-                            frame.r9 = next.r9;
-                            frame.r10 = next.r10;
-                            frame.r11 = next.r11;
-                            frame.r12 = next.r12;
-                            frame.r13 = next.r13;
-                            frame.r14 = next.r14;
-                            frame.r15 = next.r15;
-                            frame.rip = next.rip;
-                            frame.cs = next.cs;
-                            frame.rflags = next.rflags;
-                            frame.rsp = next.rsp;
-                            frame.ss = next.ss;
+                            apply_sanitized_ring3_ctx_to_trap_frame(frame, &next);
                         }
                         PreemptDecision::FinishSchedulerLoop(rc) => {
                             stop_lapic_timer();
@@ -149,6 +218,31 @@ pub(super) extern "sysv64" fn dispatch_exception_or_irq(frame: &mut TrapFrame) -
                     };
                 }
             }
+            // User-mode unresolved `#PF` (`CS & 3 == 3`) -> deliver `SIGSEGV` / terminate process instead of kernel panic!
+            if (frame.cs & 3) == 3 {
+                let uexc_opt = *USER_EXCEPTION_HANDLER.lock();
+                if let Some(uexc) = uexc_opt {
+                    let cur_ctx = capture_ring3_ctx_from_trap_frame(frame);
+                    match uexc(14, frame.error_code, cr2, &cur_ctx) {
+                        UserExceptionAction::SwitchTo(next) => {
+                            apply_sanitized_ring3_ctx_to_trap_frame(frame, &next);
+                            return IrqDispatchOutcome {
+                                rax_val: 0,
+                                exit_loop: 0,
+                            };
+                        }
+                        UserExceptionAction::ExitSession(rc) => {
+                            stop_lapic_timer();
+                            restore_kernel_cr3();
+                            return IrqDispatchOutcome {
+                                rax_val: rc,
+                                exit_loop: 1,
+                            };
+                        }
+                        UserExceptionAction::Unhandled => {}
+                    }
+                }
+            }
             kprintln!(
                 "[rxnu-hal] FATAL #PF Page Fault CR2=0x{:x}, err=0x{:x}, RIP=0x{:x}, CS=0x{:x}, CR3=0x{:x}",
                 cr2,
@@ -160,6 +254,31 @@ pub(super) extern "sysv64" fn dispatch_exception_or_irq(frame: &mut TrapFrame) -
             halt_or_qemu_exit(QemuExitCode::Failed);
         }
         v => {
+            // User-mode CPU faults (`#DE=0`, `#UD=6`, `#NM=7`, `#GP=13`, `#MF=16`, `#XM=19`) -> isolate to user process!
+            if (frame.cs & 3) == 3 {
+                let uexc_opt = *USER_EXCEPTION_HANDLER.lock();
+                if let Some(uexc) = uexc_opt {
+                    let cur_ctx = capture_ring3_ctx_from_trap_frame(frame);
+                    match uexc(v, frame.error_code, frame.rip, &cur_ctx) {
+                        UserExceptionAction::SwitchTo(next) => {
+                            apply_sanitized_ring3_ctx_to_trap_frame(frame, &next);
+                            return IrqDispatchOutcome {
+                                rax_val: 0,
+                                exit_loop: 0,
+                            };
+                        }
+                        UserExceptionAction::ExitSession(rc) => {
+                            stop_lapic_timer();
+                            restore_kernel_cr3();
+                            return IrqDispatchOutcome {
+                                rax_val: rc,
+                                exit_loop: 1,
+                            };
+                        }
+                        UserExceptionAction::Unhandled => {}
+                    }
+                }
+            }
             kprintln!(
                 "[rxnu-hal] FATAL Exception Vector {} (err=0x{:x}) at RIP=0x{:x}, CS=0x{:x}, RSP=0x{:x}, RBP=0x{:x}",
                 v,
@@ -225,7 +344,6 @@ macro_rules! define_isr_with_err {
 #[unsafe(naked)]
 pub(super) unsafe extern "C" fn isr_common_trampoline() {
     naked_asm!(
-        // On entry, stack is `[vector, err_code, rip, cs, rflags, rsp, ss]`, so `cs` is at `[rsp + 24]`!
         "test byte ptr [rsp + 24], 3",
         "jz 1f",
         "swapgs",
@@ -255,7 +373,6 @@ pub(super) unsafe extern "C" fn isr_common_trampoline() {
         "mov rsp, rbp",
         "test rdx, rdx",
         "jnz 3f",
-        // Check target `cs` at `[rsp + 15*8 + 24]` = `[rsp + 144]`
         "test byte ptr [rsp + 144], 3",
         "jz 2f",
         "mov dx, 0x23",
@@ -297,7 +414,6 @@ pub(super) unsafe extern "C" fn isr_common_trampoline() {
         "pop rax",
         "add rsp, 16",
         "iretq",
-        // `3:`: Exit preemptive scheduler loop back to Ring 0 caller!
         "3:",
         "mov r11, gs:[16]",
         "swapgs",
@@ -322,19 +438,19 @@ define_isr_with_err!(isr_general_protection, 13);
 define_isr_with_err!(isr_page_fault, 14);
 define_isr_no_err!(isr_x87_fpu_error, 16);
 define_isr_no_err!(isr_simd_fp_exception, 19);
-define_isr_no_err!(isr_lapic_timer, 32);    // 0x20
-define_isr_no_err!(isr_pcie_msi_30, 48);    // 0x30
-define_isr_no_err!(isr_pcie_msi_31, 49);    // 0x31
-define_isr_no_err!(isr_pcie_msi_32, 50);    // 0x32
-define_isr_no_err!(isr_pcie_msi_33, 51);    // 0x33 (USB 3.0 xHCI)
-define_isr_no_err!(isr_pcie_msi_34, 52);    // 0x34 (Intel e1000e)
-define_isr_no_err!(isr_pcie_msi_35, 53);    // 0x35
-define_isr_no_err!(isr_pcie_msi_36, 54);    // 0x36
-define_isr_no_err!(isr_smp_ipi_41, 65);     // 0x41
-define_isr_no_err!(isr_smp_work_42, 66);    // 0x42
-define_isr_no_err!(isr_tlb_shootdown_43, 67); // 0x43
-define_isr_no_err!(isr_smp_ring3_wake_44, 68); // 0x44
-define_isr_no_err!(isr_lapic_spurious, 255);// 0xFF
+define_isr_no_err!(isr_lapic_timer, 32);
+define_isr_no_err!(isr_pcie_msi_30, 48);
+define_isr_no_err!(isr_pcie_msi_31, 49);
+define_isr_no_err!(isr_pcie_msi_32, 50);
+define_isr_no_err!(isr_pcie_msi_33, 51);
+define_isr_no_err!(isr_pcie_msi_34, 52);
+define_isr_no_err!(isr_pcie_msi_35, 53);
+define_isr_no_err!(isr_pcie_msi_36, 54);
+define_isr_no_err!(isr_smp_ipi_41, 65);
+define_isr_no_err!(isr_smp_work_42, 66);
+define_isr_no_err!(isr_tlb_shootdown_43, 67);
+define_isr_no_err!(isr_smp_ring3_wake_44, 68);
+define_isr_no_err!(isr_lapic_spurious, 255);
 
 #[repr(C)]
 pub(super) struct RawSyscallOutcome {
@@ -342,7 +458,33 @@ pub(super) struct RawSyscallOutcome {
     mode: u64, // 0 = normal sysretq, 1 = exit session, 2 = switch to `__rxnu_switch_iret_buf` via iretq
 }
 
-pub(super) extern "sysv64" fn rust_syscall_dispatch_bridge(frame: &mut SyscallFrame) -> RawSyscallOutcome {
+#[inline]
+fn finalize_sysret_or_iret_fallback(frame: &mut SyscallFrame, rax_val: i64) -> RawSyscallOutcome {
+    // Enforce safe `RFLAGS` even on normal `SYSRETQ` (`R11` -> `RFLAGS`), and if `RCX` (`user_rip`)
+    // or `user_rsp` lies in non-canonical / CVE-2012-0217 boundary space, fall back to Ring 3 `IRETQ`
+    // so any resulting `#GP` fires safely in Ring 3 instead of Ring 0!
+    frame.user_rflags =
+        (frame.user_rflags & (crate::arch::USER_RFLAGS_SAFE_MASK | 1)) | crate::arch::USER_RFLAGS_IF_ENABLED;
+    if is_safe_sysret_rip_rsp(frame.user_rip, frame.user_rsp) {
+        return RawSyscallOutcome { rax_val, mode: 0 };
+    }
+    let fallback_ctx = frame.to_saved_ring3_context(
+        rax_val as u64,
+        active_cr3(),
+        unsafe { rdmsr(0xC000_0102) },
+    );
+    unsafe {
+        write_sanitized_switch_iret_buf(&fallback_ctx);
+    }
+    RawSyscallOutcome {
+        rax_val: 0,
+        mode: 2,
+    }
+}
+
+pub(super) extern "sysv64" fn rust_syscall_dispatch_bridge(
+    frame: &mut SyscallFrame,
+) -> RawSyscallOutcome {
     unsafe {
         save_current_cpu_syscall_fx();
     }
@@ -350,63 +492,25 @@ pub(super) extern "sysv64" fn rust_syscall_dispatch_bridge(frame: &mut SyscallFr
     let handler_opt = *SYSCALL_HANDLER.lock();
     let Some(handler) = handler_opt else {
         frame.user_rflags |= 1;
-        return RawSyscallOutcome {
-            rax_val: 78,
-            mode: 0,
-        };
+        return finalize_sysret_or_iret_fallback(frame, 78);
     };
     match handler(frame) {
         SyscallAction::ReturnToUser(val) => {
             frame.user_rflags &= !1u64;
-            RawSyscallOutcome {
-                rax_val: val,
-                mode: 0,
-            }
+            finalize_sysret_or_iret_fallback(frame, val)
         }
         SyscallAction::ReturnDualToUser(val, rdx_val) => {
             frame.user_rflags &= !1u64;
             frame.arg2_rdx = rdx_val;
-            RawSyscallOutcome {
-                rax_val: val,
-                mode: 0,
-            }
+            finalize_sysret_or_iret_fallback(frame, val)
         }
         SyscallAction::ReturnBsdError(errno) => {
             frame.user_rflags |= 1u64;
-            RawSyscallOutcome {
-                rax_val: errno as i64,
-                mode: 0,
-            }
+            finalize_sysret_or_iret_fallback(frame, errno as i64)
         }
         SyscallAction::SwitchToRing3Context(next) => {
-            switch_cr3(next.cr3_phys);
             unsafe {
-                wrmsr(0xC000_0102, next.user_gs_base);
-                hw_fxrstor64(&next.fxsave);
-                let cpu = current_cpu_slot();
-                PER_CPU_GS_SCRATCH[cpu].switch_buf_ptr =
-                    core::ptr::addr_of!(PER_CPU_GS_SCRATCH[cpu].switch_iret_buf) as u64;
-                let buf = core::ptr::addr_of_mut!(PER_CPU_GS_SCRATCH[cpu].switch_iret_buf) as *mut u64;
-                buf.add(0).write(next.r15);
-                buf.add(1).write(next.r14);
-                buf.add(2).write(next.r13);
-                buf.add(3).write(next.r12);
-                buf.add(4).write(next.rbp);
-                buf.add(5).write(next.rbx);
-                buf.add(6).write(next.r11);
-                buf.add(7).write(next.r10);
-                buf.add(8).write(next.r9);
-                buf.add(9).write(next.r8);
-                buf.add(10).write(next.rdi);
-                buf.add(11).write(next.rsi);
-                buf.add(12).write(next.rdx);
-                buf.add(13).write(next.rcx);
-                buf.add(14).write(next.rax);
-                buf.add(15).write(next.rip);
-                buf.add(16).write(next.cs);
-                buf.add(17).write(next.rflags);
-                buf.add(18).write(next.rsp);
-                buf.add(19).write(next.ss);
+                write_sanitized_switch_iret_buf(&next);
             }
             RawSyscallOutcome {
                 rax_val: 0,
@@ -426,7 +530,6 @@ pub(super) unsafe extern "C" fn syscall_entry_stub() {
         "swapgs",
         "mov gs:[8], rsp",
         "mov rsp, gs:[0]",
-        // Match `SyscallFrame` order (`[raw_rax .. r15]` from lowest to highest address!)
         "push r15",
         "push r14",
         "push r13",
@@ -481,7 +584,6 @@ pub(super) unsafe extern "C" fn syscall_entry_stub() {
         "mov rsp, gs:[8]",
         "swapgs",
         "sysretq",
-        // `2:`: Exit Ring 3 session back to Ring 0 caller!
         "2:",
         "mov r11, gs:[16]",
         "swapgs",
@@ -493,7 +595,6 @@ pub(super) unsafe extern "C" fn syscall_entry_stub() {
         "pop rbp",
         "pop rbx",
         "ret",
-        // `3:`: Switch to next `SavedRing3Context` in `__rxnu_switch_iret_buf` via `iretq`!
         "3:",
         "mov ax, 0x23",
         "mov ds, ax",

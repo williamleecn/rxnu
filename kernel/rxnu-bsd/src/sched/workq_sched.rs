@@ -1,0 +1,642 @@
+//! Darwin `libpthread` / `libdispatch` Kernel Workqueue & Workloop Upcall Engine (`#366/#368/#374/#375`).
+//!
+//! Implements the XNU `bsd/pthread/workqueue_syscalls.h` + `darwin-libpthread/src/pthread.c`
+//! `_pthread_wqthread(self, kport, stacklowaddr, keventlist, flags, nkevents)` Ring 3 upcall contract:
+//! - Lazily allocates per-worker `524 KiB` (`0x83000`) anonymous user VM slots (`4 KiB` guard +
+//!   `512 KiB` stack + `8 KiB` `pthread_t`) matching `PTHREAD_ALLOCADDR` / `PTHREAD_ALLOCSIZE`.
+//! - Carves `[base + 0x78b70 .. base + 0x80b70)` (`32 KiB` `WQ_KEVENT_DATA_SIZE`) for inline
+//!   `EVFILT_MACHPORT` (`MACH_RCV_MSG`) message copy-out, `base + 0x80b78` for `kqueue_id_t`, and
+//!   `[base + 0x80b80 .. base + 0x81000)` (`16 * 72` B `WQ_KEVENT_LIST_LEN`) for `struct kevent_qos_s`.
+//! - Enforces serial 1-worker-per-`kqid` ownership across `WQ_FLAG_THREAD_WORKLOOP` until the
+//!   servicing worker returns via `WQOPS_THREAD_WORKLOOP_RETURN` (`0x100`).
+
+use super::{SchedProcState, ScheduledProcess, SchedulerInner};
+use crate::errno::Errno;
+use crate::kqueue::{KeventQosWire, EVFILT_MACHPORT, MACH_RCV_MSG_FFLAG};
+use crate::proc::BsdProcess;
+use crate::psynch_consts::*;
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use rxnu_hal::arch::{SavedRing3Context, SyscallAction, SyscallFrame};
+use rxnu_mach::vm::VmProt;
+use rxnu_mach::{IpcPort, KernelObject, PortName};
+
+/// Maximum concurrent + parked `wqthread` worker slots allocated per process.
+const MAX_ACTIVE_WORKQ_SLOTS_PER_PROC: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkqOwner {
+    Idle,
+    Workloop(u64),
+    WorkqKevent,
+    PlainWorker,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkqThreadBinding {
+    pub pid: u32,
+    pub tid: u64,
+    pub kport: u32,
+    pub stacklow_va: u64,
+    pub initial_rsp: u64,
+    pub msg_data_va: u64,
+    pub kqid_va: u64,
+    pub keventlist_va: u64,
+    pub self_va: u64,
+    pub initialized: bool,
+    pub owner: WorkqOwner,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PlainWorkqRequest {
+    pub prio: i32,
+}
+
+fn decode_wq_qos_and_overcommit(raw_prio: i32) -> (u64, u64) {
+    let bits = raw_prio as u32;
+    let overcommit = if (bits & 0x8000_0000) != 0 {
+        WQ_FLAG_THREAD_OVERCOMMIT
+    } else {
+        0
+    };
+    let class_mask = (bits >> 8) & 0x3F;
+    let qos = if class_mask != 0 {
+        let q = (class_mask.trailing_zeros() as u64) + 1;
+        q.clamp(1, 6)
+    } else {
+        WQ_THREAD_QOS_DEFAULT
+    };
+    (qos, overcommit)
+}
+
+fn materialize_worker_machport_kevents(
+    proc: &Arc<BsdProcess>,
+    ready: &mut [KeventQosWire],
+    msg_data_va: u64,
+) {
+    let mut cursor = msg_data_va;
+    let mut rem = WQ_KEVENT_DATA_SIZE;
+    for ev in ready.iter_mut() {
+        if ev.filter != EVFILT_MACHPORT || (ev.fflags & MACH_RCV_MSG_FFLAG) == 0 {
+            continue;
+        }
+        let (dest_va, cap, from_stack) = if ev.ext[0] >= 0x1000 && ev.ext[1] >= 24 {
+            (ev.ext[0], ev.ext[1] as usize, false)
+        } else if rem >= 24 {
+            (cursor, rem, true)
+        } else {
+            (0, 0, false)
+        };
+        if dest_va == 0 {
+            continue;
+        }
+        let popped = proc
+            .task
+            .ipc
+            .lock()
+            .try_recv_kmsg_from_port_or_pset(PortName(ev.ident as u32))
+            .ok()
+            .flatten();
+        if let Some((qmsg, member_port, member_ctx)) = popped {
+            let rcv_opts = ev.fflags as u64;
+            let req_tr = rxnu_mach::kmsg::rcv_trailer_len_for_options(rcv_opts);
+            match rxnu_mach::kmsg::copyout_mach_message_with_trailer(
+                &proc.task,
+                qmsg,
+                member_port,
+                member_ctx,
+                cap,
+                req_tr,
+                req_tr,
+            ) {
+                Ok(wire) => {
+                    if proc.task.vm.lock().write_user_bytes(dest_va, &wire).is_ok() {
+                        ev.ext[0] = dest_va;
+                        ev.ext[1] = wire.len() as u64;
+                        ev.data = member_port.raw() as i64;
+                        ev.fflags = 0;
+                        if from_stack {
+                            let adv = (wire.len() + 15) & !15;
+                            cursor = cursor.saturating_add(adv as u64);
+                            rem = rem.saturating_sub(adv);
+                        }
+                    }
+                }
+                Err((unconsumed_qmsg, needed_len)) => {
+                    if (rcv_opts & rxnu_mach::kmsg::MACH_RCV_LARGE) != 0 {
+                        if let Ok(port) =
+                            proc.task.ipc.lock().lookup_receive_or_send(member_port)
+                        {
+                            port.requeue_kmsg_front(unconsumed_qmsg);
+                        }
+                    }
+                    ev.ext[0] = 0;
+                    ev.ext[1] = needed_len as u64;
+                    ev.data = member_port.raw() as i64;
+                    ev.fflags = rxnu_mach::kmsg::MACH_RCV_TOO_LARGE;
+                }
+            }
+        }
+    }
+}
+
+impl SchedulerInner {
+    pub fn cleanup_workq_for_pid(&mut self, pid: u32) {
+        self.workq_pool.retain(|_, b| b.pid != pid);
+        self.workq_pending_plain.remove(&pid);
+    }
+
+    pub fn earliest_workq_timer_deadline_ns(&self) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        for t in &self.tasks {
+            if !t.is_main_thread || matches!(t.state, SchedProcState::Exited(_)) {
+                continue;
+            }
+            if !t.proc.task.is_single_user_null_bootstrap() {
+                continue;
+            }
+            if t.proc.pthread_reg.lock().wqthread == 0 {
+                continue;
+            }
+            if let Some(d) = t.proc.workq_kqueue.lock().earliest_timer_deadline_ns() {
+                best = Some(best.map_or(d, |cur| cur.min(d)));
+            }
+            for kq in t.proc.workloop_kqueues.lock().values() {
+                if let Some(d) = kq.earliest_timer_deadline_ns() {
+                    best = Some(best.map_or(d, |cur| cur.min(d)));
+                }
+            }
+        }
+        best
+    }
+
+    fn is_workloop_currently_owned(&self, pid: u32, kqid: u64) -> bool {
+        self.tasks.iter().any(|t| {
+            t.proc.pid == pid
+                && !matches!(t.state, SchedProcState::Exited(_) | SchedProcState::ParkedWorkq)
+                && self
+                    .workq_pool
+                    .get(&t.tid)
+                    .map_or(false, |b| b.owner == WorkqOwner::Workloop(kqid))
+        })
+    }
+
+    fn is_workq_kevent_currently_owned(&self, pid: u32) -> bool {
+        self.tasks.iter().any(|t| {
+            t.proc.pid == pid
+                && !matches!(t.state, SchedProcState::Exited(_) | SchedProcState::ParkedWorkq)
+                && self
+                    .workq_pool
+                    .get(&t.tid)
+                    .map_or(false, |b| b.owner == WorkqOwner::WorkqKevent)
+        })
+    }
+
+    fn acquire_or_spawn_workq_slot(&mut self, proc: &Arc<BsdProcess>) -> Option<usize> {
+        for (idx, t) in self.tasks.iter().enumerate() {
+            if t.proc.pid == proc.pid
+                && t.state == SchedProcState::ParkedWorkq
+                && self.workq_pool.contains_key(&t.tid)
+            {
+                return Some(idx);
+            }
+        }
+
+        let live_slots = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.proc.pid == proc.pid
+                    && !matches!(t.state, SchedProcState::Exited(_))
+                    && self.workq_pool.contains_key(&t.tid)
+            })
+            .count();
+        if live_slots >= MAX_ACTIVE_WORKQ_SLOTS_PER_PROC {
+            return None;
+        }
+
+        let reg = *proc.pthread_reg.lock();
+        if reg.wqthread == 0 {
+            return None;
+        }
+        let pth_sz = (reg.pthsize as usize).max(0x2000);
+        let alloc_size = 0x81000usize + pth_sz;
+        let base_va = proc
+            .task
+            .vm
+            .lock()
+            .map_mach_vm_anonymous_lazy(
+                reg.stack_addr_hint,
+                true,
+                false,
+                alloc_size,
+                0xFFF,
+                VmProt {
+                    readable: true,
+                    writable: true,
+                    executable: false,
+                },
+            )
+            .ok()?;
+
+        let stacklow_va = base_va + 0x01000;
+        let initial_rsp = base_va + 0x78B60;
+        let msg_data_va = base_va + 0x78B70;
+        let kqid_va = base_va + 0x80B78;
+        let keventlist_va = base_va + 0x80B80;
+        let self_va = base_va + 0x81000;
+
+        let tid = proc.alloc_tid();
+        let kport = proc
+            .task
+            .ipc
+            .lock()
+            .insert_send_right(IpcPort::new_kobject(KernelObject::Thread {
+                tid,
+                pid: proc.pid,
+            }))
+            .ok()?
+            .raw();
+
+        proc.task
+            .vm
+            .lock()
+            .write_user_bytes(self_va + 0xf8, &kport.to_le_bytes())
+            .ok()?;
+        proc.register_thread(tid, self_va + 0xe0);
+
+        let placeholder_ctx =
+            SavedRing3Context::new_entry(reg.wqthread, initial_rsp, self_va, proc.cr3_phys());
+        let idx = self.tasks.len();
+        self.tasks.push(ScheduledProcess {
+            proc: Arc::clone(proc),
+            tid,
+            is_main_thread: false,
+            ctx: placeholder_ctx,
+            state: SchedProcState::ParkedWorkq,
+            preemptions_taken: 0,
+            syscalls_made: 0,
+            io_wait_deadline_ns: None,
+        });
+        self.workq_pool.insert(
+            tid,
+            WorkqThreadBinding {
+                pid: proc.pid,
+                tid,
+                kport,
+                stacklow_va,
+                initial_rsp,
+                msg_data_va,
+                kqid_va,
+                keventlist_va,
+                self_va,
+                initialized: false,
+                owner: WorkqOwner::Idle,
+            },
+        );
+        Some(idx)
+    }
+
+    fn arm_workq_upcall(
+        &mut self,
+        task_idx: usize,
+        wqthread_rip: u64,
+        owner: WorkqOwner,
+        kqid: u64,
+        events: Option<&[KeventQosWire]>,
+        mode_flags: u64,
+    ) -> bool {
+        let tid = self.tasks[task_idx].tid;
+        let proc = Arc::clone(&self.tasks[task_idx].proc);
+        let Some(slot) = self.workq_pool.get(&tid).cloned() else {
+            return false;
+        };
+
+        let (rcx_keventlist, r9_nkevents) = if let Some(ev_slice) = events {
+            let mut buf = Vec::with_capacity(ev_slice.len() * KeventQosWire::SIZE);
+            for ev in ev_slice {
+                ev.encode(&mut buf);
+            }
+            let mut vm = proc.task.vm.lock();
+            if vm
+                .write_user_bytes(slot.kqid_va, &kqid.to_le_bytes())
+                .is_err()
+                || vm.write_user_bytes(slot.keventlist_va, &buf).is_err()
+            {
+                return false;
+            }
+            (slot.keventlist_va, ev_slice.len() as u64)
+        } else {
+            (0, 0)
+        };
+
+        let reuse_bit = if slot.initialized {
+            WQ_FLAG_THREAD_REUSE
+        } else {
+            0
+        };
+        let full_flags = WQ_FLAG_THREAD_TSD_BASE_SET
+            | WQ_FLAG_THREAD_NEWSPI
+            | WQ_FLAG_THREAD_PRIO_QOS
+            | reuse_bit
+            | mode_flags;
+
+        let mut ctx = SavedRing3Context::new_entry(
+            wqthread_rip,
+            slot.initial_rsp,
+            slot.self_va,
+            proc.cr3_phys(),
+        );
+        ctx.rdi = slot.self_va;
+        ctx.rsi = slot.kport as u64;
+        ctx.rdx = slot.stacklow_va;
+        ctx.rcx = rcx_keventlist;
+        ctx.r8 = full_flags;
+        ctx.r9 = r9_nkevents;
+        ctx.rflags |= 0x200;
+        ctx.user_gs_base = slot.self_va + 0xe0;
+
+        if let Some(mut_slot) = self.workq_pool.get_mut(&tid) {
+            mut_slot.initialized = true;
+            mut_slot.owner = owner;
+        }
+        self.tasks[task_idx].ctx = ctx;
+        self.tasks[task_idx].io_wait_deadline_ns = None;
+        self.tasks[task_idx].state = SchedProcState::Ready;
+        true
+    }
+
+    /// Evaluates pending `workloop_kqueues`, `workq_kqueue`, and plain `REQTHREADS` requests for `proc`,
+    /// arming `wqthread` workers into `SchedProcState::Ready`. Returns number of workers woken.
+    pub fn pump_process_workqueues(&mut self, proc: &Arc<BsdProcess>) -> usize {
+        if !proc.task.is_single_user_null_bootstrap() || !proc.psynch.is_workq_opened() {
+            return 0;
+        }
+        let wqthread_rip = proc.pthread_reg.lock().wqthread;
+        if wqthread_rip == 0 {
+            return 0;
+        }
+
+        let mut woken = 0usize;
+
+        // 1. Drain serial `workloop_kqueues` (`<= 1` active worker per `kqid`)
+        let workloops: Vec<(u64, Arc<crate::kqueue::KqueueInstance>)> = proc
+            .workloop_kqueues
+            .lock()
+            .iter()
+            .filter(|(_, kq)| !kq.is_empty())
+            .map(|(&id, kq)| (id, Arc::clone(kq)))
+            .collect();
+
+        for (kqid, kq) in workloops {
+            if self.is_workloop_currently_owned(proc.pid, kqid) {
+                continue;
+            }
+            // Make sure a worker slot is available BEFORE consuming edge-triggered events!
+            let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
+                break;
+            };
+            let mut ready = {
+                let fds_guard = proc.fds.lock();
+                let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                kq.process_qos_with_fd_poll(
+                    &proc.task.ipc.lock(),
+                    Some(&poll_cb),
+                    &[],
+                    WQ_KEVENT_LIST_LEN,
+                )
+            };
+            if ready.is_empty() {
+                continue;
+            }
+            let msg_data_va = self
+                .workq_pool
+                .get(&self.tasks[worker_idx].tid)
+                .map(|s| s.msg_data_va)
+                .unwrap_or(0);
+            materialize_worker_machport_kevents(proc, &mut ready, msg_data_va);
+            let mode_flags =
+                WQ_FLAG_THREAD_WORKLOOP | WQ_FLAG_THREAD_OVERCOMMIT | WQ_THREAD_QOS_USER_INITIATED;
+            if self.arm_workq_upcall(
+                worker_idx,
+                wqthread_rip,
+                WorkqOwner::Workloop(kqid),
+                kqid,
+                Some(&ready),
+                mode_flags,
+            ) {
+                woken += 1;
+            }
+        }
+
+        // 2. Drain global `workq_kqueue` (`KEVENT_FLAG_WORKQ`, `<= 1` active event delivery worker)
+        let wq_kq = Arc::clone(&proc.workq_kqueue.lock());
+        if !wq_kq.is_empty() && !self.is_workq_kevent_currently_owned(proc.pid) {
+            if let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) {
+                let mut ready = {
+                    let fds_guard = proc.fds.lock();
+                    let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                    wq_kq.process_qos_with_fd_poll(
+                        &proc.task.ipc.lock(),
+                        Some(&poll_cb),
+                        &[],
+                        WQ_KEVENT_LIST_LEN,
+                    )
+                };
+                if !ready.is_empty() {
+                    let msg_data_va = self
+                        .workq_pool
+                        .get(&self.tasks[worker_idx].tid)
+                        .map(|s| s.msg_data_va)
+                        .unwrap_or(0);
+                    materialize_worker_machport_kevents(proc, &mut ready, msg_data_va);
+                    let mode_flags = WQ_FLAG_THREAD_KEVENT | WQ_THREAD_QOS_USER_INITIATED;
+                    if self.arm_workq_upcall(
+                        worker_idx,
+                        wqthread_rip,
+                        WorkqOwner::WorkqKevent,
+                        0,
+                        Some(&ready),
+                        mode_flags,
+                    ) {
+                        woken += 1;
+                    }
+                }
+            }
+        }
+
+        // 3. Drain explicit plain worker requests (`WQOPS_QUEUE_REQTHREADS` / `WQOPS_QUEUE_REQTHREADS2`)
+        while let Some(req) = self
+            .workq_pending_plain
+            .get_mut(&proc.pid)
+            .and_then(|q| q.pop_front())
+        {
+            let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
+                self.workq_pending_plain
+                    .entry(proc.pid)
+                    .or_default()
+                    .push_front(req);
+                break;
+            };
+            let (qos, overcommit) = decode_wq_qos_and_overcommit(req.prio);
+            if self.arm_workq_upcall(
+                worker_idx,
+                wqthread_rip,
+                WorkqOwner::PlainWorker,
+                0,
+                None,
+                overcommit | qos,
+            ) {
+                woken += 1;
+            }
+        }
+
+        woken
+    }
+
+    /// Pumps workqueues across all live native `libdispatch` processes.
+    pub fn pump_all_workqueues(&mut self) -> usize {
+        let procs: Vec<Arc<BsdProcess>> = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.is_main_thread
+                    && !matches!(t.state, SchedProcState::Exited(_))
+                    && t.proc.task.is_single_user_null_bootstrap()
+            })
+            .map(|t| Arc::clone(&t.proc))
+            .collect();
+        let mut total = 0usize;
+        for p in procs {
+            total += self.pump_process_workqueues(&p);
+        }
+        total
+    }
+
+    /// Handles `SYS_WORKQ_KERNRETURN (#368)` for native `libpthread` / `libdispatch` processes.
+    pub fn handle_native_workq_kernreturn(
+        &mut self,
+        proc: &Arc<BsdProcess>,
+        frame: &SyscallFrame,
+    ) -> SyscallAction {
+        let op = frame.arg0_rdi as i32;
+        let item_uptr = frame.arg1_rsi;
+        let arg2 = frame.arg2_rdx as i32;
+        let arg3 = frame.arg3_r10 as i32;
+
+        if let Err(e) = proc.psynch.workq_kernreturn(op, item_uptr, arg2, arg3) {
+            return SyscallAction::ReturnBsdError(e.code());
+        }
+
+        match op {
+            WQOPS_QUEUE_REQTHREADS | WQOPS_QUEUE_REQTHREADS2 => {
+                let count = (arg2.max(1) as usize).min(8);
+                let q = self
+                    .workq_pending_plain
+                    .entry(proc.pid)
+                    .or_insert_with(VecDeque::new);
+                for _ in 0..count {
+                    if q.len() < MAX_ACTIVE_WORKQ_SLOTS_PER_PROC {
+                        q.push_back(PlainWorkqRequest { prio: arg3 });
+                    }
+                }
+                let _ = self.pump_process_workqueues(proc);
+                SyscallAction::ReturnToUser(0)
+            }
+            WQOPS_THREAD_RETURN | WQOPS_THREAD_KEVENT_RETURN | WQOPS_THREAD_WORKLOOP_RETURN => {
+                let cur = self.current_idx;
+                let cur_tid = self.tasks[cur].tid;
+                let prev_owner = self
+                    .workq_pool
+                    .get_mut(&cur_tid)
+                    .map(|b| {
+                        let o = b.owner;
+                        b.owner = WorkqOwner::Idle;
+                        o
+                    })
+                    .unwrap_or(WorkqOwner::Idle);
+
+                // Apply piggybacked `kevent_qos_s` changes returned from userland before releasing!
+                let nchanges = (arg2.max(0) as usize).min(WQ_KEVENT_LIST_LEN);
+                if item_uptr >= 0x1000
+                    && nchanges > 0
+                    && matches!(
+                        op,
+                        WQOPS_THREAD_KEVENT_RETURN | WQOPS_THREAD_WORKLOOP_RETURN
+                    )
+                {
+                    let mut changes = Vec::with_capacity(nchanges);
+                    if let Ok(raw) = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(item_uptr, nchanges * KeventQosWire::SIZE)
+                    {
+                        for chunk in raw.chunks_exact(KeventQosWire::SIZE) {
+                            if let Ok(ev) = KeventQosWire::decode(chunk) {
+                                changes.push(ev);
+                            }
+                        }
+                    }
+                    if !changes.is_empty() {
+                        let target_kq = match (op, prev_owner) {
+                            (WQOPS_THREAD_WORKLOOP_RETURN, WorkqOwner::Workloop(kqid)) => {
+                                proc.workloop_kqueues.lock().get(&kqid).cloned()
+                            }
+                            _ => Some(Arc::clone(&proc.workq_kqueue.lock())),
+                        };
+                        if let Some(kq) = target_kq {
+                            let fds_guard = proc.fds.lock();
+                            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                            let _ = kq.process_qos_with_fd_poll(
+                                &proc.task.ipc.lock(),
+                                Some(&poll_cb),
+                                &changes,
+                                0,
+                            );
+                        }
+                    }
+                }
+
+                // Park this worker thread! Never return `0` to `__workq_kernreturn` user callsite!
+                self.tasks[cur].state = SchedProcState::ParkedWorkq;
+                self.tasks[cur].io_wait_deadline_ns = None;
+                let _ = self.pump_all_workqueues();
+
+                if let Some(next_idx) = self.next_ready_or_wake_sleeper_after(cur) {
+                    self.current_idx = next_idx;
+                    self.tasks[next_idx].state = SchedProcState::Running;
+                    self.context_switches += 1;
+                    return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
+                }
+
+                // If only a future `EVFILT_TIMER` on a workloop/workq kqueue remains, wait until it fires!
+                while let Some(dl) = self.earliest_workq_timer_deadline_ns() {
+                    while rxnu_hal::time::monotonic_ns() < dl {
+                        crate::vfs::pump_hw_network_io();
+                        self.wake_expired_sleepers(rxnu_hal::time::monotonic_ns());
+                        if self.pump_all_workqueues() > 0 || self.next_ready_after(cur).is_some() {
+                            break;
+                        }
+                        rxnu_hal::arch::wait_for_interrupt_once();
+                    }
+                    self.wake_expired_sleepers(rxnu_hal::time::monotonic_ns());
+                    let _ = self.pump_all_workqueues();
+                    if let Some(next_idx) = self.next_ready_after(cur) {
+                        self.current_idx = next_idx;
+                        self.tasks[next_idx].state = SchedProcState::Running;
+                        self.context_switches += 1;
+                        return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
+                    }
+                }
+
+                SyscallAction::ReturnBsdError(Errno::Eagain.code())
+            }
+            _ => {
+                let _ = self.pump_process_workqueues(proc);
+                SyscallAction::ReturnToUser(0)
+            }
+        }
+    }
+}

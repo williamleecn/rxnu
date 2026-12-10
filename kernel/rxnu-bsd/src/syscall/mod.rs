@@ -54,21 +54,27 @@ use rxnu_hal::mm::{allocated_frame_count, kernel_heap_stats};
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::vm::VmProt;
-use rxnu_mach::wire::{finalize_mach_msg_size, MachMsgHeaderWire};
+use rxnu_mach::wire::MachMsgHeaderWire;
 use rxnu_mach::{IpcPort, KernReturn, KernelObject, MachMessage, PortName};
 use rxnu_mig_iokit::IokitMigServer;
 use rxnu_net::SockAddrIn;
 
 pub mod consts;
 mod fs_ops;
+mod fs_rw_vm;
 mod info_sync;
+mod launchd_bsd;
 mod mach_traps;
+mod kq_sig;
 mod net_kq;
 mod spawn;
 mod sysctl;
 
 pub use consts::*;
+pub(crate) use launchd_bsd::FileportKObject;
+pub(crate) use spawn::{encode_waitid_siginfo, translate_waitid_target, DARWIN_SIGINFO_SIZE};
 use sysctl::*;
+pub use sysctl::set_launchd_single_user_mode;
 
 static ENOSYS_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -83,17 +89,20 @@ pub struct SyscallStats {
 
 pub struct XnuSyscallRouter {
     mig_server: Arc<IokitMigServer>,
-    entropy_state: AtomicU64,
     next_activity_id: AtomicU64,
     per_cpu_proc_stacks: [IrqSpinLock<Vec<(Arc<BsdProcess>, u64)>>; MAX_SMP_CPUS],
     last_spawned_child: IrqSpinLock<Option<Arc<BsdProcess>>>,
 }
 
 impl XnuSyscallRouter {
+    #[inline]
+    pub fn mig_server_ref(&self) -> &Arc<IokitMigServer> {
+        &self.mig_server
+    }
+
     pub fn new(mig_server: Arc<IokitMigServer>) -> Arc<Self> {
         Arc::new(Self {
             mig_server,
-            entropy_state: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
             next_activity_id: AtomicU64::new(0x0001_0000),
             per_cpu_proc_stacks: core::array::from_fn(|_| IrqSpinLock::new(Vec::new())),
             last_spawned_child: IrqSpinLock::new(None),
@@ -484,9 +493,17 @@ impl XnuSyscallRouter {
                 };
                 let _ = self.pop_active_process();
                 child.fds.lock().close_all();
+                child.task.ipc.lock().teardown_all_rights();
 
-                let encoded_wait_status = ((child_exit as i32) & 0xFF) << 8;
-                proc.vfs.record_child_exit(child_pid, encoded_wait_status);
+                let encoded_wait_status =
+                    crate::signal::encode_exit_or_signal_wstatus(child_exit);
+                proc.vfs.record_child_exit_for_proc(
+                    child_pid,
+                    proc.pid,
+                    child.pgid.load(Ordering::Acquire),
+                    child.euid.load(Ordering::Acquire),
+                    encoded_wait_status,
+                );
                 proc.fds
                     .lock()
                     .notify_kqueues_proc_exit(child_pid, encoded_wait_status);
@@ -583,7 +600,7 @@ impl XnuSyscallRouter {
                 let gs_now = current_syscall_user_gs_base();
                 match UContextWire::decode(&raw, proc.cr3_phys(), gs_now) {
                     Ok(uctx) => {
-                        proc.signals.lock().blocked_mask = uctx.prev_blocked_mask;
+                        proc.signals.lock().set_blocked_mask(uctx.prev_blocked_mask);
                         SyscallAction::SwitchToRing3Context(uctx.ctx)
                     }
                     Err(e) => SyscallAction::ReturnBsdError(e.code()),
@@ -591,49 +608,39 @@ impl XnuSyscallRouter {
             }
             XnuSyscall::UnixBsd(num) => {
                 stats.bsd_syscalls += 1;
-                match self.handle_bsd_syscall(proc, num, frame, stats) {
-                    Ok(ret) => {
-                        let deliverable = proc.signals.lock().take_next_deliverable();
-                        if let Some((signo, act)) = deliverable {
+                let sys_res = self.handle_bsd_syscall(proc, num, frame, stats);
+                let disp_opt = proc.signals.lock().take_next_disposition();
+                if let Some(disp) = disp_opt {
+                    match disp {
+                        crate::signal::SignalDisposition::TerminateDefault { sig } => {
+                            return SyscallAction::ExitRing3Session(-(sig as i64));
+                        }
+                        crate::signal::SignalDisposition::InvokeHandler { sig, action } => {
                             let gs_now = current_syscall_user_gs_base();
                             let cr3 = proc.cr3_phys();
-                            let prev_mask = {
-                                let mut sigs = proc.signals.lock();
-                                let pm = sigs.blocked_mask;
-                                sigs.blocked_mask |= act.sa_mask | (1 << signo);
-                                pm
+                            let (rax_ret, cf_flag) = match sys_res {
+                                Ok(v) => (v as u64, false),
+                                Err(e) => (e.code() as u64, true),
                             };
-                            let saved_ctx = frame.to_saved_ring3_context(ret as u64, cr3, gs_now);
-                            let uctx_bytes = UContextWire {
-                                ctx: saved_ctx,
-                                prev_blocked_mask: prev_mask,
+                            let mut saved_ctx =
+                                frame.to_saved_ring3_context(rax_ret, cr3, gs_now);
+                            if cf_flag {
+                                saved_ctx.rflags |= 1;
+                            } else {
+                                saved_ctx.rflags &= !1;
                             }
-                            .encode();
-                            let uctx_va = (frame
-                                .user_rsp
-                                .saturating_sub((UContextWire::SIZE as u64) + 128))
-                                & !0xFu64;
-                            let sig_rsp = (uctx_va - 16) & !0xFu64;
-                            if proc
-                                .task
-                                .vm
-                                .lock()
-                                .write_user_bytes(uctx_va, &uctx_bytes)
-                                .is_ok()
+                            if let Some(sig_ctx) =
+                                crate::sched::build_ring3_signal_handler_context(
+                                    proc, sig, &action, saved_ctx,
+                                )
                             {
-                                let mut sig_ctx = rxnu_hal::arch::SavedRing3Context::new_entry(
-                                    act.handler_rip,
-                                    sig_rsp - 8,
-                                    signo as u64,
-                                    cr3,
-                                );
-                                sig_ctx.rsi = uctx_va;
-                                sig_ctx.user_gs_base = gs_now;
                                 return SyscallAction::SwitchToRing3Context(sig_ctx);
                             }
                         }
-                        SyscallAction::ReturnToUser(ret)
                     }
+                }
+                match sys_res {
+                    Ok(ret) => SyscallAction::ReturnToUser(ret),
                     Err(errno) => SyscallAction::ReturnBsdError(errno.code()),
                 }
             }
@@ -670,10 +677,19 @@ impl XnuSyscallRouter {
         if let Some(r) = self.try_handle_fs_syscall(proc, num, frame, stats, is_native) {
             return r;
         }
+        if let Some(r) = self.try_handle_fs_rw_vm_syscall(proc, num, frame, stats, is_native) {
+            return r;
+        }
+        if let Some(r) = self.try_handle_launchd_bsd_syscall(proc, num, frame, is_native) {
+            return r;
+        }
         if let Some(r) = self.try_handle_info_sync_syscall(proc, num, frame, stats, is_native) {
             return r;
         }
         if let Some(r) = self.try_handle_net_kq_syscall(proc, num, frame, stats, is_native) {
+            return r;
+        }
+        if let Some(r) = self.try_handle_kq_sig_syscall(proc, num, frame, stats, is_native) {
             return r;
         }
         if let Some(r) = self.try_handle_spawn_syscall(proc, num, frame, stats, is_native) {

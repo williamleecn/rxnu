@@ -7,7 +7,9 @@ extern crate alloc;
 pub mod apic;
 pub mod arch;
 pub mod console;
+pub mod csprng;
 pub mod executor;
+pub mod heap;
 pub mod io;
 pub mod iommu;
 pub mod kmod;
@@ -90,7 +92,7 @@ pub fn bootstrap_and_enter(
 ) -> ! {
     console::init_serial();
     kprintln!("================================================================");
-    kprintln!(" RXNU (x86_64) Framekernel -- v5.0.0 GA TCB Bootstrap (`rxnu-hal`)");
+    kprintln!(" RXNU (x86_64) Framekernel -- v6.0.0 GA TCB Bootstrap (`rxnu-hal`)");
     kprintln!("================================================================");
 
     if !boot_info.is_valid() {
@@ -110,7 +112,7 @@ pub fn bootstrap_and_enter(
         halt_or_qemu_exit(QemuExitCode::Failed);
     }
     kprintln!(
-        "[rxnu-hal] FrameAllocator ({} frames / {} MiB usable), W^X Pmap/UserPmap (PML4=0x{:x}) & Dynamic Kernel Heap initialized.",
+        "[rxnu-hal] FrameAllocator ({} frames / {} MiB usable), W^X Pmap/UserPmap (PML4=0x{:x}) & Full-Reclamation Heap initialized.",
         mm::total_managed_frame_count(),
         (mm::total_managed_frame_count() * mm::PAGE_SIZE) / (1024 * 1024),
         boot_info.pml4_phys_addr
@@ -118,7 +120,7 @@ pub fn bootstrap_and_enter(
 
     time::init_tsc_calibration();
     kprintln!(
-        "[rxnu-hal] TSC calibrated at {} MHz (Commpage nt_scale=0x{:08x}, CMOS UTC epoch={}s).",
+        "[rxnu-hal] TSC calibrated at {} MHz (Commpage nt_scale=0x{:08x}, CMOS UTC epoch={}s, ChaCha20 CSPRNG ready).",
         time::tsc_freq_hz() / 1_000_000,
         time::snapshot_commpage_time(1).nt_scale,
         time::boot_unix_epoch_sec()

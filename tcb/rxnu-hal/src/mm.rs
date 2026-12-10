@@ -1,5 +1,6 @@
-//! Physical frame allocator (supporting 1 GiB+ / 64 GiB physical RAM), safe 4-level kernel `Pmap`,
-//! per-process isolated `UserPmap` (`CR3`), and global kernel slab/bump heap.
+//! Physical frame allocator (supporting 1 GiB+ / 64 GiB physical RAM with linear RAII `Drop`),
+//! safe 4-level kernel `Pmap`, per-process isolated `UserPmap` (`CR3`), protected RAM/kernel range
+//! guards for MMIO isolation, and FFI hooks into `crate::heap`.
 
 use crate::sync::IrqSpinLock;
 use crate::HalError;
@@ -17,7 +18,9 @@ const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 static GLOBAL_COMMPAGE_PHYS: AtomicU64 = AtomicU64::new(0);
 
-/// Capability token representing ownership of a 4KiB physical page frame.
+/// Capability token representing exclusive RAII ownership of a 4KiB physical page frame.
+/// Automatically reclaims the underlying physical page back to `FRAME_ALLOCATOR` on `Drop`
+/// unless explicitly transferred via `into_raw_phys()` or `dealloc_frame()`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PhysFrame {
     phys_addr: u64,
@@ -33,15 +36,38 @@ impl PhysFrame {
     pub const fn direct_map_vaddr(&self) -> u64 {
         PHYS_DIRECT_MAP_BASE + self.phys_addr
     }
+
+    /// Consumes the `PhysFrame` RAII handle without freeing the underlying physical page
+    /// (used strictly for permanent `KERNEL_PMAP` page tables and `.rkext` FFI ownership handoff).
+    #[inline]
+    pub(crate) fn into_raw_phys(mut self) -> u64 {
+        let pa = self.phys_addr;
+        self.phys_addr = 0;
+        pa
+    }
+}
+
+impl Drop for PhysFrame {
+    fn drop(&mut self) {
+        let pa = self.phys_addr;
+        if pa != 0 {
+            self.phys_addr = 0;
+            dealloc_phys_raw(pa);
+        }
+    }
 }
 
 struct RecycledNode {
     next: Option<u64>,
 }
 
+const MAX_PROTECTED_RANGES: usize = 8;
+
 struct FrameAllocInner {
     regions: [PhysMemRegion; MAX_PHYS_MEM_REGIONS],
     region_count: usize,
+    protected_ranges: [(u64, u64); MAX_PROTECTED_RANGES],
+    protected_count: usize,
     cur_region: usize,
     cur_offset: u64,
     recycled_head: Option<u64>,
@@ -55,6 +81,8 @@ impl FrameAllocInner {
         Self {
             regions: [PhysMemRegion::EMPTY; MAX_PHYS_MEM_REGIONS],
             region_count: 0,
+            protected_ranges: [(0, 0); MAX_PROTECTED_RANGES],
+            protected_count: 0,
             cur_region: 0,
             cur_offset: 0,
             recycled_head: None,
@@ -64,13 +92,66 @@ impl FrameAllocInner {
         }
     }
 
+    fn push_protected_range(&mut self, start: u64, size: u64) {
+        if size == 0 || self.protected_count >= MAX_PROTECTED_RANGES {
+            return;
+        }
+        let s = start & !0xFFFu64;
+        let e = (start.saturating_add(size).saturating_add(0xFFF)) & !0xFFFu64;
+        if e > s {
+            self.protected_ranges[self.protected_count] = (s, e);
+            self.protected_count += 1;
+        }
+    }
+
     fn init(&mut self, boot_info: &RustBootInfo) {
-        let _ = MIN_ALLOC_PHYS_ADDR;
         self.direct_map_limit = boot_info.phys_direct_map_limit;
-        let (norm_regs, cnt, total_frames) = crate::sparse_mm::normalize_sparse_usable_regions(boot_info);
+        let (norm_regs, cnt, total_frames) =
+            crate::sparse_mm::normalize_sparse_usable_regions(boot_info);
         self.regions = norm_regs;
         self.region_count = cnt;
         self.total_managed_frames = total_frames;
+
+        self.protected_count = 0;
+        // 1. Low 1 MiB BIOS / SIPI AP trampoline / real-mode tables
+        self.push_protected_range(0, MIN_ALLOC_PHYS_ADDR);
+        // 2. Kernel ELF `.text`/`.rodata`/`.data`/`.bss`
+        self.push_protected_range(boot_info.kernel_phys_base, boot_info.kernel_size_bytes);
+        // 3. Root Kernel `PML4` page table
+        self.push_protected_range(boot_info.pml4_phys_addr, PAGE_SIZE as u64);
+        // 4. Preloaded `\EFI\RXNU\INITRD.RKX` boot archive
+        self.push_protected_range(
+            boot_info.boot_archive.phys_addr,
+            boot_info.boot_archive.size_bytes,
+        );
+    }
+
+    fn overlaps_protected(&self, phys_start: u64, phys_end: u64) -> bool {
+        if self.direct_map_limit == 0 {
+            return false;
+        }
+        for i in 0..self.protected_count {
+            let (s, e) = self.protected_ranges[i];
+            if phys_start < e && phys_end > s {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn overlaps_usable_ram(&self, phys_start: u64, phys_end: u64) -> bool {
+        if self.direct_map_limit == 0 {
+            return false;
+        }
+        for i in 0..self.region_count {
+            let r = self.regions[i];
+            let rs = r.phys_start;
+            let re = r.phys_end();
+            if phys_start < re && phys_end > rs {
+                return true;
+            }
+        }
+        false
     }
 
     fn alloc_one(&mut self) -> Result<PhysFrame, HalError> {
@@ -116,8 +197,10 @@ impl FrameAllocInner {
         Err(HalError::OutOfMemory)
     }
 
-    fn dealloc_one(&mut self, frame: PhysFrame) {
-        let phys = frame.phys_addr;
+    fn dealloc_raw_pa(&mut self, phys: u64) {
+        if phys == 0 || (phys & 0xFFF) != 0 {
+            return;
+        }
         let node_ptr = (PHYS_DIRECT_MAP_BASE + phys) as *mut RecycledNode;
         unsafe {
             node_ptr.write(RecycledNode {
@@ -138,10 +221,13 @@ extern "sysv64" {
 }
 
 pub extern "sysv64" fn kmod_shared_alloc_frame(out_pa: *mut u64) -> i32 {
+    if out_pa.is_null() {
+        return -1;
+    }
     match FRAME_ALLOCATOR.lock().alloc_one() {
         Ok(f) => {
             unsafe {
-                *out_pa = f.phys_addr();
+                *out_pa = f.into_raw_phys();
             }
             0
         }
@@ -150,7 +236,7 @@ pub extern "sysv64" fn kmod_shared_alloc_frame(out_pa: *mut u64) -> i32 {
 }
 
 pub extern "sysv64" fn kmod_shared_dealloc_frame(pa: u64) {
-    FRAME_ALLOCATOR.lock().dealloc_one(PhysFrame { phys_addr: pa });
+    FRAME_ALLOCATOR.lock().dealloc_raw_pa(pa);
 }
 
 pub fn alloc_frame() -> Result<PhysFrame, HalError> {
@@ -170,14 +256,23 @@ pub fn alloc_frame() -> Result<PhysFrame, HalError> {
     }
 }
 
-pub fn dealloc_frame(frame: PhysFrame) {
+#[inline]
+fn dealloc_phys_raw(pa: u64) {
     #[cfg(not(feature = "rkext-guest"))]
     {
-        FRAME_ALLOCATOR.lock().dealloc_one(frame);
+        FRAME_ALLOCATOR.lock().dealloc_raw_pa(pa);
     }
     #[cfg(feature = "rkext-guest")]
     {
-        unsafe { __rxnu_sym_dealloc_frame(frame.phys_addr) };
+        unsafe { __rxnu_sym_dealloc_frame(pa) };
+    }
+}
+
+pub fn dealloc_frame(mut frame: PhysFrame) {
+    let pa = frame.phys_addr;
+    frame.phys_addr = 0;
+    if pa != 0 {
+        dealloc_phys_raw(pa);
     }
 }
 
@@ -198,6 +293,32 @@ pub fn total_managed_frame_count() -> usize {
 
 pub(crate) fn direct_map_limit() -> u64 {
     FRAME_ALLOCATOR.lock().direct_map_limit
+}
+
+/// Returns `true` if `[phys_start, phys_start + size_bytes)` overlaps any protected static kernel
+/// region (low 1 MiB, kernel `.text`/`.data`, root `PML4`, initial kernel heap, or boot archive).
+pub fn is_protected_kernel_phys_range(phys_start: u64, size_bytes: usize) -> bool {
+    if size_bytes == 0 {
+        return false;
+    }
+    let Some(phys_end) = phys_start.checked_add(size_bytes as u64) else {
+        return true;
+    };
+    FRAME_ALLOCATOR.lock().overlaps_protected(phys_start, phys_end)
+}
+
+/// Returns `true` if `[phys_start, phys_start + size_bytes)` overlaps EITHER a protected kernel
+/// region OR any `PhysMemKind::Usable` system RAM region (used to enforce strict MMIO-only mapping
+/// in `IoMem::map_mmio`).
+pub fn is_usable_ram_or_protected_phys_range(phys_start: u64, size_bytes: usize) -> bool {
+    if size_bytes == 0 {
+        return false;
+    }
+    let Some(phys_end) = phys_start.checked_add(size_bytes as u64) else {
+        return true;
+    };
+    let g = FRAME_ALLOCATOR.lock();
+    g.overlaps_protected(phys_start, phys_end) || g.overlaps_usable_ram(phys_start, phys_end)
 }
 
 /// Page mapping protection attributes (enforces `W^X`: writable + executable is rejected).
@@ -322,6 +443,9 @@ unsafe fn raw_map_4k_in_pml4(
             let new_pa = new_pt.phys_addr();
             if let Some(ref mut list) = owned_tables {
                 list.push(new_pt);
+            } else {
+                // Permanent `KERNEL_PMAP` intermediate table node
+                let _ = new_pt.into_raw_phys();
             }
             *entry_ptr = new_pa | inter_flags;
             table_pa = new_pa;
@@ -619,6 +743,9 @@ impl UserPmap {
     }
 
     pub fn set_perms_4k(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
+        if vaddr >= 0x0000_8000_0000_0000 {
+            return Err(HalError::OutOfBounds);
+        }
         let pml4_pa = {
             let g = self.inner.lock();
             let pa = g.pml4_frame.phys_addr();
@@ -630,6 +757,9 @@ impl UserPmap {
     }
 
     pub fn unmap_4k(&self, vaddr: u64) -> Result<u64, HalError> {
+        if vaddr >= 0x0000_8000_0000_0000 {
+            return Err(HalError::OutOfBounds);
+        }
         let (pml4_pa, old_pa) = {
             let g = self.inner.lock();
             let pa = g.pml4_frame.phys_addr();
@@ -659,14 +789,10 @@ impl UserPmap {
 impl Drop for UserPmap {
     fn drop(&mut self) {
         let mut g = self.inner.lock();
-        while let Some(pt) = g.pt_frames.pop() {
-            dealloc_frame(pt);
-        }
+        g.pt_frames.clear(); // PhysFrame::drop reclaims every user page table frame automatically!
         let dummy = PhysFrame { phys_addr: 0 };
         let pml4 = core::mem::replace(&mut g.pml4_frame, dummy);
-        if pml4.phys_addr() != 0 {
-            dealloc_frame(pml4);
-        }
+        dealloc_frame(pml4);
     }
 }
 
@@ -744,147 +870,10 @@ mod guest_heap {
     static GUEST_HEAP: RkextGuestHeap = RkextGuestHeap;
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
-mod heap_impl {
-    use super::PAGE_SIZE;
-    use crate::sync::IrqSpinLock;
-    use core::alloc::{GlobalAlloc, Layout};
-
-    const NUM_SIZE_CLASSES: usize = 8;
-    const SIZE_CLASSES: [usize; NUM_SIZE_CLASSES] = [16, 32, 64, 128, 256, 512, 1024, 2048];
-
-    struct FreeBlock {
-        next: *mut FreeBlock,
-    }
-
-    pub struct SlabBumpHeap {
-        free_lists: [*mut FreeBlock; NUM_SIZE_CLASSES],
-        bump_cur: usize,
-        bump_end: usize,
-        pub arenas_count: usize,
-        pub total_heap_bytes: usize,
-    }
-
-    unsafe impl Send for SlabBumpHeap {}
-
-    impl SlabBumpHeap {
-        pub const fn new() -> Self {
-            Self {
-                free_lists: [core::ptr::null_mut(); NUM_SIZE_CLASSES],
-                bump_cur: 0,
-                bump_end: 0,
-                arenas_count: 0,
-                total_heap_bytes: 0,
-            }
-        }
-
-        pub fn init(&mut self, start_vaddr: usize, size_bytes: usize) {
-            self.bump_cur = start_vaddr;
-            self.bump_end = start_vaddr + size_bytes;
-            self.arenas_count = 1;
-            self.total_heap_bytes = size_bytes;
-        }
-
-        pub fn install_new_arena(&mut self, start_vaddr: usize, size_bytes: usize) {
-            self.bump_cur = start_vaddr;
-            self.bump_end = start_vaddr + size_bytes;
-            self.arenas_count += 1;
-            self.total_heap_bytes += size_bytes;
-        }
-
-        fn size_class_index(layout: Layout) -> Option<usize> {
-            let req = layout.size().max(layout.align());
-            SIZE_CLASSES.iter().position(|&c| c >= req)
-        }
-
-        pub unsafe fn alloc(&mut self, layout: Layout) -> *mut u8 {
-            if let Some(idx) = Self::size_class_index(layout) {
-                let head = self.free_lists[idx];
-                if !head.is_null() {
-                    self.free_lists[idx] = (*head).next;
-                    return head as *mut u8;
-                }
-                let block_size = SIZE_CLASSES[idx];
-                let aligned = (self.bump_cur + block_size - 1) & !(block_size - 1);
-                if aligned + block_size <= self.bump_end {
-                    self.bump_cur = aligned + block_size;
-                    return aligned as *mut u8;
-                }
-            } else {
-                let align = layout.align().max(16);
-                let aligned = (self.bump_cur + align - 1) & !(align - 1);
-                if let Some(next_cur) = aligned.checked_add(layout.size()) {
-                    if next_cur <= self.bump_end {
-                        self.bump_cur = next_cur;
-                        return aligned as *mut u8;
-                    }
-                }
-            }
-            core::ptr::null_mut()
-        }
-
-        pub unsafe fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
-            if let Some(idx) = Self::size_class_index(layout) {
-                let node = ptr as *mut FreeBlock;
-                node.write(FreeBlock {
-                    next: self.free_lists[idx],
-                });
-                self.free_lists[idx] = node;
-            }
-        }
-    }
-
-    pub struct LockedKernelHeap(pub IrqSpinLock<SlabBumpHeap>);
-
-    unsafe impl GlobalAlloc for LockedKernelHeap {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            {
-                let mut g = self.0.lock();
-                let ptr = g.alloc(layout);
-                if !ptr.is_null() {
-                    return ptr;
-                }
-            }
-            let min_pages = ((layout.size() + layout.align() + PAGE_SIZE - 1) / PAGE_SIZE).max(512);
-            if let Ok(phys) = super::alloc_contiguous_phys(min_pages) {
-                let va = (rxnu_boot_proto::PHYS_DIRECT_MAP_BASE + phys) as usize;
-                let mut g = self.0.lock();
-                g.install_new_arena(va, min_pages * PAGE_SIZE);
-                return g.alloc(layout);
-            }
-            core::ptr::null_mut()
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            self.0.lock().dealloc(ptr, layout);
-        }
-    }
-
-    #[global_allocator]
-    pub static GLOBAL_KERNEL_HEAP: LockedKernelHeap =
-        LockedKernelHeap(IrqSpinLock::new(SlabBumpHeap::new()));
-
-    pub fn init_heap(heap_vaddr: usize, pages: usize) {
-        GLOBAL_KERNEL_HEAP.0.lock().init(heap_vaddr, pages * PAGE_SIZE);
-    }
-
-    pub unsafe fn raw_heap_alloc(size: usize, align: usize) -> *mut u8 {
-        let Ok(layout) = Layout::from_size_align(size, align) else {
-            return core::ptr::null_mut();
-        };
-        GLOBAL_KERNEL_HEAP.alloc(layout)
-    }
-
-    pub unsafe fn raw_heap_dealloc(ptr: *mut u8, size: usize, align: usize) {
-        if let Ok(layout) = Layout::from_size_align(size, align) {
-            GLOBAL_KERNEL_HEAP.dealloc(ptr, layout);
-        }
-    }
-}
-
 pub extern "sysv64" fn kmod_shared_alloc(size: usize, align: usize) -> *mut u8 {
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     unsafe {
-        return heap_impl::raw_heap_alloc(size, align);
+        return crate::heap::raw_heap_alloc(size, align);
     }
     #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "rkext-guest"))]
     {
@@ -906,7 +895,7 @@ pub extern "sysv64" fn kmod_shared_dealloc(ptr: *mut u8, size: usize, align: usi
     }
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     unsafe {
-        heap_impl::raw_heap_dealloc(ptr, size, align);
+        crate::heap::raw_heap_dealloc(ptr, size, align);
     }
     #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "rkext-guest"))]
     {
@@ -930,14 +919,17 @@ pub(crate) fn init_mm(boot_info: &RustBootInfo) -> Result<(), HalError> {
         let p510_ptr = (PHYS_DIRECT_MAP_BASE + boot_info.pml4_phys_addr + 510 * 8) as *mut u64;
         if (*p510_ptr & 1) == 0 {
             let pdpt = alloc_frame()?;
-            *p510_ptr = pdpt.phys_addr() | 0x3;
+            *p510_ptr = pdpt.into_raw_phys() | 0x3;
         }
     }
 
     let heap_phys = alloc_contiguous_phys(INITIAL_KERNEL_HEAP_PAGES)?;
+    FRAME_ALLOCATOR
+        .lock()
+        .push_protected_range(heap_phys, (INITIAL_KERNEL_HEAP_PAGES * PAGE_SIZE) as u64);
     let heap_vaddr = (PHYS_DIRECT_MAP_BASE + heap_phys) as usize;
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
-    heap_impl::init_heap(heap_vaddr, INITIAL_KERNEL_HEAP_PAGES);
+    crate::heap::init_heap(heap_vaddr, INITIAL_KERNEL_HEAP_PAGES);
     #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "rkext-guest"))]
     let _ = heap_vaddr;
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -949,7 +941,7 @@ pub(crate) fn init_mm(boot_info: &RustBootInfo) -> Result<(), HalError> {
 pub fn kernel_heap_stats() -> (usize, usize) {
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     {
-        let g = heap_impl::GLOBAL_KERNEL_HEAP.0.lock();
+        let g = crate::heap::GLOBAL_KERNEL_HEAP.0.lock();
         (g.arenas_count, g.total_heap_bytes)
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]

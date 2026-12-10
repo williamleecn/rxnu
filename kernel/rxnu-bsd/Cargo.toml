@@ -9,6 +9,7 @@ description = "100% Safe Rust (#![forbid(unsafe_code)]) BSD/POSIX subsystem, Com
 drv-hid-input = { path = "../../drivers/drv-hid-input" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
+rxnu-hfsplus = { path = "../rxnu-hfsplus" }
 rxnu-fat32 = { path = "../rxnu-fat32" }
 rxnu-hal = { path = "../../tcb/rxnu-hal" }
 rxnu-mach = { path = "../rxnu-mach" }

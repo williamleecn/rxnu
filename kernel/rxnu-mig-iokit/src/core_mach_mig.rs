@@ -500,16 +500,33 @@ impl IokitMigServer {
         Ok(out)
     }
 
-    pub(super) fn srv_3409_task_get_special_port(
+    pub(super) fn srv_3409_task_get_special_port_for(
         &self,
-        task: &MachTaskContext,
+        target: &MachTaskContext,
+        caller: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
         let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
         r.skip_ndr()?;
         let which = r.read_u32()? as i32;
-        if which == TASK_BOOTSTRAP_PORT && task.is_single_user_null_bootstrap() {
+        if let Some(explicit_port) = target.get_special_port(which) {
+            let pn = caller.ipc.lock().insert_send_right(explicit_port)?;
+            return Ok(Self::encode_single_port_complex_reply(req_hdr, pn, None));
+        }
+        if which == TASK_BOOTSTRAP_PORT && target.pid != 1 {
+            if let Some(root_bp) = self
+                .host_special_ports
+                .lock()
+                .get(&TASK_BOOTSTRAP_PORT)
+                .filter(|p| p.is_active())
+                .cloned()
+            {
+                let pn = caller.ipc.lock().insert_send_right(root_bp)?;
+                return Ok(Self::encode_single_port_complex_reply(req_hdr, pn, None));
+            }
+        }
+        if which == TASK_BOOTSTRAP_PORT && target.is_single_user_null_bootstrap() {
             return Ok(Self::encode_single_port_complex_reply(
                 req_hdr,
                 PortName::NULL,
@@ -519,8 +536,8 @@ impl IokitMigServer {
         let kobj = match which {
             TASK_BOOTSTRAP_PORT => KernelObject::Bootstrap(Arc::clone(&self.bootstrap)),
             TASK_KERNEL_PORT => KernelObject::Task {
-                pid: task.pid,
-                uid: task.uid,
+                pid: target.pid,
+                uid: target.uid,
             },
             TASK_HOST_PORT => KernelObject::Host,
             1..=32 => {
@@ -532,7 +549,7 @@ impl IokitMigServer {
             }
             _ => return Err(KernReturn::InvalidArgument),
         };
-        let port_name = task.ipc.lock().insert_send_right(IpcPort::new_kobject(kobj))?;
+        let port_name = caller.ipc.lock().insert_send_right(IpcPort::new_kobject(kobj))?;
         Ok(Self::encode_single_port_complex_reply(req_hdr, port_name, None))
     }
 
@@ -561,7 +578,7 @@ impl IokitMigServer {
         let svc_name = core::str::from_utf8(&raw_name[..end]).map_err(|_| KernReturn::InvalidArgument)?;
 
         let shared_port = task.ipc.lock().lookup_receive_or_send(svc_desc.name)?;
-        self.bootstrap.register(svc_name, shared_port)?;
+        self.bootstrap.register_checked(svc_name, shared_port, task.uid)?;
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
 

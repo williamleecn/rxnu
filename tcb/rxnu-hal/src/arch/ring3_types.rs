@@ -1,4 +1,5 @@
-//! Ring 3 SIMD Context (`FxsaveArea`), `SavedRing3Context`, `SyscallFrame` & XNU Syscall Decoder.
+//! Ring 3 SIMD Context (`FxsaveArea`), `SavedRing3Context` (with Mandatory Ring 3 Sanitization),
+//! `SyscallFrame`, Recoverable User-Exception Outcomes & XNU Syscall Decoder.
 
 use super::consts::*;
 #[cfg(not(feature = "rkext-guest"))]
@@ -12,7 +13,6 @@ pub struct FxsaveArea(pub [u8; 512]);
 impl FxsaveArea {
     pub const SIZE: usize = 512;
 
-    /// Clean IEEE-754 initial FPU/SSE state (`FCW = 0x037F`, `MXCSR = 0x1F80`, `XMM0..XMM15 = 0`).
     pub const fn new_default() -> Self {
         let mut b = [0u8; 512];
         b[0] = (DEFAULT_X87_FCW & 0xFF) as u8;
@@ -28,17 +28,20 @@ impl FxsaveArea {
         Self(b)
     }
 
-    /// Decodes a 512-byte user `FXSAVE64` image (e.g. from `SYS_sigreturn`) while clearing reserved
-    /// upper bits (`16..31`) of `MXCSR` so `FXRSTOR64` can never raise `#GP(0)` in Ring 0.
     pub fn from_untrusted_bytes(src: &[u8]) -> Self {
         let mut area = Self::new_default();
         let copy_len = src.len().min(Self::SIZE);
         area.0[..copy_len].copy_from_slice(&src[..copy_len]);
-        let raw_mxcsr = u32::from_le_bytes([area.0[24], area.0[25], area.0[26], area.0[27]]);
-        let safe_mxcsr = raw_mxcsr & SAFE_SSE_MXCSR_MASK;
-        area.0[24..28].copy_from_slice(&safe_mxcsr.to_le_bytes());
-        area.0[28..32].copy_from_slice(&SAFE_SSE_MXCSR_MASK.to_le_bytes());
+        area.sanitize_mxcsr_in_place();
         area
+    }
+
+    #[inline]
+    pub fn sanitize_mxcsr_in_place(&mut self) {
+        let raw_mxcsr = u32::from_le_bytes([self.0[24], self.0[25], self.0[26], self.0[27]]);
+        let safe_mxcsr = raw_mxcsr & SAFE_SSE_MXCSR_MASK;
+        self.0[24..28].copy_from_slice(&safe_mxcsr.to_le_bytes());
+        self.0[28..32].copy_from_slice(&SAFE_SSE_MXCSR_MASK.to_le_bytes());
     }
 
     #[inline]
@@ -72,7 +75,6 @@ impl Default for FxsaveArea {
     }
 }
 
-/// Hardware CPUID + Control Register FPU/SIMD & XNU `SIDT` CPU-number snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuSimdCapabilities {
     pub has_mmx: bool,
@@ -126,6 +128,11 @@ pub const fn decode_xnu_syscall(raw_rax: u64) -> XnuSyscall {
 #[inline]
 pub const fn encode_xnu_syscall(class: u8, index: u32) -> u64 {
     ((class as u64) << SYSCALL_CLASS_SHIFT) | ((index as u64) & SYSCALL_NUMBER_MASK)
+}
+
+#[inline]
+pub const fn is_safe_sysret_rip_rsp(rip: u64, rsp: u64) -> bool {
+    rip < USER_SYSRET_RIP_LIMIT && rsp < USER_CANONICAL_LIMIT
 }
 
 /// Complete architectural Ring 3 thread state (`15 GPRs + RIP/CS/RFLAGS/RSP/SS + CR3 + %gs TLS + 512B FXSAVE64`).
@@ -190,9 +197,26 @@ impl SavedRing3Context {
             fxsave: FxsaveArea::new_default(),
         }
     }
+
+    /// Enforces Ring 3 security invariants before any `iretq` transition (`sigreturn`, preemption, fork):
+    /// - Forces `CS = USER_CS64_RPL3 (0x2B)` and `SS = USER_DS64_RPL3 (0x23)` (blocks Ring 0 CS hijack!);
+    /// - Strips `IOPL`, `NT`, `VM`, `VIF`, `VIP` and forces `IF = 1` (`0x202`) in `RFLAGS`;
+    /// - Sanitizes `FXSAVE64` `MXCSR` reserved upper bits (`& 0xFFFF`);
+    /// - Clamps non-canonical `user_gs_base` into user canonical space (`< 0x0000_8000_0000_0000`).
+    #[inline]
+    pub fn sanitized_for_ring3(&self) -> Self {
+        let mut clean = *self;
+        clean.cs = USER_CS64_RPL3;
+        clean.ss = USER_DS64_RPL3;
+        clean.rflags = (clean.rflags & USER_RFLAGS_SAFE_MASK) | USER_RFLAGS_IF_ENABLED;
+        if clean.user_gs_base >= USER_CANONICAL_LIMIT {
+            clean.user_gs_base = 0;
+        }
+        clean.fxsave.sanitize_mxcsr_in_place();
+        clean
+    }
 }
 
-/// Decision returned by the preemptive `LAPIC` timer callback (`Vector 0x20`).
 #[derive(Debug, Clone, Copy)]
 pub enum PreemptDecision {
     ContinueCurrent,
@@ -200,8 +224,20 @@ pub enum PreemptDecision {
     FinishSchedulerLoop(i64),
 }
 
+/// Action returned by the BSD user-mode CPU exception handler (`CS & 3 == 3`).
+#[derive(Debug, Clone, Copy)]
+pub enum UserExceptionAction {
+    /// Switch to `SavedRing3Context` (either a signal trampoline in the same process or the next runnable process).
+    SwitchTo(SavedRing3Context),
+    /// Terminate the current Ring 3 execution session cleanly with exit/signal status `i64`.
+    ExitSession(i64),
+    /// Unhandled fatal fault.
+    Unhandled,
+}
+
 pub type PreemptTimerFn = fn(&SavedRing3Context) -> PreemptDecision;
 pub type PageFaultHandlerFn = fn(u64, u64, u64) -> bool;
+pub type UserExceptionHandlerFn = fn(u8, u64, u64, &SavedRing3Context) -> UserExceptionAction;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -254,7 +290,7 @@ impl SyscallFrame {
             r15: self.r15,
             rip: self.user_rip,
             cs: USER_CS64_RPL3,
-            rflags: self.user_rflags & !1u64,
+            rflags: (self.user_rflags & USER_RFLAGS_SAFE_MASK) | USER_RFLAGS_IF_ENABLED,
             rsp: self.user_rsp,
             ss: USER_DS64_RPL3,
             cr3_phys,

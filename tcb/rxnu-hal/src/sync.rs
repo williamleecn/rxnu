@@ -68,6 +68,23 @@ impl<T> IrqSpinLock<T> {
             irq_was_enabled,
         }
     }
+
+    pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
+        let irq_was_enabled = save_and_disable_irq();
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(IrqSpinGuard {
+                lock: self,
+                irq_was_enabled,
+            })
+        } else {
+            restore_irq(irq_was_enabled);
+            None
+        }
+    }
 }
 
 pub struct IrqSpinGuard<'a, T> {

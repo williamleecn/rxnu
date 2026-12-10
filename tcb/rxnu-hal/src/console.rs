@@ -1,4 +1,5 @@
-//! Safe early serial console (`COM1 0x3F8`), GOP visual status bar, ACPI S5 poweroff, and QEMU `isa-debug-exit`.
+//! Safe early serial console (`COM1 0x3F8` with 4 KiB RX ring buffer), GOP visual status bar,
+//! ACPI S5 poweroff, and QEMU `isa-debug-exit`.
 
 #[cfg(not(feature = "rkext-guest"))]
 use crate::sync::IrqSpinLock;
@@ -11,10 +12,27 @@ extern "sysv64" {
 }
 
 #[cfg(not(feature = "rkext-guest"))]
-struct Serial16550;
+const SERIAL_RX_RING_CAP: usize = 4096;
+
+#[cfg(not(feature = "rkext-guest"))]
+struct Serial16550 {
+    rx_ring: [u8; SERIAL_RX_RING_CAP],
+    rx_head: usize,
+    rx_tail: usize,
+    rx_len: usize,
+}
 
 #[cfg(not(feature = "rkext-guest"))]
 impl Serial16550 {
+    const fn new() -> Self {
+        Self {
+            rx_ring: [0u8; SERIAL_RX_RING_CAP],
+            rx_head: 0,
+            rx_tail: 0,
+            rx_len: 0,
+        }
+    }
+
     fn init(&mut self) {
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         unsafe {
@@ -28,7 +46,32 @@ impl Serial16550 {
         }
     }
 
+    fn push_rx_byte(&mut self, mut b: u8) {
+        if self.rx_len < SERIAL_RX_RING_CAP {
+            if b == b'\r' {
+                b = b'\n';
+            }
+            self.rx_ring[self.rx_tail] = b;
+            self.rx_tail = (self.rx_tail + 1) % SERIAL_RX_RING_CAP;
+            self.rx_len += 1;
+        }
+    }
+
+    fn drain_hw_fifo(&mut self) {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        unsafe {
+            while self.rx_len < SERIAL_RX_RING_CAP && (inb(0x3F8 + 5) & 0x01) != 0 {
+                self.push_rx_byte(inb(0x3F8));
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        if false {
+            self.push_rx_byte(0);
+        }
+    }
+
     fn write_byte(&mut self, b: u8) {
+        self.drain_hw_fifo();
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         unsafe {
             while (inb(0x3F8 + 5) & 0x20) == 0 {
@@ -40,30 +83,20 @@ impl Serial16550 {
         let _ = b;
     }
 
-    fn has_rx_byte(&self) -> bool {
-        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        unsafe {
-            (inb(0x3F8 + 5) & 0x01) != 0
-        }
-        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-        {
-            false
-        }
+    fn has_rx_byte(&mut self) -> bool {
+        self.drain_hw_fifo();
+        self.rx_len > 0
     }
 
     fn try_read_byte(&mut self) -> Option<u8> {
-        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        unsafe {
-            if (inb(0x3F8 + 5) & 0x01) != 0 {
-                Some(inb(0x3F8))
-            } else {
-                None
-            }
+        self.drain_hw_fifo();
+        if self.rx_len == 0 {
+            return None;
         }
-        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-        {
-            None
-        }
+        let b = self.rx_ring[self.rx_head];
+        self.rx_head = (self.rx_head + 1) % SERIAL_RX_RING_CAP;
+        self.rx_len -= 1;
+        Some(b)
     }
 }
 
@@ -81,11 +114,19 @@ impl Write for Serial16550 {
 }
 
 #[cfg(not(feature = "rkext-guest"))]
-static CONSOLE_LOCK: IrqSpinLock<Serial16550> = IrqSpinLock::new(Serial16550);
+static CONSOLE_LOCK: IrqSpinLock<Serial16550> = IrqSpinLock::new(Serial16550::new());
 
 pub(crate) fn init_serial() {
     #[cfg(not(feature = "rkext-guest"))]
     CONSOLE_LOCK.lock().init();
+}
+
+/// Drains QEMU / hardware 16-byte 16550 UART FIFO into the 4 KiB software ring buffer without blocking.
+pub fn poll_serial_rx_fifo() {
+    #[cfg(not(feature = "rkext-guest"))]
+    if let Some(mut g) = CONSOLE_LOCK.try_lock() {
+        g.drain_hw_fifo();
+    }
 }
 
 /// Non-destructively checks whether COM1 (`0x3F8`) has a received input byte ready.

@@ -1,0 +1,10 @@
+[package]
+name = "rxnu-hfsplus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-mach = { path = "../rxnu-mach" }
+rxnu-storage = { path = "../rxnu-storage" }

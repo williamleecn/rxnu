@@ -103,6 +103,7 @@ fn test_m29_evfilt_workloop_port_set_kqueue_and_posix_spawn_file_actions() {
                 new_fd: 2,
             },
         ],
+        port_actions: vec![],
     };
 
     apply_posix_spawn_desc_to_child(&parent, &child, &desc).expect("apply posix_spawn desc");

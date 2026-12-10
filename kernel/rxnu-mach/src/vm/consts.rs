@@ -5,3 +5,5 @@ pub const USER_TASK_VM_ALLOC_BASE: u64 = 0x0000_0002_0000_0000;
 
 /// Maximum 4 KiB read-only file pages retained in `GLOBAL_FILE_PAGE_CACHE` (`32,768` pages = `128 MiB`).
 pub const MAX_GLOBAL_PAGE_CACHE_FRAMES: usize = 32_768;
+
+pub const MAX_OOL_INPUT_BYTES: usize = 16 * 1024 * 1024;

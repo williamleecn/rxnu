@@ -1,4 +1,4 @@
-//! POSIX VFS Open Flags, Seek Modes & Symlink Limits.
+//! POSIX / Darwin VFS Open Flags, Descriptor Flags, Guarded-FD Flags, Seek Modes & Symlink Limits.
 
 pub const O_RDONLY: i32 = 0x0000;
 pub const O_WRONLY: i32 = 0x0001;
@@ -8,10 +8,25 @@ pub const O_APPEND: i32 = 0x0008;
 pub const O_NOFOLLOW: i32 = 0x0100;
 pub const O_CREAT: i32 = 0x0200;
 pub const O_TRUNC: i32 = 0x0400;
+pub const O_EXCL: i32 = 0x0800;
+pub const O_DIRECTORY: i32 = 0x0010_0000;
 pub const O_SYMLINK: i32 = 0x0020_0000;
+pub const O_CLOEXEC: i32 = 0x0100_0000; // Darwin `sys/fcntl.h`: `#define O_CLOEXEC 0x01000000`
+
+pub const FD_CLOEXEC: u32 = 0x0000_0001;
+
+// Darwin `bsd/sys/guarded.h` (`launchd` guarded descriptors):
+pub const GUARD_CLOSE: u32 = 0x0000_0001;
+pub const GUARD_DUP: u32 = 0x0000_0002;
+pub const GUARD_SOCKET_IPC: u32 = 0x0000_0004;
+pub const GUARD_FILEPORT: u32 = 0x0000_0008;
+pub const GUARD_WRITE: u32 = 0x0000_0010;
 
 pub const SEEK_SET: i32 = 0;
 pub const SEEK_CUR: i32 = 1;
 pub const SEEK_END: i32 = 2;
+pub const SEEK_HOLE: i32 = 3;
+pub const SEEK_DATA: i32 = 4;
 
 pub const MAX_SYMLINK_HOPS: usize = 16;
+pub const MAX_RAMFS_FILE_BYTES: usize = 64 * 1024 * 1024;

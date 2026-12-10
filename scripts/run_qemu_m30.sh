@@ -76,7 +76,7 @@ if [ "${QEMU_ONLY}" != "--qemu-only" ]; then
         -p rxnu-mig-iokit \
         -p rxnu-rkext-loader \
         -p rxnu-storage \
-        -p rxnu-apfs \
+        -p rxnu-apfs -p rxnu-hfsplus \
         -p rxnu-fat32 \
         -p rxnu-launchd \
         -p rxnu-net \
@@ -153,7 +153,7 @@ ELF2MACHO="${ROOT_DIR}/target/release/elf2macho"
         "${ROOT_DIR}/target/rkext_build/x86_64-unknown-none/release/libdrv_q35_ahci_rkext.a" \
         -o "${ROOT_DIR}/target/rkext_build/q35_ahci.rkext"
     RUSTFLAGS="-C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
-        cargo build --release -p rxnu-kernel --target x86_64-unknown-none
+        cargo build --release -p rxnu-kernel --features ktest --target x86_64-unknown-none
 fi
 
 ELF2MACHO="${ROOT_DIR}/target/release/elf2macho"

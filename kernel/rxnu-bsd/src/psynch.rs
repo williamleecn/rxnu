@@ -1,4 +1,4 @@
-//! Stage M28 (`v4.2.0`) — Apple `libpthread` `ksyn_wait_queue` Kernel Synchronization Engine
+//! Stage M28–M35 — Apple `libpthread` `ksyn_wait_queue` Kernel Synchronization Engine
 //! (`#301..#312` `psynch_mutex*`, `psynch_cv*`, `psynch_rw_*`) & `#367/#368` Multi-Core `workq` Pool.
 
 use crate::errno::{BsdResult, Errno};
@@ -92,7 +92,6 @@ impl PsynchTable {
         if q.preposts > 0 {
             q.preposts -= 1;
         } else {
-            // Remove duplicate registration if retrying after signal/preemption
             q.waiters.retain(|&w| w != tid);
         }
         let low_bits = if q.waiters.is_empty() {
@@ -110,7 +109,7 @@ impl PsynchTable {
         q.lseq = mgen & PTHRW_COUNT_MASK;
         if q.preposts > 0 {
             q.preposts -= 1;
-            return false; // Preposted drop already arrived: acquire immediately without blocking!
+            return false;
         }
         if !q.waiters.contains(&tid) {
             q.waiters.push_back(tid);
@@ -144,7 +143,6 @@ impl PsynchTable {
     }
 
     /// `#305 __psynch_cvwait(cv, lgenval, ugen, mutex, mugen, flags, sec, nsec)`
-    /// Registers or consumes a preposted condition-variable signal. Returns `true` if prepost satisfied immediately.
     pub fn cv_wait(&self, cv_uaddr: u64, tid: u64) -> bool {
         self.cv_waits.fetch_add(1, Ordering::AcqRel);
         let mut g = self.queues.lock();
@@ -160,7 +158,6 @@ impl PsynchTable {
     }
 
     /// `#304 __psynch_cvsignal` (`broadcast = false`) & `#303 __psynch_cvbroad` (`broadcast = true`).
-    /// Returns `(retval, woken_count)` following `kern/kern_synch.c` (`KWQ_CV_WOKE_THREAD` = `0x100` per woken waiter).
     pub fn cv_wake(&self, cv_uaddr: u64, broadcast: bool) -> (u32, usize) {
         self.cv_signals.fetch_add(1, Ordering::AcqRel);
         let mut g = self.queues.lock();
@@ -221,31 +218,36 @@ impl PsynchTable {
         0
     }
 
+    #[inline]
+    pub fn is_workq_opened(&self) -> bool {
+        self.workq_opened.load(Ordering::Acquire)
+    }
+
     /// `#368 workq_kernreturn(options, item, affinity, prio)`
     pub fn workq_kernreturn(&self, options: i32, _item: u64, affinity: i32, _prio: i32) -> BsdResult<i64> {
         self.workq_opened.store(true, Ordering::Release);
-        if (options & (WQOPS_QUEUE_REQTHREADS | WQOPS_QUEUE_REQTHREADS2)) != 0 {
-            let add_cnt = (affinity.max(1) as u32).min(MAX_WORKQ_THREADS_PER_PROC);
-            let prev = self.workq_requested_threads.load(Ordering::Acquire);
-            let next = prev.saturating_add(add_cnt).min(MAX_WORKQ_THREADS_PER_PROC);
-            self.workq_requested_threads.store(next, Ordering::Release);
-            return Ok(0);
+        match options {
+            WQOPS_QUEUE_REQTHREADS | WQOPS_QUEUE_REQTHREADS2 => {
+                let add_cnt = (affinity.max(1) as u32).min(MAX_WORKQ_THREADS_PER_PROC);
+                let prev = self.workq_requested_threads.load(Ordering::Acquire);
+                let next = prev.saturating_add(add_cnt).min(MAX_WORKQ_THREADS_PER_PROC);
+                self.workq_requested_threads.store(next, Ordering::Release);
+                Ok(0)
+            }
+            WQOPS_THREAD_RETURN | WQOPS_THREAD_KEVENT_RETURN | WQOPS_THREAD_WORKLOOP_RETURN => {
+                let cur = self.workq_parked_threads.load(Ordering::Acquire);
+                self.workq_parked_threads.store(
+                    cur.saturating_add(1).min(MAX_WORKQ_THREADS_PER_PROC),
+                    Ordering::Release,
+                );
+                Ok(0)
+            }
+            WQOPS_QUEUE_NEWSPISUPP
+            | WQOPS_SET_EVENT_MANAGER_PRIORITY
+            | WQOPS_SHOULD_NARROW
+            | WQOPS_SETUP_DISPATCH => Ok(0),
+            _ if options < 0 => Err(Errno::Einval),
+            _ => Ok(0),
         }
-        if (options & WQOPS_THREAD_RETURN) != 0 || (options & 0x0100) != 0 {
-            let cur = self.workq_parked_threads.load(Ordering::Acquire);
-            self.workq_parked_threads
-                .store(cur.saturating_add(1).min(MAX_WORKQ_THREADS_PER_PROC), Ordering::Release);
-            return Ok(0);
-        }
-        if (options
-            & (WQOPS_QUEUE_NEWSPISUPP | WQOPS_SET_EVENT_MANAGER_PRIORITY | WQOPS_SETUP_WQ))
-            != 0
-        {
-            return Ok(0);
-        }
-        if options < 0 {
-            return Err(Errno::Einval);
-        }
-        Ok(0)
     }
 }

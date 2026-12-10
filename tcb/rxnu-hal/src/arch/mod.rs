@@ -1,7 +1,9 @@
 //! `x86_64` Per-CPU GDT, 64-bit TSS, IDT exception & hardware interrupt gates (`LAPIC Timer 0x20`,
 //! `PCIe MSI 0x30`, `SMP IPI 0x41..0x44`), x87/SSE/SIMD `CR0`/`CR4` + 512-byte `FXSAVE64`/`FXRSTOR64`
 //! symmetric multi-core Ring 3 context switch (`CR3` + GPRs + `%gs` TLS + `XMM0..XMM15`),
-//! XNU `SIDT` `_os_cpu_number()` ABI, re-entrant `SYSCALL`/`SYSRETQ` sessions, and BSD `RFLAGS.CF` error ABI.
+//! XNU `SIDT` `_os_cpu_number()` ABI, re-entrant `SYSCALL`/`SYSRETQ` sessions (with CVE-2012-0217
+//! canonical `SYSRETQ` fallback & mandatory Ring 3 `CS`/`SS`/`RFLAGS` sanitization), recoverable
+//! user-mode CPU exceptions (`#DE`/`#UD`/`#GP`/`#PF`/`#MF`/`#XM`), and BSD `RFLAGS.CF` error ABI.
 
 #[cfg(not(feature = "rkext-guest"))]
 use crate::sync::IrqSpinLock;
@@ -9,13 +11,11 @@ use crate::sync::IrqSpinLock;
 pub mod consts;
 pub mod ring3_types;
 
+pub use crate::smp_tlb::current_cpu_slot;
 pub use consts::*;
 pub use ring3_types::*;
-pub use crate::smp_tlb::current_cpu_slot;
 
 pub type SyscallDispatchFn = fn(&SyscallFrame) -> SyscallAction;
-pub type PreemptTimerFn = fn(&SavedRing3Context) -> PreemptDecision;
-pub type PageFaultHandlerFn = fn(u64, u64, u64) -> bool;
 
 #[cfg(not(feature = "rkext-guest"))]
 static SYSCALL_HANDLER: IrqSpinLock<Option<SyscallDispatchFn>> = IrqSpinLock::new(None);
@@ -23,6 +23,8 @@ static SYSCALL_HANDLER: IrqSpinLock<Option<SyscallDispatchFn>> = IrqSpinLock::ne
 static PREEMPT_TIMER_HANDLER: IrqSpinLock<Option<PreemptTimerFn>> = IrqSpinLock::new(None);
 #[cfg(not(feature = "rkext-guest"))]
 static PAGE_FAULT_HANDLER: IrqSpinLock<Option<PageFaultHandlerFn>> = IrqSpinLock::new(None);
+#[cfg(not(feature = "rkext-guest"))]
+static USER_EXCEPTION_HANDLER: IrqSpinLock<Option<UserExceptionHandlerFn>> = IrqSpinLock::new(None);
 
 #[cfg(not(feature = "rkext-guest"))]
 pub fn register_syscall_handler(handler: SyscallDispatchFn) {
@@ -39,12 +41,37 @@ pub fn register_page_fault_handler(handler: Option<PageFaultHandlerFn>) {
     *PAGE_FAULT_HANDLER.lock() = handler;
 }
 
+#[cfg(not(feature = "rkext-guest"))]
+pub fn register_user_exception_handler(handler: Option<UserExceptionHandlerFn>) {
+    *USER_EXCEPTION_HANDLER.lock() = handler;
+}
+
+/// Executes `sti; hlt; cli` (or `pause` on non-bare-metal) to yield the physical CPU until the next
+/// hardware interrupt (`LAPIC Timer 0x20`, `PCIe MSI 0x30..0x3F`, or `SMP IPI`) arrives!
+#[inline]
+pub fn wait_for_interrupt_once() {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    unsafe {
+        let rflags: u64;
+        core::arch::asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags));
+        if (rflags & (1 << 9)) != 0 {
+            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+        } else {
+            core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
+    {
+        core::hint::spin_loop();
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
 mod hw {
     use super::{
-        CpuSimdCapabilities, FxsaveArea, PreemptDecision, SavedRing3Context, SyscallAction,
-        SyscallFrame, DEFAULT_SSE_MXCSR, PAGE_FAULT_HANDLER, PREEMPT_TIMER_HANDLER,
-        SYSCALL_HANDLER,
+        is_safe_sysret_rip_rsp, CpuSimdCapabilities, FxsaveArea, PreemptDecision,
+        SavedRing3Context, SyscallAction, SyscallFrame, UserExceptionAction, DEFAULT_SSE_MXCSR,
+        PAGE_FAULT_HANDLER, PREEMPT_TIMER_HANDLER, SYSCALL_HANDLER, USER_EXCEPTION_HANDLER,
     };
     use crate::apic::{
         handle_msi_interrupt, handle_smp_ipi_on_ap, handle_smp_work_steal_ipi, lapic_eoi,
@@ -202,10 +229,28 @@ mod hw {
         cr0 |= (1u64 << 1) | (1u64 << 5); // Set CR0.MP | CR0.NE
         asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
 
+        let (_eax, _ebx, ecx, _edx) = raw_cpuid(1, 0);
+        let has_xsave = (ecx & (1 << 26)) != 0;
+        let has_avx = (ecx & (1 << 28)) != 0;
+
         let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
         cr4 |= (1u64 << 9) | (1u64 << 10); // Set CR4.OSFXSR | CR4.OSXMMEXCPT
+        if has_xsave {
+            cr4 |= 1u64 << 18; // Set CR4.OSXSAVE for AVX/AVX2 (`x86-64-v3` macOS 15.2 frameworks)
+        }
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+
+        if has_xsave {
+            let xcr0: u32 = if has_avx { 0x7 } else { 0x3 };
+            asm!(
+                "xsetbv",
+                in("ecx") 0u32,
+                in("eax") xcr0,
+                in("edx") 0u32,
+                options(nomem, nostack)
+            );
+        }
 
         asm!("fninit", options(nomem, nostack));
         let mxcsr: u32 = DEFAULT_SSE_MXCSR;
@@ -485,8 +530,9 @@ mod hw {
     }
 
     pub unsafe fn enter_forked_ring3_reentrant(
-        ctx: &SavedRing3Context,
+        raw_ctx: &SavedRing3Context,
     ) -> Result<i64, crate::HalError> {
+        let ctx = raw_ctx.sanitized_for_ring3();
         let cpu = current_cpu_slot();
         let depth = PER_CPU_NEST_DEPTH[cpu];
         if depth >= MAX_RING3_NESTING {
@@ -783,7 +829,7 @@ pub fn run_mapped_ring3_process_with_cr3(
     use crate::HalError;
 
     if entry_rip == 0
-        || entry_rip >= USER_CANONICAL_LIMIT
+        || entry_rip >= USER_SYSRET_RIP_LIMIT
         || initial_user_rsp < 16
         || initial_user_rsp >= USER_CANONICAL_LIMIT
     {
@@ -833,6 +879,8 @@ pub fn execute_ring3_trampoline(
         || code_bytes.len() > PAGE_SIZE
         || (user_code_vaddr & 0xFFF) != 0
         || (user_stack_vaddr & 0xFFF) != 0
+        || user_code_vaddr >= USER_SYSRET_RIP_LIMIT
+        || user_stack_vaddr >= USER_CANONICAL_LIMIT
     {
         return Err(HalError::InvalidArgument);
     }

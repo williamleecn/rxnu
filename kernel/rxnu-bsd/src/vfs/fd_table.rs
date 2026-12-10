@@ -1,4 +1,5 @@
-//! Per-Process `FdTable`, POSIX `fdalloc` Lowest-Unused FD Allocator & Hardware NIC Bridge Hooks.
+//! Per-Process `FdTable` (`fileproc -> Arc<OpenFile>`), POSIX `fdalloc` Lowest-Unused FD Allocator,
+//! Shared File Offsets, `FD_CLOEXEC`, Guarded FDs (`launchd`) & Hardware NIC Bridge Hooks.
 
 use super::*;
 
@@ -7,17 +8,9 @@ pub(super) fn rotate_regular_file_cache_id(cache_id: &AtomicU64) {
     invalidate_global_page_cache_file(prev);
 }
 
-#[derive(Clone)]
-pub struct OpenFileDesc {
-    pub entry: VfsEntry,
-    pub flags: i32,
-    pub offset: usize,
-}
-
 pub struct FdTable {
     vfs: Arc<RamFs>,
-    next_fd: i32,
-    table: BTreeMap<i32, OpenFileDesc>,
+    table: BTreeMap<i32, FdEntry>,
 }
 
 impl FdTable {
@@ -25,54 +18,44 @@ impl FdTable {
         let mut table = BTreeMap::new();
         table.insert(
             0,
-            OpenFileDesc {
-                entry: VfsEntry::CharConsole,
-                flags: O_RDONLY,
-                offset: 0,
-            },
+            FdEntry::new(
+                OpenFile::new(VfsEntry::CharConsole, O_RDONLY, 0, &vfs),
+                false,
+            ),
         );
         table.insert(
             1,
-            OpenFileDesc {
-                entry: VfsEntry::CharConsole,
-                flags: O_WRONLY,
-                offset: 0,
-            },
+            FdEntry::new(
+                OpenFile::new(VfsEntry::CharConsole, O_WRONLY, 0, &vfs),
+                false,
+            ),
         );
         table.insert(
             2,
-            OpenFileDesc {
-                entry: VfsEntry::CharConsole,
-                flags: O_WRONLY,
-                offset: 0,
-            },
+            FdEntry::new(
+                OpenFile::new(VfsEntry::CharConsole, O_WRONLY, 0, &vfs),
+                false,
+            ),
         );
-        Self {
-            vfs,
-            next_fd: 3,
-            table,
-        }
+        Self { vfs, table }
     }
 
+    /// Clones `FdTable` across `fork()`: every child `FdEntry` shares `Arc<OpenFile>` (shared
+    /// `AtomicUsize` file offset + shared pipe/socket endpoint refcount) while preserving per-FD
+    /// `FD_CLOEXEC` and guard attributes!
     pub fn clone_for_fork(&self) -> Self {
-        let mut cloned = BTreeMap::new();
-        for (&fd, desc) in &self.table {
-            if let VfsEntry::PipeWrite(ref p) = desc.entry {
-                p.add_writer();
-            }
-            cloned.insert(fd, desc.clone());
-        }
         Self {
             vfs: Arc::clone(&self.vfs),
-            next_fd: self.next_fd,
-            table: cloned,
+            table: self.table.clone(),
         }
     }
 
-    /// Allocates the lowest unused file descriptor (`0..1024`) per POSIX.1 & XNU `bsd/kern/kern_descrip.c` (`fdalloc`).
-    fn alloc_free_fd(&mut self) -> BsdResult<i32> {
-        let _ = self.next_fd;
-        let mut cand = 0i32;
+    /// Allocates the lowest unused file descriptor (`0..1024`) per POSIX.1 & XNU `fdalloc`.
+    fn alloc_free_fd_from(&self, min_fd: i32) -> BsdResult<i32> {
+        if !(0..1024).contains(&min_fd) {
+            return Err(Errno::Einval);
+        }
+        let mut cand = min_fd;
         while cand < 1024 {
             if !self.table.contains_key(&cand) {
                 return Ok(cand);
@@ -83,41 +66,61 @@ impl FdTable {
     }
 
     pub fn alloc_socket_fd(&mut self, sid: u32) -> BsdResult<i32> {
-        let fd = self.alloc_free_fd()?;
-        self.table.insert(
-            fd,
-            OpenFileDesc {
-                entry: VfsEntry::Socket(sid),
-                flags: O_RDWR,
-                offset: 0,
-            },
-        );
+        let fd = self.alloc_free_fd_from(0)?;
+        let file = OpenFile::new(VfsEntry::Socket(sid), O_RDWR, 0, &self.vfs);
+        self.table.insert(fd, FdEntry::new(file, false));
         Ok(fd)
     }
 
     pub fn get_socket_id(&self, fd: i32) -> BsdResult<u32> {
-        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        match desc.entry {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match entry.file.entry {
             VfsEntry::Socket(sid) => Ok(sid),
             _ => Err(Errno::Enotsock),
         }
     }
 
+    /// Returns open file status flags (`F_GETFL`: `O_RDWR`, `O_NONBLOCK`, `O_APPEND`, etc.).
     pub fn get_fd_flags(&self, fd: i32) -> BsdResult<i32> {
-        Ok(self.table.get(&fd).ok_or(Errno::Ebadf)?.flags)
+        Ok(self.table.get(&fd).ok_or(Errno::Ebadf)?.file.flags())
     }
 
+    /// Updates open file status flags (`F_SETFL`, shared across duplicated `Arc<OpenFile>` handles!).
     pub fn set_fd_flags(&mut self, fd: i32, flags: i32) -> BsdResult<()> {
-        let desc = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
-        desc.flags = (desc.flags & 0x3) | (flags & !0x3);
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        entry.file.set_status_flags(flags);
         Ok(())
     }
 
+    /// Returns per-descriptor flags (`F_GETFD`: `FD_CLOEXEC = 1`).
+    pub fn get_cloexec_flags(&self, fd: i32) -> BsdResult<u32> {
+        Ok(self.table.get(&fd).ok_or(Errno::Ebadf)?.fd_flags)
+    }
+
+    /// Updates per-descriptor flags (`F_SETFD`: `FD_CLOEXEC = 1`).
+    pub fn set_cloexec_flags(&mut self, fd: i32, fd_flags: u32) -> BsdResult<()> {
+        let entry = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
+        entry.fd_flags = fd_flags & FD_CLOEXEC;
+        Ok(())
+    }
+
+    /// Automatically closes every descriptor marked `FD_CLOEXEC` during `execve`!
+    pub fn close_cloexec_on_exec(&mut self) {
+        self.table.retain(|_, entry| !entry.is_cloexec());
+    }
+
+    /// Closes every descriptor marked `FD_CLOEXEC` unless explicitly retained in `keep` (`posix_spawn`).
+    pub fn close_cloexec_not_in(&mut self, keep: &alloc::collections::BTreeSet<i32>) {
+        self.table
+            .retain(|fd, entry| keep.contains(fd) || !entry.is_cloexec());
+    }
+
     pub fn poll_fd_readiness(&self, fd: i32) -> (usize, bool) {
-        let Some(desc) = self.table.get(&fd) else {
+        let Some(entry) = self.table.get(&fd) else {
             return (0, false);
         };
-        match &desc.entry {
+        let off = entry.file.offset();
+        match &entry.file.entry {
             VfsEntry::Socket(sid) => self.vfs.net_stack.poll_readiness(*sid),
             VfsEntry::PipeRead(p) => {
                 let rd = p.readable_bytes();
@@ -127,13 +130,15 @@ impl FdTable {
                     (0, false)
                 }
             }
-            VfsEntry::PipeWrite(_) => (0, true),
-            VfsEntry::HidDevice(h) => (h.readable_bytes(), false),
-            VfsEntry::RegularFile { buf, .. } => {
-                (buf.lock().len().saturating_sub(desc.offset), true)
+            VfsEntry::PipeWrite(p) => {
+                let wr = !p.has_open_readers()
+                    || p.readable_bytes() < PipeBuffer::MAX_PIPE_BUFFER_BYTES;
+                (0, wr)
             }
+            VfsEntry::HidDevice(h) => (h.readable_bytes(), false),
+            VfsEntry::RegularFile { buf, .. } => (buf.lock().len().saturating_sub(off), true),
             VfsEntry::StreamingApfsFile { source, .. } => {
-                ((source.file_len() as usize).saturating_sub(desc.offset), true)
+                ((source.file_len() as usize).saturating_sub(off), true)
             }
             VfsEntry::PtyMaster(pty) => (pty.readable_master_bytes(), true),
             VfsEntry::PtySlave(pty) => (pty.readable_slave_bytes(), true),
@@ -154,58 +159,62 @@ impl FdTable {
     }
 
     pub fn alloc_kqueue(&mut self) -> BsdResult<i32> {
-        let fd = self.alloc_free_fd()?;
+        self.alloc_guarded_kqueue(0, 0, false)
+    }
+
+    pub fn alloc_guarded_kqueue(
+        &mut self,
+        guard_id: u64,
+        guard_flags: u32,
+        cloexec: bool,
+    ) -> BsdResult<i32> {
+        let fd = self.alloc_free_fd_from(0)?;
+        let kq = KqueueInstance::new();
+        self.vfs.register_kqueue_watcher(&kq);
+        let file = OpenFile::new(VfsEntry::Kqueue(kq), O_RDWR, 0, &self.vfs);
         self.table.insert(
             fd,
-            OpenFileDesc {
-                entry: VfsEntry::Kqueue(KqueueInstance::new()),
-                flags: O_RDWR,
-                offset: 0,
-            },
+            FdEntry::new_guarded(file, cloexec, guard_id, guard_flags),
         );
         Ok(fd)
     }
 
     pub fn alloc_pipe_pair(&mut self) -> BsdResult<(i32, i32)> {
-        let pipe = PipeBuffer::new();
-        let rfd = self.alloc_free_fd()?;
-        self.table.insert(
-            rfd,
-            OpenFileDesc {
-                entry: VfsEntry::PipeRead(Arc::clone(&pipe)),
-                flags: O_RDONLY,
-                offset: 0,
-            },
-        );
-        let wfd = self.alloc_free_fd()?;
-        self.table.insert(
-            wfd,
-            OpenFileDesc {
-                entry: VfsEntry::PipeWrite(pipe),
-                flags: O_WRONLY,
-                offset: 0,
-            },
-        );
+        let pipe = PipeBuffer::new_unbound();
+        let r_file = OpenFile::new(VfsEntry::PipeRead(Arc::clone(&pipe)), O_RDONLY, 0, &self.vfs);
+        let rfd = self.alloc_free_fd_from(0)?;
+        self.table.insert(rfd, FdEntry::new(r_file, false));
+        let w_file = OpenFile::new(VfsEntry::PipeWrite(pipe), O_WRONLY, 0, &self.vfs);
+        let wfd = self.alloc_free_fd_from(0)?;
+        self.table.insert(wfd, FdEntry::new(w_file, false));
         Ok((rfd, wfd))
     }
 
     pub fn is_fd_nonblocking(&self, fd: i32) -> bool {
         self.table
             .get(&fd)
-            .map(|d| (d.flags & O_NONBLOCK) != 0)
+            .map(|e| (e.file.flags() & O_NONBLOCK) != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn is_char_console_fd(&self, fd: i32) -> bool {
+        self.table
+            .get(&fd)
+            .map(|e| matches!(e.file.entry, VfsEntry::CharConsole))
             .unwrap_or(false)
     }
 
     pub fn is_blocking_stream_fd(&self, fd: i32) -> bool {
-        let Some(desc) = self.table.get(&fd) else {
+        let Some(entry) = self.table.get(&fd) else {
             return false;
         };
-        if (desc.flags & O_NONBLOCK) != 0 {
+        if (entry.file.flags() & O_NONBLOCK) != 0 {
             return false;
         }
         matches!(
-            desc.entry,
+            entry.file.entry,
             VfsEntry::PipeRead(_)
+                | VfsEntry::PipeWrite(_)
                 | VfsEntry::PtyMaster(_)
                 | VfsEntry::PtySlave(_)
                 | VfsEntry::Socket(_)
@@ -213,23 +222,22 @@ impl FdTable {
         )
     }
 
-    /// Duplicates `old_fd` into the lowest unused descriptor `>= min_fd` (`#41 dup` & `fcntl F_DUPFD`/`F_DUPFD_CLOEXEC`).
+    pub fn dup(&mut self, old_fd: i32) -> BsdResult<i32> {
+        self.dup_from_ex(old_fd, 0, false)
+    }
+
     pub fn dup_from(&mut self, old_fd: i32, min_fd: i32) -> BsdResult<i32> {
-        if !(0..1024).contains(&min_fd) {
-            return Err(Errno::Einval);
+        self.dup_from_ex(old_fd, min_fd, false)
+    }
+
+    pub fn dup_from_ex(&mut self, old_fd: i32, min_fd: i32, cloexec: bool) -> BsdResult<i32> {
+        let src = self.table.get(&old_fd).ok_or(Errno::Ebadf)?;
+        if src.is_dup_guarded() {
+            return Err(Errno::Eperm);
         }
-        let desc = self.table.get(&old_fd).ok_or(Errno::Ebadf)?.clone();
-        let mut cand = min_fd;
-        while cand < 1024 && self.table.contains_key(&cand) {
-            cand += 1;
-        }
-        if cand >= 1024 {
-            return Err(Errno::Emfile);
-        }
-        if let VfsEntry::PipeWrite(ref p) = desc.entry {
-            p.add_writer();
-        }
-        self.table.insert(cand, desc);
+        let file = Arc::clone(&src.file);
+        let cand = self.alloc_free_fd_from(min_fd)?;
+        self.table.insert(cand, FdEntry::new(file, cloexec));
         Ok(cand)
     }
 
@@ -237,36 +245,50 @@ impl FdTable {
         if !(0..1024).contains(&new_fd) {
             return Err(Errno::Ebadf);
         }
-        let desc = self.table.get(&old_fd).ok_or(Errno::Ebadf)?.clone();
+        let src = self.table.get(&old_fd).ok_or(Errno::Ebadf)?;
+        if src.is_dup_guarded() {
+            return Err(Errno::Eperm);
+        }
         if old_fd == new_fd {
             return Ok(new_fd);
         }
-        if let Some(prev) = self.table.remove(&new_fd) {
-            if let VfsEntry::PipeWrite(ref p) = prev.entry {
-                p.remove_writer();
+        if let Some(existing) = self.table.get(&new_fd) {
+            if existing.is_close_guarded() {
+                return Err(Errno::Eperm);
             }
         }
-        if let VfsEntry::PipeWrite(ref p) = desc.entry {
-            p.add_writer();
-        }
-        self.table.insert(new_fd, desc);
+        let file = Arc::clone(&src.file);
+        // POSIX `dup2` clears `FD_CLOEXEC` on `new_fd` and drops any previous `FdEntry` at `new_fd`!
+        self.table.insert(new_fd, FdEntry::new(file, false));
         Ok(new_fd)
     }
 
     pub fn ioctl(&self, fd: i32, cmd: u64) -> BsdResult<[u8; 8]> {
-        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        match (&desc.entry, cmd) {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match (&entry.file.entry, cmd) {
             (VfsEntry::PtyMaster(pty) | VfsEntry::PtySlave(pty), TIOCGWINSZ) => {
                 Ok(pty.winsize_bytes())
             }
             (VfsEntry::CharConsole, TIOCGWINSZ) => Ok([25, 0, 80, 0, 0, 0, 0, 0]),
+            (
+                VfsEntry::PtyMaster(_) | VfsEntry::PtySlave(_) | VfsEntry::CharConsole,
+                TIOCPTYGRANT | TIOCPTYUNLK | TIOCSCTTY,
+            ) => Ok([0u8; 8]),
+            _ => Err(Errno::Enotty),
+        }
+    }
+
+    pub fn ioctl_pty_slave_name_128(&self, fd: i32) -> BsdResult<[u8; 128]> {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &entry.file.entry {
+            VfsEntry::PtyMaster(pty) | VfsEntry::PtySlave(pty) => Ok(pty.slave_dev_name_128()),
             _ => Err(Errno::Enotty),
         }
     }
 
     pub fn get_tty_pty(&self, fd: i32) -> BsdResult<Option<Arc<PtyPair>>> {
-        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        match &desc.entry {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &entry.file.entry {
             VfsEntry::PtyMaster(pty) | VfsEntry::PtySlave(pty) => Ok(Some(Arc::clone(pty))),
             VfsEntry::CharConsole => Ok(None),
             _ => Err(Errno::Enotty),
@@ -274,22 +296,32 @@ impl FdTable {
     }
 
     pub fn get_kqueue(&self, fd: i32) -> BsdResult<Arc<KqueueInstance>> {
-        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        match &desc.entry {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &entry.file.entry {
             VfsEntry::Kqueue(kq) => Ok(Arc::clone(kq)),
             _ => Err(Errno::Einval),
         }
     }
 
     pub fn notify_kqueues_proc_exit(&self, pid: u32, status: i32) {
-        for desc in self.table.values() {
-            if let VfsEntry::Kqueue(ref kq) = desc.entry {
+        for entry in self.table.values() {
+            if let VfsEntry::Kqueue(ref kq) = entry.file.entry {
                 kq.notify_proc_exit(pid, status);
             }
         }
     }
 
     pub fn open(&mut self, path: &str, flags: i32) -> BsdResult<i32> {
+        self.open_guarded(path, flags, 0, 0)
+    }
+
+    pub fn open_guarded(
+        &mut self,
+        path: &str,
+        flags: i32,
+        guard_id: u64,
+        guard_flags: u32,
+    ) -> BsdResult<i32> {
         let follow_leaf = (flags & (O_NOFOLLOW | O_SYMLINK)) == 0;
         let resolved = self.vfs.resolve_path_with_symlinks(path, follow_leaf)?;
 
@@ -297,7 +329,12 @@ impl FdTable {
             Ok(VfsEntry::Symlink { .. }) if (flags & O_NOFOLLOW) != 0 => {
                 return Err(Errno::Eloop);
             }
-            Ok(e) => e,
+            Ok( if_existing ) => {
+                if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 {
+                    return Err(Errno::Eexist);
+                }
+                if_existing
+            }
             Err(Errno::Enoent) if (flags & O_CREAT) != 0 => {
                 self.vfs
                     .insert_file_with_mode(&resolved, 0o100644, Vec::new())?;
@@ -306,7 +343,15 @@ impl FdTable {
             Err(e) => return Err(e),
         };
 
-        // Writable overlay copy-up if opening a read-only `StreamingApfsFile` for writing!
+        if (flags & O_DIRECTORY) != 0 && !matches!(entry, VfsEntry::Directory(_)) {
+            return Err(Errno::Enotdir);
+        }
+
+        // Dynamic multi-instance `/dev/ptmx` pseudo-terminal allocation!
+        if matches!(entry, VfsEntry::PtmxMux) {
+            entry = self.vfs.allocate_ptmx_master()?;
+        }
+
         if (flags & 0x3) != O_RDONLY {
             if let VfsEntry::StreamingApfsFile { ref path, .. } = entry {
                 let p = path.clone();
@@ -332,14 +377,12 @@ impl FdTable {
             }
         }
 
-        let fd = self.alloc_free_fd()?;
+        let fd = self.alloc_free_fd_from(0)?;
+        let cloexec = (flags & O_CLOEXEC) != 0;
+        let open_file = OpenFile::new(entry, flags, init_offset, &self.vfs);
         self.table.insert(
             fd,
-            OpenFileDesc {
-                entry,
-                flags,
-                offset: init_offset,
-            },
+            FdEntry::new_guarded(open_file, cloexec, guard_id, guard_flags),
         );
         Ok(fd)
     }
@@ -348,74 +391,84 @@ impl FdTable {
         self.table.get(&fd).cloned().ok_or(Errno::Ebadf)
     }
 
-    pub fn install_inherited_fd(&mut self, dst_fd: i32, desc: OpenFileDesc) -> BsdResult<()> {
-        if !(0..256).contains(&dst_fd) {
+    pub fn install_any_free_fd(&mut self, mut desc: OpenFileDesc) -> BsdResult<i32> {
+        let fd = self.alloc_free_fd_from(0)?;
+        desc.fd_flags &= !FD_CLOEXEC;
+        self.table.insert(fd, desc);
+        Ok(fd)
+    }
+
+    pub fn install_inherited_fd(&mut self, dst_fd: i32, mut desc: OpenFileDesc) -> BsdResult<()> {
+        if !(0..1024).contains(&dst_fd) {
             return Err(Errno::Ebadf);
         }
-        if let Some(prev) = self.table.remove(&dst_fd) {
-            if let VfsEntry::PipeWrite(ref p) = prev.entry {
-                p.remove_writer();
-            }
-        }
-        if let VfsEntry::PipeWrite(ref p) = desc.entry {
-            p.add_writer();
-        }
+        desc.fd_flags &= !FD_CLOEXEC;
         self.table.insert(dst_fd, desc);
         Ok(())
     }
 
-
     pub fn close_unlisted_fds(&mut self, keep: &alloc::collections::BTreeSet<i32>) {
-        let all_fds: Vec<i32> = self.table.keys().copied().collect();
-        for fd in all_fds {
-            if !keep.contains(&fd) {
-                let _ = self.close(fd);
-            }
-        }
+        self.table.retain(|fd, _| keep.contains(fd));
     }
 
     pub fn close_all(&mut self) {
-        let keys: Vec<i32> = self.table.keys().copied().collect();
-        for fd in keys {
-            let _ = self.close(fd);
-        }
+        self.table.clear();
     }
 
     pub fn close(&mut self, fd: i32) -> BsdResult<()> {
-        let removed = self.table.remove(&fd).ok_or(Errno::Ebadf)?;
-        match removed.entry {
-            VfsEntry::PipeWrite(ref p) => p.remove_writer(),
-            VfsEntry::Socket(sid) => {
-                let still_ref = self
-                    .table
-                    .values()
-                    .any(|d| matches!(d.entry, VfsEntry::Socket(other) if other == sid));
-                if !still_ref {
-                    let _ = self.vfs.net_stack.shutdown_or_close(sid, true);
-                }
-            }
-            _ => {}
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        if entry.is_close_guarded() {
+            return Err(Errno::Eperm);
         }
+        let _ = self.table.remove(&fd);
         Ok(())
     }
 
+    pub fn guarded_close(&mut self, fd: i32, guard_id: u64) -> BsdResult<()> {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        if entry.guard_id != 0 && entry.guard_id != guard_id {
+            return Err(Errno::Eperm);
+        }
+        let _ = self.table.remove(&fd);
+        Ok(())
+    }
+
+    pub fn change_fdguard(
+        &mut self,
+        fd: i32,
+        old_guard: u64,
+        new_guard: u64,
+        new_guard_flags: u32,
+    ) -> BsdResult<u32> {
+        let entry = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
+        if entry.guard_id != old_guard {
+            return Err(Errno::Eperm);
+        }
+        let prev_flags = entry.guard_flags;
+        entry.guard_id = new_guard;
+        entry.guard_flags = new_guard_flags;
+        Ok(prev_flags)
+    }
+
     pub fn read(&mut self, fd: i32, dst: &mut [u8]) -> BsdResult<usize> {
-        let desc = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
-        if (desc.flags & 0x3) == O_WRONLY {
+        let file = Arc::clone(&self.table.get(&fd).ok_or(Errno::Ebadf)?.file);
+        if (file.flags() & 0x3) == O_WRONLY {
             return Err(Errno::Ebadf);
         }
-        match &desc.entry {
+        match &file.entry {
             VfsEntry::RegularFile { path, buf, .. } => {
                 let g = buf.lock();
-                let avail = self.vfs.ubc.cached_read(path, &g, desc.offset, dst);
-                desc.offset += avail;
+                let off = file.offset();
+                let avail = self.vfs.ubc.cached_read(path, &g, off, dst);
+                file.advance_offset(avail);
                 Ok(avail)
             }
             VfsEntry::StreamingApfsFile { source, .. } => {
+                let off = file.offset();
                 let n = source
-                    .read_at(desc.offset as u64, dst)
+                    .read_at(off as u64, dst)
                     .map_err(Errno::from_kern_return)?;
-                desc.offset += n;
+                file.advance_offset(n);
                 Ok(n)
             }
             VfsEntry::PipeRead(pipe) => pipe.read(dst),
@@ -432,25 +485,13 @@ impl FdTable {
                 if !self.vfs.is_interactive_serial_input() || dst.is_empty() {
                     return Ok(0);
                 }
-                if (desc.flags & O_NONBLOCK) != 0 {
-                    match rxnu_hal::console::try_read_serial_byte() {
-                        Some(b) => {
-                            dst[0] = b;
-                            Ok(1)
-                        }
-                        None => Err(Errno::Eagain),
+                match rxnu_hal::console::try_read_serial_byte() {
+                    Some(0x04) if (file.flags() & O_NONBLOCK) == 0 => Ok(0),
+                    Some(b) => {
+                        dst[0] = b;
+                        Ok(1)
                     }
-                } else {
-                    loop {
-                        if let Some(b) = rxnu_hal::console::try_read_serial_byte() {
-                            if b == 0x04 {
-                                return Ok(0);
-                            }
-                            dst[0] = b;
-                            return Ok(1);
-                        }
-                        core::hint::spin_loop();
-                    }
+                    None => Err(Errno::Eagain),
                 }
             }
             VfsEntry::CharNull => Ok(0),
@@ -465,16 +506,17 @@ impl FdTable {
             VfsEntry::Directory(_)
             | VfsEntry::Symlink { .. }
             | VfsEntry::Kqueue(_)
-            | VfsEntry::PipeWrite(_) => Err(Errno::Einval),
+            | VfsEntry::PipeWrite(_)
+            | VfsEntry::PtmxMux => Err(Errno::Einval),
         }
     }
 
     pub fn write(&mut self, fd: i32, src: &[u8]) -> BsdResult<usize> {
-        let desc = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
-        if (desc.flags & 0x3) == O_RDONLY {
+        let file = Arc::clone(&self.table.get(&fd).ok_or(Errno::Ebadf)?.file);
+        if (file.flags() & 0x3) == O_RDONLY {
             return Err(Errno::Ebadf);
         }
-        match &desc.entry {
+        match &file.entry {
             VfsEntry::RegularFile {
                 path,
                 buf,
@@ -482,16 +524,25 @@ impl FdTable {
                 ..
             } => {
                 let mut g = buf.lock();
-                if (desc.flags & O_APPEND) != 0 {
-                    desc.offset = g.len();
+                let start_off = if (file.flags() & O_APPEND) != 0 {
+                    g.len()
+                } else {
+                    file.offset()
+                };
+                let end = start_off.saturating_add(src.len());
+                if end > MAX_RAMFS_FILE_BYTES {
+                    return Err(Errno::Efbig);
                 }
-                let end = desc.offset.saturating_add(src.len());
                 if end > g.len() {
                     g.resize(end, 0);
                 }
-                g[desc.offset..end].copy_from_slice(src);
-                desc.offset = end;
-                let snap = if self.vfs.match_fat32_mount(path).is_some() { Some(g.clone()) } else { None };
+                g[start_off..end].copy_from_slice(src);
+                file.set_offset(end);
+                let snap = if self.vfs.match_fat32_mount(path).is_some() {
+                    Some(g.clone())
+                } else {
+                    None
+                };
                 drop(g);
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
@@ -524,16 +575,20 @@ impl FdTable {
             | VfsEntry::Symlink { .. }
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeRead(_)
-            | VfsEntry::HidDevice(_) => Err(Errno::Eacces),
+            | VfsEntry::HidDevice(_)
+            | VfsEntry::PtmxMux => Err(Errno::Eacces),
         }
     }
 
     pub fn ftruncate(&mut self, fd: i32, new_len: usize) -> BsdResult<()> {
-        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        if (desc.flags & 0x3) == O_RDONLY {
+        if new_len > MAX_RAMFS_FILE_BYTES {
+            return Err(Errno::Efbig);
+        }
+        let file = Arc::clone(&self.table.get(&fd).ok_or(Errno::Ebadf)?.file);
+        if (file.flags() & 0x3) == O_RDONLY {
             return Err(Errno::Einval);
         }
-        match &desc.entry {
+        match &file.entry {
             VfsEntry::RegularFile {
                 path,
                 buf,
@@ -543,7 +598,11 @@ impl FdTable {
                 let snap = {
                     let mut g = buf.lock();
                     g.resize(new_len, 0);
-                    if self.vfs.match_fat32_mount(path).is_some() { Some(g.clone()) } else { None }
+                    if self.vfs.match_fat32_mount(path).is_some() {
+                        Some(g.clone())
+                    } else {
+                        None
+                    }
                 };
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
@@ -557,11 +616,11 @@ impl FdTable {
     }
 
     pub fn pread(&self, fd: i32, dst: &mut [u8], offset: usize) -> BsdResult<usize> {
-        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        if (desc.flags & 0x3) == O_WRONLY {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        if (entry.file.flags() & 0x3) == O_WRONLY {
             return Err(Errno::Ebadf);
         }
-        match &desc.entry {
+        match &entry.file.entry {
             VfsEntry::RegularFile { path, buf, .. } => {
                 let g = buf.lock();
                 Ok(self.vfs.ubc.cached_read(path, &g, offset, dst))
@@ -574,24 +633,31 @@ impl FdTable {
     }
 
     pub fn pwrite(&self, fd: i32, src: &[u8], offset: usize) -> BsdResult<usize> {
-        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        if (desc.flags & 0x3) == O_RDONLY {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        if (entry.file.flags() & 0x3) == O_RDONLY {
             return Err(Errno::Ebadf);
         }
-        match &desc.entry {
+        match &entry.file.entry {
             VfsEntry::RegularFile {
                 path,
                 buf,
                 cache_id,
                 ..
             } => {
-                let mut g = buf.lock();
                 let end = offset.saturating_add(src.len());
+                if end > MAX_RAMFS_FILE_BYTES {
+                    return Err(Errno::Efbig);
+                }
+                let mut g = buf.lock();
                 if end > g.len() {
                     g.resize(end, 0);
                 }
                 g[offset..end].copy_from_slice(src);
-                let snap = if self.vfs.match_fat32_mount(path).is_some() { Some(g.clone()) } else { None };
+                let snap = if self.vfs.match_fat32_mount(path).is_some() {
+                    Some(g.clone())
+                } else {
+                    None
+                };
                 drop(g);
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
@@ -605,15 +671,29 @@ impl FdTable {
     }
 
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> BsdResult<u64> {
-        let desc = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
-        let len: i64 = match &desc.entry {
+        let file = Arc::clone(&self.table.get(&fd).ok_or(Errno::Ebadf)?.file);
+        let len: i64 = match &file.entry {
             VfsEntry::RegularFile { buf, .. } => buf.lock().len() as i64,
             VfsEntry::StreamingApfsFile { source, .. } => source.file_len() as i64,
             _ => return Err(Errno::Espipe),
         };
+        if whence == SEEK_HOLE {
+            if offset < 0 || offset >= len {
+                return Err(Errno::Enxio);
+            }
+            file.set_offset(len as usize);
+            return Ok(len as u64);
+        }
+        if whence == SEEK_DATA {
+            if offset < 0 || offset >= len {
+                return Err(Errno::Enxio);
+            }
+            file.set_offset(offset as usize);
+            return Ok(offset as u64);
+        }
         let base: i64 = match whence {
             SEEK_SET => 0,
-            SEEK_CUR => desc.offset as i64,
+            SEEK_CUR => file.offset() as i64,
             SEEK_END => len,
             _ => return Err(Errno::Einval),
         };
@@ -621,17 +701,16 @@ impl FdTable {
         if new_pos < 0 {
             return Err(Errno::Einval);
         }
-        desc.offset = new_pos as usize;
+        file.set_offset(new_pos as usize);
         Ok(new_pos as u64)
     }
 
-    /// Returns a lazy `FilePageSource` for `fd` without copying or reading any file data blocks!
     pub fn get_file_page_source(&self, fd: i32) -> BsdResult<Arc<dyn FilePageSource>> {
-        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        if (desc.flags & 0x3) == O_WRONLY {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        if (entry.file.flags() & 0x3) == O_WRONLY {
             return Err(Errno::Eacces);
         }
-        match &desc.entry {
+        match &entry.file.entry {
             VfsEntry::RegularFile { buf, cache_id, .. } => Ok(Arc::new(RamFsPageSource {
                 cache_id: Arc::clone(cache_id),
                 buf: Arc::clone(buf),
@@ -644,8 +723,8 @@ impl FdTable {
     }
 
     pub fn get_regular_file_bytes(&self, fd: i32) -> BsdResult<Arc<Vec<u8>>> {
-        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        match &desc.entry {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &entry.file.entry {
             VfsEntry::RegularFile { buf, .. } => Ok(Arc::new(buf.lock().clone())),
             VfsEntry::StreamingApfsFile { source, .. } => {
                 let len = source.file_len() as usize;
@@ -662,8 +741,8 @@ impl FdTable {
     }
 
     pub fn get_fd_path(&self, fd: i32) -> BsdResult<String> {
-        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        match &desc.entry {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &entry.file.entry {
             VfsEntry::RegularFile { path, .. }
             | VfsEntry::StreamingApfsFile { path, .. }
             | VfsEntry::Symlink { path, .. }
@@ -672,19 +751,17 @@ impl FdTable {
             VfsEntry::CharNull => Ok(String::from("/dev/null")),
             VfsEntry::CharZero => Ok(String::from("/dev/zero")),
             VfsEntry::CharRandom => Ok(String::from("/dev/urandom")),
-            VfsEntry::PtyMaster(_) => Ok(String::from("/dev/ptmx")),
-            VfsEntry::PtySlave(_) => Ok(String::from("/dev/ttys000")),
+            VfsEntry::PtmxMux | VfsEntry::PtyMaster(_) => Ok(String::from("/dev/ptmx")),
+            VfsEntry::PtySlave(pty) => Ok(pty.slave_dev_path()),
             _ => Err(Errno::Einval),
         }
     }
 
     pub fn read_direntries64(&mut self, fd: i32, max_bytes: usize) -> BsdResult<(Vec<u8>, u64)> {
-        let (dir_path, cur_idx) = {
-            let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-            match &desc.entry {
-                VfsEntry::Directory(p) => (p.clone(), desc.offset),
-                _ => return Err(Errno::Einval),
-            }
+        let file = Arc::clone(&self.table.get(&fd).ok_or(Errno::Ebadf)?.file);
+        let (dir_path, cur_idx) = match &file.entry {
+            VfsEntry::Directory(p) => (p.clone(), file.offset()),
+            _ => return Err(Errno::Einval),
         };
         let entries = self.vfs.list_dir_entries_typed(&dir_path)?;
         let base_off = cur_idx as u64;
@@ -713,43 +790,66 @@ impl FdTable {
             out[start + 21..start + 21 + namlen].copy_from_slice(&name.as_bytes()[..namlen]);
             idx += 1;
         }
-        if let Some(desc) = self.table.get_mut(&fd) {
-            desc.offset = idx;
-        }
+        file.set_offset(idx);
         Ok((out, base_off))
     }
 
     pub fn stat_fd_ex(&self, fd: i32) -> BsdResult<VfsStatInfo> {
-        let desc = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        let info = match &desc.entry {
-            VfsEntry::Directory(p) => VfsStatInfo {
-                mode: 0o040755,
-                ino: fnv1a_ino(p),
-                size: 0,
-            },
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        let mtime_sec = 1_733_529_600;
+        let info = match &entry.file.entry {
+            VfsEntry::Directory(p) => {
+                if let Some(hi) = self.vfs.stat_hfs_fallback(p) {
+                    hi
+                } else {
+                    VfsStatInfo {
+                        mode: 0o040755,
+                        ino: fnv1a_ino(p),
+                        size: 0,
+                        mtime_sec,
+                    }
+                }
+            }
             VfsEntry::RegularFile {
                 path, buf, mode, ..
             } => VfsStatInfo {
                 mode: *mode,
                 ino: fnv1a_ino(path),
                 size: buf.lock().len() as u64,
+                mtime_sec,
             },
             VfsEntry::StreamingApfsFile {
                 path, source, mode, ..
-            } => VfsStatInfo {
-                mode: *mode,
-                ino: fnv1a_ino(path),
-                size: source.file_len(),
-            },
-            VfsEntry::Symlink { path, target } => VfsStatInfo {
-                mode: 0o120777,
-                ino: fnv1a_ino(path),
-                size: target.len() as u64,
-            },
+            } => {
+                if let Some(hi) = self.vfs.stat_hfs_fallback(path) {
+                    hi
+                } else {
+                    VfsStatInfo {
+                        mode: *mode,
+                        ino: fnv1a_ino(path),
+                        size: source.file_len(),
+                        mtime_sec,
+                    }
+                }
+            }
+            VfsEntry::Symlink { path, target } => {
+                if !self.vfs.files.lock().contains_key(path) {
+                    if let Some(hi) = self.vfs.stat_hfs_fallback(path) {
+                        return Ok(hi);
+                    }
+                }
+                VfsStatInfo {
+                    mode: 0o120777,
+                    ino: fnv1a_ino(path),
+                    size: target.len() as u64,
+                    mtime_sec,
+                }
+            }
             _ => VfsStatInfo {
                 mode: 0o020666,
                 ino: 0x1000 + (fd as u64),
                 size: 0,
+                mtime_sec,
             },
         };
         Ok(info)
@@ -780,6 +880,7 @@ pub fn register_hw_net_pump_hook(pump: Option<HwNetPumpFn>) {
 
 #[inline]
 pub fn pump_hw_network_io() {
+    rxnu_hal::console::poll_serial_rx_fifo();
     let cb_opt = *GLOBAL_HW_NET_PUMP_HOOK.lock();
     if let Some(cb) = cb_opt {
         cb();

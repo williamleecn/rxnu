@@ -141,7 +141,11 @@ pub enum SerializeError {
     MalformedDictKey,
     TooLarge,
     MalformedXml,
+    NestingTooDeep,
 }
+
+/// Maximum recursion depth allowed by `decode_xml_subset` to prevent untrusted XML stack exhaustion.
+pub const MAX_XML_DEPTH: usize = 32;
 
 fn push_u32_le(buf: &mut Vec<u8>, word: u32) {
     buf.extend_from_slice(&word.to_le_bytes());
@@ -549,11 +553,14 @@ pub fn decode_xml_subset(mut src: &str) -> Result<OsValue, SerializeError> {
         src = rest[gt + 1..].trim();
         src = src.strip_suffix("</plist>").unwrap_or(src).trim();
     }
-    let (val, _) = parse_xml_element(src)?;
+    let (val, _) = parse_xml_element(src, 0)?;
     Ok(val)
 }
 
-fn parse_xml_element(mut s: &str) -> Result<(OsValue, &str), SerializeError> {
+fn parse_xml_element(mut s: &str, depth: usize) -> Result<(OsValue, &str), SerializeError> {
+    if depth > MAX_XML_DEPTH {
+        return Err(SerializeError::NestingTooDeep);
+    }
     s = s.trim_start();
     if let Some(rest) = s.strip_prefix("<true/>") {
         return Ok((OsValue::Bool(true), rest));
@@ -563,6 +570,12 @@ fn parse_xml_element(mut s: &str) -> Result<(OsValue, &str), SerializeError> {
     }
     if let Some(rest) = s.strip_prefix("<dict/>") {
         return Ok((OsValue::Dict(Vec::new()), rest));
+    }
+    if let Some(rest) = s.strip_prefix("<array/>") {
+        return Ok((OsValue::Array(Vec::new()), rest));
+    }
+    if let Some(rest) = s.strip_prefix("<string/>") {
+        return Ok((OsValue::Str(String::new()), rest));
     }
     if let Some(rest) = s.strip_prefix("<dict>") {
         let mut cur = rest.trim_start();
@@ -576,7 +589,7 @@ fn parse_xml_element(mut s: &str) -> Result<(OsValue, &str), SerializeError> {
                 .ok_or(SerializeError::MalformedXml)?;
             let key = after_key_open[..key_end].to_string();
             cur = after_key_open[key_end + 6..].trim_start();
-            let (v, next) = parse_xml_element(cur)?;
+            let (v, next) = parse_xml_element(cur, depth + 1)?;
             entries.push((key, v));
             cur = next.trim_start();
         }
@@ -586,7 +599,7 @@ fn parse_xml_element(mut s: &str) -> Result<(OsValue, &str), SerializeError> {
         let mut cur = rest.trim_start();
         let mut items = Vec::new();
         while !cur.starts_with("</array>") {
-            let (v, next) = parse_xml_element(cur)?;
+            let (v, next) = parse_xml_element(cur, depth + 1)?;
             items.push(v);
             cur = next.trim_start();
         }

@@ -4,6 +4,7 @@ use super::*;
 
 impl XnuSyscallRouter {
     pub(super) fn handle_mach_trap(&self, proc: &Arc<BsdProcess>, num: u32, frame: &SyscallFrame) -> i64 {
+        self.mig_server.register_task(&proc.task);
         match num {
             MACH_TRAP_KERNELRPC_VM_ALLOCATE => {
                 let addr_va = frame.arg1_rsi;
@@ -67,6 +68,7 @@ impl XnuSyscallRouter {
                 }
                 KernReturn::Success.code() as i64
             }
+            88 => KernReturn::NotSupported.code() as i64,
             MACH_TRAP_TASK_DYLD_PROCESS_INFO_NOTIFY_GET => {
                 let cnt_va = frame.arg1_rsi;
                 if cnt_va != 0 {
@@ -180,7 +182,7 @@ impl XnuSyscallRouter {
                 }
                 KernReturn::Success.code() as i64
             }
-            MACH_TRAP_KERNELRPC_PORT_DEALLOCATE | MACH_TRAP_KERNELRPC_PORT_DESTRUCT => {
+            MACH_TRAP_KERNELRPC_PORT_DEALLOCATE => {
                 let name = PortName(frame.arg1_rsi as u32);
                 if name.raw() != 0
                     && name != proc.task_self_port
@@ -188,6 +190,18 @@ impl XnuSyscallRouter {
                     && name != proc.host_self_port
                 {
                     let _ = proc.task.ipc.lock().deallocate_port(name);
+                }
+                KernReturn::Success.code() as i64
+            }
+            MACH_TRAP_KERNELRPC_PORT_DESTRUCT => {
+                let name = PortName(frame.arg1_rsi as u32);
+                let srdelta = frame.arg2_rdx as i32;
+                if name.raw() != 0
+                    && name != proc.task_self_port
+                    && name != proc.thread_self_port
+                    && name != proc.host_self_port
+                {
+                    let _ = proc.task.ipc.lock().destruct_port(name, srdelta);
                 }
                 KernReturn::Success.code() as i64
             }
@@ -242,7 +256,34 @@ impl XnuSyscallRouter {
                     Err(kr) => kr.code() as i64,
                 }
             }
-            MACH_TRAP_KERNELRPC_PORT_INSERT_RIGHT => KernReturn::Success.code() as i64,
+            MACH_TRAP_KERNELRPC_PORT_INSERT_RIGHT => {
+                let desired_name = PortName(frame.arg1_rsi as u32);
+                let poly_name = PortName(frame.arg2_rdx as u32);
+                let poly_disp = frame.arg3_r10 as u8;
+                if desired_name.raw() == 0 || poly_name.raw() == 0 {
+                    return KernReturn::InvalidName.code() as i64;
+                }
+                let inflight = match rxnu_mach::kmsg::copyin_port_right(
+                    &mut proc.task.ipc.lock(),
+                    poly_name,
+                    poly_disp,
+                ) {
+                    Ok(r) => r,
+                    Err(_) => return KernReturn::InvalidRight.code() as i64,
+                };
+                if let Some(ir) = inflight {
+                    let (port, kind) = ir.consume();
+                    if let Err(kr) = proc
+                        .task
+                        .ipc
+                        .lock()
+                        .insert_right_with_name(desired_name, port, kind)
+                    {
+                        return kr.code() as i64;
+                    }
+                }
+                KernReturn::Success.code() as i64
+            }
 
             MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES | MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES_40 => {
                 let flavor = frame.arg2_rdx as i32;
@@ -287,12 +328,7 @@ impl XnuSyscallRouter {
                 KernReturn::Success.code() as i64
             }
             MACH_TRAP_REPLY_PORT | MACH_TRAP_THREAD_GET_SPECIAL_REPLY_PORT => {
-                let mut ipc = proc.task.ipc.lock();
-                let p = ipc.allocate_receive_port();
-                if num == MACH_TRAP_THREAD_GET_SPECIAL_REPLY_PORT {
-                    let _ = ipc.make_send_once(p);
-                }
-                p.raw() as i64
+                proc.task.ipc.lock().allocate_receive_port().raw() as i64
             }
             MACH_TRAP_THREAD_SELF => proc.thread_self_port.raw() as i64,
             MACH_TRAP_TASK_SELF => proc.task_self_port.raw() as i64,
@@ -335,24 +371,59 @@ impl XnuSyscallRouter {
                 KernReturn::Success.code() as i64
             }
             MACH_TRAP_TASK_NAME_FOR_PID | MACH_TRAP_TASK_FOR_PID => {
+                let target_pid = frame.arg1_rsi as u32;
                 let out_va = frame.arg2_rdx;
+                let caller_uid = proc.euid.load(Ordering::Acquire);
+                if num == MACH_TRAP_TASK_FOR_PID && caller_uid != 0 && target_pid != proc.pid {
+                    return KernReturn::Failure.code() as i64;
+                }
+                let port_raw = if target_pid == 0 || target_pid == proc.pid {
+                    proc.task_self_port.raw()
+                } else {
+                    let uid = self
+                        .mig_server
+                        .lookup_task_by_pid(target_pid)
+                        .map(|t| t.uid)
+                        .unwrap_or(0);
+                    proc.task
+                        .ipc
+                        .lock()
+                        .insert_send_right(IpcPort::new_kobject(KernelObject::Task {
+                            pid: target_pid,
+                            uid,
+                        }))
+                        .map(|p| p.raw())
+                        .unwrap_or(proc.task_self_port.raw())
+                };
                 if out_va != 0 {
                     let _ = proc
                         .task
                         .vm
                         .lock()
-                        .write_user_bytes(out_va, &proc.task_self_port.raw().to_le_bytes());
+                        .write_user_bytes(out_va, &port_raw.to_le_bytes());
                 }
                 KernReturn::Success.code() as i64
             }
             MACH_TRAP_PID_FOR_TASK => {
+                let tport = PortName(frame.arg0_rdi as u32);
                 let out_va = frame.arg1_rsi;
+                let resolved_pid = proc
+                    .task
+                    .ipc
+                    .lock()
+                    .lookup_receive_or_send(tport)
+                    .ok()
+                    .and_then(|p| match *p.kobject() {
+                        KernelObject::Task { pid, .. } => Some(pid),
+                        _ => None,
+                    })
+                    .unwrap_or(proc.pid);
                 if out_va != 0 {
                     let _ = proc
                         .task
                         .vm
                         .lock()
-                        .write_user_bytes(out_va, &(proc.pid as i32).to_le_bytes());
+                        .write_user_bytes(out_va, &(resolved_pid as i32).to_le_bytes());
                 }
                 KernReturn::Success.code() as i64
             }
@@ -504,22 +575,23 @@ impl XnuSyscallRouter {
                         .unwrap_or(false);
 
                     if is_user_queue {
-                        let res = proc.task.ipc.lock().post_message(
-                            hdr.msgh_remote_port,
-                            MachMessage {
-                                msgh_bits: hdr.msgh_bits,
-                                msgh_id: hdr.msgh_id,
-                                remote_port: hdr.msgh_remote_port,
-                                local_port: hdr.msgh_local_port,
-                                payload: req[MachMsgHeaderWire::SIZE..].to_vec(),
-                            },
-                        );
-                        if let Err(kr) = res {
-                            return if is_native_ipc {
-                                0x1000_0003i64 // MACH_SEND_INVALID_DEST
-                            } else {
-                                kr.code() as i64
-                            };
+                        match rxnu_mach::kmsg::copyin_mach_message_from_task(&proc.task, &req) {
+                            Ok((dest_port, qmsg)) => {
+                                if let Err(kr) = dest_port.enqueue_kmsg(qmsg) {
+                                    return if is_native_ipc {
+                                        0x1000_0003i64
+                                    } else {
+                                        kr.code() as i64
+                                    };
+                                }
+                            }
+                            Err(send_err) => {
+                                return if is_native_ipc {
+                                    send_err as i64
+                                } else {
+                                    KernReturn::InvalidRight.code() as i64
+                                };
+                            }
                         }
                         if (options & 0x2) == 0 {
                             return KernReturn::Success.code() as i64;
@@ -535,22 +607,66 @@ impl XnuSyscallRouter {
                             reply[8..12].copy_from_slice(&0u32.to_le_bytes());
                             reply[12..16].copy_from_slice(&local_p.to_le_bytes());
                         }
+                        let req_tr = if is_native_ipc {
+                            rxnu_mach::kmsg::rcv_trailer_len_for_options(options)
+                        } else {
+                            0
+                        };
+                        let reply_rounded = (reply.len() + 3) & !3;
                         if (options & 0x2) != 0 {
-                            if reply.len() > rcv_limit {
+                            let min_needed = if is_native_ipc {
+                                reply_rounded + req_tr
+                            } else {
+                                reply.len()
+                            };
+                            if min_needed > rcv_limit {
                                 if is_native_ipc {
-                                    if (options & 0x4) != 0 && rcv_limit >= 8 {
-                                        let _ = proc.task.vm.lock().write_user_bytes(
-                                            dst_msg_va + 4,
-                                            &(reply.len() as u32).to_le_bytes(),
-                                        );
+                                    if (options & rxnu_mach::kmsg::MACH_RCV_LARGE) != 0 {
+                                        {
+                                            let mut vm = proc.task.vm.lock();
+                                            if rcv_limit >= 8 {
+                                                let _ = vm.write_user_bytes(
+                                                    dst_msg_va + 4,
+                                                    &(reply_rounded as u32).to_le_bytes(),
+                                                );
+                                            }
+                                            if (options & rxnu_mach::kmsg::MACH_RCV_LARGE_IDENTITY) != 0
+                                                && rcv_limit >= 16
+                                            {
+                                                let _ = vm.write_user_bytes(
+                                                    dst_msg_va + 12,
+                                                    &hdr.msgh_local_port.raw().to_le_bytes(),
+                                                );
+                                            }
+                                        }
+                                        if hdr.msgh_local_port.raw() != 0
+                                            && reply.len() >= MachMsgHeaderWire::SIZE
+                                        {
+                                            if let Ok(rep_hdr) = MachMsgHeaderWire::decode(&reply) {
+                                                let _ = proc.task.ipc.lock().post_message(
+                                                    hdr.msgh_local_port,
+                                                    MachMessage {
+                                                        msgh_bits: rep_hdr.msgh_bits,
+                                                        msgh_id: rep_hdr.msgh_id,
+                                                        remote_port: hdr.msgh_local_port,
+                                                        local_port: PortName::NULL,
+                                                        payload: reply[MachMsgHeaderWire::SIZE..]
+                                                            .to_vec(),
+                                                    },
+                                                );
+                                            }
+                                        }
                                     }
                                     return 0x1000_4004i64; // MACH_RCV_TOO_LARGE
                                 }
                                 return KernReturn::NoSpace.code() as i64;
                             }
+                            while is_native_ipc && (reply.len() & 3) != 0 && reply.len() < rcv_limit {
+                                reply.push(0);
+                            }
                             let msg_sz = reply.len();
                             if is_native_ipc && rcv_limit > msg_sz {
-                                let trailer_cap = (rcv_limit - msg_sz).min(68);
+                                let trailer_cap = (rcv_limit - msg_sz).min(req_tr);
                                 let mut trailer = vec![0u8; trailer_cap];
                                 if trailer_cap >= 8 {
                                     trailer[4..8].copy_from_slice(&(trailer_cap as u32).to_le_bytes());
@@ -607,90 +723,63 @@ impl XnuSyscallRouter {
                 }
 
                 if (options & 0x2) != 0 {
-                    let msg_opt = match proc.task.ipc.lock().try_recv_from_port_or_pset(rcv_port) {
+                    let qmsg_opt = match proc.task.ipc.lock().try_recv_kmsg_from_port_or_pset(rcv_port) {
                         Ok(m) => m,
                         Err(kr) => {
                             return if is_native_ipc {
-                                0x1000_4002i64 // MACH_RCV_INVALID_NAME (`osfmk/mach/message.h`)
+                                0x1000_4002i64 // MACH_RCV_INVALID_NAME
                             } else {
                                 kr.code() as i64
                             }
                         }
                     };
-                    let Some((msg, actual_member_port, member_ctx)) = msg_opt else {
-                        if is_native_ipc && (options & 0x0100) == 0 {
-                            let _ = proc.task.ipc.lock().deallocate_port(rcv_port);
-                            return 0x1000_4009i64; // MACH_RCV_PORT_DIED (`osfmk/ipc/ipc_mqueue.c`)
-                        }
-                        return 0x1000_4003i64; // MACH_RCV_TIMED_OUT
+                    let Some((qmsg, actual_member_port, member_ctx)) = qmsg_opt else {
+                        return 0x1000_4003i64; // MACH_RCV_TIMED_OUT (retried while port remains active)
                     };
-                    let mut wire =
-                        Vec::with_capacity(MachMsgHeaderWire::SIZE + msg.payload.len());
-                    MachMsgHeaderWire {
-                        msgh_bits: msg.msgh_bits,
-                        msgh_size: 0,
-                        msgh_remote_port: msg.local_port,
-                        msgh_local_port: actual_member_port,
-                        msgh_voucher_port: 0,
-                        msgh_id: msg.msgh_id,
-                    }
-                    .encode(&mut wire);
-                    wire.extend_from_slice(&msg.payload);
-                    finalize_mach_msg_size(&mut wire);
-                    if wire.len() > rcv_limit {
-                        if is_native_ipc {
-                            if (options & 0x4) != 0 && rcv_limit >= 8 {
-                                let _ = proc.task.vm.lock().write_user_bytes(
-                                    dst_msg_va + 4,
-                                    &(wire.len() as u32).to_le_bytes(),
-                                );
+                    let req_tr = if is_native_ipc {
+                        rxnu_mach::kmsg::rcv_trailer_len_for_options(options)
+                    } else {
+                        0
+                    };
+                    let wire = match rxnu_mach::kmsg::copyout_mach_message_with_trailer(
+                        &proc.task,
+                        qmsg,
+                        actual_member_port,
+                        member_ctx,
+                        rcv_limit,
+                        req_tr,
+                        req_tr,
+                    ) {
+                        Ok(w) => w,
+                        Err((unconsumed_qmsg, needed_len)) => {
+                            if is_native_ipc {
+                                if (options & rxnu_mach::kmsg::MACH_RCV_LARGE) != 0 {
+                                    if let Ok(port) =
+                                        proc.task.ipc.lock().lookup_receive_or_send(actual_member_port)
+                                    {
+                                        port.requeue_kmsg_front(unconsumed_qmsg);
+                                    }
+                                    let mut vm = proc.task.vm.lock();
+                                    if rcv_limit >= 8 {
+                                        let _ = vm.write_user_bytes(
+                                            dst_msg_va + 4,
+                                            &(needed_len as u32).to_le_bytes(),
+                                        );
+                                    }
+                                    if (options & rxnu_mach::kmsg::MACH_RCV_LARGE_IDENTITY) != 0
+                                        && rcv_limit >= 16
+                                    {
+                                        let _ = vm.write_user_bytes(
+                                            dst_msg_va + 12,
+                                            &actual_member_port.raw().to_le_bytes(),
+                                        );
+                                    }
+                                }
+                                return 0x1000_4004i64; // MACH_RCV_TOO_LARGE
                             }
-                            return 0x1000_4004i64; // MACH_RCV_TOO_LARGE
+                            return KernReturn::NoSpace.code() as i64;
                         }
-                        return KernReturn::NoSpace.code() as i64;
-                    }
-                    let msg_sz = wire.len();
-                    if is_native_ipc && rcv_limit > msg_sz {
-                        let trailer_cap = (rcv_limit - msg_sz).min(68);
-                        let mut trailer = vec![0u8; trailer_cap];
-                        if trailer_cap >= 8 {
-                            trailer[4..8].copy_from_slice(&(trailer_cap as u32).to_le_bytes());
-                        }
-                        if trailer_cap >= 52 {
-                            let uid = proc.euid.load(Ordering::Acquire);
-                            trailer[20..24].copy_from_slice(&uid.to_le_bytes());
-                            trailer[24..28].copy_from_slice(&uid.to_le_bytes());
-                            trailer[32..36].copy_from_slice(&uid.to_le_bytes());
-                            trailer[40..44].copy_from_slice(&proc.pid.to_le_bytes());
-                            trailer[44..48].copy_from_slice(&100_000u32.to_le_bytes());
-                            trailer[48..52].copy_from_slice(&1u32.to_le_bytes());
-                        }
-                        if trailer_cap >= 60 {
-                            let pctx = proc
-                                .task
-                                .ipc
-                                .lock()
-                                .lookup_receive_or_send(rcv_port)
-                                .map(|p| p.context())
-                                .unwrap_or(0);
-                            trailer[52..60].copy_from_slice(&pctx.to_le_bytes());
-                        }
-                        wire.extend_from_slice(&trailer);
-                    }
-                    if is_native_ipc && rcv_limit > wire.len() {
-                        let trailer_cap = (rcv_limit - wire.len()).min(68);
-                        let mut trailer = vec![0u8; trailer_cap];
-                        if trailer_cap >= 8 {
-                            trailer[4..8].copy_from_slice(&(trailer_cap as u32).to_le_bytes());
-                        }
-                        if trailer_cap >= 52 {
-                            trailer[20..52].copy_from_slice(&proc.task.audit_token.to_le_bytes());
-                        }
-                        if trailer_cap >= 60 {
-                            trailer[52..60].copy_from_slice(&member_ctx.to_le_bytes());
-                        }
-                        wire.extend_from_slice(&trailer);
-                    }
+                    };
                     if let Err(kr) = proc.task.vm.lock().write_user_bytes(dst_msg_va, &wire) {
                         return kr.code() as i64;
                     }

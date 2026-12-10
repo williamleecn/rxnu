@@ -1,6 +1,54 @@
-//! Darwin `posix_spawn`, `wait4`, `getentropy` & `dyld` Shared Region Syscalls.
+//! Darwin `posix_spawn` (`#244`), `ppid`-scoped `wait4` (`#7`/`#400`), `waitid` (`#173`/`#416`),
+//! Hardware ChaCha20 `getentropy` (`#500`) & `dyld` Shared Region Syscalls.
 
 use super::*;
+use crate::signal::{encode_exit_or_signal_wstatus, SIGCHLD};
+use crate::vfs::ExitedChildInfo;
+
+pub(crate) const DARWIN_SIGINFO_SIZE: usize = 104;
+
+pub(crate) fn encode_waitid_siginfo(info: &ExitedChildInfo) -> [u8; DARWIN_SIGINFO_SIZE] {
+    let mut b = [0u8; DARWIN_SIGINFO_SIZE];
+    let term_sig = info.wstatus & 0x7F;
+    let (si_code, si_status) = if term_sig == 0 {
+        (1i32, (info.wstatus >> 8) & 0xFF) // CLD_EXITED = 1
+    } else {
+        (2i32, term_sig) // CLD_KILLED = 2
+    };
+    b[0..4].copy_from_slice(&(SIGCHLD as i32).to_le_bytes());
+    b[8..12].copy_from_slice(&si_code.to_le_bytes());
+    b[12..16].copy_from_slice(&(info.pid as i32).to_le_bytes());
+    b[16..20].copy_from_slice(&info.uid.to_le_bytes());
+    b[20..24].copy_from_slice(&si_status.to_le_bytes());
+    b
+}
+
+pub(crate) fn translate_waitid_target(idtype: u32, id: u64) -> BsdResult<i32> {
+    match idtype {
+        0 => Ok(-1), // P_ALL
+        1 => {
+            // P_PID
+            let p = id as i32;
+            if p <= 0 {
+                Err(Errno::Einval)
+            } else {
+                Ok(p)
+            }
+        }
+        2 => {
+            // P_PGID
+            let pg = id as i32;
+            if pg < 0 {
+                Err(Errno::Einval)
+            } else if pg == 0 {
+                Ok(0)
+            } else {
+                Ok(-pg)
+            }
+        }
+        _ => Err(Errno::Einval),
+    }
+}
 
 impl XnuSyscallRouter {
     pub(super) fn try_handle_spawn_syscall(
@@ -11,10 +59,8 @@ impl XnuSyscallRouter {
         stats: &mut SyscallStats,
         is_native: bool,
     ) -> Option<BsdResult<i64>> {
-        let _ = is_native;
         let mut handled = true;
-        let res: BsdResult<i64> = (|| {
-            match num {
+        let res: BsdResult<i64> = (|| match num {
             SYS_POSIX_SPAWN => {
                 let pid_out_uptr = frame.arg0_rdi;
                 let path_uptr = frame.arg1_rsi;
@@ -29,7 +75,7 @@ impl XnuSyscallRouter {
                         .map_err(Errno::from_kern_return)?;
                     let cwd = proc.cwd.lock().clone();
                     let ep = resolve_cwd_path(&cwd, &raw_ep)?;
-                    let mut args_vec: Vec<String> = Vec::new();
+                    let mut args_vec = Vec::new();
                     if argv_uptr != 0 {
                         for idx in 0..128u64 {
                             let Ok(ptr_bytes) = vm.read_user_bytes(argv_uptr + idx * 8, 8) else {
@@ -47,8 +93,8 @@ impl XnuSyscallRouter {
                     if args_vec.is_empty() {
                         args_vec.push(ep.clone());
                     }
-                    let mut envs_vec: Vec<String> = Vec::new();
-                    if envp_uptr != 0 && is_native {
+                    let mut envs_vec = Vec::new();
+                    if envp_uptr != 0 {
                         for idx in 0..128u64 {
                             let Ok(ptr_bytes) = vm.read_user_bytes(envp_uptr + idx * 8, 8) else {
                                 break;
@@ -78,12 +124,19 @@ impl XnuSyscallRouter {
                 };
 
                 let child_pid = proc.vfs.alloc_child_pid();
+                let cur_euid = proc.euid.load(Ordering::Acquire);
                 let child = if is_iso_cr3 {
-                    BsdProcess::spawn_isolated_cr3(child_pid, proc.uid, Arc::clone(&proc.vfs))?
-                } else {
-                    BsdProcess::spawn_new(
+                    BsdProcess::spawn_isolated_cr3_with_ppid(
                         child_pid,
-                        proc.uid,
+                        proc.pid,
+                        cur_euid,
+                        Arc::clone(&proc.vfs),
+                    )?
+                } else {
+                    BsdProcess::spawn_new_with_ppid(
+                        child_pid,
+                        proc.pid,
+                        cur_euid,
                         Arc::clone(&proc.vfs),
                         use_hw_pmap,
                     )
@@ -95,12 +148,18 @@ impl XnuSyscallRouter {
                 } else if is_native {
                     *child.fds.lock() = proc.fds.lock().clone_for_fork();
                     *child.cwd.lock() = proc.cwd.lock().clone();
-                    crate::posix_spawn_abi::apply_posix_spawn_desc_to_child(proc, &child, &spawn_desc)?;
+                    crate::posix_spawn_abi::apply_posix_spawn_desc_to_child(
+                        proc,
+                        &child,
+                        &spawn_desc,
+                    )?;
+                } else {
+                    child.fds.lock().close_cloexec_on_exec();
                 }
 
                 let argv_refs: Vec<&str> = owned_argv.iter().map(|s| s.as_str()).collect();
                 let envp_refs: Vec<&str> = if owned_envp.is_empty() {
-                    vec!["LAUNCHED_BY=launchd", "PATH=/bin:/sbin:/usr/bin"]
+                    vec!["LAUNCHED_BY=launchd", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
                 } else {
                     owned_envp.iter().map(|s| s.as_str()).collect()
                 };
@@ -128,9 +187,16 @@ impl XnuSyscallRouter {
                 };
                 let _ = self.pop_active_process();
                 child.fds.lock().close_all();
+                child.task.ipc.lock().teardown_all_rights();
 
-                let encoded_wait_status = ((child_exit as i32) & 0xFF) << 8;
-                proc.vfs.record_child_exit(child_pid, encoded_wait_status);
+                let encoded_wait_status = encode_exit_or_signal_wstatus(child_exit);
+                proc.vfs.record_child_exit_for_proc(
+                    child_pid,
+                    proc.pid,
+                    child.pgid.load(Ordering::Acquire),
+                    child.euid.load(Ordering::Acquire),
+                    encoded_wait_status,
+                );
                 proc.fds
                     .lock()
                     .notify_kqueues_proc_exit(child_pid, encoded_wait_status);
@@ -150,17 +216,65 @@ impl XnuSyscallRouter {
                 let req_pid = frame.arg0_rdi as i32;
                 let status_uptr = frame.arg1_rsi;
                 let options = frame.arg2_rdx as i32;
-                if let Some((reaped_pid, wait_status)) = proc.vfs.reap_child_exit(req_pid) {
+                let caller_pgid = proc.pgid.load(Ordering::Acquire);
+                if let Some(info) =
+                    proc.vfs
+                        .reap_child_for_parent(proc.pid, caller_pgid, req_pid, false)
+                {
                     if status_uptr != 0 {
                         proc.task
                             .vm
                             .lock()
-                            .write_user_bytes(status_uptr, &wait_status.to_le_bytes())
+                            .write_user_bytes(status_uptr, &info.wstatus.to_le_bytes())
                             .map_err(Errno::from_kern_return)?;
                     }
-                    return Ok(reaped_pid as i64);
+                    return Ok(info.pid as i64);
                 }
-                if (options & 1) != 0 {
+                if (options & 1) != 0
+                    && proc
+                        .vfs
+                        .has_live_children_for_parent(proc.pid, caller_pgid, req_pid)
+                {
+                    return Ok(0);
+                }
+                Err(Errno::Echild)
+            }
+
+            SYS_WAITID | SYS_WAITID_NOCANCEL => {
+                let idtype = frame.arg0_rdi as u32;
+                let id = frame.arg1_rsi;
+                let infop_va = frame.arg2_rdx;
+                let options = frame.arg3_r10 as i32;
+                let req_pid = translate_waitid_target(idtype, id)?;
+                let peek_only = (options & 0x20) != 0; // WNOWAIT
+                let caller_pgid = proc.pgid.load(Ordering::Acquire);
+
+                if let Some(info) =
+                    proc.vfs
+                        .reap_child_for_parent(proc.pid, caller_pgid, req_pid, peek_only)
+                {
+                    if infop_va != 0 {
+                        let siginfo = encode_waitid_siginfo(&info);
+                        proc.task
+                            .vm
+                            .lock()
+                            .write_user_bytes(infop_va, &siginfo)
+                            .map_err(Errno::from_kern_return)?;
+                    }
+                    return Ok(0);
+                }
+                if (options & 1) != 0
+                    && proc
+                        .vfs
+                        .has_live_children_for_parent(proc.pid, caller_pgid, req_pid)
+                {
+                    if infop_va != 0 {
+                        proc.task
+                            .vm
+                            .lock()
+                            .write_user_bytes(infop_va, &[0u8; DARWIN_SIGINFO_SIZE])
+                            .map_err(Errno::from_kern_return)?;
+                    }
                     return Ok(0);
                 }
                 Err(Errno::Echild)
@@ -172,21 +286,8 @@ impl XnuSyscallRouter {
                 if len > 256 {
                     return Err(Errno::Einval);
                 }
-                let mut out = Vec::with_capacity(len);
-                while out.len() < len {
-                    let prev = self
-                        .entropy_state
-                        .fetch_add(monotonic_ns() ^ 0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-                    let mut z = prev.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                    z ^= z >> 31;
-                    for &b in &z.to_le_bytes() {
-                        if out.len() < len {
-                            out.push(b);
-                        }
-                    }
-                }
+                let mut out = alloc::vec![0u8; len];
+                rxnu_hal::csprng::fill_csprng_bytes(&mut out);
                 proc.task
                     .vm
                     .lock()
@@ -197,7 +298,6 @@ impl XnuSyscallRouter {
 
             SYS_SHARED_REGION_CHECK_NP => {
                 if is_native {
-                    // Signal `dyld-1241.17` that no `dyld_shared_cache_x86_64` is mapped -> load `.dylib`s directly from `/` APFS disk!
                     return Err(Errno::Einval);
                 }
                 let mut vm = proc.task.vm.lock();
@@ -235,12 +335,15 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
 
-                _ => {
-                    handled = false;
-                    Ok(0)
-                }
+            _ => {
+                handled = false;
+                Ok(0)
             }
         })();
-        if handled { Some(res) } else { None }
+        if handled {
+            Some(res)
+        } else {
+            None
+        }
     }
 }

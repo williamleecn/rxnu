@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${ROOT_DIR}"
+
+if [ -d "/tmp/cargo/bin" ]; then
+    export RUSTUP_HOME="/tmp/rustup"
+    export CARGO_HOME="/tmp/cargo"
+    export PATH="/tmp/cargo/bin:${PATH}"
+elif [ -d "/usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" ]; then
+    export RUSTUP_HOME="/usr/local/rustup"
+    export PATH="/usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:${PATH}"
+fi
+
+for extra_bin in \
+    "${HOME}/.cargo/bin" \
+    "/opt/homebrew/opt/lld/bin" \
+    "/opt/homebrew/opt/lld@20/bin" \
+    "/opt/homebrew/opt/llvm/bin" \
+    "/opt/homebrew/bin" \
+    "/usr/local/opt/lld/bin" \
+    "/usr/local/opt/lld@20/bin" \
+    "/usr/local/opt/llvm/bin" \
+    "/usr/local/bin"; do
+    if [ -d "${extra_bin}" ] && [[ ":${PATH}:" != *":${extra_bin}:"* ]]; then
+        export PATH="${extra_bin}:${PATH}"
+    fi
+done
+
+MODE="${1:---interactive}"
+BASESYSTEM_HFS_IMG="${BASESYSTEM_HFS_IMG:-$(cd "${ROOT_DIR}/.." && pwd)/macos15_base/BaseSystem_15.2_hfsplus.img}"
+
+if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
+    echo "ERROR: HFS+ BaseSystem image not found at ${BASESYSTEM_HFS_IMG}" >&2
+    echo "Set BASESYSTEM_HFS_IMG=/path/to/BaseSystem_15.2_hfsplus.img (extracted from BaseSystem_15.2_24C101.dmg)." >&2
+    exit 1
+fi
+
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v6.0.0 Kernel ==="
+RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
+
+CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
+RUSTFLAGS="-D warnings -C relocation-model=pic" \
+    cargo build --release -p drv-q35-ahci-rkext --target x86_64-unknown-none
+ld.lld -m elf_x86_64 -r -S -T "${ROOT_DIR}/drivers/rkext.ld" \
+    -u __rkext_module_init -u __rkext_meta_header \
+    "${ROOT_DIR}/target/rkext_build/x86_64-unknown-none/release/libdrv_q35_ahci_rkext.a" \
+    -o "${ROOT_DIR}/target/rkext_build/q35_ahci.rkext"
+
+CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
+RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
+    cargo build --release -p rxnu-kernel --target x86_64-unknown-none
+
+EFI_BIN="${ROOT_DIR}/target/x86_64-unknown-uefi/release/rxnu-boot-uefi.efi"
+KERNEL_ELF="${ROOT_DIR}/target/prod_build/x86_64-unknown-none/release/rxnu-kernel"
+RKEXT_ELF="${ROOT_DIR}/target/rkext_build/q35_ahci.rkext"
+ESP_DIR="${ROOT_DIR}/target/esp_root_v6"
+
+rm -rf "${ESP_DIR}"
+mkdir -p "${ESP_DIR}/EFI/BOOT" "${ESP_DIR}/EFI/RXNU"
+cp "${EFI_BIN}" "${ESP_DIR}/EFI/BOOT/BOOTX64.EFI"
+cp "${KERNEL_ELF}" "${ESP_DIR}/EFI/RXNU/KERNEL.ELF"
+cp "${RKEXT_ELF}" "${ESP_DIR}/EFI/RXNU/INITRD.RKX"
+
+OVMF_CODE="${OVMF_CODE:-}"
+if [ -z "${OVMF_CODE}" ]; then
+    for cand in \
+        "/usr/share/OVMF/OVMF_CODE.fd" \
+        "/usr/share/OVMF/OVMF_CODE_4M.fd" \
+        "/opt/homebrew/share/qemu/edk2-x86_64-code.fd" \
+        "/usr/local/share/qemu/edk2-x86_64-code.fd"; do
+        if [ -f "${cand}" ]; then
+            OVMF_CODE="${cand}"
+            break
+        fi
+    done
+fi
+
+if [ "${MODE}" = "--verify" ]; then
+    echo "=== [2/3] Starting Ephemeral HTTP/1.1 + ECDSA TLS 1.3 Responder for /usr/bin/curl ==="
+    TLS_DIR="$(mktemp -d)"
+    SRV_PID=""
+    cleanup() {
+        if [ -n "${SRV_PID}" ]; then
+            kill "${SRV_PID}" 2>/dev/null || true
+            wait "${SRV_PID}" 2>/dev/null || true
+        fi
+        rm -rf "${TLS_DIR}"
+    }
+    trap cleanup EXIT
+
+    openssl ecparam -name prime256v1 -genkey -noout -out "${TLS_DIR}/ca.key"
+    openssl req -new -x509 -sha256 -key "${TLS_DIR}/ca.key" -out "${TLS_DIR}/ca.pem" -days 2 \
+        -subj "/CN=RXNU Ephemeral v6 Root CA" 2>/dev/null
+    openssl ecparam -name prime256v1 -genkey -noout -out "${TLS_DIR}/server.key"
+    openssl req -new -key "${TLS_DIR}/server.key" -out "${TLS_DIR}/server.csr" \
+        -subj "/CN=rxnu-host.test" 2>/dev/null
+    cat > "${TLS_DIR}/server.ext" << 'EXT'
+basicConstraints=CA:FALSE
+subjectAltName=DNS:rxnu-host.test,IP:10.0.3.2
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+EXT
+    openssl x509 -req -in "${TLS_DIR}/server.csr" -CA "${TLS_DIR}/ca.pem" -CAkey "${TLS_DIR}/ca.key" \
+        -CAcreateserial -out "${TLS_DIR}/server.pem" -days 2 -sha256 -extfile "${TLS_DIR}/server.ext" 2>/dev/null
+
+    python3 - "${TLS_DIR}" << 'PYEOF' &
+import http.server, ssl, sys, threading
+
+tls_dir = sys.argv[1]
+with open(f"{tls_dir}/ca.pem", "rb") as f:
+    CA_PEM = f.read()
+
+class PlainHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.path.startswith("/ca.pem"):
+            body = CA_PEM
+            ctype = "application/x-pem-file"
+        else:
+            body = b"RXNU_V6_LAUNCHD_CURL_HTTP_OK\n"
+            ctype = "text/plain"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+class TlsHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+    def do_GET(self):
+        body = b"RXNU_V6_LAUNCHD_CURL_HTTPS_TLS_OK\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 18080), PlainHandler)
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=f"{tls_dir}/server.pem", keyfile=f"{tls_dir}/server.key")
+httpsd = http.server.ThreadingHTTPServer(("127.0.0.1", 18443), TlsHandler)
+httpsd.socket = ctx.wrap_socket(httpsd.socket, server_side=True)
+httpsd.serve_forever()
+PYEOF
+    SRV_PID=$!
+    sleep 0.3
+
+    echo "=== [3/3] Booting 4-Core QEMU Q35 with Unmodified Apple /sbin/launchd (PID 1) & BaseSystem_15.2_24C101.dmg ==="
+    QEMU_TIMEOUT="${QEMU_TIMEOUT:-240}"
+    OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
+    rm -f "${OUT_LOG}"
+
+    set +e
+    (
+        for _w in $(seq 1 240); do
+            if [ -f "${OUT_LOG}" ] && grep -q "bash-3\.2#" "${OUT_LOG}" 2>/dev/null; then
+                break
+            fi
+            sleep 0.5
+        done
+        sleep 0.4
+        while IFS= read -r line; do
+            printf '%s\n' "${line}"
+            sleep 0.4
+        done << 'GUEST_CMDS'
+echo "=== [V6-CHECK 1] Bash Managed by PID 1 /sbin/launchd ==="
+echo "SHELL_PID=$$ SHELL_PPID=$PPID"
+/bin/ps -ax
+/bin/launchctl managerpid
+/bin/launchctl managername
+echo "=== [V6-CHECK 2] Common Shells (/bin/bash, /bin/sh, /bin/dash) ==="
+/bin/bash --version | /usr/bin/head -n 1
+/bin/sh -c 'echo SH_SUBSHELL_OK_PPID=$PPID'
+/bin/dash -c 'echo DASH_SUBSHELL_OK=$((19 + 23))'
+echo "=== [V6-CHECK 3] macOS 15.2 (24C101) BaseSystem Identity & Core Utilities ==="
+/usr/bin/uname -a
+/usr/bin/sw_vers
+/bin/ls -la /sbin/launchd /bin/launchctl /bin/bash /bin/dash /bin/sh
+printf 'alpha:10\nbeta:25\ngamma:7\n' | /usr/bin/grep -E "alpha|beta" | /usr/bin/sed 's/beta/BETA/' | /usr/bin/awk -F: '{sum+=$2; print $1"="$2} END {print "AWK_SUM="sum}'
+/bin/mkdir -p /tmp/v6_test
+echo "TAR_AND_VI_PAYLOAD" > /tmp/v6_test/note.txt
+/usr/bin/vi -e -s -c '%s/PAYLOAD/VERIFIED/g' -c 'wq' /tmp/v6_test/note.txt
+/usr/bin/tar -cf /tmp/v6_test.tar -C /tmp/v6_test note.txt
+/bin/mkdir -p /tmp/v6_untar
+/usr/bin/tar -xf /tmp/v6_test.tar -C /tmp/v6_untar
+/usr/bin/find /tmp/v6_untar -name "note.txt" -exec /bin/cat {} \;
+echo "=== [V6-CHECK 4] Live e1000e HTTP & HTTPS TLS 1.3 via /usr/bin/curl ==="
+/usr/bin/curl -sS http://10.0.3.2:18080/
+/usr/bin/curl -sS http://10.0.3.2:18080/ca.pem -o /tmp/ca.pem
+/usr/bin/curl -sS --cacert /tmp/ca.pem https://rxnu-host.test:18443/
+echo "=== [V6-ALL-CHECKS-PASSED] Halting System via /sbin/reboot -q ==="
+/sbin/reboot -q
+GUEST_CMDS
+        sleep 60
+    ) | timeout "${QEMU_TIMEOUT}s" qemu-system-x86_64 \
+        -machine q35 \
+        -device intel-iommu,intremap=off \
+        -smp 4 \
+        -cpu Haswell-noTSX,+rdtscp,+rdrand,+aes,+pclmulqdq \
+        -m 2048M \
+        -vga std \
+        -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
+        -drive format=raw,file="fat:rw:${ESP_DIR}" \
+        -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \
+        -device ide-hd,drive=sata_basesystem,bus=ide.3 \
+        -netdev user,id=net1,net=10.0.3.0/24 \
+        -device e1000e,netdev=net1,mac=52:54:00:e1:00:0e \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -serial stdio \
+        -display none \
+        -no-reboot | tee "${OUT_LOG}"
+    QEMU_RC="${PIPESTATUS[1]}"
+    set -e
+
+    echo "=== QEMU Exit Code: ${QEMU_RC} ==="
+    if [ "${QEMU_RC}" -ne 33 ]; then
+        echo "ERROR: Expected QEMU exit code 33 (QemuExitCode::Success), got ${QEMU_RC}" >&2
+        exit 1
+    fi
+    for marker in \
+        "\[org\.rxnu\.console\] /bin/bash console ready" \
+        "=== \[V6-CHECK 1\]" \
+        "/sbin/launchd" \
+        "SH_SUBSHELL_OK_PPID=" \
+        "DASH_SUBSHELL_OK=42" \
+        "24C101" \
+        "AWK_SUM=35" \
+        "TAR_AND_VI_VERIFIED" \
+        "RXNU_V6_LAUNCHD_CURL_HTTP_OK" \
+        "RXNU_V6_LAUNCHD_CURL_HTTPS_TLS_OK" \
+        "=== \[V6-ALL-CHECKS-PASSED\]"; do
+        if ! grep -q "${marker}" "${OUT_LOG}"; then
+            echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
+            exit 1
+        fi
+    done
+    echo "=== ALL V6 LIVE LAUNCHD + SHELL + CURL HTTPS TLS 1.3 CHECKS VERIFIED! ==="
+    exit 0
+fi
+
+SERIAL_OPT="stdio"
+if [ -t 0 ]; then
+    SERIAL_OPT="mon:stdio"
+fi
+exec qemu-system-x86_64 \
+    -machine q35 \
+    -device intel-iommu,intremap=off \
+    -smp 4 \
+    -cpu Haswell-noTSX,+rdtscp,+rdrand,+aes,+pclmulqdq \
+    -m 2048M \
+    -vga std \
+    -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
+    -drive format=raw,file="fat:rw:${ESP_DIR}" \
+    -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \
+    -device ide-hd,drive=sata_basesystem,bus=ide.3 \
+    -netdev user,id=net1,net=10.0.3.0/24 \
+    -device e1000e,netdev=net1,mac=52:54:00:e1:00:0e \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+    -serial "${SERIAL_OPT}" \
+    -display none \
+    -no-reboot

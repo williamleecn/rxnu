@@ -144,16 +144,17 @@ impl NetStack {
     }
 
     pub fn socket(&self, domain: u8, sock_type: i32) -> Result<u32, NetError> {
-        if domain != AF_INET {
+        if !matches!(domain, 1 | AF_INET | 30 | 32) {
             return Err(NetError::BadFamily);
         }
-        if sock_type != SOCK_STREAM && sock_type != SOCK_DGRAM {
+        let eff_type = if sock_type == 3 { SOCK_DGRAM } else { sock_type };
+        if eff_type != SOCK_STREAM && eff_type != SOCK_DGRAM {
             return Err(NetError::BadSockType);
         }
         let mut g = self.inner.lock();
         let id = g.next_sock_id;
         g.next_sock_id += 1;
-        g.sockets.insert(id, SocketEntry::new(id, sock_type));
+        g.sockets.insert(id, SocketEntry::new(id, eff_type));
         Ok(id)
     }
 

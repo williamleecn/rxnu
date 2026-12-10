@@ -809,7 +809,11 @@ pub struct MachTaskContext {
     pub ipc: IrqSpinLock<crate::IpcSpace>,
     pub vm: IrqSpinLock<TaskVmSpace>,
     single_user_null_bootstrap: core::sync::atomic::AtomicBool,
+    suspended: core::sync::atomic::AtomicBool,
     dyld_all_image_info: IrqSpinLock<(u64, u64)>,
+    special_ports: IrqSpinLock<BTreeMap<i32, Arc<crate::IpcPort>>>,
+    exception_ports: IrqSpinLock<Vec<(u32, Arc<crate::IpcPort>, i32, i32)>>,
+    registered_ports: IrqSpinLock<Vec<Option<Arc<crate::IpcPort>>>>,
 }
 
 impl MachTaskContext {
@@ -826,7 +830,11 @@ impl MachTaskContext {
             ipc: IrqSpinLock::new(crate::IpcSpace::new(pid)),
             vm: IrqSpinLock::new(TaskVmSpace::with_slot(use_hardware_pmap, slot)),
             single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(false),
+            suspended: core::sync::atomic::AtomicBool::new(false),
             dyld_all_image_info: IrqSpinLock::new((0, 0)),
+            special_ports: IrqSpinLock::new(BTreeMap::new()),
+            exception_ports: IrqSpinLock::new(Vec::new()),
+            registered_ports: IrqSpinLock::new(Vec::new()),
         })
     }
 
@@ -840,7 +848,11 @@ impl MachTaskContext {
             ipc: IrqSpinLock::new(crate::IpcSpace::new(pid)),
             vm: IrqSpinLock::new(vm),
             single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(false),
+            suspended: core::sync::atomic::AtomicBool::new(false),
             dyld_all_image_info: IrqSpinLock::new((0, 0)),
+            special_ports: IrqSpinLock::new(BTreeMap::new()),
+            exception_ports: IrqSpinLock::new(Vec::new()),
+            registered_ports: IrqSpinLock::new(Vec::new()),
         }))
     }
 
@@ -856,7 +868,11 @@ impl MachTaskContext {
             ipc: IrqSpinLock::new(crate::IpcSpace::new(child_pid)),
             vm: IrqSpinLock::new(child_vm),
             single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(su),
+            suspended: core::sync::atomic::AtomicBool::new(false),
             dyld_all_image_info: IrqSpinLock::new(di),
+            special_ports: IrqSpinLock::new(self.special_ports.lock().clone()),
+            exception_ports: IrqSpinLock::new(self.exception_ports.lock().clone()),
+            registered_ports: IrqSpinLock::new(self.registered_ports.lock().clone()),
         }))
     }
 
@@ -879,5 +895,72 @@ impl MachTaskContext {
     #[inline]
     pub fn dyld_all_image_info(&self) -> (u64, u64) {
         *self.dyld_all_image_info.lock()
+    }
+
+    pub fn set_special_port(&self, which: i32, port: Option<Arc<crate::IpcPort>>) {
+        let mut g = self.special_ports.lock();
+        if let Some(p) = port {
+            g.insert(which, p);
+        } else {
+            g.remove(&which);
+        }
+    }
+
+    pub fn get_special_port(&self, which: i32) -> Option<Arc<crate::IpcPort>> {
+        self.special_ports
+            .lock()
+            .get(&which)
+            .filter(|p| p.is_active())
+            .cloned()
+    }
+
+    #[inline]
+    pub fn set_suspended(&self, val: bool) {
+        self.suspended.store(val, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::Acquire)
+    }
+
+    pub fn inherit_ports_from(&self, parent: &Self) {
+        if core::ptr::eq(self, parent) {
+            return;
+        }
+        *self.special_ports.lock() = parent.special_ports.lock().clone();
+        *self.exception_ports.lock() = parent.exception_ports.lock().clone();
+        *self.registered_ports.lock() = parent.registered_ports.lock().clone();
+    }
+
+    pub fn set_exception_port(
+        &self,
+        mask: u32,
+        port: Option<Arc<crate::IpcPort>>,
+        behavior: i32,
+        flavor: i32,
+    ) {
+        let mut g = self.exception_ports.lock();
+        g.retain(|(m, _, _, _)| (*m & mask) == 0);
+        if let Some(p) = port {
+            g.push((mask, p, behavior, flavor));
+        }
+    }
+
+    pub fn get_exception_ports(&self, mask: u32) -> Vec<(u32, Arc<crate::IpcPort>, i32, i32)> {
+        self.exception_ports
+            .lock()
+            .iter()
+            .filter(|(m, p, _, _)| (*m & mask) != 0 && p.is_active())
+            .cloned()
+            .collect()
+    }
+
+    pub fn set_registered_ports(&self, ports: Vec<Option<Arc<crate::IpcPort>>>) {
+        *self.registered_ports.lock() = ports;
+    }
+
+    pub fn get_registered_ports(&self) -> Vec<Option<Arc<crate::IpcPort>>> {
+        self.registered_ports.lock().clone()
     }
 }

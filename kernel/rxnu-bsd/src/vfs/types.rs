@@ -1,4 +1,4 @@
-//! VFS Demand-Paged `FilePageSource` Adapters, Directory Entries, Stat Metadata & Path Normalization.
+//! VFS Demand-Paged `FilePageSource` Adapters, Directory Entries, Stat Metadata & Process Tree Records.
 
 use super::*;
 
@@ -81,7 +81,7 @@ pub enum VfsEntry {
     },
     StreamingApfsFile {
         path: String,
-        source: Arc<StreamingApfsPageSource>,
+        source: Arc<dyn FilePageSource>,
         mode: u16,
     },
     Symlink {
@@ -93,6 +93,7 @@ pub enum VfsEntry {
     CharNull,
     CharZero,
     CharRandom,
+    PtmxMux,
     Kqueue(Arc<KqueueInstance>),
     PipeRead(Arc<PipeBuffer>),
     PipeWrite(Arc<PipeBuffer>),
@@ -107,6 +108,7 @@ pub struct VfsStatInfo {
     pub mode: u16,
     pub ino: u64,
     pub size: u64,
+    pub mtime_sec: i64,
 }
 
 pub fn normalize_vfs_path(path: &str) -> BsdResult<String> {
@@ -158,7 +160,7 @@ pub(super) fn fnv1a_ino(s: &str) -> u64 {
 }
 
 pub struct RegisteredProcMeta {
-    pub ppid: u32,
+    pub ppid: AtomicU32,
     pub pgid: Arc<AtomicU32>,
     pub uid: Arc<AtomicU32>,
     pub gid: Arc<AtomicU32>,
@@ -168,4 +170,14 @@ pub struct RegisteredProcMeta {
     pub start_sec: i64,
     pub start_usec: i32,
     pub sigs: Weak<IrqSpinLock<SignalTable>>,
+    pub task: Weak<rxnu_mach::vm::MachTaskContext>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitedChildInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub uid: u32,
+    pub wstatus: i32,
 }

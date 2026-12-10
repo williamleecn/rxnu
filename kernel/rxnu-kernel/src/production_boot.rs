@@ -1,0 +1,539 @@
+//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v6.0.0` GA).
+//!
+//! Completely isolated from `--features ktest`:
+//! 1. Initializes PCIe ECAM, Intel VT-d IOMMU, dynamic `.rkext` SATA AHCI, Intel `e1000e` NIC (DHCPv4
+//!    + hardware BSD socket pump), GOP Framebuffer, 64-bit Commpage v14, and 4-Core ACPI MADT SMP.
+//! 2. Mounts official Apple `BaseSystem_15.2_24C101.dmg` HFS+ v4 root volume (`54,920` files, `12,466`
+//!    folders) via `rxnu-hfsplus` with zero upfront RAM preload and writable `RamFs` overlay.
+//! 3. Spawns unmodified Apple `/sbin/launchd` as **`PID 1`** (`ppid = 0`, `uid = 0`) to manage system
+//!    startup and interactive/scripted POSIX shells (`/bin/bash`, `/bin/sh`, `/bin/dash`, `/bin/launchctl`).
+
+use alloc::format;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use bus_pcie::{enumerate_pcie_ecam, PciBus, PciRkextKernelApi};
+use drv_gop_fb::register_gop_framebuffer;
+use drv_intel_e1000e::{E1000eController, E1000eDriver};
+use rio_kit::{
+    dispatch_sync_checked, BusManager, IoRegistry, MethodArgs, TaskCredentials, UserClientKObject,
+};
+use rxnu_apfs::ApfsVolume;
+use rxnu_bsd::commpage::{update_global_commpage_cpus, MappedCommpage};
+use rxnu_bsd::proc::BsdProcess;
+use rxnu_bsd::sched::run_interactive_preemptive_process;
+use rxnu_bsd::syscall::XnuSyscallRouter;
+use rxnu_bsd::user_images::populate_standard_system_ramfs;
+use rxnu_bsd::vfs::{register_hw_net_pump_hook, RamFs};
+use rxnu_hal::apic::{init_bsp_lapic_and_smp, online_cpu_count};
+use rxnu_hal::console::{halt_or_qemu_exit, QemuExitCode};
+use rxnu_hal::executor::KernelExecutor;
+use rxnu_hal::iommu::{probe_acpi_dmar, IntelVtdEngine};
+use rxnu_hal::kmod::default_kernel_symbol_allowlist;
+use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::time::monotonic_ns;
+use rxnu_hal::{kprintln, HalContext};
+use rxnu_hfsplus::HfsPlusVolume;
+use rxnu_mach::KernelObject;
+use rxnu_mig_iokit::IokitMigServer;
+use rxnu_net::{
+    build_dhcp_discover_frame, build_dhcp_request_frame, build_ethernet_arp_request,
+    parse_dhcp_packet, parse_ethernet_frame, DhcpLease, NetStack, ParsedEthEvent, DHCP_MSG_ACK,
+    DHCP_MSG_OFFER, IPPROTO_UDP,
+};
+use rxnu_osserialize::{OsValue, PropMap};
+use rxnu_rkext_loader::{load_rkext_elf, LoadedRkextModule};
+use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, StorageError, SECTOR_SIZE};
+
+static PROD_E1000E_PUMP: IrqSpinLock<Option<(Arc<E1000eController>, Arc<NetStack>, u64)>> =
+    IrqSpinLock::new(None);
+
+fn prod_hw_e1000e_socket_pump() {
+    let Some((nic, stack, last_rto_us)) = PROD_E1000E_PUMP.lock().clone() else {
+        return;
+    };
+    let now_us = monotonic_ns() / 1_000;
+    stack.sync_clock_us(now_us);
+    for tx in stack.drain_nic_tx_frames() {
+        let _ = nic.transmit_ethernet_frame(&tx);
+    }
+    for _ in 0..32 {
+        let Some(rx) = nic.poll_receive_frame() else {
+            break;
+        };
+        let _ = stack.ingest_ethernet_frame(&rx);
+    }
+    if now_us >= last_rto_us.saturating_add(25_000) {
+        let _ = stack.poll_retransmit_timers(now_us);
+        if let Some(ref mut slot) = *PROD_E1000E_PUMP.lock() {
+            slot.2 = now_us;
+        }
+    }
+    for tx in stack.drain_nic_tx_frames() {
+        let _ = nic.transmit_ethernet_frame(&tx);
+    }
+}
+
+pub(crate) struct ProdSataBlockDevice {
+    pub(crate) uc: Arc<dyn rio_kit::UserClient>,
+    pub(crate) port_idx: u64,
+    pub(crate) total_sectors: u64,
+    pub(crate) dma_reads: AtomicU64,
+}
+
+impl BlockDevice for ProdSataBlockDevice {
+    fn total_sectors(&self) -> u64 {
+        self.total_sectors
+    }
+
+    fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), StorageError> {
+        if dst.is_empty() || (dst.len() % SECTOR_SIZE) != 0 {
+            return Err(StorageError::UnalignedBuffer);
+        }
+        let mut offset = 0usize;
+        while offset < dst.len() {
+            let chunk = (dst.len() - offset).min(4096);
+            let cur_lba = lba + ((offset / SECTOR_SIZE) as u64);
+            let mut sc_out = Vec::new();
+            let mut st_out = Vec::new();
+            let in_sc = [self.port_idx, cur_lba, chunk as u64];
+            let mut args = MethodArgs {
+                scalars_in: &in_sc,
+                struct_in: &[],
+                scalars_out: &mut sc_out,
+                struct_out: &mut st_out,
+            };
+            dispatch_sync_checked(self.uc.as_ref(), 4, &mut args)
+                .map_err(|_| StorageError::IoError)?;
+            if st_out.len() != chunk {
+                return Err(StorageError::IoError);
+            }
+            dst[offset..offset + chunk].copy_from_slice(&st_out);
+            self.dma_reads.fetch_add(1, Ordering::Relaxed);
+            offset += chunk;
+        }
+        Ok(())
+    }
+
+    fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), StorageError> {
+        if src.is_empty() || (src.len() % SECTOR_SIZE) != 0 {
+            return Err(StorageError::UnalignedBuffer);
+        }
+        let mut offset = 0usize;
+        while offset < src.len() {
+            let chunk = (src.len() - offset).min(4096);
+            let cur_lba = lba + ((offset / SECTOR_SIZE) as u64);
+            let mut sc_out = Vec::new();
+            let mut st_out = Vec::new();
+            let in_sc = [self.port_idx, cur_lba];
+            let mut args = MethodArgs {
+                scalars_in: &in_sc,
+                struct_in: &src[offset..offset + chunk],
+                scalars_out: &mut sc_out,
+                struct_out: &mut st_out,
+            };
+            dispatch_sync_checked(self.uc.as_ref(), 5, &mut args)
+                .map_err(|_| StorageError::IoError)?;
+            offset += chunk;
+        }
+        Ok(())
+    }
+}
+
+fn load_boot_ahci_rkext(
+    ctx: &HalContext,
+    registry: &Arc<IoRegistry>,
+    pci_mgr: &Arc<BusManager<PciBus>>,
+) -> Option<LoadedRkextModule> {
+    let rkext_bytes = ctx.boot_archive_bytes()?;
+    let allowlist = default_kernel_symbol_allowlist();
+    let loaded = load_rkext_elf(rkext_bytes, &allowlist).ok()?;
+    let kapi = PciRkextKernelApi {
+        registry: Arc::clone(registry),
+        pci_manager: Arc::clone(pci_mgr),
+        register_pci_driver: crate::kernel_register_pci_driver,
+    };
+    loaded.run_init(&kapi).ok()?;
+    Some(loaded)
+}
+
+fn init_vtd_and_e1000e(
+    ctx: &HalContext,
+    registry: &Arc<IoRegistry>,
+    pci_mgr: &Arc<BusManager<PciBus>>,
+    vfs: &Arc<RamFs>,
+) -> Option<Arc<IntelVtdEngine>> {
+    let rsdp = ctx.boot_info().platform.acpi_rsdp_phys;
+    let Some(dmar) = probe_acpi_dmar(rsdp) else {
+        return None;
+    };
+    let Some(drhd) = dmar.drhd_units.first() else {
+        return None;
+    };
+    let Ok(vtd_raw) = IntelVtdEngine::init_from_drhd(drhd.register_base_phys) else {
+        return None;
+    };
+    let vtd = Arc::new(vtd_raw);
+
+    // Map AHCI DMA ring (`CommandListIOVA`) in VT-d domain before enabling hardware DMA remapping
+    let mut mm = PropMap::new();
+    mm.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
+    if let Some(ahci_ent) = registry.find_matching_services(&mm.into_os_value()).next() {
+        if let Some(OsValue::Number { value, .. }) =
+            ahci_ent.snapshot_properties().get("CommandListIOVA")
+        {
+            if let Ok(dom) = vtd.create_domain(6) {
+                let map_base = (*value & !0xFFFu64).saturating_sub(0x4000);
+                for p in 0..12u64 {
+                    let pa = map_base + p * 0x1000;
+                    let _ = dom.map_iova_4k(pa, pa, true, true);
+                }
+                let _ = vtd.attach_pci_device(0, 0x1f, 2, &dom);
+            }
+        }
+    }
+    let _ = vtd.enable_translation();
+
+    let e1000_drv = E1000eDriver::new(Arc::clone(&vtd));
+    if pci_mgr.register_driver(e1000_drv.clone()) == 0 {
+        return Some(vtd);
+    }
+    let Some(e1000) = e1000_drv.controller() else {
+        return Some(vtd);
+    };
+    let mac = e1000.mac_address();
+    let xid: u32 = 0x5258_5636;
+    let _ = e1000.transmit_ethernet_frame(&build_dhcp_discover_frame(mac, xid));
+    let mut offer_opt = None;
+    for _ in 0..400_000 {
+        if let Some(rx) = e1000.poll_receive_frame() {
+            if let Ok(ParsedEthEvent::Ipv4Packet {
+                proto: IPPROTO_UDP,
+                l4_payload,
+                ..
+            }) = parse_ethernet_frame(&rx)
+            {
+                if let Ok((DHCP_MSG_OFFER, lease)) = parse_dhcp_packet(&l4_payload, xid) {
+                    offer_opt = Some(lease);
+                    break;
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+    let Some(offer) = offer_opt else {
+        return Some(vtd);
+    };
+    let _ = e1000.transmit_ethernet_frame(&build_dhcp_request_frame(
+        mac,
+        xid,
+        offer.yiaddr,
+        offer.server_ip,
+    ));
+    let mut ack_opt = None;
+    for _ in 0..400_000 {
+        if let Some(rx) = e1000.poll_receive_frame() {
+            if let Ok(ParsedEthEvent::Ipv4Packet {
+                proto: IPPROTO_UDP,
+                l4_payload,
+                ..
+            }) = parse_ethernet_frame(&rx)
+            {
+                if let Ok((DHCP_MSG_ACK, lease)) = parse_dhcp_packet(&l4_payload, xid) {
+                    ack_opt = Some(lease);
+                    break;
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+    let Some(lease) = ack_opt else {
+        return Some(vtd);
+    };
+    let _ = e1000.transmit_ethernet_frame(&build_ethernet_arp_request(
+        mac,
+        lease.yiaddr,
+        lease.router_ip,
+    ));
+    let mut gw_mac = [0xFFu8; 6];
+    for _ in 0..300_000 {
+        if let Some(rx) = e1000.poll_receive_frame() {
+            if let Ok(ParsedEthEvent::ArpReply {
+                sender_mac,
+                sender_ip,
+            }) = parse_ethernet_frame(&rx)
+            {
+                if sender_ip == lease.router_ip {
+                    gw_mac = sender_mac;
+                    break;
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+    let now_us = monotonic_ns() / 1_000;
+    vfs.net_stack.set_local_mac(mac);
+    vfs.net_stack.configure_dhcp_lease(&DhcpLease {
+        yiaddr: lease.yiaddr,
+        server_ip: lease.router_ip,
+        subnet_mask: [255, 255, 255, 0],
+        router_ip: lease.router_ip,
+        dns_ip: [lease.router_ip[0], lease.router_ip[1], lease.router_ip[2], 3],
+        lease_secs: 86_400,
+    });
+    vfs.net_stack.insert_arp_entry(lease.router_ip, gw_mac);
+    vfs.net_stack.insert_arp_entry(
+        [lease.router_ip[0], lease.router_ip[1], lease.router_ip[2], 3],
+        gw_mac,
+    );
+    vfs.net_stack.sync_clock_us(now_us);
+    *PROD_E1000E_PUMP.lock() = Some((e1000, Arc::clone(&vfs.net_stack), now_us));
+    register_hw_net_pump_hook(Some(prod_hw_e1000e_socket_pump));
+    kprintln!(
+        "[pid 0: kernel_task] Intel e1000e en0 DHCPv4 online: {}.{}.{}.{} (gw {}.{}.{}.{})",
+        lease.yiaddr[0],
+        lease.yiaddr[1],
+        lease.yiaddr[2],
+        lease.yiaddr[3],
+        lease.router_ip[0],
+        lease.router_ip[1],
+        lease.router_ip[2],
+        lease.router_ip[3]
+    );
+    Some(vtd)
+}
+
+fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
+    // Mask GUI/Installer-only LaunchDaemons on headless QEMU Q35 so `/sbin/launchd` (`PID 1`)
+    // boots cleanly and supervises our headless console shell LaunchDaemon (`org.rxnu.console`)!
+    if let Some(hfs) = vfs.mounted_hfsplus_root() {
+        if let Ok(daemons) = hfs.readdir("/System/Library/LaunchDaemons") {
+            for ent in daemons {
+                let p = format!("/System/Library/LaunchDaemons/{}", ent.name);
+                let _ = vfs.unlink(&p);
+            }
+        }
+        if let Ok(agents) = hfs.readdir("/System/Library/LaunchAgents") {
+            for ent in agents {
+                let p = format!("/System/Library/LaunchAgents/{}", ent.name);
+                let _ = vfs.unlink(&p);
+            }
+        }
+    }
+
+    let _ = vfs.mkdir("/private");
+    let _ = vfs.mkdir("/private/tmp");
+    let _ = vfs.mkdir("/private/var");
+    let _ = vfs.mkdir("/private/var/run");
+    let _ = vfs.mkdir("/private/var/log");
+    let _ = vfs.mkdir("/private/var/db");
+    let _ = vfs.mkdir("/private/var/root");
+    let _ = vfs.mkdir("/private/etc");
+    let _ = vfs.mkdir("/Library");
+    let _ = vfs.mkdir("/Library/LaunchDaemons");
+    for d in [
+        "/System/Cryptexes",
+        "/System/Cryptexes/App",
+        "/System/Cryptexes/App/System",
+        "/System/Cryptexes/App/System/Library",
+        "/System/Cryptexes/App/System/Library/LaunchDaemons",
+        "/Library/Apple",
+        "/Library/Apple/System",
+        "/Library/Apple/System/Library",
+        "/Library/Apple/System/Library/LaunchDaemons",
+        "/private/var/db/ManagedConfigurationFiles",
+        "/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices",
+        "/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices/LaunchDaemons",
+    ] {
+        let _ = vfs.mkdir(d);
+    }
+    let _ = vfs.mkdir("/usr");
+    let _ = vfs.mkdir("/usr/libexec");
+    let _ = vfs.mkdir("/usr/sbin");
+    let noop_sh = b"#!/bin/sh\nexit 0\n";
+    let _ = vfs.insert_file_with_mode("/usr/libexec/rc.temporaryDataVolume", 0o100755, noop_sh.to_vec());
+    let _ = vfs.insert_file_with_mode("/private/etc/rc.cdrom", 0o100755, noop_sh.to_vec());
+    let _ = vfs.insert_file_with_mode("/usr/sbin/BootCacheControl", 0o100755, noop_sh.to_vec());
+
+    let console_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.rxnu.console</string>
+    <key>Program</key>
+    <string>/bin/bash</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/private/var/root TERM=vt100; echo "[org.rxnu.console] /bin/bash console ready (PID=$$ PPID=$PPID)"; exec /bin/bash --norc --noprofile -s</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>StandardInPath</key>
+    <string>/dev/console</string>
+    <key>StandardOutPath</key>
+    <string>/dev/console</string>
+    <key>StandardErrorPath</key>
+    <string>/dev/console</string>
+    <key>WorkingDirectory</key>
+    <string>/</string>
+</dict>
+</plist>
+"#;
+    let _ = vfs.insert_file_with_mode(
+        "/System/Library/LaunchDaemons/org.rxnu.console.plist",
+        0o100644,
+        console_plist.to_vec(),
+    );
+    let _ = vfs.insert_file_with_mode(
+        "/private/etc/hosts",
+        0o100644,
+        b"127.0.0.1\tlocalhost\n10.0.3.2\trxnu-host.test\n".to_vec(),
+    );
+    let _ = vfs.insert_file_with_mode(
+        "/private/etc/resolv.conf",
+        0o100644,
+        b"nameserver 10.0.3.3\n".to_vec(),
+    );
+
+}
+
+pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
+    kprintln!("[pid 0: kernel_task] RXNU v6.0.0 GA — Initializing hardware & Mach/BSD Framekernel...");
+
+    let registry = IoRegistry::new();
+    let pci_mgr = BusManager::new(PciBus, &registry);
+    let plat = ctx.boot_info().platform;
+    let pcie_funcs = enumerate_pcie_ecam(
+        plat.pcie_ecam_phys,
+        plat.pcie_ecam_start_bus,
+        plat.pcie_ecam_end_bus,
+        &pci_mgr,
+    )
+    .unwrap_or(0);
+    let _ahci_rkext = load_boot_ahci_rkext(ctx, &registry, &pci_mgr);
+    let _ = register_gop_framebuffer(&registry, ctx.boot_info().framebuffer);
+
+    let _commpage = MappedCommpage::install_global(
+        ctx.boot_info().total_usable_ram_bytes(),
+        1,
+        0x0000_0009, // `DyldCommPage::skipIgnition` (0x8) | `active` (0x1) per apple-oss-distributions/dyld
+    )
+    .expect("install global 64-bit Commpage v14");
+
+    if init_bsp_lapic_and_smp(plat.acpi_rsdp_phys).is_ok() {
+        let cpus = online_cpu_count();
+        update_global_commpage_cpus(cpus as u8);
+        kprintln!(
+            "[pid 0: kernel_task] PCIe functions={}, SMP online={} CPU core(s)",
+            pcie_funcs,
+            cpus
+        );
+    }
+
+    let mig_server = IokitMigServer::new(
+        Arc::clone(&registry),
+        Arc::new(KernelExecutor::new()),
+    );
+    let root_vfs = RamFs::new(true);
+    let _vtd_guard = init_vtd_and_e1000e(ctx, &registry, &pci_mgr, &root_vfs);
+
+    // Probe SATA AHCI ports 3, 1, 2 for Apple HFS+ BaseSystem (`BaseSystem_15.2_24C101.dmg`) or APFS!
+    let mut mounted_hfs = false;
+    let mut match_map = PropMap::new();
+    match_map.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
+    if let Some(ahci_entry) = registry
+        .find_matching_services(&match_map.into_os_value())
+        .next()
+    {
+        if let Ok(conn_port) = ahci_entry.open_user_client(&TaskCredentials::KERNEL_SELF, 0, None) {
+            if let KernelObject::IoUserClient(ref k_uc) = *conn_port.kobject() {
+                let uc = Arc::clone(
+                    k_uc.as_any()
+                        .downcast_ref::<UserClientKObject>()
+                        .unwrap()
+                        .client(),
+                );
+                for port_idx in [3u64, 1, 2] {
+                    let disk: Arc<dyn BlockDevice> = Arc::new(ProdSataBlockDevice {
+                        uc: Arc::clone(&uc),
+                        port_idx,
+                        total_sectors: 8_388_608,
+                        dma_reads: AtomicU64::new(0),
+                    });
+                    if let Ok(hfs_vol) = HfsPlusVolume::mount_auto(Arc::clone(&disk)) {
+                        if let Ok((files, folders)) = root_vfs.mount_hfsplus_root(hfs_vol) {
+                            kprintln!(
+                                "[pid 0: kernel_task] Mounted Apple HFS+ v4 root '/' on SATA port {} ({} files, {} folders)",
+                                port_idx,
+                                files,
+                                folders
+                            );
+                            mounted_hfs = true;
+                            break;
+                        }
+                    }
+                    if let Ok(gpt) = parse_gpt_from_device(disk.as_ref()) {
+                        if let Some(p0) = gpt.partitions.first() {
+                            if let Ok(part) = PartitionSlice::new(disk, p0.first_lba, p0.last_lba) {
+                                if let Ok(vol) = ApfsVolume::mount_from_block_device(part.as_ref())
+                                {
+                                    let _ = root_vfs.mount_apfs_volume(&vol, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if mounted_hfs {
+        provision_basesystem_launchd_overlay(&root_vfs);
+        root_vfs.set_interactive_serial_input(true);
+    } else {
+        let _ = populate_standard_system_ramfs(&root_vfs);
+    }
+
+    let pid1_path = if root_vfs.open_file_page_source("/sbin/launchd").is_ok() {
+        "/sbin/launchd"
+    } else {
+        "/bin/rxsh"
+    };
+    kprintln!(
+        "[pid 0: kernel_task] Spawning PID 1 system supervisor ('{}')...",
+        pid1_path
+    );
+
+    let pid1 = BsdProcess::spawn_isolated_cr3_with_ppid(1, 0, 0, Arc::clone(&root_vfs))
+        .expect("spawn PID 1 isolated CR3 task");
+    if pid1_path == "/sbin/launchd" {
+        // Per XNU `bsd/kern/bsd_init.c` (`bsd_utaskbootstrap`), `PID 0 kernel_task` spawns
+        // `PID 1 /sbin/launchd` with an empty `filedesc` table (`0` open FDs); `/sbin/launchd`
+        // opens `/dev/console` itself and rejects pre-opened `stdout` (`fd 1`)!
+        pid1.fds.lock().close_all();
+    }
+    let launch = pid1
+        .execve_replace_image(
+            pid1_path,
+            &[pid1_path],
+            &[
+                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                "HOME=/private/var/root",
+                "TERM=vt100",
+            ],
+        )
+        .expect("activate PID 1 /sbin/launchd Mach-O image");
+    let router = XnuSyscallRouter::new(Arc::clone(&mig_server));
+    let report = run_interactive_preemptive_process(router, pid1, launch, 5_000_000);
+    kprintln!(
+        "[pid 0: kernel_task] PID 1 supervisor exited (ok={}).",
+        report.is_ok()
+    );
+    halt_or_qemu_exit(QemuExitCode::Success)
+}

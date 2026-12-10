@@ -1,4 +1,4 @@
-//! Darwin VFS, File Descriptor, `stat64`/`dirent64`, `fcntl`, `select`/`poll`, `munmap`/`mprotect` & `pread`/`pwrite` Syscalls.
+//! Darwin VFS Path, Open/Guarded-Open, `stat64`, `getdirentries64`, and `fcntl` Syscalls.
 
 use super::*;
 
@@ -29,17 +29,67 @@ impl XnuSyscallRouter {
                 Ok(fd as i64)
             }
             SYS_GUARDED_OPEN_NP | SYS_GUARDED_OPEN_DPROTECTED_NP => {
-                let raw_path = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_cstring(frame.arg0_rdi, 1024)
-                    .map_err(Errno::from_kern_return)?;
+                let (raw_path, guard_id) = {
+                    let mut vm = proc.task.vm.lock();
+                    let p = vm
+                        .read_user_cstring(frame.arg0_rdi, 1024)
+                        .map_err(Errno::from_kern_return)?;
+                    let gid = if frame.arg1_rsi != 0 {
+                        let gb = vm
+                            .read_user_bytes(frame.arg1_rsi, 8)
+                            .map_err(Errno::from_kern_return)?;
+                        u64::from_le_bytes(gb.try_into().unwrap())
+                    } else {
+                        0
+                    };
+                    (p, gid)
+                };
+                let guard_flags = frame.arg2_rdx as u32;
+                let flags = frame.arg3_r10 as i32;
                 let cwd = proc.cwd.lock().clone();
                 let path = resolve_cwd_path(&cwd, &raw_path)?;
-                let flags = frame.arg3_r10 as i32;
-                let fd = proc.fds.lock().open(&path, flags)?;
+                let fd = proc
+                    .fds
+                    .lock()
+                    .open_guarded(&path, flags, guard_id, guard_flags)?;
                 Ok(fd as i64)
+            }
+            SYS_CHANGE_FDGUARD_NP => {
+                let fd = frame.arg0_rdi as i32;
+                let (old_g, new_g) = {
+                    let mut vm = proc.task.vm.lock();
+                    let og = if frame.arg1_rsi != 0 {
+                        u64::from_le_bytes(
+                            vm.read_user_bytes(frame.arg1_rsi, 8)
+                                .map_err(Errno::from_kern_return)?
+                                .try_into()
+                                .unwrap(),
+                        )
+                    } else {
+                        0
+                    };
+                    let ng = if frame.arg3_r10 != 0 {
+                        u64::from_le_bytes(
+                            vm.read_user_bytes(frame.arg3_r10, 8)
+                                .map_err(Errno::from_kern_return)?
+                                .try_into()
+                                .unwrap(),
+                        )
+                    } else {
+                        0
+                    };
+                    (og, ng)
+                };
+                let new_gflags = frame.arg4_r8 as u32;
+                let prev = proc.fds.lock().change_fdguard(fd, old_g, new_g, new_gflags)?;
+                if frame.arg5_r9 != 0 {
+                    let _ = proc
+                        .task
+                        .vm
+                        .lock()
+                        .write_user_bytes(frame.arg5_r9, &(prev as i32).to_le_bytes());
+                }
+                Ok(0)
             }
             SYS_OPENAT | SYS_OPENAT_NOCANCEL | SYS_OPENAT_DPROTECTED_NP => {
                 let dirfd = frame.arg0_rdi as i32;
@@ -547,11 +597,15 @@ impl XnuSyscallRouter {
                 match cmd {
                     F_DUPFD | F_DUPFD_CLOEXEC => {
                         let min_fd = (arg as i32).max(0);
-                        let nfd = proc.fds.lock().dup_from(fd, min_fd)?;
+                        let nfd = proc
+                            .fds
+                            .lock()
+                            .dup_from_ex(fd, min_fd, cmd == F_DUPFD_CLOEXEC)?;
                         Ok(nfd as i64)
                     }
-                    F_GETFD | F_SETFD => {
-                        let _ = proc.fds.lock().get_fd_flags(fd)?;
+                    F_GETFD => Ok(proc.fds.lock().get_cloexec_flags(fd)? as i64),
+                    F_SETFD => {
+                        proc.fds.lock().set_cloexec_flags(fd, arg as u32)?;
                         Ok(0)
                     }
                     F_GETFL => Ok(proc.fds.lock().get_fd_flags(fd)? as i64),
@@ -606,347 +660,6 @@ impl XnuSyscallRouter {
                         }
                     }
                 }
-            }
-
-            SYS_SELECT | SYS_SELECT_NOCANCEL | SYS_PSELECT | SYS_PSELECT_NOCANCEL => {
-                let is_p = num == SYS_PSELECT || num == SYS_PSELECT_NOCANCEL;
-                let (mut ready, wait_ns) = self.evaluate_select(proc, frame, is_p, false)?;
-                if ready == 0 && wait_ns > 0 {
-                    let deadline = monotonic_ns().saturating_add(wait_ns.min(25_000_000));
-                    while monotonic_ns() < deadline {
-                        pump_hw_network_io();
-                        let (r_now, _) = self.evaluate_select(proc, frame, is_p, false)?;
-                        if r_now > 0 {
-                            return Ok(r_now);
-                        }
-                        core::hint::spin_loop();
-                    }
-                    let (r_final, _) = self.evaluate_select(proc, frame, is_p, true)?;
-                    ready = r_final;
-                }
-                Ok(ready)
-            }
-
-            SYS_POLL | SYS_POLL_NOCANCEL => {
-                let (mut ready, wait_ns) = self.evaluate_poll(proc, frame)?;
-                if ready == 0 && wait_ns > 0 {
-                    let deadline = monotonic_ns().saturating_add(wait_ns.min(25_000_000));
-                    while monotonic_ns() < deadline {
-                        pump_hw_network_io();
-                        let (r_now, _) = self.evaluate_poll(proc, frame)?;
-                        if r_now > 0 {
-                            ready = r_now;
-                            break;
-                        }
-                        core::hint::spin_loop();
-                    }
-                }
-                Ok(ready)
-            }
-
-            SYS_CLOSE | SYS_CLOSE_NOCANCEL | SYS_GUARDED_CLOSE_NP => {
-                proc.fds.lock().close(frame.arg0_rdi as i32)?;
-                pump_hw_network_io();
-                Ok(0)
-            }
-
-            SYS_READ | SYS_READ_NOCANCEL => {
-                pump_hw_network_io();
-                let fd = frame.arg0_rdi as i32;
-                let ubuf = frame.arg1_rsi;
-                let len = (frame.arg2_rdx as usize).min(65536);
-                let mut kbuf = vec![0u8; len];
-                let n = proc.fds.lock().read(fd, &mut kbuf)?;
-                if n > 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(ubuf, &kbuf[..n])
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(n as i64)
-            }
-
-            SYS_READV | SYS_READV_NOCANCEL => {
-                pump_hw_network_io();
-                let fd = frame.arg0_rdi as i32;
-                let iov_va = frame.arg1_rsi;
-                let iovcnt = (frame.arg2_rdx as usize).min(64);
-                let raw_iov = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(iov_va, iovcnt * 16)
-                    .map_err(Errno::from_kern_return)?;
-                let mut total = 0usize;
-                for chunk in raw_iov.chunks_exact(16) {
-                    let base = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-                    let ilen = (u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize)
-                        .min(65536);
-                    if ilen == 0 {
-                        continue;
-                    }
-                    let mut kbuf = vec![0u8; ilen];
-                    match proc.fds.lock().read(fd, &mut kbuf) {
-                        Ok(n) => {
-                            if n > 0 {
-                                proc.task
-                                    .vm
-                                    .lock()
-                                    .write_user_bytes(base, &kbuf[..n])
-                                    .map_err(Errno::from_kern_return)?;
-                                total += n;
-                            }
-                            if n < ilen {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            if total > 0 {
-                                break;
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-                Ok(total as i64)
-            }
-
-            SYS_WRITE | SYS_WRITE_NOCANCEL | SYS_GUARDED_WRITE_NP => {
-                let fd = frame.arg0_rdi as i32;
-                let (ubuf, len) = if num == SYS_GUARDED_WRITE_NP {
-                    (frame.arg2_rdx, (frame.arg3_r10 as usize).min(65536))
-                } else {
-                    (frame.arg1_rsi, (frame.arg2_rdx as usize).min(65536))
-                };
-                let kbuf = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(ubuf, len)
-                    .map_err(Errno::from_kern_return)?;
-                let n = proc.fds.lock().write(fd, &kbuf)?;
-                pump_hw_network_io();
-                Ok(n as i64)
-            }
-
-            SYS_WRITEV | SYS_WRITEV_NOCANCEL | SYS_GUARDED_WRITEV_NP => {
-                let fd = frame.arg0_rdi as i32;
-                let (iov_va, iovcnt) = if num == SYS_GUARDED_WRITEV_NP {
-                    (frame.arg2_rdx, (frame.arg3_r10 as usize).min(64))
-                } else {
-                    (frame.arg1_rsi, (frame.arg2_rdx as usize).min(64))
-                };
-                let raw_iov = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(iov_va, iovcnt * 16)
-                    .map_err(Errno::from_kern_return)?;
-                let mut total = 0usize;
-                for chunk in raw_iov.chunks_exact(16) {
-                    let base = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-                    let ilen = (u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize)
-                        .min(65536);
-                    if ilen == 0 {
-                        continue;
-                    }
-                    let kbuf = proc
-                        .task
-                        .vm
-                        .lock()
-                        .read_user_bytes(base, ilen)
-                        .map_err(Errno::from_kern_return)?;
-                    let n = proc.fds.lock().write(fd, &kbuf)?;
-                    total += n;
-                    if n < ilen {
-                        break;
-                    }
-                }
-                pump_hw_network_io();
-                Ok(total as i64)
-            }
-
-            SYS_LSEEK => {
-                let pos = proc.fds.lock().lseek(
-                    frame.arg0_rdi as i32,
-                    frame.arg1_rsi as i64,
-                    frame.arg2_rdx as i32,
-                )?;
-                Ok(pos as i64)
-            }
-
-            SYS_MUNMAP => {
-                let addr = frame.arg0_rdi;
-                let len = frame.arg1_rsi as usize;
-                if len == 0 {
-                    return Err(Errno::Einval);
-                }
-                let start = addr & !0xFFFu64;
-                let end = (addr.saturating_add(len as u64).saturating_add(0xFFF)) & !0xFFFu64;
-                proc.task
-                    .vm
-                    .lock()
-                    .unmap_range(start, (end - start) as usize)
-                    .map_err(Errno::from_kern_return)?;
-                Ok(0)
-            }
-
-            SYS_MPROTECT => {
-                let addr = frame.arg0_rdi;
-                let len = frame.arg1_rsi;
-                if len == 0 {
-                    return Ok(0);
-                }
-                let start = addr & !0xFFFu64;
-                let end = (addr.saturating_add(len).saturating_add(0xFFF)) & !0xFFFu64;
-                let prot = VmProt::from_mach_prot((frame.arg2_rdx as i32) & 0x07)
-                    .map_err(Errno::from_kern_return)?;
-                proc.task
-                    .vm
-                    .lock()
-                    .mprotect_region(start, (end - start) as usize, prot)
-                    .map_err(Errno::from_kern_return)?;
-                Ok(0)
-            }
-
-            SYS_MADVISE | SYS_MINCORE | SYS_MLOCK | SYS_MUNLOCK | SYS_MLOCKALL
-            | SYS_MUNLOCKALL | SYS_MINHERIT => Ok(0),
-            SYS_MSYNC | SYS_MSYNC_NOCANCEL => {
-                proc.vfs.flush_mounted_volumes()?;
-                Ok(0)
-            }
-
-            SYS_FTRUNCATE => {
-                proc.fds
-                    .lock()
-                    .ftruncate(frame.arg0_rdi as i32, frame.arg1_rsi as usize)?;
-                Ok(0)
-            }
-            SYS_TRUNCATE => {
-                let raw_path = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_cstring(frame.arg0_rdi, 1024)
-                    .map_err(Errno::from_kern_return)?;
-                let cwd = proc.cwd.lock().clone();
-                let path = resolve_cwd_path(&cwd, &raw_path)?;
-                let fd = proc.fds.lock().open(&path, 0x0002)?;
-                let res = proc.fds.lock().ftruncate(fd, frame.arg1_rsi as usize);
-                let _ = proc.fds.lock().close(fd);
-                res?;
-                Ok(0)
-            }
-
-            SYS_PREAD | SYS_PREAD_NOCANCEL => {
-                let fd = frame.arg0_rdi as i32;
-                let ubuf = frame.arg1_rsi;
-                let len = (frame.arg2_rdx as usize).min(65536);
-                let off = frame.arg3_r10 as usize;
-                let mut kbuf = vec![0u8; len];
-                let n = proc.fds.lock().pread(fd, &mut kbuf, off)?;
-                if n > 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(ubuf, &kbuf[..n])
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(n as i64)
-            }
-
-            SYS_PWRITE | SYS_PWRITE_NOCANCEL | SYS_GUARDED_PWRITE_NP => {
-                let fd = frame.arg0_rdi as i32;
-                let (ubuf, len, off) = if num == SYS_GUARDED_PWRITE_NP {
-                    (
-                        frame.arg2_rdx,
-                        (frame.arg3_r10 as usize).min(65536),
-                        frame.arg4_r8 as usize,
-                    )
-                } else {
-                    (
-                        frame.arg1_rsi,
-                        (frame.arg2_rdx as usize).min(65536),
-                        frame.arg3_r10 as usize,
-                    )
-                };
-                let kbuf = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(ubuf, len)
-                    .map_err(Errno::from_kern_return)?;
-                let n = proc.fds.lock().pwrite(fd, &kbuf, off)?;
-                Ok(n as i64)
-            }
-
-            SYS_PREADV | SYS_PREADV_NOCANCEL => {
-                let fd = frame.arg0_rdi as i32;
-                let iov_va = frame.arg1_rsi;
-                let iovcnt = (frame.arg2_rdx as usize).min(64);
-                let mut off = frame.arg3_r10 as usize;
-                let raw_iov = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(iov_va, iovcnt * 16)
-                    .map_err(Errno::from_kern_return)?;
-                let mut total = 0usize;
-                for chunk in raw_iov.chunks_exact(16) {
-                    let base = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-                    let ilen = (u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize)
-                        .min(65536);
-                    if ilen == 0 {
-                        continue;
-                    }
-                    let mut kbuf = vec![0u8; ilen];
-                    let n = proc.fds.lock().pread(fd, &mut kbuf, off)?;
-                    if n > 0 {
-                        proc.task
-                            .vm
-                            .lock()
-                            .write_user_bytes(base, &kbuf[..n])
-                            .map_err(Errno::from_kern_return)?;
-                        off += n;
-                        total += n;
-                    }
-                    if n < ilen {
-                        break;
-                    }
-                }
-                Ok(total as i64)
-            }
-            SYS_PWRITEV | SYS_PWRITEV_NOCANCEL => {
-                let fd = frame.arg0_rdi as i32;
-                let iov_va = frame.arg1_rsi;
-                let iovcnt = (frame.arg2_rdx as usize).min(64);
-                let mut off = frame.arg3_r10 as usize;
-                let raw_iov = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(iov_va, iovcnt * 16)
-                    .map_err(Errno::from_kern_return)?;
-                let mut total = 0usize;
-                for chunk in raw_iov.chunks_exact(16) {
-                    let base = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-                    let ilen = (u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize)
-                        .min(65536);
-                    if ilen == 0 {
-                        continue;
-                    }
-                    let kbuf = proc
-                        .task
-                        .vm
-                        .lock()
-                        .read_user_bytes(base, ilen)
-                        .map_err(Errno::from_kern_return)?;
-                    let n = proc.fds.lock().pwrite(fd, &kbuf, off)?;
-                    off += n;
-                    total += n;
-                }
-                Ok(total as i64)
             }
 
                 _ => {

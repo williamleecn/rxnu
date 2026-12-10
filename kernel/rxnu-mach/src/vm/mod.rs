@@ -737,11 +737,17 @@ impl TaskVmSpace {
         Ok(vaddr)
     }
 
+    /// Maximum Out-of-Line (`MACH_MSG_OOL_DESCRIPTOR`) transfer size (`16 MiB`) preventing kernel heap DoS.
+    pub const MAX_OOL_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
     pub fn acquire_ool_input(
         &mut self,
         vaddr: u64,
         size_bytes: usize,
     ) -> Result<Arc<Vec<u8>>, KernReturn> {
+        if size_bytes > Self::MAX_OOL_INPUT_BYTES {
+            return Err(KernReturn::ResourceShortage);
+        }
         if let Some(vma) = self.find_vma_containing(vaddr) {
             let offset = (vaddr - vma.start_vaddr) as usize;
             if offset.saturating_add(size_bytes) <= vma.unaligned_len {

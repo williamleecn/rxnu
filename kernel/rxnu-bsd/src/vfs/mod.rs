@@ -1,14 +1,16 @@
 //! Modular capability-safe VFS (`RamFs` + `UnifiedBufferCache` + Streaming `rxnu-apfs` Overlay +
-//! POSIX Symbolic Links (`<= 16` hops) + `FilePageSource` + `KqueueInstance` + `PipeBuffer` + `PtyPair`)
-//! and per-process `FdTable`.
+//! POSIX Symbolic Links (`<= 16` hops) + `FilePageSource` + `KqueueInstance` + `PipeBuffer` + Multi-PTY)
+//! and XNU Two-Level `FdTable -> Arc<OpenFile>` + `ppid`-scoped Process Tree!
 
 use crate::errno::{BsdResult, Errno};
-use crate::ipc_tty::{PipeBuffer, PtyPair, TIOCGWINSZ};
-use crate::kqueue::KqueueInstance;
+use crate::ipc_tty::{
+    PipeBuffer, PtyPair, TIOCGWINSZ, TIOCPTYGRANT, TIOCPTYUNLK, TIOCSCTTY,
+};
+use crate::kqueue::{KqueueInstance, NOTE_EXIT};
 use crate::shared_region::SharedRegionState;
-use crate::signal::SignalTable;
+use crate::signal::{SignalTable, SIGCHLD};
 use crate::ubc::UnifiedBufferCache;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -18,6 +20,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use drv_hid_input::HidEventQueue;
 use rxnu_apfs::{ApfsCatalogEntry, ApfsStreamingVolume, ApfsVolume};
 use rxnu_fat32::Fat32Volume;
+use rxnu_hfsplus::HfsPlusVolume;
 use rxnu_hal::kprint;
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_hal::time::monotonic_ns;
@@ -28,13 +31,16 @@ use rxnu_mach::KernReturn;
 use rxnu_net::NetStack;
 
 mod apfs_mount;
-mod fat32_mount;
 pub mod consts;
+mod fat32_mount;
+mod hfsplus_mount;
 mod fd_table;
+mod open_file;
 mod types;
 
 pub use consts::*;
 pub use fd_table::*;
+pub use open_file::*;
 pub use types::*;
 use types::fnv1a_ino;
 
@@ -48,18 +54,22 @@ pub struct RamFs {
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
+    next_pty_index: AtomicU32,
     pub default_hid: Arc<HidEventQueue>,
     pub net_stack: Arc<NetStack>,
     next_proc_slot: AtomicU64,
     next_spawn_pid: AtomicU32,
-    exited_children: IrqSpinLock<BTreeMap<u32, i32>>,
+    exited_children: IrqSpinLock<BTreeMap<u32, ExitedChildInfo>>,
     proc_signals: IrqSpinLock<BTreeMap<u32, RegisteredProcMeta>>,
+    proc_kqueues: IrqSpinLock<Vec<Weak<KqueueInstance>>>,
     fat32_mounts: IrqSpinLock<Vec<(String, Arc<Fat32Volume>)>>,
+    hfs_root: IrqSpinLock<Option<Arc<HfsPlusVolume>>>,
+    hfs_whiteouts: IrqSpinLock<BTreeSet<String>>,
 }
 
 impl RamFs {
     pub fn new(echo_to_serial: bool) -> Arc<Self> {
-        let pty = PtyPair::new();
+        let pty0 = PtyPair::new_with_index(0);
         let hid = HidEventQueue::new();
         let net_stack = Arc::new(NetStack::new(
             [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
@@ -81,10 +91,10 @@ impl RamFs {
         init.insert(String::from("/dev/zero"), VfsEntry::CharZero);
         init.insert(String::from("/dev/urandom"), VfsEntry::CharRandom);
         init.insert(String::from("/dev/random"), VfsEntry::CharRandom);
-        init.insert(String::from("/dev/ptmx"), VfsEntry::PtyMaster(Arc::clone(&pty)));
+        init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
         init.insert(
             String::from("/dev/ttys000"),
-            VfsEntry::PtySlave(Arc::clone(&pty)),
+            VfsEntry::PtySlave(Arc::clone(&pty0)),
         );
         init.insert(
             String::from("/dev/hid0"),
@@ -99,32 +109,60 @@ impl RamFs {
             ubc: UnifiedBufferCache::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
-            default_pty: pty,
+            default_pty: pty0,
+            next_pty_index: AtomicU32::new(0),
             default_hid: hid,
             net_stack,
             next_proc_slot: AtomicU64::new(0),
             next_spawn_pid: AtomicU32::new(2),
             exited_children: IrqSpinLock::new(BTreeMap::new()),
             proc_signals: IrqSpinLock::new(BTreeMap::new()),
+            proc_kqueues: IrqSpinLock::new(Vec::new()),
             fat32_mounts: IrqSpinLock::new(Vec::new()),
+            hfs_root: IrqSpinLock::new(None),
+            hfs_whiteouts: IrqSpinLock::new(BTreeSet::new()),
         })
     }
 
-    pub fn fill_random_bytes(&self, dst: &mut [u8]) {
-        let mut pos = 0usize;
-        while pos < dst.len() {
-            let prev = self
-                .rng_state
-                .fetch_add(monotonic_ns() ^ 0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-            let mut z = prev.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            let bytes = z.to_le_bytes();
-            let take = (dst.len() - pos).min(8);
-            dst[pos..pos + take].copy_from_slice(&bytes[..take]);
-            pos += take;
+    /// Allocates a dedicated `PtyPair` instance on `/dev/ptmx` open (`idx=0 -> /dev/ttys000`,
+    /// `idx=1 -> /dev/ttys001`, ..., up to 64 concurrent pseudo-terminal sessions).
+    pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {
+        let idx = self.next_pty_index.fetch_add(1, Ordering::AcqRel);
+        if idx == 0 {
+            return Ok(VfsEntry::PtyMaster(Arc::clone(&self.default_pty)));
         }
+        if idx >= 64 {
+            return Err(Errno::Enospc);
+        }
+        let pair = PtyPair::new_with_index(idx);
+        let slave_path = pair.slave_dev_path();
+        self.files
+            .lock()
+            .insert(slave_path, VfsEntry::PtySlave(Arc::clone(&pair)));
+        Ok(VfsEntry::PtyMaster(pair))
+    }
+
+    pub fn register_kqueue_watcher(&self, kq: &Arc<KqueueInstance>) {
+        let mut g = self.proc_kqueues.lock();
+        g.retain(|w| w.strong_count() > 0);
+        g.push(Arc::downgrade(kq));
+    }
+
+    pub fn broadcast_proc_kevent(&self, pid: u32, event_fflag: u32, status_or_child_data: i64) {
+        let watchers: Vec<Arc<KqueueInstance>> = {
+            let mut g = self.proc_kqueues.lock();
+            g.retain(|w| w.strong_count() > 0);
+            g.iter().filter_map(|w| w.upgrade()).collect()
+        };
+        for kq in watchers {
+            kq.notify_proc_event(pid, event_fflag, status_or_child_data);
+        }
+    }
+
+    pub fn fill_random_bytes(&self, dst: &mut [u8]) {
+        let _ = &self.rng_state;
+        let _ = monotonic_ns();
+        rxnu_hal::csprng::fill_csprng_bytes(dst);
     }
 
     pub fn alloc_proc_slot(&self) -> u64 {
@@ -148,13 +186,14 @@ impl RamFs {
         argv: Arc<IrqSpinLock<Vec<String>>>,
         sigs: &Arc<IrqSpinLock<SignalTable>>,
     ) {
-        let (start_sec, start_usec) = rxnu_hal::time::wall_clock_unix_us();
-        let mut g = self.proc_signals.lock();
-        g.retain(|_, m| m.sigs.strong_count() > 0);
-        g.insert(
+        let now_ns = monotonic_ns();
+        let boot_epoch = rxnu_hal::time::boot_unix_epoch_sec() as i64;
+        let start_sec = boot_epoch + ((now_ns / 1_000_000_000) as i64);
+        let start_usec = ((now_ns % 1_000_000_000) / 1_000) as i32;
+        self.proc_signals.lock().insert(
             pid,
             RegisteredProcMeta {
-                ppid,
+                ppid: AtomicU32::new(ppid),
                 pgid,
                 uid,
                 gid,
@@ -164,8 +203,23 @@ impl RamFs {
                 start_sec,
                 start_usec,
                 sigs: Arc::downgrade(sigs),
+                task: Weak::new(),
             },
         );
+    }
+
+    pub fn set_registered_task(&self, pid: u32, task: &Arc<rxnu_mach::vm::MachTaskContext>) {
+        if let Some(m) = self.proc_signals.lock().get_mut(&pid) {
+            m.task = Arc::downgrade(task);
+        }
+    }
+
+    pub fn get_registered_ppid(&self, pid: u32) -> u32 {
+        self.proc_signals
+            .lock()
+            .get(&pid)
+            .map(|m| m.ppid.load(Ordering::Acquire))
+            .unwrap_or(1)
     }
 
     pub fn format_proc_table(&self) -> Vec<u8> {
@@ -181,8 +235,6 @@ impl RamFs {
         out.into_bytes()
     }
 
-    /// Encodes standard Darwin `x86_64` **648-byte (`0x288`) `struct kinfo_proc`** entries for `/bin/ps`
-    /// (`sysctl [CTL_KERN=1, KERN_PROC=14, what, flag]`).
     pub fn encode_darwin_kinfo_procs(&self, what: i32, flag: i32) -> Vec<u8> {
         let mut g = self.proc_signals.lock();
         g.retain(|_, m| m.sigs.strong_count() > 0);
@@ -193,40 +245,33 @@ impl RamFs {
             let uid = m.uid.load(Ordering::Acquire);
             let gid = m.gid.load(Ordering::Acquire);
             let pgid = m.pgid.load(Ordering::Acquire);
+            let ppid = m.ppid.load(Ordering::Acquire);
             let keep = match what {
-                1 => pid == (flag as u32),        // KERN_PROC_PID
-                2 => pgid == (flag as u32),       // KERN_PROC_PGRP
-                5 | 6 => uid == (flag as u32),    // KERN_PROC_UID / RUID
-                _ => true,                        // KERN_PROC_ALL (0) / KERN_PROC_TTY (4)
+                1 => pid == (flag as u32),
+                2 => pgid == (flag as u32),
+                5 | 6 => uid == (flag as u32),
+                _ => true,
             };
             if !keep {
                 continue;
             }
             let mut kp = [0u8; 648];
-            // +0x000: kp_proc.p_un.__p_starttime (timeval: i64 tv_sec, i32 tv_usec)
             kp[0..8].copy_from_slice(&m.start_sec.to_le_bytes());
             kp[8..12].copy_from_slice(&m.start_usec.to_le_bytes());
-            // +0x020: kp_proc.p_flag = P_LP64 (0x4) | P_CONTROLT (0x2)
             kp[0x20..0x24].copy_from_slice(&0x0000_0006u32.to_le_bytes());
-            // +0x024: kp_proc.p_stat = SRUN (2)
             kp[0x24] = 2;
-            // +0x028: kp_proc.p_pid
             kp[0x28..0x2c].copy_from_slice(&(pid as i32).to_le_bytes());
-            // +0x0f3: kp_proc.p_comm (MAXCOMLEN+1 = 17 bytes, basename)
             let raw_comm = m.comm.lock().clone();
             let short = raw_comm.rsplit('/').next().unwrap_or(&raw_comm);
             let cb = short.as_bytes();
             let clen = cb.len().min(16);
             kp[0xf3..0xf3 + clen].copy_from_slice(&cb[..clen]);
-            // +0x188: kp_eproc.e_pcred.p_ruid / p_svuid / p_rgid / p_svgid
             kp[0x188..0x18c].copy_from_slice(&uid.to_le_bytes());
             kp[0x18c..0x190].copy_from_slice(&uid.to_le_bytes());
-            // +0x190: kp_eproc.e_ucred.cr_uid, +0x194: cr_ngroups = 1, +0x198: cr_groups[0] = gid
             kp[0x190..0x194].copy_from_slice(&uid.to_le_bytes());
             kp[0x194..0x196].copy_from_slice(&1i16.to_le_bytes());
             kp[0x198..0x19c].copy_from_slice(&gid.to_le_bytes());
-            // +0x230: e_ppid, +0x234: e_pgid, +0x238: e_jobc, +0x23c: e_tdev (0 = /dev/console), +0x240: e_tpgid
-            kp[0x230..0x234].copy_from_slice(&(m.ppid as i32).to_le_bytes());
+            kp[0x230..0x234].copy_from_slice(&(ppid as i32).to_le_bytes());
             kp[0x234..0x238].copy_from_slice(&(pgid as i32).to_le_bytes());
             kp[0x238..0x23a].copy_from_slice(&1i16.to_le_bytes());
             kp[0x23c..0x240].copy_from_slice(&0i32.to_le_bytes());
@@ -237,7 +282,6 @@ impl RamFs {
         out
     }
 
-    /// Encodes Darwin `KERN_PROCARGS2` (`sysctl [1, 38, pid]`): `[argc: i32, exec_path\0, align, argv...\0, 0]`.
     pub fn encode_darwin_procargs2(&self, target_pid: u32) -> BsdResult<Vec<u8>> {
         let mut g = self.proc_signals.lock();
         g.retain(|_, m| m.sigs.strong_count() > 0);
@@ -270,7 +314,6 @@ impl RamFs {
         Ok(out)
     }
 
-    /// Implements BSD `#336 proc_info(callnum, pid, flavor, arg, buffer, buffersize)`.
     pub fn query_proc_info(
         &self,
         callnum: i32,
@@ -282,7 +325,6 @@ impl RamFs {
         g.retain(|_, m| m.sigs.strong_count() > 0);
         match callnum {
             1 => {
-                // PROC_INFO_CALL_LISTPIDS
                 let pids: Vec<u32> = g.keys().copied().collect();
                 let mut bytes = Vec::with_capacity(pids.len() * 4);
                 for p in pids {
@@ -297,21 +339,21 @@ impl RamFs {
                 Ok((bytes, ret))
             }
             2 => {
-                // PROC_INFO_CALL_PIDINFO
                 let m = g.get(&(pid as u32)).ok_or(Errno::Esrch)?;
                 let uid = m.uid.load(Ordering::Acquire);
                 let gid = m.gid.load(Ordering::Acquire);
                 let pgid = m.pgid.load(Ordering::Acquire);
+                let ppid = m.ppid.load(Ordering::Acquire);
                 let raw_comm = m.comm.lock().clone();
                 let short = raw_comm.rsplit('/').next().unwrap_or(&raw_comm);
                 let ep = m.exec_path.lock().clone();
 
                 let build_bsdinfo = || -> [u8; 136] {
                     let mut b = [0u8; 136];
-                    b[0..4].copy_from_slice(&0x06u32.to_le_bytes()); // pbi_flags: 64-bit + ctty
-                    b[4..8].copy_from_slice(&2u32.to_le_bytes());    // pbi_status = SRUN
+                    b[0..4].copy_from_slice(&0x06u32.to_le_bytes());
+                    b[4..8].copy_from_slice(&2u32.to_le_bytes());
                     b[12..16].copy_from_slice(&(pid as u32).to_le_bytes());
-                    b[16..20].copy_from_slice(&m.ppid.to_le_bytes());
+                    b[16..20].copy_from_slice(&ppid.to_le_bytes());
                     b[20..24].copy_from_slice(&uid.to_le_bytes());
                     b[24..28].copy_from_slice(&gid.to_le_bytes());
                     b[28..32].copy_from_slice(&uid.to_le_bytes());
@@ -325,7 +367,7 @@ impl RamFs {
                     b[64..64 + cl2].copy_from_slice(&cb[..cl2]);
                     b[100..104].copy_from_slice(&pgid.to_le_bytes());
                     b[104..108].copy_from_slice(&1u32.to_le_bytes());
-                    b[108..112].copy_from_slice(&0u32.to_le_bytes()); // e_tdev = 0 (/dev/console)
+                    b[108..112].copy_from_slice(&0u32.to_le_bytes());
                     b[112..116].copy_from_slice(&pgid.to_le_bytes());
                     b[120..128].copy_from_slice(&(m.start_sec as u64).to_le_bytes());
                     b[128..136].copy_from_slice(&(m.start_usec as u64).to_le_bytes());
@@ -334,14 +376,14 @@ impl RamFs {
 
                 let build_taskinfo = || -> [u8; 96] {
                     let mut t = [0u8; 96];
-                    t[0..8].copy_from_slice(&(16u64 * 1024 * 1024).to_le_bytes()); // virtual_size
-                    t[8..16].copy_from_slice(&(2u64 * 1024 * 1024).to_le_bytes()); // resident_size
-                    t[16..24].copy_from_slice(&1_000_000u64.to_le_bytes()); // total_user ns
-                    t[24..32].copy_from_slice(&500_000u64.to_le_bytes());   // total_system ns
-                    t[48..52].copy_from_slice(&1i32.to_le_bytes());         // policy
-                    t[84..88].copy_from_slice(&1i32.to_le_bytes());         // pti_threadnum
-                    t[88..92].copy_from_slice(&1i32.to_le_bytes());         // pti_numrunning
-                    t[92..96].copy_from_slice(&31i32.to_le_bytes());        // pti_priority
+                    t[0..8].copy_from_slice(&(16u64 * 1024 * 1024).to_le_bytes());
+                    t[8..16].copy_from_slice(&(2u64 * 1024 * 1024).to_le_bytes());
+                    t[16..24].copy_from_slice(&1_000_000u64.to_le_bytes());
+                    t[24..32].copy_from_slice(&500_000u64.to_le_bytes());
+                    t[48..52].copy_from_slice(&1i32.to_le_bytes());
+                    t[84..88].copy_from_slice(&1i32.to_le_bytes());
+                    t[88..92].copy_from_slice(&1i32.to_le_bytes());
+                    t[92..96].copy_from_slice(&31i32.to_le_bytes());
                     t
                 };
 
@@ -365,8 +407,11 @@ impl RamFs {
                         Ok((all, n as i64))
                     }
                     11 => {
-                        // PROC_PIDPATHINFO
-                        let path_s = if ep.is_empty() { raw_comm.as_str() } else { ep.as_str() };
+                        let path_s = if ep.is_empty() {
+                            raw_comm.as_str()
+                        } else {
+                            ep.as_str()
+                        };
                         let pb = path_s.as_bytes();
                         let copy_len = pb.len().min(buffersize.saturating_sub(1));
                         let mut buf = vec![0u8; copy_len + 1];
@@ -374,10 +419,9 @@ impl RamFs {
                         Ok((buf, copy_len as i64))
                     }
                     13 => {
-                        // PROC_PIDSHORTBSDINFO (64B)
                         let mut sb = [0u8; 64];
                         sb[0..4].copy_from_slice(&(pid as u32).to_le_bytes());
-                        sb[4..8].copy_from_slice(&m.ppid.to_le_bytes());
+                        sb[4..8].copy_from_slice(&ppid.to_le_bytes());
                         sb[8..12].copy_from_slice(&pgid.to_le_bytes());
                         sb[12..16].copy_from_slice(&2u32.to_le_bytes());
                         let cb = short.as_bytes();
@@ -394,6 +438,33 @@ impl RamFs {
                         Ok((vec![0u8; n], n as i64))
                     }
                 }
+            }
+            8 => Ok((Vec::new(), 0)),
+            9 => {
+                let sz: usize = match flavor {
+                    0 => 72,
+                    1 => 104,
+                    2 => 232,
+                    3 => 264,
+                    4 => 296,
+                    5 => 304,
+                    6 => 416,
+                    _ => return Err(Errno::Einval),
+                };
+                if buffersize == 0 {
+                    return Ok((Vec::new(), 0));
+                }
+                let mut ri = vec![0u8; sz];
+                ri[0..4].copy_from_slice(&0x554E_5852u32.to_le_bytes());
+                ri[16..24].copy_from_slice(&1_000_000u64.to_le_bytes());
+                ri[24..32].copy_from_slice(&500_000u64.to_le_bytes());
+                if sz >= 64 {
+                    ri[56..64].copy_from_slice(&65536u64.to_le_bytes());
+                }
+                if sz >= 80 {
+                    ri[72..80].copy_from_slice(&65536u64.to_le_bytes());
+                }
+                Ok((ri, 0))
             }
             _ => {
                 let n = buffersize.min(64);
@@ -427,18 +498,31 @@ impl RamFs {
     }
 
     pub fn signal_pid(&self, target_pid: u32, signo: u32) -> BsdResult<()> {
-        let g = self.proc_signals.lock();
-        let Some(m) = g.get(&target_pid) else {
-            return Err(Errno::Esrch);
-        };
-        let Some(sigs) = m.sigs.upgrade() else {
-            return Err(Errno::Esrch);
+        let (sigs, task_opt) = {
+            let g = self.proc_signals.lock();
+            let Some(m) = g.get(&target_pid) else {
+                return Err(Errno::Esrch);
+            };
+            (m.sigs.upgrade().ok_or(Errno::Esrch)?, m.task.upgrade())
         };
         if signo == 0 {
             return Ok(());
         }
-        let res = sigs.lock().post_signal(signo);
-        res
+        if signo == crate::signal::SIGCONT || signo == crate::signal::SIGKILL {
+            if let Some(t) = task_opt {
+                t.set_suspended(false);
+            }
+        }
+        sigs.lock().post_signal(signo)?;
+        let watchers: Vec<Arc<KqueueInstance>> = {
+            let mut wk = self.proc_kqueues.lock();
+            wk.retain(|w| w.strong_count() > 0);
+            wk.iter().filter_map(|w| w.upgrade()).collect()
+        };
+        for kq in watchers {
+            kq.notify_signal(signo);
+        }
+        Ok(())
     }
 
     pub fn set_pid_pgid(&self, target_pid: u32, new_pgid: u32) -> BsdResult<()> {
@@ -454,38 +538,181 @@ impl RamFs {
     }
 
     pub fn signal_process_group(&self, target_pgid: u32, signo: u32) -> BsdResult<usize> {
-        let g = self.proc_signals.lock();
-        let mut delivered = 0usize;
-        for m in g.values() {
-            if m.pgid.load(Ordering::Acquire) == target_pgid {
-                if let Some(sigs) = m.sigs.upgrade() {
-                    if signo != 0 {
-                        sigs.lock().post_signal(signo)?;
+        let targets: Vec<(
+            Arc<IrqSpinLock<SignalTable>>,
+            Option<Arc<rxnu_mach::vm::MachTaskContext>>,
+        )> = {
+            let g = self.proc_signals.lock();
+            g.values()
+                .filter(|m| m.pgid.load(Ordering::Acquire) == target_pgid)
+                .filter_map(|m| m.sigs.upgrade().map(|s| (s, m.task.upgrade())))
+                .collect()
+        };
+        if targets.is_empty() {
+            return Err(Errno::Esrch);
+        }
+        if signo != 0 {
+            for (sigs, task_opt) in &targets {
+                if signo == crate::signal::SIGCONT || signo == crate::signal::SIGKILL {
+                    if let Some(t) = task_opt {
+                        t.set_suspended(false);
                     }
-                    delivered += 1;
                 }
+                sigs.lock().post_signal(signo)?;
+            }
+            let watchers: Vec<Arc<KqueueInstance>> = {
+                let mut wk = self.proc_kqueues.lock();
+                wk.retain(|w| w.strong_count() > 0);
+                wk.iter().filter_map(|w| w.upgrade()).collect()
+            };
+            for kq in watchers {
+                kq.notify_signal(signo);
             }
         }
-        if delivered == 0 {
-            Err(Errno::Esrch)
-        } else {
-            Ok(delivered)
+        Ok(targets.len())
+    }
+
+    /// Records a child process exit with full `(ppid, pgid, uid)` tree ownership, reparents any
+    /// orphaned grandchildren of `pid` to `PID 1` (`/sbin/launchd`), posts `SIGCHLD` to `ppid`,
+    /// and fires `EVFILT_PROC` (`NOTE_EXIT`) across all registered kqueues!
+    pub fn record_child_exit_for_proc(
+        &self,
+        pid: u32,
+        fallback_ppid: u32,
+        fallback_pgid: u32,
+        fallback_uid: u32,
+        wstatus: i32,
+    ) {
+        let (ppid, pgid, uid) = {
+            let mut g = self.proc_signals.lock();
+            let resolved = if let Some(m) = g.get(&pid) {
+                (
+                    m.ppid.load(Ordering::Acquire),
+                    m.pgid.load(Ordering::Acquire),
+                    m.uid.load(Ordering::Acquire),
+                )
+            } else {
+                (fallback_ppid, fallback_pgid, fallback_uid)
+            };
+            // Reparent any live children of `pid` to `PID 1` (`launchd`)!
+            if pid != 1 {
+                for (&other_pid, meta) in g.iter_mut() {
+                    if other_pid != pid && meta.ppid.load(Ordering::Acquire) == pid {
+                        meta.ppid.store(1, Ordering::Release);
+                    }
+                }
+            }
+            // Remove the exiting process from live `proc_signals` table so `has_live_children` is immediate!
+            g.remove(&pid);
+            resolved
+        };
+
+        {
+            let mut ex = self.exited_children.lock();
+            if pid != 1 {
+                for rec in ex.values_mut() {
+                    if rec.ppid == pid {
+                        rec.ppid = 1;
+                    }
+                }
+            }
+            ex.insert(
+                pid,
+                ExitedChildInfo {
+                    pid,
+                    ppid,
+                    pgid,
+                    uid,
+                    wstatus,
+                },
+            );
         }
+
+        if ppid != 0 && ppid != pid {
+            let _ = self.signal_pid(ppid, SIGCHLD);
+        }
+        self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 
     pub fn record_child_exit(&self, pid: u32, exit_code: i32) {
-        self.exited_children.lock().insert(pid, exit_code);
+        self.record_child_exit_for_proc(pid, 1, pid, 0, exit_code);
     }
 
-    pub fn reap_child_exit(&self, pid: i32) -> Option<(u32, i32)> {
-        let mut g = self.exited_children.lock();
-        if pid > 0 {
-            let p = pid as u32;
-            g.remove(&p).map(|st| (p, st))
+    #[inline]
+    fn child_matches_wait_selector(
+        rec_pid: u32,
+        rec_ppid: u32,
+        rec_pgid: u32,
+        caller_pid: u32,
+        caller_pgid: u32,
+        req_pid: i32,
+    ) -> bool {
+        if caller_pid != 0 && rec_ppid != caller_pid {
+            return false;
+        }
+        if req_pid > 0 {
+            rec_pid == (req_pid as u32)
+        } else if req_pid == -1 {
+            true
+        } else if req_pid == 0 {
+            rec_pgid == caller_pgid
         } else {
-            let first = g.keys().next().copied()?;
-            g.remove(&first).map(|st| (first, st))
+            rec_pgid == ((-req_pid) as u32)
         }
     }
 
+    /// Reaps (or peeks when `peek_only == true` for `waitid WNOWAIT`) an exited child strictly owned by `caller_pid`.
+    pub fn reap_child_for_parent(
+        &self,
+        caller_pid: u32,
+        caller_pgid: u32,
+        req_pid: i32,
+        peek_only: bool,
+    ) -> Option<ExitedChildInfo> {
+        let mut g = self.exited_children.lock();
+        let matched_pid = g
+            .values()
+            .find(|rec| {
+                Self::child_matches_wait_selector(
+                    rec.pid,
+                    rec.ppid,
+                    rec.pgid,
+                    caller_pid,
+                    caller_pgid,
+                    req_pid,
+                )
+            })
+            .map(|rec| rec.pid)?;
+        if peek_only {
+            g.get(&matched_pid).copied()
+        } else {
+            g.remove(&matched_pid)
+        }
+    }
+
+    pub fn reap_child_exit(&self, pid: i32) -> Option<(u32, i32)> {
+        self.reap_child_for_parent(0, 0, pid, false)
+            .map(|info| (info.pid, info.wstatus))
+    }
+
+    pub fn has_live_children_for_parent(
+        &self,
+        caller_pid: u32,
+        caller_pgid: u32,
+        req_pid: i32,
+    ) -> bool {
+        let mut g = self.proc_signals.lock();
+        g.retain(|_, m| m.sigs.strong_count() > 0);
+        g.iter().any(|(&cpid, m)| {
+            cpid != caller_pid
+                && Self::child_matches_wait_selector(
+                    cpid,
+                    m.ppid.load(Ordering::Acquire),
+                    m.pgid.load(Ordering::Acquire),
+                    caller_pid,
+                    caller_pgid,
+                    req_pid,
+                )
+        })
+    }
 }

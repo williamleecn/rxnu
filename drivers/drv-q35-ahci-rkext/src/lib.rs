@@ -409,7 +409,7 @@ impl ServiceInstance for AhciControllerService {
 
     fn new_user_client(
         &self,
-        _creds: &TaskCredentials,
+        creds: &TaskCredentials,
         connect_type: u32,
         _init_props: Option<&OsValue>,
     ) -> Result<Arc<dyn UserClient>, KernReturn> {
@@ -418,12 +418,14 @@ impl ServiceInstance for AhciControllerService {
         }
         Ok(Arc::new(AhciUserClient {
             hw: Arc::clone(&self.hw),
+            is_privileged: creds.is_root || creds.uid == 0,
         }))
     }
 }
 
 struct AhciUserClient {
     hw: Arc<AhciHwState>,
+    is_privileged: bool,
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -480,6 +482,9 @@ impl UserClient for AhciUserClient {
                 Ok(())
             }
             K_AHCI_METHOD_READ_SECTORS_DMA => {
+                if !self.is_privileged {
+                    return Err(KernReturn::IoNotPrivileged);
+                }
                 let port = args.scalars_in[0] as usize;
                 let lba = args.scalars_in[1];
                 let byte_len = args.scalars_in[2] as usize;
@@ -501,6 +506,9 @@ impl UserClient for AhciUserClient {
                 Ok(())
             }
             K_AHCI_METHOD_WRITE_SECTORS_DMA => {
+                if !self.is_privileged {
+                    return Err(KernReturn::IoNotPrivileged);
+                }
                 let port = args.scalars_in[0] as usize;
                 let lba = args.scalars_in[1];
                 let byte_len = args.struct_in.len();

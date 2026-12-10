@@ -82,7 +82,7 @@ impl RamFs {
                     size_bytes,
                 } => {
                     reg_cnt += 1;
-                    let src = StreamingApfsPageSource::new(Arc::clone(&vol), oid, size_bytes);
+                    let src: Arc<dyn FilePageSource> = StreamingApfsPageSource::new(Arc::clone(&vol), oid, size_bytes);
                     let vp = format!("/Volumes/{}{}", clean_vol, path);
                     Self::ensure_parent_dirs_pub(&mut g, &vp);
                     g.insert(
@@ -123,6 +123,7 @@ impl RamFs {
     /// Resolves `path` inside `map` traversing up to `MAX_SYMLINK_HOPS` (`16`) symbolic links.
     /// Non-leaf directory symlinks (e.g. `/etc -> private/etc` in `/etc/passwd`) are ALWAYS traversed;
     /// the final leaf component is traversed iff `follow_leaf == true`.
+    #[allow(dead_code)]
     fn resolve_in_map(
         map: &BTreeMap<String, VfsEntry>,
         path: &str,
@@ -196,13 +197,14 @@ impl RamFs {
 
     pub fn resolve_path_with_symlinks(&self, path: &str, follow_leaf: bool) -> BsdResult<String> {
         let g = self.files.lock();
-        Self::resolve_in_map(&g, path, follow_leaf)
+        self.resolve_with_mounts(&g, path, follow_leaf)
     }
 
     pub fn insert_symlink(&self, path: &str, target: &str) -> BsdResult<()> {
         let mut g = self.files.lock();
-        let norm = Self::resolve_in_map(&g, path, false)?;
+        let norm = self.resolve_with_mounts(&g, path, false)?;
         Self::ensure_parent_dirs_pub(&mut g, &norm);
+        self.hfs_whiteouts.lock().remove(&norm);
         g.insert(
             norm.clone(),
             VfsEntry::Symlink {
@@ -224,11 +226,12 @@ impl RamFs {
         contents: Vec<u8>,
     ) -> BsdResult<()> {
         let mut g = self.files.lock();
-        let norm = Self::resolve_in_map(&g, path, true)?;
+        let norm = self.resolve_with_mounts(&g, path, true)?;
         if let Some(VfsEntry::RegularFile { cache_id, .. }) = g.get(&norm) {
             invalidate_global_page_cache_file(cache_id.load(Ordering::Acquire));
         }
         Self::ensure_parent_dirs_pub(&mut g, &norm);
+        self.hfs_whiteouts.lock().remove(&norm);
         g.insert(
             norm.clone(),
             VfsEntry::RegularFile {
@@ -264,7 +267,10 @@ impl RamFs {
                     Some((Arc::clone(source), *mode))
                 }
                 Some(other) => return Ok(other.clone()),
-                None => None,
+                None => match self.lookup_hfs_fallback(resolved_path) {
+                    Some(VfsEntry::StreamingApfsFile { source, mode, .. }) => Some((source, mode)),
+                    _ => None,
+                },
             }
         };
         let Some((source, mode)) = src_opt else {
@@ -290,11 +296,12 @@ impl RamFs {
 
     pub fn mkdir(&self, path: &str) -> BsdResult<()> {
         let mut g = self.files.lock();
-        let norm = Self::resolve_in_map(&g, path, false)?;
-        if g.contains_key(&norm) {
+        let norm = self.resolve_with_mounts(&g, path, false)?;
+        if g.contains_key(&norm) || self.lookup_hfs_fallback(&norm).is_some() {
             return Err(Errno::Eexist);
         }
         Self::ensure_parent_dirs_pub(&mut g, &norm);
+        self.hfs_whiteouts.lock().remove(&norm);
         g.insert(norm.clone(), VfsEntry::Directory(norm.clone()));
         drop(g);
         self.persist_fat32_mkdir_if_mounted(&norm)?;
@@ -303,7 +310,7 @@ impl RamFs {
 
     pub fn unlink(&self, path: &str) -> BsdResult<()> {
         let mut g = self.files.lock();
-        let norm = Self::resolve_in_map(&g, path, false)?;
+        let norm = self.resolve_with_mounts(&g, path, false)?;
         match g.get(&norm) {
             Some(VfsEntry::RegularFile { cache_id, .. }) => {
                 let cid = cache_id.load(Ordering::Acquire);
@@ -322,18 +329,29 @@ impl RamFs {
             }
             Some(VfsEntry::Directory(_)) => Err(Errno::Eperm),
             Some(_) => Err(Errno::Eperm),
-            None => Err(Errno::Enoent),
+            None => {
+                drop(g);
+                if self.lookup_hfs_fallback(&norm).is_some() {
+                    self.hfs_whiteouts.lock().insert(norm.clone());
+                    self.ubc.invalidate_file(&norm);
+                    Ok(())
+                } else {
+                    Err(Errno::Enoent)
+                }
+            }
         }
     }
 
     pub fn rmdir(&self, path: &str) -> BsdResult<()> {
         let mut g = self.files.lock();
-        let norm = Self::resolve_in_map(&g, path, false)?;
+        let norm = self.resolve_with_mounts(&g, path, false)?;
         if norm == "/" {
             return Err(Errno::Eperm);
         }
         let prefix = format!("{}/", norm);
-        if !matches!(g.get(&norm), Some(VfsEntry::Directory(_))) {
+        let ram_is_dir = matches!(g.get(&norm), Some(VfsEntry::Directory(_)));
+        let hfs_is_dir = matches!(self.lookup_hfs_fallback(&norm), Some(VfsEntry::Directory(_)));
+        if !ram_is_dir && !hfs_is_dir {
             return Err(Errno::Enoent);
         }
         if g.keys().any(|k| k.starts_with(&prefix)) {
@@ -347,8 +365,8 @@ impl RamFs {
 
     pub fn rename(&self, old_path: &str, new_path: &str) -> BsdResult<()> {
         let mut g = self.files.lock();
-        let old_norm = Self::resolve_in_map(&g, old_path, false)?;
-        let new_norm = Self::resolve_in_map(&g, new_path, false)?;
+        let old_norm = self.resolve_with_mounts(&g, old_path, false)?;
+        let new_norm = self.resolve_with_mounts(&g, new_path, false)?;
         if old_norm == new_norm {
             return Ok(());
         }
@@ -394,9 +412,16 @@ impl RamFs {
     /// Per POSIX/Darwin `readlink(2)`, returns `ENOENT` if `path` does not exist and `EINVAL` if it is not a symlink.
     pub fn readlink(&self, path: &str) -> BsdResult<String> {
         let g = self.files.lock();
-        let norm = Self::resolve_in_map(&g, path, false)?;
-        match g.get(&norm) {
-            Some(VfsEntry::Symlink { target, .. }) => Ok(target.clone()),
+        let norm = self.resolve_with_mounts(&g, path, false)?;
+        if let Some(entry) = g.get(&norm) {
+            return match entry {
+                VfsEntry::Symlink { target, .. } => Ok(target.clone()),
+                _ => Err(Errno::Einval),
+            };
+        }
+        drop(g);
+        match self.lookup_hfs_fallback(&norm) {
+            Some(VfsEntry::Symlink { target, .. }) => Ok(target),
             Some(_) => Err(Errno::Einval),
             None => Err(Errno::Enoent),
         }
@@ -406,8 +431,10 @@ impl RamFs {
     /// Darwin `DT_CHR (2)`, `DT_DIR (4)`, `DT_REG (8)`, or `DT_LNK (10)`.
     pub fn list_dir_entries_typed(&self, dir_path: &str) -> BsdResult<Vec<(String, u8, u64)>> {
         let g = self.files.lock();
-        let norm = Self::resolve_in_map(&g, dir_path, true)?;
-        if !matches!(g.get(&norm), Some(VfsEntry::Directory(_))) {
+        let norm = self.resolve_with_mounts(&g, dir_path, true)?;
+        let ram_is_dir = matches!(g.get(&norm), Some(VfsEntry::Directory(_)));
+        let hfs_is_dir = matches!(self.lookup_hfs_fallback(&norm), Some(VfsEntry::Directory(_)));
+        if !ram_is_dir && !hfs_is_dir {
             return Err(Errno::Enoent);
         }
         let prefix = if norm == "/" {
@@ -438,6 +465,8 @@ impl RamFs {
                 seen.insert(String::from(rest), (dtype, sz));
             }
         }
+        drop(g);
+        self.merge_hfs_readdir(&norm, &mut seen);
         Ok(seen
             .into_iter()
             .map(|(n, (dt, sz))| (n, dt, sz))
@@ -455,34 +484,55 @@ impl RamFs {
 
     pub fn stat_path_ex(&self, path: &str, follow_leaf: bool) -> BsdResult<VfsStatInfo> {
         let g = self.files.lock();
-        let norm = Self::resolve_in_map(&g, path, follow_leaf)?;
-        let entry = g.get(&norm).ok_or(Errno::Enoent)?;
+        let norm = self.resolve_with_mounts(&g, path, follow_leaf)?;
+        let entry_owned = match g.get(&norm).cloned() {
+            Some(e) => e,
+            None => {
+                drop(g);
+                return self.stat_hfs_fallback(&norm).ok_or(Errno::Enoent);
+            }
+        };
+        drop(g);
+        let entry = &entry_owned;
+        if matches!(entry, VfsEntry::Directory(_)) {
+            if let Some(hi) = self.stat_hfs_fallback(&norm) {
+                if (hi.mode & 0o170000) == 0o040000 {
+                    return Ok(hi);
+                }
+            }
+        }
         let ino = fnv1a_ino(&norm);
+        let mtime_sec = 1_733_529_600;
         let info = match entry {
             VfsEntry::Directory(_) => VfsStatInfo {
                 mode: 0o040755,
                 ino,
                 size: 0,
+                mtime_sec,
             },
             VfsEntry::RegularFile { buf, mode, .. } => VfsStatInfo {
                 mode: *mode,
                 ino,
                 size: buf.lock().len() as u64,
+                mtime_sec,
             },
             VfsEntry::StreamingApfsFile { source, mode, .. } => VfsStatInfo {
                 mode: *mode,
                 ino,
                 size: source.file_len(),
+                mtime_sec,
             },
             VfsEntry::Symlink { target, .. } => VfsStatInfo {
                 mode: 0o120777,
                 ino,
                 size: target.len() as u64,
+                mtime_sec,
             },
             _ => VfsStatInfo {
                 mode: 0o020666,
                 ino,
                 size: 0,
+                mtime_sec,
             },
         };
         Ok(info)
@@ -496,8 +546,12 @@ impl RamFs {
 
     pub fn lookup_ex(&self, path: &str, follow_leaf: bool) -> BsdResult<VfsEntry> {
         let g = self.files.lock();
-        let norm = Self::resolve_in_map(&g, path, follow_leaf)?;
-        g.get(&norm).cloned().ok_or(Errno::Enoent)
+        let norm = self.resolve_with_mounts(&g, path, follow_leaf)?;
+        if let Some(e) = g.get(&norm).cloned() {
+            return Ok(e);
+        }
+        drop(g);
+        self.lookup_hfs_fallback(&norm).ok_or(Errno::Enoent)
     }
 
     pub fn lookup(&self, path: &str) -> BsdResult<VfsEntry> {

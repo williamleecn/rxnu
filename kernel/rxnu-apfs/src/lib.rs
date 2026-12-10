@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-apfs` — 100% `#![forbid(unsafe_code)]` Apple File System (APFS) multi-level B-Tree,
+//! `rxnu-apfs` (`RXNU-APFS-Lite`) — 100% `#![forbid(unsafe_code)]` RXNU-native CoW B-Tree container filesystem (for genuine Apple disk images, see `rxnu-hfsplus` TN1150 HFS+ v4).
 //! symbolic link (`S_IFLNK` / `APFS_TYPE_SYMLINK_TARGET`), dynamic multi-leaf B-Tree splitter,
 //! Space Manager block recycler, and Copy-on-Write (`CoW`) transactional volume driver:
 //! - `obj_phys_t` (32-byte header with live **Fletcher-64** checksum over `[8..4096]`)

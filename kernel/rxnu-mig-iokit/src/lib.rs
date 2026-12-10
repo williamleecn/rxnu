@@ -23,7 +23,9 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
+use rxnu_hal::sync::IrqSpinLock;
 use alloc::vec::Vec;
 
 use rio_kit::{
@@ -45,6 +47,7 @@ use rxnu_osserialize::decode_auto;
 pub mod client_wire;
 pub mod consts;
 mod core_mach_mig;
+mod launchd_mach_mig;
 
 pub use consts::*;
 
@@ -57,6 +60,9 @@ pub struct IokitMigServer {
     registry: Arc<IoRegistry>,
     executor: Arc<KernelExecutor>,
     bootstrap: Arc<BootstrapSpace>,
+    pub(crate) tasks_by_pid: IrqSpinLock<BTreeMap<u32, Weak<MachTaskContext>>>,
+    pub(crate) host_special_ports: IrqSpinLock<BTreeMap<i32, Arc<IpcPort>>>,
+    pub(crate) host_exception_ports: IrqSpinLock<Vec<(u32, Arc<IpcPort>, i32, i32)>>,
 }
 
 impl IokitMigServer {
@@ -65,6 +71,9 @@ impl IokitMigServer {
             registry,
             executor,
             bootstrap: BootstrapSpace::new(),
+            tasks_by_pid: IrqSpinLock::new(BTreeMap::new()),
+            host_special_ports: IrqSpinLock::new(BTreeMap::new()),
+            host_exception_ports: IrqSpinLock::new(Vec::new()),
         })
     }
 
@@ -75,6 +84,7 @@ impl IokitMigServer {
 
     /// Processes a raw binary Mach MIG request packet sent by `task` and returns the raw binary MIG reply packet.
     pub fn handle_request_packet(&self, task: &Arc<MachTaskContext>, packet: &[u8]) -> Vec<u8> {
+        self.register_task(task);
         let Ok(req_hdr) = MachMsgHeaderWire::decode(packet) else {
             return Vec::new();
         };
@@ -111,156 +121,7 @@ impl IokitMigServer {
             MIG_IOKIT_GET_MATCHING_SERVICES_BIN => {
                 self.srv_2881_matching_bin(task, &req_hdr, body)
             }
-            MIG_HOST_INFO | MIG_HOST_STATISTICS | MIG_HOST_STATISTICS64 => {
-                self.srv_200_host_info(&req_hdr, body)
-            }
-            MIG_HOST_KERNEL_VERSION => self.srv_201_host_kernel_version(&req_hdr),
-            MIG_HOST_PAGE_SIZE => self.srv_202_host_page_size(&req_hdr),
-            MIG_HOST_GET_CLOCK_SERVICE
-            | MIG_HOST_GET_IO_MAIN
-            | MIG_HOST_GET_CLOCK_CONTROL
-            | MIG_SEMAPHORE_CREATE => task
-                .ipc
-                .lock()
-                .insert_send_right(IpcPort::new_kobject(KernelObject::Host))
-                .map(|pname| Self::encode_single_port_complex_reply(&req_hdr, pname, None)),
-            MIG_HOST_GET_SPECIAL_PORT
-                        | MIG_TASK_GET_MACH_VOUCHER
-            | MIG_TASK_SWAP_MACH_VOUCHER
-            | MIG_THREAD_GET_SPECIAL_PORT
-            | MIG_THREAD_GET_MACH_VOUCHER
-            | MIG_THREAD_SWAP_MACH_VOUCHER => {
-                Ok(Self::encode_single_port_complex_reply(&req_hdr, PortName::NULL, None))
-            }
-            MIG_CLOCK_GET_TIME => self.srv_1000_clock_get_time(&req_hdr),
-            MIG_MACH_PORT_TYPE => self.srv_3206_mach_port_type(task, &req_hdr, body),
-            MIG_MACH_PORT_ALLOCATE => {
-                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-                let right = if r.skip_ndr().is_ok() { r.read_u32().unwrap_or(1) } else { 1 };
-                let p = if right == rxnu_mach::MACH_PORT_RIGHT_PORT_SET {
-                    task.ipc.lock().allocate_port_set()
-                } else {
-                    task.ipc.lock().allocate_receive_port()
-                };
-                Ok(Self::encode_single_u32_reply(&req_hdr, p.raw()))
-            }
-            MIG_MACH_PORT_REQUEST_NOTIFICATION => {
-                // Complex MIG 3213: `[msgh_body_t(4) + mach_msg_port_descriptor_t(12) + NDR(8) + name(4) + msgid(4) + sync(4)]`
-                let body_slice = &packet[MachMsgHeaderWire::SIZE..];
-                if body_slice.len() >= 36 {
-                    let notify_raw = u32::from_le_bytes([body_slice[4], body_slice[5], body_slice[6], body_slice[7]]);
-                    let target_raw = u32::from_le_bytes([body_slice[24], body_slice[25], body_slice[26], body_slice[27]]);
-                    let msgid = i32::from_le_bytes([body_slice[28], body_slice[29], body_slice[30], body_slice[31]]);
-                    let sync = u32::from_le_bytes([body_slice[32], body_slice[33], body_slice[34], body_slice[35]]);
-                    let prev = task
-                        .ipc
-                        .lock()
-                        .request_port_notification(PortName(target_raw), msgid, sync, PortName(notify_raw))
-                        .unwrap_or(None)
-                        .unwrap_or(PortName::NULL);
-                    Ok(Self::encode_single_port_complex_reply(&req_hdr, prev, None))
-                } else {
-                    Ok(Self::encode_single_port_complex_reply(&req_hdr, PortName::NULL, None))
-                }
-            }
-            MIG_MACH_PORT_DESTROY | MIG_MACH_PORT_DEALLOCATE => {
-                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-                if r.skip_ndr().is_ok() {
-                    if let Ok(raw_p) = r.read_u32() {
-                        let _ = task.ipc.lock().deallocate_port(PortName(raw_p));
-                    }
-                }
-                Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success))
-            }
-            MIG_MACH_PORT_GET_REFS => Ok(Self::encode_single_u32_reply(&req_hdr, 1)),
-            MIG_MACH_PORT_GET_ATTRIBUTES => self.srv_3218_mach_port_get_attributes(&req_hdr, body),
-            MIG_MACH_PORT_GET_CONTEXT => {
-                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-                let ctx = if r.skip_ndr().is_ok() {
-                    r.read_u32()
-                        .ok()
-                        .and_then(|raw| task.ipc.lock().lookup_receive_or_send(PortName(raw)).ok())
-                        .map(|p| p.context())
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                Ok(Self::encode_single_u64_reply(&req_hdr, ctx))
-            }
-            3229 => {
-                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-                if r.skip_ndr().is_ok() {
-                    if let (Ok(raw), Ok(ctx)) = (r.read_u32(), r.read_u64()) {
-                        if let Ok(p) = task.ipc.lock().lookup_receive_or_send(PortName(raw)) {
-                            p.set_context(ctx);
-                        }
-                    }
-                }
-                Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success))
-            }
-            3234 => {
-                // `mach_port_construct` (`osfmk/mach/mach_port.defs`): options.flags at NDR+0
-                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-                let flags = if r.skip_ndr().is_ok() {
-                    r.read_u32().unwrap_or(0)
-                } else {
-                    0
-                };
-                let p = {
-                    let mut ipc = task.ipc.lock();
-                    let pname = ipc.allocate_receive_port();
-                    if (flags & 0x10) != 0 {
-                        let _ = ipc.make_send_from_receive(pname);
-                    }
-                    pname
-                };
-                Ok(Self::encode_single_u32_reply(&req_hdr, p.raw()))
-            }
-            3202 | MIG_MACH_PORT_MOD_REFS | 3210 | 3212 | 3214 | 3216
-            | MIG_MACH_PORT_SET_ATTRIBUTES | 3226 | 3227 | 3232 | 3233 | 3235 | 3236
-            | 3237 | 3238 => Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success)),
-            MIG_TASK_INFO | MIG_TASK_POLICY_GET => self.srv_3405_task_info(task, &req_hdr, body),
-            MIG_TASK_GET_SPECIAL_PORT => self.srv_3409_task_get_special_port(task, &req_hdr, body),
-            MIG_TASK_IS_SELF => Ok(Self::encode_single_u32_reply(&req_hdr, 1)),
-            MIG_HOST_REQUEST_NOTIFICATION
-            | 3403
-            | MIG_TASK_SET_INFO
-            | MIG_TASK_SET_SPECIAL_PORT
-            | 3413
-            | MIG_SEMAPHORE_DESTROY
-            | MIG_TASK_POLICY_SET
-            | 3423
-            | 3432
-            | 3435
-            | MIG_TASK_SET_MACH_VOUCHER
-            | 3445
-            | 3447..=3449
-            | 3453
-            | MIG_TASK_DYLD_INFO_NOTIFY_REGISTER
-            | 3459 | 8000 | 8001 => Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success)),
-            MIG_TASK_REGISTER_DYLD_IMAGE_INFOS => {
-                self.srv_3439_register_dyld_image_infos(task, &req_hdr, body)
-            }
-            MIG_THREAD_GET_STATE | MIG_THREAD_INFO | MIG_THREAD_POLICY_GET => {
-                self.srv_3612_thread_info_or_state(&req_hdr, body)
-            }
-            3604 | 3609 | MIG_THREAD_SET_SPECIAL_PORT | 3613 | MIG_THREAD_POLICY
-            | MIG_THREAD_POLICY_SET | MIG_THREAD_SET_POLICY | MIG_THREAD_SET_MACH_VOUCHER => {
-                Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success))
-            }
-            MIG_MACH_VM_ALLOCATE => self.srv_4800_mach_vm_allocate(task, &req_hdr, body),
-            MIG_MACH_VM_DEALLOCATE => self.srv_4801_mach_vm_deallocate(task, &req_hdr, body),
-            MIG_MACH_VM_PROTECT => self.srv_4802_mach_vm_protect(task, &req_hdr, body),
-            4803 | 4809 | 4810 | 4812 => Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success)),
-            MIG_MACH_VM_MAP => self.srv_4811_mach_vm_map(task, &req_hdr, body),
-            MIG_MACH_VM_REGION_RECURSE => self.srv_4815_mach_vm_region_recurse(task, &req_hdr, body),
-            MIG_MACH_VM_REGION => self.srv_4816_mach_vm_region(task, &req_hdr, body),
-            MIG_MACH_VM_PURGABLE_CONTROL => Ok(Self::encode_single_u32_reply(&req_hdr, 0)),
-            3404 => Err(KernReturn::Failure),
-            4822..=4825 => Err(KernReturn::NotSupported),
-            MIG_BOOTSTRAP_REGISTER => self.srv_404_bootstrap_register(task, &req_hdr, body),
-            MIG_BOOTSTRAP_LOOK_UP => self.srv_405_bootstrap_look_up(task, &req_hdr, body),
-            _ => Err(KernReturn::MigBadId),
+            _ => self.dispatch_core_and_launchd_mig(task, &req_hdr, body, packet),
         };
 
         match outcome {

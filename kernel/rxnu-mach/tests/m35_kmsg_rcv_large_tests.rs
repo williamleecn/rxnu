@@ -1,0 +1,128 @@
+//! Stage M35 (`v6.0.0` GA) Mach IPC Integration Tests:
+//! - Non-destructive `MACH_RCV_LARGE` (`copyout_mach_message_with_trailer` + `IpcPort::requeue_kmsg_front`)
+//!   preserving in-flight port rights (`InFlightPortRight`) across probe-then-receive cycles
+//! - XNU `ipc_right_destruct` (`IpcSpace::destruct_port`) atomic receive destruction + `srdelta` adjustment
+//! - `IpcSpace::is_active_receive_or_pset` lifecycle verification
+
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+use alloc::vec::Vec;
+
+use rxnu_mach::kmsg::{copyin_mach_message_from_task, copyout_mach_message_with_trailer};
+use rxnu_mach::pset_notify::MACH_NOTIFY_DEAD_NAME;
+use rxnu_mach::vm::MachTaskContext;
+use rxnu_mach::wire::{
+    finalize_mach_msg_size, MachMsgHeaderWire, MACH_MSG_TYPE_COPY_SEND,
+    MACH_MSG_TYPE_MAKE_SEND_ONCE,
+};
+use rxnu_mach::{IpcSpace, PortName};
+
+#[test]
+fn test_m35_non_destructive_mach_rcv_large_preserves_reply_send_once_right() {
+    let sender = MachTaskContext::new(100, 0, false);
+    let receiver = MachTaskContext::new(200, 0, false);
+
+    let recv_port_name = receiver.ipc.lock().allocate_receive_port();
+    let recv_arc = receiver
+        .ipc
+        .lock()
+        .lookup_receive_or_send(recv_port_name)
+        .unwrap();
+    let sender_dest = sender
+        .ipc
+        .lock()
+        .insert_send_right(recv_arc.clone())
+        .unwrap();
+    let sender_reply = sender.ipc.lock().allocate_receive_port();
+
+    // Build an 80-byte inline Mach RPC request with MAKE_SEND_ONCE reply right
+    let mut pkt = Vec::new();
+    MachMsgHeaderWire {
+        msgh_bits: (MACH_MSG_TYPE_COPY_SEND as u32) | ((MACH_MSG_TYPE_MAKE_SEND_ONCE as u32) << 8),
+        msgh_size: 0,
+        msgh_remote_port: sender_dest,
+        msgh_local_port: sender_reply,
+        msgh_voucher_port: 0,
+        msgh_id: 0x4200,
+    }
+    .encode(&mut pkt);
+    pkt.extend_from_slice(&[0xAB; 56]);
+    finalize_mach_msg_size(&mut pkt);
+    assert_eq!(pkt.len(), 80);
+
+    let (dest_port, qmsg) = copyin_mach_message_from_task(&sender, &pkt).unwrap();
+    dest_port.enqueue_kmsg(qmsg).unwrap();
+
+    // 1. First receive attempt with too-small buffer (`rcv_limit = 64`, `requested_trailer_len = 52`)
+    //    must fail non-destructively WITHOUT firing `MACH_NOTIFY_SEND_ONCE` on `sender_reply`!
+    let (dq1, member1, ctx1) = receiver
+        .ipc
+        .lock()
+        .try_recv_kmsg_from_port_or_pset(recv_port_name)
+        .unwrap()
+        .unwrap();
+    let (unconsumed, reported_msg_len) =
+        match copyout_mach_message_with_trailer(&receiver, dq1, member1, ctx1, 64, 52, 52) {
+            Err(pair) => pair,
+            Ok(_) => panic!("expected MACH_RCV_TOO_LARGE on 64-byte probe buffer"),
+        };
+    assert_eq!(reported_msg_len, 80);
+    dest_port.requeue_kmsg_front(unconsumed);
+
+    // Confirm no premature `MACH_NOTIFY_SEND_ONCE` arrived on `sender_reply`!
+    assert!(sender
+        .ipc
+        .lock()
+        .try_recv_kmsg_from_port_or_pset(sender_reply)
+        .unwrap()
+        .is_none());
+
+    // 2. Second receive attempt with full `80 + 52 = 132` byte buffer succeeds and transfers reply send-once right!
+    let (dq2, member2, ctx2) = receiver
+        .ipc
+        .lock()
+        .try_recv_kmsg_from_port_or_pset(recv_port_name)
+        .unwrap()
+        .unwrap();
+    let wire = match copyout_mach_message_with_trailer(&receiver, dq2, member2, ctx2, 132, 52, 52) {
+        Ok(w) => w,
+        Err((_, sz)) => panic!("unexpected copyout failure, needed={}", sz),
+    };
+    assert_eq!(wire.len(), 132);
+    let reply_in_receiver = PortName(u32::from_le_bytes(wire[8..12].try_into().unwrap()));
+    assert_ne!(reply_in_receiver, PortName::NULL);
+}
+
+#[test]
+fn test_m35_ipc_space_destruct_port_and_active_receive_or_pset() {
+    let mut server_ipc = IpcSpace::new(1);
+    let mut client_ipc = IpcSpace::new(2);
+    let pset = server_ipc.allocate_port_set();
+    let target = server_ipc.allocate_receive_port();
+    let target_arc = server_ipc.lookup_receive_or_send(target).unwrap();
+
+    assert!(server_ipc.is_active_receive_or_pset(pset));
+    assert!(server_ipc.is_active_receive_or_pset(target));
+
+    server_ipc.insert_pset_member(target, pset).unwrap();
+
+    // Watch `target` from `client_ipc` via `MACH_NOTIFY_DEAD_NAME`
+    let cli_send = client_ipc.insert_send_right(target_arc).unwrap();
+    let cli_notify = client_ipc.allocate_receive_port();
+    client_ipc
+        .request_port_notification(cli_send, MACH_NOTIFY_DEAD_NAME, 0, cli_notify)
+        .unwrap();
+
+    // Also add a send right on `target` in `server_ipc` (`MACH_MSG_TYPE_MAKE_SEND = 20`) and destruct both!
+    server_ipc.make_send_from_receive(target).unwrap();
+    server_ipc.destruct_port(target, -1).unwrap();
+    assert!(!server_ipc.is_active_receive_or_pset(target));
+
+    // Dead-name notification must have been delivered to `cli_notify`
+    let (dead_notif, _, _) = client_ipc
+        .try_recv_from_port_or_pset(cli_notify)
+        .unwrap()
+        .expect("expected MACH_NOTIFY_DEAD_NAME after destruct_port");
+    assert_eq!(dead_notif.msgh_id, MACH_NOTIFY_DEAD_NAME);
+}
