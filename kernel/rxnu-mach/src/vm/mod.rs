@@ -173,6 +173,8 @@ impl TaskVmSpace {
                         base_index: 0,
                         writable: perms.writable,
                         mapped_in_pmap: true,
+                        keep_alive_frames: None,
+                        sim_rw_pages: None,
                     },
                 },
             );
@@ -639,6 +641,73 @@ impl TaskVmSpace {
                     source,
                     file_offset,
                     valid_bytes: clamped_valid,
+                },
+            },
+        );
+        Ok(target_va)
+    }
+
+
+    /// Maps a POSIX `shm_open` / `IOSurface` shared memory region (`MAP_SHARED`) across isolated `CR3`s!
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_mmap_shared_shm(
+        &mut self,
+        addr_hint: u64,
+        fixed_overwrite: bool,
+        size_bytes: usize,
+        prot: VmProt,
+        file_offset: u64,
+        phys_addrs: Arc<Vec<u64>>,
+        keep_alive_frames: Option<Arc<Vec<Arc<SharedCowFrame>>>>,
+        sim_rw_pages: Option<Arc<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>>,
+    ) -> Result<u64, KernReturn> {
+        if size_bytes == 0 || (file_offset & 0xFFF) != 0 {
+            return Err(KernReturn::InvalidArgument);
+        }
+        let _ = prot.to_page_perms()?;
+        let aligned_size = align_up_page(size_bytes);
+        let base_index = (file_offset as usize) / PAGE_SIZE;
+        let needed_pages = aligned_size / PAGE_SIZE;
+        let avail_pages = if self.uses_hardware_pmap() {
+            phys_addrs.len()
+        } else {
+            sim_rw_pages.as_ref().map(|v| v.len()).unwrap_or(phys_addrs.len())
+        };
+        if base_index.saturating_add(needed_pages) > avail_pages {
+            return Err(KernReturn::InvalidArgument);
+        }
+        let target_va = if fixed_overwrite {
+            if addr_hint == 0 || (addr_hint & 0xFFF) != 0 {
+                return Err(KernReturn::InvalidArgument);
+            }
+            let end = addr_hint
+                .checked_add(aligned_size as u64)
+                .ok_or(KernReturn::InvalidAddress)?;
+            if end > USER_CANONICAL_LIMIT {
+                return Err(KernReturn::InvalidAddress);
+            }
+            self.unmap_range(addr_hint, aligned_size)?;
+            addr_hint
+        } else if addr_hint != 0 && (addr_hint & 0xFFF) == 0 && self.check_no_overlap(addr_hint, aligned_size).is_ok() {
+            addr_hint
+        } else {
+            self.reserve_va_range(aligned_size)?
+        };
+
+        self.vmas.insert(
+            target_va,
+            VmaArea {
+                start_vaddr: target_va,
+                size_bytes: aligned_size,
+                unaligned_len: size_bytes,
+                prot,
+                source: VmaSource::DriverSharedPhys {
+                    phys_addrs,
+                    base_index,
+                    writable: prot.writable,
+                    mapped_in_pmap: false,
+                    keep_alive_frames,
+                    sim_rw_pages,
                 },
             },
         );

@@ -13,6 +13,14 @@ pub enum TcpState {
     FinWait1,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SocketProtoKind {
+    TcpOrUdp,
+    Icmp,
+    Route,
+    SystemControl,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct UnackedTcpSegment {
     pub(crate) seq_end: u32,
@@ -26,6 +34,8 @@ pub(crate) struct UnackedTcpSegment {
 #[derive(Debug)]
 pub(crate) struct SocketEntry {
     pub(crate) sock_type: i32,
+    pub(crate) proto_kind: SocketProtoKind,
+    pub(crate) owner_pid: u32,
     pub(crate) local: Option<SockAddrIn>,
     pub(crate) remote: Option<SockAddrIn>,
     pub(crate) tcp_state: TcpState,
@@ -53,6 +63,8 @@ impl SocketEntry {
         let iss = 0x1000_0000u32.wrapping_add(id.wrapping_mul(0x1_0000));
         Self {
             sock_type,
+            proto_kind: SocketProtoKind::TcpOrUdp,
+            owner_pid: 0,
             local: None,
             remote: None,
             tcp_state: TcpState::Closed,
@@ -97,10 +109,8 @@ impl SocketEntry {
             let acked = acked_delta as u32;
             self.snd_una = ack;
             if self.cwnd < self.ssthresh {
-                // RFC 5681 Slow-Start: exponential growth by up to SMSS per ACK!
                 self.cwnd = self.cwnd.saturating_add(acked.min(TCP_DEFAULT_MSS));
             } else {
-                // RFC 5681 Congestion Avoidance (AIMD): additive increase `SMSS * SMSS / cwnd`!
                 let inc = ((TCP_DEFAULT_MSS * TCP_DEFAULT_MSS) / self.cwnd.max(1)).max(1);
                 self.cwnd = self.cwnd.saturating_add(inc);
             }

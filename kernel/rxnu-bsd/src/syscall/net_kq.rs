@@ -2,6 +2,35 @@
 
 use super::*;
 
+fn recvfrom_blocking_aware(
+    proc: &BsdProcess,
+    fd: i32,
+    sid: u32,
+    kbuf: &mut [u8],
+    is_native: bool,
+) -> BsdResult<(usize, Option<SockAddrIn>)> {
+    let is_nb = proc.fds.lock().is_fd_nonblocking(fd);
+    match proc.vfs.net_stack.recvfrom(sid, kbuf) {
+        Ok(res) => return Ok(res),
+        Err(rxnu_net::NetError::WouldBlock)
+            if !is_nb && is_native && proc.vfs.net_stack.is_icmp_socket(sid) => {}
+        Err(e) => return Err(Errno::from_net_error(e)),
+    }
+    let deadline = monotonic_ns().saturating_add(50_000_000);
+    while monotonic_ns() < deadline {
+        pump_hw_network_io();
+        if proc.signals.lock().has_deliverable_signal() {
+            return Err(Errno::Eintr);
+        }
+        match proc.vfs.net_stack.recvfrom(sid, kbuf) {
+            Ok(res) => return Ok(res),
+            Err(rxnu_net::NetError::WouldBlock) => core::hint::spin_loop(),
+            Err(e) => return Err(Errno::from_net_error(e)),
+        }
+    }
+    Err(Errno::Eagain)
+}
+
 impl XnuSyscallRouter {
     pub(super) fn try_handle_net_kq_syscall(
         &self,
@@ -11,18 +40,19 @@ impl XnuSyscallRouter {
         _stats: &mut SyscallStats,
         is_native: bool,
     ) -> Option<BsdResult<i64>> {
-        let _ = is_native;
         let mut handled = true;
         let res: BsdResult<i64> = (|| {
             match num {
             SYS_SOCKET => {
                 let domain = frame.arg0_rdi as u8;
                 let sock_type = (frame.arg1_rsi as i32) & 0xFF;
+                let protocol = frame.arg2_rdx as i32;
                 let sid = proc
                     .vfs
                     .net_stack
-                    .socket(domain, sock_type)
+                    .socket_with_proto(domain, sock_type, protocol)
                     .map_err(Errno::from_net_error)?;
+                proc.vfs.net_stack.set_socket_owner_pid(sid, proc.pid);
                 let fd = proc.fds.lock().alloc_socket_fd(sid)?;
                 Ok(fd as i64)
             }
@@ -332,11 +362,7 @@ impl XnuSyscallRouter {
                 let fromlen_va = frame.arg5_r9;
                 let sid = proc.fds.lock().get_socket_id(fd)?;
                 let mut kbuf = vec![0u8; len];
-                let (n, peer_opt) = proc
-                    .vfs
-                    .net_stack
-                    .recvfrom(sid, &mut kbuf)
-                    .map_err(Errno::from_net_error)?;
+                let (n, peer_opt) = recvfrom_blocking_aware(proc, fd, sid, &mut kbuf, is_native)?;
                 let mut vm = proc.task.vm.lock();
                 if n > 0 {
                     vm.write_user_bytes(buf_va, &kbuf[..n])
@@ -389,11 +415,7 @@ impl XnuSyscallRouter {
                     (n_va, n_ln, (list, total_cap.min(65536)))
                 };
                 let mut kbuf = vec![0u8; iovs.1];
-                let (n, peer_opt) = proc
-                    .vfs
-                    .net_stack
-                    .recvfrom(sid, &mut kbuf)
-                    .map_err(Errno::from_net_error)?;
+                let (n, peer_opt) = recvfrom_blocking_aware(proc, fd, sid, &mut kbuf, is_native)?;
                 let mut vm = proc.task.vm.lock();
                 let mut pos = 0usize;
                 for (b_va, b_ln) in iovs.0 {
@@ -507,20 +529,11 @@ impl XnuSyscallRouter {
                         }
                         return Ok(0);
                     }
-                    _ if ((cmd >> 8) & 0xFF) == (b'i' as u64) => {
-                        if proc.fds.lock().get_socket_id(fd).is_ok() {
-                            // SIOCGIFFLAGS (0xc0206911): populate ifr_flags = IFF_UP|IFF_LOOPBACK|IFF_RUNNING (0x8049)
-                            if (cmd & 0xFF) == 17 && arg_uptr != 0 {
-                                let _ = proc
-                                    .task
-                                    .vm
-                                    .lock()
-                                    .write_user_bytes(arg_uptr + 16, &0x8049u16.to_le_bytes());
-                            }
-                            return Ok(0);
+                    _ => {
+                        if let Some(res) = super::net_ioctl::try_handle_socket_ioctl(proc, fd, cmd, arg_uptr) {
+                            return res;
                         }
                     }
-                    _ => {}
                 }
                 let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
                 match cmd {

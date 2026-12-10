@@ -38,7 +38,7 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v6.1.0 Kernel ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v6.2.0 Kernel ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
@@ -197,6 +197,15 @@ echo "=== [V6-CHECK 4] Live e1000e HTTP & HTTPS TLS 1.3 via /usr/bin/curl ==="
 /usr/bin/curl -sS http://10.0.3.2:18080/
 /usr/bin/curl -sS http://10.0.3.2:18080/ca.pem -o /tmp/ca.pem
 /usr/bin/curl -sS --cacert /tmp/ca.pem https://rxnu-host.test:18443/
+echo "=== [M37-CHECK 5] Core XPC Daemons & Native /usr/sbin/sysctl, /sbin/ifconfig, /sbin/route, /sbin/ping, /usr/sbin/scutil ==="
+/bin/launchctl list
+/usr/sbin/sysctl kern.ostype kern.osrelease hw.ncpu
+echo "open" | /usr/sbin/scutil
+/sbin/ifconfig lo0
+/sbin/ifconfig en0
+/sbin/route -n get default
+/sbin/ping -c 1 -W 1000 127.0.0.1
+/sbin/ping -c 1 -W 1000 10.0.3.2
 echo "=== [V6-ALL-CHECKS-PASSED] Halting System via /sbin/reboot -q ==="
 /sbin/reboot -q
 GUEST_CMDS
@@ -237,6 +246,10 @@ GUEST_CMDS
         "TAR_AND_VI_VERIFIED" \
         "RXNU_V6_LAUNCHD_CURL_HTTP_OK" \
         "RXNU_V6_LAUNCHD_CURL_HTTPS_TLS_OK" \
+        "kern.ostype: Darwin" \
+        "inet 10.0.3.15" \
+        "gateway: 10.0.3.2" \
+        "bytes from 10.0.3.2" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2

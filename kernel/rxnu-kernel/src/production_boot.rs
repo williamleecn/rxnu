@@ -314,8 +314,18 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
     // Mask GUI/Installer-only LaunchDaemons on headless QEMU Q35 so `/sbin/launchd` (`PID 1`)
     // boots cleanly and supervises our headless console shell LaunchDaemon (`org.rxnu.console`)!
     if let Some(hfs) = vfs.mounted_hfsplus_root() {
+        // Stage M37 (`v6.2.0`): Preserve core on-demand BaseSystem XPC System Daemons so
+        // `PID 1 /sbin/launchd` registers their MachServices natively without lookup warnings!
+        const ALLOWED_CORE_XPC_DAEMONS: &[&str] = &[
+            "com.apple.notifyd.plist",
+            "com.apple.bsd.dirhelper.plist",
+            "com.apple.cfprefsd.xpc.daemon.plist",
+        ];
         if let Ok(daemons) = hfs.readdir("/System/Library/LaunchDaemons") {
             for ent in daemons {
+                if ALLOWED_CORE_XPC_DAEMONS.contains(&ent.name.as_str()) {
+                    continue;
+                }
                 let p = format!("/System/Library/LaunchDaemons/{}", ent.name);
                 let _ = vfs.unlink(&p);
             }
@@ -410,7 +420,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v6.1.0 (M36) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v6.2.0 (M37) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);

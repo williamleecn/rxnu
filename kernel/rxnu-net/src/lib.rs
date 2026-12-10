@@ -1,50 +1,56 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-net` (v2.0.0) — 100% `#![forbid(unsafe_code)]` Production-Grade Pure-Rust Network Stack:
-//! - `Ethernet II` + `ARP` + `IPv4` + `ICMPv4` + `UDP`
+//! `rxnu-net` (`v6.2.0` M37) — 100% `#![forbid(unsafe_code)]` Production-Grade Pure-Rust Network Stack:
+//! - `Ethernet II` + `ARP` + `IPv4` + `ICMPv4` (`SOCK_DGRAM`/`SOCK_RAW` `IPPROTO_ICMP`) + `UDP`
 //! - `TCP` 3-way handshake, Sliding Window (`snd_una`/`snd_wnd`/`rcv_wnd`), Out-of-Order Reassembly
 //!   (`BTreeMap<u32, Vec<u8>>`), and RFC 6298 Jacobson/Karels Adaptive `RTO` Retransmission Queue
 //! - RFC 1035 UDP `DNS` Query/Response Wire Codec (with `0xC0` label compression pointers)
-//! - Darwin `AF_INET` BSD Socket engine (`SOCK_STREAM` / `SOCK_DGRAM`, `O_NONBLOCK` `EAGAIN`, `poll`/`kqueue`).
+//! - Darwin `AF_INET`, `AF_ROUTE` (`PF_ROUTE`), and `AF_SYSTEM` (`PF_SYSTEM`) BSD Socket engine
+//!   + `NET_RT_IFLIST2` / `NET_RT_DUMP` binary `sysctl` wire encoders.
 
 extern crate alloc;
 
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec;
 use alloc::vec::Vec;
 use rxnu_hal::sync::IrqSpinLock;
 
 pub mod consts;
+pub mod consts_route;
+pub mod icmp_route;
 pub mod wire_proto;
 
 pub use consts::*;
+pub use consts_route::*;
+pub use icmp_route::{encode_sockaddr_dl, NetIfSnapshot};
 pub use wire_proto::*;
 
 mod rx_engine;
 mod socket_entry;
 pub use socket_entry::{TcpState, TcpTransportMetrics};
-use socket_entry::{SocketEntry, UnackedTcpSegment};
+use socket_entry::{SocketEntry, SocketProtoKind, UnackedTcpSegment};
 
-struct NetStackInner {
-    next_sock_id: u32,
-    ephemeral_port: u16,
-    ip_ident: u16,
-    clock_us: u64,
-    drop_next_tx_once: bool,
-    local_mac: [u8; 6],
-    local_ip: [u8; 4],
-    gateway_ip: [u8; 4],
-    arp_cache: BTreeMap<[u8; 4], [u8; 6]>,
-    sockets: BTreeMap<u32, SocketEntry>,
-    nic_tx_queue: VecDeque<Vec<u8>>,
-    packets_routed: u64,
-    tcp_handshakes_completed: u64,
-    tcp_metrics: TcpTransportMetrics,
+pub(crate) struct NetStackInner {
+    pub(crate) next_sock_id: u32,
+    pub(crate) ephemeral_port: u16,
+    pub(crate) ip_ident: u16,
+    pub(crate) clock_us: u64,
+    pub(crate) drop_next_tx_once: bool,
+    pub(crate) local_mac: [u8; 6],
+    pub(crate) local_ip: [u8; 4],
+    pub(crate) gateway_ip: [u8; 4],
+    pub(crate) arp_cache: BTreeMap<[u8; 4], [u8; 6]>,
+    pub(crate) sockets: BTreeMap<u32, SocketEntry>,
+    pub(crate) nic_tx_queue: VecDeque<Vec<u8>>,
+    pub(crate) packets_routed: u64,
+    pub(crate) tcp_handshakes_completed: u64,
+    pub(crate) tcp_metrics: TcpTransportMetrics,
 }
 
-/// Thread-safe Network Stack + BSD Socket Table (`AF_INET` TCP & UDP + ARP cache + NIC TX/RX queues).
+/// Thread-safe Network Stack + BSD Socket Table (`AF_INET` TCP/UDP/ICMP + `AF_ROUTE` + `AF_SYSTEM` + ARP + NIC queues).
 pub struct NetStack {
-    inner: IrqSpinLock<NetStackInner>,
+    pub(crate) inner: IrqSpinLock<NetStackInner>,
 }
 
 impl NetStack {
@@ -138,5 +144,4 @@ impl NetStack {
         let mut g = self.inner.lock();
         g.nic_tx_queue.drain(..).collect()
     }
-
 }

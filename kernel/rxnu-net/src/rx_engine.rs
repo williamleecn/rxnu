@@ -34,7 +34,16 @@ impl NetStack {
             } => {
                 Self::deliver_ipv4_locked(&mut g, src_ip, dst_ip, proto, l4_payload)?;
             }
-            _ => {}
+            ParsedEthEvent::IcmpEchoReply {
+                src_ip,
+                id,
+                seq,
+                ref payload,
+            } => {
+                let icmp_l4 = build_icmp_echo_reply(id, seq, payload);
+                let dst = g.local_ip;
+                Self::deliver_icmp_to_raw_sockets_locked(&mut g, src_ip, dst, &icmp_l4);
+            }
         }
         Ok(ev)
     }
@@ -144,18 +153,7 @@ impl NetStack {
     }
 
     pub fn socket(&self, domain: u8, sock_type: i32) -> Result<u32, NetError> {
-        if !matches!(domain, 1 | AF_INET | 30 | 32) {
-            return Err(NetError::BadFamily);
-        }
-        let eff_type = if sock_type == 3 { SOCK_DGRAM } else { sock_type };
-        if eff_type != SOCK_STREAM && eff_type != SOCK_DGRAM {
-            return Err(NetError::BadSockType);
-        }
-        let mut g = self.inner.lock();
-        let id = g.next_sock_id;
-        g.next_sock_id += 1;
-        g.sockets.insert(id, SocketEntry::new(id, eff_type));
-        Ok(id)
+        self.socket_with_proto(domain, sock_type, 0)
     }
 
     /// Creates a pre-connected full-duplex loopback socket pair (`bsd/kern/uipc_syscalls.c` `socketpair` `#135`).
@@ -340,6 +338,14 @@ impl NetStack {
         dst_override: Option<SockAddrIn>,
     ) -> Result<usize, NetError> {
         const MAX_TCP_WIRE_CHUNK: usize = 1400;
+        let special_kind = {
+            let g = self.inner.lock();
+            let sock = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
+            sock.proto_kind
+        };
+        if special_kind != SocketProtoKind::TcpOrUdp {
+            return self.handle_special_sendto(sid, special_kind, payload, dst_override);
+        }
         let mut g = self.inner.lock();
         g.clock_us += 500;
         let now_us = g.clock_us;
@@ -583,7 +589,7 @@ impl NetStack {
         }
     }
 
-    fn route_ipv4_locked(
+    pub(crate) fn route_ipv4_locked(
         g: &mut NetStackInner,
         src_ip: [u8; 4],
         dst_ip: [u8; 4],
@@ -592,27 +598,8 @@ impl NetStack {
     ) -> Result<(), NetError> {
         g.packets_routed += 1;
         if dst_ip[0] == 127 || dst_ip == g.local_ip {
-            let id = g.ip_ident;
             g.ip_ident = g.ip_ident.wrapping_add(1);
-            let eth = build_ethernet_ipv4_frame(
-                g.local_mac,
-                g.local_mac,
-                src_ip,
-                dst_ip,
-                proto,
-                id,
-                l4,
-            );
-            let ParsedEthEvent::Ipv4Packet {
-                src_ip: sip,
-                dst_ip: dip,
-                proto: pr,
-                l4_payload,
-            } = parse_ethernet_frame(&eth)?
-            else {
-                return Err(NetError::BadPacket);
-            };
-            Self::deliver_ipv4_locked(g, sip, dip, pr, &l4_payload)
+            Self::deliver_ipv4_locked(g, src_ip, dst_ip, proto, l4)
         } else {
             let next_hop = if dst_ip[0] == g.local_ip[0]
                 && dst_ip[1] == g.local_ip[1]
@@ -887,6 +874,7 @@ impl NetStack {
                 Ok(())
             }
             IPPROTO_ICMP => {
+                Self::deliver_icmp_to_raw_sockets_locked(g, src_ip, dst_ip, l4);
                 if l4.len() >= 8 && l4[0] == 8 && internet_checksum(l4) == 0 {
                     let id = u16::from_be_bytes([l4[4], l4[5]]);
                     let seq = u16::from_be_bytes([l4[6], l4[7]]);

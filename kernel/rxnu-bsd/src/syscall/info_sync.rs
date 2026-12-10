@@ -378,11 +378,28 @@ impl XnuSyscallRouter {
                 let prot = VmProt::from_mach_prot(prot_raw).map_err(Errno::from_kern_return)?;
                 let is_fixed = (flags & MAP_FIXED) != 0;
 
+                let posix_shm_opt = if (flags & MAP_ANON) == 0 {
+                    proc.fds.lock().get_posix_shm(fd)
+                } else {
+                    None
+                };
                 let mapped_va = if (flags & MAP_ANON) != 0 {
                     proc.task
                         .vm
                         .lock()
                         .map_mmap_anonymous_lazy(addr, is_fixed, len, prot)
+                        .map_err(Errno::from_kern_return)?
+                } else if let Some((shm, open_flags)) = posix_shm_opt {
+                    if prot.writable && (flags & MAP_SHARED) != 0 && (open_flags & 0x3) == crate::vfs::O_RDONLY {
+                        return Err(Errno::Eacces);
+                    }
+                    let use_hw = proc.task.vm.lock().uses_hardware_pmap();
+                    let min_total = (file_off as usize).saturating_add(len);
+                    let (phys, keep_hw, sim_rw) = shm.prepare_shared_mapping(min_total, use_hw)?;
+                    proc.task
+                        .vm
+                        .lock()
+                        .map_mmap_shared_shm(addr, is_fixed, len, prot, file_off, phys, keep_hw, sim_rw)
                         .map_err(Errno::from_kern_return)?
                 } else {
                     let source = proc.fds.lock().get_file_page_source(fd)?;
@@ -428,6 +445,9 @@ impl XnuSyscallRouter {
                     mib.push(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
                 }
 
+                if let Some(meta_res) = super::sysctl_tree::try_handle_ctl_sysctl_meta(proc, &mib, oldp, oldlenp) {
+                    return meta_res;
+                }
                 // `CTL_SYSCTL` `[0, 3]` (`sysctl.name2oid`) used by `libsystem_c` `sysctlbyname()`!
                 if mib[0] == 0 && mib[1] == 3 {
                     if newp == 0 || newlen == 0 || newlen > 256 {
@@ -747,7 +767,30 @@ impl XnuSyscallRouter {
             }
             SYS_KDEBUG_TYPEFILTER => Err(Errno::Einval),
             SYS_KDEBUG_TRACE_STRING | SYS_KDEBUG_TRACE64 | SYS_KDEBUG_TRACE => Ok(0),
-            SYS_SHM_OPEN => Err(Errno::Enoent),
+            SYS_SHM_OPEN => {
+                let raw_name = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 256)
+                    .map_err(Errno::from_kern_return)?;
+                let oflags = frame.arg1_rsi as i32;
+                let mode = (frame.arg2_rdx as u16) & 0o777;
+                let use_hw = proc.task.vm.lock().uses_hardware_pmap();
+                let shm = proc.vfs.shm_open(&raw_name, oflags, mode, use_hw)?;
+                let fd = proc.fds.lock().alloc_posix_shm_fd(shm, oflags)?;
+                Ok(fd as i64)
+            }
+            SYS_SHM_UNLINK => {
+                let raw_name = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 256)
+                    .map_err(Errno::from_kern_return)?;
+                proc.vfs.shm_unlink(&raw_name)?;
+                Ok(0)
+            }
             SYS_NECP_OPEN
             | SYS_NECP_CLIENT_ACTION
             | SYS_NECP_MATCH_POLICY

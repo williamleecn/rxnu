@@ -1,0 +1,165 @@
+//! Stage M37 (`v6.2.0`) — Darwin `CTL_SYSCTL` (`[0, 1..4]`) Tree Introspection (`sysctl -a`,
+//! `sysctl.name`, `sysctl.next`, `sysctl.name2oid`, `sysctl.oidfmt`) & `CTL_NET` `PF_ROUTE` Hook
+//! (`xnu/bsd/kern/kern_newsysctl.c`, `xnu/bsd/sys/sysctl.h`).
+
+use super::*;
+
+pub const CTLTYPE_NODE: u32 = 1;
+pub const CTLTYPE_INT: u32 = 2;
+pub const CTLTYPE_STRING: u32 = 3;
+pub const CTLTYPE_QUAD: u32 = 4;
+pub const CTLTYPE_STRUCT: u32 = 5;
+pub const CTLFLAG_RD: u32 = 0x8000_0000;
+pub const CTLFLAG_WR: u32 = 0x4000_0000;
+
+pub struct SysctlOidMeta {
+    pub mib: &'static [i32],
+    pub name: &'static str,
+    pub kind: u32,
+    pub fmt: &'static str,
+}
+
+/// Lexicographically sorted by `mib` so `sysctl.next` (`[0, 2, ...]`) walks all leaf nodes in order!
+pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
+    SysctlOidMeta { mib: &[1, 1], name: "kern.ostype", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 2], name: "kern.osrelease", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 3], name: "kern.osrevision", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 4], name: "kern.version", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 5], name: "kern.maxvnodes", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 6], name: "kern.maxproc", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 7], name: "kern.maxfiles", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 8], name: "kern.argmax", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 9], name: "kern.securelevel", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 10], name: "kern.hostname", kind: CTLFLAG_RD | CTLFLAG_WR | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 11], name: "kern.hostid", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 18], name: "kern.ngroups", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 20], name: "kern.saved_ids", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 21], name: "kern.boottime", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,timeval" },
+    SysctlOidMeta { mib: &[1, 29], name: "kern.maxfilesperproc", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 30], name: "kern.maxprocperuid", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 59], name: "kern.usrstack64", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+    SysctlOidMeta { mib: &[1, 65], name: "kern.osversion", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 71], name: "kern.safeboot", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 101], name: "kern.osproductversion", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 102], name: "kern.bootargs", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 103], name: "kern.uuid", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 105], name: "kern.singleuser", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 106], name: "kern.hv_vmm_present", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 108], name: "kern.osvariant_status", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+    SysctlOidMeta { mib: &[1, 112], name: "kern.osreleasetype", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 114], name: "kern.dyld_flags", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+    SysctlOidMeta { mib: &[1, 115], name: "kern.osbuildconfig", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[6, 1], name: "hw.machine", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[6, 2], name: "hw.model", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[6, 3], name: "hw.ncpu", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 4], name: "hw.byteorder", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 5], name: "hw.physmem", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+    SysctlOidMeta { mib: &[6, 6], name: "hw.usermem", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+    SysctlOidMeta { mib: &[6, 7], name: "hw.pagesize", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "Q" },
+    SysctlOidMeta { mib: &[6, 25], name: "hw.activecpu", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 101], name: "hw.cputype", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 102], name: "hw.cpusubtype", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 103], name: "hw.cpu64bit_capable", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 104], name: "hw.cpufamily", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 105], name: "hw.cachelinesize", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "Q" },
+    SysctlOidMeta { mib: &[6, 106], name: "hw.l1icachesize", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "Q" },
+    SysctlOidMeta { mib: &[6, 107], name: "hw.l2cachesize", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "Q" },
+    SysctlOidMeta { mib: &[6, 108], name: "hw.packages", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 110], name: "machdep.cpu.brand_string", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[6, 111], name: "hw.targettype", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[6, 240], name: "hw.memsize", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+];
+
+fn lookup_top_node_name(top: i32) -> Option<&'static str> {
+    match top {
+        1 => Some("kern"),
+        2 => Some("vm"),
+        3 => Some("vfs"),
+        4 => Some("net"),
+        5 => Some("debug"),
+        6 => Some("hw"),
+        7 => Some("machdep"),
+        8 => Some("user"),
+        _ => None,
+    }
+}
+
+/// Handles `CTL_SYSCTL` (`mib[0] == 0`) meta-queries (`[0, 1]` `name`, `[0, 2]` `next`, `[0, 4]` `oidfmt`, `[0, 5]` `oiddescr`).
+pub(super) fn try_handle_ctl_sysctl_meta(
+    proc: &BsdProcess,
+    mib: &[i32],
+    oldp: u64,
+    oldlenp: u64,
+) -> Option<BsdResult<i64>> {
+    if mib.len() < 2 || mib[0] != 0 {
+        return None;
+    }
+    let sub = mib[1];
+    let target = &mib[2..];
+    match sub {
+        // `sysctl.name` (`[0, 1, oid...]`): MIB -> ASCII name
+        1 => {
+            if target.is_empty() {
+                return Some(Err(Errno::Enoent));
+            }
+            if let Some(ent) = SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib == target) {
+                let mut b = ent.name.as_bytes().to_vec();
+                b.push(0);
+                return Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, &b, false));
+            }
+            if target.len() == 1 {
+                if let Some(top_name) = lookup_top_node_name(target[0]) {
+                    let mut b = top_name.as_bytes().to_vec();
+                    b.push(0);
+                    return Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, &b, false));
+                }
+            }
+            Some(Err(Errno::Enoent))
+        }
+        // `sysctl.next` (`[0, 2, oid...]`): lexicographical next leaf OID for `/usr/sbin/sysctl -a`!
+        2 => {
+            let next_opt = if target.is_empty() || target == [1] {
+                SORTED_SYSCTL_LEAF_OIDS.first()
+            } else if target.len() == 1 {
+                // Starting at top-level node `[N]`: first OID with `e.mib[0] >= N`!
+                SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib[0] >= target[0])
+            } else {
+                SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib > target)
+            };
+            let Some(next_ent) = next_opt else {
+                return Some(Err(Errno::Enoent));
+            };
+            let mut oid_bytes = Vec::with_capacity(next_ent.mib.len() * 4);
+            for &v in next_ent.mib {
+                oid_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Some(super::sysctl::write_sysctl_output(
+                proc,
+                oldp,
+                oldlenp,
+                &oid_bytes,
+                false,
+            ))
+        }
+        // `sysctl.oidfmt` (`[0, 4, oid...]`): `u32 oid_kind` + NUL-terminated format string
+        4 => {
+            if let Some(ent) = SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib == target) {
+                let mut out = Vec::with_capacity(4 + ent.fmt.len() + 1);
+                out.extend_from_slice(&ent.kind.to_le_bytes());
+                out.extend_from_slice(ent.fmt.as_bytes());
+                out.push(0);
+                return Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, &out, false));
+            }
+            if target.len() == 1 && lookup_top_node_name(target[0]).is_some() {
+                let mut out = Vec::with_capacity(6);
+                out.extend_from_slice(&(CTLFLAG_RD | CTLTYPE_NODE).to_le_bytes());
+                out.extend_from_slice(b"N\0");
+                return Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, &out, false));
+            }
+            Some(Err(Errno::Enoent))
+        }
+        // `sysctl.oiddescr` (`[0, 5, oid...]`): empty NUL description
+        5 => Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, b"\0", false)),
+        _ => None,
+    }
+}

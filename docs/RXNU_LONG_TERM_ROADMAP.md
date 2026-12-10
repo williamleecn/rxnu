@@ -38,7 +38,7 @@
 | **第五阶段（Phase V，已完成 ✅）** | **`v4.0.0` GA** | **M21 → M26** | 原生引导 `macOS 15.2` 最小根盘，一字不改点亮苹果原版 `/usr/lib/dyld`、`/bin/bash`、`/bin/ps` 与 `/usr/bin/curl` HTTP/HTTPS | **已完成（`v4.0.0` GA）** |
 | **第六阶段（Phase VI，已完成 ✅）** | **`v5.0.0` GA** | **M27 → M30** | 4 核 SMP Ring 3 调度与跨核 TLB Shootdown、`psynch_*` + Universal `Fat Mach-O` + 可读写 FAT32、`EVFILT_WORKLOOP` + Port Set、USB 3.0 存储与 Intel 2.5GbE | **已完成（`v5.0.0` GA）** |
 | **第七阶段（Phase VII，已完成 ✅）** | **`v6.0.0` GA** | **M31 → M35** | `v4` 架构审查全面加固、`rxnu-hfsplus` 直挂 `BaseSystem_15.2_24C101.dmg`、跨进程 `ipc_kmsg`、原厂 `/sbin/launchd`（`PID 1`）+ `xpcproxy` 服务管理与常用 Shell/工具链全量跑通 | **已完成（`v6.0.0` GA）** |
-| **第八阶段（Phase VIII，推进中 🚀）** | **`v7.0.0` GA** | **M36 → M40** | 4 核 SMP 抢占调度合一与 `64 KiB` SG-DMA 启动提速（M36 ✅）、原厂核心 XPC 守护进程群与网络工具（M37）、扩展属性/`decmpfs` 透明解压与 Firmlink 双卷架构（M38）、完整终端作业控制与原厂 `sshd`（M39）、`LC_CODE_SIGNATURE` 代码签名校验与 `IOSurface` 图形栈（M40） | **推进中（M36 `v6.1.0` 已完成 ✅）** |
+| **第八阶段（Phase VIII，推进中 🚀）** | **`v7.0.0` GA** | **M36 → M40** | 4 核 SMP 抢占调度合一与 `64 KiB` SG-DMA 启动提速（M36 ✅）、原厂核心 XPC 守护进程群与网络工具（M37 ✅）、扩展属性/`decmpfs` 透明解压与 Firmlink 双卷架构（M38）、完整终端作业控制与原厂 `sshd`（M39）、`LC_CODE_SIGNATURE` 代码签名校验与 `IOSurface` 图形栈（M40） | **推进中（M36 `v6.1.0`、M37 `v6.2.0` 已完成 ✅）** |
 
 ## 四、第五至第七阶段实施回顾（M21 → M35，`v4.0.0` → `v6.0.0` GA ✅）
 

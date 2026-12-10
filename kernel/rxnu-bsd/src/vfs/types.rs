@@ -101,6 +101,7 @@ pub enum VfsEntry {
     PtySlave(Arc<PtyPair>),
     Socket(u32),
     HidDevice(Arc<HidEventQueue>),
+    PosixShm(Arc<PosixShmObject>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

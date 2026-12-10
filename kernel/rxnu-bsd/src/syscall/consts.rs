@@ -144,6 +144,7 @@ pub const SYS_POSIX_SPAWN: u32 = 244;
 pub const SYS_FFSCTL: u32 = 245;
 pub const SYS_MINHERIT: u32 = 250;
 pub const SYS_SHM_OPEN: u32 = 266;
+pub const SYS_SHM_UNLINK: u32 = 267;
 pub const SYS_SYSCTLBYNAME: u32 = 274;
 pub const SYS_OPEN_EXTENDED: u32 = 277;
 pub const SYS_UMASK_EXTENDED: u32 = 278;

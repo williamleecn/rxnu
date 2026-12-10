@@ -184,7 +184,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v6.1.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v6.2.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -256,7 +256,16 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 115) => Ok((b"release\0".to_vec(), false)),
         (3, 1) => Ok((proc.vfs.format_df_table(), false)),
-        (4, 17) => Ok((query_hw_ifconfig(), false)),
+        (4, 17) => {
+            if !is_native && mib.len() == 2 {
+                Ok((query_hw_ifconfig(), false))
+            } else {
+                let af = mib.get(3).copied().unwrap_or(0);
+                let op = mib.get(4).copied().unwrap_or(rxnu_net::NET_RT_IFLIST2);
+                let if_idx = mib.get(5).copied().unwrap_or(0).max(0) as u16;
+                Ok((proc.vfs.net_stack.encode_net_rt_sysctl_filtered(op, af, if_idx), false))
+            }
+        }
         (4, 18) => {
             let ip = if mib.len() >= 3 {
                 (mib[2] as u32).to_be_bytes()
@@ -273,7 +282,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (6, 1) => Ok((b"x86_64\0".to_vec(), false)),
         (6, 2) => Ok((b"MacPro7,1\0".to_vec(), false)),
         (6, 3) | (6, 25) => {
-            let cpus = (online_cpu_count().max(1) as u64).to_le_bytes();
+            let cpus = (online_cpu_count().max(1) as i32).to_le_bytes();
             Ok((cpus.to_vec(), true))
         }
         (6, 4) => Ok((1234i32.to_le_bytes().to_vec(), true)),

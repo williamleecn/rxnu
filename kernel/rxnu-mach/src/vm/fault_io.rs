@@ -97,7 +97,7 @@ impl TaskVmSpace {
                     }
                     return Ok(());
                 }
-                ResidentPage::SimulatedPrivate(_) => return Ok(()),
+                ResidentPage::SimulatedPrivate(_) | ResidentPage::SimulatedSharedRw(_) => return Ok(()),
             }
         }
 
@@ -246,22 +246,23 @@ impl TaskVmSpace {
                 phys_addrs,
                 base_index,
                 writable,
+                sim_rw_pages,
                 ..
             } => {
                 let idx = base_index + ((rel_off as usize) / PAGE_SIZE);
-                let &pa = phys_addrs.get(idx).ok_or(KernReturn::InvalidAddress)?;
                 if is_hw {
+                    let &pa = phys_addrs.get(idx).ok_or(KernReturn::InvalidAddress)?;
                     self.pmap_mode
                         .map_4k(page_va, pa, perms)
                         .map_err(|_| KernReturn::ResourceShortage)?;
+                    self.resident.insert(page_va, ResidentPage::ExternalPhys { phys_addr: pa, writable });
+                } else if let Some(sim_vec) = sim_rw_pages {
+                    let sp = sim_vec.get(idx).ok_or(KernReturn::InvalidAddress)?;
+                    self.resident.insert(page_va, ResidentPage::SimulatedSharedRw(Arc::clone(sp)));
+                } else {
+                    let &pa = phys_addrs.get(idx).ok_or(KernReturn::InvalidAddress)?;
+                    self.resident.insert(page_va, ResidentPage::ExternalPhys { phys_addr: pa, writable });
                 }
-                self.resident.insert(
-                    page_va,
-                    ResidentPage::ExternalPhys {
-                        phys_addr: pa,
-                        writable,
-                    },
-                );
                 Ok(())
             }
         }
@@ -317,6 +318,8 @@ impl TaskVmSpace {
                 self.resident.get_mut(&page_va)
             {
                 buf[page_off..page_off + chunk].copy_from_slice(&data[written..written + chunk]);
+            } else if let Some(ResidentPage::SimulatedSharedRw(ref sp)) = self.resident.get(&page_va) {
+                sp.lock()[page_off..page_off + chunk].copy_from_slice(&data[written..written + chunk]);
             } else {
                 return Err(KernReturn::ProtectionFailure);
             }
@@ -377,6 +380,10 @@ impl TaskVmSpace {
                     Some(ResidentPage::SimulatedShared { bytes, .. }) => {
                         out[copied..copied + chunk]
                             .copy_from_slice(&bytes[page_off..page_off + chunk]);
+                    }
+                    Some(ResidentPage::SimulatedSharedRw(sp)) => {
+                        out[copied..copied + chunk]
+                            .copy_from_slice(&sp.lock()[page_off..page_off + chunk]);
                     }
                     _ => return Err(KernReturn::InvalidAddress),
                 }
@@ -456,6 +463,8 @@ impl TaskVmSpace {
                     base_index: 0,
                     writable,
                     mapped_in_pmap: is_hw,
+                    keep_alive_frames: None,
+                    sim_rw_pages: None,
                 },
             },
         );
@@ -470,6 +479,7 @@ impl TaskVmSpace {
                 base_index,
                 writable,
                 mapped_in_pmap,
+                ..
             } => {
                 let count = vma.size_bytes / PAGE_SIZE;
                 let slice = phys_addrs.get(*base_index..*base_index + count)?;
@@ -781,7 +791,7 @@ impl TaskVmSpace {
                             }
                         }
                     }
-                    ResidentPage::SimulatedPrivate(_) => {}
+                    ResidentPage::SimulatedPrivate(_) | ResidentPage::SimulatedSharedRw(_) => {}
                 }
             }
         }

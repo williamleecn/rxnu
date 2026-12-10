@@ -65,6 +65,22 @@ impl FdTable {
         Err(Errno::Emfile)
     }
 
+    pub fn alloc_posix_shm_fd(&mut self, shm: Arc<PosixShmObject>, flags: i32) -> BsdResult<i32> {
+        let fd = self.alloc_free_fd_from(0)?;
+        let cloexec = (flags & O_CLOEXEC) != 0;
+        let file = OpenFile::new(VfsEntry::PosixShm(shm), flags, 0, &self.vfs);
+        self.table.insert(fd, FdEntry::new(file, cloexec));
+        Ok(fd)
+    }
+
+    pub fn get_posix_shm(&self, fd: i32) -> Option<(Arc<PosixShmObject>, i32)> {
+        let entry = self.table.get(&fd)?;
+        match &entry.file.entry {
+            VfsEntry::PosixShm(shm) => Some((Arc::clone(shm), entry.file.flags())),
+            _ => None,
+        }
+    }
+
     pub fn alloc_socket_fd(&mut self, sid: u32) -> BsdResult<i32> {
         let fd = self.alloc_free_fd_from(0)?;
         let file = OpenFile::new(VfsEntry::Socket(sid), O_RDWR, 0, &self.vfs);
@@ -154,6 +170,7 @@ impl FdTable {
             }
             VfsEntry::CharNull => (0, true),
             VfsEntry::CharZero | VfsEntry::CharRandom => (4096, true),
+            VfsEntry::PosixShm(s) => ((s.size_bytes() as usize).saturating_sub(off), true),
             _ => (0, false),
         }
     }
@@ -503,6 +520,13 @@ impl FdTable {
                 self.vfs.fill_random_bytes(dst);
                 Ok(dst.len())
             }
+            VfsEntry::PosixShm(shm) => {
+                let off = file.offset();
+                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                let n = shm.read_bytes_at(off, dst, use_hw)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
             VfsEntry::Directory(_)
             | VfsEntry::Symlink { .. }
             | VfsEntry::Kqueue(_)
@@ -570,6 +594,13 @@ impl FdTable {
                 .net_stack
                 .sendto(*sid, src, None)
                 .map_err(Errno::from_net_error),
+            VfsEntry::PosixShm(shm) => {
+                let off = file.offset();
+                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                let n = shm.write_bytes_at(off, src, use_hw)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
             VfsEntry::StreamingApfsFile { .. } => Err(Errno::Erofs),
             VfsEntry::Directory(_)
             | VfsEntry::Symlink { .. }
@@ -611,6 +642,10 @@ impl FdTable {
                 }
                 Ok(())
             }
+            VfsEntry::PosixShm(shm) => {
+                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                shm.resize(new_len, use_hw)
+            }
             _ => Err(Errno::Einval),
         }
     }
@@ -628,6 +663,10 @@ impl FdTable {
             VfsEntry::StreamingApfsFile { source, .. } => source
                 .read_at(offset as u64, dst)
                 .map_err(Errno::from_kern_return),
+            VfsEntry::PosixShm(shm) => {
+                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                shm.read_bytes_at(offset, dst, use_hw)
+            }
             _ => Err(Errno::Espipe),
         }
     }
@@ -666,6 +705,10 @@ impl FdTable {
                 }
                 Ok(src.len())
             }
+            VfsEntry::PosixShm(shm) => {
+                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                shm.write_bytes_at(offset, src, use_hw)
+            }
             _ => Err(Errno::Espipe),
         }
     }
@@ -675,6 +718,7 @@ impl FdTable {
         let len: i64 = match &file.entry {
             VfsEntry::RegularFile { buf, .. } => buf.lock().len() as i64,
             VfsEntry::StreamingApfsFile { source, .. } => source.file_len() as i64,
+            VfsEntry::PosixShm(shm) => shm.size_bytes() as i64,
             _ => return Err(Errno::Espipe),
         };
         if whence == SEEK_HOLE {
@@ -845,6 +889,12 @@ impl FdTable {
                     mtime_sec,
                 }
             }
+            VfsEntry::PosixShm(shm) => VfsStatInfo {
+                mode: shm.mode(),
+                ino: shm.ino(),
+                size: shm.size_bytes(),
+                mtime_sec,
+            },
             _ => VfsStatInfo {
                 mode: 0o020666,
                 ino: 0x1000 + (fd as u64),

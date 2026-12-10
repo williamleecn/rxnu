@@ -340,6 +340,8 @@ pub(crate) enum VmaSource {
         base_index: usize,
         writable: bool,
         mapped_in_pmap: bool,
+        keep_alive_frames: Option<Arc<Vec<Arc<SharedCowFrame>>>>,
+        sim_rw_pages: Option<Arc<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>>,
     },
 }
 
@@ -379,18 +381,24 @@ impl VmaSource {
                 base_index,
                 writable,
                 mapped_in_pmap,
+                keep_alive_frames,
+                sim_rw_pages,
             } => (
                 Self::DriverSharedPhys {
                     phys_addrs: Arc::clone(phys_addrs),
                     base_index: *base_index,
                     writable: *writable,
                     mapped_in_pmap: *mapped_in_pmap,
+                    keep_alive_frames: keep_alive_frames.clone(),
+                    sim_rw_pages: sim_rw_pages.clone(),
                 },
                 Self::DriverSharedPhys {
                     phys_addrs: Arc::clone(phys_addrs),
                     base_index: base_index + (delta / PAGE_SIZE),
                     writable: *writable,
                     mapped_in_pmap: *mapped_in_pmap,
+                    keep_alive_frames: keep_alive_frames.clone(),
+                    sim_rw_pages: sim_rw_pages.clone(),
                 },
             ),
         }
@@ -428,6 +436,7 @@ pub(crate) enum ResidentPage {
         bytes: Arc<[u8; PAGE_SIZE]>,
         cow_writable: bool,
     },
+    SimulatedSharedRw(Arc<IrqSpinLock<[u8; PAGE_SIZE]>>),
 }
 
 #[inline]

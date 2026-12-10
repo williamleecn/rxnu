@@ -36,7 +36,9 @@ mod fat32_mount;
 mod hfsplus_mount;
 mod fd_table;
 mod open_file;
+pub mod posix_shm;
 mod types;
+pub use posix_shm::PosixShmObject;
 
 pub use consts::*;
 pub use fd_table::*;
@@ -65,6 +67,7 @@ pub struct RamFs {
     fat32_mounts: IrqSpinLock<Vec<(String, Arc<Fat32Volume>)>>,
     hfs_root: IrqSpinLock<Option<Arc<HfsPlusVolume>>>,
     hfs_whiteouts: IrqSpinLock<BTreeSet<String>>,
+    posix_shm: IrqSpinLock<BTreeMap<String, Arc<PosixShmObject>>>,
 }
 
 impl RamFs {
@@ -91,6 +94,7 @@ impl RamFs {
         init.insert(String::from("/dev/zero"), VfsEntry::CharZero);
         init.insert(String::from("/dev/urandom"), VfsEntry::CharRandom);
         init.insert(String::from("/dev/random"), VfsEntry::CharRandom);
+        init.insert(String::from("/dev/oslog_stream"), VfsEntry::CharNull);
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
         init.insert(
             String::from("/dev/ttys000"),
@@ -121,11 +125,18 @@ impl RamFs {
             fat32_mounts: IrqSpinLock::new(Vec::new()),
             hfs_root: IrqSpinLock::new(None),
             hfs_whiteouts: IrqSpinLock::new(BTreeSet::new()),
+            posix_shm: IrqSpinLock::new(BTreeMap::new()),
         })
     }
 
     /// Allocates a dedicated `PtyPair` instance on `/dev/ptmx` open (`idx=0 -> /dev/ttys000`,
     /// `idx=1 -> /dev/ttys001`, ..., up to 64 concurrent pseudo-terminal sessions).
+    pub fn enable_oslog_device(&self) {
+        self.files
+            .lock()
+            .insert(String::from("/dev/oslog"), VfsEntry::CharNull);
+    }
+
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {
         let idx = self.next_pty_index.fetch_add(1, Ordering::AcqRel);
         if idx == 0 {

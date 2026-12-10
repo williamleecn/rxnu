@@ -66,9 +66,11 @@ mod info_sync;
 mod launchd_bsd;
 mod mach_traps;
 mod kq_sig;
+mod net_ioctl;
 mod net_kq;
 mod spawn;
 mod sysctl;
+mod sysctl_tree;
 
 pub use consts::*;
 pub(crate) use launchd_bsd::FileportKObject;
