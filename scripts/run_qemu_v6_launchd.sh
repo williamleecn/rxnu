@@ -38,7 +38,7 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v6.0.0 Kernel ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v6.1.0 Kernel ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \

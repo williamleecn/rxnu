@@ -1,5 +1,5 @@
-//! Big-Endian TN1150 Fork Extents, B-Tree Header/Node Descriptors, O(log N) Catalog Search,
-//! Sequential Leaf Directory Enumeration, and Extents Overflow B-Tree Resolution.
+//! Big-Endian TN1150 Fork Extents, B-Tree Header/Node Descriptors, Zero-Copy O(log N) Catalog Search,
+//! Sequential Leaf Directory Enumeration, and Extents Overflow B-Tree Resolution (`Stages M33 & M36`).
 
 use crate::consts::*;
 use crate::unicode::{cmp_catalog_key, decode_hfs_utf16be_to_posix};
@@ -258,16 +258,16 @@ pub fn get_node_record_slice(node: &[u8], rec_idx: usize) -> HfsResult<&[u8]> {
         return Err(HfsError::CorruptBTree);
     }
     let rec_off = u16::from_be_bytes([node[off_pos], node[off_pos + 1]]) as usize;
-    let next_off =
-        u16::from_be_bytes([node[off_pos - 2], node[off_pos - 1]]) as usize;
+    let next_off = u16::from_be_bytes([node[off_pos - 2], node[off_pos - 1]]) as usize;
     if rec_off < 14 || next_off < rec_off || next_off > off_pos - 2 {
         return Err(HfsError::CorruptBTree);
     }
     Ok(&node[rec_off..next_off])
 }
 
-/// Parses a Catalog B-Tree record into `(parent_cnid, utf16_units, posix_name, value_slice)`.
-pub fn split_catalog_kv(rec: &[u8], big_keys: bool) -> HfsResult<(u32, Vec<u16>, String, &[u8])> {
+/// Fast zero-allocation peek returning `(parent_cnid, utf16be_name_bytes, value_slice)` without allocating UTF-16/UTF-8 strings.
+#[inline]
+pub fn peek_catalog_raw_slices(rec: &[u8], big_keys: bool) -> HfsResult<(u32, &[u8], &[u8])> {
     let (key_len_field_sz, key_len) = if big_keys {
         if rec.len() < 2 {
             return Err(HfsError::CorruptBTree);
@@ -290,7 +290,6 @@ pub fn split_catalog_kv(rec: &[u8], big_keys: bool) -> HfsResult<(u32, Vec<u16>,
     if str_end > key_body.len() {
         return Err(HfsError::CorruptBTree);
     }
-    let (units, posix_name) = decode_hfs_utf16be_to_posix(&key_body[6..str_end]);
     let mut val_off = key_end;
     if (val_off & 1) != 0 {
         val_off += 1;
@@ -298,7 +297,14 @@ pub fn split_catalog_kv(rec: &[u8], big_keys: bool) -> HfsResult<(u32, Vec<u16>,
     if val_off > rec.len() {
         return Err(HfsError::CorruptBTree);
     }
-    Ok((parent_id, units, posix_name, &rec[val_off..]))
+    Ok((parent_id, &key_body[6..str_end], &rec[val_off..]))
+}
+
+/// Parses a Catalog B-Tree record into `(parent_cnid, utf16_units, posix_name, value_slice)`.
+pub fn split_catalog_kv(rec: &[u8], big_keys: bool) -> HfsResult<(u32, Vec<u16>, String, &[u8])> {
+    let (parent_id, name_bytes, val) = peek_catalog_raw_slices(rec, big_keys)?;
+    let (units, posix_name) = decode_hfs_utf16be_to_posix(name_bytes);
+    Ok((parent_id, units, posix_name, val))
 }
 
 /// Parses an Extents Overflow B-Tree record into `((fork_type, file_id, start_block), value_slice)`.
@@ -333,15 +339,16 @@ pub fn split_extent_kv(rec: &[u8], big_keys: bool) -> HfsResult<((u8, u32, u32),
 }
 
 /// Searches the Catalog B-Tree in O(log N) from `hdr.root_node` for exact `(target_parent, target_name_u16)`.
-/// Returns `(posix_disk_name, HfsCatalogRecord)` if found.
-pub fn btree_lookup_catalog<F>(
+/// Skips UTF-16BE decoding on all binary-search probes where `parent_id != target_parent`!
+pub fn btree_lookup_catalog<F, N>(
     hdr: &BtHeader,
     mut read_node: F,
     target_parent: u32,
     target_name_u16: &[u16],
 ) -> HfsResult<Option<(String, HfsCatalogRecord)>>
 where
-    F: FnMut(u32) -> HfsResult<Vec<u8>>,
+    F: FnMut(u32) -> HfsResult<N>,
+    N: AsRef<[u8]>,
 {
     if hdr.root_node == 0 || hdr.leaf_records == 0 {
         return Ok(None);
@@ -351,29 +358,36 @@ where
     let mut cur_node_num = hdr.root_node;
 
     for _depth in 0..MAX_BTREE_DEPTH {
-        let node = read_node(cur_node_num)?;
-        let desc = BtNodeDescriptor::parse_be(&node)?;
+        let node_ref = read_node(cur_node_num)?;
+        let node = node_ref.as_ref();
+        let desc = BtNodeDescriptor::parse_be(node)?;
         let nrecs = desc.num_records as usize;
         if nrecs == 0 {
             return Ok(None);
         }
 
         if desc.kind == BT_INDEX_NODE {
-            // Binary search for the greatest record key <= target key
             let mut lo = 0usize;
             let mut hi = nrecs;
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                let rec = get_node_record_slice(&node, mid)?;
-                let (p, units, _, _) = split_catalog_kv(rec, big_keys)?;
-                match cmp_catalog_key(p, &units, target_parent, target_name_u16, case_sens) {
+                let rec = get_node_record_slice(node, mid)?;
+                let (p, raw_name, _) = peek_catalog_raw_slices(rec, big_keys)?;
+                let ord = match p.cmp(&target_parent) {
+                    Ordering::Equal => {
+                        let (units, _) = decode_hfs_utf16be_to_posix(raw_name);
+                        cmp_catalog_key(p, &units, target_parent, target_name_u16, case_sens)
+                    }
+                    other => other,
+                };
+                match ord {
                     Ordering::Less | Ordering::Equal => lo = mid + 1,
                     Ordering::Greater => hi = mid,
                 }
             }
             let child_idx = if lo == 0 { 0 } else { lo - 1 };
-            let rec = get_node_record_slice(&node, child_idx)?;
-            let (_, _, _, val) = split_catalog_kv(rec, big_keys)?;
+            let rec = get_node_record_slice(node, child_idx)?;
+            let (_, _, val) = peek_catalog_raw_slices(rec, big_keys)?;
             if val.len() < 4 {
                 return Err(HfsError::CorruptBTree);
             }
@@ -383,13 +397,21 @@ where
             let mut hi = nrecs;
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                let rec = get_node_record_slice(&node, mid)?;
-                let (p, units, pname, val) = split_catalog_kv(rec, big_keys)?;
-                match cmp_catalog_key(p, &units, target_parent, target_name_u16, case_sens) {
+                let rec = get_node_record_slice(node, mid)?;
+                let (p, raw_name, val) = peek_catalog_raw_slices(rec, big_keys)?;
+                match p.cmp(&target_parent) {
                     Ordering::Less => lo = mid + 1,
                     Ordering::Greater => hi = mid,
                     Ordering::Equal => {
-                        return Ok(Some((pname, HfsCatalogRecord::parse_be(val)?)));
+                        let (units, pname) = decode_hfs_utf16be_to_posix(raw_name);
+                        match cmp_catalog_key(p, &units, target_parent, target_name_u16, case_sens)
+                        {
+                            Ordering::Less => lo = mid + 1,
+                            Ordering::Greater => hi = mid,
+                            Ordering::Equal => {
+                                return Ok(Some((pname, HfsCatalogRecord::parse_be(val)?)));
+                            }
+                        }
                     }
                 }
             }
@@ -403,13 +425,14 @@ where
 
 /// Descends in O(log N) to the first leaf containing `(parent_cnid, "")`, then walks leaf `fLink`
 /// pointers collecting all immediate children `(posix_name, HfsCatalogRecord)` of `parent_cnid`!
-pub fn btree_list_children<F>(
+pub fn btree_list_children<F, N>(
     hdr: &BtHeader,
     mut read_node: F,
     parent_cnid: u32,
 ) -> HfsResult<Vec<(String, HfsCatalogRecord)>>
 where
-    F: FnMut(u32) -> HfsResult<Vec<u8>>,
+    F: FnMut(u32) -> HfsResult<N>,
+    N: AsRef<[u8]>,
 {
     if hdr.root_node == 0 || hdr.leaf_records == 0 {
         return Ok(vec![]);
@@ -418,10 +441,10 @@ where
     let case_sens = hdr.is_case_sensitive();
     let mut cur_node_num = hdr.root_node;
 
-    // Descend to leaf containing `(parent_cnid, [])`
     for _depth in 0..MAX_BTREE_DEPTH {
-        let node = read_node(cur_node_num)?;
-        let desc = BtNodeDescriptor::parse_be(&node)?;
+        let node_ref = read_node(cur_node_num)?;
+        let node = node_ref.as_ref();
+        let desc = BtNodeDescriptor::parse_be(node)?;
         let nrecs = desc.num_records as usize;
         if nrecs == 0 {
             return Ok(vec![]);
@@ -431,16 +454,23 @@ where
             let mut hi = nrecs;
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                let rec = get_node_record_slice(&node, mid)?;
-                let (p, units, _, _) = split_catalog_kv(rec, big_keys)?;
-                match cmp_catalog_key(p, &units, parent_cnid, &[], case_sens) {
+                let rec = get_node_record_slice(node, mid)?;
+                let (p, raw_name, _) = peek_catalog_raw_slices(rec, big_keys)?;
+                let ord = match p.cmp(&parent_cnid) {
+                    Ordering::Equal => {
+                        let (units, _) = decode_hfs_utf16be_to_posix(raw_name);
+                        cmp_catalog_key(p, &units, parent_cnid, &[], case_sens)
+                    }
+                    other => other,
+                };
+                match ord {
                     Ordering::Less | Ordering::Equal => lo = mid + 1,
                     Ordering::Greater => hi = mid,
                 }
             }
             let child_idx = if lo == 0 { 0 } else { lo - 1 };
-            let rec = get_node_record_slice(&node, child_idx)?;
-            let (_, _, _, val) = split_catalog_kv(rec, big_keys)?;
+            let rec = get_node_record_slice(node, child_idx)?;
+            let (_, _, val) = peek_catalog_raw_slices(rec, big_keys)?;
             if val.len() < 4 {
                 return Err(HfsError::CorruptBTree);
             }
@@ -456,20 +486,22 @@ where
     let mut visited_leaves = 0usize;
     while cur_node_num != 0 && visited_leaves <= (hdr.total_nodes as usize) {
         visited_leaves += 1;
-        let node = read_node(cur_node_num)?;
-        let desc = BtNodeDescriptor::parse_be(&node)?;
+        let node_ref = read_node(cur_node_num)?;
+        let node = node_ref.as_ref();
+        let desc = BtNodeDescriptor::parse_be(node)?;
         if desc.kind != BT_LEAF_NODE {
             return Err(HfsError::CorruptBTree);
         }
         for idx in 0..(desc.num_records as usize) {
-            let rec = get_node_record_slice(&node, idx)?;
-            let (p, _, pname, val) = split_catalog_kv(rec, big_keys)?;
+            let rec = get_node_record_slice(node, idx)?;
+            let (p, raw_name, val) = peek_catalog_raw_slices(rec, big_keys)?;
             if p < parent_cnid {
                 continue;
             }
             if p > parent_cnid {
                 return Ok(out);
             }
+            let (_, pname) = decode_hfs_utf16be_to_posix(raw_name);
             if pname.is_empty() || pname == HFS_PRIVATE_METADATA_DIR_NAME || pname.starts_with('\0')
             {
                 continue;
@@ -485,7 +517,7 @@ where
 }
 
 /// Looks up an overflow extent record `(fork_type, file_id, start_block)` in the Extents Overflow B-Tree.
-pub fn btree_lookup_overflow_extents<F>(
+pub fn btree_lookup_overflow_extents<F, N>(
     hdr: &BtHeader,
     mut read_node: F,
     file_id: u32,
@@ -493,7 +525,8 @@ pub fn btree_lookup_overflow_extents<F>(
     start_block: u32,
 ) -> HfsResult<Option<[HfsExtent; 8]>>
 where
-    F: FnMut(u32) -> HfsResult<Vec<u8>>,
+    F: FnMut(u32) -> HfsResult<N>,
+    N: AsRef<[u8]>,
 {
     if hdr.root_node == 0 || hdr.leaf_records == 0 {
         return Ok(None);
@@ -503,8 +536,9 @@ where
     let mut cur_node = hdr.root_node;
 
     for _depth in 0..MAX_BTREE_DEPTH {
-        let node = read_node(cur_node)?;
-        let desc = BtNodeDescriptor::parse_be(&node)?;
+        let node_ref = read_node(cur_node)?;
+        let node = node_ref.as_ref();
+        let desc = BtNodeDescriptor::parse_be(node)?;
         let nrecs = desc.num_records as usize;
         if nrecs == 0 {
             return Ok(None);
@@ -514,7 +548,7 @@ where
             let mut hi = nrecs;
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                let rec = get_node_record_slice(&node, mid)?;
+                let rec = get_node_record_slice(node, mid)?;
                 let (k, _) = split_extent_kv(rec, big_keys)?;
                 if k <= target {
                     lo = mid + 1;
@@ -523,7 +557,7 @@ where
                 }
             }
             let idx = if lo == 0 { 0 } else { lo - 1 };
-            let rec = get_node_record_slice(&node, idx)?;
+            let rec = get_node_record_slice(node, idx)?;
             let (_, val) = split_extent_kv(rec, big_keys)?;
             if val.len() < 4 {
                 return Err(HfsError::CorruptBTree);
@@ -531,7 +565,7 @@ where
             cur_node = u32::from_be_bytes(val[0..4].try_into().unwrap());
         } else if desc.kind == BT_LEAF_NODE {
             for idx in 0..nrecs {
-                let rec = get_node_record_slice(&node, idx)?;
+                let rec = get_node_record_slice(node, idx)?;
                 let (k, val) = split_extent_kv(rec, big_keys)?;
                 if k == target {
                     if val.len() < 64 {

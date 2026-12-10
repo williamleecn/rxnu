@@ -1,12 +1,46 @@
-//! Lazy Zero-RAM-Preload `HfsPlusVolume` Root VFS Backend (`Stage M33` — `BaseSystem_15.2_24C101.dmg`).
+//! Lazy Zero-RAM-Preload `HfsPlusVolume` Root VFS Backend (`Stage M33 / M36` — `BaseSystem_15.2_24C101.dmg`).
 //!
-//! Unlike RAM-preloaded archives, `mount_hfsplus_root` stores only `Arc<HfsPlusVolume>` (`< 512 KiB`
-//! bounded LRU block/path caches) and resolves all `54,920` files, `12,466` directories, and `6,419`
-//! symlinks on demand in O(log N) while keeping `/dev`, `/private/tmp`, `/private/var`, and copy-up
-//! edits mutable in the `RamFs` writable overlay!
+//! Unlike RAM-preloaded archives, `mount_hfsplus_root` stores only `Arc<HfsPlusVolume>` (bounded LRU
+//! zero-copy B-Tree node, dentry, path, and `64 KiB` cluster caches) and resolves all `54,920` files,
+//! `12,466` directories, and `6,419` symlinks on demand while keeping `/dev`, `/private/tmp`,
+//! `/private/var`, and copy-up edits mutable in the `RamFs` writable overlay.
 
 use super::*;
 use rxnu_hfsplus::HfsNodeKind;
+
+#[inline]
+fn is_overlay_free_canonical_hfs_candidate(
+    map: &BTreeMap<String, VfsEntry>,
+    path: &str,
+) -> bool {
+    if path.len() <= 1
+        || !path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains("//")
+        || path.contains("/.")
+    {
+        return false;
+    }
+    if path.starts_with("/dev/")
+        || path == "/dev"
+        || path.starts_with("/private/")
+        || path == "/private"
+        || path.starts_with("/tmp/")
+        || path == "/tmp"
+        || path.starts_with("/var/")
+        || path == "/var"
+        || path.starts_with("/etc/")
+        || path == "/etc"
+    {
+        return false;
+    }
+    for (idx, b) in path.bytes().enumerate().skip(1) {
+        if b == b'/' && map.contains_key(&path[..idx]) {
+            return false;
+        }
+    }
+    !map.contains_key(path)
+}
 
 impl RamFs {
     /// Mounts an Apple TN1150 `HfsPlusVolume` as the live root filesystem (`/`), removing the
@@ -42,6 +76,8 @@ impl RamFs {
     }
 
     /// Unified symlink-aware path resolver checking `RamFs` overlay first, then mounted `HfsPlusVolume`.
+    /// Stage M36 (`v6.1.0`) adds a zero-allocation `O(1)` `PathLruCache` fast-path for clean read-only
+    /// `/System`, `/Library`, `/usr`, `/bin`, and `/sbin` paths untouched by `RamFs` overlay or whiteouts.
     pub(super) fn resolve_with_mounts(
         &self,
         map: &BTreeMap<String, VfsEntry>,
@@ -53,6 +89,23 @@ impl RamFs {
         }
         let hfs_opt = self.hfs_root.lock().clone();
         let whiteouts = self.hfs_whiteouts.lock();
+
+        if let Some(ref hfs) = hfs_opt {
+            if whiteouts.is_empty() && is_overlay_free_canonical_hfs_candidate(map, path) {
+                match hfs.lookup_path(path, follow_leaf) {
+                    Ok((canon, _)) => {
+                        if !canon.starts_with("/private/")
+                            && !canon.starts_with("/dev/")
+                            && !map.contains_key(&canon)
+                        {
+                            return Ok(canon);
+                        }
+                    }
+                    Err(rxnu_hfsplus::HfsError::SymlinkLoop) => return Err(Errno::Eloop),
+                    Err(_) => {}
+                }
+            }
+        }
 
         let mut pending: Vec<String> = path
             .split('/')

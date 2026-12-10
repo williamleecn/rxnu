@@ -2,17 +2,17 @@
 #![forbid(unsafe_code)]
 
 //! `rxnu-hfsplus` — 100% `#![forbid(unsafe_code)]` Read-Only Apple TN1150 HFS Plus (`H+` v4 & `HX` v5)
-//! Filesystem Driver with O(log N) UTF-16BE Catalog & Extents Overflow B-Trees, Symbolic Links,
-//! File Hard Links, Bounded Block/Path Caches, and Zero-Copy Demand-Paged `HfsPlusPageSource`
-//! capable of mounting official Apple `BaseSystem_15.2_24C101.dmg` (`54,920` files, `12,466` folders).
+//! Filesystem Driver (`Stages M33 & M36`) with Zero-Copy `Arc<[u8]>` B-Tree Node Cache, Positive/Negative
+//! Dentry & Dual-Mode Path Caches, `64 KiB` Contiguous Extent Cluster Read-Ahead, and Demand-Paged
+//! `HfsPlusPageSource` mounting official Apple `BaseSystem_15.2_24C101.dmg` (`54,920` files, `12,466` folders).
 
 extern crate alloc;
 
 pub mod btree;
+mod cache;
 pub mod consts;
 pub mod unicode;
 
-use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -22,6 +22,7 @@ use btree::{
     btree_list_children, btree_lookup_catalog, btree_lookup_overflow_extents, BtHeader,
     HfsCatalogRecord, HfsForkData,
 };
+use cache::{BTreeNodeLruCache, BlockLruCache, DentryLruCache, PathLruCache};
 use consts::*;
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::{alloc_file_page_cache_id, FilePageSource};
@@ -82,68 +83,6 @@ pub struct HfsDirEntry {
     pub size: u64,
 }
 
-struct BlockLruCache {
-    order: VecDeque<u32>,
-    blocks: BTreeMap<u32, Arc<[u8]>>,
-}
-
-impl BlockLruCache {
-    fn new() -> Self {
-        Self {
-            order: VecDeque::new(),
-            blocks: BTreeMap::new(),
-        }
-    }
-
-    fn get(&self, blk: u32) -> Option<Arc<[u8]>> {
-        self.blocks.get(&blk).cloned()
-    }
-
-    fn insert(&mut self, blk: u32, data: Arc<[u8]>) {
-        if self.blocks.contains_key(&blk) {
-            return;
-        }
-        if self.order.len() >= BLOCK_CACHE_CAPACITY {
-            if let Some(evict) = self.order.pop_front() {
-                self.blocks.remove(&evict);
-            }
-        }
-        self.order.push_back(blk);
-        self.blocks.insert(blk, data);
-    }
-}
-
-struct PathLruCache {
-    order: VecDeque<String>,
-    nodes: BTreeMap<String, HfsNodeInfo>,
-}
-
-impl PathLruCache {
-    fn new() -> Self {
-        Self {
-            order: VecDeque::with_capacity(PATH_CACHE_CAPACITY),
-            nodes: BTreeMap::new(),
-        }
-    }
-
-    fn get(&self, path: &str) -> Option<HfsNodeInfo> {
-        self.nodes.get(path).cloned()
-    }
-
-    fn insert(&mut self, path: String, info: HfsNodeInfo) {
-        if self.nodes.contains_key(&path) {
-            return;
-        }
-        if self.order.len() >= PATH_CACHE_CAPACITY {
-            if let Some(evict) = self.order.pop_front() {
-                self.nodes.remove(&evict);
-            }
-        }
-        self.order.push_back(path.clone());
-        self.nodes.insert(path, info);
-    }
-}
-
 /// Mounted Read-Only HFS+ v4 / HFSX v5 Volume backed by any `Arc<dyn BlockDevice>`.
 pub struct HfsPlusVolume {
     dev: Arc<dyn BlockDevice>,
@@ -163,6 +102,8 @@ pub struct HfsPlusVolume {
     extents_bt: Option<BtHeader>,
     private_meta_dir_cnid: Option<u32>,
     block_cache: IrqSpinLock<BlockLruCache>,
+    btree_cache: IrqSpinLock<BTreeNodeLruCache>,
+    dentry_cache: IrqSpinLock<DentryLruCache>,
     path_cache: IrqSpinLock<PathLruCache>,
 }
 
@@ -242,15 +183,15 @@ impl HfsPlusVolume {
             extents_bt: None,
             private_meta_dir_cnid: None,
             block_cache: IrqSpinLock::new(BlockLruCache::new()),
+            btree_cache: IrqSpinLock::new(BTreeNodeLruCache::new()),
+            dentry_cache: IrqSpinLock::new(DentryLruCache::new()),
             path_cache: IrqSpinLock::new(PathLruCache::new()),
         };
 
-        // Parse Catalog B-Tree Node 0 (`BTHeaderRec`)
         let mut cat_n0 = vec![0u8; 512];
         tmp_vol.read_fork_range(CNID_CATALOG_FILE, &catalog_fork, 0, &mut cat_n0)?;
         tmp_vol.catalog_bt = BtHeader::parse_from_node0(&cat_n0)?;
 
-        // Parse Extents Overflow B-Tree Node 0 if non-empty
         if extents_fork.logical_size >= 512 {
             let mut ext_n0 = vec![0u8; 512];
             if tmp_vol
@@ -261,7 +202,6 @@ impl HfsPlusVolume {
             }
         }
 
-        // Discover volume root name via Root Thread Record `(CNID 2, "")`
         if let Ok(Some((_, HfsCatalogRecord::Thread { name, .. }))) =
             tmp_vol.lookup_catalog_raw(CNID_ROOT_FOLDER, &[])
         {
@@ -270,7 +210,6 @@ impl HfsPlusVolume {
             }
         }
 
-        // Discover optional `.HFS+ Private Directory Data\r` folder CNID for hard links
         let meta_u16 = utf8_component_to_hfs_utf16(HFS_PRIVATE_METADATA_DIR_NAME);
         if let Ok(Some((_, HfsCatalogRecord::Folder { cnid, .. }))) =
             tmp_vol.lookup_catalog_raw(CNID_ROOT_FOLDER, &meta_u16)
@@ -321,41 +260,53 @@ impl HfsPlusVolume {
         self.folder_count
     }
 
-    fn read_alloc_block(&self, alloc_block: u32) -> HfsResult<Arc<[u8]>> {
-        let hit_opt = self.block_cache.lock().get(alloc_block);
-        if let Some(hit) = hit_opt {
+    /// Reads `alloc_block` with opportunistic `run_blocks` (`1..=16`, up to `64 KiB`) contiguous SG-DMA cluster read-ahead!
+    fn read_alloc_block_cluster(&self, alloc_block: u32, run_blocks: u32) -> HfsResult<Arc<[u8]>> {
+        if let Some(hit) = self.block_cache.lock().get(alloc_block) {
             return Ok(hit);
         }
         if alloc_block >= self.total_blocks {
             return Err(HfsError::Storage(StorageError::OutOfBounds));
         }
+        let max_avail = self.total_blocks - alloc_block;
+        let cluster = run_blocks
+            .clamp(1, MAX_CLUSTER_READAHEAD_BLOCKS)
+            .min(max_avail) as usize;
+        let bsz = self.block_size;
         let lba = (alloc_block as u64) * self.sectors_per_block;
-        let mut buf = vec![0u8; self.block_size];
+        let mut buf = vec![0u8; cluster * bsz];
         self.dev.read_sectors(lba, &mut buf)?;
-        let arc_blk: Arc<[u8]> = Arc::from(buf);
-        self.block_cache
-            .lock()
-            .insert(alloc_block, Arc::clone(&arc_blk));
-        Ok(arc_blk)
+
+        let first_arc: Arc<[u8]> = Arc::from(&buf[0..bsz]);
+        {
+            let mut cache = self.block_cache.lock();
+            cache.insert(alloc_block, Arc::clone(&first_arc));
+            for idx in 1..cluster {
+                let slice_arc: Arc<[u8]> = Arc::from(&buf[idx * bsz..(idx + 1) * bsz]);
+                cache.insert(alloc_block + (idx as u32), slice_arc);
+            }
+        }
+        Ok(first_arc)
     }
 
-    fn resolve_file_alloc_block(
+    /// Returns `(physical_alloc_block, remaining_contiguous_blocks_in_extent)` for `file_block_idx`.
+    fn resolve_file_alloc_run(
         &self,
         cnid: u32,
         fork: &HfsForkData,
         file_block_idx: u32,
-    ) -> HfsResult<u32> {
+    ) -> HfsResult<(u32, u32)> {
         let mut cursor = 0u32;
         for ext in &fork.extents {
             if ext.block_count == 0 {
                 break;
             }
             if file_block_idx < cursor + ext.block_count {
-                return Ok(ext.start_block + (file_block_idx - cursor));
+                let off = file_block_idx - cursor;
+                return Ok((ext.start_block + off, ext.block_count - off));
             }
             cursor += ext.block_count;
         }
-        // Query Extents Overflow B-Tree (`CNID_EXTENTS_FILE`) if `file_block_idx` spills beyond 8 inline extents!
         let Some(ref ext_hdr) = self.extents_bt else {
             return Err(HfsError::CorruptBTree);
         };
@@ -365,7 +316,9 @@ impl HfsPlusVolume {
         while cursor <= file_block_idx {
             let Some(ov_exts) = btree_lookup_overflow_extents(
                 ext_hdr,
-                |node_num| self.read_btree_node(CNID_EXTENTS_FILE, &self.extents_fork, ext_hdr, node_num),
+                |node_num| {
+                    self.read_btree_node(CNID_EXTENTS_FILE, &self.extents_fork, ext_hdr, node_num)
+                },
                 cnid,
                 FORK_TYPE_DATA,
                 cursor,
@@ -380,7 +333,8 @@ impl HfsPlusVolume {
                 }
                 progressed = true;
                 if file_block_idx < cursor + ext.block_count {
-                    return Ok(ext.start_block + (file_block_idx - cursor));
+                    let off = file_block_idx - cursor;
+                    return Ok((ext.start_block + off, ext.block_count - off));
                 }
                 cursor += ext.block_count;
             }
@@ -404,6 +358,7 @@ impl HfsPlusVolume {
         }
         let max_avail = (fork.logical_size - offset).min(dst.len() as u64) as usize;
         let bsz = self.block_size;
+        let total_fork_blks = ((fork.logical_size + (bsz as u64) - 1) / (bsz as u64)) as u32;
         let mut copied = 0usize;
 
         while copied < max_avail {
@@ -412,8 +367,10 @@ impl HfsPlusVolume {
             let in_blk_off = (cur_off % (bsz as u64)) as usize;
             let chunk = (bsz - in_blk_off).min(max_avail - copied);
 
-            let alloc_blk = self.resolve_file_alloc_block(cnid, fork, file_blk)?;
-            let blk = self.read_alloc_block(alloc_blk)?;
+            let (alloc_blk, ext_rem) = self.resolve_file_alloc_run(cnid, fork, file_blk)?;
+            let fork_rem = total_fork_blks.saturating_sub(file_blk).max(1);
+            let run = ext_rem.min(fork_rem).min(MAX_CLUSTER_READAHEAD_BLOCKS);
+            let blk = self.read_alloc_block_cluster(alloc_blk, run)?;
             dst[copied..copied + chunk].copy_from_slice(&blk[in_blk_off..in_blk_off + chunk]);
             copied += chunk;
         }
@@ -426,14 +383,21 @@ impl HfsPlusVolume {
         fork: &HfsForkData,
         hdr: &BtHeader,
         node_num: u32,
-    ) -> HfsResult<Vec<u8>> {
+    ) -> HfsResult<Arc<[u8]>> {
+        if let Some(hit) = self.btree_cache.lock().get((cnid, node_num)) {
+            return Ok(hit);
+        }
         let byte_off = (node_num as u64) * (hdr.node_size as u64);
         let mut buf = vec![0u8; hdr.node_size];
         let n = self.read_fork_range(cnid, fork, byte_off, &mut buf)?;
         if n != hdr.node_size {
             return Err(HfsError::CorruptBTree);
         }
-        Ok(buf)
+        let arc_node: Arc<[u8]> = Arc::from(buf);
+        self.btree_cache
+            .lock()
+            .insert((cnid, node_num), Arc::clone(&arc_node));
+        Ok(arc_node)
     }
 
     fn lookup_catalog_raw(
@@ -444,15 +408,41 @@ impl HfsPlusVolume {
         btree_lookup_catalog(
             &self.catalog_bt,
             |node_num| {
-                self.read_btree_node(CNID_CATALOG_FILE, &self.catalog_fork, &self.catalog_bt, node_num)
+                self.read_btree_node(
+                    CNID_CATALOG_FILE,
+                    &self.catalog_fork,
+                    &self.catalog_bt,
+                    node_num,
+                )
             },
             parent_cnid,
             name_u16,
         )
     }
 
+    fn lookup_dentry_cached(
+        &self,
+        parent_cnid: u32,
+        seg: &str,
+    ) -> HfsResult<Option<(String, HfsNodeInfo)>> {
+        if let Some(cached) = self.dentry_cache.lock().get(parent_cnid, seg) {
+            return Ok(cached);
+        }
+        let u16_seg = utf8_component_to_hfs_utf16(seg);
+        let res = match self.lookup_catalog_raw(parent_cnid, &u16_seg)? {
+            Some((disk_name, rec)) => {
+                let node = self.record_to_node_info(rec)?;
+                Some((disk_name, node))
+            }
+            None => None,
+        };
+        self.dentry_cache
+            .lock()
+            .insert(parent_cnid, String::from(seg), res.clone());
+        Ok(res)
+    }
+
     fn record_to_node_info(&self, mut rec: HfsCatalogRecord) -> HfsResult<HfsNodeInfo> {
-        // Resolve HFS+ file hard link (`'hlnk'` / `'hfs+'` -> `iNode<inode_num>` inside `.HFS+ Private Directory Data\r`)
         if let HfsCatalogRecord::File {
             inode_or_special,
             finder_type,
@@ -531,9 +521,7 @@ impl HfsPlusVolume {
         }
     }
 
-    /// Resolves an absolute POSIX path (`/`-prefixed) in O(log N) per path component, traversing
-    /// intermediate directory symlinks (and the leaf symlink iff `follow_leaf == true`).
-    /// Returns `(canonical_posix_path, HfsNodeInfo)`.
+    /// Resolves an absolute POSIX path (`/`-prefixed) with O(1) positive & negative dual-mode path/dentry caching!
     pub fn lookup_path(&self, path: &str, follow_leaf: bool) -> HfsResult<(String, HfsNodeInfo)> {
         if path.is_empty() || !path.starts_with('/') {
             return Err(HfsError::NotFound);
@@ -553,10 +541,8 @@ impl HfsPlusVolume {
             ));
         }
 
-        if follow_leaf {
-            if let Some(hit) = self.path_cache.lock().get(path) {
-                return Ok((String::from(path), hit));
-            }
+        if let Some(cached_opt) = self.path_cache.lock().get(follow_leaf, path) {
+            return cached_opt.ok_or(HfsError::NotFound);
         }
 
         let mut pending: Vec<String> = path
@@ -595,11 +581,12 @@ impl HfsPlusVolume {
                 None => CNID_ROOT_FOLDER,
             };
 
-            let u16_seg = utf8_component_to_hfs_utf16(&seg);
-            let Some((disk_name, rec)) = self.lookup_catalog_raw(parent_cnid, &u16_seg)? else {
+            let Some((disk_name, node)) = self.lookup_dentry_cached(parent_cnid, &seg)? else {
+                self.path_cache
+                    .lock()
+                    .insert(follow_leaf, String::from(path), None);
                 return Err(HfsError::NotFound);
             };
-            let node = self.record_to_node_info(rec)?;
             let is_last = pending.is_empty();
 
             if let HfsNodeKind::Symlink { ref target } = node.kind {
@@ -633,10 +620,13 @@ impl HfsPlusVolume {
             canonical.push('/');
             canonical.push_str(name);
         }
-        if follow_leaf {
-            self.path_cache
-                .lock()
-                .insert(canonical.clone(), final_info.clone());
+        let hit = (canonical.clone(), final_info.clone());
+        {
+            let mut pc = self.path_cache.lock();
+            pc.insert(follow_leaf, String::from(path), Some(hit.clone()));
+            if canonical != path {
+                pc.insert(follow_leaf, canonical.clone(), Some(hit));
+            }
         }
         Ok((canonical, final_info))
     }
@@ -659,7 +649,12 @@ impl HfsPlusVolume {
         let raw_children = btree_list_children(
             &self.catalog_bt,
             |node_num| {
-                self.read_btree_node(CNID_CATALOG_FILE, &self.catalog_fork, &self.catalog_bt, node_num)
+                self.read_btree_node(
+                    CNID_CATALOG_FILE,
+                    &self.catalog_fork,
+                    &self.catalog_bt,
+                    node_num,
+                )
             },
             dir_info.cnid,
         )?;

@@ -93,7 +93,7 @@ impl BlockDevice for ProdSataBlockDevice {
         }
         let mut offset = 0usize;
         while offset < dst.len() {
-            let chunk = (dst.len() - offset).min(4096);
+            let chunk = (dst.len() - offset).min(65_536);
             let cur_lba = lba + ((offset / SECTOR_SIZE) as u64);
             let mut sc_out = Vec::new();
             let mut st_out = Vec::new();
@@ -122,7 +122,7 @@ impl BlockDevice for ProdSataBlockDevice {
         }
         let mut offset = 0usize;
         while offset < src.len() {
-            let chunk = (src.len() - offset).min(4096);
+            let chunk = (src.len() - offset).min(65_536);
             let cur_lba = lba + ((offset / SECTOR_SIZE) as u64);
             let mut sc_out = Vec::new();
             let mut st_out = Vec::new();
@@ -180,17 +180,23 @@ fn init_vtd_and_e1000e(
     let mut mm = PropMap::new();
     mm.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
     if let Some(ahci_ent) = registry.find_matching_services(&mm.into_os_value()).next() {
-        if let Some(OsValue::Number { value, .. }) =
-            ahci_ent.snapshot_properties().get("CommandListIOVA")
-        {
-            if let Ok(dom) = vtd.create_domain(6) {
-                let map_base = (*value & !0xFFFu64).saturating_sub(0x4000);
-                for p in 0..12u64 {
-                    let pa = map_base + p * 0x1000;
+        let props = ahci_ent.snapshot_properties();
+        if let Ok(dom) = vtd.create_domain(6) {
+            for key in ["CommandListIOVA", "SharedTelemetryPhys"] {
+                if let Some(OsValue::Number { value, .. }) = props.get(key) {
+                    let pa = *value & !0xFFFu64;
                     let _ = dom.map_iova_4k(pa, pa, true, true);
                 }
-                let _ = vtd.attach_pci_device(0, 0x1f, 2, &dom);
             }
+            if let Some(OsValue::Array(arr)) = props.get("DataPagesIOVA") {
+                for item in arr {
+                    if let OsValue::Number { value, .. } = item {
+                        let pa = *value & !0xFFFu64;
+                        let _ = dom.map_iova_4k(pa, pa, true, true);
+                    }
+                }
+            }
+            let _ = vtd.attach_pci_device(0, 0x1f, 2, &dom);
         }
     }
     let _ = vtd.enable_translation();
@@ -404,7 +410,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v6.0.0 GA — Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v6.1.0 (M36) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -530,7 +536,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         )
         .expect("activate PID 1 /sbin/launchd Mach-O image");
     let router = XnuSyscallRouter::new(Arc::clone(&mig_server));
-    let report = run_interactive_preemptive_process(router, pid1, launch, 5_000_000);
+    let report = run_interactive_preemptive_process(router, pid1, launch, 250_000);
     kprintln!(
         "[pid 0: kernel_task] PID 1 supervisor exited (ok={}).",
         report.is_ok()

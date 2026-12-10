@@ -55,6 +55,7 @@ fn test_round_robin_preempt_state_machine() {
         timer_ticks: 0,
         stats: SyscallStats::default(),
         prune_exited: false,
+        smp_balancer: smp_preempt::SmpPreemptBalancer::with_online_cpus(2),
     };
 
     let c0 = SavedRing3Context::new_entry(0x1055, 0x8FF0, 1, 0xA000);

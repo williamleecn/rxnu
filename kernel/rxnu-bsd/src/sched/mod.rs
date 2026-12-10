@@ -31,6 +31,7 @@ use rxnu_hal::sync::IrqSpinLock;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_hal::HalError;
 
+pub mod smp_preempt;
 pub(crate) mod wait_sig;
 pub mod workq_sched;
 pub(crate) use wait_sig::{build_ring3_signal_handler_context, sleep_until_deadline_or_signal};
@@ -80,6 +81,8 @@ pub struct PreemptSchedulerReport {
     pub context_switches: u64,
     pub timer_ticks: u64,
     pub total_syscalls: u64,
+    pub online_cpus: usize,
+    pub smp_work_steals: u64,
 }
 
 pub struct SchedulerInner {
@@ -92,6 +95,7 @@ pub struct SchedulerInner {
     pub prune_exited: bool,
     pub workq_pool: BTreeMap<u64, WorkqThreadBinding>,
     pub workq_pending_plain: BTreeMap<u32, VecDeque<PlainWorkqRequest>>,
+    pub smp_balancer: smp_preempt::SmpPreemptBalancer,
 }
 
 impl SchedulerInner {
@@ -121,20 +125,10 @@ impl SchedulerInner {
         self.current_idx = new_cur;
     }
 
-    pub(crate) fn next_ready_after(&self, from: usize) -> Option<usize> {
-        let n = self.tasks.len();
-        if n == 0 {
-            return None;
-        }
-        for step in 1..=n {
-            let cand = (from + step) % n;
-            if self.tasks[cand].state == SchedProcState::Ready
-                && !self.tasks[cand].proc.task.is_suspended()
-            {
-                return Some(cand);
-            }
-        }
-        None
+    pub(crate) fn next_ready_after(&mut self, from: usize) -> Option<usize> {
+        self.smp_balancer
+            .select_next_ready_task(&self.tasks, from)
+            .map(|(idx, _cpu, _stole)| idx)
     }
 
     pub(crate) fn wake_expired_sleepers(&mut self, now_ns: u64) {
@@ -546,6 +540,7 @@ fn run_preemptive_processes_inner(
         prune_exited,
         workq_pool: BTreeMap::new(),
         workq_pending_plain: BTreeMap::new(),
+        smp_balancer: smp_preempt::SmpPreemptBalancer::new_detected(),
     });
 
     register_page_fault_handler(Some(preempt_page_fault_bridge));
@@ -581,6 +576,8 @@ fn run_preemptive_processes_inner(
         total_syscalls: finished.stats.mach_traps
             + finished.stats.bsd_syscalls
             + finished.stats.mdep_traps,
+        online_cpus: finished.smp_balancer.online_cpus(),
+        smp_work_steals: finished.smp_balancer.work_steals(),
     };
     Ok((report, finished.tasks))
 }

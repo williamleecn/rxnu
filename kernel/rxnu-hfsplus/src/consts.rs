@@ -1,4 +1,4 @@
-//! Apple Technical Note TN1150 (`HFS Plus Volume Format`) Constants, Record Types & Mode Masks.
+//! Apple Technical Note TN1150 (`HFS Plus Volume Format`) Constants, Record Types & Cache Capacities.
 
 /// Big-Endian HFS+ Volume Signature `'H+'` (`0x482B`, version 4) and HFSX `'HX'` (`0x4858`, version 5).
 pub const HFS_PLUS_SIGNATURE: u16 = 0x482B;
@@ -70,6 +70,9 @@ pub const DT_LNK: u8 = 10;
 pub const MAX_BTREE_DEPTH: usize = 16;
 pub const MAX_HFS_SYMLINK_HOPS: usize = 16;
 
-/// Bounded in-kernel LRU cache capacities (`64 * 4 KiB = 256 KiB` block cache + `512` path nodes).
+/// Stage M36 (`v6.1.0`): Bounded Zero-Copy Block, B-Tree Node, Dentry & Dual-Mode Path Caches + `64 KiB` Cluster Read-Ahead.
 pub const BLOCK_CACHE_CAPACITY: usize = 16_384;
-pub const PATH_CACHE_CAPACITY: usize = 2_048;
+pub const BTREE_NODE_CACHE_CAPACITY: usize = 1_024;
+pub const DENTRY_CACHE_CAPACITY: usize = 8_192;
+pub const PATH_CACHE_CAPACITY: usize = 4_096;
+pub const MAX_CLUSTER_READAHEAD_BLOCKS: u32 = 16;
