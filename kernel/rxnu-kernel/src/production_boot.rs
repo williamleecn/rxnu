@@ -353,6 +353,12 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
                 let _ = vfs.unlink(&p);
             }
         }
+        for xpc_dir in [
+            "/System/Library/Frameworks/Security.framework/XPCServices",
+            "/System/Library/Frameworks/Security.framework/Versions/A/XPCServices",
+        ] {
+            let _ = vfs.unlink(xpc_dir);
+        }
     }
 
     let _ = vfs.mkdir("/private");
@@ -437,7 +443,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v7.0.0 (M40 GA) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v7.1.0 (M41) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);

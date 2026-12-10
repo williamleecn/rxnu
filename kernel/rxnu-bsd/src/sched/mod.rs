@@ -167,7 +167,7 @@ impl SchedulerInner {
         if let Some(idx) = self.next_ready_after(from) {
             return Some(idx);
         }
-        let earliest = self
+        while let Some((sleep_idx, deadline)) = self
             .tasks
             .iter()
             .enumerate()
@@ -179,9 +179,11 @@ impl SchedulerInner {
                 } if i != from => Some((i, d)),
                 _ => None,
             })
-            .min_by_key(|&(_, d)| d);
-        if let Some((sleep_idx, deadline)) = earliest {
-            let wq_dl = self.earliest_workq_timer_deadline_ns().unwrap_or(u64::MAX);
+            .min_by_key(|&(_, d)| d)
+        {
+            let now_pre = monotonic_ns();
+            let raw_wq_dl = self.earliest_workq_timer_deadline_ns().unwrap_or(u64::MAX);
+            let wq_dl = if raw_wq_dl <= now_pre { u64::MAX } else { raw_wq_dl };
             let wait_until = deadline.min(wq_dl);
             while monotonic_ns() < wait_until {
                 pump_hw_network_io();
@@ -203,8 +205,12 @@ impl SchedulerInner {
             if let Some(ready_idx) = self.next_ready_after(from) {
                 return Some(ready_idx);
             }
-            self.tasks[sleep_idx].state = SchedProcState::Ready;
-            return Some(sleep_idx);
+            if monotonic_ns() >= deadline
+                && matches!(self.tasks[sleep_idx].state, SchedProcState::SleepingUntilNs(_))
+            {
+                self.tasks[sleep_idx].state = SchedProcState::Ready;
+                return Some(sleep_idx);
+            }
         }
         None
     }
@@ -281,7 +287,9 @@ impl SchedulerInner {
             })
             .min_by_key(|&(_, d)| d)
         {
-            let wq_dl = self.earliest_workq_timer_deadline_ns().unwrap_or(u64::MAX);
+            let now_pre = monotonic_ns();
+            let raw_wq_dl = self.earliest_workq_timer_deadline_ns().unwrap_or(u64::MAX);
+            let wq_dl = if raw_wq_dl <= now_pre { u64::MAX } else { raw_wq_dl };
             let wait_until = deadline.min(wq_dl);
             while monotonic_ns() < wait_until {
                 pump_hw_network_io();
@@ -306,10 +314,14 @@ impl SchedulerInner {
                 self.context_switches += 1;
                 return PreemptDecision::SwitchTo(self.tasks[ready_idx].ctx);
             }
-            self.tasks[sleep_idx].state = SchedProcState::Running;
-            self.current_idx = sleep_idx;
-            self.context_switches += 1;
-            return PreemptDecision::SwitchTo(self.tasks[sleep_idx].ctx);
+            if monotonic_ns() >= deadline
+                && matches!(self.tasks[sleep_idx].state, SchedProcState::SleepingUntilNs(_))
+            {
+                self.tasks[sleep_idx].state = SchedProcState::Running;
+                self.current_idx = sleep_idx;
+                self.context_switches += 1;
+                return PreemptDecision::SwitchTo(self.tasks[sleep_idx].ctx);
+            }
         }
 
         PreemptDecision::FinishSchedulerLoop(0)

@@ -12,6 +12,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use rxnu_crypto::Sha256;
 use rxnu_mach::vm::FilePageSource;
+use rxnu_mach::KernReturn;
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const MAX_SUPERBLOB_BYTES: usize = 2 * 1024 * 1024;
@@ -347,6 +348,72 @@ impl MachOCodeSignature {
             verified += 1;
         }
         Ok(verified)
+    }
+    /// Wraps an unwrapped architecture-slice `FilePageSource` with demand-paged `#PF` SHA-256 verification
+    /// (`ubc_cs_page_validate`) whenever `CS_CodeDirectory` carries SHA-256 code-slot hashes!
+    pub fn wrap_verified_source(
+        slice_source: Arc<dyn FilePageSource>,
+        sig: &Self,
+    ) -> Arc<dyn FilePageSource> {
+        if sig.page_sha256_hashes.is_empty() || sig.page_size == 0 || sig.page_size > 16384 {
+            return slice_source;
+        }
+        Arc::new(VerifiedCodePageSource {
+            inner: slice_source,
+            sig: Arc::new(sig.clone()),
+        })
+    }
+}
+
+/// Demand-paged `FilePageSource` wrapper enforcing per-page `CS_CodeDirectory` SHA-256 verification on `#PF`!
+pub struct VerifiedCodePageSource {
+    inner: Arc<dyn FilePageSource>,
+    sig: Arc<MachOCodeSignature>,
+}
+
+impl FilePageSource for VerifiedCodePageSource {
+    fn cache_id(&self) -> u64 {
+        self.inner.cache_id() ^ 0x4353_5645_5249_4659
+    }
+
+    fn file_len(&self) -> u64 {
+        self.inner.file_len()
+    }
+
+    fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
+        let got = self.inner.read_at(file_offset, dst)?;
+        let ps = self.sig.page_size;
+        if ps == 0 || got == 0 || file_offset >= self.sig.code_limit {
+            return Ok(got);
+        }
+        let read_end = file_offset + (got as u64);
+        let first_page = file_offset.div_ceil(ps as u64) as usize;
+        let mut p_idx = if (file_offset % (ps as u64)) == 0 {
+            (file_offset as usize) / ps
+        } else {
+            first_page
+        };
+        while p_idx < self.sig.page_sha256_hashes.len() {
+            let p_start = (p_idx * ps) as u64;
+            if p_start >= self.sig.code_limit || p_start >= read_end {
+                break;
+            }
+            let valid_len = ((self.sig.code_limit - p_start) as usize).min(ps);
+            let p_end = p_start + (valid_len as u64);
+            if p_end > read_end {
+                break;
+            }
+            let rel = (p_start - file_offset) as usize;
+            if !self
+                .sig
+                .verify_code_page_bytes(p_idx, &dst[rel..rel + valid_len])
+            {
+                dst.fill(0);
+                return Err(KernReturn::ProtectionFailure);
+            }
+            p_idx += 1;
+        }
+        Ok(got)
     }
 }
 

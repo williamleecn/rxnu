@@ -26,6 +26,12 @@ pub const NOTE_WL_THREAD_REQUEST: u32 = 0x0000_0001;
 pub const NOTE_WL_SYNC_WAIT: u32 = 0x0000_0004;
 pub const NOTE_WL_SYNC_WAKE: u32 = 0x0000_0008;
 pub const NOTE_WL_END_OWNERSHIP: u32 = 0x0000_0010;
+pub const NOTE_WL_IGNORE_ESTALE: u32 = 0x0000_0100;
+pub const EV_EXTIDX_WL_ADDR: usize = 1;
+pub const EV_EXTIDX_WL_MASK: usize = 2;
+pub const EV_EXTIDX_WL_VALUE: usize = 3;
+pub const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x0000_0002;
+pub const ESTALE_ERRNO: i64 = 70;
 pub const MACH_RCV_MSG_FFLAG: u32 = 0x0000_0002;
 
 pub const EV_ADD: u16 = 0x0001;
@@ -295,6 +301,12 @@ impl KqueueInstance {
         self.process_qos_with_fd_poll(ipc, None, changes, max_events)
     }
 
+    pub fn set_knote_enabled(&self, filter: i16, ident: u64, enabled: bool) {
+        if let Some(kn) = self.notes.lock().get_mut(&(filter, ident)) {
+            kn.enabled = enabled;
+        }
+    }
+
     pub fn process_qos_with_fd_poll(
         &self,
         ipc: &IpcSpace,
@@ -302,12 +314,68 @@ impl KqueueInstance {
         changes: &[KeventQosWire],
         max_events: usize,
     ) -> Vec<KeventQosWire> {
-        let now_ns = monotonic_ns();
+        self.process_qos_full(ipc, fd_poll, None, changes, max_events, false)
+    }
+
+    pub fn process_qos_full(
+        &self,
+        ipc: &IpcSpace,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
+        changes: &[KeventQosWire],
+        max_events: usize,
+        error_events_only: bool,
+    ) -> Vec<KeventQosWire> {
         let mut g = self.notes.lock();
         let mut ready = Vec::new();
+        let now_ns = monotonic_ns();
 
-        for ch in changes {
+        for raw_ch in changes {
+            let mut ch = *raw_ch;
             let key = (ch.filter, ch.ident);
+
+            if ch.filter == EVFILT_WORKLOOP && ch.ext[EV_EXTIDX_WL_ADDR] >= 0x1000 {
+                if let Some(read_u64) = vm_read_u64 {
+                    if let Some(actual) = read_u64(ch.ext[EV_EXTIDX_WL_ADDR]) {
+                        let expected = ch.ext[EV_EXTIDX_WL_VALUE];
+                        let mask = ch.ext[EV_EXTIDX_WL_MASK];
+                        ch.ext[EV_EXTIDX_WL_VALUE] = actual;
+                        if mask != 0 && (actual & mask) != (expected & mask) {
+                            if (ch.fflags & NOTE_WL_IGNORE_ESTALE) == 0 {
+                                if max_events > 0 && ready.len() < max_events {
+                                    ready.push(KeventQosWire {
+                                        ident: ch.ident,
+                                        filter: ch.filter,
+                                        flags: ch.flags | EV_ERROR,
+                                        qos: ch.qos,
+                                        udata: ch.udata,
+                                        fflags: ch.fflags,
+                                        xflags: 0,
+                                        data: ESTALE_ERRNO,
+                                        ext: ch.ext,
+                                    });
+                                }
+                            } else if max_events > 0
+                                && ready.len() < max_events
+                                && (ch.flags & EV_RECEIPT) != 0
+                            {
+                                ready.push(KeventQosWire {
+                                    ident: ch.ident,
+                                    filter: ch.filter,
+                                    flags: EV_ERROR,
+                                    qos: ch.qos,
+                                    udata: ch.udata,
+                                    fflags: 0,
+                                    xflags: 0,
+                                    data: 0,
+                                    ext: [0; 4],
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
 
             if (ch.flags & EV_DELETE) != 0 {
                 g.remove(&key);
@@ -424,8 +492,8 @@ impl KqueueInstance {
             }
         }
 
-        if max_events == 0 {
-            return Vec::new();
+        if max_events == 0 || error_events_only {
+            return ready;
         }
         let poll_now_ns = monotonic_ns();
         let keys: Vec<(i16, u64)> = g.keys().copied().collect();

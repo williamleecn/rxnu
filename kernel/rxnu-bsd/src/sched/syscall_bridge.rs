@@ -2,7 +2,7 @@
 
 use super::*;
 
-use super::wait_sig::{resolve_ulock_key, suspend_or_short_spin_restart};
+use super::wait_sig::{handle_ulock_wait, handle_ulock_wake, suspend_or_short_spin_restart};
 
 pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     let decoded = decode_xnu_syscall(frame.raw_rax);
@@ -700,105 +700,13 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             return SyscallAction::ReturnToUser(ret_val);
         }
         XnuSyscall::UnixBsd(SYS_ULOCK_WAIT | SYS_ULOCK_WAIT2_BSD) => {
-            let proc = {
-                let mut g = GLOBAL_PREEMPT_SCHED.lock();
-                let Some(sched) = g.as_mut() else {
-                    return SyscallAction::ReturnBsdError(Errno::Esrch.code());
-                };
-                sched.stats.bsd_syscalls += 1;
-                let cur = sched.current_idx;
-                sched.tasks[cur].syscalls_made += 1;
-                Arc::clone(&sched.tasks[cur].proc)
-            };
-            let op_flags = frame.arg0_rdi;
-            let op = (op_flags & 0xFF) as u32;
-            let no_errno = (op_flags & 0x0100_0000) != 0;
-            let uaddr = frame.arg1_rsi;
-            if op == 4 || op == 5 {
-                let cur_qword = match proc.task.vm.lock().read_user_bytes(uaddr, 8) {
-                    Ok(b) => u64::from_le_bytes(b.try_into().unwrap()),
-                    Err(_) => return SyscallAction::ReturnBsdError(Errno::Efault.code()),
-                };
-                if cur_qword != frame.arg2_rdx {
-                    return SyscallAction::ReturnToUser(0);
-                }
-            } else {
-                let expected = frame.arg2_rdx as u32;
-                let cur_word = match proc.task.vm.lock().read_user_bytes(uaddr, 4) {
-                    Ok(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                    Err(_) => return SyscallAction::ReturnBsdError(Errno::Efault.code()),
-                };
-                if cur_word != expected {
-                    return SyscallAction::ReturnToUser(0);
-                }
-            }
-            let deadline_ns = if matches!(decoded, XnuSyscall::UnixBsd(SYS_ULOCK_WAIT2_BSD)) {
-                if frame.arg3_r10 > 0 {
-                    Some(monotonic_ns().saturating_add(frame.arg3_r10))
-                } else {
-                    None
-                }
-            } else {
-                let us = frame.arg3_r10 as u32 as u64;
-                if us > 0 {
-                    Some(monotonic_ns().saturating_add(us.saturating_mul(1_000)))
-                } else {
-                    None
-                }
-            };
-            let key = resolve_ulock_key(&proc, op_flags, uaddr);
-            let gs_now = current_syscall_user_gs_base();
-            let cr3 = proc.cr3_phys();
-            let saved = frame.to_saved_ring3_context(0, cr3, gs_now);
-
-            let mut g = GLOBAL_PREEMPT_SCHED.lock();
-            let Some(sched) = g.as_mut() else {
-                return SyscallAction::ReturnToUser(0);
-            };
-            let cur = sched.current_idx;
-            if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
-                sched.tasks[cur].ctx = saved;
-                sched.tasks[cur].state = SchedProcState::BlockedUlock {
-                    key,
-                    deadline_ns,
-                    no_errno,
-                };
-                sched.current_idx = next_idx;
-                sched.tasks[next_idx].state = SchedProcState::Running;
-                sched.context_switches += 1;
-                return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
-            }
-            return SyscallAction::ReturnToUser(0);
+            return handle_ulock_wait(
+                frame,
+                matches!(decoded, XnuSyscall::UnixBsd(SYS_ULOCK_WAIT2_BSD)),
+            );
         }
         XnuSyscall::UnixBsd(SYS_ULOCK_WAKE) => {
-            let proc = {
-                let mut g = GLOBAL_PREEMPT_SCHED.lock();
-                let Some(sched) = g.as_mut() else {
-                    return SyscallAction::ReturnBsdError(Errno::Esrch.code());
-                };
-                sched.stats.bsd_syscalls += 1;
-                let cur = sched.current_idx;
-                sched.tasks[cur].syscalls_made += 1;
-                Arc::clone(&sched.tasks[cur].proc)
-            };
-            let op_flags = frame.arg0_rdi;
-            let uaddr = frame.arg1_rsi;
-            let wake_all = (op_flags & 0x100) != 0;
-            let key = resolve_ulock_key(&proc, op_flags, uaddr);
-            let mut g = GLOBAL_PREEMPT_SCHED.lock();
-            if let Some(sched) = g.as_mut() {
-                for t in &mut sched.tasks {
-                    if matches!(t.state, SchedProcState::BlockedUlock { key: k, .. } if k == key) {
-                        t.ctx.rax = 0;
-                        t.ctx.rflags &= !1u64;
-                        t.state = SchedProcState::Ready;
-                        if !wake_all {
-                            break;
-                        }
-                    }
-                }
-            }
-            return SyscallAction::ReturnToUser(0);
+            return handle_ulock_wake(frame);
         }
         _ => {}
     }

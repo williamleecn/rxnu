@@ -12,7 +12,7 @@
 
 use super::{SchedProcState, ScheduledProcess, SchedulerInner};
 use crate::errno::Errno;
-use crate::kqueue::{KeventQosWire, EVFILT_MACHPORT, MACH_RCV_MSG_FFLAG};
+use crate::kqueue::{KeventQosWire, KqueueInstance, EVFILT_MACHPORT, EV_DISPATCH, MACH_RCV_MSG_FFLAG};
 use crate::proc::BsdProcess;
 use crate::psynch_consts::*;
 use alloc::collections::VecDeque;
@@ -72,7 +72,8 @@ fn decode_wq_qos_and_overcommit(raw_prio: i32) -> (u64, u64) {
 
 fn materialize_worker_machport_kevents(
     proc: &Arc<BsdProcess>,
-    ready: &mut [KeventQosWire],
+    kq: &KqueueInstance,
+    ready: &mut Vec<KeventQosWire>,
     msg_data_va: u64,
 ) {
     let mut cursor = msg_data_va;
@@ -137,8 +138,14 @@ fn materialize_worker_machport_kevents(
                     ev.fflags = rxnu_mach::kmsg::MACH_RCV_TOO_LARGE;
                 }
             }
+        } else {
+            if (ev.flags & EV_DISPATCH) != 0 {
+                kq.set_knote_enabled(EVFILT_MACHPORT, ev.ident, true);
+            }
+            ev.filter = 0;
         }
     }
+    ready.retain(|ev| ev.filter != 0);
 }
 
 impl SchedulerInner {
@@ -149,22 +156,28 @@ impl SchedulerInner {
 
     pub fn earliest_workq_timer_deadline_ns(&self) -> Option<u64> {
         let mut best: Option<u64> = None;
+        let mut seen_pids = Vec::new();
         for t in &self.tasks {
-            if !t.is_main_thread || matches!(t.state, SchedProcState::Exited(_)) {
+            if matches!(t.state, SchedProcState::Exited(_)) || seen_pids.contains(&t.proc.pid) {
                 continue;
             }
+            seen_pids.push(t.proc.pid);
             if !t.proc.task.is_single_user_null_bootstrap() {
                 continue;
             }
             if t.proc.pthread_reg.lock().wqthread == 0 {
                 continue;
             }
-            if let Some(d) = t.proc.workq_kqueue.lock().earliest_timer_deadline_ns() {
-                best = Some(best.map_or(d, |cur| cur.min(d)));
-            }
-            for kq in t.proc.workloop_kqueues.lock().values() {
-                if let Some(d) = kq.earliest_timer_deadline_ns() {
+            if !self.is_workq_kevent_currently_owned(t.proc.pid) {
+                if let Some(d) = t.proc.workq_kqueue.lock().earliest_timer_deadline_ns() {
                     best = Some(best.map_or(d, |cur| cur.min(d)));
+                }
+            }
+            for (&kqid, kq) in t.proc.workloop_kqueues.lock().iter() {
+                if !self.is_workloop_currently_owned(t.proc.pid, kqid) {
+                    if let Some(d) = kq.earliest_timer_deadline_ns() {
+                        best = Some(best.map_or(d, |cur| cur.min(d)));
+                    }
                 }
             }
         }
@@ -415,9 +428,14 @@ impl SchedulerInner {
                 .get(&self.tasks[worker_idx].tid)
                 .map(|s| s.msg_data_va)
                 .unwrap_or(0);
-            materialize_worker_machport_kevents(proc, &mut ready, msg_data_va);
-            let mode_flags =
-                WQ_FLAG_THREAD_WORKLOOP | WQ_FLAG_THREAD_OVERCOMMIT | WQ_THREAD_QOS_USER_INITIATED;
+            materialize_worker_machport_kevents(proc, &kq, &mut ready, msg_data_va);
+            if ready.is_empty() {
+                continue;
+            }
+            let mode_flags = WQ_FLAG_THREAD_WORKLOOP
+                | WQ_FLAG_THREAD_KEVENT
+                | WQ_FLAG_THREAD_OVERCOMMIT
+                | WQ_THREAD_QOS_USER_INITIATED;
             if self.arm_workq_upcall(
                 worker_idx,
                 wqthread_rip,
@@ -450,7 +468,10 @@ impl SchedulerInner {
                         .get(&self.tasks[worker_idx].tid)
                         .map(|s| s.msg_data_va)
                         .unwrap_or(0);
-                    materialize_worker_machport_kevents(proc, &mut ready, msg_data_va);
+                    materialize_worker_machport_kevents(proc, &wq_kq, &mut ready, msg_data_va);
+                    if ready.is_empty() {
+                        return woken;
+                    }
                     let mode_flags = WQ_FLAG_THREAD_KEVENT | WQ_THREAD_QOS_USER_INITIATED;
                     if self.arm_workq_upcall(
                         worker_idx,
@@ -497,16 +518,17 @@ impl SchedulerInner {
 
     /// Pumps workqueues across all live native `libdispatch` processes.
     pub fn pump_all_workqueues(&mut self) -> usize {
-        let procs: Vec<Arc<BsdProcess>> = self
-            .tasks
-            .iter()
-            .filter(|t| {
-                t.is_main_thread
-                    && !matches!(t.state, SchedProcState::Exited(_))
-                    && t.proc.task.is_single_user_null_bootstrap()
-            })
-            .map(|t| Arc::clone(&t.proc))
-            .collect();
+        let mut seen_pids = Vec::new();
+        let mut procs: Vec<Arc<BsdProcess>> = Vec::new();
+        for t in &self.tasks {
+            if !matches!(t.state, SchedProcState::Exited(_))
+                && t.proc.task.is_single_user_null_bootstrap()
+                && !seen_pids.contains(&t.proc.pid)
+            {
+                seen_pids.push(t.proc.pid);
+                procs.push(Arc::clone(&t.proc));
+            }
+        }
         let mut total = 0usize;
         for p in procs {
             total += self.pump_process_workqueues(&p);
@@ -587,14 +609,58 @@ impl SchedulerInner {
                             _ => Some(Arc::clone(&proc.workq_kqueue.lock())),
                         };
                         if let Some(kq) = target_kq {
-                            let fds_guard = proc.fds.lock();
-                            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                            let _ = kq.process_qos_with_fd_poll(
-                                &proc.task.ipc.lock(),
-                                Some(&poll_cb),
-                                &changes,
-                                0,
-                            );
+                            let err_ready = {
+                                let fds_guard = proc.fds.lock();
+                                let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                                let vm_read_cb = |uaddr: u64| -> Option<u64> {
+                                    proc.task
+                                        .vm
+                                        .lock()
+                                        .read_user_bytes(uaddr, 8)
+                                        .ok()
+                                        .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
+                                };
+                                kq.process_qos_full(
+                                    &proc.task.ipc.lock(),
+                                    Some(&poll_cb),
+                                    Some(&vm_read_cb),
+                                    &changes,
+                                    WQ_KEVENT_LIST_LEN,
+                                    true,
+                                )
+                            };
+                            if !err_ready.is_empty() {
+                                let wqthread_rip = proc.pthread_reg.lock().wqthread;
+                                let (re_owner, re_kqid, re_flags) = match prev_owner {
+                                    WorkqOwner::Workloop(kqid) => (
+                                        WorkqOwner::Workloop(kqid),
+                                        kqid,
+                                        WQ_FLAG_THREAD_WORKLOOP
+                                            | WQ_FLAG_THREAD_KEVENT
+                                            | WQ_FLAG_THREAD_OVERCOMMIT
+                                            | WQ_THREAD_QOS_USER_INITIATED,
+                                    ),
+                                    _ => (
+                                        WorkqOwner::WorkqKevent,
+                                        0,
+                                        WQ_FLAG_THREAD_KEVENT | WQ_THREAD_QOS_USER_INITIATED,
+                                    ),
+                                };
+                                if wqthread_rip != 0
+                                    && self.arm_workq_upcall(
+                                        cur,
+                                        wqthread_rip,
+                                        re_owner,
+                                        re_kqid,
+                                        Some(&err_ready),
+                                        re_flags,
+                                    )
+                                {
+                                    self.tasks[cur].state = SchedProcState::Running;
+                                    self.context_switches += 1;
+                                    return SyscallAction::SwitchToRing3Context(self.tasks[cur].ctx);
+                                }
+                            }
                         }
                     }
                 }

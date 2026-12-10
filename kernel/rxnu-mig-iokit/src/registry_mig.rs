@@ -584,10 +584,9 @@ impl IokitMigServer {
                 .encode(&mut out);
                 out.extend_from_slice(&NDR_RECORD_X86_64);
                 out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-                out.extend_from_slice(&0u32.to_le_bytes()); // 8-byte alignment pad for `uint64_t state`
-                out.extend_from_slice(&6u64.to_le_bytes()); // state = Registered | Matched
+                // Apple Mach MIG `#pragma pack(4)` layout: `Head(24) + NDR(8) + RetCode(4) + state(8) + busy(4) + accum(8) = 56B`!
+                out.extend_from_slice(&6u64.to_le_bytes()); // kIOServiceRegisteredState(2) | kIOServiceMatchedState(4)
                 out.extend_from_slice(&0u32.to_le_bytes()); // busy_state = 0
-                out.extend_from_slice(&0u32.to_le_bytes()); // 8-byte alignment pad
                 out.extend_from_slice(&0u64.to_le_bytes()); // accumulated_busy_time = 0
                 finalize_mach_msg_size(&mut out);
                 Ok(out)

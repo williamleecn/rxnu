@@ -465,8 +465,10 @@ impl XnuSyscallRouter {
                 let cwd = proc.cwd.lock().clone();
                 let norm = resolve_cwd_path(&cwd, &raw_path)?;
                 let info = proc.vfs.stat_path_ex(&norm, follow_leaf)?;
+                let dev_id = proc.vfs.fast_fsid0_for_path(&norm);
                 let wire = encode_darwin_stat64_info(
                     info,
+                    dev_id,
                     proc.euid.load(Ordering::Acquire),
                     proc.egid.load(Ordering::Acquire),
                 );
@@ -491,8 +493,10 @@ impl XnuSyscallRouter {
                     (flag & (AT_SYMLINK_NOFOLLOW_DARWIN | AT_SYMLINK_NOFOLLOW_ANY_DARWIN)) == 0;
                 let norm = resolve_dirfd_path(proc, dirfd, &raw_path)?;
                 let info = proc.vfs.stat_path_ex(&norm, follow_leaf)?;
+                let dev_id = proc.vfs.fast_fsid0_for_path(&norm);
                 let wire = encode_darwin_stat64_info(
                     info,
+                    dev_id,
                     proc.euid.load(Ordering::Acquire),
                     proc.egid.load(Ordering::Acquire),
                 );
@@ -506,9 +510,17 @@ impl XnuSyscallRouter {
             SYS_FSTAT64 | SYS_FSTAT64_EXTENDED | SYS_FSTAT | SYS_FSTAT_EXTENDED => {
                 let fd = frame.arg0_rdi as i32;
                 let stat_va = frame.arg1_rsi;
-                let info = proc.fds.lock().stat_fd_ex(fd)?;
+                let (info, fd_path_opt) = {
+                    let fds = proc.fds.lock();
+                    let inf = fds.stat_fd_ex(fd)?;
+                    (inf, fds.get_fd_path(fd).ok())
+                };
+                let dev_id = proc
+                    .vfs
+                    .fast_fsid0_for_path(fd_path_opt.as_deref().unwrap_or("/"));
                 let wire = encode_darwin_stat64_info(
                     info,
+                    dev_id,
                     proc.euid.load(Ordering::Acquire),
                     proc.egid.load(Ordering::Acquire),
                 );
@@ -567,37 +579,63 @@ impl XnuSyscallRouter {
                 Ok(max_items as i64)
             }
 
-            SYS_GETATTRLIST => {
-                let raw_path = proc
+            SYS_GETATTRLIST | SYS_FGETATTRLIST | SYS_GETATTRLISTAT => {
+                let (norm, alist_va, buf_va, buf_sz, opts) = if num == SYS_GETATTRLIST {
+                    let rp = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_cstring(frame.arg0_rdi, 1024)
+                        .map_err(Errno::from_kern_return)?;
+                    let cwd = proc.cwd.lock().clone();
+                    (
+                        resolve_cwd_path(&cwd, &rp)?,
+                        frame.arg1_rsi,
+                        frame.arg2_rdx,
+                        frame.arg3_r10 as usize,
+                        frame.arg4_r8,
+                    )
+                } else if num == SYS_FGETATTRLIST {
+                    (
+                        proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?,
+                        frame.arg1_rsi,
+                        frame.arg2_rdx,
+                        frame.arg3_r10 as usize,
+                        frame.arg4_r8,
+                    )
+                } else {
+                    let dirfd = frame.arg0_rdi as i32;
+                    let rp = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_cstring(frame.arg1_rsi, 1024)
+                        .map_err(Errno::from_kern_return)?;
+                    (
+                        resolve_dirfd_path(proc, dirfd, &rp)?,
+                        frame.arg2_rdx,
+                        frame.arg3_r10,
+                        frame.arg4_r8 as usize,
+                        frame.arg5_r9,
+                    )
+                };
+                let raw_al = proc
                     .task
                     .vm
                     .lock()
-                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .read_user_bytes(alist_va, crate::vfs::attrlist::AttrListReq::SIZE)
                     .map_err(Errno::from_kern_return)?;
-                let opts = frame.arg4_r8 as u32;
-                let follow = (opts & 0x1) == 0; // FSOPT_NOFOLLOW = 1
-                let cwd = proc.cwd.lock().clone();
-                let norm = resolve_cwd_path(&cwd, &raw_path)?;
-                let _ = proc.vfs.stat_path_ex(&norm, follow)?;
-                Err(Errno::Enotsup)
-            }
-            SYS_FGETATTRLIST => {
-                let _ = proc.fds.lock().stat_fd_ex(frame.arg0_rdi as i32)?;
-                Err(Errno::Enotsup)
-            }
-            SYS_GETATTRLISTAT => {
-                let dirfd = frame.arg0_rdi as i32;
-                let raw_path = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_cstring(frame.arg1_rsi, 1024)
-                    .map_err(Errno::from_kern_return)?;
-                let opts = frame.arg5_r9 as u32;
-                let follow = (opts & 0x1) == 0;
-                let norm = resolve_dirfd_path(proc, dirfd, &raw_path)?;
-                let _ = proc.vfs.stat_path_ex(&norm, follow)?;
-                Err(Errno::Enotsup)
+                let alp = crate::vfs::attrlist::AttrListReq::decode(&raw_al)?;
+                let packed = proc.vfs.pack_getattrlist_for_path(&norm, &alp, buf_sz, opts)?;
+                let copy_len = buf_sz.min(packed.len());
+                if copy_len > 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(buf_va, &packed[..copy_len])
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(0)
             }
             SYS_SETATTRLIST => {
                 let raw_path = proc
@@ -629,7 +667,31 @@ impl XnuSyscallRouter {
                 let _ = proc.vfs.stat_path_ex(&norm, follow)?;
                 Ok(0)
             }
-            SYS_GETATTRLISTBULK => Err(Errno::Enotsup),
+            SYS_GETATTRLISTBULK => {
+                let dirfd = frame.arg0_rdi as i32;
+                let raw_al = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(frame.arg1_rsi, crate::vfs::attrlist::AttrListReq::SIZE)
+                    .map_err(Errno::from_kern_return)?;
+                let alp = crate::vfs::attrlist::AttrListReq::decode(&raw_al)?;
+                let buf_va = frame.arg2_rdx;
+                let buf_sz = frame.arg3_r10 as usize;
+                let opts = frame.arg4_r8;
+                let (packed, count) = proc
+                    .fds
+                    .lock()
+                    .read_getattrlistbulk(dirfd, &alp, buf_sz, opts)?;
+                if !packed.is_empty() {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(buf_va, &packed)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(count as i64)
+            }
 
             SYS_GETXATTR | SYS_FGETXATTR => {
                 let path = if num == SYS_GETXATTR {

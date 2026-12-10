@@ -9,8 +9,8 @@ pub(super) fn rotate_regular_file_cache_id(cache_id: &AtomicU64) {
 }
 
 pub struct FdTable {
-    vfs: Arc<RamFs>,
-    table: BTreeMap<i32, FdEntry>,
+    pub(super) vfs: Arc<RamFs>,
+    pub(super) table: BTreeMap<i32, FdEntry>,
 }
 
 impl FdTable {

@@ -38,6 +38,8 @@ mod fd_table;
 mod open_file;
 pub mod posix_shm;
 pub mod tty_sshd;
+pub mod attrlist;
+pub mod attrlist_consts;
 pub mod xattr_firmlink;
 mod types;
 pub use posix_shm::PosixShmObject;

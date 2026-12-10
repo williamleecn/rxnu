@@ -317,12 +317,9 @@ impl XnuSyscallRouter {
                             .unwrap_or(0);
                         (da_ptr, da_val, fl)
                     };
-                    // KEVENT_FLAG_ERROR_EVENTS (0x0002): register changes only, return 0 when all changes succeed!
-                    let nevents = if (kevent_flags & 0x0002) != 0 {
-                        0
-                    } else {
-                        (frame.arg4_r8 as usize).min(64)
-                    };
+                    let error_events_only =
+                        (kevent_flags & crate::kqueue::KEVENT_FLAG_ERROR_EVENTS) != 0;
+                    let nevents = (frame.arg4_r8 as usize).min(64);
 
                     let kq = if num == SYS_KEVENT_ID {
                         let wl_id = frame.arg0_rdi;
@@ -362,11 +359,21 @@ impl XnuSyscallRouter {
                     let mut ready = {
                         let fds_guard = proc.fds.lock();
                         let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                        kq.process_qos_with_fd_poll(
+                        let vm_read_cb = |uaddr: u64| -> Option<u64> {
+                            proc.task
+                                .vm
+                                .lock()
+                                .read_user_bytes(uaddr, 8)
+                                .ok()
+                                .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
+                        };
+                        kq.process_qos_full(
                             &proc.task.ipc.lock(),
                             Some(&poll_cb),
+                            Some(&vm_read_cb),
                             &changes,
                             nevents,
+                            error_events_only,
                         )
                     };
                     let mut data_cursor = data_out_va;
@@ -444,10 +451,14 @@ impl XnuSyscallRouter {
                                             ev.fflags = rxnu_mach::kmsg::MACH_RCV_TOO_LARGE;
                                         }
                                     }
+                                } else if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {
+                                    kq.set_knote_enabled(crate::kqueue::EVFILT_MACHPORT, ev.ident, true);
+                                    ev.filter = 0;
                                 }
                             }
                         }
                     }
+                    ready.retain(|ev| ev.filter != 0);
                     if data_avail_ptr != 0 {
                         let _ = proc
                             .task

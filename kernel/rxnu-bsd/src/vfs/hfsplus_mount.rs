@@ -45,6 +45,23 @@ fn is_overlay_free_canonical_hfs_candidate(
     !map.contains_key(path)
 }
 
+fn is_whiteout_path(whiteouts: &alloc::collections::BTreeSet<String>, path: &str) -> bool {
+    if whiteouts.contains(path) {
+        return true;
+    }
+    let mut cur = path;
+    while let Some(slash) = cur.rfind('/') {
+        if slash == 0 {
+            break;
+        }
+        cur = &cur[..slash];
+        if whiteouts.contains(cur) {
+            return true;
+        }
+    }
+    false
+}
+
 impl RamFs {
     /// Mounts an Apple TN1150 `HfsPlusVolume` as the live root filesystem (`/`), removing the
     /// boot-time empty `/tmp` placeholder directory when the HFS+ root volume provides the standard
@@ -142,7 +159,7 @@ impl RamFs {
                     VfsEntry::Symlink { target, .. } => Some(target.clone()),
                     _ => None,
                 }
-            } else if !cand.starts_with("/dev/") && !whiteouts.contains(&cand) {
+            } else if !cand.starts_with("/dev/") && !is_whiteout_path(&whiteouts, &cand) {
                 if let Some(ref hfs) = hfs_opt {
                     hfs.readlink(&cand).ok()
                 } else {
@@ -185,7 +202,7 @@ impl RamFs {
     }
 
     pub(super) fn lookup_hfs_fallback(&self, norm_path: &str) -> Option<VfsEntry> {
-        if norm_path.starts_with("/dev/") || self.hfs_whiteouts.lock().contains(norm_path) {
+        if norm_path.starts_with("/dev/") || is_whiteout_path(&self.hfs_whiteouts.lock(), norm_path) {
             return None;
         }
         let hfs = self.hfs_root.lock().clone()?;
@@ -208,7 +225,7 @@ impl RamFs {
     }
 
     pub(super) fn stat_hfs_fallback(&self, norm_path: &str) -> Option<VfsStatInfo> {
-        if norm_path.starts_with("/dev/") || self.hfs_whiteouts.lock().contains(norm_path) {
+        if norm_path.starts_with("/dev/") || is_whiteout_path(&self.hfs_whiteouts.lock(), norm_path) {
             return None;
         }
         let hfs = self.hfs_root.lock().clone()?;
@@ -236,13 +253,16 @@ impl RamFs {
             return;
         };
         let whiteouts = self.hfs_whiteouts.lock();
+        if is_whiteout_path(&whiteouts, norm_dir) {
+            return;
+        }
         for ent in entries {
             let child_full = if norm_dir == "/" {
                 format!("/{}", ent.name)
             } else {
                 format!("{}/{}", norm_dir, ent.name)
             };
-            if whiteouts.contains(&child_full) {
+            if is_whiteout_path(&whiteouts, &child_full) {
                 continue;
             }
             seen.entry(ent.name).or_insert((ent.dtype, ent.size));

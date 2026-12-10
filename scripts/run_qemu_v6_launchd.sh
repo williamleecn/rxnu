@@ -38,7 +38,7 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v7.0.0 GA Kernel ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v7.1.0 (M41) Kernel ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
@@ -272,12 +272,21 @@ GUEST_CMDS
         "APPLE_SSHD_CONFIG_HOSTKEY_OK=1" \
         "Identifier=com.apple.ls" \
         "IOSurfaceRoot" \
+        "registered, matched, active" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
             exit 1
         fi
     done
+    if grep -q "getattrlist failed" "${OUT_LOG}"; then
+        echo "ERROR: Unexpected getattrlist failure in df output!" >&2
+        exit 1
+    fi
+    if grep -q "can't obtain state" "${OUT_LOG}"; then
+        echo "ERROR: Unexpected ioreg MIG 2856 state failure!" >&2
+        exit 1
+    fi
     echo "=== ALL V6 LIVE LAUNCHD + SHELL + CURL HTTPS TLS 1.3 CHECKS VERIFIED! ==="
     exit 0
 fi

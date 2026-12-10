@@ -527,7 +527,8 @@ impl BsdProcess {
             }
         }
 
-        // Legacy RXNU synthetic `MH_DYLINKER` / kernel pre-linking path (preserves M4–M22 100% untouched!)
+        // Legacy RXNU synthetic `MH_DYLINKER` / kernel pre-linking path: enforce full-image code-page SHA-256!
+        let _ = self.code_sig.lock().verify_all_source_pages(&raw_exe_source)?;
         self.task.set_single_user_null_bootstrap(false);
         let raw_exe_arc = self.vfs.read_file_bytes(&resolved_exec)?;
         let exe_bytes = unwrap_fat_macho_bytes(&raw_exe_arc)?;
@@ -691,10 +692,25 @@ impl BsdProcess {
             argv
         };
 
+        let verified_exe_src = crate::codesign::MachOCodeSignature::wrap_verified_source(
+            Arc::clone(exe_source),
+            &self.code_sig.lock(),
+        );
+        let verified_dyld_src = if let Some(ref dyld_cs) =
+            crate::codesign::MachOCodeSignature::extract_from_source(dyld_source, true)
+        {
+            crate::codesign::MachOCodeSignature::wrap_verified_source(
+                Arc::clone(dyld_source),
+                dyld_cs,
+            )
+        } else {
+            Arc::clone(dyld_source)
+        };
         let mut vm = self.task.vm.lock();
-        let loaded_exe = map_macho64_lazy_from_source(exe_source, parsed_exe, &mut vm, exe_slide)?;
+        let loaded_exe =
+            map_macho64_lazy_from_source(&verified_exe_src, parsed_exe, &mut vm, exe_slide)?;
         let loaded_dyld =
-            map_macho64_lazy_from_source(dyld_source, parsed_dyld, &mut vm, dyld_slide)?;
+            map_macho64_lazy_from_source(&verified_dyld_src, parsed_dyld, &mut vm, dyld_slide)?;
         let entry_rip = loaded_dyld.direct_entry_rip.ok_or(Errno::Enoexec)?;
 
         let initial_user_rsp = build_xnu_lazy_execve_stack_at(

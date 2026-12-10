@@ -354,6 +354,25 @@ impl RamFs {
     }
 
     /// Selects the most specific `VfsMountStatEntry` matching `path` (including Firmlink Data paths!).
+    /// Zero-allocation, lock-free device ID (`st_dev` / `f_fsid.val[0]`) lookup matching `statfs_for_path`.
+    pub fn fast_fsid0_for_path(&self, raw_path: &str) -> i32 {
+        if raw_path == "/dev" || raw_path.starts_with("/dev/") {
+            return 0x0200_0001;
+        }
+        if self.has_data_volume_firmlinks()
+            && (raw_path == DATA_VOLUME_MOUNT_POINT
+                || raw_path.starts_with("/System/Volumes/Data/")
+                || map_canonical_to_nofirmlink_data_path(raw_path).is_some())
+        {
+            return 0x0100_0010;
+        }
+        if self.mounted_hfsplus_root().is_some() {
+            0x0100_0002
+        } else {
+            0x0100_0001
+        }
+    }
+
     pub fn statfs_for_path(&self, raw_path: &str) -> VfsMountStatEntry {
         let entries = self.active_mount_entries();
         if self.has_data_volume_firmlinks()
