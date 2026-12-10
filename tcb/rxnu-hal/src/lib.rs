@@ -92,7 +92,7 @@ pub fn bootstrap_and_enter(
 ) -> ! {
     console::init_serial();
     kprintln!("================================================================");
-    kprintln!(" RXNU (x86_64) Framekernel -- v6.3.0 (M38) TCB Bootstrap (`rxnu-hal`)");
+    kprintln!(" RXNU (x86_64) Framekernel -- v6.4.0 (M39) TCB Bootstrap (`rxnu-hal`)");
     kprintln!("================================================================");
 
     if !boot_info.is_valid() {

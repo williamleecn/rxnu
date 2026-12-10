@@ -22,7 +22,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rxnu_hal::mm::PAGE_SIZE;
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::{FilePageSource, MachTaskContext, TaskVmSpace, VmProt};
@@ -85,7 +85,9 @@ pub struct BsdProcess {
     pub cmdline_args: Arc<IrqSpinLock<Vec<String>>>,
     pub shared_region: IrqSpinLock<SharedRegionState>,
     pub pgid: Arc<AtomicU32>,
-    pub sid: AtomicU32,
+    pub sid: Arc<AtomicU32>,
+    pub is_session_leader: AtomicBool,
+    pub ctty_dev: IrqSpinLock<Option<String>>,
     pub cthread_tls_base: IrqSpinLock<u64>,
     pub pthread_reg: IrqSpinLock<PthreadRegistration>,
     pub user_stack_top: AtomicU64,
@@ -130,6 +132,7 @@ impl BsdProcess {
         let euid = Arc::new(AtomicU32::new(uid));
         let gid = Arc::new(AtomicU32::new(init_gid));
         let pgid = Arc::new(AtomicU32::new(pid));
+        let sid = Arc::new(AtomicU32::new(pid));
         let comm = Arc::new(IrqSpinLock::new(format!("proc-{}", pid)));
         let exec_path = Arc::new(IrqSpinLock::new(String::new()));
         let cmdline_args = Arc::new(IrqSpinLock::new(Vec::new()));
@@ -140,6 +143,7 @@ impl BsdProcess {
             Arc::clone(&euid),
             Arc::clone(&gid),
             Arc::clone(&pgid),
+            Arc::clone(&sid),
             Arc::clone(&comm),
             Arc::clone(&exec_path),
             Arc::clone(&cmdline_args),
@@ -168,7 +172,9 @@ impl BsdProcess {
             vfs,
             shared_region: IrqSpinLock::new(SharedRegionState::default()),
             pgid,
-            sid: AtomicU32::new(pid),
+            sid,
+            is_session_leader: AtomicBool::new(false),
+            ctty_dev: IrqSpinLock::new(None),
             cthread_tls_base: IrqSpinLock::new(0),
             pthread_reg: IrqSpinLock::new(PthreadRegistration::default()),
             user_stack_top: AtomicU64::new(USER_STACK_TOP_X86_64),
@@ -275,13 +281,15 @@ impl BsdProcess {
         let child_comm = Arc::new(IrqSpinLock::new(self.comm.lock().clone()));
         let child_exec = Arc::new(IrqSpinLock::new(self.exec_path.lock().clone()));
         let child_argv = Arc::new(IrqSpinLock::new(self.cmdline_args.lock().clone()));
-        let child_sid = self.sid.load(Ordering::Acquire);
+        let child_sid = Arc::new(AtomicU32::new(self.sid.load(Ordering::Acquire)));
+        let cloned_ctty = self.ctty_dev.lock().clone();
         self.vfs.register_process_meta(
             child_pid,
             self.pid,
             Arc::clone(&child_euid),
             Arc::clone(&child_gid),
             Arc::clone(&child_pgid),
+            Arc::clone(&child_sid),
             Arc::clone(&child_comm),
             Arc::clone(&child_exec),
             Arc::clone(&child_argv),
@@ -311,7 +319,9 @@ impl BsdProcess {
             cmdline_args: child_argv,
             shared_region: IrqSpinLock::new(cloned_sr),
             pgid: child_pgid,
-            sid: AtomicU32::new(child_sid),
+            sid: child_sid,
+            is_session_leader: AtomicBool::new(false),
+            ctty_dev: IrqSpinLock::new(cloned_ctty),
             cthread_tls_base: IrqSpinLock::new(cloned_tls),
             pthread_reg: IrqSpinLock::new(cloned_pth),
             user_stack_top: AtomicU64::new(cloned_ustack),

@@ -4,8 +4,8 @@
 
 use crate::errno::{BsdResult, Errno};
 use crate::ipc_tty::{
-    DarwinTermios, TIOCGETA, TIOCGPGRP, TIOCGWINSZ, TIOCSETA, TIOCSETAF, TIOCSETAW, TIOCSPGRP,
-    TIOCSWINSZ,
+    DarwinTermios, TIOCCBRK, TIOCDRAIN, TIOCFLUSH, TIOCGETA, TIOCGETD, TIOCGPGRP, TIOCGWINSZ,
+    TIOCNOTTY, TIOCPKT, TIOCSBRK, TIOCSETA, TIOCSETAF, TIOCSETAW, TIOCSETD, TIOCSPGRP, TIOCSWINSZ,
 };
 use crate::kqueue::{KqueueInstance, Kevent64Wire, KeventQosWire, KeventWire};
 use crate::proc::{BsdProcess, PthreadRegistration};

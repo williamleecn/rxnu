@@ -37,6 +37,7 @@ mod hfsplus_mount;
 mod fd_table;
 mod open_file;
 pub mod posix_shm;
+pub mod tty_sshd;
 pub mod xattr_firmlink;
 mod types;
 pub use posix_shm::PosixShmObject;
@@ -57,6 +58,10 @@ pub struct RamFs {
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
+    pub console_pty: Arc<PtyPair>,
+    pub vt0_pty: Arc<PtyPair>,
+    hid_kbd_state: IrqSpinLock<tty_sshd::HidKeyboardState>,
+    vt_capture: IrqSpinLock<Vec<u8>>,
     next_pty_index: AtomicU32,
     pub default_hid: Arc<HidEventQueue>,
     pub net_stack: Arc<NetStack>,
@@ -78,6 +83,8 @@ pub struct RamFs {
 impl RamFs {
     pub fn new(echo_to_serial: bool) -> Arc<Self> {
         let pty0 = PtyPair::new_with_index(0);
+        let console_pty = PtyPair::new_with_geometry(998, 25, 80, 0, 0);
+        let vt0_pty = PtyPair::new_with_geometry(999, 49, 160, 1280, 800);
         let hid = HidEventQueue::new();
         let net_stack = Arc::new(NetStack::new(
             [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
@@ -95,6 +102,7 @@ impl RamFs {
         );
         init.insert(String::from("/dev/console"), VfsEntry::CharConsole);
         init.insert(String::from("/dev/tty"), VfsEntry::CharConsole);
+        init.insert(String::from("/dev/ttyv0"), VfsEntry::VtConsole(Arc::clone(&vt0_pty)));
         init.insert(String::from("/dev/null"), VfsEntry::CharNull);
         init.insert(String::from("/dev/zero"), VfsEntry::CharZero);
         init.insert(String::from("/dev/urandom"), VfsEntry::CharRandom);
@@ -119,6 +127,10 @@ impl RamFs {
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
+            console_pty,
+            vt0_pty,
+            hid_kbd_state: IrqSpinLock::new(tty_sshd::HidKeyboardState::default()),
+            vt_capture: IrqSpinLock::new(Vec::new()),
             next_pty_index: AtomicU32::new(0),
             default_hid: hid,
             net_stack,
@@ -200,6 +212,7 @@ impl RamFs {
         uid: Arc<AtomicU32>,
         gid: Arc<AtomicU32>,
         pgid: Arc<AtomicU32>,
+        sid: Arc<AtomicU32>,
         comm: Arc<IrqSpinLock<String>>,
         exec_path: Arc<IrqSpinLock<String>>,
         argv: Arc<IrqSpinLock<Vec<String>>>,
@@ -214,6 +227,7 @@ impl RamFs {
             RegisteredProcMeta {
                 ppid: AtomicU32::new(ppid),
                 pgid,
+                sid,
                 uid,
                 gid,
                 comm,
@@ -554,6 +568,24 @@ impl RamFs {
         }
         m.pgid.store(new_pgid, Ordering::Release);
         Ok(())
+    }
+
+    pub fn get_pid_pgid(&self, target_pid: u32) -> BsdResult<u32> {
+        let g = self.proc_signals.lock();
+        let m = g.get(&target_pid).ok_or(Errno::Esrch)?;
+        if m.sigs.strong_count() == 0 {
+            return Err(Errno::Esrch);
+        }
+        Ok(m.pgid.load(Ordering::Acquire))
+    }
+
+    pub fn get_pid_sid(&self, target_pid: u32) -> BsdResult<u32> {
+        let g = self.proc_signals.lock();
+        let m = g.get(&target_pid).ok_or(Errno::Esrch)?;
+        if m.sigs.strong_count() == 0 {
+            return Err(Errno::Esrch);
+        }
+        Ok(m.sid.load(Ordering::Acquire))
     }
 
     pub fn signal_process_group(&self, target_pgid: u32, signo: u32) -> BsdResult<usize> {

@@ -515,7 +515,58 @@ impl XnuSyscallRouter {
                         return Ok(0);
                     }
                     TIOCSCTTY => {
+                        let (pty_opt, dev_path) = {
+                            let fg = proc.fds.lock();
+                            (fg.get_tty_pty(fd)?, fg.get_fd_path(fd).ok())
+                        };
+                        if let Some(pty) = pty_opt {
+                            pty.set_controlling_session(
+                                proc.sid.load(Ordering::Acquire),
+                                proc.pgid.load(Ordering::Acquire),
+                            );
+                        }
+                        *proc.ctty_dev.lock() = dev_path;
+                        return Ok(0);
+                    }
+                    TIOCNOTTY => {
+                        let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
+                        if let Some(pty) = pty_opt {
+                            pty.clear_controlling_session(proc.sid.load(Ordering::Acquire));
+                        }
+                        *proc.ctty_dev.lock() = None;
+                        return Ok(0);
+                    }
+                    TIOCFLUSH => {
+                        let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
+                        let rw = if arg_uptr != 0 {
+                            let raw = proc
+                                .task
+                                .vm
+                                .lock()
+                                .read_user_bytes(arg_uptr, 4)
+                                .map_err(Errno::from_kern_return)?;
+                            i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                        } else {
+                            0
+                        };
+                        if let Some(pty) = pty_opt {
+                            pty.flush_queues(rw);
+                        }
+                        return Ok(0);
+                    }
+                    TIOCDRAIN | TIOCSBRK | TIOCCBRK | TIOCSETD | TIOCPKT => {
                         let _ = proc.fds.lock().get_tty_pty(fd)?;
+                        return Ok(0);
+                    }
+                    TIOCGETD => {
+                        let _ = proc.fds.lock().get_tty_pty(fd)?;
+                        if arg_uptr != 0 {
+                            proc.task
+                                .vm
+                                .lock()
+                                .write_user_bytes(arg_uptr, &0i32.to_le_bytes())
+                                .map_err(Errno::from_kern_return)?;
+                        }
                         return Ok(0);
                     }
                     TIOCOUTQ => {
@@ -560,7 +611,11 @@ impl XnuSyscallRouter {
                             .read_user_bytes(arg_uptr, 8)
                             .map_err(Errno::from_kern_return)?;
                         if let Some(pty) = pty_opt {
-                            pty.set_winsize_bytes(&raw)?;
+                            if let Some(fg_pgid) = pty.set_winsize_bytes(&raw)? {
+                                let _ = proc
+                                    .vfs
+                                    .signal_process_group(fg_pgid, crate::signal::SIGWINCH);
+                            }
                         }
                         Ok(0)
                     }
@@ -587,9 +642,19 @@ impl XnuSyscallRouter {
                         Ok(0)
                     }
                     TIOCGPGRP => {
-                        let fg = pty_opt
-                            .map(|p| p.foreground_pgid())
-                            .unwrap_or_else(|| proc.pgid.load(Ordering::Acquire));
+                        let caller_pg = proc.pgid.load(Ordering::Acquire);
+                        let fg = match pty_opt {
+                            Some(p) => {
+                                let cur = p.foreground_pgid();
+                                if cur <= 1 && p.controlling_session().is_none() && caller_pg > 1 {
+                                    p.set_foreground_pgid(caller_pg);
+                                    caller_pg
+                                } else {
+                                    cur
+                                }
+                            }
+                            None => caller_pg,
+                        };
                         proc.task
                             .vm
                             .lock()

@@ -21,6 +21,7 @@ pub mod sched;
 pub mod shared_region;
 pub mod signal;
 pub mod syscall;
+pub mod tty_consts;
 pub mod ubc;
 pub mod user_images;
 pub mod vfs;

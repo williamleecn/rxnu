@@ -90,6 +90,7 @@ pub enum VfsEntry {
     },
     Directory(String),
     CharConsole,
+    VtConsole(Arc<PtyPair>),
     CharNull,
     CharZero,
     CharRandom,
@@ -163,6 +164,7 @@ pub(super) fn fnv1a_ino(s: &str) -> u64 {
 pub struct RegisteredProcMeta {
     pub ppid: AtomicU32,
     pub pgid: Arc<AtomicU32>,
+    pub sid: Arc<AtomicU32>,
     pub uid: Arc<AtomicU32>,
     pub gid: Arc<AtomicU32>,
     pub comm: Arc<IrqSpinLock<String>>,

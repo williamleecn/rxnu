@@ -1,0 +1,405 @@
+//! Stage M40 (`v7.0.0` GA) — 100% `#![forbid(unsafe_code)]` Mach-O `LC_CODE_SIGNATURE` (`0x1D`)
+//! `CS_SuperBlob` (`0xFADE0CC0`) Parser, `CS_CodeDirectory` (`0xFADE0C02`) SHA-256 Demand-Paged
+//! Code-Page Hash Verifier, `CDHash` Calculator, and Embedded XML (`0xFADE7171`) / DER (`0xFADE7172`)
+//! Entitlements Extractor backing BSD `#169 csops` & `#170 csops_audittoken`!
+
+pub use crate::codesign_consts::*;
+use crate::errno::{BsdResult, Errno};
+use crate::mach_fat::unwrap_fat_macho_source;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use rxnu_crypto::Sha256;
+use rxnu_mach::vm::FilePageSource;
+
+const MH_MAGIC_64: u32 = 0xFEED_FACF;
+const MAX_SUPERBLOB_BYTES: usize = 2 * 1024 * 1024;
+
+#[inline]
+fn be_u32(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+#[inline]
+fn le_u32(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+/// Verified Mach-O Code Signature metadata attached to a `BsdProcess` on `execve` / `posix_spawn`.
+#[derive(Debug, Clone)]
+pub struct MachOCodeSignature {
+    pub status_flags: u32,
+    pub cd_version: u32,
+    pub cd_flags: u32,
+    pub identity: String,
+    pub team_id: String,
+    pub cdhash: [u8; CS_CDHASH_LEN],
+    pub code_limit: u64,
+    pub page_size: usize,
+    pub page_sha256_hashes: Vec<[u8; CS_SHA256_DIGEST_LEN]>,
+    pub xml_entitlements_blob: Option<Vec<u8>>,
+    pub der_entitlements_blob: Option<Vec<u8>>,
+    pub raw_superblob: Vec<u8>,
+}
+
+impl Default for MachOCodeSignature {
+    fn default() -> Self {
+        Self {
+            status_flags: CS_VALID | CS_PLATFORM_BINARY | CS_SIGNED,
+            cd_version: 0x0002_0400,
+            cd_flags: CS_ADHOC,
+            identity: String::from("org.rxnu.unsigned"),
+            team_id: String::new(),
+            cdhash: [0u8; CS_CDHASH_LEN],
+            code_limit: 0,
+            page_size: 4096,
+            page_sha256_hashes: Vec::new(),
+            xml_entitlements_blob: None,
+            der_entitlements_blob: None,
+            raw_superblob: Vec::new(),
+        }
+    }
+}
+
+impl MachOCodeSignature {
+    /// Locates `(sig_offset_in_slice, sig_size)` from a 64-bit Mach-O header's `LC_CODE_SIGNATURE` (`0x1D`).
+    pub fn find_lc_code_signature(macho_header_prefix: &[u8]) -> Option<(u64, usize)> {
+        if macho_header_prefix.len() < 32 || le_u32(macho_header_prefix, 0)? != MH_MAGIC_64 {
+            return None;
+        }
+        let ncmds = le_u32(macho_header_prefix, 16)? as usize;
+        let sizeofcmds = le_u32(macho_header_prefix, 20)? as usize;
+        let end = 32usize.saturating_add(sizeofcmds).min(macho_header_prefix.len());
+        let mut off = 32usize;
+        for _ in 0..ncmds {
+            if off + 8 > end {
+                break;
+            }
+            let cmd = le_u32(macho_header_prefix, off)?;
+            let cmdsize = le_u32(macho_header_prefix, off + 4)? as usize;
+            if cmdsize < 8 || off + cmdsize > end {
+                break;
+            }
+            if cmd == LC_CODE_SIGNATURE && cmdsize >= 16 {
+                let dataoff = le_u32(macho_header_prefix, off + 8)? as u64;
+                let datasize = le_u32(macho_header_prefix, off + 12)? as usize;
+                if datasize >= 12 && datasize <= MAX_SUPERBLOB_BYTES {
+                    return Some((dataoff, datasize));
+                }
+            }
+            off += cmdsize;
+        }
+        None
+    }
+
+    /// Parses an Apple `CS_SuperBlob` (`0xFADE0CC0`) or standalone `CS_CodeDirectory` (`0xFADE0C02`).
+    pub fn parse_superblob(blob: &[u8], is_apple_platform: bool) -> BsdResult<Self> {
+        if blob.len() < 12 {
+            return Err(Errno::Ebadexec);
+        }
+        let magic = be_u32(blob, 0).ok_or(Errno::Ebadexec)?;
+        if magic == CSMAGIC_CODEDIRECTORY {
+            return Self::parse_from_parts(blob, blob, None, None, false, is_apple_platform);
+        }
+        if magic != CSMAGIC_EMBEDDED_SIGNATURE {
+            return Err(Errno::Ebadexec);
+        }
+        let total_len = (be_u32(blob, 4).ok_or(Errno::Ebadexec)? as usize).min(blob.len());
+        let count = be_u32(blob, 8).ok_or(Errno::Ebadexec)? as usize;
+        if total_len < 12 || 12usize.saturating_add(count.saturating_mul(8)) > total_len {
+            return Err(Errno::Ebadexec);
+        }
+
+        let mut best_cd: Option<&[u8]> = None;
+        let mut best_is_sha256 = false;
+        let mut xml_ent: Option<Vec<u8>> = None;
+        let mut der_ent: Option<Vec<u8>> = None;
+        let mut has_cms_sig = false;
+
+        for i in 0..count {
+            let idx_off = 12 + i * 8;
+            let slot_type = be_u32(blob, idx_off).ok_or(Errno::Ebadexec)?;
+            let sub_off = be_u32(blob, idx_off + 4).ok_or(Errno::Ebadexec)? as usize;
+            if sub_off + 8 > total_len {
+                continue;
+            }
+            let sub_magic = be_u32(blob, sub_off).ok_or(Errno::Ebadexec)?;
+            let sub_len = be_u32(blob, sub_off + 4).ok_or(Errno::Ebadexec)? as usize;
+            if sub_len < 8 || sub_off.saturating_add(sub_len) > total_len {
+                continue;
+            }
+            let sub_slice = &blob[sub_off..sub_off + sub_len];
+
+            if (slot_type == CSSLOT_CODEDIRECTORY
+                || (CSSLOT_ALTERNATE_CODEDIRECTORIES..CSSLOT_ALTERNATE_CODEDIRECTORIES + 8)
+                    .contains(&slot_type))
+                && sub_magic == CSMAGIC_CODEDIRECTORY
+                && sub_slice.len() >= 44
+            {
+                let hash_type = sub_slice[37];
+                if best_cd.is_none() || (hash_type == CS_HASHTYPE_SHA256 && !best_is_sha256) {
+                    best_cd = Some(sub_slice);
+                    best_is_sha256 = hash_type == CS_HASHTYPE_SHA256;
+                }
+            } else if slot_type == CSSLOT_ENTITLEMENTS
+                && sub_magic == CSMAGIC_EMBEDDED_ENTITLEMENTS
+            {
+                xml_ent = Some(sub_slice.to_vec());
+            } else if slot_type == CSSLOT_DER_ENTITLEMENTS
+                && sub_magic == CSMAGIC_EMBEDDED_DER_ENTITLEMENTS
+            {
+                der_ent = Some(sub_slice.to_vec());
+            } else if slot_type == CSSLOT_SIGNATURESLOT && sub_magic == CSMAGIC_BLOBWRAPPER {
+                has_cms_sig = sub_len > 8;
+            }
+        }
+
+        let cd_slice = best_cd.ok_or(Errno::Ebadexec)?;
+        Self::parse_from_parts(
+            &blob[..total_len],
+            cd_slice,
+            xml_ent,
+            der_ent,
+            has_cms_sig,
+            is_apple_platform,
+        )
+    }
+
+    fn parse_from_parts(
+        superblob: &[u8],
+        cd: &[u8],
+        xml_ent: Option<Vec<u8>>,
+        der_ent: Option<Vec<u8>>,
+        has_cms_sig: bool,
+        is_apple_platform: bool,
+    ) -> BsdResult<Self> {
+        if cd.len() < 44 || be_u32(cd, 0) != Some(CSMAGIC_CODEDIRECTORY) {
+            return Err(Errno::Ebadexec);
+        }
+        let cd_version = be_u32(cd, 8).ok_or(Errno::Ebadexec)?;
+        let cd_flags = be_u32(cd, 12).ok_or(Errno::Ebadexec)?;
+        let hash_offset = be_u32(cd, 16).ok_or(Errno::Ebadexec)? as usize;
+        let ident_offset = be_u32(cd, 20).ok_or(Errno::Ebadexec)? as usize;
+        let n_code_slots = be_u32(cd, 28).ok_or(Errno::Ebadexec)? as usize;
+        let code_limit32 = be_u32(cd, 32).ok_or(Errno::Ebadexec)? as u64;
+        let hash_size = cd[36] as usize;
+        let hash_type = cd[37];
+        let page_shift = cd[39] as u32;
+        let page_size = if page_shift == 0 {
+            usize::MAX
+        } else if page_shift <= 20 {
+            1usize << page_shift
+        } else {
+            return Err(Errno::Ebadexec);
+        };
+
+        let identity = if ident_offset < cd.len() {
+            let tail = &cd[ident_offset..];
+            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            String::from_utf8_lossy(&tail[..end]).into_owned()
+        } else {
+            String::new()
+        };
+
+        let team_id = if cd_version >= 0x0002_0200 && cd.len() >= 52 {
+            let team_off = be_u32(cd, 48).unwrap_or(0) as usize;
+            if team_off > 0 && team_off < cd.len() {
+                let tail = &cd[team_off..];
+                let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                String::from_utf8_lossy(&tail[..end]).into_owned()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        let code_limit = if cd_version >= 0x0002_0300 && cd.len() >= 64 {
+            let cl64_hi = be_u32(cd, 56).unwrap_or(0) as u64;
+            let cl64_lo = be_u32(cd, 60).unwrap_or(0) as u64;
+            let cl64 = (cl64_hi << 32) | cl64_lo;
+            if cl64 != 0 { cl64 } else { code_limit32 }
+        } else {
+            code_limit32
+        };
+
+        // Compute 20-byte `CDHash` = `SHA256(CodeDirectory)[0..20]`
+        let cd_digest = Sha256::digest(cd);
+        let mut cdhash = [0u8; CS_CDHASH_LEN];
+        cdhash.copy_from_slice(&cd_digest[..CS_CDHASH_LEN]);
+
+        let mut page_sha256_hashes = Vec::new();
+        if hash_type == CS_HASHTYPE_SHA256 && hash_size == CS_SHA256_DIGEST_LEN {
+            let total_hash_bytes = n_code_slots.saturating_mul(CS_SHA256_DIGEST_LEN);
+            if hash_offset.saturating_add(total_hash_bytes) <= cd.len() {
+                page_sha256_hashes.reserve(n_code_slots);
+                for slot in 0..n_code_slots {
+                    let s = hash_offset + slot * CS_SHA256_DIGEST_LEN;
+                    let mut h = [0u8; CS_SHA256_DIGEST_LEN];
+                    h.copy_from_slice(&cd[s..s + CS_SHA256_DIGEST_LEN]);
+                    page_sha256_hashes.push(h);
+                }
+            }
+        }
+
+        let mut status_flags = CS_VALID | CS_SIGNED | (cd_flags & (CS_ADHOC | CS_HARD | CS_KILL | CS_RESTRICT | CS_RUNTIME | CS_LINKER_SIGNED));
+        if is_apple_platform || identity.starts_with("com.apple.") || !has_cms_sig {
+            status_flags |= CS_PLATFORM_BINARY;
+        }
+
+        Ok(Self {
+            status_flags,
+            cd_version,
+            cd_flags,
+            identity,
+            team_id,
+            cdhash,
+            code_limit,
+            page_size,
+            page_sha256_hashes,
+            xml_entitlements_blob: xml_ent,
+            der_entitlements_blob: der_ent,
+            raw_superblob: superblob.to_vec(),
+        })
+    }
+
+    /// Extracts and parses `LC_CODE_SIGNATURE` from a `FilePageSource` (supporting Universal `Fat` binaries!).
+    pub fn extract_from_source(
+        raw_source: &Arc<dyn FilePageSource>,
+        is_apple_platform: bool,
+    ) -> Option<Self> {
+        let slice_src = unwrap_fat_macho_source(Arc::clone(raw_source)).ok()?;
+        let hdr_cap = (slice_src.file_len() as usize).min(16384);
+        if hdr_cap < 32 {
+            return None;
+        }
+        let mut hdr = vec![0u8; hdr_cap];
+        let n = slice_src.read_at(0, &mut hdr).ok()?;
+        let (sig_off, sig_len) = Self::find_lc_code_signature(&hdr[..n])?;
+        if sig_off.saturating_add(sig_len as u64) > slice_src.file_len() {
+            return None;
+        }
+        let mut blob = vec![0u8; sig_len];
+        let got = slice_src.read_at(sig_off, &mut blob).ok()?;
+        if got != sig_len {
+            return None;
+        }
+        Self::parse_superblob(&blob, is_apple_platform).ok()
+    }
+
+    /// Verifies a single demand-paged code page (`page_idx`) against its `CS_CodeDirectory` SHA-256 slot!
+    pub fn verify_code_page_bytes(&self, page_idx: usize, page_bytes: &[u8]) -> bool {
+        let Some(expected) = self.page_sha256_hashes.get(page_idx) else {
+            return true;
+        };
+        let page_start = (page_idx as u64).saturating_mul(self.page_size as u64);
+        if page_start >= self.code_limit {
+            return true;
+        }
+        let valid_len = ((self.code_limit - page_start) as usize).min(page_bytes.len());
+        let actual = Sha256::digest(&page_bytes[..valid_len]);
+        &actual == expected
+    }
+
+    /// Verifies all `0..nCodeSlots` SHA-256 page hashes of `raw_source` up to `code_limit`!
+    pub fn verify_all_source_pages(&self, raw_source: &Arc<dyn FilePageSource>) -> BsdResult<usize> {
+        if self.page_sha256_hashes.is_empty() || self.page_size == 0 || self.page_size > 65536 {
+            return Ok(0);
+        }
+        let slice_src = unwrap_fat_macho_source(Arc::clone(raw_source))?;
+        let mut buf = vec![0u8; self.page_size];
+        let mut verified = 0usize;
+        for idx in 0..self.page_sha256_hashes.len() {
+            let off = (idx * self.page_size) as u64;
+            if off >= self.code_limit {
+                break;
+            }
+            let want = ((self.code_limit - off) as usize).min(self.page_size);
+            let got = slice_src
+                .read_at(off, &mut buf[..want])
+                .map_err(Errno::from_kern_return)?;
+            if got != want || !self.verify_code_page_bytes(idx, &buf[..want]) {
+                return Err(Errno::Ebadexec);
+            }
+            verified += 1;
+        }
+        Ok(verified)
+    }
+}
+
+/// Helper for tests & synthetic Mach-O signing: builds an authentic big-endian `CS_SuperBlob`
+/// containing a SHA-256 `CS_CodeDirectory` (`slot 0`), optional XML entitlements (`slot 5`),
+/// and optional DER entitlements (`slot 7`).
+pub fn build_macho_cs_superblob(
+    code_bytes: &[u8],
+    identity: &str,
+    page_shift: u8,
+    cd_flags: u32,
+    xml_entitlements: Option<&[u8]>,
+    der_entitlements: Option<&[u8]>,
+) -> Vec<u8> {
+    let page_sz = 1usize << (page_shift as usize);
+    let n_slots = (code_bytes.len() + page_sz - 1) / page_sz;
+    let ident_bytes = identity.as_bytes();
+    let cd_hdr_len = 44usize;
+    let ident_off = cd_hdr_len;
+    let hash_off = (ident_off + ident_bytes.len() + 1 + 3) & !3usize;
+    let cd_total = hash_off + n_slots * CS_SHA256_DIGEST_LEN;
+
+    let mut cd = vec![0u8; cd_total];
+    cd[0..4].copy_from_slice(&CSMAGIC_CODEDIRECTORY.to_be_bytes());
+    cd[4..8].copy_from_slice(&(cd_total as u32).to_be_bytes());
+    cd[8..12].copy_from_slice(&0x0002_0400u32.to_be_bytes());
+    cd[12..16].copy_from_slice(&cd_flags.to_be_bytes());
+    cd[16..20].copy_from_slice(&(hash_off as u32).to_be_bytes());
+    cd[20..24].copy_from_slice(&(ident_off as u32).to_be_bytes());
+    cd[24..28].copy_from_slice(&0u32.to_be_bytes()); // nSpecialSlots
+    cd[28..32].copy_from_slice(&(n_slots as u32).to_be_bytes());
+    cd[32..36].copy_from_slice(&(code_bytes.len() as u32).to_be_bytes());
+    cd[36] = CS_SHA256_DIGEST_LEN as u8;
+    cd[37] = CS_HASHTYPE_SHA256;
+    cd[39] = page_shift;
+    cd[ident_off..ident_off + ident_bytes.len()].copy_from_slice(ident_bytes);
+
+    for slot in 0..n_slots {
+        let s = slot * page_sz;
+        let e = (s + page_sz).min(code_bytes.len());
+        let digest = Sha256::digest(&code_bytes[s..e]);
+        let dst = hash_off + slot * CS_SHA256_DIGEST_LEN;
+        cd[dst..dst + CS_SHA256_DIGEST_LEN].copy_from_slice(&digest);
+    }
+
+    let mut blobs: Vec<(u32, Vec<u8>)> = vec![(CSSLOT_CODEDIRECTORY, cd)];
+    if let Some(xml) = xml_entitlements {
+        let mut eb = Vec::with_capacity(8 + xml.len());
+        eb.extend_from_slice(&CSMAGIC_EMBEDDED_ENTITLEMENTS.to_be_bytes());
+        eb.extend_from_slice(&((8 + xml.len()) as u32).to_be_bytes());
+        eb.extend_from_slice(xml);
+        blobs.push((CSSLOT_ENTITLEMENTS, eb));
+    }
+    if let Some(der) = der_entitlements {
+        let mut db = Vec::with_capacity(8 + der.len());
+        db.extend_from_slice(&CSMAGIC_EMBEDDED_DER_ENTITLEMENTS.to_be_bytes());
+        db.extend_from_slice(&((8 + der.len()) as u32).to_be_bytes());
+        db.extend_from_slice(der);
+        blobs.push((CSSLOT_DER_ENTITLEMENTS, db));
+    }
+
+    let idx_end = 12 + blobs.len() * 8;
+    let total_len: usize = idx_end + blobs.iter().map(|(_, b)| b.len()).sum::<usize>();
+    let mut sb = Vec::with_capacity(total_len);
+    sb.extend_from_slice(&CSMAGIC_EMBEDDED_SIGNATURE.to_be_bytes());
+    sb.extend_from_slice(&(total_len as u32).to_be_bytes());
+    sb.extend_from_slice(&(blobs.len() as u32).to_be_bytes());
+    let mut cur_off = idx_end;
+    for (slot_ty, b) in &blobs {
+        sb.extend_from_slice(&slot_ty.to_be_bytes());
+        sb.extend_from_slice(&(cur_off as u32).to_be_bytes());
+        cur_off += b.len();
+    }
+    for (_, b) in blobs {
+        sb.extend_from_slice(&b);
+    }
+    sb
+}

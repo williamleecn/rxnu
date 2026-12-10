@@ -208,13 +208,26 @@ impl XnuSyscallRouter {
             SYS_GETPGRP => Ok(proc.pgid.load(Ordering::Acquire) as i64),
             SYS_GETPGID => {
                 let raw_pid = frame.arg0_rdi as i32;
+                if raw_pid < 0 {
+                    return Err(Errno::Einval);
+                }
                 if raw_pid == 0 || (raw_pid as u32) == proc.pid {
                     Ok(proc.pgid.load(Ordering::Acquire) as i64)
                 } else {
-                    Ok(raw_pid as i64)
+                    Ok(proc.vfs.get_pid_pgid(raw_pid as u32)? as i64)
                 }
             }
-            SYS_GETSID => Ok(proc.sid.load(Ordering::Acquire) as i64),
+            SYS_GETSID => {
+                let raw_pid = frame.arg0_rdi as i32;
+                if raw_pid < 0 {
+                    return Err(Errno::Einval);
+                }
+                if raw_pid == 0 || (raw_pid as u32) == proc.pid {
+                    Ok(proc.sid.load(Ordering::Acquire) as i64)
+                } else {
+                    Ok(proc.vfs.get_pid_sid(raw_pid as u32)? as i64)
+                }
+            }
             SYS_SETPGID => {
                 let raw_pid = frame.arg0_rdi as i32;
                 let raw_pgid = frame.arg1_rsi as i32;
@@ -240,8 +253,13 @@ impl XnuSyscallRouter {
                 }
             }
             SYS_SETSID => {
+                if proc.is_session_leader.load(Ordering::Acquire) {
+                    return Err(Errno::Eperm);
+                }
+                proc.is_session_leader.store(true, Ordering::Release);
                 proc.sid.store(proc.pid, Ordering::Release);
                 proc.pgid.store(proc.pid, Ordering::Release);
+                *proc.ctty_dev.lock() = None;
                 Ok(proc.pid as i64)
             }
             SYS_ISSETUGID => Ok(0),

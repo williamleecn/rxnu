@@ -38,7 +38,7 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v6.3.0 Kernel ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v6.4.0 Kernel ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
@@ -212,6 +212,11 @@ echo "FIRMLINK_DATA_OK" > /Users/m38_firmlink.txt
 /sbin/mount
 /bin/df -h
 /usr/sbin/ioreg -b -n "macOS Base System@2"
+echo "=== [M39-CHECK 7] POSIX TTY (/bin/stty -a), GOP /dev/ttyv0 & Native Apple /usr/sbin/sshd ==="
+/bin/stty -a
+echo "RXNU_TTYV0_GOP_VT100_OK" > /dev/ttyv0 && echo "TTYV0_WRITE_EXIT=$?"
+/usr/sbin/sshd -t -f /private/etc/ssh/sshd_config_rxnu && echo "APPLE_SSHD_CONFIG_HOSTKEY_OK=1"
+/usr/sbin/sshd -f /private/etc/ssh/sshd_config_rxnu && /bin/ps -ax | /usr/bin/grep sshd
 echo "=== [V6-ALL-CHECKS-PASSED] Halting System via /sbin/reboot -q ==="
 /sbin/reboot -q
 GUEST_CMDS
@@ -259,6 +264,9 @@ GUEST_CMDS
         "FIRMLINK_DATA_OK" \
         "/System/Volumes/Data" \
         "disk0s2" \
+        "speed 115200 baud" \
+        "TTYV0_WRITE_EXIT=0" \
+        "APPLE_SSHD_CONFIG_HOSTKEY_OK=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2

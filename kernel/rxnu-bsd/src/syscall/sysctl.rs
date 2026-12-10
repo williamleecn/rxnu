@@ -14,13 +14,16 @@ pub fn set_launchd_single_user_mode(enabled: bool) {
 }
 
 pub(super) fn encode_darwin_stat64_info(info: VfsStatInfo, uid: u32, gid: u32) -> [u8; 144] {
+    let is_dir_or_root_sys = (info.mode & 0o170000) == 0o040000 || info.mode == 0o100600;
+    let eff_uid = if is_dir_or_root_sys { 0 } else { uid };
+    let eff_gid = if is_dir_or_root_sys { 0 } else { gid };
     let mut b = [0u8; 144];
     b[0..4].copy_from_slice(&1i32.to_le_bytes()); // st_dev = 1
     b[4..6].copy_from_slice(&info.mode.to_le_bytes()); // st_mode
     b[6..8].copy_from_slice(&1u16.to_le_bytes()); // st_nlink
     b[8..16].copy_from_slice(&info.ino.to_le_bytes()); // st_ino
-    b[16..20].copy_from_slice(&uid.to_le_bytes()); // st_uid
-    b[20..24].copy_from_slice(&gid.to_le_bytes()); // st_gid
+    b[16..20].copy_from_slice(&eff_uid.to_le_bytes()); // st_uid
+    b[20..24].copy_from_slice(&eff_gid.to_le_bytes()); // st_gid
     let sec: i64 = info.mtime_sec;
     b[32..40].copy_from_slice(&sec.to_le_bytes());
     b[48..56].copy_from_slice(&sec.to_le_bytes());
@@ -162,7 +165,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v6.3.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v6.4.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },

@@ -310,6 +310,23 @@ fn init_vtd_and_e1000e(
     Some(vtd)
 }
 
+static PROD_GOP_VT0: IrqSpinLock<Option<drv_gop_fb::Vt100FramebufferConsole>> =
+    IrqSpinLock::new(None);
+
+fn prod_vt0_write_sink(bytes: &[u8]) {
+    if let Some(ref mut vt) = *PROD_GOP_VT0.lock() {
+        vt.write_bytes(bytes);
+    }
+}
+
+fn init_gop_vt0_console_sink(fb_info: rxnu_hal::boot_proto::FramebufferInfo) {
+    if let Ok(mut vt) = drv_gop_fb::Vt100FramebufferConsole::open_on_framebuffer(fb_info) {
+        vt.write_bytes(b"\x1b[1;36m[RXNU /dev/ttyv0]\x1b[0m Physical GOP 1280x800 VT100 Console Ready.\r\n");
+        *PROD_GOP_VT0.lock() = Some(vt);
+        rxnu_bsd::vfs::tty_sshd::register_vt_console_output_hook(Some(prod_vt0_write_sink));
+    }
+}
+
 fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
     // Mask GUI/Installer-only LaunchDaemons on headless QEMU Q35 so `/sbin/launchd` (`PID 1`)
     // boots cleanly and supervises our headless console shell LaunchDaemon (`org.rxnu.console`)!
@@ -420,7 +437,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v6.3.0 (M38) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v6.4.0 (M39) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -434,6 +451,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     .unwrap_or(0);
     let _ahci_rkext = load_boot_ahci_rkext(ctx, &registry, &pci_mgr);
     let _ = register_gop_framebuffer(&registry, ctx.boot_info().framebuffer);
+    init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
 
     let _commpage = MappedCommpage::install_global(
         ctx.boot_info().total_usable_ram_bytes(),
@@ -532,6 +550,9 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         rio_kit::RegistryEntry::attach_child(registry.root(), media1);
 
         provision_basesystem_launchd_overlay(&root_vfs);
+        let mut ssh_seed = [0u8; 32];
+        rxnu_hal::csprng::fill_csprng_bytes(&mut ssh_seed);
+        root_vfs.provision_openssh_server_config(ssh_seed);
         root_vfs.set_interactive_serial_input(true);
     } else {
         let _ = populate_standard_system_ramfs(&root_vfs);

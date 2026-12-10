@@ -1,10 +1,12 @@
 //! `rxnu-bsd::ipc_tty` — 100% `#![forbid(unsafe_code)]` Anonymous POSIX Pipes (`pipe` `#42` with
 //! dual reader/writer reference counting & `EPIPE`) and Multi-Instance Master/Slave Pseudo-Terminals
-//! (`pty`: `/dev/ptmx` <-> `/dev/ttys000 .. /dev/ttys063`, `TIOCPTYGNAME`/`TIOCPTYGRANT`/`TIOCPTYUNLK`)
-//! with full 72-byte Darwin `struct termios` (`ICANON`, `ECHO`, `ISIG`, `TIOCGPGRP`/`TIOCSPGRP`)!
+//! (`pty`: `/dev/ptmx` <-> `/dev/ttys000 .. /dev/ttys063`, `/dev/console`, `/dev/ttyv0`)
+//! with complete 72-byte Darwin LP64 `struct termios` (`ICANON`, `ECHO`, `ISIG`, `VMIN`/`VTIME`,
+//! `TIOCSCTTY`/`TIOCNOTTY`/`TIOCGPGRP`/`TIOCSPGRP`/`TIOCGWINSZ`/`TIOCSWINSZ`)!
 
 use crate::errno::{BsdResult, Errno};
-use crate::signal::{SIGINT, SIGTSTP};
+use crate::signal::{SIGINT, SIGQUIT, SIGTSTP};
+pub use crate::tty_consts::*;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -12,51 +14,42 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rxnu_hal::sync::IrqSpinLock;
 
-pub const TIOCGWINSZ: u64 = 0x4008_7468;   // Darwin `_IOR('t', 104, struct winsize)`
-pub const TIOCSWINSZ: u64 = 0x8008_7467;   // Darwin `_IOW('t', 103, struct winsize)`
-pub const TIOCGETA: u64 = 0x4048_7413;     // Darwin `_IOR('t', 19, struct termios)` (72B)
-pub const TIOCSETA: u64 = 0x8048_7414;     // Darwin `_IOW('t', 20, struct termios)`
-pub const TIOCSETAW: u64 = 0x8048_7415;    // Darwin `_IOW('t', 21, struct termios)`
-pub const TIOCSETAF: u64 = 0x8048_7416;    // Darwin `_IOW('t', 22, struct termios)`
-pub const TIOCGPGRP: u64 = 0x4004_7477;    // Darwin `_IOR('t', 119, int)`
-pub const TIOCSPGRP: u64 = 0x8004_7476;    // Darwin `_IOW('t', 118, int)`
-pub const TIOCSCTTY: u64 = 0x2000_7461;    // Darwin `_IO('t', 97)`
-pub const TIOCPTYUNLK: u64 = 0x2000_7452;  // Darwin `_IO('t', 82)` (`unlockpt`)
-pub const TIOCPTYGNAME: u64 = 0x8080_7453; // Darwin `_IOC(IOC_OUT, 't', 83, 128)` (`ptsname`)
-pub const TIOCPTYGRANT: u64 = 0x2000_7454; // Darwin `_IO('t', 84)` (`grantpt`)
-
-// Darwin `c_iflag`, `c_oflag`, `c_lflag` constants
-pub const ICRNL: u64 = 0x0000_0100;
-pub const ONLCR: u64 = 0x0000_0002;
-pub const ECHO: u64 = 0x0000_0008;
-pub const ISIG: u64 = 0x0000_0080;
-pub const ICANON: u64 = 0x0000_0100;
-
-/// 72-byte Darwin `x86_64` `struct termios` wire layout.
-#[derive(Debug, Clone, Copy)]
+/// 72-byte Darwin `x86_64` LP64 `struct termios` wire layout (`xnu/bsd/sys/termios.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DarwinTermios {
     pub c_iflag: u64,
     pub c_oflag: u64,
     pub c_cflag: u64,
     pub c_lflag: u64,
-    pub c_cc: [u8; 20],
+    pub c_cc: [u8; NCCS],
     pub c_ispeed: u64,
     pub c_ospeed: u64,
 }
 
 impl Default for DarwinTermios {
     fn default() -> Self {
-        let mut cc = [0u8; 20];
-        cc[0] = 0x04;  // VEOF (^D)
-        cc[2] = 0x7F;  // VERASE (DEL)
-        cc[8] = 0x03;  // VINTR (^C)
-        cc[10] = 0x1A; // VSUSP (^Z)
-        cc[16] = 1;    // VMIN
+        let mut cc = [POSIX_VDISABLE; NCCS];
+        cc[VEOF] = 0x04;     // ^D
+        cc[VERASE] = 0x7F;   // DEL (^?)
+        cc[VWERASE] = 0x17;  // ^W
+        cc[VKILL] = 0x15;    // ^U
+        cc[VREPRINT] = 0x12; // ^R
+        cc[VINTR] = 0x03;    // ^C
+        cc[VQUIT] = 0x1C;    // ^\
+        cc[VSUSP] = 0x1A;    // ^Z
+        cc[VDSUSP] = 0x19;   // ^Y
+        cc[VSTART] = 0x11;   // ^Q
+        cc[VSTOP] = 0x13;    // ^S
+        cc[VLNEXT] = 0x16;   // ^V
+        cc[VDISCARD] = 0x0F; // ^O
+        cc[VMIN] = 1;
+        cc[VTIME] = 0;
+        cc[VSTATUS] = 0x14;  // ^T
         Self {
-            c_iflag: ICRNL,
-            c_oflag: ONLCR,
-            c_cflag: 0x0000_4B00,
-            c_lflag: ECHO | ICANON | ISIG,
+            c_iflag: ICRNL | IXON | IXANY | IMAXBEL | IUTF8,
+            c_oflag: OPOST | ONLCR,
+            c_cflag: CS8 | CREAD | HUPCL,
+            c_lflag: ECHOKE | ECHOE | ECHOK | ECHO | ECHOCTL | ISIG | ICANON | IEXTEN,
             c_cc: cc,
             c_ispeed: 115_200,
             c_ospeed: 115_200,
@@ -83,7 +76,7 @@ impl DarwinTermios {
         if b.len() < Self::SIZE {
             return Err(Errno::Einval);
         }
-        let mut cc = [0u8; 20];
+        let mut cc = [0u8; NCCS];
         cc.copy_from_slice(&b[32..52]);
         Ok(Self {
             c_iflag: u64::from_le_bytes(b[0..8].try_into().unwrap()),
@@ -113,9 +106,6 @@ pub struct PipeBuffer {
 impl PipeBuffer {
     pub const MAX_PIPE_BUFFER_BYTES: usize = 256 * 1024;
 
-    /// Creates an unbound `PipeBuffer` (`readers_open = 0`, `writers_open = 0`); wrapping its ends
-    /// in `OpenFile::new(VfsEntry::PipeRead(..))` and `OpenFile::new(VfsEntry::PipeWrite(..))`
-    /// increments each counter to `1` and decrements on `OpenFile::drop`.
     pub fn new_unbound() -> Arc<Self> {
         Arc::new(Self {
             inner: IrqSpinLock::new(PipeInner {
@@ -211,11 +201,14 @@ struct PtyInner {
     canon_line_buf: Vec<u8>,
     termios: DarwinTermios,
     fg_pgid: u32,
+    controlling_sid: Option<u32>,
     rows: u16,
     cols: u16,
+    xpixel: u16,
+    ypixel: u16,
 }
 
-/// Multi-instance Master/Slave Pseudo-Terminal (`/dev/ptmx` <-> `/dev/ttys00N`) with full `termios`!
+/// Multi-instance Master/Slave Pseudo-Terminal & Console Line Discipline with full `termios`!
 pub struct PtyPair {
     tty_index: u32,
     inner: IrqSpinLock<PtyInner>,
@@ -227,6 +220,16 @@ impl PtyPair {
     }
 
     pub fn new_with_index(tty_index: u32) -> Arc<Self> {
+        Self::new_with_geometry(tty_index, 25, 80, 0, 0)
+    }
+
+    pub fn new_with_geometry(
+        tty_index: u32,
+        rows: u16,
+        cols: u16,
+        xpixel: u16,
+        ypixel: u16,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tty_index,
             inner: IrqSpinLock::new(PtyInner {
@@ -235,8 +238,11 @@ impl PtyPair {
                 canon_line_buf: Vec::with_capacity(256),
                 termios: DarwinTermios::default(),
                 fg_pgid: 1,
-                rows: 25,
-                cols: 80,
+                controlling_sid: None,
+                rows: rows.max(1),
+                cols: cols.max(1),
+                xpixel,
+                ypixel,
             }),
         })
     }
@@ -263,24 +269,48 @@ impl PtyPair {
         let mut g = self.inner.lock();
         let mut generated_sigs = Vec::new();
         let icrnl = (g.termios.c_iflag & ICRNL) != 0;
-        let onlcr = (g.termios.c_oflag & ONLCR) != 0;
+        let onlcr = (g.termios.c_oflag & OPOST) != 0 && (g.termios.c_oflag & ONLCR) != 0;
         let echo = (g.termios.c_lflag & ECHO) != 0;
+        let echoctl = (g.termios.c_lflag & ECHOCTL) != 0;
         let icanon = (g.termios.c_lflag & ICANON) != 0;
         let isig = (g.termios.c_lflag & ISIG) != 0;
         let fg = g.fg_pgid;
+        let cc_intr = g.termios.c_cc[VINTR];
+        let cc_quit = g.termios.c_cc[VQUIT];
+        let cc_susp = g.termios.c_cc[VSUSP];
+        let cc_erase = g.termios.c_cc[VERASE];
+        let cc_kill = g.termios.c_cc[VKILL];
+        let cc_eof = g.termios.c_cc[VEOF];
 
         for &b in src {
-            if isig && b == 0x03 {
+            if isig && cc_intr != POSIX_VDISABLE && b == cc_intr {
                 g.canon_line_buf.clear();
                 if echo {
-                    g.slave_to_master.extend([b'^', b'C', b'\r', b'\n']);
+                    if echoctl {
+                        g.slave_to_master.extend([b'^', b'C']);
+                    }
+                    g.slave_to_master.extend([b'\r', b'\n']);
                 }
                 generated_sigs.push((fg, SIGINT));
                 continue;
             }
-            if isig && b == 0x1A {
+            if isig && cc_quit != POSIX_VDISABLE && b == cc_quit {
+                g.canon_line_buf.clear();
                 if echo {
-                    g.slave_to_master.extend([b'^', b'Z', b'\r', b'\n']);
+                    if echoctl {
+                        g.slave_to_master.extend([b'^', b'\\']);
+                    }
+                    g.slave_to_master.extend([b'\r', b'\n']);
+                }
+                generated_sigs.push((fg, SIGQUIT));
+                continue;
+            }
+            if isig && cc_susp != POSIX_VDISABLE && b == cc_susp {
+                if echo {
+                    if echoctl {
+                        g.slave_to_master.extend([b'^', b'Z']);
+                    }
+                    g.slave_to_master.extend([b'\r', b'\n']);
                 }
                 generated_sigs.push((fg, SIGTSTP));
                 continue;
@@ -288,10 +318,28 @@ impl PtyPair {
 
             let norm = if icrnl && b == b'\r' { b'\n' } else { b };
             if icanon {
-                if norm == 0x08 || norm == 0x7F {
+                let is_erase = norm == 0x08
+                    || norm == 0x7F
+                    || (cc_erase != POSIX_VDISABLE && norm == cc_erase);
+                if is_erase {
                     if g.canon_line_buf.pop().is_some() && echo {
                         g.slave_to_master.extend([0x08, b' ', 0x08]);
                     }
+                    continue;
+                }
+                if cc_kill != POSIX_VDISABLE && norm == cc_kill {
+                    let count = g.canon_line_buf.len();
+                    g.canon_line_buf.clear();
+                    if echo {
+                        for _ in 0..count {
+                            g.slave_to_master.extend([0x08, b' ', 0x08]);
+                        }
+                    }
+                    continue;
+                }
+                if cc_eof != POSIX_VDISABLE && norm == cc_eof {
+                    let flushed = core::mem::take(&mut g.canon_line_buf);
+                    g.master_to_slave.extend(flushed);
                     continue;
                 }
                 if echo {
@@ -300,15 +348,10 @@ impl PtyPair {
                     }
                     g.slave_to_master.push_back(norm);
                 }
-                if norm == 0x04 {
+                g.canon_line_buf.push(norm);
+                if norm == b'\n' {
                     let flushed = core::mem::take(&mut g.canon_line_buf);
                     g.master_to_slave.extend(flushed);
-                } else {
-                    g.canon_line_buf.push(norm);
-                    if norm == b'\n' {
-                        let flushed = core::mem::take(&mut g.canon_line_buf);
-                        g.master_to_slave.extend(flushed);
-                    }
                 }
             } else {
                 g.master_to_slave.push_back(norm);
@@ -341,9 +384,14 @@ impl PtyPair {
         Ok(n)
     }
 
+    pub fn drain_echo_bytes(&self) -> Vec<u8> {
+        let mut g = self.inner.lock();
+        g.slave_to_master.drain(..).collect()
+    }
+
     pub fn write_slave(&self, src: &[u8]) -> BsdResult<usize> {
         let mut g = self.inner.lock();
-        let onlcr = (g.termios.c_oflag & ONLCR) != 0;
+        let onlcr = (g.termios.c_oflag & OPOST) != 0 && (g.termios.c_oflag & ONLCR) != 0;
         for &b in src {
             if b == b'\n' && onlcr {
                 g.slave_to_master.push_back(b'\r');
@@ -355,6 +403,13 @@ impl PtyPair {
 
     pub fn read_slave(&self, dst: &mut [u8]) -> BsdResult<usize> {
         let mut g = self.inner.lock();
+        let icanon = (g.termios.c_lflag & ICANON) != 0;
+        if !icanon {
+            let vmin = (g.termios.c_cc[VMIN] as usize).min(dst.len());
+            if vmin > 0 && g.master_to_slave.len() < vmin && g.master_to_slave.is_empty() {
+                return Ok(0);
+            }
+        }
         let mut n = 0usize;
         while n < dst.len() {
             let Some(b) = g.master_to_slave.pop_front() else {
@@ -364,6 +419,17 @@ impl PtyPair {
             n += 1;
         }
         Ok(n)
+    }
+
+    pub fn flush_queues(&self, rw_flags: i32) {
+        let mut g = self.inner.lock();
+        if rw_flags == 0 || (rw_flags & 1) != 0 {
+            g.canon_line_buf.clear();
+            g.master_to_slave.clear();
+        }
+        if rw_flags == 0 || (rw_flags & 2) != 0 {
+            g.slave_to_master.clear();
+        }
     }
 
     pub fn readable_slave_bytes(&self) -> usize {
@@ -379,17 +445,39 @@ impl PtyPair {
         let mut out = [0u8; 8];
         out[0..2].copy_from_slice(&g.rows.to_le_bytes());
         out[2..4].copy_from_slice(&g.cols.to_le_bytes());
+        out[4..6].copy_from_slice(&g.xpixel.to_le_bytes());
+        out[6..8].copy_from_slice(&g.ypixel.to_le_bytes());
         out
     }
 
-    pub fn set_winsize_bytes(&self, b: &[u8]) -> BsdResult<()> {
+    /// Updates `struct winsize` (`rows, cols, xpixel, ypixel`) and returns `Some(fg_pgid)` if geometry changed (`SIGWINCH`).
+    pub fn set_winsize_bytes(&self, b: &[u8]) -> BsdResult<Option<u32>> {
         if b.len() < 4 {
             return Err(Errno::Einval);
         }
         let mut g = self.inner.lock();
-        g.rows = u16::from_le_bytes([b[0], b[1]]).max(1);
-        g.cols = u16::from_le_bytes([b[2], b[3]]).max(1);
-        Ok(())
+        let new_rows = u16::from_le_bytes([b[0], b[1]]).max(1);
+        let new_cols = u16::from_le_bytes([b[2], b[3]]).max(1);
+        let new_xpix = if b.len() >= 6 {
+            u16::from_le_bytes([b[4], b[5]])
+        } else {
+            g.xpixel
+        };
+        let new_ypix = if b.len() >= 8 {
+            u16::from_le_bytes([b[6], b[7]])
+        } else {
+            g.ypixel
+        };
+        let changed = new_rows != g.rows || new_cols != g.cols;
+        g.rows = new_rows;
+        g.cols = new_cols;
+        g.xpixel = new_xpix;
+        g.ypixel = new_ypix;
+        Ok(if changed && g.fg_pgid != 0 {
+            Some(g.fg_pgid)
+        } else {
+            None
+        })
     }
 
     pub fn get_termios(&self) -> DarwinTermios {
@@ -415,5 +503,24 @@ impl PtyPair {
 
     pub fn set_foreground_pgid(&self, pgid: u32) {
         self.inner.lock().fg_pgid = pgid;
+    }
+
+    pub fn controlling_session(&self) -> Option<u32> {
+        self.inner.lock().controlling_sid
+    }
+
+    pub fn set_controlling_session(&self, sid: u32, pgid: u32) {
+        let mut g = self.inner.lock();
+        g.controlling_sid = Some(sid);
+        if pgid != 0 {
+            g.fg_pgid = pgid;
+        }
+    }
+
+    pub fn clear_controlling_session(&self, caller_sid: u32) {
+        let mut g = self.inner.lock();
+        if g.controlling_sid == Some(caller_sid) {
+            g.controlling_sid = None;
+        }
     }
 }

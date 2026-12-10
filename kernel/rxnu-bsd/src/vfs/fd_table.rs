@@ -158,6 +158,10 @@ impl FdTable {
             }
             VfsEntry::PtyMaster(pty) => (pty.readable_master_bytes(), true),
             VfsEntry::PtySlave(pty) => (pty.readable_slave_bytes(), true),
+            VfsEntry::VtConsole(pty) => {
+                let _ = self.vfs.pump_hid_into_vt0_console();
+                (pty.readable_slave_bytes(), true)
+            }
             VfsEntry::CharConsole => {
                 let rd = if self.vfs.is_interactive_serial_input()
                     && rxnu_hal::console::has_serial_rx_byte()
@@ -236,6 +240,7 @@ impl FdTable {
                 | VfsEntry::PtySlave(_)
                 | VfsEntry::Socket(_)
                 | VfsEntry::CharConsole
+                | VfsEntry::VtConsole(_)
         )
     }
 
@@ -306,8 +311,10 @@ impl FdTable {
     pub fn get_tty_pty(&self, fd: i32) -> BsdResult<Option<Arc<PtyPair>>> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         match &entry.file.entry {
-            VfsEntry::PtyMaster(pty) | VfsEntry::PtySlave(pty) => Ok(Some(Arc::clone(pty))),
-            VfsEntry::CharConsole => Ok(None),
+            VfsEntry::PtyMaster(pty) | VfsEntry::PtySlave(pty) | VfsEntry::VtConsole(pty) => {
+                Ok(Some(Arc::clone(pty)))
+            }
+            VfsEntry::CharConsole => Ok(Some(Arc::clone(&self.vfs.console_pty))),
             _ => Err(Errno::Enotty),
         }
     }
@@ -498,11 +505,31 @@ impl FdTable {
                 .map(|(n, _)| n)
                 .map_err(Errno::from_net_error),
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
+            VfsEntry::VtConsole(pty) => {
+                let _ = self.vfs.pump_hid_into_vt0_console();
+                let n = pty.read_slave(dst)?;
+                if n == 0 && (file.flags() & O_NONBLOCK) == 0 {
+                    return Err(Errno::Eagain);
+                }
+                Ok(n)
+            }
             VfsEntry::CharConsole => {
                 if !self.vfs.is_interactive_serial_input() || dst.is_empty() {
                     return Ok(0);
                 }
+                let tio = self.vfs.console_pty.get_termios();
+                let isig = (tio.c_lflag & crate::ipc_tty::ISIG) != 0;
                 match rxnu_hal::console::try_read_serial_byte() {
+                    Some(0x03) if isig => {
+                        let fg = self.vfs.console_pty.foreground_pgid();
+                        let _ = self.vfs.signal_process_group(fg, crate::signal::SIGINT);
+                        Err(Errno::Eintr)
+                    }
+                    Some(0x1A) if isig => {
+                        let fg = self.vfs.console_pty.foreground_pgid();
+                        let _ = self.vfs.signal_process_group(fg, crate::signal::SIGTSTP);
+                        Err(Errno::Eintr)
+                    }
                     Some(0x04) if (file.flags() & O_NONBLOCK) == 0 => Ok(0),
                     Some(b) => {
                         dst[0] = b;
@@ -579,6 +606,7 @@ impl FdTable {
                 self.vfs.write_console(src);
                 Ok(src.len())
             }
+            VfsEntry::VtConsole(_) => self.vfs.write_vt0_console(src),
             VfsEntry::CharNull | VfsEntry::CharZero | VfsEntry::CharRandom => Ok(src.len()),
             VfsEntry::PipeWrite(pipe) => pipe.write(src),
             VfsEntry::PtyMaster(pty) => {
@@ -792,6 +820,7 @@ impl FdTable {
             | VfsEntry::Symlink { path, .. }
             | VfsEntry::Directory(path) => Ok(path.clone()),
             VfsEntry::CharConsole => Ok(String::from("/dev/console")),
+            VfsEntry::VtConsole(_) => Ok(String::from("/dev/ttyv0")),
             VfsEntry::CharNull => Ok(String::from("/dev/null")),
             VfsEntry::CharZero => Ok(String::from("/dev/zero")),
             VfsEntry::CharRandom => Ok(String::from("/dev/urandom")),

@@ -1,0 +1,316 @@
+//! Stage M39 (`v6.4.0`) — Physical `1280x800` GOP + xHCI/VirtIO HID VT100 Console (`/dev/ttyv0`)
+//! & Pure-Rust RFC 8032 Ed25519 `openssh-key-v1` Host-Key Provisioner for Native Apple `/usr/sbin/sshd`.
+
+use super::*;
+use drv_hid_input::HID_EV_KEY;
+use rxnu_crypto::ed25519_public_key;
+
+pub type VtConsoleWriteFn = fn(&[u8]);
+
+static GLOBAL_VT_CONSOLE_HOOK: IrqSpinLock<Option<VtConsoleWriteFn>> = IrqSpinLock::new(None);
+
+/// Registers the hardware UEFI GOP `Vt100FramebufferConsole` output sink for `/dev/ttyv0`.
+pub fn register_vt_console_output_hook(hook: Option<VtConsoleWriteFn>) {
+    *GLOBAL_VT_CONSOLE_HOOK.lock() = hook;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HidKeyboardState {
+    pub shift_down: bool,
+    pub ctrl_down: bool,
+}
+
+/// Translates Linux/VirtIO/USB HID key press/release events (`HID_EV_KEY = 0x01`) into VT100/ASCII bytes!
+pub fn translate_hid_key_to_tty_bytes(
+    state: &mut HidKeyboardState,
+    ev_type: u16,
+    code: u16,
+    value: i32,
+) -> Option<[u8; 4]> {
+    if ev_type != HID_EV_KEY {
+        return None;
+    }
+    let pressed = value != 0;
+    match code {
+        42 | 54 => {
+            state.shift_down = pressed;
+            return None;
+        }
+        29 | 97 => {
+            state.ctrl_down = pressed;
+            return None;
+        }
+        _ => {}
+    }
+    if !pressed {
+        return None;
+    }
+
+    // Arrow keys -> VT100 CSI sequences (`ESC [ A..D`)
+    match code {
+        103 => return Some([3, 0x1B, b'[', b'A']),
+        108 => return Some([3, 0x1B, b'[', b'B']),
+        106 => return Some([3, 0x1B, b'[', b'C']),
+        105 => return Some([3, 0x1B, b'[', b'D']),
+        _ => {}
+    }
+
+    let base_ch: Option<u8> = match code {
+        1 => Some(0x1B),
+        2 => Some(if state.shift_down { b'!' } else { b'1' }),
+        3 => Some(if state.shift_down { b'@' } else { b'2' }),
+        4 => Some(if state.shift_down { b'#' } else { b'3' }),
+        5 => Some(if state.shift_down { b'$' } else { b'4' }),
+        6 => Some(if state.shift_down { b'%' } else { b'5' }),
+        7 => Some(if state.shift_down { b'^' } else { b'6' }),
+        8 => Some(if state.shift_down { b'&' } else { b'7' }),
+        9 => Some(if state.shift_down { b'*' } else { b'8' }),
+        10 => Some(if state.shift_down { b'(' } else { b'9' }),
+        11 => Some(if state.shift_down { b')' } else { b'0' }),
+        12 => Some(if state.shift_down { b'_' } else { b'-' }),
+        13 => Some(if state.shift_down { b'+' } else { b'=' }),
+        14 => Some(0x7F), // Backspace -> DEL (VERASE)
+        15 => Some(b'\t'),
+        16 => Some(b'q'),
+        17 => Some(b'w'),
+        18 => Some(b'e'),
+        19 => Some(b'r'),
+        20 => Some(b't'),
+        21 => Some(b'y'),
+        22 => Some(b'u'),
+        23 => Some(b'i'),
+        24 => Some(b'o'),
+        25 => Some(b'p'),
+        26 => Some(if state.shift_down { b'{' } else { b'[' }),
+        27 => Some(if state.shift_down { b'}' } else { b']' }),
+        28 => Some(b'\r'), // Enter -> CR (mapped to NL via ICRNL)
+        30 => Some(b'a'),
+        31 => Some(b's'),
+        32 => Some(b'd'),
+        33 => Some(b'f'),
+        34 => Some(b'g'),
+        35 => Some(b'h'),
+        36 => Some(b'j'),
+        37 => Some(b'k'),
+        38 => Some(b'l'),
+        39 => Some(if state.shift_down { b':' } else { b';' }),
+        40 => Some(if state.shift_down { b'"' } else { b'\'' }),
+        41 => Some(if state.shift_down { b'~' } else { b'`' }),
+        43 => Some(if state.shift_down { b'|' } else { b'\\' }),
+        44 => Some(b'z'),
+        45 => Some(b'x'),
+        46 => Some(b'c'),
+        47 => Some(b'v'),
+        48 => Some(b'b'),
+        49 => Some(b'n'),
+        50 => Some(b'm'),
+        51 => Some(if state.shift_down { b'<' } else { b',' }),
+        52 => Some(if state.shift_down { b'>' } else { b'.' }),
+        53 => Some(if state.shift_down { b'?' } else { b'/' }),
+        57 => Some(b' '),
+        _ => None,
+    };
+
+    let mut ch = base_ch?;
+    if state.ctrl_down && ch.is_ascii_alphabetic() {
+        ch = ch.to_ascii_lowercase() - b'a' + 1;
+    } else if state.shift_down && ch.is_ascii_lowercase() {
+        ch = ch.to_ascii_uppercase();
+    }
+    Some([1, ch, 0, 0])
+}
+
+const B64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0usize;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(B64_ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(B64_ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(B64_ALPHABET[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn push_ssh_str(buf: &mut Vec<u8>, s: &[u8]) {
+    buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    buf.extend_from_slice(s);
+}
+
+/// Generates an RFC 8032 Ed25519 `openssh-key-v1` private PEM & `.pub` authorized key pair
+/// (`PROTOCOL.key`) using 100% `#![forbid(unsafe_code)]` `rxnu-crypto` so unmodified Apple
+/// `/usr/sbin/sshd` starts cleanly even when `/usr/bin/ssh-keygen` is absent in `BaseSystem`!
+pub fn generate_openssh_ed25519_keypair(seed: [u8; 32], comment: &str) -> (Vec<u8>, Vec<u8>) {
+    let pubkey = ed25519_public_key(&seed);
+
+    let mut pub_blob = Vec::with_capacity(51);
+    push_ssh_str(&mut pub_blob, b"ssh-ed25519");
+    push_ssh_str(&mut pub_blob, &pubkey);
+
+    let check_int = u32::from_be_bytes([seed[0], seed[7], pubkey[3], pubkey[19]]) ^ 0x5258_4E55;
+    let mut sk64 = [0u8; 64];
+    sk64[0..32].copy_from_slice(&seed);
+    sk64[32..64].copy_from_slice(&pubkey);
+
+    let mut priv_blob = Vec::with_capacity(144);
+    priv_blob.extend_from_slice(&check_int.to_be_bytes());
+    priv_blob.extend_from_slice(&check_int.to_be_bytes());
+    push_ssh_str(&mut priv_blob, b"ssh-ed25519");
+    push_ssh_str(&mut priv_blob, &pubkey);
+    push_ssh_str(&mut priv_blob, &sk64);
+    push_ssh_str(&mut priv_blob, comment.as_bytes());
+    let mut pad_byte = 1u8;
+    while (priv_blob.len() & 7) != 0 {
+        priv_blob.push(pad_byte);
+        pad_byte = pad_byte.wrapping_add(1);
+    }
+
+    let mut wire = Vec::with_capacity(256);
+    wire.extend_from_slice(b"openssh-key-v1\0");
+    push_ssh_str(&mut wire, b"none");
+    push_ssh_str(&mut wire, b"none");
+    push_ssh_str(&mut wire, b"");
+    wire.extend_from_slice(&1u32.to_be_bytes());
+    push_ssh_str(&mut wire, &pub_blob);
+    push_ssh_str(&mut wire, &priv_blob);
+
+    let b64_priv = encode_base64(&wire);
+    let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    let b64_bytes = b64_priv.as_bytes();
+    let mut idx = 0usize;
+    while idx < b64_bytes.len() {
+        let end = (idx + 70).min(b64_bytes.len());
+        pem.push_str(core::str::from_utf8(&b64_bytes[idx..end]).unwrap());
+        pem.push('\n');
+        idx = end;
+    }
+    pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+
+    let pub_line = format!("ssh-ed25519 {} {}\n", encode_base64(&pub_blob), comment);
+    (pem.into_bytes(), pub_line.into_bytes())
+}
+
+impl RamFs {
+    /// Writes bytes to `/dev/ttyv0` (`VtConsole`), formatting via `vt0_pty` (`ONLCR`) and rendering
+    /// directly onto the UEFI GOP `1280x800` `Vt100FramebufferConsole` (`160x49` cells)!
+    pub fn write_vt0_console(&self, src: &[u8]) -> BsdResult<usize> {
+        let _ = self.vt0_pty.write_slave(src)?;
+        let formatted = self.vt0_pty.drain_echo_bytes();
+        self.vt_capture.lock().extend_from_slice(&formatted);
+        if let Some(cb) = *GLOBAL_VT_CONSOLE_HOOK.lock() {
+            cb(&formatted);
+        }
+        Ok(src.len())
+    }
+
+    /// Drains queued USB/VirtIO HID keyboard events into `/dev/ttyv0` (`vt0_pty` line discipline),
+    /// echoing characters onto GOP `Vt100FramebufferConsole` and dispatching `SIGINT`/`SIGTSTP`!
+    pub fn pump_hid_into_vt0_console(&self) -> usize {
+        let mut raw_ev = [0u8; 16];
+        let mut injected = 0usize;
+        while self.default_hid.read_wire_bytes(&mut raw_ev) == 16 {
+            let ev_type = u16::from_le_bytes([raw_ev[8], raw_ev[9]]);
+            let code = u16::from_le_bytes([raw_ev[10], raw_ev[11]]);
+            let val = i32::from_le_bytes([raw_ev[12], raw_ev[13], raw_ev[14], raw_ev[15]]);
+            let translated = {
+                let mut st = self.hid_kbd_state.lock();
+                translate_hid_key_to_tty_bytes(&mut st, ev_type, code, val)
+            };
+            if let Some(pkt) = translated {
+                let len = pkt[0] as usize;
+                if let Ok((_, sigs)) = self.vt0_pty.write_master_with_signals(&pkt[1..1 + len]) {
+                    let echo_bytes = self.vt0_pty.drain_echo_bytes();
+                    if !echo_bytes.is_empty() {
+                        self.vt_capture.lock().extend_from_slice(&echo_bytes);
+                        if let Some(cb) = *GLOBAL_VT_CONSOLE_HOOK.lock() {
+                            cb(&echo_bytes);
+                        }
+                    }
+                    for (pgid, signo) in sigs {
+                        let _ = self.signal_process_group(pgid, signo);
+                    }
+                    injected += len;
+                }
+            }
+        }
+        injected
+    }
+
+    pub fn vt0_captured_output(&self) -> Vec<u8> {
+        self.vt_capture.lock().clone()
+    }
+
+    /// Provisions ephemeral boot-time Ed25519 `openssh-key-v1` host keys, `/private/var/empty` (`0755`),
+    /// and `/private/etc/ssh/sshd_config_rxnu` for native Apple `/usr/sbin/sshd`!
+    pub fn provision_openssh_server_config(&self, seed: [u8; 32]) {
+        let _ = self.mkdir("/private");
+        let _ = self.mkdir("/private/var");
+        let _ = self.mkdir("/private/var/empty");
+        let _ = self.mkdir("/private/var/run");
+        let _ = self.mkdir("/private/etc");
+        let _ = self.mkdir("/private/etc/ssh");
+        let (priv_pem, pub_txt) =
+            generate_openssh_ed25519_keypair(seed, "root@rxnu-q35.local");
+        let _ = self.insert_file_with_mode(
+            "/private/etc/ssh/ssh_host_ed25519_key",
+            0o100600,
+            priv_pem,
+        );
+        let _ = self.insert_file_with_mode(
+            "/private/etc/ssh/ssh_host_ed25519_key.pub",
+            0o100644,
+            pub_txt,
+        );
+        let cfg = b"Port 2222\n\
+ListenAddress 0.0.0.0\n\
+HostKey /private/etc/ssh/ssh_host_ed25519_key\n\
+UsePAM no\n\
+PermitRootLogin yes\n\
+PasswordAuthentication yes\n\
+PermitEmptyPasswords yes\n\
+StrictModes no\n\
+PidFile /private/var/run/sshd.pid\n";
+        let _ = self.insert_file_with_mode(
+            "/private/etc/ssh/sshd_config_rxnu",
+            0o100644,
+            cfg.to_vec(),
+        );
+        let passwd = b"nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false
+root:*:0:0:System Administrator:/var/root:/bin/sh
+daemon:*:1:1:System Services:/var/root:/usr/bin/false
+_sshd:*:75:75:sshd Privilege separation:/var/empty:/usr/bin/false
+sshd:*:75:75:sshd Privilege separation:/var/empty:/usr/bin/false
+";
+        let master_passwd = b"nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false
+root::0:0::0:0:System Administrator:/var/root:/bin/sh
+daemon:*:1:1::0:0:System Services:/var/root:/usr/bin/false
+_sshd:*:75:75::0:0:sshd Privilege separation:/var/empty:/usr/bin/false
+sshd:*:75:75::0:0:sshd Privilege separation:/var/empty:/usr/bin/false
+";
+        let group = b"nobody:*:-2:
+wheel:*:0:root
+daemon:*:1:root
+_sshd:*:75:
+sshd:*:75:
+";
+        let _ = self.insert_file_with_mode("/private/etc/passwd", 0o100644, passwd.to_vec());
+        let _ = self.insert_file_with_mode("/private/etc/master.passwd", 0o100600, master_passwd.to_vec());
+        let _ = self.insert_file_with_mode("/private/etc/group", 0o100644, group.to_vec());
+    }
+}

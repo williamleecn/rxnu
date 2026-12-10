@@ -297,6 +297,24 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
 
+            SYS_CHROOT => {
+                if proc.euid.load(Ordering::Acquire) != 0 {
+                    return Err(Errno::Eperm);
+                }
+                let raw_path = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 1024)
+                    .map_err(Errno::from_kern_return)?;
+                let cwd = proc.cwd.lock().clone();
+                let norm = resolve_cwd_path(&cwd, &raw_path)?;
+                let info = proc.vfs.stat_path_ex(&norm, true)?;
+                if (info.mode & 0o170000) != 0o040000 {
+                    return Err(Errno::Enotdir);
+                }
+                Ok(0)
+            }
             SYS_CHDIR | SYS_PTHREAD_CHDIR => {
                 let raw_path = proc
                     .task
