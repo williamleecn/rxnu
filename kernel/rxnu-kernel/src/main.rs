@@ -16,6 +16,7 @@ extern crate alloc;
 use rxnu_hfsplus as _;
 use drv_intel_igc as _;
 use drv_usb_storage as _;
+use drv_virtio_gpu as _;
 use rxnu_crypto as _;
 use rxnu_fat32 as _;
 use rxnu_launchd as _;
@@ -243,7 +244,7 @@ pub(crate) fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v6.4.0 M39)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v7.0.0 M40 GA)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,

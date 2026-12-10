@@ -165,6 +165,7 @@ pub struct RegisteredProcMeta {
     pub ppid: AtomicU32,
     pub pgid: Arc<AtomicU32>,
     pub sid: Arc<AtomicU32>,
+    pub code_sig: Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>,
     pub uid: Arc<AtomicU32>,
     pub gid: Arc<AtomicU32>,
     pub comm: Arc<IrqSpinLock<String>>,

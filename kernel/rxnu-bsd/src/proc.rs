@@ -88,6 +88,7 @@ pub struct BsdProcess {
     pub sid: Arc<AtomicU32>,
     pub is_session_leader: AtomicBool,
     pub ctty_dev: IrqSpinLock<Option<String>>,
+    pub code_sig: Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>,
     pub cthread_tls_base: IrqSpinLock<u64>,
     pub pthread_reg: IrqSpinLock<PthreadRegistration>,
     pub user_stack_top: AtomicU64,
@@ -133,6 +134,7 @@ impl BsdProcess {
         let gid = Arc::new(AtomicU32::new(init_gid));
         let pgid = Arc::new(AtomicU32::new(pid));
         let sid = Arc::new(AtomicU32::new(pid));
+        let code_sig = Arc::new(IrqSpinLock::new(crate::codesign::MachOCodeSignature::default()));
         let comm = Arc::new(IrqSpinLock::new(format!("proc-{}", pid)));
         let exec_path = Arc::new(IrqSpinLock::new(String::new()));
         let cmdline_args = Arc::new(IrqSpinLock::new(Vec::new()));
@@ -144,6 +146,7 @@ impl BsdProcess {
             Arc::clone(&gid),
             Arc::clone(&pgid),
             Arc::clone(&sid),
+            Arc::clone(&code_sig),
             Arc::clone(&comm),
             Arc::clone(&exec_path),
             Arc::clone(&cmdline_args),
@@ -175,6 +178,7 @@ impl BsdProcess {
             sid,
             is_session_leader: AtomicBool::new(false),
             ctty_dev: IrqSpinLock::new(None),
+            code_sig,
             cthread_tls_base: IrqSpinLock::new(0),
             pthread_reg: IrqSpinLock::new(PthreadRegistration::default()),
             user_stack_top: AtomicU64::new(USER_STACK_TOP_X86_64),
@@ -282,6 +286,7 @@ impl BsdProcess {
         let child_exec = Arc::new(IrqSpinLock::new(self.exec_path.lock().clone()));
         let child_argv = Arc::new(IrqSpinLock::new(self.cmdline_args.lock().clone()));
         let child_sid = Arc::new(AtomicU32::new(self.sid.load(Ordering::Acquire)));
+        let child_cs = Arc::new(IrqSpinLock::new(self.code_sig.lock().clone()));
         let cloned_ctty = self.ctty_dev.lock().clone();
         self.vfs.register_process_meta(
             child_pid,
@@ -290,6 +295,7 @@ impl BsdProcess {
             Arc::clone(&child_gid),
             Arc::clone(&child_pgid),
             Arc::clone(&child_sid),
+            Arc::clone(&child_cs),
             Arc::clone(&child_comm),
             Arc::clone(&child_exec),
             Arc::clone(&child_argv),
@@ -322,6 +328,7 @@ impl BsdProcess {
             sid: child_sid,
             is_session_leader: AtomicBool::new(false),
             ctty_dev: IrqSpinLock::new(cloned_ctty),
+            code_sig: child_cs,
             cthread_tls_base: IrqSpinLock::new(cloned_tls),
             pthread_reg: IrqSpinLock::new(cloned_pth),
             user_stack_top: AtomicU64::new(cloned_ustack),
@@ -410,13 +417,21 @@ impl BsdProcess {
         let got = probe_src
             .read_at(0, &mut head)
             .map_err(Errno::from_kern_return)?;
-        if got >= 2 && &head[0..2] == b"#!" {
+        let sig_target_src = if got >= 2 && &head[0..2] == b"#!" {
             let (interp, _) = parse_shebang_line(&head[..got])?;
-            let _ = self.vfs.open_file_page_source(&interp)?;
+            let interp_src = self.vfs.open_file_page_source(&interp)?;
+            let unwrapped_interp = unwrap_fat_macho_source(Arc::clone(&interp_src))?;
+            let _ = parse_macho64_from_source(&unwrapped_interp)?;
+            interp_src
         } else {
-            let unwrapped_probe = unwrap_fat_macho_source(probe_src)?;
+            let unwrapped_probe = unwrap_fat_macho_source(Arc::clone(&probe_src))?;
             let _ = parse_macho64_from_source(&unwrapped_probe)?;
-        }
+            probe_src
+        };
+        *self.code_sig.lock() = crate::codesign::MachOCodeSignature::verify_page0_and_extract(
+            &sig_target_src,
+            self.vfs.mounted_hfsplus_root().is_some(),
+        )?;
 
         self.fds.lock().close_cloexec_on_exec();
         self.signals.lock().reset_for_exec();
@@ -477,8 +492,12 @@ impl BsdProcess {
             .resolve_path_with_symlinks(exec_path, true)
             .unwrap_or_else(|_| String::from(exec_path));
         let raw_exe_source = self.vfs.open_file_page_source(&resolved_exec)?;
-        let exe_source = unwrap_fat_macho_source(raw_exe_source)?;
+        let exe_source = unwrap_fat_macho_source(Arc::clone(&raw_exe_source))?;
         let parsed_exe = parse_macho64_from_source(&exe_source)?;
+        *self.code_sig.lock() = crate::codesign::MachOCodeSignature::verify_page0_and_extract(
+            &raw_exe_source,
+            self.vfs.mounted_hfsplus_root().is_some(),
+        )?;
 
         *self.comm.lock() = String::from(argv.first().copied().unwrap_or(exec_path));
         *self.exec_path.lock() = resolved_exec.clone();

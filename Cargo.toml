@@ -23,6 +23,7 @@ members = [
     "drivers/bus-xhci",
     "drivers/drv-usb-storage",
     "drivers/drv-gop-fb",
+    "drivers/drv-virtio-gpu",
     "drivers/drv-q35-ahci-rkext",
     "drivers/drv-virtio-net",
     "drivers/drv-intel-e1000e",
@@ -36,7 +37,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "6.4.0"
+version = "7.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

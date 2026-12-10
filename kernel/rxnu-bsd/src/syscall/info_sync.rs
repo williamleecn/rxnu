@@ -698,53 +698,13 @@ impl XnuSyscallRouter {
             }
 
             SYS_CSOPS | SYS_CSOPS_AUDITTOKEN => {
-                let op = frame.arg1_rsi as u32;
-                let uaddr = frame.arg2_rdx;
-                let usize_b = frame.arg3_r10 as usize;
-                match op {
-                    0 => {
-                        if uaddr != 0 && usize_b >= 4 {
-                            let flags: u32 = 0x2400_0001; // CS_VALID | CS_PLATFORM_BINARY | CS_SIGNED
-                            proc.task
-                                .vm
-                                .lock()
-                                .write_user_bytes(uaddr, &flags.to_le_bytes())
-                                .map_err(Errno::from_kern_return)?;
-                        }
-                        Ok(0)
-                    }
-                    5 => {
-                        if uaddr != 0 && usize_b > 0 {
-                            proc.task
-                                .vm
-                                .lock()
-                                .write_user_bytes(uaddr, &vec![0u8; usize_b.min(20)])
-                                .map_err(Errno::from_kern_return)?;
-                        }
-                        Ok(0)
-                    }
-                    17 => {
-                        if uaddr != 0 && usize_b >= 4 {
-                            proc.task
-                                .vm
-                                .lock()
-                                .write_user_bytes(uaddr, &1u32.to_le_bytes())
-                                .map_err(Errno::from_kern_return)?;
-                        }
-                        Ok(0)
-                    }
-                    7 | 8 | 11 | 14 | 16 => Err(Errno::Einval),
-                    _ => {
-                        if uaddr != 0 && usize_b > 0 {
-                            let _ = proc
-                                .task
-                                .vm
-                                .lock()
-                                .write_user_bytes(uaddr, &vec![0u8; usize_b.min(64)]);
-                        }
-                        Ok(0)
-                    }
-                }
+                crate::codesign::evaluate_csops_syscall(
+                    proc,
+                    frame.arg0_rdi as i32,
+                    frame.arg1_rsi as u32,
+                    frame.arg2_rdx,
+                    frame.arg3_r10 as usize,
+                )
             }
             SYS_CSRCTL => {
                 if frame.arg0_rdi == 1 && frame.arg1_rsi != 0 && (frame.arg2_rdx as usize) >= 4 {

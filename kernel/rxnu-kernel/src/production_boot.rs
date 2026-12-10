@@ -437,7 +437,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v6.4.0 (M39) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v7.0.0 (M40 GA) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -451,6 +451,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     .unwrap_or(0);
     let _ahci_rkext = load_boot_ahci_rkext(ctx, &registry, &pci_mgr);
     let _ = register_gop_framebuffer(&registry, ctx.boot_info().framebuffer);
+    let _ = drv_virtio_gpu::register_iosurface_root(&registry);
     init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
 
     let _commpage = MappedCommpage::install_global(

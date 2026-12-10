@@ -213,6 +213,7 @@ impl RamFs {
         gid: Arc<AtomicU32>,
         pgid: Arc<AtomicU32>,
         sid: Arc<AtomicU32>,
+        code_sig: Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>,
         comm: Arc<IrqSpinLock<String>>,
         exec_path: Arc<IrqSpinLock<String>>,
         argv: Arc<IrqSpinLock<Vec<String>>>,
@@ -228,6 +229,7 @@ impl RamFs {
                 ppid: AtomicU32::new(ppid),
                 pgid,
                 sid,
+                code_sig,
                 uid,
                 gid,
                 comm,
@@ -586,6 +588,18 @@ impl RamFs {
             return Err(Errno::Esrch);
         }
         Ok(m.sid.load(Ordering::Acquire))
+    }
+
+    pub fn get_pid_code_sig(
+        &self,
+        target_pid: u32,
+    ) -> Option<Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>> {
+        let g = self.proc_signals.lock();
+        let m = g.get(&target_pid)?;
+        if m.sigs.strong_count() == 0 {
+            return None;
+        }
+        Some(Arc::clone(&m.code_sig))
     }
 
     pub fn signal_process_group(&self, target_pgid: u32, signo: u32) -> BsdResult<usize> {

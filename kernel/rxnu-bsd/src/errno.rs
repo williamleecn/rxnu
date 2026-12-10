@@ -50,6 +50,7 @@ pub enum Errno {
     Ehostunreach = 65,
     Enotempty = 66,
     Enosys = 78,
+    Ebadexec = 85,
     Ebadarch = 86,
     Enoattr = 93,
 }

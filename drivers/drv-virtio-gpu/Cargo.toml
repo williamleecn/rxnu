@@ -1,0 +1,13 @@
+[package]
+name = "drv-virtio-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% Safe Rust (#![forbid(unsafe_code)]) VirtIO-GPU 2D Display Driver & Cross-Process Zero-Copy IOSurfaceRoot / IOSurfaceRootUserClient"
+
+[dependencies]
+bus-pcie = { path = "../bus-pcie" }
+rio-kit = { path = "../../kernel/rio-kit" }
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-mach = { path = "../../kernel/rxnu-mach" }
+rxnu-osserialize = { path = "../../kernel/rxnu-osserialize" }

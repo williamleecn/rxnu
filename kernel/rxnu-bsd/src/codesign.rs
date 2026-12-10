@@ -264,6 +264,28 @@ impl MachOCodeSignature {
         })
     }
 
+    /// Extracts `LC_CODE_SIGNATURE` (if present) and verifies Page 0 SHA-256 against `CS_CodeDirectory`!
+    pub fn verify_page0_and_extract(
+        raw_source: &Arc<dyn FilePageSource>,
+        is_apple_platform: bool,
+    ) -> BsdResult<Self> {
+        let Some(parsed_cs) = Self::extract_from_source(raw_source, is_apple_platform) else {
+            return Ok(Self::default());
+        };
+        if !parsed_cs.page_sha256_hashes.is_empty() && parsed_cs.page_size <= 16384 {
+            if let Ok(sl) = unwrap_fat_macho_source(Arc::clone(raw_source)) {
+                let want = (parsed_cs.code_limit as usize).min(parsed_cs.page_size);
+                if want > 0 {
+                    let mut p0 = vec![0u8; want];
+                    if sl.read_at(0, &mut p0).is_ok() && !parsed_cs.verify_code_page_bytes(0, &p0) {
+                        return Err(Errno::Ebadexec);
+                    }
+                }
+            }
+        }
+        Ok(parsed_cs)
+    }
+
     /// Extracts and parses `LC_CODE_SIGNATURE` from a `FilePageSource` (supporting Universal `Fat` binaries!).
     pub fn extract_from_source(
         raw_source: &Arc<dyn FilePageSource>,
@@ -402,4 +424,171 @@ pub fn build_macho_cs_superblob(
         sb.extend_from_slice(&b);
     }
     sb
+}
+
+use crate::proc::BsdProcess;
+
+/// Evaluates BSD `#169 csops` & `#170 csops_audittoken` (`xnu/bsd/kern/kern_cs.c`)!
+pub fn evaluate_csops_syscall(
+    caller: &BsdProcess,
+    raw_pid: i32,
+    ops: u32,
+    user_addr: u64,
+    user_size: usize,
+) -> BsdResult<i64> {
+    let target_sig = if raw_pid <= 0 || (raw_pid as u32) == caller.pid {
+        Arc::clone(&caller.code_sig)
+    } else {
+        caller
+            .vfs
+            .get_pid_code_sig(raw_pid as u32)
+            .unwrap_or_else(|| Arc::clone(&caller.code_sig))
+    };
+
+    let copy_cs_blob = |blob: &[u8]| -> BsdResult<i64> {
+        if user_addr == 0 {
+            return Err(Errno::Erange);
+        }
+        if user_size < blob.len() {
+            let hdr_take = user_size.min(8).min(blob.len());
+            if hdr_take > 0 {
+                caller
+                    .task
+                    .vm
+                    .lock()
+                    .write_user_bytes(user_addr, &blob[..hdr_take])
+                    .map_err(Errno::from_kern_return)?;
+            }
+            return Err(Errno::Erange);
+        }
+        caller
+            .task
+            .vm
+            .lock()
+            .write_user_bytes(user_addr, blob)
+            .map_err(Errno::from_kern_return)?;
+        Ok(0)
+    };
+
+    match ops {
+        CS_OPS_STATUS => {
+            if user_size < 4 {
+                return Err(Errno::Erange);
+            }
+            let st = target_sig.lock().status_flags;
+            if user_addr != 0 {
+                caller
+                    .task
+                    .vm
+                    .lock()
+                    .write_user_bytes(user_addr, &st.to_le_bytes())
+                    .map_err(Errno::from_kern_return)?;
+            }
+            Ok(0)
+        }
+        CS_OPS_MARKINVALID => {
+            target_sig.lock().status_flags &= !CS_VALID;
+            Ok(0)
+        }
+        CS_OPS_MARKHARD => {
+            target_sig.lock().status_flags |= CS_HARD;
+            Ok(0)
+        }
+        CS_OPS_MARKKILL => {
+            target_sig.lock().status_flags |= CS_KILL;
+            Ok(0)
+        }
+        CS_OPS_MARKRESTRICT => {
+            target_sig.lock().status_flags |= CS_RESTRICT;
+            Ok(0)
+        }
+        CS_OPS_SET_STATUS => {
+            if user_addr != 0 && user_size >= 4 {
+                let raw = caller
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(user_addr, 4)
+                    .map_err(Errno::from_kern_return)?;
+                let add = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                target_sig.lock().status_flags |= add & (CS_HARD | CS_KILL | CS_RESTRICT | CS_ENFORCEMENT);
+            }
+            Ok(0)
+        }
+        CS_OPS_CDHASH => {
+            if user_size < CS_CDHASH_LEN {
+                return Err(Errno::Erange);
+            }
+            let cdh = target_sig.lock().cdhash;
+            if user_addr != 0 {
+                caller
+                    .task
+                    .vm
+                    .lock()
+                    .write_user_bytes(user_addr, &cdh)
+                    .map_err(Errno::from_kern_return)?;
+            }
+            Ok(0)
+        }
+        CS_OPS_IDENTITY | CS_OPS_TEAMID => {
+            let s = {
+                let g = target_sig.lock();
+                if ops == CS_OPS_TEAMID {
+                    g.team_id.clone()
+                } else {
+                    g.identity.clone()
+                }
+            };
+            let mut blob = Vec::with_capacity(8 + s.len() + 1);
+            blob.extend_from_slice(&0u32.to_be_bytes());
+            blob.extend_from_slice(&((8 + s.len() + 1) as u32).to_be_bytes());
+            blob.extend_from_slice(s.as_bytes());
+            blob.push(0);
+            copy_cs_blob(&blob)
+        }
+        CS_OPS_ENTITLEMENTS_BLOB => {
+            let opt = target_sig.lock().xml_entitlements_blob.clone();
+            match opt {
+                Some(b) => copy_cs_blob(&b),
+                None => Err(Errno::Einval),
+            }
+        }
+        CS_OPS_DER_ENTITLEMENTS_BLOB => {
+            let opt = target_sig.lock().der_entitlements_blob.clone();
+            match opt {
+                Some(b) => copy_cs_blob(&b),
+                None => Err(Errno::Einval),
+            }
+        }
+        CS_OPS_BLOB => {
+            let b = target_sig.lock().raw_superblob.clone();
+            if b.is_empty() {
+                return Err(Errno::Einval);
+            }
+            copy_cs_blob(&b)
+        }
+        CS_OPS_PIDOFFSET => {
+            if user_addr != 0 && user_size >= 8 {
+                caller
+                    .task
+                    .vm
+                    .lock()
+                    .write_user_bytes(user_addr, &0u64.to_le_bytes())
+                    .map_err(Errno::from_kern_return)?;
+            }
+            Ok(0)
+        }
+        CS_OPS_VALIDATION_CATEGORY => {
+            if user_addr != 0 && user_size >= 4 {
+                caller
+                    .task
+                    .vm
+                    .lock()
+                    .write_user_bytes(user_addr, &1u32.to_le_bytes())
+                    .map_err(Errno::from_kern_return)?;
+            }
+            Ok(0)
+        }
+        _ => Ok(0),
+    }
 }

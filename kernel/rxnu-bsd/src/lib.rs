@@ -7,6 +7,8 @@
 
 extern crate alloc;
 
+pub mod codesign;
+pub mod codesign_consts;
 pub mod commpage;
 pub mod errno;
 pub mod ipc_tty;

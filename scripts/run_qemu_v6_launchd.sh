@@ -38,7 +38,7 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v6.4.0 Kernel ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v7.0.0 GA Kernel ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
@@ -217,6 +217,9 @@ echo "=== [M39-CHECK 7] POSIX TTY (/bin/stty -a), GOP /dev/ttyv0 & Native Apple 
 echo "RXNU_TTYV0_GOP_VT100_OK" > /dev/ttyv0 && echo "TTYV0_WRITE_EXIT=$?"
 /usr/sbin/sshd -t -f /private/etc/ssh/sshd_config_rxnu && echo "APPLE_SSHD_CONFIG_HOSTKEY_OK=1"
 /usr/sbin/sshd -f /private/etc/ssh/sshd_config_rxnu && /bin/ps -ax | /usr/bin/grep sshd
+echo "=== [M40-CHECK 8] Mach-O LC_CODE_SIGNATURE (/usr/bin/codesign) & IOSurfaceRoot IORegistry ==="
+/usr/bin/codesign -dv /bin/ls 2>&1
+/usr/sbin/ioreg -b -n "IOSurfaceRoot"
 echo "=== [V6-ALL-CHECKS-PASSED] Halting System via /sbin/reboot -q ==="
 /sbin/reboot -q
 GUEST_CMDS
@@ -267,6 +270,8 @@ GUEST_CMDS
         "speed 115200 baud" \
         "TTYV0_WRITE_EXIT=0" \
         "APPLE_SSHD_CONFIG_HOSTKEY_OK=1" \
+        "Identifier=com.apple.ls" \
+        "IOSurfaceRoot" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2

@@ -33,6 +33,11 @@ impl Default for Sha256 {
 }
 
 impl Sha256 {
+    #[inline]
+    pub fn digest(data: &[u8]) -> [u8; 32] {
+        sha256(data)
+    }
+
     pub const fn new() -> Self {
         Self {
             state: SHA256_IV,
