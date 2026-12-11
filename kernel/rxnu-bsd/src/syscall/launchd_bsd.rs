@@ -344,52 +344,21 @@ impl XnuSyscallRouter {
 
             // `memorystatus_control` (`#440`), `memorystatus_get_level` (`#453`), `system_override` (`#454`),
             // `memorystatus_available_memory` (`#534`)
-            SYS_MEMORYSTATUS_CONTROL => {
-                let cmd = frame.arg0_rdi as u32;
-                let target_pid = frame.arg1_rsi as i32;
-                let buf_va = frame.arg3_r10;
-                let buf_sz = frame.arg4_r8 as usize;
-                // `MEMORYSTATUS_CMD_GET_PRIORITY_LIST` (`1`, `sizeof(memorystatus_priority_entry_t) == 24`)
-                if cmd == 1 {
-                    if buf_va == 0 {
-                        return Ok(24);
-                    }
-                    if buf_sz < 24 {
-                        return Err(Errno::Einval);
-                    }
-                    let mut ent = [0u8; 24];
-                    let eff_pid = if target_pid > 0 { target_pid } else { proc.pid as i32 };
-                    ent[0..4].copy_from_slice(&eff_pid.to_le_bytes());
-                    ent[4..8].copy_from_slice(&10i32.to_le_bytes()); // JETSAM_PRIORITY_FOREGROUND
-                    ent[20..24].copy_from_slice(&1u32.to_le_bytes());
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(buf_va, &ent)
-                        .map_err(Errno::from_kern_return)?;
-                    return Ok(24);
-                }
-                // `MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES` (`8`, `16` bytes)
-                if cmd == 8 && buf_va != 0 && buf_sz >= 16 {
-                    let mut lim = [0u8; 16];
-                    lim[0..4].copy_from_slice(&(-1i32).to_le_bytes());
-                    lim[8..12].copy_from_slice(&(-1i32).to_le_bytes());
-                    let _ = proc.task.vm.lock().write_user_bytes(buf_va, &lim);
-                }
-                Ok(0)
-            }
+            SYS_MEMORYSTATUS_CONTROL => crate::rlimit_ledger::evaluate_sys_memorystatus_control(
+                proc,
+                frame.arg0_rdi as u32,
+                frame.arg1_rsi as i32,
+                frame.arg2_rdx as u32,
+                frame.arg3_r10,
+                frame.arg4_r8 as usize,
+            ),
             SYS_MEMORYSTATUS_GET_LEVEL => {
-                if frame.arg0_rdi != 0 {
-                    let _ = proc
-                        .task
-                        .vm
-                        .lock()
-                        .write_user_bytes(frame.arg0_rdi, &80u32.to_le_bytes());
-                }
-                Ok(0)
+                crate::rlimit_ledger::evaluate_sys_memorystatus_get_level(proc, frame.arg0_rdi)
             }
             454 => Ok(0),
-            SYS_MEMORYSTATUS_AVAILABLE_MEMORY => Ok(1024 * 1024 * 1024),
+            SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
+                Ok(crate::rlimit_ledger::available_physical_memory_bytes() as i64)
+            }
 
             _ => {
                 handled = false;

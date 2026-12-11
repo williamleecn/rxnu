@@ -77,14 +77,14 @@ case "${ACCEL_MODE}" in
         ;;
 esac
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v9.4.0 (M54) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v10.0.0 GA (M55) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -112,6 +112,9 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-displayctl" \
     --out "${ROOT_DIR}/target/rkext_build/displayctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rlimitctl" \
+    --out "${ROOT_DIR}/target/rkext_build/rlimitctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -128,6 +131,7 @@ RXNU_SANDBOX_EXEC_MACHO="${ROOT_DIR}/target/rkext_build/sandbox_exec.macho" \
 RXNU_FSWATCH_MACHO="${ROOT_DIR}/target/rkext_build/fswatch.macho" \
 RXNU_AUDIOCTL_MACHO="${ROOT_DIR}/target/rkext_build/audioctl.macho" \
 RXNU_DISPLAYCTL_MACHO="${ROOT_DIR}/target/rkext_build/displayctl.macho" \
+RXNU_RLIMITCTL_MACHO="${ROOT_DIR}/target/rkext_build/rlimitctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -304,7 +308,7 @@ PYEOF
     SRV_PID=$!
     sleep 0.3
 
-    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] RXNU v9.2.0 (M52) with EVFILT_VNODE & /dev/fsevents ==="
+    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] RXNU v10.0.0 GA (M55) Full 11-Phase Production Suite ==="
     QEMU_TIMEOUT="${QEMU_TIMEOUT:-620}"
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
     rm -f "${OUT_LOG}"
@@ -512,6 +516,12 @@ echo "=== [M54-CHECK 20] VirtIO-GPU VESA EDID 1.4 (VIRTIO_GPU_CMD_GET_EDID) & Dy
 /usr/sbin/sysctl kern.display_edid_summary kern.virtio_gpu_summary
 echo "M54_EDID_MODESWITCH_DONE=1"
 __WAIT_FOR__ M54_EDID_MODESWITCH_DONE=1
+echo "=== [M55-CHECK 21] Darwin Process Resource Limits (rlimit), proc_pid_rusage (V6), Mach Task ledger (#373) & Jetsam memorystatus (#440) (v10.0.0 GA) ==="
+/usr/bin/codesign -v -v /usr/bin/rlimitctl 2>&1 && echo "M55_RLIMITCTL_CODESIGN_EXIT=$?"
+/usr/bin/rlimitctl && echo "M55_RLIMITCTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.version kern.rlimit_ledger_summary
+echo "M55_RLIMIT_LEDGER_GA_DONE=1"
+__WAIT_FOR__ M55_RLIMIT_LEDGER_GA_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -659,7 +669,7 @@ GUEST_CMDS
         "kern.hid_input_summary: devices=2 keyboards=1 tablets=1" \
         "kern.virtio_gpu_summary: 1280x800 scanouts=1 double_buffered=1 flips=1 damage_flushes=1" \
         "M49_GPU_CURSOR_HID_DONE=1" \
-        "RXNU v9.4.0" \
+        "RXNU v10.0.0" \
         "\"IOClass\" = \"AppleSystemPolicy\"" \
         "\"HostSpecialPort\" = 29" \
         "\"SeatbeltSpecialPort\" = 14" \
@@ -708,6 +718,13 @@ GUEST_CMDS
         "\"ModeSwitches\" = 3" \
         "kern.display_edid_summary: edid_ok=1.*mfg=RHT.*active=1280x800.*mode_switches=3" \
         "M54_EDID_MODESWITCH_DONE=1" \
+        "RXNU v10\.0\.0 GA (M55)" \
+        "kern.version: Darwin Kernel Version 24\.2\.0: RXNU v10\.0\.0 Pure-Rust x86_64 Framekernel" \
+        "M55_RLIMITCTL_CODESIGN_EXIT=0" \
+        "rlimitctl: nofile_emfile=24 fsize_efbig=27 sigxfsz=1 as_enomem=12 rusage_v6_res=[1-9].*footprint=[1-9].*ledger_entries=5 jetsam_prio=100 avail_mb=[1-9].*status=OK" \
+        "M55_RLIMITCTL_RUN_EXIT=0" \
+        "kern.rlimit_ledger_summary: getrlimit=[1-9].*setrlimit=[1-9].*denials=[1-9].*rusage_queries=[1-9].*ledger_ops=[1-9].*jetsam_ops=[1-9].*avail_mem_mb=[1-9]" \
+        "M55_RLIMIT_LEDGER_GA_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -756,7 +773,7 @@ VERIFY_APFS_PY
         echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
-    echo "=== ALL V6..M54 (v9.4.0) LIVE VIRTIO-GPU VESA EDID 1.4 + DYNAMIC MODE SWITCH + INTEL HDA + /dev/fsevents + DYLIB CACHE + VIRTIO-RNG + SEATBELT + RW APFS + 4-CORE SMP VERIFIED! ==="
+    echo "=== ALL V6..M55 (v10.0.0 GA) FULL 11-PHASE LIVE RLIMIT + RUSAGE_V6 + LEDGER + JETSAM + VESA EDID 1.4 + INTEL HDA + /dev/fsevents + DYLIB CACHE + VIRTIO-RNG + SEATBELT + RW APFS + 4-CORE SMP VERIFIED! ==="
     exit 0
 fi
 

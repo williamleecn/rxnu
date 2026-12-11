@@ -265,39 +265,14 @@ impl XnuSyscallRouter {
             SYS_ISSETUGID => Ok(0),
 
             SYS_GETRLIMIT => {
-                let resource = (frame.arg0_rdi as u32) & !0x1000;
-                let rlp_va = frame.arg1_rsi;
-                let (cur, max): (u64, u64) = match resource {
-                    3 => (8 * 1024 * 1024, 64 * 1024 * 1024), // RLIMIT_STACK
-                    4 => (0, 0x7FFF_FFFF_FFFF_FFFF),          // RLIMIT_CORE
-                    8 => (1024, 10240),                       // RLIMIT_NOFILE
-                    _ => (0x7FFF_FFFF_FFFF_FFFF, 0x7FFF_FFFF_FFFF_FFFF),
-                };
-                let mut rl = [0u8; 16];
-                rl[0..8].copy_from_slice(&cur.to_le_bytes());
-                rl[8..16].copy_from_slice(&max.to_le_bytes());
-                proc.task
-                    .vm
-                    .lock()
-                    .write_user_bytes(rlp_va, &rl)
-                    .map_err(Errno::from_kern_return)?;
-                Ok(0)
+                crate::rlimit_ledger::evaluate_sys_getrlimit(proc, frame.arg0_rdi as u32, frame.arg1_rsi)
             }
-            SYS_SETRLIMIT | SYS_PROC_RLIMIT_CONTROL => Ok(0),
-
+            SYS_SETRLIMIT => {
+                crate::rlimit_ledger::evaluate_sys_setrlimit(proc, frame.arg0_rdi as u32, frame.arg1_rsi)
+            }
+            SYS_PROC_RLIMIT_CONTROL => Ok(0),
             SYS_GETRUSAGE => {
-                let ru_va = frame.arg1_rsi;
-                if ru_va != 0 {
-                    let mut ru = [0u8; 144];
-                    ru[8..16].copy_from_slice(&1000i64.to_le_bytes()); // ru_utime.tv_usec
-                    ru[32..40].copy_from_slice(&(2i64 * 1024 * 1024).to_le_bytes()); // ru_maxrss
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(ru_va, &ru)
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(0)
+                crate::rlimit_ledger::evaluate_sys_getrusage(proc, frame.arg0_rdi as i32, frame.arg1_rsi)
             }
 
             SYS_SETITIMER | SYS_GETITIMER => {
@@ -427,6 +402,9 @@ impl XnuSyscallRouter {
                 if len == 0 {
                     return Err(Errno::Einval);
                 }
+                proc.vfs
+                    .rlimit_ledger
+                    .check_as_limit(proc.pid, &proc.task, len)?;
                 let prot = VmProt::from_mach_prot(prot_raw).map_err(Errno::from_kern_return)?;
                 let is_fixed = (flags & MAP_FIXED) != 0;
 
@@ -825,17 +803,34 @@ impl XnuSyscallRouter {
             | SYS_NECP_MATCH_POLICY
             | SYS_NECP_SESSION_OPEN
             | SYS_NECP_SESSION_ACTION => Err(Errno::Enosys),
+            SYS_LEDGER => crate::rlimit_ledger::evaluate_sys_ledger(
+                proc,
+                frame.arg0_rdi as i32,
+                frame.arg1_rsi,
+                frame.arg2_rdx,
+                frame.arg3_r10,
+            ),
+            SYS_MEMORYSTATUS_CONTROL => crate::rlimit_ledger::evaluate_sys_memorystatus_control(
+                proc,
+                frame.arg0_rdi as u32,
+                frame.arg1_rsi as i32,
+                frame.arg2_rdx as u32,
+                frame.arg3_r10,
+                frame.arg4_r8 as usize,
+            ),
+            SYS_MEMORYSTATUS_GET_LEVEL => {
+                crate::rlimit_ledger::evaluate_sys_memorystatus_get_level(proc, frame.arg0_rdi)
+            }
+            SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
+                Ok(crate::rlimit_ledger::available_physical_memory_bytes() as i64)
+            }
             SYS_IOPOLICYSYS
             | SYS_PROCESS_POLICY
-            | SYS_LEDGER
             | SYS_AUDITON
             | SYS_GETAUID
             | SYS_GETAUDIT_ADDR
             | SYS_AUDIT_SESSION_SELF
             | SYS_KAS_INFO
-            | SYS_MEMORYSTATUS_CONTROL
-            | SYS_MEMORYSTATUS_GET_LEVEL
-            | SYS_MEMORYSTATUS_AVAILABLE_MEMORY
             | SYS_TELEMETRY
             | SYS_PROC_UUID_POLICY
             | SYS_SFI_CTL

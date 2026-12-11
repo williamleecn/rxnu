@@ -56,18 +56,24 @@ impl FdTable {
         }
     }
 
-    /// Allocates the lowest unused file descriptor (`0..1024`) per POSIX.1 & XNU `fdalloc`.
+    /// Allocates the lowest unused file descriptor (`0..RLIMIT_NOFILE`) per POSIX.1 & XNU `fdalloc`.
     fn alloc_free_fd_from(&self, min_fd: i32) -> BsdResult<i32> {
         if !(0..1024).contains(&min_fd) {
             return Err(Errno::Einval);
         }
+        let limit = self.vfs.rlimit_ledger.effective_nofile_limit(self.owner_pid);
+        if (min_fd as usize) >= limit || self.table.len() >= limit {
+            self.vfs.rlimit_ledger.record_denial();
+            return Err(Errno::Emfile);
+        }
         let mut cand = min_fd;
-        while cand < 1024 {
+        while (cand as usize) < limit {
             if !self.table.contains_key(&cand) {
                 return Ok(cand);
             }
             cand += 1;
         }
+        self.vfs.rlimit_ledger.record_denial();
         Err(Errno::Emfile)
     }
 
@@ -263,7 +269,8 @@ impl FdTable {
     }
 
     pub fn dup2(&mut self, old_fd: i32, new_fd: i32) -> BsdResult<i32> {
-        if !(0..1024).contains(&new_fd) {
+        let limit = self.vfs.rlimit_ledger.effective_nofile_limit(self.owner_pid);
+        if new_fd < 0 || (new_fd as usize) >= limit {
             return Err(Errno::Ebadf);
         }
         let src = self.table.get(&old_fd).ok_or(Errno::Ebadf)?;
@@ -602,6 +609,12 @@ impl FdTable {
                 if end > MAX_RAMFS_FILE_BYTES {
                     return Err(Errno::Efbig);
                 }
+                self.vfs.rlimit_ledger.check_fsize_and_record_write(
+                    &self.vfs,
+                    self.owner_pid,
+                    end,
+                    src.len(),
+                )?;
                 let extended = end > prev_len;
                 if extended {
                     g.resize(end, 0);
@@ -699,6 +712,12 @@ impl FdTable {
                 cache_id,
                 mode,
             } => {
+                self.vfs.rlimit_ledger.check_fsize_and_record_write(
+                    &self.vfs,
+                    self.owner_pid,
+                    new_len,
+                    0,
+                )?;
                 let need_fat = self.vfs.match_fat32_mount(path).is_some();
                 let need_apfs = self.vfs.has_apfs_rw_target(path);
                 let (extended, snap) = {
@@ -778,6 +797,12 @@ impl FdTable {
                 if end > MAX_RAMFS_FILE_BYTES {
                     return Err(Errno::Efbig);
                 }
+                self.vfs.rlimit_ledger.check_fsize_and_record_write(
+                    &self.vfs,
+                    self.owner_pid,
+                    end,
+                    src.len(),
+                )?;
                 let mut g = buf.lock();
                 let extended = end > g.len();
                 if extended {

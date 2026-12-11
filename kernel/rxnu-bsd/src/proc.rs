@@ -258,6 +258,7 @@ impl BsdProcess {
     /// pages as read-only `SharedCowFrame`s across parent & child isolated `CR3` page tables!
     pub fn fork_cow_child(&self, child_pid: u32) -> BsdResult<Arc<Self>> {
         let _ = crate::sandbox::check_and_inherit_on_fork(self)?;
+        self.vfs.rlimit_ledger.inherit_on_fork(self.pid, child_pid);
         let child_task = self
             .task
             .fork_cow_from(child_pid)
@@ -287,7 +288,8 @@ impl BsdProcess {
                 .unwrap();
             (h, t, th)
         };
-        let cloned_fds = self.fds.lock().clone_for_fork();
+        let mut cloned_fds = self.fds.lock().clone_for_fork();
+        cloned_fds.set_owner_pid(child_pid);
         let cloned_cwd = self.cwd.lock().clone();
         let cloned_sr = self.shared_region.lock().clone();
         let cloned_tls = *self.cthread_tls_base.lock();

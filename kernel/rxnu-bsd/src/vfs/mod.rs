@@ -82,6 +82,7 @@ pub struct RamFs {
     pub fsevents: FsEventsSubsystem,
     pub audio_dsp: AudioDspSubsystem,
     pub display_ctl: DisplayControlSubsystem,
+    pub rlimit_ledger: crate::rlimit_ledger::RlimitLedgerSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -95,7 +96,7 @@ pub struct RamFs {
     next_proc_slot: AtomicU64,
     next_spawn_pid: AtomicU32,
     exited_children: IrqSpinLock<BTreeMap<u32, ExitedChildInfo>>,
-    proc_signals: IrqSpinLock<BTreeMap<u32, RegisteredProcMeta>>,
+    pub(crate) proc_signals: IrqSpinLock<BTreeMap<u32, RegisteredProcMeta>>,
     proc_kqueues: IrqSpinLock<Vec<(u32, Weak<KqueueInstance>)>>,
     fat32_mounts: IrqSpinLock<Vec<(String, Arc<Fat32Volume>)>>,
     apfs_data_rw: IrqSpinLock<Option<Arc<MountedRwApfsDataVolume>>>,
@@ -164,6 +165,7 @@ impl RamFs {
             fsevents: FsEventsSubsystem::new(),
             audio_dsp: AudioDspSubsystem::new(),
             display_ctl: DisplayControlSubsystem::new(),
+            rlimit_ledger: crate::rlimit_ledger::RlimitLedgerSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -574,30 +576,9 @@ impl RamFs {
             }
             8 => Ok((Vec::new(), 0)),
             9 => {
-                let sz: usize = match flavor {
-                    0 => 72,
-                    1 => 104,
-                    2 => 232,
-                    3 => 264,
-                    4 => 296,
-                    5 => 304,
-                    6 => 416,
-                    _ => return Err(Errno::Einval),
-                };
-                if buffersize == 0 {
-                    return Ok((Vec::new(), 0));
-                }
-                let mut ri = vec![0u8; sz];
-                ri[0..4].copy_from_slice(&0x554E_5852u32.to_le_bytes());
-                ri[16..24].copy_from_slice(&1_000_000u64.to_le_bytes());
-                ri[24..32].copy_from_slice(&500_000u64.to_le_bytes());
-                if sz >= 64 {
-                    ri[56..64].copy_from_slice(&65536u64.to_le_bytes());
-                }
-                if sz >= 80 {
-                    ri[72..80].copy_from_slice(&65536u64.to_le_bytes());
-                }
-                Ok((ri, 0))
+                drop(g);
+                self.rlimit_ledger
+                    .encode_proc_pid_rusage(self, pid as u32, flavor, buffersize)
             }
             _ => {
                 let n = buffersize.min(64);
@@ -808,6 +789,7 @@ impl RamFs {
         if ppid != 0 && ppid != pid {
             let _ = self.signal_pid(ppid, SIGCHLD);
         }
+        self.rlimit_ledger.cleanup_on_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

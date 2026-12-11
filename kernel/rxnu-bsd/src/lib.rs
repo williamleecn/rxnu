@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v9.1.0`) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v10.0.0` GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! `AMFI`, `Seatbelt Sandbox`, `AppleSystemPolicy` (`HOST_SYSPOLICYD_PORT = 29`), `codesign_alloc`,
@@ -26,6 +26,8 @@ pub mod posix_spawn_abi;
 pub mod proc;
 pub mod psynch;
 pub mod psynch_consts;
+pub mod rlimit_ledger;
+pub mod rlimit_ledger_consts;
 pub mod sandbox;
 pub mod sandbox_consts;
 pub mod sandbox_mac;

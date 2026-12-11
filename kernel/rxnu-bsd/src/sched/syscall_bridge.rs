@@ -232,8 +232,12 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             if let Err(e) = crate::sandbox::check_posix_spawn_allowed(&proc, &exec_path) {
                 return SyscallAction::ReturnBsdError(e.code());
             }
-            let child_pid = proc.vfs.alloc_child_pid();
             let cur_euid = proc.euid.load(Ordering::Acquire);
+            if let Err(e) = proc.vfs.rlimit_ledger.check_nproc_limit(&proc.vfs, proc.pid, cur_euid) {
+                return SyscallAction::ReturnBsdError(e.code());
+            }
+            let child_pid = proc.vfs.alloc_child_pid();
+            proc.vfs.rlimit_ledger.inherit_on_fork(proc.pid, child_pid);
             let child = if is_iso_cr3 {
                 match BsdProcess::spawn_isolated_cr3_with_ppid(
                     child_pid,
@@ -337,6 +341,10 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 sched.tasks[cur].syscalls_made += 1;
                 (Arc::clone(&sched.router), Arc::clone(&sched.tasks[cur].proc))
             };
+            let fk_euid = proc.euid.load(Ordering::Acquire);
+            if let Err(e) = proc.vfs.rlimit_ledger.check_nproc_limit(&proc.vfs, proc.pid, fk_euid) {
+                return SyscallAction::ReturnBsdError(e.code());
+            }
             let child_pid = proc.vfs.alloc_child_pid();
             let child = match proc.fork_cow_child(child_pid) {
                 Ok(c) => c,

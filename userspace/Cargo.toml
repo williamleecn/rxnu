@@ -16,6 +16,7 @@ members = [
     "bin-fswatch",
     "bin-audioctl",
     "bin-displayctl",
+    "bin-rlimitctl",
 ]
 
 [profile.release]
