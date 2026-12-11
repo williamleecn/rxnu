@@ -15,6 +15,10 @@ name = "bin-corebox"
 version = "2.5.0"
 
 [[package]]
+name = "bin-displayctl"
+version = "0.1.0"
+
+[[package]]
 name = "bin-fswatch"
 version = "0.1.0"
 

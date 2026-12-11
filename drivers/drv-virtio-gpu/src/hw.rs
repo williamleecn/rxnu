@@ -2,6 +2,10 @@
 //! VirtIO 1.0 Modern `controlq` (Queue #0) + `cursorq` (Queue #1) over Intel VT-d IOVA DMA,
 //! Hardware `64x64` BGRA Arrow Cursor, & Tear-Free Double-Buffered Damage-Rect `IOSurface` Compositor!
 
+use crate::edid::{
+    coalesce_sg_page_runs, decode_edid_response, encode_get_edid, parse_vesa_edid,
+    synthesize_vesa_edid_128, ParsedVesaEdid,
+};
 use crate::{
     compute_damage_rect_byte_offset, decode_display_info_primary, encode_get_display_info,
     encode_move_cursor, encode_resource_attach_backing, encode_resource_create_2d,
@@ -11,11 +15,11 @@ use crate::{
     VIRTIO_GPU_CURSORQ_INDEX, VIRTIO_GPU_CURSOR_CMD_LEN, VIRTIO_GPU_CURSOR_HEIGHT,
     VIRTIO_GPU_CURSOR_IOVA_BASE, VIRTIO_GPU_CURSOR_PAGES, VIRTIO_GPU_CURSOR_WIDTH,
     VIRTIO_GPU_DEFAULT_CURSOR_RESOURCE_ID, VIRTIO_GPU_DISPLAY_INFO_RESP_LEN,
-    VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, VIRTIO_GPU_IOVA_BASE,
-    VIRTIO_GPU_PCI_MATCH_TABLE, VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA,
-    VIRTIO_GPU_SURFACE_IOVA_BASE, VIRTIO_GPU_VTD_DOMAIN_ID, VIRTIO_STATUS_ACKNOWLEDGE,
-    VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FEATURES_OK, VRING_DESC_F_NEXT,
-    VRING_DESC_F_WRITE,
+    VIRTIO_GPU_EDID_RESP_LEN, VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+    VIRTIO_GPU_F_EDID_LO, VIRTIO_GPU_IOVA_BASE, VIRTIO_GPU_PCI_MATCH_TABLE,
+    VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA, VIRTIO_GPU_SURFACE_IOVA_BASE,
+    VIRTIO_GPU_VTD_DOMAIN_ID, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER,
+    VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FEATURES_OK, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
 };
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -31,7 +35,6 @@ use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
 use rxnu_hal::mm::{alloc_frame, PhysFrame, PAGE_SIZE};
 use rxnu_hal::sync::{IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
-use rxnu_osserialize::{OsValue, PropMap};
 
 struct VirtioGpuHwState {
     notify_bar_mmio: Revocable<IoMem>,
@@ -75,6 +78,10 @@ struct VirtioGpuHwState {
     display_width: u32,
     display_height: u32,
     display_enabled: bool,
+    edid_negotiated: bool,
+    raw_edid: Vec<u8>,
+    parsed_edid: ParsedVesaEdid,
+    mode_switches: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,11 +342,7 @@ impl VirtioGpuController {
                 vec![(base_iova, (phys_pages.len() * PAGE_SIZE) as u32)]
             }
         } else {
-            phys_pages
-                .iter()
-                .take(240)
-                .map(|&pa| (pa & !0xFFFu64, PAGE_SIZE as u32))
-                .collect()
+            coalesce_sg_page_runs(phys_pages, PAGE_SIZE as u32)
         };
 
         let create_cmd = encode_resource_create_2d(
@@ -545,38 +548,49 @@ impl VirtioGpuController {
         st.cursor_y = clamped_y;
         Ok(cnt)
     }
-}
 
-impl ServiceInstance for VirtioGpuController {
-    fn class_name(&self) -> &'static str {
-        "AppleVirtIOGPU"
+    pub fn edid_blob(&self) -> Vec<u8> {
+        self.state.lock().raw_edid.clone()
     }
 
-    fn export_properties(&self, out: &mut PropMap) {
-        let tel = self.telemetry();
-        out.insert("IOName", OsValue::string("virtio-gpu-2d"));
-        out.insert("NumScanouts", OsValue::u64(tel.num_scanouts as u64));
-        out.insert("DisplayWidth", OsValue::u64(tel.display_width as u64));
-        out.insert("DisplayHeight", OsValue::u64(tel.display_height as u64));
-        out.insert("DisplayEnabled", OsValue::Bool(tel.display_enabled));
-        out.insert("VtdIovaActive", OsValue::Bool(tel.use_vtd_iova));
-        out.insert("VtdDomainId", OsValue::u64(VIRTIO_GPU_VTD_DOMAIN_ID as u64));
-        out.insert("VtdIovaBase", OsValue::u64(VIRTIO_GPU_IOVA_BASE));
-        out.insert("ControlqCommands", OsValue::u64(tel.controlq_commands));
-        out.insert("CursorqEnabled", OsValue::Bool(tel.cursorq_enabled));
-        out.insert("CursorqCommands", OsValue::u64(tel.cursorq_commands));
-        out.insert("CursorResourceId", OsValue::u64(tel.cursor_resource_id as u64));
-        out.insert("CursorX", OsValue::u64(tel.cursor_x as u64));
-        out.insert("CursorY", OsValue::u64(tel.cursor_y as u64));
-        out.insert("DoubleBuffered", OsValue::Bool(tel.double_buffered));
-        out.insert("ScanoutFlushes", OsValue::u64(tel.scanout_flushes));
-        out.insert("DamageRectFlushes", OsValue::u64(tel.damage_rect_flushes));
-        out.insert("PageFlips", OsValue::u64(tel.page_flips));
-        out.insert("ActiveResourceId", OsValue::u64(tel.active_resource_id as u64));
-        out.insert(
-            "BackbufferResourceId",
-            OsValue::u64(tel.backbuffer_resource_id as u64),
-        );
+    pub fn parsed_edid(&self) -> ParsedVesaEdid {
+        self.state.lock().parsed_edid.clone()
+    }
+
+    pub fn mode_switches(&self) -> u64 {
+        self.state.lock().mode_switches
+    }
+    pub fn edid_negotiated(&self) -> bool {
+        self.state.lock().edid_negotiated
+    }
+
+    pub fn unref_resource(&self, resource_id: u32) {
+        let mut st = self.state.lock();
+        if st.registered_resources.remove(&resource_id).is_some() {
+            let cmd = encode_resource_unref(resource_id);
+            let _ = Self::submit_expect_ok_nodata_locked(&mut st, &cmd);
+        }
+    }
+
+    pub fn commit_display_mode(&self, width: u32, height: u32) -> Result<u64, KernReturn> {
+        let mut st = self.state.lock();
+        if !st.parsed_edid.supports_mode(width, height) {
+            return Err(KernReturn::InvalidArgument);
+        }
+        st.display_width = width;
+        st.display_height = height;
+        st.display_enabled = true;
+        st.mode_switches += 1;
+        if st.cursor_resource_id != 0 && st.cursorq_enabled {
+            let cx = st.cursor_x.min(width.saturating_sub(1));
+            let cy = st.cursor_y.min(height.saturating_sub(1));
+            let mv = encode_move_cursor(0, cx, cy, st.cursor_resource_id);
+            if Self::submit_cursorq_locked(&mut st, &mv).is_ok() {
+                st.cursor_x = cx;
+                st.cursor_y = cy;
+            }
+        }
+        Ok(st.mode_switches)
     }
 }
 
@@ -719,6 +733,7 @@ impl Driver<PciBus> for VirtioGpuDriver {
             q1_notify_off,
             cursor_qsz,
             use_vtd_iova,
+            edid_negotiated,
         ) = {
             let mmio = common_bar_mmio.try_access().ok_or(KernReturn::Failure)?;
             mmio.write_u8(c_off + 0x14, 0).map_err(|_| KernReturn::Failure)?;
@@ -730,6 +745,9 @@ impl Driver<PciBus> for VirtioGpuDriver {
             )
             .map_err(|_| KernReturn::Failure)?;
 
+            mmio.write_u32(c_off, 0).map_err(|_| KernReturn::Failure)?;
+            let feat_lo = mmio.read_u32(c_off + 0x04).map_err(|_| KernReturn::Failure)?;
+            let neg_lo = feat_lo & VIRTIO_GPU_F_EDID_LO;
             mmio.write_u32(c_off, 1).map_err(|_| KernReturn::Failure)?;
             let feat_hi = mmio.read_u32(c_off + 0x04).map_err(|_| KernReturn::Failure)?;
             let neg_hi = feat_hi & (VIRTIO_F_VERSION_1_HI | VIRTIO_F_ACCESS_PLATFORM_HI);
@@ -737,7 +755,8 @@ impl Driver<PciBus> for VirtioGpuDriver {
                 !self.vtd.is_passthrough() && (neg_hi & VIRTIO_F_ACCESS_PLATFORM_HI) != 0;
 
             mmio.write_u32(c_off + 0x08, 0).map_err(|_| KernReturn::Failure)?;
-            mmio.write_u32(c_off + 0x0C, 0).map_err(|_| KernReturn::Failure)?;
+            mmio.write_u32(c_off + 0x0C, neg_lo)
+                .map_err(|_| KernReturn::Failure)?;
             mmio.write_u32(c_off + 0x08, 1).map_err(|_| KernReturn::Failure)?;
             mmio.write_u32(c_off + 0x0C, neg_hi)
                 .map_err(|_| KernReturn::Failure)?;
@@ -820,7 +839,16 @@ impl Driver<PciBus> for VirtioGpuDriver {
                 .read_u32(d_off + 0x08)
                 .map_err(|_| KernReturn::Failure)?
                 .max(1);
-            (scanouts, noff0, qsz0, has_q1, noff1, qsz1, iova_active)
+            (
+                scanouts,
+                noff0,
+                qsz0,
+                has_q1,
+                noff1,
+                qsz1,
+                iova_active,
+                (neg_lo & VIRTIO_GPU_F_EDID_LO) != 0,
+            )
         };
 
         let notify_off_bytes = (notify_cap.offset as usize)
@@ -885,6 +913,10 @@ impl Driver<PciBus> for VirtioGpuDriver {
             display_width: 1280,
             display_height: 800,
             display_enabled: false,
+            edid_negotiated,
+            raw_edid: synthesize_vesa_edid_128(1280, 800).to_vec(),
+            parsed_edid: parse_vesa_edid(&synthesize_vesa_edid_128(1280, 800)).unwrap(),
+            mode_switches: 0,
         };
 
         let disp_cmd = encode_get_display_info();
@@ -899,6 +931,21 @@ impl Driver<PciBus> for VirtioGpuDriver {
                         hw_state.display_width = w;
                         hw_state.display_height = h;
                         hw_state.display_enabled = en;
+                    }
+                }
+            }
+        }
+        if edid_negotiated {
+            let edid_cmd = encode_get_edid(0);
+            if let Ok(eresp) = VirtioGpuController::submit_controlq_locked(
+                &mut hw_state,
+                &edid_cmd,
+                VIRTIO_GPU_EDID_RESP_LEN,
+            ) {
+                if let Ok(blob) = decode_edid_response(&eresp) {
+                    if let Ok(parsed) = parse_vesa_edid(&blob) {
+                        hw_state.raw_edid = blob;
+                        hw_state.parsed_edid = parsed;
                     }
                 }
             }

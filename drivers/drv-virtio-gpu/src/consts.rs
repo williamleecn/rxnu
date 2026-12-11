@@ -1,5 +1,6 @@
-//! VirtIO-GPU 2D (`VirtIO 1.2 §5.7`), Intel VT-d DMA `controlq` + `cursorq`, Double-Buffered
-//! Damage-Rect Compositor & `IOSurfaceRootUserClient` Protocol/ABI Constants (`Stage M40..M49` — `v8.4.0`).
+//! VirtIO-GPU 2D (`VirtIO 1.2 §5.7`), Intel VT-d DMA `controlq` + `cursorq`, VESA EDID 1.4
+//! (`VIRTIO_GPU_F_EDID` + `VIRTIO_GPU_CMD_GET_EDID`), Dynamic Multi-Resolution Mode Switching,
+//! Double-Buffered Damage-Rect Compositor & `IOSurfaceRootUserClient` Constants (`Stage M40..M54` — `v9.4.0`).
 
 pub const VIRTIO_GPU_VENDOR_ID: u16 = 0x1AF4;
 pub const VIRTIO_GPU_DEVICE_ID: u16 = 0x1050;
@@ -21,6 +22,8 @@ pub const VIRTIO_STATUS_DRIVER: u8 = 2;
 pub const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
 pub const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
 
+/// Feature word `0` (`device_feature_select = 0`): `VIRTIO_GPU_F_EDID` (`bit 1`).
+pub const VIRTIO_GPU_F_EDID_LO: u32 = 1 << 1;
 pub const VIRTIO_F_VERSION_1_HI: u32 = 1 << 0;
 pub const VIRTIO_F_ACCESS_PLATFORM_HI: u32 = 1 << 1;
 
@@ -36,6 +39,9 @@ pub const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
 pub const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 pub const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 pub const VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
+pub const VIRTIO_GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108;
+pub const VIRTIO_GPU_CMD_GET_CAPSET: u32 = 0x0109;
+pub const VIRTIO_GPU_CMD_GET_EDID: u32 = 0x010A;
 
 // VirtIO-GPU 2D `cursorq` command types (`VirtIO 1.2 §5.7.6.10`)
 pub const VIRTIO_GPU_CMD_UPDATE_CURSOR: u32 = 0x0300;
@@ -49,15 +55,25 @@ pub const VIRTIO_GPU_CURSOR_BYTES: usize = 64 * 64 * 4;
 
 pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+pub const VIRTIO_GPU_RESP_OK_CAPSET_INFO: u32 = 0x1102;
+pub const VIRTIO_GPU_RESP_OK_CAPSET: u32 = 0x1103;
+pub const VIRTIO_GPU_RESP_OK_EDID: u32 = 0x1104;
 pub const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
 pub const VIRTIO_GPU_DISPLAY_INFO_RESP_LEN: usize = 24 + 16 * 24; // 408 bytes
+pub const VIRTIO_GPU_GET_EDID_CMD_LEN: usize = 32;
+pub const VIRTIO_GPU_EDID_RESP_LEN: usize = 24 + 8 + 1024; // 1056 bytes
+
+pub const VESA_EDID_BASE_BLOCK_LEN: usize = 128;
+pub const VESA_EDID_MAGIC: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
+pub const VESA_DESC_TAG_MONITOR_NAME: u8 = 0xFC;
+pub const VESA_DESC_TAG_MONITOR_SERIAL: u8 = 0xFF;
 
 // VirtIO-GPU 2D pixel formats
 pub const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
 pub const VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM: u32 = 2;
 pub const VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM: u32 = 67;
 
-// `IOSurfaceRootUserClient` external method selectors (`IOSurface.framework` + RXNU M49 compositor)
+// `IOSurfaceRootUserClient` external method selectors (`IOSurface.framework` + RXNU M49..M54 compositor)
 pub const K_IOSURFACE_CREATE: u32 = 0;
 pub const K_IOSURFACE_RELEASE: u32 = 1;
 pub const K_IOSURFACE_LOCK: u32 = 2;
@@ -67,6 +83,8 @@ pub const K_IOSURFACE_PRESENT_SCANOUT: u32 = 5;
 pub const K_IOSURFACE_PRESENT_DAMAGE_RECT: u32 = 6;
 pub const K_IOSURFACE_UPDATE_CURSOR: u32 = 7;
 pub const K_IOSURFACE_MOVE_CURSOR: u32 = 8;
+pub const K_IOSURFACE_GET_EDID: u32 = 9;
+pub const K_IOSURFACE_SET_DISPLAY_MODE: u32 = 10;
 
 pub const IOSURFACE_PIXEL_FORMAT_BGRA: u32 = 0x4247_5241; // 'BGRA'
 pub const IOSURFACE_MAX_DIMENSION: u32 = 8192;

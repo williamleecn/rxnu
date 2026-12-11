@@ -77,14 +77,14 @@ case "${ACCEL_MODE}" in
         ;;
 esac
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v9.3.0 (M53) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v9.4.0 (M54) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -109,6 +109,9 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-audioctl" \
     --out "${ROOT_DIR}/target/rkext_build/audioctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-displayctl" \
+    --out "${ROOT_DIR}/target/rkext_build/displayctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -124,6 +127,7 @@ RXNU_XATTR_MACHO="${ROOT_DIR}/target/rkext_build/xattr.macho" \
 RXNU_SANDBOX_EXEC_MACHO="${ROOT_DIR}/target/rkext_build/sandbox_exec.macho" \
 RXNU_FSWATCH_MACHO="${ROOT_DIR}/target/rkext_build/fswatch.macho" \
 RXNU_AUDIOCTL_MACHO="${ROOT_DIR}/target/rkext_build/audioctl.macho" \
+RXNU_DISPLAYCTL_MACHO="${ROOT_DIR}/target/rkext_build/displayctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -499,6 +503,15 @@ echo "=== [M53-CHECK 19] PCIe Intel ICH9 HD Audio (8086:293e + hda-duplex) VT-d 
 /usr/sbin/sysctl kern.hda_audio_summary
 echo "M53_HDA_AUDIO_DONE=1"
 __WAIT_FOR__ M53_HDA_AUDIO_DONE=1
+echo "=== [M54-CHECK 20] VirtIO-GPU VESA EDID 1.4 (VIRTIO_GPU_CMD_GET_EDID) & Dynamic Multi-Resolution Mode Switching + /usr/bin/displayctl (v9.4.0) ==="
+/bin/ls -la /dev/display0
+/usr/bin/head -c 8 /dev/display0 | /usr/bin/od -An -tx1 | /usr/bin/tr -d ' \n' && echo " M54_EDID_MAGIC_OK"
+/usr/bin/codesign -v -v /usr/bin/displayctl 2>&1 && echo "M54_DISPLAYCTL_CODESIGN_EXIT=$?"
+/usr/bin/displayctl && echo "M54_DISPLAYCTL_RUN_EXIT=$?"
+/usr/sbin/ioreg -b -n "AppleVirtIOGPUDriver"
+/usr/sbin/sysctl kern.display_edid_summary kern.virtio_gpu_summary
+echo "M54_EDID_MODESWITCH_DONE=1"
+__WAIT_FOR__ M54_EDID_MODESWITCH_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -646,7 +659,7 @@ GUEST_CMDS
         "kern.hid_input_summary: devices=2 keyboards=1 tablets=1" \
         "kern.virtio_gpu_summary: 1280x800 scanouts=1 double_buffered=1 flips=1 damage_flushes=1" \
         "M49_GPU_CURSOR_HID_DONE=1" \
-        "RXNU v9.3.0" \
+        "RXNU v9.4.0" \
         "\"IOClass\" = \"AppleSystemPolicy\"" \
         "\"HostSpecialPort\" = 29" \
         "\"SeatbeltSpecialPort\" = 14" \
@@ -686,6 +699,15 @@ GUEST_CMDS
         "M53_AUDIOCTL_RUN_EXIT=0" \
         "kern.hda_audio_summary: online=1 vtd_domain=13.*verbs=[1-9].*pcm_writes=[1-9].*dma_bytes=[1-9].*dsp_bytes=8192" \
         "M53_HDA_AUDIO_DONE=1" \
+        "VirtIO-GPU EDID 1\.[34] online:" \
+        "00ffffffffffff00 M54_EDID_MAGIC_OK" \
+        "M54_DISPLAYCTL_CODESIGN_EXIT=0" \
+        "displayctl: edid=1\.[34] mfg=RHT.*checksum=OK.*switched=1024x768->1440x900->1280x800 switches=3.*status=OK" \
+        "M54_DISPLAYCTL_RUN_EXIT=0" \
+        "\"EdidNegotiated\" = Yes" \
+        "\"ModeSwitches\" = 3" \
+        "kern.display_edid_summary: edid_ok=1.*mfg=RHT.*active=1280x800.*mode_switches=3" \
+        "M54_EDID_MODESWITCH_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -734,7 +756,7 @@ VERIFY_APFS_PY
         echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
-    echo "=== ALL V6..M53 (v9.3.0) LIVE INTEL HDA AUDIO + /dev/dsp + EVFILT_VNODE + /dev/fsevents + DYLIB CACHE + VIRTIO-RNG + SEATBELT + RW APFS + 4-CORE SMP CHECKS VERIFIED! ==="
+    echo "=== ALL V6..M54 (v9.4.0) LIVE VIRTIO-GPU VESA EDID 1.4 + DYNAMIC MODE SWITCH + INTEL HDA + /dev/fsevents + DYLIB CACHE + VIRTIO-RNG + SEATBELT + RW APFS + 4-CORE SMP VERIFIED! ==="
     exit 0
 fi
 

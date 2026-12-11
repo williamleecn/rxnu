@@ -11,6 +11,9 @@ use drv_hid_input::{HidEventQueue, VirtioHidDriver};
 use drv_virtio_gpu::{IoSurfaceRootService, VirtioGpuController, VirtioGpuDriver};
 use drv_virtio_rng::{VirtioRngDevice, VirtioRngDriver, VIRTIO_RNG_CHUNK_BYTES};
 use rio_kit::BusManager;
+use alloc::vec::Vec;
+use rxnu_bsd::errno::Errno;
+use rxnu_bsd::vfs::display_ctl::register_hw_display_edid_hooks;
 use rxnu_bsd::vfs::{register_hw_hid_and_display_hooks, register_hw_rng_hooks, RamFs};
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
@@ -19,6 +22,7 @@ use rxnu_hal::sync::IrqSpinLock;
 static PROD_HID_STATE: IrqSpinLock<Option<(Arc<VirtioHidDriver>, Arc<HidEventQueue>)>> =
     IrqSpinLock::new(None);
 static PROD_GPU_STATE: IrqSpinLock<Option<Arc<VirtioGpuController>>> = IrqSpinLock::new(None);
+static PROD_IOSURFACE_STATE: IrqSpinLock<Option<IoSurfaceRootService>> = IrqSpinLock::new(None);
 static PROD_RNG_STATE: IrqSpinLock<Option<Arc<VirtioRngDevice>>> = IrqSpinLock::new(None);
 
 fn prod_hw_hid_poll_hook() {
@@ -72,6 +76,63 @@ fn prod_hw_gpu_summary_hook() -> String {
         t.cursorq_commands,
         t.cursor_x,
         t.cursor_y
+    )
+}
+
+fn prod_hw_display_edid_hook() -> Vec<u8> {
+    let svc_opt = PROD_IOSURFACE_STATE.lock().clone();
+    if let Some(svc) = svc_opt {
+        return svc.edid_info().0;
+    }
+    Vec::new()
+}
+
+fn prod_hw_display_modes_hook() -> Vec<(u32, u32)> {
+    let svc_opt = PROD_IOSURFACE_STATE.lock().clone();
+    if let Some(svc) = svc_opt {
+        return svc
+            .edid_info()
+            .1
+            .modes
+            .into_iter()
+            .map(|m| (m.width, m.height))
+            .collect();
+    }
+    Vec::new()
+}
+
+fn prod_hw_display_switch_hook(width: u32, height: u32) -> Result<(u32, u32, u64, u64), Errno> {
+    let svc = PROD_IOSURFACE_STATE.lock().clone().ok_or(Errno::Enodev)?;
+    svc.switch_display_mode(width, height)
+        .map_err(|_| Errno::Einval)
+}
+
+fn prod_hw_display_edid_summary_hook() -> String {
+    let Some(svc) = PROD_IOSURFACE_STATE.lock().clone() else {
+        return String::from("edid_ok=0");
+    };
+    let (raw, parsed) = svc.edid_info();
+    let (aw, ah) = svc.active_display_mode();
+    let sw = PROD_GPU_STATE
+        .lock()
+        .as_ref()
+        .map(|g| g.mode_switches())
+        .unwrap_or(0);
+    let mon = parsed.monitor_name.replace(' ', "_");
+    format!(
+        "edid_ok={} version={}.{} mfg={} monitor={} bytes={} preferred={}x{} active={}x{} modes={} mode_switches={}",
+        u8::from(parsed.checksum_valid),
+        parsed.version,
+        parsed.revision,
+        parsed.manufacturer_str(),
+        mon,
+        raw.len(),
+        parsed.preferred_width,
+        parsed.preferred_height,
+        aw,
+        ah,
+        parsed.modes.len(),
+        sw
     )
 }
 
@@ -135,7 +196,15 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                 let _ = gpu_for_cursor.move_cursor(cx, cy);
             });
             *PROD_GPU_STATE.lock() = Some(Arc::clone(&gpu));
+            *PROD_IOSURFACE_STATE.lock() = Some(iosurface_svc.clone());
+            register_hw_display_edid_hooks(
+                Some(prod_hw_display_edid_hook),
+                Some(prod_hw_display_modes_hook),
+                Some(prod_hw_display_switch_hook),
+                Some(prod_hw_display_edid_summary_hook),
+            );
 
+            let parsed_edid = gpu.parsed_edid();
             let fsts = vtd.fault_status().unwrap_or(0);
             kprintln!(
                 "[pid 0: kernel_task] VirtIO-GPU 2D 1af4:1050 online: {}x{} scanouts={}, double_buf={} flips={} dmg_flushes={} flushes={} ctrl_cmds={} cursorq_cmds={} cursor=({},{}) VT-d FSTS=0x{:x}",
@@ -151,6 +220,17 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                 tel.cursor_x,
                 tel.cursor_y,
                 fsts
+            );
+            kprintln!(
+                "[pid 0: kernel_task] VirtIO-GPU EDID {}.{} online: mfg={} monitor='{}' bytes={} preferred={}x{} modes={}",
+                parsed_edid.version,
+                parsed_edid.revision,
+                parsed_edid.manufacturer_str(),
+                parsed_edid.monitor_name,
+                gpu.edid_blob().len(),
+                parsed_edid.preferred_width,
+                parsed_edid.preferred_height,
+                parsed_edid.modes.len()
             );
         }
     }

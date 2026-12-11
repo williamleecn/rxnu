@@ -66,6 +66,13 @@ impl FdTable {
             .unwrap_or(false)
     }
 
+    pub fn is_display_control_fd(&self, fd: i32) -> bool {
+        self.table
+            .get(&fd)
+            .map(|e| matches!(e.file.entry, VfsEntry::DisplayControl))
+            .unwrap_or(false)
+    }
+
     pub fn is_fsevents_control_fd(&self, fd: i32) -> bool {
         self.table
             .get(&fd)
@@ -176,6 +183,12 @@ impl FdTable {
             VfsEntry::AudioDsp => VfsStatInfo {
                 mode: 0o020666,
                 ino: (0xD150u64 << 32) | 0x0E00_0003,
+                size: 0,
+                mtime_sec,
+            },
+            VfsEntry::DisplayControl => VfsStatInfo {
+                mode: 0o020666,
+                ino: (0xD150u64 << 32) | 0x0F00_0000,
                 size: 0,
                 mtime_sec,
             },

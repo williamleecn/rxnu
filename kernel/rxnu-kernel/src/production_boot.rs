@@ -481,6 +481,16 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
             "com.apple.audioctl",
         );
     }
+    const STAGED_DISPLAYCTL: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/displayctl.macho"));
+    if !STAGED_DISPLAYCTL.is_empty() {
+        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
+            vfs,
+            "/usr/bin/displayctl",
+            STAGED_DISPLAYCTL,
+            "com.apple.displayctl",
+        );
+    }
     vfs.enable_oslog_device();
 
     let logd_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -715,7 +725,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v9.3.0 (M53) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v9.4.0 (M54) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -867,6 +877,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             "/usr/bin/sandbox-exec",
             "/usr/bin/fswatch",
             "/usr/bin/audioctl",
+            "/usr/bin/displayctl",
         ] {
             let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(&root_vfs, seed_bin);
         }

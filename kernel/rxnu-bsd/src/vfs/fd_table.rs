@@ -543,6 +543,12 @@ impl FdTable {
                 Ok(bytes)
             }
             VfsEntry::AudioDsp => self.vfs.audio_dsp.read_duplex_silence(dst),
+            VfsEntry::DisplayControl => {
+                let off = file.offset();
+                let n = self.vfs.display_ctl.read_edid_at(off, dst)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
             VfsEntry::CharZero => {
                 dst.fill(0);
                 Ok(dst.len())
@@ -673,7 +679,8 @@ impl FdTable {
             | VfsEntry::HidDevice(_)
             | VfsEntry::PtmxMux
             | VfsEntry::FsEventsControl
-            | VfsEntry::FsEventsClone(_) => Err(Errno::Eacces),
+            | VfsEntry::FsEventsClone(_)
+            | VfsEntry::DisplayControl => Err(Errno::Eacces),
         }
     }
 
@@ -903,6 +910,7 @@ impl FdTable {
                 Ok(String::from("/dev/fsevents"))
             }
             VfsEntry::AudioDsp => Ok(String::from("/dev/dsp")),
+            VfsEntry::DisplayControl => Ok(String::from("/dev/display0")),
             _ => Err(Errno::Einval),
         }
     }

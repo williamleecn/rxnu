@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod consts;
+pub mod edid;
 pub mod hw;
 pub use consts::*;
 pub use hw::{VirtioGpuController, VirtioGpuDriver, VirtioGpuTelemetry};
@@ -376,6 +377,9 @@ struct IoSurfaceRootInner {
     next_id: AtomicU32,
     surfaces: IrqSpinLock<BTreeMap<u32, Arc<IoSurfaceEntry>>>,
     bound_gpu: IrqSpinLock<Option<Arc<VirtioGpuController>>>,
+    active_mode: IrqSpinLock<(u32, u32)>,
+    mode_switches: core::sync::atomic::AtomicU64,
+    mode_surface_pair: IrqSpinLock<Option<(u32, u32)>>,
 }
 
 /// Global/Registry `IOSurfaceRoot` service managing cross-process zero-copy `IOSurface` buffers
@@ -398,6 +402,9 @@ impl IoSurfaceRootService {
                 next_id: AtomicU32::new(1),
                 surfaces: IrqSpinLock::new(BTreeMap::new()),
                 bound_gpu: IrqSpinLock::new(None),
+                active_mode: IrqSpinLock::new((1280, 800)),
+                mode_switches: core::sync::atomic::AtomicU64::new(0),
+                mode_surface_pair: IrqSpinLock::new(None),
             }),
         }
     }
@@ -417,10 +424,11 @@ impl IoSurfaceRootService {
         if !ent.has_live_frames {
             return Ok(());
         }
+        let px64 = ((bgra_pixel as u64) << 32) | (bgra_pixel as u64);
         for &pa in &ent.phys_addrs {
             let io = IoMem::from_phys_range(pa, PAGE_SIZE).map_err(|_| KernReturn::Failure)?;
-            for off in (0..PAGE_SIZE).step_by(4) {
-                io.write_u32(off, bgra_pixel).map_err(|_| KernReturn::Failure)?;
+            for off in (0..PAGE_SIZE).step_by(8) {
+                io.write_u64(off, px64).map_err(|_| KernReturn::Failure)?;
             }
         }
         Ok(())
@@ -451,13 +459,22 @@ impl IoSurfaceRootService {
         }
         let x_end = rx.saturating_add(rw).min(ent.width);
         let y_end = ry.saturating_add(rh).min(ent.height);
+        let mut cached_page: Option<(usize, IoMem)> = None;
         for y in ry..y_end {
             for x in rx..x_end {
                 let byte_off = (y as usize) * (ent.stride as usize) + (x as usize) * 4;
                 let page_idx = byte_off / PAGE_SIZE;
                 let in_page = byte_off % PAGE_SIZE;
-                if let Some(&pa) = ent.phys_addrs.get(page_idx) {
-                    let io = IoMem::from_phys_range(pa, PAGE_SIZE).map_err(|_| KernReturn::Failure)?;
+                if cached_page.as_ref().map(|(idx, _)| *idx) != Some(page_idx) {
+                    if let Some(&pa) = ent.phys_addrs.get(page_idx) {
+                        let io = IoMem::from_phys_range(pa, PAGE_SIZE)
+                            .map_err(|_| KernReturn::Failure)?;
+                        cached_page = Some((page_idx, io));
+                    } else {
+                        cached_page = None;
+                    }
+                }
+                if let Some((_, ref io)) = cached_page {
                     io.write_u32(in_page, bgra_pixel)
                         .map_err(|_| KernReturn::Failure)?;
                 }
@@ -554,6 +571,68 @@ impl IoSurfaceRootService {
         gpu.move_cursor(x, y)
     }
 
+    pub fn active_display_mode(&self) -> (u32, u32) {
+        let gpu_opt = self.inner.bound_gpu.lock().clone();
+        if let Some(gpu) = gpu_opt {
+            let t = gpu.telemetry();
+            return (t.display_width, t.display_height);
+        }
+        *self.inner.active_mode.lock()
+    }
+
+    pub fn edid_info(&self) -> (Vec<u8>, edid::ParsedVesaEdid) {
+        let gpu_opt = self.inner.bound_gpu.lock().clone();
+        if let Some(gpu) = gpu_opt {
+            return (gpu.edid_blob(), gpu.parsed_edid());
+        }
+        let raw = edid::synthesize_vesa_edid_128(1280, 800).to_vec();
+        let parsed = edid::parse_vesa_edid(&raw).unwrap();
+        (raw, parsed)
+    }
+
+    /// Dynamically reallocates a double-buffered `(front, back)` `IOSurface` scanout pair at
+    /// `(width, height)`, commits the new VirtIO-GPU 2D scanout & page-flip, clamps the hardware
+    /// cursor, and safely unrefs/frees any superseded mode's scanout surfaces!
+    pub fn switch_display_mode(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, u64, u64), KernReturn> {
+        let (_, parsed) = self.edid_info();
+        if !parsed.supports_mode(width, height) {
+            return Err(KernReturn::IoBadArgument);
+        }
+        let gpu_opt = self.inner.bound_gpu.lock().clone();
+        if let Some(gpu) = gpu_opt {
+            let (front_id, _, _, _) =
+                self.create_surface(width, height, 4, IOSURFACE_PIXEL_FORMAT_BGRA)?;
+            let (back_id, _, _, _) =
+                self.create_surface(width, height, 4, IOSURFACE_PIXEL_FORMAT_BGRA)?;
+            let dmg_w = width.min(64);
+            let dmg_h = height.min(64);
+            let _ = self.fill_surface_rect_bgra(front_id, 0, 0, dmg_w, dmg_h, 0xFF10_2848);
+            let _ = self.present_surface_damage_rect(front_id, 0, 0, dmg_w, dmg_h)?;
+            let _ = self.fill_surface_rect_bgra(back_id, 0, 0, dmg_w, dmg_h, 0xFF18_345C);
+            let _ = self.present_surface_damage_rect(back_id, 0, 0, dmg_w, dmg_h)?;
+            let switches = gpu.commit_display_mode(width, height)?;
+            let prev_pair = self.inner.mode_surface_pair.lock().replace((front_id, back_id));
+            if let Some((old_f, old_b)) = prev_pair {
+                gpu.unref_resource(old_f);
+                gpu.unref_resource(old_b);
+                let mut sg = self.inner.surfaces.lock();
+                sg.remove(&old_f);
+                sg.remove(&old_b);
+            }
+            *self.inner.active_mode.lock() = (width, height);
+            self.inner.mode_switches.store(switches, Ordering::Release);
+            let flips = gpu.telemetry().page_flips;
+            return Ok((width, height, switches, flips));
+        }
+        *self.inner.active_mode.lock() = (width, height);
+        let sw = self.inner.mode_switches.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok((width, height, sw, sw))
+    }
+
     pub fn create_surface(
         &self,
         width: u32,
@@ -612,7 +691,7 @@ impl IoSurfaceRootService {
     }
 }
 
-static IOSURFACE_METHODS: [MethodSpec; 9] = [
+static IOSURFACE_METHODS: [MethodSpec; 11] = [
     MethodSpec {
         selector: K_IOSURFACE_CREATE,
         scalar_in: CountSpec::Exact(4),
@@ -682,6 +761,22 @@ static IOSURFACE_METHODS: [MethodSpec; 9] = [
         scalar_in: CountSpec::Exact(2),
         struct_in: SizeSpec::Exact(0),
         scalar_out: CountSpec::Exact(1),
+        struct_out: SizeSpec::Exact(0),
+        allow_async: false,
+    },
+    MethodSpec {
+        selector: K_IOSURFACE_GET_EDID,
+        scalar_in: CountSpec::Exact(1),
+        struct_in: SizeSpec::Exact(0),
+        scalar_out: CountSpec::Exact(5),
+        struct_out: SizeSpec::Any,
+        allow_async: false,
+    },
+    MethodSpec {
+        selector: K_IOSURFACE_SET_DISPLAY_MODE,
+        scalar_in: CountSpec::Exact(2),
+        struct_in: SizeSpec::Exact(0),
+        scalar_out: CountSpec::Exact(4),
         struct_out: SizeSpec::Exact(0),
         allow_async: false,
     },
@@ -782,6 +877,30 @@ impl UserClient for IoSurfaceRootUserClient {
                 args.scalars_out.push(cmds);
                 Ok(())
             }
+            K_IOSURFACE_GET_EDID => {
+                let (raw, parsed) = self.svc.edid_info();
+                let mfg_u32 = ((parsed.manufacturer[0] as u32) << 16)
+                    | ((parsed.manufacturer[1] as u32) << 8)
+                    | (parsed.manufacturer[2] as u32);
+                let ver_rev = ((parsed.version as u32) << 8) | (parsed.revision as u32);
+                args.scalars_out.push(raw.len() as u64);
+                args.scalars_out.push(mfg_u32 as u64);
+                args.scalars_out.push(parsed.preferred_width as u64);
+                args.scalars_out.push(parsed.preferred_height as u64);
+                args.scalars_out.push(ver_rev as u64);
+                args.struct_out.extend_from_slice(&raw);
+                Ok(())
+            }
+            K_IOSURFACE_SET_DISPLAY_MODE => {
+                let (w, h, sw, flips) = self
+                    .svc
+                    .switch_display_mode(args.scalars_in[0] as u32, args.scalars_in[1] as u32)?;
+                args.scalars_out.push(w as u64);
+                args.scalars_out.push(h as u64);
+                args.scalars_out.push(sw);
+                args.scalars_out.push(flips);
+                Ok(())
+            }
             _ => Err(KernReturn::IoUnsupported),
         }
     }
@@ -815,7 +934,8 @@ impl ServiceInstance for IoSurfaceRootService {
             "AllocatedSurfaces",
             OsValue::u64(self.inner.surfaces.lock().len() as u64),
         );
-        if let Some(gpu) = self.inner.bound_gpu.lock().clone() {
+        let gpu_opt = self.inner.bound_gpu.lock().clone();
+        if let Some(gpu) = gpu_opt {
             let tel = gpu.telemetry();
             out.insert("VirtioGpuScanoutBound", OsValue::Bool(true));
             out.insert("DoubleBuffered", OsValue::Bool(tel.double_buffered));

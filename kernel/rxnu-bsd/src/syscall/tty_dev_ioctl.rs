@@ -24,6 +24,12 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.oslog.handle_ioctl(proc, cmd, arg_uptr);
     }
+    if proc.fds.lock().is_display_control_fd(fd) && (cmd & 0xFF00) == 0x4400 {
+        return proc
+            .vfs
+            .display_ctl
+            .handle_ioctl(proc, &proc.vfs.default_hid, cmd, arg_uptr);
+    }
     if proc.fds.lock().is_audio_dsp_fd(fd) && (cmd & 0xFF00) == 0x5000 {
         return proc.vfs.audio_dsp.handle_ioctl(proc, cmd, arg_uptr);
     }

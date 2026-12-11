@@ -1,0 +1,8 @@
+[package]
+name = "bin-displayctl"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "bin-displayctl"
+path = "src/main.rs"

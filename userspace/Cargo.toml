@@ -15,6 +15,7 @@ members = [
     "bin-sandbox-exec",
     "bin-fswatch",
     "bin-audioctl",
+    "bin-displayctl",
 ]
 
 [profile.release]
