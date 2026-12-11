@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 
 //! `drv-virtio-gpu` — 100% `#![forbid(unsafe_code)]` PCIe `virtio-gpu-pci` (`1af4:1050`)
-//! VirtIO 1.0 Modern ControlQ + Intel VT-d DMA Hardware Scanout Driver & Cross-Process Zero-Copy
-//! `IOSurfaceRoot` / `IOSurfaceRootUserClient` (`IOSurface.framework`) Service (`Stage M40..M45` — `v8.0.0` GA).
+//! VirtIO 1.0 Modern `controlq` + `cursorq` Hardware Cursor, Double-Buffered Damage-Rect
+//! Compositor & Cross-Process Zero-Copy `IOSurfaceRoot` Service (`Stage M40..M49` — `v8.4.0`).
 
 extern crate alloc;
 
@@ -14,6 +14,7 @@ pub use hw::{VirtioGpuController, VirtioGpuDriver, VirtioGpuTelemetry};
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use bus_pcie::PciMatchRule;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -73,6 +74,119 @@ impl VirtioGpuCtrlHdr {
     }
 }
 
+/// 16-byte `virtio_gpu_cursor_pos` wire structure (`VirtIO 1.2 §5.7.6.10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioGpuCursorPos {
+    pub scanout_id: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// 56-byte `virtio_gpu_update_cursor` wire structure (`VIRTIO_GPU_CMD_UPDATE_CURSOR` / `MOVE_CURSOR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioGpuUpdateCursor {
+    pub hdr: VirtioGpuCtrlHdr,
+    pub pos: VirtioGpuCursorPos,
+    pub resource_id: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+}
+
+impl VirtioGpuUpdateCursor {
+    pub const SIZE: usize = VIRTIO_GPU_CURSOR_CMD_LEN;
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..24].copy_from_slice(&self.hdr.encode());
+        out[24..28].copy_from_slice(&self.pos.scanout_id.to_le_bytes());
+        out[28..32].copy_from_slice(&self.pos.x.to_le_bytes());
+        out[32..36].copy_from_slice(&self.pos.y.to_le_bytes());
+        out[40..44].copy_from_slice(&self.resource_id.to_le_bytes());
+        out[44..48].copy_from_slice(&self.hot_x.to_le_bytes());
+        out[48..52].copy_from_slice(&self.hot_y.to_le_bytes());
+        out
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self, KernReturn> {
+        if b.len() < Self::SIZE {
+            return Err(KernReturn::IoBadArgument);
+        }
+        Ok(Self {
+            hdr: VirtioGpuCtrlHdr::decode(&b[0..24])?,
+            pos: VirtioGpuCursorPos {
+                scanout_id: u32::from_le_bytes(b[24..28].try_into().unwrap()),
+                x: u32::from_le_bytes(b[28..32].try_into().unwrap()),
+                y: u32::from_le_bytes(b[32..36].try_into().unwrap()),
+            },
+            resource_id: u32::from_le_bytes(b[40..44].try_into().unwrap()),
+            hot_x: u32::from_le_bytes(b[44..48].try_into().unwrap()),
+            hot_y: u32::from_le_bytes(b[48..52].try_into().unwrap()),
+        })
+    }
+}
+
+/// Encodes `VIRTIO_GPU_CMD_UPDATE_CURSOR` (`56` bytes) for `cursorq` (`queue #1`).
+pub fn encode_update_cursor(
+    scanout_id: u32,
+    x: u32,
+    y: u32,
+    resource_id: u32,
+    hot_x: u32,
+    hot_y: u32,
+) -> [u8; 56] {
+    VirtioGpuUpdateCursor {
+        hdr: VirtioGpuCtrlHdr {
+            cmd_type: VIRTIO_GPU_CMD_UPDATE_CURSOR,
+            flags: 0,
+            fence_id: 0,
+            ctx_id: 0,
+            ring_idx: 0,
+        },
+        pos: VirtioGpuCursorPos { scanout_id, x, y },
+        resource_id,
+        hot_x,
+        hot_y,
+    }
+    .encode()
+}
+
+/// Encodes `VIRTIO_GPU_CMD_MOVE_CURSOR` (`56` bytes) for `cursorq` (`queue #1`).
+pub fn encode_move_cursor(scanout_id: u32, x: u32, y: u32, resource_id: u32) -> [u8; 56] {
+    VirtioGpuUpdateCursor {
+        hdr: VirtioGpuCtrlHdr {
+            cmd_type: VIRTIO_GPU_CMD_MOVE_CURSOR,
+            flags: 0,
+            fence_id: 0,
+            ctx_id: 0,
+            ring_idx: 0,
+        },
+        pos: VirtioGpuCursorPos { scanout_id, x, y },
+        resource_id,
+        hot_x: 0,
+        hot_y: 0,
+    }
+    .encode()
+}
+
+/// Synthesizes a `64x64` (`16,384`-byte) `B8G8R8A8_UNORM` hardware arrow cursor with alpha outline.
+pub fn synthesize_arrow_cursor_64x64_bgra() -> Vec<u8> {
+    let mut buf = vec![0u8; VIRTIO_GPU_CURSOR_BYTES];
+    for y in 0..24usize {
+        let span = if y < 17 { y + 1 } else { (24 - y).max(2) };
+        for x in 0..span.min(18) {
+            let is_border = x == 0 || x + 1 == span.min(18) || y == 0 || (y == 16 && x > 6);
+            let px: [u8; 4] = if is_border {
+                [0x10, 0x10, 0x10, 0xFF] // opaque near-black border
+            } else {
+                [0xFF, 0xFF, 0xFF, 0xFF] // crisp white arrow interior
+            };
+            let off = (y * 64 + x) * 4;
+            buf[off..off + 4].copy_from_slice(&px);
+        }
+    }
+    buf
+}
+
 /// Encodes `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` (`24` bytes).
 pub fn encode_get_display_info() -> [u8; 24] {
     VirtioGpuCtrlHdr {
@@ -122,6 +236,21 @@ pub fn encode_resource_create_2d(
     out[28..32].copy_from_slice(&format.to_le_bytes());
     out[32..36].copy_from_slice(&width.to_le_bytes());
     out[36..40].copy_from_slice(&height.to_le_bytes());
+    out
+}
+
+/// Encodes `VIRTIO_GPU_CMD_RESOURCE_UNREF` (`32` bytes).
+pub fn encode_resource_unref(resource_id: u32) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let hdr = VirtioGpuCtrlHdr {
+        cmd_type: VIRTIO_GPU_CMD_RESOURCE_UNREF,
+        flags: 0,
+        fence_id: 0,
+        ctx_id: 0,
+        ring_idx: 0,
+    };
+    out[0..24].copy_from_slice(&hdr.encode());
+    out[24..28].copy_from_slice(&resource_id.to_le_bytes());
     out
 }
 
@@ -225,6 +354,12 @@ pub fn encode_resource_flush(
     out
 }
 
+/// Computes the exact byte offset in a 2D BGRA backing surface for a damage rectangle `(rx, ry)`.
+#[inline]
+pub const fn compute_damage_rect_byte_offset(stride_bytes: u32, rx: u32, ry: u32) -> u64 {
+    (ry as u64) * (stride_bytes as u64) + (rx as u64) * 4
+}
+
 struct IoSurfaceEntry {
     width: u32,
     height: u32,
@@ -243,7 +378,8 @@ struct IoSurfaceRootInner {
     bound_gpu: IrqSpinLock<Option<Arc<VirtioGpuController>>>,
 }
 
-/// Global/Registry `IOSurfaceRoot` service managing cross-process zero-copy `IOSurface` buffers!
+/// Global/Registry `IOSurfaceRoot` service managing cross-process zero-copy `IOSurface` buffers
+/// and double-buffered damage-rect VirtIO-GPU scanout & hardware cursor composition!
 #[derive(Clone)]
 pub struct IoSurfaceRootService {
     inner: Arc<IoSurfaceRootInner>,
@@ -290,6 +426,46 @@ impl IoSurfaceRootService {
         Ok(())
     }
 
+    /// Paints a clipped BGRA damage rectangle `(rx, ry, rw, rh)` into `surface_id`.
+    pub fn fill_surface_rect_bgra(
+        &self,
+        surface_id: u32,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+        bgra_pixel: u32,
+    ) -> Result<(), KernReturn> {
+        let ent = self
+            .inner
+            .surfaces
+            .lock()
+            .get(&surface_id)
+            .cloned()
+            .ok_or(KernReturn::IoNotFound)?;
+        if rx >= ent.width || ry >= ent.height || rw == 0 || rh == 0 {
+            return Err(KernReturn::IoBadArgument);
+        }
+        if !ent.has_live_frames {
+            return Ok(());
+        }
+        let x_end = rx.saturating_add(rw).min(ent.width);
+        let y_end = ry.saturating_add(rh).min(ent.height);
+        for y in ry..y_end {
+            for x in rx..x_end {
+                let byte_off = (y as usize) * (ent.stride as usize) + (x as usize) * 4;
+                let page_idx = byte_off / PAGE_SIZE;
+                let in_page = byte_off % PAGE_SIZE;
+                if let Some(&pa) = ent.phys_addrs.get(page_idx) {
+                    let io = IoMem::from_phys_range(pa, PAGE_SIZE).map_err(|_| KernReturn::Failure)?;
+                    io.write_u32(in_page, bgra_pixel)
+                        .map_err(|_| KernReturn::Failure)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn present_surface_to_scanout(&self, surface_id: u32) -> Result<u64, KernReturn> {
         let ent = self
             .inner
@@ -311,6 +487,71 @@ impl IoSurfaceRootService {
             ent.stride,
             &ent.phys_addrs,
         )
+    }
+
+    /// Double-buffered damage-rect present: transfers only `(rx, ry, rw, rh)` to the host 2D resource,
+    /// performs an atomic `SET_SCANOUT` page-flip if switching front/back `IOSurface`, and flushes
+    /// only the damaged rectangle! Returns `(damage_rect_flushes, page_flips)`.
+    pub fn present_surface_damage_rect(
+        &self,
+        surface_id: u32,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+    ) -> Result<(u64, u64), KernReturn> {
+        let ent = self
+            .inner
+            .surfaces
+            .lock()
+            .get(&surface_id)
+            .cloned()
+            .ok_or(KernReturn::IoNotFound)?;
+        let gpu = self
+            .inner
+            .bound_gpu
+            .lock()
+            .clone()
+            .ok_or(KernReturn::NotSupported)?;
+        gpu.present_iosurface_damage_rect(
+            surface_id,
+            ent.width,
+            ent.height,
+            ent.stride,
+            &ent.phys_addrs,
+            rx,
+            ry,
+            rw,
+            rh,
+        )
+    }
+
+    /// Uploads the 64x64 BGRA hardware arrow cursor resource and activates it on `cursorq` (`queue #1`).
+    pub fn install_hardware_cursor(
+        &self,
+        x: u32,
+        y: u32,
+        hot_x: u32,
+        hot_y: u32,
+    ) -> Result<u64, KernReturn> {
+        let gpu = self
+            .inner
+            .bound_gpu
+            .lock()
+            .clone()
+            .ok_or(KernReturn::NotSupported)?;
+        gpu.install_default_cursor(x, y, hot_x, hot_y)
+    }
+
+    /// Moves the active 64x64 hardware cursor via `VIRTIO_GPU_CMD_MOVE_CURSOR` on `cursorq` (`queue #1`).
+    pub fn move_hardware_cursor(&self, x: u32, y: u32) -> Result<u64, KernReturn> {
+        let gpu = self
+            .inner
+            .bound_gpu
+            .lock()
+            .clone()
+            .ok_or(KernReturn::NotSupported)?;
+        gpu.move_cursor(x, y)
     }
 
     pub fn create_surface(
@@ -371,7 +612,7 @@ impl IoSurfaceRootService {
     }
 }
 
-static IOSURFACE_METHODS: [MethodSpec; 6] = [
+static IOSURFACE_METHODS: [MethodSpec; 9] = [
     MethodSpec {
         selector: K_IOSURFACE_CREATE,
         scalar_in: CountSpec::Exact(4),
@@ -415,6 +656,30 @@ static IOSURFACE_METHODS: [MethodSpec; 6] = [
     MethodSpec {
         selector: K_IOSURFACE_PRESENT_SCANOUT,
         scalar_in: CountSpec::Exact(1),
+        struct_in: SizeSpec::Exact(0),
+        scalar_out: CountSpec::Exact(1),
+        struct_out: SizeSpec::Exact(0),
+        allow_async: false,
+    },
+    MethodSpec {
+        selector: K_IOSURFACE_PRESENT_DAMAGE_RECT,
+        scalar_in: CountSpec::Exact(5),
+        struct_in: SizeSpec::Exact(0),
+        scalar_out: CountSpec::Exact(2),
+        struct_out: SizeSpec::Exact(0),
+        allow_async: false,
+    },
+    MethodSpec {
+        selector: K_IOSURFACE_UPDATE_CURSOR,
+        scalar_in: CountSpec::Exact(4),
+        struct_in: SizeSpec::Exact(0),
+        scalar_out: CountSpec::Exact(1),
+        struct_out: SizeSpec::Exact(0),
+        allow_async: false,
+    },
+    MethodSpec {
+        selector: K_IOSURFACE_MOVE_CURSOR,
+        scalar_in: CountSpec::Exact(2),
         struct_in: SizeSpec::Exact(0),
         scalar_out: CountSpec::Exact(1),
         struct_out: SizeSpec::Exact(0),
@@ -488,6 +753,35 @@ impl UserClient for IoSurfaceRootUserClient {
                 args.scalars_out.push(flushes);
                 Ok(())
             }
+            K_IOSURFACE_PRESENT_DAMAGE_RECT => {
+                let (dmg_flushes, flips) = self.svc.present_surface_damage_rect(
+                    args.scalars_in[0] as u32,
+                    args.scalars_in[1] as u32,
+                    args.scalars_in[2] as u32,
+                    args.scalars_in[3] as u32,
+                    args.scalars_in[4] as u32,
+                )?;
+                args.scalars_out.push(dmg_flushes);
+                args.scalars_out.push(flips);
+                Ok(())
+            }
+            K_IOSURFACE_UPDATE_CURSOR => {
+                let cmds = self.svc.install_hardware_cursor(
+                    args.scalars_in[0] as u32,
+                    args.scalars_in[1] as u32,
+                    args.scalars_in[2] as u32,
+                    args.scalars_in[3] as u32,
+                )?;
+                args.scalars_out.push(cmds);
+                Ok(())
+            }
+            K_IOSURFACE_MOVE_CURSOR => {
+                let cmds = self
+                    .svc
+                    .move_hardware_cursor(args.scalars_in[0] as u32, args.scalars_in[1] as u32)?;
+                args.scalars_out.push(cmds);
+                Ok(())
+            }
             _ => Err(KernReturn::IoUnsupported),
         }
     }
@@ -524,8 +818,14 @@ impl ServiceInstance for IoSurfaceRootService {
         if let Some(gpu) = self.inner.bound_gpu.lock().clone() {
             let tel = gpu.telemetry();
             out.insert("VirtioGpuScanoutBound", OsValue::Bool(true));
+            out.insert("DoubleBuffered", OsValue::Bool(tel.double_buffered));
             out.insert("VirtioGpuFlushes", OsValue::u64(tel.scanout_flushes));
+            out.insert("VirtioGpuDamageFlushes", OsValue::u64(tel.damage_rect_flushes));
+            out.insert("VirtioGpuPageFlips", OsValue::u64(tel.page_flips));
             out.insert("VirtioGpuControlqCmds", OsValue::u64(tel.controlq_commands));
+            out.insert("VirtioGpuCursorqCmds", OsValue::u64(tel.cursorq_commands));
+            out.insert("CursorX", OsValue::u64(tel.cursor_x as u64));
+            out.insert("CursorY", OsValue::u64(tel.cursor_y as u64));
         }
     }
 

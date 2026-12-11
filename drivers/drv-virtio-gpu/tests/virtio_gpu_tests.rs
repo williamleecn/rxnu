@@ -1,6 +1,6 @@
-//! Stage M40..M45 (`v8.0.0` GA) — Integration Tests for VirtIO-GPU 2D Wire Codecs,
-//! Scatter-Gather `RESOURCE_ATTACH_BACKING`, `GET_DISPLAY_INFO`, & Cross-Process Zero-Copy
-//! `IOSurfaceRoot` / `IOSurfaceRootUserClient` Shared Framebuffer Grants.
+//! Stage M40..M49 (`v8.4.0`) — Integration Tests for VirtIO-GPU 2D `controlq` + `cursorq` Wire Codecs,
+//! `64x64` BGRA Hardware Cursor Synthesis, Double-Buffered Damage-Rect Offset Calculation,
+//! & Cross-Process Zero-Copy `IOSurfaceRoot` / `IOSurfaceRootUserClient` Shared Framebuffer Grants.
 
 use drv_virtio_gpu::*;
 use rio_kit::{IoRegistry, MethodArgs, ServiceInstance, TaskCredentials};
@@ -71,6 +71,42 @@ fn test_m45_virtio_gpu_display_info_and_attach_backing_scatter_gather_codecs() {
 }
 
 #[test]
+fn test_m49_cursorq_wire_codecs_arrow_bitmap_and_damage_rect_offsets() {
+    let upd = encode_update_cursor(0, 640, 400, VIRTIO_GPU_DEFAULT_CURSOR_RESOURCE_ID, 1, 2);
+    assert_eq!(upd.len(), VIRTIO_GPU_CURSOR_CMD_LEN);
+    let dec_upd = VirtioGpuUpdateCursor::decode(&upd).unwrap();
+    assert_eq!(dec_upd.hdr.cmd_type, VIRTIO_GPU_CMD_UPDATE_CURSOR);
+    assert_eq!(dec_upd.pos.scanout_id, 0);
+    assert_eq!((dec_upd.pos.x, dec_upd.pos.y), (640, 400));
+    assert_eq!(dec_upd.resource_id, VIRTIO_GPU_DEFAULT_CURSOR_RESOURCE_ID);
+    assert_eq!((dec_upd.hot_x, dec_upd.hot_y), (1, 2));
+
+    let mv = encode_move_cursor(0, 912, 515, VIRTIO_GPU_DEFAULT_CURSOR_RESOURCE_ID);
+    let dec_mv = VirtioGpuUpdateCursor::decode(&mv).unwrap();
+    assert_eq!(dec_mv.hdr.cmd_type, VIRTIO_GPU_CMD_MOVE_CURSOR);
+    assert_eq!((dec_mv.pos.x, dec_mv.pos.y), (912, 515));
+    assert_eq!(dec_mv.resource_id, VIRTIO_GPU_DEFAULT_CURSOR_RESOURCE_ID);
+
+    let unref = encode_resource_unref(2);
+    assert_eq!(
+        VirtioGpuCtrlHdr::decode(&unref).unwrap().cmd_type,
+        VIRTIO_GPU_CMD_RESOURCE_UNREF
+    );
+    assert_eq!(u32::from_le_bytes(unref[24..28].try_into().unwrap()), 2);
+
+    let cursor_bgra = synthesize_arrow_cursor_64x64_bgra();
+    assert_eq!(cursor_bgra.len(), VIRTIO_GPU_CURSOR_BYTES);
+    // Top-left border pixel (0, 0) is opaque dark border; interior pixel (2, 4) is opaque white; (63, 63) is transparent!
+    assert_eq!(&cursor_bgra[0..4], &[0x10, 0x10, 0x10, 0xFF]);
+    let interior_off = (4 * 64 + 2) * 4;
+    assert_eq!(&cursor_bgra[interior_off..interior_off + 4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(&cursor_bgra[VIRTIO_GPU_CURSOR_BYTES - 4..], &[0, 0, 0, 0]);
+
+    // Damage-rect byte offset on a 1280x800 BGRA surface (`stride = 5120` bytes) at `(100, 50)`:
+    assert_eq!(compute_damage_rect_byte_offset(5120, 100, 50), 50 * 5120 + 100 * 4);
+}
+
+#[test]
 fn test_m40_iosurface_root_cross_client_zero_copy_shared_phys_frames() {
     let reg = IoRegistry::new();
     let node = register_iosurface_root(&reg);
@@ -84,7 +120,7 @@ fn test_m40_iosurface_root_cross_client_zero_copy_shared_phys_frames() {
         .new_user_client(&TaskCredentials::KERNEL_SELF, 0, None)
         .unwrap();
 
-    // Process A creates a `640x480` 32-bpp BGRA `IOSurface`!
+    // Process A creates front & back `640x480` 32-bpp BGRA `IOSurface` swapchain buffers!
     let mut out_a = Vec::new();
     let mut out_struct = Vec::new();
     let in_create = [640u64, 480, 4, IOSURFACE_PIXEL_FORMAT_BGRA as u64];
@@ -102,6 +138,13 @@ fn test_m40_iosurface_root_cross_client_zero_copy_shared_phys_frames() {
     let surface_id = out_a[0] as u32;
     assert_eq!(surface_id, 1);
     assert!(out_a[1] >= 640 * 480 * 4);
+
+    let (back_id, _, _, _) = svc
+        .create_surface(640, 480, 4, IOSURFACE_PIXEL_FORMAT_BGRA)
+        .unwrap();
+    assert_eq!(back_id, 2);
+    svc.fill_surface_rect_bgra(back_id, 16, 16, 64, 64, 0xFF33_88EE)
+        .unwrap();
 
     // Process B looks up `surface_id = 1`, locks/unlocks (incrementing `seed`), and maps identical physical frames!
     let mut out_b = Vec::new();

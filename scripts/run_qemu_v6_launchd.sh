@@ -77,7 +77,7 @@ case "${ACCEL_MODE}" in
         ;;
 esac
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v8.3.0 (M48) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v8.4.0 (M49) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
@@ -195,7 +195,7 @@ GPT_PY
 if [ "${MODE}" = "--verify" ]; then
     echo "=== [2/3] Starting Ephemeral HTTP/1.1 + ECDSA TLS 1.3 Responder & Provisioning GPT APFS Data SSD ==="
     TLS_DIR="$(mktemp -d)"
-    DATA_APFS_IMG="${TLS_DIR}/data_apfs_v83.img"
+    DATA_APFS_IMG="${TLS_DIR}/data_apfs_v84.img"
     create_gpt_apfs_data_disk "${DATA_APFS_IMG}"
     SRV_PID=""
     cleanup() {
@@ -288,8 +288,8 @@ PYEOF
     SRV_PID=$!
     sleep 0.3
 
-    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] with Unmodified Apple /sbin/launchd (PID 1) & Persistent Read-Write APFS /System/Volumes/Data ==="
-    QEMU_TIMEOUT="${QEMU_TIMEOUT:-560}"
+    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] with Unmodified Apple /sbin/launchd (PID 1), VirtIO-GPU cursorq & VirtIO-Keyboard/Tablet ==="
+    QEMU_TIMEOUT="${QEMU_TIMEOUT:-620}"
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
     rm -f "${OUT_LOG}"
     BOOT_START_EPOCH="$(date +%s)"
@@ -306,7 +306,7 @@ PYEOF
         while IFS= read -r line; do
             if [[ "${line}" == __WAIT_FOR__\ * ]]; then
                 wait_tok="${line#__WAIT_FOR__ }"
-                for _rw in $(seq 1 2600); do
+                for _rw in $(seq 1 2800); do
                     if [ -f "${OUT_LOG}" ] && grep -q "${wait_tok}" "${OUT_LOG}" 2>/dev/null; then
                         break
                     fi
@@ -449,6 +449,11 @@ echo "RXNU_M48_APFS_RENAME_OK" > /System/Volumes/Data/m48_stage.txt
 /usr/sbin/sysctl kern.apfs_data_xid
 echo "M48_APFS_RW_DATA_DONE=1"
 __WAIT_FOR__ M48_APFS_RW_DATA_DONE=1
+echo "=== [M49-CHECK 15] VirtIO-GPU cursorq Hardware Cursor, Double-Buffered Damage-Rect Compositor & VirtIO-Keyboard/Tablet (IOHIDSystem) ==="
+/usr/sbin/ioreg -w 0 -b -c IOHIDSystem | /usr/bin/grep -E "AppleVirtIOHIDDriver|Product|HIDKind|SupportsEvAbs|AbsMaxX|VtdDomainId"
+/usr/sbin/sysctl kern.hid_input_summary kern.virtio_gpu_summary
+echo "M49_GPU_CURSOR_HID_DONE=1"
+__WAIT_FOR__ M49_GPU_CURSOR_HID_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -465,6 +470,8 @@ GUEST_CMDS
         -m 2048M \
         -vga std \
         -device "virtio-gpu-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+        -device "virtio-keyboard-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+        -device "virtio-tablet-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
         -drive format=raw,file="fat:rw:${ESP_DIR}" \
         -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \
@@ -530,10 +537,16 @@ GUEST_CMDS
         "RXNU_M44_LIVE_SSH_PORT22_OK" \
         "M44_SSH_EXIT=0" \
         "VirtIO-GPU 2D 1af4:1050 online:" \
-        "zero-copy flushes=1 cmds=6 VT-d FSTS=0x0" \
+        "double_buf=true flips=1 dmg_flushes=1 flushes=2" \
+        "cursorq_cmds=2 cursor=(720,460) VT-d FSTS=0x0" \
         "\"IOClass\" = \"AppleVirtIOGPU\"" \
+        "\"CursorqEnabled\" = Yes" \
+        "\"CursorqCommands\" = 2" \
+        "\"DoubleBuffered\" = Yes" \
+        "\"PageFlips\" = 1" \
+        "\"DamageRectFlushes\" = 1" \
         "\"VirtioGpuScanoutBound\" = Yes" \
-        "\"VirtioGpuFlushes\" = 1" \
+        "\"VirtioGpuFlushes\" = 2" \
         "\"IOClass\" = \"AppleMobileFileIntegrity\"" \
         "\"HostSpecialPort\" = 18" \
         "M45_SIGNED_EXEC_EXIT=0" \
@@ -578,6 +591,12 @@ GUEST_CMDS
         "M48_FSCTL_ROLE_EXIT=0" \
         "kern.apfs_data_xid: [6-9]\|kern.apfs_data_xid: [1-9][0-9]" \
         "M48_APFS_RW_DATA_DONE=1" \
+        "\"HIDKind\" = \"Keyboard\"" \
+        "\"HIDKind\" = \"Tablet\"" \
+        "\"AbsMaxX\" = 32767" \
+        "kern.hid_input_summary: devices=2 keyboards=1 tablets=1" \
+        "kern.virtio_gpu_summary: 1280x800 scanouts=1 double_buffered=1 flips=1 damage_flushes=1" \
+        "M49_GPU_CURSOR_HID_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -626,7 +645,7 @@ VERIFY_APFS_PY
         echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
-    echo "=== ALL V6..M48 LIVE PERSISTENT APFS DATA + 4-CORE SMP + VM_STAT + LAUNCHD + LOGD + CODESIGN + TLS 1.3 CHECKS VERIFIED! ==="
+    echo "=== ALL V6..M49 LIVE VIRTIO-GPU CURSORQ + DOUBLE-BUF COMPOSITOR + VIRTIO-HID + APFS DATA + 4-CORE SMP CHECKS VERIFIED! ==="
     exit 0
 fi
 
@@ -643,6 +662,8 @@ exec qemu-system-x86_64 \
     -m 2048M \
     -vga std \
     -device "virtio-gpu-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+    -device "virtio-keyboard-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+    -device "virtio-tablet-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
     -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
     -drive format=raw,file="fat:rw:${ESP_DIR}" \
     -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \

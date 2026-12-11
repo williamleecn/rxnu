@@ -1,0 +1,153 @@
+//! Stage M49 (`v8.4.0`) — Production PCIe `virtio-gpu-pci` (`controlq` + `cursorq` Hardware Cursor
+//! & Double-Buffered Damage-Rect `IOSurface` Swapchain) + Multi-Device PCIe `virtio-input-pci`
+//! (`virtio-keyboard-pci` & `virtio-tablet-pci` -> `IOHIDSystem`) Bootstrap Engine.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use bus_pcie::PciBus;
+use drv_hid_input::{HidEventQueue, VirtioHidDriver};
+use drv_virtio_gpu::{IoSurfaceRootService, VirtioGpuController, VirtioGpuDriver};
+use rio_kit::BusManager;
+use rxnu_bsd::vfs::{register_hw_hid_and_display_hooks, RamFs};
+use rxnu_hal::iommu::IntelVtdEngine;
+use rxnu_hal::kprintln;
+use rxnu_hal::sync::IrqSpinLock;
+
+static PROD_HID_STATE: IrqSpinLock<Option<(Arc<VirtioHidDriver>, Arc<HidEventQueue>)>> =
+    IrqSpinLock::new(None);
+static PROD_GPU_STATE: IrqSpinLock<Option<Arc<VirtioGpuController>>> = IrqSpinLock::new(None);
+
+fn prod_hw_hid_poll_hook() {
+    let drv_opt = PROD_HID_STATE.lock().as_ref().map(|(d, _)| Arc::clone(d));
+    if let Some(drv) = drv_opt {
+        let _ = drv.poll_all_devices();
+    }
+}
+
+fn prod_hw_hid_summary_hook() -> String {
+    let Some((drv, q)) = PROD_HID_STATE.lock().clone() else {
+        return String::from("devices=0 events=0 pointer=0,0");
+    };
+    let devs = drv.devices();
+    let mut kbd = 0usize;
+    let mut tab = 0usize;
+    for d in &devs {
+        if d.supports_ev_abs() {
+            tab += 1;
+        } else {
+            kbd += 1;
+        }
+    }
+    let (px, py) = q.pointer_position();
+    format!(
+        "devices={} keyboards={} tablets={} events={} pointer={},{}",
+        devs.len(),
+        kbd,
+        tab,
+        q.total_events_pushed(),
+        px,
+        py
+    )
+}
+
+fn prod_hw_gpu_summary_hook() -> String {
+    let Some(gpu) = PROD_GPU_STATE.lock().clone() else {
+        return String::from("scanouts=0 double_buffered=0 flips=0 damage_flushes=0 cursorq_cmds=0");
+    };
+    let t = gpu.telemetry();
+    format!(
+        "{}x{} scanouts={} double_buffered={} flips={} damage_flushes={} flushes={} controlq_cmds={} cursorq_cmds={} cursor={},{}",
+        t.display_width,
+        t.display_height,
+        t.num_scanouts,
+        u8::from(t.double_buffered),
+        t.page_flips,
+        t.damage_rect_flushes,
+        t.scanout_flushes,
+        t.controlq_commands,
+        t.cursorq_commands,
+        t.cursor_x,
+        t.cursor_y
+    )
+}
+
+pub(crate) fn init_virtio_gpu_and_hid_subsystem(
+    vtd: &Arc<IntelVtdEngine>,
+    pci_mgr: &BusManager<PciBus>,
+    root_vfs: &Arc<RamFs>,
+    iosurface_svc: &IoSurfaceRootService,
+) {
+    let gpu_drv = VirtioGpuDriver::new(Arc::clone(vtd));
+    if pci_mgr.register_driver(gpu_drv.clone()) > 0 {
+        if let Some(gpu) = gpu_drv.controller() {
+            iosurface_svc.bind_virtio_gpu(Arc::clone(&gpu));
+            // 1. Allocate Double-Buffered Front/Back `IOSurface` Swapchain (`IOSurface#1` & `IOSurface#2`)
+            if let (Ok((front_id, _, _, _)), Ok((back_id, _, _, _))) = (
+                iosurface_svc.create_surface(64, 64, 4, drv_virtio_gpu::IOSURFACE_PIXEL_FORMAT_BGRA),
+                iosurface_svc.create_surface(64, 64, 4, drv_virtio_gpu::IOSURFACE_PIXEL_FORMAT_BGRA),
+            ) {
+                let _ = iosurface_svc.fill_surface_solid_bgra(front_id, 0xFF00_D4AA);
+                let _ = iosurface_svc.present_surface_to_scanout(front_id);
+
+                // 2. Paint partial damage rectangle `(16, 16, 32, 32)` on Backbuffer & atomically page-flip!
+                let _ = iosurface_svc.fill_surface_solid_bgra(back_id, 0xFF14_2038);
+                let _ = iosurface_svc.fill_surface_rect_bgra(back_id, 16, 16, 32, 32, 0xFF40_E0D0);
+                let _ = iosurface_svc.present_surface_damage_rect(back_id, 16, 16, 32, 32);
+
+                // 3. Upload 64x64 BGRA Hardware Arrow Cursor & exercise `cursorq` (`UPDATE_CURSOR` + `MOVE_CURSOR`)
+                let _ = iosurface_svc.install_hardware_cursor(640, 400, 1, 1);
+                let _ = iosurface_svc.move_hardware_cursor(720, 460);
+            }
+
+            let tel = gpu.telemetry();
+            root_vfs
+                .default_hid
+                .configure_screen_bounds(tel.display_width, tel.display_height);
+            let gpu_for_cursor = Arc::clone(&gpu);
+            root_vfs.default_hid.set_cursor_move_hook(move |cx, cy| {
+                let _ = gpu_for_cursor.move_cursor(cx, cy);
+            });
+            *PROD_GPU_STATE.lock() = Some(Arc::clone(&gpu));
+
+            let fsts = vtd.fault_status().unwrap_or(0);
+            kprintln!(
+                "[pid 0: kernel_task] VirtIO-GPU 2D 1af4:1050 online: {}x{} scanouts={}, double_buf={} flips={} dmg_flushes={} flushes={} ctrl_cmds={} cursorq_cmds={} cursor=({},{}) VT-d FSTS=0x{:x}",
+                tel.display_width,
+                tel.display_height,
+                tel.num_scanouts,
+                tel.double_buffered,
+                tel.page_flips,
+                tel.damage_rect_flushes,
+                tel.scanout_flushes,
+                tel.controlq_commands,
+                tel.cursorq_commands,
+                tel.cursor_x,
+                tel.cursor_y,
+                fsts
+            );
+        }
+    }
+
+    let hid_drv = VirtioHidDriver::new(Arc::clone(vtd), Arc::clone(&root_vfs.default_hid));
+    let bound_hid = pci_mgr.register_driver(hid_drv.clone());
+    if bound_hid > 0 {
+        let _ = hid_drv.poll_all_devices();
+        for d in hid_drv.devices() {
+            kprintln!(
+                "[pid 0: kernel_task] VirtIO-Input 1af4:1052 bound: '{}' ({}, DID={}, IOVA=0x{:x}, EV_ABS={})",
+                d.device_name(),
+                d.kind().as_str(),
+                d.vtd_domain_id(),
+                d.vtd_iova_base(),
+                d.supports_ev_abs()
+            );
+        }
+    }
+    *PROD_HID_STATE.lock() = Some((hid_drv, Arc::clone(&root_vfs.default_hid)));
+    register_hw_hid_and_display_hooks(
+        Some(prod_hw_hid_poll_hook),
+        Some(prod_hw_hid_summary_hook),
+        Some(prod_hw_gpu_summary_hook),
+    );
+}

@@ -244,7 +244,7 @@ pub(crate) fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v8.3.0 M48)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v8.4.0 M49)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,
@@ -350,6 +350,8 @@ fn run_full_ktest_verification_suite(ctx: &HalContext) -> ! {
     halt_or_qemu_exit(QemuExitCode::Success)
 }
 
+#[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
+mod gpu_hid_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod production_boot;
 

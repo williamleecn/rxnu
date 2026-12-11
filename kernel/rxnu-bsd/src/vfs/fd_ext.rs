@@ -1,8 +1,10 @@
-//! Extended `FdTable` Descriptor Metadata (`stat_fd_ex`, `stat_fd`, `SCM_RIGHTS` FD-passing) &
-//! Hardware Network Bridge Hooks (`pump_hw_network_io`, `query_hw_ifconfig`, `execute_hw_ping`).
+//! Extended `FdTable` Descriptor Metadata (`stat_fd_ex`, `stat_fd`, `SCM_RIGHTS` FD-passing),
+//! Hardware Network Bridge Hooks (`pump_hw_network_io`, `query_hw_ifconfig`, `execute_hw_ping`),
+//! & Stage M49 VirtIO-HID / VirtIO-GPU Hardware Telemetry Hooks.
 
 use super::*;
 use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 impl RamFs {
     /// Enqueues `SCM_RIGHTS` (`SOL_SOCKET = 0xFFFF`, `SCM_RIGHTS = 1`) open file handles
@@ -139,10 +141,16 @@ impl FdTable {
 pub type HwIfconfigFn = fn() -> String;
 pub type HwPingFn = fn([u8; 4], u16) -> Option<u64>;
 pub type HwNetPumpFn = fn();
+pub type HwHidPollFn = fn();
+pub type HwSummaryFn = fn() -> String;
 
 static GLOBAL_HW_IFCONFIG_HOOK: IrqSpinLock<Option<HwIfconfigFn>> = IrqSpinLock::new(None);
 static GLOBAL_HW_PING_HOOK: IrqSpinLock<Option<HwPingFn>> = IrqSpinLock::new(None);
 static GLOBAL_HW_NET_PUMP_HOOK: IrqSpinLock<Option<HwNetPumpFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_HID_POLL_HOOK: IrqSpinLock<Option<HwHidPollFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_HID_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_GPU_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
+static HID_PUMP_DECIMATOR: AtomicU64 = AtomicU64::new(0);
 
 pub fn register_hw_network_hooks(ifcfg: Option<HwIfconfigFn>, ping: Option<HwPingFn>) {
     *GLOBAL_HW_IFCONFIG_HOOK.lock() = ifcfg;
@@ -153,6 +161,16 @@ pub fn register_hw_net_pump_hook(pump: Option<HwNetPumpFn>) {
     *GLOBAL_HW_NET_PUMP_HOOK.lock() = pump;
 }
 
+pub fn register_hw_hid_and_display_hooks(
+    hid_poll: Option<HwHidPollFn>,
+    hid_summary: Option<HwSummaryFn>,
+    gpu_summary: Option<HwSummaryFn>,
+) {
+    *GLOBAL_HW_HID_POLL_HOOK.lock() = hid_poll;
+    *GLOBAL_HW_HID_SUMMARY_HOOK.lock() = hid_summary;
+    *GLOBAL_HW_GPU_SUMMARY_HOOK.lock() = gpu_summary;
+}
+
 #[inline]
 pub fn pump_hw_network_io() {
     rxnu_hal::console::poll_serial_rx_fifo();
@@ -160,6 +178,36 @@ pub fn pump_hw_network_io() {
     if let Some(cb) = cb_opt {
         cb();
     }
+    if (HID_PUMP_DECIMATOR.fetch_add(1, Ordering::Relaxed) & 0x3F) == 0 {
+        let hid_cb = *GLOBAL_HW_HID_POLL_HOOK.lock();
+        if let Some(hcb) = hid_cb {
+            hcb();
+        }
+    }
+}
+
+pub fn query_hw_hid_summary(vfs: &RamFs) -> String {
+    let hid_cb = *GLOBAL_HW_HID_POLL_HOOK.lock();
+    if let Some(hcb) = hid_cb {
+        hcb();
+    }
+    if let Some(cb) = *GLOBAL_HW_HID_SUMMARY_HOOK.lock() {
+        return cb();
+    }
+    let (px, py) = vfs.default_hid.pointer_position();
+    format!(
+        "devices=0 events={} pointer={},{}",
+        vfs.default_hid.total_events_pushed(),
+        px,
+        py
+    )
+}
+
+pub fn query_hw_gpu_summary() -> String {
+    if let Some(cb) = *GLOBAL_HW_GPU_SUMMARY_HOOK.lock() {
+        return cb();
+    }
+    String::from("scanouts=0 double_buffered=0 flips=0 damage_flushes=0 cursorq_cmds=0 cursor=0,0")
 }
 
 pub fn query_hw_ifconfig() -> Vec<u8> {

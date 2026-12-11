@@ -331,7 +331,7 @@ impl RamFs {
                     bsize: 4096,
                     blocks: total_blks.max(16),
                     bfree: free_blks,
-                    files: ino_cnt.saturating_add(8192),
+                    files: ino_cnt.saturating_add(free_blks.clamp(256, 65_536)),
                     ffree: free_blks.clamp(256, 65_536),
                     fsid0: 0x0100_0010,
                     flags: DARWIN_MNT_LOCAL | DARWIN_MNT_JOURNALED,

@@ -179,6 +179,8 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.smp_per_cpu_syscalls" => Some(&[1, 125]),
         "kern.smp_per_cpu_ticks" => Some(&[1, 126]),
         "kern.apfs_data_xid" => Some(&[1, 127]),
+        "kern.hid_input_summary" => Some(&[1, 128]),
+        "kern.virtio_gpu_summary" => Some(&[1, 129]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -218,7 +220,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v8.3.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v8.4.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -330,6 +332,16 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
                 .map(|(_, x, ..)| x)
                 .unwrap_or(0);
             Ok((xid.to_le_bytes().to_vec(), true))
+        }
+        (1, 128) => {
+            let mut s = crate::vfs::query_hw_hid_summary(&proc.vfs);
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 129) => {
+            let mut s = crate::vfs::query_hw_gpu_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
         }
         (2, 2) => {
             let mut la = [0u8; 24];

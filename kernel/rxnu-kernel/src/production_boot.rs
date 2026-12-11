@@ -1,4 +1,4 @@
-//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v8.3.0` M48).
+//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v8.4.0` M49).
 //!
 //! Completely isolated from `--features ktest`:
 //! 1. Initializes PCIe ECAM, Intel VT-d IOMMU, dynamic `.rkext` SATA AHCI, Intel `e1000e` NIC (DHCPv4
@@ -682,7 +682,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v8.3.0 (M48) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v8.4.0 (M49) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -724,33 +724,12 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     let root_vfs = RamFs::new(true);
     let vtd_guard = init_vtd_and_e1000e(ctx, &registry, &pci_mgr, &root_vfs);
     if let Some(ref vtd) = vtd_guard {
-        let gpu_drv = drv_virtio_gpu::VirtioGpuDriver::new(Arc::clone(vtd));
-        if pci_mgr.register_driver(gpu_drv.clone()) > 0 {
-            if let Some(gpu) = gpu_drv.controller() {
-                iosurface_svc.bind_virtio_gpu(Arc::clone(&gpu));
-                if let Ok((sid, _, _, _)) = iosurface_svc.create_surface(
-                    64,
-                    64,
-                    4,
-                    drv_virtio_gpu::IOSURFACE_PIXEL_FORMAT_BGRA,
-                ) {
-                    let _ = iosurface_svc.fill_surface_solid_bgra(sid, 0xFF00_D4AA);
-                    let _ = iosurface_svc.present_surface_to_scanout(sid);
-                    let tel = gpu.telemetry();
-                    let fsts = vtd.fault_status().unwrap_or(0);
-                    kprintln!(
-                        "[pid 0: kernel_task] VirtIO-GPU 2D 1af4:1050 online: {}x{} scanouts={}, IOSurface#{} zero-copy flushes={} cmds={} VT-d FSTS=0x{:x}",
-                        tel.display_width,
-                        tel.display_height,
-                        tel.num_scanouts,
-                        sid,
-                        tel.scanout_flushes,
-                        tel.controlq_commands,
-                        fsts
-                    );
-                }
-            }
-        }
+        crate::gpu_hid_boot::init_virtio_gpu_and_hid_subsystem(
+            vtd,
+            &pci_mgr,
+            &root_vfs,
+            &iosurface_svc,
+        );
     }
 
     let mut mounted_hfs = false;
