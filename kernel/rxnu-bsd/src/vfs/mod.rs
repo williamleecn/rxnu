@@ -1,6 +1,7 @@
 //! Modular capability-safe VFS (`RamFs` + `UnifiedBufferCache` + Streaming `rxnu-apfs` Overlay +
 //! Persistent Read-Write APFS `/System/Volumes/Data` + POSIX Symbolic Links (`<= 16` hops) +
-//! `FilePageSource` + `KqueueInstance` + `PipeBuffer` + Multi-PTY) and XNU Two-Level `FdTable`!
+//! `FilePageSource` + `KqueueInstance` (`EVFILT_VNODE`) + `/dev/fsevents` + `PipeBuffer` + Multi-PTY)
+//! and XNU Two-Level `FdTable`!
 
 use crate::errno::{BsdResult, Errno};
 use crate::ipc_tty::{
@@ -40,6 +41,8 @@ mod fd_table;
 mod open_file;
 pub mod disk_consts;
 pub mod disk_dev;
+pub mod fsevents;
+pub mod fsevents_consts;
 pub mod oslog;
 pub mod oslog_consts;
 pub mod proc_info_fd;
@@ -50,6 +53,7 @@ pub mod attrlist_consts;
 pub mod xattr_firmlink;
 mod types;
 pub use apfs_rw_mount::MountedRwApfsDataVolume;
+pub use fsevents::{FsEventRecord, FsEventsSubsystem, FsEventsWatcher};
 pub use posix_shm::PosixShmObject;
 
 pub use consts::*;
@@ -69,6 +73,7 @@ pub struct RamFs {
     rng_state: AtomicU64,
     pub ubc: UnifiedBufferCache,
     pub oslog: OsLogSubsystem,
+    pub fsevents: FsEventsSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -124,6 +129,7 @@ impl RamFs {
         init.insert(String::from("/dev/zero"), VfsEntry::CharZero);
         init.insert(String::from("/dev/urandom"), VfsEntry::CharRandom);
         init.insert(String::from("/dev/random"), VfsEntry::CharRandom);
+        init.insert(String::from("/dev/fsevents"), VfsEntry::FsEventsControl);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -144,6 +150,7 @@ impl RamFs {
             rng_state: AtomicU64::new(0x6A09_E667_F3BC_C908),
             ubc: UnifiedBufferCache::new(),
             oslog: OsLogSubsystem::new(),
+            fsevents: FsEventsSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -171,13 +178,12 @@ impl RamFs {
         })
     }
 
-    /// Allocates a dedicated `PtyPair` instance on `/dev/ptmx` open (`idx=0 -> /dev/ttys000`,
-    /// `idx=1 -> /dev/ttys001`, ..., up to 64 concurrent pseudo-terminal sessions).
     pub fn enable_oslog_device(&self) {
         let mut g = self.files.lock();
         g.insert(String::from("/dev/oslog"), VfsEntry::OsLog { stream: false });
         g.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         g.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
+        g.insert(String::from("/dev/fsevents"), VfsEntry::FsEventsControl);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {
@@ -732,9 +738,6 @@ impl RamFs {
         Ok(targets.len())
     }
 
-    /// Records a child process exit with full `(ppid, pgid, uid)` tree ownership, reparents any
-    /// orphaned grandchildren of `pid` to `PID 1` (`/sbin/launchd`), posts `SIGCHLD` to `ppid`,
-    /// and fires `EVFILT_PROC` (`NOTE_EXIT`) across all registered kqueues!
     pub fn record_child_exit_for_proc(
         &self,
         pid: u32,
@@ -819,7 +822,6 @@ impl RamFs {
         }
     }
 
-    /// Reaps (or peeks when `peek_only == true` for `waitid WNOWAIT`) an exited child strictly owned by `caller_pid`.
     pub fn reap_child_for_parent(
         &self,
         caller_pid: u32,

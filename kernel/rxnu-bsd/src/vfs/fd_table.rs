@@ -1,6 +1,9 @@
 //! Per-Process `FdTable` (`fileproc -> Arc<OpenFile>`), POSIX `fdalloc` Lowest-Unused FD Allocator,
-//! Shared File Offsets, `FD_CLOEXEC`, Guarded FDs (`launchd`) & Write-Through Storage Hooks.
+//! Shared File Offsets, `FD_CLOEXEC`, Guarded FDs (`launchd`), Write-Through Storage Hooks & Stage M52 `EVFILT_VNODE` / `/dev/fsevents`.
 
+use super::fsevents_consts::{
+    FSE_CONTENT_MODIFIED, NOTE_ATTRIB, NOTE_EXTEND, NOTE_WRITE,
+};
 use super::*;
 
 pub(super) fn rotate_regular_file_cache_id(cache_id: &AtomicU64) {
@@ -99,36 +102,30 @@ impl FdTable {
         }
     }
 
-    /// Returns open file status flags (`F_GETFL`: `O_RDWR`, `O_NONBLOCK`, `O_APPEND`, etc.).
     pub fn get_fd_flags(&self, fd: i32) -> BsdResult<i32> {
         Ok(self.table.get(&fd).ok_or(Errno::Ebadf)?.file.flags())
     }
 
-    /// Updates open file status flags (`F_SETFL`, shared across duplicated `Arc<OpenFile>` handles!).
     pub fn set_fd_flags(&mut self, fd: i32, flags: i32) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         entry.file.set_status_flags(flags);
         Ok(())
     }
 
-    /// Returns per-descriptor flags (`F_GETFD`: `FD_CLOEXEC = 1`).
     pub fn get_cloexec_flags(&self, fd: i32) -> BsdResult<u32> {
         Ok(self.table.get(&fd).ok_or(Errno::Ebadf)?.fd_flags)
     }
 
-    /// Updates per-descriptor flags (`F_SETFD`: `FD_CLOEXEC = 1`).
     pub fn set_cloexec_flags(&mut self, fd: i32, fd_flags: u32) -> BsdResult<()> {
         let entry = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
         entry.fd_flags = fd_flags & FD_CLOEXEC;
         Ok(())
     }
 
-    /// Automatically closes every descriptor marked `FD_CLOEXEC` during `execve`!
     pub fn close_cloexec_on_exec(&mut self) {
         self.table.retain(|_, entry| !entry.is_cloexec());
     }
 
-    /// Closes every descriptor marked `FD_CLOEXEC` unless explicitly retained in `keep` (`posix_spawn`).
     pub fn close_cloexec_not_in(&mut self, keep: &alloc::collections::BTreeSet<i32>) {
         self.table
             .retain(|fd, entry| keep.contains(fd) || !entry.is_cloexec());
@@ -174,6 +171,7 @@ impl FdTable {
             VfsEntry::CharZero | VfsEntry::CharRandom => (4096, true),
             VfsEntry::PosixShm(s) => ((s.size_bytes() as usize).saturating_sub(off), true),
             VfsEntry::OsLog { stream } => (self.vfs.oslog.poll_stream_readable(*stream), false),
+            VfsEntry::FsEventsClone(watcher) => (watcher.poll_readable_bytes(), false),
             _ => (0, false),
         }
     }
@@ -241,6 +239,7 @@ impl FdTable {
                 | VfsEntry::CharConsole
                 | VfsEntry::VtConsole(_)
                 | VfsEntry::OsLog { .. }
+                | VfsEntry::FsEventsClone(_)
         )
     }
 
@@ -348,6 +347,7 @@ impl FdTable {
         let follow_leaf = (flags & (O_NOFOLLOW | O_SYMLINK)) == 0;
         let resolved = self.vfs.resolve_path_with_symlinks(path, follow_leaf)?;
 
+        let mut freshly_created = false;
         let mut entry = match self.vfs.lookup_ex(&resolved, false) {
             Ok(VfsEntry::Symlink { .. }) if (flags & O_NOFOLLOW) != 0 => {
                 return Err(Errno::Eloop);
@@ -359,6 +359,7 @@ impl FdTable {
                 if_existing
             }
             Err(Errno::Enoent) if (flags & O_CREAT) != 0 => {
+                freshly_created = true;
                 self.vfs
                     .insert_file_with_mode(&resolved, 0o100644, Vec::new())?;
                 self.vfs.lookup_ex(&resolved, false)?
@@ -395,6 +396,14 @@ impl FdTable {
                 self.vfs.ubc.invalidate_file(path);
                 let _ = self.vfs.persist_fat32_file_if_mounted(path, &[]);
                 let _ = self.vfs.persist_apfs_rw_file_if_mounted(path, *mode, &[]);
+                if !freshly_created {
+                    self.vfs.emit_vfs_mutation_event(
+                        path,
+                        NOTE_WRITE | NOTE_ATTRIB,
+                        0,
+                        Some(FSE_CONTENT_MODIFIED),
+                    );
+                }
             } else if (flags & O_APPEND) != 0 {
                 init_offset = buf.lock().len();
             }
@@ -528,6 +537,11 @@ impl FdTable {
             }
             VfsEntry::CharNull => Ok(0),
             VfsEntry::OsLog { stream } => self.vfs.oslog.read_stream(*stream, dst),
+            VfsEntry::FsEventsClone(watcher) => {
+                let (bytes, pkts) = watcher.read_wire_packets(dst)?;
+                self.vfs.fsevents.record_delivered_packets(pkts);
+                Ok(bytes)
+            }
             VfsEntry::CharZero => {
                 dst.fill(0);
                 Ok(dst.len())
@@ -553,7 +567,8 @@ impl FdTable {
             | VfsEntry::Symlink { .. }
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeWrite(_)
-            | VfsEntry::PtmxMux => Err(Errno::Einval),
+            | VfsEntry::PtmxMux
+            | VfsEntry::FsEventsControl => Err(Errno::Einval),
         }
     }
 
@@ -570,8 +585,9 @@ impl FdTable {
                 mode,
             } => {
                 let mut g = buf.lock();
+                let prev_len = g.len();
                 let start_off = if (file.flags() & O_APPEND) != 0 {
-                    g.len()
+                    prev_len
                 } else {
                     file.offset()
                 };
@@ -579,7 +595,8 @@ impl FdTable {
                 if end > MAX_RAMFS_FILE_BYTES {
                     return Err(Errno::Efbig);
                 }
-                if end > g.len() {
+                let extended = end > prev_len;
+                if extended {
                     g.resize(end, 0);
                 }
                 g[start_off..end].copy_from_slice(src);
@@ -602,6 +619,13 @@ impl FdTable {
                         self.vfs.persist_apfs_rw_file_if_mounted(path, *mode, b)?;
                     }
                 }
+                let notes = if extended {
+                    NOTE_WRITE | NOTE_EXTEND
+                } else {
+                    NOTE_WRITE
+                };
+                self.vfs
+                    .emit_vfs_mutation_event(path, notes, 0, Some(FSE_CONTENT_MODIFIED));
                 Ok(src.len())
             }
             VfsEntry::CharConsole => {
@@ -645,7 +669,9 @@ impl FdTable {
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeRead(_)
             | VfsEntry::HidDevice(_)
-            | VfsEntry::PtmxMux => Err(Errno::Eacces),
+            | VfsEntry::PtmxMux
+            | VfsEntry::FsEventsControl
+            | VfsEntry::FsEventsClone(_) => Err(Errno::Eacces),
         }
     }
 
@@ -666,14 +692,16 @@ impl FdTable {
             } => {
                 let need_fat = self.vfs.match_fat32_mount(path).is_some();
                 let need_apfs = self.vfs.has_apfs_rw_target(path);
-                let snap = {
+                let (extended, snap) = {
                     let mut g = buf.lock();
+                    let ext = new_len > g.len();
                     g.resize(new_len, 0);
-                    if need_fat || need_apfs {
+                    let s = if need_fat || need_apfs {
                         Some(g.clone())
                     } else {
                         None
-                    }
+                    };
+                    (ext, s)
                 };
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
@@ -685,6 +713,13 @@ impl FdTable {
                         self.vfs.persist_apfs_rw_file_if_mounted(path, *mode, b)?;
                     }
                 }
+                let notes = if extended {
+                    NOTE_WRITE | NOTE_EXTEND
+                } else {
+                    NOTE_WRITE | NOTE_ATTRIB
+                };
+                self.vfs
+                    .emit_vfs_mutation_event(path, notes, 0, Some(FSE_CONTENT_MODIFIED));
                 Ok(())
             }
             VfsEntry::PosixShm(shm) => {
@@ -735,7 +770,8 @@ impl FdTable {
                     return Err(Errno::Efbig);
                 }
                 let mut g = buf.lock();
-                if end > g.len() {
+                let extended = end > g.len();
+                if extended {
                     g.resize(end, 0);
                 }
                 g[offset..end].copy_from_slice(src);
@@ -757,6 +793,13 @@ impl FdTable {
                         self.vfs.persist_apfs_rw_file_if_mounted(path, *mode, b)?;
                     }
                 }
+                let notes = if extended {
+                    NOTE_WRITE | NOTE_EXTEND
+                } else {
+                    NOTE_WRITE
+                };
+                self.vfs
+                    .emit_vfs_mutation_event(path, notes, 0, Some(FSE_CONTENT_MODIFIED));
                 Ok(src.len())
             }
             VfsEntry::PosixShm(shm) => {
@@ -854,6 +897,9 @@ impl FdTable {
             VfsEntry::PtmxMux | VfsEntry::PtyMaster(_) => Ok(String::from("/dev/ptmx")),
             VfsEntry::PtySlave(pty) => Ok(pty.slave_dev_path()),
             VfsEntry::DiskDevice(disk) => Ok(disk.dev_path.clone()),
+            VfsEntry::FsEventsControl | VfsEntry::FsEventsClone(_) => {
+                Ok(String::from("/dev/fsevents"))
+            }
             _ => Err(Errno::Einval),
         }
     }

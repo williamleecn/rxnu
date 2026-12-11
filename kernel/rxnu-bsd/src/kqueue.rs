@@ -1,11 +1,17 @@
 //! Exact XNU `kqueue` (`#362`), `kevent` (`#363`), `kevent64` (`#369`), and `kevent_qos` (`#374`)
-//! subsystem supporting `libdispatch` (`Grand Central Dispatch`) and PID 1 `/sbin/launchd`:
-//! - `EVFILT_READ` (`-1`), `EVFILT_WRITE` (`-2`), `EVFILT_PROC` (`-5`: `NOTE_EXIT`/`NOTE_FORK`/`NOTE_EXEC`/`NOTE_EXITSTATUS`),
+//! subsystem supporting `libdispatch` (`Grand Central Dispatch`), PID 1 `/sbin/launchd`, and Stage M52 `EVFILT_VNODE`:
+//! - `EVFILT_READ` (`-1`), `EVFILT_WRITE` (`-2`), `EVFILT_VNODE` (`-4`: `NOTE_DELETE`/`NOTE_WRITE`/`NOTE_EXTEND`/`NOTE_ATTRIB`/`NOTE_LINK`/`NOTE_RENAME`/`NOTE_REVOKE`/`NOTE_FUNLOCK`),
+//!   `EVFILT_PROC` (`-5`: `NOTE_EXIT`/`NOTE_FORK`/`NOTE_EXEC`/`NOTE_EXITSTATUS`),
 //!   `EVFILT_SIGNAL` (`-6`), `EVFILT_TIMER` (`-7`: real `monotonic_ns()` deadline tracking with `NOTE_SECONDS`/`NOTE_USECONDS`/`NOTE_NSECONDS`/`NOTE_MACHTIME`),
 //!   `EVFILT_MACHPORT` (`-8`), `EVFILT_USER` (`-10`), and `EVFILT_WORKLOOP` (`-17`).
 
 use crate::errno::{BsdResult, Errno};
+pub use crate::vfs::fsevents_consts::{
+    NOTE_ATTRIB, NOTE_DELETE, NOTE_EXTEND, NOTE_FUNLOCK, NOTE_LINK, NOTE_NONE, NOTE_RENAME,
+    NOTE_REVOKE, NOTE_VNODE_ALL_MASK, NOTE_WRITE,
+};
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rxnu_hal::sync::IrqSpinLock;
@@ -231,6 +237,7 @@ struct Knote {
     pending_fflags: u32,
     data: i64,
     ext: [u64; 4],
+    vnode_path: Option<String>,
     timer_period_ns: u64,
     timer_deadline_ns: u64,
     triggered: bool,
@@ -254,10 +261,6 @@ impl KqueueInstance {
         self.notes.lock().is_empty()
     }
 
-    /// Returns `true` when `wlh_id` currently has an active `dispatch_sync` / drain owner
-    /// (`kqwl_owner` in XNU `kern_event.c`): either an active `NOTE_WL_SYNC_WAKE` owner knote
-    /// `(EVFILT_WORKLOOP, tid != wlh_id)` exists, or `&dq->dq_state` (`EV_EXTIDX_WL_ADDR`) holds
-    /// a non-zero `DLOCK_OWNER_MASK` owner thread port.
     pub fn has_active_workloop_sync_owner(
         &self,
         wlh_id: u64,
@@ -287,8 +290,6 @@ impl KqueueInstance {
         false
     }
 
-    /// Returns `true` when `(EVFILT_WORKLOOP, waiter_ident)` has `NOTE_WL_SYNC_WAIT` set
-    /// without a matching preposted or delivered `NOTE_WL_SYNC_WAKE`.
     pub fn is_workloop_sync_wait_pending(&self, waiter_ident: u64) -> bool {
         let g = self.notes.lock();
         g.get(&(EVFILT_WORKLOOP, waiter_ident)).map_or(false, |kn| {
@@ -326,6 +327,36 @@ impl KqueueInstance {
         if let Some(kn) = g.get_mut(&(EVFILT_SIGNAL, signo as u64)) {
             kn.data = kn.data.saturating_add(1).max(1);
             kn.triggered = true;
+        }
+    }
+
+    /// Delivers an `EVFILT_VNODE` notification (`NOTE_DELETE`/`NOTE_WRITE`/`NOTE_EXTEND`/`NOTE_ATTRIB`/
+    /// `NOTE_LINK`/`NOTE_RENAME`/`NOTE_REVOKE`/`NOTE_FUNLOCK`) to all knotes watching `canonical_path`.
+    pub fn notify_vnode_event(&self, canonical_path: &str, vnode_fflags: u32) {
+        let mut g = self.notes.lock();
+        for (&(filt, _), kn) in g.iter_mut() {
+            if filt == EVFILT_VNODE && kn.vnode_path.as_deref() == Some(canonical_path) {
+                let matched = kn.watch_fflags & vnode_fflags;
+                if matched != 0 {
+                    kn.pending_fflags |= matched;
+                    kn.triggered = true;
+                }
+            }
+        }
+    }
+
+    /// Fires `NOTE_RENAME` on all `EVFILT_VNODE` knotes attached to `old_canonical` and updates
+    /// their bound vnode path to `new_canonical` so subsequent writes/unlinks continue tracking the open vnode!
+    pub fn notify_vnode_rename(&self, old_canonical: &str, new_canonical: &str) {
+        let mut g = self.notes.lock();
+        for (&(filt, _), kn) in g.iter_mut() {
+            if filt == EVFILT_VNODE && kn.vnode_path.as_deref() == Some(old_canonical) {
+                kn.vnode_path = Some(String::from(new_canonical));
+                if (kn.watch_fflags & NOTE_RENAME) != 0 {
+                    kn.pending_fflags |= NOTE_RENAME;
+                    kn.triggered = true;
+                }
+            }
         }
     }
 
@@ -367,6 +398,28 @@ impl KqueueInstance {
         &self,
         ipc: &IpcSpace,
         fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
+        changes: &[KeventQosWire],
+        max_events: usize,
+        error_events_only: bool,
+    ) -> Vec<KeventQosWire> {
+        self.process_qos_with_vnode(
+            ipc,
+            fd_poll,
+            None,
+            vm_read_u64,
+            changes,
+            max_events,
+            error_events_only,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_qos_with_vnode(
+        &self,
+        ipc: &IpcSpace,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
         vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
         changes: &[KeventQosWire],
         max_events: usize,
@@ -426,7 +479,7 @@ impl KqueueInstance {
             if (ch.flags & EV_DELETE) != 0 {
                 let removed = g.remove(&key);
                 if removed.is_none()
-                    && ch.filter == EVFILT_WORKLOOP
+                    && matches!(ch.filter, EVFILT_WORKLOOP | EVFILT_VNODE)
                     && (ch.flags & EV_ADD) == 0
                 {
                     if max_events > 0 && ready.len() < max_events {
@@ -460,6 +513,33 @@ impl KqueueInstance {
                 continue;
             }
             if (ch.flags & EV_ADD) != 0 {
+                let resolved_vnode = if ch.filter == EVFILT_VNODE {
+                    if let Some(vpath_fn) = fd_vnode_path {
+                        match vpath_fn(ch.ident as i32) {
+                            Some(p) => Some(p),
+                            None => {
+                                if max_events > 0 && ready.len() < max_events {
+                                    ready.push(KeventQosWire {
+                                        ident: ch.ident,
+                                        filter: ch.filter,
+                                        flags: ch.flags | EV_ERROR,
+                                        qos: ch.qos,
+                                        udata: ch.udata,
+                                        fflags: ch.fflags,
+                                        xflags: 0,
+                                        data: Errno::Ebadf.code() as i64,
+                                        ext: ch.ext,
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let (period_ns, deadline_ns) = if ch.filter == EVFILT_TIMER {
                     compute_timer_schedule_ns(ch.data, ch.fflags, now_ns)
                 } else {
@@ -476,6 +556,7 @@ impl KqueueInstance {
                     pending_fflags: 0,
                     data: if ch.filter == EVFILT_SIGNAL { 0 } else { ch.data },
                     ext: ch.ext,
+                    vnode_path: resolved_vnode.clone(),
                     timer_period_ns: period_ns,
                     timer_deadline_ns: deadline_ns,
                     triggered: timer_immediate,
@@ -491,10 +572,17 @@ impl KqueueInstance {
                 entry.udata = ch.udata;
                 entry.watch_fflags = (ch.fflags & !NOTE_TRIGGER) | prev_wl_sync;
                 entry.ext = ch.ext;
+                if resolved_vnode.is_some() {
+                    entry.vnode_path = resolved_vnode;
+                }
                 if ch.filter == EVFILT_TIMER {
                     entry.timer_period_ns = period_ns;
                     entry.timer_deadline_ns = deadline_ns;
                     entry.triggered = timer_immediate;
+                }
+                if ch.filter == EVFILT_VNODE && (ch.flags & EV_CLEAR) != 0 {
+                    entry.pending_fflags = 0;
+                    entry.triggered = false;
                 }
                 if (ch.flags & EV_DISABLE) != 0 {
                     entry.enabled = false;
@@ -661,7 +749,6 @@ impl KqueueInstance {
                                     & crate::psynch_consts::DISPATCH_QUEUE_DRAIN_OWNER_MASK)
                                     != 0
                                 {
-                                    // Drain lock currently held; defer delivery until released.
                                     continue;
                                 }
                                 let is_base_wlh = (dq_state
@@ -674,7 +761,6 @@ impl KqueueInstance {
                                     & crate::psynch_consts::DISPATCH_QUEUE_ENQUEUED_ON_MGR)
                                     != 0;
                                 if !is_base_wlh || !is_enqueued || on_mgr {
-                                    // Stale thread request after queue already drained; drop wake.
                                     kn.triggered = false;
                                     kn.pending_fflags = 0;
                                     continue;
@@ -752,6 +838,17 @@ impl KqueueInstance {
         changes: &[Kevent64Wire],
         max_events: usize,
     ) -> Vec<Kevent64Wire> {
+        self.process_kevent64_with_vnode(ipc, fd_poll, None, changes, max_events)
+    }
+
+    pub fn process_kevent64_with_vnode(
+        &self,
+        ipc: &IpcSpace,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
+        changes: &[Kevent64Wire],
+        max_events: usize,
+    ) -> Vec<Kevent64Wire> {
         let qos_changes: Vec<KeventQosWire> = changes
             .iter()
             .map(|c| KeventQosWire {
@@ -766,24 +863,43 @@ impl KqueueInstance {
                 ext: [c.ext[0], c.ext[1], 0, 0],
             })
             .collect();
-        self.process_qos_with_fd_poll(ipc, fd_poll, &qos_changes, max_events)
-            .into_iter()
-            .map(|q| Kevent64Wire {
-                ident: q.ident,
-                filter: q.filter,
-                flags: q.flags,
-                fflags: q.fflags,
-                data: q.data,
-                udata: q.udata,
-                ext: [q.ext[0], q.ext[1]],
-            })
-            .collect()
+        self.process_qos_with_vnode(
+            ipc,
+            fd_poll,
+            fd_vnode_path,
+            None,
+            &qos_changes,
+            max_events,
+            false,
+        )
+        .into_iter()
+        .map(|q| Kevent64Wire {
+            ident: q.ident,
+            filter: q.filter,
+            flags: q.flags,
+            fflags: q.fflags,
+            data: q.data,
+            udata: q.udata,
+            ext: [q.ext[0], q.ext[1]],
+        })
+        .collect()
     }
 
     pub fn process_kevent_with_fd_poll(
         &self,
         ipc: &IpcSpace,
         fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        changes: &[KeventWire],
+        max_events: usize,
+    ) -> Vec<KeventWire> {
+        self.process_kevent_with_vnode(ipc, fd_poll, None, changes, max_events)
+    }
+
+    pub fn process_kevent_with_vnode(
+        &self,
+        ipc: &IpcSpace,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
         changes: &[KeventWire],
         max_events: usize,
     ) -> Vec<KeventWire> {
@@ -801,16 +917,24 @@ impl KqueueInstance {
                 ext: [0; 4],
             })
             .collect();
-        self.process_qos_with_fd_poll(ipc, fd_poll, &qos_changes, max_events)
-            .into_iter()
-            .map(|q| KeventWire {
-                ident: q.ident,
-                filter: q.filter,
-                flags: q.flags,
-                fflags: q.fflags,
-                data: q.data,
-                udata: q.udata,
-            })
-            .collect()
+        self.process_qos_with_vnode(
+            ipc,
+            fd_poll,
+            fd_vnode_path,
+            None,
+            &qos_changes,
+            max_events,
+            false,
+        )
+        .into_iter()
+        .map(|q| KeventWire {
+            ident: q.ident,
+            filter: q.filter,
+            flags: q.flags,
+            fflags: q.fflags,
+            data: q.data,
+            udata: q.udata,
+        })
+        .collect()
     }
 }

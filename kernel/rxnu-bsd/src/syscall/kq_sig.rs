@@ -193,9 +193,11 @@ impl XnuSyscallRouter {
                     let mut ready = {
                         let fds_guard = proc.fds.lock();
                         let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                        kq.process_kevent_with_fd_poll(
+                        let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
+                        kq.process_kevent_with_vnode(
                             &proc.task.ipc.lock(),
                             Some(&poll_cb),
+                            Some(&vnode_cb),
                             &changes,
                             nevents,
                         )
@@ -232,9 +234,12 @@ impl XnuSyscallRouter {
                                     {
                                         let fds_guard = proc.fds.lock();
                                         let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                                        ready = kq.process_kevent_with_fd_poll(
+                                        let vnode_cb =
+                                            |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
+                                        ready = kq.process_kevent_with_vnode(
                                             &proc.task.ipc.lock(),
                                             Some(&poll_cb),
+                                            Some(&vnode_cb),
                                             &[],
                                             nevents,
                                         );
@@ -295,9 +300,11 @@ impl XnuSyscallRouter {
                     let ready = {
                         let fds_guard = proc.fds.lock();
                         let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                        kq.process_kevent64_with_fd_poll(
+                        let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
+                        kq.process_kevent64_with_vnode(
                             &proc.task.ipc.lock(),
                             Some(&poll_cb),
+                            Some(&vnode_cb),
                             &changes,
                             nevents,
                         )
@@ -362,7 +369,7 @@ impl XnuSyscallRouter {
                     } else {
                         let kq_fd = frame.arg0_rdi as i32;
                         if kq_fd == -1 || (kevent_flags & 0x0020) != 0 {
-                                Arc::clone(&proc.workq_kqueue.lock())
+                            Arc::clone(&proc.workq_kqueue.lock())
                         } else {
                             proc.fds.lock().get_kqueue(kq_fd)?
                         }
@@ -376,16 +383,14 @@ impl XnuSyscallRouter {
                             .read_user_bytes(ch_ptr, nchanges * KeventQosWire::SIZE)
                             .map_err(Errno::from_kern_return)?;
                         for chunk in raw.chunks_exact(KeventQosWire::SIZE) {
-                            let c = KeventQosWire::decode(chunk)?;
-                            if num == SYS_KEVENT_ID && proc.pid == 1 {
-                            }
-                            changes.push(c);
+                            changes.push(KeventQosWire::decode(chunk)?);
                         }
                     }
 
                     let mut ready = {
                         let fds_guard = proc.fds.lock();
                         let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                        let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
                         let vm_read_cb = |uaddr: u64| -> Option<u64> {
                             proc.task
                                 .vm
@@ -394,9 +399,10 @@ impl XnuSyscallRouter {
                                 .ok()
                                 .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
                         };
-                        kq.process_qos_full(
+                        kq.process_qos_with_vnode(
                             &proc.task.ipc.lock(),
                             Some(&poll_cb),
+                            Some(&vnode_cb),
                             Some(&vm_read_cb),
                             &changes,
                             nevents,

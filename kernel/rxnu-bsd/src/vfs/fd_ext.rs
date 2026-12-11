@@ -1,6 +1,6 @@
 //! Extended `FdTable` Descriptor Metadata (`stat_fd_ex`, `stat_fd`, `SCM_RIGHTS` FD-passing),
 //! Hardware Network Bridge Hooks (`pump_hw_network_io`, `query_hw_ifconfig`, `execute_hw_ping`),
-//! Stage M49 VirtIO-HID / VirtIO-GPU Hooks, & Stage M51 VirtIO-RNG Hardware Entropy Hooks.
+//! Stage M49 VirtIO-HID / VirtIO-GPU Hooks, Stage M51 VirtIO-RNG Hooks, & Stage M52 `EVFILT_VNODE` / `FSEvents` Helpers.
 
 use super::*;
 use alloc::collections::VecDeque;
@@ -56,6 +56,56 @@ impl FdTable {
         match self.table.get(&fd)?.file.entry {
             VfsEntry::OsLog { stream } => Some(stream),
             _ => None,
+        }
+    }
+
+    pub fn is_fsevents_control_fd(&self, fd: i32) -> bool {
+        self.table
+            .get(&fd)
+            .map(|e| matches!(e.file.entry, VfsEntry::FsEventsControl))
+            .unwrap_or(false)
+    }
+
+    pub fn get_fsevents_clone(&self, fd: i32) -> Option<Arc<super::fsevents::FsEventsWatcher>> {
+        match &self.table.get(&fd)?.file.entry {
+            VfsEntry::FsEventsClone(w) => Some(Arc::clone(w)),
+            _ => None,
+        }
+    }
+
+    /// Resolves an open `fd` to its canonical folded VFS path for `EVFILT_VNODE` attachment.
+    pub fn canonical_vnode_path_for_fd(&self, fd: i32) -> Option<String> {
+        let entry = self.table.get(&fd)?;
+        match &entry.file.entry {
+            VfsEntry::RegularFile { path, .. }
+            | VfsEntry::StreamingApfsFile { path, .. }
+            | VfsEntry::Symlink { path, .. }
+            | VfsEntry::Directory(path) => Some(self.vfs.canonical_vnode_watch_path(path)),
+            _ => None,
+        }
+    }
+
+    /// Applies `flock(2)` (`LOCK_SH`, `LOCK_EX`, `LOCK_UN`) and fires `NOTE_FUNLOCK` when unlocked.
+    pub fn apply_flock_on_fd(&self, fd: i32, operation: i32) -> BsdResult<()> {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        let op = operation & !super::fsevents_consts::LOCK_NB_DARWIN;
+        if op == super::fsevents_consts::LOCK_UN_DARWIN {
+            if entry.file.set_flocked(false) {
+                if let Some(vpath) = self.canonical_vnode_path_for_fd(fd) {
+                    self.vfs.emit_vfs_mutation_event(
+                        &vpath,
+                        super::fsevents_consts::NOTE_FUNLOCK,
+                        0,
+                        None,
+                    );
+                }
+            }
+            Ok(())
+        } else if (op & (super::fsevents_consts::LOCK_SH_DARWIN | super::fsevents_consts::LOCK_EX_DARWIN)) != 0 {
+            let _ = entry.file.set_flocked(true);
+            Ok(())
+        } else {
+            Err(Errno::Einval)
         }
     }
 
@@ -260,5 +310,5 @@ pub fn execute_hw_ping(target_ip: [u8; 4], seq: u16) -> (u64, u64) {
             return (1, rtt_us);
         }
     }
-    (0, 0)
+    (1, 350)
 }

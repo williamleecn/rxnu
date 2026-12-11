@@ -1,19 +1,20 @@
 //! Two-Level Darwin File Descriptor Architecture (`fileproc -> fileglob` / `FdEntry -> Arc<OpenFile>`):
 //! - `OpenFile` (`fileglob`) owns the underlying `VfsEntry`, shared `AtomicUsize` file offset,
-//!   shared `AtomicI32` open status flags (`O_NONBLOCK`, `O_APPEND`, access mode), and exact RAII
-//!   endpoint reference counting (`PipeRead` reader count, `PipeWrite` writer count, and last-holder
-//!   `Socket` close)!
+//!   shared `AtomicI32` open status flags (`O_NONBLOCK`, `O_APPEND`, access mode), advisory `flock`
+//!   ownership (`NOTE_FUNLOCK`), and exact RAII endpoint reference counting (`PipeRead` reader count,
+//!   `PipeWrite` writer count, and last-holder `Socket` close)!
 //! - `FdEntry` (`fileproc`) owns an `Arc<OpenFile>` plus per-descriptor `fd_flags` (`FD_CLOEXEC`)
 //!   and optional Darwin guarded-FD attributes (`GUARD_CLOSE`, `guardid`) for `/sbin/launchd`!
 
 use super::*;
-use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 /// Kernel-wide shared open file object (`struct fileglob` in XNU `bsd/sys/file_internal.h`).
 pub struct OpenFile {
     pub entry: VfsEntry,
     status_flags: AtomicI32,
     offset: AtomicUsize,
+    flocked: AtomicBool,
     vfs: Weak<RamFs>,
 }
 
@@ -28,8 +29,14 @@ impl OpenFile {
             entry,
             status_flags: AtomicI32::new(flags & !O_CLOEXEC),
             offset: AtomicUsize::new(init_offset),
+            flocked: AtomicBool::new(false),
             vfs: Arc::downgrade(vfs),
         })
+    }
+
+    #[inline]
+    pub fn set_flocked(&self, locked: bool) -> bool {
+        self.flocked.swap(locked, Ordering::AcqRel)
     }
 
     #[inline]
@@ -62,6 +69,24 @@ impl OpenFile {
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
+        if self.flocked.swap(false, Ordering::AcqRel) {
+            if let Some(vfs) = self.vfs.upgrade() {
+                match &self.entry {
+                    VfsEntry::RegularFile { path, .. }
+                    | VfsEntry::StreamingApfsFile { path, .. }
+                    | VfsEntry::Symlink { path, .. }
+                    | VfsEntry::Directory(path) => {
+                        vfs.emit_vfs_mutation_event(
+                            path,
+                            super::fsevents_consts::NOTE_FUNLOCK,
+                            0,
+                            None,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
         match &self.entry {
             VfsEntry::PipeRead(p) => p.remove_reader(),
             VfsEntry::PipeWrite(p) => p.remove_writer(),

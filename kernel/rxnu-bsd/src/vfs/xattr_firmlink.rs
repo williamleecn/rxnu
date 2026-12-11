@@ -1,8 +1,12 @@
-//! Stage M38 (`v6.3.0`) & Stage M48 (`v8.3.0`) — VFS Extended Attributes (`getxattr`/`setxattr`/`listxattr`/`removexattr`),
+//! Stage M38 (`v6.3.0`), Stage M48 (`v8.3.0`) & Stage M52 (`v9.2.0`) — VFS Extended Attributes
+//! (`getxattr`/`setxattr`/`listxattr`/`removexattr` + `FSE_XATTR_MODIFIED`/`FSE_XATTR_REMOVED`),
 //! macOS 15 `/System/Volumes/Data` Firmlink Architecture (`/Users`, `/Library`, `/private`, `/usr/local`),
 //! Multi-Mount `statfs64` / `fstatfs64` / `getfsstat64` Table (`/`, `/dev`, `/System/Volumes/Data`, FAT32),
 //! and Per-Path Mutable `mtime` Persistence (`utimes`/`futimes`/`setattrlist`/`fsetattrlist`/`setattrlistat`).
 
+use super::fsevents_consts::{
+    FSE_STAT_CHANGED, FSE_XATTR_MODIFIED, FSE_XATTR_REMOVED, NOTE_ATTRIB,
+};
 use super::*;
 use rxnu_hfsplus::xattr_decmpfs::DECMPFS_XATTR_NAME;
 
@@ -45,19 +49,19 @@ impl VfsMountStatEntry {
     /// Encodes a 2168-byte Darwin LP64 `struct statfs64` (`xnu/bsd/sys/mount.h`)!
     pub fn encode_statfs64(&self) -> [u8; 2168] {
         let mut s = [0u8; 2168];
-        s[0..4].copy_from_slice(&self.bsize.to_le_bytes()); // f_bsize
-        s[4..8].copy_from_slice(&(self.bsize.max(4096) as i32).to_le_bytes()); // f_iosize
-        s[8..16].copy_from_slice(&self.blocks.to_le_bytes()); // f_blocks
-        s[16..24].copy_from_slice(&self.bfree.to_le_bytes()); // f_bfree
-        s[24..32].copy_from_slice(&self.bfree.to_le_bytes()); // f_bavail
-        s[32..40].copy_from_slice(&self.files.to_le_bytes()); // f_files
-        s[40..48].copy_from_slice(&self.ffree.to_le_bytes()); // f_ffree
-        s[48..52].copy_from_slice(&self.fsid0.to_le_bytes()); // f_fsid[0]
-        s[52..56].copy_from_slice(&(self.fstype_id as i32).to_le_bytes()); // f_fsid[1]
-        s[56..60].copy_from_slice(&0u32.to_le_bytes()); // f_owner = root
-        s[60..64].copy_from_slice(&self.fstype_id.to_le_bytes()); // f_type
-        s[64..68].copy_from_slice(&self.flags.to_le_bytes()); // f_flags
-        s[68..72].copy_from_slice(&0u32.to_le_bytes()); // f_fssubtype
+        s[0..4].copy_from_slice(&self.bsize.to_le_bytes());
+        s[4..8].copy_from_slice(&(self.bsize.max(4096) as i32).to_le_bytes());
+        s[8..16].copy_from_slice(&self.blocks.to_le_bytes());
+        s[16..24].copy_from_slice(&self.bfree.to_le_bytes());
+        s[24..32].copy_from_slice(&self.bfree.to_le_bytes());
+        s[32..40].copy_from_slice(&self.files.to_le_bytes());
+        s[40..48].copy_from_slice(&self.ffree.to_le_bytes());
+        s[48..52].copy_from_slice(&self.fsid0.to_le_bytes());
+        s[52..56].copy_from_slice(&(self.fstype_id as i32).to_le_bytes());
+        s[56..60].copy_from_slice(&0u32.to_le_bytes());
+        s[60..64].copy_from_slice(&self.fstype_id.to_le_bytes());
+        s[64..68].copy_from_slice(&self.flags.to_le_bytes());
+        s[68..72].copy_from_slice(&0u32.to_le_bytes());
         let ft_len = self.fstype_name.len().min(15);
         s[72..72 + ft_len].copy_from_slice(&self.fstype_name[..ft_len]);
         let on_bytes = self.mnton.as_bytes();
@@ -70,8 +74,6 @@ impl VfsMountStatEntry {
     }
 }
 
-/// Translates `/System/Volumes/Data/<firmlink_prefix>/...` -> `/<firmlink_prefix>/...` so both views
-/// share the exact same live writable storage!
 pub fn translate_data_firmlink_to_canonical(norm_path: &str) -> Option<String> {
     let rest = norm_path.strip_prefix(DATA_VOLUME_MOUNT_POINT)?;
     if rest.is_empty() {
@@ -85,8 +87,6 @@ pub fn translate_data_firmlink_to_canonical(norm_path: &str) -> Option<String> {
     None
 }
 
-/// Maps a Firmlinked canonical path (e.g. `/Users/root`, `/private/tmp/a`) to its physical Data volume path
-/// (`/System/Volumes/Data/Users/root`, `/System/Volumes/Data/private/tmp/a`) for `F_GETPATH_NOFIRMLINK`!
 pub fn map_canonical_to_nofirmlink_data_path(norm_path: &str) -> Option<String> {
     for &pfx in MACOS_FIRMLINK_PREFIXES {
         if norm_path == pfx
@@ -99,7 +99,6 @@ pub fn map_canonical_to_nofirmlink_data_path(norm_path: &str) -> Option<String> 
 }
 
 impl RamFs {
-    /// Enables the macOS 15 `/System/Volumes/Data` Firmlink mount hierarchy (`/Users`, `/Library`, `/private`, `/usr/local`).
     pub fn enable_data_volume_firmlinks(&self) {
         self.data_firmlinks_active.store(true, Ordering::Release);
         let _ = self.mkdir("/System");
@@ -138,12 +137,12 @@ impl RamFs {
         String::from(path)
     }
 
-    /// Sets/updates the custom `mtime_sec` for `path` (`utimes`, `futimes`, `setattrlist`, `fsetattrlist`).
     pub fn set_path_mtime(&self, raw_path: &str, mtime_sec: i64, follow_leaf: bool) -> BsdResult<()> {
         let resolved = self.resolve_path_with_symlinks(raw_path, follow_leaf)?;
         let folded = self.fold_firmlink_path(&resolved);
         let _ = self.stat_path_ex(&folded, false)?;
-        self.mtime_overrides.lock().insert(folded, mtime_sec);
+        self.mtime_overrides.lock().insert(folded.clone(), mtime_sec);
+        self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
         Ok(())
     }
 
@@ -155,7 +154,6 @@ impl RamFs {
             .unwrap_or(default_mtime)
     }
 
-    /// Reads extended attribute `attr_name` (`getxattr` `#234` / `fgetxattr` `#235`).
     pub fn get_xattr(&self, raw_path: &str, attr_name: &str, options: i32) -> BsdResult<Vec<u8>> {
         if attr_name.is_empty() || attr_name.len() > 128 {
             return Err(Errno::Einval);
@@ -184,7 +182,6 @@ impl RamFs {
         Err(Errno::Enoattr)
     }
 
-    /// Sets extended attribute `attr_name` (`setxattr` `#236` / `fsetxattr` `#237`).
     pub fn set_xattr(
         &self,
         raw_path: &str,
@@ -209,13 +206,13 @@ impl RamFs {
         self.persist_apfs_rw_set_xattr_if_mounted(&folded, attr_name, &value)?;
         self.xattr_overlay
             .lock()
-            .entry(folded)
+            .entry(folded.clone())
             .or_default()
             .insert(String::from(attr_name), Some(value));
+        self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_XATTR_MODIFIED));
         Ok(())
     }
 
-    /// Removes extended attribute `attr_name` (`removexattr` `#238` / `fremovexattr` `#239`).
     pub fn remove_xattr(&self, raw_path: &str, attr_name: &str, options: i32) -> BsdResult<()> {
         let _ = self.get_xattr(raw_path, attr_name, options)?;
         let follow = (options & XATTR_NOFOLLOW) == 0;
@@ -224,13 +221,13 @@ impl RamFs {
         self.persist_apfs_rw_remove_xattr_if_mounted(&folded, attr_name)?;
         self.xattr_overlay
             .lock()
-            .entry(folded)
+            .entry(folded.clone())
             .or_default()
             .insert(String::from(attr_name), None);
+        self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_XATTR_REMOVED));
         Ok(())
     }
 
-    /// Lists NUL-separated extended attribute names (`listxattr` `#240` / `flistxattr` `#241`).
     pub fn list_xattrs_nul_blob(&self, raw_path: &str, options: i32) -> BsdResult<Vec<u8>> {
         let follow = (options & XATTR_NOFOLLOW) == 0;
         let show_comp = (options & XATTR_SHOWCOMPRESSION) != 0;
@@ -270,7 +267,6 @@ impl RamFs {
         Ok(blob)
     }
 
-    /// Returns the live multi-volume mount table backing `/sbin/mount`, `/bin/df`, `statfs64`, and `getfsstat64`!
     pub fn active_mount_entries(&self) -> Vec<VfsMountStatEntry> {
         let mut list = Vec::with_capacity(4);
         if let Some(hfs) = self.mounted_hfsplus_root() {
@@ -373,8 +369,6 @@ impl RamFs {
         list
     }
 
-    /// Selects the most specific `VfsMountStatEntry` matching `path` (including Firmlink Data paths!).
-    /// Zero-allocation, lock-free device ID (`st_dev` / `f_fsid.val[0]`) lookup matching `statfs_for_path`.
     pub fn fast_fsid0_for_path(&self, raw_path: &str) -> i32 {
         if raw_path == "/dev" || raw_path.starts_with("/dev/") {
             return 0x0200_0001;

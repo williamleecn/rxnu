@@ -1,5 +1,10 @@
-//! `RamFs` Read-Only / Streaming APFS Root Overlay, Catalog Mount & Write-Through Mutation Hooks.
+//! `RamFs` Read-Only / Streaming APFS Root Overlay, Catalog Mount, Write-Through Mutation Hooks,
+//! & Stage M52 `EVFILT_VNODE` / `/dev/fsevents` Real-Time Mutation Notifications.
 
+use super::fsevents_consts::{
+    FSE_CONTENT_MODIFIED, FSE_CREATE_DIR, FSE_CREATE_FILE, FSE_DELETE, FSE_STAT_CHANGED,
+    NOTE_ATTRIB, NOTE_DELETE, NOTE_EXTEND, NOTE_LINK, NOTE_REVOKE, NOTE_WRITE,
+};
 use super::*;
 
 impl RamFs {
@@ -21,11 +26,6 @@ impl RamFs {
         Ok(count)
     }
 
-    /// Mounts a large `ApfsStreamingVolume` (such as the `204.2 MiB` macOS 15.2 Base System)
-    /// into `/Volumes/<VolumeName>` (and optionally overlays `/`) with **zero** upfront file
-    /// data blocks read into RAM!
-    ///
-    /// Returns `(regular_file_count, symlink_count, directory_count)`.
     pub fn mount_streaming_apfs_volume(
         &self,
         vol: Arc<IrqSpinLock<ApfsStreamingVolume>>,
@@ -139,6 +139,66 @@ impl RamFs {
         drop(g);
         crate::dylib_cache::invalidate_cached_hfs_path(&norm);
         self.persist_apfs_rw_symlink_if_mounted(&norm, target)?;
+        self.emit_vfs_mutation_event(&norm, NOTE_WRITE, NOTE_WRITE, Some(FSE_CREATE_FILE));
+        Ok(())
+    }
+
+    pub fn hard_link(&self, src_path: &str, dst_path: &str) -> BsdResult<()> {
+        {
+            let g_pre = self.files.lock();
+            let src_norm = self.resolve_with_mounts(&g_pre, src_path, true)?;
+            if !g_pre.contains_key(&src_norm) {
+                drop(g_pre);
+                let _ = self.copy_up_streaming_file_for_write(&src_norm);
+            }
+        }
+        let mut g = self.files.lock();
+        let src_norm = self.resolve_with_mounts(&g, src_path, true)?;
+        let dst_norm = self.resolve_with_mounts(&g, dst_path, false)?;
+        if g.contains_key(&dst_norm) {
+            return Err(Errno::Eexist);
+        }
+        let (buf, cache_id, mode) = match g.get(&src_norm) {
+            Some(VfsEntry::RegularFile {
+                buf,
+                cache_id,
+                mode,
+                ..
+            }) => (Arc::clone(buf), Arc::clone(cache_id), *mode),
+            Some(VfsEntry::Directory(_)) => return Err(Errno::Eperm),
+            Some(_) => return Err(Errno::Einval),
+            None => return Err(Errno::Enoent),
+        };
+        Self::ensure_parent_dirs_pub(&mut g, &dst_norm);
+        self.hfs_whiteouts.lock().remove(&dst_norm);
+        g.insert(
+            dst_norm.clone(),
+            VfsEntry::RegularFile {
+                path: dst_norm.clone(),
+                buf: Arc::clone(&buf),
+                cache_id,
+                mode,
+            },
+        );
+        let snap = if self.has_apfs_rw_target(&dst_norm) {
+            Some(buf.lock().clone())
+        } else {
+            None
+        };
+        drop(g);
+        crate::dylib_cache::invalidate_cached_hfs_path(&dst_norm);
+        if let Some(ref b) = snap {
+            let _ = self.persist_apfs_rw_file_if_mounted(&dst_norm, mode, b);
+        }
+        self.emit_vfs_mutation_event(&src_norm, NOTE_LINK, 0, None);
+        self.emit_vfs_mutation_event(&dst_norm, NOTE_LINK, NOTE_WRITE | NOTE_LINK, Some(FSE_CREATE_FILE));
+        Ok(())
+    }
+
+    pub fn revoke_path(&self, path: &str) -> BsdResult<()> {
+        let resolved = self.resolve_path_with_symlinks(path, true)?;
+        let _ = self.stat_path_ex(&resolved, false)?;
+        self.emit_vfs_mutation_event(&resolved, NOTE_REVOKE, 0, None);
         Ok(())
     }
 
@@ -154,9 +214,14 @@ impl RamFs {
     ) -> BsdResult<()> {
         let mut g = self.files.lock();
         let norm = self.resolve_with_mounts(&g, path, true)?;
-        if let Some(VfsEntry::RegularFile { cache_id, .. }) = g.get(&norm) {
+        let mut existed = false;
+        let mut prev_len = 0usize;
+        if let Some(VfsEntry::RegularFile { cache_id, buf, .. }) = g.get(&norm) {
+            existed = true;
+            prev_len = buf.lock().len();
             invalidate_global_page_cache_file(cache_id.load(Ordering::Acquire));
         }
+        let new_len = contents.len();
         Self::ensure_parent_dirs_pub(&mut g, &norm);
         self.hfs_whiteouts.lock().remove(&norm);
         let reg_mode = 0o100000 | (mode & 0o7777);
@@ -191,10 +256,24 @@ impl RamFs {
                 self.persist_apfs_rw_file_if_mounted(&norm, reg_mode, b)?;
             }
         }
+        if existed {
+            let notes = if new_len > prev_len {
+                NOTE_WRITE | NOTE_EXTEND
+            } else {
+                NOTE_WRITE
+            };
+            self.emit_vfs_mutation_event(&norm, notes, 0, Some(FSE_CONTENT_MODIFIED));
+        } else {
+            let notes = if new_len > 0 {
+                NOTE_WRITE | NOTE_EXTEND
+            } else {
+                0
+            };
+            self.emit_vfs_mutation_event(&norm, notes, NOTE_WRITE, Some(FSE_CREATE_FILE));
+        }
         Ok(())
     }
 
-    /// Promotes a read-only `StreamingApfsFile` into an in-memory mutable `RegularFile` on first write open (`copy-up`).
     pub fn copy_up_streaming_file_for_write(&self, resolved_path: &str) -> BsdResult<VfsEntry> {
         let src_opt = {
             let g = self.files.lock();
@@ -243,6 +322,7 @@ impl RamFs {
         drop(g);
         self.persist_fat32_mkdir_if_mounted(&norm)?;
         self.persist_apfs_rw_mkdir_if_mounted(&norm)?;
+        self.emit_vfs_mutation_event(&norm, 0, NOTE_WRITE | NOTE_LINK, Some(FSE_CREATE_DIR));
         Ok(())
     }
 
@@ -259,6 +339,12 @@ impl RamFs {
                 self.ubc.invalidate_file(&norm);
                 let _ = self.persist_fat32_unlink_if_mounted(&norm);
                 let _ = self.persist_apfs_rw_unlink_if_mounted(&norm);
+                self.emit_vfs_mutation_event(
+                    &norm,
+                    NOTE_DELETE | NOTE_LINK,
+                    NOTE_WRITE,
+                    Some(FSE_DELETE),
+                );
                 Ok(())
             }
             Some(VfsEntry::StreamingApfsFile { .. }) | Some(VfsEntry::Symlink { .. }) => {
@@ -267,6 +353,12 @@ impl RamFs {
                 crate::dylib_cache::invalidate_cached_hfs_path(&norm);
                 self.ubc.invalidate_file(&norm);
                 let _ = self.persist_apfs_rw_unlink_if_mounted(&norm);
+                self.emit_vfs_mutation_event(
+                    &norm,
+                    NOTE_DELETE | NOTE_LINK,
+                    NOTE_WRITE,
+                    Some(FSE_DELETE),
+                );
                 Ok(())
             }
             Some(VfsEntry::Directory(_)) => Err(Errno::Eperm),
@@ -277,6 +369,12 @@ impl RamFs {
                     self.hfs_whiteouts.lock().insert(norm.clone());
                     crate::dylib_cache::invalidate_cached_hfs_path(&norm);
                     self.ubc.invalidate_file(&norm);
+                    self.emit_vfs_mutation_event(
+                        &norm,
+                        NOTE_DELETE | NOTE_LINK,
+                        NOTE_WRITE,
+                        Some(FSE_DELETE),
+                    );
                     Ok(())
                 } else {
                     Err(Errno::Enoent)
@@ -304,6 +402,12 @@ impl RamFs {
         drop(g);
         let _ = self.persist_fat32_rmdir_if_mounted(&norm);
         let _ = self.persist_apfs_rw_rmdir_if_mounted(&norm);
+        self.emit_vfs_mutation_event(
+            &norm,
+            NOTE_DELETE | NOTE_LINK,
+            NOTE_WRITE | NOTE_LINK,
+            Some(FSE_DELETE),
+        );
         Ok(())
     }
 
@@ -330,9 +434,13 @@ impl RamFs {
             if let Some(ref b) = snap {
                 let _ = self.persist_apfs_rw_file_if_mounted(&folded, updated_mode, b);
             }
+            self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
             return Ok(());
         }
-        if g.contains_key(&folded) || self.lookup_hfs_fallback(&folded).is_some() {
+        let exists = g.contains_key(&folded) || self.lookup_hfs_fallback(&folded).is_some();
+        drop(g);
+        if exists {
+            self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
             return Ok(());
         }
         Err(Errno::Enoent)
@@ -353,6 +461,7 @@ impl RamFs {
         if old_norm == new_norm {
             return Ok(());
         }
+        let overwrote = g.contains_key(&new_norm);
         let removed = g.remove(&old_norm).ok_or(Errno::Enoent)?;
         {
             let mut wo = self.hfs_whiteouts.lock();
@@ -410,10 +519,10 @@ impl RamFs {
             new_file_payload.as_ref().map(|(m, b)| (*m, b.as_slice())),
             new_symlink_target.as_deref(),
         )?;
+        self.emit_vfs_rename_event(&old_norm, &new_norm, overwrote);
         Ok(())
     }
 
-    /// Reads the raw symbolic link target of `path` (`follow_leaf = false`).
     pub fn readlink(&self, path: &str) -> BsdResult<String> {
         let g = self.files.lock();
         let norm = self.resolve_with_mounts(&g, path, false)?;
@@ -431,7 +540,6 @@ impl RamFs {
         }
     }
 
-    /// Lists immediate children `(name, dtype, size_bytes)` under `dir_path`.
     pub fn list_dir_entries_typed(&self, dir_path: &str) -> BsdResult<Vec<(String, u8, u64)>> {
         let g = self.files.lock();
         let norm = self.resolve_with_mounts(&g, dir_path, true)?;
@@ -476,7 +584,6 @@ impl RamFs {
             .collect())
     }
 
-    /// Lists immediate children `(name, is_dir, size_bytes)` under `dir_path`.
     pub fn list_dir_entries(&self, dir_path: &str) -> BsdResult<Vec<(String, bool, u64)>> {
         Ok(self
             .list_dir_entries_typed(dir_path)?
@@ -567,7 +674,6 @@ impl RamFs {
         self.lookup_ex(path, true)
     }
 
-    /// Returns a lazy `FilePageSource` for `path` (following symlinks) without reading file bytes!
     pub fn open_file_page_source(&self, path: &str) -> BsdResult<Arc<dyn FilePageSource>> {
         match self.lookup_ex(path, true)? {
             VfsEntry::RegularFile { buf, cache_id, .. } => Ok(Arc::new(RamFsPageSource {

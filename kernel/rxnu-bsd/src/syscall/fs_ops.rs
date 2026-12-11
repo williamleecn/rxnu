@@ -1,6 +1,7 @@
 //! Darwin VFS Path, Open/Guarded-Open, `stat64`, `getdirentries64`, `xattr`, `fsctl`, and `fcntl` Syscalls.
 
 use super::*;
+use crate::vfs::fsevents_consts::{FSE_CHOWN, FSE_STAT_CHANGED, NOTE_ATTRIB};
 
 impl XnuSyscallRouter {
     pub(super) fn try_handle_fs_syscall(
@@ -384,6 +385,11 @@ impl XnuSyscallRouter {
                     if m != -1 {
                         let _ = proc.vfs.chmod_path(&norm, m as u16, true);
                     }
+                } else if num == SYS_CHOWN || num == SYS_LCHOWN {
+                    proc.vfs.emit_vfs_mutation_event(&norm, NOTE_ATTRIB, 0, Some(FSE_CHOWN));
+                } else if num == SYS_CHFLAGS {
+                    proc.vfs
+                        .emit_vfs_mutation_event(&norm, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
                 }
                 Ok(0)
             }
@@ -444,6 +450,8 @@ impl XnuSyscallRouter {
                 let _ = proc.vfs.lookup_ex(&norm, follow)?;
                 if num == SYS_FCHMODAT {
                     let _ = proc.vfs.chmod_path(&norm, frame.arg2_rdx as u16, follow);
+                } else if num == SYS_FCHOWNAT {
+                    proc.vfs.emit_vfs_mutation_event(&norm, NOTE_ATTRIB, 0, Some(FSE_CHOWN));
                 }
                 Ok(0)
             }
@@ -460,7 +468,19 @@ impl XnuSyscallRouter {
                 }
                 Ok(0)
             }
-            SYS_FCHOWN | SYS_FCHFLAGS | SYS_FLOCK => Ok(0),
+            SYS_FCHOWN | SYS_FCHFLAGS => {
+                if let Ok(p) = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32) {
+                    let fse = if num == SYS_FCHOWN { FSE_CHOWN } else { FSE_STAT_CHANGED };
+                    proc.vfs.emit_vfs_mutation_event(&p, NOTE_ATTRIB, 0, Some(fse));
+                }
+                Ok(0)
+            }
+            SYS_FLOCK => {
+                proc.fds
+                    .lock()
+                    .apply_flock_on_fd(frame.arg0_rdi as i32, frame.arg1_rsi as i32)?;
+                Ok(0)
+            }
             SYS_FSYNC | SYS_FSYNC_NOCANCEL | SYS_FDATASYNC | SYS_SYNC => {
                 proc.vfs.flush_mounted_volumes()?;
                 Ok(0)
@@ -686,10 +706,17 @@ impl XnuSyscallRouter {
                 let norm = resolve_cwd_path(&cwd, &raw_path)?;
                 let follow = (frame.arg4_r8 as u32 & 0x1) == 0;
                 let _ = proc.vfs.stat_path_ex(&norm, follow)?;
+                proc.vfs
+                    .emit_vfs_mutation_event(&norm, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
                 Ok(0)
             }
             SYS_FSETATTRLIST => {
-                let _ = proc.fds.lock().stat_fd_ex(frame.arg0_rdi as i32)?;
+                let fd = frame.arg0_rdi as i32;
+                let _ = proc.fds.lock().stat_fd_ex(fd)?;
+                if let Ok(p) = proc.fds.lock().get_fd_path(fd) {
+                    proc.vfs
+                        .emit_vfs_mutation_event(&p, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
+                }
                 Ok(0)
             }
             SYS_SETATTRLISTAT => {
@@ -703,6 +730,8 @@ impl XnuSyscallRouter {
                 let norm = resolve_dirfd_path(proc, dirfd, &raw_path)?;
                 let follow = (frame.arg5_r9 as u32 & 0x1) == 0;
                 let _ = proc.vfs.stat_path_ex(&norm, follow)?;
+                proc.vfs
+                    .emit_vfs_mutation_event(&norm, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
                 Ok(0)
             }
             SYS_GETATTRLISTBULK => {
@@ -817,10 +846,10 @@ impl XnuSyscallRouter {
             SYS_PATHCONF | SYS_FPATHCONF => {
                 let name = frame.arg1_rsi as i32;
                 let v = match name {
-                    4 => 255,   // _PC_NAME_MAX
-                    5 => 1024,  // _PC_PATH_MAX
-                    6 => 16384, // _PC_PIPE_BUF
-                    11 => 1,    // _PC_CASE_SENSITIVE
+                    4 => 255,
+                    5 => 1024,
+                    6 => 16384,
+                    11 => 1,
                     _ => 1024,
                 };
                 Ok(v)

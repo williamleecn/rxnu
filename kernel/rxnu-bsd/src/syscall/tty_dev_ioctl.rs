@@ -1,0 +1,261 @@
+//! Darwin Device, Pseudo-TTY, Disk, Unified Logging (`/dev/oslog`), & `/dev/fsevents` `SYS_IOCTL` (`#54`) Handler.
+//! Extracted from `net_kq.rs` so all syscall modules remain well below the 1,000-line Rule 2 ceiling.
+
+use super::*;
+
+pub(super) fn handle_sys_ioctl(
+    proc: &Arc<BsdProcess>,
+    fd: i32,
+    cmd: u64,
+    arg_uptr: u64,
+) -> BsdResult<i64> {
+    if let Some(disk_dev) = proc.fds.lock().get_disk_device(fd) {
+        if (cmd & 0xFF00) == 0x6400 {
+            return disk_dev.handle_ioctl(proc, cmd, arg_uptr);
+        }
+    }
+    if proc.fds.lock().get_oslog_kind(fd).is_some()
+        && matches!(
+            cmd,
+            crate::vfs::oslog_consts::LOGBUFFERMAP_DARWIN
+                | crate::vfs::oslog_consts::LOGREGISTER_DARWIN
+                | crate::vfs::oslog_consts::LOGFLUSHED_DARWIN
+        )
+    {
+        return proc.vfs.oslog.handle_ioctl(proc, cmd, arg_uptr);
+    }
+    if proc.fds.lock().is_fsevents_control_fd(fd) {
+        return proc.vfs.fsevents.handle_control_ioctl(proc, cmd, arg_uptr);
+    }
+    if let Some(watcher) = proc.fds.lock().get_fsevents_clone(fd) {
+        if (cmd & 0xFF00) == 0x7300 {
+            return proc
+                .vfs
+                .fsevents
+                .handle_clone_ioctl(proc, &watcher, cmd, arg_uptr);
+        }
+    }
+
+    match cmd {
+        FIOCLEX => {
+            proc.fds
+                .lock()
+                .set_cloexec_flags(fd, crate::vfs::FD_CLOEXEC)?;
+            return Ok(0);
+        }
+        FIONCLEX => {
+            proc.fds.lock().set_cloexec_flags(fd, 0)?;
+            return Ok(0);
+        }
+        crate::ipc_tty::TIOCPTYGRANT | crate::ipc_tty::TIOCPTYUNLK => {
+            let _ = proc.fds.lock().get_tty_pty(fd)?;
+            return Ok(0);
+        }
+        crate::ipc_tty::TIOCPTYGNAME => {
+            let name128 = proc.fds.lock().ioctl_pty_slave_name_128(fd)?;
+            if arg_uptr != 0 {
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(arg_uptr, &name128)
+                    .map_err(Errno::from_kern_return)?;
+            }
+            return Ok(0);
+        }
+        FIONBIO => {
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr, 4)
+                .map_err(Errno::from_kern_return)?;
+            let nb = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0;
+            let mut fg = proc.fds.lock();
+            let cur = fg.get_fd_flags(fd)?;
+            let next = if nb { cur | 0x0004 } else { cur & !0x0004 };
+            fg.set_fd_flags(fd, next)?;
+            return Ok(0);
+        }
+        FIONREAD => {
+            pump_hw_network_io();
+            let fg = proc.fds.lock();
+            let _ = fg.get_fd_flags(fd)?;
+            let (rd, _) = fg.poll_fd_readiness(fd);
+            drop(fg);
+            if arg_uptr != 0 {
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(arg_uptr, &(rd as i32).to_le_bytes())
+                    .map_err(Errno::from_kern_return)?;
+            }
+            return Ok(0);
+        }
+        TIOCSCTTY => {
+            let (pty_opt, dev_path) = {
+                let fg = proc.fds.lock();
+                (fg.get_tty_pty(fd)?, fg.get_fd_path(fd).ok())
+            };
+            if let Some(pty) = pty_opt {
+                pty.set_controlling_session(
+                    proc.sid.load(Ordering::Acquire),
+                    proc.pgid.load(Ordering::Acquire),
+                );
+            }
+            *proc.ctty_dev.lock() = dev_path;
+            return Ok(0);
+        }
+        TIOCNOTTY => {
+            let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
+            if let Some(pty) = pty_opt {
+                pty.clear_controlling_session(proc.sid.load(Ordering::Acquire));
+            }
+            *proc.ctty_dev.lock() = None;
+            return Ok(0);
+        }
+        TIOCFLUSH => {
+            let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
+            let rw = if arg_uptr != 0 {
+                let raw = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(arg_uptr, 4)
+                    .map_err(Errno::from_kern_return)?;
+                i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+            } else {
+                0
+            };
+            if let Some(pty) = pty_opt {
+                pty.flush_queues(rw);
+            }
+            return Ok(0);
+        }
+        TIOCDRAIN | TIOCSBRK | TIOCCBRK | TIOCSETD | TIOCPKT => {
+            let _ = proc.fds.lock().get_tty_pty(fd)?;
+            return Ok(0);
+        }
+        TIOCGETD => {
+            let _ = proc.fds.lock().get_tty_pty(fd)?;
+            if arg_uptr != 0 {
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(arg_uptr, &0i32.to_le_bytes())
+                    .map_err(Errno::from_kern_return)?;
+            }
+            return Ok(0);
+        }
+        TIOCOUTQ => {
+            let _ = proc.fds.lock().get_tty_pty(fd)?;
+            if arg_uptr != 0 {
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(arg_uptr, &0i32.to_le_bytes())
+                    .map_err(Errno::from_kern_return)?;
+            }
+            return Ok(0);
+        }
+        _ => {
+            if let Some(res) = super::net_ioctl::try_handle_socket_ioctl(proc, fd, cmd, arg_uptr) {
+                return res;
+            }
+        }
+    }
+
+    let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
+    match cmd {
+        TIOCGWINSZ => {
+            let out = if let Some(pty) = pty_opt {
+                pty.winsize_bytes()
+            } else {
+                [25, 0, 80, 0, 0, 0, 0, 0]
+            };
+            if arg_uptr != 0 {
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(arg_uptr, &out)
+                    .map_err(Errno::from_kern_return)?;
+            }
+            Ok(0)
+        }
+        TIOCSWINSZ => {
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr, 8)
+                .map_err(Errno::from_kern_return)?;
+            if let Some(pty) = pty_opt {
+                if let Some(fg_pgid) = pty.set_winsize_bytes(&raw)? {
+                    let _ = proc
+                        .vfs
+                        .signal_process_group(fg_pgid, crate::signal::SIGWINCH);
+                }
+            }
+            Ok(0)
+        }
+        TIOCGETA => {
+            let t = pty_opt.map(|p| p.get_termios()).unwrap_or_default();
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(arg_uptr, &t.encode())
+                .map_err(Errno::from_kern_return)?;
+            Ok(0)
+        }
+        TIOCSETA | TIOCSETAW | TIOCSETAF => {
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr, DarwinTermios::SIZE)
+                .map_err(Errno::from_kern_return)?;
+            let decoded = DarwinTermios::decode(&raw)?;
+            if let Some(pty) = pty_opt {
+                pty.set_termios(decoded, cmd == TIOCSETAF);
+            }
+            Ok(0)
+        }
+        TIOCGPGRP => {
+            let caller_pg = proc.pgid.load(Ordering::Acquire);
+            let fg = match pty_opt {
+                Some(p) => {
+                    let cur = p.foreground_pgid();
+                    if (cur <= 1 || !proc.vfs.is_pgid_alive(cur)) && caller_pg > 1 {
+                        p.set_foreground_pgid(caller_pg);
+                        caller_pg
+                    } else {
+                        cur
+                    }
+                }
+                None => caller_pg,
+            };
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(arg_uptr, &(fg as i32).to_le_bytes())
+                .map_err(Errno::from_kern_return)?;
+            Ok(0)
+        }
+        TIOCSPGRP => {
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr, 4)
+                .map_err(Errno::from_kern_return)?;
+            let pgid = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            if pgid <= 0 {
+                return Err(Errno::Einval);
+            }
+            if let Some(pty) = pty_opt {
+                pty.set_foreground_pgid(pgid as u32);
+            }
+            Ok(0)
+        }
+        _ => Err(Errno::Enotty),
+    }
+}

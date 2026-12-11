@@ -1,6 +1,6 @@
 //! Unified `#![forbid(unsafe_code)]` Multi-Class XNU Syscall Router (`Mach 0x01` + `BSD 0x02` + `Mdep 0x03`)
 //! supporting native macOS 15.2 `dyld-1241.17`, `libSystem.B.dylib`, `libobjc.A.dylib`, `CoreFoundation`,
-//! `/bin/ps`, `/bin/bash`, `/usr/bin/curl`, and Seatbelt `Sandbox` MAC enforcement (`v9.0.0` GA).
+//! `/bin/ps`, `/bin/bash`, `/usr/bin/curl`, Seatbelt `Sandbox` MAC, and `/dev/fsevents` (`v9.2.0`).
 
 use crate::errno::{BsdResult, Errno};
 use crate::ipc_tty::{
@@ -74,6 +74,7 @@ mod net_kq;
 mod spawn;
 mod sysctl;
 mod sysctl_tree;
+mod tty_dev_ioctl;
 
 pub use consts::*;
 pub(crate) use launchd_bsd::FileportKObject;
@@ -686,6 +687,7 @@ impl XnuSyscallRouter {
         frame: &SyscallFrame,
         stats: &mut SyscallStats,
     ) -> BsdResult<i64> {
+        proc.vfs.fsevents.set_actor_pid_hint(proc.pid);
         let is_native = proc.task.is_single_user_null_bootstrap();
         if let Some(r) = self.try_handle_fs_syscall(proc, num, frame, stats, is_native) {
             return r;

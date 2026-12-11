@@ -105,6 +105,8 @@ pub enum VfsEntry {
     PosixShm(Arc<PosixShmObject>),
     OsLog { stream: bool },
     DiskDevice(Arc<super::disk_dev::VirtualDiskDevice>),
+    FsEventsControl,
+    FsEventsClone(Arc<super::fsevents::FsEventsWatcher>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

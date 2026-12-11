@@ -1,8 +1,8 @@
-# RXNU 纯 Rust x86_64 框内核（Framekernel）长期演进路线图（v0.1.0 → v9.0.0 GA 全阶段收官实录）
+# RXNU 纯 Rust x86_64 框内核（Framekernel）长期演进路线图（v0.1.0 → v10.0.0 GA 全阶段演进实录）
 
-RXNU 是一个基于 **Framekernel（框内核）** 架构从零构建的 x86_64 操作系统内核：将 100% `unsafe` 硬件特权操作严格收敛于最小可信计算基（`tcb/rxnu-hal` 与 `boot/`），而在全部上层内核子系统（Mach IPC/VM、IORegistry/MIG 2800、BSD VFS/进程/线程/信号/网络栈、HFS+/APFS/FAT32 文件系统、PCIe/NVMe/xHCI/e1000e/igc/VirtIO-GPU/VirtIO-Input 驱动、密码学、AMFI 代码签名引擎与 Darwin Seatbelt `Sandbox` MAC 强制访问控制引擎）强制开启 `#![forbid(unsafe_code)]`，并在 4 核 QEMU Q35 + Intel VT-d IOMMU 硬件平台上原生引导未经修改的 **Apple macOS 15.2 (`24C101`) `BaseSystem.dmg`**（PID 1 `/sbin/launchd` 及官方系统守护进程与命令行工具链）。
+RXNU 是一个基于 **Framekernel（框内核）** 架构从零构建的 x86_64 操作系统内核：将 100% `unsafe` 硬件特权操作严格收敛于最小可信计算基（`tcb/rxnu-hal` 与 `boot/`），而在全部上层内核子系统（Mach IPC/VM、IORegistry/MIG 2800、BSD VFS/进程/线程/信号/网络栈、HFS+/APFS/FAT32 文件系统、PCIe/NVMe/xHCI/e1000e/igc/VirtIO-GPU/VirtIO-Input/VirtIO-RNG 驱动、密码学、AMFI 代码签名引擎、Darwin Seatbelt `Sandbox` MAC 强制访问控制引擎与 `FSEvents` 实时文件系统事件流）强制开启 `#![forbid(unsafe_code)]`，并在 4 核 QEMU Q35 + Intel VT-d IOMMU 硬件平台上原生引导未经修改的 **Apple macOS 15.2 (`24C101`) `BaseSystem.dmg`**（PID 1 `/sbin/launchd` 及官方系统守护进程与命令行工具链）。
 
-## 一、全生命周期十阶段里程碑总览（Phase I → Phase X，M1 → M50）
+## 一、全生命周期十一阶段里程碑总览（Phase I → Phase XI，M1 → M55）
 
 | 阶段 | 里程碑范围 | 版本跨度 | 核心架构交付与实机验证成果 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -16,6 +16,7 @@ RXNU 是一个基于 **Framekernel（框内核）** 架构从零构建的 x86_64
 | Phase VIII | M36 → M40 | v6.1.0 → v7.0.0 GA | HFS+ `com.apple.decmpfs`（zlib/LZVN）透明解压、POSIX 共享内存、Firmlinks（`/System/Volumes/Data`）、72B `termios` 作业控制、原生 `/usr/sbin/sshd`、Mach-O `LC_CODE_SIGNATURE` 校验与 `IOSurfaceRoot` | 已完成 ✅ |
 | Phase IX | M41 → M45 | v7.1.0 → v8.0.0 GA | Darwin `getattrlist*`、`os_log` Firehose + `opendirectoryd`/`configd`、`IOStorageFamily` + `diskarbitrationd`/`diskutil`/`lsof`、双栈 IPv6 + `dig` + 实机 `:22` SSH 登录、PCIe `virtio-gpu-pci` VT-d 零拷贝 `IOSurface` 扫描输出与 `AMFI`/`codesign -v`/`spctl` 信任链 | 已完成 ✅ |
 | Phase X | M46 → M50 | v8.1.0 → v9.0.0 GA | 原生 `/usr/libexec/logd` + `codesign_allocate` 原地重签名、4 核物理 AP Ring 3 真并发用户线程执行 + `/usr/bin/vm_stat`、SATA 持久化可读写 APFS `/System/Volumes/Data` + `xattr`、VirtIO-GPU `cursorq` 双缓冲脏矩形合成器 + VirtIO-Keyboard/Tablet、Darwin Seatbelt `Sandbox` MAC 策略引擎 + `/usr/bin/sandbox-exec` + `AppleSystemPolicy` | 已完成 ✅ |
+| Phase XI | M51 → M55 | v9.1.0 → v10.0.0 GA | `SharedDylibAccelerator` 零缺页 `mmap` + PCIe `virtio-rng-pci` 硬件真随机熵源（M51 ✅）、`EVFILT_VNODE` + `/dev/fsevents` + `/usr/bin/fswatch`（M52 三门禁实机已验证）、PCIe Intel ICH9 HD Audio + `/dev/dsp`（M53）、VirtIO-GPU VESA EDID 1.4 动态分辨率切换（M54）、Darwin `rlimit`/`rusage`/`ledger`/`memorystatus` 实时治理（M55） | 进行中（M51 已推送，M52 已验待推） |
 
 ## 二、第九阶段（Phase IX：M41 → M45，v7.1.0 → v8.0.0 GA）完成实录
 
@@ -29,33 +30,33 @@ RXNU 是一个基于 **Framekernel（框内核）** 架构从零构建的 x86_64
 
 ## 三、第十阶段（Phase X：M46 → M50，v8.1.0 → v9.0.0 GA）完成实录
 
-第十阶段完成了五大生产级深水区目标，并一并解决了 `v8.0` 实机诊断提出的 4 项性能与交互体验问题（静默 `/dev/console` 启动、QEMU `-accel` 自动探测 + 4 核物理 AP Ring 3 真并发 + 签名页哈希缓存、VFS `PathLruCache` `O(1)` 白名单快路径修复 + `DirLruCache` + `256 MiB` `DecmpfsLruCache`、以及串口 tick 轮询 + 前台作业控制 `Ctrl+C` `0x03 -> SIGINT` 实时打断 `/sbin/ping`）。全工作区宿主机测试增长至 **`145/145` 全绿通过**，全部非 `userspace/` `.rs` 源码文件严格保持 `<= 1,000` 行（最大文件 `992` 行）、`0` 内联 `src/` 测试、`0` 编译警告。
+第十阶段完成了五大生产级深水区目标（Tag `8e197eb`），并全面落地 `v8.0` 实机诊断提出的 4 项性能与交互体验优化（静默 `/dev/console` 启动、QEMU `-accel` 自动探测 + 4 核物理 AP Ring 3 真并发 + 签名页哈希缓存、VFS `PathLruCache` `O(1)` 白名单快路径修复 + `DirLruCache` + `256 MiB` `DecmpfsLruCache`、以及串口 tick 轮询 + 前台作业控制 `Ctrl+C` `0x03 -> SIGINT` 实时打断 `/sbin/ping`）：
 
-### 1. Stage M46（`v8.1.0`，Tag `558eb19`）：原生 `/usr/libexec/logd`、纯 Rust `/usr/bin/codesign_allocate` 原地重签名与 4 项性能/交互修复
-- **原生 Apple `/usr/libexec/logd` 统一日志守护进程**：补齐 `/private/var/db/diagnostics` 与 `/private/var/db/uuidtext/dsc` 目录结构、`#338 fstat64_extended`、`#116 gettimeofday` 及 Mach 信号量超时语义；实机由 `launchctl` 加载 `com.apple.logd` 常驻在线，跑通 `/usr/bin/log config --status`（`System mode = DEFAULT`）与 `/usr/bin/log show --last 2m --style compact`。
-- **纯 Rust `/usr/bin/codesign_allocate` 与官方 `codesign -f -s -` 原地重签名**：对照 [Security/signerutils.cpp](https://raw.githubusercontent.com/apple-oss-distributions/Security/main/OSX/libsecurity_codesigning/lib/signerutils.cpp) 实现支持单架构与 `0xCAFEBABE` Universal Fat Mach-O 的 `LC_CODE_SIGNATURE` 空间分配器，实机对 `/tmp/echo_m46` 执行 `codesign --remove-signature`、`codesign -f -s -`、`codesign -v -v` 并直接运行通过。
-- **4 项 `v8.0` 提速与交互修复落地**：默认移除 `kern.bootargs` 中的 `-v` 消除 `launchd` 控制台刷屏；修复 `hfs_whiteouts` 非空时 `PathLruCache` 退化问题并新增目录项缓存 `DirLruCache`；在 LAPIC 定时器 tick 中轮询 COM1 UART FIFO 将 `0x03` 投递至活跃子进程组，实机验证 `Ctrl+C` 即时打断 `/sbin/ping 127.0.0.1` 并输出统计摘要。
+- **Stage M46（`v8.1.0`，Tag `558eb19`）**：原生拉起 `/usr/libexec/logd`（`log config --status` / `log show`），对照 [Security/signerutils.cpp](https://raw.githubusercontent.com/apple-oss-distributions/Security/main/OSX/libsecurity_codesigning/lib/signerutils.cpp) 实现纯 Rust `/usr/bin/codesign_allocate` + 官方 `codesign -f -s -` 原地重签名，并落地 4 项提速与 `Ctrl+C` 信号打断修复。
+- **Stage M47（`v8.2.0`，Tag `321974c`）**：实现 4 核物理 AP（`CPU#0..CPU#3`）Ring 3 真并行用户态抢占调度（`ap_preempt.rs` + Vector `0x42`/`0x43` IPI）与纯 Rust `/usr/bin/vm_stat`。
+- **Stage M48（`v8.3.0`，Tag `e2f3469`）**：在 SATA Port 1（`/dev/disk1s1`）挂载原生可读写持久化 APFS CoW B-Tree `/System/Volumes/Data` 卷，对照 [xnu/bsd/sys/fsctl.h](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/sys/fsctl.h) 实现 `APFSIOC_GET_DEV_BY_ROLE` 与纯 Rust `/usr/bin/xattr` 及宿主机冷盘校验。
+- **Stage M49（`v8.4.0`，Tag `8415397`）**：对照 [qemu/hw/display/virtio-gpu.c](https://raw.githubusercontent.com/qemu/qemu/master/hw/display/virtio-gpu.c) 与 [qemu/hw/input/virtio-input.c](https://raw.githubusercontent.com/qemu/qemu/master/hw/input/virtio-input.c) 实现 VirtIO-GPU `cursorq` 硬件光标、双缓冲脏矩形合成器及 `virtio-keyboard-pci` / `virtio-tablet-pci` 多设备输入栈。
+- **Stage M50（`v9.0.0` GA，Tag `8e197eb`）**：对照 [xnu/osfmk/mach/host_special_ports.h](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/osfmk/mach/host_special_ports.h) 实现 `#381 __mac_syscall("Sandbox", ...)` Seatbelt SBPL `(version 1)` 编译器、防 Firmlink 逃逸门控、`AppleSystemPolicy` 与纯 Rust `/usr/bin/sandbox-exec`。
 
-### 2. Stage M47（`v8.2.0`，Tag `321974c`）：4 核物理 AP Ring 3 真并发用户态抢占调度与 `/usr/bin/vm_stat`
-- **4 核物理 AP（`CPU#0..CPU#3`）Ring 3 真并行用户态执行（`ap_preempt.rs`）**：在 `tcb/rxnu-hal` 为每颗物理核心配置独立 64-bit GDT/TSS `RSP0`、Per-CPU SYSCALL 内核栈、LAPIC 抢占定时器与 Vector `0x42` 唤醒 IPI；在 `rxnu-bsd` 实现跨核任务认领、Per-CPU 活跃线程栈、跨核 CoW `#PF` Vector `0x43` TLB Shootdown 以及 `execve` 前兄弟线程安全排空（实机 `kern.smp_per_cpu_syscalls` 验证 `cpu0=573912 cpu1=324171 cpu2=197539 cpu3=108648` 四核并行推进）。
-- **实时 Mach 虚拟内存/处理器集内省与纯 Rust `/usr/bin/vm_stat`**：实现 `HOST_VM_INFO64`、`HOST_CPU_LOAD_INFO`、`processor_set_tasks`、`MACH_TASK_BASIC_INFO` 与 `THREAD_BASIC_INFO` 实时内核采样，实机 `/usr/bin/vm_stat` 零误差输出物理空闲页、活跃页、CoW 页与文件缓存页统计。
+## 四、第十一阶段（Phase XI：M51 → M55，v9.1.0 → v10.0.0 GA）推进实录与收官规划
 
-### 3. Stage M48（`v8.3.0`，Tag `e2f3469`）：SATA `/System/Volumes/Data` 原生可读写 APFS CoW B-Tree 持久化卷与 `xattr`
-- **`rxnu-apfs` 稀疏写时复制（CoW）事务与元数据块回收**：在 SATA Port 1（`/dev/disk1s1`，64 MiB GPT APFS 分区）格式化并挂载原生可读写 `Macintosh HD - Data` 卷，支持文件创建/覆写/截断、目录树增删、符号链接、跨目录原子 `rename`、`APFS_TYPE_XATTR` 扩展属性以及 `NXSB` Fletcher-64 超级块提交后的 `meta_reclaimed_pool` 元数据块循环复用。
-- **APFS 卷角色发现与宿主机冷盘校验**：对照 [xnu/bsd/sys/fsctl.h](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/sys/fsctl.h) 实现 `#242 fsctl` / `#245 ffsctl`（`APFSIOC_GET_DEV_BY_ROLE`、`APFSIOC_GET_VOLUME_INFO`、`FSIOC_SYNC_VOLUME`）、`#240 listxattr`、IORegistry `Role = ("Data")` / `VolGroupUUID` 以及纯 Rust `/usr/bin/xattr`；QEMU 关机后直接在宿主机校验物理磁盘镜像 LBA 64 `NXSB` 魔数、`o_xid=20` 及持久化的文件内容与 B-Tree `xattr` 载荷。
+### 1. Stage M51（`v9.1.0`，Tag `c70b0b2` — 已完成并推送 ✅）：`SharedDylibAccelerator` 零缺页预热引擎与 PCIe `virtio-rng-pci` 硬件真随机熵源
+- **全系统共享库预热与零 `#PF` 即时页表安装（`SharedDylibAccelerator`）**：开机预热 `41` 个核心 Darwin `.dylib`（`990` 个共享 4 KiB 物理驻留页），为 `0xCAFEBABE` Universal Fat Mach-O 的 `x86_64` 切片建立确定性 `cache_id`，引入 `GLOBAL_HFS_SOURCE_CACHE`、`4 KiB` RAM 缓存 `StreamingApfsFile` `pread` 以及只读/私有 CoW 文件映射的即时 PTE 批量安装；实机 `kern.dylib_cache_summary` 记录 `prewarmed=41 source_hits=155095 pread_hits=3137 fat_hits=728 eager_mmaps=241209 eager_ptes=2562327 page_cache_hits=2627577`，消除逾 256 万次用户态按需缺页异常陷阱。
+- **PCIe `virtio-rng-pci` (`1af4:1044`) Intel VT-d Domain `12` 硬件 TRNG 驱动（`drv-virtio-rng`）**：以 100% `#![forbid(unsafe_code)]` 实现 VirtIO 1.0 `requestq` 硬件真随机熵采集，在 `IORegistry` 注册 `AppleVirtIORNG`（`IORandomGenerator = Yes`），并为 `#500 SYS_GETENTROPY` 与 `/dev/random` / `/dev/urandom` 提供硬件熵实时混入重播种（`VT-d FSTS=0x0`）。
 
-### 4. Stage M49（`v8.4.0`，Tag `8415397`）：VirtIO-GPU `cursorq` 硬件光标、双缓冲脏矩形合成器与 VirtIO-Keyboard/Tablet
-- **VirtIO-GPU `cursorq`（Queue `#1`）硬件光标与双缓冲脏矩形 `IOSurface` 交换链**：对照 [qemu/hw/display/virtio-gpu.c](https://raw.githubusercontent.com/qemu/qemu/master/hw/display/virtio-gpu.c) 实现单 56 字节 `out_sg` 描述符 `VIRTIO_GPU_CMD_UPDATE_CURSOR` / `MOVE_CURSOR`（64x64 BGRA 硬件箭头光标）以及无撕裂双缓冲脏矩形增量刷新 `present_surface_damage_rect`（`PageFlips = 1`、`DamageRectFlushes = 1`、`VT-d FSTS=0x0`）。
-- **多设备 PCIe `virtio-input-pci` (`1af4:1052`) 输入栈**：对照 [qemu/hw/input/virtio-input.c](https://raw.githubusercontent.com/qemu/qemu/master/hw/input/virtio-input.c) 同时绑定 `virtio-keyboard-pci`（VT-d `DID=2`）与 `virtio-tablet-pci`（VT-d `DID=8`，`EV_ABS` `0..32767 -> 1280x800` 绝对坐标映射并实时联动 VirtIO-GPU 硬件光标），导出 `kern.hid_input_summary` 与 `kern.virtio_gpu_summary`。
+### 2. Stage M52（`v9.2.0` — 代码与 Gate 1/2/3 `[M52-CHECK 18]` 实机已验证，待新会话完成推送）：VFS `EVFILT_VNODE`、`/dev/fsevents` 实时事件流与 `/usr/bin/fswatch`
+- **全量 VFS `kqueue` `EVFILT_VNODE` (`-4`) 与 Firmlink 双路径广播**：完整支持 `NOTE_DELETE` (`0x01`)、`NOTE_WRITE` (`0x02`)、`NOTE_EXTEND` (`0x04`)、`NOTE_ATTRIB` (`0x08`)、`NOTE_LINK` (`0x10`)、`NOTE_RENAME` (`0x20`)、`NOTE_REVOKE` (`0x40`)、`NOTE_NONE` (`0x80`) 与 `NOTE_FUNLOCK` (`0x100`)，补齐 `#9 SYS_LINK`、`#471 SYS_LINKAT`、`#56 SYS_REVOKE` 与 `flock(2)` 解锁事件追踪，并在跨路径 `rename` 后自动迁移已打开文件描述符上的 `knote` 监听路径。
+- **Apple XNU `/dev/fsevents` 克隆伪设备与纯 Rust `/usr/bin/fswatch`**：在 `fsevents_consts.rs` / `fsevents.rs`（`#![forbid(unsafe_code)]`）实现 24 字节 LP64 `FSEVENTS_CLONE` (`0x8018_7301`)、`FSEVENTS_WANT_COMPACT_EVENTS`、`FSEVENTS_WANT_EXTENDED_INFO`、`FSEVENTS_GET_CURRENT_ID`、`FSEVENTS_DEVICE_FILTER` 及原生 `kfs_event`（`FSE_ARG_STRING` / `INO` / `DEV` / `MODE` / `UID` / `GID` / `FSE_ARG_DONE = 0xB33F`）二进制 TLV 事件流；同时将 `SYS_IOCTL` 拆分至 `tty_dev_ioctl.rs` 保持全部内核源码文件 `< 1,000` 行。已通过 Gate 1（`152/152` 宿主机测试）、Gate 2（`run_qemu_m30.sh` `exit 33`）及 Gate 3 实机 `[M52-CHECK 18]`（`fswatch: vnode_fflags=0x13f dir_fflags=0x2 fsevents_packets=6 current_id=2095 status=OK`、跨进程 `fswatch -1 /tmp/m52_live.txt` 实时唤醒 `fflags=0x6`、`kern.fsevents_summary: current_id=2186 vnode_events=2451`）。
 
-### 5. Stage M50（`v9.0.0` GA）：Darwin Seatbelt `Sandbox` MAC 策略引擎、`/usr/bin/sandbox-exec` 与 `AppleSystemPolicy`
-- **100% `#![forbid(unsafe_code)]` Seatbelt `Sandbox` MAC 编译器与系统调用门控（`sandbox.rs` / `sandbox_mac.rs`）**：对照 [xnu/osfmk/mach/host_special_ports.h](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/osfmk/mach/host_special_ports.h) 与 `sandbox/private.h` 实现 `#381 __mac_syscall("Sandbox", ...)`、SBPL `(version 1)` S-表达式策略编译器、5 种内置 Darwin 命名沙箱配置（`no-network`、`no-internet`、`no-write`、`no-write-except-temporary`、`pure-computation`）、HMAC 签名动态沙箱扩展令牌（`com.apple.app-sandbox.read-write` / `mach-lookup`）、`fork`/`posix_spawn`/`execve` 强制继承以及防 `/System/Volumes/Data` Firmlink 逃逸规范化路径校验。
-- **`AppleSystemPolicy` 服务、`HOST_SYSPOLICYD_PORT` (`29`) / `HOST_SEATBELT_PORT` (`14`) 与纯 Rust `/usr/bin/sandbox-exec`**：在 IORegistry 挂载 `AppleSystemPolicy`（支持 `#381 __mac_syscall("ASP", ...)` 与 `AppleSystemPolicyUserClient`），预置通过官方 `/usr/bin/codesign -v -v` 验签的纯 Rust `/usr/bin/sandbox-exec`；在 4 核 `BaseSystem` 实机验证 `sandbox-exec -n no-network /usr/bin/curl` 网络阻断、`no-write-except-temporary` `/tmp` 放行与 `/Users` 拦截、自定义 SBPL Firmlink `/System/Volumes/Data/Users` 越权写入阻断、`mach-lookup` 策略拒绝以及 `sysctl kern.sandbox_summary`（`profiles=4 checks=7795 denials=5 syspolicyd_port=29`）。
+### 3. Stage M53 → Stage M55（`v9.3.0 → v10.0.0` GA）后续连续执行规划
+- **Stage M53（`v9.3.0`）**：新增 `drivers/drv-intel-hda`（`#![forbid(unsafe_code)]`，Intel VT-d Domain `13`，`IOVA 0x3600_0000`），驱动 PCIe Intel ICH9 HD Audio（`ich9-intel-hda` `8086:293e` + `hda-duplex`）CORB/RIRB 命令环与 BDL 48 kHz 16-bit Stereo PCM DMA 播放流，注册 `AppleHDAController` / `IOAudioEngine`，开放 `/dev/dsp` 与 `kern.hda_audio_summary`。
+- **Stage M54（`v9.4.0`）**：在 `drv-virtio-gpu` 扩展 `VIRTIO_GPU_F_EDID` / `VIRTIO_GPU_CMD_GET_EDID` (`0x010A`) 与 128 字节 VESA EDID 1.4 解析器，支持运行时多分辨率（`1280x800` ↔ `1024x768` / `1440x900`）双缓冲资源重分配、`IOSurfaceRoot` 与 `virtio-tablet-pci` 坐标自动重映射，并交付纯 Rust `/usr/bin/displayctl`。
+- **Stage M55（`v10.0.0` GA）**：实现 `getrlimit`/`setrlimit`（`RLIMIT_NOFILE`/`RLIMIT_FSIZE`/`RLIMIT_AS`/`RLIMIT_NPROC`）实时内核强制拦截、`proc_pid_rusage` (`RUSAGE_INFO_V0..V6`)、`#373 SYS_LEDGER` 与 `#440 SYS_MEMORYSTATUS_CONTROL` Jetsam 水位接口，完成 `M1 → M55` 全阶段三门禁回归与五项架构铁律终审并发布 `v10.0.0` GA。
 
-## 四、五项强制架构与工程铁律终审结果（v9.0.0 GA）
+## 五、五项强制架构与工程铁律当前审计状态（Stage M52 / v9.2.0）
 
-1. **测试彻底外置（Rule 1 — 100% 达标）**：全仓 `src/*.rs` 内联 `#[cfg(test)]` / `#[test]` 数量为 **`0`**；`145/145` 项宿主机单元与集成测试 100% 位于各 crate 的 `tests/*.rs`。
-2. **千行文件上限（Rule 2 — 100% 达标）**：全仓所有非 `userspace/` `.rs` 源码文件严格 `<= 1,000` 行（最大文件 `kernel/rxnu-bsd/src/sched/wait_sig.rs` 为 `992` 行，`0` 个超限文件）。
-3. **协议常量隔离（Rule 3 — 100% 达标）**：所有硬件寄存器偏移、MIG 消息 ID、VirtIO/APFS/Seatbelt/`fsctl`/`proc_info` 协议常量统一隔离于 `consts.rs` 与 `*_consts.rs`。
+1. **测试彻底外置（Rule 1 — 100% 达标）**：全仓 `src/*.rs` 内联 `#[cfg(test)]` / `#[test]` 数量为 **`0`**；`152/152` 项宿主机单元与集成测试 100% 位于各 crate 的 `tests/*.rs`。
+2. **千行文件上限（Rule 2 — 100% 达标）**：全仓所有非 `userspace/` `.rs` 源码文件严格 `<= 1,000` 行（通过拆分 `tty_dev_ioctl.rs` 将 `net_kq.rs` 降至 `~750` 行，全仓最大文件 `wait_sig.rs` 为 `992` 行，`0` 个超限文件）。
+3. **协议常量隔离（Rule 3 — 100% 达标）**：新增 `fsevents_consts.rs` 与 `drv-virtio-rng/src/consts.rs`，所有硬件寄存器与 XNU ABI 常量统一隔离于 `consts.rs` / `*_consts.rs`。
 4. **框内核 TCB 边界与零警告（Rule 4 — 100% 达标）**：`100%` 内核硬件 `unsafe` 收敛于 `tcb/rxnu-hal` 与 `boot/`，全部上层内核与驱动 crate 强制声明 `#![forbid(unsafe_code)]`，并在 `RUSTFLAGS="-D warnings"` 下保持 **`0` 编译警告**。
-5. **大体积资产隔离与三道门禁（Rule 5 — 100% 达标）**：版本库严格隔离磁盘镜像、密钥证书与运行日志；`v9.0.0` GA 连续通过 **Gate 1（`145/145` 宿主机测试）**、**Gate 2（`run_qemu_m30.sh` 裸机硬件回归 `exit 33`）** 与 **Gate 3（`run_qemu_v6_launchd.sh --verify` 4 核 macOS 15.2 `BaseSystem` 全守护进程与 Seatbelt 沙箱实机总验收 `exit 33`）**。
+5. **大体积资产隔离与三道门禁（Rule 5 — 100% 达标）**：版本库严格隔离磁盘镜像、密钥证书与运行日志；`M51` (`v9.1.0`) 已通过三门禁并推送到远端，`M52` (`v9.2.0`) 已通过 Gate 1（`152/152`）、Gate 2（`exit 33`）及 Gate 3 `[M52-CHECK 18]` 实机验证。
