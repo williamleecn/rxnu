@@ -77,14 +77,14 @@ case "${ACCEL_MODE}" in
         ;;
 esac
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust codesign_allocate & RXNU v8.2.0 (M47) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v8.3.0 (M48) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -97,6 +97,9 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vm-stat" \
     --out "${ROOT_DIR}/target/rkext_build/vm_stat.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-xattr" \
+    --out "${ROOT_DIR}/target/rkext_build/xattr.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -108,6 +111,7 @@ ld.lld -m elf_x86_64 -r -S -T "${ROOT_DIR}/drivers/rkext.ld" \
 
 RXNU_CODESIGN_ALLOCATE_MACHO="${ROOT_DIR}/target/rkext_build/codesign_allocate.macho" \
 RXNU_VM_STAT_MACHO="${ROOT_DIR}/target/rkext_build/vm_stat.macho" \
+RXNU_XATTR_MACHO="${ROOT_DIR}/target/rkext_build/xattr.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -137,9 +141,62 @@ if [ -z "${OVMF_CODE}" ]; then
     done
 fi
 
+create_gpt_apfs_data_disk() {
+    local img_path="$1"
+    python3 - "${img_path}" << 'GPT_PY'
+import struct, sys, zlib
+
+out_path = sys.argv[1]
+total_lbas = 131072 # 64 MiB sparse SATA Data SSD
+first_lba = 64
+last_lba = total_lbas - 34
+apfs_guid = bytes([0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC])
+uniq_guid = bytes([0x52, 0x58, 0x4E, 0x55, 0xD1, 0x50, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02])
+disk_guid = bytes([0x52, 0x58, 0x4E, 0x55, 0xD1, 0x50, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00])
+
+mbr = bytearray(512)
+mbr[446 + 4] = 0xEE
+mbr[446 + 8:446 + 12] = struct.pack("<I", 1)
+mbr[446 + 12:446 + 16] = struct.pack("<I", total_lbas - 1)
+mbr[510] = 0x55
+mbr[511] = 0xAA
+
+entries = bytearray(128 * 128)
+label = "Macintosh HD - Data".encode("utf-16le")
+entries[0:16] = apfs_guid
+entries[16:32] = uniq_guid
+entries[32:48] = struct.pack("<QQ", first_lba, last_lba)
+entries[56:56 + len(label)] = label
+entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
+
+def make_gpt_hdr(my_lba, alt_lba, ent_lba):
+    h = bytearray(512)
+    h[0:8] = b"EFI PART"
+    struct.pack_into("<III", h, 8, 0x00010000, 92, 0)
+    struct.pack_into("<QQQQ", h, 24, my_lba, alt_lba, 34, total_lbas - 34)
+    h[56:72] = disk_guid
+    struct.pack_into("<QIII", h, 72, ent_lba, 128, 128, entries_crc)
+    crc = zlib.crc32(h[:92]) & 0xFFFFFFFF
+    struct.pack_into("<I", h, 16, crc)
+    return h
+
+with open(out_path, "wb") as f:
+    f.truncate(total_lbas * 512)
+    f.seek(0)
+    f.write(mbr)
+    f.write(make_gpt_hdr(1, total_lbas - 1, 2))
+    f.write(entries)
+    f.seek((total_lbas - 33) * 512)
+    f.write(entries)
+    f.write(make_gpt_hdr(total_lbas - 1, 1, total_lbas - 33))
+GPT_PY
+}
+
 if [ "${MODE}" = "--verify" ]; then
-    echo "=== [2/3] Starting Ephemeral HTTP/1.1 + ECDSA TLS 1.3 Responder for /usr/bin/curl ==="
+    echo "=== [2/3] Starting Ephemeral HTTP/1.1 + ECDSA TLS 1.3 Responder & Provisioning GPT APFS Data SSD ==="
     TLS_DIR="$(mktemp -d)"
+    DATA_APFS_IMG="${TLS_DIR}/data_apfs_v83.img"
+    create_gpt_apfs_data_disk "${DATA_APFS_IMG}"
     SRV_PID=""
     cleanup() {
         if [ -n "${SRV_PID}" ]; then
@@ -231,7 +288,7 @@ PYEOF
     SRV_PID=$!
     sleep 0.3
 
-    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] with Unmodified Apple /sbin/launchd (PID 1) & BaseSystem_15.2_24C101.dmg ==="
+    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] with Unmodified Apple /sbin/launchd (PID 1) & Persistent Read-Write APFS /System/Volumes/Data ==="
     QEMU_TIMEOUT="${QEMU_TIMEOUT:-560}"
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
     rm -f "${OUT_LOG}"
@@ -375,6 +432,23 @@ echo "=== [M47-CHECK 13] True 4-Core Hardware AP Ring 3 Concurrent User Executio
 /usr/sbin/sysctl hw.activecpu kern.smp_per_cpu_dispatches kern.smp_per_cpu_syscalls kern.smp_per_cpu_ticks
 echo "M47_SMP_4CORE_DONE=1"
 __WAIT_FOR__ M47_SMP_4CORE_DONE=1
+echo "=== [M48-CHECK 14] Persistent Read-Write APFS /System/Volumes/Data (/dev/disk1s1) CoW B-Tree Commit & APFSIOC_GET_DEV_BY_ROLE ==="
+/usr/sbin/gpt -r show /dev/disk1 && echo "M48_GPT_DISK1_EXIT=$?"
+/usr/sbin/ioreg -w 0 -b -c IOMedia | /usr/bin/grep -E "Macintosh HD - Data|Role|VolGroupUUID"
+/bin/mkdir -p /Users/m48_persist
+echo "RXNU_M48_APFS_COW_PERSIST_OK" > /Users/m48_persist/hello.txt
+/bin/ln -s hello.txt /Users/m48_persist/hello.lnk
+echo "RXNU_M48_APFS_RENAME_OK" > /System/Volumes/Data/m48_stage.txt
+/bin/mv /System/Volumes/Data/m48_stage.txt /System/Volumes/Data/m48_final.txt
+/bin/cat /System/Volumes/Data/m48_final.txt
+/usr/bin/xattr -w com.rxnu.m48 APFS_COW_XATTR_OK /Users/m48_persist/hello.txt && echo "M48_XATTR_WRITE_EXIT=$?"
+/usr/bin/xattr -p com.rxnu.m48 /Users/m48_persist/hello.txt
+/bin/ls -l@ /Users/m48_persist/hello.txt /Users/m48_persist/hello.lnk
+/usr/bin/xattr --apfs-role-dev 64 / && /usr/bin/xattr --apfs-role-dev 1 / && echo "M48_FSCTL_ROLE_EXIT=$?"
+/bin/sync
+/usr/sbin/sysctl kern.apfs_data_xid
+echo "M48_APFS_RW_DATA_DONE=1"
+__WAIT_FOR__ M48_APFS_RW_DATA_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -395,6 +469,8 @@ GUEST_CMDS
         -drive format=raw,file="fat:rw:${ESP_DIR}" \
         -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \
         -device ide-hd,drive=sata_basesystem,bus=ide.3 \
+        -drive id=sata_apfs_data,if=none,format=raw,file="${DATA_APFS_IMG}" \
+        -device ide-hd,drive=sata_apfs_data,bus=ide.1 \
         -netdev user,id=net1,net=10.0.3.0/24 \
         -device e1000e,netdev=net1,mac=52:54:00:e1:00:0e \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
@@ -489,12 +565,47 @@ GUEST_CMDS
         "kern.smp_per_cpu_dispatches: cpu0=[1-9].*cpu1=[1-9].*cpu2=[1-9].*cpu3=[1-9]" \
         "kern.smp_per_cpu_syscalls: cpu0=[1-9].*cpu1=[1-9].*cpu2=[1-9].*cpu3=[1-9]" \
         "M47_SMP_4CORE_DONE=1" \
+        "7C3457EF-0000-11AA-AA11-00306543ECAC" \
+        "M48_GPT_DISK1_EXIT=0" \
+        "\"Role\" = (\"Data\")" \
+        "\"VolGroupUUID\" = \"52584E55-1502-6000-8000-001122334455\"" \
+        "RXNU_M48_APFS_RENAME_OK" \
+        "M48_XATTR_WRITE_EXIT=0" \
+        "APFS_COW_XATTR_OK" \
+        "com.rxnu.m48" \
+        "APFS_ROLE_DEV=/dev/disk1s1 XID=[1-9]" \
+        "APFS_ROLE_DEV=/dev/disk0s2" \
+        "M48_FSCTL_ROLE_EXIT=0" \
+        "kern.apfs_data_xid: [6-9]\|kern.apfs_data_xid: [1-9][0-9]" \
+        "M48_APFS_RW_DATA_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
             exit 1
         fi
     done
+
+    # Verify cold on-disk SATA APFS NXSB superblock, o_xid >= 6, and persisted CoW data + B-Tree xattr on raw image!
+    python3 - "${DATA_APFS_IMG}" << 'VERIFY_APFS_PY'
+import struct, sys
+
+img_path = sys.argv[1]
+with open(img_path, "rb") as f:
+    raw = f.read()
+
+nxsb = raw[64 * 512 : 64 * 512 + 4096]
+magic = nxsb[32:36]
+o_xid = struct.unpack_from("<Q", nxsb, 16)[0]
+if magic != b"NXSB":
+    raise SystemExit(f"ERROR: Expected on-disk NXSB magic at LBA 64, got {magic!r}")
+if o_xid < 6:
+    raise SystemExit(f"ERROR: Expected on-disk CoW o_xid >= 6, got {o_xid}")
+for needle in (b"RXNU_M48_APFS_COW_PERSIST_OK", b"RXNU_M48_APFS_RENAME_OK", b"APFS_COW_XATTR_OK", b"hello.txt"):
+    if needle not in raw:
+        raise SystemExit(f"ERROR: Missing persisted CoW payload on physical SATA disk image: {needle!r}")
+print(f"=== ON-DISK SATA APFS NXSB VERIFIED: magic=NXSB o_xid={o_xid} CoW data+symlink+rename+xattr persisted! ===")
+VERIFY_APFS_PY
+
     if grep -q "uncorking exec source upfront" "${OUT_LOG}"; then
         echo "ERROR: Unexpected launchd -v verbose console spam detected!" >&2
         exit 1
@@ -515,7 +626,7 @@ GUEST_CMDS
         echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
-    echo "=== ALL V6..M47 LIVE 4-CORE SMP + VM_STAT + LAUNCHD + LOGD + CODESIGN + CTRL-C + TLS 1.3 CHECKS VERIFIED! ==="
+    echo "=== ALL V6..M48 LIVE PERSISTENT APFS DATA + 4-CORE SMP + VM_STAT + LAUNCHD + LOGD + CODESIGN + TLS 1.3 CHECKS VERIFIED! ==="
     exit 0
 fi
 

@@ -25,14 +25,14 @@ pub(super) fn encode_darwin_stat64_info(
     let eff_gid = if is_dir_or_root_sys { 0 } else { gid };
     let mut b = [0u8; 144];
     b[0..4].copy_from_slice(&dev_id.to_le_bytes());
-    b[4..6].copy_from_slice(&info.mode.to_le_bytes()); // st_mode
-    b[6..8].copy_from_slice(&1u16.to_le_bytes()); // st_nlink
-    b[8..16].copy_from_slice(&info.ino.to_le_bytes()); // st_ino
-    b[16..20].copy_from_slice(&eff_uid.to_le_bytes()); // st_uid
-    b[20..24].copy_from_slice(&eff_gid.to_le_bytes()); // st_gid
+    b[4..6].copy_from_slice(&info.mode.to_le_bytes());
+    b[6..8].copy_from_slice(&1u16.to_le_bytes());
+    b[8..16].copy_from_slice(&info.ino.to_le_bytes());
+    b[16..20].copy_from_slice(&eff_uid.to_le_bytes());
+    b[20..24].copy_from_slice(&eff_gid.to_le_bytes());
     if (info.ino >> 32) == 0xD150 {
         let rdev = (info.ino & 0xFFFF_FFFF) as u32;
-        b[24..28].copy_from_slice(&rdev.to_le_bytes()); // st_rdev
+        b[24..28].copy_from_slice(&rdev.to_le_bytes());
     }
     let sec: i64 = info.mtime_sec;
     b[32..40].copy_from_slice(&sec.to_le_bytes());
@@ -178,6 +178,7 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.smp_per_cpu_dispatches" => Some(&[1, 124]),
         "kern.smp_per_cpu_syscalls" => Some(&[1, 125]),
         "kern.smp_per_cpu_ticks" => Some(&[1, 126]),
+        "kern.apfs_data_xid" => Some(&[1, 127]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -217,7 +218,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v8.2.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v8.3.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -322,6 +323,14 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             s.push('\0');
             Ok((s.into_bytes(), false))
         }
+        (1, 127) => {
+            let xid = proc
+                .vfs
+                .apfs_data_volume_telemetry()
+                .map(|(_, x, ..)| x)
+                .unwrap_or(0);
+            Ok((xid.to_le_bytes().to_vec(), true))
+        }
         (2, 2) => {
             let mut la = [0u8; 24];
             la[0..4].copy_from_slice(&450u32.to_le_bytes());
@@ -337,7 +346,6 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             Ok((sw.to_vec(), false))
         }
         (3, 1) => Ok((proc.vfs.format_df_table(), false)),
-        // `CTL_NET` (`4`), `PF_INET` (`2`): `pcblist_n` (`301`), `stats` (`302`), `ip.forwarding` (`1`)
         (4, 2) => {
             let proto = mib.get(2).copied().unwrap_or(0);
             let leaf = mib.get(3).copied().unwrap_or(0);
@@ -373,7 +381,6 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             b.extend_from_slice(&rtt_us.to_le_bytes());
             Ok((b, false))
         }
-        // `CTL_NET` (`4`), `PF_INET6` (`30`): `ip6.forwarding` (`1`), `ip6.stats` / `icmp6.stats` (`302`)
         (4, 30) => {
             let leaf = mib.get(3).copied().unwrap_or(0);
             match leaf {

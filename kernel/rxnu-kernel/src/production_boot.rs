@@ -1,11 +1,12 @@
-//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v8.2.0` M46).
+//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v8.3.0` M48).
 //!
 //! Completely isolated from `--features ktest`:
 //! 1. Initializes PCIe ECAM, Intel VT-d IOMMU, dynamic `.rkext` SATA AHCI, Intel `e1000e` NIC (DHCPv4
 //!    + hardware BSD socket pump), PCIe `VirtIO-GPU 2D` (`1af4:1050`) + zero-copy `IOSurface` scanout,
 //!    GOP Framebuffer, `AppleMobileFileIntegrity` (`AMFI`), 64-bit Commpage v14, and 4-Core ACPI MADT SMP.
 //! 2. Mounts official Apple `BaseSystem_15.2_24C101.dmg` HFS+ v4 root volume (`54,920` files, `12,466`
-//!    folders) via `rxnu-hfsplus` with zero upfront RAM preload and writable `RamFs` overlay.
+//!    folders) via `rxnu-hfsplus`, plus Persistent Read-Write APFS `/System/Volumes/Data` (`/dev/disk1s1`)
+//!    over SATA Port 1 via `rxnu-apfs` Copy-on-Write (`CoW`, Fletcher-64) transactions!
 //! 3. Spawns unmodified Apple `/sbin/launchd` as **`PID 1`** (`ppid = 0`, `uid = 0`) to manage system
 //!    startup and interactive/scripted POSIX shells (`/bin/bash`, `/bin/sh`, `/bin/dash`, `/bin/launchctl`).
 
@@ -20,7 +21,7 @@ use drv_intel_e1000e::{E1000eController, E1000eDriver};
 use rio_kit::{
     dispatch_sync_checked, BusManager, IoRegistry, MethodArgs, TaskCredentials, UserClientKObject,
 };
-use rxnu_apfs::ApfsVolume;
+use rxnu_apfs::{ApfsVolume, APFS_VOL_ROLE_DATA};
 use rxnu_bsd::commpage::{update_global_commpage_cpus, MappedCommpage};
 use rxnu_bsd::proc::BsdProcess;
 use rxnu_bsd::sched::run_interactive_preemptive_process;
@@ -175,7 +176,6 @@ fn init_vtd_and_e1000e(
         Arc::new(IntelVtdEngine::init_passthrough().ok()?)
     };
 
-    // Map AHCI DMA ring (`CommandListIOVA`) in VT-d domain before enabling hardware DMA remapping
     let mut mm = PropMap::new();
     mm.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
     if let Some(ahci_ent) = registry.find_matching_services(&mm.into_os_value()).next() {
@@ -438,6 +438,16 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
             "com.apple.vm_stat",
         );
     }
+    const STAGED_XATTR: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/xattr.macho"));
+    if !STAGED_XATTR.is_empty() {
+        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
+            vfs,
+            "/usr/bin/xattr",
+            STAGED_XATTR,
+            "com.apple.xattr",
+        );
+    }
     vfs.enable_oslog_device();
 
     let logd_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -606,8 +616,73 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
     );
 }
 
+fn probe_sata_rw_apfs_data_volume(
+    uc: &Arc<dyn rio_kit::UserClient>,
+    hfs_port_idx: Option<u64>,
+) -> Option<(ApfsVolume, Arc<dyn BlockDevice>, u64)> {
+    for port_idx in [1u64, 2, 0] {
+        if Some(port_idx) == hfs_port_idx {
+            continue;
+        }
+        let raw_disk: Arc<dyn BlockDevice> = Arc::new(ProdSataBlockDevice {
+            uc: Arc::clone(uc),
+            port_idx,
+            total_sectors: 8_388_608,
+            dma_reads: AtomicU64::new(0),
+        });
+        let mut sec0 = [0u8; SECTOR_SIZE];
+        if raw_disk.read_sectors(0, &mut sec0).is_err() {
+            continue;
+        }
+        let Ok(gpt) = parse_gpt_from_device(raw_disk.as_ref()) else {
+            continue;
+        };
+        let Some(p) = gpt
+            .partitions
+            .iter()
+            .find(|pt| pt.is_apple_apfs())
+            .or_else(|| gpt.partitions.first())
+        else {
+            continue;
+        };
+        let Ok(part) = PartitionSlice::new(Arc::clone(&raw_disk), p.first_lba, p.last_lba) else {
+            continue;
+        };
+        let part_lbas = part.total_sectors();
+        let part_dev: Arc<dyn BlockDevice> = part;
+        match ApfsVolume::mount_from_block_device(part_dev.as_ref()) {
+            Ok(vol) => {
+                kprintln!(
+                    "[pid 0: kernel_task] Mounted Persistent Read-Write APFS Data '/System/Volumes/Data' on SATA port {} (disk1s1, xid={}, role=0x{:x})",
+                    port_idx,
+                    vol.transaction_xid(),
+                    vol.volume_role()
+                );
+                return Some((vol, part_dev, part_lbas));
+            }
+            Err(_) => {
+                if let Ok(vol) = ApfsVolume::format_on_block_device(
+                    part_dev.as_ref(),
+                    "Macintosh HD - Data",
+                    APFS_VOL_ROLE_DATA,
+                ) {
+                    kprintln!(
+                        "[pid 0: kernel_task] Formatted & Mounted Fresh Read-Write APFS Data '/System/Volumes/Data' on SATA port {} (disk1s1, {} blocks, xid={}, role=0x{:x})",
+                        port_idx,
+                        vol.total_blocks(),
+                        vol.transaction_xid(),
+                        vol.volume_role()
+                    );
+                    return Some((vol, part_dev, part_lbas));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v8.2.0 (M47) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v8.3.0 (M48) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -678,9 +753,10 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         }
     }
 
-    // Probe SATA AHCI ports 3, 1, 2 for Apple HFS+ BaseSystem (`BaseSystem_15.2_24C101.dmg`) or APFS!
     let mut mounted_hfs = false;
+    let mut hfs_port_idx: Option<u64> = None;
     let mut mounted_hfs_disk: Option<Arc<dyn BlockDevice>> = None;
+    let mut rw_apfs_data_probe: Option<(ApfsVolume, Arc<dyn BlockDevice>, u64)> = None;
     let mut match_map = PropMap::new();
     match_map.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
     if let Some(ahci_entry) = registry
@@ -711,6 +787,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
                                 folders
                             );
                             mounted_hfs = true;
+                            hfs_port_idx = Some(port_idx);
                             mounted_hfs_disk = Some(Arc::clone(&disk));
                             break;
                         }
@@ -726,17 +803,46 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
                         }
                     }
                 }
+                if mounted_hfs {
+                    rw_apfs_data_probe = probe_sata_rw_apfs_data_volume(&uc, hfs_port_idx);
+                }
             }
         }
     }
 
     if mounted_hfs {
         root_vfs.enable_data_volume_firmlinks();
-        rxnu_bsd::vfs::disk_dev::register_iostorage_hierarchy(&registry, 2_147_483_648);
-        root_vfs.provision_disk_devices(mounted_hfs_disk.take(), 4_194_304);
+        let data_lbas = rw_apfs_data_probe
+            .as_ref()
+            .map(|(_, _, lbas)| *lbas)
+            .unwrap_or(4_194_304);
+        let data_dev_for_nodes = rw_apfs_data_probe.as_ref().map(|(_, dev, _)| Arc::clone(dev));
+        rxnu_bsd::vfs::disk_dev::register_iostorage_hierarchy_with_data(
+            &registry,
+            2_147_483_648,
+            data_lbas * 512,
+        );
+        root_vfs.provision_disk_devices_with_data(
+            mounted_hfs_disk.take(),
+            4_194_304,
+            data_dev_for_nodes,
+            data_lbas,
+        );
 
         provision_basesystem_launchd_overlay(&root_vfs);
-        for seed_bin in ["/sbin/launchd", "/bin/ls", "/usr/libexec/amfid", "/usr/libexec/diskarbitrationd", "/usr/libexec/diskmanagementd", "/usr/sbin/diskutil", "/usr/libexec/logd", "/usr/bin/log", "/usr/bin/codesign", "/usr/bin/vm_stat"] {
+        for seed_bin in [
+            "/sbin/launchd",
+            "/bin/ls",
+            "/usr/libexec/amfid",
+            "/usr/libexec/diskarbitrationd",
+            "/usr/libexec/diskmanagementd",
+            "/usr/sbin/diskutil",
+            "/usr/libexec/logd",
+            "/usr/bin/log",
+            "/usr/bin/codesign",
+            "/usr/bin/vm_stat",
+            "/usr/bin/xattr",
+        ] {
             let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(&root_vfs, seed_bin);
         }
         let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_copy(
@@ -748,6 +854,10 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         let mut ssh_seed = [0u8; 32];
         rxnu_hal::csprng::fill_csprng_bytes(&mut ssh_seed);
         root_vfs.provision_openssh_server_config(ssh_seed);
+
+        if let Some((apfs_vol, apfs_dev, _)) = rw_apfs_data_probe.take() {
+            let _ = root_vfs.mount_rw_apfs_data_volume(apfs_vol, Some(apfs_dev), "disk1s1");
+        }
         root_vfs.set_interactive_serial_input(true);
     } else {
         let _ = populate_standard_system_ramfs(&root_vfs);

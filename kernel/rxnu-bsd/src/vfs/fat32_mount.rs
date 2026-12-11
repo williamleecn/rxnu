@@ -174,7 +174,7 @@ impl RamFs {
         Ok(())
     }
 
-    /// Flushes all mounted `Fat32Volume` block devices (`#95 fsync`, `#36 sync`, `#65 msync`, `F_BARRIERFSYNC`).
+    /// Flushes all mounted `Fat32Volume` and Read-Write APFS Data block devices (`#95 fsync`, `#36 sync`, `#65 msync`, `F_BARRIERFSYNC`, `FSIOC_SYNC_VOLUME`).
     pub fn flush_mounted_volumes(&self) -> BsdResult<()> {
         let vols: Vec<Arc<Fat32Volume>> = self
             .fat32_mounts
@@ -185,6 +185,7 @@ impl RamFs {
         for v in vols {
             v.flush().map_err(map_fat32_err)?;
         }
+        self.flush_apfs_rw_if_mounted()?;
         Ok(())
     }
 }

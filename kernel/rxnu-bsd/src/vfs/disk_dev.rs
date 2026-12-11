@@ -1,6 +1,6 @@
-//! Stage M43 (`v7.3.0`) — Apple `IOStorageFamily` `IORegistry` Tree & `/dev/disk*` + `/dev/rdisk*`
-//! Block/Character Storage Nodes with On-the-Fly IEEE CRC-32 Protective MBR + Primary/Backup GPT
-//! Envelope and Full `xnu/bsd/sys/disk.h` `DKIOC*` `ioctl` Support.
+//! Stage M43 (`v7.3.0`) & Stage M48 (`v8.3.0`) — Apple `IOStorageFamily` `IORegistry` Tree &
+//! `/dev/disk*` + `/dev/rdisk*` Block/Character Storage Nodes with On-the-Fly IEEE CRC-32 Protective
+//! MBR + Primary/Backup GPT Envelope, Live SATA APFS Data Volume Backing, and Full `DKIOC*` `ioctl` Support.
 
 use super::disk_consts::*;
 use crate::errno::{BsdResult, Errno};
@@ -9,6 +9,7 @@ use crate::vfs::{RamFs, VfsEntry};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use rio_kit::{IoRegistry, RegistryEntry};
 use rxnu_osserialize::{OsValue, PropMap};
@@ -358,12 +359,24 @@ fn build_whole_gpt_backing(
 }
 
 impl RamFs {
-    /// Provisions `/dev/disk0`, `/dev/rdisk0`, `/dev/disk0s1`, `/dev/rdisk0s1`, `/dev/disk0s2`,
-    /// `/dev/rdisk0s2`, `/dev/disk1`, `/dev/rdisk1`, `/dev/disk1s1`, `/dev/rdisk1s1`!
+    /// Provisions `/dev/disk0*` & `/dev/disk1*` with default synthetic Data disk backing.
     pub fn provision_disk_devices(
         &self,
         disk0s2_dev: Option<Arc<dyn BlockDevice>>,
         disk0s2_lbas: u64,
+    ) {
+        self.provision_disk_devices_with_data(disk0s2_dev, disk0s2_lbas, None, 4_194_304);
+    }
+
+    /// Provisions `/dev/disk0`, `/dev/rdisk0`, `/dev/disk0s1`, `/dev/rdisk0s1`, `/dev/disk0s2`,
+    /// `/dev/rdisk0s2`, `/dev/disk1`, `/dev/rdisk1`, `/dev/disk1s1`, `/dev/rdisk1s1`, wiring
+    /// `disk1s1` directly to the live SATA/NVMe APFS Data partition when present!
+    pub fn provision_disk_devices_with_data(
+        &self,
+        disk0s2_dev: Option<Arc<dyn BlockDevice>>,
+        disk0s2_lbas: u64,
+        disk1s1_dev: Option<Arc<dyn BlockDevice>>,
+        disk1s1_lbas: u64,
     ) {
         let part0_lbas = disk0s2_lbas.max(4_194_304);
         let (disk0_lbas, disk0_whole) = build_whole_gpt_backing(
@@ -385,18 +398,22 @@ impl RamFs {
             synthetic_magic: None,
         });
 
-        let part1_lbas: u64 = 4_194_304;
+        let part1_lbas: u64 = if disk1s1_dev.is_some() {
+            disk1s1_lbas.max(1024)
+        } else {
+            disk1s1_lbas.max(4_194_304)
+        };
         let (disk1_lbas, disk1_whole) = build_whole_gpt_backing(
             1,
             part1_lbas,
             GUID_APPLE_APFS,
             "Macintosh HD - Data",
-            None,
+            disk1s1_dev.clone(),
             false,
         );
         let disk1s1_back = Arc::new(DiskBackingKind::PartitionView {
             block_count: part1_lbas,
-            payload_dev: None,
+            payload_dev: disk1s1_dev,
             synthetic_magic: Some(*b"NXSB"),
         });
 
@@ -447,6 +464,7 @@ fn make_iomedia_entry(
     leaf: bool,
     writable: bool,
     uuid: &str,
+    apfs_data_role: bool,
 ) -> Arc<RegistryEntry> {
     let mut p = PropMap::new();
     p.insert("BSD Name", OsValue::string(bsd_name));
@@ -468,6 +486,14 @@ fn make_iomedia_entry(
     p.insert("Removable", OsValue::Bool(false));
     p.insert("Open", OsValue::Bool(true));
     p.insert("UUID", OsValue::string(uuid));
+    if apfs_data_role {
+        p.insert("FullName", OsValue::string("Macintosh HD - Data"));
+        p.insert("Role", OsValue::Array(vec![OsValue::string("Data")]));
+        p.insert(
+            "VolGroupUUID",
+            OsValue::string("52584E55-1502-6000-8000-001122334455"),
+        );
+    }
     let mut icon = PropMap::new();
     icon.insert(
         "CFBundleIdentifier",
@@ -482,6 +508,7 @@ fn make_iomedia_entry(
     RegistryEntry::new(node_name, "IOMedia", p)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_single_disk_chain(
     parent: &Arc<RegistryEntry>,
     dev_node_name: &str,
@@ -493,7 +520,7 @@ fn attach_single_disk_chain(
     writable: bool,
     part_bytes: u64,
     whole_uuid: &str,
-    partitions: &[(&str, &str, u64, u64, u64, u64, &str, &str)],
+    partitions: &[(&str, &str, u64, u64, u64, u64, &str, &str, bool)],
 ) {
     let mut dev_chars = PropMap::new();
     dev_chars.insert("Vendor Name", OsValue::string("QEMU"));
@@ -546,6 +573,7 @@ fn attach_single_disk_chain(
         false,
         writable,
         whole_uuid,
+        false,
     );
     RegistryEntry::attach_child(&blk_drv, Arc::clone(&whole_media));
 
@@ -562,7 +590,7 @@ fn attach_single_disk_chain(
     );
     RegistryEntry::attach_child(&whole_media, Arc::clone(&gpt_scheme));
 
-    for &(p_node, p_bsd, p_minor, p_id, p_base, p_sz, p_content, p_uuid) in partitions {
+    for &(p_node, p_bsd, p_minor, p_id, p_base, p_sz, p_content, p_uuid, apfs_data_role) in partitions {
         let pm = make_iomedia_entry(
             p_node,
             p_bsd,
@@ -576,6 +604,7 @@ fn attach_single_disk_chain(
             true,
             writable,
             p_uuid,
+            apfs_data_role,
         );
         RegistryEntry::attach_child(&gpt_scheme, pm);
     }
@@ -585,6 +614,14 @@ fn attach_single_disk_chain(
 /// IOBlockStorageDriver -> whole IOMedia -> AppleGUIDPartitionScheme -> partition IOMedia`) for
 /// `disk0` (`EFI@1` + `macOS Base System@2`) and `disk1` (`Macintosh HD - Data@1`).
 pub fn register_iostorage_hierarchy(registry: &Arc<IoRegistry>, disk0s2_bytes: u64) {
+    register_iostorage_hierarchy_with_data(registry, disk0s2_bytes, 2_147_483_648);
+}
+
+pub fn register_iostorage_hierarchy_with_data(
+    registry: &Arc<IoRegistry>,
+    disk0s2_bytes: u64,
+    disk1s1_bytes: u64,
+) {
     let mut mm = PropMap::new();
     mm.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
     let parent = registry
@@ -593,6 +630,7 @@ pub fn register_iostorage_hierarchy(registry: &Arc<IoRegistry>, disk0s2_bytes: u
         .unwrap_or_else(|| Arc::clone(registry.root()));
 
     let p0_bytes = disk0s2_bytes.max(2_147_483_648);
+    let p1_bytes = disk1s1_bytes.max(524_288);
     attach_single_disk_chain(
         &parent,
         "IOAHCIBlockStorageDevice@3",
@@ -614,6 +652,7 @@ pub fn register_iostorage_hierarchy(registry: &Arc<IoRegistry>, disk0s2_bytes: u
                 30 * 512,
                 UUID_STR_EFI,
                 "52584E55-D150-4000-8000-000000000001",
+                false,
             ),
             (
                 "macOS Base System@2",
@@ -624,6 +663,7 @@ pub fn register_iostorage_hierarchy(registry: &Arc<IoRegistry>, disk0s2_bytes: u
                 p0_bytes,
                 UUID_STR_HFS_PLUS,
                 "52584E55-D150-4000-8000-000000000002",
+                false,
             ),
         ],
     );
@@ -637,7 +677,7 @@ pub fn register_iostorage_hierarchy(registry: &Arc<IoRegistry>, disk0s2_bytes: u
         1,
         16,
         true,
-        2_147_483_648,
+        p1_bytes,
         "52584E55-D150-4000-8000-000000000100",
         &[(
             "Macintosh HD - Data@1",
@@ -645,9 +685,10 @@ pub fn register_iostorage_hierarchy(registry: &Arc<IoRegistry>, disk0s2_bytes: u
             17,
             1,
             GPT_PAYLOAD_START_LBA * 512,
-            2_147_483_648,
+            p1_bytes,
             UUID_STR_APFS,
             "52584E55-D150-4000-8000-000000000102",
+            true,
         )],
     );
 }

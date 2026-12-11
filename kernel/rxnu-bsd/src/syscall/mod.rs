@@ -1,6 +1,6 @@
 //! Unified `#![forbid(unsafe_code)]` Multi-Class XNU Syscall Router (`Mach 0x01` + `BSD 0x02` + `Mdep 0x03`)
 //! supporting native macOS 15.2 `dyld-1241.17`, `libSystem.B.dylib`, `libobjc.A.dylib`, `CoreFoundation`,
-//! `/bin/ps`, `/bin/bash`, and `/usr/bin/curl`, alongside all M1–M22 Framekernel verification suites.
+//! `/bin/ps`, `/bin/bash`, and `/usr/bin/curl`, alongside all M1–M48 Framekernel verification suites.
 
 use crate::errno::{BsdResult, Errno};
 use crate::ipc_tty::{
@@ -60,9 +60,11 @@ use rxnu_mig_iokit::IokitMigServer;
 use rxnu_net::SockAddrIn;
 
 pub mod consts;
+pub mod fsctl_consts;
 pub mod proc_info_consts;
 mod fs_ops;
 mod fs_rw_vm;
+mod fsctl;
 mod info_sync;
 mod launchd_bsd;
 mod mach_traps;
@@ -234,9 +236,6 @@ impl XnuSyscallRouter {
         );
     }
 
-    /// Evaluates `select` (`#93`/`#407`) or `pselect` (`#394`/`#395`) readiness WITHOUT mutating user
-    /// bitmasks when `write_zero_on_empty == false` and `ready_bits == 0`, allowing `sched.rs` to
-    /// suspend and restart `select` cleanly across timer slices!
     pub fn evaluate_select(
         &self,
         proc: &BsdProcess,
@@ -261,8 +260,6 @@ impl XnuSyscallRouter {
                 .read_user_bytes(timeout_va, 16)
                 .map_err(Errno::from_kern_return)?;
             let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap()).max(0) as u64;
-            // `xnu/bsd/sys/_types/_timeval.h`: on Darwin LP64, `timeval.tv_usec` (`__darwin_suseconds_t`)
-            // is `int32_t` (`raw[8..12]`, followed by 4B uninitialized padding), whereas `timespec.tv_nsec` is `long` (`i64`)!
             let sub_ns = if is_pselect {
                 i64::from_le_bytes(raw[8..16].try_into().unwrap()).max(0) as u64
             } else {
@@ -347,7 +344,6 @@ impl XnuSyscallRouter {
         Ok((total_bits, wait_ns))
     }
 
-    /// Evaluates `poll` (`#230`/`#417`) readiness, returning `(ready_count, timeout_ns)`.
     pub fn evaluate_poll(&self, proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<(i64, u64)> {
         pump_hw_network_io();
         let fds_va = frame.arg0_rdi;
@@ -407,7 +403,6 @@ impl XnuSyscallRouter {
         frame: &SyscallFrame,
         stats: &mut SyscallStats,
     ) -> SyscallAction {
-
         match decode_xnu_syscall(frame.raw_rax) {
             XnuSyscall::UnixBsd(SYS_SYSCALL) => {
                 let target_num = (frame.arg0_rdi as u32) & 0x00FF_FFFF;
@@ -483,7 +478,7 @@ impl XnuSyscallRouter {
                 let gs_now = current_syscall_user_gs_base();
                 let mut child_ctx =
                     frame.to_saved_ring3_context(proc.pid as u64, child.cr3_phys(), gs_now);
-                child_ctx.rdx = 1; // Darwin x86_64 fork child: %rax = ppid, %rdx = 1, CF = 0!
+                child_ctx.rdx = 1;
 
                 stats.spawned_children += 1;
                 self.push_active_process(Arc::clone(&child));
@@ -667,7 +662,6 @@ impl XnuSyscallRouter {
             | XnuSyscall::Invalid { .. } => SyscallAction::ReturnBsdError(Errno::Enosys.code()),
         }
     }
-
 
     fn handle_bsd_syscall(
         &self,

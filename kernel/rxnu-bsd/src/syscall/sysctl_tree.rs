@@ -1,5 +1,5 @@
-//! Stage M37 (`v6.2.0`) & Stage M44 (`v7.4.0`) — Darwin `CTL_SYSCTL` (`[0, 1..4]`) Tree Introspection
-//! (`sysctl -a`, `sysctl.name`, `sysctl.next`, `sysctl.name2oid`, `sysctl.oidfmt`) & `CTL_NET` Leaf OIDs
+//! Stage M37 (`v6.2.0`), Stage M44 (`v7.4.0`) & Stage M48 (`v8.3.0`) — Darwin `CTL_SYSCTL` (`[0, 1..4]`)
+//! Tree Introspection (`sysctl -a`, `sysctl.name`, `sysctl.next`, `sysctl.name2oid`, `sysctl.oidfmt`)
 //! (`xnu/bsd/kern/kern_newsysctl.c`, `xnu/bsd/sys/sysctl.h`).
 
 use super::*;
@@ -58,6 +58,7 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[1, 124], name: "kern.smp_per_cpu_dispatches", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 125], name: "kern.smp_per_cpu_syscalls", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 126], name: "kern.smp_per_cpu_ticks", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 127], name: "kern.apfs_data_xid", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
     SysctlOidMeta { mib: &[2, 2], name: "vm.loadavg", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,loadavg" },
     SysctlOidMeta { mib: &[2, 5], name: "vm.swapusage", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,xsw_usage" },
     SysctlOidMeta { mib: &[4, 2, 0, 1], name: "net.inet.ip.forwarding", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },

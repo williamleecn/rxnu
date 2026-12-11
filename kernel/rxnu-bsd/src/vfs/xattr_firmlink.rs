@@ -1,4 +1,4 @@
-//! Stage M38 (`v6.3.0`) — VFS Extended Attributes (`getxattr`/`setxattr`/`listxattr`/`removexattr`),
+//! Stage M38 (`v6.3.0`) & Stage M48 (`v8.3.0`) — VFS Extended Attributes (`getxattr`/`setxattr`/`listxattr`/`removexattr`),
 //! macOS 15 `/System/Volumes/Data` Firmlink Architecture (`/Users`, `/Library`, `/private`, `/usr/local`),
 //! Multi-Mount `statfs64` / `fstatfs64` / `getfsstat64` Table (`/`, `/dev`, `/System/Volumes/Data`, FAT32),
 //! and Per-Path Mutable `mtime` Persistence (`utimes`/`futimes`/`setattrlist`/`fsetattrlist`/`setattrlistat`).
@@ -206,6 +206,7 @@ impl RamFs {
         let resolved = self.resolve_path_with_symlinks(raw_path, follow)?;
         let folded = self.fold_firmlink_path(&resolved);
         let _ = self.stat_path_ex(&folded, false)?;
+        self.persist_apfs_rw_set_xattr_if_mounted(&folded, attr_name, &value)?;
         self.xattr_overlay
             .lock()
             .entry(folded)
@@ -220,6 +221,7 @@ impl RamFs {
         let follow = (options & XATTR_NOFOLLOW) == 0;
         let resolved = self.resolve_path_with_symlinks(raw_path, follow)?;
         let folded = self.fold_firmlink_path(&resolved);
+        self.persist_apfs_rw_remove_xattr_if_mounted(&folded, attr_name)?;
         self.xattr_overlay
             .lock()
             .entry(folded)
@@ -318,20 +320,38 @@ impl RamFs {
         });
 
         if self.has_data_volume_firmlinks() {
-            let data_files = self.files.lock().len() as u64;
-            list.push(VfsMountStatEntry {
-                fstype_id: 0x1A,
-                fstype_name: b"apfs",
-                mnton: String::from(DATA_VOLUME_MOUNT_POINT),
-                mntfrom: String::from("/dev/disk1s1"),
-                bsize: 4096,
-                blocks: 524_288,
-                bfree: 516_096,
-                files: data_files + 8192,
-                ffree: 8192,
-                fsid0: 0x0100_0010,
-                flags: DARWIN_MNT_LOCAL | DARWIN_MNT_JOURNALED,
-            });
+            if let Some((bsd, _xid, _used, total_blks, free_blks, ino_cnt, _role)) =
+                self.apfs_data_volume_telemetry()
+            {
+                list.push(VfsMountStatEntry {
+                    fstype_id: 0x1A,
+                    fstype_name: b"apfs",
+                    mnton: String::from(DATA_VOLUME_MOUNT_POINT),
+                    mntfrom: format!("/dev/{}", bsd),
+                    bsize: 4096,
+                    blocks: total_blks.max(16),
+                    bfree: free_blks,
+                    files: ino_cnt.saturating_add(8192),
+                    ffree: free_blks.clamp(256, 65_536),
+                    fsid0: 0x0100_0010,
+                    flags: DARWIN_MNT_LOCAL | DARWIN_MNT_JOURNALED,
+                });
+            } else {
+                let data_files = self.files.lock().len() as u64;
+                list.push(VfsMountStatEntry {
+                    fstype_id: 0x1A,
+                    fstype_name: b"apfs",
+                    mnton: String::from(DATA_VOLUME_MOUNT_POINT),
+                    mntfrom: String::from("/dev/disk1s1"),
+                    bsize: 4096,
+                    blocks: 524_288,
+                    bfree: 516_096,
+                    files: data_files + 8192,
+                    ffree: 8192,
+                    fsid0: 0x0100_0010,
+                    flags: DARWIN_MNT_LOCAL | DARWIN_MNT_JOURNALED,
+                });
+            }
         }
 
         for (idx, (mp, fat_vol)) in self.fat32_mounts.lock().iter().enumerate() {

@@ -1,4 +1,4 @@
-//! Darwin VFS Path, Open/Guarded-Open, `stat64`, `getdirentries64`, and `fcntl` Syscalls.
+//! Darwin VFS Path, Open/Guarded-Open, `stat64`, `getdirentries64`, `xattr`, `fsctl`, and `fcntl` Syscalls.
 
 use super::*;
 
@@ -347,7 +347,6 @@ impl XnuSyscallRouter {
 
             SYS_GETCWD => {
                 if is_native {
-                    // On real Darwin XNU, BSD `#304` is `__psynch_cvsignal`!
                     return Ok(0);
                 }
                 let buf_va = frame.arg0_rdi;
@@ -791,8 +790,14 @@ impl XnuSyscallRouter {
                 proc.vfs.remove_xattr(&path, &attr_name, opts)?;
                 Ok(0)
             }
-            SYS_FLISTXATTR => {
-                let path = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?;
+            SYS_LISTXATTR | SYS_FLISTXATTR => {
+                let path = if num == SYS_LISTXATTR {
+                    let rp = proc.task.vm.lock().read_user_cstring(frame.arg0_rdi, 1024).map_err(Errno::from_kern_return)?;
+                    let cwd = proc.cwd.lock().clone();
+                    resolve_cwd_path(&cwd, &rp)?
+                } else {
+                    proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?
+                };
                 let buf_va = frame.arg1_rsi;
                 let cap = frame.arg2_rdx as usize;
                 let opts = frame.arg3_r10 as i32;
@@ -821,7 +826,7 @@ impl XnuSyscallRouter {
                 Ok(v)
             }
             SYS_FSGETPATH | SYS_FSGETPATH_EXT => Err(Errno::Enotsup),
-            SYS_FSCTL | SYS_FFSCTL => Err(Errno::Enotsup),
+            SYS_FSCTL | SYS_FFSCTL => super::fsctl::handle_fsctl_or_ffsctl(proc, frame, num == SYS_FFSCTL),
 
             SYS_GETDIRENTRIES64 => {
                 let fd = frame.arg0_rdi as i32;

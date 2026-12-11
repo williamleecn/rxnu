@@ -11,6 +11,7 @@ members = [
     "bin-netbox",
     "bin-codesign-allocate",
     "bin-vm-stat",
+    "bin-xattr",
 ]
 
 [profile.release]

@@ -1,6 +1,6 @@
 //! Modular capability-safe VFS (`RamFs` + `UnifiedBufferCache` + Streaming `rxnu-apfs` Overlay +
-//! POSIX Symbolic Links (`<= 16` hops) + `FilePageSource` + `KqueueInstance` + `PipeBuffer` + Multi-PTY)
-//! and XNU Two-Level `FdTable -> Arc<OpenFile>` + `ppid`-scoped Process Tree!
+//! Persistent Read-Write APFS `/System/Volumes/Data` + POSIX Symbolic Links (`<= 16` hops) +
+//! `FilePageSource` + `KqueueInstance` + `PipeBuffer` + Multi-PTY) and XNU Two-Level `FdTable`!
 
 use crate::errno::{BsdResult, Errno};
 use crate::ipc_tty::{
@@ -31,6 +31,7 @@ use rxnu_mach::KernReturn;
 use rxnu_net::NetStack;
 
 mod apfs_mount;
+mod apfs_rw_mount;
 pub mod consts;
 mod fat32_mount;
 mod hfsplus_mount;
@@ -48,6 +49,7 @@ pub mod attrlist;
 pub mod attrlist_consts;
 pub mod xattr_firmlink;
 mod types;
+pub use apfs_rw_mount::MountedRwApfsDataVolume;
 pub use posix_shm::PosixShmObject;
 
 pub use consts::*;
@@ -83,6 +85,7 @@ pub struct RamFs {
     proc_signals: IrqSpinLock<BTreeMap<u32, RegisteredProcMeta>>,
     proc_kqueues: IrqSpinLock<Vec<(u32, Weak<KqueueInstance>)>>,
     fat32_mounts: IrqSpinLock<Vec<(String, Arc<Fat32Volume>)>>,
+    apfs_data_rw: IrqSpinLock<Option<Arc<MountedRwApfsDataVolume>>>,
     hfs_root: IrqSpinLock<Option<Arc<HfsPlusVolume>>>,
     hfs_whiteouts: IrqSpinLock<BTreeSet<String>>,
     posix_shm: IrqSpinLock<BTreeMap<String, Arc<PosixShmObject>>>,
@@ -157,6 +160,7 @@ impl RamFs {
             proc_signals: IrqSpinLock::new(BTreeMap::new()),
             proc_kqueues: IrqSpinLock::new(Vec::new()),
             fat32_mounts: IrqSpinLock::new(Vec::new()),
+            apfs_data_rw: IrqSpinLock::new(None),
             hfs_root: IrqSpinLock::new(None),
             hfs_whiteouts: IrqSpinLock::new(BTreeSet::new()),
             posix_shm: IrqSpinLock::new(BTreeMap::new()),
@@ -749,7 +753,6 @@ impl RamFs {
             } else {
                 (fallback_ppid, fallback_pgid, fallback_uid)
             };
-            // Reparent any live children of `pid` to `PID 1` (`launchd`)!
             if pid != 1 {
                 for (&other_pid, meta) in g.iter_mut() {
                     if other_pid != pid && meta.ppid.load(Ordering::Acquire) == pid {
@@ -757,7 +760,6 @@ impl RamFs {
                     }
                 }
             }
-            // Remove the exiting process from live `proc_signals` table so `has_live_children` is immediate!
             g.remove(&pid);
             resolved
         };

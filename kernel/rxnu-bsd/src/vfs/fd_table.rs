@@ -1,5 +1,5 @@
 //! Per-Process `FdTable` (`fileproc -> Arc<OpenFile>`), POSIX `fdalloc` Lowest-Unused FD Allocator,
-//! Shared File Offsets, `FD_CLOEXEC`, Guarded FDs (`launchd`) & Hardware NIC Bridge Hooks.
+//! Shared File Offsets, `FD_CLOEXEC`, Guarded FDs (`launchd`) & Write-Through Storage Hooks.
 
 use super::*;
 
@@ -41,9 +41,6 @@ impl FdTable {
         Self { vfs, owner_pid: 0, table }
     }
 
-    /// Clones `FdTable` across `fork()`: every child `FdEntry` shares `Arc<OpenFile>` (shared
-    /// `AtomicUsize` file offset + shared pipe/socket endpoint refcount) while preserving per-FD
-    /// `FD_CLOEXEC` and guard attributes!
     pub fn set_owner_pid(&mut self, pid: u32) {
         self.owner_pid = pid;
     }
@@ -283,7 +280,6 @@ impl FdTable {
             }
         }
         let file = Arc::clone(&src.file);
-        // POSIX `dup2` clears `FD_CLOEXEC` on `new_fd` and drops any previous `FdEntry` at `new_fd`!
         self.table.insert(new_fd, FdEntry::new(file, false));
         Ok(new_fd)
     }
@@ -356,7 +352,7 @@ impl FdTable {
             Ok(VfsEntry::Symlink { .. }) if (flags & O_NOFOLLOW) != 0 => {
                 return Err(Errno::Eloop);
             }
-            Ok( if_existing ) => {
+            Ok(if_existing) => {
                 if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 {
                     return Err(Errno::Eexist);
                 }
@@ -374,7 +370,6 @@ impl FdTable {
             return Err(Errno::Enotdir);
         }
 
-        // Dynamic multi-instance `/dev/ptmx` pseudo-terminal allocation!
         if matches!(entry, VfsEntry::PtmxMux) {
             entry = self.vfs.allocate_ptmx_master()?;
         }
@@ -391,7 +386,7 @@ impl FdTable {
             ref path,
             ref buf,
             ref cache_id,
-            ..
+            ref mode,
         } = entry
         {
             if (flags & O_TRUNC) != 0 && (flags & 0x3) != O_RDONLY {
@@ -399,6 +394,7 @@ impl FdTable {
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
                 let _ = self.vfs.persist_fat32_file_if_mounted(path, &[]);
+                let _ = self.vfs.persist_apfs_rw_file_if_mounted(path, *mode, &[]);
             } else if (flags & O_APPEND) != 0 {
                 init_offset = buf.lock().len();
             }
@@ -572,7 +568,7 @@ impl FdTable {
                 path,
                 buf,
                 cache_id,
-                ..
+                mode,
             } => {
                 let mut g = buf.lock();
                 let start_off = if (file.flags() & O_APPEND) != 0 {
@@ -589,7 +585,9 @@ impl FdTable {
                 }
                 g[start_off..end].copy_from_slice(src);
                 file.set_offset(end);
-                let snap = if self.vfs.match_fat32_mount(path).is_some() {
+                let need_fat = self.vfs.match_fat32_mount(path).is_some();
+                let need_apfs = self.vfs.has_apfs_rw_target(path);
+                let snap = if need_fat || need_apfs {
                     Some(g.clone())
                 } else {
                     None
@@ -598,7 +596,12 @@ impl FdTable {
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
                 if let Some(ref b) = snap {
-                    self.vfs.persist_fat32_file_if_mounted(path, b)?;
+                    if need_fat {
+                        self.vfs.persist_fat32_file_if_mounted(path, b)?;
+                    }
+                    if need_apfs {
+                        self.vfs.persist_apfs_rw_file_if_mounted(path, *mode, b)?;
+                    }
                 }
                 Ok(src.len())
             }
@@ -660,12 +663,14 @@ impl FdTable {
                 path,
                 buf,
                 cache_id,
-                ..
+                mode,
             } => {
+                let need_fat = self.vfs.match_fat32_mount(path).is_some();
+                let need_apfs = self.vfs.has_apfs_rw_target(path);
                 let snap = {
                     let mut g = buf.lock();
                     g.resize(new_len, 0);
-                    if self.vfs.match_fat32_mount(path).is_some() {
+                    if need_fat || need_apfs {
                         Some(g.clone())
                     } else {
                         None
@@ -674,7 +679,12 @@ impl FdTable {
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
                 if let Some(ref b) = snap {
-                    self.vfs.persist_fat32_file_if_mounted(path, b)?;
+                    if need_fat {
+                        self.vfs.persist_fat32_file_if_mounted(path, b)?;
+                    }
+                    if need_apfs {
+                        self.vfs.persist_apfs_rw_file_if_mounted(path, *mode, b)?;
+                    }
                 }
                 Ok(())
             }
@@ -718,7 +728,7 @@ impl FdTable {
                 path,
                 buf,
                 cache_id,
-                ..
+                mode,
             } => {
                 let end = offset.saturating_add(src.len());
                 if end > MAX_RAMFS_FILE_BYTES {
@@ -729,7 +739,9 @@ impl FdTable {
                     g.resize(end, 0);
                 }
                 g[offset..end].copy_from_slice(src);
-                let snap = if self.vfs.match_fat32_mount(path).is_some() {
+                let need_fat = self.vfs.match_fat32_mount(path).is_some();
+                let need_apfs = self.vfs.has_apfs_rw_target(path);
+                let snap = if need_fat || need_apfs {
                     Some(g.clone())
                 } else {
                     None
@@ -738,7 +750,12 @@ impl FdTable {
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
                 if let Some(ref b) = snap {
-                    self.vfs.persist_fat32_file_if_mounted(path, b)?;
+                    if need_fat {
+                        self.vfs.persist_fat32_file_if_mounted(path, b)?;
+                    }
+                    if need_apfs {
+                        self.vfs.persist_apfs_rw_file_if_mounted(path, *mode, b)?;
+                    }
                 }
                 Ok(src.len())
             }
@@ -877,5 +894,4 @@ impl FdTable {
         file.set_offset(idx);
         Ok((out, base_off))
     }
-
 }

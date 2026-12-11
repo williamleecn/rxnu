@@ -1,4 +1,4 @@
-//! `RamFs` Read-Only / Streaming APFS Root Overlay & Catalog Mount Integration.
+//! `RamFs` Read-Only / Streaming APFS Root Overlay, Catalog Mount & Write-Through Mutation Hooks.
 
 use super::*;
 
@@ -53,8 +53,6 @@ impl RamFs {
                         .or_insert_with(|| VfsEntry::Directory(vp));
                     if mount_as_root_overlay && path != "/dev" {
                         Self::ensure_parent_dirs_pub(&mut g, &path);
-                        // If `/tmp` was pre-seeded as an empty Directory, allow rootfs `/tmp -> private/tmp` symlink to replace it,
-                        // or keep Directory if rootfs also has Directory.
                         g.entry(path.clone())
                             .or_insert_with(|| VfsEntry::Directory(path));
                     }
@@ -82,7 +80,8 @@ impl RamFs {
                     size_bytes,
                 } => {
                     reg_cnt += 1;
-                    let src: Arc<dyn FilePageSource> = StreamingApfsPageSource::new(Arc::clone(&vol), oid, size_bytes);
+                    let src: Arc<dyn FilePageSource> =
+                        StreamingApfsPageSource::new(Arc::clone(&vol), oid, size_bytes);
                     let vp = format!("/Volumes/{}{}", clean_vol, path);
                     Self::ensure_parent_dirs_pub(&mut g, &vp);
                     g.insert(
@@ -121,8 +120,6 @@ impl RamFs {
     }
 
     /// Resolves `path` inside `map` traversing up to `MAX_SYMLINK_HOPS` (`16`) symbolic links.
-    /// Non-leaf directory symlinks (e.g. `/etc -> private/etc` in `/etc/passwd`) are ALWAYS traversed;
-    /// the final leaf component is traversed iff `follow_leaf == true`.
     #[allow(dead_code)]
     fn resolve_in_map(
         map: &BTreeMap<String, VfsEntry>,
@@ -208,10 +205,12 @@ impl RamFs {
         g.insert(
             norm.clone(),
             VfsEntry::Symlink {
-                path: norm,
+                path: norm.clone(),
                 target: String::from(target),
             },
         );
+        drop(g);
+        self.persist_apfs_rw_symlink_if_mounted(&norm, target)?;
         Ok(())
     }
 
@@ -232,16 +231,19 @@ impl RamFs {
         }
         Self::ensure_parent_dirs_pub(&mut g, &norm);
         self.hfs_whiteouts.lock().remove(&norm);
+        let reg_mode = 0o100000 | (mode & 0o7777);
         g.insert(
             norm.clone(),
             VfsEntry::RegularFile {
                 path: norm.clone(),
                 buf: Arc::new(IrqSpinLock::new(contents)),
                 cache_id: Arc::new(AtomicU64::new(alloc_file_page_cache_id())),
-                mode: 0o100000 | (mode & 0o7777),
+                mode: reg_mode,
             },
         );
-        let snapshot = if self.match_fat32_mount(&norm).is_some() {
+        let need_fat = self.match_fat32_mount(&norm).is_some();
+        let need_apfs = self.has_apfs_rw_target(&norm);
+        let snapshot = if need_fat || need_apfs {
             if let Some(VfsEntry::RegularFile { buf, .. }) = g.get(&norm) {
                 Some(buf.lock().clone())
             } else {
@@ -253,7 +255,12 @@ impl RamFs {
         drop(g);
         self.ubc.invalidate_file(&norm);
         if let Some(ref b) = snapshot {
-            self.persist_fat32_file_if_mounted(&norm, b)?;
+            if need_fat {
+                self.persist_fat32_file_if_mounted(&norm, b)?;
+            }
+            if need_apfs {
+                self.persist_apfs_rw_file_if_mounted(&norm, reg_mode, b)?;
+            }
         }
         Ok(())
     }
@@ -305,6 +312,7 @@ impl RamFs {
         g.insert(norm.clone(), VfsEntry::Directory(norm.clone()));
         drop(g);
         self.persist_fat32_mkdir_if_mounted(&norm)?;
+        self.persist_apfs_rw_mkdir_if_mounted(&norm)?;
         Ok(())
     }
 
@@ -319,12 +327,14 @@ impl RamFs {
                 invalidate_global_page_cache_file(cid);
                 self.ubc.invalidate_file(&norm);
                 let _ = self.persist_fat32_unlink_if_mounted(&norm);
+                let _ = self.persist_apfs_rw_unlink_if_mounted(&norm);
                 Ok(())
             }
             Some(VfsEntry::StreamingApfsFile { .. }) | Some(VfsEntry::Symlink { .. }) => {
                 g.remove(&norm);
                 drop(g);
                 self.ubc.invalidate_file(&norm);
+                let _ = self.persist_apfs_rw_unlink_if_mounted(&norm);
                 Ok(())
             }
             Some(VfsEntry::Directory(_)) => Err(Errno::Eperm),
@@ -360,6 +370,7 @@ impl RamFs {
         g.remove(&norm);
         drop(g);
         let _ = self.persist_fat32_rmdir_if_mounted(&norm);
+        let _ = self.persist_apfs_rw_rmdir_if_mounted(&norm);
         Ok(())
     }
 
@@ -374,8 +385,18 @@ impl RamFs {
             }
         }
         let mut g = self.files.lock();
-        if let Some(VfsEntry::RegularFile { mode, .. }) = g.get_mut(&folded) {
+        if let Some(VfsEntry::RegularFile { mode, buf, .. }) = g.get_mut(&folded) {
             *mode = (*mode & 0o170000) | (new_perm & 0o7777);
+            let updated_mode = *mode;
+            let snap = if self.has_apfs_rw_target(&folded) {
+                Some(buf.lock().clone())
+            } else {
+                None
+            };
+            drop(g);
+            if let Some(ref b) = snap {
+                let _ = self.persist_apfs_rw_file_if_mounted(&folded, updated_mode, b);
+            }
             return Ok(());
         }
         if g.contains_key(&folded) || self.lookup_hfs_fallback(&folded).is_some() {
@@ -433,19 +454,31 @@ impl RamFs {
             other => other,
         };
         g.insert(new_norm.clone(), updated);
-        let new_bytes = match g.get(&new_norm) {
-            Some(VfsEntry::RegularFile { buf, .. }) => Some(buf.lock().clone()),
-            _ => None,
+        let (new_file_payload, new_symlink_target) = match g.get(&new_norm) {
+            Some(VfsEntry::RegularFile { buf, mode, .. }) => {
+                (Some((*mode, buf.lock().clone())), None)
+            }
+            Some(VfsEntry::Symlink { target, .. }) => (None, Some(target.clone())),
+            _ => (None, None),
         };
         drop(g);
         self.ubc.invalidate_file(&old_norm);
         self.ubc.invalidate_file(&new_norm);
-        let _ = self.persist_fat32_rename_if_mounted(&old_norm, &new_norm, new_bytes.as_deref());
+        let _ = self.persist_fat32_rename_if_mounted(
+            &old_norm,
+            &new_norm,
+            new_file_payload.as_ref().map(|(_, b)| b.as_slice()),
+        );
+        self.persist_apfs_rw_rename_if_mounted(
+            &old_norm,
+            &new_norm,
+            new_file_payload.as_ref().map(|(m, b)| (*m, b.as_slice())),
+            new_symlink_target.as_deref(),
+        )?;
         Ok(())
     }
 
     /// Reads the raw symbolic link target of `path` (`follow_leaf = false`).
-    /// Per POSIX/Darwin `readlink(2)`, returns `ENOENT` if `path` does not exist and `EINVAL` if it is not a symlink.
     pub fn readlink(&self, path: &str) -> BsdResult<String> {
         let g = self.files.lock();
         let norm = self.resolve_with_mounts(&g, path, false)?;
@@ -463,8 +496,7 @@ impl RamFs {
         }
     }
 
-    /// Lists immediate children `(name, dtype, size_bytes)` under `dir_path`, where `dtype` is
-    /// Darwin `DT_CHR (2)`, `DT_DIR (4)`, `DT_REG (8)`, or `DT_LNK (10)`.
+    /// Lists immediate children `(name, dtype, size_bytes)` under `dir_path`.
     pub fn list_dir_entries_typed(&self, dir_path: &str) -> BsdResult<Vec<(String, u8, u64)>> {
         let g = self.files.lock();
         let norm = self.resolve_with_mounts(&g, dir_path, true)?;

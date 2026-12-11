@@ -10,7 +10,7 @@
 //! - `apfs_superblock_t` (`APFS_MAGIC = 0x4253_5041` `"APSB"`, volume name at `+0x2C0`)
 //! - Multi-level FS Root B-Tree (`BTNODE_ROOT` internal index nodes -> dynamic `N` `BTNODE_LEAF` leaf nodes)
 //! - Native symbolic links (`S_IFLNK = 0o120000`, `APFS_TYPE_SYMLINK_TARGET = 10`) & zero-data-read catalog export
-//! - Space Manager reclaimed-block recycler (`reclaimed_pool`) & `commit_unlink_file_cow`
+//! - Space Manager reclaimed-block recycler (`reclaimed_pool` + post-commit `meta_reclaimed_pool`)
 //! - Crash-consistent Copy-on-Write (`CoW`, `xid -> xid + 1`) file create/overwrite/unlink flushed to `BlockDevice`!
 
 extern crate alloc;
@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 use rxnu_storage::BlockDevice;
 
 pub mod consts;
+mod cow_ops;
 mod streaming_builder;
 
 pub use consts::*;
@@ -43,10 +44,11 @@ pub enum ApfsError {
     NotADirectory,
     NotARegularFile,
     NotASymlink,
+    AlreadyExists,
+    DirectoryNotEmpty,
+    IsADirectory,
 }
 
-/// Metadata-only catalog entry exported by `ApfsStreamingVolume::export_catalog_entries()`
-/// without reading any file extent blocks into RAM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApfsCatalogEntry {
     Directory {
@@ -79,37 +81,39 @@ pub struct ApfsInode {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct FileExtent {
-    logical_off: u64,
-    length_bytes: u64,
-    phys_block: u64,
+pub(crate) struct FileExtent {
+    pub(crate) logical_off: u64,
+    pub(crate) length_bytes: u64,
+    pub(crate) phys_block: u64,
 }
 
-/// Mounted APFS Volume supporting multi-level B-Tree reads, symbolic links, Space Manager block recycling,
-/// AND Copy-on-Write (`CoW`) write/unlink transactions!
 pub struct ApfsVolume {
-    blocks: Vec<u8>,
-    block_count: u64,
-    used_blocks: u64,
-    btree_height: u16,
-    next_oid: u64,
-    volume_name: String,
-    xid: u64,
-    inodes: BTreeMap<u64, ApfsInode>,
-    dir_entries: BTreeMap<(u64, String), u64>,
-    extents: BTreeMap<u64, Vec<FileExtent>>,
-    symlinks: BTreeMap<u64, String>,
-    reclaimed_pool: Vec<u64>,
-    reclaimed_blocks_total: u64,
-    reused_blocks_total: u64,
+    pub(crate) blocks: Vec<u8>,
+    pub(crate) block_count: u64,
+    pub(crate) used_blocks: u64,
+    pub(crate) btree_height: u16,
+    pub(crate) next_oid: u64,
+    pub(crate) volume_name: String,
+    pub(crate) volume_role: u16,
+    pub(crate) xid: u64,
+    pub(crate) inodes: BTreeMap<u64, ApfsInode>,
+    pub(crate) dir_entries: BTreeMap<(u64, String), u64>,
+    pub(crate) extents: BTreeMap<u64, Vec<FileExtent>>,
+    pub(crate) symlinks: BTreeMap<u64, String>,
+    pub(crate) xattrs: BTreeMap<(u64, String), Vec<u8>>,
+    pub(crate) reclaimed_pool: Vec<u64>,
+    pub(crate) meta_reclaimed_pool: Vec<u64>,
+    pub(crate) active_meta_blocks: Vec<u64>,
+    pub(crate) reclaimed_blocks_total: u64,
+    pub(crate) reused_blocks_total: u64,
 }
 
 impl ApfsVolume {
     fn get_verified_block(&self, paddr: u64) -> Result<&[u8], ApfsError> {
-        if paddr >= self.block_count {
+        let start = (paddr as usize).saturating_mul(APFS_BLOCK_SIZE);
+        if paddr >= self.block_count || start.saturating_add(APFS_BLOCK_SIZE) > self.blocks.len() {
             return Err(ApfsError::InvalidImageSize);
         }
-        let start = (paddr as usize) * APFS_BLOCK_SIZE;
         let blk = &self.blocks[start..start + APFS_BLOCK_SIZE];
         let stored = read_u64(blk, 0)?;
         let calc = fletcher64_apfs(&blk[8..]);
@@ -120,10 +124,10 @@ impl ApfsVolume {
     }
 
     fn get_raw_data_block(&self, paddr: u64) -> Result<&[u8], ApfsError> {
-        if paddr >= self.block_count {
+        let start = (paddr as usize).saturating_mul(APFS_BLOCK_SIZE);
+        if paddr >= self.block_count || start.saturating_add(APFS_BLOCK_SIZE) > self.blocks.len() {
             return Err(ApfsError::InvalidImageSize);
         }
-        let start = (paddr as usize) * APFS_BLOCK_SIZE;
         Ok(&self.blocks[start..start + APFS_BLOCK_SIZE])
     }
 
@@ -145,8 +149,8 @@ impl ApfsVolume {
         let max_dev_blocks = total_secs / SECTORS_PER_APFS_BLOCK;
         let cap_blocks = max_dev_blocks.max(nx_block_count);
 
-        let read_blocks = nx_block_count.min(max_dev_blocks) as usize;
-        let mut image = vec![0u8; (cap_blocks as usize) * APFS_BLOCK_SIZE];
+        let read_blocks = nx_block_count.min(max_dev_blocks).max(1) as usize;
+        let mut image = vec![0u8; read_blocks * APFS_BLOCK_SIZE];
         image[..APFS_BLOCK_SIZE].copy_from_slice(&blk0);
         for b in 1..read_blocks {
             let off = b * APFS_BLOCK_SIZE;
@@ -158,6 +162,7 @@ impl ApfsVolume {
         }
 
         let mut mounted = Self::mount_container_volume0(image)?;
+        mounted.block_count = cap_blocks;
         mounted.used_blocks = nx_block_count;
         Ok(mounted)
     }
@@ -176,12 +181,16 @@ impl ApfsVolume {
             btree_height: 1,
             next_oid: 64,
             volume_name: String::new(),
+            volume_role: APFS_VOL_ROLE_NONE,
             xid: 0,
             inodes: BTreeMap::new(),
             dir_entries: BTreeMap::new(),
             extents: BTreeMap::new(),
             symlinks: BTreeMap::new(),
+            xattrs: BTreeMap::new(),
             reclaimed_pool: Vec::new(),
+            meta_reclaimed_pool: Vec::new(),
+            active_meta_blocks: Vec::new(),
             reclaimed_blocks_total: 0,
             reused_blocks_total: 0,
         };
@@ -203,6 +212,7 @@ impl ApfsVolume {
         }
         let vol_omap_paddr = read_u64(apsb, 128)?;
         let root_tree_virt_oid = read_u64(apsb, 136)?;
+        let vol_role = read_u16(apsb, APSB_ROLE_OFFSET)?;
         let raw_name = &apsb[704..960];
         let name_end = raw_name.iter().position(|&c| c == 0).unwrap_or(raw_name.len());
         let vol_name =
@@ -210,6 +220,7 @@ impl ApfsVolume {
 
         let root_tree_paddr = vol.lookup_omap(vol_omap_paddr, root_tree_virt_oid)?;
         vol.volume_name = vol_name;
+        vol.volume_role = vol_role;
         vol.xid = xid;
         vol.used_blocks = nx_used;
         vol.parse_fs_btree_node_recursive(root_tree_paddr, 0)?;
@@ -252,7 +263,6 @@ impl ApfsVolume {
             .ok_or(ApfsError::ObjectNotFound { oid: target_oid })
     }
 
-    /// Recursively walks internal index nodes (`btn_level >= 1`) and leaf nodes (`BTNODE_LEAF`)!
     fn parse_fs_btree_node_recursive(&mut self, node_paddr: u64, depth: u16) -> Result<(), ApfsError> {
         if depth > 8 {
             return Err(ApfsError::CorruptBTree);
@@ -351,6 +361,17 @@ impl ApfsVolume {
                         phys_block,
                     });
                 }
+                APFS_TYPE_XATTR => {
+                    if key.len() < 10 {
+                        return Err(ApfsError::CorruptBTree);
+                    }
+                    let name_raw = &key[8..];
+                    let end = name_raw.iter().position(|&b| b == 0).unwrap_or(name_raw.len());
+                    let attr_name = String::from(
+                        core::str::from_utf8(&name_raw[..end]).map_err(|_| ApfsError::CorruptBTree)?,
+                    );
+                    self.xattrs.insert((oid, attr_name), val.to_vec());
+                }
                 APFS_TYPE_SYMLINK_TARGET => {
                     let end = val.iter().position(|&b| b == 0).unwrap_or(val.len());
                     let target = String::from(
@@ -377,6 +398,39 @@ impl ApfsVolume {
     #[inline]
     pub const fn btree_height(&self) -> u16 {
         self.btree_height
+    }
+
+    #[inline]
+    pub const fn total_blocks(&self) -> u64 {
+        self.block_count
+    }
+
+    #[inline]
+    pub const fn used_blocks(&self) -> u64 {
+        self.used_blocks
+    }
+
+    #[inline]
+    pub fn free_blocks(&self) -> u64 {
+        self.block_count
+            .saturating_sub(self.used_blocks)
+            .saturating_add(self.reclaimed_pool.len() as u64)
+            .saturating_add(self.meta_reclaimed_pool.len() as u64)
+    }
+
+    #[inline]
+    pub fn inode_count(&self) -> u64 {
+        self.inodes.len() as u64
+    }
+
+    #[inline]
+    pub const fn volume_role(&self) -> u16 {
+        self.volume_role
+    }
+
+    #[inline]
+    pub fn set_volume_role(&mut self, role: u16) {
+        self.volume_role = role;
     }
 
     #[inline]
@@ -475,7 +529,7 @@ impl ApfsVolume {
         Ok(out)
     }
 
-    fn alloc_cow_block(&mut self, cursor: &mut u64) -> Result<u64, ApfsError> {
+    pub(crate) fn alloc_cow_block(&mut self, cursor: &mut u64) -> Result<u64, ApfsError> {
         if let Some(reused_pa) = self.reclaimed_pool.pop() {
             self.reused_blocks_total += 1;
             return Ok(reused_pa);
@@ -488,7 +542,23 @@ impl ApfsVolume {
         Ok(pa)
     }
 
-    fn collect_extent_blocks(ext_list: &[FileExtent]) -> Vec<u64> {
+    pub(crate) fn alloc_cow_meta_block(&mut self, cursor: &mut u64) -> Result<u64, ApfsError> {
+        if let Some(reused_pa) = self.reclaimed_pool.pop() {
+            self.reused_blocks_total += 1;
+            return Ok(reused_pa);
+        }
+        if let Some(reused_meta_pa) = self.meta_reclaimed_pool.pop() {
+            return Ok(reused_meta_pa);
+        }
+        if *cursor >= self.block_count {
+            return Err(ApfsError::NoSpace);
+        }
+        let pa = *cursor;
+        *cursor += 1;
+        Ok(pa)
+    }
+
+    pub(crate) fn collect_extent_blocks(ext_list: &[FileExtent]) -> Vec<u64> {
         let mut out = Vec::new();
         for ext in ext_list {
             let blks = ((ext.length_bytes as usize) + APFS_BLOCK_SIZE - 1) / APFS_BLOCK_SIZE;
@@ -499,7 +569,7 @@ impl ApfsVolume {
         out
     }
 
-    fn commit_metadata_tree_cow(
+    pub(crate) fn commit_metadata_tree_cow(
         &mut self,
         new_xid: u64,
         alloc_cursor: &mut u64,
@@ -527,6 +597,14 @@ impl ApfsVolume {
             k.push(0);
             other_recs.push((k, child_oid.to_le_bytes().to_vec()));
         }
+        for ((x_oid, attr_name), val) in &self.xattrs {
+            let hdr = *x_oid | ((APFS_TYPE_XATTR as u64) << 60);
+            let mut k = Vec::with_capacity(9 + attr_name.len());
+            k.extend_from_slice(&hdr.to_le_bytes());
+            k.extend_from_slice(attr_name.as_bytes());
+            k.push(0);
+            other_recs.push((k, val.clone()));
+        }
         for (&s_oid, target) in &self.symlinks {
             let hdr = s_oid | ((APFS_TYPE_SYMLINK_TARGET as u64) << 60);
             let mut v = Vec::with_capacity(target.len() + 1);
@@ -550,42 +628,47 @@ impl ApfsVolume {
         let inode_leaves = pack_records_into_leaves(&inode_recs);
         let other_leaves = pack_records_into_leaves(&other_recs);
 
+        let mut new_meta_blocks: Vec<u64> = Vec::with_capacity(12);
         let mut root_idx = [0u8; APFS_BLOCK_SIZE];
         let mut cur_r = 56usize;
         let mut nk_r = 0u32;
 
         for (first_k, mut leaf_blk) in inode_leaves {
-            let leaf_pa = self.alloc_cow_block(alloc_cursor)?;
+            let leaf_pa = self.alloc_cow_meta_block(alloc_cursor)?;
+            new_meta_blocks.push(leaf_pa);
             write_obj_header_and_sign(&mut leaf_blk, leaf_pa, new_xid, OBJECT_TYPE_BTREE_NODE);
             push_kv_record(&mut root_idx, &mut cur_r, &mut nk_r, &first_k, &leaf_pa.to_le_bytes())?;
             dirty_blocks.push((leaf_pa, leaf_blk));
         }
         if !other_recs.is_empty() {
             for (first_k, mut leaf_blk) in other_leaves {
-                let leaf_pa = self.alloc_cow_block(alloc_cursor)?;
+                let leaf_pa = self.alloc_cow_meta_block(alloc_cursor)?;
+                new_meta_blocks.push(leaf_pa);
                 write_obj_header_and_sign(&mut leaf_blk, leaf_pa, new_xid, OBJECT_TYPE_BTREE_NODE);
                 push_kv_record(&mut root_idx, &mut cur_r, &mut nk_r, &first_k, &leaf_pa.to_le_bytes())?;
                 dirty_blocks.push((leaf_pa, leaf_blk));
             }
         } else {
-            let unused_leaf_pa = self.alloc_cow_block(alloc_cursor)?;
+            let unused_leaf_pa = self.alloc_cow_meta_block(alloc_cursor)?;
+            new_meta_blocks.push(unused_leaf_pa);
             let mut empty_leaf = [0u8; APFS_BLOCK_SIZE];
             empty_leaf[32..34].copy_from_slice(&BTNODE_LEAF.to_le_bytes());
             write_obj_header_and_sign(&mut empty_leaf, unused_leaf_pa, new_xid, OBJECT_TYPE_BTREE_NODE);
             dirty_blocks.push((unused_leaf_pa, empty_leaf));
         }
 
-        let root_idx_pa = self.alloc_cow_block(alloc_cursor)?;
+        let root_idx_pa = self.alloc_cow_meta_block(alloc_cursor)?;
+        new_meta_blocks.push(root_idx_pa);
         root_idx[32..34].copy_from_slice(&BTNODE_ROOT.to_le_bytes());
         root_idx[34..36].copy_from_slice(&1u16.to_le_bytes());
         root_idx[36..40].copy_from_slice(&nk_r.to_le_bytes());
         write_obj_header_and_sign(&mut root_idx, 0x402, new_xid, OBJECT_TYPE_BTREE);
         dirty_blocks.push((root_idx_pa, root_idx));
 
-        // CoW Volume `omap` (`0x402 -> root_idx_pa`) & `APSB`
-        let vol_omap_pa = self.alloc_cow_block(alloc_cursor)?;
-        let vol_omap_tree_pa = self.alloc_cow_block(alloc_cursor)?;
-        let apsb_pa = self.alloc_cow_block(alloc_cursor)?;
+        let vol_omap_pa = self.alloc_cow_meta_block(alloc_cursor)?;
+        let vol_omap_tree_pa = self.alloc_cow_meta_block(alloc_cursor)?;
+        let apsb_pa = self.alloc_cow_meta_block(alloc_cursor)?;
+        new_meta_blocks.extend_from_slice(&[vol_omap_pa, vol_omap_tree_pa, apsb_pa]);
 
         let mut vol_omap = [0u8; APFS_BLOCK_SIZE];
         vol_omap[48..56].copy_from_slice(&vol_omap_tree_pa.to_le_bytes());
@@ -604,6 +687,7 @@ impl ApfsVolume {
         apsb[32..36].copy_from_slice(&APFS_MAGIC.to_le_bytes());
         apsb[128..136].copy_from_slice(&vol_omap_pa.to_le_bytes());
         apsb[136..144].copy_from_slice(&0x402u64.to_le_bytes());
+        apsb[APSB_ROLE_OFFSET..APSB_ROLE_OFFSET + 2].copy_from_slice(&self.volume_role.to_le_bytes());
         let vnb = self.volume_name.as_bytes();
         let vn_len = vnb.len().min(255);
         apsb[704..704 + vn_len].copy_from_slice(&vnb[..vn_len]);
@@ -613,9 +697,9 @@ impl ApfsVolume {
         dirty_blocks.push((vol_omap_tree_pa, vol_omap_tree));
         dirty_blocks.push((apsb_pa, apsb));
 
-        // CoW Container `omap` (`0x400 -> apsb_pa`) & atomic `NXSB` (block `0`)
-        let nx_omap_pa = self.alloc_cow_block(alloc_cursor)?;
-        let nx_omap_tree_pa = self.alloc_cow_block(alloc_cursor)?;
+        let nx_omap_pa = self.alloc_cow_meta_block(alloc_cursor)?;
+        let nx_omap_tree_pa = self.alloc_cow_meta_block(alloc_cursor)?;
+        new_meta_blocks.extend_from_slice(&[nx_omap_pa, nx_omap_tree_pa]);
 
         let mut nx_omap = [0u8; APFS_BLOCK_SIZE];
         nx_omap[48..56].copy_from_slice(&nx_omap_tree_pa.to_le_bytes());
@@ -642,9 +726,11 @@ impl ApfsVolume {
         nxsb[184..192].copy_from_slice(&0x400u64.to_le_bytes());
         write_obj_header_and_sign(&mut nxsb, 1, new_xid, OBJECT_TYPE_NX_SUPERBLOCK);
 
-        // Flush CoW blocks to `BlockDevice` FIRST, then atomically write Block 0 (`NXSB`) + `flush()`!
         for &(pa, ref blk) in &dirty_blocks {
             let off = (pa as usize) * APFS_BLOCK_SIZE;
+            if off + APFS_BLOCK_SIZE > self.blocks.len() {
+                self.blocks.resize(off + APFS_BLOCK_SIZE, 0);
+            }
             self.blocks[off..off + APFS_BLOCK_SIZE].copy_from_slice(blk);
             if let Some(dev) = target_dev {
                 dev.write_sectors(pa * SECTORS_PER_APFS_BLOCK, blk)
@@ -661,7 +747,10 @@ impl ApfsVolume {
         self.used_blocks = high_water;
         self.btree_height = 2;
 
-        // Only AFTER `NXSB` is committed do we release old CoW extent blocks into Space Manager!
+        let prev_meta = core::mem::replace(&mut self.active_meta_blocks, new_meta_blocks);
+        if !prev_meta.is_empty() {
+            self.meta_reclaimed_pool.extend(prev_meta);
+        }
         if !pending_reclaim.is_empty() {
             self.reclaimed_blocks_total += pending_reclaim.len() as u64;
             self.reclaimed_pool.extend(pending_reclaim);
@@ -670,8 +759,6 @@ impl ApfsVolume {
         Ok(new_xid)
     }
 
-    /// Commits a crash-consistent Copy-on-Write (`CoW`, `xid -> xid + 1`) file create/overwrite transaction!
-    /// Reuses blocks from Space Manager `reclaimed_pool` when available, and recycles overwritten extents AFTER `NXSB` commit!
     pub fn commit_write_file_cow(
         &mut self,
         path: &str,
@@ -721,9 +808,8 @@ impl ApfsVolume {
             (data.len() + APFS_BLOCK_SIZE - 1) / APFS_BLOCK_SIZE
         };
 
-        let total_needed = (data_blks as u64) + 8;
-        let avail_from_pool = self.reclaimed_pool.len() as u64;
-        let fresh_needed = total_needed.saturating_sub(avail_from_pool);
+        let total_pool = (self.reclaimed_pool.len() + self.meta_reclaimed_pool.len()) as u64;
+        let fresh_needed = ((data_blks as u64) + 8).saturating_sub(total_pool);
         if self.used_blocks + fresh_needed > self.block_count {
             return Err(ApfsError::NoSpace);
         }
@@ -776,8 +862,6 @@ impl ApfsVolume {
         )
     }
 
-    /// Commits a Copy-on-Write file deletion (`unlink`) transaction and recycles the file's
-    /// physical data extent blocks into the Space Manager `reclaimed_pool`!
     pub fn commit_unlink_file_cow(
         &mut self,
         path: &str,
@@ -806,7 +890,8 @@ impl ApfsVolume {
             return Err(ApfsError::NotARegularFile);
         }
 
-        let fresh_needed = 8u64.saturating_sub(self.reclaimed_pool.len() as u64);
+        let total_pool = (self.reclaimed_pool.len() + self.meta_reclaimed_pool.len()) as u64;
+        let fresh_needed = 8u64.saturating_sub(total_pool);
         if self.used_blocks + fresh_needed > self.block_count {
             return Err(ApfsError::NoSpace);
         }
@@ -859,4 +944,4 @@ impl ApfsVolume {
     }
 }
 
-pub const STREAMING_LRU_CAPACITY_BLOCKS: usize = 128; // Bounded 512 KiB LRU cache for arbitrarily large SATA/NVMe volumes!
+pub const STREAMING_LRU_CAPACITY_BLOCKS: usize = 128;
