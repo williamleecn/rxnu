@@ -559,7 +559,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
     let _ = vfs.insert_file_with_mode(
         "/private/etc/hosts",
         0o100644,
-        b"127.0.0.1\tlocalhost\n10.0.3.2\trxnu-host.test\n".to_vec(),
+        b"127.0.0.1\tlocalhost\n::1\tlocalhost\n10.0.3.2\trxnu-host.test\n".to_vec(),
     );
     let _ = vfs.insert_file_with_mode(
         "/private/etc/resolv.conf",
@@ -570,7 +570,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v7.3.0 (M43) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v7.4.0 (M44) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);

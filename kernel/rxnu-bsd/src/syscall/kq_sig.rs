@@ -94,6 +94,33 @@ impl XnuSyscallRouter {
                     Ok(0)
                 }
 
+                SYS_SIGWAIT | SYS_SIGWAIT_NOCANCEL => {
+                    let set_uptr = frame.arg0_rdi;
+                    let sig_uptr = frame.arg1_rsi;
+                    if set_uptr == 0 {
+                        return Err(Errno::Efault);
+                    }
+                    let raw = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(set_uptr, 4)
+                        .map_err(Errno::from_kern_return)?;
+                    let wait_mask = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    if let Some(sig) = proc.signals.lock().pop_sigwait_pending(wait_mask) {
+                        if sig_uptr != 0 {
+                            proc.task
+                                .vm
+                                .lock()
+                                .write_user_bytes(sig_uptr, &(sig as i32).to_le_bytes())
+                                .map_err(Errno::from_kern_return)?;
+                        }
+                        Ok(0)
+                    } else {
+                        Err(Errno::Eagain)
+                    }
+                }
+
                 SYS_KILL => {
                     let raw_pid = frame.arg0_rdi as i32;
                     let sig = frame.arg1_rsi as u32;
@@ -328,7 +355,7 @@ impl XnuSyscallRouter {
                             Arc::clone(existing)
                         } else {
                             let created = KqueueInstance::new();
-                            proc.vfs.register_kqueue_watcher(&created);
+                            proc.vfs.register_kqueue_watcher_for_pid(proc.pid, &created);
                             wl_map.insert(wl_id, Arc::clone(&created));
                             created
                         }

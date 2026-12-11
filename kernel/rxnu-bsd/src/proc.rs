@@ -153,11 +153,13 @@ impl BsdProcess {
             &signals,
         );
         vfs.set_registered_task(pid, &task);
-        let init_fds = Arc::new(IrqSpinLock::new(FdTable::new_with_stdio(Arc::clone(&vfs))));
+        let mut fdt = FdTable::new_with_stdio(Arc::clone(&vfs));
+        fdt.set_owner_pid(pid);
+        let init_fds = Arc::new(IrqSpinLock::new(fdt));
         let init_cwd = Arc::new(IrqSpinLock::new(String::from("/")));
         vfs.set_registered_fds_and_cwd(pid, &init_fds, &init_cwd);
         let init_wkq = KqueueInstance::new();
-        vfs.register_kqueue_watcher(&init_wkq);
+        vfs.register_kqueue_watcher_for_pid(pid, &init_wkq);
         Arc::new(Self {
             pid,
             ppid,
@@ -345,7 +347,7 @@ impl BsdProcess {
             thread_self_port: thp,
             workq_kqueue: {
                 let wkq = KqueueInstance::new();
-                self.vfs.register_kqueue_watcher(&wkq);
+                self.vfs.register_kqueue_watcher_for_pid(child_pid, &wkq);
                 IrqSpinLock::new(wkq)
             },
             workloop_kqueues: IrqSpinLock::new(BTreeMap::new()),
@@ -446,7 +448,7 @@ impl BsdProcess {
         *self.pthread_reg.lock() = PthreadRegistration::default();
         self.psynch.reset_for_exec();
         let new_wkq = KqueueInstance::new();
-        self.vfs.register_kqueue_watcher(&new_wkq);
+        self.vfs.register_kqueue_watcher_for_pid(self.pid, &new_wkq);
         *self.workq_kqueue.lock() = new_wkq;
         self.workloop_kqueues.lock().clear();
         let launch = self.execve_from_vfs(exec_path, argv, envp)?;

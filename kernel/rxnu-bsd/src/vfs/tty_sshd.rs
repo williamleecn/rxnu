@@ -1,5 +1,6 @@
-//! Stage M39 (`v6.4.0`) — Physical `1280x800` GOP + xHCI/VirtIO HID VT100 Console (`/dev/ttyv0`)
-//! & Pure-Rust RFC 8032 Ed25519 `openssh-key-v1` Host-Key Provisioner for Native Apple `/usr/sbin/sshd`.
+//! Stage M39 (`v6.4.0`) & Stage M44 (`v7.4.0`) — Physical `1280x800` GOP + xHCI/VirtIO HID VT100 Console
+//! (`/dev/ttyv0`) & Pure-Rust RFC 8032 Ed25519 `openssh-key-v1` Host + Client Key Provisioner for
+//! End-to-End `/usr/bin/ssh` -> Native Apple `/usr/sbin/sshd` TCP `:22` Login!
 
 use super::*;
 use drv_hid_input::HID_EV_KEY;
@@ -155,7 +156,7 @@ fn push_ssh_str(buf: &mut Vec<u8>, s: &[u8]) {
 
 /// Generates an RFC 8032 Ed25519 `openssh-key-v1` private PEM & `.pub` authorized key pair
 /// (`PROTOCOL.key`) using 100% `#![forbid(unsafe_code)]` `rxnu-crypto` so unmodified Apple
-/// `/usr/sbin/sshd` starts cleanly even when `/usr/bin/ssh-keygen` is absent in `BaseSystem`!
+/// `/usr/sbin/sshd` and `/usr/bin/ssh` authenticate end-to-end without `/usr/bin/ssh-keygen`!
 pub fn generate_openssh_ed25519_keypair(seed: [u8; 32], comment: &str) -> (Vec<u8>, Vec<u8>) {
     let pubkey = ed25519_public_key(&seed);
 
@@ -256,17 +257,20 @@ impl RamFs {
         self.vt_capture.lock().clone()
     }
 
-    /// Provisions ephemeral boot-time Ed25519 `openssh-key-v1` host keys, `/private/var/empty` (`0755`),
-    /// and `/private/etc/ssh/sshd_config_rxnu` for native Apple `/usr/sbin/sshd`!
+    /// Provisions ephemeral boot-time Ed25519 `openssh-key-v1` host & client keys, `/private/var/empty`,
+    /// `/private/var/root/.ssh/{id_ed25519,authorized_keys}`, and `/private/etc/ssh/sshd_config_rxnu`
+    /// listening on TCP `:22` and `:2222` for native Apple `/usr/sbin/sshd`!
     pub fn provision_openssh_server_config(&self, seed: [u8; 32]) {
         let _ = self.mkdir("/private");
         let _ = self.mkdir("/private/var");
         let _ = self.mkdir("/private/var/empty");
         let _ = self.mkdir("/private/var/run");
+        let _ = self.mkdir("/private/var/root");
+        let _ = self.mkdir("/private/var/root/.ssh");
         let _ = self.mkdir("/private/etc");
         let _ = self.mkdir("/private/etc/ssh");
         let (priv_pem, pub_txt) =
-            generate_openssh_ed25519_keypair(seed, "root@rxnu-q35.local");
+            generate_openssh_ed25519_keypair(seed, "host@rxnu-q35.local");
         let _ = self.insert_file_with_mode(
             "/private/etc/ssh/ssh_host_ed25519_key",
             0o100600,
@@ -277,10 +281,37 @@ impl RamFs {
             0o100644,
             pub_txt,
         );
-        let cfg = b"Port 2222\n\
+
+        let mut client_seed = [0u8; 32];
+        for (i, slot) in client_seed.iter_mut().enumerate() {
+            *slot = seed[i] ^ 0xA5 ^ (i as u8).wrapping_mul(17);
+        }
+        let (cli_priv_pem, cli_pub_txt) =
+            generate_openssh_ed25519_keypair(client_seed, "root@rxnu-q35.local");
+        let _ = self.insert_file_with_mode(
+            "/private/var/root/.ssh/id_ed25519",
+            0o100600,
+            cli_priv_pem,
+        );
+        let _ = self.insert_file_with_mode(
+            "/private/var/root/.ssh/id_ed25519.pub",
+            0o100644,
+            cli_pub_txt.clone(),
+        );
+        let _ = self.insert_file_with_mode(
+            "/private/var/root/.ssh/authorized_keys",
+            0o100600,
+            cli_pub_txt,
+        );
+
+        let cfg = b"Port 22\n\
+Port 2222\n\
 ListenAddress 0.0.0.0\n\
 HostKey /private/etc/ssh/ssh_host_ed25519_key\n\
+AuthorizedKeysFile /private/var/root/.ssh/authorized_keys\n\
+PubkeyAuthentication yes\n\
 UsePAM no\n\
+UseDNS no\n\
 PermitRootLogin yes\n\
 PasswordAuthentication yes\n\
 PermitEmptyPasswords yes\n\

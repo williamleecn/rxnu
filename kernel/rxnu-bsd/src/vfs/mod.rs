@@ -80,7 +80,7 @@ pub struct RamFs {
     next_spawn_pid: AtomicU32,
     exited_children: IrqSpinLock<BTreeMap<u32, ExitedChildInfo>>,
     proc_signals: IrqSpinLock<BTreeMap<u32, RegisteredProcMeta>>,
-    proc_kqueues: IrqSpinLock<Vec<Weak<KqueueInstance>>>,
+    proc_kqueues: IrqSpinLock<Vec<(u32, Weak<KqueueInstance>)>>,
     fat32_mounts: IrqSpinLock<Vec<(String, Arc<Fat32Volume>)>>,
     hfs_root: IrqSpinLock<Option<Arc<HfsPlusVolume>>>,
     hfs_whiteouts: IrqSpinLock<BTreeSet<String>>,
@@ -88,6 +88,8 @@ pub struct RamFs {
     #[allow(clippy::type_complexity)]
     xattr_overlay: IrqSpinLock<BTreeMap<String, BTreeMap<String, Option<Vec<u8>>>>>,
     mtime_overrides: IrqSpinLock<BTreeMap<String, i64>>,
+    #[allow(clippy::type_complexity)]
+    scm_rights_queues: IrqSpinLock<BTreeMap<u32, alloc::collections::VecDeque<Vec<Arc<OpenFile>>>>>,
     data_firmlinks_active: AtomicBool,
 }
 
@@ -158,6 +160,7 @@ impl RamFs {
             posix_shm: IrqSpinLock::new(BTreeMap::new()),
             xattr_overlay: IrqSpinLock::new(BTreeMap::new()),
             mtime_overrides: IrqSpinLock::new(BTreeMap::new()),
+            scm_rights_queues: IrqSpinLock::new(BTreeMap::new()),
             data_firmlinks_active: AtomicBool::new(false),
         })
     }
@@ -188,16 +191,20 @@ impl RamFs {
     }
 
     pub fn register_kqueue_watcher(&self, kq: &Arc<KqueueInstance>) {
+        self.register_kqueue_watcher_for_pid(0, kq);
+    }
+
+    pub fn register_kqueue_watcher_for_pid(&self, owner_pid: u32, kq: &Arc<KqueueInstance>) {
         let mut g = self.proc_kqueues.lock();
-        g.retain(|w| w.strong_count() > 0);
-        g.push(Arc::downgrade(kq));
+        g.retain(|(_, w)| w.strong_count() > 0);
+        g.push((owner_pid, Arc::downgrade(kq)));
     }
 
     pub fn broadcast_proc_kevent(&self, pid: u32, event_fflag: u32, status_or_child_data: i64) {
         let watchers: Vec<Arc<KqueueInstance>> = {
             let mut g = self.proc_kqueues.lock();
-            g.retain(|w| w.strong_count() > 0);
-            g.iter().filter_map(|w| w.upgrade()).collect()
+            g.retain(|(_, w)| w.strong_count() > 0);
+            g.iter().filter_map(|(_, w)| w.upgrade()).collect()
         };
         for kq in watchers {
             kq.notify_proc_event(pid, event_fflag, status_or_child_data);
@@ -613,8 +620,11 @@ impl RamFs {
         sigs.lock().post_signal(signo)?;
         let watchers: Vec<Arc<KqueueInstance>> = {
             let mut wk = self.proc_kqueues.lock();
-            wk.retain(|w| w.strong_count() > 0);
-            wk.iter().filter_map(|w| w.upgrade()).collect()
+            wk.retain(|(_, w)| w.strong_count() > 0);
+            wk.iter()
+                .filter(|(owner, _)| *owner == 0 || *owner == target_pid)
+                .filter_map(|(_, w)| w.upgrade())
+                .collect()
         };
         for kq in watchers {
             kq.notify_signal(signo);
@@ -666,20 +676,21 @@ impl RamFs {
 
     pub fn signal_process_group(&self, target_pgid: u32, signo: u32) -> BsdResult<usize> {
         let targets: Vec<(
+            u32,
             Arc<IrqSpinLock<SignalTable>>,
             Option<Arc<rxnu_mach::vm::MachTaskContext>>,
         )> = {
             let g = self.proc_signals.lock();
-            g.values()
-                .filter(|m| m.pgid.load(Ordering::Acquire) == target_pgid)
-                .filter_map(|m| m.sigs.upgrade().map(|s| (s, m.task.upgrade())))
+            g.iter()
+                .filter(|(&pid, m)| pid != 1 && m.pgid.load(Ordering::Acquire) == target_pgid)
+                .filter_map(|(&pid, m)| m.sigs.upgrade().map(|s| (pid, s, m.task.upgrade())))
                 .collect()
         };
         if targets.is_empty() {
-            return Err(Errno::Esrch);
+            return if target_pgid == 1 { Ok(0) } else { Err(Errno::Esrch) };
         }
         if signo != 0 {
-            for (sigs, task_opt) in &targets {
+            for (_, sigs, task_opt) in &targets {
                 if signo == crate::signal::SIGCONT || signo == crate::signal::SIGKILL {
                     if let Some(t) = task_opt {
                         t.set_suspended(false);
@@ -689,8 +700,13 @@ impl RamFs {
             }
             let watchers: Vec<Arc<KqueueInstance>> = {
                 let mut wk = self.proc_kqueues.lock();
-                wk.retain(|w| w.strong_count() > 0);
-                wk.iter().filter_map(|w| w.upgrade()).collect()
+                wk.retain(|(_, w)| w.strong_count() > 0);
+                wk.iter()
+                    .filter(|(owner, _)| {
+                        *owner == 0 || targets.iter().any(|(tpid, _, _)| *tpid == *owner)
+                    })
+                    .filter_map(|(_, w)| w.upgrade())
+                    .collect()
             };
             for kq in watchers {
                 kq.notify_signal(signo);

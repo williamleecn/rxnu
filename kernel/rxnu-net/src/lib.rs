@@ -1,13 +1,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-net` (`v6.2.0` M37) — 100% `#![forbid(unsafe_code)]` Production-Grade Pure-Rust Network Stack:
+//! `rxnu-net` (`v7.4.0` M44) — 100% `#![forbid(unsafe_code)]` Production-Grade Pure-Rust Network Stack:
 //! - `Ethernet II` + `ARP` + `IPv4` + `ICMPv4` (`SOCK_DGRAM`/`SOCK_RAW` `IPPROTO_ICMP`) + `UDP`
+//! - Dual-Stack `IPv6` (`AF_INET6 = 30`, `::1`, KAME-scoped `fe80::`, RFC 4443 `ICMPv6` Echo + `IPV6_PKTINFO`/`IPV6_HOPLIMIT`)
 //! - `TCP` 3-way handshake, Sliding Window (`snd_una`/`snd_wnd`/`rcv_wnd`), Out-of-Order Reassembly
 //!   (`BTreeMap<u32, Vec<u8>>`), and RFC 6298 Jacobson/Karels Adaptive `RTO` Retransmission Queue
 //! - RFC 1035 UDP `DNS` Query/Response Wire Codec (with `0xC0` label compression pointers)
-//! - Darwin `AF_INET`, `AF_ROUTE` (`PF_ROUTE`), and `AF_SYSTEM` (`PF_SYSTEM`) BSD Socket engine
-//!   + `NET_RT_IFLIST2` / `NET_RT_DUMP` binary `sysctl` wire encoders.
+//! - Darwin `AF_INET`, `AF_INET6`, `AF_ROUTE` (`PF_ROUTE`), and `AF_SYSTEM` (`PF_SYSTEM` `SYSPROTO_CONTROL` / `SYSPROTO_EVENT`)
+//!   + `NET_RT_IFLIST2` / `NET_RT_DUMP2` / `pcblist_n` binary `sysctl` wire encoders.
 
 extern crate alloc;
 
@@ -19,11 +20,13 @@ use rxnu_hal::sync::IrqSpinLock;
 pub mod consts;
 pub mod consts_route;
 pub mod icmp_route;
+pub mod ipv6_pfsystem;
 pub mod wire_proto;
 
 pub use consts::*;
 pub use consts_route::*;
 pub use icmp_route::{encode_sockaddr_dl, NetIfSnapshot};
+pub use ipv6_pfsystem::*;
 pub use wire_proto::*;
 
 mod rx_engine;
@@ -65,7 +68,7 @@ pub(crate) struct NetStackInner {
     pub(crate) tcp_metrics: TcpTransportMetrics,
 }
 
-/// Thread-safe Network Stack + BSD Socket Table (`AF_INET` TCP/UDP/ICMP + `AF_ROUTE` + `AF_SYSTEM` + ARP + NIC queues).
+/// Thread-safe Network Stack + BSD Socket Table (`AF_INET`/`AF_INET6` TCP/UDP/ICMP + `AF_ROUTE` + `AF_SYSTEM` + ARP + NIC queues).
 pub struct NetStack {
     pub(crate) inner: IrqSpinLock<NetStackInner>,
 }
@@ -82,12 +85,32 @@ impl NetStack {
         }
     }
 
+    /// Resolves the connected loopback / `socketpair` peer `sock_id` for `SCM_RIGHTS` FD-passing.
+    pub fn connected_peer_socket_id(&self, sid: u32) -> Option<u32> {
+        let g = self.inner.lock();
+        let sock = g.sockets.get(&sid)?;
+        let la = sock.local?;
+        let ra = sock.remote?;
+        g.sockets
+            .iter()
+            .find(|(&other_id, other)| {
+                other_id != sid && other.local == Some(ra) && other.remote == Some(la)
+            })
+            .map(|(&other_id, _)| other_id)
+    }
+
     pub fn inspect_socket(&self, sid: u32) -> Option<SocketInspectSnapshot> {
         let g = self.inner.lock();
         let s = g.sockets.get(&sid)?;
         let family = s.domain as i32;
         let protocol = match s.proto_kind {
-            SocketProtoKind::Icmp => IPPROTO_ICMP as i32,
+            SocketProtoKind::Icmp => {
+                if s.domain == AF_INET6 {
+                    IPPROTO_ICMPV6 as i32
+                } else {
+                    IPPROTO_ICMP as i32
+                }
+            }
             SocketProtoKind::TcpOrUdp if family == 2 || family == 30 => {
                 if s.sock_type == SOCK_STREAM {
                     IPPROTO_TCP as i32

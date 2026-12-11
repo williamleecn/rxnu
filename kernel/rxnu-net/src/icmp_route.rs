@@ -1,6 +1,7 @@
-//! Stage M37 (`v6.2.0`) — Darwin `IPPROTO_ICMP` (`SOCK_DGRAM`/`SOCK_RAW`), `AF_ROUTE` (`PF_ROUTE`),
-//! `AF_SYSTEM` (`PF_SYSTEM`), and `sysctl([CTL_NET, PF_ROUTE, 0, af, NET_RT_*])` Binary Wire Codecs
-//! (`xnu/bsd/net/if.h`, `xnu/bsd/net/if_var.h`, `xnu/bsd/net/route.h`, `xnu/bsd/netinet/ip_icmp.c`).
+//! Stage M37 (`v6.2.0`) & Stage M44 (`v7.4.0`) — Darwin `IPPROTO_ICMP` / `IPPROTO_ICMPV6`,
+//! `AF_ROUTE` (`PF_ROUTE`), `AF_SYSTEM` (`PF_SYSTEM`), and Dual-Stack IPv4/IPv6
+//! `sysctl([CTL_NET, PF_ROUTE, 0, af, NET_RT_*])` Binary Wire Codecs
+//! (`xnu/bsd/net/if.h`, `xnu/bsd/net/if_var.h`, `xnu/bsd/net/route.h`, `xnu/bsd/netinet6/in6.h`).
 
 use super::*;
 use crate::consts_route::*;
@@ -24,6 +25,17 @@ fn encode_sockaddr_in_raw(ip: [u8; 4], port: u16) -> [u8; 16] {
     b[2..4].copy_from_slice(&port.to_be_bytes());
     b[4..8].copy_from_slice(&ip);
     b
+}
+
+#[inline]
+fn encode_sockaddr_in6_raw(addr: [u8; 16], scope_id: u32) -> [u8; 28] {
+    SockAddrIn6 {
+        port: 0,
+        flowinfo: 0,
+        addr,
+        scope_id,
+    }
+    .encode_darwin()
 }
 
 /// Encodes a 20-byte 4-byte-aligned Darwin `struct sockaddr_dl` (`bsd/net/if_dl.h`).
@@ -153,6 +165,29 @@ fn encode_ifa_newaddr(
     m
 }
 
+fn encode_ifa_newaddr_v6(
+    if_index: u16,
+    flags: i32,
+    addr6: [u8; 16],
+    prefix_bits: u8,
+) -> Vec<u8> {
+    // `sizeof(struct ifa_msghdr)` = 20B + 2 * `ROUNDUP(sizeof(sockaddr_in6))` (`2 * 28 = 56B`) = 76B
+    // Canonical XNU `RTAX_*` order: `RTA_NETMASK (0x04)` then `RTA_IFA (0x20)`!
+    let msglen: u16 = 20 + 56;
+    let addrs = RTA_NETMASK | RTA_IFA;
+    let mask6 = SockAddrIn6::prefix_mask(prefix_bits);
+    let mut m = vec![0u8; msglen as usize];
+    m[0..2].copy_from_slice(&msglen.to_le_bytes());
+    m[2] = RTM_VERSION;
+    m[3] = RTM_NEWADDR;
+    m[4..8].copy_from_slice(&addrs.to_le_bytes());
+    m[8..12].copy_from_slice(&flags.to_le_bytes());
+    m[12..14].copy_from_slice(&if_index.to_le_bytes());
+    m[20..48].copy_from_slice(&encode_sockaddr_in6_raw(mask6, 0));
+    m[48..76].copy_from_slice(&encode_sockaddr_in6_raw(addr6, 0));
+    m
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_rt_msghdr_entry(
     use_v2: bool,
@@ -189,6 +224,46 @@ fn encode_rt_msghdr_entry(
     m[108..124].copy_from_slice(&encode_sockaddr_in_raw(gw, 0));
     if let Some(mask) = mask_opt {
         m[124..140].copy_from_slice(&encode_sockaddr_in_raw(mask, 0));
+    }
+    m
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_rt_msghdr_v6_entry(
+    use_v2: bool,
+    rtm_type: u8,
+    if_index: u16,
+    rtm_flags: i32,
+    pid: i32,
+    seq: i32,
+    mtu: u32,
+    dst6: [u8; 16],
+    gw_bytes: &[u8],
+    prefix_bits_opt: Option<u8>,
+) -> Vec<u8> {
+    let addrs = RTA_DST | RTA_GATEWAY | if prefix_bits_opt.is_some() { RTA_NETMASK } else { 0 };
+    let extra = 28 + gw_bytes.len() + if prefix_bits_opt.is_some() { 28 } else { 0 };
+    let msglen = (92 + extra) as u16;
+    let mut m = vec![0u8; msglen as usize];
+    m[0..2].copy_from_slice(&msglen.to_le_bytes());
+    m[2] = RTM_VERSION;
+    m[3] = rtm_type;
+    m[4..6].copy_from_slice(&if_index.to_le_bytes());
+    m[8..12].copy_from_slice(&rtm_flags.to_le_bytes());
+    m[12..16].copy_from_slice(&addrs.to_le_bytes());
+    if use_v2 {
+        m[16..20].copy_from_slice(&1i32.to_le_bytes());
+    } else {
+        m[16..20].copy_from_slice(&pid.to_le_bytes());
+        m[20..24].copy_from_slice(&seq.to_le_bytes());
+    }
+    m[40..44].copy_from_slice(&mtu.to_le_bytes());
+    m[92..120].copy_from_slice(&encode_sockaddr_in6_raw(dst6, 0));
+    let gw_end = 120 + gw_bytes.len();
+    m[120..gw_end].copy_from_slice(gw_bytes);
+    if let Some(bits) = prefix_bits_opt {
+        let mask6 = SockAddrIn6::prefix_mask(bits);
+        m[gw_end..gw_end + 28].copy_from_slice(&encode_sockaddr_in6_raw(mask6, 0));
     }
     m
 }
@@ -274,7 +349,7 @@ impl NetStack {
         let has_icmp_sock = g
             .sockets
             .values()
-            .any(|s| s.proto_kind == SocketProtoKind::Icmp);
+            .any(|s| s.domain == AF_INET && s.proto_kind == SocketProtoKind::Icmp);
         if !has_icmp_sock {
             return;
         }
@@ -284,7 +359,7 @@ impl NetStack {
             port: 0,
         };
         for sock in g.sockets.values_mut() {
-            if sock.proto_kind == SocketProtoKind::Icmp {
+            if sock.domain == AF_INET && sock.proto_kind == SocketProtoKind::Icmp {
                 sock.rx_dgrams.push_back((from_sa, wrapped.clone()));
             }
         }
@@ -315,43 +390,58 @@ impl NetStack {
                 } else {
                     1
                 };
-                // Parse requested destination IPv4 if supplied at offset 92 (`sizeof(rt_msghdr)`)
-                let target_ip = if payload.len() >= 100 && payload[93] == AF_INET {
-                    [payload[96], payload[97], payload[98], payload[99]]
-                } else {
-                    [0, 0, 0, 0]
-                };
-                let (if_idx, flags, dst, gw, mask_opt, mtu) = if target_ip[0] == 127 {
-                    (
-                        1u16,
+                let reply = if payload.len() >= 120 && payload[93] == AF_INET6 {
+                    let gw6 = encode_sockaddr_in6_raw(SockAddrIn6::LOOPBACK_ADDR, 0);
+                    encode_rt_msghdr_v6_entry(
+                        false,
+                        req_type,
+                        1,
                         RTF_UP | RTF_HOST | RTF_STATIC | RTF_DONE,
-                        [127, 0, 0, 1],
-                        [127, 0, 0, 1],
+                        req_pid,
+                        req_seq,
+                        16384,
+                        SockAddrIn6::LOOPBACK_ADDR,
+                        &gw6,
                         None,
-                        16384u32,
                     )
                 } else {
-                    (
-                        2u16,
-                        RTF_UP | RTF_GATEWAY | RTF_STATIC | RTF_DONE,
-                        [0, 0, 0, 0],
-                        snap.gateway_ip,
-                        Some([0, 0, 0, 0]),
-                        1500u32,
+                    let target_ip = if payload.len() >= 100 && payload[93] == AF_INET {
+                        [payload[96], payload[97], payload[98], payload[99]]
+                    } else {
+                        [0, 0, 0, 0]
+                    };
+                    let (if_idx, flags, dst, gw, mask_opt, mtu) = if target_ip[0] == 127 {
+                        (
+                            1u16,
+                            RTF_UP | RTF_HOST | RTF_STATIC | RTF_DONE,
+                            [127, 0, 0, 1],
+                            [127, 0, 0, 1],
+                            None,
+                            16384u32,
+                        )
+                    } else {
+                        (
+                            2u16,
+                            RTF_UP | RTF_GATEWAY | RTF_STATIC | RTF_DONE,
+                            [0, 0, 0, 0],
+                            snap.gateway_ip,
+                            Some([0, 0, 0, 0]),
+                            1500u32,
+                        )
+                    };
+                    encode_rt_msghdr_entry(
+                        false,
+                        req_type,
+                        if_idx,
+                        flags,
+                        req_pid,
+                        req_seq,
+                        mtu,
+                        dst,
+                        gw,
+                        mask_opt,
                     )
                 };
-                let reply = encode_rt_msghdr_entry(
-                    false,
-                    req_type,
-                    if_idx,
-                    flags,
-                    req_pid,
-                    req_seq,
-                    mtu,
-                    dst,
-                    gw,
-                    mask_opt,
-                );
                 if let Some(sock) = g.sockets.get_mut(&sid) {
                     sock.rx_dgrams.push_back((
                         SockAddrIn {
@@ -372,7 +462,6 @@ impl NetStack {
                     let sock = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
                     dst_override.or(sock.remote).ok_or(NetError::NotConnected)?
                 };
-                // Check if caller passed `IP_HDRINCL` (first byte `0x45` with total length matching)
                 let icmp_slice = if payload[0] == 0x45 && payload.len() >= 28 {
                     &payload[20..]
                 } else {
@@ -412,7 +501,8 @@ impl NetStack {
     ) -> Vec<u8> {
         let snap = self.interface_snapshot();
         let include_v4 = af_filter == 0 || af_filter == (AF_INET as i32);
-        let mut out = Vec::with_capacity(512);
+        let include_v6 = af_filter == 0 || af_filter == (AF_INET6 as i32);
+        let mut out = Vec::with_capacity(1024);
 
         match op {
             NET_RT_IFLIST | NET_RT_IFLIST2 => {
@@ -440,6 +530,20 @@ impl NetStack {
                             [127, 0, 0, 1],
                         ));
                     }
+                    if include_v6 {
+                        out.extend_from_slice(&encode_ifa_newaddr_v6(
+                            1,
+                            LO0_IFF_FLAGS,
+                            SockAddrIn6::LOOPBACK_ADDR,
+                            128,
+                        ));
+                        out.extend_from_slice(&encode_ifa_newaddr_v6(
+                            1,
+                            LO0_IFF_FLAGS,
+                            SockAddrIn6::link_local_lo0(true),
+                            64,
+                        ));
+                    }
                 }
 
                 if if_index_filter == 0 || if_index_filter == 2 {
@@ -463,6 +567,14 @@ impl NetStack {
                             snap.local_ip,
                             snap.subnet_mask,
                             snap.broadcast_ip,
+                        ));
+                    }
+                    if include_v6 {
+                        out.extend_from_slice(&encode_ifa_newaddr_v6(
+                            2,
+                            EN0_IFF_FLAGS,
+                            SockAddrIn6::link_local_eui64(snap.local_mac, 2, true),
+                            64,
                         ));
                     }
                 }
@@ -508,6 +620,50 @@ impl NetStack {
                         [127, 0, 0, 1],
                         [127, 0, 0, 1],
                         None,
+                    ));
+                }
+                if include_v6 {
+                    // 1. IPv6 loopback host route `::1` on `lo0` (index 1)
+                    let gw_lo6 = encode_sockaddr_in6_raw(SockAddrIn6::LOOPBACK_ADDR, 0);
+                    out.extend_from_slice(&encode_rt_msghdr_v6_entry(
+                        use_v2,
+                        RTM_GET,
+                        1,
+                        RTF_UP | RTF_HOST | RTF_STATIC | RTF_LOCAL,
+                        0,
+                        0,
+                        16384,
+                        SockAddrIn6::LOOPBACK_ADDR,
+                        &gw_lo6,
+                        None,
+                    ));
+                    // 2. IPv6 link-local `fe80::%lo0/64` on `lo0` (index 1)
+                    let gw_ll_lo = encode_sockaddr_in6_raw(SockAddrIn6::link_local_lo0(true), 0);
+                    out.extend_from_slice(&encode_rt_msghdr_v6_entry(
+                        use_v2,
+                        RTM_GET,
+                        1,
+                        RTF_UP | RTF_STATIC,
+                        0,
+                        0,
+                        16384,
+                        [0xFE, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        &gw_ll_lo,
+                        Some(64),
+                    ));
+                    // 3. IPv6 connected link-local `fe80::%en0/64` on `en0` (index 2)
+                    let sdl_en0 = encode_sockaddr_dl(2, IFT_ETHER, b"en0", &snap.local_mac);
+                    out.extend_from_slice(&encode_rt_msghdr_v6_entry(
+                        use_v2,
+                        RTM_GET,
+                        2,
+                        RTF_UP | RTF_CLONING,
+                        0,
+                        0,
+                        1500,
+                        [0xFE, 0x80, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        &sdl_en0,
+                        Some(64),
                     ));
                 }
             }

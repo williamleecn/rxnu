@@ -10,6 +10,7 @@ pub(super) fn rotate_regular_file_cache_id(cache_id: &AtomicU64) {
 
 pub struct FdTable {
     pub(super) vfs: Arc<RamFs>,
+    pub(super) owner_pid: u32,
     pub(super) table: BTreeMap<i32, FdEntry>,
 }
 
@@ -37,15 +38,20 @@ impl FdTable {
                 false,
             ),
         );
-        Self { vfs, table }
+        Self { vfs, owner_pid: 0, table }
     }
 
     /// Clones `FdTable` across `fork()`: every child `FdEntry` shares `Arc<OpenFile>` (shared
     /// `AtomicUsize` file offset + shared pipe/socket endpoint refcount) while preserving per-FD
     /// `FD_CLOEXEC` and guard attributes!
+    pub fn set_owner_pid(&mut self, pid: u32) {
+        self.owner_pid = pid;
+    }
+
     pub fn clone_for_fork(&self) -> Self {
         Self {
             vfs: Arc::clone(&self.vfs),
+            owner_pid: self.owner_pid,
             table: self.table.clone(),
         }
     }
@@ -193,7 +199,7 @@ impl FdTable {
     ) -> BsdResult<i32> {
         let fd = self.alloc_free_fd_from(0)?;
         let kq = KqueueInstance::new();
-        self.vfs.register_kqueue_watcher(&kq);
+        self.vfs.register_kqueue_watcher_for_pid(self.owner_pid, &kq);
         let file = OpenFile::new(VfsEntry::Kqueue(kq), O_RDWR, 0, &self.vfs);
         self.table.insert(
             fd,

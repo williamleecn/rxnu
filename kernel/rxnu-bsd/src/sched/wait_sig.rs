@@ -1,9 +1,14 @@
-//! Recoverable User-Mode CPU Exception -> Signal Handler / Process Termination Bridge &
-//! Signal Frame Construction Helper for `rxnu-bsd::sched`.
+//! Recoverable User-Mode CPU Exception -> Signal Handler / Process Termination Bridge,
+//! Signal Frame Construction, `ulock`, Mach Semaphore, and `psynch` Wait/Wake Engine.
 
 use super::*;
+use crate::psynch_consts::{KWQ_CV_WOKE_THREAD, PTHRW_INC};
 use crate::signal::{
     cpu_exception_to_darwin_signal, sig_bit, SigActionEntry, SignalDisposition, UContextWire,
+};
+use crate::syscall::{
+    SYS_PSYNCH_CVBROAD, SYS_PSYNCH_CVSIGNAL, SYS_PSYNCH_CVWAIT, SYS_PSYNCH_MUTEXDROP,
+    SYS_PSYNCH_MUTEXWAIT,
 };
 use rxnu_hal::arch::UserExceptionAction;
 
@@ -227,7 +232,6 @@ pub(super) fn suspend_or_short_spin_restart(
     SyscallAction::SwitchToRing3Context(restart_ctx)
 }
 
-
 fn count_ulock_waiters(sched: &SchedulerInner, key: u64) -> usize {
     sched
         .tasks
@@ -281,7 +285,6 @@ pub(super) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
     };
 
     if !matched {
-        // Per XNU `bsd/kern/sys_ulock.c:818`, return remaining waiter count on `key`!
         let rem = GLOBAL_PREEMPT_SCHED
             .lock()
             .as_ref()
@@ -468,6 +471,264 @@ fn signal_one_or_all_semaphore_locked(
     }
     let _ = sched.pump_all_workqueues();
     0
+}
+
+pub(super) fn signal_bsdthread_terminate_sem(proc: &BsdProcess, sem_port: u32) {
+    if sem_port == 0 {
+        return;
+    }
+    if let Ok(Some(sem)) = lookup_proc_semaphore(proc, sem_port) {
+        if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+            let _ = signal_one_or_all_semaphore_locked(sched, &sem, false);
+        } else {
+            let _ = sem.increment();
+        }
+    }
+}
+
+fn drop_and_wake_psynch_mutex_locked(
+    sched: &mut SchedulerInner,
+    proc: &BsdProcess,
+    uaddr: u64,
+    mgen: u32,
+    ugen: u32,
+) -> u32 {
+    let bits = proc.psynch.note_mutex_drop_seq(uaddr, mgen, ugen);
+    let mut woke_any = false;
+    while let Some(want_tid) = proc.psynch.pop_next_waiter(uaddr) {
+        if let Some(t) = sched.tasks.iter_mut().find(|t| {
+            t.proc.pid == proc.pid
+                && t.tid == want_tid
+                && matches!(
+                    t.state,
+                    SchedProcState::BlockedPsynch {
+                        is_cv: false,
+                        uaddr: u,
+                        ..
+                    } if u == uaddr
+                )
+        }) {
+            t.ctx.rax = bits as u64;
+            t.ctx.rflags &= !1u64;
+            t.state = SchedProcState::Ready;
+            woke_any = true;
+            break;
+        }
+    }
+    if !woke_any {
+        if let Some(t) = sched.tasks.iter_mut().find(|t| {
+            t.proc.pid == proc.pid
+                && matches!(
+                    t.state,
+                    SchedProcState::BlockedPsynch {
+                        is_cv: false,
+                        uaddr: u,
+                        ..
+                    } if u == uaddr
+                )
+        }) {
+            t.ctx.rax = bits as u64;
+            t.ctx.rflags &= !1u64;
+            t.state = SchedProcState::Ready;
+            woke_any = true;
+        }
+    }
+    if !woke_any {
+        proc.psynch.record_prepost(uaddr);
+    }
+    bits
+}
+
+pub(super) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallAction {
+    let (proc, tid) = {
+        let mut g = GLOBAL_PREEMPT_SCHED.lock();
+        let Some(sched) = g.as_mut() else {
+            return SyscallAction::ReturnToUser(0);
+        };
+        sched.stats.bsd_syscalls += 1;
+        let cur = sched.current_idx;
+        sched.tasks[cur].syscalls_made += 1;
+        (Arc::clone(&sched.tasks[cur].proc), sched.tasks[cur].tid)
+    };
+
+    match num {
+        SYS_PSYNCH_MUTEXWAIT => {
+            let uaddr = frame.arg0_rdi;
+            let mgen = frame.arg1_rsi as u32;
+            let ugen = frame.arg2_rdx as u32;
+            let (should_block, bits) = proc.psynch.enqueue_mutex_waiter(uaddr, mgen, ugen, tid);
+            if !should_block {
+                return SyscallAction::ReturnToUser(bits as i64);
+            }
+            let gs_now = current_syscall_user_gs_base();
+            let saved = frame.to_saved_ring3_context(bits as u64, proc.cr3_phys(), gs_now);
+            let mut g = GLOBAL_PREEMPT_SCHED.lock();
+            let Some(sched) = g.as_mut() else {
+                proc.psynch.remove_waiter(uaddr, tid);
+                return SyscallAction::ReturnToUser(bits as i64);
+            };
+            let cur = sched.current_idx;
+            let prev_ctx = sched.tasks[cur].ctx;
+            sched.tasks[cur].ctx = saved;
+            sched.tasks[cur].state = SchedProcState::BlockedPsynch {
+                is_cv: false,
+                uaddr,
+                deadline_ns: None,
+            };
+            if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
+                sched.current_idx = next_idx;
+                sched.tasks[next_idx].state = SchedProcState::Running;
+                sched.context_switches += 1;
+                return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
+            }
+            proc.psynch.remove_waiter(uaddr, tid);
+            sched.tasks[cur].ctx = prev_ctx;
+            sched.tasks[cur].state = SchedProcState::Running;
+            SyscallAction::ReturnToUser(bits as i64)
+        }
+        SYS_PSYNCH_MUTEXDROP => {
+            let uaddr = frame.arg0_rdi;
+            let mgen = frame.arg1_rsi as u32;
+            let ugen = frame.arg2_rdx as u32;
+            let mut g = GLOBAL_PREEMPT_SCHED.lock();
+            let Some(sched) = g.as_mut() else {
+                let (bits, _) = proc.psynch.mutex_drop(uaddr, mgen, ugen);
+                return SyscallAction::ReturnToUser(bits as i64);
+            };
+            let bits = drop_and_wake_psynch_mutex_locked(sched, &proc, uaddr, mgen, ugen);
+            SyscallAction::ReturnToUser(bits as i64)
+        }
+        SYS_PSYNCH_CVSIGNAL | SYS_PSYNCH_CVBROAD => {
+            let cv_uaddr = frame.arg0_rdi;
+            let broadcast = num == SYS_PSYNCH_CVBROAD;
+            proc.psynch.note_cv_signal();
+            let mut g = GLOBAL_PREEMPT_SCHED.lock();
+            let Some(sched) = g.as_mut() else {
+                let (ret, _) = proc.psynch.cv_wake(cv_uaddr, broadcast);
+                return SyscallAction::ReturnToUser(ret as i64);
+            };
+            let mut woken = 0u32;
+            if broadcast {
+                let _ = proc.psynch.drain_all_waiters(cv_uaddr);
+                for t in &mut sched.tasks {
+                    if t.proc.pid == proc.pid
+                        && matches!(
+                            t.state,
+                            SchedProcState::BlockedPsynch {
+                                is_cv: true,
+                                uaddr: u,
+                                ..
+                            } if u == cv_uaddr
+                        )
+                    {
+                        t.ctx.rax = 0;
+                        t.ctx.rflags &= !1u64;
+                        t.state = SchedProcState::Ready;
+                        woken += 1;
+                    }
+                }
+            } else {
+                while let Some(want_tid) = proc.psynch.pop_next_waiter(cv_uaddr) {
+                    if let Some(t) = sched.tasks.iter_mut().find(|t| {
+                        t.proc.pid == proc.pid
+                            && t.tid == want_tid
+                            && matches!(
+                                t.state,
+                                SchedProcState::BlockedPsynch {
+                                    is_cv: true,
+                                    uaddr: u,
+                                    ..
+                                } if u == cv_uaddr
+                            )
+                    }) {
+                        t.ctx.rax = 0;
+                        t.ctx.rflags &= !1u64;
+                        t.state = SchedProcState::Ready;
+                        woken = 1;
+                        break;
+                    }
+                }
+            }
+            if woken == 0 {
+                proc.psynch.record_prepost(cv_uaddr);
+                SyscallAction::ReturnToUser(0)
+            } else {
+                SyscallAction::ReturnToUser((woken * KWQ_CV_WOKE_THREAD) as i64)
+            }
+        }
+        SYS_PSYNCH_CVWAIT => {
+            let cv_uaddr = frame.arg0_rdi;
+            let npmtx = frame.arg3_r10;
+            let mugen = frame.arg4_r8;
+            if npmtx != 0 {
+                let mgen = (mugen & 0xFFFF_FFFF) as u32;
+                let ugen = (mugen >> 32) as u32;
+                if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                    let _ = drop_and_wake_psynch_mutex_locked(sched, &proc, npmtx, mgen, ugen);
+                } else {
+                    let _ = proc.psynch.mutex_drop(npmtx, mgen, ugen);
+                }
+            }
+            if proc.psynch.cv_wait(cv_uaddr, tid) {
+                return SyscallAction::ReturnToUser(PTHRW_INC as i64);
+            }
+            let (sec, nsec_masked) = if frame.user_rsp >= 0x1000 {
+                proc.task
+                    .vm
+                    .lock()
+                    .read_user_bytes(frame.user_rsp + 8, 12)
+                    .ok()
+                    .map(|b| {
+                        let s = i64::from_le_bytes(b[0..8].try_into().unwrap());
+                        let ns = u32::from_le_bytes([b[8], b[9], b[10], b[11]]) & 0x3FFF_FFFF;
+                        (s, ns)
+                    })
+                    .unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+            let deadline_ns = if sec > 0 || nsec_masked != 0 {
+                let wait_ns = (sec.max(0) as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(nsec_masked as u64);
+                Some(monotonic_ns().saturating_add(wait_ns))
+            } else {
+                None
+            };
+            let gs_now = current_syscall_user_gs_base();
+            let saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), gs_now);
+            let mut g = GLOBAL_PREEMPT_SCHED.lock();
+            let Some(sched) = g.as_mut() else {
+                proc.psynch.remove_waiter(cv_uaddr, tid);
+                return SyscallAction::ReturnToUser(PTHRW_INC as i64);
+            };
+            let cur = sched.current_idx;
+            let prev_ctx = sched.tasks[cur].ctx;
+            sched.tasks[cur].ctx = saved;
+            sched.tasks[cur].state = SchedProcState::BlockedPsynch {
+                is_cv: true,
+                uaddr: cv_uaddr,
+                deadline_ns,
+            };
+            if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
+                sched.current_idx = next_idx;
+                sched.tasks[next_idx].state = SchedProcState::Running;
+                sched.context_switches += 1;
+                return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
+            }
+            proc.psynch.remove_waiter(cv_uaddr, tid);
+            sched.tasks[cur].ctx = prev_ctx;
+            sched.tasks[cur].state = SchedProcState::Running;
+            if let Some(dl) = deadline_ns {
+                drop(g);
+                let _ = sleep_until_deadline_or_signal(dl, &proc);
+                SyscallAction::ReturnBsdError(Errno::Etimedout.code())
+            } else {
+                SyscallAction::ReturnToUser(PTHRW_INC as i64)
+            }
+        }
+        _ => SyscallAction::ReturnToUser(0),
+    }
 }
 
 pub(super) fn handle_mach_semaphore_trap(num: u32, frame: &SyscallFrame) -> SyscallAction {

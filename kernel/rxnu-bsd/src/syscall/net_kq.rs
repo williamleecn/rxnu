@@ -1,6 +1,7 @@
-//! Darwin BSD Sockets (`socket`/`socketpair`/`connect`/`sendmsg`/`recvmsg`) & `ioctl` Syscalls.
+//! Darwin BSD Sockets (`socket`/`socketpair`/`connect`/`sendmsg`/`recvmsg` + `AF_INET6` + `PF_SYSTEM` + `SCM_RIGHTS`) & `ioctl` Syscalls.
 
 use super::*;
+use rxnu_net::{SockAddrIn6, AF_INET6, AF_SYSTEM};
 
 fn recvfrom_blocking_aware(
     proc: &BsdProcess,
@@ -64,6 +65,8 @@ impl XnuSyscallRouter {
                     .net_stack
                     .socketpair(sock_type)
                     .map_err(Errno::from_net_error)?;
+                proc.vfs.net_stack.set_socket_owner_pid(sid_a, proc.pid);
+                proc.vfs.net_stack.set_socket_owner_pid(sid_b, proc.pid);
                 let (fd_a, fd_b) = {
                     let mut fg = proc.fds.lock();
                     let a = fg.alloc_socket_fd(sid_a)?;
@@ -115,10 +118,16 @@ impl XnuSyscallRouter {
                     let sa = SockAddrIn { ip: [127, 0, 0, 1], port: 0 };
                     let _ = proc.vfs.net_stack.bind(sid, sa);
                     return Ok(0);
-                } else if fam == 30 && addr_len >= 28 {
-                    let port = u16::from_be_bytes([raw[2], raw[3]]);
-                    let sa = SockAddrIn { ip: [127, 0, 0, 1], port };
-                    let _ = proc.vfs.net_stack.bind(sid, sa);
+                } else if fam == AF_INET6 {
+                    if addr_len < SockAddrIn6::SIZE {
+                        return Err(Errno::Einval);
+                    }
+                    let sa6 = SockAddrIn6::decode_darwin(&raw[..SockAddrIn6::SIZE])
+                        .map_err(Errno::from_net_error)?;
+                    proc.vfs
+                        .net_stack
+                        .bind_v6(sid, sa6)
+                        .map_err(Errno::from_net_error)?;
                     return Ok(0);
                 }
                 if addr_len < SockAddrIn::SIZE {
@@ -144,6 +153,17 @@ impl XnuSyscallRouter {
                 let optval_va = frame.arg3_r10;
                 let optlen_va = frame.arg4_r8;
                 let sid = proc.fds.lock().get_socket_id(fd)?;
+                if level == 0 && optname == 1 && proc.vfs.net_stack.socket_domain(sid) != Ok(1) {
+                    // `IPPROTO_IP` (`0`), `IP_OPTIONS` (`1`): 0 bytes of IP options (required by OpenSSH `check_ip_options`!)
+                    if optlen_va != 0 {
+                        proc.task
+                            .vm
+                            .lock()
+                            .write_user_bytes(optlen_va, &0u32.to_le_bytes())
+                            .map_err(Errno::from_kern_return)?;
+                    }
+                    return Ok(0);
+                }
                 let (rd_avail, _) = proc.vfs.net_stack.poll_readiness(sid);
                 let val_i32: i32 = match (level, optname) {
                     (0xFFFF, 0x1007) => proc
@@ -158,6 +178,7 @@ impl XnuSyscallRouter {
                         .map_err(Errno::from_net_error)?, // SO_TYPE
                     (0xFFFF, 0x1020) => rd_avail as i32, // SO_NREAD
                     (0xFFFF, 0x1001 | 0x1002) => 65536,  // SO_SNDBUF / SO_RCVBUF
+                    (41, 4 | 10) => 64,                  // IPV6_UNICAST_HOPS / IPV6_MULTICAST_HOPS
                     _ => 0,
                 };
                 let mut vm = proc.task.vm.lock();
@@ -176,6 +197,39 @@ impl XnuSyscallRouter {
                 let addr_va = frame.arg1_rsi;
                 let len_va = frame.arg2_rdx;
                 let sid = proc.fds.lock().get_socket_id(fd)?;
+                if proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid) {
+                    let sa6 = if num == SYS_GETSOCKNAME {
+                        proc.vfs
+                            .net_stack
+                            .getsockname_v6(sid)
+                            .map_err(Errno::from_net_error)?
+                    } else {
+                        proc.vfs
+                            .net_stack
+                            .getpeername_v6(sid)
+                            .map_err(Errno::from_net_error)?
+                    };
+                    let enc = sa6.encode_darwin();
+                    let mut vm = proc.task.vm.lock();
+                    let cap = if len_va != 0 {
+                        let lb = vm
+                            .read_user_bytes(len_va, 4)
+                            .map_err(Errno::from_kern_return)?;
+                        u32::from_le_bytes([lb[0], lb[1], lb[2], lb[3]]) as usize
+                    } else {
+                        SockAddrIn6::SIZE
+                    };
+                    if addr_va != 0 && cap > 0 {
+                        let n = cap.min(SockAddrIn6::SIZE);
+                        vm.write_user_bytes(addr_va, &enc[..n])
+                            .map_err(Errno::from_kern_return)?;
+                    }
+                    if len_va != 0 {
+                        vm.write_user_bytes(len_va, &(SockAddrIn6::SIZE as u32).to_le_bytes())
+                            .map_err(Errno::from_kern_return)?;
+                    }
+                    return Ok(0);
+                }
                 let sa = if num == SYS_GETSOCKNAME {
                     proc.vfs
                         .net_stack
@@ -211,8 +265,8 @@ impl XnuSyscallRouter {
             SYS_CONNECT | SYS_CONNECT_NOCANCEL => {
                 let fd = frame.arg0_rdi as i32;
                 let addr_va = frame.arg1_rsi;
-                let addr_len = frame.arg2_rdx as usize;
-                if addr_len < SockAddrIn::SIZE {
+                let addr_len = (frame.arg2_rdx as usize).min(128);
+                if addr_len < 12 {
                     return Err(Errno::Einval);
                 }
                 let (sid, is_nb) = {
@@ -223,9 +277,32 @@ impl XnuSyscallRouter {
                     .task
                     .vm
                     .lock()
-                    .read_user_bytes(addr_va, SockAddrIn::SIZE)
+                    .read_user_bytes(addr_va, addr_len)
                     .map_err(Errno::from_kern_return)?;
-                let sa = SockAddrIn::decode_darwin(&raw).map_err(Errno::from_net_error)?;
+                let fam = if raw[1] != 0 { raw[1] } else { raw[0] };
+                if fam == AF_SYSTEM || proc.vfs.net_stack.socket_domain(sid) == Ok(AF_SYSTEM) {
+                    proc.vfs
+                        .net_stack
+                        .connect_pf_system(sid, &raw)
+                        .map_err(Errno::from_net_error)?;
+                    return Ok(0);
+                }
+                if fam == AF_INET6 {
+                    if addr_len < SockAddrIn6::SIZE {
+                        return Err(Errno::Einval);
+                    }
+                    let sa6 = SockAddrIn6::decode_darwin(&raw[..SockAddrIn6::SIZE])
+                        .map_err(Errno::from_net_error)?;
+                    proc.vfs
+                        .net_stack
+                        .connect_v6(sid, sa6)
+                        .map_err(Errno::from_net_error)?;
+                    return Ok(0);
+                }
+                if addr_len < SockAddrIn::SIZE {
+                    return Err(Errno::Einval);
+                }
+                let sa = SockAddrIn::decode_darwin(&raw[..SockAddrIn::SIZE]).map_err(Errno::from_net_error)?;
                 proc.vfs
                     .net_stack
                     .connect(sid, sa)
@@ -261,6 +338,7 @@ impl XnuSyscallRouter {
                     .net_stack
                     .accept(listen_sid)
                     .map_err(Errno::from_net_error)?;
+                proc.vfs.net_stack.set_socket_owner_pid(peer_sid, proc.pid);
                 let new_fd = proc.fds.lock().alloc_socket_fd(peer_sid)?;
                 if addr_va != 0 {
                     let mut vm = proc.task.vm.lock();
@@ -281,6 +359,32 @@ impl XnuSyscallRouter {
                 let to_va = frame.arg4_r8;
                 let to_len = frame.arg5_r9 as usize;
                 let sid = proc.fds.lock().get_socket_id(fd)?;
+                if proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid) {
+                    let (kbuf, dst6_opt) = {
+                        let mut vm = proc.task.vm.lock();
+                        let b = vm
+                            .read_user_bytes(buf_va, len)
+                            .map_err(Errno::from_kern_return)?;
+                        let d = if to_va != 0 && to_len >= SockAddrIn6::SIZE {
+                            let raw_sa = vm
+                                .read_user_bytes(to_va, SockAddrIn6::SIZE)
+                                .map_err(Errno::from_kern_return)?;
+                            Some(
+                                SockAddrIn6::decode_darwin(&raw_sa)
+                                    .map_err(Errno::from_net_error)?,
+                            )
+                        } else {
+                            None
+                        };
+                        (b, d)
+                    };
+                    let sent = proc
+                        .vfs
+                        .net_stack
+                        .sendto_v6(sid, &kbuf, dst6_opt)
+                        .map_err(Errno::from_net_error)?;
+                    return Ok(sent as i64);
+                }
                 let (kbuf, dst_opt) = {
                     let mut vm = proc.task.vm.lock();
                     let b = vm
@@ -309,7 +413,8 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 let msg_va = frame.arg1_rsi;
                 let sid = proc.fds.lock().get_socket_id(fd)?;
-                let (payload, dst_opt) = {
+                let is_v6 = proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid);
+                let (payload, dst4_opt, dst6_opt, passed_fds) = {
                     let mut vm = proc.task.vm.lock();
                     let mh = vm
                         .read_user_bytes(msg_va, 48)
@@ -320,13 +425,30 @@ impl XnuSyscallRouter {
                     let iovlen =
                         (i32::from_le_bytes(mh[24..28].try_into().unwrap()).max(0) as usize)
                             .min(32);
-                    let dst = if name_va != 0 && namelen >= SockAddrIn::SIZE {
+                    let ctrl_va = u64::from_le_bytes(mh[32..40].try_into().unwrap());
+                    let ctrllen = (u32::from_le_bytes(mh[40..44].try_into().unwrap()) as usize)
+                        .min(4096);
+                    let (dst4, dst6) = if is_v6 && name_va != 0 && namelen >= SockAddrIn6::SIZE {
+                        let raw_sa = vm
+                            .read_user_bytes(name_va, SockAddrIn6::SIZE)
+                            .map_err(Errno::from_kern_return)?;
+                        (
+                            None,
+                            Some(
+                                SockAddrIn6::decode_darwin(&raw_sa)
+                                    .map_err(Errno::from_net_error)?,
+                            ),
+                        )
+                    } else if !is_v6 && name_va != 0 && namelen >= SockAddrIn::SIZE {
                         let raw_sa = vm
                             .read_user_bytes(name_va, SockAddrIn::SIZE)
                             .map_err(Errno::from_kern_return)?;
-                        Some(SockAddrIn::decode_darwin(&raw_sa).map_err(Errno::from_net_error)?)
+                        (
+                            Some(SockAddrIn::decode_darwin(&raw_sa).map_err(Errno::from_net_error)?),
+                            None,
+                        )
                     } else {
-                        None
+                        (None, None)
                     };
                     let raw_iov = vm
                         .read_user_bytes(iov_va, iovlen * 16)
@@ -343,13 +465,57 @@ impl XnuSyscallRouter {
                             );
                         }
                     }
-                    (all, dst)
+                    let mut fds = Vec::new();
+                    if ctrl_va != 0 && ctrllen >= 16 {
+                        if let Ok(raw_ctrl) = vm.read_user_bytes(ctrl_va, ctrllen) {
+                            let mut off = 0usize;
+                            while off + 12 <= raw_ctrl.len() {
+                                let clen =
+                                    u32::from_le_bytes(raw_ctrl[off..off + 4].try_into().unwrap())
+                                        as usize;
+                                if clen < 12 || off + clen > raw_ctrl.len() {
+                                    break;
+                                }
+                                let clevel = i32::from_le_bytes(
+                                    raw_ctrl[off + 4..off + 8].try_into().unwrap(),
+                                );
+                                let ctype = i32::from_le_bytes(
+                                    raw_ctrl[off + 8..off + 12].try_into().unwrap(),
+                                );
+                                if clevel == 0xFFFF && ctype == 1 {
+                                    for chunk in raw_ctrl[off + 12..off + clen].chunks_exact(4) {
+                                        fds.push(i32::from_le_bytes(chunk.try_into().unwrap()));
+                                    }
+                                }
+                                off += (clen + 3) & !3;
+                            }
+                        }
+                    }
+                    (all, dst4, dst6, fds)
                 };
-                let sent = proc
-                    .vfs
-                    .net_stack
-                    .sendto(sid, &payload, dst_opt)
-                    .map_err(Errno::from_net_error)?;
+                if !passed_fds.is_empty() {
+                    if let Some(peer_sid) = proc.vfs.net_stack.connected_peer_socket_id(sid) {
+                        let mut open_files = Vec::with_capacity(passed_fds.len());
+                        {
+                            let fg = proc.fds.lock();
+                            for pfd in passed_fds {
+                                open_files.push(fg.clone_open_file(pfd)?);
+                            }
+                        }
+                        proc.vfs.push_scm_rights(peer_sid, open_files);
+                    }
+                }
+                let sent = if is_v6 {
+                    proc.vfs
+                        .net_stack
+                        .sendto_v6(sid, &payload, dst6_opt)
+                        .map_err(Errno::from_net_error)?
+                } else {
+                    proc.vfs
+                        .net_stack
+                        .sendto(sid, &payload, dst4_opt)
+                        .map_err(Errno::from_net_error)?
+                };
                 pump_hw_network_io();
                 Ok(sent as i64)
             }
@@ -363,6 +529,32 @@ impl XnuSyscallRouter {
                 let fromlen_va = frame.arg5_r9;
                 let sid = proc.fds.lock().get_socket_id(fd)?;
                 let mut kbuf = vec![0u8; len];
+                if proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid) {
+                    let (n, peer6_opt) = proc
+                        .vfs
+                        .net_stack
+                        .recvfrom_v6(sid, &mut kbuf)
+                        .map_err(Errno::from_net_error)?;
+                    let mut vm = proc.task.vm.lock();
+                    if n > 0 {
+                        vm.write_user_bytes(buf_va, &kbuf[..n])
+                            .map_err(Errno::from_kern_return)?;
+                    }
+                    if from_va != 0 {
+                        if let Some((peer6, _)) = peer6_opt {
+                            vm.write_user_bytes(from_va, &peer6.encode_darwin())
+                                .map_err(Errno::from_kern_return)?;
+                            if fromlen_va != 0 {
+                                vm.write_user_bytes(
+                                    fromlen_va,
+                                    &(SockAddrIn6::SIZE as u32).to_le_bytes(),
+                                )
+                                .map_err(Errno::from_kern_return)?;
+                            }
+                        }
+                    }
+                    return Ok(n as i64);
+                }
                 let (n, peer_opt) = recvfrom_blocking_aware(proc, fd, sid, &mut kbuf, is_native)?;
                 let mut vm = proc.task.vm.lock();
                 if n > 0 {
@@ -390,7 +582,8 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 let msg_va = frame.arg1_rsi;
                 let sid = proc.fds.lock().get_socket_id(fd)?;
-                let (name_va, namelen, iovs) = {
+                let is_v6 = proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid);
+                let (name_va, namelen, ctrl_va, ctrllen, iovs) = {
                     let mut vm = proc.task.vm.lock();
                     let mh = vm
                         .read_user_bytes(msg_va, 48)
@@ -401,6 +594,9 @@ impl XnuSyscallRouter {
                     let iovlen =
                         (i32::from_le_bytes(mh[24..28].try_into().unwrap()).max(0) as usize)
                             .min(32);
+                    let c_va = u64::from_le_bytes(mh[32..40].try_into().unwrap());
+                    let c_ln = (u32::from_le_bytes(mh[40..44].try_into().unwrap()) as usize)
+                        .min(4096);
                     let raw_iov = vm
                         .read_user_bytes(iov_va, iovlen * 16)
                         .map_err(Errno::from_kern_return)?;
@@ -413,10 +609,79 @@ impl XnuSyscallRouter {
                         total_cap = total_cap.saturating_add(b_ln);
                         list.push((b_va, b_ln));
                     }
-                    (n_va, n_ln, (list, total_cap.min(65536)))
+                    (n_va, n_ln, c_va, c_ln, (list, total_cap.min(65536)))
                 };
                 let mut kbuf = vec![0u8; iovs.1];
+                if is_v6 {
+                    let (n, peer6_opt) = proc
+                        .vfs
+                        .net_stack
+                        .recvfrom_v6(sid, &mut kbuf)
+                        .map_err(Errno::from_net_error)?;
+                    let mut vm = proc.task.vm.lock();
+                    let mut pos = 0usize;
+                    for (b_va, b_ln) in iovs.0 {
+                        if pos >= n {
+                            break;
+                        }
+                        let take = (n - pos).min(b_ln);
+                        if take > 0 {
+                            vm.write_user_bytes(b_va, &kbuf[pos..pos + take])
+                                .map_err(Errno::from_kern_return)?;
+                            pos += take;
+                        }
+                    }
+                    if name_va != 0 && namelen >= SockAddrIn6::SIZE {
+                        if let Some((peer6, _)) = peer6_opt {
+                            vm.write_user_bytes(name_va, &peer6.encode_darwin())
+                                .map_err(Errno::from_kern_return)?;
+                            vm.write_user_bytes(
+                                msg_va + 8,
+                                &(SockAddrIn6::SIZE as u32).to_le_bytes(),
+                            )
+                            .map_err(Errno::from_kern_return)?;
+                        }
+                    }
+                    let mut written_ctrl = 0u32;
+                    if ctrl_va != 0 && ctrllen >= 16 {
+                        let (addr6, if_idx) = peer6_opt
+                            .map(|(p, idx)| (p.addr, idx))
+                            .unwrap_or((SockAddrIn6::LOOPBACK_ADDR, 1));
+                        let cmsgs =
+                            rxnu_net::encode_darwin_ipv6_pktinfo_hoplimit_cmsgs(addr6, if_idx);
+                        let mut fit = 0usize;
+                        while fit + 12 <= cmsgs.len() {
+                            let cl =
+                                u32::from_le_bytes(cmsgs[fit..fit + 4].try_into().unwrap()) as usize;
+                            let aligned = (cl + 3) & !3;
+                            if cl < 12 || fit + aligned > ctrllen || fit + cl > cmsgs.len() {
+                                break;
+                            }
+                            fit += aligned;
+                        }
+                        if fit > 0 {
+                            vm.write_user_bytes(ctrl_va, &cmsgs[..fit])
+                                .map_err(Errno::from_kern_return)?;
+                            written_ctrl = fit as u32;
+                        }
+                    }
+                    let _ = vm.write_user_bytes(msg_va + 40, &written_ctrl.to_le_bytes());
+                    let _ = vm.write_user_bytes(msg_va + 44, &0i32.to_le_bytes());
+                    return Ok(n as i64);
+                }
+
                 let (n, peer_opt) = recvfrom_blocking_aware(proc, fd, sid, &mut kbuf, is_native)?;
+                let mut new_fds = Vec::new();
+                if n > 0 && ctrl_va != 0 && ctrllen >= 16 {
+                    if let Some(files) = proc.vfs.pop_scm_rights(sid) {
+                        let mut fg = proc.fds.lock();
+                        for f in files {
+                            if let Ok(nfd) = fg.install_open_file(f, false) {
+                                new_fds.push(nfd);
+                            }
+                        }
+                    }
+                }
                 let mut vm = proc.task.vm.lock();
                 let mut pos = 0usize;
                 for (b_va, b_ln) in iovs.0 {
@@ -441,8 +706,22 @@ impl XnuSyscallRouter {
                         .map_err(Errno::from_kern_return)?;
                     }
                 }
-                let _ = vm.write_user_bytes(msg_va + 40, &0u32.to_le_bytes()); // msg_controllen = 0
-                let _ = vm.write_user_bytes(msg_va + 44, &0i32.to_le_bytes()); // msg_flags = 0
+                let mut written_ctrl = 0u32;
+                let clen = 12 + 4 * new_fds.len();
+                if !new_fds.is_empty() && ctrl_va != 0 && clen <= ctrllen {
+                    let mut cbuf = Vec::with_capacity(clen);
+                    cbuf.extend_from_slice(&(clen as u32).to_le_bytes());
+                    cbuf.extend_from_slice(&0xFFFFi32.to_le_bytes()); // SOL_SOCKET
+                    cbuf.extend_from_slice(&1i32.to_le_bytes()); // SCM_RIGHTS
+                    for nfd in new_fds {
+                        cbuf.extend_from_slice(&nfd.to_le_bytes());
+                    }
+                    vm.write_user_bytes(ctrl_va, &cbuf)
+                        .map_err(Errno::from_kern_return)?;
+                    written_ctrl = clen as u32;
+                }
+                let _ = vm.write_user_bytes(msg_va + 40, &written_ctrl.to_le_bytes());
+                let _ = vm.write_user_bytes(msg_va + 44, &0i32.to_le_bytes());
                 Ok(n as i64)
             }
 

@@ -1,9 +1,10 @@
-//! Stage M28–M35 — Apple `libpthread` `ksyn_wait_queue` Kernel Synchronization Engine
+//! Stage M28–M44 — Apple `libpthread` `ksyn_wait_queue` Kernel Synchronization Engine
 //! (`#301..#312` `psynch_mutex*`, `psynch_cv*`, `psynch_rw_*`) & `#367/#368` Multi-Core `workq` Pool.
 
 use crate::errno::{BsdResult, Errno};
 use crate::psynch_consts::*;
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rxnu_hal::sync::IrqSpinLock;
 
@@ -102,19 +103,76 @@ impl PsynchTable {
         (mgen & PTHRW_COUNT_MASK) | low_bits
     }
 
-    /// Enqueues `tid` as a blocked mutex waiter when contended in multi-core mode.
-    pub fn enqueue_mutex_waiter(&self, uaddr: u64, mgen: u32, tid: u64) -> bool {
+    /// Enqueues `tid` as a blocked mutex waiter when contended in multi-thread mode.
+    /// Returns `(should_block, updatebits)`.
+    pub fn enqueue_mutex_waiter(&self, uaddr: u64, mgen: u32, ugen: u32, tid: u64) -> (bool, u32) {
+        self.mutex_waits.fetch_add(1, Ordering::AcqRel);
         let mut g = self.queues.lock();
         let q = g.entry(uaddr).or_default();
         q.lseq = mgen & PTHRW_COUNT_MASK;
+        q.useq = ugen & PTHRW_COUNT_MASK;
         if q.preposts > 0 {
             q.preposts -= 1;
-            return false;
+            let bits = (mgen & PTHRW_COUNT_MASK)
+                | if q.waiters.is_empty() {
+                    PTH_RWL_KBIT
+                } else {
+                    PTH_RWL_KBIT | PTH_RWL_EBIT
+                };
+            return (false, bits);
         }
         if !q.waiters.contains(&tid) {
             q.waiters.push_back(tid);
         }
-        true
+        let bits = (mgen & PTHRW_COUNT_MASK) | PTH_RWL_KBIT;
+        (true, bits)
+    }
+
+    pub fn remove_waiter(&self, uaddr: u64, tid: u64) {
+        let mut g = self.queues.lock();
+        if let Some(q) = g.get_mut(&uaddr) {
+            q.waiters.retain(|&w| w != tid);
+        }
+    }
+
+    pub fn pop_next_waiter(&self, uaddr: u64) -> Option<u64> {
+        let mut g = self.queues.lock();
+        g.get_mut(&uaddr).and_then(|q| q.waiters.pop_front())
+    }
+
+    pub fn drain_all_waiters(&self, uaddr: u64) -> Vec<u64> {
+        let mut g = self.queues.lock();
+        match g.get_mut(&uaddr) {
+            Some(q) => q.waiters.drain(..).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn record_prepost(&self, uaddr: u64) {
+        let mut g = self.queues.lock();
+        let q = g.entry(uaddr).or_default();
+        q.preposts = q.preposts.saturating_add(1).min(64);
+    }
+
+    pub fn note_mutex_drop_seq(&self, uaddr: u64, mgen: u32, ugen: u32) -> u32 {
+        self.mutex_drops.fetch_add(1, Ordering::AcqRel);
+        let mut g = self.queues.lock();
+        let q = g.entry(uaddr).or_default();
+        let next_u = if ugen != 0 {
+            ugen & PTHRW_COUNT_MASK
+        } else {
+            (mgen & PTHRW_COUNT_MASK).wrapping_add(PTHRW_INC)
+        };
+        q.useq = next_u;
+        if q.waiters.len() <= 1 {
+            next_u | PTH_RWL_KBIT
+        } else {
+            next_u | PTH_RWL_KBIT | PTH_RWL_EBIT
+        }
+    }
+
+    pub fn note_cv_signal(&self) {
+        self.cv_signals.fetch_add(1, Ordering::AcqRel);
     }
 
     /// `#302 __psynch_mutexdrop(mutex, mgen, ugen, tid, flags)`

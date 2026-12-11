@@ -1,9 +1,48 @@
-//! Extended `FdTable` Descriptor Metadata (`stat_fd_ex`, `stat_fd`, `is_oslog_fd`) &
+//! Extended `FdTable` Descriptor Metadata (`stat_fd_ex`, `stat_fd`, `SCM_RIGHTS` FD-passing) &
 //! Hardware Network Bridge Hooks (`pump_hw_network_io`, `query_hw_ifconfig`, `execute_hw_ping`).
 
 use super::*;
+use alloc::collections::VecDeque;
+
+impl RamFs {
+    /// Enqueues `SCM_RIGHTS` (`SOL_SOCKET = 0xFFFF`, `SCM_RIGHTS = 1`) open file handles
+    /// onto `peer_sid` so cross-process `recvmsg()` (`sshd` `mm_send_fd`/`mm_receive_fd`) installs them!
+    pub fn push_scm_rights(&self, peer_sid: u32, files: Vec<Arc<OpenFile>>) {
+        if !files.is_empty() {
+            self.scm_rights_queues
+                .lock()
+                .entry(peer_sid)
+                .or_insert_with(VecDeque::new)
+                .push_back(files);
+        }
+    }
+
+    pub fn pop_scm_rights(&self, sid: u32) -> Option<Vec<Arc<OpenFile>>> {
+        let mut g = self.scm_rights_queues.lock();
+        let q = g.get_mut(&sid)?;
+        let res = q.pop_front();
+        if q.is_empty() {
+            g.remove(&sid);
+        }
+        res
+    }
+}
 
 impl FdTable {
+    pub fn clone_open_file(&self, fd: i32) -> BsdResult<Arc<OpenFile>> {
+        Ok(Arc::clone(&self.table.get(&fd).ok_or(Errno::Ebadf)?.file))
+    }
+
+    pub fn install_open_file(&mut self, file: Arc<OpenFile>, cloexec: bool) -> BsdResult<i32> {
+        for cand in 0..4096i32 {
+            if !self.table.contains_key(&cand) {
+                self.table.insert(cand, FdEntry::new(file, cloexec));
+                return Ok(cand);
+            }
+        }
+        Err(Errno::Emfile)
+    }
+
     pub fn get_disk_device(&self, fd: i32) -> Option<Arc<super::disk_dev::VirtualDiskDevice>> {
         match &self.table.get(&fd)?.file.entry {
             VfsEntry::DiskDevice(d) => Some(Arc::clone(d)),

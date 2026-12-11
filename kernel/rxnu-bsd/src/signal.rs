@@ -286,6 +286,16 @@ impl SignalTable {
         Ok(())
     }
 
+    pub fn pop_sigwait_pending(&mut self, wait_mask: u32) -> Option<u32> {
+        let matched = self.pending_mask & wait_mask;
+        if matched == 0 {
+            return None;
+        }
+        let sig = matched.trailing_zeros() + 1;
+        self.pending_mask &= !sig_bit(sig);
+        Some(sig)
+    }
+
     #[inline]
     pub fn has_deliverable_signal(&self) -> bool {
         let eff_blocked = self.blocked_mask & !UNBLOCKABLE_SIG_MASK;

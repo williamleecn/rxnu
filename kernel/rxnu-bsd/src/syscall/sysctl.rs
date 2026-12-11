@@ -1,5 +1,6 @@
 //! Darwin 144-byte `stat64`, 648-byte `kinfo_proc` & `sysctl` MIB Evaluators
-//! (including macOS 15.2 `BaseSystem` `/sbin/launchd`, `logd` `bootsessionuuid`, & `libsystem_darwin` `os_variant` MIBs).
+//! (including macOS 15.2 `BaseSystem` `/sbin/launchd`, `logd` `bootsessionuuid`,
+//! `libsystem_darwin` `os_variant`, & `net.inet.{tcp,udp,raw}.pcblist_n` MIBs).
 
 use super::*;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -116,6 +117,22 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         | "kern.willshutdown"
         | "kern.willuserspacereboot"
         | "kern.darkboot" => Some(&[1, 104]),
+        "net.inet.ip.forwarding" => Some(&[4, 2, 0, 1]),
+        "net.inet.raw.pcblist_n" | "net.inet.raw.pcblist64" | "net.inet.raw.pcblist" => {
+            Some(&[4, 2, 0, 301])
+        }
+        "net.inet.ip.stats" => Some(&[4, 2, 0, 302]),
+        "net.inet.tcp.pcblist_n" | "net.inet.tcp.pcblist64" | "net.inet.tcp.pcblist" => {
+            Some(&[4, 2, 6, 301])
+        }
+        "net.inet.tcp.stats" => Some(&[4, 2, 6, 302]),
+        "net.inet.udp.pcblist_n" | "net.inet.udp.pcblist64" | "net.inet.udp.pcblist" => {
+            Some(&[4, 2, 17, 301])
+        }
+        "net.inet.udp.stats" => Some(&[4, 2, 17, 302]),
+        "net.inet6.ip6.forwarding" => Some(&[4, 30, 0, 1]),
+        "net.inet6.ip6.stats" => Some(&[4, 30, 0, 302]),
+        "net.inet6.icmp6.stats" => Some(&[4, 30, 58, 302]),
         "hw.machine" => Some(&[6, 1]),
         "hw.model" | "hw.target" | "hw.product" => Some(&[6, 2]),
         "hw.ncpu" => Some(&[6, 3]),
@@ -195,7 +212,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v7.3.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v7.4.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -250,8 +267,6 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 105) => Ok((SYSCTL_SINGLE_USER_MODE.load(Ordering::Acquire).to_le_bytes().to_vec(), true)),
         (1, 106) => Ok((1i32.to_le_bytes().to_vec(), true)),
         (1, 107) => Ok((b"\0".to_vec(), false)),
-        // `kern.osvariant_status` (`xnu/bsd/kern/kern_sysctl.c` & `libsystem_darwin` `os_variant`):
-        // Bit 28..31 `OSVP_INITIALIZED`, Bit 4 `OS_VARIANT_BASE_SYSTEM` when HFS+ BaseSystem is mounted!
         (1, 108) => {
             let status = SYSCTL_OSVARIANT_STATUS.load(Ordering::Acquire);
             Ok((status.to_le_bytes().to_vec(), true))
@@ -286,6 +301,19 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             Ok((b, false))
         }
         (3, 1) => Ok((proc.vfs.format_df_table(), false)),
+        // `CTL_NET` (`4`), `PF_INET` (`2`): `pcblist_n` (`301`), `stats` (`302`), `ip.forwarding` (`1`)
+        (4, 2) => {
+            let proto = mib.get(2).copied().unwrap_or(0);
+            let leaf = mib.get(3).copied().unwrap_or(0);
+            match (proto, leaf) {
+                (6, 301) => Ok((proc.vfs.net_stack.encode_pcblist_n(rxnu_net::IPPROTO_TCP), false)),
+                (17, 301) => Ok((proc.vfs.net_stack.encode_pcblist_n(rxnu_net::IPPROTO_UDP), false)),
+                (0, 301) => Ok((proc.vfs.net_stack.encode_pcblist_n(rxnu_net::IPPROTO_ICMP), false)),
+                (6, 302) | (17, 302) | (0, 302) => Ok((vec![0u8; 512], false)),
+                (0, 1) => Ok((0i32.to_le_bytes().to_vec(), true)),
+                _ => Err(Errno::Enoent),
+            }
+        }
         (4, 17) => {
             if !is_native && mib.len() == 2 {
                 Ok((query_hw_ifconfig(), false))
@@ -308,6 +336,15 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             b.extend_from_slice(&ok.to_le_bytes());
             b.extend_from_slice(&rtt_us.to_le_bytes());
             Ok((b, false))
+        }
+        // `CTL_NET` (`4`), `PF_INET6` (`30`): `ip6.forwarding` (`1`), `ip6.stats` / `icmp6.stats` (`302`)
+        (4, 30) => {
+            let leaf = mib.get(3).copied().unwrap_or(0);
+            match leaf {
+                1 => Ok((0i32.to_le_bytes().to_vec(), true)),
+                302 => Ok((vec![0u8; 512], false)),
+                _ => Err(Errno::Enoent),
+            }
         }
         (6, 1) => Ok((b"x86_64\0".to_vec(), false)),
         (6, 2) => Ok((b"MacPro7,1\0".to_vec(), false)),

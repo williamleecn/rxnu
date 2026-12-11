@@ -1,7 +1,7 @@
 //! `rxnu-bsd::sched` — 100% `#![forbid(unsafe_code)]` Hardware-Preemptive Multi-Process & Multi-Thread Scheduler
 //! supporting `#PF` Demand Paging / CoW, user-mode CPU exception isolation, stackless blocking I/O & `kevent`
 //! rescheduling, `ppid`-scoped `wait4`/`waitid`, true `monotonic_ns()` deadline sleep (`hlt`), `bsdthread`,
-//! `workq` / `workloop` upcalls (`workq_sched`), and `ulock`!
+//! `workq` / `workloop` upcalls (`workq_sched`), `psynch`, and `ulock`!
 
 use crate::commpage::update_global_commpage_preempt_ticks;
 use crate::errno::Errno;
@@ -56,6 +56,11 @@ pub enum SchedProcState {
     },
     BlockedSemaphore {
         sem_kuid: u64,
+        deadline_ns: Option<u64>,
+    },
+    BlockedPsynch {
+        is_cv: bool,
+        uaddr: u64,
         deadline_ns: Option<u64>,
     },
     BlockedWorkloopSync {
@@ -163,6 +168,18 @@ impl SchedulerInner {
                         }
                     }
                 }
+                SchedProcState::BlockedPsynch {
+                    is_cv: true,
+                    uaddr,
+                    deadline_ns: Some(deadline),
+                } => {
+                    if now_ns >= deadline {
+                        t.proc.psynch.remove_waiter(uaddr, t.tid);
+                        t.ctx.rax = Errno::Etimedout.code() as u64;
+                        t.ctx.rflags |= 1u64;
+                        t.state = SchedProcState::Ready;
+                    }
+                }
                 SchedProcState::BlockedWorkloopSync {
                     wl_id,
                     waiter_ident,
@@ -218,6 +235,11 @@ impl SchedulerInner {
                     ..
                 } => Some((i, d)),
                 SchedProcState::BlockedSemaphore {
+                    deadline_ns: Some(d),
+                    ..
+                } => Some((i, d)),
+                SchedProcState::BlockedPsynch {
+                    is_cv: true,
                     deadline_ns: Some(d),
                     ..
                 } => Some((i, d)),
@@ -328,6 +350,11 @@ impl SchedulerInner {
                     ..
                 } => Some((i, d)),
                 SchedProcState::BlockedSemaphore {
+                    deadline_ns: Some(d),
+                    ..
+                } => Some((i, d)),
+                SchedProcState::BlockedPsynch {
+                    is_cv: true,
                     deadline_ns: Some(d),
                     ..
                 } => Some((i, d)),

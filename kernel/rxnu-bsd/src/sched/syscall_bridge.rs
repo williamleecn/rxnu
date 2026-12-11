@@ -2,7 +2,7 @@
 
 use super::*;
 
-use super::wait_sig::{handle_mach_semaphore_trap, handle_ulock_wait, handle_ulock_wake, suspend_or_short_spin_restart};
+use super::wait_sig::{handle_mach_semaphore_trap, handle_psynch_trap, handle_ulock_wait, handle_ulock_wake, signal_bsdthread_terminate_sem, suspend_or_short_spin_restart};
 
 pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     let decoded = decode_xnu_syscall(frame.raw_rax);
@@ -39,6 +39,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                         .lock()
                         .unmap_range(freeaddr & !0xFFFu64, freesize);
                 }
+                signal_bsdthread_terminate_sem(&proc, frame.arg3_r10 as u32);
                 if kport != 0 {
                     let _ = proc
                         .task
@@ -708,6 +709,9 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         XnuSyscall::UnixBsd(SYS_ULOCK_WAKE) => {
             return handle_ulock_wake(frame);
         }
+        XnuSyscall::UnixBsd(num @ 301..=305) => {
+            return handle_psynch_trap(num, frame);
+        }
         XnuSyscall::MachTrap(num @ 33..=39) => {
             return handle_mach_semaphore_trap(num, frame);
         }
@@ -740,6 +744,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 | crate::syscall::SYS_KEVENT64
                 | crate::syscall::SYS_WORKQ_OPEN
                 | crate::syscall::SYS_KILL
+                | crate::syscall::SYS_PTHREAD_KILL
                 | crate::syscall::SYS_WRITE
                 | crate::syscall::SYS_WRITE_NOCANCEL
                 | crate::syscall::SYS_WRITEV
@@ -748,6 +753,8 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 | crate::syscall::SYS_SENDTO_NOCANCEL
                 | crate::syscall::SYS_SENDMSG
                 | crate::syscall::SYS_SENDMSG_NOCANCEL
+                | crate::syscall::SYS_CONNECT
+                | crate::syscall::SYS_CONNECT_NOCANCEL
                 | crate::syscall::SYS_CLOSE
                 | crate::syscall::SYS_CLOSE_NOCANCEL
         )
@@ -891,6 +898,23 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                     return suspend_or_short_spin_restart(&rcv_only_frame, &proc, 1_000_000);
                 }
             }
+        }
+    }
+
+    if matches!(
+        decoded,
+        XnuSyscall::UnixBsd(crate::syscall::SYS_SIGWAIT | crate::syscall::SYS_SIGWAIT_NOCANCEL)
+    ) && matches!(act, SyscallAction::ReturnBsdError(code) if code == Errno::Eagain.code())
+    {
+        let now = monotonic_ns();
+        let eff_dl = existing_dl.unwrap_or_else(|| now.saturating_add(3_600_000_000_000));
+        if now < eff_dl {
+            if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                sched.stats.bsd_syscalls += local.bsd_syscalls;
+                let cur = sched.current_idx;
+                sched.tasks[cur].io_wait_deadline_ns = Some(eff_dl);
+            }
+            return suspend_or_short_spin_restart(frame, &proc, 1_000_000);
         }
     }
 

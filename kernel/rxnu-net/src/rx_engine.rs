@@ -205,10 +205,15 @@ impl NetStack {
             addr.port = g.ephemeral_port;
             g.ephemeral_port = g.ephemeral_port.wrapping_add(1);
         }
+        let sock_domain = g
+            .sockets
+            .get(&sid)
+            .ok_or(NetError::BadDescriptor)?
+            .domain;
         let conflict = g
             .sockets
             .values()
-            .any(|s| s.local == Some(addr) && s.tcp_state == TcpState::Listen);
+            .any(|s| s.domain == sock_domain && s.local == Some(addr) && s.tcp_state == TcpState::Listen);
         if conflict {
             return Err(NetError::AddrInUse);
         }

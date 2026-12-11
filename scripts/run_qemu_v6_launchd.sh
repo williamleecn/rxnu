@@ -38,7 +38,7 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v7.3.0 (M43) Kernel ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v7.4.0 (M44) Kernel ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
@@ -107,7 +107,25 @@ EXT
         -CAcreateserial -out "${TLS_DIR}/server.pem" -days 2 -sha256 -extfile "${TLS_DIR}/server.ext" 2>/dev/null
 
     python3 - "${TLS_DIR}" << 'PYEOF' &
-import http.server, ssl, sys, threading
+import http.server, socket, ssl, sys, threading
+
+def serve_udp_dns():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 15353))
+    while True:
+        data, addr = s.recvfrom(512)
+        if len(data) < 12:
+            continue
+        qend = 12
+        while qend < len(data) and data[qend] != 0:
+            qend += 1 + data[qend]
+        qend = min(len(data), qend + 5)
+        hdr = data[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
+        ans = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x03\x2c"
+        s.sendto(hdr + data[12:qend] + ans, addr)
+
+threading.Thread(target=serve_udp_dns, daemon=True).start()
 
 tls_dir = sys.argv[1]
 with open(f"{tls_dir}/ca.pem", "rb") as f:
@@ -235,6 +253,12 @@ echo "=== [M43-CHECK 9] IOStorageFamily, diskarbitrationd, diskutil, gpt, lsof &
 echo "DA_PID=$(/bin/cat /private/var/run/diskarbitrationd.pid)"
 /usr/sbin/diskutil info / && echo "M43_DISKUTIL_INFO_EXIT=$?"
 /usr/sbin/diskutil list && echo "M43_DISKUTIL_LIST_EXIT=$?"
+echo "=== [M44-CHECK 10] Dual-Stack IPv6 (ping6 ::1), netstat PCB/Routes, UDP DNS (dig) & Live SSH Port 22 ==="
+/sbin/ping6 -c 1 ::1 && echo "M44_PING6_EXIT=$?"
+/usr/sbin/netstat -rn | /usr/bin/head -n 18
+/usr/sbin/netstat -an -p tcp
+/usr/bin/dig @10.0.3.2 -p 15353 rxnu-m44.test +short && echo "M44_DIG_EXIT=$?"
+/usr/bin/ssh -n -T -p 22 -i /private/var/root/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/tmp/known_hosts -o BatchMode=yes root@127.0.0.1 'echo RXNU_M44_LIVE_SSH_PORT22_OK' && echo "M44_SSH_EXIT=$?"
 echo "=== [V6-ALL-CHECKS-PASSED] Halting System via /sbin/reboot -q ==="
 /sbin/reboot -q
 GUEST_CMDS
@@ -302,6 +326,12 @@ GUEST_CMDS
         "Device Node:               /dev/disk0s2" \
         "M43_DISKUTIL_INFO_EXIT=0" \
         "M43_DISKUTIL_LIST_EXIT=0" \
+        "inet6 ::1 prefixlen 128" \
+        "M44_PING6_EXIT=0" \
+        "10.0.3.44" \
+        "M44_DIG_EXIT=0" \
+        "RXNU_M44_LIVE_SSH_PORT22_OK" \
+        "M44_SSH_EXIT=0" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -314,6 +344,10 @@ GUEST_CMDS
     fi
     if grep -q "can't obtain state" "${OUT_LOG}"; then
         echo "ERROR: Unexpected ioreg MIG 2856 state failure!" >&2
+        exit 1
+    fi
+    if grep -qE "SIOCGIFCLAT46ADDR|SIOCGIFINFO_IN6|SIOCGIFNAT64PREFIX" "${OUT_LOG}"; then
+        echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
     echo "=== ALL V6 LIVE LAUNCHD + SHELL + CURL HTTPS TLS 1.3 CHECKS VERIFIED! ==="

@@ -1,5 +1,5 @@
-//! Stage M37 (`v6.2.0`) — Darwin `CTL_SYSCTL` (`[0, 1..4]`) Tree Introspection (`sysctl -a`,
-//! `sysctl.name`, `sysctl.next`, `sysctl.name2oid`, `sysctl.oidfmt`) & `CTL_NET` `PF_ROUTE` Hook
+//! Stage M37 (`v6.2.0`) & Stage M44 (`v7.4.0`) — Darwin `CTL_SYSCTL` (`[0, 1..4]`) Tree Introspection
+//! (`sysctl -a`, `sysctl.name`, `sysctl.next`, `sysctl.name2oid`, `sysctl.oidfmt`) & `CTL_NET` Leaf OIDs
 //! (`xnu/bsd/kern/kern_newsysctl.c`, `xnu/bsd/sys/sysctl.h`).
 
 use super::*;
@@ -55,6 +55,11 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[1, 119], name: "kern.monotonicclock_usecs", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
     SysctlOidMeta { mib: &[1, 120], name: "kern.monotonicclock", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
     SysctlOidMeta { mib: &[1, 123], name: "kern.oslog_ring", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[4, 2, 0, 1], name: "net.inet.ip.forwarding", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[4, 2, 0, 301], name: "net.inet.raw.pcblist_n", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,xinpcb_n" },
+    SysctlOidMeta { mib: &[4, 2, 6, 301], name: "net.inet.tcp.pcblist_n", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,xinpcb_n" },
+    SysctlOidMeta { mib: &[4, 2, 17, 301], name: "net.inet.udp.pcblist_n", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,xinpcb_n" },
+    SysctlOidMeta { mib: &[4, 30, 0, 1], name: "net.inet6.ip6.forwarding", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[6, 1], name: "hw.machine", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 2], name: "hw.model", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 3], name: "hw.ncpu", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
@@ -104,7 +109,6 @@ pub(super) fn try_handle_ctl_sysctl_meta(
     let sub = mib[1];
     let target = &mib[2..];
     match sub {
-        // `sysctl.name` (`[0, 1, oid...]`): MIB -> ASCII name
         1 => {
             if target.is_empty() {
                 return Some(Err(Errno::Enoent));
@@ -123,12 +127,10 @@ pub(super) fn try_handle_ctl_sysctl_meta(
             }
             Some(Err(Errno::Enoent))
         }
-        // `sysctl.next` (`[0, 2, oid...]`): lexicographical next leaf OID for `/usr/sbin/sysctl -a`!
         2 => {
             let next_opt = if target.is_empty() || target == [1] {
                 SORTED_SYSCTL_LEAF_OIDS.first()
             } else if target.len() == 1 {
-                // Starting at top-level node `[N]`: first OID with `e.mib[0] >= N`!
                 SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib[0] >= target[0])
             } else {
                 SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib > target)
@@ -148,7 +150,6 @@ pub(super) fn try_handle_ctl_sysctl_meta(
                 false,
             ))
         }
-        // `sysctl.oidfmt` (`[0, 4, oid...]`): `u32 oid_kind` + NUL-terminated format string
         4 => {
             if let Some(ent) = SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib == target) {
                 let mut out = Vec::with_capacity(4 + ent.fmt.len() + 1);
@@ -165,7 +166,6 @@ pub(super) fn try_handle_ctl_sysctl_meta(
             }
             Some(Err(Errno::Enoent))
         }
-        // `sysctl.oiddescr` (`[0, 5, oid...]`): empty NUL description
         5 => Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, b"\0", false)),
         _ => None,
     }
