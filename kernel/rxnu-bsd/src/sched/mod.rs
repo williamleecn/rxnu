@@ -86,6 +86,7 @@ pub struct ScheduledProcess {
     pub preemptions_taken: u64,
     pub syscalls_made: u64,
     pub io_wait_deadline_ns: Option<u64>,
+    pub sleep_is_post_syscall: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -148,7 +149,13 @@ impl SchedulerInner {
         for t in &mut self.tasks {
             match t.state {
                 SchedProcState::SleepingUntilNs(deadline) => {
-                    if now_ns >= deadline || t.proc.signals.lock().has_deliverable_signal() {
+                    let sig_ready = t.proc.signals.lock().has_deliverable_signal();
+                    if now_ns >= deadline || sig_ready {
+                        if t.sleep_is_post_syscall && sig_ready && now_ns < deadline {
+                            t.ctx.rax = Errno::Eintr.code() as u64;
+                            t.ctx.rflags |= 1u64;
+                        }
+                        t.sleep_is_post_syscall = false;
                         t.state = SchedProcState::Ready;
                     }
                 }
@@ -217,8 +224,47 @@ impl SchedulerInner {
         }
     }
 
+    fn activate_ready_task_with_signals(&mut self, next_idx: usize, prev_idx: usize) -> PreemptDecision {
+        self.tasks[next_idx].state = SchedProcState::Running;
+        self.current_idx = next_idx;
+        if next_idx != prev_idx {
+            self.context_switches += 1;
+        }
+        let proc = Arc::clone(&self.tasks[next_idx].proc);
+        let disp_opt = proc.signals.lock().take_next_disposition();
+        if let Some(disp) = disp_opt {
+            match disp {
+                SignalDisposition::InvokeHandler { sig, action } => {
+                    let saved = self.tasks[next_idx].ctx;
+                    if let Some(mut sig_ctx) =
+                        build_ring3_signal_handler_context(&proc, sig, &action, saved)
+                    {
+                        sig_ctx.rflags |= 0x200;
+                        self.tasks[next_idx].ctx = sig_ctx;
+                        return PreemptDecision::SwitchTo(sig_ctx);
+                    }
+                }
+                SignalDisposition::TerminateDefault { sig } => {
+                    return match self.terminate_current_entry(-(sig as i32), true) {
+                        SyscallAction::SwitchToRing3Context(n) => PreemptDecision::SwitchTo(n),
+                        SyscallAction::ExitRing3Session(rc) => PreemptDecision::FinishSchedulerLoop(rc),
+                        _ => PreemptDecision::FinishSchedulerLoop(-(sig as i64)),
+                    };
+                }
+            }
+        }
+        if next_idx != prev_idx {
+            PreemptDecision::SwitchTo(self.tasks[next_idx].ctx)
+        } else {
+            PreemptDecision::ContinueCurrent
+        }
+    }
+
     pub(crate) fn next_ready_or_wake_sleeper_after(&mut self, from: usize) -> Option<usize> {
         pump_hw_network_io();
+        if let Some(first) = self.tasks.first() {
+            let _ = first.proc.vfs.poll_console_serial_rx();
+        }
         self.wake_expired_sleepers(monotonic_ns());
         let _ = self.pump_all_workqueues();
         if let Some(idx) = self.next_ready_after(from) {
@@ -253,15 +299,14 @@ impl SchedulerInner {
             let wait_until = deadline.min(wq_dl);
             while monotonic_ns() < wait_until {
                 pump_hw_network_io();
+                let _ = self.tasks[sleep_idx].proc.vfs.poll_console_serial_rx();
                 if self.pump_all_workqueues() > 0 {
                     break;
                 }
-                if self.tasks[sleep_idx]
-                    .proc
-                    .signals
-                    .lock()
-                    .has_deliverable_signal()
-                {
+                if self.tasks.iter().any(|t| {
+                    matches!(t.state, SchedProcState::SleepingUntilNs(_))
+                        && t.proc.signals.lock().has_deliverable_signal()
+                }) {
                     break;
                 }
                 core::hint::spin_loop();
@@ -285,6 +330,9 @@ impl SchedulerInner {
         self.timer_ticks += 1;
         update_global_commpage_preempt_ticks(self.timer_ticks);
         pump_hw_network_io();
+        if let Some(first) = self.tasks.first() {
+            let _ = first.proc.vfs.poll_console_serial_rx();
+        }
 
         if self.tasks.is_empty() {
             return PreemptDecision::FinishSchedulerLoop(0);
@@ -329,14 +377,7 @@ impl SchedulerInner {
         }
 
         if let Some(next_idx) = self.next_ready_after(cur) {
-            self.tasks[next_idx].state = SchedProcState::Running;
-            self.current_idx = next_idx;
-            if next_idx != cur {
-                self.context_switches += 1;
-                return PreemptDecision::SwitchTo(self.tasks[next_idx].ctx);
-            } else {
-                return PreemptDecision::ContinueCurrent;
-            }
+            return self.activate_ready_task_with_signals(next_idx, cur);
         }
 
         if let Some((sleep_idx, deadline)) = self
@@ -368,15 +409,14 @@ impl SchedulerInner {
             let wait_until = deadline.min(wq_dl);
             while monotonic_ns() < wait_until {
                 pump_hw_network_io();
+                let _ = self.tasks[sleep_idx].proc.vfs.poll_console_serial_rx();
                 if self.pump_all_workqueues() > 0 {
                     break;
                 }
-                if self.tasks[sleep_idx]
-                    .proc
-                    .signals
-                    .lock()
-                    .has_deliverable_signal()
-                {
+                if self.tasks.iter().any(|t| {
+                    matches!(t.state, SchedProcState::SleepingUntilNs(_))
+                        && t.proc.signals.lock().has_deliverable_signal()
+                }) {
                     break;
                 }
                 core::hint::spin_loop();
@@ -384,10 +424,7 @@ impl SchedulerInner {
             self.wake_expired_sleepers(monotonic_ns());
             let _ = self.pump_all_workqueues();
             if let Some(ready_idx) = self.next_ready_after(cur) {
-                self.tasks[ready_idx].state = SchedProcState::Running;
-                self.current_idx = ready_idx;
-                self.context_switches += 1;
-                return PreemptDecision::SwitchTo(self.tasks[ready_idx].ctx);
+                return self.activate_ready_task_with_signals(ready_idx, cur);
             }
             if monotonic_ns() >= deadline
                 && matches!(self.tasks[sleep_idx].state, SchedProcState::SleepingUntilNs(_))
@@ -611,6 +648,7 @@ fn run_preemptive_processes_inner(
             preemptions_taken: 0,
             syscalls_made: 0,
             io_wait_deadline_ns: None,
+            sleep_is_post_syscall: false,
         });
     }
 

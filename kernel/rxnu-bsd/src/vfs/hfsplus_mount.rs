@@ -111,11 +111,12 @@ impl RamFs {
         let whiteouts = self.hfs_whiteouts.lock();
 
         if let Some(ref hfs) = hfs_opt {
-            if whiteouts.is_empty() && is_overlay_free_canonical_hfs_candidate(map, path) {
+            if !is_whiteout_path(&whiteouts, path) && is_overlay_free_canonical_hfs_candidate(map, path) {
                 match hfs.lookup_path(path, follow_leaf) {
                     Ok((canon, _)) => {
                         if !canon.starts_with("/private/")
                             && !canon.starts_with("/dev/")
+                            && !is_whiteout_path(&whiteouts, &canon)
                             && !map.contains_key(&canon)
                         {
                             return Ok(canon);
@@ -249,14 +250,14 @@ impl RamFs {
         let Some(hfs) = self.hfs_root.lock().clone() else {
             return;
         };
-        let Ok(entries) = hfs.readdir(norm_dir) else {
+        let Ok(entries) = hfs.readdir_arc(norm_dir) else {
             return;
         };
         let whiteouts = self.hfs_whiteouts.lock();
         if is_whiteout_path(&whiteouts, norm_dir) {
             return;
         }
-        for ent in entries {
+        for ent in entries.iter() {
             let child_full = if norm_dir == "/" {
                 format!("/{}", ent.name)
             } else {
@@ -265,7 +266,7 @@ impl RamFs {
             if is_whiteout_path(&whiteouts, &child_full) {
                 continue;
             }
-            seen.entry(ent.name).or_insert((ent.dtype, ent.size));
+            seen.entry(ent.name.clone()).or_insert((ent.dtype, ent.size));
         }
     }
 }

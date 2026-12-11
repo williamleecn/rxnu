@@ -3,13 +3,15 @@
 
 //! `rxnu-bsd` — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
-//! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region (`#294`/`#536`), `AMFI`, and multi-process `posix_spawn`/`fork`/`wait4`.
+//! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region (`#294`/`#536`), `AMFI`, `codesign_alloc`,
+//! and multi-process `posix_spawn`/`fork`/`wait4`.
 
 extern crate alloc;
 
 pub mod amfi;
 pub mod amfi_consts;
 pub mod codesign;
+pub mod codesign_alloc;
 pub mod codesign_consts;
 pub mod commpage;
 pub mod errno;

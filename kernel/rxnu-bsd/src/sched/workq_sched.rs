@@ -291,6 +291,7 @@ impl SchedulerInner {
             preemptions_taken: 0,
             syscalls_made: 0,
             io_wait_deadline_ns: None,
+            sleep_is_post_syscall: false,
         });
         self.workq_pool.insert(
             tid,

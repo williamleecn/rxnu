@@ -1,4 +1,4 @@
-//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v8.0.0` GA).
+//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v8.1.0` M46).
 //!
 //! Completely isolated from `--features ktest`:
 //! 1. Initializes PCIe ECAM, Intel VT-d IOMMU, dynamic `.rkext` SATA AHCI, Intel `e1000e` NIC (DHCPv4
@@ -166,16 +166,14 @@ fn init_vtd_and_e1000e(
     vfs: &Arc<RamFs>,
 ) -> Option<Arc<IntelVtdEngine>> {
     let rsdp = ctx.boot_info().platform.acpi_rsdp_phys;
-    let Some(dmar) = probe_acpi_dmar(rsdp) else {
-        return None;
+    let vtd = if let Some(drhd) = probe_acpi_dmar(rsdp).and_then(|d| d.drhd_units.into_iter().next()) {
+        match IntelVtdEngine::init_from_drhd(drhd.register_base_phys) {
+            Ok(hw) => Arc::new(hw),
+            Err(_) => Arc::new(IntelVtdEngine::init_passthrough().ok()?),
+        }
+    } else {
+        Arc::new(IntelVtdEngine::init_passthrough().ok()?)
     };
-    let Some(drhd) = dmar.drhd_units.first() else {
-        return None;
-    };
-    let Ok(vtd_raw) = IntelVtdEngine::init_from_drhd(drhd.register_base_phys) else {
-        return None;
-    };
-    let vtd = Arc::new(vtd_raw);
 
     // Map AHCI DMA ring (`CommandListIOVA`) in VT-d domain before enabling hardware DMA remapping
     let mut mm = PropMap::new();
@@ -334,8 +332,6 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
             "com.apple.notifyd.plist",
             "com.apple.bsd.dirhelper.plist",
             "com.apple.cfprefsd.xpc.daemon.plist",
-            "com.apple.diskmanagementstartup.plist",
-            "com.apple.storagekitd.plist",
         ];
         if let Ok(daemons) = hfs.readdir("/System/Library/LaunchDaemons") {
             for ent in daemons {
@@ -380,6 +376,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
         "/private/etc",
         "/Library",
         "/Library/LaunchDaemons",
+        "/Library/RXNU",
         "/Library/Keychains",
         "/System/Cryptexes",
         "/System/Cryptexes/App",
@@ -399,17 +396,65 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
         "/usr/libexec",
         "/usr/sbin",
         "/private/var/db/diagnostics",
+        "/private/var/db/diagnostics/Persist",
+        "/private/var/db/diagnostics/Special",
+        "/private/var/db/diagnostics/Signpost",
+        "/private/var/db/diagnostics/HighVolume",
         "/private/var/db/uuidtext",
+        "/private/var/db/uuidtext/dsc",
         "/Volumes",
     ] {
         let _ = vfs.mkdir(d);
     }
 
-    let noop_sh = b"#!/bin/sh\nexit 0\n";
-    let _ = vfs.insert_file_with_mode("/usr/libexec/rc.temporaryDataVolume", 0o100755, noop_sh.to_vec());
-    let _ = vfs.insert_file_with_mode("/private/etc/rc.cdrom", 0o100755, noop_sh.to_vec());
-    let _ = vfs.insert_file_with_mode("/usr/sbin/BootCacheControl", 0o100755, noop_sh.to_vec());
+    let fast_exit0 = rxnu_bsd::amfi::build_adhoc_signed_static_exit0_macho("com.apple.rxnu.bootstub")
+        .unwrap_or_else(|_| b"#!/bin/sh\nexit 0\n".to_vec());
+    for stub_path in [
+        "/usr/libexec/rc.temporaryDataVolume",
+        "/private/etc/rc.cdrom",
+        "/usr/sbin/BootCacheControl",
+    ] {
+        let _ = vfs.insert_file_with_mode(stub_path, 0o100755, fast_exit0.clone());
+        let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, stub_path);
+    }
+    const STAGED_CODESIGN_ALLOCATE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/codesign_allocate.macho"));
+    if !STAGED_CODESIGN_ALLOCATE.is_empty() {
+        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
+            vfs,
+            "/usr/bin/codesign_allocate",
+            STAGED_CODESIGN_ALLOCATE,
+            "com.apple.codesign_allocate",
+        );
+    }
     vfs.enable_oslog_device();
+
+    let logd_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.apple.logd</string>
+    <key>ProgramArguments</key><array><string>/usr/libexec/logd</string></array>
+    <key>StandardInPath</key><string>/dev/null</string>
+    <key>StandardOutPath</key><string>/dev/null</string>
+    <key>StandardErrorPath</key><string>/dev/null</string>
+    <key>POSIXSpawnType</key><string>Interactive</string>
+    <key>EnvironmentVariables</key><dict><key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string></dict>
+    <key>MachServices</key>
+    <dict>
+        <key>com.apple.logd</key><true/>
+        <key>com.apple.logd.events</key><true/>
+        <key>com.apple.logd.admin</key><true/>
+        <key>com.apple.logd.cachedelete</key><true/>
+    </dict>
+</dict>
+</plist>
+"#;
+    let _ = vfs.insert_file_with_mode(
+        "/Library/RXNU/com.apple.logd.plist",
+        0o100644,
+        logd_plist.to_vec(),
+    );
 
     let da_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -450,7 +495,10 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
         <key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string>
         <key>__CF_USER_TEXT_ENCODING</key><string>0x0:0:0</string>
     </dict>
-    <key>MachServices</key><dict><key>com.apple.system.opendirectoryd.api</key><true/></dict>
+    <key>MachServices</key>
+    <dict>
+        <key>com.apple.system.opendirectoryd.api</key><true/>
+    </dict>
 </dict>
 </plist>
 "#;
@@ -548,7 +596,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v8.0.0 (M45) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v8.1.0 (M46) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);

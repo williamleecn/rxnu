@@ -147,6 +147,7 @@ impl XnuSyscallRouter {
                     child.fds.lock().install_inherited_fd(1, inherited)?;
                 } else if is_native {
                     *child.fds.lock() = proc.fds.lock().clone_for_fork();
+                    child.fds.lock().set_owner_pid(child.pid);
                     *child.cwd.lock() = proc.cwd.lock().clone();
                     crate::posix_spawn_abi::apply_posix_spawn_desc_to_child(
                         proc,

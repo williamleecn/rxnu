@@ -288,7 +288,7 @@ struct BusContextTable {
 
 /// Hardware Intel VT-d Remapping Controller (`DRHD` MMIO + Root/Context Tables).
 pub struct IntelVtdEngine {
-    mmio: IoMem,
+    mmio: Option<IoMem>,
     reg_base_phys: u64,
     version: u32,
     #[allow(dead_code)]
@@ -319,7 +319,7 @@ impl IntelVtdEngine {
 
         let root_table = alloc_frame()?;
         Ok(Self {
-            mmio,
+            mmio: Some(mmio),
             reg_base_phys,
             version,
             cap,
@@ -329,6 +329,27 @@ impl IntelVtdEngine {
             ctx_tables: IrqSpinLock::new(Vec::new()),
             attached_domains: IrqSpinLock::new(Vec::new()),
         })
+    }
+
+    /// Creates a 1:1 physical DMA passthrough handle when hardware VT-d DMAR is absent (e.g. macOS `-accel hvf`).
+    pub fn init_passthrough() -> Result<Self, HalError> {
+        let root_table = alloc_frame()?;
+        Ok(Self {
+            mmio: None,
+            reg_base_phys: 0,
+            version: 0x10,
+            cap: 1 << 10,
+            ecap: 0,
+            slpt_levels: 4,
+            root_table,
+            ctx_tables: IrqSpinLock::new(Vec::new()),
+            attached_domains: IrqSpinLock::new(Vec::new()),
+        })
+    }
+
+    #[inline]
+    pub const fn is_passthrough(&self) -> bool {
+        self.reg_base_phys == 0
     }
 
     #[inline]
@@ -358,6 +379,9 @@ impl IntelVtdEngine {
         function: u8,
         domain: &VtdDomain,
     ) -> Result<(), HalError> {
+        if self.is_passthrough() {
+            return Ok(());
+        }
         if device >= 32 || function >= 8 {
             return Err(HalError::InvalidArgument);
         }
@@ -402,19 +426,20 @@ impl IntelVtdEngine {
     }
 
     pub fn flush_caches(&self) -> Result<(), HalError> {
-        self.mmio
-            .write_u64(VTD_CCMD_REG, (1u64 << 63) | (1u64 << 61))?;
+        let Some(ref mmio) = self.mmio else {
+            return Ok(());
+        };
+        mmio.write_u64(VTD_CCMD_REG, (1u64 << 63) | (1u64 << 61))?;
         for _ in 0..100_000 {
-            if (self.mmio.read_u64(VTD_CCMD_REG)? & (1u64 << 63)) == 0 {
+            if (mmio.read_u64(VTD_CCMD_REG)? & (1u64 << 63)) == 0 {
                 break;
             }
         }
         let iro_off = (((self.ecap >> 8) & 0x3FF) as usize) * 16 + 8;
         if iro_off + 8 <= 4096 {
-            self.mmio
-                .write_u64(iro_off, (1u64 << 63) | (1u64 << 60))?;
+            mmio.write_u64(iro_off, (1u64 << 63) | (1u64 << 60))?;
             for _ in 0..100_000 {
-                if (self.mmio.read_u64(iro_off)? & (1u64 << 63)) == 0 {
+                if (mmio.read_u64(iro_off)? & (1u64 << 63)) == 0 {
                     break;
                 }
             }
@@ -424,24 +449,25 @@ impl IntelVtdEngine {
 
     /// Programs `RTADDR_REG`, flushes Context Cache & IOTLB, enables `GCMD.TE`, and waits for `GSTS.TES`!
     pub fn enable_translation(&self) -> Result<(), HalError> {
-        self.mmio
-            .write_u64(VTD_RTADDR_REG, self.root_table.phys_addr())?;
-        let cur_gsts = self.mmio.read_u32(VTD_GSTS_REG)? & 0x96FF_FFFF;
-        self.mmio.write_u32(VTD_GCMD_REG, cur_gsts | GCMD_SRTP)?;
+        let Some(ref mmio) = self.mmio else {
+            return Ok(());
+        };
+        mmio.write_u64(VTD_RTADDR_REG, self.root_table.phys_addr())?;
+        let cur_gsts = mmio.read_u32(VTD_GSTS_REG)? & 0x96FF_FFFF;
+        mmio.write_u32(VTD_GCMD_REG, cur_gsts | GCMD_SRTP)?;
         for _ in 0..100_000 {
-            if (self.mmio.read_u32(VTD_GSTS_REG)? & GSTS_RTPS) != 0 {
+            if (mmio.read_u32(VTD_GSTS_REG)? & GSTS_RTPS) != 0 {
                 break;
             }
         }
-        if (self.mmio.read_u32(VTD_GSTS_REG)? & GSTS_RTPS) == 0 {
+        if (mmio.read_u32(VTD_GSTS_REG)? & GSTS_RTPS) == 0 {
             return Err(HalError::NotInitialized);
         }
 
         // Global Context-Cache Invalidation (`ICC = bit 63`, `CIRG = 01b` at bits 61..62)
-        self.mmio
-            .write_u64(VTD_CCMD_REG, (1u64 << 63) | (1u64 << 61))?;
+        mmio.write_u64(VTD_CCMD_REG, (1u64 << 63) | (1u64 << 61))?;
         for _ in 0..100_000 {
-            if (self.mmio.read_u64(VTD_CCMD_REG)? & (1u64 << 63)) == 0 {
+            if (mmio.read_u64(VTD_CCMD_REG)? & (1u64 << 63)) == 0 {
                 break;
             }
         }
@@ -449,20 +475,18 @@ impl IntelVtdEngine {
         // Global IOTLB Invalidation (`IRO` offset in `ECAP` bits 8..17 * 16 + 8)
         let iro_off = (((self.ecap >> 8) & 0x3FF) as usize) * 16 + 8;
         if iro_off + 8 <= 4096 {
-            self.mmio
-                .write_u64(iro_off, (1u64 << 63) | (1u64 << 60))?;
+            mmio.write_u64(iro_off, (1u64 << 63) | (1u64 << 60))?;
             for _ in 0..100_000 {
-                if (self.mmio.read_u64(iro_off)? & (1u64 << 63)) == 0 {
+                if (mmio.read_u64(iro_off)? & (1u64 << 63)) == 0 {
                     break;
                 }
             }
         }
 
-        let gsts2 = self.mmio.read_u32(VTD_GSTS_REG)? & 0x96FF_FFFF;
-        self.mmio
-            .write_u32(VTD_GCMD_REG, gsts2 | GCMD_TE)?;
+        let gsts2 = mmio.read_u32(VTD_GSTS_REG)? & 0x96FF_FFFF;
+        mmio.write_u32(VTD_GCMD_REG, gsts2 | GCMD_TE)?;
         for _ in 0..100_000 {
-            if (self.mmio.read_u32(VTD_GSTS_REG)? & GSTS_TES) != 0 {
+            if (mmio.read_u32(VTD_GSTS_REG)? & GSTS_TES) != 0 {
                 return Ok(());
             }
         }
@@ -470,10 +494,16 @@ impl IntelVtdEngine {
     }
 
     pub fn is_translation_enabled(&self) -> Result<bool, HalError> {
-        Ok((self.mmio.read_u32(VTD_GSTS_REG)? & GSTS_TES) != 0)
+        let Some(ref mmio) = self.mmio else {
+            return Ok(false);
+        };
+        Ok((mmio.read_u32(VTD_GSTS_REG)? & GSTS_TES) != 0)
     }
 
     pub fn fault_status(&self) -> Result<u32, HalError> {
-        self.mmio.read_u32(VTD_FSTS_REG)
+        let Some(ref mmio) = self.mmio else {
+            return Ok(0);
+        };
+        mmio.read_u32(VTD_FSTS_REG)
     }
 }

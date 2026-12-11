@@ -345,3 +345,83 @@ sshd:*:75:
         let _ = self.insert_file_with_mode("/private/etc/group", 0o100644, group.to_vec());
     }
 }
+
+impl RamFs {
+    /// Returns queued unread non-signal bytes currently buffered for `/dev/console`.
+    pub fn console_rx_available(&self) -> usize {
+        self.console_rx_fifo.lock().len()
+    }
+
+    /// Processes a single incoming serial console byte through `/dev/console` `ISIG` line discipline:
+    /// immediately posts `SIGINT` (`0x03`), `SIGQUIT` (`0x1C`), or `SIGTSTP` (`0x1A`) to the active
+    /// foreground process group (`console_pty.foreground_pgid()`), or queues normal input in `console_rx_fifo`.
+    pub fn ingest_console_serial_byte(&self, b: u8) -> bool {
+        let tio = self.console_pty.get_termios();
+        let isig = (tio.c_lflag & crate::ipc_tty::ISIG) != 0;
+        let echo = (tio.c_lflag & crate::ipc_tty::ECHO) != 0;
+        let echoctl = (tio.c_lflag & crate::ipc_tty::ECHOCTL) != 0;
+        let noflsh = (tio.c_lflag & crate::ipc_tty::NOFLSH) != 0;
+        let cc_intr = tio.c_cc[crate::ipc_tty::VINTR];
+        let cc_quit = tio.c_cc[crate::ipc_tty::VQUIT];
+        let cc_susp = tio.c_cc[crate::ipc_tty::VSUSP];
+
+        let mut sig_to_send: Option<(u32, &[u8])> = None;
+        if isig && cc_intr != crate::ipc_tty::POSIX_VDISABLE && b == cc_intr {
+            sig_to_send = Some((crate::signal::SIGINT, if echoctl { b"^C\r\n" } else { b"\r\n" }));
+        } else if isig && cc_quit != crate::ipc_tty::POSIX_VDISABLE && b == cc_quit {
+            sig_to_send = Some((crate::signal::SIGQUIT, if echoctl { b"^\\\r\n" } else { b"\r\n" }));
+        } else if isig && cc_susp != crate::ipc_tty::POSIX_VDISABLE && b == cc_susp {
+            sig_to_send = Some((crate::signal::SIGTSTP, if echoctl { b"^Z\r\n" } else { b"\r\n" }));
+        }
+
+        if let Some((signo, echo_bytes)) = sig_to_send {
+            if !noflsh {
+                self.console_rx_fifo.lock().clear();
+            }
+            if echo && self.echo_to_serial {
+                if let Ok(s) = core::str::from_utf8(echo_bytes) {
+                    rxnu_hal::kprint!("{}", s);
+                }
+            }
+            let mut fg = self.console_pty.foreground_pgid();
+            if fg <= 1 || !self.is_pgid_alive(fg) {
+                // Fallback for non-job-control console child processes: find highest active non-PID-1 pgid
+                let g = self.proc_signals.lock();
+                if let Some(best_pg) = g
+                    .iter()
+                    .filter(|(&pid, m)| pid > 1 && m.sigs.strong_count() > 0)
+                    .map(|(_, m)| m.pgid.load(Ordering::Acquire))
+                    .filter(|&pg| pg > 1)
+                    .max()
+                {
+                    fg = best_pg;
+                }
+            }
+            let _ = self.signal_process_group(fg, signo);
+            return true;
+        }
+
+        let mut q = self.console_rx_fifo.lock();
+        if q.len() < 65536 {
+            q.push_back(b);
+        }
+        false
+    }
+
+    /// Drains COM1 UART RX FIFO on timer ticks & idle loops so `Ctrl+C` (`SIGINT`) interrupts
+    /// foreground processes (`ping`, `sleep`, etc.) immediately even when no process calls `read(/dev/console)`!
+    pub fn poll_console_serial_rx(&self) -> usize {
+        if !self.is_interactive_serial_input() {
+            return 0;
+        }
+        let mut drained = 0usize;
+        for _ in 0..64 {
+            let Some(b) = rxnu_hal::console::try_read_serial_byte() else {
+                break;
+            };
+            let _ = self.ingest_console_serial_byte(b);
+            drained += 1;
+        }
+        drained
+    }
+}

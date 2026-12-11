@@ -61,7 +61,8 @@ use types::fnv1a_ino;
 pub struct RamFs {
     files: IrqSpinLock<BTreeMap<String, VfsEntry>>,
     console_capture: IrqSpinLock<Vec<u8>>,
-    echo_to_serial: bool,
+    pub(super) console_rx_fifo: IrqSpinLock<alloc::collections::VecDeque<u8>>,
+    pub(super) echo_to_serial: bool,
     interactive_serial_in: AtomicBool,
     rng_state: AtomicU64,
     pub ubc: UnifiedBufferCache,
@@ -134,6 +135,7 @@ impl RamFs {
         Arc::new(Self {
             files: IrqSpinLock::new(init),
             console_capture: IrqSpinLock::new(Vec::new()),
+            console_rx_fifo: IrqSpinLock::new(alloc::collections::VecDeque::with_capacity(256)),
             echo_to_serial,
             interactive_serial_in: AtomicBool::new(false),
             rng_state: AtomicU64::new(0x6A09_E667_F3BC_C908),
@@ -651,6 +653,16 @@ impl RamFs {
             return Err(Errno::Esrch);
         }
         Ok(m.pgid.load(Ordering::Acquire))
+    }
+
+    pub fn is_pgid_alive(&self, pgid: u32) -> bool {
+        if pgid <= 1 {
+            return false;
+        }
+        let g = self.proc_signals.lock();
+        g.iter().any(|(&pid, m)| {
+            pid > 1 && m.sigs.strong_count() > 0 && m.pgid.load(Ordering::Acquire) == pgid
+        })
     }
 
     pub fn get_pid_sid(&self, target_pid: u32) -> BsdResult<u32> {

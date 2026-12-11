@@ -42,6 +42,7 @@ fn test_m36_unified_4core_smp_preempt_balancer_work_stealing_and_per_cpu_dispatc
             preemptions_taken: 0,
             syscalls_made: 0,
             io_wait_deadline_ns: None,
+                sleep_is_post_syscall: false,
         });
     }
 

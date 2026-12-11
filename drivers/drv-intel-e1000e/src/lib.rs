@@ -32,6 +32,7 @@ struct E1000eHwState {
     tx_ring_io: IoMem,
     rx_buf_ios: Vec<IoMem>,
     tx_buf_io: IoMem,
+    tx_buf_dma_addr: u64,
     _vtd_domain: VtdDomain,
     rx_cur: usize,
     tx_tail: usize,
@@ -81,8 +82,9 @@ impl E1000eController {
         }
         let slot = st.tx_tail;
         let d_off = slot * 16;
+        let tx_dma = st.tx_buf_dma_addr;
         st.tx_ring_io
-            .write_u64(d_off, IOVA_TX_BUF_PAGE)
+            .write_u64(d_off, tx_dma)
             .map_err(|_| KernReturn::Failure)?;
         st.tx_ring_io
             .write_u16(d_off + 8, frame.len() as u16)
@@ -265,9 +267,18 @@ impl Driver<PciBus> for E1000eDriver {
         }
         let tx_buf_io = ios_iter.next().unwrap();
 
+        let passthrough = self.vtd.is_passthrough();
+        let rx_ring_dma_addr = if passthrough { dma_pages[0].iova() } else { IOVA_RX_RING };
+        let tx_ring_dma_addr = if passthrough { dma_pages[1].iova() } else { IOVA_TX_RING };
+        let tx_buf_dma_addr = if passthrough { dma_pages[10].iova() } else { IOVA_TX_BUF_PAGE };
+
         for slot in 0..RING_LEN {
             let d_off = slot * 16;
-            let buf_iova = IOVA_RX_BUFS_BASE + (slot as u64) * 2048;
+            let buf_iova = if passthrough {
+                dma_pages[2 + (slot / 2)].iova() + ((slot % 2) as u64) * 2048
+            } else {
+                IOVA_RX_BUFS_BASE + (slot as u64) * 2048
+            };
             rx_ring_io
                 .write_u64(d_off, buf_iova)
                 .map_err(|_| KernReturn::Failure)?;
@@ -323,9 +334,9 @@ impl Driver<PciBus> for E1000eDriver {
                 let _ = mmio.write_u32(moff, 0);
             }
 
-            mmio.write_u32(REG_RDBAL, IOVA_RX_RING as u32)
+            mmio.write_u32(REG_RDBAL, rx_ring_dma_addr as u32)
                 .map_err(|_| KernReturn::Failure)?;
-            mmio.write_u32(REG_RDBAH, (IOVA_RX_RING >> 32) as u32)
+            mmio.write_u32(REG_RDBAH, (rx_ring_dma_addr >> 32) as u32)
                 .map_err(|_| KernReturn::Failure)?;
             mmio.write_u32(REG_RDLEN, (RING_LEN * 16) as u32)
                 .map_err(|_| KernReturn::Failure)?;
@@ -339,9 +350,9 @@ impl Driver<PciBus> for E1000eDriver {
             )
             .map_err(|_| KernReturn::Failure)?;
 
-            mmio.write_u32(REG_TDBAL, IOVA_TX_RING as u32)
+            mmio.write_u32(REG_TDBAL, tx_ring_dma_addr as u32)
                 .map_err(|_| KernReturn::Failure)?;
-            mmio.write_u32(REG_TDBAH, (IOVA_TX_RING >> 32) as u32)
+            mmio.write_u32(REG_TDBAH, (tx_ring_dma_addr >> 32) as u32)
                 .map_err(|_| KernReturn::Failure)?;
             mmio.write_u32(REG_TDLEN, (RING_LEN * 16) as u32)
                 .map_err(|_| KernReturn::Failure)?;
@@ -385,6 +396,7 @@ impl Driver<PciBus> for E1000eDriver {
                 tx_ring_io,
                 rx_buf_ios,
                 tx_buf_io,
+                tx_buf_dma_addr,
                 _vtd_domain: domain,
                 rx_cur: 0,
                 tx_tail: 0,

@@ -941,7 +941,7 @@ impl XnuSyscallRouter {
                         let fg = match pty_opt {
                             Some(p) => {
                                 let cur = p.foreground_pgid();
-                                if cur <= 1 && p.controlling_session().is_none() && caller_pg > 1 {
+                                if (cur <= 1 || !proc.vfs.is_pgid_alive(cur)) && caller_pg > 1 {
                                     p.set_foreground_pgid(caller_pg);
                                     caller_pg
                                 } else {

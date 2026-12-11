@@ -398,7 +398,7 @@ enum ChainedSlot {
 fn convert_to_pie_exe(
     elf: &ParsedElf64,
     entry_sym: &str,
-    dylib_path: &str,
+    dylib_path: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let text_load = elf
         .loads
@@ -646,10 +646,12 @@ fn convert_to_pie_exe(
     );
     ncmds += 1;
 
-    emit_dylinker_cmd(&mut cmds, "/usr/lib/dyld");
-    ncmds += 1;
-    emit_dylib_cmd(&mut cmds, LC_LOAD_DYLIB, dylib_path);
-    ncmds += 1;
+    if let Some(dp) = dylib_path {
+        emit_dylinker_cmd(&mut cmds, "/usr/lib/dyld");
+        ncmds += 1;
+        emit_dylib_cmd(&mut cmds, LC_LOAD_DYLIB, dp);
+        ncmds += 1;
+    }
     emit_linkedit_data_cmd(
         &mut cmds,
         LC_DYLD_CHAINED_FIXUPS,
@@ -751,7 +753,13 @@ fn run() -> Result<(), String> {
         "pie-exe" => {
             let raw = fs::read(&in_path).map_err(|e| format!("Failed to read {}: {}", in_path, e))?;
             let elf = parse_elf64(&raw)?;
-            let macho = convert_to_pie_exe(&elf, &entry_sym, &dylib_dep)?;
+            let macho = convert_to_pie_exe(&elf, &entry_sym, Some(&dylib_dep))?;
+            fs::write(&out_path, &macho).map_err(|e| format!("Failed to write {}: {}", out_path, e))?;
+        }
+        "static-pie-exe" => {
+            let raw = fs::read(&in_path).map_err(|e| format!("Failed to read {}: {}", in_path, e))?;
+            let elf = parse_elf64(&raw)?;
+            let macho = convert_to_pie_exe(&elf, &entry_sym, None)?;
             fs::write(&out_path, &macho).map_err(|e| format!("Failed to write {}: {}", out_path, e))?;
         }
         "pack-gpt-apfs" => disk_pack::run_pack_gpt_apfs(&out_path, &pack_specs)?,

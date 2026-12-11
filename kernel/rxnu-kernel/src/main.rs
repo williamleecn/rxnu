@@ -244,7 +244,7 @@ pub(crate) fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v8.0.0 M45)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v8.1.0 M46)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,

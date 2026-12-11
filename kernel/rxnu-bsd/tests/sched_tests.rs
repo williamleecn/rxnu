@@ -36,6 +36,7 @@ fn test_round_robin_preempt_state_machine() {
                 preemptions_taken: 0,
                 syscalls_made: 0,
                 io_wait_deadline_ns: None,
+                sleep_is_post_syscall: false,
             },
             ScheduledProcess {
                 proc: p2,
@@ -46,6 +47,7 @@ fn test_round_robin_preempt_state_machine() {
                 preemptions_taken: 0,
                 syscalls_made: 0,
                 io_wait_deadline_ns: None,
+                sleep_is_post_syscall: false,
             },
         ],
         current_idx: 0,

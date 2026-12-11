@@ -378,6 +378,14 @@ impl XnuSyscallRouter {
                 let norm = resolve_cwd_path(&cwd, &raw_path)?;
                 let follow = num != SYS_LCHOWN;
                 let _ = proc.vfs.lookup_ex(&norm, follow)?;
+                if num == SYS_CHMOD {
+                    let _ = proc.vfs.chmod_path(&norm, frame.arg1_rsi as u16, true);
+                } else if num == SYS_CHMOD_EXTENDED {
+                    let m = frame.arg3_r10 as i32;
+                    if m != -1 {
+                        let _ = proc.vfs.chmod_path(&norm, m as u16, true);
+                    }
+                }
                 Ok(0)
             }
             SYS_UTIMES => {
@@ -435,9 +443,25 @@ impl XnuSyscallRouter {
                 let follow = (flag & (AT_SYMLINK_NOFOLLOW_DARWIN | AT_SYMLINK_NOFOLLOW_ANY_DARWIN)) == 0;
                 let norm = resolve_dirfd_path(proc, dirfd, &raw_path)?;
                 let _ = proc.vfs.lookup_ex(&norm, follow)?;
+                if num == SYS_FCHMODAT {
+                    let _ = proc.vfs.chmod_path(&norm, frame.arg2_rdx as u16, follow);
+                }
                 Ok(0)
             }
-            SYS_FCHMOD | SYS_FCHMOD_EXTENDED | SYS_FCHOWN | SYS_FCHFLAGS | SYS_FLOCK => Ok(0),
+            SYS_FCHMOD | SYS_FCHMOD_EXTENDED => {
+                if let Ok(p) = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32) {
+                    let m = if num == SYS_FCHMOD {
+                        frame.arg1_rsi as i32
+                    } else {
+                        frame.arg3_r10 as i32
+                    };
+                    if m != -1 {
+                        let _ = proc.vfs.chmod_path(&p, m as u16, false);
+                    }
+                }
+                Ok(0)
+            }
+            SYS_FCHOWN | SYS_FCHFLAGS | SYS_FLOCK => Ok(0),
             SYS_FSYNC | SYS_FSYNC_NOCANCEL | SYS_FDATASYNC | SYS_SYNC => {
                 proc.vfs.flush_mounted_volumes()?;
                 Ok(0)
@@ -472,11 +496,21 @@ impl XnuSyscallRouter {
                     proc.euid.load(Ordering::Acquire),
                     proc.egid.load(Ordering::Acquire),
                 );
-                proc.task
-                    .vm
-                    .lock()
-                    .write_user_bytes(stat_va, &wire)
+                let mut vm = proc.task.vm.lock();
+                vm.write_user_bytes(stat_va, &wire)
                     .map_err(Errno::from_kern_return)?;
+                if matches!(
+                    num,
+                    SYS_STAT64_EXTENDED
+                        | SYS_LSTAT64_EXTENDED
+                        | SYS_STAT_EXTENDED
+                        | SYS_LSTAT_EXTENDED
+                ) && frame.arg2_rdx != 0
+                    && frame.arg3_r10 != 0
+                {
+                    vm.write_user_bytes(frame.arg3_r10, &0u64.to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
                 Ok(0)
             }
             SYS_FSTATAT64 | SYS_FSTATAT => {
@@ -524,11 +558,16 @@ impl XnuSyscallRouter {
                     proc.euid.load(Ordering::Acquire),
                     proc.egid.load(Ordering::Acquire),
                 );
-                proc.task
-                    .vm
-                    .lock()
-                    .write_user_bytes(stat_va, &wire)
+                let mut vm = proc.task.vm.lock();
+                vm.write_user_bytes(stat_va, &wire)
                     .map_err(Errno::from_kern_return)?;
+                if matches!(num, SYS_FSTAT64_EXTENDED | SYS_FSTAT_EXTENDED)
+                    && frame.arg2_rdx != 0
+                    && frame.arg3_r10 != 0
+                {
+                    vm.write_user_bytes(frame.arg3_r10, &0u64.to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
                 Ok(0)
             }
 

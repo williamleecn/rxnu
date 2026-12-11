@@ -24,7 +24,7 @@ use btree::{
     btree_list_children, btree_lookup_catalog, btree_lookup_overflow_extents, BtHeader,
     HfsCatalogRecord, HfsForkData,
 };
-use cache::{BTreeNodeLruCache, BlockLruCache, DentryLruCache, PathLruCache};
+use cache::{BTreeNodeLruCache, BlockLruCache, DecmpfsLruCache, DentryLruCache, DirLruCache, PathLruCache};
 use consts::*;
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::{alloc_file_page_cache_id, FilePageSource};
@@ -111,6 +111,8 @@ pub struct HfsPlusVolume {
     btree_cache: IrqSpinLock<BTreeNodeLruCache>,
     dentry_cache: IrqSpinLock<DentryLruCache>,
     path_cache: IrqSpinLock<PathLruCache>,
+    pub(crate) dir_cache: IrqSpinLock<DirLruCache>,
+    pub(crate) decmpfs_cache: IrqSpinLock<DecmpfsLruCache>,
 }
 
 impl HfsPlusVolume {
@@ -195,6 +197,8 @@ impl HfsPlusVolume {
             btree_cache: IrqSpinLock::new(BTreeNodeLruCache::new()),
             dentry_cache: IrqSpinLock::new(DentryLruCache::new()),
             path_cache: IrqSpinLock::new(PathLruCache::new()),
+            dir_cache: IrqSpinLock::new(DirLruCache::new()),
+            decmpfs_cache: IrqSpinLock::new(DecmpfsLruCache::new()),
         };
 
         let mut cat_n0 = vec![0u8; 512];
@@ -686,12 +690,25 @@ impl HfsPlusVolume {
         }
     }
 
-    /// Lists all immediate entries inside directory `dir_path` (`follow_leaf = true`).
-    pub fn readdir(&self, dir_path: &str) -> HfsResult<Vec<HfsDirEntry>> {
+    /// Returns `(cached_files, total_bytes, hits, misses)` of the `decmpfs` decompression cache.
+    pub fn decmpfs_cache_stats(&self) -> (usize, usize, u64, u64) {
+        self.decmpfs_cache.lock().stats()
+    }
+
+    /// Returns the number of decoded directories cached in `DirLruCache`.
+    pub fn dir_cache_len(&self) -> usize {
+        self.dir_cache.lock().len()
+    }
+
+    /// Lists all immediate entries inside directory `dir_path` (`follow_leaf = true`, `O(1)` cached via `DirLruCache`).
+    pub fn readdir_arc(&self, dir_path: &str) -> HfsResult<Arc<[HfsDirEntry]>> {
         let (_, dir_info) = self.lookup_path(dir_path, true)?;
         let HfsNodeKind::Directory { .. } = dir_info.kind else {
             return Err(HfsError::NotADirectory);
         };
+        if let Some(cached) = self.dir_cache.lock().get(dir_info.cnid) {
+            return Ok(cached);
+        }
         let raw_children = btree_list_children(
             &self.catalog_bt,
             |node_num| {
@@ -721,7 +738,14 @@ impl HfsPlusVolume {
                 size: info.size,
             });
         }
-        Ok(entries)
+        let arc_entries: Arc<[HfsDirEntry]> = Arc::from(entries);
+        self.dir_cache.lock().insert(dir_info.cnid, Arc::clone(&arc_entries));
+        Ok(arc_entries)
+    }
+
+    /// Lists all immediate entries inside directory `dir_path` (`follow_leaf = true`).
+    pub fn readdir(&self, dir_path: &str) -> HfsResult<Vec<HfsDirEntry>> {
+        Ok(self.readdir_arc(dir_path)?.to_vec())
     }
 
     /// Reads up to `dst.len()` bytes from regular file `path` at `offset` (transparently decompressing `decmpfs`!).
@@ -734,7 +758,7 @@ impl HfsPlusVolume {
                 is_decmpfs,
             } => {
                 if is_decmpfs {
-                    let full = self.decompress_decmpfs_file(info.cnid, resource_fork)?;
+                    let full = self.decompress_decmpfs_cached(info.cnid, resource_fork)?;
                     let off = offset as usize;
                     if off >= full.len() || dst.is_empty() {
                         return Ok(0);
@@ -761,7 +785,7 @@ impl HfsPlusVolume {
                 is_decmpfs,
             } => {
                 if is_decmpfs {
-                    self.decompress_decmpfs_file(info.cnid, resource_fork)
+                    Ok(self.decompress_decmpfs_cached(info.cnid, resource_fork)?.to_vec())
                 } else {
                     let mut out = vec![0u8; data_fork.logical_size as usize];
                     if !out.is_empty() {

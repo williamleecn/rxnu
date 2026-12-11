@@ -170,14 +170,8 @@ impl FdTable {
                 (pty.readable_slave_bytes(), true)
             }
             VfsEntry::CharConsole => {
-                let rd = if self.vfs.is_interactive_serial_input()
-                    && rxnu_hal::console::has_serial_rx_byte()
-                {
-                    1
-                } else {
-                    0
-                };
-                (rd, true)
+                let _ = self.vfs.poll_console_serial_rx();
+                (self.vfs.console_rx_available(), true)
             }
             VfsEntry::CharNull => (0, true),
             VfsEntry::CharZero | VfsEntry::CharRandom => (4096, true),
@@ -526,19 +520,9 @@ impl FdTable {
                 if !self.vfs.is_interactive_serial_input() || dst.is_empty() {
                     return Ok(0);
                 }
-                let tio = self.vfs.console_pty.get_termios();
-                let isig = (tio.c_lflag & crate::ipc_tty::ISIG) != 0;
-                match rxnu_hal::console::try_read_serial_byte() {
-                    Some(0x03) if isig => {
-                        let fg = self.vfs.console_pty.foreground_pgid();
-                        let _ = self.vfs.signal_process_group(fg, crate::signal::SIGINT);
-                        Err(Errno::Eintr)
-                    }
-                    Some(0x1A) if isig => {
-                        let fg = self.vfs.console_pty.foreground_pgid();
-                        let _ = self.vfs.signal_process_group(fg, crate::signal::SIGTSTP);
-                        Err(Errno::Eintr)
-                    }
+                let _ = self.vfs.poll_console_serial_rx();
+                let popped = self.vfs.console_rx_fifo.lock().pop_front();
+                match popped {
                     Some(0x04) if (file.flags() & O_NONBLOCK) == 0 => Ok(0),
                     Some(b) => {
                         dst[0] = b;

@@ -212,7 +212,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v8.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v8.1.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -259,7 +259,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             if SYSCTL_SINGLE_USER_MODE.load(Ordering::Acquire) != 0 {
                 Ok((b"-v -s dyld_flags=0x00000008\0".to_vec(), false))
             } else {
-                Ok((b"-v dyld_flags=0x00000008\0".to_vec(), false))
+                Ok((b"dyld_flags=0x00000008\0".to_vec(), false))
             }
         }
         (1, 103) | (1, 118) => Ok((b"52584E55-1502-6000-8000-001122334455\0".to_vec(), false)),

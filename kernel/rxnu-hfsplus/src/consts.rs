@@ -70,9 +70,11 @@ pub const DT_LNK: u8 = 10;
 pub const MAX_BTREE_DEPTH: usize = 16;
 pub const MAX_HFS_SYMLINK_HOPS: usize = 16;
 
-/// Stage M36 (`v6.1.0`): Bounded Zero-Copy Block, B-Tree Node, Dentry & Dual-Mode Path Caches + `64 KiB` Cluster Read-Ahead.
+/// Bounded Zero-Copy Block, B-Tree Node, Dentry, Path, Directory & `decmpfs` Decompression Caches.
 pub const BLOCK_CACHE_CAPACITY: usize = 16_384;
 pub const BTREE_NODE_CACHE_CAPACITY: usize = 1_024;
 pub const DENTRY_CACHE_CAPACITY: usize = 8_192;
 pub const PATH_CACHE_CAPACITY: usize = 4_096;
+pub const DIR_CACHE_CAPACITY: usize = 1_024;
+pub const DECMPFS_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_CLUSTER_READAHEAD_BLOCKS: u32 = 16;

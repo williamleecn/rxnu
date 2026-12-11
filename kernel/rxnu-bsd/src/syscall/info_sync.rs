@@ -318,7 +318,9 @@ impl XnuSyscallRouter {
 
             SYS_GETTIMEOFDAY => {
                 let tv_va = frame.arg0_rdi;
+                let mach_time_va = frame.arg2_rdx;
                 let (sec, usec) = rxnu_hal::time::wall_clock_unix_us();
+                let mach_abs = monotonic_ns().max(1);
                 if tv_va != 0 {
                     let mut out = [0u8; 16];
                     out[0..8].copy_from_slice(&sec.to_le_bytes());
@@ -335,6 +337,13 @@ impl XnuSyscallRouter {
                         .vm
                         .lock()
                         .write_user_bytes(frame.arg1_rsi, &[0u8; 8]);
+                }
+                if mach_time_va != 0 {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(mach_time_va, &mach_abs.to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
                 }
                 Ok(0)
             }
@@ -388,14 +397,23 @@ impl XnuSyscallRouter {
             }
 
             SYS_SEMWAIT_SIGNAL | SYS_SEMWAIT_SIGNAL_NOCANCEL => {
+                let timed = (frame.arg2_rdx as i32) != 0;
                 let sec = (frame.arg4_r8 as i64).max(0) as u64;
                 let nsec = (frame.arg5_r9 as i32).max(0) as u64;
-                let wait_ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
+                let wait_ns = if timed {
+                    sec.saturating_mul(1_000_000_000).saturating_add(nsec)
+                } else {
+                    10_000_000
+                };
                 let deadline = monotonic_ns().saturating_add(wait_ns);
                 if crate::sched::sleep_until_deadline_or_signal(deadline, proc) {
                     return Err(Errno::Eintr);
                 }
-                Ok(0)
+                if timed {
+                    Err(Errno::Etimedout)
+                } else {
+                    Ok(0)
+                }
             }
 
             SYS_MMAP => {

@@ -389,6 +389,17 @@ impl HfsPlusVolume {
         Ok(out)
     }
 
+    /// Decompresses a `com.apple.decmpfs` file once and caches its immutable `Arc<[u8]>` in `DecmpfsLruCache`!
+    pub fn decompress_decmpfs_cached(&self, cnid: u32, rsrc_fork: &HfsForkData) -> HfsResult<Arc<[u8]>> {
+        if let Some(hit) = self.decmpfs_cache.lock().get(cnid) {
+            return Ok(hit);
+        }
+        let raw = self.decompress_decmpfs_file(cnid, rsrc_fork)?;
+        let arc_bytes: Arc<[u8]> = Arc::from(raw);
+        self.decmpfs_cache.lock().insert(cnid, Arc::clone(&arc_bytes));
+        Ok(arc_bytes)
+    }
+
     /// Creates either a zero-copy `HfsPlusPageSource` or a transparently decompressed `DecmpfsPageSource`!
     pub fn make_node_page_source(self: &Arc<Self>, info: &HfsNodeInfo) -> HfsResult<Arc<dyn FilePageSource>> {
         match info.kind {
@@ -398,7 +409,7 @@ impl HfsPlusVolume {
                 is_decmpfs,
             } => {
                 if is_decmpfs {
-                    let bytes = Arc::from(self.decompress_decmpfs_file(info.cnid, &resource_fork)?);
+                    let bytes = self.decompress_decmpfs_cached(info.cnid, &resource_fork)?;
                     Ok(Arc::new(DecmpfsPageSource {
                         cache_id: self.volume_cache_ns | 0x4000_0000u64 | (info.cnid as u64),
                         bytes,

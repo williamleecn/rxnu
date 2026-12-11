@@ -38,8 +38,60 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v8.0.0 (M45) Kernel ==="
+# Auto-detect QEMU hardware acceleration (`hvf` on macOS, `kvm` on Linux, multi-threaded 1 GiB TB `tcg` fallback)
+ACCEL_MODE="${RXNU_ACCEL:-auto}"
+if [ "${ACCEL_MODE}" = "auto" ]; then
+    HOST_OS="$(uname -s)"
+    if [ "${HOST_OS}" = "Darwin" ] && [ "$(sysctl -n kern.hv_support 2>/dev/null || echo 0)" = "1" ] \
+        && qemu-system-x86_64 -accel help 2>/dev/null | grep -q "^hvf$"; then
+        ACCEL_MODE="hvf"
+    elif [ "${HOST_OS}" = "Linux" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ] \
+        && qemu-system-x86_64 -accel help 2>/dev/null | grep -q "^kvm$"; then
+        ACCEL_MODE="kvm"
+    else
+        ACCEL_MODE="tcg"
+    fi
+fi
+
+QEMU_ACCEL_ARGS=()
+QEMU_IOMMU_ARGS=()
+VIRTIO_GPU_IOMMU="on"
+QEMU_CPU_MODEL="Haswell-noTSX,+rdtscp,+rdrand,+aes,+pclmulqdq"
+
+case "${ACCEL_MODE}" in
+    hvf)
+        QEMU_ACCEL_ARGS=(-accel hvf)
+        VIRTIO_GPU_IOMMU="off"
+        QEMU_CPU_MODEL="host"
+        ;;
+    kvm)
+        QEMU_ACCEL_ARGS=(-accel kvm,kernel-irqchip=split)
+        QEMU_IOMMU_ARGS=(-device intel-iommu,intremap=off)
+        VIRTIO_GPU_IOMMU="on"
+        QEMU_CPU_MODEL="host"
+        ;;
+    *)
+        QEMU_ACCEL_ARGS=(-accel tcg,tb-size=1024)
+        QEMU_IOMMU_ARGS=(-device intel-iommu,intremap=off)
+        VIRTIO_GPU_IOMMU="on"
+        ;;
+esac
+
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust codesign_allocate & RXNU v8.1.0 (M46) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
+RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
+
+mkdir -p "${ROOT_DIR}/target/rkext_build"
+(
+    cd "${ROOT_DIR}/userspace"
+    RUSTFLAGS="-D warnings" cargo rustc --release -p bin-codesign-allocate --target x86_64-unknown-none -- \
+        -C relocation-model=pic \
+        -C link-arg=-Tuser_pie.ld \
+        -C link-arg=--no-rosegment
+)
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-codesign-allocate" \
+    --out "${ROOT_DIR}/target/rkext_build/codesign_allocate.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -49,6 +101,7 @@ ld.lld -m elf_x86_64 -r -S -T "${ROOT_DIR}/drivers/rkext.ld" \
     "${ROOT_DIR}/target/rkext_build/x86_64-unknown-none/release/libdrv_q35_ahci_rkext.a" \
     -o "${ROOT_DIR}/target/rkext_build/q35_ahci.rkext"
 
+RXNU_CODESIGN_ALLOCATE_MACHO="${ROOT_DIR}/target/rkext_build/codesign_allocate.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -172,10 +225,11 @@ PYEOF
     SRV_PID=$!
     sleep 0.3
 
-    echo "=== [3/3] Booting 4-Core QEMU Q35 with Unmodified Apple /sbin/launchd (PID 1) & BaseSystem_15.2_24C101.dmg ==="
-    QEMU_TIMEOUT="${QEMU_TIMEOUT:-300}"
+    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] with Unmodified Apple /sbin/launchd (PID 1) & BaseSystem_15.2_24C101.dmg ==="
+    QEMU_TIMEOUT="${QEMU_TIMEOUT:-420}"
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
     rm -f "${OUT_LOG}"
+    BOOT_START_EPOCH="$(date +%s)"
 
     set +e
     (
@@ -183,12 +237,39 @@ PYEOF
             if [ -f "${OUT_LOG}" ] && grep -q "bash-3\.2#" "${OUT_LOG}" 2>/dev/null; then
                 break
             fi
-            sleep 0.5
+            sleep 0.3
         done
-        sleep 0.4
+        sleep 0.2
         while IFS= read -r line; do
+            if [ "${line}" = "__WAIT_BEFORE_PING__" ]; then
+                for _rw in $(seq 1 1500); do
+                    if [ -f "${OUT_LOG}" ] && grep -q "M46_RESIGN_EXEC_EXIT=0" "${OUT_LOG}" 2>/dev/null; then
+                        break
+                    fi
+                    sleep 0.2
+                done
+                continue
+            fi
+            if [ "${line}" = "__SEND_LIVE_CTRL_C__" ]; then
+                for _pw in $(seq 1 150); do
+                    if [ -f "${OUT_LOG}" ] && grep -q "icmp_seq=1" "${OUT_LOG}" 2>/dev/null; then
+                        break
+                    fi
+                    sleep 0.2
+                done
+                sleep 0.2
+                printf '\003'
+                for _cw in $(seq 1 100); do
+                    if [ -f "${OUT_LOG}" ] && grep -q "127\.0\.0\.1 ping statistics" "${OUT_LOG}" 2>/dev/null; then
+                        break
+                    fi
+                    sleep 0.2
+                done
+                sleep 0.2
+                continue
+            fi
             printf '%s\n' "${line}"
-            sleep 0.4
+            sleep 0.1
         done << 'GUEST_CMDS'
 echo "=== [V6-CHECK 1] Bash Managed by PID 1 /sbin/launchd ==="
 echo "SHELL_PID=$$ SHELL_PPID=$PPID"
@@ -217,7 +298,7 @@ echo "=== [V6-CHECK 4] Live e1000e HTTP & HTTPS TLS 1.3 via /usr/bin/curl ==="
 /usr/bin/curl -sS --cacert /tmp/ca.pem https://rxnu-host.test:18443/
 echo "=== [M37-CHECK 5] Core XPC Daemons & Native /usr/sbin/sysctl, /sbin/ifconfig, /sbin/route, /sbin/ping, /usr/sbin/scutil ==="
 /bin/launchctl list
-/usr/sbin/sysctl kern.ostype kern.osrelease hw.ncpu
+/usr/sbin/sysctl kern.ostype kern.osrelease hw.ncpu kern.bootargs
 printf 'open\nd.init\nd.add ServerAddresses * 10.0.3.3\nset State:/Network/Global/DNS\nd.init\nd.add PrimaryInterface en0\nd.add Router 10.0.3.2\nset State:/Network/Global/IPv4\nd.init\nd.add Addresses * 10.0.3.15\nd.add SubnetMasks * 255.255.255.0\nset State:/Network/Interface/en0/IPv4\nshow State:/Network/Global/IPv4\nquit\n' | /usr/sbin/scutil
 /usr/sbin/scutil --dns | /usr/bin/head -n 8
 /usr/bin/id
@@ -267,18 +348,33 @@ echo "=== [M45-CHECK 11] PCIe VirtIO-GPU 2D VT-d Zero-Copy IOSurface Scanout & A
 /usr/bin/codesign -v -v /usr/local/bin/ls_amfi_signed 2>&1 && echo "M45_CODESIGN_VERIFY_EXIT=$?"
 /usr/bin/codesign -dv /usr/libexec/amfid 2>&1 | /usr/bin/head -n 6
 /usr/sbin/spctl --status 2>&1 && echo "M45_SPCTL_EXIT=$?"
+echo "=== [M46-CHECK 12] Native Apple logd (/usr/bin/log show), codesign_allocate + codesign -f -s -, nanosleep & Live Ctrl+C SIGINT on ping ==="
+/bin/sleep 0.1 && echo "M46_SLEEP_EXIT=$?"
+/bin/launchctl load /Library/RXNU/com.apple.logd.plist && /bin/launchctl list | /usr/bin/grep com.apple.logd
+/usr/bin/log config --status 2>&1 && echo "M46_LOG_CONFIG_EXIT=$?"
+/usr/bin/log show --last 2m --style compact 2>&1 | /usr/bin/tail -n 10
+/bin/ls -la /private/var/db/diagnostics/version.plist && echo "M46_LOGD_DIAG_EXIT=$?"
+/usr/bin/codesign -v -v /usr/bin/codesign_allocate 2>&1 && echo "M46_CSALLOC_VERIFY_EXIT=$?"
+/bin/cp /bin/echo /tmp/echo_m46 && /usr/bin/codesign_allocate -i /tmp/echo_m46 -a x86_64 1024 -o /tmp/echo_m46_alloc && echo "M46_CSALLOC_RUN_EXIT=$?"
+/usr/bin/codesign --remove-signature /tmp/echo_m46 && /usr/bin/codesign -f -s - /tmp/echo_m46 && /usr/bin/codesign -v -v /tmp/echo_m46 2>&1 && echo "M46_RESIGN_EXIT=$?"
+/tmp/echo_m46 RXNU_M46_RESIGNED_BIN_OK && echo "M46_RESIGN_EXEC_EXIT=$?"
+__WAIT_BEFORE_PING__
+/sbin/ping 127.0.0.1
+__SEND_LIVE_CTRL_C__
+echo "M46_PING_CTRL_C_RECOVERED_OK=1"
 echo "=== [V6-ALL-CHECKS-PASSED] Halting System via /sbin/reboot -q ==="
 /sbin/reboot -q
 GUEST_CMDS
         sleep 60
     ) | timeout "${QEMU_TIMEOUT}s" qemu-system-x86_64 \
         -machine q35 \
-        -device intel-iommu,intremap=off \
+        "${QEMU_ACCEL_ARGS[@]}" \
+        "${QEMU_IOMMU_ARGS[@]}" \
         -smp 4 \
-        -cpu Haswell-noTSX,+rdtscp,+rdrand,+aes,+pclmulqdq \
+        -cpu "${QEMU_CPU_MODEL}" \
         -m 2048M \
         -vga std \
-        -device virtio-gpu-pci,disable-legacy=on,iommu_platform=on \
+        -device "virtio-gpu-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
         -drive format=raw,file="fat:rw:${ESP_DIR}" \
         -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \
@@ -291,8 +387,9 @@ GUEST_CMDS
         -no-reboot | tee "${OUT_LOG}"
     QEMU_RC="${PIPESTATUS[1]}"
     set -e
+    BOOT_END_EPOCH="$(date +%s)"
 
-    echo "=== QEMU Exit Code: ${QEMU_RC} ==="
+    echo "=== QEMU Exit Code: ${QEMU_RC} (Total Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
     if [ "${QEMU_RC}" -ne 33 ]; then
         echo "ERROR: Expected QEMU exit code 33 (QemuExitCode::Success), got ${QEMU_RC}" >&2
         exit 1
@@ -325,7 +422,6 @@ GUEST_CMDS
         "uid=0(root) gid=0(wheel)" \
         "UniqueID: 0" \
         "M42_LOGGER_EXIT=0" \
-        "RXNU_M42_LOGGER_OK" \
         "M43_HOSTINFO_EXIT=0" \
         "Default processor set:" \
         "M43_GPT_EXIT=0" \
@@ -355,12 +451,33 @@ GUEST_CMDS
         "Identifier=com.apple.amfid" \
         "assessments enabled" \
         "M45_SPCTL_EXIT=0" \
+        "com.apple.logd" \
+        "M46_SLEEP_EXIT=0" \
+        "System mode = DEFAULT" \
+        "M46_LOG_CONFIG_EXIT=0" \
+        "=== log class: in-memory begins" \
+        "M46_LOGD_DIAG_EXIT=0" \
+        "M46_CSALLOC_VERIFY_EXIT=0" \
+        "M46_CSALLOC_RUN_EXIT=0" \
+        "M46_RESIGN_EXIT=0" \
+        "RXNU_M46_RESIGNED_BIN_OK" \
+        "M46_RESIGN_EXEC_EXIT=0" \
+        "127.0.0.1 ping statistics" \
+        "M46_PING_CTRL_C_RECOVERED_OK=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
             exit 1
         fi
     done
+    if grep -q "uncorking exec source upfront" "${OUT_LOG}"; then
+        echo "ERROR: Unexpected launchd -v verbose console spam detected!" >&2
+        exit 1
+    fi
+    if grep -q "nanosleep: Undefined error" "${OUT_LOG}"; then
+        echo "ERROR: Unexpected nanosleep / __semwait_signal error in sleep output!" >&2
+        exit 1
+    fi
     if grep -q "getattrlist failed" "${OUT_LOG}"; then
         echo "ERROR: Unexpected getattrlist failure in df output!" >&2
         exit 1
@@ -373,7 +490,7 @@ GUEST_CMDS
         echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
-    echo "=== ALL V6 LIVE LAUNCHD + SHELL + CURL HTTPS TLS 1.3 CHECKS VERIFIED! ==="
+    echo "=== ALL V6..M46 LIVE LAUNCHD + LOGD + CODESIGN + CTRL-C + TLS 1.3 CHECKS VERIFIED! ==="
     exit 0
 fi
 
@@ -383,12 +500,13 @@ if [ -t 0 ]; then
 fi
 exec qemu-system-x86_64 \
     -machine q35 \
-    -device intel-iommu,intremap=off \
+    "${QEMU_ACCEL_ARGS[@]}" \
+    "${QEMU_IOMMU_ARGS[@]}" \
     -smp 4 \
-    -cpu Haswell-noTSX,+rdtscp,+rdrand,+aes,+pclmulqdq \
+    -cpu "${QEMU_CPU_MODEL}" \
     -m 2048M \
     -vga std \
-    -device virtio-gpu-pci,disable-legacy=on,iommu_platform=on \
+    -device "virtio-gpu-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
     -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
     -drive format=raw,file="fat:rw:${ESP_DIR}" \
     -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \

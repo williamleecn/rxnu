@@ -363,6 +363,27 @@ impl RamFs {
         Ok(())
     }
 
+    pub fn chmod_path(&self, path: &str, new_perm: u16, follow_leaf: bool) -> BsdResult<()> {
+        let resolved = self.resolve_path_with_symlinks(path, follow_leaf)?;
+        let folded = self.fold_firmlink_path(&resolved);
+        {
+            let g_pre = self.files.lock();
+            if !g_pre.contains_key(&folded) {
+                drop(g_pre);
+                let _ = self.copy_up_streaming_file_for_write(&folded);
+            }
+        }
+        let mut g = self.files.lock();
+        if let Some(VfsEntry::RegularFile { mode, .. }) = g.get_mut(&folded) {
+            *mode = (*mode & 0o170000) | (new_perm & 0o7777);
+            return Ok(());
+        }
+        if g.contains_key(&folded) || self.lookup_hfs_fallback(&folded).is_some() {
+            return Ok(());
+        }
+        Err(Errno::Enoent)
+    }
+
     pub fn rename(&self, old_path: &str, new_path: &str) -> BsdResult<()> {
         {
             let g_pre = self.files.lock();
@@ -617,6 +638,22 @@ impl RamFs {
     }
 
     pub fn write_console(&self, data: &[u8]) {
+        let is_launchd_internal = data
+            .windows(21)
+            .any(|w| w == b"com.apple.xpc.launchd");
+        if is_launchd_internal {
+            let mut end = data.len();
+            while end > 0 && matches!(data[end - 1], 0 | 10 | 13 | 32) {
+                end -= 1;
+            }
+            if end > 0 {
+                let _ = self.oslog.append_log_data(1, "launchd", 0, 0x00, &data[..end]);
+            }
+            if !self.is_interactive_serial_input() {
+                self.console_capture.lock().extend_from_slice(data);
+            }
+            return;
+        }
         if self.is_interactive_serial_input() {
             rxnu_hal::console::write_serial_bytes(data);
             return;

@@ -1,0 +1,8 @@
+[package]
+name = "bin-codesign-allocate"
+version = "8.1.0"
+edition = "2021"
+
+[[bin]]
+name = "bin-codesign-allocate"
+path = "src/main.rs"

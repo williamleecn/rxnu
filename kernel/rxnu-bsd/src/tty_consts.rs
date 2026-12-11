@@ -70,3 +70,5 @@ pub const ECHOCTL: u64 = 0x0000_0040;
 pub const ISIG: u64 = 0x0000_0080;
 pub const ICANON: u64 = 0x0000_0100;
 pub const IEXTEN: u64 = 0x0000_0400;
+
+pub const NOFLSH: u64 = 0x8000_0000;

@@ -1,7 +1,21 @@
-//! Apple Darwin Mach-O `LC_CODE_SIGNATURE` (`0x1D`) & `#169 csops` ABI Constants (`Stage M40` — `v7.0.0` GA).
-//! Reference: `xnu/osfmk/kern/cs_blobs.h` & `xnu/bsd/sys/codesign.h`.
+//! Apple Darwin Mach-O `LC_CODE_SIGNATURE` (`0x1D`), `codesign_allocate`, & `#169 csops` ABI Constants
+//! (`Stage M40` — `v7.0.0` GA & `Stage M46` — `v8.1.0`).
+//! Reference: `xnu/osfmk/kern/cs_blobs.h`, `xnu/bsd/sys/codesign.h`, & `Security/.../codesign_alloc.cpp`.
 
 pub const LC_CODE_SIGNATURE: u32 = 0x0000_001D;
+
+// Mach-O Fat & CPU type constants (`<mach/machine.h>`, `<mach-o/fat.h>`)
+pub const FAT_MAGIC_BE: u32 = 0xCAFE_BABE;
+pub const CPU_TYPE_I386: u32 = 0x0000_0007;
+pub const CPU_TYPE_X86_64_CS: u32 = 0x0100_0007;
+pub const CPU_TYPE_ARM64_CS: u32 = 0x0100_000C;
+pub const CPU_SUBTYPE_X86_64_ALL: u32 = 3;
+pub const CPU_SUBTYPE_X86_64_H: u32 = 8;
+pub const CPU_SUBTYPE_ARM64_ALL: u32 = 0;
+pub const CPU_SUBTYPE_ARM64E: u32 = 2;
+pub const CODESIGN_ALLOC_SUPERBLOB_ALIGN: usize = 16;
+pub const CODESIGN_ALLOC_LINKEDIT_VM_ALIGN: u64 = 0x4000;
+pub const CODESIGN_ALLOC_FAT_SLICE_ALIGN_POW2: u32 = 14; // 16 KiB (`1 << 14`)
 
 // Big-endian SuperBlob & Blob magic numbers (`xnu/osfmk/kern/cs_blobs.h`)
 pub const CSMAGIC_REQUIREMENT: u32 = 0xFADE_0C00;

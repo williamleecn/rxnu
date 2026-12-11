@@ -6,16 +6,57 @@
 pub use crate::codesign_consts::*;
 use crate::errno::{BsdResult, Errno};
 use crate::mach_fat::unwrap_fat_macho_source;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use rxnu_crypto::Sha256;
+use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::FilePageSource;
 use rxnu_mach::KernReturn;
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const MAX_SUPERBLOB_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHED_CODE_SIGNATURES: usize = 4_096;
+
+#[allow(clippy::type_complexity)]
+static GLOBAL_CS_SIG_CACHE: IrqSpinLock<BTreeMap<(u64, bool), Option<Arc<MachOCodeSignature>>>> =
+    IrqSpinLock::new(BTreeMap::new());
+static GLOBAL_VERIFIED_CS_PAGES: IrqSpinLock<BTreeMap<(u64, [u8; CS_CDHASH_LEN]), Vec<u64>>> =
+    IrqSpinLock::new(BTreeMap::new());
+
+fn is_cs_page_already_verified(cid: u64, cdhash: &[u8; CS_CDHASH_LEN], page_idx: usize) -> bool {
+    if cid == 0 {
+        return false;
+    }
+    let word = page_idx / 64;
+    let bit = 1u64 << (page_idx % 64);
+    GLOBAL_VERIFIED_CS_PAGES
+        .lock()
+        .get(&(cid, *cdhash))
+        .and_then(|v| v.get(word))
+        .is_some_and(|&w| (w & bit) != 0)
+}
+
+fn mark_cs_page_verified(cid: u64, cdhash: &[u8; CS_CDHASH_LEN], page_idx: usize) {
+    if cid == 0 {
+        return;
+    }
+    let word = page_idx / 64;
+    let bit = 1u64 << (page_idx % 64);
+    let mut g = GLOBAL_VERIFIED_CS_PAGES.lock();
+    if g.len() >= MAX_CACHED_CODE_SIGNATURES && !g.contains_key(&(cid, *cdhash)) {
+        if let Some(first_k) = g.keys().next().cloned() {
+            g.remove(&first_k);
+        }
+    }
+    let vec_bits = g.entry((cid, *cdhash)).or_default();
+    if vec_bits.len() <= word {
+        vec_bits.resize(word + 1, 0);
+    }
+    vec_bits[word] |= bit;
+}
 
 #[inline]
 fn be_u32(b: &[u8], off: usize) -> Option<u32> {
@@ -275,11 +316,15 @@ impl MachOCodeSignature {
         };
         if !parsed_cs.page_sha256_hashes.is_empty() && parsed_cs.page_size <= 16384 {
             if let Ok(sl) = unwrap_fat_macho_source(Arc::clone(raw_source)) {
-                let want = (parsed_cs.code_limit as usize).min(parsed_cs.page_size);
-                if want > 0 {
-                    let mut p0 = vec![0u8; want];
-                    if sl.read_at(0, &mut p0).is_ok() && !parsed_cs.verify_code_page_bytes(0, &p0) {
-                        return Err(Errno::Ebadexec);
+                let sl_cid = sl.cache_id();
+                if !is_cs_page_already_verified(sl_cid, &parsed_cs.cdhash, 0) {
+                    let want = (parsed_cs.code_limit as usize).min(parsed_cs.page_size);
+                    if want > 0 {
+                        let mut p0 = vec![0u8; want];
+                        if sl.read_at(0, &mut p0).is_ok() && !parsed_cs.verify_code_page_bytes(0, &p0) {
+                            return Err(Errno::Ebadexec);
+                        }
+                        mark_cs_page_verified(sl_cid, &parsed_cs.cdhash, 0);
                     }
                 }
             }
@@ -288,11 +333,17 @@ impl MachOCodeSignature {
         Ok(parsed_cs)
     }
 
-    /// Extracts and parses `LC_CODE_SIGNATURE` from a `FilePageSource` (supporting Universal `Fat` binaries!).
+    /// Extracts and parses `LC_CODE_SIGNATURE` from a `FilePageSource` (cached by `cache_id`!).
     pub fn extract_from_source(
         raw_source: &Arc<dyn FilePageSource>,
         is_apple_platform: bool,
     ) -> Option<Self> {
+        let raw_cid = raw_source.cache_id();
+        if raw_cid != 0 {
+            if let Some(hit) = GLOBAL_CS_SIG_CACHE.lock().get(&(raw_cid, is_apple_platform)).cloned() {
+                return hit.map(|a| (*a).clone());
+            }
+        }
         let slice_src = unwrap_fat_macho_source(Arc::clone(raw_source)).ok()?;
         let hdr_cap = (slice_src.file_len() as usize).min(16384);
         if hdr_cap < 32 {
@@ -300,16 +351,28 @@ impl MachOCodeSignature {
         }
         let mut hdr = vec![0u8; hdr_cap];
         let n = slice_src.read_at(0, &mut hdr).ok()?;
-        let (sig_off, sig_len) = Self::find_lc_code_signature(&hdr[..n])?;
-        if sig_off.saturating_add(sig_len as u64) > slice_src.file_len() {
-            return None;
+        let parsed_opt = (|| -> Option<Arc<Self>> {
+            let (sig_off, sig_len) = Self::find_lc_code_signature(&hdr[..n])?;
+            if sig_off.saturating_add(sig_len as u64) > slice_src.file_len() {
+                return None;
+            }
+            let mut blob = vec![0u8; sig_len];
+            let got = slice_src.read_at(sig_off, &mut blob).ok()?;
+            if got != sig_len {
+                return None;
+            }
+            Self::parse_superblob(&blob, is_apple_platform).ok().map(Arc::new)
+        })();
+        if raw_cid != 0 {
+            let mut g = GLOBAL_CS_SIG_CACHE.lock();
+            if g.len() >= MAX_CACHED_CODE_SIGNATURES && !g.contains_key(&(raw_cid, is_apple_platform)) {
+                if let Some(&first_k) = g.keys().next() {
+                    g.remove(&first_k);
+                }
+            }
+            g.insert((raw_cid, is_apple_platform), parsed_opt.clone());
         }
-        let mut blob = vec![0u8; sig_len];
-        let got = slice_src.read_at(sig_off, &mut blob).ok()?;
-        if got != sig_len {
-            return None;
-        }
-        Self::parse_superblob(&blob, is_apple_platform).ok()
+        parsed_opt.map(|a| (*a).clone())
     }
 
     /// Verifies a single demand-paged code page (`page_idx`) against its `CS_CodeDirectory` SHA-256 slot!
@@ -404,13 +467,17 @@ impl FilePageSource for VerifiedCodePageSource {
             if p_end > read_end {
                 break;
             }
-            let rel = (p_start - file_offset) as usize;
-            if !self
-                .sig
-                .verify_code_page_bytes(p_idx, &dst[rel..rel + valid_len])
-            {
-                dst.fill(0);
-                return Err(KernReturn::ProtectionFailure);
+            let inner_cid = self.inner.cache_id();
+            if !is_cs_page_already_verified(inner_cid, &self.sig.cdhash, p_idx) {
+                let rel = (p_start - file_offset) as usize;
+                if !self
+                    .sig
+                    .verify_code_page_bytes(p_idx, &dst[rel..rel + valid_len])
+                {
+                    dst.fill(0);
+                    return Err(KernReturn::ProtectionFailure);
+                }
+                mark_cs_page_verified(inner_cid, &self.sig.cdhash, p_idx);
             }
             p_idx += 1;
         }
