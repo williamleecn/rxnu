@@ -634,7 +634,17 @@ impl XnuSyscallRouter {
             297..=300 => Ok(0),
             SYS_ULOCK_WAIT_BSD | SYS_ULOCK_WAKE_BSD | SYS_ULOCK_WAIT2_BSD => Ok(0),
 
-            SYS_PTHREAD_KILL | SYS_DISABLE_THREADSIGNAL | SYS_PTHREAD_MARKCANCEL => Ok(0),
+            SYS_PTHREAD_KILL => {
+                let sig = frame.arg1_rsi as u32;
+                if sig > 31 {
+                    return Err(Errno::Einval);
+                }
+                if sig != 0 {
+                    proc.vfs.signal_pid(proc.pid, sig)?;
+                }
+                Ok(0)
+            }
+            SYS_DISABLE_THREADSIGNAL | SYS_PTHREAD_MARKCANCEL => Ok(0),
             SYS_PTHREAD_CANCELED => {
                 if frame.arg0_rdi == 0 {
                     Err(Errno::Einval)
@@ -811,12 +821,32 @@ impl XnuSyscallRouter {
             | SYS_REGISTER_UEXC_HANDLER
             | SYS_NET_QOS_GUIDELINE
             | SYS_OS_FAULT_WITH_PAYLOAD
-            | SYS_LOG_DATA
             | SYS_OBJC_BP_ASSIST_CFG_NP
             | SYS_DEBUG_SYSCALL_REJECT
             | SYS_DEBUG_SYSCALL_REJECT_CONFIG
             | SYS_RECORD_SYSTEM_EVENT
             | SYS_THREAD_SELFCOUNTS => Ok(0),
+
+                SYS_LOG_DATA => {
+                    let tag = frame.arg0_rdi as u32;
+                    let flags = frame.arg1_rsi as u32;
+                    let buf_uptr = frame.arg2_rdx;
+                    let size = frame.arg3_r10 as usize;
+                    if buf_uptr == 0 || size == 0 || size > crate::vfs::oslog_consts::MAX_SYS_LOG_DATA_BYTES {
+                        return Err(Errno::Einval);
+                    }
+                    let payload = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(buf_uptr, size)
+                        .map_err(Errno::from_kern_return)?;
+                    let comm = proc.comm.lock().clone();
+                    proc.vfs
+                        .oslog
+                        .append_log_data(proc.pid, &comm, tag, flags, &payload)?;
+                    Ok(0)
+                }
 
                 _ => {
                     handled = false;

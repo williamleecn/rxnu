@@ -356,6 +356,8 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
         for xpc_dir in [
             "/System/Library/Frameworks/Security.framework/XPCServices",
             "/System/Library/Frameworks/Security.framework/Versions/A/XPCServices",
+            "/System/Library/PrivateFrameworks/AccountPolicy.framework/XPCServices",
+            "/System/Library/PrivateFrameworks/AccountPolicy.framework/Versions/A/XPCServices",
         ] {
             let _ = vfs.unlink(xpc_dir);
         }
@@ -394,6 +396,89 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
     let _ = vfs.insert_file_with_mode("/usr/libexec/rc.temporaryDataVolume", 0o100755, noop_sh.to_vec());
     let _ = vfs.insert_file_with_mode("/private/etc/rc.cdrom", 0o100755, noop_sh.to_vec());
     let _ = vfs.insert_file_with_mode("/usr/sbin/BootCacheControl", 0o100755, noop_sh.to_vec());
+
+    vfs.enable_oslog_device();
+    let _ = vfs.mkdir("/private/var/db/diagnostics");
+    let _ = vfs.mkdir("/private/var/db/uuidtext");
+
+    let od_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.apple.opendirectoryd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/libexec/opendirectoryd</string>
+    </array>
+    <key>StandardInPath</key>
+    <string>/dev/null</string>
+    <key>StandardOutPath</key>
+    <string>/dev/null</string>
+    <key>StandardErrorPath</key>
+    <string>/dev/null</string>
+    <key>POSIXSpawnType</key>
+    <string>Interactive</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>__CFPREFERENCES_AVOID_DAEMON</key>
+        <string>1</string>
+        <key>__CF_USER_TEXT_ENCODING</key>
+        <string>0x0:0:0</string>
+    </dict>
+    <key>MachServices</key>
+    <dict>
+        <key>com.apple.system.opendirectoryd.api</key>
+        <true/>
+    </dict>
+</dict>
+</plist>
+"#;
+    let _ = vfs.insert_file_with_mode(
+        "/System/Library/LaunchDaemons/com.apple.opendirectoryd.plist",
+        0o100644,
+        od_plist.to_vec(),
+    );
+
+    let configd_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.apple.configd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/libexec/configd</string>
+        <string>-b</string>
+    </array>
+    <key>StandardInPath</key>
+    <string>/dev/null</string>
+    <key>StandardOutPath</key>
+    <string>/dev/null</string>
+    <key>StandardErrorPath</key>
+    <string>/dev/null</string>
+    <key>POSIXSpawnType</key>
+    <string>Interactive</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>__CFPREFERENCES_AVOID_DAEMON</key>
+        <string>1</string>
+    </dict>
+    <key>MachServices</key>
+    <dict>
+        <key>com.apple.SystemConfiguration.configd</key>
+        <true/>
+        <key>com.apple.SystemConfiguration.configd.watchdog</key>
+        <true/>
+    </dict>
+</dict>
+</plist>
+"#;
+    let _ = vfs.insert_file_with_mode(
+        "/System/Library/LaunchDaemons/com.apple.configd.plist",
+        0o100644,
+        configd_plist.to_vec(),
+    );
 
     let console_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -443,7 +528,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v7.1.0 (M41) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v7.2.0 (M42) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);

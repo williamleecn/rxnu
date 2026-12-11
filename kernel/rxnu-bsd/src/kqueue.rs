@@ -25,8 +25,11 @@ pub const EVFILT_WORKLOOP: i16 = -17;
 pub const NOTE_WL_THREAD_REQUEST: u32 = 0x0000_0001;
 pub const NOTE_WL_SYNC_WAIT: u32 = 0x0000_0004;
 pub const NOTE_WL_SYNC_WAKE: u32 = 0x0000_0008;
-pub const NOTE_WL_END_OWNERSHIP: u32 = 0x0000_0010;
+pub const NOTE_WL_UPDATE_QOS: u32 = 0x0000_0010;
+pub const NOTE_WL_END_OWNERSHIP: u32 = 0x0000_0020;
+pub const NOTE_WL_DISCOVER_OWNER: u32 = 0x0000_0080;
 pub const NOTE_WL_IGNORE_ESTALE: u32 = 0x0000_0100;
+pub const NOTE_WL_SYNC_IPC: u32 = 0x8000_0000;
 pub const EV_EXTIDX_WL_ADDR: usize = 1;
 pub const EV_EXTIDX_WL_MASK: usize = 2;
 pub const EV_EXTIDX_WL_VALUE: usize = 3;
@@ -251,6 +254,16 @@ impl KqueueInstance {
         self.notes.lock().is_empty()
     }
 
+    /// Returns `true` when `(EVFILT_WORKLOOP, waiter_ident)` has `NOTE_WL_SYNC_WAIT` set
+    /// without a matching preposted or delivered `NOTE_WL_SYNC_WAKE`.
+    pub fn is_workloop_sync_wait_pending(&self, waiter_ident: u64) -> bool {
+        let g = self.notes.lock();
+        g.get(&(EVFILT_WORKLOOP, waiter_ident)).map_or(false, |kn| {
+            (kn.watch_fflags & NOTE_WL_SYNC_WAIT) != 0
+                && (kn.watch_fflags & NOTE_WL_SYNC_WAKE) == 0
+        })
+    }
+
     /// Delivers an `EVFILT_PROC` lifecycle notification (`NOTE_EXIT`, `NOTE_FORK`, `NOTE_EXEC`, `NOTE_SIGNAL`).
     pub fn notify_proc_event(&self, pid: u32, event_fflag: u32, status_or_child_data: i64) {
         let mut g = self.notes.lock();
@@ -378,7 +391,26 @@ impl KqueueInstance {
             }
 
             if (ch.flags & EV_DELETE) != 0 {
-                g.remove(&key);
+                let removed = g.remove(&key);
+                if removed.is_none()
+                    && ch.filter == EVFILT_WORKLOOP
+                    && (ch.flags & EV_ADD) == 0
+                {
+                    if max_events > 0 && ready.len() < max_events {
+                        ready.push(KeventQosWire {
+                            ident: ch.ident,
+                            filter: ch.filter,
+                            flags: ch.flags | EV_ERROR,
+                            qos: ch.qos,
+                            udata: ch.udata,
+                            fflags: ch.fflags,
+                            xflags: 0,
+                            data: Errno::Enoent.code() as i64,
+                            ext: ch.ext,
+                        });
+                    }
+                    continue;
+                }
                 if max_events > 0 && ready.len() < max_events && (ch.flags & EV_RECEIPT) != 0 {
                     ready.push(KeventQosWire {
                         ident: ch.ident,
@@ -416,10 +448,15 @@ impl KqueueInstance {
                     triggered: timer_immediate,
                     enabled: (ch.flags & EV_DISABLE) == 0,
                 });
+                let prev_wl_sync = if ch.filter == EVFILT_WORKLOOP {
+                    entry.watch_fflags & (NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE)
+                } else {
+                    0
+                };
                 entry.flags = ch.flags;
                 entry.qos = ch.qos;
                 entry.udata = ch.udata;
-                entry.watch_fflags = ch.fflags & !NOTE_TRIGGER;
+                entry.watch_fflags = (ch.fflags & !NOTE_TRIGGER) | prev_wl_sync;
                 entry.ext = ch.ext;
                 if ch.filter == EVFILT_TIMER {
                     entry.timer_period_ns = period_ns;
@@ -461,12 +498,15 @@ impl KqueueInstance {
 
             if ch.filter == EVFILT_WORKLOOP {
                 if let Some(kn) = g.get_mut(&key) {
-                    if (ch.fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_SYNC_WAKE)) != 0
-                        && (ch.flags & EV_DISABLE) == 0
-                    {
+                    if (ch.fflags & NOTE_WL_SYNC_WAKE) != 0 {
+                        kn.watch_fflags |= NOTE_WL_SYNC_WAKE;
+                    }
+                    if (ch.fflags & NOTE_WL_THREAD_REQUEST) != 0 && (ch.flags & EV_DISABLE) == 0 {
                         kn.triggered = true;
                         kn.pending_fflags = ch.fflags;
-                    } else if (ch.fflags & NOTE_WL_END_OWNERSHIP) != 0 {
+                    } else if (ch.fflags & NOTE_WL_END_OWNERSHIP) != 0
+                        && (ch.fflags & NOTE_WL_THREAD_REQUEST) != 0
+                    {
                         kn.triggered = false;
                     }
                 }
@@ -539,7 +579,14 @@ impl KqueueInstance {
                         })
                         .unwrap_or(0);
                     if pending > 0 {
-                        kn.data = pending as i64;
+                        if (kn.watch_fflags & MACH_RCV_MSG_FFLAG) == 0 {
+                            let member_pn = ipc
+                                .first_ready_member_on_port_or_pset(pname)
+                                .unwrap_or(pname);
+                            kn.data = member_pn.raw() as i64;
+                        } else {
+                            kn.data = pending as i64;
+                        }
                         kn.triggered = true;
                     } else {
                         kn.triggered = false;
@@ -570,7 +617,11 @@ impl KqueueInstance {
                     continue;
                 }
 
-                let out_fflags = if kn.pending_fflags != 0 {
+                let out_fflags = if kn.filter == EVFILT_MACHPORT
+                    && (kn.watch_fflags & MACH_RCV_MSG_FFLAG) == 0
+                {
+                    0
+                } else if kn.pending_fflags != 0 {
                     kn.pending_fflags
                 } else {
                     kn.watch_fflags

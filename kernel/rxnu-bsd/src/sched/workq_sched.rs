@@ -530,6 +530,26 @@ impl SchedulerInner {
             }
         }
         let mut total = 0usize;
+        for t in &mut self.tasks {
+            if let SchedProcState::BlockedWorkloopSync {
+                wl_id,
+                waiter_ident,
+            } = t.state
+            {
+                let still_pending = t
+                    .proc
+                    .workloop_kqueues
+                    .lock()
+                    .get(&wl_id)
+                    .map_or(false, |kq| kq.is_workloop_sync_wait_pending(waiter_ident));
+                if !still_pending {
+                    t.ctx.rax = 0;
+                    t.ctx.rflags &= !1u64;
+                    t.state = SchedProcState::Ready;
+                    total += 1;
+                }
+            }
+        }
         for p in procs {
             total += self.pump_process_workqueues(&p);
         }
@@ -685,7 +705,7 @@ impl SchedulerInner {
                         if self.pump_all_workqueues() > 0 || self.next_ready_after(cur).is_some() {
                             break;
                         }
-                        rxnu_hal::arch::wait_for_interrupt_once();
+                        core::hint::spin_loop();
                     }
                     self.wake_expired_sleepers(rxnu_hal::time::monotonic_ns());
                     let _ = self.pump_all_workqueues();

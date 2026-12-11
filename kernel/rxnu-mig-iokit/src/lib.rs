@@ -89,7 +89,11 @@ impl IokitMigServer {
         let Ok(req_hdr) = MachMsgHeaderWire::decode(packet) else {
             return Vec::new();
         };
-        let msg_len = (req_hdr.msgh_size as usize).min(packet.len());
+        let msg_len = if req_hdr.msgh_size == 0 {
+            packet.len()
+        } else {
+            (req_hdr.msgh_size as usize).min(packet.len())
+        };
         let body = &packet[..msg_len];
 
         let outcome = match req_hdr.msgh_id {
@@ -168,6 +172,20 @@ impl IokitMigServer {
         port_name: PortName,
         trailing_result: Option<KernReturn>,
     ) -> Vec<u8> {
+        Self::encode_single_port_complex_reply_with_disp(
+            req_hdr,
+            port_name,
+            MACH_MSG_TYPE_MOVE_SEND,
+            trailing_result,
+        )
+    }
+
+    fn encode_single_port_complex_reply_with_disp(
+        req_hdr: &MachMsgHeaderWire,
+        port_name: PortName,
+        disposition: u8,
+        trailing_result: Option<KernReturn>,
+    ) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
         MachMsgHeaderWire {
             msgh_bits: MACH_MSGH_BITS_COMPLEX | mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
@@ -182,7 +200,7 @@ impl IokitMigServer {
         out.extend_from_slice(&1u32.to_le_bytes());
         MachPortDescriptorWire {
             name: port_name,
-            disposition: MACH_MSG_TYPE_MOVE_SEND,
+            disposition,
         }
         .encode(&mut out);
         if let Some(res) = trailing_result {

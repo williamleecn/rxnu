@@ -213,6 +213,13 @@ impl PsynchTable {
     }
 
     /// `#367 workq_open()`
+    pub fn reset_for_exec(&self) {
+        self.queues.lock().clear();
+        self.workq_opened.store(false, Ordering::Release);
+        self.workq_requested_threads.store(0, Ordering::Release);
+        self.workq_parked_threads.store(0, Ordering::Release);
+    }
+
     pub fn workq_open(&self) -> i64 {
         self.workq_opened.store(true, Ordering::Release);
         0

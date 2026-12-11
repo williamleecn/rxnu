@@ -49,6 +49,12 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[1, 112], name: "kern.osreleasetype", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 114], name: "kern.dyld_flags", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
     SysctlOidMeta { mib: &[1, 115], name: "kern.osbuildconfig", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 116], name: "kern.msgbuf", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[1, 117], name: "kern.oslog_msgbuf_dropped_charcount", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "IU" },
+    SysctlOidMeta { mib: &[1, 118], name: "kern.bootsessionuuid", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 119], name: "kern.monotonicclock_usecs", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+    SysctlOidMeta { mib: &[1, 120], name: "kern.monotonicclock", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+    SysctlOidMeta { mib: &[1, 123], name: "kern.oslog_ring", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 1], name: "hw.machine", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 2], name: "hw.model", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 3], name: "hw.ncpu", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
@@ -67,6 +73,7 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[6, 108], name: "hw.packages", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[6, 110], name: "machdep.cpu.brand_string", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 111], name: "hw.targettype", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[6, 112], name: "hw.tbfrequency", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
     SysctlOidMeta { mib: &[6, 240], name: "hw.memsize", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
 ];
 

@@ -38,7 +38,7 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v7.1.0 (M41) Kernel ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v7.2.0 (M42) Kernel ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
@@ -155,7 +155,7 @@ PYEOF
     sleep 0.3
 
     echo "=== [3/3] Booting 4-Core QEMU Q35 with Unmodified Apple /sbin/launchd (PID 1) & BaseSystem_15.2_24C101.dmg ==="
-    QEMU_TIMEOUT="${QEMU_TIMEOUT:-240}"
+    QEMU_TIMEOUT="${QEMU_TIMEOUT:-300}"
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
     rm -f "${OUT_LOG}"
 
@@ -200,7 +200,14 @@ echo "=== [V6-CHECK 4] Live e1000e HTTP & HTTPS TLS 1.3 via /usr/bin/curl ==="
 echo "=== [M37-CHECK 5] Core XPC Daemons & Native /usr/sbin/sysctl, /sbin/ifconfig, /sbin/route, /sbin/ping, /usr/sbin/scutil ==="
 /bin/launchctl list
 /usr/sbin/sysctl kern.ostype kern.osrelease hw.ncpu
-echo "open" | /usr/sbin/scutil
+printf 'open\nd.init\nd.add ServerAddresses * 10.0.3.3\nset State:/Network/Global/DNS\nd.init\nd.add PrimaryInterface en0\nd.add Router 10.0.3.2\nset State:/Network/Global/IPv4\nd.init\nd.add Addresses * 10.0.3.15\nd.add SubnetMasks * 255.255.255.0\nset State:/Network/Interface/en0/IPv4\nshow State:/Network/Global/IPv4\nquit\n' | /usr/sbin/scutil
+/usr/sbin/scutil --dns | /usr/bin/head -n 8
+/usr/bin/id
+/usr/bin/dscl . -read /Users/root UniqueID PrimaryGroupID UserShell
+/usr/bin/logger -t rxnu_m42 "RXNU_M42_LOGGER_OK" && echo "M42_LOGGER_EXIT=$?"
+/usr/sbin/sysctl kern.msgbuf kern.bootsessionuuid
+/usr/sbin/sysctl kern.oslog_ring | /usr/bin/tail -n 10
+/usr/bin/log help | /usr/bin/head -n 2
 /sbin/ifconfig lo0
 /sbin/ifconfig en0
 /sbin/route -n get default
@@ -273,6 +280,11 @@ GUEST_CMDS
         "Identifier=com.apple.ls" \
         "IOSurfaceRoot" \
         "registered, matched, active" \
+        "PrimaryInterface : en0" \
+        "uid=0(root) gid=0(wheel)" \
+        "UniqueID: 0" \
+        "M42_LOGGER_EXIT=0" \
+        "RXNU_M42_LOGGER_OK" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2

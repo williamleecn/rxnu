@@ -438,6 +438,7 @@ impl BsdProcess {
         self.task.vm.lock().reset_for_execve();
         *self.cthread_tls_base.lock() = 0;
         *self.pthread_reg.lock() = PthreadRegistration::default();
+        self.psynch.reset_for_exec();
         let new_wkq = KqueueInstance::new();
         self.vfs.register_kqueue_watcher(&new_wkq);
         *self.workq_kqueue.lock() = new_wkq;

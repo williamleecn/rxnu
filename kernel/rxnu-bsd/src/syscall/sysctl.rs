@@ -1,5 +1,5 @@
 //! Darwin 144-byte `stat64`, 648-byte `kinfo_proc` & `sysctl` MIB Evaluators
-//! (including macOS 15.2 `BaseSystem` `/sbin/launchd` & `libsystem_darwin` `os_variant` MIBs).
+//! (including macOS 15.2 `BaseSystem` `/sbin/launchd`, `logd` `bootsessionuuid`, & `libsystem_darwin` `os_variant` MIBs).
 
 use super::*;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -69,7 +69,7 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.proc.all" => Some(&[1, 14, 0, 0]),
         "kern.ngroups" => Some(&[1, 18]),
         "kern.saved_ids" => Some(&[1, 20]),
-        "kern.boottime" => Some(&[1, 21]),
+        "kern.boottime" | "kern.waketime" => Some(&[1, 21]),
         "kern.maxfilesperproc" => Some(&[1, 29]),
         "kern.maxprocperuid" => Some(&[1, 30]),
         "kern.usrstack64" => Some(&[1, 59]),
@@ -77,7 +77,20 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.safeboot" => Some(&[1, 71]),
         "kern.osproductversion" | "kern.osproductversioncompat" => Some(&[1, 101]),
         "kern.bootargs" => Some(&[1, 102]),
-        "kern.uuid" | "kern.bootuuid" | "kern.apfsprebootuuid" => Some(&[1, 103]),
+        "kern.uuid"
+        | "kern.bootuuid"
+        | "kern.apfsprebootuuid"
+        | "kern.kernelcacheuuid"
+        | "kern.systemfilesetuuid"
+        | "kern.auxiliaryfilesetuuid"
+        | "kern.filesetuuid"
+        | "kern.targetsystemvolgroupuuid" => Some(&[1, 103]),
+        "kern.bootsessionuuid" => Some(&[1, 118]),
+        "kern.monotonicclock_usecs" => Some(&[1, 119]),
+        "kern.monotonicclock" => Some(&[1, 120]),
+        "kern.sleeptime" => Some(&[1, 121]),
+        "kern.userspacereboottime" => Some(&[1, 122]),
+        "kern.oslog_ring" => Some(&[1, 123]),
         "kern.secure_kernel" => Some(&[1, 104]),
         "kern.singleuser" => Some(&[1, 105]),
         "kern.hv_vmm_present" => Some(&[1, 106]),
@@ -89,11 +102,16 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.iossupportversion" => Some(&[1, 113]),
         "kern.dyld_flags" => Some(&[1, 114]),
         "kern.osbuildconfig" => Some(&[1, 115]),
+        "kern.msgbuf" => Some(&[1, 116]),
+        "kern.oslog_msgbuf_dropped_charcount" | "debug.oslog_msgbuf_dropped_charcount" => {
+            Some(&[1, 117])
+        }
         "kern.netboot"
         | "kern.roots_installed"
         | "kern.serverperfmode"
         | "kern.willshutdown"
-        | "kern.willuserspacereboot" => Some(&[1, 104]),
+        | "kern.willuserspacereboot"
+        | "kern.darkboot" => Some(&[1, 104]),
         "hw.machine" => Some(&[6, 1]),
         "hw.model" | "hw.target" | "hw.product" => Some(&[6, 2]),
         "hw.ncpu" => Some(&[6, 3]),
@@ -101,6 +119,9 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "hw.physmem" => Some(&[6, 5]),
         "hw.usermem" => Some(&[6, 6]),
         "hw.pagesize" | "hw.pagesize_compat" | "vm.pagesize" => Some(&[6, 7]),
+        "hw.tbfrequency" | "hw.tbfrequency_compat" | "machdep.tsc.frequency" => Some(&[6, 112]),
+        "hw.cpufrequency" | "hw.cpufrequency_max" | "hw.cpufrequency_min"
+        | "hw.busfrequency" => Some(&[6, 112]),
         "hw.memsize" => Some(&[6, 240]),
         "hw.activecpu" | "hw.logicalcpu" | "hw.logicalcpu_max" | "hw.physicalcpu"
         | "hw.physicalcpu_max" => Some(&[6, 25]),
@@ -170,7 +191,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v7.1.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v7.2.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -220,7 +241,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
                 Ok((b"-v dyld_flags=0x00000008\0".to_vec(), false))
             }
         }
-        (1, 103) => Ok((b"52584E55-1502-6000-8000-001122334455\0".to_vec(), false)),
+        (1, 103) | (1, 118) => Ok((b"52584E55-1502-6000-8000-001122334455\0".to_vec(), false)),
         (1, 104) => Ok((0i32.to_le_bytes().to_vec(), true)),
         (1, 105) => Ok((SYSCTL_SINGLE_USER_MODE.load(Ordering::Acquire).to_le_bytes().to_vec(), true)),
         (1, 106) => Ok((1i32.to_le_bytes().to_vec(), true)),
@@ -241,6 +262,25 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             Ok((flags.to_le_bytes().to_vec(), true))
         }
         (1, 115) => Ok((b"release\0".to_vec(), false)),
+        (1, 116) => Ok((proc.vfs.oslog.msgbuf_limit_i32().to_le_bytes().to_vec(), true)),
+        (1, 117) => Ok((0u32.to_le_bytes().to_vec(), true)),
+        (1, 119) => {
+            let us = rxnu_hal::time::monotonic_ns() / 1_000;
+            Ok((us.to_le_bytes().to_vec(), true))
+        }
+        (1, 120) => {
+            let secs = rxnu_hal::time::monotonic_ns() / 1_000_000_000;
+            Ok((secs.to_le_bytes().to_vec(), true))
+        }
+        (1, 121) => Ok(([0u8; 16].to_vec(), false)),
+        (1, 122) => Ok((0u64.to_le_bytes().to_vec(), true)),
+        (1, 123) => {
+            let mut b = proc.vfs.oslog.snapshot_msgbuf_bytes();
+            if !b.ends_with(&[0]) {
+                b.push(0);
+            }
+            Ok((b, false))
+        }
         (3, 1) => Ok((proc.vfs.format_df_table(), false)),
         (4, 17) => {
             if !is_native && mib.len() == 2 {
@@ -299,6 +339,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (6, 109) => Ok((0u32.to_le_bytes().to_vec(), true)),
         (6, 110) => Ok((b"RXNU Virtual x86_64 CPU\0".to_vec(), false)),
         (6, 111) => Ok((b"Mac\0".to_vec(), false)),
+        (6, 112) => Ok((1_000_000_000u64.to_le_bytes().to_vec(), true)),
         _ => Err(Errno::Enoent),
     }
 }

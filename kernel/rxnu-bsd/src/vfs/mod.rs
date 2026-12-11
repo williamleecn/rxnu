@@ -34,8 +34,11 @@ mod apfs_mount;
 pub mod consts;
 mod fat32_mount;
 mod hfsplus_mount;
+mod fd_ext;
 mod fd_table;
 mod open_file;
+pub mod oslog;
+pub mod oslog_consts;
 pub mod posix_shm;
 pub mod tty_sshd;
 pub mod attrlist;
@@ -45,7 +48,9 @@ mod types;
 pub use posix_shm::PosixShmObject;
 
 pub use consts::*;
+pub use fd_ext::*;
 pub use fd_table::*;
+pub use oslog::{OsLogRecord, OsLogSubsystem};
 pub use open_file::*;
 pub use types::*;
 use types::fnv1a_ino;
@@ -57,6 +62,7 @@ pub struct RamFs {
     interactive_serial_in: AtomicBool,
     rng_state: AtomicU64,
     pub ubc: UnifiedBufferCache,
+    pub oslog: OsLogSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -109,7 +115,8 @@ impl RamFs {
         init.insert(String::from("/dev/zero"), VfsEntry::CharZero);
         init.insert(String::from("/dev/urandom"), VfsEntry::CharRandom);
         init.insert(String::from("/dev/random"), VfsEntry::CharRandom);
-        init.insert(String::from("/dev/oslog_stream"), VfsEntry::CharNull);
+        init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
+        init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
         init.insert(
             String::from("/dev/ttys000"),
@@ -126,6 +133,7 @@ impl RamFs {
             interactive_serial_in: AtomicBool::new(false),
             rng_state: AtomicU64::new(0x6A09_E667_F3BC_C908),
             ubc: UnifiedBufferCache::new(),
+            oslog: OsLogSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -154,9 +162,10 @@ impl RamFs {
     /// Allocates a dedicated `PtyPair` instance on `/dev/ptmx` open (`idx=0 -> /dev/ttys000`,
     /// `idx=1 -> /dev/ttys001`, ..., up to 64 concurrent pseudo-terminal sessions).
     pub fn enable_oslog_device(&self) {
-        self.files
-            .lock()
-            .insert(String::from("/dev/oslog"), VfsEntry::CharNull);
+        let mut g = self.files.lock();
+        g.insert(String::from("/dev/oslog"), VfsEntry::OsLog { stream: false });
+        g.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
+        g.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {

@@ -10,7 +10,7 @@
 use crate::vm::{MachTaskContext, VmProt, MAX_OOL_INPUT_BYTES};
 use crate::wire::{
     finalize_mach_msg_size, MachMsgHeaderWire, MachOolDescriptor64Wire, MachPortDescriptorWire,
-    MACH_MSGH_BITS_COMPLEX, MACH_MSG_OOL_DESCRIPTOR, MACH_MSG_OOL_PORTS_DESCRIPTOR,
+    MACH_MSGH_BITS_COMPLEX, MACH_MSG_GUARDED_PORT_DESCRIPTOR, MACH_MSG_OOL_DESCRIPTOR, MACH_MSG_OOL_VOLATILE_DESCRIPTOR, MACH_MSG_OOL_PORTS_DESCRIPTOR,
     MACH_MSG_PORT_DESCRIPTOR, MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND,
     MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_MSG_TYPE_MOVE_RECEIVE, MACH_MSG_TYPE_MOVE_SEND,
     MACH_MSG_TYPE_MOVE_SEND_ONCE,
@@ -22,8 +22,8 @@ use alloc::vec::Vec;
 
 pub const MACH_SEND_INVALID_DATA: u32 = 0x1000_0002;
 pub const MACH_SEND_INVALID_DEST: u32 = 0x1000_0003;
-pub const MACH_SEND_INVALID_REPLY: u32 = 0x1000_0006;
-pub const MACH_SEND_INVALID_RIGHT: u32 = 0x1000_0007;
+pub const MACH_SEND_INVALID_REPLY: u32 = 0x1000_0009;
+pub const MACH_SEND_INVALID_RIGHT: u32 = 0x1000_000A;
 pub const MACH_SEND_INVALID_MEMORY: u32 = 0x1000_000C;
 pub const MACH_SEND_INVALID_HEADER: u32 = 0x1000_0010;
 pub const MACH_SEND_INVALID_TYPE: u32 = 0x1000_000F;
@@ -90,10 +90,17 @@ impl Drop for InFlightPortRight {
 
 pub enum KmsgDescriptor {
     Port(Option<InFlightPortRight>, u8),
+    GuardedPort {
+        right: Option<InFlightPortRight>,
+        out_disp: u8,
+        flags: u16,
+        context: u64,
+    },
     OolBytes {
         data: Arc<Vec<u8>>,
         deallocate: bool,
         copy_options: u8,
+        dtype: u8,
     },
     OolPorts {
         rights: Vec<Option<InFlightPortRight>>,
@@ -139,7 +146,7 @@ impl QueuedKmsg {
                     .iter()
                     .map(|d| match d {
                         KmsgDescriptor::Port(_, _) => 12,
-                        KmsgDescriptor::OolBytes { .. } | KmsgDescriptor::OolPorts { .. } => 16,
+                        KmsgDescriptor::GuardedPort { .. } | KmsgDescriptor::OolBytes { .. } | KmsgDescriptor::OolPorts { .. } => 16,
                     })
                     .sum();
                 4 + d_bytes + trailing.len()
@@ -166,7 +173,7 @@ pub fn copyin_port_right(
     }
     match disp {
         MACH_MSG_TYPE_COPY_SEND => {
-            let port = ipc.lookup_send(name).map_err(|_| MACH_SEND_INVALID_RIGHT)?;
+            let port = ipc.lookup_send_allow_dead(name).map_err(|_| MACH_SEND_INVALID_RIGHT)?;
             port.inc_senders();
             Ok(Some(InFlightPortRight::new(port, InFlightRightKind::Send)))
         }
@@ -246,7 +253,11 @@ pub fn copyin_mach_message_from_task(
     raw_packet: &[u8],
 ) -> Result<(Arc<IpcPort>, QueuedKmsg), u32> {
     let hdr = MachMsgHeaderWire::decode(raw_packet).map_err(|_| MACH_SEND_INVALID_HEADER)?;
-    let msg_len = (hdr.msgh_size as usize).min(raw_packet.len());
+    let msg_len = if hdr.msgh_size == 0 {
+        raw_packet.len()
+    } else {
+        (hdr.msgh_size as usize).min(raw_packet.len())
+    };
     if msg_len < MachMsgHeaderWire::SIZE {
         return Err(MACH_SEND_INVALID_HEADER);
     }
@@ -301,7 +312,33 @@ pub fn copyin_mach_message_from_task(
                     descs.push(KmsgDescriptor::Port(right, out_disp));
                     cursor += 12;
                 }
-                MACH_MSG_OOL_DESCRIPTOR => {
+                MACH_MSG_GUARDED_PORT_DESCRIPTOR => {
+                    if cursor + 16 > packet.len() {
+                        return Err(MACH_SEND_INVALID_HEADER);
+                    }
+                    let context = u64::from_le_bytes(packet[cursor..cursor + 8].try_into().unwrap());
+                    let flags = u16::from_le_bytes([packet[cursor + 8], packet[cursor + 9]]);
+                    let disp = packet[cursor + 10];
+                    let pname = PortName(u32::from_le_bytes([
+                        packet[cursor + 12],
+                        packet[cursor + 13],
+                        packet[cursor + 14],
+                        packet[cursor + 15],
+                    ]));
+                    let right = copyin_port_right(&mut sender.ipc.lock(), pname, disp)?;
+                    let out_disp = right
+                        .as_ref()
+                        .map(|r| r.kind.wire_disposition())
+                        .unwrap_or(disp);
+                    descs.push(KmsgDescriptor::GuardedPort {
+                        right,
+                        out_disp,
+                        flags,
+                        context,
+                    });
+                    cursor += 16;
+                }
+                MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => {
                     if cursor + 16 > packet.len() {
                         return Err(MACH_SEND_INVALID_HEADER);
                     }
@@ -331,6 +368,7 @@ pub fn copyin_mach_message_from_task(
                         data,
                         deallocate: od.deallocate,
                         copy_options: od.copy_options,
+                        dtype,
                     });
                     cursor += 16;
                 }
@@ -492,10 +530,29 @@ pub fn copyout_mach_message_with_trailer(
                         }
                         .encode(&mut b);
                     }
+                    KmsgDescriptor::GuardedPort {
+                        right,
+                        out_disp,
+                        flags,
+                        context,
+                    } => {
+                        let new_name = copyout_port_right(&mut receiver.ipc.lock(), right);
+                        if new_name.raw() != 0 && new_name != PortName::DEAD && context != 0 {
+                            if let Ok(pobj) = receiver.ipc.lock().lookup_receive_or_send(new_name) {
+                                pobj.set_context(context);
+                            }
+                        }
+                        b.extend_from_slice(&context.to_le_bytes());
+                        b.extend_from_slice(&flags.to_le_bytes());
+                        b.push(out_disp);
+                        b.push(MACH_MSG_GUARDED_PORT_DESCRIPTOR);
+                        b.extend_from_slice(&new_name.raw().to_le_bytes());
+                    }
                     KmsgDescriptor::OolBytes {
                         data,
                         deallocate,
                         copy_options,
+                        dtype,
                     } => {
                         let sz = data.len() as u32;
                         let mapped_va = if data.is_empty() {
@@ -517,13 +574,12 @@ pub fn copyout_mach_message_with_trailer(
                             }
                             va
                         };
-                        MachOolDescriptor64Wire {
-                            address: mapped_va,
-                            deallocate,
-                            copy_options,
-                            size: sz,
-                        }
-                        .encode(&mut b);
+                        b.extend_from_slice(&mapped_va.to_le_bytes());
+                        b.push(u8::from(deallocate));
+                        b.push(copy_options);
+                        b.push(0);
+                        b.push(dtype);
+                        b.extend_from_slice(&sz.to_le_bytes());
                     }
                     KmsgDescriptor::OolPorts {
                         rights,

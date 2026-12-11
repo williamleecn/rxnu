@@ -41,18 +41,19 @@ impl IokitMigServer {
             match flavor {
                 1 => {
                     // HOST_BASIC_INFO (up to 12 words)
+                    let ncpus = 2u32;
                     let vals: [u32; 12] = [
-                        2,                 // max_cpus
-                        2,                 // avail_cpus
-                        0x4000_0000,       // memory_size (1 GiB)
+                        ncpus,             // max_cpus
+                        ncpus,             // avail_cpus
+                        0x8000_0000,       // memory_size (2 GiB)
                         0x0100_0007,       // CPU_TYPE_X86_64
                         3,                 // CPU_SUBTYPE_X86_64_ALL
                         3,                 // thread_cpu_subtype
-                        2,                 // physical_cpu
-                        2,                 // physical_cpu_max
-                        2,                 // logical_cpu
-                        2,                 // logical_cpu_max
-                        0x4000_0000,       // max_mem low 32
+                        ncpus,             // physical_cpu
+                        ncpus,             // physical_cpu_max
+                        ncpus,             // logical_cpu
+                        ncpus,             // logical_cpu_max
+                        0x8000_0000,       // max_mem low 32
                         0,                 // max_mem high 32
                     ];
                     let n = req_cnt.min(vals.len());
@@ -219,14 +220,9 @@ impl IokitMigServer {
         let mut words = alloc::vec![0u32; cnt];
         if flavor == 15 && cnt >= 8 {
             // TASK_AUDIT_TOKEN (`audit_token_t`: [auid, euid, egid, ruid, rgid, pid, asid, pidversion])
-            words[0] = task.uid;
-            words[1] = task.uid;
-            words[2] = 0;
-            words[3] = task.uid;
-            words[4] = 0;
-            words[5] = task.pid;
-            words[6] = 100_000;
-            words[7] = 1;
+            // Must match `task.audit_token.vals` verbatim so `libxpc` `bootstrap_look_up2` /
+            // `lookup-handle` (`rec_execcnt == audit.val[7]`) validates privileged services!
+            words[..8].copy_from_slice(&task.audit_token.vals);
         } else if flavor == 17 && cnt >= 5 {
             // TASK_DYLD_INFO
             let (addr, sz) = task.dyld_all_image_info();
@@ -357,10 +353,17 @@ impl IokitMigServer {
     pub(super) fn srv_4811_mach_vm_map(
         &self,
         task: &MachTaskContext,
+        caller: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
-        let start = if req_hdr.is_complex() {
+        let mut obj_port = PortName::NULL;
+        let start = if req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 16 {
+            if let Ok(pd) = MachPortDescriptorWire::decode(
+                &body[MachMsgHeaderWire::SIZE + 4..MachMsgHeaderWire::SIZE + 16],
+            ) {
+                obj_port = pd.name;
+            }
             MachMsgHeaderWire::SIZE + 4 + MachPortDescriptorWire::SIZE
         } else {
             MachMsgHeaderWire::SIZE
@@ -371,20 +374,80 @@ impl IokitMigServer {
         let size = r.read_u64()? as usize;
         let mask = r.read_u64()?;
         let flags = r.read_u32()? as i32;
-        let _offset = r.read_u64()?;
-        let _copy = r.read_u32()?;
+        let offset = r.read_u64()?;
+        let copy = r.read_u32()?;
         let cur_prot = (r.read_u32()? as i32) & 0x07;
         let prot = rxnu_mach::vm::VmProt::from_mach_prot(cur_prot)?;
         let anywhere = (flags & 0x0001) != 0;
         let overwrite = (flags & 0x4000) != 0;
-        let out_va = task.vm.lock().map_mach_vm_anonymous_lazy(
-            addr_in,
-            anywhere,
-            overwrite,
-            size.max(4096),
-            mask,
-            prot,
-        )?;
+        let named_entry = if obj_port.raw() != 0 {
+            caller
+                .ipc
+                .lock()
+                .lookup_receive_or_send(obj_port)
+                .ok()
+                .and_then(|p| match *p.kobject() {
+                    KernelObject::NamedMemoryEntry(ref e) => Some(Arc::clone(e)),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let out_va = if let Some(entry) = named_entry {
+            let map_len = if size == 0 {
+                entry.byte_len.saturating_sub(offset as usize)
+            } else {
+                size
+            }
+            .max(4096);
+            match (&entry.backing, copy != 0) {
+                (
+                    rxnu_mach::NamedEntryBacking::SharedPages {
+                        phys_addrs,
+                        keep_alive_frames,
+                        sim_rw_pages,
+                    },
+                    false,
+                ) => task.vm.lock().map_mmap_shared_shm(
+                    if anywhere { 0 } else { addr_in },
+                    overwrite,
+                    map_len,
+                    prot,
+                    offset & !0xFFFu64,
+                    Arc::clone(phys_addrs),
+                    keep_alive_frames.clone(),
+                    sim_rw_pages.clone(),
+                )?,
+                _ => {
+                    let slice = entry.read_copy_slice(offset as usize, map_len);
+                    let mut tvm = task.vm.lock();
+                    let va = tvm.map_mach_vm_anonymous_lazy(
+                        addr_in,
+                        anywhere,
+                        overwrite,
+                        map_len,
+                        mask,
+                        rxnu_mach::vm::VmProt::RW,
+                    )?;
+                    if !slice.is_empty() {
+                        let _ = tvm.write_user_bytes(va, &slice);
+                    }
+                    if prot != rxnu_mach::vm::VmProt::RW {
+                        let _ = tvm.mprotect_region(va, map_len, prot);
+                    }
+                    va
+                }
+            }
+        } else {
+            task.vm.lock().map_mach_vm_anonymous_lazy(
+                addr_in,
+                anywhere,
+                overwrite,
+                size.max(4096),
+                mask,
+                prot,
+            )?
+        };
         let mut out = Vec::with_capacity(48);
         MachMsgHeaderWire {
             msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
@@ -398,6 +461,201 @@ impl IokitMigServer {
         out.extend_from_slice(&NDR_RECORD_X86_64);
         out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
         out.extend_from_slice(&out_va.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
+    pub(super) fn srv_4813_mach_vm_remap(
+        &self,
+        target: &Arc<MachTaskContext>,
+        caller: &Arc<MachTaskContext>,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut src_task = Arc::clone(target);
+        let start = if req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 16 {
+            if let Ok(pd) = MachPortDescriptorWire::decode(
+                &body[MachMsgHeaderWire::SIZE + 4..MachMsgHeaderWire::SIZE + 16],
+            ) {
+                if pd.name.raw() != 0 {
+                    if let Ok(p) = caller.ipc.lock().lookup_receive_or_send(pd.name) {
+                        if let KernelObject::Task { pid, .. } = *p.kobject() {
+                            if pid == caller.pid {
+                                src_task = Arc::clone(caller);
+                            } else if let Some(t) = self.tasks_by_pid.lock().get(&pid).and_then(|w| w.upgrade()) {
+                                src_task = t;
+                            }
+                        }
+                    }
+                }
+            }
+            MachMsgHeaderWire::SIZE + 16
+        } else {
+            MachMsgHeaderWire::SIZE
+        };
+        let mut r = WireReader::new(body, start);
+        r.skip_ndr()?;
+        let target_addr_in = r.read_u64()?;
+        let size = r.read_u64()? as usize;
+        let mask = r.read_u64()?;
+        let flags = r.read_u32()? as i32;
+        let src_addr = r.read_u64()?;
+        let _copy = r.read_u32()?;
+        let req_cur_prot = if req_hdr.msgh_id == 4821 {
+            Some((r.read_u32().unwrap_or(3) as i32) & 0x07)
+        } else {
+            None
+        };
+        let src_off = (src_addr & 0xFFF) as usize;
+        let span = size.saturating_add(src_off).max(4096);
+        let src_page = src_addr & !0xFFFu64;
+        let (src_prot, copied) = {
+            let mut svm = src_task.vm.lock();
+            let p = svm
+                .query_vm_region(src_page)
+                .map(|(_, _, pr)| pr)
+                .unwrap_or(rxnu_mach::vm::VmProt::RW);
+            let bytes = svm.read_user_bytes(src_page, span).unwrap_or_default();
+            (p, bytes)
+        };
+        let final_prot = if let Some(cp) = req_cur_prot {
+            rxnu_mach::vm::VmProt::from_mach_prot(cp).unwrap_or(src_prot)
+        } else {
+            src_prot
+        };
+        let anywhere = (flags & 0x0001) != 0;
+        let overwrite = (flags & 0x4000) != 0;
+        let out_page = {
+            let mut tvm = target.vm.lock();
+            let va = tvm.map_mach_vm_anonymous_lazy(
+                target_addr_in & !0xFFFu64,
+                anywhere,
+                overwrite,
+                span,
+                mask,
+                rxnu_mach::vm::VmProt::RW,
+            )?;
+            if !copied.is_empty() {
+                let _ = tvm.write_user_bytes(va, &copied);
+            }
+            if final_prot != rxnu_mach::vm::VmProt::RW {
+                let _ = tvm.mprotect_region(va, span, final_prot);
+            }
+            va
+        };
+        let out_va = out_page + (src_off as u64);
+        let mut out = Vec::with_capacity(52);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&out_va.to_le_bytes());
+        out.extend_from_slice(&(final_prot.to_mach_prot() as u32).to_le_bytes());
+        out.extend_from_slice(&7u32.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
+
+    pub(super) fn srv_4817_mach_make_memory_entry(
+        &self,
+        target: &MachTaskContext,
+        caller: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut parent_port = PortName::NULL;
+        let start = if req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 16 {
+            if let Ok(pd) = MachPortDescriptorWire::decode(
+                &body[MachMsgHeaderWire::SIZE + 4..MachMsgHeaderWire::SIZE + 16],
+            ) {
+                parent_port = pd.name;
+            }
+            MachMsgHeaderWire::SIZE + 16
+        } else {
+            MachMsgHeaderWire::SIZE
+        };
+        let mut r = WireReader::new(body, start);
+        r.skip_ndr()?;
+        let (req_size, offset_va, permission) = if req_hdr.msgh_id == 203 {
+            let _internal = r.read_u32()?;
+            let sz = r.read_u32()? as usize;
+            let perm = r.read_u32()? as i32;
+            (sz, 0u64, perm | 0x0002_0000)
+        } else if req_hdr.msgh_id == 215 {
+            let _internal = r.read_u32()?;
+            let sz = r.read_u64()? as usize;
+            let perm = r.read_u32()? as i32;
+            (sz, 0u64, perm | 0x0002_0000)
+        } else {
+            let sz = r.read_u64()? as usize;
+            let off = r.read_u64()?;
+            let perm = r.read_u32()? as i32;
+            (sz, off, perm)
+        };
+
+        let (entry, out_size) = if parent_port.raw() != 0 {
+            if let Ok(p) = caller.ipc.lock().lookup_receive_or_send(parent_port) {
+                if let KernelObject::NamedMemoryEntry(ref pe) = *p.kobject() {
+                    let sub = pe.read_copy_slice(offset_va as usize, req_size);
+                    let e = Arc::new(rxnu_mach::MachNamedMemoryEntry {
+                        byte_len: sub.len(),
+                        protection: permission & 0x07,
+                        backing: rxnu_mach::NamedEntryBacking::CopyBytes(Arc::new(sub)),
+                    });
+                    let len = e.byte_len as u64;
+                    (e, len)
+                } else {
+                    target
+                        .vm
+                        .lock()
+                        .create_mach_named_memory_entry(req_size, offset_va, permission)?
+                }
+            } else {
+                target
+                    .vm
+                    .lock()
+                    .create_mach_named_memory_entry(req_size, offset_va, permission)?
+            }
+        } else {
+            target
+                .vm
+                .lock()
+                .create_mach_named_memory_entry(req_size, offset_va, permission)?
+        };
+
+        let port_name = caller
+            .ipc
+            .lock()
+            .insert_send_right(IpcPort::new_kobject(KernelObject::NamedMemoryEntry(entry)))?;
+        if req_hdr.msgh_id == 203 || req_hdr.msgh_id == 215 {
+            return Ok(Self::encode_single_port_complex_reply(req_hdr, port_name, None));
+        }
+        let mut out = Vec::with_capacity(56);
+        MachMsgHeaderWire {
+            msgh_bits: MACH_MSGH_BITS_COMPLEX | mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        MachPortDescriptorWire {
+            name: port_name,
+            disposition: MACH_MSG_TYPE_MOVE_SEND,
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&out_size.to_le_bytes());
         finalize_mach_msg_size(&mut out);
         Ok(out)
     }

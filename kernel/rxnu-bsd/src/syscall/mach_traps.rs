@@ -285,7 +285,7 @@ impl XnuSyscallRouter {
                 KernReturn::Success.code() as i64
             }
 
-            MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES | MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES_40 => {
+            MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES => {
                 let flavor = frame.arg2_rdx as i32;
                 let info_va = frame.arg3_r10;
                 let cnt_va = frame.arg4_r8;
@@ -311,12 +311,10 @@ impl XnuSyscallRouter {
             MACH_TRAP_KERNELRPC_PORT_TYPE => {
                 let name = PortName(frame.arg1_rsi as u32);
                 let out_va = frame.arg2_rdx;
-                let ptype = proc
-                    .task
-                    .ipc
-                    .lock()
-                    .port_type_mask(name)
-                    .unwrap_or(0x0003_0000);
+                let ptype = match proc.task.ipc.lock().port_type_mask(name) {
+                    Ok(t) => t,
+                    Err(kr) => return kr.code() as i64,
+                };
                 if let Err(kr) = proc
                     .task
                     .vm
@@ -327,19 +325,124 @@ impl XnuSyscallRouter {
                 }
                 KernReturn::Success.code() as i64
             }
+            MACH_TRAP_KERNELRPC_PORT_REQUEST_NOTIFICATION => {
+                // `xnu/osfmk/ipc/mach_kernelrpc.c`:
+                // `_kernelrpc_mach_port_request_notification_trap(target, name, msgid, sync, notify, notifyPoly, previous)`
+                let target_port_name = PortName(frame.arg0_rdi as u32);
+                let name = PortName(frame.arg1_rsi as u32);
+                let msgid = frame.arg2_rdx as i32;
+                let sync = frame.arg3_r10 as u32;
+                let notify = PortName(frame.arg4_r8 as u32);
+                let notify_poly = frame.arg5_r9 as u8;
+                let prev_ptr_va = match proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(frame.user_rsp.wrapping_add(8), 8)
+                {
+                    Ok(b) => u64::from_le_bytes(b.try_into().unwrap()),
+                    Err(kr) => return kr.code() as i64,
+                };
+                if target_port_name.raw() == 0 {
+                    return 0x1000_0003i64; // MACH_SEND_INVALID_DEST
+                }
+                // `ipc_object_copyin_type(notifyPoly)` must produce `MACH_MSG_TYPE_PORT_SEND_ONCE` (`18` or `21`).
+                if notify_poly != 18 && notify_poly != 21 {
+                    return 0x1000_0003i64;
+                }
+                let notify_opt = if notify.raw() == 0 || notify == PortName::DEAD {
+                    None
+                } else {
+                    match rxnu_mach::kmsg::copyin_port_right(&mut proc.task.ipc.lock(), notify, notify_poly) {
+                        Ok(Some(ir)) => Some(ir.consume().0),
+                        Ok(None) => None,
+                        Err(err_code) => return err_code as i64,
+                    }
+                };
+                let target_port = match proc.task.ipc.lock().lookup_any_port(name) {
+                    Ok(p) => p,
+                    Err(kr) => return kr.code() as i64,
+                };
+                let prev_port = match target_port.request_notification(msgid, sync, name, notify_opt) {
+                    Ok(p) => p,
+                    Err(kr) => return kr.code() as i64,
+                };
+                let prev_name = match prev_port {
+                    Some(pp) if pp.is_active() => proc.task.ipc.lock().adopt_inflight_send_once(pp),
+                    _ => PortName::NULL,
+                };
+                if prev_ptr_va != 0 {
+                    if let Err(kr) = proc
+                        .task
+                        .vm
+                        .lock()
+                        .write_user_bytes(prev_ptr_va, &prev_name.raw().to_le_bytes())
+                    {
+                        return kr.code() as i64;
+                    }
+                }
+                KernReturn::Success.code() as i64
+            }
             MACH_TRAP_REPLY_PORT | MACH_TRAP_THREAD_GET_SPECIAL_REPLY_PORT => {
                 proc.task.ipc.lock().allocate_receive_port().raw() as i64
             }
-            MACH_TRAP_THREAD_SELF => proc.thread_self_port.raw() as i64,
+            MACH_TRAP_THREAD_SELF => {
+                let gs = current_syscall_user_gs_base();
+                if gs >= 0x1000 {
+                    if let Ok(b) = proc.task.vm.lock().read_user_bytes(gs + 0x18, 4) {
+                        let kp = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        if kp != 0 {
+                            return kp as i64;
+                        }
+                    }
+                }
+                proc.thread_self_port.raw() as i64
+            }
             MACH_TRAP_TASK_SELF => proc.task_self_port.raw() as i64,
             MACH_TRAP_HOST_SELF => proc.host_self_port.raw() as i64,
 
             MACH_TRAP_SEMAPHORE_SIGNAL
             | MACH_TRAP_SEMAPHORE_SIGNAL_ALL
-            | MACH_TRAP_SEMAPHORE_SIGNAL_THREAD
-            | MACH_TRAP_SEMAPHORE_WAIT
+            | MACH_TRAP_SEMAPHORE_SIGNAL_THREAD => {
+                let pname = PortName(frame.arg0_rdi as u32);
+                if let Ok(port) = proc.task.ipc.lock().lookup_receive_or_send(pname) {
+                    if let KernelObject::Semaphore(ref sem) = *port.kobject() {
+                        if num != MACH_TRAP_SEMAPHORE_SIGNAL_ALL {
+                            if let Err(kr) = sem.increment() {
+                                return kr.code() as i64;
+                            }
+                        }
+                    }
+                }
+                KernReturn::Success.code() as i64
+            }
+            MACH_TRAP_SEMAPHORE_WAIT
             | MACH_TRAP_SEMAPHORE_WAIT_SIGNAL
             | MACH_TRAP_SEMAPHORE_TIMEDWAIT
+            | MACH_TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL => {
+                if num == MACH_TRAP_SEMAPHORE_WAIT_SIGNAL || num == MACH_TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL {
+                    let sname = PortName(frame.arg1_rsi as u32);
+                    if let Ok(sport) = proc.task.ipc.lock().lookup_receive_or_send(sname) {
+                        if let KernelObject::Semaphore(ref ssem) = *sport.kobject() {
+                            let _ = ssem.increment();
+                        }
+                    }
+                }
+                let pname = PortName(frame.arg0_rdi as u32);
+                if let Ok(port) = proc.task.ipc.lock().lookup_receive_or_send(pname) {
+                    if let KernelObject::Semaphore(ref sem) = *port.kobject() {
+                        return match sem.try_acquire() {
+                            Ok(true) => KernReturn::Success.code() as i64,
+                            Ok(false) if num == MACH_TRAP_SEMAPHORE_TIMEDWAIT || num == MACH_TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL => {
+                                KernReturn::OperationTimedOut.code() as i64
+                            }
+                            Ok(false) => KernReturn::Success.code() as i64,
+                            Err(kr) => kr.code() as i64,
+                        };
+                    }
+                }
+                KernReturn::Success.code() as i64
+            }
             | MACH_TRAP_SWTCH_PRI
             | MACH_TRAP_SWTCH
             | MACH_TRAP_THREAD_SWITCH
@@ -438,9 +541,11 @@ impl XnuSyscallRouter {
                 KernReturn::Success.code() as i64
             }
             MACH_TRAP_MK_TIMER_CREATE => proc.task.ipc.lock().allocate_receive_port().raw() as i64,
-            MACH_TRAP_MK_TIMER_DESTROY
+            63
+            | MACH_TRAP_MK_TIMER_DESTROY
             | MACH_TRAP_MK_TIMER_ARM
-            | MACH_TRAP_MK_TIMER_CANCEL => KernReturn::Success.code() as i64,
+            | MACH_TRAP_MK_TIMER_CANCEL
+            | 95 => KernReturn::Success.code() as i64,
 
             MACH_TRAP_HOST_CREATE_MACH_VOUCHER => {
                 let recipes_va = frame.arg1_rsi;
@@ -673,13 +778,7 @@ impl XnuSyscallRouter {
                                 }
                                 if trailer_cap >= 52 {
                                     // `mach_msg_audit_trailer_t`: `audit_token_t` at trailer[20..52]
-                                    let uid = proc.euid.load(Ordering::Acquire);
-                                    trailer[20..24].copy_from_slice(&uid.to_le_bytes());
-                                    trailer[24..28].copy_from_slice(&uid.to_le_bytes());
-                                    trailer[32..36].copy_from_slice(&uid.to_le_bytes());
-                                    trailer[40..44].copy_from_slice(&proc.pid.to_le_bytes());
-                                    trailer[44..48].copy_from_slice(&100_000u32.to_le_bytes());
-                                    trailer[48..52].copy_from_slice(&1u32.to_le_bytes());
+                                    trailer[20..52].copy_from_slice(&proc.task.audit_token.to_le_bytes());
                                 }
                                 if trailer_cap >= 60 {
                                     let pctx = proc

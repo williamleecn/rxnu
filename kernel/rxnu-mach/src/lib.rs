@@ -36,7 +36,9 @@ pub enum KernReturn {
     InvalidTask = 16,
     InvalidRight = 17,
     InvalidValue = 18,
+    Terminated = 37,
     NotSupported = 46,
+    OperationTimedOut = 49,
     MigTypeError = -300,
     MigReplyMismatch = -301,
     MigRemoteError = -302,
@@ -187,6 +189,74 @@ impl BootstrapSpace {
 
 /// Strongly-typed replacement for XNU's untyped `ipc_kobject_t` pointer.
 #[derive(Clone)]
+
+/// Backing store for a Mach Named Memory Entry (`mach_make_memory_entry_64`, `MIG 4817`).
+pub enum NamedEntryBacking {
+    CopyBytes(Arc<Vec<u8>>),
+    SharedPages {
+        phys_addrs: Arc<Vec<u64>>,
+        keep_alive_frames: Option<Arc<Vec<Arc<crate::vm::SharedCowFrame>>>>,
+        sim_rw_pages: Option<Arc<Vec<Arc<rxnu_hal::sync::IrqSpinLock<[u8; 4096]>>>>>,
+    },
+}
+
+/// Kernel object representing a `mem_entry_name_port_t` created by `mach_make_memory_entry_64`.
+pub struct MachNamedMemoryEntry {
+    pub byte_len: usize,
+    pub protection: i32,
+    pub backing: NamedEntryBacking,
+}
+
+impl MachNamedMemoryEntry {
+    pub fn read_copy_slice(&self, offset: usize, req_len: usize) -> Vec<u8> {
+        if offset >= self.byte_len || req_len == 0 {
+            return Vec::new();
+        }
+        let take = req_len.min(self.byte_len - offset);
+        match &self.backing {
+            NamedEntryBacking::CopyBytes(bytes) => {
+                if offset >= bytes.len() {
+                    return alloc::vec![0u8; take];
+                }
+                let avail = take.min(bytes.len() - offset);
+                let mut out = Vec::with_capacity(take);
+                out.extend_from_slice(&bytes[offset..offset + avail]);
+                if out.len() < take {
+                    out.resize(take, 0);
+                }
+                out
+            }
+            NamedEntryBacking::SharedPages {
+                phys_addrs,
+                sim_rw_pages,
+                ..
+            } => {
+                let mut out = alloc::vec![0u8; take];
+                let mut done = 0usize;
+                while done < take {
+                    let cur = offset + done;
+                    let pidx = cur / 4096;
+                    let poff = cur & 0xFFF;
+                    let chunk = (4096 - poff).min(take - done);
+                    if let Some(sim_vec) = sim_rw_pages {
+                        if let Some(sp) = sim_vec.get(pidx) {
+                            let g = sp.lock();
+                            out[done..done + chunk].copy_from_slice(&g[poff..poff + chunk]);
+                        }
+                    } else if let Some(&pa) = phys_addrs.get(pidx) {
+                        let _ = rxnu_hal::mm::KERNEL_PMAP.copy_from_mapped_vaddr(
+                            rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa + (poff as u64),
+                            &mut out[done..done + chunk],
+                        );
+                    }
+                    done += chunk;
+                }
+                out
+            }
+        }
+    }
+}
+
 pub enum KernelObject {
     None,
     Host,
@@ -194,6 +264,8 @@ pub enum KernelObject {
     Thread { tid: u64, pid: u32 },
     Bootstrap(Arc<BootstrapSpace>),
     Voucher(Arc<Vec<u8>>),
+    Semaphore(Arc<MachSemaphore>),
+    NamedMemoryEntry(Arc<MachNamedMemoryEntry>),
     IoService(Arc<dyn KObjectOps>),
     IoIterator(Arc<dyn KObjectOps>),
     IoUserClient(Arc<dyn KObjectOps>),
@@ -235,6 +307,7 @@ pub struct IpcPort {
     mqueue: IrqSpinLock<VecDeque<kmsg::QueuedKmsg>>,
     pub(crate) no_senders_notify: IrqSpinLock<Option<(Arc<IpcPort>, u32)>>,
     pub(crate) dead_name_watchers: IrqSpinLock<Vec<(Arc<IpcPort>, PortName)>>,
+    pub(crate) port_destroyed_notify: IrqSpinLock<Option<Arc<IpcPort>>>,
 }
 
 impl IpcPort {
@@ -250,6 +323,7 @@ impl IpcPort {
             mqueue: IrqSpinLock::new(VecDeque::new()),
             no_senders_notify: IrqSpinLock::new(None),
             dead_name_watchers: IrqSpinLock::new(Vec::new()),
+            port_destroyed_notify: IrqSpinLock::new(None),
         })
     }
 
@@ -359,15 +433,15 @@ pub(crate) struct PortEntry {
     pub(crate) pset_rr_cursor: usize,
 }
 
-struct PortSlot {
-    generation: u8,
-    entry: Option<Box<PortEntry>>,
+pub(crate) struct PortSlot {
+    pub(crate) generation: u8,
+    pub(crate) entry: Option<Box<PortEntry>>,
 }
 
 pub struct IpcSpace {
     task_pid: u32,
-    slots: Vec<PortSlot>,
-    free_slots: Vec<usize>,
+    pub(crate) slots: Vec<PortSlot>,
+    pub(crate) free_slots: Vec<usize>,
 }
 
 impl IpcSpace {
@@ -477,6 +551,19 @@ impl IpcSpace {
         Ok(recv_name)
     }
 
+    pub(crate) fn lookup_send_allow_dead(&self, name: PortName) -> Result<Arc<IpcPort>, KernReturn> {
+        let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
+        let slot = self.slots.get(idx).ok_or(KernReturn::InvalidName)?;
+        if slot.generation != name.generation() {
+            return Err(KernReturn::InvalidName);
+        }
+        let entry = slot.entry.as_ref().ok_or(KernReturn::InvalidName)?;
+        if entry.send_urefs == 0 {
+            return Err(KernReturn::InvalidRight);
+        }
+        Ok(Arc::clone(&entry.port))
+    }
+
     pub fn lookup_send(&self, name: PortName) -> Result<Arc<IpcPort>, KernReturn> {
         let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
         let slot = self.slots.get(idx).ok_or(KernReturn::InvalidName)?;
@@ -505,6 +592,20 @@ impl IpcSpace {
             return Err(KernReturn::InvalidRight);
         }
         if !entry.port.is_active() {
+            return Err(KernReturn::InvalidRight);
+        }
+        Ok(Arc::clone(&entry.port))
+    }
+
+    /// Looks up a port slot in `self` even if the underlying port has already transitioned to a dead name.
+    pub fn lookup_any_port(&self, name: PortName) -> Result<Arc<IpcPort>, KernReturn> {
+        let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
+        let slot = self.slots.get(idx).ok_or(KernReturn::InvalidName)?;
+        if slot.generation != name.generation() {
+            return Err(KernReturn::InvalidName);
+        }
+        let entry = slot.entry.as_ref().ok_or(KernReturn::InvalidName)?;
+        if entry.is_port_set {
             return Err(KernReturn::InvalidRight);
         }
         Ok(Arc::clone(&entry.port))
@@ -752,7 +853,7 @@ impl IpcSpace {
             return Err(KernReturn::InvalidName);
         }
         let entry = slot.entry.as_mut().ok_or(KernReturn::InvalidName)?;
-        if entry.send_urefs == 0 || !entry.port.is_active() {
+        if entry.send_urefs == 0 {
             return Err(KernReturn::InvalidRight);
         }
         let port = Arc::clone(&entry.port);
@@ -777,7 +878,7 @@ impl IpcSpace {
             return Err(KernReturn::InvalidName);
         }
         let entry = slot.entry.as_mut().ok_or(KernReturn::InvalidName)?;
-        if entry.send_once_urefs == 0 || !entry.port.is_active() {
+        if entry.send_once_urefs == 0 {
             return Err(KernReturn::InvalidRight);
         }
         let port = Arc::clone(&entry.port);
@@ -839,7 +940,7 @@ impl IpcSpace {
         })
     }
 
-    pub(crate) fn adopt_inflight_send_once(&mut self, port: Arc<IpcPort>) -> PortName {
+    pub fn adopt_inflight_send_once(&mut self, port: Arc<IpcPort>) -> PortName {
         // Per XNU `ipc_right_copyout`: every SEND_ONCE right gets its own unique `PortName`!
         self.alloc_slot(PortEntry {
             port,
@@ -872,121 +973,6 @@ impl IpcSpace {
         })
     }
 
-    /// Inserts a right into `self` under the caller-chosen `target_name` (or coalesces if `target_name`
-    /// already names the same `IpcPort`), implementing `mach_port_insert_right` (`#21` / `MIG 3214`).
-    pub fn insert_right_with_name(
-        &mut self,
-        target_name: PortName,
-        port: Arc<IpcPort>,
-        kind: kmsg::InFlightRightKind,
-    ) -> Result<(), KernReturn> {
-        if target_name.raw() == 0 || target_name == PortName::DEAD {
-            return Err(KernReturn::InvalidName);
-        }
-        // Check if `target_name` already exists in `self` (most common case: `mach_port_insert_right(self, p, p, MAKE_SEND)`)!
-        if let Some(idx) = target_name.slot_index() {
-            if let Some(slot) = self.slots.get_mut(idx) {
-                if slot.generation == target_name.generation() {
-                    if let Some(ref mut e) = slot.entry {
-                        if e.port.kuid() != port.kuid() {
-                            return Err(KernReturn::InvalidName);
-                        }
-                        match kind {
-                            kmsg::InFlightRightKind::Send => {
-                                if e.send_urefs == 0 {
-                                    e.port.inc_senders();
-                                }
-                                e.send_urefs = e.send_urefs.saturating_add(1);
-                            }
-                            kmsg::InFlightRightKind::SendOnce => {
-                                e.port.inc_send_once();
-                                e.send_once_urefs = e.send_once_urefs.saturating_add(1);
-                            }
-                            kmsg::InFlightRightKind::Receive => {
-                                e.has_receive = true;
-                            }
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            if idx < 4096 {
-                while self.slots.len() <= idx {
-                    let cur = self.slots.len();
-                    self.slots.push(PortSlot {
-                        generation: 1,
-                        entry: None,
-                    });
-                    if cur != idx {
-                        self.free_slots.push(cur);
-                    }
-                }
-                self.free_slots.retain(|&f| f != idx);
-                let slot = &mut self.slots[idx];
-                if slot.entry.is_some() {
-                    return Err(KernReturn::InvalidName);
-                }
-                slot.generation = target_name.generation().max(1);
-                let (su, sou, hr) = match kind {
-                    kmsg::InFlightRightKind::Send => {
-                        port.inc_senders();
-                        (1, 0, false)
-                    }
-                    kmsg::InFlightRightKind::SendOnce => {
-                        port.inc_send_once();
-                        (0, 1, false)
-                    }
-                    kmsg::InFlightRightKind::Receive => (0, 0, true),
-                };
-                slot.entry = Some(Box::new(PortEntry {
-                    port,
-                    send_urefs: su,
-                    send_once_urefs: sou,
-                    has_receive: hr,
-                    is_port_set: false,
-                    pset_members: Vec::new(),
-                    pset_rr_cursor: 0,
-                }));
-                return Ok(());
-            }
-        }
-        Err(KernReturn::InvalidName)
-    }
-
-    pub fn port_names_and_types(&self) -> (Vec<u32>, Vec<u32>) {
-        let mut names = Vec::new();
-        let mut types = Vec::new();
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if slot.entry.is_some() {
-                let pn = PortName::from_slot_and_gen(idx, slot.generation);
-                if let Ok(t) = self.port_type_mask(pn) {
-                    names.push(pn.raw());
-                    types.push(t);
-                }
-            }
-        }
-        (names, types)
-    }
-
-    /// Returns `true` if `recv_or_pset` is a Port Set OR a Receive Port that still has >= 1 active sender/send-once holder!
-    pub fn port_or_pset_has_potential_senders(&self, recv_or_pset: PortName) -> bool {
-        let Some(idx) = recv_or_pset.slot_index() else {
-            return false;
-        };
-        let Some(slot) = self.slots.get(idx) else {
-            return false;
-        };
-        if slot.generation != recv_or_pset.generation() {
-            return false;
-        }
-        let Some(ref entry) = slot.entry else {
-            return false;
-        };
-        if entry.is_port_set {
-            return true;
-        }
-        entry.has_receive && entry.port.total_senders() > 0
-    }
 }
 
 impl Drop for IpcSpace {

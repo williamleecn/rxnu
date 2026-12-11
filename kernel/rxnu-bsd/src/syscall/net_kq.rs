@@ -459,6 +459,16 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 let cmd = frame.arg1_rsi;
                 let arg_uptr = frame.arg2_rdx;
+                if proc.fds.lock().get_oslog_kind(fd).is_some()
+                    && matches!(
+                        cmd,
+                        crate::vfs::oslog_consts::LOGBUFFERMAP_DARWIN
+                            | crate::vfs::oslog_consts::LOGREGISTER_DARWIN
+                            | crate::vfs::oslog_consts::LOGFLUSHED_DARWIN
+                    )
+                {
+                    return proc.vfs.oslog.handle_ioctl(proc, cmd, arg_uptr);
+                }
                 match cmd {
                     FIOCLEX => {
                         proc.fds

@@ -443,3 +443,175 @@ pub(crate) enum ResidentPage {
 pub(crate) const fn align_up_page(size: usize) -> usize {
     (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
+
+impl super::TaskVmSpace {
+    /// Implements XNU `mach_make_memory_entry_64` (`MIG 4817`):
+    /// - `MAP_MEM_NAMED_CREATE` (`0x02_0000`): allocates a fresh zero-filled shared memory entry;
+    /// - `MAP_MEM_VM_COPY` (`0x20_0000`): snapshots `[offset_va .. offset_va + size]` into an immutable copy entry;
+    /// - default / `MAP_MEM_VM_SHARE` (`0x40_0000`): pins and exports live shared physical pages backing `[offset_va .. offset_va + size]`.
+    pub fn create_mach_named_memory_entry(
+        &mut self,
+        size: usize,
+        offset_va: u64,
+        permission: i32,
+    ) -> Result<(Arc<crate::MachNamedMemoryEntry>, u64), KernReturn> {
+        const MAP_MEM_NAMED_CREATE: i32 = 0x0002_0000;
+        const MAP_MEM_VM_COPY: i32 = 0x0020_0000;
+
+        let prot_bits = if (permission & 0x07) != 0 {
+            permission & 0x07
+        } else {
+            0x03
+        };
+        if (permission & MAP_MEM_VM_COPY) != 0 && (permission & MAP_MEM_NAMED_CREATE) == 0 {
+            if size == 0 {
+                return Err(KernReturn::InvalidArgument);
+            }
+            let bytes = self.read_user_bytes(offset_va, size)?;
+            let entry = Arc::new(crate::MachNamedMemoryEntry {
+                byte_len: size,
+                protection: prot_bits,
+                backing: crate::NamedEntryBacking::CopyBytes(Arc::new(bytes)),
+            });
+            return Ok((entry, size as u64));
+        }
+
+        if (permission & MAP_MEM_NAMED_CREATE) != 0 || offset_va == 0 {
+            let aligned = align_up_page(size.max(PAGE_SIZE));
+            let pages = aligned / PAGE_SIZE;
+            if self.uses_hardware_pmap() {
+                let mut phys = Vec::with_capacity(pages);
+                let mut frames = Vec::with_capacity(pages);
+                for _ in 0..pages {
+                    let scf = SharedCowFrame::alloc_with_data(&[])?;
+                    phys.push(scf.phys_addr());
+                    frames.push(scf);
+                }
+                let entry = Arc::new(crate::MachNamedMemoryEntry {
+                    byte_len: aligned,
+                    protection: prot_bits,
+                    backing: crate::NamedEntryBacking::SharedPages {
+                        phys_addrs: Arc::new(phys),
+                        keep_alive_frames: Some(Arc::new(frames)),
+                        sim_rw_pages: None,
+                    },
+                });
+                return Ok((entry, aligned as u64));
+            } else {
+                let mut phys = Vec::with_capacity(pages);
+                let mut sim_pages = Vec::with_capacity(pages);
+                for i in 0..pages {
+                    phys.push(((i + 1) * PAGE_SIZE) as u64);
+                    sim_pages.push(Arc::new(IrqSpinLock::new([0u8; PAGE_SIZE])));
+                }
+                let entry = Arc::new(crate::MachNamedMemoryEntry {
+                    byte_len: aligned,
+                    protection: prot_bits,
+                    backing: crate::NamedEntryBacking::SharedPages {
+                        phys_addrs: Arc::new(phys),
+                        keep_alive_frames: None,
+                        sim_rw_pages: Some(Arc::new(sim_pages)),
+                    },
+                });
+                return Ok((entry, aligned as u64));
+            }
+        }
+
+        let page_start = offset_va & !0xFFFu64;
+        let sub_off = (offset_va & 0xFFF) as usize;
+        let span = align_up_page(sub_off.saturating_add(size.max(1)));
+        let pages = span / PAGE_SIZE;
+        let is_hw = self.uses_hardware_pmap();
+        let mut phys = Vec::with_capacity(pages);
+        let mut frames = Vec::new();
+        let mut sim_pages = Vec::new();
+
+        for i in 0..pages {
+            let va = page_start + (i as u64) * (PAGE_SIZE as u64);
+            let cur_bytes = self.read_user_bytes(va, PAGE_SIZE)?;
+            if is_hw {
+                let pa = match self.resident.remove(&va) {
+                    Some(ResidentPage::ExclusiveHw(frame)) => {
+                        let scf = SharedCowFrame::from_owned_frame(frame);
+                        let p = scf.phys_addr();
+                        self.resident.insert(
+                            va,
+                            ResidentPage::ExternalPhys {
+                                phys_addr: p,
+                                writable: true,
+                            },
+                        );
+                        frames.push(scf);
+                        p
+                    }
+                    Some(ResidentPage::ExternalPhys { phys_addr, writable }) => {
+                        self.resident.insert(
+                            va,
+                            ResidentPage::ExternalPhys { phys_addr, writable },
+                        );
+                        phys_addr
+                    }
+                    _ => {
+                        let scf = SharedCowFrame::alloc_with_data(&cur_bytes)?;
+                        let p = scf.phys_addr();
+                        self.pmap_mode
+                            .map_4k(va, p, PagePerms::USER_RW)
+                            .map_err(|_| KernReturn::ResourceShortage)?;
+                        self.resident.insert(
+                            va,
+                            ResidentPage::ExternalPhys {
+                                phys_addr: p,
+                                writable: true,
+                            },
+                        );
+                        frames.push(scf);
+                        p
+                    }
+                };
+                phys.push(pa);
+            } else {
+                let sp = match self.resident.remove(&va) {
+                    Some(ResidentPage::SimulatedSharedRw(existing)) => existing,
+                    Some(ResidentPage::SimulatedPrivate(b)) => Arc::new(IrqSpinLock::new(*b)),
+                    _ => {
+                        let mut arr = [0u8; PAGE_SIZE];
+                        arr.copy_from_slice(&cur_bytes);
+                        Arc::new(IrqSpinLock::new(arr))
+                    }
+                };
+                self.resident
+                    .insert(va, ResidentPage::SimulatedSharedRw(Arc::clone(&sp)));
+                phys.push(((i + 1) * PAGE_SIZE) as u64);
+                sim_pages.push(sp);
+            }
+        }
+
+        let keep_arc = if frames.is_empty() {
+            None
+        } else {
+            Some(Arc::new(frames))
+        };
+        if let (Some(ref ka), Some(vma)) = (&keep_arc, self.vmas.get_mut(&page_start)) {
+            if vma.size_bytes == span && !matches!(vma.source, VmaSource::DriverSharedPhys { .. }) {
+                vma.source = VmaSource::DriverSharedPhys {
+                    phys_addrs: Arc::new(phys.clone()),
+                    base_index: 0,
+                    writable: vma.prot.writable,
+                    mapped_in_pmap: is_hw,
+                    keep_alive_frames: Some(Arc::clone(ka)),
+                    sim_rw_pages: None,
+                };
+            }
+        }
+        let entry = Arc::new(crate::MachNamedMemoryEntry {
+            byte_len: span,
+            protection: prot_bits,
+            backing: crate::NamedEntryBacking::SharedPages {
+                phys_addrs: Arc::new(phys),
+                keep_alive_frames: keep_arc,
+                sim_rw_pages: if is_hw { None } else { Some(Arc::new(sim_pages)) },
+            },
+        });
+        Ok((entry, span as u64))
+    }
+}

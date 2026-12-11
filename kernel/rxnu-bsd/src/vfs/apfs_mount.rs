@@ -364,6 +364,14 @@ impl RamFs {
     }
 
     pub fn rename(&self, old_path: &str, new_path: &str) -> BsdResult<()> {
+        {
+            let g_pre = self.files.lock();
+            let old_pre = self.resolve_with_mounts(&g_pre, old_path, false)?;
+            if !g_pre.contains_key(&old_pre) {
+                drop(g_pre);
+                let _ = self.copy_up_streaming_file_for_write(&old_pre);
+            }
+        }
         let mut g = self.files.lock();
         let old_norm = self.resolve_with_mounts(&g, old_path, false)?;
         let new_norm = self.resolve_with_mounts(&g, new_path, false)?;
@@ -371,6 +379,13 @@ impl RamFs {
             return Ok(());
         }
         let removed = g.remove(&old_norm).ok_or(Errno::Enoent)?;
+        {
+            let mut wo = self.hfs_whiteouts.lock();
+            if self.hfs_root.lock().is_some() {
+                wo.insert(old_norm.clone());
+            }
+            wo.remove(&new_norm);
+        }
         Self::ensure_parent_dirs_pub(&mut g, &new_norm);
         let updated = match removed {
             VfsEntry::RegularFile {

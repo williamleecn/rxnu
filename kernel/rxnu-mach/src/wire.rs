@@ -17,6 +17,8 @@ pub const MACH_MSG_TYPE_MAKE_SEND_ONCE: u8 = 21;
 pub const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
 pub const MACH_MSG_OOL_DESCRIPTOR: u8 = 1;
 pub const MACH_MSG_OOL_PORTS_DESCRIPTOR: u8 = 2;
+pub const MACH_MSG_OOL_VOLATILE_DESCRIPTOR: u8 = 3;
+pub const MACH_MSG_GUARDED_PORT_DESCRIPTOR: u8 = 4;
 pub const MACH_MSG_PHYSICAL_COPY: u8 = 0;
 pub const MACH_MSG_VIRTUAL_COPY: u8 = 1;
 
@@ -118,7 +120,7 @@ impl MachOolDescriptor64Wire {
     pub const SIZE: usize = 16;
 
     pub fn decode(b: &[u8]) -> Result<Self, KernReturn> {
-        if b.len() < Self::SIZE || b[11] != MACH_MSG_OOL_DESCRIPTOR {
+        if b.len() < Self::SIZE || !matches!(b[11], MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR) {
             return Err(KernReturn::MigTypeError);
         }
         Ok(Self {

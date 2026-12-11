@@ -122,7 +122,7 @@ fn write_mmio_u64_split(mmio: &IoMem, off: usize, val: u64) -> Result<(), KernRe
 impl XhciRingState {
     fn poll_next_matching_event(&mut self, wanted_trb_type: u32) -> Result<(u8, u8, u32), KernReturn> {
         let ir0 = self.rt_off + 0x20;
-        for _ in 0..800_000 {
+        for iter in 0..8_000_000u32 {
             let e_off = self.evt_deq * 16;
             let dw2 = self
                 .evt_io
@@ -163,6 +163,11 @@ impl XhciRingState {
                     return Ok((comp_code, slot_id, residual));
                 }
                 continue;
+            }
+            if (iter & 0x3FF) == 0x3FF {
+                if let Some(mmio) = self.bar0.try_access() {
+                    let _ = mmio.read_u32(self.op_off + 0x04);
+                }
             }
             core::hint::spin_loop();
         }

@@ -103,6 +103,7 @@ pub enum VfsEntry {
     Socket(u32),
     HidDevice(Arc<HidEventQueue>),
     PosixShm(Arc<PosixShmObject>),
+    OsLog { stream: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

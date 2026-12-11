@@ -335,7 +335,7 @@ impl XnuSyscallRouter {
                     } else {
                         let kq_fd = frame.arg0_rdi as i32;
                         if kq_fd == -1 || (kevent_flags & 0x0020) != 0 {
-                            Arc::clone(&proc.workq_kqueue.lock())
+                                Arc::clone(&proc.workq_kqueue.lock())
                         } else {
                             proc.fds.lock().get_kqueue(kq_fd)?
                         }

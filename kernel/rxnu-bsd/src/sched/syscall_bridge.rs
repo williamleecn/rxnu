@@ -2,7 +2,7 @@
 
 use super::*;
 
-use super::wait_sig::{handle_ulock_wait, handle_ulock_wake, suspend_or_short_spin_restart};
+use super::wait_sig::{handle_mach_semaphore_trap, handle_ulock_wait, handle_ulock_wake, suspend_or_short_spin_restart};
 
 pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     let decoded = decode_xnu_syscall(frame.raw_rax);
@@ -708,6 +708,9 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         XnuSyscall::UnixBsd(SYS_ULOCK_WAKE) => {
             return handle_ulock_wake(frame);
         }
+        XnuSyscall::MachTrap(num @ 33..=39) => {
+            return handle_mach_semaphore_trap(num, frame);
+        }
         _ => {}
     }
 
@@ -763,6 +766,74 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                     && matches!(t.state, SchedProcState::SleepingUntilNs(_))
                 {
                     t.state = SchedProcState::Ready;
+                }
+            }
+        }
+    }
+
+    if matches!(decoded, XnuSyscall::UnixBsd(crate::syscall::SYS_KEVENT_ID))
+        && matches!(act, SyscallAction::ReturnToUser(0))
+        && (1..=8).contains(&frame.arg2_rdx)
+        && frame.arg1_rsi >= 0x1000
+    {
+        let wl_id = frame.arg0_rdi;
+        let nch = frame.arg2_rdx as usize;
+        let last_off = (nch - 1) * crate::kqueue::KeventQosWire::SIZE;
+        let sync_wait_ident = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(
+                frame.arg1_rsi.saturating_add(last_off as u64),
+                crate::kqueue::KeventQosWire::SIZE,
+            )
+            .ok()
+            .and_then(|raw| crate::kqueue::KeventQosWire::decode(&raw).ok())
+            .and_then(|kev| {
+                if kev.filter == crate::kqueue::EVFILT_WORKLOOP
+                    && (kev.fflags & crate::kqueue::NOTE_WL_SYNC_WAIT) != 0
+                    && (kev.flags & crate::kqueue::EV_DELETE) == 0
+                {
+                    Some(kev.ident)
+                } else {
+                    None
+                }
+            });
+        if let Some(waiter_ident) = sync_wait_ident {
+            let pending = proc
+                .workloop_kqueues
+                .lock()
+                .get(&wl_id)
+                .map_or(false, |kq| kq.is_workloop_sync_wait_pending(waiter_ident));
+            if pending {
+                let gs_now = current_syscall_user_gs_base();
+                let saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), gs_now);
+                let switch_to = {
+                    let mut g = GLOBAL_PREEMPT_SCHED.lock();
+                    if let Some(sched) = g.as_mut() {
+                        sched.stats.bsd_syscalls += local.bsd_syscalls;
+                        let cur = sched.current_idx;
+                        sched.tasks[cur].io_wait_deadline_ns = None;
+                        sched.tasks[cur].ctx = saved;
+                        sched.tasks[cur].state = SchedProcState::BlockedWorkloopSync {
+                            wl_id,
+                            waiter_ident,
+                        };
+                        if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
+                            sched.current_idx = next_idx;
+                            sched.tasks[next_idx].state = SchedProcState::Running;
+                            sched.context_switches += 1;
+                            Some(sched.tasks[next_idx].ctx)
+                        } else {
+                            sched.tasks[cur].state = SchedProcState::Running;
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(next_ctx) = switch_to {
+                    return SyscallAction::SwitchToRing3Context(next_ctx);
                 }
             }
         }
@@ -852,7 +923,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         let wait_io_ns = if proc.fds.lock().is_char_console_fd(frame.arg0_rdi as i32) {
             3_600_000_000_000
         } else {
-            4_000_000_000
+            30_000_000_000
         };
         let eff_dl = existing_dl.unwrap_or_else(|| now.saturating_add(wait_io_ns));
         if now < eff_dl {

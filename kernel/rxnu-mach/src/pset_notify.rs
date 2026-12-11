@@ -3,11 +3,12 @@
 //! `xnu/osfmk/ipc/ipc_notify.c`), and 32-byte `AuditToken` (`audit_token_t`).
 
 use crate::wire::NDR_RECORD_X86_64;
-use crate::{IpcPort, IpcSpace, KernReturn, MachMessage, PortEntry, PortName, MACH_PORT_NULL};
+use crate::{kmsg, IpcPort, IpcSpace, KernReturn, MachMessage, PortEntry, PortName, PortSlot, MACH_PORT_NULL};
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 pub const MACH_PORT_RIGHT_SEND: u32 = 0;
 pub const MACH_PORT_RIGHT_RECEIVE: u32 = 1;
@@ -128,6 +129,68 @@ impl IpcPort {
         old
     }
 
+    pub fn cancel_no_senders_notify(&self) -> Option<Arc<IpcPort>> {
+        self.no_senders_notify.lock().take().map(|(p, _)| p)
+    }
+
+    pub fn cancel_dead_name_watcher(&self, watched_name: PortName) -> Option<Arc<IpcPort>> {
+        let mut g = self.dead_name_watchers.lock();
+        g.iter()
+            .position(|(_, wn)| *wn == watched_name)
+            .map(|pos| g.remove(pos).0)
+    }
+
+    pub fn set_port_destroyed_notify(&self, notify_opt: Option<Arc<IpcPort>>) -> Option<Arc<IpcPort>> {
+        let mut g = self.port_destroyed_notify.lock();
+        core::mem::replace(&mut *g, notify_opt)
+    }
+
+    /// Unified `mach_port_request_notification` (`Trap #77` / `MIG 3213`) supporting
+    /// `MACH_NOTIFY_PORT_DESTROYED` (`69`), `MACH_NOTIFY_NO_SENDERS` (`70`), `MACH_NOTIFY_DEAD_NAME` (`72`),
+    /// and `notify_opt = None` (`MACH_PORT_NULL`) cancellation!
+    pub fn request_notification(
+        &self,
+        msgid: i32,
+        sync: u32,
+        watched_name: PortName,
+        notify_opt: Option<Arc<IpcPort>>,
+    ) -> Result<Option<Arc<IpcPort>>, KernReturn> {
+        match msgid {
+            MACH_NOTIFY_PORT_DESTROYED => Ok(self.set_port_destroyed_notify(notify_opt)),
+            MACH_NOTIFY_NO_SENDERS => Ok(match notify_opt {
+                Some(np) => self.register_no_senders_notify(np, sync),
+                None => self.cancel_no_senders_notify(),
+            }),
+            MACH_NOTIFY_DEAD_NAME => Ok(match notify_opt {
+                Some(np) => self.register_dead_name_watcher(np, watched_name),
+                None => self.cancel_dead_name_watcher(watched_name),
+            }),
+            MACH_NOTIFY_SEND_POSSIBLE => match notify_opt {
+                None => Ok(self.cancel_dead_name_watcher(watched_name)),
+                Some(np) => {
+                    if !self.is_active() {
+                        let prev = self.cancel_dead_name_watcher(watched_name);
+                        let _ = np.enqueue_message(build_mach_notify_message(
+                            MACH_NOTIFY_DEAD_NAME,
+                            watched_name.raw(),
+                        ));
+                        Ok(prev)
+                    } else if sync != 0 {
+                        let prev = self.cancel_dead_name_watcher(watched_name);
+                        let _ = np.enqueue_message(build_mach_notify_message(
+                            MACH_NOTIFY_SEND_POSSIBLE,
+                            watched_name.raw(),
+                        ));
+                        Ok(prev)
+                    } else {
+                        Ok(self.register_dead_name_watcher(np, watched_name))
+                    }
+                }
+            },
+            _ => Err(KernReturn::InvalidArgument),
+        }
+    }
+
     pub(crate) fn fire_no_senders_if_registered(&self) {
         let taken = self.no_senders_notify.lock().take();
         if let Some((np, msc)) = taken {
@@ -241,6 +304,37 @@ impl IpcSpace {
             self.insert_pset_member(member, after_pset)?;
         }
         Ok(())
+    }
+
+    /// Peeks without dequeuing and returns the `PortName` of `name` (or the first active member of a
+    /// Port Set starting from `pset_rr_cursor`) that currently has `>= 1` queued Mach message,
+    /// matching XNU `filt_machportprocess` `kev->data` (`mach_port_name_t`) semantics!
+    pub fn first_ready_member_on_port_or_pset(&self, name: PortName) -> Option<PortName> {
+        let idx = name.slot_index()?;
+        let slot = self.slots.get(idx)?;
+        if slot.generation != name.generation() {
+            return None;
+        }
+        let entry = slot.entry.as_ref()?;
+        if entry.is_port_set {
+            let n = entry.pset_members.len();
+            if n == 0 {
+                return None;
+            }
+            for step in 0..n {
+                let m = entry.pset_members[(entry.pset_rr_cursor + step) % n];
+                if let Ok(p) = self.lookup_receive_or_send(m) {
+                    if p.pending_messages() > 0 {
+                        return Some(m);
+                    }
+                }
+            }
+            None
+        } else if entry.has_receive && entry.port.pending_messages() > 0 {
+            Some(name)
+        } else {
+            None
+        }
     }
 
     /// Returns total queued Mach messages across either a single receive port OR all active members of a Port Set!
@@ -364,6 +458,17 @@ impl IpcSpace {
             MACH_NOTIFY_DEAD_NAME => {
                 Some(target_port.register_dead_name_watcher(notify_port, target_name))
             }
+            MACH_NOTIFY_SEND_POSSIBLE => {
+                if !target_port.is_active() {
+                    let _ = notify_port.enqueue_message(build_mach_notify_message(MACH_NOTIFY_DEAD_NAME, target_name.raw()));
+                    None
+                } else if sync != 0 {
+                    let _ = notify_port.enqueue_message(build_mach_notify_message(MACH_NOTIFY_SEND_POSSIBLE, target_name.raw()));
+                    None
+                } else {
+                    Some(target_port.register_dead_name_watcher(notify_port, target_name))
+                }
+            }
             MACH_NOTIFY_PORT_DESTROYED | MACH_NOTIFY_SEND_ONCE | MACH_NOTIFY_PORT_DELETED => None,
             _ => return Err(KernReturn::InvalidArgument),
         };
@@ -436,5 +541,197 @@ impl IpcSpace {
         slot.entry
             .as_ref()
             .map_or(false, |e| e.is_port_set || e.has_receive)
+    }
+}
+
+impl IpcSpace {
+    /// Inserts a consumed `InFlightPortRight` `(port, kind)` into `self` under `target_name`
+    /// (coalescing if `target_name` already names the same `IpcPort`), implementing `mach_port_insert_right`
+    /// (`#21` / `MIG 3214`) without double-incrementing `send_right_holders` or `send_once_holders`!
+    pub fn insert_right_with_name(
+        &mut self,
+        target_name: PortName,
+        port: Arc<IpcPort>,
+        kind: kmsg::InFlightRightKind,
+    ) -> Result<(), KernReturn> {
+        if target_name.raw() == 0 || target_name == PortName::DEAD {
+            return Err(KernReturn::InvalidName);
+        }
+        if let Some(idx) = target_name.slot_index() {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                if slot.generation == target_name.generation() {
+                    if let Some(ref mut e) = slot.entry {
+                        if e.port.kuid() != port.kuid() {
+                            return Err(KernReturn::InvalidName);
+                        }
+                        match kind {
+                            kmsg::InFlightRightKind::Send => {
+                                if e.send_urefs > 0 {
+                                    // Already counted as a send holder in this space; balance in-flight +1.
+                                    e.port.dec_senders();
+                                }
+                                e.send_urefs = e.send_urefs.saturating_add(1);
+                            }
+                            kmsg::InFlightRightKind::SendOnce => {
+                                // `copyin_port_right` already incremented `send_once_holders`.
+                                e.send_once_urefs = e.send_once_urefs.saturating_add(1);
+                            }
+                            kmsg::InFlightRightKind::Receive => {
+                                e.has_receive = true;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            if idx < 4096 {
+                while self.slots.len() <= idx {
+                    let cur = self.slots.len();
+                    self.slots.push(PortSlot {
+                        generation: 1,
+                        entry: None,
+                    });
+                    if cur != idx {
+                        self.free_slots.push(cur);
+                    }
+                }
+                self.free_slots.retain(|&f| f != idx);
+                let slot = &mut self.slots[idx];
+                if slot.entry.is_some() {
+                    return Err(KernReturn::InvalidName);
+                }
+                slot.generation = target_name.generation().max(1);
+                let (su, sou, hr) = match kind {
+                    kmsg::InFlightRightKind::Send => (1, 0, false),
+                    kmsg::InFlightRightKind::SendOnce => (0, 1, false),
+                    kmsg::InFlightRightKind::Receive => (0, 0, true),
+                };
+                slot.entry = Some(Box::new(PortEntry {
+                    port,
+                    send_urefs: su,
+                    send_once_urefs: sou,
+                    has_receive: hr,
+                    is_port_set: false,
+                    pset_members: Vec::new(),
+                    pset_rr_cursor: 0,
+                }));
+                return Ok(());
+            }
+        }
+        Err(KernReturn::InvalidName)
+    }
+
+    pub fn port_names_and_types(&self) -> (Vec<u32>, Vec<u32>) {
+        let mut names = Vec::new();
+        let mut types = Vec::new();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.entry.is_some() {
+                let pn = PortName::from_slot_and_gen(idx, slot.generation);
+                if let Ok(t) = self.port_type_mask(pn) {
+                    names.push(pn.raw());
+                    types.push(t);
+                }
+            }
+        }
+        (names, types)
+    }
+
+    /// Returns `true` if `recv_or_pset` is a Port Set OR a Receive Port that still has >= 1 active sender/send-once holder!
+    pub fn port_or_pset_has_potential_senders(&self, recv_or_pset: PortName) -> bool {
+        let Some(idx) = recv_or_pset.slot_index() else {
+            return false;
+        };
+        let Some(slot) = self.slots.get(idx) else {
+            return false;
+        };
+        if slot.generation != recv_or_pset.generation() {
+            return false;
+        }
+        let Some(ref entry) = slot.entry else {
+            return false;
+        };
+        if entry.is_port_set {
+            return true;
+        }
+        entry.has_receive && entry.port.total_senders() > 0
+    }
+}
+
+static NEXT_SEM_KUID: AtomicU64 = AtomicU64::new(1);
+static DESTROYED_SEM_RING: rxnu_hal::sync::IrqSpinLock<([u64; 64], usize)> =
+    rxnu_hal::sync::IrqSpinLock::new(([0; 64], 0));
+
+pub fn is_semaphore_destroyed(sem_kuid: u64) -> bool {
+    sem_kuid != 0 && DESTROYED_SEM_RING.lock().0.contains(&sem_kuid)
+}
+
+/// Cross-thread / cross-task Mach `semaphore_t` (`xnu/osfmk/kern/sync_sema.c`), backing
+/// `libdispatch` `dispatch_semaphore_t` / `dispatch_group_t` (`MIG 3418/3419` + traps `#33..#38`).
+pub struct MachSemaphore {
+    kuid: u64,
+    count: AtomicI32,
+    active: AtomicBool,
+}
+
+impl MachSemaphore {
+    pub fn new(initial_value: i32) -> Arc<Self> {
+        Arc::new(Self {
+            kuid: NEXT_SEM_KUID.fetch_add(1, Ordering::Relaxed),
+            count: AtomicI32::new(initial_value.max(0)),
+            active: AtomicBool::new(true),
+        })
+    }
+
+    #[inline]
+    pub fn kuid(&self) -> u64 {
+        self.kuid
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn current_count(&self) -> i32 {
+        self.count.load(Ordering::Acquire)
+    }
+
+    pub fn destroy(&self) {
+        self.active.store(false, Ordering::Release);
+        let mut g = DESTROYED_SEM_RING.lock();
+        let idx = g.1;
+        g.0[idx] = self.kuid;
+        g.1 = (idx + 1) % 64;
+    }
+
+    pub fn increment(&self) -> Result<(), KernReturn> {
+        if !self.is_active() {
+            return Err(KernReturn::Terminated);
+        }
+        self.count.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub fn try_acquire(&self) -> Result<bool, KernReturn> {
+        if !self.is_active() {
+            return Err(KernReturn::Terminated);
+        }
+        let mut cur = self.count.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.count.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(true),
+                Err(next) => cur = next,
+            }
+            if !self.is_active() {
+                return Err(KernReturn::Terminated);
+            }
+        }
+        Ok(false)
     }
 }

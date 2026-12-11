@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::arch::{
     current_syscall_user_gs_base, decode_xnu_syscall, register_page_fault_handler,
     register_preempt_timer_handler, register_syscall_handler, register_user_exception_handler,
-    run_mapped_ring3_process_with_cr3, wait_for_interrupt_once, PreemptDecision,
+    run_mapped_ring3_process_with_cr3, PreemptDecision,
     SavedRing3Context, SyscallAction, SyscallFrame, XnuSyscall,
 };
 use rxnu_hal::sync::IrqSpinLock;
@@ -53,6 +53,14 @@ pub enum SchedProcState {
         key: u64,
         deadline_ns: Option<u64>,
         no_errno: bool,
+    },
+    BlockedSemaphore {
+        sem_kuid: u64,
+        deadline_ns: Option<u64>,
+    },
+    BlockedWorkloopSync {
+        wl_id: u64,
+        waiter_ident: u64,
     },
     BlockedWait4 {
         target_pid: i32,
@@ -139,6 +147,38 @@ impl SchedulerInner {
                         t.state = SchedProcState::Ready;
                     }
                 }
+                SchedProcState::BlockedSemaphore {
+                    sem_kuid,
+                    deadline_ns,
+                } => {
+                    if rxnu_mach::is_semaphore_destroyed(sem_kuid) {
+                        t.ctx.rax = rxnu_mach::KernReturn::Terminated.code() as u64;
+                        t.ctx.rflags &= !1u64;
+                        t.state = SchedProcState::Ready;
+                    } else if let Some(deadline) = deadline_ns {
+                        if now_ns >= deadline {
+                            t.ctx.rax = rxnu_mach::KernReturn::OperationTimedOut.code() as u64;
+                            t.ctx.rflags &= !1u64;
+                            t.state = SchedProcState::Ready;
+                        }
+                    }
+                }
+                SchedProcState::BlockedWorkloopSync {
+                    wl_id,
+                    waiter_ident,
+                } => {
+                    let still_pending = t
+                        .proc
+                        .workloop_kqueues
+                        .lock()
+                        .get(&wl_id)
+                        .map_or(false, |kq| kq.is_workloop_sync_wait_pending(waiter_ident));
+                    if !still_pending {
+                        t.ctx.rax = 0;
+                        t.ctx.rflags &= !1u64;
+                        t.state = SchedProcState::Ready;
+                    }
+                }
                 SchedProcState::BlockedUlock {
                     deadline_ns: Some(deadline),
                     no_errno,
@@ -176,7 +216,11 @@ impl SchedulerInner {
                 SchedProcState::BlockedUlock {
                     deadline_ns: Some(d),
                     ..
-                } if i != from => Some((i, d)),
+                } => Some((i, d)),
+                SchedProcState::BlockedSemaphore {
+                    deadline_ns: Some(d),
+                    ..
+                } => Some((i, d)),
                 _ => None,
             })
             .min_by_key(|&(_, d)| d)
@@ -198,7 +242,7 @@ impl SchedulerInner {
                 {
                     break;
                 }
-                wait_for_interrupt_once();
+                core::hint::spin_loop();
             }
             self.wake_expired_sleepers(monotonic_ns());
             let _ = self.pump_all_workqueues();
@@ -280,6 +324,10 @@ impl SchedulerInner {
             .filter_map(|(i, t)| match t.state {
                 SchedProcState::SleepingUntilNs(d) => Some((i, d)),
                 SchedProcState::BlockedUlock {
+                    deadline_ns: Some(d),
+                    ..
+                } => Some((i, d)),
+                SchedProcState::BlockedSemaphore {
                     deadline_ns: Some(d),
                     ..
                 } => Some((i, d)),
