@@ -47,6 +47,7 @@ use rxnu_osserialize::decode_auto;
 pub mod client_wire;
 pub mod consts;
 mod core_mach_mig;
+mod host_pset_mig;
 mod launchd_mach_mig;
 mod registry_mig;
 

@@ -158,6 +158,7 @@ impl FdTable {
             }
             VfsEntry::PtyMaster(pty) => (pty.readable_master_bytes(), true),
             VfsEntry::PtySlave(pty) => (pty.readable_slave_bytes(), true),
+            VfsEntry::DiskDevice(disk) => ((disk.total_bytes() as usize).saturating_sub(off), disk.writable),
             VfsEntry::VtConsole(pty) => {
                 let _ = self.vfs.pump_hid_into_vt0_console();
                 (pty.readable_slave_bytes(), true)
@@ -550,6 +551,12 @@ impl FdTable {
                 self.vfs.fill_random_bytes(dst);
                 Ok(dst.len())
             }
+            VfsEntry::DiskDevice(disk) => {
+                let off = file.offset();
+                let n = disk.read_bytes_at(off as u64, dst)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
             VfsEntry::PosixShm(shm) => {
                 let off = file.offset();
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
@@ -632,6 +639,14 @@ impl FdTable {
                 file.advance_offset(n);
                 Ok(n)
             }
+            VfsEntry::DiskDevice(disk) => {
+                if !disk.writable {
+                    Err(Errno::Erofs)
+                } else {
+                    file.advance_offset(src.len());
+                    Ok(src.len())
+                }
+            }
             VfsEntry::StreamingApfsFile { .. } => Err(Errno::Erofs),
             VfsEntry::Directory(_)
             | VfsEntry::Symlink { .. }
@@ -694,6 +709,7 @@ impl FdTable {
             VfsEntry::StreamingApfsFile { source, .. } => source
                 .read_at(offset as u64, dst)
                 .map_err(Errno::from_kern_return),
+            VfsEntry::DiskDevice(disk) => disk.read_bytes_at(offset as u64, dst),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.read_bytes_at(offset, dst, use_hw)
@@ -749,6 +765,7 @@ impl FdTable {
         let len: i64 = match &file.entry {
             VfsEntry::RegularFile { buf, .. } => buf.lock().len() as i64,
             VfsEntry::StreamingApfsFile { source, .. } => source.file_len() as i64,
+            VfsEntry::DiskDevice(disk) => disk.total_bytes() as i64,
             VfsEntry::PosixShm(shm) => shm.size_bytes() as i64,
             _ => return Err(Errno::Espipe),
         };
@@ -829,6 +846,7 @@ impl FdTable {
             VfsEntry::CharRandom => Ok(String::from("/dev/urandom")),
             VfsEntry::PtmxMux | VfsEntry::PtyMaster(_) => Ok(String::from("/dev/ptmx")),
             VfsEntry::PtySlave(pty) => Ok(pty.slave_dev_path()),
+            VfsEntry::DiskDevice(disk) => Ok(disk.dev_path.clone()),
             _ => Err(Errno::Einval),
         }
     }

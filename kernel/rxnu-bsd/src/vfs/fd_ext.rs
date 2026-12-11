@@ -4,6 +4,13 @@
 use super::*;
 
 impl FdTable {
+    pub fn get_disk_device(&self, fd: i32) -> Option<Arc<super::disk_dev::VirtualDiskDevice>> {
+        match &self.table.get(&fd)?.file.entry {
+            VfsEntry::DiskDevice(d) => Some(Arc::clone(d)),
+            _ => None,
+        }
+    }
+
     pub fn get_oslog_kind(&self, fd: i32) -> Option<bool> {
         match self.table.get(&fd)?.file.entry {
             VfsEntry::OsLog { stream } => Some(stream),
@@ -62,6 +69,12 @@ impl FdTable {
                     mtime_sec,
                 }
             }
+            VfsEntry::DiskDevice(disk) => VfsStatInfo {
+                mode: disk.stat_mode(),
+                ino: (0xD150_0000u64) | (disk.rdev() as u64),
+                size: 0,
+                mtime_sec,
+            },
             VfsEntry::PosixShm(shm) => VfsStatInfo {
                 mode: shm.mode(),
                 ino: shm.ino(),

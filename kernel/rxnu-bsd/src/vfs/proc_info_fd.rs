@@ -1,0 +1,475 @@
+//! Stage M43 (`v7.3.0`) — `#336 proc_info` Process & File Descriptor Introspection Engine
+//! (`PROC_PIDLISTFDS`, `PROC_PIDVNODEPATHINFO`, `PROC_PIDREGIONPATHINFO`, `PROC_PIDFDVNODEINFO`,
+//! `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDFDSOCKETINFO`, `PROC_PIDFDPIPEINFO`, `PROC_PIDFDKQUEUEINFO`)
+//! powering unmodified Apple `/usr/sbin/lsof`, `/bin/ps`, and `libproc.dylib`.
+
+use super::*;
+use crate::syscall::proc_info_consts::*;
+
+fn fdtype_for_entry(entry: &VfsEntry) -> u32 {
+    match entry {
+        VfsEntry::Socket(_) => PROX_FDTYPE_SOCKET,
+        VfsEntry::PipeRead(_) | VfsEntry::PipeWrite(_) => PROX_FDTYPE_PIPE,
+        VfsEntry::Kqueue(_) => PROX_FDTYPE_KQUEUE,
+        VfsEntry::PosixShm(_) => PROX_FDTYPE_PSHM,
+        _ => PROX_FDTYPE_VNODE,
+    }
+}
+
+fn encode_proc_fileinfo(entry: &FdEntry, fdtype: u32) -> [u8; SIZEOF_PROC_FILEINFO] {
+    let mut b = [0u8; SIZEOF_PROC_FILEINFO];
+    // Convert BSD `O_*` flags to Darwin `FREAD(1)/FWRITE(2)` kernel openflags (`flags + 1` in low 2 bits)
+    let raw_fl = entry.file.flags();
+    let fflags = ((raw_fl & !0x3) as u32) | (((raw_fl & 0x3) + 1) as u32);
+    let mut status = 0u32;
+    if Arc::strong_count(&entry.file) > 1 {
+        status |= PROC_FP_SHARED;
+    }
+    if entry.is_cloexec() {
+        status |= PROC_FP_CLEXEC;
+    }
+    if entry.guard_flags != 0 {
+        status |= PROC_FP_GUARDED;
+    }
+    b[0..4].copy_from_slice(&fflags.to_le_bytes());
+    b[4..8].copy_from_slice(&status.to_le_bytes());
+    b[8..16].copy_from_slice(&(entry.file.offset() as i64).to_le_bytes());
+    b[16..20].copy_from_slice(&(fdtype as i32).to_le_bytes());
+    b[20..24].copy_from_slice(&entry.guard_flags.to_le_bytes());
+    b
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_vinfo_stat(
+    dev: u32,
+    mode: u16,
+    ino: u64,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    rdev: u32,
+    mtime_sec: i64,
+) -> [u8; SIZEOF_VINFO_STAT] {
+    let mut s = [0u8; SIZEOF_VINFO_STAT];
+    s[0..4].copy_from_slice(&dev.to_le_bytes());
+    s[4..6].copy_from_slice(&mode.to_le_bytes());
+    s[6..8].copy_from_slice(&1u16.to_le_bytes()); // vst_nlink = 1
+    s[8..16].copy_from_slice(&ino.to_le_bytes());
+    s[16..20].copy_from_slice(&uid.to_le_bytes());
+    s[20..24].copy_from_slice(&gid.to_le_bytes());
+    s[24..32].copy_from_slice(&mtime_sec.to_le_bytes()); // atime
+    s[40..48].copy_from_slice(&mtime_sec.to_le_bytes()); // mtime
+    s[56..64].copy_from_slice(&mtime_sec.to_le_bytes()); // ctime
+    s[72..80].copy_from_slice(&mtime_sec.to_le_bytes()); // birthtime
+    s[88..96].copy_from_slice(&(size as i64).to_le_bytes());
+    let blks = ((size + 511) / 512) as i64;
+    s[96..104].copy_from_slice(&blks.to_le_bytes());
+    s[104..108].copy_from_slice(&4096i32.to_le_bytes());
+    s[116..120].copy_from_slice(&rdev.to_le_bytes());
+    s
+}
+
+fn vtype_from_mode(mode: u16) -> i32 {
+    match mode & 0o170000 {
+        0o040000 => VDIR_DARWIN,
+        0o060000 => VBLK_DARWIN,
+        0o020000 => VCHR_DARWIN,
+        0o120000 => VLNK_DARWIN,
+        _ => VREG_DARWIN,
+    }
+}
+
+fn encode_vnode_info_path(
+    vfs: &RamFs,
+    path: &str,
+    mode: u16,
+    ino: u64,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    rdev: u32,
+) -> [u8; SIZEOF_VNODE_INFO_PATH] {
+    let mut out = [0u8; SIZEOF_VNODE_INFO_PATH];
+    let fsid0 = vfs.fast_fsid0_for_path(path);
+    let vst = encode_vinfo_stat(fsid0 as u32, mode, ino, uid, gid, size, rdev, 1_733_529_600);
+    out[0..SIZEOF_VINFO_STAT].copy_from_slice(&vst);
+    let vt = vtype_from_mode(mode);
+    out[136..140].copy_from_slice(&vt.to_le_bytes());
+    out[144..148].copy_from_slice(&fsid0.to_le_bytes());
+    let pb = path.as_bytes();
+    let take = pb.len().min(1023);
+    out[152..152 + take].copy_from_slice(&pb[..take]);
+    out
+}
+
+impl RamFs {
+    pub(crate) fn query_proc_pidinfo_extended(
+        &self,
+        pid: u32,
+        meta: &RegisteredProcMeta,
+        flavor: i32,
+        arg: u64,
+        buffersize: usize,
+    ) -> Option<BsdResult<(Vec<u8>, i64)>> {
+        let uid = meta.uid.load(Ordering::Acquire);
+        let gid = meta.gid.load(Ordering::Acquire);
+        match flavor {
+            PROC_PIDLISTFDS => {
+                let items: Vec<(i32, u32)> = if let Some(fds_arc) = meta.fds.upgrade() {
+                    let fg = fds_arc.lock();
+                    fg.table
+                        .iter()
+                        .map(|(&fd, ent)| (fd, fdtype_for_entry(&ent.file.entry)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if buffersize == 0 {
+                    // Per XNU `proc_pidfdlist`, return byte capacity with 4-slot headroom on `NULL` size query
+                    let cap_bytes = (items.len().saturating_add(4)) * SIZEOF_PROC_FDINFO;
+                    return Some(Ok((Vec::new(), cap_bytes as i64)));
+                }
+                let max_items = buffersize / SIZEOF_PROC_FDINFO;
+                let mut out = Vec::with_capacity(items.len().min(max_items) * SIZEOF_PROC_FDINFO);
+                for (fd, fdt) in items.into_iter().take(max_items) {
+                    out.extend_from_slice(&fd.to_le_bytes());
+                    out.extend_from_slice(&fdt.to_le_bytes());
+                }
+                let ret = out.len() as i64;
+                Some(Ok((out, ret)))
+            }
+
+            PROC_PIDVNODEPATHINFO => {
+                if buffersize == 0 {
+                    return Some(Ok((Vec::new(), SIZEOF_PROC_VNODEPATHINFO as i64)));
+                }
+                let cwd = meta
+                    .cwd
+                    .upgrade()
+                    .map(|c| c.lock().clone())
+                    .unwrap_or_else(|| String::from("/"));
+                let cwd_ino = self.stat_path_ex(&cwd, true).map(|s| s.ino).unwrap_or(2);
+                let mut out = vec![0u8; SIZEOF_PROC_VNODEPATHINFO];
+                let cdir = encode_vnode_info_path(self, &cwd, 0o040755, cwd_ino, 0, 0, 0, 0);
+                let rdir = encode_vnode_info_path(self, "/", 0o040755, 2, 0, 0, 0, 0);
+                out[0..SIZEOF_VNODE_INFO_PATH].copy_from_slice(&cdir);
+                out[SIZEOF_VNODE_INFO_PATH..SIZEOF_PROC_VNODEPATHINFO].copy_from_slice(&rdir);
+                let take = out.len().min(buffersize);
+                out.truncate(take);
+                Some(Ok((out, take as i64)))
+            }
+
+            PROC_PIDREGIONINFO => {
+                if arg > 0x0000_0001_0000_0000 {
+                    return Some(Err(Errno::Einval));
+                }
+                if buffersize == 0 {
+                    return Some(Ok((Vec::new(), SIZEOF_PROC_REGIONINFO as i64)));
+                }
+                let mut ri = vec![0u8; SIZEOF_PROC_REGIONINFO];
+                ri[0..4].copy_from_slice(&5u32.to_le_bytes()); // VM_PROT_READ | VM_PROT_EXECUTE
+                ri[4..8].copy_from_slice(&5u32.to_le_bytes());
+                ri[24..28].copy_from_slice(&16u32.to_le_bytes()); // pages_resident
+                ri[80..88].copy_from_slice(&0x0000_0001_0000_0000u64.to_le_bytes());
+                ri[88..96].copy_from_slice(&0x0001_0000u64.to_le_bytes());
+                let take = ri.len().min(buffersize);
+                ri.truncate(take);
+                Some(Ok((ri, take as i64)))
+            }
+
+            PROC_PIDREGIONPATHINFO | PROC_PIDREGIONPATHINFO2 | PROC_PIDREGIONPATHINFO3 => {
+                if arg > 0x0000_0001_0000_0000 {
+                    return Some(Err(Errno::Einval));
+                }
+                if buffersize == 0 {
+                    return Some(Ok((Vec::new(), SIZEOF_PROC_REGIONWITHPATHINFO as i64)));
+                }
+                let ep = {
+                    let s = meta.exec_path.lock().clone();
+                    if s.is_empty() {
+                        meta.comm.lock().clone()
+                    } else {
+                        s
+                    }
+                };
+                if ep.is_empty() || !ep.starts_with('/') {
+                    return Some(Err(Errno::Einval));
+                }
+                let st = self.stat_path_ex(&ep, true).unwrap_or(VfsStatInfo {
+                    mode: 0o100755,
+                    ino: fnv1a_ino(&ep),
+                    size: 65536,
+                    mtime_sec: 1_733_529_600,
+                });
+                let mut out = vec![0u8; SIZEOF_PROC_REGIONWITHPATHINFO];
+                out[0..4].copy_from_slice(&5u32.to_le_bytes()); // prot = R|X
+                out[4..8].copy_from_slice(&5u32.to_le_bytes());
+                out[24..28].copy_from_slice(&16u32.to_le_bytes());
+                out[52..56].copy_from_slice(&4u32.to_le_bytes()); // SM_SHARED
+                out[80..88].copy_from_slice(&0x0000_0001_0000_0000u64.to_le_bytes());
+                out[88..96].copy_from_slice(&st.size.max(0x4000).to_le_bytes());
+                let vip = encode_vnode_info_path(self, &ep, st.mode, st.ino, 0, 0, st.size, 0);
+                out[SIZEOF_PROC_REGIONINFO..SIZEOF_PROC_REGIONWITHPATHINFO].copy_from_slice(&vip);
+                let take = out.len().min(buffersize);
+                out.truncate(take);
+                Some(Ok((out, take as i64)))
+            }
+
+            PROC_PIDLISTTHREADS => {
+                let tid = ((pid as u64) << 16) | 1;
+                if buffersize == 0 {
+                    return Some(Ok((Vec::new(), 8)));
+                }
+                let bytes = tid.to_le_bytes();
+                let take = bytes.len().min(buffersize);
+                Some(Ok((bytes[..take].to_vec(), take as i64)))
+            }
+
+            PROC_PIDWORKQUEUEINFO => {
+                let mut wq = [0u8; 16];
+                wq[0..4].copy_from_slice(&2u32.to_le_bytes());
+                wq[4..8].copy_from_slice(&1u32.to_le_bytes());
+                wq[8..12].copy_from_slice(&1u32.to_le_bytes());
+                wq[12..16].copy_from_slice(&4u32.to_le_bytes()); // WQ_FLAGS_AVAILABLE
+                if buffersize == 0 {
+                    return Some(Ok((Vec::new(), 16)));
+                }
+                let take = wq.len().min(buffersize);
+                Some(Ok((wq[..take].to_vec(), take as i64)))
+            }
+
+            PROC_PIDLISTFILEPORTS => Some(Ok((Vec::new(), 0))),
+
+            PROC_PIDARCHINFO => {
+                let mut ai = [0u8; 8];
+                ai[0..4].copy_from_slice(&0x0100_0007u32.to_le_bytes()); // CPU_TYPE_X86_64
+                ai[4..8].copy_from_slice(&3u32.to_le_bytes()); // CPU_SUBTYPE_X86_64_ALL
+                if buffersize == 0 {
+                    return Some(Ok((Vec::new(), 8)));
+                }
+                let take = ai.len().min(buffersize);
+                Some(Ok((ai[..take].to_vec(), take as i64)))
+            }
+
+            _ => {
+                let _ = (uid, gid);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn query_proc_pidfdinfo(
+        &self,
+        meta: &RegisteredProcMeta,
+        fd: i32,
+        flavor: i32,
+        buffersize: usize,
+    ) -> BsdResult<(Vec<u8>, i64)> {
+        let uid = meta.uid.load(Ordering::Acquire);
+        let gid = meta.gid.load(Ordering::Acquire);
+        let fds_arc = meta.fds.upgrade().ok_or(Errno::Ebadf)?;
+        let (pfi, vfs_entry, st_info, path_str, rdev) = {
+            let fg = fds_arc.lock();
+            let ent = fg.table.get(&fd).ok_or(Errno::Ebadf)?;
+            let fdt = fdtype_for_entry(&ent.file.entry);
+            let pfi = encode_proc_fileinfo(ent, fdt);
+            let ve = ent.file.entry.clone();
+            let st = fg.stat_fd_ex(fd)?;
+            let rdev = match &ve {
+                VfsEntry::DiskDevice(d) => d.rdev(),
+                VfsEntry::CharConsole => (0 << 24) | 1,
+                VfsEntry::CharNull => (3 << 24) | 2,
+                VfsEntry::CharZero => (3 << 24) | 3,
+                VfsEntry::CharRandom => (14 << 24) | 1,
+                VfsEntry::OsLog { stream: false } => 42 << 24,
+                VfsEntry::OsLog { stream: true } => (42 << 24) | 1,
+                _ => 0,
+            };
+            let p = fg.get_fd_path(fd).unwrap_or_else(|_| match &ve {
+                VfsEntry::OsLog { stream: false } => String::from("/dev/oslog"),
+                VfsEntry::OsLog { stream: true } => String::from("/dev/oslog_stream"),
+                VfsEntry::DiskDevice(d) => d.dev_path.clone(),
+                _ => String::new(),
+            });
+            (pfi, ve, st, p, rdev)
+        };
+
+        match flavor {
+            PROC_PIDFDVNODEINFO | PROC_PIDFDVNODEPATHINFO => {
+                if fdtype_for_entry(&vfs_entry) != PROX_FDTYPE_VNODE {
+                    return Err(Errno::Einval);
+                }
+                let want_sz = if flavor == PROC_PIDFDVNODEINFO {
+                    SIZEOF_VNODE_FDINFO
+                } else {
+                    SIZEOF_VNODE_FDINFOWITHPATH
+                };
+                if buffersize == 0 {
+                    return Ok((Vec::new(), want_sz as i64));
+                }
+                let vip = encode_vnode_info_path(
+                    self,
+                    &path_str,
+                    st_info.mode,
+                    st_info.ino,
+                    uid,
+                    gid,
+                    st_info.size,
+                    rdev,
+                );
+                let mut out = vec![0u8; want_sz];
+                out[0..SIZEOF_PROC_FILEINFO].copy_from_slice(&pfi);
+                let copy_vip = want_sz - SIZEOF_PROC_FILEINFO;
+                out[SIZEOF_PROC_FILEINFO..want_sz].copy_from_slice(&vip[..copy_vip]);
+                let take = out.len().min(buffersize);
+                out.truncate(take);
+                Ok((out, take as i64))
+            }
+
+            PROC_PIDFDPIPEINFO => {
+                let pipe = match &vfs_entry {
+                    VfsEntry::PipeRead(p) | VfsEntry::PipeWrite(p) => Arc::clone(p),
+                    _ => return Err(Errno::Einval),
+                };
+                if buffersize == 0 {
+                    return Ok((Vec::new(), SIZEOF_PIPE_FDINFO as i64));
+                }
+                let mut out = vec![0u8; SIZEOF_PIPE_FDINFO];
+                out[0..SIZEOF_PROC_FILEINFO].copy_from_slice(&pfi);
+                let vst = encode_vinfo_stat(
+                    0,
+                    0o010600,
+                    pipe.kernel_handle_id(),
+                    uid,
+                    gid,
+                    pipe.readable_bytes() as u64,
+                    0,
+                    1_733_529_600,
+                );
+                out[24..160].copy_from_slice(&vst);
+                let h = pipe.kernel_handle_id();
+                let peer = h ^ 1;
+                out[160..168].copy_from_slice(&h.to_le_bytes());
+                out[168..176].copy_from_slice(&peer.to_le_bytes());
+                let take = out.len().min(buffersize);
+                out.truncate(take);
+                Ok((out, take as i64))
+            }
+
+            PROC_PIDFDKQUEUEINFO => {
+                if !matches!(vfs_entry, VfsEntry::Kqueue(_)) {
+                    return Err(Errno::Einval);
+                }
+                if buffersize == 0 {
+                    return Ok((Vec::new(), SIZEOF_KQUEUE_FDINFO as i64));
+                }
+                let mut out = vec![0u8; SIZEOF_KQUEUE_FDINFO];
+                out[0..SIZEOF_PROC_FILEINFO].copy_from_slice(&pfi);
+                let vst = encode_vinfo_stat(0, 0o020600, 0x4B51_0000 + (fd as u64), uid, gid, 0, 0, 1_733_529_600);
+                out[24..160].copy_from_slice(&vst);
+                out[160..164].copy_from_slice(&0x30u32.to_le_bytes()); // PROC_KQUEUE_64 | PROC_KQUEUE_QOS
+                let take = out.len().min(buffersize);
+                out.truncate(take);
+                Ok((out, take as i64))
+            }
+
+            PROC_PIDFDPSHMINFO => {
+                let shm = match &vfs_entry {
+                    VfsEntry::PosixShm(s) => Arc::clone(s),
+                    _ => return Err(Errno::Einval),
+                };
+                if buffersize == 0 {
+                    return Ok((Vec::new(), SIZEOF_PSHM_FDINFO as i64));
+                }
+                let mut out = vec![0u8; SIZEOF_PSHM_FDINFO];
+                out[0..SIZEOF_PROC_FILEINFO].copy_from_slice(&pfi);
+                let vst = encode_vinfo_stat(0, shm.mode(), shm.ino(), uid, gid, shm.size_bytes(), 0, 1_733_529_600);
+                out[24..160].copy_from_slice(&vst);
+                let take = out.len().min(buffersize);
+                out.truncate(take);
+                Ok((out, take as i64))
+            }
+
+            PROC_PIDFDSOCKETINFO => {
+                let sid = match vfs_entry {
+                    VfsEntry::Socket(s) => s,
+                    _ => return Err(Errno::Einval),
+                };
+                if buffersize == 0 {
+                    return Ok((Vec::new(), SIZEOF_SOCKET_FDINFO as i64));
+                }
+                let mut out = vec![0u8; SIZEOF_SOCKET_FDINFO];
+                out[0..SIZEOF_PROC_FILEINFO].copy_from_slice(&pfi);
+                let psi = &mut out[SIZEOF_PROC_FILEINFO..SIZEOF_SOCKET_FDINFO];
+                let vst = encode_vinfo_stat(0, 0o140666, 0x534F_0000 + (sid as u64), uid, gid, 0, 0, 1_733_529_600);
+                psi[0..SIZEOF_VINFO_STAT].copy_from_slice(&vst);
+                let handle = 0xFFFF_8000_534F_0000u64 | (sid as u64);
+                psi[136..144].copy_from_slice(&handle.to_le_bytes()); // soi_so
+                psi[144..152].copy_from_slice(&(handle + 0x100).to_le_bytes()); // soi_pcb
+                if let Some(snap) = self.net_stack.inspect_socket(sid) {
+                    psi[152..156].copy_from_slice(&snap.sock_type.to_le_bytes()); // soi_type
+                    psi[156..160].copy_from_slice(&snap.protocol.to_le_bytes()); // soi_protocol
+                    psi[160..164].copy_from_slice(&snap.family.to_le_bytes()); // soi_family
+                    if snap.connected {
+                        psi[168..170].copy_from_slice(&SOI_S_ISCONNECTED.to_le_bytes());
+                    }
+                    // soi_rcv.sbi_cc & sbi_hiwat (offset 184) / soi_snd.sbi_hiwat (offset 208)
+                    psi[184..188].copy_from_slice(&(snap.rx_queued as u32).to_le_bytes());
+                    psi[188..192].copy_from_slice(&65536u32.to_le_bytes());
+                    psi[212..216].copy_from_slice(&65536u32.to_le_bytes());
+
+                    if snap.family == 2 {
+                        let is_tcp = snap.sock_type == 1;
+                        let kind = if is_tcp { SOCKINFO_TCP } else { SOCKINFO_IN };
+                        psi[232..236].copy_from_slice(&kind.to_le_bytes());
+                        let proto = &mut psi[240..];
+                        // `insi_fport` & `insi_lport` are network-byte-order (`htons` inside `int`) per XNU `fill_socketinfo`!
+                        let fp_be = (snap.remote_port.to_be() as u32) as i32;
+                        let lp_be = (snap.local_port.to_be() as u32) as i32;
+                        proto[0..4].copy_from_slice(&fp_be.to_le_bytes());
+                        proto[4..8].copy_from_slice(&lp_be.to_le_bytes());
+                        proto[8..16].copy_from_slice(&(sid as u64).to_le_bytes());
+                        proto[24] = INI_IPV4;
+                        proto[25] = 64; // ttl
+                        // `insi_faddr.ina_46.i46a_addr4` at offset 32 + 12 = 44
+                        proto[44..48].copy_from_slice(&snap.remote_ip);
+                        // `insi_laddr.ina_46.i46a_addr4` at offset 48 + 12 = 60
+                        proto[60..64].copy_from_slice(&snap.local_ip);
+                        if is_tcp {
+                            let ts = match snap.tcp_state {
+                                rxnu_net::TcpState::Closed => TSI_S_CLOSED,
+                                rxnu_net::TcpState::Listen => TSI_S_LISTEN,
+                                rxnu_net::TcpState::SynSent => TSI_S_SYN_SENT,
+                                rxnu_net::TcpState::SynReceived => TSI_S_SYN_RECEIVED,
+                                rxnu_net::TcpState::Established => TSI_S_ESTABLISHED,
+                                rxnu_net::TcpState::CloseWait => TSI_S_CLOSE_WAIT,
+                                rxnu_net::TcpState::FinWait1 => TSI_S_FIN_WAIT_1,
+                            };
+                            proto[80..84].copy_from_slice(&ts.to_le_bytes());
+                            proto[100..104].copy_from_slice(&1460i32.to_le_bytes()); // tcpsi_mss
+                            proto[112..120].copy_from_slice(&(handle + 0x200).to_le_bytes());
+                        }
+                    } else if snap.family == 1 {
+                        psi[232..236].copy_from_slice(&SOCKINFO_UN.to_le_bytes());
+                        let proto = &mut psi[240..];
+                        proto[0..8].copy_from_slice(&(handle ^ 1).to_le_bytes());
+                        if !snap.unix_path.is_empty() {
+                            let pb = snap.unix_path.as_bytes();
+                            let take = pb.len().min(103);
+                            proto[16] = (2 + take) as u8;
+                            proto[17] = 1; // AF_UNIX
+                            proto[18..18 + take].copy_from_slice(&pb[..take]);
+                        }
+                    } else {
+                        psi[232..236].copy_from_slice(&SOCKINFO_GENERIC.to_le_bytes());
+                    }
+                }
+                let take = out.len().min(buffersize);
+                out.truncate(take);
+                Ok((out, take as i64))
+            }
+
+            _ => Err(Errno::Einval),
+        }
+    }
+}

@@ -12,7 +12,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::sync::IrqSpinLock;
+
+static NEXT_PIPE_HANDLE_ID: AtomicU64 = AtomicU64::new(0x5049_5045_0000);
 
 /// 72-byte Darwin `x86_64` LP64 `struct termios` wire layout (`xnu/bsd/sys/termios.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,14 +103,21 @@ struct PipeInner {
 /// with exact reader & writer `OpenFile` endpoint reference counting (`EOF` when `writers_open == 0`,
 /// `Errno::Epipe` + `SIGPIPE` when `readers_open == 0`).
 pub struct PipeBuffer {
+    handle_id: u64,
     inner: IrqSpinLock<PipeInner>,
 }
 
 impl PipeBuffer {
     pub const MAX_PIPE_BUFFER_BYTES: usize = 256 * 1024;
 
+    #[inline]
+    pub fn kernel_handle_id(&self) -> u64 {
+        self.handle_id
+    }
+
     pub fn new_unbound() -> Arc<Self> {
         Arc::new(Self {
+            handle_id: NEXT_PIPE_HANDLE_ID.fetch_add(2, Ordering::Relaxed),
             inner: IrqSpinLock::new(PipeInner {
                 buf: VecDeque::with_capacity(4096),
                 readers_open: 0,
@@ -118,6 +128,7 @@ impl PipeBuffer {
 
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            handle_id: NEXT_PIPE_HANDLE_ID.fetch_add(2, Ordering::Relaxed),
             inner: IrqSpinLock::new(PipeInner {
                 buf: VecDeque::with_capacity(4096),
                 readers_open: 1,

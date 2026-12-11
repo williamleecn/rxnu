@@ -29,6 +29,23 @@ pub use wire_proto::*;
 mod rx_engine;
 mod socket_entry;
 pub use socket_entry::{TcpState, TcpTransportMetrics};
+
+#[derive(Debug, Clone)]
+pub struct SocketInspectSnapshot {
+    pub sock_id: u32,
+    pub owner_pid: u32,
+    pub family: i32,
+    pub sock_type: i32,
+    pub protocol: i32,
+    pub connected: bool,
+    pub tcp_state: TcpState,
+    pub local_ip: [u8; 4],
+    pub local_port: u16,
+    pub remote_ip: [u8; 4],
+    pub remote_port: u16,
+    pub rx_queued: usize,
+    pub unix_path: alloc::string::String,
+}
 use socket_entry::{SocketEntry, SocketProtoKind, UnackedTcpSegment};
 
 pub(crate) struct NetStackInner {
@@ -56,6 +73,52 @@ pub struct NetStack {
 impl NetStack {
     pub fn socket_rcv_nxt(&self, sock_id: u32) -> Option<u32> {
         self.inner.lock().sockets.get(&sock_id).map(|s| s.rcv_nxt)
+    }
+
+    pub fn set_unix_socket_path(&self, sid: u32, path: &str) {
+        if let Some(s) = self.inner.lock().sockets.get_mut(&sid) {
+            s.domain = 1;
+            s.unix_path = alloc::string::String::from(path);
+        }
+    }
+
+    pub fn inspect_socket(&self, sid: u32) -> Option<SocketInspectSnapshot> {
+        let g = self.inner.lock();
+        let s = g.sockets.get(&sid)?;
+        let family = s.domain as i32;
+        let protocol = match s.proto_kind {
+            SocketProtoKind::Icmp => IPPROTO_ICMP as i32,
+            SocketProtoKind::TcpOrUdp if family == 2 || family == 30 => {
+                if s.sock_type == SOCK_STREAM {
+                    IPPROTO_TCP as i32
+                } else {
+                    IPPROTO_UDP as i32
+                }
+            }
+            _ => 0,
+        };
+        let loc = s.local.unwrap_or(SockAddrIn { ip: [0; 4], port: 0 });
+        let rem = s.remote.unwrap_or(SockAddrIn { ip: [0; 4], port: 0 });
+        let connected = s.remote.is_some()
+            || matches!(
+                s.tcp_state,
+                TcpState::Established | TcpState::CloseWait | TcpState::FinWait1
+            );
+        Some(SocketInspectSnapshot {
+            sock_id: sid,
+            owner_pid: s.owner_pid,
+            family,
+            sock_type: s.sock_type,
+            protocol,
+            connected,
+            tcp_state: s.tcp_state,
+            local_ip: loc.ip,
+            local_port: loc.port,
+            remote_ip: rem.ip,
+            remote_port: rem.port,
+            rx_queued: s.rx_stream.len() + s.rx_dgrams.len(),
+            unix_path: s.unix_path.clone(),
+        })
     }
 
     pub fn set_socket_cwnd(&self, sock_id: u32, cwnd: u32) {

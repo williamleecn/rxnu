@@ -337,6 +337,8 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
             "com.apple.notifyd.plist",
             "com.apple.bsd.dirhelper.plist",
             "com.apple.cfprefsd.xpc.daemon.plist",
+            "com.apple.diskmanagementstartup.plist",
+            "com.apple.storagekitd.plist",
         ];
         if let Ok(daemons) = hfs.readdir("/System/Library/LaunchDaemons") {
             for ent in daemons {
@@ -400,6 +402,46 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
     vfs.enable_oslog_device();
     let _ = vfs.mkdir("/private/var/db/diagnostics");
     let _ = vfs.mkdir("/private/var/db/uuidtext");
+
+    let da_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.apple.DiskArbitration.diskarbitrationd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/libexec/diskarbitrationd</string>
+    </array>
+    <key>StandardInPath</key>
+    <string>/dev/null</string>
+    <key>StandardOutPath</key>
+    <string>/dev/null</string>
+    <key>StandardErrorPath</key>
+    <string>/dev/null</string>
+    <key>POSIXSpawnType</key>
+    <string>Interactive</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>__CFPREFERENCES_AVOID_DAEMON</key>
+        <string>1</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>MachServices</key>
+    <dict>
+        <key>com.apple.DiskArbitration.diskarbitrationd</key>
+        <true/>
+    </dict>
+</dict>
+</plist>
+"#;
+    let _ = vfs.insert_file_with_mode(
+        "/System/Library/LaunchDaemons/com.apple.DiskArbitration.diskarbitrationd.plist",
+        0o100644,
+        da_plist.to_vec(),
+    );
+    let _ = vfs.mkdir("/Volumes");
 
     let od_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -528,7 +570,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v7.2.0 (M42) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v7.3.0 (M43) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -571,6 +613,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
 
     // Probe SATA AHCI ports 3, 1, 2 for Apple HFS+ BaseSystem (`BaseSystem_15.2_24C101.dmg`) or APFS!
     let mut mounted_hfs = false;
+    let mut mounted_hfs_disk: Option<Arc<dyn BlockDevice>> = None;
     let mut match_map = PropMap::new();
     match_map.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
     if let Some(ahci_entry) = registry
@@ -601,6 +644,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
                                 folders
                             );
                             mounted_hfs = true;
+                            mounted_hfs_disk = Some(Arc::clone(&disk));
                             break;
                         }
                     }
@@ -621,25 +665,8 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
 
     if mounted_hfs {
         root_vfs.enable_data_volume_firmlinks();
-        let mut disk0_props = PropMap::new();
-        disk0_props.insert("BSD Name", OsValue::string("disk0s2"));
-        disk0_props.insert("Content", OsValue::string("48465300-0000-11AA-AA11-00306543ECAC"));
-        disk0_props.insert("Size", OsValue::u64(2_147_483_648));
-        disk0_props.insert("Whole", OsValue::Bool(false));
-        disk0_props.insert("Leaf", OsValue::Bool(true));
-        disk0_props.insert("Writable", OsValue::Bool(false));
-        let media0 = rio_kit::RegistryEntry::new("macOS Base System@2", "IOMedia", disk0_props);
-        rio_kit::RegistryEntry::attach_child(registry.root(), media0);
-
-        let mut disk1_props = PropMap::new();
-        disk1_props.insert("BSD Name", OsValue::string("disk1s1"));
-        disk1_props.insert("Content", OsValue::string("7C3457EF-0000-11AA-AA11-00306543ECAC"));
-        disk1_props.insert("Size", OsValue::u64(2_147_483_648));
-        disk1_props.insert("Whole", OsValue::Bool(false));
-        disk1_props.insert("Leaf", OsValue::Bool(true));
-        disk1_props.insert("Writable", OsValue::Bool(true));
-        let media1 = rio_kit::RegistryEntry::new("Macintosh HD - Data@1", "IOMedia", disk1_props);
-        rio_kit::RegistryEntry::attach_child(registry.root(), media1);
+        rxnu_bsd::vfs::disk_dev::register_iostorage_hierarchy(&registry, 2_147_483_648);
+        root_vfs.provision_disk_devices(mounted_hfs_disk.take(), 4_194_304);
 
         provision_basesystem_launchd_overlay(&root_vfs);
         let mut ssh_seed = [0u8; 32];

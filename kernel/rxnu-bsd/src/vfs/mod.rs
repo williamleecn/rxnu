@@ -37,8 +37,11 @@ mod hfsplus_mount;
 mod fd_ext;
 mod fd_table;
 mod open_file;
+pub mod disk_consts;
+pub mod disk_dev;
 pub mod oslog;
 pub mod oslog_consts;
+pub mod proc_info_fd;
 pub mod posix_shm;
 pub mod tty_sshd;
 pub mod attrlist;
@@ -250,8 +253,22 @@ impl RamFs {
                 start_usec,
                 sigs: Arc::downgrade(sigs),
                 task: Weak::new(),
+                fds: Weak::new(),
+                cwd: Weak::new(),
             },
         );
+    }
+
+    pub fn set_registered_fds_and_cwd(
+        &self,
+        pid: u32,
+        fds: &Arc<IrqSpinLock<FdTable>>,
+        cwd: &Arc<IrqSpinLock<String>>,
+    ) {
+        if let Some(m) = self.proc_signals.lock().get_mut(&pid) {
+            m.fds = Arc::downgrade(fds);
+            m.cwd = Arc::downgrade(cwd);
+        }
     }
 
     pub fn set_registered_task(&self, pid: u32, task: &Arc<rxnu_mach::vm::MachTaskContext>) {
@@ -367,6 +384,17 @@ impl RamFs {
         flavor: i32,
         buffersize: usize,
     ) -> BsdResult<(Vec<u8>, i64)> {
+        self.query_proc_info_with_arg(callnum, pid, flavor, 0, buffersize)
+    }
+
+    pub fn query_proc_info_with_arg(
+        &self,
+        callnum: i32,
+        pid: i32,
+        flavor: i32,
+        arg: u64,
+        buffersize: usize,
+    ) -> BsdResult<(Vec<u8>, i64)> {
         let mut g = self.proc_signals.lock();
         g.retain(|_, m| m.sigs.strong_count() > 0);
         match callnum {
@@ -411,6 +439,8 @@ impl RamFs {
                     b[48..48 + cl1].copy_from_slice(&cb[..cl1]);
                     let cl2 = cb.len().min(31);
                     b[64..64 + cl2].copy_from_slice(&cb[..cl2]);
+                    let nfiles = m.fds.upgrade().map(|f| f.lock().table.len() as u32).unwrap_or(3);
+                    b[96..100].copy_from_slice(&nfiles.to_le_bytes());
                     b[100..104].copy_from_slice(&pgid.to_le_bytes());
                     b[104..108].copy_from_slice(&1u32.to_le_bytes());
                     b[108..112].copy_from_slice(&0u32.to_le_bytes());
@@ -433,8 +463,14 @@ impl RamFs {
                     t
                 };
 
+                if let Some(ext_res) = self.query_proc_pidinfo_extended(pid as u32, m, flavor, arg, buffersize) {
+                    return ext_res;
+                }
                 match flavor {
                     3 => {
+                        if buffersize == 0 {
+                            return Ok((Vec::new(), 136));
+                        }
                         let b = build_bsdinfo();
                         let n = b.len().min(buffersize);
                         Ok((b[..n].to_vec(), n as i64))
@@ -484,6 +520,21 @@ impl RamFs {
                         Ok((vec![0u8; n], n as i64))
                     }
                 }
+            }
+            3 => {
+                let m = g.get(&(pid as u32)).ok_or(Errno::Esrch)?;
+                let res = self.query_proc_pidfdinfo(m, arg as i32, flavor, buffersize);
+                drop(g);
+                res
+            }
+            4 => {
+                drop(g);
+                let ring = self.oslog.snapshot_ring_text();
+                if buffersize == 0 {
+                    return Ok((Vec::new(), ring.len() as i64));
+                }
+                let take = ring.len().min(buffersize);
+                Ok((ring[..take].to_vec(), take as i64))
             }
             8 => Ok((Vec::new(), 0)),
             9 => {

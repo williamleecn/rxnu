@@ -535,15 +535,16 @@ impl XnuSyscallRouter {
                 let callnum = frame.arg0_rdi as i32;
                 let pid = frame.arg1_rsi as i32;
                 let flavor = frame.arg2_rdx as i32;
+                let arg = frame.arg3_r10;
                 let buf_va = frame.arg4_r8;
                 let bufsize = if buf_va == 0 {
                     0
                 } else if callnum == 9 {
                     512
                 } else {
-                    (frame.arg5_r9 as usize).min(65536)
+                    (frame.arg5_r9 as usize).min(131072)
                 };
-                let (bytes, ret) = proc.vfs.query_proc_info(callnum, pid, flavor, bufsize)?;
+                let (bytes, ret) = proc.vfs.query_proc_info_with_arg(callnum, pid, flavor, arg, bufsize)?;
                 if buf_va != 0 && !bytes.is_empty() {
                     proc.task
                         .vm

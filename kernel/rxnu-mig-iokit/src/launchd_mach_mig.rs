@@ -154,13 +154,17 @@ impl IokitMigServer {
 
         match req_hdr.msgh_id {
             MIG_HOST_INFO | MIG_HOST_STATISTICS | MIG_HOST_STATISTICS64 => {
-                self.srv_200_host_info(req_hdr, body)
+                self.srv_m43_host_info_and_stats(req_hdr, body)
             }
+            MIG_HOST_PROCESSOR_INFO => self.srv_204_host_processor_info(caller, req_hdr, body),
+            MIG_PROCESSOR_SET_STATISTICS => self.srv_4000_processor_set_statistics(req_hdr, body),
+            MIG_PROCESSOR_SET_INFO => self.srv_4009_processor_set_info(caller, req_hdr, body),
             MIG_HOST_KERNEL_VERSION => self.srv_201_host_kernel_version(req_hdr),
             MIG_HOST_PAGE_SIZE => self.srv_202_host_page_size(req_hdr),
             MIG_HOST_GET_CLOCK_SERVICE
             | MIG_HOST_GET_IO_MAIN
-            | MIG_HOST_GET_CLOCK_CONTROL => caller
+            | MIG_HOST_GET_CLOCK_CONTROL
+            | MIG_PROCESSOR_SET_DEFAULT => caller
                 .ipc
                 .lock()
                 .insert_send_right(IpcPort::new_kobject(KernelObject::Host))

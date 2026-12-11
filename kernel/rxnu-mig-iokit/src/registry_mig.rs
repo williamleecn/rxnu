@@ -203,7 +203,8 @@ fn lookup_registry_entry(
     Ok(entry_ref.upgrade_self().ok_or(KernReturn::InvalidRight)?)
 }
 
-fn build_registry_path(entry: &RegistryEntry) -> String {
+fn build_registry_path(entry: &RegistryEntry, plane: &str) -> String {
+    let eff_plane = if plane.is_empty() { "IOService" } else { plane };
     let mut segs = Vec::new();
     segs.push(String::from(entry.name()));
     let mut cur = entry.parent();
@@ -215,9 +216,9 @@ fn build_registry_path(entry: &RegistryEntry) -> String {
     }
     segs.reverse();
     if segs.len() == 1 && segs[0] == "Root" {
-        String::from("IOService:/")
+        format!("{}:/", eff_plane)
     } else {
-        let mut s = String::from("IOService:");
+        let mut s = format!("{}:", eff_plane);
         for seg in segs {
             if seg != "Root" {
                 s.push('/');
@@ -313,8 +314,19 @@ impl IokitMigServer {
                         .as_any()
                         .downcast_ref::<RegistryEntry>()
                         .map(|e| {
-                            e.class_name() == want
+                            let c = e.class_name();
+                            c == want
                                 || matches!(want.as_str(), "IOService" | "IORegistryEntry" | "OSObject")
+                                || (want == "IOStorage"
+                                    && matches!(
+                                        c,
+                                        "IOMedia"
+                                            | "IOBlockStorageDriver"
+                                            | "AppleGUIDPartitionScheme"
+                                            | "IOPartitionScheme"
+                                    ))
+                                || (want == "IOPartitionScheme" && c == "AppleGUIDPartitionScheme")
+                                || (want == "IOBlockStorageDevice" && c == "IOAHCIBlockStorageDevice")
                         })
                         .unwrap_or(false),
                     KernelObject::IoIterator(_) => {
@@ -453,12 +465,24 @@ impl IokitMigServer {
             // `2826`: `io_registry_entry_get_path` & `2885`: `io_registry_entry_get_path_ool`
             2826 => (|| {
                 let entry = lookup_registry_entry(task, req_hdr.msgh_remote_port)?;
-                let p = build_registry_path(&entry);
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                let plane = if r.skip_ndr().is_ok() {
+                    read_mig_cstring(&mut r, 128).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let p = build_registry_path(&entry, &plane);
                 Ok(encode_mig_cstring_reply(req_hdr, &p, 512))
             })(),
             2885 => (|| {
                 let entry = lookup_registry_entry(task, req_hdr.msgh_remote_port)?;
-                let p = build_registry_path(&entry);
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                let plane = if r.skip_ndr().is_ok() {
+                    read_mig_cstring(&mut r, 128).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let p = build_registry_path(&entry, &plane);
                 let bytes = p.as_bytes();
                 let take = bytes.len().min(4095);
                 let wire_cnt = (take + 1) as u32;
@@ -517,7 +541,17 @@ impl IokitMigServer {
                 let _plane = read_mig_cstring(&mut r, 128)?;
                 let options = r.read_u32()?;
                 let items = if (options & K_IO_REGISTRY_ITERATE_PARENTS) != 0 {
-                    entry.parent().into_iter().collect()
+                    let mut anc = Vec::new();
+                    let mut cur = entry.parent();
+                    while let Some(p) = cur {
+                        let next_p = p.parent();
+                        anc.push(p);
+                        if (options & K_IO_REGISTRY_ITERATE_RECURSIVELY) == 0 {
+                            break;
+                        }
+                        cur = next_p;
+                    }
+                    anc
                 } else {
                     entry.children()
                 };
@@ -593,8 +627,124 @@ impl IokitMigServer {
             }
 
             // `2860`: `io_object_get_superclass`, `2861`: `io_object_get_bundle_identifier`
-            2860 => Ok(encode_mig_cstring_reply(req_hdr, "IOService", 128)),
+            2860 => (|| {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                let cls = if r.skip_ndr().is_ok() {
+                    read_mig_cstring(&mut r, 128).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let sup = match cls.as_str() {
+                    "IOMedia" | "IOBlockStorageDriver" | "IOPartitionScheme" => "IOStorage",
+                    "AppleGUIDPartitionScheme" => "IOPartitionScheme",
+                    "IOStorage" | "IOBlockStorageDevice" | "IOPCIDevice" | "IOSurfaceRoot" => "IOService",
+                    "IOService" => "IORegistryEntry",
+                    "IORegistryEntry" | "IOIterator" => "OSObject",
+                    "" => "IOService",
+                    _ => "IOService",
+                };
+                Ok(encode_mig_cstring_reply(req_hdr, sup, 128))
+            })(),
             2861 => Ok(encode_mig_cstring_reply(req_hdr, "com.apple.kernel.iokit", 128)),
+
+            // `2868`: `io_service_add_notification_64` (inband XML), `2870`: OOL, `2884`: binary inband
+            // Used by `diskarbitrationd` (`IOServiceAddMatchingNotification(..., IOServiceMatching("IOMedia"))`)
+            // and `/usr/sbin/diskutil`!
+            2868 | 2870 | 2884 => (|| {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                let mut is_ool_2870 = false;
+                let mut ool_desc_opt = None;
+                if req_hdr.is_complex() {
+                    let dcnt = r.read_u32()?;
+                    for _ in 0..dcnt {
+                        let peek = r.read_bytes(16);
+                        // Note: port descriptor is 12B (`type = 0` at byte 11), OOL descriptor is 16B (`type = 1` at byte 11)!
+                        let _ = peek;
+                    }
+                    // Reset reader past descriptors accurately:
+                    let mut pos = MachMsgHeaderWire::SIZE + 4;
+                    for _ in 0..dcnt {
+                        if pos + 12 > body.len() {
+                            return Err(KernReturn::MigTypeError);
+                        }
+                        let dtype = body[pos + 11];
+                        if dtype == 1 {
+                            is_ool_2870 = true;
+                            ool_desc_opt = Some(MachOolDescriptor64Wire::decode(&body[pos..pos + 16])?);
+                            pos += 16;
+                        } else {
+                            pos += 12;
+                        }
+                    }
+                    r = WireReader::new(body, pos);
+                }
+                r.skip_ndr()?;
+                let notif_type = read_mig_cstring(&mut r, 128)?;
+                let dict_opt = if req_hdr.msgh_id == 2884 {
+                    let blen = r.read_u32()? as usize;
+                    if blen > IO_STRUCT_INBAND_MAX {
+                        return Err(KernReturn::IoBadArgument);
+                    }
+                    let raw = r.read_bytes(blen)?;
+                    decode_auto(raw).ok()
+                } else if is_ool_2870 {
+                    if let Some(ool) = ool_desc_opt {
+                        let raw = task.vm.lock().acquire_ool_input(ool.address, ool.size as usize)?;
+                        decode_auto(&raw).ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    let s = read_mig_cstring(&mut r, 4096)?;
+                    decode_auto(s.as_bytes()).ok()
+                };
+                let iter = if notif_type.contains("Terminate") {
+                    RegistryIterator::new(Vec::new())
+                } else if let Some(ref dict) = dict_opt {
+                    self.registry.find_matching_services(dict)
+                } else {
+                    RegistryIterator::new(Vec::new())
+                };
+                let pn = task.ipc.lock().insert_send_right(iter.into_iterator_port())?;
+                let trail = if req_hdr.msgh_id == 2870 {
+                    Some(KernReturn::Success)
+                } else {
+                    None
+                };
+                Ok(Self::encode_single_port_complex_reply(req_hdr, pn, trail))
+            })(),
+
+            // `2869`: `io_service_add_interest_notification_64`
+            2869 => (|| {
+                let iter = RegistryIterator::new(Vec::new());
+                let pn = task.ipc.lock().insert_send_right(iter.into_iterator_port())?;
+                Ok(Self::encode_single_port_complex_reply(req_hdr, pn, None))
+            })(),
+
+            // `2882`: `io_service_match_property_table_bin(service, matching, out matches)`
+            2882 => (|| {
+                let entry = lookup_registry_entry(task, req_hdr.msgh_remote_port)?;
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                r.skip_ndr()?;
+                let blen = r.read_u32()? as usize;
+                if blen > IO_STRUCT_INBAND_MAX {
+                    return Err(KernReturn::IoBadArgument);
+                }
+                let raw = r.read_bytes(blen)?;
+                let dict = decode_auto(raw).map_err(|_| KernReturn::IoBadArgument)?;
+                let mut matched = false;
+                let it = self.registry.find_matching_services(&dict);
+                while let Some(cand) = it.next() {
+                    if cand.entry_id() == entry.entry_id() {
+                        matched = true;
+                        break;
+                    }
+                }
+                Ok(encode_mig_u32_reply(req_hdr, u32::from(matched)))
+            })(),
+
+            // `2887`: `io_device_tree_entry_exists_with_name`
+            2887 => Ok(encode_mig_u32_reply(req_hdr, 0)),
 
             // `2873`: `io_service_get_matching_service` (XML), `2880`: `io_service_get_matching_service_bin`
             2873 | 2880 => (|| {
@@ -649,9 +799,6 @@ impl IokitMigServer {
                 let plane = read_mig_cstring(&mut r, 128)?;
                 let prop_name = read_mig_cstring(&mut r, 128)?;
                 let options = r.read_u32()?;
-                if (r.position() & 7) != 0 {
-                    let _ = r.read_u32();
-                }
                 let buf_va = r.read_u64()?;
                 let in_bufsize = r.read_u64()? as usize;
                 let rec = (options & K_IO_REGISTRY_ITERATE_RECURSIVELY) != 0 && !plane.is_empty();

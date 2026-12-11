@@ -78,8 +78,8 @@ pub struct BsdProcess {
     pub slot: u64,
     pub task: Arc<MachTaskContext>,
     pub vfs: Arc<RamFs>,
-    pub fds: IrqSpinLock<FdTable>,
-    pub cwd: IrqSpinLock<String>,
+    pub fds: Arc<IrqSpinLock<FdTable>>,
+    pub cwd: Arc<IrqSpinLock<String>>,
     pub comm: Arc<IrqSpinLock<String>>,
     pub exec_path: Arc<IrqSpinLock<String>>,
     pub cmdline_args: Arc<IrqSpinLock<Vec<String>>>,
@@ -153,6 +153,9 @@ impl BsdProcess {
             &signals,
         );
         vfs.set_registered_task(pid, &task);
+        let init_fds = Arc::new(IrqSpinLock::new(FdTable::new_with_stdio(Arc::clone(&vfs))));
+        let init_cwd = Arc::new(IrqSpinLock::new(String::from("/")));
+        vfs.set_registered_fds_and_cwd(pid, &init_fds, &init_cwd);
         let init_wkq = KqueueInstance::new();
         vfs.register_kqueue_watcher(&init_wkq);
         Arc::new(Self {
@@ -167,8 +170,8 @@ impl BsdProcess {
             sgid: AtomicU32::new(init_gid),
             slot,
             task,
-            fds: IrqSpinLock::new(FdTable::new_with_stdio(Arc::clone(&vfs))),
-            cwd: IrqSpinLock::new(String::from("/")),
+            fds: init_fds,
+            cwd: init_cwd,
             comm,
             exec_path,
             cmdline_args,
@@ -302,6 +305,9 @@ impl BsdProcess {
             &cloned_sigs,
         );
         self.vfs.set_registered_task(child_pid, &child_task);
+        let child_fds = Arc::new(IrqSpinLock::new(cloned_fds));
+        let child_cwd = Arc::new(IrqSpinLock::new(cloned_cwd));
+        self.vfs.set_registered_fds_and_cwd(child_pid, &child_fds, &child_cwd);
         self.vfs
             .broadcast_proc_kevent(self.pid, crate::kqueue::NOTE_FORK, child_pid as i64);
 
@@ -318,8 +324,8 @@ impl BsdProcess {
             slot: self.slot,
             task: child_task,
             vfs: Arc::clone(&self.vfs),
-            fds: IrqSpinLock::new(cloned_fds),
-            cwd: IrqSpinLock::new(cloned_cwd),
+            fds: child_fds,
+            cwd: child_cwd,
             comm: child_comm,
             exec_path: child_exec,
             cmdline_args: child_argv,

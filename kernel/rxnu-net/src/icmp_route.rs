@@ -256,6 +256,7 @@ impl NetStack {
         let id = g.next_sock_id;
         g.next_sock_id += 1;
         let mut ent = SocketEntry::new(id, eff_type);
+        ent.domain = domain;
         ent.proto_kind = proto_kind;
         g.sockets.insert(id, ent);
         Ok(id)

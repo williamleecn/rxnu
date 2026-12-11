@@ -38,7 +38,7 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v7.2.0 (M42) Kernel ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v7.3.0 (M43) Kernel ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
@@ -227,6 +227,14 @@ echo "RXNU_TTYV0_GOP_VT100_OK" > /dev/ttyv0 && echo "TTYV0_WRITE_EXIT=$?"
 echo "=== [M40-CHECK 8] Mach-O LC_CODE_SIGNATURE (/usr/bin/codesign) & IOSurfaceRoot IORegistry ==="
 /usr/bin/codesign -dv /bin/ls 2>&1
 /usr/sbin/ioreg -b -n "IOSurfaceRoot"
+echo "=== [M43-CHECK 9] IOStorageFamily, diskarbitrationd, diskutil, gpt, lsof & hostinfo ==="
+/usr/bin/hostinfo && echo "M43_HOSTINFO_EXIT=$?"
+/usr/sbin/gpt -r show /dev/disk0 && echo "M43_GPT_EXIT=$?"
+/usr/sbin/lsof -p 1 | /usr/bin/head -n 10
+/usr/sbin/ioreg -b -c IOMedia | /usr/bin/grep "BSD Name"
+echo "DA_PID=$(/bin/cat /private/var/run/diskarbitrationd.pid)"
+/usr/sbin/diskutil info / && echo "M43_DISKUTIL_INFO_EXIT=$?"
+/usr/sbin/diskutil list && echo "M43_DISKUTIL_LIST_EXIT=$?"
 echo "=== [V6-ALL-CHECKS-PASSED] Halting System via /sbin/reboot -q ==="
 /sbin/reboot -q
 GUEST_CMDS
@@ -285,6 +293,15 @@ GUEST_CMDS
         "UniqueID: 0" \
         "M42_LOGGER_EXIT=0" \
         "RXNU_M42_LOGGER_OK" \
+        "M43_HOSTINFO_EXIT=0" \
+        "Default processor set:" \
+        "M43_GPT_EXIT=0" \
+        "48465300-0000-11AA-AA11-00306543ECAC" \
+        "launchd   1 root  txt" \
+        "DA_PID=" \
+        "Device Node:               /dev/disk0s2" \
+        "M43_DISKUTIL_INFO_EXIT=0" \
+        "M43_DISKUTIL_LIST_EXIT=0" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2

@@ -1,0 +1,90 @@
+//! Darwin `xnu/bsd/sys/proc_info.h` & `proc_info_private.h` Process & File Descriptor Introspection Constants.
+
+pub const PROC_INFO_CALL_LISTPIDS: i32 = 1;
+pub const PROC_INFO_CALL_PIDINFO: i32 = 2;
+pub const PROC_INFO_CALL_PIDFDINFO: i32 = 3;
+pub const PROC_INFO_CALL_KERNMSGBUF: i32 = 4;
+pub const PROC_INFO_CALL_SETCONTROL: i32 = 5;
+pub const PROC_INFO_CALL_PIDFILEPORTINFO: i32 = 6;
+pub const PROC_INFO_CALL_TERMINATE: i32 = 7;
+pub const PROC_INFO_CALL_DIRTYCONTROL: i32 = 8;
+pub const PROC_INFO_CALL_PIDRUSAGE: i32 = 9;
+
+// `PROC_INFO_CALL_PIDINFO` flavors (`xnu/bsd/sys/proc_info.h`)
+pub const PROC_PIDLISTFDS: i32 = 1;
+pub const PROC_PIDTASKALLINFO: i32 = 2;
+pub const PROC_PIDTBSDINFO: i32 = 3;
+pub const PROC_PIDTASKINFO: i32 = 4;
+pub const PROC_PIDTHREADINFO: i32 = 5;
+pub const PROC_PIDLISTTHREADS: i32 = 6;
+pub const PROC_PIDREGIONINFO: i32 = 7;
+pub const PROC_PIDREGIONPATHINFO: i32 = 8;
+pub const PROC_PIDVNODEPATHINFO: i32 = 9;
+pub const PROC_PIDPATHINFO: i32 = 11;
+pub const PROC_PIDWORKQUEUEINFO: i32 = 12;
+pub const PROC_PIDT_SHORTBSDINFO: i32 = 13;
+pub const PROC_PIDLISTFILEPORTS: i32 = 14;
+pub const PROC_PIDARCHINFO: i32 = 19;
+pub const PROC_PIDREGIONPATHINFO2: i32 = 22;
+pub const PROC_PIDREGIONPATHINFO3: i32 = 23;
+
+// `PROC_INFO_CALL_PIDFDINFO` flavors (`xnu/bsd/sys/proc_info.h`)
+pub const PROC_PIDFDVNODEINFO: i32 = 1;
+pub const PROC_PIDFDVNODEPATHINFO: i32 = 2;
+pub const PROC_PIDFDSOCKETINFO: i32 = 3;
+pub const PROC_PIDFDPSEMINFO: i32 = 4;
+pub const PROC_PIDFDPSHMINFO: i32 = 5;
+pub const PROC_PIDFDPIPEINFO: i32 = 6;
+pub const PROC_PIDFDKQUEUEINFO: i32 = 7;
+
+// `PROX_FDTYPE_*` descriptor types (`struct proc_fdinfo.proc_fdtype`)
+pub const PROX_FDTYPE_VNODE: u32 = 1;
+pub const PROX_FDTYPE_SOCKET: u32 = 2;
+pub const PROX_FDTYPE_PSHM: u32 = 3;
+pub const PROX_FDTYPE_PSEM: u32 = 4;
+pub const PROX_FDTYPE_KQUEUE: u32 = 5;
+pub const PROX_FDTYPE_PIPE: u32 = 6;
+
+// `proc_fileinfo.fi_status` flags
+pub const PROC_FP_SHARED: u32 = 1;
+pub const PROC_FP_CLEXEC: u32 = 2;
+pub const PROC_FP_GUARDED: u32 = 4;
+
+// `vnode_info.vi_type` (`enum vtype` in `xnu/bsd/sys/vnode.h`)
+pub const VREG_DARWIN: i32 = 1;
+pub const VDIR_DARWIN: i32 = 2;
+pub const VBLK_DARWIN: i32 = 3;
+pub const VCHR_DARWIN: i32 = 4;
+pub const VLNK_DARWIN: i32 = 5;
+
+// `socket_info` kinds & states
+pub const SOCKINFO_GENERIC: i32 = 0;
+pub const SOCKINFO_IN: i32 = 1;
+pub const SOCKINFO_TCP: i32 = 2;
+pub const SOCKINFO_UN: i32 = 3;
+pub const INI_IPV4: u8 = 0x1;
+pub const SOI_S_ISCONNECTED: i16 = 0x0002;
+
+pub const TSI_S_CLOSED: i32 = 0;
+pub const TSI_S_LISTEN: i32 = 1;
+pub const TSI_S_SYN_SENT: i32 = 2;
+pub const TSI_S_SYN_RECEIVED: i32 = 3;
+pub const TSI_S_ESTABLISHED: i32 = 4;
+pub const TSI_S_CLOSE_WAIT: i32 = 5;
+pub const TSI_S_FIN_WAIT_1: i32 = 6;
+
+// Exact x86_64 struct byte sizes verified with `cc -m64` against `xnu/bsd/sys/proc_info.h`
+pub const SIZEOF_PROC_FDINFO: usize = 8;
+pub const SIZEOF_PROC_FILEINFO: usize = 24;
+pub const SIZEOF_VINFO_STAT: usize = 136;
+pub const SIZEOF_VNODE_INFO: usize = 152;
+pub const SIZEOF_VNODE_INFO_PATH: usize = 1176;
+pub const SIZEOF_PROC_VNODEPATHINFO: usize = 2352;
+pub const SIZEOF_VNODE_FDINFO: usize = 176;
+pub const SIZEOF_VNODE_FDINFOWITHPATH: usize = 1200;
+pub const SIZEOF_PIPE_FDINFO: usize = 184;
+pub const SIZEOF_KQUEUE_FDINFO: usize = 168;
+pub const SIZEOF_SOCKET_FDINFO: usize = 792;
+pub const SIZEOF_PSHM_FDINFO: usize = 1192;
+pub const SIZEOF_PROC_REGIONINFO: usize = 96;
+pub const SIZEOF_PROC_REGIONWITHPATHINFO: usize = 1272;

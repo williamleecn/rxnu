@@ -27,59 +27,6 @@ impl IokitMigServer {
         out
     }
 
-    pub(super) fn srv_200_host_info(
-        &self,
-        req_hdr: &MachMsgHeaderWire,
-        body: &[u8],
-    ) -> Result<Vec<u8>, KernReturn> {
-        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-        r.skip_ndr()?;
-        let flavor = r.read_u32()?;
-        let req_cnt = (r.read_u32()? as usize).min(68);
-        let mut words = alloc::vec![0u32; req_cnt];
-        if req_hdr.msgh_id == MIG_HOST_INFO {
-            match flavor {
-                1 => {
-                    // HOST_BASIC_INFO (up to 12 words)
-                    let ncpus = 2u32;
-                    let vals: [u32; 12] = [
-                        ncpus,             // max_cpus
-                        ncpus,             // avail_cpus
-                        0x8000_0000,       // memory_size (2 GiB)
-                        0x0100_0007,       // CPU_TYPE_X86_64
-                        3,                 // CPU_SUBTYPE_X86_64_ALL
-                        3,                 // thread_cpu_subtype
-                        ncpus,             // physical_cpu
-                        ncpus,             // physical_cpu_max
-                        ncpus,             // logical_cpu
-                        ncpus,             // logical_cpu_max
-                        0x8000_0000,       // max_mem low 32
-                        0,                 // max_mem high 32
-                    ];
-                    let n = req_cnt.min(vals.len());
-                    words[..n].copy_from_slice(&vals[..n]);
-                }
-                5 => {
-                    // HOST_PRIORITY_INFO (8 words)
-                    let vals: [u32; 8] = [80, 63, 63, 31, 0, 0, 0, 63];
-                    let n = req_cnt.min(vals.len());
-                    words[..n].copy_from_slice(&vals[..n]);
-                }
-                _ => {
-                    if !words.is_empty() {
-                        words[0] = 180_000; // free_count for VM info
-                    }
-                }
-            }
-        } else if !words.is_empty() {
-            words[0] = 180_000; // free_count
-            if words.len() > 1 {
-                words[1] = 16_000; // active_count
-            }
-        }
-        Ok(Self::encode_simple_word_array_reply(req_hdr, &words))
-    }
-
     pub(super) fn srv_201_host_kernel_version(&self, req_hdr: &MachMsgHeaderWire) -> Result<Vec<u8>, KernReturn> {
         let mut out = Vec::with_capacity(560);
         MachMsgHeaderWire {
@@ -96,9 +43,10 @@ impl IokitMigServer {
         let ver = b"Darwin Kernel Version 24.2.0: RXNU Pure-Rust x86_64 Framekernel\0";
         out.extend_from_slice(&0u32.to_le_bytes()); // mig string offset
         out.extend_from_slice(&(ver.len() as u32).to_le_bytes());
-        let mut padded = [0u8; 512];
-        padded[..ver.len()].copy_from_slice(ver);
-        out.extend_from_slice(&padded);
+        out.extend_from_slice(ver);
+        while (out.len() & 3) != 0 {
+            out.push(0);
+        }
         finalize_mach_msg_size(&mut out);
         Ok(out)
     }

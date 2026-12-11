@@ -540,12 +540,61 @@ impl XnuSyscallRouter {
                 }
                 KernReturn::Success.code() as i64
             }
-            MACH_TRAP_MK_TIMER_CREATE => proc.task.ipc.lock().allocate_receive_port().raw() as i64,
-            63
-            | MACH_TRAP_MK_TIMER_DESTROY
-            | MACH_TRAP_MK_TIMER_ARM
-            | MACH_TRAP_MK_TIMER_CANCEL
-            | 95 => KernReturn::Success.code() as i64,
+            MACH_TRAP_MK_TIMER_CREATE => {
+                proc.task.ipc.lock().allocate_mk_timer_port().raw() as i64
+            }
+            MACH_TRAP_MK_TIMER_DESTROY => {
+                let name = PortName(frame.arg0_rdi as u32);
+                match proc.task.ipc.lock().destroy_mk_timer_port(name) {
+                    Ok(()) => KernReturn::Success.code() as i64,
+                    Err(kr) => kr.code() as i64,
+                }
+            }
+            MACH_TRAP_MK_TIMER_ARM | MACH_TRAP_MK_TIMER_ARM_LEEWAY => {
+                let name = PortName(frame.arg0_rdi as u32);
+                let expire_time = if num == MACH_TRAP_MK_TIMER_ARM_LEEWAY {
+                    frame.arg2_rdx
+                } else {
+                    frame.arg1_rsi
+                };
+                let res = proc
+                    .task
+                    .ipc
+                    .lock()
+                    .lookup_receive_only(name)
+                    .and_then(|port| port.arm_mk_timer(expire_time));
+                match res {
+                    Ok(()) => KernReturn::Success.code() as i64,
+                    Err(kr) => kr.code() as i64,
+                }
+            }
+            MACH_TRAP_MK_TIMER_CANCEL => {
+                let name = PortName(frame.arg0_rdi as u32);
+                let result_time_va = frame.arg1_rsi;
+                let armed_res = proc
+                    .task
+                    .ipc
+                    .lock()
+                    .lookup_receive_only(name)
+                    .and_then(|port| port.cancel_mk_timer());
+                match armed_res {
+                    Ok(armed_time) => {
+                        if result_time_va != 0 {
+                            if let Err(kr) = proc
+                                .task
+                                .vm
+                                .lock()
+                                .write_user_bytes(result_time_va, &armed_time.to_le_bytes())
+                            {
+                                return kr.code() as i64;
+                            }
+                        }
+                        KernReturn::Success.code() as i64
+                    }
+                    Err(kr) => kr.code() as i64,
+                }
+            }
+            63 => KernReturn::Success.code() as i64,
 
             MACH_TRAP_HOST_CREATE_MACH_VOUCHER => {
                 let recipes_va = frame.arg1_rsi;
@@ -651,7 +700,7 @@ impl XnuSyscallRouter {
                             KernReturn::InvalidArgument.code() as i64
                         };
                     }
-                    let req = match proc.task.vm.lock().read_user_bytes(msg_va, send_size) {
+                    let mut req = match proc.task.vm.lock().read_user_bytes(msg_va, send_size) {
                         Ok(b) => b,
                         Err(kr) => {
                             return if is_native_ipc {
@@ -661,6 +710,10 @@ impl XnuSyscallRouter {
                             }
                         }
                     };
+                    // `xnu/osfmk/ipc/ipc_kmsg.c` (`ipc_kmsg_get_from_user`): unconditionally stamp
+                    // `ikm_header(kmsg)->msgh_size = send_size` so reused MIG Request/Reply stack unions
+                    // carrying a smaller `OutP->Head.msgh_size` never truncate outgoing messages!
+                    req[4..8].copy_from_slice(&(send_size as u32).to_le_bytes());
                     let Ok(hdr) = MachMsgHeaderWire::decode(&req) else {
                         return if is_native_ipc {
                             0x1000_0010i64 // MACH_SEND_INVALID_HEADER

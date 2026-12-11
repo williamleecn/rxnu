@@ -29,6 +29,10 @@ pub(super) fn encode_darwin_stat64_info(
     b[8..16].copy_from_slice(&info.ino.to_le_bytes()); // st_ino
     b[16..20].copy_from_slice(&eff_uid.to_le_bytes()); // st_uid
     b[20..24].copy_from_slice(&eff_gid.to_le_bytes()); // st_gid
+    if (info.ino >> 32) == 0xD150 {
+        let rdev = (info.ino & 0xFFFF_FFFF) as u32;
+        b[24..28].copy_from_slice(&rdev.to_le_bytes()); // st_rdev
+    }
     let sec: i64 = info.mtime_sec;
     b[32..40].copy_from_slice(&sec.to_le_bytes());
     b[48..56].copy_from_slice(&sec.to_le_bytes());
@@ -191,7 +195,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v7.2.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v7.3.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },

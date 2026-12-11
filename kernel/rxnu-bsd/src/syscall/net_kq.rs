@@ -109,6 +109,7 @@ impl XnuSyscallRouter {
                         let cwd = proc.cwd.lock().clone();
                         if let Ok(abs_p) = crate::vfs::resolve_cwd_path(&cwd, sun_p) {
                             let _ = proc.vfs.insert_file_with_mode(&abs_p, 0o140755, alloc::vec![]);
+                            proc.vfs.net_stack.set_unix_socket_path(sid, &abs_p);
                         }
                     }
                     let sa = SockAddrIn { ip: [127, 0, 0, 1], port: 0 };
@@ -459,6 +460,11 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 let cmd = frame.arg1_rsi;
                 let arg_uptr = frame.arg2_rdx;
+                if let Some(disk_dev) = proc.fds.lock().get_disk_device(fd) {
+                    if (cmd & 0xFF00) == 0x6400 {
+                        return disk_dev.handle_ioctl(proc, cmd, arg_uptr);
+                    }
+                }
                 if proc.fds.lock().get_oslog_kind(fd).is_some()
                     && matches!(
                         cmd,

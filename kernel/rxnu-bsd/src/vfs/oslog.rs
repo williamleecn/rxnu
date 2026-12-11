@@ -34,6 +34,10 @@ pub struct OsLogSubsystem {
 }
 
 impl OsLogSubsystem {
+    pub fn snapshot_ring_text(&self) -> Vec<u8> {
+        self.state.lock().msgbuf_text.clone()
+    }
+
     pub fn new() -> Self {
         let mut fh = vec![0u8; FIREHOSE_KERNEL_BUFFER_BYTES];
         // Initialize `firehose_buffer_header_s` (`libdispatch/src/firehose/firehose_buffer_internal.h`):

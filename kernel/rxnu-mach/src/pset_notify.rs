@@ -735,3 +735,166 @@ impl MachSemaphore {
         Ok(false)
     }
 }
+
+/// Backing store for a Mach Named Memory Entry (`mach_make_memory_entry_64`, `MIG 4817`).
+pub enum NamedEntryBacking {
+    CopyBytes(Arc<Vec<u8>>),
+    SharedPages {
+        phys_addrs: Arc<Vec<u64>>,
+        keep_alive_frames: Option<Arc<Vec<Arc<crate::vm::SharedCowFrame>>>>,
+        sim_rw_pages: Option<Arc<Vec<Arc<rxnu_hal::sync::IrqSpinLock<[u8; 4096]>>>>>,
+    },
+}
+
+/// Kernel object representing a `mem_entry_name_port_t` created by `mach_make_memory_entry_64`.
+pub struct MachNamedMemoryEntry {
+    pub byte_len: usize,
+    pub protection: i32,
+    pub backing: NamedEntryBacking,
+}
+
+impl MachNamedMemoryEntry {
+    pub fn read_copy_slice(&self, offset: usize, req_len: usize) -> Vec<u8> {
+        if offset >= self.byte_len || req_len == 0 {
+            return Vec::new();
+        }
+        let take = req_len.min(self.byte_len - offset);
+        match &self.backing {
+            NamedEntryBacking::CopyBytes(bytes) => {
+                if offset >= bytes.len() {
+                    return alloc::vec![0u8; take];
+                }
+                let avail = take.min(bytes.len() - offset);
+                let mut out = Vec::with_capacity(take);
+                out.extend_from_slice(&bytes[offset..offset + avail]);
+                if out.len() < take {
+                    out.resize(take, 0);
+                }
+                out
+            }
+            NamedEntryBacking::SharedPages {
+                phys_addrs,
+                sim_rw_pages,
+                ..
+            } => {
+                let mut out = alloc::vec![0u8; take];
+                let mut done = 0usize;
+                while done < take {
+                    let cur = offset + done;
+                    let pidx = cur / 4096;
+                    let poff = cur & 0xFFF;
+                    let chunk = (4096 - poff).min(take - done);
+                    if let Some(sim_vec) = sim_rw_pages {
+                        if let Some(sp) = sim_vec.get(pidx) {
+                            let g = sp.lock();
+                            out[done..done + chunk].copy_from_slice(&g[poff..poff + chunk]);
+                        }
+                    } else if let Some(&pa) = phys_addrs.get(pidx) {
+                        let _ = rxnu_hal::mm::KERNEL_PMAP.copy_from_mapped_vaddr(
+                            rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa + (poff as u64),
+                            &mut out[done..done + chunk],
+                        );
+                    }
+                    done += chunk;
+                }
+                out
+            }
+        }
+    }
+}
+
+
+impl IpcPort {
+    /// Materializes a 48-byte `mk_timer_expire_msg_t` (`24B mach_msg_header_t + 24B unused[3]`,
+    /// `msgh_id = 0`) when an armed XNU `mk_timer` reaches `mk_timer_deadline_ns`
+    /// (`xnu/osfmk/kern/mk_timer.c`, `xnu/osfmk/mach/mk_timer.h`).
+    #[inline]
+    pub fn pump_mk_timer_if_due(&self) {
+        if !self.is_mk_timer.load(Ordering::Relaxed) {
+            return;
+        }
+        let dl = self.mk_timer_deadline_ns.load(Ordering::Acquire);
+        if dl == 0 || rxnu_hal::time::monotonic_ns() < dl {
+            return;
+        }
+        if self
+            .mk_timer_deadline_ns
+            .compare_exchange(dl, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+            && self.is_active()
+        {
+            let mut q = self.mqueue.lock();
+            if q.is_empty() {
+                q.push_back(kmsg::QueuedKmsg {
+                    msg: MachMessage {
+                        msgh_bits: 17u32 << 8, // MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND)
+                        msgh_id: 0,
+                        remote_port: PortName::NULL,
+                        local_port: PortName::NULL,
+                        payload: vec![0u8; 24],
+                    },
+                    ext: None,
+                });
+            }
+        }
+    }
+
+    fn enqueue_mk_timer_expire_msg(&self) {
+        if self.is_active() {
+            let mut q = self.mqueue.lock();
+            if q.is_empty() {
+                q.push_back(kmsg::QueuedKmsg {
+                    msg: MachMessage {
+                        msgh_bits: 17u32 << 8, // MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND)
+                        msgh_id: 0,
+                        remote_port: PortName::NULL,
+                        local_port: PortName::NULL,
+                        payload: vec![0u8; 24],
+                    },
+                    ext: None,
+                });
+            }
+        }
+    }
+
+    pub fn arm_mk_timer(&self, expire_time_ns: u64) -> Result<(), KernReturn> {
+        if !self.is_mk_timer.load(Ordering::Acquire) || !self.is_active() {
+            return Err(KernReturn::InvalidArgument);
+        }
+        if expire_time_ns <= rxnu_hal::time::monotonic_ns() {
+            self.mk_timer_deadline_ns.store(0, Ordering::Release);
+            self.enqueue_mk_timer_expire_msg();
+        } else {
+            self.mk_timer_deadline_ns
+                .store(expire_time_ns, Ordering::Release);
+            self.pump_mk_timer_if_due();
+        }
+        Ok(())
+    }
+
+    pub fn cancel_mk_timer(&self) -> Result<u64, KernReturn> {
+        if !self.is_mk_timer.load(Ordering::Acquire) {
+            return Err(KernReturn::InvalidArgument);
+        }
+        Ok(self.mk_timer_deadline_ns.swap(0, Ordering::AcqRel))
+    }
+}
+
+impl IpcSpace {
+    pub fn allocate_mk_timer_port(&mut self) -> PortName {
+        let name = self.allocate_receive_port();
+        if let Ok(port) = self.lookup_receive_only(name) {
+            port.is_mk_timer.store(true, Ordering::Release);
+        }
+        name
+    }
+
+    pub fn destroy_mk_timer_port(&mut self, name: PortName) -> Result<(), KernReturn> {
+        let port = self.lookup_receive_only(name)?;
+        if !port.is_mk_timer.load(Ordering::Acquire) {
+            return Err(KernReturn::InvalidArgument);
+        }
+        port.mk_timer_deadline_ns.store(0, Ordering::Release);
+        self.destruct_port(name, 0)
+    }
+}

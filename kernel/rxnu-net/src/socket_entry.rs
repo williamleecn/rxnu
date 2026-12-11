@@ -33,7 +33,9 @@ pub(crate) struct UnackedTcpSegment {
 
 #[derive(Debug)]
 pub(crate) struct SocketEntry {
+    pub(crate) domain: u8,
     pub(crate) sock_type: i32,
+    pub(crate) unix_path: alloc::string::String,
     pub(crate) proto_kind: SocketProtoKind,
     pub(crate) owner_pid: u32,
     pub(crate) local: Option<SockAddrIn>,
@@ -62,7 +64,9 @@ impl SocketEntry {
     pub(crate) fn new(id: u32, sock_type: i32) -> Self {
         let iss = 0x1000_0000u32.wrapping_add(id.wrapping_mul(0x1_0000));
         Self {
+            domain: AF_INET,
             sock_type,
+            unix_path: alloc::string::String::new(),
             proto_kind: SocketProtoKind::TcpOrUdp,
             owner_pid: 0,
             local: None,

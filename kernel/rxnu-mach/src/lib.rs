@@ -188,75 +188,8 @@ impl BootstrapSpace {
 }
 
 /// Strongly-typed replacement for XNU's untyped `ipc_kobject_t` pointer.
+
 #[derive(Clone)]
-
-/// Backing store for a Mach Named Memory Entry (`mach_make_memory_entry_64`, `MIG 4817`).
-pub enum NamedEntryBacking {
-    CopyBytes(Arc<Vec<u8>>),
-    SharedPages {
-        phys_addrs: Arc<Vec<u64>>,
-        keep_alive_frames: Option<Arc<Vec<Arc<crate::vm::SharedCowFrame>>>>,
-        sim_rw_pages: Option<Arc<Vec<Arc<rxnu_hal::sync::IrqSpinLock<[u8; 4096]>>>>>,
-    },
-}
-
-/// Kernel object representing a `mem_entry_name_port_t` created by `mach_make_memory_entry_64`.
-pub struct MachNamedMemoryEntry {
-    pub byte_len: usize,
-    pub protection: i32,
-    pub backing: NamedEntryBacking,
-}
-
-impl MachNamedMemoryEntry {
-    pub fn read_copy_slice(&self, offset: usize, req_len: usize) -> Vec<u8> {
-        if offset >= self.byte_len || req_len == 0 {
-            return Vec::new();
-        }
-        let take = req_len.min(self.byte_len - offset);
-        match &self.backing {
-            NamedEntryBacking::CopyBytes(bytes) => {
-                if offset >= bytes.len() {
-                    return alloc::vec![0u8; take];
-                }
-                let avail = take.min(bytes.len() - offset);
-                let mut out = Vec::with_capacity(take);
-                out.extend_from_slice(&bytes[offset..offset + avail]);
-                if out.len() < take {
-                    out.resize(take, 0);
-                }
-                out
-            }
-            NamedEntryBacking::SharedPages {
-                phys_addrs,
-                sim_rw_pages,
-                ..
-            } => {
-                let mut out = alloc::vec![0u8; take];
-                let mut done = 0usize;
-                while done < take {
-                    let cur = offset + done;
-                    let pidx = cur / 4096;
-                    let poff = cur & 0xFFF;
-                    let chunk = (4096 - poff).min(take - done);
-                    if let Some(sim_vec) = sim_rw_pages {
-                        if let Some(sp) = sim_vec.get(pidx) {
-                            let g = sp.lock();
-                            out[done..done + chunk].copy_from_slice(&g[poff..poff + chunk]);
-                        }
-                    } else if let Some(&pa) = phys_addrs.get(pidx) {
-                        let _ = rxnu_hal::mm::KERNEL_PMAP.copy_from_mapped_vaddr(
-                            rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa + (poff as u64),
-                            &mut out[done..done + chunk],
-                        );
-                    }
-                    done += chunk;
-                }
-                out
-            }
-        }
-    }
-}
-
 pub enum KernelObject {
     None,
     Host,
@@ -308,6 +241,8 @@ pub struct IpcPort {
     pub(crate) no_senders_notify: IrqSpinLock<Option<(Arc<IpcPort>, u32)>>,
     pub(crate) dead_name_watchers: IrqSpinLock<Vec<(Arc<IpcPort>, PortName)>>,
     pub(crate) port_destroyed_notify: IrqSpinLock<Option<Arc<IpcPort>>>,
+    pub(crate) is_mk_timer: AtomicBool,
+    pub(crate) mk_timer_deadline_ns: AtomicU64,
 }
 
 impl IpcPort {
@@ -324,6 +259,8 @@ impl IpcPort {
             no_senders_notify: IrqSpinLock::new(None),
             dead_name_watchers: IrqSpinLock::new(Vec::new()),
             port_destroyed_notify: IrqSpinLock::new(None),
+            is_mk_timer: AtomicBool::new(false),
+            mk_timer_deadline_ns: AtomicU64::new(0),
         })
     }
 
@@ -369,10 +306,12 @@ impl IpcPort {
     }
 
     pub fn dequeue_kmsg(&self) -> Option<kmsg::QueuedKmsg> {
+        self.pump_mk_timer_if_due();
         self.mqueue.lock().pop_front()
     }
 
     pub fn dequeue_message(&self) -> Option<MachMessage> {
+        self.pump_mk_timer_if_due();
         self.mqueue.lock().pop_front().map(|q| q.msg)
     }
 
@@ -406,6 +345,7 @@ impl IpcPort {
     }
 
     pub fn pending_messages(&self) -> usize {
+        self.pump_mk_timer_if_due();
         self.mqueue.lock().len()
     }
 

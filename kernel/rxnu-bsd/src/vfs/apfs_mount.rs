@@ -537,6 +537,12 @@ impl RamFs {
                 size: source.file_len(),
                 mtime_sec,
             },
+            VfsEntry::DiskDevice(disk) => VfsStatInfo {
+                mode: disk.stat_mode(),
+                ino: (0xD150_0000u64) | (disk.rdev() as u64),
+                size: 0,
+                mtime_sec,
+            },
             VfsEntry::Symlink { target, .. } => VfsStatInfo {
                 mode: 0o120777,
                 ino,
