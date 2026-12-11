@@ -16,6 +16,7 @@ extern crate alloc;
 use drv_intel_igc as _;
 use drv_usb_storage as _;
 use drv_virtio_gpu as _;
+use drv_intel_hda as _;
 use drv_virtio_rng as _;
 use rxnu_crypto as _;
 use rxnu_fat32 as _;
@@ -351,6 +352,8 @@ fn run_full_ktest_verification_suite(ctx: &HalContext) -> ! {
     halt_or_qemu_exit(QemuExitCode::Success)
 }
 
+#[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
+mod audio_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod gpu_hid_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]

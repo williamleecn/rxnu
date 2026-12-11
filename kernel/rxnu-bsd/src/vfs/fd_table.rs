@@ -542,6 +542,7 @@ impl FdTable {
                 self.vfs.fsevents.record_delivered_packets(pkts);
                 Ok(bytes)
             }
+            VfsEntry::AudioDsp => self.vfs.audio_dsp.read_duplex_silence(dst),
             VfsEntry::CharZero => {
                 dst.fill(0);
                 Ok(dst.len())
@@ -633,6 +634,7 @@ impl FdTable {
                 Ok(src.len())
             }
             VfsEntry::VtConsole(_) => self.vfs.write_vt0_console(src),
+            VfsEntry::AudioDsp => self.vfs.audio_dsp.write_pcm(src),
             VfsEntry::CharNull | VfsEntry::CharZero | VfsEntry::CharRandom | VfsEntry::OsLog { .. } => Ok(src.len()),
             VfsEntry::PipeWrite(pipe) => pipe.write(src),
             VfsEntry::PtyMaster(pty) => {
@@ -900,6 +902,7 @@ impl FdTable {
             VfsEntry::FsEventsControl | VfsEntry::FsEventsClone(_) => {
                 Ok(String::from("/dev/fsevents"))
             }
+            VfsEntry::AudioDsp => Ok(String::from("/dev/dsp")),
             _ => Err(Errno::Einval),
         }
     }

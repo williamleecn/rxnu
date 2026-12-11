@@ -638,6 +638,12 @@ impl RamFs {
                 size: 0,
                 mtime_sec,
             },
+            VfsEntry::AudioDsp => VfsStatInfo {
+                mode: 0o020666,
+                ino: (0xD150u64 << 32) | 0x0E00_0003,
+                size: 0,
+                mtime_sec,
+            },
             VfsEntry::Symlink { target, .. } => VfsStatInfo {
                 mode: 0o120777,
                 ino,

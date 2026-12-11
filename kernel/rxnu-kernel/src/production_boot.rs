@@ -471,6 +471,16 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
             "com.apple.fswatch",
         );
     }
+    const STAGED_AUDIOCTL: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/audioctl.macho"));
+    if !STAGED_AUDIOCTL.is_empty() {
+        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
+            vfs,
+            "/usr/bin/audioctl",
+            STAGED_AUDIOCTL,
+            "com.apple.audioctl",
+        );
+    }
     vfs.enable_oslog_device();
 
     let logd_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -705,7 +715,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v9.2.0 (M52) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v9.3.0 (M53) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -754,6 +764,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             &root_vfs,
             &iosurface_svc,
         );
+        crate::audio_boot::init_intel_hda_audio_subsystem(vtd, &registry, &pci_mgr);
     }
 
     let mut mounted_hfs = false;
@@ -855,6 +866,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             "/usr/bin/xattr",
             "/usr/bin/sandbox-exec",
             "/usr/bin/fswatch",
+            "/usr/bin/audioctl",
         ] {
             let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(&root_vfs, seed_bin);
         }

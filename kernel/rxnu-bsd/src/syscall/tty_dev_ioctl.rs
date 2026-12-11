@@ -24,6 +24,9 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.oslog.handle_ioctl(proc, cmd, arg_uptr);
     }
+    if proc.fds.lock().is_audio_dsp_fd(fd) && (cmd & 0xFF00) == 0x5000 {
+        return proc.vfs.audio_dsp.handle_ioctl(proc, cmd, arg_uptr);
+    }
     if proc.fds.lock().is_fsevents_control_fd(fd) {
         return proc.vfs.fsevents.handle_control_ioctl(proc, cmd, arg_uptr);
     }

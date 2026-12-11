@@ -41,6 +41,8 @@ mod fd_table;
 mod open_file;
 pub mod disk_consts;
 pub mod disk_dev;
+pub mod audio_dsp;
+pub mod audio_dsp_consts;
 pub mod fsevents;
 pub mod fsevents_consts;
 pub mod oslog;
@@ -53,6 +55,7 @@ pub mod attrlist_consts;
 pub mod xattr_firmlink;
 mod types;
 pub use apfs_rw_mount::MountedRwApfsDataVolume;
+pub use audio_dsp::AudioDspSubsystem;
 pub use fsevents::{FsEventRecord, FsEventsSubsystem, FsEventsWatcher};
 pub use posix_shm::PosixShmObject;
 
@@ -74,6 +77,7 @@ pub struct RamFs {
     pub ubc: UnifiedBufferCache,
     pub oslog: OsLogSubsystem,
     pub fsevents: FsEventsSubsystem,
+    pub audio_dsp: AudioDspSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -130,6 +134,8 @@ impl RamFs {
         init.insert(String::from("/dev/urandom"), VfsEntry::CharRandom);
         init.insert(String::from("/dev/random"), VfsEntry::CharRandom);
         init.insert(String::from("/dev/fsevents"), VfsEntry::FsEventsControl);
+        init.insert(String::from("/dev/dsp"), VfsEntry::AudioDsp);
+        init.insert(String::from("/dev/audio"), VfsEntry::AudioDsp);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -151,6 +157,7 @@ impl RamFs {
             ubc: UnifiedBufferCache::new(),
             oslog: OsLogSubsystem::new(),
             fsevents: FsEventsSubsystem::new(),
+            audio_dsp: AudioDspSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -184,6 +191,8 @@ impl RamFs {
         g.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         g.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         g.insert(String::from("/dev/fsevents"), VfsEntry::FsEventsControl);
+        g.insert(String::from("/dev/dsp"), VfsEntry::AudioDsp);
+        g.insert(String::from("/dev/audio"), VfsEntry::AudioDsp);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {

@@ -22,6 +22,7 @@ bus-xhci = { path = "../../drivers/bus-xhci" }
 drv-gop-fb = { path = "../../drivers/drv-gop-fb" }
 drv-virtio-gpu = { path = "../../drivers/drv-virtio-gpu" }
 drv-virtio-rng = { path = "../../drivers/drv-virtio-rng" }
+drv-intel-hda = { path = "../../drivers/drv-intel-hda" }
 drv-hid-input = { path = "../../drivers/drv-hid-input" }
 drv-intel-e1000e = { path = "../../drivers/drv-intel-e1000e" }
 drv-intel-igc = { path = "../../drivers/drv-intel-igc" }

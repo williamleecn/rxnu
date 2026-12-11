@@ -25,6 +25,7 @@ members = [
     "drivers/drv-gop-fb",
     "drivers/drv-virtio-gpu",
     "drivers/drv-virtio-rng",
+    "drivers/drv-intel-hda",
     "drivers/drv-q35-ahci-rkext",
     "drivers/drv-virtio-net",
     "drivers/drv-intel-e1000e",

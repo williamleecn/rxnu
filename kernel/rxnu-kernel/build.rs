@@ -28,4 +28,5 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_XATTR_MACHO", "xattr.macho");
     stage_optional_macho(&out_dir, "RXNU_SANDBOX_EXEC_MACHO", "sandbox_exec.macho");
     stage_optional_macho(&out_dir, "RXNU_FSWATCH_MACHO", "fswatch.macho");
+    stage_optional_macho(&out_dir, "RXNU_AUDIOCTL_MACHO", "audioctl.macho");
 }

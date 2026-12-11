@@ -55,6 +55,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "drv-intel-hda"
+version = "9.1.0"
+dependencies = [
+ "bus-pcie",
+ "rio-kit",
+ "rxnu-hal",
+ "rxnu-mach",
+ "rxnu-osserialize",
+]
+
+[[package]]
 name = "drv-intel-igc"
 version = "9.1.0"
 dependencies = [
@@ -233,6 +244,7 @@ dependencies = [
  "drv-gop-fb",
  "drv-hid-input",
  "drv-intel-e1000e",
+ "drv-intel-hda",
  "drv-intel-igc",
  "drv-nvme",
  "drv-usb-storage",

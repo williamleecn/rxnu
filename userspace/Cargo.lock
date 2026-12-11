@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "bin-audioctl"
+version = "0.1.0"
+
+[[package]]
 name = "bin-codesign-allocate"
 version = "8.1.0"
 

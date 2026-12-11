@@ -107,6 +107,7 @@ pub enum VfsEntry {
     DiskDevice(Arc<super::disk_dev::VirtualDiskDevice>),
     FsEventsControl,
     FsEventsClone(Arc<super::fsevents::FsEventsWatcher>),
+    AudioDsp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
