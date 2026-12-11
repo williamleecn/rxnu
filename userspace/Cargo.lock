@@ -55,4 +55,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "9.0.0"
+version = "9.1.0"

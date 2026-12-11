@@ -1,10 +1,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v9.0.0` GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v9.1.0`) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
-//! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region (`#294`/`#536`), `AMFI`, `Seatbelt Sandbox`,
-//! `AppleSystemPolicy` (`HOST_SYSPOLICYD_PORT = 29`), `codesign_alloc`, & `posix_spawn`/`fork`/`wait4`.
+//! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region (`#294`/`#536`) + `SharedDylibAccelerator`,
+//! `AMFI`, `Seatbelt Sandbox`, `AppleSystemPolicy` (`HOST_SYSPOLICYD_PORT = 29`), `codesign_alloc`,
+//! & `posix_spawn`/`fork`/`wait4`.
 
 extern crate alloc;
 
@@ -14,6 +15,8 @@ pub mod codesign;
 pub mod codesign_alloc;
 pub mod codesign_consts;
 pub mod commpage;
+pub mod dylib_cache;
+pub mod dylib_cache_consts;
 pub mod errno;
 pub mod ipc_tty;
 pub mod kqueue;

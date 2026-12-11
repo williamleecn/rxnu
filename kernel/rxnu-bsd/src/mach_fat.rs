@@ -1,11 +1,15 @@
-//! Stage M28 (`v4.2.0`) — Universal `Fat Mach-O` (`0xCAFEBABE` 32-bit & `0xCAFEBABF` 64-bit)
-//! Architecture Slice Selector & Lazy `FilePageSource` Adapter (`xnu/bsd/kern/mach_fat.c`).
+//! Stage M28 (`v4.2.0`) .. Stage M51 (`v9.1.0`) — Universal `Fat Mach-O` (`0xCAFEBABE` 32-bit &
+//! `0xCAFEBABF` 64-bit) Architecture Slice Selector, Deterministic Cross-Process `cache_id`,
+//! Cached Fat Header Table, & Lazy `FilePageSource` Adapter (`xnu/bsd/kern/mach_fat.c`).
 
 use crate::errno::{BsdResult, Errno};
 use crate::macho::CPU_TYPE_X86_64;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::{alloc_file_page_cache_id, FilePageSource};
 use rxnu_mach::KernReturn;
 
@@ -17,6 +21,16 @@ pub const CPU_SUBTYPE_X86_64_ALL: u32 = 3;
 pub const CPU_SUBTYPE_X86_64_H: u32 = 8;
 pub const CPU_SUBTYPE_MASK: u32 = 0x00FF_FFFF;
 pub const MAX_FAT_ARCH: usize = 32;
+const MAX_CACHED_FAT_HEADERS: usize = 2048;
+
+static GLOBAL_FAT_SLICE_CACHE: IrqSpinLock<BTreeMap<u64, Option<FatArchSlice>>> =
+    IrqSpinLock::new(BTreeMap::new());
+static FAT_SLICE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns total hits in the Universal Fat Mach-O `x86_64` slice descriptor cache.
+pub fn fat_slice_cache_hits() -> u64 {
+    FAT_SLICE_CACHE_HITS.load(Ordering::Acquire)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FatArchSlice {
@@ -44,6 +58,24 @@ fn score_x86_64_subtype(cpusubtype: u32) -> Option<u32> {
         CPU_SUBTYPE_X86_64_H => Some(20),
         CPU_SUBTYPE_X86_64_ALL => Some(10),
         _ => Some(5),
+    }
+}
+
+/// Derives a deterministic, non-zero cache ID for an `x86_64` architecture slice inside a Universal
+/// Fat Mach-O file so `GLOBAL_FILE_PAGE_CACHE` and `GLOBAL_CS_VERIFIED_PAGE_CACHE` share pages
+/// across all `fork + execve` invocations of `/usr/lib/dyld`, `/bin/bash`, `/bin/ls`, etc.!
+#[inline]
+pub fn derive_fat_slice_cache_id(outer_cache_id: u64, slice_offset: u64) -> u64 {
+    if outer_cache_id == 0 {
+        return alloc_file_page_cache_id();
+    }
+    let mixed = outer_cache_id.rotate_left(17)
+        ^ slice_offset.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0x4641_5436_3458_3836;
+    if mixed == 0 {
+        outer_cache_id ^ 0x5A5A_A5A5_5A5A_A5A5
+    } else {
+        mixed
     }
 }
 
@@ -117,6 +149,38 @@ pub fn select_x86_64_fat_slice(
     }
 }
 
+/// Queries the `x86_64` slice offset & size of `source` (0 and `file_len` if thin `Mach-O`), using
+/// `GLOBAL_FAT_SLICE_CACHE` when `source.cache_id() != 0`.
+pub fn query_x86_64_slice_range(source: &Arc<dyn FilePageSource>) -> BsdResult<Option<FatArchSlice>> {
+    let cid = source.cache_id();
+    if cid != 0 {
+        if let Some(&cached) = GLOBAL_FAT_SLICE_CACHE.lock().get(&cid) {
+            FAT_SLICE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(cached);
+        }
+    }
+    let total = source.file_len();
+    let probe_len = (total as usize).min(1032);
+    if probe_len < 8 {
+        return Ok(None);
+    }
+    let mut hdr = vec![0u8; probe_len];
+    let n = source
+        .read_at(0, &mut hdr)
+        .map_err(Errno::from_kern_return)?;
+    let parsed = select_x86_64_fat_slice(&hdr[..n], total)?;
+    if cid != 0 {
+        let mut g = GLOBAL_FAT_SLICE_CACHE.lock();
+        if !g.contains_key(&cid) && g.len() >= MAX_CACHED_FAT_HEADERS {
+            if let Some(&first_k) = g.keys().next() {
+                g.remove(&first_k);
+            }
+        }
+        g.insert(cid, parsed);
+    }
+    Ok(parsed)
+}
+
 /// Unwraps a Universal Fat Mach-O byte slice to its inner `x86_64` thin `Mach-O` slice,
 /// or returns `bytes` unchanged if already a thin file.
 pub fn unwrap_fat_macho_bytes(bytes: &[u8]) -> BsdResult<&[u8]> {
@@ -160,22 +224,14 @@ impl FilePageSource for FatSlicePageSource {
 }
 
 /// Inspects the header of `source`; if Universal Fat (`0xCAFEBABE` / `0xCAFEBABF`), wraps it in `FatSlicePageSource`
-/// pointing at the selected `x86_64` slice; otherwise returns `source` untouched.
+/// pointing at the selected `x86_64` slice with a deterministic cross-process `cache_id`; otherwise returns `source` untouched.
 pub fn unwrap_fat_macho_source(
     source: Arc<dyn FilePageSource>,
 ) -> BsdResult<Arc<dyn FilePageSource>> {
-    let total = source.file_len();
-    let probe_len = (total as usize).min(1032);
-    if probe_len < 8 {
-        return Ok(source);
-    }
-    let mut hdr = vec![0u8; probe_len];
-    let n = source
-        .read_at(0, &mut hdr)
-        .map_err(Errno::from_kern_return)?;
-    if let Some(sl) = select_x86_64_fat_slice(&hdr[..n], total)? {
+    if let Some(sl) = query_x86_64_slice_range(&source)? {
+        let derived_cid = derive_fat_slice_cache_id(source.cache_id(), sl.offset);
         Ok(Arc::new(FatSlicePageSource {
-            cache_id: alloc_file_page_cache_id(),
+            cache_id: derived_cid,
             inner: source,
             slice_offset: sl.offset,
             slice_size: sl.size,
@@ -213,11 +269,11 @@ pub fn build_universal_fat_macho(slices: &[(u32, u32, &[u8])], use_fat64: bool) 
         if use_fat64 {
             out[base + 8..base + 16].copy_from_slice(&(off as u64).to_be_bytes());
             out[base + 16..base + 24].copy_from_slice(&(data.len() as u64).to_be_bytes());
-            out[base + 24..base + 28].copy_from_slice(&12u32.to_be_bytes()); // 2^12 = 4096
+            out[base + 24..base + 28].copy_from_slice(&12u32.to_be_bytes());
         } else {
             out[base + 8..base + 12].copy_from_slice(&(off as u32).to_be_bytes());
             out[base + 12..base + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
-            out[base + 16..base + 20].copy_from_slice(&12u32.to_be_bytes()); // 2^12 = 4096
+            out[base + 16..base + 20].copy_from_slice(&12u32.to_be_bytes());
         }
         out[off..off + data.len()].copy_from_slice(data);
     }

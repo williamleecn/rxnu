@@ -1,14 +1,15 @@
-//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v9.0.0` GA M50).
+//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v9.1.0` M51).
 //!
 //! Completely isolated from `--features ktest`:
 //! 1. Initializes PCIe ECAM, Intel VT-d IOMMU, dynamic `.rkext` SATA AHCI, Intel `e1000e` NIC (DHCPv4
 //!    + hardware BSD socket pump), PCIe `VirtIO-GPU 2D` (`1af4:1050`, `cursorq` + double-buffered
-//!    `IOSurface` swapchain), `VirtIO-Input` (`keyboard` + `tablet`), GOP Framebuffer, `AMFI`,
-//!    `AppleSystemPolicy` (`HOST_SYSPOLICYD_PORT = 29`), Seatbelt `Sandbox` MAC, 64-bit Commpage v14,
-//!    and 4-Core ACPI MADT SMP.
+//!    `IOSurface` swapchain), `VirtIO-Input` (`keyboard` + `tablet`), PCIe `VirtIO-RNG` (`1af4:1044`
+//!    Hardware TRNG), GOP Framebuffer, `AMFI`, `AppleSystemPolicy` (`HOST_SYSPOLICYD_PORT = 29`),
+//!    Seatbelt `Sandbox` MAC, 64-bit Commpage v14, and 4-Core ACPI MADT SMP.
 //! 2. Mounts official Apple `BaseSystem_15.2_24C101.dmg` HFS+ v4 root volume (`54,920` files, `12,466`
-//!    folders) via `rxnu-hfsplus`, plus Persistent Read-Write APFS `/System/Volumes/Data` (`/dev/disk1s1`)
-//!    over SATA Port 1 via `rxnu-apfs` Copy-on-Write (`CoW`, Fletcher-64) transactions!
+//!    folders) via `rxnu-hfsplus`, pre-warms core Darwin 24 `.dylib`s & `/usr/lib/dyld` via
+//!    `SharedDylibAccelerator` + eager zero-`#PF` `mmap` PTE installation, and mounts Persistent
+//!    Read-Write APFS `/System/Volumes/Data` (`/dev/disk1s1`) over SATA Port 1 via `rxnu-apfs` CoW!
 //! 3. Spawns unmodified Apple `/sbin/launchd` as **`PID 1`** (`ppid = 0`, `uid = 0`) to manage system
 //!    startup and interactive/scripted POSIX shells (`/bin/bash`, `/bin/sh`, `/bin/dash`, `/bin/launchctl`).
 
@@ -694,7 +695,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v9.0.0 GA (M50) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v9.1.0 (M51) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -803,6 +804,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     }
 
     if mounted_hfs {
+        rxnu_mach::vm::set_global_eager_mmap_cached_prefault(true);
         root_vfs.enable_data_volume_firmlinks();
         let data_lbas = rw_apfs_data_probe
             .as_ref()
@@ -822,6 +824,13 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         );
 
         provision_basesystem_launchd_overlay(&root_vfs);
+        let prewarmed = rxnu_bsd::dylib_cache::prewarm_core_system_dylibs(&root_vfs, true);
+        let (pc_pages, _, _) = rxnu_mach::vm::global_page_cache_stats();
+        kprintln!(
+            "[pid 0: kernel_task] SharedDylibAccelerator pre-warmed {} core Darwin dylibs ({} shared 4KiB pages resident)",
+            prewarmed,
+            pc_pages
+        );
         for seed_bin in [
             "/sbin/launchd",
             "/bin/ls",

@@ -1,6 +1,7 @@
-//! Stage M49 (`v8.4.0`) — Production PCIe `virtio-gpu-pci` (`controlq` + `cursorq` Hardware Cursor
-//! & Double-Buffered Damage-Rect `IOSurface` Swapchain) + Multi-Device PCIe `virtio-input-pci`
-//! (`virtio-keyboard-pci` & `virtio-tablet-pci` -> `IOHIDSystem`) Bootstrap Engine.
+//! Stage M49..M51 (`v8.4.0 -> v9.1.0`) — Production PCIe `virtio-gpu-pci` (`controlq` + `cursorq`
+//! Hardware Cursor & Double-Buffered Damage-Rect `IOSurface` Swapchain), Multi-Device PCIe
+//! `virtio-input-pci` (`virtio-keyboard-pci` & `virtio-tablet-pci` -> `IOHIDSystem`), & PCIe
+//! `virtio-rng-pci` (`1af4:1044` -> `AppleVirtIORNG` Hardware TRNG under Intel VT-d Domain `12`) Bootstrap.
 
 use alloc::format;
 use alloc::string::String;
@@ -8,8 +9,9 @@ use alloc::sync::Arc;
 use bus_pcie::PciBus;
 use drv_hid_input::{HidEventQueue, VirtioHidDriver};
 use drv_virtio_gpu::{IoSurfaceRootService, VirtioGpuController, VirtioGpuDriver};
+use drv_virtio_rng::{VirtioRngDevice, VirtioRngDriver, VIRTIO_RNG_CHUNK_BYTES};
 use rio_kit::BusManager;
-use rxnu_bsd::vfs::{register_hw_hid_and_display_hooks, RamFs};
+use rxnu_bsd::vfs::{register_hw_hid_and_display_hooks, register_hw_rng_hooks, RamFs};
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
 use rxnu_hal::sync::IrqSpinLock;
@@ -17,6 +19,7 @@ use rxnu_hal::sync::IrqSpinLock;
 static PROD_HID_STATE: IrqSpinLock<Option<(Arc<VirtioHidDriver>, Arc<HidEventQueue>)>> =
     IrqSpinLock::new(None);
 static PROD_GPU_STATE: IrqSpinLock<Option<Arc<VirtioGpuController>>> = IrqSpinLock::new(None);
+static PROD_RNG_STATE: IrqSpinLock<Option<Arc<VirtioRngDevice>>> = IrqSpinLock::new(None);
 
 fn prod_hw_hid_poll_hook() {
     let drv_opt = PROD_HID_STATE.lock().as_ref().map(|(d, _)| Arc::clone(d));
@@ -72,6 +75,32 @@ fn prod_hw_gpu_summary_hook() -> String {
     )
 }
 
+fn prod_hw_rng_reseed_hook() {
+    let rng_opt = PROD_RNG_STATE.lock().clone();
+    if let Some(rng) = rng_opt {
+        let _ = rng.harvest_and_reseed_csprng(VIRTIO_RNG_CHUNK_BYTES);
+    }
+}
+
+fn prod_hw_rng_summary_hook() -> String {
+    let Some(rng) = PROD_RNG_STATE.lock().clone() else {
+        let (reseeds, bytes) = rxnu_hal::csprng::external_hw_entropy_stats();
+        return format!(
+            "online=0 vtd_domain=0 requests=0 entropy_bytes={} csprng_reseeds={}",
+            bytes, reseeds
+        );
+    };
+    let t = rng.telemetry();
+    format!(
+        "online=1 vtd_domain={} iova_active={} requests={} entropy_bytes={} csprng_reseeds={}",
+        t.vtd_domain_id,
+        u8::from(t.vtd_iova_active),
+        t.requests_completed,
+        t.entropy_bytes_harvested,
+        t.csprng_reseeds
+    )
+}
+
 pub(crate) fn init_virtio_gpu_and_hid_subsystem(
     vtd: &Arc<IntelVtdEngine>,
     pci_mgr: &BusManager<PciBus>,
@@ -82,7 +111,6 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
     if pci_mgr.register_driver(gpu_drv.clone()) > 0 {
         if let Some(gpu) = gpu_drv.controller() {
             iosurface_svc.bind_virtio_gpu(Arc::clone(&gpu));
-            // 1. Allocate Double-Buffered Front/Back `IOSurface` Swapchain (`IOSurface#1` & `IOSurface#2`)
             if let (Ok((front_id, _, _, _)), Ok((back_id, _, _, _))) = (
                 iosurface_svc.create_surface(64, 64, 4, drv_virtio_gpu::IOSURFACE_PIXEL_FORMAT_BGRA),
                 iosurface_svc.create_surface(64, 64, 4, drv_virtio_gpu::IOSURFACE_PIXEL_FORMAT_BGRA),
@@ -90,12 +118,10 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                 let _ = iosurface_svc.fill_surface_solid_bgra(front_id, 0xFF00_D4AA);
                 let _ = iosurface_svc.present_surface_to_scanout(front_id);
 
-                // 2. Paint partial damage rectangle `(16, 16, 32, 32)` on Backbuffer & atomically page-flip!
                 let _ = iosurface_svc.fill_surface_solid_bgra(back_id, 0xFF14_2038);
                 let _ = iosurface_svc.fill_surface_rect_bgra(back_id, 16, 16, 32, 32, 0xFF40_E0D0);
                 let _ = iosurface_svc.present_surface_damage_rect(back_id, 16, 16, 32, 32);
 
-                // 3. Upload 64x64 BGRA Hardware Arrow Cursor & exercise `cursorq` (`UPDATE_CURSOR` + `MOVE_CURSOR`)
                 let _ = iosurface_svc.install_hardware_cursor(640, 400, 1, 1);
                 let _ = iosurface_svc.move_hardware_cursor(720, 460);
             }
@@ -150,4 +176,24 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
         Some(prod_hw_hid_summary_hook),
         Some(prod_hw_gpu_summary_hook),
     );
+
+    let rng_drv = VirtioRngDriver::new(Arc::clone(vtd));
+    if pci_mgr.register_driver(rng_drv.clone()) > 0 {
+        if let Some(rng_dev) = rng_drv.controller() {
+            let _ = rng_dev.harvest_and_reseed_csprng(VIRTIO_RNG_CHUNK_BYTES);
+            let tel = rng_dev.telemetry();
+            let fsts = vtd.fault_status().unwrap_or(0);
+            kprintln!(
+                "[pid 0: kernel_task] VirtIO-RNG 1af4:1044 online: DID={} IOVA=0x{:x} requests={} entropy_bytes={} reseeds={} VT-d FSTS=0x{:x}",
+                tel.vtd_domain_id,
+                tel.vtd_iova_base,
+                tel.requests_completed,
+                tel.entropy_bytes_harvested,
+                tel.csprng_reseeds,
+                fsts
+            );
+            *PROD_RNG_STATE.lock() = Some(rng_dev);
+        }
+    }
+    register_hw_rng_hooks(Some(prod_hw_rng_reseed_hook), Some(prod_hw_rng_summary_hook));
 }

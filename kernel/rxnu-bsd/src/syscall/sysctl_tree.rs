@@ -1,4 +1,4 @@
-//! Stage M37 (`v6.2.0`) .. Stage M50 (`v9.0.0` GA) —
+//! Stage M37 (`v6.2.0`) .. Stage M51 (`v9.1.0`) —
 //! Darwin `CTL_SYSCTL` (`[0, 1..4]`) Tree Introspection (`sysctl -a`, `sysctl.name`, `sysctl.next`,
 //! `sysctl.name2oid`, `sysctl.oidfmt`) (`xnu/bsd/kern/kern_newsysctl.c`, `xnu/bsd/sys/sysctl.h`).
 
@@ -62,6 +62,8 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[1, 128], name: "kern.hid_input_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 129], name: "kern.virtio_gpu_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 130], name: "kern.sandbox_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 131], name: "kern.dylib_cache_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 132], name: "kern.virtio_rng_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[2, 2], name: "vm.loadavg", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,loadavg" },
     SysctlOidMeta { mib: &[2, 5], name: "vm.swapusage", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,xsw_usage" },
     SysctlOidMeta { mib: &[4, 2, 0, 1], name: "net.inet.ip.forwarding", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },

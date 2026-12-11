@@ -119,79 +119,6 @@ impl RamFs {
         }
     }
 
-    /// Resolves `path` inside `map` traversing up to `MAX_SYMLINK_HOPS` (`16`) symbolic links.
-    #[allow(dead_code)]
-    fn resolve_in_map(
-        map: &BTreeMap<String, VfsEntry>,
-        path: &str,
-        follow_leaf: bool,
-    ) -> BsdResult<String> {
-        if path.is_empty() || !path.starts_with('/') {
-            return Err(Errno::Einval);
-        }
-        let mut pending: Vec<String> = path
-            .split('/')
-            .filter(|s| !s.is_empty() && *s != ".")
-            .rev()
-            .map(String::from)
-            .collect();
-        let mut resolved: Vec<String> = Vec::new();
-        let mut hops = 0usize;
-
-        while let Some(seg) = pending.pop() {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                let _ = resolved.pop();
-                continue;
-            }
-
-            let is_last = pending.is_empty();
-            let mut cand = String::new();
-            for r in &resolved {
-                cand.push('/');
-                cand.push_str(r);
-            }
-            cand.push('/');
-            cand.push_str(&seg);
-
-            if (!is_last || follow_leaf)
-                && matches!(map.get(&cand), Some(VfsEntry::Symlink { .. }))
-            {
-                hops += 1;
-                if hops > MAX_SYMLINK_HOPS {
-                    return Err(Errno::Eloop);
-                }
-                let Some(VfsEntry::Symlink { target, .. }) = map.get(&cand) else {
-                    unreachable!()
-                };
-                if target.starts_with('/') {
-                    resolved.clear();
-                }
-                for t_seg in target
-                    .split('/')
-                    .filter(|s| !s.is_empty() && *s != ".")
-                    .rev()
-                {
-                    pending.push(String::from(t_seg));
-                }
-            } else {
-                resolved.push(seg);
-            }
-        }
-
-        if resolved.is_empty() {
-            return Ok(String::from("/"));
-        }
-        let mut out = String::new();
-        for r in resolved {
-            out.push('/');
-            out.push_str(&r);
-        }
-        Ok(out)
-    }
-
     pub fn resolve_path_with_symlinks(&self, path: &str, follow_leaf: bool) -> BsdResult<String> {
         let g = self.files.lock();
         self.resolve_with_mounts(&g, path, follow_leaf)
@@ -210,6 +137,7 @@ impl RamFs {
             },
         );
         drop(g);
+        crate::dylib_cache::invalidate_cached_hfs_path(&norm);
         self.persist_apfs_rw_symlink_if_mounted(&norm, target)?;
         Ok(())
     }
@@ -253,6 +181,7 @@ impl RamFs {
             None
         };
         drop(g);
+        crate::dylib_cache::invalidate_cached_hfs_path(&norm);
         self.ubc.invalidate_file(&norm);
         if let Some(ref b) = snapshot {
             if need_fat {
@@ -290,6 +219,7 @@ impl RamFs {
                 .read_at(0, &mut bytes)
                 .map_err(Errno::from_kern_return)?;
         }
+        crate::dylib_cache::invalidate_cached_hfs_path(resolved_path);
         let mut g = self.files.lock();
         let entry = VfsEntry::RegularFile {
             path: String::from(resolved_path),
@@ -324,6 +254,7 @@ impl RamFs {
                 let cid = cache_id.load(Ordering::Acquire);
                 g.remove(&norm);
                 drop(g);
+                crate::dylib_cache::invalidate_cached_hfs_path(&norm);
                 invalidate_global_page_cache_file(cid);
                 self.ubc.invalidate_file(&norm);
                 let _ = self.persist_fat32_unlink_if_mounted(&norm);
@@ -333,6 +264,7 @@ impl RamFs {
             Some(VfsEntry::StreamingApfsFile { .. }) | Some(VfsEntry::Symlink { .. }) => {
                 g.remove(&norm);
                 drop(g);
+                crate::dylib_cache::invalidate_cached_hfs_path(&norm);
                 self.ubc.invalidate_file(&norm);
                 let _ = self.persist_apfs_rw_unlink_if_mounted(&norm);
                 Ok(())
@@ -343,6 +275,7 @@ impl RamFs {
                 drop(g);
                 if self.lookup_hfs_fallback(&norm).is_some() {
                     self.hfs_whiteouts.lock().insert(norm.clone());
+                    crate::dylib_cache::invalidate_cached_hfs_path(&norm);
                     self.ubc.invalidate_file(&norm);
                     Ok(())
                 } else {
@@ -462,6 +395,8 @@ impl RamFs {
             _ => (None, None),
         };
         drop(g);
+        crate::dylib_cache::invalidate_cached_hfs_path(&old_norm);
+        crate::dylib_cache::invalidate_cached_hfs_path(&new_norm);
         self.ubc.invalidate_file(&old_norm);
         self.ubc.invalidate_file(&new_norm);
         let _ = self.persist_fat32_rename_if_mounted(

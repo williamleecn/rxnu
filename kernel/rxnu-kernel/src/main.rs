@@ -6,7 +6,7 @@
     allow(dead_code, unused_imports)
 )]
 
-//! `rxnu-kernel` (`v9.0.0` GA) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry.
+//! `rxnu-kernel` (`v9.1.0` M51) — 100% Safe Rust (`#![forbid(unsafe_code)]`) RXNU Core Entry.
 //! - Default production build (`default = []`): `PID 0 kernel_task` -> `PID 1 /sbin/launchd` (`production_boot.rs`).
 //! - `--features interactive-shell`: Direct interactive serial / GOP VT100 shell (`interactive_shell.rs`).
 //! - `--features ktest`: Complete Stages M1..M30 live hardware & userland regression verification suite.
@@ -16,6 +16,7 @@ extern crate alloc;
 use drv_intel_igc as _;
 use drv_usb_storage as _;
 use drv_virtio_gpu as _;
+use drv_virtio_rng as _;
 use rxnu_crypto as _;
 use rxnu_fat32 as _;
 use rxnu_hfsplus as _;
@@ -244,7 +245,7 @@ pub(crate) fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
-    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v9.0.0 GA M50)!");
+    kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v9.1.0 M51)!");
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,

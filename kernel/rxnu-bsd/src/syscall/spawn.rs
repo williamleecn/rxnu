@@ -1,5 +1,5 @@
 //! Darwin `posix_spawn` (`#244`), `ppid`-scoped `wait4` (`#7`/`#400`), `waitid` (`#173`/`#416`),
-//! Hardware ChaCha20 `getentropy` (`#500`) & `dyld` Shared Region Syscalls.
+//! Hardware ChaCha20 + VirtIO-RNG `getentropy` (`#500`) & `dyld` Shared Region Syscalls.
 
 use super::*;
 use crate::signal::{encode_exit_or_signal_wstatus, SIGCHLD};
@@ -289,6 +289,7 @@ impl XnuSyscallRouter {
                 if len > 256 {
                     return Err(Errno::Einval);
                 }
+                crate::vfs::maybe_reseed_from_hw_rng();
                 let mut out = alloc::vec![0u8; len];
                 rxnu_hal::csprng::fill_csprng_bytes(&mut out);
                 proc.task

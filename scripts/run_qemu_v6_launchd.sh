@@ -77,7 +77,7 @@ case "${ACCEL_MODE}" in
         ;;
 esac
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v9.0.0 GA (M50) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v9.1.0 (M51) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
@@ -199,7 +199,7 @@ GPT_PY
 if [ "${MODE}" = "--verify" ]; then
     echo "=== [2/3] Starting Ephemeral HTTP/1.1 + ECDSA TLS 1.3 Responder & Provisioning GPT APFS Data SSD ==="
     TLS_DIR="$(mktemp -d)"
-    DATA_APFS_IMG="${TLS_DIR}/data_apfs_v90.img"
+    DATA_APFS_IMG="${TLS_DIR}/data_apfs_v91.img"
     create_gpt_apfs_data_disk "${DATA_APFS_IMG}"
     SRV_PID=""
     cleanup() {
@@ -292,7 +292,7 @@ PYEOF
     SRV_PID=$!
     sleep 0.3
 
-    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] RXNU v9.0.0 GA with PID 1 /sbin/launchd, VirtIO-GPU/HID, RW APFS & Seatbelt Sandbox ==="
+    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] RXNU v9.1.0 (M51) with SharedDylibAccelerator & VirtIO-RNG ==="
     QEMU_TIMEOUT="${QEMU_TIMEOUT:-620}"
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
     rm -f "${OUT_LOG}"
@@ -458,7 +458,7 @@ echo "=== [M49-CHECK 15] VirtIO-GPU cursorq Hardware Cursor, Double-Buffered Dam
 /usr/sbin/sysctl kern.hid_input_summary kern.virtio_gpu_summary
 echo "M49_GPU_CURSOR_HID_DONE=1"
 __WAIT_FOR__ M49_GPU_CURSOR_HID_DONE=1
-echo "=== [M50-CHECK 16] Darwin Seatbelt Sandbox MAC (__mac_syscall), sandbox-exec, Firmlink Guard & AppleSystemPolicy (v9.0.0 GA) ==="
+echo "=== [M50-CHECK 16] Darwin Seatbelt Sandbox MAC (__mac_syscall), sandbox-exec, Firmlink Guard & AppleSystemPolicy ==="
 /usr/sbin/ioreg -b -n "AppleSystemPolicy"
 /usr/bin/codesign -v -v /usr/bin/sandbox-exec 2>&1 && echo "M50_SBX_CODESIGN_EXIT=$?"
 /usr/bin/sandbox-exec -n no-network /usr/bin/curl -sS http://10.0.3.2:18080/ 2>&1 || echo "M50_SBX_NONET_BLOCKED=1"
@@ -468,6 +468,12 @@ echo "=== [M50-CHECK 16] Darwin Seatbelt Sandbox MAC (__mac_syscall), sandbox-ex
 /usr/sbin/sysctl kern.version kern.sandbox_summary
 echo "M50_SEATBELT_SANDBOX_DONE=1"
 __WAIT_FOR__ M50_SEATBELT_SANDBOX_DONE=1
+echo "=== [M51-CHECK 17] SharedDylibAccelerator (Zero-#PF Eager mmap + Pre-Warmed Core Dylibs) & PCIe VirtIO-RNG Hardware TRNG (v9.1.0) ==="
+/usr/sbin/ioreg -b -n "AppleVirtIORNGDriver"
+/usr/bin/head -c 16 /dev/random | /usr/bin/od -An -tx1 | /usr/bin/tr -d ' \n' && echo " M51_RANDOM_READ_EXIT=$?"
+/usr/sbin/sysctl kern.dylib_cache_summary kern.virtio_rng_summary
+echo "M51_DYLIB_RNG_DONE=1"
+__WAIT_FOR__ M51_DYLIB_RNG_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -486,6 +492,7 @@ GUEST_CMDS
         -device "virtio-gpu-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device "virtio-keyboard-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device "virtio-tablet-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+        -device "virtio-rng-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
         -drive format=raw,file="fat:rw:${ESP_DIR}" \
         -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \
@@ -611,7 +618,7 @@ GUEST_CMDS
         "kern.hid_input_summary: devices=2 keyboards=1 tablets=1" \
         "kern.virtio_gpu_summary: 1280x800 scanouts=1 double_buffered=1 flips=1 damage_flushes=1" \
         "M49_GPU_CURSOR_HID_DONE=1" \
-        "RXNU v9.0.0" \
+        "RXNU v9.1.0" \
         "\"IOClass\" = \"AppleSystemPolicy\"" \
         "\"HostSpecialPort\" = 29" \
         "\"SeatbeltSpecialPort\" = 14" \
@@ -625,6 +632,14 @@ GUEST_CMDS
         "M50_SBX_MACH_CHECK_BLOCKED=1" \
         "kern.sandbox_summary: profiles=[1-9].*checks=[1-9].*denials=[1-9].*syspolicyd_port=29" \
         "M50_SEATBELT_SANDBOX_DONE=1" \
+        "VirtIO-RNG 1af4:1044 online: DID=12" \
+        "\"IOClass\" = \"AppleVirtIORNG\"" \
+        "\"IORandomGenerator\" = Yes" \
+        "\"VtdDomainId\" = 12" \
+        "M51_RANDOM_READ_EXIT=0" \
+        "kern.dylib_cache_summary: prewarmed=[1-9].*source_hits=[1-9].*pread_hits=[1-9].*eager_mmaps=[1-9].*eager_ptes=[1-9]" \
+        "kern.virtio_rng_summary: online=1 vtd_domain=12.*requests=[1-9].*entropy_bytes=[1-9]" \
+        "M51_DYLIB_RNG_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -673,7 +688,7 @@ VERIFY_APFS_PY
         echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
-    echo "=== ALL V6..M50 (v9.0.0 GA) LIVE SEATBELT SANDBOX + VIRTIO-GPU/HID + RW APFS DATA + 4-CORE SMP CHECKS VERIFIED! ==="
+    echo "=== ALL V6..M51 (v9.1.0) LIVE SHARED DYLIB CACHE + VIRTIO-RNG + SEATBELT + VIRTIO-GPU/HID + RW APFS + 4-CORE SMP CHECKS VERIFIED! ==="
     exit 0
 fi
 
@@ -692,6 +707,7 @@ exec qemu-system-x86_64 \
     -device "virtio-gpu-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
     -device "virtio-keyboard-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
     -device "virtio-tablet-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+    -device "virtio-rng-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
     -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
     -drive format=raw,file="fat:rw:${ESP_DIR}" \
     -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \

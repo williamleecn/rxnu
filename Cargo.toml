@@ -24,6 +24,7 @@ members = [
     "drivers/drv-usb-storage",
     "drivers/drv-gop-fb",
     "drivers/drv-virtio-gpu",
+    "drivers/drv-virtio-rng",
     "drivers/drv-q35-ahci-rkext",
     "drivers/drv-virtio-net",
     "drivers/drv-intel-e1000e",
@@ -37,7 +38,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "9.0.0"
+version = "9.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

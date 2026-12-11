@@ -488,8 +488,7 @@ impl FdTable {
             }
             VfsEntry::StreamingApfsFile { source, .. } => {
                 let off = file.offset();
-                let n = source
-                    .read_at(off as u64, dst)
+                let n = crate::dylib_cache::cached_streaming_read_at(source, off as u64, dst)
                     .map_err(Errno::from_kern_return)?;
                 file.advance_offset(n);
                 Ok(n)
@@ -706,9 +705,10 @@ impl FdTable {
                 let g = buf.lock();
                 Ok(self.vfs.ubc.cached_read(path, &g, offset, dst))
             }
-            VfsEntry::StreamingApfsFile { source, .. } => source
-                .read_at(offset as u64, dst)
-                .map_err(Errno::from_kern_return),
+            VfsEntry::StreamingApfsFile { source, .. } => {
+                crate::dylib_cache::cached_streaming_read_at(source, offset as u64, dst)
+                    .map_err(Errno::from_kern_return)
+            }
             VfsEntry::DiskDevice(disk) => disk.read_bytes_at(offset as u64, dst),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();

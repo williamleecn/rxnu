@@ -1,12 +1,43 @@
 //! Demand-Paged `FilePageSource`, `VmProt`, `SharedCowFrame`, `SharedFilePageCache` & VMA Descriptors.
 
 use super::*;
+use core::sync::atomic::AtomicBool;
 
 static NEXT_FILE_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_EAGER_MMAP_PREFAULT_ENABLED: AtomicBool = AtomicBool::new(false);
+static GLOBAL_EAGER_MMAP_CALLS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_EAGER_MMAP_PTES: AtomicU64 = AtomicU64::new(0);
 
 /// Allocates a unique monotonic cache ID for a `FilePageSource` inode.
 pub fn alloc_file_page_cache_id() -> u64 {
     NEXT_FILE_CACHE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Enables or disables default eager `mmap` installation of already-cached `GLOBAL_FILE_PAGE_CACHE` frames
+/// on newly created `TaskVmSpace` instances (`Stage M51` `SharedDylibAccelerator`).
+pub fn set_global_eager_mmap_cached_prefault(enabled: bool) {
+    GLOBAL_EAGER_MMAP_PREFAULT_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn is_global_eager_mmap_cached_prefault_enabled() -> bool {
+    GLOBAL_EAGER_MMAP_PREFAULT_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns `(eager_mmap_calls_accelerated, eager_ptes_installed_without_pf)`.
+pub fn eager_mmap_prefault_stats() -> (u64, u64) {
+    (
+        GLOBAL_EAGER_MMAP_CALLS.load(Ordering::Acquire),
+        GLOBAL_EAGER_MMAP_PTES.load(Ordering::Acquire),
+    )
+}
+
+#[inline]
+pub(crate) fn record_eager_mmap_prefault(installed_ptes: u64) {
+    if installed_ptes > 0 {
+        GLOBAL_EAGER_MMAP_CALLS.fetch_add(1, Ordering::Relaxed);
+        GLOBAL_EAGER_MMAP_PTES.fetch_add(installed_ptes, Ordering::Relaxed);
+    }
 }
 
 /// Demand-paged file backing trait implemented by `RamFs` regular files and `ApfsStreamingVolume` inodes.
@@ -267,6 +298,86 @@ pub fn invalidate_global_page_cache_file(cache_id: u64) {
     g.entries.retain(|&(cid, _, _), _| cid != cache_id);
 }
 
+/// Pre-warms up to `max_pages` 4 KiB pages starting at `start_offset` of `source` into `GLOBAL_FILE_PAGE_CACHE`.
+pub fn warm_file_page_cache_range(
+    source: &Arc<dyn FilePageSource>,
+    start_offset: u64,
+    max_pages: usize,
+    use_hw: bool,
+) -> usize {
+    let flen = source.file_len();
+    let aligned_start = start_offset & !0xFFFu64;
+    if aligned_start >= flen || max_pages == 0 || source.cache_id() == 0 {
+        return 0;
+    }
+    let mut warmed = 0usize;
+    for idx in 0..max_pages {
+        let off = aligned_start.saturating_add((idx as u64) * (PAGE_SIZE as u64));
+        if off >= flen {
+            break;
+        }
+        let valid = ((flen - off) as usize).min(PAGE_SIZE);
+        let ok = if use_hw {
+            fetch_or_populate_hw_page_cache(source, off, valid).is_ok()
+        } else {
+            fetch_or_populate_sim_page_cache(source, off, valid).is_ok()
+        };
+        if !ok {
+            break;
+        }
+        warmed += 1;
+    }
+    warmed
+}
+
+pub(crate) fn collect_cached_hw_frames_for_mmap(
+    cid: u64,
+    file_offset: u64,
+    clamped_valid: u64,
+    max_pages: usize,
+) -> Vec<(u64, Arc<SharedCowFrame>)> {
+    if cid == 0 || clamped_valid == 0 || max_pages == 0 {
+        return Vec::new();
+    }
+    let total_pages = (clamped_valid.div_ceil(PAGE_SIZE as u64) as usize).min(max_pages);
+    let mut out = Vec::new();
+    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
+    for i in 0..total_pages {
+        let rel_off = (i as u64) * (PAGE_SIZE as u64);
+        let valid_in_page = ((clamped_valid - rel_off) as usize).min(PAGE_SIZE);
+        let key = (cid, file_offset + rel_off, valid_in_page as u16);
+        if let Some(f) = g.entries.get(&key).and_then(|e| e.hw_frame.as_ref()).cloned() {
+            g.hits += 1;
+            out.push((rel_off, f));
+        }
+    }
+    out
+}
+
+pub(crate) fn collect_cached_sim_pages_for_mmap(
+    cid: u64,
+    file_offset: u64,
+    clamped_valid: u64,
+    max_pages: usize,
+) -> Vec<(u64, Arc<[u8; PAGE_SIZE]>)> {
+    if cid == 0 || clamped_valid == 0 || max_pages == 0 {
+        return Vec::new();
+    }
+    let total_pages = (clamped_valid.div_ceil(PAGE_SIZE as u64) as usize).min(max_pages);
+    let mut out = Vec::new();
+    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
+    for i in 0..total_pages {
+        let rel_off = (i as u64) * (PAGE_SIZE as u64);
+        let valid_in_page = ((clamped_valid - rel_off) as usize).min(PAGE_SIZE);
+        let key = (cid, file_offset + rel_off, valid_in_page as u16);
+        if let Some(b) = g.entries.get(&key).and_then(|e| e.sim_bytes.as_ref()).cloned() {
+            g.hits += 1;
+            out.push((rel_off, b));
+        }
+    }
+    out
+}
+
 pub(crate) fn fetch_or_populate_hw_page_cache(
     source: &Arc<dyn FilePageSource>,
     file_page_offset: u64,
@@ -296,18 +407,16 @@ pub(crate) fn fetch_or_populate_hw_page_cache(
             return Ok(existing);
         }
         g.misses += 1;
-        if g.entries.len() >= MAX_GLOBAL_PAGE_CACHE_FRAMES {
+        if !g.entries.contains_key(&key) && g.entries.len() >= MAX_GLOBAL_PAGE_CACHE_FRAMES {
             if let Some(&first_k) = g.entries.keys().next() {
                 g.entries.remove(&first_k);
             }
         }
-        g.entries.insert(
-            key,
-            CachedPageEntry {
-                hw_frame: Some(Arc::clone(&new_frame)),
-                sim_bytes: None,
-            },
-        );
+        let ent = g.entries.entry(key).or_insert(CachedPageEntry {
+            hw_frame: None,
+            sim_bytes: None,
+        });
+        ent.hw_frame = Some(Arc::clone(&new_frame));
     }
     Ok(new_frame)
 }
@@ -340,13 +449,16 @@ pub(crate) fn fetch_or_populate_sim_page_cache(
             return Ok(existing);
         }
         g.misses += 1;
-        g.entries.insert(
-            key,
-            CachedPageEntry {
-                hw_frame: None,
-                sim_bytes: Some(Arc::clone(&arc_bytes)),
-            },
-        );
+        if !g.entries.contains_key(&key) && g.entries.len() >= MAX_GLOBAL_PAGE_CACHE_FRAMES {
+            if let Some(&first_k) = g.entries.keys().next() {
+                g.entries.remove(&first_k);
+            }
+        }
+        let ent = g.entries.entry(key).or_insert(CachedPageEntry {
+            hw_frame: None,
+            sim_bytes: None,
+        });
+        ent.sim_bytes = Some(Arc::clone(&arc_bytes));
     }
     Ok(arc_bytes)
 }
@@ -436,8 +548,8 @@ impl VmaSource {
 #[derive(Clone)]
 pub(crate) struct VmaArea {
     pub(crate) start_vaddr: u64,
-    pub(crate) size_bytes: usize,     // 4 KiB page-aligned span used for hardware paging & splitting
-    pub(crate) unaligned_len: usize,  // exact requested byte length (preserved for OOL zero-copy slice lookup)
+    pub(crate) size_bytes: usize,
+    pub(crate) unaligned_len: usize,
     pub(crate) prot: VmProt,
     pub(crate) source: VmaSource,
 }

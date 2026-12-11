@@ -1,6 +1,6 @@
 //! Extended `FdTable` Descriptor Metadata (`stat_fd_ex`, `stat_fd`, `SCM_RIGHTS` FD-passing),
 //! Hardware Network Bridge Hooks (`pump_hw_network_io`, `query_hw_ifconfig`, `execute_hw_ping`),
-//! & Stage M49 VirtIO-HID / VirtIO-GPU Hardware Telemetry Hooks.
+//! Stage M49 VirtIO-HID / VirtIO-GPU Hooks, & Stage M51 VirtIO-RNG Hardware Entropy Hooks.
 
 use super::*;
 use alloc::collections::VecDeque;
@@ -142,6 +142,7 @@ pub type HwIfconfigFn = fn() -> String;
 pub type HwPingFn = fn([u8; 4], u16) -> Option<u64>;
 pub type HwNetPumpFn = fn();
 pub type HwHidPollFn = fn();
+pub type HwRngReseedFn = fn();
 pub type HwSummaryFn = fn() -> String;
 
 static GLOBAL_HW_IFCONFIG_HOOK: IrqSpinLock<Option<HwIfconfigFn>> = IrqSpinLock::new(None);
@@ -150,7 +151,10 @@ static GLOBAL_HW_NET_PUMP_HOOK: IrqSpinLock<Option<HwNetPumpFn>> = IrqSpinLock::
 static GLOBAL_HW_HID_POLL_HOOK: IrqSpinLock<Option<HwHidPollFn>> = IrqSpinLock::new(None);
 static GLOBAL_HW_HID_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
 static GLOBAL_HW_GPU_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_RNG_RESEED_HOOK: IrqSpinLock<Option<HwRngReseedFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_RNG_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
 static HID_PUMP_DECIMATOR: AtomicU64 = AtomicU64::new(0);
+static RNG_RESEED_DECIMATOR: AtomicU64 = AtomicU64::new(0);
 
 pub fn register_hw_network_hooks(ifcfg: Option<HwIfconfigFn>, ping: Option<HwPingFn>) {
     *GLOBAL_HW_IFCONFIG_HOOK.lock() = ifcfg;
@@ -169,6 +173,32 @@ pub fn register_hw_hid_and_display_hooks(
     *GLOBAL_HW_HID_POLL_HOOK.lock() = hid_poll;
     *GLOBAL_HW_HID_SUMMARY_HOOK.lock() = hid_summary;
     *GLOBAL_HW_GPU_SUMMARY_HOOK.lock() = gpu_summary;
+}
+
+pub fn register_hw_rng_hooks(reseed: Option<HwRngReseedFn>, summary: Option<HwSummaryFn>) {
+    *GLOBAL_HW_RNG_RESEED_HOOK.lock() = reseed;
+    *GLOBAL_HW_RNG_SUMMARY_HOOK.lock() = summary;
+}
+
+#[inline]
+pub fn maybe_reseed_from_hw_rng() {
+    if (RNG_RESEED_DECIMATOR.fetch_add(1, Ordering::Relaxed) & 0x3F) == 0 {
+        let cb_opt = *GLOBAL_HW_RNG_RESEED_HOOK.lock();
+        if let Some(cb) = cb_opt {
+            cb();
+        }
+    }
+}
+
+pub fn query_hw_rng_summary() -> String {
+    if let Some(cb) = *GLOBAL_HW_RNG_SUMMARY_HOOK.lock() {
+        return cb();
+    }
+    let (reseeds, bytes) = rxnu_hal::csprng::external_hw_entropy_stats();
+    format!(
+        "online=0 vtd_domain=0 requests=0 entropy_bytes={} csprng_reseeds={}",
+        bytes, reseeds
+    )
 }
 
 #[inline]

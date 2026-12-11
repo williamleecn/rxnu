@@ -1,12 +1,12 @@
-//! Per-Task Virtual Memory Space (`TaskVmSpace`) — Stage M22 Interval-Splitting VMA Engine:
+//! Per-Task Virtual Memory Space (`TaskVmSpace`) — Stage M22..M51 Interval-Splitting VMA Engine:
 //! 1. Independent per-process 4-level `CR3` hardware page tables (`UserPmap`) OR shared kernel `Pmap`.
 //! 2. Interval-splitting VMA tree (`BTreeMap<u64, VmaArea>`) supporting `PROT_NONE` address reservations,
 //!    `MAP_FIXED` sub-range carving/overwrite (`dyld4` 6-segment dylib loader), sub-range `mprotect`,
 //!    and sub-range `munmap` (with POSIX unmapped-hole tolerance).
 //! 3. Lazy File-Backed `#PF` Demand Paging (`FilePageSource`) with automatic BSS tail zero-fill
-//!    (`filesize < vmsize`), `MAP_PRIVATE` Copy-on-Write (`CoW`), and a global cross-`CR3` read-only
-//!    `SharedFilePageCache` (`GLOBAL_FILE_PAGE_CACHE`) so `204 MiB` of macOS 15.2 dylibs share single
-//!    physical frames across all processes with zero upfront memory explosion.
+//!    (`filesize < vmsize`), `MAP_PRIVATE` Copy-on-Write (`CoW`), global cross-`CR3` read-only
+//!    `SharedFilePageCache` (`GLOBAL_FILE_PAGE_CACHE`), and Stage M51 eager zero-`#PF` cached-frame
+//!    PTE installation on `mmap`.
 //! 4. Transparent kernel `read_user_bytes` / `write_user_bytes` auto-faulting across multi-VMA spans.
 
 use crate::KernReturn;
@@ -37,6 +37,7 @@ use cache::{align_up_page, ResidentPage, VmaArea, VmaSource};
 pub struct TaskVmSpace {
     next_vaddr: u64,
     pmap_mode: VmPmapMode,
+    eager_cached_prefault: bool,
     vmas: BTreeMap<u64, VmaArea>,
     resident: BTreeMap<u64, ResidentPage>,
     pub demand_faults_resolved: u64,
@@ -57,6 +58,7 @@ impl TaskVmSpace {
             } else {
                 VmPmapMode::HostSimulated
             },
+            eager_cached_prefault: is_global_eager_mmap_cached_prefault_enabled(),
             vmas: BTreeMap::new(),
             resident: BTreeMap::new(),
             demand_faults_resolved: 0,
@@ -71,12 +73,23 @@ impl TaskVmSpace {
         Ok(Self {
             next_vaddr: USER_TASK_VM_ALLOC_BASE,
             pmap_mode: VmPmapMode::IsolatedCr3(Arc::new(up)),
+            eager_cached_prefault: is_global_eager_mmap_cached_prefault_enabled(),
             vmas: BTreeMap::new(),
             resident: BTreeMap::new(),
             demand_faults_resolved: 0,
             cow_faults_resolved: 0,
             file_faults_resolved: 0,
         })
+    }
+
+    #[inline]
+    pub fn set_eager_cached_prefault(&mut self, enabled: bool) {
+        self.eager_cached_prefault = enabled;
+    }
+
+    #[inline]
+    pub const fn eager_cached_prefault(&self) -> bool {
+        self.eager_cached_prefault
     }
 
     pub fn set_use_hardware_pmap(&mut self, enabled: bool) {
@@ -609,9 +622,10 @@ impl TaskVmSpace {
         Ok(target_va)
     }
 
-    /// Maps a file-backed VMA lazily (`0` physical frames up front!), supporting `MAP_FIXED` sub-range
-    /// splitting/overwrite, BSS zero-fill beyond `valid_bytes`, `MAP_PRIVATE` CoW on write, and
-    /// cross-`CR3` read-only frame sharing via `GLOBAL_FILE_PAGE_CACHE`!
+    /// Maps a file-backed VMA lazily (`0` newly allocated physical frames up front!), supporting
+    /// `MAP_FIXED` sub-range splitting/overwrite, BSS zero-fill beyond `valid_bytes`, `MAP_PRIVATE`
+    /// CoW on write, cross-`CR3` read-only frame sharing via `GLOBAL_FILE_PAGE_CACHE`, and Stage M51
+    /// eager zero-`#PF` installation of already-cached `SharedCowFrame`s!
     pub fn map_mmap_file_lazy(
         &mut self,
         addr_hint: u64,
@@ -645,6 +659,7 @@ impl TaskVmSpace {
             self.reserve_va_range(aligned_size)?
         };
 
+        let cid = source.cache_id();
         let avail_in_file = source.file_len().saturating_sub(file_offset);
         let clamped_valid = valid_bytes.min(avail_in_file).min(aligned_size as u64);
 
@@ -662,9 +677,52 @@ impl TaskVmSpace {
                 },
             },
         );
+
+        if self.eager_cached_prefault && !prot.is_none() && cid != 0 && clamped_valid > 0 {
+            let mut installed = 0u64;
+            if self.uses_hardware_pmap() {
+                let hw_perms = prot.to_readonly_cow_perms();
+                for (rel_off, sh_frame) in cache::collect_cached_hw_frames_for_mmap(
+                    cid,
+                    file_offset,
+                    clamped_valid,
+                    MAX_EAGER_PREFAULT_CACHED_PAGES,
+                ) {
+                    let page_va = target_va + rel_off;
+                    if self.pmap_mode.map_4k(page_va, sh_frame.phys_addr(), hw_perms).is_ok() {
+                        self.resident.insert(
+                            page_va,
+                            ResidentPage::SharedHw {
+                                frame: sh_frame,
+                                cow_writable: prot.writable,
+                            },
+                        );
+                        installed += 1;
+                    }
+                }
+            } else {
+                for (rel_off, sh_bytes) in cache::collect_cached_sim_pages_for_mmap(
+                    cid,
+                    file_offset,
+                    clamped_valid,
+                    MAX_EAGER_PREFAULT_CACHED_PAGES,
+                ) {
+                    let page_va = target_va + rel_off;
+                    self.resident.insert(
+                        page_va,
+                        ResidentPage::SimulatedShared {
+                            bytes: sh_bytes,
+                            cow_writable: prot.writable,
+                        },
+                    );
+                    installed += 1;
+                }
+            }
+            cache::record_eager_mmap_prefault(installed);
+        }
+
         Ok(target_va)
     }
-
 
     /// Maps a POSIX `shm_open` / `IOSurface` shared memory region (`MAP_SHARED`) across isolated `CR3`s!
     #[allow(clippy::too_many_arguments)]
@@ -856,5 +914,4 @@ impl TaskVmSpace {
         let bytes = self.read_user_bytes(vaddr, size_bytes)?;
         Ok(Arc::new(bytes))
     }
-
 }

@@ -1,6 +1,7 @@
 //! Darwin 144-byte `stat64`, 648-byte `kinfo_proc` & `sysctl` MIB Evaluators
 //! (including macOS 15.2 `BaseSystem` `/sbin/launchd`, `logd` `bootsessionuuid`,
-//! `libsystem_darwin` `os_variant`, `Seatbelt` `kern.sandbox_summary`, & `net.inet.{tcp,udp,raw}.pcblist_n` MIBs).
+//! `libsystem_darwin` `os_variant`, `Seatbelt` `kern.sandbox_summary`,
+//! `kern.dylib_cache_summary`, `kern.virtio_rng_summary`, & `net.inet.{tcp,udp,raw}.pcblist_n` MIBs).
 
 use super::*;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -182,6 +183,8 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.hid_input_summary" => Some(&[1, 128]),
         "kern.virtio_gpu_summary" => Some(&[1, 129]),
         "kern.sandbox_summary" => Some(&[1, 130]),
+        "kern.dylib_cache_summary" => Some(&[1, 131]),
+        "kern.virtio_rng_summary" => Some(&[1, 132]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -221,7 +224,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v9.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v9.1.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -346,6 +349,16 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 130) => {
             let mut s = crate::sandbox::sandbox_telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 131) => {
+            let mut s = crate::dylib_cache::dylib_cache_telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 132) => {
+            let mut s = crate::vfs::query_hw_rng_summary();
             s.push('\0');
             Ok((s.into_bytes(), false))
         }

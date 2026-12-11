@@ -220,6 +220,7 @@ impl RamFs {
     pub fn fill_random_bytes(&self, dst: &mut [u8]) {
         let _ = &self.rng_state;
         let _ = monotonic_ns();
+        maybe_reseed_from_hw_rng();
         rxnu_hal::csprng::fill_csprng_bytes(dst);
     }
 

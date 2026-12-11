@@ -1,9 +1,10 @@
-//! Lazy Zero-RAM-Preload `HfsPlusVolume` Root VFS Backend (`Stage M33 / M36` — `BaseSystem_15.2_24C101.dmg`).
+//! Lazy Zero-RAM-Preload `HfsPlusVolume` Root VFS Backend (`Stage M33..M51` — `BaseSystem_15.2_24C101.dmg`).
 //!
 //! Unlike RAM-preloaded archives, `mount_hfsplus_root` stores only `Arc<HfsPlusVolume>` (bounded LRU
 //! zero-copy B-Tree node, dentry, path, and `64 KiB` cluster caches) and resolves all `54,920` files,
 //! `12,466` directories, and `6,419` symlinks on demand while keeping `/dev`, `/private/tmp`,
-//! `/private/var`, and copy-up edits mutable in the `RamFs` writable overlay.
+//! `/private/var`, and copy-up edits mutable in the `RamFs` writable overlay, plus Stage M51
+//! `GLOBAL_HFS_SOURCE_CACHE` canonical dylib/executable `FilePageSource` reuse!
 
 use super::*;
 use rxnu_hfsplus::HfsNodeKind;
@@ -207,22 +208,28 @@ impl RamFs {
             return None;
         }
         let hfs = self.hfs_root.lock().clone()?;
+        let vol_key = Arc::as_ptr(&hfs) as usize;
+        if let Some(cached) = crate::dylib_cache::lookup_cached_hfs_entry(vol_key, norm_path) {
+            return Some(cached);
+        }
         let (canon, info) = hfs.lookup_path(norm_path, false).ok()?;
-        match info.kind {
-            HfsNodeKind::Directory { .. } => Some(VfsEntry::Directory(canon)),
-            HfsNodeKind::Symlink { target } => Some(VfsEntry::Symlink {
+        let built = match info.kind {
+            HfsNodeKind::Directory { .. } => VfsEntry::Directory(canon),
+            HfsNodeKind::Symlink { target } => VfsEntry::Symlink {
                 path: canon,
                 target,
-            }),
+            },
             HfsNodeKind::RegularFile { .. } => {
                 let src: Arc<dyn FilePageSource> = hfs.make_node_page_source(&info).ok()?;
-                Some(VfsEntry::StreamingApfsFile {
+                VfsEntry::StreamingApfsFile {
                     path: canon,
                     source: src,
                     mode: info.mode,
-                })
+                }
             }
-        }
+        };
+        crate::dylib_cache::insert_cached_hfs_entry(vol_key, norm_path, &built);
+        Some(built)
     }
 
     pub(super) fn stat_hfs_fallback(&self, norm_path: &str) -> Option<VfsStatInfo> {
