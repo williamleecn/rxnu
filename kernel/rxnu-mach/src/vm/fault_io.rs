@@ -57,7 +57,7 @@ impl TaskVmSpace {
                         }
                         self.resident
                             .insert(page_va, ResidentPage::ExclusiveHw(priv_frame));
-                        self.cow_faults_resolved += 1;
+                        self.inc_cow_fault();
                     } else if is_hw && self.pmap_mode.translate(page_va).is_none() {
                         // Re-install hardware PTE after `PROT_NONE -> PROT_READ` `mprotect`!
                         self.pmap_mode
@@ -77,7 +77,7 @@ impl TaskVmSpace {
                         let priv_copy = Box::new(**bytes);
                         self.resident
                             .insert(page_va, ResidentPage::SimulatedPrivate(priv_copy));
-                        self.cow_faults_resolved += 1;
+                        self.inc_cow_fault();
                     }
                     return Ok(());
                 }
@@ -118,7 +118,7 @@ impl TaskVmSpace {
                         ResidentPage::SimulatedPrivate(Box::new([0u8; PAGE_SIZE])),
                     );
                 }
-                self.demand_faults_resolved += 1;
+                self.inc_demand_fault();
                 Ok(())
             }
             VmaSource::StaticBuffer { data, data_offset } => {
@@ -145,7 +145,7 @@ impl TaskVmSpace {
                     self.resident
                         .insert(page_va, ResidentPage::SimulatedPrivate(Box::new(page_buf)));
                 }
-                self.demand_faults_resolved += 1;
+                self.inc_demand_fault();
                 Ok(())
             }
             VmaSource::LazyFile {
@@ -168,7 +168,7 @@ impl TaskVmSpace {
                             ResidentPage::SimulatedPrivate(Box::new([0u8; PAGE_SIZE])),
                         );
                     }
-                    self.demand_faults_resolved += 1;
+                    self.inc_demand_fault();
                     return Ok(());
                 }
 
@@ -204,7 +204,7 @@ impl TaskVmSpace {
                         }
                         self.resident
                             .insert(page_va, ResidentPage::ExclusiveHw(priv_frame));
-                        self.cow_faults_resolved += 1;
+                        self.inc_cow_fault();
                     } else {
                         // Share the cached `SharedCowFrame` read-only across all `CR3`s!
                         let hw_perms = vma.prot.to_readonly_cow_perms();
@@ -227,7 +227,7 @@ impl TaskVmSpace {
                             page_va,
                             ResidentPage::SimulatedPrivate(Box::new(*sh_bytes)),
                         );
-                        self.cow_faults_resolved += 1;
+                        self.inc_cow_fault();
                     } else {
                         self.resident.insert(
                             page_va,
@@ -238,8 +238,8 @@ impl TaskVmSpace {
                         );
                     }
                 }
-                self.file_faults_resolved += 1;
-                self.demand_faults_resolved += 1;
+                self.inc_file_fault();
+                self.inc_demand_fault();
                 Ok(())
             }
             VmaSource::DriverSharedPhys {

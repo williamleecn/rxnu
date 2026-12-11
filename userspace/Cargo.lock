@@ -38,9 +38,13 @@ name = "bin-uname"
 version = "1.0.0"
 
 [[package]]
+name = "bin-vm-stat"
+version = "0.1.0"
+
+[[package]]
 name = "libsystem-darwin"
 version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "8.1.0"
+version = "8.2.0"

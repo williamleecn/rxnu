@@ -157,13 +157,20 @@ impl IokitMigServer {
                 self.srv_m43_host_info_and_stats(req_hdr, body)
             }
             MIG_HOST_PROCESSOR_INFO => self.srv_204_host_processor_info(caller, req_hdr, body),
+            MIG_HOST_PROCESSORS => self.srv_407_host_processors(caller, req_hdr),
+            MIG_HOST_PROCESSOR_SETS => self.srv_419_host_processor_sets(caller, req_hdr),
             MIG_PROCESSOR_SET_STATISTICS => self.srv_4000_processor_set_statistics(req_hdr, body),
+            MIG_PROCESSOR_SET_TASKS | MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR => {
+                self.srv_4005_processor_set_tasks(caller, req_hdr)
+            }
+            MIG_PROCESSOR_SET_THREADS => self.srv_4006_processor_set_threads(caller, req_hdr),
             MIG_PROCESSOR_SET_INFO => self.srv_4009_processor_set_info(caller, req_hdr, body),
             MIG_HOST_KERNEL_VERSION => self.srv_201_host_kernel_version(req_hdr),
             MIG_HOST_PAGE_SIZE => self.srv_202_host_page_size(req_hdr),
             MIG_HOST_GET_CLOCK_SERVICE
             | MIG_HOST_GET_IO_MAIN
             | MIG_HOST_GET_CLOCK_CONTROL
+            | MIG_HOST_PROCESSOR_SET_PRIV
             | MIG_PROCESSOR_SET_DEFAULT => caller
                 .ipc
                 .lock()
@@ -937,7 +944,7 @@ impl IokitMigServer {
                 self.srv_3439_register_dyld_image_infos(&target, req_hdr, body)
             }
             MIG_THREAD_GET_STATE | MIG_THREAD_INFO | MIG_THREAD_POLICY_GET => {
-                self.srv_3612_thread_info_or_state(req_hdr, body)
+                self.srv_3612_thread_info_or_state(caller, req_hdr, body)
             }
             3614 | 3615 => Ok(Self::encode_exception_ports_reply(caller, req_hdr, &[])),
             3604 | 3609 | MIG_THREAD_SET_SPECIAL_PORT | 3613 | MIG_THREAD_POLICY

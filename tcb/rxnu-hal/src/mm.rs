@@ -410,7 +410,7 @@ unsafe fn raw_map_4k_in_pml4(
     phys_addr: u64,
     perms: PagePerms,
     mut owned_tables: Option<&mut Vec<PhysFrame>>,
-) -> Result<(), HalError> {
+) -> Result<bool, HalError> {
     if (vaddr & 0xFFF) != 0 || (phys_addr & 0xFFF) != 0 {
         return Err(HalError::InvalidArgument);
     }
@@ -453,9 +453,10 @@ unsafe fn raw_map_4k_in_pml4(
     }
 
     let pte_ptr = (PHYS_DIRECT_MAP_BASE + table_pa + (idxs[3] as u64) * 8) as *mut u64;
+    let old_pte = *pte_ptr;
     *pte_ptr = (phys_addr & PTE_ADDR_MASK) | leaf_bits;
     flush_tlb_page(vaddr);
-    Ok(())
+    Ok((old_pte & 1) != 0)
 }
 
 unsafe fn raw_set_perms_4k_in_pml4(
@@ -617,7 +618,7 @@ impl Pmap {
 
     pub fn map_4k(&self, vaddr: u64, phys_addr: u64, perms: PagePerms) -> Result<(), HalError> {
         let pml4_pa = *self.pml4_phys.lock();
-        unsafe { raw_map_4k_in_pml4(pml4_pa, vaddr, phys_addr, perms, None)? };
+        let _ = unsafe { raw_map_4k_in_pml4(pml4_pa, vaddr, phys_addr, perms, None)? };
         if vaddr == COMM_PAGE64_BASE_ADDR && perms.user {
             GLOBAL_COMMPAGE_PHYS.store(phys_addr, Ordering::Release);
         }
@@ -709,7 +710,7 @@ impl UserPmap {
             let cp_pa = GLOBAL_COMMPAGE_PHYS.load(Ordering::Acquire);
             if cp_pa != 0 {
                 unsafe {
-                    raw_map_4k_in_pml4(
+                    let _ = raw_map_4k_in_pml4(
                         user_pml4_pa,
                         COMM_PAGE64_BASE_ADDR,
                         cp_pa,
@@ -737,9 +738,17 @@ impl UserPmap {
         if vaddr >= 0x0000_8000_0000_0000 {
             return Err(HalError::OutOfBounds);
         }
-        let mut g = self.inner.lock();
-        let pml4_pa = g.pml4_frame.phys_addr();
-        unsafe { raw_map_4k_in_pml4(pml4_pa, vaddr, phys_addr, perms, Some(&mut g.pt_frames)) }
+        let (pml4_pa, replaced) = {
+            let mut g = self.inner.lock();
+            let pa = g.pml4_frame.phys_addr();
+            let rep =
+                unsafe { raw_map_4k_in_pml4(pa, vaddr, phys_addr, perms, Some(&mut g.pt_frames))? };
+            (pa, rep)
+        };
+        if replaced {
+            let _ = crate::smp_tlb::shootdown_tlb_for_cr3(pml4_pa, vaddr, 1);
+        }
+        Ok(())
     }
 
     pub fn set_perms_4k(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {

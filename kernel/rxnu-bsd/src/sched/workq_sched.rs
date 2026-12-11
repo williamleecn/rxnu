@@ -606,10 +606,11 @@ impl SchedulerInner {
                     }
                 }
                 let _ = self.pump_process_workqueues(proc);
+                self.notify_idle_aps_if_ready();
                 SyscallAction::ReturnToUser(0)
             }
             WQOPS_THREAD_RETURN | WQOPS_THREAD_KEVENT_RETURN | WQOPS_THREAD_WORKLOOP_RETURN => {
-                let cur = self.current_idx;
+                let cur = self.active_idx();
                 let cur_tid = self.tasks[cur].tid;
                 let prev_owner = self
                     .workq_pool
@@ -712,8 +713,11 @@ impl SchedulerInner {
                 self.tasks[cur].io_wait_deadline_ns = None;
                 let _ = self.pump_all_workqueues();
 
+                if super::ap_preempt::is_ap_preempt_session_active() {
+                    return self.switch_to_next_ready_or_park_cpu(cur);
+                }
                 if let Some(next_idx) = self.next_ready_or_wake_sleeper_after(cur) {
-                    self.current_idx = next_idx;
+                    self.set_active_idx(next_idx);
                     self.tasks[next_idx].state = SchedProcState::Running;
                     self.context_switches += 1;
                     return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
@@ -732,7 +736,7 @@ impl SchedulerInner {
                     self.wake_expired_sleepers(rxnu_hal::time::monotonic_ns());
                     let _ = self.pump_all_workqueues();
                     if let Some(next_idx) = self.next_ready_after(cur) {
-                        self.current_idx = next_idx;
+                        self.set_active_idx(next_idx);
                         self.tasks[next_idx].state = SchedProcState::Running;
                         self.context_switches += 1;
                         return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
@@ -743,6 +747,7 @@ impl SchedulerInner {
             }
             _ => {
                 let _ = self.pump_process_workqueues(proc);
+                self.notify_idle_aps_if_ready();
                 SyscallAction::ReturnToUser(0)
             }
         }

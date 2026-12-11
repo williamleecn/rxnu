@@ -1,19 +1,24 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-fn main() {
-    println!("cargo:rerun-if-env-changed=RXNU_CODESIGN_ALLOCATE_MACHO");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let dst = out_dir.join("codesign_allocate.macho");
-    if let Ok(src_path) = env::var("RXNU_CODESIGN_ALLOCATE_MACHO") {
+fn stage_optional_macho(out_dir: &Path, env_key: &str, out_name: &str) {
+    println!("cargo:rerun-if-env-changed={}", env_key);
+    let dst = out_dir.join(out_name);
+    if let Ok(src_path) = env::var(env_key) {
         if !src_path.is_empty() {
             if let Ok(bytes) = fs::read(&src_path) {
                 println!("cargo:rerun-if-changed={}", src_path);
-                fs::write(&dst, &bytes).expect("write staged codesign_allocate.macho");
+                fs::write(&dst, &bytes).expect("write staged macho");
                 return;
             }
         }
     }
-    fs::write(&dst, b"").expect("write empty fallback codesign_allocate.macho");
+    fs::write(&dst, b"").expect("write empty fallback macho");
+}
+
+fn main() {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    stage_optional_macho(&out_dir, "RXNU_CODESIGN_ALLOCATE_MACHO", "codesign_allocate.macho");
+    stage_optional_macho(&out_dir, "RXNU_VM_STAT_MACHO", "vm_stat.macho");
 }

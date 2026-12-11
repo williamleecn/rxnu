@@ -115,6 +115,24 @@ impl TaskVmSpace {
     }
 
     #[inline]
+    pub(crate) fn inc_demand_fault(&mut self) {
+        self.demand_faults_resolved += 1;
+        cache::record_global_demand_fault();
+    }
+
+    #[inline]
+    pub(crate) fn inc_cow_fault(&mut self) {
+        self.cow_faults_resolved += 1;
+        cache::record_global_cow_fault();
+    }
+
+    #[inline]
+    pub(crate) fn inc_file_fault(&mut self) {
+        self.file_faults_resolved += 1;
+        cache::record_global_file_fault();
+    }
+
+    #[inline]
     pub fn translate_vaddr(&self, vaddr: u64) -> Option<u64> {
         self.pmap_mode.translate(vaddr)
     }

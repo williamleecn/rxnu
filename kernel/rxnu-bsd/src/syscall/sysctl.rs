@@ -175,6 +175,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         | "security.mac.asp.willshutdown"
         | "vm.shared_region_pivot" => Some(&[1, 104]),
         "security.mac.sandbox.sentinel" => Some(&[1, 107]),
+        "kern.smp_per_cpu_dispatches" => Some(&[1, 124]),
+        "kern.smp_per_cpu_syscalls" => Some(&[1, 125]),
+        "kern.smp_per_cpu_ticks" => Some(&[1, 126]),
+        "vm.loadavg" => Some(&[2, 2]),
+        "vm.swapusage" => Some(&[2, 5]),
         _ => None,
     }
 }
@@ -212,7 +217,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v8.1.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v8.2.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -299,6 +304,37 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
                 b.push(0);
             }
             Ok((b, false))
+        }
+        (1, 124) | (1, 125) | (1, 126) => {
+            let ncpus = (online_cpu_count().max(1) as usize).min(rxnu_hal::smp_tlb::MAX_SMP_CPUS);
+            let mut s = alloc::string::String::new();
+            for slot in 0..ncpus {
+                if slot > 0 {
+                    s.push(' ');
+                }
+                let val = match mib[1] {
+                    124 => rxnu_hal::smp_tlb::cpu_ring3_dispatch_count(slot),
+                    125 => rxnu_hal::smp_tlb::cpu_preempt_syscall_count(slot),
+                    _ => rxnu_hal::smp_tlb::cpu_preempt_tick_count(slot),
+                };
+                s.push_str(&alloc::format!("cpu{}={}", slot, val));
+            }
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (2, 2) => {
+            let mut la = [0u8; 24];
+            la[0..4].copy_from_slice(&450u32.to_le_bytes());
+            la[4..8].copy_from_slice(&368u32.to_le_bytes());
+            la[8..12].copy_from_slice(&307u32.to_le_bytes());
+            la[16..24].copy_from_slice(&2048u64.to_le_bytes());
+            Ok((la.to_vec(), false))
+        }
+        (2, 5) => {
+            let mut sw = [0u8; 32];
+            sw[24..28].copy_from_slice(&4096u32.to_le_bytes());
+            sw[28..32].copy_from_slice(&1u32.to_le_bytes());
+            Ok((sw.to_vec(), false))
         }
         (3, 1) => Ok((proc.vfs.format_df_table(), false)),
         // `CTL_NET` (`4`), `PF_INET` (`2`): `pcblist_n` (`301`), `stats` (`302`), `ip.forwarding` (`1`)

@@ -1,4 +1,4 @@
-//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v8.1.0` M46).
+//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v8.2.0` M46).
 //!
 //! Completely isolated from `--features ktest`:
 //! 1. Initializes PCIe ECAM, Intel VT-d IOMMU, dynamic `.rkext` SATA AHCI, Intel `e1000e` NIC (DHCPv4
@@ -332,6 +332,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
             "com.apple.notifyd.plist",
             "com.apple.bsd.dirhelper.plist",
             "com.apple.cfprefsd.xpc.daemon.plist",
+            "com.apple.diskmanagementstartup.plist",
         ];
         if let Ok(daemons) = hfs.readdir("/System/Library/LaunchDaemons") {
             for ent in daemons {
@@ -425,6 +426,16 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
             "/usr/bin/codesign_allocate",
             STAGED_CODESIGN_ALLOCATE,
             "com.apple.codesign_allocate",
+        );
+    }
+    const STAGED_VM_STAT: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/vm_stat.macho"));
+    if !STAGED_VM_STAT.is_empty() && vfs.lookup("/usr/bin/vm_stat").is_err() {
+        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
+            vfs,
+            "/usr/bin/vm_stat",
+            STAGED_VM_STAT,
+            "com.apple.vm_stat",
         );
     }
     vfs.enable_oslog_device();
@@ -596,7 +607,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v8.1.0 (M46) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v8.2.0 (M47) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -725,7 +736,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         root_vfs.provision_disk_devices(mounted_hfs_disk.take(), 4_194_304);
 
         provision_basesystem_launchd_overlay(&root_vfs);
-        for seed_bin in ["/sbin/launchd", "/bin/ls", "/usr/libexec/amfid"] {
+        for seed_bin in ["/sbin/launchd", "/bin/ls", "/usr/libexec/amfid", "/usr/libexec/diskarbitrationd", "/usr/libexec/diskmanagementd", "/usr/sbin/diskutil", "/usr/libexec/logd", "/usr/bin/log", "/usr/bin/codesign", "/usr/bin/vm_stat"] {
             let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(&root_vfs, seed_bin);
         }
         let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_copy(
@@ -769,7 +780,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         )
         .expect("activate PID 1 /sbin/launchd Mach-O image");
     let router = XnuSyscallRouter::new(Arc::clone(&mig_server));
-    let report = run_interactive_preemptive_process(router, pid1, launch, 250_000);
+    let report = run_interactive_preemptive_process(router, pid1, launch, 5_000_000);
     kprintln!(
         "[pid 0: kernel_task] PID 1 supervisor exited (ok={}).",
         report.is_ok()

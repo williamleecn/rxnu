@@ -38,7 +38,7 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-# Auto-detect QEMU hardware acceleration (`hvf` on macOS, `kvm` on Linux, multi-threaded 1 GiB TB `tcg` fallback)
+# Auto-detect QEMU hardware acceleration (`hvf` on macOS, `kvm` on Linux, multi-threaded 256 MiB TB `tcg` fallback)
 ACCEL_MODE="${RXNU_ACCEL:-auto}"
 if [ "${ACCEL_MODE}" = "auto" ]; then
     HOST_OS="$(uname -s)"
@@ -71,27 +71,32 @@ case "${ACCEL_MODE}" in
         QEMU_CPU_MODEL="host"
         ;;
     *)
-        QEMU_ACCEL_ARGS=(-accel tcg,tb-size=1024)
+        QEMU_ACCEL_ARGS=(-accel tcg,thread=multi,tb-size=256)
         QEMU_IOMMU_ARGS=(-device intel-iommu,intremap=off)
         VIRTIO_GPU_IOMMU="on"
         ;;
 esac
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust codesign_allocate & RXNU v8.1.0 (M46) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust codesign_allocate & RXNU v8.2.0 (M47) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    RUSTFLAGS="-D warnings" cargo rustc --release -p bin-codesign-allocate --target x86_64-unknown-none -- \
-        -C relocation-model=pic \
-        -C link-arg=-Tuser_pie.ld \
-        -C link-arg=--no-rosegment
+    for upkg in bin-codesign-allocate bin-vm-stat; do
+        RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
+            -C relocation-model=pic \
+            -C link-arg=-Tuser_pie.ld \
+            -C link-arg=--no-rosegment
+    done
 )
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-codesign-allocate" \
     --out "${ROOT_DIR}/target/rkext_build/codesign_allocate.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vm-stat" \
+    --out "${ROOT_DIR}/target/rkext_build/vm_stat.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -102,6 +107,7 @@ ld.lld -m elf_x86_64 -r -S -T "${ROOT_DIR}/drivers/rkext.ld" \
     -o "${ROOT_DIR}/target/rkext_build/q35_ahci.rkext"
 
 RXNU_CODESIGN_ALLOCATE_MACHO="${ROOT_DIR}/target/rkext_build/codesign_allocate.macho" \
+RXNU_VM_STAT_MACHO="${ROOT_DIR}/target/rkext_build/vm_stat.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -226,7 +232,7 @@ PYEOF
     sleep 0.3
 
     echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] with Unmodified Apple /sbin/launchd (PID 1) & BaseSystem_15.2_24C101.dmg ==="
-    QEMU_TIMEOUT="${QEMU_TIMEOUT:-420}"
+    QEMU_TIMEOUT="${QEMU_TIMEOUT:-560}"
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
     rm -f "${OUT_LOG}"
     BOOT_START_EPOCH="$(date +%s)"
@@ -241,13 +247,15 @@ PYEOF
         done
         sleep 0.2
         while IFS= read -r line; do
-            if [ "${line}" = "__WAIT_BEFORE_PING__" ]; then
-                for _rw in $(seq 1 1500); do
-                    if [ -f "${OUT_LOG}" ] && grep -q "M46_RESIGN_EXEC_EXIT=0" "${OUT_LOG}" 2>/dev/null; then
+            if [[ "${line}" == __WAIT_FOR__\ * ]]; then
+                wait_tok="${line#__WAIT_FOR__ }"
+                for _rw in $(seq 1 2600); do
+                    if [ -f "${OUT_LOG}" ] && grep -q "${wait_tok}" "${OUT_LOG}" 2>/dev/null; then
                         break
                     fi
                     sleep 0.2
                 done
+                sleep 0.1
                 continue
             fi
             if [ "${line}" = "__SEND_LIVE_CTRL_C__" ]; then
@@ -321,6 +329,7 @@ echo "FIRMLINK_DATA_OK" > /Users/m38_firmlink.txt
 echo "=== [M39-CHECK 7] POSIX TTY (/bin/stty -a), GOP /dev/ttyv0 & Native Apple /usr/sbin/sshd ==="
 /bin/stty -a
 echo "RXNU_TTYV0_GOP_VT100_OK" > /dev/ttyv0 && echo "TTYV0_WRITE_EXIT=$?"
+__WAIT_FOR__ TTYV0_WRITE_EXIT=0
 /usr/sbin/sshd -t -f /private/etc/ssh/sshd_config_rxnu && echo "APPLE_SSHD_CONFIG_HOSTKEY_OK=1"
 /usr/sbin/sshd -f /private/etc/ssh/sshd_config_rxnu && /bin/ps -ax | /usr/bin/grep sshd
 echo "=== [M40-CHECK 8] Mach-O LC_CODE_SIGNATURE (/usr/bin/codesign) & IOSurfaceRoot IORegistry ==="
@@ -348,6 +357,7 @@ echo "=== [M45-CHECK 11] PCIe VirtIO-GPU 2D VT-d Zero-Copy IOSurface Scanout & A
 /usr/bin/codesign -v -v /usr/local/bin/ls_amfi_signed 2>&1 && echo "M45_CODESIGN_VERIFY_EXIT=$?"
 /usr/bin/codesign -dv /usr/libexec/amfid 2>&1 | /usr/bin/head -n 6
 /usr/sbin/spctl --status 2>&1 && echo "M45_SPCTL_EXIT=$?"
+__WAIT_FOR__ M45_SPCTL_EXIT=0
 echo "=== [M46-CHECK 12] Native Apple logd (/usr/bin/log show), codesign_allocate + codesign -f -s -, nanosleep & Live Ctrl+C SIGINT on ping ==="
 /bin/sleep 0.1 && echo "M46_SLEEP_EXIT=$?"
 /bin/launchctl load /Library/RXNU/com.apple.logd.plist && /bin/launchctl list | /usr/bin/grep com.apple.logd
@@ -358,7 +368,13 @@ echo "=== [M46-CHECK 12] Native Apple logd (/usr/bin/log show), codesign_allocat
 /bin/cp /bin/echo /tmp/echo_m46 && /usr/bin/codesign_allocate -i /tmp/echo_m46 -a x86_64 1024 -o /tmp/echo_m46_alloc && echo "M46_CSALLOC_RUN_EXIT=$?"
 /usr/bin/codesign --remove-signature /tmp/echo_m46 && /usr/bin/codesign -f -s - /tmp/echo_m46 && /usr/bin/codesign -v -v /tmp/echo_m46 2>&1 && echo "M46_RESIGN_EXIT=$?"
 /tmp/echo_m46 RXNU_M46_RESIGNED_BIN_OK && echo "M46_RESIGN_EXEC_EXIT=$?"
-__WAIT_BEFORE_PING__
+__WAIT_FOR__ M46_RESIGN_EXEC_EXIT=0
+echo "=== [M47-CHECK 13] True 4-Core Hardware AP Ring 3 Concurrent User Execution & Native Apple /usr/bin/vm_stat ==="
+/usr/bin/vm_stat && echo "M47_VM_STAT_EXIT=$?"
+(/usr/bin/uname -m >/tmp/m47_0) & (/usr/bin/uname -s >/tmp/m47_1) & (/usr/bin/sw_vers -productVersion >/tmp/m47_2) & (/usr/bin/hostinfo >/tmp/m47_3) & wait
+/usr/sbin/sysctl hw.activecpu kern.smp_per_cpu_dispatches kern.smp_per_cpu_syscalls kern.smp_per_cpu_ticks
+echo "M47_SMP_4CORE_DONE=1"
+__WAIT_FOR__ M47_SMP_4CORE_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -464,6 +480,15 @@ GUEST_CMDS
         "M46_RESIGN_EXEC_EXIT=0" \
         "127.0.0.1 ping statistics" \
         "M46_PING_CTRL_C_RECOVERED_OK=1" \
+        "Mach Virtual Memory Statistics: (page size of 4096 bytes)" \
+        "Pages free:" \
+        "Pages copy-on-write:" \
+        "File-backed pages:" \
+        "M47_VM_STAT_EXIT=0" \
+        "hw.activecpu: 4" \
+        "kern.smp_per_cpu_dispatches: cpu0=[1-9].*cpu1=[1-9].*cpu2=[1-9].*cpu3=[1-9]" \
+        "kern.smp_per_cpu_syscalls: cpu0=[1-9].*cpu1=[1-9].*cpu2=[1-9].*cpu3=[1-9]" \
+        "M47_SMP_4CORE_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -490,7 +515,7 @@ GUEST_CMDS
         echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
-    echo "=== ALL V6..M46 LIVE LAUNCHD + LOGD + CODESIGN + CTRL-C + TLS 1.3 CHECKS VERIFIED! ==="
+    echo "=== ALL V6..M47 LIVE 4-CORE SMP + VM_STAT + LAUNCHD + LOGD + CODESIGN + CTRL-C + TLS 1.3 CHECKS VERIFIED! ==="
     exit 0
 fi
 

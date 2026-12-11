@@ -589,9 +589,7 @@ mod hw {
 
         let exit_code = enter_forked_ring3_raw();
 
-        if cpu == 0 {
-            stop_lapic_timer();
-        }
+        stop_lapic_timer();
         switch_cr3(prev_cr3);
         PER_CPU_NEST_DEPTH[cpu] = depth;
         PER_CPU_FXSAVE_SLOTS[cpu][depth] = prev_slot_fx;
@@ -651,9 +649,7 @@ mod hw {
         let rflags = if enable_interrupts { 0x202 } else { 0x002 };
         let exit_code = enter_ring3_raw(user_rip, user_rsp, arg0_rdi, arg1_rsi, arg2_rdx, rflags);
 
-        if cpu == 0 {
-            stop_lapic_timer();
-        }
+        stop_lapic_timer();
         switch_cr3(prev_cr3);
         PER_CPU_NEST_DEPTH[cpu] = depth;
         PER_CPU_FXSAVE_SLOTS[cpu][depth] = prev_slot_fx;

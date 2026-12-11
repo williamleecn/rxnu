@@ -22,15 +22,15 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::arch::{
-    current_syscall_user_gs_base, decode_xnu_syscall, register_page_fault_handler,
+    current_cpu_slot, current_syscall_user_gs_base, decode_xnu_syscall, register_page_fault_handler,
     register_preempt_timer_handler, register_syscall_handler, register_user_exception_handler,
-    run_mapped_ring3_process_with_cr3, PreemptDecision,
-    SavedRing3Context, SyscallAction, SyscallFrame, XnuSyscall,
+    PreemptDecision, SavedRing3Context, SyscallAction, SyscallFrame, XnuSyscall,
 };
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_hal::HalError;
 
+pub mod ap_preempt;
 pub mod smp_preempt;
 pub(crate) mod wait_sig;
 pub mod workq_sched;
@@ -113,22 +113,122 @@ pub struct SchedulerInner {
 }
 
 impl SchedulerInner {
+    #[inline]
+    pub(crate) fn active_idx(&self) -> usize {
+        if ap_preempt::is_ap_preempt_session_active() {
+            let slot_idx = ap_preempt::cpu_active_task_idx(current_cpu_slot());
+            if slot_idx < self.tasks.len() {
+                return slot_idx;
+            }
+        }
+        self.current_idx.min(self.tasks.len().saturating_sub(1))
+    }
+
+    #[inline]
+    pub(crate) fn set_active_idx(&mut self, next_idx: usize) {
+        let cpu = current_cpu_slot();
+        if ap_preempt::is_ap_preempt_session_active() {
+            ap_preempt::set_cpu_active_task_idx(cpu, next_idx);
+            if cpu == 0 {
+                self.current_idx = next_idx;
+            }
+        } else {
+            self.current_idx = next_idx;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_active_idx_on_current_cpu(&mut self) {
+        if ap_preempt::is_ap_preempt_session_active() {
+            ap_preempt::set_cpu_active_task_idx(current_cpu_slot(), usize::MAX);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ready_runnable_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| t.state == SchedProcState::Ready && !t.proc.task.is_suspended())
+            .count()
+    }
+
+    #[inline]
+    pub(crate) fn notify_idle_aps_if_ready(&self) {
+        if ap_preempt::is_ap_preempt_session_active() {
+            ap_preempt::wake_idle_aps_for_ready_count(self.ready_runnable_count());
+        }
+    }
+
+    pub(crate) fn has_other_active_or_timed_peers(&self, exclude_idx: usize) -> bool {
+        if self.earliest_workq_timer_deadline_ns().is_some() {
+            return true;
+        }
+        self.tasks.iter().enumerate().any(|(i, t)| {
+            i != exclude_idx
+                && (matches!(
+                    t.state,
+                    SchedProcState::Running
+                        | SchedProcState::Ready
+                        | SchedProcState::SleepingUntilNs(_)
+                        | SchedProcState::BlockedUlock {
+                            deadline_ns: Some(_),
+                            ..
+                        }
+                        | SchedProcState::BlockedSemaphore {
+                            deadline_ns: Some(_),
+                            ..
+                        }
+                        | SchedProcState::BlockedPsynch {
+                            is_cv: true,
+                            deadline_ns: Some(_),
+                            ..
+                        }
+                ))
+        })
+    }
+
+    pub(crate) fn switch_to_next_ready_or_park_cpu(&mut self, from_idx: usize) -> SyscallAction {
+        if ap_preempt::is_ap_preempt_session_active() {
+            self.wake_expired_sleepers(monotonic_ns());
+            let _ = self.pump_all_workqueues();
+            if let Some(next_idx) = self.next_ready_after(from_idx) {
+                self.set_active_idx(next_idx);
+                self.tasks[next_idx].state = SchedProcState::Running;
+                self.context_switches += 1;
+                self.notify_idle_aps_if_ready();
+                return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
+            }
+            self.clear_active_idx_on_current_cpu();
+            return SyscallAction::ExitRing3Session(0);
+        }
+        if let Some(next_idx) = self.next_ready_or_wake_sleeper_after(from_idx) {
+            self.set_active_idx(next_idx);
+            self.tasks[next_idx].state = SchedProcState::Running;
+            self.context_switches += 1;
+            return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
+        }
+        SyscallAction::ExitRing3Session(0)
+    }
+
     pub(crate) fn prune_inactive_exited_tasks(&mut self) {
         if !self.prune_exited || self.tasks.len() <= 1 {
             return;
         }
-        let cur_idx = self.current_idx;
+        let cur_idx = self.current_idx.min(self.tasks.len() - 1);
         let cur_cr3 = self.tasks[cur_idx].ctx.cr3_phys;
         let mut new_cur = cur_idx;
         let mut idx = 0usize;
         while idx < self.tasks.len() {
+            let t_cr3 = self.tasks[idx].ctx.cr3_phys;
             let can_drop = idx != new_cur
                 && matches!(self.tasks[idx].state, SchedProcState::Exited(_))
-                && self.tasks[idx].ctx.cr3_phys != cur_cr3;
+                && t_cr3 != cur_cr3
+                && !ap_preempt::is_idx_or_cr3_active_on_any_cpu(idx, t_cr3);
             if can_drop {
                 let dead_tid = self.tasks[idx].tid;
                 self.workq_pool.remove(&dead_tid);
                 self.tasks.remove(idx);
+                ap_preempt::adjust_active_indices_after_remove(idx);
                 if idx < new_cur {
                     new_cur -= 1;
                 }
@@ -140,9 +240,15 @@ impl SchedulerInner {
     }
 
     pub(crate) fn next_ready_after(&mut self, from: usize) -> Option<usize> {
-        self.smp_balancer
-            .select_next_ready_task(&self.tasks, from)
-            .map(|(idx, _cpu, _stole)| idx)
+        if ap_preempt::is_ap_preempt_session_active() {
+            self.smp_balancer
+                .select_next_ready_task_for_cpu(current_cpu_slot(), &self.tasks, from)
+                .map(|(idx, _cpu, _stole)| idx)
+        } else {
+            self.smp_balancer
+                .select_next_ready_task(&self.tasks, from)
+                .map(|(idx, _cpu, _stole)| idx)
+        }
     }
 
     pub(crate) fn wake_expired_sleepers(&mut self, now_ns: u64) {
@@ -226,7 +332,7 @@ impl SchedulerInner {
 
     fn activate_ready_task_with_signals(&mut self, next_idx: usize, prev_idx: usize) -> PreemptDecision {
         self.tasks[next_idx].state = SchedProcState::Running;
-        self.current_idx = next_idx;
+        self.set_active_idx(next_idx);
         if next_idx != prev_idx {
             self.context_switches += 1;
         }
@@ -327,22 +433,36 @@ impl SchedulerInner {
     }
 
     pub fn on_timer_tick(&mut self, interrupted_ctx: &SavedRing3Context) -> PreemptDecision {
+        let cpu = current_cpu_slot();
+        rxnu_hal::smp_tlb::record_cpu_preempt_tick(cpu);
         self.timer_ticks += 1;
-        update_global_commpage_preempt_ticks(self.timer_ticks);
-        pump_hw_network_io();
-        if let Some(first) = self.tasks.first() {
-            let _ = first.proc.vfs.poll_console_serial_rx();
+        if cpu == 0 {
+            update_global_commpage_preempt_ticks(self.timer_ticks);
+            pump_hw_network_io();
+            if let Some(first) = self.tasks.first() {
+                let _ = first.proc.vfs.poll_console_serial_rx();
+            }
+            self.prune_inactive_exited_tasks();
         }
 
         if self.tasks.is_empty() {
+            self.clear_active_idx_on_current_cpu();
             return PreemptDecision::FinishSchedulerLoop(0);
         }
-        self.prune_inactive_exited_tasks();
         let now_ns = monotonic_ns();
         self.wake_expired_sleepers(now_ns);
         let _ = self.pump_all_workqueues();
 
-        let cur = self.current_idx;
+        let cur = self.active_idx();
+        if matches!(self.tasks[cur].state, SchedProcState::Exited(_)) {
+            if let Some(next_idx) = self.next_ready_after(cur) {
+                let dec = self.activate_ready_task_with_signals(next_idx, cur);
+                self.notify_idle_aps_if_ready();
+                return dec;
+            }
+            self.clear_active_idx_on_current_cpu();
+            return PreemptDecision::FinishSchedulerLoop(0);
+        }
         if self.tasks[cur].state == SchedProcState::Running {
             let proc = Arc::clone(&self.tasks[cur].proc);
             let disp_opt = proc.signals.lock().take_next_disposition();
@@ -377,7 +497,13 @@ impl SchedulerInner {
         }
 
         if let Some(next_idx) = self.next_ready_after(cur) {
-            return self.activate_ready_task_with_signals(next_idx, cur);
+            let dec = self.activate_ready_task_with_signals(next_idx, cur);
+            self.notify_idle_aps_if_ready();
+            return dec;
+        }
+        if ap_preempt::is_ap_preempt_session_active() {
+            self.clear_active_idx_on_current_cpu();
+            return PreemptDecision::FinishSchedulerLoop(0);
         }
 
         if let Some((sleep_idx, deadline)) = self
@@ -439,12 +565,15 @@ impl SchedulerInner {
         PreemptDecision::FinishSchedulerLoop(0)
     }
 
-    pub(crate) fn terminate_current_entry(
+    pub(crate) fn record_task_exit_bookkeeping(
         &mut self,
+        cur: usize,
         raw_exit_or_neg_sig: i32,
         terminate_whole_proc: bool,
-    ) -> SyscallAction {
-        let cur = self.current_idx;
+    ) {
+        if self.tasks[cur].is_main_thread || terminate_whole_proc {
+            ap_preempt::record_last_main_exit_code(raw_exit_or_neg_sig as i64);
+        }
         let cur_tid = self.tasks[cur].tid;
         let pid = self.tasks[cur].proc.pid;
         let ppid = self.tasks[cur].proc.vfs.get_registered_ppid(pid);
@@ -523,9 +652,20 @@ impl SchedulerInner {
                 t.state = SchedProcState::Ready;
             }
         }
+    }
 
+    pub(crate) fn terminate_current_entry(
+        &mut self,
+        raw_exit_or_neg_sig: i32,
+        terminate_whole_proc: bool,
+    ) -> SyscallAction {
+        let cur = self.active_idx();
+        self.record_task_exit_bookkeeping(cur, raw_exit_or_neg_sig, terminate_whole_proc);
+        if ap_preempt::is_ap_preempt_session_active() {
+            return self.switch_to_next_ready_or_park_cpu(cur);
+        }
         if let Some(next_idx) = self.next_ready_or_wake_sleeper_after(cur) {
-            self.current_idx = next_idx;
+            self.set_active_idx(next_idx);
             self.tasks[next_idx].state = SchedProcState::Running;
             self.context_switches += 1;
             return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
@@ -557,11 +697,19 @@ fn preempt_page_fault_bridge(fault_va: u64, error_code: u64, cr3_phys: u64) -> b
         let Some(sched) = g.as_ref() else {
             return false;
         };
+        let cur = sched.active_idx();
         sched
             .tasks
-            .iter()
-            .find(|t| t.ctx.cr3_phys == cr3_phys)
+            .get(cur)
+            .filter(|t| t.ctx.cr3_phys == cr3_phys)
             .map(|t| Arc::clone(&t.proc))
+            .or_else(|| {
+                sched
+                    .tasks
+                    .iter()
+                    .find(|t| t.ctx.cr3_phys == cr3_phys)
+                    .map(|t| Arc::clone(&t.proc))
+            })
     };
     let Some(proc) = proc_opt else {
         return false;
@@ -575,17 +723,7 @@ fn preempt_timer_bridge(ctx: &SavedRing3Context) -> PreemptDecision {
     let Some(sched) = g.as_mut() else {
         return PreemptDecision::ContinueCurrent;
     };
-    let dec = sched.on_timer_tick(ctx);
-    if let PreemptDecision::SwitchTo(ref next_ctx) = dec {
-        if let Some(pos) = sched.tasks.iter().position(|t| {
-            t.state == SchedProcState::Running
-                && t.ctx.cr3_phys == next_ctx.cr3_phys
-                && t.ctx.rsp == next_ctx.rsp
-        }) {
-            sched.current_idx = pos;
-        }
-    }
-    dec
+    sched.on_timer_tick(ctx)
 }
 
 mod syscall_bridge;
@@ -625,7 +763,7 @@ fn run_preemptive_processes_inner(
     }
 
     let mut tasks = Vec::with_capacity(ready_list.len());
-    for (idx, (proc, launch)) in ready_list.into_iter().enumerate() {
+    for (proc, launch) in ready_list.into_iter() {
         router.mig_server_ref().register_task(&proc.task);
         let cr3 = proc.cr3_phys();
         let tid = ((proc.pid as u64) << 16) | 1;
@@ -640,11 +778,7 @@ fn run_preemptive_processes_inner(
             tid,
             is_main_thread: true,
             ctx,
-            state: if idx == 0 {
-                SchedProcState::Running
-            } else {
-                SchedProcState::Ready
-            },
+            state: SchedProcState::Ready,
             preemptions_taken: 0,
             syscalls_made: 0,
             io_wait_deadline_ns: None,
@@ -652,7 +786,6 @@ fn run_preemptive_processes_inner(
         });
     }
 
-    let first_ctx = tasks[0].ctx;
     update_global_commpage_preempt_ticks(0);
 
     *GLOBAL_PREEMPT_SCHED.lock() = Some(SchedulerInner {
@@ -672,15 +805,8 @@ fn run_preemptive_processes_inner(
     register_user_exception_handler(Some(preempt_user_exception_bridge));
     register_syscall_handler(preempt_syscall_bridge);
     register_preempt_timer_handler(Some(preempt_timer_bridge));
-    rxnu_hal::apic::start_lapic_periodic_timer(lapic_initial_count);
 
-    let run_res = run_mapped_ring3_process_with_cr3(
-        first_ctx.rip,
-        first_ctx.rsp,
-        first_ctx.rdi,
-        first_ctx.cr3_phys,
-        true,
-    );
+    let run_res = ap_preempt::bsp_preempt_supervisor_loop(lapic_initial_count);
 
     rxnu_hal::apic::stop_lapic_timer();
     register_preempt_timer_handler(None);

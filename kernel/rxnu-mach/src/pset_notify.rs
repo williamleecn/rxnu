@@ -897,4 +897,15 @@ impl IpcSpace {
         port.mk_timer_deadline_ns.store(0, Ordering::Release);
         self.destruct_port(name, 0)
     }
+
+    pub fn next_mk_timer_deadline_ns(&self) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        for entry in self.slots.iter().filter_map(|s| s.entry.as_deref()) {
+            let dl = entry.port.mk_timer_deadline_ns.load(Ordering::Acquire);
+            if dl > 0 && entry.port.is_active() {
+                earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
+            }
+        }
+        earliest
+    }
 }

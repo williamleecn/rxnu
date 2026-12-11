@@ -224,6 +224,34 @@ impl SharedFilePageCache {
 static GLOBAL_FILE_PAGE_CACHE: IrqSpinLock<SharedFilePageCache> =
     IrqSpinLock::new(SharedFilePageCache::new());
 
+static GLOBAL_VM_DEMAND_FAULTS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_VM_COW_FAULTS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_VM_FILE_FAULTS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn record_global_demand_fault() {
+    GLOBAL_VM_DEMAND_FAULTS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_global_cow_fault() {
+    GLOBAL_VM_COW_FAULTS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_global_file_fault() {
+    GLOBAL_VM_FILE_FAULTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Returns `(demand_zero_faults, cow_faults, file_pageins)` resolved across all tasks since boot.
+pub fn global_vm_fault_stats() -> (u64, u64, u64) {
+    (
+        GLOBAL_VM_DEMAND_FAULTS.load(Ordering::Acquire),
+        GLOBAL_VM_COW_FAULTS.load(Ordering::Acquire),
+        GLOBAL_VM_FILE_FAULTS.load(Ordering::Acquire),
+    )
+}
+
 /// Returns `(cached_page_count, cache_hits, cache_misses)` of the global cross-`CR3` file page cache.
 pub fn global_page_cache_stats() -> (usize, u64, u64) {
     let g = GLOBAL_FILE_PAGE_CACHE.lock();

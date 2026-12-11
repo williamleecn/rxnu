@@ -1,12 +1,5 @@
-//! Stage M36 (`v6.1.0`) — Unified 4-Core Per-CPU Preemptive RunQueue & Work-Stealing Load Balancer
-//! (`xnu/osfmk/kern/sched_prim.c` Per-Processor RunQueue + Work-Stealing Rebalance).
-//!
-//! Unifies `SchedulerInner` (`GLOBAL_PREEMPT_SCHED`) with RXNU's `MAX_SMP_CPUS` per-core run-queue model:
-//! - Distributes spawned processes, `bsdthread_create` pthreads, and `workq` workers across `0..online_cpus`.
-//! - Maintains per-CPU ready deques (`[VecDeque<u64>; MAX_SMP_CPUS]` keyed by `tid`), popping waiting peers in O(1)
-//!   from the front of `active_cpu` and stealing from the tail of the busiest remote core when `active_cpu` drains.
-//! - Prevents self-stealing of the just-preempted `from_idx` whenever any peer task (`idx != from_idx`) is `Ready`.
-//! - Records per-CPU Ring 3 dispatch counts, work-steal migrations, and thread CPU affinity (`record_thread_cpu`).
+//! Stage M36 (`v6.1.0`) & Stage M47 (`v8.2.0`) — Unified 4-Core Per-CPU Preemptive RunQueue
+//! & Hardware AP Work-Stealing Load Balancer (`xnu/osfmk/kern/sched_prim.c`).
 
 use crate::sched::{SchedProcState, ScheduledProcess};
 use alloc::collections::VecDeque;
@@ -63,13 +56,12 @@ impl SmpPreemptBalancer {
         slot
     }
 
-    /// Synchronizes per-CPU ready deques with `tasks` and selects the next `Ready` task index (`Some((idx, cpu, stole))`):
-    /// 1. Enqueues all `Ready` waiting peers (`idx != from_idx`) in round-robin order starting after `from_idx`.
-    /// 2. Pops `Ready` peers from the front of `local_cpu`'s deque (`O(1)` cache-warm fast path).
-    /// 3. If `local_cpu` has no ready peer, steals from the tail of the busiest remote core (`work_steals += 1`).
-    /// 4. Falls back to `from_idx` only when no other peer task (`idx != from_idx`) is runnable.
-    pub fn select_next_ready_task(
+    /// Hardware CPU-slot-aware run-queue selection (`local_cpu_raw` from `SIDT` `0..online_cpus`).
+    /// When `from_idx >= tasks.len()` (idle CPU claiming work from Ring 0), all `0..tasks.len()`
+    /// `Ready` tasks are eligible immediately.
+    pub fn select_next_ready_task_for_cpu(
         &mut self,
+        local_cpu_raw: usize,
         tasks: &[ScheduledProcess],
         from_idx: usize,
     ) -> Option<(usize, usize, bool)> {
@@ -77,29 +69,38 @@ impl SmpPreemptBalancer {
         if n == 0 {
             return None;
         }
-        let base = if from_idx < n { from_idx } else { 0 };
-        for offset in 1..n {
-            let idx = (base + offset) % n;
-            let t = &tasks[idx];
-            if t.state == SchedProcState::Ready && !t.proc.task.is_suspended() {
-                let cpu = self.task_home_cpu(t);
-                if !self.ready_deques[cpu].contains(&t.tid) {
-                    self.ready_deques[cpu].push_back(t.tid);
+        let local_cpu = local_cpu_raw % self.online_cpus;
+        let has_from = from_idx < n;
+        if has_from {
+            for offset in 1..n {
+                let idx = (from_idx + offset) % n;
+                let t = &tasks[idx];
+                if t.state == SchedProcState::Ready && !t.proc.task.is_suspended() {
+                    let cpu = self.task_home_cpu(t);
+                    if !self.ready_deques[cpu].contains(&t.tid) {
+                        self.ready_deques[cpu].push_back(t.tid);
+                    }
+                }
+            }
+        } else {
+            for t in tasks {
+                if t.state == SchedProcState::Ready && !t.proc.task.is_suspended() {
+                    let cpu = self.task_home_cpu(t);
+                    if !self.ready_deques[cpu].contains(&t.tid) {
+                        self.ready_deques[cpu].push_back(t.tid);
+                    }
                 }
             }
         }
 
-        let local_cpu = self.virtual_cpu_cursor % self.online_cpus;
-        self.virtual_cpu_cursor = (self.virtual_cpu_cursor + 1) % self.online_cpus;
-
-        // 1. Try local core's deque front first (excluding `from_idx` so waiting peers never starve)
+        // 1. Try local core's deque front first (excluding `from_idx` when peers exist)
         let local_len = self.ready_deques[local_cpu].len();
         for _ in 0..local_len {
             if let Some(tid) = self.ready_deques[local_cpu].pop_front() {
                 if let Some(pos) = tasks.iter().position(|t| {
                     t.tid == tid && t.state == SchedProcState::Ready && !t.proc.task.is_suspended()
                 }) {
-                    if pos == from_idx && n > 1 {
+                    if has_from && pos == from_idx && n > 1 {
                         continue;
                     }
                     self.per_cpu_dispatches[local_cpu] += 1;
@@ -127,7 +128,7 @@ impl SmpPreemptBalancer {
                             && t.state == SchedProcState::Ready
                             && !t.proc.task.is_suspended()
                     }) {
-                        if pos == from_idx && n > 1 {
+                        if has_from && pos == from_idx && n > 1 {
                             continue;
                         }
                         self.work_steals += 1;
@@ -146,7 +147,7 @@ impl SmpPreemptBalancer {
                 if let Some(pos) = tasks.iter().position(|t| {
                     t.tid == tid && t.state == SchedProcState::Ready && !t.proc.task.is_suspended()
                 }) {
-                    if pos == from_idx && n > 1 {
+                    if has_from && pos == from_idx && n > 1 {
                         continue;
                     }
                     self.work_steals += 1;
@@ -158,7 +159,7 @@ impl SmpPreemptBalancer {
         }
 
         // 4. No waiting peer is runnable: continue `from_idx` if it is still `Ready`
-        if from_idx < n {
+        if has_from {
             let ft = &tasks[from_idx];
             if ft.state == SchedProcState::Ready && !ft.proc.task.is_suspended() {
                 let home = self.task_home_cpu(ft);
@@ -173,6 +174,17 @@ impl SmpPreemptBalancer {
         }
 
         None
+    }
+
+    /// Virtual round-robin CPU selector used in host unit tests when hardware AP session is inactive.
+    pub fn select_next_ready_task(
+        &mut self,
+        tasks: &[ScheduledProcess],
+        from_idx: usize,
+    ) -> Option<(usize, usize, bool)> {
+        let local_cpu = self.virtual_cpu_cursor % self.online_cpus;
+        self.virtual_cpu_cursor = (self.virtual_cpu_cursor + 1) % self.online_cpus;
+        self.select_next_ready_task_for_cpu(local_cpu, tasks, from_idx)
     }
 
     #[inline]

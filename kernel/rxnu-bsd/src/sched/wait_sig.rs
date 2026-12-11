@@ -95,7 +95,7 @@ pub(super) fn preempt_user_exception_bridge(
     let Some(sched) = g.as_mut() else {
         return UserExceptionAction::Unhandled;
     };
-    let cur = sched.current_idx;
+    let cur = sched.active_idx();
     if cur >= sched.tasks.len() {
         return UserExceptionAction::Unhandled;
     }
@@ -226,7 +226,7 @@ pub(super) fn handle_nanosleep_or_semwait_syscall(
             return SyscallAction::ReturnToUser(0);
         };
         sched.stats.bsd_syscalls += 1;
-        let cur = sched.current_idx;
+        let cur = sched.active_idx();
         sched.tasks[cur].syscalls_made += 1;
         Arc::clone(&sched.tasks[cur].proc)
     };
@@ -274,12 +274,17 @@ pub(super) fn handle_nanosleep_or_semwait_syscall(
     {
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
         if let Some(sched) = g.as_mut() {
-            let cur = sched.current_idx;
-            if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
+            let cur = sched.active_idx();
+            if ap_preempt::is_ap_preempt_session_active() {
                 sched.tasks[cur].ctx = saved;
                 sched.tasks[cur].sleep_is_post_syscall = true;
                 sched.tasks[cur].state = SchedProcState::SleepingUntilNs(deadline);
-                sched.current_idx = next_idx;
+                return sched.switch_to_next_ready_or_park_cpu(cur);
+            } else if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
+                sched.tasks[cur].ctx = saved;
+                sched.tasks[cur].sleep_is_post_syscall = true;
+                sched.tasks[cur].state = SchedProcState::SleepingUntilNs(deadline);
+                sched.set_active_idx(next_idx);
                 sched.tasks[next_idx].state = SchedProcState::Running;
                 sched.context_switches += 1;
                 return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
@@ -329,12 +334,18 @@ pub(super) fn suspend_or_short_spin_restart(
     {
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
         if let Some(sched) = g.as_mut() {
-            let cur = sched.current_idx;
+            let cur = sched.active_idx();
+            if ap_preempt::is_ap_preempt_session_active() {
+                sched.tasks[cur].ctx = restart_ctx;
+                sched.tasks[cur].sleep_is_post_syscall = false;
+                sched.tasks[cur].state = SchedProcState::SleepingUntilNs(wake_at);
+                return sched.switch_to_next_ready_or_park_cpu(cur);
+            }
             if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
                 sched.tasks[cur].ctx = restart_ctx;
                 sched.tasks[cur].sleep_is_post_syscall = false;
                 sched.tasks[cur].state = SchedProcState::SleepingUntilNs(wake_at);
-                sched.current_idx = next_idx;
+                sched.set_active_idx(next_idx);
                 sched.tasks[next_idx].state = SchedProcState::Running;
                 sched.context_switches += 1;
                 return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
@@ -344,6 +355,36 @@ pub(super) fn suspend_or_short_spin_restart(
     }
     let _ = sleep_until_deadline_or_signal(wake_at, proc);
     SyscallAction::SwitchToRing3Context(restart_ctx)
+}
+
+/// Attempts to block `cur` into `blocked_state` with `saved_ctx` and switch/park CPU; returns `None`
+/// if in a single-threaded non-AP session with zero runnable/sleeping peers (restoring `Running`).
+fn try_block_task_or_restore(
+    sched: &mut SchedulerInner,
+    cur: usize,
+    saved_ctx: SavedRing3Context,
+    blocked_state: SchedProcState,
+    has_deadline: bool,
+) -> Option<SyscallAction> {
+    if ap_preempt::is_ap_preempt_session_active()
+        && (has_deadline || sched.has_other_active_or_timed_peers(cur))
+    {
+        sched.tasks[cur].ctx = saved_ctx;
+        sched.tasks[cur].state = blocked_state;
+        return Some(sched.switch_to_next_ready_or_park_cpu(cur));
+    }
+    let prev_ctx = sched.tasks[cur].ctx;
+    sched.tasks[cur].ctx = saved_ctx;
+    sched.tasks[cur].state = blocked_state;
+    if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
+        sched.set_active_idx(next_idx);
+        sched.tasks[next_idx].state = SchedProcState::Running;
+        sched.context_switches += 1;
+        return Some(SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx));
+    }
+    sched.tasks[cur].ctx = prev_ctx;
+    sched.tasks[cur].state = SchedProcState::Running;
+    None
 }
 
 fn count_ulock_waiters(sched: &SchedulerInner, key: u64) -> usize {
@@ -361,7 +402,7 @@ pub(super) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
             return SyscallAction::ReturnBsdError(Errno::Esrch.code());
         };
         sched.stats.bsd_syscalls += 1;
-        let cur = sched.current_idx;
+        let cur = sched.active_idx();
         sched.tasks[cur].syscalls_made += 1;
         Arc::clone(&sched.tasks[cur].proc)
     };
@@ -371,31 +412,25 @@ pub(super) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
     let uaddr = frame.arg1_rsi;
     let key = resolve_ulock_key(&proc, op_flags, uaddr);
 
-    let matched = if op == 4 || op == 5 {
-        let cur_qword = match proc.task.vm.lock().read_user_bytes(uaddr, 8) {
-            Ok(b) => u64::from_le_bytes(b.try_into().unwrap()),
-            Err(_) => {
-                return if no_errno {
-                    SyscallAction::ReturnToUser(-(Errno::Efault.code() as i64))
-                } else {
-                    SyscallAction::ReturnBsdError(Errno::Efault.code())
-                };
-            }
-        };
-        cur_qword == frame.arg2_rdx
-    } else {
-        let expected = frame.arg2_rdx as u32;
-        let cur_word = match proc.task.vm.lock().read_user_bytes(uaddr, 4) {
-            Ok(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            Err(_) => {
-                return if no_errno {
-                    SyscallAction::ReturnToUser(-(Errno::Efault.code() as i64))
-                } else {
-                    SyscallAction::ReturnBsdError(Errno::Efault.code())
-                };
-            }
-        };
-        cur_word == expected
+    let check_ulock = || -> Result<bool, Errno> {
+        let mut vm = proc.task.vm.lock();
+        if op == 4 || op == 5 {
+            let b = vm.read_user_bytes(uaddr, 8).map_err(|_| Errno::Efault)?;
+            Ok(u64::from_le_bytes(b.try_into().unwrap()) == frame.arg2_rdx)
+        } else {
+            let b = vm.read_user_bytes(uaddr, 4).map_err(|_| Errno::Efault)?;
+            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == (frame.arg2_rdx as u32))
+        }
+    };
+    let matched = match check_ulock() {
+        Ok(m) => m,
+        Err(e) => {
+            return if no_errno {
+                SyscallAction::ReturnToUser(-(e.code() as i64))
+            } else {
+                SyscallAction::ReturnBsdError(e.code())
+            };
+        }
     };
 
     if !matched {
@@ -428,22 +463,15 @@ pub(super) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
     let Some(sched) = g.as_mut() else {
         return SyscallAction::ReturnToUser(0);
     };
-    let cur = sched.current_idx;
-    let prev_ctx = sched.tasks[cur].ctx;
-    sched.tasks[cur].ctx = saved;
-    sched.tasks[cur].state = SchedProcState::BlockedUlock {
-        key,
-        deadline_ns,
-        no_errno,
-    };
-    if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
-        sched.current_idx = next_idx;
-        sched.tasks[next_idx].state = SchedProcState::Running;
-        sched.context_switches += 1;
-        return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
+    let still_matched = check_ulock().unwrap_or(false);
+    if !still_matched {
+        return SyscallAction::ReturnToUser(count_ulock_waiters(sched, key) as i64);
     }
-    sched.tasks[cur].ctx = prev_ctx;
-    sched.tasks[cur].state = SchedProcState::Running;
+    let cur = sched.active_idx();
+    let st = SchedProcState::BlockedUlock { key, deadline_ns, no_errno };
+    if let Some(act) = try_block_task_or_restore(sched, cur, saved, st, deadline_ns.is_some()) {
+        return act;
+    }
     let rem = count_ulock_waiters(sched, key);
     SyscallAction::ReturnToUser(rem as i64)
 }
@@ -455,7 +483,7 @@ pub(super) fn handle_ulock_wake(frame: &SyscallFrame) -> SyscallAction {
             return SyscallAction::ReturnBsdError(Errno::Esrch.code());
         };
         sched.stats.bsd_syscalls += 1;
-        let cur = sched.current_idx;
+        let cur = sched.active_idx();
         sched.tasks[cur].syscalls_made += 1;
         Arc::clone(&sched.tasks[cur].proc)
     };
@@ -525,6 +553,7 @@ pub(super) fn handle_ulock_wake(frame: &SyscallFrame) -> SyscallAction {
                 SyscallAction::ReturnBsdError(Errno::Enoent.code())
             };
         }
+        sched.notify_idle_aps_if_ready();
         return SyscallAction::ReturnToUser(0);
     }
 
@@ -539,6 +568,7 @@ pub(super) fn handle_ulock_wake(frame: &SyscallFrame) -> SyscallAction {
             }
         }
     }
+    sched.notify_idle_aps_if_ready();
     SyscallAction::ReturnToUser(0)
 }
 
@@ -584,6 +614,7 @@ fn signal_one_or_all_semaphore_locked(
         }
     }
     let _ = sched.pump_all_workqueues();
+    sched.notify_idle_aps_if_ready();
     0
 }
 
@@ -647,7 +678,9 @@ fn drop_and_wake_psynch_mutex_locked(
             woke_any = true;
         }
     }
-    if !woke_any {
+    if woke_any {
+        sched.notify_idle_aps_if_ready();
+    } else {
         proc.psynch.record_prepost(uaddr);
     }
     bits
@@ -660,7 +693,7 @@ pub(super) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
             return SyscallAction::ReturnToUser(0);
         };
         sched.stats.bsd_syscalls += 1;
-        let cur = sched.current_idx;
+        let cur = sched.active_idx();
         sched.tasks[cur].syscalls_made += 1;
         (Arc::clone(&sched.tasks[cur].proc), sched.tasks[cur].tid)
     };
@@ -670,34 +703,24 @@ pub(super) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
             let uaddr = frame.arg0_rdi;
             let mgen = frame.arg1_rsi as u32;
             let ugen = frame.arg2_rdx as u32;
+            let gs_now = current_syscall_user_gs_base();
+            let cr3 = proc.cr3_phys();
+            let mut g = GLOBAL_PREEMPT_SCHED.lock();
             let (should_block, bits) = proc.psynch.enqueue_mutex_waiter(uaddr, mgen, ugen, tid);
             if !should_block {
                 return SyscallAction::ReturnToUser(bits as i64);
             }
-            let gs_now = current_syscall_user_gs_base();
-            let saved = frame.to_saved_ring3_context(bits as u64, proc.cr3_phys(), gs_now);
-            let mut g = GLOBAL_PREEMPT_SCHED.lock();
             let Some(sched) = g.as_mut() else {
                 proc.psynch.remove_waiter(uaddr, tid);
                 return SyscallAction::ReturnToUser(bits as i64);
             };
-            let cur = sched.current_idx;
-            let prev_ctx = sched.tasks[cur].ctx;
-            sched.tasks[cur].ctx = saved;
-            sched.tasks[cur].state = SchedProcState::BlockedPsynch {
-                is_cv: false,
-                uaddr,
-                deadline_ns: None,
-            };
-            if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
-                sched.current_idx = next_idx;
-                sched.tasks[next_idx].state = SchedProcState::Running;
-                sched.context_switches += 1;
-                return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
+            let saved = frame.to_saved_ring3_context(bits as u64, cr3, gs_now);
+            let cur = sched.active_idx();
+            let st = SchedProcState::BlockedPsynch { is_cv: false, uaddr, deadline_ns: None };
+            if let Some(act) = try_block_task_or_restore(sched, cur, saved, st, false) {
+                return act;
             }
             proc.psynch.remove_waiter(uaddr, tid);
-            sched.tasks[cur].ctx = prev_ctx;
-            sched.tasks[cur].state = SchedProcState::Running;
             SyscallAction::ReturnToUser(bits as i64)
         }
         SYS_PSYNCH_MUTEXDROP => {
@@ -767,6 +790,7 @@ pub(super) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
                 proc.psynch.record_prepost(cv_uaddr);
                 SyscallAction::ReturnToUser(0)
             } else {
+                sched.notify_idle_aps_if_ready();
                 SyscallAction::ReturnToUser((woken * KWQ_CV_WOKE_THREAD) as i64)
             }
         }
@@ -782,9 +806,6 @@ pub(super) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
                 } else {
                     let _ = proc.psynch.mutex_drop(npmtx, mgen, ugen);
                 }
-            }
-            if proc.psynch.cv_wait(cv_uaddr, tid) {
-                return SyscallAction::ReturnToUser(PTHRW_INC as i64);
             }
             let (sec, nsec_masked) = if frame.user_rsp >= 0x1000 {
                 proc.task
@@ -812,27 +833,19 @@ pub(super) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
             let gs_now = current_syscall_user_gs_base();
             let saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), gs_now);
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
+            if proc.psynch.cv_wait(cv_uaddr, tid) {
+                return SyscallAction::ReturnToUser(PTHRW_INC as i64);
+            }
             let Some(sched) = g.as_mut() else {
                 proc.psynch.remove_waiter(cv_uaddr, tid);
                 return SyscallAction::ReturnToUser(PTHRW_INC as i64);
             };
-            let cur = sched.current_idx;
-            let prev_ctx = sched.tasks[cur].ctx;
-            sched.tasks[cur].ctx = saved;
-            sched.tasks[cur].state = SchedProcState::BlockedPsynch {
-                is_cv: true,
-                uaddr: cv_uaddr,
-                deadline_ns,
-            };
-            if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
-                sched.current_idx = next_idx;
-                sched.tasks[next_idx].state = SchedProcState::Running;
-                sched.context_switches += 1;
-                return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
+            let cur = sched.active_idx();
+            let st = SchedProcState::BlockedPsynch { is_cv: true, uaddr: cv_uaddr, deadline_ns };
+            if let Some(act) = try_block_task_or_restore(sched, cur, saved, st, deadline_ns.is_some()) {
+                return act;
             }
             proc.psynch.remove_waiter(cv_uaddr, tid);
-            sched.tasks[cur].ctx = prev_ctx;
-            sched.tasks[cur].state = SchedProcState::Running;
             if let Some(dl) = deadline_ns {
                 drop(g);
                 let _ = sleep_until_deadline_or_signal(dl, &proc);
@@ -858,7 +871,7 @@ pub(super) fn handle_mach_semaphore_trap(num: u32, frame: &SyscallFrame) -> Sysc
             return SyscallAction::ReturnToUser(0);
         };
         sched.stats.mach_traps += 1;
-        let cur = sched.current_idx;
+        let cur = sched.active_idx();
         sched.tasks[cur].syscalls_made += 1;
         Arc::clone(&sched.tasks[cur].proc)
     };
@@ -941,19 +954,13 @@ pub(super) fn handle_mach_semaphore_trap(num: u32, frame: &SyscallFrame) -> Sysc
             if let Ok(true) = sem.try_acquire() {
                 return SyscallAction::ReturnToUser(0);
             }
-            let cur = sched.current_idx;
+            let cur = sched.active_idx();
             let prev_ctx = sched.tasks[cur].ctx;
-            sched.tasks[cur].ctx = saved;
-            sched.tasks[cur].state = SchedProcState::BlockedSemaphore {
-                sem_kuid: sem.kuid(),
-                deadline_ns,
-            };
-            if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
-                sched.current_idx = next_idx;
-                sched.tasks[next_idx].state = SchedProcState::Running;
-                sched.context_switches += 1;
-                return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
+            let st = SchedProcState::BlockedSemaphore { sem_kuid: sem.kuid(), deadline_ns };
+            if let Some(act) = try_block_task_or_restore(sched, cur, saved, st, deadline_ns.is_some()) {
+                return act;
             }
+            sched.tasks[cur].state = st;
             while let Some(dl) = sched.earliest_workq_timer_deadline_ns() {
                 while monotonic_ns() < dl {
                     crate::vfs::pump_hw_network_io();
@@ -966,7 +973,7 @@ pub(super) fn handle_mach_semaphore_trap(num: u32, frame: &SyscallFrame) -> Sysc
                 sched.wake_expired_sleepers(monotonic_ns());
                 let _ = sched.pump_all_workqueues();
                 if let Some(next_idx) = sched.next_ready_after(cur) {
-                    sched.current_idx = next_idx;
+                    sched.set_active_idx(next_idx);
                     sched.tasks[next_idx].state = SchedProcState::Running;
                     sched.context_switches += 1;
                     return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);

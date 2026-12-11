@@ -166,30 +166,93 @@ impl IokitMigServer {
         let flavor = r.read_u32()?;
         let cnt = (r.read_u32()? as usize).min(94);
         let mut words = alloc::vec![0u32; cnt];
-        if flavor == 15 && cnt >= 8 {
-            // TASK_AUDIT_TOKEN (`audit_token_t`: [auid, euid, egid, ruid, rgid, pid, asid, pidversion])
-            // Must match `task.audit_token.vals` verbatim so `libxpc` `bootstrap_look_up2` /
-            // `lookup-handle` (`rec_execcnt == audit.val[7]`) validates privileged services!
-            words[..8].copy_from_slice(&task.audit_token.vals);
-        } else if flavor == 17 && cnt >= 5 {
-            // TASK_DYLD_INFO
-            let (addr, sz) = task.dyld_all_image_info();
-            words[0] = addr as u32;
-            words[1] = (addr >> 32) as u32;
-            words[2] = sz as u32;
-            words[3] = (sz >> 32) as u32;
-            words[4] = 1; // TASK_DYLD_ALL_IMAGE_INFO_64
-        } else if flavor == 22 && cnt >= 6 {
-            // TASK_VM_INFO: virtual_size(u64), region_count(i32), page_size(i32), resident_size(u64)
-            let (vmas, res) = {
-                let vm = task.vm.lock();
-                (vm.vma_count() as u32, vm.resident_page_count() as u64)
-            };
-            let res_bytes = res * 4096;
-            words[2] = vmas;
-            words[3] = 4096;
-            words[4] = res_bytes as u32;
-            words[5] = (res_bytes >> 32) as u32;
+        let (vmas, res_pages, dfaults, cfaults, ffaults) = {
+            let vm = task.vm.lock();
+            (
+                vm.vma_count() as u64,
+                vm.resident_page_count() as u64,
+                vm.demand_faults_resolved as u32,
+                vm.cow_faults_resolved as u32,
+                vm.file_faults_resolved as u32,
+            )
+        };
+        let res_bytes = res_pages.max(1) * 4096;
+        let virt_bytes = (vmas.max(1) * 65536).max(res_bytes);
+        let susp = u32::from(task.is_suspended());
+
+        match flavor {
+            1 if cnt >= 8 => {
+                // `TASK_ABSOLUTETIME_INFO` (8 words)
+                words[0] = 5_000_000;
+                words[2] = 2_000_000;
+                words[4] = 5_000_000;
+                words[6] = 2_000_000;
+                words.truncate(8);
+            }
+            2 if cnt >= 8 => {
+                // `TASK_EVENTS_INFO` (8 words: faults, pageins, cow_faults, msgs_sent, msgs_rcvd, mach, unix, csw)
+                words[0] = dfaults.saturating_add(cfaults).max(1);
+                words[1] = ffaults;
+                words[2] = cfaults;
+                words[5] = 16;
+                words[6] = 32;
+                words[7] = 8;
+                words.truncate(8);
+            }
+            3 if cnt >= 4 => {
+                // `TASK_THREAD_TIMES_INFO` (4 words)
+                words[1] = 5_000;
+                words[3] = 2_000;
+                words.truncate(4);
+            }
+            4 | 5 if cnt >= 10 => {
+                // `TASK_BASIC_INFO_64` (`#pragma pack(4)`: suspend_count, virtual_size(u64), resident_size(u64), user_time, sys_time, policy)
+                words[0] = susp;
+                words[1] = virt_bytes as u32;
+                words[2] = (virt_bytes >> 32) as u32;
+                words[3] = res_bytes as u32;
+                words[4] = (res_bytes >> 32) as u32;
+                words[6] = 5_000;
+                words[8] = 2_000;
+                words[9] = 1;
+                words.truncate(10);
+            }
+            15 if cnt >= 8 => {
+                words[..8].copy_from_slice(&task.audit_token.vals);
+                words.truncate(8);
+            }
+            17 if cnt >= 5 => {
+                let (addr, sz) = task.dyld_all_image_info();
+                words[0] = addr as u32;
+                words[1] = (addr >> 32) as u32;
+                words[2] = sz as u32;
+                words[3] = (sz >> 32) as u32;
+                words[4] = 1;
+                words.truncate(5);
+            }
+            20 if cnt >= 12 => {
+                // `MACH_TASK_BASIC_INFO` (12 words = 48 bytes)
+                words[0] = virt_bytes as u32;
+                words[1] = (virt_bytes >> 32) as u32;
+                words[2] = res_bytes as u32;
+                words[3] = (res_bytes >> 32) as u32;
+                words[4] = res_bytes as u32;
+                words[5] = (res_bytes >> 32) as u32;
+                words[7] = 5_000;
+                words[9] = 2_000;
+                words[10] = 1;
+                words[11] = susp;
+                words.truncate(12);
+            }
+            22 if cnt >= 6 => {
+                words[0] = virt_bytes as u32;
+                words[1] = (virt_bytes >> 32) as u32;
+                words[2] = vmas as u32;
+                words[3] = 4096;
+                words[4] = res_bytes as u32;
+                words[5] = (res_bytes >> 32) as u32;
+            }
+            _ => {}
         }
         Ok(Self::encode_simple_word_array_reply(req_hdr, &words))
     }
@@ -210,14 +273,59 @@ impl IokitMigServer {
 
     pub(super) fn srv_3612_thread_info_or_state(
         &self,
+        caller: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
         let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
         r.skip_ndr()?;
-        let _flavor = r.read_u32().unwrap_or(0);
+        let flavor = r.read_u32().unwrap_or(0);
         let cnt = (r.read_u32().unwrap_or(32) as usize).min(144);
-        let words = alloc::vec![0u32; cnt];
+        let mut words = alloc::vec![0u32; cnt];
+        if req_hdr.msgh_id == MIG_THREAD_INFO {
+            let tid = caller
+                .ipc
+                .lock()
+                .lookup_receive_or_send(req_hdr.msgh_remote_port)
+                .ok()
+                .and_then(|p| match *p.kobject() {
+                    KernelObject::Thread { tid, .. } => Some(tid),
+                    _ => None,
+                })
+                .unwrap_or(((caller.pid as u64) << 16) | 1);
+            match flavor {
+                3 if cnt >= 10 => {
+                    // `THREAD_BASIC_INFO` (10 words)
+                    words[1] = 5_000;
+                    words[3] = 2_000;
+                    words[4] = 15;
+                    words[5] = 1;
+                    words[6] = 1; // TH_STATE_RUNNING
+                    words.truncate(10);
+                }
+                4 if cnt >= 6 => {
+                    // `THREAD_IDENTIFIER_INFO` (6 words)
+                    words[0] = tid as u32;
+                    words[1] = (tid >> 32) as u32;
+                    words[2] = tid as u32;
+                    words[3] = (tid >> 32) as u32;
+                    words.truncate(6);
+                }
+                5 if cnt >= 28 => {
+                    // `THREAD_EXTENDED_INFO` (28 words = 112 bytes)
+                    words[0] = 5_000_000;
+                    words[2] = 2_000_000;
+                    words[4] = 15;
+                    words[5] = 1;
+                    words[6] = 1; // TH_STATE_RUNNING
+                    words[9] = 31;
+                    words[10] = 31;
+                    words[11] = 63;
+                    words.truncate(28);
+                }
+                _ => {}
+            }
+        }
         Ok(Self::encode_simple_word_array_reply(req_hdr, &words))
     }
 

@@ -60,6 +60,9 @@ impl<T> IrqSpinLock<T> {
             .is_err()
         {
             while self.locked.load(Ordering::Relaxed) {
+                let _ = crate::smp_tlb::service_local_tlb_shootdown_if_pending(
+                    crate::smp_tlb::current_cpu_slot(),
+                );
                 core::hint::spin_loop();
             }
         }

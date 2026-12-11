@@ -10,6 +10,7 @@ members = [
     "bin-rxvi",
     "bin-netbox",
     "bin-codesign-allocate",
+    "bin-vm-stat",
 ]
 
 [profile.release]
