@@ -1,9 +1,11 @@
-//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v8.4.0` M49).
+//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v9.0.0` GA M50).
 //!
 //! Completely isolated from `--features ktest`:
 //! 1. Initializes PCIe ECAM, Intel VT-d IOMMU, dynamic `.rkext` SATA AHCI, Intel `e1000e` NIC (DHCPv4
-//!    + hardware BSD socket pump), PCIe `VirtIO-GPU 2D` (`1af4:1050`) + zero-copy `IOSurface` scanout,
-//!    GOP Framebuffer, `AppleMobileFileIntegrity` (`AMFI`), 64-bit Commpage v14, and 4-Core ACPI MADT SMP.
+//!    + hardware BSD socket pump), PCIe `VirtIO-GPU 2D` (`1af4:1050`, `cursorq` + double-buffered
+//!    `IOSurface` swapchain), `VirtIO-Input` (`keyboard` + `tablet`), GOP Framebuffer, `AMFI`,
+//!    `AppleSystemPolicy` (`HOST_SYSPOLICYD_PORT = 29`), Seatbelt `Sandbox` MAC, 64-bit Commpage v14,
+//!    and 4-Core ACPI MADT SMP.
 //! 2. Mounts official Apple `BaseSystem_15.2_24C101.dmg` HFS+ v4 root volume (`54,920` files, `12,466`
 //!    folders) via `rxnu-hfsplus`, plus Persistent Read-Write APFS `/System/Volumes/Data` (`/dev/disk1s1`)
 //!    over SATA Port 1 via `rxnu-apfs` Copy-on-Write (`CoW`, Fletcher-64) transactions!
@@ -448,6 +450,16 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
             "com.apple.xattr",
         );
     }
+    const STAGED_SANDBOX_EXEC: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/sandbox_exec.macho"));
+    if !STAGED_SANDBOX_EXEC.is_empty() {
+        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
+            vfs,
+            "/usr/bin/sandbox-exec",
+            STAGED_SANDBOX_EXEC,
+            "com.apple.sandbox-exec",
+        );
+    }
     vfs.enable_oslog_device();
 
     let logd_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -682,7 +694,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v8.4.0 (M49) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v9.0.0 GA (M50) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -698,6 +710,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     let _ = register_gop_framebuffer(&registry, ctx.boot_info().framebuffer);
     let (_iosurface_node, iosurface_svc) = drv_virtio_gpu::register_iosurface_root_with_service(&registry);
     let _amfi_node = rxnu_bsd::amfi::register_amfi_service(&registry);
+    let _syspolicy_node = rxnu_bsd::sandbox::register_syspolicy_service(&registry);
     init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
 
     let _commpage = MappedCommpage::install_global(
@@ -821,6 +834,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             "/usr/bin/codesign",
             "/usr/bin/vm_stat",
             "/usr/bin/xattr",
+            "/usr/bin/sandbox-exec",
         ] {
             let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(&root_vfs, seed_bin);
         }

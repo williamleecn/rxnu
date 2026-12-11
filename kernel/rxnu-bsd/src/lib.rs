@@ -1,10 +1,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v9.0.0` GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
-//! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region (`#294`/`#536`), `AMFI`, `codesign_alloc`,
-//! and multi-process `posix_spawn`/`fork`/`wait4`.
+//! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region (`#294`/`#536`), `AMFI`, `Seatbelt Sandbox`,
+//! `AppleSystemPolicy` (`HOST_SYSPOLICYD_PORT = 29`), `codesign_alloc`, & `posix_spawn`/`fork`/`wait4`.
 
 extern crate alloc;
 
@@ -23,6 +23,9 @@ pub mod posix_spawn_abi;
 pub mod proc;
 pub mod psynch;
 pub mod psynch_consts;
+pub mod sandbox;
+pub mod sandbox_consts;
+pub mod sandbox_mac;
 pub mod sched;
 pub mod shared_region;
 pub mod signal;

@@ -1,6 +1,6 @@
 #![cfg_attr(all(target_arch = "x86_64", target_os = "none"), no_std)]
 
-//! `rxnu-hal` — Minimal Trusted Computing Base (Framekernel OSTD layer) for RXNU (`x86_64`).
+//! `rxnu-hal` — Minimal Trusted Computing Base (Framekernel OSTD layer) for RXNU (`x86_64`, `v9.0.0` GA).
 
 extern crate alloc;
 
@@ -92,7 +92,7 @@ pub fn bootstrap_and_enter(
 ) -> ! {
     console::init_serial();
     kprintln!("================================================================");
-    kprintln!(" RXNU (x86_64) Framekernel -- v8.4.0 (M49) TCB Bootstrap (`rxnu-hal`)");
+    kprintln!(" RXNU (x86_64) Framekernel -- v9.0.0 GA (M50) TCB Bootstrap (`rxnu-hal`)");
     kprintln!("================================================================");
 
     if !boot_info.is_valid() {

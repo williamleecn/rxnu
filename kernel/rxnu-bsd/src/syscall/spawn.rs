@@ -123,6 +123,7 @@ impl XnuSyscallRouter {
                     )
                 };
 
+                crate::sandbox::check_posix_spawn_allowed(proc, &exec_path)?;
                 let child_pid = proc.vfs.alloc_child_pid();
                 let cur_euid = proc.euid.load(Ordering::Acquire);
                 let child = if is_iso_cr3 {
@@ -141,6 +142,7 @@ impl XnuSyscallRouter {
                         use_hw_pmap,
                     )
                 };
+                crate::sandbox::inherit_sandbox_to_child(proc, &child);
 
                 if !is_native && raw_rdx > 0 && raw_rdx < 256 {
                     let inherited = proc.fds.lock().clone_fd_entry(raw_rdx as i32)?;

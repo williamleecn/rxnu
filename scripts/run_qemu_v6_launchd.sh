@@ -77,14 +77,14 @@ case "${ACCEL_MODE}" in
         ;;
 esac
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v8.4.0 (M49) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v9.0.0 GA (M50) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -100,6 +100,9 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-xattr" \
     --out "${ROOT_DIR}/target/rkext_build/xattr.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-sandbox-exec" \
+    --out "${ROOT_DIR}/target/rkext_build/sandbox_exec.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -112,6 +115,7 @@ ld.lld -m elf_x86_64 -r -S -T "${ROOT_DIR}/drivers/rkext.ld" \
 RXNU_CODESIGN_ALLOCATE_MACHO="${ROOT_DIR}/target/rkext_build/codesign_allocate.macho" \
 RXNU_VM_STAT_MACHO="${ROOT_DIR}/target/rkext_build/vm_stat.macho" \
 RXNU_XATTR_MACHO="${ROOT_DIR}/target/rkext_build/xattr.macho" \
+RXNU_SANDBOX_EXEC_MACHO="${ROOT_DIR}/target/rkext_build/sandbox_exec.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -195,7 +199,7 @@ GPT_PY
 if [ "${MODE}" = "--verify" ]; then
     echo "=== [2/3] Starting Ephemeral HTTP/1.1 + ECDSA TLS 1.3 Responder & Provisioning GPT APFS Data SSD ==="
     TLS_DIR="$(mktemp -d)"
-    DATA_APFS_IMG="${TLS_DIR}/data_apfs_v84.img"
+    DATA_APFS_IMG="${TLS_DIR}/data_apfs_v90.img"
     create_gpt_apfs_data_disk "${DATA_APFS_IMG}"
     SRV_PID=""
     cleanup() {
@@ -288,7 +292,7 @@ PYEOF
     SRV_PID=$!
     sleep 0.3
 
-    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] with Unmodified Apple /sbin/launchd (PID 1), VirtIO-GPU cursorq & VirtIO-Keyboard/Tablet ==="
+    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] RXNU v9.0.0 GA with PID 1 /sbin/launchd, VirtIO-GPU/HID, RW APFS & Seatbelt Sandbox ==="
     QEMU_TIMEOUT="${QEMU_TIMEOUT:-620}"
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
     rm -f "${OUT_LOG}"
@@ -454,6 +458,16 @@ echo "=== [M49-CHECK 15] VirtIO-GPU cursorq Hardware Cursor, Double-Buffered Dam
 /usr/sbin/sysctl kern.hid_input_summary kern.virtio_gpu_summary
 echo "M49_GPU_CURSOR_HID_DONE=1"
 __WAIT_FOR__ M49_GPU_CURSOR_HID_DONE=1
+echo "=== [M50-CHECK 16] Darwin Seatbelt Sandbox MAC (__mac_syscall), sandbox-exec, Firmlink Guard & AppleSystemPolicy (v9.0.0 GA) ==="
+/usr/sbin/ioreg -b -n "AppleSystemPolicy"
+/usr/bin/codesign -v -v /usr/bin/sandbox-exec 2>&1 && echo "M50_SBX_CODESIGN_EXIT=$?"
+/usr/bin/sandbox-exec -n no-network /usr/bin/curl -sS http://10.0.3.2:18080/ 2>&1 || echo "M50_SBX_NONET_BLOCKED=1"
+/usr/bin/sandbox-exec -n no-write-except-temporary /bin/sh -c 'echo SBX_TMP_WRITE_OK > /tmp/m50_ok.txt && /bin/cat /tmp/m50_ok.txt && (echo BLOCK > /Users/m50_deny.txt 2>/dev/null || echo M50_SBX_NOWRITE_USERS_BLOCKED=1)'
+/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny file-write* (subpath "/Users"))' /bin/sh -c 'echo BLOCK > /System/Volumes/Data/Users/m50_firmlink_escape.txt 2>/dev/null || echo M50_SBX_FIRMLINK_ESCAPE_BLOCKED=1'
+/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny mach-lookup (global-name "com.apple.SystemConfiguration.configd"))' --check mach-lookup com.apple.SystemConfiguration.configd || echo "M50_SBX_MACH_CHECK_BLOCKED=1"
+/usr/sbin/sysctl kern.version kern.sandbox_summary
+echo "M50_SEATBELT_SANDBOX_DONE=1"
+__WAIT_FOR__ M50_SEATBELT_SANDBOX_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -597,6 +611,20 @@ GUEST_CMDS
         "kern.hid_input_summary: devices=2 keyboards=1 tablets=1" \
         "kern.virtio_gpu_summary: 1280x800 scanouts=1 double_buffered=1 flips=1 damage_flushes=1" \
         "M49_GPU_CURSOR_HID_DONE=1" \
+        "RXNU v9.0.0" \
+        "\"IOClass\" = \"AppleSystemPolicy\"" \
+        "\"HostSpecialPort\" = 29" \
+        "\"SeatbeltSpecialPort\" = 14" \
+        "\"GatekeeperEnabled\" = Yes" \
+        "M50_SBX_CODESIGN_EXIT=0" \
+        "M50_SBX_NONET_BLOCKED=1" \
+        "SBX_TMP_WRITE_OK" \
+        "M50_SBX_NOWRITE_USERS_BLOCKED=1" \
+        "M50_SBX_FIRMLINK_ESCAPE_BLOCKED=1" \
+        "SANDBOX_CHECK=DENY" \
+        "M50_SBX_MACH_CHECK_BLOCKED=1" \
+        "kern.sandbox_summary: profiles=[1-9].*checks=[1-9].*denials=[1-9].*syspolicyd_port=29" \
+        "M50_SEATBELT_SANDBOX_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -645,7 +673,7 @@ VERIFY_APFS_PY
         echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
-    echo "=== ALL V6..M49 LIVE VIRTIO-GPU CURSORQ + DOUBLE-BUF COMPOSITOR + VIRTIO-HID + APFS DATA + 4-CORE SMP CHECKS VERIFIED! ==="
+    echo "=== ALL V6..M50 (v9.0.0 GA) LIVE SEATBELT SANDBOX + VIRTIO-GPU/HID + RW APFS DATA + 4-CORE SMP CHECKS VERIFIED! ==="
     exit 0
 fi
 

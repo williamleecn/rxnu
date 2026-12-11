@@ -1,13 +1,13 @@
 //! Unified `#![forbid(unsafe_code)]` Multi-Class XNU Syscall Router (`Mach 0x01` + `BSD 0x02` + `Mdep 0x03`)
 //! supporting native macOS 15.2 `dyld-1241.17`, `libSystem.B.dylib`, `libobjc.A.dylib`, `CoreFoundation`,
-//! `/bin/ps`, `/bin/bash`, and `/usr/bin/curl`, alongside all M1–M48 Framekernel verification suites.
+//! `/bin/ps`, `/bin/bash`, `/usr/bin/curl`, and Seatbelt `Sandbox` MAC enforcement (`v9.0.0` GA).
 
 use crate::errno::{BsdResult, Errno};
 use crate::ipc_tty::{
     DarwinTermios, TIOCCBRK, TIOCDRAIN, TIOCFLUSH, TIOCGETA, TIOCGETD, TIOCGPGRP, TIOCGWINSZ,
     TIOCNOTTY, TIOCPKT, TIOCSBRK, TIOCSETA, TIOCSETAF, TIOCSETAW, TIOCSETD, TIOCSPGRP, TIOCSWINSZ,
 };
-use crate::kqueue::{KqueueInstance, Kevent64Wire, KeventQosWire, KeventWire};
+use crate::kqueue::{Kevent64Wire, KeventQosWire, KeventWire, KqueueInstance};
 use crate::proc::{BsdProcess, PthreadRegistration};
 use crate::signal::{SigActionEntry, UContextWire};
 use crate::vfs::{
@@ -20,7 +20,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::apic::online_cpu_count;
-use rxnu_hal::smp_tlb::{current_cpu_slot, MAX_SMP_CPUS};
 use rxnu_hal::arch::{
     current_syscall_user_gs_base, decode_xnu_syscall, run_forked_ring3_context,
     run_mapped_ring3_process, run_mapped_ring3_process_with_cr3, set_active_syscall_user_gs_base,
@@ -32,25 +31,26 @@ use rxnu_hal::arch::{
     MACH_TRAP_KERNELRPC_PORT_GUARD, MACH_TRAP_KERNELRPC_PORT_INSERT_MEMBER,
     MACH_TRAP_KERNELRPC_PORT_INSERT_RIGHT, MACH_TRAP_KERNELRPC_PORT_MOD_REFS,
     MACH_TRAP_KERNELRPC_PORT_MOVE_MEMBER, MACH_TRAP_KERNELRPC_PORT_REQUEST_NOTIFICATION,
-    MACH_TRAP_KERNELRPC_PORT_TYPE,
-    MACH_TRAP_KERNELRPC_PORT_UNGUARD, MACH_TRAP_KERNELRPC_VM_ALLOCATE,
-    MACH_TRAP_KERNELRPC_VM_DEALLOCATE, MACH_TRAP_KERNELRPC_VM_MAP,
-    MACH_TRAP_KERNELRPC_VM_PROTECT, MACH_TRAP_KERNELRPC_VM_PURGABLE_CONTROL, MACH_TRAP_MACH_MSG,
-    MACH_TRAP_MACH_MSG2, MACH_TRAP_MACH_MSG_OVERWRITE, MACH_TRAP_MACH_TIMEBASE_INFO,
+    MACH_TRAP_KERNELRPC_PORT_TYPE, MACH_TRAP_KERNELRPC_PORT_UNGUARD,
+    MACH_TRAP_KERNELRPC_VM_ALLOCATE, MACH_TRAP_KERNELRPC_VM_DEALLOCATE,
+    MACH_TRAP_KERNELRPC_VM_MAP, MACH_TRAP_KERNELRPC_VM_PROTECT,
+    MACH_TRAP_KERNELRPC_VM_PURGABLE_CONTROL, MACH_TRAP_MACH_MSG, MACH_TRAP_MACH_MSG2,
+    MACH_TRAP_MACH_MSG_OVERWRITE, MACH_TRAP_MACH_TIMEBASE_INFO,
     MACH_TRAP_MACH_VOUCHER_EXTRACT_ATTR_RECIPE, MACH_TRAP_MACH_WAIT_UNTIL,
-    MACH_TRAP_MK_TIMER_ARM, MACH_TRAP_MK_TIMER_ARM_LEEWAY, MACH_TRAP_MK_TIMER_CANCEL, MACH_TRAP_MK_TIMER_CREATE,
-    MACH_TRAP_MK_TIMER_DESTROY, MACH_TRAP_PID_FOR_TASK, MACH_TRAP_REPLY_PORT,
-    MACH_TRAP_SEMAPHORE_SIGNAL, MACH_TRAP_SEMAPHORE_SIGNAL_ALL,
-    MACH_TRAP_SEMAPHORE_SIGNAL_THREAD, MACH_TRAP_SEMAPHORE_TIMEDWAIT, MACH_TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL, MACH_TRAP_SEMAPHORE_WAIT,
+    MACH_TRAP_MK_TIMER_ARM, MACH_TRAP_MK_TIMER_ARM_LEEWAY, MACH_TRAP_MK_TIMER_CANCEL,
+    MACH_TRAP_MK_TIMER_CREATE, MACH_TRAP_MK_TIMER_DESTROY, MACH_TRAP_PID_FOR_TASK,
+    MACH_TRAP_REPLY_PORT, MACH_TRAP_SEMAPHORE_SIGNAL, MACH_TRAP_SEMAPHORE_SIGNAL_ALL,
+    MACH_TRAP_SEMAPHORE_SIGNAL_THREAD, MACH_TRAP_SEMAPHORE_TIMEDWAIT,
+    MACH_TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL, MACH_TRAP_SEMAPHORE_WAIT,
     MACH_TRAP_SEMAPHORE_WAIT_SIGNAL, MACH_TRAP_SWTCH, MACH_TRAP_SWTCH_PRI,
     MACH_TRAP_TASK_DYLD_PROCESS_INFO_NOTIFY_GET, MACH_TRAP_TASK_FOR_PID,
     MACH_TRAP_TASK_NAME_FOR_PID, MACH_TRAP_TASK_SELF,
-    MACH_TRAP_THREAD_GET_SPECIAL_REPLY_PORT, MACH_TRAP_THREAD_SELF,
-    MACH_TRAP_THREAD_SWITCH, MDEP_THREAD_FAST_SET_CTHREAD_SELF64, SYSCALL_CLASS_UNIX,
-    SYSCALL_CLASS_SHIFT,
+    MACH_TRAP_THREAD_GET_SPECIAL_REPLY_PORT, MACH_TRAP_THREAD_SELF, MACH_TRAP_THREAD_SWITCH,
+    MDEP_THREAD_FAST_SET_CTHREAD_SELF64, SYSCALL_CLASS_SHIFT, SYSCALL_CLASS_UNIX,
 };
 use rxnu_hal::kprintln;
 use rxnu_hal::mm::{allocated_frame_count, kernel_heap_stats};
+use rxnu_hal::smp_tlb::{current_cpu_slot, MAX_SMP_CPUS};
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::vm::VmProt;
@@ -66,9 +66,9 @@ mod fs_ops;
 mod fs_rw_vm;
 mod fsctl;
 mod info_sync;
+mod kq_sig;
 mod launchd_bsd;
 mod mach_traps;
-mod kq_sig;
 mod net_ioctl;
 mod net_kq;
 mod spawn;
@@ -78,11 +78,10 @@ mod sysctl_tree;
 pub use consts::*;
 pub(crate) use launchd_bsd::FileportKObject;
 pub(crate) use spawn::{encode_waitid_siginfo, translate_waitid_target, DARWIN_SIGINFO_SIZE};
-use sysctl::*;
 pub use sysctl::set_launchd_single_user_mode;
+use sysctl::*;
 
 static ENOSYS_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
-
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct SyscallStats {
@@ -130,17 +129,24 @@ impl XnuSyscallRouter {
     }
 
     pub fn pop_active_process(&self) -> Option<Arc<BsdProcess>> {
-        self.pop_active_thread_on_cpu(current_cpu_slot()).map(|(p, _)| p)
+        self.pop_active_thread_on_cpu(current_cpu_slot())
+            .map(|(p, _)| p)
     }
 
     pub fn current_active_process(&self) -> Option<Arc<BsdProcess>> {
         let slot = current_cpu_slot().min(MAX_SMP_CPUS - 1);
-        self.per_cpu_proc_stacks[slot].lock().last().map(|(p, _)| Arc::clone(p))
+        self.per_cpu_proc_stacks[slot]
+            .lock()
+            .last()
+            .map(|(p, _)| Arc::clone(p))
     }
 
     pub fn current_active_tid(&self) -> Option<u64> {
         let slot = current_cpu_slot().min(MAX_SMP_CPUS - 1);
-        self.per_cpu_proc_stacks[slot].lock().last().map(|(_, tid)| *tid)
+        self.per_cpu_proc_stacks[slot]
+            .lock()
+            .last()
+            .map(|(_, tid)| *tid)
     }
 
     pub fn resolve_page_fault(&self, cr2: u64, err_code: u64, cr3_phys: u64) -> bool {
@@ -165,7 +171,7 @@ impl XnuSyscallRouter {
                 stack
                     .iter()
                     .rev()
-                    .find(|(p, _)| cr3_phys != 0 && p.cr3_phys() == cr3_phys)
+                    .find(|(p, _)| cr3_phys == 0 || p.cr3_phys() == cr3_phys)
                     .map(|(p, _)| Arc::clone(p))
             };
             if let Some(p) = found {
@@ -403,7 +409,19 @@ impl XnuSyscallRouter {
         frame: &SyscallFrame,
         stats: &mut SyscallStats,
     ) -> SyscallAction {
-        match decode_xnu_syscall(frame.raw_rax) {
+        let decoded = decode_xnu_syscall(frame.raw_rax);
+        if proc.is_sandboxed() {
+            if let XnuSyscall::UnixBsd(num) = decoded {
+                if num != SYS_SYSCALL && num != SYS_EXIT {
+                    if let Err(e) = crate::sandbox::enforce_bsd_syscall_mac_policy(proc, num, frame)
+                    {
+                        stats.bsd_syscalls += 1;
+                        return SyscallAction::ReturnBsdError(e.code());
+                    }
+                }
+            }
+        }
+        match decoded {
             XnuSyscall::UnixBsd(SYS_SYSCALL) => {
                 let target_num = (frame.arg0_rdi as u32) & 0x00FF_FFFF;
                 if target_num == SYS_SYSCALL {
@@ -627,11 +645,9 @@ impl XnuSyscallRouter {
                             } else {
                                 saved_ctx.rflags &= !1;
                             }
-                            if let Some(sig_ctx) =
-                                crate::sched::build_ring3_signal_handler_context(
-                                    proc, sig, &action, saved_ctx,
-                                )
-                            {
+                            if let Some(sig_ctx) = crate::sched::build_ring3_signal_handler_context(
+                                proc, sig, &action, saved_ctx,
+                            ) {
                                 return SyscallAction::SwitchToRing3Context(sig_ctx);
                             }
                         }

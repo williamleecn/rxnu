@@ -19,7 +19,12 @@ fn stage_optional_macho(out_dir: &Path, env_key: &str, out_name: &str) {
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    stage_optional_macho(&out_dir, "RXNU_CODESIGN_ALLOCATE_MACHO", "codesign_allocate.macho");
+    stage_optional_macho(
+        &out_dir,
+        "RXNU_CODESIGN_ALLOCATE_MACHO",
+        "codesign_allocate.macho",
+    );
     stage_optional_macho(&out_dir, "RXNU_VM_STAT_MACHO", "vm_stat.macho");
     stage_optional_macho(&out_dir, "RXNU_XATTR_MACHO", "xattr.macho");
+    stage_optional_macho(&out_dir, "RXNU_SANDBOX_EXEC_MACHO", "sandbox_exec.macho");
 }

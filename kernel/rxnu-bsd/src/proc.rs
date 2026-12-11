@@ -8,11 +8,11 @@
 use crate::errno::{BsdResult, Errno};
 use crate::kqueue::KqueueInstance;
 use crate::mach_fat::{unwrap_fat_macho_bytes, unwrap_fat_macho_source};
-use crate::psynch::PsynchTable;
 use crate::macho::{
-    apply_chained_fixups_in_vm, map_macho64_into_vm, map_macho64_lazy_from_source,
-    parse_macho64, parse_macho64_from_source, LoadedDylibExports, ParsedMachO64, MH_DYLINKER,
+    apply_chained_fixups_in_vm, map_macho64_into_vm, map_macho64_lazy_from_source, parse_macho64,
+    parse_macho64_from_source, LoadedDylibExports, ParsedMachO64, MH_DYLINKER,
 };
+use crate::psynch::PsynchTable;
 use crate::shared_region::SharedRegionState;
 use crate::signal::SignalTable;
 use crate::vfs::{FdTable, RamFs};
@@ -101,6 +101,8 @@ pub struct BsdProcess {
     pub workloop_kqueues: IrqSpinLock<BTreeMap<u64, Arc<KqueueInstance>>>,
     pub threads: IrqSpinLock<Vec<BsdThreadMeta>>,
     pub psynch: PsynchTable,
+    pub sandbox_active: AtomicBool,
+    pub sandbox: IrqSpinLock<crate::sandbox::SandboxProcessState>,
 }
 
 impl BsdProcess {
@@ -202,15 +204,22 @@ impl BsdProcess {
                 active: true,
             }]),
             psynch: PsynchTable::new(),
+            sandbox_active: AtomicBool::new(false),
+            sandbox: IrqSpinLock::new(crate::sandbox::SandboxProcessState::default()),
         })
     }
 
-    pub fn spawn_new(
-        pid: u32,
-        uid: u32,
-        vfs: Arc<RamFs>,
-        use_hardware_pmap: bool,
-    ) -> Arc<Self> {
+    #[inline]
+    pub fn is_sandboxed(&self) -> bool {
+        self.sandbox_active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_sandboxed(&self, active: bool) {
+        self.sandbox_active.store(active, Ordering::Release);
+    }
+
+    pub fn spawn_new(pid: u32, uid: u32, vfs: Arc<RamFs>, use_hardware_pmap: bool) -> Arc<Self> {
         Self::spawn_new_with_ppid(pid, 1, uid, vfs, use_hardware_pmap)
     }
 
@@ -248,6 +257,7 @@ impl BsdProcess {
     /// Clones this `BsdProcess` via hardware Copy-on-Write (`fork` `#2`), sharing all writable
     /// pages as read-only `SharedCowFrame`s across parent & child isolated `CR3` page tables!
     pub fn fork_cow_child(&self, child_pid: u32) -> BsdResult<Arc<Self>> {
+        let _ = crate::sandbox::check_and_inherit_on_fork(self)?;
         let child_task = self
             .task
             .fork_cow_from(child_pid)
@@ -309,11 +319,12 @@ impl BsdProcess {
         self.vfs.set_registered_task(child_pid, &child_task);
         let child_fds = Arc::new(IrqSpinLock::new(cloned_fds));
         let child_cwd = Arc::new(IrqSpinLock::new(cloned_cwd));
-        self.vfs.set_registered_fds_and_cwd(child_pid, &child_fds, &child_cwd);
+        self.vfs
+            .set_registered_fds_and_cwd(child_pid, &child_fds, &child_cwd);
         self.vfs
             .broadcast_proc_kevent(self.pid, crate::kqueue::NOTE_FORK, child_pid as i64);
 
-        Ok(Arc::new(Self {
+        let child = Arc::new(Self {
             pid: child_pid,
             ppid: self.pid,
             uid: cur_ruid,
@@ -359,15 +370,17 @@ impl BsdProcess {
                 active: true,
             }]),
             psynch: PsynchTable::new(),
-        }))
+            sandbox_active: AtomicBool::new(false),
+            sandbox: IrqSpinLock::new(crate::sandbox::SandboxProcessState::default()),
+        });
+        crate::sandbox::inherit_sandbox_to_child(self, &child);
+        Ok(child)
     }
 
     #[inline]
     pub fn cr3_phys(&self) -> u64 {
         self.task.vm.lock().cr3_phys()
     }
-
-    #[inline]
 
     pub fn register_thread(&self, tid: u64, user_gs_base: u64) {
         let mut g = self.threads.lock();
@@ -419,7 +432,6 @@ impl BsdProcess {
         argv: &[&str],
         envp: &[&str],
     ) -> BsdResult<ExecLaunchState> {
-        // Validate target file (and any `#!` interpreter) BEFORE wiping the caller's address space!
         let probe_src = self.vfs.open_file_page_source(exec_path)?;
         let mut head = [0u8; 256];
         let got = probe_src
@@ -436,10 +448,12 @@ impl BsdProcess {
             let _ = parse_macho64_from_source(&unwrapped_probe)?;
             probe_src
         };
-        *self.code_sig.lock() = crate::codesign::MachOCodeSignature::verify_page0_and_extract(
+        let verified_cs = crate::codesign::MachOCodeSignature::verify_page0_and_extract(
             &sig_target_src,
             self.vfs.mounted_hfsplus_root().is_some(),
         )?;
+        crate::sandbox::check_and_transition_on_exec(self, exec_path)?;
+        *self.code_sig.lock() = verified_cs;
 
         self.fds.lock().close_cloexec_on_exec();
         self.signals.lock().reset_for_exec();
@@ -465,7 +479,6 @@ impl BsdProcess {
     ) -> BsdResult<ExecLaunchState> {
         let exe_source = self.vfs.open_file_page_source(exec_path)?;
 
-        // Check for `#!` shebang script (`#!/bin/bash`, `#!/bin/sh`, etc.)
         let mut sb_probe = [0u8; 256];
         let sb_n = exe_source
             .read_at(0, &mut sb_probe)
@@ -516,7 +529,6 @@ impl BsdProcess {
             argv.iter().map(|&s| String::from(s)).collect()
         };
 
-        // Detect real Apple `dyld4` (`MH_DYLINKER` carrying `LC_DYLD_CHAINED_FIXUPS`, e.g. `dyld-1241.17`)!
         if let Some(ref dyld_path) = parsed_exe.dylinker_path {
             if let Ok(dyld_source) = self.vfs.open_file_page_source(dyld_path) {
                 if let Ok(parsed_dyld) = parse_macho64_from_source(&dyld_source) {
@@ -536,7 +548,6 @@ impl BsdProcess {
             }
         }
 
-        // Legacy RXNU synthetic `MH_DYLINKER` / kernel pre-linking path: enforce full-image code-page SHA-256!
         let _ = self.code_sig.lock().verify_all_source_pages(&raw_exe_source)?;
         self.task.set_single_user_null_bootstrap(false);
         let raw_exe_arc = self.vfs.read_file_bytes(&resolved_exec)?;
@@ -668,7 +679,6 @@ impl BsdProcess {
         let stack_base = stack_top - stack_size;
         self.user_stack_top.store(stack_top, Ordering::Release);
 
-        // Draw fresh per-execve random tokens (`stack_guard`, `malloc_entropy`, `ptr_munge`)
         let mut rnd = [0u8; 32];
         self.vfs.fill_random_bytes(&mut rnd);
         let raw_guard = u64::from_le_bytes(rnd[0..8].try_into().unwrap())

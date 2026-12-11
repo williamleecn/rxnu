@@ -1,6 +1,6 @@
-//! Stage M45 (`v8.0.0` GA) — 100% `#![forbid(unsafe_code)]` `AppleMobileFileIntegrity` (`AMFI`)
-//! Kernel Trust Cache, `IORegistry` Service (`AppleMobileFileIntegrity`), Ad-Hoc Mach-O Signer,
-//! and BSD `#381 __mac_syscall` Policy Evaluator backing `/usr/libexec/amfid`, `/usr/bin/codesign`, and `dyld`!
+//! Stage M45 (`v8.0.0` GA) & Stage M50 (`v9.0.0` GA) — 100% `#![forbid(unsafe_code)]`
+//! `AppleMobileFileIntegrity` (`AMFI`) Kernel Trust Cache, `IORegistry` Service, Ad-Hoc Mach-O Signer,
+//! and BSD `#381 __mac_syscall` Policy Router (`"AMFI"` | `"Sandbox"` | `"ASP"`)!
 
 pub use crate::amfi_consts::*;
 use crate::codesign::{
@@ -180,7 +180,6 @@ pub fn provision_adhoc_signed_macho_copy(
     Ok(sig)
 }
 
-
 /// Signs any 64-bit Mach-O image (whether or not it already carries `LC_CODE_SIGNATURE`) with an
 /// Apple `v0x20400` SHA-256 `CS_CodeDirectory` (`CS_ADHOC`) using `codesign_alloc::assure_macho64_signature_space`!
 pub fn sign_macho64_bytes_adhoc(raw_macho: &[u8], identity: &str) -> BsdResult<Vec<u8>> {
@@ -257,20 +256,21 @@ pub fn provision_adhoc_signed_macho_bytes(
 pub fn build_adhoc_signed_static_exit0_macho(identity: &str) -> BsdResult<Vec<u8>> {
     let base_va: u64 = 0x0000_0001_0000_0000;
     let mut cmds = Vec::with_capacity(352);
-    let push_seg = |c: &mut Vec<u8>, name: &[u8], va: u64, vmsz: u64, foff: u64, fsz: u64, prot: u32| {
-        c.extend_from_slice(&0x19u32.to_le_bytes());
-        c.extend_from_slice(&72u32.to_le_bytes());
-        let mut nb = [0u8; 16];
-        nb[..name.len()].copy_from_slice(name);
-        c.extend_from_slice(&nb);
-        c.extend_from_slice(&va.to_le_bytes());
-        c.extend_from_slice(&vmsz.to_le_bytes());
-        c.extend_from_slice(&foff.to_le_bytes());
-        c.extend_from_slice(&fsz.to_le_bytes());
-        c.extend_from_slice(&prot.to_le_bytes());
-        c.extend_from_slice(&prot.to_le_bytes());
-        c.extend_from_slice(&0u64.to_le_bytes());
-    };
+    let push_seg =
+        |c: &mut Vec<u8>, name: &[u8], va: u64, vmsz: u64, foff: u64, fsz: u64, prot: u32| {
+            c.extend_from_slice(&0x19u32.to_le_bytes());
+            c.extend_from_slice(&72u32.to_le_bytes());
+            let mut nb = [0u8; 16];
+            nb[..name.len()].copy_from_slice(name);
+            c.extend_from_slice(&nb);
+            c.extend_from_slice(&va.to_le_bytes());
+            c.extend_from_slice(&vmsz.to_le_bytes());
+            c.extend_from_slice(&foff.to_le_bytes());
+            c.extend_from_slice(&fsz.to_le_bytes());
+            c.extend_from_slice(&prot.to_le_bytes());
+            c.extend_from_slice(&prot.to_le_bytes());
+            c.extend_from_slice(&0u64.to_le_bytes());
+        };
     push_seg(&mut cmds, b"__PAGEZERO", 0, base_va, 0, 0, 0);
     push_seg(&mut cmds, b"__TEXT", base_va, 0x1000, 0, 0x1000, 5);
     push_seg(&mut cmds, b"__DATA", base_va + 0x1000, 0x1000, 0x1000, 0x1000, 3);
@@ -317,8 +317,10 @@ pub fn evaluate_mac_syscall(
         .read_user_cstring(policy_uptr, 64)
         .unwrap_or_default();
 
-    if policy == "AMFI" {
-        match call {
+    match policy.as_str() {
+        "Sandbox" => return crate::sandbox::evaluate_sandbox_mac_syscall(proc, call, arg_uptr),
+        "ASP" => return crate::sandbox::evaluate_syspolicy_mac_syscall(proc, call, arg_uptr),
+        "AMFI" => match call {
             AMFI_SYSCALL_CHECK_DYLD_POLICY_SELF => {
                 if arg_uptr >= 0x1000 {
                     let raw = proc
@@ -346,7 +348,8 @@ pub fn evaluate_mac_syscall(
             }
             AMFI_SYSCALL_GET_DEVELOPMENT_MODE => return Ok(0),
             _ => return Ok(0),
-        }
+        },
+        _ => {}
     }
     Ok(0)
 }

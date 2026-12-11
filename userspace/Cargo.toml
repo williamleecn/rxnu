@@ -12,6 +12,7 @@ members = [
     "bin-codesign-allocate",
     "bin-vm-stat",
     "bin-xattr",
+    "bin-sandbox-exec",
 ]
 
 [profile.release]

@@ -34,6 +34,10 @@ name = "bin-rxvi"
 version = "2.5.0"
 
 [[package]]
+name = "bin-sandbox-exec"
+version = "0.1.0"
+
+[[package]]
 name = "bin-uname"
 version = "1.0.0"
 
@@ -51,4 +55,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "8.3.0"
+version = "9.0.0"

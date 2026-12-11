@@ -229,6 +229,9 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 }
             }
 
+            if let Err(e) = crate::sandbox::check_posix_spawn_allowed(&proc, &exec_path) {
+                return SyscallAction::ReturnBsdError(e.code());
+            }
             let child_pid = proc.vfs.alloc_child_pid();
             let cur_euid = proc.euid.load(Ordering::Acquire);
             let child = if is_iso_cr3 {
@@ -250,6 +253,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                     use_hw_pmap,
                 )
             };
+            crate::sandbox::inherit_sandbox_to_child(&proc, &child);
 
             let fd_res: crate::errno::BsdResult<()> = (|| {
                 if !is_native && raw_rdx > 0 && raw_rdx < 256 {
@@ -713,8 +717,6 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     }
     let mut local = SyscallStats::default();
     let mut act = router.dispatch(&proc, frame, &mut local);
-    // Immediately pump `workloop` / `workq` upcalls after `kevent_qos`, `kevent_id`, `kill`,
-    // `mach_msg` sends, or pipe/socket writes so `libdispatch` & `/sbin/launchd` wake without lag!
     use crate::syscall::{
         SYS_CLOSE, SYS_CLOSE_NOCANCEL, SYS_CONNECT, SYS_CONNECT_NOCANCEL, SYS_KEVENT64,
         SYS_KEVENT_ID, SYS_KEVENT_QOS, SYS_KILL, SYS_PTHREAD_KILL, SYS_SENDMSG,
@@ -833,9 +835,6 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         }
     }
 
-    // Yield to sibling processes on `MACH_RCV_MSG` (`(options & 0x2) != 0`, including combined
-    // `MACH_SEND_MSG | MACH_RCV_MSG` RPCs after the send half has been delivered!) when the receive
-    // queue is currently empty (`MACH_RCV_TIMED_OUT = 0x1000_4003`) and timeout has not elapsed!
     if matches!(
         decoded,
         XnuSyscall::MachTrap(
@@ -845,7 +844,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         && existing_dl.is_some()
         && matches!(act, SyscallAction::ReturnToUser(0x1000_4002))
     {
-        act = SyscallAction::ReturnToUser(0x1000_4009); // MACH_RCV_PORT_DIED (`osfmk/ipc/ipc_mqueue.c`)
+        act = SyscallAction::ReturnToUser(0x1000_4009);
     }
 
     if matches!(
@@ -858,7 +857,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     {
         let rcv_port = rxnu_mach::PortName(frame.arg4_r8 as u32);
         if !proc.task.ipc.lock().is_active_receive_or_pset(rcv_port) {
-            act = SyscallAction::ReturnToUser(0x1000_4009); // MACH_RCV_PORT_DIED mid-syscall
+            act = SyscallAction::ReturnToUser(0x1000_4009);
         } else if is_multi_task_preempt_active()
             || proc.psynch.is_workq_opened()
             || ap_preempt::is_ap_preempt_session_active()
