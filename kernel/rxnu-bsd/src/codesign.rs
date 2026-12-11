@@ -284,6 +284,7 @@ impl MachOCodeSignature {
                 }
             }
         }
+        crate::amfi::record_trusted_cdhash(parsed_cs.cdhash);
         Ok(parsed_cs)
     }
 
@@ -428,10 +429,32 @@ pub fn build_macho_cs_superblob(
     xml_entitlements: Option<&[u8]>,
     der_entitlements: Option<&[u8]>,
 ) -> Vec<u8> {
+    build_macho_cs_superblob_execseg(
+        code_bytes,
+        identity,
+        page_shift,
+        cd_flags,
+        0,
+        (code_bytes.len() as u64).min(4096),
+        xml_entitlements,
+        der_entitlements,
+    )
+}
+
+pub fn build_macho_cs_superblob_execseg(
+    code_bytes: &[u8],
+    identity: &str,
+    page_shift: u8,
+    cd_flags: u32,
+    exec_seg_base: u64,
+    exec_seg_limit: u64,
+    xml_entitlements: Option<&[u8]>,
+    der_entitlements: Option<&[u8]>,
+) -> Vec<u8> {
     let page_sz = 1usize << (page_shift as usize);
     let n_slots = (code_bytes.len() + page_sz - 1) / page_sz;
     let ident_bytes = identity.as_bytes();
-    let cd_hdr_len = 44usize;
+    let cd_hdr_len = 88usize; // Exact v0x20400 (`supportsExecSeg`) CodeDirectory header length
     let ident_off = cd_hdr_len;
     let hash_off = (ident_off + ident_bytes.len() + 1 + 3) & !3usize;
     let cd_total = hash_off + n_slots * CS_SHA256_DIGEST_LEN;
@@ -449,6 +472,9 @@ pub fn build_macho_cs_superblob(
     cd[36] = CS_SHA256_DIGEST_LEN as u8;
     cd[37] = CS_HASHTYPE_SHA256;
     cd[39] = page_shift;
+    cd[64..72].copy_from_slice(&exec_seg_base.to_be_bytes());
+    cd[72..80].copy_from_slice(&exec_seg_limit.to_be_bytes());
+    cd[80..88].copy_from_slice(&1u64.to_be_bytes()); // CS_EXECSEG_MAIN_BINARY
     cd[ident_off..ident_off + ident_bytes.len()].copy_from_slice(ident_bytes);
 
     for slot in 0..n_slots {

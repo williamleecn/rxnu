@@ -1,14 +1,16 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `drv-virtio-gpu` — 100% `#![forbid(unsafe_code)]` VirtIO-GPU 2D Scanout/Resource Wire Protocol
-//! (`1af4:1050`, `VirtIO 1.2 §5.7`) & Cross-Process Zero-Copy `IOSurfaceRoot` / `IOSurfaceRootUserClient`
-//! (`IOSurface.framework`) Shared Framebuffer Service (`Stage M40` — `v7.0.0` GA).
+//! `drv-virtio-gpu` — 100% `#![forbid(unsafe_code)]` PCIe `virtio-gpu-pci` (`1af4:1050`)
+//! VirtIO 1.0 Modern ControlQ + Intel VT-d DMA Hardware Scanout Driver & Cross-Process Zero-Copy
+//! `IOSurfaceRoot` / `IOSurfaceRootUserClient` (`IOSurface.framework`) Service (`Stage M40..M45` — `v8.0.0` GA).
 
 extern crate alloc;
 
 pub mod consts;
+pub mod hw;
 pub use consts::*;
+pub use hw::{VirtioGpuController, VirtioGpuDriver, VirtioGpuTelemetry};
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -19,6 +21,7 @@ use rio_kit::{
     CountSpec, IoRegistry, MethodArgs, MethodSpec, RegistryEntry, ServiceInstance, SharedMemGrant,
     SizeSpec, TaskCredentials, UserClient,
 };
+use rxnu_hal::io::IoMem;
 use rxnu_hal::mm::{alloc_frame, PhysFrame, PAGE_SIZE};
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::KernReturn;
@@ -70,6 +73,35 @@ impl VirtioGpuCtrlHdr {
     }
 }
 
+/// Encodes `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` (`24` bytes).
+pub fn encode_get_display_info() -> [u8; 24] {
+    VirtioGpuCtrlHdr {
+        cmd_type: VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
+        flags: 0,
+        fence_id: 0,
+        ctx_id: 0,
+        ring_idx: 0,
+    }
+    .encode()
+}
+
+/// Decodes primary scanout `(width, height, enabled)` from `VIRTIO_GPU_RESP_OK_DISPLAY_INFO` (`408` bytes).
+pub fn decode_display_info_primary(resp: &[u8]) -> Result<(u32, u32, bool), KernReturn> {
+    if resp.len() < 48 {
+        return Err(KernReturn::IoBadArgument);
+    }
+    let hdr = VirtioGpuCtrlHdr::decode(resp)?;
+    if hdr.cmd_type != VIRTIO_GPU_RESP_OK_DISPLAY_INFO {
+        return Err(KernReturn::Failure);
+    }
+    let raw_w = u32::from_le_bytes(resp[32..36].try_into().unwrap());
+    let raw_h = u32::from_le_bytes(resp[36..40].try_into().unwrap());
+    let enabled = u32::from_le_bytes(resp[40..44].try_into().unwrap()) != 0;
+    let width = if raw_w > 0 { raw_w } else { 1280 };
+    let height = if raw_h > 0 { raw_h } else { 800 };
+    Ok((width, height, enabled))
+}
+
 /// Encodes `VIRTIO_GPU_CMD_RESOURCE_CREATE_2D` (`40` bytes).
 pub fn encode_resource_create_2d(
     resource_id: u32,
@@ -90,6 +122,27 @@ pub fn encode_resource_create_2d(
     out[28..32].copy_from_slice(&format.to_le_bytes());
     out[32..36].copy_from_slice(&width.to_le_bytes());
     out[36..40].copy_from_slice(&height.to_le_bytes());
+    out
+}
+
+/// Encodes `VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING` (`32 + entries.len() * 16` bytes).
+pub fn encode_resource_attach_backing(resource_id: u32, entries: &[(u64, u32)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + entries.len() * 16);
+    let hdr = VirtioGpuCtrlHdr {
+        cmd_type: VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+        flags: 0,
+        fence_id: 0,
+        ctx_id: 0,
+        ring_idx: 0,
+    };
+    out.extend_from_slice(&hdr.encode());
+    out.extend_from_slice(&resource_id.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for &(iova_addr, byte_len) in entries {
+        out.extend_from_slice(&iova_addr.to_le_bytes());
+        out.extend_from_slice(&byte_len.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
     out
 }
 
@@ -180,12 +233,14 @@ struct IoSurfaceEntry {
     alloc_bytes: usize,
     seed: AtomicU32,
     phys_addrs: Vec<u64>,
+    has_live_frames: bool,
     _owned_frames: Vec<PhysFrame>,
 }
 
 struct IoSurfaceRootInner {
     next_id: AtomicU32,
     surfaces: IrqSpinLock<BTreeMap<u32, Arc<IoSurfaceEntry>>>,
+    bound_gpu: IrqSpinLock<Option<Arc<VirtioGpuController>>>,
 }
 
 /// Global/Registry `IOSurfaceRoot` service managing cross-process zero-copy `IOSurface` buffers!
@@ -206,8 +261,56 @@ impl IoSurfaceRootService {
             inner: Arc::new(IoSurfaceRootInner {
                 next_id: AtomicU32::new(1),
                 surfaces: IrqSpinLock::new(BTreeMap::new()),
+                bound_gpu: IrqSpinLock::new(None),
             }),
         }
+    }
+
+    pub fn bind_virtio_gpu(&self, gpu: Arc<VirtioGpuController>) {
+        *self.inner.bound_gpu.lock() = Some(gpu);
+    }
+
+    pub fn fill_surface_solid_bgra(&self, surface_id: u32, bgra_pixel: u32) -> Result<(), KernReturn> {
+        let ent = self
+            .inner
+            .surfaces
+            .lock()
+            .get(&surface_id)
+            .cloned()
+            .ok_or(KernReturn::IoNotFound)?;
+        if !ent.has_live_frames {
+            return Ok(());
+        }
+        for &pa in &ent.phys_addrs {
+            let io = IoMem::from_phys_range(pa, PAGE_SIZE).map_err(|_| KernReturn::Failure)?;
+            for off in (0..PAGE_SIZE).step_by(4) {
+                io.write_u32(off, bgra_pixel).map_err(|_| KernReturn::Failure)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn present_surface_to_scanout(&self, surface_id: u32) -> Result<u64, KernReturn> {
+        let ent = self
+            .inner
+            .surfaces
+            .lock()
+            .get(&surface_id)
+            .cloned()
+            .ok_or(KernReturn::IoNotFound)?;
+        let gpu = self
+            .inner
+            .bound_gpu
+            .lock()
+            .clone()
+            .ok_or(KernReturn::NotSupported)?;
+        gpu.present_iosurface_zero_copy(
+            surface_id,
+            ent.width,
+            ent.height,
+            ent.stride,
+            &ent.phys_addrs,
+        )
     }
 
     pub fn create_surface(
@@ -240,12 +343,13 @@ impl IoSurfaceRootService {
         let mut owned_frames = Vec::new();
         let mut phys_addrs = Vec::with_capacity(page_cnt);
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut has_live = true;
         for idx in 0..page_cnt {
             if let Ok(frame) = alloc_frame() {
                 phys_addrs.push(frame.phys_addr());
                 owned_frames.push(frame);
             } else {
-                // Deterministic fallback physical tag in uninitialized host test environments
+                has_live = false;
                 phys_addrs.push(0x9000_0000u64 + ((id as u64) << 20) + ((idx * PAGE_SIZE) as u64));
             }
         }
@@ -259,6 +363,7 @@ impl IoSurfaceRootService {
             alloc_bytes,
             seed: AtomicU32::new(1),
             phys_addrs,
+            has_live_frames: has_live,
             _owned_frames: owned_frames,
         });
         self.inner.surfaces.lock().insert(id, entry);
@@ -266,7 +371,7 @@ impl IoSurfaceRootService {
     }
 }
 
-static IOSURFACE_METHODS: [MethodSpec; 5] = [
+static IOSURFACE_METHODS: [MethodSpec; 6] = [
     MethodSpec {
         selector: K_IOSURFACE_CREATE,
         scalar_in: CountSpec::Exact(4),
@@ -304,6 +409,14 @@ static IOSURFACE_METHODS: [MethodSpec; 5] = [
         scalar_in: CountSpec::Exact(1),
         struct_in: SizeSpec::Exact(0),
         scalar_out: CountSpec::Exact(5),
+        struct_out: SizeSpec::Exact(0),
+        allow_async: false,
+    },
+    MethodSpec {
+        selector: K_IOSURFACE_PRESENT_SCANOUT,
+        scalar_in: CountSpec::Exact(1),
+        struct_in: SizeSpec::Exact(0),
+        scalar_out: CountSpec::Exact(1),
         struct_out: SizeSpec::Exact(0),
         allow_async: false,
     },
@@ -369,6 +482,12 @@ impl UserClient for IoSurfaceRootUserClient {
                 args.scalars_out.push(ent.pixel_format as u64);
                 Ok(())
             }
+            K_IOSURFACE_PRESENT_SCANOUT => {
+                let id = args.scalars_in[0] as u32;
+                let flushes = self.svc.present_surface_to_scanout(id)?;
+                args.scalars_out.push(flushes);
+                Ok(())
+            }
             _ => Err(KernReturn::IoUnsupported),
         }
     }
@@ -398,6 +517,16 @@ impl ServiceInstance for IoSurfaceRootService {
             OsValue::string("IOSurfaceRootUserClient"),
         );
         out.insert("IOSurfaceVersion", OsValue::u32(372));
+        out.insert(
+            "AllocatedSurfaces",
+            OsValue::u64(self.inner.surfaces.lock().len() as u64),
+        );
+        if let Some(gpu) = self.inner.bound_gpu.lock().clone() {
+            let tel = gpu.telemetry();
+            out.insert("VirtioGpuScanoutBound", OsValue::Bool(true));
+            out.insert("VirtioGpuFlushes", OsValue::u64(tel.scanout_flushes));
+            out.insert("VirtioGpuControlqCmds", OsValue::u64(tel.controlq_commands));
+        }
     }
 
     fn new_user_client(
@@ -410,10 +539,21 @@ impl ServiceInstance for IoSurfaceRootService {
     }
 }
 
+/// Registers `IOSurfaceRoot` into `IoRegistry` and returns `(entry, service)` so `VirtioGpuController` can bind!
+pub fn register_iosurface_root_with_service(
+    registry: &Arc<IoRegistry>,
+) -> (Arc<RegistryEntry>, IoSurfaceRootService) {
+    let svc = IoSurfaceRootService::new();
+    let node = RegistryEntry::with_service(
+        "IOSurfaceRoot",
+        "com.apple.iokit.IOSurface",
+        Arc::new(svc.clone()),
+    );
+    RegistryEntry::attach_child(registry.root(), Arc::clone(&node));
+    (node, svc)
+}
+
 /// Registers `IOSurfaceRoot` into `IoRegistry` so `IOServiceGetMatchingService("IOSurfaceRoot")` succeeds!
 pub fn register_iosurface_root(registry: &Arc<IoRegistry>) -> Arc<RegistryEntry> {
-    let svc = Arc::new(IoSurfaceRootService::new());
-    let node = RegistryEntry::with_service("IOSurfaceRoot", "com.apple.iokit.IOSurface", svc);
-    RegistryEntry::attach_child(registry.root(), Arc::clone(&node));
-    node
+    register_iosurface_root_with_service(registry).0
 }

@@ -254,6 +254,39 @@ impl KqueueInstance {
         self.notes.lock().is_empty()
     }
 
+    /// Returns `true` when `wlh_id` currently has an active `dispatch_sync` / drain owner
+    /// (`kqwl_owner` in XNU `kern_event.c`): either an active `NOTE_WL_SYNC_WAKE` owner knote
+    /// `(EVFILT_WORKLOOP, tid != wlh_id)` exists, or `&dq->dq_state` (`EV_EXTIDX_WL_ADDR`) holds
+    /// a non-zero `DLOCK_OWNER_MASK` owner thread port.
+    pub fn has_active_workloop_sync_owner(
+        &self,
+        wlh_id: u64,
+        vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
+    ) -> bool {
+        let g = self.notes.lock();
+        for (&(filt, ident), kn) in g.iter() {
+            if filt == EVFILT_WORKLOOP
+                && ident != wlh_id
+                && (kn.watch_fflags & NOTE_WL_SYNC_WAKE) != 0
+            {
+                return true;
+            }
+        }
+        if let (Some(kn), Some(read_fn)) = (g.get(&(EVFILT_WORKLOOP, wlh_id)), vm_read_u64) {
+            let wl_addr = kn.ext[EV_EXTIDX_WL_ADDR];
+            if wl_addr >= 0x1000 {
+                if let Some(dq_state) = read_fn(wl_addr) {
+                    if (dq_state >> 32) != 0
+                        && (dq_state & crate::psynch_consts::DISPATCH_QUEUE_DRAIN_OWNER_MASK) != 0
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Returns `true` when `(EVFILT_WORKLOOP, waiter_ident)` has `NOTE_WL_SYNC_WAIT` set
     /// without a matching preposted or delivered `NOTE_WL_SYNC_WAKE`.
     pub fn is_workloop_sync_wait_pending(&self, waiter_ident: u64) -> bool {
@@ -615,6 +648,40 @@ impl KqueueInstance {
 
                 if !kn.triggered {
                     continue;
+                }
+
+                if kn.filter == EVFILT_WORKLOOP
+                    && (kn.watch_fflags & NOTE_WL_THREAD_REQUEST) != 0
+                    && kn.ext[EV_EXTIDX_WL_ADDR] >= 0x1000
+                {
+                    if let Some(read_fn) = vm_read_u64 {
+                        if let Some(dq_state) = read_fn(kn.ext[EV_EXTIDX_WL_ADDR]) {
+                            if (dq_state >> 32) != 0 {
+                                if (dq_state
+                                    & crate::psynch_consts::DISPATCH_QUEUE_DRAIN_OWNER_MASK)
+                                    != 0
+                                {
+                                    // Drain lock currently held; defer delivery until released.
+                                    continue;
+                                }
+                                let is_base_wlh = (dq_state
+                                    & crate::psynch_consts::DISPATCH_QUEUE_ROLE_MASK)
+                                    == crate::psynch_consts::DISPATCH_QUEUE_ROLE_BASE_WLH;
+                                let is_enqueued = (dq_state
+                                    & crate::psynch_consts::DISPATCH_QUEUE_ENQUEUED)
+                                    != 0;
+                                let on_mgr = (dq_state
+                                    & crate::psynch_consts::DISPATCH_QUEUE_ENQUEUED_ON_MGR)
+                                    != 0;
+                                if !is_base_wlh || !is_enqueued || on_mgr {
+                                    // Stale thread request after queue already drained; drop wake.
+                                    kn.triggered = false;
+                                    kn.pending_fflags = 0;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 let out_fflags = if kn.filter == EVFILT_MACHPORT

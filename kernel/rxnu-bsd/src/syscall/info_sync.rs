@@ -727,7 +727,13 @@ impl XnuSyscallRouter {
                 }
                 Ok(0)
             }
-            380..=390 | 424..=426 => Ok(0),
+            SYS_MAC_SYSCALL => crate::amfi::evaluate_mac_syscall(
+                proc,
+                frame.arg0_rdi,
+                frame.arg1_rsi as i32,
+                frame.arg2_rdx,
+            ),
+            380 | 382..=390 | 424..=426 => Ok(0),
             538 | 539 => {
                 // `task_inspect_for_pid` (#538) / `task_read_for_pid` (#539): `(target_tport, pid, *t)`
                 let target_pid = frame.arg1_rsi as u32;

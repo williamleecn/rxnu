@@ -38,7 +38,7 @@ if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
     exit 1
 fi
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v7.4.0 (M44) Kernel ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI & Production RXNU v8.0.0 (M45) Kernel ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
@@ -259,6 +259,14 @@ echo "=== [M44-CHECK 10] Dual-Stack IPv6 (ping6 ::1), netstat PCB/Routes, UDP DN
 /usr/sbin/netstat -an -p tcp
 /usr/bin/dig @10.0.3.2 -p 15353 rxnu-m44.test +short && echo "M44_DIG_EXIT=$?"
 /usr/bin/ssh -n -T -p 22 -i /private/var/root/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/tmp/known_hosts -o BatchMode=yes root@127.0.0.1 'echo RXNU_M44_LIVE_SSH_PORT22_OK' && echo "M44_SSH_EXIT=$?"
+echo "=== [M45-CHECK 11] PCIe VirtIO-GPU 2D VT-d Zero-Copy IOSurface Scanout & AMFI / codesign -v / spctl ==="
+/usr/sbin/ioreg -b -n "AppleVirtIOGPUDriver"
+/usr/sbin/ioreg -b -n "IOSurfaceRoot"
+/usr/sbin/ioreg -b -n "AppleMobileFileIntegrity"
+/usr/local/bin/ls_amfi_signed -1 /sbin/launchd && echo "M45_SIGNED_EXEC_EXIT=$?"
+/usr/bin/codesign -v -v /usr/local/bin/ls_amfi_signed 2>&1 && echo "M45_CODESIGN_VERIFY_EXIT=$?"
+/usr/bin/codesign -dv /usr/libexec/amfid 2>&1 | /usr/bin/head -n 6
+/usr/sbin/spctl --status 2>&1 && echo "M45_SPCTL_EXIT=$?"
 echo "=== [V6-ALL-CHECKS-PASSED] Halting System via /sbin/reboot -q ==="
 /sbin/reboot -q
 GUEST_CMDS
@@ -270,6 +278,7 @@ GUEST_CMDS
         -cpu Haswell-noTSX,+rdtscp,+rdrand,+aes,+pclmulqdq \
         -m 2048M \
         -vga std \
+        -device virtio-gpu-pci,disable-legacy=on,iommu_platform=on \
         -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
         -drive format=raw,file="fat:rw:${ESP_DIR}" \
         -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \
@@ -332,6 +341,20 @@ GUEST_CMDS
         "M44_DIG_EXIT=0" \
         "RXNU_M44_LIVE_SSH_PORT22_OK" \
         "M44_SSH_EXIT=0" \
+        "VirtIO-GPU 2D 1af4:1050 online:" \
+        "zero-copy flushes=1 cmds=6 VT-d FSTS=0x0" \
+        "\"IOClass\" = \"AppleVirtIOGPU\"" \
+        "\"VirtioGpuScanoutBound\" = Yes" \
+        "\"VirtioGpuFlushes\" = 1" \
+        "\"IOClass\" = \"AppleMobileFileIntegrity\"" \
+        "\"HostSpecialPort\" = 18" \
+        "M45_SIGNED_EXEC_EXIT=0" \
+        "valid on disk" \
+        "satisfies its Designated Requirement" \
+        "M45_CODESIGN_VERIFY_EXIT=0" \
+        "Identifier=com.apple.amfid" \
+        "assessments enabled" \
+        "M45_SPCTL_EXIT=0" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -365,6 +388,7 @@ exec qemu-system-x86_64 \
     -cpu Haswell-noTSX,+rdtscp,+rdrand,+aes,+pclmulqdq \
     -m 2048M \
     -vga std \
+    -device virtio-gpu-pci,disable-legacy=on,iommu_platform=on \
     -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
     -drive format=raw,file="fat:rw:${ESP_DIR}" \
     -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \

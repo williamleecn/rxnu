@@ -1,8 +1,9 @@
-//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v6.0.0` GA).
+//! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v8.0.0` GA).
 //!
 //! Completely isolated from `--features ktest`:
 //! 1. Initializes PCIe ECAM, Intel VT-d IOMMU, dynamic `.rkext` SATA AHCI, Intel `e1000e` NIC (DHCPv4
-//!    + hardware BSD socket pump), GOP Framebuffer, 64-bit Commpage v14, and 4-Core ACPI MADT SMP.
+//!    + hardware BSD socket pump), PCIe `VirtIO-GPU 2D` (`1af4:1050`) + zero-copy `IOSurface` scanout,
+//!    GOP Framebuffer, `AppleMobileFileIntegrity` (`AMFI`), 64-bit Commpage v14, and 4-Core ACPI MADT SMP.
 //! 2. Mounts official Apple `BaseSystem_15.2_24C101.dmg` HFS+ v4 root volume (`54,920` files, `12,466`
 //!    folders) via `rxnu-hfsplus` with zero upfront RAM preload and writable `RamFs` overlay.
 //! 3. Spawns unmodified Apple `/sbin/launchd` as **`PID 1`** (`ppid = 0`, `uid = 0`) to manage system
@@ -328,11 +329,7 @@ fn init_gop_vt0_console_sink(fb_info: rxnu_hal::boot_proto::FramebufferInfo) {
 }
 
 fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
-    // Mask GUI/Installer-only LaunchDaemons on headless QEMU Q35 so `/sbin/launchd` (`PID 1`)
-    // boots cleanly and supervises our headless console shell LaunchDaemon (`org.rxnu.console`)!
     if let Some(hfs) = vfs.mounted_hfsplus_root() {
-        // Stage M37 (`v6.2.0`): Preserve core on-demand BaseSystem XPC System Daemons so
-        // `PID 1 /sbin/launchd` registers their MachServices natively without lookup warnings!
         const ALLOWED_CORE_XPC_DAEMONS: &[&str] = &[
             "com.apple.notifyd.plist",
             "com.apple.bsd.dirhelper.plist",
@@ -360,22 +357,30 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
             "/System/Library/Frameworks/Security.framework/Versions/A/XPCServices",
             "/System/Library/PrivateFrameworks/AccountPolicy.framework/XPCServices",
             "/System/Library/PrivateFrameworks/AccountPolicy.framework/Versions/A/XPCServices",
+            "/System/Library/PrivateFrameworks/MobileAsset.framework/XPCServices",
+            "/System/Library/PrivateFrameworks/MobileAsset.framework/Versions/A/XPCServices",
         ] {
             let _ = vfs.unlink(xpc_dir);
         }
     }
 
-    let _ = vfs.mkdir("/private");
-    let _ = vfs.mkdir("/private/tmp");
-    let _ = vfs.mkdir("/private/var");
-    let _ = vfs.mkdir("/private/var/run");
-    let _ = vfs.mkdir("/private/var/log");
-    let _ = vfs.mkdir("/private/var/db");
-    let _ = vfs.mkdir("/private/var/root");
-    let _ = vfs.mkdir("/private/etc");
-    let _ = vfs.mkdir("/Library");
-    let _ = vfs.mkdir("/Library/LaunchDaemons");
     for d in [
+        "/private",
+        "/private/tmp",
+        "/private/var",
+        "/private/var/run",
+        "/private/var/log",
+        "/private/var/db",
+        "/private/var/root",
+        "/private/var/folders",
+        "/private/var/protected",
+        "/private/var/protected/trustd",
+        "/private/var/protected/trustd/private",
+        "/private/var/Keychains",
+        "/private/etc",
+        "/Library",
+        "/Library/LaunchDaemons",
+        "/Library/Keychains",
         "/System/Cryptexes",
         "/System/Cryptexes/App",
         "/System/Cryptexes/App/System",
@@ -388,20 +393,23 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
         "/private/var/db/ManagedConfigurationFiles",
         "/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices",
         "/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices/LaunchDaemons",
+        "/usr",
+        "/usr/local",
+        "/usr/local/bin",
+        "/usr/libexec",
+        "/usr/sbin",
+        "/private/var/db/diagnostics",
+        "/private/var/db/uuidtext",
+        "/Volumes",
     ] {
         let _ = vfs.mkdir(d);
     }
-    let _ = vfs.mkdir("/usr");
-    let _ = vfs.mkdir("/usr/libexec");
-    let _ = vfs.mkdir("/usr/sbin");
+
     let noop_sh = b"#!/bin/sh\nexit 0\n";
     let _ = vfs.insert_file_with_mode("/usr/libexec/rc.temporaryDataVolume", 0o100755, noop_sh.to_vec());
     let _ = vfs.insert_file_with_mode("/private/etc/rc.cdrom", 0o100755, noop_sh.to_vec());
     let _ = vfs.insert_file_with_mode("/usr/sbin/BootCacheControl", 0o100755, noop_sh.to_vec());
-
     vfs.enable_oslog_device();
-    let _ = vfs.mkdir("/private/var/db/diagnostics");
-    let _ = vfs.mkdir("/private/var/db/uuidtext");
 
     let da_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -410,29 +418,14 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
     <key>Label</key>
     <string>com.apple.DiskArbitration.diskarbitrationd</string>
     <key>ProgramArguments</key>
-    <array>
-        <string>/usr/libexec/diskarbitrationd</string>
-    </array>
-    <key>StandardInPath</key>
-    <string>/dev/null</string>
-    <key>StandardOutPath</key>
-    <string>/dev/null</string>
-    <key>StandardErrorPath</key>
-    <string>/dev/null</string>
-    <key>POSIXSpawnType</key>
-    <string>Interactive</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>__CFPREFERENCES_AVOID_DAEMON</key>
-        <string>1</string>
-    </dict>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>MachServices</key>
-    <dict>
-        <key>com.apple.DiskArbitration.diskarbitrationd</key>
-        <true/>
-    </dict>
+    <array><string>/usr/libexec/diskarbitrationd</string></array>
+    <key>StandardInPath</key><string>/dev/null</string>
+    <key>StandardOutPath</key><string>/dev/null</string>
+    <key>StandardErrorPath</key><string>/dev/null</string>
+    <key>POSIXSpawnType</key><string>Interactive</string>
+    <key>EnvironmentVariables</key><dict><key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string></dict>
+    <key>RunAtLoad</key><true/>
+    <key>MachServices</key><dict><key>com.apple.DiskArbitration.diskarbitrationd</key><true/></dict>
 </dict>
 </plist>
 "#;
@@ -441,38 +434,23 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
         0o100644,
         da_plist.to_vec(),
     );
-    let _ = vfs.mkdir("/Volumes");
 
     let od_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key>
-    <string>com.apple.opendirectoryd</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/usr/libexec/opendirectoryd</string>
-    </array>
-    <key>StandardInPath</key>
-    <string>/dev/null</string>
-    <key>StandardOutPath</key>
-    <string>/dev/null</string>
-    <key>StandardErrorPath</key>
-    <string>/dev/null</string>
-    <key>POSIXSpawnType</key>
-    <string>Interactive</string>
+    <key>Label</key><string>com.apple.opendirectoryd</string>
+    <key>ProgramArguments</key><array><string>/usr/libexec/opendirectoryd</string></array>
+    <key>StandardInPath</key><string>/dev/null</string>
+    <key>StandardOutPath</key><string>/dev/null</string>
+    <key>StandardErrorPath</key><string>/dev/null</string>
+    <key>POSIXSpawnType</key><string>Interactive</string>
     <key>EnvironmentVariables</key>
     <dict>
-        <key>__CFPREFERENCES_AVOID_DAEMON</key>
-        <string>1</string>
-        <key>__CF_USER_TEXT_ENCODING</key>
-        <string>0x0:0:0</string>
+        <key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string>
+        <key>__CF_USER_TEXT_ENCODING</key><string>0x0:0:0</string>
     </dict>
-    <key>MachServices</key>
-    <dict>
-        <key>com.apple.system.opendirectoryd.api</key>
-        <true/>
-    </dict>
+    <key>MachServices</key><dict><key>com.apple.system.opendirectoryd.api</key><true/></dict>
 </dict>
 </plist>
 "#;
@@ -486,32 +464,17 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key>
-    <string>com.apple.configd</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/usr/libexec/configd</string>
-        <string>-b</string>
-    </array>
-    <key>StandardInPath</key>
-    <string>/dev/null</string>
-    <key>StandardOutPath</key>
-    <string>/dev/null</string>
-    <key>StandardErrorPath</key>
-    <string>/dev/null</string>
-    <key>POSIXSpawnType</key>
-    <string>Interactive</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>__CFPREFERENCES_AVOID_DAEMON</key>
-        <string>1</string>
-    </dict>
+    <key>Label</key><string>com.apple.configd</string>
+    <key>ProgramArguments</key><array><string>/usr/libexec/configd</string><string>-b</string></array>
+    <key>StandardInPath</key><string>/dev/null</string>
+    <key>StandardOutPath</key><string>/dev/null</string>
+    <key>StandardErrorPath</key><string>/dev/null</string>
+    <key>POSIXSpawnType</key><string>Interactive</string>
+    <key>EnvironmentVariables</key><dict><key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string></dict>
     <key>MachServices</key>
     <dict>
-        <key>com.apple.SystemConfiguration.configd</key>
-        <true/>
-        <key>com.apple.SystemConfiguration.configd.watchdog</key>
-        <true/>
+        <key>com.apple.SystemConfiguration.configd</key><true/>
+        <key>com.apple.SystemConfiguration.configd.watchdog</key><true/>
     </dict>
 </dict>
 </plist>
@@ -522,32 +485,48 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
         configd_plist.to_vec(),
     );
 
+    let amfid_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.apple.MobileFileIntegrity</string>
+    <key>ProgramArguments</key><array><string>/usr/libexec/amfid</string></array>
+    <key>StandardInPath</key><string>/dev/null</string>
+    <key>StandardOutPath</key><string>/dev/null</string>
+    <key>StandardErrorPath</key><string>/dev/null</string>
+    <key>POSIXSpawnType</key><string>Interactive</string>
+    <key>EnvironmentVariables</key><dict><key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string></dict>
+    <key>MachServices</key>
+    <dict>
+        <key>com.apple.MobileFileIntegrity</key><true/>
+    </dict>
+</dict>
+</plist>
+"#;
+    let _ = vfs.insert_file_with_mode(
+        "/System/Library/LaunchDaemons/com.apple.MobileFileIntegrity.plist",
+        0o100644,
+        amfid_plist.to_vec(),
+    );
+
     let console_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key>
-    <string>org.rxnu.console</string>
-    <key>Program</key>
-    <string>/bin/bash</string>
+    <key>Label</key><string>org.rxnu.console</string>
+    <key>Program</key><string>/bin/bash</string>
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
         <string>-c</string>
         <string>export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/private/var/root TERM=vt100; echo "[org.rxnu.console] /bin/bash console ready (PID=$$ PPID=$PPID)"; exec /bin/bash --norc --noprofile -s</string>
     </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>AbandonProcessGroup</key>
-    <true/>
-    <key>StandardInPath</key>
-    <string>/dev/console</string>
-    <key>StandardOutPath</key>
-    <string>/dev/console</string>
-    <key>StandardErrorPath</key>
-    <string>/dev/console</string>
-    <key>WorkingDirectory</key>
-    <string>/</string>
+    <key>RunAtLoad</key><true/>
+    <key>AbandonProcessGroup</key><true/>
+    <key>StandardInPath</key><string>/dev/console</string>
+    <key>StandardOutPath</key><string>/dev/console</string>
+    <key>StandardErrorPath</key><string>/dev/console</string>
+    <key>WorkingDirectory</key><string>/</string>
 </dict>
 </plist>
 "#;
@@ -566,11 +545,10 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
         0o100644,
         b"nameserver 10.0.3.3\n".to_vec(),
     );
-
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v7.4.0 (M44) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v8.0.0 (M45) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -584,13 +562,14 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     .unwrap_or(0);
     let _ahci_rkext = load_boot_ahci_rkext(ctx, &registry, &pci_mgr);
     let _ = register_gop_framebuffer(&registry, ctx.boot_info().framebuffer);
-    let _ = drv_virtio_gpu::register_iosurface_root(&registry);
+    let (_iosurface_node, iosurface_svc) = drv_virtio_gpu::register_iosurface_root_with_service(&registry);
+    let _amfi_node = rxnu_bsd::amfi::register_amfi_service(&registry);
     init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
 
     let _commpage = MappedCommpage::install_global(
         ctx.boot_info().total_usable_ram_bytes(),
         1,
-        0x0000_0009, // `DyldCommPage::skipIgnition` (0x8) | `active` (0x1) per apple-oss-distributions/dyld
+        0x0000_0009,
     )
     .expect("install global 64-bit Commpage v14");
 
@@ -609,7 +588,36 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         Arc::new(KernelExecutor::new()),
     );
     let root_vfs = RamFs::new(true);
-    let _vtd_guard = init_vtd_and_e1000e(ctx, &registry, &pci_mgr, &root_vfs);
+    let vtd_guard = init_vtd_and_e1000e(ctx, &registry, &pci_mgr, &root_vfs);
+    if let Some(ref vtd) = vtd_guard {
+        let gpu_drv = drv_virtio_gpu::VirtioGpuDriver::new(Arc::clone(vtd));
+        if pci_mgr.register_driver(gpu_drv.clone()) > 0 {
+            if let Some(gpu) = gpu_drv.controller() {
+                iosurface_svc.bind_virtio_gpu(Arc::clone(&gpu));
+                if let Ok((sid, _, _, _)) = iosurface_svc.create_surface(
+                    64,
+                    64,
+                    4,
+                    drv_virtio_gpu::IOSURFACE_PIXEL_FORMAT_BGRA,
+                ) {
+                    let _ = iosurface_svc.fill_surface_solid_bgra(sid, 0xFF00_D4AA);
+                    let _ = iosurface_svc.present_surface_to_scanout(sid);
+                    let tel = gpu.telemetry();
+                    let fsts = vtd.fault_status().unwrap_or(0);
+                    kprintln!(
+                        "[pid 0: kernel_task] VirtIO-GPU 2D 1af4:1050 online: {}x{} scanouts={}, IOSurface#{} zero-copy flushes={} cmds={} VT-d FSTS=0x{:x}",
+                        tel.display_width,
+                        tel.display_height,
+                        tel.num_scanouts,
+                        sid,
+                        tel.scanout_flushes,
+                        tel.controlq_commands,
+                        fsts
+                    );
+                }
+            }
+        }
+    }
 
     // Probe SATA AHCI ports 3, 1, 2 for Apple HFS+ BaseSystem (`BaseSystem_15.2_24C101.dmg`) or APFS!
     let mut mounted_hfs = false;
@@ -669,6 +677,15 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         root_vfs.provision_disk_devices(mounted_hfs_disk.take(), 4_194_304);
 
         provision_basesystem_launchd_overlay(&root_vfs);
+        for seed_bin in ["/sbin/launchd", "/bin/ls", "/usr/libexec/amfid"] {
+            let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(&root_vfs, seed_bin);
+        }
+        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_copy(
+            &root_vfs,
+            "/bin/ls",
+            "/usr/local/bin/ls_amfi_signed",
+            "com.apple.ls",
+        );
         let mut ssh_seed = [0u8; 32];
         rxnu_hal::csprng::fill_csprng_bytes(&mut ssh_seed);
         root_vfs.provision_openssh_server_config(ssh_seed);
@@ -690,9 +707,6 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     let pid1 = BsdProcess::spawn_isolated_cr3_with_ppid(1, 0, 0, Arc::clone(&root_vfs))
         .expect("spawn PID 1 isolated CR3 task");
     if pid1_path == "/sbin/launchd" {
-        // Per XNU `bsd/kern/bsd_init.c` (`bsd_utaskbootstrap`), `PID 0 kernel_task` spawns
-        // `PID 1 /sbin/launchd` with an empty `filedesc` table (`0` open FDs); `/sbin/launchd`
-        // opens `/dev/console` itself and rejects pre-opened `stdout` (`fd 1`)!
         pid1.fds.lock().close_all();
     }
     let launch = pid1

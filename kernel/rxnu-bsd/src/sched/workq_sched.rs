@@ -403,7 +403,18 @@ impl SchedulerInner {
             .collect();
 
         for (kqid, kq) in workloops {
-            if self.is_workloop_currently_owned(proc.pid, kqid) {
+            let sync_owned = {
+                let vm_read_cb = |uaddr: u64| -> Option<u64> {
+                    proc.task
+                        .vm
+                        .lock()
+                        .read_user_bytes(uaddr, 8)
+                        .ok()
+                        .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
+                };
+                kq.has_active_workloop_sync_owner(kqid, Some(&vm_read_cb))
+            };
+            if self.is_workloop_currently_owned(proc.pid, kqid) || sync_owned {
                 continue;
             }
             // Make sure a worker slot is available BEFORE consuming edge-triggered events!
@@ -413,11 +424,21 @@ impl SchedulerInner {
             let mut ready = {
                 let fds_guard = proc.fds.lock();
                 let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                kq.process_qos_with_fd_poll(
+                let vm_read_cb = |uaddr: u64| -> Option<u64> {
+                    proc.task
+                        .vm
+                        .lock()
+                        .read_user_bytes(uaddr, 8)
+                        .ok()
+                        .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
+                };
+                kq.process_qos_full(
                     &proc.task.ipc.lock(),
                     Some(&poll_cb),
+                    Some(&vm_read_cb),
                     &[],
                     WQ_KEVENT_LIST_LEN,
+                    false,
                 )
             };
             if ready.is_empty() {

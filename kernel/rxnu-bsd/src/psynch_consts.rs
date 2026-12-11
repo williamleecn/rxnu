@@ -48,3 +48,10 @@ pub const WQ_KEVENT_LIST_LEN: usize = 16;
 pub const WQ_KEVENT_DATA_SIZE: usize = 32 * 1024;
 
 pub const MAX_WORKQ_THREADS_PER_PROC: u32 = 64;
+
+// Apple libdispatch `dq_state` bitfield masks (`src/queue_internal.h` & `src/shims/lock.h`)
+pub const DISPATCH_QUEUE_ENQUEUED: u64 = 0x0000_0000_0000_0001;
+pub const DISPATCH_QUEUE_DRAIN_OWNER_MASK: u64 = 0x0000_0000_FFFF_FFFC;
+pub const DISPATCH_QUEUE_ROLE_MASK: u64 = 0x0000_0030_0000_0000;
+pub const DISPATCH_QUEUE_ROLE_BASE_WLH: u64 = 0x0000_0020_0000_0000;
+pub const DISPATCH_QUEUE_ENQUEUED_ON_MGR: u64 = 0x0000_0040_0000_0000;

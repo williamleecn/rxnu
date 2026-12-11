@@ -275,7 +275,13 @@ impl XnuSyscallRouter {
             }
 
             // MAC policy hooks (`__mac_execve` `#380`, `__mac_syscall` `#381`, `__mac_get_proc` `#386`, etc.)
-            380 | SYS_MAC_SYSCALL | 382..=393 | 408 | 409 | 426 => Ok(0),
+            SYS_MAC_SYSCALL => crate::amfi::evaluate_mac_syscall(
+                proc,
+                frame.arg0_rdi,
+                frame.arg1_rsi as i32,
+                frame.arg2_rdx,
+            ),
+            380 | 382..=393 | 408 | 409 | 426 => Ok(0),
 
             // BSM Audit (`audit` `#350`, `auditon` `#351`, `getauid` `#353`, `setauid` `#354`,
             // `getaudit_addr` `#357`, `setaudit_addr` `#358`, `audit_session_self` `#428`,

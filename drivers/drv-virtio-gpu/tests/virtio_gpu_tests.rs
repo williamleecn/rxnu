@@ -1,5 +1,6 @@
-//! Stage M40 (`v7.0.0` GA) — Integration Tests for VirtIO-GPU 2D Wire Codecs & Cross-Process
-//! Zero-Copy `IOSurfaceRoot` / `IOSurfaceRootUserClient` Shared Framebuffer Grants.
+//! Stage M40..M45 (`v8.0.0` GA) — Integration Tests for VirtIO-GPU 2D Wire Codecs,
+//! Scatter-Gather `RESOURCE_ATTACH_BACKING`, `GET_DISPLAY_INFO`, & Cross-Process Zero-Copy
+//! `IOSurfaceRoot` / `IOSurfaceRootUserClient` Shared Framebuffer Grants.
 
 use drv_virtio_gpu::*;
 use rio_kit::{IoRegistry, MethodArgs, ServiceInstance, TaskCredentials};
@@ -31,6 +32,42 @@ fn test_m40_virtio_gpu_2d_wire_codecs_and_pci_matching() {
         VirtioGpuCtrlHdr::decode(&fl).unwrap().cmd_type,
         VIRTIO_GPU_CMD_RESOURCE_FLUSH
     );
+}
+
+#[test]
+fn test_m45_virtio_gpu_display_info_and_attach_backing_scatter_gather_codecs() {
+    let di_req = encode_get_display_info();
+    assert_eq!(
+        VirtioGpuCtrlHdr::decode(&di_req).unwrap().cmd_type,
+        VIRTIO_GPU_CMD_GET_DISPLAY_INFO
+    );
+
+    let mut fake_resp = vec![0u8; VIRTIO_GPU_DISPLAY_INFO_RESP_LEN];
+    fake_resp[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());
+    fake_resp[32..36].copy_from_slice(&1920u32.to_le_bytes());
+    fake_resp[36..40].copy_from_slice(&1080u32.to_le_bytes());
+    fake_resp[40..44].copy_from_slice(&1u32.to_le_bytes());
+    let (w, h, en) = decode_display_info_primary(&fake_resp).unwrap();
+    assert_eq!((w, h, en), (1920, 1080, true));
+
+    let sg = [
+        (VIRTIO_GPU_SURFACE_IOVA_BASE, 4096u32),
+        (VIRTIO_GPU_SURFACE_IOVA_BASE + 0x1000, 4096u32),
+        (VIRTIO_GPU_SURFACE_IOVA_BASE + 0x2000, 4096u32),
+    ];
+    let ab = encode_resource_attach_backing(9, &sg);
+    assert_eq!(ab.len(), 32 + 3 * 16);
+    assert_eq!(
+        VirtioGpuCtrlHdr::decode(&ab).unwrap().cmd_type,
+        VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING
+    );
+    assert_eq!(u32::from_le_bytes(ab[24..28].try_into().unwrap()), 9);
+    assert_eq!(u32::from_le_bytes(ab[28..32].try_into().unwrap()), 3);
+    assert_eq!(
+        u64::from_le_bytes(ab[48..56].try_into().unwrap()),
+        VIRTIO_GPU_SURFACE_IOVA_BASE + 0x1000
+    );
+    assert_eq!(u32::from_le_bytes(ab[56..60].try_into().unwrap()), 4096);
 }
 
 #[test]
