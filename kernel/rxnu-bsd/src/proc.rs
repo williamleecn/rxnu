@@ -292,6 +292,7 @@ impl BsdProcess {
         };
         let mut cloned_fds = self.fds.lock().clone_for_fork();
         cloned_fds.set_owner_pid(child_pid);
+        self.vfs.posix_sem.clone_handles_for_fork(self.pid, child_pid);
         let cloned_cwd = self.cwd.lock().clone();
         let cloned_sr = self.shared_region.lock().clone();
         let cloned_tls = *self.cthread_tls_base.lock();
@@ -462,6 +463,7 @@ impl BsdProcess {
         self.fds.lock().close_cloexec_on_exec();
         self.signals.lock().reset_for_exec();
         self.vfs.sysv_shm.cleanup_on_exec_or_exit(self.pid);
+        self.vfs.posix_sem.close_all_for_pid(self.pid);
         *self.shared_region.lock() = SharedRegionState::default();
         self.task.vm.lock().reset_for_execve();
         *self.cthread_tls_base.lock() = 0;

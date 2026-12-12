@@ -611,6 +611,7 @@ impl SchedulerInner {
         qos_clutch::detach_clutch_thread(cur_tid);
         if terminate_whole_proc {
             self.cleanup_workq_for_pid(pid);
+            self.tasks[cur].proc.vfs.posix_sem.close_all_for_pid(pid);
             self.tasks[cur].proc.fds.lock().close_all();
             self.tasks[cur].proc.task.ipc.lock().teardown_all_rights();
             for t in &mut self.tasks {

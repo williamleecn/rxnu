@@ -344,7 +344,7 @@ pub(super) fn suspend_or_short_spin_restart(
 
 /// Attempts to block `cur` into `blocked_state` with `saved_ctx` and switch/park CPU; returns `None`
 /// if in a single-threaded non-AP session with zero runnable/sleeping peers (restoring `Running`).
-pub(super) fn try_block_task_or_restore(
+pub(crate) fn try_block_task_or_restore(
     sched: &mut SchedulerInner,
     cur: usize,
     saved_ctx: SavedRing3Context,

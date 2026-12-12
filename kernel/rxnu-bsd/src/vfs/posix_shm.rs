@@ -211,6 +211,7 @@ impl RamFs {
             if (oflags & O_TRUNC) != 0 && (oflags & 0x3) != O_RDONLY {
                 existing.resize(0, use_hw)?;
             }
+            self.posix_sem.note_shm_open();
             return Ok(existing);
         }
         if (oflags & O_CREAT) == 0 {
@@ -218,15 +219,21 @@ impl RamFs {
         }
         let created = PosixShmObject::new(key.clone(), mode);
         g.insert(key, Arc::clone(&created));
+        self.posix_sem.note_shm_open();
         Ok(created)
     }
 
     pub fn shm_unlink(&self, raw_name: &str) -> BsdResult<()> {
         let key = normalize_posix_shm_name(raw_name)?;
         if self.posix_shm.lock().remove(&key).is_some() {
+            self.posix_sem.note_shm_unlink();
             Ok(())
         } else {
             Err(Errno::Enoent)
         }
+    }
+
+    pub fn active_posix_shm_count(&self) -> usize {
+        self.posix_shm.lock().len()
     }
 }

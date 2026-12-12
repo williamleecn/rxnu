@@ -200,6 +200,7 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.ulock_turnstile_summary" => Some(&[1, 144]),
         "kern.sched_qos_summary" => Some(&[1, 145]),
         "kern.psynch_summary" => Some(&[1, 146]),
+        "kern.posix_sem_shm_summary" => Some(&[1, 147]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -242,7 +243,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v12.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v12.1.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -466,6 +467,11 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 146) => {
             let mut s = crate::psynch::psynch_telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 147) => {
+            let mut s = proc.vfs.posix_sem.telemetry_summary(proc.vfs.active_posix_shm_count());
             s.push('\0');
             Ok((s.into_bytes(), false))
         }

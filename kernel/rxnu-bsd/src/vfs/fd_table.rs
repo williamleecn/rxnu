@@ -79,7 +79,7 @@ impl FdTable {
 
     pub fn alloc_posix_shm_fd(&mut self, shm: Arc<PosixShmObject>, flags: i32) -> BsdResult<i32> {
         let fd = self.alloc_free_fd_from(0)?;
-        let cloexec = (flags & O_CLOEXEC) != 0;
+        let cloexec = true;
         let file = OpenFile::new(VfsEntry::PosixShm(shm), flags, 0, &self.vfs);
         self.table.insert(fd, FdEntry::new(file, cloexec));
         Ok(fd)

@@ -854,6 +854,51 @@ impl XnuSyscallRouter {
                 proc.vfs.shm_unlink(&raw_name)?;
                 Ok(0)
             }
+            SYS_SEM_OPEN => {
+                let raw_name = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 256)
+                    .map_err(Errno::from_kern_return)?;
+                let h = proc.vfs.posix_sem.sem_open(
+                    proc.pid,
+                    &raw_name,
+                    frame.arg1_rsi as i32,
+                    frame.arg2_rdx as u16,
+                    frame.arg3_r10 as i32,
+                )?;
+                Ok(h as i64)
+            }
+            SYS_SEM_CLOSE => {
+                proc.vfs.posix_sem.sem_close(proc.pid, frame.arg0_rdi as i32)?;
+                Ok(0)
+            }
+            SYS_SEM_UNLINK => {
+                let raw_name = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_cstring(frame.arg0_rdi, 256)
+                    .map_err(Errno::from_kern_return)?;
+                proc.vfs.posix_sem.sem_unlink(&raw_name)?;
+                Ok(0)
+            }
+            SYS_SEM_TRYWAIT => {
+                proc.vfs.posix_sem.sem_trywait(proc.pid, frame.arg0_rdi as i32)?;
+                Ok(0)
+            }
+            SYS_SEM_WAIT | SYS_SEM_WAIT_NOCANCEL => {
+                let sem = proc.vfs.posix_sem.lookup_handle(proc.pid, frame.arg0_rdi as i32)?;
+                proc.vfs.posix_sem.note_sem_wait();
+                if sem.try_acquire() { Ok(0) } else { Err(Errno::Eagain) }
+            }
+            SYS_SEM_POST => {
+                let sem = proc.vfs.posix_sem.lookup_handle(proc.pid, frame.arg0_rdi as i32)?;
+                sem.try_increment()?;
+                proc.vfs.posix_sem.note_sem_post(false);
+                Ok(0)
+            }
             SYS_NECP_OPEN
             | SYS_NECP_CLIENT_ACTION
             | SYS_NECP_MATCH_POLICY

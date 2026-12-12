@@ -698,6 +698,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         XnuSyscall::UnixBsd(SYS_ULOCK_WAKE) => {
             return handle_ulock_wake(frame);
         }
+        XnuSyscall::UnixBsd(num @ (271 | 273 | 420)) => return crate::posix_sem::handle_posix_sem_trap(num, frame),
         XnuSyscall::UnixBsd(num @ (297..=309 | 312)) => {
             return handle_psynch_trap(num, frame);
         }
