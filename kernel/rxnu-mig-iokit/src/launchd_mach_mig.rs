@@ -870,11 +870,14 @@ impl IokitMigServer {
             MIG_TASK_REGISTER_DYLD_IMAGE_INFOS => {
                 self.srv_3439_register_dyld_image_infos(&target, req_hdr, body)
             }
-            MIG_THREAD_GET_STATE | MIG_THREAD_INFO | MIG_THREAD_POLICY_GET => {
+            MIG_THREAD_GET_STATE | MIG_THREAD_INFO => {
                 self.srv_3612_thread_info_or_state(caller, req_hdr, body)
             }
-            3604 | 3609 | MIG_THREAD_SET_SPECIAL_PORT | MIG_THREAD_POLICY
-            | MIG_THREAD_POLICY_SET | MIG_THREAD_SET_POLICY | MIG_THREAD_SET_MACH_VOUCHER => {
+            MIG_THREAD_POLICY_GET => self.srv_3618_thread_policy_get(caller, req_hdr, body),
+            MIG_THREAD_POLICY | MIG_THREAD_POLICY_SET | MIG_THREAD_SET_POLICY => {
+                self.srv_3617_thread_policy_set(caller, req_hdr, body)
+            }
+            3604 | 3609 | MIG_THREAD_SET_SPECIAL_PORT | MIG_THREAD_SET_MACH_VOUCHER => {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
             MIG_MACH_VM_ALLOCATE => self.srv_4800_mach_vm_allocate(&target, req_hdr, body),

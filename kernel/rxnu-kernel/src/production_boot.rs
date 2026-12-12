@@ -701,7 +701,8 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v11.3.0 (M63) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v11.4.0 (M64) -- Initializing hardware & Mach/BSD Framekernel...");
+    rxnu_bsd::sched::qos_clutch::ensure_mig_thread_policy_hooks_installed();
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);

@@ -25,6 +25,7 @@ members = [
     "bin-nvramctl",
     "bin-lockstatctl",
     "bin-ulockctl",
+    "bin-schedqosctl",
 ]
 
 [profile.release]

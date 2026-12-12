@@ -31,6 +31,8 @@ use rxnu_hal::time::monotonic_ns;
 use rxnu_hal::HalError;
 
 pub mod ap_preempt;
+pub mod qos_clutch;
+pub mod qos_clutch_consts;
 pub mod smp_preempt;
 pub mod ulock_consts;
 pub mod ulock_turnstile;
@@ -265,6 +267,7 @@ impl SchedulerInner {
                         }
                         t.sleep_is_post_syscall = false;
                         t.state = SchedProcState::Ready;
+                        qos_clutch::note_thread_interactive_wakeup(t.tid);
                     }
                 }
                 SchedProcState::BlockedSemaphore {
@@ -494,6 +497,20 @@ impl SchedulerInner {
                     }
                 }
             }
+            let max_peer_prio = self
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|&(i, t)| {
+                    i != cur && t.state == SchedProcState::Ready && !t.proc.task.is_suspended()
+                })
+                .map(|(_, t)| qos_clutch::evaluate_thread_clutch_score(t.tid, cpu, 4).0)
+                .max();
+            if max_peer_prio.is_some()
+                && qos_clutch::on_running_thread_quantum_tick(self.tasks[cur].tid, max_peer_prio)
+            {
+                return PreemptDecision::ContinueCurrent;
+            }
             self.tasks[cur].ctx = *interrupted_ctx;
             self.tasks[cur].preemptions_taken += 1;
             self.tasks[cur].state = SchedProcState::Ready;
@@ -588,6 +605,7 @@ impl SchedulerInner {
         self.tasks[cur].io_wait_deadline_ns = None;
         self.workq_pool.remove(&cur_tid);
         ulock_turnstile::detach_turnstile_thread(cur_tid, false);
+        qos_clutch::detach_clutch_thread(cur_tid);
         if terminate_whole_proc {
             self.cleanup_workq_for_pid(pid);
             self.tasks[cur].proc.fds.lock().close_all();

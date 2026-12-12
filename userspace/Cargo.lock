@@ -74,6 +74,10 @@ name = "bin-sandbox-exec"
 version = "0.1.0"
 
 [[package]]
+name = "bin-schedqosctl"
+version = "11.4.0"
+
+[[package]]
 name = "bin-shmregionctl"
 version = "11.0.0"
 
@@ -103,4 +107,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "11.3.0"
+version = "11.4.0"

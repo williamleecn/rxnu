@@ -52,9 +52,11 @@ mod host_pset_mig;
 mod launchd_mach_mig;
 mod nvram_mig;
 mod registry_mig;
+pub mod thread_policy_mig;
 
 pub use consts::*;
 pub use exc_mig::mach_exc_ports_ops_count;
+pub use thread_policy_mig::{mig_thread_policy_ops_count, register_thread_policy_hooks};
 
 /// Stateless wire reader over a MIG request body.
 mod wire_helpers;

@@ -1,0 +1,111 @@
+//! Stage M64 (`v11.4.0`) — Mach `thread_policy` (`MIG 3616`, `3617`, `3618`, `3624`) Wire Server
+//! (`xnu/osfmk/mach/thread_act.defs` & `xnu/osfmk/mach/thread_policy.h`).
+
+use super::*;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+pub type ThreadPolicySetHookFn = fn(u64 /* tid */, u32 /* flavor */, &[i32]) -> Result<(), KernReturn>;
+pub type ThreadPolicyGetHookFn =
+    fn(u64 /* tid */, u32 /* flavor */, usize /* req_cnt */, bool /* get_default */) -> Result<Vec<i32>, KernReturn>;
+
+static THREAD_POLICY_HOOKS: IrqSpinLock<(Option<ThreadPolicySetHookFn>, Option<ThreadPolicyGetHookFn>)> =
+    IrqSpinLock::new((None, None));
+static MIG_THREAD_POLICY_OPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn register_thread_policy_hooks(
+    set_hook: Option<ThreadPolicySetHookFn>,
+    get_hook: Option<ThreadPolicyGetHookFn>,
+) {
+    *THREAD_POLICY_HOOKS.lock() = (set_hook, get_hook);
+}
+
+#[inline]
+pub fn mig_thread_policy_ops_count() -> u64 {
+    MIG_THREAD_POLICY_OPS.load(Ordering::Relaxed)
+}
+
+fn resolve_remote_thread_tid(caller: &MachTaskContext, remote_port: PortName) -> Result<u64, KernReturn> {
+    let port = caller.ipc.lock().lookup_receive_or_send(remote_port)?;
+    match *port.kobject() {
+        KernelObject::Thread { tid, .. } => Ok(tid),
+        _ => Err(KernReturn::InvalidArgument),
+    }
+}
+
+impl IokitMigServer {
+    /// `MIG 3616` (`thread_policy`), `3617` (`thread_policy_set`), `3624` (`thread_set_policy`).
+    pub(crate) fn srv_3617_thread_policy_set(
+        &self,
+        caller: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        MIG_THREAD_POLICY_OPS.fetch_add(1, Ordering::Relaxed);
+        let tid = resolve_remote_thread_tid(caller, req_hdr.msgh_remote_port)
+            .unwrap_or(((caller.pid as u64) << 16) | 1);
+
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let flavor = r.read_u32()?;
+        let cnt = (r.read_u32()? as usize).min(16);
+        let mut info = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            info.push(r.read_u32()? as i32);
+        }
+
+        let set_opt = THREAD_POLICY_HOOKS.lock().0;
+        if let Some(hook) = set_opt {
+            hook(tid, flavor, &info)?;
+        }
+        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+    }
+
+    /// `MIG 3618`: `thread_policy_get(thread, flavor, out policy_info, CountInOut, inout get_default)`.
+    /// Reply layout: `Header(24) + NDR(8) + RetCode(0, 4B) + cnt(4B) + policy_info[cnt * 4B] + get_default(4B)`.
+    pub(crate) fn srv_3618_thread_policy_get(
+        &self,
+        caller: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        MIG_THREAD_POLICY_OPS.fetch_add(1, Ordering::Relaxed);
+        let tid = resolve_remote_thread_tid(caller, req_hdr.msgh_remote_port)
+            .unwrap_or(((caller.pid as u64) << 16) | 1);
+
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let flavor = r.read_u32()?;
+        let req_cnt = (r.read_u32().unwrap_or(2) as usize).clamp(1, 16);
+        let get_default = r.read_u32().unwrap_or(0) != 0;
+
+        let get_opt = THREAD_POLICY_HOOKS.lock().1;
+        let words: Vec<i32> = if let Some(hook) = get_opt {
+            hook(tid, flavor, req_cnt, get_default)?
+        } else {
+            alloc::vec![0i32; req_cnt]
+        };
+        if words.len() > req_cnt {
+            return Err(KernReturn::InvalidValue);
+        }
+
+        let mut out = Vec::with_capacity(44 + words.len() * 4);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        for &w in &words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&u32::from(get_default).to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+}

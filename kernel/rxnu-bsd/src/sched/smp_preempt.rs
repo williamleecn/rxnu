@@ -93,8 +93,20 @@ impl SmpPreemptBalancer {
             }
         }
 
-        // 1. Pick the highest effective-priority runnable task from local core's deque (FIFO tie-break)!
-        let mut best_local: Option<(usize, usize, u64, u8)> = None;
+        let collect_skipped = |chosen_tid: u64| -> alloc::vec::Vec<u64> {
+            tasks
+                .iter()
+                .filter(|t| {
+                    t.tid != chosen_tid
+                        && t.state == SchedProcState::Ready
+                        && !t.proc.task.is_suspended()
+                })
+                .map(|t| t.tid)
+                .collect()
+        };
+
+        // 1. Pick the highest Clutch-scored runnable task from local core's deque (affinity + FIFO tie-break)!
+        let mut best_local: Option<(usize, usize, u64, u8, bool)> = None;
         for (q_idx, &tid) in self.ready_deques[local_cpu].iter().enumerate() {
             if let Some(pos) = tasks.iter().position(|t| {
                 t.tid == tid && t.state == SchedProcState::Ready && !t.proc.task.is_suspended()
@@ -102,16 +114,23 @@ impl SmpPreemptBalancer {
                 if has_from && pos == from_idx && n > 1 {
                     continue;
                 }
-                let eff = super::ulock_turnstile::thread_effective_priority(tid);
-                if best_local.map_or(true, |(_, _, _, bp)| eff > bp) {
-                    best_local = Some((q_idx, pos, tid, eff));
+                let (dyn_prio, _band, aff) =
+                    super::qos_clutch::evaluate_thread_clutch_score(tid, local_cpu, self.online_cpus);
+                let better = match best_local {
+                    None => true,
+                    Some((_, _, _, bp, baff)) => dyn_prio > bp || (dyn_prio == bp && aff && !baff),
+                };
+                if better {
+                    best_local = Some((q_idx, pos, tid, dyn_prio, aff));
                 }
             }
         }
-        if let Some((q_idx, pos, tid, _)) = best_local {
+        if let Some((q_idx, pos, tid, _, _)) = best_local {
             let _ = self.ready_deques[local_cpu].remove(q_idx);
             self.per_cpu_dispatches[local_cpu] += 1;
             tasks[pos].proc.record_thread_cpu(tid, local_cpu);
+            let skipped = collect_skipped(tid);
+            super::qos_clutch::commit_clutch_dispatch(tid, local_cpu, self.online_cpus, &skipped);
             return Some((pos, local_cpu, false));
         }
         self.ready_deques[local_cpu].clear();
@@ -140,6 +159,8 @@ impl SmpPreemptBalancer {
                         self.work_steals += 1;
                         self.per_cpu_dispatches[local_cpu] += 1;
                         tasks[pos].proc.record_thread_cpu(tid, local_cpu);
+                        let skipped = collect_skipped(tid);
+                        super::qos_clutch::commit_clutch_dispatch(tid, local_cpu, self.online_cpus, &skipped);
                         return Some((pos, local_cpu, true));
                     }
                 }
@@ -159,6 +180,8 @@ impl SmpPreemptBalancer {
                     self.work_steals += 1;
                     self.per_cpu_dispatches[local_cpu] += 1;
                     tasks[pos].proc.record_thread_cpu(tid, local_cpu);
+                    let skipped = collect_skipped(tid);
+                    super::qos_clutch::commit_clutch_dispatch(tid, local_cpu, self.online_cpus, &skipped);
                     return Some((pos, local_cpu, true));
                 }
             }
@@ -175,6 +198,7 @@ impl SmpPreemptBalancer {
                 }
                 self.per_cpu_dispatches[local_cpu] += 1;
                 ft.proc.record_thread_cpu(ft.tid, local_cpu);
+                super::qos_clutch::commit_clutch_dispatch(ft.tid, local_cpu, self.online_cpus, &[]);
                 return Some((from_idx, local_cpu, stole));
             }
         }
@@ -197,7 +221,8 @@ impl SmpPreemptBalancer {
     fn task_home_cpu(&self, t: &ScheduledProcess) -> usize {
         let pid_part = t.proc.pid as usize;
         let thr_part = (t.tid & 0xFFFF) as usize;
-        (pid_part.wrapping_add(thr_part.saturating_sub(1))) % self.online_cpus
+        let fallback = (pid_part.wrapping_add(thr_part.saturating_sub(1))) % self.online_cpus;
+        super::qos_clutch::preferred_cpu_for_thread(t.tid, fallback, self.online_cpus)
     }
 }
 
