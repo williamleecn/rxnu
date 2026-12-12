@@ -260,6 +260,7 @@ impl BsdProcess {
         let _ = crate::sandbox::check_and_inherit_on_fork(self)?;
         self.vfs.rlimit_ledger.inherit_on_fork(self.pid, child_pid);
         self.vfs.mach_exc.inherit_on_fork(self.pid, child_pid);
+        self.vfs.sysv_shm.inherit_on_fork(self.pid, child_pid);
         let child_task = self
             .task
             .fork_cow_from(child_pid)
@@ -460,6 +461,8 @@ impl BsdProcess {
 
         self.fds.lock().close_cloexec_on_exec();
         self.signals.lock().reset_for_exec();
+        self.vfs.sysv_shm.cleanup_on_exec_or_exit(self.pid);
+        *self.shared_region.lock() = SharedRegionState::default();
         self.task.vm.lock().reset_for_execve();
         *self.cthread_tls_base.lock() = 0;
         *self.pthread_reg.lock() = PthreadRegistration::default();

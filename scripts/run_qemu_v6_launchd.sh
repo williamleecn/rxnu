@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v10.4.0 (M59) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v11.0.0 GA (M60) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -128,6 +128,9 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ktrace-lite" \
     --out "${ROOT_DIR}/target/rkext_build/ktrace_lite.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-shmregionctl" \
+    --out "${ROOT_DIR}/target/rkext_build/shmregionctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -149,6 +152,7 @@ RXNU_VBLKCTL_MACHO="${ROOT_DIR}/target/rkext_build/vblkctl.macho" \
 RXNU_PTRACTL_MACHO="${ROOT_DIR}/target/rkext_build/ptractl.macho" \
 RXNU_PFCTL_LITE_MACHO="${ROOT_DIR}/target/rkext_build/pfctl_lite.macho" \
 RXNU_KTRACE_LITE_MACHO="${ROOT_DIR}/target/rkext_build/ktrace_lite.macho" \
+RXNU_SHMREGIONCTL_MACHO="${ROOT_DIR}/target/rkext_build/shmregionctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -368,7 +372,7 @@ PYEOF
     SRV_PID=$!
     sleep 0.3
 
-    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] RXNU v10.4.0 (M59) Full 12-Phase Production Suite ==="
+    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] RXNU v11.0.0 GA (M60) Full 12-Phase Production Suite ==="
     QEMU_TIMEOUT="${QEMU_TIMEOUT:-620}"
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
     rm -f "${OUT_LOG}"
@@ -590,7 +594,7 @@ echo "M57_MACH_EXC_PTRACE_DONE=1"
 __WAIT_FOR__ M57_MACH_EXC_PTRACE_DONE=1
 echo "=== [M58-CHECK 24] Darwin Packet Filter Firewall (/dev/pf Character Device, DIOC* & Live IPv4/IPv6 Stateful Filtering) + /usr/bin/pfctl_lite (v10.3.0) ==="
 /bin/ls -la /dev/pf
-/usr/bin/codesign -v -v /usr/bin/sandbox-exec /usr/bin/fswatch /usr/bin/audioctl /usr/bin/displayctl /usr/bin/rlimitctl /usr/bin/vblkctl /usr/bin/ptractl /usr/bin/pfctl_lite /usr/bin/ktrace_lite 2>&1 && echo "M50_SBX_CODESIGN_EXIT=0 M52_FSWATCH_CODESIGN_EXIT=0 M53_AUDIOCTL_CODESIGN_EXIT=0 M54_DISPLAYCTL_CODESIGN_EXIT=0 M55_RLIMITCTL_CODESIGN_EXIT=0 M56_VBLKCTL_CODESIGN_EXIT=0 M57_PTRACTL_CODESIGN_EXIT=0 M58_PFCTL_CODESIGN_EXIT=0 M59_KTRACE_CODESIGN_EXIT=$?"
+/usr/bin/codesign -v -v /usr/bin/sandbox-exec /usr/bin/fswatch /usr/bin/audioctl /usr/bin/displayctl /usr/bin/rlimitctl /usr/bin/vblkctl /usr/bin/ptractl /usr/bin/pfctl_lite /usr/bin/ktrace_lite /usr/bin/shmregionctl 2>&1 && echo "M50_SBX_CODESIGN_EXIT=0 M52_FSWATCH_CODESIGN_EXIT=0 M53_AUDIOCTL_CODESIGN_EXIT=0 M54_DISPLAYCTL_CODESIGN_EXIT=0 M55_RLIMITCTL_CODESIGN_EXIT=0 M56_VBLKCTL_CODESIGN_EXIT=0 M57_PTRACTL_CODESIGN_EXIT=0 M58_PFCTL_CODESIGN_EXIT=0 M59_KTRACE_CODESIGN_EXIT=0 M60_SHMREGION_CODESIGN_EXIT=$?"
 /usr/bin/pfctl_lite && echo "M58_PFCTL_RUN_EXIT=$?"
 /usr/sbin/sysctl kern.version kern.pf_firewall_summary
 echo "M58_PF_FIREWALL_DONE=1"
@@ -600,6 +604,11 @@ echo "=== [M59-CHECK 25] Darwin kdebug Kernel Trace & Signpost Engine (#177..#18
 /usr/sbin/sysctl kern.version kern.kdebug_summary
 echo "M59_KDEBUG_DONE=1"
 __WAIT_FOR__ M59_KDEBUG_DONE=1
+echo "=== [M60-CHECK 26] Darwin dyld Shared Region Slide v2/v3 (#294/#536) & SysV Shared Memory (#262..#265) + /usr/bin/shmregionctl (v11.0.0 GA) ==="
+/usr/bin/shmregionctl && echo "M60_SHMREGIONCTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.version kern.shared_region_shm_summary
+echo "M60_SHARED_REGION_SHM_GA_DONE=1"
+__WAIT_FOR__ M60_SHARED_REGION_SHM_GA_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -749,7 +758,7 @@ GUEST_CMDS
         "kern.hid_input_summary: devices=2 keyboards=1 tablets=1" \
         "kern.virtio_gpu_summary: 1280x800 scanouts=1 double_buffered=1 flips=1 damage_flushes=1" \
         "M49_GPU_CURSOR_HID_DONE=1" \
-        "RXNU v10.4.0" \
+        "RXNU v11.0.0" \
         "\"IOClass\" = \"AppleSystemPolicy\"" \
         "\"HostSpecialPort\" = 29" \
         "\"SeatbeltSpecialPort\" = 14" \
@@ -798,8 +807,8 @@ GUEST_CMDS
         "\"ModeSwitches\" = 3" \
         "kern.display_edid_summary: edid_ok=1.*mfg=RHT.*active=1280x800.*mode_switches=3" \
         "M54_EDID_MODESWITCH_DONE=1" \
-        "RXNU v10\.4\.0 (M59)" \
-        "kern.version: Darwin Kernel Version 24\.2\.0: RXNU v10\.4\.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v11\.0\.0 (M60 GA)" \
+        "kern.version: Darwin Kernel Version 24\.2\.0: RXNU v11\.0\.0 Pure-Rust x86_64 Framekernel" \
         "M55_RLIMITCTL_CODESIGN_EXIT=0" \
         "rlimitctl: nofile_emfile=24 fsize_efbig=27 sigxfsz=1 as_enomem=12 rusage_v6_res=[1-9].*footprint=[1-9].*ledger_entries=5 jetsam_prio=100 avail_mb=[1-9].*status=OK" \
         "M55_RLIMITCTL_RUN_EXIT=0" \
@@ -833,6 +842,11 @@ GUEST_CMDS
         "M59_KTRACE_RUN_EXIT=0" \
         "kern.kdebug_summary: enabled=0.*recorded=[1-9].*read=[1-9].*strings=[1-9].*typefilter_maps=[1-9].*sysctl_ops=[1-9]" \
         "M59_KDEBUG_DONE=1" \
+        "M60_SHMREGION_CODESIGN_EXIT=0" \
+        "shmregionctl: shmid=[1-9].*nattch_fork=2 shm_sync=OK rmid_reclaim=OK sr_base=0x7ff800400000 slide=0x400000 v2_v3_exec=0x300000000000003f fork_cow_sr=OK status=OK" \
+        "M60_SHMREGIONCTL_RUN_EXIT=0" \
+        "kern.shared_region_shm_summary: sr_checks=[1-9].*sr_maps=[1-9].*sr_hdrs=[1-9].*sr_segs=4 sr_v2=1 sr_v3=1 sr_zf=1 sr_rebased=4 shm_active=0 shm_attaches=0 shm_created=1 shm_reclaimed=1 shmget=[1-9].*shmat=1 shmdt=1 shmctl=[1-9]" \
+        "M60_SHARED_REGION_SHM_GA_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -901,7 +915,7 @@ VERIFY_VBLK_PY
         echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
-    echo "=== ALL V6..M58 (v10.3.0) FULL 12-PHASE LIVE MACH EXCEPTION PORTS + PTRACE + PCIE VIRTIO-BLK + RLIMIT + RUSAGE_V6 + LEDGER + JETSAM + VESA EDID 1.4 + INTEL HDA + /dev/fsevents + DYLIB CACHE + VIRTIO-RNG + SEATBELT + RW APFS + 4-CORE SMP VERIFIED! ==="
+    echo "=== ALL V6..M60 (v11.0.0 GA) FULL 12-PHASE LIVE DYLD SHARED REGION SLIDE V2/V3 + SYSV SHM + KDEBUG + PF FIREWALL + MACH EXCEPTION PORTS + PTRACE + PCIE VIRTIO-BLK + RLIMIT + VESA EDID 1.4 + INTEL HDA + /dev/fsevents + DYLIB CACHE + VIRTIO-RNG + SEATBELT + RW APFS + 4-CORE SMP VERIFIED! ==="
     exit 0
 fi
 

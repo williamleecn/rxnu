@@ -21,6 +21,7 @@ members = [
     "bin-ptractl",
     "bin-pfctl-lite",
     "bin-ktrace-lite",
+    "bin-shmregionctl",
 ]
 
 [profile.release]

@@ -86,6 +86,8 @@ pub struct RamFs {
     pub rlimit_ledger: crate::rlimit_ledger::RlimitLedgerSubsystem,
     pub mach_exc: crate::mach_exc::MachExceptionPtraceSubsystem,
     pub kdebug: crate::kdebug::KdebugSubsystem,
+    pub shared_region_telemetry: crate::shared_region::SharedRegionTelemetry,
+    pub sysv_shm: crate::sysv_shm::SysvShmSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -172,6 +174,8 @@ impl RamFs {
             rlimit_ledger: crate::rlimit_ledger::RlimitLedgerSubsystem::new(),
             mach_exc: crate::mach_exc::MachExceptionPtraceSubsystem::new(),
             kdebug: crate::kdebug::KdebugSubsystem::new(),
+            shared_region_telemetry: crate::shared_region::SharedRegionTelemetry::new(),
+            sysv_shm: crate::sysv_shm::SysvShmSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -806,6 +810,7 @@ impl RamFs {
         }
         self.rlimit_ledger.cleanup_on_exit(pid);
         self.mach_exc.cleanup_on_exit(pid);
+        self.sysv_shm.cleanup_on_exec_or_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

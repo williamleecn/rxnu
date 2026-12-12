@@ -1,5 +1,5 @@
 //! Darwin `posix_spawn` (`#244`), `ppid`-scoped `wait4` (`#7`/`#400`), `waitid` (`#173`/`#416`),
-//! Hardware ChaCha20 + VirtIO-RNG `getentropy` (`#500`) & `dyld` Shared Region Syscalls.
+//! Hardware ChaCha20 + VirtIO-RNG `getentropy` (`#500`), SysV SHM (`#262..#265`) & `dyld` Shared Region Syscalls.
 
 use super::*;
 use crate::signal::{encode_exit_or_signal_wstatus, SIGCHLD};
@@ -300,8 +300,46 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
 
+            SYS_SHMAT => {
+                let va = proc.vfs.sysv_shm.shmat(
+                    proc,
+                    frame.arg0_rdi as i32,
+                    frame.arg1_rsi,
+                    frame.arg2_rdx as i32,
+                )?;
+                Ok(va as i64)
+            }
+            SYS_SHMCTL => {
+                proc.vfs.sysv_shm.shmctl(
+                    proc,
+                    frame.arg0_rdi as i32,
+                    frame.arg1_rsi as i32,
+                    frame.arg2_rdx,
+                )?;
+                Ok(0)
+            }
+            SYS_SHMDT => {
+                proc.vfs.sysv_shm.shmdt(proc, frame.arg0_rdi)?;
+                Ok(0)
+            }
+            SYS_SHMGET => {
+                let id = proc.vfs.sysv_shm.shmget(
+                    proc,
+                    frame.arg0_rdi as i32,
+                    frame.arg1_rsi as usize,
+                    frame.arg2_rdx as i32,
+                )?;
+                Ok(id as i64)
+            }
+
             SYS_SHARED_REGION_CHECK_NP => {
-                if is_native {
+                proc.vfs.shared_region_telemetry.record_check();
+                if proc.shared_region.lock().mapped_start_address.is_some() {
+                    let mut vm = proc.task.vm.lock();
+                    proc.shared_region.lock().check_np(&mut vm, frame.arg0_rdi)?;
+                    return Ok(0);
+                }
+                if is_native || proc.vfs.mounted_hfsplus_root().is_some() {
                     return Err(Errno::Einval);
                 }
                 let mut vm = proc.task.vm.lock();
@@ -320,21 +358,36 @@ impl XnuSyscallRouter {
             SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP => {
                 let fds = proc.fds.lock();
                 let mut caller_vm = proc.task.vm.lock();
-                let mut sr_vm = proc.vfs.shared_region_vm.lock();
-                proc.vfs.shared_region_state.lock().map_and_slide_2_np_into(
-                    &mut caller_vm,
-                    &mut sr_vm,
-                    &fds,
-                    frame.arg0_rdi as u32,
-                    frame.arg1_rsi,
-                    frame.arg2_rdx as u32,
-                    frame.arg3_r10,
-                )?;
-                if caller_vm.is_isolated_cr3() {
-                    let sr_pages = sr_vm.export_physical_mappings();
-                    caller_vm
-                        .mirror_shared_phys_mappings(&sr_pages)
-                        .map_err(Errno::from_kern_return)?;
+                if is_native || proc.vfs.mounted_hfsplus_root().is_some() {
+                    proc.shared_region.lock().map_and_slide_2_np_direct(
+                        &mut caller_vm,
+                        &fds,
+                        frame.arg0_rdi as u32,
+                        frame.arg1_rsi,
+                        frame.arg2_rdx as u32,
+                        frame.arg3_r10,
+                        Some(&proc.vfs.shared_region_telemetry),
+                    )?;
+                } else {
+                    let mut sr_vm = proc.vfs.shared_region_vm.lock();
+                    let mut sr_state = proc.vfs.shared_region_state.lock();
+                    sr_state.map_and_slide_2_np_into_with_telemetry(
+                        &mut caller_vm,
+                        &mut sr_vm,
+                        &fds,
+                        frame.arg0_rdi as u32,
+                        frame.arg1_rsi,
+                        frame.arg2_rdx as u32,
+                        frame.arg3_r10,
+                        Some(&proc.vfs.shared_region_telemetry),
+                    )?;
+                    *proc.shared_region.lock() = *sr_state;
+                    if caller_vm.is_isolated_cr3() {
+                        let sr_pages = sr_vm.export_physical_mappings();
+                        caller_vm
+                            .mirror_shared_phys_mappings(&sr_pages)
+                            .map_err(Errno::from_kern_return)?;
+                    }
                 }
                 Ok(0)
             }
