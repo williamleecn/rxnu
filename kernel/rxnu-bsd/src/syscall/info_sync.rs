@@ -607,8 +607,14 @@ impl XnuSyscallRouter {
                 let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
                 crate::sched::ulock_turnstile::handle_sys_bsdthread_ctl(proc, tid, frame)
             }
-            SYS_KQUEUE_WORKLOOP_CTL => Ok(0),
-            SYS_WORK_INTERVAL_CTL => Err(Errno::Enotsup),
+            SYS_KQUEUE_WORKLOOP_CTL => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                proc.vfs.work_interval.handle_kqueue_workloop_ctl(proc, tid, frame)
+            }
+            SYS_WORK_INTERVAL_CTL => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                proc.vfs.work_interval.handle_work_interval_ctl(proc, tid, frame)
+            }
 
             SYS_PSYNCH_MUTEXWAIT => {
                 let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());

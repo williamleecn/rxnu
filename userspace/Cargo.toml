@@ -28,6 +28,7 @@ members = [
     "bin-schedqosctl",
     "bin-psynchctl",
     "bin-psemctl",
+    "bin-workintctl",
 ]
 
 [profile.release]

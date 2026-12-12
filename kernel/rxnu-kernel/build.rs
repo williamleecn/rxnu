@@ -42,4 +42,5 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_SCHEDQOSCTL_MACHO", "schedqosctl.macho");
     stage_optional_macho(&out_dir, "RXNU_PSYNCHCTL_MACHO", "psynchctl.macho");
     stage_optional_macho(&out_dir, "RXNU_PSEMCTL_MACHO", "psemctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_WORKINTCTL_MACHO", "workintctl.macho");
 }
