@@ -51,4 +51,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_VOUCHERCTL_MACHO", "voucherctl.macho");
     stage_optional_macho(&out_dir, "RXNU_VSOCKCTL_MACHO", "vsockctl.macho");
     stage_optional_macho(&out_dir, "RXNU_GUARDFDCTL_MACHO", "guardfdctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_UUIDPOLCTL_MACHO", "uuidpolctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_SFICTL_MACHO", "sfictl.macho");
+    stage_optional_macho(&out_dir, "RXNU_CONNECTXCTL_MACHO", "connectxctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VCONCTL_MACHO", "vconctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_REASONCTL_MACHO", "reasonctl.macho");
 }

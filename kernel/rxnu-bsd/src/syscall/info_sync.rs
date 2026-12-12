@@ -791,13 +791,19 @@ impl XnuSyscallRouter {
                 Err(Errno::Einval) if is_native => Ok(0),
                 Err(e) => Err(e),
             },
+            SYS_KAS_INFO => proc.vfs.os_reason.handle_sys_kas_info(proc, frame),
+            SYS_OS_FAULT_WITH_PAYLOAD => {
+                match proc.vfs.os_reason.handle_sys_os_fault_with_payload(proc, frame) {
+                    Ok(v) => Ok(v),
+                    Err(Errno::Einval) if is_native => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
             SYS_IOPOLICYSYS
             | SYS_PROCESS_POLICY
-            | SYS_KAS_INFO
             | SYS_TELEMETRY
             | SYS_PROC_TRACE_LOG
             | SYS_NET_QOS_GUIDELINE
-            | SYS_OS_FAULT_WITH_PAYLOAD
             | SYS_OBJC_BP_ASSIST_CFG_NP
             | SYS_DEBUG_SYSCALL_REJECT
             | SYS_DEBUG_SYSCALL_REJECT_CONFIG

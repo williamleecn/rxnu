@@ -513,11 +513,14 @@ impl XnuSyscallRouter {
             }
             XnuSyscall::UnixBsd(SYS_TERMINATE_WITH_PAYLOAD) => {
                 stats.bsd_syscalls += 1;
-                self.log_abort_with_payload(proc, true, frame);
-                SyscallAction::ExitRing3Session(134)
+                match proc.vfs.os_reason.handle_sys_terminate_with_payload(proc, frame) {
+                    Ok(v) => SyscallAction::ReturnToUser(v),
+                    Err(e) => SyscallAction::ReturnBsdError(e.code()),
+                }
             }
             XnuSyscall::UnixBsd(SYS_ABORT_WITH_PAYLOAD) => {
                 stats.bsd_syscalls += 1;
+                let _ = proc.vfs.os_reason.record_abort_with_payload(proc, frame);
                 self.log_abort_with_payload(proc, false, frame);
                 SyscallAction::ExitRing3Session(134)
             }

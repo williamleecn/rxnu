@@ -113,7 +113,6 @@ unsafe fn bsd_connectx8(
     connid_ptr: u64,
 ) -> Result<u64, u64> {
     let mut rax: u64 = 0x0200_0000u64 | (SYS_CONNECTX as u64);
-    let mut rdx: u64 = associd;
     let cf: u8;
     asm!(
         "sub rsp, 24",
@@ -129,7 +128,7 @@ unsafe fn bsd_connectx8(
         inout("rax") rax,
         in("rdi") fd,
         in("rsi") endpoints_ptr,
-        inout("rdx") rdx,
+        inout("rdx") associd => _,
         in("r10") flags,
         in("r8") iov_ptr,
         in("r9") iovcnt,
@@ -400,7 +399,6 @@ pub unsafe extern "C" fn connectxctl_entry(_argc: usize, _argv: *const *const u8
         2,
         sum_buf.as_mut_ptr() as u64,
         (&mut sum_len as *mut usize) as u64,
-        0,
         0,
         0,
     )

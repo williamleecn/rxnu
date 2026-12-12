@@ -41,6 +41,7 @@ members = [
     "bin-sfictl",
     "bin-connectxctl",
     "bin-vconctl",
+    "bin-reasonctl",
 ]
 
 [profile.release]

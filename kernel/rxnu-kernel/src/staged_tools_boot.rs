@@ -49,6 +49,16 @@ const STAGED_VSOCKCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/vsockctl.macho"));
 const STAGED_GUARDFDCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/guardfdctl.macho"));
+const STAGED_UUIDPOLCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/uuidpolctl.macho"));
+const STAGED_SFICTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sfictl.macho"));
+const STAGED_CONNECTXCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/connectxctl.macho"));
+const STAGED_VCONCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vconctl.macho"));
+const STAGED_REASONCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/reasonctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -178,6 +188,31 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_GUARDFDCTL,
             "com.apple.guardfdctl",
         ),
+        (
+            "/usr/bin/uuidpolctl",
+            STAGED_UUIDPOLCTL,
+            "com.apple.uuidpolctl",
+        ),
+        (
+            "/usr/bin/sfictl",
+            STAGED_SFICTL,
+            "com.apple.sfictl",
+        ),
+        (
+            "/usr/bin/connectxctl",
+            STAGED_CONNECTXCTL,
+            "com.apple.connectxctl",
+        ),
+        (
+            "/usr/bin/vconctl",
+            STAGED_VCONCTL,
+            "com.apple.vconctl",
+        ),
+        (
+            "/usr/bin/reasonctl",
+            STAGED_REASONCTL,
+            "com.apple.reasonctl",
+        ),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -224,6 +259,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/voucherctl",
         "/usr/bin/vsockctl",
         "/usr/bin/guardfdctl",
+        "/usr/bin/uuidpolctl",
+        "/usr/bin/sfictl",
+        "/usr/bin/connectxctl",
+        "/usr/bin/vconctl",
+        "/usr/bin/reasonctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }
