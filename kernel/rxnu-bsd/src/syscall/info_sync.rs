@@ -653,7 +653,15 @@ impl XnuSyscallRouter {
             SYS_PSYNCH_RW_UNLOCK | SYS_PSYNCH_RW_UNLOCK2 => {
                 Ok(proc.psynch.rw_unlock(frame.arg0_rdi, frame.arg1_rsi as u32) as i64)
             }
-            297..=300 => Ok(0),
+            SYS_PSYNCH_RW_LONGRDLOCK => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                Ok(proc.psynch.rw_lock(frame.arg0_rdi, frame.arg1_rsi as u32, false, tid) as i64)
+            }
+            SYS_PSYNCH_RW_UPGRADE => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                Ok(proc.psynch.rw_lock(frame.arg0_rdi, frame.arg1_rsi as u32, true, tid) as i64)
+            }
+            SYS_PSYNCH_RW_YIELDWRLOCK | SYS_PSYNCH_RW_DOWNGRADE => Ok(0),
             SYS_ULOCK_WAIT_BSD | SYS_ULOCK_WAKE_BSD | SYS_ULOCK_WAIT2_BSD => Ok(0),
 
             SYS_PTHREAD_KILL => {

@@ -26,6 +26,7 @@ members = [
     "bin-lockstatctl",
     "bin-ulockctl",
     "bin-schedqosctl",
+    "bin-psynchctl",
 ]
 
 [profile.release]

@@ -47,6 +47,10 @@ name = "bin-pfctl-lite"
 version = "0.1.0"
 
 [[package]]
+name = "bin-psynchctl"
+version = "12.0.0"
+
+[[package]]
 name = "bin-ptractl"
 version = "0.1.0"
 
@@ -107,4 +111,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "11.4.0"
+version = "12.0.0"

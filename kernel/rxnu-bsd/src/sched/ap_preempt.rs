@@ -246,6 +246,8 @@ impl SchedulerInner {
                     return true;
                 }
                 SchedProcState::BlockedPsynch { is_cv, uaddr, .. } => {
+                    crate::psynch::global_psynch_detach_thread(t.tid, Some(uaddr), false);
+                    super::ulock_turnstile::detach_turnstile_thread(t.tid, false);
                     t.proc.psynch.remove_waiter(uaddr, t.tid);
                     t.ctx.rax = if is_cv { crate::psynch_consts::PTHRW_INC as u64 } else { 0 };
                     t.ctx.rflags &= !1u64;

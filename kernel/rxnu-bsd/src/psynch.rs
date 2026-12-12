@@ -1,5 +1,14 @@
-//! Stage M28–M44 — Apple `libpthread` `ksyn_wait_queue` Kernel Synchronization Engine
-//! (`#301..#312` `psynch_mutex*`, `psynch_cv*`, `psynch_rw_*`) & `#367/#368` Multi-Core `workq` Pool.
+//! Stage M28–M65 (`v12.0.0` GA) — Apple `libpthread` `ksyn_wait_queue` Kernel Synchronization Engine
+//! (`#297..#309` & `#312` `psynch_rw_*`, `psynch_mutex*`, `psynch_cv*`) & `#367/#368` Multi-Core `workq` Pool.
+//!
+//! Stage M65 Capabilities:
+//! - Contended Multi-Core `psynch_rw_rdlock` (`#306`), `psynch_rw_wrlock` (`#307`), `psynch_rw_unlock` (`#308`/`#309`),
+//!   `psynch_rw_downgrade` (`#299`), `psynch_rw_upgrade` (`#300`), `psynch_rw_yieldwrlock` (`#298`), and
+//!   `psynch_rw_longrdlock` (`#297`) with strict Writer-Preference anti-starvation (`PTH_RWL_WBIT`).
+//! - Contended `psynch_mutexwait` (`#301`) / `psynch_mutexdrop` (`#302`) Turnstile owner QoS priority inheritance
+//!   & descending effective-priority wakeup ordering (FIFO tie-break).
+//! - Priority-ordered `psynch_cvsignal` (`#304`) / `psynch_cvbroad` (`#303`) / `psynch_cvwait` (`#305`) wakeup.
+//! - Cross-process `PTHREAD_PROCESS_SHARED` (`0x10`) waitqueue keying over physical backing frames (`SysV SHM` / `MAP_SHARED`).
 
 use crate::errno::{BsdResult, Errno};
 use crate::psynch_consts::*;
@@ -81,8 +90,7 @@ impl PsynchTable {
         }
     }
 
-    /// `#301 __psynch_mutexwait(mutex, mgen, ugen, tid, flags)`
-    /// Returns updated `updatebits` (`(mgen & PTHRW_COUNT_MASK) | PTH_RWL_KBIT | [PTH_RWL_EBIT]`).
+    /// `#301 __psynch_mutexwait(mutex, mgen, ugen, tid, flags)` (single-thread fallback).
     pub fn mutex_wait(&self, uaddr: u64, mgen: u32, ugen: u32, tid: u64) -> u32 {
         self.mutex_waits.fetch_add(1, Ordering::AcqRel);
         let mut g = self.queues.lock();
@@ -103,8 +111,6 @@ impl PsynchTable {
         (mgen & PTHRW_COUNT_MASK) | low_bits
     }
 
-    /// Enqueues `tid` as a blocked mutex waiter when contended in multi-thread mode.
-    /// Returns `(should_block, updatebits)`.
     pub fn enqueue_mutex_waiter(&self, uaddr: u64, mgen: u32, ugen: u32, tid: u64) -> (bool, u32) {
         self.mutex_waits.fetch_add(1, Ordering::AcqRel);
         let mut g = self.queues.lock();
@@ -175,8 +181,7 @@ impl PsynchTable {
         self.cv_signals.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// `#302 __psynch_mutexdrop(mutex, mgen, ugen, tid, flags)`
-    /// Wakes the head waiting `tid` (if any) or records a prepost, returning `(next_updatebits, woken_tid)`.
+    /// `#302 __psynch_mutexdrop` (single-thread fallback).
     pub fn mutex_drop(&self, uaddr: u64, mgen: u32, ugen: u32) -> (u32, Option<u64>) {
         self.mutex_drops.fetch_add(1, Ordering::AcqRel);
         let mut g = self.queues.lock();
@@ -200,7 +205,7 @@ impl PsynchTable {
         (bits, woken)
     }
 
-    /// `#305 __psynch_cvwait(cv, lgenval, ugen, mutex, mugen, flags, sec, nsec)`
+    /// `#305 __psynch_cvwait` (single-thread fallback).
     pub fn cv_wait(&self, cv_uaddr: u64, tid: u64) -> bool {
         self.cv_waits.fetch_add(1, Ordering::AcqRel);
         let mut g = self.queues.lock();
@@ -215,7 +220,7 @@ impl PsynchTable {
         false
     }
 
-    /// `#304 __psynch_cvsignal` (`broadcast = false`) & `#303 __psynch_cvbroad` (`broadcast = true`).
+    /// `#304 __psynch_cvsignal` & `#303 __psynch_cvbroad` (single-thread fallback).
     pub fn cv_wake(&self, cv_uaddr: u64, broadcast: bool) -> (u32, usize) {
         self.cv_signals.fetch_add(1, Ordering::AcqRel);
         let mut g = self.queues.lock();
@@ -234,7 +239,7 @@ impl PsynchTable {
         }
     }
 
-    /// `#312 __psynch_cvclrprepost(cv, cvgen, cvugen, cvsgen, prepocnt, preposeq, flags)`
+    /// `#312 __psynch_cvclrprepost`
     pub fn cv_clear_prepost(&self, cv_uaddr: u64) -> u32 {
         let mut g = self.queues.lock();
         if let Some(q) = g.get_mut(&cv_uaddr) {
@@ -244,7 +249,7 @@ impl PsynchTable {
         0
     }
 
-    /// `#306 __psynch_rw_rdlock` & `#307 __psynch_rw_wrlock`
+    /// `#306 __psynch_rw_rdlock` & `#307 __psynch_rw_wrlock` (single-thread fallback).
     pub fn rw_lock(&self, rw_uaddr: u64, lgenval: u32, exclusive: bool, tid: u64) -> u32 {
         self.rw_acquires.fetch_add(1, Ordering::AcqRel);
         let mut g = self.queues.lock();
@@ -258,7 +263,7 @@ impl PsynchTable {
         }
     }
 
-    /// `#308 __psynch_rw_unlock` & `#309 __psynch_rw_unlock2`
+    /// `#308 __psynch_rw_unlock` & `#309 __psynch_rw_unlock2` (single-thread fallback).
     pub fn rw_unlock(&self, rw_uaddr: u64, lgenval: u32) -> u32 {
         let mut g = self.queues.lock();
         let q = g.entry(rw_uaddr).or_default();
@@ -268,6 +273,22 @@ impl PsynchTable {
             q.rw_readers -= 1;
         }
         (lgenval & PTHRW_COUNT_MASK) | PTH_RWL_KBIT
+    }
+
+    pub fn note_global_mtx_wait(&self) {
+        self.mutex_waits.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn note_global_mtx_drop(&self) {
+        self.mutex_drops.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn note_global_cv_wait(&self) {
+        self.cv_waits.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn note_global_rw_acquire(&self) {
+        self.rw_acquires.fetch_add(1, Ordering::AcqRel);
     }
 
     /// `#367 workq_open()`
@@ -316,3 +337,5 @@ impl PsynchTable {
         }
     }
 }
+
+pub use crate::psynch_global::*;

@@ -1,5 +1,5 @@
-//! Apple `libpthread` Kernel `psynch_*` (`kern/kern_synch.c`) & `workq_kernreturn`
-//! (`bsd/pthread/workqueue_syscalls.h`) Constants.
+//! Apple `libpthread` Kernel `psynch_*` (`libpthread/kern/synch_internal.h` & `kern_synch.c`)
+//! & `workq_kernreturn` (`bsd/pthread/workqueue_syscalls.h`) Constants.
 
 pub const PTHRW_COUNT_SHIFT: u32 = 8;
 pub const PTHRW_INC: u32 = 1 << PTHRW_COUNT_SHIFT; // 0x100
@@ -8,8 +8,27 @@ pub const PTHRW_COUNT_MASK: u32 = !PTHRW_BIT_MASK;
 
 pub const PTH_RWL_KBIT: u32 = 0x01; // Kernel wait queue active / lock granted bit
 pub const PTH_RWL_EBIT: u32 = 0x02; // Exclusive / queue drained bit
-pub const PTH_RWL_WBIT: u32 = 0x04; // Writer waiting bit
+pub const PTH_RWL_WBIT: u32 = 0x04; // Writer waiting in kernel bit
 pub const PTH_RWL_MTX_WAIT: u32 = 0x20;
+pub const PTH_RWL_UBIT: u32 = 0x40; // Lock unlocked bit
+pub const PTH_RWL_MBIT: u32 = 0x40; // Overlapping shared reader grants from kernel
+pub const PTH_RWL_IBIT: u32 = 0x80; // Lock reset/init bit
+
+/// `PTHREAD_PROCESS_SHARED` vs `PTHREAD_PROCESS_PRIVATE` kernel flags (`libpthread/kern/synch_internal.h`).
+pub const PTHREAD_PSHARED_FLAGS_MASK: u32 = 0x30;
+pub const PTHRW_KERN_PROCESS_SHARED: u32 = 0x10;
+pub const PTHRW_KERN_PROCESS_PRIVATE: u32 = 0x20;
+pub const PTHREAD_MTX_OPT_PSHARED: u32 = 0x10;
+pub const PTHREAD_MTX_OPT_NOTIFY: u32 = 0x1000;
+pub const PTHREAD_MTX_OPT_MUTEX: u32 = 0x2000;
+pub const PTHREAD_MTX_TID_SWITCHING: u64 = u64::MAX;
+
+/// Canonical 64-bit `ksyn` waitqueue & Turnstile key namespace tags (`#![forbid(unsafe_code)]`):
+/// - `0b01 << 62`: process-private `(pid << 48) | uaddr`
+/// - `0b11 << 62`: cross-process `PTHREAD_PROCESS_SHARED` physical frame byte key
+pub const PSYNCH_KEY_PRIVATE_TAG: u64 = 0b01u64 << 62;
+pub const PSYNCH_KEY_SHARED_TAG: u64 = 0b11u64 << 62;
+pub const PSYNCH_KEY_PHYS_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFF;
 
 /// Return value from `__psynch_cvsignal` / `__psynch_cvbroad` indicating a thread was woken (`PTHRW_INC`).
 pub const KWQ_CV_WOKE_THREAD: u32 = 0x0100;

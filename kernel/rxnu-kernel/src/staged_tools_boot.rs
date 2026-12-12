@@ -27,6 +27,8 @@ const STAGED_ULOCKCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ulockctl.macho"));
 const STAGED_SCHEDQOSCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/schedqosctl.macho"));
+const STAGED_PSYNCHCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/psynchctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -101,6 +103,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_SCHEDQOSCTL,
             "com.apple.schedqosctl",
         ),
+        (
+            "/usr/bin/psynchctl",
+            STAGED_PSYNCHCTL,
+            "com.apple.psynchctl",
+        ),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -136,6 +143,7 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/lockstatctl",
         "/usr/bin/ulockctl",
         "/usr/bin/schedqosctl",
+        "/usr/bin/psynchctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

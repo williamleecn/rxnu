@@ -31,6 +31,7 @@ use rxnu_hal::time::monotonic_ns;
 use rxnu_hal::HalError;
 
 pub mod ap_preempt;
+pub mod psynch_sched;
 pub mod qos_clutch;
 pub mod qos_clutch_consts;
 pub mod smp_preempt;
@@ -292,6 +293,7 @@ impl SchedulerInner {
                     deadline_ns: Some(deadline),
                 } => {
                     if now_ns >= deadline {
+                        crate::psynch::global_psynch_detach_thread(t.tid, Some(uaddr), false);
                         t.proc.psynch.remove_waiter(uaddr, t.tid);
                         t.ctx.rax = Errno::Etimedout.code() as u64;
                         t.ctx.rflags |= 1u64;
@@ -604,6 +606,7 @@ impl SchedulerInner {
         self.tasks[cur].state = SchedProcState::Exited(raw_exit_or_neg_sig);
         self.tasks[cur].io_wait_deadline_ns = None;
         self.workq_pool.remove(&cur_tid);
+        crate::psynch::global_psynch_detach_thread(cur_tid, None, true);
         ulock_turnstile::detach_turnstile_thread(cur_tid, false);
         qos_clutch::detach_clutch_thread(cur_tid);
         if terminate_whole_proc {

@@ -3,7 +3,7 @@
 use super::*;
 
 use super::ulock_turnstile::{handle_ulock_wait, handle_ulock_wake};
-use super::wait_sig::{handle_mach_semaphore_trap, handle_psynch_trap, signal_bsdthread_terminate_sem, suspend_or_short_spin_restart};
+use super::{psynch_sched::handle_psynch_trap, wait_sig::{handle_mach_semaphore_trap, signal_bsdthread_terminate_sem, suspend_or_short_spin_restart}};
 
 pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     rxnu_hal::smp_tlb::record_cpu_preempt_syscall(current_cpu_slot());
@@ -698,7 +698,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         XnuSyscall::UnixBsd(SYS_ULOCK_WAKE) => {
             return handle_ulock_wake(frame);
         }
-        XnuSyscall::UnixBsd(num @ 301..=305) => {
+        XnuSyscall::UnixBsd(num @ (297..=309 | 312)) => {
             return handle_psynch_trap(num, frame);
         }
         XnuSyscall::MachTrap(num @ 33..=39) => {

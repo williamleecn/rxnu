@@ -252,6 +252,11 @@ pub fn pop_turnstile_waiters_priority_ordered(
         if let Some(ts) = eng.turnstiles.get_mut(&key) {
             if let Some(pos) = ts.waiters.iter().position(|&w| w == want_tid) {
                 ts.waiters.remove(pos);
+                ts.owner_tid = if ts.waiters.is_empty() {
+                    None
+                } else {
+                    Some(want_tid)
+                };
                 selected.push(want_tid);
             }
         }
