@@ -363,6 +363,8 @@ mod production_boot;
 mod staged_tools_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod vblk_boot;
+#[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
+mod vnet_boot;
 
 #[cfg(feature = "interactive-shell")]
 mod interactive_shell;

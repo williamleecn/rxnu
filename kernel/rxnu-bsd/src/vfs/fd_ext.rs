@@ -237,6 +237,7 @@ pub type HwNetPumpFn = fn();
 pub type HwHidPollFn = fn();
 pub type HwRngReseedFn = fn();
 pub type HwSummaryFn = fn() -> String;
+pub type HwVnetProbeFn = fn() -> bool;
 
 static GLOBAL_HW_IFCONFIG_HOOK: IrqSpinLock<Option<HwIfconfigFn>> = IrqSpinLock::new(None);
 static GLOBAL_HW_PING_HOOK: IrqSpinLock<Option<HwPingFn>> = IrqSpinLock::new(None);
@@ -247,6 +248,8 @@ static GLOBAL_HW_GPU_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLoc
 static GLOBAL_HW_RNG_RESEED_HOOK: IrqSpinLock<Option<HwRngReseedFn>> = IrqSpinLock::new(None);
 static GLOBAL_HW_RNG_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
 static GLOBAL_HW_VBLK_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_VNET_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_VNET_PROBE_HOOK: IrqSpinLock<Option<HwVnetProbeFn>> = IrqSpinLock::new(None);
 static HID_PUMP_DECIMATOR: AtomicU64 = AtomicU64::new(0);
 static RNG_RESEED_DECIMATOR: AtomicU64 = AtomicU64::new(0);
 
@@ -284,6 +287,24 @@ pub fn query_hw_vblk_summary() -> String {
         return cb();
     }
     String::from("online=0 vtd_domain=0")
+}
+
+pub fn register_hw_vnet_hooks(summary: Option<HwSummaryFn>, probe: Option<HwVnetProbeFn>) {
+    *GLOBAL_HW_VNET_SUMMARY_HOOK.lock() = summary;
+    *GLOBAL_HW_VNET_PROBE_HOOK.lock() = probe;
+}
+
+pub fn trigger_hw_vnet_probe() -> bool {
+    let opt = *GLOBAL_HW_VNET_PROBE_HOOK.lock();
+    opt.map(|cb| cb()).unwrap_or(false)
+}
+
+pub fn query_hw_vnet_summary() -> String {
+    let opt = *GLOBAL_HW_VNET_SUMMARY_HOOK.lock();
+    if let Some(cb) = opt {
+        return cb();
+    }
+    String::from("online=0 bsd_name=en1 vtd_domain=0")
 }
 
 #[inline]

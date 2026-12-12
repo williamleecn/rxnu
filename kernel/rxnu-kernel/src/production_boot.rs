@@ -701,7 +701,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v12.3.0 (M68) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v12.4.0 (M69) -- Initializing hardware & Mach/BSD Framekernel...");
     rxnu_bsd::sched::qos_clutch::ensure_mig_thread_policy_hooks_installed();
 
     let registry = IoRegistry::new();
@@ -754,6 +754,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         );
         crate::audio_boot::init_intel_hda_audio_subsystem(vtd, &registry, &pci_mgr);
         crate::vblk_boot::init_virtio_blk_storage_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
+        crate::vnet_boot::init_virtio_net_subsystem(vtd, &registry, &pci_mgr);
     }
 
     let mut mounted_hfs = false;

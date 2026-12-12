@@ -30,6 +30,7 @@ members = [
     "bin-psemctl",
     "bin-workintctl",
     "bin-coalitionctl",
+    "bin-vnetctl",
 ]
 
 [profile.release]

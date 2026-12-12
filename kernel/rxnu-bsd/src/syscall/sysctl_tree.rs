@@ -81,6 +81,7 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[1, 147], name: "kern.posix_sem_shm_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 148], name: "kern.work_interval_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 149], name: "kern.coalition_persona_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 150], name: "kern.virtio_net_summary", kind: CTLFLAG_RD | CTLFLAG_WR | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[2, 2], name: "vm.loadavg", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,loadavg" },
     SysctlOidMeta { mib: &[2, 5], name: "vm.swapusage", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,xsw_usage" },
     SysctlOidMeta { mib: &[4, 2, 0, 1], name: "net.inet.ip.forwarding", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },

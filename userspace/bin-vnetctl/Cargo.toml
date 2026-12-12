@@ -1,0 +1,11 @@
+[package]
+name = "bin-vnetctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vnetctl"
+path = "src/main.rs"
+test = false
+bench = false

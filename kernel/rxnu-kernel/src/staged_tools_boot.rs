@@ -35,6 +35,8 @@ const STAGED_WORKINTCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/workintctl.macho"));
 const STAGED_COALITIONCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/coalitionctl.macho"));
+const STAGED_VNETCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vnetctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -129,6 +131,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_COALITIONCTL,
             "com.apple.coalitionctl",
         ),
+        (
+            "/usr/bin/vnetctl",
+            STAGED_VNETCTL,
+            "com.apple.vnetctl",
+        ),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -168,6 +175,7 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/psemctl",
         "/usr/bin/workintctl",
         "/usr/bin/coalitionctl",
+        "/usr/bin/vnetctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

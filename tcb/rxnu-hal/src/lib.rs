@@ -1,6 +1,6 @@
 #![cfg_attr(all(target_arch = "x86_64", target_os = "none"), no_std)]
 
-//! `rxnu-hal` — Minimal Trusted Computing Base (Framekernel OSTD layer) for RXNU (`x86_64`, `v12.3.0` M68).
+//! `rxnu-hal` — Minimal Trusted Computing Base (Framekernel OSTD layer) for RXNU (`x86_64`, `v12.4.0` M69).
 
 extern crate alloc;
 

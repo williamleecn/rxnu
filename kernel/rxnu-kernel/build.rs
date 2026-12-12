@@ -44,4 +44,5 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_PSEMCTL_MACHO", "psemctl.macho");
     stage_optional_macho(&out_dir, "RXNU_WORKINTCTL_MACHO", "workintctl.macho");
     stage_optional_macho(&out_dir, "RXNU_COALITIONCTL_MACHO", "coalitionctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VNETCTL_MACHO", "vnetctl.macho");
 }
