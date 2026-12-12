@@ -17,6 +17,7 @@ members = [
     "bin-audioctl",
     "bin-displayctl",
     "bin-rlimitctl",
+    "bin-vblkctl",
 ]
 
 [profile.release]

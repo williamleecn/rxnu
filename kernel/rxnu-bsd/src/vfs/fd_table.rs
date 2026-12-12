@@ -677,12 +677,9 @@ impl FdTable {
                 Ok(n)
             }
             VfsEntry::DiskDevice(disk) => {
-                if !disk.writable {
-                    Err(Errno::Erofs)
-                } else {
-                    file.advance_offset(src.len());
-                    Ok(src.len())
-                }
+                let n = disk.write_bytes_at(file.offset() as u64, src)?;
+                file.advance_offset(n);
+                Ok(n)
             }
             VfsEntry::StreamingApfsFile { .. } => Err(Errno::Erofs),
             VfsEntry::Directory(_)
@@ -836,6 +833,7 @@ impl FdTable {
                     .emit_vfs_mutation_event(path, notes, 0, Some(FSE_CONTENT_MODIFIED));
                 Ok(src.len())
             }
+            VfsEntry::DiskDevice(disk) => disk.write_bytes_at(offset as u64, src),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.write_bytes_at(offset, src, use_hw)

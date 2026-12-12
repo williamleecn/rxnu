@@ -1,6 +1,7 @@
-//! Stage M43 (`v7.3.0`) & Stage M48 (`v8.3.0`) — Apple `IOStorageFamily` `IORegistry` Tree &
-//! `/dev/disk*` + `/dev/rdisk*` Block/Character Storage Nodes with On-the-Fly IEEE CRC-32 Protective
-//! MBR + Primary/Backup GPT Envelope, Live SATA APFS Data Volume Backing, and Full `DKIOC*` `ioctl` Support.
+//! Stage M43 (`v7.3.0`), Stage M48 (`v8.3.0`) & Stage M56 (`v10.1.0`) — Apple `IOStorageFamily`
+//! `IORegistry` Tree & `/dev/disk*` + `/dev/rdisk*` Block/Character Storage Nodes with On-the-Fly
+//! IEEE CRC-32 Protective MBR + Primary/Backup GPT Envelope, Live SATA APFS Data Volume Backing,
+//! PCIe VirtIO-Blk (`disk2` / `disk2s1`) Multi-Sector Read/Write/Flush Persistence, and Full `DKIOC*` `ioctl` Support.
 
 use super::disk_consts::*;
 use crate::errno::{BsdResult, Errno};
@@ -61,7 +62,7 @@ fn encode_protective_mbr(total_lbas: u64) -> [u8; 512] {
     let p0 = 446usize;
     mbr[p0] = 0x00;
     mbr[p0 + 1..p0 + 4].copy_from_slice(&[0x00, 0x02, 0x00]);
-    mbr[p0 + 4] = 0xEE; // GPT Protective MBR
+    mbr[p0 + 4] = 0xEE;
     mbr[p0 + 5..p0 + 8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
     mbr[p0 + 8..p0 + 12].copy_from_slice(&1u32.to_le_bytes());
     let span = total_lbas.saturating_sub(1).min(0xFFFF_FFFF) as u32;
@@ -83,11 +84,11 @@ fn encode_gpt_header_sector(
     sec[0..8].copy_from_slice(b"EFI PART");
     sec[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
     sec[12..16].copy_from_slice(&92u32.to_le_bytes());
-    sec[16..20].copy_from_slice(&0u32.to_le_bytes()); // crc placeholder
+    sec[16..20].copy_from_slice(&0u32.to_le_bytes());
     sec[24..32].copy_from_slice(&my_lba.to_le_bytes());
     sec[32..40].copy_from_slice(&alt_lba.to_le_bytes());
-    sec[40..48].copy_from_slice(&34u64.to_le_bytes()); // first_usable_lba
-    sec[48..56].copy_from_slice(&total_lbas.saturating_sub(34).to_le_bytes()); // last_usable_lba
+    sec[40..48].copy_from_slice(&34u64.to_le_bytes());
+    sec[48..56].copy_from_slice(&total_lbas.saturating_sub(34).to_le_bytes());
     sec[56..72].copy_from_slice(&disk_guid);
     sec[72..80].copy_from_slice(&entry_lba.to_le_bytes());
     sec[80..84].copy_from_slice(&128u32.to_le_bytes());
@@ -107,7 +108,7 @@ pub enum DiskBackingKind {
         mbr: [u8; 512],
         pri_hdr: [u8; 512],
         sec_hdr: [u8; 512],
-        entry_table: Vec<u8>, // 32 * 512 = 16384 bytes
+        entry_table: Vec<u8>,
     },
     PartitionView {
         block_count: u64,
@@ -147,6 +148,37 @@ impl VirtualDiskDevice {
     #[inline]
     pub fn total_bytes(&self) -> u64 {
         self.block_count.saturating_mul(self.block_size as u64)
+    }
+
+    /// Resolves `(payload_dev, sub_lba, contiguous_avail_sectors)` when `lba` maps directly onto `payload_dev`.
+    fn resolve_payload_span(&self, lba: u64) -> Option<(&Arc<dyn BlockDevice>, u64, u64)> {
+        match self.backing.as_ref() {
+            DiskBackingKind::WholeGptEnvelope {
+                payload_start_lba,
+                payload_lbas,
+                payload_dev: Some(dev),
+                ..
+            } => {
+                if lba >= *payload_start_lba && lba < payload_start_lba + payload_lbas {
+                    let sub_lba = lba - payload_start_lba;
+                    Some((dev, sub_lba, payload_lbas - sub_lba))
+                } else {
+                    None
+                }
+            }
+            DiskBackingKind::PartitionView {
+                block_count,
+                payload_dev: Some(dev),
+                ..
+            } => {
+                if lba < *block_count {
+                    Some((dev, lba, block_count - lba))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     fn read_single_sector(&self, lba: u64, out512: &mut [u8; 512]) -> BsdResult<()> {
@@ -217,6 +249,17 @@ impl VirtualDiskDevice {
         Ok(())
     }
 
+    fn write_single_sector(&self, lba: u64, src512: &[u8; 512]) -> BsdResult<()> {
+        if !self.writable {
+            return Err(Errno::Erofs);
+        }
+        if let Some((dev, sub_lba, _)) = self.resolve_payload_span(lba) {
+            dev.write_sectors(sub_lba, src512)
+                .map_err(|_| Errno::Eio)?;
+        }
+        Ok(())
+    }
+
     pub fn read_bytes_at(&self, byte_offset: u64, dst: &mut [u8]) -> BsdResult<usize> {
         let cap = self.total_bytes();
         if byte_offset >= cap || dst.is_empty() {
@@ -229,13 +272,79 @@ impl VirtualDiskDevice {
         while copied < max_take {
             let lba = cur_off / 512;
             let in_sec = (cur_off % 512) as usize;
+            let rem = max_take - copied;
+            if in_sec == 0 && rem >= 512 {
+                if let Some((dev, sub_lba, avail_secs)) = self.resolve_payload_span(lba) {
+                    let batch_secs = ((rem / 512) as u64).min(avail_secs).min(64) as usize;
+                    if batch_secs > 0 {
+                        let batch_bytes = batch_secs * 512;
+                        dev.read_sectors(sub_lba, &mut dst[copied..copied + batch_bytes])
+                            .map_err(|_| Errno::Eio)?;
+                        copied += batch_bytes;
+                        cur_off += batch_bytes as u64;
+                        continue;
+                    }
+                }
+            }
             self.read_single_sector(lba, &mut sec_buf)?;
-            let chunk = (512 - in_sec).min(max_take - copied);
+            let chunk = (512 - in_sec).min(rem);
             dst[copied..copied + chunk].copy_from_slice(&sec_buf[in_sec..in_sec + chunk]);
             copied += chunk;
             cur_off += chunk as u64;
         }
         Ok(copied)
+    }
+
+    pub fn write_bytes_at(&self, byte_offset: u64, src: &[u8]) -> BsdResult<usize> {
+        if !self.writable {
+            return Err(Errno::Erofs);
+        }
+        let cap = self.total_bytes();
+        if byte_offset >= cap || src.is_empty() {
+            return Ok(0);
+        }
+        let max_take = ((cap - byte_offset) as usize).min(src.len());
+        let mut written = 0usize;
+        let mut cur_off = byte_offset;
+        let mut sec_buf = [0u8; 512];
+        while written < max_take {
+            let lba = cur_off / 512;
+            let in_sec = (cur_off % 512) as usize;
+            let rem = max_take - written;
+            if in_sec == 0 && rem >= 512 {
+                if let Some((dev, sub_lba, avail_secs)) = self.resolve_payload_span(lba) {
+                    let batch_secs = ((rem / 512) as u64).min(avail_secs).min(64) as usize;
+                    if batch_secs > 0 {
+                        let batch_bytes = batch_secs * 512;
+                        dev.write_sectors(sub_lba, &src[written..written + batch_bytes])
+                            .map_err(|_| Errno::Eio)?;
+                        written += batch_bytes;
+                        cur_off += batch_bytes as u64;
+                        continue;
+                    }
+                }
+            }
+            let chunk = (512 - in_sec).min(rem);
+            if chunk < 512 {
+                self.read_single_sector(lba, &mut sec_buf)?;
+            }
+            sec_buf[in_sec..in_sec + chunk].copy_from_slice(&src[written..written + chunk]);
+            self.write_single_sector(lba, &sec_buf)?;
+            written += chunk;
+            cur_off += chunk as u64;
+        }
+        Ok(written)
+    }
+
+    pub fn flush_backing(&self) -> BsdResult<()> {
+        let dev_opt = match self.backing.as_ref() {
+            DiskBackingKind::WholeGptEnvelope { payload_dev, .. }
+            | DiskBackingKind::PartitionView { payload_dev, .. } => payload_dev.as_ref(),
+        };
+        if let Some(dev) = dev_opt {
+            dev.flush().map_err(|_| Errno::Eio)?;
+        }
+        Ok(())
     }
 
     pub fn handle_ioctl(&self, proc: &BsdProcess, cmd: u64, arg_uptr: u64) -> BsdResult<i64> {
@@ -281,8 +390,11 @@ impl VirtualDiskDevice {
             }
             DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT => write_u64(4),
             DKIOCGETMAXSEGMENTADDRESSABLEBITCOUNT => write_u64(64),
-            DKIOCSYNCHRONIZE | DKIOCSYNCHRONIZECACHE | DKIOCREQUESTIDLE | DKIOCUNMAP
-            | DKIOCEJECT => Ok(0),
+            DKIOCSYNCHRONIZE | DKIOCSYNCHRONIZECACHE => {
+                self.flush_backing()?;
+                Ok(0)
+            }
+            DKIOCREQUESTIDLE | DKIOCUNMAP | DKIOCEJECT => Ok(0),
             _ => Err(Errno::Enotty),
         }
     }
@@ -425,6 +537,38 @@ impl RamFs {
             ("disk1s1", 1, 17, true, part1_lbas, disk1s1_back),
         ];
 
+        self.insert_disk_node_specs(&specs);
+    }
+
+    /// Stage M56 (`v10.1.0`): Provisions `/dev/disk2`, `/dev/rdisk2`, `/dev/disk2s1`, `/dev/rdisk2s1`
+    /// backed by a live PCIe `virtio-blk-pci` (`1af4:1042`, Intel VT-d Domain `14`) partition slice!
+    pub fn provision_virtio_blk_disk2_devices(
+        &self,
+        disk2s1_dev: Arc<dyn BlockDevice>,
+        disk2s1_lbas: u64,
+    ) {
+        let part2_lbas = disk2s1_lbas.max(64);
+        let (disk2_lbas, disk2_whole) = build_whole_gpt_backing(
+            2,
+            part2_lbas,
+            GUID_MSFT_BASIC_DATA,
+            "VirtIO Block Data",
+            Some(Arc::clone(&disk2s1_dev)),
+            false,
+        );
+        let disk2s1_back = Arc::new(DiskBackingKind::PartitionView {
+            block_count: part2_lbas,
+            payload_dev: Some(disk2s1_dev),
+            synthetic_magic: None,
+        });
+        let specs: [(&str, u32, u32, bool, u64, Arc<DiskBackingKind>); 2] = [
+            ("disk2", 2, 32, true, disk2_lbas, disk2_whole),
+            ("disk2s1", 2, 33, true, part2_lbas, disk2s1_back),
+        ];
+        self.insert_disk_node_specs(&specs);
+    }
+
+    fn insert_disk_node_specs(&self, specs: &[(&str, u32, u32, bool, u64, Arc<DiskBackingKind>)]) {
         let mut g = self.files.lock();
         for (bsd, unit, minor, writable, blks, back) in specs {
             for is_raw in [false, true] {
@@ -434,15 +578,15 @@ impl RamFs {
                     format!("/dev/{}", bsd)
                 };
                 let dev = Arc::new(VirtualDiskDevice {
-                    bsd_name: String::from(bsd),
+                    bsd_name: String::from(*bsd),
                     dev_path: path.clone(),
-                    unit,
-                    minor,
+                    unit: *unit,
+                    minor: *minor,
                     is_char_raw: is_raw,
-                    writable,
+                    writable: *writable,
                     block_size: GPT_SECTOR_SIZE,
-                    block_count: blks,
-                    backing: Arc::clone(&back),
+                    block_count: *blks,
+                    backing: Arc::clone(back),
                 });
                 g.insert(path, VfsEntry::DiskDevice(dev));
             }
@@ -509,10 +653,12 @@ fn make_iomedia_entry(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn attach_single_disk_chain(
+fn attach_single_disk_chain_with_bus(
     parent: &Arc<RegistryEntry>,
     dev_node_name: &str,
     product_name: &str,
+    interconnect: &str,
+    serial_opt: Option<&str>,
     whole_media_name: &str,
     bsd_disk: &str,
     unit: u64,
@@ -526,12 +672,15 @@ fn attach_single_disk_chain(
     dev_chars.insert("Vendor Name", OsValue::string("QEMU"));
     dev_chars.insert("Product Name", OsValue::string(product_name));
     dev_chars.insert("Product Revision Level", OsValue::string("2.5+"));
+    if let Some(sn) = serial_opt {
+        dev_chars.insert("Serial Number", OsValue::string(sn));
+    }
     dev_chars.insert("Physical Block Size", OsValue::u64(512));
     dev_chars.insert("Logical Block Size", OsValue::u64(512));
     dev_chars.insert("Medium Type", OsValue::string("Solid State"));
 
     let mut proto_chars = PropMap::new();
-    proto_chars.insert("Physical Interconnect", OsValue::string("SATA"));
+    proto_chars.insert("Physical Interconnect", OsValue::string(interconnect));
     proto_chars.insert("Physical Interconnect Location", OsValue::string("Internal"));
 
     let mut blk_dev_props = PropMap::new();
@@ -610,9 +759,6 @@ fn attach_single_disk_chain(
     }
 }
 
-/// Registers the full Apple `IOStorageFamily` `IORegistry` hierarchy (`IOBlockStorageDevice ->
-/// IOBlockStorageDriver -> whole IOMedia -> AppleGUIDPartitionScheme -> partition IOMedia`) for
-/// `disk0` (`EFI@1` + `macOS Base System@2`) and `disk1` (`Macintosh HD - Data@1`).
 pub fn register_iostorage_hierarchy(registry: &Arc<IoRegistry>, disk0s2_bytes: u64) {
     register_iostorage_hierarchy_with_data(registry, disk0s2_bytes, 2_147_483_648);
 }
@@ -631,10 +777,12 @@ pub fn register_iostorage_hierarchy_with_data(
 
     let p0_bytes = disk0s2_bytes.max(2_147_483_648);
     let p1_bytes = disk1s1_bytes.max(524_288);
-    attach_single_disk_chain(
+    attach_single_disk_chain_with_bus(
         &parent,
         "IOAHCIBlockStorageDevice@3",
         "QEMU HARDDISK",
+        "SATA",
+        None,
         "QEMU HARDDISK Media",
         "disk0",
         0,
@@ -668,10 +816,12 @@ pub fn register_iostorage_hierarchy_with_data(
         ],
     );
 
-    attach_single_disk_chain(
+    attach_single_disk_chain_with_bus(
         &parent,
         "IOAHCIBlockStorageDevice@1",
         "QEMU DATA SSD",
+        "SATA",
+        None,
         "QEMU DATA SSD Media",
         "disk1",
         1,
@@ -689,6 +839,48 @@ pub fn register_iostorage_hierarchy_with_data(
             UUID_STR_APFS,
             "52584E55-D150-4000-8000-000000000102",
             true,
+        )],
+    );
+}
+
+/// Stage M56 (`v10.1.0`): Attaches the `IOStorageFamily` `disk2` (`disk2s1`) `IORegistry` hierarchy
+/// under `AppleVirtIOBlockStorage` (`PCI-Express` interconnect, hardware `Serial Number`).
+pub fn register_virtio_blk_iostorage_hierarchy(
+    registry: &Arc<IoRegistry>,
+    disk2s1_bytes: u64,
+    serial_id: &str,
+) {
+    let mut mm = PropMap::new();
+    mm.insert("IOProviderClass", OsValue::sym("AppleVirtIOBlockStorage"));
+    let parent = registry
+        .find_matching_services(&mm.into_os_value())
+        .next()
+        .unwrap_or_else(|| Arc::clone(registry.root()));
+
+    let p2_bytes = disk2s1_bytes.max(32_768);
+    attach_single_disk_chain_with_bus(
+        &parent,
+        "VirtIOBlockStorageDevice@0",
+        "QEMU VIRTIO-BLK SSD",
+        "PCI-Express",
+        Some(serial_id),
+        "QEMU VIRTIO-BLK SSD Media",
+        "disk2",
+        2,
+        32,
+        true,
+        p2_bytes,
+        "52584E55-D150-4000-8000-000000000200",
+        &[(
+            "VirtIO Block Data@1",
+            "disk2s1",
+            33,
+            1,
+            GPT_PAYLOAD_START_LBA * 512,
+            p2_bytes,
+            UUID_STR_MSFT_BASIC_DATA,
+            "52584E55-D150-4000-8000-000000000202",
+            false,
         )],
     );
 }

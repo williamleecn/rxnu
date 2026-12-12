@@ -501,6 +501,16 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
             "com.apple.rlimitctl",
         );
     }
+    const STAGED_VBLKCTL: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/vblkctl.macho"));
+    if !STAGED_VBLKCTL.is_empty() {
+        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
+            vfs,
+            "/usr/bin/vblkctl",
+            STAGED_VBLKCTL,
+            "com.apple.vblkctl",
+        );
+    }
     vfs.enable_oslog_device();
 
     let logd_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -735,7 +745,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v10.0.0 GA (M55) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v10.1.0 (M56) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -785,6 +795,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             &iosurface_svc,
         );
         crate::audio_boot::init_intel_hda_audio_subsystem(vtd, &registry, &pci_mgr);
+        crate::vblk_boot::init_virtio_blk_storage_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
     }
 
     let mut mounted_hfs = false;
@@ -889,6 +900,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             "/usr/bin/audioctl",
             "/usr/bin/displayctl",
             "/usr/bin/rlimitctl",
+            "/usr/bin/vblkctl",
         ] {
             let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(&root_vfs, seed_bin);
         }

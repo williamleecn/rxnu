@@ -336,6 +336,7 @@ pub const F_SETFL: i32 = 4;
 pub const F_RDADVISE: i32 = 44;
 pub const F_NOCACHE: i32 = 48;
 pub const F_GETPATH: i32 = 50;
+pub const F_FULLFSYNC: i32 = 51;
 pub const F_GLOBAL_NOCACHE: i32 = 55;
 pub const F_ADDSIGS: i32 = 59;
 pub const F_ADDFILESIGS: i32 = 61;

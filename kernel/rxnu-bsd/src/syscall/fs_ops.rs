@@ -481,8 +481,12 @@ impl XnuSyscallRouter {
                     .apply_flock_on_fd(frame.arg0_rdi as i32, frame.arg1_rsi as i32)?;
                 Ok(0)
             }
-            SYS_FSYNC | SYS_FSYNC_NOCANCEL | SYS_FDATASYNC | SYS_SYNC => {
+            SYS_SYNC => {
                 proc.vfs.flush_mounted_volumes()?;
+                Ok(0)
+            }
+            SYS_FSYNC | SYS_FSYNC_NOCANCEL | SYS_FDATASYNC => {
+                proc.fds.lock().fsync_fd(frame.arg0_rdi as i32)?;
                 Ok(0)
             }
 
@@ -948,9 +952,12 @@ impl XnuSyscallRouter {
                     | F_RDADVISE
                     | F_NOCACHE
                     | F_GLOBAL_NOCACHE
-                    | F_SINGLE_WRITER
-                    | F_BARRIERFSYNC => {
+                    | F_SINGLE_WRITER => {
                         let _ = proc.fds.lock().get_fd_flags(fd)?;
+                        Ok(0)
+                    }
+                    F_FULLFSYNC | F_BARRIERFSYNC => {
+                        proc.fds.lock().fsync_fd(fd)?;
                         Ok(0)
                     }
                     _ => {

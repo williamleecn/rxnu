@@ -77,14 +77,15 @@ case "${ACCEL_MODE}" in
         ;;
 esac
 
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v10.0.0 GA (M55) [accel=${ACCEL_MODE}] ==="
+if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v10.1.0 (M56) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -115,6 +116,9 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rlimitctl" \
     --out "${ROOT_DIR}/target/rkext_build/rlimitctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vblkctl" \
+    --out "${ROOT_DIR}/target/rkext_build/vblkctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -132,9 +136,11 @@ RXNU_FSWATCH_MACHO="${ROOT_DIR}/target/rkext_build/fswatch.macho" \
 RXNU_AUDIOCTL_MACHO="${ROOT_DIR}/target/rkext_build/audioctl.macho" \
 RXNU_DISPLAYCTL_MACHO="${ROOT_DIR}/target/rkext_build/displayctl.macho" \
 RXNU_RLIMITCTL_MACHO="${ROOT_DIR}/target/rkext_build/rlimitctl.macho" \
+RXNU_VBLKCTL_MACHO="${ROOT_DIR}/target/rkext_build/vblkctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
+fi
 
 EFI_BIN="${ROOT_DIR}/target/x86_64-unknown-uefi/release/rxnu-boot-uefi.efi"
 KERNEL_ELF="${ROOT_DIR}/target/prod_build/x86_64-unknown-none/release/rxnu-kernel"
@@ -216,7 +222,49 @@ if [ "${MODE}" = "--verify" ]; then
     echo "=== [2/3] Starting Ephemeral HTTP/1.1 + ECDSA TLS 1.3 Responder & Provisioning GPT APFS Data SSD ==="
     TLS_DIR="$(mktemp -d)"
     DATA_APFS_IMG="${TLS_DIR}/data_apfs_v92.img"
+    VIRTIO_BLK_IMG="${TLS_DIR}/virtio_blk_v101.img"
     create_gpt_apfs_data_disk "${DATA_APFS_IMG}"
+    python3 - "${VIRTIO_BLK_IMG}" << 'VBLK_GPT_PY'
+import struct, sys, zlib
+out_path = sys.argv[1]
+total_lbas = 32768 # 16 MiB VirtIO-Blk GPT SSD
+first_lba = 64
+last_lba = total_lbas - 65 # 32640 sectors (64 footer LBAs)
+msft_guid = bytes([0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7])
+uniq_guid = bytes([0x52, 0x58, 0x4E, 0x55, 0xD1, 0x50, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02])
+disk_guid = bytes([0x52, 0x58, 0x4E, 0x55, 0xD1, 0x50, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00])
+mbr = bytearray(512)
+mbr[446 + 4] = 0xEE
+mbr[446 + 8:446 + 12] = struct.pack("<I", 1)
+mbr[446 + 12:446 + 16] = struct.pack("<I", total_lbas - 1)
+mbr[510] = 0x55
+mbr[511] = 0xAA
+entries = bytearray(128 * 128)
+label = "VirtIO Block Data".encode("utf-16le")
+entries[0:16] = msft_guid
+entries[16:32] = uniq_guid
+entries[32:48] = struct.pack("<QQ", first_lba, last_lba)
+entries[56:56 + len(label)] = label
+entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
+def make_hdr(my_lba, alt_lba, ent_lba):
+    h = bytearray(512)
+    h[0:8] = b"EFI PART"
+    struct.pack_into("<III", h, 8, 0x00010000, 92, 0)
+    struct.pack_into("<QQQQ", h, 24, my_lba, alt_lba, 34, total_lbas - 34)
+    h[56:72] = disk_guid
+    struct.pack_into("<QIII", h, 72, ent_lba, 128, 128, entries_crc)
+    struct.pack_into("<I", h, 16, zlib.crc32(h[:92]) & 0xFFFFFFFF)
+    return h
+with open(out_path, "wb") as f:
+    f.truncate(total_lbas * 512)
+    f.seek(0)
+    f.write(mbr)
+    f.write(make_hdr(1, total_lbas - 1, 2))
+    f.write(entries)
+    f.seek((total_lbas - 33) * 512)
+    f.write(entries)
+    f.write(make_hdr(total_lbas - 1, 1, total_lbas - 33))
+VBLK_GPT_PY
     SRV_PID=""
     cleanup() {
         if [ -n "${SRV_PID}" ]; then
@@ -308,7 +356,7 @@ PYEOF
     SRV_PID=$!
     sleep 0.3
 
-    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] RXNU v10.0.0 GA (M55) Full 11-Phase Production Suite ==="
+    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] RXNU v10.1.0 (M56) Full 12-Phase Production Suite ==="
     QEMU_TIMEOUT="${QEMU_TIMEOUT:-620}"
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
     rm -f "${OUT_LOG}"
@@ -354,7 +402,7 @@ PYEOF
                 continue
             fi
             printf '%s\n' "${line}"
-            sleep 0.1
+            sleep 0.05
         done << 'GUEST_CMDS'
 echo "=== [V6-CHECK 1] Bash Managed by PID 1 /sbin/launchd ==="
 echo "SHELL_PID=$$ SHELL_PPID=$PPID"
@@ -522,13 +570,22 @@ echo "=== [M55-CHECK 21] Darwin Process Resource Limits (rlimit), proc_pid_rusag
 /usr/sbin/sysctl kern.version kern.rlimit_ledger_summary
 echo "M55_RLIMIT_LEDGER_GA_DONE=1"
 __WAIT_FOR__ M55_RLIMIT_LEDGER_GA_DONE=1
+echo "=== [M56-CHECK 22] PCIe Modern VirtIO-Blk (virtio-blk-pci 1af4:1042) VT-d Domain 14, AppleVirtIOBlockStorage (disk2/disk2s1) & /usr/bin/vblkctl (v10.1.0) ==="
+/bin/ls -la /dev/disk2 /dev/rdisk2s1
+/usr/sbin/ioreg -r -b -n "AppleVirtIOBlockDriver"
+/usr/sbin/gpt -r show /dev/disk2 && echo "M56_GPT_DISK2_EXIT=$?"
+/usr/bin/codesign -v -v /usr/bin/vblkctl 2>&1 && echo "M56_VBLKCTL_CODESIGN_EXIT=$?"
+/usr/bin/vblkctl && echo "M56_VBLKCTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.version kern.virtio_blk_summary
+echo "M56_VIRTIO_BLK_DONE=1"
+__WAIT_FOR__ M56_VIRTIO_BLK_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
 echo "=== [V6-ALL-CHECKS-PASSED] Halting System via /sbin/reboot -q ==="
 /sbin/reboot -q
 GUEST_CMDS
-        sleep 60
+        sleep 5
     ) | timeout "${QEMU_TIMEOUT}s" qemu-system-x86_64 \
         -machine q35 \
         "${QEMU_ACCEL_ARGS[@]}" \
@@ -541,6 +598,8 @@ GUEST_CMDS
         -device "virtio-keyboard-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device "virtio-tablet-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device "virtio-rng-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+        -drive id=vblk_ssd,if=none,format=raw,file="${VIRTIO_BLK_IMG}" \
+        -device "virtio-blk-pci,drive=vblk_ssd,serial=RXNU-VBLK-1010,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -audiodev none,id=snd0 \
         -device ich9-intel-hda \
         -device hda-duplex,audiodev=snd0 \
@@ -669,7 +728,7 @@ GUEST_CMDS
         "kern.hid_input_summary: devices=2 keyboards=1 tablets=1" \
         "kern.virtio_gpu_summary: 1280x800 scanouts=1 double_buffered=1 flips=1 damage_flushes=1" \
         "M49_GPU_CURSOR_HID_DONE=1" \
-        "RXNU v10.0.0" \
+        "RXNU v10.1.0" \
         "\"IOClass\" = \"AppleSystemPolicy\"" \
         "\"HostSpecialPort\" = 29" \
         "\"SeatbeltSpecialPort\" = 14" \
@@ -718,13 +777,25 @@ GUEST_CMDS
         "\"ModeSwitches\" = 3" \
         "kern.display_edid_summary: edid_ok=1.*mfg=RHT.*active=1280x800.*mode_switches=3" \
         "M54_EDID_MODESWITCH_DONE=1" \
-        "RXNU v10\.0\.0 GA (M55)" \
-        "kern.version: Darwin Kernel Version 24\.2\.0: RXNU v10\.0\.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v10\.1\.0 (M56)" \
+        "kern.version: Darwin Kernel Version 24\.2\.0: RXNU v10\.1\.0 Pure-Rust x86_64 Framekernel" \
         "M55_RLIMITCTL_CODESIGN_EXIT=0" \
         "rlimitctl: nofile_emfile=24 fsize_efbig=27 sigxfsz=1 as_enomem=12 rusage_v6_res=[1-9].*footprint=[1-9].*ledger_entries=5 jetsam_prio=100 avail_mb=[1-9].*status=OK" \
         "M55_RLIMITCTL_RUN_EXIT=0" \
         "kern.rlimit_ledger_summary: getrlimit=[1-9].*setrlimit=[1-9].*denials=[1-9].*rusage_queries=[1-9].*ledger_ops=[1-9].*jetsam_ops=[1-9].*avail_mem_mb=[1-9]" \
         "M55_RLIMIT_LEDGER_GA_DONE=1" \
+        "VirtIO-Blk 1af4:1042 online: DID=14.*serial=RXNU-VBLK-1010.*sectors=32768.*disk2/disk2s1.*VT-d FSTS=0x0" \
+        "\"IOClass\" = \"AppleVirtIOBlockStorage\"" \
+        "\"VtdDomainId\" = 14" \
+        "\"SerialNumber\" = \"RXNU-VBLK-1010\"" \
+        "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" \
+        "disk2s1" \
+        "M56_GPT_DISK2_EXIT=0" \
+        "M56_VBLKCTL_CODESIGN_EXIT=0" \
+        "vblkctl: dev=/dev/rdisk2s1 unit=2 blk_size=512 blocks=32640 written=16384 crc32=0x[0-9a-f].*unaligned_rmw=OK flush=OK status=OK" \
+        "M56_VBLKCTL_RUN_EXIT=0" \
+        "kern.virtio_blk_summary: online=1 vtd_domain=14.*serial=RXNU-VBLK-1010 sectors=32768 blk_size=512 flush_ok=1 reads=[1-9].*writes=[1-9].*flushes=[1-9].*sectors_read=[1-9].*sectors_written=[1-9]" \
+        "M56_VIRTIO_BLK_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -753,6 +824,26 @@ for needle in (b"RXNU_M48_APFS_COW_PERSIST_OK", b"RXNU_M48_APFS_RENAME_OK", b"AP
 print(f"=== ON-DISK SATA APFS NXSB VERIFIED: magic=NXSB o_xid={o_xid} CoW data+symlink+rename+xattr persisted! ===")
 VERIFY_APFS_PY
 
+    # Verify cold on-disk PCIe VirtIO-Blk (virtio-blk-pci) LBA 64 16 KiB CRC-32 payload + unaligned RMW marker!
+    python3 - "${VIRTIO_BLK_IMG}" << 'VERIFY_VBLK_PY'
+import struct, sys, zlib
+img_path = sys.argv[1]
+with open(img_path, "rb") as f:
+    f.seek(64 * 512)
+    payload = f.read(16384)
+    f.seek(64 * 512 + 16384 + 137)
+    rmw = f.read(21)
+if not payload.startswith(b"RXNU_M56_VIRTIO_BLK_PERSIST_OK\n"):
+    raise SystemExit(f"ERROR: Missing VirtIO-Blk header magic at LBA 64: {payload[:32]!r}")
+stored_body_crc = struct.unpack_from("<I", payload, 16380)[0]
+calc_body_crc = zlib.crc32(payload[:16380]) & 0xFFFFFFFF
+if stored_body_crc != calc_body_crc:
+    raise SystemExit(f"ERROR: VirtIO-Blk 16KiB body CRC32 mismatch: stored=0x{stored_body_crc:08x} calc=0x{calc_body_crc:08x}")
+if rmw != b"VBLK_UNALIGNED_RMW_OK":
+    raise SystemExit(f"ERROR: Missing VirtIO-Blk unaligned RMW marker on cold image: {rmw!r}")
+print(f"=== ON-DISK PCIE VIRTIO-BLK VERIFIED: LBA 64 16KiB crc32=0x{calc_body_crc:08x} + unaligned RMW persisted! ===")
+VERIFY_VBLK_PY
+
     if grep -q "uncorking exec source upfront" "${OUT_LOG}"; then
         echo "ERROR: Unexpected launchd -v verbose console spam detected!" >&2
         exit 1
@@ -773,7 +864,7 @@ VERIFY_APFS_PY
         echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
-    echo "=== ALL V6..M55 (v10.0.0 GA) FULL 11-PHASE LIVE RLIMIT + RUSAGE_V6 + LEDGER + JETSAM + VESA EDID 1.4 + INTEL HDA + /dev/fsevents + DYLIB CACHE + VIRTIO-RNG + SEATBELT + RW APFS + 4-CORE SMP VERIFIED! ==="
+    echo "=== ALL V6..M56 (v10.1.0) FULL 12-PHASE LIVE PCIE VIRTIO-BLK + RLIMIT + RUSAGE_V6 + LEDGER + JETSAM + VESA EDID 1.4 + INTEL HDA + /dev/fsevents + DYLIB CACHE + VIRTIO-RNG + SEATBELT + RW APFS + 4-CORE SMP VERIFIED! ==="
     exit 0
 fi
 

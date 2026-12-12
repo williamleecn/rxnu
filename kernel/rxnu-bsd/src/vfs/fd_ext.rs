@@ -212,6 +212,16 @@ impl FdTable {
         let info = self.stat_fd_ex(fd)?;
         Ok(((info.mode & 0o170000) == 0o040000, info.size))
     }
+
+    /// Flushes a specific file descriptor (`DiskDevice::flush_backing` for raw/block storage nodes,
+    /// or `flush_mounted_volumes` for mounted filesystem descriptors).
+    pub fn fsync_fd(&self, fd: i32) -> BsdResult<()> {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &entry.file.entry {
+            VfsEntry::DiskDevice(disk) => disk.flush_backing(),
+            _ => self.vfs.flush_mounted_volumes(),
+        }
+    }
 }
 
 pub type HwIfconfigFn = fn() -> String;
@@ -229,6 +239,7 @@ static GLOBAL_HW_HID_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLoc
 static GLOBAL_HW_GPU_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
 static GLOBAL_HW_RNG_RESEED_HOOK: IrqSpinLock<Option<HwRngReseedFn>> = IrqSpinLock::new(None);
 static GLOBAL_HW_RNG_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_VBLK_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
 static HID_PUMP_DECIMATOR: AtomicU64 = AtomicU64::new(0);
 static RNG_RESEED_DECIMATOR: AtomicU64 = AtomicU64::new(0);
 
@@ -254,6 +265,18 @@ pub fn register_hw_hid_and_display_hooks(
 pub fn register_hw_rng_hooks(reseed: Option<HwRngReseedFn>, summary: Option<HwSummaryFn>) {
     *GLOBAL_HW_RNG_RESEED_HOOK.lock() = reseed;
     *GLOBAL_HW_RNG_SUMMARY_HOOK.lock() = summary;
+}
+
+pub fn register_hw_vblk_summary_hook(summary: Option<HwSummaryFn>) {
+    *GLOBAL_HW_VBLK_SUMMARY_HOOK.lock() = summary;
+}
+
+pub fn query_hw_vblk_summary() -> String {
+    let opt = *GLOBAL_HW_VBLK_SUMMARY_HOOK.lock();
+    if let Some(cb) = opt {
+        return cb();
+    }
+    String::from("online=0 vtd_domain=0")
 }
 
 #[inline]

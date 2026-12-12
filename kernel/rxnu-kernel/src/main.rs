@@ -17,6 +17,7 @@ use drv_intel_igc as _;
 use drv_usb_storage as _;
 use drv_virtio_gpu as _;
 use drv_intel_hda as _;
+use drv_virtio_blk as _;
 use drv_virtio_rng as _;
 use rxnu_crypto as _;
 use rxnu_fat32 as _;
@@ -358,6 +359,8 @@ mod audio_boot;
 mod gpu_hid_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod production_boot;
+#[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
+mod vblk_boot;
 
 #[cfg(feature = "interactive-shell")]
 mod interactive_shell;

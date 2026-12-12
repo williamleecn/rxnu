@@ -1,0 +1,10 @@
+[package]
+name = "bin-vblkctl"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "bin-vblkctl"
+path = "src/main.rs"
+test = false
+bench = false
