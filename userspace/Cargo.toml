@@ -42,6 +42,11 @@ members = [
     "bin-connectxctl",
     "bin-vconctl",
     "bin-reasonctl",
+    "bin-fdinfoctl",
+    "bin-sysrejctl",
+    "bin-netqosctl",
+    "bin-vballoonctl",
+    "bin-esctl-lite",
 ]
 
 [profile.release]

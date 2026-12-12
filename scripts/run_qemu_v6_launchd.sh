@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v15.0.0 GA (M80) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v16.0.0 GA (M85) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -191,6 +191,21 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-reasonctl" \
     --out "${ROOT_DIR}/target/rkext_build/reasonctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-fdinfoctl" \
+    --out "${ROOT_DIR}/target/rkext_build/fdinfoctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-sysrejctl" \
+    --out "${ROOT_DIR}/target/rkext_build/sysrejctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-netqosctl" \
+    --out "${ROOT_DIR}/target/rkext_build/netqosctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vballoonctl" \
+    --out "${ROOT_DIR}/target/rkext_build/vballoonctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-esctl-lite" \
+    --out "${ROOT_DIR}/target/rkext_build/esctl_lite.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -233,6 +248,11 @@ RXNU_SFICTL_MACHO="${ROOT_DIR}/target/rkext_build/sfictl.macho" \
 RXNU_CONNECTXCTL_MACHO="${ROOT_DIR}/target/rkext_build/connectxctl.macho" \
 RXNU_VCONCTL_MACHO="${ROOT_DIR}/target/rkext_build/vconctl.macho" \
 RXNU_REASONCTL_MACHO="${ROOT_DIR}/target/rkext_build/reasonctl.macho" \
+RXNU_FDINFOCTL_MACHO="${ROOT_DIR}/target/rkext_build/fdinfoctl.macho" \
+RXNU_SYSREJCTL_MACHO="${ROOT_DIR}/target/rkext_build/sysrejctl.macho" \
+RXNU_NETQOSCTL_MACHO="${ROOT_DIR}/target/rkext_build/netqosctl.macho" \
+RXNU_VBALLOONCTL_MACHO="${ROOT_DIR}/target/rkext_build/vballoonctl.macho" \
+RXNU_ESCTL_LITE_MACHO="${ROOT_DIR}/target/rkext_build/esctl_lite.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -315,7 +335,7 @@ GPT_PY
 }
 
 if [ "${MODE}" = "--verify-fast" ]; then
-    echo "=== [2/3] Fast Phase XVI (M76..M80, v15.0.0 GA) 4-Core QEMU Q35 Live Verification ==="
+    echo "=== [2/3] Fast Phase XVII (M81..M85, v16.0.0 GA) 4-Core QEMU Q35 Live Verification ==="
     FAST_DIR="$(mktemp -d)"
     FAST_VBLK_IMG="${FAST_DIR}/virtio_blk_fast.img"
     truncate -s 16M "${FAST_VBLK_IMG}"
@@ -377,18 +397,18 @@ if [ "${MODE}" = "--verify-fast" ]; then
             printf '%s\n' "${line}"
             sleep 0.05
         done << 'FAST_GUEST_CMDS'
-/usr/bin/uuidpolctl && echo "M76_UUIDPOLCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M76_UUIDPOLCTL_RUN_EXIT=0
-/usr/bin/sfictl && echo "M77_SFICTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M77_SFICTL_RUN_EXIT=0
-/usr/bin/connectxctl && echo "M78_CONNECTXCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M78_CONNECTXCTL_RUN_EXIT=0
-/usr/bin/vconctl && echo "M79_VCONCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M79_VCONCTL_RUN_EXIT=0
-/usr/bin/reasonctl && echo "M80_REASONCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M80_REASONCTL_RUN_EXIT=0
-/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.proc_uuid_policy_summary kern.sfi_policy_summary kern.connectx_summary kern.virtio_console_summary kern.os_reason_summary kern.guarded_fd_summary && echo "PHASE16_M76_M80_""DONE=1"
-__WAIT_FOR__ PHASE16_M76_M80_DONE=1
+/usr/bin/fdinfoctl && echo "M81_FDINFOCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M81_FDINFOCTL_RUN_EXIT=0
+/usr/bin/sysrejctl && echo "M82_SYSREJCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M82_SYSREJCTL_RUN_EXIT=0
+/usr/bin/netqosctl && echo "M83_NETQOSCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M83_NETQOSCTL_RUN_EXIT=0
+/usr/bin/vballoonctl && echo "M84_VBALLOONCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M84_VBALLOONCTL_RUN_EXIT=0
+/usr/bin/esctl_lite && echo "M85_ESCTL_LITE_""RUN_EXIT=$?"
+__WAIT_FOR__ M85_ESCTL_LITE_RUN_EXIT=0
+/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.proc_fdinfo_summary kern.syscall_reject_summary kern.net_tracker_qos_summary kern.virtio_balloon_summary kern.endpoint_sec_summary && echo "PHASE17_M81_M85_""DONE=1"
+__WAIT_FOR__ PHASE17_M81_M85_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "FAST_PING_CTRL_C_""RECOVERED_OK=1"
@@ -406,6 +426,7 @@ FAST_GUEST_CMDS
         -vga std \
         -device "virtio-gpu-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device "virtio-rng-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+        -device "virtio-balloon-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -chardev ringbuf,id=vcon0,size=65536 \
         -device "virtio-serial-pci,id=vser0,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device virtconsole,chardev=vcon0,bus=vser0.0 \
@@ -426,21 +447,22 @@ FAST_GUEST_CMDS
     QEMU_RC="${PIPESTATUS[1]}"
     set -e
     BOOT_END_EPOCH="$(date +%s)"
-    echo "=== Fast Phase XVI QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
+    echo "=== Fast Phase XVII QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
     if [ "${QEMU_RC}" -ne 33 ]; then
         echo "ERROR: Expected QEMU exit code 33, got ${QEMU_RC}" >&2
         exit 1
     fi
     for marker in \
-        "RXNU v15.0.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v16.0.0 Pure-Rust x86_64 Framekernel" \
         "hw.activecpu: 4" \
-        "M76_UUIDPOLCTL_RUN_EXIT=0" \
-        "M77_SFICTL_RUN_EXIT=0" \
-        "M78_CONNECTXCTL_RUN_EXIT=0" \
-        "M79_VCONCTL_RUN_EXIT=0" \
-        "M80_REASONCTL_RUN_EXIT=0" \
-        "kern.proc_uuid_policy_summary:" \
-        "kern.os_reason_summary:" \
+        "M81_FDINFOCTL_RUN_EXIT=0" \
+        "M82_SYSREJCTL_RUN_EXIT=0" \
+        "M83_NETQOSCTL_RUN_EXIT=0" \
+        "M84_VBALLOONCTL_RUN_EXIT=0" \
+        "M85_ESCTL_LITE_RUN_EXIT=0" \
+        "kern.proc_fdinfo_summary:" \
+        "kern.virtio_balloon_summary:" \
+        "kern.endpoint_sec_summary:" \
         "127.0.0.1 ping statistics" \
         "FAST_PING_CTRL_C_RECOVERED_OK=1"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
@@ -448,7 +470,7 @@ FAST_GUEST_CMDS
             exit 1
         fi
     done
-    echo "=== PHASE XVI (M76..M80, v15.0.0 GA) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
+    echo "=== PHASE XVII (M81..M85, v16.0.0 GA) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
     exit 0
 fi
 
@@ -884,6 +906,7 @@ GUEST_CMDS
         -device "virtio-keyboard-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device "virtio-tablet-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device "virtio-rng-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+        -device "virtio-balloon-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -drive id=vblk_ssd,if=none,format=raw,file="${VIRTIO_BLK_IMG}" \
         -device "virtio-blk-pci,drive=vblk_ssd,serial=RXNU-VBLK-1010,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -audiodev none,id=snd0 \

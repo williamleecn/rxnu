@@ -396,7 +396,10 @@ impl XnuSyscallRouter {
                 write_sysctl_output(proc, oldp, oldlenp, &val_bytes, is_num)
             }
 
-            SYS_PROC_INFO | SYS_PROC_INFO_EXTENDED_ID => {
+            SYS_PROC_INFO_EXTENDED_ID => {
+                proc.vfs.fdinfo_ext.handle_sys_proc_info_extended_id(proc, frame)
+            }
+            SYS_PROC_INFO => {
                 let callnum = frame.arg0_rdi as i32;
                 let pid = frame.arg1_rsi as i32;
                 let flavor = frame.arg2_rdx as i32;
@@ -617,35 +620,11 @@ impl XnuSyscallRouter {
                 frame.arg2_rdx,
             ),
             380 | 382..=390 | 424..=426 => Ok(0),
-            538 | 539 => {
-                // `task_inspect_for_pid` (#538) / `task_read_for_pid` (#539): `(target_tport, pid, *t)`
-                let target_pid = frame.arg1_rsi as u32;
-                let port_raw = if target_pid == 0 || target_pid == proc.pid {
-                    proc.task_self_port.raw()
-                } else {
-                    let uid = self
-                        .mig_server
-                        .lookup_task_by_pid(target_pid)
-                        .map(|t| t.uid)
-                        .unwrap_or(0);
-                    proc.task
-                        .ipc
-                        .lock()
-                        .insert_send_right(IpcPort::new_kobject(KernelObject::Task {
-                            pid: target_pid,
-                            uid,
-                        }))
-                        .map(|p| p.raw())
-                        .unwrap_or(proc.task_self_port.raw())
-                };
-                if frame.arg2_rdx != 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(frame.arg2_rdx, &port_raw.to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(0)
+            SYS_TASK_INSPECT_FOR_PID => {
+                proc.vfs.endpoint_sec.handle_sys_task_inspect_for_pid(proc, frame)
+            }
+            SYS_TASK_READ_FOR_PID => {
+                proc.vfs.endpoint_sec.handle_sys_task_read_for_pid(proc, frame)
             }
             SYS_GETHOSTUUID => {
                 let uuid: [u8; 16] = [
@@ -772,7 +751,9 @@ impl XnuSyscallRouter {
                 crate::rlimit_ledger::evaluate_sys_memorystatus_get_level(proc, frame.arg0_rdi)
             }
             SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
-                Ok(crate::rlimit_ledger::available_physical_memory_bytes() as i64)
+                let base = crate::rlimit_ledger::available_physical_memory_bytes();
+                let synth = proc.vfs.vballoon.current_synthetic_inflated_bytes();
+                Ok(base.saturating_sub(synth) as i64)
             }
             SYS_PROC_UUID_POLICY => {
                 match proc.vfs.uuid_policy.handle_sys_proc_uuid_policy(proc, frame) {
@@ -799,15 +780,34 @@ impl XnuSyscallRouter {
                     Err(e) => Err(e),
                 }
             }
+            SYS_NET_QOS_GUIDELINE => {
+                match proc.vfs.net_tracker_qos.handle_sys_net_qos_guideline(proc, frame) {
+                    Ok(v) => Ok(v),
+                    Err(Errno::Einval) if is_native && proc.pid == 1 => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
+            SYS_TRACKER_ACTION => proc.vfs.net_tracker_qos.handle_sys_tracker_action(proc, frame),
+            SYS_DEBUG_SYSCALL_REJECT => {
+                proc.vfs.syscall_reject.handle_sys_debug_syscall_reject(proc, frame)
+            }
+            SYS_DEBUG_SYSCALL_REJECT_CONFIG => {
+                proc.vfs
+                    .syscall_reject
+                    .handle_sys_debug_syscall_reject_config(proc, frame)
+            }
+            SYS_RECORD_SYSTEM_EVENT => {
+                match proc.vfs.endpoint_sec.handle_sys_record_system_event(proc, frame) {
+                    Ok(v) => Ok(v),
+                    Err(Errno::Einval) if is_native && proc.pid == 1 => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
             SYS_IOPOLICYSYS
             | SYS_PROCESS_POLICY
             | SYS_TELEMETRY
             | SYS_PROC_TRACE_LOG
-            | SYS_NET_QOS_GUIDELINE
             | SYS_OBJC_BP_ASSIST_CFG_NP
-            | SYS_DEBUG_SYSCALL_REJECT
-            | SYS_DEBUG_SYSCALL_REJECT_CONFIG
-            | SYS_RECORD_SYSTEM_EVENT
             | SYS_THREAD_SELFCOUNTS => Ok(0),
 
                 SYS_LOG_DATA => {

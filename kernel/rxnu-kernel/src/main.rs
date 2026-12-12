@@ -365,6 +365,8 @@ mod staged_tools_boot;
 mod vblk_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod vnet_boot;
+#[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
+mod vballoon_boot;
 mod vcon_boot;
 mod vsock_boot;
 

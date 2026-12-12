@@ -32,6 +32,7 @@ drv-usb-storage = { path = "../../drivers/drv-usb-storage" }
 drv-virtio-net = { path = "../../drivers/drv-virtio-net" }
 drv-virtio-vsock = { path = "../../drivers/drv-virtio-vsock" }
 drv-virtio-console = { path = "../../drivers/drv-virtio-console" }
+drv-virtio-balloon = { path = "../../drivers/drv-virtio-balloon" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-hfsplus = { path = "../rxnu-hfsplus" }

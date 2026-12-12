@@ -587,7 +587,7 @@ impl FdTable {
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeWrite(_)
             | VfsEntry::PtmxMux
-            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev => Err(Errno::Einval),
+            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec => Err(Errno::Einval),
         }
     }
 
@@ -697,7 +697,7 @@ impl FdTable {
             | VfsEntry::PtmxMux
             | VfsEntry::FsEventsControl
             | VfsEntry::FsEventsClone(_)
-            | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev => Err(Errno::Eacces),
+            | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec => Err(Errno::Eacces),
         }
     }
 
@@ -943,6 +943,8 @@ impl FdTable {
             VfsEntry::DisplayControl => Ok(String::from("/dev/display0")),
             VfsEntry::VsockDev => Ok(String::from("/dev/vsock")),
             VfsEntry::VirtioConsole => Ok(String::from("/dev/hvc0")),
+            VfsEntry::VirtioBalloon => Ok(String::from("/dev/vballoon0")),
+            VfsEntry::EndpointSec => Ok(String::from("/dev/es")),
             _ => Err(Errno::Einval),
         }
     }

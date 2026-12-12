@@ -59,6 +59,16 @@ const STAGED_VCONCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/vconctl.macho"));
 const STAGED_REASONCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/reasonctl.macho"));
+const STAGED_FDINFOCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fdinfoctl.macho"));
+const STAGED_SYSREJCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sysrejctl.macho"));
+const STAGED_NETQOSCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/netqosctl.macho"));
+const STAGED_VBALLOONCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vballoonctl.macho"));
+const STAGED_ESCTL_LITE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/esctl_lite.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -213,6 +223,31 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_REASONCTL,
             "com.apple.reasonctl",
         ),
+        (
+            "/usr/bin/fdinfoctl",
+            STAGED_FDINFOCTL,
+            "com.apple.fdinfoctl",
+        ),
+        (
+            "/usr/bin/sysrejctl",
+            STAGED_SYSREJCTL,
+            "com.apple.sysrejctl",
+        ),
+        (
+            "/usr/bin/netqosctl",
+            STAGED_NETQOSCTL,
+            "com.apple.netqosctl",
+        ),
+        (
+            "/usr/bin/vballoonctl",
+            STAGED_VBALLOONCTL,
+            "com.apple.vballoonctl",
+        ),
+        (
+            "/usr/bin/esctl_lite",
+            STAGED_ESCTL_LITE,
+            "com.apple.esctl_lite",
+        ),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -264,6 +299,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/connectxctl",
         "/usr/bin/vconctl",
         "/usr/bin/reasonctl",
+        "/usr/bin/fdinfoctl",
+        "/usr/bin/sysrejctl",
+        "/usr/bin/netqosctl",
+        "/usr/bin/vballoonctl",
+        "/usr/bin/esctl_lite",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

@@ -507,6 +507,12 @@ impl XnuSyscallRouter {
                 }
                 SyscallAction::ReturnToUser(rc)
             }
+            XnuSyscall::UnixBsd(num) if num != SYS_EXIT && proc.pid != 1
+                && proc.vfs.syscall_reject.check_bsd_syscall_allowed(proc, num).is_err() =>
+            {
+                stats.bsd_syscalls += 1;
+                SyscallAction::ReturnBsdError(Errno::Eperm.code())
+            }
             XnuSyscall::UnixBsd(SYS_EXIT) => {
                 stats.bsd_syscalls += 1;
                 SyscallAction::ExitRing3Session((frame.arg0_rdi as i32) as i64)
@@ -531,6 +537,12 @@ impl XnuSyscallRouter {
                     Ok(c) => c,
                     Err(e) => return SyscallAction::ReturnBsdError(e.code()),
                 };
+                proc.vfs.syscall_reject.inherit_on_fork(proc.pid, child_pid);
+                proc.vfs.endpoint_sec.record_notify_fork(
+                    proc.pid,
+                    child_pid,
+                    proc.euid.load(Ordering::Acquire),
+                );
                 let gs_now = current_syscall_user_gs_base();
                 let mut child_ctx =
                     frame.to_saved_ring3_context(proc.pid as u64, child.cr3_phys(), gs_now);
@@ -548,6 +560,7 @@ impl XnuSyscallRouter {
                 let _ = self.pop_active_process();
                 child.fds.lock().close_all();
                 child.task.ipc.lock().teardown_all_rights();
+                proc.vfs.syscall_reject.remove_pid(child_pid);
 
                 let encoded_wait_status =
                     crate::signal::encode_exit_or_signal_wstatus(child_exit);
@@ -621,6 +634,15 @@ impl XnuSyscallRouter {
                 } else {
                     envs_vec.iter().map(|s| s.as_str()).collect()
                 };
+                if let Err(e) = proc.vfs.endpoint_sec.evaluate_auth_event(
+                    crate::endpoint_sec_consts::ES_EVENT_TYPE_AUTH_EXEC,
+                    proc.pid,
+                    proc.ppid,
+                    proc.euid.load(Ordering::Acquire),
+                    &exec_path,
+                ) {
+                    return SyscallAction::ReturnBsdError(e.code());
+                }
                 match proc.execve_replace_image(&exec_path, &argv_refs, &envp_refs) {
                     Ok(launch) => {
                         let _ = set_active_syscall_user_gs_base(0);

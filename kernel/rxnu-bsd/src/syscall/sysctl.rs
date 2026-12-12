@@ -215,6 +215,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.connectx_summary" => Some(&[1, 159]),
         "kern.virtio_console_summary" => Some(&[1, 160]),
         "kern.os_reason_summary" => Some(&[1, 161]),
+        "kern.proc_fdinfo_summary" => Some(&[1, 162]),
+        "kern.syscall_reject_summary" => Some(&[1, 163]),
+        "kern.net_tracker_qos_summary" => Some(&[1, 164]),
+        "kern.virtio_balloon_summary" => Some(&[1, 165]),
+        "kern.endpoint_sec_summary" => Some(&[1, 166]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -260,7 +265,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v15.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v16.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -559,6 +564,31 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 161) => {
             let mut s = proc.vfs.os_reason.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 162) => {
+            let mut s = proc.vfs.fdinfo_ext.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 163) => {
+            let mut s = proc.vfs.syscall_reject.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 164) => {
+            let mut s = proc.vfs.net_tracker_qos.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 165) => {
+            let mut s = proc.vfs.vballoon.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 166) => {
+            let mut s = proc.vfs.endpoint_sec.telemetry_summary();
             s.push('\0');
             Ok((s.into_bytes(), false))
         }

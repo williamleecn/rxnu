@@ -157,6 +157,8 @@ pub enum VfsEntry {
     Vsock(u32),
     VsockDev,
     VirtioConsole,
+    VirtioBalloon,
+    EndpointSec,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

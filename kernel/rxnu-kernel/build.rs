@@ -56,4 +56,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_CONNECTXCTL_MACHO", "connectxctl.macho");
     stage_optional_macho(&out_dir, "RXNU_VCONCTL_MACHO", "vconctl.macho");
     stage_optional_macho(&out_dir, "RXNU_REASONCTL_MACHO", "reasonctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_FDINFOCTL_MACHO", "fdinfoctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_SYSREJCTL_MACHO", "sysrejctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_NETQOSCTL_MACHO", "netqosctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VBALLOONCTL_MACHO", "vballoonctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_ESCTL_LITE_MACHO", "esctl_lite.macho");
 }

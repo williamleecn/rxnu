@@ -25,6 +25,13 @@ impl XnuSyscallRouter {
                     .map_err(Errno::from_kern_return)?;
                 let cwd = proc.cwd.lock().clone();
                 let path = resolve_cwd_path(&cwd, &raw_path)?;
+                proc.vfs.endpoint_sec.evaluate_auth_event(
+                    crate::endpoint_sec_consts::ES_EVENT_TYPE_AUTH_OPEN,
+                    proc.pid,
+                    proc.ppid,
+                    proc.euid.load(Ordering::Acquire),
+                    &path,
+                )?;
                 let flags = frame.arg1_rsi as i32;
                 let fd = proc.fds.lock().open(&path, flags)?;
                 Ok(fd as i64)
@@ -87,6 +94,13 @@ impl XnuSyscallRouter {
                     .read_user_cstring(frame.arg1_rsi, 1024)
                     .map_err(Errno::from_kern_return)?;
                 let path = resolve_dirfd_path(proc, dirfd, &raw_path)?;
+                proc.vfs.endpoint_sec.evaluate_auth_event(
+                    crate::endpoint_sec_consts::ES_EVENT_TYPE_AUTH_OPEN,
+                    proc.pid,
+                    proc.ppid,
+                    proc.euid.load(Ordering::Acquire),
+                    &path,
+                )?;
                 let flags = frame.arg2_rdx as i32;
                 let fd = proc.fds.lock().open(&path, flags)?;
                 Ok(fd as i64)
