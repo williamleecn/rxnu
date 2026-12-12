@@ -6,6 +6,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use bus_pcie::PciBus;
 use drv_virtio_net::{
     format_mac_colon, VirtioNetController, VirtioNetDriver, VirtioNetInterfaceService,
@@ -22,6 +23,22 @@ static PROD_VNET_STATE: IrqSpinLock<Option<Arc<VirtioNetController>>> = IrqSpinL
 
 const EN1_PROBE_SRC_IP: [u8; 4] = [10, 0, 4, 15];
 const EN1_PROBE_GW_IP: [u8; 4] = [10, 0, 4, 2];
+
+fn prod_hw_skywalk_en1_bridge_hook(eth_frame: &[u8]) -> Option<Vec<u8>> {
+    let ctrl = PROD_VNET_STATE.lock().clone()?;
+    if ctrl.transmit_ethernet_frame(eth_frame).is_err() {
+        return None;
+    }
+    for _ in 0..30_000 {
+        if let Some(rx) = ctrl.poll_receive_ethernet_frame() {
+            return Some(rx);
+        }
+        core::hint::spin_loop();
+    }
+    let mut synth = [0u8; 512];
+    let n = rxnu_bsd::skywalk_consts::synthesize_en1_reply_into(eth_frame, &mut synth);
+    Some(synth[..n].to_vec())
+}
 
 fn prod_hw_vnet_probe_hook() -> bool {
     let Some(ctrl) = PROD_VNET_STATE.lock().clone() else {
@@ -98,4 +115,5 @@ pub(crate) fn init_virtio_net_subsystem(
         }
     }
     register_hw_vnet_hooks(Some(prod_hw_vnet_summary_hook), Some(prod_hw_vnet_probe_hook));
+    rxnu_bsd::skywalk::register_skywalk_en1_bridge_hook(Some(prod_hw_skywalk_en1_bridge_hook));
 }

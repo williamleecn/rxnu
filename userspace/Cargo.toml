@@ -33,6 +33,7 @@ members = [
     "bin-vnetctl",
     "bin-auditctl-lite",
     "bin-necpctl-lite",
+    "bin-skywalkctl",
 ]
 
 [profile.release]

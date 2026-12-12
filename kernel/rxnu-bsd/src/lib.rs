@@ -51,6 +51,8 @@ pub mod sched;
 pub mod shared_region;
 pub mod shared_region_consts;
 pub mod signal;
+pub mod skywalk;
+pub mod skywalk_consts;
 pub mod syscall;
 pub mod sysv_shm;
 pub mod sysv_shm_consts;

@@ -18,4 +18,26 @@ impl FdTable {
             _ => Err(Errno::Einval),
         }
     }
+
+    pub fn alloc_skywalk_ctl_fd(&mut self, ctl_handle: u64) -> BsdResult<i32> {
+        let fd = self.alloc_free_fd_from(0)?;
+        let file = OpenFile::new(VfsEntry::SkywalkCtl(ctl_handle), O_RDWR, 0, &self.vfs);
+        self.table.insert(fd, FdEntry::new(file, true));
+        Ok(fd)
+    }
+
+    pub fn alloc_skywalk_channel_fd(&mut self, chan_handle: u64) -> BsdResult<i32> {
+        let fd = self.alloc_free_fd_from(0)?;
+        let file = OpenFile::new(VfsEntry::SkywalkChannel(chan_handle), O_RDWR, 0, &self.vfs);
+        self.table.insert(fd, FdEntry::new(file, true));
+        Ok(fd)
+    }
+
+    pub fn get_skywalk_handle(&self, fd: i32) -> BsdResult<u64> {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match entry.file.entry {
+            VfsEntry::SkywalkCtl(hid) | VfsEntry::SkywalkChannel(hid) => Ok(hid),
+            _ => Err(Errno::Einval),
+        }
+    }
 }

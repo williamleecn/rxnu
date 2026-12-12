@@ -206,6 +206,7 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.virtio_net_summary" => Some(&[1, 150]),
         "kern.bsm_audit_summary" => Some(&[1, 151]),
         "kern.necp_summary" => Some(&[1, 152]),
+        "kern.skywalk_summary" => Some(&[1, 153]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -505,6 +506,11 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 152) => {
             let mut s = proc.vfs.necp.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 153) => {
+            let mut s = proc.vfs.skywalk.telemetry_summary();
             s.push('\0');
             Ok((s.into_bytes(), false))
         }

@@ -1,0 +1,6 @@
+[package]
+name = "bin-skywalkctl"
+version = "13.2.0"
+edition = "2021"
+
+[dependencies]

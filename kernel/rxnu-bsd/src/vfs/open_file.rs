@@ -100,6 +100,16 @@ impl Drop for OpenFile {
                     vfs.necp.close_handle(*hid);
                 }
             }
+            VfsEntry::SkywalkCtl(hid) => {
+                if let Some(vfs) = self.vfs.upgrade() {
+                    vfs.skywalk.close_nexus_ctl_handle(*hid);
+                }
+            }
+            VfsEntry::SkywalkChannel(hid) => {
+                if let Some(vfs) = self.vfs.upgrade() {
+                    vfs.skywalk.close_channel_handle(*hid);
+                }
+            }
             _ => {}
         }
     }

@@ -218,6 +218,23 @@ impl XnuSyscallRouter {
                 proc.vfs.necp.handle_session_action(proc, hid, frame)
             }
 
+            // Stage M72 (`v13.2.0`): Darwin Skywalk `nexus` & `os_channel` (`#503..=#514`)
+            crate::skywalk_consts::SYS_NEXUS_OPEN => {
+                let hid = proc.vfs.skywalk.open_nexus_ctl_handle(proc, frame)?;
+                let fd = proc.fds.lock().alloc_skywalk_ctl_fd(hid)?;
+                Ok(fd as i64)
+            }
+            crate::skywalk_consts::SYS_CHANNEL_OPEN => {
+                let hid = proc.vfs.skywalk.open_channel_handle(proc, frame)?;
+                let fd = proc.fds.lock().alloc_skywalk_channel_fd(hid)?;
+                Ok(fd as i64)
+            }
+            504..=509 | 511..=514 => {
+                let fd = frame.arg0_rdi as i32;
+                let hid = proc.fds.lock().get_skywalk_handle(fd)?;
+                proc.vfs.skywalk.dispatch_nexus_or_channel_syscall(proc, num, Some(hid), frame)
+            }
+
             // Stage M70 (`v13.0.0` GA): OpenBSM Audit (`#350..#359`, `#428`, `#429`, `#432`)
             350 | SYS_AUDITON | 353..=359 | SYS_AUDIT_SESSION_SELF | 429 | 432 => {
                 proc.vfs.bsm_audit.handle_audit_syscall(proc, num, frame)
