@@ -668,10 +668,13 @@ impl XnuSyscallRouter {
                 // Verified against macOS 15.2 `libsystem_kernel.dylib` `_mach_msg2_internal @ 0xf5f5..0xf611`:
                 // returning `0x0100_002F` triggers `libsystem_kernel`'s built-in one-time fallback to unpacked
                 // `_mach_msg_trap` (`#31`) / `_mach_msg_overwrite_trap` (`#32`), while keeping `#47` active for M1–M22!
-                if num == MACH_TRAP_MACH_MSG2
-                    && proc.task.is_single_user_null_bootstrap()
-                {
-                    return 0x0100_002Fi64;
+                if num == MACH_TRAP_MACH_MSG2 {
+                    if let Err(e) = proc.vfs.syscall_reject.validate_mach_msg2_options(frame.arg1_rsi) {
+                        return -(e.code() as i64);
+                    }
+                    if proc.task.is_single_user_null_bootstrap() {
+                        return 0x0100_002Fi64;
+                    }
                 }
 
                 let msg_va = frame.arg0_rdi;
