@@ -941,10 +941,7 @@ impl XnuSyscallRouter {
             | SYS_TELEMETRY
             | SYS_PROC_UUID_POLICY
             | SYS_SFI_CTL
-            | SYS_COALITION
-            | SYS_COALITION_INFO
             | SYS_PROC_TRACE_LOG
-            | SYS_PERSONA
             | SYS_NET_QOS_GUIDELINE
             | SYS_OS_FAULT_WITH_PAYLOAD
             | SYS_OBJC_BP_ASSIST_CFG_NP

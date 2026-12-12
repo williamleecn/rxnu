@@ -13,7 +13,6 @@
 use super::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-static NEXT_COALITION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_AUDIT_SESSION_ID: AtomicU64 = AtomicU64::new(100_000);
 
 /// Custom `KObjectOps` wrapping a duplicated VFS `OpenFileDesc` inside a Mach `fileport` (`#433`/`#434`)!
@@ -162,110 +161,10 @@ impl XnuSyscallRouter {
                 Ok(new_fd as i64)
             }
 
-            // `coalition(uint32_t operation, uint64_t *cid, uint32_t flags)` (`#458`, `osfmk/kern/coalition.c`)
-            SYS_COALITION => {
-                let op = frame.arg0_rdi as u32;
-                let cid_va = frame.arg1_rsi;
-                match op {
-                    1 => {
-                        // COALITION_OP_CREATE
-                        let cid = NEXT_COALITION_ID.fetch_add(1, Ordering::Relaxed);
-                        if cid_va != 0 {
-                            proc.task
-                                .vm
-                                .lock()
-                                .write_user_bytes(cid_va, &cid.to_le_bytes())
-                                .map_err(Errno::from_kern_return)?;
-                        }
-                        Ok(0)
-                    }
-                    2 | 3 => Ok(0), // COALITION_OP_TERMINATE / COALITION_OP_REAP
-                    _ => Ok(0),
-                }
-            }
-
-            // `coalition_info(uint32_t flavor, uint64_t *cid, void *buffer, size_t *bufsize)` (`#459`, `bsd/kern/kern_coalition.c`)
-            // Only `COALITION_INFO_RESOURCE_USAGE (1)` writes output to `buffer`;
-            // `COALITION_INFO_SET_NAME (2)` and `COALITION_INFO_SET_EFFICIENCY (3)` pass `const void *buffer`!
-            SYS_COALITION_INFO => {
-                let flavor = frame.arg0_rdi as u32;
-                if flavor == 1 {
-                    let buf_va = frame.arg2_rdx;
-                    let bufsz_va = frame.arg3_r10;
-                    if bufsz_va != 0 {
-                        let b = proc
-                            .task
-                            .vm
-                            .lock()
-                            .read_user_bytes(bufsz_va, 8)
-                            .map_err(Errno::from_kern_return)?;
-                        let cap = (u64::from_le_bytes(b.try_into().unwrap()) as usize).min(312);
-                        if buf_va != 0 && cap > 0 {
-                            proc.task
-                                .vm
-                                .lock()
-                                .write_user_bytes(buf_va, &vec![0u8; cap])
-                                .map_err(Errno::from_kern_return)?;
-                        }
-                    }
-                }
-                Ok(0)
-            }
-            // `coalition_ledger` (`#532` in XNU `syscalls.master`)
-            532 => Ok(0),
-
-            // `persona(uint32_t operation, uint32_t flags, struct kpersona_info *info, uid_t *id, size_t *idlen, char *path)` (`#494`)
-            // In XNU (`bsd/sys/persona.h`, `bsd/kern/kern_persona.c`), `PERSONA_INVALID == 0` and the
-            // system/root persona (`PERSONA_SYSTEM`) carries non-zero `persona_id = 1000`.
-            SYS_PERSONA => {
-                let op = frame.arg0_rdi as u32;
-                let info_va = frame.arg2_rdx;
-                let id_va = frame.arg3_r10;
-                let idlen_va = frame.arg4_r8;
-                let uid = proc.euid.load(Ordering::Acquire);
-                let persona_id: u32 = if uid == 0 { 1000 } else { uid };
-                match op {
-                    1 | 6 => {
-                        // PERSONA_OP_ALLOC / PERSONA_OP_ALLOC_BY_LOGIN
-                        if id_va != 0 {
-                            let _ = proc
-                                .task
-                                .vm
-                                .lock()
-                                .write_user_bytes(id_va, &persona_id.to_le_bytes());
-                        }
-                        Ok(0)
-                    }
-                    2 | 5 => Ok(0), // RECLAIM / DEALLOC
-                    3 | 4 | 7 => {
-                        // INFO / GET / FIND
-                        if id_va != 0 {
-                            let _ = proc
-                                .task
-                                .vm
-                                .lock()
-                                .write_user_bytes(id_va, &persona_id.to_le_bytes());
-                        }
-                        if idlen_va != 0 {
-                            let _ = proc
-                                .task
-                                .vm
-                                .lock()
-                                .write_user_bytes(idlen_va, &1u64.to_le_bytes());
-                        }
-                        if info_va != 0 {
-                            let mut kp = vec![0u8; 568];
-                            kp[0..4].copy_from_slice(&1u32.to_le_bytes()); // persona_info_version = 1
-                            kp[4..8].copy_from_slice(&persona_id.to_le_bytes()); // persona_id
-                            kp[8..12].copy_from_slice(&3u32.to_le_bytes()); // PERSONA_SYSTEM
-                            kp[12..16].copy_from_slice(&uid.to_le_bytes()); // persona_gid
-                            let _ = proc.task.vm.lock().write_user_bytes(info_va, &kp);
-                        }
-                        Ok(0)
-                    }
-                    _ => Err(Errno::Esrch),
-                }
-            }
+            SYS_COALITION => proc.vfs.coalition_persona.handle_coalition(proc, frame),
+            SYS_COALITION_INFO => proc.vfs.coalition_persona.handle_coalition_info(proc, frame),
+            532 => proc.vfs.coalition_persona.handle_coalition_ledger(proc, frame),
+            SYS_PERSONA => proc.vfs.coalition_persona.handle_persona(proc, frame),
 
             // `csrctl(uint32_t op, void *useraddr, size_t usersize)` (`#483`, `bsd/sys/csr.h`)
             SYS_CSRCTL => {

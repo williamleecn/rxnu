@@ -293,6 +293,7 @@ impl BsdProcess {
         let mut cloned_fds = self.fds.lock().clone_for_fork();
         cloned_fds.set_owner_pid(child_pid);
         self.vfs.posix_sem.clone_handles_for_fork(self.pid, child_pid);
+        self.vfs.coalition_persona.inherit_on_fork(self.pid, child_pid);
         let cloned_cwd = self.cwd.lock().clone();
         let cloned_sr = self.shared_region.lock().clone();
         let cloned_tls = *self.cthread_tls_base.lock();

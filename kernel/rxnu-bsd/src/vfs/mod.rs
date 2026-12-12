@@ -90,6 +90,7 @@ pub struct RamFs {
     pub sysv_shm: crate::sysv_shm::SysvShmSubsystem,
     pub posix_sem: crate::posix_sem::PosixSemSubsystem,
     pub work_interval: crate::work_interval::WorkIntervalSubsystem,
+    pub coalition_persona: crate::coalition_persona::CoalitionPersonaSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -180,6 +181,7 @@ impl RamFs {
             sysv_shm: crate::sysv_shm::SysvShmSubsystem::new(),
             posix_sem: crate::posix_sem::PosixSemSubsystem::new(),
             work_interval: crate::work_interval::WorkIntervalSubsystem::new(),
+            coalition_persona: crate::coalition_persona::CoalitionPersonaSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -328,6 +330,10 @@ impl RamFs {
         if let Some(m) = self.proc_signals.lock().get_mut(&pid) {
             m.task = Arc::downgrade(task);
         }
+    }
+
+    pub fn get_registered_task(&self, pid: u32) -> Option<Arc<rxnu_mach::vm::MachTaskContext>> {
+        self.proc_signals.lock().get(&pid).and_then(|m| m.task.upgrade())
     }
 
     pub fn get_registered_ppid(&self, pid: u32) -> u32 {
