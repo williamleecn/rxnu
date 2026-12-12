@@ -37,6 +37,7 @@ pub enum Errno {
     Einprogress = 36,
     Ealready = 37,
     Enotsock = 38,
+    Emsgsize = 40,
     Enoprotoopt = 42,
     Enotsup = 45,
     Eafnosupport = 47,
