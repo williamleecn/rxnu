@@ -37,6 +37,7 @@ pub mod consts;
 mod fat32_mount;
 mod hfsplus_mount;
 mod fd_ext;
+mod fd_phase15;
 mod fd_table;
 mod open_file;
 pub mod disk_consts;
@@ -92,6 +93,7 @@ pub struct RamFs {
     pub work_interval: crate::work_interval::WorkIntervalSubsystem,
     pub coalition_persona: crate::coalition_persona::CoalitionPersonaSubsystem,
     pub bsm_audit: crate::bsm_audit::BsmAuditKauthSubsystem,
+    pub necp: crate::necp::NecpSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -184,6 +186,7 @@ impl RamFs {
             work_interval: crate::work_interval::WorkIntervalSubsystem::new(),
             coalition_persona: crate::coalition_persona::CoalitionPersonaSubsystem::new(),
             bsm_audit: crate::bsm_audit::BsmAuditKauthSubsystem::new(),
+            necp: crate::necp::NecpSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,

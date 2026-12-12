@@ -151,6 +151,7 @@ pub enum VfsEntry {
     AudioDsp,
     DisplayControl,
     PacketFilter,
+    NecpHandle(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

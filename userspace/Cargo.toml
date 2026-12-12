@@ -32,6 +32,7 @@ members = [
     "bin-coalitionctl",
     "bin-vnetctl",
     "bin-auditctl-lite",
+    "bin-necpctl-lite",
 ]
 
 [profile.release]

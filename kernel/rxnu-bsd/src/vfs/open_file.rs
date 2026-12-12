@@ -95,6 +95,11 @@ impl Drop for OpenFile {
                     let _ = vfs.net_stack.shutdown_or_close(*sid, true);
                 }
             }
+            VfsEntry::NecpHandle(hid) => {
+                if let Some(vfs) = self.vfs.upgrade() {
+                    vfs.necp.close_handle(*hid);
+                }
+            }
             _ => {}
         }
     }

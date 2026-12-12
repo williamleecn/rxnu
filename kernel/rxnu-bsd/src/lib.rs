@@ -31,6 +31,8 @@ pub mod mach_exc;
 pub mod mach_exc_consts;
 pub mod mach_fat;
 pub mod macho;
+pub mod necp;
+pub mod necp_consts;
 pub mod nvram;
 pub mod nvram_consts;
 pub mod posix_sem;

@@ -189,6 +189,35 @@ impl XnuSyscallRouter {
             ),
             380 | 382..=393 | 408 | 409 | 426 => Ok(0),
 
+            // Stage M71 (`v13.1.0`): Darwin `necp` (`#460`, `#501`, `#502`, `#522`, `#523`)
+            SYS_NECP_MATCH_POLICY => proc.vfs.necp.handle_match_policy(proc, frame),
+            SYS_NECP_OPEN => {
+                let hid = proc.vfs.necp.open_client_handle(proc.pid, frame.arg0_rdi as i32)?;
+                let fd = proc.fds.lock().alloc_necp_fd(hid)?;
+                proc.vfs.necp.bind_pid_fd(proc.pid, fd, hid);
+                Ok(fd as i64)
+            }
+            SYS_NECP_CLIENT_ACTION => {
+                let fd = frame.arg0_rdi as i32;
+                let hid = proc.fds.lock().get_necp_handle(fd)?;
+                proc.vfs.necp.handle_client_action(proc, hid, frame)
+            }
+            SYS_NECP_SESSION_OPEN => {
+                let hid = proc.vfs.necp.open_session_handle(
+                    proc.pid,
+                    proc.euid.load(Ordering::Acquire),
+                    frame.arg0_rdi as i32,
+                )?;
+                let fd = proc.fds.lock().alloc_necp_fd(hid)?;
+                proc.vfs.necp.bind_pid_fd(proc.pid, fd, hid);
+                Ok(fd as i64)
+            }
+            SYS_NECP_SESSION_ACTION => {
+                let fd = frame.arg0_rdi as i32;
+                let hid = proc.fds.lock().get_necp_handle(fd)?;
+                proc.vfs.necp.handle_session_action(proc, hid, frame)
+            }
+
             // Stage M70 (`v13.0.0` GA): OpenBSM Audit (`#350..#359`, `#428`, `#429`, `#432`)
             350 | SYS_AUDITON | 353..=359 | SYS_AUDIT_SESSION_SELF | 429 | 432 => {
                 proc.vfs.bsm_audit.handle_audit_syscall(proc, num, frame)

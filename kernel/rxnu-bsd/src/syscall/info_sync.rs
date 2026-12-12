@@ -753,11 +753,6 @@ impl XnuSyscallRouter {
                 proc.vfs.posix_sem.note_sem_post(false);
                 Ok(0)
             }
-            SYS_NECP_OPEN
-            | SYS_NECP_CLIENT_ACTION
-            | SYS_NECP_MATCH_POLICY
-            | SYS_NECP_SESSION_OPEN
-            | SYS_NECP_SESSION_ACTION => Err(Errno::Enosys),
             SYS_LEDGER => crate::rlimit_ledger::evaluate_sys_ledger(
                 proc,
                 frame.arg0_rdi as i32,

@@ -57,7 +57,7 @@ impl FdTable {
     }
 
     /// Allocates the lowest unused file descriptor (`0..RLIMIT_NOFILE`) per POSIX.1 & XNU `fdalloc`.
-    fn alloc_free_fd_from(&self, min_fd: i32) -> BsdResult<i32> {
+    pub(super) fn alloc_free_fd_from(&self, min_fd: i32) -> BsdResult<i32> {
         if !(0..1024).contains(&min_fd) {
             return Err(Errno::Einval);
         }
@@ -582,7 +582,7 @@ impl FdTable {
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeWrite(_)
             | VfsEntry::PtmxMux
-            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter => Err(Errno::Einval),
+            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) => Err(Errno::Einval),
         }
     }
 
@@ -690,7 +690,7 @@ impl FdTable {
             | VfsEntry::PtmxMux
             | VfsEntry::FsEventsControl
             | VfsEntry::FsEventsClone(_)
-            | VfsEntry::DisplayControl | VfsEntry::PacketFilter => Err(Errno::Eacces),
+            | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) => Err(Errno::Eacces),
         }
     }
 
