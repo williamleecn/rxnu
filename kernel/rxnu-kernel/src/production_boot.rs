@@ -24,7 +24,10 @@ use drv_intel_e1000e::{E1000eController, E1000eDriver};
 use rio_kit::{
     dispatch_sync_checked, BusManager, IoRegistry, MethodArgs, TaskCredentials, UserClientKObject,
 };
-use rxnu_apfs::{ApfsVolume, APFS_VOL_ROLE_DATA};
+use rxnu_apfs::{
+    ApfsVolume, NativeApfsContainer, NativeApfsVolume, APFS_VOL_ROLE_DATA, MIN_NATIVE_APFS_BLOCKS,
+    SECTORS_PER_APFS_BLOCK,
+};
 use rxnu_bsd::commpage::{update_global_commpage_cpus, MappedCommpage};
 use rxnu_bsd::proc::BsdProcess;
 use rxnu_bsd::sched::run_interactive_preemptive_process;
@@ -590,10 +593,23 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
     );
 }
 
+enum ProbedRwApfsData {
+    Native(NativeApfsVolume, Arc<dyn BlockDevice>, u64),
+    Legacy(ApfsVolume, Arc<dyn BlockDevice>, u64),
+}
+
+impl ProbedRwApfsData {
+    fn dev_and_lbas(&self) -> (Arc<dyn BlockDevice>, u64) {
+        match self {
+            Self::Native(_, d, l) | Self::Legacy(_, d, l) => (Arc::clone(d), *l),
+        }
+    }
+}
+
 fn probe_sata_rw_apfs_data_volume(
     uc: &Arc<dyn rio_kit::UserClient>,
     hfs_port_idx: Option<u64>,
-) -> Option<(ApfsVolume, Arc<dyn BlockDevice>, u64)> {
+) -> Option<ProbedRwApfsData> {
     for port_idx in [1u64, 2, 0] {
         if Some(port_idx) == hfs_port_idx {
             continue;
@@ -623,33 +639,62 @@ fn probe_sata_rw_apfs_data_volume(
             continue;
         };
         let part_lbas = part.total_sectors();
+        let part_blocks = part_lbas / SECTORS_PER_APFS_BLOCK;
         let part_dev: Arc<dyn BlockDevice> = part;
-        match ApfsVolume::mount_from_block_device(part_dev.as_ref()) {
-            Ok(vol) => {
+
+        if NativeApfsContainer::probe(&part_dev, 0) {
+            if let Ok(vol) = NativeApfsVolume::open(Arc::clone(&part_dev), 0, 0) {
                 kprintln!(
-                    "[pid 0: kernel_task] Mounted Persistent Read-Write APFS Data '/System/Volumes/Data' on SATA port {} (disk1s1, xid={}, role=0x{:x})",
+                    "[pid 0: kernel_task] Mounted Persistent Read-Write Native Apple APFS Data '/System/Volumes/Data' on SATA port {} (disk1s1, xid={}, role=0x{:x}, free={}/{})",
                     port_idx,
-                    vol.transaction_xid(),
+                    vol.xid(),
+                    vol.volume_role(),
+                    vol.free_blocks(),
+                    vol.total_blocks()
+                );
+                return Some(ProbedRwApfsData::Native(vol, part_dev, part_lbas));
+            }
+        }
+        if let Ok(vol) = ApfsVolume::mount_from_block_device(part_dev.as_ref()) {
+            kprintln!(
+                "[pid 0: kernel_task] Mounted Persistent Read-Write APFS Data '/System/Volumes/Data' on SATA port {} (disk1s1, xid={}, role=0x{:x})",
+                port_idx,
+                vol.transaction_xid(),
+                vol.volume_role()
+            );
+            return Some(ProbedRwApfsData::Legacy(vol, part_dev, part_lbas));
+        }
+        if part_blocks >= MIN_NATIVE_APFS_BLOCKS {
+            if let Ok(vol) = NativeApfsVolume::format_on_device(
+                Arc::clone(&part_dev),
+                0,
+                part_blocks,
+                "Macintosh HD - Data",
+                APFS_VOL_ROLE_DATA,
+                false,
+            ) {
+                kprintln!(
+                    "[pid 0: kernel_task] Formatted & Mounted Fresh Native Apple APFS Data '/System/Volumes/Data' on SATA port {} (disk1s1, {} blocks, xid={}, role=0x{:x})",
+                    port_idx,
+                    vol.total_blocks(),
+                    vol.xid(),
                     vol.volume_role()
                 );
-                return Some((vol, part_dev, part_lbas));
+                return Some(ProbedRwApfsData::Native(vol, part_dev, part_lbas));
             }
-            Err(_) => {
-                if let Ok(vol) = ApfsVolume::format_on_block_device(
-                    part_dev.as_ref(),
-                    "Macintosh HD - Data",
-                    APFS_VOL_ROLE_DATA,
-                ) {
-                    kprintln!(
-                        "[pid 0: kernel_task] Formatted & Mounted Fresh Read-Write APFS Data '/System/Volumes/Data' on SATA port {} (disk1s1, {} blocks, xid={}, role=0x{:x})",
-                        port_idx,
-                        vol.total_blocks(),
-                        vol.transaction_xid(),
-                        vol.volume_role()
-                    );
-                    return Some((vol, part_dev, part_lbas));
-                }
-            }
+        } else if let Ok(vol) = ApfsVolume::format_on_block_device(
+            part_dev.as_ref(),
+            "Macintosh HD - Data",
+            APFS_VOL_ROLE_DATA,
+        ) {
+            kprintln!(
+                "[pid 0: kernel_task] Formatted & Mounted Fresh Read-Write APFS Data '/System/Volumes/Data' on SATA port {} (disk1s1, {} blocks, xid={}, role=0x{:x})",
+                port_idx,
+                vol.total_blocks(),
+                vol.transaction_xid(),
+                vol.volume_role()
+            );
+            return Some(ProbedRwApfsData::Legacy(vol, part_dev, part_lbas));
         }
     }
     None
@@ -712,7 +757,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     let mut mounted_hfs = false;
     let mut hfs_port_idx: Option<u64> = None;
     let mut mounted_hfs_disk: Option<Arc<dyn BlockDevice>> = None;
-    let mut rw_apfs_data_probe: Option<(ApfsVolume, Arc<dyn BlockDevice>, u64)> = None;
+    let mut rw_apfs_data_probe: Option<ProbedRwApfsData> = None;
     let mut match_map = PropMap::new();
     match_map.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
     if let Some(ahci_entry) = registry
@@ -751,7 +796,16 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
                     if let Ok(gpt) = parse_gpt_from_device(disk.as_ref()) {
                         if let Some(p0) = gpt.partitions.first() {
                             if let Ok(part) = PartitionSlice::new(disk, p0.first_lba, p0.last_lba) {
-                                if let Ok(vol) = ApfsVolume::mount_from_block_device(part.as_ref())
+                                let part_dev: Arc<dyn BlockDevice> = part;
+                                if NativeApfsContainer::probe(&part_dev, 0) {
+                                    if let Ok(nvol) = NativeApfsVolume::open(part_dev, 0, 0) {
+                                        let _ = root_vfs.mount_native_apfs_streaming_volume(
+                                            Arc::new(rxnu_hal::sync::IrqSpinLock::new(nvol)),
+                                            true,
+                                        );
+                                    }
+                                } else if let Ok(vol) =
+                                    ApfsVolume::mount_from_block_device(part_dev.as_ref())
                                 {
                                     let _ = root_vfs.mount_apfs_volume(&vol, true);
                                 }
@@ -769,11 +823,13 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     if mounted_hfs {
         rxnu_mach::vm::set_global_eager_mmap_cached_prefault(true);
         root_vfs.enable_data_volume_firmlinks();
-        let data_lbas = rw_apfs_data_probe
-            .as_ref()
-            .map(|(_, _, lbas)| *lbas)
-            .unwrap_or(4_194_304);
-        let data_dev_for_nodes = rw_apfs_data_probe.as_ref().map(|(_, dev, _)| Arc::clone(dev));
+        let (data_dev_for_nodes, data_lbas) = match rw_apfs_data_probe.as_ref() {
+            Some(p) => {
+                let (d, l) = p.dev_and_lbas();
+                (Some(d), l)
+            }
+            None => (None, 4_194_304),
+        };
         rxnu_bsd::vfs::disk_dev::register_iostorage_hierarchy_with_data(
             &registry,
             2_147_483_648,
@@ -805,8 +861,14 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         rxnu_hal::csprng::fill_csprng_bytes(&mut ssh_seed);
         root_vfs.provision_openssh_server_config(ssh_seed);
 
-        if let Some((apfs_vol, apfs_dev, _)) = rw_apfs_data_probe.take() {
-            let _ = root_vfs.mount_rw_apfs_data_volume(apfs_vol, Some(apfs_dev), "disk1s1");
+        match rw_apfs_data_probe.take() {
+            Some(ProbedRwApfsData::Native(nvol, _, _)) => {
+                let _ = root_vfs.mount_rw_native_apfs_data_volume(nvol, "disk1s1");
+            }
+            Some(ProbedRwApfsData::Legacy(apfs_vol, apfs_dev, _)) => {
+                let _ = root_vfs.mount_rw_apfs_data_volume(apfs_vol, Some(apfs_dev), "disk1s1");
+            }
+            None => {}
         }
         root_vfs.set_interactive_serial_input(true);
     } else {

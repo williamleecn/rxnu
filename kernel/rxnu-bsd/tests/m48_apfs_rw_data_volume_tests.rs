@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use rio_kit::IoRegistry;
-use rxnu_apfs::{ApfsVolume, APFS_VOL_ROLE_DATA, APFS_VOL_ROLE_SYSTEM};
+use rxnu_apfs::{ApfsVolume, NativeApfsVolume, APFS_VOL_ROLE_DATA, APFS_VOL_ROLE_SYSTEM};
 use rxnu_bsd::proc::BsdProcess;
 use rxnu_bsd::syscall::consts::{
     SYS_FFSCTL, SYS_FSCTL, SYS_LISTXATTR, SYS_SYSCTLBYNAME,
@@ -382,4 +382,116 @@ fn test_m48_fsctl_ffsctl_apfs_role_discovery_listxattr_sysctl_and_ioregistry() {
             .unwrap(),
     );
     assert!(xid_val >= 3);
+}
+
+#[test]
+fn test_native_apple_apfs_rw_vfs_streaming_and_cold_remount() {
+    let total_blocks: u64 = 1024; // 4 MiB Native Apple APFS partition
+    let dev = RamBlockDevice::from_bytes(vec![0u8; (total_blocks as usize) * 4096]);
+    let vol1 = NativeApfsVolume::format_on_device(
+        dev.clone(),
+        0,
+        total_blocks,
+        "Macintosh HD - Data",
+        APFS_VOL_ROLE_DATA,
+        false,
+    )
+    .expect("format Native Apple APFS");
+
+    // Boot 1: mount RW Native Apple APFS at /System/Volumes/Data
+    let vfs1 = RamFs::new(false);
+    let imported1 = vfs1
+        .mount_rw_native_apfs_data_volume(vol1, "disk1s1")
+        .expect("mount_rw_native_apfs_data_volume boot 1");
+    assert_eq!(imported1, 0);
+
+    vfs1.mkdir("/Users/william").unwrap();
+    vfs1.insert_file_with_mode(
+        "/Users/william/note.txt",
+        0o100644,
+        b"NATIVE_APFS_VFS_PERSIST_OK".to_vec(),
+    )
+    .unwrap();
+    vfs1.insert_symlink("/Users/william/note.lnk", "note.txt")
+        .unwrap();
+    vfs1.hard_link("/Users/william/note.txt", "/Users/william/note.hard")
+        .unwrap();
+    vfs1.set_xattr(
+        "/Users/william/note.txt",
+        "com.rxnu.native",
+        b"APPLE_SPEC_XATTR_OK".to_vec(),
+        0,
+    )
+    .unwrap();
+    vfs1.insert_file_with_mode("/System/Volumes/Data/stage.bin", 0o100600, b"STAGE".to_vec())
+        .unwrap();
+    vfs1.rename(
+        "/System/Volumes/Data/stage.bin",
+        "/System/Volumes/Data/final.bin",
+    )
+    .unwrap();
+    vfs1.flush_mounted_volumes().unwrap();
+
+    let (bsd_dev, xid1, used1, total1, free1, _inos1, role1) = vfs1
+        .apfs_data_volume_telemetry()
+        .expect("native APFS telemetry");
+    assert_eq!(bsd_dev, "disk1s1");
+    assert!(xid1 >= 7);
+    assert_eq!(total1, total_blocks);
+    assert!(used1 > 0 && free1 < total1);
+    assert_eq!(role1, APFS_VOL_ROLE_DATA);
+    drop(vfs1);
+
+    // Boot 2 (cold remount): verify true hardlink in native APFS, zero-preload streaming read,
+    // and copy-up write mutation!
+    let mut cold_vol = NativeApfsVolume::open(dev.clone(), 0, 0).expect("cold open Native APFS");
+    assert_eq!(cold_vol.xid(), xid1);
+    let (note_oid, note_ino) = cold_vol.stat_path("/Users/william/note.txt").unwrap();
+    let (hard_oid, _) = cold_vol.stat_path("/Users/william/note.hard").unwrap();
+    assert_eq!(note_oid, hard_oid, "hard_link must persist as real APFS hardlink");
+    assert_eq!(note_ino.nchildren_or_nlink, 2);
+
+    let vfs2 = RamFs::new(false);
+    let imported2 = vfs2
+        .mount_rw_native_apfs_data_volume(cold_vol, "disk1s1")
+        .expect("mount_rw_native_apfs_data_volume boot 2");
+    assert!(imported2 >= 5);
+
+    // Streaming lazy read (via NativeApfsPageSource)
+    assert_eq!(
+        vfs2.read_file_bytes("/Users/william/note.txt")
+            .unwrap()
+            .as_slice(),
+        b"NATIVE_APFS_VFS_PERSIST_OK"
+    );
+    assert_eq!(
+        vfs2.readlink("/Users/william/note.lnk").unwrap(),
+        "note.txt"
+    );
+    assert_eq!(
+        vfs2.read_file_bytes("/System/Volumes/Data/final.bin")
+            .unwrap()
+            .as_slice(),
+        b"STAGE"
+    );
+    assert_eq!(
+        vfs2.get_xattr("/Users/william/note.txt", "com.rxnu.native", 0)
+            .unwrap(),
+        b"APPLE_SPEC_XATTR_OK"
+    );
+
+    // Copy-up write mutation on a lazily mounted StreamingApfsFile -> commits back to Native APFS!
+    vfs2.insert_file_with_mode(
+        "/System/Volumes/Data/final.bin",
+        0o100644,
+        b"UPDATED_AFTER_REMOUNT".to_vec(),
+    )
+    .unwrap();
+    drop(vfs2);
+
+    let mut verify_vol = NativeApfsVolume::open(dev, 0, 0).expect("reopen after boot 2 write");
+    assert_eq!(
+        verify_vol.read_file("/final.bin").unwrap(),
+        b"UPDATED_AFTER_REMOUNT"
+    );
 }

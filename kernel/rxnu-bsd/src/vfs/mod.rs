@@ -19,7 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use drv_hid_input::HidEventQueue;
-use rxnu_apfs::{ApfsCatalogEntry, ApfsStreamingVolume, ApfsVolume};
+use rxnu_apfs::{ApfsCatalogEntry, ApfsStreamingVolume, ApfsVolume, NativeApfsVolume};
 use rxnu_fat32::Fat32Volume;
 use rxnu_hfsplus::HfsPlusVolume;
 use rxnu_hal::kprint;

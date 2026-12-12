@@ -71,6 +71,47 @@ impl FilePageSource for StreamingApfsPageSource {
     }
 }
 
+/// Zero-copy `FilePageSource` backed by a spec-compliant Apple `NativeApfsVolume` inode (`oid`),
+/// streaming 4 KiB blocks directly from `BlockDevice` via bounded LRU cache on `#PF` / `read`.
+pub struct NativeApfsPageSource {
+    pub(super) cache_id: u64,
+    pub(super) vol: Arc<IrqSpinLock<NativeApfsVolume>>,
+    pub(super) oid: u64,
+    size_bytes: u64,
+}
+
+impl NativeApfsPageSource {
+    pub fn new(vol: Arc<IrqSpinLock<NativeApfsVolume>>, oid: u64, size_bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            cache_id: alloc_file_page_cache_id(),
+            vol,
+            oid,
+            size_bytes,
+        })
+    }
+
+    pub const fn oid(&self) -> u64 {
+        self.oid
+    }
+}
+
+impl FilePageSource for NativeApfsPageSource {
+    fn cache_id(&self) -> u64 {
+        self.cache_id
+    }
+
+    fn file_len(&self) -> u64 {
+        self.size_bytes
+    }
+
+    fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
+        self.vol
+            .lock()
+            .read_file_range_by_oid(self.oid, file_offset, dst)
+            .map_err(|_| KernReturn::Failure)
+    }
+}
+
 #[derive(Clone)]
 pub enum VfsEntry {
     RegularFile {

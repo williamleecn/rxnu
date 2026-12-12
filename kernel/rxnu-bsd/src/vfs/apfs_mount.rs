@@ -105,6 +105,100 @@ impl RamFs {
         Ok((reg_cnt, sym_cnt, dir_cnt))
     }
 
+    /// Mount a genuine Apple `NativeApfsVolume` (macOS / `hdiutil` / RXNU-formatted) via
+    /// on-demand `NativeApfsPageSource` streaming (zero full-file RAM preload!).
+    pub fn mount_native_apfs_streaming_volume(
+        &self,
+        vol: Arc<IrqSpinLock<NativeApfsVolume>>,
+        mount_as_root_overlay: bool,
+    ) -> BsdResult<(usize, usize, usize)> {
+        let (clean_vol, catalog, all_xattrs) = {
+            let mut vg = vol.lock();
+            let cv = vg.volume_name().replace(' ', "");
+            let cat = vg.export_catalog_entries().map_err(|_| Errno::Eio)?;
+            let xas = vg.export_all_xattrs().unwrap_or_default();
+            (cv, cat, xas)
+        };
+
+        let mut reg_cnt = 0usize;
+        let mut sym_cnt = 0usize;
+        let mut dir_cnt = 0usize;
+        let mut g = self.files.lock();
+
+        for item in catalog {
+            match item {
+                ApfsCatalogEntry::Directory { path, .. } => {
+                    dir_cnt += 1;
+                    let vp = format!("/Volumes/{}{}", clean_vol, path);
+                    Self::ensure_parent_dirs_pub(&mut g, &vp);
+                    g.entry(vp.clone())
+                        .or_insert_with(|| VfsEntry::Directory(vp));
+                    if mount_as_root_overlay && path != "/dev" {
+                        Self::ensure_parent_dirs_pub(&mut g, &path);
+                        g.entry(path.clone())
+                            .or_insert_with(|| VfsEntry::Directory(path));
+                    }
+                }
+                ApfsCatalogEntry::Symlink { path, target, .. } => {
+                    sym_cnt += 1;
+                    let vp = format!("/Volumes/{}{}", clean_vol, path);
+                    Self::ensure_parent_dirs_pub(&mut g, &vp);
+                    g.insert(
+                        vp.clone(),
+                        VfsEntry::Symlink {
+                            path: vp,
+                            target: target.clone(),
+                        },
+                    );
+                    if mount_as_root_overlay && !path.starts_with("/dev/") {
+                        Self::ensure_parent_dirs_pub(&mut g, &path);
+                        g.insert(path.clone(), VfsEntry::Symlink { path, target });
+                    }
+                }
+                ApfsCatalogEntry::RegularFile {
+                    path,
+                    oid,
+                    mode,
+                    size_bytes,
+                } => {
+                    reg_cnt += 1;
+                    let src: Arc<dyn FilePageSource> =
+                        NativeApfsPageSource::new(Arc::clone(&vol), oid, size_bytes);
+                    let vp = format!("/Volumes/{}{}", clean_vol, path);
+                    Self::ensure_parent_dirs_pub(&mut g, &vp);
+                    g.insert(
+                        vp.clone(),
+                        VfsEntry::StreamingApfsFile {
+                            path: vp,
+                            source: Arc::clone(&src),
+                            mode,
+                        },
+                    );
+                    if mount_as_root_overlay && !path.starts_with("/dev/") {
+                        Self::ensure_parent_dirs_pub(&mut g, &path);
+                        g.insert(
+                            path.clone(),
+                            VfsEntry::StreamingApfsFile { path, source: src, mode },
+                        );
+                    }
+                }
+            }
+        }
+        drop(g);
+
+        if !all_xattrs.is_empty() {
+            let mut xo = self.xattr_overlay.lock();
+            for (rel_path, attr_name, val) in all_xattrs {
+                let vp = format!("/Volumes/{}{}", clean_vol, rel_path);
+                xo.entry(vp).or_default().insert(attr_name.clone(), Some(val.clone()));
+                if mount_as_root_overlay && !rel_path.starts_with("/dev/") {
+                    xo.entry(rel_path).or_default().insert(attr_name, Some(val));
+                }
+            }
+        }
+        Ok((reg_cnt, sym_cnt, dir_cnt))
+    }
+
     pub(super) fn ensure_parent_dirs_pub(map: &mut BTreeMap<String, VfsEntry>, norm: &str) {
         let mut acc = String::new();
         let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
@@ -147,7 +241,10 @@ impl RamFs {
         {
             let g_pre = self.files.lock();
             let src_norm = self.resolve_with_mounts(&g_pre, src_path, true)?;
-            if !g_pre.contains_key(&src_norm) {
+            if matches!(
+                g_pre.get(&src_norm),
+                None | Some(VfsEntry::StreamingApfsFile { .. })
+            ) {
                 drop(g_pre);
                 let _ = self.copy_up_streaming_file_for_write(&src_norm);
             }
@@ -188,7 +285,7 @@ impl RamFs {
         drop(g);
         crate::dylib_cache::invalidate_cached_hfs_path(&dst_norm);
         if let Some(ref b) = snap {
-            let _ = self.persist_apfs_rw_file_if_mounted(&dst_norm, mode, b);
+            let _ = self.persist_apfs_rw_hardlink_if_mounted(&src_norm, &dst_norm, mode, b);
         }
         self.emit_vfs_mutation_event(&src_norm, NOTE_LINK, 0, None);
         self.emit_vfs_mutation_event(&dst_norm, NOTE_LINK, NOTE_WRITE | NOTE_LINK, Some(FSE_CREATE_FILE));
@@ -416,7 +513,10 @@ impl RamFs {
         let folded = self.fold_firmlink_path(&resolved);
         {
             let g_pre = self.files.lock();
-            if !g_pre.contains_key(&folded) {
+            if matches!(
+                g_pre.get(&folded),
+                None | Some(VfsEntry::StreamingApfsFile { .. })
+            ) {
                 drop(g_pre);
                 let _ = self.copy_up_streaming_file_for_write(&folded);
             }

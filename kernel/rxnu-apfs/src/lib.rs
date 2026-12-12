@@ -23,11 +23,30 @@ use alloc::vec;
 use alloc::vec::Vec;
 use rxnu_storage::BlockDevice;
 
+pub mod block_cache;
 pub mod consts;
 mod cow_ops;
+pub mod hash;
+pub mod native_btree;
+mod native_btree_build;
+pub mod native_checkpoint;
+mod native_cow;
+mod native_cow_ops;
+pub mod native_format;
+pub mod native_fs_records;
+pub mod native_spaceman;
+pub mod native_volume;
 mod streaming_builder;
 
+pub use block_cache::StreamingBlockCache;
 pub use consts::*;
+pub use native_fs_records::{
+    FsDirRec, FsDstream, FsFileExtent, FsInodeVal, FsXattr, FsXattrPayload, PhysExtentRef,
+};
+pub use native_spaceman::{
+    format_native_apfs_container, is_native_apfs_block0, NativeSpaceman, NxSuperblock,
+};
+pub use native_volume::{NativeApfsContainer, NativeApfsVolume, NativeApfsVolumeInfo, NativeApsb};
 pub use streaming_builder::{ApfsImageBuilder, ApfsStreamingVolume};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +66,8 @@ pub enum ApfsError {
     AlreadyExists,
     DirectoryNotEmpty,
     IsADirectory,
+    ReadOnly,
+    InvalidPath,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,7 +233,14 @@ impl ApfsVolume {
         }
         let vol_omap_paddr = read_u64(apsb, 128)?;
         let root_tree_virt_oid = read_u64(apsb, 136)?;
-        let vol_role = read_u16(apsb, APSB_ROLE_OFFSET)?;
+        let vol_role = {
+            let spec_role = read_u16(apsb, APSB_ROLE_OFFSET)?;
+            if spec_role != 0 {
+                spec_role
+            } else {
+                read_u16(apsb, LEGACY_APSB_ROLE_OFFSET)?
+            }
+        };
         let raw_name = &apsb[704..960];
         let name_end = raw_name.iter().position(|&c| c == 0).unwrap_or(raw_name.len());
         let vol_name =
@@ -688,6 +716,8 @@ impl ApfsVolume {
         apsb[128..136].copy_from_slice(&vol_omap_pa.to_le_bytes());
         apsb[136..144].copy_from_slice(&0x402u64.to_le_bytes());
         apsb[APSB_ROLE_OFFSET..APSB_ROLE_OFFSET + 2].copy_from_slice(&self.volume_role.to_le_bytes());
+        apsb[LEGACY_APSB_ROLE_OFFSET..LEGACY_APSB_ROLE_OFFSET + 2]
+            .copy_from_slice(&self.volume_role.to_le_bytes());
         let vnb = self.volume_name.as_bytes();
         let vn_len = vnb.len().min(255);
         apsb[704..704 + vn_len].copy_from_slice(&vnb[..vn_len]);
