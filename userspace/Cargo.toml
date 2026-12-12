@@ -37,6 +37,7 @@ members = [
     "bin-voucherctl",
     "bin-vsockctl",
     "bin-guardfdctl",
+    "bin-uuidpolctl",
 ]
 
 [profile.release]

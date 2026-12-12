@@ -61,6 +61,8 @@ pub mod sysv_shm_consts;
 pub mod tty_consts;
 pub mod ubc;
 pub mod user_images;
+pub mod uuid_policy;
+pub mod uuid_policy_consts;
 pub mod vfs;
 pub mod vsock;
 pub mod vsock_consts;

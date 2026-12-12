@@ -75,6 +75,20 @@ pub fn verify_and_cache_macho_path(
     let sig = MachOCodeSignature::extract_from_source(&src, is_platform).ok_or(Errno::Ebadexec)?;
     let verified_pages = sig.verify_all_source_pages(&src)?;
     record_trusted_cdhash(sig.cdhash);
+    let mut hdr_probe = [0u8; 4096];
+    if let Ok(got) = src.read_at(0, &mut hdr_probe) {
+        if let Some(uuid) = vfs.uuid_policy.extract_macho_lc_uuid(&hdr_probe[..got]) {
+            let mask = if is_platform {
+                crate::uuid_policy_consts::ENTITLEMENT_TASK_FOR_PID_ALLOW
+                    | crate::uuid_policy_consts::ENTITLEMENT_NETWORK_CLIENT
+                    | crate::uuid_policy_consts::ENTITLEMENT_SANDBOX_EXEMPT
+                    | crate::uuid_policy_consts::ENTITLEMENT_KAS_INFO_ALLOW
+            } else {
+                crate::uuid_policy_consts::ENTITLEMENT_NETWORK_CLIENT
+            };
+            vfs.uuid_policy.cache_uuid_entitlements(uuid, mask);
+        }
+    }
     Ok((sig, verified_pages))
 }
 

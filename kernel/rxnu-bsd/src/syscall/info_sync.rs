@@ -774,11 +774,17 @@ impl XnuSyscallRouter {
             SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
                 Ok(crate::rlimit_ledger::available_physical_memory_bytes() as i64)
             }
+            SYS_PROC_UUID_POLICY => {
+                match proc.vfs.uuid_policy.handle_sys_proc_uuid_policy(proc, frame) {
+                    Ok(v) => Ok(v),
+                    Err(Errno::Einval) if is_native => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
             SYS_IOPOLICYSYS
             | SYS_PROCESS_POLICY
             | SYS_KAS_INFO
             | SYS_TELEMETRY
-            | SYS_PROC_UUID_POLICY
             | SYS_SFI_CTL
             | SYS_PROC_TRACE_LOG
             | SYS_NET_QOS_GUIDELINE
