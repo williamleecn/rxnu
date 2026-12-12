@@ -3,6 +3,7 @@
 
 mod acpi;
 mod elf;
+mod nvram_boot;
 mod paging;
 mod uefi_raw;
 
@@ -22,7 +23,7 @@ use uefi_raw::*;
 const KERNEL_STACK_PAGES: usize = 16; // 64 KiB initial BSP high-half stack
 const PT_POOL_FRAMES: usize = 512; // 2 MiB pre-allocated page table pool
 
-const EFI_OS_MEM_KERNEL: u32 = 0x8000_0001;
+pub(crate) const EFI_OS_MEM_KERNEL: u32 = 0x8000_0001;
 const EFI_OS_MEM_PAGETABLES: u32 = 0x8000_0002;
 
 struct EarlySerial;
@@ -76,7 +77,7 @@ unsafe fn inb(port: u16) -> u8 {
     val
 }
 
-unsafe fn alloc_pages_checked(
+pub(crate) unsafe fn alloc_pages_checked(
     bs: *mut EfiBootServices,
     mem_type: u32,
     pages: usize,
@@ -106,7 +107,7 @@ unsafe fn alloc_pages_checked(
     }
 }
 
-unsafe fn read_esp_file(
+pub(crate) unsafe fn read_esp_file(
     bs: *mut EfiBootServices,
     root: *mut EfiFileProtocol,
     path_utf16: &[u16],
@@ -239,7 +240,7 @@ pub unsafe extern "efiapi" fn efi_main(
     let _ = ((*bs).set_watchdog_timer)(0, 0, 0, core::ptr::null());
 
     // 1. Discover ACPI RSDP, PCIe ECAM (MCFG), SMBIOS, and GOP Framebuffer.
-    let platform_tables = discover_platform_tables(system_table);
+    let mut platform_tables = discover_platform_tables(system_table);
     let framebuffer = discover_gop_framebuffer(bs);
     boot_log!(
         "[rxnu-boot] ACPI RSDP=0x{:x}, PCIe ECAM=0x{:x} (bus {}..={}), GOP={}x{}",
@@ -326,6 +327,19 @@ pub unsafe extern "efiapi" fn efi_main(
         }
         None => BootArchiveSlice::EMPTY,
     };
+
+    // Harvest UEFI Runtime Services NVRAM variables & optional `\EFI\RXNU\NVRAM.BIN` into `RXNV` blob
+    if let Some((nvram_phys, nvram_len)) =
+        nvram_boot::harvest_uefi_nvram(bs, system_table, esp_root, EFI_OS_MEM_KERNEL)
+    {
+        platform_tables.apple_device_tree_phys = nvram_phys;
+        platform_tables.apple_device_tree_size = nvram_len;
+        boot_log!(
+            "[rxnu-boot] Harvested UEFI NVRAM handoff table RXNV ({} bytes @ 0x{:x})",
+            nvram_len,
+            nvram_phys
+        );
+    }
     let _ = ((*esp_root).close)(esp_root);
 
     // 3. Parse ELF64 and allocate page-aligned physical memory per PT_LOAD segment.
@@ -378,7 +392,7 @@ pub unsafe extern "efiapi" fn efi_main(
         seg_count += 1;
     }
 
-    // 4. Pre-allocate kernel stack, page-table pool,RustBootInfo page, and memory map scratch buffer.
+    // 4. Pre-allocate kernel stack, page-table pool, RustBootInfo page, and memory map scratch buffer.
     let stack_phys = alloc_pages_checked(bs, EFI_OS_MEM_KERNEL, KERNEL_STACK_PAGES).unwrap();
     core::ptr::write_bytes(stack_phys as *mut u8, 0, KERNEL_STACK_PAGES * 4096);
 

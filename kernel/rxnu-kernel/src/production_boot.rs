@@ -701,7 +701,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v11.0.0 (M60 GA) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v11.1.0 (M61) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -718,6 +718,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     let (_iosurface_node, iosurface_svc) = drv_virtio_gpu::register_iosurface_root_with_service(&registry);
     let _amfi_node = rxnu_bsd::amfi::register_amfi_service(&registry);
     let _syspolicy_node = rxnu_bsd::sandbox::register_syspolicy_service(&registry);
+    let _nvram_node = rxnu_bsd::nvram::register_iodtnvram_service(&registry, ctx.apple_device_tree_bytes());
     init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
 
     let _commpage = MappedCommpage::install_global(

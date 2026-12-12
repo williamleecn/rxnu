@@ -38,9 +38,11 @@ impl XnuSyscallRouter {
                     proc.ruid.store(target, Ordering::Release);
                     proc.euid.store(target, Ordering::Release);
                     proc.suid.store(target, Ordering::Release);
+                    proc.task.set_effective_uid(target);
                     Ok(0)
                 } else if target == cur_ruid || target == cur_suid || target == cur_euid {
                     proc.euid.store(target, Ordering::Release);
+                    proc.task.set_effective_uid(target);
                     Ok(0)
                 } else {
                     Err(Errno::Eperm)
@@ -53,6 +55,7 @@ impl XnuSyscallRouter {
                 let cur_suid = proc.suid.load(Ordering::Acquire);
                 if cur_euid == 0 || target == cur_ruid || target == cur_suid || target == cur_euid {
                     proc.euid.store(target, Ordering::Release);
+                    proc.task.set_effective_uid(target);
                     Ok(0)
                 } else {
                     Err(Errno::Eperm)

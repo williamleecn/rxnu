@@ -52,7 +52,7 @@ pub const LOADED_IMAGE_PROTOCOL_GUID: EfiGuid = EfiGuid {
     data1: 0x5b1b31a1,
     data2: 0x9562,
     data3: 0x11d2,
-    data4: [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+    data4: [0x8e, 0x3f, 00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
 };
 
 pub const SIMPLE_FILE_SYSTEM_PROTOCOL_GUID: EfiGuid = EfiGuid {
@@ -74,6 +74,30 @@ pub const GRAPHICS_OUTPUT_PROTOCOL_GUID: EfiGuid = EfiGuid {
     data2: 0x23dc,
     data3: 0x4a38,
     data4: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
+};
+
+/// Apple Common NVRAM GUID (`7C436110-AB2A-4BBB-A880-FE41995C9F82`, `gAppleNVRAMGuid`).
+pub const APPLE_NVRAM_VARIABLE_GUID: EfiGuid = EfiGuid {
+    data1: 0x7c436110,
+    data2: 0xab2a,
+    data3: 0x4bbb,
+    data4: [0xa8, 0x80, 0xfe, 0x41, 0x99, 0x5c, 0x9f, 0x82],
+};
+
+/// Apple System Boot NVRAM GUID (`40A0DDD2-77F8-4392-B4A3-1E7304206516`, `gAppleSystemVariableGuid`).
+pub const APPLE_SYSTEM_VARIABLE_GUID: EfiGuid = EfiGuid {
+    data1: 0x40a0ddd2,
+    data2: 0x77f8,
+    data3: 0x4392,
+    data4: [0xb4, 0xa3, 0x1e, 0x73, 0x04, 0x20, 0x65, 0x16],
+};
+
+/// Standard UEFI Global Variable GUID (`8BE4DF61-93CA-11D2-AA0D-00E098032B8C`).
+pub const EFI_GLOBAL_VARIABLE_GUID: EfiGuid = EfiGuid {
+    data1: 0x8be4df61,
+    data2: 0x93ca,
+    data3: 0x11d2,
+    data4: [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c],
 };
 
 #[repr(C)]
@@ -132,6 +156,36 @@ pub struct EfiMemoryDescriptor {
     pub virtual_start: EfiVirtualAddress,
     pub number_of_pages: u64,
     pub attribute: u64,
+}
+
+#[repr(C)]
+pub struct EfiRuntimeServices {
+    pub hdr: EfiTableHeader,
+    pub get_time: usize,
+    pub set_time: usize,
+    pub get_wakeup_time: usize,
+    pub set_wakeup_time: usize,
+    pub set_virtual_address_map: usize,
+    pub convert_pointer: usize,
+    pub get_variable: unsafe extern "efiapi" fn(
+        *const u16,
+        *const EfiGuid,
+        *mut u32,
+        *mut usize,
+        *mut u8,
+    ) -> EfiStatus,
+    pub get_next_variable_name: unsafe extern "efiapi" fn(
+        *mut usize,
+        *mut u16,
+        *mut EfiGuid,
+    ) -> EfiStatus,
+    pub set_variable: unsafe extern "efiapi" fn(
+        *const u16,
+        *const EfiGuid,
+        u32,
+        usize,
+        *const u8,
+    ) -> EfiStatus,
 }
 
 #[repr(C)]
@@ -207,7 +261,7 @@ pub struct EfiSystemTable {
     pub con_out: *mut SimpleTextOutputProtocol,
     pub standard_error_handle: EfiHandle,
     pub std_err: *mut SimpleTextOutputProtocol,
-    pub runtime_services: *mut c_void,
+    pub runtime_services: *mut EfiRuntimeServices,
     pub boot_services: *mut EfiBootServices,
     pub number_of_table_entries: usize,
     pub configuration_table: *const EfiConfigurationTable,

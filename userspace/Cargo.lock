@@ -35,6 +35,10 @@ name = "bin-netbox"
 version = "3.0.0"
 
 [[package]]
+name = "bin-nvramctl"
+version = "11.1.0"
+
+[[package]]
 name = "bin-pfctl-lite"
 version = "0.1.0"
 
@@ -91,4 +95,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "11.0.0"
+version = "11.1.0"

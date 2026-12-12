@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rio-kit` — Pure-Rust, zero-`unsafe` modular driver & `IORegistry` framework for RXNU (M3 ABI).
+//! `rio-kit` — Pure-Rust, zero-`unsafe` modular driver & `IORegistry` framework for RXNU (M3..M61 ABI).
 
 extern crate alloc;
 
@@ -126,6 +126,12 @@ pub trait UserClient: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Backs `IOConnectSetCFProperties` (MIG `2821`).
+    fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        let _ = (creds, props);
+        Err(KernReturn::IoUnsupported)
+    }
+
     /// Fast-path Mach Trap `#100` (`iokit_user_client_trap`, up to 6 `u64` args).
     #[allow(clippy::too_many_arguments)]
     fn call_trap(
@@ -233,6 +239,24 @@ pub trait ServiceInstance: Send + Sync + 'static {
 
     fn export_properties(&self, out: &mut PropMap) {
         let _ = out;
+    }
+
+    /// Optional exact property dictionary override matching XNU's `IODTNVRAM::serializeProperties`
+    /// (which omits synthetic `IOClass`/`IORegistryEntryID` keys when enumerating `/options`).
+    fn override_serialized_properties(&self) -> Option<PropMap> {
+        None
+    }
+
+    /// Optional custom single-key lookup (used by `IODTNVRAM::copyProperty` for GUID-prefixed aliases).
+    fn get_single_property(&self, key: &str) -> Option<OsValue> {
+        let _ = key;
+        None
+    }
+
+    /// Backs `IORegistryEntrySetCFProperties` / `IORegistryEntrySetCFProperty` (MIG `2828`).
+    fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        let _ = (creds, props);
+        Err(KernReturn::IoUnsupported)
     }
 
     fn new_user_client(
@@ -352,8 +376,35 @@ impl RegistryEntry {
         map
     }
 
+    /// Returns the user-facing serialized property dictionary (`IORegistryEntryCreateCFProperties`).
+    pub fn snapshot_user_properties(&self) -> PropMap {
+        if let Some(ref svc) = *self.service.lock() {
+            if let Some(custom) = svc.override_serialized_properties() {
+                return custom;
+            }
+        }
+        self.snapshot_properties()
+    }
+
+    /// Queries a single property by key, consulting any service-specific alias resolver first.
+    pub fn lookup_service_property(&self, key: &str) -> Option<OsValue> {
+        if let Some(ref svc) = *self.service.lock() {
+            if let Some(v) = svc.get_single_property(key) {
+                return Some(v);
+            }
+        }
+        self.snapshot_user_properties().get(key).cloned()
+    }
+
+    /// Invokes `ServiceInstance::set_properties` (`IORegistryEntrySetCFProperties`, MIG `2828`).
+    pub fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        let guard = self.service.lock();
+        let svc = guard.as_ref().ok_or(KernReturn::IoUnsupported)?;
+        svc.set_properties(creds, props)
+    }
+
     pub fn serialize_properties_binary(&self) -> Result<Vec<u8>, KernReturn> {
-        let val = self.snapshot_properties().into_os_value();
+        let val = self.snapshot_user_properties().into_os_value();
         encode_binary(&val).map_err(|_| KernReturn::Failure)
     }
 

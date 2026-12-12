@@ -22,6 +22,7 @@ members = [
     "bin-pfctl-lite",
     "bin-ktrace-lite",
     "bin-shmregionctl",
+    "bin-nvramctl",
 ]
 
 [profile.release]

@@ -1,11 +1,12 @@
-//! Stage M38 (`v6.3.0`) — Complete `IORegistry` Mach MIG (`2800..2890`) Server Routines
-//! (`xnu/osfmk/device/device.defs` & `xnu/iokit/Kernel/IOUserClient.cpp`), powering unmodified Apple
-//! `/usr/sbin/ioreg`, `/usr/sbin/diskutil`, `diskarbitrationd`, and `IOSurface.framework`.
+//! Stage M38 (`v6.3.0`) .. Stage M61 (`v11.1.0`) — Complete `IORegistry` Mach MIG (`2800..2890`)
+//! Server Routines (`xnu/osfmk/device/device.defs` & `xnu/iokit/Kernel/IOUserClient.cpp`), powering
+//! unmodified Apple `/usr/sbin/ioreg`, `/usr/sbin/diskutil`, `diskarbitrationd`, `/usr/sbin/nvram`,
+//! and `IOSurface.framework`.
 
 use super::*;
 use alloc::format;
 use alloc::string::String;
-use rxnu_osserialize::{encode_binary, OsValue};
+use rxnu_osserialize::{encode_base64, encode_binary, OsValue};
 
 fn encode_xml_body(v: &OsValue, out: &mut String) {
     match v {
@@ -14,8 +15,9 @@ fn encode_xml_body(v: &OsValue, out: &mut String) {
         OsValue::Number { value, .. } => out.push_str(&format!("<integer>{}</integer>", value)),
         OsValue::Str(s) | OsValue::Symbol(s) => out.push_str(&format!("<string>{}</string>", s)),
         OsValue::Data(b) => {
-            out.push_str("<data></data>");
-            let _ = b;
+            out.push_str("<data>");
+            out.push_str(&encode_base64(b));
+            out.push_str("</data>");
         }
         OsValue::Array(items) | OsValue::Set(items) => {
             out.push_str("<array>");
@@ -191,16 +193,11 @@ fn lookup_registry_entry(
     let KernelObject::IoService(ref k_svc) = *port.kobject() else {
         return Err(KernReturn::InvalidRight);
     };
-    k_svc
+    let entry_ref = k_svc
         .as_any()
         .downcast_ref::<RegistryEntry>()
-        .map(|_| {
-            // Clone Arc via downcast_arc equivalent: look up by entry_id or clone from RegistryEntry::arc_self!
-            k_svc
-        })
         .ok_or(KernReturn::InvalidRight)?;
-    let entry_ref = k_svc.as_any().downcast_ref::<RegistryEntry>().unwrap();
-    Ok(entry_ref.upgrade_self().ok_or(KernReturn::InvalidRight)?)
+    entry_ref.upgrade_self().ok_or(KernReturn::InvalidRight)
 }
 
 fn build_registry_path(entry: &RegistryEntry, plane: &str) -> String {
@@ -256,15 +253,15 @@ fn lookup_single_property(
     recursive: bool,
     parents: bool,
 ) -> Option<OsValue> {
-    if let Some(v) = entry.snapshot_properties().get(prop_name) {
-        return Some(v.clone());
+    if let Some(v) = entry.lookup_service_property(prop_name) {
+        return Some(v);
     }
     if recursive {
         if parents {
             let mut cur = entry.parent();
             while let Some(p) = cur {
-                if let Some(v) = p.snapshot_properties().get(prop_name) {
-                    return Some(v.clone());
+                if let Some(v) = p.lookup_service_property(prop_name) {
+                    return Some(v);
                 }
                 cur = p.parent();
             }
@@ -438,12 +435,20 @@ impl IokitMigServer {
             // `2811`: `io_registry_entry_get_properties` (XML OOL)
             2811 => (|| {
                 let entry = lookup_registry_entry(task, req_hdr.msgh_remote_port)?;
-                let mut xml = encode_xml(&entry.snapshot_properties().into_os_value()).into_bytes();
+                let mut xml =
+                    encode_xml(&entry.snapshot_user_properties().into_os_value()).into_bytes();
                 xml.push(0);
                 let len = xml.len() as u32;
                 let ool_va = task.vm.lock().map_ool_readonly(Arc::new(xml))?;
                 Ok(encode_apple_ool_only_reply(req_hdr, ool_va, len))
             })(),
+
+            // `2812`: `io_registry_entry_get_property_bytes`
+            2812 => self.srv_2812_get_property_bytes(task, req_hdr, body),
+            // `2821`: `io_connect_set_properties`
+            2821 => self.srv_2821_connect_set_properties(task, req_hdr, body),
+            // `2828`: `io_registry_entry_set_properties` (`IORegistryEntrySetCFProperties` / `IODTNVRAM`)
+            2828 => self.srv_2828_registry_entry_set_properties(task, req_hdr, body),
 
             // `2813`: `io_registry_entry_get_child_iterator`
             2813 => (|| {
@@ -604,7 +609,6 @@ impl IokitMigServer {
             })(),
 
             // `2856`: `io_service_get_state(out state: u64, out busy_state: u32, out accum_busy: u64)`
-            // `kIOServiceRegisteredState (2) | kIOServiceMatchedState (4) = 6`
             2856 => {
                 let mut out = Vec::with_capacity(64);
                 MachMsgHeaderWire {
@@ -618,10 +622,9 @@ impl IokitMigServer {
                 .encode(&mut out);
                 out.extend_from_slice(&NDR_RECORD_X86_64);
                 out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-                // Apple Mach MIG `#pragma pack(4)` layout: `Head(24) + NDR(8) + RetCode(4) + state(8) + busy(4) + accum(8) = 56B`!
-                out.extend_from_slice(&6u64.to_le_bytes()); // kIOServiceRegisteredState(2) | kIOServiceMatchedState(4)
-                out.extend_from_slice(&0u32.to_le_bytes()); // busy_state = 0
-                out.extend_from_slice(&0u64.to_le_bytes()); // accumulated_busy_time = 0
+                out.extend_from_slice(&6u64.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&0u64.to_le_bytes());
                 finalize_mach_msg_size(&mut out);
                 Ok(out)
             }
@@ -637,7 +640,8 @@ impl IokitMigServer {
                 let sup = match cls.as_str() {
                     "IOMedia" | "IOBlockStorageDriver" | "IOPartitionScheme" => "IOStorage",
                     "AppleGUIDPartitionScheme" => "IOPartitionScheme",
-                    "IOStorage" | "IOBlockStorageDevice" | "IOPCIDevice" | "IOSurfaceRoot" => "IOService",
+                    "IOStorage" | "IOBlockStorageDevice" | "IOPCIDevice" | "IOSurfaceRoot"
+                    | "IODTNVRAM" => "IOService",
                     "IOService" => "IORegistryEntry",
                     "IORegistryEntry" | "IOIterator" => "OSObject",
                     "" => "IOService",
@@ -648,20 +652,12 @@ impl IokitMigServer {
             2861 => Ok(encode_mig_cstring_reply(req_hdr, "com.apple.kernel.iokit", 128)),
 
             // `2868`: `io_service_add_notification_64` (inband XML), `2870`: OOL, `2884`: binary inband
-            // Used by `diskarbitrationd` (`IOServiceAddMatchingNotification(..., IOServiceMatching("IOMedia"))`)
-            // and `/usr/sbin/diskutil`!
             2868 | 2870 | 2884 => (|| {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 let mut is_ool_2870 = false;
                 let mut ool_desc_opt = None;
                 if req_hdr.is_complex() {
                     let dcnt = r.read_u32()?;
-                    for _ in 0..dcnt {
-                        let peek = r.read_bytes(16);
-                        // Note: port descriptor is 12B (`type = 0` at byte 11), OOL descriptor is 16B (`type = 1` at byte 11)!
-                        let _ = peek;
-                    }
-                    // Reset reader past descriptors accurately:
                     let mut pos = MachMsgHeaderWire::SIZE + 4;
                     for _ in 0..dcnt {
                         if pos + 12 > body.len() {
@@ -670,7 +666,8 @@ impl IokitMigServer {
                         let dtype = body[pos + 11];
                         if dtype == 1 {
                             is_ool_2870 = true;
-                            ool_desc_opt = Some(MachOolDescriptor64Wire::decode(&body[pos..pos + 16])?);
+                            ool_desc_opt =
+                                Some(MachOolDescriptor64Wire::decode(&body[pos..pos + 16])?);
                             pos += 16;
                         } else {
                             pos += 12;
@@ -689,7 +686,10 @@ impl IokitMigServer {
                     decode_auto(raw).ok()
                 } else if is_ool_2870 {
                     if let Some(ool) = ool_desc_opt {
-                        let raw = task.vm.lock().acquire_ool_input(ool.address, ool.size as usize)?;
+                        let raw = task
+                            .vm
+                            .lock()
+                            .acquire_ool_input(ool.address, ool.size as usize)?;
                         decode_auto(&raw).ok()
                     } else {
                         None
@@ -744,7 +744,19 @@ impl IokitMigServer {
             })(),
 
             // `2887`: `io_device_tree_entry_exists_with_name`
-            2887 => Ok(encode_mig_u32_reply(req_hdr, 0)),
+            2887 => (|| {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                let exists = if r.skip_ndr().is_ok() {
+                    if let Ok(nm) = read_mig_cstring(&mut r, 128) {
+                        resolve_entry_by_path(self.registry.root(), &nm).is_some()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                Ok(encode_mig_u32_reply(req_hdr, u32::from(exists)))
+            })(),
 
             // `2873`: `io_service_get_matching_service` (XML), `2880`: `io_service_get_matching_service_bin`
             2873 | 2880 => (|| {

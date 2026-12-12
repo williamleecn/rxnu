@@ -50,6 +50,7 @@ mod core_mach_mig;
 pub mod exc_mig;
 mod host_pset_mig;
 mod launchd_mach_mig;
+mod nvram_mig;
 mod registry_mig;
 
 pub use consts::*;
@@ -401,10 +402,11 @@ impl IokitMigServer {
             .downcast_ref::<RegistryEntry>()
             .ok_or(KernReturn::InvalidRight)?;
 
+        let eff_uid = task.effective_uid();
         let creds = TaskCredentials {
             pid: task.pid,
-            uid: task.uid,
-            is_root: task.uid == 0,
+            uid: eff_uid,
+            is_root: eff_uid == 0,
         };
         let client_port = entry.open_user_client(&creds, connect_type, init_props.as_ref())?;
         let conn_name = task.ipc.lock().insert_send_right(client_port)?;

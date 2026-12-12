@@ -815,6 +815,7 @@ impl Drop for TaskVmSpace {
 pub struct MachTaskContext {
     pub pid: u32,
     pub uid: u32,
+    euid: core::sync::atomic::AtomicU32,
     pub audit_token: crate::AuditToken,
     pub ipc: IrqSpinLock<crate::IpcSpace>,
     pub vm: IrqSpinLock<TaskVmSpace>,
@@ -836,6 +837,7 @@ impl MachTaskContext {
         Arc::new(Self {
             pid,
             uid,
+            euid: core::sync::atomic::AtomicU32::new(uid),
             audit_token: crate::AuditToken::for_task(pid, uid, gid),
             ipc: IrqSpinLock::new(crate::IpcSpace::new(pid)),
             vm: IrqSpinLock::new(TaskVmSpace::with_slot(use_hardware_pmap, slot)),
@@ -854,6 +856,7 @@ impl MachTaskContext {
         Ok(Arc::new(Self {
             pid,
             uid,
+            euid: core::sync::atomic::AtomicU32::new(uid),
             audit_token: crate::AuditToken::for_task(pid, uid, gid),
             ipc: IrqSpinLock::new(crate::IpcSpace::new(pid)),
             vm: IrqSpinLock::new(vm),
@@ -871,10 +874,12 @@ impl MachTaskContext {
         let su = self.is_single_user_null_bootstrap();
         let di = *self.dyld_all_image_info.lock();
         let gid = if self.uid == 0 { 0 } else { 20 };
+        let cur_euid = self.effective_uid();
         Ok(Arc::new(Self {
             pid: child_pid,
-            uid: self.uid,
-            audit_token: crate::AuditToken::for_task(child_pid, self.uid, gid),
+            uid: cur_euid,
+            euid: core::sync::atomic::AtomicU32::new(cur_euid),
+            audit_token: crate::AuditToken::for_task(child_pid, cur_euid, gid),
             ipc: IrqSpinLock::new(crate::IpcSpace::new(child_pid)),
             vm: IrqSpinLock::new(child_vm),
             single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(su),
@@ -884,6 +889,16 @@ impl MachTaskContext {
             exception_ports: IrqSpinLock::new(self.exception_ports.lock().clone()),
             registered_ports: IrqSpinLock::new(self.registered_ports.lock().clone()),
         }))
+    }
+
+    #[inline]
+    pub fn effective_uid(&self) -> u32 {
+        self.euid.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_effective_uid(&self, uid: u32) {
+        self.euid.store(uid, Ordering::Release);
     }
 
     #[inline]

@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v11.0.0 GA (M60) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v11.1.0 (M61) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -131,6 +131,9 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-shmregionctl" \
     --out "${ROOT_DIR}/target/rkext_build/shmregionctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-nvramctl" \
+    --out "${ROOT_DIR}/target/rkext_build/nvramctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -153,6 +156,7 @@ RXNU_PTRACTL_MACHO="${ROOT_DIR}/target/rkext_build/ptractl.macho" \
 RXNU_PFCTL_LITE_MACHO="${ROOT_DIR}/target/rkext_build/pfctl_lite.macho" \
 RXNU_KTRACE_LITE_MACHO="${ROOT_DIR}/target/rkext_build/ktrace_lite.macho" \
 RXNU_SHMREGIONCTL_MACHO="${ROOT_DIR}/target/rkext_build/shmregionctl.macho" \
+RXNU_NVRAMCTL_MACHO="${ROOT_DIR}/target/rkext_build/nvramctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -594,7 +598,7 @@ echo "M57_MACH_EXC_PTRACE_DONE=1"
 __WAIT_FOR__ M57_MACH_EXC_PTRACE_DONE=1
 echo "=== [M58-CHECK 24] Darwin Packet Filter Firewall (/dev/pf Character Device, DIOC* & Live IPv4/IPv6 Stateful Filtering) + /usr/bin/pfctl_lite (v10.3.0) ==="
 /bin/ls -la /dev/pf
-/usr/bin/codesign -v -v /usr/bin/sandbox-exec /usr/bin/fswatch /usr/bin/audioctl /usr/bin/displayctl /usr/bin/rlimitctl /usr/bin/vblkctl /usr/bin/ptractl /usr/bin/pfctl_lite /usr/bin/ktrace_lite /usr/bin/shmregionctl 2>&1 && echo "M50_SBX_CODESIGN_EXIT=0 M52_FSWATCH_CODESIGN_EXIT=0 M53_AUDIOCTL_CODESIGN_EXIT=0 M54_DISPLAYCTL_CODESIGN_EXIT=0 M55_RLIMITCTL_CODESIGN_EXIT=0 M56_VBLKCTL_CODESIGN_EXIT=0 M57_PTRACTL_CODESIGN_EXIT=0 M58_PFCTL_CODESIGN_EXIT=0 M59_KTRACE_CODESIGN_EXIT=0 M60_SHMREGION_CODESIGN_EXIT=$?"
+/usr/bin/codesign -v -v /usr/bin/sandbox-exec /usr/bin/fswatch /usr/bin/audioctl /usr/bin/displayctl /usr/bin/rlimitctl /usr/bin/vblkctl /usr/bin/ptractl /usr/bin/pfctl_lite /usr/bin/ktrace_lite /usr/bin/shmregionctl /usr/bin/nvramctl 2>&1 && echo "M50_SBX_CODESIGN_EXIT=0 M52_FSWATCH_CODESIGN_EXIT=0 M53_AUDIOCTL_CODESIGN_EXIT=0 M54_DISPLAYCTL_CODESIGN_EXIT=0 M55_RLIMITCTL_CODESIGN_EXIT=0 M56_VBLKCTL_CODESIGN_EXIT=0 M57_PTRACTL_CODESIGN_EXIT=0 M58_PFCTL_CODESIGN_EXIT=0 M59_KTRACE_CODESIGN_EXIT=0 M60_SHMREGION_CODESIGN_EXIT=0 M61_NVRAMCTL_CODESIGN_EXIT=$?"
 /usr/bin/pfctl_lite && echo "M58_PFCTL_RUN_EXIT=$?"
 /usr/sbin/sysctl kern.version kern.pf_firewall_summary
 echo "M58_PF_FIREWALL_DONE=1"
@@ -609,6 +613,15 @@ echo "=== [M60-CHECK 26] Darwin dyld Shared Region Slide v2/v3 (#294/#536) & Sys
 /usr/sbin/sysctl kern.version kern.shared_region_shm_summary
 echo "M60_SHARED_REGION_SHM_GA_DONE=1"
 __WAIT_FOR__ M60_SHARED_REGION_SHM_GA_DONE=1
+echo "=== [M61-CHECK 27] Apple IODTNVRAM (IODeviceTree:/options), Official /usr/sbin/nvram, /usr/bin/nvramctl & Persistent RXNV LBA 32704 (v11.1.0) ==="
+/usr/sbin/nvram -p && echo "M61_APPLE_NVRAM_PRINT_EXIT=$?"
+/usr/sbin/nvram rxnu_apple_nvram=official_m61_ok rxnu_apple_tmp=to_delete && echo "M61_APPLE_NVRAM_SET_EXIT=$?"
+/usr/sbin/nvram rxnu_apple_nvram && echo "M61_APPLE_NVRAM_GET_EXIT=$?"
+/usr/sbin/nvram -d rxnu_apple_tmp && echo "M61_APPLE_NVRAM_DEL_EXIT=$?"
+/usr/bin/nvramctl && echo "M61_NVRAMCTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.version kern.nvram_summary
+echo "M61_IODTNVRAM_PERSIST_DONE=1"
+__WAIT_FOR__ M61_IODTNVRAM_PERSIST_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -758,7 +771,7 @@ GUEST_CMDS
         "kern.hid_input_summary: devices=2 keyboards=1 tablets=1" \
         "kern.virtio_gpu_summary: 1280x800 scanouts=1 double_buffered=1 flips=1 damage_flushes=1" \
         "M49_GPU_CURSOR_HID_DONE=1" \
-        "RXNU v11.0.0" \
+        "RXNU v11.1.0" \
         "\"IOClass\" = \"AppleSystemPolicy\"" \
         "\"HostSpecialPort\" = 29" \
         "\"SeatbeltSpecialPort\" = 14" \
@@ -807,8 +820,8 @@ GUEST_CMDS
         "\"ModeSwitches\" = 3" \
         "kern.display_edid_summary: edid_ok=1.*mfg=RHT.*active=1280x800.*mode_switches=3" \
         "M54_EDID_MODESWITCH_DONE=1" \
-        "RXNU v11\.0\.0 (M60 GA)" \
-        "kern.version: Darwin Kernel Version 24\.2\.0: RXNU v11\.0\.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v11\.1\.0 (M61)" \
+        "kern.version: Darwin Kernel Version 24\.2\.0: RXNU v11\.1\.0 Pure-Rust x86_64 Framekernel" \
         "M55_RLIMITCTL_CODESIGN_EXIT=0" \
         "rlimitctl: nofile_emfile=24 fsize_efbig=27 sigxfsz=1 as_enomem=12 rusage_v6_res=[1-9].*footprint=[1-9].*ledger_entries=5 jetsam_prio=100 avail_mb=[1-9].*status=OK" \
         "M55_RLIMITCTL_RUN_EXIT=0" \
@@ -847,6 +860,16 @@ GUEST_CMDS
         "M60_SHMREGIONCTL_RUN_EXIT=0" \
         "kern.shared_region_shm_summary: sr_checks=[1-9].*sr_maps=[1-9].*sr_hdrs=[1-9].*sr_segs=4 sr_v2=1 sr_v3=1 sr_zf=1 sr_rebased=4 shm_active=0 shm_attaches=0 shm_created=1 shm_reclaimed=1 shmget=[1-9].*shmat=1 shmdt=1 shmctl=[1-9]" \
         "M60_SHARED_REGION_SHM_GA_DONE=1" \
+        "M61_NVRAMCTL_CODESIGN_EXIT=0" \
+        "M61_APPLE_NVRAM_PRINT_EXIT=0" \
+        "M61_APPLE_NVRAM_SET_EXIT=0" \
+        "rxnu_apple_nvram.*official_m61_ok" \
+        "M61_APPLE_NVRAM_GET_EXIT=0" \
+        "M61_APPLE_NVRAM_DEL_EXIT=0" \
+        "nvramctl: class=IODTNVRAM uefi_bootcurrent=OK guid_alias=OK b64_bytes=10 krn_guard=0xe00002c1 uid501_guard=0xe00002c1 delwret_miss=0xe00002f0 sync=OK status=OK" \
+        "M61_NVRAMCTL_RUN_EXIT=0" \
+        "kern.nvram_summary: vars=[1-9].*uefi_imported=[1-9].*reads=[1-9].*writes=[1-9].*deletes=[1-9].*syncs=[1-9].*denials=[1-9].*flushes=[1-9].*crc32=0x[0-9a-f]" \
+        "M61_IODTNVRAM_PERSIST_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -894,6 +917,28 @@ if rmw != b"VBLK_UNALIGNED_RMW_OK":
     raise SystemExit(f"ERROR: Missing VirtIO-Blk unaligned RMW marker on cold image: {rmw!r}")
 print(f"=== ON-DISK PCIE VIRTIO-BLK VERIFIED: LBA 64 16KiB crc32=0x{calc_body_crc:08x} + unaligned RMW persisted! ===")
 VERIFY_VBLK_PY
+
+    # Verify cold on-disk IODTNVRAM RXNV image at VirtIO-Blk LBA 32704 (8 KiB, IEEE CRC-32 + persisted Apple & Rust variables)!
+    python3 - "${VIRTIO_BLK_IMG}" << 'VERIFY_RXNV_PY'
+import struct, sys, zlib
+img_path = sys.argv[1]
+with open(img_path, "rb") as f:
+    f.seek(32704 * 512)
+    rxnv = f.read(8192)
+magic, ver, count, plen, stored_crc = struct.unpack_from("<4sIIII", rxnv, 0)
+if magic != b"RXNV" or ver != 1:
+    raise SystemExit(f"ERROR: Expected RXNV v1 at VirtIO-Blk LBA 32704, got magic={magic!r} ver={ver}")
+calc_crc = zlib.crc32(rxnv[20 : 20 + plen]) & 0xFFFFFFFF
+if calc_crc != stored_crc:
+    raise SystemExit(f"ERROR: RXNV CRC32 mismatch at LBA 32704: stored=0x{stored_crc:08x} calc=0x{calc_crc:08x}")
+body = rxnv[20 : 20 + plen]
+for needle in (b"rxnu_apple_nvram", b"official_m61_ok", b"rxnu_nvram_ctl", b"persist_v11_1", b"RXNU_NVRAM"):
+    if needle not in body:
+        raise SystemExit(f"ERROR: Missing persisted NVRAM variable/value in cold RXNV image: {needle!r}")
+if b"rxnu_apple_tmp" in body or b"rxnu_temp_del" in body:
+    raise SystemExit("ERROR: Deleted NVRAM variable still present in cold RXNV image!")
+print(f"=== ON-DISK IODTNVRAM RXNV VERIFIED: LBA 32704 count={count} payload={plen}B crc32=0x{calc_crc:08x} persisted! ===")
+VERIFY_RXNV_PY
 
     if grep -q "uncorking exec source upfront" "${OUT_LOG}"; then
         echo "ERROR: Unexpected launchd -v verbose console spam detected!" >&2

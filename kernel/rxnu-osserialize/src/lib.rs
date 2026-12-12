@@ -2,7 +2,8 @@
 #![forbid(unsafe_code)]
 
 //! Pure-Rust, zero-`unsafe` encoder and decoder for Apple XNU's `OSSerializeBinary` (`0x000000D3`)
-//! and XML property dictionaries (`IOCFSerialize` / `OSUnserializeBinary`).
+//! and XML property dictionaries (`IOCFSerialize` / `OSUnserializeBinary`), including RFC 4648
+//! Base64 `<data>` support for `IODTNVRAM` / `/usr/sbin/nvram`.
 //!
 //! Verified byte-for-byte against `xnu/libkern/libkern/OSSerializeBinary.h` and `OSSerializeBinary.cpp`.
 
@@ -111,12 +112,33 @@ impl PropMap {
         }
     }
 
+    pub fn remove(&mut self, key: &str) -> Option<OsValue> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        Some(self.entries.remove(pos).1)
+    }
+
     pub fn get(&self, key: &str) -> Option<&OsValue> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.entries.iter().any(|(k, _)| k == key)
+    }
+
     pub fn entries(&self) -> &[(String, OsValue)] {
         &self.entries
+    }
+
+    pub fn into_entries(self) -> Vec<(String, OsValue)> {
+        self.entries
     }
 
     pub fn into_os_value(self) -> OsValue {
@@ -146,6 +168,71 @@ pub enum SerializeError {
 
 /// Maximum recursion depth allowed by `decode_xml_subset` to prevent untrusted XML stack exhaustion.
 pub const MAX_XML_DEPTH: usize = 32;
+
+/// Encodes `bytes` into standard RFC 4648 Base64 for Apple `<data>` XML plists.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        out.push(B64[((n >> 18) & 0x3F) as usize] as char);
+        out.push(B64[((n >> 12) & 0x3F) as usize] as char);
+        out.push(B64[((n >> 6) & 0x3F) as usize] as char);
+        out.push(B64[(n & 0x3F) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = (bytes[i] as u32) << 16;
+        out.push(B64[((n >> 18) & 0x3F) as usize] as char);
+        out.push(B64[((n >> 12) & 0x3F) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+        out.push(B64[((n >> 18) & 0x3F) as usize] as char);
+        out.push(B64[((n >> 12) & 0x3F) as usize] as char);
+        out.push(B64[((n >> 6) & 0x3F) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+/// Decodes RFC 4648 Base64 (ignoring ASCII whitespace inside `<data>...</data>`) into raw bytes.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, SerializeError> {
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    let mut saw_pad = false;
+    for b in input.bytes() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if b == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return Err(SerializeError::MalformedXml);
+        }
+        let val: u32 = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(SerializeError::MalformedXml),
+        };
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
 
 fn push_u32_le(buf: &mut Vec<u8>, word: u32) {
     buf.extend_from_slice(&word.to_le_bytes());
@@ -537,7 +624,7 @@ fn attach_completed_value(
     }
 }
 
-/// Compact XML plist subset parser supporting `<dict>`, `<array>`, `<key>`, `<string>`, `<integer>`, `<true/>`, `<false/>`.
+/// Compact XML plist subset parser supporting `<dict>`, `<array>`, `<key>`, `<string>`, `<data>`, `<integer>`, `<true/>`, `<false/>`.
 pub fn decode_xml_subset(mut src: &str) -> Result<OsValue, SerializeError> {
     src = src.trim();
     while let Some(rest) = src.strip_prefix("<?") {
@@ -577,6 +664,9 @@ fn parse_xml_element(mut s: &str, depth: usize) -> Result<(OsValue, &str), Seria
     if let Some(rest) = s.strip_prefix("<string/>") {
         return Ok((OsValue::Str(String::new()), rest));
     }
+    if let Some(rest) = s.strip_prefix("<data/>") {
+        return Ok((OsValue::Data(Vec::new()), rest));
+    }
     if let Some(rest) = s.strip_prefix("<dict>") {
         let mut cur = rest.trim_start();
         let mut entries = Vec::new();
@@ -608,6 +698,11 @@ fn parse_xml_element(mut s: &str, depth: usize) -> Result<(OsValue, &str), Seria
     if let Some(rest) = s.strip_prefix("<string>") {
         let end = rest.find("</string>").ok_or(SerializeError::MalformedXml)?;
         return Ok((OsValue::Str(rest[..end].to_string()), &rest[end + 9..]));
+    }
+    if let Some(rest) = s.strip_prefix("<data>") {
+        let end = rest.find("</data>").ok_or(SerializeError::MalformedXml)?;
+        let decoded = decode_base64(&rest[..end])?;
+        return Ok((OsValue::Data(decoded), &rest[end + 7..]));
     }
     if let Some(rest) = s.strip_prefix("<integer") {
         let gt = rest.find('>').ok_or(SerializeError::MalformedXml)?;

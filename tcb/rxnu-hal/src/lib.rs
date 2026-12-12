@@ -1,6 +1,6 @@
 #![cfg_attr(all(target_arch = "x86_64", target_os = "none"), no_std)]
 
-//! `rxnu-hal` — Minimal Trusted Computing Base (Framekernel OSTD layer) for RXNU (`x86_64`, `v9.0.0` GA).
+//! `rxnu-hal` — Minimal Trusted Computing Base (Framekernel OSTD layer) for RXNU (`x86_64`, `v11.1.0` M61).
 
 extern crate alloc;
 
@@ -71,6 +71,22 @@ impl HalContext {
             )
         })
     }
+
+    /// Returns a safe read-only byte slice of the UEFI-harvested `RXNV` NVRAM / Apple DeviceTree blob if present.
+    pub fn apple_device_tree_bytes(&self) -> Option<&'static [u8]> {
+        let phys = self.boot_info.platform.apple_device_tree_phys;
+        let sz = self.boot_info.platform.apple_device_tree_size as u64;
+        if phys == 0 || sz == 0 {
+            return None;
+        }
+        let end = phys.checked_add(sz)?;
+        if end > self.boot_info.phys_direct_map_limit {
+            return None;
+        }
+        Some(unsafe {
+            core::slice::from_raw_parts((PHYS_DIRECT_MAP_BASE + phys) as *const u8, sz as usize)
+        })
+    }
 }
 
 /// Helper logger exported to dynamically loaded `.rkext` modules via the symbol allowlist.
@@ -92,7 +108,7 @@ pub fn bootstrap_and_enter(
 ) -> ! {
     console::init_serial();
     kprintln!("================================================================");
-    kprintln!(" RXNU (x86_64) Framekernel -- v9.0.0 GA (M50) TCB Bootstrap (`rxnu-hal`)");
+    kprintln!(" RXNU (x86_64) Framekernel -- v11.1.0 (M61) TCB Bootstrap (`rxnu-hal`)");
     kprintln!("================================================================");
 
     if !boot_info.is_valid() {

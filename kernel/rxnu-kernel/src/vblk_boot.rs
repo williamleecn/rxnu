@@ -9,6 +9,8 @@ use alloc::sync::Arc;
 use bus_pcie::PciBus;
 use drv_virtio_blk::{VirtioBlkDevice, VirtioBlkDriver};
 use rio_kit::{BusManager, IoRegistry};
+use rxnu_bsd::nvram::{import_persisted_nvram_image, register_nvram_persist_hook};
+use rxnu_bsd::nvram_consts::{RXNV_DISK_BYTES, RXNV_DISK_LBA, RXNV_MAGIC};
 use rxnu_bsd::vfs::{
     disk_dev::register_virtio_blk_iostorage_hierarchy, register_hw_vblk_summary_hook, RamFs,
 };
@@ -18,6 +20,20 @@ use rxnu_hal::sync::IrqSpinLock;
 use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice};
 
 static PROD_VBLK_STATE: IrqSpinLock<Option<Arc<VirtioBlkDevice>>> = IrqSpinLock::new(None);
+
+fn prod_nvram_vblk_persist_hook(block: &[u8]) -> bool {
+    if block.len() != RXNV_DISK_BYTES {
+        return false;
+    }
+    let opt = PROD_VBLK_STATE.lock().clone();
+    let Some(ctrl) = opt else {
+        return false;
+    };
+    if ctrl.total_sectors() < RXNV_DISK_LBA + 16 {
+        return false;
+    }
+    ctrl.write_sectors(RXNV_DISK_LBA, block).is_ok() && ctrl.flush().is_ok()
+}
 
 fn prod_hw_vblk_summary_hook() -> String {
     let opt = PROD_VBLK_STATE.lock().clone();
@@ -91,7 +107,16 @@ pub(crate) fn init_virtio_blk_storage_subsystem(
                 part_lbas,
                 fsts
             );
+            if t.capacity_sectors >= RXNV_DISK_LBA + 16 {
+                let mut nv_buf = alloc::vec![0u8; RXNV_DISK_BYTES];
+                if ctrl.read_sectors(RXNV_DISK_LBA, &mut nv_buf).is_ok()
+                    && nv_buf[0..4] == RXNV_MAGIC
+                {
+                    let _ = import_persisted_nvram_image(&nv_buf);
+                }
+            }
             *PROD_VBLK_STATE.lock() = Some(ctrl);
+            register_nvram_persist_hook(Some(prod_nvram_vblk_persist_hook));
         }
     }
     register_hw_vblk_summary_hook(Some(prod_hw_vblk_summary_hook));
