@@ -109,6 +109,7 @@ pub enum VfsEntry {
     FsEventsClone(Arc<super::fsevents::FsEventsWatcher>),
     AudioDsp,
     DisplayControl,
+    PacketFilter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -363,6 +363,14 @@ impl NetStack {
         } else {
             1
         };
+        let pf_ifn: &[u8] = if if_idx == 2 { b"en0" } else { b"lo0" };
+        if self.pf.is_running() {
+            let (sp, dp) = crate::pf::extract_pf_l4_ports(IPPROTO_ICMPV6, payload);
+            let now_us = self.inner.lock().clock_us;
+            if self.pf.evaluate_ipv6(PF_OUT, pf_ifn, IPPROTO_ICMPV6, dst6.addr, sp, dst6.addr, dp, 40 + payload.len(), now_us) == PF_DROP {
+                return Err(NetError::PacketFiltered);
+            }
+        }
 
         if payload[0] == ICMP6_ECHO_REQUEST && is_local_v6 {
             let mut reply = payload.to_vec();
@@ -376,6 +384,13 @@ impl NetStack {
             let mut from6 = dst6;
             if from6.scope_id == 0 && from6.addr[0] == 0xFE {
                 from6.scope_id = if_idx;
+            }
+            if self.pf.is_running() {
+                let (sp, dp) = crate::pf::extract_pf_l4_ports(IPPROTO_ICMPV6, &reply);
+                let now_us = self.inner.lock().clock_us;
+                if self.pf.evaluate_ipv6(PF_IN, pf_ifn, IPPROTO_ICMPV6, dst6.addr, sp, dst6.addr, dp, 40 + reply.len(), now_us) == PF_DROP {
+                    return Ok(payload.len());
+                }
             }
             let mut g = self.inner.lock();
             g.packets_routed += 2;

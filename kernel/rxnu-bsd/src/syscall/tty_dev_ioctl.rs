@@ -24,6 +24,9 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.oslog.handle_ioctl(proc, cmd, arg_uptr);
     }
+    if proc.fds.lock().is_pf_device_fd(fd) {
+        return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
+    }
     if proc.fds.lock().is_display_control_fd(fd) && (cmd & 0xFF00) == 0x4400 {
         return proc
             .vfs

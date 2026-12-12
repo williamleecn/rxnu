@@ -479,7 +479,7 @@ impl NetStack {
                 } else {
                     g.local_ip
                 };
-                Self::route_ipv4_locked(&mut g, src_ip, dst.ip, IPPROTO_ICMP, &icmp_pkt)?;
+                Self::route_ipv4_locked(&self.pf, &mut g, src_ip, dst.ip, IPPROTO_ICMP, &icmp_pkt)?;
                 Ok(payload.len())
             }
             SocketProtoKind::TcpOrUdp => Err(NetError::BadSockType),

@@ -1,0 +1,94 @@
+//! Production Staged Pure-Rust Darwin `MH_EXECUTE | MH_PIE` Utilities & AMFI Pre-Warm Helper.
+//! Extracted from `production_boot.rs` so `production_boot.rs` stays well below 900 lines under Rule 2.
+
+use rxnu_bsd::vfs::RamFs;
+
+const STAGED_CODESIGN_ALLOCATE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/codesign_allocate.macho"));
+const STAGED_VM_STAT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vm_stat.macho"));
+const STAGED_XATTR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/xattr.macho"));
+const STAGED_SANDBOX_EXEC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sandbox_exec.macho"));
+const STAGED_FSWATCH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fswatch.macho"));
+const STAGED_AUDIOCTL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/audioctl.macho"));
+const STAGED_DISPLAYCTL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/displayctl.macho"));
+const STAGED_RLIMITCTL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rlimitctl.macho"));
+const STAGED_VBLKCTL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vblkctl.macho"));
+const STAGED_PTRACTL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ptractl.macho"));
+const STAGED_PFCTL_LITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pfctl_lite.macho"));
+
+pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
+    if !STAGED_CODESIGN_ALLOCATE.is_empty() {
+        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
+            vfs,
+            "/usr/bin/codesign_allocate",
+            STAGED_CODESIGN_ALLOCATE,
+            "com.apple.codesign_allocate",
+        );
+    }
+    if !STAGED_VM_STAT.is_empty() && vfs.lookup("/usr/bin/vm_stat").is_err() {
+        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
+            vfs,
+            "/usr/bin/vm_stat",
+            STAGED_VM_STAT,
+            "com.apple.vm_stat",
+        );
+    }
+    for &(path, bytes, ident) in &[
+        ("/usr/bin/xattr", STAGED_XATTR, "com.apple.xattr"),
+        (
+            "/usr/bin/sandbox-exec",
+            STAGED_SANDBOX_EXEC,
+            "com.apple.sandbox-exec",
+        ),
+        ("/usr/bin/fswatch", STAGED_FSWATCH, "com.apple.fswatch"),
+        ("/usr/bin/audioctl", STAGED_AUDIOCTL, "com.apple.audioctl"),
+        (
+            "/usr/bin/displayctl",
+            STAGED_DISPLAYCTL,
+            "com.apple.displayctl",
+        ),
+        (
+            "/usr/bin/rlimitctl",
+            STAGED_RLIMITCTL,
+            "com.apple.rlimitctl",
+        ),
+        ("/usr/bin/vblkctl", STAGED_VBLKCTL, "com.apple.vblkctl"),
+        ("/usr/bin/ptractl", STAGED_PTRACTL, "com.apple.ptractl"),
+        (
+            "/usr/bin/pfctl_lite",
+            STAGED_PFCTL_LITE,
+            "com.apple.pfctl_lite",
+        ),
+    ] {
+        if !bytes.is_empty() {
+            let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
+        }
+    }
+}
+
+pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
+    for seed_bin in [
+        "/sbin/launchd",
+        "/bin/ls",
+        "/usr/libexec/amfid",
+        "/usr/libexec/diskarbitrationd",
+        "/usr/libexec/diskmanagementd",
+        "/usr/sbin/diskutil",
+        "/usr/libexec/logd",
+        "/usr/bin/log",
+        "/usr/bin/codesign",
+        "/usr/bin/vm_stat",
+        "/usr/bin/xattr",
+        "/usr/bin/sandbox-exec",
+        "/usr/bin/fswatch",
+        "/usr/bin/audioctl",
+        "/usr/bin/displayctl",
+        "/usr/bin/rlimitctl",
+        "/usr/bin/vblkctl",
+        "/usr/bin/ptractl",
+        "/usr/bin/pfctl_lite",
+    ] {
+        let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
+    }
+}

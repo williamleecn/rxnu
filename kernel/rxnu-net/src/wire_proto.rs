@@ -192,6 +192,7 @@ pub enum NetError {
     AlreadyConnecting,
     AlreadyConnected,
     ConnReset,
+    PacketFiltered,
 }
 
 /// 16-byte Darwin `struct sockaddr_in` (`sin_len = 16`, `sin_family = 2`, `sin_port` BE, `sin_addr`).

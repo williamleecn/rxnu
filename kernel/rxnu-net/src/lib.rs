@@ -1,14 +1,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-net` (`v7.4.0` M44) — 100% `#![forbid(unsafe_code)]` Production-Grade Pure-Rust Network Stack:
+//! `rxnu-net` (`v10.3.0` M58) — 100% `#![forbid(unsafe_code)]` Production-Grade Pure-Rust Network Stack:
 //! - `Ethernet II` + `ARP` + `IPv4` + `ICMPv4` (`SOCK_DGRAM`/`SOCK_RAW` `IPPROTO_ICMP`) + `UDP`
 //! - Dual-Stack `IPv6` (`AF_INET6 = 30`, `::1`, KAME-scoped `fe80::`, RFC 4443 `ICMPv6` Echo + `IPV6_PKTINFO`/`IPV6_HOPLIMIT`)
 //! - `TCP` 3-way handshake, Sliding Window (`snd_una`/`snd_wnd`/`rcv_wnd`), Out-of-Order Reassembly
 //!   (`BTreeMap<u32, Vec<u8>>`), and RFC 6298 Jacobson/Karels Adaptive `RTO` Retransmission Queue
 //! - RFC 1035 UDP `DNS` Query/Response Wire Codec (with `0xC0` label compression pointers)
 //! - Darwin `AF_INET`, `AF_INET6`, `AF_ROUTE` (`PF_ROUTE`), and `AF_SYSTEM` (`PF_SYSTEM` `SYSPROTO_CONTROL` / `SYSPROTO_EVENT`)
-//!   + `NET_RT_IFLIST2` / `NET_RT_DUMP2` / `pcblist_n` binary `sysctl` wire encoders.
+//!   + `NET_RT_IFLIST2` / `NET_RT_DUMP2` / `pcblist_n` binary `sysctl` wire encoders
+//! - Stage M58 Darwin `/dev/pf` Stateful & Stateless IPv4/IPv6 Packet Filter Firewall (`PfFirewall`).
 
 extern crate alloc;
 
@@ -21,12 +22,16 @@ pub mod consts;
 pub mod consts_route;
 pub mod icmp_route;
 pub mod ipv6_pfsystem;
+pub mod pf;
+pub mod pf_consts;
 pub mod wire_proto;
 
 pub use consts::*;
 pub use consts_route::*;
 pub use icmp_route::{encode_sockaddr_dl, NetIfSnapshot};
 pub use ipv6_pfsystem::*;
+pub use pf::{PfFirewall, PfRule, PfStateEntry};
+pub use pf_consts::*;
 pub use wire_proto::*;
 
 mod rx_engine;
@@ -68,8 +73,9 @@ pub(crate) struct NetStackInner {
     pub(crate) tcp_metrics: TcpTransportMetrics,
 }
 
-/// Thread-safe Network Stack + BSD Socket Table (`AF_INET`/`AF_INET6` TCP/UDP/ICMP + `AF_ROUTE` + `AF_SYSTEM` + ARP + NIC queues).
+/// Thread-safe Network Stack + BSD Socket Table + Darwin `/dev/pf` Stateful Packet Filter Firewall.
 pub struct NetStack {
+    pub pf: PfFirewall,
     pub(crate) inner: IrqSpinLock<NetStackInner>,
 }
 
@@ -154,6 +160,7 @@ impl NetStack {
         let mut arp = BTreeMap::new();
         arp.insert([127, 0, 0, 1], [0, 0, 0, 0, 0, 1]);
         Self {
+            pf: PfFirewall::new(),
             inner: IrqSpinLock::new(NetStackInner {
                 next_sock_id: 1,
                 ephemeral_port: 49152,

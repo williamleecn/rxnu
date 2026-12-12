@@ -19,6 +19,7 @@ members = [
     "bin-rlimitctl",
     "bin-vblkctl",
     "bin-ptractl",
+    "bin-pfctl-lite",
 ]
 
 [profile.release]

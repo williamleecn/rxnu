@@ -360,6 +360,8 @@ mod gpu_hid_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod production_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
+mod staged_tools_boot;
+#[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod vblk_boot;
 
 #[cfg(feature = "interactive-shell")]

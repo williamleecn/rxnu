@@ -73,6 +73,13 @@ impl FdTable {
             .unwrap_or(false)
     }
 
+    pub fn is_pf_device_fd(&self, fd: i32) -> bool {
+        self.table
+            .get(&fd)
+            .map(|e| matches!(e.file.entry, VfsEntry::PacketFilter))
+            .unwrap_or(false)
+    }
+
     pub fn is_fsevents_control_fd(&self, fd: i32) -> bool {
         self.table
             .get(&fd)

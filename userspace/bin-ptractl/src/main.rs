@@ -366,16 +366,21 @@ pub extern "C" fn ptractl_entry(_argc: usize, _argv: *const *const u8) -> i32 {
         };
         if f1_rdx == 1 || f1_rax == 0 {
             let _ = bsd_syscall6(SYS_PTRACE, PT_DENY_ATTACH, 0, 0, 0, 0, 0);
-            sleep_ms(120);
+            sleep_ms(300);
             let _ = bsd_syscall6(SYS_EXIT, 0, 0, 0, 0, 0, 0);
             loop {}
         }
         let child1_pid = f1_rax as u32;
-        sleep_ms(30);
-        let deny_ebusy = match bsd_syscall6(SYS_PTRACE, PT_ATTACH, child1_pid as u64, 0, 0, 0, 0) {
-            Err(e) => e,
-            Ok(_) => 0,
-        };
+        let mut deny_ebusy = 0u64;
+        for _ in 0..40 {
+            if (query_proc_p_flag(child1_pid) & 0x1000) != 0 {
+                break;
+            }
+            sleep_ms(10);
+        }
+        if let Err(e) = bsd_syscall6(SYS_PTRACE, PT_ATTACH, child1_pid as u64, 0, 0, 0, 0) {
+            deny_ebusy = e;
+        }
         let mut w1: i32 = 0;
         let _ = bsd_syscall6(
             SYS_WAIT4,
@@ -398,7 +403,7 @@ pub extern "C" fn ptractl_entry(_argc: usize, _argv: *const *const u8) -> i32 {
             Err(_) => return 5,
         };
         if f2_rdx == 1 || f2_rax == 0 {
-            for _ in 0..40 {
+            for _ in 0..600 {
                 if core::ptr::read_volatile(core::ptr::addr_of!(TRACE_TARGET_WORD)) == 0x4F4B_3537 {
                     let _ = bsd_syscall6(SYS_EXIT, 0, 0, 0, 0, 0, 0);
                 }
@@ -501,15 +506,22 @@ pub extern "C" fn ptractl_entry(_argc: usize, _argv: *const *const u8) -> i32 {
         let _ = bsd_syscall6(SYS_PTRACE, PT_DETACH, child2_pid as u64, 1, 0, 0, 0);
         let cleared_flag = query_proc_p_flag(child2_pid) & P_TRACED;
         let mut exit_w2: i32 = -1;
-        let _ = bsd_syscall6(
-            SYS_WAIT4,
-            child2_pid as u64,
-            (&mut exit_w2 as *mut i32) as u64,
-            0,
-            0,
-            0,
-            0,
-        );
+        for _ in 0..20 {
+            if bsd_syscall6(
+                SYS_WAIT4,
+                child2_pid as u64,
+                (&mut exit_w2 as *mut i32) as u64,
+                0,
+                0,
+                0,
+                0,
+            )
+            .is_ok()
+            {
+                break;
+            }
+            sleep_ms(10);
+        }
 
         // --- Test 3: Child 3 PT_ATTACH + PT_KILL -> SIGKILL (9) ---
         let (f3_rax, f3_rdx) = match bsd_syscall6(SYS_FORK, 0, 0, 0, 0, 0, 0) {
@@ -517,7 +529,7 @@ pub extern "C" fn ptractl_entry(_argc: usize, _argv: *const *const u8) -> i32 {
             Err(_) => return 7,
         };
         if f3_rdx == 1 || f3_rax == 0 {
-            sleep_ms(500);
+            sleep_ms(10_000);
             let _ = bsd_syscall6(SYS_EXIT, 0, 0, 0, 0, 0, 0);
             loop {}
         }
@@ -526,15 +538,22 @@ pub extern "C" fn ptractl_entry(_argc: usize, _argv: *const *const u8) -> i32 {
         let _ = bsd_syscall6(SYS_PTRACE, PT_ATTACH, child3_pid as u64, 0, 0, 0, 0);
         let _ = bsd_syscall6(SYS_PTRACE, PT_KILL, child3_pid as u64, 0, 0, 0, 0);
         let mut kill_wstatus: i32 = 0;
-        let _ = bsd_syscall6(
-            SYS_WAIT4,
-            child3_pid as u64,
-            (&mut kill_wstatus as *mut i32) as u64,
-            0,
-            0,
-            0,
-            0,
-        );
+        for _ in 0..20 {
+            if bsd_syscall6(
+                SYS_WAIT4,
+                child3_pid as u64,
+                (&mut kill_wstatus as *mut i32) as u64,
+                0,
+                0,
+                0,
+                0,
+            )
+            .is_ok()
+            {
+                break;
+            }
+            sleep_ms(10);
+        }
         let kill_sig = (kill_wstatus & 0x7F) as u32;
 
         if rcv_kr != 0

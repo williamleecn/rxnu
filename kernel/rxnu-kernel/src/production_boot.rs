@@ -421,106 +421,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
         let _ = vfs.insert_file_with_mode(stub_path, 0o100755, fast_exit0.clone());
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, stub_path);
     }
-    const STAGED_CODESIGN_ALLOCATE: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/codesign_allocate.macho"));
-    if !STAGED_CODESIGN_ALLOCATE.is_empty() {
-        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
-            vfs,
-            "/usr/bin/codesign_allocate",
-            STAGED_CODESIGN_ALLOCATE,
-            "com.apple.codesign_allocate",
-        );
-    }
-    const STAGED_VM_STAT: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/vm_stat.macho"));
-    if !STAGED_VM_STAT.is_empty() && vfs.lookup("/usr/bin/vm_stat").is_err() {
-        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
-            vfs,
-            "/usr/bin/vm_stat",
-            STAGED_VM_STAT,
-            "com.apple.vm_stat",
-        );
-    }
-    const STAGED_XATTR: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/xattr.macho"));
-    if !STAGED_XATTR.is_empty() {
-        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
-            vfs,
-            "/usr/bin/xattr",
-            STAGED_XATTR,
-            "com.apple.xattr",
-        );
-    }
-    const STAGED_SANDBOX_EXEC: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/sandbox_exec.macho"));
-    if !STAGED_SANDBOX_EXEC.is_empty() {
-        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
-            vfs,
-            "/usr/bin/sandbox-exec",
-            STAGED_SANDBOX_EXEC,
-            "com.apple.sandbox-exec",
-        );
-    }
-    const STAGED_FSWATCH: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/fswatch.macho"));
-    if !STAGED_FSWATCH.is_empty() {
-        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
-            vfs,
-            "/usr/bin/fswatch",
-            STAGED_FSWATCH,
-            "com.apple.fswatch",
-        );
-    }
-    const STAGED_AUDIOCTL: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/audioctl.macho"));
-    if !STAGED_AUDIOCTL.is_empty() {
-        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
-            vfs,
-            "/usr/bin/audioctl",
-            STAGED_AUDIOCTL,
-            "com.apple.audioctl",
-        );
-    }
-    const STAGED_DISPLAYCTL: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/displayctl.macho"));
-    if !STAGED_DISPLAYCTL.is_empty() {
-        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
-            vfs,
-            "/usr/bin/displayctl",
-            STAGED_DISPLAYCTL,
-            "com.apple.displayctl",
-        );
-    }
-    const STAGED_RLIMITCTL: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/rlimitctl.macho"));
-    if !STAGED_RLIMITCTL.is_empty() {
-        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
-            vfs,
-            "/usr/bin/rlimitctl",
-            STAGED_RLIMITCTL,
-            "com.apple.rlimitctl",
-        );
-    }
-    const STAGED_VBLKCTL: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/vblkctl.macho"));
-    if !STAGED_VBLKCTL.is_empty() {
-        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
-            vfs,
-            "/usr/bin/vblkctl",
-            STAGED_VBLKCTL,
-            "com.apple.vblkctl",
-        );
-    }
-    const STAGED_PTRACTL: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/ptractl.macho"));
-    if !STAGED_PTRACTL.is_empty() {
-        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
-            vfs,
-            "/usr/bin/ptractl",
-            STAGED_PTRACTL,
-            "com.apple.ptractl",
-        );
-    }
+    crate::staged_tools_boot::provision_staged_rxnu_tools(vfs);
     vfs.enable_oslog_device();
 
     let logd_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -755,7 +656,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v10.2.0 (M57) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v10.3.0 (M58) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -893,28 +794,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             prewarmed,
             pc_pages
         );
-        for seed_bin in [
-            "/sbin/launchd",
-            "/bin/ls",
-            "/usr/libexec/amfid",
-            "/usr/libexec/diskarbitrationd",
-            "/usr/libexec/diskmanagementd",
-            "/usr/sbin/diskutil",
-            "/usr/libexec/logd",
-            "/usr/bin/log",
-            "/usr/bin/codesign",
-            "/usr/bin/vm_stat",
-            "/usr/bin/xattr",
-            "/usr/bin/sandbox-exec",
-            "/usr/bin/fswatch",
-            "/usr/bin/audioctl",
-            "/usr/bin/displayctl",
-            "/usr/bin/rlimitctl",
-            "/usr/bin/vblkctl",
-            "/usr/bin/ptractl",
-        ] {
-            let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(&root_vfs, seed_bin);
-        }
+        crate::staged_tools_boot::prewarm_amfi_core_and_staged_binaries(&root_vfs);
         let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_copy(
             &root_vfs,
             "/bin/ls",

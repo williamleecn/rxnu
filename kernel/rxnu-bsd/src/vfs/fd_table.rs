@@ -582,7 +582,7 @@ impl FdTable {
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeWrite(_)
             | VfsEntry::PtmxMux
-            | VfsEntry::FsEventsControl => Err(Errno::Einval),
+            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter => Err(Errno::Einval),
         }
     }
 
@@ -690,7 +690,7 @@ impl FdTable {
             | VfsEntry::PtmxMux
             | VfsEntry::FsEventsControl
             | VfsEntry::FsEventsClone(_)
-            | VfsEntry::DisplayControl => Err(Errno::Eacces),
+            | VfsEntry::DisplayControl | VfsEntry::PacketFilter => Err(Errno::Eacces),
         }
     }
 

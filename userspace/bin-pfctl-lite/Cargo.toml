@@ -1,0 +1,10 @@
+[package]
+name = "bin-pfctl-lite"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "bin-pfctl-lite"
+path = "src/main.rs"
+test = false
+bench = false

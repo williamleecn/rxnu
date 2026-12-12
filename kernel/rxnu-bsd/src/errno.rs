@@ -76,6 +76,7 @@ impl Errno {
             NetError::AlreadyConnecting => Self::Ealready,
             NetError::AlreadyConnected => Self::Eisconn,
             NetError::ConnReset => Self::Econnreset,
+            NetError::PacketFiltered => Self::Eperm,
         }
     }
 

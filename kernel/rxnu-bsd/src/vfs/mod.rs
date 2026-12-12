@@ -45,6 +45,7 @@ pub mod audio_dsp;
 pub mod audio_dsp_consts;
 pub mod display_ctl;
 pub mod display_ctl_consts;
+pub mod pf_dev;
 pub mod fsevents;
 pub mod fsevents_consts;
 pub mod oslog;
@@ -143,6 +144,7 @@ impl RamFs {
         init.insert(String::from("/dev/dsp"), VfsEntry::AudioDsp);
         init.insert(String::from("/dev/audio"), VfsEntry::AudioDsp);
         init.insert(String::from("/dev/display0"), VfsEntry::DisplayControl);
+        init.insert(String::from("/dev/pf"), VfsEntry::PacketFilter);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -204,6 +206,7 @@ impl RamFs {
         g.insert(String::from("/dev/dsp"), VfsEntry::AudioDsp);
         g.insert(String::from("/dev/audio"), VfsEntry::AudioDsp);
         g.insert(String::from("/dev/display0"), VfsEntry::DisplayControl);
+        g.insert(String::from("/dev/pf"), VfsEntry::PacketFilter);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {

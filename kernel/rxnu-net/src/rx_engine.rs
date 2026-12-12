@@ -32,7 +32,7 @@ impl NetStack {
                 proto,
                 ref l4_payload,
             } => {
-                Self::deliver_ipv4_locked(&mut g, src_ip, dst_ip, proto, l4_payload)?;
+                Self::deliver_ipv4_locked(&self.pf, &mut g, src_ip, dst_ip, proto, l4_payload)?;
             }
             ParsedEthEvent::IcmpEchoReply {
                 src_ip,
@@ -42,6 +42,12 @@ impl NetStack {
             } => {
                 let icmp_l4 = build_icmp_echo_reply(id, seq, payload);
                 let dst = g.local_ip;
+                if self.pf.is_running() {
+                    let (sp, dp) = crate::pf::extract_pf_l4_ports(IPPROTO_ICMP, &icmp_l4);
+                    if self.pf.evaluate_ipv4(PF_IN, b"en0", IPPROTO_ICMP, src_ip, sp, dst, dp, 20 + icmp_l4.len(), g.clock_us) == PF_DROP {
+                        return Ok(ev);
+                    }
+                }
                 Self::deliver_icmp_to_raw_sockets_locked(&mut g, src_ip, dst, &icmp_l4);
             }
         }
@@ -57,7 +63,7 @@ impl NetStack {
     ) -> Result<(), NetError> {
         let mut g = self.inner.lock();
         g.clock_us += 250;
-        Self::deliver_ipv4_locked(&mut g, src_ip, dst_ip, IPPROTO_TCP, tcp_seg)
+        Self::deliver_ipv4_locked(&self.pf, &mut g, src_ip, dst_ip, IPPROTO_TCP, tcp_seg)
     }
 
     /// Arms a deterministic single-packet loss fault on the next outgoing TCP data segment to test RTO retransmission!
@@ -99,7 +105,7 @@ impl NetStack {
         let count = due_list.len();
         g.tcp_metrics.retransmissions += count as u64;
         for (sip, dip, raw_tcp) in due_list {
-            let _ = Self::route_ipv4_locked(&mut g, sip, dip, IPPROTO_TCP, &raw_tcp);
+            let _ = Self::route_ipv4_locked(&self.pf, &mut g, sip, dip, IPPROTO_TCP, &raw_tcp);
         }
         count
     }
@@ -307,7 +313,14 @@ impl NetStack {
                 });
             }
         }
-        Self::route_ipv4_locked(&mut g, local_addr.ip, dst.ip, IPPROTO_TCP, &syn_seg)?;
+        if let Err(e) = Self::route_ipv4_locked(&self.pf, &mut g, local_addr.ip, dst.ip, IPPROTO_TCP, &syn_seg) {
+            if let Some(sock) = g.sockets.get_mut(&sid) {
+                sock.tcp_state = TcpState::Closed;
+                sock.remote = None;
+                sock.unacked_queue.clear();
+            }
+            return Err(e);
+        }
 
         let state = g.sockets.get(&sid).unwrap().tcp_state;
         if dst.ip[0] == 127 && state != TcpState::Established {
@@ -415,7 +428,7 @@ impl NetStack {
                 dst_addr.port,
                 payload,
             );
-            Self::route_ipv4_locked(&mut g, local_addr.ip, dst_addr.ip, IPPROTO_UDP, &udp)?;
+            Self::route_ipv4_locked(&self.pf, &mut g, local_addr.ip, dst_addr.ip, IPPROTO_UDP, &udp)?;
             return Ok(payload.len());
         }
 
@@ -434,7 +447,7 @@ impl NetStack {
             if g.drop_next_tx_once {
                 g.drop_next_tx_once = false;
             } else {
-                Self::route_ipv4_locked(&mut g, local_addr.ip, dst_addr.ip, IPPROTO_TCP, &tcp)?;
+                Self::route_ipv4_locked(&self.pf, &mut g, local_addr.ip, dst_addr.ip, IPPROTO_TCP, &tcp)?;
             }
             return Ok(0);
         }
@@ -465,7 +478,7 @@ impl NetStack {
             if g.drop_next_tx_once {
                 g.drop_next_tx_once = false;
             } else {
-                Self::route_ipv4_locked(&mut g, local_addr.ip, dst_addr.ip, IPPROTO_TCP, &tcp)?;
+                Self::route_ipv4_locked(&self.pf, &mut g, local_addr.ip, dst_addr.ip, IPPROTO_TCP, &tcp)?;
             }
         }
         Ok(send_len)
@@ -519,7 +532,7 @@ impl NetStack {
                 let ack_seg = build_tcp_segment(
                     la.ip, ra.ip, la.port, ra.port, sq, ak, TCP_ACK, wnd, &[],
                 );
-                let _ = Self::route_ipv4_locked(&mut g, la.ip, ra.ip, IPPROTO_TCP, &ack_seg);
+                let _ = Self::route_ipv4_locked(&self.pf, &mut g, la.ip, ra.ip, IPPROTO_TCP, &ack_seg);
             }
             Ok((n, remote))
         }
@@ -558,7 +571,7 @@ impl NetStack {
                 wnd,
                 &[],
             );
-            let _ = Self::route_ipv4_locked(&mut g, la.ip, ra.ip, IPPROTO_TCP, &fin);
+            let _ = Self::route_ipv4_locked(&self.pf, &mut g, la.ip, ra.ip, IPPROTO_TCP, &fin);
         }
         if remove_entry {
             g.sockets.remove(&sid);
@@ -595,16 +608,25 @@ impl NetStack {
     }
 
     pub(crate) fn route_ipv4_locked(
+        pf: &PfFirewall,
         g: &mut NetStackInner,
         src_ip: [u8; 4],
         dst_ip: [u8; 4],
         proto: u8,
         l4: &[u8],
     ) -> Result<(), NetError> {
+        let is_lo = dst_ip[0] == 127 || dst_ip == g.local_ip;
+        if pf.is_running() {
+            let (sp, dp) = crate::pf::extract_pf_l4_ports(proto, l4);
+            let ifn: &[u8] = if is_lo { b"lo0" } else { b"en0" };
+            if pf.evaluate_ipv4(PF_OUT, ifn, proto, src_ip, sp, dst_ip, dp, 20 + l4.len(), g.clock_us) == PF_DROP {
+                return Err(NetError::PacketFiltered);
+            }
+        }
         g.packets_routed += 1;
-        if dst_ip[0] == 127 || dst_ip == g.local_ip {
+        if is_lo {
             g.ip_ident = g.ip_ident.wrapping_add(1);
-            Self::deliver_ipv4_locked(g, src_ip, dst_ip, proto, l4)
+            Self::deliver_ipv4_locked(pf, g, src_ip, dst_ip, proto, l4)
         } else {
             let next_hop = if dst_ip[0] == g.local_ip[0]
                 && dst_ip[1] == g.local_ip[1]
@@ -641,12 +663,20 @@ impl NetStack {
     }
 
     fn deliver_ipv4_locked(
+        pf: &PfFirewall,
         g: &mut NetStackInner,
         src_ip: [u8; 4],
         dst_ip: [u8; 4],
         proto: u8,
         l4: &[u8],
     ) -> Result<(), NetError> {
+        if pf.is_running() {
+            let (sp, dp) = crate::pf::extract_pf_l4_ports(proto, l4);
+            let ifn: &[u8] = if src_ip[0] == 127 || dst_ip[0] == 127 { b"lo0" } else { b"en0" };
+            if pf.evaluate_ipv4(PF_IN, ifn, proto, src_ip, sp, dst_ip, dp, 20 + l4.len(), g.clock_us) == PF_DROP {
+                return Ok(());
+            }
+        }
         match proto {
             IPPROTO_UDP => {
                 if l4.len() < 8 {
@@ -836,7 +866,7 @@ impl NetStack {
                         }
                     }
                     if let Some(seg) = reply_seg {
-                        Self::route_ipv4_locked(g, dst_ip, src_ip, IPPROTO_TCP, &seg)?;
+                        Self::route_ipv4_locked(pf, g, dst_ip, src_ip, IPPROTO_TCP, &seg)?;
                     }
                     return Ok(());
                 }
@@ -873,7 +903,7 @@ impl NetStack {
                             DEFAULT_TCP_WINDOW as u16,
                             &[],
                         );
-                        Self::route_ipv4_locked(g, dst_ip, src_ip, IPPROTO_TCP, &syn_ack)?;
+                        Self::route_ipv4_locked(pf, g, dst_ip, src_ip, IPPROTO_TCP, &syn_ack)?;
                     }
                 }
                 Ok(())
@@ -884,7 +914,7 @@ impl NetStack {
                     let id = u16::from_be_bytes([l4[4], l4[5]]);
                     let seq = u16::from_be_bytes([l4[6], l4[7]]);
                     let reply = build_icmp_echo_reply(id, seq, &l4[8..]);
-                    let _ = Self::route_ipv4_locked(g, dst_ip, src_ip, IPPROTO_ICMP, &reply);
+                    let _ = Self::route_ipv4_locked(pf, g, dst_ip, src_ip, IPPROTO_ICMP, &reply);
                 }
                 Ok(())
             }
