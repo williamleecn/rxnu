@@ -386,7 +386,13 @@ impl XnuSyscallRouter {
                 }
                 Ok(0)
             }
-            SYS_CONNECTX | SYS_DISCONNECTX => Err(Errno::Enotsup),
+            SYS_CONNECTX => match proc.vfs.connectx.handle_sys_connectx(proc, frame) {
+                Ok(v) => Ok(v),
+                Err(Errno::Einval | Errno::Eafnosupport) if is_native => Err(Errno::Enotsup),
+                Err(e) => Err(e),
+            },
+            SYS_DISCONNECTX => proc.vfs.connectx.handle_sys_disconnectx(proc, frame),
+            SYS_PEELOFF => proc.vfs.connectx.handle_sys_peeloff(proc, frame),
 
             SYS_ACCEPT | SYS_ACCEPT_NOCANCEL => {
                 pump_hw_network_io();

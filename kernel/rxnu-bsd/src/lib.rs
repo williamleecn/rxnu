@@ -19,6 +19,8 @@ pub mod codesign;
 pub mod codesign_alloc;
 pub mod codesign_consts;
 pub mod commpage;
+pub mod connectx;
+pub mod connectx_consts;
 pub mod dylib_cache;
 pub mod dylib_cache_consts;
 pub mod errno;

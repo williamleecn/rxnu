@@ -39,6 +39,7 @@ members = [
     "bin-guardfdctl",
     "bin-uuidpolctl",
     "bin-sfictl",
+    "bin-connectxctl",
 ]
 
 [profile.release]

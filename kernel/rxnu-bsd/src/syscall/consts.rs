@@ -271,6 +271,7 @@ pub const SYS_CHANGE_FDGUARD_NP: u32 = 444;
 pub const SYS_PROC_RLIMIT_CONTROL: u32 = 446;
 pub const SYS_CONNECTX: u32 = 447;
 pub const SYS_DISCONNECTX: u32 = 448;
+pub const SYS_PEELOFF: u32 = 449;
 pub const SYS_TELEMETRY: u32 = 451;
 pub const SYS_PROC_UUID_POLICY: u32 = 452;
 pub const SYS_MEMORYSTATUS_GET_LEVEL: u32 = 453;
