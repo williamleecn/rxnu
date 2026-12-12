@@ -18,16 +18,16 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::{
     eager_mmap_prefault_stats, global_page_cache_stats, warm_file_page_cache_range, FilePageSource,
 };
 use rxnu_mach::KernReturn;
 
-static GLOBAL_HFS_SOURCE_CACHE: IrqSpinLock<BTreeMap<(usize, String), VfsEntry>> =
-    IrqSpinLock::new(BTreeMap::new());
-static GLOBAL_DYLIB_PREAD_CACHE: IrqSpinLock<BTreeMap<(u64, u64), Arc<Vec<u8>>>> =
-    IrqSpinLock::new(BTreeMap::new());
+static GLOBAL_HFS_SOURCE_CACHE: IrqRwLock<BTreeMap<(usize, String), VfsEntry>> =
+    IrqRwLock::new(BTreeMap::new());
+static GLOBAL_DYLIB_PREAD_CACHE: IrqRwLock<BTreeMap<(u64, u64), Arc<Vec<u8>>>> =
+    IrqRwLock::new(BTreeMap::new());
 
 static PREWARMED_DYLIBS_COUNT: AtomicU64 = AtomicU64::new(0);
 static HFS_SOURCE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
@@ -50,7 +50,7 @@ pub fn lookup_cached_hfs_entry(hfs_vol_key: usize, norm_path: &str) -> Option<Vf
         return None;
     }
     let key = (hfs_vol_key, String::from(norm_path));
-    let hit = GLOBAL_HFS_SOURCE_CACHE.lock().get(&key).cloned();
+    let hit = GLOBAL_HFS_SOURCE_CACHE.read().get(&key).cloned();
     if hit.is_some() {
         HFS_SOURCE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
     }
@@ -68,7 +68,7 @@ pub fn insert_cached_hfs_entry(hfs_vol_key: usize, norm_path: &str, entry: &VfsE
         return;
     }
     let key = (hfs_vol_key, String::from(norm_path));
-    let mut g = GLOBAL_HFS_SOURCE_CACHE.lock();
+    let mut g = GLOBAL_HFS_SOURCE_CACHE.write();
     if !g.contains_key(&key) && g.len() >= MAX_CACHED_HFS_SOURCES {
         if let Some(first_k) = g.keys().next().cloned() {
             g.remove(&first_k);
@@ -78,7 +78,7 @@ pub fn insert_cached_hfs_entry(hfs_vol_key: usize, norm_path: &str, entry: &VfsE
 }
 
 pub fn invalidate_cached_hfs_path(norm_path: &str) {
-    let mut g = GLOBAL_HFS_SOURCE_CACHE.lock();
+    let mut g = GLOBAL_HFS_SOURCE_CACHE.write();
     g.retain(|(_, p), _| p != norm_path);
 }
 
@@ -113,7 +113,7 @@ pub fn cached_streaming_read_at(
             break;
         }
 
-        let cached_opt = GLOBAL_DYLIB_PREAD_CACHE.lock().get(&(cid, page_off)).cloned();
+        let cached_opt = GLOBAL_DYLIB_PREAD_CACHE.read().get(&(cid, page_off)).cloned();
         let page_arc = if let Some(hit) = cached_opt {
             DYLIB_PREAD_PAGE_HITS.fetch_add(1, Ordering::Relaxed);
             hit
@@ -123,7 +123,7 @@ pub fn cached_streaming_read_at(
             tmp.truncate(got);
             let arc = Arc::new(tmp);
             if got > 0 {
-                let mut g = GLOBAL_DYLIB_PREAD_CACHE.lock();
+                let mut g = GLOBAL_DYLIB_PREAD_CACHE.write();
                 if !g.contains_key(&(cid, page_off)) && g.len() >= MAX_CACHED_DYLIB_PREAD_PAGES {
                     if let Some(&first_k) = g.keys().next() {
                         g.remove(&first_k);

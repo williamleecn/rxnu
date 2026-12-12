@@ -1,6 +1,6 @@
 #![cfg_attr(all(target_arch = "x86_64", target_os = "none"), no_std)]
 
-//! `rxnu-hal` — Minimal Trusted Computing Base (Framekernel OSTD layer) for RXNU (`x86_64`, `v11.1.0` M61).
+//! `rxnu-hal` — Minimal Trusted Computing Base (Framekernel OSTD layer) for RXNU (`x86_64`, `v11.2.0` M62).
 
 extern crate alloc;
 
@@ -17,6 +17,7 @@ pub mod mm;
 pub mod smp_tlb;
 pub mod sparse_mm;
 pub mod sync;
+pub mod sync_consts;
 pub mod time;
 
 pub use rxnu_boot_proto as boot_proto;
@@ -108,7 +109,7 @@ pub fn bootstrap_and_enter(
 ) -> ! {
     console::init_serial();
     kprintln!("================================================================");
-    kprintln!(" RXNU (x86_64) Framekernel -- v11.1.0 (M61) TCB Bootstrap (`rxnu-hal`)");
+    kprintln!(" RXNU (x86_64) Framekernel -- v11.2.0 (M62) TCB Bootstrap (`rxnu-hal`)");
     kprintln!("================================================================");
 
     if !boot_info.is_valid() {

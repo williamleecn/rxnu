@@ -37,4 +37,5 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_KTRACE_LITE_MACHO", "ktrace_lite.macho");
     stage_optional_macho(&out_dir, "RXNU_SHMREGIONCTL_MACHO", "shmregionctl.macho");
     stage_optional_macho(&out_dir, "RXNU_NVRAMCTL_MACHO", "nvramctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_LOCKSTATCTL_MACHO", "lockstatctl.macho");
 }

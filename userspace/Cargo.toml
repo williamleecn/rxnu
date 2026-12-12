@@ -23,6 +23,7 @@ members = [
     "bin-ktrace-lite",
     "bin-shmregionctl",
     "bin-nvramctl",
+    "bin-lockstatctl",
 ]
 
 [profile.release]

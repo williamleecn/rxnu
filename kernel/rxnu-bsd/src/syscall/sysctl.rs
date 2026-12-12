@@ -196,6 +196,7 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.kdebug_summary" => Some(&[1, 140]),
         "kern.shared_region_shm_summary" => Some(&[1, 141]),
         "kern.nvram_summary" => Some(&[1, 142]),
+        "kern.lock_stat_summary" => Some(&[1, 143]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -221,6 +222,9 @@ pub(super) fn apply_sysctl_write_if_any(proc: &BsdProcess, mib: &[i32], newp: u6
         (1, 105) if proc.pid == 1 => SYSCTL_SINGLE_USER_MODE.store(val, Ordering::Release),
         (1, 109) if proc.pid == 1 => SYSCTL_MINIMAL_BOOT.store(val, Ordering::Release),
         (1, 110) if proc.pid == 1 => SYSCTL_INITPROC_SPAWNED.store(val, Ordering::Release),
+        (1, 143) if val == 1 => {
+            let _ = rxnu_hal::sync::run_kernel_lock_selftest();
+        }
         _ => {}
     }
 }
@@ -235,7 +239,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v11.1.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v11.2.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -424,6 +428,27 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 142) => {
             let mut s = crate::nvram::nvram_telemetry_summary();
             s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 143) => {
+            let st = rxnu_hal::sync::snapshot_lock_stats();
+            let s = alloc::format!(
+                "spin_fast={} spin_contended={} spin_loops={} spin_try_fails={} rw_rfast={} rw_rcont={} rw_wfast={} rw_wcont={} seq_reads={} seq_writes={} seq_retries={} sleep_cont={} active_lock_cpus={} selftest_ok={}\0",
+                st.spin_fast,
+                st.spin_contended,
+                st.spin_wait_loops,
+                st.spin_try_fails,
+                st.rw_read_fast,
+                st.rw_read_contended,
+                st.rw_write_fast,
+                st.rw_write_contended,
+                st.seqlock_reads,
+                st.seqlock_writes,
+                st.seqlock_retries,
+                st.sleep_mutex_contentions,
+                st.active_lock_cpus,
+                u8::from(st.selftest_passed),
+            );
             Ok((s.into_bytes(), false))
         }
         (2, 2) => {

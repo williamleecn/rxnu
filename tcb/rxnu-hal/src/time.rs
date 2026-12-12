@@ -3,6 +3,21 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+#[derive(Clone, Copy)]
+struct ClockCalibrationAnchor {
+    boot_tsc_base: u64,
+    nt_scale_q32: u64,
+    boot_unix_epoch_sec: u64,
+    tsc_freq_hz: u64,
+}
+
+static CLOCK_ANCHOR_SEQLOCK: crate::sync::SeqLock<ClockCalibrationAnchor> =
+    crate::sync::SeqLock::new(ClockCalibrationAnchor {
+        boot_tsc_base: 0,
+        nt_scale_q32: 0,
+        boot_unix_epoch_sec: 1_767_225_600,
+        tsc_freq_hz: 0,
+    });
 static TSC_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
 static BOOT_TSC_BASE: AtomicU64 = AtomicU64::new(0);
 static NT_SCALE_Q32: AtomicU64 = AtomicU64::new(0);
@@ -367,6 +382,12 @@ pub(crate) fn init_tsc_calibration() {
     let rtc_now = read_cmos_rtc();
     let epoch = rtc_to_unix_epoch(&rtc_now).max(1_700_000_000) as u64;
     BOOT_UNIX_EPOCH_SEC.store(epoch, Ordering::Release);
+    CLOCK_ANCHOR_SEQLOCK.write(ClockCalibrationAnchor {
+        boot_tsc_base: base,
+        nt_scale_q32: scale as u64,
+        boot_unix_epoch_sec: epoch,
+        tsc_freq_hz: safe_freq,
+    });
 }
 
 fn detect_tsc_hz_cpuid() -> Option<u64> {
@@ -429,8 +450,15 @@ pub fn boot_unix_epoch_sec() -> u64 {
 /// Returns hardware CMOS RTC-anchored `(tv_sec, tv_usec)` for BSD `#116 gettimeofday`.
 #[inline]
 pub fn wall_clock_unix_us() -> (i64, i32) {
-    let ns = monotonic_ns();
-    let base = BOOT_UNIX_EPOCH_SEC.load(Ordering::Acquire) as i64;
+    let anchor = CLOCK_ANCHOR_SEQLOCK.read();
+    let now = read_tsc();
+    let ns = if anchor.tsc_freq_hz != 0 {
+        let delta = now.saturating_sub(anchor.boot_tsc_base) as u128;
+        ((delta * (anchor.nt_scale_q32 as u128)) >> 32) as u64
+    } else {
+        monotonic_ns()
+    };
+    let base = anchor.boot_unix_epoch_sec as i64;
     let sec = base + ((ns / 1_000_000_000) as i64);
     let usec = ((ns % 1_000_000_000) / 1_000) as i32;
     (sec, usec)

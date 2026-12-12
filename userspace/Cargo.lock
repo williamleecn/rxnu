@@ -27,6 +27,10 @@ name = "bin-ktrace-lite"
 version = "0.1.0"
 
 [[package]]
+name = "bin-lockstatctl"
+version = "11.2.0"
+
+[[package]]
 name = "bin-net-hid"
 version = "1.0.0"
 
@@ -95,4 +99,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "11.1.0"
+version = "11.2.0"
