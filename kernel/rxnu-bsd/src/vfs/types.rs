@@ -156,6 +156,7 @@ pub enum VfsEntry {
     SkywalkChannel(u64),
     Vsock(u32),
     VsockDev,
+    VirtioConsole,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

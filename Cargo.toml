@@ -30,6 +30,7 @@ members = [
     "drivers/drv-q35-ahci-rkext",
     "drivers/drv-virtio-net",
     "drivers/drv-virtio-vsock",
+    "drivers/drv-virtio-console",
     "drivers/drv-intel-e1000e",
     "drivers/drv-intel-igc",
     "drivers/drv-hid-input",
@@ -41,7 +42,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "14.3.0"
+version = "14.4.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

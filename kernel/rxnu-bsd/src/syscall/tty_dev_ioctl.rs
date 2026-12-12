@@ -27,6 +27,11 @@ pub(super) fn handle_sys_ioctl(
     if proc.fds.lock().is_vsock_dev_fd(fd) {
         return proc.vfs.vsock.ioctl_dev_vsock(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_vconsole_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.vconsole.ioctl_dev_hvc0(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }

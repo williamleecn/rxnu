@@ -100,6 +100,7 @@ pub struct RamFs {
     pub uuid_policy: crate::uuid_policy::ProcUuidPolicySubsystem,
     pub sfi_policy: crate::sfi_policy::SfiPolicySubsystem,
     pub connectx: crate::connectx::ConnectxSubsystem,
+    pub vconsole: crate::vconsole::VirtioConsoleSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -161,6 +162,7 @@ impl RamFs {
         init.insert(String::from("/dev/display0"), VfsEntry::DisplayControl);
         init.insert(String::from("/dev/pf"), VfsEntry::PacketFilter);
         init.insert(String::from("/dev/vsock"), VfsEntry::VsockDev);
+        init.insert(String::from("/dev/hvc0"), VfsEntry::VirtioConsole);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -200,6 +202,7 @@ impl RamFs {
             uuid_policy: crate::uuid_policy::ProcUuidPolicySubsystem::new(),
             sfi_policy: crate::sfi_policy::SfiPolicySubsystem::new(),
             connectx: crate::connectx::ConnectxSubsystem::new(),
+            vconsole: crate::vconsole::VirtioConsoleSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -238,6 +241,7 @@ impl RamFs {
         g.insert(String::from("/dev/display0"), VfsEntry::DisplayControl);
         g.insert(String::from("/dev/pf"), VfsEntry::PacketFilter);
         g.insert(String::from("/dev/vsock"), VfsEntry::VsockDev);
+        g.insert(String::from("/dev/hvc0"), VfsEntry::VirtioConsole);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {

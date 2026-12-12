@@ -95,7 +95,7 @@ pub const CONNECTX_AF_VSOCK: u8 = 40;
 pub const CONNECTX_SHUT_RDWR: i32 = 2;
 
 /// VFS mode and bounded socket ID scan window for `AF_UNIX` endpoint binding/resolution.
-pub const CONNECTX_UNIX_SOCKET_MODE: u32 = 0o140755;
+pub const CONNECTX_UNIX_SOCKET_MODE: u16 = 0o140755;
 pub const CONNECTX_UNIX_SCAN_WINDOW: u32 = 256;
 
 /// Blocking handshake wait budget (`1.5 s`) for non-loopback `AF_INET` connections.

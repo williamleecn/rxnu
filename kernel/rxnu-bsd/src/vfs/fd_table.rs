@@ -150,6 +150,7 @@ impl FdTable {
         match &entry.file.entry {
             VfsEntry::Socket(sid) => self.vfs.net_stack.poll_readiness(*sid),
             VfsEntry::Vsock(vid) => self.vfs.vsock.poll_readiness(*vid),
+            VfsEntry::VirtioConsole => self.vfs.vconsole.poll_readiness(),
             VfsEntry::PipeRead(p) => {
                 let rd = p.readable_bytes();
                 if rd > 0 || !p.has_open_writers() {
@@ -249,7 +250,7 @@ impl FdTable {
                 | VfsEntry::PtyMaster(_)
                 | VfsEntry::PtySlave(_)
                 | VfsEntry::Socket(_) | VfsEntry::Vsock(_)
-                | VfsEntry::CharConsole
+                | VfsEntry::CharConsole | VfsEntry::VirtioConsole
                 | VfsEntry::VtConsole(_)
                 | VfsEntry::OsLog { .. }
                 | VfsEntry::FsEventsClone(_)
@@ -521,6 +522,7 @@ impl FdTable {
                 .map(|(n, _)| n)
                 .map_err(Errno::from_net_error),
             VfsEntry::Vsock(vid) => self.vfs.vsock.recv_stream(*vid, dst),
+            VfsEntry::VirtioConsole => self.vfs.vconsole.read_bytes(dst, (file.flags() & O_NONBLOCK) != 0),
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::VtConsole(pty) => {
                 let _ = self.vfs.pump_hid_into_vt0_console();
@@ -668,6 +670,7 @@ impl FdTable {
             }
             VfsEntry::PtySlave(pty) => pty.write_slave(src),
             VfsEntry::Vsock(vid) => self.vfs.vsock.send_stream(*vid, src),
+            VfsEntry::VirtioConsole => self.vfs.vconsole.write_bytes(src),
             VfsEntry::Socket(sid) => self
                 .vfs
                 .net_stack
@@ -939,6 +942,7 @@ impl FdTable {
             VfsEntry::AudioDsp => Ok(String::from("/dev/dsp")),
             VfsEntry::DisplayControl => Ok(String::from("/dev/display0")),
             VfsEntry::VsockDev => Ok(String::from("/dev/vsock")),
+            VfsEntry::VirtioConsole => Ok(String::from("/dev/hvc0")),
             _ => Err(Errno::Einval),
         }
     }
