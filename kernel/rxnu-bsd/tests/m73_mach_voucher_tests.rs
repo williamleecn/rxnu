@@ -110,14 +110,11 @@ fn test_m73_mach_voucher_traps_dedup_copy_mig_5400_5403_thread_3625_3627_and_sys
     let host_raw = proc.host_self_port.raw() as u64;
 
     for out_va in [out_v1_va, out_v2_va] {
-        assert_eq!(
-            router.dispatch(
+        assert!(matches!(router.dispatch(
                 &proc,
                 &make_frame(SYSCALL_CLASS_MACH, MACH_TRAP_HOST_CREATE_MACH_VOUCHER, [host_raw, rec1_va, 44, out_va, 0, 0]),
                 &mut stats,
-            ),
-            SyscallAction::ReturnToUser(0)
-        );
+            ), SyscallAction::ReturnToUser(0)));
     }
     let v_base = PortName(u32::from_le_bytes(proc.task.vm.lock().read_user_bytes(out_v1_va, 4).unwrap().try_into().unwrap()));
     let v_base_dup = PortName(u32::from_le_bytes(proc.task.vm.lock().read_user_bytes(out_v2_va, 4).unwrap().try_into().unwrap()));
@@ -130,22 +127,18 @@ fn test_m73_mach_voucher_traps_dedup_copy_mig_5400_5403_thread_3625_3627_and_sys
     push_packed_recipe(&mut comp_recipes, MACH_VOUCHER_ATTR_KEY_PTHPRIORITY, MACH_VOUCHER_ATTR_PTHPRIORITY_CREATE, 0, &0x2100u32.to_le_bytes());
     let (rec2_va, out_vc_va) = (va + 0x120, va + 0x180);
     proc.task.vm.lock().write_user_bytes(rec2_va, &comp_recipes).unwrap();
-    assert_eq!(
-        router.dispatch(
+    assert!(matches!(router.dispatch(
             &proc,
             &make_frame(SYSCALL_CLASS_MACH, MACH_TRAP_HOST_CREATE_MACH_VOUCHER, [host_raw, rec2_va, comp_recipes.len() as u64, out_vc_va, 0, 0]),
             &mut stats,
-        ),
-        SyscallAction::ReturnToUser(0)
-    );
+        ), SyscallAction::ReturnToUser(0)));
     let v_comp = PortName(u32::from_le_bytes(proc.task.vm.lock().read_user_bytes(out_vc_va, 4).unwrap().try_into().unwrap()));
     assert!(v_comp.raw() != 0 && v_comp != v_base);
 
     // 3. Mach Trap `#72 mach_voucher_extract_attr_recipe_trap`
     let (ext_rec_va, ext_sz_va) = (va + 0x200, va + 0x280);
     proc.task.vm.lock().write_user_bytes(ext_sz_va, &64u32.to_le_bytes()).unwrap();
-    assert_eq!(
-        router.dispatch(
+    assert!(matches!(router.dispatch(
             &proc,
             &make_frame(
                 SYSCALL_CLASS_MACH,
@@ -153,9 +146,7 @@ fn test_m73_mach_voucher_traps_dedup_copy_mig_5400_5403_thread_3625_3627_and_sys
                 [v_comp.raw() as u64, MACH_VOUCHER_ATTR_KEY_USER_DATA as u64, ext_rec_va, ext_sz_va, 0, 0],
             ),
             &mut stats,
-        ),
-        SyscallAction::ReturnToUser(0)
-    );
+        ), SyscallAction::ReturnToUser(0)));
     let got_rsz = u32::from_le_bytes(proc.task.vm.lock().read_user_bytes(ext_sz_va, 4).unwrap().try_into().unwrap());
     assert_eq!(got_rsz, 24);
     let raw_rec = proc.task.vm.lock().read_user_bytes(ext_rec_va, 24).unwrap();
@@ -213,10 +204,7 @@ fn test_m73_mach_voucher_traps_dedup_copy_mig_5400_5403_thread_3625_3627_and_sys
     let (mib_va, len_va, sum_va) = (va + 0x300, va + 0x310, va + 0x340);
     proc.task.vm.lock().write_user_bytes(mib_va, &[1i32.to_le_bytes(), 154i32.to_le_bytes()].concat()).unwrap();
     proc.task.vm.lock().write_user_bytes(len_va, &512u64.to_le_bytes()).unwrap();
-    assert_eq!(
-        router.dispatch(&proc, &make_frame(SYSCALL_CLASS_UNIX, SYS_SYSCTL, [mib_va, 2, sum_va, len_va, 0, 0]), &mut stats),
-        SyscallAction::ReturnToUser(0)
-    );
+    assert!(matches!(router.dispatch(&proc, &make_frame(SYSCALL_CLASS_UNIX, SYS_SYSCTL, [mib_va, 2, sum_va, len_va, 0, 0]), &mut stats), SyscallAction::ReturnToUser(0)));
     let slen = u64::from_le_bytes(proc.task.vm.lock().read_user_bytes(len_va, 8).unwrap().try_into().unwrap()) as usize;
     let sraw = proc.task.vm.lock().read_user_bytes(sum_va, slen.saturating_sub(1)).unwrap();
     let summary = core::str::from_utf8(&sraw).unwrap();
