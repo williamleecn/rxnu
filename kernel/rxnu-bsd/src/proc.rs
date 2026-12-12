@@ -261,6 +261,7 @@ impl BsdProcess {
         self.vfs.rlimit_ledger.inherit_on_fork(self.pid, child_pid);
         self.vfs.mach_exc.inherit_on_fork(self.pid, child_pid);
         self.vfs.sysv_shm.inherit_on_fork(self.pid, child_pid);
+        self.vfs.sfi_policy.inherit_on_fork(self.pid, child_pid);
         let child_task = self
             .task
             .fork_cow_from(child_pid)

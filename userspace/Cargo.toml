@@ -38,6 +38,7 @@ members = [
     "bin-vsockctl",
     "bin-guardfdctl",
     "bin-uuidpolctl",
+    "bin-sfictl",
 ]
 
 [profile.release]

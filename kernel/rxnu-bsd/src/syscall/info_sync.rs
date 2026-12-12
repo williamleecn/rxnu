@@ -781,11 +781,20 @@ impl XnuSyscallRouter {
                     Err(e) => Err(e),
                 }
             }
+            SYS_SFI_CTL => match proc.vfs.sfi_policy.handle_sys_sfi_ctl(proc, frame) {
+                Ok(v) => Ok(v),
+                Err(Errno::Einval) if is_native => Ok(0),
+                Err(e) => Err(e),
+            },
+            SYS_SFI_PIDCTL => match proc.vfs.sfi_policy.handle_sys_sfi_pidctl(proc, frame) {
+                Ok(v) => Ok(v),
+                Err(Errno::Einval) if is_native => Ok(0),
+                Err(e) => Err(e),
+            },
             SYS_IOPOLICYSYS
             | SYS_PROCESS_POLICY
             | SYS_KAS_INFO
             | SYS_TELEMETRY
-            | SYS_SFI_CTL
             | SYS_PROC_TRACE_LOG
             | SYS_NET_QOS_GUIDELINE
             | SYS_OS_FAULT_WITH_PAYLOAD

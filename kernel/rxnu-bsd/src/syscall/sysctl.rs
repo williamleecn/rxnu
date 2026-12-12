@@ -537,6 +537,11 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             s.push('\0');
             Ok((s.into_bytes(), false))
         }
+        (1, 158) => {
+            let mut s = proc.vfs.sfi_policy.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
         (2, 2) => {
             let mut la = [0u8; 24];
             la[0..4].copy_from_slice(&450u32.to_le_bytes());

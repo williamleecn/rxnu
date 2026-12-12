@@ -275,6 +275,7 @@ pub const SYS_TELEMETRY: u32 = 451;
 pub const SYS_PROC_UUID_POLICY: u32 = 452;
 pub const SYS_MEMORYSTATUS_GET_LEVEL: u32 = 453;
 pub const SYS_SFI_CTL: u32 = 456;
+pub const SYS_SFI_PIDCTL: u32 = 457;
 pub const SYS_COALITION: u32 = 458;
 pub const SYS_COALITION_INFO: u32 = 459;
 pub const SYS_NECP_MATCH_POLICY: u32 = 460;

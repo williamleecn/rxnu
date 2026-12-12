@@ -50,6 +50,8 @@ pub mod sandbox;
 pub mod sandbox_consts;
 pub mod sandbox_mac;
 pub mod sched;
+pub mod sfi_policy;
+pub mod sfi_policy_consts;
 pub mod shared_region;
 pub mod shared_region_consts;
 pub mod signal;
