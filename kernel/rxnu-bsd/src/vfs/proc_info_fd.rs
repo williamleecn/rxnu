@@ -7,13 +7,7 @@ use super::*;
 use crate::syscall::proc_info_consts::*;
 
 fn fdtype_for_entry(entry: &VfsEntry) -> u32 {
-    match entry {
-        VfsEntry::Socket(_) => PROX_FDTYPE_SOCKET,
-        VfsEntry::PipeRead(_) | VfsEntry::PipeWrite(_) => PROX_FDTYPE_PIPE,
-        VfsEntry::Kqueue(_) => PROX_FDTYPE_KQUEUE,
-        VfsEntry::PosixShm(_) => PROX_FDTYPE_PSHM,
-        _ => PROX_FDTYPE_VNODE,
-    }
+    crate::fdinfo_ext::ProcFdInfoExtSubsystem::classify_vfs_entry_fdtype(entry)
 }
 
 fn encode_proc_fileinfo(entry: &FdEntry, fdtype: u32) -> [u8; SIZEOF_PROC_FILEINFO] {

@@ -36,6 +36,8 @@ pub const PROC_PIDFDPSEMINFO: i32 = 4;
 pub const PROC_PIDFDPSHMINFO: i32 = 5;
 pub const PROC_PIDFDPIPEINFO: i32 = 6;
 pub const PROC_PIDFDKQUEUEINFO: i32 = 7;
+pub const PROC_PIDFDCHANNELINFO: i32 = 10;
+pub const PROC_PIDFDGUARDINFO: i32 = 12;
 
 // `PROX_FDTYPE_*` descriptor types (`struct proc_fdinfo.proc_fdtype`)
 pub const PROX_FDTYPE_VNODE: u32 = 1;
@@ -44,6 +46,10 @@ pub const PROX_FDTYPE_PSHM: u32 = 3;
 pub const PROX_FDTYPE_PSEM: u32 = 4;
 pub const PROX_FDTYPE_KQUEUE: u32 = 5;
 pub const PROX_FDTYPE_PIPE: u32 = 6;
+pub const PROX_FDTYPE_FSEVENTS: u32 = 7;
+pub const PROX_FDTYPE_NETPOLICY: u32 = 9;
+pub const PROX_FDTYPE_CHANNEL: u32 = 10;
+pub const PROX_FDTYPE_NEXUS: u32 = 11;
 
 // `proc_fileinfo.fi_status` flags
 pub const PROC_FP_SHARED: u32 = 1;
