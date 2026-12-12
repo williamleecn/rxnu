@@ -32,4 +32,5 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_DISPLAYCTL_MACHO", "displayctl.macho");
     stage_optional_macho(&out_dir, "RXNU_RLIMITCTL_MACHO", "rlimitctl.macho");
     stage_optional_macho(&out_dir, "RXNU_VBLKCTL_MACHO", "vblkctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_PTRACTL_MACHO", "ptractl.macho");
 }

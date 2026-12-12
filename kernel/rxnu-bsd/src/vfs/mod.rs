@@ -83,6 +83,7 @@ pub struct RamFs {
     pub audio_dsp: AudioDspSubsystem,
     pub display_ctl: DisplayControlSubsystem,
     pub rlimit_ledger: crate::rlimit_ledger::RlimitLedgerSubsystem,
+    pub mach_exc: crate::mach_exc::MachExceptionPtraceSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -166,6 +167,7 @@ impl RamFs {
             audio_dsp: AudioDspSubsystem::new(),
             display_ctl: DisplayControlSubsystem::new(),
             rlimit_ledger: crate::rlimit_ledger::RlimitLedgerSubsystem::new(),
+            mach_exc: crate::mach_exc::MachExceptionPtraceSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -359,7 +361,8 @@ impl RamFs {
             let mut kp = [0u8; 648];
             kp[0..8].copy_from_slice(&m.start_sec.to_le_bytes());
             kp[8..12].copy_from_slice(&m.start_usec.to_le_bytes());
-            kp[0x20..0x24].copy_from_slice(&0x0000_0006u32.to_le_bytes());
+            let pflags = 0x0000_0006u32 | self.mach_exc.proc_p_flags(pid);
+            kp[0x20..0x24].copy_from_slice(&pflags.to_le_bytes());
             kp[0x24] = 2;
             kp[0x28..0x2c].copy_from_slice(&(pid as i32).to_le_bytes());
             let raw_comm = m.comm.lock().clone();
@@ -462,7 +465,8 @@ impl RamFs {
 
                 let build_bsdinfo = || -> [u8; 136] {
                     let mut b = [0u8; 136];
-                    b[0..4].copy_from_slice(&0x06u32.to_le_bytes());
+                    let pbf = 0x06u32 | self.mach_exc.proc_p_flags(pid as u32);
+                    b[0..4].copy_from_slice(&pbf.to_le_bytes());
                     b[4..8].copy_from_slice(&2u32.to_le_bytes());
                     b[12..16].copy_from_slice(&(pid as u32).to_le_bytes());
                     b[16..20].copy_from_slice(&ppid.to_le_bytes());
@@ -612,18 +616,24 @@ impl RamFs {
     }
 
     pub fn signal_pid(&self, target_pid: u32, signo: u32) -> BsdResult<()> {
-        let (sigs, task_opt) = {
+        let (sigs, task_opt, uid_val) = {
             let g = self.proc_signals.lock();
             let Some(m) = g.get(&target_pid) else {
                 return Err(Errno::Esrch);
             };
-            (m.sigs.upgrade().ok_or(Errno::Esrch)?, m.task.upgrade())
+            (
+                m.sigs.upgrade().ok_or(Errno::Esrch)?,
+                m.task.upgrade(),
+                m.uid.load(Ordering::Acquire),
+            )
         };
         if signo == 0 {
             return Ok(());
         }
-        if signo == crate::signal::SIGCONT || signo == crate::signal::SIGKILL {
-            if let Some(t) = task_opt {
+        if let Some(ref t) = task_opt {
+            self.mach_exc
+                .maybe_deliver_signal_exception(t, target_pid, uid_val, signo);
+            if signo == crate::signal::SIGCONT || signo == crate::signal::SIGKILL {
                 t.set_suspended(false);
             }
         }
@@ -790,6 +800,7 @@ impl RamFs {
             let _ = self.signal_pid(ppid, SIGCHLD);
         }
         self.rlimit_ledger.cleanup_on_exit(pid);
+        self.mach_exc.cleanup_on_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 
@@ -818,6 +829,23 @@ impl RamFs {
         } else {
             rec_pgid == ((-req_pid) as u32)
         }
+    }
+
+    pub fn reap_child_or_traced_stop(
+        &self,
+        caller_pid: u32,
+        caller_pgid: u32,
+        req_pid: i32,
+        options: i32,
+        peek_only: bool,
+    ) -> Option<ExitedChildInfo> {
+        if let Some(stopped) =
+            self.mach_exc
+                .take_traced_stop_for_wait(self, caller_pid, req_pid, options, peek_only)
+        {
+            return Some(stopped);
+        }
+        self.reap_child_for_parent(caller_pid, caller_pgid, req_pid, peek_only)
     }
 
     pub fn reap_child_for_parent(

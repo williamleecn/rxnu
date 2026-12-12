@@ -271,6 +271,12 @@ impl XnuSyscallRouter {
                 crate::rlimit_ledger::evaluate_sys_setrlimit(proc, frame.arg0_rdi as u32, frame.arg1_rsi)
             }
             SYS_PROC_RLIMIT_CONTROL => Ok(0),
+            SYS_REGISTER_UEXC_HANDLER => {
+                proc.vfs
+                    .mach_exc
+                    .register_uexc_handler(proc.pid, frame.arg0_rdi, frame.arg1_rsi);
+                Ok(0)
+            }
             SYS_GETRUSAGE => {
                 crate::rlimit_ledger::evaluate_sys_getrusage(proc, frame.arg0_rdi as i32, frame.arg1_rsi)
             }
@@ -838,7 +844,6 @@ impl XnuSyscallRouter {
             | SYS_COALITION_INFO
             | SYS_PROC_TRACE_LOG
             | SYS_PERSONA
-            | SYS_REGISTER_UEXC_HANDLER
             | SYS_NET_QOS_GUIDELINE
             | SYS_OS_FAULT_WITH_PAYLOAD
             | SYS_OBJC_BP_ASSIST_CFG_NP

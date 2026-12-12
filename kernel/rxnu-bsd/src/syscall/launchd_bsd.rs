@@ -42,6 +42,15 @@ impl XnuSyscallRouter {
         let mut handled = true;
         let res: BsdResult<i64> = (|| match num {
             // `reboot(int howto)` (`#55`, `bsd/kern/kern_xxx.c`): root-only clean system halt/reboot!
+            SYS_PTRACE => proc.vfs.mach_exc.handle_ptrace(
+                &proc.vfs,
+                proc,
+                frame.arg0_rdi as i32,
+                frame.arg1_rsi as i32,
+                frame.arg2_rdx,
+                frame.arg3_r10 as i32,
+            ),
+
             SYS_REBOOT => {
                 if proc.euid.load(Ordering::Acquire) != 0 {
                     return Err(Errno::Eperm);

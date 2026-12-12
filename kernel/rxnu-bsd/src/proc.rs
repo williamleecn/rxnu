@@ -259,6 +259,7 @@ impl BsdProcess {
     pub fn fork_cow_child(&self, child_pid: u32) -> BsdResult<Arc<Self>> {
         let _ = crate::sandbox::check_and_inherit_on_fork(self)?;
         self.vfs.rlimit_ledger.inherit_on_fork(self.pid, child_pid);
+        self.vfs.mach_exc.inherit_on_fork(self.pid, child_pid);
         let child_task = self
             .task
             .fork_cow_from(child_pid)

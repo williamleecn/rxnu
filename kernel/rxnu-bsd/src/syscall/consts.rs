@@ -19,6 +19,7 @@ pub const SYS_GETPID: u32 = 20;
 pub const SYS_SETUID: u32 = 23;
 pub const SYS_GETUID: u32 = 24;
 pub const SYS_GETEUID: u32 = 25;
+pub const SYS_PTRACE: u32 = 26;
 pub const SYS_RECVMSG: u32 = 27;
 pub const SYS_SENDMSG: u32 = 28;
 pub const SYS_RECVFROM: u32 = 29;

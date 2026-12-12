@@ -247,34 +247,7 @@ impl IokitMigServer {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
 
-            // `host_set_exception_ports` (`414`), `host_get_exception_ports` (`415`), `host_swap_exception_ports` (`416`)
-            414 => {
-                if caller.uid != 0 {
-                    return Err(KernReturn::NoAccess);
-                }
-                if req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 16 + 20 {
-                    let pd = MachPortDescriptorWire::decode(
-                        &body[MachMsgHeaderWire::SIZE + 4..MachMsgHeaderWire::SIZE + 16],
-                    )?;
-                    let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE + 16);
-                    r.skip_ndr()?;
-                    let mask = r.read_u32().unwrap_or(0);
-                    let behavior = r.read_u32().unwrap_or(0) as i32;
-                    let flavor = r.read_u32().unwrap_or(0) as i32;
-                    let mut g = self.host_exception_ports.lock();
-                    g.retain(|(m, _, _, _)| (*m & mask) == 0);
-                    if pd.name.raw() != 0 {
-                        if let Ok(p) = caller.ipc.lock().lookup_receive_or_send(pd.name) {
-                            g.push((mask, p, behavior, flavor));
-                        }
-                    }
-                }
-                Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
-            }
-            415 | 416 => {
-                let entries = self.host_exception_ports.lock().clone();
-                Ok(Self::encode_exception_ports_reply(caller, req_hdr, &entries))
-            }
+            414..=416 => self.srv_host_exception_ports(caller, req_hdr, body),
 
             MIG_TASK_GET_MACH_VOUCHER
             | MIG_TASK_SWAP_MACH_VOUCHER
@@ -858,54 +831,8 @@ impl IokitMigServer {
                 }
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
-            // `task_set_exception_ports` (`3413`), `task_get_exception_ports` (`3414`), `task_swap_exception_ports` (`3415`)
-            3413 => {
-                if req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 16 + 20 {
-                    let pd = MachPortDescriptorWire::decode(
-                        &body[MachMsgHeaderWire::SIZE + 4..MachMsgHeaderWire::SIZE + 16],
-                    )?;
-                    let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE + 16);
-                    r.skip_ndr()?;
-                    let mask = r.read_u32().unwrap_or(0);
-                    let behavior = r.read_u32().unwrap_or(0) as i32;
-                    let flavor = r.read_u32().unwrap_or(0) as i32;
-                    let p_opt = if pd.name.raw() == 0 {
-                        None
-                    } else {
-                        caller.ipc.lock().lookup_receive_or_send(pd.name).ok()
-                    };
-                    target.set_exception_port(mask, p_opt, behavior, flavor);
-                }
-                Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
-            }
-            3414 | 3415 => {
-                let mut r = WireReader::new(
-                    body,
-                    if req_hdr.is_complex() {
-                        MachMsgHeaderWire::SIZE + 16
-                    } else {
-                        MachMsgHeaderWire::SIZE
-                    },
-                );
-                let mask = if r.skip_ndr().is_ok() {
-                    r.read_u32().unwrap_or(0xFFFF_FFFF)
-                } else {
-                    0xFFFF_FFFF
-                };
-                let old = target.get_exception_ports(mask);
-                if req_hdr.msgh_id == 3415 && req_hdr.is_complex() && body.len() >= 40 {
-                    if let Ok(pd) = MachPortDescriptorWire::decode(&body[28..40]) {
-                        let beh = r.read_u32().unwrap_or(0) as i32;
-                        let flv = r.read_u32().unwrap_or(0) as i32;
-                        let p_opt = if pd.name.raw() == 0 {
-                            None
-                        } else {
-                            caller.ipc.lock().lookup_receive_or_send(pd.name).ok()
-                        };
-                        target.set_exception_port(mask, p_opt, beh, flv);
-                    }
-                }
-                Ok(Self::encode_exception_ports_reply(caller, req_hdr, &old))
+            3413..=3415 | 3613..=3615 => {
+                self.srv_task_or_thread_exception_ports(&target, caller, req_hdr, body)
             }
 
             MIG_SEMAPHORE_DESTROY => {
@@ -946,8 +873,7 @@ impl IokitMigServer {
             MIG_THREAD_GET_STATE | MIG_THREAD_INFO | MIG_THREAD_POLICY_GET => {
                 self.srv_3612_thread_info_or_state(caller, req_hdr, body)
             }
-            3614 | 3615 => Ok(Self::encode_exception_ports_reply(caller, req_hdr, &[])),
-            3604 | 3609 | MIG_THREAD_SET_SPECIAL_PORT | 3613 | MIG_THREAD_POLICY
+            3604 | 3609 | MIG_THREAD_SET_SPECIAL_PORT | MIG_THREAD_POLICY
             | MIG_THREAD_POLICY_SET | MIG_THREAD_SET_POLICY | MIG_THREAD_SET_MACH_VOUCHER => {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }

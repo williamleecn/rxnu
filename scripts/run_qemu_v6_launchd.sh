@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v10.1.0 (M56) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v10.2.0 (M57) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -119,6 +119,9 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vblkctl" \
     --out "${ROOT_DIR}/target/rkext_build/vblkctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ptractl" \
+    --out "${ROOT_DIR}/target/rkext_build/ptractl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -137,6 +140,7 @@ RXNU_AUDIOCTL_MACHO="${ROOT_DIR}/target/rkext_build/audioctl.macho" \
 RXNU_DISPLAYCTL_MACHO="${ROOT_DIR}/target/rkext_build/displayctl.macho" \
 RXNU_RLIMITCTL_MACHO="${ROOT_DIR}/target/rkext_build/rlimitctl.macho" \
 RXNU_VBLKCTL_MACHO="${ROOT_DIR}/target/rkext_build/vblkctl.macho" \
+RXNU_PTRACTL_MACHO="${ROOT_DIR}/target/rkext_build/ptractl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -356,7 +360,7 @@ PYEOF
     SRV_PID=$!
     sleep 0.3
 
-    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] RXNU v10.1.0 (M56) Full 12-Phase Production Suite ==="
+    echo "=== [3/3] Booting 4-Core QEMU Q35 [accel=${ACCEL_MODE}] RXNU v10.2.0 (M57) Full 12-Phase Production Suite ==="
     QEMU_TIMEOUT="${QEMU_TIMEOUT:-620}"
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_serial.log"
     rm -f "${OUT_LOG}"
@@ -450,7 +454,7 @@ echo "FIRMLINK_DATA_OK" > /Users/m38_firmlink.txt
 /bin/cat /System/Volumes/Data/Users/m38_firmlink.txt
 /sbin/mount
 /bin/df -h
-/usr/sbin/ioreg -b -n "macOS Base System@2"
+/usr/sbin/ioreg -r -b -n "macOS Base System@2"
 echo "=== [M39-CHECK 7] POSIX TTY (/bin/stty -a), GOP /dev/ttyv0 & Native Apple /usr/sbin/sshd ==="
 /bin/stty -a
 echo "RXNU_TTYV0_GOP_VT100_OK" > /dev/ttyv0 && echo "TTYV0_WRITE_EXIT=$?"
@@ -459,7 +463,7 @@ __WAIT_FOR__ TTYV0_WRITE_EXIT=0
 /usr/sbin/sshd -f /private/etc/ssh/sshd_config_rxnu && /bin/ps -ax | /usr/bin/grep sshd
 echo "=== [M40-CHECK 8] Mach-O LC_CODE_SIGNATURE (/usr/bin/codesign) & IOSurfaceRoot IORegistry ==="
 /usr/bin/codesign -dv /bin/ls 2>&1
-/usr/sbin/ioreg -b -n "IOSurfaceRoot"
+/usr/sbin/ioreg -r -b -n "IOSurfaceRoot"
 echo "=== [M43-CHECK 9] IOStorageFamily, diskarbitrationd, diskutil, gpt, lsof & hostinfo ==="
 /usr/bin/hostinfo && echo "M43_HOSTINFO_EXIT=$?"
 /usr/sbin/gpt -r show /dev/disk0 && echo "M43_GPT_EXIT=$?"
@@ -475,9 +479,9 @@ echo "=== [M44-CHECK 10] Dual-Stack IPv6 (ping6 ::1), netstat PCB/Routes, UDP DN
 /usr/bin/dig @10.0.3.2 -p 15353 rxnu-m44.test +short && echo "M44_DIG_EXIT=$?"
 /usr/bin/ssh -n -T -p 22 -i /private/var/root/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/tmp/known_hosts -o BatchMode=yes root@127.0.0.1 'echo RXNU_M44_LIVE_SSH_PORT22_OK' && echo "M44_SSH_EXIT=$?"
 echo "=== [M45-CHECK 11] PCIe VirtIO-GPU 2D VT-d Zero-Copy IOSurface Scanout & AMFI / codesign -v / spctl ==="
-/usr/sbin/ioreg -b -n "AppleVirtIOGPUDriver"
-/usr/sbin/ioreg -b -n "IOSurfaceRoot"
-/usr/sbin/ioreg -b -n "AppleMobileFileIntegrity"
+/usr/sbin/ioreg -r -b -n "AppleVirtIOGPUDriver"
+/usr/sbin/ioreg -r -b -n "IOSurfaceRoot"
+/usr/sbin/ioreg -r -b -n "AppleMobileFileIntegrity"
 /usr/local/bin/ls_amfi_signed -1 /sbin/launchd && echo "M45_SIGNED_EXEC_EXIT=$?"
 /usr/bin/codesign -v -v /usr/local/bin/ls_amfi_signed 2>&1 && echo "M45_CODESIGN_VERIFY_EXIT=$?"
 /usr/bin/codesign -dv /usr/libexec/amfid 2>&1 | /usr/bin/head -n 6
@@ -523,7 +527,7 @@ echo "=== [M49-CHECK 15] VirtIO-GPU cursorq Hardware Cursor, Double-Buffered Dam
 echo "M49_GPU_CURSOR_HID_DONE=1"
 __WAIT_FOR__ M49_GPU_CURSOR_HID_DONE=1
 echo "=== [M50-CHECK 16] Darwin Seatbelt Sandbox MAC (__mac_syscall), sandbox-exec, Firmlink Guard & AppleSystemPolicy ==="
-/usr/sbin/ioreg -b -n "AppleSystemPolicy"
+/usr/sbin/ioreg -r -b -n "AppleSystemPolicy"
 /usr/bin/codesign -v -v /usr/bin/sandbox-exec 2>&1 && echo "M50_SBX_CODESIGN_EXIT=$?"
 /usr/bin/sandbox-exec -n no-network /usr/bin/curl -sS http://10.0.3.2:18080/ 2>&1 || echo "M50_SBX_NONET_BLOCKED=1"
 /usr/bin/sandbox-exec -n no-write-except-temporary /bin/sh -c 'echo SBX_TMP_WRITE_OK > /tmp/m50_ok.txt && /bin/cat /tmp/m50_ok.txt && (echo BLOCK > /Users/m50_deny.txt 2>/dev/null || echo M50_SBX_NOWRITE_USERS_BLOCKED=1)'
@@ -533,7 +537,7 @@ echo "=== [M50-CHECK 16] Darwin Seatbelt Sandbox MAC (__mac_syscall), sandbox-ex
 echo "M50_SEATBELT_SANDBOX_DONE=1"
 __WAIT_FOR__ M50_SEATBELT_SANDBOX_DONE=1
 echo "=== [M51-CHECK 17] SharedDylibAccelerator (Zero-#PF Eager mmap + Pre-Warmed Core Dylibs) & PCIe VirtIO-RNG Hardware TRNG ==="
-/usr/sbin/ioreg -b -n "AppleVirtIORNGDriver"
+/usr/sbin/ioreg -r -b -n "AppleVirtIORNGDriver"
 /usr/bin/head -c 16 /dev/random | /usr/bin/od -An -tx1 | /usr/bin/tr -d ' \n' && echo " M51_RANDOM_READ_EXIT=$?"
 /usr/sbin/sysctl kern.dylib_cache_summary kern.virtio_rng_summary
 echo "M51_DYLIB_RNG_DONE=1"
@@ -549,8 +553,8 @@ __WAIT_FOR__ M52_FSEVENTS_VNODE_DONE=1
 echo "=== [M53-CHECK 19] PCIe Intel ICH9 HD Audio (8086:293e + hda-duplex) VT-d Domain 13, IOAudioFamily & /dev/dsp (v9.3.0) ==="
 /bin/ls -la /dev/dsp
 /usr/bin/codesign -v -v /usr/bin/audioctl 2>&1 && echo "M53_AUDIOCTL_CODESIGN_EXIT=$?"
-/usr/sbin/ioreg -b -n "AppleHDAController"
-/usr/sbin/ioreg -b -n "AppleHDAAudioEngine"
+/usr/sbin/ioreg -r -b -n "AppleHDAController"
+/usr/sbin/ioreg -r -b -n "AppleHDAAudioEngine"
 /usr/bin/audioctl && echo "M53_AUDIOCTL_RUN_EXIT=$?"
 /usr/sbin/sysctl kern.hda_audio_summary
 echo "M53_HDA_AUDIO_DONE=1"
@@ -560,7 +564,7 @@ echo "=== [M54-CHECK 20] VirtIO-GPU VESA EDID 1.4 (VIRTIO_GPU_CMD_GET_EDID) & Dy
 /usr/bin/head -c 8 /dev/display0 | /usr/bin/od -An -tx1 | /usr/bin/tr -d ' \n' && echo " M54_EDID_MAGIC_OK"
 /usr/bin/codesign -v -v /usr/bin/displayctl 2>&1 && echo "M54_DISPLAYCTL_CODESIGN_EXIT=$?"
 /usr/bin/displayctl && echo "M54_DISPLAYCTL_RUN_EXIT=$?"
-/usr/sbin/ioreg -b -n "AppleVirtIOGPUDriver"
+/usr/sbin/ioreg -r -b -n "AppleVirtIOGPUDriver"
 /usr/sbin/sysctl kern.display_edid_summary kern.virtio_gpu_summary
 echo "M54_EDID_MODESWITCH_DONE=1"
 __WAIT_FOR__ M54_EDID_MODESWITCH_DONE=1
@@ -579,6 +583,12 @@ echo "=== [M56-CHECK 22] PCIe Modern VirtIO-Blk (virtio-blk-pci 1af4:1042) VT-d 
 /usr/sbin/sysctl kern.version kern.virtio_blk_summary
 echo "M56_VIRTIO_BLK_DONE=1"
 __WAIT_FOR__ M56_VIRTIO_BLK_DONE=1
+echo "=== [M57-CHECK 23] Mach Task Exception Ports (MIG 3413..3415 & mach_exception_raise 2405) & Darwin #26 ptrace + /usr/bin/ptractl (v10.2.0) ==="
+/usr/bin/codesign -v -v /usr/bin/ptractl 2>&1 && echo "M57_PTRACTL_CODESIGN_EXIT=$?"
+/usr/bin/ptractl && echo "M57_PTRACTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.version kern.mach_exc_summary
+echo "M57_MACH_EXC_PTRACE_DONE=1"
+__WAIT_FOR__ M57_MACH_EXC_PTRACE_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -728,7 +738,7 @@ GUEST_CMDS
         "kern.hid_input_summary: devices=2 keyboards=1 tablets=1" \
         "kern.virtio_gpu_summary: 1280x800 scanouts=1 double_buffered=1 flips=1 damage_flushes=1" \
         "M49_GPU_CURSOR_HID_DONE=1" \
-        "RXNU v10.1.0" \
+        "RXNU v10.2.0" \
         "\"IOClass\" = \"AppleSystemPolicy\"" \
         "\"HostSpecialPort\" = 29" \
         "\"SeatbeltSpecialPort\" = 14" \
@@ -777,8 +787,8 @@ GUEST_CMDS
         "\"ModeSwitches\" = 3" \
         "kern.display_edid_summary: edid_ok=1.*mfg=RHT.*active=1280x800.*mode_switches=3" \
         "M54_EDID_MODESWITCH_DONE=1" \
-        "RXNU v10\.1\.0 (M56)" \
-        "kern.version: Darwin Kernel Version 24\.2\.0: RXNU v10\.1\.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v10\.2\.0 (M57)" \
+        "kern.version: Darwin Kernel Version 24\.2\.0: RXNU v10\.2\.0 Pure-Rust x86_64 Framekernel" \
         "M55_RLIMITCTL_CODESIGN_EXIT=0" \
         "rlimitctl: nofile_emfile=24 fsize_efbig=27 sigxfsz=1 as_enomem=12 rusage_v6_res=[1-9].*footprint=[1-9].*ledger_entries=5 jetsam_prio=100 avail_mb=[1-9].*status=OK" \
         "M55_RLIMITCTL_RUN_EXIT=0" \
@@ -796,6 +806,11 @@ GUEST_CMDS
         "M56_VBLKCTL_RUN_EXIT=0" \
         "kern.virtio_blk_summary: online=1 vtd_domain=14.*serial=RXNU-VBLK-1010 sectors=32768 blk_size=512 flush_ok=1 reads=[1-9].*writes=[1-9].*flushes=[1-9].*sectors_read=[1-9].*sectors_written=[1-9]" \
         "M56_VIRTIO_BLK_DONE=1" \
+        "M57_PTRACTL_CODESIGN_EXIT=0" \
+        "ptractl: mig_3413_3415=OK deny_ebusy=16 p_traced=0x800 stop_wstatus=0x117f exc_msgh_id=2405 exc_code=0x10003 poke_word=0x4f4b3537 pt_kill_sig=9 status=OK" \
+        "M57_PTRACTL_RUN_EXIT=0" \
+        "kern.mach_exc_summary: exc_port_ops=[1-9].*exc_upcalls=[1-9].*ptrace_ops=[1-9].*deny_attach=[1-9].*attach_blocked=[1-9].*attaches=[1-9].*detaches=[1-9].*kills=[1-9].*mem_ops=[1-9]" \
+        "M57_MACH_EXC_PTRACE_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2
@@ -864,7 +879,7 @@ VERIFY_VBLK_PY
         echo "ERROR: Unexpected IPv6 ioctl warning in ifconfig output!" >&2
         exit 1
     fi
-    echo "=== ALL V6..M56 (v10.1.0) FULL 12-PHASE LIVE PCIE VIRTIO-BLK + RLIMIT + RUSAGE_V6 + LEDGER + JETSAM + VESA EDID 1.4 + INTEL HDA + /dev/fsevents + DYLIB CACHE + VIRTIO-RNG + SEATBELT + RW APFS + 4-CORE SMP VERIFIED! ==="
+    echo "=== ALL V6..M57 (v10.2.0) FULL 12-PHASE LIVE MACH EXCEPTION PORTS + PTRACE + PCIE VIRTIO-BLK + RLIMIT + RUSAGE_V6 + LEDGER + JETSAM + VESA EDID 1.4 + INTEL HDA + /dev/fsevents + DYLIB CACHE + VIRTIO-RNG + SEATBELT + RW APFS + 4-CORE SMP VERIFIED! ==="
     exit 0
 fi
 

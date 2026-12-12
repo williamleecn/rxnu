@@ -667,3 +667,75 @@ pub fn copyout_mach_message_with_trailer(
 
     Ok(wire)
 }
+
+/// Enqueues a genuine Mach `exception_raise` (`2401`) or `mach_exception_raise` (`2405`) complex
+/// kernel upcall message onto `exc_port`, carrying `reply` (`SEND_ONCE`) + `thread` and `task` (`MOVE_SEND`) rights!
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_mach_exception_upcall(
+    exc_port: &Arc<IpcPort>,
+    sender_audit: AuditToken,
+    target_pid: u32,
+    target_tid: u64,
+    target_uid: u32,
+    msgh_id: i32,
+    exc_type: i32,
+    use_64bit_codes: bool,
+    code0: i64,
+    code1: i64,
+) -> Result<(), crate::KernReturn> {
+    if !exc_port.is_active() {
+        return Err(crate::KernReturn::InvalidRight);
+    }
+    let reply_port = IpcPort::new_message_queue();
+    reply_port.inc_send_once();
+    let reply_right = InFlightPortRight::new(reply_port, InFlightRightKind::SendOnce);
+
+    let thread_port = IpcPort::new_kobject(crate::KernelObject::Thread {
+        tid: target_tid,
+        pid: target_pid,
+    });
+    thread_port.inc_senders();
+    let thread_right = InFlightPortRight::new(thread_port, InFlightRightKind::Send);
+
+    let task_port = IpcPort::new_kobject(crate::KernelObject::Task {
+        pid: target_pid,
+        uid: target_uid,
+    });
+    task_port.inc_senders();
+    let task_right = InFlightPortRight::new(task_port, InFlightRightKind::Send);
+
+    let descs = vec![
+        KmsgDescriptor::Port(Some(thread_right), MACH_MSG_TYPE_MOVE_SEND),
+        KmsgDescriptor::Port(Some(task_right), MACH_MSG_TYPE_MOVE_SEND),
+    ];
+
+    let mut trailing = Vec::with_capacity(32);
+    trailing.extend_from_slice(&crate::wire::NDR_RECORD_X86_64);
+    trailing.extend_from_slice(&exc_type.to_le_bytes());
+    trailing.extend_from_slice(&2u32.to_le_bytes());
+    if use_64bit_codes {
+        trailing.extend_from_slice(&code0.to_le_bytes());
+        trailing.extend_from_slice(&code1.to_le_bytes());
+    } else {
+        trailing.extend_from_slice(&(code0 as i32).to_le_bytes());
+        trailing.extend_from_slice(&(code1 as i32).to_le_bytes());
+    }
+
+    let msgh_bits = MACH_MSGH_BITS_COMPLEX
+        | crate::wire::mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, MACH_MSG_TYPE_MOVE_SEND);
+    let qmsg = QueuedKmsg {
+        msg: MachMessage {
+            msgh_bits,
+            msgh_id,
+            remote_port: PortName::NULL,
+            local_port: PortName::NULL,
+            payload: Vec::new(),
+        },
+        ext: Some(TranslatedKmsgExt {
+            reply_right: Some(reply_right),
+            sender_audit,
+            complex_descriptors: Some((descs, trailing)),
+        }),
+    };
+    exc_port.enqueue_kmsg(qmsg)
+}

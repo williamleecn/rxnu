@@ -409,7 +409,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             let caller_pgid = proc.pgid.load(Ordering::Acquire);
             if let Some(reaped) =
                 proc.vfs
-                    .reap_child_for_parent(proc.pid, caller_pgid, req_pid, peek_only)
+                    .reap_child_or_traced_stop(proc.pid, caller_pgid, req_pid, options, peek_only)
             {
                 if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
                     sched.prune_inactive_exited_tasks();
@@ -727,7 +727,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     let mut act = router.dispatch(&proc, frame, &mut local);
     use crate::syscall::{
         SYS_CLOSE, SYS_CLOSE_NOCANCEL, SYS_CONNECT, SYS_CONNECT_NOCANCEL, SYS_KEVENT64,
-        SYS_KEVENT_ID, SYS_KEVENT_QOS, SYS_KILL, SYS_PTHREAD_KILL, SYS_SENDMSG,
+        SYS_KEVENT_ID, SYS_KEVENT_QOS, SYS_KILL, SYS_PTHREAD_KILL, SYS_PTRACE, SYS_SENDMSG,
         SYS_SENDMSG_NOCANCEL, SYS_SENDTO, SYS_SENDTO_NOCANCEL, SYS_WORKQ_OPEN, SYS_WRITE,
         SYS_WRITEV, SYS_WRITEV_NOCANCEL, SYS_WRITE_NOCANCEL,
     };
@@ -735,7 +735,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     let is_stream_or_sig = matches!(
         decoded,
         XnuSyscall::UnixBsd(
-            SYS_KILL | SYS_PTHREAD_KILL | SYS_WRITE | SYS_WRITE_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL
+            SYS_KILL | SYS_PTHREAD_KILL | SYS_PTRACE | SYS_WRITE | SYS_WRITE_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL
             | SYS_SENDTO | SYS_SENDTO_NOCANCEL | SYS_SENDMSG | SYS_SENDMSG_NOCANCEL | SYS_CONNECT
             | SYS_CONNECT_NOCANCEL | SYS_CLOSE | SYS_CLOSE_NOCANCEL
         )

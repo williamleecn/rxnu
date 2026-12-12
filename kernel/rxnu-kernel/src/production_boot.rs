@@ -511,6 +511,16 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
             "com.apple.vblkctl",
         );
     }
+    const STAGED_PTRACTL: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/ptractl.macho"));
+    if !STAGED_PTRACTL.is_empty() {
+        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(
+            vfs,
+            "/usr/bin/ptractl",
+            STAGED_PTRACTL,
+            "com.apple.ptractl",
+        );
+    }
     vfs.enable_oslog_device();
 
     let logd_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -745,7 +755,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v10.1.0 (M56) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v10.2.0 (M57) -- Initializing hardware & Mach/BSD Framekernel...");
 
     let registry = IoRegistry::new();
     let pci_mgr = BusManager::new(PciBus, &registry);
@@ -901,6 +911,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             "/usr/bin/displayctl",
             "/usr/bin/rlimitctl",
             "/usr/bin/vblkctl",
+            "/usr/bin/ptractl",
         ] {
             let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(&root_vfs, seed_bin);
         }

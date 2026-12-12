@@ -220,9 +220,9 @@ impl XnuSyscallRouter {
                 let status_uptr = frame.arg1_rsi;
                 let options = frame.arg2_rdx as i32;
                 let caller_pgid = proc.pgid.load(Ordering::Acquire);
-                if let Some(info) =
-                    proc.vfs
-                        .reap_child_for_parent(proc.pid, caller_pgid, req_pid, false)
+                if let Some(info) = proc
+                    .vfs
+                    .reap_child_or_traced_stop(proc.pid, caller_pgid, req_pid, options, false)
                 {
                     if status_uptr != 0 {
                         proc.task

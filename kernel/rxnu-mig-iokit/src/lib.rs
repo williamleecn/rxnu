@@ -47,11 +47,13 @@ use rxnu_osserialize::decode_auto;
 pub mod client_wire;
 pub mod consts;
 mod core_mach_mig;
+pub mod exc_mig;
 mod host_pset_mig;
 mod launchd_mach_mig;
 mod registry_mig;
 
 pub use consts::*;
+pub use exc_mig::mach_exc_ports_ops_count;
 
 /// Stateless wire reader over a MIG request body.
 mod wire_helpers;

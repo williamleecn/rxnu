@@ -20,6 +20,8 @@ pub mod dylib_cache_consts;
 pub mod errno;
 pub mod ipc_tty;
 pub mod kqueue;
+pub mod mach_exc;
+pub mod mach_exc_consts;
 pub mod mach_fat;
 pub mod macho;
 pub mod posix_spawn_abi;
