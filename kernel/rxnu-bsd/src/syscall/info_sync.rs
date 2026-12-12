@@ -484,6 +484,11 @@ impl XnuSyscallRouter {
                 if let Some(meta_res) = super::sysctl_tree::try_handle_ctl_sysctl_meta(proc, &mib, oldp, oldlenp) {
                     return meta_res;
                 }
+                if mib[0] == 1 && mib[1] == crate::kdebug_consts::KERN_KDEBUG {
+                    return crate::kdebug::handle_kern_kdebug_sysctl(
+                        proc, &mib, oldp, oldlenp, newp, newlen,
+                    );
+                }
                 // `CTL_SYSCTL` `[0, 3]` (`sysctl.name2oid`) used by `libsystem_c` `sysctlbyname()`!
                 if mib[0] == 0 && mib[1] == 3 {
                     if newp == 0 || newlen == 0 || newlen > 256 {
@@ -778,8 +783,31 @@ impl XnuSyscallRouter {
                     .map_err(Errno::from_kern_return)?;
                 Ok(0)
             }
-            SYS_KDEBUG_TYPEFILTER => Err(Errno::Einval),
-            SYS_KDEBUG_TRACE_STRING | SYS_KDEBUG_TRACE64 | SYS_KDEBUG_TRACE => Ok(0),
+            SYS_KDEBUG_TYPEFILTER => {
+                crate::kdebug::handle_sys_kdebug_typefilter(proc, frame.arg0_rdi, frame.arg1_rsi)
+            }
+            SYS_KDEBUG_TRACE_STRING => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                crate::kdebug::handle_sys_kdebug_trace_string(
+                    proc,
+                    tid,
+                    frame.arg0_rdi as u32,
+                    frame.arg1_rsi,
+                    frame.arg2_rdx,
+                )
+            }
+            SYS_KDEBUG_TRACE64 | SYS_KDEBUG_TRACE => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                crate::kdebug::handle_sys_kdebug_trace64(
+                    proc,
+                    tid,
+                    frame.arg0_rdi as u32,
+                    frame.arg1_rsi,
+                    frame.arg2_rdx,
+                    frame.arg3_r10,
+                    frame.arg4_r8,
+                )
+            }
             SYS_SHM_OPEN => {
                 let raw_name = proc
                     .task

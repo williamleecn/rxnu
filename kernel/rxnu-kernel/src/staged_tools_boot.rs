@@ -16,6 +16,7 @@ const STAGED_RLIMITCTL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rlimit
 const STAGED_VBLKCTL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vblkctl.macho"));
 const STAGED_PTRACTL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ptractl.macho"));
 const STAGED_PFCTL_LITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pfctl_lite.macho"));
+const STAGED_KTRACE_LITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ktrace_lite.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -60,6 +61,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_PFCTL_LITE,
             "com.apple.pfctl_lite",
         ),
+        (
+            "/usr/bin/ktrace_lite",
+            STAGED_KTRACE_LITE,
+            "com.apple.ktrace_lite",
+        ),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -88,6 +94,7 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/vblkctl",
         "/usr/bin/ptractl",
         "/usr/bin/pfctl_lite",
+        "/usr/bin/ktrace_lite",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

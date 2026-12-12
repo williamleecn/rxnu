@@ -18,7 +18,7 @@ const SYS_WRITE: u32 = 4;
 const SYS_WAIT4: u32 = 7;
 const SYS_PTRACE: u32 = 26;
 const SYS_SYSCTL: u32 = 202;
-const SYS_NANOSLEEP: u32 = 240;
+const SYS_SELECT: u32 = 93;
 
 const MACH_TRAP_PORT_ALLOCATE: u32 = 16;
 const MACH_TRAP_PORT_INSERT_RIGHT: u32 = 21;
@@ -178,8 +178,8 @@ fn write_u32_hex(fd: i32, val: u32) {
 }
 
 unsafe fn sleep_ms(ms: u64) {
-    let ts: [u64; 2] = [ms / 1000, (ms % 1000) * 1_000_000];
-    let _ = bsd_syscall6(SYS_NANOSLEEP, ts.as_ptr() as u64, 0, 0, 0, 0, 0);
+    let tv: [u64; 2] = [ms / 1000, (ms % 1000) * 1_000];
+    let _ = bsd_syscall6(SYS_SELECT, 0, 0, 0, 0, tv.as_ptr() as u64, 0);
 }
 
 unsafe fn query_proc_p_flag(pid: u32) -> u32 {

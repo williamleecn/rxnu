@@ -19,6 +19,8 @@ pub mod dylib_cache;
 pub mod dylib_cache_consts;
 pub mod errno;
 pub mod ipc_tty;
+pub mod kdebug;
+pub mod kdebug_consts;
 pub mod kqueue;
 pub mod mach_exc;
 pub mod mach_exc_consts;

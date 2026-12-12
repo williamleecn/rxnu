@@ -522,11 +522,15 @@ impl MachExceptionPtraceSubsystem {
                     }
                 }
                 if request != PT_WRITE_U {
-                    target_task
-                        .vm
-                        .lock()
-                        .write_user_bytes(addr, &data.to_le_bytes())
-                        .map_err(|_| Errno::Efault)?;
+                    let cr3 = {
+                        let mut vm = target_task.vm.lock();
+                        vm.write_user_bytes(addr, &data.to_le_bytes())
+                            .map_err(|_| Errno::Efault)?;
+                        vm.cr3_phys()
+                    };
+                    if cr3 != 0 {
+                        let _ = rxnu_hal::smp_tlb::shootdown_tlb_for_cr3(cr3, addr & !0xFFF, 1);
+                    }
                     self.memory_peeks_pokes.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(0)

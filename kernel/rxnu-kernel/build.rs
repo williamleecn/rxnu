@@ -34,4 +34,5 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_VBLKCTL_MACHO", "vblkctl.macho");
     stage_optional_macho(&out_dir, "RXNU_PTRACTL_MACHO", "ptractl.macho");
     stage_optional_macho(&out_dir, "RXNU_PFCTL_LITE_MACHO", "pfctl_lite.macho");
+    stage_optional_macho(&out_dir, "RXNU_KTRACE_LITE_MACHO", "ktrace_lite.macho");
 }

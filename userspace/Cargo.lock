@@ -23,6 +23,10 @@ name = "bin-fswatch"
 version = "0.1.0"
 
 [[package]]
+name = "bin-ktrace-lite"
+version = "0.1.0"
+
+[[package]]
 name = "bin-net-hid"
 version = "1.0.0"
 
@@ -83,4 +87,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "10.3.0"
+version = "10.4.0"

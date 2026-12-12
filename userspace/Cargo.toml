@@ -20,6 +20,7 @@ members = [
     "bin-vblkctl",
     "bin-ptractl",
     "bin-pfctl-lite",
+    "bin-ktrace-lite",
 ]
 
 [profile.release]

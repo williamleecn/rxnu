@@ -470,7 +470,40 @@ impl XnuSyscallRouter {
             }
             XnuSyscall::MachTrap(num) => {
                 stats.mach_traps += 1;
+                let kd_on = proc.vfs.kdebug.is_enabled();
+                if kd_on {
+                    let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                    let eid = crate::kdebug_consts::kdbg_eventid(
+                        crate::kdebug_consts::DBG_MACH,
+                        crate::kdebug_consts::DBG_MACH_EXCP_SC,
+                        (num & 0x3FFF) as u16,
+                    );
+                    proc.vfs.kdebug.record_kernel_tracepoint(
+                        tid,
+                        eid | crate::kdebug_consts::DBG_FUNC_START,
+                        frame.arg0_rdi,
+                        frame.arg1_rsi,
+                        frame.arg2_rdx,
+                        frame.arg3_r10,
+                    );
+                }
                 let rc = self.handle_mach_trap(proc, num, frame);
+                if kd_on {
+                    let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                    let eid = crate::kdebug_consts::kdbg_eventid(
+                        crate::kdebug_consts::DBG_MACH,
+                        crate::kdebug_consts::DBG_MACH_EXCP_SC,
+                        (num & 0x3FFF) as u16,
+                    );
+                    proc.vfs.kdebug.record_kernel_tracepoint(
+                        tid,
+                        eid | crate::kdebug_consts::DBG_FUNC_END,
+                        rc as u64,
+                        0,
+                        0,
+                        0,
+                    );
+                }
                 SyscallAction::ReturnToUser(rc)
             }
             XnuSyscall::UnixBsd(SYS_EXIT) => {
@@ -625,7 +658,44 @@ impl XnuSyscallRouter {
             }
             XnuSyscall::UnixBsd(num) => {
                 stats.bsd_syscalls += 1;
+                let kd_on = proc.vfs.kdebug.is_enabled() && !(177..=180).contains(&num);
+                if kd_on {
+                    let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                    let eid = crate::kdebug_consts::kdbg_eventid(
+                        crate::kdebug_consts::DBG_BSD,
+                        crate::kdebug_consts::DBG_BSD_EXCP_SC,
+                        (num & 0x3FFF) as u16,
+                    );
+                    proc.vfs.kdebug.record_kernel_tracepoint(
+                        tid,
+                        eid | crate::kdebug_consts::DBG_FUNC_START,
+                        frame.arg0_rdi,
+                        frame.arg1_rsi,
+                        frame.arg2_rdx,
+                        frame.arg3_r10,
+                    );
+                }
                 let sys_res = self.handle_bsd_syscall(proc, num, frame, stats);
+                if kd_on {
+                    let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                    let eid = crate::kdebug_consts::kdbg_eventid(
+                        crate::kdebug_consts::DBG_BSD,
+                        crate::kdebug_consts::DBG_BSD_EXCP_SC,
+                        (num & 0x3FFF) as u16,
+                    );
+                    let (err_c, ret_v) = match sys_res {
+                        Ok(v) => (0u64, v as u64),
+                        Err(e) => (e.code() as u64, 0),
+                    };
+                    proc.vfs.kdebug.record_kernel_tracepoint(
+                        tid,
+                        eid | crate::kdebug_consts::DBG_FUNC_END,
+                        err_c,
+                        ret_v,
+                        0,
+                        0,
+                    );
+                }
                 let disp_opt = proc.signals.lock().take_next_disposition();
                 if let Some(disp) = disp_opt {
                     match disp {
