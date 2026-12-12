@@ -159,6 +159,8 @@ pub enum VfsEntry {
     VirtioConsole,
     VirtioBalloon,
     EndpointSec,
+    EventlinkDev,
+    VirtioScsi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

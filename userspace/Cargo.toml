@@ -47,6 +47,11 @@ members = [
     "bin-netqosctl",
     "bin-vballoonctl",
     "bin-esctl-lite",
+    "bin-eventlinkctl",
+    "bin-msgxctl",
+    "bin-stackshotctl",
+    "bin-vscsictl",
+    "bin-csrlinkctl",
 ]
 
 [profile.release]

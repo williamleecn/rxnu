@@ -220,6 +220,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.net_tracker_qos_summary" => Some(&[1, 164]),
         "kern.virtio_balloon_summary" => Some(&[1, 165]),
         "kern.endpoint_sec_summary" => Some(&[1, 166]),
+        "kern.mach_eventlink_summary" => Some(&[1, 167]),
+        "kern.sock_batch_summary" => Some(&[1, 168]),
+        "kern.stackshot_summary" => Some(&[1, 169]),
+        "kern.virtio_scsi_summary" => Some(&[1, 170]),
+        "kern.csr_maplink_summary" => Some(&[1, 171]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -265,7 +270,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v16.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v17.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -589,6 +594,31 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 166) => {
             let mut s = proc.vfs.endpoint_sec.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 167) => {
+            let mut s = proc.vfs.eventlink.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 168) => {
+            let mut s = proc.vfs.sock_batch.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 169) => {
+            let mut s = proc.vfs.stackshot.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 170) => {
+            let mut s = proc.vfs.vscsi.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 171) => {
+            let mut s = proc.vfs.csr_maplink.telemetry_summary();
             s.push('\0');
             Ok((s.into_bytes(), false))
         }

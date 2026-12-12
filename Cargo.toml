@@ -32,6 +32,7 @@ members = [
     "drivers/drv-virtio-vsock",
     "drivers/drv-virtio-console",
     "drivers/drv-virtio-balloon",
+    "drivers/drv-virtio-scsi",
     "drivers/drv-intel-e1000e",
     "drivers/drv-intel-igc",
     "drivers/drv-hid-input",
@@ -43,7 +44,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "16.0.0"
+version = "17.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

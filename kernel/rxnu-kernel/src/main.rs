@@ -367,6 +367,8 @@ mod vblk_boot;
 mod vnet_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod vballoon_boot;
+#[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
+mod vscsi_boot;
 mod vcon_boot;
 mod vsock_boot;
 

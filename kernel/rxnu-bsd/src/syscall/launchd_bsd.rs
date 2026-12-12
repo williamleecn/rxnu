@@ -165,20 +165,38 @@ impl XnuSyscallRouter {
             532 => proc.vfs.coalition_persona.handle_coalition_ledger(proc, frame),
             SYS_PERSONA => proc.vfs.coalition_persona.handle_persona(proc, frame),
 
-            // `csrctl(uint32_t op, void *useraddr, size_t usersize)` (`#483`, `bsd/sys/csr.h`)
-            SYS_CSRCTL => {
-                let op = frame.arg0_rdi as u32;
-                let uaddr = frame.arg1_rsi;
-                let usz = frame.arg2_rdx as usize;
-                if op == 1 && uaddr != 0 && usz >= 4 {
-                    // CSR_SYSCALL_GET_ACTIVE_CONFIG -> permissive BaseSystem config (0x67f)
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(uaddr, &0x0000_067Fu32.to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(0)
+            // Phase XVIII (`M86..M90`, `v16.1.0..v17.0.0` GA):
+            SYS_MACH_EVENTLINK_SIGNAL => {
+                proc.vfs.eventlink.handle_sys_mach_eventlink_signal(proc, frame)
+            }
+            SYS_MACH_EVENTLINK_WAIT_UNTIL => {
+                proc.vfs.eventlink.handle_sys_mach_eventlink_wait_until(proc, frame)
+            }
+            SYS_MACH_EVENTLINK_SIGNAL_WAIT_UNTIL => {
+                proc.vfs
+                    .eventlink
+                    .handle_sys_mach_eventlink_signal_wait_until(proc, frame)
+            }
+            SYS_RECVMSG_X => proc.vfs.sock_batch.handle_sys_recvmsg_x(proc, frame),
+            SYS_SENDMSG_X => proc.vfs.sock_batch.handle_sys_sendmsg_x(proc, frame),
+            SYS_NETAGENT_TRIGGER => {
+                proc.vfs.sock_batch.handle_sys_netagent_trigger(proc, frame)
+            }
+            SYS_STACK_SNAPSHOT_WITH_CONFIG => {
+                proc.vfs
+                    .stackshot
+                    .handle_sys_stack_snapshot_with_config(proc, frame)
+            }
+            SYS_MICROSTACKSHOT => proc.vfs.stackshot.handle_sys_microstackshot(proc, frame),
+            SYS_CSRCTL => proc.vfs.csr_maplink.handle_sys_csrctl(proc, frame),
+            SYS_MAP_WITH_LINKING_NP => {
+                proc.vfs.csr_maplink.handle_sys_map_with_linking_np(proc, frame)
+            }
+            SYS_COALITION_POLICY_SET => {
+                proc.vfs.csr_maplink.handle_sys_coalition_policy_set(proc, frame)
+            }
+            SYS_COALITION_POLICY_GET => {
+                proc.vfs.csr_maplink.handle_sys_coalition_policy_get(proc, frame)
             }
 
             // MAC policy hooks (`__mac_execve` `#380`, `__mac_syscall` `#381`, `__mac_get_proc` `#386`, etc.)

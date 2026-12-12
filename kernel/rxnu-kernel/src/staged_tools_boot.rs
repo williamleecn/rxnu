@@ -69,6 +69,16 @@ const STAGED_VBALLOONCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/vballoonctl.macho"));
 const STAGED_ESCTL_LITE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/esctl_lite.macho"));
+const STAGED_EVENTLINKCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/eventlinkctl.macho"));
+const STAGED_MSGXCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/msgxctl.macho"));
+const STAGED_STACKSHOTCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/stackshotctl.macho"));
+const STAGED_VSCSICTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vscsictl.macho"));
+const STAGED_CSRLINKCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/csrlinkctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -248,6 +258,31 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_ESCTL_LITE,
             "com.apple.esctl_lite",
         ),
+        (
+            "/usr/bin/eventlinkctl",
+            STAGED_EVENTLINKCTL,
+            "com.apple.eventlinkctl",
+        ),
+        (
+            "/usr/bin/msgxctl",
+            STAGED_MSGXCTL,
+            "com.apple.msgxctl",
+        ),
+        (
+            "/usr/bin/stackshotctl",
+            STAGED_STACKSHOTCTL,
+            "com.apple.stackshotctl",
+        ),
+        (
+            "/usr/bin/vscsictl",
+            STAGED_VSCSICTL,
+            "com.apple.vscsictl",
+        ),
+        (
+            "/usr/bin/csrlinkctl",
+            STAGED_CSRLINKCTL,
+            "com.apple.csrlinkctl",
+        ),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -304,6 +339,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/netqosctl",
         "/usr/bin/vballoonctl",
         "/usr/bin/esctl_lite",
+        "/usr/bin/eventlinkctl",
+        "/usr/bin/msgxctl",
+        "/usr/bin/stackshotctl",
+        "/usr/bin/vscsictl",
+        "/usr/bin/csrlinkctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

@@ -107,6 +107,11 @@ pub struct RamFs {
     pub net_tracker_qos: crate::net_tracker_qos::NetTrackerQosSubsystem,
     pub vballoon: crate::vballoon::VirtioBalloonSubsystem,
     pub endpoint_sec: crate::endpoint_sec::EndpointSecSubsystem,
+    pub eventlink: crate::eventlink::MachEventlinkSubsystem,
+    pub sock_batch: crate::sock_batch::SockBatchNetagentSubsystem,
+    pub stackshot: crate::stackshot::StackshotSubsystem,
+    pub vscsi: crate::vscsi::VirtioScsiSubsystem,
+    pub csr_maplink: crate::csr_maplink::CsrMaplinkSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -171,6 +176,8 @@ impl RamFs {
         init.insert(String::from("/dev/hvc0"), VfsEntry::VirtioConsole);
         init.insert(String::from("/dev/vballoon0"), VfsEntry::VirtioBalloon);
         init.insert(String::from("/dev/es"), VfsEntry::EndpointSec);
+        init.insert(String::from("/dev/eventlink"), VfsEntry::EventlinkDev);
+        init.insert(String::from("/dev/vscsi0"), VfsEntry::VirtioScsi);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -217,6 +224,11 @@ impl RamFs {
             net_tracker_qos: crate::net_tracker_qos::NetTrackerQosSubsystem::new(),
             vballoon: crate::vballoon::VirtioBalloonSubsystem::new(),
             endpoint_sec: crate::endpoint_sec::EndpointSecSubsystem::new(),
+            eventlink: crate::eventlink::MachEventlinkSubsystem::new(),
+            sock_batch: crate::sock_batch::SockBatchNetagentSubsystem::new(),
+            stackshot: crate::stackshot::StackshotSubsystem::new(),
+            vscsi: crate::vscsi::VirtioScsiSubsystem::new(),
+            csr_maplink: crate::csr_maplink::CsrMaplinkSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -258,6 +270,8 @@ impl RamFs {
         g.insert(String::from("/dev/hvc0"), VfsEntry::VirtioConsole);
         g.insert(String::from("/dev/vballoon0"), VfsEntry::VirtioBalloon);
         g.insert(String::from("/dev/es"), VfsEntry::EndpointSec);
+        g.insert(String::from("/dev/eventlink"), VfsEntry::EventlinkDev);
+        g.insert(String::from("/dev/vscsi0"), VfsEntry::VirtioScsi);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {

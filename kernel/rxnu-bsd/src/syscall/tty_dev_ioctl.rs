@@ -42,6 +42,16 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.endpoint_sec.handle_ioctl(proc, cmd, arg_uptr);
     }
+    if proc.fds.lock().is_eventlink_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.eventlink.handle_ioctl(proc, cmd, arg_uptr);
+    }
+    if proc.fds.lock().is_vscsi_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.vscsi.handle_ioctl(proc, cmd, arg_uptr);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }

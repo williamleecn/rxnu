@@ -27,8 +27,24 @@ name = "bin-corebox"
 version = "2.5.0"
 
 [[package]]
+name = "bin-csrlinkctl"
+version = "17.0.0"
+
+[[package]]
 name = "bin-displayctl"
 version = "0.1.0"
+
+[[package]]
+name = "bin-esctl-lite"
+version = "16.0.0"
+
+[[package]]
+name = "bin-eventlinkctl"
+version = "17.0.0"
+
+[[package]]
+name = "bin-fdinfoctl"
+version = "16.0.0"
 
 [[package]]
 name = "bin-fswatch"
@@ -47,6 +63,10 @@ name = "bin-lockstatctl"
 version = "11.2.0"
 
 [[package]]
+name = "bin-msgxctl"
+version = "17.0.0"
+
+[[package]]
 name = "bin-necpctl-lite"
 version = "13.1.0"
 
@@ -57,6 +77,10 @@ version = "1.0.0"
 [[package]]
 name = "bin-netbox"
 version = "3.0.0"
+
+[[package]]
+name = "bin-netqosctl"
+version = "16.0.0"
 
 [[package]]
 name = "bin-nvramctl"
@@ -122,6 +146,14 @@ name = "bin-skywalkctl"
 version = "13.2.0"
 
 [[package]]
+name = "bin-stackshotctl"
+version = "17.0.0"
+
+[[package]]
+name = "bin-sysrejctl"
+version = "16.0.0"
+
+[[package]]
 name = "bin-ulockctl"
 version = "11.3.0"
 
@@ -132,6 +164,10 @@ version = "1.0.0"
 [[package]]
 name = "bin-uuidpolctl"
 version = "15.0.0"
+
+[[package]]
+name = "bin-vballoonctl"
+version = "16.0.0"
 
 [[package]]
 name = "bin-vblkctl"
@@ -154,6 +190,10 @@ name = "bin-voucherctl"
 version = "13.3.0"
 
 [[package]]
+name = "bin-vscsictl"
+version = "17.0.0"
+
+[[package]]
 name = "bin-vsockctl"
 version = "13.4.0"
 
@@ -171,4 +211,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "15.0.0"
+version = "17.0.0"

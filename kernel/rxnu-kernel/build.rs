@@ -61,4 +61,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_NETQOSCTL_MACHO", "netqosctl.macho");
     stage_optional_macho(&out_dir, "RXNU_VBALLOONCTL_MACHO", "vballoonctl.macho");
     stage_optional_macho(&out_dir, "RXNU_ESCTL_LITE_MACHO", "esctl_lite.macho");
+    stage_optional_macho(&out_dir, "RXNU_EVENTLINKCTL_MACHO", "eventlinkctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MSGXCTL_MACHO", "msgxctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_STACKSHOTCTL_MACHO", "stackshotctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VSCSICTL_MACHO", "vscsictl.macho");
+    stage_optional_macho(&out_dir, "RXNU_CSRLINKCTL_MACHO", "csrlinkctl.macho");
 }
