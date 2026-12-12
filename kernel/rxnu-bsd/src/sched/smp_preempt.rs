@@ -93,22 +93,28 @@ impl SmpPreemptBalancer {
             }
         }
 
-        // 1. Try local core's deque front first (excluding `from_idx` when peers exist)
-        let local_len = self.ready_deques[local_cpu].len();
-        for _ in 0..local_len {
-            if let Some(tid) = self.ready_deques[local_cpu].pop_front() {
-                if let Some(pos) = tasks.iter().position(|t| {
-                    t.tid == tid && t.state == SchedProcState::Ready && !t.proc.task.is_suspended()
-                }) {
-                    if has_from && pos == from_idx && n > 1 {
-                        continue;
-                    }
-                    self.per_cpu_dispatches[local_cpu] += 1;
-                    tasks[pos].proc.record_thread_cpu(tid, local_cpu);
-                    return Some((pos, local_cpu, false));
+        // 1. Pick the highest effective-priority runnable task from local core's deque (FIFO tie-break)!
+        let mut best_local: Option<(usize, usize, u64, u8)> = None;
+        for (q_idx, &tid) in self.ready_deques[local_cpu].iter().enumerate() {
+            if let Some(pos) = tasks.iter().position(|t| {
+                t.tid == tid && t.state == SchedProcState::Ready && !t.proc.task.is_suspended()
+            }) {
+                if has_from && pos == from_idx && n > 1 {
+                    continue;
+                }
+                let eff = super::ulock_turnstile::thread_effective_priority(tid);
+                if best_local.map_or(true, |(_, _, _, bp)| eff > bp) {
+                    best_local = Some((q_idx, pos, tid, eff));
                 }
             }
         }
+        if let Some((q_idx, pos, tid, _)) = best_local {
+            let _ = self.ready_deques[local_cpu].remove(q_idx);
+            self.per_cpu_dispatches[local_cpu] += 1;
+            tasks[pos].proc.record_thread_cpu(tid, local_cpu);
+            return Some((pos, local_cpu, false));
+        }
+        self.ready_deques[local_cpu].clear();
 
         // 2. Local deque has no waiting peer: steal from the tail of the busiest remote core!
         let mut best_victim: Option<(usize, usize)> = None;

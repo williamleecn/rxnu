@@ -150,6 +150,24 @@ impl TaskVmSpace {
         self.pmap_mode.translate(vaddr)
     }
 
+    /// Returns a canonical physical or shared-backing identity for `(vaddr)` across processes (`ulock` shared keys).
+    pub fn shared_backing_key(&self, vaddr: u64) -> Option<u64> {
+        if let Some(pa) = self.pmap_mode.translate(vaddr) {
+            return Some(pa);
+        }
+        let page_va = vaddr & !0xFFFu64;
+        let page_off = vaddr & 0xFFFu64;
+        let base_id = match self.resident.get(&page_va)? {
+            cache::ResidentPage::ExclusiveHw(f) => f.phys_addr(),
+            cache::ResidentPage::SharedHw { frame, .. } => frame.phys_addr(),
+            cache::ResidentPage::ExternalPhys { phys_addr, .. } => *phys_addr,
+            cache::ResidentPage::SimulatedPrivate(b) => (b.as_ptr() as usize) as u64,
+            cache::ResidentPage::SimulatedShared { bytes, .. } => (bytes.as_ptr() as usize) as u64,
+            cache::ResidentPage::SimulatedSharedRw(arc) => (alloc::sync::Arc::as_ptr(arc) as usize) as u64,
+        };
+        Some(base_id.wrapping_add(page_off))
+    }
+
     /// Exports `(vaddr, phys_addr, perms)` of all hardware-mapped pages in this `TaskVmSpace`
     /// (used to mirror slid `dyld_shared_cache` pages into isolated `CR3` processes without copying!).
     pub fn export_physical_mappings(&self) -> Vec<(u64, u64, PagePerms)> {

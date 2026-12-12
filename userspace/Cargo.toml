@@ -24,6 +24,7 @@ members = [
     "bin-shmregionctl",
     "bin-nvramctl",
     "bin-lockstatctl",
+    "bin-ulockctl",
 ]
 
 [profile.release]

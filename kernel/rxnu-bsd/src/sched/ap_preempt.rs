@@ -253,6 +253,7 @@ impl SchedulerInner {
                     return true;
                 }
                 SchedProcState::BlockedUlock { no_errno, .. } => {
+                    super::ulock_turnstile::detach_turnstile_thread(t.tid, true);
                     if no_errno {
                         t.ctx.rax = (-(Errno::Etimedout.code() as i64)) as u64;
                         t.ctx.rflags &= !1u64;

@@ -1,0 +1,6 @@
+[package]
+name = "bin-ulockctl"
+version = "11.3.0"
+edition = "2021"
+
+[dependencies]

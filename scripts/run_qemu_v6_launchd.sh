@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v11.2.0 (M62) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v11.3.0 (M63) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -137,6 +137,9 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-lockstatctl" \
     --out "${ROOT_DIR}/target/rkext_build/lockstatctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ulockctl" \
+    --out "${ROOT_DIR}/target/rkext_build/ulockctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -161,6 +164,7 @@ RXNU_KTRACE_LITE_MACHO="${ROOT_DIR}/target/rkext_build/ktrace_lite.macho" \
 RXNU_SHMREGIONCTL_MACHO="${ROOT_DIR}/target/rkext_build/shmregionctl.macho" \
 RXNU_NVRAMCTL_MACHO="${ROOT_DIR}/target/rkext_build/nvramctl.macho" \
 RXNU_LOCKSTATCTL_MACHO="${ROOT_DIR}/target/rkext_build/lockstatctl.macho" \
+RXNU_ULOCKCTL_MACHO="${ROOT_DIR}/target/rkext_build/ulockctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -631,6 +635,11 @@ echo "=== [M62-CHECK 28] TCB Fair FIFO Ticket IrqSpinLock, Writer-Preferring Irq
 /usr/sbin/sysctl kern.version kern.lock_stat_summary
 echo "M62_TCB_LOCK_TELEMETRY_DONE=1"
 __WAIT_FOR__ M62_TCB_LOCK_TELEMETRY_DONE=1
+echo "=== [M63-CHECK 29] Darwin Turnstile Transitive Priority-Inheritance Engine & Full ulock (#515/#544/#516) + /usr/bin/ulockctl (v11.3.0) ==="
+/usr/bin/ulockctl && echo "M63_ULOCKCTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.version kern.ulock_turnstile_summary
+echo "M63_TURNSTILE_ULOCK_DONE=1"
+__WAIT_FOR__ M63_TURNSTILE_ULOCK_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -780,7 +789,7 @@ GUEST_CMDS
         "kern.hid_input_summary: devices=2 keyboards=1 tablets=1" \
         "kern.virtio_gpu_summary: 1280x800 scanouts=1 double_buffered=1 flips=1 damage_flushes=1" \
         "M49_GPU_CURSOR_HID_DONE=1" \
-        "RXNU v11.2.0" \
+        "RXNU v11.3.0" \
         "\"IOClass\" = \"AppleSystemPolicy\"" \
         "\"HostSpecialPort\" = 29" \
         "\"SeatbeltSpecialPort\" = 14" \
@@ -829,8 +838,8 @@ GUEST_CMDS
         "\"ModeSwitches\" = 3" \
         "kern.display_edid_summary: edid_ok=1.*mfg=RHT.*active=1280x800.*mode_switches=3" \
         "M54_EDID_MODESWITCH_DONE=1" \
-        "RXNU v11\.2\.0 (M62)" \
-        "kern.version: Darwin Kernel Version 24\.2\.0: RXNU v11\.2\.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v11\.3\.0 (M63)" \
+        "kern.version: Darwin Kernel Version 24\.2\.0: RXNU v11\.3\.0 Pure-Rust x86_64 Framekernel" \
         "M55_RLIMITCTL_CODESIGN_EXIT=0" \
         "rlimitctl: nofile_emfile=24 fsize_efbig=27 sigxfsz=1 as_enomem=12 rusage_v6_res=[1-9].*footprint=[1-9].*ledger_entries=5 jetsam_prio=100 avail_mb=[1-9].*status=OK" \
         "M55_RLIMITCTL_RUN_EXIT=0" \
@@ -883,6 +892,10 @@ GUEST_CMDS
         "M62_LOCKSTATCTL_RUN_EXIT=0" \
         "kern.lock_stat_summary: spin_fast=[1-9].*rw_rfast=[1-9].*rw_wfast=[1-9].*seq_reads=[1-9].*seq_writes=[1-9].*active_lock_cpus=[1-9].*selftest_ok=1" \
         "M62_TCB_LOCK_TELEMETRY_DONE=1" \
+        "ulockctl: unfair_pi=15->63->15 shared64=OK no_errno_tmo=-60 bad_op=-22 status=OK" \
+        "M63_ULOCKCTL_RUN_EXIT=0" \
+        "kern.ulock_turnstile_summary: waits=[1-9].*wakes=[1-9].*timeouts=[1-9].*turnstiles_created=[1-9].*pi_promotions=[1-9].*pi_demotions=[1-9].*max_boosted_prio=63" \
+        "M63_TURNSTILE_ULOCK_DONE=1" \
         "=== \[V6-ALL-CHECKS-PASSED\]"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
             echo "ERROR: Missing mandatory live verification marker in serial output: ${marker}" >&2

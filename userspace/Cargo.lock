@@ -78,6 +78,10 @@ name = "bin-shmregionctl"
 version = "11.0.0"
 
 [[package]]
+name = "bin-ulockctl"
+version = "11.3.0"
+
+[[package]]
 name = "bin-uname"
 version = "1.0.0"
 
@@ -99,4 +103,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "11.2.0"
+version = "11.3.0"

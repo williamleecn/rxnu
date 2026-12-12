@@ -207,7 +207,14 @@ impl XnuSyscallRouter {
             }
             SYS_UMASK | SYS_UMASK_EXTENDED => Ok(0o022),
             SYS_GETDTABLESIZE => Ok(1024),
-            SYS_SETPRIORITY | SYS_GETPRIORITY => Ok(0),
+            SYS_SETPRIORITY => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                crate::sched::ulock_turnstile::handle_sys_setpriority(proc, tid, frame)
+            }
+            SYS_GETPRIORITY => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                crate::sched::ulock_turnstile::handle_sys_getpriority(proc, tid, frame)
+            }
             SYS_GETPGRP => Ok(proc.pgid.load(Ordering::Acquire) as i64),
             SYS_GETPGID => {
                 let raw_pid = frame.arg0_rdi as i32;
@@ -596,7 +603,11 @@ impl XnuSyscallRouter {
                     frame.arg3_r10 as i32,
                 )
             }
-            SYS_BSDTHREAD_CTL | SYS_KQUEUE_WORKLOOP_CTL => Ok(0),
+            SYS_BSDTHREAD_CTL => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                crate::sched::ulock_turnstile::handle_sys_bsdthread_ctl(proc, tid, frame)
+            }
+            SYS_KQUEUE_WORKLOOP_CTL => Ok(0),
             SYS_WORK_INTERVAL_CTL => Err(Errno::Enotsup),
 
             SYS_PSYNCH_MUTEXWAIT => {

@@ -2,7 +2,8 @@
 
 use super::*;
 
-use super::wait_sig::{handle_mach_semaphore_trap, handle_psynch_trap, handle_ulock_wait, handle_ulock_wake, signal_bsdthread_terminate_sem, suspend_or_short_spin_restart};
+use super::ulock_turnstile::{handle_ulock_wait, handle_ulock_wake};
+use super::wait_sig::{handle_mach_semaphore_trap, handle_psynch_trap, signal_bsdthread_terminate_sem, suspend_or_short_spin_restart};
 
 pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     rxnu_hal::smp_tlb::record_cpu_preempt_syscall(current_cpu_slot());

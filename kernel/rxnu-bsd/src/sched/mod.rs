@@ -32,6 +32,8 @@ use rxnu_hal::HalError;
 
 pub mod ap_preempt;
 pub mod smp_preempt;
+pub mod ulock_consts;
+pub mod ulock_turnstile;
 pub(crate) mod wait_sig;
 pub mod workq_sched;
 pub(crate) use wait_sig::{build_ring3_signal_handler_context, sleep_until_deadline_or_signal};
@@ -315,6 +317,7 @@ impl SchedulerInner {
                     ..
                 } => {
                     if now_ns >= deadline {
+                        ulock_turnstile::detach_turnstile_thread(t.tid, true);
                         if no_errno {
                             t.ctx.rax = (-(Errno::Etimedout.code() as i64)) as u64;
                             t.ctx.rflags &= !1u64;
@@ -584,6 +587,7 @@ impl SchedulerInner {
         self.tasks[cur].state = SchedProcState::Exited(raw_exit_or_neg_sig);
         self.tasks[cur].io_wait_deadline_ns = None;
         self.workq_pool.remove(&cur_tid);
+        ulock_turnstile::detach_turnstile_thread(cur_tid, false);
         if terminate_whole_proc {
             self.cleanup_workq_for_pid(pid);
             self.tasks[cur].proc.fds.lock().close_all();
