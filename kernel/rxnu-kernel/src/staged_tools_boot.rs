@@ -37,6 +37,8 @@ const STAGED_COALITIONCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/coalitionctl.macho"));
 const STAGED_VNETCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/vnetctl.macho"));
+const STAGED_AUDITCTL_LITE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/auditctl_lite.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -136,6 +138,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_VNETCTL,
             "com.apple.vnetctl",
         ),
+        (
+            "/usr/bin/auditctl_lite",
+            STAGED_AUDITCTL_LITE,
+            "com.apple.auditctl_lite",
+        ),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -176,6 +183,7 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/workintctl",
         "/usr/bin/coalitionctl",
         "/usr/bin/vnetctl",
+        "/usr/bin/auditctl_lite",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

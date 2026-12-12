@@ -29,145 +29,9 @@ impl XnuSyscallRouter {
             SYS_GETEUID => Ok(proc.euid.load(Ordering::Acquire) as i64),
             SYS_GETGID => Ok(proc.gid.load(Ordering::Acquire) as i64),
             SYS_GETEGID => Ok(proc.egid.load(Ordering::Acquire) as i64),
-            SYS_SETUID => {
-                let target = frame.arg0_rdi as u32;
-                let cur_euid = proc.euid.load(Ordering::Acquire);
-                let cur_ruid = proc.ruid.load(Ordering::Acquire);
-                let cur_suid = proc.suid.load(Ordering::Acquire);
-                if cur_euid == 0 {
-                    proc.ruid.store(target, Ordering::Release);
-                    proc.euid.store(target, Ordering::Release);
-                    proc.suid.store(target, Ordering::Release);
-                    proc.task.set_effective_uid(target);
-                    Ok(0)
-                } else if target == cur_ruid || target == cur_suid || target == cur_euid {
-                    proc.euid.store(target, Ordering::Release);
-                    proc.task.set_effective_uid(target);
-                    Ok(0)
-                } else {
-                    Err(Errno::Eperm)
-                }
-            }
-            SYS_SETEUID => {
-                let target = frame.arg0_rdi as u32;
-                let cur_euid = proc.euid.load(Ordering::Acquire);
-                let cur_ruid = proc.ruid.load(Ordering::Acquire);
-                let cur_suid = proc.suid.load(Ordering::Acquire);
-                if cur_euid == 0 || target == cur_ruid || target == cur_suid || target == cur_euid {
-                    proc.euid.store(target, Ordering::Release);
-                    proc.task.set_effective_uid(target);
-                    Ok(0)
-                } else {
-                    Err(Errno::Eperm)
-                }
-            }
-            SYS_SETREUID => {
-                let ruid_req = frame.arg0_rdi as u32;
-                let euid_req = frame.arg1_rsi as u32;
-                let cur_euid = proc.euid.load(Ordering::Acquire);
-                let cur_ruid = proc.ruid.load(Ordering::Acquire);
-                let cur_suid = proc.suid.load(Ordering::Acquire);
-                if cur_euid != 0 {
-                    if ruid_req != u32::MAX && ruid_req != cur_ruid && ruid_req != cur_euid {
-                        return Err(Errno::Eperm);
-                    }
-                    if euid_req != u32::MAX
-                        && euid_req != cur_ruid
-                        && euid_req != cur_euid
-                        && euid_req != cur_suid
-                    {
-                        return Err(Errno::Eperm);
-                    }
-                }
-                if ruid_req != u32::MAX {
-                    proc.ruid.store(ruid_req, Ordering::Release);
-                }
-                if euid_req != u32::MAX {
-                    proc.euid.store(euid_req, Ordering::Release);
-                    if ruid_req != u32::MAX {
-                        proc.suid.store(euid_req, Ordering::Release);
-                    }
-                }
-                Ok(0)
-            }
-            SYS_SETGID => {
-                let g = frame.arg0_rdi as u32;
-                let cur_euid = proc.euid.load(Ordering::Acquire);
-                let cur_rgid = proc.gid.load(Ordering::Acquire);
-                let cur_egid = proc.egid.load(Ordering::Acquire);
-                let cur_sgid = proc.sgid.load(Ordering::Acquire);
-                if cur_euid == 0 {
-                    proc.gid.store(g, Ordering::Release);
-                    proc.egid.store(g, Ordering::Release);
-                    proc.sgid.store(g, Ordering::Release);
-                    Ok(0)
-                } else if g == cur_rgid || g == cur_sgid || g == cur_egid {
-                    proc.egid.store(g, Ordering::Release);
-                    Ok(0)
-                } else {
-                    Err(Errno::Eperm)
-                }
-            }
-            SYS_SETEGID => {
-                let g = frame.arg0_rdi as u32;
-                let cur_euid = proc.euid.load(Ordering::Acquire);
-                let cur_rgid = proc.gid.load(Ordering::Acquire);
-                let cur_egid = proc.egid.load(Ordering::Acquire);
-                let cur_sgid = proc.sgid.load(Ordering::Acquire);
-                if cur_euid == 0 || g == cur_rgid || g == cur_sgid || g == cur_egid {
-                    proc.egid.store(g, Ordering::Release);
-                    Ok(0)
-                } else {
-                    Err(Errno::Eperm)
-                }
-            }
-            SYS_SETREGID => {
-                let rg = frame.arg0_rdi as u32;
-                let eg = frame.arg1_rsi as u32;
-                let cur_euid = proc.euid.load(Ordering::Acquire);
-                let cur_rgid = proc.gid.load(Ordering::Acquire);
-                let cur_egid = proc.egid.load(Ordering::Acquire);
-                let cur_sgid = proc.sgid.load(Ordering::Acquire);
-                if cur_euid != 0 {
-                    if rg != u32::MAX && rg != cur_rgid && rg != cur_egid {
-                        return Err(Errno::Eperm);
-                    }
-                    if eg != u32::MAX && eg != cur_rgid && eg != cur_egid && eg != cur_sgid {
-                        return Err(Errno::Eperm);
-                    }
-                }
-                if rg != u32::MAX {
-                    proc.gid.store(rg, Ordering::Release);
-                }
-                if eg != u32::MAX {
-                    proc.egid.store(eg, Ordering::Release);
-                    if rg != u32::MAX {
-                        proc.sgid.store(eg, Ordering::Release);
-                    }
-                }
-                Ok(0)
-            }
-            SYS_GETGROUPS => {
-                let max_cnt = frame.arg0_rdi as usize;
-                let list_va = frame.arg1_rsi;
-                let gid = proc.gid.load(Ordering::Acquire);
-                if max_cnt == 0 {
-                    return Ok(1);
-                }
-                if list_va != 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(list_va, &gid.to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(1)
-            }
-            SYS_SETGROUPS | SYS_INITGROUPS => {
-                if proc.euid.load(Ordering::Acquire) != 0 {
-                    return Err(Errno::Eperm);
-                }
-                Ok(0)
+            SYS_SETUID | SYS_SETEUID | SYS_SETREUID | SYS_SETGID | SYS_SETEGID | SYS_SETREGID
+            | SYS_GETGROUPS | SYS_SETGROUPS | SYS_INITGROUPS => {
+                proc.vfs.bsm_audit.handle_kauth_cred_syscall(proc, num, frame)
             }
             SYS_SETTID | SYS_SETSGROUPS | SYS_SETWGROUPS | SYS_SETTID_WITH_PID => Ok(0),
             SYS_GETTID => {
@@ -186,24 +50,8 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_GETSGROUPS | SYS_GETWGROUPS => Ok(0),
-            SYS_GETLOGIN => {
-                let buf_va = frame.arg0_rdi;
-                let max_len = (frame.arg1_rsi as usize).min(64);
-                let login = b"root\0";
-                if buf_va != 0 && max_len >= login.len() {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(buf_va, login)
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(0)
-            }
-            SYS_SETLOGIN => {
-                if proc.euid.load(Ordering::Acquire) != 0 {
-                    return Err(Errno::Eperm);
-                }
-                Ok(0)
+            SYS_GETLOGIN | SYS_SETLOGIN => {
+                proc.vfs.bsm_audit.handle_kauth_cred_syscall(proc, num, frame)
             }
             SYS_UMASK | SYS_UMASK_EXTENDED => Ok(0o022),
             SYS_GETDTABLESIZE => Ok(1024),
@@ -933,10 +781,6 @@ impl XnuSyscallRouter {
             }
             SYS_IOPOLICYSYS
             | SYS_PROCESS_POLICY
-            | SYS_AUDITON
-            | SYS_GETAUID
-            | SYS_GETAUDIT_ADDR
-            | SYS_AUDIT_SESSION_SELF
             | SYS_KAS_INFO
             | SYS_TELEMETRY
             | SYS_PROC_UUID_POLICY

@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v12.0.0 GA (M65) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v13.0.0 GA (M70) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -146,6 +146,21 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-psynchctl" \
     --out "${ROOT_DIR}/target/rkext_build/psynchctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-psemctl" \
+    --out "${ROOT_DIR}/target/rkext_build/psemctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-workintctl" \
+    --out "${ROOT_DIR}/target/rkext_build/workintctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-coalitionctl" \
+    --out "${ROOT_DIR}/target/rkext_build/coalitionctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vnetctl" \
+    --out "${ROOT_DIR}/target/rkext_build/vnetctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-auditctl-lite" \
+    --out "${ROOT_DIR}/target/rkext_build/auditctl_lite.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -173,6 +188,11 @@ RXNU_LOCKSTATCTL_MACHO="${ROOT_DIR}/target/rkext_build/lockstatctl.macho" \
 RXNU_ULOCKCTL_MACHO="${ROOT_DIR}/target/rkext_build/ulockctl.macho" \
 RXNU_SCHEDQOSCTL_MACHO="${ROOT_DIR}/target/rkext_build/schedqosctl.macho" \
 RXNU_PSYNCHCTL_MACHO="${ROOT_DIR}/target/rkext_build/psynchctl.macho" \
+RXNU_PSEMCTL_MACHO="${ROOT_DIR}/target/rkext_build/psemctl.macho" \
+RXNU_WORKINTCTL_MACHO="${ROOT_DIR}/target/rkext_build/workintctl.macho" \
+RXNU_COALITIONCTL_MACHO="${ROOT_DIR}/target/rkext_build/coalitionctl.macho" \
+RXNU_VNETCTL_MACHO="${ROOT_DIR}/target/rkext_build/vnetctl.macho" \
+RXNU_AUDITCTL_LITE_MACHO="${ROOT_DIR}/target/rkext_build/auditctl_lite.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -253,6 +273,137 @@ with open(out_path, "wb") as f:
     f.write(make_gpt_hdr(total_lbas - 1, 1, total_lbas - 33))
 GPT_PY
 }
+
+if [ "${MODE}" = "--verify-fast" ]; then
+    echo "=== [2/3] Fast Phase XIV (M66..M70, v13.0.0 GA) 4-Core QEMU Q35 Live Verification ==="
+    FAST_DIR="$(mktemp -d)"
+    FAST_VBLK_IMG="${FAST_DIR}/virtio_blk_fast.img"
+    truncate -s 16M "${FAST_VBLK_IMG}"
+    cleanup_fast() {
+        rm -f "${FAST_VBLK_IMG}"
+        rmdir "${FAST_DIR}" 2>/dev/null || true
+    }
+    trap cleanup_fast EXIT
+
+    OUT_LOG="${ROOT_DIR}/target/v6_launchd_fast_serial.log"
+    rm -f "${OUT_LOG}"
+    QEMU_TIMEOUT="${QEMU_TIMEOUT:-240}"
+    BOOT_START_EPOCH="$(date +%s)"
+
+    set +e
+    (
+        for _w in $(seq 1 240); do
+            if [ -f "${OUT_LOG}" ] && grep -q "bash-3\.2#" "${OUT_LOG}" 2>/dev/null; then
+                break
+            fi
+            sleep 0.3
+        done
+        sleep 0.2
+        while IFS= read -r line; do
+            if [[ "${line}" == __WAIT_FOR__\ * ]]; then
+                wait_tok="${line#__WAIT_FOR__ }"
+                for _rw in $(seq 1 900); do
+                    if [ -f "${OUT_LOG}" ] && grep -q "${wait_tok}" "${OUT_LOG}" 2>/dev/null; then
+                        break
+                    fi
+                    sleep 0.2
+                done
+                sleep 0.1
+                continue
+            fi
+            if [ "${line}" = "__SEND_LIVE_CTRL_C__" ]; then
+                for _pw in $(seq 1 120); do
+                    if [ -f "${OUT_LOG}" ] && grep -q "icmp_seq=1" "${OUT_LOG}" 2>/dev/null; then
+                        break
+                    fi
+                    sleep 0.2
+                done
+                sleep 0.2
+                printf '\003'
+                for _cw in $(seq 1 100); do
+                    if [ -f "${OUT_LOG}" ] && grep -q "127\.0\.0\.1 ping statistics" "${OUT_LOG}" 2>/dev/null; then
+                        break
+                    fi
+                    sleep 0.2
+                done
+                sleep 0.2
+                continue
+            fi
+            printf '%s\n' "${line}"
+            sleep 0.05
+        done << 'FAST_GUEST_CMDS'
+/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags
+/usr/bin/psemctl && echo "M66_PSEMCTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.posix_sem_shm_summary
+/usr/bin/workintctl && echo "M67_WORKINTCTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.work_interval_summary
+/usr/bin/coalitionctl && echo "M68_COALITIONCTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.coalition_persona_summary
+/usr/sbin/ioreg -r -b -n "AppleVirtIONetDriver"
+/usr/bin/vnetctl && echo "M69_VNETCTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.virtio_net_summary
+/usr/bin/auditctl_lite && echo "M70_AUDITCTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.bsm_audit_summary
+echo "PHASE14_M66_M70_DONE=1"
+__WAIT_FOR__ PHASE14_M66_M70_DONE=1
+/sbin/ping 127.0.0.1
+__SEND_LIVE_CTRL_C__
+echo "FAST_PING_CTRL_C_RECOVERED_OK=1"
+/sbin/reboot -q
+FAST_GUEST_CMDS
+        sleep 4
+    ) | timeout "${QEMU_TIMEOUT}s" qemu-system-x86_64 \
+        -machine q35 \
+        "${QEMU_ACCEL_ARGS[@]}" \
+        "${QEMU_IOMMU_ARGS[@]}" \
+        -smp 4 \
+        -cpu "${QEMU_CPU_MODEL}" \
+        -m 2048M \
+        -vga std \
+        -device "virtio-gpu-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+        -device "virtio-rng-pci,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+        -drive id=vblk_ssd,if=none,format=raw,file="${FAST_VBLK_IMG}" \
+        -device "virtio-blk-pci,drive=vblk_ssd,serial=RXNU-VBLK-1300,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+        -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
+        -drive format=raw,file="fat:rw:${ESP_DIR}" \
+        -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \
+        -device ide-hd,drive=sata_basesystem,bus=ide.3 \
+        -netdev user,id=net1,net=10.0.3.0/24 \
+        -device e1000e,netdev=net1,mac=52:54:00:e1:00:0e \
+        -netdev user,id=net2,net=10.0.4.0/24 \
+        -device "virtio-net-pci,netdev=net2,mac=52:54:00:1a:f4:01,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -serial stdio \
+        -display none \
+        -no-reboot | tee "${OUT_LOG}"
+    QEMU_RC="${PIPESTATUS[1]}"
+    set -e
+    BOOT_END_EPOCH="$(date +%s)"
+    echo "=== Fast Phase XIV QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
+    if [ "${QEMU_RC}" -ne 33 ]; then
+        echo "ERROR: Expected QEMU exit code 33, got ${QEMU_RC}" >&2
+        exit 1
+    fi
+    for marker in \
+        "RXNU v13.0.0 Pure-Rust x86_64 Framekernel" \
+        "hw.activecpu: 4" \
+        "M66_PSEMCTL_RUN_EXIT=0" \
+        "M67_WORKINTCTL_RUN_EXIT=0" \
+        "M68_COALITIONCTL_RUN_EXIT=0" \
+        "AppleVirtIONetController" \
+        "IONetworkInterface" \
+        "M69_VNETCTL_RUN_EXIT=0" \
+        "M70_AUDITCTL_RUN_EXIT=0" \
+        "127.0.0.1 ping statistics" \
+        "FAST_PING_CTRL_C_RECOVERED_OK=1"; do
+        if ! grep -q "${marker}" "${OUT_LOG}"; then
+            echo "ERROR: Missing mandatory Phase XIV marker: ${marker}" >&2
+            exit 1
+        fi
+    done
+    echo "=== PHASE XIV (M66..M70, v13.0.0 GA) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
+    exit 0
+fi
 
 if [ "${MODE}" = "--verify" ]; then
     echo "=== [2/3] Starting Ephemeral HTTP/1.1 + ECDSA TLS 1.3 Responder & Provisioning GPT APFS Data SSD ==="
@@ -658,6 +809,15 @@ echo "=== [M65-CHECK 31] Darwin psynch Contended Multi-Core RWLock/Mutex/CV Writ
 /usr/sbin/sysctl kern.version kern.psynch_summary
 echo "M65_PSYNCH_QOS_GA_DONE=1"
 __WAIT_FOR__ M65_PSYNCH_QOS_GA_DONE=1
+echo "=== [M66..M70-CHECK 32..36] Phase XIV POSIX Sem/SHM, work_interval/workloop, Coalition/Persona, VirtIO-Net en1 & BSM Audit/Kauth (v13.0.0 GA) ==="
+/usr/bin/psemctl && echo "M66_PSEMCTL_RUN_EXIT=$?"
+/usr/bin/workintctl && echo "M67_WORKINTCTL_RUN_EXIT=$?"
+/usr/bin/coalitionctl && echo "M68_COALITIONCTL_RUN_EXIT=$?"
+/usr/bin/vnetctl && echo "M69_VNETCTL_RUN_EXIT=$?"
+/usr/bin/auditctl_lite && echo "M70_AUDITCTL_RUN_EXIT=$?"
+/usr/sbin/sysctl kern.posix_sem_shm_summary kern.work_interval_summary kern.coalition_persona_summary kern.virtio_net_summary kern.bsm_audit_summary
+echo "M70_PHASE14_GA_DONE=1"
+__WAIT_FOR__ M70_PHASE14_GA_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "M46_PING_CTRL_C_RECOVERED_OK=1"
@@ -690,6 +850,8 @@ GUEST_CMDS
         -device ide-hd,drive=sata_apfs_data,bus=ide.1 \
         -netdev user,id=net1,net=10.0.3.0/24 \
         -device e1000e,netdev=net1,mac=52:54:00:e1:00:0e \
+        -netdev user,id=net2,net=10.0.4.0/24 \
+        -device "virtio-net-pci,netdev=net2,mac=52:54:00:1a:f4:01,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \
@@ -1041,6 +1203,8 @@ exec qemu-system-x86_64 \
     -device ide-hd,drive=sata_basesystem,bus=ide.3 \
     -netdev user,id=net1,net=10.0.3.0/24 \
     -device e1000e,netdev=net1,mac=52:54:00:e1:00:0e \
+    -netdev user,id=net2,net=10.0.4.0/24 \
+    -device "virtio-net-pci,netdev=net2,mac=52:54:00:1a:f4:01,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -serial "${SERIAL_OPT}" \
     -display none \

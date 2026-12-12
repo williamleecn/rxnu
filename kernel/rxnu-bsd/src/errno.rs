@@ -12,6 +12,7 @@ pub enum Errno {
     Eintr = 4,
     Eio = 5,
     Enxio = 6,
+    E2big = 7,
     Enoexec = 8,
     Ebadf = 9,
     Echild = 10,

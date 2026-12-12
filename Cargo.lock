@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bus-pcie"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "bus-xhci"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "drv-gop-fb"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "drv-hid-input"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-e1000e"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-hda"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-igc"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "drv-nvme"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "drv-q35-ahci-rkext"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "drv-usb-storage"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-xhci",
  "rio-kit",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-blk"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-gpu"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-net"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-rng"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "elf2macho"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-apfs",
  "rxnu-bsd",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "rio-kit"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -178,32 +178,32 @@ dependencies = [
 
 [[package]]
 name = "rxnu-apfs"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-storage",
 ]
 
 [[package]]
 name = "rxnu-boot-oc-shim"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-boot-proto"
-version = "12.4.0"
+version = "13.0.0"
 
 [[package]]
 name = "rxnu-boot-uefi"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-bsd"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "drv-hid-input",
  "rio-kit",
@@ -221,11 +221,11 @@ dependencies = [
 
 [[package]]
 name = "rxnu-crypto"
-version = "12.4.0"
+version = "13.0.0"
 
 [[package]]
 name = "rxnu-fat32"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-storage",
@@ -233,14 +233,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-hal"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-hfsplus"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-kernel"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "bus-pcie",
  "bus-xhci",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-launchd"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -290,14 +290,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-mach"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-mig-iokit"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -307,18 +307,18 @@ dependencies = [
 
 [[package]]
 name = "rxnu-net"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-osserialize"
-version = "12.4.0"
+version = "13.0.0"
 
 [[package]]
 name = "rxnu-rkext-loader"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-storage"
-version = "12.4.0"
+version = "13.0.0"
 dependencies = [
  "rxnu-hal",
 ]

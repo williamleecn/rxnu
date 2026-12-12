@@ -204,6 +204,7 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.work_interval_summary" => Some(&[1, 148]),
         "kern.coalition_persona_summary" => Some(&[1, 149]),
         "kern.virtio_net_summary" => Some(&[1, 150]),
+        "kern.bsm_audit_summary" => Some(&[1, 151]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -249,7 +250,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v12.4.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v13.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -493,6 +494,11 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 150) => {
             let mut s = crate::vfs::query_hw_vnet_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 151) => {
+            let mut s = proc.vfs.bsm_audit.telemetry_summary();
             s.push('\0');
             Ok((s.into_bytes(), false))
         }

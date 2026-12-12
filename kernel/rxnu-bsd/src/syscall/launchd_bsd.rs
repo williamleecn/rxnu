@@ -11,9 +11,7 @@
 //! - `#494`: `persona` (`kpersona_alloc`/`info`/`find`/`get` for root & system daemon personas)
 
 use super::*;
-use core::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_AUDIT_SESSION_ID: AtomicU64 = AtomicU64::new(100_000);
+use core::sync::atomic::Ordering;
 
 /// Custom `KObjectOps` wrapping a duplicated VFS `OpenFileDesc` inside a Mach `fileport` (`#433`/`#434`)!
 pub(crate) struct FileportKObject {
@@ -191,63 +189,9 @@ impl XnuSyscallRouter {
             ),
             380 | 382..=393 | 408 | 409 | 426 => Ok(0),
 
-            // BSM Audit (`audit` `#350`, `auditon` `#351`, `getauid` `#353`, `setauid` `#354`,
-            // `getaudit_addr` `#357`, `setaudit_addr` `#358`, `audit_session_self` `#428`,
-            // `audit_session_join` `#429`, `audit_session_port` `#430`)
-            350 | SYS_AUDITON | 353 | 354 | 357 | 358 => {
-                let addr_va = if num == SYS_AUDITON {
-                    frame.arg1_rsi
-                } else {
-                    frame.arg0_rdi
-                };
-                let len = if num == SYS_AUDITON {
-                    (frame.arg2_rdx as usize).min(256)
-                } else {
-                    (frame.arg1_rsi as usize).min(256)
-                };
-                let is_audit_get = if num == SYS_AUDITON {
-                    matches!(frame.arg0_rdi as i32, 2 | 4 | 6 | 8 | 9 | 10 | 11 | 20 | 22 | 24 | 26 | 28 | 29 | 32 | 36 | 38)
-                } else {
-                    num == 353 || num == 357
-                };
-                if is_audit_get && addr_va != 0 && len > 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(addr_va, &vec![0u8; len])
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(0)
-            }
-            SYS_AUDIT_SESSION_SELF => {
-                let p = proc
-                    .task
-                    .ipc
-                    .lock()
-                    .insert_send_right(IpcPort::new_kobject(KernelObject::Host))
-                    .map_err(Errno::from_kern_return)?;
-                Ok(p.raw() as i64)
-            }
-            429 => {
-                let asid = NEXT_AUDIT_SESSION_ID.fetch_add(1, Ordering::Relaxed) as i64;
-                Ok(asid)
-            }
-            // `audit_session_port(au_asid_t asid, mach_port_name_t *portnamep)` (`#432`)
-            432 => {
-                if frame.arg1_rsi != 0 {
-                    let p = proc
-                        .task
-                        .ipc
-                        .lock()
-                        .insert_send_right(IpcPort::new_kobject(KernelObject::Host))
-                        .map_err(Errno::from_kern_return)?;
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(frame.arg1_rsi, &p.raw().to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(0)
+            // Stage M70 (`v13.0.0` GA): OpenBSM Audit (`#350..#359`, `#428`, `#429`, `#432`)
+            350 | SYS_AUDITON | 353..=359 | SYS_AUDIT_SESSION_SELF | 429 | 432 => {
+                proc.vfs.bsm_audit.handle_audit_syscall(proc, num, frame)
             }
 
             // `memorystatus_control` (`#440`), `memorystatus_get_level` (`#453`), `system_override` (`#454`),

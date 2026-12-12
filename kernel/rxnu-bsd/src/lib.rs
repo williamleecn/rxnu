@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v12.3.0`) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v13.0.0` GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -11,6 +11,8 @@ extern crate alloc;
 
 pub mod amfi;
 pub mod amfi_consts;
+pub mod bsm_audit;
+pub mod bsm_audit_consts;
 pub mod coalition_persona;
 pub mod coalition_persona_consts;
 pub mod codesign;
@@ -21,6 +23,7 @@ pub mod dylib_cache;
 pub mod dylib_cache_consts;
 pub mod errno;
 pub mod ipc_tty;
+pub mod kauth_cred;
 pub mod kdebug;
 pub mod kdebug_consts;
 pub mod kqueue;

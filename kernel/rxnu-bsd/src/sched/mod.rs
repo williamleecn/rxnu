@@ -614,6 +614,7 @@ impl SchedulerInner {
             self.tasks[cur].proc.vfs.posix_sem.close_all_for_pid(pid);
             self.tasks[cur].proc.vfs.work_interval.cleanup_for_pid(pid);
             self.tasks[cur].proc.vfs.coalition_persona.record_process_exit(pid);
+            self.tasks[cur].proc.vfs.bsm_audit.cleanup_for_pid(pid);
             self.tasks[cur].proc.fds.lock().close_all();
             self.tasks[cur].proc.task.ipc.lock().teardown_all_rights();
             for t in &mut self.tasks {
