@@ -154,6 +154,8 @@ pub enum VfsEntry {
     NecpHandle(u64),
     SkywalkCtl(u64),
     SkywalkChannel(u64),
+    Vsock(u32),
+    VsockDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

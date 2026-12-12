@@ -40,4 +40,25 @@ impl FdTable {
             _ => Err(Errno::Einval),
         }
     }
+
+    pub fn alloc_vsock_fd(&mut self, vsock_id: u32) -> BsdResult<i32> {
+        let fd = self.alloc_free_fd_from(0)?;
+        let file = OpenFile::new(VfsEntry::Vsock(vsock_id), O_RDWR, 0, &self.vfs);
+        self.table.insert(fd, FdEntry::new(file, false));
+        Ok(fd)
+    }
+
+    pub fn get_vsock_id(&self, fd: i32) -> Option<u32> {
+        match self.table.get(&fd)?.file.entry {
+            VfsEntry::Vsock(vid) => Some(vid),
+            _ => None,
+        }
+    }
+
+    pub fn is_vsock_dev_fd(&self, fd: i32) -> bool {
+        self.table
+            .get(&fd)
+            .map(|e| matches!(e.file.entry, VfsEntry::VsockDev))
+            .unwrap_or(false)
+    }
 }

@@ -130,6 +130,10 @@ name = "bin-voucherctl"
 version = "13.3.0"
 
 [[package]]
+name = "bin-vsockctl"
+version = "13.4.0"
+
+[[package]]
 name = "bin-workintctl"
 version = "12.2.0"
 

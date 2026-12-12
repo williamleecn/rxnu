@@ -60,5 +60,7 @@ pub mod tty_consts;
 pub mod ubc;
 pub mod user_images;
 pub mod vfs;
+pub mod vsock;
+pub mod vsock_consts;
 pub mod work_interval;
 pub mod work_interval_consts;

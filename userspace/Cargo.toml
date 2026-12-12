@@ -35,6 +35,7 @@ members = [
     "bin-necpctl-lite",
     "bin-skywalkctl",
     "bin-voucherctl",
+    "bin-vsockctl",
 ]
 
 [profile.release]

@@ -158,6 +158,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "drv-virtio-vsock"
+version = "13.0.0"
+dependencies = [
+ "bus-pcie",
+ "rio-kit",
+ "rxnu-hal",
+ "rxnu-mach",
+ "rxnu-osserialize",
+]
+
+[[package]]
 name = "elf2macho"
 version = "13.0.0"
 dependencies = [
@@ -264,6 +275,7 @@ dependencies = [
  "drv-virtio-gpu",
  "drv-virtio-net",
  "drv-virtio-rng",
+ "drv-virtio-vsock",
  "rio-kit",
  "rxnu-apfs",
  "rxnu-bsd",

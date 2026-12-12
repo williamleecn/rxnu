@@ -48,6 +48,12 @@ impl XnuSyscallRouter {
                 let domain = frame.arg0_rdi as u8;
                 let sock_type = (frame.arg1_rsi as i32) & 0xFF;
                 let protocol = frame.arg2_rdx as i32;
+                if domain == crate::vsock_consts::AF_VSOCK_DARWIN {
+                    let vid = proc.vfs.vsock.alloc_socket(sock_type)?;
+                    proc.vfs.vsock.set_owner_pid(vid, proc.pid);
+                    let fd = proc.fds.lock().alloc_vsock_fd(vid)?;
+                    return Ok(fd as i64);
+                }
                 let sid = proc
                     .vfs
                     .net_stack
@@ -97,6 +103,12 @@ impl XnuSyscallRouter {
                 if addr_len < 4 {
                     return Err(Errno::Einval);
                 }
+                let vid_opt = proc.fds.lock().get_vsock_id(fd);
+                if let Some(vid) = vid_opt {
+                    let raw = proc.task.vm.lock().read_user_bytes(addr_va, addr_len).map_err(Errno::from_kern_return)?;
+                    proc.vfs.vsock.bind(vid, &raw)?;
+                    return Ok(0);
+                }
                 let sid = proc.fds.lock().get_socket_id(fd)?;
                 let raw = proc
                     .task
@@ -142,7 +154,11 @@ impl XnuSyscallRouter {
             }
 
             SYS_SETSOCKOPT => {
-                let _sid = proc.fds.lock().get_socket_id(frame.arg0_rdi as i32)?;
+                let fd = frame.arg0_rdi as i32;
+                if proc.fds.lock().get_vsock_id(fd).is_some() {
+                    return Ok(0);
+                }
+                let _sid = proc.fds.lock().get_socket_id(fd)?;
                 Ok(0)
             }
             SYS_GETSOCKOPT => {
@@ -152,6 +168,24 @@ impl XnuSyscallRouter {
                 let optname = frame.arg2_rdx as i32;
                 let optval_va = frame.arg3_r10;
                 let optlen_va = frame.arg4_r8;
+                let vid_opt = proc.fds.lock().get_vsock_id(fd);
+                if let Some(vid) = vid_opt {
+                    let (rd_avail, _) = proc.vfs.vsock.poll_readiness(vid);
+                    let val_i32 = match (level, optname) {
+                        (0xFFFF, 0x1008) => proc.vfs.vsock.socket_type(vid)?,
+                        (0xFFFF, 0x1020) => rd_avail as i32,
+                        (0xFFFF, 0x1001 | 0x1002) => 65536,
+                        _ => 0,
+                    };
+                    let mut vm = proc.task.vm.lock();
+                    if optval_va != 0 {
+                        vm.write_user_bytes(optval_va, &val_i32.to_le_bytes()).map_err(Errno::from_kern_return)?;
+                    }
+                    if optlen_va != 0 {
+                        vm.write_user_bytes(optlen_va, &4u32.to_le_bytes()).map_err(Errno::from_kern_return)?;
+                    }
+                    return Ok(0);
+                }
                 let sid = proc.fds.lock().get_socket_id(fd)?;
                 if level == 0 && optname == 1 && proc.vfs.net_stack.socket_domain(sid) != Ok(1) {
                     if optlen_va != 0 {
@@ -195,6 +229,22 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 let addr_va = frame.arg1_rsi;
                 let len_va = frame.arg2_rdx;
+                let vid_opt = proc.fds.lock().get_vsock_id(fd);
+                if let Some(vid) = vid_opt {
+                    let enc = if num == SYS_GETSOCKNAME {
+                        proc.vfs.vsock.getsockname(vid)?
+                    } else {
+                        proc.vfs.vsock.getpeername(vid)?
+                    };
+                    let mut vm = proc.task.vm.lock();
+                    if addr_va != 0 {
+                        vm.write_user_bytes(addr_va, &enc).map_err(Errno::from_kern_return)?;
+                    }
+                    if len_va != 0 {
+                        vm.write_user_bytes(len_va, &16u32.to_le_bytes()).map_err(Errno::from_kern_return)?;
+                    }
+                    return Ok(0);
+                }
                 let sid = proc.fds.lock().get_socket_id(fd)?;
                 if proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid) {
                     let sa6 = if num == SYS_GETSOCKNAME {
@@ -253,7 +303,13 @@ impl XnuSyscallRouter {
             }
 
             SYS_LISTEN => {
-                let sid = proc.fds.lock().get_socket_id(frame.arg0_rdi as i32)?;
+                let fd = frame.arg0_rdi as i32;
+                let vid_opt = proc.fds.lock().get_vsock_id(fd);
+                if let Some(vid) = vid_opt {
+                    proc.vfs.vsock.listen(vid, frame.arg1_rsi as i32)?;
+                    return Ok(0);
+                }
+                let sid = proc.fds.lock().get_socket_id(fd)?;
                 proc.vfs
                     .net_stack
                     .listen(sid)
@@ -267,6 +323,12 @@ impl XnuSyscallRouter {
                 let addr_len = (frame.arg2_rdx as usize).min(128);
                 if addr_len < 12 {
                     return Err(Errno::Einval);
+                }
+                let vid_opt = proc.fds.lock().get_vsock_id(fd);
+                if let Some(vid) = vid_opt {
+                    let raw = proc.task.vm.lock().read_user_bytes(addr_va, addr_len).map_err(Errno::from_kern_return)?;
+                    proc.vfs.vsock.connect(vid, &raw)?;
+                    return Ok(0);
                 }
                 let (sid, is_nb) = {
                     let fg = proc.fds.lock();
@@ -331,6 +393,20 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 let addr_va = frame.arg1_rsi;
                 let addrlen_va = frame.arg2_rdx;
+                let vid_opt = proc.fds.lock().get_vsock_id(fd);
+                if let Some(vid) = vid_opt {
+                    let (peer_vid, peer_raw) = proc.vfs.vsock.accept(vid)?;
+                    proc.vfs.vsock.set_owner_pid(peer_vid, proc.pid);
+                    let new_fd = proc.fds.lock().alloc_vsock_fd(peer_vid)?;
+                    if addr_va != 0 {
+                        let mut vm = proc.task.vm.lock();
+                        vm.write_user_bytes(addr_va, &peer_raw).map_err(Errno::from_kern_return)?;
+                        if addrlen_va != 0 {
+                            vm.write_user_bytes(addrlen_va, &16u32.to_le_bytes()).map_err(Errno::from_kern_return)?;
+                        }
+                    }
+                    return Ok(new_fd as i64);
+                }
                 let listen_sid = proc.fds.lock().get_socket_id(fd)?;
                 let (peer_sid, peer_sa) = proc
                     .vfs
@@ -357,6 +433,12 @@ impl XnuSyscallRouter {
                 let len = (frame.arg2_rdx as usize).min(65536);
                 let to_va = frame.arg4_r8;
                 let to_len = frame.arg5_r9 as usize;
+                let vid_opt = proc.fds.lock().get_vsock_id(fd);
+                if let Some(vid) = vid_opt {
+                    let kbuf = proc.task.vm.lock().read_user_bytes(buf_va, len).map_err(Errno::from_kern_return)?;
+                    let sent = proc.vfs.vsock.send_stream(vid, &kbuf)?;
+                    return Ok(sent as i64);
+                }
                 let sid = proc.fds.lock().get_socket_id(fd)?;
                 if proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid) {
                     let (kbuf, dst6_opt) = {
@@ -526,6 +608,15 @@ impl XnuSyscallRouter {
                 let len = (frame.arg2_rdx as usize).min(65536);
                 let from_va = frame.arg4_r8;
                 let fromlen_va = frame.arg5_r9;
+                let vid_opt = proc.fds.lock().get_vsock_id(fd);
+                if let Some(vid) = vid_opt {
+                    let mut kbuf = vec![0u8; len];
+                    let n = proc.vfs.vsock.recv_stream(vid, &mut kbuf)?;
+                    if n > 0 {
+                        proc.task.vm.lock().write_user_bytes(buf_va, &kbuf[..n]).map_err(Errno::from_kern_return)?;
+                    }
+                    return Ok(n as i64);
+                }
                 let sid = proc.fds.lock().get_socket_id(fd)?;
                 let mut kbuf = vec![0u8; len];
                 if proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid) {
@@ -725,7 +816,13 @@ impl XnuSyscallRouter {
             }
 
             SYS_SHUTDOWN => {
-                let sid = proc.fds.lock().get_socket_id(frame.arg0_rdi as i32)?;
+                let fd = frame.arg0_rdi as i32;
+                let vid_opt = proc.fds.lock().get_vsock_id(fd);
+                if let Some(vid) = vid_opt {
+                    proc.vfs.vsock.shutdown(vid, frame.arg1_rsi as i32)?;
+                    return Ok(0);
+                }
+                let sid = proc.fds.lock().get_socket_id(fd)?;
                 proc.vfs
                     .net_stack
                     .shutdown_or_close(sid, false)

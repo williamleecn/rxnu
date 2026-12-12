@@ -95,6 +95,7 @@ pub struct RamFs {
     pub bsm_audit: crate::bsm_audit::BsmAuditKauthSubsystem,
     pub necp: crate::necp::NecpSubsystem,
     pub skywalk: crate::skywalk::SkywalkSubsystem,
+    pub vsock: crate::vsock::VsockSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -155,6 +156,7 @@ impl RamFs {
         init.insert(String::from("/dev/audio"), VfsEntry::AudioDsp);
         init.insert(String::from("/dev/display0"), VfsEntry::DisplayControl);
         init.insert(String::from("/dev/pf"), VfsEntry::PacketFilter);
+        init.insert(String::from("/dev/vsock"), VfsEntry::VsockDev);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -189,6 +191,7 @@ impl RamFs {
             bsm_audit: crate::bsm_audit::BsmAuditKauthSubsystem::new(),
             necp: crate::necp::NecpSubsystem::new(),
             skywalk: crate::skywalk::SkywalkSubsystem::new(),
+            vsock: crate::vsock::VsockSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -226,6 +229,7 @@ impl RamFs {
         g.insert(String::from("/dev/audio"), VfsEntry::AudioDsp);
         g.insert(String::from("/dev/display0"), VfsEntry::DisplayControl);
         g.insert(String::from("/dev/pf"), VfsEntry::PacketFilter);
+        g.insert(String::from("/dev/vsock"), VfsEntry::VsockDev);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {

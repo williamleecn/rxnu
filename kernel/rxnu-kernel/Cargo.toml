@@ -30,6 +30,7 @@ drv-intel-igc = { path = "../../drivers/drv-intel-igc" }
 drv-nvme = { path = "../../drivers/drv-nvme" }
 drv-usb-storage = { path = "../../drivers/drv-usb-storage" }
 drv-virtio-net = { path = "../../drivers/drv-virtio-net" }
+drv-virtio-vsock = { path = "../../drivers/drv-virtio-vsock" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-hfsplus = { path = "../rxnu-hfsplus" }

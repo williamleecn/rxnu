@@ -29,6 +29,7 @@ members = [
     "drivers/drv-intel-hda",
     "drivers/drv-q35-ahci-rkext",
     "drivers/drv-virtio-net",
+    "drivers/drv-virtio-vsock",
     "drivers/drv-intel-e1000e",
     "drivers/drv-intel-igc",
     "drivers/drv-hid-input",

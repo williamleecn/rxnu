@@ -110,6 +110,11 @@ impl Drop for OpenFile {
                     vfs.skywalk.close_channel_handle(*hid);
                 }
             }
+            VfsEntry::Vsock(vid) => {
+                if let Some(vfs) = self.vfs.upgrade() {
+                    let _ = vfs.vsock.close_socket(*vid);
+                }
+            }
             _ => {}
         }
     }

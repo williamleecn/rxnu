@@ -144,6 +144,7 @@ impl FdTable {
         let off = entry.file.offset();
         match &entry.file.entry {
             VfsEntry::Socket(sid) => self.vfs.net_stack.poll_readiness(*sid),
+            VfsEntry::Vsock(vid) => self.vfs.vsock.poll_readiness(*vid),
             VfsEntry::PipeRead(p) => {
                 let rd = p.readable_bytes();
                 if rd > 0 || !p.has_open_writers() {
@@ -241,7 +242,7 @@ impl FdTable {
                 | VfsEntry::PipeWrite(_)
                 | VfsEntry::PtyMaster(_)
                 | VfsEntry::PtySlave(_)
-                | VfsEntry::Socket(_)
+                | VfsEntry::Socket(_) | VfsEntry::Vsock(_)
                 | VfsEntry::CharConsole
                 | VfsEntry::VtConsole(_)
                 | VfsEntry::OsLog { .. }
@@ -518,6 +519,7 @@ impl FdTable {
                 .recvfrom(*sid, dst)
                 .map(|(n, _)| n)
                 .map_err(Errno::from_net_error),
+            VfsEntry::Vsock(vid) => self.vfs.vsock.recv_stream(*vid, dst),
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::VtConsole(pty) => {
                 let _ = self.vfs.pump_hid_into_vt0_console();
@@ -582,7 +584,7 @@ impl FdTable {
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeWrite(_)
             | VfsEntry::PtmxMux
-            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) => Err(Errno::Einval),
+            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev => Err(Errno::Einval),
         }
     }
 
@@ -664,6 +666,7 @@ impl FdTable {
                 Ok(n)
             }
             VfsEntry::PtySlave(pty) => pty.write_slave(src),
+            VfsEntry::Vsock(vid) => self.vfs.vsock.send_stream(*vid, src),
             VfsEntry::Socket(sid) => self
                 .vfs
                 .net_stack
@@ -690,7 +693,7 @@ impl FdTable {
             | VfsEntry::PtmxMux
             | VfsEntry::FsEventsControl
             | VfsEntry::FsEventsClone(_)
-            | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) => Err(Errno::Eacces),
+            | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev => Err(Errno::Eacces),
         }
     }
 
@@ -934,6 +937,7 @@ impl FdTable {
             }
             VfsEntry::AudioDsp => Ok(String::from("/dev/dsp")),
             VfsEntry::DisplayControl => Ok(String::from("/dev/display0")),
+            VfsEntry::VsockDev => Ok(String::from("/dev/vsock")),
             _ => Err(Errno::Einval),
         }
     }

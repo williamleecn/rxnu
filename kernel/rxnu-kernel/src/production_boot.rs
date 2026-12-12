@@ -755,6 +755,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         crate::audio_boot::init_intel_hda_audio_subsystem(vtd, &registry, &pci_mgr);
         crate::vblk_boot::init_virtio_blk_storage_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         crate::vnet_boot::init_virtio_net_subsystem(vtd, &registry, &pci_mgr);
+        crate::vsock_boot::init_virtio_vsock_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
     }
 
     let mut mounted_hfs = false;
