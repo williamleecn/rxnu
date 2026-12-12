@@ -9,6 +9,8 @@ extern crate alloc;
 pub mod kmsg;
 pub mod pset_notify;
 pub mod vm;
+pub mod voucher;
+pub mod voucher_consts;
 pub mod wire;
 pub use pset_notify::*;
 

@@ -600,16 +600,20 @@ impl XnuSyscallRouter {
                 let recipes_va = frame.arg1_rsi;
                 let recipes_sz = frame.arg2_rdx as usize;
                 let out_voucher_va = frame.arg3_r10;
-                if recipes_sz == 0 || recipes_sz > 4096 {
+                if recipes_sz == 0
+                    || recipes_sz > rxnu_mach::voucher_consts::MACH_VOUCHER_ATTR_MAX_RAW_RECIPE_ARRAY_SIZE
+                    || out_voucher_va == 0
+                {
                     return KernReturn::InvalidArgument.code() as i64;
                 }
-                let recipe_bytes =
-                    match proc.task.vm.lock().read_user_bytes(recipes_va, recipes_sz) {
-                        Ok(b) => b,
-                        Err(kr) => return kr.code() as i64,
-                    };
-                let vport = IpcPort::new_kobject(KernelObject::Voucher(Arc::new(recipe_bytes)));
-                let vname = match proc.task.ipc.lock().insert_send_right(vport) {
+                let recipe_bytes = match proc.task.vm.lock().read_user_bytes(recipes_va, recipes_sz) {
+                    Ok(b) => b,
+                    Err(kr) => return kr.code() as i64,
+                };
+                let vname = match rxnu_mach::voucher::create_voucher_send_right_from_raw_recipes(
+                    &proc.task,
+                    &recipe_bytes,
+                ) {
                     Ok(n) => n,
                     Err(kr) => return kr.code() as i64,
                 };
@@ -626,32 +630,35 @@ impl XnuSyscallRouter {
 
             MACH_TRAP_MACH_VOUCHER_EXTRACT_ATTR_RECIPE => {
                 let vname = PortName(frame.arg0_rdi as u32);
+                let key = frame.arg1_rsi as u32;
                 let out_recipe_va = frame.arg2_rdx;
                 let inout_sz_va = frame.arg3_r10;
-
-                let port = match proc.task.ipc.lock().lookup_send(vname) {
-                    Ok(p) => p,
-                    Err(kr) => return kr.code() as i64,
-                };
-                let KernelObject::Voucher(ref recipe) = *port.kobject() else {
-                    return KernReturn::InvalidRight.code() as i64;
-                };
+                if inout_sz_va == 0 {
+                    return KernReturn::InvalidArgument.code() as i64;
+                }
                 let sz_raw = match proc.task.vm.lock().read_user_bytes(inout_sz_va, 4) {
                     Ok(b) => b,
                     Err(kr) => return kr.code() as i64,
                 };
-                let max_sz =
-                    u32::from_le_bytes([sz_raw[0], sz_raw[1], sz_raw[2], sz_raw[3]]) as usize;
+                let max_sz = u32::from_le_bytes([sz_raw[0], sz_raw[1], sz_raw[2], sz_raw[3]]) as usize;
+                let recipe = match rxnu_mach::voucher::extract_voucher_attr_recipe_trap(
+                    &proc.task,
+                    vname,
+                    key,
+                ) {
+                    Ok(r) => r,
+                    Err(kr) => return kr.code() as i64,
+                };
                 if recipe.len() > max_sz {
                     return KernReturn::NoSpace.code() as i64;
                 }
                 let mut vm = proc.task.vm.lock();
-                if let Err(kr) = vm.write_user_bytes(out_recipe_va, recipe) {
-                    return kr.code() as i64;
+                if out_recipe_va != 0 && !recipe.is_empty() {
+                    if let Err(kr) = vm.write_user_bytes(out_recipe_va, &recipe) {
+                        return kr.code() as i64;
+                    }
                 }
-                if let Err(kr) =
-                    vm.write_user_bytes(inout_sz_va, &(recipe.len() as u32).to_le_bytes())
-                {
+                if let Err(kr) = vm.write_user_bytes(inout_sz_va, &(recipe.len() as u32).to_le_bytes()) {
                     return kr.code() as i64;
                 }
                 KernReturn::Success.code() as i64
@@ -714,6 +721,8 @@ impl XnuSyscallRouter {
                     // `ikm_header(kmsg)->msgh_size = send_size` so reused MIG Request/Reply stack unions
                     // carrying a smaller `OutP->Head.msgh_size` never truncate outgoing messages!
                     req[4..8].copy_from_slice(&(send_size as u32).to_le_bytes());
+                    let active_tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                    let _ = rxnu_mach::voucher::propagate_kmsg_voucher(active_tid, None);
                     let Ok(hdr) = MachMsgHeaderWire::decode(&req) else {
                         return if is_native_ipc {
                             0x1000_0010i64 // MACH_SEND_INVALID_HEADER

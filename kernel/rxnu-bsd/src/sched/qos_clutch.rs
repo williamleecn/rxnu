@@ -393,12 +393,17 @@ fn hook_mig_thread_policy_get(
     }
 }
 
+fn hook_thread_voucher_qos(tid: u64, prio_opt: Option<u8>) {
+    set_thread_qos_override_priority(tid, prio_opt.unwrap_or(0));
+}
+
 pub fn ensure_mig_thread_policy_hooks_installed() {
     if !MIG_POLICY_HOOKS_INSTALLED.swap(true, Ordering::AcqRel) {
         register_thread_policy_hooks(
             Some(hook_mig_thread_policy_set),
             Some(hook_mig_thread_policy_get),
         );
+        rxnu_mach::voucher::register_thread_voucher_qos_hook(Some(hook_thread_voucher_qos));
     }
 }
 

@@ -39,6 +39,10 @@ name = "bin-lockstatctl"
 version = "11.2.0"
 
 [[package]]
+name = "bin-necpctl-lite"
+version = "13.1.0"
+
+[[package]]
 name = "bin-net-hid"
 version = "1.0.0"
 
@@ -98,6 +102,10 @@ name = "bin-shmregionctl"
 version = "11.0.0"
 
 [[package]]
+name = "bin-skywalkctl"
+version = "13.2.0"
+
+[[package]]
 name = "bin-ulockctl"
 version = "11.3.0"
 
@@ -116,6 +124,10 @@ version = "0.1.0"
 [[package]]
 name = "bin-vnetctl"
 version = "13.0.0"
+
+[[package]]
+name = "bin-voucherctl"
+version = "13.3.0"
 
 [[package]]
 name = "bin-workintctl"

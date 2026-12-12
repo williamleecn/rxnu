@@ -106,6 +106,7 @@ impl XnuSyscallRouter {
     }
 
     pub fn new(mig_server: Arc<IokitMigServer>) -> Arc<Self> {
+        crate::sched::qos_clutch::ensure_mig_thread_policy_hooks_installed();
         Arc::new(Self {
             mig_server,
             next_activity_id: AtomicU64::new(0x0001_0000),

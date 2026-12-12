@@ -53,6 +53,7 @@ mod launchd_mach_mig;
 mod nvram_mig;
 mod registry_mig;
 pub mod thread_policy_mig;
+pub mod voucher_mig;
 
 pub use consts::*;
 pub use exc_mig::mach_exc_ports_ops_count;
@@ -101,6 +102,9 @@ impl IokitMigServer {
             (req_hdr.msgh_size as usize).min(packet.len())
         };
         let body = &packet[..msg_len];
+        if let Some(reply_bytes) = voucher_mig::try_handle_voucher_mig(task, &req_hdr, body) {
+            return reply_bytes;
+        }
 
         let outcome = match req_hdr.msgh_id {
             MIG_IOKIT_ITERATOR_NEXT => self.srv_2802_iterator_next(task, &req_hdr),

@@ -1,0 +1,6 @@
+[package]
+name = "bin-voucherctl"
+version = "13.3.0"
+edition = "2021"
+
+[dependencies]
