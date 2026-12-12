@@ -46,4 +46,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_COALITIONCTL_MACHO", "coalitionctl.macho");
     stage_optional_macho(&out_dir, "RXNU_VNETCTL_MACHO", "vnetctl.macho");
     stage_optional_macho(&out_dir, "RXNU_AUDITCTL_LITE_MACHO", "auditctl_lite.macho");
+    stage_optional_macho(&out_dir, "RXNU_NECPCTL_LITE_MACHO", "necpctl_lite.macho");
+    stage_optional_macho(&out_dir, "RXNU_SKYWALKCTL_MACHO", "skywalkctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VOUCHERCTL_MACHO", "voucherctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VSOCKCTL_MACHO", "vsockctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_GUARDFDCTL_MACHO", "guardfdctl.macho");
 }

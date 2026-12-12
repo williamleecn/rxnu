@@ -57,38 +57,24 @@ impl XnuSyscallRouter {
             }
             SYS_CHANGE_FDGUARD_NP => {
                 let fd = frame.arg0_rdi as i32;
-                let (old_g, new_g) = {
+                let (old_g, new_g, mut fdf_opt) = {
                     let mut vm = proc.task.vm.lock();
                     let og = if frame.arg1_rsi != 0 {
-                        u64::from_le_bytes(
-                            vm.read_user_bytes(frame.arg1_rsi, 8)
-                                .map_err(Errno::from_kern_return)?
-                                .try_into()
-                                .unwrap(),
-                        )
-                    } else {
-                        0
-                    };
+                        u64::from_le_bytes(vm.read_user_bytes(frame.arg1_rsi, 8).map_err(Errno::from_kern_return)?.try_into().unwrap())
+                    } else { 0 };
                     let ng = if frame.arg3_r10 != 0 {
-                        u64::from_le_bytes(
-                            vm.read_user_bytes(frame.arg3_r10, 8)
-                                .map_err(Errno::from_kern_return)?
-                                .try_into()
-                                .unwrap(),
-                        )
-                    } else {
-                        0
-                    };
-                    (og, ng)
+                        u64::from_le_bytes(vm.read_user_bytes(frame.arg3_r10, 8).map_err(Errno::from_kern_return)?.try_into().unwrap())
+                    } else { 0 };
+                    let fdf = if frame.arg5_r9 != 0 {
+                        Some(i32::from_le_bytes(vm.read_user_bytes(frame.arg5_r9, 4).map_err(Errno::from_kern_return)?.try_into().unwrap()))
+                    } else { None };
+                    (og, ng, fdf)
                 };
-                let new_gflags = frame.arg4_r8 as u32;
-                let prev = proc.fds.lock().change_fdguard(fd, old_g, new_g, new_gflags)?;
-                if frame.arg5_r9 != 0 {
-                    let _ = proc
-                        .task
-                        .vm
-                        .lock()
-                        .write_user_bytes(frame.arg5_r9, &(prev as i32).to_le_bytes());
+                proc.fds.lock().apply_change_fdguard_entry(
+                    fd, old_g, frame.arg2_rdx as u32, new_g, frame.arg4_r8 as u32, fdf_opt.as_mut(),
+                )?;
+                if let Some(prev_fdf) = fdf_opt {
+                    proc.task.vm.lock().write_user_bytes(frame.arg5_r9, &prev_fdf.to_le_bytes()).map_err(Errno::from_kern_return)?;
                 }
                 Ok(0)
             }

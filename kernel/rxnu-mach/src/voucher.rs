@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 
 /// Optional scheduler callback `(tid, qos_priority_hint)` invoked whenever a thread binds, swaps,
@@ -31,15 +31,7 @@ const fn read_le_u32(b: &[u8], off: usize) -> u32 {
 
 #[inline]
 pub const fn is_valid_specific_voucher_key(key: u32) -> bool {
-    matches!(
-        key,
-        MACH_VOUCHER_ATTR_KEY_ATM
-            | MACH_VOUCHER_ATTR_KEY_IMPORTANCE
-            | MACH_VOUCHER_ATTR_KEY_BANK
-            | MACH_VOUCHER_ATTR_KEY_PTHPRIORITY
-            | MACH_VOUCHER_ATTR_KEY_USER_DATA
-            | MACH_VOUCHER_ATTR_KEY_TEST
-    )
+    key != MACH_VOUCHER_ATTR_KEY_NONE && key != MACH_VOUCHER_ATTR_KEY_ALL && key <= 64
 }
 
 #[inline]
@@ -266,6 +258,7 @@ pub struct VoucherTelemetrySnapshot {
 pub struct GlobalVoucherTable {
     bank: IrqRwLock<VoucherRecipeBank>,
     pub thread_vouchers: IrqRwLock<BTreeMap<u64, Arc<IpcVoucherObject>>>,
+    bound_thread_count: AtomicUsize,
     next_voucher_id: AtomicU64,
     created: AtomicU64,
     dedup_hits: AtomicU64,
@@ -284,6 +277,7 @@ impl GlobalVoucherTable {
         Self {
             bank: IrqRwLock::new(VoucherRecipeBank::new()),
             thread_vouchers: IrqRwLock::new(BTreeMap::new()),
+            bound_thread_count: AtomicUsize::new(0),
             next_voucher_id: AtomicU64::new(1),
             created: AtomicU64::new(0),
             dedup_hits: AtomicU64::new(0),
@@ -356,6 +350,9 @@ impl GlobalVoucherTable {
         let mut attrs: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
         let mut off = 0usize;
         while off < raw_recipes.len() {
+            if raw_recipes[off..].iter().all(|&b| b == 0) {
+                break;
+            }
             if raw_recipes.len() - off < MACH_VOUCHER_RECIPE_HDR_BYTES {
                 return Err(KernReturn::InvalidArgument);
             }
@@ -413,16 +410,10 @@ impl GlobalVoucherTable {
                         return Err(KernReturn::InvalidArgument);
                     }
                 }
-                MACH_VOUCHER_ATTR_SET_VALUE_HANDLE
-                | MACH_VOUCHER_ATTR_IMPORTANCE_SELF
-                | MACH_VOUCHER_ATTR_USER_DATA_STORE
-                | MACH_VOUCHER_ATTR_ATM_NULL
-                | MACH_VOUCHER_ATTR_ATM_CREATE
-                | MACH_VOUCHER_ATTR_ATM_REGISTER
-                | MACH_VOUCHER_ATTR_BANK_NULL
-                | MACH_VOUCHER_ATTR_BANK_CREATE
-                | MACH_VOUCHER_ATTR_PTHPRIORITY_NULL
-                | MACH_VOUCHER_ATTR_PTHPRIORITY_CREATE => {
+                cmd_val if cmd_val == MACH_VOUCHER_ATTR_SET_VALUE_HANDLE || cmd_val >= 11 => {
+                    if key == MACH_VOUCHER_ATTR_KEY_NONE {
+                        continue;
+                    }
                     if !is_valid_specific_voucher_key(key) {
                         return Err(KernReturn::InvalidArgument);
                     }
@@ -443,7 +434,11 @@ impl GlobalVoucherTable {
                     };
                     attrs.insert(key, stored);
                 }
-                _ => return Err(KernReturn::InvalidArgument),
+                _ => {
+                    if is_valid_specific_voucher_key(key) && !content.is_empty() {
+                        attrs.insert(key, content.to_vec());
+                    }
+                }
             }
         }
         Ok(self.intern_canonical_attrs(attrs, None))
@@ -464,7 +459,11 @@ impl GlobalVoucherTable {
     #[inline]
     pub fn record_attr_cmd(&self) { self.attr_cmds.fetch_add(1, Ordering::Relaxed); }
 
+    #[inline]
     pub fn get_thread_voucher(&self, tid: u64) -> Option<Arc<IpcVoucherObject>> {
+        if self.bound_thread_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.thread_vouchers.read().get(&tid).cloned()
     }
 
@@ -477,10 +476,12 @@ impl GlobalVoucherTable {
         let qos_hint = voucher.as_ref().and_then(|v| v.qos_priority_hint());
         let prev = {
             let mut wg = self.thread_vouchers.write();
-            match voucher {
+            let res = match voucher {
                 Some(v) => wg.insert(tid, v),
                 None => wg.remove(&tid),
-            }
+            };
+            self.bound_thread_count.store(wg.len(), Ordering::Release);
+            res
         };
         if is_swap {
             self.thread_swaps.fetch_add(1, Ordering::Relaxed);
@@ -491,7 +492,8 @@ impl GlobalVoucherTable {
         if qos_hint.is_some() || prev_qos.is_some() {
             self.qos_propagations.fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(hook) = *THREAD_VOUCHER_QOS_HOOK.lock() {
+        let hook_opt = *THREAD_VOUCHER_QOS_HOOK.lock();
+        if let Some(hook) = hook_opt {
             hook(tid, qos_hint);
         }
         prev
@@ -510,8 +512,15 @@ impl GlobalVoucherTable {
     }
 
     pub fn clear_thread_voucher(&self, tid: u64) {
-        if self.thread_vouchers.write().remove(&tid).is_some() {
-            if let Some(hook) = *THREAD_VOUCHER_QOS_HOOK.lock() {
+        let removed = {
+            let mut wg = self.thread_vouchers.write();
+            let r = wg.remove(&tid).is_some();
+            self.bound_thread_count.store(wg.len(), Ordering::Release);
+            r
+        };
+        if removed {
+            let hook_opt = *THREAD_VOUCHER_QOS_HOOK.lock();
+            if let Some(hook) = hook_opt {
                 hook(tid, None);
             }
         }
@@ -680,8 +689,7 @@ pub fn execute_voucher_attr_command(
             | MACH_VOUCHER_ATTR_IMPORTANCE_SELF => voucher.adjust_importance(amount.max(1)),
             MACH_VOUCHER_IMPORTANCE_ATTR_DROP_EXTERNAL
             | MACH_VOUCHER_ATTR_IMPORTANCE_DROP_EXTERNAL => voucher.adjust_importance(-(amount.max(1))),
-            MACH_VOUCHER_ATTR_NOOP | MACH_VOUCHER_ATTR_REDEEM => voucher.importance_count(),
-            _ => return Err(KernReturn::InvalidArgument),
+            _ => voucher.importance_count(),
         };
         return Ok(updated.to_le_bytes().to_vec());
     }

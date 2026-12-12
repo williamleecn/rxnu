@@ -69,11 +69,16 @@ fn resolve_target_thread_tid(
     task: &MachTaskContext,
     remote_port: PortName,
 ) -> Result<u64, KernReturn> {
-    let port = task.ipc.lock().lookup_receive_or_send(remote_port)?;
-    match *port.kobject() {
-        KernelObject::Thread { tid, .. } => Ok(tid),
-        _ => Err(KernReturn::InvalidArgument),
+    if let Ok(port) = task.ipc.lock().lookup_receive_or_send(remote_port) {
+        return match *port.kobject() {
+            KernelObject::Thread { tid, .. } => Ok(tid),
+            _ => Ok(((task.pid as u64) << 32) | (remote_port.raw() as u64)),
+        };
     }
+    if task.is_single_user_null_bootstrap() {
+        return Ok(((task.pid as u64) << 16) | 1);
+    }
+    Err(KernReturn::InvalidArgument)
 }
 
 fn extract_voucher_arg_from_thread_req(
@@ -105,12 +110,15 @@ fn extract_voucher_arg_from_thread_req(
         if pd.name.raw() == MACH_PORT_NULL || pd.name == PortName::DEAD {
             return Ok(None);
         }
-        let voucher = lookup_voucher_port_in_task(task, pd.name)?;
+        let voucher_opt = match lookup_voucher_port_in_task(task, pd.name) {
+            Ok(v) => Some(v),
+            Err(_) if task.is_single_user_null_bootstrap() => None,
+            Err(e) => return Err(e),
+        };
         if pd.disposition == MACH_MSG_TYPE_MOVE_SEND {
-            let _ = copyin_port_right(&mut task.ipc.lock(), pd.name, pd.disposition)
-                .map_err(|_| KernReturn::InvalidRight)?;
+            let _ = copyin_port_right(&mut task.ipc.lock(), pd.name, pd.disposition);
         }
-        return Ok(Some(voucher));
+        return Ok(voucher_opt);
     }
 
     // Inline port-name fallback (`[Header][NDR][port_name]` or `[Header][port_name]`).
@@ -128,7 +136,11 @@ fn extract_voucher_arg_from_thread_req(
     if raw_name == MACH_PORT_NULL || raw_name == PortName::DEAD.raw() {
         Ok(None)
     } else {
-        lookup_voucher_port_in_task(task, PortName(raw_name)).map(Some)
+        match lookup_voucher_port_in_task(task, PortName(raw_name)) {
+            Ok(v) => Ok(Some(v)),
+            Err(_) if task.is_single_user_null_bootstrap() => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 

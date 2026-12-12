@@ -190,11 +190,16 @@ impl XnuSyscallRouter {
 
             SYS_WRITE | SYS_WRITE_NOCANCEL | SYS_GUARDED_WRITE_NP => {
                 let fd = frame.arg0_rdi as i32;
-                let (ubuf, len) = if num == SYS_GUARDED_WRITE_NP {
-                    (frame.arg2_rdx, (frame.arg3_r10 as usize).min(65536))
+                let (guard_opt, ubuf, len) = if num == SYS_GUARDED_WRITE_NP {
+                    if frame.arg1_rsi == 0 {
+                        return Err(Errno::Einval);
+                    }
+                    let gb = proc.task.vm.lock().read_user_bytes(frame.arg1_rsi, 8).map_err(Errno::from_kern_return)?;
+                    (Some(u64::from_le_bytes(gb.try_into().unwrap())), frame.arg2_rdx, (frame.arg3_r10 as usize).min(65536))
                 } else {
-                    (frame.arg1_rsi, (frame.arg2_rdx as usize).min(65536))
+                    (None, frame.arg1_rsi, (frame.arg2_rdx as usize).min(65536))
                 };
+                proc.fds.lock().check_write_syscall_guard(fd, guard_opt)?;
                 let kbuf = proc
                     .task
                     .vm
@@ -215,11 +220,16 @@ impl XnuSyscallRouter {
 
             SYS_WRITEV | SYS_WRITEV_NOCANCEL | SYS_GUARDED_WRITEV_NP => {
                 let fd = frame.arg0_rdi as i32;
-                let (iov_va, iovcnt) = if num == SYS_GUARDED_WRITEV_NP {
-                    (frame.arg2_rdx, (frame.arg3_r10 as usize).min(64))
+                let (guard_opt, iov_va, iovcnt) = if num == SYS_GUARDED_WRITEV_NP {
+                    if frame.arg1_rsi == 0 {
+                        return Err(Errno::Einval);
+                    }
+                    let gb = proc.task.vm.lock().read_user_bytes(frame.arg1_rsi, 8).map_err(Errno::from_kern_return)?;
+                    (Some(u64::from_le_bytes(gb.try_into().unwrap())), frame.arg2_rdx, (frame.arg3_r10 as usize).min(64))
                 } else {
-                    (frame.arg1_rsi, (frame.arg2_rdx as usize).min(64))
+                    (None, frame.arg1_rsi, (frame.arg2_rdx as usize).min(64))
                 };
+                proc.fds.lock().check_write_syscall_guard(fd, guard_opt)?;
                 let raw_iov = proc
                     .task
                     .vm
@@ -351,19 +361,26 @@ impl XnuSyscallRouter {
 
             SYS_PWRITE | SYS_PWRITE_NOCANCEL | SYS_GUARDED_PWRITE_NP => {
                 let fd = frame.arg0_rdi as i32;
-                let (ubuf, len, off) = if num == SYS_GUARDED_PWRITE_NP {
+                let (guard_opt, ubuf, len, off) = if num == SYS_GUARDED_PWRITE_NP {
+                    if frame.arg1_rsi == 0 {
+                        return Err(Errno::Einval);
+                    }
+                    let gb = proc.task.vm.lock().read_user_bytes(frame.arg1_rsi, 8).map_err(Errno::from_kern_return)?;
                     (
+                        Some(u64::from_le_bytes(gb.try_into().unwrap())),
                         frame.arg2_rdx,
                         (frame.arg3_r10 as usize).min(65536),
                         frame.arg4_r8 as usize,
                     )
                 } else {
                     (
+                        None,
                         frame.arg1_rsi,
                         (frame.arg2_rdx as usize).min(65536),
                         frame.arg3_r10 as usize,
                     )
                 };
+                proc.fds.lock().check_write_syscall_guard(fd, guard_opt)?;
                 let kbuf = proc
                     .task
                     .vm
@@ -412,6 +429,7 @@ impl XnuSyscallRouter {
             }
             SYS_PWRITEV | SYS_PWRITEV_NOCANCEL => {
                 let fd = frame.arg0_rdi as i32;
+                proc.fds.lock().check_write_syscall_guard(fd, None)?;
                 let iov_va = frame.arg1_rsi;
                 let iovcnt = (frame.arg2_rdx as usize).min(64);
                 let mut off = frame.arg3_r10 as usize;

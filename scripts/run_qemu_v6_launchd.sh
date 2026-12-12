@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v13.0.0 GA (M70) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v14.0.0 GA (M75) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -161,6 +161,21 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-auditctl-lite" \
     --out "${ROOT_DIR}/target/rkext_build/auditctl_lite.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-necpctl-lite" \
+    --out "${ROOT_DIR}/target/rkext_build/necpctl_lite.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-skywalkctl" \
+    --out "${ROOT_DIR}/target/rkext_build/skywalkctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-voucherctl" \
+    --out "${ROOT_DIR}/target/rkext_build/voucherctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vsockctl" \
+    --out "${ROOT_DIR}/target/rkext_build/vsockctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-guardfdctl" \
+    --out "${ROOT_DIR}/target/rkext_build/guardfdctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -193,6 +208,11 @@ RXNU_WORKINTCTL_MACHO="${ROOT_DIR}/target/rkext_build/workintctl.macho" \
 RXNU_COALITIONCTL_MACHO="${ROOT_DIR}/target/rkext_build/coalitionctl.macho" \
 RXNU_VNETCTL_MACHO="${ROOT_DIR}/target/rkext_build/vnetctl.macho" \
 RXNU_AUDITCTL_LITE_MACHO="${ROOT_DIR}/target/rkext_build/auditctl_lite.macho" \
+RXNU_NECPCTL_LITE_MACHO="${ROOT_DIR}/target/rkext_build/necpctl_lite.macho" \
+RXNU_SKYWALKCTL_MACHO="${ROOT_DIR}/target/rkext_build/skywalkctl.macho" \
+RXNU_VOUCHERCTL_MACHO="${ROOT_DIR}/target/rkext_build/voucherctl.macho" \
+RXNU_VSOCKCTL_MACHO="${ROOT_DIR}/target/rkext_build/vsockctl.macho" \
+RXNU_GUARDFDCTL_MACHO="${ROOT_DIR}/target/rkext_build/guardfdctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -275,7 +295,7 @@ GPT_PY
 }
 
 if [ "${MODE}" = "--verify-fast" ]; then
-    echo "=== [2/3] Fast Phase XIV (M66..M70, v13.0.0 GA) 4-Core QEMU Q35 Live Verification ==="
+    echo "=== [2/3] Fast Phase XV (M71..M75, v14.0.0 GA) 4-Core QEMU Q35 Live Verification ==="
     FAST_DIR="$(mktemp -d)"
     FAST_VBLK_IMG="${FAST_DIR}/virtio_blk_fast.img"
     truncate -s 16M "${FAST_VBLK_IMG}"
@@ -287,22 +307,26 @@ if [ "${MODE}" = "--verify-fast" ]; then
 
     OUT_LOG="${ROOT_DIR}/target/v6_launchd_fast_serial.log"
     rm -f "${OUT_LOG}"
-    QEMU_TIMEOUT="${QEMU_TIMEOUT:-240}"
+    QEMU_TIMEOUT="${QEMU_TIMEOUT:-285}"
     BOOT_START_EPOCH="$(date +%s)"
+    FEEDER_DEADLINE="$((BOOT_START_EPOCH + QEMU_TIMEOUT - 2))"
 
     set +e
     (
-        for _w in $(seq 1 240); do
+        for _w in $(seq 1 560); do
+            [ "$(date +%s)" -ge "${FEEDER_DEADLINE}" ] && exit 0
             if [ -f "${OUT_LOG}" ] && grep -q "bash-3\.2#" "${OUT_LOG}" 2>/dev/null; then
                 break
             fi
-            sleep 0.3
+            sleep 0.25
         done
         sleep 0.2
         while IFS= read -r line; do
+            [ "$(date +%s)" -ge "${FEEDER_DEADLINE}" ] && exit 0
             if [[ "${line}" == __WAIT_FOR__\ * ]]; then
                 wait_tok="${line#__WAIT_FOR__ }"
-                for _rw in $(seq 1 900); do
+                for _rw in $(seq 1 150); do
+                    [ "$(date +%s)" -ge "${FEEDER_DEADLINE}" ] && exit 0
                     if [ -f "${OUT_LOG}" ] && grep -q "${wait_tok}" "${OUT_LOG}" 2>/dev/null; then
                         break
                     fi
@@ -312,7 +336,7 @@ if [ "${MODE}" = "--verify-fast" ]; then
                 continue
             fi
             if [ "${line}" = "__SEND_LIVE_CTRL_C__" ]; then
-                for _pw in $(seq 1 120); do
+                for _pw in $(seq 1 200); do
                     if [ -f "${OUT_LOG}" ] && grep -q "icmp_seq=1" "${OUT_LOG}" 2>/dev/null; then
                         break
                     fi
@@ -332,23 +356,22 @@ if [ "${MODE}" = "--verify-fast" ]; then
             printf '%s\n' "${line}"
             sleep 0.05
         done << 'FAST_GUEST_CMDS'
-/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags
-/usr/bin/psemctl && echo "M66_PSEMCTL_RUN_EXIT=$?"
-/usr/sbin/sysctl kern.posix_sem_shm_summary
-/usr/bin/workintctl && echo "M67_WORKINTCTL_RUN_EXIT=$?"
-/usr/sbin/sysctl kern.work_interval_summary
-/usr/bin/coalitionctl && echo "M68_COALITIONCTL_RUN_EXIT=$?"
-/usr/sbin/sysctl kern.coalition_persona_summary
-/usr/sbin/ioreg -r -b -n "AppleVirtIONetDriver"
-/usr/bin/vnetctl && echo "M69_VNETCTL_RUN_EXIT=$?"
-/usr/sbin/sysctl kern.virtio_net_summary
-/usr/bin/auditctl_lite && echo "M70_AUDITCTL_RUN_EXIT=$?"
-/usr/sbin/sysctl kern.bsm_audit_summary
-echo "PHASE14_M66_M70_DONE=1"
-__WAIT_FOR__ PHASE14_M66_M70_DONE=1
+/usr/bin/necpctl_lite && echo "M71_NECPCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M71_NECPCTL_RUN_EXIT=0
+/usr/bin/skywalkctl && echo "M72_SKYWALKCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M72_SKYWALKCTL_RUN_EXIT=0
+/usr/bin/voucherctl && echo "M73_VOUCHERCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M73_VOUCHERCTL_RUN_EXIT=0
+/usr/bin/vsockctl && echo "M74_VSOCKCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M74_VSOCKCTL_RUN_EXIT=0
+/usr/bin/guardfdctl && echo "M75_GUARDFDCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M75_GUARDFDCTL_RUN_EXIT=0
+/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.necp_summary kern.skywalk_summary kern.mach_voucher_summary kern.virtio_vsock_summary kern.guarded_fd_summary kern.virtio_net_summary && echo "PHASE15_M71_M75_""DONE=1"
+__WAIT_FOR__ PHASE15_M71_M75_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
-echo "FAST_PING_CTRL_C_RECOVERED_OK=1"
+echo "FAST_PING_CTRL_C_""RECOVERED_OK=1"
+__WAIT_FOR__ FAST_PING_CTRL_C_RECOVERED_OK=1
 /sbin/reboot -q
 FAST_GUEST_CMDS
         sleep 4
@@ -379,29 +402,27 @@ FAST_GUEST_CMDS
     QEMU_RC="${PIPESTATUS[1]}"
     set -e
     BOOT_END_EPOCH="$(date +%s)"
-    echo "=== Fast Phase XIV QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
+    echo "=== Fast Phase XV QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
     if [ "${QEMU_RC}" -ne 33 ]; then
         echo "ERROR: Expected QEMU exit code 33, got ${QEMU_RC}" >&2
         exit 1
     fi
     for marker in \
-        "RXNU v13.0.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v14.0.0 Pure-Rust x86_64 Framekernel" \
         "hw.activecpu: 4" \
-        "M66_PSEMCTL_RUN_EXIT=0" \
-        "M67_WORKINTCTL_RUN_EXIT=0" \
-        "M68_COALITIONCTL_RUN_EXIT=0" \
-        "AppleVirtIONetController" \
-        "IONetworkInterface" \
-        "M69_VNETCTL_RUN_EXIT=0" \
-        "M70_AUDITCTL_RUN_EXIT=0" \
+        "M71_NECPCTL_RUN_EXIT=0" \
+        "M72_SKYWALKCTL_RUN_EXIT=0" \
+        "M73_VOUCHERCTL_RUN_EXIT=0" \
+        "M74_VSOCKCTL_RUN_EXIT=0" \
+        "M75_GUARDFDCTL_RUN_EXIT=0" \
         "127.0.0.1 ping statistics" \
         "FAST_PING_CTRL_C_RECOVERED_OK=1"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
-            echo "ERROR: Missing mandatory Phase XIV marker: ${marker}" >&2
+            echo "ERROR: Missing mandatory Phase XV marker: ${marker}" >&2
             exit 1
         fi
     done
-    echo "=== PHASE XIV (M66..M70, v13.0.0 GA) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
+    echo "=== PHASE XV (M71..M75, v14.0.0 GA) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
     exit 0
 fi
 

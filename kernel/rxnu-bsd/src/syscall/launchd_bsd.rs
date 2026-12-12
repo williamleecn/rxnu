@@ -120,6 +120,7 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 let out_port_va = frame.arg1_rsi;
                 let desc = proc.fds.lock().clone_fd_entry(fd)?;
+                proc.vfs.guarded_fd.check_fileport(proc.pid, fd, &desc)?;
                 let fp_port = IpcPort::new_kobject(KernelObject::IoService(Arc::new(
                     FileportKObject { desc },
                 )));
@@ -190,19 +191,33 @@ impl XnuSyscallRouter {
             380 | 382..=393 | 408 | 409 | 426 => Ok(0),
 
             // Stage M71 (`v13.1.0`): Darwin `necp` (`#460`, `#501`, `#502`, `#522`, `#523`)
-            SYS_NECP_MATCH_POLICY => proc.vfs.necp.handle_match_policy(proc, frame),
+            SYS_NECP_MATCH_POLICY => {
+                if _is_native {
+                    return Err(Errno::Enosys);
+                }
+                proc.vfs.necp.handle_match_policy(proc, frame)
+            }
             SYS_NECP_OPEN => {
+                if _is_native {
+                    return Err(Errno::Enosys);
+                }
                 let hid = proc.vfs.necp.open_client_handle(proc.pid, frame.arg0_rdi as i32)?;
                 let fd = proc.fds.lock().alloc_necp_fd(hid)?;
                 proc.vfs.necp.bind_pid_fd(proc.pid, fd, hid);
                 Ok(fd as i64)
             }
             SYS_NECP_CLIENT_ACTION => {
+                if _is_native {
+                    return Err(Errno::Enosys);
+                }
                 let fd = frame.arg0_rdi as i32;
                 let hid = proc.fds.lock().get_necp_handle(fd)?;
                 proc.vfs.necp.handle_client_action(proc, hid, frame)
             }
             SYS_NECP_SESSION_OPEN => {
+                if _is_native {
+                    return Err(Errno::Enosys);
+                }
                 let hid = proc.vfs.necp.open_session_handle(
                     proc.pid,
                     proc.euid.load(Ordering::Acquire),
@@ -213,6 +228,9 @@ impl XnuSyscallRouter {
                 Ok(fd as i64)
             }
             SYS_NECP_SESSION_ACTION => {
+                if _is_native {
+                    return Err(Errno::Enosys);
+                }
                 let fd = frame.arg0_rdi as i32;
                 let hid = proc.fds.lock().get_necp_handle(fd)?;
                 proc.vfs.necp.handle_session_action(proc, hid, frame)
@@ -220,16 +238,25 @@ impl XnuSyscallRouter {
 
             // Stage M72 (`v13.2.0`): Darwin Skywalk `nexus` & `os_channel` (`#503..=#514`)
             crate::skywalk_consts::SYS_NEXUS_OPEN => {
+                if _is_native {
+                    return Err(Errno::Enosys);
+                }
                 let hid = proc.vfs.skywalk.open_nexus_ctl_handle(proc, frame)?;
                 let fd = proc.fds.lock().alloc_skywalk_ctl_fd(hid)?;
                 Ok(fd as i64)
             }
             crate::skywalk_consts::SYS_CHANNEL_OPEN => {
+                if _is_native {
+                    return Err(Errno::Enosys);
+                }
                 let hid = proc.vfs.skywalk.open_channel_handle(proc, frame)?;
                 let fd = proc.fds.lock().alloc_skywalk_channel_fd(hid)?;
                 Ok(fd as i64)
             }
             504..=509 | 511..=514 => {
+                if _is_native {
+                    return Err(Errno::Enosys);
+                }
                 let fd = frame.arg0_rdi as i32;
                 let hid = proc.fds.lock().get_skywalk_handle(fd)?;
                 proc.vfs.skywalk.dispatch_nexus_or_channel_syscall(proc, num, Some(hid), frame)

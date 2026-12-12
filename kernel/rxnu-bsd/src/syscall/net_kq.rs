@@ -580,7 +580,7 @@ impl XnuSyscallRouter {
                         {
                             let fg = proc.fds.lock();
                             for pfd in passed_fds {
-                                open_files.push(fg.clone_open_file(pfd)?);
+                                open_files.push(fg.clone_open_file_for_ipc(pfd)?);
                             }
                         }
                         proc.vfs.push_scm_rights(peer_sid, open_files);

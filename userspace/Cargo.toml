@@ -36,6 +36,7 @@ members = [
     "bin-skywalkctl",
     "bin-voucherctl",
     "bin-vsockctl",
+    "bin-guardfdctl",
 ]
 
 [profile.release]

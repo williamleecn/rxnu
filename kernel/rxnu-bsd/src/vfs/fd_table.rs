@@ -49,11 +49,13 @@ impl FdTable {
     }
 
     pub fn clone_for_fork(&self) -> Self {
-        Self {
-            vfs: Arc::clone(&self.vfs),
-            owner_pid: self.owner_pid,
-            table: self.table.clone(),
-        }
+        let table = self
+            .table
+            .iter()
+            .filter(|(_, e)| crate::guarded_fd::GuardedFdSubsystem::should_inherit_on_fork(e))
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        Self { vfs: Arc::clone(&self.vfs), owner_pid: self.owner_pid, table }
     }
 
     /// Allocates the lowest unused file descriptor (`0..RLIMIT_NOFILE`) per POSIX.1 & XNU `fdalloc`.
@@ -123,7 +125,10 @@ impl FdTable {
     }
 
     pub fn set_cloexec_flags(&mut self, fd: i32, fd_flags: u32) -> BsdResult<()> {
+        let pid = self.owner_pid;
+        let vfs = Arc::clone(&self.vfs);
         let entry = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
+        vfs.guarded_fd.check_fcntl_setfd(pid, fd, entry, fd_flags)?;
         entry.fd_flags = fd_flags & FD_CLOEXEC;
         Ok(())
     }
@@ -193,6 +198,7 @@ impl FdTable {
         guard_flags: u32,
         cloexec: bool,
     ) -> BsdResult<i32> {
+        self.vfs.guarded_fd.validate_new_guard(guard_id, guard_flags)?;
         let fd = self.alloc_free_fd_from(0)?;
         let kq = KqueueInstance::new();
         self.vfs.register_kqueue_watcher_for_pid(self.owner_pid, &kq);
@@ -260,9 +266,7 @@ impl FdTable {
 
     pub fn dup_from_ex(&mut self, old_fd: i32, min_fd: i32, cloexec: bool) -> BsdResult<i32> {
         let src = self.table.get(&old_fd).ok_or(Errno::Ebadf)?;
-        if src.is_dup_guarded() {
-            return Err(Errno::Eperm);
-        }
+        self.vfs.guarded_fd.check_dup_source(self.owner_pid, old_fd, src)?;
         let file = Arc::clone(&src.file);
         let cand = self.alloc_free_fd_from(min_fd)?;
         self.table.insert(cand, FdEntry::new(file, cloexec));
@@ -275,16 +279,12 @@ impl FdTable {
             return Err(Errno::Ebadf);
         }
         let src = self.table.get(&old_fd).ok_or(Errno::Ebadf)?;
-        if src.is_dup_guarded() {
-            return Err(Errno::Eperm);
-        }
+        self.vfs.guarded_fd.check_dup_source(self.owner_pid, old_fd, src)?;
         if old_fd == new_fd {
             return Ok(new_fd);
         }
         if let Some(existing) = self.table.get(&new_fd) {
-            if existing.is_close_guarded() {
-                return Err(Errno::Eperm);
-            }
+            self.vfs.guarded_fd.check_dup2_target(self.owner_pid, new_fd, existing)?;
         }
         let file = Arc::clone(&src.file);
         self.table.insert(new_fd, FdEntry::new(file, false));
@@ -352,6 +352,7 @@ impl FdTable {
         guard_id: u64,
         guard_flags: u32,
     ) -> BsdResult<i32> {
+        self.vfs.guarded_fd.validate_new_guard(guard_id, guard_flags)?;
         let follow_leaf = (flags & (O_NOFOLLOW | O_SYMLINK)) == 0;
         let resolved = self.vfs.resolve_path_with_symlinks(path, follow_leaf)?;
 
@@ -418,7 +419,7 @@ impl FdTable {
         }
 
         let fd = self.alloc_free_fd_from(0)?;
-        let cloexec = (flags & O_CLOEXEC) != 0;
+        let cloexec = (flags & O_CLOEXEC) != 0 || guard_id != 0;
         let open_file = OpenFile::new(entry, flags, init_offset, &self.vfs);
         self.table.insert(
             fd,
@@ -434,6 +435,8 @@ impl FdTable {
     pub fn install_any_free_fd(&mut self, mut desc: OpenFileDesc) -> BsdResult<i32> {
         let fd = self.alloc_free_fd_from(0)?;
         desc.fd_flags &= !FD_CLOEXEC;
+        desc.guard_id = 0;
+        desc.guard_flags = 0;
         self.table.insert(fd, desc);
         Ok(fd)
     }
@@ -443,6 +446,8 @@ impl FdTable {
             return Err(Errno::Ebadf);
         }
         desc.fd_flags &= !FD_CLOEXEC;
+        desc.guard_id = 0;
+        desc.guard_flags = 0;
         self.table.insert(dst_fd, desc);
         Ok(())
     }
@@ -457,18 +462,14 @@ impl FdTable {
 
     pub fn close(&mut self, fd: i32) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        if entry.is_close_guarded() {
-            return Err(Errno::Eperm);
-        }
+        self.vfs.guarded_fd.check_unguarded_close(self.owner_pid, fd, entry)?;
         let _ = self.table.remove(&fd);
         Ok(())
     }
 
     pub fn guarded_close(&mut self, fd: i32, guard_id: u64) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        if entry.guard_id != 0 && entry.guard_id != guard_id {
-            return Err(Errno::Eperm);
-        }
+        self.vfs.guarded_fd.check_guarded_close(self.owner_pid, fd, entry, guard_id)?;
         let _ = self.table.remove(&fd);
         Ok(())
     }

@@ -348,19 +348,19 @@ pub fn apply_posix_spawn_desc_to_child(
                 let abs = resolve_cwd_path(&cwd, path)?;
                 let opened = child.fds.lock().open(&abs, *oflag)?;
                 if opened != *target_fd {
-                    child.fds.lock().dup2(opened, *target_fd)?;
-                    let _ = child.fds.lock().close(opened);
+                    child.fds.lock().force_spawn_dup2(opened, *target_fd)?;
+                    child.fds.lock().force_spawn_close(opened);
                 }
-                let _ = child.fds.lock().set_cloexec_flags(*target_fd, 0);
+                child.fds.lock().unguard_inherited_spawn_fd(*target_fd);
                 inherited_keep.insert(*target_fd);
             }
             PosixSpawnFileAction::Close { fd } => {
-                let _ = child.fds.lock().close(*fd);
+                child.fds.lock().force_spawn_close(*fd);
                 inherited_keep.remove(fd);
             }
             PosixSpawnFileAction::Dup2 { src_fd, new_fd } => {
-                child.fds.lock().dup2(*src_fd, *new_fd)?;
-                let _ = child.fds.lock().set_cloexec_flags(*new_fd, 0);
+                child.fds.lock().force_spawn_dup2(*src_fd, *new_fd)?;
+                child.fds.lock().unguard_inherited_spawn_fd(*new_fd);
                 inherited_keep.insert(*new_fd);
             }
             PosixSpawnFileAction::FileportDup2 { fileport, new_fd } => {
@@ -385,7 +385,7 @@ pub fn apply_posix_spawn_desc_to_child(
                 inherited_keep.insert(*new_fd);
             }
             PosixSpawnFileAction::Inherit { fd } => {
-                let _ = child.fds.lock().set_cloexec_flags(*fd, 0);
+                child.fds.lock().unguard_inherited_spawn_fd(*fd);
                 inherited_keep.insert(*fd);
             }
             PosixSpawnFileAction::Chdir { path } => {
@@ -407,7 +407,7 @@ pub fn apply_posix_spawn_desc_to_child(
     if (desc.flags & POSIX_SPAWN_CLOEXEC_DEFAULT) != 0 {
         child.fds.lock().close_unlisted_fds(&inherited_keep);
     } else {
-        child.fds.lock().close_cloexec_not_in(&inherited_keep);
+        child.fds.lock().close_cloexec_or_guarded_not_in(&inherited_keep);
     }
     Ok(())
 }

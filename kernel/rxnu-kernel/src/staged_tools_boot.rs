@@ -39,6 +39,16 @@ const STAGED_VNETCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/vnetctl.macho"));
 const STAGED_AUDITCTL_LITE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/auditctl_lite.macho"));
+const STAGED_NECPCTL_LITE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/necpctl_lite.macho"));
+const STAGED_SKYWALKCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/skywalkctl.macho"));
+const STAGED_VOUCHERCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/voucherctl.macho"));
+const STAGED_VSOCKCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vsockctl.macho"));
+const STAGED_GUARDFDCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/guardfdctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -143,6 +153,31 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_AUDITCTL_LITE,
             "com.apple.auditctl_lite",
         ),
+        (
+            "/usr/bin/necpctl_lite",
+            STAGED_NECPCTL_LITE,
+            "com.apple.necpctl_lite",
+        ),
+        (
+            "/usr/bin/skywalkctl",
+            STAGED_SKYWALKCTL,
+            "com.apple.skywalkctl",
+        ),
+        (
+            "/usr/bin/voucherctl",
+            STAGED_VOUCHERCTL,
+            "com.apple.voucherctl",
+        ),
+        (
+            "/usr/bin/vsockctl",
+            STAGED_VSOCKCTL,
+            "com.apple.vsockctl",
+        ),
+        (
+            "/usr/bin/guardfdctl",
+            STAGED_GUARDFDCTL,
+            "com.apple.guardfdctl",
+        ),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -184,6 +219,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/coalitionctl",
         "/usr/bin/vnetctl",
         "/usr/bin/auditctl_lite",
+        "/usr/bin/necpctl_lite",
+        "/usr/bin/skywalkctl",
+        "/usr/bin/voucherctl",
+        "/usr/bin/vsockctl",
+        "/usr/bin/guardfdctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }
