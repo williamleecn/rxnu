@@ -752,8 +752,8 @@ impl XnuSyscallRouter {
             }
             SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
                 let base = crate::rlimit_ledger::available_physical_memory_bytes();
-                let synth = proc.vfs.vballoon.current_synthetic_inflated_bytes();
-                Ok(base.saturating_sub(synth) as i64)
+                let balloon = proc.vfs.vballoon.current_inflated_bytes();
+                Ok(base.saturating_sub(balloon) as i64)
             }
             SYS_PROC_UUID_POLICY => {
                 match proc.vfs.uuid_policy.handle_sys_proc_uuid_policy(proc, frame) {
