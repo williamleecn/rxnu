@@ -121,6 +121,7 @@ pub struct RamFs {
     pub phase20: crate::phase20_hub::Phase20Hub,
     pub phase21: crate::phase21_hub::Phase21Hub,
     pub phase22: crate::phase22_hub::Phase22Hub,
+    pub phase23: crate::phase23_hub::Phase23Hub,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -191,6 +192,7 @@ impl RamFs {
         init.insert(String::from("/dev/watchdog0"), VfsEntry::WatchdogDev);
         init.insert(String::from("/dev/pvpanic0"), VfsEntry::PvPanicDev);
         init.insert(String::from("/dev/ivshmem0"), VfsEntry::IvshmemDev);
+        init.insert(String::from("/dev/mmcblk0"), VfsEntry::SdhciMmcDev);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -250,6 +252,7 @@ impl RamFs {
             phase20: crate::phase20_hub::Phase20Hub::new(),
             phase21: crate::phase21_hub::Phase21Hub::new(),
             phase22: crate::phase22_hub::Phase22Hub::new(),
+            phase23: crate::phase23_hub::Phase23Hub::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -297,6 +300,7 @@ impl RamFs {
         g.insert(String::from("/dev/watchdog0"), VfsEntry::WatchdogDev);
         g.insert(String::from("/dev/pvpanic0"), VfsEntry::PvPanicDev);
         g.insert(String::from("/dev/ivshmem0"), VfsEntry::IvshmemDev);
+        g.insert(String::from("/dev/mmcblk0"), VfsEntry::SdhciMmcDev);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {
@@ -901,6 +905,7 @@ impl RamFs {
         self.sysv_shm.cleanup_on_exec_or_exit(pid);
         self.phase21.on_process_exit(pid);
         self.phase22.on_process_exit(self, pid, uid, wstatus);
+        self.phase23.on_process_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

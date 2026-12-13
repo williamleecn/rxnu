@@ -34,7 +34,7 @@ impl XnuSyscallRouter {
         proc: &Arc<BsdProcess>,
         num: u32,
         frame: &SyscallFrame,
-        _is_native: bool,
+        is_native: bool,
     ) -> Option<BsdResult<i64>> {
         let mut handled = true;
         let res: BsdResult<i64> = (|| match num {
@@ -55,13 +55,19 @@ impl XnuSyscallRouter {
                 rxnu_hal::console::halt_or_qemu_exit(rxnu_hal::console::QemuExitCode::Success);
             }
 
-            // `unmount` (`#159`), `mount` (`#167`), `fmount` (`#526`) (`bsd/kern/vfs_syscalls.c`)
-            159 | 167 | 526 => {
-                if proc.euid.load(Ordering::Acquire) != 0 {
-                    return Err(Errno::Eperm);
-                }
-                Ok(0)
-            }
+            // Stage M115 (`v22.0.0` GA): `mount` (`#167`), `fmount` (`#526`), `unmount` (`#159`), `funmount` (`#164`)
+            SYS_MOUNT => match proc.vfs.phase23.mount_privexec.handle_sys_mount(proc, frame) {
+                Ok(v) => Ok(v),
+                Err(Errno::Ebusy | Errno::Enoent) if is_native && proc.pid == 1 => Ok(0),
+                Err(e) => Err(e),
+            },
+            SYS_FMOUNT => match proc.vfs.phase23.mount_privexec.handle_sys_fmount(proc, frame) {
+                Ok(v) => Ok(v),
+                Err(Errno::Ebusy | Errno::Enoent) if is_native && proc.pid == 1 => Ok(0),
+                Err(e) => Err(e),
+            },
+            SYS_UNMOUNT => proc.vfs.phase23.mount_privexec.handle_sys_unmount(proc, frame),
+            SYS_FUNMOUNT => proc.vfs.phase23.mount_privexec.handle_sys_funmount(proc, frame),
 
             // Stage M105 (`v20.0.0` Major GA): `pid_suspend` (`#433`), `pid_resume` (`#434`), `pid_hibernate` (`#435`), `pid_shutdown_sockets` (`#436`)
             SYS_PID_SUSPEND => {
@@ -222,13 +228,13 @@ impl XnuSyscallRouter {
 
             // Stage M71 (`v13.1.0`): Darwin `necp` (`#460`, `#501`, `#502`, `#522`, `#523`)
             SYS_NECP_MATCH_POLICY => {
-                if _is_native {
+                if is_native {
                     return Err(Errno::Enosys);
                 }
                 proc.vfs.necp.handle_match_policy(proc, frame)
             }
             SYS_NECP_OPEN => {
-                if _is_native {
+                if is_native {
                     return Err(Errno::Enosys);
                 }
                 let hid = proc.vfs.necp.open_client_handle(proc.pid, frame.arg0_rdi as i32)?;
@@ -237,7 +243,7 @@ impl XnuSyscallRouter {
                 Ok(fd as i64)
             }
             SYS_NECP_CLIENT_ACTION => {
-                if _is_native {
+                if is_native {
                     return Err(Errno::Enosys);
                 }
                 let fd = frame.arg0_rdi as i32;
@@ -245,7 +251,7 @@ impl XnuSyscallRouter {
                 proc.vfs.necp.handle_client_action(proc, hid, frame)
             }
             SYS_NECP_SESSION_OPEN => {
-                if _is_native {
+                if is_native {
                     return Err(Errno::Enosys);
                 }
                 let hid = proc.vfs.necp.open_session_handle(
@@ -258,7 +264,7 @@ impl XnuSyscallRouter {
                 Ok(fd as i64)
             }
             SYS_NECP_SESSION_ACTION => {
-                if _is_native {
+                if is_native {
                     return Err(Errno::Enosys);
                 }
                 let fd = frame.arg0_rdi as i32;
@@ -268,7 +274,7 @@ impl XnuSyscallRouter {
 
             // Stage M72 (`v13.2.0`): Darwin Skywalk `nexus` & `os_channel` (`#503..=#514`)
             crate::skywalk_consts::SYS_NEXUS_OPEN => {
-                if _is_native {
+                if is_native {
                     return Err(Errno::Enosys);
                 }
                 let hid = proc.vfs.skywalk.open_nexus_ctl_handle(proc, frame)?;
@@ -276,7 +282,7 @@ impl XnuSyscallRouter {
                 Ok(fd as i64)
             }
             crate::skywalk_consts::SYS_CHANNEL_OPEN => {
-                if _is_native {
+                if is_native {
                     return Err(Errno::Enosys);
                 }
                 let hid = proc.vfs.skywalk.open_channel_handle(proc, frame)?;
@@ -284,7 +290,7 @@ impl XnuSyscallRouter {
                 Ok(fd as i64)
             }
             504..=509 | 511..=514 => {
-                if _is_native {
+                if is_native {
                     return Err(Errno::Enosys);
                 }
                 let fd = frame.arg0_rdi as i32;
@@ -490,6 +496,33 @@ impl XnuSyscallRouter {
             SYS_MAC_GETFSSTAT => {
                 proc.vfs.phase22.fh_mac_mount.handle_sys_mac_getfsstat(proc, frame)
             }
+            // Phase XXIII (`M111..M115`, `v21.1.0..v22.0.0` GA):
+            SYS_SIGSUSPEND => {
+                proc.vfs.phase23.adjtime_sigsuspend.handle_sys_sigsuspend(proc, frame)
+            }
+            SYS_SIGSUSPEND_NOCANCEL => {
+                proc.vfs.phase23.adjtime_sigsuspend.handle_sys_sigsuspend_nocancel(proc, frame)
+            }
+            SYS_SETTIMEOFDAY => {
+                proc.vfs.phase23.adjtime_sigsuspend.handle_sys_settimeofday(proc, frame)
+            }
+            SYS_ADJTIME => {
+                proc.vfs.phase23.adjtime_sigsuspend.handle_sys_adjtime(proc, frame)
+            }
+            SYS_QUOTACTL => proc.vfs.phase23.vfs_quota.handle_sys_quotactl(proc, frame),
+            SYS_GETDIRENTRIES => {
+                proc.vfs.phase23.vfs_quota.handle_sys_getdirentries(proc, frame)
+            }
+            SYS_GETDIRENTRIESATTR => {
+                proc.vfs.phase23.vfs_quota.handle_sys_getdirentriesattr(proc, frame)
+            }
+            SYS_DELETE => proc.vfs.phase23.vfs_quota.handle_sys_delete(proc, frame),
+            SYS_UNDELETE => proc.vfs.phase23.vfs_quota.handle_sys_undelete(proc, frame),
+            SYS_SETPRIVEXEC => {
+                proc.vfs.phase23.mount_privexec.handle_sys_setprivexec(proc, frame)
+            }
+            SYS_MSGSYS => proc.vfs.phase23.mount_privexec.handle_sys_msgsys(proc, frame),
+            SYS_SHMSYS => proc.vfs.phase23.mount_privexec.handle_sys_shmsys(proc, frame),
             SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
                 let base = crate::rlimit_ledger::available_physical_memory_bytes();
                 let balloon = proc.vfs.vballoon.current_inflated_bytes();

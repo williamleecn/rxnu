@@ -86,4 +86,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_VMADVCTL_MACHO", "vmadvctl.macho");
     stage_optional_macho(&out_dir, "RXNU_IVSHMEMCTL_MACHO", "ivshmemctl.macho");
     stage_optional_macho(&out_dir, "RXNU_FHMACCTL_MACHO", "fhmacctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_ADJTIMECTL_MACHO", "adjtimectl.macho");
+    stage_optional_macho(&out_dir, "RXNU_QUOTACTL_LITE_MACHO", "quotactl_lite.macho");
+    stage_optional_macho(&out_dir, "RXNU_IOPOLCTL_MACHO", "iopolctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_SDHCICTL_MACHO", "sdhcictl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MOUNTPRIVCTL_MACHO", "mountprivctl.macho");
 }

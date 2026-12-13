@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bus-pcie"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "bus-xhci"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "drv-gop-fb"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "drv-hid-input"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "drv-i6300esb-wdog"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-e1000e"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-hda"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-igc"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "drv-ivshmem-pci"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "drv-nvme"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pvpanic-pci"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -123,7 +123,18 @@ dependencies = [
 
 [[package]]
 name = "drv-q35-ahci-rkext"
-version = "21.0.0"
+version = "22.0.0"
+dependencies = [
+ "bus-pcie",
+ "rio-kit",
+ "rxnu-hal",
+ "rxnu-mach",
+ "rxnu-osserialize",
+]
+
+[[package]]
+name = "drv-sdhci-pci"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -134,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "drv-usb-storage"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-xhci",
  "rio-kit",
@@ -147,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-balloon"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -158,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-blk"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -170,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-console"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -181,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-crypto"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -192,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-gpu"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -203,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-net"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -214,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-rng"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -225,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-scsi"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -236,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-vsock"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -247,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "elf2macho"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-apfs",
  "rxnu-bsd",
@@ -257,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "rio-kit"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -266,32 +277,32 @@ dependencies = [
 
 [[package]]
 name = "rxnu-apfs"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-storage",
 ]
 
 [[package]]
 name = "rxnu-boot-oc-shim"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-boot-proto"
-version = "21.0.0"
+version = "22.0.0"
 
 [[package]]
 name = "rxnu-boot-uefi"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-bsd"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "drv-hid-input",
  "rio-kit",
@@ -309,11 +320,11 @@ dependencies = [
 
 [[package]]
 name = "rxnu-crypto"
-version = "21.0.0"
+version = "22.0.0"
 
 [[package]]
 name = "rxnu-fat32"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-storage",
@@ -321,14 +332,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-hal"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-hfsplus"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -337,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-kernel"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "bus-pcie",
  "bus-xhci",
@@ -350,6 +361,7 @@ dependencies = [
  "drv-ivshmem-pci",
  "drv-nvme",
  "drv-pvpanic-pci",
+ "drv-sdhci-pci",
  "drv-usb-storage",
  "drv-virtio-balloon",
  "drv-virtio-blk",
@@ -378,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-launchd"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -386,14 +398,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-mach"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-mig-iokit"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -403,18 +415,18 @@ dependencies = [
 
 [[package]]
 name = "rxnu-net"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-osserialize"
-version = "21.0.0"
+version = "22.0.0"
 
 [[package]]
 name = "rxnu-rkext-loader"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -422,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-storage"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "rxnu-hal",
 ]

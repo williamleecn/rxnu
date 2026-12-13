@@ -808,12 +808,45 @@ impl XnuSyscallRouter {
                     Err(e) => Err(e),
                 }
             }
-            SYS_IOPOLICYSYS
-            | SYS_PROCESS_POLICY
-            | SYS_TELEMETRY
-            | SYS_PROC_TRACE_LOG
-            | SYS_OBJC_BP_ASSIST_CFG_NP
-            | SYS_THREAD_SELFCOUNTS => Ok(0),
+            SYS_IOPOLICYSYS => {
+                match proc.vfs.phase23.iopolicysys.handle_sys_iopolicysys(proc, frame) {
+                    Ok(v) => Ok(v),
+                    Err(Errno::Einval) if is_native && proc.pid == 1 => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
+            SYS_PROCESS_POLICY => {
+                match proc.vfs.phase23.iopolicysys.handle_sys_process_policy(proc, frame) {
+                    Ok(v) => Ok(v),
+                    Err(Errno::Einval) if is_native && proc.pid == 1 => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
+            SYS_TELEMETRY => {
+                match proc.vfs.phase23.iopolicysys.handle_sys_telemetry(proc, frame) {
+                    Ok(v) => Ok(v),
+                    Err(Errno::Einval) if is_native && proc.pid == 1 => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
+            SYS_PROC_TRACE_LOG => {
+                proc.vfs.phase23.iopolicysys.handle_sys_proc_trace_log(proc, frame)
+            }
+            SYS_OBJC_BP_ASSIST_CFG_NP => {
+                match proc
+                    .vfs
+                    .phase23
+                    .mount_privexec
+                    .handle_sys_objc_bp_assist_cfg_np(proc, frame)
+                {
+                    Ok(v) => Ok(v),
+                    Err(Errno::Einval | Errno::Efault) if is_native => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
+            SYS_THREAD_SELFCOUNTS => {
+                proc.vfs.phase23.iopolicysys.handle_sys_thread_selfcounts(proc, frame)
+            }
 
                 SYS_LOG_DATA => {
                     let tag = frame.arg0_rdi as u32;

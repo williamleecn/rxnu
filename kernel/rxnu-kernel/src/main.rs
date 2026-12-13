@@ -377,6 +377,8 @@ mod wdog_boot;
 mod pvpanic_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod ivshmem_boot;
+#[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
+mod sdhci_boot;
 mod vcon_boot;
 mod vsock_boot;
 

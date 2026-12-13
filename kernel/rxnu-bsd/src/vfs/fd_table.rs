@@ -530,6 +530,11 @@ impl FdTable {
                 file.advance_offset(n);
                 Ok(n)
             }
+            VfsEntry::SdhciMmcDev => {
+                let n = self.vfs.phase23.sdhci_mmc.read_at(file.offset(), dst)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::VtConsole(pty) => {
                 let _ = self.vfs.pump_hid_into_vt0_console();
@@ -685,6 +690,11 @@ impl FdTable {
                 file.advance_offset(n);
                 Ok(n)
             }
+            VfsEntry::SdhciMmcDev => {
+                let n = self.vfs.phase23.sdhci_mmc.write_at(file.offset(), src)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
             VfsEntry::Socket(sid) => self
                 .vfs
                 .net_stack
@@ -792,6 +802,7 @@ impl FdTable {
             }
             VfsEntry::DiskDevice(disk) => disk.read_bytes_at(offset as u64, dst),
             VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.read_at(offset, dst),
+            VfsEntry::SdhciMmcDev => self.vfs.phase23.sdhci_mmc.read_at(offset, dst),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.read_bytes_at(offset, dst, use_hw)
@@ -857,6 +868,7 @@ impl FdTable {
             }
             VfsEntry::DiskDevice(disk) => disk.write_bytes_at(offset as u64, src),
             VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.write_at(offset, src),
+            VfsEntry::SdhciMmcDev => self.vfs.phase23.sdhci_mmc.write_at(offset, src),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.write_bytes_at(offset, src, use_hw)
@@ -873,6 +885,7 @@ impl FdTable {
             VfsEntry::DiskDevice(disk) => disk.total_bytes() as i64,
             VfsEntry::PosixShm(shm) => shm.size_bytes() as i64,
             VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.shm_size_bytes() as i64,
+            VfsEntry::SdhciMmcDev => self.vfs.phase23.sdhci_mmc.total_size_bytes() as i64,
             _ => return Err(Errno::Espipe),
         };
         if whence == SEEK_HOLE {
@@ -968,6 +981,7 @@ impl FdTable {
             VfsEntry::WatchdogDev => Ok(String::from("/dev/watchdog0")),
             VfsEntry::PvPanicDev => Ok(String::from("/dev/pvpanic0")),
             VfsEntry::IvshmemDev => Ok(String::from("/dev/ivshmem0")),
+            VfsEntry::SdhciMmcDev => Ok(String::from("/dev/mmcblk0")),
             _ => Err(Errno::Einval),
         }
     }

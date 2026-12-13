@@ -11,6 +11,10 @@ name = "bin-aclextctl"
 version = "19.2.0"
 
 [[package]]
+name = "bin-adjtimectl"
+version = "21.1.0"
+
+[[package]]
 name = "bin-aioctl"
 version = "19.0.0"
 
@@ -83,6 +87,10 @@ name = "bin-guardfdctl"
 version = "14.0.0"
 
 [[package]]
+name = "bin-iopolctl"
+version = "21.3.0"
+
+[[package]]
 name = "bin-ivshmemctl"
 version = "20.4.0"
 
@@ -101,6 +109,10 @@ version = "18.0.0"
 [[package]]
 name = "bin-maclabelctl"
 version = "18.0.0"
+
+[[package]]
+name = "bin-mountprivctl"
+version = "22.0.0"
 
 [[package]]
 name = "bin-msgxctl"
@@ -155,6 +167,10 @@ name = "bin-pvpanicctl"
 version = "19.4.0"
 
 [[package]]
+name = "bin-quotactl-lite"
+version = "21.2.0"
+
+[[package]]
 name = "bin-reasonctl"
 version = "15.0.0"
 
@@ -188,6 +204,10 @@ version = "0.1.0"
 [[package]]
 name = "bin-schedqosctl"
 version = "11.4.0"
+
+[[package]]
+name = "bin-sdhcictl"
+version = "21.4.0"
 
 [[package]]
 name = "bin-sendfilectl"
@@ -291,4 +311,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "21.0.0"
+version = "22.0.0"
