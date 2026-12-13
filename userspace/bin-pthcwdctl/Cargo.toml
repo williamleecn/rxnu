@@ -1,0 +1,6 @@
+[package]
+name = "bin-pthcwdctl"
+version = "22.3.0"
+edition = "2021"
+
+[dependencies]
