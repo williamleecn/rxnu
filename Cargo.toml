@@ -36,6 +36,7 @@ members = [
     "drivers/drv-virtio-crypto",
     "drivers/drv-i6300esb-wdog",
     "drivers/drv-pvpanic-pci",
+    "drivers/drv-ivshmem-pci",
     "drivers/drv-intel-e1000e",
     "drivers/drv-intel-igc",
     "drivers/drv-hid-input",
@@ -47,7 +48,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "20.0.0"
+version = "21.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

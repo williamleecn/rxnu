@@ -530,9 +530,12 @@ impl XnuSyscallRouter {
                 self.log_abort_with_payload(proc, false, frame);
                 SyscallAction::ExitRing3Session(134)
             }
-            XnuSyscall::UnixBsd(SYS_FORK) => {
+            XnuSyscall::UnixBsd(fk_num @ (SYS_FORK | SYS_VFORK)) => {
                 stats.bsd_syscalls += 1;
                 let child_pid = proc.vfs.alloc_child_pid();
+                if fk_num == SYS_VFORK {
+                    proc.vfs.phase22.fh_mac_mount.record_vfork_event(proc.pid, child_pid);
+                }
                 let child = match proc.fork_cow_child(child_pid) {
                     Ok(c) => c,
                     Err(e) => return SyscallAction::ReturnBsdError(e.code()),

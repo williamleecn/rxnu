@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v20.0.0 Major GA (M105) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v21.0.0 GA (M110) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite bin-eventlinkctl bin-msgxctl bin-stackshotctl bin-vscsictl bin-csrlinkctl bin-machbridgectl bin-maclabelctl bin-overridectl bin-vcryptoctl bin-graftpgoctl bin-aioctl bin-sendfilectl bin-clonectl bin-wdogctl bin-rxnu100ctl bin-sysvsemctl bin-aclextctl bin-vmpressctl bin-pvpanicctl bin-pidfreezectl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite bin-eventlinkctl bin-msgxctl bin-stackshotctl bin-vscsictl bin-csrlinkctl bin-machbridgectl bin-maclabelctl bin-overridectl bin-vcryptoctl bin-graftpgoctl bin-aioctl bin-sendfilectl bin-clonectl bin-wdogctl bin-rxnu100ctl bin-sysvsemctl bin-aclextctl bin-vmpressctl bin-pvpanicctl bin-pidfreezectl bin-acctcoprocctl bin-fssnapctl bin-vmadvctl bin-ivshmemctl bin-fhmacctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -266,6 +266,21 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-pidfreezectl" \
     --out "${ROOT_DIR}/target/rkext_build/pidfreezectl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-acctcoprocctl" \
+    --out "${ROOT_DIR}/target/rkext_build/acctcoprocctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-fssnapctl" \
+    --out "${ROOT_DIR}/target/rkext_build/fssnapctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vmadvctl" \
+    --out "${ROOT_DIR}/target/rkext_build/vmadvctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ivshmemctl" \
+    --out "${ROOT_DIR}/target/rkext_build/ivshmemctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-fhmacctl" \
+    --out "${ROOT_DIR}/target/rkext_build/fhmacctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -333,6 +348,11 @@ RXNU_ACLEXTCTL_MACHO="${ROOT_DIR}/target/rkext_build/aclextctl.macho" \
 RXNU_VMPRESSCTL_MACHO="${ROOT_DIR}/target/rkext_build/vmpressctl.macho" \
 RXNU_PVPANICCTL_MACHO="${ROOT_DIR}/target/rkext_build/pvpanicctl.macho" \
 RXNU_PIDFREEZECTL_MACHO="${ROOT_DIR}/target/rkext_build/pidfreezectl.macho" \
+RXNU_ACCTCOPROCCTL_MACHO="${ROOT_DIR}/target/rkext_build/acctcoprocctl.macho" \
+RXNU_FSSNAPCTL_MACHO="${ROOT_DIR}/target/rkext_build/fssnapctl.macho" \
+RXNU_VMADVCTL_MACHO="${ROOT_DIR}/target/rkext_build/vmadvctl.macho" \
+RXNU_IVSHMEMCTL_MACHO="${ROOT_DIR}/target/rkext_build/ivshmemctl.macho" \
+RXNU_FHMACCTL_MACHO="${ROOT_DIR}/target/rkext_build/fhmacctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -415,7 +435,7 @@ GPT_PY
 }
 
 if [ "${MODE}" = "--verify-fast" ]; then
-    echo "=== [2/3] Fast Post-Centennial Phase XXI (M101..M105, v20.0.0 Major GA) 4-Core QEMU Q35 Live Verification ==="
+    echo "=== [2/3] Fast Phase XXII (M106..M110, v21.0.0 GA) 4-Core QEMU Q35 Live Verification ==="
     FAST_DIR="$(mktemp -d)"
     FAST_VBLK_IMG="${FAST_DIR}/virtio_blk_fast.img"
     truncate -s 16M "${FAST_VBLK_IMG}"
@@ -477,18 +497,20 @@ if [ "${MODE}" = "--verify-fast" ]; then
             printf '%s\n' "${line}"
             sleep 0.05
         done << 'FAST_GUEST_CMDS'
-/usr/bin/sysvsemctl && echo "M101_SYSVSEMCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M101_SYSVSEMCTL_RUN_EXIT=0
-/usr/bin/aclextctl && echo "M102_ACLEXTCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M102_ACLEXTCTL_RUN_EXIT=0
-/usr/bin/vmpressctl && echo "M103_VMPRESSCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M103_VMPRESSCTL_RUN_EXIT=0
-/usr/bin/pvpanicctl && echo "M104_PVPANICCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M104_PVPANICCTL_RUN_EXIT=0
-/usr/bin/pidfreezectl && echo "M105_PIDFREEZECTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M105_PIDFREEZECTL_RUN_EXIT=0
-/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.sysv_sem_summary kern.kauth_acl_ext_summary kern.vm_pressure_inherit_summary kern.pvpanic_summary kern.pid_freeze_uexc_summary && echo "PHASE21_M101_M105_""DONE=1"
-__WAIT_FOR__ PHASE21_M101_M105_DONE=1
+/usr/bin/pvpanicctl && echo "M104_PVPANIC_HW_""RUN_EXIT=$?"
+__WAIT_FOR__ M104_PVPANIC_HW_RUN_EXIT=0
+/usr/bin/acctcoprocctl && echo "M106_ACCTCOPROCCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M106_ACCTCOPROCCTL_RUN_EXIT=0
+/usr/bin/fssnapctl && echo "M107_FSSNAPCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M107_FSSNAPCTL_RUN_EXIT=0
+/usr/bin/vmadvctl && echo "M108_VMADVCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M108_VMADVCTL_RUN_EXIT=0
+/usr/bin/ivshmemctl && echo "M109_IVSHMEMCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M109_IVSHMEMCTL_RUN_EXIT=0
+/usr/bin/fhmacctl && echo "M110_FHMACCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M110_FHMACCTL_RUN_EXIT=0
+/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.pvpanic_summary kern.acct_coproc_summary kern.vfs_snapshot_summary kern.vm_madvise_mincore_summary kern.ivshmem_summary kern.fh_mac_mount_summary && echo "PHASE22_M106_M110_""DONE=1"
+__WAIT_FOR__ PHASE22_M106_M110_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "FAST_PING_CTRL_C_""RECOVERED_OK=1"
@@ -512,6 +534,8 @@ FAST_GUEST_CMDS
         -device "virtio-crypto-pci,id=vcrypto0,cryptodev=cryptodev0,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device "i6300esb,id=wdog0" \
         -device "pvpanic-pci,id=pvpanic0" \
+        -object "memory-backend-ram,size=1M,id=ivshm0" \
+        -device "ivshmem-plain,id=ivshmem0,memdev=ivshm0" \
         -chardev ringbuf,id=vcon0,size=65536 \
         -device "virtio-serial-pci,id=vser0,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device virtconsole,chardev=vcon0,bus=vser0.0 \
@@ -532,22 +556,22 @@ FAST_GUEST_CMDS
     QEMU_RC="${PIPESTATUS[1]}"
     set -e
     BOOT_END_EPOCH="$(date +%s)"
-    echo "=== Fast Post-Centennial Phase XXI QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
+    echo "=== Fast Phase XXII QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
     if [ "${QEMU_RC}" -ne 33 ]; then
         echo "ERROR: Expected QEMU exit code 33, got ${QEMU_RC}" >&2
         exit 1
     fi
     for marker in \
-        "RXNU v20.0.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v21.0.0 Pure-Rust x86_64 Framekernel" \
         "hw.activecpu: 4" \
-        "M101_SYSVSEMCTL_RUN_EXIT=0" \
-        "M102_ACLEXTCTL_RUN_EXIT=0" \
-        "M103_VMPRESSCTL_RUN_EXIT=0" \
-        "M104_PVPANICCTL_RUN_EXIT=0" \
-        "M105_PIDFREEZECTL_RUN_EXIT=0" \
-        "kern.sysv_sem_summary:" \
-        "kern.pvpanic_summary:" \
-        "kern.pid_freeze_uexc_summary:" \
+        "M106_ACCTCOPROCCTL_RUN_EXIT=0" \
+        "M107_FSSNAPCTL_RUN_EXIT=0" \
+        "M108_VMADVCTL_RUN_EXIT=0" \
+        "M109_IVSHMEMCTL_RUN_EXIT=0" \
+        "M110_FHMACCTL_RUN_EXIT=0" \
+        "kern.acct_coproc_summary:" \
+        "kern.ivshmem_summary:" \
+        "kern.fh_mac_mount_summary:" \
         "127.0.0.1 ping statistics" \
         "FAST_PING_CTRL_C_RECOVERED_OK=1"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
@@ -555,7 +579,7 @@ FAST_GUEST_CMDS
             exit 1
         fi
     done
-    echo "=== POST-CENTENNIAL PHASE XXI (M101..M105, v20.0.0 MAJOR GA) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
+    echo "=== PHASE XXII (M106..M110, v21.0.0 GA) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
     exit 0
 fi
 
@@ -997,6 +1021,8 @@ GUEST_CMDS
         -device "virtio-crypto-pci,id=vcrypto0,cryptodev=cryptodev0,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -device "i6300esb,id=wdog0" \
         -device "pvpanic-pci,id=pvpanic0" \
+        -object "memory-backend-ram,size=1M,id=ivshm0" \
+        -device "ivshmem-plain,id=ivshmem0,memdev=ivshm0" \
         -drive id=vblk_ssd,if=none,format=raw,file="${VIRTIO_BLK_IMG}" \
         -device "virtio-blk-pci,drive=vblk_ssd,serial=RXNU-VBLK-1010,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -audiodev none,id=snd0 \

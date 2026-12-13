@@ -240,6 +240,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.vm_pressure_inherit_summary" => Some(&[1, 184]),
         "kern.pvpanic_summary" => Some(&[1, 185]),
         "kern.pid_freeze_uexc_summary" => Some(&[1, 186]),
+        "kern.acct_coproc_summary" => Some(&[1, 187]),
+        "kern.vfs_snapshot_summary" => Some(&[1, 188]),
+        "kern.vm_madvise_mincore_summary" => Some(&[1, 189]),
+        "kern.ivshmem_summary" => Some(&[1, 190]),
+        "kern.fh_mac_mount_summary" => Some(&[1, 191]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -285,7 +290,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v20.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v21.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -709,6 +714,31 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 186) => {
             let mut s = proc.vfs.phase21.pid_freeze_uexc.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 187) => {
+            let mut s = proc.vfs.phase22.acct_coproc.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 188) => {
+            let mut s = proc.vfs.phase22.vfs_snapshot.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 189) => {
+            let mut s = proc.vfs.phase22.vm_madvise_mincore.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 190) => {
+            let mut s = proc.vfs.phase22.ivshmem.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 191) => {
+            let mut s = proc.vfs.phase22.fh_mac_mount.format_summary();
             s.push('\0');
             Ok((s.into_bytes(), false))
         }

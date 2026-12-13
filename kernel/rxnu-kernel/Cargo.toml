@@ -37,6 +37,7 @@ drv-virtio-scsi = { path = "../../drivers/drv-virtio-scsi" }
 drv-virtio-crypto = { path = "../../drivers/drv-virtio-crypto" }
 drv-i6300esb-wdog = { path = "../../drivers/drv-i6300esb-wdog" }
 drv-pvpanic-pci = { path = "../../drivers/drv-pvpanic-pci" }
+drv-ivshmem-pci = { path = "../../drivers/drv-ivshmem-pci" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-hfsplus = { path = "../rxnu-hfsplus" }

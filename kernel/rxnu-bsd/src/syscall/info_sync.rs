@@ -624,7 +624,7 @@ impl XnuSyscallRouter {
                 frame.arg1_rsi as i32,
                 frame.arg2_rdx,
             ),
-            380 | 382..=390 | 424..=426 => Ok(0),
+            380 => Ok(0),
             SYS_TASK_INSPECT_FOR_PID => {
                 proc.vfs.endpoint_sec.handle_sys_task_inspect_for_pid(proc, frame)
             }

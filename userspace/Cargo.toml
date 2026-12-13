@@ -67,6 +67,11 @@ members = [
     "bin-vmpressctl",
     "bin-pvpanicctl",
     "bin-pidfreezectl",
+    "bin-acctcoprocctl",
+    "bin-fssnapctl",
+    "bin-vmadvctl",
+    "bin-ivshmemctl",
+    "bin-fhmacctl",
 ]
 
 [profile.release]

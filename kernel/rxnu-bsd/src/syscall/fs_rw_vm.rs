@@ -313,7 +313,10 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
 
-            SYS_MADVISE | SYS_MINCORE | SYS_MLOCK | SYS_MUNLOCK => Ok(0),
+            SYS_MADVISE => proc.vfs.phase22.vm_madvise_mincore.handle_sys_madvise(proc, frame),
+            SYS_MINCORE => proc.vfs.phase22.vm_madvise_mincore.handle_sys_mincore(proc, frame),
+            SYS_MLOCK => proc.vfs.phase22.vm_madvise_mincore.handle_sys_mlock(proc, frame),
+            SYS_MUNLOCK => proc.vfs.phase22.vm_madvise_mincore.handle_sys_munlock(proc, frame),
             SYS_MSYNC | SYS_MSYNC_NOCANCEL => {
                 proc.vfs.flush_mounted_volumes()?;
                 Ok(0)

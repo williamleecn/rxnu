@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "bin-acctcoprocctl"
+version = "20.1.0"
+
+[[package]]
 name = "bin-aclextctl"
 version = "19.2.0"
 
@@ -59,6 +63,14 @@ name = "bin-fdinfoctl"
 version = "16.0.0"
 
 [[package]]
+name = "bin-fhmacctl"
+version = "21.0.0"
+
+[[package]]
+name = "bin-fssnapctl"
+version = "20.2.0"
+
+[[package]]
 name = "bin-fswatch"
 version = "0.1.0"
 
@@ -69,6 +81,10 @@ version = "18.0.0"
 [[package]]
 name = "bin-guardfdctl"
 version = "14.0.0"
+
+[[package]]
+name = "bin-ivshmemctl"
+version = "20.4.0"
 
 [[package]]
 name = "bin-ktrace-lite"
@@ -234,6 +250,10 @@ name = "bin-vm-stat"
 version = "0.1.0"
 
 [[package]]
+name = "bin-vmadvctl"
+version = "20.3.0"
+
+[[package]]
 name = "bin-vmpressctl"
 version = "19.3.0"
 
@@ -271,4 +291,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "20.0.0"
+version = "21.0.0"

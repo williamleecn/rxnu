@@ -81,4 +81,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_VMPRESSCTL_MACHO", "vmpressctl.macho");
     stage_optional_macho(&out_dir, "RXNU_PVPANICCTL_MACHO", "pvpanicctl.macho");
     stage_optional_macho(&out_dir, "RXNU_PIDFREEZECTL_MACHO", "pidfreezectl.macho");
+    stage_optional_macho(&out_dir, "RXNU_ACCTCOPROCCTL_MACHO", "acctcoprocctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_FSSNAPCTL_MACHO", "fssnapctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VMADVCTL_MACHO", "vmadvctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_IVSHMEMCTL_MACHO", "ivshmemctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_FHMACCTL_MACHO", "fhmacctl.macho");
 }

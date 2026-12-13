@@ -331,7 +331,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             }
             return SyscallAction::ReturnToUser(0);
         }
-        XnuSyscall::UnixBsd(SYS_FORK) => {
+        XnuSyscall::UnixBsd(fk_num @ (SYS_FORK | SYS_VFORK)) => {
             let (router_fk, proc) = {
                 let mut g = GLOBAL_PREEMPT_SCHED.lock();
                 let Some(sched) = g.as_mut() else {
@@ -348,6 +348,9 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 return SyscallAction::ReturnBsdError(e.code());
             }
             let child_pid = proc.vfs.alloc_child_pid();
+            if fk_num == SYS_VFORK {
+                proc.vfs.phase22.fh_mac_mount.record_vfork_event(proc.pid, child_pid);
+            }
             let child = match proc.fork_cow_child(child_pid) {
                 Ok(c) => c,
                 Err(e) => return SyscallAction::ReturnBsdError(e.code()),

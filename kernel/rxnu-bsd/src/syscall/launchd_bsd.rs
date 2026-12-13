@@ -218,7 +218,7 @@ impl XnuSyscallRouter {
                 frame.arg1_rsi as i32,
                 frame.arg2_rdx,
             ),
-            380 | 391..=393 | 408 | 409 | 426 => Ok(0),
+            380 | 391..=393 | 408 | 409 => Ok(0),
 
             // Stage M71 (`v13.1.0`): Darwin `necp` (`#460`, `#501`, `#502`, `#522`, `#523`)
             SYS_NECP_MATCH_POLICY => {
@@ -459,6 +459,37 @@ impl XnuSyscallRouter {
                 .pvpanic
                 .handle_sys_panic_with_data(proc, frame)
                 .map(|v| v as i64),
+            // Phase XXII (`M106..M110`, `v20.1.0..v21.0.0` GA):
+            SYS_ACCT => proc.vfs.phase22.acct_coproc.handle_sys_acct(proc, frame),
+            SYS_OSLOG_COPROC_REG => {
+                proc.vfs.phase22.acct_coproc.handle_sys_oslog_coproc_reg(proc, frame)
+            }
+            SYS_OSLOG_COPROC => {
+                proc.vfs.phase22.acct_coproc.handle_sys_oslog_coproc(proc, frame)
+            }
+            SYS_FS_SNAPSHOT => {
+                proc.vfs.phase22.vfs_snapshot.handle_sys_fs_snapshot(proc, frame)
+            }
+            SYS_EXCHANGEDATA => {
+                proc.vfs.phase22.vfs_snapshot.handle_sys_exchangedata(proc, frame)
+            }
+            SYS_SEARCHFS => {
+                proc.vfs.phase22.vfs_snapshot.handle_sys_searchfs(proc, frame)
+            }
+            SYS_COPYFILE => {
+                proc.vfs.phase22.vfs_snapshot.handle_sys_copyfile(proc, frame)
+            }
+            SYS_GETFH => proc.vfs.phase22.fh_mac_mount.handle_sys_getfh(proc, frame),
+            SYS_FHOPEN => proc.vfs.phase22.fh_mac_mount.handle_sys_fhopen(proc, frame),
+            SYS_MAC_MOUNT => {
+                proc.vfs.phase22.fh_mac_mount.handle_sys_mac_mount(proc, frame)
+            }
+            SYS_MAC_GET_MOUNT => {
+                proc.vfs.phase22.fh_mac_mount.handle_sys_mac_get_mount(proc, frame)
+            }
+            SYS_MAC_GETFSSTAT => {
+                proc.vfs.phase22.fh_mac_mount.handle_sys_mac_getfsstat(proc, frame)
+            }
             SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
                 let base = crate::rlimit_ledger::available_physical_memory_bytes();
                 let balloon = proc.vfs.vballoon.current_inflated_bytes();

@@ -524,6 +524,12 @@ impl FdTable {
             VfsEntry::Vsock(vid) => self.vfs.vsock.recv_stream(*vid, dst),
             VfsEntry::VirtioConsole => self.vfs.vconsole.read_bytes(dst, (file.flags() & O_NONBLOCK) != 0),
             VfsEntry::PvPanicDev => self.vfs.phase21.pvpanic.read_bytes(dst),
+            VfsEntry::IvshmemDev => {
+                let off = file.offset();
+                let n = self.vfs.phase22.ivshmem.read_at(off, dst)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::VtConsole(pty) => {
                 let _ = self.vfs.pump_hid_into_vt0_console();
@@ -673,6 +679,12 @@ impl FdTable {
             VfsEntry::Vsock(vid) => self.vfs.vsock.send_stream(*vid, src),
             VfsEntry::VirtioConsole => self.vfs.vconsole.write_bytes(src),
             VfsEntry::PvPanicDev => self.vfs.phase21.pvpanic.write_bytes(src),
+            VfsEntry::IvshmemDev => {
+                let off = file.offset();
+                let n = self.vfs.phase22.ivshmem.write_at(off, src)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
             VfsEntry::Socket(sid) => self
                 .vfs
                 .net_stack
@@ -779,6 +791,7 @@ impl FdTable {
                     .map_err(Errno::from_kern_return)
             }
             VfsEntry::DiskDevice(disk) => disk.read_bytes_at(offset as u64, dst),
+            VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.read_at(offset, dst),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.read_bytes_at(offset, dst, use_hw)
@@ -843,6 +856,7 @@ impl FdTable {
                 Ok(src.len())
             }
             VfsEntry::DiskDevice(disk) => disk.write_bytes_at(offset as u64, src),
+            VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.write_at(offset, src),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.write_bytes_at(offset, src, use_hw)
@@ -858,6 +872,7 @@ impl FdTable {
             VfsEntry::StreamingApfsFile { source, .. } => source.file_len() as i64,
             VfsEntry::DiskDevice(disk) => disk.total_bytes() as i64,
             VfsEntry::PosixShm(shm) => shm.size_bytes() as i64,
+            VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.shm_size_bytes() as i64,
             _ => return Err(Errno::Espipe),
         };
         if whence == SEEK_HOLE {
@@ -952,6 +967,7 @@ impl FdTable {
             VfsEntry::VirtioCrypto => Ok(String::from("/dev/vcrypto0")),
             VfsEntry::WatchdogDev => Ok(String::from("/dev/watchdog0")),
             VfsEntry::PvPanicDev => Ok(String::from("/dev/pvpanic0")),
+            VfsEntry::IvshmemDev => Ok(String::from("/dev/ivshmem0")),
             _ => Err(Errno::Einval),
         }
     }

@@ -1,0 +1,6 @@
+[package]
+name = "bin-fhmacctl"
+version = "21.0.0"
+edition = "2021"
+
+[dependencies]
