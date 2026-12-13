@@ -1,0 +1,6 @@
+[package]
+name = "bin-cxl3ctl"
+version = "33.4.0"
+edition = "2021"
+
+[dependencies]
