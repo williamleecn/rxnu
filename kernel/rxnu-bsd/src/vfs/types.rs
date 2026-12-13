@@ -182,6 +182,11 @@ pub enum VfsEntry {
     SmcDev,
     PciTulipDev,
     ContentFilterDev,
+    IohidDev,
+    PfRouteDev,
+    KperfDev,
+    PciEhci2Dev,
+    TrustCacheDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

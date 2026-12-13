@@ -157,6 +157,31 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.phase29.content_filter_cfil.ioctl_dev_cfil(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_iohid_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase30.iohid_event_sys.ioctl_dev_iohid(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_pfroute_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase30.pf_route_ndp.ioctl_dev_pfroute(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_kperf_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase30.kperf_x86_state.ioctl_dev_kperf(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_pci_ehci2_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase30.pci_ehci2.ioctl_dev_ehci1(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_trustcache_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase30.trustcache_execpol.ioctl_dev_trustcache(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }

@@ -121,4 +121,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_PMSETSMCCTL_MACHO", "pmsetsmcctl.macho");
     stage_optional_macho(&out_dir, "RXNU_TULIPCTL_MACHO", "tulipctl.macho");
     stage_optional_macho(&out_dir, "RXNU_RXNU28CTL_MACHO", "rxnu28ctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_IOHIDCTL_MACHO", "iohidctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_PFROUTECTL_MACHO", "pfroutectl.macho");
+    stage_optional_macho(&out_dir, "RXNU_KPERFCTL_MACHO", "kperfctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_EHCI2CTL_MACHO", "ehci2ctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_RXNU29CTL_MACHO", "rxnu29ctl.macho");
 }

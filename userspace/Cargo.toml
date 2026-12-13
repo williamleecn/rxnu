@@ -107,6 +107,11 @@ members = [
     "bin-pmsetsmcctl",
     "bin-tulipctl",
     "bin-rxnu28ctl",
+    "bin-iohidctl",
+    "bin-pfroutectl",
+    "bin-kperfctl",
+    "bin-ehci2ctl",
+    "bin-rxnu29ctl",
 ]
 
 [profile.release]

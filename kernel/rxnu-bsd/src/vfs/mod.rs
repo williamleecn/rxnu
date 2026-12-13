@@ -128,6 +128,7 @@ pub struct RamFs {
     pub phase27: crate::phase27_hub::Phase27Hub,
     pub phase28: crate::phase28_hub::Phase28Hub,
     pub phase29: crate::phase29_hub::Phase29Hub,
+    pub phase30: crate::phase30_hub::Phase30Hub,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -250,6 +251,7 @@ impl RamFs {
             phase27: crate::phase27_hub::Phase27Hub::new(),
             phase28: crate::phase28_hub::Phase28Hub::new(),
             phase29: crate::phase29_hub::Phase29Hub::new(),
+            phase30: crate::phase30_hub::Phase30Hub::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -306,7 +308,9 @@ impl RamFs {
             ("/dev/nstat", VfsEntry::NstatDev), ("/dev/rtl8139_0", VfsEntry::PciRtl8139Dev),
             ("/dev/dext", VfsEntry::DriverKitDextDev), ("/dev/ipsec", VfsEntry::IpsecDev),
             ("/dev/smc0", VfsEntry::SmcDev), ("/dev/tulip0", VfsEntry::PciTulipDev),
-            ("/dev/cfil", VfsEntry::ContentFilterDev),
+            ("/dev/cfil", VfsEntry::ContentFilterDev), ("/dev/iohid", VfsEntry::IohidDev),
+            ("/dev/pfroute", VfsEntry::PfRouteDev), ("/dev/kperf", VfsEntry::KperfDev),
+            ("/dev/ehci1", VfsEntry::PciEhci2Dev), ("/dev/trustcache", VfsEntry::TrustCacheDev),
         ] {
             g.insert(String::from(p), e);
         }
@@ -930,6 +934,7 @@ impl RamFs {
         self.phase27.on_process_exit(pid);
         self.phase28.on_process_exit(pid);
         self.phase29.on_process_exit(pid);
+        self.phase30.on_process_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

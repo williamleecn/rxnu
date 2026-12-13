@@ -83,6 +83,10 @@ name = "bin-eductl"
 version = "22.4.0"
 
 [[package]]
+name = "bin-ehci2ctl"
+version = "28.4.0"
+
+[[package]]
 name = "bin-ehcictl"
 version = "24.4.0"
 
@@ -123,6 +127,10 @@ name = "bin-guardfdctl"
 version = "14.0.0"
 
 [[package]]
+name = "bin-iohidctl"
+version = "28.1.0"
+
+[[package]]
 name = "bin-iopolctl"
 version = "21.3.0"
 
@@ -133,6 +141,10 @@ version = "24.1.0"
 [[package]]
 name = "bin-ivshmemctl"
 version = "20.4.0"
+
+[[package]]
+name = "bin-kperfctl"
+version = "28.3.0"
 
 [[package]]
 name = "bin-ktrace-lite"
@@ -215,6 +227,10 @@ name = "bin-pfctl-lite"
 version = "0.1.0"
 
 [[package]]
+name = "bin-pfroutectl"
+version = "28.2.0"
+
+[[package]]
 name = "bin-pidfreezectl"
 version = "20.0.0"
 
@@ -281,6 +297,10 @@ version = "27.0.0"
 [[package]]
 name = "bin-rxnu28ctl"
 version = "28.0.0"
+
+[[package]]
+name = "bin-rxnu29ctl"
+version = "29.0.0"
 
 [[package]]
 name = "bin-rxsh"

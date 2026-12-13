@@ -580,6 +580,10 @@ impl FdTable {
             VfsEntry::SmcDev => { let n = self.vfs.phase29.iopm_smc.read_at(file.offset(), dst)?; file.advance_offset(n); Ok(n) }
             VfsEntry::PciTulipDev => { let n = self.vfs.phase29.pci_tulip.read_status_bytes(file.offset(), dst)?; file.advance_offset(n); Ok(n) }
             VfsEntry::ContentFilterDev => { let n = self.vfs.phase29.content_filter_cfil.read_at(file.offset(), dst)?; file.advance_offset(n); Ok(n) }
+            VfsEntry::IohidDev => { let n = self.vfs.phase30.iohid_event_sys.read_at(file.offset(), dst)?; file.advance_offset(n); Ok(n) }
+            VfsEntry::KperfDev => { let n = self.vfs.phase30.kperf_x86_state.read_at(file.offset(), dst)?; file.advance_offset(n); Ok(n) }
+            VfsEntry::PciEhci2Dev => { let n = self.vfs.phase30.pci_ehci2.read_topology_bytes(file.offset(), dst)?; file.advance_offset(n); Ok(n) }
+            VfsEntry::TrustCacheDev => { let n = self.vfs.phase30.trustcache_execpol.read_at(file.offset(), dst)?; file.advance_offset(n); Ok(n) }
             VfsEntry::BpfDev(slot) => self.vfs.phase26.bpf_filter.read_captured_bytes(*slot as usize, dst),
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::VtConsole(pty) => {
@@ -645,7 +649,7 @@ impl FdTable {
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeWrite(_)
             | VfsEntry::PtmxMux
-            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::IoSurfaceDev | VfsEntry::CorpseDev | VfsEntry::DlilDev | VfsEntry::NstatDev | VfsEntry::IpsecDev | VfsEntry::WatchdogDev => Err(Errno::Einval),
+            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::IoSurfaceDev | VfsEntry::CorpseDev | VfsEntry::DlilDev | VfsEntry::NstatDev | VfsEntry::IpsecDev | VfsEntry::PfRouteDev | VfsEntry::WatchdogDev => Err(Errno::Einval),
         }
     }
 
@@ -777,7 +781,7 @@ impl FdTable {
             | VfsEntry::PtmxMux
             | VfsEntry::FsEventsControl
             | VfsEntry::FsEventsClone(_)
-            | VfsEntry::PciOhciDev | VfsEntry::PciEhciDev | VfsEntry::IoSurfaceDev | VfsEntry::CorpseDev | VfsEntry::DlilDev | VfsEntry::HypervisorHvDev | VfsEntry::NstatDev | VfsEntry::DriverKitDextDev | VfsEntry::IpsecDev | VfsEntry::SmcDev | VfsEntry::ContentFilterDev | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::WatchdogDev => Err(Errno::Eacces),
+            | VfsEntry::PciOhciDev | VfsEntry::PciEhciDev | VfsEntry::IoSurfaceDev | VfsEntry::CorpseDev | VfsEntry::DlilDev | VfsEntry::HypervisorHvDev | VfsEntry::NstatDev | VfsEntry::DriverKitDextDev | VfsEntry::IpsecDev | VfsEntry::SmcDev | VfsEntry::ContentFilterDev | VfsEntry::IohidDev | VfsEntry::PfRouteDev | VfsEntry::KperfDev | VfsEntry::PciEhci2Dev | VfsEntry::TrustCacheDev | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::WatchdogDev => Err(Errno::Eacces),
         }
     }
 
@@ -808,6 +812,10 @@ impl FdTable {
             VfsEntry::SmcDev => self.vfs.phase29.iopm_smc.read_at(offset, dst),
             VfsEntry::PciTulipDev => self.vfs.phase29.pci_tulip.read_status_bytes(offset, dst),
             VfsEntry::ContentFilterDev => self.vfs.phase29.content_filter_cfil.read_at(offset, dst),
+            VfsEntry::IohidDev => self.vfs.phase30.iohid_event_sys.read_at(offset, dst),
+            VfsEntry::KperfDev => self.vfs.phase30.kperf_x86_state.read_at(offset, dst),
+            VfsEntry::PciEhci2Dev => self.vfs.phase30.pci_ehci2.read_topology_bytes(offset, dst),
+            VfsEntry::TrustCacheDev => self.vfs.phase30.trustcache_execpol.read_at(offset, dst),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.read_bytes_at(offset, dst, use_hw)

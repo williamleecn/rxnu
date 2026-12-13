@@ -189,6 +189,16 @@ const STAGED_TULIPCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/tulipctl.macho"));
 const STAGED_RXNU28CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rxnu28ctl.macho"));
+const STAGED_IOHIDCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/iohidctl.macho"));
+const STAGED_PFROUTECTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/pfroutectl.macho"));
+const STAGED_KPERFCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/kperfctl.macho"));
+const STAGED_EHCI2CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/ehci2ctl.macho"));
+const STAGED_RXNU29CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rxnu29ctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -608,6 +618,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
         ("/usr/bin/pmsetsmcctl", STAGED_PMSETSMCCTL, "com.apple.pmsetsmcctl"),
         ("/usr/bin/tulipctl", STAGED_TULIPCTL, "com.apple.tulipctl"),
         ("/usr/bin/rxnu28ctl", STAGED_RXNU28CTL, "com.apple.rxnu28ctl"),
+        ("/usr/bin/iohidctl", STAGED_IOHIDCTL, "com.apple.iohidctl"),
+        ("/usr/bin/pfroutectl", STAGED_PFROUTECTL, "com.apple.pfroutectl"),
+        ("/usr/bin/kperfctl", STAGED_KPERFCTL, "com.apple.kperfctl"),
+        ("/usr/bin/ehci2ctl", STAGED_EHCI2CTL, "com.apple.ehci2ctl"),
+        ("/usr/bin/rxnu29ctl", STAGED_RXNU29CTL, "com.apple.rxnu29ctl"),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -724,6 +739,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/pmsetsmcctl",
         "/usr/bin/tulipctl",
         "/usr/bin/rxnu28ctl",
+        "/usr/bin/iohidctl",
+        "/usr/bin/pfroutectl",
+        "/usr/bin/kperfctl",
+        "/usr/bin/ehci2ctl",
+        "/usr/bin/rxnu29ctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

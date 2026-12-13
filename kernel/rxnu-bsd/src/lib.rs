@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v28.0.0` Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v29.0.0` Sesquicentennial Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -130,7 +130,18 @@ pub mod mach_clock_rpc_consts;
 pub mod pci_tulip;
 pub mod pci_tulip_consts;
 pub mod phase28_hub;
+pub mod iohid_event_sys;
+pub mod iohid_event_sys_consts;
+pub mod kperf_x86_state;
+pub mod kperf_x86_state_consts;
+pub mod pci_ehci2;
+pub mod pci_ehci2_consts;
+pub mod pf_route_ndp;
+pub mod pf_route_ndp_consts;
 pub mod phase29_hub;
+pub mod phase30_hub;
+pub mod trustcache_execpol;
+pub mod trustcache_execpol_consts;
 pub mod thread_rt_workgroup;
 pub mod thread_rt_workgroup_consts;
 pub mod pid_freeze_uexc;

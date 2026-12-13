@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v28.0.0 Major Architecture GA (M145) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v29.0.0 Sesquicentennial GA (M150) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite bin-eventlinkctl bin-msgxctl bin-stackshotctl bin-vscsictl bin-csrlinkctl bin-machbridgectl bin-maclabelctl bin-overridectl bin-vcryptoctl bin-graftpgoctl bin-aioctl bin-sendfilectl bin-clonectl bin-wdogctl bin-rxnu100ctl bin-sysvsemctl bin-aclextctl bin-vmpressctl bin-pvpanicctl bin-pidfreezectl bin-acctcoprocctl bin-fssnapctl bin-vmadvctl bin-ivshmemctl bin-fhmacctl bin-adjtimectl bin-quotactl-lite bin-iopolctl bin-sdhcictl bin-mountprivctl bin-fileportctl bin-tcredctl bin-pthcwdctl bin-eductl bin-macexecctl bin-machvmctl bin-migpolctl bin-utunctl bin-ohcictl bin-rxnu24ctl bin-iosurfctl bin-bpfctl bin-thpolctl bin-ehcictl bin-rxnu25ctl bin-corpsectl bin-bridgectl bin-bankatmctl bin-vmxnetctl bin-rxnu26ctl bin-mksemtimerctl bin-nstatmptcpctl bin-dyldsharedctl bin-rtl8139ctl bin-rxnu27ctl bin-machclockctl bin-bondipsecctl bin-pmsetsmcctl bin-tulipctl bin-rxnu28ctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite bin-eventlinkctl bin-msgxctl bin-stackshotctl bin-vscsictl bin-csrlinkctl bin-machbridgectl bin-maclabelctl bin-overridectl bin-vcryptoctl bin-graftpgoctl bin-aioctl bin-sendfilectl bin-clonectl bin-wdogctl bin-rxnu100ctl bin-sysvsemctl bin-aclextctl bin-vmpressctl bin-pvpanicctl bin-pidfreezectl bin-acctcoprocctl bin-fssnapctl bin-vmadvctl bin-ivshmemctl bin-fhmacctl bin-adjtimectl bin-quotactl-lite bin-iopolctl bin-sdhcictl bin-mountprivctl bin-fileportctl bin-tcredctl bin-pthcwdctl bin-eductl bin-macexecctl bin-machvmctl bin-migpolctl bin-utunctl bin-ohcictl bin-rxnu24ctl bin-iosurfctl bin-bpfctl bin-thpolctl bin-ehcictl bin-rxnu25ctl bin-corpsectl bin-bridgectl bin-bankatmctl bin-vmxnetctl bin-rxnu26ctl bin-mksemtimerctl bin-nstatmptcpctl bin-dyldsharedctl bin-rtl8139ctl bin-rxnu27ctl bin-machclockctl bin-bondipsecctl bin-pmsetsmcctl bin-tulipctl bin-rxnu28ctl bin-iohidctl bin-pfroutectl bin-kperfctl bin-ehci2ctl bin-rxnu29ctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -386,6 +386,21 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu28ctl" \
     --out "${ROOT_DIR}/target/rkext_build/rxnu28ctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-iohidctl" \
+    --out "${ROOT_DIR}/target/rkext_build/iohidctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-pfroutectl" \
+    --out "${ROOT_DIR}/target/rkext_build/pfroutectl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-kperfctl" \
+    --out "${ROOT_DIR}/target/rkext_build/kperfctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ehci2ctl" \
+    --out "${ROOT_DIR}/target/rkext_build/ehci2ctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu29ctl" \
+    --out "${ROOT_DIR}/target/rkext_build/rxnu29ctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -493,6 +508,11 @@ RXNU_BONDIPSECCTL_MACHO="${ROOT_DIR}/target/rkext_build/bondipsecctl.macho" \
 RXNU_PMSETSMCCTL_MACHO="${ROOT_DIR}/target/rkext_build/pmsetsmcctl.macho" \
 RXNU_TULIPCTL_MACHO="${ROOT_DIR}/target/rkext_build/tulipctl.macho" \
 RXNU_RXNU28CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu28ctl.macho" \
+RXNU_IOHIDCTL_MACHO="${ROOT_DIR}/target/rkext_build/iohidctl.macho" \
+RXNU_PFROUTECTL_MACHO="${ROOT_DIR}/target/rkext_build/pfroutectl.macho" \
+RXNU_KPERFCTL_MACHO="${ROOT_DIR}/target/rkext_build/kperfctl.macho" \
+RXNU_EHCI2CTL_MACHO="${ROOT_DIR}/target/rkext_build/ehci2ctl.macho" \
+RXNU_RXNU29CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu29ctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -575,7 +595,7 @@ GPT_PY
 }
 
 if [ "${MODE}" = "--verify-fast" ]; then
-    echo "=== [2/3] Fast Phase XXIX (M141..M145, v28.0.0 Major Architecture GA, 29 VT-d Domains) 4-Core QEMU Q35 Live Verification ==="
+    echo "=== [2/3] Fast Phase XXX (M146..M150, v29.0.0 Sesquicentennial GA, 30 VT-d Domains) 4-Core QEMU Q35 Live Verification ==="
     FAST_DIR="$(mktemp -d)"
     FAST_VBLK_IMG="${FAST_DIR}/virtio_blk_fast.img"
     FAST_SD_IMG="${FAST_DIR}/sd_mmc0_fast.img"
@@ -639,18 +659,18 @@ if [ "${MODE}" = "--verify-fast" ]; then
             printf '%s\n' "${line}"
             sleep 0.05
         done << 'FAST_GUEST_CMDS'
-/usr/bin/machclockctl && echo "M141_MACHCLOCKCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M141_MACHCLOCKCTL_RUN_EXIT=0
-/usr/bin/bondipsecctl && echo "M142_BONDIPSECCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M142_BONDIPSECCTL_RUN_EXIT=0
-/usr/bin/pmsetsmcctl && echo "M143_PMSETSMCCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M143_PMSETSMCCTL_RUN_EXIT=0
-/usr/bin/tulipctl && echo "M144_TULIPCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M144_TULIPCTL_RUN_EXIT=0
-/usr/bin/rxnu28ctl && echo "M145_RXNU28CTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M145_RXNU28CTL_RUN_EXIT=0
-/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_clock_rpc_summary kern.bond_ipsec_esp_summary kern.iopm_smc_summary kern.pci_tulip_summary kern.content_filter_v28_summary && echo "PHASE29_M141_M145_""DONE=1"
-__WAIT_FOR__ PHASE29_M141_M145_DONE=1
+/usr/bin/iohidctl && echo "M146_IOHIDCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M146_IOHIDCTL_RUN_EXIT=0
+/usr/bin/pfroutectl && echo "M147_PFROUTECTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M147_PFROUTECTL_RUN_EXIT=0
+/usr/bin/kperfctl && echo "M148_KPERFCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M148_KPERFCTL_RUN_EXIT=0
+/usr/bin/ehci2ctl && echo "M149_EHCI2CTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M149_EHCI2CTL_RUN_EXIT=0
+/usr/bin/rxnu29ctl && echo "M150_RXNU29CTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M150_RXNU29CTL_RUN_EXIT=0
+/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.iohid_event_sys_summary kern.pf_route_ndp_summary kern.kperf_x86_state_summary kern.pci_ehci2_usb2_summary kern.trustcache_v29_summary && echo "PHASE30_M146_M150_""DONE=1"
+__WAIT_FOR__ PHASE30_M146_M150_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "FAST_PING_CTRL_C_""RECOVERED_OK=1"
@@ -703,6 +723,9 @@ FAST_GUEST_CMDS
         -device "rtl8139,id=rtl8139_0,netdev=rtl0,mac=52:54:00:10:ec:39" \
         -netdev user,id=tulip_net0,net=10.0.7.0/24 \
         -device "tulip,id=tulip0,netdev=tulip_net0,mac=52:54:00:10:11:19" \
+        -device "ich9-usb-ehci2,id=ehci1" \
+        -device "usb-mouse,bus=ehci1.0,port=1,id=ehcimouse1" \
+        -device "usb-kbd,bus=ehci1.0,port=2,id=ehcikbd1" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \
@@ -710,34 +733,34 @@ FAST_GUEST_CMDS
     QEMU_RC="${PIPESTATUS[1]}"
     set -e
     BOOT_END_EPOCH="$(date +%s)"
-    echo "=== Fast Phase XXIX QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
+    echo "=== Fast Phase XXX QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
     if [ "${QEMU_RC}" -ne 33 ]; then
         echo "ERROR: Expected QEMU exit code 33, got ${QEMU_RC}" >&2
         exit 1
     fi
     for marker in \
-        "RXNU v28.0.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v29.0.0 Pure-Rust x86_64 Framekernel" \
         "hw.activecpu: 4" \
-        "Realtek-RTL8139-PCI 10ec:8139 online: DID=28" \
         "DEC-Tulip-21143-PCI 1011:0019 online: DID=29" \
-        "M141_MACHCLOCKCTL_RUN_EXIT=0" \
-        "M142_BONDIPSECCTL_RUN_EXIT=0" \
-        "M143_PMSETSMCCTL_RUN_EXIT=0" \
-        "M144_TULIPCTL_RUN_EXIT=0" \
-        "M145_RXNU28CTL_RUN_EXIT=0" \
-        "kern.mach_clock_rpc_summary:" \
-        "kern.bond_ipsec_esp_summary:" \
-        "kern.iopm_smc_summary:" \
-        "kern.pci_tulip_summary:" \
-        "kern.content_filter_v28_summary:" \
+        "Intel-ICH9-EHCI2-PCI 8086:293c online: DID=30" \
+        "M146_IOHIDCTL_RUN_EXIT=0" \
+        "M147_PFROUTECTL_RUN_EXIT=0" \
+        "M148_KPERFCTL_RUN_EXIT=0" \
+        "M149_EHCI2CTL_RUN_EXIT=0" \
+        "M150_RXNU29CTL_RUN_EXIT=0" \
+        "kern.iohid_event_sys_summary:" \
+        "kern.pf_route_ndp_summary:" \
+        "kern.kperf_x86_state_summary:" \
+        "kern.pci_ehci2_usb2_summary:" \
+        "kern.trustcache_v29_summary:" \
         "127.0.0.1 ping statistics" \
         "FAST_PING_CTRL_C_RECOVERED_OK=1"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
-            echo "ERROR: Missing mandatory Phase XXIX marker: ${marker}" >&2
+            echo "ERROR: Missing mandatory Phase XXX marker: ${marker}" >&2
             exit 1
         fi
     done
-    echo "=== PHASE XXIX (M141..M145, v28.0.0 MAJOR ARCHITECTURE GA, 29 VT-d DOMAINS) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
+    echo "=== PHASE XXX (M146..M150, v29.0.0 SESQUICENTENNIAL GA, 30 VT-d DOMAINS) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
     exit 0
 fi
 
@@ -1212,6 +1235,9 @@ GUEST_CMDS
         -device "rtl8139,id=rtl8139_0,netdev=rtl0,mac=52:54:00:10:ec:39" \
         -netdev user,id=tulip_net0,net=10.0.7.0/24 \
         -device "tulip,id=tulip0,netdev=tulip_net0,mac=52:54:00:10:11:19" \
+        -device "ich9-usb-ehci2,id=ehci1" \
+        -device "usb-mouse,bus=ehci1.0,port=1,id=ehcimouse1" \
+        -device "usb-kbd,bus=ehci1.0,port=2,id=ehcikbd1" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \
