@@ -43,6 +43,10 @@ name = "bin-bridgectl"
 version = "25.2.0"
 
 [[package]]
+name = "bin-clat46nat64ctl"
+version = "32.2.0"
+
+[[package]]
 name = "bin-clonectl"
 version = "19.0.0"
 
@@ -139,6 +143,10 @@ name = "bin-iohidctl"
 version = "28.1.0"
 
 [[package]]
+name = "bin-iokitrepctl"
+version = "32.3.0"
+
+[[package]]
 name = "bin-iopolctl"
 version = "21.3.0"
 
@@ -189,6 +197,10 @@ version = "27.1.0"
 [[package]]
 name = "bin-machlabelctl"
 version = "31.1.0"
+
+[[package]]
+name = "bin-machnotifyctl"
+version = "32.1.0"
 
 [[package]]
 name = "bin-machreplyctl"
@@ -295,6 +307,10 @@ name = "bin-pvpanicctl"
 version = "19.4.0"
 
 [[package]]
+name = "bin-pvscsictl"
+version = "32.4.0"
+
+[[package]]
 name = "bin-quotactl-lite"
 version = "21.2.0"
 
@@ -353,6 +369,10 @@ version = "31.0.0"
 [[package]]
 name = "bin-rxnu32ctl"
 version = "32.0.0"
+
+[[package]]
+name = "bin-rxnu33ctl"
+version = "33.0.0"
 
 [[package]]
 name = "bin-rxsh"
@@ -511,4 +531,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "32.0.0"
+version = "33.0.0"

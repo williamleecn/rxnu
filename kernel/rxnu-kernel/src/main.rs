@@ -383,6 +383,7 @@ mod sdhci_boot;
 mod edu_boot;
 mod ehci2_boot;
 mod lsi53c895a_boot;
+mod pvscsi_boot;
 mod rocker_boot;
 mod megasas_boot;
 mod ehci_boot;

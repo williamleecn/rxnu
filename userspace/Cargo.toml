@@ -127,6 +127,11 @@ members = [
     "bin-vmreclaimctl",
     "bin-rockerctl",
     "bin-rxnu32ctl",
+    "bin-machnotifyctl",
+    "bin-clat46nat64ctl",
+    "bin-iokitrepctl",
+    "bin-pvscsictl",
+    "bin-rxnu33ctl",
 ]
 
 [profile.release]

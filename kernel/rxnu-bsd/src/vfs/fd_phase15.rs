@@ -535,6 +535,11 @@ impl FdTable {
             VfsEntry::VmReclaimDev => Ok(String::from("/dev/vmreclaim")),
             VfsEntry::PciRockerDev => Ok(String::from("/dev/rocker0")),
             VfsEntry::RunningBoardDev => Ok(String::from("/dev/runningboard")),
+            VfsEntry::MachNotifyDev => Ok(String::from("/dev/machnotify")),
+            VfsEntry::Clat46Dev => Ok(String::from("/dev/clat46")),
+            VfsEntry::IoReportDev => Ok(String::from("/dev/ioreport")),
+            VfsEntry::PciPvscsiDev => Ok(String::from("/dev/pvscsi0")),
+            VfsEntry::SbxExtDev => Ok(String::from("/dev/sbxext")),
             _ => Err(Errno::Einval),
         }
     }

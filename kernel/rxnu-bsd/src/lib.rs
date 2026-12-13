@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v32.0.0` 165-Milestone & 33-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v33.0.0` 170-Milestone & 34-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -162,7 +162,18 @@ pub mod mach_service_label_consts;
 pub mod pci_rocker;
 pub mod pci_rocker_consts;
 pub mod phase32_hub;
+pub mod iokit_reporter;
+pub mod iokit_reporter_consts;
+pub mod mach_port_notify;
+pub mod mach_port_notify_consts;
+pub mod net_clat46_nat64;
+pub mod net_clat46_nat64_consts;
+pub mod pci_pvscsi;
+pub mod pci_pvscsi_consts;
 pub mod phase33_hub;
+pub mod phase34_hub;
+pub mod sbx_ext_v33;
+pub mod sbx_ext_v33_consts;
 pub mod runningboard_v32;
 pub mod runningboard_v32_consts;
 pub mod vm_deferred_reclaim;

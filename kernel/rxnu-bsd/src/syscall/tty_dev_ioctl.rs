@@ -257,6 +257,31 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.phase33.runningboard_v32.ioctl_dev_runningboard(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_machnotify_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase34.mach_port_notify.ioctl_dev_machnotify(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_clat46_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase34.net_clat46_nat64.ioctl_dev_clat46(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_ioreport_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase34.iokit_reporter.ioctl_dev_ioreport(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_pci_pvscsi_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase34.pci_pvscsi.ioctl_dev_pvscsi0(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_sbxext_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase34.sbx_ext_v33.ioctl_dev_sbxext(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }

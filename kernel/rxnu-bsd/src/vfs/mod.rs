@@ -37,6 +37,7 @@ pub mod consts;
 mod fat32_mount;
 mod hfsplus_mount;
 mod fd_ext;
+mod dev_phase34;
 mod fd_phase15;
 mod fd_table;
 mod open_file;
@@ -132,6 +133,7 @@ pub struct RamFs {
     pub phase31: crate::phase31_hub::Phase31Hub,
     pub phase32: crate::phase32_hub::Phase32Hub,
     pub phase33: crate::phase33_hub::Phase33Hub,
+    pub phase34: crate::phase34_hub::Phase34Hub,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -258,6 +260,7 @@ impl RamFs {
             phase31: crate::phase31_hub::Phase31Hub::new(),
             phase32: crate::phase32_hub::Phase32Hub::new(),
             phase33: crate::phase33_hub::Phase33Hub::new(),
+            phase34: crate::phase34_hub::Phase34Hub::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -286,32 +289,7 @@ impl RamFs {
     }
 
     fn seed_phase_dev_nodes(g: &mut BTreeMap<String, VfsEntry>) {
-        for (p, e) in [
-            ("/dev/fsevents", VfsEntry::FsEventsControl), ("/dev/dsp", VfsEntry::AudioDsp),
-            ("/dev/audio", VfsEntry::AudioDsp), ("/dev/display0", VfsEntry::DisplayControl),
-            ("/dev/pf", VfsEntry::PacketFilter), ("/dev/vsock", VfsEntry::VsockDev),
-            ("/dev/hvc0", VfsEntry::VirtioConsole), ("/dev/vballoon0", VfsEntry::VirtioBalloon),
-            ("/dev/es", VfsEntry::EndpointSec), ("/dev/eventlink", VfsEntry::EventlinkDev),
-            ("/dev/vscsi0", VfsEntry::VirtioScsi), ("/dev/vcrypto0", VfsEntry::VirtioCrypto),
-            ("/dev/watchdog0", VfsEntry::WatchdogDev), ("/dev/pvpanic0", VfsEntry::PvPanicDev),
-            ("/dev/ivshmem0", VfsEntry::IvshmemDev), ("/dev/mmcblk0", VfsEntry::SdhciMmcDev),
-            ("/dev/edu0", VfsEntry::PciEduDev), ("/dev/ohci0", VfsEntry::PciOhciDev),
-            ("/dev/iosurface", VfsEntry::IoSurfaceDev), ("/dev/ehci0", VfsEntry::PciEhciDev),
-            ("/dev/corpse", VfsEntry::CorpseDev), ("/dev/dlil", VfsEntry::DlilDev),
-            ("/dev/vmxnet0", VfsEntry::PciVmxnet3Dev), ("/dev/hv", VfsEntry::HypervisorHvDev),
-            ("/dev/nstat", VfsEntry::NstatDev), ("/dev/rtl8139_0", VfsEntry::PciRtl8139Dev), ("/dev/dext", VfsEntry::DriverKitDextDev),
-            ("/dev/ipsec", VfsEntry::IpsecDev), ("/dev/smc0", VfsEntry::SmcDev), ("/dev/tulip0", VfsEntry::PciTulipDev),
-            ("/dev/cfil", VfsEntry::ContentFilterDev), ("/dev/iohid", VfsEntry::IohidDev), ("/dev/pfroute", VfsEntry::PfRouteDev),
-            ("/dev/kperf", VfsEntry::KperfDev), ("/dev/ehci1", VfsEntry::PciEhci2Dev), ("/dev/trustcache", VfsEntry::TrustCacheDev),
-            ("/dev/machboot", VfsEntry::MachBootDev), ("/dev/dummynet", VfsEntry::DummynetDev), ("/dev/ioaccel0", VfsEntry::IoAccelDev),
-            ("/dev/megasas0", VfsEntry::PciMegasasDev), ("/dev/tcc", VfsEntry::TccDev), ("/dev/machreply", VfsEntry::MachReplyDev),
-            ("/dev/pktap", VfsEntry::PktapDev), ("/dev/vmcomp", VfsEntry::VmCompDev), ("/dev/lsi0", VfsEntry::PciLsi53cDev),
-            ("/dev/launchcons", VfsEntry::LaunchConsDev), ("/dev/machlabel", VfsEntry::MachLabelDev), ("/dev/l4skev", VfsEntry::L4sKevDev),
-            ("/dev/vmreclaim", VfsEntry::VmReclaimDev), ("/dev/rocker0", VfsEntry::PciRockerDev), ("/dev/runningboard", VfsEntry::RunningBoardDev),
-        ] {
-            g.insert(String::from(p), e);
-        }
-        for s in 0..4u8 { g.insert(alloc::format!("/dev/bpf{}", s), VfsEntry::BpfDev(s)); }
+        dev_phase34::seed_all_phase_dev_nodes(g);
     }
 
     pub fn enable_oslog_device(&self) {
@@ -935,6 +913,7 @@ impl RamFs {
         self.phase31.on_process_exit(pid);
         self.phase32.on_process_exit(pid);
         self.phase33.on_process_exit(pid);
+        self.phase34.on_process_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

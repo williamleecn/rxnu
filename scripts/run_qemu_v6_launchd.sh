@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v32.0.0 165-Milestone Major GA (M165) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v33.0.0 170-Milestone Major GA (M170) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite bin-eventlinkctl bin-msgxctl bin-stackshotctl bin-vscsictl bin-csrlinkctl bin-machbridgectl bin-maclabelctl bin-overridectl bin-vcryptoctl bin-graftpgoctl bin-aioctl bin-sendfilectl bin-clonectl bin-wdogctl bin-rxnu100ctl bin-sysvsemctl bin-aclextctl bin-vmpressctl bin-pvpanicctl bin-pidfreezectl bin-acctcoprocctl bin-fssnapctl bin-vmadvctl bin-ivshmemctl bin-fhmacctl bin-adjtimectl bin-quotactl-lite bin-iopolctl bin-sdhcictl bin-mountprivctl bin-fileportctl bin-tcredctl bin-pthcwdctl bin-eductl bin-macexecctl bin-machvmctl bin-migpolctl bin-utunctl bin-ohcictl bin-rxnu24ctl bin-iosurfctl bin-bpfctl bin-thpolctl bin-ehcictl bin-rxnu25ctl bin-corpsectl bin-bridgectl bin-bankatmctl bin-vmxnetctl bin-rxnu26ctl bin-mksemtimerctl bin-nstatmptcpctl bin-dyldsharedctl bin-rtl8139ctl bin-rxnu27ctl bin-machclockctl bin-bondipsecctl bin-pmsetsmcctl bin-tulipctl bin-rxnu28ctl bin-iohidctl bin-pfroutectl bin-kperfctl bin-ehci2ctl bin-rxnu29ctl bin-machauditctl bin-fqcodelctl bin-ioaccelctl bin-megasasctl bin-rxnu30ctl bin-machreplyctl bin-pktapctl bin-vmcompctl bin-lsi53cctl bin-rxnu31ctl bin-machlabelctl bin-l4skevctl bin-vmreclaimctl bin-rockerctl bin-rxnu32ctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite bin-eventlinkctl bin-msgxctl bin-stackshotctl bin-vscsictl bin-csrlinkctl bin-machbridgectl bin-maclabelctl bin-overridectl bin-vcryptoctl bin-graftpgoctl bin-aioctl bin-sendfilectl bin-clonectl bin-wdogctl bin-rxnu100ctl bin-sysvsemctl bin-aclextctl bin-vmpressctl bin-pvpanicctl bin-pidfreezectl bin-acctcoprocctl bin-fssnapctl bin-vmadvctl bin-ivshmemctl bin-fhmacctl bin-adjtimectl bin-quotactl-lite bin-iopolctl bin-sdhcictl bin-mountprivctl bin-fileportctl bin-tcredctl bin-pthcwdctl bin-eductl bin-macexecctl bin-machvmctl bin-migpolctl bin-utunctl bin-ohcictl bin-rxnu24ctl bin-iosurfctl bin-bpfctl bin-thpolctl bin-ehcictl bin-rxnu25ctl bin-corpsectl bin-bridgectl bin-bankatmctl bin-vmxnetctl bin-rxnu26ctl bin-mksemtimerctl bin-nstatmptcpctl bin-dyldsharedctl bin-rtl8139ctl bin-rxnu27ctl bin-machclockctl bin-bondipsecctl bin-pmsetsmcctl bin-tulipctl bin-rxnu28ctl bin-iohidctl bin-pfroutectl bin-kperfctl bin-ehci2ctl bin-rxnu29ctl bin-machauditctl bin-fqcodelctl bin-ioaccelctl bin-megasasctl bin-rxnu30ctl bin-machreplyctl bin-pktapctl bin-vmcompctl bin-lsi53cctl bin-rxnu31ctl bin-machlabelctl bin-l4skevctl bin-vmreclaimctl bin-rockerctl bin-rxnu32ctl bin-machnotifyctl bin-clat46nat64ctl bin-iokitrepctl bin-pvscsictl bin-rxnu33ctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -446,6 +446,21 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu32ctl" \
     --out "${ROOT_DIR}/target/rkext_build/rxnu32ctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machnotifyctl" \
+    --out "${ROOT_DIR}/target/rkext_build/machnotifyctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-clat46nat64ctl" \
+    --out "${ROOT_DIR}/target/rkext_build/clat46nat64ctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-iokitrepctl" \
+    --out "${ROOT_DIR}/target/rkext_build/iokitrepctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-pvscsictl" \
+    --out "${ROOT_DIR}/target/rkext_build/pvscsictl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu33ctl" \
+    --out "${ROOT_DIR}/target/rkext_build/rxnu33ctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -573,6 +588,11 @@ RXNU_L4SKEVCTL_MACHO="${ROOT_DIR}/target/rkext_build/l4skevctl.macho" \
 RXNU_VMRECLAIMCTL_MACHO="${ROOT_DIR}/target/rkext_build/vmreclaimctl.macho" \
 RXNU_ROCKERCTL_MACHO="${ROOT_DIR}/target/rkext_build/rockerctl.macho" \
 RXNU_RXNU32CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu32ctl.macho" \
+RXNU_MACHNOTIFYCTL_MACHO="${ROOT_DIR}/target/rkext_build/machnotifyctl.macho" \
+RXNU_CLAT46NAT64CTL_MACHO="${ROOT_DIR}/target/rkext_build/clat46nat64ctl.macho" \
+RXNU_IOKITREPCTL_MACHO="${ROOT_DIR}/target/rkext_build/iokitrepctl.macho" \
+RXNU_PVSCSICTL_MACHO="${ROOT_DIR}/target/rkext_build/pvscsictl.macho" \
+RXNU_RXNU33CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu33ctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -655,14 +675,16 @@ GPT_PY
 }
 
 if [ "${MODE}" = "--verify-fast" ]; then
-    echo "=== [2/3] Fast Phase XXXIII (M161..M165, v32.0.0 165-Milestone Major GA, 33 VT-d Domains) 4-Core QEMU Q35 Live Verification ==="
+    echo "=== [2/3] Fast Phase XXXIV (M166..M170, v33.0.0 170-Milestone Major GA, 34 VT-d Domains, Secondary PCIe Bus 1) 4-Core QEMU Q35 Live Verification ==="
     FAST_DIR="$(mktemp -d)"
     FAST_VBLK_IMG="${FAST_DIR}/virtio_blk_fast.img"
     FAST_SD_IMG="${FAST_DIR}/sd_mmc0_fast.img"
+    FAST_PVSCSI_IMG="${FAST_DIR}/pvscsi0_fast.img"
     truncate -s 16M "${FAST_VBLK_IMG}"
     truncate -s 16M "${FAST_SD_IMG}"
+    truncate -s 16M "${FAST_PVSCSI_IMG}"
     cleanup_fast() {
-        rm -f "${FAST_VBLK_IMG}" "${FAST_SD_IMG}"
+        rm -f "${FAST_VBLK_IMG}" "${FAST_SD_IMG}" "${FAST_PVSCSI_IMG}"
         rmdir "${FAST_DIR}" 2>/dev/null || true
     }
     trap cleanup_fast EXIT
@@ -719,18 +741,18 @@ if [ "${MODE}" = "--verify-fast" ]; then
             printf '%s\n' "${line}"
             sleep 0.05
         done << 'FAST_GUEST_CMDS'
-/usr/bin/machlabelctl && echo "M161_MACHLABELCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M161_MACHLABELCTL_RUN_EXIT=0
-/usr/bin/l4skevctl && echo "M162_L4SKEVCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M162_L4SKEVCTL_RUN_EXIT=0
-/usr/bin/vmreclaimctl && echo "M163_VMRECLAIMCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M163_VMRECLAIMCTL_RUN_EXIT=0
-/usr/bin/rockerctl && echo "M164_ROCKERCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M164_ROCKERCTL_RUN_EXIT=0
-/usr/bin/rxnu32ctl && echo "M165_RXNU32CTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M165_RXNU32CTL_RUN_EXIT=0
-/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_service_label_summary kern.l4s_kev_net_summary kern.vm_deferred_reclaim_summary kern.pci_rocker_summary kern.runningboard_v32_summary && echo "PHASE33_M161_M165_""DONE=1"
-__WAIT_FOR__ PHASE33_M161_M165_DONE=1
+/usr/bin/machnotifyctl && echo "M166_MACHNOTIFYCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M166_MACHNOTIFYCTL_RUN_EXIT=0
+/usr/bin/clat46nat64ctl && echo "M167_CLAT46NAT64CTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M167_CLAT46NAT64CTL_RUN_EXIT=0
+/usr/bin/iokitrepctl && echo "M168_IOKITREPCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M168_IOKITREPCTL_RUN_EXIT=0
+/usr/bin/pvscsictl && echo "M169_PVSCSICTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M169_PVSCSICTL_RUN_EXIT=0
+/usr/bin/rxnu33ctl && echo "M170_RXNU33CTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M170_RXNU33CTL_RUN_EXIT=0
+/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_port_notify_summary kern.net_clat46_nat64_summary kern.iokit_reporter_summary kern.pci_pvscsi_summary kern.sbx_ext_v33_summary && echo "PHASE34_M166_M170_""DONE=1"
+__WAIT_FOR__ PHASE34_M166_M170_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "FAST_PING_CTRL_C_""RECOVERED_OK=1"
@@ -789,6 +811,13 @@ FAST_GUEST_CMDS
         -device "megasas-gen2,id=megasas0" \
         -device "lsi53c895a,id=lsi0" \
         -device "rocker,id=rocker0,name=sw0,switch_id=0x52584e5500000033,fp_start_macaddr=52:54:00:1b:36:06" \
+        -device "pcie-root-port,id=rp1,port=1,chassis=1,slot=1,bus=pcie.0,addr=0x1e.0,multifunction=on" \
+        -device "pcie-root-port,id=rp2,port=2,chassis=2,slot=2,bus=pcie.0,addr=0x1e.1" \
+        -device "pcie-root-port,id=rp3,port=3,chassis=3,slot=3,bus=pcie.0,addr=0x1e.2" \
+        -device "pcie-root-port,id=rp4,port=4,chassis=4,slot=4,bus=pcie.0,addr=0x1e.3" \
+        -drive id=pvscsi_disk0,if=none,format=raw,file="${FAST_PVSCSI_IMG}" \
+        -device "pvscsi,id=pvscsi0,bus=rp1,romfile=" \
+        -device "scsi-hd,bus=pvscsi0.0,scsi-id=0,drive=pvscsi_disk0,vendor=RXNU,product=VMWARE-PVSCSI,serial=RXNU-PVSCSI-3300" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \
@@ -796,34 +825,35 @@ FAST_GUEST_CMDS
     QEMU_RC="${PIPESTATUS[1]}"
     set -e
     BOOT_END_EPOCH="$(date +%s)"
-    echo "=== Fast Phase XXXIII QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
+    echo "=== Fast Phase XXXIV QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
     if [ "${QEMU_RC}" -ne 33 ]; then
         echo "ERROR: Expected QEMU exit code 33, got ${QEMU_RC}" >&2
         exit 1
     fi
     for marker in \
-        "RXNU v32.0.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v33.0.0 Pure-Rust x86_64 Framekernel" \
         "hw.activecpu: 4" \
-        "LSI-53C895A-SCSI-PCI 1000:0012 online: DID=32" \
         "QEMU-Rocker-OFDPA-PCI 1b36:0006 online: DID=33" \
-        "M161_MACHLABELCTL_RUN_EXIT=0" \
-        "M162_L4SKEVCTL_RUN_EXIT=0" \
-        "M163_VMRECLAIMCTL_RUN_EXIT=0" \
-        "M164_ROCKERCTL_RUN_EXIT=0" \
-        "M165_RXNU32CTL_RUN_EXIT=0" \
-        "kern.mach_service_label_summary:" \
-        "kern.l4s_kev_net_summary:" \
-        "kern.vm_deferred_reclaim_summary:" \
-        "kern.pci_rocker_summary:" \
-        "kern.runningboard_v32_summary:" \
+        "15ad:07c0 online: DID=34" \
+        "M166_MACHNOTIFYCTL_RUN_EXIT=0" \
+        "M167_CLAT46NAT64CTL_RUN_EXIT=0" \
+        "M168_IOKITREPCTL_RUN_EXIT=0" \
+        "M169_PVSCSICTL_RUN_EXIT=0" \
+        "M170_RXNU33CTL_RUN_EXIT=0" \
+        "kern.mach_port_notify_summary:" \
+        "kern.net_clat46_nat64_summary:" \
+        "kern.iokit_reporter_summary:" \
+        "kern.pci_pvscsi_summary:" \
+        "kern.sbx_ext_v33_summary:" \
+        "PHASE34_M166_M170_DONE=1" \
         "127.0.0.1 ping statistics" \
         "FAST_PING_CTRL_C_RECOVERED_OK=1"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
-            echo "ERROR: Missing mandatory Phase XXXIII marker: ${marker}" >&2
+            echo "ERROR: Missing mandatory Phase XXXIV marker: ${marker}" >&2
             exit 1
         fi
     done
-    echo "=== PHASE XXXIII (M161..M165, v32.0.0 165-MILESTONE MAJOR GA, 33 VT-d DOMAINS) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
+    echo "=== PHASE XXXIV (M166..M170, v33.0.0 170-MILESTONE MAJOR GA, 34 VT-d DOMAINS, SECONDARY PCIE BUS 1) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
     exit 0
 fi
 
@@ -833,7 +863,9 @@ if [ "${MODE}" = "--verify" ]; then
     DATA_APFS_IMG="${TLS_DIR}/data_apfs_v92.img"
     VIRTIO_BLK_IMG="${TLS_DIR}/virtio_blk_v101.img"
     SD_MMC_IMG="${TLS_DIR}/sd_mmc0_v22.img"
+    PVSCSI_IMG="${TLS_DIR}/pvscsi0_v33.img"
     truncate -s 16M "${SD_MMC_IMG}"
+    truncate -s 16M "${PVSCSI_IMG}"
     create_gpt_apfs_data_disk "${DATA_APFS_IMG}"
     python3 - "${VIRTIO_BLK_IMG}" << 'VBLK_GPT_PY'
 import struct, sys, zlib
@@ -1304,6 +1336,13 @@ GUEST_CMDS
         -device "megasas-gen2,id=megasas0" \
         -device "lsi53c895a,id=lsi0" \
         -device "rocker,id=rocker0,name=sw0,switch_id=0x52584e5500000033,fp_start_macaddr=52:54:00:1b:36:06" \
+        -device "pcie-root-port,id=rp1,port=1,chassis=1,slot=1,bus=pcie.0,addr=0x1e.0,multifunction=on" \
+        -device "pcie-root-port,id=rp2,port=2,chassis=2,slot=2,bus=pcie.0,addr=0x1e.1" \
+        -device "pcie-root-port,id=rp3,port=3,chassis=3,slot=3,bus=pcie.0,addr=0x1e.2" \
+        -device "pcie-root-port,id=rp4,port=4,chassis=4,slot=4,bus=pcie.0,addr=0x1e.3" \
+        -drive id=pvscsi_disk0,if=none,format=raw,file="${PVSCSI_IMG}" \
+        -device "pvscsi,id=pvscsi0,bus=rp1,romfile=" \
+        -device "scsi-hd,bus=pvscsi0.0,scsi-id=0,drive=pvscsi_disk0,vendor=RXNU,product=VMWARE-PVSCSI,serial=RXNU-PVSCSI-3300" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \
