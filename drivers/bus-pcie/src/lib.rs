@@ -324,11 +324,19 @@ impl Bus for PciBus {
 
     fn device_name(&self, dev: &Self::Device) -> String {
         let mut s = String::new();
-        let _ = write!(
-            s,
-            "pci{:04x},{:04x}@{:x},{:x}",
-            dev.vendor_id, dev.device_id, dev.bdf.device, dev.bdf.function
-        );
+        if dev.bdf.bus == 0 {
+            let _ = write!(
+                s,
+                "pci{:04x},{:04x}@{:x},{:x}",
+                dev.vendor_id, dev.device_id, dev.bdf.device, dev.bdf.function
+            );
+        } else {
+            let _ = write!(
+                s,
+                "pci{:04x},{:04x}@{:x}:{:x},{:x}",
+                dev.vendor_id, dev.device_id, dev.bdf.bus, dev.bdf.device, dev.bdf.function
+            );
+        }
         s
     }
 
@@ -368,7 +376,7 @@ pub fn enumerate_pcie_ecam(
     if ecam_phys_base == 0 {
         return Err(HalError::InvalidArgument);
     }
-    let scan_end_bus = end_bus.min(start_bus.saturating_add(3));
+    let scan_end_bus = end_bus.min(start_bus.saturating_add(7));
     let mut found = 0usize;
 
     for bus in start_bus..=scan_end_bus {
@@ -440,36 +448,45 @@ pub fn enable_pcie_msi_for_device(
     apic_id: u8,
     vector: u8,
 ) -> Result<(PciBdf, usize, u32), HalError> {
-    let bus_io = IoMem::map_mmio(ecam_phys_base, 1024 * 1024)?;
-    for dev in 0..32u8 {
-        for func in 0..8u8 {
-            let fn_off = ((dev as usize) << 15) | ((func as usize) << 12);
-            let id = bus_io.read_u32(fn_off)?;
-            let v = (id & 0xFFFF) as u16;
-            let d = (id >> 16) as u16;
-            if v == vendor_id && d == device_id {
-                let fn_cfg = IoMem::map_mmio(ecam_phys_base + (fn_off as u64), 4096)?;
-                let pdev = PciDevice {
-                    bdf: PciBdf {
-                        bus: 0,
-                        device: dev,
-                        function: func,
-                    },
-                    vendor_id: v,
-                    device_id: d,
-                    revision_id: 0,
-                    prog_if: 0,
-                    subclass: 0,
-                    class_code: 0,
-                    bars: [None; 6],
-                    fn_cfg: Revocable::new(fn_cfg),
-                };
-                let cap_off = pdev.enable_msi(apic_id, vector)?;
-                let readback_addr = pdev.read_cfg_u32(cap_off + 4)?;
-                return Ok((pdev.bdf, cap_off, readback_addr));
-            }
-            if func == 0 && (bus_io.read_u8(fn_off + 0x0E)? & 0x80) == 0 {
-                break;
+    for bus in 0..=7u8 {
+        let bus_ecam_phys = ecam_phys_base + ((bus as u64) << 20);
+        let bus_io = IoMem::map_mmio(bus_ecam_phys, 1024 * 1024)?;
+        for dev in 0..32u8 {
+            for func in 0..8u8 {
+                let fn_off = ((dev as usize) << 15) | ((func as usize) << 12);
+                let id = bus_io.read_u32(fn_off)?;
+                let v = (id & 0xFFFF) as u16;
+                if v == 0xFFFF || v == 0x0000 {
+                    if func == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let d = (id >> 16) as u16;
+                if v == vendor_id && d == device_id {
+                    let fn_cfg = IoMem::map_mmio(bus_ecam_phys + (fn_off as u64), 4096)?;
+                    let pdev = PciDevice {
+                        bdf: PciBdf {
+                            bus,
+                            device: dev,
+                            function: func,
+                        },
+                        vendor_id: v,
+                        device_id: d,
+                        revision_id: 0,
+                        prog_if: 0,
+                        subclass: 0,
+                        class_code: 0,
+                        bars: [None; 6],
+                        fn_cfg: Revocable::new(fn_cfg),
+                    };
+                    let cap_off = pdev.enable_msi(apic_id, vector)?;
+                    let readback_addr = pdev.read_cfg_u32(cap_off + 4)?;
+                    return Ok((pdev.bdf, cap_off, readback_addr));
+                }
+                if func == 0 && (bus_io.read_u8(fn_off + 0x0E)? & 0x80) == 0 {
+                    break;
+                }
             }
         }
     }
