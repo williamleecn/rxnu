@@ -190,6 +190,22 @@ impl FdTable {
         self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::DriverKitDextDev)).unwrap_or(false)
     }
 
+    pub fn is_ipsec_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::IpsecDev)).unwrap_or(false)
+    }
+
+    pub fn is_smc_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::SmcDev)).unwrap_or(false)
+    }
+
+    pub fn is_pci_tulip_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciTulipDev)).unwrap_or(false)
+    }
+
+    pub fn is_content_filter_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::ContentFilterDev)).unwrap_or(false)
+    }
+
     pub fn ftruncate(&mut self, fd: i32, new_len: usize) -> BsdResult<()> {
         if new_len > MAX_RAMFS_FILE_BYTES {
             return Err(Errno::Efbig);
@@ -415,6 +431,10 @@ impl FdTable {
             VfsEntry::NstatDev => Ok(String::from("/dev/nstat")),
             VfsEntry::PciRtl8139Dev => Ok(String::from("/dev/rtl8139_0")),
             VfsEntry::DriverKitDextDev => Ok(String::from("/dev/dext")),
+            VfsEntry::IpsecDev => Ok(String::from("/dev/ipsec")),
+            VfsEntry::SmcDev => Ok(String::from("/dev/smc0")),
+            VfsEntry::PciTulipDev => Ok(String::from("/dev/tulip0")),
+            VfsEntry::ContentFilterDev => Ok(String::from("/dev/cfil")),
             _ => Err(Errno::Einval),
         }
     }

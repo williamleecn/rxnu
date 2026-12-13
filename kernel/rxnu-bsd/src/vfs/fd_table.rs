@@ -576,11 +576,10 @@ impl FdTable {
                 file.advance_offset(n);
                 Ok(n)
             }
-            VfsEntry::DriverKitDextDev => {
-                let n = self.vfs.phase28.driverkit_dext.read_at(file.offset(), dst)?;
-                file.advance_offset(n);
-                Ok(n)
-            }
+            VfsEntry::DriverKitDextDev => { let n = self.vfs.phase28.driverkit_dext.read_at(file.offset(), dst)?; file.advance_offset(n); Ok(n) }
+            VfsEntry::SmcDev => { let n = self.vfs.phase29.iopm_smc.read_at(file.offset(), dst)?; file.advance_offset(n); Ok(n) }
+            VfsEntry::PciTulipDev => { let n = self.vfs.phase29.pci_tulip.read_status_bytes(file.offset(), dst)?; file.advance_offset(n); Ok(n) }
+            VfsEntry::ContentFilterDev => { let n = self.vfs.phase29.content_filter_cfil.read_at(file.offset(), dst)?; file.advance_offset(n); Ok(n) }
             VfsEntry::BpfDev(slot) => self.vfs.phase26.bpf_filter.read_captured_bytes(*slot as usize, dst),
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::VtConsole(pty) => {
@@ -646,7 +645,7 @@ impl FdTable {
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeWrite(_)
             | VfsEntry::PtmxMux
-            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::IoSurfaceDev | VfsEntry::CorpseDev | VfsEntry::DlilDev | VfsEntry::NstatDev | VfsEntry::WatchdogDev => Err(Errno::Einval),
+            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::IoSurfaceDev | VfsEntry::CorpseDev | VfsEntry::DlilDev | VfsEntry::NstatDev | VfsEntry::IpsecDev | VfsEntry::WatchdogDev => Err(Errno::Einval),
         }
     }
 
@@ -750,6 +749,7 @@ impl FdTable {
             VfsEntry::BpfDev(slot) => self.vfs.phase26.bpf_filter.inject_or_tap_packet_raw(*slot as usize, src),
             VfsEntry::PciVmxnet3Dev => self.vfs.phase27.pci_vmxnet3.transmit_eth_frame_raw(src),
             VfsEntry::PciRtl8139Dev => self.vfs.phase28.pci_rtl8139.transmit_eth_frame_raw(src),
+            VfsEntry::PciTulipDev => self.vfs.phase29.pci_tulip.transmit_eth_frame_raw(src),
             VfsEntry::Socket(sid) => {
                 if self.vfs.phase25.kctl_utun.has_utun_session(self.owner_pid, *sid as u64) {
                     return self.vfs.phase25.kctl_utun.inject_utun_packet_raw(self.owner_pid, *sid as u64, src);
@@ -777,7 +777,7 @@ impl FdTable {
             | VfsEntry::PtmxMux
             | VfsEntry::FsEventsControl
             | VfsEntry::FsEventsClone(_)
-            | VfsEntry::PciOhciDev | VfsEntry::PciEhciDev | VfsEntry::IoSurfaceDev | VfsEntry::CorpseDev | VfsEntry::DlilDev | VfsEntry::HypervisorHvDev | VfsEntry::NstatDev | VfsEntry::DriverKitDextDev | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::WatchdogDev => Err(Errno::Eacces),
+            | VfsEntry::PciOhciDev | VfsEntry::PciEhciDev | VfsEntry::IoSurfaceDev | VfsEntry::CorpseDev | VfsEntry::DlilDev | VfsEntry::HypervisorHvDev | VfsEntry::NstatDev | VfsEntry::DriverKitDextDev | VfsEntry::IpsecDev | VfsEntry::SmcDev | VfsEntry::ContentFilterDev | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::WatchdogDev => Err(Errno::Eacces),
         }
     }
 
@@ -805,6 +805,9 @@ impl FdTable {
             VfsEntry::HypervisorHvDev => self.vfs.phase27.hypervisor_hv.read_at(offset, dst),
             VfsEntry::PciRtl8139Dev => self.vfs.phase28.pci_rtl8139.read_status_bytes(offset, dst),
             VfsEntry::DriverKitDextDev => self.vfs.phase28.driverkit_dext.read_at(offset, dst),
+            VfsEntry::SmcDev => self.vfs.phase29.iopm_smc.read_at(offset, dst),
+            VfsEntry::PciTulipDev => self.vfs.phase29.pci_tulip.read_status_bytes(offset, dst),
+            VfsEntry::ContentFilterDev => self.vfs.phase29.content_filter_cfil.read_at(offset, dst),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.read_bytes_at(offset, dst, use_hw)

@@ -178,6 +178,10 @@ pub enum VfsEntry {
     NstatDev,
     PciRtl8139Dev,
     DriverKitDextDev,
+    IpsecDev,
+    SmcDev,
+    PciTulipDev,
+    ContentFilterDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

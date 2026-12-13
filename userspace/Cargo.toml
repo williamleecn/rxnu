@@ -102,6 +102,11 @@ members = [
     "bin-dyldsharedctl",
     "bin-rtl8139ctl",
     "bin-rxnu27ctl",
+    "bin-machclockctl",
+    "bin-bondipsecctl",
+    "bin-pmsetsmcctl",
+    "bin-tulipctl",
+    "bin-rxnu28ctl",
 ]
 
 [profile.release]

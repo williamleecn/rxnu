@@ -179,6 +179,16 @@ const STAGED_RTL8139CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rtl8139ctl.macho"));
 const STAGED_RXNU27CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rxnu27ctl.macho"));
+const STAGED_MACHCLOCKCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/machclockctl.macho"));
+const STAGED_BONDIPSECCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/bondipsecctl.macho"));
+const STAGED_PMSETSMCCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/pmsetsmcctl.macho"));
+const STAGED_TULIPCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/tulipctl.macho"));
+const STAGED_RXNU28CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rxnu28ctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -593,6 +603,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
         ("/usr/bin/dyldsharedctl", STAGED_DYLDSHAREDCTL, "com.apple.dyldsharedctl"),
         ("/usr/bin/rtl8139ctl", STAGED_RTL8139CTL, "com.apple.rtl8139ctl"),
         ("/usr/bin/rxnu27ctl", STAGED_RXNU27CTL, "com.apple.rxnu27ctl"),
+        ("/usr/bin/machclockctl", STAGED_MACHCLOCKCTL, "com.apple.machclockctl"),
+        ("/usr/bin/bondipsecctl", STAGED_BONDIPSECCTL, "com.apple.bondipsecctl"),
+        ("/usr/bin/pmsetsmcctl", STAGED_PMSETSMCCTL, "com.apple.pmsetsmcctl"),
+        ("/usr/bin/tulipctl", STAGED_TULIPCTL, "com.apple.tulipctl"),
+        ("/usr/bin/rxnu28ctl", STAGED_RXNU28CTL, "com.apple.rxnu28ctl"),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -704,6 +719,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/dyldsharedctl",
         "/usr/bin/rtl8139ctl",
         "/usr/bin/rxnu27ctl",
+        "/usr/bin/machclockctl",
+        "/usr/bin/bondipsecctl",
+        "/usr/bin/pmsetsmcctl",
+        "/usr/bin/tulipctl",
+        "/usr/bin/rxnu28ctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }
