@@ -259,6 +259,16 @@ const STAGED_VMEMCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/vmemctl.macho"));
 const STAGED_RXNU35CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rxnu35ctl.macho"));
+const STAGED_MACHATTRCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/machattrctl.macho"));
+const STAGED_MPTCPSCHEDCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/mptcpschedctl.macho"));
+const STAGED_CLPCCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/clpcctl.macho"));
+const STAGED_VPMEMCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vpmemctl.macho"));
+const STAGED_RXNU36CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rxnu36ctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -713,6 +723,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
         ("/usr/bin/darkwakectl", STAGED_DARKWAKECTL, "com.apple.darkwakectl"),
         ("/usr/bin/vmemctl", STAGED_VMEMCTL, "com.apple.vmemctl"),
         ("/usr/bin/rxnu35ctl", STAGED_RXNU35CTL, "com.apple.rxnu35ctl"),
+        ("/usr/bin/machattrctl", STAGED_MACHATTRCTL, "com.apple.machattrctl"),
+        ("/usr/bin/mptcpschedctl", STAGED_MPTCPSCHEDCTL, "com.apple.mptcpschedctl"),
+        ("/usr/bin/clpcctl", STAGED_CLPCCTL, "com.apple.clpcctl"),
+        ("/usr/bin/vpmemctl", STAGED_VPMEMCTL, "com.apple.vpmemctl"),
+        ("/usr/bin/rxnu36ctl", STAGED_RXNU36CTL, "com.apple.rxnu36ctl"),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -864,6 +879,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/darkwakectl",
         "/usr/bin/vmemctl",
         "/usr/bin/rxnu35ctl",
+        "/usr/bin/machattrctl",
+        "/usr/bin/mptcpschedctl",
+        "/usr/bin/clpcctl",
+        "/usr/bin/vpmemctl",
+        "/usr/bin/rxnu36ctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

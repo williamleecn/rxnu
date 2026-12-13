@@ -1,0 +1,6 @@
+[package]
+name = "bin-rxnu36ctl"
+version = "36.0.0"
+edition = "2021"
+
+[dependencies]

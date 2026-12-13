@@ -78,6 +78,11 @@ pub(super) fn seed_all_phase_dev_nodes(g: &mut BTreeMap<String, VfsEntry>) {
         ("/dev/darkwake", VfsEntry::DarkWakeDev),
         ("/dev/vmem0", VfsEntry::PciVmemDev),
         ("/dev/credguard", VfsEntry::CredGuardDev),
+        ("/dev/machvoucher", VfsEntry::MachVoucherDev),
+        ("/dev/mptcpsched", VfsEntry::MptcpSchedDev),
+        ("/dev/clpc0", VfsEntry::ClpcDev),
+        ("/dev/vpmem0", VfsEntry::PciVpmemDev),
+        ("/dev/zoneguard", VfsEntry::ZoneGuardDev),
     ] {
         g.insert(String::from(p), e);
     }
@@ -135,6 +140,11 @@ pub(super) fn is_phase_char_read_dev(entry: &VfsEntry) -> bool {
             | VfsEntry::DarkWakeDev
             | VfsEntry::PciVmemDev
             | VfsEntry::CredGuardDev
+            | VfsEntry::MachVoucherDev
+            | VfsEntry::MptcpSchedDev
+            | VfsEntry::ClpcDev
+            | VfsEntry::PciVpmemDev
+            | VfsEntry::ZoneGuardDev
     )
 }
 
@@ -190,6 +200,11 @@ pub(super) fn read_phase_char_dev(
         VfsEntry::DarkWakeDev => vfs.phase36.iokit_darkwake.read_at(offset, dst),
         VfsEntry::PciVmemDev => vfs.phase36.pci_virtio_mem.read_status_bytes(offset, dst),
         VfsEntry::CredGuardDev => vfs.phase36.kauth_cred_pac_v35.read_at(offset, dst),
+        VfsEntry::MachVoucherDev => vfs.phase37.mach_voucher_recipe.read_at(offset, dst),
+        VfsEntry::MptcpSchedDev => vfs.phase37.net_mptcp_blest.read_at(offset, dst),
+        VfsEntry::ClpcDev => vfs.phase37.iokit_clpc_perf.read_at(offset, dst),
+        VfsEntry::PciVpmemDev => vfs.phase37.pci_virtio_pmem.read_status_bytes(offset, dst),
+        VfsEntry::ZoneGuardDev => vfs.phase37.zalloc_type_guard_v36.read_at(offset, dst),
         _ => Err(Errno::Einval),
     }
 }
@@ -253,5 +268,25 @@ impl FdTable {
 
     pub fn is_credguard_dev_fd(&self, fd: i32) -> bool {
         self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::CredGuardDev)).unwrap_or(false)
+    }
+
+    pub fn is_machvoucher_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::MachVoucherDev)).unwrap_or(false)
+    }
+
+    pub fn is_mptcpsched_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::MptcpSchedDev)).unwrap_or(false)
+    }
+
+    pub fn is_clpc_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::ClpcDev)).unwrap_or(false)
+    }
+
+    pub fn is_pci_vpmem_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciVpmemDev)).unwrap_or(false)
+    }
+
+    pub fn is_zoneguard_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::ZoneGuardDev)).unwrap_or(false)
     }
 }

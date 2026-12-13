@@ -136,6 +136,7 @@ pub struct RamFs {
     pub phase34: crate::phase34_hub::Phase34Hub,
     pub phase35: crate::phase35_hub::Phase35Hub,
     pub phase36: crate::phase36_hub::Phase36Hub,
+    pub phase37: crate::phase37_hub::Phase37Hub,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -265,6 +266,7 @@ impl RamFs {
             phase34: crate::phase34_hub::Phase34Hub::new(),
             phase35: crate::phase35_hub::Phase35Hub::new(),
             phase36: crate::phase36_hub::Phase36Hub::new(),
+            phase37: crate::phase37_hub::Phase37Hub::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -920,6 +922,7 @@ impl RamFs {
         self.phase34.on_process_exit(pid);
         self.phase35.on_process_exit(pid);
         self.phase36.on_process_exit(pid);
+        self.phase37.on_process_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

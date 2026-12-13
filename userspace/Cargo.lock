@@ -51,6 +51,10 @@ name = "bin-clonectl"
 version = "19.0.0"
 
 [[package]]
+name = "bin-clpcctl"
+version = "35.3.0"
+
+[[package]]
 name = "bin-coalitionctl"
 version = "12.3.0"
 
@@ -191,6 +195,10 @@ name = "bin-macexecctl"
 version = "23.0.0"
 
 [[package]]
+name = "bin-machattrctl"
+version = "35.1.0"
+
+[[package]]
 name = "bin-machauditctl"
 version = "29.1.0"
 
@@ -245,6 +253,10 @@ version = "26.1.0"
 [[package]]
 name = "bin-mountprivctl"
 version = "22.0.0"
+
+[[package]]
+name = "bin-mptcpschedctl"
+version = "35.2.0"
 
 [[package]]
 name = "bin-msgxctl"
@@ -407,6 +419,10 @@ name = "bin-rxnu35ctl"
 version = "35.0.0"
 
 [[package]]
+name = "bin-rxnu36ctl"
+version = "36.0.0"
+
+[[package]]
 name = "bin-rxsh"
 version = "1.0.0"
 
@@ -546,6 +562,10 @@ name = "bin-voucherctl"
 version = "13.3.0"
 
 [[package]]
+name = "bin-vpmemctl"
+version = "35.4.0"
+
+[[package]]
 name = "bin-vscsictl"
 version = "17.0.0"
 
@@ -571,4 +591,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "35.0.0"
+version = "36.0.0"

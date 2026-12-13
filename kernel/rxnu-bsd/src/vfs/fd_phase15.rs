@@ -550,6 +550,11 @@ impl FdTable {
             VfsEntry::DarkWakeDev => Ok(String::from("/dev/darkwake")),
             VfsEntry::PciVmemDev => Ok(String::from("/dev/vmem0")),
             VfsEntry::CredGuardDev => Ok(String::from("/dev/credguard")),
+            VfsEntry::MachVoucherDev => Ok(String::from("/dev/machvoucher")),
+            VfsEntry::MptcpSchedDev => Ok(String::from("/dev/mptcpsched")),
+            VfsEntry::ClpcDev => Ok(String::from("/dev/clpc0")),
+            VfsEntry::PciVpmemDev => Ok(String::from("/dev/vpmem0")),
+            VfsEntry::ZoneGuardDev => Ok(String::from("/dev/zoneguard")),
             _ => Err(Errno::Einval),
         }
     }

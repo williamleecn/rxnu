@@ -142,6 +142,11 @@ members = [
     "bin-darkwakectl",
     "bin-vmemctl",
     "bin-rxnu35ctl",
+    "bin-machattrctl",
+    "bin-mptcpschedctl",
+    "bin-clpcctl",
+    "bin-vpmemctl",
+    "bin-rxnu36ctl",
 ]
 
 [profile.release]

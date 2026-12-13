@@ -156,4 +156,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_DARKWAKECTL_MACHO", "darkwakectl.macho");
     stage_optional_macho(&out_dir, "RXNU_VMEMCTL_MACHO", "vmemctl.macho");
     stage_optional_macho(&out_dir, "RXNU_RXNU35CTL_MACHO", "rxnu35ctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MACHATTRCTL_MACHO", "machattrctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MPTCPSCHEDCTL_MACHO", "mptcpschedctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_CLPCCTL_MACHO", "clpcctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VPMEMCTL_MACHO", "vpmemctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_RXNU36CTL_MACHO", "rxnu36ctl.macho");
 }
