@@ -1,0 +1,6 @@
+[package]
+name = "bin-clat46nat64ctl"
+version = "32.2.0"
+edition = "2021"
+
+[dependencies]
