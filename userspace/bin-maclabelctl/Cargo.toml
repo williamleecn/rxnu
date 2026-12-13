@@ -1,0 +1,6 @@
+[package]
+name = "bin-maclabelctl"
+version = "18.0.0"
+edition = "2021"
+
+[dependencies]
