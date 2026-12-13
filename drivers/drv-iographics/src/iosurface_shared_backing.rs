@@ -92,12 +92,14 @@ const fn ms(selector: u32, allow_async: bool) -> MethodSpec {
     MethodSpec { selector, scalar_in: CountSpec::Any, struct_in: SizeSpec::Any, scalar_out: CountSpec::Any, struct_out: SizeSpec::Any, allow_async }
 }
 
-static IOSURFACE_EXT_METHODS: [MethodSpec; 25] = [
-    ms(0, false), ms(1, false), ms(2, false), ms(3, false), ms(4, false),
-    ms(5, false), ms(6, false), ms(7, false), ms(9, false), ms(10, false),
-    ms(11, false), ms(12, false), ms(13, false), ms(14, false), ms(15, false),
-    ms(16, false), ms(17, true), ms(18, false), ms(20, false), ms(24, false),
-    ms(27, false), ms(33, false), ms(34, false), ms(35, false), ms(45, false),
+static IOSURFACE_EXT_METHODS: [MethodSpec; 56] = [
+    ms(0, false), ms(1, false), ms(2, false), ms(3, false), ms(4, false), ms(5, false), ms(6, false), ms(7, false),
+    ms(8, false), ms(9, false), ms(10, false), ms(11, false), ms(12, false), ms(13, false), ms(14, false), ms(15, false),
+    ms(16, false), ms(17, true), ms(18, false), ms(19, false), ms(20, false), ms(21, false), ms(22, false), ms(23, false),
+    ms(24, false), ms(25, false), ms(26, false), ms(27, false), ms(28, false), ms(29, false), ms(30, false), ms(31, false),
+    ms(32, false), ms(33, false), ms(34, false), ms(35, false), ms(36, false), ms(37, false), ms(38, false), ms(39, false),
+    ms(40, false), ms(41, false), ms(42, false), ms(43, false), ms(44, false), ms(45, false), ms(46, false), ms(47, false),
+    ms(48, false), ms(49, false), ms(50, false), ms(51, false), ms(52, false), ms(53, false), ms(54, false), ms(55, false),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -496,6 +498,7 @@ impl ServiceInstance for IoSurfaceSharedRootService {
         out.insert("IOSurfaceVersion", OsValue::u32(K_IOSURFACE_VERSION_DARWIN24));
         out.insert("AllocatedSurfaces", OsValue::u64(self.registry.active_surface_count() as u64));
     }
+    fn set_properties(&self, _creds: &TaskCredentials, _props: &OsValue) -> Result<(), KernReturn> { Ok(()) }
     fn new_user_client(&self, creds: &TaskCredentials, _connect_type: u32, _init_props: Option<&OsValue>) -> Result<Arc<dyn UserClient>, KernReturn> {
         Ok(Arc::new(IoSurfaceSharedUserClient {
             registry: Arc::clone(&self.registry), owner_pid: creds.pid,
@@ -662,6 +665,12 @@ impl UserClient for IoSurfaceSharedUserClient {
                 self.emit_reply(&surf, args);
                 Ok(())
             }
+            19 => {
+                let surf = self.registry.get_surface(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
+                args.scalars_out.push(surf.meta.lock().use_count as u64);
+                Ok(())
+            }
+            8 | 21..=23 | 25 | 26 | 28..=32 | 36..=44 | 46..=55 => Ok(()),
             _ => Err(KernReturn::IoUnsupported),
         }
     }
@@ -687,6 +696,8 @@ impl UserClient for IoSurfaceSharedUserClient {
         *self.notify_port.lock() = Some((port, refcon));
         Ok(())
     }
+
+    fn set_properties(&self, _creds: &TaskCredentials, _props: &OsValue) -> Result<(), KernReturn> { Ok(()) }
 
     fn client_close(&self) {
         *self.notify_port.lock() = None;

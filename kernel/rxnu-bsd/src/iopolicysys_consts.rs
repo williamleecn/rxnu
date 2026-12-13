@@ -24,9 +24,9 @@ pub const SYS_PROC_TRACE_LOG: u32 = 477;
 pub const KERN_IOPOLICYSYS_SUMMARY_OID: i32 = 194;
 pub const CTL_KERN_IOPOLICYSYS_SUMMARY: i32 = KERN_IOPOLICYSYS_SUMMARY_OID;
 
-/// `#322 iopolicysys` commands (`xnu/bsd/sys/resource.h`).
-pub const IOPOL_CMD_GET: i32 = 0;
-pub const IOPOL_CMD_SET: i32 = 1;
+/// `#322 iopolicysys` commands (`xnu/bsd/sys/resource.h`: `IOPOL_CMD_GET = 1`, `IOPOL_CMD_SET = 2`).
+pub const IOPOL_CMD_GET: i32 = 1;
+pub const IOPOL_CMD_SET: i32 = 2;
 
 /// `#322 iopolicysys` I/O types (`xnu/bsd/sys/resource.h`).
 pub const IOPOL_TYPE_DISK: i32 = 0;

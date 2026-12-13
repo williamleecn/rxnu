@@ -261,7 +261,7 @@ impl SchedulerInner {
         for t in &mut self.tasks {
             match t.state {
                 SchedProcState::SleepingUntilNs(deadline) => {
-                    let sig_ready = t.proc.signals.lock().has_deliverable_signal();
+                    let sig_ready = t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid);
                     if now_ns >= deadline || sig_ready {
                         if t.sleep_is_post_syscall && sig_ready && now_ns < deadline {
                             t.ctx.rax = Errno::Eintr.code() as u64;

@@ -1,12 +1,12 @@
 //! Stage M38 (`v6.3.0`) .. Stage M61 (`v11.1.0`) — Complete `IORegistry` Mach MIG (`2800..2890`)
 //! Server Routines (`xnu/osfmk/device/device.defs` & `xnu/iokit/Kernel/IOUserClient.cpp`), powering
 //! unmodified Apple `/usr/sbin/ioreg`, `/usr/sbin/diskutil`, `diskarbitrationd`, `/usr/sbin/nvram`,
-//! and `IOSurface.framework`.
+//! `securityd` (`_IORegisterForSystemPower`), `CoreDisplay`, and `IOSurface.framework`.
 
 use super::*;
 use alloc::format;
 use alloc::string::String;
-use rxnu_osserialize::{encode_base64, encode_binary, OsValue};
+use rxnu_osserialize::{encode_base64, encode_binary, OsValue, PropMap};
 
 fn encode_xml_body(v: &OsValue, out: &mut String) {
     match v {
@@ -58,6 +58,27 @@ fn read_mig_cstring(r: &mut WireReader<'_>, max_cap: usize) -> Result<String, Ke
     r.align4();
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     Ok(String::from_utf8_lossy(&raw[..end]).into_owned())
+}
+
+/// Decodes either a MIG dynamic C-string (`[offset: u32 = 0, len: u32 <= 512, bytes...]`)
+/// or a fixed 512-byte inline `io_string_t` buffer (`"IOPower:/..."`) after `NDR`.
+fn read_mig_or_inline_path_512(body: &[u8]) -> Result<String, KernReturn> {
+    let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+    r.skip_ndr()?;
+    let rem = &body[MachMsgHeaderWire::SIZE + 8..];
+    if rem.is_empty() {
+        return Err(KernReturn::IoBadArgument);
+    }
+    if rem.len() >= 8 {
+        let w0 = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+        let w1 = u32::from_le_bytes([rem[4], rem[5], rem[6], rem[7]]) as usize;
+        if w0 == 0 && (1..=512).contains(&w1) && rem.len() >= 8 + w1 {
+            return read_mig_cstring(&mut r, 512);
+        }
+    }
+    let scan = &rem[..rem.len().min(512)];
+    let end = scan.iter().position(|&b| b == 0).unwrap_or(scan.len());
+    Ok(String::from_utf8_lossy(&scan[..end]).into_owned())
 }
 
 fn encode_mig_cstring_reply(req_hdr: &MachMsgHeaderWire, s: &str, max_cap: usize) -> Vec<u8> {
@@ -247,6 +268,59 @@ fn resolve_entry_by_path(root: &Arc<RegistryEntry>, raw_path: &str) -> Option<Ar
     Some(cur)
 }
 
+fn find_descendant_by_segment(
+    node: &Arc<RegistryEntry>,
+    seg: &str,
+    base_name: &str,
+) -> Option<Arc<RegistryEntry>> {
+    for child in node.children() {
+        if child.name() == seg || child.name() == base_name || child.class_name() == base_name {
+            return Some(child);
+        }
+        if let Some(found) = find_descendant_by_segment(&child, seg, base_name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Resolves multi-plane IOKit paths (`"IOPower:/IOPowerConnection/IOPMrootDomain"`,
+/// `"IOService:/IOResources/IODisplayWrangler"`, `"IODeviceTree:/options"`) across `IoRegistry`.
+fn resolve_entry_for_2809(registry: &IoRegistry, raw_path: &str) -> Option<Arc<RegistryEntry>> {
+    if let Some(exact) = resolve_entry_by_path(registry.root(), raw_path) {
+        return Some(exact);
+    }
+    if raw_path.contains("IOPMrootDomain")
+        || raw_path.trim_end_matches('/').ends_with("IOPowerConnection")
+    {
+        return Some(Arc::clone(registry.pm_root_domain_entry()));
+    }
+    let after_colon = raw_path.split_once(':').map_or(raw_path, |(_, r)| r);
+    let last_seg = after_colon
+        .trim_matches('/')
+        .rsplit('/')
+        .find(|s| !s.is_empty())?;
+    let base_name = last_seg.split('@').next().unwrap_or(last_seg);
+    if let Some(desc) = find_descendant_by_segment(registry.root(), last_seg, base_name) {
+        return Some(desc);
+    }
+    match base_name {
+        "IOResources" => return Some(Arc::clone(registry.io_resources_entry())),
+        "IODisplayWrangler" => return Some(Arc::clone(registry.io_resources_entry())),
+        "options" => {
+            if let Some(nv) = find_descendant_by_segment(registry.root(), "IODTNVRAM", "IODTNVRAM")
+            {
+                return Some(nv);
+            }
+            let opt_node = RegistryEntry::new("options", "IODTNVRAM", PropMap::new());
+            RegistryEntry::attach_child(registry.platform_expert_entry(), Arc::clone(&opt_node));
+            return Some(opt_node);
+        }
+        _ => {}
+    }
+    None
+}
+
 fn lookup_single_property(
     entry: &Arc<RegistryEntry>,
     prop_name: &str,
@@ -418,10 +492,9 @@ impl IokitMigServer {
                         String::from_utf8_lossy(&raw[..end]).into_owned()
                     }
                 } else {
-                    r.skip_ndr()?;
-                    read_mig_cstring(&mut r, 512)?
+                    read_mig_or_inline_path_512(body)?
                 };
-                let port_name = match resolve_entry_by_path(self.registry.root(), &path_str) {
+                let port_name = match resolve_entry_for_2809(&self.registry, &path_str) {
                     Some(ent) => task.ipc.lock().insert_send_right(ent.into_service_port())?,
                     None => PortName::NULL,
                 };
@@ -733,10 +806,23 @@ impl IokitMigServer {
                 Ok(Self::encode_single_port_complex_reply(req_hdr, pn, trail))
             })(),
 
-            // `2869`: `io_service_add_interest_notification_64`
-            2869 => (|| {
-                let iter = RegistryIterator::new(Vec::new());
-                let pn = task.ipc.lock().insert_send_right(iter.into_iterator_port())?;
+            // `2822` / `2869`: `io_service_add_interest_notification` / `io_service_add_interest_notification_64`
+            // (`_IORegisterForSystemPower` `"IOAppPowerStateInterest"` -> complex reply `2969` with non-null `io_object_t`)
+            2822 | 2869 => (|| {
+                if req_hdr.msgh_remote_port.raw() != 0 {
+                    let _ = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                }
+                if req_hdr.is_complex() {
+                    let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                    let dc = r.read_u32()?;
+                    if dc < 1 {
+                        return Err(KernReturn::MigTypeError);
+                    }
+                    let _wake_pd =
+                        MachPortDescriptorWire::decode(r.read_bytes(MachPortDescriptorWire::SIZE)?)?;
+                }
+                let notif_obj = RegistryIterator::new(Vec::new());
+                let pn = task.ipc.lock().insert_send_right(notif_obj.into_iterator_port())?;
                 Ok(Self::encode_single_port_complex_reply(req_hdr, pn, None))
             })(),
 

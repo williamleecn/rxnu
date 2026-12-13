@@ -487,7 +487,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             | SYS_POLL
             | SYS_POLL_NOCANCEL),
         ) => {
-            let (router, proc, existing_dl) = {
+            let (router, proc, cur_tid, existing_dl) = {
                 let mut g = GLOBAL_PREEMPT_SCHED.lock();
                 let Some(sched) = g.as_mut() else {
                     return SyscallAction::ReturnBsdError(Errno::Esrch.code());
@@ -500,6 +500,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 (
                     Arc::clone(&sched.router),
                     Arc::clone(&sched.tasks[cur].proc),
+                    sched.tasks[cur].tid,
                     sched.tasks[cur].io_wait_deadline_ns,
                 )
             };
@@ -524,7 +525,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                         }
                         return SyscallAction::ReturnToUser(ready);
                     }
-                    if proc.signals.lock().has_deliverable_signal() {
+                    if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
                         if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
                             let cur = sched.active_idx();
                             sched.tasks[cur].io_wait_deadline_ns = None;
@@ -672,7 +673,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         _ => {}
     }
 
-    let (router, proc, existing_dl) = {
+    let (router, proc, cur_tid, existing_dl) = {
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
         let Some(sched) = g.as_mut() else {
             return SyscallAction::ReturnBsdError(Errno::Esrch.code());
@@ -682,6 +683,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         (
             Arc::clone(&sched.router),
             Arc::clone(&sched.tasks[cur].proc),
+            sched.tasks[cur].tid,
             sched.tasks[cur].io_wait_deadline_ns,
         )
     };
@@ -689,8 +691,11 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     if matches!(decoded, XnuSyscall::UnixBsd(SYS_EXECVE)) {
         ap_preempt::drain_sibling_threads_before_exec(proc.pid);
     }
+    let disp_cpu = current_cpu_slot();
+    router.push_active_thread_on_cpu(disp_cpu, Arc::clone(&proc), cur_tid);
     let mut local = SyscallStats::default();
     let mut act = router.dispatch(&proc, frame, &mut local);
+    let _ = router.pop_active_thread_on_cpu(disp_cpu);
     use crate::syscall::{
         SYS_CLOSE, SYS_CLOSE_NOCANCEL, SYS_CONNECT, SYS_CONNECT_NOCANCEL, SYS_KEVENT64,
         SYS_KEVENT_ID, SYS_KEVENT_QOS, SYS_KILL, SYS_PTHREAD_KILL, SYS_PTRACE, SYS_SENDMSG,
@@ -745,11 +750,14 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                     if ready {
                         t.state = SchedProcState::Ready;
                     }
-                } else if is_stream_or_sig && (!is_mach_rcv || t.proc.signals.lock().has_deliverable_signal()) {
+                } else if is_stream_or_sig && (!is_mach_rcv || t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid)) {
                     if t.io_wait_deadline_ns.is_some() {
                         t.state = SchedProcState::Ready;
                     }
                 }
+            }
+            if matches!(decoded, XnuSyscall::UnixBsd(SYS_KILL | SYS_PTHREAD_KILL)) {
+                sched.wake_expired_sleepers(monotonic_ns());
             }
             sched.notify_idle_aps_if_ready();
         }
@@ -906,7 +914,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     ) && matches!(act, SyscallAction::ReturnBsdError(code) if code == Errno::Eagain.code())
         && proc.fds.lock().is_blocking_stream_fd(frame.arg0_rdi as i32)
     {
-        if proc.signals.lock().has_deliverable_signal() {
+        if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
             if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
                 let cur = sched.active_idx();
                 sched.tasks[cur].io_wait_deadline_ns = None;
@@ -922,6 +930,14 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 sched.tasks[cur].io_wait_deadline_ns = Some(eff_dl);
             }
             return suspend_or_short_spin_restart(frame, &proc, (eff_dl - now).min(15_000_000));
+        }
+    }
+
+    if matches!(decoded, XnuSyscall::UnixBsd(SYS_PTHREAD_KILL | SYS_KILL))
+        && matches!(act, SyscallAction::ReturnToUser(0))
+    {
+        if let Some(sig_act) = wait_sig::deliver_sync_self_signal_on_ok0(&proc, cur_tid, frame) {
+            act = sig_act;
         }
     }
 
@@ -943,7 +959,12 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 }
                 sched.tasks[cur].is_main_thread = true;
             }
-            if matches!(decoded, XnuSyscall::UnixBsd(SYS_EXECVE | crate::syscall::SYS_SIGRETURN)) {
+            if matches!(
+                decoded,
+                XnuSyscall::UnixBsd(
+                    SYS_EXECVE | crate::syscall::SYS_SIGRETURN | SYS_PTHREAD_KILL | SYS_KILL
+                )
+            ) {
                 new_ctx.rflags |= 0x200;
                 sched.tasks[cur].ctx = *new_ctx;
             }

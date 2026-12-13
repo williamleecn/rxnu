@@ -18,10 +18,12 @@ use rxnu_osserialize::{encode_binary, OsValue, PropMap};
 
 pub mod bus;
 pub mod consts;
+pub mod iopm_root_domain;
 pub mod user_client;
 
 pub use bus::*;
 pub use consts::RIO_KIT_ABI_FINGERPRINT;
+pub use iopm_root_domain::*;
 pub use user_client::*;
 
 /// Returns the built-in Darwin superclass chain for `class_name` (immediate parent first).
@@ -482,6 +484,9 @@ pub struct IoRegistry {
     resources: Arc<IrqSpinLock<BTreeSet<String>>>,
     io_resources_svc: Arc<IoResourcesService>,
     io_resources_entry: Arc<RegistryEntry>,
+    platform_expert_entry: Arc<RegistryEntry>,
+    pm_root_domain_svc: Arc<IoPmRootDomainService>,
+    pm_root_domain_entry: Arc<RegistryEntry>,
 }
 
 impl IoRegistry {
@@ -496,11 +501,27 @@ impl IoRegistry {
             "com.apple.kernel.iokit",
             Arc::clone(&io_resources_svc) as Arc<dyn ServiceInstance>,
         );
+        let platform_expert_svc = IoPlatformExpertService::new();
+        let platform_expert_entry = root.publish_named_child(
+            "AppleACPIPlatformExpert",
+            "com.apple.driver.AppleACPIPlatform",
+            platform_expert_svc as Arc<dyn ServiceInstance>,
+        );
+        let pm_root_domain_svc = IoPmRootDomainService::new();
+        let pm_root_domain_entry = platform_expert_entry.publish_named_child(
+            "IOPMrootDomain",
+            "com.apple.kernel.iokit",
+            Arc::clone(&pm_root_domain_svc) as Arc<dyn ServiceInstance>,
+        );
+        pm_root_domain_svc.bind_entry(&pm_root_domain_entry);
         Self {
             root,
             resources,
             io_resources_svc,
             io_resources_entry,
+            platform_expert_entry,
+            pm_root_domain_svc,
+            pm_root_domain_entry,
         }
     }
 
@@ -517,6 +538,24 @@ impl IoRegistry {
     #[inline]
     pub fn io_resources_entry(&self) -> &Arc<RegistryEntry> {
         &self.io_resources_entry
+    }
+
+    /// Returns the singleton `AppleACPIPlatformExpert` (`IOPlatformExpertDevice`) `RegistryEntry` under `Root`.
+    #[inline]
+    pub fn platform_expert_entry(&self) -> &Arc<RegistryEntry> {
+        &self.platform_expert_entry
+    }
+
+    /// Returns the singleton `IOPMrootDomain` `RegistryEntry` under `IOPlatformExpertDevice`.
+    #[inline]
+    pub fn pm_root_domain_entry(&self) -> &Arc<RegistryEntry> {
+        &self.pm_root_domain_entry
+    }
+
+    /// Returns the singleton `IoPmRootDomainService` backing `IOPMrootDomain`.
+    #[inline]
+    pub fn pm_root_domain_service(&self) -> &Arc<IoPmRootDomainService> {
+        &self.pm_root_domain_svc
     }
 
     /// Publishes an IOKit global boolean resource flag (e.g. `"WindowServer"` -> `true`)

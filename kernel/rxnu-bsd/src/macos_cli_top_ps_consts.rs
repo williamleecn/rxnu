@@ -39,12 +39,12 @@ pub const MIG_PROCESSOR_SET_INFO_ID: i32 = 4009;
 /// `xnu/osfmk/mach/processor_set.defs`: `processor_set_tasks_with_flavor` (`MIG 4010`).
 pub const MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR_ID: i32 = 4010;
 
+/// Mach Trap `#44`: `task_name_for_pid(target_tport, pid, &tn)`.
+pub const MACH_TRAP_TASK_NAME_FOR_PID_NUM: u32 = 44;
 /// Mach Trap `#45`: `task_for_pid(target_tport, pid, &t)`.
 pub const MACH_TRAP_TASK_FOR_PID_NUM: u32 = 45;
-/// Mach Trap `#46`: `task_name_for_pid(target_tport, pid, &tn)`.
-pub const MACH_TRAP_TASK_NAME_FOR_PID_NUM: u32 = 46;
-/// Mach Trap `#47`: `pid_for_task(t, &pid)`.
-pub const MACH_TRAP_PID_FOR_TASK_NUM: u32 = 47;
+/// Mach Trap `#46`: `pid_for_task(t, &pid)`.
+pub const MACH_TRAP_PID_FOR_TASK_NUM: u32 = 46;
 
 /// `processor_set_tasks_with_flavor` (`MIG 4010`) `mach_task_flavor_t` values (`mach/mach_types.h`).
 pub const TASK_FLAVOR_CONTROL: u32 = 0;

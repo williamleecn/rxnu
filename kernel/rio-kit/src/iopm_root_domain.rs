@@ -1,0 +1,429 @@
+//! Built-in Darwin `IOPlatformExpertDevice` & `IOPMrootDomain` (`IORegisterForSystemPower`)
+//! services and `RootDomainUserClient` / `IOPMrootDomainUserClient` (`selectors 0..=32`).
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::{Arc, Weak};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE;
+use rxnu_hal::mm::{alloc_frame, PhysFrame, KERNEL_PMAP, PAGE_SIZE};
+use rxnu_hal::sync::IrqSpinLock;
+use rxnu_mach::{IpcPort, KernReturn};
+use rxnu_osserialize::{OsValue, PropMap};
+
+use crate::{
+    CountSpec, MemCacheMode, MethodArgs, MethodSpec, RegistryEntry, ServiceInstance,
+    SharedMemGrant, SizeSpec, TaskCredentials, UserClient,
+};
+
+/// Darwin `IOPMLibDefs.h` external method selectors (`0..=32`) for `RootDomainUserClient`.
+pub const K_PM_SET_AGGRESSIVENESS: u32 = 0;
+pub const K_PM_GET_AGGRESSIVENESS: u32 = 1;
+pub const K_PM_SLEEP_SYSTEM: u32 = 2;
+pub const K_PM_ALLOW_POWER_CHANGE: u32 = 3;
+pub const K_PM_CANCEL_POWER_CHANGE: u32 = 4;
+pub const K_PM_SHUTDOWN_SYSTEM: u32 = 5;
+pub const K_PM_RESTART_SYSTEM: u32 = 6;
+pub const K_PM_SLEEP_SYSTEM_OPTIONS: u32 = 7;
+pub const K_PM_SET_MAINTENANCE_WAKE_CALENDAR: u32 = 8;
+pub const K_PM_SET_USER_ASSERTION_LEVELS: u32 = 9;
+pub const K_PM_ACTIVITY_TICKLE: u32 = 10;
+pub const K_PM_GET_SYSTEM_SLEEP_TYPE: u32 = 11;
+pub const K_PM_SET_CLAMSHELL_SLEEP_STATE: u32 = 12;
+pub const K_PM_SLEEP_WAKE_WATCHDOG_ENABLE: u32 = 13;
+pub const K_PM_SLEEP_WAKE_DEBUG_TRIG: u32 = 14;
+pub const K_PM_SET_DISPLAY_POWER_ON: u32 = 15;
+
+/// Default `kIOPMSleepTypeNormalSleep` (`1`) returned by `kPMGetSystemSleepType`.
+pub const K_IOPM_SLEEP_TYPE_NORMAL_SLEEP: u32 = 1;
+const SYNTHETIC_IOPM_SHMEM_PA: u64 = 0x7F00_0000;
+
+const fn pm_method(selector: u32) -> MethodSpec {
+    MethodSpec {
+        selector,
+        scalar_in: CountSpec::Any,
+        struct_in: SizeSpec::Any,
+        scalar_out: CountSpec::Any,
+        struct_out: SizeSpec::Any,
+        allow_async: true,
+    }
+}
+
+static IOPM_ROOT_DOMAIN_METHODS: [MethodSpec; 33] = [
+    pm_method(0), pm_method(1), pm_method(2), pm_method(3), pm_method(4), pm_method(5),
+    pm_method(6), pm_method(7), pm_method(8), pm_method(9), pm_method(10), pm_method(11),
+    pm_method(12), pm_method(13), pm_method(14), pm_method(15), pm_method(16), pm_method(17),
+    pm_method(18), pm_method(19), pm_method(20), pm_method(21), pm_method(22), pm_method(23),
+    pm_method(24), pm_method(25), pm_method(26), pm_method(27), pm_method(28), pm_method(29),
+    pm_method(30), pm_method(31), pm_method(32),
+];
+
+/// Root platform node (`AppleACPIPlatformExpert` / `IOPlatformExpertDevice`) parenting `IOPMrootDomain`.
+pub struct IoPlatformExpertService {
+    custom_props: IrqSpinLock<BTreeMap<String, OsValue>>,
+}
+
+impl IoPlatformExpertService {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            custom_props: IrqSpinLock::new(BTreeMap::new()),
+        })
+    }
+}
+
+impl Default for IoPlatformExpertService {
+    fn default() -> Self {
+        Self {
+            custom_props: IrqSpinLock::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl ServiceInstance for IoPlatformExpertService {
+    fn class_name(&self) -> &'static str {
+        "IOPlatformExpertDevice"
+    }
+
+    fn superclasses(&self) -> &'static [&'static str] {
+        &["IOPlatformExpert", "IOService"]
+    }
+
+    fn export_properties(&self, out: &mut PropMap) {
+        out.insert("IOName", OsValue::string("IOPlatformExpertDevice"));
+        out.insert(
+            "IOPlatformUUID",
+            OsValue::string("00000000-0000-1000-8000-52584E553031"),
+        );
+        out.insert("IOPlatformSerialNumber", OsValue::string("RXNU1520X86"));
+        out.insert("manufacturer", OsValue::Data(b"Apple Inc.\0".to_vec()));
+        out.insert("model", OsValue::Data(b"MacBookPro16,1\0".to_vec()));
+        out.insert(
+            "board-id",
+            OsValue::Data(b"Mac-E1008331FDC96864\0".to_vec()),
+        );
+        for (k, v) in self.custom_props.lock().iter() {
+            out.insert(k, v.clone());
+        }
+    }
+
+    fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        let OsValue::Dict(entries) = props else {
+            return Err(KernReturn::IoBadArgument);
+        };
+        let mut g = self.custom_props.lock();
+        for (k, v) in entries {
+            g.insert(k.clone(), v.clone());
+        }
+        Ok(())
+    }
+}
+
+struct PmRootState {
+    aggressiveness: BTreeMap<u64, u64>,
+    custom_props: BTreeMap<String, OsValue>,
+    notify_ports: Vec<(u32, Arc<IpcPort>, u64)>,
+    shmem_frame: Option<PhysFrame>,
+    shmem_pa: u64,
+}
+
+impl PmRootState {
+    fn new() -> Self {
+        Self {
+            aggressiveness: BTreeMap::new(),
+            custom_props: BTreeMap::new(),
+            notify_ports: Vec::new(),
+            shmem_frame: None,
+            shmem_pa: 0,
+        }
+    }
+
+    fn ensure_shmem_pa(&mut self) -> u64 {
+        if self.shmem_pa != 0 {
+            return self.shmem_pa;
+        }
+        if let Ok(frame) = alloc_frame() {
+            let zero = [0u8; PAGE_SIZE];
+            let kva = PHYS_DIRECT_MAP_BASE + frame.phys_addr();
+            let _ = KERNEL_PMAP.copy_to_mapped_vaddr(kva, &zero);
+            let pa = frame.phys_addr();
+            self.shmem_frame = Some(frame);
+            self.shmem_pa = pa;
+            pa
+        } else {
+            self.shmem_pa = SYNTHETIC_IOPM_SHMEM_PA;
+            SYNTHETIC_IOPM_SHMEM_PA
+        }
+    }
+}
+
+struct PmRootCore {
+    self_entry: IrqSpinLock<Weak<RegistryEntry>>,
+    sleep_type: AtomicU32,
+    assertion_levels: AtomicU32,
+    display_power_on: AtomicU32,
+    allow_power_changes: AtomicU64,
+    cancel_power_changes: AtomicU64,
+    activity_tickles: AtomicU64,
+    last_power_change_ref: AtomicU64,
+    open_clients: AtomicU64,
+    state: IrqSpinLock<PmRootState>,
+}
+
+/// Singleton Darwin `IOPMrootDomain` service backing `IORegisterForSystemPower`,
+/// `IOPMFindPowerManagement`, `IOAllowPowerChange`, `IOCancelPowerChange`, and `WindowServer` power assertions.
+pub struct IoPmRootDomainService {
+    core: Arc<PmRootCore>,
+}
+
+impl IoPmRootDomainService {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            core: Arc::new(PmRootCore {
+                self_entry: IrqSpinLock::new(Weak::new()),
+                sleep_type: AtomicU32::new(K_IOPM_SLEEP_TYPE_NORMAL_SLEEP),
+                assertion_levels: AtomicU32::new(0),
+                display_power_on: AtomicU32::new(1),
+                allow_power_changes: AtomicU64::new(0),
+                cancel_power_changes: AtomicU64::new(0),
+                activity_tickles: AtomicU64::new(0),
+                last_power_change_ref: AtomicU64::new(0),
+                open_clients: AtomicU64::new(0),
+                state: IrqSpinLock::new(PmRootState::new()),
+            }),
+        })
+    }
+
+    pub fn bind_entry(&self, entry: &Arc<RegistryEntry>) {
+        *self.core.self_entry.lock() = Arc::downgrade(entry);
+    }
+
+    pub fn service_entry(&self) -> Option<Arc<RegistryEntry>> {
+        self.core.self_entry.lock().upgrade()
+    }
+
+    #[inline]
+    pub fn allow_power_change_count(&self) -> u64 {
+        self.core.allow_power_changes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn cancel_power_change_count(&self) -> u64 {
+        self.core.cancel_power_changes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn activity_tickle_count(&self) -> u64 {
+        self.core.activity_tickles.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn last_power_change_ref(&self) -> u64 {
+        self.core.last_power_change_ref.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn open_client_count(&self) -> u64 {
+        self.core.open_clients.load(Ordering::Acquire)
+    }
+}
+
+impl ServiceInstance for IoPmRootDomainService {
+    fn class_name(&self) -> &'static str {
+        "IOPMrootDomain"
+    }
+
+    fn superclasses(&self) -> &'static [&'static str] {
+        &["IOService"]
+    }
+
+    fn export_properties(&self, out: &mut PropMap) {
+        out.insert("IOName", OsValue::string("IOPMrootDomain"));
+        out.insert("IOUserClientClass", OsValue::string("RootDomainUserClient"));
+        out.insert("IOSleepSupported", OsValue::Bool(true));
+        out.insert(
+            "IOPMSystemSleepType",
+            OsValue::u32(self.core.sleep_type.load(Ordering::Acquire)),
+        );
+        out.insert("System Capabilities", OsValue::u32(0x0000_801F));
+        out.insert("Wake Type", OsValue::string("UserActivity Assertion"));
+        out.insert("Wake Reason", OsValue::string("EC.PowerButton (User)"));
+        out.insert(
+            "IOPowerManagement",
+            OsValue::Dict(vec![
+                ("CurrentPowerState".to_string(), OsValue::u32(4)),
+                ("MaxPowerState".to_string(), OsValue::u32(4)),
+                ("DevicePowerState".to_string(), OsValue::u32(4)),
+            ]),
+        );
+        for (k, v) in self.core.state.lock().custom_props.iter() {
+            out.insert(k, v.clone());
+        }
+    }
+
+    fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        let OsValue::Dict(entries) = props else {
+            return Err(KernReturn::IoBadArgument);
+        };
+        let mut st = self.core.state.lock();
+        for (k, v) in entries {
+            st.custom_props.insert(k.clone(), v.clone());
+        }
+        Ok(())
+    }
+
+    /// Permits ANY `connect_type` (`0`, `1`, `3`, etc.) and ANY caller UID (`0` root, `88` `_windowserver`,
+    /// `securityd`, unprivileged daemons) so `IORegisterForSystemPower` and `IOPMFindPowerManagement` always succeed.
+    fn new_user_client(
+        &self,
+        _creds: &TaskCredentials,
+        connect_type: u32,
+        _init_props: Option<&OsValue>,
+    ) -> Result<Arc<dyn UserClient>, KernReturn> {
+        self.core.open_clients.fetch_add(1, Ordering::AcqRel);
+        Ok(Arc::new(IoPmRootDomainUserClient {
+            core: Arc::clone(&self.core),
+            connect_type,
+        }))
+    }
+}
+
+/// `RootDomainUserClient` / `IOPMrootDomainUserClient` servicing `selectors 0..=32` and shared power-state memory.
+pub struct IoPmRootDomainUserClient {
+    core: Arc<PmRootCore>,
+    connect_type: u32,
+}
+
+/// Type alias matching Apple's `IOPMrootDomainUserClient` naming.
+pub type IOPMrootDomainUserClient = IoPmRootDomainUserClient;
+/// Type alias matching Apple's XNU `RootDomainUserClient` C++ class name.
+pub type RootDomainUserClient = IoPmRootDomainUserClient;
+
+impl IoPmRootDomainUserClient {
+    #[inline]
+    pub fn connect_type(&self) -> u32 {
+        self.connect_type
+    }
+}
+
+impl UserClient for IoPmRootDomainUserClient {
+    fn client_class_name(&self) -> &'static str {
+        "RootDomainUserClient"
+    }
+
+    fn method_table(&self) -> &'static [MethodSpec] {
+        &IOPM_ROOT_DOMAIN_METHODS
+    }
+
+    fn service_entry(&self) -> Option<Arc<RegistryEntry>> {
+        self.core.self_entry.lock().upgrade()
+    }
+
+    fn call_sync(&self, selector: u32, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
+        match selector {
+            K_PM_SET_AGGRESSIVENESS => {
+                let factor = args.scalars_in.first().copied().unwrap_or(0);
+                let level = args.scalars_in.get(1).copied().unwrap_or(0);
+                self.core.state.lock().aggressiveness.insert(factor, level);
+                args.scalars_out.push(0);
+                Ok(())
+            }
+            K_PM_GET_AGGRESSIVENESS => {
+                let factor = args.scalars_in.first().copied().unwrap_or(0);
+                let val = self
+                    .core
+                    .state
+                    .lock()
+                    .aggressiveness
+                    .get(&factor)
+                    .copied()
+                    .unwrap_or(0);
+                args.scalars_out.push(val);
+                Ok(())
+            }
+            K_PM_ALLOW_POWER_CHANGE => {
+                if let Some(&refcon) = args.scalars_in.first() {
+                    self.core.last_power_change_ref.store(refcon, Ordering::Release);
+                }
+                self.core.allow_power_changes.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            K_PM_CANCEL_POWER_CHANGE => {
+                if let Some(&refcon) = args.scalars_in.first() {
+                    self.core.last_power_change_ref.store(refcon, Ordering::Release);
+                }
+                self.core.cancel_power_changes.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            K_PM_SET_USER_ASSERTION_LEVELS => {
+                let lv = args.scalars_in.first().copied().unwrap_or(0) as u32;
+                self.core.assertion_levels.store(lv, Ordering::Release);
+                Ok(())
+            }
+            K_PM_ACTIVITY_TICKLE => {
+                self.core.activity_tickles.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            K_PM_GET_SYSTEM_SLEEP_TYPE => {
+                args.scalars_out
+                    .push(self.core.sleep_type.load(Ordering::Acquire) as u64);
+                Ok(())
+            }
+            K_PM_SET_DISPLAY_POWER_ON => {
+                let on = args.scalars_in.first().copied().unwrap_or(1) as u32;
+                self.core.display_power_on.store(on, Ordering::Release);
+                Ok(())
+            }
+            K_PM_SLEEP_SYSTEM
+            | K_PM_SHUTDOWN_SYSTEM
+            | K_PM_RESTART_SYSTEM
+            | K_PM_SLEEP_SYSTEM_OPTIONS
+            | K_PM_SET_MAINTENANCE_WAKE_CALENDAR
+            | K_PM_SET_CLAMSHELL_SLEEP_STATE
+            | K_PM_SLEEP_WAKE_WATCHDOG_ENABLE
+            | K_PM_SLEEP_WAKE_DEBUG_TRIG
+            | 16..=32 => Ok(()),
+            _ => Err(KernReturn::IoUnsupported),
+        }
+    }
+
+    fn client_memory_for_type(
+        &self,
+        _memory_type: u32,
+        _flags: u32,
+    ) -> Result<SharedMemGrant, KernReturn> {
+        let pa = self.core.state.lock().ensure_shmem_pa();
+        Ok(SharedMemGrant::new(vec![pa], true))
+    }
+
+    fn client_memory_attrs(&self, _memory_type: u32) -> (MemCacheMode, usize, usize) {
+        (MemCacheMode::WriteBack, 0, 0)
+    }
+
+    fn register_notification_port_arc(
+        &self,
+        notify_type: u32,
+        port: Arc<IpcPort>,
+        refcon: u64,
+    ) -> Result<(), KernReturn> {
+        self.core
+            .state
+            .lock()
+            .notify_ports
+            .push((notify_type, port, refcon));
+        Ok(())
+    }
+
+    fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        let OsValue::Dict(entries) = props else {
+            return Err(KernReturn::IoBadArgument);
+        };
+        let mut st = self.core.state.lock();
+        for (k, v) in entries {
+            st.custom_props.insert(k.clone(), v.clone());
+        }
+        Ok(())
+    }
+}

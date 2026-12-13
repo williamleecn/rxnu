@@ -51,6 +51,7 @@ pub mod client_wire;
 mod connect_mig;
 pub mod consts;
 mod core_mach_mig;
+mod dirhelper_xpc_mig;
 pub mod exc_mig;
 mod host_pset_mig;
 mod launchd_mach_mig;

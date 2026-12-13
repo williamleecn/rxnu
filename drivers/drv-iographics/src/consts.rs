@@ -8,8 +8,12 @@
 
 /// Exclusive WindowServer connection (`IOFramebufferUserClient`).
 pub const K_IOFB_SERVER_CONNECT_TYPE: u32 = 0;
-/// Read-only shared observer connection (`IOFramebufferSharedUserClient`).
+/// Shared observer connection (`IOFramebufferSharedUserClient`, legacy type `1`).
 pub const K_IOFB_SHARED_CONNECT_TYPE: u32 = 1;
+/// Diagnostic / parameter connection (`connect_type = 2`).
+pub const K_IOFB_DIAGNOSE_CONNECT_TYPE: u32 = 2;
+/// Darwin `WindowServer` / `CoreDisplay` shared cursor `StdFBShmem_t` connection (`connect_type = 3`).
+pub const K_IOFB_SHARED_CONNECT_TYPE_V3: u32 = 3;
 
 /// System VRAM aperture (`kIOFBSystemAperture`).
 pub const K_IOFB_SYSTEM_APERTURE: u32 = 0;
@@ -48,6 +52,8 @@ pub const K_IOFB_EXT_WS_START: u32 = 20;
 pub const K_IOFB_EXT_SET_HIBERNATE_GAMMA_TABLE: u32 = 20;
 pub const K_IOFB_EXT_END_CONNECTION_CHANGE: u32 = 21;
 pub const K_IOFB_EXT_PROCESS_CONNECT_CHANGE: u32 = 22;
+pub const K_IOFB_EXT_REQUEST_PROBE: u32 = 23;
+pub const K_IOFB_EXT_SET_ATTRIBUTE_FOR_INDEX: u32 = 24;
 pub const K_IOFB_EXT_SET_HIBERNATE_GAMMA_TABLE_DARWIN24: u32 = 25;
 
 // ============================================================================
@@ -71,6 +77,7 @@ pub const K_IOFB_VBL_NOTIFY_ID: i32 = K_OS_NOTIFICATION_MESSAGE_ID;
 pub const K_IOFB_DISPLAY_MODE_ALIAS_MASK: u32 = 0x4000_0000;
 pub const K_IOFB_CURSOR_VERSION_2: u32 = 2;
 pub const K_IOFB_CURSOR_VERSION_3: u32 = 3;
+pub const K_IOFB_CURSOR_VERSION_4: u32 = 4;
 pub const K_IOFB_DEFAULT_CURSOR_FRAMES: usize = 4;
 pub const K_IOFB_MAX_CURSOR_FRAMES: usize = 32;
 pub const K_IOFB_MAX_CURSOR_DIM: u32 = 256;
@@ -117,6 +124,11 @@ pub const K_IO_ATTR_VRR: u32 = fourcc(b"vrr?");
 pub const K_IO_ATTR_FLGS: u32 = fourcc(b"flgs");
 pub const K_IO_ATTR_DPLY: u32 = fourcc(b"dply");
 pub const K_IO_ATTR_PWRD: u32 = fourcc(b"pwrd");
+pub const K_IO_ATTR_PWRS: u32 = fourcc(b"pwrs");
+pub const K_IO_ATTR_CLMS: u32 = fourcc(b"clms");
+pub const K_IO_ATTR_VBLM: u32 = fourcc(b"vblm");
+pub const K_IO_ATTR_CMOD: u32 = fourcc(b"cmod");
+pub const K_IO_ATTR_HDCP: u32 = fourcc(b"hdcp");
 
 // ============================================================================
 // Exact macOS 15.2 ABI Wire Struct Sizes & StdFBShmem_t C-Struct Offsets
@@ -267,6 +279,8 @@ pub const K_IOHID_PARAM_CONNECT_TYPE: u32 = 0;
 pub const K_IOHID_SERVER_CONNECT_TYPE: u32 = 1;
 /// Backwards-compatible alias for `K_IOHID_SERVER_CONNECT_TYPE` (`1`).
 pub const K_IOHID_USER_CONNECT_TYPE: u32 = K_IOHID_SERVER_CONNECT_TYPE;
+/// `kIOHIDQueueConnectType = 2`.
+pub const K_IOHID_QUEUE_CONNECT_TYPE: u32 = 2;
 /// `kIOHIDEventSystemConnectType = 3` (`hidd` / `SkyLight` `IOHIDEventSystem` connection).
 pub const K_IOHID_EVENT_SYSTEM_CONNECT_TYPE: u32 = 3;
 

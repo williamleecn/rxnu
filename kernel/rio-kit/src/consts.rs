@@ -11,6 +11,36 @@ pub(crate) const PAGE_SIZE_BYTES: usize = 4096;
 
 /// Built-in Darwin IOKit class inheritance chains (ordered from immediate superclass to `OSObject`).
 pub(crate) const BUILTIN_CLASS_SUPERCLASSES: &[(&str, &[&str])] = &[
+    // Power Management & Platform Expert (`IOPMrootDomain` / `IORegisterForSystemPower`)
+    ("IOPMrootDomain", &["IOService", "IORegistryEntry", "OSObject"]),
+    (
+        "RootDomainUserClient",
+        &["IOUserClient", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "IOPMrootDomainUserClient",
+        &["RootDomainUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "AppleACPIPlatformExpert",
+        &[
+            "IOACPIPlatformExpert",
+            "IOPlatformExpert",
+            "IOPlatformExpertDevice",
+            "IOService",
+            "IORegistryEntry",
+            "OSObject",
+        ],
+    ),
+    (
+        "IOACPIPlatformExpert",
+        &["IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    ("IOPlatformExpert", &["IOService", "IORegistryEntry", "OSObject"]),
+    (
+        "IOPlatformExpertDevice",
+        &["IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"],
+    ),
     // Graphics / Display / Framebuffer hierarchy (`IOGraphicsFamily` / `AppleIntelGraphics`)
     (
         "AppleIntelFramebuffer",

@@ -112,6 +112,7 @@ impl XnuSyscallRouter {
 
                 crate::sandbox::check_posix_spawn_allowed(proc, &exec_path)?;
                 let child_pid = proc.vfs.alloc_child_pid();
+                proc.vfs.bsm_audit.inherit_on_fork(proc.pid, child_pid);
                 let cur_euid = proc.euid.load(Ordering::Acquire);
                 let child = if is_iso_cr3 {
                     BsdProcess::spawn_isolated_cr3_with_ppid(
@@ -156,6 +157,7 @@ impl XnuSyscallRouter {
                     owned_envp.iter().map(|s| s.as_str()).collect()
                 };
                 let launch = child.execve_from_vfs(&exec_path, &argv_refs, &envp_refs)?;
+                self.mig_server_ref().register_task(&child.task);
 
                 stats.spawned_children += 1;
                 self.push_active_process(Arc::clone(&child));

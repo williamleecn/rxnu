@@ -250,6 +250,10 @@ impl ServiceInstance for IoAcceleratorService {
         self.core.backend.extra_properties(out);
     }
 
+    fn set_properties(&self, _creds: &TaskCredentials, _props: &OsValue) -> Result<(), KernReturn> {
+        Ok(())
+    }
+
     fn new_user_client(
         &self,
         _creds: &TaskCredentials,

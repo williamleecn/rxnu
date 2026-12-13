@@ -2,8 +2,8 @@
 //! (`MIG 200` `host_info`, `MIG 204` `host_processor_info`, `MIG 213` `processor_set_default`,
 //! `MIG 216` `host_statistics`, `MIG 219` `host_statistics64`, `MIG 407` `host_processors`,
 //! `MIG 419` `host_processor_sets`, `MIG 420` `host_processor_set_priv`, `MIG 4000` `processor_set_statistics`,
-//! `MIG 4005` `processor_set_tasks`, `MIG 4006` `processor_set_threads`, `MIG 4009` `processor_set_info`,
-//! `MIG 4010` `processor_set_tasks_with_flavor`) powering unmodified Apple `/usr/bin/hostinfo`,
+//! `MIG 4004/4005` `processor_set_tasks`, `MIG 4006` `processor_set_threads`, `MIG 4009` `processor_set_info`,
+//! `MIG 4008/4010` `processor_set_tasks_with_flavor`) powering unmodified Apple `/usr/bin/hostinfo`,
 //! `/usr/bin/vm_stat`, `/usr/bin/top`, and `libsystem_info.dylib`.
 
 use super::*;
@@ -366,8 +366,12 @@ impl IokitMigServer {
         Ok(Self::encode_simple_word_array_reply(req_hdr, &vals[..n]))
     }
 
-    /// `MIG 4005` / `MIG 4010`: `processor_set_tasks` / `processor_set_tasks_with_flavor`
-    /// Allows non-root callers when `MIG 4010` requests `TASK_FLAVOR_INSPECT (2)` or `TASK_FLAVOR_NAME (3)`.
+    /// `MIG 4004`/`4005` (`processor_set_tasks`) & `MIG 4008`/`4010` (`processor_set_tasks_with_flavor`):
+    /// - Root returns all registered live tasks for all flavors (`0..=3`).
+    /// - Non-root on `with_flavor` (`4008`/`4010`) permits `flavor = 1..=3`:
+    ///   - `TASK_FLAVOR_READ (1)`: filters returned task ports to caller-UID tasks.
+    ///   - `TASK_FLAVOR_INSPECT (2)` / `TASK_FLAVOR_NAME (3)`: returns all registered live tasks.
+    ///   - `TASK_FLAVOR_CONTROL (0)` (or unflavored `4004`/`4005`): returns `KernReturn::NoAccess`.
     pub(super) fn srv_4005_processor_set_tasks(
         &self,
         caller: &MachTaskContext,
@@ -375,7 +379,13 @@ impl IokitMigServer {
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
         let is_root = caller.uid == 0 || caller.effective_uid() == 0;
-        if req_hdr.msgh_id == MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR {
+        let is_with_flavor = matches!(
+            req_hdr.msgh_id,
+            4008 | MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR
+        );
+        let mut filter_caller_uid_only = false;
+
+        if is_with_flavor {
             let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
             let flavor = if r.remaining() >= 12 {
                 r.skip_ndr()?;
@@ -386,18 +396,36 @@ impl IokitMigServer {
             if flavor > 3 {
                 return Err(KernReturn::InvalidArgument);
             }
-            if !is_root && !matches!(flavor, 2 | 3) {
-                return Err(KernReturn::NoAccess);
+            if !is_root {
+                match flavor {
+                    1 => filter_caller_uid_only = true,
+                    2 | 3 => {}
+                    _ => return Err(KernReturn::NoAccess),
+                }
             }
         } else if !is_root {
             return Err(KernReturn::NoAccess);
         }
 
+        let caller_euid = caller.effective_uid();
         let entries: Vec<(u32, u32)> = {
             let mut g = self.tasks_by_pid.lock();
             g.retain(|_, w| w.strong_count() > 0);
             g.values()
-                .filter_map(|w| w.upgrade().map(|t| (t.pid, t.uid)))
+                .filter_map(|w| {
+                    w.upgrade().and_then(|t| {
+                        let t_euid = t.effective_uid();
+                        if filter_caller_uid_only
+                            && t.uid != caller.uid
+                            && t_euid != caller_euid
+                            && t.pid != caller.pid
+                        {
+                            None
+                        } else {
+                            Some((t.pid, t.uid))
+                        }
+                    })
+                })
                 .collect()
         };
         let mut ports = Vec::with_capacity(entries.len().max(1));

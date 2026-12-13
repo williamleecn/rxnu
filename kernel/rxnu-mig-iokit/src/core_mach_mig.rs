@@ -94,23 +94,13 @@ impl IokitMigServer {
     }
 
     pub(super) fn srv_202_host_page_size(&self, req_hdr: &MachMsgHeaderWire) -> Result<Vec<u8>, KernReturn> {
-        let mut out = Vec::with_capacity(40);
-        MachMsgHeaderWire {
-            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
-            msgh_size: 0,
-            msgh_remote_port: req_hdr.msgh_local_port,
-            msgh_local_port: PortName::NULL,
-            msgh_voucher_port: 0,
-            msgh_id: req_hdr.msgh_id.wrapping_add(100),
-        }
-        .encode(&mut out);
-        out.extend_from_slice(&NDR_RECORD_X86_64);
-        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-        out.extend_from_slice(&4096u32.to_le_bytes());
-        finalize_mach_msg_size(&mut out);
-        Ok(out)
+        Ok(Self::encode_single_u32_reply(req_hdr, 4096))
     }
 
+    /// `MIG 3201`: handles both `libsystem_kernel` `_kernelrpc_mach_port_type_mig(task, name, &ptype)`
+    /// (when `arg0` is a `PortName` / `0` / `DEAD`) AND direct `mach_port_allocate(task, right, &name)`
+    /// (when `arg0` is `MACH_PORT_RIGHT_RECEIVE = 1`, `MACH_PORT_RIGHT_PORT_SET = 3`, or `DEAD_NAME = 4`,
+    /// all of which have `PortName(arg0).slot_index().is_none()` since valid `PortName`s are `>= 0x107`).
     pub(super) fn srv_3206_mach_port_type(
         &self,
         task: &MachTaskContext,
@@ -119,23 +109,17 @@ impl IokitMigServer {
     ) -> Result<Vec<u8>, KernReturn> {
         let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
         r.skip_ndr()?;
-        let pname = PortName(r.read_u32()?);
-        let ptype = task.ipc.lock().port_type_mask(pname).unwrap_or(0);
-        let mut out = Vec::with_capacity(40);
-        MachMsgHeaderWire {
-            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
-            msgh_size: 0,
-            msgh_remote_port: req_hdr.msgh_local_port,
-            msgh_local_port: PortName::NULL,
-            msgh_voucher_port: 0,
-            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        let arg0 = r.read_u32()?;
+        if PortName(arg0).slot_index().is_none() && matches!(arg0, 1 | 3 | 4) {
+            let p = if arg0 == rxnu_mach::MACH_PORT_RIGHT_PORT_SET {
+                task.ipc.lock().allocate_port_set()
+            } else {
+                task.ipc.lock().allocate_receive_port()
+            };
+            return Ok(Self::encode_single_u32_reply(req_hdr, p.raw()));
         }
-        .encode(&mut out);
-        out.extend_from_slice(&NDR_RECORD_X86_64);
-        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-        out.extend_from_slice(&ptype.to_le_bytes());
-        finalize_mach_msg_size(&mut out);
-        Ok(out)
+        let ptype = task.ipc.lock().port_type_mask(PortName(arg0)).unwrap_or(0);
+        Ok(Self::encode_single_u32_reply(req_hdr, ptype))
     }
 
     pub(super) fn srv_3218_mach_port_get_attributes(
@@ -289,6 +273,10 @@ impl IokitMigServer {
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
 
+    /// `MIG 3603` (`thread_info` / `thread_get_state`) & `MIG 3612` (`thread_info` on macOS 15.2):
+    /// Populates `THREAD_BASIC_INFO (3)` (`10` words = `40` bytes) and `THREAD_EXTENDED_INFO (4 | 5)` /
+    /// `THREAD_IDENTIFIER_INFO (4, cnt=6)` on both `3603` and `3612` while preserving `cnt >= 42`
+    /// `x86_THREAD_STATE64` / `x86_FLOAT_STATE64` / `x86_AVX_STATE64` replies on `3603`.
     pub(super) fn srv_3612_thread_info_or_state(
         &self,
         caller: &MachTaskContext,
@@ -300,7 +288,11 @@ impl IokitMigServer {
         let flavor = r.read_u32().unwrap_or(0);
         let cnt = (r.read_u32().unwrap_or(32) as usize).min(144);
         let mut words = alloc::vec![0u32; cnt];
-        if req_hdr.msgh_id == MIG_THREAD_INFO {
+        let is_x86_thread_state = req_hdr.msgh_id == MIG_THREAD_GET_STATE && cnt >= 42;
+
+        if !is_x86_thread_state
+            && matches!(req_hdr.msgh_id, MIG_THREAD_GET_STATE | MIG_THREAD_INFO)
+        {
             let tid = caller
                 .ipc
                 .lock()
@@ -313,13 +305,26 @@ impl IokitMigServer {
                 .unwrap_or(((caller.pid as u64) << 16) | 1);
             match flavor {
                 3 if cnt >= 10 => {
-                    // `THREAD_BASIC_INFO` (10 words)
+                    // `THREAD_BASIC_INFO` (10 words = 40 bytes)
                     words[1] = 5_000;
                     words[3] = 2_000;
                     words[4] = 15;
                     words[5] = 1;
                     words[6] = 1; // TH_STATE_RUNNING
                     words.truncate(10);
+                }
+                4 if cnt >= 16 => {
+                    // `THREAD_EXTENDED_INFO` requested via flavor `4`
+                    let out_cnt = cnt.min(28);
+                    words[0] = 5_000_000;
+                    words[2] = 2_000_000;
+                    words[4] = 15;
+                    words[5] = 1;
+                    words[6] = 1; // TH_STATE_RUNNING
+                    words[9] = 31;
+                    words[10] = 31;
+                    words[11] = 63;
+                    words.truncate(out_cnt);
                 }
                 4 if cnt >= 6 => {
                     // `THREAD_IDENTIFIER_INFO` (6 words)
@@ -368,21 +373,7 @@ impl IokitMigServer {
             0xFFF,
             rxnu_mach::vm::VmProt::RW,
         )?;
-        let mut out = Vec::with_capacity(48);
-        MachMsgHeaderWire {
-            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
-            msgh_size: 0,
-            msgh_remote_port: req_hdr.msgh_local_port,
-            msgh_local_port: PortName::NULL,
-            msgh_voucher_port: 0,
-            msgh_id: req_hdr.msgh_id.wrapping_add(100),
-        }
-        .encode(&mut out);
-        out.extend_from_slice(&NDR_RECORD_X86_64);
-        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-        out.extend_from_slice(&out_va.to_le_bytes());
-        finalize_mach_msg_size(&mut out);
-        Ok(out)
+        Ok(Self::encode_single_u64_reply(req_hdr, out_va))
     }
 
     pub(super) fn srv_4801_mach_vm_deallocate(
@@ -522,21 +513,7 @@ impl IokitMigServer {
                 prot,
             )?
         };
-        let mut out = Vec::with_capacity(48);
-        MachMsgHeaderWire {
-            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
-            msgh_size: 0,
-            msgh_remote_port: req_hdr.msgh_local_port,
-            msgh_local_port: PortName::NULL,
-            msgh_voucher_port: 0,
-            msgh_id: req_hdr.msgh_id.wrapping_add(100),
-        }
-        .encode(&mut out);
-        out.extend_from_slice(&NDR_RECORD_X86_64);
-        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-        out.extend_from_slice(&out_va.to_le_bytes());
-        finalize_mach_msg_size(&mut out);
-        Ok(out)
+        Ok(Self::encode_single_u64_reply(req_hdr, out_va))
     }
 
     pub(super) fn srv_4813_mach_vm_remap(
@@ -891,7 +868,8 @@ impl IokitMigServer {
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
         if !req_hdr.is_complex() {
-            return Err(KernReturn::MigTypeError);
+            // Non-complex `MIG 404` -> `bootstrap_look_up` (including `"com.apple.bsd.dirhelper"` fallback)!
+            return self.srv_bootstrap_look_up_with_fallback(task, req_hdr, body);
         }
         let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
         let dc = r.read_u32()?;
@@ -913,24 +891,4 @@ impl IokitMigServer {
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
 
-    pub(super) fn srv_405_bootstrap_look_up(
-        &self,
-        task: &MachTaskContext,
-        req_hdr: &MachMsgHeaderWire,
-        body: &[u8],
-    ) -> Result<Vec<u8>, KernReturn> {
-        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-        r.skip_ndr()?;
-        let name_len = r.read_u32()? as usize;
-        if name_len == 0 || name_len > 256 {
-            return Err(KernReturn::InvalidArgument);
-        }
-        let raw_name = r.read_bytes(name_len)?;
-        let end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
-        let svc_name = core::str::from_utf8(&raw_name[..end]).map_err(|_| KernReturn::InvalidArgument)?;
-
-        let shared_port = self.bootstrap.look_up(svc_name)?;
-        let caller_port_name = task.ipc.lock().insert_send_right(shared_port)?;
-        Ok(Self::encode_single_port_complex_reply(req_hdr, caller_port_name, None))
-    }
 }

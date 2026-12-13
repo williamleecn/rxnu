@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Wave 2 Track 4 — Demand-Paged `/usr/local` `RXNUDEV1` FAT32 Toolchain Mounter &
+//! Wave 2 Track 4 & Wave 4 Track 8 — Demand-Paged `/usr/local` `RXNUDEV1` FAT32 Toolchain Mounter &
 //! RecoveryOS Graphical (`WindowServer` -> `recoveryosd` -> `Recovery Springboard.app`) `launchd` Overlay.
 //!
 //! ### Required 11-Line `RamFs` Hook (`kernel/rxnu-bsd/src/vfs/apfs_mount.rs`)
@@ -337,6 +337,15 @@ fn install_usr_local_convenience_symlinks(vfs: &RamFs) {
             let _ = vfs.insert_symlink(link_path, target_path);
         }
     }
+
+    // Ensure `python3` / `_curses_panel` always resolves `/usr/lib/libpanel.5.4.dylib` across v1 & v2 RXNUDEV1 disks.
+    if vfs.lookup_ex("/usr/lib/libpanel.5.4.dylib", false).is_err() {
+        if vfs.lookup_ex("/usr/local/lib/libpanel.5.4.dylib", false).is_ok() {
+            let _ = vfs.insert_symlink("/usr/lib/libpanel.5.4.dylib", "/usr/local/lib/libpanel.5.4.dylib");
+        } else if vfs.lookup_ex("/usr/local/lib/libpanelw.6.dylib", false).is_ok() {
+            let _ = vfs.insert_symlink("/usr/lib/libpanel.5.4.dylib", "/usr/local/lib/libpanelw.6.dylib");
+        }
+    }
 }
 
 /// Demand-mounts the external `RXNUDEV1` GPT+FAT32 (or superfloppy FAT32) macOS `x86_64` developer
@@ -402,8 +411,8 @@ const ALLOWED_GUI_LAUNCH_DAEMONS: &[&str] = &[
     "com.apple.recoverylogd.plist", "com.apple.securityd.plist", "com.apple.trustd.plist",
     "com.apple.trustdFileHelper.plist", "com.apple.TrustEvaluationAgent.system.plist",
     "com.apple.runningboardd.plist", "com.apple.tccd.system.plist", "com.apple.coreservicesd.plist",
-    "com.apple.coreservices.launchservicesd.plist", "com.apple.lsd.plist",
-    "com.apple.distnoted.xpc.daemon.plist", "com.apple.pboard.plist",
+    "com.apple.coreservices.launchservicesd.plist", "com.apple.coreservices.appleevents.plist",
+    "com.apple.lsd.plist", "com.apple.distnoted.xpc.daemon.plist", "com.apple.pboard.plist",
     "com.apple.iconservices.iconservicesd.plist", "com.apple.iconservices.iconservicesagent.plist",
     "com.apple.InstallerProgress.plist", "com.apple.powerd.plist",
     "com.apple.UserEventAgent-System.plist", "com.apple.secinitd.plist",
@@ -411,26 +420,34 @@ const ALLOWED_GUI_LAUNCH_DAEMONS: &[&str] = &[
     "com.apple.bsd.dirhelper.plist", "com.apple.cfprefsd.xpc.daemon.plist",
     "com.apple.diskmanagementstartup.plist", "com.apple.logd.plist",
     "com.apple.DiskArbitration.diskarbitrationd.plist", "com.apple.opendirectoryd.plist",
-    "com.apple.configd.plist", "com.apple.MobileFileIntegrity.plist",
+    "com.apple.configd.plist", "com.apple.SystemConfiguration.configd.plist",
+    "com.apple.fontd.plist", "com.apple.MobileFileIntegrity.plist",
 ];
 
 const ALLOWED_GUI_LAUNCH_AGENTS: &[&str] = &[
     "com.apple.recoveryos_agent.plist", "com.apple.cfprefsd.xpc.agent.plist",
-    "com.apple.distnoted.xpc.agent.plist", "com.apple.fontd.useragent.plist",
-    "com.apple.FontWorker.plist", "com.apple.lsd.plist", "com.apple.pboard.plist",
+    "com.apple.distnoted.xpc.agent.plist", "com.apple.fontd.plist",
+    "com.apple.fontd.useragent.plist", "com.apple.fontworker.plist",
+    "com.apple.FontWorker.plist", "com.apple.lsd.plist",
+    "com.apple.pbs.plist", "com.apple.pboard.plist",
     "com.apple.tccd.plist", "com.apple.iconservices.iconservicesagent.plist",
-    "com.apple.trustd.agent.plist", "com.apple.TrustEvaluationAgent.plist",
-    "com.apple.containermanagerd.plist",
+    "com.apple.trustdAgent.plist", "com.apple.trustd.agent.plist",
+    "com.apple.TrustEvaluationAgent.plist", "com.apple.containermanagerd.plist",
+    "com.apple.UserEventAgent-Aqua.plist",
 ];
 
 const GUI_RECOVERY_DIRS: &[&str] = &[
     "/private", "/private/tmp", "/private/var", "/private/var/empty", "/private/var/run",
-    "/private/var/log", "/private/var/db", "/private/var/db/hidd", "/private/var/db/RunningBoard",
-    "/private/var/db/locationd", "/private/var/root", "/private/var/folders",
-    "/private/var/folders/zz", "/private/var/protected", "/private/var/protected/trustd",
+    "/private/var/audit", "/private/var/log", "/private/var/db", "/private/var/db/crls",
+    "/private/var/db/mds", "/private/var/db/mds/system", "/private/var/db/mds/messages",
+    "/private/var/db/hidd", "/private/var/db/RunningBoard", "/private/var/db/locationd",
+    "/private/var/root", "/private/var/root/Library", "/private/var/root/Library/Caches",
+    "/private/var/root/Library/Preferences", "/private/var/folders", "/private/var/folders/zz",
+    "/private/var/protected", "/private/var/protected/trustd",
     "/private/var/protected/trustd/private", "/private/var/Keychains", "/private/etc",
     "/Library", "/Library/Caches", "/Library/Caches/com.apple.iconservices.store",
     "/Library/Preferences", "/Library/LaunchDaemons", "/Library/RXNU", "/Library/Keychains",
+    "/System", "/System/Installation", "/System/Installation/CDIS",
     "/System/Cryptexes", "/System/Cryptexes/App", "/System/Cryptexes/App/System",
     "/System/Cryptexes/App/System/Library", "/System/Cryptexes/App/System/Library/LaunchDaemons",
     "/Library/Apple", "/Library/Apple/System", "/Library/Apple/System/Library",
@@ -443,6 +460,128 @@ const GUI_RECOVERY_DIRS: &[&str] = &[
     "/private/var/db/diagnostics/HighVolume", "/private/var/db/uuidtext",
     "/private/var/db/uuidtext/dsc", "/Volumes",
 ];
+
+/// Verified Darwin 24 (`macOS 15.2`) `/private/var/folders/<2>/<30>` system & console UID table
+/// matching `libsystem_info` (`_mbr_uid_to_uuid @ 0x1223`) and `libsystem_coreservices` (`___user_local_dirname @ 0x14ab`).
+pub const DEFAULT_DARWIN_SYSTEM_VAR_FOLDERS: &[(u32, &str)] = &[
+    (0, "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000"),
+    (55, "/private/var/folders/zz/zyxvpxvq6csfxvn_n000006w00001q"),
+    (65, "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000084000021"),
+    (88, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r"),
+    (89, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b400002s"),
+    (200, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000s0000068"),
+    (202, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000s800006_"),
+    (205, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000sm00006d"),
+    (242, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000y800007k"),
+    (501, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00001ym0000gn"),
+];
+
+/// Computes `/private/var/folders/<2>/<30>` matching Darwin `libsystem_info` (`_mbr_uid_to_uuid`)
+/// and `libsystem_coreservices` (`___user_local_dirname @ 0x14ab`) bit-for-bit.
+#[allow(dead_code)]
+pub fn darwin_var_folder_for_uid(uid: u32) -> String {
+    let be = uid.to_be_bytes();
+    let uuid = [
+        0xFF, 0xFF, 0xEE, 0xEE, 0xDD, 0xDD, 0xCC, 0xCC,
+        0xBB, 0xBB, 0xAA, 0xAA, be[0], be[1], be[2], be[3],
+    ];
+    darwin_var_folder_for_uuid_uid(uuid, uid)
+}
+
+/// Encodes `(uuid[0..16] || uid.to_be_bytes()[0..4])` (`160` bits = `32 x 5`-bit MSB-first symbols)
+/// with Apple's vowel-free alphabet `"0123456789_bcdfghjklmnpqrstvwxyz"` into `/private/var/folders/<2>/<30>`.
+#[allow(dead_code)]
+pub fn darwin_var_folder_for_uuid_uid(uuid: [u8; 16], uid: u32) -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789_bcdfghjklmnpqrstvwxyz";
+    let mut raw = [0u8; 20];
+    raw[..16].copy_from_slice(&uuid);
+    raw[16..20].copy_slice_be_u32_fallback(uid);
+    let mut out = String::with_capacity(54);
+    out.push_str("/private/var/folders/");
+    for chunk_idx in 0..4 {
+        let b = &raw[chunk_idx * 5..chunk_idx * 5 + 5];
+        let v = ((b[0] as u64) << 32)
+            | ((b[1] as u64) << 24)
+            | ((b[2] as u64) << 16)
+            | ((b[3] as u64) << 8)
+            | (b[4] as u64);
+        for step in 0..8 {
+            let idx = ((v >> (35 - step * 5)) & 0x1F) as usize;
+            out.push(ALPHABET[idx] as char);
+            if chunk_idx == 0 && step == 1 {
+                out.push('/');
+            }
+        }
+    }
+    out
+}
+
+trait CopyBeU32Ext {
+    fn copy_slice_be_u32_fallback(&mut self, val: u32);
+}
+
+impl CopyBeU32Ext for [u8] {
+    #[inline]
+    fn copy_slice_be_u32_fallback(&mut self, val: u32) {
+        self.copy_from_slice(&val.to_be_bytes());
+    }
+}
+
+#[inline]
+fn mkdir_with_mode(vfs: &RamFs, path: &str, mode: u16) {
+    let _ = vfs.mkdir(path);
+    let _ = vfs.chmod_path(path, mode, false);
+}
+
+/// Pre-creates Darwin `bsd.dirhelper` `/private/var/folders/<2>/<30>/{0,T,C,X,"Cleanup At Startup"}`
+/// hierarchies with exact `0o0755` bucket/leaf permissions and `0o0700` private subdirectory permissions
+/// so `libsystem_coreservices` (`__dirhelper_internal` & `___create_or_fix_relative_directory`) succeeds
+/// in-process without `com.apple.bsd.dirhelper` Mach IPC roundtrips.
+#[allow(dead_code)]
+pub fn provision_darwin_var_folders_for_uids(vfs: &RamFs, entries: &[(u32, &str)]) {
+    let _ = vfs.mkdir("/private");
+    let _ = vfs.mkdir("/private/var");
+    mkdir_with_mode(vfs, "/private/var/folders", 0o0755);
+
+    for &(uid, raw_spec) in entries {
+        let trimmed = raw_spec.trim_matches('/');
+        let base = if trimmed.is_empty() {
+            darwin_var_folder_for_uid(uid)
+        } else if let Some(rest) = raw_spec.strip_prefix("/private/var/folders/") {
+            let clean = rest.trim_matches('/');
+            if clean.is_empty() { darwin_var_folder_for_uid(uid) } else { format!("/private/var/folders/{}", clean) }
+        } else if let Some(rest) = raw_spec.strip_prefix("/var/folders/") {
+            let clean = rest.trim_matches('/');
+            if clean.is_empty() { darwin_var_folder_for_uid(uid) } else { format!("/private/var/folders/{}", clean) }
+        } else if trimmed.contains('/') {
+            format!("/private/var/folders/{}", trimmed)
+        } else if trimmed.len() >= 2 {
+            format!("/private/var/folders/{}/{}", &trimmed[..2], trimmed)
+        } else {
+            darwin_var_folder_for_uid(uid)
+        };
+
+        if let Some(parent_slash) = base.rfind('/') {
+            if parent_slash > "/private/var/folders".len() {
+                mkdir_with_mode(vfs, &base[..parent_slash], 0o0755);
+            }
+        }
+        mkdir_with_mode(vfs, &base, 0o0755);
+
+        for sub in ["0", "T", "C", "X"] {
+            mkdir_with_mode(vfs, &format!("{}/{}", base, sub), 0o0700);
+        }
+        mkdir_with_mode(vfs, &format!("{}/Cleanup At Startup", base), 0o0755);
+
+        if uid == 88 {
+            mkdir_with_mode(vfs, &format!("{}/T/com.apple.WindowServer", base), 0o0700);
+            mkdir_with_mode(vfs, &format!("{}/C/com.apple.WindowServer", base), 0o0700);
+        } else if uid == 0 {
+            mkdir_with_mode(vfs, &format!("{}/T/com.apple.tccd", base), 0o0700);
+            mkdir_with_mode(vfs, &format!("{}/C/com.apple.tccd", base), 0o0700);
+        }
+    }
+}
 
 fn build_xpc_daemon_plist(label: &str, prog_args: &[&str], mach_services: &[&str], include_cf_utf8: bool, run_at_load: bool) -> Vec<u8> {
     let mut s = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n");
@@ -458,7 +597,7 @@ fn build_xpc_daemon_plist(label: &str, prog_args: &[&str], mach_services: &[&str
     s.into_bytes()
 }
 
-/// Provisions the Wave 1 Track B4 / Wave 2 graphical `launchd` bootstrap overlay for booting
+/// Provisions the Wave 1 Track B4 / Wave 4 Track 8 graphical `launchd` bootstrap overlay for booting
 /// `WindowServer -daemon` -> `recoveryosd` (+ `RecoveryOS Agent.app` & `Language Chooser.app`) ->
 /// `Recovery Springboard.app` alongside `org.rxnu.console` on `/dev/console`.
 #[allow(dead_code)]
@@ -490,10 +629,16 @@ pub fn provision_gui_recovery_launchd_overlay(vfs: &RamFs) {
 
     for &d in GUI_RECOVERY_DIRS { let _ = vfs.mkdir(d); }
     let _ = vfs.chmod_path("/private/var/empty", 0o0555, false);
+    provision_darwin_var_folders_for_uids(vfs, DEFAULT_DARWIN_SYSTEM_VAR_FOLDERS);
 
     let fast_exit0 = rxnu_bsd::amfi::build_adhoc_signed_static_exit0_macho("com.apple.rxnu.bootstub")
         .unwrap_or_else(|_| b"#!/bin/sh\nexit 0\n".to_vec());
-    for stub in ["/usr/libexec/rc.temporaryDataVolume", "/private/etc/rc.cdrom", "/usr/sbin/BootCacheControl"] {
+    for stub in [
+        "/usr/libexec/rc.temporaryDataVolume",
+        "/System/Installation/CDIS/mountrecursive",
+        "/private/etc/rc.cdrom",
+        "/usr/sbin/BootCacheControl",
+    ] {
         let _ = vfs.insert_file_with_mode(stub, 0o100755, fast_exit0.clone());
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, stub);
     }
@@ -548,7 +693,8 @@ pub fn provision_gui_recovery_launchd_overlay(vfs: &RamFs) {
 
 /// Mounts SATA Port 4 `RXNUTD01` test/sentinel disk, selects graphical (`WindowServer` ->
 /// `recoveryosd` -> `Recovery Springboard.app`) vs headless CLI `launchd` overlay based on
-/// `/usr/bin/rxnu_gui_mode`, and demand-mounts SATA Port 5 `RXNUDEV1` macOS `x86_64` DevTools at `/usr/local`.
+/// `/usr/bin/rxnu_gui_mode`, ensures Darwin `/private/var/folders/<2>/<30>` trees exist for both
+/// modes, and demand-mounts SATA Port 5 `RXNUDEV1` macOS `x86_64` DevTools at `/usr/local`.
 pub(crate) fn bootstrap_external_disks_and_launchd(
     vfs: &RamFs,
     ahci_uc: Option<Arc<dyn rio_kit::UserClient>>,
@@ -568,6 +714,7 @@ pub(crate) fn bootstrap_external_disks_and_launchd(
         provision_gui_recovery_launchd_overlay(vfs);
     } else {
         crate::production_boot::provision_basesystem_launchd_overlay(vfs);
+        provision_darwin_var_folders_for_uids(vfs, DEFAULT_DARWIN_SYSTEM_VAR_FOLDERS);
     }
     if let Some(uc) = ahci_uc {
         let devtools_disk: Arc<dyn BlockDevice> = Arc::new(crate::production_boot::ProdSataBlockDevice {

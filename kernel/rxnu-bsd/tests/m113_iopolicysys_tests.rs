@@ -1,13 +1,16 @@
-//! Stage M113 (`v21.3.0`) — External Host Integration Tests for Darwin `#322 iopolicysys`
-//! (`IoPolParamWire` 16B Disk/VFS I/O Tier Engine), `#323 process_policy` Cross-PID Privilege
-//! & `ENABLE/DISABLE/SET/GET` Lifecycle, `#186 thread_selfcounts` (`THSC_CPI` 16B Snapshot),
-//! `#451 telemetry` (`TELEMETRY_CMD_PMI_SETUP` Root Gate), `#477 proc_trace_log` 32-Slot Ring,
-//! Process-Exit Cleanup, and `sysctl [1, 194]` (`kern.iopolicysys_summary`) Telemetry.
+//! Stage M113 (`v21.3.0`) & Wave 4 Track 3 — External Host Integration Tests for Darwin
+//! `#322 iopolicysys` (`IOPOL_CMD_GET = 1`, `IOPOL_CMD_SET = 2`, `IoPolParamWire` 16B Disk/VFS
+//! I/O Tier Engine), `#323 process_policy`, `#186 thread_selfcounts` (`THSC_CPI`),
+//! `#451 telemetry`, `#477 proc_trace_log`, `sysctl [1, 194]` (`kern.iopolicysys_summary`),
+//! `top -l 1` `sysctl.proc_cputype` (`[1, 295]`) / `sysctl.proc_native` (`[1, 296]`),
+//! `/private/var/folders/<bucket>/<30-char-base32>` `stat64`/`lstat64` UID/GID Ownership, and
+//! Mach Trap `#44`/`#45`/`#46` Constant Parity.
 
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
 
+use rio_kit::IoRegistry;
 use rxnu_bsd::errno::Errno;
 use rxnu_bsd::iopolicysys::{
     is_throttled_iopol_policy, is_valid_iopol_iotype, is_valid_iopol_policy,
@@ -25,10 +28,22 @@ use rxnu_bsd::iopolicysys::{
     THSC_CPI_WIRE_LEN, THSC_ENERGY, THSC_ENERGY_WIRE_LEN, THSC_THC_CPI_PER_PERF_LEVEL,
     THSC_THC_CPI_PER_PERF_LEVEL_WIRE_LEN,
 };
+use rxnu_bsd::macos_cli_top_ps_consts::{
+    MACH_TRAP_PID_FOR_TASK_NUM, MACH_TRAP_TASK_FOR_PID_NUM, MACH_TRAP_TASK_NAME_FOR_PID_NUM,
+};
 use rxnu_bsd::proc::BsdProcess;
+use rxnu_bsd::syscall::{
+    SyscallStats, XnuSyscallRouter, SYS_LSTAT64, SYS_MKDIR, SYS_STAT64, SYS_SYSCTL,
+    SYS_SYSCTLBYNAME,
+};
 use rxnu_bsd::vfs::RamFs;
-use rxnu_hal::arch::{encode_xnu_syscall, SyscallFrame, SYSCALL_CLASS_UNIX};
+use rxnu_hal::arch::{
+    encode_xnu_syscall, SyscallAction, SyscallFrame, MACH_TRAP_PID_FOR_TASK,
+    MACH_TRAP_TASK_FOR_PID, MACH_TRAP_TASK_NAME_FOR_PID, SYSCALL_CLASS_UNIX,
+};
+use rxnu_hal::executor::KernelExecutor;
 use rxnu_mach::vm::VmProt;
+use rxnu_mig_iokit::IokitMigServer;
 
 const NON_ROOT_EUID: u32 = 501;
 
@@ -53,6 +68,20 @@ fn bsd_frame(num: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> 
     }
 }
 
+fn expect_ok(act: SyscallAction) -> i64 {
+    match act {
+        SyscallAction::ReturnToUser(v) => v,
+        other => panic!("expected ReturnToUser, got {:?}", other),
+    }
+}
+
+fn expect_errno(act: SyscallAction, err: Errno) {
+    match act {
+        SyscallAction::ReturnBsdError(code) => assert_eq!(code, err.code()),
+        other => panic!("expected ReturnBsdError({:?}), got {:?}", err, other),
+    }
+}
+
 #[test]
 fn test_m113_01_iopolicysys_constants_and_predicates() {
     assert_eq!(
@@ -60,7 +89,7 @@ fn test_m113_01_iopolicysys_constants_and_predicates() {
         (186, 322, 323, 451, 477)
     );
     assert_eq!(KERN_IOPOLICYSYS_SUMMARY_OID, 194);
-    assert_eq!((IOPOL_CMD_GET, IOPOL_CMD_SET), (0, 1));
+    assert_eq!((IOPOL_CMD_GET, IOPOL_CMD_SET), (1, 2));
     assert_eq!((IOPOL_SCOPE_PROCESS, IOPOL_SCOPE_THREAD, IOPOL_SCOPE_DARWIN_BG), (0, 1, 2));
     assert_eq!(
         (IOPOL_DEFAULT, IOPOL_IMPORTANT, IOPOL_PASSIVE, IOPOL_THROTTLE, IOPOL_UTILITY, IOPOL_STANDARD),
@@ -119,6 +148,7 @@ fn test_m113_03_iopolicysys_raw_defaults_throttled_scopes_and_validation() {
     assert_eq!(sub.iopolicysys_raw(pid, tid, IOPOL_CMD_GET, proc_q), Ok(IOPOL_STANDARD));
 
     for (cmd, bad_param) in [
+        (0, IoPolParamWire::new(IOPOL_SCOPE_PROCESS, IOPOL_TYPE_DISK, IOPOL_DEFAULT)),
         (IOPOL_CMD_GET, IoPolParamWire::new(-1, IOPOL_TYPE_DISK, 0)),
         (IOPOL_CMD_GET, IoPolParamWire::new(3, IOPOL_TYPE_DISK, 0)),
         (IOPOL_CMD_GET, IoPolParamWire::new(IOPOL_SCOPE_PROCESS, 1, 0)),
@@ -276,11 +306,12 @@ fn test_m113_09_trapframe_syscalls_end_to_end() {
 
     let set_wire = IoPolParamWire::new(IOPOL_SCOPE_PROCESS, IOPOL_TYPE_DISK, IOPOL_UTILITY);
     proc.task.vm.lock().write_user_bytes(va, &set_wire.encode()).unwrap();
-    assert_eq!(sub.handle_sys_iopolicysys(&proc, &bsd_frame(SYS_IOPOLICYSYS, IOPOL_CMD_SET as u64, va, 0, 0, 0, 0)), Ok(0));
+    assert_eq!(sub.handle_sys_iopolicysys(&proc, &bsd_frame(SYS_IOPOLICYSYS, 0, va, 0, 0, 0, 0)), Err(Errno::Einval));
+    assert_eq!(sub.handle_sys_iopolicysys(&proc, &bsd_frame(SYS_IOPOLICYSYS, 2, va, 0, 0, 0, 0)), Ok(0));
 
     let get_wire = IoPolParamWire::new(IOPOL_SCOPE_PROCESS, IOPOL_TYPE_DISK, 0);
     proc.task.vm.lock().write_user_bytes(va, &get_wire.encode()).unwrap();
-    assert_eq!(sub.handle_sys_iopolicysys(&proc, &bsd_frame(SYS_IOPOLICYSYS, IOPOL_CMD_GET as u64, va, 0, 0, 0, 0)), Ok(0));
+    assert_eq!(sub.handle_sys_iopolicysys(&proc, &bsd_frame(SYS_IOPOLICYSYS, 1, va, 0, 0, 0, 0)), Ok(0));
     let out_raw = proc.task.vm.lock().read_user_bytes(va, IOPOL_PARAM_WIRE_LEN).unwrap();
     assert_eq!(IoPolParamWire::decode(&out_raw).unwrap().iop_policy, IOPOL_UTILITY);
 
@@ -295,4 +326,227 @@ fn test_m113_09_trapframe_syscalls_end_to_end() {
 
     assert_eq!(sub.handle_sys_telemetry(&proc, &bsd_frame(SYS_TELEMETRY, TELEMETRY_CMD_PMI_SETUP as u64, 99, 0, 0, 0, 0)), Ok(0));
     assert_eq!(sub.handle_sys_proc_trace_log(&proc, &bsd_frame(SYS_PROC_TRACE_LOG, 0, 0x1000_8800, 0, 0, 0, 0)), Ok(0));
+}
+
+#[test]
+fn test_m113_10_wave4_track3_proc_cputype_proc_native_and_mach_trap_nums() {
+    assert_eq!(
+        (MACH_TRAP_TASK_NAME_FOR_PID_NUM, MACH_TRAP_TASK_FOR_PID_NUM, MACH_TRAP_PID_FOR_TASK_NUM),
+        (44, 45, 46)
+    );
+    assert_eq!(
+        (MACH_TRAP_TASK_NAME_FOR_PID_NUM, MACH_TRAP_TASK_FOR_PID_NUM, MACH_TRAP_PID_FOR_TASK_NUM),
+        (MACH_TRAP_TASK_NAME_FOR_PID, MACH_TRAP_TASK_FOR_PID, MACH_TRAP_PID_FOR_TASK)
+    );
+
+    let vfs = RamFs::new(false);
+    let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let router = XnuSyscallRouter::new(mig);
+    let mut stats = SyscallStats::default();
+    let proc = BsdProcess::spawn_new(11395, 0, Arc::clone(&vfs), false);
+    let va = proc
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0x4D10_0000, false, true, 0x2000, 0, VmProt::RW)
+        .unwrap();
+
+    let ctl_va = va;
+    let oid_out_va = va + 0x40;
+    let len_va = va + 0x80;
+    let name_va = va + 0x100;
+    let val_va = va + 0x200;
+
+    proc.task.vm.lock().write_user_bytes(ctl_va, &[0, 0, 0, 0, 3, 0, 0, 0]).unwrap();
+    proc.task.vm.lock().write_user_bytes(name_va, b"sysctl.proc_cputype\0").unwrap();
+    proc.task.vm.lock().write_user_bytes(len_va, &16u64.to_le_bytes()).unwrap();
+    assert_eq!(
+        expect_ok(router.dispatch(
+            &proc,
+            &bsd_frame(SYS_SYSCTL, ctl_va, 2, oid_out_va, len_va, name_va, 19),
+            &mut stats,
+        )),
+        0
+    );
+    let oid_len = u64::from_le_bytes(
+        proc.task.vm.lock().read_user_bytes(len_va, 8).unwrap().try_into().unwrap(),
+    );
+    assert_eq!(oid_len, 8);
+    let oid_raw = proc.task.vm.lock().read_user_bytes(oid_out_va, 8).unwrap();
+    assert_eq!(i32::from_le_bytes(oid_raw[0..4].try_into().unwrap()), 1);
+    assert_eq!(i32::from_le_bytes(oid_raw[4..8].try_into().unwrap()), 295);
+
+    for pid_arg in [11395i32, 0i32] {
+        proc.task.vm.lock().write_user_bytes(oid_out_va + 8, &pid_arg.to_le_bytes()).unwrap();
+        proc.task.vm.lock().write_user_bytes(len_va, &4u64.to_le_bytes()).unwrap();
+        assert_eq!(
+            expect_ok(router.dispatch(
+                &proc,
+                &bsd_frame(SYS_SYSCTL, oid_out_va, 3, val_va, len_va, 0, 0),
+                &mut stats,
+            )),
+            0
+        );
+        let cputype = u32::from_le_bytes(
+            proc.task.vm.lock().read_user_bytes(val_va, 4).unwrap().try_into().unwrap(),
+        );
+        assert_eq!(cputype, 0x0100_0007);
+    }
+
+    proc.task.vm.lock().write_user_bytes(oid_out_va + 8, &(-1i32).to_le_bytes()).unwrap();
+    proc.task.vm.lock().write_user_bytes(len_va, &4u64.to_le_bytes()).unwrap();
+    expect_errno(
+        router.dispatch(
+            &proc,
+            &bsd_frame(SYS_SYSCTL, oid_out_va, 3, val_va, len_va, 0, 0),
+            &mut stats,
+        ),
+        Errno::Esrch,
+    );
+    proc.task.vm.lock().write_user_bytes(len_va, &4u64.to_le_bytes()).unwrap();
+    assert_eq!(
+        expect_ok(router.dispatch(
+            &proc,
+            &bsd_frame(SYS_SYSCTL, oid_out_va, 2, val_va, len_va, 0, 0),
+            &mut stats,
+        )),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(proc.task.vm.lock().read_user_bytes(val_va, 4).unwrap().try_into().unwrap()),
+        0x0100_0007
+    );
+
+    proc.task.vm.lock().write_user_bytes(name_va, b"sysctl.proc_native\0").unwrap();
+    proc.task.vm.lock().write_user_bytes(len_va, &16u64.to_le_bytes()).unwrap();
+    assert_eq!(
+        expect_ok(router.dispatch(
+            &proc,
+            &bsd_frame(SYS_SYSCTL, ctl_va, 2, oid_out_va, len_va, name_va, 18),
+            &mut stats,
+        )),
+        0
+    );
+    let nat_oid = proc.task.vm.lock().read_user_bytes(oid_out_va, 8).unwrap();
+    assert_eq!(
+        (
+            i32::from_le_bytes(nat_oid[0..4].try_into().unwrap()),
+            i32::from_le_bytes(nat_oid[4..8].try_into().unwrap()),
+        ),
+        (1, 296)
+    );
+    proc.task.vm.lock().write_user_bytes(len_va, &4u64.to_le_bytes()).unwrap();
+    assert_eq!(
+        expect_ok(router.dispatch(
+            &proc,
+            &bsd_frame(SYS_SYSCTLBYNAME, name_va, 18, val_va, len_va, 0, 0),
+            &mut stats,
+        )),
+        0
+    );
+    assert_eq!(
+        i32::from_le_bytes(proc.task.vm.lock().read_user_bytes(val_va, 4).unwrap().try_into().unwrap()),
+        1
+    );
+
+    let iop_va = va + 0x300;
+    proc.task
+        .vm
+        .lock()
+        .write_user_bytes(iop_va, &IoPolParamWire::new(IOPOL_SCOPE_PROCESS, IOPOL_TYPE_DISK, IOPOL_THROTTLE).encode())
+        .unwrap();
+    expect_errno(
+        router.dispatch(&proc, &bsd_frame(SYS_IOPOLICYSYS, 0, iop_va, 0, 0, 0, 0), &mut stats),
+        Errno::Einval,
+    );
+    assert_eq!(
+        expect_ok(router.dispatch(&proc, &bsd_frame(SYS_IOPOLICYSYS, 2, iop_va, 0, 0, 0, 0), &mut stats)),
+        0
+    );
+    proc.task
+        .vm
+        .lock()
+        .write_user_bytes(iop_va, &IoPolParamWire::new(IOPOL_SCOPE_PROCESS, IOPOL_TYPE_DISK, 0).encode())
+        .unwrap();
+    assert_eq!(
+        expect_ok(router.dispatch(&proc, &bsd_frame(SYS_IOPOLICYSYS, 1, iop_va, 0, 0, 0, 0), &mut stats)),
+        0
+    );
+    let got_pol = IoPolParamWire::decode(&proc.task.vm.lock().read_user_bytes(iop_va, 16).unwrap())
+        .unwrap()
+        .iop_policy;
+    assert_eq!(got_pol, IOPOL_THROTTLE);
+}
+
+#[test]
+fn test_m113_11_windowserver_var_folders_base32_owner_uid_stat64_and_lstat64() {
+    let vfs = RamFs::new(false);
+    let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let router = XnuSyscallRouter::new(mig);
+    let mut stats = SyscallStats::default();
+    let proc = BsdProcess::spawn_new(11398, 88, Arc::clone(&vfs), false);
+    let va = proc
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0x4D20_0000, false, true, 0x2000, 0, VmProt::RW)
+        .unwrap();
+
+    let path_va = va;
+    let st_va = va + 0x200;
+    let write_cstr = |s: &str| {
+        let mut b = Vec::with_capacity(s.len() + 1);
+        b.extend_from_slice(s.as_bytes());
+        b.push(0);
+        proc.task.vm.lock().write_user_bytes(path_va, &b).unwrap();
+    };
+
+    for dir in [
+        "/private",
+        "/private/var",
+        "/private/var/folders",
+        "/private/var/folders/zz",
+        "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r",
+        "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/T",
+        "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000",
+        "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T",
+        "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000m00000gn",
+        "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000m00000gn/T",
+        "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000084000021",
+        "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000084000021/C",
+        "/var",
+        "/var/folders",
+        "/var/folders/zz",
+        "/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r",
+        "/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/T",
+    ] {
+        write_cstr(dir);
+        let _ = router.dispatch(&proc, &bsd_frame(SYS_MKDIR, path_va, 0o700, 0, 0, 0, 0), &mut stats);
+    }
+
+    for (path, expected_uid) in [
+        ("/private/var/folders/zz", 0u32),
+        ("/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r", 88u32),
+        ("/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/T", 88u32),
+        ("/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/T", 88u32),
+        ("/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T", 0u32),
+        ("/private/var/folders/zz/zyxvpxvq6csfxvn_n00000m00000gn/T", 501u32),
+        ("/private/var/folders/zz/zyxvpxvq6csfxvn_n0000084000021/C", 65u32),
+    ] {
+        for sys_num in [SYS_LSTAT64, SYS_STAT64] {
+            write_cstr(path);
+            proc.task.vm.lock().write_user_bytes(st_va, &[0u8; 144]).unwrap();
+            assert_eq!(
+                expect_ok(router.dispatch(&proc, &bsd_frame(sys_num, path_va, st_va, 0, 0, 0, 0), &mut stats)),
+                0,
+                "stat syscall {} failed for {}",
+                sys_num,
+                path
+            );
+            let st = proc.task.vm.lock().read_user_bytes(st_va, 144).unwrap();
+            let st_uid = u32::from_le_bytes(st[16..20].try_into().unwrap());
+            let st_gid = u32::from_le_bytes(st[20..24].try_into().unwrap());
+            assert_eq!((st_uid, st_gid), (expected_uid, expected_uid), "mismatch for {}", path);
+        }
+    }
 }

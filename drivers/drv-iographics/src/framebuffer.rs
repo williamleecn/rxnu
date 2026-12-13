@@ -4,8 +4,9 @@
 
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -104,7 +105,8 @@ impl DisplayModeDesc {
             bytes_per_row: width.saturating_mul(4),
             flags: K_IO_DISPLAY_MODE_VALID_FLAG
                 | K_IO_DISPLAY_MODE_SAFE_FLAG
-                | K_IO_DISPLAY_MODE_DEFAULT_FLAG,
+                | K_IO_DISPLAY_MODE_DEFAULT_FLAG
+                | K_IO_DISPLAY_MODE_ALWAYS_SHOW_FLAG,
             apple_timing_id: 0,
             image_width_mm: ((width * 26) / 100).clamp(100, 1200) as u16,
             image_height_mm: ((height * 26) / 100).clamp(80, 900) as u16,
@@ -279,7 +281,7 @@ pub(crate) struct FbState {
     pub(crate) last_vbl_ns: u64,
     pub(crate) vbl_count: u32,
     pub(crate) transform: u32,
-    pub(crate) config_props: PropMap,
+    pub(crate) config_props: BTreeMap<String, OsValue>,
 }
 
 impl FbState {
@@ -312,6 +314,11 @@ impl FbState {
             (K_IO_ATTR_FLGS, 0),
             (K_IO_ATTR_DPLY, 1),
             (K_IO_ATTR_PWRD, 1),
+            (K_IO_ATTR_PWRS, 1),
+            (K_IO_ATTR_CLMS, 0),
+            (K_IO_ATTR_VBLM, 1),
+            (K_IO_ATTR_CMOD, 0),
+            (K_IO_ATTR_HDCP, 0),
         ] {
             attributes.insert(k, v);
         }
@@ -366,7 +373,7 @@ impl FbState {
             last_vbl_ns: 0,
             vbl_count: 0,
             transform: 0,
-            config_props: PropMap::new(),
+            config_props: BTreeMap::new(),
         }
     }
 
@@ -381,7 +388,7 @@ impl FbState {
 
     pub(crate) fn ensure_shmem(&mut self, hw_cursor_capable: bool) -> &mut SharedPageBuffer {
         let total = self.required_shmem_bytes();
-        let pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
+        let pages = total.div_ceil(PAGE_SIZE);
         if let Some(ref mut buf) = self.shmem {
             buf.ensure_pages(pages);
         } else {
@@ -398,6 +405,21 @@ impl FbState {
             self.shmem = Some(buf);
         }
         self.shmem.as_mut().unwrap()
+    }
+
+    pub(crate) fn apply_properties(&mut self, props: &OsValue) -> Result<(), KernReturn> {
+        let OsValue::Dict(entries) = props else {
+            return Err(KernReturn::IoBadArgument);
+        };
+        for (k, v) in entries {
+            if k == "IOFBTransform" {
+                if let Some(t) = v.as_u64() {
+                    self.transform = t as u32;
+                }
+            }
+            self.config_props.insert(k.clone(), v.clone());
+        }
+        Ok(())
     }
 }
 
@@ -612,10 +634,6 @@ impl IoFramebufferService {
 
         for (notify_type, port, refcon) in ports {
             let payload = if notify_type == 0 {
-                // `notify_type == 0` is the WindowServer `(0x87654321, -76)` rendezvous channel;
-                // preserve `[refcon, count, vbl_time, vbl_delta]` layout for legacy `type == 0`
-                // callers while emitting standard 64-bit `OSNotificationHeader64` on all Darwin
-                // notification types (`notify_type != 0`, e.g. `'vsnc'`, `1..`).
                 let mut leg = Vec::with_capacity(32);
                 leg.extend_from_slice(&refcon.to_le_bytes());
                 leg.extend_from_slice(&(vbl_count as u64).to_le_bytes());
@@ -658,7 +676,16 @@ impl ServiceInstance for IoFramebufferService {
             height: ch,
             ..IoHardwareCursorDescriptor::default()
         };
-        let transform = self.core.state.lock().transform;
+        let (transform, extra_cfg): (u32, Vec<(String, OsValue)>) = {
+            let st = self.core.state.lock();
+            (
+                st.transform,
+                st.config_props
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            )
+        };
 
         out.insert("IOFBDependentID", OsValue::u64(self.core.dependent_id));
         out.insert("IOFBDependentIndex", OsValue::u32(self.core.fb_index));
@@ -678,6 +705,14 @@ impl ServiceInstance for IoFramebufferService {
             "IOFBCurrentPixelCount",
             OsValue::u32(mode.width.saturating_mul(mode.height)),
         );
+        out.insert(
+            "IOPowerManagement",
+            OsValue::Dict(vec![
+                ("CurrentPowerState".to_string(), OsValue::u32(2)),
+                ("MaxPowerState".to_string(), OsValue::u32(2)),
+                ("DevicePowerState".to_string(), OsValue::u32(2)),
+            ]),
+        );
         if self.core.fb_index == 0 {
             out.insert("AAPL,boot-display", OsValue::Bool(true));
         }
@@ -690,9 +725,18 @@ impl ServiceInstance for IoFramebufferService {
             out.insert("IOAccelRevision", OsValue::u32(K_IOACCEL_REVISION));
         }
         out.insert("IOName", OsValue::string("display"));
+        for (k, v) in extra_cfg {
+            out.insert(&k, v);
+        }
         self.core.backend.extra_properties(out);
     }
 
+    fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        self.core.state.lock().apply_properties(props)
+    }
+
+    /// Permits UID `88` (`_windowserver`) and any caller UID on `connect_type = 0` (server),
+    /// `connect_type = 1` (legacy shared), and `connect_type = 2 | 3` (`WindowServer` Darwin shared `StdFBShmem_t`).
     fn new_user_client(
         &self,
         _creds: &TaskCredentials,
@@ -720,6 +764,13 @@ impl ServiceInstance for IoFramebufferService {
                 }
                 Ok(Arc::new(IoFramebufferSharedUserClient {
                     core: Arc::clone(&self.core),
+                    darwin_v3_rw: false,
+                }))
+            }
+            K_IOFB_DIAGNOSE_CONNECT_TYPE | K_IOFB_SHARED_CONNECT_TYPE_V3 => {
+                Ok(Arc::new(IoFramebufferSharedUserClient {
+                    core: Arc::clone(&self.core),
+                    darwin_v3_rw: true,
                 }))
             }
             _ => Err(KernReturn::IoBadArgument),

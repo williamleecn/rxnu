@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Reproducible External `RXNUDEV1` macOS `x86_64` Developer Toolchain Disk Builder.
 
-Wave 1 Track A2 (`scripts/build_macos_devtools_disk.py`):
+Wave 1 Track A2 + Wave 4 Track 1 (`scripts/build_macos_devtools_disk.py`):
 Downloads, verifies, relocates (`@loader_path`), ad-hoc SHA-256 `CS_CodeDirectory`
 re-signs, and packs genuine native `x86_64-apple-darwin` (`0xFEEDFACF`,
 `CPU_TYPE_X86_64 = 0x01000007`) CLI & developer toolchains into a mountable
 CRC32-signed UEFI GPT + FAT32 VFAT (`RXNUDEV1`) `/usr/local` disk image:
   1. `top`     — Apple open-source `top-139.40.2` (`x86_64-apple-darwin`)
   2. `clang`   — LLVM/Clang `18.1.8` + `lld` / `ld64.lld` Mach-O linker + Apple `MacOSX15.2.sdk`
-  3. `go`      — Official Go `1.23.6` `darwin-amd64` (`go`, `gofmt`, `compile`, `link`, `asm`, stdlib)
-  4. `git`     — Homebrew GHCR `git 2.49.0` (`sonoma` `x86_64`) + `git-remote-https`
+  3. `go`      — Official Go `1.23.6` `darwin-amd64` (`go`, `gofmt`, `compile`, `link`, `asm`, `pkg/include/*`, stdlib)
+  4. `git`     — Homebrew GHCR `git 2.49.0` (`sonoma` `x86_64`) + `git-remote-https` + `/usr/local/{opt/git/,}share/git-core/templates`
   5. `python3` — `astral-sh/python-build-standalone` CPython `3.12.8` (`x86_64-apple-darwin`)
+  6. Standalone Darwin 24 overlays in `/usr/local/lib`:
+       - `libsbuf.dylib` (`/usr/lib/libsbuf.dylib` `1.0.0`, 29/29 SDK exports for `uptime`, `w`, `apply`)
+       - `libpanel.5.4.dylib` (`/usr/lib/libpanel.5.4.dylib` `5.4.0`, 15/15 SDK exports for `python3` / `libpython3.12.dylib`)
 
 Rule 5 compliant: zero binary blobs committed to git; caches upstream archives in
-`/tmp/rxnu_macos_devtools_cache`.
+`/tmp/rxnu_macos_devtools_cache` (or `--cache-dir`).
 """
 
 from __future__ import annotations
@@ -472,6 +475,39 @@ def verify_codesig_page0(raw: bytes) -> bool:
     return True
 
 
+def verify_codesig_all_pages(raw: bytes) -> bool:
+    """Verifies SHA-256 `CS_CodeDirectory` across every 4 KiB page (`0 .. nCodeSlots-1`)."""
+    info = inspect_macho(raw)
+    if info["codesig"] is None:
+        return False
+    sig_off, sig_sz = info["codesig"]
+    sb = raw[sig_off : sig_off + sig_sz]
+    if len(sb) < 12 or struct.unpack(">I", sb[:4])[0] != CSMAGIC_SUPERBLOB:
+        return False
+    _, _sb_len, sb_count = struct.unpack(">III", sb[:12])
+    checked = 0
+    for i in range(sb_count):
+        slot_type, rel_off = struct.unpack(">II", sb[12 + i * 8 : 20 + i * 8])
+        if slot_type not in (CSSLOT_CODEDIRECTORY, CSSLOT_ALTERNATE_CODEDIRECTORIES):
+            continue
+        cd = sb[rel_off:]
+        if len(cd) < 40 or struct.unpack(">I", cd[:4])[0] != CSMAGIC_CODEDIRECTORY:
+            return False
+        hash_off, _ident_off, _n_spec, n_code, code_limit = struct.unpack(">IIIII", cd[16:36])
+        hash_sz = cd[36]
+        hash_tp = cd[37]
+        page_sz = 1 << cd[39]
+        if hash_tp != CS_HASHTYPE_SHA256 or hash_sz != 32:
+            continue
+        for slot in range(n_code):
+            p_start = slot * page_sz
+            p_end = min(p_start + page_sz, code_limit)
+            if hashlib.sha256(raw[p_start:p_end]).digest() != cd[hash_off + slot * 32 : hash_off + (slot + 1) * 32]:
+                return False
+        checked += 1
+    return checked > 0
+
+
 LIBSBUF_TBD_EXPORTS = (
     "_usbuf_bcat",
     "_usbuf_bcpy",
@@ -504,16 +540,54 @@ LIBSBUF_TBD_EXPORTS = (
     "_usbuf_vprintf",
 )
 
+LIBPANEL_INSTALL_NAME = "/usr/lib/libpanel.5.4.dylib"
+LIBPANEL_VERSION = "5.4.0"
+
+# Exact 15 symbols exported by MacOSX15.2.sdk/usr/lib/libpanel.5.4.tbd
+# (covers all 14 symbols imported by CPython 3.12.8 `libpython3.12.dylib` + `_panel_window`).
+LIBPANEL_TBD_EXPORTS = (
+    "_bottom_panel",
+    "_del_panel",
+    "_hide_panel",
+    "_move_panel",
+    "_new_panel",
+    "_panel_above",
+    "_panel_below",
+    "_panel_hidden",
+    "_panel_userptr",
+    "_panel_window",
+    "_replace_panel",
+    "_set_panel_userptr",
+    "_show_panel",
+    "_top_panel",
+    "_update_panels",
+)
+
 MINIMAL_LIBSYSTEM_TBD = """--- !tapi-tbd
 tbd-version:     4
 targets:         [ x86_64-macos ]
 install-name:    '/usr/lib/libSystem.B.dylib'
 current-version: 1351.0.0
+compatibility-version: 1.0.0
 exports:
   - targets:         [ x86_64-macos ]
     symbols:         [ ___error, ___stack_chk_fail, ___stack_chk_guard, _calloc, _free,
                        _malloc, _memcpy, _memset, _printf, _realloc, _strlen, _vsnprintf,
                        dyld_stub_binder ]
+...
+"""
+
+MINIMAL_LIBNCURSES_54_TBD = """--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/usr/lib/libncurses.5.4.dylib'
+current-version: 5.4
+compatibility-version: 5.4
+exports:
+  - targets:         [ x86_64-macos ]
+    symbols:         [ _getbegx, _getbegy, _getmaxx, _getmaxy,
+                       _is_linetouched, _mvwin, _stdscr,
+                       _touchline, _touchwin, _wnoutrefresh, _wtouchln ]
 ...
 """
 
@@ -964,6 +1038,353 @@ int sbuf_printf_drain(void *arg, const char *data, int len) { return usbuf_print
 void sbuf_putbuf(struct usbuf *s) { usbuf_putbuf(s); }
 """
 
+LIBPANEL_C_SOURCE = r"""
+/*
+ * Apple Darwin 24 (`MacOSX15.2.sdk/usr/include/panel.h`) standalone `libpanel.5.4.dylib`
+ * (`install_name = /usr/lib/libpanel.5.4.dylib`, `current_version = 5.4.0`, `compat = 5.4.0`).
+ *
+ * Implements the full ncurses 5.4 doubly-linked `PANEL` z-order stack ABI (32-byte LP64
+ * `struct panel`: `win`, `below`, `above`, `user`) using public `libncurses.5.4.dylib`
+ * geometry/refresh entry points (`getbegy`, `getbegx`, `getmaxy`, `getmaxx`, `mvwin`,
+ * `wtouchln`, `is_linetouched`, `wnoutrefresh`, `stdscr`) so zero private `WINDOW` field
+ * offsets are hardcoded.
+ */
+
+typedef __SIZE_TYPE__ size_t;
+typedef _Bool bool;
+
+#define NULL  ((void *)0)
+#define ERR   (-1)
+#define OK    (0)
+#define FALSE (0)
+#define TRUE  (1)
+
+extern void *malloc(size_t size);
+extern void free(void *ptr);
+
+typedef struct _win_st WINDOW;
+
+typedef struct panel {
+    WINDOW       *win;
+    struct panel *below;
+    struct panel *above;
+    const void   *user;
+} PANEL;
+
+#if defined(__LP64__)
+_Static_assert(sizeof(PANEL) == 32, "Darwin LP64 struct panel must be 32 bytes");
+#endif
+
+extern WINDOW *stdscr;
+extern int getbegx(const WINDOW *win);
+extern int getbegy(const WINDOW *win);
+extern int getmaxx(const WINDOW *win);
+extern int getmaxy(const WINDOW *win);
+extern int mvwin(WINDOW *win, int y, int x);
+extern int wtouchln(WINDOW *win, int y, int n, int changed);
+extern bool is_linetouched(WINDOW *win, int line);
+extern int wnoutrefresh(WINDOW *win);
+
+static PANEL *g_bottom_panel = NULL;
+static PANEL *g_top_panel = NULL;
+
+static int panel_is_linked(const PANEL *pan) {
+    if (pan == NULL) {
+        return 0;
+    }
+    for (const PANEL *p = g_bottom_panel; p != NULL; p = p->above) {
+        if (p == pan) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int win_bounds(const WINDOW *w, int *y0, int *y1, int *x0, int *x1) {
+    if (w == NULL) {
+        return 0;
+    }
+    int by = getbegy(w);
+    int bx = getbegx(w);
+    int my = getmaxy(w);
+    int mx = getmaxx(w);
+    if (my <= 0 || mx <= 0) {
+        return 0;
+    }
+    *y0 = by;
+    *y1 = by + my - 1;
+    *x0 = bx;
+    *x1 = bx + mx - 1;
+    return 1;
+}
+
+static void touch_entire_window(WINDOW *w) {
+    if (w == NULL) {
+        return;
+    }
+    int my = getmaxy(w);
+    if (my > 0) {
+        (void)wtouchln(w, 0, my, 1);
+    }
+}
+
+static void touch_overlap_on_target(WINDOW *target, int ry0, int ry1, int rx0, int rx1) {
+    int ty0, ty1, tx0, tx1;
+    if (!win_bounds(target, &ty0, &ty1, &tx0, &tx1)) {
+        return;
+    }
+    int oy0 = (ry0 > ty0) ? ry0 : ty0;
+    int oy1 = (ry1 < ty1) ? ry1 : ty1;
+    int ox0 = (rx0 > tx0) ? rx0 : tx0;
+    int ox1 = (rx1 < tx1) ? rx1 : tx1;
+    if (oy0 <= oy1 && ox0 <= ox1) {
+        (void)wtouchln(target, oy0 - ty0, oy1 - oy0 + 1, 1);
+    }
+}
+
+static void touch_obscured_below(const PANEL *upper_bound, const WINDOW *region_win) {
+    int ry0, ry1, rx0, rx1;
+    if (!win_bounds(region_win, &ry0, &ry1, &rx0, &rx1)) {
+        return;
+    }
+    if (stdscr != NULL && stdscr != region_win) {
+        touch_overlap_on_target(stdscr, ry0, ry1, rx0, rx1);
+    }
+    const PANEL *start = (upper_bound != NULL) ? upper_bound->below : g_top_panel;
+    for (const PANEL *p = start; p != NULL; p = p->below) {
+        if (p->win != NULL && p->win != region_win) {
+            touch_overlap_on_target(p->win, ry0, ry1, rx0, rx1);
+        }
+    }
+}
+
+static void unlink_visible_panel(PANEL *pan) {
+    PANEL *prev = pan->below;
+    PANEL *next = pan->above;
+    if (prev != NULL) {
+        prev->above = next;
+    } else {
+        g_bottom_panel = next;
+    }
+    if (next != NULL) {
+        next->below = prev;
+    } else {
+        g_top_panel = prev;
+    }
+    pan->below = NULL;
+    pan->above = NULL;
+}
+
+WINDOW *panel_window(const PANEL *pan) {
+    return (pan != NULL) ? pan->win : NULL;
+}
+
+int show_panel(PANEL *pan) {
+    if (pan == NULL || pan->win == NULL) {
+        return ERR;
+    }
+    if (pan == g_top_panel) {
+        touch_entire_window(pan->win);
+        return OK;
+    }
+    if (panel_is_linked(pan)) {
+        unlink_visible_panel(pan);
+    }
+    pan->above = NULL;
+    pan->below = g_top_panel;
+    if (g_top_panel != NULL) {
+        g_top_panel->above = pan;
+    } else {
+        g_bottom_panel = pan;
+    }
+    g_top_panel = pan;
+    touch_entire_window(pan->win);
+    return OK;
+}
+
+int top_panel(PANEL *pan) {
+    return show_panel(pan);
+}
+
+int hide_panel(PANEL *pan) {
+    if (pan == NULL) {
+        return ERR;
+    }
+    if (panel_is_linked(pan)) {
+        touch_obscured_below(pan, pan->win);
+        unlink_visible_panel(pan);
+    } else {
+        pan->below = NULL;
+        pan->above = NULL;
+    }
+    return OK;
+}
+
+int bottom_panel(PANEL *pan) {
+    if (pan == NULL || pan->win == NULL) {
+        return ERR;
+    }
+    if (pan == g_bottom_panel) {
+        return OK;
+    }
+    if (panel_is_linked(pan)) {
+        int ry0, ry1, rx0, rx1;
+        if (win_bounds(pan->win, &ry0, &ry1, &rx0, &rx1)) {
+            for (const PANEL *p = pan->below; p != NULL; p = p->below) {
+                if (p->win != NULL) {
+                    touch_overlap_on_target(p->win, ry0, ry1, rx0, rx1);
+                }
+            }
+        }
+        unlink_visible_panel(pan);
+    }
+    pan->below = NULL;
+    pan->above = g_bottom_panel;
+    if (g_bottom_panel != NULL) {
+        g_bottom_panel->below = pan;
+    } else {
+        g_top_panel = pan;
+    }
+    g_bottom_panel = pan;
+    touch_entire_window(pan->win);
+    return OK;
+}
+
+PANEL *new_panel(WINDOW *win) {
+    if (win == NULL) {
+        return NULL;
+    }
+    PANEL *pan = (PANEL *)malloc(sizeof(PANEL));
+    if (pan == NULL) {
+        return NULL;
+    }
+    pan->win = win;
+    pan->below = NULL;
+    pan->above = NULL;
+    pan->user = NULL;
+    (void)show_panel(pan);
+    return pan;
+}
+
+int del_panel(PANEL *pan) {
+    if (pan == NULL) {
+        return ERR;
+    }
+    (void)hide_panel(pan);
+    free(pan);
+    return OK;
+}
+
+int move_panel(PANEL *pan, int starty, int startx) {
+    if (pan == NULL || pan->win == NULL) {
+        return ERR;
+    }
+    int vis = panel_is_linked(pan);
+    if (vis) {
+        touch_obscured_below(pan, pan->win);
+    }
+    if (mvwin(pan->win, starty, startx) == ERR) {
+        return ERR;
+    }
+    if (vis) {
+        touch_entire_window(pan->win);
+    }
+    return OK;
+}
+
+int replace_panel(PANEL *pan, WINDOW *win) {
+    if (pan == NULL || win == NULL) {
+        return ERR;
+    }
+    int vis = panel_is_linked(pan);
+    if (vis) {
+        touch_obscured_below(pan, pan->win);
+    }
+    pan->win = win;
+    if (vis) {
+        touch_entire_window(pan->win);
+    }
+    return OK;
+}
+
+PANEL *panel_above(const PANEL *pan) {
+    if (pan == NULL) {
+        return g_bottom_panel;
+    }
+    return panel_is_linked(pan) ? pan->above : NULL;
+}
+
+PANEL *panel_below(const PANEL *pan) {
+    if (pan == NULL) {
+        return g_top_panel;
+    }
+    return panel_is_linked(pan) ? pan->below : NULL;
+}
+
+int set_panel_userptr(PANEL *pan, const void *uptr) {
+    if (pan == NULL) {
+        return ERR;
+    }
+    pan->user = uptr;
+    return OK;
+}
+
+const void *panel_userptr(const PANEL *pan) {
+    return (pan != NULL) ? pan->user : NULL;
+}
+
+int panel_hidden(const PANEL *pan) {
+    if (pan == NULL) {
+        return ERR;
+    }
+    return panel_is_linked(pan) ? FALSE : TRUE;
+}
+
+static void propagate_touched_lines_upward(WINDOW *lower_win, const PANEL *first_upper) {
+    int ly0, ly1, lx0, lx1;
+    if (!win_bounds(lower_win, &ly0, &ly1, &lx0, &lx1)) {
+        return;
+    }
+    int lrows = ly1 - ly0 + 1;
+    for (int line = 0; line < lrows; line++) {
+        if (!is_linetouched(lower_win, line)) {
+            continue;
+        }
+        int screen_y = ly0 + line;
+        for (const PANEL *up = first_upper; up != NULL; up = up->above) {
+            int uy0, uy1, ux0, ux1;
+            if (!win_bounds(up->win, &uy0, &uy1, &ux0, &ux1)) {
+                continue;
+            }
+            int ox0 = (lx0 > ux0) ? lx0 : ux0;
+            int ox1 = (lx1 < ux1) ? lx1 : ux1;
+            if (screen_y >= uy0 && screen_y <= uy1 && ox0 <= ox1) {
+                (void)wtouchln(up->win, screen_y - uy0, 1, 1);
+            }
+        }
+    }
+}
+
+void update_panels(void) {
+    if (stdscr != NULL) {
+        propagate_touched_lines_upward(stdscr, g_bottom_panel);
+    }
+    for (PANEL *p = g_bottom_panel; p != NULL; p = p->above) {
+        if (p->win != NULL) {
+            propagate_touched_lines_upward(p->win, p->above);
+        }
+    }
+    if (stdscr != NULL) {
+        (void)wnoutrefresh(stdscr);
+    }
+    for (PANEL *p = g_bottom_panel; p != NULL; p = p->above) {
+        if (p->win != NULL) {
+            (void)wnoutrefresh(p->win);
+        }
+    }
+}
+"""
+
 
 def extract_macho_exports_trie_symbols(raw: bytes) -> set[str]:
     """Walks `LC_DYLD_EXPORTS_TRIE` (`0x80000033`) or `LC_DYLD_INFO_ONLY` (`0x80000022`) ULEB128 exports trie."""
@@ -1013,6 +1434,46 @@ def extract_macho_exports_trie_symbols(raw: bytes) -> set[str]:
     return found
 
 
+def resolve_host_darwin_cross_toolchain() -> tuple[str, list[str]]:
+    """Resolves host `clang` and Mach-O `ld64.lld` / `rust-lld -flavor darwin` linker."""
+    clang_bin = next(
+        (
+            shutil.which(c)
+            for c in ("clang", "clang-18", "clang-17", "clang-16", "clang-15", "clang-14")
+            if shutil.which(c)
+        ),
+        None,
+    )
+    if not clang_bin:
+        raise RuntimeError("Host `clang` is required to cross-compile x86_64-apple-darwin24 standalone dylibs")
+
+    ld_cmd: list[str] | None = None
+    for cand in (
+        "ld64.lld",
+        "ld64.lld-18",
+        "ld64.lld-17",
+        "ld64.lld-16",
+        "ld64.lld-15",
+        "ld64.lld-14",
+        "/usr/lib/llvm-14/bin/ld64.lld",
+    ):
+        resolved = cand if Path(cand).is_file() else shutil.which(cand)
+        if resolved:
+            ld_cmd = [resolved]
+            break
+    if ld_cmd is None:
+        for flavor_cand in (
+            shutil.which("lld"),
+            "/usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld",
+        ):
+            if flavor_cand and Path(flavor_cand).is_file():
+                ld_cmd = [flavor_cand, "-flavor", "darwin"]
+                break
+    if ld_cmd is None:
+        raise RuntimeError("Host `ld64.lld` / `lld` is required to link x86_64-apple-darwin24 standalone dylibs")
+    return clang_bin, ld_cmd
+
+
 def build_standalone_libsbuf_dylib(cache_dir: Path) -> bytes:
     """Compiles & links genuine `x86_64-apple-darwin24.2` `MH_DYLIB` `/usr/lib/libsbuf.dylib` (`1.0.0`) with ad-hoc SHA-256 `CS_CodeDirectory`."""
     cached_p = cache_dir / "libsbuf-1.0.0-x86_64-darwin24.dylib"
@@ -1020,28 +1481,10 @@ def build_standalone_libsbuf_dylib(cache_dir: Path) -> bytes:
     stamp_p = cache_dir / "libsbuf-1.0.0-x86_64-darwin24.dylib.sha256"
     if cached_p.exists() and stamp_p.exists() and stamp_p.read_text(encoding="utf-8").strip() == src_digest:
         raw = cached_p.read_bytes()
-        if verify_codesig_page0(raw) and set(LIBSBUF_TBD_EXPORTS).issubset(extract_macho_exports_trie_symbols(raw)):
+        if verify_codesig_all_pages(raw) and set(LIBSBUF_TBD_EXPORTS).issubset(extract_macho_exports_trie_symbols(raw)):
             return raw
 
-    clang_bin = next(
-        (shutil.which(c) for c in ("clang", "clang-18", "clang-17", "clang-16", "clang-15", "clang-14") if shutil.which(c)),
-        None,
-    )
-    if not clang_bin:
-        raise RuntimeError("Host `clang` is required to cross-compile x86_64-apple-darwin24 libsbuf.dylib")
-
-    ld_cmd: list[str] | None = None
-    for cand in ("ld64.lld", "ld64.lld-18", "ld64.lld-17", "ld64.lld-16", "ld64.lld-15", "ld64.lld-14", "/usr/lib/llvm-14/bin/ld64.lld"):
-        resolved = cand if Path(cand).is_file() else shutil.which(cand)
-        if resolved:
-            ld_cmd = [resolved]
-            break
-    if ld_cmd is None:
-        lld_generic = shutil.which("lld")
-        if lld_generic:
-            ld_cmd = [lld_generic, "-flavor", "darwin"]
-    if ld_cmd is None:
-        raise RuntimeError("Host `ld64.lld` / `lld` is required to link x86_64-apple-darwin24 libsbuf.dylib")
+    clang_bin, ld_cmd = resolve_host_darwin_cross_toolchain()
 
     with tempfile.TemporaryDirectory(prefix="rxnu_libsbuf_build_") as td:
         td_p = Path(td)
@@ -1105,12 +1548,103 @@ def build_standalone_libsbuf_dylib(cache_dir: Path) -> bytes:
     info = inspect_macho(raw)
     if info["filetype"] != 6 or info["id_dylib"] != "/usr/lib/libsbuf.dylib" or info["codesig"] is None:
         raise RuntimeError(f"Unexpected libsbuf.dylib Mach-O metadata: {info}")
-    if not verify_codesig_page0(raw):
+    if not verify_codesig_all_pages(raw):
         raise RuntimeError("Ad-hoc CS_CodeDirectory SHA-256 verification failed on libsbuf.dylib")
     exported = extract_macho_exports_trie_symbols(raw)
     missing_syms = sorted(set(LIBSBUF_TBD_EXPORTS) - exported)
     if missing_syms:
         raise RuntimeError(f"libsbuf.dylib missing required MacOSX15.2.sdk exports: {missing_syms}")
+
+    cached_p.write_bytes(raw)
+    stamp_p.write_text(src_digest + "\n", encoding="utf-8")
+    return raw
+
+
+def build_standalone_libpanel_dylib(cache_dir: Path) -> bytes:
+    """Compiles & links genuine `x86_64-apple-darwin24.2` `MH_DYLIB` `/usr/lib/libpanel.5.4.dylib` (`5.4.0`) with ad-hoc SHA-256 `CS_CodeDirectory`."""
+    cached_p = cache_dir / "libpanel-5.4.0-x86_64-darwin24.dylib"
+    src_digest = hashlib.sha256(LIBPANEL_C_SOURCE.encode("utf-8")).hexdigest()[:16]
+    stamp_p = cache_dir / "libpanel-5.4.0-x86_64-darwin24.dylib.sha256"
+    if cached_p.exists() and stamp_p.exists() and stamp_p.read_text(encoding="utf-8").strip() == src_digest:
+        raw = cached_p.read_bytes()
+        if verify_codesig_all_pages(raw) and set(LIBPANEL_TBD_EXPORTS).issubset(extract_macho_exports_trie_symbols(raw)):
+            return raw
+
+    clang_bin, ld_cmd = resolve_host_darwin_cross_toolchain()
+
+    with tempfile.TemporaryDirectory(prefix="rxnu_libpanel_build_") as td:
+        td_p = Path(td)
+        c_file = td_p / "panel_darwin.c"
+        o_file = td_p / "panel_darwin.o"
+        out_dylib = td_p / "libpanel.5.4.dylib"
+        sdk_lib = td_p / "usr" / "lib"
+        sdk_lib.mkdir(parents=True, exist_ok=True)
+        c_file.write_text(LIBPANEL_C_SOURCE, encoding="utf-8")
+        (sdk_lib / "libSystem.tbd").write_text(MINIMAL_LIBSYSTEM_TBD, encoding="utf-8")
+        (sdk_lib / "libSystem.B.tbd").write_text(MINIMAL_LIBSYSTEM_TBD, encoding="utf-8")
+        (sdk_lib / "libncurses.5.4.tbd").write_text(MINIMAL_LIBNCURSES_54_TBD, encoding="utf-8")
+        (sdk_lib / "libncurses.tbd").write_text(MINIMAL_LIBNCURSES_54_TBD, encoding="utf-8")
+
+        subprocess.run(
+            [
+                clang_bin,
+                "--target=x86_64-apple-darwin24.2",
+                "-mmacosx-version-min=15.0",
+                "-O2",
+                "-fPIC",
+                "-fno-stack-protector",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-c",
+                str(c_file),
+                "-o",
+                str(o_file),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                *ld_cmd,
+                "-arch",
+                "x86_64",
+                "-platform_version",
+                "macos",
+                "15.0.0",
+                "15.2",
+                "-dylib",
+                "-install_name",
+                LIBPANEL_INSTALL_NAME,
+                "-current_version",
+                LIBPANEL_VERSION,
+                "-compatibility_version",
+                LIBPANEL_VERSION,
+                "-adhoc_codesign",
+                "-syslibroot",
+                str(td_p),
+                "-L",
+                str(sdk_lib),
+                "-lncurses.5.4",
+                "-lSystem",
+                str(o_file),
+                "-o",
+                str(out_dylib),
+            ],
+            check=True,
+        )
+        raw = out_dylib.read_bytes()
+
+    info = inspect_macho(raw)
+    if info["filetype"] != 6 or info["id_dylib"] != LIBPANEL_INSTALL_NAME or info["codesig"] is None:
+        raise RuntimeError(f"Unexpected libpanel.5.4.dylib Mach-O metadata: {info}")
+    if set(info["load_dylibs"]) != {"/usr/lib/libncurses.5.4.dylib", "/usr/lib/libSystem.B.dylib"}:
+        raise RuntimeError(f"Unexpected libpanel.5.4.dylib LC_LOAD_DYLIB list: {info['load_dylibs']}")
+    if not verify_codesig_all_pages(raw):
+        raise RuntimeError("Ad-hoc CS_CodeDirectory SHA-256 verification failed on libpanel.5.4.dylib")
+    exported = extract_macho_exports_trie_symbols(raw)
+    missing_syms = sorted(set(LIBPANEL_TBD_EXPORTS) - exported)
+    if missing_syms:
+        raise RuntimeError(f"libpanel.5.4.dylib missing required MacOSX15.2.sdk exports: {missing_syms}")
 
     cached_p.write_bytes(raw)
     stamp_p.write_text(src_digest + "\n", encoding="utf-8")
@@ -1309,9 +1843,11 @@ def stage_toolchains(cache_dir: Path, stage_dir: Path, include_sdk: bool = True)
             )
     nar_cache.clear()
 
-    # 1b. Build & stage standalone Darwin 24 `libsbuf.dylib` (`/usr/lib/libsbuf.dylib` `1.0.0`)
-    # unblocking BaseSystem `/usr/bin/uptime`, `/usr/bin/w`, and `/usr/bin/apply`:
+    # 1b. Build & stage standalone Darwin 24 overlays in `/usr/local/lib`:
+    #   - `libsbuf.dylib` (`/usr/lib/libsbuf.dylib` `1.0.0`) for BaseSystem `/usr/bin/{uptime,w,apply}`
+    #   - `libpanel.5.4.dylib` (`/usr/lib/libpanel.5.4.dylib` `5.4.0`) for CPython `python3` / `libpython3.12.dylib`
     (lib_dir / "libsbuf.dylib").write_bytes(build_standalone_libsbuf_dylib(cache_dir))
+    (lib_dir / "libpanel.5.4.dylib").write_bytes(build_standalone_libpanel_dylib(cache_dir))
 
     # 2. Stage Homebrew GHCR `git 2.49.0` (`sonoma` `x86_64`) + `pcre2` + `gettext`
     git_tgz = download_ghcr_bottle(cache_dir, *GHCR_BOTTLES[0])
@@ -1334,6 +1870,13 @@ def stage_toolchains(cache_dir: Path, stage_dir: Path, include_sdk: bool = True)
                         tf.extractfile(m).read(), "@loader_path", dylib_install_name="libintl.8.dylib"
                     )
                 )
+    # Homebrew compiles Intel Sonoma `git` with `--prefix=/usr/local/opt/git`, so `git init` resolves
+    # `git_system_path("share/git-core/templates")` to `/usr/local/opt/git/share/git-core/templates`.
+    # Stage templates under both `/usr/local/share/git-core/templates` and `/usr/local/opt/git/share/git-core/templates`.
+    git_template_roots = (
+        stage_dir / "share" / "git-core" / "templates",
+        stage_dir / "opt" / "git" / "share" / "git-core" / "templates",
+    )
     with tarfile.open(git_tgz, "r:gz") as tf:
         for m in tf.getmembers():
             if m.isfile() and m.name.endswith("/bin/git"):
@@ -1345,15 +1888,24 @@ def stage_toolchains(cache_dir: Path, stage_dir: Path, include_sdk: bool = True)
                 )
                 (libexec_git / "git-remote-http").write_bytes(http_reloc)
                 (libexec_git / "git-remote-https").write_bytes(http_reloc)
-            elif m.isfile() and "/share/git-core/templates/" in m.name:
+            elif "/share/git-core/templates/" in m.name:
                 rel_t = m.name.split("/share/git-core/templates/", 1)[1]
-                out_t = stage_dir / "share" / "git-core" / "templates" / rel_t
-                out_t.parent.mkdir(parents=True, exist_ok=True)
-                out_t.write_bytes(tf.extractfile(m).read())
+                if not rel_t:
+                    continue
+                if m.isdir():
+                    for tmpl_root in git_template_roots:
+                        (tmpl_root / rel_t).mkdir(parents=True, exist_ok=True)
+                elif m.isfile():
+                    raw_t = tf.extractfile(m).read()
+                    for tmpl_root in git_template_roots:
+                        out_t = tmpl_root / rel_t
+                        out_t.parent.mkdir(parents=True, exist_ok=True)
+                        out_t.write_bytes(raw_t)
 
-    # 3. Stage Official Go 1.23.6 `darwin-amd64` (`bin/go`, `bin/gofmt`, `pkg/tool/darwin_amd64/*`, core `src/`)
+    # 3. Stage Official Go 1.23.6 `darwin-amd64` (`bin/go`, `bin/gofmt`, `pkg/include/*`, `pkg/tool/darwin_amd64/*`, core `src/`)
     go_tgz = download_cached(GO_URL, cache_dir / "go1.23.6.darwin-amd64.tar.gz")
     keep_go_tools = {"compile", "link", "asm", "cgo", "pack", "vet", "buildid"}
+    go_pkg_include_files: list[str] = []
     with tarfile.open(go_tgz, "r:gz") as tf:
         for m in tf.getmembers():
             if not m.isfile():
@@ -1362,6 +1914,12 @@ def stage_toolchains(cache_dir: Path, stage_dir: Path, include_sdk: bool = True)
                 (stage_dir / Path(m.name).name).write_bytes(tf.extractfile(m).read())
             elif m.name in ("go/bin/go", "go/bin/gofmt"):
                 (bin_dir / Path(m.name).name).write_bytes(extract_x86_64_macho(tf.extractfile(m).read()))
+            elif m.name.startswith("go/pkg/include/"):
+                rel_inc = m.name[len("go/") :]
+                dst_inc = stage_dir / rel_inc
+                dst_inc.parent.mkdir(parents=True, exist_ok=True)
+                dst_inc.write_bytes(tf.extractfile(m).read())
+                go_pkg_include_files.append(rel_inc)
             elif m.name.startswith("go/pkg/tool/darwin_amd64/"):
                 tname = Path(m.name).name
                 if tname in keep_go_tools:
@@ -1421,16 +1979,17 @@ def stage_toolchains(cache_dir: Path, stage_dir: Path, include_sdk: bool = True)
             sdk_pkg, stage_dir / "sdk" / "MacOSX15.2.sdk"
         )
 
-    return verify_staged_machos(stage_dir, sdk_files_count)
+    return verify_staged_machos(stage_dir, sdk_files_count, sorted(go_pkg_include_files))
 
 
-def verify_staged_machos(stage_dir: Path, sdk_files_count: int) -> dict:
+def verify_staged_machos(stage_dir: Path, sdk_files_count: int, go_pkg_include_files: list[str]) -> dict:
     """Audits every primary tool & bundled `.dylib` for `0xFEEDFACF` `x86_64`, closed dylibs, & Page-0 SHA-256."""
     primary_tools = ["top", "clang", "lld", "go", "git", "python3"]
     report: dict = {
         "volume_label": VOLUME_LABEL,
         "target_triple": "x86_64-apple-darwin24.2",
         "sdk_files_count": sdk_files_count,
+        "go_pkg_include_files": go_pkg_include_files,
         "tools": {},
         "bundled_dylibs": {},
         "basesystem_usr_lib_overlays": {
@@ -1445,7 +2004,18 @@ def verify_staged_machos(stage_dir: Path, sdk_files_count: int) -> dict:
                     "/usr/bin/uptime",
                     "/usr/bin/w",
                 ],
-            }
+            },
+            "/usr/lib/libpanel.5.4.dylib": {
+                "rxnudev1_path": "/lib/libpanel.5.4.dylib",
+                "mounted_usr_local_path": "/usr/local/lib/libpanel.5.4.dylib",
+                "install_name": "/usr/lib/libpanel.5.4.dylib",
+                "current_version": "5.4.0",
+                "compatibility_version": "5.4.0",
+                "unblocks_tools": [
+                    "/usr/local/bin/python3",
+                    "/usr/local/lib/libpython3.12.dylib",
+                ],
+            },
         },
     }
 
@@ -1485,6 +2055,16 @@ def verify_staged_machos(stage_dir: Path, sdk_files_count: int) -> dict:
 
     if "libsbuf.dylib" not in report["bundled_dylibs"]:
         raise RuntimeError("Missing standalone /lib/libsbuf.dylib in staged RXNUDEV1 image")
+    if "libpanel.5.4.dylib" not in report["bundled_dylibs"]:
+        raise RuntimeError("Missing standalone /lib/libpanel.5.4.dylib in staged RXNUDEV1 image")
+    if not (stage_dir / "pkg" / "include" / "textflag.h").is_file():
+        raise RuntimeError("Missing Go assembler header /pkg/include/textflag.h in staged RXNUDEV1 image")
+    for tmpl_check in (
+        stage_dir / "share" / "git-core" / "templates" / "description",
+        stage_dir / "opt" / "git" / "share" / "git-core" / "templates" / "description",
+    ):
+        if not tmpl_check.is_file():
+            raise RuntimeError(f"Missing staged git template file: {tmpl_check}")
     return report
 
 
@@ -1571,15 +2151,33 @@ def build_disk_image(stage_dir: Path, out_img: Path, fmt: str, size_mib: int, ma
             )
             chk = inspect_macho(extracted.read_bytes())
             assert chk["magic"] == "0xfeedfacf" and chk["cputype"] == "0x01000007"
-        sbuf_ext = vdir / "libsbuf.dylib"
+        for dylib_name, expected_id in (
+            ("libsbuf.dylib", "/usr/lib/libsbuf.dylib"),
+            ("libpanel.5.4.dylib", "/usr/lib/libpanel.5.4.dylib"),
+        ):
+            d_ext = vdir / dylib_name
+            subprocess.run(
+                ["mcopy", "-i", mtools_spec, f"::/lib/{dylib_name}", str(d_ext)],
+                env=env,
+                check=True,
+            )
+            d_raw = d_ext.read_bytes()
+            d_chk = inspect_macho(d_raw)
+            assert d_chk["id_dylib"] == expected_id and verify_codesig_all_pages(d_raw)
+        tf_ext = vdir / "textflag.h"
         subprocess.run(
-            ["mcopy", "-i", mtools_spec, "::/lib/libsbuf.dylib", str(sbuf_ext)],
+            ["mcopy", "-i", mtools_spec, "::/pkg/include/textflag.h", str(tf_ext)],
             env=env,
             check=True,
         )
-        sbuf_raw = sbuf_ext.read_bytes()
-        sbuf_chk = inspect_macho(sbuf_raw)
-        assert sbuf_chk["id_dylib"] == "/usr/lib/libsbuf.dylib" and verify_codesig_page0(sbuf_raw)
+        assert b"NOSPLIT" in tf_ext.read_bytes()
+        gt_ext = vdir / "git_template_description"
+        subprocess.run(
+            ["mcopy", "-i", mtools_spec, "::/opt/git/share/git-core/templates/description", str(gt_ext)],
+            env=env,
+            check=True,
+        )
+        assert gt_ext.stat().st_size > 0
 
     return {
         "image_path": str(out_img),
@@ -1601,14 +2199,14 @@ def main() -> None:
     parser.add_argument(
         "--out",
         type=Path,
-        default=Path("/tmp/rxnu_macos_devtools_cache/rxnu_macos_devtools_v1.img"),
-        help="Output mountable GPT+FAT32 (or raw FAT32) disk image path",
+        default=None,
+        help="Output mountable GPT+FAT32 (or raw FAT32) disk image path (defaults to <cache-dir>/rxnu_macos_devtools_v1.img)",
     )
     parser.add_argument(
         "--manifest",
         type=Path,
-        default=Path("/tmp/rxnu_macos_devtools_cache/rxnu_macos_devtools_manifest.json"),
-        help="Output JSON Mach-O & dylib verification manifest path",
+        default=None,
+        help="Output JSON Mach-O & dylib verification manifest path (defaults to <cache-dir>/rxnu_macos_devtools_manifest.json)",
     )
     parser.add_argument(
         "--format",
@@ -1628,24 +2226,29 @@ def main() -> None:
         help="Skip bundling Apple MacOSX15.2.sdk C/C++ headers & .tbd stubs",
     )
     args = parser.parse_args()
+    out_path = args.out if args.out is not None else (args.cache_dir / "rxnu_macos_devtools_v1.img")
+    manifest_path = (
+        args.manifest if args.manifest is not None else (args.cache_dir / "rxnu_macos_devtools_manifest.json")
+    )
 
     args.cache_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rxnu_devtools_stage_") as stage_tmp:
         stage_dir = Path(stage_tmp)
         report = stage_toolchains(args.cache_dir, stage_dir, include_sdk=not args.no_sdk)
-        disk_info = build_disk_image(stage_dir, args.out, args.format, args.size_mib, report)
+        disk_info = build_disk_image(stage_dir, out_path, args.format, args.size_mib, report)
         report["disk"] = disk_info
 
-    args.manifest.parent.mkdir(parents=True, exist_ok=True)
-    args.manifest.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    print(f"[build_macos_devtools_disk] Built {disk_info['format']} image '{args.out}' ({VOLUME_LABEL}):")
+    print(f"[build_macos_devtools_disk] Built {disk_info['format']} image '{out_path}' ({VOLUME_LABEL}):")
     for tname, tinfo in report["tools"].items():
         print(
             f"  bin/{tname:8s} | magic={tinfo['magic']} cputype={tinfo['cputype']} "
             f"size={tinfo['size_bytes']:10,d} B | ncmds={tinfo['ncmds']:2d} | dylibs={tinfo['load_dylibs']}"
         )
     print(f"  bundled_dylibs ({len(report['bundled_dylibs'])}): {sorted(report['bundled_dylibs'].keys())}")
+    print(f"  go_pkg_include ({len(report['go_pkg_include_files'])}): {report['go_pkg_include_files']}")
     print(f"  MacOSX15.2.sdk files: {report['sdk_files_count']}")
 
 

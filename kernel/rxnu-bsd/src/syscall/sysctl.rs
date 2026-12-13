@@ -16,6 +16,23 @@ pub fn set_launchd_single_user_mode(enabled: bool) {
     SYSCTL_SINGLE_USER_MODE.store(i32::from(enabled), Ordering::Release);
 }
 
+fn darwin_var_folder_owner_uid(norm_path: &str) -> Option<u32> {
+    const B32: &[u8; 32] = b"0123456789_bcdfghjklmnpqrstvwxyz";
+    let rest = norm_path
+        .strip_prefix("/private/var/folders/")
+        .or_else(|| norm_path.strip_prefix("/var/folders/"))?;
+    let (bucket, after_bucket) = rest.split_once('/')?;
+    let leaf = after_bucket.split('/').next()?;
+    if bucket.len() != 2 || leaf.len() != 30 {
+        return None;
+    }
+    let mut v = 0u64;
+    for &ch in &leaf.as_bytes()[22..30] {
+        v = (v << 5) | (B32.iter().position(|&c| c == ch)? as u64);
+    }
+    Some((v & 0xFFFF_FFFF) as u32)
+}
+
 pub(super) fn encode_darwin_stat64_info(
     info: VfsStatInfo,
     norm_path: &str,
@@ -24,8 +41,13 @@ pub(super) fn encode_darwin_stat64_info(
     gid: u32,
 ) -> [u8; 144] {
     let is_dir_or_root_sys = (info.mode & 0o170000) == 0o040000 || info.mode == 0o100600;
-    let eff_uid = if is_dir_or_root_sys { 0 } else { uid };
-    let eff_gid = if is_dir_or_root_sys { 0 } else { gid };
+    let (eff_uid, eff_gid) = if let Some(owner_uid) = darwin_var_folder_owner_uid(norm_path) {
+        (owner_uid, owner_uid)
+    } else if is_dir_or_root_sys {
+        (0, 0)
+    } else {
+        (uid, gid)
+    };
     let mut b = [0u8; 144];
     b[0..4].copy_from_slice(&dev_id.to_le_bytes());
     b[4..6].copy_from_slice(&info.mode.to_le_bytes());
@@ -342,6 +364,8 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.iokit_dma_sg_mapper_summary" => Some(&[1, 284]),
         "kern.pci_virtio_9p_summary" => Some(&[1, 285]),
         "kern.txm_domain_guard_v40_summary" => Some(&[1, 286]),
+        "sysctl.proc_cputype" => Some(&[1, 295]),
+        "sysctl.proc_native" => Some(&[1, 296]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -453,7 +477,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             let target_pid = mib.get(2).copied().unwrap_or(proc.pid as i32) as u32;
             Ok((crate::macos_cli_top_ps::encode_kern_procargs2(&proc.vfs, target_pid)?, false))
         }
-        (1, 100) => Ok((b"normal ".to_vec(), false)),
+        (1, 100) => Ok((b"normal\0".to_vec(), false)),
         (1, 59) => {
             let ustack = proc.user_stack_top.load(Ordering::Acquire);
             Ok((ustack.to_le_bytes().to_vec(), true))
@@ -789,6 +813,15 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             super::sysctl_phase25::try_resolve_phase_summary_oid(proc, leaf)
                 .unwrap_or(Err(Errno::Enoent))
         }
+        (1, 295) => {
+            if let Some(&target_pid) = mib.get(2) {
+                if target_pid < 0 {
+                    return Err(Errno::Esrch);
+                }
+            }
+            Ok((0x0100_0007u32.to_le_bytes().to_vec(), true))
+        }
+        (1, 296) => Ok((1i32.to_le_bytes().to_vec(), true)),
         (2, 2) => {
             let mut la = [0u8; 24];
             la[0..4].copy_from_slice(&450u32.to_le_bytes());

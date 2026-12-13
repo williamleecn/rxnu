@@ -1,19 +1,31 @@
-//! Stage M70 (`v13.0.0` GA) — Darwin OpenBSM Security Audit (`xnu/bsd/bsm/audit.h`) &
-//! Kauth Credential Cache ABI Constants, Command Numbers, Policy Flags & Wire Struct Sizes.
+//! Stage M70 (`v13.0.0` GA) & Wave 4 Track 9 — Darwin OpenBSM Security Audit (`xnu/bsd/bsm/audit.h`)
+//! & Kauth Credential Cache ABI Constants, Command Numbers, Policy Flags & Wire Struct Encoders.
 
-/// Darwin BSD syscall numbers for OpenBSM Audit (`xnu/bsd/kern/syscalls.master`).
+use crate::errno::{BsdResult, Errno};
+
+/// Darwin BSD syscall numbers for OpenBSM Audit (`xnu/bsd/kern/syscalls.master`, verified against
+/// macOS 15.2 `24C101` `libsystem_kernel.dylib`: `#350 _audit`, `#351 _auditon`, `#353 _getauid`,
+/// `#354 _setauid`, `#357 _getaudit_addr`, `#358 _setaudit_addr`, `#359 _auditctl`,
+/// `#428 _audit_session_self`, `#429 _audit_session_join`, `#432 _audit_session_port`).
 pub const SYS_AUDIT: u32 = 350;
 pub const SYS_AUDITON_CMD: u32 = 351;
+pub const SYS_AUDITON: u32 = 351;
 pub const SYS_GETAUID_CMD: u32 = 353;
+pub const SYS_GETAUID: u32 = 353;
 pub const SYS_SETAUID: u32 = 354;
 pub const SYS_GETAUDIT: u32 = 355;
 pub const SYS_SETAUDIT: u32 = 356;
 pub const SYS_GETAUDIT_ADDR_CMD: u32 = 357;
+pub const SYS_GETAUDIT_ADDR: u32 = 357;
 pub const SYS_SETAUDIT_ADDR: u32 = 358;
 pub const SYS_AUDITCTL: u32 = 359;
 pub const SYS_AUDIT_SESSION_SELF_CMD: u32 = 428;
+pub const SYS_AUDIT_SESSION_SELF: u32 = 428;
+pub const SYS_AUDITSESSION_SELF: u32 = 428;
 pub const SYS_AUDIT_SESSION_JOIN: u32 = 429;
+pub const SYS_AUDITSESSION_JOIN: u32 = 429;
 pub const SYS_AUDIT_SESSION_PORT: u32 = 432;
+pub const SYS_AUDITSESSION_PORT: u32 = 432;
 
 /// OpenBSM magic & limits (`xnu/bsd/bsm/audit.h`).
 pub const AUDIT_RECORD_MAGIC: u32 = 0x828A_0F1B;
@@ -107,10 +119,12 @@ pub const AU_SESSION_FLAG_IS_REMOTE: u64 = 0x1000;
 pub const AU_SESSION_FLAG_HAS_CONSOLE_ACCESS: u64 = 0x2000;
 pub const AU_SESSION_FLAG_HAS_AUTHENTICATED: u64 = 0x4000;
 
-/// Exact 64-bit Darwin (`x86_64` LP64) wire structure byte sizes.
+/// Exact 64-bit Darwin (`x86_64` LP64) wire structure byte sizes & padded buffer bounds.
 pub const AU_MASK_BYTES: usize = 8;
 pub const AUDITINFO_BYTES: usize = 24;
 pub const AUDITINFO_ADDR_BYTES: usize = 48;
+pub const AUDITINFO_ADDR_MAX_WIRE_BYTES: usize = 128;
+pub const AUDITINFO_ADDR_MAX_USER_LEN: usize = 4096;
 pub const AUDITPINFO_BYTES: usize = 28;
 pub const AUDITPINFO_ADDR_BYTES: usize = 56;
 pub const AU_QCTRL_BYTES: usize = 20;
@@ -123,9 +137,7 @@ pub const KAUTH_NGROUPS_MAX: usize = 16;
 pub const KAUTH_MAXLOGNAME: usize = 64;
 pub const INITIAL_PID1_ASID: i32 = 100_000;
 
-use crate::errno::{BsdResult, Errno};
-
-/// 48-byte Darwin `struct auditinfo_addr` (`xnu/bsd/bsm/audit.h`).
+/// 48-byte Darwin LP64 `struct auditinfo_addr` (`xnu/bsd/bsm/audit.h`, `0x30` bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditInfoAddr {
     pub ai_auid: u32,
@@ -152,13 +164,22 @@ impl AuditInfoAddr {
         }
     }
 
+    pub const fn initial_for_asid(asid: i32) -> Self {
+        let safe_asid = if asid > 0 { asid } else { INITIAL_PID1_ASID };
+        Self {
+            ai_asid: safe_asid,
+            ..Self::initial_session()
+        }
+    }
+
     pub fn encode_48b(&self) -> [u8; AUDITINFO_ADDR_BYTES] {
         let mut out = [0u8; AUDITINFO_ADDR_BYTES];
+        let norm_type = if self.at_type == AU_IPV6 { AU_IPV6 } else { AU_IPV4 };
         out[0..4].copy_from_slice(&self.ai_auid.to_le_bytes());
         out[4..8].copy_from_slice(&self.am_success.to_le_bytes());
         out[8..12].copy_from_slice(&self.am_failure.to_le_bytes());
         out[12..16].copy_from_slice(&self.at_port.to_le_bytes());
-        out[16..20].copy_from_slice(&self.at_type.to_le_bytes());
+        out[16..20].copy_from_slice(&norm_type.to_le_bytes());
         for (i, &w) in self.at_addr.iter().enumerate() {
             let off = 20 + i * 4;
             out[off..off + 4].copy_from_slice(&w.to_le_bytes());
@@ -204,14 +225,22 @@ impl AuditInfoAddr {
         out
     }
 
+    pub fn encode_pinfo_28b(&self, target_pid: i32) -> [u8; AUDITPINFO_BYTES] {
+        let mut out = [0u8; AUDITPINFO_BYTES];
+        out[0..4].copy_from_slice(&target_pid.to_le_bytes());
+        out[4..28].copy_from_slice(&self.encode_legacy_24b());
+        out
+    }
+
     pub fn encode_pinfo_addr_56b(&self, target_pid: i32) -> [u8; AUDITPINFO_ADDR_BYTES] {
         let mut out = [0u8; AUDITPINFO_ADDR_BYTES];
+        let norm_type = if self.at_type == AU_IPV6 { AU_IPV6 } else { AU_IPV4 };
         out[0..4].copy_from_slice(&target_pid.to_le_bytes());
         out[4..8].copy_from_slice(&self.ai_auid.to_le_bytes());
         out[8..12].copy_from_slice(&self.am_success.to_le_bytes());
         out[12..16].copy_from_slice(&self.am_failure.to_le_bytes());
         out[16..20].copy_from_slice(&self.at_port.to_le_bytes());
-        out[20..24].copy_from_slice(&self.at_type.to_le_bytes());
+        out[20..24].copy_from_slice(&norm_type.to_le_bytes());
         for (i, &w) in self.at_addr.iter().enumerate() {
             let off = 24 + i * 4;
             out[off..off + 4].copy_from_slice(&w.to_le_bytes());
@@ -221,4 +250,3 @@ impl AuditInfoAddr {
         out
     }
 }
-

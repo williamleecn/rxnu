@@ -1,5 +1,5 @@
 //! Stage M34 (`v5.4.0`) — Target-Task-Bound Mach & `launchd` MIG Subsystems
-//! (`host_priv 400`, `mach_port 3200`, `task 3400`, `thread_act 3600`, `mach_vm 4800`).
+//! (`host_priv 400`, `mach_port 3200`, `task 3400`, `thread_act 3600`, `mach_vm 4800`, `dirhelper 47213`).
 
 use super::*;
 use alloc::collections::BTreeMap;
@@ -150,6 +150,9 @@ impl IokitMigServer {
         body: &[u8],
         packet: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
+        if let Some(xpc_res) = self.try_handle_xpc_pipe_dirhelper_lookup(caller, req_hdr, body) {
+            return xpc_res;
+        }
         let target = self.resolve_target_task(caller, req_hdr.msgh_remote_port);
 
         match req_hdr.msgh_id {
@@ -160,7 +163,10 @@ impl IokitMigServer {
             MIG_HOST_PROCESSORS => self.srv_407_host_processors(caller, req_hdr),
             MIG_HOST_PROCESSOR_SETS => self.srv_419_host_processor_sets(caller, req_hdr),
             MIG_PROCESSOR_SET_STATISTICS => self.srv_4000_processor_set_statistics(req_hdr, body),
-            MIG_PROCESSOR_SET_TASKS | MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR => {
+            4004
+            | MIG_PROCESSOR_SET_TASKS
+            | 4008
+            | MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR => {
                 self.srv_4005_processor_set_tasks(caller, req_hdr, body)
             }
             MIG_PROCESSOR_SET_THREADS => self.srv_4006_processor_set_threads(caller, req_hdr),
@@ -317,7 +323,7 @@ impl IokitMigServer {
             }
 
             MIG_MACH_PORT_TYPE => self.srv_3206_mach_port_type(&target, req_hdr, body),
-            MIG_MACH_PORT_ALLOCATE => {
+            MIG_MACH_PORT_ALLOCATE | 3219 => {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 let right = if r.skip_ndr().is_ok() {
                     r.read_u32().unwrap_or(1)
@@ -378,6 +384,7 @@ impl IokitMigServer {
                     Some(&[cnt as u64]),
                 ))
             }
+            // `_kernelrpc_mach_port_move_member_mig` (`MIG 3212`)
             3212 => {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 if r.skip_ndr().is_ok() {
@@ -449,7 +456,7 @@ impl IokitMigServer {
                     ))
                 }
             }
-            // `mach_port_insert_right(target_task, name, poly, polyPoly)` (`MIG 3214`)
+            // `MIG 3214`: complex -> `mach_port_insert_right`; non-complex -> `mach_port_insert_member` (`pset == 0` removes from pset).
             3214 => {
                 if req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 16 + 12 {
                     let pd = MachPortDescriptorWire::decode(
@@ -467,15 +474,32 @@ impl IokitMigServer {
                             .lock()
                             .insert_right_with_name(desired_name, port, kind)?;
                     }
+                } else {
+                    let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                    r.skip_ndr()?;
+                    let member = PortName(r.read_u32()?);
+                    let pset = PortName(r.read_u32()?);
+                    let mut ipc = target.ipc.lock();
+                    if pset.raw() == 0 {
+                        ipc.move_pset_member(member, PortName::NULL)?;
+                    } else {
+                        ipc.insert_pset_member(member, pset)?;
+                    }
                 }
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
-            // `mach_port_extract_right(target_task, name, msgt_name, &poly)` (`MIG 3215`)
+            // `MIG 3215`: `arg1 == 0 || PortName(arg1).slot_index().is_some()` -> `mach_port_move_member(member, pset)`;
+            // else (`msgt_name` `16..=21`) -> `mach_port_extract_right(target, name, msgt_name, &poly)`.
             3215 => {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 r.skip_ndr()?;
                 let name = PortName(r.read_u32()?);
-                let msgt_name = r.read_u32()? as u8;
+                let arg1 = r.read_u32()?;
+                if arg1 == 0 || PortName(arg1).slot_index().is_some() {
+                    target.ipc.lock().move_pset_member(name, PortName(arg1))?;
+                    return Ok(encode_mig_error_reply(req_hdr, KernReturn::Success));
+                }
+                let msgt_name = arg1 as u8;
                 let inflight = copyin_port_right(&mut target.ipc.lock(), name, msgt_name)
                     .map_err(|_| KernReturn::InvalidRight)?;
                 let caller_pn = copyout_port_right(&mut caller.ipc.lock(), inflight);
@@ -484,18 +508,22 @@ impl IokitMigServer {
                 ))
             }
             MIG_MACH_PORT_GET_ATTRIBUTES => self.srv_3218_mach_port_get_attributes(req_hdr, body),
+            // `_kernelrpc_mach_port_insert_member_mig` (`MIG 3226`)
             3226 => {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 if r.skip_ndr().is_ok() {
                     if let (Ok(member), Ok(pset)) = (r.read_u32(), r.read_u32()) {
-                        let _ = target
-                            .ipc
-                            .lock()
-                            .insert_pset_member(PortName(member), PortName(pset));
+                        let mut ipc = target.ipc.lock();
+                        if pset == 0 {
+                            let _ = ipc.move_pset_member(PortName(member), PortName::NULL);
+                        } else {
+                            let _ = ipc.insert_pset_member(PortName(member), PortName(pset));
+                        }
                     }
                 }
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
+            // `_kernelrpc_mach_port_extract_member_mig` (`MIG 3227`)
             3227 => {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 if r.skip_ndr().is_ok() {
@@ -663,7 +691,7 @@ impl IokitMigServer {
             // `mach_port_is_connection_for_service` (`MIG 3240`): `filter_policy_id = 0`
             3240 => Ok(Self::encode_single_u64_reply(req_hdr, 0)),
             3241 => Err(KernReturn::NotSupported),
-            3202 | 3203 | 3210 | 3216 | MIG_MACH_PORT_SET_ATTRIBUTES | 3221 | 3242 => {
+            3202 | 3203 | 3210 | 3216 | MIG_MACH_PORT_SET_ATTRIBUTES | 3220 | 3221 | 3242 => {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
 
@@ -854,7 +882,9 @@ impl IokitMigServer {
                 let is_self = u32::from(target.pid == caller.pid);
                 Ok(Self::encode_single_u32_reply(req_hdr, is_self))
             }
-            225 | 227 | MIG_HOST_REQUEST_NOTIFICATION
+            225
+            | 227
+            | MIG_HOST_REQUEST_NOTIFICATION
             | MIG_TASK_SET_INFO
             | MIG_TASK_POLICY_SET
             | 3423
@@ -866,7 +896,8 @@ impl IokitMigServer {
             | MIG_TASK_DYLD_INFO_NOTIFY_REGISTER
             | 3459
             | 8000
-            | 8001 => Ok(encode_mig_error_reply(req_hdr, KernReturn::Success)),
+            | 8001
+            | 47212..=47215 => Ok(encode_mig_error_reply(req_hdr, KernReturn::Success)),
             MIG_TASK_REGISTER_DYLD_IMAGE_INFOS => {
                 self.srv_3439_register_dyld_image_infos(&target, req_hdr, body)
             }
@@ -894,7 +925,9 @@ impl IokitMigServer {
             MIG_MACH_VM_PURGABLE_CONTROL => Ok(Self::encode_single_u32_reply(req_hdr, 0)),
             4822..=4825 => Err(KernReturn::NotSupported),
             MIG_BOOTSTRAP_REGISTER => self.srv_404_bootstrap_register(caller, req_hdr, body),
-            MIG_BOOTSTRAP_LOOK_UP => self.srv_405_bootstrap_look_up(caller, req_hdr, body),
+            MIG_BOOTSTRAP_LOOK_UP | MIG_XPC_DOMAIN_BOOTSTRAP_LOOK_UP => {
+                self.srv_bootstrap_look_up_with_fallback(caller, req_hdr, body)
+            }
             _ => {
                 let _ = (
                     BTreeMap::<u32, u32>::new,

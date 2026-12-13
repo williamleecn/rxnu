@@ -1,4 +1,4 @@
-//! `IOFramebufferUserClient` (selectors `0..=25`) and read-only `IOFramebufferSharedUserClient`.
+//! `IOFramebufferUserClient` (selectors `0..=25`) and `IOFramebufferSharedUserClient` (`connect_type = 1` & `3`).
 
 use alloc::string::ToString;
 use alloc::sync::Arc;
@@ -35,7 +35,7 @@ const fn fb_spec(
 }
 
 /// Complete external method validation table for `IOFramebufferUserClient` selectors `0..=25`.
-static IOFB_USER_CLIENT_METHODS: [MethodSpec; 24] = [
+static IOFB_USER_CLIENT_METHODS: [MethodSpec; 26] = [
     fb_spec(K_IOFB_EXT_CREATE_SHARED_CURSOR, CountSpec::Exact(3), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(0)),
     fb_spec(K_IOFB_EXT_GET_PIXEL_INFORMATION, CountSpec::Exact(3), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(IO_PIXEL_INFORMATION_SIZE)),
     fb_spec(K_IOFB_EXT_GET_CURRENT_DISPLAY_MODE, CountSpec::Exact(0), SizeSpec::Exact(0), CountSpec::Exact(2), SizeSpec::Exact(0)),
@@ -44,22 +44,26 @@ static IOFB_USER_CLIENT_METHODS: [MethodSpec; 24] = [
     fb_spec(K_IOFB_EXT_GET_INFO_FOR_DISPLAY_MODE, CountSpec::Exact(1), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Max(IO_FB_DISPLAY_MODE_DESC_SIZE)),
     fb_spec(K_IOFB_EXT_GET_DISPLAY_MODE_COUNT, CountSpec::Exact(0), SizeSpec::Exact(0), CountSpec::Exact(1), SizeSpec::Exact(0)),
     fb_spec(K_IOFB_EXT_GET_DISPLAY_MODES, CountSpec::Exact(0), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Any),
-    fb_spec(K_IOFB_EXT_GET_VRAM_MAP_OFFSET, CountSpec::Exact(1), SizeSpec::Exact(0), CountSpec::Exact(1), SizeSpec::Exact(0)),
+    // Selector 8 (`extGetVRAMMapOffset`): Apple `IOGraphics` passes `0` scalars in (legacy tests pass `1`).
+    fb_spec(K_IOFB_EXT_GET_VRAM_MAP_OFFSET, CountSpec::Any, SizeSpec::Exact(0), CountSpec::Exact(1), SizeSpec::Exact(0)),
     fb_spec(K_IOFB_EXT_SET_BOUNDS, CountSpec::Exact(0), SizeSpec::Any, CountSpec::Exact(0), SizeSpec::Exact(0)),
     fb_spec(K_IOFB_EXT_SET_NEW_CURSOR, CountSpec::Exact(3), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(0)),
-    fb_spec(K_IOFB_EXT_SET_GAMMA_TABLE, CountSpec::Exact(5), SizeSpec::Any, CountSpec::Exact(0), SizeSpec::Exact(0)),
+    fb_spec(K_IOFB_EXT_SET_GAMMA_TABLE, CountSpec::Any, SizeSpec::Any, CountSpec::Exact(0), SizeSpec::Exact(0)),
     fb_spec(K_IOFB_EXT_SET_CURSOR_VISIBLE, CountSpec::Exact(1), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(0)),
-    fb_spec(K_IOFB_EXT_SET_CURSOR_POSITION, CountSpec::Exact(3), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(0)),
+    fb_spec(K_IOFB_EXT_SET_CURSOR_POSITION, CountSpec::Any, SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(0)),
     fb_spec(K_IOFB_EXT_ACKNOWLEDGE_NOTIFICATION, CountSpec::Any, SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(0)),
     fb_spec(K_IOFB_EXT_SET_COLOR_CONVERT_TABLE, CountSpec::Any, SizeSpec::Any, CountSpec::Any, SizeSpec::Any),
     fb_spec(K_IOFB_EXT_SET_CLUT_WITH_ENTRIES, CountSpec::Exact(2), SizeSpec::Any, CountSpec::Exact(0), SizeSpec::Exact(0)),
-    fb_spec(K_IOFB_EXT_VALIDATE_DETAILED_TIMING, CountSpec::Exact(0), SizeSpec::Exact(IO_DETAILED_TIMING_V2_SIZE), CountSpec::Exact(0), SizeSpec::Exact(IO_DETAILED_TIMING_V2_SIZE)),
+    fb_spec(K_IOFB_EXT_VALIDATE_DETAILED_TIMING, CountSpec::Any, SizeSpec::Any, CountSpec::Any, SizeSpec::Any),
     fb_spec(K_IOFB_EXT_GET_ATTRIBUTE, CountSpec::Exact(1), SizeSpec::Exact(0), CountSpec::Exact(1), SizeSpec::Exact(0)),
     fb_spec(K_IOFB_EXT_SET_ATTRIBUTE, CountSpec::Exact(2), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(0)),
     // Selector 20: `wsStart` (0 scalars) OR `setHibernateGammaTable` (3 scalars).
     fb_spec(K_IOFB_EXT_WS_START, CountSpec::Any, SizeSpec::Any, CountSpec::Exact(0), SizeSpec::Exact(0)),
-    fb_spec(K_IOFB_EXT_END_CONNECTION_CHANGE, CountSpec::Any, SizeSpec::Any, CountSpec::Exact(0), SizeSpec::Exact(0)),
+    // Selector 21 (`0x15`): `endConnectionChange` (0 scalars) OR `registerForInterruptType` (4 scalars `[1, 0, machPort, 0x20]`).
+    fb_spec(K_IOFB_EXT_END_CONNECTION_CHANGE, CountSpec::Any, SizeSpec::Any, CountSpec::Any, SizeSpec::Any),
     fb_spec(K_IOFB_EXT_PROCESS_CONNECT_CHANGE, CountSpec::Any, SizeSpec::Any, CountSpec::Any, SizeSpec::Any),
+    fb_spec(K_IOFB_EXT_REQUEST_PROBE, CountSpec::Any, SizeSpec::Any, CountSpec::Any, SizeSpec::Any),
+    fb_spec(K_IOFB_EXT_SET_ATTRIBUTE_FOR_INDEX, CountSpec::Any, SizeSpec::Any, CountSpec::Any, SizeSpec::Any),
     fb_spec(K_IOFB_EXT_SET_HIBERNATE_GAMMA_TABLE_DARWIN24, CountSpec::Exact(3), SizeSpec::Any, CountSpec::Exact(0), SizeSpec::Exact(0)),
 ];
 
@@ -81,8 +85,13 @@ impl IoFramebufferUserClient {
         let ver_low = cursor_version & 0xFFFF;
         let frames = match ver_low {
             K_IOFB_CURSOR_VERSION_2 => K_IOFB_DEFAULT_CURSOR_FRAMES,
-            K_IOFB_CURSOR_VERSION_3 => {
-                (((cursor_version >> 16) & 0xFF) as usize).clamp(1, K_IOFB_MAX_CURSOR_FRAMES)
+            K_IOFB_CURSOR_VERSION_3 | K_IOFB_CURSOR_VERSION_4 => {
+                let hi = ((cursor_version >> 16) & 0xFF) as usize;
+                if hi == 0 {
+                    K_IOFB_DEFAULT_CURSOR_FRAMES
+                } else {
+                    hi.clamp(1, K_IOFB_MAX_CURSOR_FRAMES)
+                }
             }
             _ => return Err(KernReturn::IoBadArgument),
         };
@@ -186,9 +195,17 @@ impl IoFramebufferUserClient {
     }
 
     fn handle_set_gamma_table(&self, args: &MethodArgs<'_>) -> Result<(), KernReturn> {
+        if args.scalars_in.len() < 3 {
+            return Err(KernReturn::IoBadArgument);
+        }
         let ch = args.scalars_in[0] as u32;
         let count = args.scalars_in[1] as u32;
         let width = args.scalars_in[2] as u32;
+        // Apple `IOFBSetGammaTable(fb, 0, 0, 0, NULL)` resets gamma to identity linear.
+        if ch == 0 && count == 0 && args.struct_in.is_empty() {
+            self.core.state.lock().gamma_table.clear();
+            return Ok(());
+        }
         if ch != K_IOFB_GAMMA_CHANNELS
             || !(1..=K_IOFB_MAX_GAMMA_ENTRIES).contains(&count)
             || !(1..=K_IOFB_MAX_GAMMA_WIDTH).contains(&width)
@@ -312,10 +329,12 @@ impl UserClient for IoFramebufferUserClient {
                 Ok(())
             }
             K_IOFB_EXT_GET_VRAM_MAP_OFFSET => {
-                let mode_id = args.scalars_in[0] as i32;
-                let _ = self.core.find_mode(mode_id).ok_or(KernReturn::IoBadArgument)?;
+                // CoreDisplay `IOFBGetFramebufferOffsetForAperture` passes `scalars_in[0] = aperture`
+                // (`0` = `kIOFBSystemAperture`), NOT `mode_id`!
+                let _aperture = args.scalars_in.first().copied().unwrap_or(0);
+                let cur_mode = self.core.backend.current_mode().0;
                 args.scalars_out
-                    .push(self.core.backend.vram_aperture_offset(mode_id));
+                    .push(self.core.backend.vram_aperture_offset(cur_mode));
                 Ok(())
             }
             K_IOFB_EXT_SET_BOUNDS => self.handle_set_bounds(args),
@@ -335,9 +354,12 @@ impl UserClient for IoFramebufferUserClient {
                 self.core.backend.set_cursor_state(x, y, visible, frame)
             }
             K_IOFB_EXT_SET_CURSOR_POSITION => {
+                if args.scalars_in.len() < 2 {
+                    return Err(KernReturn::IoBadArgument);
+                }
                 let x = args.scalars_in[0] as i32;
                 let y = args.scalars_in[1] as i32;
-                let frame = args.scalars_in[2] as u32;
+                let frame = args.scalars_in.get(2).copied().unwrap_or(0) as u32;
                 let visible = {
                     let mut st = self.core.state.lock();
                     if (frame as usize) >= st.cursor_frames_count {
@@ -370,16 +392,91 @@ impl UserClient for IoFramebufferUserClient {
             K_IOFB_EXT_SET_COLOR_CONVERT_TABLE => Err(KernReturn::IoUnsupported),
             K_IOFB_EXT_SET_CLUT_WITH_ENTRIES => self.handle_set_clut(args),
             K_IOFB_EXT_VALIDATE_DETAILED_TIMING => {
-                let timing =
-                    IoDetailedTimingV2::decode(args.struct_in).ok_or(KernReturn::IoBadArgument)?;
-                if timing.horizontal_active == 0
-                    || timing.vertical_active == 0
-                    || timing.pixel_clock == 0
-                {
-                    return Err(KernReturn::IoBadArgument);
+                match args.struct_in.len() {
+                    IO_FB_DISPLAY_MODE_DESC_SIZE => {
+                        // CoreDisplay `IOFBDriverPreflight` passes full 204-byte (`0xcc`) `IOFBDisplayModeDescription`
+                        // (`36`-byte `IODisplayModeInformation` + `168`-byte `IOTimingInformation` at `[36..204]`).
+                        let mut out = [0u8; IO_FB_DISPLAY_MODE_DESC_SIZE];
+                        out.copy_from_slice(args.struct_in);
+                        let mut timing = IoDetailedTimingV2::decode(
+                            &out[IO_FB_DISPLAY_MODE_DESC_DETAILED_OFFSET..],
+                        )
+                        .ok_or(KernReturn::IoBadArgument)?;
+                        let nom_w = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+                        let nom_h = u32::from_le_bytes([out[4], out[5], out[6], out[7]]);
+                        if timing.horizontal_active == 0 {
+                            timing.horizontal_active = nom_w;
+                        }
+                        if timing.vertical_active == 0 {
+                            timing.vertical_active = nom_h;
+                        }
+                        if timing.horizontal_active == 0 || timing.vertical_active == 0 {
+                            return Err(KernReturn::IoBadArgument);
+                        }
+                        if timing.horizontal_blanking == 0 {
+                            timing.horizontal_blanking = 160;
+                        }
+                        if timing.vertical_blanking == 0 {
+                            timing.vertical_blanking = 45;
+                        }
+                        if timing.pixel_clock == 0 {
+                            let pclk = (timing.horizontal_active as u64
+                                + timing.horizontal_blanking as u64)
+                                * (timing.vertical_active as u64
+                                    + timing.vertical_blanking as u64)
+                                * 60;
+                            timing.pixel_clock = pclk;
+                            timing.min_pixel_clock = pclk;
+                            timing.max_pixel_clock = pclk;
+                        }
+                        let cur_tflags = u32::from_le_bytes([out[40], out[41], out[42], out[43]]);
+                        out[40..44]
+                            .copy_from_slice(&(cur_tflags | K_IO_TIMING_FLAG_VALID).to_le_bytes());
+                        out[IO_FB_DISPLAY_MODE_DESC_DETAILED_OFFSET..]
+                            .copy_from_slice(&timing.encode());
+                        args.struct_out.extend_from_slice(&out);
+                        Ok(())
+                    }
+                    168 => {
+                        // 168-byte `IOTimingInformation` (`8`-byte header + `160`-byte `IoDetailedTimingV2`).
+                        let mut out = [0u8; 168];
+                        out.copy_from_slice(args.struct_in);
+                        let mut timing =
+                            IoDetailedTimingV2::decode(&out[8..]).ok_or(KernReturn::IoBadArgument)?;
+                        if timing.horizontal_active == 0 || timing.vertical_active == 0 {
+                            return Err(KernReturn::IoBadArgument);
+                        }
+                        if timing.pixel_clock == 0 {
+                            let pclk = (timing.horizontal_active as u64
+                                + timing.horizontal_blanking.max(160) as u64)
+                                * (timing.vertical_active as u64
+                                    + timing.vertical_blanking.max(45) as u64)
+                                * 60;
+                            timing.pixel_clock = pclk;
+                            timing.min_pixel_clock = pclk;
+                            timing.max_pixel_clock = pclk;
+                        }
+                        let cur_tflags = u32::from_le_bytes([out[4], out[5], out[6], out[7]]);
+                        out[4..8]
+                            .copy_from_slice(&(cur_tflags | K_IO_TIMING_FLAG_VALID).to_le_bytes());
+                        out[8..].copy_from_slice(&timing.encode());
+                        args.struct_out.extend_from_slice(&out);
+                        Ok(())
+                    }
+                    IO_DETAILED_TIMING_V2_SIZE => {
+                        let timing = IoDetailedTimingV2::decode(args.struct_in)
+                            .ok_or(KernReturn::IoBadArgument)?;
+                        if timing.horizontal_active == 0
+                            || timing.vertical_active == 0
+                            || timing.pixel_clock == 0
+                        {
+                            return Err(KernReturn::IoBadArgument);
+                        }
+                        args.struct_out.extend_from_slice(&timing.encode());
+                        Ok(())
+                    }
+                    _ => Err(KernReturn::IoBadArgument),
                 }
-                args.struct_out.extend_from_slice(&timing.encode());
-                Ok(())
             }
             K_IOFB_EXT_GET_ATTRIBUTE => {
                 let attr = args.scalars_in[0] as u32;
@@ -401,14 +498,9 @@ impl UserClient for IoFramebufferUserClient {
             K_IOFB_EXT_SET_ATTRIBUTE => {
                 let attr = args.scalars_in[0] as u32;
                 let val = args.scalars_in[1];
-                let handled = self.core.backend.set_attribute(attr, val)?;
-                let mut st = self.core.state.lock();
-                if handled || st.attributes.contains_key(&attr) {
-                    st.attributes.insert(attr, val);
-                    Ok(())
-                } else {
-                    Err(KernReturn::IoUnsupported)
-                }
+                let _ = self.core.backend.set_attribute(attr, val)?;
+                self.core.state.lock().attributes.insert(attr, val);
+                Ok(())
             }
             K_IOFB_EXT_WS_START => {
                 if args.scalars_in.is_empty() {
@@ -421,13 +513,10 @@ impl UserClient for IoFramebufferUserClient {
                     Err(KernReturn::IoBadArgument)
                 }
             }
-            K_IOFB_EXT_END_CONNECTION_CHANGE => Ok(()),
-            K_IOFB_EXT_PROCESS_CONNECT_CHANGE => {
-                if args.scalars_out.is_empty() {
-                    let _ = args.scalars_in;
-                }
-                Ok(())
-            }
+            K_IOFB_EXT_END_CONNECTION_CHANGE
+            | K_IOFB_EXT_PROCESS_CONNECT_CHANGE
+            | K_IOFB_EXT_REQUEST_PROBE
+            | K_IOFB_EXT_SET_ATTRIBUTE_FOR_INDEX => Ok(()),
             K_IOFB_EXT_SET_HIBERNATE_GAMMA_TABLE_DARWIN24 => self.handle_set_hibernate_gamma(args),
             _ => Err(KernReturn::IoUnsupported),
         }
@@ -473,8 +562,6 @@ impl UserClient for IoFramebufferUserClient {
             .lock()
             .notify_ports
             .push((notify_type, Arc::clone(&port), refcon));
-        // Only send the IOGraphics `(0x87654321, -76)` semaphore handshake pair when `notify_type == 0`;
-        // non-zero VSync / event notification ports (`'vsyn'`, etc.) receive only `OSNotificationHeader64`.
         if notify_type == 0 {
             port.enqueue_message(MachMessage {
                 msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
@@ -504,19 +591,7 @@ impl UserClient for IoFramebufferUserClient {
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        let OsValue::Dict(entries) = props else {
-            return Err(KernReturn::IoBadArgument);
-        };
-        let mut st = self.core.state.lock();
-        for (k, v) in entries {
-            if k == "IOFBTransform" {
-                if let Some(t) = v.as_u64() {
-                    st.transform = t as u32;
-                }
-            }
-            st.config_props.insert(k, v.clone());
-        }
-        Ok(())
+        self.core.state.lock().apply_properties(props)
     }
 
     fn client_close(&self) {
@@ -528,9 +603,10 @@ impl UserClient for IoFramebufferUserClient {
     }
 }
 
-/// Read-only `IOFramebufferSharedUserClient` (connect type `1`, zero external methods).
+/// `IOFramebufferSharedUserClient` (`connect_type = 1` legacy observer & `connect_type = 3` Darwin `StdFBShmem_t`).
 pub struct IoFramebufferSharedUserClient {
     pub(crate) core: Arc<FbCore>,
+    pub(crate) darwin_v3_rw: bool,
 }
 
 impl UserClient for IoFramebufferSharedUserClient {
@@ -558,13 +634,22 @@ impl UserClient for IoFramebufferSharedUserClient {
         match memory_type {
             K_IOFB_CURSOR_MEMORY => {
                 let hw = self.core.backend.supports_hw_cursor();
-                let mut st = self.core.state.lock();
-                let frames = st.ensure_shmem(hw).phys_frames();
-                Ok(SharedMemGrant::new(frames, false))
+                let frames = self.core.state.lock().ensure_shmem(hw).phys_frames();
+                if self.darwin_v3_rw {
+                    self.core.publish_window_server_once();
+                }
+                Ok(SharedMemGrant::new(frames, self.darwin_v3_rw))
             }
-            K_IOFB_VRAM_MEMORY => {
-                Ok(SharedMemGrant::new(self.core.backend.vram_phys_frames(), false))
+            K_IOFB_SYSTEM_APERTURE if self.darwin_v3_rw => {
+                let hw = self.core.backend.supports_hw_cursor();
+                let frames = self.core.state.lock().ensure_shmem(hw).phys_frames();
+                self.core.publish_window_server_once();
+                Ok(SharedMemGrant::new(frames, true))
             }
+            K_IOFB_VRAM_MEMORY => Ok(SharedMemGrant::new(
+                self.core.backend.vram_phys_frames(),
+                self.darwin_v3_rw,
+            )),
             _ => Err(KernReturn::IoUnsupported),
         }
     }
@@ -574,5 +659,23 @@ impl UserClient for IoFramebufferSharedUserClient {
             K_IOFB_VRAM_MEMORY => (MemCacheMode::WriteCombining, 0, 0),
             _ => (MemCacheMode::WriteBack, 0, 0),
         }
+    }
+
+    fn register_notification_port_arc(
+        &self,
+        notify_type: u32,
+        port: Arc<IpcPort>,
+        refcon: u64,
+    ) -> Result<(), KernReturn> {
+        self.core
+            .state
+            .lock()
+            .notify_ports
+            .push((notify_type, port, refcon));
+        Ok(())
+    }
+
+    fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        self.core.state.lock().apply_properties(props)
     }
 }

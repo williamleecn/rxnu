@@ -585,11 +585,13 @@ impl ServiceInstance for IoHidSystemService {
                 client_id: self.core.next_client_id.fetch_add(1, Ordering::Relaxed),
                 class_name: "IOHIDUserClient",
             })),
-            K_IOHID_EVENT_SYSTEM_CONNECT_TYPE => Ok(Arc::new(IoHidUserClient {
-                core: Arc::clone(&self.core),
-                client_id: self.core.next_client_id.fetch_add(1, Ordering::Relaxed),
-                class_name: "IOHIDEventSystemUserClient",
-            })),
+            K_IOHID_QUEUE_CONNECT_TYPE | K_IOHID_EVENT_SYSTEM_CONNECT_TYPE => {
+                Ok(Arc::new(IoHidUserClient {
+                    core: Arc::clone(&self.core),
+                    client_id: self.core.next_client_id.fetch_add(1, Ordering::Relaxed),
+                    class_name: "IOHIDEventSystemUserClient",
+                }))
+            }
             _ => Err(KernReturn::IoBadArgument),
         }
     }
@@ -770,6 +772,17 @@ impl UserClient for IoHidUserClient {
             port,
             refcon,
         });
+        Ok(())
+    }
+
+    fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        let OsValue::Dict(entries) = props else {
+            return Err(KernReturn::IoBadArgument);
+        };
+        let mut st = self.core.state.lock();
+        for (k, v) in entries {
+            st.params.insert(k.clone(), v.clone());
+        }
         Ok(())
     }
 

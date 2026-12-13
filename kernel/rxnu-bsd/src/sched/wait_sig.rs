@@ -10,14 +10,29 @@ use rxnu_hal::arch::UserExceptionAction;
 /// Builds a Ring 3 signal handler entry context (`UContextWire` pushed below `saved_ctx.rsp`),
 /// supporting both direct RXNU signal handlers and native Darwin `libsystem_platform.dylib` `_sigtramp`!
 #[allow(dead_code)]
+#[inline]
+pub(crate) fn current_sched_tid_for_proc(proc: &BsdProcess) -> u64 {
+    GLOBAL_PREEMPT_SCHED
+        .lock()
+        .as_ref()
+        .and_then(|s| {
+            s.tasks
+                .get(s.active_idx())
+                .filter(|t| t.proc.pid == proc.pid)
+                .map(|t| t.tid)
+        })
+        .unwrap_or_else(|| proc.main_tid())
+}
+
 pub(crate) fn build_ring3_signal_handler_context(
     proc: &BsdProcess,
     signo: u32,
     act: &SigActionEntry,
     saved_ctx: SavedRing3Context,
 ) -> Option<SavedRing3Context> {
+    let cur_tid = current_sched_tid_for_proc(proc);
     build_ring3_signal_handler_context_for_thread(
-        proc, proc.main_tid(), signo, act, 0, 0, 0, 0, saved_ctx,
+        proc, cur_tid, signo, act, 0, 0, 0, 0, saved_ctx,
     )
 }
 
@@ -179,15 +194,44 @@ pub(super) fn preempt_user_exception_bridge(
 /// Yields the CPU until `deadline_ns` or until an unblocked signal becomes deliverable on `proc`.
 /// Returns `true` if interrupted early by a pending deliverable signal (`EINTR`).
 pub(crate) fn sleep_until_deadline_or_signal(deadline_ns: u64, proc: &BsdProcess) -> bool {
+    let cur_tid = current_sched_tid_for_proc(proc);
     while monotonic_ns() < deadline_ns {
         pump_hw_network_io();
         let _ = proc.vfs.poll_console_serial_rx();
-        if proc.signals.lock().has_deliverable_signal() {
+        if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
             return true;
         }
         rxnu_hal::arch::wait_for_interrupt_once();
     }
     false
+}
+
+/// Delivers a self-directed pending signal immediately on `SYS_PTHREAD_KILL` / `SYS_KILL` `Ok(0)` return,
+/// preserving `rax = 0` (`CF = 0`) in `saved_ctx` for `InvokeHandler` or exiting with `-(sig as i64)`.
+pub(super) fn deliver_sync_self_signal_on_ok0(
+    proc: &Arc<BsdProcess>,
+    cur_tid: u64,
+    frame: &SyscallFrame,
+) -> Option<SyscallAction> {
+    if !proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+        return None;
+    }
+    match proc.signals.lock().take_next_disposition_for_thread(proc.pid, cur_tid) {
+        Some(SignalDisposition::InvokeHandler { sig, action }) => {
+            let gs_now = current_syscall_user_gs_base();
+            let mut saved_ctx = frame.to_saved_ring3_context(0, proc.cr3_phys(), gs_now);
+            saved_ctx.rflags &= !1u64;
+            let mut sig_ctx = build_ring3_signal_handler_context_for_thread(
+                proc, cur_tid, sig, &action, 0, 0, 0, 0, saved_ctx,
+            )?;
+            sig_ctx.rflags |= 0x200;
+            Some(SyscallAction::SwitchToRing3Context(sig_ctx))
+        }
+        Some(SignalDisposition::TerminateDefault { sig }) => {
+            Some(SyscallAction::ExitRing3Session(-(sig as i64)))
+        }
+        None => None,
+    }
 }
 
 /// Delivers an unblocked pending signal (`InvokeHandler` around an `EINTR` saved frame, or
@@ -196,11 +240,7 @@ pub(super) fn deliver_pending_signal_or_eintr(
     proc: &Arc<BsdProcess>,
     frame: &SyscallFrame,
 ) -> SyscallAction {
-    let cur_tid = GLOBAL_PREEMPT_SCHED
-        .lock()
-        .as_ref()
-        .and_then(|s| s.tasks.get(s.active_idx()).map(|t| t.tid))
-        .unwrap_or_else(|| proc.main_tid());
+    let cur_tid = current_sched_tid_for_proc(proc);
     let disp_opt = proc.signals.lock().take_next_disposition_for_thread(proc.pid, cur_tid);
     match disp_opt {
         Some(SignalDisposition::InvokeHandler { sig, action }) => {
@@ -231,7 +271,7 @@ pub(super) fn handle_nanosleep_or_semwait_syscall(
     decoded: XnuSyscall,
     frame: &SyscallFrame,
 ) -> SyscallAction {
-    let proc = {
+    let (proc, cur_tid) = {
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
         let Some(sched) = g.as_mut() else {
             return SyscallAction::ReturnToUser(0);
@@ -239,7 +279,7 @@ pub(super) fn handle_nanosleep_or_semwait_syscall(
         sched.stats.bsd_syscalls += 1;
         let cur = sched.active_idx();
         sched.tasks[cur].syscalls_made += 1;
-        Arc::clone(&sched.tasks[cur].proc)
+        (Arc::clone(&sched.tasks[cur].proc), sched.tasks[cur].tid)
     };
     let is_nanosleep = matches!(decoded, XnuSyscall::UnixBsd(SYS_NANOSLEEP));
     if is_nanosleep && proc.task.is_single_user_null_bootstrap() {
@@ -247,8 +287,12 @@ pub(super) fn handle_nanosleep_or_semwait_syscall(
             let g = GLOBAL_PREEMPT_SCHED.lock();
             Arc::clone(&g.as_ref().unwrap().router)
         };
+        let disp_cpu = current_cpu_slot();
+        router.push_active_thread_on_cpu(disp_cpu, Arc::clone(&proc), cur_tid);
         let mut local_stats = SyscallStats::default();
-        return router.dispatch(&proc, frame, &mut local_stats);
+        let act = router.dispatch(&proc, frame, &mut local_stats);
+        let _ = router.pop_active_thread_on_cpu(disp_cpu);
+        return act;
     }
     let is_timed_semwait = !is_nanosleep && (frame.arg2_rdx as i32) != 0;
     let wait_ns = if is_nanosleep {
@@ -265,7 +309,7 @@ pub(super) fn handle_nanosleep_or_semwait_syscall(
     } else {
         10_000_000
     };
-    if proc.signals.lock().has_deliverable_signal() {
+    if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
         return deliver_pending_signal_or_eintr(&proc, frame);
     }
     let deadline = monotonic_ns().saturating_add(wait_ns);

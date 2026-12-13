@@ -1,7 +1,10 @@
 //! Stage M47 (`v8.2.0`) — True 4-Core Hardware AP Ring 3 Concurrent Preemptive User Execution
 //! (`CPU#0..CPU#3` symmetric Ring-0 supervisor/worker dispatch via `Vector 0x44` + per-CPU LAPIC timer).
 
-use super::{build_ring3_signal_handler_context, SchedProcState, SchedulerInner, GLOBAL_PREEMPT_SCHED};
+use super::{
+    wait_sig::build_ring3_signal_handler_context_for_thread, SchedProcState, SchedulerInner,
+    GLOBAL_PREEMPT_SCHED,
+};
 use crate::errno::Errno;
 use crate::signal::SignalDisposition;
 use crate::vfs::pump_hw_network_io;
@@ -184,15 +187,19 @@ impl SchedulerInner {
             }
             self.context_switches += 1;
 
+            let next_tid = self.tasks[next_idx].tid;
             let proc = Arc::clone(&self.tasks[next_idx].proc);
-            let disp_opt = proc.signals.lock().take_next_disposition();
+            let disp_opt = proc
+                .signals
+                .lock()
+                .take_next_disposition_for_thread(proc.pid, next_tid);
             if let Some(disp) = disp_opt {
                 match disp {
                     SignalDisposition::InvokeHandler { sig, action } => {
                         let saved = self.tasks[next_idx].ctx;
-                        if let Some(mut sig_ctx) =
-                            build_ring3_signal_handler_context(&proc, sig, &action, saved)
-                        {
+                        if let Some(mut sig_ctx) = build_ring3_signal_handler_context_for_thread(
+                            &proc, next_tid, sig, &action, 0, 0, 0, 0, saved,
+                        ) {
                             sig_ctx.rflags |= 0x200;
                             self.tasks[next_idx].ctx = sig_ctx;
                         }
