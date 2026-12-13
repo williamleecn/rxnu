@@ -336,6 +336,56 @@ impl XnuSyscallRouter {
             SYS_MKFIFOAT => proc.vfs.graft_pgo.handle_sys_mkfifoat(proc, frame),
             SYS_MKNODAT => proc.vfs.graft_pgo.handle_sys_mknodat(proc, frame),
             SYS_GRAB_PGO_DATA => proc.vfs.graft_pgo.handle_sys_grab_pgo_data(proc, frame),
+            // Centennial Phase XX (`M96..M100`, `v18.1.0..v19.0.0` GA):
+            SYS_AIO_FSYNC
+            | SYS_AIO_RETURN
+            | SYS_AIO_SUSPEND
+            | SYS_AIO_CANCEL
+            | SYS_AIO_ERROR
+            | SYS_AIO_READ
+            | SYS_AIO_WRITE
+            | SYS_LIO_LISTIO
+            | SYS_AIO_SUSPEND_NOCANCEL => {
+                proc.vfs.phase20.posix_aio.handle_aio_syscall(proc, num, frame)
+            }
+            SYS_MSGCTL
+            | SYS_MSGGET
+            | SYS_MSGSND
+            | SYS_MSGRCV
+            | SYS_MSGSND_NOCANCEL
+            | SYS_MSGRCV_NOCANCEL => {
+                proc.vfs
+                    .phase20
+                    .sysv_msg_sendfile
+                    .handle_sysv_msg_syscall(proc, num, frame)
+            }
+            SYS_SENDFILE => {
+                proc.vfs.phase20.sysv_msg_sendfile.handle_sys_sendfile(proc, frame)
+            }
+            SYS_CLONEFILEAT => {
+                proc.vfs.phase20.vfs_clone_usrctl.handle_sys_clonefileat(proc, frame)
+            }
+            SYS_FCLONEFILEAT => {
+                proc.vfs.phase20.vfs_clone_usrctl.handle_sys_fclonefileat(proc, frame)
+            }
+            SYS_OPENBYID_NP => {
+                proc.vfs.phase20.vfs_clone_usrctl.handle_sys_openbyid_np(proc, frame)
+            }
+            SYS_IDENTITYSVC => {
+                proc.vfs.phase20.vfs_clone_usrctl.handle_sys_identitysvc(proc, frame)
+            }
+            SYS_USRCTL => {
+                proc.vfs.phase20.vfs_clone_usrctl.handle_sys_usrctl(proc, frame)
+            }
+            SYS_BSDTHREAD_CREATE => {
+                proc.vfs.phase20.centennial.handle_sys_bsdthread_create(proc, frame)
+            }
+            SYS_BSDTHREAD_TERMINATE => {
+                proc.vfs.phase20.centennial.handle_sys_bsdthread_terminate(proc, frame)
+            }
+            SYS_PIVOT_ROOT => {
+                proc.vfs.phase20.centennial.handle_sys_pivot_root(proc, frame)
+            }
             SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
                 let base = crate::rlimit_ledger::available_physical_memory_bytes();
                 let balloon = proc.vfs.vballoon.current_inflated_bytes();

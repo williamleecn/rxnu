@@ -59,6 +59,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                         .deallocate_port(rxnu_mach::PortName(kport));
                 }
             }
+            proc.vfs.phase20.centennial.record_sched_thread_terminate();
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
             let Some(sched) = g.as_mut() else {
                 return SyscallAction::ExitRing3Session(0);
@@ -670,6 +671,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 ctx.user_gs_base = pthread_or_tls;
                 (ctx, tid as i64)
             };
+            proc.vfs.phase20.centennial.record_sched_thread_create();
 
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
             let Some(sched) = g.as_mut() else {

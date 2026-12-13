@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v18.0.0` GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v19.0.0` Centennial GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -34,6 +34,8 @@ pub mod fdinfo_ext;
 pub mod fdinfo_ext_consts;
 pub mod graft_pgo;
 pub mod graft_pgo_consts;
+pub mod hw_watchdog;
+pub mod hw_watchdog_consts;
 pub mod guarded_fd;
 pub mod guarded_fd_consts;
 pub mod ipc_tty;
@@ -51,6 +53,9 @@ pub mod mach_fat;
 pub mod macho;
 pub mod necp;
 pub mod necp_consts;
+pub mod phase20_hub;
+pub mod posix_aio;
+pub mod posix_aio_consts;
 pub mod net_tracker_qos;
 pub mod net_tracker_qos_consts;
 pub mod nvram;
@@ -65,6 +70,8 @@ pub mod psynch;
 pub mod psynch_consts;
 pub mod psynch_global;
 pub mod rlimit_ledger;
+pub mod rxnu_centennial;
+pub mod rxnu_centennial_consts;
 pub mod rlimit_ledger_consts;
 pub mod sandbox;
 pub mod sandbox_consts;
@@ -83,6 +90,8 @@ pub mod stackshot;
 pub mod stackshot_consts;
 pub mod sys_override;
 pub mod sys_override_consts;
+pub mod sysv_msg_sendfile;
+pub mod sysv_msg_sendfile_consts;
 pub mod syscall;
 pub mod syscall_reject;
 pub mod syscall_reject_consts;
@@ -100,6 +109,8 @@ pub mod vconsole_consts;
 pub mod vcrypto;
 pub mod vcrypto_consts;
 pub mod vfs;
+pub mod vfs_clone_usrctl;
+pub mod vfs_clone_usrctl_consts;
 pub mod vscsi;
 pub mod vscsi_consts;
 pub mod vsock;

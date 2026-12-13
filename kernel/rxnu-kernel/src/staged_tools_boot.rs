@@ -89,6 +89,16 @@ const STAGED_VCRYPTOCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/vcryptoctl.macho"));
 const STAGED_GRAFTPGOCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/graftpgoctl.macho"));
+const STAGED_AIOCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/aioctl.macho"));
+const STAGED_SENDFILECTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sendfilectl.macho"));
+const STAGED_CLONECTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/clonectl.macho"));
+const STAGED_WDOGCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/wdogctl.macho"));
+const STAGED_RXNU100CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rxnu100ctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -318,6 +328,31 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_GRAFTPGOCTL,
             "com.apple.graftpgoctl",
         ),
+        (
+            "/usr/bin/aioctl",
+            STAGED_AIOCTL,
+            "com.apple.aioctl",
+        ),
+        (
+            "/usr/bin/sendfilectl",
+            STAGED_SENDFILECTL,
+            "com.apple.sendfilectl",
+        ),
+        (
+            "/usr/bin/clonectl",
+            STAGED_CLONECTL,
+            "com.apple.clonectl",
+        ),
+        (
+            "/usr/bin/wdogctl",
+            STAGED_WDOGCTL,
+            "com.apple.wdogctl",
+        ),
+        (
+            "/usr/bin/rxnu100ctl",
+            STAGED_RXNU100CTL,
+            "com.apple.rxnu100ctl",
+        ),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -384,6 +419,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/overridectl",
         "/usr/bin/vcryptoctl",
         "/usr/bin/graftpgoctl",
+        "/usr/bin/aioctl",
+        "/usr/bin/sendfilectl",
+        "/usr/bin/clonectl",
+        "/usr/bin/wdogctl",
+        "/usr/bin/rxnu100ctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

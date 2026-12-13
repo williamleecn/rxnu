@@ -230,6 +230,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.sys_override_summary" => Some(&[1, 174]),
         "kern.virtio_crypto_summary" => Some(&[1, 175]),
         "kern.graft_pgo_summary" => Some(&[1, 176]),
+        "kern.posix_aio_summary" => Some(&[1, 177]),
+        "kern.sysv_msg_sendfile_summary" => Some(&[1, 178]),
+        "kern.vfs_clone_usrctl_summary" => Some(&[1, 179]),
+        "kern.hw_watchdog_summary" => Some(&[1, 180]),
+        "kern.rxnu_centennial_summary" => Some(&[1, 181]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -275,7 +280,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v18.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v19.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -649,6 +654,31 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 176) => {
             let mut s = proc.vfs.graft_pgo.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 177) => {
+            let mut s = proc.vfs.phase20.posix_aio.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 178) => {
+            let mut s = proc.vfs.phase20.sysv_msg_sendfile.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 179) => {
+            let mut s = proc.vfs.phase20.vfs_clone_usrctl.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 180) => {
+            let mut s = proc.vfs.phase20.hw_watchdog.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 181) => {
+            let mut s = proc.vfs.phase20.centennial.telemetry_summary();
             s.push('\0');
             Ok((s.into_bytes(), false))
         }

@@ -57,6 +57,11 @@ members = [
     "bin-overridectl",
     "bin-vcryptoctl",
     "bin-graftpgoctl",
+    "bin-aioctl",
+    "bin-sendfilectl",
+    "bin-clonectl",
+    "bin-wdogctl",
+    "bin-rxnu100ctl",
 ]
 
 [profile.release]

@@ -587,7 +587,7 @@ impl FdTable {
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeWrite(_)
             | VfsEntry::PtmxMux
-            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto => Err(Errno::Einval),
+            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::WatchdogDev => Err(Errno::Einval),
         }
     }
 
@@ -697,7 +697,7 @@ impl FdTable {
             | VfsEntry::PtmxMux
             | VfsEntry::FsEventsControl
             | VfsEntry::FsEventsClone(_)
-            | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto => Err(Errno::Eacces),
+            | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::WatchdogDev => Err(Errno::Eacces),
         }
     }
 
@@ -948,6 +948,7 @@ impl FdTable {
             VfsEntry::EventlinkDev => Ok(String::from("/dev/eventlink")),
             VfsEntry::VirtioScsi => Ok(String::from("/dev/vscsi0")),
             VfsEntry::VirtioCrypto => Ok(String::from("/dev/vcrypto0")),
+            VfsEntry::WatchdogDev => Ok(String::from("/dev/watchdog0")),
             _ => Err(Errno::Einval),
         }
     }

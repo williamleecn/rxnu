@@ -117,6 +117,7 @@ pub struct RamFs {
     pub sys_override: crate::sys_override::SysOverrideSubsystem,
     pub vcrypto: crate::vcrypto::VirtioCryptoSubsystem,
     pub graft_pgo: crate::graft_pgo::GraftPgoSubsystem,
+    pub phase20: crate::phase20_hub::Phase20Hub,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -184,6 +185,7 @@ impl RamFs {
         init.insert(String::from("/dev/eventlink"), VfsEntry::EventlinkDev);
         init.insert(String::from("/dev/vscsi0"), VfsEntry::VirtioScsi);
         init.insert(String::from("/dev/vcrypto0"), VfsEntry::VirtioCrypto);
+        init.insert(String::from("/dev/watchdog0"), VfsEntry::WatchdogDev);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -240,6 +242,7 @@ impl RamFs {
             sys_override: crate::sys_override::SysOverrideSubsystem::new(),
             vcrypto: crate::vcrypto::VirtioCryptoSubsystem::new(),
             graft_pgo: crate::graft_pgo::GraftPgoSubsystem::new(),
+            phase20: crate::phase20_hub::Phase20Hub::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -284,6 +287,7 @@ impl RamFs {
         g.insert(String::from("/dev/eventlink"), VfsEntry::EventlinkDev);
         g.insert(String::from("/dev/vscsi0"), VfsEntry::VirtioScsi);
         g.insert(String::from("/dev/vcrypto0"), VfsEntry::VirtioCrypto);
+        g.insert(String::from("/dev/watchdog0"), VfsEntry::WatchdogDev);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {

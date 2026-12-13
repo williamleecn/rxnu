@@ -104,6 +104,13 @@ impl FdTable {
             .unwrap_or(false)
     }
 
+    pub fn is_watchdog_dev_fd(&self, fd: i32) -> bool {
+        self.table
+            .get(&fd)
+            .map(|e| matches!(e.file.entry, VfsEntry::WatchdogDev))
+            .unwrap_or(false)
+    }
+
     pub fn check_write_syscall_guard(&self, fd: i32, guard_opt: Option<u64>) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         match guard_opt {

@@ -71,4 +71,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_OVERRIDECTL_MACHO", "overridectl.macho");
     stage_optional_macho(&out_dir, "RXNU_VCRYPTOCTL_MACHO", "vcryptoctl.macho");
     stage_optional_macho(&out_dir, "RXNU_GRAFTPGOCTL_MACHO", "graftpgoctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_AIOCTL_MACHO", "aioctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_SENDFILECTL_MACHO", "sendfilectl.macho");
+    stage_optional_macho(&out_dir, "RXNU_CLONECTL_MACHO", "clonectl.macho");
+    stage_optional_macho(&out_dir, "RXNU_WDOGCTL_MACHO", "wdogctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_RXNU100CTL_MACHO", "rxnu100ctl.macho");
 }
