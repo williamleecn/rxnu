@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v34.0.0` 175-Milestone & 35-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v35.0.0` 180-Milestone & 36-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -180,7 +180,18 @@ pub mod net_agent_eyeballs_consts;
 pub mod pci_cxl_type3;
 pub mod pci_cxl_type3_consts;
 pub mod phase34_hub;
+pub mod iokit_darkwake;
+pub mod iokit_darkwake_consts;
+pub mod kauth_cred_pac_v35;
+pub mod kauth_cred_pac_v35_consts;
+pub mod mach_workgroup_interval;
+pub mod mach_workgroup_interval_consts;
+pub mod net_quic_gso_pacing;
+pub mod net_quic_gso_pacing_consts;
+pub mod pci_virtio_mem;
+pub mod pci_virtio_mem_consts;
 pub mod phase35_hub;
+pub mod phase36_hub;
 pub mod vm_footprint_jetsam;
 pub mod vm_footprint_jetsam_consts;
 pub mod sbx_ext_v33;

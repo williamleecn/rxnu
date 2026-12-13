@@ -545,6 +545,11 @@ impl FdTable {
             VfsEntry::VmLedgerDev => Ok(String::from("/dev/vmledger")),
             VfsEntry::PciCxlDev => Ok(String::from("/dev/cxl0")),
             VfsEntry::KrngGuardDev => Ok(String::from("/dev/krngguard")),
+            VfsEntry::MachWgDev => Ok(String::from("/dev/machwg")),
+            VfsEntry::QuicPaceDev => Ok(String::from("/dev/quicpace")),
+            VfsEntry::DarkWakeDev => Ok(String::from("/dev/darkwake")),
+            VfsEntry::PciVmemDev => Ok(String::from("/dev/vmem0")),
+            VfsEntry::CredGuardDev => Ok(String::from("/dev/credguard")),
             _ => Err(Errno::Einval),
         }
     }

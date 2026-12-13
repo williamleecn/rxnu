@@ -384,6 +384,7 @@ mod edu_boot;
 mod ehci2_boot;
 mod lsi53c895a_boot;
 mod cxl_type3_boot;
+mod virtio_mem_boot;
 mod pvscsi_boot;
 mod rocker_boot;
 mod megasas_boot;

@@ -51,6 +51,7 @@ drv-pci-lsi53c895a = { path = "../../drivers/drv-pci-lsi53c895a" }
 drv-pci-rocker = { path = "../../drivers/drv-pci-rocker" }
 drv-pci-pvscsi = { path = "../../drivers/drv-pci-pvscsi" }
 drv-pci-cxl-type3 = { path = "../../drivers/drv-pci-cxl-type3" }
+drv-pci-virtio-mem = { path = "../../drivers/drv-pci-virtio-mem" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-hfsplus = { path = "../rxnu-hfsplus" }

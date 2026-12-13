@@ -79,6 +79,10 @@ name = "bin-cxl3ctl"
 version = "33.4.0"
 
 [[package]]
+name = "bin-darkwakectl"
+version = "34.3.0"
+
+[[package]]
 name = "bin-displayctl"
 version = "0.1.0"
 
@@ -219,6 +223,10 @@ name = "bin-machvmctl"
 version = "23.1.0"
 
 [[package]]
+name = "bin-machwgctl"
+version = "34.1.0"
+
+[[package]]
 name = "bin-maclabelctl"
 version = "18.0.0"
 
@@ -323,6 +331,10 @@ name = "bin-pvscsictl"
 version = "32.4.0"
 
 [[package]]
+name = "bin-quicpacectl"
+version = "34.2.0"
+
+[[package]]
 name = "bin-quotactl-lite"
 version = "21.2.0"
 
@@ -389,6 +401,10 @@ version = "33.0.0"
 [[package]]
 name = "bin-rxnu34ctl"
 version = "34.0.0"
+
+[[package]]
+name = "bin-rxnu35ctl"
+version = "35.0.0"
 
 [[package]]
 name = "bin-rxsh"
@@ -502,6 +518,10 @@ name = "bin-vmcompctl"
 version = "30.3.0"
 
 [[package]]
+name = "bin-vmemctl"
+version = "34.4.0"
+
+[[package]]
 name = "bin-vmledgerctl"
 version = "33.3.0"
 
@@ -551,4 +571,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "34.0.0"
+version = "35.0.0"

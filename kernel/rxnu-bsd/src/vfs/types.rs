@@ -212,6 +212,11 @@ pub enum VfsEntry {
     VmLedgerDev,
     PciCxlDev,
     KrngGuardDev,
+    MachWgDev,
+    QuicPaceDev,
+    DarkWakeDev,
+    PciVmemDev,
+    CredGuardDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

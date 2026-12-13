@@ -50,6 +50,7 @@ members = [
     "drivers/drv-pci-rocker",
     "drivers/drv-pci-pvscsi",
     "drivers/drv-pci-cxl-type3",
+    "drivers/drv-pci-virtio-mem",
     "drivers/drv-intel-e1000e",
     "drivers/drv-intel-igc",
     "drivers/drv-hid-input",
@@ -61,7 +62,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "34.0.0"
+version = "35.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

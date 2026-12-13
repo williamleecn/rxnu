@@ -307,6 +307,31 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.phase35.addrperm_cfi_v34.ioctl_dev_krngguard(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_machwg_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase36.mach_workgroup_interval.ioctl_dev_machwg(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_quicpace_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase36.net_quic_gso_pacing.ioctl_dev_quicpace(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_darkwake_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase36.iokit_darkwake.ioctl_dev_darkwake(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_pci_vmem_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase36.pci_virtio_mem.ioctl_dev_vmem0(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_credguard_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase36.kauth_cred_pac_v35.ioctl_dev_credguard(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }

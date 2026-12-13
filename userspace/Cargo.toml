@@ -137,6 +137,11 @@ members = [
     "bin-vmledgerctl",
     "bin-cxl3ctl",
     "bin-rxnu34ctl",
+    "bin-machwgctl",
+    "bin-quicpacectl",
+    "bin-darkwakectl",
+    "bin-vmemctl",
+    "bin-rxnu35ctl",
 ]
 
 [profile.release]

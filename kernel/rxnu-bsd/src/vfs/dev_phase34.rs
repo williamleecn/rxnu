@@ -73,6 +73,11 @@ pub(super) fn seed_all_phase_dev_nodes(g: &mut BTreeMap<String, VfsEntry>) {
         ("/dev/vmledger", VfsEntry::VmLedgerDev),
         ("/dev/cxl0", VfsEntry::PciCxlDev),
         ("/dev/krngguard", VfsEntry::KrngGuardDev),
+        ("/dev/machwg", VfsEntry::MachWgDev),
+        ("/dev/quicpace", VfsEntry::QuicPaceDev),
+        ("/dev/darkwake", VfsEntry::DarkWakeDev),
+        ("/dev/vmem0", VfsEntry::PciVmemDev),
+        ("/dev/credguard", VfsEntry::CredGuardDev),
     ] {
         g.insert(String::from(p), e);
     }
@@ -125,6 +130,11 @@ pub(super) fn is_phase_char_read_dev(entry: &VfsEntry) -> bool {
             | VfsEntry::VmLedgerDev
             | VfsEntry::PciCxlDev
             | VfsEntry::KrngGuardDev
+            | VfsEntry::MachWgDev
+            | VfsEntry::QuicPaceDev
+            | VfsEntry::DarkWakeDev
+            | VfsEntry::PciVmemDev
+            | VfsEntry::CredGuardDev
     )
 }
 
@@ -175,6 +185,11 @@ pub(super) fn read_phase_char_dev(
         VfsEntry::VmLedgerDev => vfs.phase35.vm_footprint_jetsam.read_at(offset, dst),
         VfsEntry::PciCxlDev => vfs.phase35.pci_cxl_type3.read_status_bytes(offset, dst),
         VfsEntry::KrngGuardDev => vfs.phase35.addrperm_cfi_v34.read_at(offset, dst),
+        VfsEntry::MachWgDev => vfs.phase36.mach_workgroup_interval.read_at(offset, dst),
+        VfsEntry::QuicPaceDev => vfs.phase36.net_quic_gso_pacing.read_at(offset, dst),
+        VfsEntry::DarkWakeDev => vfs.phase36.iokit_darkwake.read_at(offset, dst),
+        VfsEntry::PciVmemDev => vfs.phase36.pci_virtio_mem.read_status_bytes(offset, dst),
+        VfsEntry::CredGuardDev => vfs.phase36.kauth_cred_pac_v35.read_at(offset, dst),
         _ => Err(Errno::Einval),
     }
 }
@@ -218,5 +233,25 @@ impl FdTable {
 
     pub fn is_krngguard_dev_fd(&self, fd: i32) -> bool {
         self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::KrngGuardDev)).unwrap_or(false)
+    }
+
+    pub fn is_machwg_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::MachWgDev)).unwrap_or(false)
+    }
+
+    pub fn is_quicpace_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::QuicPaceDev)).unwrap_or(false)
+    }
+
+    pub fn is_darkwake_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::DarkWakeDev)).unwrap_or(false)
+    }
+
+    pub fn is_pci_vmem_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciVmemDev)).unwrap_or(false)
+    }
+
+    pub fn is_credguard_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::CredGuardDev)).unwrap_or(false)
     }
 }
