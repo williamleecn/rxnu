@@ -1,0 +1,6 @@
+[package]
+name = "bin-mksemtimerctl"
+version = "26.1.0"
+edition = "2021"
+
+[dependencies]
