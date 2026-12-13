@@ -26,8 +26,8 @@ pub const VM_ADV_PAGE_BYTES: usize = 4096;
 pub const VM_ADV_PROBE_BYTES: usize = 1;
 /// Canonical `x86_64` user virtual address upper bound (`128 TiB`).
 pub const VM_ADV_USER_VA_LIMIT: u64 = 0x0000_8000_0000_0000;
-/// Maximum pages inspected or advised in a single `#78 mincore` / `#75 madvise` call (`64 MiB`).
-pub const VM_MINCORE_MAX_PAGES: usize = 16384;
+/// Maximum pages inspected or advised in a single `#78 mincore` / `#75 madvise` call (`1 GiB`).
+pub const VM_MINCORE_MAX_PAGES: usize = 262_144;
 /// Default per-process lockable page ceiling (`16,384` 4 KiB pages = `64 MiB`) when `RLIMIT_MEMLOCK` is infinite.
 pub const DEFAULT_RANGE_MLOCK_MAX_PAGES: u64 = 16384;
 /// Per-process sparse page-metadata cap (`256 MiB` of 4 KiB tracked pages) bounding kernel heap usage.

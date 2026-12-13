@@ -6,14 +6,15 @@ use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use drv_iographics::{
-    publish_framebuffer_tree, AccelCommandSubmission, AccelDeviceCaps, AccelDisplayPipeFlip,
-    AccelResourceDesc, AccelResourceKind, AcceleratorBackend, DisplayModeDesc, FramebufferBackend,
-    IoAcceleratorService, IoDisplayWranglerService, PublishedFramebufferTree, SharedPageBuffer,
-    K_IOACCEL_GPU_VA_BASE, K_IOACCEL_MAX_SHMEM_BYTES, K_IO_DISPLAY_MODE_DEFAULT_FLAG,
-    K_IO_DISPLAY_MODE_SAFE_FLAG, K_IO_DISPLAY_MODE_VALID_FLAG,
+    global_shared_iosurface_registry, publish_framebuffer_tree, AccelCommandSubmission,
+    AccelDeviceCaps, AccelDisplayPipeFlip, AccelResourceDesc, AccelResourceKind,
+    AcceleratorBackend, DisplayModeDesc, FramebufferBackend, IoAcceleratorService,
+    IoDisplayWranglerService, PublishedFramebufferTree, SharedPageBuffer, K_IOACCEL_GPU_VA_BASE,
+    K_IOACCEL_MAX_SHMEM_BYTES, K_IO_DISPLAY_MODE_DEFAULT_FLAG, K_IO_DISPLAY_MODE_SAFE_FLAG,
+    K_IO_DISPLAY_MODE_VALID_FLAG,
 };
 use rio_kit::{IoRegistry, RegistryEntry, ServiceInstance};
 use rxnu_hal::mm::PAGE_SIZE;
@@ -66,11 +67,14 @@ struct VirtioFbInner {
 pub struct VirtioFramebufferBackend {
     iosurface_svc: IoSurfaceRootService,
     gpu: Option<Arc<VirtioGpuController>>,
+    software_vram_mapped: AtomicBool,
+    software_vram_flushes: AtomicU64,
     inner: IrqSpinLock<VirtioFbInner>,
 }
 
 impl VirtioFramebufferBackend {
-    /// Builds a `VirtioFramebufferBackend` backed by `iosurface_svc` and an optional live GPU.
+    /// Builds a `VirtioFramebufferBackend` backed by `iosurface_svc` and an optional live GPU,
+    /// immediately binding the full-resolution `scanout_surface_id` (`1280x800`) to scanout `0`.
     pub fn new(
         iosurface_svc: IoSurfaceRootService,
         gpu: Option<Arc<VirtioGpuController>>,
@@ -145,9 +149,15 @@ impl VirtioFramebufferBackend {
             .map(|(id, _, _, _)| id)
             .unwrap_or(0);
 
+        if gpu.is_some() && scanout_surface_id != 0 {
+            let _ = iosurface_svc.present_surface_to_scanout(scanout_surface_id);
+        }
+
         Arc::new(Self {
             iosurface_svc,
             gpu,
+            software_vram_mapped: AtomicBool::new(false),
+            software_vram_flushes: AtomicU64::new(0),
             inner: IrqSpinLock::new(VirtioFbInner {
                 scanout_surface_id,
                 scanout_dims: (initial_mode.width, initial_mode.height),
@@ -188,6 +198,42 @@ impl VirtioFramebufferBackend {
 
     pub fn damage_present_count(&self) -> u64 {
         self.inner.lock().damage_presents
+    }
+
+    pub fn is_software_vram_mapped(&self) -> bool {
+        self.software_vram_mapped.load(Ordering::Acquire)
+    }
+
+    pub fn mark_software_vram_mapped(&self) {
+        self.software_vram_mapped.store(true, Ordering::Release);
+    }
+
+    pub fn software_vram_flush_count(&self) -> u64 {
+        self.software_vram_flushes.load(Ordering::Acquire)
+    }
+
+    /// Flushes the mapped software VRAM surface (`kIOFBVRAMMemory` / `kIOFBSystemAperture`)
+    /// to VirtIO-GPU scanout `0` via `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` whenever software
+    /// VRAM has been mapped into Ring 3 (`WindowServer`).
+    pub fn flush_software_vram_to_scanout(&self) -> Result<bool, KernReturn> {
+        if !self.software_vram_mapped.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let (scanout_sid, (w, h)) = {
+            let mut g = self.inner.lock();
+            if g.scanout_surface_id == 0 || g.scanout_dims.0 == 0 || g.scanout_dims.1 == 0 {
+                return Ok(false);
+            }
+            g.damage_presents = g.damage_presents.saturating_add(1);
+            (g.scanout_surface_id, g.scanout_dims)
+        };
+        self.software_vram_flushes.fetch_add(1, Ordering::AcqRel);
+        if self.gpu.is_some() {
+            let _ = self
+                .iosurface_svc
+                .present_surface_damage_rect(scanout_sid, 0, 0, w, h)?;
+        }
+        Ok(true)
     }
 
     pub fn iosurface_service(&self) -> &IoSurfaceRootService {
@@ -241,6 +287,9 @@ impl FramebufferBackend for VirtioFramebufferBackend {
                 4,
                 IOSURFACE_PIXEL_FORMAT_BGRA,
             )?;
+            if self.gpu.is_some() && id != 0 {
+                let _ = self.iosurface_svc.present_surface_to_scanout(id);
+            }
             Some(id)
         } else {
             None
@@ -260,6 +309,7 @@ impl FramebufferBackend for VirtioFramebufferBackend {
     }
 
     fn vram_phys_frames(&self) -> Vec<u64> {
+        self.software_vram_mapped.store(true, Ordering::Release);
         let sid = self.inner.lock().scanout_surface_id;
         self.iosurface_svc
             .surface_phys_frames(sid)
@@ -369,6 +419,10 @@ impl FramebufferBackend for VirtioFramebufferBackend {
         Ok(())
     }
 
+    fn on_vblank_tick(&self) {
+        let _ = self.flush_software_vram_to_scanout();
+    }
+
     fn extra_properties(&self, out: &mut PropMap) {
         let g = self.inner.lock();
         out.insert("RXNU_VirtIO_GPU_Bound", OsValue::Bool(self.gpu.is_some()));
@@ -458,9 +512,10 @@ impl AcceleratorBackend for VirtioAcceleratorBackend {
 
         match kind {
             AccelResourceKind::IoSurface(sid) => {
-                let (phys_frames, alloc_bytes) = self
-                    .iosurface_svc
-                    .surface_phys_frames(sid)
+                let (phys_frames, alloc_bytes) = global_shared_iosurface_registry()
+                    .and_then(|reg| reg.get_surface(sid))
+                    .map(|surf| (surf.phys_frames(), surf.spec.alloc_size))
+                    .or_else(|| self.iosurface_svc.surface_phys_frames(sid))
                     .ok_or(KernReturn::IoNotFound)?;
                 Ok(AccelResourceDesc {
                     resource_id,
@@ -514,9 +569,19 @@ impl AcceleratorBackend for VirtioAcceleratorBackend {
 
     fn display_pipe_flip(&self, flip: &AccelDisplayPipeFlip) -> Result<u64, KernReturn> {
         self.state.lock().last_flipped_surface = flip.surface_id;
-        if self.gpu.is_some() {
-            self.iosurface_svc
-                .present_surface_to_scanout(flip.surface_id)
+        if let Some(ref gpu) = self.gpu {
+            if let Some(surf) = global_shared_iosurface_registry()
+                .and_then(|reg| reg.get_surface(flip.surface_id))
+            {
+                return gpu.present_iosurface_zero_copy(
+                    flip.surface_id,
+                    surf.spec.width,
+                    surf.spec.height,
+                    surf.spec.bytes_per_row,
+                    &surf.phys_frames(),
+                );
+            }
+            self.iosurface_svc.present_surface_to_scanout(flip.surface_id)
         } else {
             Ok(self.software_flips.fetch_add(1, Ordering::AcqRel) + 1)
         }

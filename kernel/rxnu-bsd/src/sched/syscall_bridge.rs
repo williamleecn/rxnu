@@ -29,7 +29,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             return sched.terminate_current_entry(frame.arg0_rdi as i32, true);
         }
         XnuSyscall::UnixBsd(SYS_BSDTHREAD_TERMINATE) => {
-            let proc = {
+            let (proc, cur_tid) = {
                 let mut g = GLOBAL_PREEMPT_SCHED.lock();
                 let Some(sched) = g.as_mut() else {
                     return SyscallAction::ExitRing3Session(0);
@@ -37,8 +37,9 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 sched.stats.bsd_syscalls += 1;
                 let cur = sched.active_idx();
                 sched.tasks[cur].syscalls_made += 1;
-                Arc::clone(&sched.tasks[cur].proc)
+                (Arc::clone(&sched.tasks[cur].proc), sched.tasks[cur].tid)
             };
+            crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.on_thread_exit(proc.pid, cur_tid);
             if proc.task.is_single_user_null_bootstrap() {
                 let freeaddr = frame.arg0_rdi;
                 let freesize = frame.arg1_rsi as usize;
@@ -123,44 +124,19 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                     .map_err(Errno::from_kern_return)?;
                 let cwd = proc.cwd.lock().clone();
                 let ep = crate::vfs::resolve_cwd_path(&cwd, &raw_ep)?;
-                let mut args_vec = Vec::new();
-                if argv_uptr != 0 {
-                    for idx in 0..128u64 {
-                        let Ok(pb) = vm.read_user_bytes(argv_uptr + idx * 8, 8) else {
-                            break;
-                        };
-                        let sp = u64::from_le_bytes(pb.try_into().unwrap());
-                        if sp == 0 {
-                            break;
-                        }
-                        if let Ok(s) = vm.read_user_cstring(sp, 4096) {
-                            args_vec.push(s);
-                        }
-                    }
-                }
-                if args_vec.is_empty() {
-                    args_vec.push(ep.clone());
-                }
-                let mut envs_vec = Vec::new();
-                if envp_uptr != 0 {
-                    for idx in 0..128u64 {
-                        let Ok(pb) = vm.read_user_bytes(envp_uptr + idx * 8, 8) else {
-                            break;
-                        };
-                        let sp = u64::from_le_bytes(pb.try_into().unwrap());
-                        if sp == 0 {
-                            break;
-                        }
-                        if let Ok(s) = vm.read_user_cstring(sp, 4096) {
-                            envs_vec.push(s);
-                        }
-                    }
-                }
-                let desc = if is_native && raw_rdx >= 0x1000 {
-                    crate::posix_spawn_abi::decode_posix_spawn_args_desc(&mut vm, raw_rdx)?
-                } else {
-                    crate::posix_spawn_abi::DecodedPosixSpawnDesc::default()
-                };
+                let mut budget = crate::macos_cli_clang_git_consts::DARWIN_ARG_MAX_BYTES;
+                let mut args_vec = crate::macos_cli_clang_git::read_darwin_exec_string_array(
+                    &mut vm, argv_uptr, crate::macos_cli_clang_git_consts::CLANG_MAX_EXEC_ARGV, &mut budget,
+                )?;
+                if args_vec.is_empty() { args_vec.push(ep.clone()); }
+                let envs_vec = crate::macos_cli_clang_git::read_darwin_exec_string_array(
+                    &mut vm, envp_uptr, crate::macos_cli_clang_git_consts::CLANG_MAX_EXEC_ENVP, &mut budget,
+                )?;
+                let desc = if raw_rdx >= 0x1000 || (is_native && raw_rdx != 0) {
+                    Some(crate::macos_cli_clang_git::decode_darwin24_posix_spawn_args_desc(&mut vm, raw_rdx)?)
+                } else if is_native {
+                    Some(crate::macos_cli_clang_git::ParsedPosixSpawnArgsDesc::default())
+                } else { None };
                 Ok((
                     ep,
                     args_vec,
@@ -188,38 +164,28 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 owned_envp.iter().map(|s| s.as_str()).collect()
             };
 
-            // `POSIX_SPAWN_SETEXEC` (`0x0040`): act as in-place `execve` on `proc`!
-            if (spawn_desc.flags & crate::posix_spawn_abi::POSIX_SPAWN_SETEXEC) != 0 {
+            let spawn_flags = spawn_desc.as_ref().map(|d| d.attr.flags).unwrap_or(0);
+            if (spawn_flags & crate::macos_cli_clang_git_consts::POSIX_SPAWN_SETEXEC) != 0 {
                 ap_preempt::drain_sibling_threads_before_exec(proc.pid);
-                let _ = crate::posix_spawn_abi::apply_posix_spawn_desc_to_child(
-                    &proc,
-                    &proc,
-                    &spawn_desc,
-                );
+                if let Some(ref d24_desc) = spawn_desc {
+                    let _ = crate::macos_cli_clang_git::apply_darwin24_posix_spawn_to_child(&proc, &proc, d24_desc, proc.current_umask());
+                }
                 match proc.execve_replace_image(&exec_path, &argv_refs, &envp_refs) {
                     Ok(launch) => {
                         let _ = rxnu_hal::arch::set_active_syscall_user_gs_base(0);
                         let mut new_ctx = SavedRing3Context::new_entry(
-                            launch.entry_rip,
-                            launch.initial_user_rsp,
-                            launch.mh_execute_header_vaddr,
-                            proc.cr3_phys(),
+                            launch.entry_rip, launch.initial_user_rsp, launch.mh_execute_header_vaddr, proc.cr3_phys(),
                         );
                         new_ctx.rflags |= 0x200;
                         if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
                             let cur = sched.active_idx();
                             sched.cleanup_workq_for_pid(proc.pid);
                             for (i, t) in sched.tasks.iter_mut().enumerate() {
-                                if i != cur && t.proc.pid == proc.pid {
-                                    t.state = SchedProcState::Exited(0);
-                                }
+                                if i != cur && t.proc.pid == proc.pid { t.state = SchedProcState::Exited(0); }
                             }
                             sched.tasks[cur].is_main_thread = true;
                             sched.tasks[cur].ctx = new_ctx;
-                            if (spawn_desc.flags
-                                & crate::posix_spawn_abi::POSIX_SPAWN_START_SUSPENDED)
-                                != 0
-                            {
+                            if (spawn_flags & crate::macos_cli_clang_git_consts::POSIX_SPAWN_START_SUSPENDED) != 0 {
                                 proc.task.set_suspended(true);
                                 sched.tasks[cur].state = SchedProcState::Ready;
                                 return sched.switch_to_next_ready_or_park_cpu(cur);
@@ -261,33 +227,27 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             };
             crate::sandbox::inherit_sandbox_to_child(&proc, &child);
 
+            child.umask.store(proc.current_umask(), Ordering::Release);
             let fd_res: crate::errno::BsdResult<()> = (|| {
-                if !is_native && raw_rdx > 0 && raw_rdx < 256 {
-                    let inherited = proc.fds.lock().clone_fd_entry(raw_rdx as i32)?;
-                    child.fds.lock().install_inherited_fd(1, inherited)?;
-                } else if is_native {
+                if let Some(ref d24_desc) = spawn_desc {
                     *child.fds.lock() = proc.fds.lock().clone_all_for_posix_spawn();
                     child.fds.lock().set_owner_pid(child.pid);
                     *child.cwd.lock() = proc.cwd.lock().clone();
-                    crate::posix_spawn_abi::apply_posix_spawn_desc_to_child(
-                        &proc,
-                        &child,
-                        &spawn_desc,
-                    )?;
+                    crate::macos_cli_clang_git::apply_darwin24_posix_spawn_to_child(&proc, &child, d24_desc, proc.current_umask())?;
+                } else if raw_rdx > 0 && raw_rdx < 256 {
+                    let inherited = proc.fds.lock().clone_fd_entry(raw_rdx as i32)?;
+                    child.fds.lock().install_inherited_fd(1, inherited)?;
                 } else {
                     child.fds.lock().close_cloexec_on_exec();
                 }
                 Ok(())
             })();
-            if let Err(e) = fd_res {
-                return SyscallAction::ReturnBsdError(e.code());
-            }
-
+            if let Err(e) = fd_res { return SyscallAction::ReturnBsdError(e.code()); }
             let launch = match child.execve_from_vfs(&exec_path, &argv_refs, &envp_refs) {
                 Ok(l) => l,
                 Err(e) => return SyscallAction::ReturnBsdError(e.code()),
             };
-            if (spawn_desc.flags & crate::posix_spawn_abi::POSIX_SPAWN_START_SUSPENDED) != 0 {
+            if (spawn_flags & crate::macos_cli_clang_git_consts::POSIX_SPAWN_START_SUSPENDED) != 0 {
                 child.task.set_suspended(true);
             }
             router.mig_server_ref().register_task(&child.task);
@@ -395,21 +355,15 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 sched.tasks[cur].syscalls_made += 1;
                 Arc::clone(&sched.tasks[cur].proc)
             };
-            let (req_pid, status_uptr, siginfo_uptr, options, peek_only) = if is_waitid {
+            let (req_pid, status_uptr, rusage_uptr, siginfo_uptr, options, peek_only) = if is_waitid {
                 let req = match translate_waitid_target(frame.arg0_rdi as u32, frame.arg1_rsi) {
                     Ok(r) => r,
                     Err(e) => return SyscallAction::ReturnBsdError(e.code()),
                 };
                 let opts = frame.arg3_r10 as i32;
-                (req, 0, frame.arg2_rdx, opts, (opts & 0x20) != 0)
+                (req, 0, 0, frame.arg2_rdx, opts, (opts & 0x20) != 0)
             } else {
-                (
-                    frame.arg0_rdi as i32,
-                    frame.arg1_rsi,
-                    0,
-                    frame.arg2_rdx as i32,
-                    false,
-                )
+                (frame.arg0_rdi as i32, frame.arg1_rsi, frame.arg3_r10, 0, frame.arg2_rdx as i32, false)
             };
             let caller_pgid = proc.pgid.load(Ordering::Acquire);
             if let Some(reaped) =
@@ -432,15 +386,12 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                     }
                     return SyscallAction::ReturnToUser(0);
                 } else {
-                    if status_uptr != 0
-                        && proc
-                            .task
-                            .vm
-                            .lock()
-                            .write_user_bytes(status_uptr, &reaped.wstatus.to_le_bytes())
-                            .is_err()
-                    {
+                    let mut vm = proc.task.vm.lock();
+                    if status_uptr != 0 && vm.write_user_bytes(status_uptr, &reaped.wstatus.to_le_bytes()).is_err() {
                         return SyscallAction::ReturnBsdError(Errno::Efault.code());
+                    }
+                    if let Err(e) = crate::macos_cli_clang_git::write_darwin_wait4_rusage_if_present(&mut vm, rusage_uptr, 1_000, 500) {
+                        return SyscallAction::ReturnBsdError(e.code());
                     }
                     return SyscallAction::ReturnToUser(reaped.pid as i64);
                 }
@@ -495,10 +446,14 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                     }
                     return SyscallAction::ReturnToUser(0);
                 }
-                if status_uptr != 0
-                    && proc.task.vm.lock().write_user_bytes(status_uptr, &reaped.wstatus.to_le_bytes()).is_err()
                 {
-                    return SyscallAction::ReturnBsdError(Errno::Efault.code());
+                    let mut vm = proc.task.vm.lock();
+                    if status_uptr != 0 && vm.write_user_bytes(status_uptr, &reaped.wstatus.to_le_bytes()).is_err() {
+                        return SyscallAction::ReturnBsdError(Errno::Efault.code());
+                    }
+                    if let Err(e) = crate::macos_cli_clang_git::write_darwin_wait4_rusage_if_present(&mut vm, rusage_uptr, 1_000, 500) {
+                        return SyscallAction::ReturnBsdError(e.code());
+                    }
                 }
                 return SyscallAction::ReturnToUser(reaped.pid as i64);
             }
@@ -507,10 +462,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 if ap_preempt::is_ap_preempt_session_active() || sched.has_other_active_or_timed_peers(cur) {
                     sched.tasks[cur].ctx = saved;
                     sched.tasks[cur].state = SchedProcState::BlockedWait4 {
-                        target_pid: req_pid,
-                        status_uptr,
-                        siginfo_uptr,
-                        is_waitid,
+                        target_pid: req_pid, status_uptr, rusage_uptr, siginfo_uptr, is_waitid,
                     };
                     return sched.switch_to_next_ready_or_park_cpu(cur);
                 }
@@ -616,41 +568,47 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             let stack_top = frame.arg2_rdx & !0xFu64;
             let pthread_or_tls = frame.arg3_r10;
 
-            let (th_ctx, ret_val) = if proc.task.is_single_user_null_bootstrap() {
-                let reg = *proc.pthread_reg.lock();
-                if reg.threadstart == 0 || pthread_or_tls == 0 {
-                    return SyscallAction::ReturnBsdError(Errno::Einval.code());
-                }
+            let has_pthread_reg = proc.pthread_reg.lock().threadstart != 0;
+            let (th_ctx, ret_val) = if proc.task.is_single_user_null_bootstrap() || has_pthread_reg {
                 let kport = match proc.task.ipc.lock().insert_send_right(
-                    rxnu_mach::IpcPort::new_kobject(rxnu_mach::KernelObject::Thread {
-                        tid,
-                        pid: proc.pid,
-                    }),
+                    rxnu_mach::IpcPort::new_kobject(rxnu_mach::KernelObject::Thread { tid, pid: proc.pid }),
                 ) {
                     Ok(p) => p.raw(),
                     Err(_) => return SyscallAction::ReturnBsdError(Errno::Enomem.code()),
                 };
-                if proc
-                    .task
-                    .vm
-                    .lock()
-                    .write_user_bytes(pthread_or_tls + 0xf8, &kport.to_le_bytes())
-                    .is_err()
+                let planned = match crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.plan_bsdthread_create(
+                    proc.pid, func_rip, func_arg, frame.arg2_rdx, pthread_or_tls, frame.arg4_r8 as u32, kport, cr3,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = proc.task.ipc.lock().deallocate_port(rxnu_mach::PortName(kport));
+                        return SyscallAction::ReturnBsdError(e.code());
+                    }
+                };
                 {
-                    return SyscallAction::ReturnBsdError(Errno::Efault.code());
+                    let mut vm = proc.task.vm.lock();
+                    if let Some((guard_va, usable_va, writable_len)) = planned.kernel_stack_vma {
+                        let _ = vm.map_mmap_anonymous_lazy(guard_va, true, 4096, rxnu_mach::vm::VmProt::NONE);
+                        if vm.map_mmap_anonymous_lazy(usable_va, true, writable_len as usize, rxnu_mach::vm::VmProt::RW).is_err() {
+                            drop(vm);
+                            let _ = proc.task.ipc.lock().deallocate_port(rxnu_mach::PortName(kport));
+                            return SyscallAction::ReturnBsdError(Errno::Enomem.code());
+                        }
+                    }
+                    if vm.write_user_bytes(planned.tsd_self_slot_va, &planned.pthread_va.to_le_bytes()).is_err()
+                        || vm.write_user_bytes(planned.mach_port_slot_va, &kport.to_le_bytes()).is_err()
+                    {
+                        drop(vm);
+                        let _ = proc.task.ipc.lock().deallocate_port(rxnu_mach::PortName(kport));
+                        return SyscallAction::ReturnBsdError(Errno::Efault.code());
+                    }
                 }
-                let mut ctx =
-                    SavedRing3Context::new_entry(reg.threadstart, stack_top, pthread_or_tls, cr3);
-                ctx.rsi = kport as u64;
-                ctx.rdx = func_rip;
-                ctx.rcx = func_arg;
-                ctx.r8 = 0;
-                ctx.r9 = 0x1000_0000;
-                ctx.user_gs_base = pthread_or_tls + 0xe0;
-                (ctx, pthread_or_tls as i64)
+                proc.register_thread(tid, planned.entry_ctx.user_gs_base);
+                (planned.entry_ctx, planned.syscall_return_va as i64)
             } else {
                 let mut ctx = SavedRing3Context::new_entry(func_rip, stack_top, func_arg, cr3);
                 ctx.user_gs_base = pthread_or_tls;
+                proc.register_thread(tid, pthread_or_tls);
                 (ctx, tid as i64)
             };
             proc.vfs.phase20.centennial.record_sched_thread_create();
@@ -959,11 +917,11 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             if matches!(decoded, XnuSyscall::UnixBsd(SYS_EXECVE)) {
                 sched.cleanup_workq_for_pid(proc.pid);
                 for (i, t) in sched.tasks.iter_mut().enumerate() {
-                    if i != cur && t.proc.pid == proc.pid {
-                        t.state = SchedProcState::Exited(0);
-                    }
+                    if i != cur && t.proc.pid == proc.pid { t.state = SchedProcState::Exited(0); }
                 }
                 sched.tasks[cur].is_main_thread = true;
+            }
+            if matches!(decoded, XnuSyscall::UnixBsd(SYS_EXECVE | crate::syscall::SYS_SIGRETURN)) {
                 new_ctx.rflags |= 0x200;
                 sched.tasks[cur].ctx = *new_ctx;
             }

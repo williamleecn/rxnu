@@ -1,4 +1,4 @@
-//! `IOFramebufferUserClient` (selectors `0..=20`) and read-only `IOFramebufferSharedUserClient`.
+//! `IOFramebufferUserClient` (selectors `0..=25`) and read-only `IOFramebufferSharedUserClient`.
 
 use alloc::string::ToString;
 use alloc::sync::Arc;
@@ -34,8 +34,8 @@ const fn fb_spec(
     }
 }
 
-/// Complete external method validation table for `IOFramebufferUserClient` selectors `0..=20`.
-static IOFB_USER_CLIENT_METHODS: [MethodSpec; 21] = [
+/// Complete external method validation table for `IOFramebufferUserClient` selectors `0..=25`.
+static IOFB_USER_CLIENT_METHODS: [MethodSpec; 24] = [
     fb_spec(K_IOFB_EXT_CREATE_SHARED_CURSOR, CountSpec::Exact(3), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(0)),
     fb_spec(K_IOFB_EXT_GET_PIXEL_INFORMATION, CountSpec::Exact(3), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(IO_PIXEL_INFORMATION_SIZE)),
     fb_spec(K_IOFB_EXT_GET_CURRENT_DISPLAY_MODE, CountSpec::Exact(0), SizeSpec::Exact(0), CountSpec::Exact(2), SizeSpec::Exact(0)),
@@ -56,10 +56,14 @@ static IOFB_USER_CLIENT_METHODS: [MethodSpec; 21] = [
     fb_spec(K_IOFB_EXT_VALIDATE_DETAILED_TIMING, CountSpec::Exact(0), SizeSpec::Exact(IO_DETAILED_TIMING_V2_SIZE), CountSpec::Exact(0), SizeSpec::Exact(IO_DETAILED_TIMING_V2_SIZE)),
     fb_spec(K_IOFB_EXT_GET_ATTRIBUTE, CountSpec::Exact(1), SizeSpec::Exact(0), CountSpec::Exact(1), SizeSpec::Exact(0)),
     fb_spec(K_IOFB_EXT_SET_ATTRIBUTE, CountSpec::Exact(2), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(0)),
-    fb_spec(K_IOFB_EXT_SET_HIBERNATE_GAMMA_TABLE, CountSpec::Exact(3), SizeSpec::Any, CountSpec::Exact(0), SizeSpec::Exact(0)),
+    // Selector 20: `wsStart` (0 scalars) OR `setHibernateGammaTable` (3 scalars).
+    fb_spec(K_IOFB_EXT_WS_START, CountSpec::Any, SizeSpec::Any, CountSpec::Exact(0), SizeSpec::Exact(0)),
+    fb_spec(K_IOFB_EXT_END_CONNECTION_CHANGE, CountSpec::Any, SizeSpec::Any, CountSpec::Exact(0), SizeSpec::Exact(0)),
+    fb_spec(K_IOFB_EXT_PROCESS_CONNECT_CHANGE, CountSpec::Any, SizeSpec::Any, CountSpec::Any, SizeSpec::Any),
+    fb_spec(K_IOFB_EXT_SET_HIBERNATE_GAMMA_TABLE_DARWIN24, CountSpec::Exact(3), SizeSpec::Any, CountSpec::Exact(0), SizeSpec::Exact(0)),
 ];
 
-/// Exclusive WindowServer `IOFramebufferUserClient` (connect type `0`, selectors `0..=20`).
+/// Exclusive WindowServer `IOFramebufferUserClient` (connect type `0`, selectors `0..=25`).
 pub struct IoFramebufferUserClient {
     pub(crate) core: Arc<FbCore>,
     pub(crate) closed: AtomicBool,
@@ -233,6 +237,9 @@ impl IoFramebufferUserClient {
     }
 
     fn handle_set_hibernate_gamma(&self, args: &MethodArgs<'_>) -> Result<(), KernReturn> {
+        if args.scalars_in.len() < 3 {
+            return Err(KernReturn::IoBadArgument);
+        }
         let ch = args.scalars_in[0] as u32;
         let count = args.scalars_in[1] as u32;
         let width = args.scalars_in[2] as u32;
@@ -403,7 +410,25 @@ impl UserClient for IoFramebufferUserClient {
                     Err(KernReturn::IoUnsupported)
                 }
             }
-            K_IOFB_EXT_SET_HIBERNATE_GAMMA_TABLE => self.handle_set_hibernate_gamma(args),
+            K_IOFB_EXT_WS_START => {
+                if args.scalars_in.is_empty() {
+                    self.core.ws_started.store(true, Ordering::Release);
+                    self.core.publish_window_server_once();
+                    Ok(())
+                } else if args.scalars_in.len() == 3 {
+                    self.handle_set_hibernate_gamma(args)
+                } else {
+                    Err(KernReturn::IoBadArgument)
+                }
+            }
+            K_IOFB_EXT_END_CONNECTION_CHANGE => Ok(()),
+            K_IOFB_EXT_PROCESS_CONNECT_CHANGE => {
+                if args.scalars_out.is_empty() {
+                    let _ = args.scalars_in;
+                }
+                Ok(())
+            }
+            K_IOFB_EXT_SET_HIBERNATE_GAMMA_TABLE_DARWIN24 => self.handle_set_hibernate_gamma(args),
             _ => Err(KernReturn::IoUnsupported),
         }
     }
@@ -448,20 +473,24 @@ impl UserClient for IoFramebufferUserClient {
             .lock()
             .notify_ports
             .push((notify_type, Arc::clone(&port), refcon));
-        port.enqueue_message(MachMessage {
-            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
-            msgh_id: K_IOFB_NS_RENDEZVOUS,
-            remote_port: PortName::NULL,
-            local_port: PortName::NULL,
-            payload: Vec::new(),
-        })?;
-        port.enqueue_message(MachMessage {
-            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
-            msgh_id: K_IOFB_NS_REV_ID,
-            remote_port: PortName::NULL,
-            local_port: PortName::NULL,
-            payload: Vec::new(),
-        })?;
+        // Only send the IOGraphics `(0x87654321, -76)` semaphore handshake pair when `notify_type == 0`;
+        // non-zero VSync / event notification ports (`'vsyn'`, etc.) receive only `OSNotificationHeader64`.
+        if notify_type == 0 {
+            port.enqueue_message(MachMessage {
+                msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
+                msgh_id: K_IOFB_NS_RENDEZVOUS,
+                remote_port: PortName::NULL,
+                local_port: PortName::NULL,
+                payload: Vec::new(),
+            })?;
+            port.enqueue_message(MachMessage {
+                msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
+                msgh_id: K_IOFB_NS_REV_ID,
+                remote_port: PortName::NULL,
+                local_port: PortName::NULL,
+                payload: Vec::new(),
+            })?;
+        }
         Ok(())
     }
 
@@ -493,6 +522,7 @@ impl UserClient for IoFramebufferUserClient {
     fn client_close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.core.state.lock().notify_ports.clear();
+            self.core.ws_started.store(false, Ordering::Release);
             self.core.server_open.store(false, Ordering::Release);
         }
     }

@@ -123,7 +123,7 @@ fn encode_mig_u64_reply(req_hdr: &MachMsgHeaderWire, val: u64) -> Vec<u8> {
     out
 }
 
-fn encode_apple_ool_only_reply(
+pub(crate) fn encode_apple_ool_only_reply(
     req_hdr: &MachMsgHeaderWire,
     ool_addr: u64,
     ool_len: u32,

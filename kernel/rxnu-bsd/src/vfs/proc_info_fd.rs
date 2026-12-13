@@ -154,7 +154,7 @@ impl RamFs {
             }
 
             PROC_PIDREGIONINFO => {
-                if arg > 0x0000_0001_0000_0000 {
+                if arg > 0x0000_7FFF_FFFF_F000 {
                     return Some(Err(Errno::Einval));
                 }
                 if buffersize == 0 {
@@ -172,7 +172,7 @@ impl RamFs {
             }
 
             PROC_PIDREGIONPATHINFO | PROC_PIDREGIONPATHINFO2 | PROC_PIDREGIONPATHINFO3 => {
-                if arg > 0x0000_0001_0000_0000 {
+                if arg > 0x0000_7FFF_FFFF_F000 {
                     return Some(Err(Errno::Einval));
                 }
                 if buffersize == 0 {
@@ -269,6 +269,12 @@ impl RamFs {
             let pfi = encode_proc_fileinfo(ent, fdt);
             let ve = ent.file.entry.clone();
             let st = fg.stat_fd_ex(fd)?;
+            let p = fg.get_fd_path(fd).unwrap_or_else(|_| match &ve {
+                VfsEntry::OsLog { stream: false } => String::from("/dev/oslog"),
+                VfsEntry::OsLog { stream: true } => String::from("/dev/oslog_stream"),
+                VfsEntry::DiskDevice(d) => d.dev_path.clone(),
+                _ => String::new(),
+            });
             let rdev = match &ve {
                 VfsEntry::DiskDevice(d) => d.rdev(),
                 VfsEntry::CharConsole => (0 << 24) | 1,
@@ -277,14 +283,8 @@ impl RamFs {
                 VfsEntry::CharRandom => (14 << 24) | 1,
                 VfsEntry::OsLog { stream: false } => 42 << 24,
                 VfsEntry::OsLog { stream: true } => (42 << 24) | 1,
-                _ => 0,
+                _ => crate::macos_cli_top_ps::darwin_rdev_for_dev_path(&p, st.ino, st.mode),
             };
-            let p = fg.get_fd_path(fd).unwrap_or_else(|_| match &ve {
-                VfsEntry::OsLog { stream: false } => String::from("/dev/oslog"),
-                VfsEntry::OsLog { stream: true } => String::from("/dev/oslog_stream"),
-                VfsEntry::DiskDevice(d) => d.dev_path.clone(),
-                _ => String::new(),
-            });
             (pfi, ve, st, p, rdev)
         };
 

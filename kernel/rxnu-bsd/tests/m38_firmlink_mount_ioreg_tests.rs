@@ -257,21 +257,8 @@ fn test_m38_ioregistry_mig_2877_2827_2806_2807_2888_tree_traversal() {
     let rep2813 = mig.handle_request_packet(&proc.task, &req2813);
     let iter_p = PortName(u32::from_le_bytes(rep2813[28..32].try_into().unwrap()));
 
-    let mut req2802 = Vec::new();
-    MachMsgHeaderWire {
-        msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-        msgh_size: 24,
-        msgh_remote_port: iter_p,
-        msgh_local_port: reply_port,
-        msgh_voucher_port: 0,
-        msgh_id: 2802,
-    }
-    .encode(&mut req2802);
-    let rep2802 = mig.handle_request_packet(&proc.task, &req2802);
-    let child_p = PortName(u32::from_le_bytes(rep2802[28..32].try_into().unwrap()));
-    assert_ne!(child_p, PortName::NULL);
-
-    // Allocate 2048B user buffer and call `2888` `io_registry_entry_get_properties_bin_buf`
+    // Allocate 2048B user buffer and walk `2802` (`io_iterator_next`) + `2888` (`get_properties_bin_buf`)
+    // across root children (including built-in `IOResources`) until locating `IOMedia` (`disk0s2`).
     let ubuf = proc
         .task
         .vm
@@ -287,29 +274,51 @@ fn test_m38_ioregistry_mig_2877_2827_2806_2807_2888_tree_traversal() {
             },
         )
         .unwrap();
-    let mut req2888 = Vec::new();
-    MachMsgHeaderWire {
-        msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-        msgh_size: 0,
-        msgh_remote_port: child_p,
-        msgh_local_port: reply_port,
-        msgh_voucher_port: 0,
-        msgh_id: 2888,
+    let mut found_disk0s2 = false;
+    for _ in 0..8 {
+        let mut req2802 = Vec::new();
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+            msgh_size: 24,
+            msgh_remote_port: iter_p,
+            msgh_local_port: reply_port,
+            msgh_voucher_port: 0,
+            msgh_id: 2802,
+        }
+        .encode(&mut req2802);
+        let rep2802 = mig.handle_request_packet(&proc.task, &req2802);
+        let child_p = PortName(u32::from_le_bytes(rep2802[28..32].try_into().unwrap()));
+        if child_p == PortName::NULL {
+            break;
+        }
+        let mut req2888 = Vec::new();
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+            msgh_size: 0,
+            msgh_remote_port: child_p,
+            msgh_local_port: reply_port,
+            msgh_voucher_port: 0,
+            msgh_id: 2888,
+        }
+        .encode(&mut req2888);
+        req2888.extend_from_slice(&NDR_RECORD_X86_64);
+        req2888.extend_from_slice(&ubuf.to_le_bytes());
+        req2888.extend_from_slice(&2048u64.to_le_bytes());
+        finalize_mach_msg_size(&mut req2888);
+        let rep2888 = mig.handle_request_packet(&proc.task, &req2888);
+        let written_sz = u64::from_le_bytes(rep2888[52..60].try_into().unwrap()) as usize;
+        assert!(written_sz > 16);
+        let raw_bin = proc.task.vm.lock().read_user_bytes(ubuf, written_sz).unwrap();
+        let parsed = decode_auto(&raw_bin).expect("decode OSSerialize binary dictionary");
+        let OsValue::Dict(d) = parsed else {
+            panic!("expected OsValue::Dict");
+        };
+        if dict_str(&d, "BSD Name") == Some("disk0s2") {
+            assert_eq!(dict_str(&d, "IOClass"), Some("IOMedia"));
+            found_disk0s2 = true;
+            break;
+        }
     }
-    .encode(&mut req2888);
-    req2888.extend_from_slice(&NDR_RECORD_X86_64);
-    req2888.extend_from_slice(&ubuf.to_le_bytes());
-    req2888.extend_from_slice(&2048u64.to_le_bytes());
-    finalize_mach_msg_size(&mut req2888);
-    let rep2888 = mig.handle_request_packet(&proc.task, &req2888);
-    let written_sz = u64::from_le_bytes(rep2888[52..60].try_into().unwrap()) as usize;
-    assert!(written_sz > 16);
-    let raw_bin = proc.task.vm.lock().read_user_bytes(ubuf, written_sz).unwrap();
-    let parsed = decode_auto(&raw_bin).expect("decode OSSerialize binary dictionary");
-    let OsValue::Dict(d) = parsed else {
-        panic!("expected OsValue::Dict");
-    };
-    assert_eq!(dict_str(&d, "BSD Name"), Some("disk0s2"));
-    assert_eq!(dict_str(&d, "IOClass"), Some("IOMedia"));
+    assert!(found_disk0s2, "expected IOMedia disk0s2 child under IORegistryEntry root");
     let _ = KernReturn::Success;
 }

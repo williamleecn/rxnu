@@ -363,6 +363,7 @@ mod intel_gpu_boot;
 mod production_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod staged_tools_boot;
+mod devtools_gui_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod vblk_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]

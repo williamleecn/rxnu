@@ -10,10 +10,10 @@
 use crate::vm::{MachTaskContext, VmProt, MAX_OOL_INPUT_BYTES};
 use crate::wire::{
     finalize_mach_msg_size, MachMsgHeaderWire, MachOolDescriptor64Wire, MachPortDescriptorWire,
-    MACH_MSGH_BITS_COMPLEX, MACH_MSG_GUARDED_PORT_DESCRIPTOR, MACH_MSG_OOL_DESCRIPTOR, MACH_MSG_OOL_VOLATILE_DESCRIPTOR, MACH_MSG_OOL_PORTS_DESCRIPTOR,
-    MACH_MSG_PORT_DESCRIPTOR, MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND,
-    MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_MSG_TYPE_MOVE_RECEIVE, MACH_MSG_TYPE_MOVE_SEND,
-    MACH_MSG_TYPE_MOVE_SEND_ONCE,
+    MACH_MSGH_BITS_COMPLEX, MACH_MSG_GUARDED_PORT_DESCRIPTOR, MACH_MSG_OOL_DESCRIPTOR,
+    MACH_MSG_OOL_PORTS_DESCRIPTOR, MACH_MSG_OOL_VOLATILE_DESCRIPTOR, MACH_MSG_PORT_DESCRIPTOR,
+    MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE,
+    MACH_MSG_TYPE_MOVE_RECEIVE, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND_ONCE,
 };
 use crate::{AuditToken, IpcPort, IpcSpace, MachMessage, PortName};
 use alloc::sync::Arc;
@@ -146,7 +146,9 @@ impl QueuedKmsg {
                     .iter()
                     .map(|d| match d {
                         KmsgDescriptor::Port(_, _) => 12,
-                        KmsgDescriptor::GuardedPort { .. } | KmsgDescriptor::OolBytes { .. } | KmsgDescriptor::OolPorts { .. } => 16,
+                        KmsgDescriptor::GuardedPort { .. }
+                        | KmsgDescriptor::OolBytes { .. }
+                        | KmsgDescriptor::OolPorts { .. } => 16,
                     })
                     .sum();
                 4 + d_bytes + trailing.len()
@@ -316,7 +318,8 @@ pub fn copyin_mach_message_from_task(
                     if cursor + 16 > packet.len() {
                         return Err(MACH_SEND_INVALID_HEADER);
                     }
-                    let context = u64::from_le_bytes(packet[cursor..cursor + 8].try_into().unwrap());
+                    let context =
+                        u64::from_le_bytes(packet[cursor..cursor + 8].try_into().unwrap());
                     let flags = u16::from_le_bytes([packet[cursor + 8], packet[cursor + 9]]);
                     let disp = packet[cursor + 10];
                     let pname = PortName(u32::from_le_bytes([
@@ -515,128 +518,138 @@ pub fn copyout_mach_message_with_trailer(
     let body_wire_len = total_msg_len - MachMsgHeaderWire::SIZE;
     let QueuedKmsg { msg, ext } = queued;
 
-    let (translated_reply_port, sender_audit, body_bytes) = if let Some(ext_inner) = ext {
-        let rep_name = copyout_port_right(&mut receiver.ipc.lock(), ext_inner.reply_right);
-        let body_out = if let Some((descs, trailing)) = ext_inner.complex_descriptors {
-            let mut b = Vec::with_capacity(body_wire_len);
-            b.extend_from_slice(&(descs.len() as u32).to_le_bytes());
-            for desc in descs {
-                match desc {
-                    KmsgDescriptor::Port(r_opt, out_disp) => {
-                        let new_name = copyout_port_right(&mut receiver.ipc.lock(), r_opt);
-                        MachPortDescriptorWire {
-                            name: new_name,
-                            disposition: out_disp,
+    let (out_msgh_bits, translated_reply_port, sender_audit, body_bytes) =
+        if let Some(ext_inner) = ext {
+            let rep_name = copyout_port_right(&mut receiver.ipc.lock(), ext_inner.reply_right);
+            let body_out = if let Some((descs, trailing)) = ext_inner.complex_descriptors {
+                let mut b = Vec::with_capacity(body_wire_len);
+                b.extend_from_slice(&(descs.len() as u32).to_le_bytes());
+                for desc in descs {
+                    match desc {
+                        KmsgDescriptor::Port(r_opt, out_disp) => {
+                            let new_name = copyout_port_right(&mut receiver.ipc.lock(), r_opt);
+                            MachPortDescriptorWire {
+                                name: new_name,
+                                disposition: out_disp,
+                            }
+                            .encode(&mut b);
                         }
-                        .encode(&mut b);
-                    }
-                    KmsgDescriptor::GuardedPort {
-                        right,
-                        out_disp,
-                        flags,
-                        context,
-                    } => {
-                        let new_name = copyout_port_right(&mut receiver.ipc.lock(), right);
-                        if new_name.raw() != 0 && new_name != PortName::DEAD && context != 0 {
-                            if let Ok(pobj) = receiver.ipc.lock().lookup_receive_or_send(new_name) {
-                                pobj.set_context(context);
+                        KmsgDescriptor::GuardedPort {
+                            right,
+                            out_disp,
+                            flags,
+                            context,
+                        } => {
+                            let new_name = copyout_port_right(&mut receiver.ipc.lock(), right);
+                            if new_name.raw() != 0 && new_name != PortName::DEAD && context != 0 {
+                                if let Ok(pobj) = receiver.ipc.lock().lookup_receive_or_send(new_name) {
+                                    pobj.set_context(context);
+                                }
                             }
+                            b.extend_from_slice(&context.to_le_bytes());
+                            b.extend_from_slice(&flags.to_le_bytes());
+                            b.push(out_disp);
+                            b.push(MACH_MSG_GUARDED_PORT_DESCRIPTOR);
+                            b.extend_from_slice(&new_name.raw().to_le_bytes());
                         }
-                        b.extend_from_slice(&context.to_le_bytes());
-                        b.extend_from_slice(&flags.to_le_bytes());
-                        b.push(out_disp);
-                        b.push(MACH_MSG_GUARDED_PORT_DESCRIPTOR);
-                        b.extend_from_slice(&new_name.raw().to_le_bytes());
-                    }
-                    KmsgDescriptor::OolBytes {
-                        data,
-                        deallocate,
-                        copy_options,
-                        dtype,
-                    } => {
-                        let sz = data.len() as u32;
-                        let mapped_va = if data.is_empty() {
-                            0
-                        } else {
-                            let mut vm = receiver.vm.lock();
-                            let va = vm
-                                .map_mach_vm_anonymous_lazy(
-                                    0,
-                                    true,
-                                    false,
-                                    data.len().max(4096),
-                                    0xFFF,
-                                    VmProt::RW,
-                                )
-                                .unwrap_or(0);
-                            if va != 0 {
-                                let _ = vm.write_user_bytes(va, &data);
-                            }
-                            va
-                        };
-                        b.extend_from_slice(&mapped_va.to_le_bytes());
-                        b.push(u8::from(deallocate));
-                        b.push(copy_options);
-                        b.push(0);
-                        b.push(dtype);
-                        b.extend_from_slice(&sz.to_le_bytes());
-                    }
-                    KmsgDescriptor::OolPorts {
-                        rights,
-                        wire_disp,
-                        deallocate,
-                        copy_options,
-                    } => {
-                        let cnt = rights.len() as u32;
-                        let mut raw_ports = Vec::with_capacity(rights.len() * 4);
-                        {
-                            let mut ipc = receiver.ipc.lock();
-                            for r_opt in rights {
-                                let pn = copyout_port_right(&mut ipc, r_opt);
-                                raw_ports.extend_from_slice(&pn.raw().to_le_bytes());
-                            }
+                        KmsgDescriptor::OolBytes {
+                            data,
+                            deallocate,
+                            copy_options,
+                            dtype,
+                        } => {
+                            let sz = data.len() as u32;
+                            let mapped_va = if data.is_empty() {
+                                0
+                            } else {
+                                let mut vm = receiver.vm.lock();
+                                let va = vm
+                                    .map_mach_vm_anonymous_lazy(
+                                        0,
+                                        true,
+                                        false,
+                                        data.len().max(4096),
+                                        0xFFF,
+                                        VmProt::RW,
+                                    )
+                                    .unwrap_or(0);
+                                if va != 0 {
+                                    let _ = vm.write_user_bytes(va, &data);
+                                }
+                                va
+                            };
+                            b.extend_from_slice(&mapped_va.to_le_bytes());
+                            b.push(u8::from(deallocate));
+                            b.push(copy_options);
+                            b.push(0);
+                            b.push(dtype);
+                            b.extend_from_slice(&sz.to_le_bytes());
                         }
-                        let mapped_va = if raw_ports.is_empty() {
-                            0
-                        } else {
-                            let mut vm = receiver.vm.lock();
-                            let va = vm
-                                .map_mach_vm_anonymous_lazy(
-                                    0,
-                                    true,
-                                    false,
-                                    raw_ports.len().max(4096),
-                                    0xFFF,
-                                    VmProt::RW,
-                                )
-                                .unwrap_or(0);
-                            if va != 0 {
-                                let _ = vm.write_user_bytes(va, &raw_ports);
+                        KmsgDescriptor::OolPorts {
+                            rights,
+                            wire_disp,
+                            deallocate,
+                            copy_options,
+                        } => {
+                            let cnt = rights.len() as u32;
+                            let mut raw_ports = Vec::with_capacity(rights.len() * 4);
+                            {
+                                let mut ipc = receiver.ipc.lock();
+                                for r_opt in rights {
+                                    let pn = copyout_port_right(&mut ipc, r_opt);
+                                    raw_ports.extend_from_slice(&pn.raw().to_le_bytes());
+                                }
                             }
-                            va
-                        };
-                        b.extend_from_slice(&mapped_va.to_le_bytes());
-                        b.push(u8::from(deallocate));
-                        b.push(copy_options);
-                        b.push(wire_disp);
-                        b.push(MACH_MSG_OOL_PORTS_DESCRIPTOR);
-                        b.extend_from_slice(&cnt.to_le_bytes());
+                            let mapped_va = if raw_ports.is_empty() {
+                                0
+                            } else {
+                                let mut vm = receiver.vm.lock();
+                                let va = vm
+                                    .map_mach_vm_anonymous_lazy(
+                                        0,
+                                        true,
+                                        false,
+                                        raw_ports.len().max(4096),
+                                        0xFFF,
+                                        VmProt::RW,
+                                    )
+                                    .unwrap_or(0);
+                                if va != 0 {
+                                    let _ = vm.write_user_bytes(va, &raw_ports);
+                                }
+                                va
+                            };
+                            b.extend_from_slice(&mapped_va.to_le_bytes());
+                            b.push(u8::from(deallocate));
+                            b.push(copy_options);
+                            b.push(wire_disp);
+                            b.push(MACH_MSG_OOL_PORTS_DESCRIPTOR);
+                            b.extend_from_slice(&cnt.to_le_bytes());
+                        }
                     }
                 }
-            }
-            b.extend_from_slice(&trailing);
-            b
+                b.extend_from_slice(&trailing);
+                b
+            } else {
+                msg.payload
+            };
+            (msg.msgh_bits, rep_name, ext_inner.sender_audit, body_out)
         } else {
-            msg.payload
+            // Kernel-originated notifications (`ext: None`): normalize reversed send-side
+            // `msgh_bits` (e.g. `0x0013`) to `MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND)` (`0x1100`),
+            // preserving `MACH_MSGH_BITS_COMPLEX` and already-formatted `0x1200` send-once notifications.
+            let local_disp = (msg.msgh_bits >> 8) & 0x1F;
+            let norm_bits = if (msg.msgh_bits & 0x1F) == 0 && local_disp != 0 {
+                (msg.msgh_bits & MACH_MSGH_BITS_COMPLEX) | (local_disp << 8)
+            } else {
+                (msg.msgh_bits & MACH_MSGH_BITS_COMPLEX) | ((MACH_MSG_TYPE_MOVE_SEND as u32) << 8)
+            };
+            (norm_bits, msg.local_port, receiver.audit_token, msg.payload)
         };
-        (rep_name, ext_inner.sender_audit, body_out)
-    } else {
-        (msg.local_port, receiver.audit_token, msg.payload)
-    };
 
     let mut wire = Vec::with_capacity(rounded_msg_len + max_trailer_len);
     MachMsgHeaderWire {
-        msgh_bits: msg.msgh_bits,
+        msgh_bits: out_msgh_bits,
         msgh_size: 0,
         msgh_remote_port: translated_reply_port,
         msgh_local_port: local_member_port,

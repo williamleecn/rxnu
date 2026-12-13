@@ -232,6 +232,7 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[6, 5], name: "hw.physmem", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
     SysctlOidMeta { mib: &[6, 6], name: "hw.usermem", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
     SysctlOidMeta { mib: &[6, 7], name: "hw.pagesize", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "Q" },
+    SysctlOidMeta { mib: &[6, 24], name: "hw.memsize", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
     SysctlOidMeta { mib: &[6, 25], name: "hw.activecpu", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[6, 101], name: "hw.cputype", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[6, 102], name: "hw.cpusubtype", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
@@ -244,7 +245,6 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[6, 110], name: "machdep.cpu.brand_string", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 111], name: "hw.targettype", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 112], name: "hw.tbfrequency", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
-    SysctlOidMeta { mib: &[6, 240], name: "hw.memsize", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
 ];
 
 fn lookup_top_node_name(top: i32) -> Option<&'static str> {

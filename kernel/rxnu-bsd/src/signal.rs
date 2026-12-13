@@ -302,6 +302,53 @@ impl SignalTable {
         (self.pending_mask & !eff_blocked) != 0
     }
 
+    #[inline]
+    pub fn has_deliverable_for_thread(&self, pid: u32, tid: u64) -> bool {
+        self.has_deliverable_signal()
+            || crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.has_thread_pending_signal(
+                pid,
+                tid,
+                self.blocked_mask,
+            )
+    }
+
+    fn resolve_disposition_for_sig(&mut self, sig: u32) -> Option<SignalDisposition> {
+        if sig == SIGKILL {
+            return Some(SignalDisposition::TerminateDefault { sig: SIGKILL });
+        }
+        let act = self.actions[sig as usize];
+        if act.handler_rip == SIG_IGN {
+            return None;
+        }
+        if act.handler_rip == SIG_DFL {
+            if is_default_ignore_signal(sig) || is_default_stop_signal(sig) {
+                return None;
+            }
+            return Some(SignalDisposition::TerminateDefault { sig });
+        }
+        if (act.sa_flags & crate::macos_cli_go_py_consts::SA_RESETHAND) != 0 {
+            self.actions[sig as usize] = SigActionEntry::default();
+        }
+        Some(SignalDisposition::InvokeHandler { sig, action: act })
+    }
+
+    /// Dequeues the next unmasked signal disposition for `(pid, tid)`, prioritizing
+    /// thread-targeted `#328 __pthread_kill` signals (e.g. Go `SIGURG`) before process-wide signals.
+    pub fn take_next_disposition_for_thread(
+        &mut self,
+        pid: u32,
+        tid: u64,
+    ) -> Option<SignalDisposition> {
+        while let Some(tsig) = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
+            .take_thread_pending_signal(pid, tid, self.blocked_mask)
+        {
+            if let Some(disp) = self.resolve_disposition_for_sig(tsig) {
+                return Some(disp);
+            }
+        }
+        self.take_next_disposition()
+    }
+
     /// Dequeues the next unmasked signal disposition (either invoking a registered user handler
     /// or terminating the process under `SIG_DFL` / `SIGKILL`).
     pub fn take_next_disposition(&mut self) -> Option<SignalDisposition> {
@@ -310,7 +357,6 @@ impl SignalTable {
         if deliverable == 0 {
             return None;
         }
-        // Prioritize `SIGKILL` immediately if pending
         if (deliverable & sig_bit(SIGKILL)) != 0 {
             self.pending_mask &= !sig_bit(SIGKILL);
             return Some(SignalDisposition::TerminateDefault { sig: SIGKILL });
@@ -322,17 +368,9 @@ impl SignalTable {
             }
             self.pending_mask &= !bit;
             deliverable &= !bit;
-            let act = self.actions[sig as usize];
-            if act.handler_rip == SIG_IGN {
-                continue;
+            if let Some(disp) = self.resolve_disposition_for_sig(sig) {
+                return Some(disp);
             }
-            if act.handler_rip == SIG_DFL {
-                if is_default_ignore_signal(sig) || is_default_stop_signal(sig) {
-                    continue;
-                }
-                return Some(SignalDisposition::TerminateDefault { sig });
-            }
-            return Some(SignalDisposition::InvokeHandler { sig, action: act });
         }
         None
     }

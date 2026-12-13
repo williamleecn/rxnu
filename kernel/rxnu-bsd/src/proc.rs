@@ -22,7 +22,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use rxnu_hal::mm::PAGE_SIZE;
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::{FilePageSource, MachTaskContext, TaskVmSpace, VmProt};
@@ -101,6 +101,7 @@ pub struct BsdProcess {
     pub workloop_kqueues: IrqSpinLock<BTreeMap<u64, Arc<KqueueInstance>>>,
     pub threads: IrqSpinLock<Vec<BsdThreadMeta>>,
     pub psynch: PsynchTable,
+    pub umask: AtomicU16,
     pub sandbox_active: AtomicBool,
     pub sandbox: IrqSpinLock<crate::sandbox::SandboxProcessState>,
 }
@@ -204,9 +205,20 @@ impl BsdProcess {
                 active: true,
             }]),
             psynch: PsynchTable::new(),
+            umask: AtomicU16::new(0o022),
             sandbox_active: AtomicBool::new(false),
             sandbox: IrqSpinLock::new(crate::sandbox::SandboxProcessState::default()),
         })
+    }
+
+    #[inline]
+    pub fn current_umask(&self) -> u16 {
+        self.umask.load(Ordering::Acquire) & 0o0777
+    }
+
+    #[inline]
+    pub fn swap_umask(&self, new_mask: u16) -> u16 {
+        self.umask.swap(new_mask & 0o0777, Ordering::AcqRel) & 0o0777
     }
 
     #[inline]
@@ -378,6 +390,7 @@ impl BsdProcess {
                 active: true,
             }]),
             psynch: PsynchTable::new(),
+            umask: AtomicU16::new(self.current_umask()),
             sandbox_active: AtomicBool::new(false),
             sandbox: IrqSpinLock::new(crate::sandbox::SandboxProcessState::default()),
         });
@@ -463,6 +476,9 @@ impl BsdProcess {
         crate::sandbox::check_and_transition_on_exec(self, exec_path)?;
         *self.code_sig.lock() = verified_cs;
 
+        crate::macos_cli_clang_git::flush_shared_file_mmaps_range(self, None);
+        crate::macos_cli_clang_git::drop_shared_file_mmaps_for_pid(self.pid);
+        crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.on_process_exec(self.pid);
         self.fds.lock().close_cloexec_on_exec();
         self.signals.lock().reset_for_exec();
         self.vfs.sysv_shm.cleanup_on_exec_or_exit(self.pid);
@@ -788,6 +804,18 @@ fn parse_shebang_line(buf: &[u8]) -> BsdResult<(String, Option<String>)> {
 
 /// Maps an `8 MiB` lazy demand-zero user stack VMA `[stack_top - stack_size .. stack_top)`
 /// and populates ONLY the top `32 KiB` frame holding `[mh_execute_header_va, argc, argv..., 0, envp..., 0, apple..., 0]`!
+fn compute_execve_arg_window_bytes(argv: &[&str], envp: &[&str], apple: &[&str], min_bytes: usize) -> usize {
+    let str_bytes: usize = argv
+        .iter()
+        .chain(envp.iter())
+        .chain(apple.iter())
+        .map(|s| s.len() + 1)
+        .sum();
+    let ptr_bytes = (argv.len() + envp.len() + apple.len() + 8) * 8;
+    let raw_need = str_bytes.saturating_add(ptr_bytes).saturating_add(16 * 1024);
+    ((raw_need.max(min_bytes) + 0xFFF) & !0xFFF).min(512 * 1024)
+}
+
 pub fn build_xnu_lazy_execve_stack_at(
     vm: &mut TaskVmSpace,
     stack_top: u64,
@@ -797,7 +825,7 @@ pub fn build_xnu_lazy_execve_stack_at(
     envp: &[&str],
     apple: &[&str],
 ) -> BsdResult<u64> {
-    let top_window: usize = 32 * 1024;
+    let top_window: usize = compute_execve_arg_window_bytes(argv, envp, apple, 32 * 1024);
     if stack_size < top_window {
         return Err(Errno::Einval);
     }
@@ -891,9 +919,10 @@ pub fn build_xnu_execve_stack_at(
     envp: &[&str],
     apple: &[&str],
 ) -> BsdResult<u64> {
-    let stack_base = stack_top - (USER_STACK_SIZE_BYTES as u64);
-    let mut stack_buf = vec![0u8; USER_STACK_SIZE_BYTES];
-    let mut str_cursor = USER_STACK_SIZE_BYTES - PAGE_SIZE / 2;
+    let eff_stack_bytes = compute_execve_arg_window_bytes(argv, envp, apple, USER_STACK_SIZE_BYTES);
+    let stack_base = stack_top - (eff_stack_bytes as u64);
+    let mut stack_buf = vec![0u8; eff_stack_bytes];
+    let mut str_cursor = eff_stack_bytes - PAGE_SIZE / 2;
 
     let mut push_cstr = |s: &str| -> BsdResult<u64> {
         let needed = s.len() + 1;

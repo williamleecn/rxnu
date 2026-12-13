@@ -67,6 +67,76 @@ fn snapshot_per_cpu_load_ticks(slot: usize) -> [u32; 4] {
     [user_t, sys_t, 12_000, 0]
 }
 
+fn populate_host_statistics_32(
+    flavor: u32,
+    req_cnt: usize,
+    ncpus: u32,
+    words: &mut Vec<u32>,
+) -> Result<(), KernReturn> {
+    match flavor {
+        1 => {
+            let vals: [u32; 6] = [220, 180, 150, 3780, 3820, 3850];
+            let n = req_cnt.min(vals.len());
+            words[..n].copy_from_slice(&vals[..n]);
+            words.truncate(n);
+            Ok(())
+        }
+        2 => {
+            let (
+                free_p,
+                active_p,
+                inactive_p,
+                wire_p,
+                purge_p,
+                spec_p,
+                _ext_p,
+                _int_p,
+                zf,
+                pi,
+                flts,
+                cow,
+                lkp,
+                hits,
+            ) = snapshot_live_vm_counts();
+            let vals: [u32; 15] = [
+                free_p,
+                active_p,
+                inactive_p,
+                wire_p,
+                zf as u32,
+                0,
+                pi as u32,
+                0,
+                flts as u32,
+                cow as u32,
+                lkp as u32,
+                hits as u32,
+                purge_p,
+                0,
+                spec_p,
+            ];
+            let n = req_cnt.min(vals.len());
+            words[..n].copy_from_slice(&vals[..n]);
+            words.truncate(n);
+            Ok(())
+        }
+        3 => {
+            let mut tot = [0u32; 4];
+            for s in 0..(ncpus as usize) {
+                let c = snapshot_per_cpu_load_ticks(s);
+                for i in 0..4 {
+                    tot[i] = tot[i].saturating_add(c[i]);
+                }
+            }
+            let n = req_cnt.min(4);
+            words[..n].copy_from_slice(&tot[..n]);
+            words.truncate(n);
+            Ok(())
+        }
+        _ => Err(KernReturn::InvalidArgument),
+    }
+}
+
 impl IokitMigServer {
     pub(super) fn srv_m43_host_info_and_stats(
         &self,
@@ -122,67 +192,15 @@ impl IokitMigServer {
                 _ => return Err(KernReturn::InvalidArgument),
             },
 
-            MIG_HOST_STATISTICS => match flavor {
-                1 => {
-                    let vals: [u32; 6] = [220, 180, 150, 3780, 3820, 3850];
-                    let n = req_cnt.min(vals.len());
-                    words[..n].copy_from_slice(&vals[..n]);
-                    words.truncate(n);
-                }
-                2 => {
-                    let (
-                        free_p,
-                        active_p,
-                        inactive_p,
-                        wire_p,
-                        purge_p,
-                        spec_p,
-                        _ext_p,
-                        _int_p,
-                        zf,
-                        pi,
-                        flts,
-                        cow,
-                        lkp,
-                        hits,
-                    ) = snapshot_live_vm_counts();
-                    let vals: [u32; 15] = [
-                        free_p,
-                        active_p,
-                        inactive_p,
-                        wire_p,
-                        zf as u32,
-                        0,
-                        pi as u32,
-                        0,
-                        flts as u32,
-                        cow as u32,
-                        lkp as u32,
-                        hits as u32,
-                        purge_p,
-                        0,
-                        spec_p,
-                    ];
-                    let n = req_cnt.min(vals.len());
-                    words[..n].copy_from_slice(&vals[..n]);
-                    words.truncate(n);
-                }
-                3 => {
-                    let mut tot = [0u32; 4];
-                    for s in 0..(ncpus as usize) {
-                        let c = snapshot_per_cpu_load_ticks(s);
-                        for i in 0..4 {
-                            tot[i] = tot[i].saturating_add(c[i]);
-                        }
-                    }
-                    let n = req_cnt.min(4);
-                    words[..n].copy_from_slice(&tot[..n]);
-                    words.truncate(n);
-                }
-                _ => return Err(KernReturn::InvalidArgument),
-            },
+            MIG_HOST_STATISTICS => {
+                populate_host_statistics_32(flavor, req_cnt, ncpus, &mut words)?;
+            }
 
             MIG_HOST_STATISTICS64 => match flavor {
+                // Forward `HOST_LOAD_INFO (1)`, `HOST_VM_INFO (2)`, `HOST_CPU_LOAD_INFO (3)` to 32-bit `host_statistics`!
+                1..=3 => {
+                    populate_host_statistics_32(flavor, req_cnt, ncpus, &mut words)?;
+                }
                 4 => {
                     // `HOST_VM_INFO64` (`struct vm_statistics64`, 160 bytes = 40 `u32` words!)
                     let (
@@ -348,15 +366,33 @@ impl IokitMigServer {
         Ok(Self::encode_simple_word_array_reply(req_hdr, &vals[..n]))
     }
 
-    /// `MIG 4005` / `MIG 4010`: `processor_set_tasks` / `processor_set_tasks_with_flavor` (root-only)
+    /// `MIG 4005` / `MIG 4010`: `processor_set_tasks` / `processor_set_tasks_with_flavor`
+    /// Allows non-root callers when `MIG 4010` requests `TASK_FLAVOR_INSPECT (2)` or `TASK_FLAVOR_NAME (3)`.
     pub(super) fn srv_4005_processor_set_tasks(
         &self,
         caller: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
-        if caller.uid != 0 {
+        let is_root = caller.uid == 0 || caller.effective_uid() == 0;
+        if req_hdr.msgh_id == MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR {
+            let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+            let flavor = if r.remaining() >= 12 {
+                r.skip_ndr()?;
+                r.read_u32()?
+            } else {
+                0
+            };
+            if flavor > 3 {
+                return Err(KernReturn::InvalidArgument);
+            }
+            if !is_root && !matches!(flavor, 2 | 3) {
+                return Err(KernReturn::NoAccess);
+            }
+        } else if !is_root {
             return Err(KernReturn::NoAccess);
         }
+
         let entries: Vec<(u32, u32)> = {
             let mut g = self.tasks_by_pid.lock();
             g.retain(|_, w| w.strong_count() > 0);
@@ -384,7 +420,7 @@ impl IokitMigServer {
         caller: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
     ) -> Result<Vec<u8>, KernReturn> {
-        if caller.uid != 0 {
+        if caller.uid != 0 && caller.effective_uid() != 0 {
             return Err(KernReturn::NoAccess);
         }
         let pids: Vec<u32> = {

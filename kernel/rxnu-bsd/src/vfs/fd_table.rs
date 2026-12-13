@@ -95,6 +95,35 @@ impl FdTable {
         }
     }
 
+    #[allow(clippy::type_complexity)]
+    pub fn get_regular_file_backing(
+        &self,
+        fd: i32,
+    ) -> Option<(
+        i32,
+        String,
+        Arc<IrqSpinLock<Vec<u8>>>,
+        Arc<core::sync::atomic::AtomicU64>,
+        u16,
+    )> {
+        let entry = self.table.get(&fd)?;
+        match &entry.file.entry {
+            VfsEntry::RegularFile {
+                path,
+                buf,
+                cache_id,
+                mode,
+            } => Some((
+                entry.file.flags(),
+                path.clone(),
+                Arc::clone(buf),
+                Arc::clone(cache_id),
+                *mode,
+            )),
+            _ => None,
+        }
+    }
+
     pub fn alloc_socket_fd(&mut self, sid: u32) -> BsdResult<i32> {
         let fd = self.alloc_free_fd_from(0)?;
         let file = OpenFile::new(VfsEntry::Socket(sid), O_RDWR, 0, &self.vfs);
@@ -343,7 +372,17 @@ impl FdTable {
     }
 
     pub fn open(&mut self, path: &str, flags: i32) -> BsdResult<i32> {
-        self.open_guarded(path, flags, 0, 0)
+        self.open_guarded_with_mode(path, flags, 0o644, 0, 0, 0)
+    }
+
+    pub fn open_with_mode(
+        &mut self,
+        path: &str,
+        flags: i32,
+        create_mode: u16,
+        umask_bits: u16,
+    ) -> BsdResult<i32> {
+        self.open_guarded_with_mode(path, flags, create_mode, umask_bits, 0, 0)
     }
 
     pub fn open_guarded(
@@ -353,25 +392,38 @@ impl FdTable {
         guard_id: u64,
         guard_flags: u32,
     ) -> BsdResult<i32> {
+        self.open_guarded_with_mode(path, flags, 0o644, 0, guard_id, guard_flags)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_guarded_with_mode(
+        &mut self,
+        path: &str,
+        flags: i32,
+        create_mode: u16,
+        umask_bits: u16,
+        guard_id: u64,
+        guard_flags: u32,
+    ) -> BsdResult<i32> {
         self.vfs.guarded_fd.validate_new_guard(guard_id, guard_flags)?;
-        let follow_leaf = (flags & (O_NOFOLLOW | O_SYMLINK)) == 0;
+        let is_creat_excl = (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
+        let follow_leaf = !is_creat_excl && (flags & (O_NOFOLLOW | O_SYMLINK)) == 0;
         let resolved = self.vfs.resolve_path_with_symlinks(path, follow_leaf)?;
 
         let mut freshly_created = false;
         let mut entry = match self.vfs.lookup_ex(&resolved, false) {
+            Ok(_) if is_creat_excl => {
+                return Err(Errno::Eexist);
+            }
             Ok(VfsEntry::Symlink { .. }) if (flags & O_NOFOLLOW) != 0 => {
                 return Err(Errno::Eloop);
             }
-            Ok(if_existing) => {
-                if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 {
-                    return Err(Errno::Eexist);
-                }
-                if_existing
-            }
+            Ok(if_existing) => if_existing,
             Err(Errno::Enoent) if (flags & O_CREAT) != 0 => {
                 freshly_created = true;
+                let eff_perm = (create_mode & 0o7777) & !(umask_bits & 0o0777);
                 self.vfs
-                    .insert_file_with_mode(&resolved, 0o100644, Vec::new())?;
+                    .insert_file_with_mode(&resolved, 0o100000 | eff_perm, Vec::new())?;
                 self.vfs.lookup_ex(&resolved, false)?
             }
             Err(e) => return Err(e),
@@ -467,6 +519,7 @@ impl FdTable {
     pub fn close(&mut self, fd: i32) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         self.vfs.guarded_fd.check_unguarded_close(self.owner_pid, fd, entry)?;
+        crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.clear_fd_nosigpipe(self.owner_pid, fd);
         if let Some(rem) = self.table.remove(&fd) {
             match rem.file.entry {
                 VfsEntry::Socket(sid) => {
@@ -482,6 +535,7 @@ impl FdTable {
     pub fn guarded_close(&mut self, fd: i32, guard_id: u64) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         self.vfs.guarded_fd.check_guarded_close(self.owner_pid, fd, entry, guard_id)?;
+        crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.clear_fd_nosigpipe(self.owner_pid, fd);
         let _ = self.table.remove(&fd);
         Ok(())
     }

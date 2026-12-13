@@ -9,6 +9,29 @@ use core::sync::atomic::{AtomicU64, Ordering};
 impl RamFs {
     /// Enqueues `SCM_RIGHTS` (`SOL_SOCKET = 0xFFFF`, `SCM_RIGHTS = 1`) open file handles
     /// onto `peer_sid` so cross-process `recvmsg()` (`sshd` `mm_send_fd`/`mm_receive_fd`) installs them!
+    /// Registers an external demand-paged `FilePageSource` (e.g. `RXNUDEV1` FAT32 `/usr/local` disk)
+    /// at `path` with zero upfront file-content allocation.
+    pub fn insert_lazy_page_source(
+        &self,
+        path: &str,
+        mode: u16,
+        source: Arc<dyn FilePageSource>,
+    ) -> BsdResult<()> {
+        let mut g = self.files.lock();
+        let norm = self.resolve_with_mounts(&g, path, false)?;
+        Self::ensure_parent_dirs_pub(&mut g, &norm);
+        self.hfs_whiteouts.lock().remove(&norm);
+        g.insert(
+            norm.clone(),
+            VfsEntry::StreamingApfsFile {
+                path: norm,
+                source,
+                mode: 0o100000 | (mode & 0o7777),
+            },
+        );
+        Ok(())
+    }
+
     pub fn push_scm_rights(&self, peer_sid: u32, files: Vec<Arc<OpenFile>>) {
         if !files.is_empty() {
             self.scm_rights_queues
@@ -132,7 +155,7 @@ impl FdTable {
 
     pub fn stat_fd_ex(&self, fd: i32) -> BsdResult<VfsStatInfo> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        let mtime_sec = 1_733_529_600;
+        let default_mtime = 1_733_529_600;
         let info = match &entry.file.entry {
             VfsEntry::Directory(p) => {
                 if let Some(hi) = self.vfs.stat_hfs_fallback(p) {
@@ -142,7 +165,7 @@ impl FdTable {
                         mode: 0o040755,
                         ino: fnv1a_ino(p),
                         size: 0,
-                        mtime_sec,
+                        mtime_sec: self.vfs.effective_mtime(p, default_mtime),
                     }
                 }
             }
@@ -152,7 +175,7 @@ impl FdTable {
                 mode: *mode,
                 ino: fnv1a_ino(path),
                 size: buf.lock().len() as u64,
-                mtime_sec,
+                mtime_sec: self.vfs.effective_mtime(path, default_mtime),
             },
             VfsEntry::StreamingApfsFile {
                 path, source, mode, ..
@@ -164,7 +187,7 @@ impl FdTable {
                         mode: *mode,
                         ino: fnv1a_ino(path),
                         size: source.file_len(),
-                        mtime_sec,
+                        mtime_sec: self.vfs.effective_mtime(path, default_mtime),
                     }
                 }
             }
@@ -178,41 +201,106 @@ impl FdTable {
                     mode: 0o120777,
                     ino: fnv1a_ino(path),
                     size: target.len() as u64,
-                    mtime_sec,
+                    mtime_sec: self.vfs.effective_mtime(path, default_mtime),
                 }
             }
+            VfsEntry::CharConsole => VfsStatInfo {
+                mode: 0o020666,
+                ino: (0xD150u64 << 32)
+                    | (crate::macos_cli_top_ps_consts::DARWIN_DEV_CONSOLE as u64),
+                size: 0,
+                mtime_sec: default_mtime,
+            },
+            VfsEntry::PtySlave(pty) | VfsEntry::VtConsole(pty) => VfsStatInfo {
+                mode: 0o020620,
+                ino: (0xD150u64 << 32)
+                    | (crate::macos_cli_top_ps_consts::darwin_pts_dev_t(pty.tty_index()) as u64),
+                size: 0,
+                mtime_sec: default_mtime,
+            },
+            VfsEntry::PtyMaster(pty) => VfsStatInfo {
+                mode: 0o020666,
+                ino: (0xD150u64 << 32) | (((15u32 << 24) | (pty.tty_index() & 0x00FF_FFFF)) as u64),
+                size: 0,
+                mtime_sec: default_mtime,
+            },
             VfsEntry::DiskDevice(disk) => VfsStatInfo {
                 mode: disk.stat_mode(),
-                ino: (0xD150_0000u64) | (disk.rdev() as u64),
+                ino: (0xD150u64 << 32) | (disk.rdev() as u64),
                 size: 0,
-                mtime_sec,
+                mtime_sec: default_mtime,
             },
             VfsEntry::AudioDsp => VfsStatInfo {
                 mode: 0o020666,
                 ino: (0xD150u64 << 32) | 0x0E00_0003,
                 size: 0,
-                mtime_sec,
+                mtime_sec: default_mtime,
             },
             VfsEntry::DisplayControl => VfsStatInfo {
                 mode: 0o020666,
                 ino: (0xD150u64 << 32) | 0x0F00_0000,
                 size: 0,
-                mtime_sec,
+                mtime_sec: default_mtime,
             },
             VfsEntry::PosixShm(shm) => VfsStatInfo {
                 mode: shm.mode(),
                 ino: shm.ino(),
                 size: shm.size_bytes(),
-                mtime_sec,
+                mtime_sec: default_mtime,
             },
             _ => VfsStatInfo {
                 mode: 0o020666,
                 ino: 0x1000 + (fd as u64),
                 size: 0,
-                mtime_sec,
+                mtime_sec: default_mtime,
             },
         };
         Ok(info)
+    }
+
+    /// Computes `<sys/poll.h>` `revents` for `fd` (delivering `POLLHUP` on closed-writer `PipeRead`
+    /// and `POLLERR` on broken-reader `PipeWrite` for `git` / `clang` subprocess pipe loops).
+    pub fn poll_fd_revents(&self, fd: i32, events: i16) -> i16 {
+        const P_IN: i16 = 0x0001;
+        const P_OUT: i16 = 0x0004;
+        const P_ERR: i16 = 0x0008;
+        const P_HUP: i16 = 0x0010;
+        const P_NVAL: i16 = 0x0020;
+        const P_RDNORM: i16 = 0x0040;
+
+        let Some(entry) = self.table.get(&fd) else {
+            return P_NVAL;
+        };
+        let mut revents = 0i16;
+        match &entry.file.entry {
+            VfsEntry::PipeRead(p) => {
+                if p.readable_bytes() > 0 && (events & (P_IN | P_RDNORM)) != 0 {
+                    revents |= events & (P_IN | P_RDNORM);
+                }
+                if !p.has_open_writers() {
+                    revents |= P_HUP;
+                }
+            }
+            VfsEntry::PipeWrite(p) => {
+                if !p.has_open_readers() {
+                    revents |= P_ERR;
+                } else if p.readable_bytes() < PipeBuffer::MAX_PIPE_BUFFER_BYTES
+                    && (events & P_OUT) != 0
+                {
+                    revents |= P_OUT;
+                }
+            }
+            _ => {
+                let (rd_avail, wr_ok) = self.poll_fd_readiness(fd);
+                if (events & (P_IN | P_RDNORM)) != 0 && rd_avail > 0 {
+                    revents |= events & (P_IN | P_RDNORM);
+                }
+                if (events & P_OUT) != 0 && wr_ok {
+                    revents |= P_OUT;
+                }
+            }
+        }
+        revents
     }
 
     pub fn stat_fd(&self, fd: i32) -> BsdResult<(bool, u64)> {

@@ -451,83 +451,33 @@ impl RamFs {
     }
 
     pub fn encode_darwin_kinfo_procs(&self, what: i32, flag: i32) -> Vec<u8> {
-        let mut g = self.proc_signals.lock();
-        g.retain(|_, m| m.sigs.strong_count() > 0);
-        let fg_pgid = self.default_pty.foreground_pgid() as i32;
-        let mut out = Vec::with_capacity(g.len() * 648);
-
-        for (&pid, m) in g.iter() {
-            let uid = m.uid.load(Ordering::Acquire);
-            let gid = m.gid.load(Ordering::Acquire);
-            let pgid = m.pgid.load(Ordering::Acquire);
-            let ppid = m.ppid.load(Ordering::Acquire);
-            let keep = match what {
-                1 => pid == (flag as u32),
-                2 => pgid == (flag as u32),
-                5 | 6 => uid == (flag as u32),
-                _ => true,
-            };
-            if !keep {
-                continue;
-            }
-            let mut kp = [0u8; 648];
-            kp[0..8].copy_from_slice(&m.start_sec.to_le_bytes());
-            kp[8..12].copy_from_slice(&m.start_usec.to_le_bytes());
-            let pflags = 0x0000_0006u32 | self.mach_exc.proc_p_flags(pid);
-            kp[0x20..0x24].copy_from_slice(&pflags.to_le_bytes());
-            kp[0x24] = 2;
-            kp[0x28..0x2c].copy_from_slice(&(pid as i32).to_le_bytes());
-            let raw_comm = m.comm.lock().clone();
-            let short = raw_comm.rsplit('/').next().unwrap_or(&raw_comm);
-            let cb = short.as_bytes();
-            let clen = cb.len().min(16);
-            kp[0xf3..0xf3 + clen].copy_from_slice(&cb[..clen]);
-            kp[0x188..0x18c].copy_from_slice(&uid.to_le_bytes());
-            kp[0x18c..0x190].copy_from_slice(&uid.to_le_bytes());
-            kp[0x190..0x194].copy_from_slice(&uid.to_le_bytes());
-            kp[0x194..0x196].copy_from_slice(&1i16.to_le_bytes());
-            kp[0x198..0x19c].copy_from_slice(&gid.to_le_bytes());
-            kp[0x230..0x234].copy_from_slice(&(ppid as i32).to_le_bytes());
-            kp[0x234..0x238].copy_from_slice(&(pgid as i32).to_le_bytes());
-            kp[0x238..0x23a].copy_from_slice(&1i16.to_le_bytes());
-            kp[0x23c..0x240].copy_from_slice(&0i32.to_le_bytes());
-            let tpg = if fg_pgid > 0 { fg_pgid } else { pgid as i32 };
-            kp[0x240..0x244].copy_from_slice(&tpg.to_le_bytes());
-            out.extend_from_slice(&kp);
-        }
-        out
+        crate::macos_cli_top_ps::encode_kern_proc_kinfo_list(self, what, flag)
     }
 
     pub fn encode_darwin_procargs2(&self, target_pid: u32) -> BsdResult<Vec<u8>> {
-        let mut g = self.proc_signals.lock();
-        g.retain(|_, m| m.sigs.strong_count() > 0);
-        let m = g.get(&target_pid).ok_or(Errno::Esrch)?;
-        let ep = m.exec_path.lock().clone();
-        let av = m.argv.lock().clone();
-        let argc = av.len().max(1) as i32;
-        let mut out = Vec::with_capacity(128);
-        out.extend_from_slice(&argc.to_le_bytes());
-        let ep_str = if ep.is_empty() {
-            av.first().map(|s| s.as_str()).unwrap_or("/bin/ps")
-        } else {
-            ep.as_str()
-        };
-        out.extend_from_slice(ep_str.as_bytes());
-        out.push(0);
-        while (out.len() & 3) != 0 {
-            out.push(0);
-        }
-        if av.is_empty() {
-            out.extend_from_slice(ep_str.as_bytes());
-            out.push(0);
-        } else {
-            for a in &av {
-                out.extend_from_slice(a.as_bytes());
-                out.push(0);
+        crate::macos_cli_top_ps::encode_kern_procargs2(self, target_pid)
+    }
+
+    pub(crate) fn commit_shared_mmap_writeback(
+        &self,
+        path: &str,
+        mode: u16,
+        cache_id: &AtomicU64,
+        buf: &IrqSpinLock<Vec<u8>>,
+    ) {
+        fd_table::rotate_regular_file_cache_id(cache_id);
+        self.ubc.invalidate_file(path);
+        let need_fat = self.match_fat32_mount(path).is_some();
+        let need_apfs = self.has_apfs_rw_target(path);
+        if need_fat || need_apfs {
+            let snap = buf.lock().clone();
+            if need_fat {
+                let _ = self.persist_fat32_file_if_mounted(path, &snap);
+            }
+            if need_apfs {
+                let _ = self.persist_apfs_rw_file_if_mounted(path, mode, &snap);
             }
         }
-        out.push(0);
-        Ok(out)
     }
 
     pub fn query_proc_info(
@@ -548,132 +498,23 @@ impl RamFs {
         arg: u64,
         buffersize: usize,
     ) -> BsdResult<(Vec<u8>, i64)> {
+        if let Some(res) =
+            crate::macos_cli_top_ps::try_query_top_ps_proc_info(self, callnum, pid, flavor, buffersize)
+        {
+            return res;
+        }
         let mut g = self.proc_signals.lock();
         g.retain(|_, m| m.sigs.strong_count() > 0);
         match callnum {
-            1 => {
-                let pids: Vec<u32> = g.keys().copied().collect();
-                let mut bytes = Vec::with_capacity(pids.len() * 4);
-                for p in pids {
-                    bytes.extend_from_slice(&p.to_le_bytes());
-                }
-                let total = bytes.len() as i64;
-                if buffersize == 0 {
-                    return Ok((Vec::new(), total));
-                }
-                bytes.truncate(buffersize);
-                let ret = bytes.len() as i64;
-                Ok((bytes, ret))
-            }
             2 => {
                 let m = g.get(&(pid as u32)).ok_or(Errno::Esrch)?;
-                let uid = m.uid.load(Ordering::Acquire);
-                let gid = m.gid.load(Ordering::Acquire);
-                let pgid = m.pgid.load(Ordering::Acquire);
-                let ppid = m.ppid.load(Ordering::Acquire);
-                let raw_comm = m.comm.lock().clone();
-                let short = raw_comm.rsplit('/').next().unwrap_or(&raw_comm);
-                let ep = m.exec_path.lock().clone();
-
-                let build_bsdinfo = || -> [u8; 136] {
-                    let mut b = [0u8; 136];
-                    let pbf = 0x06u32 | self.mach_exc.proc_p_flags(pid as u32);
-                    b[0..4].copy_from_slice(&pbf.to_le_bytes());
-                    b[4..8].copy_from_slice(&2u32.to_le_bytes());
-                    b[12..16].copy_from_slice(&(pid as u32).to_le_bytes());
-                    b[16..20].copy_from_slice(&ppid.to_le_bytes());
-                    b[20..24].copy_from_slice(&uid.to_le_bytes());
-                    b[24..28].copy_from_slice(&gid.to_le_bytes());
-                    b[28..32].copy_from_slice(&uid.to_le_bytes());
-                    b[32..36].copy_from_slice(&gid.to_le_bytes());
-                    b[36..40].copy_from_slice(&uid.to_le_bytes());
-                    b[40..44].copy_from_slice(&gid.to_le_bytes());
-                    let cb = short.as_bytes();
-                    let cl1 = cb.len().min(15);
-                    b[48..48 + cl1].copy_from_slice(&cb[..cl1]);
-                    let cl2 = cb.len().min(31);
-                    b[64..64 + cl2].copy_from_slice(&cb[..cl2]);
-                    let nfiles = m.fds.upgrade().map(|f| f.lock().table.len() as u32).unwrap_or(3);
-                    b[96..100].copy_from_slice(&nfiles.to_le_bytes());
-                    b[100..104].copy_from_slice(&pgid.to_le_bytes());
-                    b[104..108].copy_from_slice(&1u32.to_le_bytes());
-                    b[108..112].copy_from_slice(&0u32.to_le_bytes());
-                    b[112..116].copy_from_slice(&pgid.to_le_bytes());
-                    b[120..128].copy_from_slice(&(m.start_sec as u64).to_le_bytes());
-                    b[128..136].copy_from_slice(&(m.start_usec as u64).to_le_bytes());
-                    b
-                };
-
-                let build_taskinfo = || -> [u8; 96] {
-                    let mut t = [0u8; 96];
-                    t[0..8].copy_from_slice(&(16u64 * 1024 * 1024).to_le_bytes());
-                    t[8..16].copy_from_slice(&(2u64 * 1024 * 1024).to_le_bytes());
-                    t[16..24].copy_from_slice(&1_000_000u64.to_le_bytes());
-                    t[24..32].copy_from_slice(&500_000u64.to_le_bytes());
-                    t[48..52].copy_from_slice(&1i32.to_le_bytes());
-                    t[84..88].copy_from_slice(&1i32.to_le_bytes());
-                    t[88..92].copy_from_slice(&1i32.to_le_bytes());
-                    t[92..96].copy_from_slice(&31i32.to_le_bytes());
-                    t
-                };
-
-                if let Some(ext_res) = self.query_proc_pidinfo_extended(pid as u32, m, flavor, arg, buffersize) {
+                if let Some(ext_res) =
+                    self.query_proc_pidinfo_extended(pid as u32, m, flavor, arg, buffersize)
+                {
                     return ext_res;
                 }
-                match flavor {
-                    3 => {
-                        if buffersize == 0 {
-                            return Ok((Vec::new(), 136));
-                        }
-                        let b = build_bsdinfo();
-                        let n = b.len().min(buffersize);
-                        Ok((b[..n].to_vec(), n as i64))
-                    }
-                    4 => {
-                        let t = build_taskinfo();
-                        let n = t.len().min(buffersize);
-                        Ok((t[..n].to_vec(), n as i64))
-                    }
-                    2 => {
-                        let mut all = Vec::with_capacity(232);
-                        all.extend_from_slice(&build_bsdinfo());
-                        all.extend_from_slice(&build_taskinfo());
-                        let n = all.len().min(buffersize);
-                        all.truncate(n);
-                        Ok((all, n as i64))
-                    }
-                    11 => {
-                        let path_s = if ep.is_empty() {
-                            raw_comm.as_str()
-                        } else {
-                            ep.as_str()
-                        };
-                        let pb = path_s.as_bytes();
-                        let copy_len = pb.len().min(buffersize.saturating_sub(1));
-                        let mut buf = vec![0u8; copy_len + 1];
-                        buf[..copy_len].copy_from_slice(&pb[..copy_len]);
-                        Ok((buf, copy_len as i64))
-                    }
-                    13 => {
-                        let mut sb = [0u8; 64];
-                        sb[0..4].copy_from_slice(&(pid as u32).to_le_bytes());
-                        sb[4..8].copy_from_slice(&ppid.to_le_bytes());
-                        sb[8..12].copy_from_slice(&pgid.to_le_bytes());
-                        sb[12..16].copy_from_slice(&2u32.to_le_bytes());
-                        let cb = short.as_bytes();
-                        let cl = cb.len().min(15);
-                        sb[16..16 + cl].copy_from_slice(&cb[..cl]);
-                        sb[32..36].copy_from_slice(&0x06u32.to_le_bytes());
-                        sb[36..40].copy_from_slice(&uid.to_le_bytes());
-                        sb[40..44].copy_from_slice(&gid.to_le_bytes());
-                        let n = sb.len().min(buffersize);
-                        Ok((sb[..n].to_vec(), n as i64))
-                    }
-                    _ => {
-                        let n = buffersize.min(256);
-                        Ok((vec![0u8; n], n as i64))
-                    }
-                }
+                let n = buffersize.min(256);
+                Ok((vec![0u8; n], n as i64))
             }
             3 => {
                 let m = g.get(&(pid as u32)).ok_or(Errno::Esrch)?;
@@ -935,6 +776,8 @@ impl RamFs {
         self.phase39.on_process_exit(pid);
         self.phase40.on_process_exit(pid);
         self.phase41.on_process_exit(pid);
+        crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.on_process_exit(pid);
+        crate::macos_cli_clang_git::drop_shared_file_mmaps_for_pid(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

@@ -161,7 +161,7 @@ impl IokitMigServer {
             MIG_HOST_PROCESSOR_SETS => self.srv_419_host_processor_sets(caller, req_hdr),
             MIG_PROCESSOR_SET_STATISTICS => self.srv_4000_processor_set_statistics(req_hdr, body),
             MIG_PROCESSOR_SET_TASKS | MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR => {
-                self.srv_4005_processor_set_tasks(caller, req_hdr)
+                self.srv_4005_processor_set_tasks(caller, req_hdr, body)
             }
             MIG_PROCESSOR_SET_THREADS => self.srv_4006_processor_set_threads(caller, req_hdr),
             MIG_PROCESSOR_SET_INFO => self.srv_4009_processor_set_info(caller, req_hdr, body),

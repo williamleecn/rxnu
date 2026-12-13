@@ -68,7 +68,7 @@ impl XnuSyscallRouter {
             SYS_GETLOGIN | SYS_SETLOGIN => {
                 proc.vfs.bsm_audit.handle_kauth_cred_syscall(proc, num, frame)
             }
-            SYS_UMASK => Ok(0o022),
+            SYS_UMASK => Ok(proc.swap_umask(frame.arg0_rdi as u16) as i64),
             SYS_UMASK_EXTENDED => {
                 proc.vfs.phase21.kauth_acl_ext.handle_sys_umask_extended(proc, frame)
             }
@@ -291,7 +291,16 @@ impl XnuSyscallRouter {
                 proc.vfs
                     .rlimit_ledger
                     .check_as_limit(proc.pid, &proc.task, len)?;
-                let prot = VmProt::from_mach_prot(prot_raw).map_err(Errno::from_kern_return)?;
+                let is_jit = (flags & crate::macos_cli_clang_git_consts::DARWIN_MAP_JIT) != 0;
+                if is_jit && ((flags & MAP_ANON) == 0 || (flags & MAP_FIXED) != 0) {
+                    return Err(Errno::Einval);
+                }
+                let eff_prot_raw = if is_jit && (prot_raw & 0x06) == 0x06 {
+                    prot_raw & !0x04
+                } else {
+                    prot_raw
+                };
+                let prot = VmProt::from_mach_prot(eff_prot_raw).map_err(Errno::from_kern_return)?;
                 let is_fixed = (flags & MAP_FIXED) != 0;
 
                 let posix_shm_opt = if (flags & MAP_ANON) == 0 {
@@ -318,12 +327,22 @@ impl XnuSyscallRouter {
                         .map_mmap_shared_shm(addr, is_fixed, len, prot, file_off, phys, keep_hw, sim_rw)
                         .map_err(Errno::from_kern_return)?
                 } else {
-                    let source = proc.fds.lock().get_file_page_source(fd)?;
+                    let (source, reg_backing_opt, fd_open_flags) = {
+                        let fds_g = proc.fds.lock();
+                        let fl = fds_g.get_fd_flags(fd)?;
+                        let rb = fds_g.get_regular_file_backing(fd);
+                        let src = fds_g.get_file_page_source(fd)?;
+                        (src, rb, fl)
+                    };
+                    if prot.writable && (flags & MAP_SHARED) != 0 && (fd_open_flags & 0x3) == crate::vfs::O_RDONLY {
+                        return Err(Errno::Eacces);
+                    }
                     let valid_bytes = source
                         .file_len()
                         .saturating_sub(file_off)
                         .min(len as u64);
-                    proc.task
+                    let va = proc
+                        .task
                         .vm
                         .lock()
                         .map_mmap_file_lazy(
@@ -335,7 +354,15 @@ impl XnuSyscallRouter {
                             file_off,
                             valid_bytes,
                         )
-                        .map_err(Errno::from_kern_return)?
+                        .map_err(Errno::from_kern_return)?;
+                    if prot.writable && (flags & MAP_SHARED) != 0 {
+                        if let Some((_, r_path, r_buf, r_cid, r_mode)) = reg_backing_opt {
+                            crate::macos_cli_clang_git::register_shared_file_mmap(
+                                proc.pid, va, len, file_off, r_path, r_buf, r_cid, r_mode,
+                            );
+                        }
+                    }
+                    va
                 };
                 Ok(mapped_va as i64)
             }
@@ -427,6 +454,9 @@ impl XnuSyscallRouter {
                 let flavor = frame.arg2_rdx as i32;
                 let arg = frame.arg3_r10;
                 let buf_va = frame.arg4_r8;
+                if buf_va == 0 && frame.arg5_r9 != 0 {
+                    return Err(Errno::Efault);
+                }
                 let bufsize = if buf_va == 0 {
                     0
                 } else if callnum == 9 {
@@ -446,26 +476,33 @@ impl XnuSyscallRouter {
             }
 
             SYS_BSDTHREAD_REGISTER => {
-                if !is_native {
+                if !is_native && frame.arg0_rdi == 0 {
                     return Ok(0);
                 }
-                *proc.pthread_reg.lock() = PthreadRegistration {
-                    threadstart: frame.arg0_rdi,
-                    wqthread: frame.arg1_rsi,
-                    pthsize: frame.arg2_rdx as u32,
-                    stack_addr_hint: 0x0000_7000_0000_0000,
-                    targetconc_ptr: frame.arg3_r10,
-                    dispatchqueue_offset: frame.arg5_r9 as u32,
+                let init_sz = frame.arg4_r8 as usize;
+                let min_w = crate::macos_cli_go_py_consts::PTHREAD_INIT_DATA_MIN_WIRE_LEN;
+                let (arg7_off, init_bytes_opt) = {
+                    let mut vm = proc.task.vm.lock();
+                    let a7 = vm.read_user_bytes(frame.user_rsp.wrapping_add(8), 8).ok()
+                        .map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                    let ib = if frame.arg3_r10 != 0 && init_sz >= min_w {
+                        Some(vm.read_user_bytes(frame.arg3_r10, min_w).map_err(Errno::from_kern_return)?)
+                    } else { None };
+                    (a7, ib)
                 };
-                if frame.arg3_r10 != 0 && (frame.arg4_r8 as usize) >= 0x2c {
-                    let hint: u64 = 0x0000_7000_0000_0000;
-                    let _ = proc
-                        .task
-                        .vm
-                        .lock()
-                        .write_user_bytes(frame.arg3_r10 + 0x24, &hint.to_le_bytes());
+                let cfg = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.negotiate_bsdthread_register(
+                    proc.pid, frame.arg0_rdi, frame.arg1_rsi, frame.arg2_rdx as u32,
+                    frame.arg3_r10, init_sz, frame.arg5_r9 as u32, arg7_off, init_bytes_opt.as_deref(),
+                )?;
+                *proc.pthread_reg.lock() = PthreadRegistration {
+                    threadstart: cfg.threadstart, wqthread: cfg.wqthread, pthsize: cfg.pthsize,
+                    stack_addr_hint: cfg.stack_addr_hint, targetconc_ptr: frame.arg3_r10,
+                    dispatchqueue_offset: cfg.dispatchqueue_offset,
+                };
+                if let Some(ref wb) = cfg.init_data_writeback {
+                    proc.task.vm.lock().write_user_bytes(frame.arg3_r10, wb).map_err(Errno::from_kern_return)?;
                 }
-                Ok(0x4000_00DF)
+                Ok(if is_native || frame.arg3_r10 != 0 { cfg.feature_bits as i64 } else { 0 })
             }
             SYS_WORKQ_OPEN => Ok(proc.psynch.workq_open()),
             SYS_WORKQ_KERNRETURN => {
@@ -545,12 +582,21 @@ impl XnuSyscallRouter {
 
             SYS_PTHREAD_KILL => {
                 let sig = frame.arg1_rsi as u32;
-                if sig > 31 {
-                    return Err(Errno::Einval);
+                if sig > crate::macos_cli_go_py_consts::DARWIN_NSIG_MAX { return Err(Errno::Einval); }
+                let port_raw = frame.arg0_rdi as u32;
+                if port_raw == 0 {
+                    if sig != 0 { proc.vfs.signal_pid(proc.pid, sig)?; }
+                    return Ok(0);
                 }
-                if sig != 0 {
-                    proc.vfs.signal_pid(proc.pid, sig)?;
-                }
+                let target_tid = {
+                    let ipc = proc.task.ipc.lock();
+                    let p = ipc.lookup_receive_or_send(PortName(port_raw)).map_err(|_| Errno::Esrch)?;
+                    match *p.kobject() {
+                        KernelObject::Thread { tid, pid } if pid == proc.pid => tid,
+                        _ => return Err(Errno::Esrch),
+                    }
+                };
+                crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.queue_pthread_kill(proc.pid, target_tid, sig)?;
                 Ok(0)
             }
             SYS_DISABLE_THREADSIGNAL => {
@@ -594,14 +640,16 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_SIGALTSTACK => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                let new_ss = if frame.arg0_rdi != 0 {
+                    let sz = crate::macos_cli_go_py_consts::DarwinStackT::SIZE;
+                    let raw = proc.task.vm.lock().read_user_bytes(frame.arg0_rdi, sz).map_err(Errno::from_kern_return)?;
+                    Some(crate::macos_cli_go_py_consts::DarwinStackT::decode(&raw).ok_or(Errno::Efault)?)
+                } else { None };
+                let prev = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
+                    .sys_sigaltstack(proc.pid, tid, frame.user_rsp, new_ss)?;
                 if frame.arg1_rsi != 0 {
-                    let mut oss = [0u8; 24];
-                    oss[16..20].copy_from_slice(&4i32.to_le_bytes()); // SS_DISABLE
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(frame.arg1_rsi, &oss)
-                        .map_err(Errno::from_kern_return)?;
+                    proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &prev.encode()).map_err(Errno::from_kern_return)?;
                 }
                 Ok(0)
             }
@@ -618,9 +666,19 @@ impl XnuSyscallRouter {
             }
 
             SYS_CSOPS | SYS_CSOPS_AUDITTOKEN => {
+                let mut target_pid = frame.arg0_rdi as i32;
+                if num == SYS_CSOPS_AUDITTOKEN && target_pid == 0 && frame.arg4_r8 != 0 {
+                    let b = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(frame.arg4_r8 + 20, 4)
+                        .map_err(Errno::from_kern_return)?;
+                    target_pid = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
                 crate::codesign::evaluate_csops_syscall(
                     proc,
-                    frame.arg0_rdi as i32,
+                    target_pid,
                     frame.arg1_rsi as u32,
                     frame.arg2_rdx,
                     frame.arg3_r10 as usize,

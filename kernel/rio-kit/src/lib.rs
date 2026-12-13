@@ -5,7 +5,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -325,6 +325,69 @@ impl KObjectOps for RegistryEntry {
     }
 }
 
+/// Singleton `/IOResources` service backing `IOService::getResources()` & `IOService::publishResource`.
+pub struct IoResourcesService {
+    props: IrqSpinLock<BTreeMap<String, OsValue>>,
+    resources: Arc<IrqSpinLock<BTreeSet<String>>>,
+}
+
+impl IoResourcesService {
+    fn new(resources: Arc<IrqSpinLock<BTreeSet<String>>>) -> Arc<Self> {
+        let mut props = BTreeMap::new();
+        props.insert("IOName".to_string(), OsValue::string("IOResources"));
+        props.insert("IOBSD".to_string(), OsValue::Bool(true));
+        props.insert("IOCatalogue".to_string(), OsValue::Bool(true));
+        {
+            let mut r = resources.lock();
+            r.insert("IOBSD".to_string());
+            r.insert("IOCatalogue".to_string());
+        }
+        Arc::new(Self {
+            props: IrqSpinLock::new(props),
+            resources,
+        })
+    }
+
+    fn set_resource(&self, key: &str, val: OsValue) {
+        self.resources.lock().insert(key.to_string());
+        self.props.lock().insert(key.to_string(), val);
+    }
+
+    fn get_resource(&self, key: &str) -> Option<OsValue> {
+        self.props.lock().get(key).cloned()
+    }
+}
+
+impl ServiceInstance for IoResourcesService {
+    fn class_name(&self) -> &'static str {
+        "IOResources"
+    }
+
+    fn superclasses(&self) -> &'static [&'static str] {
+        &["IOService"]
+    }
+
+    fn export_properties(&self, out: &mut PropMap) {
+        let g = self.props.lock();
+        for (k, v) in g.iter() {
+            out.insert(k, v.clone());
+        }
+    }
+
+    fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        let OsValue::Dict(entries) = props else {
+            return Err(KernReturn::IoBadArgument);
+        };
+        let mut r_set = self.resources.lock();
+        let mut p_map = self.props.lock();
+        for (k, v) in entries {
+            r_set.insert(k.clone());
+            p_map.insert(k.clone(), v.clone());
+        }
+        Ok(())
+    }
+}
+
 pub struct RegistryIterator {
     initial_items: Vec<Arc<RegistryEntry>>,
     recursive: bool,
@@ -416,18 +479,33 @@ impl KObjectOps for RegistryIterator {
 
 pub struct IoRegistry {
     root: Arc<RegistryEntry>,
-    resources: IrqSpinLock<BTreeSet<String>>,
+    resources: Arc<IrqSpinLock<BTreeSet<String>>>,
+    io_resources_svc: Arc<IoResourcesService>,
+    io_resources_entry: Arc<RegistryEntry>,
 }
 
 impl IoRegistry {
-    pub fn new() -> Arc<Self> {
+    fn build_inner() -> Self {
         let mut props = PropMap::new();
         props.insert("IOKitBuildVersion", OsValue::string("RXNU-Rust-0.3.0"));
         let root = RegistryEntry::new("Root", "IORegistryEntry", props);
-        Arc::new(Self {
+        let resources = Arc::new(IrqSpinLock::new(BTreeSet::new()));
+        let io_resources_svc = IoResourcesService::new(Arc::clone(&resources));
+        let io_resources_entry = root.publish_named_child(
+            "IOResources",
+            "com.apple.kernel.iokit",
+            Arc::clone(&io_resources_svc) as Arc<dyn ServiceInstance>,
+        );
+        Self {
             root,
-            resources: IrqSpinLock::new(BTreeSet::new()),
-        })
+            resources,
+            io_resources_svc,
+            io_resources_entry,
+        }
+    }
+
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::build_inner())
     }
 
     #[inline]
@@ -435,12 +513,29 @@ impl IoRegistry {
         &self.root
     }
 
-    /// Publishes an IOKit global resource flag (e.g. `"WindowServer"`).
-    pub fn publish_resource(&self, name: &str) {
-        self.resources.lock().insert(name.to_string());
+    /// Returns the singleton `/IOResources` child `RegistryEntry` under `Root`.
+    #[inline]
+    pub fn io_resources_entry(&self) -> &Arc<RegistryEntry> {
+        &self.io_resources_entry
     }
 
-    /// Returns `true` if `name` has been published via `publish_resource`.
+    /// Publishes an IOKit global boolean resource flag (e.g. `"WindowServer"` -> `true`)
+    /// and mirrors it onto the `/IOResources` `RegistryEntry`.
+    pub fn publish_resource(&self, name: &str) {
+        self.publish_resource_value(name, OsValue::Bool(true));
+    }
+
+    /// Publishes a key-value resource onto `/IOResources` (`IOService::publishResource(key, value)`).
+    pub fn publish_resource_value(&self, key: &str, val: OsValue) {
+        self.io_resources_svc.set_resource(key, val);
+    }
+
+    /// Queries a resource value from `/IOResources`.
+    pub fn resource_property(&self, key: &str) -> Option<OsValue> {
+        self.io_resources_svc.get_resource(key)
+    }
+
+    /// Returns `true` if `name` has been published on `/IOResources`.
     pub fn has_resource(&self, name: &str) -> bool {
         self.resources.lock().contains(name)
     }
@@ -454,12 +549,7 @@ impl IoRegistry {
 
 impl Default for IoRegistry {
     fn default() -> Self {
-        let mut props = PropMap::new();
-        props.insert("IOKitBuildVersion", OsValue::string("RXNU-Rust-0.3.0"));
-        Self {
-            root: RegistryEntry::new("Root", "IORegistryEntry", props),
-            resources: IrqSpinLock::new(BTreeSet::new()),
-        }
+        Self::build_inner()
     }
 }
 

@@ -40,8 +40,8 @@ pub const CSR_ALLOW_RESEARCH_GUESTS: u32 = 1 << 12;
 /// Bitmask of all valid Darwin SIP `CSR_ALLOW_*` bits (`bits 0..=12`, `0x0000_1FFF`).
 pub const CSR_VALID_FLAGS_MASK: u32 = 0x0000_1FFF;
 
-/// Default active SIP configuration for macOS 15.2 `BaseSystem.dmg` boot (`0x0000_067F`).
-pub const CSR_DEFAULT_BASESYSTEM_CONFIG: u32 = 0x0000_067F;
+/// Default active SIP configuration for macOS 15.2 `BaseSystem.dmg` boot (`0x0000_066F`, `CSR_ALLOW_APPLE_INTERNAL` cleared).
+pub const CSR_DEFAULT_BASESYSTEM_CONFIG: u32 = 0x0000_066F;
 
 /// `#483 csrctl` operation selector: check whether all bits in `*useraddr` are permitted (`0`).
 pub const CSR_SYSCALL_CHECK: u32 = 0;

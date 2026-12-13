@@ -18,6 +18,7 @@ pub fn set_launchd_single_user_mode(enabled: bool) {
 
 pub(super) fn encode_darwin_stat64_info(
     info: VfsStatInfo,
+    norm_path: &str,
     dev_id: i32,
     uid: u32,
     gid: u32,
@@ -32,8 +33,8 @@ pub(super) fn encode_darwin_stat64_info(
     b[8..16].copy_from_slice(&info.ino.to_le_bytes());
     b[16..20].copy_from_slice(&eff_uid.to_le_bytes());
     b[20..24].copy_from_slice(&eff_gid.to_le_bytes());
-    if (info.ino >> 32) == 0xD150 {
-        let rdev = (info.ino & 0xFFFF_FFFF) as u32;
+    let rdev = crate::macos_cli_top_ps::darwin_rdev_for_dev_path(norm_path, info.ino, info.mode);
+    if rdev != 0 {
         b[24..28].copy_from_slice(&rdev.to_le_bytes());
     }
     let sec: i64 = info.mtime_sec;
@@ -145,7 +146,8 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "hw.tbfrequency" | "hw.tbfrequency_compat" | "machdep.tsc.frequency" => Some(&[6, 112]),
         "hw.cpufrequency" | "hw.cpufrequency_max" | "hw.cpufrequency_min"
         | "hw.busfrequency" => Some(&[6, 112]),
-        "hw.memsize" => Some(&[6, 240]),
+        "hw.memsize" => Some(&[6, 24]),
+        "security.mac.asp.recovery_boot_mode" => Some(&[1, 100]),
         "hw.activecpu" | "hw.logicalcpu" | "hw.logicalcpu_max" | "hw.physicalcpu"
         | "hw.physicalcpu_max" => Some(&[6, 25]),
         "hw.cputype" => Some(&[6, 101]),
@@ -434,7 +436,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             } else {
                 let what = mib.get(2).copied().unwrap_or(0);
                 let arg = mib.get(3).copied().unwrap_or(0);
-                Ok((proc.vfs.encode_darwin_kinfo_procs(what, arg), false))
+                Ok((crate::macos_cli_top_ps::encode_kern_proc_kinfo_list(&proc.vfs, what, arg), false))
             }
         }
         (1, 18) => Ok((16i32.to_le_bytes().to_vec(), true)),
@@ -447,10 +449,11 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 29) => Ok((10240i32.to_le_bytes().to_vec(), true)),
         (1, 30) => Ok((512i32.to_le_bytes().to_vec(), true)),
-        (1, 38) => {
+        (1, 38) | (1, 49) => {
             let target_pid = mib.get(2).copied().unwrap_or(proc.pid as i32) as u32;
-            Ok((proc.vfs.encode_darwin_procargs2(target_pid)?, false))
+            Ok((crate::macos_cli_top_ps::encode_kern_procargs2(&proc.vfs, target_pid)?, false))
         }
+        (1, 100) => Ok((b"normal ".to_vec(), false)),
         (1, 59) => {
             let ustack = proc.user_stack_top.load(Ordering::Acquire);
             Ok((ustack.to_le_bytes().to_vec(), true))
@@ -853,20 +856,9 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (6, 4) => Ok((1234i32.to_le_bytes().to_vec(), true)),
         (6, 5) | (6, 6) => Ok(((2048u64 * 1024 * 1024).to_le_bytes().to_vec(), true)),
         (6, 7) => Ok((4096u64.to_le_bytes().to_vec(), true)),
-        (6, 24) => {
-            if !is_native {
-                let (arenas, heap_b) = kernel_heap_stats();
-                let mut hw = Vec::with_capacity(32);
-                hw.extend_from_slice(&(allocated_frame_count() as u64).to_le_bytes());
-                hw.extend_from_slice(&(arenas as u64).to_le_bytes());
-                hw.extend_from_slice(&(heap_b as u64).to_le_bytes());
-                hw.extend_from_slice(&(online_cpu_count() as u64).to_le_bytes());
-                Ok((hw, false))
-            } else {
-                Ok(((2048u64 * 1024 * 1024).to_le_bytes().to_vec(), true))
-            }
+        (6, 24) | (6, 240) => {
+            Ok((crate::macos_cli_top_ps::live_hw_memsize_bytes().to_le_bytes().to_vec(), true))
         }
-        (6, 240) => Ok(((2048u64 * 1024 * 1024).to_le_bytes().to_vec(), true)),
         (6, 101) => Ok((0x0100_0007u32.to_le_bytes().to_vec(), true)),
         (6, 102) => Ok((3u32.to_le_bytes().to_vec(), true)),
         (6, 103) => Ok((1u32.to_le_bytes().to_vec(), true)),

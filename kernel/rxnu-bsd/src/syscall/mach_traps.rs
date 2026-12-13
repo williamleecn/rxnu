@@ -52,11 +52,11 @@ impl XnuSyscallRouter {
                 let start = addr & !0xFFFu64;
                 let end = (addr.saturating_add(size).saturating_add(0xFFF)) & !0xFFFu64;
                 if end > start {
-                    let _ = proc
-                        .task
-                        .vm
-                        .lock()
-                        .unmap_range(start, (end - start) as usize);
+                    let unmap_len = (end - start) as usize;
+                    crate::macos_cli_clang_git::unmap_and_flush_shared_file_mmaps(
+                        proc, start, unmap_len,
+                    );
+                    let _ = proc.task.vm.lock().unmap_range(start, unmap_len);
                 }
                 KernReturn::Success.code() as i64
             }
@@ -665,11 +665,13 @@ impl XnuSyscallRouter {
                 // Verified against macOS 15.2 `libsystem_kernel.dylib` `_mach_msg2_internal @ 0xf5f5..0xf611`:
                 // returning `0x0100_002F` triggers `libsystem_kernel`'s built-in one-time fallback to unpacked
                 // `_mach_msg_trap` (`#31`) / `_mach_msg_overwrite_trap` (`#32`), while keeping `#47` active for M1–M22!
+                let is_native_ipc = proc.task.is_single_user_null_bootstrap()
+                    || proc.task.vm.lock().is_isolated_cr3();
                 if num == MACH_TRAP_MACH_MSG2 {
                     if let Err(e) = proc.vfs.syscall_reject.validate_mach_msg2_options(frame.arg1_rsi) {
                         return -(e.code() as i64);
                     }
-                    if proc.task.is_single_user_null_bootstrap() {
+                    if is_native_ipc {
                         return 0x0100_002Fi64;
                     }
                 }
@@ -697,8 +699,6 @@ impl XnuSyscallRouter {
                 } else {
                     msg_va
                 };
-
-                let is_native_ipc = proc.task.is_single_user_null_bootstrap();
                 if (options & 0x1) != 0 {
                     if send_size < MachMsgHeaderWire::SIZE || send_size > 65536 {
                         return if is_native_ipc {

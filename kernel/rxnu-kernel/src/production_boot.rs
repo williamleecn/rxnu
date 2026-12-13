@@ -55,12 +55,20 @@ use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, StorageEr
 
 static PROD_E1000E_PUMP: IrqSpinLock<Option<(Arc<E1000eController>, Arc<NetStack>, u64)>> =
     IrqSpinLock::new(None);
+static LAST_VBL_PUMP_NS: AtomicU64 = AtomicU64::new(0);
 
 fn prod_hw_e1000e_socket_pump() {
+    let now_ns = monotonic_ns();
+    let prev_vbl = LAST_VBL_PUMP_NS.load(Ordering::Relaxed);
+    if now_ns >= prev_vbl.saturating_add(16_666_667)
+        && LAST_VBL_PUMP_NS.compare_exchange(prev_vbl, now_ns, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let _ = drv_iographics::tick_all_framebuffers_vblank(now_ns);
+    }
     let Some((nic, stack, last_rto_us)) = PROD_E1000E_PUMP.lock().clone() else {
         return;
     };
-    let now_us = monotonic_ns() / 1_000;
+    let now_us = now_ns / 1_000;
     stack.sync_clock_us(now_us);
     for tx in stack.drain_nic_tx_frames() {
         let _ = nic.transmit_ethernet_frame(&tx);
@@ -331,7 +339,7 @@ fn init_gop_vt0_console_sink(fb_info: rxnu_hal::boot_proto::FramebufferInfo) {
     }
 }
 
-fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
+pub(crate) fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
     if let Some(hfs) = vfs.mounted_hfsplus_root() {
         const ALLOWED_CORE_XPC_DAEMONS: &[&str] = &[
             "com.apple.notifyd.plist",
@@ -564,7 +572,7 @@ fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
     <array>
         <string>/bin/bash</string>
         <string>-c</string>
-        <string>export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/private/var/root TERM=vt100; echo "[org.rxnu.console] /bin/bash console ready (PID=$$ PPID=$PPID)"; exec /bin/bash --norc --noprofile -s</string>
+        <string>export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/private/var/root TERM=vt100 GOROOT=/usr/local SDKROOT=/usr/local/sdk/MacOSX15.2.sdk; echo "[org.rxnu.console] /bin/bash console ready (PID=$$ PPID=$PPID)"; exec /bin/bash --norc --noprofile -s</string>
     </array>
     <key>RunAtLoad</key><true/>
     <key>AbandonProcessGroup</key><true/>
@@ -723,7 +731,9 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         &pci_mgr,
         &gfx_core.wrangler,
     );
-    let (_iosurface_node, iosurface_svc) = drv_virtio_gpu::register_iosurface_root_with_service(&registry);
+    let (_shared_iosurf_reg, _iosurf_root, _iocore_surf_root) =
+        drv_iographics::iosurface_shared_backing::register_shared_iosurface_roots(&registry);
+    let iosurface_svc = drv_virtio_gpu::IoSurfaceRootService::new();
     let _amfi_node = rxnu_bsd::amfi::register_amfi_service(&registry);
     let _syspolicy_node = rxnu_bsd::sandbox::register_syspolicy_service(&registry);
     let _nvram_node = rxnu_bsd::nvram::register_iodtnvram_service(&registry, ctx.apple_device_tree_bytes());
@@ -887,15 +897,8 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             data_lbas,
         );
 
-        provision_basesystem_launchd_overlay(&root_vfs);
-        if let Some(uc) = ahci_test_tools_uc.take() {
-            let test_disk = ProdSataBlockDevice {
-                uc,
-                port_idx: rxnu_bsd::test_tools_disk_consts::RXTD_SATA_PORT_IDX,
-                total_sectors: 65_536,
-                dma_reads: AtomicU64::new(0),
-            };
-            let _ = crate::staged_tools_boot::mount_external_test_tools_disk(&root_vfs, &test_disk);
+        if crate::devtools_gui_boot::bootstrap_external_disks_and_launchd(&root_vfs, ahci_test_tools_uc.take()) {
+            *PROD_GOP_VT0.lock() = None;
         }
         let prewarmed = rxnu_bsd::dylib_cache::prewarm_core_system_dylibs(&root_vfs, true);
         let (pc_pages, _, _) = rxnu_mach::vm::global_page_cache_stats();
@@ -949,7 +952,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             pid1_path,
             &[pid1_path],
             &[
-                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                 "HOME=/private/var/root",
                 "TERM=vt100",
             ],

@@ -669,7 +669,8 @@ impl RamFs {
                 b.push_u32(3, ATTR_FILE_CLUMPSIZE, 0);
             }
             if (fa & ATTR_FILE_DEVTYPE) != 0 {
-                b.push_u32(3, ATTR_FILE_DEVTYPE, 0);
+                let rdev = crate::macos_cli_top_ps::darwin_rdev_for_dev_path(full_path, st.ino, st.mode);
+                b.push_u32(3, ATTR_FILE_DEVTYPE, rdev);
             }
             if (fa & ATTR_FILE_DATALENGTH) != 0 {
                 b.push_i64(3, ATTR_FILE_DATALENGTH, sz);

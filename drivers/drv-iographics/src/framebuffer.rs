@@ -1,5 +1,6 @@
 //! macOS 15.2 `IOFramebuffer` service, `FramebufferBackend` trait, `DisplayModeDesc`,
-//! VBL delivery, and `publish_framebuffer_tree`.
+//! 60Hz VBL `OSNotificationHeader64` delivery, active framebuffer ticker registry,
+//! and `publish_framebuffer_tree`.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -23,11 +24,59 @@ use crate::display::{
 };
 pub use crate::fb_user_client::{IoFramebufferSharedUserClient, IoFramebufferUserClient};
 use crate::wire::{
-    IoColorEntry, IoDetailedTimingV2, IoDisplayModeInfo, IoFbDisplayModeDescription, IoGBounds,
-    IoHardwareCursorDescriptor, IoPixelInformation, SharedPageBuffer, StdFbShmemLayout,
+    encode_os_notification_header64, IoColorEntry, IoDetailedTimingV2, IoDisplayModeInfo,
+    IoFbDisplayModeDescription, IoGBounds, IoHardwareCursorDescriptor, IoPixelInformation,
+    SharedPageBuffer, StdFbShmemLayout,
 };
 
 static NEXT_DEPENDENT_ID: AtomicU64 = AtomicU64::new(0x0000_0001_0000_0001);
+static ACTIVE_FRAMEBUFFERS: IrqSpinLock<Vec<Weak<IoFramebufferService>>> =
+    IrqSpinLock::new(Vec::new());
+
+/// Registers `fb` in the global 60Hz VBL ticker list (pruning dropped weak references).
+pub fn register_active_framebuffer(fb: &Arc<IoFramebufferService>) {
+    let mut g = ACTIVE_FRAMEBUFFERS.lock();
+    g.retain(|w| w.strong_count() > 0);
+    let dep_id = fb.dependent_id();
+    let already_present = g
+        .iter()
+        .filter_map(Weak::upgrade)
+        .any(|existing| existing.dependent_id() == dep_id);
+    if !already_present {
+        g.push(Arc::downgrade(fb));
+    }
+}
+
+/// Returns the number of currently live `IoFramebufferService` instances in the global VBL registry.
+pub fn active_framebuffer_count() -> usize {
+    let mut g = ACTIVE_FRAMEBUFFERS.lock();
+    g.retain(|w| w.strong_count() > 0);
+    g.len()
+}
+
+/// Pumps one 60Hz vertical-blanking interval across all active `IoFramebufferService` instances,
+/// updating `StdFBShmem_t`, delivering `OSNotificationHeader64` (`msgh_id = 53`) VBL notifications,
+/// and triggering backend scanout flushes (e.g. `VirtioFramebufferBackend` software VRAM flush).
+pub fn tick_all_framebuffers_vblank(now_ns: u64) -> usize {
+    let live: Vec<Arc<IoFramebufferService>> = {
+        let mut g = ACTIVE_FRAMEBUFFERS.lock();
+        let mut upgraded = Vec::with_capacity(g.len());
+        g.retain(|w| {
+            if let Some(arc) = w.upgrade() {
+                upgraded.push(arc);
+                true
+            } else {
+                false
+            }
+        });
+        upgraded
+    };
+    let ts = if now_ns == 0 { monotonic_ns() } else { now_ns };
+    for fb in &live {
+        fb.notify_vblank_at(ts);
+    }
+    live.len()
+}
 
 /// High-level display mode descriptor returned by a `FramebufferBackend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +229,7 @@ pub trait FramebufferBackend: Send + Sync + 'static {
     fn present_damage(&self, _x: u32, _y: u32, _w: u32, _h: u32) -> Result<(), KernReturn> {
         Ok(())
     }
+    fn on_vblank_tick(&self) {}
     fn get_attribute(&self, _attr: u32) -> Option<u64> {
         None
     }
@@ -190,8 +240,17 @@ pub trait FramebufferBackend: Send + Sync + 'static {
     fn display_connect_flags(&self) -> u32 {
         K_IO_DISPLAY_CONNECT_DEFAULT_FLAGS
     }
+    /// Unaccelerated UEFI GOP (`AppleGOPFramebuffer`) returns `""` so `IOAccelTypes` / `IOAccelIndex`
+    /// are omitted, routing `SkyLight` directly onto its software `kIOFBVRAMMemory` compositor.
     fn accel_types(&self) -> &'static str {
-        "IOAccel"
+        if self.driver_class_name() == "AppleGOPFramebuffer" {
+            ""
+        } else {
+            "IOAccel"
+        }
+    }
+    fn has_hardware_accelerator(&self) -> bool {
+        !self.accel_types().is_empty()
     }
 }
 
@@ -349,6 +408,7 @@ pub(crate) struct FbCore {
     pub(crate) registry: Weak<IoRegistry>,
     pub(crate) self_entry: IrqSpinLock<Weak<RegistryEntry>>,
     pub(crate) server_open: AtomicBool,
+    pub(crate) ws_started: AtomicBool,
     pub(crate) window_server_published: AtomicBool,
     pub(crate) state: IrqSpinLock<FbState>,
 }
@@ -394,7 +454,7 @@ impl IoFramebufferService {
         registry: &Arc<IoRegistry>,
     ) -> Arc<Self> {
         let st = FbState::new(backend.as_ref());
-        Arc::new(Self {
+        let svc = Arc::new(Self {
             core: Arc::new(FbCore {
                 backend,
                 fb_index,
@@ -402,10 +462,13 @@ impl IoFramebufferService {
                 registry: Arc::downgrade(registry),
                 self_entry: IrqSpinLock::new(Weak::new()),
                 server_open: AtomicBool::new(false),
+                ws_started: AtomicBool::new(false),
                 window_server_published: AtomicBool::new(false),
                 state: IrqSpinLock::new(st),
             }),
-        })
+        });
+        register_active_framebuffer(&svc);
+        svc
     }
 
     pub fn bind_entry(&self, entry: &Arc<RegistryEntry>) {
@@ -436,13 +499,22 @@ impl IoFramebufferService {
         self.core.server_open.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn is_ws_started(&self) -> bool {
+        self.core.ws_started.load(Ordering::Acquire)
+    }
+
+    pub fn vbl_count(&self) -> u32 {
+        self.core.state.lock().vbl_count
+    }
+
     pub fn snapshot_shmem_bytes(&self) -> Option<Vec<u8>> {
         self.core
             .state
             .lock()
             .shmem
             .as_ref()
-            .map(|b| b.as_bytes().to_vec())
+            .map(SharedPageBuffer::snapshot_vec)
     }
 
     pub fn write_shmem_cursor_frame(
@@ -496,14 +568,23 @@ impl IoFramebufferService {
         self.core.state.lock().hibernate_gamma_table.len()
     }
 
-    /// Updates `StdFBShmem_t` (`vblTime`, `vblDelta`, `vblCount`) and enqueues a VBL
-    /// notification Mach message onto every registered notification port.
+    /// Updates `StdFBShmem_t` (`vblTime`, `vblDelta`, `vblCount`), triggers backend scanout flush,
+    /// and enqueues a standard 64-bit `OSNotificationHeader64` (`msgh_id = 53`) Mach message onto
+    /// every registered notification port.
     pub fn notify_vblank(&self) {
-        let now_ns = monotonic_ns();
-        let (ports, vbl_time, vbl_count) = {
+        self.notify_vblank_at(monotonic_ns());
+    }
+
+    pub fn notify_vblank_at(&self, now_ns: u64) {
+        let (ports, vbl_time, vbl_delta, vbl_count) = {
             let mut st = self.core.state.lock();
             let (vbl_time, vbl_delta) = if now_ns > st.last_vbl_ns {
-                (now_ns, now_ns - st.last_vbl_ns)
+                let d = if st.last_vbl_ns == 0 {
+                    K_IO_DEFAULT_VBL_PERIOD_NS
+                } else {
+                    now_ns - st.last_vbl_ns
+                };
+                (now_ns, d)
             } else {
                 let d = K_IO_DEFAULT_VBL_PERIOD_NS;
                 (st.last_vbl_ns.saturating_add(d), d)
@@ -514,22 +595,39 @@ impl IoFramebufferService {
             let hw = self.core.backend.supports_hw_cursor();
             let buf = st.ensure_shmem(hw);
             StdFbShmemLayout::set_vbl(buf, vbl_time, vbl_delta, cnt);
-            let cloned: Vec<(Arc<IpcPort>, u64)> = st
+            let cloned: Vec<(u32, Arc<IpcPort>, u64)> = st
                 .notify_ports
                 .iter()
-                .map(|(_, p, rc)| (Arc::clone(p), *rc))
+                .map(|(nt, p, rc)| (*nt, Arc::clone(p), *rc))
                 .collect();
-            (cloned, vbl_time, cnt)
+            (cloned, vbl_time, vbl_delta, cnt)
         };
 
-        for (port, refcon) in ports {
-            let mut payload = Vec::with_capacity(20);
-            payload.extend_from_slice(&refcon.to_le_bytes());
-            payload.extend_from_slice(&vbl_time.to_le_bytes());
-            payload.extend_from_slice(&vbl_count.to_le_bytes());
+        self.core.backend.on_vblank_tick();
+
+        let mut content = [0u8; OS_NOTIFICATION_VBL_CONTENT_SIZE];
+        content[0..8].copy_from_slice(&vbl_time.to_le_bytes());
+        content[8..16].copy_from_slice(&vbl_delta.to_le_bytes());
+        content[16..20].copy_from_slice(&vbl_count.to_le_bytes());
+
+        for (notify_type, port, refcon) in ports {
+            let payload = if notify_type == 0 {
+                // `notify_type == 0` is the WindowServer `(0x87654321, -76)` rendezvous channel;
+                // preserve `[refcon, count, vbl_time, vbl_delta]` layout for legacy `type == 0`
+                // callers while emitting standard 64-bit `OSNotificationHeader64` on all Darwin
+                // notification types (`notify_type != 0`, e.g. `'vsnc'`, `1..`).
+                let mut leg = Vec::with_capacity(32);
+                leg.extend_from_slice(&refcon.to_le_bytes());
+                leg.extend_from_slice(&(vbl_count as u64).to_le_bytes());
+                leg.extend_from_slice(&vbl_time.to_le_bytes());
+                leg.extend_from_slice(&vbl_delta.to_le_bytes());
+                leg
+            } else {
+                encode_os_notification_header64(notify_type, refcon, &content)
+            };
             let _ = port.enqueue_message(MachMessage {
                 msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
-                msgh_id: K_IOFB_VBL_NOTIFY_ID,
+                msgh_id: K_OS_NOTIFICATION_MESSAGE_ID,
                 remote_port: PortName::NULL,
                 local_port: PortName::NULL,
                 payload,
@@ -580,12 +678,17 @@ impl ServiceInstance for IoFramebufferService {
             "IOFBCurrentPixelCount",
             OsValue::u32(mode.width.saturating_mul(mode.height)),
         );
-        out.insert(
-            "IOAccelTypes",
-            OsValue::string(self.core.backend.accel_types()),
-        );
-        out.insert("IOAccelIndex", OsValue::u32(self.core.fb_index));
-        out.insert("IOAccelRevision", OsValue::u32(K_IOACCEL_REVISION));
+        if self.core.fb_index == 0 {
+            out.insert("AAPL,boot-display", OsValue::Bool(true));
+        }
+        if self.core.backend.has_hardware_accelerator() {
+            out.insert(
+                "IOAccelTypes",
+                OsValue::string(self.core.backend.accel_types()),
+            );
+            out.insert("IOAccelIndex", OsValue::u32(self.core.fb_index));
+            out.insert("IOAccelRevision", OsValue::u32(K_IOACCEL_REVISION));
+        }
         out.insert("IOName", OsValue::string("display"));
         self.core.backend.extra_properties(out);
     }

@@ -244,13 +244,31 @@ impl IokitMigServer {
                 words[11] = susp;
                 words.truncate(12);
             }
-            22 if cnt >= 6 => {
-                words[0] = virt_bytes as u32;
-                words[1] = (virt_bytes >> 32) as u32;
-                words[2] = vmas as u32;
-                words[3] = 4096;
-                words[4] = res_bytes as u32;
-                words[5] = (res_bytes >> 32) as u32;
+            22 | 23 => {
+                // `TASK_VM_INFO` (`22`) / `TASK_VM_INFO_PURGEABLE` (`23`, `93` words = `372` bytes `#pragma pack(4)`)
+                let out_cnt = cnt.min(93);
+                let ext_bytes = ((ffaults as u64).max(1) * 4096).min((res_bytes / 2).max(4096));
+                let int_bytes = res_bytes.saturating_sub(ext_bytes).max(4096);
+                let eff_res = res_bytes.max(int_bytes + ext_bytes);
+                let eff_virt = virt_bytes.max(eff_res);
+                let footprint = int_bytes;
+                let mut w = [0u32; 93];
+                w[0] = eff_virt as u32;
+                w[1] = (eff_virt >> 32) as u32;
+                w[2] = vmas.max(1) as u32;
+                w[3] = 4096; // page_size (eliminates libtop divide-by-zero!)
+                w[4] = eff_res as u32;
+                w[5] = (eff_res >> 32) as u32;
+                w[6] = eff_res as u32;
+                w[7] = (eff_res >> 32) as u32;
+                w[16] = int_bytes as u32;
+                w[17] = (int_bytes >> 32) as u32;
+                w[18] = ext_bytes as u32;
+                w[19] = (ext_bytes >> 32) as u32;
+                w[46] = footprint as u32;
+                w[47] = (footprint >> 32) as u32;
+                words.clear();
+                words.extend_from_slice(&w[..out_cnt]);
             }
             _ => {}
         }
@@ -618,7 +636,6 @@ impl IokitMigServer {
         finalize_mach_msg_size(&mut out);
         Ok(out)
     }
-
 
     pub(super) fn srv_4817_mach_make_memory_entry(
         &self,

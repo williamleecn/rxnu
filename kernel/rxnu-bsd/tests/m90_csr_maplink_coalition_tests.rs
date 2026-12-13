@@ -23,7 +23,7 @@ const SYS_COALITION_POLICY_GET: u32 = 557;
 
 const CSR_OP_CHECK: u64 = 0;
 const CSR_OP_GET_ACTIVE_CONFIG: u64 = 1;
-const CSR_DEFAULT_ACTIVE_CONFIG: u32 = 0x067F;
+const CSR_DEFAULT_ACTIVE_CONFIG: u32 = 0x066F;
 const CSR_ALLOW_TASK_FOR_PID: u32 = 0x4;
 const CSR_ALLOW_RESEARCH_GUESTS: u32 = 0x1000;
 
@@ -109,7 +109,7 @@ fn test_m90_csrctl_map_with_linking_np_coalition_policy_and_sysctl_summary() {
         .unwrap();
 
     // 1. `#483` (`SYS_CSRCTL`):
-    //    - `op = 1` (`GET_ACTIVE_CONFIG`) writes `0x067F` and returns `0`.
+    //    - `op = 1` (`GET_ACTIVE_CONFIG`) writes `0x066F` and returns `0`.
     //    - `op = 0` (`CHECK`) with `mask = 0x4` (`CSR_ALLOW_TASK_FOR_PID`) returns `0`.
     //    - `op = 0` (`CHECK`) with `mask = 0x1000` (`CSR_ALLOW_RESEARCH_GUESTS`) returns `EPERM (1)`.
     let csr_va = va;
@@ -219,7 +219,7 @@ fn test_m90_csrctl_map_with_linking_np_coalition_policy_and_sysctl_summary() {
         SyscallAction::ReturnToUser(5)
     ));
 
-    // 4. Query `sysctl [1, 171]` asserting `csr_cfg=0x67f`, `csr_denials=1`,
+    // 4. Query `sysctl [1, 171]` asserting `csr_cfg=0x66f`, `csr_denials=1`,
     //    `maplink_calls=1`, `fixups_applied=2`, `coal_pol_sets=1`, `coal_pol_gets=1`.
     let (mib_va, len_va, sum_va) = (va + 0x400, va + 0x410, va + 0x440);
     {
@@ -262,7 +262,7 @@ fn test_m90_csrctl_map_with_linking_np_coalition_policy_and_sysctl_summary() {
     let nul_pos = sraw.iter().position(|&b| b == 0).unwrap_or(sraw.len());
     let summary = core::str::from_utf8(&sraw[..nul_pos]).unwrap();
     for needle in [
-        "csr_cfg=0x67f",
+        "csr_cfg=0x66f",
         "csr_denials=1",
         "maplink_calls=1",
         "fixups_applied=2",

@@ -77,6 +77,26 @@ fn encode_set_properties_reply(req_hdr: &MachMsgHeaderWire, op_result: KernRetur
     out
 }
 
+fn accepts_windowserver_registry_props(entry: &RegistryEntry) -> bool {
+    entry.class_name() == "IOResources"
+        || entry.name() == "IOResources"
+        || entry.conforms_to("IODisplayWrangler")
+        || entry.conforms_to("IOFramebuffer")
+        || entry.conforms_to("IOHIDSystem")
+}
+
+fn apply_fallback_entry_properties(reg: &IoRegistry, entry: &RegistryEntry, props: &OsValue) {
+    let is_res = entry.class_name() == "IOResources" || entry.name() == "IOResources";
+    if let OsValue::Dict(entries) = props {
+        for (k, v) in entries {
+            entry.set_property(k, v.clone());
+            if is_res {
+                reg.publish_resource(k);
+            }
+        }
+    }
+}
+
 impl IokitMigServer {
     /// `2812`: `io_registry_entry_get_property_bytes(entry, in property_name: io_name_t, out data: io_struct_inband_t, CountInOut)`
     pub(crate) fn srv_2812_get_property_bytes(
@@ -149,11 +169,11 @@ impl IokitMigServer {
         let KernelObject::IoUserClient(ref k_uc) = *port.kobject() else {
             return Err(KernReturn::InvalidRight);
         };
-        let uc = k_uc
+        let uc_kobj = k_uc
             .as_any()
             .downcast_ref::<UserClientKObject>()
-            .ok_or(KernReturn::InvalidRight)?
-            .client();
+            .ok_or(KernReturn::InvalidRight)?;
+        let uc = uc_kobj.client();
         let props = decode_set_properties_payload(task, req_hdr, body)?;
         let eff_uid = task.effective_uid();
         let creds = TaskCredentials {
@@ -163,6 +183,15 @@ impl IokitMigServer {
         };
         let op_res = match uc.set_properties(&creds, &props) {
             Ok(()) => KernReturn::Success,
+            Err(KernReturn::IoUnsupported) => {
+                if let Some(entry) = uc_kobj.service_entry() {
+                    if accepts_windowserver_registry_props(&entry) {
+                        apply_fallback_entry_properties(&self.registry, &entry, &props);
+                        return Ok(encode_set_properties_reply(req_hdr, KernReturn::Success));
+                    }
+                }
+                KernReturn::IoUnsupported
+            }
             Err(kr) => kr,
         };
         Ok(encode_set_properties_reply(req_hdr, op_res))
@@ -192,17 +221,29 @@ impl IokitMigServer {
                     .ok_or(KernReturn::InvalidRight)?;
                 match entry.set_properties(&creds, &props) {
                     Ok(()) => KernReturn::Success,
+                    Err(KernReturn::IoUnsupported) if accepts_windowserver_registry_props(&entry) => {
+                        apply_fallback_entry_properties(&self.registry, &entry, &props);
+                        KernReturn::Success
+                    }
                     Err(kr) => kr,
                 }
             }
             KernelObject::IoUserClient(ref k_uc) => {
-                let uc = k_uc
+                let uc_kobj = k_uc
                     .as_any()
                     .downcast_ref::<UserClientKObject>()
-                    .ok_or(KernReturn::InvalidRight)?
-                    .client();
-                match uc.set_properties(&creds, &props) {
+                    .ok_or(KernReturn::InvalidRight)?;
+                match uc_kobj.client().set_properties(&creds, &props) {
                     Ok(()) => KernReturn::Success,
+                    Err(KernReturn::IoUnsupported) => {
+                        if let Some(entry) = uc_kobj.service_entry() {
+                            if accepts_windowserver_registry_props(&entry) {
+                                apply_fallback_entry_properties(&self.registry, &entry, &props);
+                                return Ok(encode_set_properties_reply(req_hdr, KernReturn::Success));
+                            }
+                        }
+                        KernReturn::IoUnsupported
+                    }
                     Err(kr) => kr,
                 }
             }

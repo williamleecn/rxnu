@@ -25,11 +25,11 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
-use rxnu_hal::sync::IrqSpinLock;
 use alloc::vec::Vec;
+use rxnu_hal::sync::IrqSpinLock;
 
 use rio_kit::{
-    dispatch_sync_checked, validate_method_inputs, IoRegistry, MethodArgs, OwnedMethodArgs,
+    validate_method_inputs, IoRegistry, OwnedMethodArgs,
     RegistryEntry, RegistryIterator, TaskCredentials, UserClientKObject,
 };
 use rxnu_hal::executor::KernelExecutor;
@@ -41,7 +41,10 @@ use rxnu_mach::wire::{
     MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND_ONCE,
     MACH_MSG_VIRTUAL_COPY, NDR_RECORD_X86_64,
 };
-use rxnu_mach::{BootstrapSpace, IpcPort, KernReturn, KernelObject, MachMessage, PortName, TASK_BOOTSTRAP_PORT, TASK_HOST_PORT, TASK_KERNEL_PORT};
+use rxnu_mach::{
+    BootstrapSpace, IpcPort, KernReturn, KernelObject, MachMessage, PortName, TASK_BOOTSTRAP_PORT,
+    TASK_HOST_PORT, TASK_KERNEL_PORT,
+};
 use rxnu_osserialize::decode_auto;
 
 pub mod client_wire;
@@ -213,7 +216,6 @@ impl IokitMigServer {
             msgh_id: req_hdr.msgh_id.wrapping_add(100),
         }
         .encode(&mut out);
-        // `msgh_body_t`: 1 descriptor
         out.extend_from_slice(&1u32.to_le_bytes());
         MachPortDescriptorWire {
             name: port_name,
@@ -244,7 +246,7 @@ impl IokitMigServer {
             msgh_id: req_hdr.msgh_id.wrapping_add(100),
         }
         .encode(&mut out);
-        out.extend_from_slice(&1u32.to_le_bytes()); // 1 OOL descriptor
+        out.extend_from_slice(&1u32.to_le_bytes());
         MachOolDescriptor64Wire {
             address: ool_addr,
             deallocate: false,
@@ -260,7 +262,7 @@ impl IokitMigServer {
                 out.extend_from_slice(&s.to_le_bytes());
             }
         }
-        out.extend_from_slice(&ool_len.to_le_bytes()); // `propertiesCnt` / `var_outputCnt`
+        out.extend_from_slice(&ool_len.to_le_bytes());
         finalize_mach_msg_size(&mut out);
         out
     }
@@ -374,131 +376,6 @@ impl IokitMigServer {
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
 
-    fn srv_2865_connect_method(
-        &self,
-        task: &MachTaskContext,
-        req_hdr: &MachMsgHeaderWire,
-        body: &[u8],
-    ) -> Result<Vec<u8>, KernReturn> {
-        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-        r.skip_ndr()?;
-        let selector = r.read_u32()?;
-
-        let scalar_in_cnt = r.read_u32()? as usize;
-        if scalar_in_cnt > IO_SCALAR_INBAND_MAX {
-            return Err(KernReturn::IoBadArgument);
-        }
-        let mut scalars_in = Vec::with_capacity(scalar_in_cnt);
-        for _ in 0..scalar_in_cnt {
-            scalars_in.push(r.read_u64()?);
-        }
-
-        let inband_in_len = r.read_u32()? as usize;
-        if inband_in_len > IO_STRUCT_INBAND_MAX {
-            return Err(KernReturn::IoBadArgument);
-        }
-        let inband_in_slice = r.read_bytes(inband_in_len)?;
-        r.align4();
-
-        let ool_input_addr = r.read_u64()?;
-        let ool_input_size = r.read_u64()? as usize;
-        let inband_out_max = r.read_u32()? as usize;
-        let scalar_out_max = r.read_u32()? as usize;
-        let ool_output_addr = r.read_u64()?;
-        let ool_output_max = r.read_u64()? as usize;
-
-        // Enforce exact XNU `IOUserClient.cpp:5174` rule: OOL input MUST be `> 4096B`!
-        if ool_input_addr != 0 && ool_input_size <= IO_STRUCT_INBAND_MAX {
-            return Err(KernReturn::IoBadArgument);
-        }
-        if ool_output_addr != 0 && ool_output_max <= IO_STRUCT_INBAND_MAX {
-            return Err(KernReturn::IoBadArgument);
-        }
-
-        let ool_guard = if ool_input_addr != 0 && ool_input_size > 0 {
-            Some(task.vm.lock().acquire_ool_input(ool_input_addr, ool_input_size)?)
-        } else {
-            None
-        };
-        let struct_in_bytes: &[u8] = match ool_guard {
-            Some(ref arc_vec) => arc_vec.as_slice(),
-            None => inband_in_slice,
-        };
-
-        let conn_port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
-        let KernelObject::IoUserClient(ref k_uc) = *conn_port.kobject() else {
-            return Err(KernReturn::InvalidRight);
-        };
-        let uc = k_uc
-            .as_any()
-            .downcast_ref::<UserClientKObject>()
-            .ok_or(KernReturn::InvalidRight)?
-            .client();
-
-        let mut scalars_out = Vec::new();
-        let mut struct_out = Vec::new();
-        {
-            let mut args = MethodArgs {
-                scalars_in: &scalars_in,
-                struct_in: struct_in_bytes,
-                scalars_out: &mut scalars_out,
-                struct_out: &mut struct_out,
-            };
-            dispatch_sync_checked(uc.as_ref(), selector, &mut args)?;
-        }
-
-        if scalars_out.len() > scalar_out_max {
-            return Err(KernReturn::NoSpace);
-        }
-
-        let mut actual_inband_out: &[u8] = &[];
-        let mut actual_ool_out_size: u64 = 0;
-
-        if ool_output_addr != 0 {
-            if struct_out.len() > ool_output_max {
-                return Err(KernReturn::NoSpace);
-            }
-            task.vm.lock().write_user_bytes(ool_output_addr, &struct_out)?;
-            actual_ool_out_size = struct_out.len() as u64;
-        } else {
-            if struct_out.len() > inband_out_max || struct_out.len() > IO_STRUCT_INBAND_MAX {
-                return Err(KernReturn::NoSpace);
-            }
-            actual_inband_out = &struct_out;
-        }
-
-        let mut out = Vec::with_capacity(64 + actual_inband_out.len() + scalars_out.len() * 8);
-        MachMsgHeaderWire {
-            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
-            msgh_size: 0,
-            msgh_remote_port: req_hdr.msgh_local_port,
-            msgh_local_port: PortName::NULL,
-            msgh_voucher_port: 0,
-            msgh_id: req_hdr.msgh_id + 100,
-        }
-        .encode(&mut out);
-        out.extend_from_slice(&NDR_RECORD_X86_64);
-        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-
-        // `inband_output` (`u32` count + 4B-padded bytes)
-        out.extend_from_slice(&(actual_inband_out.len() as u32).to_le_bytes());
-        out.extend_from_slice(actual_inband_out);
-        while (out.len() & 3) != 0 {
-            out.push(0);
-        }
-
-        // `scalar_output` (`u32` count + `N * u64`)
-        out.extend_from_slice(&(scalars_out.len() as u32).to_le_bytes());
-        for &val in &scalars_out {
-            out.extend_from_slice(&val.to_le_bytes());
-        }
-
-        // `ool_output_size` (`u64`)
-        out.extend_from_slice(&actual_ool_out_size.to_le_bytes());
-        finalize_mach_msg_size(&mut out);
-        Ok(out)
-    }
-
     fn srv_2866_connect_async_method(
         &self,
         task: &Arc<MachTaskContext>,
@@ -582,7 +459,6 @@ impl IokitMigServer {
             async_ref,
         };
 
-        // Spawn onto `KernelExecutor`; when completed, deliver `OSNotificationHeader64` to `wake_port`!
         self.executor.spawn(async move {
             let res = uc.call_async(selector, owned_args).await;
             let (kr, out_scalars) = match res {
@@ -606,96 +482,32 @@ impl IokitMigServer {
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
 
-    fn srv_2872_connect_method_var_output(
-        &self,
-        task: &MachTaskContext,
-        req_hdr: &MachMsgHeaderWire,
-        body: &[u8],
-    ) -> Result<Vec<u8>, KernReturn> {
-        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-        r.skip_ndr()?;
-        let selector = r.read_u32()?;
-
-        let scalar_in_cnt = r.read_u32()? as usize;
-        if scalar_in_cnt > IO_SCALAR_INBAND_MAX {
-            return Err(KernReturn::IoBadArgument);
-        }
-        let mut scalars_in = Vec::with_capacity(scalar_in_cnt);
-        for _ in 0..scalar_in_cnt {
-            scalars_in.push(r.read_u64()?);
-        }
-        let inband_in_len = r.read_u32()? as usize;
-        if inband_in_len > IO_STRUCT_INBAND_MAX {
-            return Err(KernReturn::IoBadArgument);
-        }
-        let inband_in_slice = r.read_bytes(inband_in_len)?;
-        r.align4();
-        let ool_input_addr = r.read_u64()?;
-        let ool_input_size = r.read_u64()? as usize;
-
-        let ool_guard = if ool_input_addr != 0 && ool_input_size > 0 {
-            if ool_input_size <= IO_STRUCT_INBAND_MAX {
-                return Err(KernReturn::IoBadArgument);
-            }
-            Some(task.vm.lock().acquire_ool_input(ool_input_addr, ool_input_size)?)
-        } else {
-            None
-        };
-        let struct_in_bytes: &[u8] = match ool_guard {
-            Some(ref arc_vec) => arc_vec.as_slice(),
-            None => inband_in_slice,
-        };
-
-        let conn_port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
-        let KernelObject::IoUserClient(ref k_uc) = *conn_port.kobject() else {
-            return Err(KernReturn::InvalidRight);
-        };
-        let uc = k_uc
-            .as_any()
-            .downcast_ref::<UserClientKObject>()
-            .ok_or(KernReturn::InvalidRight)?
-            .client();
-
-        let mut scalars_out = Vec::new();
-        let mut struct_out = Vec::new();
-        {
-            let mut args = MethodArgs {
-                scalars_in: &scalars_in,
-                struct_in: struct_in_bytes,
-                scalars_out: &mut scalars_out,
-                struct_out: &mut struct_out,
-            };
-            dispatch_sync_checked(uc.as_ref(), selector, &mut args)?;
-        }
-
-        let len = struct_out.len() as u32;
-        let ool_va = task.vm.lock().map_ool_readonly(Arc::new(struct_out))?;
-        Ok(Self::encode_single_ool_complex_reply(
-            req_hdr,
-            ool_va,
-            len,
-            Some(&scalars_out),
-        ))
-    }
-
     fn srv_2878_get_properties_bin(
         &self,
         task: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
     ) -> Result<Vec<u8>, KernReturn> {
         let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
-        let KernelObject::IoService(ref k_svc) = *port.kobject() else {
-            return Err(KernReturn::InvalidRight);
+        let props_bin = match *port.kobject() {
+            KernelObject::IoService(ref k_svc) => {
+                let entry = k_svc
+                    .as_any()
+                    .downcast_ref::<RegistryEntry>()
+                    .ok_or(KernReturn::InvalidRight)?;
+                entry.serialize_properties_binary()?
+            }
+            KernelObject::IoUserClient(ref k_uc) => {
+                let uc_kobj = k_uc
+                    .as_any()
+                    .downcast_ref::<UserClientKObject>()
+                    .ok_or(KernReturn::InvalidRight)?;
+                let entry = uc_kobj.service_entry().ok_or(KernReturn::InvalidRight)?;
+                entry.serialize_properties_binary()?
+            }
+            _ => return Err(KernReturn::InvalidRight),
         };
-        let entry = k_svc
-            .as_any()
-            .downcast_ref::<RegistryEntry>()
-            .ok_or(KernReturn::InvalidRight)?;
-
-        let props_bin = entry.serialize_properties_binary()?;
         let len = props_bin.len() as u32;
         let ool_va = task.vm.lock().map_ool_readonly(Arc::new(props_bin))?;
-        Ok(Self::encode_single_ool_complex_reply(req_hdr, ool_va, len, None))
+        Ok(registry_mig::encode_apple_ool_only_reply(req_hdr, ool_va, len))
     }
-
 }

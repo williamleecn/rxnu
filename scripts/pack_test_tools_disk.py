@@ -140,13 +140,17 @@ def ensure_built(items: list[tuple[str, str, str]], force: bool = False) -> list
     return [(install_name, RKEXT_BUILD_DIR / macho_file) for _, install_name, macho_file in items]
 
 
-def write_rxtd_image(out_path: Path, entries: list[tuple[str, Path]]) -> tuple[int, int]:
+def write_rxtd_image(out_path: Path, entries: list[tuple[str, Path]], extra_blobs: list[tuple[str, bytes]] | None = None) -> tuple[int, int]:
     payloads: list[tuple[bytes, bytes]] = []
     for name, mpath in entries:
         nb = name.encode("utf-8")
         assert 1 <= len(nb) <= NAME_MAX_BYTES, f"Invalid tool name length: {name}"
         data = mpath.read_bytes()
         assert len(data) > 0, f"Empty Mach-O binary: {mpath}"
+        payloads.append((nb, data))
+    for name, data in (extra_blobs or []):
+        nb = name.encode("utf-8")
+        assert 1 <= len(nb) <= NAME_MAX_BYTES, f"Invalid blob name: {name}"
         payloads.append((nb, data))
 
     dir_sectors = max(1, (len(payloads) * ENTRY_BYTES + SECTOR_BYTES - 1) // SECTOR_BYTES)
@@ -208,6 +212,7 @@ def main() -> None:
     ap.add_argument("--tools", default="", help="Optional comma-separated extra tool names or bin-* crates")
     ap.add_argument("--out", default="", help="Output RXNUTD01 disk image path")
     ap.add_argument("--force-build", action="store_true")
+    ap.add_argument("--enable-gui", action="store_true", help="Pack rxnu_gui_mode sentinel for WindowServer -> Recovery Springboard GUI boot")
     args = ap.parse_args()
 
     if args.ensure_core:
@@ -241,7 +246,8 @@ def main() -> None:
                 selected.append(item)
 
     built_entries = ensure_built(selected, force=args.force_build)
-    count, total_bytes = write_rxtd_image(Path(args.out), built_entries)
+    extra = [("rxnu_gui_mode", b"#!/bin/sh\nexit 0\n")] if args.enable_gui else []
+    count, total_bytes = write_rxtd_image(Path(args.out), built_entries, extra_blobs=extra)
     print(
         f"[RXNUTD01] Packed {count} test tools ({total_bytes // 1024} KiB payload) -> {args.out}"
     )

@@ -410,6 +410,28 @@ pub fn compile_sbpl_profile(sbpl: &str) -> Result<SandboxProcessState, Errno> {
         if inner.starts_with("import") || inner.starts_with("debug") {
             continue;
         }
+        let head_tok = inner.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+        if matches!(
+            head_tok,
+            "define"
+                | "with-filter"
+                | "let"
+                | "let*"
+                | "if"
+                | "when"
+                | "unless"
+                | "cond"
+                | "begin"
+                | "set!"
+                | "require-all"
+                | "require-any"
+                | "require-not"
+                | "require-entitlement"
+        ) {
+            st.permissive_daemon = true;
+            st.default_allow = true;
+            continue;
+        }
         let (allow, rest) = if let Some(r) = inner.strip_prefix("allow") {
             (true, r.trim())
         } else if let Some(r) = inner.strip_prefix("deny") {
@@ -438,18 +460,37 @@ pub fn compile_sbpl_profile(sbpl: &str) -> Result<SandboxProcessState, Errno> {
             for sf in sub_forms {
                 let sf_in = sf[1..sf.len() - 1].trim();
                 let filter = if sf_in.starts_with("subpath") {
-                    let p = extract_quoted_string(sf_in).ok_or(Errno::Einval)?;
-                    SandboxFilter::Subpath(canonicalize_seatbelt_path(p))
+                    if let Some(p) = extract_quoted_string(sf_in) {
+                        SandboxFilter::Subpath(canonicalize_seatbelt_path(p))
+                    } else {
+                        st.permissive_daemon = true;
+                        SandboxFilter::Any
+                    }
                 } else if sf_in.starts_with("literal") {
-                    let p = extract_quoted_string(sf_in).ok_or(Errno::Einval)?;
-                    SandboxFilter::Literal(canonicalize_seatbelt_path(p))
+                    if let Some(p) = extract_quoted_string(sf_in) {
+                        SandboxFilter::Literal(canonicalize_seatbelt_path(p))
+                    } else {
+                        st.permissive_daemon = true;
+                        SandboxFilter::Any
+                    }
                 } else if sf_in.starts_with("prefix") {
-                    let p = extract_quoted_string(sf_in).ok_or(Errno::Einval)?;
-                    SandboxFilter::Prefix(canonicalize_seatbelt_path(p))
+                    if let Some(p) = extract_quoted_string(sf_in) {
+                        SandboxFilter::Prefix(canonicalize_seatbelt_path(p))
+                    } else {
+                        st.permissive_daemon = true;
+                        SandboxFilter::Any
+                    }
                 } else if sf_in.starts_with("global-name") || sf_in.starts_with("local-name") {
-                    let g = extract_quoted_string(sf_in).ok_or(Errno::Einval)?;
-                    SandboxFilter::GlobalName(String::from(g))
+                    if let Some(g) = extract_quoted_string(sf_in) {
+                        SandboxFilter::GlobalName(String::from(g))
+                    } else {
+                        st.permissive_daemon = true;
+                        SandboxFilter::Any
+                    }
                 } else {
+                    if sf_in.starts_with("with-filter") || sf_in.starts_with("require-") {
+                        st.permissive_daemon = true;
+                    }
                     SandboxFilter::Any
                 };
                 for &op in &ops {
@@ -477,6 +518,9 @@ pub fn compile_sbpl_profile(sbpl: &str) -> Result<SandboxProcessState, Errno> {
 
     if !saw_version {
         return Err(Errno::Einval);
+    }
+    if st.permissive_daemon {
+        st.default_allow = true;
     }
     if !st.default_allow {
         for sys_ro in [

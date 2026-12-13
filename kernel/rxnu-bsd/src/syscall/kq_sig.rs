@@ -279,6 +279,38 @@ impl XnuSyscallRouter {
                         (frame.arg4_r8 as usize).min(64)
                     };
 
+                    let timeout_wait_ns: Option<u64> = if (kevent64_flags & 0x0001) != 0 {
+                        Some(0)
+                    } else {
+                        let ts_ptr = proc
+                            .task
+                            .vm
+                            .lock()
+                            .read_user_bytes(frame.user_rsp.wrapping_add(8), 8)
+                            .ok()
+                            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+                            .unwrap_or(0);
+                        if ts_ptr == 0 {
+                            None
+                        } else {
+                            let ts_raw = proc
+                                .task
+                                .vm
+                                .lock()
+                                .read_user_bytes(ts_ptr, 16)
+                                .map_err(Errno::from_kern_return)?;
+                            let tv_sec = i64::from_le_bytes(ts_raw[0..8].try_into().unwrap());
+                            let tv_nsec = i64::from_le_bytes(ts_raw[8..16].try_into().unwrap());
+                            if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+                                return Err(Errno::Einval);
+                            }
+                            Some(
+                                (tv_sec as u64)
+                                    .saturating_mul(1_000_000_000)
+                                    .saturating_add(tv_nsec as u64),
+                            )
+                        }
+                    };
                     let kq = if kq_fd == -1 || (kevent64_flags & 0x0020) != 0 {
                         Arc::clone(&proc.workq_kqueue.lock())
                     } else {
@@ -297,7 +329,7 @@ impl XnuSyscallRouter {
                         }
                     }
 
-                    let ready = {
+                    let mut ready = {
                         let fds_guard = proc.fds.lock();
                         let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                         let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
@@ -309,6 +341,45 @@ impl XnuSyscallRouter {
                             nevents,
                         )
                     };
+                    if ready.is_empty() && nevents > 0 && (kevent64_flags & 0x0003) == 0 {
+                        if let Some(wait_ns) = timeout_wait_ns {
+                            if wait_ns > 0 && !crate::sched::is_multi_task_preempt_active() {
+                                let start_ns = monotonic_ns();
+                                let deadline = start_ns.saturating_add(wait_ns);
+                                let mut stagnant_spins = 0u32;
+                                while {
+                                    let cur_ns = monotonic_ns();
+                                    if cur_ns == start_ns {
+                                        stagnant_spins += 1;
+                                        stagnant_spins < 8
+                                    } else {
+                                        cur_ns < deadline
+                                    }
+                                } {
+                                    pump_hw_network_io();
+                                    let _ = proc.vfs.poll_console_serial_rx();
+                                    if proc.signals.lock().has_deliverable_signal() {
+                                        return Err(Errno::Eintr);
+                                    }
+                                    {
+                                        let fds_guard = proc.fds.lock();
+                                        let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                                        ready = kq.process_kevent64_with_vnode(
+                                            &proc.task.ipc.lock(),
+                                            Some(&poll_cb),
+                                            None,
+                                            &[],
+                                            nevents,
+                                        );
+                                    }
+                                    if !ready.is_empty() {
+                                        break;
+                                    }
+                                    rxnu_hal::arch::wait_for_interrupt_once();
+                                }
+                            }
+                        }
+                    }
                     if ev_ptr != 0 && !ready.is_empty() {
                         let mut out_bytes = Vec::with_capacity(ready.len() * Kevent64Wire::SIZE);
                         for ev in &ready {

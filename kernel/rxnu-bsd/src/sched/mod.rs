@@ -75,6 +75,7 @@ pub enum SchedProcState {
     BlockedWait4 {
         target_pid: i32,
         status_uptr: u64,
+        rusage_uptr: u64,
         siginfo_uptr: u64,
         is_waitid: bool,
     },
@@ -344,15 +345,16 @@ impl SchedulerInner {
         if next_idx != prev_idx {
             self.context_switches += 1;
         }
+        let next_tid = self.tasks[next_idx].tid;
         let proc = Arc::clone(&self.tasks[next_idx].proc);
-        let disp_opt = proc.signals.lock().take_next_disposition();
+        let disp_opt = proc.signals.lock().take_next_disposition_for_thread(proc.pid, next_tid);
         if let Some(disp) = disp_opt {
             match disp {
                 SignalDisposition::InvokeHandler { sig, action } => {
                     let saved = self.tasks[next_idx].ctx;
-                    if let Some(mut sig_ctx) =
-                        build_ring3_signal_handler_context(&proc, sig, &action, saved)
-                    {
+                    if let Some(mut sig_ctx) = wait_sig::build_ring3_signal_handler_context_for_thread(
+                        &proc, next_tid, sig, &action, 0, 0, 0, 0, saved,
+                    ) {
                         sig_ctx.rflags |= 0x200;
                         self.tasks[next_idx].ctx = sig_ctx;
                         return PreemptDecision::SwitchTo(sig_ctx);
@@ -419,7 +421,7 @@ impl SchedulerInner {
                 }
                 if self.tasks.iter().any(|t| {
                     matches!(t.state, SchedProcState::SleepingUntilNs(_))
-                        && t.proc.signals.lock().has_deliverable_signal()
+                        && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid)
                 }) {
                     break;
                 }
@@ -472,16 +474,14 @@ impl SchedulerInner {
             return PreemptDecision::FinishSchedulerLoop(0);
         }
         if self.tasks[cur].state == SchedProcState::Running {
+            let cur_tid = self.tasks[cur].tid;
             let proc = Arc::clone(&self.tasks[cur].proc);
-            let disp_opt = proc.signals.lock().take_next_disposition();
+            let disp_opt = proc.signals.lock().take_next_disposition_for_thread(proc.pid, cur_tid);
             if let Some(disp) = disp_opt {
                 match disp {
                     SignalDisposition::InvokeHandler { sig, action } => {
-                        if let Some(mut sig_ctx) = build_ring3_signal_handler_context(
-                            &proc,
-                            sig,
-                            &action,
-                            *interrupted_ctx,
+                        if let Some(mut sig_ctx) = wait_sig::build_ring3_signal_handler_context_for_thread(
+                            &proc, cur_tid, sig, &action, 0, 0, 0, 0, *interrupted_ctx,
                         ) {
                             sig_ctx.rflags |= 0x200;
                             self.tasks[cur].ctx = sig_ctx;
@@ -563,7 +563,7 @@ impl SchedulerInner {
                 }
                 if self.tasks.iter().any(|t| {
                     matches!(t.state, SchedProcState::SleepingUntilNs(_))
-                        && t.proc.signals.lock().has_deliverable_signal()
+                        && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid)
                 }) {
                     break;
                 }
@@ -636,6 +636,7 @@ impl SchedulerInner {
                 if let SchedProcState::BlockedWait4 {
                     target_pid,
                     status_uptr,
+                    rusage_uptr,
                     siginfo_uptr,
                     is_waitid,
                 } = t.state
@@ -658,12 +659,11 @@ impl SchedulerInner {
                             }
                             t.ctx.rax = 0;
                         } else {
+                            let mut vm = t.proc.task.vm.lock();
                             if status_uptr != 0 {
-                                let _ = t.proc.task.vm.lock().write_user_bytes(
-                                    status_uptr,
-                                    &reaped.wstatus.to_le_bytes(),
-                                );
+                                let _ = vm.write_user_bytes(status_uptr, &reaped.wstatus.to_le_bytes());
                             }
+                            let _ = crate::macos_cli_clang_git::write_darwin_wait4_rusage_if_present(&mut vm, rusage_uptr, 1_000, 500);
                             t.ctx.rax = reaped.pid as u64;
                         }
                         t.ctx.rflags &= !1u64;

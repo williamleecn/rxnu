@@ -1,6 +1,6 @@
 //! Isolated macOS 15.2 ABI constants, selectors, FourCC attributes, struct sizes,
 //! shared-memory offsets, and bitflags for `IOGraphicsFamily`, `IOAcceleratorFamily2`,
-//! and `IOHIDSystem`.
+//! `IOSurfaceRoot`, and `IOHIDSystem`.
 
 // ============================================================================
 // IOFramebuffer Connect Types & Memory Types
@@ -19,7 +19,7 @@ pub const K_IOFB_CURSOR_MEMORY: u32 = 100;
 pub const K_IOFB_VRAM_MEMORY: u32 = 110;
 
 // ============================================================================
-// IOFramebufferUserClient External Method Selectors (0..=20)
+// IOFramebufferUserClient External Method Selectors (0..=25)
 // ============================================================================
 
 pub const K_IOFB_EXT_CREATE_SHARED_CURSOR: u32 = 0;
@@ -42,17 +42,31 @@ pub const K_IOFB_EXT_SET_CLUT_WITH_ENTRIES: u32 = 16;
 pub const K_IOFB_EXT_VALIDATE_DETAILED_TIMING: u32 = 17;
 pub const K_IOFB_EXT_GET_ATTRIBUTE: u32 = 18;
 pub const K_IOFB_EXT_SET_ATTRIBUTE: u32 = 19;
+/// Apple `IOFramebufferUserClient::sMethods[20]` = `wsStart` (`0` scalars);
+/// also accepts `3` scalars (`setHibernateGammaTable`) for legacy RXNU compatibility.
+pub const K_IOFB_EXT_WS_START: u32 = 20;
 pub const K_IOFB_EXT_SET_HIBERNATE_GAMMA_TABLE: u32 = 20;
+pub const K_IOFB_EXT_END_CONNECTION_CHANGE: u32 = 21;
+pub const K_IOFB_EXT_PROCESS_CONNECT_CHANGE: u32 = 22;
+pub const K_IOFB_EXT_SET_HIBERNATE_GAMMA_TABLE_DARWIN24: u32 = 25;
 
 // ============================================================================
-// IOFramebuffer Notifications, Cursor & Mode Limits/Flags
+// IOFramebuffer Notifications, OSNotificationHeader64, Cursor & Mode Flags
 // ============================================================================
 
 pub const IO_GRAPHICS_TYPES_REV: i32 = 76;
 pub const K_IOFB_NS_RENDEZVOUS_U32: u32 = 0x8765_4321;
 pub const K_IOFB_NS_RENDEZVOUS: i32 = K_IOFB_NS_RENDEZVOUS_U32 as i32;
 pub const K_IOFB_NS_REV_ID: i32 = -IO_GRAPHICS_TYPES_REV;
-pub const K_IOFB_VBL_NOTIFY_ID: i32 = 0x1000_0001;
+
+/// Darwin `kOSNotificationMessageID` (`xnu/iokit/IOKit/OSMessageNotification.h`).
+pub const K_OS_NOTIFICATION_MESSAGE_ID: i32 = 53;
+/// `sizeof(OSNotificationHeader64)`: `size(4) + type(4) + reference(64)` = `72` bytes.
+pub const OS_NOTIFICATION_HEADER64_SIZE: usize = 72;
+/// VBL content payload appended after `OSNotificationHeader64`: `vbl_time(8) + vbl_delta(8) + vbl_count(4) + pad(4)` = `24` bytes.
+pub const OS_NOTIFICATION_VBL_CONTENT_SIZE: usize = 24;
+/// Canonical VBL Mach message ID (`kOSNotificationMessageID = 53`).
+pub const K_IOFB_VBL_NOTIFY_ID: i32 = K_OS_NOTIFICATION_MESSAGE_ID;
 
 pub const K_IOFB_DISPLAY_MODE_ALIAS_MASK: u32 = 0x4000_0000;
 pub const K_IOFB_CURSOR_VERSION_2: u32 = 2;
@@ -105,7 +119,7 @@ pub const K_IO_ATTR_DPLY: u32 = fourcc(b"dply");
 pub const K_IO_ATTR_PWRD: u32 = fourcc(b"pwrd");
 
 // ============================================================================
-// Exact macOS 15.2 ABI Wire Struct Sizes & StdFBShmem_t Offsets
+// Exact macOS 15.2 ABI Wire Struct Sizes & StdFBShmem_t C-Struct Offsets
 // ============================================================================
 
 pub const IO_DISPLAY_MODE_INFO_SIZE: usize = 36;
@@ -125,18 +139,23 @@ pub const IO_GBOUNDS_SIZE: usize = 8;
 
 pub const IO_32BPP_DIRECT_PIXELS: &str = "--------RRRRRRRRGGGGGGGGBBBBBBBB";
 
+/// Authentic LP64 `StdFBShmem_t` (`IOGraphics/IOFramebufferShared.h`) byte offsets:
+/// `cursorSema(0..4), frame(4..8), cursorShow(8), cursorObscured(9), shieldFlag(10), shielded(11),`
+/// `saveRect(12..20), shieldRect(20..28), cursorLoc(28..32), cursorRect(32..40), oldCursorRect(40..48),`
+/// `screenBounds(48..56), version(56..60), structSize(60..64), vblTime(64..72), vblDelta(72..80), vblCount(80..84)`.
 pub const STD_FB_SHMEM_SIZE: usize = 240;
 pub const STD_FB_SHMEM_CURSOR_OFFSET: usize = 236;
 pub const STD_FB_SHMEM_OFF_CURSOR_SEMA: usize = 0;
 pub const STD_FB_SHMEM_OFF_FRAME: usize = 4;
 pub const STD_FB_SHMEM_OFF_CURSOR_SHOW: usize = 8;
-pub const STD_FB_SHMEM_OFF_CURSOR_OBSCURED: usize = 12;
-pub const STD_FB_SHMEM_OFF_SHIELD_FLAG: usize = 13;
-pub const STD_FB_SHMEM_OFF_SHIELDED: usize = 14;
-pub const STD_FB_SHMEM_OFF_SAVE_RECT: usize = 16;
-pub const STD_FB_SHMEM_OFF_SHIELD_RECT: usize = 24;
-pub const STD_FB_SHMEM_OFF_CURSOR_LOC: usize = 32;
-pub const STD_FB_SHMEM_OFF_CURSOR_RECT: usize = 36;
+pub const STD_FB_SHMEM_OFF_CURSOR_OBSCURED: usize = 9;
+pub const STD_FB_SHMEM_OFF_SHIELD_FLAG: usize = 10;
+pub const STD_FB_SHMEM_OFF_SHIELDED: usize = 11;
+pub const STD_FB_SHMEM_OFF_SAVE_RECT: usize = 12;
+pub const STD_FB_SHMEM_OFF_SHIELD_RECT: usize = 20;
+pub const STD_FB_SHMEM_OFF_CURSOR_LOC: usize = 28;
+pub const STD_FB_SHMEM_OFF_CURSOR_RECT: usize = 32;
+pub const STD_FB_SHMEM_OFF_OLD_CURSOR_RECT: usize = 40;
 pub const STD_FB_SHMEM_OFF_SCREEN_BOUNDS: usize = 48;
 pub const STD_FB_SHMEM_OFF_VERSION: usize = 56;
 pub const STD_FB_SHMEM_OFF_STRUCT_SIZE: usize = 60;
@@ -239,36 +258,56 @@ pub const K_IOACCEL_GPU_VA_BASE: u64 = 0x0000_0010_0000_0000;
 pub const K_IOACCEL_MAX_SHMEM_BYTES: usize = 16 * 1024 * 1024;
 
 // ============================================================================
-// IOHIDSystem Constants, EvGlobals Offsets, NXEvent & Evdev Codes
+// IOHIDSystem Connect Types (`IOHIDTypes.h`), EvOffsets + EvGlobals & Selectors
 // ============================================================================
 
-pub const K_IOHID_USER_CONNECT_TYPE: u32 = 0;
-pub const K_IOHID_PARAM_CONNECT_TYPE: u32 = 1;
+/// `kIOHIDParamConnectType = 0` (`IOHIDParamUserClient` — HID parameters & settings).
+pub const K_IOHID_PARAM_CONNECT_TYPE: u32 = 0;
+/// `kIOHIDServerConnectType = 1` (`IOHIDUserClient` — exclusive `WindowServer` `EvGlobals` mapping!).
+pub const K_IOHID_SERVER_CONNECT_TYPE: u32 = 1;
+/// Backwards-compatible alias for `K_IOHID_SERVER_CONNECT_TYPE` (`1`).
+pub const K_IOHID_USER_CONNECT_TYPE: u32 = K_IOHID_SERVER_CONNECT_TYPE;
+/// `kIOHIDEventSystemConnectType = 3` (`hidd` / `SkyLight` `IOHIDEventSystem` connection).
+pub const K_IOHID_EVENT_SYSTEM_CONNECT_TYPE: u32 = 3;
+
 pub const K_IOHID_GLOBAL_MEMORY: u32 = 0;
 pub const K_IOHID_EVENT_NOTIFY_ID: i32 = 0x64;
+pub const K_IOHID_CURRENT_SHMEM_VERSION: u32 = 4;
+
+/// Leading `EvOffsets` header (`evGlobalsOffset` at `0`, `evShmemOffset` at `4`).
+pub const EV_OFFSETS_SIZE: usize = 8;
+pub const EV_OFFSETS_OFF_GLOBALS: usize = 0;
+pub const EV_OFFSETS_OFF_SHMEM: usize = 4;
 
 pub const EV_GLOBALS_RING_CAPACITY: usize = 240;
 pub const NX_EQ_ELEMENT_SIZE: usize = 48;
 pub const EV_GLOBALS_HEADER_SIZE: usize = 128;
 pub const EV_GLOBALS_TOTAL_BYTES: usize =
     EV_GLOBALS_HEADER_SIZE + EV_GLOBALS_RING_CAPACITY * NX_EQ_ELEMENT_SIZE;
-/// 4 pages = 16 KiB backing buffer for `EvGlobals`.
+/// 4 pages = 16 KiB backing buffer for `EvOffsets` + `EvGlobals`.
 pub const EV_GLOBALS_PAGES: usize = 4;
 
-pub const EV_GLOBALS_OFF_STRUCT_SIZE: usize = 0;
-pub const EV_GLOBALS_OFF_EVENT_HEAD: usize = 4;
-pub const EV_GLOBALS_OFF_EVENT_TAIL: usize = 8;
-pub const EV_GLOBALS_OFF_EVENT_FLAGS: usize = 12;
+/// `EvGlobals` field offsets relative to the start of the mapped page (`EvOffsets` = bytes `0..8`).
+pub const EV_GLOBALS_OFF_CURSOR_SEMA: usize = 8;
+pub const EV_GLOBALS_OFF_ENUM: usize = 12;
 pub const EV_GLOBALS_OFF_BUTTONS: usize = 16;
-pub const EV_GLOBALS_OFF_CURSOR_X: usize = 20;
-pub const EV_GLOBALS_OFF_CURSOR_Y: usize = 24;
-pub const EV_GLOBALS_OFF_BOUNDS_MINX: usize = 28;
-pub const EV_GLOBALS_OFF_BOUNDS_MAXX: usize = 30;
-pub const EV_GLOBALS_OFF_BOUNDS_MINY: usize = 32;
-pub const EV_GLOBALS_OFF_BOUNDS_MAXY: usize = 34;
-pub const EV_GLOBALS_OFF_TOTAL_ENQUEUED: usize = 40;
-pub const EV_GLOBALS_OFF_RING_CAPACITY: usize = 48;
-pub const EV_GLOBALS_OFF_RING_OFFSET: usize = 52;
+pub const EV_GLOBALS_OFF_EVENT_FLAGS: usize = 20;
+pub const EV_GLOBALS_OFF_CURSOR_LOC: usize = 24;
+pub const EV_GLOBALS_OFF_WORK_BOUNDS: usize = 32;
+pub const EV_GLOBALS_OFF_BOUNDS_MINX: usize = 40;
+pub const EV_GLOBALS_OFF_BOUNDS_MAXX: usize = 42;
+pub const EV_GLOBALS_OFF_BOUNDS_MINY: usize = 44;
+pub const EV_GLOBALS_OFF_BOUNDS_MAXY: usize = 46;
+pub const EV_GLOBALS_OFF_VERSION: usize = 48;
+pub const EV_GLOBALS_OFF_STRUCT_SIZE: usize = 52;
+pub const EV_GLOBALS_OFF_CURSOR_X: usize = 64;
+pub const EV_GLOBALS_OFF_CURSOR_Y: usize = 68;
+pub const EV_GLOBALS_OFF_EVENT_HEAD: usize = 88;
+pub const EV_GLOBALS_OFF_EVENT_TAIL: usize = 92;
+pub const EV_GLOBALS_OFF_EVENT_LAST: usize = 96;
+pub const EV_GLOBALS_OFF_TOTAL_ENQUEUED: usize = 104;
+pub const EV_GLOBALS_OFF_RING_CAPACITY: usize = 112;
+pub const EV_GLOBALS_OFF_RING_OFFSET: usize = 116;
 
 pub const NX_EQ_OFF_TYPE: usize = 0;
 pub const NX_EQ_OFF_X: usize = 4;
@@ -315,10 +354,19 @@ pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
 
-pub const K_IOHID_UC_CREATE_SHMEM: u32 = 0;
-pub const K_IOHID_UC_SET_CURSOR_BOUNDS: u32 = 1;
-pub const K_IOHID_UC_GET_EVENT_STATUS: u32 = 2;
-pub const K_IOHID_UC_POP_EVENT: u32 = 3;
+/// Authentic Apple `IOHIDUserClient::sMethods` (`IOHIDUserClient.cpp`) external selectors `0..=7`.
+pub const K_IOHID_UC_EXT_OPEN: u32 = 0;
+pub const K_IOHID_UC_EXT_CLOSE: u32 = 1;
+pub const K_IOHID_UC_EXT_CREATE_SHMEM: u32 = 2;
+pub const K_IOHID_UC_CREATE_SHMEM: u32 = K_IOHID_UC_EXT_CREATE_SHMEM;
+pub const K_IOHID_UC_EXT_SET_EVENTS_ENABLE: u32 = 3;
+pub const K_IOHID_UC_EXT_SET_CURSOR_ENABLE: u32 = 4;
+pub const K_IOHID_UC_EXT_POST_EVENT: u32 = 5;
+pub const K_IOHID_UC_EXT_SET_MOUSE_LOCATION: u32 = 6;
+pub const K_IOHID_UC_SET_CURSOR_BOUNDS: u32 = K_IOHID_UC_EXT_SET_MOUSE_LOCATION;
+pub const K_IOHID_UC_EXT_GET_BUTTON_EVENT_NUM: u32 = 7;
+pub const K_IOHID_UC_GET_EVENT_STATUS: u32 = K_IOHID_UC_EXT_GET_BUTTON_EVENT_NUM;
+pub const K_IOHID_UC_POP_EVENT: u32 = 8;
 
 pub const K_IOHID_PARAM_GET: u32 = 0;
 pub const K_IOHID_PARAM_SET: u32 = 1;

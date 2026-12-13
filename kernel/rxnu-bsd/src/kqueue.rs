@@ -584,6 +584,15 @@ impl KqueueInstance {
                     entry.pending_fflags = 0;
                     entry.triggered = false;
                 }
+                if ch.filter == EVFILT_USER {
+                    entry.pending_fflags = crate::macos_cli_go_py_consts::apply_evfilt_user_fflags(
+                        entry.pending_fflags,
+                        ch.fflags,
+                    );
+                    if (ch.fflags & NOTE_TRIGGER) != 0 {
+                        entry.triggered = true;
+                    }
+                }
                 if (ch.flags & EV_DISABLE) != 0 {
                     entry.enabled = false;
                 } else if (ch.flags & EV_ENABLE) != 0 || (ch.flags & EV_ADD) != 0 {
@@ -632,10 +641,30 @@ impl KqueueInstance {
                     }
                 }
             }
-            if ch.filter == EVFILT_USER && (ch.fflags & NOTE_TRIGGER) != 0 {
+            if ch.filter == EVFILT_USER && (ch.flags & (EV_ADD | EV_DELETE)) == 0 {
                 if let Some(kn) = g.get_mut(&key) {
-                    kn.triggered = true;
-                    kn.pending_fflags |= ch.fflags & 0x00FF_FFFF;
+                    kn.pending_fflags = crate::macos_cli_go_py_consts::apply_evfilt_user_fflags(
+                        kn.pending_fflags,
+                        ch.fflags,
+                    );
+                    if (ch.fflags & NOTE_TRIGGER) != 0 {
+                        kn.triggered = true;
+                    }
+                } else {
+                    if max_events > 0 && ready.len() < max_events {
+                        ready.push(KeventQosWire {
+                            ident: ch.ident,
+                            filter: ch.filter,
+                            flags: EV_ERROR,
+                            qos: ch.qos,
+                            udata: ch.udata,
+                            fflags: 0,
+                            xflags: 0,
+                            data: Errno::Enoent.code() as i64,
+                            ext: ch.ext,
+                        });
+                    }
+                    continue;
                 }
             }
             if max_events > 0 && ready.len() < max_events && (ch.flags & EV_RECEIPT) != 0 {
@@ -774,6 +803,8 @@ impl KqueueInstance {
                     && (kn.watch_fflags & MACH_RCV_MSG_FFLAG) == 0
                 {
                     0
+                } else if kn.filter == EVFILT_USER {
+                    kn.pending_fflags & 0x00FF_FFFF
                 } else if kn.pending_fflags != 0 {
                     kn.pending_fflags
                 } else {
@@ -792,11 +823,15 @@ impl KqueueInstance {
                     ext: kn.ext,
                 });
 
-                if (kn.flags & EV_CLEAR) != 0
+                if kn.filter == EVFILT_USER {
+                    kn.triggered = false;
+                    if (kn.flags & EV_CLEAR) != 0 {
+                        kn.pending_fflags = 0;
+                    }
+                } else if (kn.flags & EV_CLEAR) != 0
                     || matches!(
                         kn.filter,
                         EVFILT_MACHPORT
-                            | EVFILT_USER
                             | EVFILT_WORKLOOP
                             | EVFILT_TIMER
                             | EVFILT_SIGNAL

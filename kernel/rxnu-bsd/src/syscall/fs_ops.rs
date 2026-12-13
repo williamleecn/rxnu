@@ -33,7 +33,11 @@ impl XnuSyscallRouter {
                     &path,
                 )?;
                 let flags = frame.arg1_rsi as i32;
-                let fd = proc.fds.lock().open(&path, flags)?;
+                let mode = frame.arg2_rdx as u16;
+                let fd = proc
+                    .fds
+                    .lock()
+                    .open_with_mode(&path, flags, mode, proc.current_umask())?;
                 if num == SYS_OPEN_EXTENDED {
                     proc.vfs.phase21.kauth_acl_ext.handle_sys_open_extended_xsec(proc, &path, frame)?;
                 }
@@ -59,10 +63,15 @@ impl XnuSyscallRouter {
                 let flags = frame.arg3_r10 as i32;
                 let cwd = proc.cwd.lock().clone();
                 let path = resolve_cwd_path(&cwd, &raw_path)?;
-                let fd = proc
-                    .fds
-                    .lock()
-                    .open_guarded(&path, flags, guard_id, guard_flags)?;
+                let mode = frame.arg4_r8 as u16;
+                let fd = proc.fds.lock().open_guarded_with_mode(
+                    &path,
+                    flags,
+                    mode,
+                    proc.current_umask(),
+                    guard_id,
+                    guard_flags,
+                )?;
                 Ok(fd as i64)
             }
             SYS_CHANGE_FDGUARD_NP => {
@@ -105,7 +114,11 @@ impl XnuSyscallRouter {
                     &path,
                 )?;
                 let flags = frame.arg2_rdx as i32;
-                let fd = proc.fds.lock().open(&path, flags)?;
+                let mode = frame.arg3_r10 as u16;
+                let fd = proc
+                    .fds
+                    .lock()
+                    .open_with_mode(&path, flags, mode, proc.current_umask())?;
                 Ok(fd as i64)
             }
 
@@ -370,7 +383,14 @@ impl XnuSyscallRouter {
                 let cwd = proc.cwd.lock().clone();
                 let norm = resolve_cwd_path(&cwd, &raw_path)?;
                 let follow = num != SYS_LCHOWN;
-                let _ = proc.vfs.lookup_ex(&norm, follow)?;
+                let st = proc.vfs.stat_path_ex(&norm, follow)?;
+                if num == SYS_ACCESS
+                    && (frame.arg1_rsi as i32 & 0x01) != 0
+                    && (st.mode & 0o170000) == 0o100000
+                    && (st.mode & 0o0111) == 0
+                {
+                    return Err(Errno::Eacces);
+                }
                 if num == SYS_CHMOD {
                     let _ = proc.vfs.chmod_path(&norm, frame.arg1_rsi as u16, true);
                 } else if num == SYS_CHOWN || num == SYS_LCHOWN {
@@ -435,7 +455,14 @@ impl XnuSyscallRouter {
                 };
                 let follow = (flag & (AT_SYMLINK_NOFOLLOW_DARWIN | AT_SYMLINK_NOFOLLOW_ANY_DARWIN)) == 0;
                 let norm = resolve_dirfd_path(proc, dirfd, &raw_path)?;
-                let _ = proc.vfs.lookup_ex(&norm, follow)?;
+                let st = proc.vfs.stat_path_ex(&norm, follow)?;
+                if num == SYS_FACCESSAT
+                    && (frame.arg2_rdx as i32 & 0x01) != 0
+                    && (st.mode & 0o170000) == 0o100000
+                    && (st.mode & 0o0111) == 0
+                {
+                    return Err(Errno::Eacces);
+                }
                 if num == SYS_FCHMODAT {
                     let _ = proc.vfs.chmod_path(&norm, frame.arg2_rdx as u16, follow);
                 } else if num == SYS_FCHOWNAT {
@@ -497,12 +524,7 @@ impl XnuSyscallRouter {
                 let norm = resolve_cwd_path(&cwd, &raw_path)?;
                 let info = proc.vfs.stat_path_ex(&norm, follow_leaf)?;
                 let dev_id = proc.vfs.fast_fsid0_for_path(&norm);
-                let wire = encode_darwin_stat64_info(
-                    info,
-                    dev_id,
-                    proc.euid.load(Ordering::Acquire),
-                    proc.egid.load(Ordering::Acquire),
-                );
+                let wire = encode_darwin_stat64_info(info, &norm, dev_id, proc.euid.load(Ordering::Acquire), proc.egid.load(Ordering::Acquire));
                 proc.task.vm.lock().write_user_bytes(stat_va, &wire).map_err(Errno::from_kern_return)?;
                 if matches!(num, SYS_STAT64_EXTENDED | SYS_LSTAT64_EXTENDED | SYS_STAT_EXTENDED | SYS_LSTAT_EXTENDED) {
                     proc.vfs.phase21.kauth_acl_ext.handle_sys_xsecurity_readout(proc, &norm, frame.arg2_rdx, frame.arg3_r10)?;
@@ -524,12 +546,7 @@ impl XnuSyscallRouter {
                 let norm = resolve_dirfd_path(proc, dirfd, &raw_path)?;
                 let info = proc.vfs.stat_path_ex(&norm, follow_leaf)?;
                 let dev_id = proc.vfs.fast_fsid0_for_path(&norm);
-                let wire = encode_darwin_stat64_info(
-                    info,
-                    dev_id,
-                    proc.euid.load(Ordering::Acquire),
-                    proc.egid.load(Ordering::Acquire),
-                );
+                let wire = encode_darwin_stat64_info(info, &norm, dev_id, proc.euid.load(Ordering::Acquire), proc.egid.load(Ordering::Acquire));
                 proc.task
                     .vm
                     .lock()
@@ -548,12 +565,7 @@ impl XnuSyscallRouter {
                 let dev_id = proc
                     .vfs
                     .fast_fsid0_for_path(fd_path_opt.as_deref().unwrap_or("/"));
-                let wire = encode_darwin_stat64_info(
-                    info,
-                    dev_id,
-                    proc.euid.load(Ordering::Acquire),
-                    proc.egid.load(Ordering::Acquire),
-                );
+                let wire = encode_darwin_stat64_info(info, fd_path_opt.as_deref().unwrap_or("/"), dev_id, proc.euid.load(Ordering::Acquire), proc.egid.load(Ordering::Acquire));
                 proc.task.vm.lock().write_user_bytes(stat_va, &wire).map_err(Errno::from_kern_return)?;
                 if matches!(num, SYS_FSTAT64_EXTENDED | SYS_FSTAT_EXTENDED) {
                     proc.vfs.phase21.kauth_acl_ext.handle_sys_xsecurity_readout(
@@ -882,6 +894,17 @@ impl XnuSyscallRouter {
                     F_SETFL => {
                         proc.fds.lock().set_fd_flags(fd, arg as i32)?;
                         Ok(0)
+                    }
+                    crate::macos_cli_go_py_consts::F_SETNOSIGPIPE_DARWIN => {
+                        let _ = proc.fds.lock().get_fd_flags(fd)?;
+                        crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
+                            .set_fd_nosigpipe(proc.pid, fd, (arg as i32) != 0);
+                        Ok(0)
+                    }
+                    crate::macos_cli_go_py_consts::F_GETNOSIGPIPE_DARWIN => {
+                        let _ = proc.fds.lock().get_fd_flags(fd)?;
+                        Ok(crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
+                            .get_fd_nosigpipe(proc.pid, fd) as i64)
                     }
                     F_GETPATH | F_GETPATH_NOFIRMLINK => {
                         let raw_p = proc.fds.lock().get_fd_path(fd)?;

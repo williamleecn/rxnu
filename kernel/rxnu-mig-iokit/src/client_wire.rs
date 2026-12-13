@@ -165,6 +165,26 @@ pub fn build_req_2863_map_memory(
     memory_type: u32,
     flags: u32,
 ) -> Vec<u8> {
+    build_req_2863_map_memory_at(
+        connect_port,
+        into_task_port,
+        reply_port,
+        memory_type,
+        0,
+        0,
+        flags,
+    )
+}
+
+pub fn build_req_2863_map_memory_at(
+    connect_port: PortName,
+    into_task_port: PortName,
+    reply_port: PortName,
+    memory_type: u32,
+    req_addr: u64,
+    req_size: u64,
+    flags: u32,
+) -> Vec<u8> {
     // Apple `#pragma pack(4)` layout (72 bytes): Header(24) + Body(4) + Port(12) + NDR(8)
     // + memory_type(4) + address(8) + size(8) + flags(4).
     let mut out = Vec::with_capacity(72);
@@ -186,8 +206,8 @@ pub fn build_req_2863_map_memory(
     .encode(&mut out);
     out.extend_from_slice(&NDR_RECORD_X86_64);
     out.extend_from_slice(&memory_type.to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes()); // address inout
-    out.extend_from_slice(&0u64.to_le_bytes()); // size inout
+    out.extend_from_slice(&req_addr.to_le_bytes());
+    out.extend_from_slice(&req_size.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
     finalize_mach_msg_size(&mut out);
     out
@@ -200,8 +220,6 @@ pub fn build_req_2864_unmap_memory(
     memory_type: u32,
     address: u64,
 ) -> Vec<u8> {
-    // Apple `#pragma pack(4)` layout (60 bytes): Header(24) + Body(4) + Port(12) + NDR(8)
-    // + memory_type(4) + address(8).
     let mut out = Vec::with_capacity(60);
     MachMsgHeaderWire {
         msgh_bits: MACH_MSGH_BITS_COMPLEX
@@ -233,8 +251,6 @@ pub fn build_req_2867_set_notification_port(
     notification_type: u32,
     reference: u64,
 ) -> Vec<u8> {
-    // Apple `#pragma pack(4)` layout (60 bytes): Header(24) + Body(4) + Port(12) + NDR(8)
-    // + notification_type(4) + reference(8).
     let mut out = Vec::with_capacity(60);
     MachMsgHeaderWire {
         msgh_bits: MACH_MSGH_BITS_COMPLEX
@@ -339,9 +355,9 @@ pub fn build_req_2866_connect_async_method(
     for &s in scalars_in {
         out.extend_from_slice(&s.to_le_bytes());
     }
-    out.extend_from_slice(&0u32.to_le_bytes()); // inband_in len = 0
-    out.extend_from_slice(&0u64.to_le_bytes()); // ool_in_addr
-    out.extend_from_slice(&0u64.to_le_bytes()); // ool_in_size
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
     finalize_mach_msg_size(&mut out);
     out
 }
@@ -354,7 +370,32 @@ pub fn build_req_2872_var_output(
     ool_in_addr: u64,
     ool_in_size: u64,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(80 + scalars_in.len() * 8);
+    build_req_2872_var_output_full(
+        connect_port,
+        reply_port,
+        selector,
+        scalars_in,
+        &[],
+        ool_in_addr,
+        ool_in_size,
+        IO_STRUCT_INBAND_MAX as u32,
+        IO_SCALAR_INBAND_MAX as u32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_req_2872_var_output_full(
+    connect_port: PortName,
+    reply_port: PortName,
+    selector: u32,
+    scalars_in: &[u64],
+    inband_in: &[u8],
+    ool_in_addr: u64,
+    ool_in_size: u64,
+    inband_out_max: u32,
+    scalar_out_max: u32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(88 + scalars_in.len() * 8 + inband_in.len());
     MachMsgHeaderWire {
         msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
         msgh_size: 0,
@@ -370,9 +411,15 @@ pub fn build_req_2872_var_output(
     for &s in scalars_in {
         out.extend_from_slice(&s.to_le_bytes());
     }
-    out.extend_from_slice(&0u32.to_le_bytes()); // inband_in len = 0
+    out.extend_from_slice(&(inband_in.len() as u32).to_le_bytes());
+    out.extend_from_slice(inband_in);
+    while (out.len() & 3) != 0 {
+        out.push(0);
+    }
     out.extend_from_slice(&ool_in_addr.to_le_bytes());
     out.extend_from_slice(&ool_in_size.to_le_bytes());
+    out.extend_from_slice(&inband_out_max.to_le_bytes());
+    out.extend_from_slice(&scalar_out_max.to_le_bytes());
     finalize_mach_msg_size(&mut out);
     out
 }
@@ -488,4 +535,30 @@ pub fn parse_single_ool_complex_reply(
     }
     let ool = MachOolDescriptor64Wire::decode(&reply[28..44])?;
     Ok((ool.address, ool.size as usize))
+}
+
+pub fn parse_2872_var_output_reply(
+    reply: &[u8],
+) -> Result<(u64, usize, Vec<u8>, Vec<u64>), KernReturn> {
+    let hdr = MachMsgHeaderWire::decode(reply)?;
+    if hdr.msgh_id != MIG_IOKIT_CONNECT_METHOD_VAR_OUTPUT + 100 || !hdr.is_complex() {
+        return Err(KernReturn::MigReplyMismatch);
+    }
+    let mut r = WireReader::new(reply, MachMsgHeaderWire::SIZE);
+    let dc = r.read_u32()?;
+    if dc != 1 {
+        return Err(KernReturn::MigTypeError);
+    }
+    let ool = MachOolDescriptor64Wire::decode(r.read_bytes(MachOolDescriptor64Wire::SIZE)?)?;
+    r.skip_ndr()?;
+    let inb_len = r.read_u32()? as usize;
+    let inb = r.read_bytes(inb_len)?.to_vec();
+    r.align4();
+    let sc_cnt = r.read_u32()? as usize;
+    let mut scalars = Vec::with_capacity(sc_cnt);
+    for _ in 0..sc_cnt {
+        scalars.push(r.read_u64()?);
+    }
+    let var_cnt = r.read_u32()? as usize;
+    Ok((ool.address, var_cnt, inb, scalars))
 }

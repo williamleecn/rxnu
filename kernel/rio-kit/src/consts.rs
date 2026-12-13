@@ -37,6 +37,10 @@ pub(crate) const BUILTIN_CLASS_SUPERCLASSES: &[(&str, &[&str])] = &[
         &["IOFramebuffer", "IOGraphicsDevice", "IOService", "IORegistryEntry", "OSObject"],
     ),
     (
+        "AppleVirtIOFramebuffer",
+        &["IOFramebuffer", "IOGraphicsDevice", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
         "IOFramebuffer",
         &["IOGraphicsDevice", "IOService", "IORegistryEntry", "OSObject"],
     ),
@@ -59,12 +63,25 @@ pub(crate) const BUILTIN_CLASS_SUPERCLASSES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "RXNUVirtIOAccelerator",
+        &[
+            "IOGraphicsAccelerator2",
+            "IOAccelerator2",
+            "IOAccelerator",
+            "IOService",
+            "IORegistryEntry",
+            "OSObject",
+        ],
+    ),
+    (
         "IOGraphicsAccelerator2",
         &["IOAccelerator2", "IOAccelerator", "IOService", "IORegistryEntry", "OSObject"],
     ),
     ("IOAccelerator2", &["IOAccelerator", "IOService", "IORegistryEntry", "OSObject"]),
     ("IOAccelerator", &["IOService", "IORegistryEntry", "OSObject"]),
+    ("IOCoreSurfaceRoot", &["IOSurfaceRoot", "IOService", "IORegistryEntry", "OSObject"]),
     ("IOSurfaceRoot", &["IOService", "IORegistryEntry", "OSObject"]),
+    ("IOResources", &["IOService", "IORegistryEntry", "OSObject"]),
     // HID hierarchy (`IOHIDFamily`)
     ("IOHIDSystem", &["IOService", "IORegistryEntry", "OSObject"]),
     ("IOHIDEventDriver", &["IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"]),

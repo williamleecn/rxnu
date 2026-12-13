@@ -9,36 +9,68 @@ use rxnu_hal::arch::UserExceptionAction;
 
 /// Builds a Ring 3 signal handler entry context (`UContextWire` pushed below `saved_ctx.rsp`),
 /// supporting both direct RXNU signal handlers and native Darwin `libsystem_platform.dylib` `_sigtramp`!
+#[allow(dead_code)]
 pub(crate) fn build_ring3_signal_handler_context(
     proc: &BsdProcess,
     signo: u32,
     act: &SigActionEntry,
     saved_ctx: SavedRing3Context,
 ) -> Option<SavedRing3Context> {
+    build_ring3_signal_handler_context_for_thread(
+        proc, proc.main_tid(), signo, act, 0, 0, 0, 0, saved_ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_ring3_signal_handler_context_for_thread(
+    proc: &BsdProcess,
+    tid: u64,
+    signo: u32,
+    act: &SigActionEntry,
+    trapno: u16,
+    err_code: u32,
+    fault_addr: u64,
+    si_code: i32,
+    saved_ctx: SavedRing3Context,
+) -> Option<SavedRing3Context> {
+    let is_native = proc.task.is_single_user_null_bootstrap();
+    let darwin_abi_flags = crate::macos_cli_go_py_consts::SA_ONSTACK
+        | crate::macos_cli_go_py_consts::SA_SIGINFO
+        | crate::macos_cli_go_py_consts::SA_USERTRAMP
+        | crate::macos_cli_go_py_consts::SA_64REGSET;
+    if is_native || act.tramp_rip != 0 || (act.sa_flags & darwin_abi_flags) != 0 {
+        let prev_mask = proc.signals.lock().blocked_mask;
+        let built = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
+            .build_signal_delivery_frame(
+                proc.pid, tid, signo, act.sa_flags, act.sa_mask, prev_mask,
+                act.handler_rip, act.tramp_rip, trapno, err_code, fault_addr, si_code, &saved_ctx,
+            )
+            .ok()?;
+        {
+            let mut vm = proc.task.vm.lock();
+            vm.write_user_bytes(built.mcontext_va, &built.mcontext_bytes).ok()?;
+            vm.write_user_bytes(built.ucontext_va, &built.ucontext_bytes).ok()?;
+            vm.write_user_bytes(built.siginfo_va, &built.siginfo_bytes).ok()?;
+            let _ = vm.write_user_bytes(built.return_slot_va, &0u64.to_le_bytes());
+        }
+        proc.signals.lock().set_blocked_mask(built.next_blocked_mask);
+        return Some(built.entry_ctx);
+    }
+
     let cr3 = proc.cr3_phys();
     let gs_now = saved_ctx.user_gs_base;
     let prev_mask = {
         let mut sigs = proc.signals.lock();
         let pm = sigs.blocked_mask;
-        let next_mask = pm | act.sa_mask | sig_bit(signo);
-        sigs.set_blocked_mask(next_mask);
+        sigs.set_blocked_mask(pm | act.sa_mask | sig_bit(signo));
         pm
     };
-    let uctx_bytes = UContextWire {
-        ctx: saved_ctx,
-        prev_blocked_mask: prev_mask,
-    }
-    .encode();
-    let uctx_va = (saved_ctx
-        .rsp
-        .saturating_sub((UContextWire::SIZE as u64) + 256))
-        & !0xFu64;
+    let uctx_bytes = UContextWire { ctx: saved_ctx, prev_blocked_mask: prev_mask }.encode();
+    let uctx_va = (saved_ctx.rsp.saturating_sub((UContextWire::SIZE as u64) + 256)) & !0xFu64;
     let siginfo_va = (uctx_va.saturating_sub(112)) & !0xFu64;
     let sig_rsp = (siginfo_va.saturating_sub(16)) & !0xFu64;
-
     let mut siginfo = [0u8; 104];
     siginfo[0..4].copy_from_slice(&(signo as i32).to_le_bytes());
-
     {
         let mut vm = proc.task.vm.lock();
         if vm.write_user_bytes(uctx_va, &uctx_bytes).is_err() {
@@ -47,33 +79,11 @@ pub(crate) fn build_ring3_signal_handler_context(
         }
         let _ = vm.write_user_bytes(siginfo_va, &siginfo);
     }
-
-    let is_native = proc.task.is_single_user_null_bootstrap();
-    if is_native && act.tramp_rip != 0 {
-        let mut sig_ctx = SavedRing3Context::new_entry(
-            act.tramp_rip,
-            sig_rsp - 8,
-            act.handler_rip,
-            cr3,
-        );
-        sig_ctx.rsi = 1; // UC_TRAD
-        sig_ctx.rdx = signo as u64;
-        sig_ctx.rcx = siginfo_va;
-        sig_ctx.r8 = uctx_va;
-        sig_ctx.user_gs_base = gs_now;
-        Some(sig_ctx)
-    } else {
-        let mut sig_ctx = SavedRing3Context::new_entry(
-            act.handler_rip,
-            sig_rsp - 8,
-            signo as u64,
-            cr3,
-        );
-        sig_ctx.rsi = uctx_va;
-        sig_ctx.rdx = siginfo_va;
-        sig_ctx.user_gs_base = gs_now;
-        Some(sig_ctx)
-    }
+    let mut sig_ctx = SavedRing3Context::new_entry(act.handler_rip, sig_rsp - 8, signo as u64, cr3);
+    sig_ctx.rsi = uctx_va;
+    sig_ctx.rdx = siginfo_va;
+    sig_ctx.user_gs_base = gs_now;
+    Some(sig_ctx)
 }
 
 /// Hardware IDT user-mode exception callback (`CS & 3 == 3`): converts `#DE`/`#UD`/`#GP`/`#PF`
@@ -94,14 +104,15 @@ pub(super) fn preempt_user_exception_bridge(
     if cur >= sched.tasks.len() {
         return UserExceptionAction::Unhandled;
     }
+    let cur_tid = sched.tasks[cur].tid;
     let proc = Arc::clone(&sched.tasks[cur].proc);
     let _ = proc.signals.lock().post_signal(signo);
-    let disp = proc.signals.lock().take_next_disposition();
+    let disp = proc.signals.lock().take_next_disposition_for_thread(proc.pid, cur_tid);
 
     if let Some(SignalDisposition::InvokeHandler { sig, action }) = disp {
-        if let Some(mut sig_ctx) =
-            build_ring3_signal_handler_context(&proc, sig, &action, *interrupted_ctx)
-        {
+        if let Some(mut sig_ctx) = build_ring3_signal_handler_context_for_thread(
+            &proc, cur_tid, sig, &action, vector as u16, error_code as u32, fault_addr, 1, *interrupted_ctx,
+        ) {
             sig_ctx.rflags |= 0x200;
             sched.tasks[cur].ctx = sig_ctx;
             return UserExceptionAction::SwitchTo(sig_ctx);
@@ -185,16 +196,21 @@ pub(super) fn deliver_pending_signal_or_eintr(
     proc: &Arc<BsdProcess>,
     frame: &SyscallFrame,
 ) -> SyscallAction {
-    let disp_opt = proc.signals.lock().take_next_disposition();
+    let cur_tid = GLOBAL_PREEMPT_SCHED
+        .lock()
+        .as_ref()
+        .and_then(|s| s.tasks.get(s.active_idx()).map(|t| t.tid))
+        .unwrap_or_else(|| proc.main_tid());
+    let disp_opt = proc.signals.lock().take_next_disposition_for_thread(proc.pid, cur_tid);
     match disp_opt {
         Some(SignalDisposition::InvokeHandler { sig, action }) => {
             let gs_now = current_syscall_user_gs_base();
             let mut saved_ctx =
                 frame.to_saved_ring3_context(Errno::Eintr.code() as u64, proc.cr3_phys(), gs_now);
             saved_ctx.rflags |= 1u64;
-            if let Some(mut sig_ctx) =
-                build_ring3_signal_handler_context(proc, sig, &action, saved_ctx)
-            {
+            if let Some(mut sig_ctx) = build_ring3_signal_handler_context_for_thread(
+                proc, cur_tid, sig, &action, 0, 0, 0, 0, saved_ctx,
+            ) {
                 sig_ctx.rflags |= 0x200;
                 return SyscallAction::SwitchToRing3Context(sig_ctx);
             }
@@ -565,7 +581,7 @@ pub(super) fn handle_mach_semaphore_trap(num: u32, frame: &SyscallFrame) -> Sysc
 }
 
 pub(super) fn handle_preempt_sigsuspend_syscall(frame: &SyscallFrame) -> SyscallAction {
-    let proc = {
+    let (proc, cur_tid) = {
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
         let Some(sched) = g.as_mut() else {
             return SyscallAction::ReturnBsdError(Errno::Eintr.code());
@@ -573,22 +589,20 @@ pub(super) fn handle_preempt_sigsuspend_syscall(frame: &SyscallFrame) -> Syscall
         sched.stats.bsd_syscalls += 1;
         let cur = sched.active_idx();
         sched.tasks[cur].syscalls_made += 1;
+        let tid = sched.tasks[cur].tid;
         let p = Arc::clone(&sched.tasks[cur].proc);
         let _ = sched.pump_process_workqueues(&p);
-        p
+        (p, tid)
     };
     let temp_mask = frame.arg0_rdi as u32;
     let (saved_mask, has_sig) = {
         let mut sigs = proc.signals.lock();
         let prev = sigs.blocked_mask;
         let (eff_temp, _) = proc.vfs.phase23.adjtime_sigsuspend.evaluate_sigsuspend_raw(
-            proc.pid,
-            prev,
-            temp_mask,
-            sigs.pending_mask,
+            proc.pid, prev, temp_mask, sigs.pending_mask,
         );
         sigs.set_blocked_mask(eff_temp);
-        (prev, sigs.has_deliverable_signal())
+        (prev, sigs.has_deliverable_for_thread(proc.pid, cur_tid))
     };
     if has_sig {
         let act = deliver_pending_signal_or_eintr(&proc, frame);

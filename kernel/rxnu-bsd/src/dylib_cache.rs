@@ -43,6 +43,8 @@ pub fn is_cacheable_immutable_hfs_path(norm_path: &str) -> bool {
         || norm_path.starts_with("/usr/bin/")
         || norm_path.starts_with("/usr/sbin/")
         || norm_path.starts_with("/usr/libexec/")
+        || norm_path.starts_with("/System/Installation/")
+        || norm_path.starts_with("/usr/local/")
 }
 
 pub fn lookup_cached_hfs_entry(hfs_vol_key: usize, norm_path: &str) -> Option<VfsEntry> {

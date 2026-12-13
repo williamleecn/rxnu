@@ -1,0 +1,1212 @@
+#!/usr/bin/env python3
+"""Automated QEMU QMP Framebuffer Capture & WindowServer / Recovery Springboard Pixel Verifier.
+
+Connects to a running QEMU QMP Unix domain socket (or analyzes an offline PPM/PNG frame),
+captures multi-head graphic scanouts (`AppleGOPFramebuffer@0` on `-vga std` / `console[0]`
+and `VirtIO-GPU 2D` on `vgpu0` / `console[1]`) via QMP `screendump` (PPM -> PNG via Pillow),
+computes full-frame, top menu-bar (`y in 0..32`), and center window (`x in 240..1040,
+y in 120..680`) pixel/luminance/contrast/edge-density metrics, optionally injects QMP
+`input-send-event` mouse movements to measure live cursor-region diffs across consecutive
+frames, and enforces `--assert-nonblank`, `--assert-gui-window`, and `--assert-cursor-move`
+CI verification gates.
+
+QEMU 7.2+ Multi-Head `screendump` Ground Truth (with `-display none`):
+  - `/backend/console[0]` binds `-vga std` (`00:01.0` `1234:1111`, `BAR0 = 0xc000_0000`
+    UEFI GOP `AppleGOPFramebuffer@0`). Because `-vga std` creates an unattached QDev with
+    an empty `id` (`""`), QMP `screendump` with `"device": "VGA"` fails with
+    `Device 'VGA' not found`; omitting `"device"` (or passing `--device VGA` / `--device gop`
+    in this tool, which automatically resolves `/backend/console[0]`) captures `console[0]`
+    cleanly. If QEMU was launched with `-vga none -device VGA,id=vga0`, this tool detects
+    `vga0` via QOM and addresses `"device": "vga0"`.
+  - `/backend/console[1]` binds `virtio-gpu-pci` (`1af4:1050` `VirtIO-GPU 2D`). To capture
+    `console[1]` via QMP `screendump`, QEMU must attach `id=vgpu0` on the device flag
+    (`-device virtio-gpu-pci,id=vgpu0,...`), enabling `{"device": "vgpu0", "head": 0}`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import time
+from typing import Any
+
+from PIL import Image
+
+
+EXIT_OK = 0
+EXIT_RUNTIME_ERROR = 1
+EXIT_ASSERTION_FAILED = 2
+
+DEFAULT_WIDTH = 1280
+DEFAULT_HEIGHT = 800
+MENUBAR_Y0 = 0
+MENUBAR_Y1 = 32
+CENTER_X0 = 240
+CENTER_X1 = 1040
+CENTER_Y0 = 120
+CENTER_Y1 = 680
+TABLET_ABS_MAX = 32767
+
+
+class QmpError(RuntimeError):
+    """Raised when QMP socket communication or a QMP command fails."""
+
+
+class QmpSession:
+    """Minimal standard-library QMP Unix domain socket client."""
+
+    def __init__(self, sock_path: str | Path, timeout_sec: float = 10.0) -> None:
+        self.sock_path = str(sock_path)
+        self.timeout_sec = timeout_sec
+        self._sock: socket.socket | None = None
+        self._fp: Any = None
+        self.greeting: dict[str, Any] = {}
+        self.events: list[dict[str, Any]] = []
+
+    def __enter__(self) -> "QmpSession":
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def connect(self) -> dict[str, Any]:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout_sec)
+        try:
+            sock.connect(self.sock_path)
+        except OSError as exc:
+            sock.close()
+            raise QmpError(f"Failed to connect to QMP socket {self.sock_path!r}: {exc}") from exc
+        self._sock = sock
+        self._fp = sock.makefile("rw", encoding="utf-8", buffering=1)
+        line = self._fp.readline()
+        if not line:
+            raise QmpError(f"Empty QMP greeting from {self.sock_path!r}")
+        self.greeting = json.loads(line)
+        if "QMP" not in self.greeting:
+            raise QmpError(f"Invalid QMP greeting: {self.greeting!r}")
+        self.execute("qmp_capabilities")
+        return self.greeting
+
+    def close(self) -> None:
+        if self._fp is not None:
+            try:
+                self._fp.close()
+            except OSError:
+                pass
+            self._fp = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def execute(self, command: str, arguments: dict[str, Any] | None = None) -> Any:
+        if self._fp is None:
+            raise QmpError("QMP session is not connected")
+        payload: dict[str, Any] = {"execute": command}
+        if arguments:
+            payload["arguments"] = arguments
+        self._fp.write(json.dumps(payload) + "\n")
+        self._fp.flush()
+        while True:
+            line = self._fp.readline()
+            if not line:
+                raise QmpError(f"EOF waiting for QMP reply to {command!r}")
+            msg = json.loads(line)
+            if "event" in msg:
+                self.events.append(msg)
+                continue
+            if "error" in msg:
+                err = msg["error"]
+                raise QmpError(
+                    f"QMP command {command!r} ({arguments or {}}) failed: "
+                    f"{err.get('class', 'Error')}: {err.get('desc', err)}"
+                )
+            return msg.get("return")
+
+
+def discover_qom_consoles(qmp: QmpSession) -> list[dict[str, Any]]:
+    """Introspects `/backend/console[*]` and QOM containers to map graphic heads."""
+    type_by_qom_path: dict[str, str] = {}
+    qdev_id_by_qom_path: dict[str, str | None] = {}
+
+    for container in ("/machine/peripheral", "/machine/peripheral-anon", "/machine/unattached"):
+        try:
+            entries = qmp.execute("qom-list", {"path": container}) or []
+        except QmpError:
+            continue
+        for entry in entries:
+            name = entry.get("name", "")
+            raw_type = entry.get("type", "")
+            if not raw_type.startswith("child<") or not raw_type.endswith(">"):
+                continue
+            child_type = raw_type[len("child<") : -1]
+            full_path = f"{container}/{name}"
+            type_by_qom_path[full_path] = child_type
+            if container == "/machine/peripheral":
+                qdev_id_by_qom_path[full_path] = name
+            else:
+                qdev_id_by_qom_path[full_path] = None
+
+    consoles: list[dict[str, Any]] = []
+    try:
+        backend_entries = qmp.execute("qom-list", {"path": "/backend"}) or []
+    except QmpError:
+        return consoles
+
+    console_names = sorted(
+        (
+            e["name"]
+            for e in backend_entries
+            if e.get("name", "").startswith("console[") and "qemu-console" in e.get("type", "")
+        ),
+        key=lambda n: int(n[len("console[") : -1]),
+    )
+    for cname in console_names:
+        cpath = f"/backend/{cname}"
+        idx = int(cname[len("console[") : -1])
+        try:
+            dev_qom = qmp.execute("qom-get", {"path": cpath, "property": "device"}) or ""
+            head = int(qmp.execute("qom-get", {"path": cpath, "property": "head"}) or 0)
+        except QmpError:
+            continue
+        if not dev_qom:
+            continue
+        dev_type = type_by_qom_path.get(dev_qom, "unknown")
+        qdev_id = qdev_id_by_qom_path.get(dev_qom)
+        role = "other"
+        low_type = dev_type.lower()
+        if low_type in ("vga", "bochs-display", "secondary-vga"):
+            role = "gop_vga"
+        elif "virtio-gpu" in low_type:
+            role = "virtio_gpu"
+        consoles.append(
+            {
+                "console_index": idx,
+                "console_qom": cpath,
+                "device_qom": dev_qom,
+                "device_type": dev_type,
+                "qdev_id": qdev_id,
+                "head": head,
+                "role": role,
+            }
+        )
+    return consoles
+
+
+def resolve_screendump_target(
+    requested_device: str,
+    requested_head: int,
+    consoles: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolves user `--device` (`gop`/`VGA`/`vgpu0`/<qdev_id>) into QMP `screendump` arguments."""
+    norm = requested_device.strip()
+    low = norm.lower()
+
+    if low in ("gop", "vga", "default", "console0", "applegop"):
+        gop_matches = [c for c in consoles if c["role"] == "gop_vga"]
+        chosen = gop_matches[0] if gop_matches else (consoles[0] if consoles else None)
+        if chosen and chosen.get("qdev_id"):
+            return (
+                {"device": chosen["qdev_id"], "head": requested_head},
+                {**chosen, "capture_method": f"qmp_screendump_device:{chosen['qdev_id']}"},
+            )
+        if chosen and chosen["console_index"] != 0:
+            raise QmpError(
+                f"GOP/VGA console is at console[{chosen['console_index']}] ({chosen['device_qom']}) "
+                "without an explicit QDev id; pass `-vga none -device VGA,id=vga0` to address it."
+            )
+        meta = chosen or {
+            "console_index": 0,
+            "device_qom": "/backend/console[0]",
+            "device_type": "VGA",
+            "qdev_id": None,
+            "head": requested_head,
+            "role": "gop_vga",
+        }
+        return (
+            {},
+            {**meta, "capture_method": "qmp_screendump_default_console0"},
+        )
+
+    if low in ("vgpu", "vgpu0", "virtio-gpu", "virtio-gpu-pci"):
+        vgpu_matches = [c for c in consoles if c["role"] == "virtio_gpu"]
+        if vgpu_matches:
+            chosen = vgpu_matches[0]
+            if chosen.get("qdev_id"):
+                return (
+                    {"device": chosen["qdev_id"], "head": requested_head},
+                    {**chosen, "capture_method": f"qmp_screendump_device:{chosen['qdev_id']}"},
+                )
+            if chosen["console_index"] == 0:
+                return (
+                    {},
+                    {**chosen, "capture_method": "qmp_screendump_default_console0"},
+                )
+            raise QmpError(
+                f"VirtIO-GPU is bound to console[{chosen['console_index']}] at {chosen['device_qom']} "
+                "with no QDev `id` (`-device virtio-gpu-pci,...` was launched anonymously). "
+                "Add `id=vgpu0` (`-device virtio-gpu-pci,id=vgpu0,...`) so QMP `screendump` can "
+                "capture VirtIO-GPU scanout alongside `-vga std`."
+            )
+        target_id = "vgpu0" if low in ("vgpu", "virtio-gpu", "virtio-gpu-pci") else norm
+        return (
+            {"device": target_id, "head": requested_head},
+            {
+                "console_index": None,
+                "device_qom": f"/machine/peripheral/{target_id}",
+                "device_type": "virtio-gpu-pci",
+                "qdev_id": target_id,
+                "head": requested_head,
+                "role": "virtio_gpu",
+                "capture_method": f"qmp_screendump_device:{target_id}",
+            },
+        )
+
+    return (
+        {"device": norm, "head": requested_head},
+        {
+            "console_index": None,
+            "device_qom": f"/machine/peripheral/{norm}",
+            "device_type": "custom",
+            "qdev_id": norm,
+            "head": requested_head,
+            "role": "custom",
+            "capture_method": f"qmp_screendump_device:{norm}",
+        },
+    )
+
+
+def capture_qmp_frame_to_png(
+    qmp: QmpSession,
+    out_png: Path,
+    device: str = "gop",
+    head: int = 0,
+    keep_ppm: Path | None = None,
+    consoles: list[dict[str, Any]] | None = None,
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Captures a frame via QMP `screendump` (PPM) and converts it to PNG."""
+    if consoles is None:
+        consoles = discover_qom_consoles(qmp)
+    qmp_extra, target_meta = resolve_screendump_target(device, head, consoles)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    temp_ppm_fd = None
+    temp_ppm_path: Path | None = None
+    try:
+        if keep_ppm is not None:
+            keep_ppm.parent.mkdir(parents=True, exist_ok=True)
+            ppm_path = keep_ppm.resolve()
+        else:
+            temp_ppm_fd, raw_tmp = tempfile.mkstemp(prefix="rxnu_qmp_fb_", suffix=".ppm")
+            os.close(temp_ppm_fd)
+            temp_ppm_fd = None
+            temp_ppm_path = Path(raw_tmp)
+            ppm_path = temp_ppm_path
+
+        args: dict[str, Any] = {"filename": str(ppm_path), **qmp_extra}
+        qmp.execute("screendump", args)
+        for _ in range(25):
+            if ppm_path.exists() and ppm_path.stat().st_size > 32:
+                break
+            time.sleep(0.02)
+        if not ppm_path.exists() or ppm_path.stat().st_size == 0:
+            raise QmpError(f"QMP screendump did not materialize PPM file at {ppm_path}")
+
+        with Image.open(ppm_path) as raw_im:
+            rgb_im = raw_im.convert("RGB")
+            rgb_im.load()
+        rgb_im.save(out_png, format="PNG")
+        png_sha256 = hashlib.sha256(out_png.read_bytes()).hexdigest()
+        meta = {
+            **target_meta,
+            "out_png": str(out_png),
+            "png_bytes": out_png.stat().st_size,
+            "png_sha256": png_sha256,
+        }
+        if keep_ppm is not None:
+            meta["ppm_path"] = str(ppm_path)
+        return rgb_im, meta
+    finally:
+        if temp_ppm_path is not None and temp_ppm_path.exists():
+            try:
+                temp_ppm_path.unlink()
+            except OSError:
+                pass
+
+
+def capture_gop_pmemsave_to_png(
+    qmp: QmpSession,
+    out_png: Path,
+    vram_phys: int = 0xC0000000,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Dumps raw `width x height x 32bpp` BGRX physical GOP VRAM via QMP `pmemsave` into PNG."""
+    byte_len = width * height * 4
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_path_str = tempfile.mkstemp(prefix="rxnu_gop_vram_", suffix=".bin")
+    os.close(fd)
+    raw_path = Path(raw_path_str)
+    try:
+        qmp.execute(
+            "pmemsave",
+            {"val": int(vram_phys), "size": int(byte_len), "filename": str(raw_path)},
+        )
+        raw = raw_path.read_bytes()
+        if len(raw) < byte_len:
+            raise QmpError(
+                f"QMP pmemsave at 0x{vram_phys:x} returned {len(raw)} bytes, expected {byte_len}"
+            )
+        rgb_im = Image.frombytes("RGB", (width, height), raw[:byte_len], "raw", "BGRX")
+        rgb_im.save(out_png, format="PNG")
+        png_sha256 = hashlib.sha256(out_png.read_bytes()).hexdigest()
+        return (
+            rgb_im,
+            {
+                "capture_method": f"qmp_pmemsave_bgrx:0x{vram_phys:x}",
+                "vram_phys": f"0x{vram_phys:08x}",
+                "out_png": str(out_png),
+                "png_bytes": out_png.stat().st_size,
+                "png_sha256": png_sha256,
+            },
+        )
+    finally:
+        if raw_path.exists():
+            try:
+                raw_path.unlink()
+            except OSError:
+                pass
+
+
+def send_qmp_pointer_move(
+    qmp: QmpSession,
+    mode: str = "both",
+    rel_dx: int = 48,
+    rel_dy: int = 32,
+    abs_x_px: int = 720,
+    abs_y_px: int = 440,
+    screen_w: int = DEFAULT_WIDTH,
+    screen_h: int = DEFAULT_HEIGHT,
+) -> dict[str, Any]:
+    """Injects pointer motion via QMP `input-send-event` (`abs` 0..32767 and/or `rel` dx/dy)."""
+    scaled_x = int(round(max(0, min(screen_w - 1, abs_x_px)) * TABLET_ABS_MAX / max(1, screen_w - 1)))
+    scaled_y = int(round(max(0, min(screen_h - 1, abs_y_px)) * TABLET_ABS_MAX / max(1, screen_h - 1)))
+
+    sent_batches: list[str] = []
+    if mode in ("abs", "both"):
+        qmp.execute(
+            "input-send-event",
+            {
+                "events": [
+                    {"type": "abs", "data": {"axis": "x", "value": scaled_x}},
+                    {"type": "abs", "data": {"axis": "y", "value": scaled_y}},
+                ]
+            },
+        )
+        sent_batches.append("abs")
+    if mode in ("rel", "both"):
+        qmp.execute(
+            "input-send-event",
+            {
+                "events": [
+                    {"type": "rel", "data": {"axis": "x", "value": int(rel_dx)}},
+                    {"type": "rel", "data": {"axis": "y", "value": int(rel_dy)}},
+                ]
+            },
+        )
+        sent_batches.append("rel")
+    return {
+        "mode": mode,
+        "sent_batches": sent_batches,
+        "abs_target_px": [abs_x_px, abs_y_px],
+        "abs_scaled_32767": [scaled_x, scaled_y],
+        "rel_delta_px": [rel_dx, rel_dy],
+    }
+
+
+def _luminance(r: int, g: int, b: int) -> float:
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
+def _region_stats(
+    im: Image.Image,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    edge_l1_threshold: int = 36,
+    strong_edge_l1_threshold: int = 96,
+) -> dict[str, Any]:
+    w, h = im.size
+    rx0 = max(0, min(w, x0))
+    ry0 = max(0, min(h, y0))
+    rx1 = max(rx0, min(w, x1))
+    ry1 = max(ry0, min(h, y1))
+    rw = rx1 - rx0
+    rh = ry1 - ry0
+    total = rw * rh
+    if total == 0:
+        return {
+            "bounds": [rx0, ry0, rx1, ry1],
+            "pixels": 0,
+            "non_black_pct": 0.0,
+            "unique_colors": 0,
+            "dominant_color_rgb": [0, 0, 0],
+            "dominant_color_pct": 100.0,
+            "mean_rgb": [0.0, 0.0, 0.0],
+            "mean_luminance": 0.0,
+            "luminance_stddev": 0.0,
+            "p95_p05_luminance_span": 0.0,
+            "edge_density_pct": 0.0,
+            "strong_edge_density_pct": 0.0,
+        }
+
+    crop = im.crop((rx0, ry0, rx1, ry1))
+    raw = crop.tobytes()
+    color_counts: Counter[tuple[int, int, int]] = Counter()
+    lum_hist = [0] * 256
+    non_black = 0
+    sum_r = 0
+    sum_g = 0
+    sum_b = 0
+    sum_lum = 0.0
+    sum_lum_sq = 0.0
+
+    for idx in range(0, len(raw), 3):
+        r = raw[idx]
+        g = raw[idx + 1]
+        b = raw[idx + 2]
+        rgb = (r, g, b)
+        color_counts[rgb] += 1
+        if r != 0 or g != 0 or b != 0:
+            non_black += 1
+        sum_r += r
+        sum_g += g
+        sum_b += b
+        lum = _luminance(r, g, b)
+        sum_lum += lum
+        sum_lum_sq += lum * lum
+        lum_bin = max(0, min(255, int(round(lum))))
+        lum_hist[lum_bin] += 1
+
+    mean_lum = sum_lum / total
+    variance = max(0.0, (sum_lum_sq / total) - (mean_lum * mean_lum))
+    std_lum = math.sqrt(variance)
+
+    def percentile_from_hist(pct: float) -> int:
+        target = total * pct
+        acc = 0
+        for bucket, cnt in enumerate(lum_hist):
+            acc += cnt
+            if acc >= target:
+                return bucket
+        return 255
+
+    p05 = percentile_from_hist(0.05)
+    p95 = percentile_from_hist(0.95)
+    dom_rgb, dom_cnt = color_counts.most_common(1)[0]
+
+    edge_pixels = 0
+    strong_edge_pixels = 0
+    interior_total = max(0, (rw - 1) * (rh - 1))
+    row_stride = rw * 3
+    if interior_total > 0:
+        for y in range(rh - 1):
+            base_row = y * row_stride
+            next_row = base_row + row_stride
+            for x in range(rw - 1):
+                p = base_row + x * 3
+                pr = p + 3
+                pd = next_row + x * 3
+                r0, g0, b0 = raw[p], raw[p + 1], raw[p + 2]
+                dx = abs(r0 - raw[pr]) + abs(g0 - raw[pr + 1]) + abs(b0 - raw[pr + 2])
+                dy = abs(r0 - raw[pd]) + abs(g0 - raw[pd + 1]) + abs(b0 - raw[pd + 2])
+                grad = dx if dx >= dy else dy
+                if grad >= edge_l1_threshold:
+                    edge_pixels += 1
+                    if grad >= strong_edge_l1_threshold:
+                        strong_edge_pixels += 1
+
+    edge_pct = (100.0 * edge_pixels / interior_total) if interior_total else 0.0
+    strong_edge_pct = (100.0 * strong_edge_pixels / interior_total) if interior_total else 0.0
+
+    return {
+        "bounds": [rx0, ry0, rx1, ry1],
+        "pixels": total,
+        "non_black_pixels": non_black,
+        "non_black_pct": round(100.0 * non_black / total, 4),
+        "unique_colors": len(color_counts),
+        "dominant_color_rgb": list(dom_rgb),
+        "dominant_color_pct": round(100.0 * dom_cnt / total, 4),
+        "mean_rgb": [
+            round(sum_r / total, 2),
+            round(sum_g / total, 2),
+            round(sum_b / total, 2),
+        ],
+        "mean_luminance": round(mean_lum, 3),
+        "luminance_stddev": round(std_lum, 3),
+        "p05_luminance": p05,
+        "p95_luminance": p95,
+        "p95_p05_luminance_span": p95 - p05,
+        "edge_pixels": edge_pixels,
+        "edge_density_pct": round(edge_pct, 4),
+        "strong_edge_density_pct": round(strong_edge_pct, 4),
+    }
+
+
+def _menubar_border_gradient(im: Image.Image, bar_y1: int = MENUBAR_Y1) -> float:
+    """Computes max horizontal-row vertical RGB transition near the bottom of the menu bar."""
+    w, h = im.size
+    if w == 0 or h <= bar_y1 + 2:
+        return 0.0
+    raw = im.tobytes()
+    stride = w * 3
+    best = 0.0
+    for y in range(max(1, bar_y1 - 10), min(h - 1, bar_y1 + 4)):
+        r_top = (y - 1) * stride
+        r_bot = y * stride
+        diff_sum = 0
+        for x in range(0, stride, 3):
+            diff_sum += (
+                abs(raw[r_top + x] - raw[r_bot + x])
+                + abs(raw[r_top + x + 1] - raw[r_bot + x + 1])
+                + abs(raw[r_top + x + 2] - raw[r_bot + x + 2])
+            )
+        avg_l1 = diff_sum / w
+        if avg_l1 > best:
+            best = avg_l1
+    return round(best, 3)
+
+
+def analyze_framebuffer_image(
+    im: Image.Image,
+    expected_width: int = DEFAULT_WIDTH,
+    expected_height: int = DEFAULT_HEIGHT,
+) -> dict[str, Any]:
+    """Computes full-frame, top menu-bar, and center window pixel metrics on an RGB image."""
+    rgb = im.convert("RGB")
+    w, h = rgb.size
+    raw = rgb.tobytes()
+    total_pixels = w * h
+    rgb_sha256 = hashlib.sha256(raw).hexdigest()
+
+    color_counts: Counter[tuple[int, int, int]] = Counter()
+    non_black = 0
+    non_near_black = 0
+    sum_lum = 0.0
+    sum_lum_sq = 0.0
+
+    for idx in range(0, len(raw), 3):
+        r = raw[idx]
+        g = raw[idx + 1]
+        b = raw[idx + 2]
+        color_counts[(r, g, b)] += 1
+        if r != 0 or g != 0 or b != 0:
+            non_black += 1
+            if r > 4 or g > 4 or b > 4:
+                non_near_black += 1
+        lum = _luminance(r, g, b)
+        sum_lum += lum
+        sum_lum_sq += lum * lum
+
+    mean_lum = (sum_lum / total_pixels) if total_pixels else 0.0
+    std_lum = (
+        math.sqrt(max(0.0, (sum_lum_sq / total_pixels) - (mean_lum * mean_lum)))
+        if total_pixels
+        else 0.0
+    )
+    dom_rgb, dom_cnt = color_counts.most_common(1)[0] if color_counts else ((0, 0, 0), 0)
+    non_black_pct = (100.0 * non_black / total_pixels) if total_pixels else 0.0
+    non_near_black_pct = (100.0 * non_near_black / total_pixels) if total_pixels else 0.0
+    unique_colors = len(color_counts)
+
+    menubar = _region_stats(rgb, 0, MENUBAR_Y0, w, min(h, MENUBAR_Y1))
+    menubar["boundary_vertical_l1_max"] = _menubar_border_gradient(rgb, MENUBAR_Y1)
+
+    cx0 = CENTER_X0 if w >= DEFAULT_WIDTH else int(round(w * (CENTER_X0 / DEFAULT_WIDTH)))
+    cx1 = CENTER_X1 if w >= DEFAULT_WIDTH else int(round(w * (CENTER_X1 / DEFAULT_WIDTH)))
+    cy0 = CENTER_Y0 if h >= DEFAULT_HEIGHT else int(round(h * (CENTER_Y0 / DEFAULT_HEIGHT)))
+    cy1 = CENTER_Y1 if h >= DEFAULT_HEIGHT else int(round(h * (CENTER_Y1 / DEFAULT_HEIGHT)))
+    center = _region_stats(rgb, cx0, cy0, cx1, cy1)
+
+    if non_black == 0 or unique_colors <= 1 and dom_rgb == (0, 0, 0):
+        classification = "blank"
+    elif unique_colors == 1 or (center["dominant_color_pct"] > 99.8 and menubar["unique_colors"] == 1):
+        classification = "solid_fill"
+    elif dom_rgb == (0, 0, 0) and (
+        (100.0 * dom_cnt / max(1, total_pixels)) >= 90.0
+        or ((100.0 * dom_cnt / max(1, total_pixels)) >= 82.0 and unique_colors <= 16)
+    ):
+        classification = "text_console_or_splash"
+    elif (
+        unique_colors >= 16
+        and center["dominant_color_pct"] <= 99.2
+        and center["luminance_stddev"] >= 6.0
+        and center["edge_density_pct"] >= 0.15
+        and non_black_pct >= 5.0
+    ):
+        classification = "gui_window"
+    else:
+        classification = "partial_or_splash_graphic"
+
+    return {
+        "width": w,
+        "height": h,
+        "total_pixels": total_pixels,
+        "expected_size": [expected_width, expected_height],
+        "expected_resolution_match": (w == expected_width and h == expected_height),
+        "rgb_sha256": rgb_sha256,
+        "non_black_pixels": non_black,
+        "non_black_pct": round(non_black_pct, 4),
+        "non_near_black_pct": round(non_near_black_pct, 4),
+        "unique_colors": unique_colors,
+        "dominant_bg_rgb": list(dom_rgb),
+        "dominant_bg_pct": round(100.0 * dom_cnt / max(1, total_pixels), 4),
+        "mean_luminance": round(mean_lum, 3),
+        "luminance_stddev": round(std_lum, 3),
+        "menubar_region": menubar,
+        "center_window_region": center,
+        "classification": classification,
+    }
+
+
+def compute_cursor_frame_diff(
+    before_im: Image.Image,
+    after_im: Image.Image,
+    channel_threshold: int = 6,
+) -> dict[str, Any]:
+    """Computes pixel difference & bounding box between two consecutive frames."""
+    a = before_im.convert("RGB")
+    b = after_im.convert("RGB")
+    if a.size != b.size:
+        return {
+            "comparable": False,
+            "reason": f"Frame size changed from {a.size} to {b.size}",
+            "changed_pixels": 0,
+            "changed_pct": 0.0,
+            "cursor_moved_ok": False,
+        }
+
+    w, h = a.size
+    raw_a = a.tobytes()
+    raw_b = b.tobytes()
+    total = w * h
+
+    changed = 0
+    max_delta = 0
+    min_x, min_y = w, h
+    max_x, max_y = -1, -1
+
+    for p_idx in range(total):
+        off = p_idx * 3
+        dr = abs(raw_a[off] - raw_b[off])
+        dg = abs(raw_a[off + 1] - raw_b[off + 1])
+        db = abs(raw_a[off + 2] - raw_b[off + 2])
+        m = max(dr, dg, db)
+        if m > max_delta:
+            max_delta = m
+        if m >= channel_threshold:
+            changed += 1
+            y, x = divmod(p_idx, w)
+            if x < min_x:
+                min_x = x
+            if x > max_x:
+                max_x = x
+            if y < min_y:
+                min_y = y
+            if y > max_y:
+                max_y = y
+
+    bbox = [min_x, min_y, max_x + 1, max_y + 1] if changed > 0 else None
+    bbox_area = ((max_x - min_x + 1) * (max_y - min_y + 1)) if changed > 0 else 0
+    return {
+        "comparable": True,
+        "before_rgb_sha256": hashlib.sha256(raw_a).hexdigest(),
+        "after_rgb_sha256": hashlib.sha256(raw_b).hexdigest(),
+        "changed_pixels": changed,
+        "changed_pct": round(100.0 * changed / max(1, total), 4),
+        "max_channel_delta": max_delta,
+        "diff_bbox": bbox,
+        "diff_bbox_area": bbox_area,
+        "cursor_moved_ok": changed > 0,
+    }
+
+
+def evaluate_gates(
+    metrics: dict[str, Any],
+    cursor_diff: dict[str, Any] | None,
+    args: argparse.Namespace,
+) -> tuple[bool, list[str]]:
+    """Evaluates `--assert-nonblank`, `--assert-gui-window`, and `--assert-cursor-move` gates."""
+    failures: list[str] = []
+
+    if (args.assert_nonblank or args.assert_gui_window) and not args.allow_any_size:
+        if not metrics["expected_resolution_match"]:
+            failures.append(
+                f"resolution {metrics['width']}x{metrics['height']} != expected "
+                f"{metrics['expected_size'][0]}x{metrics['expected_size'][1]}"
+            )
+
+    if args.assert_nonblank or args.assert_gui_window:
+        if metrics["non_black_pct"] < args.min_nonblack_pct:
+            failures.append(
+                f"non_black_pct {metrics['non_black_pct']:.4f}% < min {args.min_nonblack_pct:.4f}%"
+            )
+        if metrics["unique_colors"] < args.min_unique_colors:
+            failures.append(
+                f"unique_colors {metrics['unique_colors']} < min {args.min_unique_colors}"
+            )
+
+    if args.assert_gui_window:
+        center = metrics["center_window_region"]
+        if metrics["non_black_pct"] < args.min_gui_nonblack_pct:
+            failures.append(
+                f"gui non_black_pct {metrics['non_black_pct']:.4f}% < min {args.min_gui_nonblack_pct:.4f}%"
+            )
+        if metrics["unique_colors"] < args.min_gui_colors:
+            failures.append(
+                f"gui unique_colors {metrics['unique_colors']} < min {args.min_gui_colors}"
+            )
+        if center["dominant_color_pct"] > args.max_center_solid_pct:
+            failures.append(
+                f"center_window dominant_color_pct {center['dominant_color_pct']:.4f}% > "
+                f"max {args.max_center_solid_pct:.4f}% (solid fill detected)"
+            )
+        if center["luminance_stddev"] < args.min_center_contrast:
+            failures.append(
+                f"center_window luminance_stddev {center['luminance_stddev']:.3f} < "
+                f"min {args.min_center_contrast:.3f}"
+            )
+        if center["edge_density_pct"] < args.min_center_edge_pct:
+            failures.append(
+                f"center_window edge_density_pct {center['edge_density_pct']:.4f}% < "
+                f"min {args.min_center_edge_pct:.4f}%"
+            )
+
+    if args.assert_cursor_move:
+        if cursor_diff is None:
+            failures.append("--assert-cursor-move requested without --cursor-diff or --after-image")
+        elif not cursor_diff.get("cursor_moved_ok"):
+            failures.append("cursor_diff changed_pixels == 0 after QMP pointer motion")
+
+    return (len(failures) == 0, failures)
+
+
+def parse_size(spec: str) -> tuple[int, int]:
+    parts = spec.lower().split("x")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(f"Expected WIDTHxHEIGHT (e.g. 1280x800), got {spec!r}")
+    try:
+        w = int(parts[0])
+        h = int(parts[1])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid dimensions in {spec!r}") from exc
+    if w <= 0 or h <= 0:
+        raise argparse.ArgumentTypeError(f"Dimensions must be positive, got {spec!r}")
+    return (w, h)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description=(
+            "Capture QEMU multi-head framebuffers (`AppleGOPFramebuffer@0` VGA GOP & `vgpu0` "
+            "VirtIO-GPU) over QMP and verify rendered WindowServer / Recovery Springboard pixels."
+        )
+    )
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument(
+        "--qmp",
+        type=Path,
+        help="Path to QEMU QMP Unix domain socket (e.g. /tmp/rxnu_qmp.sock)",
+    )
+    src.add_argument(
+        "--input-image",
+        type=Path,
+        help="Analyze an existing PNG/PPM framebuffer dump offline without connecting to QMP",
+    )
+
+    p.add_argument(
+        "--after-image",
+        type=Path,
+        help="Optional second offline PNG/PPM frame for offline cursor-region diff testing",
+    )
+    p.add_argument(
+        "--device",
+        default="gop",
+        help=(
+            "QEMU graphic head to capture: 'gop'/'VGA' (default, console[0] AppleGOPFramebuffer@0), "
+            "'vgpu0' (console[1] VirtIO-GPU 2D, requires id=vgpu0 on virtio-gpu-pci), "
+            "'both' (captures both GOP and vgpu0), or an explicit QDev id"
+        ),
+    )
+    p.add_argument("--head", type=int, default=0, help="Graphic head index on device (default: 0)")
+    p.add_argument(
+        "--pmemsave-gop",
+        action="store_true",
+        help="Capture GOP framebuffer directly from physical VRAM (--vram-phys) via QMP pmemsave",
+    )
+    p.add_argument(
+        "--vram-phys",
+        type=lambda s: int(s, 0),
+        default=0xC0000000,
+        help="Physical address of UEFI GOP linear VRAM for --pmemsave-gop (default: 0xc0000000)",
+    )
+    p.add_argument(
+        "--out-png",
+        type=Path,
+        help="Output PNG path for the captured (or converted) primary frame",
+    )
+    p.add_argument(
+        "--keep-ppm",
+        type=Path,
+        help="Optional path to retain the raw QMP screendump PPM artifact",
+    )
+    p.add_argument(
+        "--json-out",
+        type=Path,
+        help="Optional path to write the structured JSON verification report",
+    )
+    p.add_argument(
+        "--qmp-timeout",
+        type=float,
+        default=10.0,
+        help="QMP socket timeout in seconds (default: 10.0)",
+    )
+
+    p.add_argument(
+        "--expected-size",
+        type=parse_size,
+        default=(DEFAULT_WIDTH, DEFAULT_HEIGHT),
+        help="Expected framebuffer WxH resolution (default: 1280x800)",
+    )
+    p.add_argument(
+        "--allow-any-size",
+        action="store_true",
+        help="Do not fail assertion gates when framebuffer size differs from --expected-size",
+    )
+
+    # Live cursor motion probe options
+    p.add_argument(
+        "--cursor-diff",
+        action="store_true",
+        help="Inject QMP input-send-event pointer motion and diff two consecutive frames",
+    )
+    p.add_argument(
+        "--cursor-input-mode",
+        choices=("both", "abs", "rel"),
+        default="both",
+        help="Pointer event type for --cursor-diff: 'abs' (tablet), 'rel' (mouse), or 'both'",
+    )
+    p.add_argument("--cursor-dx", type=int, default=48, help="Relative mouse dx for --cursor-diff")
+    p.add_argument("--cursor-dy", type=int, default=32, help="Relative mouse dy for --cursor-diff")
+    p.add_argument(
+        "--cursor-abs-x",
+        type=int,
+        default=720,
+        help="Target absolute screen X pixel (scaled to 0..32767) for --cursor-diff",
+    )
+    p.add_argument(
+        "--cursor-abs-y",
+        type=int,
+        default=440,
+        help="Target absolute screen Y pixel (scaled to 0..32767) for --cursor-diff",
+    )
+    p.add_argument(
+        "--cursor-settle-ms",
+        type=int,
+        default=250,
+        help="Milliseconds to wait after QMP input-send-event before second screendump (default: 250)",
+    )
+    p.add_argument(
+        "--out-after-png",
+        type=Path,
+        help="Optional PNG path for the post-pointer-move frame during --cursor-diff",
+    )
+
+    # Assertion gates & thresholds
+    p.add_argument(
+        "--assert-nonblank",
+        action="store_true",
+        help="Exit non-zero (code 2) if frame is blank / black",
+    )
+    p.add_argument(
+        "--assert-gui-window",
+        action="store_true",
+        help="Exit non-zero (code 2) unless frame exhibits rendered GUI window contrast & edges",
+    )
+    p.add_argument(
+        "--assert-cursor-move",
+        action="store_true",
+        help="Exit non-zero (code 2) unless cursor-diff detects pixel movement across frames",
+    )
+    p.add_argument("--min-nonblack-pct", type=float, default=0.5)
+    p.add_argument("--min-unique-colors", type=int, default=1)
+    p.add_argument("--min-gui-nonblack-pct", type=float, default=5.0)
+    p.add_argument("--min-gui-colors", type=int, default=16)
+    p.add_argument("--max-center-solid-pct", type=float, default=99.2)
+    p.add_argument("--min-center-contrast", type=float, default=6.0)
+    p.add_argument("--min-center-edge-pct", type=float, default=0.15)
+    return p
+
+
+def _format_human_summary(report: dict[str, Any]) -> str:
+    m = report["analysis"]
+    mb = m["menubar_region"]
+    cw = m["center_window_region"]
+    lines = [
+        (
+            f"[FB-VERIFY] status={'PASS' if report['passed'] else 'FAIL'} "
+            f"class={m['classification']} size={m['width']}x{m['height']} "
+            f"non_black={m['non_black_pct']:.2f}% unique_colors={m['unique_colors']} "
+            f"rgb_sha256={m['rgb_sha256'][:16]}..."
+        ),
+        (
+            f"[FB-MENUBAR y=0..32] mean_lum={mb['mean_luminance']:.2f} "
+            f"std_lum={mb['luminance_stddev']:.2f} colors={mb['unique_colors']} "
+            f"border_grad={mb['boundary_vertical_l1_max']:.2f}"
+        ),
+        (
+            f"[FB-CENTER x=240..1040,y=120..680] mean_lum={cw['mean_luminance']:.2f} "
+            f"contrast_std={cw['luminance_stddev']:.2f} edge_density={cw['edge_density_pct']:.3f}% "
+            f"dominant_fill={cw['dominant_color_pct']:.2f}% colors={cw['unique_colors']}"
+        ),
+    ]
+    if report.get("cursor_diff") is not None:
+        cd = report["cursor_diff"]
+        lines.append(
+            f"[FB-CURSOR-DIFF] moved={cd.get('cursor_moved_ok')} "
+            f"changed_pixels={cd.get('changed_pixels')} ({cd.get('changed_pct', 0.0):.4f}%) "
+            f"bbox={cd.get('diff_bbox')}"
+        )
+    if report["failures"]:
+        for fail in report["failures"]:
+            lines.append(f"[FB-GATE-FAIL] {fail}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    exp_w, exp_h = args.expected_size
+
+    secondary_heads: dict[str, Any] = {}
+    cursor_diff: dict[str, Any] | None = None
+    pointer_injection: dict[str, Any] | None = None
+    consoles: list[dict[str, Any]] = []
+
+    try:
+        if args.input_image is not None:
+            if not args.input_image.exists():
+                raise QmpError(f"Input image does not exist: {args.input_image}")
+            with Image.open(args.input_image) as src_im:
+                primary_im = src_im.convert("RGB")
+                primary_im.load()
+            capture_meta: dict[str, Any] = {
+                "capture_method": "offline_image",
+                "input_image": str(args.input_image),
+            }
+            if args.out_png is not None:
+                args.out_png.parent.mkdir(parents=True, exist_ok=True)
+                primary_im.save(args.out_png, format="PNG")
+                capture_meta["out_png"] = str(args.out_png)
+                capture_meta["png_sha256"] = hashlib.sha256(args.out_png.read_bytes()).hexdigest()
+            if args.after_image is not None:
+                with Image.open(args.after_image) as after_src:
+                    after_im = after_src.convert("RGB")
+                    after_im.load()
+                cursor_diff = compute_cursor_frame_diff(primary_im, after_im)
+        else:
+            out_png = args.out_png
+            temp_out: Path | None = None
+            if out_png is None:
+                fd, raw_png = tempfile.mkstemp(prefix="rxnu_fb_", suffix=".png")
+                os.close(fd)
+                temp_out = Path(raw_png)
+                out_png = temp_out
+
+            try:
+                with QmpSession(args.qmp, timeout_sec=args.qmp_timeout) as qmp:
+                    consoles = discover_qom_consoles(qmp)
+
+                    if args.pmemsave_gop:
+                        primary_im, capture_meta = capture_gop_pmemsave_to_png(
+                            qmp,
+                            out_png=out_png,
+                            vram_phys=args.vram_phys,
+                            width=exp_w,
+                            height=exp_h,
+                        )
+                        capture_device_for_after = "gop"
+                    elif args.device.strip().lower() == "both":
+                        base_stem = out_png.with_suffix("")
+                        gop_png = Path(f"{base_stem}_gop.png") if args.out_png else out_png
+                        gop_im, gop_meta = capture_qmp_frame_to_png(
+                            qmp,
+                            out_png=gop_png,
+                            device="gop",
+                            head=args.head,
+                            keep_ppm=args.keep_ppm,
+                            consoles=consoles,
+                        )
+                        gop_analysis = analyze_framebuffer_image(gop_im, exp_w, exp_h)
+                        secondary_heads["gop"] = {
+                            "capture": gop_meta,
+                            "analysis": gop_analysis,
+                        }
+
+                        vgpu_png = (
+                            Path(f"{base_stem}_vgpu0.png")
+                            if args.out_png
+                            else Path(f"{out_png}_vgpu0.png")
+                        )
+                        try:
+                            vgpu_im, vgpu_meta = capture_qmp_frame_to_png(
+                                qmp,
+                                out_png=vgpu_png,
+                                device="vgpu0",
+                                head=args.head,
+                                consoles=consoles,
+                            )
+                            vgpu_analysis = analyze_framebuffer_image(vgpu_im, exp_w, exp_h)
+                            secondary_heads["vgpu0"] = {
+                                "capture": vgpu_meta,
+                                "analysis": vgpu_analysis,
+                            }
+                        except QmpError as vgpu_err:
+                            vgpu_im = None
+                            secondary_heads["vgpu0"] = {"error": str(vgpu_err)}
+                            if not args.out_png and vgpu_png.exists():
+                                vgpu_png.unlink(missing_ok=True)
+
+                        # Prefer whichever head has rendered GUI window content (or higher color richness)
+                        if (
+                            vgpu_im is not None
+                            and secondary_heads["vgpu0"]["analysis"]["unique_colors"]
+                            > gop_analysis["unique_colors"]
+                        ):
+                            primary_im = vgpu_im
+                            capture_meta = secondary_heads["vgpu0"]["capture"]
+                            capture_device_for_after = "vgpu0"
+                        else:
+                            primary_im = gop_im
+                            capture_meta = gop_meta
+                            capture_device_for_after = "gop"
+
+                        if args.out_png is not None and Path(capture_meta["out_png"]) != args.out_png:
+                            primary_im.save(args.out_png, format="PNG")
+                            capture_meta = {
+                                **capture_meta,
+                                "primary_copied_to_out_png": str(args.out_png),
+                            }
+                    else:
+                        primary_im, capture_meta = capture_qmp_frame_to_png(
+                            qmp,
+                            out_png=out_png,
+                            device=args.device,
+                            head=args.head,
+                            keep_ppm=args.keep_ppm,
+                            consoles=consoles,
+                        )
+                        capture_device_for_after = args.device
+
+                    if args.cursor_diff:
+                        w_now, h_now = primary_im.size
+                        pointer_injection = send_qmp_pointer_move(
+                            qmp,
+                            mode=args.cursor_input_mode,
+                            rel_dx=args.cursor_dx,
+                            rel_dy=args.cursor_dy,
+                            abs_x_px=args.cursor_abs_x,
+                            abs_y_px=args.cursor_abs_y,
+                            screen_w=w_now,
+                            screen_h=h_now,
+                        )
+                        time.sleep(max(0, args.cursor_settle_ms) / 1000.0)
+                        temp_after: Path | None = None
+                        after_png = args.out_after_png
+                        if after_png is None:
+                            fd2, raw_after = tempfile.mkstemp(prefix="rxnu_fb_after_", suffix=".png")
+                            os.close(fd2)
+                            temp_after = Path(raw_after)
+                            after_png = temp_after
+                        try:
+                            if args.pmemsave_gop:
+                                after_im, after_meta = capture_gop_pmemsave_to_png(
+                                    qmp,
+                                    out_png=after_png,
+                                    vram_phys=args.vram_phys,
+                                    width=exp_w,
+                                    height=exp_h,
+                                )
+                            else:
+                                after_im, after_meta = capture_qmp_frame_to_png(
+                                    qmp,
+                                    out_png=after_png,
+                                    device=capture_device_for_after,
+                                    head=args.head,
+                                    consoles=consoles,
+                                )
+                            cursor_diff = compute_cursor_frame_diff(primary_im, after_im)
+                            if args.out_after_png is not None:
+                                cursor_diff["after_png"] = after_meta["out_png"]
+                        finally:
+                            if temp_after is not None and temp_after.exists():
+                                temp_after.unlink(missing_ok=True)
+            finally:
+                if temp_out is not None and temp_out.exists():
+                    temp_out.unlink(missing_ok=True)
+                    capture_meta.pop("out_png", None)
+
+    except (QmpError, OSError) as exc:
+        err_report = {
+            "passed": False,
+            "error": str(exc),
+            "failures": [str(exc)],
+        }
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(err_report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(err_report, indent=2))
+        print(f"[FB-VERIFY] ERROR: {exc}", file=sys.stderr)
+        return EXIT_RUNTIME_ERROR
+
+    analysis = analyze_framebuffer_image(primary_im, exp_w, exp_h)
+    passed, failures = evaluate_gates(analysis, cursor_diff, args)
+
+    report: dict[str, Any] = {
+        "passed": passed,
+        "failures": failures,
+        "qom_consoles": consoles,
+        "capture": capture_meta,
+        "analysis": analysis,
+    }
+    if secondary_heads:
+        report["heads"] = secondary_heads
+    if pointer_injection is not None:
+        report["pointer_injection"] = pointer_injection
+    if cursor_diff is not None:
+        report["cursor_diff"] = cursor_diff
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    print(json.dumps(report, indent=2))
+    print(_format_human_summary(report), file=sys.stderr)
+    return EXIT_OK if passed else EXIT_ASSERTION_FAILED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

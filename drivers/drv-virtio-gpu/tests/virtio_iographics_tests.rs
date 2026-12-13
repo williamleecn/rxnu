@@ -391,3 +391,68 @@ fn test_virtio_accelerator_iosurface_0x82_binding_cmdq_and_display_pipe_flip() {
     assert_eq!(accel_backend.software_flip_count(), 2);
     assert_eq!(accel_backend.last_flipped_surface(), surf_id);
 }
+
+#[test]
+fn test_virtio_fb_software_vram_vblank_flush_and_global_shared_iosurface_import() {
+    let registry = IoRegistry::new();
+    let (shared_reg, _, _) = drv_iographics::register_shared_iosurface_roots(&registry);
+    let iosurf_svc = drv_virtio_gpu::IoSurfaceRootService::new();
+    let fb_backend = VirtioFramebufferBackend::new(iosurf_svc.clone(), None);
+    let fb_tree = publish_framebuffer_tree(
+        &registry,
+        registry.root(),
+        Arc::clone(&fb_backend) as Arc<dyn FramebufferBackend>,
+        0,
+        None,
+    );
+
+    assert!(!fb_backend.is_software_vram_mapped());
+    assert_eq!(fb_backend.software_vram_flush_count(), 0);
+
+    // Mapping `kIOFBVRAMMemory` marks software VRAM active so VBL ticks flush scanout 0
+    let fb_uc = fb_tree
+        .fb_service
+        .new_user_client(&TaskCredentials::KERNEL_SELF, K_IOFB_SERVER_CONNECT_TYPE, None)
+        .unwrap();
+    let vram_grant = fb_uc.client_memory_for_type(K_IOFB_VRAM_MEMORY, 0).unwrap();
+    assert!(!vram_grant.phys_frames.is_empty());
+    assert!(fb_backend.is_software_vram_mapped());
+
+    fb_tree.fb_service.notify_vblank();
+    assert_eq!(fb_backend.software_vram_flush_count(), 1);
+    assert!(fb_backend.damage_present_count() >= 1);
+
+    // `VirtioAcceleratorBackend` imports surfaces created in `IoSurfaceSharedRegistry` via `0x82`
+    let spec = drv_iographics::IoSurfaceCreateSpec::from_raw_geometry(
+        128,
+        128,
+        4,
+        0,
+        0,
+        IOSURFACE_PIXEL_FORMAT_BGRA,
+        0,
+    )
+    .unwrap();
+    let shared_surf = shared_reg.create_surface(500, spec).unwrap();
+    let accel_backend = VirtioAcceleratorBackend::new(iosurf_svc, None, 0);
+    let accel_svc = IoAcceleratorService::new(accel_backend);
+    let shared_uc = accel_svc
+        .new_user_client(&TaskCredentials::KERNEL_SELF, K_IOACCEL_CONNECT_SHARED, None)
+        .unwrap();
+    let (res_sc, _) = call_uc(
+        shared_uc.as_ref(),
+        K_IOACCEL_SHARED_NEW_RESOURCE,
+        &[
+            K_IOACCEL_RES_TYPE_IOSURFACE as u64,
+            shared_surf.surface_id as u64,
+            128,
+            128,
+            512,
+            IOSURFACE_PIXEL_FORMAT_BGRA as u64,
+        ],
+        &[],
+    )
+    .unwrap();
+    let grant = shared_uc.client_memory_for_type(res_sc[0] as u32, 0).unwrap();
+    assert_eq!(grant.phys_frames, shared_surf.phys_frames());
+}

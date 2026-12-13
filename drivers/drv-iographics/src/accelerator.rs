@@ -17,6 +17,9 @@ pub use crate::accel_clients::{
 };
 use crate::accel_clients::{SharedClientState, SurfaceState};
 use crate::consts::*;
+use crate::iosurface_shared_backing::{
+    global_shared_iosurface_registry, IoSurfaceSharedRegistry,
+};
 
 /// Static capabilities & registry metadata of a GPU `AcceleratorBackend`.
 #[derive(Debug, Clone)]
@@ -136,6 +139,7 @@ pub trait AcceleratorBackend: Send + Sync + 'static {
 
 pub(crate) struct AccelCore {
     pub(crate) backend: Arc<dyn AcceleratorBackend>,
+    pub(crate) iosurface_registry: IrqSpinLock<Option<Arc<IoSurfaceSharedRegistry>>>,
     pub(crate) self_entry: IrqSpinLock<Weak<RegistryEntry>>,
     pub(crate) next_queue_id: AtomicU32,
     pub(crate) next_resource_id: AtomicU32,
@@ -149,6 +153,13 @@ impl AccelCore {
     pub(crate) fn service_entry(&self) -> Option<Arc<RegistryEntry>> {
         self.self_entry.lock().upgrade()
     }
+
+    pub(crate) fn shared_iosurface_registry(&self) -> Option<Arc<IoSurfaceSharedRegistry>> {
+        self.iosurface_registry
+            .lock()
+            .clone()
+            .or_else(global_shared_iosurface_registry)
+    }
 }
 
 /// Core macOS 15.2 `IOGraphicsAccelerator2` / `IOAccelerator` service.
@@ -161,6 +172,7 @@ impl IoAcceleratorService {
         Arc::new(Self {
             core: Arc::new(AccelCore {
                 backend,
+                iosurface_registry: IrqSpinLock::new(None),
                 self_entry: IrqSpinLock::new(Weak::new()),
                 next_queue_id: AtomicU32::new(1),
                 next_resource_id: AtomicU32::new(1),
@@ -170,6 +182,19 @@ impl IoAcceleratorService {
                 linked_pairs: IrqSpinLock::new(Vec::new()),
             }),
         })
+    }
+
+    pub fn new_with_iosurface_registry(
+        backend: Arc<dyn AcceleratorBackend>,
+        iosurface_registry: Arc<IoSurfaceSharedRegistry>,
+    ) -> Arc<Self> {
+        let svc = Self::new(backend);
+        svc.bind_iosurface_registry(iosurface_registry);
+        svc
+    }
+
+    pub fn bind_iosurface_registry(&self, registry: Arc<IoSurfaceSharedRegistry>) {
+        *self.core.iosurface_registry.lock() = Some(registry);
     }
 
     pub fn bind_entry(&self, entry: &Arc<RegistryEntry>) {

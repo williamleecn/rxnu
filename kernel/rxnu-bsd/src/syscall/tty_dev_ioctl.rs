@@ -612,18 +612,17 @@ pub(super) fn handle_sys_ioctl(
     let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
     match cmd {
         TIOCGWINSZ => {
-            let out = if let Some(pty) = pty_opt {
-                pty.winsize_bytes()
-            } else {
-                [25, 0, 80, 0, 0, 0, 0, 0]
-            };
-            if arg_uptr != 0 {
-                proc.task
-                    .vm
-                    .lock()
-                    .write_user_bytes(arg_uptr, &out)
-                    .map_err(Errno::from_kern_return)?;
+            if arg_uptr == 0 {
+                return Err(Errno::Efault);
             }
+            let out = crate::macos_cli_top_ps::encode_safe_winsize_bytes(
+                pty_opt.map(|pty| pty.winsize_bytes()),
+            );
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(arg_uptr, &out)
+                .map_err(Errno::from_kern_return)?;
             Ok(0)
         }
         TIOCSWINSZ => {

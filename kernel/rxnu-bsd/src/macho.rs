@@ -185,9 +185,11 @@ pub fn lookup_exports_trie(trie: &[u8], symbol_name: &str) -> BsdResult<Option<u
 /// (Root node -> direct edge per exported symbol -> terminal leaf node)!
 pub fn encode_exports_trie(exports: &[(&str, u64)]) -> Vec<u8> {
     assert!(exports.len() <= 255);
+    let mut sorted: Vec<(&str, u64)> = exports.to_vec();
+    sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
     // First pre-build each leaf node (`term_size`, `flags = 0`, `sym_offset`, `child_count = 0`)
-    let mut leaf_blobs: Vec<Vec<u8>> = Vec::with_capacity(exports.len());
-    for &(_, sym_off) in exports {
+    let mut leaf_blobs: Vec<Vec<u8>> = Vec::with_capacity(sorted.len());
+    for &(_, sym_off) in &sorted {
         let mut info = Vec::new();
         write_uleb128(&mut info, 0); // EXPORT_SYMBOL_FLAGS_KIND_REGULAR
         write_uleb128(&mut info, sym_off);
@@ -203,9 +205,9 @@ pub fn encode_exports_trie(exports: &[(&str, u64)]) -> Vec<u8> {
     for _ in 0..4 {
         let mut cur_root = Vec::new();
         cur_root.push(0); // root terminal_size = 0
-        cur_root.push(exports.len() as u8);
+        cur_root.push(sorted.len() as u8);
         let mut leaf_cursor = root_size;
-        for (i, &(name, _)) in exports.iter().enumerate() {
+        for (i, &(name, _)) in sorted.iter().enumerate() {
             cur_root.extend_from_slice(name.as_bytes());
             cur_root.push(0);
             write_uleb128(&mut cur_root, leaf_cursor as u64);

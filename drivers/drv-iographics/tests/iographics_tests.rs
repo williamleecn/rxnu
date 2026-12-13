@@ -219,7 +219,6 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
         .expect("server open");
     assert_eq!(uc.client_class_name(), "IOFramebufferUserClient");
 
-    // 0: extCreateSharedCursor (v2 => 4 frames, v3 => 6 frames)
     call_uc(uc.as_ref(), K_IOFB_EXT_CREATE_SHARED_CURSOR, &[2, 32, 32], &[]).unwrap();
     call_uc(uc.as_ref(), K_IOFB_EXT_CREATE_SHARED_CURSOR, &[(6u64 << 16) | 3, 32, 32], &[]).unwrap();
     assert_eq!(
@@ -227,13 +226,11 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
         Err(KernReturn::IoBadArgument)
     );
 
-    // 6 & 7: mode count and mode list
     assert_eq!(call_uc(uc.as_ref(), K_IOFB_EXT_GET_DISPLAY_MODE_COUNT, &[], &[]).unwrap().0, vec![3]);
     let mode_ids_raw = call_uc(uc.as_ref(), K_IOFB_EXT_GET_DISPLAY_MODES, &[], &[]).unwrap().1;
     assert_eq!(mode_ids_raw.len(), 12);
     assert_eq!([read_i32_le(&mode_ids_raw, 0), read_i32_le(&mode_ids_raw, 4), read_i32_le(&mode_ids_raw, 8)], [1, 2, 3]);
 
-    // 1: extGetPixelInformation -> exact 172B with ASCII pixelFormat at +0x58
     let pix_raw = call_uc(uc.as_ref(), K_IOFB_EXT_GET_PIXEL_INFORMATION, &[2, 0, 0], &[]).unwrap().1;
     assert_eq!(pix_raw.len(), 172);
     assert_eq!(&pix_raw[0x58..0x58 + IO_32BPP_DIRECT_PIXELS.len()], IO_32BPP_DIRECT_PIXELS.as_bytes());
@@ -242,7 +239,6 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
     assert_eq!((pix.component_count, pix.bits_per_component), (3, 8));
     assert_eq!(&pix.component_masks[..3], &[0x00FF_0000, 0x0000_FF00, 0x0000_00FF]);
 
-    // 2, 3, 4: current mode, startup mode, set mode (0x4000_0000 alias & mode == 0 re-apply)
     assert_eq!(call_uc(uc.as_ref(), K_IOFB_EXT_GET_CURRENT_DISPLAY_MODE, &[], &[]).unwrap().0, vec![1, 0]);
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_STARTUP_DISPLAY_MODE, &[2, 0], &[]).unwrap();
     assert_eq!(fb.startup_mode(), (2, 0));
@@ -252,7 +248,6 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_DISPLAY_MODE, &[0, 0], &[]).unwrap();
     assert_eq!(backend.current_mode(), (2, 0));
 
-    // 5: extGetInformationForDisplayMode -> exact 204B, pixelClock at offset 84
     let desc_raw = call_uc(uc.as_ref(), K_IOFB_EXT_GET_INFO_FOR_DISPLAY_MODE, &[2], &[]).unwrap().1;
     assert_eq!(desc_raw.len(), 204);
     let expected_pclk: u64 = (1920 + 160) * (1080 + 45) * 60;
@@ -261,10 +256,8 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
     assert_eq!((desc.info.nominal_width, desc.info.nominal_height, desc.info.refresh_rate), (1920, 1080, 60 << 16));
     assert_eq!(desc.detailed.pixel_clock, expected_pclk);
 
-    // 8: extGetVRAMMapOffset
     assert_eq!(call_uc(uc.as_ref(), K_IOFB_EXT_GET_VRAM_MAP_OFFSET, &[2], &[]).unwrap().0, vec![0x2000]);
 
-    // 9: extSetBounds (8B single & 16B double)
     let b1 = IoGBounds { minx: 0, maxx: 1920, miny: 0, maxy: 1080 };
     let b2 = IoGBounds { minx: 1920, maxx: 3840, miny: 0, maxy: 1080 };
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_BOUNDS, &[], &b1.encode()).unwrap();
@@ -275,7 +268,6 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_BOUNDS, &[], &dbl).unwrap();
     assert_eq!(fb.secondary_bounds(), Some(b2));
 
-    // 10: extSetNewCursor reading from StdFBShmem_t byte 236 + frame offset
     let cursor_px = vec![0xAAu8; 16 * 16 * 4];
     fb.write_shmem_cursor_frame(1, 16, 16, 4, 5, &cursor_px).unwrap();
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_NEW_CURSOR, &[0, 1, 0], &[]).unwrap();
@@ -283,7 +275,6 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
     assert_eq!((got_cur.0, got_cur.1, got_cur.2, got_cur.3, got_cur.4), (1, 16, 16, 4, 5));
     assert_eq!(got_cur.5, cursor_px);
 
-    // 11: extSetGammaTable & 20: extSetHibernateGammaTable
     let gamma_bytes = vec![0x11u8; 3 * 256 * 2];
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_GAMMA_TABLE, &[3, 256, 10, 0, 1], &gamma_bytes).unwrap();
     assert_eq!(*backend.last_gamma.lock(), Some((3, 256, 10, 1536)));
@@ -294,12 +285,10 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_HIBERNATE_GAMMA_TABLE, &[3, 256, 10], &gamma_bytes).unwrap();
     assert_eq!(fb.hibernate_gamma_len(), 1536);
 
-    // 12 & 13: cursor visible & position
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_CURSOR_VISIBLE, &[0], &[]).unwrap();
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_CURSOR_POSITION, &[320, 240, 1], &[]).unwrap();
     assert_eq!(*backend.last_cursor_state.lock(), Some((320, 240, false, 1)));
 
-    // 14: extAcknowledgeNotification & 15: extSetColorConvertTable == IoUnsupported
     call_uc(uc.as_ref(), K_IOFB_EXT_ACKNOWLEDGE_NOTIFICATION, &[], &[]).unwrap();
     call_uc(uc.as_ref(), K_IOFB_EXT_ACKNOWLEDGE_NOTIFICATION, &[0x10, 0, 0], &[]).unwrap();
     assert_eq!(fb.ack_notify_mask(), 0x11);
@@ -312,7 +301,6 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
         Err(KernReturn::IoUnsupported)
     );
 
-    // 16: extSetCLUTWithEntries
     let entries = [
         IoColorEntry { index: 0, red: 0xFFFF, green: 0, blue: 0x1234 },
         IoColorEntry { index: 1, red: 0, green: 0xFFFF, blue: 0x5678 },
@@ -324,13 +312,11 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_CLUT_WITH_ENTRIES, &[0, 1], &clut_raw).unwrap();
     assert_eq!(backend.last_clut.lock().as_ref().unwrap().2, entries);
 
-    // 17: extValidateDetailedTiming (160B round-trip)
     let timing_in = DisplayModeDesc::simple_32bpp(2, 1920, 1080, 60).to_detailed_timing_v2();
     let timing_out = call_uc(uc.as_ref(), K_IOFB_EXT_VALIDATE_DETAILED_TIMING, &[], &timing_in.encode()).unwrap().1;
     assert_eq!(timing_out.len(), 160);
     assert_eq!(IoDetailedTimingV2::decode(&timing_out).unwrap(), timing_in);
 
-    // 18 & 19: extGetAttribute & extSetAttribute across all standard FourCCs
     for &attr in &[
         K_IO_ATTR_CRSR, K_IO_ATTR_WSRV, K_IO_ATTR_MIRR, K_IO_ATTR_WSCH, K_IO_ATTR_WSED,
         K_IO_ATTR_WSUP, K_IO_ATTR_GSLR, K_IO_ATTR_GSLG, K_IO_ATTR_GSLB, K_IO_ATTR_SOFT,
@@ -372,7 +358,13 @@ fn test_std_fb_shmem_offsets_and_window_server_resource() {
     fb.notify_vblank();
 
     let raw = fb.snapshot_shmem_bytes().expect("shmem");
-    assert_eq!((read_i32_le(&raw, 0), read_i32_le(&raw, 4), read_i32_le(&raw, 8)), (0, 0, 1));
+    // 1-byte `cursorShow` at 8, `cursorObscured` at 9, `shieldFlag` at 10, `shielded` at 11, `cursorLoc` at 28
+    assert_eq!((read_i32_le(&raw, 0), read_i32_le(&raw, 4), raw[8] as i8), (0, 0, 1));
+    assert_eq!((raw[9], raw[10], raw[11]), (0, 0, 0));
+    assert_eq!(
+        (i16::from_le_bytes([raw[28], raw[29]]), i16::from_le_bytes([raw[30], raw[31]])),
+        (111, 222)
+    );
     assert_eq!(IoGBounds::decode(&raw[48..56]).unwrap(), bounds);
     assert!(read_u64_le(&raw, 64) > 0 && read_u64_le(&raw, 72) > 0);
     assert_eq!(read_u32_le(&raw, 80), 2);
@@ -442,10 +434,23 @@ fn test_iofb_windowserver_rendezvous_and_vbl_via_mig_2867() {
     let msg2 = task.ipc.lock().try_recv_message(notify_port).unwrap().expect("rendezvous 2");
     assert_eq!((msg2.msgh_id, msg2.payload.len()), (-76, 0));
 
+    let vsync_port = task.ipc.lock().allocate_receive_port();
+    let vsync_rep = mig.handle_request_packet(
+        &task,
+        &build_req_2867_set_notification_port(conn_port, vsync_port, reply_port, fourcc(b"vsnc"), 0xCAFE_BABE_0000_0053),
+    );
+    assert_eq!(read_i32_le(&vsync_rep, 32), KernReturn::Success.code());
+
     tree.fb_service.notify_vblank();
     let vbl = task.ipc.lock().try_recv_message(notify_port).unwrap().expect("vbl msg");
     assert_eq!(vbl.msgh_id, K_IOFB_VBL_NOTIFY_ID);
     assert_eq!(read_u64_le(&vbl.payload, 0), 0xDEAD_BEEF_CAFE_0001);
+
+    let vsync_msg = task.ipc.lock().try_recv_message(vsync_port).unwrap().expect("vsync OSNotificationHeader64");
+    assert_eq!(vsync_msg.msgh_id, K_OS_NOTIFICATION_MESSAGE_ID);
+    let (content_sz, ntype, refcon, content) = decode_os_notification_header64(&vsync_msg.payload).unwrap();
+    assert_eq!((content_sz as usize, ntype, refcon), (OS_NOTIFICATION_VBL_CONTENT_SIZE, fourcc(b"vsnc"), 0xCAFE_BABE_0000_0053));
+    assert_eq!(read_u32_le(content, 16), 1);
 
     let close_rep = mig.handle_request_packet(
         &task,
@@ -489,6 +494,7 @@ fn test_ioregistry_display_tree_edid_and_wrangler() {
     assert_eq!(fb_props.get("IOFBGammaWidth").and_then(OsValue::as_u64), Some(10));
     assert_eq!(fb_props.get("IOFBGammaCount").and_then(OsValue::as_u64), Some(256));
     assert_eq!(fb_props.get("IOAccelRevision").and_then(OsValue::as_u64), Some(2));
+    assert_eq!(fb_props.get("AAPL,boot-display"), Some(&OsValue::Bool(true)));
     assert!(matches!(fb_props.get("IOFBCursorInfo"), Some(OsValue::Data(d)) if d.len() == IO_HW_CURSOR_DESC_SIZE));
 
     let disp_props = tree.display_entry.snapshot_properties();
@@ -539,7 +545,6 @@ fn test_ioaccelerator_all_connect_types_and_mig_roundtrip() {
     }
     assert_eq!(accel.new_user_client(&TaskCredentials::KERNEL_SELF, 3, None).err(), Some(KernReturn::IoBadArgument));
 
-    // SharedUserClient: IOSurface 0x82 binding, shmem + map, MTLEvent, KBL 0x100 & TGL 0x14
     let shared_uc = accel.new_user_client(&TaskCredentials::KERNEL_SELF, K_IOACCEL_CONNECT_SHARED, None).unwrap();
     let (res_sc, res_st) = call_uc(
         shared_uc.as_ref(),
@@ -564,7 +569,6 @@ fn test_ioaccelerator_all_connect_types_and_mig_roundtrip() {
     call_uc(shared_uc.as_ref(), K_IOACCEL_SHARED_DESTROY_MTLEVENT, &[ev_id as u64], &[]).unwrap();
     call_uc(shared_uc.as_ref(), K_IOACCEL_SHARED_DESTROY_SHMEM, &[shmem_id as u64], &[]).unwrap();
 
-    // DisplayPipeUserClient2 flip & Device get_name
     let pipe_uc = accel.new_user_client(&TaskCredentials::KERNEL_SELF, K_IOACCEL_CONNECT_DISPLAY_PIPE, None).unwrap();
     assert_eq!(call_uc(pipe_uc.as_ref(), K_IOACCEL_PIPE_SET_TRANSACTION, &[0, 0x42, 1, 0], &[]).unwrap().0, vec![500]);
     assert_eq!(backend.flips.lock()[0].surface_id, 0x42);
@@ -572,7 +576,6 @@ fn test_ioaccelerator_all_connect_types_and_mig_roundtrip() {
     let dev_uc = accel.new_user_client(&TaskCredentials::KERNEL_SELF, K_IOACCEL_CONNECT_DEVICE, None).unwrap();
     assert!(call_uc(dev_uc.as_ref(), K_IOACCEL_DEV_GET_NAME, &[], &[]).unwrap().1.starts_with(b"Intel UHD Graphics 630\0"));
 
-    // MIG 2820 AddClient + MIG 2867 fence port + MIG 2865 submit_command_buffers
     let task = MachTaskContext::new(77, 0, false);
     let svc_port = task.ipc.lock().insert_send_right(accel_entry.into_service_port()).unwrap();
     let reply_port = task.ipc.lock().allocate_receive_port();
@@ -623,13 +626,11 @@ fn test_iohid_system_evglobals_mig_2863_evdev_translation_and_mig_2867() {
         MIG_IOKIT_SERVICE_OPEN_EXTENDED + 100,
     ).unwrap();
 
-    // MIG 2863 map EvGlobals (4 pages = 16 KiB)
     let (mapped_va, mapped_size) = parse_2863_map_memory_reply(
         &mig.handle_request_packet(&task, &build_req_2863_map_memory(hid_conn, PortName::NULL, reply_port, K_IOHID_GLOBAL_MEMORY, 0)),
     ).unwrap();
     assert!(mapped_va != 0 && mapped_size == (EV_GLOBALS_PAGES * 4096) as u64);
 
-    // MIG 2867 notification port + MIG 2865 set_cursor_bounds
     assert_eq!(
         read_i32_le(&mig.handle_request_packet(&task, &build_req_2867_set_notification_port(hid_conn, notify_port, reply_port, 0, 0x1234)), 32),
         KernReturn::Success.code()
@@ -640,12 +641,12 @@ fn test_iohid_system_evglobals_mig_2863_evdev_translation_and_mig_2867() {
         &build_req_2865_connect_method(hid_conn, reply_port, K_IOHID_UC_SET_CURSOR_BOUNDS, &[], &bounds.encode(), 0, 0, 0, 0, 0, 0),
     )).unwrap();
 
-    hid_svc.post_evdev_event(EV_KEY, 42, 1, 1000);       // Shift -> NX_FLAGSCHANGED
-    hid_svc.post_evdev_event(EV_KEY, 30, 1, 2000);       // 'A' -> NX_KEYDOWN (0x00)
-    hid_svc.post_evdev_event(EV_ABS, ABS_X, 16384, 3000);// ABS_X -> ~960
-    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 1, 4000); // BTN_LEFT -> NX_LMOUSEDOWN
-    hid_svc.post_evdev_event(EV_REL, REL_X, 15, 5000);   // REL_X -> NX_LMOUSEDRAGGED
-    hid_svc.post_evdev_event(EV_REL, REL_WHEEL, -3, 6000);// REL_WHEEL -> NX_SCROLLWHEEL
+    hid_svc.post_evdev_event(EV_KEY, 42, 1, 1000);
+    hid_svc.post_evdev_event(EV_KEY, 30, 1, 2000);
+    hid_svc.post_evdev_event(EV_ABS, ABS_X, 16384, 3000);
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 1, 4000);
+    hid_svc.post_evdev_event(EV_REL, REL_X, 15, 5000);
+    hid_svc.post_evdev_event(EV_REL, REL_WHEEL, -3, 6000);
 
     let raw = hid_svc.snapshot_ev_globals_bytes();
     assert_eq!(read_u32_le(&raw, EV_GLOBALS_OFF_STRUCT_SIZE), EV_GLOBALS_TOTAL_BYTES as u32);
@@ -693,14 +694,12 @@ fn test_iofb_mig_2863_2865_set_properties_and_cursor_desc_wire() {
         MIG_IOKIT_SERVICE_OPEN_EXTENDED + 100,
     ).unwrap();
 
-    // MIG 2863 map kIOFBCursorMemory (100) triggers publish_resource("WindowServer")
     assert!(!registry.has_resource("WindowServer"));
     let (va, sz) = parse_2863_map_memory_reply(
         &mig.handle_request_packet(&task, &build_req_2863_map_memory(conn_port, PortName::NULL, reply_port, K_IOFB_CURSOR_MEMORY, 0)),
     ).unwrap();
     assert!(va != 0 && sz >= 4096 && registry.has_resource("WindowServer"));
 
-    // MIG 2865 extGetInformationForDisplayMode (204B) & extGetPixelInformation (172B)
     let (mode_desc, _, _) = parse_2865_connect_method_reply(&mig.handle_request_packet(
         &task,
         &build_req_2865_connect_method(conn_port, reply_port, K_IOFB_EXT_GET_INFO_FOR_DISPLAY_MODE, &[3], &[], 0, 0, 256, 0, 0, 0),
@@ -715,7 +714,6 @@ fn test_iofb_mig_2863_2865_set_properties_and_cursor_desc_wire() {
     assert_eq!(pix_buf.len(), 172);
     assert_eq!(&pix_buf[0x58..0x58 + 32], IO_32BPP_DIRECT_PIXELS.as_bytes());
 
-    // IoHardwareCursorDescriptor 104B codec & SharedPageBuffer ensure_pages stability
     let hc = IoHardwareCursorDescriptor { width: 64, height: 64, bit_depth: 32, flags: 7, ..IoHardwareCursorDescriptor::default() };
     let enc = hc.encode();
     assert_eq!(enc.len(), 104);
@@ -763,7 +761,6 @@ fn test_iohid_ring_pop_and_wraparound() {
     let (sh, _) = call_uc(uc.as_ref(), K_IOHID_UC_CREATE_SHMEM, &[], &[]).unwrap();
     assert_eq!(sh, vec![(EV_GLOBALS_PAGES * 4096) as u64, 240, 128]);
 
-    // Push 245 events to exercise 240-slot ring wraparound without panic
     for i in 0..245u64 {
         hid.post_evdev_event(EV_KEY, 30, 1, 10_000 + i);
     }

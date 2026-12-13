@@ -209,7 +209,12 @@ impl XnuSyscallRouter {
                 let n = match proc.fds.lock().write(fd, &kbuf) {
                     Ok(v) => v,
                     Err(Errno::Epipe) => {
-                        let _ = proc.signals.lock().post_signal(crate::signal::SIGPIPE);
+                        if crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
+                            .get_fd_nosigpipe(proc.pid, fd)
+                            == 0
+                        {
+                            let _ = proc.signals.lock().post_signal(crate::signal::SIGPIPE);
+                        }
                         return Err(Errno::Epipe);
                     }
                     Err(e) => return Err(e),
@@ -253,7 +258,12 @@ impl XnuSyscallRouter {
                     let n = match proc.fds.lock().write(fd, &kbuf) {
                         Ok(v) => v,
                         Err(Errno::Epipe) => {
-                            let _ = proc.signals.lock().post_signal(crate::signal::SIGPIPE);
+                            if crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
+                                .get_fd_nosigpipe(proc.pid, fd)
+                                == 0
+                            {
+                                let _ = proc.signals.lock().post_signal(crate::signal::SIGPIPE);
+                            }
                             if total > 0 {
                                 break;
                             }
@@ -287,10 +297,14 @@ impl XnuSyscallRouter {
                 }
                 let start = addr & !0xFFFu64;
                 let end = (addr.saturating_add(len as u64).saturating_add(0xFFF)) & !0xFFFu64;
+                let unmap_len = (end - start) as usize;
+                crate::macos_cli_clang_git::unmap_and_flush_shared_file_mmaps(
+                    proc, start, unmap_len,
+                );
                 proc.task
                     .vm
                     .lock()
-                    .unmap_range(start, (end - start) as usize)
+                    .unmap_range(start, unmap_len)
                     .map_err(Errno::from_kern_return)?;
                 Ok(0)
             }
@@ -318,6 +332,10 @@ impl XnuSyscallRouter {
             SYS_MLOCK => proc.vfs.phase22.vm_madvise_mincore.handle_sys_mlock(proc, frame),
             SYS_MUNLOCK => proc.vfs.phase22.vm_madvise_mincore.handle_sys_munlock(proc, frame),
             SYS_MSYNC | SYS_MSYNC_NOCANCEL => {
+                let addr = frame.arg0_rdi;
+                let len = frame.arg1_rsi as usize;
+                let range_opt = if len > 0 { Some((addr, len)) } else { None };
+                crate::macos_cli_clang_git::flush_shared_file_mmaps_range(proc, range_opt);
                 proc.vfs.flush_mounted_volumes()?;
                 Ok(0)
             }

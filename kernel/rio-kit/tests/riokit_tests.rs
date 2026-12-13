@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec;
 use rio_kit::*;
@@ -98,6 +99,61 @@ fn test_ioregistry_pci_matching() {
     let it = reg.find_matching_services(&m);
     assert_eq!(it.len(), 1);
     assert_eq!(it.next().unwrap().name(), "pci8086,2922@1f,2");
+}
+
+#[test]
+fn test_io_resources_singleton_mirroring_and_console_users_set_properties() {
+    let reg = IoRegistry::new();
+
+    // `/IOResources` exists on init under `Root` with `IOBSD = true` & `IOCatalogue = true`
+    let mut match_res = PropMap::new();
+    match_res.insert("IOProviderClass", OsValue::string("IOResources"));
+    let it = reg.find_matching_services(&match_res.into_os_value());
+    assert_eq!(it.len(), 1);
+    let res_entry = it.next().unwrap();
+    assert_eq!(res_entry.entry_id(), reg.io_resources_entry().entry_id());
+    assert_eq!(res_entry.class_name(), "IOResources");
+    assert!(res_entry.conforms_to("IOResources") && res_entry.conforms_to("IOService"));
+    assert_eq!(res_entry.parent().unwrap().entry_id(), reg.root().entry_id());
+
+    let init_props = res_entry.snapshot_properties();
+    assert_eq!(init_props.get("IOClass").and_then(OsValue::as_str), Some("IOResources"));
+    assert_eq!(init_props.get("IOBSD"), Some(&OsValue::Bool(true)));
+    assert_eq!(init_props.get("IOCatalogue"), Some(&OsValue::Bool(true)));
+    assert!(reg.has_resource("IOBSD") && reg.has_resource("IOCatalogue"));
+
+    // `publish_resource` & `publish_resource_value` mirror into `/IOResources` properties
+    assert!(!reg.has_resource("WindowServer"));
+    reg.publish_resource("WindowServer");
+    assert!(reg.has_resource("WindowServer"));
+    assert_eq!(
+        res_entry.lookup_service_property("WindowServer"),
+        Some(OsValue::Bool(true))
+    );
+
+    reg.publish_resource_value("boot-uuid", OsValue::string("RXNU-RECOVERY-UUID"));
+    assert_eq!(
+        res_entry.lookup_service_property("boot-uuid"),
+        Some(OsValue::string("RXNU-RECOVERY-UUID"))
+    );
+
+    // `WindowServer` / `loginwindow` sets `"IOConsoleUsers"` via `IORegistryEntrySetCFProperties`
+    let console_user = OsValue::Dict(vec![
+        ("kCGSSessionUserNameKey".to_string(), OsValue::string("root")),
+        ("kCGSSessionOnConsoleKey".to_string(), OsValue::Bool(true)),
+    ]);
+    let set_dict = OsValue::Dict(vec![(
+        "IOConsoleUsers".to_string(),
+        OsValue::Array(vec![console_user.clone()]),
+    )]);
+    res_entry
+        .set_properties(&TaskCredentials::KERNEL_SELF, &set_dict)
+        .expect("set IOConsoleUsers on IOResources");
+    assert!(reg.has_resource("IOConsoleUsers"));
+    assert_eq!(
+        res_entry.lookup_service_property("IOConsoleUsers"),
+        Some(OsValue::Array(vec![console_user]))
+    );
 }
 
 #[test]

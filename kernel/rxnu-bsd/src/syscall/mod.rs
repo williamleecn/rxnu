@@ -50,7 +50,6 @@ use rxnu_hal::arch::{
     MDEP_THREAD_FAST_SET_CTHREAD_SELF64, SYSCALL_CLASS_SHIFT, SYSCALL_CLASS_UNIX,
 };
 use rxnu_hal::kprintln;
-use rxnu_hal::mm::{allocated_frame_count, kernel_heap_stats};
 use rxnu_hal::smp_tlb::{current_cpu_slot, MAX_SMP_CPUS};
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_hal::time::monotonic_ns;
@@ -381,17 +380,7 @@ impl XnuSyscallRouter {
                 let events = i16::from_le_bytes([chunk[4], chunk[5]]);
                 let mut revents = 0i16;
                 if fd >= 0 {
-                    if fds_guard.get_fd_flags(fd).is_err() {
-                        revents = POLLNVAL;
-                    } else {
-                        let (rd_avail, wr_ok) = fds_guard.poll_fd_readiness(fd);
-                        if (events & (POLLIN | POLLRDNORM)) != 0 && rd_avail > 0 {
-                            revents |= events & (POLLIN | POLLRDNORM);
-                        }
-                        if (events & POLLOUT) != 0 && wr_ok {
-                            revents |= POLLOUT;
-                        }
-                    }
+                    revents = fds_guard.poll_fd_revents(fd, events);
                 }
                 chunk[6..8].copy_from_slice(&revents.to_le_bytes());
                 if revents != 0 {
@@ -598,39 +587,28 @@ impl XnuSyscallRouter {
                         Ok(p) => p,
                         Err(e) => return SyscallAction::ReturnBsdError(e.code()),
                     };
-                    let mut av = Vec::new();
-                    if frame.arg1_rsi != 0 {
-                        for idx in 0..128u64 {
-                            let Ok(pb) = vm.read_user_bytes(frame.arg1_rsi + idx * 8, 8) else {
-                                break;
-                            };
-                            let sp = u64::from_le_bytes(pb.try_into().unwrap());
-                            if sp == 0 {
-                                break;
-                            }
-                            if let Ok(s) = vm.read_user_cstring(sp, 4096) {
-                                av.push(s);
-                            }
-                        }
-                    }
+                    let mut budget = crate::macos_cli_clang_git_consts::DARWIN_ARG_MAX_BYTES;
+                    let mut av = match crate::macos_cli_clang_git::read_darwin_exec_string_array(
+                        &mut vm,
+                        frame.arg1_rsi,
+                        crate::macos_cli_clang_git_consts::CLANG_MAX_EXEC_ARGV,
+                        &mut budget,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return SyscallAction::ReturnBsdError(e.code()),
+                    };
                     if av.is_empty() {
                         av.push(ep.clone());
                     }
-                    let mut ev = Vec::new();
-                    if frame.arg2_rdx != 0 {
-                        for idx in 0..128u64 {
-                            let Ok(pb) = vm.read_user_bytes(frame.arg2_rdx + idx * 8, 8) else {
-                                break;
-                            };
-                            let sp = u64::from_le_bytes(pb.try_into().unwrap());
-                            if sp == 0 {
-                                break;
-                            }
-                            if let Ok(s) = vm.read_user_cstring(sp, 4096) {
-                                ev.push(s);
-                            }
-                        }
-                    }
+                    let ev = match crate::macos_cli_clang_git::read_darwin_exec_string_array(
+                        &mut vm,
+                        frame.arg2_rdx,
+                        crate::macos_cli_clang_git_consts::CLANG_MAX_EXEC_ENVP,
+                        &mut budget,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return SyscallAction::ReturnBsdError(e.code()),
+                    };
                     (ep, av, ev)
                 };
                 let argv_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
@@ -672,14 +650,57 @@ impl XnuSyscallRouter {
             XnuSyscall::UnixBsd(SYS_SIGRETURN) => {
                 stats.bsd_syscalls += 1;
                 let uctx_ptr = frame.arg0_rdi;
+                let infostyle = frame.arg1_rsi as u32;
+                let gs_now = current_syscall_user_gs_base();
+                let cr3 = proc.cr3_phys();
+                let u56 = match proc.task.vm.lock().read_user_bytes(
+                    uctx_ptr,
+                    crate::macos_cli_go_py_consts::DARWIN_UCONTEXT64_WIRE_LEN,
+                ) {
+                    Ok(b) => b,
+                    Err(kr) => {
+                        return SyscallAction::ReturnBsdError(Errno::from_kern_return(kr).code())
+                    }
+                };
+                if let Some(du) = crate::macos_cli_go_py_consts::DarwinUContext64::decode(&u56) {
+                    if (du.uc_mcsize as usize) == crate::macos_cli_go_py_consts::DARWIN_MCONTEXT64_WIRE_LEN
+                        && du.uc_mcontext >= 0x1000
+                        && du.uc_mcontext < 0x0000_8000_0000_0000
+                    {
+                        let eff_style = if infostyle == 0 {
+                            crate::macos_cli_go_py_consts::UC_TRAD
+                        } else {
+                            infostyle
+                        };
+                        let mraw = match proc.task.vm.lock().read_user_bytes(
+                            du.uc_mcontext,
+                            crate::macos_cli_go_py_consts::DARWIN_MCONTEXT64_WIRE_LEN,
+                        ) {
+                            Ok(b) => b,
+                            Err(kr) => {
+                                return SyscallAction::ReturnBsdError(
+                                    Errno::from_kern_return(kr).code(),
+                                )
+                            }
+                        };
+                        return match crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
+                            .restore_from_sigreturn(&u56, &mraw, cr3, gs_now, eff_style)
+                        {
+                            Ok((restored_ctx, restored_mask)) => {
+                                proc.signals.lock().set_blocked_mask(restored_mask);
+                                SyscallAction::SwitchToRing3Context(restored_ctx)
+                            }
+                            Err(e) => SyscallAction::ReturnBsdError(e.code()),
+                        };
+                    }
+                }
                 let raw = match proc.task.vm.lock().read_user_bytes(uctx_ptr, UContextWire::SIZE) {
                     Ok(b) => b,
                     Err(kr) => {
                         return SyscallAction::ReturnBsdError(Errno::from_kern_return(kr).code())
                     }
                 };
-                let gs_now = current_syscall_user_gs_base();
-                match UContextWire::decode(&raw, proc.cr3_phys(), gs_now) {
+                match UContextWire::decode(&raw, cr3, gs_now) {
                     Ok(uctx) => {
                         proc.signals.lock().set_blocked_mask(uctx.prev_blocked_mask);
                         SyscallAction::SwitchToRing3Context(uctx.ctx)

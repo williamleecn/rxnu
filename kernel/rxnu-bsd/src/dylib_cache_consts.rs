@@ -3,8 +3,8 @@
 /// Page size (`4 KiB`) used by `GLOBAL_DYLIB_PREAD_CACHE`.
 pub const DYLIB_CACHE_PAGE_BYTES: usize = 4096;
 
-/// Maximum 4 KiB slices retained in `GLOBAL_DYLIB_PREAD_CACHE` (`4,096` pages = `16 MiB` of Mach-O headers & `__LINKEDIT`).
-pub const MAX_CACHED_DYLIB_PREAD_PAGES: usize = 4096;
+/// Maximum 4 KiB slices retained in `GLOBAL_DYLIB_PREAD_CACHE` (`32,768` pages = `128 MiB` of Mach-O headers & `__LINKEDIT`).
+pub const MAX_CACHED_DYLIB_PREAD_PAGES: usize = 32_768;
 
 /// Maximum single `pread`/`read` request size served through `GLOBAL_DYLIB_PREAD_CACHE` (`64 KiB`).
 pub const MAX_DYLIB_PREAD_CACHE_REQ_BYTES: usize = 64 * 1024;

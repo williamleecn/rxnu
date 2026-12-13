@@ -330,8 +330,8 @@ pub(crate) struct SharedClientState {
     last_ext_selector: u32,
 }
 
-/// Connect type `6`: `IGAccelSharedUserClient` (resources, IOSurface `0x82`, shmem, MTLEvent,
-/// KBL `0x100..=0x107`, and TGL `0x14..=0x1C`).
+/// Connect type `6`: `IGAccelSharedUserClient` (resources, zero-copy `IOSurface` `0x82` import via
+/// `IoSurfaceSharedRegistry::surface_phys_frames`, shmem, MTLEvent, KBL `0x100..=0x107`, TGL `0x14..=0x1C`).
 pub struct IoAccelSharedUserClient {
     pub(crate) core: Arc<AccelCore>,
     pub(crate) state: IrqSpinLock<SharedClientState>,
@@ -339,30 +339,57 @@ pub struct IoAccelSharedUserClient {
 
 impl IoAccelSharedUserClient {
     fn handle_new_resource(&self, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
-        let (res_type, arg1, width, height, bpr, pix_fmt) = if args.struct_in.len() >= 16 {
-            (
-                read_le_u32(args.struct_in, 0).unwrap_or(0),
-                read_le_u32(args.struct_in, 4).unwrap_or(0) as u64,
-                read_le_u32(args.struct_in, 8).unwrap_or(0),
-                read_le_u32(args.struct_in, 12).unwrap_or(0),
-                read_le_u32(args.struct_in, 16).unwrap_or(0),
-                read_le_u32(args.struct_in, 20).unwrap_or(0),
-            )
-        } else {
-            (
-                args.scalars_in.first().copied().unwrap_or(0) as u32,
-                args.scalars_in.get(1).copied().unwrap_or(PAGE_SIZE as u64),
-                args.scalars_in.get(2).copied().unwrap_or(0) as u32,
-                args.scalars_in.get(3).copied().unwrap_or(0) as u32,
-                args.scalars_in.get(4).copied().unwrap_or(0) as u32,
-                args.scalars_in.get(5).copied().unwrap_or(0) as u32,
-            )
-        };
+        let (res_type, arg1, mut width, mut height, mut bpr, mut pix_fmt) =
+            if args.struct_in.len() >= 16 {
+                (
+                    read_le_u32(args.struct_in, 0).unwrap_or(0),
+                    read_le_u32(args.struct_in, 4).unwrap_or(0) as u64,
+                    read_le_u32(args.struct_in, 8).unwrap_or(0),
+                    read_le_u32(args.struct_in, 12).unwrap_or(0),
+                    read_le_u32(args.struct_in, 16).unwrap_or(0),
+                    read_le_u32(args.struct_in, 20).unwrap_or(0),
+                )
+            } else {
+                (
+                    args.scalars_in.first().copied().unwrap_or(0) as u32,
+                    args.scalars_in.get(1).copied().unwrap_or(PAGE_SIZE as u64),
+                    args.scalars_in.get(2).copied().unwrap_or(0) as u32,
+                    args.scalars_in.get(3).copied().unwrap_or(0) as u32,
+                    args.scalars_in.get(4).copied().unwrap_or(0) as u32,
+                    args.scalars_in.get(5).copied().unwrap_or(0) as u32,
+                )
+            };
 
+        let mut imported_shared_frames: Option<Vec<u64>> = None;
         let (kind, size_bytes) = match res_type {
             K_IOACCEL_RES_TYPE_IOSURFACE => {
                 let surface_id = arg1 as u32;
-                let calc_sz = if bpr > 0 && height > 0 {
+                let mut resolved_sz = 0u64;
+                if let Some(reg) = self.core.shared_iosurface_registry() {
+                    if let Some(frames) = reg.surface_phys_frames(surface_id) {
+                        if let Some(surf) = reg.get_surface(surface_id) {
+                            if width == 0 {
+                                width = surf.spec.width;
+                            }
+                            if height == 0 {
+                                height = surf.spec.height;
+                            }
+                            if bpr == 0 {
+                                bpr = surf.spec.bytes_per_row;
+                            }
+                            if pix_fmt == 0 {
+                                pix_fmt = surf.spec.pixel_format;
+                            }
+                            resolved_sz = surf.spec.alloc_size as u64;
+                        } else {
+                            resolved_sz = (frames.len() * PAGE_SIZE) as u64;
+                        }
+                        imported_shared_frames = Some(frames);
+                    }
+                }
+                let calc_sz = if resolved_sz > 0 {
+                    resolved_sz
+                } else if bpr > 0 && height > 0 {
                     (bpr as u64).saturating_mul(height as u64)
                 } else if width > 0 && height > 0 {
                     (width as u64).saturating_mul(height as u64).saturating_mul(4)
@@ -382,7 +409,7 @@ impl IoAccelSharedUserClient {
         };
 
         let resource_id = self.core.next_resource_id.fetch_add(1, Ordering::Relaxed);
-        let mut desc = self.core.backend.alloc_resource(
+        let mut desc = match self.core.backend.alloc_resource(
             resource_id,
             kind,
             size_bytes,
@@ -390,7 +417,38 @@ impl IoAccelSharedUserClient {
             height,
             bpr,
             pix_fmt,
-        )?;
+        ) {
+            Ok(mut d) => {
+                if let Some(frames) = imported_shared_frames {
+                    if d.phys_frames.is_empty() {
+                        d.size_bytes = (frames.len() * PAGE_SIZE).max(PAGE_SIZE) as u64;
+                        d.phys_frames = frames;
+                    }
+                }
+                d
+            }
+            Err(KernReturn::IoNotFound) if imported_shared_frames.is_some() => {
+                let frames = imported_shared_frames.unwrap();
+                let sid = match kind {
+                    AccelResourceKind::IoSurface(s) => Some(s),
+                    _ => None,
+                };
+                AccelResourceDesc {
+                    resource_id,
+                    kind,
+                    size_bytes: (frames.len() * PAGE_SIZE).max(PAGE_SIZE) as u64,
+                    width,
+                    height,
+                    bytes_per_row: bpr,
+                    pixel_format: pix_fmt,
+                    iosurface_id: sid,
+                    gpu_va: K_IOACCEL_GPU_VA_BASE + (resource_id as u64) * 0x0010_0000,
+                    phys_frames: frames,
+                }
+            }
+            Err(e) => return Err(e),
+        };
+
         let backing = if desc.phys_frames.is_empty() {
             let pages = (((desc.size_bytes as usize).min(K_IOACCEL_MAX_SHMEM_BYTES))
                 .max(PAGE_SIZE)

@@ -75,43 +75,30 @@ impl XnuSyscallRouter {
                         .map_err(Errno::from_kern_return)?;
                     let cwd = proc.cwd.lock().clone();
                     let ep = resolve_cwd_path(&cwd, &raw_ep)?;
-                    let mut args_vec = Vec::new();
-                    if argv_uptr != 0 {
-                        for idx in 0..128u64 {
-                            let Ok(ptr_bytes) = vm.read_user_bytes(argv_uptr + idx * 8, 8) else {
-                                break;
-                            };
-                            let s_ptr = u64::from_le_bytes(ptr_bytes.try_into().unwrap());
-                            if s_ptr == 0 {
-                                break;
-                            }
-                            if let Ok(arg_s) = vm.read_user_cstring(s_ptr, 4096) {
-                                args_vec.push(arg_s);
-                            }
-                        }
-                    }
+                    let mut budget = crate::macos_cli_clang_git_consts::DARWIN_ARG_MAX_BYTES;
+                    let mut args_vec = crate::macos_cli_clang_git::read_darwin_exec_string_array(
+                        &mut vm,
+                        argv_uptr,
+                        crate::macos_cli_clang_git_consts::CLANG_MAX_EXEC_ARGV,
+                        &mut budget,
+                    )?;
                     if args_vec.is_empty() {
                         args_vec.push(ep.clone());
                     }
-                    let mut envs_vec = Vec::new();
-                    if envp_uptr != 0 {
-                        for idx in 0..128u64 {
-                            let Ok(ptr_bytes) = vm.read_user_bytes(envp_uptr + idx * 8, 8) else {
-                                break;
-                            };
-                            let s_ptr = u64::from_le_bytes(ptr_bytes.try_into().unwrap());
-                            if s_ptr == 0 {
-                                break;
-                            }
-                            if let Ok(env_s) = vm.read_user_cstring(s_ptr, 4096) {
-                                envs_vec.push(env_s);
-                            }
-                        }
-                    }
-                    let desc = if is_native && raw_rdx >= 0x1000 {
-                        crate::posix_spawn_abi::decode_posix_spawn_args_desc(&mut vm, raw_rdx)?
+                    let envs_vec = crate::macos_cli_clang_git::read_darwin_exec_string_array(
+                        &mut vm,
+                        envp_uptr,
+                        crate::macos_cli_clang_git_consts::CLANG_MAX_EXEC_ENVP,
+                        &mut budget,
+                    )?;
+                    let desc = if raw_rdx >= 0x1000 || (is_native && raw_rdx != 0) {
+                        Some(crate::macos_cli_clang_git::decode_darwin24_posix_spawn_args_desc(
+                            &mut vm, raw_rdx,
+                        )?)
+                    } else if is_native {
+                        Some(crate::macos_cli_clang_git::ParsedPosixSpawnArgsDesc::default())
                     } else {
-                        crate::posix_spawn_abi::DecodedPosixSpawnDesc::default()
+                        None
                     };
                     (
                         ep,
@@ -144,18 +131,20 @@ impl XnuSyscallRouter {
                 };
                 crate::sandbox::inherit_sandbox_to_child(proc, &child);
 
-                if !is_native && raw_rdx > 0 && raw_rdx < 256 {
-                    let inherited = proc.fds.lock().clone_fd_entry(raw_rdx as i32)?;
-                    child.fds.lock().install_inherited_fd(1, inherited)?;
-                } else if is_native {
+                child.umask.store(proc.current_umask(), Ordering::Release);
+                if let Some(ref d24_desc) = spawn_desc {
                     *child.fds.lock() = proc.fds.lock().clone_all_for_posix_spawn();
                     child.fds.lock().set_owner_pid(child.pid);
                     *child.cwd.lock() = proc.cwd.lock().clone();
-                    crate::posix_spawn_abi::apply_posix_spawn_desc_to_child(
+                    crate::macos_cli_clang_git::apply_darwin24_posix_spawn_to_child(
                         proc,
                         &child,
-                        &spawn_desc,
+                        d24_desc,
+                        proc.current_umask(),
                     )?;
+                } else if raw_rdx > 0 && raw_rdx < 256 {
+                    let inherited = proc.fds.lock().clone_fd_entry(raw_rdx as i32)?;
+                    child.fds.lock().install_inherited_fd(1, inherited)?;
                 } else {
                     child.fds.lock().close_cloexec_on_exec();
                 }
@@ -219,18 +208,23 @@ impl XnuSyscallRouter {
                 let req_pid = frame.arg0_rdi as i32;
                 let status_uptr = frame.arg1_rsi;
                 let options = frame.arg2_rdx as i32;
+                let rusage_uptr = frame.arg3_r10;
                 let caller_pgid = proc.pgid.load(Ordering::Acquire);
                 if let Some(info) = proc
                     .vfs
                     .reap_child_or_traced_stop(proc.pid, caller_pgid, req_pid, options, false)
                 {
+                    let mut vm = proc.task.vm.lock();
                     if status_uptr != 0 {
-                        proc.task
-                            .vm
-                            .lock()
-                            .write_user_bytes(status_uptr, &info.wstatus.to_le_bytes())
+                        vm.write_user_bytes(status_uptr, &info.wstatus.to_le_bytes())
                             .map_err(Errno::from_kern_return)?;
                     }
+                    crate::macos_cli_clang_git::write_darwin_wait4_rusage_if_present(
+                        &mut vm,
+                        rusage_uptr,
+                        1_000,
+                        500,
+                    )?;
                     return Ok(info.pid as i64);
                 }
                 if (options & 1) != 0
