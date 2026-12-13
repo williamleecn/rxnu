@@ -701,7 +701,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v23.0.0 (M120 GA, 455/455 XNU BSD Syscalls) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v24.0.0 (M125 Major GA, 25 VT-d Domains, 455/455 XNU BSD Syscalls) -- Initializing hardware & Mach/BSD Framekernel...");
     rxnu_bsd::sched::qos_clutch::ensure_mig_thread_policy_hooks_installed();
 
     let registry = IoRegistry::new();
@@ -765,6 +765,8 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         crate::ivshmem_boot::init_ivshmem_pci_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         crate::sdhci_boot::init_sdhci_pci_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         crate::edu_boot::init_pci_edu_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
+        crate::ohci_boot::init_pci_ohci_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
+        let _ = root_vfs.phase25.darwin24_parity.calibrate_continuous_time_raw(0, rxnu_hal::time::monotonic_ns());
     }
 
     let mut mounted_hfs = false;

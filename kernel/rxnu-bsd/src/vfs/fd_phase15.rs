@@ -139,6 +139,13 @@ impl FdTable {
             .unwrap_or(false)
     }
 
+    pub fn is_pci_ohci_dev_fd(&self, fd: i32) -> bool {
+        self.table
+            .get(&fd)
+            .map(|e| matches!(e.file.entry, VfsEntry::PciOhciDev))
+            .unwrap_or(false)
+    }
+
     pub fn check_write_syscall_guard(&self, fd: i32, guard_opt: Option<u64>) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         match guard_opt {
@@ -291,6 +298,7 @@ impl FdTable {
             VfsEntry::IvshmemDev => Ok(String::from("/dev/ivshmem0")),
             VfsEntry::SdhciMmcDev => Ok(String::from("/dev/mmcblk0")),
             VfsEntry::PciEduDev => Ok(String::from("/dev/edu0")),
+            VfsEntry::PciOhciDev => Ok(String::from("/dev/ohci0")),
             _ => Err(Errno::Einval),
         }
     }

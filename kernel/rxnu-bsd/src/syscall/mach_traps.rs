@@ -41,15 +41,7 @@ impl XnuSyscallRouter {
                 }
             }
             MACH_TRAP_KERNELRPC_VM_PURGABLE_CONTROL => {
-                let state_va = frame.arg3_r10;
-                if state_va != 0 {
-                    let _ = proc
-                        .task
-                        .vm
-                        .lock()
-                        .write_user_bytes(state_va, &0i32.to_le_bytes());
-                }
-                KernReturn::Success.code() as i64
+                proc.vfs.phase25.mach_vm_purgable.handle_trap_vm_purgable_control(proc, frame)
             }
             MACH_TRAP_KERNELRPC_VM_DEALLOCATE => {
                 let addr = frame.arg1_rsi;
@@ -182,8 +174,14 @@ impl XnuSyscallRouter {
                 }
                 KernReturn::Success.code() as i64
             }
+            MACH_TRAP_KERNELRPC_PORT_GET_SET_STATUS => {
+                proc.vfs.phase25.mach_policy_pset.handle_trap_port_get_set_status(proc, frame)
+            }
             MACH_TRAP_KERNELRPC_PORT_DEALLOCATE => {
                 let name = PortName(frame.arg1_rsi as u32);
+                if let Err(kr) = proc.vfs.phase25.darwin24_parity.check_port_destroy_or_move_raw(proc.pid, name.raw(), false) {
+                    return kr.code() as i64;
+                }
                 if name.raw() != 0
                     && name != proc.task_self_port
                     && name != proc.thread_self_port
@@ -196,6 +194,9 @@ impl XnuSyscallRouter {
             MACH_TRAP_KERNELRPC_PORT_DESTRUCT => {
                 let name = PortName(frame.arg1_rsi as u32);
                 let srdelta = frame.arg2_rdx as i32;
+                if let Err(kr) = proc.vfs.phase25.darwin24_parity.check_port_destroy_or_move_raw(proc.pid, name.raw(), false) {
+                    return kr.code() as i64;
+                }
                 if name.raw() != 0
                     && name != proc.task_self_port
                     && name != proc.thread_self_port
@@ -218,19 +219,10 @@ impl XnuSyscallRouter {
                 KernReturn::Success.code() as i64
             }
             MACH_TRAP_KERNELRPC_PORT_GUARD => {
-                let name = PortName(frame.arg1_rsi as u32);
-                let guard_ctx = frame.arg2_rdx;
-                if let Ok(port_obj) = proc.task.ipc.lock().lookup_receive_or_send(name) {
-                    port_obj.set_context(guard_ctx);
-                }
-                KernReturn::Success.code() as i64
+                proc.vfs.phase25.darwin24_parity.handle_trap_port_guard(proc, frame)
             }
             MACH_TRAP_KERNELRPC_PORT_UNGUARD => {
-                let name = PortName(frame.arg1_rsi as u32);
-                if let Ok(port_obj) = proc.task.ipc.lock().lookup_receive_or_send(name) {
-                    port_obj.set_context(0);
-                }
-                KernReturn::Success.code() as i64
+                proc.vfs.phase25.darwin24_parity.handle_trap_port_unguard(proc, frame)
             }
             MACH_TRAP_KERNELRPC_PORT_MOVE_MEMBER => {
                 let member = PortName(frame.arg1_rsi as u32);
@@ -386,6 +378,9 @@ impl XnuSyscallRouter {
             MACH_TRAP_REPLY_PORT | MACH_TRAP_THREAD_GET_SPECIAL_REPLY_PORT => {
                 proc.task.ipc.lock().allocate_receive_port().raw() as i64
             }
+            MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT => {
+                proc.vfs.phase25.mach_policy_pset.handle_trap_destruct_special_reply_port(proc, frame)
+            }
             MACH_TRAP_THREAD_SELF => {
                 let gs = current_syscall_user_gs_base();
                 if gs >= 0x1000 {
@@ -443,10 +438,12 @@ impl XnuSyscallRouter {
                 }
                 KernReturn::Success.code() as i64
             }
-            | MACH_TRAP_SWTCH_PRI
-            | MACH_TRAP_SWTCH
-            | MACH_TRAP_THREAD_SWITCH
-            | MACH_TRAP_CLOCK_SLEEP => KernReturn::Success.code() as i64,
+            MACH_TRAP_SWTCH_PRI | MACH_TRAP_SWTCH | MACH_TRAP_THREAD_SWITCH => {
+                KernReturn::Success.code() as i64
+            }
+            MACH_TRAP_CLOCK_SLEEP => {
+                proc.vfs.phase25.mach_policy_pset.handle_trap_clock_sleep(proc, frame)
+            }
 
             MACH_TRAP_MACH_WAIT_UNTIL => {
                 let target_ns = frame.arg0_rdi;

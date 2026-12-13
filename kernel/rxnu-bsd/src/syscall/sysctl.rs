@@ -255,6 +255,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.pthread_cwd_cancel_summary" => Some(&[1, 199]),
         "kern.pci_edu_dma_summary" => Some(&[1, 200]),
         "kern.mac_exec_v23_summary" => Some(&[1, 201]),
+        "kern.mach_vm_mig_summary" => Some(&[1, 202]),
+        "kern.mach_policy_pset_summary" => Some(&[1, 203]),
+        "kern.kctl_utun_summary" => Some(&[1, 204]),
+        "kern.pci_ohci_usb_summary" => Some(&[1, 205]),
+        "kern.darwin24_parity_summary" => Some(&[1, 206]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -300,7 +305,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v23.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v24.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -667,140 +672,9 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             s.push('\0');
             Ok((s.into_bytes(), false))
         }
-        (1, 175) => {
-            let mut s = proc.vfs.vcrypto.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 176) => {
-            let mut s = proc.vfs.graft_pgo.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 177) => {
-            let mut s = proc.vfs.phase20.posix_aio.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 178) => {
-            let mut s = proc.vfs.phase20.sysv_msg_sendfile.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 179) => {
-            let mut s = proc.vfs.phase20.vfs_clone_usrctl.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 180) => {
-            let mut s = proc.vfs.phase20.hw_watchdog.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 181) => {
-            let mut s = proc.vfs.phase20.centennial.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 182) => {
-            let mut s = proc.vfs.phase21.sysv_sem.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 183) => {
-            let mut s = proc.vfs.phase21.kauth_acl_ext.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 184) => {
-            let mut s = proc.vfs.phase21.vm_pressure_inherit.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 185) => {
-            let mut s = proc.vfs.phase21.pvpanic.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 186) => {
-            let mut s = proc.vfs.phase21.pid_freeze_uexc.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 187) => {
-            let mut s = proc.vfs.phase22.acct_coproc.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 188) => {
-            let mut s = proc.vfs.phase22.vfs_snapshot.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 189) => {
-            let mut s = proc.vfs.phase22.vm_madvise_mincore.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 190) => {
-            let mut s = proc.vfs.phase22.ivshmem.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 191) => {
-            let mut s = proc.vfs.phase22.fh_mac_mount.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 192) => {
-            let mut s = proc.vfs.phase23.adjtime_sigsuspend.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 193) => {
-            let mut s = proc.vfs.phase23.vfs_quota.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 194) => {
-            let mut s = proc.vfs.phase23.iopolicysys.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 195) => {
-            let mut s = proc.vfs.phase23.sdhci_mmc.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 196) => {
-            let mut s = proc.vfs.phase23.mount_privexec.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 197) => {
-            let mut s = proc.vfs.phase24.fileport_mknod.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 198) => {
-            let mut s = proc.vfs.phase24.thread_cred_ugid.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 199) => {
-            let mut s = proc.vfs.phase24.pthread_cwd_cancel.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 200) => {
-            let mut s = proc.vfs.phase24.pci_edu.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 201) => {
-            let mut s = proc.vfs.phase24.mac_exec_v23.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
+        (1, leaf @ 175..=206) => {
+            super::sysctl_phase25::try_resolve_phase_summary_oid(proc, leaf)
+                .unwrap_or(Err(Errno::Enoent))
         }
         (2, 2) => {
             let mut la = [0u8; 24];

@@ -81,18 +81,22 @@ pub(super) fn try_handle_socket_ioctl(
                 Ok(0)
             }
             CTLIOCGINFO_DARWIN => {
-                let raw_name = proc
+                let raw_info = proc
                     .task
                     .vm
                     .lock()
-                    .read_user_bytes(arg_uptr + 4, 96)
+                    .read_user_bytes(arg_uptr, 100)
                     .map_err(Errno::from_kern_return)?;
-                let nul_end = raw_name
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(raw_name.len());
-                let ctl_name = core::str::from_utf8(&raw_name[..nul_end]).unwrap_or("");
-                let ctl_id = resolve_darwin_kern_control_id(ctl_name);
+                let ctl_id = if let Some(req) = crate::kctl_utun::CtlInfoWire::decode(&raw_info) {
+                    if let Ok(resolved) = proc.vfs.phase25.kctl_utun.resolve_ctl_info_raw(req) {
+                        resolved.ctl_id
+                    } else {
+                        let name = req.name_str().unwrap_or("");
+                        resolve_darwin_kern_control_id(name)
+                    }
+                } else {
+                    0
+                };
                 proc.task
                     .vm
                     .lock()

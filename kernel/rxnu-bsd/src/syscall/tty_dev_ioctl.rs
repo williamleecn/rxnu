@@ -82,6 +82,11 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.phase24.pci_edu.ioctl_dev_edu0(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_pci_ohci_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase25.pci_ohci.ioctl_dev_ohci0(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }

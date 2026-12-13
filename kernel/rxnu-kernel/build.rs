@@ -96,4 +96,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_PTHCWDCTL_MACHO", "pthcwdctl.macho");
     stage_optional_macho(&out_dir, "RXNU_EDUCTL_MACHO", "eductl.macho");
     stage_optional_macho(&out_dir, "RXNU_MACEXECCTL_MACHO", "macexecctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MACHVMCTL_MACHO", "machvmctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MIGPOLCTL_MACHO", "migpolctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_UTUNCTL_MACHO", "utunctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_OHCICTL_MACHO", "ohcictl.macho");
+    stage_optional_macho(&out_dir, "RXNU_RXNU24CTL_MACHO", "rxnu24ctl.macho");
 }

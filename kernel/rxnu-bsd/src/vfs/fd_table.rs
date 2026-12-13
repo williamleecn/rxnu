@@ -464,7 +464,11 @@ impl FdTable {
     pub fn close(&mut self, fd: i32) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         self.vfs.guarded_fd.check_unguarded_close(self.owner_pid, fd, entry)?;
-        let _ = self.table.remove(&fd);
+        if let Some(rem) = self.table.remove(&fd) {
+            if let VfsEntry::Socket(sid) = rem.file.entry {
+                let _ = self.vfs.phase25.kctl_utun.disconnect_session_by_key(self.owner_pid, sid as u64);
+            }
+        }
         Ok(())
     }
 
@@ -515,12 +519,12 @@ impl FdTable {
             VfsEntry::PipeRead(pipe) => pipe.read(dst),
             VfsEntry::PtyMaster(pty) => pty.read_master(dst),
             VfsEntry::PtySlave(pty) => pty.read_slave(dst),
-            VfsEntry::Socket(sid) => self
-                .vfs
-                .net_stack
-                .recvfrom(*sid, dst)
-                .map(|(n, _)| n)
-                .map_err(Errno::from_net_error),
+            VfsEntry::Socket(sid) => {
+                if self.vfs.phase25.kctl_utun.has_utun_session(self.owner_pid, *sid as u64) {
+                    return self.vfs.phase25.kctl_utun.dequeue_utun_packet_raw(self.owner_pid, *sid as u64, dst);
+                }
+                self.vfs.net_stack.recvfrom(*sid, dst).map(|(n, _)| n).map_err(Errno::from_net_error)
+            }
             VfsEntry::Vsock(vid) => self.vfs.vsock.recv_stream(*vid, dst),
             VfsEntry::VirtioConsole => self.vfs.vconsole.read_bytes(dst, (file.flags() & O_NONBLOCK) != 0),
             VfsEntry::PvPanicDev => self.vfs.phase21.pvpanic.read_bytes(dst),
@@ -537,6 +541,11 @@ impl FdTable {
             }
             VfsEntry::PciEduDev => {
                 let n = self.vfs.phase24.pci_edu.read_at(file.offset(), dst)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
+            VfsEntry::PciOhciDev => {
+                let n = self.vfs.phase25.pci_ohci.read_topology_bytes(file.offset(), dst)?;
                 file.advance_offset(n);
                 Ok(n)
             }
@@ -705,11 +714,12 @@ impl FdTable {
                 file.advance_offset(n);
                 Ok(n)
             }
-            VfsEntry::Socket(sid) => self
-                .vfs
-                .net_stack
-                .sendto(*sid, src, None)
-                .map_err(Errno::from_net_error),
+            VfsEntry::Socket(sid) => {
+                if self.vfs.phase25.kctl_utun.has_utun_session(self.owner_pid, *sid as u64) {
+                    return self.vfs.phase25.kctl_utun.inject_utun_packet_raw(self.owner_pid, *sid as u64, src);
+                }
+                self.vfs.net_stack.sendto(*sid, src, None).map_err(Errno::from_net_error)
+            }
             VfsEntry::PosixShm(shm) => {
                 let off = file.offset();
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
@@ -731,7 +741,7 @@ impl FdTable {
             | VfsEntry::PtmxMux
             | VfsEntry::FsEventsControl
             | VfsEntry::FsEventsClone(_)
-            | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::WatchdogDev => Err(Errno::Eacces),
+            | VfsEntry::PciOhciDev | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::WatchdogDev => Err(Errno::Eacces),
         }
     }
 
@@ -814,6 +824,7 @@ impl FdTable {
             VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.read_at(offset, dst),
             VfsEntry::SdhciMmcDev => self.vfs.phase23.sdhci_mmc.read_at(offset, dst),
             VfsEntry::PciEduDev => self.vfs.phase24.pci_edu.read_at(offset, dst),
+            VfsEntry::PciOhciDev => self.vfs.phase25.pci_ohci.read_topology_bytes(offset, dst),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.read_bytes_at(offset, dst, use_hw)

@@ -155,10 +155,31 @@ impl XnuSyscallRouter {
 
             SYS_SETSOCKOPT => {
                 let fd = frame.arg0_rdi as i32;
+                let level = frame.arg1_rsi as i32;
+                let optname = frame.arg2_rdx as i32;
+                let optval_va = frame.arg3_r10;
+                let optlen = frame.arg4_r8 as usize;
                 if proc.fds.lock().get_vsock_id(fd).is_some() {
                     return Ok(0);
                 }
-                let _sid = proc.fds.lock().get_socket_id(fd)?;
+                let sid = proc.fds.lock().get_socket_id(fd)?;
+                if level == crate::kctl_utun::SYSPROTO_CONTROL_DARWIN
+                    && proc.vfs.phase25.kctl_utun.has_utun_session(proc.pid, sid as u64)
+                    && optval_va != 0
+                    && optlen >= 4
+                {
+                    let raw4 = proc.task.vm.lock().read_user_bytes(optval_va, 4).map_err(Errno::from_kern_return)?;
+                    let val = u32::from_le_bytes([raw4[0], raw4[1], raw4[2], raw4[3]]);
+                    match optname {
+                        crate::kctl_utun::UTUN_OPT_FLAGS => {
+                            proc.vfs.phase25.kctl_utun.set_utun_flags_raw(proc.pid, sid as u64, val)?;
+                        }
+                        crate::kctl_utun::UTUN_OPT_EXT_IFDATA_STATS => {
+                            proc.vfs.phase25.kctl_utun.set_utun_ext_ifdata_stats_raw(proc.pid, sid as u64, val != 0)?;
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(0)
             }
             SYS_GETSOCKOPT => {
@@ -187,6 +208,43 @@ impl XnuSyscallRouter {
                     return Ok(0);
                 }
                 let sid = proc.fds.lock().get_socket_id(fd)?;
+                if level == crate::kctl_utun::SYSPROTO_CONTROL_DARWIN
+                    && proc.vfs.phase25.kctl_utun.has_utun_session(proc.pid, sid as u64)
+                {
+                    match optname {
+                        crate::kctl_utun::UTUN_OPT_IFNAME => {
+                            let ifname = proc.vfs.phase25.kctl_utun.get_utun_ifname_raw(proc.pid, sid as u64)?;
+                            let mut cbytes = ifname.into_bytes();
+                            cbytes.push(0);
+                            let mut vm = proc.task.vm.lock();
+                            let cap = if optlen_va != 0 {
+                                let lb = vm.read_user_bytes(optlen_va, 4).map_err(Errno::from_kern_return)?;
+                                (u32::from_le_bytes([lb[0], lb[1], lb[2], lb[3]]) as usize).min(cbytes.len())
+                            } else {
+                                cbytes.len()
+                            };
+                            if optval_va != 0 && cap > 0 {
+                                vm.write_user_bytes(optval_va, &cbytes[..cap]).map_err(Errno::from_kern_return)?;
+                            }
+                            if optlen_va != 0 {
+                                vm.write_user_bytes(optlen_va, &(cap as u32).to_le_bytes()).map_err(Errno::from_kern_return)?;
+                            }
+                            return Ok(0);
+                        }
+                        crate::kctl_utun::UTUN_OPT_FLAGS => {
+                            let fl = proc.vfs.phase25.kctl_utun.get_utun_flags_raw(proc.pid, sid as u64)?;
+                            let mut vm = proc.task.vm.lock();
+                            if optval_va != 0 {
+                                vm.write_user_bytes(optval_va, &fl.to_le_bytes()).map_err(Errno::from_kern_return)?;
+                            }
+                            if optlen_va != 0 {
+                                vm.write_user_bytes(optlen_va, &4u32.to_le_bytes()).map_err(Errno::from_kern_return)?;
+                            }
+                            return Ok(0);
+                        }
+                        _ => {}
+                    }
+                }
                 if level == 0 && optname == 1 && proc.vfs.net_stack.socket_domain(sid) != Ok(1) {
                     if optlen_va != 0 {
                         proc.task
@@ -342,6 +400,17 @@ impl XnuSyscallRouter {
                     .map_err(Errno::from_kern_return)?;
                 let fam = if raw[1] != 0 { raw[1] } else { raw[0] };
                 if fam == AF_SYSTEM || proc.vfs.net_stack.socket_domain(sid) == Ok(AF_SYSTEM) {
+                    if let Some(sctl) = crate::kctl_utun::SockaddrCtlWire::decode(&raw) {
+                        if sctl.sc_id == crate::kctl_utun::KCTL_ID_UTUN_CONTROL {
+                            let euid = proc.euid.load(Ordering::Acquire);
+                            let _ = proc.vfs.phase25.kctl_utun.connect_utun_session_raw(
+                                euid,
+                                proc.pid,
+                                sid as u64,
+                                sctl.sc_unit,
+                            )?;
+                        }
+                    }
                     proc.vfs
                         .net_stack
                         .connect_pf_system(sid, &raw)

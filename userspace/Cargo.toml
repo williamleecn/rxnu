@@ -82,6 +82,11 @@ members = [
     "bin-pthcwdctl",
     "bin-eductl",
     "bin-macexecctl",
+    "bin-machvmctl",
+    "bin-migpolctl",
+    "bin-utunctl",
+    "bin-ohcictl",
+    "bin-rxnu24ctl",
 ]
 
 [profile.release]

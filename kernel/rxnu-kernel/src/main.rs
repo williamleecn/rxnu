@@ -381,6 +381,7 @@ mod ivshmem_boot;
 mod sdhci_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod edu_boot;
+mod ohci_boot;
 mod vcon_boot;
 mod vsock_boot;
 

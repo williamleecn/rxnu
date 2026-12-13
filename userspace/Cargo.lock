@@ -119,8 +119,16 @@ name = "bin-machbridgectl"
 version = "18.0.0"
 
 [[package]]
+name = "bin-machvmctl"
+version = "23.1.0"
+
+[[package]]
 name = "bin-maclabelctl"
 version = "18.0.0"
+
+[[package]]
+name = "bin-migpolctl"
+version = "23.2.0"
 
 [[package]]
 name = "bin-mountprivctl"
@@ -149,6 +157,10 @@ version = "16.0.0"
 [[package]]
 name = "bin-nvramctl"
 version = "11.1.0"
+
+[[package]]
+name = "bin-ohcictl"
+version = "23.4.0"
 
 [[package]]
 name = "bin-overridectl"
@@ -197,6 +209,10 @@ version = "10.0.0"
 [[package]]
 name = "bin-rxnu100ctl"
 version = "19.0.0"
+
+[[package]]
+name = "bin-rxnu24ctl"
+version = "24.0.0"
 
 [[package]]
 name = "bin-rxsh"
@@ -266,6 +282,10 @@ name = "bin-uname"
 version = "1.0.0"
 
 [[package]]
+name = "bin-utunctl"
+version = "23.3.0"
+
+[[package]]
 name = "bin-uuidpolctl"
 version = "15.0.0"
 
@@ -331,4 +351,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "23.0.0"
+version = "24.0.0"

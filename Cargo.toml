@@ -39,6 +39,7 @@ members = [
     "drivers/drv-ivshmem-pci",
     "drivers/drv-sdhci-pci",
     "drivers/drv-pci-edu",
+    "drivers/drv-pci-ohci",
     "drivers/drv-intel-e1000e",
     "drivers/drv-intel-igc",
     "drivers/drv-hid-input",
@@ -50,7 +51,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "23.0.0"
+version = "24.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

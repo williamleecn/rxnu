@@ -1,0 +1,6 @@
+[package]
+name = "bin-rxnu24ctl"
+version = "24.0.0"
+edition = "2021"
+
+[dependencies]
