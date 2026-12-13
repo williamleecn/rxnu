@@ -1,0 +1,6 @@
+[package]
+name = "bin-pmsetsmcctl"
+version = "27.3.0"
+edition = "2021"
+
+[dependencies]
