@@ -1,0 +1,13 @@
+Port 22
+Port 2222
+ListenAddress 0.0.0.0
+HostKey /private/etc/ssh/ssh_host_ed25519_key
+AuthorizedKeysFile /private/var/root/.ssh/authorized_keys
+PubkeyAuthentication yes
+UsePAM no
+UseDNS no
+PermitRootLogin yes
+PasswordAuthentication yes
+PermitEmptyPasswords yes
+StrictModes no
+PidFile /private/var/run/sshd.pid

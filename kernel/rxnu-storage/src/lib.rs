@@ -37,6 +37,11 @@ pub const APPLE_HFS_PLUS_PART_TYPE_GUID: [u8; 16] = [
     0x00, 0x53, 0x46, 0x48, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
 ];
 
+/// Mixed-endian wire bytes for RXNU RootFS Overlay (`RXNUOVL1`) Partition Type GUID `52584E55-4F56-4C59-8000-000000000001`.
+pub const RXNU_OVERLAY_PART_TYPE_GUID: [u8; 16] = [
+    0x55, 0x4E, 0x58, 0x52, 0x56, 0x4F, 0x59, 0x4C, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
     IoError,
@@ -224,6 +229,11 @@ impl GptPartitionInfo {
     #[inline]
     pub fn is_apple_hfsplus(&self) -> bool {
         self.type_guid == APPLE_HFS_PLUS_PART_TYPE_GUID
+    }
+
+    #[inline]
+    pub fn is_rxnu_overlay(&self) -> bool {
+        self.type_guid == RXNU_OVERLAY_PART_TYPE_GUID
     }
 
     #[inline]

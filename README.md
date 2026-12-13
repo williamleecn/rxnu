@@ -21,11 +21,14 @@ Pure-Rust modern **Framekernel** reimplementation of macOS XNU (`Mach` + `BSD` +
 ### 1. Live `v6.0.0` GA Production Verification (Unmodified Apple `/sbin/launchd` PID 1 + `BaseSystem_15.2_24C101.dmg`)
 
 ```bash
+# Build the cross-platform (Linux & macOS, pure Python) dual-partition BaseSystem_15.2_rxnu.img (`Apple_HFS` + `RXNUOVL1` overlay from `rootfs/`):
+python3 scripts/build_rxnu_rootfs_img.py --base-dmg /path/to/BaseSystem_15.2_24C101.dmg --output /path/to/BaseSystem_15.2_rxnu.img
+
 # Automated 4-Core QEMU Q35 verification (PID 1 /sbin/launchd -> xpcproxy -> /bin/bash, launchctl, sh/dash, sw_vers, ls/awk/vi/tar/find, curl HTTP & HTTPS TLS 1.3, /sbin/reboot -q -> exit code 33):
-BASESYSTEM_HFS_IMG=/path/to/BaseSystem_15.2_hfsplus.img ./scripts/run_qemu_v6_launchd.sh --verify
+BASESYSTEM_HFS_IMG=/path/to/BaseSystem_15.2_rxnu.img ./scripts/run_qemu_v6_launchd.sh --verify
 
 # Interactive serial console supervised by PID 1 /sbin/launchd:
-BASESYSTEM_HFS_IMG=/path/to/BaseSystem_15.2_hfsplus.img ./scripts/run_qemu_v6_launchd.sh --interactive
+BASESYSTEM_HFS_IMG=/path/to/BaseSystem_15.2_rxnu.img ./scripts/run_qemu_v6_launchd.sh --interactive
 ```
 
 ### 2. Workspace Host Integration Tests (`tests/` Only, 20 Crates, `-D warnings`) & Full M1–M30 Hardware Regression Suite

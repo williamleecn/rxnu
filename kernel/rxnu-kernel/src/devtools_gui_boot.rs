@@ -407,63 +407,6 @@ where
     Ok(mounted_nodes)
 }
 
-const ALLOWED_GUI_LAUNCH_DAEMONS: &[&str] = &[
-    "com.apple.WindowServer.plist", "com.apple.hidd.plist", "com.apple.recoveryosd.plist",
-    "com.apple.recoverylogd.plist", "com.apple.securityd.plist", "com.apple.trustd.plist",
-    "com.apple.trustdFileHelper.plist", "com.apple.TrustEvaluationAgent.system.plist",
-    "com.apple.runningboardd.plist", "com.apple.tccd.system.plist", "com.apple.coreservicesd.plist",
-    "com.apple.coreservices.launchservicesd.plist", "com.apple.coreservices.appleevents.plist",
-    "com.apple.lsd.plist", "com.apple.distnoted.xpc.daemon.plist", "com.apple.pboard.plist",
-    "com.apple.iconservices.iconservicesd.plist", "com.apple.iconservices.iconservicesagent.plist",
-    "com.apple.InstallerProgress.plist", "com.apple.powerd.plist",
-    "com.apple.UserEventAgent-System.plist", "com.apple.secinitd.plist",
-    "com.apple.containermanagerd.system.plist", "com.apple.notifyd.plist",
-    "com.apple.bsd.dirhelper.plist", "com.apple.cfprefsd.xpc.daemon.plist",
-    "com.apple.diskmanagementstartup.plist", "com.apple.logd.plist",
-    "com.apple.DiskArbitration.diskarbitrationd.plist", "com.apple.opendirectoryd.plist",
-    "com.apple.configd.plist", "com.apple.SystemConfiguration.configd.plist",
-    "com.apple.fontd.plist", "com.apple.MobileFileIntegrity.plist",
-    "com.apple.systemkeychain.plist",
-];
-
-const ALLOWED_GUI_LAUNCH_AGENTS: &[&str] = &[
-    "com.apple.recoveryos_agent.plist", "com.apple.cfprefsd.xpc.agent.plist",
-    "com.apple.distnoted.xpc.agent.plist", "com.apple.fontd.plist",
-    "com.apple.fontd.useragent.plist", "com.apple.fontworker.plist",
-    "com.apple.FontWorker.plist", "com.apple.lsd.plist",
-    "com.apple.pbs.plist", "com.apple.pboard.plist",
-    "com.apple.tccd.plist", "com.apple.iconservices.iconservicesagent.plist",
-    "com.apple.trustdAgent.plist", "com.apple.trustd.agent.plist",
-    "com.apple.TrustEvaluationAgent.plist", "com.apple.containermanagerd.plist",
-    "com.apple.UserEventAgent-Aqua.plist",
-];
-
-const GUI_RECOVERY_DIRS: &[&str] = &[
-    "/private", "/private/tmp", "/private/var", "/private/var/empty", "/private/var/run",
-    "/private/var/audit", "/private/var/log", "/private/var/db", "/private/var/db/crls",
-    "/private/var/db/mds", "/private/var/db/mds/system", "/private/var/db/mds/messages",
-    "/private/var/db/hidd", "/private/var/db/RunningBoard", "/private/var/db/locationd",
-    "/private/var/root", "/private/var/root/Library", "/private/var/root/Library/Caches",
-    "/private/var/root/Library/Preferences", "/private/var/root/Library/Keychains",
-    "/private/var/folders", "/private/var/folders/zz",
-    "/private/var/protected", "/private/var/protected/trustd",
-    "/private/var/protected/trustd/private", "/private/var/Keychains", "/private/etc",
-    "/Library", "/Library/Caches", "/Library/Caches/com.apple.iconservices.store",
-    "/Library/Preferences", "/Library/LaunchDaemons", "/Library/RXNU", "/Library/Keychains",
-    "/System", "/System/Installation", "/System/Installation/CDIS",
-    "/System/Cryptexes", "/System/Cryptexes/App", "/System/Cryptexes/App/System",
-    "/System/Cryptexes/App/System/Library", "/System/Cryptexes/App/System/Library/LaunchDaemons",
-    "/Library/Apple", "/Library/Apple/System", "/Library/Apple/System/Library",
-    "/Library/Apple/System/Library/LaunchDaemons", "/private/var/db/ManagedConfigurationFiles",
-    "/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices",
-    "/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices/LaunchDaemons",
-    "/usr", "/usr/local", "/usr/local/bin", "/usr/libexec", "/usr/sbin",
-    "/private/var/db/diagnostics", "/private/var/db/diagnostics/Persist",
-    "/private/var/db/diagnostics/Special", "/private/var/db/diagnostics/Signpost",
-    "/private/var/db/diagnostics/HighVolume", "/private/var/db/uuidtext",
-    "/private/var/db/uuidtext/dsc", "/Volumes",
-];
-
 /// Verified Darwin 24 (`macOS 15.2`) `/private/var/folders/<2>/<30>` system & console UID table
 /// matching `libsystem_info` (`_mbr_uid_to_uuid @ 0x1223`) and `libsystem_coreservices` (`___user_local_dirname @ 0x14ab`).
 pub const DEFAULT_DARWIN_SYSTEM_VAR_FOLDERS: &[(u32, &str)] = &[
@@ -586,100 +529,7 @@ pub fn provision_darwin_var_folders_for_uids(vfs: &RamFs, entries: &[(u32, &str)
     }
 }
 
-fn build_xpc_daemon_plist(label: &str, prog_args: &[&str], mach_services: &[&str], include_cf_utf8: bool, run_at_load: bool) -> Vec<u8> {
-    let mut s = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n");
-    s.push_str(&format!("    <key>Label</key><string>{}</string>\n    <key>ProgramArguments</key><array>", label));
-    for arg in prog_args { s.push_str(&format!("<string>{}</string>", arg)); }
-    s.push_str("</array>\n    <key>StandardInPath</key><string>/dev/null</string>\n    <key>StandardOutPath</key><string>/dev/null</string>\n    <key>StandardErrorPath</key><string>/dev/null</string>\n    <key>POSIXSpawnType</key><string>Interactive</string>\n");
-    if run_at_load { s.push_str("    <key>RunAtLoad</key><true/>\n"); }
-    s.push_str("    <key>EnvironmentVariables</key><dict><key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string>");
-    if include_cf_utf8 { s.push_str("<key>__CF_USER_TEXT_ENCODING</key><string>0x0:0:0</string>"); }
-    s.push_str("</dict>\n    <key>MachServices</key><dict>");
-    for svc in mach_services { s.push_str(&format!("<key>{}</key><true/>", svc)); }
-    s.push_str("</dict>\n</dict></plist>\n");
-    s.into_bytes()
-}
-
-/// Provisions the Wave 1 Track B4 / Wave 4 Track 8 graphical `launchd` bootstrap overlay for booting
-/// `WindowServer -daemon` -> `recoveryosd` (+ `RecoveryOS Agent.app` & `Language Chooser.app`) ->
-/// `Recovery Springboard.app` alongside `org.rxnu.console` on `/dev/console`.
-#[allow(dead_code)]
-pub fn provision_gui_recovery_launchd_overlay(vfs: &RamFs) {
-    if let Some(hfs) = vfs.mounted_hfsplus_root() {
-        if let Ok(daemons) = hfs.readdir("/System/Library/LaunchDaemons") {
-            for ent in daemons {
-                if !ALLOWED_GUI_LAUNCH_DAEMONS.contains(&ent.name.as_str()) {
-                    let _ = vfs.unlink(&format!("/System/Library/LaunchDaemons/{}", ent.name));
-                }
-            }
-        }
-        if let Ok(agents) = hfs.readdir("/System/Library/LaunchAgents") {
-            for ent in agents {
-                if !ALLOWED_GUI_LAUNCH_AGENTS.contains(&ent.name.as_str()) {
-                    let _ = vfs.unlink(&format!("/System/Library/LaunchAgents/{}", ent.name));
-                }
-            }
-        }
-        for xpc_dir in [
-            "/System/Library/PrivateFrameworks/AccountPolicy.framework/XPCServices",
-            "/System/Library/PrivateFrameworks/AccountPolicy.framework/Versions/A/XPCServices",
-            "/System/Library/PrivateFrameworks/MobileAsset.framework/XPCServices",
-            "/System/Library/PrivateFrameworks/MobileAsset.framework/Versions/A/XPCServices",
-        ] {
-            let _ = vfs.unlink(xpc_dir);
-        }
-    }
-
-    for &d in GUI_RECOVERY_DIRS { let _ = vfs.mkdir(d); }
-    let _ = vfs.chmod_path("/private/var/empty", 0o0555, false);
-    provision_darwin_var_folders_for_uids(vfs, DEFAULT_DARWIN_SYSTEM_VAR_FOLDERS);
-
-    let fast_exit0 = rxnu_bsd::amfi::build_adhoc_signed_static_exit0_macho("com.apple.rxnu.bootstub")
-        .unwrap_or_else(|_| b"#!/bin/sh\nexit 0\n".to_vec());
-    for stub in [
-        "/usr/libexec/rc.temporaryDataVolume",
-        "/System/Installation/CDIS/mountrecursive",
-        "/private/etc/rc.cdrom",
-        "/usr/sbin/BootCacheControl",
-    ] {
-        let _ = vfs.insert_file_with_mode(stub, 0o100755, fast_exit0.clone());
-        let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, stub);
-    }
-    crate::staged_tools_boot::provision_staged_rxnu_tools(vfs);
-    vfs.enable_oslog_device();
-
-    for (plist_path, payload) in [
-        ("/System/Library/LaunchDaemons/com.apple.logd.plist", build_xpc_daemon_plist("com.apple.logd", &["/usr/libexec/logd"], &["com.apple.logd", "com.apple.logd.events", "com.apple.logd.admin", "com.apple.logd.cachedelete"], false, false)),
-        ("/System/Library/LaunchDaemons/com.apple.DiskArbitration.diskarbitrationd.plist", build_xpc_daemon_plist("com.apple.DiskArbitration.diskarbitrationd", &["/usr/libexec/diskarbitrationd"], &["com.apple.DiskArbitration.diskarbitrationd"], false, true)),
-        ("/System/Library/LaunchDaemons/com.apple.opendirectoryd.plist", build_xpc_daemon_plist("com.apple.opendirectoryd", &["/usr/libexec/opendirectoryd"], &["com.apple.system.opendirectoryd.api"], true, false)),
-        ("/System/Library/LaunchDaemons/com.apple.configd.plist", build_xpc_daemon_plist("com.apple.configd", &["/usr/libexec/configd", "-b"], &["com.apple.SystemConfiguration.configd", "com.apple.SystemConfiguration.configd.watchdog"], false, false)),
-        ("/System/Library/LaunchDaemons/com.apple.MobileFileIntegrity.plist", build_xpc_daemon_plist("com.apple.MobileFileIntegrity", &["/usr/libexec/amfid"], &["com.apple.MobileFileIntegrity"], false, false)),
-    ] {
-        let _ = vfs.insert_file_with_mode(plist_path, 0o100644, payload);
-    }
-
-    let console_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-    <key>Label</key><string>org.rxnu.console</string>
-    <key>Program</key><string>/bin/bash</string>
-    <key>ProgramArguments</key><array>
-        <string>/bin/bash</string>
-        <string>-c</string>
-        <string>export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/private/var/root TERM=vt100 GOROOT=/usr/local SDKROOT=/usr/local/sdk/MacOSX15.2.sdk; echo "[org.rxnu.console] /bin/bash GUI+CLI console ready (PID=$$ PPID=$PPID)"; exec /bin/bash --norc --noprofile -s</string>
-    </array>
-    <key>RunAtLoad</key><true/>
-    <key>AbandonProcessGroup</key><true/>
-    <key>StandardInPath</key><string>/dev/console</string>
-    <key>StandardOutPath</key><string>/dev/console</string>
-    <key>StandardErrorPath</key><string>/dev/console</string>
-    <key>WorkingDirectory</key><string>/</string>
-</dict></plist>
-"#;
-    let _ = vfs.insert_file_with_mode("/System/Library/LaunchDaemons/org.rxnu.console.plist", 0o100644, console_plist.to_vec());
-    let _ = vfs.insert_file_with_mode("/private/etc/hosts", 0o100644, b"127.0.0.1\tlocalhost\n::1\tlocalhost\n10.0.3.2\trxnu-host.test\n".to_vec());
-    let _ = vfs.insert_file_with_mode("/private/etc/resolv.conf", 0o100644, b"nameserver 10.0.3.3\n".to_vec());
-
+fn prewarm_gui_recovery_cdhashes(vfs: &RamFs) {
     for gui_bin in [
         "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer",
         "/usr/libexec/hidd", "/usr/libexec/recoveryosd", "/usr/sbin/securityd",
@@ -696,12 +546,13 @@ pub fn provision_gui_recovery_launchd_overlay(vfs: &RamFs) {
     }
 }
 
-/// Mounts SATA Port 4 `RXNUTD01` test/sentinel disk, selects graphical (`WindowServer` ->
-/// `recoveryosd` -> `Recovery Springboard.app`) vs headless CLI `launchd` overlay based on
-/// `/usr/bin/rxnu_gui_mode`, ensures Darwin `/private/var/folders/<2>/<30>` trees exist for both
-/// modes, and demand-mounts SATA Port 5 `RXNUDEV1` macOS `x86_64` DevTools at `/usr/local`.
+/// Mounts SATA Port 4 `RXNUTD01` test/sentinel disk, applies the declarative `RXNUOVL1`
+/// GPT Partition 2 rootfs overlay from `BaseSystem_15.2_rxnu.img` (selecting CLI vs GUI
+/// profile via `/usr/bin/rxnu_gui_mode`), provisions Darwin `/private/var/folders`, and
+/// demand-mounts SATA Port 5 `RXNUDEV1` macOS `x86_64` DevTools at `/usr/local`.
 pub(crate) fn bootstrap_external_disks_and_launchd(
     vfs: &RamFs,
+    root_disk: Option<Arc<dyn BlockDevice>>,
     ahci_uc: Option<Arc<dyn rio_kit::UserClient>>,
 ) -> bool {
     if let Some(ref uc) = ahci_uc {
@@ -715,12 +566,40 @@ pub(crate) fn bootstrap_external_disks_and_launchd(
     }
     let gui_mode = vfs.lookup_ex("/usr/bin/rxnu_gui_mode", false).is_ok();
     if gui_mode {
-        kprintln!("[pid 0: kernel_task] RXNU Graphical RecoveryOS mode active (/usr/bin/rxnu_gui_mode): enabling WindowServer + recoveryosd + Recovery Springboard.app");
-        provision_gui_recovery_launchd_overlay(vfs);
-    } else {
-        crate::production_boot::provision_basesystem_launchd_overlay(vfs);
-        provision_darwin_var_folders_for_uids(vfs, DEFAULT_DARWIN_SYSTEM_VAR_FOLDERS);
+        kprintln!("[pid 0: kernel_task] RXNU Graphical RecoveryOS mode active (/usr/bin/rxnu_gui_mode)");
     }
+
+    if let Some(ref disk) = root_disk {
+        match rxnu_bsd::rootfs_overlay::mount_gpt_rootfs_overlay(vfs, disk, gui_mode) {
+            Ok(stats) => {
+                kprintln!(
+                    "[pid 0: kernel_task] Mounted RXNUOVL1 rootfs overlay (profile={}, eager={} files, lazy={} files / {} MiB demand-paged, dirs={}, whiteouts={}, pruned={}, stubs={})",
+                    if gui_mode { "gui" } else { "cli" },
+                    stats.eager_files,
+                    stats.lazy_files,
+                    stats.lazy_logical_bytes / (1024 * 1024),
+                    stats.dirs,
+                    stats.whiteouts,
+                    stats.pruned_entries,
+                    stats.exit0_stubs
+                );
+            }
+            Err(reason) => {
+                kprintln!(
+                    "[pid 0: kernel_task] WARNING: RXNUOVL1 rootfs overlay not mounted ({}) — rebuild root image with `python3 scripts/build_rxnu_rootfs_img.py`!",
+                    reason
+                );
+            }
+        }
+    }
+
+    provision_darwin_var_folders_for_uids(vfs, DEFAULT_DARWIN_SYSTEM_VAR_FOLDERS);
+    crate::staged_tools_boot::provision_staged_rxnu_tools(vfs);
+    vfs.enable_oslog_device();
+    if gui_mode {
+        prewarm_gui_recovery_cdhashes(vfs);
+    }
+
     if let Some(uc) = ahci_uc {
         let devtools_disk: Arc<dyn BlockDevice> = Arc::new(crate::production_boot::ProdSataBlockDevice {
             uc,

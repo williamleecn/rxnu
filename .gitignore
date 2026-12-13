@@ -11,3 +11,5 @@ macos15_base/
 .idea/
 *.swp
 *~
+__pycache__/
+*.pyc

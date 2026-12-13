@@ -1,0 +1,175 @@
+{
+  "version": 1,
+  "modes": {
+    "/private/etc/master.passwd": "0600",
+    "/private/var/empty": "0555",
+    "/private/var/root/.ssh": "0700"
+  },
+  "eager_prefixes": [
+    "/private/",
+    "/System/Library/LaunchDaemons/",
+    "/Library/RXNU/"
+  ],
+  "dirs": {
+    "common": [
+      "/private",
+      "/private/tmp",
+      "/private/var",
+      "/private/var/empty",
+      "/private/var/run",
+      "/private/var/log",
+      "/private/var/db",
+      "/private/var/root",
+      "/private/var/root/.ssh",
+      "/private/var/folders",
+      "/private/var/protected",
+      "/private/var/protected/trustd",
+      "/private/var/protected/trustd/private",
+      "/private/var/Keychains",
+      "/private/etc",
+      "/private/etc/ssh",
+      "/Library",
+      "/Library/LaunchDaemons",
+      "/Library/RXNU",
+      "/Library/Keychains",
+      "/System/Cryptexes",
+      "/System/Cryptexes/App",
+      "/System/Cryptexes/App/System",
+      "/System/Cryptexes/App/System/Library",
+      "/System/Cryptexes/App/System/Library/LaunchDaemons",
+      "/Library/Apple",
+      "/Library/Apple/System",
+      "/Library/Apple/System/Library",
+      "/Library/Apple/System/Library/LaunchDaemons",
+      "/private/var/db/ManagedConfigurationFiles",
+      "/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices",
+      "/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices/LaunchDaemons",
+      "/usr",
+      "/usr/local",
+      "/usr/local/bin",
+      "/usr/libexec",
+      "/usr/sbin",
+      "/private/var/db/diagnostics",
+      "/private/var/db/diagnostics/Persist",
+      "/private/var/db/diagnostics/Special",
+      "/private/var/db/diagnostics/Signpost",
+      "/private/var/db/diagnostics/HighVolume",
+      "/private/var/db/uuidtext",
+      "/private/var/db/uuidtext/dsc",
+      "/Volumes"
+    ],
+    "gui": [
+      "/private/var/audit",
+      "/private/var/db/crls",
+      "/private/var/db/mds",
+      "/private/var/db/mds/system",
+      "/private/var/db/mds/messages",
+      "/private/var/db/hidd",
+      "/private/var/db/RunningBoard",
+      "/private/var/db/locationd",
+      "/private/var/root/Library",
+      "/private/var/root/Library/Caches",
+      "/private/var/root/Library/Preferences",
+      "/private/var/root/Library/Keychains",
+      "/private/var/folders/zz",
+      "/Library/Caches",
+      "/Library/Caches/com.apple.iconservices.store",
+      "/Library/Preferences",
+      "/System",
+      "/System/Installation",
+      "/System/Installation/CDIS"
+    ]
+  },
+  "whiteouts": {
+    "common": [
+      "/System/Library/PrivateFrameworks/AccountPolicy.framework/XPCServices",
+      "/System/Library/PrivateFrameworks/AccountPolicy.framework/Versions/A/XPCServices",
+      "/System/Library/PrivateFrameworks/MobileAsset.framework/XPCServices",
+      "/System/Library/PrivateFrameworks/MobileAsset.framework/Versions/A/XPCServices"
+    ],
+    "cli": [
+      "/System/Library/Frameworks/Security.framework/XPCServices",
+      "/System/Library/Frameworks/Security.framework/Versions/A/XPCServices"
+    ],
+    "gui": []
+  },
+  "prune_dirs": {
+    "cli": {
+      "/System/Library/LaunchDaemons": [
+        "com.apple.notifyd.plist",
+        "com.apple.bsd.dirhelper.plist",
+        "com.apple.cfprefsd.xpc.daemon.plist",
+        "com.apple.diskmanagementstartup.plist"
+      ],
+      "/System/Library/LaunchAgents": []
+    },
+    "gui": {
+      "/System/Library/LaunchDaemons": [
+        "com.apple.WindowServer.plist",
+        "com.apple.hidd.plist",
+        "com.apple.recoveryosd.plist",
+        "com.apple.recoverylogd.plist",
+        "com.apple.securityd.plist",
+        "com.apple.trustd.plist",
+        "com.apple.trustdFileHelper.plist",
+        "com.apple.TrustEvaluationAgent.system.plist",
+        "com.apple.runningboardd.plist",
+        "com.apple.tccd.system.plist",
+        "com.apple.coreservicesd.plist",
+        "com.apple.coreservices.launchservicesd.plist",
+        "com.apple.coreservices.appleevents.plist",
+        "com.apple.lsd.plist",
+        "com.apple.distnoted.xpc.daemon.plist",
+        "com.apple.pboard.plist",
+        "com.apple.iconservices.iconservicesd.plist",
+        "com.apple.iconservices.iconservicesagent.plist",
+        "com.apple.InstallerProgress.plist",
+        "com.apple.powerd.plist",
+        "com.apple.UserEventAgent-System.plist",
+        "com.apple.secinitd.plist",
+        "com.apple.containermanagerd.system.plist",
+        "com.apple.notifyd.plist",
+        "com.apple.bsd.dirhelper.plist",
+        "com.apple.cfprefsd.xpc.daemon.plist",
+        "com.apple.diskmanagementstartup.plist",
+        "com.apple.logd.plist",
+        "com.apple.DiskArbitration.diskarbitrationd.plist",
+        "com.apple.opendirectoryd.plist",
+        "com.apple.configd.plist",
+        "com.apple.SystemConfiguration.configd.plist",
+        "com.apple.fontd.plist",
+        "com.apple.MobileFileIntegrity.plist",
+        "com.apple.systemkeychain.plist"
+      ],
+      "/System/Library/LaunchAgents": [
+        "com.apple.recoveryos_agent.plist",
+        "com.apple.cfprefsd.xpc.agent.plist",
+        "com.apple.distnoted.xpc.agent.plist",
+        "com.apple.fontd.plist",
+        "com.apple.fontd.useragent.plist",
+        "com.apple.fontworker.plist",
+        "com.apple.FontWorker.plist",
+        "com.apple.lsd.plist",
+        "com.apple.pbs.plist",
+        "com.apple.pboard.plist",
+        "com.apple.tccd.plist",
+        "com.apple.iconservices.iconservicesagent.plist",
+        "com.apple.trustdAgent.plist",
+        "com.apple.trustd.agent.plist",
+        "com.apple.TrustEvaluationAgent.plist",
+        "com.apple.containermanagerd.plist",
+        "com.apple.UserEventAgent-Aqua.plist"
+      ]
+    }
+  },
+  "exit0_stubs": {
+    "common": [
+      "/usr/libexec/rc.temporaryDataVolume",
+      "/private/etc/rc.cdrom",
+      "/usr/sbin/BootCacheControl"
+    ],
+    "gui": [
+      "/System/Installation/CDIS/mountrecursive"
+    ]
+  }
+}

@@ -339,267 +339,6 @@ fn init_gop_vt0_console_sink(fb_info: rxnu_hal::boot_proto::FramebufferInfo) {
     }
 }
 
-pub(crate) fn provision_basesystem_launchd_overlay(vfs: &RamFs) {
-    if let Some(hfs) = vfs.mounted_hfsplus_root() {
-        const ALLOWED_CORE_XPC_DAEMONS: &[&str] = &[
-            "com.apple.notifyd.plist",
-            "com.apple.bsd.dirhelper.plist",
-            "com.apple.cfprefsd.xpc.daemon.plist",
-            "com.apple.diskmanagementstartup.plist",
-        ];
-        if let Ok(daemons) = hfs.readdir("/System/Library/LaunchDaemons") {
-            for ent in daemons {
-                if ALLOWED_CORE_XPC_DAEMONS.contains(&ent.name.as_str()) {
-                    continue;
-                }
-                let p = format!("/System/Library/LaunchDaemons/{}", ent.name);
-                let _ = vfs.unlink(&p);
-            }
-        }
-        if let Ok(agents) = hfs.readdir("/System/Library/LaunchAgents") {
-            for ent in agents {
-                let p = format!("/System/Library/LaunchAgents/{}", ent.name);
-                let _ = vfs.unlink(&p);
-            }
-        }
-        for xpc_dir in [
-            "/System/Library/Frameworks/Security.framework/XPCServices",
-            "/System/Library/Frameworks/Security.framework/Versions/A/XPCServices",
-            "/System/Library/PrivateFrameworks/AccountPolicy.framework/XPCServices",
-            "/System/Library/PrivateFrameworks/AccountPolicy.framework/Versions/A/XPCServices",
-            "/System/Library/PrivateFrameworks/MobileAsset.framework/XPCServices",
-            "/System/Library/PrivateFrameworks/MobileAsset.framework/Versions/A/XPCServices",
-        ] {
-            let _ = vfs.unlink(xpc_dir);
-        }
-    }
-
-    for d in [
-        "/private",
-        "/private/tmp",
-        "/private/var",
-        "/private/var/run",
-        "/private/var/log",
-        "/private/var/db",
-        "/private/var/root",
-        "/private/var/folders",
-        "/private/var/protected",
-        "/private/var/protected/trustd",
-        "/private/var/protected/trustd/private",
-        "/private/var/Keychains",
-        "/private/etc",
-        "/Library",
-        "/Library/LaunchDaemons",
-        "/Library/RXNU",
-        "/Library/Keychains",
-        "/System/Cryptexes",
-        "/System/Cryptexes/App",
-        "/System/Cryptexes/App/System",
-        "/System/Cryptexes/App/System/Library",
-        "/System/Cryptexes/App/System/Library/LaunchDaemons",
-        "/Library/Apple",
-        "/Library/Apple/System",
-        "/Library/Apple/System/Library",
-        "/Library/Apple/System/Library/LaunchDaemons",
-        "/private/var/db/ManagedConfigurationFiles",
-        "/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices",
-        "/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices/LaunchDaemons",
-        "/usr",
-        "/usr/local",
-        "/usr/local/bin",
-        "/usr/libexec",
-        "/usr/sbin",
-        "/private/var/db/diagnostics",
-        "/private/var/db/diagnostics/Persist",
-        "/private/var/db/diagnostics/Special",
-        "/private/var/db/diagnostics/Signpost",
-        "/private/var/db/diagnostics/HighVolume",
-        "/private/var/db/uuidtext",
-        "/private/var/db/uuidtext/dsc",
-        "/Volumes",
-    ] {
-        let _ = vfs.mkdir(d);
-    }
-
-    let fast_exit0 = rxnu_bsd::amfi::build_adhoc_signed_static_exit0_macho("com.apple.rxnu.bootstub")
-        .unwrap_or_else(|_| b"#!/bin/sh\nexit 0\n".to_vec());
-    for stub_path in [
-        "/usr/libexec/rc.temporaryDataVolume",
-        "/private/etc/rc.cdrom",
-        "/usr/sbin/BootCacheControl",
-    ] {
-        let _ = vfs.insert_file_with_mode(stub_path, 0o100755, fast_exit0.clone());
-        let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, stub_path);
-    }
-    crate::staged_tools_boot::provision_staged_rxnu_tools(vfs);
-    vfs.enable_oslog_device();
-
-    let logd_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>com.apple.logd</string>
-    <key>ProgramArguments</key><array><string>/usr/libexec/logd</string></array>
-    <key>StandardInPath</key><string>/dev/null</string>
-    <key>StandardOutPath</key><string>/dev/null</string>
-    <key>StandardErrorPath</key><string>/dev/null</string>
-    <key>POSIXSpawnType</key><string>Interactive</string>
-    <key>EnvironmentVariables</key><dict><key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string></dict>
-    <key>MachServices</key>
-    <dict>
-        <key>com.apple.logd</key><true/>
-        <key>com.apple.logd.events</key><true/>
-        <key>com.apple.logd.admin</key><true/>
-        <key>com.apple.logd.cachedelete</key><true/>
-    </dict>
-</dict>
-</plist>
-"#;
-    let _ = vfs.insert_file_with_mode(
-        "/Library/RXNU/com.apple.logd.plist",
-        0o100644,
-        logd_plist.to_vec(),
-    );
-
-    let da_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.apple.DiskArbitration.diskarbitrationd</string>
-    <key>ProgramArguments</key>
-    <array><string>/usr/libexec/diskarbitrationd</string></array>
-    <key>StandardInPath</key><string>/dev/null</string>
-    <key>StandardOutPath</key><string>/dev/null</string>
-    <key>StandardErrorPath</key><string>/dev/null</string>
-    <key>POSIXSpawnType</key><string>Interactive</string>
-    <key>EnvironmentVariables</key><dict><key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string></dict>
-    <key>RunAtLoad</key><true/>
-    <key>MachServices</key><dict><key>com.apple.DiskArbitration.diskarbitrationd</key><true/></dict>
-</dict>
-</plist>
-"#;
-    let _ = vfs.insert_file_with_mode(
-        "/System/Library/LaunchDaemons/com.apple.DiskArbitration.diskarbitrationd.plist",
-        0o100644,
-        da_plist.to_vec(),
-    );
-
-    let od_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>com.apple.opendirectoryd</string>
-    <key>ProgramArguments</key><array><string>/usr/libexec/opendirectoryd</string></array>
-    <key>StandardInPath</key><string>/dev/null</string>
-    <key>StandardOutPath</key><string>/dev/null</string>
-    <key>StandardErrorPath</key><string>/dev/null</string>
-    <key>POSIXSpawnType</key><string>Interactive</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string>
-        <key>__CF_USER_TEXT_ENCODING</key><string>0x0:0:0</string>
-    </dict>
-    <key>MachServices</key>
-    <dict>
-        <key>com.apple.system.opendirectoryd.api</key><true/>
-    </dict>
-</dict>
-</plist>
-"#;
-    let _ = vfs.insert_file_with_mode(
-        "/System/Library/LaunchDaemons/com.apple.opendirectoryd.plist",
-        0o100644,
-        od_plist.to_vec(),
-    );
-
-    let configd_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>com.apple.configd</string>
-    <key>ProgramArguments</key><array><string>/usr/libexec/configd</string><string>-b</string></array>
-    <key>StandardInPath</key><string>/dev/null</string>
-    <key>StandardOutPath</key><string>/dev/null</string>
-    <key>StandardErrorPath</key><string>/dev/null</string>
-    <key>POSIXSpawnType</key><string>Interactive</string>
-    <key>EnvironmentVariables</key><dict><key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string></dict>
-    <key>MachServices</key>
-    <dict>
-        <key>com.apple.SystemConfiguration.configd</key><true/>
-        <key>com.apple.SystemConfiguration.configd.watchdog</key><true/>
-    </dict>
-</dict>
-</plist>
-"#;
-    let _ = vfs.insert_file_with_mode(
-        "/System/Library/LaunchDaemons/com.apple.configd.plist",
-        0o100644,
-        configd_plist.to_vec(),
-    );
-
-    let amfid_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>com.apple.MobileFileIntegrity</string>
-    <key>ProgramArguments</key><array><string>/usr/libexec/amfid</string></array>
-    <key>StandardInPath</key><string>/dev/null</string>
-    <key>StandardOutPath</key><string>/dev/null</string>
-    <key>StandardErrorPath</key><string>/dev/null</string>
-    <key>POSIXSpawnType</key><string>Interactive</string>
-    <key>EnvironmentVariables</key><dict><key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string></dict>
-    <key>MachServices</key>
-    <dict>
-        <key>com.apple.MobileFileIntegrity</key><true/>
-    </dict>
-</dict>
-</plist>
-"#;
-    let _ = vfs.insert_file_with_mode(
-        "/System/Library/LaunchDaemons/com.apple.MobileFileIntegrity.plist",
-        0o100644,
-        amfid_plist.to_vec(),
-    );
-
-    let console_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>org.rxnu.console</string>
-    <key>Program</key><string>/bin/bash</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/bin/bash</string>
-        <string>-c</string>
-        <string>export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/private/var/root TERM=vt100 GOROOT=/usr/local SDKROOT=/usr/local/sdk/MacOSX15.2.sdk; echo "[org.rxnu.console] /bin/bash console ready (PID=$$ PPID=$PPID)"; exec /bin/bash --norc --noprofile -s</string>
-    </array>
-    <key>RunAtLoad</key><true/>
-    <key>AbandonProcessGroup</key><true/>
-    <key>StandardInPath</key><string>/dev/console</string>
-    <key>StandardOutPath</key><string>/dev/console</string>
-    <key>StandardErrorPath</key><string>/dev/console</string>
-    <key>WorkingDirectory</key><string>/</string>
-</dict>
-</plist>
-"#;
-    let _ = vfs.insert_file_with_mode(
-        "/System/Library/LaunchDaemons/org.rxnu.console.plist",
-        0o100644,
-        console_plist.to_vec(),
-    );
-    let _ = vfs.insert_file_with_mode(
-        "/private/etc/hosts",
-        0o100644,
-        b"127.0.0.1\tlocalhost\n::1\tlocalhost\n10.0.3.2\trxnu-host.test\n".to_vec(),
-    );
-    let _ = vfs.insert_file_with_mode(
-        "/private/etc/resolv.conf",
-        0o100644,
-        b"nameserver 10.0.3.3\n".to_vec(),
-    );
-}
-
 enum ProbedRwApfsData {
     Native(NativeApfsVolume, Arc<dyn BlockDevice>, u64),
     Legacy(ApfsVolume, Arc<dyn BlockDevice>, u64),
@@ -890,6 +629,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             2_147_483_648,
             data_lbas * 512,
         );
+        let root_disk_for_overlay = mounted_hfs_disk.clone();
         root_vfs.provision_disk_devices_with_data(
             mounted_hfs_disk.take(),
             4_194_304,
@@ -897,7 +637,11 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             data_lbas,
         );
 
-        if crate::devtools_gui_boot::bootstrap_external_disks_and_launchd(&root_vfs, ahci_test_tools_uc.take()) {
+        if crate::devtools_gui_boot::bootstrap_external_disks_and_launchd(
+            &root_vfs,
+            root_disk_for_overlay,
+            ahci_test_tools_uc.take(),
+        ) {
             *PROD_GOP_VT0.lock() = None;
         }
         let prewarmed = rxnu_bsd::dylib_cache::prewarm_core_system_dylibs(&root_vfs, true);
@@ -916,7 +660,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         );
         let mut ssh_seed = [0u8; 32];
         rxnu_hal::csprng::fill_csprng_bytes(&mut ssh_seed);
-        root_vfs.provision_openssh_server_config(ssh_seed);
+        root_vfs.provision_ephemeral_ssh_keys_if_missing(ssh_seed);
 
         match rw_apfs_data_probe.take() {
             Some(ProbedRwApfsData::Native(nvol, _, _)) => {

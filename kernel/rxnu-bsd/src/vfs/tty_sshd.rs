@@ -257,54 +257,71 @@ impl RamFs {
         self.vt_capture.lock().clone()
     }
 
-    /// Provisions ephemeral boot-time Ed25519 `openssh-key-v1` host & client keys, `/private/var/empty`,
-    /// `/private/var/root/.ssh/{id_ed25519,authorized_keys}`, and `/private/etc/ssh/sshd_config_rxnu`
-    /// listening on TCP `:22` and `:2222` for native Apple `/usr/sbin/sshd`!
-    pub fn provision_openssh_server_config(&self, seed: [u8; 32]) {
-        let _ = self.mkdir("/private");
-        let _ = self.mkdir("/private/var");
-        let _ = self.mkdir("/private/var/empty");
-        let _ = self.mkdir("/private/var/run");
-        let _ = self.mkdir("/private/var/root");
-        let _ = self.mkdir("/private/var/root/.ssh");
-        let _ = self.mkdir("/private/etc");
-        let _ = self.mkdir("/private/etc/ssh");
-        let (priv_pem, pub_txt) =
-            generate_openssh_ed25519_keypair(seed, "host@rxnu-q35.local");
-        let _ = self.insert_file_with_mode(
-            "/private/etc/ssh/ssh_host_ed25519_key",
-            0o100600,
-            priv_pem,
-        );
-        let _ = self.insert_file_with_mode(
-            "/private/etc/ssh/ssh_host_ed25519_key.pub",
-            0o100644,
-            pub_txt,
-        );
-
-        let mut client_seed = [0u8; 32];
-        for (i, slot) in client_seed.iter_mut().enumerate() {
-            *slot = seed[i] ^ 0xA5 ^ (i as u8).wrapping_mul(17);
+    /// Provisions ephemeral CSPRNG Ed25519 `openssh-key-v1` host & client keys when not already
+    /// supplied by the rootfs image (`BaseSystem_15.2_rxnu.img` `RXNUOVL1` overlay).
+    /// Static userland configs (`sshd_config_rxnu`, `passwd`, `master.passwd`, `group`) live in
+    /// `rootfs/common/private/etc/` rather than being hardcoded in the kernel boot path.
+    pub fn provision_ephemeral_ssh_keys_if_missing(&self, seed: [u8; 32]) {
+        for d in [
+            "/private",
+            "/private/var",
+            "/private/var/empty",
+            "/private/var/run",
+            "/private/var/root",
+            "/private/var/root/.ssh",
+            "/private/etc",
+            "/private/etc/ssh",
+        ] {
+            let _ = self.mkdir(d);
         }
-        let (cli_priv_pem, cli_pub_txt) =
-            generate_openssh_ed25519_keypair(client_seed, "root@rxnu-q35.local");
-        let _ = self.insert_file_with_mode(
-            "/private/var/root/.ssh/id_ed25519",
-            0o100600,
-            cli_priv_pem,
-        );
-        let _ = self.insert_file_with_mode(
-            "/private/var/root/.ssh/id_ed25519.pub",
-            0o100644,
-            cli_pub_txt.clone(),
-        );
-        let _ = self.insert_file_with_mode(
-            "/private/var/root/.ssh/authorized_keys",
-            0o100600,
-            cli_pub_txt,
-        );
+        if self.stat_path_ex("/private/etc/ssh/ssh_host_ed25519_key", true).is_err() {
+            let (priv_pem, pub_txt) =
+                generate_openssh_ed25519_keypair(seed, "host@rxnu-q35.local");
+            let _ = self.insert_file_with_mode(
+                "/private/etc/ssh/ssh_host_ed25519_key",
+                0o100600,
+                priv_pem,
+            );
+            let _ = self.insert_file_with_mode(
+                "/private/etc/ssh/ssh_host_ed25519_key.pub",
+                0o100644,
+                pub_txt,
+            );
+        }
 
-        let cfg = b"Port 22\n\
+        if self.stat_path_ex("/private/var/root/.ssh/id_ed25519", true).is_err() {
+            let mut client_seed = [0u8; 32];
+            for (i, slot) in client_seed.iter_mut().enumerate() {
+                *slot = seed[i] ^ 0xA5 ^ (i as u8).wrapping_mul(17);
+            }
+            let (cli_priv_pem, cli_pub_txt) =
+                generate_openssh_ed25519_keypair(client_seed, "root@rxnu-q35.local");
+            let _ = self.insert_file_with_mode(
+                "/private/var/root/.ssh/id_ed25519",
+                0o100600,
+                cli_priv_pem,
+            );
+            let _ = self.insert_file_with_mode(
+                "/private/var/root/.ssh/id_ed25519.pub",
+                0o100644,
+                cli_pub_txt.clone(),
+            );
+            if self.stat_path_ex("/private/var/root/.ssh/authorized_keys", true).is_err() {
+                let _ = self.insert_file_with_mode(
+                    "/private/var/root/.ssh/authorized_keys",
+                    0o100600,
+                    cli_pub_txt,
+                );
+            }
+        }
+    }
+
+    /// Bare-`RamFs` convenience helper (used by diskless unit tests) that provisions ephemeral
+    /// Ed25519 keys plus minimal OpenSSH/passwd fallback files only when absent from the VFS.
+    pub fn provision_openssh_server_config(&self, seed: [u8; 32]) {
+        self.provision_ephemeral_ssh_keys_if_missing(seed);
+        if self.stat_path_ex("/private/etc/ssh/sshd_config_rxnu", true).is_err() {
+            let cfg = b"Port 22\n\
 Port 2222\n\
 ListenAddress 0.0.0.0\n\
 HostKey /private/etc/ssh/ssh_host_ed25519_key\n\
@@ -317,32 +334,43 @@ PasswordAuthentication yes\n\
 PermitEmptyPasswords yes\n\
 StrictModes no\n\
 PidFile /private/var/run/sshd.pid\n";
-        let _ = self.insert_file_with_mode(
-            "/private/etc/ssh/sshd_config_rxnu",
-            0o100644,
-            cfg.to_vec(),
-        );
-        let passwd = b"nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false
+            let _ = self.insert_file_with_mode(
+                "/private/etc/ssh/sshd_config_rxnu",
+                0o100644,
+                cfg.to_vec(),
+            );
+        }
+        if self.stat_path_ex("/private/etc/passwd", true).is_err() {
+            let passwd = b"nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false
 root:*:0:0:System Administrator:/var/root:/bin/sh
 daemon:*:1:1:System Services:/var/root:/usr/bin/false
 _sshd:*:75:75:sshd Privilege separation:/var/empty:/usr/bin/false
 sshd:*:75:75:sshd Privilege separation:/var/empty:/usr/bin/false
 ";
-        let master_passwd = b"nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false
+            let _ = self.insert_file_with_mode("/private/etc/passwd", 0o100644, passwd.to_vec());
+        }
+        if self.stat_path_ex("/private/etc/master.passwd", true).is_err() {
+            let master_passwd = b"nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false
 root::0:0::0:0:System Administrator:/var/root:/bin/sh
 daemon:*:1:1::0:0:System Services:/var/root:/usr/bin/false
 _sshd:*:75:75::0:0:sshd Privilege separation:/var/empty:/usr/bin/false
 sshd:*:75:75::0:0:sshd Privilege separation:/var/empty:/usr/bin/false
 ";
-        let group = b"nobody:*:-2:
+            let _ = self.insert_file_with_mode(
+                "/private/etc/master.passwd",
+                0o100600,
+                master_passwd.to_vec(),
+            );
+        }
+        if self.stat_path_ex("/private/etc/group", true).is_err() {
+            let group = b"nobody:*:-2:
 wheel:*:0:root
 daemon:*:1:root
 _sshd:*:75:
 sshd:*:75:
 ";
-        let _ = self.insert_file_with_mode("/private/etc/passwd", 0o100644, passwd.to_vec());
-        let _ = self.insert_file_with_mode("/private/etc/master.passwd", 0o100600, master_passwd.to_vec());
-        let _ = self.insert_file_with_mode("/private/etc/group", 0o100644, group.to_vec());
+            let _ = self.insert_file_with_mode("/private/etc/group", 0o100644, group.to_vec());
+        }
     }
 }
 

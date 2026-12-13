@@ -30,11 +30,30 @@ for extra_bin in \
 done
 
 MODE="${1:---interactive}"
-BASESYSTEM_HFS_IMG="${BASESYSTEM_HFS_IMG:-$(cd "${ROOT_DIR}/.." && pwd)/macos15_base/BaseSystem_15.2_hfsplus.img}"
+DEFAULT_BASE_DIR="$(cd "${ROOT_DIR}/.." && pwd)/macos15_base"
+BASESYSTEM_HFS_IMG="${BASESYSTEM_HFS_IMG:-${DEFAULT_BASE_DIR}/BaseSystem_15.2_rxnu.img}"
 
 if [ ! -f "${BASESYSTEM_HFS_IMG}" ]; then
-    echo "ERROR: HFS+ BaseSystem image not found at ${BASESYSTEM_HFS_IMG}" >&2
-    echo "Set BASESYSTEM_HFS_IMG=/path/to/BaseSystem_15.2_hfsplus.img (extracted from BaseSystem_15.2_24C101.dmg)." >&2
+    if [ -f "${DEFAULT_BASE_DIR}/BaseSystem_15.2_hfsplus.img" ]; then
+        echo "[run_qemu_v6_launchd] Building ${BASESYSTEM_HFS_IMG} from ${DEFAULT_BASE_DIR}/BaseSystem_15.2_hfsplus.img..."
+        python3 "${ROOT_DIR}/scripts/build_rxnu_rootfs_img.py" \
+            --base-img "${DEFAULT_BASE_DIR}/BaseSystem_15.2_hfsplus.img" \
+            --output "${BASESYSTEM_HFS_IMG}"
+    elif [ -f "${DEFAULT_BASE_DIR}/BaseSystem_15.2_24C101.dmg" ]; then
+        echo "[run_qemu_v6_launchd] Building ${BASESYSTEM_HFS_IMG} from ${DEFAULT_BASE_DIR}/BaseSystem_15.2_24C101.dmg..."
+        python3 "${ROOT_DIR}/scripts/build_rxnu_rootfs_img.py" \
+            --base-dmg "${DEFAULT_BASE_DIR}/BaseSystem_15.2_24C101.dmg" \
+            --output "${BASESYSTEM_HFS_IMG}"
+    else
+        echo "ERROR: Rebuilt RXNU rootfs image not found at ${BASESYSTEM_HFS_IMG}" >&2
+        echo "Build it cross-platform (Linux/macOS, pure Python) with:" >&2
+        echo "  python3 scripts/build_rxnu_rootfs_img.py --base-dmg /path/to/BaseSystem_15.2_24C101.dmg --output ${BASESYSTEM_HFS_IMG}" >&2
+        exit 1
+    fi
+elif ! python3 "${ROOT_DIR}/scripts/build_rxnu_rootfs_img.py" --verify-only "${BASESYSTEM_HFS_IMG}" >/dev/null 2>&1; then
+    echo "ERROR: ${BASESYSTEM_HFS_IMG} is missing GPT Partition 2 (RXNUOVL1 overlay)." >&2
+    echo "Rebuild with (pure Python, works on Linux & macOS):" >&2
+    echo "  python3 scripts/build_rxnu_rootfs_img.py --base-img \"${BASESYSTEM_HFS_IMG}\" --output \"${BASESYSTEM_HFS_IMG%.img}_rxnu.img\"" >&2
     exit 1
 fi
 

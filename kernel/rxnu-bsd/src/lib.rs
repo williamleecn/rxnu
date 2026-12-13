@@ -353,5 +353,6 @@ pub mod macos_cli_go_py;
 pub mod macos_cli_go_py_consts;
 pub mod macos_cli_top_ps;
 pub mod macos_cli_top_ps_consts;
+pub mod rootfs_overlay;
 pub mod work_interval;
 pub mod work_interval_consts;
