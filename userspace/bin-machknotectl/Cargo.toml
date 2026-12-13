@@ -1,0 +1,6 @@
+[package]
+name = "bin-machknotectl"
+version = "37.1.0"
+edition = "2021"
+
+[dependencies]
