@@ -1,0 +1,6 @@
+[package]
+name = "bin-wdogctl"
+version = "19.0.0"
+edition = "2021"
+
+[dependencies]
