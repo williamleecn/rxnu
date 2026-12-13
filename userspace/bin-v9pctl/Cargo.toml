@@ -1,0 +1,6 @@
+[package]
+name = "bin-v9pctl"
+version = "39.4.0"
+edition = "2021"
+
+[dependencies]

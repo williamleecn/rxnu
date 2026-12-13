@@ -1,0 +1,12 @@
+[package]
+name = "drv-pci-virtio-9p"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+bus-pcie = { path = "../bus-pcie" }
+rio-kit = { path = "../../kernel/rio-kit" }
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
+rxnu-mach = { path = "../../kernel/rxnu-mach" }
+rxnu-osserialize = { path = "../../kernel/rxnu-osserialize" }

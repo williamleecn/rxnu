@@ -648,7 +648,7 @@ pub fn enumerate_pcie_ecam(
     if ecam_phys_base == 0 {
         return Err(HalError::InvalidArgument);
     }
-    let scan_end_bus = end_bus.min(start_bus.saturating_add(7));
+    let scan_end_bus = end_bus.min(start_bus.saturating_add(15));
     let mut found = 0usize;
 
     for bus in start_bus..=scan_end_bus {
@@ -729,7 +729,7 @@ pub fn enable_pcie_msi_for_device(
     apic_id: u8,
     vector: u8,
 ) -> Result<(PciBdf, usize, u32), HalError> {
-    for bus in 0..=7u8 {
+    for bus in 0..=15u8 {
         let bus_ecam_phys = ecam_phys_base + ((bus as u64) << 20);
         let bus_io = IoMem::map_mmio(bus_ecam_phys, 1024 * 1024)?;
         for dev in 0..32u8 {
