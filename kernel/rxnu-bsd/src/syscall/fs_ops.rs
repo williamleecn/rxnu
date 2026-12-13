@@ -302,24 +302,15 @@ impl XnuSyscallRouter {
             }
 
             SYS_CHROOT => {
-                if proc.euid.load(Ordering::Acquire) != 0 {
-                    return Err(Errno::Eperm);
-                }
-                let raw_path = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_cstring(frame.arg0_rdi, 1024)
-                    .map_err(Errno::from_kern_return)?;
-                let cwd = proc.cwd.lock().clone();
-                let norm = resolve_cwd_path(&cwd, &raw_path)?;
-                let info = proc.vfs.stat_path_ex(&norm, true)?;
-                if (info.mode & 0o170000) != 0o040000 {
-                    return Err(Errno::Enotdir);
-                }
-                Ok(0)
+                proc.vfs.phase24.pthread_cwd_cancel.handle_sys_chroot(proc, frame)
             }
-            SYS_CHDIR | SYS_PTHREAD_CHDIR => {
+            SYS_PTHREAD_CHDIR => {
+                proc.vfs.phase24.pthread_cwd_cancel.handle_sys_pthread_chdir(proc, frame)
+            }
+            SYS_PTHREAD_FCHDIR => {
+                proc.vfs.phase24.pthread_cwd_cancel.handle_sys_pthread_fchdir(proc, frame)
+            }
+            SYS_CHDIR => {
                 let raw_path = proc
                     .task
                     .vm
@@ -337,7 +328,7 @@ impl XnuSyscallRouter {
                     _ => Err(Errno::Enotdir),
                 }
             }
-            SYS_FCHDIR | SYS_PTHREAD_FCHDIR => {
+            SYS_FCHDIR => {
                 let p = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?;
                 let resolved = proc.vfs.resolve_path_with_symlinks(&p, true)?;
                 match proc.vfs.lookup_ex(&resolved, false)? {

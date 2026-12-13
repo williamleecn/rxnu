@@ -39,6 +39,7 @@ drv-i6300esb-wdog = { path = "../../drivers/drv-i6300esb-wdog" }
 drv-pvpanic-pci = { path = "../../drivers/drv-pvpanic-pci" }
 drv-ivshmem-pci = { path = "../../drivers/drv-ivshmem-pci" }
 drv-sdhci-pci = { path = "../../drivers/drv-sdhci-pci" }
+drv-pci-edu = { path = "../../drivers/drv-pci-edu" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-hfsplus = { path = "../rxnu-hfsplus" }

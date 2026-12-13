@@ -55,6 +55,10 @@ name = "bin-displayctl"
 version = "0.1.0"
 
 [[package]]
+name = "bin-eductl"
+version = "22.4.0"
+
+[[package]]
 name = "bin-esctl-lite"
 version = "16.0.0"
 
@@ -69,6 +73,10 @@ version = "16.0.0"
 [[package]]
 name = "bin-fhmacctl"
 version = "21.0.0"
+
+[[package]]
+name = "bin-fileportctl"
+version = "22.1.0"
 
 [[package]]
 name = "bin-fssnapctl"
@@ -101,6 +109,10 @@ version = "0.1.0"
 [[package]]
 name = "bin-lockstatctl"
 version = "11.2.0"
+
+[[package]]
+name = "bin-macexecctl"
+version = "23.0.0"
 
 [[package]]
 name = "bin-machbridgectl"
@@ -157,6 +169,10 @@ version = "12.1.0"
 [[package]]
 name = "bin-psynchctl"
 version = "12.0.0"
+
+[[package]]
+name = "bin-pthcwdctl"
+version = "22.3.0"
 
 [[package]]
 name = "bin-ptractl"
@@ -238,6 +254,10 @@ name = "bin-sysvsemctl"
 version = "19.1.0"
 
 [[package]]
+name = "bin-tcredctl"
+version = "22.2.0"
+
+[[package]]
 name = "bin-ulockctl"
 version = "11.3.0"
 
@@ -311,4 +331,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "22.0.0"
+version = "23.0.0"

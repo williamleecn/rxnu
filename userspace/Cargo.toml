@@ -77,6 +77,11 @@ members = [
     "bin-iopolctl",
     "bin-sdhcictl",
     "bin-mountprivctl",
+    "bin-fileportctl",
+    "bin-tcredctl",
+    "bin-pthcwdctl",
+    "bin-eductl",
+    "bin-macexecctl",
 ]
 
 [profile.release]

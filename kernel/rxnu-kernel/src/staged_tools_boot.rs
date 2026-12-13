@@ -129,6 +129,16 @@ const STAGED_SDHCICTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/sdhcictl.macho"));
 const STAGED_MOUNTPRIVCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/mountprivctl.macho"));
+const STAGED_FILEPORTCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fileportctl.macho"));
+const STAGED_TCREDCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/tcredctl.macho"));
+const STAGED_PTHCWDCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/pthcwdctl.macho"));
+const STAGED_EDUCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/eductl.macho"));
+const STAGED_MACEXECCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/macexecctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -458,6 +468,31 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_MOUNTPRIVCTL,
             "com.apple.mountprivctl",
         ),
+        (
+            "/usr/bin/fileportctl",
+            STAGED_FILEPORTCTL,
+            "com.apple.fileportctl",
+        ),
+        (
+            "/usr/bin/tcredctl",
+            STAGED_TCREDCTL,
+            "com.apple.tcredctl",
+        ),
+        (
+            "/usr/bin/pthcwdctl",
+            STAGED_PTHCWDCTL,
+            "com.apple.pthcwdctl",
+        ),
+        (
+            "/usr/bin/eductl",
+            STAGED_EDUCTL,
+            "com.apple.eductl",
+        ),
+        (
+            "/usr/bin/macexecctl",
+            STAGED_MACEXECCTL,
+            "com.apple.macexecctl",
+        ),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -544,6 +579,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/iopolctl",
         "/usr/bin/sdhcictl",
         "/usr/bin/mountprivctl",
+        "/usr/bin/fileportctl",
+        "/usr/bin/tcredctl",
+        "/usr/bin/pthcwdctl",
+        "/usr/bin/eductl",
+        "/usr/bin/macexecctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

@@ -250,6 +250,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.iopolicysys_summary" => Some(&[1, 194]),
         "kern.sdhci_summary" => Some(&[1, 195]),
         "kern.mount_privexec_summary" => Some(&[1, 196]),
+        "kern.fileport_mknod_summary" => Some(&[1, 197]),
+        "kern.thread_cred_ugid_summary" => Some(&[1, 198]),
+        "kern.pthread_cwd_cancel_summary" => Some(&[1, 199]),
+        "kern.pci_edu_dma_summary" => Some(&[1, 200]),
+        "kern.mac_exec_v23_summary" => Some(&[1, 201]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -295,7 +300,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v22.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v23.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -769,6 +774,31 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 196) => {
             let mut s = proc.vfs.phase23.mount_privexec.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 197) => {
+            let mut s = proc.vfs.phase24.fileport_mknod.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 198) => {
+            let mut s = proc.vfs.phase24.thread_cred_ugid.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 199) => {
+            let mut s = proc.vfs.phase24.pthread_cwd_cancel.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 200) => {
+            let mut s = proc.vfs.phase24.pci_edu.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 201) => {
+            let mut s = proc.vfs.phase24.mac_exec_v23.format_summary();
             s.push('\0');
             Ok((s.into_bytes(), false))
         }

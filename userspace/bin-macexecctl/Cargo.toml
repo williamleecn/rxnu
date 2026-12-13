@@ -1,0 +1,6 @@
+[package]
+name = "bin-macexecctl"
+version = "23.0.0"
+edition = "2021"
+
+[dependencies]

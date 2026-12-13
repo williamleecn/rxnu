@@ -13,20 +13,8 @@
 use super::*;
 use core::sync::atomic::Ordering;
 
-/// Custom `KObjectOps` wrapping a duplicated VFS `OpenFileDesc` inside a Mach `fileport` (`#433`/`#434`)!
-pub(crate) struct FileportKObject {
-    pub(crate) desc: crate::vfs::OpenFileDesc,
-}
-
-impl rxnu_mach::KObjectOps for FileportKObject {
-    fn type_name(&self) -> &'static str {
-        "BSDFileport"
-    }
-
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
+/// Unified Stage M116 Mach `IKOT_FILEPORT` kernel object (`#430`/`#431`, `posix_spawn`, `proc_info`)!
+pub(crate) type FileportKObject = crate::fileport_mknod::TrackedFileportKObject;
 
 impl XnuSyscallRouter {
     pub(super) fn try_handle_launchd_bsd_syscall(
@@ -133,49 +121,11 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
 
-            // `fileport_makeport(int fd, mach_port_name_t *portnamep)` (`#430`, `xnu/bsd/kern/syscalls.master`)
-            430 => {
-                let fd = frame.arg0_rdi as i32;
-                let out_port_va = frame.arg1_rsi;
-                let desc = proc.fds.lock().clone_fd_entry(fd)?;
-                proc.vfs.guarded_fd.check_fileport(proc.pid, fd, &desc)?;
-                let fp_port = IpcPort::new_kobject(KernelObject::IoService(Arc::new(
-                    FileportKObject { desc },
-                )));
-                let pname = proc
-                    .task
-                    .ipc
-                    .lock()
-                    .insert_send_right(fp_port)
-                    .map_err(Errno::from_kern_return)?;
-                if out_port_va != 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(out_port_va, &pname.raw().to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(0)
+            SYS_FILEPORT_MAKEPORT => {
+                proc.vfs.phase24.fileport_mknod.handle_sys_fileport_makeport(proc, frame)
             }
-
-            // `fileport_makefd(mach_port_name_t port)` (`#431`, `xnu/bsd/kern/syscalls.master`)
-            431 => {
-                let pname = PortName(frame.arg0_rdi as u32);
-                let port = proc
-                    .task
-                    .ipc
-                    .lock()
-                    .lookup_receive_or_send(pname)
-                    .map_err(|_| Errno::Einval)?;
-                let KernelObject::IoService(ref kobj) = *port.kobject() else {
-                    return Err(Errno::Einval);
-                };
-                let fp = kobj
-                    .as_any()
-                    .downcast_ref::<FileportKObject>()
-                    .ok_or(Errno::Einval)?;
-                let new_fd = proc.fds.lock().install_any_free_fd(fp.desc.clone())?;
-                Ok(new_fd as i64)
+            SYS_FILEPORT_MAKEFD => {
+                proc.vfs.phase24.fileport_mknod.handle_sys_fileport_makefd(proc, frame)
             }
 
             SYS_COALITION => proc.vfs.coalition_persona.handle_coalition(proc, frame),
@@ -224,7 +174,7 @@ impl XnuSyscallRouter {
                 frame.arg1_rsi as i32,
                 frame.arg2_rdx,
             ),
-            380 | 391..=393 | 408 | 409 => Ok(0),
+            391..=393 | 408 | 409 => Ok(0),
 
             // Stage M71 (`v13.1.0`): Darwin `necp` (`#460`, `#501`, `#502`, `#522`, `#523`)
             SYS_NECP_MATCH_POLICY => {
@@ -523,6 +473,21 @@ impl XnuSyscallRouter {
             }
             SYS_MSGSYS => proc.vfs.phase23.mount_privexec.handle_sys_msgsys(proc, frame),
             SYS_SHMSYS => proc.vfs.phase23.mount_privexec.handle_sys_shmsys(proc, frame),
+            // Phase XXIV (`M116..M120`, `v22.1.0..v23.0.0` GA — `455/455` XNU Non-`nosys` BSD Syscalls):
+            SYS_MKNOD => proc.vfs.phase24.fileport_mknod.handle_sys_mknod(proc, frame),
+            SYS_MKFIFO => proc.vfs.phase24.fileport_mknod.handle_sys_mkfifo(proc, frame),
+            SYS_MAC_EXECVE => {
+                match proc.vfs.phase24.mac_exec_v23.handle_sys_mac_execve(proc, frame) {
+                    Ok(v) => Ok(v),
+                    Err(Errno::Einval | Errno::Efault) if is_native && proc.pid == 1 => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
+            SYS_CROSSARCH_TRAP => {
+                proc.vfs.phase24.mac_exec_v23.handle_sys_crossarch_trap(proc, frame)
+            }
+            SYS_SWAPON => proc.vfs.phase24.mac_exec_v23.handle_sys_swapon(proc, frame),
+            SYS_NFSSVC => proc.vfs.phase24.mac_exec_v23.handle_sys_nfssvc(proc, frame),
             SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
                 let base = crate::rlimit_ledger::available_physical_memory_bytes();
                 let balloon = proc.vfs.vballoon.current_inflated_bytes();

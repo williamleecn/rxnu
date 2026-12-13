@@ -132,6 +132,13 @@ impl FdTable {
             .unwrap_or(false)
     }
 
+    pub fn is_pci_edu_dev_fd(&self, fd: i32) -> bool {
+        self.table
+            .get(&fd)
+            .map(|e| matches!(e.file.entry, VfsEntry::PciEduDev))
+            .unwrap_or(false)
+    }
+
     pub fn check_write_syscall_guard(&self, fd: i32, guard_opt: Option<u64>) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         match guard_opt {
@@ -250,5 +257,41 @@ impl FdTable {
         }
         file.set_offset(idx);
         Ok((out, base_off))
+    }
+
+    pub fn get_fd_path(&self, fd: i32) -> BsdResult<String> {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &entry.file.entry {
+            VfsEntry::RegularFile { path, .. }
+            | VfsEntry::StreamingApfsFile { path, .. }
+            | VfsEntry::Symlink { path, .. }
+            | VfsEntry::Directory(path) => Ok(path.clone()),
+            VfsEntry::CharConsole => Ok(String::from("/dev/console")),
+            VfsEntry::VtConsole(_) => Ok(String::from("/dev/ttyv0")),
+            VfsEntry::CharNull => Ok(String::from("/dev/null")),
+            VfsEntry::CharZero => Ok(String::from("/dev/zero")),
+            VfsEntry::CharRandom => Ok(String::from("/dev/urandom")),
+            VfsEntry::PtmxMux | VfsEntry::PtyMaster(_) => Ok(String::from("/dev/ptmx")),
+            VfsEntry::PtySlave(pty) => Ok(pty.slave_dev_path()),
+            VfsEntry::DiskDevice(disk) => Ok(disk.dev_path.clone()),
+            VfsEntry::FsEventsControl | VfsEntry::FsEventsClone(_) => {
+                Ok(String::from("/dev/fsevents"))
+            }
+            VfsEntry::AudioDsp => Ok(String::from("/dev/dsp")),
+            VfsEntry::DisplayControl => Ok(String::from("/dev/display0")),
+            VfsEntry::VsockDev => Ok(String::from("/dev/vsock")),
+            VfsEntry::VirtioConsole => Ok(String::from("/dev/hvc0")),
+            VfsEntry::VirtioBalloon => Ok(String::from("/dev/vballoon0")),
+            VfsEntry::EndpointSec => Ok(String::from("/dev/es")),
+            VfsEntry::EventlinkDev => Ok(String::from("/dev/eventlink")),
+            VfsEntry::VirtioScsi => Ok(String::from("/dev/vscsi0")),
+            VfsEntry::VirtioCrypto => Ok(String::from("/dev/vcrypto0")),
+            VfsEntry::WatchdogDev => Ok(String::from("/dev/watchdog0")),
+            VfsEntry::PvPanicDev => Ok(String::from("/dev/pvpanic0")),
+            VfsEntry::IvshmemDev => Ok(String::from("/dev/ivshmem0")),
+            VfsEntry::SdhciMmcDev => Ok(String::from("/dev/mmcblk0")),
+            VfsEntry::PciEduDev => Ok(String::from("/dev/edu0")),
+            _ => Err(Errno::Einval),
+        }
     }
 }

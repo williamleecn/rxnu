@@ -31,25 +31,40 @@ impl XnuSyscallRouter {
             SYS_GETEGID => Ok(proc.egid.load(Ordering::Acquire) as i64),
             SYS_SETUID | SYS_SETEUID | SYS_SETREUID | SYS_SETGID | SYS_SETEGID | SYS_SETREGID
             | SYS_GETGROUPS | SYS_SETGROUPS | SYS_INITGROUPS => {
-                proc.vfs.bsm_audit.handle_kauth_cred_syscall(proc, num, frame)
+                let prev_euid = proc.euid.load(Ordering::Acquire);
+                let prev_egid = proc.egid.load(Ordering::Acquire);
+                let prev_ruid = proc.ruid.load(Ordering::Acquire);
+                let prev_gid = proc.gid.load(Ordering::Acquire);
+                let rc = proc.vfs.bsm_audit.handle_kauth_cred_syscall(proc, num, frame)?;
+                if proc.euid.load(Ordering::Acquire) != prev_euid
+                    || proc.egid.load(Ordering::Acquire) != prev_egid
+                    || proc.ruid.load(Ordering::Acquire) != prev_ruid
+                    || proc.gid.load(Ordering::Acquire) != prev_gid
+                    || matches!(num, SYS_SETGROUPS | SYS_INITGROUPS)
+                {
+                    proc.vfs.phase24.thread_cred_ugid.mark_issetugid_tainted(proc.pid);
+                }
+                Ok(rc)
             }
-            SYS_SETTID | SYS_SETSGROUPS | SYS_SETWGROUPS | SYS_SETTID_WITH_PID => Ok(0),
+            SYS_SETTID => proc.vfs.phase24.thread_cred_ugid.handle_sys_settid(proc, frame),
             SYS_GETTID => {
-                if frame.arg0_rdi != 0 {
-                    let _ = proc.task.vm.lock().write_user_bytes(
-                        frame.arg0_rdi,
-                        &proc.euid.load(Ordering::Acquire).to_le_bytes(),
-                    );
-                }
-                if frame.arg1_rsi != 0 {
-                    let _ = proc.task.vm.lock().write_user_bytes(
-                        frame.arg1_rsi,
-                        &proc.egid.load(Ordering::Acquire).to_le_bytes(),
-                    );
-                }
-                Ok(0)
+                proc.vfs.phase24.thread_cred_ugid.handle_sys_gettid(proc, frame, is_native)
             }
-            SYS_GETSGROUPS | SYS_GETWGROUPS => Ok(0),
+            SYS_SETTID_WITH_PID => {
+                proc.vfs.phase24.thread_cred_ugid.handle_sys_settid_with_pid(proc, frame)
+            }
+            SYS_SETSGROUPS => {
+                proc.vfs.phase24.thread_cred_ugid.handle_sys_setsgroups(proc, frame)
+            }
+            SYS_GETSGROUPS => {
+                proc.vfs.phase24.thread_cred_ugid.handle_sys_getsgroups(proc, frame)
+            }
+            SYS_SETWGROUPS => {
+                proc.vfs.phase24.thread_cred_ugid.handle_sys_setwgroups(proc, frame)
+            }
+            SYS_GETWGROUPS => {
+                proc.vfs.phase24.thread_cred_ugid.handle_sys_getwgroups(proc, frame)
+            }
             SYS_GETLOGIN | SYS_SETLOGIN => {
                 proc.vfs.bsm_audit.handle_kauth_cred_syscall(proc, num, frame)
             }
@@ -123,7 +138,9 @@ impl XnuSyscallRouter {
                 *proc.ctty_dev.lock() = None;
                 Ok(proc.pid as i64)
             }
-            SYS_ISSETUGID => Ok(0),
+            SYS_ISSETUGID => {
+                proc.vfs.phase24.thread_cred_ugid.handle_sys_issetugid(proc, frame)
+            }
 
             SYS_GETRLIMIT => {
                 crate::rlimit_ledger::evaluate_sys_getrlimit(proc, frame.arg0_rdi as u32, frame.arg1_rsi)
@@ -536,13 +553,14 @@ impl XnuSyscallRouter {
                 }
                 Ok(0)
             }
-            SYS_DISABLE_THREADSIGNAL | SYS_PTHREAD_MARKCANCEL => Ok(0),
+            SYS_DISABLE_THREADSIGNAL => {
+                proc.vfs.phase24.pthread_cwd_cancel.handle_sys_disable_threadsignal(proc, frame)
+            }
+            SYS_PTHREAD_MARKCANCEL => {
+                proc.vfs.phase24.pthread_cwd_cancel.handle_sys_pthread_markcancel(proc, frame)
+            }
             SYS_PTHREAD_CANCELED => {
-                if frame.arg0_rdi == 0 {
-                    Err(Errno::Einval)
-                } else {
-                    Ok(0)
-                }
+                proc.vfs.phase24.pthread_cwd_cancel.handle_sys_pthread_canceled(proc, frame)
             }
             SYS_PTHREAD_SIGMASK => {
                 let how = frame.arg0_rdi as i32;
@@ -624,7 +642,6 @@ impl XnuSyscallRouter {
                 frame.arg1_rsi as i32,
                 frame.arg2_rdx,
             ),
-            380 => Ok(0),
             SYS_TASK_INSPECT_FOR_PID => {
                 proc.vfs.endpoint_sec.handle_sys_task_inspect_for_pid(proc, frame)
             }

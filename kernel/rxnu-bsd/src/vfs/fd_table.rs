@@ -535,6 +535,11 @@ impl FdTable {
                 file.advance_offset(n);
                 Ok(n)
             }
+            VfsEntry::PciEduDev => {
+                let n = self.vfs.phase24.pci_edu.read_at(file.offset(), dst)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::VtConsole(pty) => {
                 let _ = self.vfs.pump_hid_into_vt0_console();
@@ -695,6 +700,11 @@ impl FdTable {
                 file.advance_offset(n);
                 Ok(n)
             }
+            VfsEntry::PciEduDev => {
+                let n = self.vfs.phase24.pci_edu.write_at(file.offset(), src)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
             VfsEntry::Socket(sid) => self
                 .vfs
                 .net_stack
@@ -803,6 +813,7 @@ impl FdTable {
             VfsEntry::DiskDevice(disk) => disk.read_bytes_at(offset as u64, dst),
             VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.read_at(offset, dst),
             VfsEntry::SdhciMmcDev => self.vfs.phase23.sdhci_mmc.read_at(offset, dst),
+            VfsEntry::PciEduDev => self.vfs.phase24.pci_edu.read_at(offset, dst),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.read_bytes_at(offset, dst, use_hw)
@@ -869,6 +880,7 @@ impl FdTable {
             VfsEntry::DiskDevice(disk) => disk.write_bytes_at(offset as u64, src),
             VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.write_at(offset, src),
             VfsEntry::SdhciMmcDev => self.vfs.phase23.sdhci_mmc.write_at(offset, src),
+            VfsEntry::PciEduDev => self.vfs.phase24.pci_edu.write_at(offset, src),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.write_bytes_at(offset, src, use_hw)
@@ -886,6 +898,7 @@ impl FdTable {
             VfsEntry::PosixShm(shm) => shm.size_bytes() as i64,
             VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.shm_size_bytes() as i64,
             VfsEntry::SdhciMmcDev => self.vfs.phase23.sdhci_mmc.total_size_bytes() as i64,
+            VfsEntry::PciEduDev => self.vfs.phase24.pci_edu.sram_size_bytes() as i64,
             _ => return Err(Errno::Espipe),
         };
         if whence == SEEK_HOLE {
@@ -951,38 +964,4 @@ impl FdTable {
         }
     }
 
-    pub fn get_fd_path(&self, fd: i32) -> BsdResult<String> {
-        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        match &entry.file.entry {
-            VfsEntry::RegularFile { path, .. }
-            | VfsEntry::StreamingApfsFile { path, .. }
-            | VfsEntry::Symlink { path, .. }
-            | VfsEntry::Directory(path) => Ok(path.clone()),
-            VfsEntry::CharConsole => Ok(String::from("/dev/console")),
-            VfsEntry::VtConsole(_) => Ok(String::from("/dev/ttyv0")),
-            VfsEntry::CharNull => Ok(String::from("/dev/null")),
-            VfsEntry::CharZero => Ok(String::from("/dev/zero")),
-            VfsEntry::CharRandom => Ok(String::from("/dev/urandom")),
-            VfsEntry::PtmxMux | VfsEntry::PtyMaster(_) => Ok(String::from("/dev/ptmx")),
-            VfsEntry::PtySlave(pty) => Ok(pty.slave_dev_path()),
-            VfsEntry::DiskDevice(disk) => Ok(disk.dev_path.clone()),
-            VfsEntry::FsEventsControl | VfsEntry::FsEventsClone(_) => {
-                Ok(String::from("/dev/fsevents"))
-            }
-            VfsEntry::AudioDsp => Ok(String::from("/dev/dsp")),
-            VfsEntry::DisplayControl => Ok(String::from("/dev/display0")),
-            VfsEntry::VsockDev => Ok(String::from("/dev/vsock")),
-            VfsEntry::VirtioConsole => Ok(String::from("/dev/hvc0")),
-            VfsEntry::VirtioBalloon => Ok(String::from("/dev/vballoon0")),
-            VfsEntry::EndpointSec => Ok(String::from("/dev/es")),
-            VfsEntry::EventlinkDev => Ok(String::from("/dev/eventlink")),
-            VfsEntry::VirtioScsi => Ok(String::from("/dev/vscsi0")),
-            VfsEntry::VirtioCrypto => Ok(String::from("/dev/vcrypto0")),
-            VfsEntry::WatchdogDev => Ok(String::from("/dev/watchdog0")),
-            VfsEntry::PvPanicDev => Ok(String::from("/dev/pvpanic0")),
-            VfsEntry::IvshmemDev => Ok(String::from("/dev/ivshmem0")),
-            VfsEntry::SdhciMmcDev => Ok(String::from("/dev/mmcblk0")),
-            _ => Err(Errno::Einval),
-        }
-    }
 }

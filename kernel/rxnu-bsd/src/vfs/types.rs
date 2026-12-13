@@ -166,6 +166,7 @@ pub enum VfsEntry {
     PvPanicDev,
     IvshmemDev,
     SdhciMmcDev,
+    PciEduDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
