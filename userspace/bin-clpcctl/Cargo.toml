@@ -1,0 +1,6 @@
+[package]
+name = "bin-clpcctl"
+version = "35.3.0"
+edition = "2021"
+
+[dependencies]
