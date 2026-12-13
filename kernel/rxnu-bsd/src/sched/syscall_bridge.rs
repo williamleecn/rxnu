@@ -584,7 +584,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                         proc.pid, reg.threadstart, reg.wqthread, reg.pthsize, 0, 0, reg.dispatchqueue_offset, 0, None,
                     );
                 }
-                let planned = match crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.plan_bsdthread_create(
+                let mut planned = match crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.plan_bsdthread_create(
                     proc.pid, func_rip, func_arg, frame.arg2_rdx, pthread_or_tls, frame.arg4_r8 as u32, kport, cr3,
                 ) {
                     Ok(p) => p,
@@ -595,12 +595,26 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 };
                 {
                     let mut vm = proc.task.vm.lock();
-                    if let Some((guard_va, usable_va, writable_len)) = planned.kernel_stack_vma {
-                        let _ = vm.map_mmap_anonymous_lazy(guard_va, true, 4096, rxnu_mach::vm::VmProt::NONE);
-                        if vm.map_mmap_anonymous_lazy(usable_va, true, writable_len as usize, rxnu_mach::vm::VmProt::RW).is_err() {
+                    if let Some((guard_va, _usable_va, writable_len)) = planned.kernel_stack_vma {
+                        let total_len = 4096usize.saturating_add(writable_len as usize);
+                        let Ok(actual_guard_va) = vm.map_mach_vm_anonymous_lazy(
+                            guard_va, true, false, total_len, 0xFFF, rxnu_mach::vm::VmProt::RW,
+                        ) else {
                             drop(vm);
                             let _ = proc.task.ipc.lock().deallocate_port(rxnu_mach::PortName(kport));
                             return SyscallAction::ReturnBsdError(Errno::Enomem.code());
+                        };
+                        let _ = vm.mprotect_region(actual_guard_va, 4096, rxnu_mach::vm::VmProt::NONE);
+                        let delta = actual_guard_va.wrapping_sub(guard_va);
+                        if delta != 0 {
+                            planned.pthread_va = planned.pthread_va.wrapping_add(delta);
+                            planned.stack_top_va = planned.stack_top_va.wrapping_add(delta);
+                            planned.tsd_self_slot_va = planned.tsd_self_slot_va.wrapping_add(delta);
+                            planned.mach_port_slot_va = planned.mach_port_slot_va.wrapping_add(delta);
+                            planned.entry_ctx.rsp = planned.entry_ctx.rsp.wrapping_add(delta);
+                            planned.entry_ctx.rdi = planned.pthread_va;
+                            planned.entry_ctx.user_gs_base = planned.tsd_self_slot_va;
+                            planned.syscall_return_va = planned.pthread_va;
                         }
                     }
                     if vm.write_user_bytes(planned.tsd_self_slot_va, &planned.pthread_va.to_le_bytes()).is_err()

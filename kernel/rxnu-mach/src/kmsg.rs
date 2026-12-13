@@ -635,14 +635,19 @@ pub fn copyout_mach_message_with_trailer(
             };
             (msg.msgh_bits, rep_name, ext_inner.sender_audit, body_out)
         } else {
-            // Kernel-originated notifications (`ext: None`): normalize reversed send-side
-            // `msgh_bits` (e.g. `0x0013`) to `MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND)` (`0x1100`),
-            // preserving `MACH_MSGH_BITS_COMPLEX` and already-formatted `0x1200` send-once notifications.
+            // Kernel-originated async notifications (`ext: None`, e.g. `0x0013` `COPY_SEND`):
+            // normalize reversed send-side send rights to `MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND)` (`0x1100`),
+            // while keeping `0x0012` (`MOVE_SEND_ONCE`) MIG replies and `0x1200` notifications intact.
+            let remote_disp = msg.msgh_bits & 0x1F;
             let local_disp = (msg.msgh_bits >> 8) & 0x1F;
-            let norm_bits = if (msg.msgh_bits & 0x1F) == 0 && local_disp != 0 {
-                (msg.msgh_bits & MACH_MSGH_BITS_COMPLEX) | (local_disp << 8)
-            } else {
+            let norm_bits = if local_disp == 0
+                && (remote_disp == (MACH_MSG_TYPE_COPY_SEND as u32)
+                    || remote_disp == (MACH_MSG_TYPE_MOVE_SEND as u32)
+                    || remote_disp == (MACH_MSG_TYPE_MAKE_SEND as u32))
+            {
                 (msg.msgh_bits & MACH_MSGH_BITS_COMPLEX) | ((MACH_MSG_TYPE_MOVE_SEND as u32) << 8)
+            } else {
+                msg.msgh_bits
             };
             (norm_bits, msg.local_port, receiver.audit_token, msg.payload)
         };

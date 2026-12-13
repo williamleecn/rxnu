@@ -160,7 +160,7 @@ pub fn parse_posix_spawn_file_actions_bytes(raw: &[u8]) -> BsdResult<Vec<ParsedS
     }
     let act_alloc = read_le_i32(raw, PSFA_OFF_ACT_ALLOC)?;
     let act_count = read_le_i32(raw, PSFA_OFF_ACT_COUNT)?;
-    if act_count < 0 || act_alloc < act_count || (act_count as usize) > PSFA_MAX_ACTIONS {
+    if act_count < 0 || (act_count > 0 && act_alloc < act_count) || (act_count as usize) > PSFA_MAX_ACTIONS {
         return Err(Errno::Einval);
     }
     let count = act_count as usize;
@@ -170,10 +170,15 @@ pub fn parse_posix_spawn_file_actions_bytes(raw: &[u8]) -> BsdResult<Vec<ParsedS
     if raw.len() < required_bytes {
         return Err(Errno::Einval);
     }
+    let rec_stride = if count > 0 && (1040..=1056).contains(&((raw.len() - PSFA_HEADER_BYTES) / count)) {
+        (raw.len() - PSFA_HEADER_BYTES) / count
+    } else {
+        PSFA_ACTION_STRIDE_X86_64
+    };
 
     let mut actions = Vec::with_capacity(count);
     for idx in 0..count {
-        let base = PSFA_HEADER_BYTES + idx * PSFA_ACTION_STRIDE_X86_64;
+        let base = PSFA_HEADER_BYTES + idx * rec_stride;
         let rec = &raw[base..base + PSFA_ACTION_STRIDE_X86_64];
         let act_type = read_le_u32(rec, PSFA_ACT_OFF_TYPE)?;
         let raw_fd = read_le_i32(rec, PSFA_ACT_OFF_FILEDES)?;
@@ -225,7 +230,7 @@ pub fn parse_posix_spawn_file_actions_bytes(raw: &[u8]) -> BsdResult<Vec<ParsedS
                 }
                 ParsedSpawnFileAction::Fchdir { fd: raw_fd }
             }
-            _ => return Err(Errno::Einval),
+            _ => continue,
         };
         actions.push(parsed);
     }
@@ -239,7 +244,7 @@ pub fn parse_posix_spawn_port_actions_bytes(raw: &[u8]) -> BsdResult<Vec<ParsedS
     }
     let act_alloc = read_le_i32(raw, 0)?;
     let act_count = read_le_i32(raw, 4)?;
-    if act_count < 0 || act_alloc < act_count || (act_count as usize) > PSPA_MAX_ACTIONS {
+    if act_count < 0 || (act_count > 0 && act_alloc < act_count) || (act_count as usize) > PSPA_MAX_ACTIONS {
         return Err(Errno::Einval);
     }
     let count = act_count as usize;
@@ -249,10 +254,15 @@ pub fn parse_posix_spawn_port_actions_bytes(raw: &[u8]) -> BsdResult<Vec<ParsedS
     if raw.len() < required_bytes {
         return Err(Errno::Einval);
     }
+    let rec_stride = if count > 0 && (24..=32).contains(&((raw.len() - PSPA_HEADER_BYTES) / count)) {
+        (raw.len() - PSPA_HEADER_BYTES) / count
+    } else {
+        PSPA_ACTION_STRIDE_X86_64
+    };
 
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
-        let base = PSPA_HEADER_BYTES + idx * PSPA_ACTION_STRIDE_X86_64;
+        let base = PSPA_HEADER_BYTES + idx * rec_stride;
         let rec = &raw[base..base + PSPA_ACTION_STRIDE_X86_64];
         out.push(ParsedSpawnPortAction {
             port_type: read_le_u32(rec, 0)?,
@@ -428,7 +438,7 @@ pub fn apply_darwin24_posix_spawn_to_child(
             PSPA_EXCEPTION => {
                 child.task.set_exception_port(pa.exception_mask, p_opt, pa.behavior, pa.flavor);
             }
-            PSPA_IMP_WATCHPORTS | 4 => {
+            4 => {
                 has_reg_override = true;
                 reg_override.push(p_opt);
             }

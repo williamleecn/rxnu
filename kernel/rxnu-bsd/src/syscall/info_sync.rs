@@ -501,7 +501,6 @@ impl XnuSyscallRouter {
                 };
                 if cfg.init_data_writeback.is_some() && frame.arg3_r10 != 0 && init_sz >= min_w {
                     let mut vm = proc.task.vm.lock();
-                    let _ = vm.write_user_bytes(frame.arg3_r10 + 0x1c, &0u32.to_le_bytes());
                     vm.write_user_bytes(frame.arg3_r10 + 0x24, &cfg.stack_addr_hint.to_le_bytes()).map_err(Errno::from_kern_return)?;
                 }
                 Ok(if is_native || frame.arg3_r10 != 0 { cfg.feature_bits as i64 } else { 0 })

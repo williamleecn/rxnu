@@ -527,7 +527,7 @@ impl MacOsCliGoPyParitySubsystem {
             pid,
             ProcessPthreadLayout {
                 cfg,
-                next_stack_cursor: DEFAULT_PTHREAD_STACK_ADDR_HINT_X86_64,
+                next_stack_cursor: DEFAULT_PTHREAD_STACK_ADDR_HINT_X86_64.saturating_add(0x0400_0000),
             },
         );
         st.pthread_registrations = st.pthread_registrations.saturating_add(1);
