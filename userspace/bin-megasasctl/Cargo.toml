@@ -1,0 +1,6 @@
+[package]
+name = "bin-megasasctl"
+version = "29.4.0"
+edition = "2021"
+
+[dependencies]
