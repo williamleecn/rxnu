@@ -1,0 +1,6 @@
+[package]
+name = "bin-corpsectl"
+version = "25.1.0"
+edition = "2021"
+
+[dependencies]
