@@ -1,0 +1,6 @@
+[package]
+name = "bin-iosurfctl"
+version = "24.1.0"
+edition = "2021"
+
+[dependencies]
