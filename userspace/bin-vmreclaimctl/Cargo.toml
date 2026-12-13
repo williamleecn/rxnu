@@ -1,0 +1,6 @@
+[package]
+name = "bin-vmreclaimctl"
+version = "31.3.0"
+edition = "2021"
+
+[dependencies]
