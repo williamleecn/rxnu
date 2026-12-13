@@ -128,7 +128,9 @@ impl XnuSyscallRouter {
             SYS_SETRLIMIT => {
                 crate::rlimit_ledger::evaluate_sys_setrlimit(proc, frame.arg0_rdi as u32, frame.arg1_rsi)
             }
-            SYS_PROC_RLIMIT_CONTROL => Ok(0),
+            SYS_PROC_RLIMIT_CONTROL => {
+                proc.vfs.sys_override.handle_sys_proc_rlimit_control(proc, frame)
+            }
             SYS_REGISTER_UEXC_HANDLER => {
                 proc.vfs
                     .mach_exc

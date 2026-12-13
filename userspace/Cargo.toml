@@ -52,6 +52,11 @@ members = [
     "bin-stackshotctl",
     "bin-vscsictl",
     "bin-csrlinkctl",
+    "bin-machbridgectl",
+    "bin-maclabelctl",
+    "bin-overridectl",
+    "bin-vcryptoctl",
+    "bin-graftpgoctl",
 ]
 
 [profile.release]

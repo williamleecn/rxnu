@@ -225,6 +225,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.stackshot_summary" => Some(&[1, 169]),
         "kern.virtio_scsi_summary" => Some(&[1, 170]),
         "kern.csr_maplink_summary" => Some(&[1, 171]),
+        "kern.mach_bridge_time_summary" => Some(&[1, 172]),
+        "kern.mac_label_summary" => Some(&[1, 173]),
+        "kern.sys_override_summary" => Some(&[1, 174]),
+        "kern.virtio_crypto_summary" => Some(&[1, 175]),
+        "kern.graft_pgo_summary" => Some(&[1, 176]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -270,7 +275,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v17.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v18.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -619,6 +624,31 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 171) => {
             let mut s = proc.vfs.csr_maplink.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 172) => {
+            let mut s = proc.vfs.mach_bridge_time.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 173) => {
+            let mut s = proc.vfs.mac_label.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 174) => {
+            let mut s = proc.vfs.sys_override.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 175) => {
+            let mut s = proc.vfs.vcrypto.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 176) => {
+            let mut s = proc.vfs.graft_pgo.telemetry_summary();
             s.push('\0');
             Ok((s.into_bytes(), false))
         }

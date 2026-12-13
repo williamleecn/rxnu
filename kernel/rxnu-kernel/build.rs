@@ -66,4 +66,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_STACKSHOTCTL_MACHO", "stackshotctl.macho");
     stage_optional_macho(&out_dir, "RXNU_VSCSICTL_MACHO", "vscsictl.macho");
     stage_optional_macho(&out_dir, "RXNU_CSRLINKCTL_MACHO", "csrlinkctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MACHBRIDGECTL_MACHO", "machbridgectl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MACLABELCTL_MACHO", "maclabelctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_OVERRIDECTL_MACHO", "overridectl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VCRYPTOCTL_MACHO", "vcryptoctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_GRAFTPGOCTL_MACHO", "graftpgoctl.macho");
 }

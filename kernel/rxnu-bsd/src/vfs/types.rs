@@ -161,6 +161,7 @@ pub enum VfsEntry {
     EndpointSec,
     EventlinkDev,
     VirtioScsi,
+    VirtioCrypto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

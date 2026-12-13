@@ -34,6 +34,7 @@ drv-virtio-vsock = { path = "../../drivers/drv-virtio-vsock" }
 drv-virtio-console = { path = "../../drivers/drv-virtio-console" }
 drv-virtio-balloon = { path = "../../drivers/drv-virtio-balloon" }
 drv-virtio-scsi = { path = "../../drivers/drv-virtio-scsi" }
+drv-virtio-crypto = { path = "../../drivers/drv-virtio-crypto" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-hfsplus = { path = "../rxnu-hfsplus" }

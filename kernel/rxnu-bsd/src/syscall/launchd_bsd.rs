@@ -206,7 +206,7 @@ impl XnuSyscallRouter {
                 frame.arg1_rsi as i32,
                 frame.arg2_rdx,
             ),
-            380 | 382..=393 | 408 | 409 | 426 => Ok(0),
+            380 | 391..=393 | 408 | 409 | 426 => Ok(0),
 
             // Stage M71 (`v13.1.0`): Darwin `necp` (`#460`, `#501`, `#502`, `#522`, `#523`)
             SYS_NECP_MATCH_POLICY => {
@@ -298,7 +298,44 @@ impl XnuSyscallRouter {
             SYS_MEMORYSTATUS_GET_LEVEL => {
                 crate::rlimit_ledger::evaluate_sys_memorystatus_get_level(proc, frame.arg0_rdi)
             }
-            454 => Ok(0),
+            // Phase XIX (`M91..M95`, `v17.1.0..v18.0.0` GA):
+            SYS_MACH_BRIDGE_REMOTE_TIME => {
+                proc.vfs
+                    .mach_bridge_time
+                    .handle_sys_mach_bridge_remote_time(proc, frame)
+            }
+            SYS_NTP_ADJTIME => {
+                proc.vfs.mach_bridge_time.handle_sys_ntp_adjtime(proc, frame)
+            }
+            SYS_THREAD_SELFUSAGE => {
+                proc.vfs
+                    .mach_bridge_time
+                    .handle_sys_thread_selfusage(proc, frame)
+            }
+            SYS_MAC_GET_FILE
+            | SYS_MAC_SET_FILE
+            | SYS_MAC_GET_LINK
+            | SYS_MAC_SET_LINK
+            | SYS_MAC_GET_PROC
+            | SYS_MAC_SET_PROC
+            | SYS_MAC_GET_FD
+            | SYS_MAC_SET_FD
+            | SYS_MAC_GET_PID => proc.vfs.mac_label.handle_mac_syscall(proc, num, frame),
+            SYS_MREMAP_ENCRYPTED => {
+                proc.vfs.mac_label.handle_sys_mremap_encrypted(proc, frame)
+            }
+            SYS_SYSTEM_OVERRIDE => {
+                proc.vfs.sys_override.handle_sys_system_override(proc, frame)
+            }
+            SYS_VFS_PURGE => proc.vfs.sys_override.handle_sys_vfs_purge(proc, frame),
+            SYS_SOCKET_DELEGATE => {
+                proc.vfs.sys_override.handle_sys_socket_delegate(proc, frame)
+            }
+            SYS_GRAFTDMG => proc.vfs.graft_pgo.handle_sys_graftdmg(proc, frame),
+            SYS_UNGRAFTDMG => proc.vfs.graft_pgo.handle_sys_ungraftdmg(proc, frame),
+            SYS_MKFIFOAT => proc.vfs.graft_pgo.handle_sys_mkfifoat(proc, frame),
+            SYS_MKNODAT => proc.vfs.graft_pgo.handle_sys_mknodat(proc, frame),
+            SYS_GRAB_PGO_DATA => proc.vfs.graft_pgo.handle_sys_grab_pgo_data(proc, frame),
             SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
                 let base = crate::rlimit_ledger::available_physical_memory_bytes();
                 let balloon = proc.vfs.vballoon.current_inflated_bytes();

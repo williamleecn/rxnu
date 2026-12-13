@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v17.0.0` GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v18.0.0` GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -32,6 +32,8 @@ pub mod eventlink;
 pub mod eventlink_consts;
 pub mod fdinfo_ext;
 pub mod fdinfo_ext_consts;
+pub mod graft_pgo;
+pub mod graft_pgo_consts;
 pub mod guarded_fd;
 pub mod guarded_fd_consts;
 pub mod ipc_tty;
@@ -39,6 +41,10 @@ pub mod kauth_cred;
 pub mod kdebug;
 pub mod kdebug_consts;
 pub mod kqueue;
+pub mod mac_label;
+pub mod mac_label_consts;
+pub mod mach_bridge_time;
+pub mod mach_bridge_time_consts;
 pub mod mach_exc;
 pub mod mach_exc_consts;
 pub mod mach_fat;
@@ -75,6 +81,8 @@ pub mod sock_batch;
 pub mod sock_batch_consts;
 pub mod stackshot;
 pub mod stackshot_consts;
+pub mod sys_override;
+pub mod sys_override_consts;
 pub mod syscall;
 pub mod syscall_reject;
 pub mod syscall_reject_consts;
@@ -89,6 +97,8 @@ pub mod vballoon;
 pub mod vballoon_consts;
 pub mod vconsole;
 pub mod vconsole_consts;
+pub mod vcrypto;
+pub mod vcrypto_consts;
 pub mod vfs;
 pub mod vscsi;
 pub mod vscsi_consts;

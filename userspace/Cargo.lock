@@ -51,6 +51,10 @@ name = "bin-fswatch"
 version = "0.1.0"
 
 [[package]]
+name = "bin-graftpgoctl"
+version = "18.0.0"
+
+[[package]]
 name = "bin-guardfdctl"
 version = "14.0.0"
 
@@ -61,6 +65,14 @@ version = "0.1.0"
 [[package]]
 name = "bin-lockstatctl"
 version = "11.2.0"
+
+[[package]]
+name = "bin-machbridgectl"
+version = "18.0.0"
+
+[[package]]
+name = "bin-maclabelctl"
+version = "18.0.0"
 
 [[package]]
 name = "bin-msgxctl"
@@ -85,6 +97,10 @@ version = "16.0.0"
 [[package]]
 name = "bin-nvramctl"
 version = "11.1.0"
+
+[[package]]
+name = "bin-overridectl"
+version = "18.0.0"
 
 [[package]]
 name = "bin-pfctl-lite"
@@ -178,6 +194,10 @@ name = "bin-vconctl"
 version = "15.0.0"
 
 [[package]]
+name = "bin-vcryptoctl"
+version = "18.0.0"
+
+[[package]]
 name = "bin-vm-stat"
 version = "0.1.0"
 
@@ -211,4 +231,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "17.0.0"
+version = "18.0.0"

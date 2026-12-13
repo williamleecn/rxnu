@@ -112,6 +112,11 @@ pub struct RamFs {
     pub stackshot: crate::stackshot::StackshotSubsystem,
     pub vscsi: crate::vscsi::VirtioScsiSubsystem,
     pub csr_maplink: crate::csr_maplink::CsrMaplinkSubsystem,
+    pub mach_bridge_time: crate::mach_bridge_time::MachBridgeTimeSubsystem,
+    pub mac_label: crate::mac_label::MacLabelSubsystem,
+    pub sys_override: crate::sys_override::SysOverrideSubsystem,
+    pub vcrypto: crate::vcrypto::VirtioCryptoSubsystem,
+    pub graft_pgo: crate::graft_pgo::GraftPgoSubsystem,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -178,6 +183,7 @@ impl RamFs {
         init.insert(String::from("/dev/es"), VfsEntry::EndpointSec);
         init.insert(String::from("/dev/eventlink"), VfsEntry::EventlinkDev);
         init.insert(String::from("/dev/vscsi0"), VfsEntry::VirtioScsi);
+        init.insert(String::from("/dev/vcrypto0"), VfsEntry::VirtioCrypto);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -229,6 +235,11 @@ impl RamFs {
             stackshot: crate::stackshot::StackshotSubsystem::new(),
             vscsi: crate::vscsi::VirtioScsiSubsystem::new(),
             csr_maplink: crate::csr_maplink::CsrMaplinkSubsystem::new(),
+            mach_bridge_time: crate::mach_bridge_time::MachBridgeTimeSubsystem::new(),
+            mac_label: crate::mac_label::MacLabelSubsystem::new(),
+            sys_override: crate::sys_override::SysOverrideSubsystem::new(),
+            vcrypto: crate::vcrypto::VirtioCryptoSubsystem::new(),
+            graft_pgo: crate::graft_pgo::GraftPgoSubsystem::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -272,6 +283,7 @@ impl RamFs {
         g.insert(String::from("/dev/es"), VfsEntry::EndpointSec);
         g.insert(String::from("/dev/eventlink"), VfsEntry::EventlinkDev);
         g.insert(String::from("/dev/vscsi0"), VfsEntry::VirtioScsi);
+        g.insert(String::from("/dev/vcrypto0"), VfsEntry::VirtioCrypto);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {
