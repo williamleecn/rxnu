@@ -56,4 +56,11 @@ impl RamFs {
                 )
         })
     }
+
+    pub fn peek_exited_or_missing_proc_wstatus(&self, pid: u32) -> Option<i32> {
+        if let Some(info) = self.exited_children.lock().get(&pid) {
+            return Some(info.wstatus);
+        }
+        (!self.proc_signals.lock().contains_key(&pid)).then_some(0)
+    }
 }

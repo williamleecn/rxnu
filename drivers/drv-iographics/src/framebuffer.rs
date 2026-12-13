@@ -694,7 +694,7 @@ impl ServiceInstance for IoFramebufferService {
             "IOFBMemorySize",
             OsValue::u64(self.core.backend.vram_size_bytes()),
         );
-        out.insert("IOFBCursorInfo", OsValue::Data(cursor_desc.encode().to_vec()));
+        out.insert("IOFBCursorInfo", OsValue::Array(vec![OsValue::Data(cursor_desc.encode().to_vec())]));
         out.insert("IOFBGammaWidth", OsValue::u32(K_IOFB_DEFAULT_GAMMA_WIDTH));
         out.insert("IOFBGammaCount", OsValue::u32(K_IOFB_DEFAULT_GAMMA_COUNT));
         out.insert("IOFBGammaHeaderSize", OsValue::u32(0));

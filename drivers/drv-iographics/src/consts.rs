@@ -273,11 +273,11 @@ pub const K_IOACCEL_MAX_SHMEM_BYTES: usize = 16 * 1024 * 1024;
 // IOHIDSystem Connect Types (`IOHIDTypes.h`), EvOffsets + EvGlobals & Selectors
 // ============================================================================
 
-/// `kIOHIDParamConnectType = 0` (`IOHIDParamUserClient` — HID parameters & settings).
-pub const K_IOHID_PARAM_CONNECT_TYPE: u32 = 0;
-/// `kIOHIDServerConnectType = 1` (`IOHIDUserClient` — exclusive `WindowServer` `EvGlobals` mapping!).
-pub const K_IOHID_SERVER_CONNECT_TYPE: u32 = 1;
-/// Backwards-compatible alias for `K_IOHID_SERVER_CONNECT_TYPE` (`1`).
+/// `kIOHIDServerConnectType = 0` (`IOHIDUserClient` — exclusive `WindowServer` `EvGlobals` mapping!).
+pub const K_IOHID_SERVER_CONNECT_TYPE: u32 = 0;
+/// `kIOHIDParamConnectType = 1` (`IOHIDParamUserClient` — HID parameters & settings).
+pub const K_IOHID_PARAM_CONNECT_TYPE: u32 = 1;
+/// Backwards-compatible alias for `K_IOHID_SERVER_CONNECT_TYPE` (`0`).
 pub const K_IOHID_USER_CONNECT_TYPE: u32 = K_IOHID_SERVER_CONNECT_TYPE;
 /// `kIOHIDQueueConnectType = 2`.
 pub const K_IOHID_QUEUE_CONNECT_TYPE: u32 = 2;
@@ -368,19 +368,25 @@ pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
 
-/// Authentic Apple `IOHIDUserClient::sMethods` (`IOHIDUserClient.cpp`) external selectors `0..=7`.
-pub const K_IOHID_UC_EXT_OPEN: u32 = 0;
-pub const K_IOHID_UC_EXT_CLOSE: u32 = 1;
-pub const K_IOHID_UC_EXT_CREATE_SHMEM: u32 = 2;
+/// Authentic macOS 15.2 `IOHIDUserClient` (`IOKit.framework` `0x35df2..0x368b0`) external selectors `0..=14`.
+pub const K_IOHID_UC_EXT_CREATE_SHMEM: u32 = 0;
 pub const K_IOHID_UC_CREATE_SHMEM: u32 = K_IOHID_UC_EXT_CREATE_SHMEM;
-pub const K_IOHID_UC_EXT_SET_EVENTS_ENABLE: u32 = 3;
-pub const K_IOHID_UC_EXT_SET_CURSOR_ENABLE: u32 = 4;
-pub const K_IOHID_UC_EXT_POST_EVENT: u32 = 5;
+pub const K_IOHID_UC_EXT_SET_EVENTS_ENABLE: u32 = 1;
+pub const K_IOHID_UC_EXT_SET_CURSOR_ENABLE: u32 = 2;
+pub const K_IOHID_UC_EXT_POST_EVENT: u32 = 3;
+pub const K_IOHID_UC_EXT_SET_FIXED_MOUSE_LOCATION: u32 = 4;
+pub const K_IOHID_UC_EXT_GET_BUTTON_EVENT_NUM: u32 = 5;
+pub const K_IOHID_UC_GET_EVENT_STATUS: u32 = K_IOHID_UC_EXT_GET_BUTTON_EVENT_NUM;
 pub const K_IOHID_UC_EXT_SET_MOUSE_LOCATION: u32 = 6;
 pub const K_IOHID_UC_SET_CURSOR_BOUNDS: u32 = K_IOHID_UC_EXT_SET_MOUSE_LOCATION;
-pub const K_IOHID_UC_EXT_GET_BUTTON_EVENT_NUM: u32 = 7;
-pub const K_IOHID_UC_GET_EVENT_STATUS: u32 = K_IOHID_UC_EXT_GET_BUTTON_EVENT_NUM;
-pub const K_IOHID_UC_POP_EVENT: u32 = 8;
+pub const K_IOHID_UC_EXT_REGISTER_VIRTUAL_DISPLAY: u32 = 7;
+pub const K_IOHID_UC_EXT_UNREGISTER_VIRTUAL_DISPLAY: u32 = 8;
+pub const K_IOHID_UC_EXT_SET_VIRTUAL_DISPLAY_BOUNDS: u32 = 9;
+pub const K_IOHID_UC_EXT_GET_ACTIVITY_STATE: u32 = 10;
+pub const K_IOHID_UC_EXT_OPEN: u32 = 11;
+pub const K_IOHID_UC_EXT_SET_ONSCREEN_CURSOR_BOUNDS: u32 = 12;
+pub const K_IOHID_UC_EXT_CLOSE: u32 = 13;
+pub const K_IOHID_UC_POP_EVENT: u32 = 14;
 
 pub const K_IOHID_PARAM_GET: u32 = 0;
 pub const K_IOHID_PARAM_SET: u32 = 1;

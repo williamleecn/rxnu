@@ -495,7 +495,7 @@ fn test_ioregistry_display_tree_edid_and_wrangler() {
     assert_eq!(fb_props.get("IOFBGammaCount").and_then(OsValue::as_u64), Some(256));
     assert_eq!(fb_props.get("IOAccelRevision").and_then(OsValue::as_u64), Some(2));
     assert_eq!(fb_props.get("AAPL,boot-display"), Some(&OsValue::Bool(true)));
-    assert!(matches!(fb_props.get("IOFBCursorInfo"), Some(OsValue::Data(d)) if d.len() == IO_HW_CURSOR_DESC_SIZE));
+    assert!(matches!(fb_props.get("IOFBCursorInfo"), Some(OsValue::Array(arr)) if matches!(arr.as_slice(), [OsValue::Data(d)] if d.len() == IO_HW_CURSOR_DESC_SIZE)));
 
     let disp_props = tree.display_entry.snapshot_properties();
     assert_eq!(disp_props.get("DisplayVendorID").and_then(OsValue::as_u64), Some(0x0610));

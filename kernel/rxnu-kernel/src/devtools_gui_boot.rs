@@ -329,6 +329,7 @@ fn install_usr_local_convenience_symlinks(vfs: &RamFs) {
         ("/usr/local/bin/ld.lld", "/usr/local/bin/lld"),
         ("/usr/local/bin/ld", "/usr/local/bin/ld64.lld"),
         ("/usr/local/bin/python", "/usr/local/bin/python3"),
+        ("/usr/bin/top", "/usr/local/bin/top"),
         ("/usr/lib/libsbuf.dylib", "/usr/local/lib/libsbuf.dylib"),
         ("/Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk", "/usr/local/sdk/MacOSX15.2.sdk"),
         ("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", "/usr/local/sdk/MacOSX15.2.sdk"),

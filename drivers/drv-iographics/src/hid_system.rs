@@ -33,15 +33,21 @@ const fn hid_method(selector: u32) -> MethodSpec {
     }
 }
 
-static HID_USER_METHODS: [MethodSpec; 9] = [
-    hid_method(K_IOHID_UC_EXT_OPEN),
-    hid_method(K_IOHID_UC_EXT_CLOSE),
+static HID_USER_METHODS: [MethodSpec; 15] = [
     hid_method(K_IOHID_UC_EXT_CREATE_SHMEM),
     hid_method(K_IOHID_UC_EXT_SET_EVENTS_ENABLE),
     hid_method(K_IOHID_UC_EXT_SET_CURSOR_ENABLE),
     hid_method(K_IOHID_UC_EXT_POST_EVENT),
-    hid_method(K_IOHID_UC_EXT_SET_MOUSE_LOCATION),
+    hid_method(K_IOHID_UC_EXT_SET_FIXED_MOUSE_LOCATION),
     hid_method(K_IOHID_UC_EXT_GET_BUTTON_EVENT_NUM),
+    hid_method(K_IOHID_UC_EXT_SET_MOUSE_LOCATION),
+    hid_method(K_IOHID_UC_EXT_REGISTER_VIRTUAL_DISPLAY),
+    hid_method(K_IOHID_UC_EXT_UNREGISTER_VIRTUAL_DISPLAY),
+    hid_method(K_IOHID_UC_EXT_SET_VIRTUAL_DISPLAY_BOUNDS),
+    hid_method(K_IOHID_UC_EXT_GET_ACTIVITY_STATE),
+    hid_method(K_IOHID_UC_EXT_OPEN),
+    hid_method(K_IOHID_UC_EXT_SET_ONSCREEN_CURSOR_BOUNDS),
+    hid_method(K_IOHID_UC_EXT_CLOSE),
     hid_method(K_IOHID_UC_POP_EVENT),
 ];
 
@@ -630,6 +636,7 @@ impl UserClient for IoHidUserClient {
                     st.server_opened = false;
                 }
                 K_IOHID_UC_EXT_CREATE_SHMEM => {
+                    st.server_opened = true;
                     if let Some(&ver) = args.scalars_in.first() {
                         if ver != 0 {
                             st.shmem_version = ver as u32;
@@ -715,15 +722,51 @@ impl UserClient for IoHidUserClient {
                     st.clamp_cursor();
                     st.sync_header();
                 }
+                K_IOHID_UC_EXT_SET_FIXED_MOUSE_LOCATION => {
+                    if args.struct_in.len() >= 8 {
+                        st.cursor_x = i32::from_le_bytes([args.struct_in[0], args.struct_in[1], args.struct_in[2], args.struct_in[3]]) >> 16;
+                        st.cursor_y = i32::from_le_bytes([args.struct_in[4], args.struct_in[5], args.struct_in[6], args.struct_in[7]]) >> 16;
+                    } else if args.scalars_in.len() >= 2 {
+                        st.cursor_x = args.scalars_in[0] as i32;
+                        st.cursor_y = args.scalars_in[1] as i32;
+                    }
+                    st.clamp_cursor();
+                    st.sync_header();
+                }
                 K_IOHID_UC_EXT_GET_BUTTON_EVENT_NUM => {
                     st.adopt_ring3_head();
-                    args.scalars_out.push(st.head as u64);
-                    args.scalars_out.push(st.tail as u64);
-                    args.scalars_out.push(st.modifiers as u64);
-                    args.scalars_out.push(st.buttons as u64);
-                    args.scalars_out.push(st.cursor_x as u32 as u64);
-                    args.scalars_out.push(st.cursor_y as u32 as u64);
-                    args.scalars_out.push(st.total_enqueued);
+                    if args.scalars_in.is_empty() {
+                        args.scalars_out.push(st.head as u64);
+                        args.scalars_out.push(st.tail as u64);
+                        args.scalars_out.push(st.modifiers as u64);
+                        args.scalars_out.push(st.buttons as u64);
+                        args.scalars_out.push(st.cursor_x as u32 as u64);
+                        args.scalars_out.push(st.cursor_y as u32 as u64);
+                        args.scalars_out.push(st.total_enqueued);
+                    } else {
+                        args.scalars_out.push(0);
+                    }
+                }
+                K_IOHID_UC_EXT_REGISTER_VIRTUAL_DISPLAY | K_IOHID_UC_EXT_GET_ACTIVITY_STATE => {
+                    args.scalars_out.push(1);
+                }
+                K_IOHID_UC_EXT_UNREGISTER_VIRTUAL_DISPLAY | K_IOHID_UC_EXT_SET_VIRTUAL_DISPLAY_BOUNDS => {}
+                K_IOHID_UC_EXT_SET_ONSCREEN_CURSOR_BOUNDS => {
+                    if args.struct_in.len() >= 12 {
+                        st.cursor_x = i16::from_le_bytes([args.struct_in[0], args.struct_in[1]]) as i32;
+                        st.cursor_y = i16::from_le_bytes([args.struct_in[2], args.struct_in[3]]) as i32;
+                        if let Some(b) = IoGBounds::decode(&args.struct_in[4..12]) {
+                            st.bounds = b;
+                        }
+                        st.clamp_cursor();
+                        st.sync_header();
+                    } else if args.struct_in.len() >= IO_GBOUNDS_SIZE {
+                        if let Some(b) = IoGBounds::decode(args.struct_in) {
+                            st.bounds = b;
+                            st.clamp_cursor();
+                            st.sync_header();
+                        }
+                    }
                 }
                 K_IOHID_UC_POP_EVENT => {
                     if let Some(rec) = st.pop_nx_event() {

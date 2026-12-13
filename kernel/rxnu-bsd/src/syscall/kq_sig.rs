@@ -194,13 +194,26 @@ impl XnuSyscallRouter {
                         let fds_guard = proc.fds.lock();
                         let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                         let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-                        kq.process_kevent_with_vnode(
+                        let mut r = kq.process_kevent_with_vnode(
                             &proc.task.ipc.lock(),
                             Some(&poll_cb),
                             Some(&vnode_cb),
                             &changes,
                             nevents,
-                        )
+                        );
+                        let mut late_proc = false;
+                        for c in &changes {
+                            if (c.flags & crate::kqueue::EV_ADD) != 0 && c.filter == crate::kqueue::EVFILT_PROC {
+                                if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
+                                    kq.notify_proc_exit(c.ident as u32, ws);
+                                    late_proc = true;
+                                }
+                            }
+                        }
+                        if late_proc && r.len() < nevents {
+                            r.extend(kq.process_kevent_with_vnode(&proc.task.ipc.lock(), Some(&poll_cb), Some(&vnode_cb), &[], nevents - r.len()));
+                        }
+                        r
                     };
                     if ready.is_empty() && nevents > 0 {
                         let deadline_opt = if timeout_va == 0 {
@@ -333,13 +346,26 @@ impl XnuSyscallRouter {
                         let fds_guard = proc.fds.lock();
                         let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                         let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-                        kq.process_kevent64_with_vnode(
+                        let mut r = kq.process_kevent64_with_vnode(
                             &proc.task.ipc.lock(),
                             Some(&poll_cb),
                             Some(&vnode_cb),
                             &changes,
                             nevents,
-                        )
+                        );
+                        let mut late_proc = false;
+                        for c in &changes {
+                            if (c.flags & crate::kqueue::EV_ADD) != 0 && c.filter == crate::kqueue::EVFILT_PROC {
+                                if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
+                                    kq.notify_proc_exit(c.ident as u32, ws);
+                                    late_proc = true;
+                                }
+                            }
+                        }
+                        if late_proc && r.len() < nevents {
+                            r.extend(kq.process_kevent64_with_vnode(&proc.task.ipc.lock(), Some(&poll_cb), Some(&vnode_cb), &[], nevents - r.len()));
+                        }
+                        r
                     };
                     if ready.is_empty() && nevents > 0 && (kevent64_flags & 0x0003) == 0 {
                         if let Some(wait_ns) = timeout_wait_ns {
@@ -476,7 +502,7 @@ impl XnuSyscallRouter {
                                 .ok()
                                 .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
                         };
-                        kq.process_qos_with_vnode(
+                        let mut r = kq.process_qos_with_vnode(
                             &proc.task.ipc.lock(),
                             Some(&poll_cb),
                             Some(&vnode_cb),
@@ -484,7 +510,20 @@ impl XnuSyscallRouter {
                             &changes,
                             nevents,
                             error_events_only,
-                        )
+                        );
+                        let mut late_proc = false;
+                        for c in &changes {
+                            if (c.flags & crate::kqueue::EV_ADD) != 0 && c.filter == crate::kqueue::EVFILT_PROC {
+                                if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
+                                    kq.notify_proc_exit(c.ident as u32, ws);
+                                    late_proc = true;
+                                }
+                            }
+                        }
+                        if late_proc && r.len() < nevents && !error_events_only {
+                            r.extend(kq.process_qos_with_vnode(&proc.task.ipc.lock(), Some(&poll_cb), Some(&vnode_cb), Some(&vm_read_cb), &[], nevents - r.len(), false));
+                        }
+                        r
                     };
                     let mut data_cursor = data_out_va;
                     for ev in &mut ready {
