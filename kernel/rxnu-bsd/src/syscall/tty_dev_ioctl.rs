@@ -182,6 +182,31 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.phase30.trustcache_execpol.ioctl_dev_trustcache(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_machboot_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase31.mach_audit_ool.ioctl_dev_machboot(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_dummynet_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase31.dummynet_fqcodel.ioctl_dev_dummynet(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_ioaccel_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase31.ioaccel_vblank.ioctl_dev_ioaccel0(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_pci_megasas_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase31.pci_megasas.ioctl_dev_megasas0(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_tcc_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase31.tcc_lwcr_v30.ioctl_dev_tcc(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }

@@ -199,6 +199,16 @@ const STAGED_EHCI2CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ehci2ctl.macho"));
 const STAGED_RXNU29CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rxnu29ctl.macho"));
+const STAGED_MACHAUDITCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/machauditctl.macho"));
+const STAGED_FQCODELCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fqcodelctl.macho"));
+const STAGED_IOACCELCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/ioaccelctl.macho"));
+const STAGED_MEGASASCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/megasasctl.macho"));
+const STAGED_RXNU30CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rxnu30ctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -623,6 +633,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
         ("/usr/bin/kperfctl", STAGED_KPERFCTL, "com.apple.kperfctl"),
         ("/usr/bin/ehci2ctl", STAGED_EHCI2CTL, "com.apple.ehci2ctl"),
         ("/usr/bin/rxnu29ctl", STAGED_RXNU29CTL, "com.apple.rxnu29ctl"),
+        ("/usr/bin/machauditctl", STAGED_MACHAUDITCTL, "com.apple.machauditctl"),
+        ("/usr/bin/fqcodelctl", STAGED_FQCODELCTL, "com.apple.fqcodelctl"),
+        ("/usr/bin/ioaccelctl", STAGED_IOACCELCTL, "com.apple.ioaccelctl"),
+        ("/usr/bin/megasasctl", STAGED_MEGASASCTL, "com.apple.megasasctl"),
+        ("/usr/bin/rxnu30ctl", STAGED_RXNU30CTL, "com.apple.rxnu30ctl"),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -744,6 +759,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/kperfctl",
         "/usr/bin/ehci2ctl",
         "/usr/bin/rxnu29ctl",
+        "/usr/bin/machauditctl",
+        "/usr/bin/fqcodelctl",
+        "/usr/bin/ioaccelctl",
+        "/usr/bin/megasasctl",
+        "/usr/bin/rxnu30ctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

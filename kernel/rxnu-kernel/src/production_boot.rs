@@ -701,7 +701,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v29.0.0 (M150 Sesquicentennial 150-Milestone GA, 30 VT-d Domains, 455/455 XNU BSD Syscalls) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v30.0.0 (M155 Tricennial 155-Milestone Major GA, 31 VT-d Domains, 455/455 XNU BSD Syscalls) -- Initializing hardware & Mach/BSD Framekernel...");
     rxnu_bsd::sched::qos_clutch::ensure_mig_thread_policy_hooks_installed();
 
     let registry = IoRegistry::new();
@@ -771,6 +771,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         crate::rtl8139_boot::init_pci_rtl8139_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         crate::tulip_boot::init_pci_tulip_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         crate::ehci2_boot::init_pci_ehci2_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
+        crate::megasas_boot::init_pci_megasas_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         let _ = root_vfs.phase25.darwin24_parity.calibrate_continuous_time_raw(0, rxnu_hal::time::monotonic_ns());
     }
 

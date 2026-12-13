@@ -45,6 +45,7 @@ members = [
     "drivers/drv-pci-rtl8139",
     "drivers/drv-pci-tulip",
     "drivers/drv-pci-ehci2",
+    "drivers/drv-pci-megasas",
     "drivers/drv-intel-e1000e",
     "drivers/drv-intel-igc",
     "drivers/drv-hid-input",
@@ -56,7 +57,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "29.0.0"
+version = "30.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

@@ -129,6 +129,7 @@ pub struct RamFs {
     pub phase28: crate::phase28_hub::Phase28Hub,
     pub phase29: crate::phase29_hub::Phase29Hub,
     pub phase30: crate::phase30_hub::Phase30Hub,
+    pub phase31: crate::phase31_hub::Phase31Hub,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -252,6 +253,7 @@ impl RamFs {
             phase28: crate::phase28_hub::Phase28Hub::new(),
             phase29: crate::phase29_hub::Phase29Hub::new(),
             phase30: crate::phase30_hub::Phase30Hub::new(),
+            phase31: crate::phase31_hub::Phase31Hub::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -281,36 +283,27 @@ impl RamFs {
 
     fn seed_phase_dev_nodes(g: &mut BTreeMap<String, VfsEntry>) {
         for (p, e) in [
-            ("/dev/fsevents", VfsEntry::FsEventsControl),
-            ("/dev/dsp", VfsEntry::AudioDsp),
-            ("/dev/audio", VfsEntry::AudioDsp),
-            ("/dev/display0", VfsEntry::DisplayControl),
-            ("/dev/pf", VfsEntry::PacketFilter),
-            ("/dev/vsock", VfsEntry::VsockDev),
-            ("/dev/hvc0", VfsEntry::VirtioConsole),
-            ("/dev/vballoon0", VfsEntry::VirtioBalloon),
-            ("/dev/es", VfsEntry::EndpointSec),
-            ("/dev/eventlink", VfsEntry::EventlinkDev),
-            ("/dev/vscsi0", VfsEntry::VirtioScsi),
-            ("/dev/vcrypto0", VfsEntry::VirtioCrypto),
-            ("/dev/watchdog0", VfsEntry::WatchdogDev),
-            ("/dev/pvpanic0", VfsEntry::PvPanicDev),
-            ("/dev/ivshmem0", VfsEntry::IvshmemDev),
-            ("/dev/mmcblk0", VfsEntry::SdhciMmcDev),
-            ("/dev/edu0", VfsEntry::PciEduDev),
-            ("/dev/ohci0", VfsEntry::PciOhciDev),
-            ("/dev/iosurface", VfsEntry::IoSurfaceDev),
-            ("/dev/ehci0", VfsEntry::PciEhciDev),
-            ("/dev/corpse", VfsEntry::CorpseDev),
-            ("/dev/dlil", VfsEntry::DlilDev),
-            ("/dev/vmxnet0", VfsEntry::PciVmxnet3Dev),
-            ("/dev/hv", VfsEntry::HypervisorHvDev),
+            ("/dev/fsevents", VfsEntry::FsEventsControl), ("/dev/dsp", VfsEntry::AudioDsp),
+            ("/dev/audio", VfsEntry::AudioDsp), ("/dev/display0", VfsEntry::DisplayControl),
+            ("/dev/pf", VfsEntry::PacketFilter), ("/dev/vsock", VfsEntry::VsockDev),
+            ("/dev/hvc0", VfsEntry::VirtioConsole), ("/dev/vballoon0", VfsEntry::VirtioBalloon),
+            ("/dev/es", VfsEntry::EndpointSec), ("/dev/eventlink", VfsEntry::EventlinkDev),
+            ("/dev/vscsi0", VfsEntry::VirtioScsi), ("/dev/vcrypto0", VfsEntry::VirtioCrypto),
+            ("/dev/watchdog0", VfsEntry::WatchdogDev), ("/dev/pvpanic0", VfsEntry::PvPanicDev),
+            ("/dev/ivshmem0", VfsEntry::IvshmemDev), ("/dev/mmcblk0", VfsEntry::SdhciMmcDev),
+            ("/dev/edu0", VfsEntry::PciEduDev), ("/dev/ohci0", VfsEntry::PciOhciDev),
+            ("/dev/iosurface", VfsEntry::IoSurfaceDev), ("/dev/ehci0", VfsEntry::PciEhciDev),
+            ("/dev/corpse", VfsEntry::CorpseDev), ("/dev/dlil", VfsEntry::DlilDev),
+            ("/dev/vmxnet0", VfsEntry::PciVmxnet3Dev), ("/dev/hv", VfsEntry::HypervisorHvDev),
             ("/dev/nstat", VfsEntry::NstatDev), ("/dev/rtl8139_0", VfsEntry::PciRtl8139Dev),
             ("/dev/dext", VfsEntry::DriverKitDextDev), ("/dev/ipsec", VfsEntry::IpsecDev),
             ("/dev/smc0", VfsEntry::SmcDev), ("/dev/tulip0", VfsEntry::PciTulipDev),
             ("/dev/cfil", VfsEntry::ContentFilterDev), ("/dev/iohid", VfsEntry::IohidDev),
             ("/dev/pfroute", VfsEntry::PfRouteDev), ("/dev/kperf", VfsEntry::KperfDev),
             ("/dev/ehci1", VfsEntry::PciEhci2Dev), ("/dev/trustcache", VfsEntry::TrustCacheDev),
+            ("/dev/machboot", VfsEntry::MachBootDev), ("/dev/dummynet", VfsEntry::DummynetDev),
+            ("/dev/ioaccel0", VfsEntry::IoAccelDev), ("/dev/megasas0", VfsEntry::PciMegasasDev),
+            ("/dev/tcc", VfsEntry::TccDev),
         ] {
             g.insert(String::from(p), e);
         }
@@ -935,6 +928,7 @@ impl RamFs {
         self.phase28.on_process_exit(pid);
         self.phase29.on_process_exit(pid);
         self.phase30.on_process_exit(pid);
+        self.phase31.on_process_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

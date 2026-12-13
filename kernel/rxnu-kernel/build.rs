@@ -126,4 +126,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_KPERFCTL_MACHO", "kperfctl.macho");
     stage_optional_macho(&out_dir, "RXNU_EHCI2CTL_MACHO", "ehci2ctl.macho");
     stage_optional_macho(&out_dir, "RXNU_RXNU29CTL_MACHO", "rxnu29ctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MACHAUDITCTL_MACHO", "machauditctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_FQCODELCTL_MACHO", "fqcodelctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_IOACCELCTL_MACHO", "ioaccelctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MEGASASCTL_MACHO", "megasasctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_RXNU30CTL_MACHO", "rxnu30ctl.macho");
 }

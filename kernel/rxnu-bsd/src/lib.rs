@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v29.0.0` Sesquicentennial Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v30.0.0` Tricennial Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -139,7 +139,18 @@ pub mod pci_ehci2_consts;
 pub mod pf_route_ndp;
 pub mod pf_route_ndp_consts;
 pub mod phase29_hub;
+pub mod dummynet_fqcodel;
+pub mod dummynet_fqcodel_consts;
+pub mod ioaccel_vblank;
+pub mod ioaccel_vblank_consts;
+pub mod mach_audit_ool;
+pub mod mach_audit_ool_consts;
+pub mod pci_megasas;
+pub mod pci_megasas_consts;
 pub mod phase30_hub;
+pub mod phase31_hub;
+pub mod tcc_lwcr_v30;
+pub mod tcc_lwcr_v30_consts;
 pub mod trustcache_execpol;
 pub mod trustcache_execpol_consts;
 pub mod thread_rt_workgroup;

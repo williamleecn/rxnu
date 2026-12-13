@@ -226,6 +226,26 @@ impl FdTable {
         self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::TrustCacheDev)).unwrap_or(false)
     }
 
+    pub fn is_machboot_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::MachBootDev)).unwrap_or(false)
+    }
+
+    pub fn is_dummynet_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::DummynetDev)).unwrap_or(false)
+    }
+
+    pub fn is_ioaccel_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::IoAccelDev)).unwrap_or(false)
+    }
+
+    pub fn is_pci_megasas_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciMegasasDev)).unwrap_or(false)
+    }
+
+    pub fn is_tcc_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::TccDev)).unwrap_or(false)
+    }
+
     pub fn ftruncate(&mut self, fd: i32, new_len: usize) -> BsdResult<()> {
         if new_len > MAX_RAMFS_FILE_BYTES {
             return Err(Errno::Efbig);
@@ -460,6 +480,11 @@ impl FdTable {
             VfsEntry::KperfDev => Ok(String::from("/dev/kperf")),
             VfsEntry::PciEhci2Dev => Ok(String::from("/dev/ehci1")),
             VfsEntry::TrustCacheDev => Ok(String::from("/dev/trustcache")),
+            VfsEntry::MachBootDev => Ok(String::from("/dev/machboot")),
+            VfsEntry::DummynetDev => Ok(String::from("/dev/dummynet")),
+            VfsEntry::IoAccelDev => Ok(String::from("/dev/ioaccel0")),
+            VfsEntry::PciMegasasDev => Ok(String::from("/dev/megasas0")),
+            VfsEntry::TccDev => Ok(String::from("/dev/tcc")),
             _ => Err(Errno::Einval),
         }
     }

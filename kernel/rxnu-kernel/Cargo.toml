@@ -46,6 +46,7 @@ drv-pci-vmxnet3 = { path = "../../drivers/drv-pci-vmxnet3" }
 drv-pci-rtl8139 = { path = "../../drivers/drv-pci-rtl8139" }
 drv-pci-tulip = { path = "../../drivers/drv-pci-tulip" }
 drv-pci-ehci2 = { path = "../../drivers/drv-pci-ehci2" }
+drv-pci-megasas = { path = "../../drivers/drv-pci-megasas" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-hfsplus = { path = "../rxnu-hfsplus" }
