@@ -92,6 +92,11 @@ members = [
     "bin-thpolctl",
     "bin-ehcictl",
     "bin-rxnu25ctl",
+    "bin-corpsectl",
+    "bin-bridgectl",
+    "bin-bankatmctl",
+    "bin-vmxnetctl",
+    "bin-rxnu26ctl",
 ]
 
 [profile.release]

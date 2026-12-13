@@ -27,8 +27,16 @@ name = "bin-auditctl-lite"
 version = "13.0.0"
 
 [[package]]
+name = "bin-bankatmctl"
+version = "25.3.0"
+
+[[package]]
 name = "bin-bpfctl"
 version = "24.2.0"
+
+[[package]]
+name = "bin-bridgectl"
+version = "25.2.0"
 
 [[package]]
 name = "bin-clonectl"
@@ -49,6 +57,10 @@ version = "15.0.0"
 [[package]]
 name = "bin-corebox"
 version = "2.5.0"
+
+[[package]]
+name = "bin-corpsectl"
+version = "25.1.0"
 
 [[package]]
 name = "bin-csrlinkctl"
@@ -231,6 +243,10 @@ name = "bin-rxnu25ctl"
 version = "25.0.0"
 
 [[package]]
+name = "bin-rxnu26ctl"
+version = "26.0.0"
+
+[[package]]
 name = "bin-rxsh"
 version = "1.0.0"
 
@@ -338,6 +354,10 @@ name = "bin-vmpressctl"
 version = "19.3.0"
 
 [[package]]
+name = "bin-vmxnetctl"
+version = "25.4.0"
+
+[[package]]
 name = "bin-vnetctl"
 version = "13.0.0"
 
@@ -371,4 +391,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "25.0.0"
+version = "26.0.0"

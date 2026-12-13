@@ -171,6 +171,10 @@ pub enum VfsEntry {
     IoSurfaceDev,
     BpfDev(u8),
     PciEhciDev,
+    CorpseDev,
+    DlilDev,
+    PciVmxnet3Dev,
+    HypervisorHvDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -383,6 +383,7 @@ mod sdhci_boot;
 mod edu_boot;
 mod ehci_boot;
 mod ohci_boot;
+mod vmxnet3_boot;
 mod vcon_boot;
 mod vsock_boot;
 

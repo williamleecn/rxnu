@@ -162,6 +162,22 @@ impl FdTable {
         self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciEhciDev)).unwrap_or(false)
     }
 
+    pub fn is_corpse_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::CorpseDev)).unwrap_or(false)
+    }
+
+    pub fn is_dlil_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::DlilDev)).unwrap_or(false)
+    }
+
+    pub fn is_pci_vmxnet3_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciVmxnet3Dev)).unwrap_or(false)
+    }
+
+    pub fn is_hypervisor_hv_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::HypervisorHvDev)).unwrap_or(false)
+    }
+
     pub fn ftruncate(&mut self, fd: i32, new_len: usize) -> BsdResult<()> {
         if new_len > MAX_RAMFS_FILE_BYTES {
             return Err(Errno::Efbig);
@@ -380,6 +396,10 @@ impl FdTable {
             VfsEntry::IoSurfaceDev => Ok(String::from("/dev/iosurface")),
             VfsEntry::BpfDev(s) => Ok(alloc::format!("/dev/bpf{}", s)),
             VfsEntry::PciEhciDev => Ok(String::from("/dev/ehci0")),
+            VfsEntry::CorpseDev => Ok(String::from("/dev/corpse")),
+            VfsEntry::DlilDev => Ok(String::from("/dev/dlil")),
+            VfsEntry::PciVmxnet3Dev => Ok(String::from("/dev/vmxnet0")),
+            VfsEntry::HypervisorHvDev => Ok(String::from("/dev/hv")),
             _ => Err(Errno::Einval),
         }
     }

@@ -125,6 +125,7 @@ pub struct RamFs {
     pub phase24: crate::phase24_hub::Phase24Hub,
     pub phase25: crate::phase25_hub::Phase25Hub,
     pub phase26: crate::phase26_hub::Phase26Hub,
+    pub phase27: crate::phase27_hub::Phase27Hub,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -180,27 +181,7 @@ impl RamFs {
         init.insert(String::from("/dev/zero"), VfsEntry::CharZero);
         init.insert(String::from("/dev/urandom"), VfsEntry::CharRandom);
         init.insert(String::from("/dev/random"), VfsEntry::CharRandom);
-        init.insert(String::from("/dev/fsevents"), VfsEntry::FsEventsControl);
-        init.insert(String::from("/dev/dsp"), VfsEntry::AudioDsp);
-        init.insert(String::from("/dev/audio"), VfsEntry::AudioDsp);
-        init.insert(String::from("/dev/display0"), VfsEntry::DisplayControl);
-        init.insert(String::from("/dev/pf"), VfsEntry::PacketFilter);
-        init.insert(String::from("/dev/vsock"), VfsEntry::VsockDev);
-        init.insert(String::from("/dev/hvc0"), VfsEntry::VirtioConsole);
-        init.insert(String::from("/dev/vballoon0"), VfsEntry::VirtioBalloon);
-        init.insert(String::from("/dev/es"), VfsEntry::EndpointSec);
-        init.insert(String::from("/dev/eventlink"), VfsEntry::EventlinkDev);
-        init.insert(String::from("/dev/vscsi0"), VfsEntry::VirtioScsi);
-        init.insert(String::from("/dev/vcrypto0"), VfsEntry::VirtioCrypto);
-        init.insert(String::from("/dev/watchdog0"), VfsEntry::WatchdogDev);
-        init.insert(String::from("/dev/pvpanic0"), VfsEntry::PvPanicDev);
-        init.insert(String::from("/dev/ivshmem0"), VfsEntry::IvshmemDev);
-        init.insert(String::from("/dev/mmcblk0"), VfsEntry::SdhciMmcDev);
-        init.insert(String::from("/dev/edu0"), VfsEntry::PciEduDev);
-        init.insert(String::from("/dev/ohci0"), VfsEntry::PciOhciDev);
-        init.insert(String::from("/dev/iosurface"), VfsEntry::IoSurfaceDev);
-        for s in 0..4u8 { init.insert(alloc::format!("/dev/bpf{}", s), VfsEntry::BpfDev(s)); }
-        init.insert(String::from("/dev/ehci0"), VfsEntry::PciEhciDev);
+        Self::seed_phase_dev_nodes(&mut init);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -264,6 +245,7 @@ impl RamFs {
             phase24: crate::phase24_hub::Phase24Hub::new(),
             phase25: crate::phase25_hub::Phase25Hub::new(),
             phase26: crate::phase26_hub::Phase26Hub::new(),
+            phase27: crate::phase27_hub::Phase27Hub::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -291,32 +273,44 @@ impl RamFs {
         })
     }
 
+    fn seed_phase_dev_nodes(g: &mut BTreeMap<String, VfsEntry>) {
+        for (p, e) in [
+            ("/dev/fsevents", VfsEntry::FsEventsControl),
+            ("/dev/dsp", VfsEntry::AudioDsp),
+            ("/dev/audio", VfsEntry::AudioDsp),
+            ("/dev/display0", VfsEntry::DisplayControl),
+            ("/dev/pf", VfsEntry::PacketFilter),
+            ("/dev/vsock", VfsEntry::VsockDev),
+            ("/dev/hvc0", VfsEntry::VirtioConsole),
+            ("/dev/vballoon0", VfsEntry::VirtioBalloon),
+            ("/dev/es", VfsEntry::EndpointSec),
+            ("/dev/eventlink", VfsEntry::EventlinkDev),
+            ("/dev/vscsi0", VfsEntry::VirtioScsi),
+            ("/dev/vcrypto0", VfsEntry::VirtioCrypto),
+            ("/dev/watchdog0", VfsEntry::WatchdogDev),
+            ("/dev/pvpanic0", VfsEntry::PvPanicDev),
+            ("/dev/ivshmem0", VfsEntry::IvshmemDev),
+            ("/dev/mmcblk0", VfsEntry::SdhciMmcDev),
+            ("/dev/edu0", VfsEntry::PciEduDev),
+            ("/dev/ohci0", VfsEntry::PciOhciDev),
+            ("/dev/iosurface", VfsEntry::IoSurfaceDev),
+            ("/dev/ehci0", VfsEntry::PciEhciDev),
+            ("/dev/corpse", VfsEntry::CorpseDev),
+            ("/dev/dlil", VfsEntry::DlilDev),
+            ("/dev/vmxnet0", VfsEntry::PciVmxnet3Dev),
+            ("/dev/hv", VfsEntry::HypervisorHvDev),
+        ] {
+            g.insert(String::from(p), e);
+        }
+        for s in 0..4u8 { g.insert(alloc::format!("/dev/bpf{}", s), VfsEntry::BpfDev(s)); }
+    }
+
     pub fn enable_oslog_device(&self) {
         let mut g = self.files.lock();
         g.insert(String::from("/dev/oslog"), VfsEntry::OsLog { stream: false });
         g.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         g.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
-        g.insert(String::from("/dev/fsevents"), VfsEntry::FsEventsControl);
-        g.insert(String::from("/dev/dsp"), VfsEntry::AudioDsp);
-        g.insert(String::from("/dev/audio"), VfsEntry::AudioDsp);
-        g.insert(String::from("/dev/display0"), VfsEntry::DisplayControl);
-        g.insert(String::from("/dev/pf"), VfsEntry::PacketFilter);
-        g.insert(String::from("/dev/vsock"), VfsEntry::VsockDev);
-        g.insert(String::from("/dev/hvc0"), VfsEntry::VirtioConsole);
-        g.insert(String::from("/dev/vballoon0"), VfsEntry::VirtioBalloon);
-        g.insert(String::from("/dev/es"), VfsEntry::EndpointSec);
-        g.insert(String::from("/dev/eventlink"), VfsEntry::EventlinkDev);
-        g.insert(String::from("/dev/vscsi0"), VfsEntry::VirtioScsi);
-        g.insert(String::from("/dev/vcrypto0"), VfsEntry::VirtioCrypto);
-        g.insert(String::from("/dev/watchdog0"), VfsEntry::WatchdogDev);
-        g.insert(String::from("/dev/pvpanic0"), VfsEntry::PvPanicDev);
-        g.insert(String::from("/dev/ivshmem0"), VfsEntry::IvshmemDev);
-        g.insert(String::from("/dev/mmcblk0"), VfsEntry::SdhciMmcDev);
-        g.insert(String::from("/dev/edu0"), VfsEntry::PciEduDev);
-        g.insert(String::from("/dev/ohci0"), VfsEntry::PciOhciDev);
-        g.insert(String::from("/dev/iosurface"), VfsEntry::IoSurfaceDev);
-        for s in 0..4u8 { g.insert(alloc::format!("/dev/bpf{}", s), VfsEntry::BpfDev(s)); }
-        g.insert(String::from("/dev/ehci0"), VfsEntry::PciEhciDev);
+        Self::seed_phase_dev_nodes(&mut g);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {
@@ -925,6 +919,7 @@ impl RamFs {
         self.phase24.on_process_exit(pid);
         self.phase25.on_process_exit(pid);
         self.phase26.on_process_exit(pid);
+        self.phase27.on_process_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

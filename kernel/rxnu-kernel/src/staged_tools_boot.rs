@@ -159,6 +159,16 @@ const STAGED_EHCICTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ehcictl.macho"));
 const STAGED_RXNU25CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rxnu25ctl.macho"));
+const STAGED_CORPSECTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/corpsectl.macho"));
+const STAGED_BRIDGECTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/bridgectl.macho"));
+const STAGED_BANKATMCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/bankatmctl.macho"));
+const STAGED_VMXNETCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vmxnetctl.macho"));
+const STAGED_RXNU26CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rxnu26ctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -563,6 +573,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_RXNU25CTL,
             "com.apple.rxnu25ctl",
         ),
+        ("/usr/bin/corpsectl", STAGED_CORPSECTL, "com.apple.corpsectl"),
+        ("/usr/bin/bridgectl", STAGED_BRIDGECTL, "com.apple.bridgectl"),
+        ("/usr/bin/bankatmctl", STAGED_BANKATMCTL, "com.apple.bankatmctl"),
+        ("/usr/bin/vmxnetctl", STAGED_VMXNETCTL, "com.apple.vmxnetctl"),
+        ("/usr/bin/rxnu26ctl", STAGED_RXNU26CTL, "com.apple.rxnu26ctl"),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -664,6 +679,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/thpolctl",
         "/usr/bin/ehcictl",
         "/usr/bin/rxnu25ctl",
+        "/usr/bin/corpsectl",
+        "/usr/bin/bridgectl",
+        "/usr/bin/bankatmctl",
+        "/usr/bin/vmxnetctl",
+        "/usr/bin/rxnu26ctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v25.0.0` Quarter-Bicentennial GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v26.0.0` Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -97,7 +97,18 @@ pub mod pci_ohci_consts;
 pub mod phase23_hub;
 pub mod phase24_hub;
 pub mod phase25_hub;
+pub mod atm_bank_voucher;
+pub mod atm_bank_voucher_consts;
+pub mod dlil_bridge_vlan;
+pub mod dlil_bridge_vlan_consts;
+pub mod hypervisor_hv;
+pub mod hypervisor_hv_consts;
+pub mod mach_corpse_kcdata;
+pub mod mach_corpse_kcdata_consts;
+pub mod pci_vmxnet3;
+pub mod pci_vmxnet3_consts;
 pub mod phase26_hub;
+pub mod phase27_hub;
 pub mod thread_rt_workgroup;
 pub mod thread_rt_workgroup_consts;
 pub mod pid_freeze_uexc;
