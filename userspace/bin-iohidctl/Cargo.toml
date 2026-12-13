@@ -1,0 +1,6 @@
+[package]
+name = "bin-iohidctl"
+version = "28.1.0"
+edition = "2021"
+
+[dependencies]
