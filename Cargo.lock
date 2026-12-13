@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bus-pcie"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "bus-xhci"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "drv-gop-fb"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "drv-hid-input"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "drv-i6300esb-wdog"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-e1000e"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-hda"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-igc"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "drv-nvme"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -100,8 +100,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "drv-pvpanic-pci"
+version = "20.0.0"
+dependencies = [
+ "bus-pcie",
+ "rio-kit",
+ "rxnu-hal",
+ "rxnu-mach",
+ "rxnu-osserialize",
+]
+
+[[package]]
 name = "drv-q35-ahci-rkext"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -112,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "drv-usb-storage"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-xhci",
  "rio-kit",
@@ -125,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-balloon"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -136,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-blk"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -148,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-console"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -159,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-crypto"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -170,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-gpu"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -181,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-net"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -192,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-rng"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -203,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-scsi"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -214,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-vsock"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -225,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "elf2macho"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-apfs",
  "rxnu-bsd",
@@ -235,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "rio-kit"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -244,32 +255,32 @@ dependencies = [
 
 [[package]]
 name = "rxnu-apfs"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-storage",
 ]
 
 [[package]]
 name = "rxnu-boot-oc-shim"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-boot-proto"
-version = "19.0.0"
+version = "20.0.0"
 
 [[package]]
 name = "rxnu-boot-uefi"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-bsd"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "drv-hid-input",
  "rio-kit",
@@ -287,11 +298,11 @@ dependencies = [
 
 [[package]]
 name = "rxnu-crypto"
-version = "19.0.0"
+version = "20.0.0"
 
 [[package]]
 name = "rxnu-fat32"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-storage",
@@ -299,14 +310,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-hal"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-hfsplus"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -315,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-kernel"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "bus-pcie",
  "bus-xhci",
@@ -326,6 +337,7 @@ dependencies = [
  "drv-intel-hda",
  "drv-intel-igc",
  "drv-nvme",
+ "drv-pvpanic-pci",
  "drv-usb-storage",
  "drv-virtio-balloon",
  "drv-virtio-blk",
@@ -354,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-launchd"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -362,14 +374,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-mach"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-mig-iokit"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -379,18 +391,18 @@ dependencies = [
 
 [[package]]
 name = "rxnu-net"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-osserialize"
-version = "19.0.0"
+version = "20.0.0"
 
 [[package]]
 name = "rxnu-rkext-loader"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -398,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-storage"
-version = "19.0.0"
+version = "20.0.0"
 dependencies = [
  "rxnu-hal",
 ]

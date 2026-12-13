@@ -63,22 +63,34 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
 
-            // `pid_suspend` (`#433`), `pid_resume` (`#434`), `pid_hibernate` (`#435`), `pid_shutdown_sockets` (`#436`)
-            433 => {
-                let target_pid = frame.arg0_rdi as u32;
-                if let Some(t) = self.mig_server.lookup_task_by_pid(target_pid) {
+            // Stage M105 (`v20.0.0` Major GA): `pid_suspend` (`#433`), `pid_resume` (`#434`), `pid_hibernate` (`#435`), `pid_shutdown_sockets` (`#436`)
+            SYS_PID_SUSPEND => {
+                let rc = proc.vfs.phase21.pid_freeze_uexc.handle_sys_pid_suspend(proc, frame)?;
+                if let Some(t) = self.mig_server.lookup_task_by_pid(frame.arg0_rdi as u32) {
                     t.set_suspended(true);
                 }
-                Ok(0)
+                Ok(rc)
             }
-            434 => {
-                let target_pid = frame.arg0_rdi as u32;
-                if let Some(t) = self.mig_server.lookup_task_by_pid(target_pid) {
-                    t.set_suspended(false);
+            SYS_PID_RESUME => {
+                let rc = proc.vfs.phase21.pid_freeze_uexc.handle_sys_pid_resume(proc, frame)?;
+                let (_, depth) =
+                    proc.vfs.phase21.pid_freeze_uexc.query_pid_state(frame.arg0_rdi as u32);
+                if depth == 0 {
+                    if let Some(t) = self.mig_server.lookup_task_by_pid(frame.arg0_rdi as u32) {
+                        t.set_suspended(false);
+                    }
                 }
-                Ok(0)
+                Ok(rc)
             }
-            435 | 436 => Ok(0),
+            SYS_PID_HIBERNATE => {
+                proc.vfs.phase21.pid_freeze_uexc.handle_sys_pid_hibernate(proc, frame)
+            }
+            SYS_PID_SHUTDOWN_SOCKETS => {
+                proc.vfs
+                    .phase21
+                    .pid_freeze_uexc
+                    .handle_sys_pid_shutdown_sockets(proc, frame)
+            }
 
             // Legacy direct rusage fallback (canonical Darwin path is `proc_info(9, ...)` `#336`)
             999_435 => {
@@ -386,6 +398,67 @@ impl XnuSyscallRouter {
             SYS_PIVOT_ROOT => {
                 proc.vfs.phase20.centennial.handle_sys_pivot_root(proc, frame)
             }
+            // Post-Centennial Phase XXI (`M101..M105`, `v19.1.0..v20.0.0` Major GA):
+            SYS_SEMSYS => proc
+                .vfs
+                .phase21
+                .sysv_sem
+                .handle_sys_semsys(proc, frame)
+                .map(|v| v as i64),
+            SYS_SEMCTL => proc
+                .vfs
+                .phase21
+                .sysv_sem
+                .handle_sys_semctl(proc, frame)
+                .map(|v| v as i64),
+            SYS_SEMGET => proc
+                .vfs
+                .phase21
+                .sysv_sem
+                .handle_sys_semget(proc, frame)
+                .map(|v| v as i64),
+            SYS_SEMOP => proc
+                .vfs
+                .phase21
+                .sysv_sem
+                .handle_sys_semop(proc, frame)
+                .map(|v| v as i64),
+            SYS_CHMOD_EXTENDED => {
+                proc.vfs.phase21.kauth_acl_ext.handle_sys_chmod_extended(proc, frame)
+            }
+            SYS_FCHMOD_EXTENDED => {
+                proc.vfs.phase21.kauth_acl_ext.handle_sys_fchmod_extended(proc, frame)
+            }
+            SYS_ACCESS_EXTENDED => {
+                proc.vfs.phase21.kauth_acl_ext.handle_sys_access_extended(proc, frame)
+            }
+            SYS_MKFIFO_EXTENDED => {
+                proc.vfs.phase21.kauth_acl_ext.handle_sys_mkfifo_extended(proc, frame)
+            }
+            SYS_MKDIR_EXTENDED => {
+                proc.vfs.phase21.kauth_acl_ext.handle_sys_mkdir_extended(proc, frame)
+            }
+            SYS_MINHERIT => {
+                proc.vfs.phase21.vm_pressure_inherit.handle_sys_minherit(proc, frame)
+            }
+            SYS_VM_PRESSURE_MONITOR => {
+                proc.vfs
+                    .phase21
+                    .vm_pressure_inherit
+                    .handle_sys_vm_pressure_monitor(proc, frame)
+            }
+            SYS_MLOCKALL => {
+                proc.vfs.phase21.vm_pressure_inherit.handle_sys_mlockall(proc, frame)
+            }
+            SYS_MUNLOCKALL => {
+                proc.vfs.phase21.vm_pressure_inherit.handle_sys_munlockall(proc, frame)
+            }
+            SYS_PANIC_WITH_DATA => proc
+                .vfs
+                .phase21
+                .pvpanic
+                .handle_sys_panic_with_data(proc, frame)
+                .map(|v| v as i64),
             SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
                 let base = crate::rlimit_ledger::available_physical_memory_bytes();
                 let balloon = proc.vfs.vballoon.current_inflated_bytes();

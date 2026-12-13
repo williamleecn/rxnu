@@ -99,6 +99,16 @@ const STAGED_WDOGCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/wdogctl.macho"));
 const STAGED_RXNU100CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rxnu100ctl.macho"));
+const STAGED_SYSVSEMCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sysvsemctl.macho"));
+const STAGED_ACLEXTCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/aclextctl.macho"));
+const STAGED_VMPRESSCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vmpressctl.macho"));
+const STAGED_PVPANICCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/pvpanicctl.macho"));
+const STAGED_PIDFREEZECTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/pidfreezectl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -353,6 +363,31 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
             STAGED_RXNU100CTL,
             "com.apple.rxnu100ctl",
         ),
+        (
+            "/usr/bin/sysvsemctl",
+            STAGED_SYSVSEMCTL,
+            "com.apple.sysvsemctl",
+        ),
+        (
+            "/usr/bin/aclextctl",
+            STAGED_ACLEXTCTL,
+            "com.apple.aclextctl",
+        ),
+        (
+            "/usr/bin/vmpressctl",
+            STAGED_VMPRESSCTL,
+            "com.apple.vmpressctl",
+        ),
+        (
+            "/usr/bin/pvpanicctl",
+            STAGED_PVPANICCTL,
+            "com.apple.pvpanicctl",
+        ),
+        (
+            "/usr/bin/pidfreezectl",
+            STAGED_PIDFREEZECTL,
+            "com.apple.pidfreezectl",
+        ),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -424,6 +459,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/clonectl",
         "/usr/bin/wdogctl",
         "/usr/bin/rxnu100ctl",
+        "/usr/bin/sysvsemctl",
+        "/usr/bin/aclextctl",
+        "/usr/bin/vmpressctl",
+        "/usr/bin/pvpanicctl",
+        "/usr/bin/pidfreezectl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

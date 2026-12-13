@@ -163,6 +163,7 @@ pub enum VfsEntry {
     VirtioScsi,
     VirtioCrypto,
     WatchdogDev,
+    PvPanicDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

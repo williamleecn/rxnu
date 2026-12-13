@@ -34,6 +34,9 @@ impl XnuSyscallRouter {
                 )?;
                 let flags = frame.arg1_rsi as i32;
                 let fd = proc.fds.lock().open(&path, flags)?;
+                if num == SYS_OPEN_EXTENDED {
+                    proc.vfs.phase21.kauth_acl_ext.handle_sys_open_extended_xsec(proc, &path, frame)?;
+                }
                 Ok(fd as i64)
             }
             SYS_GUARDED_OPEN_NP | SYS_GUARDED_OPEN_DPROTECTED_NP => {
@@ -199,7 +202,7 @@ impl XnuSyscallRouter {
                 Ok(copy_len as i64)
             }
 
-            SYS_MKDIR | SYS_MKDIR_EXTENDED => {
+            SYS_MKDIR => {
                 let raw_path = proc
                     .task
                     .vm
@@ -366,8 +369,7 @@ impl XnuSyscallRouter {
                 Ok(buf_va as i64)
             }
 
-            SYS_ACCESS | SYS_ACCESS_EXTENDED | SYS_CHMOD | SYS_CHMOD_EXTENDED | SYS_CHOWN
-            | SYS_LCHOWN | SYS_CHFLAGS => {
+            SYS_ACCESS | SYS_CHMOD | SYS_CHOWN | SYS_LCHOWN | SYS_CHFLAGS => {
                 let raw_path = proc
                     .task
                     .vm
@@ -380,11 +382,6 @@ impl XnuSyscallRouter {
                 let _ = proc.vfs.lookup_ex(&norm, follow)?;
                 if num == SYS_CHMOD {
                     let _ = proc.vfs.chmod_path(&norm, frame.arg1_rsi as u16, true);
-                } else if num == SYS_CHMOD_EXTENDED {
-                    let m = frame.arg3_r10 as i32;
-                    if m != -1 {
-                        let _ = proc.vfs.chmod_path(&norm, m as u16, true);
-                    }
                 } else if num == SYS_CHOWN || num == SYS_LCHOWN {
                     proc.vfs.emit_vfs_mutation_event(&norm, NOTE_ATTRIB, 0, Some(FSE_CHOWN));
                 } else if num == SYS_CHFLAGS {
@@ -455,13 +452,9 @@ impl XnuSyscallRouter {
                 }
                 Ok(0)
             }
-            SYS_FCHMOD | SYS_FCHMOD_EXTENDED => {
+            SYS_FCHMOD => {
                 if let Ok(p) = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32) {
-                    let m = if num == SYS_FCHMOD {
-                        frame.arg1_rsi as i32
-                    } else {
-                        frame.arg3_r10 as i32
-                    };
+                    let m = frame.arg1_rsi as i32;
                     if m != -1 {
                         let _ = proc.vfs.chmod_path(&p, m as u16, false);
                     }
@@ -519,20 +512,9 @@ impl XnuSyscallRouter {
                     proc.euid.load(Ordering::Acquire),
                     proc.egid.load(Ordering::Acquire),
                 );
-                let mut vm = proc.task.vm.lock();
-                vm.write_user_bytes(stat_va, &wire)
-                    .map_err(Errno::from_kern_return)?;
-                if matches!(
-                    num,
-                    SYS_STAT64_EXTENDED
-                        | SYS_LSTAT64_EXTENDED
-                        | SYS_STAT_EXTENDED
-                        | SYS_LSTAT_EXTENDED
-                ) && frame.arg2_rdx != 0
-                    && frame.arg3_r10 != 0
-                {
-                    vm.write_user_bytes(frame.arg3_r10, &0u64.to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
+                proc.task.vm.lock().write_user_bytes(stat_va, &wire).map_err(Errno::from_kern_return)?;
+                if matches!(num, SYS_STAT64_EXTENDED | SYS_LSTAT64_EXTENDED | SYS_STAT_EXTENDED | SYS_LSTAT_EXTENDED) {
+                    proc.vfs.phase21.kauth_acl_ext.handle_sys_xsecurity_readout(proc, &norm, frame.arg2_rdx, frame.arg3_r10)?;
                 }
                 Ok(0)
             }
@@ -581,15 +563,11 @@ impl XnuSyscallRouter {
                     proc.euid.load(Ordering::Acquire),
                     proc.egid.load(Ordering::Acquire),
                 );
-                let mut vm = proc.task.vm.lock();
-                vm.write_user_bytes(stat_va, &wire)
-                    .map_err(Errno::from_kern_return)?;
-                if matches!(num, SYS_FSTAT64_EXTENDED | SYS_FSTAT_EXTENDED)
-                    && frame.arg2_rdx != 0
-                    && frame.arg3_r10 != 0
-                {
-                    vm.write_user_bytes(frame.arg3_r10, &0u64.to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
+                proc.task.vm.lock().write_user_bytes(stat_va, &wire).map_err(Errno::from_kern_return)?;
+                if matches!(num, SYS_FSTAT64_EXTENDED | SYS_FSTAT_EXTENDED) {
+                    proc.vfs.phase21.kauth_acl_ext.handle_sys_xsecurity_readout(
+                        proc, fd_path_opt.as_deref().unwrap_or("/"), frame.arg2_rdx, frame.arg3_r10,
+                    )?;
                 }
                 Ok(0)
             }

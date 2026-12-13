@@ -235,6 +235,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.vfs_clone_usrctl_summary" => Some(&[1, 179]),
         "kern.hw_watchdog_summary" => Some(&[1, 180]),
         "kern.rxnu_centennial_summary" => Some(&[1, 181]),
+        "kern.sysv_sem_summary" => Some(&[1, 182]),
+        "kern.kauth_acl_ext_summary" => Some(&[1, 183]),
+        "kern.vm_pressure_inherit_summary" => Some(&[1, 184]),
+        "kern.pvpanic_summary" => Some(&[1, 185]),
+        "kern.pid_freeze_uexc_summary" => Some(&[1, 186]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -280,7 +285,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v19.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v20.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -679,6 +684,31 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         }
         (1, 181) => {
             let mut s = proc.vfs.phase20.centennial.telemetry_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 182) => {
+            let mut s = proc.vfs.phase21.sysv_sem.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 183) => {
+            let mut s = proc.vfs.phase21.kauth_acl_ext.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 184) => {
+            let mut s = proc.vfs.phase21.vm_pressure_inherit.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 185) => {
+            let mut s = proc.vfs.phase21.pvpanic.format_summary();
+            s.push('\0');
+            Ok((s.into_bytes(), false))
+        }
+        (1, 186) => {
+            let mut s = proc.vfs.phase21.pid_freeze_uexc.format_summary();
             s.push('\0');
             Ok((s.into_bytes(), false))
         }

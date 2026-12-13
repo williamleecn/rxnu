@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "bin-aclextctl"
+version = "19.2.0"
+
+[[package]]
 name = "bin-aioctl"
 version = "19.0.0"
 
@@ -115,6 +119,10 @@ name = "bin-pfctl-lite"
 version = "0.1.0"
 
 [[package]]
+name = "bin-pidfreezectl"
+version = "20.0.0"
+
+[[package]]
 name = "bin-psemctl"
 version = "12.1.0"
 
@@ -125,6 +133,10 @@ version = "12.0.0"
 [[package]]
 name = "bin-ptractl"
 version = "0.1.0"
+
+[[package]]
+name = "bin-pvpanicctl"
+version = "19.4.0"
 
 [[package]]
 name = "bin-reasonctl"
@@ -186,6 +198,10 @@ name = "bin-sysrejctl"
 version = "16.0.0"
 
 [[package]]
+name = "bin-sysvsemctl"
+version = "19.1.0"
+
+[[package]]
 name = "bin-ulockctl"
 version = "11.3.0"
 
@@ -216,6 +232,10 @@ version = "18.0.0"
 [[package]]
 name = "bin-vm-stat"
 version = "0.1.0"
+
+[[package]]
+name = "bin-vmpressctl"
+version = "19.3.0"
 
 [[package]]
 name = "bin-vnetctl"
@@ -251,4 +271,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "19.0.0"
+version = "20.0.0"

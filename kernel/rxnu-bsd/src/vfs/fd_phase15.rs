@@ -111,6 +111,13 @@ impl FdTable {
             .unwrap_or(false)
     }
 
+    pub fn is_pvpanic_dev_fd(&self, fd: i32) -> bool {
+        self.table
+            .get(&fd)
+            .map(|e| matches!(e.file.entry, VfsEntry::PvPanicDev))
+            .unwrap_or(false)
+    }
+
     pub fn check_write_syscall_guard(&self, fd: i32, guard_opt: Option<u64>) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         match guard_opt {
@@ -192,5 +199,42 @@ impl FdTable {
                 || (!entry.is_cloexec()
                     && crate::guarded_fd::GuardedFdSubsystem::should_inherit_on_fork(entry))
         });
+    }
+
+    pub fn read_direntries64(&mut self, fd: i32, max_bytes: usize) -> BsdResult<(Vec<u8>, u64)> {
+        let file = Arc::clone(&self.table.get(&fd).ok_or(Errno::Ebadf)?.file);
+        let (dir_path, cur_idx) = match &file.entry {
+            VfsEntry::Directory(p) => (p.clone(), file.offset()),
+            _ => return Err(Errno::Einval),
+        };
+        let entries = self.vfs.list_dir_entries_typed(&dir_path)?;
+        let base_off = cur_idx as u64;
+        if cur_idx >= entries.len() {
+            return Ok((Vec::new(), base_off));
+        }
+
+        let mut out = Vec::new();
+        let mut idx = cur_idx;
+        while idx < entries.len() {
+            let (ref name, dtype, _) = entries[idx];
+            let namlen = name.len().min(255);
+            let reclen = (21 + namlen + 1 + 7) & !7usize;
+            if out.len() + reclen > max_bytes {
+                break;
+            }
+            let ino = fnv1a_ino(name);
+            let seekoff = (idx + 1) as u64;
+            let start = out.len();
+            out.resize(start + reclen, 0);
+            out[start..start + 8].copy_from_slice(&ino.to_le_bytes());
+            out[start + 8..start + 16].copy_from_slice(&seekoff.to_le_bytes());
+            out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
+            out[start + 18..start + 20].copy_from_slice(&(namlen as u16).to_le_bytes());
+            out[start + 20] = dtype;
+            out[start + 21..start + 21 + namlen].copy_from_slice(&name.as_bytes()[..namlen]);
+            idx += 1;
+        }
+        file.set_offset(idx);
+        Ok((out, base_off))
     }
 }

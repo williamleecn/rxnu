@@ -53,7 +53,10 @@ impl XnuSyscallRouter {
             SYS_GETLOGIN | SYS_SETLOGIN => {
                 proc.vfs.bsm_audit.handle_kauth_cred_syscall(proc, num, frame)
             }
-            SYS_UMASK | SYS_UMASK_EXTENDED => Ok(0o022),
+            SYS_UMASK => Ok(0o022),
+            SYS_UMASK_EXTENDED => {
+                proc.vfs.phase21.kauth_acl_ext.handle_sys_umask_extended(proc, frame)
+            }
             SYS_GETDTABLESIZE => Ok(1024),
             SYS_SETPRIORITY => {
                 let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
@@ -133,9 +136,9 @@ impl XnuSyscallRouter {
             }
             SYS_REGISTER_UEXC_HANDLER => {
                 proc.vfs
-                    .mach_exc
-                    .register_uexc_handler(proc.pid, frame.arg0_rdi, frame.arg1_rsi);
-                Ok(0)
+                    .phase21
+                    .pid_freeze_uexc
+                    .handle_sys_register_uexc_handler(proc, frame)
             }
             SYS_GETRUSAGE => {
                 crate::rlimit_ledger::evaluate_sys_getrusage(proc, frame.arg0_rdi as i32, frame.arg1_rsi)

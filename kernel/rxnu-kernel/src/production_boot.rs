@@ -701,7 +701,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v19.0.0 (M100 Centennial GA) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v20.0.0 (M105 Major GA) -- Initializing hardware & Mach/BSD Framekernel...");
     rxnu_bsd::sched::qos_clutch::ensure_mig_thread_policy_hooks_installed();
 
     let registry = IoRegistry::new();
@@ -761,6 +761,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         crate::vscsi_boot::init_virtio_scsi_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         crate::vcrypto_boot::init_virtio_crypto_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         crate::wdog_boot::init_hw_watchdog_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
+        crate::pvpanic_boot::init_pvpanic_pci_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
     }
 
     let mut mounted_hfs = false;

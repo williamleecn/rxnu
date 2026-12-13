@@ -313,8 +313,7 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
 
-            SYS_MADVISE | SYS_MINCORE | SYS_MLOCK | SYS_MUNLOCK | SYS_MLOCKALL
-            | SYS_MUNLOCKALL | SYS_MINHERIT => Ok(0),
+            SYS_MADVISE | SYS_MINCORE | SYS_MLOCK | SYS_MUNLOCK => Ok(0),
             SYS_MSYNC | SYS_MSYNC_NOCANCEL => {
                 proc.vfs.flush_mounted_volumes()?;
                 Ok(0)

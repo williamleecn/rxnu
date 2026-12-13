@@ -76,4 +76,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_CLONECTL_MACHO", "clonectl.macho");
     stage_optional_macho(&out_dir, "RXNU_WDOGCTL_MACHO", "wdogctl.macho");
     stage_optional_macho(&out_dir, "RXNU_RXNU100CTL_MACHO", "rxnu100ctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_SYSVSEMCTL_MACHO", "sysvsemctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_ACLEXTCTL_MACHO", "aclextctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VMPRESSCTL_MACHO", "vmpressctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_PVPANICCTL_MACHO", "pvpanicctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_PIDFREEZECTL_MACHO", "pidfreezectl.macho");
 }

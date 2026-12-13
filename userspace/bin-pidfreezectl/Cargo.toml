@@ -1,0 +1,6 @@
+[package]
+name = "bin-pidfreezectl"
+version = "20.0.0"
+edition = "2021"
+
+[dependencies]

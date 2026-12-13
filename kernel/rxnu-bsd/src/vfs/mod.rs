@@ -52,6 +52,7 @@ pub mod fsevents_consts;
 pub mod oslog;
 pub mod oslog_consts;
 pub mod proc_info_fd;
+mod proc_wait;
 pub mod posix_shm;
 pub mod tty_sshd;
 pub mod attrlist;
@@ -118,6 +119,7 @@ pub struct RamFs {
     pub vcrypto: crate::vcrypto::VirtioCryptoSubsystem,
     pub graft_pgo: crate::graft_pgo::GraftPgoSubsystem,
     pub phase20: crate::phase20_hub::Phase20Hub,
+    pub phase21: crate::phase21_hub::Phase21Hub,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -186,6 +188,7 @@ impl RamFs {
         init.insert(String::from("/dev/vscsi0"), VfsEntry::VirtioScsi);
         init.insert(String::from("/dev/vcrypto0"), VfsEntry::VirtioCrypto);
         init.insert(String::from("/dev/watchdog0"), VfsEntry::WatchdogDev);
+        init.insert(String::from("/dev/pvpanic0"), VfsEntry::PvPanicDev);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -243,6 +246,7 @@ impl RamFs {
             vcrypto: crate::vcrypto::VirtioCryptoSubsystem::new(),
             graft_pgo: crate::graft_pgo::GraftPgoSubsystem::new(),
             phase20: crate::phase20_hub::Phase20Hub::new(),
+            phase21: crate::phase21_hub::Phase21Hub::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -288,6 +292,7 @@ impl RamFs {
         g.insert(String::from("/dev/vscsi0"), VfsEntry::VirtioScsi);
         g.insert(String::from("/dev/vcrypto0"), VfsEntry::VirtioCrypto);
         g.insert(String::from("/dev/watchdog0"), VfsEntry::WatchdogDev);
+        g.insert(String::from("/dev/pvpanic0"), VfsEntry::PvPanicDev);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {
@@ -890,6 +895,7 @@ impl RamFs {
         self.rlimit_ledger.cleanup_on_exit(pid);
         self.mach_exc.cleanup_on_exit(pid);
         self.sysv_shm.cleanup_on_exec_or_exit(pid);
+        self.phase21.on_process_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 
@@ -935,59 +941,5 @@ impl RamFs {
             return Some(stopped);
         }
         self.reap_child_for_parent(caller_pid, caller_pgid, req_pid, peek_only)
-    }
-
-    pub fn reap_child_for_parent(
-        &self,
-        caller_pid: u32,
-        caller_pgid: u32,
-        req_pid: i32,
-        peek_only: bool,
-    ) -> Option<ExitedChildInfo> {
-        let mut g = self.exited_children.lock();
-        let matched_pid = g
-            .values()
-            .find(|rec| {
-                Self::child_matches_wait_selector(
-                    rec.pid,
-                    rec.ppid,
-                    rec.pgid,
-                    caller_pid,
-                    caller_pgid,
-                    req_pid,
-                )
-            })
-            .map(|rec| rec.pid)?;
-        if peek_only {
-            g.get(&matched_pid).copied()
-        } else {
-            g.remove(&matched_pid)
-        }
-    }
-
-    pub fn reap_child_exit(&self, pid: i32) -> Option<(u32, i32)> {
-        self.reap_child_for_parent(0, 0, pid, false)
-            .map(|info| (info.pid, info.wstatus))
-    }
-
-    pub fn has_live_children_for_parent(
-        &self,
-        caller_pid: u32,
-        caller_pgid: u32,
-        req_pid: i32,
-    ) -> bool {
-        let mut g = self.proc_signals.lock();
-        g.retain(|_, m| m.sigs.strong_count() > 0);
-        g.iter().any(|(&cpid, m)| {
-            cpid != caller_pid
-                && Self::child_matches_wait_selector(
-                    cpid,
-                    m.ppid.load(Ordering::Acquire),
-                    m.pgid.load(Ordering::Acquire),
-                    caller_pid,
-                    caller_pgid,
-                    req_pid,
-                )
-        })
     }
 }

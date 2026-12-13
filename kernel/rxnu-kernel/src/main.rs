@@ -373,6 +373,8 @@ mod vscsi_boot;
 mod vcrypto_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod wdog_boot;
+#[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
+mod pvpanic_boot;
 mod vcon_boot;
 mod vsock_boot;
 

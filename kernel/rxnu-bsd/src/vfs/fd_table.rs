@@ -523,6 +523,7 @@ impl FdTable {
                 .map_err(Errno::from_net_error),
             VfsEntry::Vsock(vid) => self.vfs.vsock.recv_stream(*vid, dst),
             VfsEntry::VirtioConsole => self.vfs.vconsole.read_bytes(dst, (file.flags() & O_NONBLOCK) != 0),
+            VfsEntry::PvPanicDev => self.vfs.phase21.pvpanic.read_bytes(dst),
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::VtConsole(pty) => {
                 let _ = self.vfs.pump_hid_into_vt0_console();
@@ -671,6 +672,7 @@ impl FdTable {
             VfsEntry::PtySlave(pty) => pty.write_slave(src),
             VfsEntry::Vsock(vid) => self.vfs.vsock.send_stream(*vid, src),
             VfsEntry::VirtioConsole => self.vfs.vconsole.write_bytes(src),
+            VfsEntry::PvPanicDev => self.vfs.phase21.pvpanic.write_bytes(src),
             VfsEntry::Socket(sid) => self
                 .vfs
                 .net_stack
@@ -949,44 +951,8 @@ impl FdTable {
             VfsEntry::VirtioScsi => Ok(String::from("/dev/vscsi0")),
             VfsEntry::VirtioCrypto => Ok(String::from("/dev/vcrypto0")),
             VfsEntry::WatchdogDev => Ok(String::from("/dev/watchdog0")),
+            VfsEntry::PvPanicDev => Ok(String::from("/dev/pvpanic0")),
             _ => Err(Errno::Einval),
         }
-    }
-
-    pub fn read_direntries64(&mut self, fd: i32, max_bytes: usize) -> BsdResult<(Vec<u8>, u64)> {
-        let file = Arc::clone(&self.table.get(&fd).ok_or(Errno::Ebadf)?.file);
-        let (dir_path, cur_idx) = match &file.entry {
-            VfsEntry::Directory(p) => (p.clone(), file.offset()),
-            _ => return Err(Errno::Einval),
-        };
-        let entries = self.vfs.list_dir_entries_typed(&dir_path)?;
-        let base_off = cur_idx as u64;
-        if cur_idx >= entries.len() {
-            return Ok((Vec::new(), base_off));
-        }
-
-        let mut out = Vec::new();
-        let mut idx = cur_idx;
-        while idx < entries.len() {
-            let (ref name, dtype, _) = entries[idx];
-            let namlen = name.len().min(255);
-            let reclen = (21 + namlen + 1 + 7) & !7usize;
-            if out.len() + reclen > max_bytes {
-                break;
-            }
-            let ino = fnv1a_ino(name);
-            let seekoff = (idx + 1) as u64;
-            let start = out.len();
-            out.resize(start + reclen, 0);
-            out[start..start + 8].copy_from_slice(&ino.to_le_bytes());
-            out[start + 8..start + 16].copy_from_slice(&seekoff.to_le_bytes());
-            out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-            out[start + 18..start + 20].copy_from_slice(&(namlen as u16).to_le_bytes());
-            out[start + 20] = dtype;
-            out[start + 21..start + 21 + namlen].copy_from_slice(&name.as_bytes()[..namlen]);
-            idx += 1;
-        }
-        file.set_offset(idx);
-        Ok((out, base_off))
     }
 }
