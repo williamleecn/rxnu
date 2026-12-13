@@ -1,0 +1,6 @@
+[package]
+name = "bin-vmcompctl"
+version = "30.3.0"
+edition = "2021"
+
+[dependencies]
