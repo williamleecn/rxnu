@@ -423,3 +423,68 @@ fn test_m39_vt0_console_hid_translation_and_rfc8032_openssh_ed25519_host_key() {
         assert_eq!(got_prefix, expected_prefix);
     }
 }
+
+#[test]
+fn test_ptmx_darwin_tiocptygname_eagain_eof_and_dev_tty_ctty_redirect() {
+    use rxnu_bsd::errno::Errno;
+    use rxnu_bsd::ipc_tty::{TIOCPTYGNAME, TIOCPTYGRANT, TIOCPTYUNLK};
+
+    assert_eq!(TIOCPTYGNAME, 0x4080_7453, "Darwin _IOC(IOC_OUT, 't', 83, 128)");
+    let vfs = RamFs::new(false);
+    let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let router = XnuSyscallRouter::new(mig);
+    let proc = BsdProcess::spawn_new(60, 0, Arc::clone(&vfs), false);
+    let scratch = proc
+        .task
+        .vm
+        .lock()
+        .map_mmap_anonymous_lazy(
+            0,
+            false,
+            4096,
+            rxnu_mach::vm::VmProt {
+                readable: true,
+                writable: true,
+                executable: false,
+            },
+        )
+        .unwrap();
+    let mut stats = SyscallStats::default();
+
+    proc.task.vm.lock().write_user_bytes(scratch, b"/dev/ptmx\0").unwrap();
+    let mfd = unwrap_ret(router.dispatch(&proc, &bsd_frame(SYS_OPEN, scratch, 2, 0), &mut stats)) as i32;
+    assert_eq!(unwrap_ret(router.dispatch(&proc, &bsd_frame(SYS_IOCTL, mfd as u64, TIOCPTYGRANT, 0), &mut stats)), 0);
+    assert_eq!(unwrap_ret(router.dispatch(&proc, &bsd_frame(SYS_IOCTL, mfd as u64, TIOCPTYUNLK, 0), &mut stats)), 0);
+    let name_buf = scratch + 128;
+    assert_eq!(unwrap_ret(router.dispatch(&proc, &bsd_frame(SYS_IOCTL, mfd as u64, TIOCPTYGNAME, name_buf), &mut stats)), 0);
+    let raw_name = proc.task.vm.lock().read_user_bytes(name_buf, 128).unwrap();
+    let nul = raw_name.iter().position(|&b| b == 0).unwrap();
+    let slave_path = core::str::from_utf8(&raw_name[..nul]).unwrap();
+    assert_eq!(slave_path, "/dev/ttys000");
+
+    let sfd = unwrap_ret(router.dispatch(&proc, &bsd_frame(SYS_OPEN, name_buf, 2, 0), &mut stats)) as i32;
+    assert_eq!(unwrap_ret(router.dispatch(&proc, &bsd_frame(SYS_IOCTL, sfd as u64, TIOCSCTTY, 0), &mut stats)), 0);
+
+    // `/dev/tty` must resolve to the controlling PTY `/dev/ttys000`, not global serial console!
+    proc.task.vm.lock().write_user_bytes(scratch + 256, b"/dev/tty\0").unwrap();
+    let tty_fd = unwrap_ret(router.dispatch(&proc, &bsd_frame(SYS_OPEN, scratch + 256, 2, 0), &mut stats)) as i32;
+    assert_eq!(proc.fds.lock().get_fd_path(tty_fd).unwrap(), "/dev/ttys000");
+    proc.fds.lock().close(tty_fd).unwrap();
+
+    // Empty master/slave reads must return EAGAIN (blocking / O_NONBLOCK), NEVER fake EOF!
+    let mut tmp = [0u8; 16];
+    assert_eq!(proc.fds.lock().read(mfd, &mut tmp), Err(Errno::Eagain));
+    assert_eq!(proc.fds.lock().read(sfd, &mut tmp), Err(Errno::Eagain));
+    assert_eq!(proc.fds.lock().poll_fd_readiness(mfd).0, 0);
+
+    // Ctrl+D on empty canonical line delivers a single clean EOF on slave, then EAGAIN again.
+    proc.fds.lock().write(mfd, &[0x04]).unwrap();
+    assert_eq!(proc.fds.lock().poll_fd_readiness(sfd).0, 1);
+    assert_eq!(proc.fds.lock().read(sfd, &mut tmp), Ok(0));
+    assert_eq!(proc.fds.lock().read(sfd, &mut tmp), Err(Errno::Eagain));
+
+    // Closing last slave fd wakes up master poll and returns clean EOF (Ok(0)).
+    proc.fds.lock().close(sfd).unwrap();
+    assert_eq!(proc.fds.lock().poll_fd_readiness(mfd).0, 1);
+    assert_eq!(proc.fds.lock().read(mfd, &mut tmp), Ok(0));
+}

@@ -24,7 +24,12 @@ impl XnuSyscallRouter {
                     .read_user_cstring(frame.arg0_rdi, 1024)
                     .map_err(Errno::from_kern_return)?;
                 let cwd = proc.cwd.lock().clone();
-                let path = resolve_cwd_path(&cwd, &raw_path)?;
+                let mut path = resolve_cwd_path(&cwd, &raw_path)?;
+                if path == "/dev/tty" {
+                    if let Some(ctty) = proc.ctty_dev.lock().clone() {
+                        path = ctty;
+                    }
+                }
                 proc.vfs.endpoint_sec.evaluate_auth_event(
                     crate::endpoint_sec_consts::ES_EVENT_TYPE_AUTH_OPEN,
                     proc.pid,

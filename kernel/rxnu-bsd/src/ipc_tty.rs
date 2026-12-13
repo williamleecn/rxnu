@@ -217,6 +217,11 @@ struct PtyInner {
     cols: u16,
     xpixel: u16,
     ypixel: u16,
+    masters_open: usize,
+    slaves_open: usize,
+    master_ever_opened: bool,
+    slave_ever_opened: bool,
+    pending_eof: usize,
 }
 
 /// Multi-instance Master/Slave Pseudo-Terminal & Console Line Discipline with full `termios`!
@@ -254,8 +259,45 @@ impl PtyPair {
                 cols: cols.max(1),
                 xpixel,
                 ypixel,
+                masters_open: 0,
+                slaves_open: 0,
+                master_ever_opened: false,
+                slave_ever_opened: false,
+                pending_eof: 0,
             }),
         })
+    }
+
+    pub fn add_master(&self) {
+        let mut g = self.inner.lock();
+        g.masters_open = g.masters_open.saturating_add(1);
+        g.master_ever_opened = true;
+    }
+
+    pub fn remove_master(&self) {
+        let mut g = self.inner.lock();
+        g.masters_open = g.masters_open.saturating_sub(1);
+    }
+
+    pub fn add_slave(&self) {
+        let mut g = self.inner.lock();
+        g.slaves_open = g.slaves_open.saturating_add(1);
+        g.slave_ever_opened = true;
+    }
+
+    pub fn remove_slave(&self) {
+        let mut g = self.inner.lock();
+        g.slaves_open = g.slaves_open.saturating_sub(1);
+    }
+
+    pub fn is_slave_closed_eof(&self) -> bool {
+        let g = self.inner.lock();
+        g.slave_ever_opened && g.slaves_open == 0
+    }
+
+    pub fn is_master_closed_eof(&self) -> bool {
+        let g = self.inner.lock();
+        g.master_ever_opened && g.masters_open == 0
     }
 
     #[inline]
@@ -349,8 +391,12 @@ impl PtyPair {
                     continue;
                 }
                 if cc_eof != POSIX_VDISABLE && norm == cc_eof {
-                    let flushed = core::mem::take(&mut g.canon_line_buf);
-                    g.master_to_slave.extend(flushed);
+                    if g.canon_line_buf.is_empty() {
+                        g.pending_eof = g.pending_eof.saturating_add(1);
+                    } else {
+                        let flushed = core::mem::take(&mut g.canon_line_buf);
+                        g.master_to_slave.extend(flushed);
+                    }
                     continue;
                 }
                 if echo {
@@ -383,7 +429,19 @@ impl PtyPair {
     }
 
     pub fn read_master(&self, dst: &mut [u8]) -> BsdResult<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
         let mut g = self.inner.lock();
+        if g.slave_to_master.is_empty() {
+            if g.slave_ever_opened && g.slaves_open == 0 {
+                return Ok(0);
+            }
+            if g.master_ever_opened || g.slaves_open > 0 {
+                return Err(Errno::Eagain);
+            }
+            return Ok(0);
+        }
         let mut n = 0usize;
         while n < dst.len() {
             let Some(b) = g.slave_to_master.pop_front() else {
@@ -413,13 +471,26 @@ impl PtyPair {
     }
 
     pub fn read_slave(&self, dst: &mut [u8]) -> BsdResult<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
         let mut g = self.inner.lock();
         let icanon = (g.termios.c_lflag & ICANON) != 0;
-        if !icanon {
-            let vmin = (g.termios.c_cc[VMIN] as usize).min(dst.len());
-            if vmin > 0 && g.master_to_slave.len() < vmin && g.master_to_slave.is_empty() {
+        if g.master_to_slave.is_empty() {
+            if g.pending_eof > 0 {
+                g.pending_eof -= 1;
                 return Ok(0);
             }
+            if g.master_ever_opened && g.masters_open == 0 {
+                return Ok(0);
+            }
+            if !icanon && g.termios.c_cc[VMIN] == 0 {
+                return Ok(0);
+            }
+            if g.slave_ever_opened || g.masters_open > 0 {
+                return Err(Errno::Eagain);
+            }
+            return Ok(0);
         }
         let mut n = 0usize;
         while n < dst.len() {
@@ -444,7 +515,13 @@ impl PtyPair {
     }
 
     pub fn readable_slave_bytes(&self) -> usize {
-        self.inner.lock().master_to_slave.len()
+        let g = self.inner.lock();
+        let len = g.master_to_slave.len();
+        if len == 0 && g.pending_eof > 0 {
+            1
+        } else {
+            len
+        }
     }
 
     pub fn readable_master_bytes(&self) -> usize {

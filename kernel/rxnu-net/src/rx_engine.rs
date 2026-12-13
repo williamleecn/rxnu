@@ -204,7 +204,8 @@ impl NetStack {
 
     pub fn bind(&self, sid: u32, mut addr: SockAddrIn) -> Result<(), NetError> {
         let mut g = self.inner.lock();
-        if addr.ip == [0, 0, 0, 0] {
+        let is_wildcard = addr.ip == [0, 0, 0, 0];
+        if is_wildcard {
             addr.ip = [127, 0, 0, 1];
         }
         if addr.port == 0 {
@@ -225,6 +226,7 @@ impl NetStack {
         }
         let sock = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
         sock.local = Some(addr);
+        sock.bound_wildcard = is_wildcard;
         Ok(())
     }
 
@@ -788,6 +790,22 @@ impl NetStack {
                             {
                                 sock.tcp_state = TcpState::Established;
                                 completed_accept_for_listener = true;
+                                if !data.is_empty() && seq == sock.rcv_nxt {
+                                    sock.rx_stream.extend(data.iter().copied());
+                                    sock.rcv_nxt = sock.rcv_nxt.wrapping_add(data.len() as u32);
+                                    sock.update_rcv_wnd();
+                                    reply_seg = Some(build_tcp_segment(
+                                        dst_ip,
+                                        src_ip,
+                                        dport,
+                                        sport,
+                                        sock.snd_nxt,
+                                        sock.rcv_nxt,
+                                        TCP_ACK,
+                                        sock.rcv_wnd,
+                                        &[],
+                                    ));
+                                }
                             }
                             TcpState::Established | TcpState::FinWait1 => {
                                 if !data.is_empty() {
@@ -860,7 +878,12 @@ impl NetStack {
                         if let Some(ls) = g.sockets.values_mut().find(|s| {
                             s.sock_type == SOCK_STREAM
                                 && s.tcp_state == TcpState::Listen
-                                && s.local == Some(dst_sa)
+                                && s.local.is_some_and(|la| {
+                                    la.port == dport
+                                        && (la.ip == dst_ip
+                                            || la.ip == [0, 0, 0, 0]
+                                            || s.bound_wildcard)
+                                })
                         }) {
                             ls.accept_queue.push_back(cid);
                         }
@@ -875,7 +898,12 @@ impl NetStack {
                     let has_listener = g.sockets.values().any(|s| {
                         s.sock_type == SOCK_STREAM
                             && s.tcp_state == TcpState::Listen
-                            && s.local == Some(dst_sa)
+                            && s.local.is_some_and(|la| {
+                                la.port == dport
+                                    && (la.ip == dst_ip
+                                        || la.ip == [0, 0, 0, 0]
+                                        || s.bound_wildcard)
+                            })
                     });
                     if has_listener {
                         let new_id = g.next_sock_id;

@@ -23,6 +23,8 @@ impl OpenFile {
         match &entry {
             VfsEntry::PipeRead(p) => p.add_reader(),
             VfsEntry::PipeWrite(p) => p.add_writer(),
+            VfsEntry::PtyMaster(p) => p.add_master(),
+            VfsEntry::PtySlave(p) => p.add_slave(),
             _ => {}
         }
         Arc::new(Self {
@@ -90,6 +92,8 @@ impl Drop for OpenFile {
         match &self.entry {
             VfsEntry::PipeRead(p) => p.remove_reader(),
             VfsEntry::PipeWrite(p) => p.remove_writer(),
+            VfsEntry::PtyMaster(p) => p.remove_master(),
+            VfsEntry::PtySlave(p) => p.remove_slave(),
             VfsEntry::Socket(sid) => {
                 if let Some(vfs) = self.vfs.upgrade() {
                     let _ = vfs.net_stack.shutdown_or_close(*sid, true);

@@ -2068,6 +2068,108 @@ def verify_staged_machos(stage_dir: Path, sdk_files_count: int, go_pkg_include_f
     return report
 
 
+def _populate_fat32_macos_native(
+    stage_dir: Path,
+    out_img: Path,
+    fmt: str,
+    part_first_lba: int,
+    part_last_lba: int,
+    part_sectors: int,
+    total_sectors: int,
+) -> None:
+    """macOS-native FAT32 partition builder using `hdiutil`, `newfs_msdos`, and `mount -t msdos`."""
+    with tempfile.TemporaryDirectory(prefix="rxnu_vfat_macos_") as td:
+        td_path = Path(td)
+        part_img = td_path / "rxnudev1_part.img"
+        mnt_dir = td_path / "mnt"
+        mnt_dir.mkdir()
+        with open(part_img, "wb") as f:
+            f.truncate(part_sectors * SECTOR_SIZE)
+
+        attach_out = subprocess.check_output(
+            [
+                "hdiutil",
+                "attach",
+                "-imagekey",
+                "diskimage-class=CRawDiskImage",
+                "-nomount",
+                str(part_img),
+            ],
+            text=True,
+        ).strip()
+        disk_dev = attach_out.splitlines()[0].split()[0]
+        raw_dev = disk_dev.replace("/dev/disk", "/dev/rdisk", 1)
+        mounted = False
+        try:
+            subprocess.run(
+                [
+                    "/sbin/newfs_msdos",
+                    "-F",
+                    "32",
+                    "-c",
+                    "8",
+                    "-v",
+                    VOLUME_LABEL,
+                    raw_dev,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                ["/sbin/mount", "-t", "msdos", "-o", "nobrowse", disk_dev, str(mnt_dir)],
+                check=True,
+            )
+            mounted = True
+
+            # Pure-Python copy dereferencing symlinks and avoiding macOS `._*` AppleDouble files.
+            for cur_root, dirs, files in os.walk(stage_dir, followlinks=False):
+                rel = Path(cur_root).relative_to(stage_dir)
+                dst_root = mnt_dir / rel
+                dst_root.mkdir(parents=True, exist_ok=True)
+                for dname in sorted(dirs):
+                    src_d = Path(cur_root) / dname
+                    if src_d.is_symlink() and src_d.is_dir():
+                        shutil.copytree(src_d, dst_root / dname, symlinks=False, dirs_exist_ok=True)
+                    else:
+                        (dst_root / dname).mkdir(parents=True, exist_ok=True)
+                for fname in sorted(files):
+                    src_f = Path(cur_root) / fname
+                    dst_f = dst_root / fname
+                    if src_f.is_file():
+                        shutil.copyfile(src_f, dst_f)
+
+            # Verify staged artifacts directly on the mounted FAT32 filesystem before unmounting.
+            for tool in ("top", "clang", "lld", "go", "git", "python3"):
+                chk = inspect_macho((mnt_dir / "bin" / tool).read_bytes())
+                assert chk["magic"] == "0xfeedfacf" and chk["cputype"] == "0x01000007"
+            for dylib_name, expected_id in (
+                ("libsbuf.dylib", "/usr/lib/libsbuf.dylib"),
+                ("libpanel.5.4.dylib", "/usr/lib/libpanel.5.4.dylib"),
+            ):
+                d_raw = (mnt_dir / "lib" / dylib_name).read_bytes()
+                d_chk = inspect_macho(d_raw)
+                assert d_chk["id_dylib"] == expected_id and verify_codesig_all_pages(d_raw)
+            assert b"NOSPLIT" in (mnt_dir / "pkg" / "include" / "textflag.h").read_bytes()
+            assert (mnt_dir / "opt" / "git" / "share" / "git-core" / "templates" / "description").stat().st_size > 0
+        finally:
+            if mounted:
+                subprocess.run(["/sbin/umount", str(mnt_dir)], check=False)
+            subprocess.run(["hdiutil", "detach", "-force", disk_dev], check=False, stdout=subprocess.DEVNULL)
+
+        if fmt == "gpt-vfat":
+            with open(out_img, "wb") as out_f:
+                out_f.truncate(total_sectors * SECTOR_SIZE)
+                out_f.seek(part_first_lba * SECTOR_SIZE)
+                with open(part_img, "rb") as src_f:
+                    shutil.copyfileobj(src_f, out_f, length=4 * 1024 * 1024)
+            write_gpt_headers_around_partition(
+                out_img, total_sectors, part_first_lba, part_last_lba, VOLUME_LABEL
+            )
+        else:
+            shutil.move(str(part_img), str(out_img))
+
+
 def build_disk_image(stage_dir: Path, out_img: Path, fmt: str, size_mib: int, manifest: dict) -> dict:
     """Packs `stage_dir` into a GPT-partitioned (`gpt-vfat`) or superfloppy (`raw-vfat`) `RXNUDEV1` FAT32 disk."""
     (stage_dir / "RXNUDEV1_MANIFEST.JSON").write_text(
@@ -2081,15 +2183,40 @@ def build_disk_image(stage_dir: Path, out_img: Path, fmt: str, size_mib: int, ma
     env = os.environ.copy()
     env["MTOOLS_SKIP_CHECK"] = "1"
 
+    mkfs_vfat = shutil.which("mkfs.vfat") or ("/usr/sbin/mkfs.vfat" if Path("/usr/sbin/mkfs.vfat").exists() else None)
+    has_mcopy = shutil.which("mcopy") is not None
+
     if fmt == "gpt-vfat":
         part_first_lba = GPT_PART1_FIRST_LBA
         part_last_lba = part_first_lba + part_sectors - 1
         total_sectors = part_last_lba + 1 + 64
+    elif fmt == "raw-vfat":
+        part_first_lba = 0
+        part_last_lba = part_sectors - 1
+        total_sectors = part_sectors
+    else:
+        raise ValueError(f"Unsupported format: {fmt}")
+
+    if not mkfs_vfat or not has_mcopy:
+        if Path("/sbin/newfs_msdos").exists() and shutil.which("hdiutil"):
+            _populate_fat32_macos_native(
+                stage_dir, out_img, fmt, part_first_lba, part_last_lba, part_sectors, total_sectors
+            )
+            return {
+                "image_path": str(out_img),
+                "format": fmt,
+                "logical_bytes": total_sectors * SECTOR_SIZE,
+                "partition_first_lba": part_first_lba,
+                "partition_sectors": part_sectors,
+            }
+        raise RuntimeError("Requires either `mkfs.vfat`+`mcopy` (Linux) or `/sbin/newfs_msdos`+`hdiutil` (macOS)")
+
+    if fmt == "gpt-vfat":
         with open(out_img, "wb") as f:
             f.truncate(total_sectors * SECTOR_SIZE)
         subprocess.run(
             [
-                "/usr/sbin/mkfs.vfat",
+                mkfs_vfat,
                 "-F",
                 "32",
                 "-s",
@@ -2109,14 +2236,12 @@ def build_disk_image(stage_dir: Path, out_img: Path, fmt: str, size_mib: int, ma
             out_img, total_sectors, part_first_lba, part_last_lba, VOLUME_LABEL
         )
         mtools_spec = f"{out_img}@@{part_first_lba * SECTOR_SIZE}"
-    elif fmt == "raw-vfat":
-        part_first_lba = 0
-        total_sectors = part_sectors
+    else:
         with open(out_img, "wb") as f:
             f.truncate(total_sectors * SECTOR_SIZE)
         subprocess.run(
             [
-                "/usr/sbin/mkfs.vfat",
+                mkfs_vfat,
                 "-F",
                 "32",
                 "-s",
@@ -2130,8 +2255,6 @@ def build_disk_image(stage_dir: Path, out_img: Path, fmt: str, size_mib: int, ma
             stderr=subprocess.DEVNULL,
         )
         mtools_spec = str(out_img)
-    else:
-        raise ValueError(f"Unsupported format: {fmt}")
 
     for child in sorted(stage_dir.iterdir()):
         subprocess.run(

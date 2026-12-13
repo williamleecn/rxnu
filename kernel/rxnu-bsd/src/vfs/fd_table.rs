@@ -198,8 +198,14 @@ impl FdTable {
             VfsEntry::StreamingApfsFile { source, .. } => {
                 ((source.file_len() as usize).saturating_sub(off), true)
             }
-            VfsEntry::PtyMaster(pty) => (pty.readable_master_bytes(), true),
-            VfsEntry::PtySlave(pty) => (pty.readable_slave_bytes(), true),
+            VfsEntry::PtyMaster(pty) => {
+                let rd = pty.readable_master_bytes();
+                (if rd > 0 || pty.is_slave_closed_eof() { rd.max(1) } else { 0 }, true)
+            }
+            VfsEntry::PtySlave(pty) => {
+                let rd = pty.readable_slave_bytes();
+                (if rd > 0 || pty.is_master_closed_eof() { rd.max(1) } else { 0 }, true)
+            }
             VfsEntry::DiskDevice(disk) => ((disk.total_bytes() as usize).saturating_sub(off), disk.writable),
             VfsEntry::VtConsole(pty) => {
                 let _ = self.vfs.pump_hid_into_vt0_console();

@@ -314,3 +314,85 @@ fn test_m26_full_duplex_socketpair_stream_and_dgram() {
     let (na, _) = stack.recvfrom(a, &mut buf).unwrap();
     assert_eq!(&buf[..na], b"PONG_BA");
 }
+
+#[test]
+fn test_wildcard_bind_external_inbound_tcp_handshake() {
+    let mac = [0x52, 0x54, 0x00, 0xE1, 0x00, 0x0E];
+    let gw_mac = [0x52, 0x55, 0x0A, 0x00, 0x03, 0x02];
+    let stack = NetStack::new(mac, [10, 0, 3, 15]);
+    stack.configure_dhcp_lease(&DhcpLease {
+        yiaddr: [10, 0, 3, 15],
+        server_ip: [10, 0, 3, 2],
+        subnet_mask: [255, 255, 255, 0],
+        router_ip: [10, 0, 3, 2],
+        dns_ip: [10, 0, 3, 3],
+        lease_secs: 3600,
+    });
+    stack.insert_arp_entry([10, 0, 3, 2], gw_mac);
+
+    let srv = stack.socket(AF_INET, SOCK_STREAM).unwrap();
+    stack
+        .bind(
+            srv,
+            SockAddrIn {
+                ip: [0, 0, 0, 0],
+                port: 22,
+            },
+        )
+        .unwrap();
+    stack.listen(srv).unwrap();
+
+    // External host (10.0.3.2:54321) sends SYN to guest NIC (10.0.3.15:22)
+    let syn_frame = build_ethernet_ipv4_frame(
+        gw_mac,
+        mac,
+        [10, 0, 3, 2],
+        [10, 0, 3, 15],
+        IPPROTO_TCP,
+        1,
+        &build_tcp_segment(
+            [10, 0, 3, 2],
+            [10, 0, 3, 15],
+            54321,
+            22,
+            0x3000_0000,
+            0,
+            TCP_SYN,
+            65535,
+            &[],
+        ),
+    );
+    stack.ingest_ethernet_frame(&syn_frame).unwrap();
+    let tx = stack.drain_nic_tx_frames();
+    assert_eq!(tx.len(), 1, "wildcard listener must emit SYN|ACK to external peer");
+
+    // Extract server ISS from emitted SYN|ACK (14B eth + 20B ip + TCP seq at +4..+8)
+    let srv_iss = u32::from_be_bytes([tx[0][38], tx[0][39], tx[0][40], tx[0][41]]);
+    let ack_with_banner = build_ethernet_ipv4_frame(
+        gw_mac,
+        mac,
+        [10, 0, 3, 2],
+        [10, 0, 3, 15],
+        IPPROTO_TCP,
+        2,
+        &build_tcp_segment(
+            [10, 0, 3, 2],
+            [10, 0, 3, 15],
+            54321,
+            22,
+            0x3000_0001,
+            srv_iss.wrapping_add(1),
+            TCP_ACK,
+            65535,
+            b"SSH-2.0-Test\r\n",
+        ),
+    );
+    stack.ingest_ethernet_frame(&ack_with_banner).unwrap();
+
+    let (accepted, peer) = stack.accept(srv).unwrap();
+    assert_eq!(peer.ip, [10, 0, 3, 2]);
+    assert_eq!(peer.port, 54321);
+    let mut rx = [0u8; 32];
+    let (n, _) = stack.recvfrom(accepted, &mut rx).unwrap();
+    assert_eq!(&rx[..n], b"SSH-2.0-Test\r\n");
+}
