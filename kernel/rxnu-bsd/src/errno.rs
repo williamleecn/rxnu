@@ -16,6 +16,7 @@ pub enum Errno {
     Enoexec = 8,
     Ebadf = 9,
     Echild = 10,
+    Edeadlk = 11,
     Enomem = 12,
     Eacces = 13,
     Efault = 14,
