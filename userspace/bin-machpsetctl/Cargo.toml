@@ -1,0 +1,6 @@
+[package]
+name = "bin-machpsetctl"
+version = "33.1.0"
+edition = "2021"
+
+[dependencies]
