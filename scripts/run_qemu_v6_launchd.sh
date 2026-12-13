@@ -83,13 +83,13 @@ RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
-if [ ! -f "${ROOT_DIR}/target/rkext_build/q35_ahci.rkext" ]; then
-    CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_ahci_build" \
-    RUSTFLAGS="-D warnings -C relocation-model=pic -C link-arg=-r" \
-        cargo build --release -p drv-q35-ahci-rkext --target x86_64-unknown-none
-    cp "${ROOT_DIR}/target/rkext_ahci_build/x86_64-unknown-none/release/libdrv_q35_ahci_rkext.a" \
-        "${ROOT_DIR}/target/rkext_build/q35_ahci.rkext" 2>/dev/null || true
-fi
+CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_ahci_build" \
+RUSTFLAGS="-D warnings -C relocation-model=pic" \
+    cargo build --release -p drv-q35-ahci-rkext --target x86_64-unknown-none
+ld.lld -m elf_x86_64 -r -S -T "${ROOT_DIR}/drivers/rkext.ld" \
+    -u __rkext_module_init -u __rkext_meta_header \
+    "${ROOT_DIR}/target/rkext_ahci_build/x86_64-unknown-none/release/libdrv_q35_ahci_rkext.a" \
+    -o "${ROOT_DIR}/target/rkext_build/q35_ahci.rkext"
 python3 "${ROOT_DIR}/scripts/pack_test_tools_disk.py" --ensure-core --profile none
 
 RXNU_CODESIGN_ALLOCATE_MACHO="${ROOT_DIR}/target/rkext_build/codesign_allocate.macho" \
