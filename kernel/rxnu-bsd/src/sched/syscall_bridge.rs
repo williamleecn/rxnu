@@ -576,6 +576,13 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                     Ok(p) => p.raw(),
                     Err(_) => return SyscallAction::ReturnBsdError(Errno::Enomem.code()),
                 };
+                if crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.plan_bsdthread_create(
+                    proc.pid, func_rip, func_arg, frame.arg2_rdx, pthread_or_tls, frame.arg4_r8 as u32, kport, cr3,
+                ).is_err() && reg.threadstart != 0 {
+                    let _ = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.negotiate_bsdthread_register(
+                        proc.pid, reg.threadstart, reg.wqthread, reg.pthsize, 0, 0, reg.dispatchqueue_offset, 0, None,
+                    );
+                }
                 let planned = match crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.plan_bsdthread_create(
                     proc.pid, func_rip, func_arg, frame.arg2_rdx, pthread_or_tls, frame.arg4_r8 as u32, kport, cr3,
                 ) {

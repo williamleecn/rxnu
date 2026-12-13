@@ -480,7 +480,7 @@ impl MacOsCliGoPyParitySubsystem {
         } else {
             DEFAULT_PTHREAD_TSD_OFFSET_X86_64
         };
-        let mut mach_self_offset = DEFAULT_PTHREAD_MACH_SELF_OFFSET_X86_64;
+        let mut mach_self_offset = tsd_offset.saturating_add(0x18);
         let mut eff_dq_offset = dispatchqueue_offset;
         let mut writeback = None;
 
@@ -489,11 +489,18 @@ impl MacOsCliGoPyParitySubsystem {
                 if parsed.tsd_offset != 0 && parsed.tsd_offset < eff_pthsize {
                     tsd_offset = parsed.tsd_offset;
                 }
-                if parsed.mach_thread_self_offset != 0
-                    && parsed.mach_thread_self_offset < eff_pthsize
-                {
-                    mach_self_offset = parsed.mach_thread_self_offset;
-                }
+                let cand_mach_off = if parsed.mach_thread_self_offset != 0 && parsed.mach_thread_self_offset < tsd_offset {
+                    tsd_offset.saturating_add(parsed.mach_thread_self_offset)
+                } else if parsed.mach_thread_self_offset >= tsd_offset && parsed.mach_thread_self_offset < eff_pthsize {
+                    parsed.mach_thread_self_offset
+                } else {
+                    tsd_offset.saturating_add(0x18)
+                };
+                mach_self_offset = if cand_mach_off < eff_pthsize && cand_mach_off == tsd_offset.saturating_add(0x18) {
+                    cand_mach_off
+                } else {
+                    tsd_offset.saturating_add(0x18)
+                };
                 if eff_dq_offset == 0 && parsed.dispatch_queue_offset != 0 {
                     eff_dq_offset = parsed.dispatch_queue_offset as u32;
                 }
