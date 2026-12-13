@@ -270,6 +270,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.atm_bank_voucher_summary" => Some(&[1, 214]),
         "kern.pci_vmxnet3_summary" => Some(&[1, 215]),
         "kern.hypervisor_hv_v26_summary" => Some(&[1, 216]),
+        "kern.mk_timer_sem_summary" => Some(&[1, 217]),
+        "kern.nstat_mptcp_summary" => Some(&[1, 218]),
+        "kern.dyld_named_entry_summary" => Some(&[1, 219]),
+        "kern.pci_rtl8139_summary" => Some(&[1, 220]),
+        "kern.driverkit_dext_v27_summary" => Some(&[1, 221]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -289,6 +294,18 @@ pub(super) fn apply_sysctl_write_if_any(proc: &BsdProcess, mib: &[i32], newp: u6
     if (mib[0], mib[1]) == (1, 214) && newlen >= crate::atm_bank_voucher::ATM_BANK_CTL_WIRE_LEN {
         if let Ok(raw24) = proc.task.vm.lock().read_user_bytes(newp, crate::atm_bank_voucher::ATM_BANK_CTL_WIRE_LEN) {
             let _ = proc.vfs.phase27.atm_bank_voucher.apply_sysctl_ctl_wire(proc.pid, &raw24);
+        }
+        return;
+    }
+    if (mib[0], mib[1]) == (1, 217) && newlen >= crate::mk_timer_sem::MK_TIMER_SEM_CTL_WIRE_LEN {
+        if let Ok(raw24) = proc.task.vm.lock().read_user_bytes(newp, crate::mk_timer_sem::MK_TIMER_SEM_CTL_WIRE_LEN) {
+            let _ = proc.vfs.phase28.mk_timer_sem.apply_sysctl_ctl_wire(proc.pid, &raw24);
+        }
+        return;
+    }
+    if (mib[0], mib[1]) == (1, 219) && newlen >= crate::dyld_named_entry::DYLD_NAMED_CTL_WIRE_LEN {
+        if let Ok(raw24) = proc.task.vm.lock().read_user_bytes(newp, crate::dyld_named_entry::DYLD_NAMED_CTL_WIRE_LEN) {
+            let _ = proc.vfs.phase28.dyld_named_entry.apply_sysctl_ctl_wire(proc.pid, &raw24);
         }
         return;
     }
@@ -327,7 +344,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v26.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v27.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -694,7 +711,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             s.push('\0');
             Ok((s.into_bytes(), false))
         }
-        (1, leaf @ 175..=216) => {
+        (1, leaf @ 175..=221) => {
             super::sysctl_phase25::try_resolve_phase_summary_oid(proc, leaf)
                 .unwrap_or(Err(Errno::Enoent))
         }

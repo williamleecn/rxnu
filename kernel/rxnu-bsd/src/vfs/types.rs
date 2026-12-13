@@ -175,6 +175,9 @@ pub enum VfsEntry {
     DlilDev,
     PciVmxnet3Dev,
     HypervisorHvDev,
+    NstatDev,
+    PciRtl8139Dev,
+    DriverKitDextDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v26.0.0 Major Architecture GA (M135) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v27.0.0 Major Architecture GA (M140) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite bin-eventlinkctl bin-msgxctl bin-stackshotctl bin-vscsictl bin-csrlinkctl bin-machbridgectl bin-maclabelctl bin-overridectl bin-vcryptoctl bin-graftpgoctl bin-aioctl bin-sendfilectl bin-clonectl bin-wdogctl bin-rxnu100ctl bin-sysvsemctl bin-aclextctl bin-vmpressctl bin-pvpanicctl bin-pidfreezectl bin-acctcoprocctl bin-fssnapctl bin-vmadvctl bin-ivshmemctl bin-fhmacctl bin-adjtimectl bin-quotactl-lite bin-iopolctl bin-sdhcictl bin-mountprivctl bin-fileportctl bin-tcredctl bin-pthcwdctl bin-eductl bin-macexecctl bin-machvmctl bin-migpolctl bin-utunctl bin-ohcictl bin-rxnu24ctl bin-iosurfctl bin-bpfctl bin-thpolctl bin-ehcictl bin-rxnu25ctl bin-corpsectl bin-bridgectl bin-bankatmctl bin-vmxnetctl bin-rxnu26ctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite bin-eventlinkctl bin-msgxctl bin-stackshotctl bin-vscsictl bin-csrlinkctl bin-machbridgectl bin-maclabelctl bin-overridectl bin-vcryptoctl bin-graftpgoctl bin-aioctl bin-sendfilectl bin-clonectl bin-wdogctl bin-rxnu100ctl bin-sysvsemctl bin-aclextctl bin-vmpressctl bin-pvpanicctl bin-pidfreezectl bin-acctcoprocctl bin-fssnapctl bin-vmadvctl bin-ivshmemctl bin-fhmacctl bin-adjtimectl bin-quotactl-lite bin-iopolctl bin-sdhcictl bin-mountprivctl bin-fileportctl bin-tcredctl bin-pthcwdctl bin-eductl bin-macexecctl bin-machvmctl bin-migpolctl bin-utunctl bin-ohcictl bin-rxnu24ctl bin-iosurfctl bin-bpfctl bin-thpolctl bin-ehcictl bin-rxnu25ctl bin-corpsectl bin-bridgectl bin-bankatmctl bin-vmxnetctl bin-rxnu26ctl bin-mksemtimerctl bin-nstatmptcpctl bin-dyldsharedctl bin-rtl8139ctl bin-rxnu27ctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -356,6 +356,21 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu26ctl" \
     --out "${ROOT_DIR}/target/rkext_build/rxnu26ctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-mksemtimerctl" \
+    --out "${ROOT_DIR}/target/rkext_build/mksemtimerctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-nstatmptcpctl" \
+    --out "${ROOT_DIR}/target/rkext_build/nstatmptcpctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-dyldsharedctl" \
+    --out "${ROOT_DIR}/target/rkext_build/dyldsharedctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rtl8139ctl" \
+    --out "${ROOT_DIR}/target/rkext_build/rtl8139ctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu27ctl" \
+    --out "${ROOT_DIR}/target/rkext_build/rxnu27ctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -453,6 +468,11 @@ RXNU_BRIDGECTL_MACHO="${ROOT_DIR}/target/rkext_build/bridgectl.macho" \
 RXNU_BANKATMCTL_MACHO="${ROOT_DIR}/target/rkext_build/bankatmctl.macho" \
 RXNU_VMXNETCTL_MACHO="${ROOT_DIR}/target/rkext_build/vmxnetctl.macho" \
 RXNU_RXNU26CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu26ctl.macho" \
+RXNU_MKSEMTIMERCTL_MACHO="${ROOT_DIR}/target/rkext_build/mksemtimerctl.macho" \
+RXNU_NSTATMPTCPCTL_MACHO="${ROOT_DIR}/target/rkext_build/nstatmptcpctl.macho" \
+RXNU_DYLDSHAREDCTL_MACHO="${ROOT_DIR}/target/rkext_build/dyldsharedctl.macho" \
+RXNU_RTL8139CTL_MACHO="${ROOT_DIR}/target/rkext_build/rtl8139ctl.macho" \
+RXNU_RXNU27CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu27ctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -535,7 +555,7 @@ GPT_PY
 }
 
 if [ "${MODE}" = "--verify-fast" ]; then
-    echo "=== [2/3] Fast Phase XXVII (M131..M135, v26.0.0 Major Architecture GA, 27 VT-d Domains) 4-Core QEMU Q35 Live Verification ==="
+    echo "=== [2/3] Fast Phase XXVIII (M136..M140, v27.0.0 Major Architecture GA, 28 VT-d Domains) 4-Core QEMU Q35 Live Verification ==="
     FAST_DIR="$(mktemp -d)"
     FAST_VBLK_IMG="${FAST_DIR}/virtio_blk_fast.img"
     FAST_SD_IMG="${FAST_DIR}/sd_mmc0_fast.img"
@@ -599,18 +619,18 @@ if [ "${MODE}" = "--verify-fast" ]; then
             printf '%s\n' "${line}"
             sleep 0.05
         done << 'FAST_GUEST_CMDS'
-/usr/bin/corpsectl && echo "M131_CORPSECTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M131_CORPSECTL_RUN_EXIT=0
-/usr/bin/bridgectl && echo "M132_BRIDGECTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M132_BRIDGECTL_RUN_EXIT=0
-/usr/bin/bankatmctl && echo "M133_BANKATMCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M133_BANKATMCTL_RUN_EXIT=0
-/usr/bin/vmxnetctl && echo "M134_VMXNETCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M134_VMXNETCTL_RUN_EXIT=0
-/usr/bin/rxnu26ctl && echo "M135_RXNU26CTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M135_RXNU26CTL_RUN_EXIT=0
-/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_corpse_kcdata_summary kern.dlil_bridge_vlan_summary kern.atm_bank_voucher_summary kern.pci_vmxnet3_summary kern.hypervisor_hv_v26_summary && echo "PHASE27_M131_M135_""DONE=1"
-__WAIT_FOR__ PHASE27_M131_M135_DONE=1
+/usr/bin/mksemtimerctl && echo "M136_MKSEMTIMERCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M136_MKSEMTIMERCTL_RUN_EXIT=0
+/usr/bin/nstatmptcpctl && echo "M137_NSTATMPTCPCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M137_NSTATMPTCPCTL_RUN_EXIT=0
+/usr/bin/dyldsharedctl && echo "M138_DYLDSHAREDCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M138_DYLDSHAREDCTL_RUN_EXIT=0
+/usr/bin/rtl8139ctl && echo "M139_RTL8139CTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M139_RTL8139CTL_RUN_EXIT=0
+/usr/bin/rxnu27ctl && echo "M140_RXNU27CTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M140_RXNU27CTL_RUN_EXIT=0
+/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_corpse_kcdata_summary kern.pci_vmxnet3_summary kern.hypervisor_hv_v26_summary kern.mk_timer_sem_summary kern.nstat_mptcp_summary kern.dyld_named_entry_summary kern.pci_rtl8139_summary kern.driverkit_dext_v27_summary && echo "PHASE28_M136_M140_""DONE=1"
+__WAIT_FOR__ PHASE28_M136_M140_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "FAST_PING_CTRL_C_""RECOVERED_OK=1"
@@ -659,6 +679,8 @@ FAST_GUEST_CMDS
         -device "virtio-net-pci,netdev=net2,mac=52:54:00:1a:f4:01,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -netdev user,id=net3,net=10.0.5.0/24 \
         -device "vmxnet3,id=vmxnet0,netdev=net3,mac=52:54:00:15:ad:07" \
+        -netdev user,id=rtl0,net=10.0.6.0/24 \
+        -device "rtl8139,id=rtl8139_0,netdev=rtl0,mac=52:54:00:10:ec:39" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \
@@ -666,34 +688,37 @@ FAST_GUEST_CMDS
     QEMU_RC="${PIPESTATUS[1]}"
     set -e
     BOOT_END_EPOCH="$(date +%s)"
-    echo "=== Fast Phase XXVII QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
+    echo "=== Fast Phase XXVIII QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
     if [ "${QEMU_RC}" -ne 33 ]; then
         echo "ERROR: Expected QEMU exit code 33, got ${QEMU_RC}" >&2
         exit 1
     fi
     for marker in \
-        "RXNU v26.0.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v27.0.0 Pure-Rust x86_64 Framekernel" \
         "hw.activecpu: 4" \
-        "Intel-ICH9-EHCI-PCI 8086:293a online: DID=26" \
         "VMware-VMXNET3-PCI 15ad:07b0 online: DID=27" \
-        "M131_CORPSECTL_RUN_EXIT=0" \
-        "M132_BRIDGECTL_RUN_EXIT=0" \
-        "M133_BANKATMCTL_RUN_EXIT=0" \
-        "M134_VMXNETCTL_RUN_EXIT=0" \
-        "M135_RXNU26CTL_RUN_EXIT=0" \
+        "Realtek-RTL8139-PCI 10ec:8139 online: DID=28" \
+        "M136_MKSEMTIMERCTL_RUN_EXIT=0" \
+        "M137_NSTATMPTCPCTL_RUN_EXIT=0" \
+        "M138_DYLDSHAREDCTL_RUN_EXIT=0" \
+        "M139_RTL8139CTL_RUN_EXIT=0" \
+        "M140_RXNU27CTL_RUN_EXIT=0" \
         "kern.mach_corpse_kcdata_summary:" \
-        "kern.dlil_bridge_vlan_summary:" \
-        "kern.atm_bank_voucher_summary:" \
         "kern.pci_vmxnet3_summary:" \
         "kern.hypervisor_hv_v26_summary:" \
+        "kern.mk_timer_sem_summary:" \
+        "kern.nstat_mptcp_summary:" \
+        "kern.dyld_named_entry_summary:" \
+        "kern.pci_rtl8139_summary:" \
+        "kern.driverkit_dext_v27_summary:" \
         "127.0.0.1 ping statistics" \
         "FAST_PING_CTRL_C_RECOVERED_OK=1"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
-            echo "ERROR: Missing mandatory Phase XXVII marker: ${marker}" >&2
+            echo "ERROR: Missing mandatory Phase XXVIII marker: ${marker}" >&2
             exit 1
         fi
     done
-    echo "=== PHASE XXVII (M131..M135, v26.0.0 MAJOR ARCHITECTURE GA, 27 VT-d DOMAINS) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
+    echo "=== PHASE XXVIII (M136..M140, v27.0.0 MAJOR ARCHITECTURE GA, 28 VT-d DOMAINS) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
     exit 0
 fi
 
@@ -1164,6 +1189,8 @@ GUEST_CMDS
         -device "virtio-net-pci,netdev=net2,mac=52:54:00:1a:f4:01,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -netdev user,id=net3,net=10.0.5.0/24 \
         -device "vmxnet3,id=vmxnet0,netdev=net3,mac=52:54:00:15:ad:07" \
+        -netdev user,id=rtl0,net=10.0.6.0/24 \
+        -device "rtl8139,id=rtl8139_0,netdev=rtl0,mac=52:54:00:10:ec:39" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \

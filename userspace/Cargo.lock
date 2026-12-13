@@ -71,6 +71,10 @@ name = "bin-displayctl"
 version = "0.1.0"
 
 [[package]]
+name = "bin-dyldsharedctl"
+version = "26.3.0"
+
+[[package]]
 name = "bin-eductl"
 version = "22.4.0"
 
@@ -155,6 +159,10 @@ name = "bin-migpolctl"
 version = "23.2.0"
 
 [[package]]
+name = "bin-mksemtimerctl"
+version = "26.1.0"
+
+[[package]]
 name = "bin-mountprivctl"
 version = "22.0.0"
 
@@ -177,6 +185,10 @@ version = "3.0.0"
 [[package]]
 name = "bin-netqosctl"
 version = "16.0.0"
+
+[[package]]
+name = "bin-nstatmptcpctl"
+version = "26.2.0"
 
 [[package]]
 name = "bin-nvramctl"
@@ -231,6 +243,10 @@ name = "bin-rlimitctl"
 version = "10.0.0"
 
 [[package]]
+name = "bin-rtl8139ctl"
+version = "26.4.0"
+
+[[package]]
 name = "bin-rxnu100ctl"
 version = "19.0.0"
 
@@ -245,6 +261,10 @@ version = "25.0.0"
 [[package]]
 name = "bin-rxnu26ctl"
 version = "26.0.0"
+
+[[package]]
+name = "bin-rxnu27ctl"
+version = "27.0.0"
 
 [[package]]
 name = "bin-rxsh"
@@ -391,4 +411,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "26.0.0"
+version = "27.0.0"

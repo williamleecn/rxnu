@@ -126,6 +126,7 @@ pub struct RamFs {
     pub phase25: crate::phase25_hub::Phase25Hub,
     pub phase26: crate::phase26_hub::Phase26Hub,
     pub phase27: crate::phase27_hub::Phase27Hub,
+    pub phase28: crate::phase28_hub::Phase28Hub,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -246,6 +247,7 @@ impl RamFs {
             phase25: crate::phase25_hub::Phase25Hub::new(),
             phase26: crate::phase26_hub::Phase26Hub::new(),
             phase27: crate::phase27_hub::Phase27Hub::new(),
+            phase28: crate::phase28_hub::Phase28Hub::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -299,6 +301,9 @@ impl RamFs {
             ("/dev/dlil", VfsEntry::DlilDev),
             ("/dev/vmxnet0", VfsEntry::PciVmxnet3Dev),
             ("/dev/hv", VfsEntry::HypervisorHvDev),
+            ("/dev/nstat", VfsEntry::NstatDev),
+            ("/dev/rtl8139_0", VfsEntry::PciRtl8139Dev),
+            ("/dev/dext", VfsEntry::DriverKitDextDev),
         ] {
             g.insert(String::from(p), e);
         }
@@ -920,6 +925,7 @@ impl RamFs {
         self.phase25.on_process_exit(pid);
         self.phase26.on_process_exit(pid);
         self.phase27.on_process_exit(pid);
+        self.phase28.on_process_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

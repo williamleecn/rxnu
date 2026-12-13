@@ -97,6 +97,11 @@ members = [
     "bin-bankatmctl",
     "bin-vmxnetctl",
     "bin-rxnu26ctl",
+    "bin-mksemtimerctl",
+    "bin-nstatmptcpctl",
+    "bin-dyldsharedctl",
+    "bin-rtl8139ctl",
+    "bin-rxnu27ctl",
 ]
 
 [profile.release]

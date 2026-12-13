@@ -122,6 +122,21 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.phase27.hypervisor_hv.ioctl_dev_hv(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_nstat_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase28.nstat_mptcp.ioctl_dev_nstat(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_pci_rtl8139_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase28.pci_rtl8139.ioctl_dev_rtl8139(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_driverkit_dext_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase28.driverkit_dext.ioctl_dev_dext(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }

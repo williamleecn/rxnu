@@ -111,4 +111,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_BANKATMCTL_MACHO", "bankatmctl.macho");
     stage_optional_macho(&out_dir, "RXNU_VMXNETCTL_MACHO", "vmxnetctl.macho");
     stage_optional_macho(&out_dir, "RXNU_RXNU26CTL_MACHO", "rxnu26ctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MKSEMTIMERCTL_MACHO", "mksemtimerctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_NSTATMPTCPCTL_MACHO", "nstatmptcpctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_DYLDSHAREDCTL_MACHO", "dyldsharedctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_RTL8139CTL_MACHO", "rtl8139ctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_RXNU27CTL_MACHO", "rxnu27ctl.macho");
 }
