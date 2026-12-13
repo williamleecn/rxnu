@@ -222,6 +222,11 @@ pub enum VfsEntry {
     ClpcDev,
     PciVpmemDev,
     ZoneGuardDev,
+    MachSyncLinkDev,
+    TcpRackDev,
+    IoMemPoolDev,
+    PciFxpDev,
+    ThStatePacDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

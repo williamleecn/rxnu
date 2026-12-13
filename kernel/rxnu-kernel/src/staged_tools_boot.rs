@@ -269,6 +269,16 @@ const STAGED_VPMEMCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/vpmemctl.macho"));
 const STAGED_RXNU36CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rxnu36ctl.macho"));
+const STAGED_MACHSYNCCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/machsyncctl.macho"));
+const STAGED_TCPRACKCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/tcprackctl.macho"));
+const STAGED_IOMEMPOOLCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/iomempoolctl.macho"));
+const STAGED_FXPCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fxpctl.macho"));
+const STAGED_RXNU37CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rxnu37ctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -728,6 +738,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
         ("/usr/bin/clpcctl", STAGED_CLPCCTL, "com.apple.clpcctl"),
         ("/usr/bin/vpmemctl", STAGED_VPMEMCTL, "com.apple.vpmemctl"),
         ("/usr/bin/rxnu36ctl", STAGED_RXNU36CTL, "com.apple.rxnu36ctl"),
+        ("/usr/bin/machsyncctl", STAGED_MACHSYNCCTL, "com.apple.machsyncctl"),
+        ("/usr/bin/tcprackctl", STAGED_TCPRACKCTL, "com.apple.tcprackctl"),
+        ("/usr/bin/iomempoolctl", STAGED_IOMEMPOOLCTL, "com.apple.iomempoolctl"),
+        ("/usr/bin/fxpctl", STAGED_FXPCTL, "com.apple.fxpctl"),
+        ("/usr/bin/rxnu37ctl", STAGED_RXNU37CTL, "com.apple.rxnu37ctl"),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -884,6 +899,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/clpcctl",
         "/usr/bin/vpmemctl",
         "/usr/bin/rxnu36ctl",
+        "/usr/bin/machsyncctl",
+        "/usr/bin/tcprackctl",
+        "/usr/bin/iomempoolctl",
+        "/usr/bin/fxpctl",
+        "/usr/bin/rxnu37ctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

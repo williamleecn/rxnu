@@ -83,6 +83,11 @@ pub(super) fn seed_all_phase_dev_nodes(g: &mut BTreeMap<String, VfsEntry>) {
         ("/dev/clpc0", VfsEntry::ClpcDev),
         ("/dev/vpmem0", VfsEntry::PciVpmemDev),
         ("/dev/zoneguard", VfsEntry::ZoneGuardDev),
+        ("/dev/machsynclink", VfsEntry::MachSyncLinkDev),
+        ("/dev/tcprack", VfsEntry::TcpRackDev),
+        ("/dev/iomempool", VfsEntry::IoMemPoolDev),
+        ("/dev/fxp0", VfsEntry::PciFxpDev),
+        ("/dev/thstatepac", VfsEntry::ThStatePacDev),
     ] {
         g.insert(String::from(p), e);
     }
@@ -145,6 +150,11 @@ pub(super) fn is_phase_char_read_dev(entry: &VfsEntry) -> bool {
             | VfsEntry::ClpcDev
             | VfsEntry::PciVpmemDev
             | VfsEntry::ZoneGuardDev
+            | VfsEntry::MachSyncLinkDev
+            | VfsEntry::TcpRackDev
+            | VfsEntry::IoMemPoolDev
+            | VfsEntry::PciFxpDev
+            | VfsEntry::ThStatePacDev
     )
 }
 
@@ -205,6 +215,11 @@ pub(super) fn read_phase_char_dev(
         VfsEntry::ClpcDev => vfs.phase37.iokit_clpc_perf.read_at(offset, dst),
         VfsEntry::PciVpmemDev => vfs.phase37.pci_virtio_pmem.read_status_bytes(offset, dst),
         VfsEntry::ZoneGuardDev => vfs.phase37.zalloc_type_guard_v36.read_at(offset, dst),
+        VfsEntry::MachSyncLinkDev => vfs.phase38.mach_sync_ipc_link.read_at(offset, dst),
+        VfsEntry::TcpRackDev => vfs.phase38.net_tcp_rack_tlp.read_at(offset, dst),
+        VfsEntry::IoMemPoolDev => vfs.phase38.iokit_iomem_pool.read_at(offset, dst),
+        VfsEntry::PciFxpDev => vfs.phase38.pci_i82559c.read_status_bytes(offset, dst),
+        VfsEntry::ThStatePacDev => vfs.phase38.pac_thread_state_v37.read_at(offset, dst),
         _ => Err(Errno::Einval),
     }
 }
@@ -288,5 +303,25 @@ impl FdTable {
 
     pub fn is_zoneguard_dev_fd(&self, fd: i32) -> bool {
         self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::ZoneGuardDev)).unwrap_or(false)
+    }
+
+    pub fn is_machsynclink_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::MachSyncLinkDev)).unwrap_or(false)
+    }
+
+    pub fn is_tcprack_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::TcpRackDev)).unwrap_or(false)
+    }
+
+    pub fn is_iomempool_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::IoMemPoolDev)).unwrap_or(false)
+    }
+
+    pub fn is_pci_fxp_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciFxpDev)).unwrap_or(false)
+    }
+
+    pub fn is_thstatepac_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::ThStatePacDev)).unwrap_or(false)
     }
 }

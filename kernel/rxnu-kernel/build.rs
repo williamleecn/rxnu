@@ -161,4 +161,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_CLPCCTL_MACHO", "clpcctl.macho");
     stage_optional_macho(&out_dir, "RXNU_VPMEMCTL_MACHO", "vpmemctl.macho");
     stage_optional_macho(&out_dir, "RXNU_RXNU36CTL_MACHO", "rxnu36ctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MACHSYNCCTL_MACHO", "machsyncctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_TCPRACKCTL_MACHO", "tcprackctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_IOMEMPOOLCTL_MACHO", "iomempoolctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_FXPCTL_MACHO", "fxpctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_RXNU37CTL_MACHO", "rxnu37ctl.macho");
 }

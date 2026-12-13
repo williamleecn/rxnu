@@ -147,6 +147,11 @@ members = [
     "bin-clpcctl",
     "bin-vpmemctl",
     "bin-rxnu36ctl",
+    "bin-machsyncctl",
+    "bin-tcprackctl",
+    "bin-iomempoolctl",
+    "bin-fxpctl",
+    "bin-rxnu37ctl",
 ]
 
 [profile.release]

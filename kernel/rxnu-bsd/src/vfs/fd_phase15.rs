@@ -555,6 +555,11 @@ impl FdTable {
             VfsEntry::ClpcDev => Ok(String::from("/dev/clpc0")),
             VfsEntry::PciVpmemDev => Ok(String::from("/dev/vpmem0")),
             VfsEntry::ZoneGuardDev => Ok(String::from("/dev/zoneguard")),
+            VfsEntry::MachSyncLinkDev => Ok(String::from("/dev/machsynclink")),
+            VfsEntry::TcpRackDev => Ok(String::from("/dev/tcprack")),
+            VfsEntry::IoMemPoolDev => Ok(String::from("/dev/iomempool")),
+            VfsEntry::PciFxpDev => Ok(String::from("/dev/fxp0")),
+            VfsEntry::ThStatePacDev => Ok(String::from("/dev/thstatepac")),
             _ => Err(Errno::Einval),
         }
     }

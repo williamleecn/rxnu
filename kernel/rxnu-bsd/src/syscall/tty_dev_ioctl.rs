@@ -357,6 +357,31 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.phase37.zalloc_type_guard_v36.ioctl_dev_zoneguard(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_machsynclink_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase38.mach_sync_ipc_link.ioctl_dev_machsynclink(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_tcprack_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase38.net_tcp_rack_tlp.ioctl_dev_tcprack(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_iomempool_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase38.iokit_iomem_pool.ioctl_dev_iomempool(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_pci_fxp_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase38.pci_i82559c.ioctl_dev_fxp0(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_thstatepac_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase38.pac_thread_state_v37.ioctl_dev_thstatepac(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }

@@ -1,0 +1,6 @@
+[package]
+name = "bin-rxnu37ctl"
+version = "37.0.0"
+edition = "2021"
+
+[dependencies]
