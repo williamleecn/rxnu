@@ -162,6 +162,11 @@ members = [
     "bin-iomemmapctl",
     "bin-em82545ctl",
     "bin-rxnu39ctl",
+    "bin-machqlimctl",
+    "bin-tcptfoctl",
+    "bin-iodmasgctl",
+    "bin-v9pctl",
+    "bin-rxnu40ctl",
 ]
 
 [profile.release]

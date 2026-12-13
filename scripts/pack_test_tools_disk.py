@@ -37,11 +37,11 @@ CORE_DARWIN_TOOLS = [
 ]
 
 DEFAULT_FAST_CRATES = [
-    "bin-machkmsgctl",
-    "bin-tcpaoctl",
-    "bin-iomemmapctl",
-    "bin-em82545ctl",
-    "bin-rxnu39ctl",
+    "bin-machqlimctl",
+    "bin-tcptfoctl",
+    "bin-iodmasgctl",
+    "bin-v9pctl",
+    "bin-rxnu40ctl",
 ]
 
 

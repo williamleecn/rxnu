@@ -78,7 +78,7 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, 4 Core Darwin Tools & Slimmed 0-ctl RXNU v39.0.0 200-Milestone Bicentennial Major GA (M200) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, 4 Core Darwin Tools & Slimmed 0-ctl RXNU v40.0.0 205-Milestone Quadragesimal Major GA (M205) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
@@ -178,19 +178,26 @@ GPT_PY
 }
 
 if [ "${MODE}" = "--verify-fast" ]; then
-    echo "=== [2/3] Fast Bicentennial Phase XL (M196..M200, v39.0.0 200-Milestone Major GA, 40 VT-d Domains, Secondary PCIe Bus 1..7) 4-Core QEMU Q35 Live Verification ==="
+    echo "=== [2/3] Fast Quadragesimal Phase XLI (M201..M205, v40.0.0 205-Milestone 40th-Major-Release GA, 41 VT-d Domains, Full 00:1e.0..00:1e.7 Root-Port Cluster Secondary PCIe Bus 1..8) 4-Core QEMU Q35 Live Verification ==="
     FAST_DIR="$(mktemp -d)"
     FAST_VBLK_IMG="${FAST_DIR}/virtio_blk_fast.img"
     FAST_SD_IMG="${FAST_DIR}/sd_mmc0_fast.img"
     FAST_PVSCSI_IMG="${FAST_DIR}/pvscsi0_fast.img"
     FAST_MPTSAS_IMG="${FAST_DIR}/mptsas0_fast.img"
+    FAST_V9P_IPC_DIR="${FAST_DIR}/v9p_ipc0"
     FAST_TEST_TOOLS_IMG="${FAST_DIR}/rxnu_test_tools_fast.img"
     truncate -s 16M "${FAST_VBLK_IMG}"
     truncate -s 16M "${FAST_SD_IMG}"
     truncate -s 16M "${FAST_PVSCSI_IMG}"
     dd if=/dev/zero of="${FAST_MPTSAS_IMG}" bs=1M count=1 status=none
+    mkdir -p "${FAST_V9P_IPC_DIR}"
+    printf "RXNU_V40_VIRTIO_9P_IPC_READY\n" > "${FAST_V9P_IPC_DIR}/rxnu_ipc_ready.txt"
+    chmod 444 "${FAST_V9P_IPC_DIR}/rxnu_ipc_ready.txt"
+    chmod 555 "${FAST_V9P_IPC_DIR}"
     python3 "${ROOT_DIR}/scripts/pack_test_tools_disk.py" --profile fast --out "${FAST_TEST_TOOLS_IMG}"
     cleanup_fast() {
+        chmod -R u+w "${FAST_V9P_IPC_DIR}" 2>/dev/null || true
+        rm -rf "${FAST_V9P_IPC_DIR}"
         rm -f "${FAST_VBLK_IMG}" "${FAST_SD_IMG}" "${FAST_PVSCSI_IMG}" "${FAST_MPTSAS_IMG}" "${FAST_TEST_TOOLS_IMG}"
         rmdir "${FAST_DIR}" 2>/dev/null || true
     }
@@ -248,18 +255,18 @@ if [ "${MODE}" = "--verify-fast" ]; then
             printf '%s\n' "${line}"
             sleep 0.05
         done << 'FAST_GUEST_CMDS'
-/usr/bin/machkmsgctl && echo "M196_MACHKMSGCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M196_MACHKMSGCTL_RUN_EXIT=0
-/usr/bin/tcpaoctl && echo "M197_TCPAOCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M197_TCPAOCTL_RUN_EXIT=0
-/usr/bin/iomemmapctl && echo "M198_IOMEMMAPCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M198_IOMEMMAPCTL_RUN_EXIT=0
-/usr/bin/em82545ctl && echo "M199_EM82545CTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M199_EM82545CTL_RUN_EXIT=0
-/usr/bin/rxnu39ctl && echo "M200_RXNU39CTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M200_RXNU39CTL_RUN_EXIT=0
-/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_kmsg_sig_guard_summary kern.net_tcp_ao_paws_summary kern.iokit_connect_memmap_summary kern.pci_e1000_82545em_summary kern.ktrr_lockdown_v39_summary && echo "PHASE40_M196_M200_""DONE=1"
-__WAIT_FOR__ PHASE40_M196_M200_DONE=1
+/usr/bin/machqlimctl && echo "M201_MACHQLIMCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M201_MACHQLIMCTL_RUN_EXIT=0
+/usr/bin/tcptfoctl && echo "M202_TCPTFOCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M202_TCPTFOCTL_RUN_EXIT=0
+/usr/bin/iodmasgctl && echo "M203_IODMASGCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M203_IODMASGCTL_RUN_EXIT=0
+/usr/bin/v9pctl && echo "M204_V9PCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M204_V9PCTL_RUN_EXIT=0
+/usr/bin/rxnu40ctl && echo "M205_RXNU40CTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M205_RXNU40CTL_RUN_EXIT=0
+/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_port_backpressure_summary kern.net_tcp_tfo_cookie_summary kern.iokit_dma_sg_mapper_summary kern.pci_virtio_9p_summary kern.txm_domain_guard_v40_summary && echo "PHASE41_M201_M205_""DONE=1"
+__WAIT_FOR__ PHASE41_M201_M205_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "FAST_PING_CTRL_C_""RECOVERED_OK=1"
@@ -327,6 +334,7 @@ FAST_GUEST_CMDS
         -device "pcie-root-port,id=rp5,port=5,chassis=5,slot=5,bus=pcie.0,addr=0x1e.4" \
         -device "pcie-root-port,id=rp6,port=6,chassis=6,slot=6,bus=pcie.0,addr=0x1e.5" \
         -device "pcie-root-port,id=rp7,port=7,chassis=7,slot=7,bus=pcie.0,addr=0x1e.6" \
+        -device "pcie-root-port,id=rp8,port=8,chassis=8,slot=8,bus=pcie.0,addr=0x1e.7" \
         -drive id=pvscsi_disk0,if=none,format=raw,file="${FAST_PVSCSI_IMG}" \
         -device "pvscsi,id=pvscsi0,bus=rp1,romfile=" \
         -device "scsi-hd,bus=pvscsi0.0,scsi-id=0,drive=pvscsi_disk0,vendor=RXNU,product=VMWARE-PVSCSI,serial=RXNU-PVSCSI-3300" \
@@ -344,6 +352,8 @@ FAST_GUEST_CMDS
         -device "scsi-hd,bus=mptsas0.0,scsi-id=0,drive=mptsas_disk0,vendor=RXNU,product=LSI-SAS1068,serial=RXNU-MPTSAS-3900" \
         -netdev user,id=gbe82545_net0,net=10.0.9.0/24 \
         -device "e1000-82545em,id=gbe82545_0,netdev=gbe82545_net0,mac=52:54:00:80:86:0f,bus=rp7,romfile=" \
+        -fsdev "local,id=virtfs_ipc0,path=${FAST_V9P_IPC_DIR},security_model=none,readonly=on" \
+        -device "virtio-9p-pci,id=v9p0,fsdev=virtfs_ipc0,mount_tag=rxnu_ipc_tag00,aer=on,ats=on,disable-legacy=on,iommu_platform=on,bus=rp8,romfile=" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \
@@ -351,13 +361,13 @@ FAST_GUEST_CMDS
     QEMU_RC="${PIPESTATUS[1]}"
     set -e
     BOOT_END_EPOCH="$(date +%s)"
-    echo "=== Fast Bicentennial Phase XL QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
+    echo "=== Fast Quadragesimal Phase XLI QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
     if [ "${QEMU_RC}" -ne 33 ]; then
         echo "ERROR: Expected QEMU exit code 33, got ${QEMU_RC}" >&2
         exit 1
     fi
     for marker in \
-        "RXNU v39.0.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v40.0.0 Pure-Rust x86_64 Framekernel" \
         "External RXNU Test-Tools Disk (SATA port 4, RXNUTD01):" \
         "0 \*ctl embedded in KERNEL\.ELF" \
         "hw.activecpu: 4" \
@@ -368,25 +378,26 @@ FAST_GUEST_CMDS
         "8086:1229 online: DID=38" \
         "1000:0054 online: DID=39" \
         "8086:100f online: DID=40" \
-        "M196_MACHKMSGCTL_RUN_EXIT=0" \
-        "M197_TCPAOCTL_RUN_EXIT=0" \
-        "M198_IOMEMMAPCTL_RUN_EXIT=0" \
-        "M199_EM82545CTL_RUN_EXIT=0" \
-        "M200_RXNU39CTL_RUN_EXIT=0" \
-        "kern.mach_kmsg_sig_guard_summary:" \
-        "kern.net_tcp_ao_paws_summary:" \
-        "kern.iokit_connect_memmap_summary:" \
-        "kern.pci_e1000_82545em_summary:" \
-        "kern.ktrr_lockdown_v39_summary:" \
-        "PHASE40_M196_M200_DONE=1" \
+        "1af4:1049 online: DID=41" \
+        "M201_MACHQLIMCTL_RUN_EXIT=0" \
+        "M202_TCPTFOCTL_RUN_EXIT=0" \
+        "M203_IODMASGCTL_RUN_EXIT=0" \
+        "M204_V9PCTL_RUN_EXIT=0" \
+        "M205_RXNU40CTL_RUN_EXIT=0" \
+        "kern.mach_port_backpressure_summary:" \
+        "kern.net_tcp_tfo_cookie_summary:" \
+        "kern.iokit_dma_sg_mapper_summary:" \
+        "kern.pci_virtio_9p_summary:" \
+        "kern.txm_domain_guard_v40_summary:" \
+        "PHASE41_M201_M205_DONE=1" \
         "127.0.0.1 ping statistics" \
         "FAST_PING_CTRL_C_RECOVERED_OK=1"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
-            echo "ERROR: Missing mandatory Bicentennial Phase XL marker: ${marker}" >&2
+            echo "ERROR: Missing mandatory Quadragesimal Phase XLI marker: ${marker}" >&2
             exit 1
         fi
     done
-    echo "=== BICENTENNIAL PHASE XL (M196..M200, v39.0.0 200-MILESTONE MAJOR GA, 40 VT-d DOMAINS, SECONDARY PCIE BUS 1..7 FULL 8-BUS) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
+    echo "=== QUADRAGESIMAL PHASE XLI (M201..M205, v40.0.0 205-MILESTONE 40TH-MAJOR-RELEASE GA, 41 VT-d DOMAINS, FULL 00:1e.0..00:1e.7 SECONDARY PCIE BUS 1..8) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
     exit 0
 fi
 
@@ -398,10 +409,15 @@ if [ "${MODE}" = "--verify" ]; then
     SD_MMC_IMG="${TLS_DIR}/sd_mmc0_v22.img"
     PVSCSI_IMG="${TLS_DIR}/pvscsi0_v33.img"
     MPTSAS_IMG="${TLS_DIR}/mptsas0_v38.img"
+    V9P_IPC_DIR="${TLS_DIR}/v9p_ipc0"
     FULL_TEST_TOOLS_IMG="${TLS_DIR}/rxnu_test_tools_full.img"
     truncate -s 16M "${SD_MMC_IMG}"
     truncate -s 16M "${PVSCSI_IMG}"
     dd if=/dev/zero of="${MPTSAS_IMG}" bs=1M count=1 status=none
+    mkdir -p "${V9P_IPC_DIR}"
+    printf "RXNU_V40_VIRTIO_9P_IPC_READY\n" > "${V9P_IPC_DIR}/rxnu_ipc_ready.txt"
+    chmod 444 "${V9P_IPC_DIR}/rxnu_ipc_ready.txt"
+    chmod 555 "${V9P_IPC_DIR}"
     python3 "${ROOT_DIR}/scripts/pack_test_tools_disk.py" --profile full --out "${FULL_TEST_TOOLS_IMG}"
     create_gpt_apfs_data_disk "${DATA_APFS_IMG}"
     python3 - "${VIRTIO_BLK_IMG}" << 'VBLK_GPT_PY'
@@ -451,6 +467,7 @@ VBLK_GPT_PY
             kill "${SRV_PID}" 2>/dev/null || true
             wait "${SRV_PID}" 2>/dev/null || true
         fi
+        chmod -R u+w "${V9P_IPC_DIR}" 2>/dev/null || true
         rm -rf "${TLS_DIR}"
     }
     trap cleanup EXIT
@@ -882,6 +899,7 @@ GUEST_CMDS
         -device "pcie-root-port,id=rp5,port=5,chassis=5,slot=5,bus=pcie.0,addr=0x1e.4" \
         -device "pcie-root-port,id=rp6,port=6,chassis=6,slot=6,bus=pcie.0,addr=0x1e.5" \
         -device "pcie-root-port,id=rp7,port=7,chassis=7,slot=7,bus=pcie.0,addr=0x1e.6" \
+        -device "pcie-root-port,id=rp8,port=8,chassis=8,slot=8,bus=pcie.0,addr=0x1e.7" \
         -drive id=pvscsi_disk0,if=none,format=raw,file="${PVSCSI_IMG}" \
         -device "pvscsi,id=pvscsi0,bus=rp1,romfile=" \
         -device "scsi-hd,bus=pvscsi0.0,scsi-id=0,drive=pvscsi_disk0,vendor=RXNU,product=VMWARE-PVSCSI,serial=RXNU-PVSCSI-3300" \
@@ -899,6 +917,8 @@ GUEST_CMDS
         -device "scsi-hd,bus=mptsas0.0,scsi-id=0,drive=mptsas_disk0,vendor=RXNU,product=LSI-SAS1068,serial=RXNU-MPTSAS-3900" \
         -netdev user,id=gbe82545_net0,net=10.0.9.0/24 \
         -device "e1000-82545em,id=gbe82545_0,netdev=gbe82545_net0,mac=52:54:00:80:86:0f,bus=rp7,romfile=" \
+        -fsdev "local,id=virtfs_ipc0,path=${V9P_IPC_DIR},security_model=none,readonly=on" \
+        -device "virtio-9p-pci,id=v9p0,fsdev=virtfs_ipc0,mount_tag=rxnu_ipc_tag00,aer=on,ats=on,disable-legacy=on,iommu_platform=on,bus=rp8,romfile=" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \

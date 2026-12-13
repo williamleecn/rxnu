@@ -60,6 +60,7 @@ drv-pci-virtio-pmem = { path = "../../drivers/drv-pci-virtio-pmem" }
 drv-pci-i82559c = { path = "../../drivers/drv-pci-i82559c" }
 drv-pci-mptsas = { path = "../../drivers/drv-pci-mptsas" }
 drv-pci-e1000-82545em = { path = "../../drivers/drv-pci-e1000-82545em" }
+drv-pci-virtio-9p = { path = "../../drivers/drv-pci-virtio-9p" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-hfsplus = { path = "../rxnu-hfsplus" }

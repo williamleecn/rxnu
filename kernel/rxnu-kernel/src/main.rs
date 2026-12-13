@@ -390,6 +390,7 @@ mod virtio_mem_boot;
 mod virtio_pmem_boot;
 mod i82559c_boot;
 mod e1000_82545em_boot;
+mod virtio_9p_boot;
 mod mptsas_boot;
 mod pvscsi_boot;
 mod rocker_boot;

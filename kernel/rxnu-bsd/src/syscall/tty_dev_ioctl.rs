@@ -432,6 +432,31 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.phase40.ktrr_lockdown_v39.ioctl_dev_ktrrseal(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_machqlim_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase41.mach_port_backpressure.ioctl_dev_machqlim(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_tcptfo_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase41.net_tcp_tfo_cookie.ioctl_dev_tcptfo(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_iodmasg_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase41.iokit_dma_sg_mapper.ioctl_dev_iodmasg(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_pci_v9p_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase41.pci_virtio_9p.ioctl_dev_v9p0(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_txmguard_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase41.txm_domain_guard_v40.ioctl_dev_txmguard(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }

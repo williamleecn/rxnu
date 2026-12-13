@@ -167,6 +167,10 @@ name = "bin-iocmdgatectl"
 version = "37.3.0"
 
 [[package]]
+name = "bin-iodmasgctl"
+version = "39.3.0"
+
+[[package]]
 name = "bin-iohidctl"
 version = "28.1.0"
 
@@ -253,6 +257,10 @@ version = "32.1.0"
 [[package]]
 name = "bin-machpsetctl"
 version = "33.1.0"
+
+[[package]]
+name = "bin-machqlimctl"
+version = "39.1.0"
 
 [[package]]
 name = "bin-machreplyctl"
@@ -475,6 +483,10 @@ name = "bin-rxnu39ctl"
 version = "39.0.0"
 
 [[package]]
+name = "bin-rxnu40ctl"
+version = "40.0.0"
+
+[[package]]
 name = "bin-rxsh"
 version = "1.0.0"
 
@@ -538,6 +550,10 @@ name = "bin-tcprackctl"
 version = "36.2.0"
 
 [[package]]
+name = "bin-tcptfoctl"
+version = "39.2.0"
+
+[[package]]
 name = "bin-tcredctl"
 version = "22.2.0"
 
@@ -564,6 +580,10 @@ version = "23.3.0"
 [[package]]
 name = "bin-uuidpolctl"
 version = "15.0.0"
+
+[[package]]
+name = "bin-v9pctl"
+version = "39.4.0"
 
 [[package]]
 name = "bin-vballoonctl"
@@ -651,4 +671,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "39.0.0"
+version = "40.0.0"

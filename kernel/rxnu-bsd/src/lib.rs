@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v39.0.0` Bicentennial 200-Milestone & 40-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v40.0.0` Quadragesimal 40th-Major-Release, 205-Milestone & 41-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -231,7 +231,18 @@ pub mod net_tcp_ao_paws_consts;
 pub mod pci_e1000_82545em;
 pub mod pci_e1000_82545em_consts;
 pub mod phase39_hub;
+pub mod iokit_dma_sg_mapper;
+pub mod iokit_dma_sg_mapper_consts;
+pub mod mach_port_backpressure;
+pub mod mach_port_backpressure_consts;
+pub mod net_tcp_tfo_cookie;
+pub mod net_tcp_tfo_cookie_consts;
+pub mod pci_virtio_9p;
+pub mod pci_virtio_9p_consts;
 pub mod phase40_hub;
+pub mod phase41_hub;
+pub mod txm_domain_guard_v40;
+pub mod txm_domain_guard_v40_consts;
 pub mod test_tools_disk_consts;
 pub mod vm_map_seal_v38;
 pub mod vm_map_seal_v38_consts;

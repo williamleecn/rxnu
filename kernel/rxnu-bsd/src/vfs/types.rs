@@ -237,6 +237,11 @@ pub enum VfsEntry {
     IoMemMapDev,
     PciEm82545Dev,
     KtrrSealDev,
+    MachQlimDev,
+    TcpTfoDev,
+    IoDmaSgDev,
+    PciVirtio9pDev,
+    TxmGuardDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

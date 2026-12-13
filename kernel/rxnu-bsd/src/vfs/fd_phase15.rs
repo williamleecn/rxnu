@@ -570,6 +570,11 @@ impl FdTable {
             VfsEntry::IoMemMapDev => Ok(String::from("/dev/iomemmap")),
             VfsEntry::PciEm82545Dev => Ok(String::from("/dev/em0")),
             VfsEntry::KtrrSealDev => Ok(String::from("/dev/ktrrseal")),
+            VfsEntry::MachQlimDev => Ok(String::from("/dev/machqlim")),
+            VfsEntry::TcpTfoDev => Ok(String::from("/dev/tcptfo")),
+            VfsEntry::IoDmaSgDev => Ok(String::from("/dev/iodmasg")),
+            VfsEntry::PciVirtio9pDev => Ok(String::from("/dev/v9p0")),
+            VfsEntry::TxmGuardDev => Ok(String::from("/dev/txmguard")),
             _ => Err(Errno::Einval),
         }
     }
