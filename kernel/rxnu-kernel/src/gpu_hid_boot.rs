@@ -8,9 +8,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use bus_pcie::PciBus;
 use drv_hid_input::{HidEventQueue, VirtioHidDriver};
+use drv_virtio_gpu::iographics_bridge::register_virtio_iographics_stack;
 use drv_virtio_gpu::{IoSurfaceRootService, VirtioGpuController, VirtioGpuDriver};
 use drv_virtio_rng::{VirtioRngDevice, VirtioRngDriver, VIRTIO_RNG_CHUNK_BYTES};
-use rio_kit::BusManager;
+use rio_kit::{BusManager, IoRegistry};
 use alloc::vec::Vec;
 use rxnu_bsd::errno::Errno;
 use rxnu_bsd::vfs::display_ctl::register_hw_display_edid_hooks;
@@ -164,10 +165,16 @@ fn prod_hw_rng_summary_hook() -> String {
 
 pub(crate) fn init_virtio_gpu_and_hid_subsystem(
     vtd: &Arc<IntelVtdEngine>,
+    registry: &Arc<IoRegistry>,
     pci_mgr: &BusManager<PciBus>,
     root_vfs: &Arc<RamFs>,
     iosurface_svc: &IoSurfaceRootService,
+    gfx: &crate::intel_gpu_boot::GraphicsCoreHandles,
 ) {
+    root_vfs
+        .default_hid
+        .attach_hid_system(Arc::clone(&gfx.hid_system));
+
     let gpu_drv = VirtioGpuDriver::new(Arc::clone(vtd));
     if pci_mgr.register_driver(gpu_drv.clone()) > 0 {
         if let Some(gpu) = gpu_drv.controller() {
@@ -204,6 +211,14 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                 Some(prod_hw_display_edid_summary_hook),
             );
 
+            let _virtio_gfx = register_virtio_iographics_stack(
+                registry,
+                registry.root(),
+                iosurface_svc.clone(),
+                Some(Arc::clone(&gpu)),
+                1,
+                Some(&gfx.wrangler),
+            );
             let parsed_edid = gpu.parsed_edid();
             let fsts = vtd.fault_status().unwrap_or(0);
             kprintln!(

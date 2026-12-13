@@ -431,7 +431,7 @@ pub(crate) fn run_m3_verification_suite(
         &build_req_simple_no_args(MIG_IOKIT_REGISTRY_ENTRY_GET_ID, svc_port, reply_port),
     );
     assert_eq!(MachMsgHeaderWire::decode(&rep_2871).unwrap().msgh_id, 2971);
-    let entry_id = u64::from_le_bytes(rep_2871[40..48].try_into().unwrap());
+    let entry_id = parse_2871_entry_id_reply(&rep_2871).expect("MIG 2871 -> 2971 entry id");
     assert!(entry_id >= 0x1_0000_0100);
 
     let rep_2878 = mig_server.handle_request_packet(

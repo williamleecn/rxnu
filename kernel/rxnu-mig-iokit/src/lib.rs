@@ -45,6 +45,7 @@ use rxnu_mach::{BootstrapSpace, IpcPort, KernReturn, KernelObject, MachMessage, 
 use rxnu_osserialize::decode_auto;
 
 pub mod client_wire;
+mod connect_mig;
 pub mod consts;
 mod core_mach_mig;
 pub mod exc_mig;
@@ -110,7 +111,13 @@ impl IokitMigServer {
             MIG_IOKIT_ITERATOR_NEXT => self.srv_2802_iterator_next(task, &req_hdr),
             MIG_IOKIT_ITERATOR_RESET => self.srv_2803_iterator_reset(task, &req_hdr),
             MIG_IOKIT_GET_MATCHING_SERVICES => self.srv_2804_matching_xml(task, &req_hdr, body),
+            MIG_IOKIT_SERVICE_OPEN => self.srv_2815_service_open(task, &req_hdr, body),
             MIG_IOKIT_SERVICE_CLOSE => self.srv_2816_service_close(task, &req_hdr),
+            MIG_IOKIT_CONNECT_GET_SERVICE => self.srv_2817_connect_get_service(task, &req_hdr),
+            MIG_IOKIT_CONNECT_ADD_CLIENT => self.srv_2820_connect_add_client(task, &req_hdr, body),
+            MIG_IOKIT_REGISTRY_ENTRY_GET_PARENT_ENTRY => {
+                self.srv_2840_get_parent_entry(task, &req_hdr, body)
+            }
             MIG_IOKIT_GET_MATCHING_SERVICES_OOL => self.srv_2857_matching_ool(task, &req_hdr, body),
             MIG_IOKIT_SERVICE_OPEN_EXTENDED => self.srv_2862_service_open(task, &req_hdr, body),
             MIG_IOKIT_CONNECT_MAP_MEMORY_INTO_TASK => {
@@ -367,141 +374,6 @@ impl IokitMigServer {
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
 
-    fn srv_2862_service_open(
-        &self,
-        task: &MachTaskContext,
-        req_hdr: &MachMsgHeaderWire,
-        body: &[u8],
-    ) -> Result<Vec<u8>, KernReturn> {
-        if !req_hdr.is_complex() {
-            return Err(KernReturn::MigTypeError);
-        }
-        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-        let desc_count = r.read_u32()?;
-        if desc_count < 1 {
-            return Err(KernReturn::MigTypeError);
-        }
-        // Descriptor 0: `owningTask` port; Optional Descriptor 1: `properties` OOL
-        let _owning_task_desc =
-            MachPortDescriptorWire::decode(r.read_bytes(MachPortDescriptorWire::SIZE)?)?;
-        let mut init_props = None;
-        if desc_count >= 2 {
-            let prop_ool =
-                MachOolDescriptor64Wire::decode(r.read_bytes(MachOolDescriptor64Wire::SIZE)?)?;
-            if prop_ool.address != 0 && prop_ool.size > 0 {
-                let raw = task
-                    .vm
-                    .lock()
-                    .acquire_ool_input(prop_ool.address, prop_ool.size as usize)?;
-                init_props = Some(decode_auto(&raw).map_err(|_| KernReturn::IoBadArgument)?);
-            }
-        }
-        r.skip_ndr()?;
-        let connect_type = r.read_u32()?;
-
-        let svc_port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
-        let KernelObject::IoService(ref k_svc) = *svc_port.kobject() else {
-            return Err(KernReturn::InvalidRight);
-        };
-        let entry = k_svc
-            .as_any()
-            .downcast_ref::<RegistryEntry>()
-            .ok_or(KernReturn::InvalidRight)?;
-
-        let eff_uid = task.effective_uid();
-        let creds = TaskCredentials {
-            pid: task.pid,
-            uid: eff_uid,
-            is_root: eff_uid == 0,
-        };
-        let client_port = entry.open_user_client(&creds, connect_type, init_props.as_ref())?;
-        let conn_name = task.ipc.lock().insert_send_right(client_port)?;
-        Ok(Self::encode_single_port_complex_reply(
-            req_hdr,
-            conn_name,
-            Some(KernReturn::Success),
-        ))
-    }
-
-    fn srv_2863_map_memory_into_task(
-        &self,
-        task: &MachTaskContext,
-        req_hdr: &MachMsgHeaderWire,
-        body: &[u8],
-    ) -> Result<Vec<u8>, KernReturn> {
-        let start = if req_hdr.is_complex() {
-            let mut r0 = WireReader::new(body, MachMsgHeaderWire::SIZE);
-            let dc = r0.read_u32()? as usize;
-            // Skip `into_task` port descriptor(s)
-            MachMsgHeaderWire::SIZE + 4 + dc * MachPortDescriptorWire::SIZE
-        } else {
-            MachMsgHeaderWire::SIZE
-        };
-        let mut r = WireReader::new(body, start);
-        r.skip_ndr()?;
-        let memory_type = r.read_u32()?;
-        let _pad = r.read_u32()?;
-        let _req_addr = r.read_u64()?;
-        let _req_size = r.read_u64()?;
-        let flags = r.read_u32()?;
-
-        let conn_port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
-        let KernelObject::IoUserClient(ref k_uc) = *conn_port.kobject() else {
-            return Err(KernReturn::InvalidRight);
-        };
-        let uc = k_uc
-            .as_any()
-            .downcast_ref::<UserClientKObject>()
-            .ok_or(KernReturn::InvalidRight)?
-            .client();
-
-        let grant = uc.client_memory_for_type(memory_type, flags)?;
-        let (mapped_va, mapped_size) = task
-            .vm
-            .lock()
-            .map_driver_shared_pages(grant.phys_frames, grant.writable)?;
-
-        let mut out = Vec::with_capacity(56);
-        MachMsgHeaderWire {
-            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
-            msgh_size: 0,
-            msgh_remote_port: req_hdr.msgh_local_port,
-            msgh_local_port: PortName::NULL,
-            msgh_voucher_port: 0,
-            msgh_id: req_hdr.msgh_id + 100,
-        }
-        .encode(&mut out);
-        out.extend_from_slice(&NDR_RECORD_X86_64);
-        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // 8-byte align pad before `mach_vm_address_t`
-        out.extend_from_slice(&mapped_va.to_le_bytes());
-        out.extend_from_slice(&(mapped_size as u64).to_le_bytes());
-        finalize_mach_msg_size(&mut out);
-        Ok(out)
-    }
-
-    fn srv_2864_unmap_memory_from_task(
-        &self,
-        task: &MachTaskContext,
-        req_hdr: &MachMsgHeaderWire,
-        body: &[u8],
-    ) -> Result<Vec<u8>, KernReturn> {
-        let start = if req_hdr.is_complex() {
-            let mut r0 = WireReader::new(body, MachMsgHeaderWire::SIZE);
-            let dc = r0.read_u32()? as usize;
-            MachMsgHeaderWire::SIZE + 4 + dc * MachPortDescriptorWire::SIZE
-        } else {
-            MachMsgHeaderWire::SIZE
-        };
-        let mut r = WireReader::new(body, start);
-        r.skip_ndr()?;
-        let _memory_type = r.read_u32()?;
-        let _pad = r.read_u32()?;
-        let address = r.read_u64()?;
-        task.vm.lock().unmap_region(address)?;
-        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
-    }
-
     fn srv_2865_connect_method(
         &self,
         task: &MachTaskContext,
@@ -732,71 +604,6 @@ impl IokitMigServer {
         });
 
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
-    }
-
-    fn srv_2867_set_notification_port(
-        &self,
-        task: &MachTaskContext,
-        req_hdr: &MachMsgHeaderWire,
-        body: &[u8],
-    ) -> Result<Vec<u8>, KernReturn> {
-        if !req_hdr.is_complex() {
-            return Err(KernReturn::MigTypeError);
-        }
-        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-        let desc_count = r.read_u32()?;
-        if desc_count != 1 {
-            return Err(KernReturn::MigTypeError);
-        }
-        let port_desc = MachPortDescriptorWire::decode(r.read_bytes(MachPortDescriptorWire::SIZE)?)?;
-        r.skip_ndr()?;
-        let notification_type = r.read_u32()?;
-        let _pad = r.read_u32()?;
-        let reference = r.read_u64()?;
-
-        let conn_port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
-        let KernelObject::IoUserClient(ref k_uc) = *conn_port.kobject() else {
-            return Err(KernReturn::InvalidRight);
-        };
-        let uc = k_uc
-            .as_any()
-            .downcast_ref::<UserClientKObject>()
-            .ok_or(KernReturn::InvalidRight)?
-            .client();
-        uc.register_notification_port(notification_type, port_desc.name, reference)?;
-        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
-    }
-
-    fn srv_2871_get_entry_id(
-        &self,
-        task: &MachTaskContext,
-        req_hdr: &MachMsgHeaderWire,
-    ) -> Result<Vec<u8>, KernReturn> {
-        let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
-        let KernelObject::IoService(ref k_svc) = *port.kobject() else {
-            return Err(KernReturn::InvalidRight);
-        };
-        let entry = k_svc
-            .as_any()
-            .downcast_ref::<RegistryEntry>()
-            .ok_or(KernReturn::InvalidRight)?;
-
-        let mut out = Vec::with_capacity(48);
-        MachMsgHeaderWire {
-            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
-            msgh_size: 0,
-            msgh_remote_port: req_hdr.msgh_local_port,
-            msgh_local_port: PortName::NULL,
-            msgh_voucher_port: 0,
-            msgh_id: req_hdr.msgh_id + 100,
-        }
-        .encode(&mut out);
-        out.extend_from_slice(&NDR_RECORD_X86_64);
-        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&entry.entry_id().to_le_bytes());
-        finalize_mach_msg_size(&mut out);
-        Ok(out)
     }
 
     fn srv_2872_connect_method_var_output(

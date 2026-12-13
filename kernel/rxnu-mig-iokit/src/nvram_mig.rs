@@ -176,14 +176,6 @@ impl IokitMigServer {
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
         let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
-        let KernelObject::IoService(ref k_svc) = *port.kobject() else {
-            return Err(KernReturn::InvalidRight);
-        };
-        let entry = k_svc
-            .as_any()
-            .downcast_ref::<RegistryEntry>()
-            .and_then(|e| e.upgrade_self())
-            .ok_or(KernReturn::InvalidRight)?;
         let props = decode_set_properties_payload(task, req_hdr, body)?;
         let eff_uid = task.effective_uid();
         let creds = TaskCredentials {
@@ -191,9 +183,30 @@ impl IokitMigServer {
             uid: eff_uid,
             is_root: eff_uid == 0,
         };
-        let op_res = match entry.set_properties(&creds, &props) {
-            Ok(()) => KernReturn::Success,
-            Err(kr) => kr,
+        let op_res = match *port.kobject() {
+            KernelObject::IoService(ref k_svc) => {
+                let entry = k_svc
+                    .as_any()
+                    .downcast_ref::<RegistryEntry>()
+                    .and_then(|e| e.upgrade_self())
+                    .ok_or(KernReturn::InvalidRight)?;
+                match entry.set_properties(&creds, &props) {
+                    Ok(()) => KernReturn::Success,
+                    Err(kr) => kr,
+                }
+            }
+            KernelObject::IoUserClient(ref k_uc) => {
+                let uc = k_uc
+                    .as_any()
+                    .downcast_ref::<UserClientKObject>()
+                    .ok_or(KernReturn::InvalidRight)?
+                    .client();
+                match uc.set_properties(&creds, &props) {
+                    Ok(()) => KernReturn::Success,
+                    Err(kr) => kr,
+                }
+            }
+            _ => return Err(KernReturn::InvalidRight),
         };
         Ok(encode_set_properties_reply(req_hdr, op_res))
     }

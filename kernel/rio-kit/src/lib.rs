@@ -5,237 +5,56 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::future::Future;
-use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use rxnu_hal::sync::IrqSpinLock;
-use rxnu_mach::{IpcPort, KObjectOps, KernReturn, KernelObject, PortName};
+use rxnu_mach::{IpcPort, KObjectOps, KernReturn, KernelObject};
 use rxnu_osserialize::{encode_binary, OsValue, PropMap};
 
-/// Stage M3 ABI & API contract fingerprint verified by `rxnu-rkext-loader`.
-pub const RIO_KIT_ABI_FINGERPRINT: u64 = 0x5258_4E55_4D44_3000;
+pub mod bus;
+pub mod consts;
+pub mod user_client;
 
-#[derive(Debug, Clone)]
-pub struct TaskCredentials {
-    pub pid: u32,
-    pub uid: u32,
-    pub is_root: bool,
-}
+pub use bus::*;
+pub use consts::RIO_KIT_ABI_FINGERPRINT;
+pub use user_client::*;
 
-impl TaskCredentials {
-    pub const KERNEL_SELF: Self = Self {
-        pid: 0,
-        uid: 0,
-        is_root: true,
-    };
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CountSpec {
-    Exact(u32),
-    Any,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SizeSpec {
-    Exact(usize),
-    Max(usize),
-    Any,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct MethodSpec {
-    pub selector: u32,
-    pub scalar_in: CountSpec,
-    pub struct_in: SizeSpec,
-    pub scalar_out: CountSpec,
-    pub struct_out: SizeSpec,
-    pub allow_async: bool,
-}
-
-pub struct MethodArgs<'a> {
-    pub scalars_in: &'a [u64],
-    pub struct_in: &'a [u8],
-    pub scalars_out: &'a mut Vec<u64>,
-    pub struct_out: &'a mut Vec<u8>,
-}
-
-#[derive(Debug, Clone)]
-pub struct OwnedMethodArgs {
-    pub scalars_in: Vec<u64>,
-    pub struct_in: Arc<Vec<u8>>,
-    pub wake_port: PortName,
-    pub async_ref: [u64; 8],
-}
-
-#[derive(Debug, Clone)]
-pub struct AsyncResult {
-    pub scalars_out: Vec<u64>,
-    pub struct_out: Vec<u8>,
-}
-
-/// Physical page grant returned by `UserClient::client_memory_for_type` for `IOConnectMapMemory64` (MIG `2863`).
-#[derive(Debug, Clone)]
-pub struct SharedMemGrant {
-    pub phys_frames: Vec<u64>,
-    pub writable: bool,
-}
-
-/// Active `io_connect_t` driver connection endpoint (`IOUserClient` replacement).
-pub trait UserClient: Send + Sync + 'static {
-    fn client_class_name(&self) -> &'static str;
-    fn method_table(&self) -> &'static [MethodSpec];
-
-    /// Fast synchronous `IOConnectCallMethod` (MIG `2865` & `2872`) dispatch.
-    fn call_sync(&self, selector: u32, args: &mut MethodArgs<'_>) -> Result<(), KernReturn>;
-
-    /// Async `IOConnectCallAsyncMethod` (MIG `2866`) dispatch returning a stackless `Future`.
-    fn call_async<'a>(
-        &'a self,
-        selector: u32,
-        args: OwnedMethodArgs,
-    ) -> Pin<Box<dyn Future<Output = Result<AsyncResult, KernReturn>> + Send + 'a>> {
-        let _ = (selector, args);
-        Box::pin(async { Err(KernReturn::IoUnsupported) })
-    }
-
-    /// Backs `IOConnectMapMemory64` (MIG `2863`).
-    fn client_memory_for_type(
-        &self,
-        memory_type: u32,
-        flags: u32,
-    ) -> Result<SharedMemGrant, KernReturn> {
-        let _ = (memory_type, flags);
-        Err(KernReturn::IoUnsupported)
-    }
-
-    /// Backs `IOConnectSetNotificationPort` (MIG `2867`).
-    fn register_notification_port(
-        &self,
-        notification_type: u32,
-        port: PortName,
-        reference: u64,
-    ) -> Result<(), KernReturn> {
-        let _ = (notification_type, port, reference);
-        Ok(())
-    }
-
-    /// Backs `IOConnectSetCFProperties` (MIG `2821`).
-    fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        let _ = (creds, props);
-        Err(KernReturn::IoUnsupported)
-    }
-
-    /// Fast-path Mach Trap `#100` (`iokit_user_client_trap`, up to 6 `u64` args).
-    #[allow(clippy::too_many_arguments)]
-    fn call_trap(
-        &self,
-        index: u32,
-        p1: u64,
-        p2: u64,
-        p3: u64,
-        p4: u64,
-        p5: u64,
-        p6: u64,
-    ) -> Result<u64, KernReturn> {
-        let _ = (index, p1, p2, p3, p4, p5, p6);
-        Err(KernReturn::IoUnsupported)
-    }
-
-    fn client_close(&self) {}
-}
-
-pub fn validate_method_inputs(
-    client: &dyn UserClient,
-    selector: u32,
-    scalars_in_len: usize,
-    struct_in_len: usize,
-    require_async: bool,
-) -> Result<&'static MethodSpec, KernReturn> {
-    let spec = client
-        .method_table()
-        .iter()
-        .find(|m| m.selector == selector)
-        .ok_or(KernReturn::IoUnsupported)?;
-
-    if require_async && !spec.allow_async {
-        return Err(KernReturn::IoUnsupported);
-    }
-    if let CountSpec::Exact(n) = spec.scalar_in {
-        if scalars_in_len != (n as usize) {
-            return Err(KernReturn::IoBadArgument);
+/// Returns the built-in Darwin superclass chain for `class_name` (immediate parent first).
+pub fn builtin_superclasses(class_name: &str) -> &'static [&'static str] {
+    for &(cls, supers) in consts::BUILTIN_CLASS_SUPERCLASSES {
+        if cls == class_name {
+            return supers;
         }
     }
-    match spec.struct_in {
-        SizeSpec::Exact(sz) if struct_in_len != sz => {
-            return Err(KernReturn::IoBadArgument);
-        }
-        SizeSpec::Max(max_sz) if struct_in_len > max_sz => {
-            return Err(KernReturn::IoBadArgument);
-        }
-        _ => {}
-    }
-    Ok(spec)
+    &[]
 }
 
-pub fn dispatch_sync_checked(
-    client: &dyn UserClient,
-    selector: u32,
-    args: &mut MethodArgs<'_>,
-) -> Result<(), KernReturn> {
-    let spec = validate_method_inputs(
-        client,
-        selector,
-        args.scalars_in.len(),
-        args.struct_in.len(),
-        false,
-    )?;
-
-    client.call_sync(selector, args)?;
-
-    if let CountSpec::Exact(n) = spec.scalar_out {
-        if args.scalars_out.len() != (n as usize) {
-            return Err(KernReturn::IoBadArgument);
-        }
+/// Returns the immediate superclass name for a Darwin IOKit class name.
+pub fn builtin_superclass_name(class_name: &str) -> &'static str {
+    if let Some(&first) = builtin_superclasses(class_name).first() {
+        return first;
     }
-    Ok(())
-}
-
-pub struct UserClientKObject {
-    client: Arc<dyn UserClient>,
-}
-
-impl UserClientKObject {
-    pub fn into_port(client: Arc<dyn UserClient>) -> Arc<IpcPort> {
-        IpcPort::new_kobject(KernelObject::IoUserClient(Arc::new(Self { client })))
-    }
-
-    #[inline]
-    pub fn client(&self) -> &Arc<dyn UserClient> {
-        &self.client
-    }
-}
-
-impl KObjectOps for UserClientKObject {
-    fn type_name(&self) -> &'static str {
-        self.client.client_class_name()
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn on_no_senders(&self) {
-        self.client.client_close();
+    if class_name == "OSObject" {
+        "OSObject"
+    } else if class_name == "IOService" {
+        "IORegistryEntry"
+    } else {
+        "IOService"
     }
 }
 
 pub trait ServiceInstance: Send + Sync + 'static {
     fn class_name(&self) -> &'static str;
+
+    /// Ordered inheritance chain from immediate parent superclass up to `"IOService"`.
+    fn superclasses(&self) -> &'static [&'static str] {
+        &["IOService"]
+    }
 
     fn export_properties(&self, out: &mut PropMap) {
         let _ = out;
@@ -272,26 +91,7 @@ pub trait ServiceInstance: Send + Sync + 'static {
     fn on_unbind(&self) {}
 }
 
-pub trait Bus: Sized + Send + Sync + 'static {
-    const NAME: &'static str;
-    const PROVIDER_CLASS: &'static str;
-    type Device: Send + Sync + 'static;
-    type MatchRule: Send + Sync + 'static;
-
-    fn matches(&self, dev: &Self::Device, rule: &Self::MatchRule) -> bool;
-    fn device_name(&self, dev: &Self::Device) -> String;
-    fn populate_bus_properties(&self, dev: &Self::Device, props: &mut PropMap);
-}
-
-pub trait Driver<B: Bus>: Send + Sync + 'static {
-    fn driver_name(&self) -> &'static str;
-    fn bundle_id(&self) -> &'static str;
-    fn match_rules(&self) -> &[B::MatchRule];
-
-    fn probe(&self, dev: &Arc<B::Device>) -> Result<Arc<dyn ServiceInstance>, KernReturn>;
-}
-
-static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(0x0000_0001_0000_0100);
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(consts::INITIAL_REGISTRY_ENTRY_ID);
 
 pub struct RegistryEntry {
     entry_id: u64,
@@ -349,6 +149,95 @@ impl RegistryEntry {
     #[inline]
     pub fn class_name(&self) -> &str {
         &self.class_name
+    }
+
+    pub fn service_instance(&self) -> Option<Arc<dyn ServiceInstance>> {
+        self.service.lock().clone()
+    }
+
+    /// Returns the ordered superclass chain for this `RegistryEntry` (immediate parent first).
+    pub fn superclasses(&self) -> &'static [&'static str] {
+        if let Some(svc) = self.service.lock().as_ref() {
+            let custom = svc.superclasses();
+            if custom != ["IOService"] {
+                return custom;
+            }
+        }
+        let builtin = builtin_superclasses(&self.class_name);
+        if !builtin.is_empty() || self.class_name == "OSObject" {
+            return builtin;
+        }
+        &["IOService"]
+    }
+
+    /// Returns the immediate superclass name for this `RegistryEntry`.
+    pub fn superclass_name(&self) -> &'static str {
+        if let Some(&first) = self.superclasses().first() {
+            return first;
+        }
+        if self.class_name != "IOService"
+            && self.class_name != "IORegistryEntry"
+            && self.class_name != "OSObject"
+        {
+            "IOService"
+        } else {
+            "OSObject"
+        }
+    }
+
+    /// Returns `true` if this entry is an instance of or inherits from `class_name`.
+    pub fn conforms_to(&self, class_name: &str) -> bool {
+        if self.class_name == class_name {
+            return true;
+        }
+        if matches!(class_name, "IORegistryEntry" | "OSObject") {
+            return true;
+        }
+        if class_name == "IOService"
+            && !matches!(self.class_name.as_str(), "IORegistryEntry" | "OSObject")
+        {
+            return true;
+        }
+        let supers = self.superclasses();
+        if supers.contains(&class_name) {
+            return true;
+        }
+        if builtin_superclasses(&self.class_name).contains(&class_name) {
+            return true;
+        }
+        for &sup in supers {
+            if builtin_superclasses(sup).contains(&class_name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Inserts or updates a single static property on this `RegistryEntry`.
+    pub fn set_property(&self, key: &str, val: OsValue) {
+        self.static_props.lock().insert(key, val);
+    }
+
+    /// Creates a child `RegistryEntry` backed by `service` and attaches it to `self`.
+    pub fn publish_child(&self, service: Arc<dyn ServiceInstance>) -> Arc<RegistryEntry> {
+        let name = service.class_name();
+        self.publish_named_child(name, "org.rxnu.iokit", service)
+    }
+
+    /// Creates a named child `RegistryEntry` with explicit bundle identifier and attaches it to `self`.
+    pub fn publish_named_child(
+        &self,
+        name: &str,
+        bundle_id: &str,
+        service: Arc<dyn ServiceInstance>,
+    ) -> Arc<RegistryEntry> {
+        let child = Self::with_service(name, bundle_id, service);
+        if let Some(parent_arc) = self.upgrade_self() {
+            Self::attach_child(&parent_arc, Arc::clone(&child));
+        } else {
+            self.children.lock().push(Arc::clone(&child));
+        }
+        child
     }
 
     pub fn attach_child(parent: &Arc<Self>, child: Arc<Self>) {
@@ -414,10 +303,12 @@ impl RegistryEntry {
         connect_type: u32,
         init_props: Option<&OsValue>,
     ) -> Result<Arc<IpcPort>, KernReturn> {
-        let guard = self.service.lock();
-        let svc = guard.as_ref().ok_or(KernReturn::IoUnsupported)?;
+        let svc = self.service.lock().clone().ok_or(KernReturn::IoUnsupported)?;
         let client = svc.new_user_client(creds, connect_type, init_props)?;
-        Ok(UserClientKObject::into_port(client))
+        Ok(UserClientKObject::into_port_with_service(
+            client,
+            self.upgrade_self(),
+        ))
     }
 
     pub fn into_service_port(self: &Arc<Self>) -> Arc<IpcPort> {
@@ -525,6 +416,7 @@ impl KObjectOps for RegistryIterator {
 
 pub struct IoRegistry {
     root: Arc<RegistryEntry>,
+    resources: IrqSpinLock<BTreeSet<String>>,
 }
 
 impl IoRegistry {
@@ -532,12 +424,25 @@ impl IoRegistry {
         let mut props = PropMap::new();
         props.insert("IOKitBuildVersion", OsValue::string("RXNU-Rust-0.3.0"));
         let root = RegistryEntry::new("Root", "IORegistryEntry", props);
-        Arc::new(Self { root })
+        Arc::new(Self {
+            root,
+            resources: IrqSpinLock::new(BTreeSet::new()),
+        })
     }
 
     #[inline]
     pub fn root(&self) -> &Arc<RegistryEntry> {
         &self.root
+    }
+
+    /// Publishes an IOKit global resource flag (e.g. `"WindowServer"`).
+    pub fn publish_resource(&self, name: &str) {
+        self.resources.lock().insert(name.to_string());
+    }
+
+    /// Returns `true` if `name` has been published via `publish_resource`.
+    pub fn has_resource(&self, name: &str) -> bool {
+        self.resources.lock().contains(name)
     }
 
     pub fn find_matching_services(&self, matching_dict: &OsValue) -> Arc<RegistryIterator> {
@@ -553,6 +458,7 @@ impl Default for IoRegistry {
         props.insert("IOKitBuildVersion", OsValue::string("RXNU-Rust-0.3.0"));
         Self {
             root: RegistryEntry::new("Root", "IORegistryEntry", props),
+            resources: IrqSpinLock::new(BTreeSet::new()),
         }
     }
 }
@@ -585,19 +491,24 @@ fn entry_matches_dict(node: &RegistryEntry, matching: &OsValue) -> bool {
                 let Some(target_cls) = v.as_str() else {
                     return false;
                 };
-                if node.class_name() != target_cls && target_cls != "IOService" {
+                if !node.conforms_to(target_cls) {
                     return false;
                 }
             }
             "IONameMatch" => {
-                let Some(target_name) = v.as_str() else {
-                    return false;
+                let ioname_prop = props.get("IOName").and_then(|p| p.as_str());
+                let matched = match v {
+                    OsValue::Str(s) | OsValue::Symbol(s) => {
+                        node.name() == s.as_str() || ioname_prop == Some(s.as_str())
+                    }
+                    OsValue::Array(items) => items.iter().any(|item| {
+                        item.as_str().is_some_and(|s| {
+                            node.name() == s || ioname_prop == Some(s)
+                        })
+                    }),
+                    _ => false,
                 };
-                let ioname_ok = props
-                    .get("IOName")
-                    .and_then(|p| p.as_str())
-                    .is_some_and(|s| s == target_name);
-                if node.name() != target_name && !ioname_ok {
+                if !matched {
                     return false;
                 }
             }
@@ -605,10 +516,10 @@ fn entry_matches_dict(node: &RegistryEntry, matching: &OsValue) -> bool {
                 let Some(mask_str) = v.as_str() else {
                     return false;
                 };
-                let Some(vendor) = props.get("vendor-id").and_then(|p| p.as_u64()) else {
+                let Some(vendor) = prop_u64_or_le_bytes(props.get("vendor-id")) else {
                     return false;
                 };
-                let Some(device) = props.get("device-id").and_then(|p| p.as_u64()) else {
+                let Some(device) = prop_u64_or_le_bytes(props.get("device-id")) else {
                     return false;
                 };
                 let combined = ((device & 0xFFFF) << 16) | (vendor & 0xFFFF);
@@ -636,6 +547,17 @@ fn entry_matches_dict(node: &RegistryEntry, matching: &OsValue) -> bool {
     true
 }
 
+fn prop_u64_or_le_bytes(val: Option<&OsValue>) -> Option<u64> {
+    match val? {
+        OsValue::Number { value, .. } => Some(*value),
+        OsValue::Data(b) if b.len() >= 4 => {
+            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64)
+        }
+        OsValue::Data(b) if b.len() == 2 => Some(u16::from_le_bytes([b[0], b[1]]) as u64),
+        _ => None,
+    }
+}
+
 fn pci_match_token_list(dev_vendor_id: u32, expr: &str) -> bool {
     for token in expr.split_whitespace() {
         let mut parts = token.split('&');
@@ -657,99 +579,4 @@ fn pci_match_token_list(dev_vendor_id: u32, expr: &str) -> bool {
 fn parse_hex_u32(s: &str) -> Option<u32> {
     let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     u32::from_str_radix(hex, 16).ok()
-}
-
-struct BoundDeviceRecord<B: Bus> {
-    device: Arc<B::Device>,
-    bus_entry: Arc<RegistryEntry>,
-    bound_driver_bundle: Option<String>,
-}
-
-pub struct BusManager<B: Bus> {
-    bus: B,
-    bus_root_entry: Arc<RegistryEntry>,
-    devices: IrqSpinLock<Vec<BoundDeviceRecord<B>>>,
-    drivers: IrqSpinLock<Vec<Arc<dyn Driver<B>>>>,
-}
-
-impl<B: Bus> BusManager<B> {
-    pub fn new(bus: B, registry: &IoRegistry) -> Arc<Self> {
-        let bus_entry = RegistryEntry::new(B::NAME, "IOBusBridge", PropMap::new());
-        RegistryEntry::attach_child(registry.root(), Arc::clone(&bus_entry));
-        Arc::new(Self {
-            bus,
-            bus_root_entry: bus_entry,
-            devices: IrqSpinLock::new(Vec::new()),
-            drivers: IrqSpinLock::new(Vec::new()),
-        })
-    }
-
-    pub fn add_device(&self, dev: B::Device) -> Arc<RegistryEntry> {
-        let dev_arc = Arc::new(dev);
-        let mut props = PropMap::new();
-        self.bus.populate_bus_properties(&dev_arc, &mut props);
-        let name = self.bus.device_name(&dev_arc);
-        let entry = RegistryEntry::new(&name, B::PROVIDER_CLASS, props);
-        RegistryEntry::attach_child(&self.bus_root_entry, Arc::clone(&entry));
-
-        let mut bound_bundle = None;
-        for drv in self.drivers.lock().iter() {
-            if self.try_probe_pair(&dev_arc, &entry, drv) {
-                bound_bundle = Some(drv.bundle_id().to_string());
-                break;
-            }
-        }
-
-        self.devices.lock().push(BoundDeviceRecord {
-            device: dev_arc,
-            bus_entry: Arc::clone(&entry),
-            bound_driver_bundle: bound_bundle,
-        });
-        entry
-    }
-
-    pub fn register_driver(&self, driver: Arc<dyn Driver<B>>) -> usize {
-        let mut bound_count = 0usize;
-        {
-            let mut devs = self.devices.lock();
-            for rec in devs.iter_mut() {
-                if rec.bound_driver_bundle.is_none()
-                    && self.try_probe_pair(&rec.device, &rec.bus_entry, &driver)
-                {
-                    rec.bound_driver_bundle = Some(driver.bundle_id().to_string());
-                    bound_count += 1;
-                }
-            }
-        }
-        self.drivers.lock().push(driver);
-        bound_count
-    }
-
-    fn try_probe_pair(
-        &self,
-        dev: &Arc<B::Device>,
-        bus_entry: &Arc<RegistryEntry>,
-        drv: &Arc<dyn Driver<B>>,
-    ) -> bool {
-        let matched = drv
-            .match_rules()
-            .iter()
-            .any(|rule| self.bus.matches(dev, rule));
-        if !matched {
-            return false;
-        }
-        match drv.probe(dev) {
-            Ok(service) => {
-                let svc_entry =
-                    RegistryEntry::with_service(drv.driver_name(), drv.bundle_id(), service);
-                RegistryEntry::attach_child(bus_entry, svc_entry);
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    pub fn device_count(&self) -> usize {
-        self.devices.lock().len()
-    }
 }

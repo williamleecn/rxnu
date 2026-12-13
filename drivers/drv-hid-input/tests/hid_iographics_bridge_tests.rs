@@ -1,0 +1,210 @@
+//! External integration tests verifying `drv-hid-input` `HidEventQueue` dual-delivery into
+//! legacy `/dev/hid0` (`HidEventWire`) AND canonical `drv-iographics` `IOHIDSystem` `EvGlobals`
+//! `NXEvent` ring + Mach wakeup notifications.
+
+#![forbid(unsafe_code)]
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use drv_hid_input::{
+    HidEventQueue, HidEventWire, ABS_X, ABS_Y, BTN_LEFT, HID_EV_ABS, HID_EV_KEY, HID_EV_REL,
+    HID_EV_SYN, REL_X,
+};
+use drv_iographics::{
+    publish_hid_system, EV_GLOBALS_OFF_BOUNDS_MAXX, EV_GLOBALS_OFF_BOUNDS_MAXY,
+    EV_GLOBALS_OFF_EVENT_FLAGS, EV_GLOBALS_OFF_EVENT_HEAD, EV_GLOBALS_OFF_EVENT_TAIL,
+    EV_GLOBALS_OFF_TOTAL_ENQUEUED, EV_GLOBALS_PAGES, K_IOHID_EVENT_NOTIFY_ID,
+    K_IOHID_GLOBAL_MEMORY, K_IOHID_USER_CONNECT_TYPE, NX_FLAGSCHANGED, NX_KEYDOWN,
+    NX_LMOUSEDRAGGED, NX_LMOUSEDOWN, NX_MOUSEMOVED, NX_SHIFTMASK,
+};
+use rio_kit::IoRegistry;
+use rxnu_hal::executor::KernelExecutor;
+use rxnu_mach::vm::MachTaskContext;
+use rxnu_mach::{KernReturn, PortName};
+use rxnu_mig_iokit::client_wire::*;
+use rxnu_mig_iokit::*;
+
+fn read_i16_le(buf: &[u8], off: usize) -> i16 {
+    i16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn read_i32_le(buf: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+#[test]
+fn test_hid_queue_attach_syncs_bounds_and_delivers_dual_hid0_and_evglobals_with_mach_wakeups() {
+    let registry = IoRegistry::new();
+    let (hid_svc, hid_entry) = publish_hid_system(&registry);
+    let mig = IokitMigServer::new(Arc::clone(&registry), Arc::new(KernelExecutor::new()));
+
+    let q = HidEventQueue::new();
+    q.configure_screen_bounds(1920, 1080);
+    q.configure_tablet_abs_max(65535, 65535);
+    q.attach_hid_system(Arc::clone(&hid_svc));
+
+    // Initial bounds pushed into EvGlobals upon attach_hid_system
+    let raw0 = hid_svc.snapshot_ev_globals_bytes();
+    assert_eq!(read_i16_le(&raw0, EV_GLOBALS_OFF_BOUNDS_MAXX), 1920);
+    assert_eq!(read_i16_le(&raw0, EV_GLOBALS_OFF_BOUNDS_MAXY), 1080);
+
+    // Dynamic bounds update propagates into EvGlobals too
+    q.configure_screen_bounds(1600, 900);
+    q.configure_tablet_abs_max(32767, 32767);
+    let raw1 = hid_svc.snapshot_ev_globals_bytes();
+    assert_eq!(read_i16_le(&raw1, EV_GLOBALS_OFF_BOUNDS_MAXX), 1600);
+    assert_eq!(read_i16_le(&raw1, EV_GLOBALS_OFF_BOUNDS_MAXY), 900);
+
+    // Register cursor hook to confirm legacy hook behavior remains 100% intact
+    let hook_x = Arc::new(AtomicU32::new(0));
+    let hook_y = Arc::new(AtomicU32::new(0));
+    let hx = Arc::clone(&hook_x);
+    let hy = Arc::clone(&hook_y);
+    q.set_cursor_move_hook(move |x, y| {
+        hx.store(x, Ordering::Release);
+        hy.store(y, Ordering::Release);
+    });
+
+    // Open IOHIDUserClient via MIG 2862, map EvGlobals via MIG 2863, register Mach wakeup via MIG 2867
+    let task = MachTaskContext::new(77, 0, false);
+    let svc_port = task
+        .ipc
+        .lock()
+        .insert_send_right(hid_entry.into_service_port())
+        .unwrap();
+    let reply_port = task.ipc.lock().allocate_receive_port();
+    let notify_port = task.ipc.lock().allocate_receive_port();
+
+    let hid_conn = parse_single_port_complex_reply(
+        &mig.handle_request_packet(
+            &task,
+            &build_req_2862_service_open(
+                svc_port,
+                PortName::NULL,
+                reply_port,
+                K_IOHID_USER_CONNECT_TYPE,
+            ),
+        ),
+        MIG_IOKIT_SERVICE_OPEN_EXTENDED + 100,
+    )
+    .unwrap();
+
+    let (mapped_va, mapped_size) = parse_2863_map_memory_reply(
+        &mig.handle_request_packet(
+            &task,
+            &build_req_2863_map_memory(
+                hid_conn,
+                PortName::NULL,
+                reply_port,
+                K_IOHID_GLOBAL_MEMORY,
+                0,
+            ),
+        ),
+    )
+    .unwrap();
+    assert!(mapped_va != 0 && mapped_size == (EV_GLOBALS_PAGES * 4096) as u64);
+
+    let reg_rep = mig.handle_request_packet(
+        &task,
+        &build_req_2867_set_notification_port(
+            hid_conn,
+            notify_port,
+            reply_port,
+            0,
+            0xABCD_0001_0002_0003,
+        ),
+    );
+    assert_eq!(read_i32_le(&reg_rep, 32), KernReturn::Success.code());
+
+    // Push a realistic evdev input sequence through HidEventQueue::push_event
+    q.push_event(HID_EV_KEY, 42, 1); // Left Shift -> NX_FLAGSCHANGED
+    q.push_event(HID_EV_KEY, 30, 1); // 'A' -> NX_KEYDOWN (mac keycode 0x00)
+    q.push_event(HID_EV_ABS, ABS_X, 16384); // ~800 on 1600w -> NX_MOUSEMOVED
+    q.push_event(HID_EV_ABS, ABS_Y, 16384); // ~450 on 900h  -> NX_MOUSEMOVED
+    q.push_event(HID_EV_KEY, BTN_LEFT, 1); // Left click    -> NX_LMOUSEDOWN
+    q.push_event(HID_EV_REL, REL_X, 25); // Drag +25px    -> NX_LMOUSEDRAGGED
+    q.push_event(HID_EV_SYN, 0, 0); // SYN goes to /dev/hid0 only (no NXEvent)
+
+    // 1) Verify legacy /dev/hid0 HidEventWire delivery + pointer hook
+    assert_eq!(q.total_events_pushed(), 7);
+    assert_eq!(q.readable_bytes(), 7 * HidEventWire::SIZE);
+    let mut wire_buf = [0u8; 7 * HidEventWire::SIZE];
+    assert_eq!(q.read_wire_bytes(&mut wire_buf), wire_buf.len());
+    let mut wires = Vec::new();
+    for chunk in wire_buf.chunks_exact(HidEventWire::SIZE) {
+        wires.push(HidEventWire::decode(chunk).unwrap());
+    }
+    assert_eq!((wires[0].ev_type, wires[0].code, wires[0].value), (HID_EV_KEY, 42, 1));
+    assert_eq!((wires[1].ev_type, wires[1].code, wires[1].value), (HID_EV_KEY, 30, 1));
+    assert_eq!((wires[6].ev_type, wires[6].code, wires[6].value), (HID_EV_SYN, 0, 0));
+
+    let (px, py) = q.pointer_position();
+    assert_eq!((px, py), (825, 450));
+    assert_eq!(
+        (hook_x.load(Ordering::Acquire), hook_y.load(Ordering::Acquire)),
+        (825, 450)
+    );
+
+    // 2) Verify canonical IOHIDSystem EvGlobals header & NXEvent ring contents
+    let raw = hid_svc.snapshot_ev_globals_bytes();
+    assert_eq!(read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_HEAD), 0);
+    assert_eq!(read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_TAIL), 6);
+    assert_eq!(read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_FLAGS), NX_SHIFTMASK);
+    assert_eq!(read_u64_le(&raw, EV_GLOBALS_OFF_TOTAL_ENQUEUED), 6);
+
+    let e0 = hid_svc.read_ring_event(0).unwrap();
+    assert_eq!((e0.ev_type, e0.flags, e0.timestamp_ns), (NX_FLAGSCHANGED, NX_SHIFTMASK, wires[0].timestamp_ns));
+
+    let e1 = hid_svc.read_ring_event(1).unwrap();
+    assert_eq!((e1.ev_type, e1.data0, e1.flags, e1.timestamp_ns), (NX_KEYDOWN, 0x00, NX_SHIFTMASK, wires[1].timestamp_ns));
+
+    let e2 = hid_svc.read_ring_event(2).unwrap();
+    assert_eq!(e2.ev_type, NX_MOUSEMOVED);
+    assert!((e2.x - 800).abs() <= 1);
+
+    let e3 = hid_svc.read_ring_event(3).unwrap();
+    assert_eq!(e3.ev_type, NX_MOUSEMOVED);
+    assert!((e3.y - 450).abs() <= 1);
+
+    let e4 = hid_svc.read_ring_event(4).unwrap();
+    assert_eq!(e4.ev_type, NX_LMOUSEDOWN);
+
+    let e5 = hid_svc.read_ring_event(5).unwrap();
+    assert_eq!((e5.ev_type, e5.x), (NX_LMOUSEDRAGGED, e2.x + 25));
+
+    // 3) Verify 6 Mach wakeup notifications arrived on the registered IOHIDUserClient port
+    for _ in 0..6 {
+        let msg = task
+            .ipc
+            .lock()
+            .try_recv_message(notify_port)
+            .unwrap()
+            .expect("expected IOHIDSystem Mach wakeup");
+        assert_eq!(msg.msgh_id, K_IOHID_EVENT_NOTIFY_ID);
+        assert_eq!(read_u64_le(&msg.payload, 0), 0xABCD_0001_0002_0003);
+    }
+    assert!(task
+        .ipc
+        .lock()
+        .try_recv_message(notify_port)
+        .unwrap()
+        .is_none());
+}

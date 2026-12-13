@@ -26,9 +26,11 @@ dependencies = [
 name = "drv-gop-fb"
 version = "37.0.0"
 dependencies = [
+ "drv-iographics",
  "rio-kit",
  "rxnu-hal",
  "rxnu-mach",
+ "rxnu-mig-iokit",
  "rxnu-osserialize",
 ]
 
@@ -37,9 +39,11 @@ name = "drv-hid-input"
 version = "37.0.0"
 dependencies = [
  "bus-pcie",
+ "drv-iographics",
  "rio-kit",
  "rxnu-hal",
  "rxnu-mach",
+ "rxnu-mig-iokit",
  "rxnu-osserialize",
 ]
 
@@ -66,6 +70,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "drv-intel-gpu"
+version = "37.0.0"
+dependencies = [
+ "bus-pcie",
+ "drv-iographics",
+ "rio-kit",
+ "rxnu-hal",
+ "rxnu-mach",
+ "rxnu-mig-iokit",
+ "rxnu-osserialize",
+]
+
+[[package]]
 name = "drv-intel-hda"
 version = "37.0.0"
 dependencies = [
@@ -84,6 +101,17 @@ dependencies = [
  "rio-kit",
  "rxnu-hal",
  "rxnu-mach",
+ "rxnu-osserialize",
+]
+
+[[package]]
+name = "drv-iographics"
+version = "37.0.0"
+dependencies = [
+ "rio-kit",
+ "rxnu-hal",
+ "rxnu-mach",
+ "rxnu-mig-iokit",
  "rxnu-osserialize",
 ]
 
@@ -371,9 +399,11 @@ name = "drv-virtio-gpu"
 version = "37.0.0"
 dependencies = [
  "bus-pcie",
+ "drv-iographics",
  "rio-kit",
  "rxnu-hal",
  "rxnu-mach",
+ "rxnu-mig-iokit",
  "rxnu-osserialize",
 ]
 
@@ -521,8 +551,10 @@ dependencies = [
  "drv-hid-input",
  "drv-i6300esb-wdog",
  "drv-intel-e1000e",
+ "drv-intel-gpu",
  "drv-intel-hda",
  "drv-intel-igc",
+ "drv-iographics",
  "drv-ivshmem-pci",
  "drv-nvme",
  "drv-pci-cxl-type3",

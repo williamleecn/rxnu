@@ -42,4 +42,9 @@ impl<'a> WireReader<'a> {
         let _ = self.read_bytes(8)?;
         Ok(())
     }
+
+    #[inline]
+    pub(crate) fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
 }

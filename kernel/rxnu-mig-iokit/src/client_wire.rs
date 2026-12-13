@@ -45,6 +45,90 @@ pub fn build_req_simple_no_args(
     out
 }
 
+pub fn build_req_2815_service_open(
+    service_port: PortName,
+    owning_task_port: PortName,
+    reply_port: PortName,
+    connect_type: u32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(52);
+    MachMsgHeaderWire {
+        msgh_bits: MACH_MSGH_BITS_COMPLEX
+            | mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+        msgh_size: 0,
+        msgh_remote_port: service_port,
+        msgh_local_port: reply_port,
+        msgh_voucher_port: 0,
+        msgh_id: MIG_IOKIT_SERVICE_OPEN,
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    MachPortDescriptorWire {
+        name: owning_task_port,
+        disposition: MACH_MSG_TYPE_COPY_SEND,
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&NDR_RECORD_X86_64);
+    out.extend_from_slice(&connect_type.to_le_bytes());
+    finalize_mach_msg_size(&mut out);
+    out
+}
+
+pub fn build_req_2820_connect_add_client(
+    connect_port: PortName,
+    peer_connect_port: PortName,
+    reply_port: PortName,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40);
+    MachMsgHeaderWire {
+        msgh_bits: MACH_MSGH_BITS_COMPLEX
+            | mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+        msgh_size: 0,
+        msgh_remote_port: connect_port,
+        msgh_local_port: reply_port,
+        msgh_voucher_port: 0,
+        msgh_id: MIG_IOKIT_CONNECT_ADD_CLIENT,
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    MachPortDescriptorWire {
+        name: peer_connect_port,
+        disposition: MACH_MSG_TYPE_COPY_SEND,
+    }
+    .encode(&mut out);
+    finalize_mach_msg_size(&mut out);
+    out
+}
+
+pub fn build_req_2840_get_parent_entry(
+    entry_port: PortName,
+    reply_port: PortName,
+    plane: &str,
+) -> Vec<u8> {
+    let bytes = plane.as_bytes();
+    let cnt = (bytes.len() + 1) as u32;
+    let mut out = Vec::with_capacity(48 + bytes.len());
+    MachMsgHeaderWire {
+        msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+        msgh_size: 0,
+        msgh_remote_port: entry_port,
+        msgh_local_port: reply_port,
+        msgh_voucher_port: 0,
+        msgh_id: MIG_IOKIT_REGISTRY_ENTRY_GET_PARENT_ENTRY,
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&NDR_RECORD_X86_64);
+    out.extend_from_slice(&0u32.to_le_bytes()); // offset = 0
+    out.extend_from_slice(&cnt.to_le_bytes()); // count = strlen + 1
+    out.extend_from_slice(bytes);
+    out.push(0);
+    while (out.len() & 3) != 0 {
+        out.push(0);
+    }
+    finalize_mach_msg_size(&mut out);
+    out
+}
+
 pub fn build_req_2862_service_open(
     service_port: PortName,
     owning_task_port: PortName,
@@ -81,7 +165,9 @@ pub fn build_req_2863_map_memory(
     memory_type: u32,
     flags: u32,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(80);
+    // Apple `#pragma pack(4)` layout (72 bytes): Header(24) + Body(4) + Port(12) + NDR(8)
+    // + memory_type(4) + address(8) + size(8) + flags(4).
+    let mut out = Vec::with_capacity(72);
     MachMsgHeaderWire {
         msgh_bits: MACH_MSGH_BITS_COMPLEX
             | mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
@@ -100,10 +186,75 @@ pub fn build_req_2863_map_memory(
     .encode(&mut out);
     out.extend_from_slice(&NDR_RECORD_X86_64);
     out.extend_from_slice(&memory_type.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes()); // address inout
     out.extend_from_slice(&0u64.to_le_bytes()); // size inout
     out.extend_from_slice(&flags.to_le_bytes());
+    finalize_mach_msg_size(&mut out);
+    out
+}
+
+pub fn build_req_2864_unmap_memory(
+    connect_port: PortName,
+    from_task_port: PortName,
+    reply_port: PortName,
+    memory_type: u32,
+    address: u64,
+) -> Vec<u8> {
+    // Apple `#pragma pack(4)` layout (60 bytes): Header(24) + Body(4) + Port(12) + NDR(8)
+    // + memory_type(4) + address(8).
+    let mut out = Vec::with_capacity(60);
+    MachMsgHeaderWire {
+        msgh_bits: MACH_MSGH_BITS_COMPLEX
+            | mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+        msgh_size: 0,
+        msgh_remote_port: connect_port,
+        msgh_local_port: reply_port,
+        msgh_voucher_port: 0,
+        msgh_id: MIG_IOKIT_CONNECT_UNMAP_MEMORY_FROM_TASK,
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    MachPortDescriptorWire {
+        name: from_task_port,
+        disposition: MACH_MSG_TYPE_COPY_SEND,
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&NDR_RECORD_X86_64);
+    out.extend_from_slice(&memory_type.to_le_bytes());
+    out.extend_from_slice(&address.to_le_bytes());
+    finalize_mach_msg_size(&mut out);
+    out
+}
+
+pub fn build_req_2867_set_notification_port(
+    connect_port: PortName,
+    notify_port: PortName,
+    reply_port: PortName,
+    notification_type: u32,
+    reference: u64,
+) -> Vec<u8> {
+    // Apple `#pragma pack(4)` layout (60 bytes): Header(24) + Body(4) + Port(12) + NDR(8)
+    // + notification_type(4) + reference(8).
+    let mut out = Vec::with_capacity(60);
+    MachMsgHeaderWire {
+        msgh_bits: MACH_MSGH_BITS_COMPLEX
+            | mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+        msgh_size: 0,
+        msgh_remote_port: connect_port,
+        msgh_local_port: reply_port,
+        msgh_voucher_port: 0,
+        msgh_id: MIG_IOKIT_CONNECT_SET_NOTIFICATION_PORT_64,
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    MachPortDescriptorWire {
+        name: notify_port,
+        disposition: MACH_MSG_TYPE_COPY_SEND,
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&NDR_RECORD_X86_64);
+    out.extend_from_slice(&notification_type.to_le_bytes());
+    out.extend_from_slice(&reference.to_le_bytes());
     finalize_mach_msg_size(&mut out);
     out
 }
@@ -237,20 +388,69 @@ pub fn parse_single_port_complex_reply(reply: &[u8], expected_id: i32) -> Result
 
 pub fn parse_2863_map_memory_reply(reply: &[u8]) -> Result<(u64, u64), KernReturn> {
     let hdr = MachMsgHeaderWire::decode(reply)?;
-    if hdr.msgh_id != MIG_IOKIT_CONNECT_MAP_MEMORY_INTO_TASK + 100 || reply.len() < 56 {
+    if hdr.msgh_id != MIG_IOKIT_CONNECT_MAP_MEMORY_INTO_TASK + 100
+        || reply.len() < MIG_2863_REPLY_PACKED_BYTES
+    {
         return Err(KernReturn::MigReplyMismatch);
     }
     let ret = i32::from_le_bytes([reply[32], reply[33], reply[34], reply[35]]);
     if ret != 0 {
         return Err(KernReturn::Failure);
     }
+    let off = if reply.len() >= MIG_2863_REPLY_PADDED_BYTES {
+        40
+    } else {
+        36
+    };
     let addr = u64::from_le_bytes([
-        reply[40], reply[41], reply[42], reply[43], reply[44], reply[45], reply[46], reply[47],
+        reply[off],
+        reply[off + 1],
+        reply[off + 2],
+        reply[off + 3],
+        reply[off + 4],
+        reply[off + 5],
+        reply[off + 6],
+        reply[off + 7],
     ]);
     let size = u64::from_le_bytes([
-        reply[48], reply[49], reply[50], reply[51], reply[52], reply[53], reply[54], reply[55],
+        reply[off + 8],
+        reply[off + 9],
+        reply[off + 10],
+        reply[off + 11],
+        reply[off + 12],
+        reply[off + 13],
+        reply[off + 14],
+        reply[off + 15],
     ]);
     Ok((addr, size))
+}
+
+pub fn parse_2871_entry_id_reply(reply: &[u8]) -> Result<u64, KernReturn> {
+    let hdr = MachMsgHeaderWire::decode(reply)?;
+    if hdr.msgh_id != MIG_IOKIT_REGISTRY_ENTRY_GET_ID + 100
+        || reply.len() < MIG_2871_REPLY_PACKED_BYTES
+    {
+        return Err(KernReturn::MigReplyMismatch);
+    }
+    let ret = i32::from_le_bytes([reply[32], reply[33], reply[34], reply[35]]);
+    if ret != 0 {
+        return Err(KernReturn::Failure);
+    }
+    let off = if reply.len() >= MIG_2871_REPLY_PADDED_BYTES {
+        40
+    } else {
+        36
+    };
+    Ok(u64::from_le_bytes([
+        reply[off],
+        reply[off + 1],
+        reply[off + 2],
+        reply[off + 3],
+        reply[off + 4],
+        reply[off + 5],
+        reply[off + 6],
+        reply[off + 7],
+    ]))
 }
 
 pub fn parse_2865_connect_method_reply(

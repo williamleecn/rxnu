@@ -19,7 +19,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use bus_pcie::{enumerate_pcie_ecam, PciBus, PciRkextKernelApi};
-use drv_gop_fb::register_gop_framebuffer;
 use drv_intel_e1000e::{E1000eController, E1000eDriver};
 use rio_kit::{
     dispatch_sync_checked, BusManager, IoRegistry, MethodArgs, TaskCredentials, UserClientKObject,
@@ -715,7 +714,15 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     )
     .unwrap_or(0);
     let _ahci_rkext = load_boot_ahci_rkext(ctx, &registry, &pci_mgr);
-    let _ = register_gop_framebuffer(&registry, ctx.boot_info().framebuffer);
+    let gfx_core = crate::intel_gpu_boot::init_iographics_core_and_gop(
+        &registry,
+        ctx.boot_info().framebuffer,
+    );
+    crate::intel_gpu_boot::init_experimental_intel_gpu_subsystem(
+        &registry,
+        &pci_mgr,
+        &gfx_core.wrangler,
+    );
     let (_iosurface_node, iosurface_svc) = drv_virtio_gpu::register_iosurface_root_with_service(&registry);
     let _amfi_node = rxnu_bsd::amfi::register_amfi_service(&registry);
     let _syspolicy_node = rxnu_bsd::sandbox::register_syspolicy_service(&registry);
@@ -744,13 +751,18 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         Arc::new(KernelExecutor::new()),
     );
     let root_vfs = RamFs::new(true);
+    root_vfs
+        .default_hid
+        .attach_hid_system(Arc::clone(&gfx_core.hid_system));
     let vtd_guard = init_vtd_and_e1000e(ctx, &registry, &pci_mgr, &root_vfs);
     if let Some(ref vtd) = vtd_guard {
         crate::gpu_hid_boot::init_virtio_gpu_and_hid_subsystem(
             vtd,
+            &registry,
             &pci_mgr,
             &root_vfs,
             &iosurface_svc,
+            &gfx_core,
         );
         crate::audio_boot::init_intel_hda_audio_subsystem(vtd, &registry, &pci_mgr);
         crate::vblk_boot::init_virtio_blk_storage_subsystem(vtd, &registry, &pci_mgr, &root_vfs);

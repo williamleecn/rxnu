@@ -89,3 +89,18 @@ pub const K_IOSURFACE_SET_DISPLAY_MODE: u32 = 10;
 pub const IOSURFACE_PIXEL_FORMAT_BGRA: u32 = 0x4247_5241; // 'BGRA'
 pub const IOSURFACE_MAX_DIMENSION: u32 = 8192;
 pub const IOSURFACE_MAX_SURFACES: usize = 128;
+
+// macOS 15.2 `IOGraphicsFamily` / `IOAcceleratorFamily2` bridge constants for VirtIO-GPU
+pub const VIRTIO_FB_DRIVER_CLASS_NAME: &str = "AppleVirtIOFramebuffer";
+pub const VIRTIO_ACCEL_DRIVER_CLASS_NAME: &str = "RXNUVirtIOAccelerator";
+pub const VIRTIO_ACCEL_MODEL_NAME: &str = "RXNU VirtIO-GPU 2D/IOAccelerator";
+pub const VIRTIO_ACCEL_METAL_PLUGIN_NAME: &str = "RXNUVirtIOMTLDriver";
+pub const VIRTIO_ACCEL_METAL_PLUGIN_CLASS_NAME: &str = "RXNUVirtIOMTLDevice";
+pub const VIRTIO_ACCEL_IOGL_BUNDLE_NAME: &str = "RXNUVirtIOGLDriver";
+pub const VIRTIO_ACCEL_TYPES: &str = "IOAccel";
+pub const VIRTIO_ACCEL_VRAM_TOTAL_MB: u32 = 64;
+pub const VIRTIO_ACCEL_RENDERER_ID: u32 = 0x0002_0400;
+pub const VIRTIO_ACCEL_MAX_BUFFER_LENGTH: u64 = 64 * 1024 * 1024;
+pub const VIRTIO_ACCEL_GPU_VA_STRIDE: u64 = 0x0100_0000;
+pub const VIRTIO_FB_DEFAULT_REFRESH_HZ: u32 = 60;
+pub const VIRTIO_FB_DEFAULT_BPP: u32 = 32;

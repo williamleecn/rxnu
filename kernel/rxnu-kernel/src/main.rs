@@ -103,7 +103,7 @@ use rxnu_mig_iokit::client_wire::{
     build_req_2862_service_open, build_req_2863_map_memory, build_req_2865_connect_method,
     build_req_2866_connect_async_method, build_req_2872_var_output, build_req_2881_matching_bin,
     build_req_simple_no_args, parse_2863_map_memory_reply, parse_2865_connect_method_reply,
-    parse_single_ool_complex_reply, parse_single_port_complex_reply,
+    parse_2871_entry_id_reply, parse_single_ool_complex_reply, parse_single_port_complex_reply,
 };
 use rxnu_mig_iokit::{
     IokitMigServer, MIG_IOKIT_CONNECT_SET_NOTIFICATION_PORT_64,
@@ -357,6 +357,8 @@ fn run_full_ktest_verification_suite(ctx: &HalContext) -> ! {
 mod audio_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod gpu_hid_boot;
+#[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
+mod intel_gpu_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod production_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]

@@ -276,6 +276,18 @@ fn lookup_single_property(
     None
 }
 
+fn find_superclass_in_registry(node: &RegistryEntry, target_cls: &str) -> Option<&'static str> {
+    if node.class_name() == target_cls {
+        return Some(node.superclass_name());
+    }
+    for child in node.children() {
+        if let Some(sup) = find_superclass_in_registry(&child, target_cls) {
+            return Some(sup);
+        }
+    }
+    None
+}
+
 impl IokitMigServer {
     pub(crate) fn try_handle_registry_mig(
         &self,
@@ -310,22 +322,17 @@ impl IokitMigServer {
                     KernelObject::IoService(ref k_svc) => k_svc
                         .as_any()
                         .downcast_ref::<RegistryEntry>()
-                        .map(|e| {
-                            let c = e.class_name();
-                            c == want
-                                || matches!(want.as_str(), "IOService" | "IORegistryEntry" | "OSObject")
-                                || (want == "IOStorage"
-                                    && matches!(
-                                        c,
-                                        "IOMedia"
-                                            | "IOBlockStorageDriver"
-                                            | "AppleGUIDPartitionScheme"
-                                            | "IOPartitionScheme"
-                                    ))
-                                || (want == "IOPartitionScheme" && c == "AppleGUIDPartitionScheme")
-                                || (want == "IOBlockStorageDevice" && c == "IOAHCIBlockStorageDevice")
-                        })
+                        .map(|e| e.conforms_to(&want))
                         .unwrap_or(false),
+                    KernelObject::IoUserClient(ref k_uc) => {
+                        let cls = k_uc.type_name();
+                        cls == want
+                            || matches!(
+                                want.as_str(),
+                                "IOUserClient" | "IOService" | "IORegistryEntry" | "OSObject"
+                            )
+                            || rio_kit::builtin_superclasses(cls).contains(&want.as_str())
+                    }
                     KernelObject::IoIterator(_) => {
                         matches!(want.as_str(), "IOIterator" | "IORegistryIterator" | "OSObject")
                     }
@@ -429,7 +436,12 @@ impl IokitMigServer {
             // `2810`: `io_registry_entry_get_name` & `2843`: `io_registry_entry_get_name_in_plane`
             2810 | 2843 => (|| {
                 let entry = lookup_registry_entry(task, req_hdr.msgh_remote_port)?;
-                Ok(encode_mig_cstring_reply(req_hdr, entry.name(), 128))
+                let base_name = entry
+                    .name()
+                    .split_once('@')
+                    .map(|(n, _)| n)
+                    .unwrap_or_else(|| entry.name());
+                Ok(encode_mig_cstring_reply(req_hdr, base_name, 128))
             })(),
 
             // `2811`: `io_registry_entry_get_properties` (XML OOL)
@@ -637,15 +649,22 @@ impl IokitMigServer {
                 } else {
                     String::new()
                 };
-                let sup = match cls.as_str() {
-                    "IOMedia" | "IOBlockStorageDriver" | "IOPartitionScheme" => "IOStorage",
-                    "AppleGUIDPartitionScheme" => "IOPartitionScheme",
-                    "IOStorage" | "IOBlockStorageDevice" | "IOPCIDevice" | "IOSurfaceRoot"
-                    | "IODTNVRAM" => "IOService",
-                    "IOService" => "IORegistryEntry",
-                    "IORegistryEntry" | "IOIterator" => "OSObject",
-                    "" => "IOService",
-                    _ => "IOService",
+                let direct_sup = lookup_registry_entry(task, req_hdr.msgh_remote_port)
+                    .ok()
+                    .and_then(|entry| {
+                        if cls.is_empty() || entry.class_name() == cls {
+                            Some(entry.superclass_name())
+                        } else {
+                            None
+                        }
+                    });
+                let sup = if let Some(s) = direct_sup {
+                    s
+                } else if !cls.is_empty() {
+                    find_superclass_in_registry(self.registry.root(), &cls)
+                        .unwrap_or_else(|| rio_kit::builtin_superclass_name(&cls))
+                } else {
+                    "IOService"
                 };
                 Ok(encode_mig_cstring_reply(req_hdr, sup, 128))
             })(),

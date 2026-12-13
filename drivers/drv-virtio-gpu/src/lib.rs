@@ -10,8 +10,13 @@ extern crate alloc;
 pub mod consts;
 pub mod edid;
 pub mod hw;
+pub mod iographics_bridge;
 pub use consts::*;
 pub use hw::{VirtioGpuController, VirtioGpuDriver, VirtioGpuTelemetry};
+pub use iographics_bridge::{
+    register_virtio_iographics_stack, PublishedVirtioGraphics, VirtioAcceleratorBackend,
+    VirtioFramebufferBackend,
+};
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -411,6 +416,14 @@ impl IoSurfaceRootService {
 
     pub fn bind_virtio_gpu(&self, gpu: Arc<VirtioGpuController>) {
         *self.inner.bound_gpu.lock() = Some(gpu);
+    }
+
+    pub fn surface_phys_frames(&self, surface_id: u32) -> Option<(Vec<u64>, usize)> {
+        self.inner
+            .surfaces
+            .lock()
+            .get(&surface_id)
+            .map(|ent| (ent.phys_addrs.clone(), ent.alloc_bytes))
     }
 
     pub fn fill_surface_solid_bgra(&self, surface_id: u32, bgra_pixel: u32) -> Result<(), KernReturn> {
