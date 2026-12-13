@@ -10,6 +10,28 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_UNASSIGNED_MMIO_PHYS: AtomicU64 = AtomicU64::new(0xFA00_0000);
+
+fn alloc_unassigned_pci_mmio(size: u64) -> u64 {
+    let step = size.max(0x1_0000).next_power_of_two();
+    let mask = step - 1;
+    let mut cur = NEXT_UNASSIGNED_MMIO_PHYS.load(Ordering::Relaxed);
+    loop {
+        let aligned = (cur + mask) & !mask;
+        let next = aligned + step;
+        match NEXT_UNASSIGNED_MMIO_PHYS.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return aligned,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 use rio_kit::{Bus, BusManager, Driver, IoRegistry};
 use rxnu_hal::io::IoMem;
@@ -463,10 +485,6 @@ fn probe_type0_bars(fn_cfg: &IoMem) -> Result<[Option<PciBar>; 6], HalError> {
     while idx < 6 {
         let reg_off = 0x10 + idx * 4;
         let orig_low = fn_cfg.read_u32(reg_off)?;
-        if orig_low == 0 {
-            idx += 1;
-            continue;
-        }
         if (orig_low & 0x1) != 0 {
             idx += 1;
             continue;
@@ -480,14 +498,26 @@ fn probe_type0_bars(fn_cfg: &IoMem) -> Result<[Option<PciBar>; 6], HalError> {
             let orig_high = fn_cfg.read_u32(reg_off + 4)?;
             fn_cfg.write_u32(reg_off, 0xFFFF_FFFF)?;
             fn_cfg.write_u32(reg_off + 4, 0xFFFF_FFFF)?;
-            let mask_low = fn_cfg.read_u32(reg_off)? & !0xFu32;
+            let raw_mask_low = fn_cfg.read_u32(reg_off)?;
             let mask_high = fn_cfg.read_u32(reg_off + 4)?;
-            fn_cfg.write_u32(reg_off, orig_low)?;
-            fn_cfg.write_u32(reg_off + 4, orig_high)?;
-
-            let phys = ((orig_high as u64) << 32) | ((orig_low & !0xFu32) as u64);
+            if raw_mask_low == 0 && mask_high == 0 {
+                fn_cfg.write_u32(reg_off, orig_low)?;
+                fn_cfg.write_u32(reg_off + 4, orig_high)?;
+                idx += 2;
+                continue;
+            }
+            let mask_low = raw_mask_low & !0xFu32;
             let combined_mask = ((mask_high as u64) << 32) | (mask_low as u64);
             let size = (!combined_mask).wrapping_add(1);
+            let mut phys = ((orig_high as u64) << 32) | ((orig_low & !0xFu32) as u64);
+            if phys == 0 && size > 0 {
+                phys = alloc_unassigned_pci_mmio(size);
+                fn_cfg.write_u32(reg_off, (phys as u32) | (orig_low & 0xFu32))?;
+                fn_cfg.write_u32(reg_off + 4, (phys >> 32) as u32)?;
+            } else {
+                fn_cfg.write_u32(reg_off, orig_low)?;
+                fn_cfg.write_u32(reg_off + 4, orig_high)?;
+            }
             if phys != 0 && size > 0 {
                 bars[idx] = Some(PciBar {
                     index: idx as u8,
@@ -500,11 +530,21 @@ fn probe_type0_bars(fn_cfg: &IoMem) -> Result<[Option<PciBar>; 6], HalError> {
             idx += 2;
         } else {
             fn_cfg.write_u32(reg_off, 0xFFFF_FFFF)?;
-            let mask_low = fn_cfg.read_u32(reg_off)? & !0xFu32;
-            fn_cfg.write_u32(reg_off, orig_low)?;
-
-            let phys = (orig_low & !0xFu32) as u64;
-            let size = ((!mask_low).wrapping_add(1)) as u64;
+            let raw_mask_low = fn_cfg.read_u32(reg_off)?;
+            if raw_mask_low == 0 || (raw_mask_low & 0x1) != 0 {
+                fn_cfg.write_u32(reg_off, orig_low)?;
+                idx += 1;
+                continue;
+            }
+            let mask_low = raw_mask_low & !0xFu32;
+            let size = if mask_low != 0 { ((!mask_low).wrapping_add(1)) as u64 } else { 16 };
+            let mut phys = (orig_low & !0xFu32) as u64;
+            if phys == 0 && size > 0 {
+                phys = alloc_unassigned_pci_mmio(size);
+                fn_cfg.write_u32(reg_off, (phys as u32) | (orig_low & 0xFu32))?;
+            } else {
+                fn_cfg.write_u32(reg_off, orig_low)?;
+            }
             if phys != 0 && size > 0 {
                 bars[idx] = Some(PciBar {
                     index: idx as u8,
