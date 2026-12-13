@@ -1,0 +1,6 @@
+[package]
+name = "bin-ohcictl"
+version = "23.4.0"
+edition = "2021"
+
+[dependencies]
