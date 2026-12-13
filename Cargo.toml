@@ -22,6 +22,8 @@ members = [
     "drivers/bus-pcie",
     "drivers/bus-xhci",
     "drivers/drv-usb-storage",
+    "drivers/drv-iographics",
+    "drivers/drv-intel-gpu",
     "drivers/drv-gop-fb",
     "drivers/drv-virtio-gpu",
     "drivers/drv-virtio-rng",

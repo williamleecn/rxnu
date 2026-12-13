@@ -8,6 +8,12 @@
 
 extern crate alloc;
 
+pub mod iographics_bridge;
+pub mod iographics_consts;
+pub use iographics_bridge::{
+    register_gop_iographics_framebuffer, GopCursorSnapshot, GopFramebufferBackend,
+};
+
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;

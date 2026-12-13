@@ -1,10 +1,18 @@
 //! Darwin Mach & IOKit MIG Routine Identifiers.
 
+pub const MIG_IOKIT_OBJECT_CONFORMS_TO: i32 = 2801;
 pub const MIG_IOKIT_ITERATOR_NEXT: i32 = 2802;
 pub const MIG_IOKIT_ITERATOR_RESET: i32 = 2803;
 pub const MIG_IOKIT_GET_MATCHING_SERVICES: i32 = 2804;
+pub const MIG_IOKIT_SERVICE_OPEN: i32 = 2815;
 pub const MIG_IOKIT_SERVICE_CLOSE: i32 = 2816;
+pub const MIG_IOKIT_CONNECT_GET_SERVICE: i32 = 2817;
+pub const MIG_IOKIT_CONNECT_ADD_CLIENT: i32 = 2820;
+pub const MIG_IOKIT_CONNECT_SET_PROPERTIES: i32 = 2821;
+pub const MIG_IOKIT_REGISTRY_ENTRY_SET_PROPERTIES: i32 = 2828;
+pub const MIG_IOKIT_REGISTRY_ENTRY_GET_PARENT_ENTRY: i32 = 2840;
 pub const MIG_IOKIT_GET_MATCHING_SERVICES_OOL: i32 = 2857;
+pub const MIG_IOKIT_OBJECT_GET_SUPERCLASS: i32 = 2860;
 pub const MIG_IOKIT_SERVICE_OPEN_EXTENDED: i32 = 2862;
 pub const MIG_IOKIT_CONNECT_MAP_MEMORY_INTO_TASK: i32 = 2863;
 pub const MIG_IOKIT_CONNECT_UNMAP_MEMORY_FROM_TASK: i32 = 2864;
@@ -84,3 +92,16 @@ pub const MIG_MACH_VM_PURGABLE_CONTROL: i32 = 4818;
 
 pub const IO_STRUCT_INBAND_MAX: usize = 4096;
 pub const IO_SCALAR_INBAND_MAX: usize = 16;
+
+/// Trailing payload lengths after `memory_type`/`notification_type` distinguishing
+/// Apple `#pragma pack(4)` wire layouts from legacy 8-byte-padded request packets.
+pub(crate) const MIG_2863_TAIL_PACKED_BYTES: usize = 20;
+pub(crate) const MIG_2863_TAIL_PADDED_BYTES: usize = 24;
+pub(crate) const MIG_2864_TAIL_PACKED_BYTES: usize = 8;
+pub(crate) const MIG_2864_TAIL_PADDED_BYTES: usize = 12;
+pub(crate) const MIG_2867_TAIL_PACKED_BYTES: usize = 8;
+pub(crate) const MIG_2867_TAIL_PADDED_BYTES: usize = 12;
+pub(crate) const MIG_2863_REPLY_PACKED_BYTES: usize = 52;
+pub(crate) const MIG_2863_REPLY_PADDED_BYTES: usize = 56;
+pub(crate) const MIG_2871_REPLY_PACKED_BYTES: usize = 44;
+pub(crate) const MIG_2871_REPLY_PADDED_BYTES: usize = 48;

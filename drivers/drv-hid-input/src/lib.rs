@@ -21,7 +21,8 @@ use bus_pcie::{
     VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use rio_kit::{Driver, ServiceInstance};
+use drv_iographics::{IoGBounds, IoHidSystemService};
+use rio_kit::{Driver, ServiceInstance, TaskCredentials, UserClient};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
 use rxnu_hal::sync::{IrqSpinLock, Revocable};
@@ -90,6 +91,7 @@ pub struct HidEventQueue {
     abs_max_x: AtomicU32,
     abs_max_y: AtomicU32,
     cursor_hook: IrqSpinLock<Option<CursorMoveCallback>>,
+    hid_system: IrqSpinLock<Option<Arc<IoHidSystemService>>>,
 }
 
 impl HidEventQueue {
@@ -104,7 +106,29 @@ impl HidEventQueue {
             abs_max_x: AtomicU32::new(VIRTIO_TABLET_DEFAULT_ABS_MAX as u32),
             abs_max_y: AtomicU32::new(VIRTIO_TABLET_DEFAULT_ABS_MAX as u32),
             cursor_hook: IrqSpinLock::new(None),
+            hid_system: IrqSpinLock::new(None),
         })
+    }
+
+    /// Attaches the canonical `drv_iographics::IoHidSystemService` so all VirtIO evdev events,
+    /// screen bounds, and tablet axis ranges mirror into `EvGlobals` and `IOHIDUserClient`.
+    pub fn attach_hid_system(&self, svc: Arc<IoHidSystemService>) {
+        let w = self.screen_w.load(Ordering::Acquire).min(i16::MAX as u32) as i16;
+        let h = self.screen_h.load(Ordering::Acquire).min(i16::MAX as u32) as i16;
+        let abs_x = self.abs_max_x.load(Ordering::Acquire).min(i32::MAX as u32) as i32;
+        let abs_y = self.abs_max_y.load(Ordering::Acquire).min(i32::MAX as u32) as i32;
+        svc.set_cursor_bounds(IoGBounds {
+            minx: 0,
+            maxx: w,
+            miny: 0,
+            maxy: h,
+        });
+        svc.set_abs_range(abs_x, abs_y);
+        *self.hid_system.lock() = Some(svc);
+    }
+
+    pub fn attached_hid_system(&self) -> Option<Arc<IoHidSystemService>> {
+        self.hid_system.lock().clone()
     }
 
     pub fn configure_screen_bounds(&self, width: u32, height: u32) {
@@ -112,6 +136,14 @@ impl HidEventQueue {
         let h = height.max(1);
         self.screen_w.store(w, Ordering::Release);
         self.screen_h.store(h, Ordering::Release);
+        if let Some(svc) = self.hid_system.lock().clone() {
+            svc.set_cursor_bounds(IoGBounds {
+                minx: 0,
+                maxx: w.min(i16::MAX as u32) as i16,
+                miny: 0,
+                maxy: h.min(i16::MAX as u32) as i16,
+            });
+        }
     }
 
     pub fn configure_tablet_abs_max(&self, max_x: u32, max_y: u32) {
@@ -120,6 +152,11 @@ impl HidEventQueue {
         }
         if max_y > 0 {
             self.abs_max_y.store(max_y, Ordering::Release);
+        }
+        if let Some(svc) = self.hid_system.lock().clone() {
+            let cur_x = self.abs_max_x.load(Ordering::Acquire).min(i32::MAX as u32) as i32;
+            let cur_y = self.abs_max_y.load(Ordering::Acquire).min(i32::MAX as u32) as i32;
+            svc.set_abs_range(cur_x, cur_y);
         }
     }
 
@@ -175,16 +212,21 @@ impl HidEventQueue {
             _ => {}
         }
 
+        let ts = monotonic_ns();
         {
             let mut g = self.events.lock();
             if g.len() < 256 {
                 g.push_back(HidEventWire {
-                    timestamp_ns: monotonic_ns(),
+                    timestamp_ns: ts,
                     ev_type,
                     code,
                     value,
                 });
             }
+        }
+
+        if let Some(svc) = self.hid_system.lock().clone() {
+            svc.post_evdev_event(ev_type, code, value, ts);
         }
 
         if moved || (ev_type == HID_EV_SYN && code == 0) {
@@ -339,6 +381,25 @@ impl ServiceInstance for VirtioHidDevice {
             "EventsDelivered",
             OsValue::u64(self.events_delivered.load(Ordering::Acquire)),
         );
+    }
+
+    fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        let Some(svc) = self.queue.attached_hid_system() else {
+            return Err(KernReturn::IoUnsupported);
+        };
+        svc.set_properties(creds, props)
+    }
+
+    fn new_user_client(
+        &self,
+        creds: &TaskCredentials,
+        connect_type: u32,
+        init_props: Option<&OsValue>,
+    ) -> Result<Arc<dyn UserClient>, KernReturn> {
+        let Some(svc) = self.queue.attached_hid_system() else {
+            return Err(KernReturn::IoUnsupported);
+        };
+        svc.new_user_client(creds, connect_type, init_props)
     }
 }
 

@@ -21,6 +21,8 @@ bench = false
 [dependencies]
 bus-pcie = { path = "../../drivers/bus-pcie" }
 bus-xhci = { path = "../../drivers/bus-xhci" }
+drv-iographics = { path = "../../drivers/drv-iographics" }
+drv-intel-gpu = { path = "../../drivers/drv-intel-gpu" }
 drv-gop-fb = { path = "../../drivers/drv-gop-fb" }
 drv-virtio-gpu = { path = "../../drivers/drv-virtio-gpu" }
 drv-virtio-rng = { path = "../../drivers/drv-virtio-rng" }

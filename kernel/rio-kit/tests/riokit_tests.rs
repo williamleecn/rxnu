@@ -1,9 +1,85 @@
 #![forbid(unsafe_code)]
 
-use rio_kit::*;
-use rxnu_osserialize::{OsValue, PropMap};
+extern crate alloc;
 
-use rxnu_osserialize::decode_auto;
+use alloc::sync::Arc;
+use alloc::vec;
+use rio_kit::*;
+use rxnu_mach::KernReturn;
+use rxnu_osserialize::{decode_auto, OsValue, PropMap};
+
+struct MockIntelFb;
+impl ServiceInstance for MockIntelFb {
+    fn class_name(&self) -> &'static str {
+        "AppleIntelFramebuffer"
+    }
+    fn superclasses(&self) -> &'static [&'static str] {
+        &["IOFramebuffer", "IOGraphicsDevice", "IOService"]
+    }
+}
+
+struct MockDisplayConnect;
+impl ServiceInstance for MockDisplayConnect {
+    fn class_name(&self) -> &'static str {
+        "IODisplayConnect"
+    }
+}
+
+struct MockAppleDisplay;
+impl ServiceInstance for MockAppleDisplay {
+    fn class_name(&self) -> &'static str {
+        "AppleDisplay"
+    }
+    fn superclasses(&self) -> &'static [&'static str] {
+        &["IODisplay", "IOService"]
+    }
+}
+
+struct MockIntelAccel;
+impl ServiceInstance for MockIntelAccel {
+    fn class_name(&self) -> &'static str {
+        "IntelAccelerator"
+    }
+    fn superclasses(&self) -> &'static [&'static str] {
+        &["IOGraphicsAccelerator2", "IOAccelerator2", "IOAccelerator", "IOService"]
+    }
+}
+
+struct MockHidDriver;
+impl ServiceInstance for MockHidDriver {
+    fn class_name(&self) -> &'static str {
+        "RXNUHidKeyboardDriver"
+    }
+    fn superclasses(&self) -> &'static [&'static str] {
+        &["IOHIDEventService", "IOService"]
+    }
+}
+
+struct MockWcUserClient;
+impl UserClient for MockWcUserClient {
+    fn client_class_name(&self) -> &'static str {
+        "MockWcUserClient"
+    }
+    fn method_table(&self) -> &'static [MethodSpec] {
+        &[]
+    }
+    fn call_sync(&self, _selector: u32, _args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
+        Ok(())
+    }
+    fn client_memory_for_type(
+        &self,
+        _memory_type: u32,
+        _flags: u32,
+    ) -> Result<SharedMemGrant, KernReturn> {
+        Ok(SharedMemGrant {
+            phys_frames: vec![0x8000_0000, 0x8000_1000],
+            writable: true,
+        })
+    }
+    fn client_memory_attrs(&self, _memory_type: u32) -> (MemCacheMode, usize, usize) {
+        (MemCacheMode::WriteCombining, 128, 4096)
+    }
+}
 
 #[test]
 fn test_ioregistry_pci_matching() {
@@ -22,4 +98,83 @@ fn test_ioregistry_pci_matching() {
     let it = reg.find_matching_services(&m);
     assert_eq!(it.len(), 1);
     assert_eq!(it.next().unwrap().name(), "pci8086,2922@1f,2");
+}
+
+#[test]
+fn test_class_inheritance_conforms_to_subtree_and_resources() {
+    let reg = IoRegistry::new();
+    assert!(!reg.has_resource("WindowServer"));
+    reg.publish_resource("WindowServer");
+    assert!(reg.has_resource("WindowServer"));
+
+    let mut pci_props = PropMap::new();
+    pci_props.insert("vendor-id", OsValue::u32(0x8086));
+    pci_props.insert("device-id", OsValue::u32(0x5912));
+    let igpu = RegistryEntry::new("IGPU@2", "IOPCIDevice", pci_props);
+    RegistryEntry::attach_child(reg.root(), Arc::clone(&igpu));
+
+    // Attach multi-child subtree: IOPCIDevice -> AppleIntelFramebuffer@0 -> IODisplayConnect -> AppleDisplay
+    // and IOPCIDevice -> IntelAccelerator
+    let fb = igpu.publish_named_child(
+        "AppleIntelFramebuffer@0",
+        "com.apple.driver.AppleIntelKBLGraphicsFramebuffer",
+        Arc::new(MockIntelFb),
+    );
+    fb.set_property("IOFBDependentIndex", OsValue::u32(0));
+    let conn = fb.publish_child(Arc::new(MockDisplayConnect));
+    let disp = conn.publish_child(Arc::new(MockAppleDisplay));
+    let accel = igpu.publish_child(Arc::new(MockIntelAccel));
+    let hid = reg.root().publish_child(Arc::new(MockHidDriver));
+
+    assert_eq!(fb.superclass_name(), "IOFramebuffer");
+    assert!(fb.conforms_to("AppleIntelFramebuffer"));
+    assert!(fb.conforms_to("IOFramebuffer"));
+    assert!(fb.conforms_to("IOGraphicsDevice"));
+    assert!(fb.conforms_to("IOService"));
+    assert!(!fb.conforms_to("IOAccelerator"));
+    assert_eq!(fb.parent().unwrap().entry_id(), igpu.entry_id());
+    assert_eq!(
+        fb.snapshot_properties().get("IOFBDependentIndex"),
+        Some(&OsValue::u32(0))
+    );
+
+    assert_eq!(disp.superclass_name(), "IODisplay");
+    assert!(disp.conforms_to("IODisplay"));
+    assert_eq!(disp.parent().unwrap().entry_id(), conn.entry_id());
+
+    assert_eq!(accel.superclass_name(), "IOGraphicsAccelerator2");
+    assert!(accel.conforms_to("IOGraphicsAccelerator2"));
+    assert!(accel.conforms_to("IOAccelerator2"));
+    assert!(accel.conforms_to("IOAccelerator"));
+
+    assert!(hid.conforms_to("IOHIDEventService"));
+    assert_eq!(hid.superclass_name(), "IOHIDEventService");
+
+    // Verify `entry_matches_dict` uses `conforms_to` for superclass matching!
+    for (target_cls, expected_name) in [
+        ("IOFramebuffer", "AppleIntelFramebuffer@0"),
+        ("IODisplay", "AppleDisplay"),
+        ("IOGraphicsAccelerator2", "IntelAccelerator"),
+        ("IOAccelerator", "IntelAccelerator"),
+        ("IOHIDEventService", "RXNUHidKeyboardDriver"),
+    ] {
+        let mut dict = PropMap::new();
+        dict.insert("IOProviderClass", OsValue::sym(target_cls));
+        let it = reg.find_matching_services(&dict.into_os_value());
+        let found = it.next().expect("matching service must be found");
+        assert_eq!(found.name(), expected_name);
+    }
+
+    // Verify `SharedMemDescriptor` & `client_memory_attrs`
+    let uc = MockWcUserClient;
+    let desc = uc.client_memory_descriptor(0, 0).unwrap();
+    assert_eq!(desc.cache_mode, MemCacheMode::WriteCombining);
+    assert_eq!(desc.byte_offset, 128);
+    assert_eq!(desc.byte_len, 4096);
+    assert_eq!(desc.phys_frames, vec![0x8000_0000, 0x8000_1000]);
+
+    let uc_desc = SharedMemDescriptor::new_uc(vec![0x9000_0000], true, 0, 4096);
+    assert_eq!(uc_desc.cache_mode, MemCacheMode::Uncacheable);
+    let wb_desc = SharedMemDescriptor::new_wb(vec![0x1000], false, 0, 4096);
+    assert_eq!(wb_desc.cache_mode, MemCacheMode::WriteBack);
 }
