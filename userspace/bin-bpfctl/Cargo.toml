@@ -1,0 +1,6 @@
+[package]
+name = "bin-bpfctl"
+version = "24.2.0"
+edition = "2021"
+
+[dependencies]
