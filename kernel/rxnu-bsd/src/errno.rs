@@ -42,6 +42,7 @@ pub enum Errno {
     Enotsup = 45,
     Eafnosupport = 47,
     Eaddrinuse = 48,
+    Enetunreach = 51,
     Econnreset = 54,
     Eisconn = 56,
     Enotconn = 57,
