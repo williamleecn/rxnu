@@ -1,0 +1,6 @@
+[package]
+name = "bin-tulipctl"
+version = "27.4.0"
+edition = "2021"
+
+[dependencies]
