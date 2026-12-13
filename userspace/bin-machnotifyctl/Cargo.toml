@@ -1,0 +1,6 @@
+[package]
+name = "bin-machnotifyctl"
+version = "32.1.0"
+edition = "2021"
+
+[dependencies]
