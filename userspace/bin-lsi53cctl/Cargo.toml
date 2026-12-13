@@ -1,0 +1,6 @@
+[package]
+name = "bin-lsi53cctl"
+version = "30.4.0"
+edition = "2021"
+
+[dependencies]

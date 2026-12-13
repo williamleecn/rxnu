@@ -17,7 +17,7 @@ use drv_pci_megasas::{
     PciMegasasController, PciMegasasDriver, MEGASAS_DMA_IOVA_BASE, VTD_MEGASAS_DOMAIN_ID,
 };
 use rio_kit::{BusManager, IoRegistry};
-use rxnu_bsd::pci_megasas::register_pci_megasas_hw_hooks;
+use rxnu_bsd::pci_megasas::{register_pci_megasas_hw_hooks, MFI_STAT_OK};
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
@@ -32,7 +32,7 @@ fn prod_megasas_info() -> Option<(u32, u16, u8)> {
 
 fn prod_megasas_dcmd(opcode: u32) -> Option<u32> {
     let ctrl = PROD_MEGASAS_STATE.lock().clone()?;
-    ctrl.submit_dcmd_probe(opcode).ok()
+    ctrl.submit_dcmd_probe(opcode).ok().map(|_| MFI_STAT_OK)
 }
 
 #[allow(dead_code)]
