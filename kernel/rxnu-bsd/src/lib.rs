@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v37.0.0` 190-Milestone & 38-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v38.0.0` 195-Milestone & 39-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -211,7 +211,19 @@ pub mod pac_thread_state_v37_consts;
 pub mod pci_i82559c;
 pub mod pci_i82559c_consts;
 pub mod phase37_hub;
+pub mod iokit_workloop_gate;
+pub mod iokit_workloop_gate_consts;
+pub mod mach_kqueue_port_filt;
+pub mod mach_kqueue_port_filt_consts;
+pub mod net_tcp_bbr_v3;
+pub mod net_tcp_bbr_v3_consts;
+pub mod pci_mptsas;
+pub mod pci_mptsas_consts;
 pub mod phase38_hub;
+pub mod phase39_hub;
+pub mod test_tools_disk_consts;
+pub mod vm_map_seal_v38;
+pub mod vm_map_seal_v38_consts;
 pub mod zalloc_type_guard_v36;
 pub mod zalloc_type_guard_v36_consts;
 pub mod vm_footprint_jetsam;

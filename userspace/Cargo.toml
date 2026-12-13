@@ -152,6 +152,11 @@ members = [
     "bin-iomempoolctl",
     "bin-fxpctl",
     "bin-rxnu37ctl",
+    "bin-machknotectl",
+    "bin-bbrctl",
+    "bin-iocmdgatectl",
+    "bin-mptsasctl",
+    "bin-rxnu38ctl",
 ]
 
 [profile.release]

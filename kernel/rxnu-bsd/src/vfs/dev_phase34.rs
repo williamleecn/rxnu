@@ -88,6 +88,11 @@ pub(super) fn seed_all_phase_dev_nodes(g: &mut BTreeMap<String, VfsEntry>) {
         ("/dev/iomempool", VfsEntry::IoMemPoolDev),
         ("/dev/fxp0", VfsEntry::PciFxpDev),
         ("/dev/thstatepac", VfsEntry::ThStatePacDev),
+        ("/dev/machknote", VfsEntry::MachKnoteDev),
+        ("/dev/bbrpace", VfsEntry::BbrPaceDev),
+        ("/dev/iocommandgate", VfsEntry::IoCommandGateDev),
+        ("/dev/mptsas0", VfsEntry::PciMptsasDev),
+        ("/dev/vmmapseal", VfsEntry::VmMapSealDev),
     ] {
         g.insert(String::from(p), e);
     }
@@ -155,6 +160,11 @@ pub(super) fn is_phase_char_read_dev(entry: &VfsEntry) -> bool {
             | VfsEntry::IoMemPoolDev
             | VfsEntry::PciFxpDev
             | VfsEntry::ThStatePacDev
+            | VfsEntry::MachKnoteDev
+            | VfsEntry::BbrPaceDev
+            | VfsEntry::IoCommandGateDev
+            | VfsEntry::PciMptsasDev
+            | VfsEntry::VmMapSealDev
     )
 }
 
@@ -220,6 +230,11 @@ pub(super) fn read_phase_char_dev(
         VfsEntry::IoMemPoolDev => vfs.phase38.iokit_iomem_pool.read_at(offset, dst),
         VfsEntry::PciFxpDev => vfs.phase38.pci_i82559c.read_status_bytes(offset, dst),
         VfsEntry::ThStatePacDev => vfs.phase38.pac_thread_state_v37.read_at(offset, dst),
+        VfsEntry::MachKnoteDev => vfs.phase39.mach_kqueue_port_filt.read_at(offset, dst),
+        VfsEntry::BbrPaceDev => vfs.phase39.net_tcp_bbr_v3.read_at(offset, dst),
+        VfsEntry::IoCommandGateDev => vfs.phase39.iokit_workloop_gate.read_at(offset, dst),
+        VfsEntry::PciMptsasDev => vfs.phase39.pci_mptsas.read_status_bytes(offset, dst),
+        VfsEntry::VmMapSealDev => vfs.phase39.vm_map_seal_v38.read_at(offset, dst),
         _ => Err(Errno::Einval),
     }
 }
@@ -323,5 +338,25 @@ impl FdTable {
 
     pub fn is_thstatepac_dev_fd(&self, fd: i32) -> bool {
         self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::ThStatePacDev)).unwrap_or(false)
+    }
+
+    pub fn is_machknote_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::MachKnoteDev)).unwrap_or(false)
+    }
+
+    pub fn is_bbrpace_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::BbrPaceDev)).unwrap_or(false)
+    }
+
+    pub fn is_iocommandgate_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::IoCommandGateDev)).unwrap_or(false)
+    }
+
+    pub fn is_pci_mptsas_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciMptsasDev)).unwrap_or(false)
+    }
+
+    pub fn is_vmmapseal_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::VmMapSealDev)).unwrap_or(false)
     }
 }

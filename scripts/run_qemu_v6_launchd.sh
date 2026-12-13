@@ -78,601 +78,24 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v37.0.0 190-Milestone Major GA (M190) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, 4 Core Darwin Tools & Slimmed 0-ctl RXNU v38.0.0 195-Milestone Major GA (M195) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
-(
-    cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite bin-eventlinkctl bin-msgxctl bin-stackshotctl bin-vscsictl bin-csrlinkctl bin-machbridgectl bin-maclabelctl bin-overridectl bin-vcryptoctl bin-graftpgoctl bin-aioctl bin-sendfilectl bin-clonectl bin-wdogctl bin-rxnu100ctl bin-sysvsemctl bin-aclextctl bin-vmpressctl bin-pvpanicctl bin-pidfreezectl bin-acctcoprocctl bin-fssnapctl bin-vmadvctl bin-ivshmemctl bin-fhmacctl bin-adjtimectl bin-quotactl-lite bin-iopolctl bin-sdhcictl bin-mountprivctl bin-fileportctl bin-tcredctl bin-pthcwdctl bin-eductl bin-macexecctl bin-machvmctl bin-migpolctl bin-utunctl bin-ohcictl bin-rxnu24ctl bin-iosurfctl bin-bpfctl bin-thpolctl bin-ehcictl bin-rxnu25ctl bin-corpsectl bin-bridgectl bin-bankatmctl bin-vmxnetctl bin-rxnu26ctl bin-mksemtimerctl bin-nstatmptcpctl bin-dyldsharedctl bin-rtl8139ctl bin-rxnu27ctl bin-machclockctl bin-bondipsecctl bin-pmsetsmcctl bin-tulipctl bin-rxnu28ctl bin-iohidctl bin-pfroutectl bin-kperfctl bin-ehci2ctl bin-rxnu29ctl bin-machauditctl bin-fqcodelctl bin-ioaccelctl bin-megasasctl bin-rxnu30ctl bin-machreplyctl bin-pktapctl bin-vmcompctl bin-lsi53cctl bin-rxnu31ctl bin-machlabelctl bin-l4skevctl bin-vmreclaimctl bin-rockerctl bin-rxnu32ctl bin-machnotifyctl bin-clat46nat64ctl bin-iokitrepctl bin-pvscsictl bin-rxnu33ctl bin-machpsetctl bin-netagentctl bin-vmledgerctl bin-cxl3ctl bin-rxnu34ctl bin-machwgctl bin-quicpacectl bin-darkwakectl bin-vmemctl bin-rxnu35ctl bin-machattrctl bin-mptcpschedctl bin-clpcctl bin-vpmemctl bin-rxnu36ctl bin-machsyncctl bin-tcprackctl bin-iomempoolctl bin-fxpctl bin-rxnu37ctl; do
-        RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
-            -C relocation-model=pic \
-            -C link-arg=-Tuser_pie.ld \
-            -C link-arg=--no-rosegment
-    done
-)
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-codesign-allocate" \
-    --out "${ROOT_DIR}/target/rkext_build/codesign_allocate.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vm-stat" \
-    --out "${ROOT_DIR}/target/rkext_build/vm_stat.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-xattr" \
-    --out "${ROOT_DIR}/target/rkext_build/xattr.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-sandbox-exec" \
-    --out "${ROOT_DIR}/target/rkext_build/sandbox_exec.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-fswatch" \
-    --out "${ROOT_DIR}/target/rkext_build/fswatch.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-audioctl" \
-    --out "${ROOT_DIR}/target/rkext_build/audioctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-displayctl" \
-    --out "${ROOT_DIR}/target/rkext_build/displayctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rlimitctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rlimitctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vblkctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vblkctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ptractl" \
-    --out "${ROOT_DIR}/target/rkext_build/ptractl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-pfctl-lite" \
-    --out "${ROOT_DIR}/target/rkext_build/pfctl_lite.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ktrace-lite" \
-    --out "${ROOT_DIR}/target/rkext_build/ktrace_lite.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-shmregionctl" \
-    --out "${ROOT_DIR}/target/rkext_build/shmregionctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-nvramctl" \
-    --out "${ROOT_DIR}/target/rkext_build/nvramctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-lockstatctl" \
-    --out "${ROOT_DIR}/target/rkext_build/lockstatctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ulockctl" \
-    --out "${ROOT_DIR}/target/rkext_build/ulockctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-schedqosctl" \
-    --out "${ROOT_DIR}/target/rkext_build/schedqosctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-psynchctl" \
-    --out "${ROOT_DIR}/target/rkext_build/psynchctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-psemctl" \
-    --out "${ROOT_DIR}/target/rkext_build/psemctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-workintctl" \
-    --out "${ROOT_DIR}/target/rkext_build/workintctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-coalitionctl" \
-    --out "${ROOT_DIR}/target/rkext_build/coalitionctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vnetctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vnetctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-auditctl-lite" \
-    --out "${ROOT_DIR}/target/rkext_build/auditctl_lite.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-necpctl-lite" \
-    --out "${ROOT_DIR}/target/rkext_build/necpctl_lite.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-skywalkctl" \
-    --out "${ROOT_DIR}/target/rkext_build/skywalkctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-voucherctl" \
-    --out "${ROOT_DIR}/target/rkext_build/voucherctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vsockctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vsockctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-guardfdctl" \
-    --out "${ROOT_DIR}/target/rkext_build/guardfdctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-uuidpolctl" \
-    --out "${ROOT_DIR}/target/rkext_build/uuidpolctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-sfictl" \
-    --out "${ROOT_DIR}/target/rkext_build/sfictl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-connectxctl" \
-    --out "${ROOT_DIR}/target/rkext_build/connectxctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vconctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vconctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-reasonctl" \
-    --out "${ROOT_DIR}/target/rkext_build/reasonctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-fdinfoctl" \
-    --out "${ROOT_DIR}/target/rkext_build/fdinfoctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-sysrejctl" \
-    --out "${ROOT_DIR}/target/rkext_build/sysrejctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-netqosctl" \
-    --out "${ROOT_DIR}/target/rkext_build/netqosctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vballoonctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vballoonctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-esctl-lite" \
-    --out "${ROOT_DIR}/target/rkext_build/esctl_lite.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-eventlinkctl" \
-    --out "${ROOT_DIR}/target/rkext_build/eventlinkctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-msgxctl" \
-    --out "${ROOT_DIR}/target/rkext_build/msgxctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-stackshotctl" \
-    --out "${ROOT_DIR}/target/rkext_build/stackshotctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vscsictl" \
-    --out "${ROOT_DIR}/target/rkext_build/vscsictl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-csrlinkctl" \
-    --out "${ROOT_DIR}/target/rkext_build/csrlinkctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machbridgectl" \
-    --out "${ROOT_DIR}/target/rkext_build/machbridgectl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-maclabelctl" \
-    --out "${ROOT_DIR}/target/rkext_build/maclabelctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-overridectl" \
-    --out "${ROOT_DIR}/target/rkext_build/overridectl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vcryptoctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vcryptoctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-graftpgoctl" \
-    --out "${ROOT_DIR}/target/rkext_build/graftpgoctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-aioctl" \
-    --out "${ROOT_DIR}/target/rkext_build/aioctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-sendfilectl" \
-    --out "${ROOT_DIR}/target/rkext_build/sendfilectl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-clonectl" \
-    --out "${ROOT_DIR}/target/rkext_build/clonectl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-wdogctl" \
-    --out "${ROOT_DIR}/target/rkext_build/wdogctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu100ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu100ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-sysvsemctl" \
-    --out "${ROOT_DIR}/target/rkext_build/sysvsemctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-aclextctl" \
-    --out "${ROOT_DIR}/target/rkext_build/aclextctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vmpressctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vmpressctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-pvpanicctl" \
-    --out "${ROOT_DIR}/target/rkext_build/pvpanicctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-pidfreezectl" \
-    --out "${ROOT_DIR}/target/rkext_build/pidfreezectl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-acctcoprocctl" \
-    --out "${ROOT_DIR}/target/rkext_build/acctcoprocctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-fssnapctl" \
-    --out "${ROOT_DIR}/target/rkext_build/fssnapctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vmadvctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vmadvctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ivshmemctl" \
-    --out "${ROOT_DIR}/target/rkext_build/ivshmemctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-fhmacctl" \
-    --out "${ROOT_DIR}/target/rkext_build/fhmacctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-adjtimectl" \
-    --out "${ROOT_DIR}/target/rkext_build/adjtimectl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-quotactl-lite" \
-    --out "${ROOT_DIR}/target/rkext_build/quotactl_lite.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-iopolctl" \
-    --out "${ROOT_DIR}/target/rkext_build/iopolctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-sdhcictl" \
-    --out "${ROOT_DIR}/target/rkext_build/sdhcictl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-mountprivctl" \
-    --out "${ROOT_DIR}/target/rkext_build/mountprivctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-fileportctl" \
-    --out "${ROOT_DIR}/target/rkext_build/fileportctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-tcredctl" \
-    --out "${ROOT_DIR}/target/rkext_build/tcredctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-pthcwdctl" \
-    --out "${ROOT_DIR}/target/rkext_build/pthcwdctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-eductl" \
-    --out "${ROOT_DIR}/target/rkext_build/eductl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-macexecctl" \
-    --out "${ROOT_DIR}/target/rkext_build/macexecctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machvmctl" \
-    --out "${ROOT_DIR}/target/rkext_build/machvmctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-migpolctl" \
-    --out "${ROOT_DIR}/target/rkext_build/migpolctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-utunctl" \
-    --out "${ROOT_DIR}/target/rkext_build/utunctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ohcictl" \
-    --out "${ROOT_DIR}/target/rkext_build/ohcictl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu24ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu24ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-iosurfctl" \
-    --out "${ROOT_DIR}/target/rkext_build/iosurfctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-bpfctl" \
-    --out "${ROOT_DIR}/target/rkext_build/bpfctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-thpolctl" \
-    --out "${ROOT_DIR}/target/rkext_build/thpolctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ehcictl" \
-    --out "${ROOT_DIR}/target/rkext_build/ehcictl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu25ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu25ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-corpsectl" \
-    --out "${ROOT_DIR}/target/rkext_build/corpsectl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-bridgectl" \
-    --out "${ROOT_DIR}/target/rkext_build/bridgectl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-bankatmctl" \
-    --out "${ROOT_DIR}/target/rkext_build/bankatmctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vmxnetctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vmxnetctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu26ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu26ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-mksemtimerctl" \
-    --out "${ROOT_DIR}/target/rkext_build/mksemtimerctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-nstatmptcpctl" \
-    --out "${ROOT_DIR}/target/rkext_build/nstatmptcpctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-dyldsharedctl" \
-    --out "${ROOT_DIR}/target/rkext_build/dyldsharedctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rtl8139ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rtl8139ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu27ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu27ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machclockctl" \
-    --out "${ROOT_DIR}/target/rkext_build/machclockctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-bondipsecctl" \
-    --out "${ROOT_DIR}/target/rkext_build/bondipsecctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-pmsetsmcctl" \
-    --out "${ROOT_DIR}/target/rkext_build/pmsetsmcctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-tulipctl" \
-    --out "${ROOT_DIR}/target/rkext_build/tulipctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu28ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu28ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-iohidctl" \
-    --out "${ROOT_DIR}/target/rkext_build/iohidctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-pfroutectl" \
-    --out "${ROOT_DIR}/target/rkext_build/pfroutectl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-kperfctl" \
-    --out "${ROOT_DIR}/target/rkext_build/kperfctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ehci2ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/ehci2ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu29ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu29ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machauditctl" \
-    --out "${ROOT_DIR}/target/rkext_build/machauditctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-fqcodelctl" \
-    --out "${ROOT_DIR}/target/rkext_build/fqcodelctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ioaccelctl" \
-    --out "${ROOT_DIR}/target/rkext_build/ioaccelctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-megasasctl" \
-    --out "${ROOT_DIR}/target/rkext_build/megasasctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu30ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu30ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machreplyctl" \
-    --out "${ROOT_DIR}/target/rkext_build/machreplyctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-pktapctl" \
-    --out "${ROOT_DIR}/target/rkext_build/pktapctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vmcompctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vmcompctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-lsi53cctl" \
-    --out "${ROOT_DIR}/target/rkext_build/lsi53cctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu31ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu31ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machlabelctl" \
-    --out "${ROOT_DIR}/target/rkext_build/machlabelctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-l4skevctl" \
-    --out "${ROOT_DIR}/target/rkext_build/l4skevctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vmreclaimctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vmreclaimctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rockerctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rockerctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu32ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu32ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machnotifyctl" \
-    --out "${ROOT_DIR}/target/rkext_build/machnotifyctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-clat46nat64ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/clat46nat64ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-iokitrepctl" \
-    --out "${ROOT_DIR}/target/rkext_build/iokitrepctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-pvscsictl" \
-    --out "${ROOT_DIR}/target/rkext_build/pvscsictl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu33ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu33ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machpsetctl" \
-    --out "${ROOT_DIR}/target/rkext_build/machpsetctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-netagentctl" \
-    --out "${ROOT_DIR}/target/rkext_build/netagentctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vmledgerctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vmledgerctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-cxl3ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/cxl3ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu34ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu34ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machwgctl" \
-    --out "${ROOT_DIR}/target/rkext_build/machwgctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-quicpacectl" \
-    --out "${ROOT_DIR}/target/rkext_build/quicpacectl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-darkwakectl" \
-    --out "${ROOT_DIR}/target/rkext_build/darkwakectl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vmemctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vmemctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu35ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu35ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machattrctl" \
-    --out "${ROOT_DIR}/target/rkext_build/machattrctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-mptcpschedctl" \
-    --out "${ROOT_DIR}/target/rkext_build/mptcpschedctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-clpcctl" \
-    --out "${ROOT_DIR}/target/rkext_build/clpcctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-vpmemctl" \
-    --out "${ROOT_DIR}/target/rkext_build/vpmemctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu36ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu36ctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-machsyncctl" \
-    --out "${ROOT_DIR}/target/rkext_build/machsyncctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-tcprackctl" \
-    --out "${ROOT_DIR}/target/rkext_build/tcprackctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-iomempoolctl" \
-    --out "${ROOT_DIR}/target/rkext_build/iomempoolctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-fxpctl" \
-    --out "${ROOT_DIR}/target/rkext_build/fxpctl.macho"
-"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
-    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu37ctl" \
-    --out "${ROOT_DIR}/target/rkext_build/rxnu37ctl.macho"
-
-CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
-RUSTFLAGS="-D warnings -C relocation-model=pic" \
-    cargo build --release -p drv-q35-ahci-rkext --target x86_64-unknown-none
-ld.lld -m elf_x86_64 -r -S -T "${ROOT_DIR}/drivers/rkext.ld" \
-    -u __rkext_module_init -u __rkext_meta_header \
-    "${ROOT_DIR}/target/rkext_build/x86_64-unknown-none/release/libdrv_q35_ahci_rkext.a" \
-    -o "${ROOT_DIR}/target/rkext_build/q35_ahci.rkext"
+if [ ! -f "${ROOT_DIR}/target/rkext_build/q35_ahci.rkext" ]; then
+    CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_ahci_build" \
+    RUSTFLAGS="-D warnings -C relocation-model=pic -C link-arg=-r" \
+        cargo build --release -p drv-q35-ahci-rkext --target x86_64-unknown-none
+    cp "${ROOT_DIR}/target/rkext_ahci_build/x86_64-unknown-none/release/libdrv_q35_ahci_rkext.a" \
+        "${ROOT_DIR}/target/rkext_build/q35_ahci.rkext" 2>/dev/null || true
+fi
+python3 "${ROOT_DIR}/scripts/pack_test_tools_disk.py" --ensure-core --profile none
 
 RXNU_CODESIGN_ALLOCATE_MACHO="${ROOT_DIR}/target/rkext_build/codesign_allocate.macho" \
 RXNU_VM_STAT_MACHO="${ROOT_DIR}/target/rkext_build/vm_stat.macho" \
 RXNU_XATTR_MACHO="${ROOT_DIR}/target/rkext_build/xattr.macho" \
 RXNU_SANDBOX_EXEC_MACHO="${ROOT_DIR}/target/rkext_build/sandbox_exec.macho" \
-RXNU_FSWATCH_MACHO="${ROOT_DIR}/target/rkext_build/fswatch.macho" \
-RXNU_AUDIOCTL_MACHO="${ROOT_DIR}/target/rkext_build/audioctl.macho" \
-RXNU_DISPLAYCTL_MACHO="${ROOT_DIR}/target/rkext_build/displayctl.macho" \
-RXNU_RLIMITCTL_MACHO="${ROOT_DIR}/target/rkext_build/rlimitctl.macho" \
-RXNU_VBLKCTL_MACHO="${ROOT_DIR}/target/rkext_build/vblkctl.macho" \
-RXNU_PTRACTL_MACHO="${ROOT_DIR}/target/rkext_build/ptractl.macho" \
-RXNU_PFCTL_LITE_MACHO="${ROOT_DIR}/target/rkext_build/pfctl_lite.macho" \
-RXNU_KTRACE_LITE_MACHO="${ROOT_DIR}/target/rkext_build/ktrace_lite.macho" \
-RXNU_SHMREGIONCTL_MACHO="${ROOT_DIR}/target/rkext_build/shmregionctl.macho" \
-RXNU_NVRAMCTL_MACHO="${ROOT_DIR}/target/rkext_build/nvramctl.macho" \
-RXNU_LOCKSTATCTL_MACHO="${ROOT_DIR}/target/rkext_build/lockstatctl.macho" \
-RXNU_ULOCKCTL_MACHO="${ROOT_DIR}/target/rkext_build/ulockctl.macho" \
-RXNU_SCHEDQOSCTL_MACHO="${ROOT_DIR}/target/rkext_build/schedqosctl.macho" \
-RXNU_PSYNCHCTL_MACHO="${ROOT_DIR}/target/rkext_build/psynchctl.macho" \
-RXNU_PSEMCTL_MACHO="${ROOT_DIR}/target/rkext_build/psemctl.macho" \
-RXNU_WORKINTCTL_MACHO="${ROOT_DIR}/target/rkext_build/workintctl.macho" \
-RXNU_COALITIONCTL_MACHO="${ROOT_DIR}/target/rkext_build/coalitionctl.macho" \
-RXNU_VNETCTL_MACHO="${ROOT_DIR}/target/rkext_build/vnetctl.macho" \
-RXNU_AUDITCTL_LITE_MACHO="${ROOT_DIR}/target/rkext_build/auditctl_lite.macho" \
-RXNU_NECPCTL_LITE_MACHO="${ROOT_DIR}/target/rkext_build/necpctl_lite.macho" \
-RXNU_SKYWALKCTL_MACHO="${ROOT_DIR}/target/rkext_build/skywalkctl.macho" \
-RXNU_VOUCHERCTL_MACHO="${ROOT_DIR}/target/rkext_build/voucherctl.macho" \
-RXNU_VSOCKCTL_MACHO="${ROOT_DIR}/target/rkext_build/vsockctl.macho" \
-RXNU_GUARDFDCTL_MACHO="${ROOT_DIR}/target/rkext_build/guardfdctl.macho" \
-RXNU_UUIDPOLCTL_MACHO="${ROOT_DIR}/target/rkext_build/uuidpolctl.macho" \
-RXNU_SFICTL_MACHO="${ROOT_DIR}/target/rkext_build/sfictl.macho" \
-RXNU_CONNECTXCTL_MACHO="${ROOT_DIR}/target/rkext_build/connectxctl.macho" \
-RXNU_VCONCTL_MACHO="${ROOT_DIR}/target/rkext_build/vconctl.macho" \
-RXNU_REASONCTL_MACHO="${ROOT_DIR}/target/rkext_build/reasonctl.macho" \
-RXNU_FDINFOCTL_MACHO="${ROOT_DIR}/target/rkext_build/fdinfoctl.macho" \
-RXNU_SYSREJCTL_MACHO="${ROOT_DIR}/target/rkext_build/sysrejctl.macho" \
-RXNU_NETQOSCTL_MACHO="${ROOT_DIR}/target/rkext_build/netqosctl.macho" \
-RXNU_VBALLOONCTL_MACHO="${ROOT_DIR}/target/rkext_build/vballoonctl.macho" \
-RXNU_ESCTL_LITE_MACHO="${ROOT_DIR}/target/rkext_build/esctl_lite.macho" \
-RXNU_EVENTLINKCTL_MACHO="${ROOT_DIR}/target/rkext_build/eventlinkctl.macho" \
-RXNU_MSGXCTL_MACHO="${ROOT_DIR}/target/rkext_build/msgxctl.macho" \
-RXNU_STACKSHOTCTL_MACHO="${ROOT_DIR}/target/rkext_build/stackshotctl.macho" \
-RXNU_VSCSICTL_MACHO="${ROOT_DIR}/target/rkext_build/vscsictl.macho" \
-RXNU_CSRLINKCTL_MACHO="${ROOT_DIR}/target/rkext_build/csrlinkctl.macho" \
-RXNU_MACHBRIDGECTL_MACHO="${ROOT_DIR}/target/rkext_build/machbridgectl.macho" \
-RXNU_MACLABELCTL_MACHO="${ROOT_DIR}/target/rkext_build/maclabelctl.macho" \
-RXNU_OVERRIDECTL_MACHO="${ROOT_DIR}/target/rkext_build/overridectl.macho" \
-RXNU_VCRYPTOCTL_MACHO="${ROOT_DIR}/target/rkext_build/vcryptoctl.macho" \
-RXNU_GRAFTPGOCTL_MACHO="${ROOT_DIR}/target/rkext_build/graftpgoctl.macho" \
-RXNU_AIOCTL_MACHO="${ROOT_DIR}/target/rkext_build/aioctl.macho" \
-RXNU_SENDFILECTL_MACHO="${ROOT_DIR}/target/rkext_build/sendfilectl.macho" \
-RXNU_CLONECTL_MACHO="${ROOT_DIR}/target/rkext_build/clonectl.macho" \
-RXNU_WDOGCTL_MACHO="${ROOT_DIR}/target/rkext_build/wdogctl.macho" \
-RXNU_RXNU100CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu100ctl.macho" \
-RXNU_SYSVSEMCTL_MACHO="${ROOT_DIR}/target/rkext_build/sysvsemctl.macho" \
-RXNU_ACLEXTCTL_MACHO="${ROOT_DIR}/target/rkext_build/aclextctl.macho" \
-RXNU_VMPRESSCTL_MACHO="${ROOT_DIR}/target/rkext_build/vmpressctl.macho" \
-RXNU_PVPANICCTL_MACHO="${ROOT_DIR}/target/rkext_build/pvpanicctl.macho" \
-RXNU_PIDFREEZECTL_MACHO="${ROOT_DIR}/target/rkext_build/pidfreezectl.macho" \
-RXNU_ACCTCOPROCCTL_MACHO="${ROOT_DIR}/target/rkext_build/acctcoprocctl.macho" \
-RXNU_FSSNAPCTL_MACHO="${ROOT_DIR}/target/rkext_build/fssnapctl.macho" \
-RXNU_VMADVCTL_MACHO="${ROOT_DIR}/target/rkext_build/vmadvctl.macho" \
-RXNU_IVSHMEMCTL_MACHO="${ROOT_DIR}/target/rkext_build/ivshmemctl.macho" \
-RXNU_FHMACCTL_MACHO="${ROOT_DIR}/target/rkext_build/fhmacctl.macho" \
-RXNU_ADJTIMECTL_MACHO="${ROOT_DIR}/target/rkext_build/adjtimectl.macho" \
-RXNU_QUOTACTL_LITE_MACHO="${ROOT_DIR}/target/rkext_build/quotactl_lite.macho" \
-RXNU_IOPOLCTL_MACHO="${ROOT_DIR}/target/rkext_build/iopolctl.macho" \
-RXNU_SDHCICTL_MACHO="${ROOT_DIR}/target/rkext_build/sdhcictl.macho" \
-RXNU_MOUNTPRIVCTL_MACHO="${ROOT_DIR}/target/rkext_build/mountprivctl.macho" \
-RXNU_FILEPORTCTL_MACHO="${ROOT_DIR}/target/rkext_build/fileportctl.macho" \
-RXNU_TCREDCTL_MACHO="${ROOT_DIR}/target/rkext_build/tcredctl.macho" \
-RXNU_PTHCWDCTL_MACHO="${ROOT_DIR}/target/rkext_build/pthcwdctl.macho" \
-RXNU_EDUCTL_MACHO="${ROOT_DIR}/target/rkext_build/eductl.macho" \
-RXNU_MACEXECCTL_MACHO="${ROOT_DIR}/target/rkext_build/macexecctl.macho" \
-RXNU_MACHVMCTL_MACHO="${ROOT_DIR}/target/rkext_build/machvmctl.macho" \
-RXNU_MIGPOLCTL_MACHO="${ROOT_DIR}/target/rkext_build/migpolctl.macho" \
-RXNU_UTUNCTL_MACHO="${ROOT_DIR}/target/rkext_build/utunctl.macho" \
-RXNU_OHCICTL_MACHO="${ROOT_DIR}/target/rkext_build/ohcictl.macho" \
-RXNU_RXNU24CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu24ctl.macho" \
-RXNU_IOSURFCTL_MACHO="${ROOT_DIR}/target/rkext_build/iosurfctl.macho" \
-RXNU_BPFCTL_MACHO="${ROOT_DIR}/target/rkext_build/bpfctl.macho" \
-RXNU_THPOLCTL_MACHO="${ROOT_DIR}/target/rkext_build/thpolctl.macho" \
-RXNU_EHCICTL_MACHO="${ROOT_DIR}/target/rkext_build/ehcictl.macho" \
-RXNU_RXNU25CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu25ctl.macho" \
-RXNU_CORPSECTL_MACHO="${ROOT_DIR}/target/rkext_build/corpsectl.macho" \
-RXNU_BRIDGECTL_MACHO="${ROOT_DIR}/target/rkext_build/bridgectl.macho" \
-RXNU_BANKATMCTL_MACHO="${ROOT_DIR}/target/rkext_build/bankatmctl.macho" \
-RXNU_VMXNETCTL_MACHO="${ROOT_DIR}/target/rkext_build/vmxnetctl.macho" \
-RXNU_RXNU26CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu26ctl.macho" \
-RXNU_MKSEMTIMERCTL_MACHO="${ROOT_DIR}/target/rkext_build/mksemtimerctl.macho" \
-RXNU_NSTATMPTCPCTL_MACHO="${ROOT_DIR}/target/rkext_build/nstatmptcpctl.macho" \
-RXNU_DYLDSHAREDCTL_MACHO="${ROOT_DIR}/target/rkext_build/dyldsharedctl.macho" \
-RXNU_RTL8139CTL_MACHO="${ROOT_DIR}/target/rkext_build/rtl8139ctl.macho" \
-RXNU_RXNU27CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu27ctl.macho" \
-RXNU_MACHCLOCKCTL_MACHO="${ROOT_DIR}/target/rkext_build/machclockctl.macho" \
-RXNU_BONDIPSECCTL_MACHO="${ROOT_DIR}/target/rkext_build/bondipsecctl.macho" \
-RXNU_PMSETSMCCTL_MACHO="${ROOT_DIR}/target/rkext_build/pmsetsmcctl.macho" \
-RXNU_TULIPCTL_MACHO="${ROOT_DIR}/target/rkext_build/tulipctl.macho" \
-RXNU_RXNU28CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu28ctl.macho" \
-RXNU_IOHIDCTL_MACHO="${ROOT_DIR}/target/rkext_build/iohidctl.macho" \
-RXNU_PFROUTECTL_MACHO="${ROOT_DIR}/target/rkext_build/pfroutectl.macho" \
-RXNU_KPERFCTL_MACHO="${ROOT_DIR}/target/rkext_build/kperfctl.macho" \
-RXNU_EHCI2CTL_MACHO="${ROOT_DIR}/target/rkext_build/ehci2ctl.macho" \
-RXNU_RXNU29CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu29ctl.macho" \
-RXNU_MACHAUDITCTL_MACHO="${ROOT_DIR}/target/rkext_build/machauditctl.macho" \
-RXNU_FQCODELCTL_MACHO="${ROOT_DIR}/target/rkext_build/fqcodelctl.macho" \
-RXNU_IOACCELCTL_MACHO="${ROOT_DIR}/target/rkext_build/ioaccelctl.macho" \
-RXNU_MEGASASCTL_MACHO="${ROOT_DIR}/target/rkext_build/megasasctl.macho" \
-RXNU_RXNU30CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu30ctl.macho" \
-RXNU_MACHREPLYCTL_MACHO="${ROOT_DIR}/target/rkext_build/machreplyctl.macho" \
-RXNU_PKTAPCTL_MACHO="${ROOT_DIR}/target/rkext_build/pktapctl.macho" \
-RXNU_VMCOMPCTL_MACHO="${ROOT_DIR}/target/rkext_build/vmcompctl.macho" \
-RXNU_LSI53CCTL_MACHO="${ROOT_DIR}/target/rkext_build/lsi53cctl.macho" \
-RXNU_RXNU31CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu31ctl.macho" \
-RXNU_MACHLABELCTL_MACHO="${ROOT_DIR}/target/rkext_build/machlabelctl.macho" \
-RXNU_L4SKEVCTL_MACHO="${ROOT_DIR}/target/rkext_build/l4skevctl.macho" \
-RXNU_VMRECLAIMCTL_MACHO="${ROOT_DIR}/target/rkext_build/vmreclaimctl.macho" \
-RXNU_ROCKERCTL_MACHO="${ROOT_DIR}/target/rkext_build/rockerctl.macho" \
-RXNU_RXNU32CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu32ctl.macho" \
-RXNU_MACHNOTIFYCTL_MACHO="${ROOT_DIR}/target/rkext_build/machnotifyctl.macho" \
-RXNU_CLAT46NAT64CTL_MACHO="${ROOT_DIR}/target/rkext_build/clat46nat64ctl.macho" \
-RXNU_IOKITREPCTL_MACHO="${ROOT_DIR}/target/rkext_build/iokitrepctl.macho" \
-RXNU_PVSCSICTL_MACHO="${ROOT_DIR}/target/rkext_build/pvscsictl.macho" \
-RXNU_RXNU33CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu33ctl.macho" \
-RXNU_MACHPSETCTL_MACHO="${ROOT_DIR}/target/rkext_build/machpsetctl.macho" \
-RXNU_NETAGENTCTL_MACHO="${ROOT_DIR}/target/rkext_build/netagentctl.macho" \
-RXNU_VMLEDGERCTL_MACHO="${ROOT_DIR}/target/rkext_build/vmledgerctl.macho" \
-RXNU_CXL3CTL_MACHO="${ROOT_DIR}/target/rkext_build/cxl3ctl.macho" \
-RXNU_RXNU34CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu34ctl.macho" \
-RXNU_MACHWGCTL_MACHO="${ROOT_DIR}/target/rkext_build/machwgctl.macho" \
-RXNU_QUICPACECTL_MACHO="${ROOT_DIR}/target/rkext_build/quicpacectl.macho" \
-RXNU_DARKWAKECTL_MACHO="${ROOT_DIR}/target/rkext_build/darkwakectl.macho" \
-RXNU_VMEMCTL_MACHO="${ROOT_DIR}/target/rkext_build/vmemctl.macho" \
-RXNU_RXNU35CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu35ctl.macho" \
-RXNU_MACHATTRCTL_MACHO="${ROOT_DIR}/target/rkext_build/machattrctl.macho" \
-RXNU_MPTCPSCHEDCTL_MACHO="${ROOT_DIR}/target/rkext_build/mptcpschedctl.macho" \
-RXNU_CLPCCTL_MACHO="${ROOT_DIR}/target/rkext_build/clpcctl.macho" \
-RXNU_VPMEMCTL_MACHO="${ROOT_DIR}/target/rkext_build/vpmemctl.macho" \
-RXNU_RXNU36CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu36ctl.macho" \
-RXNU_MACHSYNCCTL_MACHO="${ROOT_DIR}/target/rkext_build/machsyncctl.macho" \
-RXNU_TCPRACKCTL_MACHO="${ROOT_DIR}/target/rkext_build/tcprackctl.macho" \
-RXNU_IOMEMPOOLCTL_MACHO="${ROOT_DIR}/target/rkext_build/iomempoolctl.macho" \
-RXNU_FXPCTL_MACHO="${ROOT_DIR}/target/rkext_build/fxpctl.macho" \
-RXNU_RXNU37CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu37ctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -755,16 +178,20 @@ GPT_PY
 }
 
 if [ "${MODE}" = "--verify-fast" ]; then
-    echo "=== [2/3] Fast Phase XXXVIII (M186..M190, v37.0.0 190-Milestone Major GA, 38 VT-d Domains, Secondary PCIe Bus 1..5) 4-Core QEMU Q35 Live Verification ==="
+    echo "=== [2/3] Fast Phase XXXIX (M191..M195, v38.0.0 195-Milestone Major GA, 39 VT-d Domains, Secondary PCIe Bus 1..6) 4-Core QEMU Q35 Live Verification ==="
     FAST_DIR="$(mktemp -d)"
     FAST_VBLK_IMG="${FAST_DIR}/virtio_blk_fast.img"
     FAST_SD_IMG="${FAST_DIR}/sd_mmc0_fast.img"
     FAST_PVSCSI_IMG="${FAST_DIR}/pvscsi0_fast.img"
+    FAST_MPTSAS_IMG="${FAST_DIR}/mptsas0_fast.img"
+    FAST_TEST_TOOLS_IMG="${FAST_DIR}/rxnu_test_tools_fast.img"
     truncate -s 16M "${FAST_VBLK_IMG}"
     truncate -s 16M "${FAST_SD_IMG}"
     truncate -s 16M "${FAST_PVSCSI_IMG}"
+    dd if=/dev/zero of="${FAST_MPTSAS_IMG}" bs=1M count=1 status=none
+    python3 "${ROOT_DIR}/scripts/pack_test_tools_disk.py" --profile fast --out "${FAST_TEST_TOOLS_IMG}"
     cleanup_fast() {
-        rm -f "${FAST_VBLK_IMG}" "${FAST_SD_IMG}" "${FAST_PVSCSI_IMG}"
+        rm -f "${FAST_VBLK_IMG}" "${FAST_SD_IMG}" "${FAST_PVSCSI_IMG}" "${FAST_MPTSAS_IMG}" "${FAST_TEST_TOOLS_IMG}"
         rmdir "${FAST_DIR}" 2>/dev/null || true
     }
     trap cleanup_fast EXIT
@@ -821,20 +248,18 @@ if [ "${MODE}" = "--verify-fast" ]; then
             printf '%s\n' "${line}"
             sleep 0.05
         done << 'FAST_GUEST_CMDS'
-/usr/bin/rxnu36ctl && echo "M185_RXNU36CTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M185_RXNU36CTL_RUN_EXIT=0
-/usr/bin/machsyncctl && echo "M186_MACHSYNCCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M186_MACHSYNCCTL_RUN_EXIT=0
-/usr/bin/tcprackctl && echo "M187_TCPRACKCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M187_TCPRACKCTL_RUN_EXIT=0
-/usr/bin/iomempoolctl && echo "M188_IOMEMPOOLCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M188_IOMEMPOOLCTL_RUN_EXIT=0
-/usr/bin/fxpctl && echo "M189_FXPCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M189_FXPCTL_RUN_EXIT=0
-/usr/bin/rxnu37ctl && echo "M190_RXNU37CTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M190_RXNU37CTL_RUN_EXIT=0
-/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_sync_ipc_link_summary kern.net_tcp_rack_tlp_summary kern.iokit_iomem_pool_summary kern.pci_i82559c_summary kern.pac_thread_state_v37_summary && echo "PHASE38_M186_M190_""DONE=1"
-__WAIT_FOR__ PHASE38_M186_M190_DONE=1
+/usr/bin/machknotectl && echo "M191_MACHKNOTECTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M191_MACHKNOTECTL_RUN_EXIT=0
+/usr/bin/bbrctl && echo "M192_BBRCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M192_BBRCTL_RUN_EXIT=0
+/usr/bin/iocmdgatectl && echo "M193_IOCMDGATECTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M193_IOCMDGATECTL_RUN_EXIT=0
+/usr/bin/mptsasctl && echo "M194_MPTSASCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M194_MPTSASCTL_RUN_EXIT=0
+/usr/bin/rxnu38ctl && echo "M195_RXNU38CTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M195_RXNU38CTL_RUN_EXIT=0
+/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_kqueue_port_filt_summary kern.net_tcp_bbr_v3_summary kern.iokit_workloop_gate_summary kern.pci_mptsas_summary kern.vm_map_seal_v38_summary && echo "PHASE39_M191_M195_""DONE=1"
+__WAIT_FOR__ PHASE39_M191_M195_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "FAST_PING_CTRL_C_""RECOVERED_OK=1"
@@ -877,6 +302,8 @@ FAST_GUEST_CMDS
         -drive format=raw,file="fat:rw:${ESP_DIR}" \
         -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \
         -device ide-hd,drive=sata_basesystem,bus=ide.3 \
+        -drive id=sata_test_tools,if=none,format=raw,readonly=on,file="${FAST_TEST_TOOLS_IMG}" \
+        -device ide-hd,drive=sata_test_tools,bus=ide.4 \
         -netdev user,id=net1,net=10.0.3.0/24 \
         -device e1000e,netdev=net1,mac=52:54:00:e1:00:0e \
         -netdev user,id=net2,net=10.0.4.0/24 \
@@ -898,6 +325,7 @@ FAST_GUEST_CMDS
         -device "pcie-root-port,id=rp3,port=3,chassis=3,slot=3,bus=pcie.0,addr=0x1e.2" \
         -device "pcie-root-port,id=rp4,port=4,chassis=4,slot=4,bus=pcie.0,addr=0x1e.3" \
         -device "pcie-root-port,id=rp5,port=5,chassis=5,slot=5,bus=pcie.0,addr=0x1e.4" \
+        -device "pcie-root-port,id=rp6,port=6,chassis=6,slot=6,bus=pcie.0,addr=0x1e.5" \
         -drive id=pvscsi_disk0,if=none,format=raw,file="${FAST_PVSCSI_IMG}" \
         -device "pvscsi,id=pvscsi0,bus=rp1,romfile=" \
         -device "scsi-hd,bus=pvscsi0.0,scsi-id=0,drive=pvscsi_disk0,vendor=RXNU,product=VMWARE-PVSCSI,serial=RXNU-PVSCSI-3300" \
@@ -910,6 +338,9 @@ FAST_GUEST_CMDS
         -device "virtio-pmem-pci,id=vpmem0_pci,memdev=vpmem0,aer=on,ats=on,disable-legacy=on,iommu_platform=on,bus=rp4,romfile=" \
         -netdev user,id=fxp_net0,net=10.0.8.0/24 \
         -device "i82559c,id=fxp0,netdev=fxp_net0,mac=52:54:00:80:86:29,bus=rp5,romfile=" \
+        -drive id=mptsas_disk0,if=none,format=raw,file="${FAST_MPTSAS_IMG}" \
+        -device "mptsas1068,id=mptsas0,sas_address=0x52584e5500000039,bus=rp6,romfile=" \
+        -device "scsi-hd,bus=mptsas0.0,scsi-id=0,drive=mptsas_disk0,vendor=RXNU,product=LSI-SAS1068,serial=RXNU-MPTSAS-3900" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \
@@ -917,39 +348,41 @@ FAST_GUEST_CMDS
     QEMU_RC="${PIPESTATUS[1]}"
     set -e
     BOOT_END_EPOCH="$(date +%s)"
-    echo "=== Fast Phase XXXVIII QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
+    echo "=== Fast Phase XXXIX QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
     if [ "${QEMU_RC}" -ne 33 ]; then
         echo "ERROR: Expected QEMU exit code 33, got ${QEMU_RC}" >&2
         exit 1
     fi
     for marker in \
-        "RXNU v37.0.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v38.0.0 Pure-Rust x86_64 Framekernel" \
+        "External RXNU Test-Tools Disk (SATA port 4, RXNUTD01):" \
+        "0 \*ctl embedded in KERNEL\.ELF" \
         "hw.activecpu: 4" \
         "15ad:07c0 online: DID=34" \
         "8086:0d93 online: DID=35" \
         "1af4:1058 online: DID=36" \
         "1af4:105b online: DID=37" \
         "8086:1229 online: DID=38" \
-        "M185_RXNU36CTL_RUN_EXIT=0" \
-        "M186_MACHSYNCCTL_RUN_EXIT=0" \
-        "M187_TCPRACKCTL_RUN_EXIT=0" \
-        "M188_IOMEMPOOLCTL_RUN_EXIT=0" \
-        "M189_FXPCTL_RUN_EXIT=0" \
-        "M190_RXNU37CTL_RUN_EXIT=0" \
-        "kern.mach_sync_ipc_link_summary:" \
-        "kern.net_tcp_rack_tlp_summary:" \
-        "kern.iokit_iomem_pool_summary:" \
-        "kern.pci_i82559c_summary:" \
-        "kern.pac_thread_state_v37_summary:" \
-        "PHASE38_M186_M190_DONE=1" \
+        "1000:0054 online: DID=39" \
+        "M191_MACHKNOTECTL_RUN_EXIT=0" \
+        "M192_BBRCTL_RUN_EXIT=0" \
+        "M193_IOCMDGATECTL_RUN_EXIT=0" \
+        "M194_MPTSASCTL_RUN_EXIT=0" \
+        "M195_RXNU38CTL_RUN_EXIT=0" \
+        "kern.mach_kqueue_port_filt_summary:" \
+        "kern.net_tcp_bbr_v3_summary:" \
+        "kern.iokit_workloop_gate_summary:" \
+        "kern.pci_mptsas_summary:" \
+        "kern.vm_map_seal_v38_summary:" \
+        "PHASE39_M191_M195_DONE=1" \
         "127.0.0.1 ping statistics" \
         "FAST_PING_CTRL_C_RECOVERED_OK=1"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
-            echo "ERROR: Missing mandatory Phase XXXVIII marker: ${marker}" >&2
+            echo "ERROR: Missing mandatory Phase XXXIX marker: ${marker}" >&2
             exit 1
         fi
     done
-    echo "=== PHASE XXXVIII (M186..M190, v37.0.0 190-MILESTONE MAJOR GA, 38 VT-d DOMAINS, SECONDARY PCIE BUS 1..5) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
+    echo "=== PHASE XXXIX (M191..M195, v38.0.0 195-MILESTONE MAJOR GA, 39 VT-d DOMAINS, SECONDARY PCIE BUS 1..6) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
     exit 0
 fi
 
@@ -960,8 +393,12 @@ if [ "${MODE}" = "--verify" ]; then
     VIRTIO_BLK_IMG="${TLS_DIR}/virtio_blk_v101.img"
     SD_MMC_IMG="${TLS_DIR}/sd_mmc0_v22.img"
     PVSCSI_IMG="${TLS_DIR}/pvscsi0_v33.img"
+    MPTSAS_IMG="${TLS_DIR}/mptsas0_v38.img"
+    FULL_TEST_TOOLS_IMG="${TLS_DIR}/rxnu_test_tools_full.img"
     truncate -s 16M "${SD_MMC_IMG}"
     truncate -s 16M "${PVSCSI_IMG}"
+    dd if=/dev/zero of="${MPTSAS_IMG}" bs=1M count=1 status=none
+    python3 "${ROOT_DIR}/scripts/pack_test_tools_disk.py" --profile full --out "${FULL_TEST_TOOLS_IMG}"
     create_gpt_apfs_data_disk "${DATA_APFS_IMG}"
     python3 - "${VIRTIO_BLK_IMG}" << 'VBLK_GPT_PY'
 import struct, sys, zlib
@@ -1416,6 +853,8 @@ GUEST_CMDS
         -device ide-hd,drive=sata_basesystem,bus=ide.3 \
         -drive id=sata_apfs_data,if=none,format=raw,file="${DATA_APFS_IMG}" \
         -device ide-hd,drive=sata_apfs_data,bus=ide.1 \
+        -drive id=sata_test_tools,if=none,format=raw,readonly=on,file="${FULL_TEST_TOOLS_IMG}" \
+        -device ide-hd,drive=sata_test_tools,bus=ide.4 \
         -netdev user,id=net1,net=10.0.3.0/24 \
         -device e1000e,netdev=net1,mac=52:54:00:e1:00:0e \
         -netdev user,id=net2,net=10.0.4.0/24 \
@@ -1437,6 +876,7 @@ GUEST_CMDS
         -device "pcie-root-port,id=rp3,port=3,chassis=3,slot=3,bus=pcie.0,addr=0x1e.2" \
         -device "pcie-root-port,id=rp4,port=4,chassis=4,slot=4,bus=pcie.0,addr=0x1e.3" \
         -device "pcie-root-port,id=rp5,port=5,chassis=5,slot=5,bus=pcie.0,addr=0x1e.4" \
+        -device "pcie-root-port,id=rp6,port=6,chassis=6,slot=6,bus=pcie.0,addr=0x1e.5" \
         -drive id=pvscsi_disk0,if=none,format=raw,file="${PVSCSI_IMG}" \
         -device "pvscsi,id=pvscsi0,bus=rp1,romfile=" \
         -device "scsi-hd,bus=pvscsi0.0,scsi-id=0,drive=pvscsi_disk0,vendor=RXNU,product=VMWARE-PVSCSI,serial=RXNU-PVSCSI-3300" \
@@ -1449,6 +889,9 @@ GUEST_CMDS
         -device "virtio-pmem-pci,id=vpmem0_pci,memdev=vpmem0,aer=on,ats=on,disable-legacy=on,iommu_platform=on,bus=rp4,romfile=" \
         -netdev user,id=fxp_net0,net=10.0.8.0/24 \
         -device "i82559c,id=fxp0,netdev=fxp_net0,mac=52:54:00:80:86:29,bus=rp5,romfile=" \
+        -drive id=mptsas_disk0,if=none,format=raw,file="${MPTSAS_IMG}" \
+        -device "mptsas1068,id=mptsas0,sas_address=0x52584e5500000039,bus=rp6,romfile=" \
+        -device "scsi-hd,bus=mptsas0.0,scsi-id=0,drive=mptsas_disk0,vendor=RXNU,product=LSI-SAS1068,serial=RXNU-MPTSAS-3900" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \

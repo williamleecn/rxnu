@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bus-pcie"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "bus-xhci"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "drv-gop-fb"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "drv-hid-input"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "drv-i6300esb-wdog"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-e1000e"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-hda"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "drv-intel-igc"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "drv-ivshmem-pci"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "drv-nvme"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-cxl-type3"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-edu"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-ehci"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-ehci2"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-i82559c"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-lsi53c895a"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -178,7 +178,18 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-megasas"
-version = "37.0.0"
+version = "38.0.0"
+dependencies = [
+ "bus-pcie",
+ "rio-kit",
+ "rxnu-hal",
+ "rxnu-mach",
+ "rxnu-osserialize",
+]
+
+[[package]]
+name = "drv-pci-mptsas"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -189,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-ohci"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -200,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-pvscsi"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -211,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-rocker"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -222,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-rtl8139"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -233,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-tulip"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -244,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-virtio-mem"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -255,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-virtio-pmem"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -266,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pci-vmxnet3"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -277,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "drv-pvpanic-pci"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -288,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "drv-q35-ahci-rkext"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -299,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "drv-sdhci-pci"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -310,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "drv-usb-storage"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-xhci",
  "rio-kit",
@@ -323,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-balloon"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -334,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-blk"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -346,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-console"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -357,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-crypto"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -368,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-gpu"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -379,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-net"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -390,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-rng"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -401,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-scsi"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -412,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "drv-virtio-vsock"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "rio-kit",
@@ -423,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "elf2macho"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-apfs",
  "rxnu-bsd",
@@ -433,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "rio-kit"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -442,32 +453,32 @@ dependencies = [
 
 [[package]]
 name = "rxnu-apfs"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-storage",
 ]
 
 [[package]]
 name = "rxnu-boot-oc-shim"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-boot-proto"
-version = "37.0.0"
+version = "38.0.0"
 
 [[package]]
 name = "rxnu-boot-uefi"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-bsd"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "drv-hid-input",
  "rio-kit",
@@ -485,11 +496,11 @@ dependencies = [
 
 [[package]]
 name = "rxnu-crypto"
-version = "37.0.0"
+version = "38.0.0"
 
 [[package]]
 name = "rxnu-fat32"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-storage",
@@ -497,14 +508,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-hal"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-boot-proto",
 ]
 
 [[package]]
 name = "rxnu-hfsplus"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -513,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-kernel"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "bus-pcie",
  "bus-xhci",
@@ -532,6 +543,7 @@ dependencies = [
  "drv-pci-i82559c",
  "drv-pci-lsi53c895a",
  "drv-pci-megasas",
+ "drv-pci-mptsas",
  "drv-pci-ohci",
  "drv-pci-pvscsi",
  "drv-pci-rocker",
@@ -570,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-launchd"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-hal",
  "rxnu-mach",
@@ -578,14 +590,14 @@ dependencies = [
 
 [[package]]
 name = "rxnu-mach"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-mig-iokit"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -595,18 +607,18 @@ dependencies = [
 
 [[package]]
 name = "rxnu-net"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-hal",
 ]
 
 [[package]]
 name = "rxnu-osserialize"
-version = "37.0.0"
+version = "38.0.0"
 
 [[package]]
 name = "rxnu-rkext-loader"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rio-kit",
  "rxnu-hal",
@@ -614,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "rxnu-storage"
-version = "37.0.0"
+version = "38.0.0"
 dependencies = [
  "rxnu-hal",
 ]

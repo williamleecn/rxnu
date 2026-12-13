@@ -701,7 +701,7 @@ fn probe_sata_rw_apfs_data_volume(
 }
 
 pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
-    kprintln!("[pid 0: kernel_task] RXNU v37.0.0 (M190 190-Milestone Major GA, 38 VT-d Domains, 455/455 XNU BSD Syscalls) -- Initializing hardware & Mach/BSD Framekernel...");
+    kprintln!("[pid 0: kernel_task] RXNU v38.0.0 (M195 195-Milestone Major GA, 39 VT-d Domains, 455/455 XNU BSD Syscalls) -- Initializing hardware & Mach/BSD Framekernel...");
     rxnu_bsd::sched::qos_clutch::ensure_mig_thread_policy_hooks_installed();
 
     let registry = IoRegistry::new();
@@ -779,6 +779,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         crate::virtio_mem_boot::init_pci_virtio_mem_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         crate::virtio_pmem_boot::init_pci_virtio_pmem_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         crate::i82559c_boot::init_pci_i82559c_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
+        crate::mptsas_boot::init_pci_mptsas_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         let _ = root_vfs.phase25.darwin24_parity.calibrate_continuous_time_raw(0, rxnu_hal::time::monotonic_ns());
     }
 
@@ -786,6 +787,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     let mut hfs_port_idx: Option<u64> = None;
     let mut mounted_hfs_disk: Option<Arc<dyn BlockDevice>> = None;
     let mut rw_apfs_data_probe: Option<ProbedRwApfsData> = None;
+    let mut ahci_test_tools_uc: Option<Arc<dyn rio_kit::UserClient>> = None;
     let mut match_map = PropMap::new();
     match_map.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
     if let Some(ahci_entry) = registry
@@ -841,6 +843,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
                         }
                     }
                 }
+                ahci_test_tools_uc = Some(Arc::clone(&uc));
                 if mounted_hfs {
                     rw_apfs_data_probe = probe_sata_rw_apfs_data_volume(&uc, hfs_port_idx);
                 }
@@ -871,6 +874,15 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         );
 
         provision_basesystem_launchd_overlay(&root_vfs);
+        if let Some(uc) = ahci_test_tools_uc.take() {
+            let test_disk = ProdSataBlockDevice {
+                uc,
+                port_idx: rxnu_bsd::test_tools_disk_consts::RXTD_SATA_PORT_IDX,
+                total_sectors: 65_536,
+                dma_reads: AtomicU64::new(0),
+            };
+            let _ = crate::staged_tools_boot::mount_external_test_tools_disk(&root_vfs, &test_disk);
+        }
         let prewarmed = rxnu_bsd::dylib_cache::prewarm_core_system_dylibs(&root_vfs, true);
         let (pc_pages, _, _) = rxnu_mach::vm::global_page_cache_stats();
         kprintln!(

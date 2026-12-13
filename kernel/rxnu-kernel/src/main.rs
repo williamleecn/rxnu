@@ -387,6 +387,7 @@ mod cxl_type3_boot;
 mod virtio_mem_boot;
 mod virtio_pmem_boot;
 mod i82559c_boot;
+mod mptsas_boot;
 mod pvscsi_boot;
 mod rocker_boot;
 mod megasas_boot;

@@ -31,6 +31,10 @@ name = "bin-bankatmctl"
 version = "25.3.0"
 
 [[package]]
+name = "bin-bbrctl"
+version = "37.2.0"
+
+[[package]]
 name = "bin-bondipsecctl"
 version = "27.2.0"
 
@@ -155,6 +159,10 @@ name = "bin-ioaccelctl"
 version = "29.3.0"
 
 [[package]]
+name = "bin-iocmdgatectl"
+version = "37.3.0"
+
+[[package]]
 name = "bin-iohidctl"
 version = "28.1.0"
 
@@ -219,6 +227,10 @@ name = "bin-machclockctl"
 version = "27.1.0"
 
 [[package]]
+name = "bin-machknotectl"
+version = "37.1.0"
+
+[[package]]
 name = "bin-machlabelctl"
 version = "31.1.0"
 
@@ -269,6 +281,10 @@ version = "22.0.0"
 [[package]]
 name = "bin-mptcpschedctl"
 version = "35.2.0"
+
+[[package]]
+name = "bin-mptsasctl"
+version = "37.4.0"
 
 [[package]]
 name = "bin-msgxctl"
@@ -437,6 +453,10 @@ version = "36.0.0"
 [[package]]
 name = "bin-rxnu37ctl"
 version = "37.0.0"
+
+[[package]]
+name = "bin-rxnu38ctl"
+version = "38.0.0"
 
 [[package]]
 name = "bin-rxsh"
@@ -611,4 +631,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "37.0.0"
+version = "38.0.0"
