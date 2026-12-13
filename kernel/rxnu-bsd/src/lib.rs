@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v38.0.0` 195-Milestone & 39-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v39.0.0` Bicentennial 200-Milestone & 40-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -220,7 +220,18 @@ pub mod net_tcp_bbr_v3_consts;
 pub mod pci_mptsas;
 pub mod pci_mptsas_consts;
 pub mod phase38_hub;
+pub mod iokit_connect_memmap;
+pub mod iokit_connect_memmap_consts;
+pub mod ktrr_lockdown_v39;
+pub mod ktrr_lockdown_v39_consts;
+pub mod mach_kmsg_sig_guard;
+pub mod mach_kmsg_sig_guard_consts;
+pub mod net_tcp_ao_paws;
+pub mod net_tcp_ao_paws_consts;
+pub mod pci_e1000_82545em;
+pub mod pci_e1000_82545em_consts;
 pub mod phase39_hub;
+pub mod phase40_hub;
 pub mod test_tools_disk_consts;
 pub mod vm_map_seal_v38;
 pub mod vm_map_seal_v38_consts;

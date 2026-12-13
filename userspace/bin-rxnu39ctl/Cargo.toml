@@ -1,0 +1,6 @@
+[package]
+name = "bin-rxnu39ctl"
+version = "39.0.0"
+edition = "2021"
+
+[dependencies]

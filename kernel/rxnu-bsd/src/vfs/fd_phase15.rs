@@ -565,6 +565,11 @@ impl FdTable {
             VfsEntry::IoCommandGateDev => Ok(String::from("/dev/iocommandgate")),
             VfsEntry::PciMptsasDev => Ok(String::from("/dev/mptsas0")),
             VfsEntry::VmMapSealDev => Ok(String::from("/dev/vmmapseal")),
+            VfsEntry::MachKmsgSigDev => Ok(String::from("/dev/machkmsgsig")),
+            VfsEntry::TcpAoDev => Ok(String::from("/dev/tcpao")),
+            VfsEntry::IoMemMapDev => Ok(String::from("/dev/iomemmap")),
+            VfsEntry::PciEm82545Dev => Ok(String::from("/dev/em0")),
+            VfsEntry::KtrrSealDev => Ok(String::from("/dev/ktrrseal")),
             _ => Err(Errno::Einval),
         }
     }

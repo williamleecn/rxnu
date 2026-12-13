@@ -93,6 +93,11 @@ pub(super) fn seed_all_phase_dev_nodes(g: &mut BTreeMap<String, VfsEntry>) {
         ("/dev/iocommandgate", VfsEntry::IoCommandGateDev),
         ("/dev/mptsas0", VfsEntry::PciMptsasDev),
         ("/dev/vmmapseal", VfsEntry::VmMapSealDev),
+        ("/dev/machkmsgsig", VfsEntry::MachKmsgSigDev),
+        ("/dev/tcpao", VfsEntry::TcpAoDev),
+        ("/dev/iomemmap", VfsEntry::IoMemMapDev),
+        ("/dev/em0", VfsEntry::PciEm82545Dev),
+        ("/dev/ktrrseal", VfsEntry::KtrrSealDev),
     ] {
         g.insert(String::from(p), e);
     }
@@ -165,6 +170,11 @@ pub(super) fn is_phase_char_read_dev(entry: &VfsEntry) -> bool {
             | VfsEntry::IoCommandGateDev
             | VfsEntry::PciMptsasDev
             | VfsEntry::VmMapSealDev
+            | VfsEntry::MachKmsgSigDev
+            | VfsEntry::TcpAoDev
+            | VfsEntry::IoMemMapDev
+            | VfsEntry::PciEm82545Dev
+            | VfsEntry::KtrrSealDev
     )
 }
 
@@ -235,6 +245,11 @@ pub(super) fn read_phase_char_dev(
         VfsEntry::IoCommandGateDev => vfs.phase39.iokit_workloop_gate.read_at(offset, dst),
         VfsEntry::PciMptsasDev => vfs.phase39.pci_mptsas.read_status_bytes(offset, dst),
         VfsEntry::VmMapSealDev => vfs.phase39.vm_map_seal_v38.read_at(offset, dst),
+        VfsEntry::MachKmsgSigDev => vfs.phase40.mach_kmsg_sig_guard.read_at(offset, dst),
+        VfsEntry::TcpAoDev => vfs.phase40.net_tcp_ao_paws.read_at(offset, dst),
+        VfsEntry::IoMemMapDev => vfs.phase40.iokit_connect_memmap.read_at(offset, dst),
+        VfsEntry::PciEm82545Dev => vfs.phase40.pci_e1000_82545em.read_status_bytes(offset, dst),
+        VfsEntry::KtrrSealDev => vfs.phase40.ktrr_lockdown_v39.read_at(offset, dst),
         _ => Err(Errno::Einval),
     }
 }
@@ -358,5 +373,25 @@ impl FdTable {
 
     pub fn is_vmmapseal_dev_fd(&self, fd: i32) -> bool {
         self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::VmMapSealDev)).unwrap_or(false)
+    }
+
+    pub fn is_machkmsgsig_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::MachKmsgSigDev)).unwrap_or(false)
+    }
+
+    pub fn is_tcpao_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::TcpAoDev)).unwrap_or(false)
+    }
+
+    pub fn is_iomemmap_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::IoMemMapDev)).unwrap_or(false)
+    }
+
+    pub fn is_pci_em82545_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciEm82545Dev)).unwrap_or(false)
+    }
+
+    pub fn is_ktrrseal_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::KtrrSealDev)).unwrap_or(false)
     }
 }

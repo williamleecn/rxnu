@@ -54,6 +54,7 @@ members = [
     "drivers/drv-pci-virtio-pmem",
     "drivers/drv-pci-i82559c",
     "drivers/drv-pci-mptsas",
+    "drivers/drv-pci-e1000-82545em",
     "drivers/drv-intel-e1000e",
     "drivers/drv-intel-igc",
     "drivers/drv-hid-input",
@@ -65,7 +66,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "38.0.0"
+version = "39.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

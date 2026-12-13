@@ -157,6 +157,11 @@ members = [
     "bin-iocmdgatectl",
     "bin-mptsasctl",
     "bin-rxnu38ctl",
+    "bin-machkmsgctl",
+    "bin-tcpaoctl",
+    "bin-iomemmapctl",
+    "bin-em82545ctl",
+    "bin-rxnu39ctl",
 ]
 
 [profile.release]

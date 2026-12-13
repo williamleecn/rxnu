@@ -78,7 +78,7 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, 4 Core Darwin Tools & Slimmed 0-ctl RXNU v38.0.0 195-Milestone Major GA (M195) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, 4 Core Darwin Tools & Slimmed 0-ctl RXNU v39.0.0 200-Milestone Bicentennial Major GA (M200) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
@@ -178,7 +178,7 @@ GPT_PY
 }
 
 if [ "${MODE}" = "--verify-fast" ]; then
-    echo "=== [2/3] Fast Phase XXXIX (M191..M195, v38.0.0 195-Milestone Major GA, 39 VT-d Domains, Secondary PCIe Bus 1..6) 4-Core QEMU Q35 Live Verification ==="
+    echo "=== [2/3] Fast Bicentennial Phase XL (M196..M200, v39.0.0 200-Milestone Major GA, 40 VT-d Domains, Secondary PCIe Bus 1..7) 4-Core QEMU Q35 Live Verification ==="
     FAST_DIR="$(mktemp -d)"
     FAST_VBLK_IMG="${FAST_DIR}/virtio_blk_fast.img"
     FAST_SD_IMG="${FAST_DIR}/sd_mmc0_fast.img"
@@ -248,18 +248,18 @@ if [ "${MODE}" = "--verify-fast" ]; then
             printf '%s\n' "${line}"
             sleep 0.05
         done << 'FAST_GUEST_CMDS'
-/usr/bin/machknotectl && echo "M191_MACHKNOTECTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M191_MACHKNOTECTL_RUN_EXIT=0
-/usr/bin/bbrctl && echo "M192_BBRCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M192_BBRCTL_RUN_EXIT=0
-/usr/bin/iocmdgatectl && echo "M193_IOCMDGATECTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M193_IOCMDGATECTL_RUN_EXIT=0
-/usr/bin/mptsasctl && echo "M194_MPTSASCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M194_MPTSASCTL_RUN_EXIT=0
-/usr/bin/rxnu38ctl && echo "M195_RXNU38CTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M195_RXNU38CTL_RUN_EXIT=0
-/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_kqueue_port_filt_summary kern.net_tcp_bbr_v3_summary kern.iokit_workloop_gate_summary kern.pci_mptsas_summary kern.vm_map_seal_v38_summary && echo "PHASE39_M191_M195_""DONE=1"
-__WAIT_FOR__ PHASE39_M191_M195_DONE=1
+/usr/bin/machkmsgctl && echo "M196_MACHKMSGCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M196_MACHKMSGCTL_RUN_EXIT=0
+/usr/bin/tcpaoctl && echo "M197_TCPAOCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M197_TCPAOCTL_RUN_EXIT=0
+/usr/bin/iomemmapctl && echo "M198_IOMEMMAPCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M198_IOMEMMAPCTL_RUN_EXIT=0
+/usr/bin/em82545ctl && echo "M199_EM82545CTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M199_EM82545CTL_RUN_EXIT=0
+/usr/bin/rxnu39ctl && echo "M200_RXNU39CTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M200_RXNU39CTL_RUN_EXIT=0
+/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_kmsg_sig_guard_summary kern.net_tcp_ao_paws_summary kern.iokit_connect_memmap_summary kern.pci_e1000_82545em_summary kern.ktrr_lockdown_v39_summary && echo "PHASE40_M196_M200_""DONE=1"
+__WAIT_FOR__ PHASE40_M196_M200_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "FAST_PING_CTRL_C_""RECOVERED_OK=1"
@@ -302,7 +302,7 @@ FAST_GUEST_CMDS
         -drive format=raw,file="fat:rw:${ESP_DIR}" \
         -drive id=sata_basesystem,if=none,format=raw,snapshot=on,file="${BASESYSTEM_HFS_IMG}" \
         -device ide-hd,drive=sata_basesystem,bus=ide.3 \
-        -drive id=sata_test_tools,if=none,format=raw,readonly=on,file="${FAST_TEST_TOOLS_IMG}" \
+        -drive id=sata_test_tools,if=none,format=raw,snapshot=on,file="${FAST_TEST_TOOLS_IMG}" \
         -device ide-hd,drive=sata_test_tools,bus=ide.4 \
         -netdev user,id=net1,net=10.0.3.0/24 \
         -device e1000e,netdev=net1,mac=52:54:00:e1:00:0e \
@@ -326,6 +326,7 @@ FAST_GUEST_CMDS
         -device "pcie-root-port,id=rp4,port=4,chassis=4,slot=4,bus=pcie.0,addr=0x1e.3" \
         -device "pcie-root-port,id=rp5,port=5,chassis=5,slot=5,bus=pcie.0,addr=0x1e.4" \
         -device "pcie-root-port,id=rp6,port=6,chassis=6,slot=6,bus=pcie.0,addr=0x1e.5" \
+        -device "pcie-root-port,id=rp7,port=7,chassis=7,slot=7,bus=pcie.0,addr=0x1e.6" \
         -drive id=pvscsi_disk0,if=none,format=raw,file="${FAST_PVSCSI_IMG}" \
         -device "pvscsi,id=pvscsi0,bus=rp1,romfile=" \
         -device "scsi-hd,bus=pvscsi0.0,scsi-id=0,drive=pvscsi_disk0,vendor=RXNU,product=VMWARE-PVSCSI,serial=RXNU-PVSCSI-3300" \
@@ -341,6 +342,8 @@ FAST_GUEST_CMDS
         -drive id=mptsas_disk0,if=none,format=raw,file="${FAST_MPTSAS_IMG}" \
         -device "mptsas1068,id=mptsas0,sas_address=0x52584e5500000039,bus=rp6,romfile=" \
         -device "scsi-hd,bus=mptsas0.0,scsi-id=0,drive=mptsas_disk0,vendor=RXNU,product=LSI-SAS1068,serial=RXNU-MPTSAS-3900" \
+        -netdev user,id=gbe82545_net0,net=10.0.9.0/24 \
+        -device "e1000-82545em,id=gbe82545_0,netdev=gbe82545_net0,mac=52:54:00:80:86:0f,bus=rp7,romfile=" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \
@@ -348,13 +351,13 @@ FAST_GUEST_CMDS
     QEMU_RC="${PIPESTATUS[1]}"
     set -e
     BOOT_END_EPOCH="$(date +%s)"
-    echo "=== Fast Phase XXXIX QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
+    echo "=== Fast Bicentennial Phase XL QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
     if [ "${QEMU_RC}" -ne 33 ]; then
         echo "ERROR: Expected QEMU exit code 33, got ${QEMU_RC}" >&2
         exit 1
     fi
     for marker in \
-        "RXNU v38.0.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v39.0.0 Pure-Rust x86_64 Framekernel" \
         "External RXNU Test-Tools Disk (SATA port 4, RXNUTD01):" \
         "0 \*ctl embedded in KERNEL\.ELF" \
         "hw.activecpu: 4" \
@@ -364,25 +367,26 @@ FAST_GUEST_CMDS
         "1af4:105b online: DID=37" \
         "8086:1229 online: DID=38" \
         "1000:0054 online: DID=39" \
-        "M191_MACHKNOTECTL_RUN_EXIT=0" \
-        "M192_BBRCTL_RUN_EXIT=0" \
-        "M193_IOCMDGATECTL_RUN_EXIT=0" \
-        "M194_MPTSASCTL_RUN_EXIT=0" \
-        "M195_RXNU38CTL_RUN_EXIT=0" \
-        "kern.mach_kqueue_port_filt_summary:" \
-        "kern.net_tcp_bbr_v3_summary:" \
-        "kern.iokit_workloop_gate_summary:" \
-        "kern.pci_mptsas_summary:" \
-        "kern.vm_map_seal_v38_summary:" \
-        "PHASE39_M191_M195_DONE=1" \
+        "8086:100f online: DID=40" \
+        "M196_MACHKMSGCTL_RUN_EXIT=0" \
+        "M197_TCPAOCTL_RUN_EXIT=0" \
+        "M198_IOMEMMAPCTL_RUN_EXIT=0" \
+        "M199_EM82545CTL_RUN_EXIT=0" \
+        "M200_RXNU39CTL_RUN_EXIT=0" \
+        "kern.mach_kmsg_sig_guard_summary:" \
+        "kern.net_tcp_ao_paws_summary:" \
+        "kern.iokit_connect_memmap_summary:" \
+        "kern.pci_e1000_82545em_summary:" \
+        "kern.ktrr_lockdown_v39_summary:" \
+        "PHASE40_M196_M200_DONE=1" \
         "127.0.0.1 ping statistics" \
         "FAST_PING_CTRL_C_RECOVERED_OK=1"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
-            echo "ERROR: Missing mandatory Phase XXXIX marker: ${marker}" >&2
+            echo "ERROR: Missing mandatory Bicentennial Phase XL marker: ${marker}" >&2
             exit 1
         fi
     done
-    echo "=== PHASE XXXIX (M191..M195, v38.0.0 195-MILESTONE MAJOR GA, 39 VT-d DOMAINS, SECONDARY PCIE BUS 1..6) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
+    echo "=== BICENTENNIAL PHASE XL (M196..M200, v39.0.0 200-MILESTONE MAJOR GA, 40 VT-d DOMAINS, SECONDARY PCIE BUS 1..7 FULL 8-BUS) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
     exit 0
 fi
 
@@ -853,7 +857,7 @@ GUEST_CMDS
         -device ide-hd,drive=sata_basesystem,bus=ide.3 \
         -drive id=sata_apfs_data,if=none,format=raw,file="${DATA_APFS_IMG}" \
         -device ide-hd,drive=sata_apfs_data,bus=ide.1 \
-        -drive id=sata_test_tools,if=none,format=raw,readonly=on,file="${FULL_TEST_TOOLS_IMG}" \
+        -drive id=sata_test_tools,if=none,format=raw,snapshot=on,file="${FULL_TEST_TOOLS_IMG}" \
         -device ide-hd,drive=sata_test_tools,bus=ide.4 \
         -netdev user,id=net1,net=10.0.3.0/24 \
         -device e1000e,netdev=net1,mac=52:54:00:e1:00:0e \
@@ -877,6 +881,7 @@ GUEST_CMDS
         -device "pcie-root-port,id=rp4,port=4,chassis=4,slot=4,bus=pcie.0,addr=0x1e.3" \
         -device "pcie-root-port,id=rp5,port=5,chassis=5,slot=5,bus=pcie.0,addr=0x1e.4" \
         -device "pcie-root-port,id=rp6,port=6,chassis=6,slot=6,bus=pcie.0,addr=0x1e.5" \
+        -device "pcie-root-port,id=rp7,port=7,chassis=7,slot=7,bus=pcie.0,addr=0x1e.6" \
         -drive id=pvscsi_disk0,if=none,format=raw,file="${PVSCSI_IMG}" \
         -device "pvscsi,id=pvscsi0,bus=rp1,romfile=" \
         -device "scsi-hd,bus=pvscsi0.0,scsi-id=0,drive=pvscsi_disk0,vendor=RXNU,product=VMWARE-PVSCSI,serial=RXNU-PVSCSI-3300" \
@@ -892,6 +897,8 @@ GUEST_CMDS
         -drive id=mptsas_disk0,if=none,format=raw,file="${MPTSAS_IMG}" \
         -device "mptsas1068,id=mptsas0,sas_address=0x52584e5500000039,bus=rp6,romfile=" \
         -device "scsi-hd,bus=mptsas0.0,scsi-id=0,drive=mptsas_disk0,vendor=RXNU,product=LSI-SAS1068,serial=RXNU-MPTSAS-3900" \
+        -netdev user,id=gbe82545_net0,net=10.0.9.0/24 \
+        -device "e1000-82545em,id=gbe82545_0,netdev=gbe82545_net0,mac=52:54:00:80:86:0f,bus=rp7,romfile=" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -display none \
