@@ -219,6 +219,16 @@ const STAGED_LSI53CCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/lsi53cctl.macho"));
 const STAGED_RXNU31CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rxnu31ctl.macho"));
+const STAGED_MACHLABELCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/machlabelctl.macho"));
+const STAGED_L4SKEVCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/l4skevctl.macho"));
+const STAGED_VMRECLAIMCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vmreclaimctl.macho"));
+const STAGED_ROCKERCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rockerctl.macho"));
+const STAGED_RXNU32CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rxnu32ctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -653,6 +663,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
         ("/usr/bin/vmcompctl", STAGED_VMCOMPCTL, "com.apple.vmcompctl"),
         ("/usr/bin/lsi53cctl", STAGED_LSI53CCTL, "com.apple.lsi53cctl"),
         ("/usr/bin/rxnu31ctl", STAGED_RXNU31CTL, "com.apple.rxnu31ctl"),
+        ("/usr/bin/machlabelctl", STAGED_MACHLABELCTL, "com.apple.machlabelctl"),
+        ("/usr/bin/l4skevctl", STAGED_L4SKEVCTL, "com.apple.l4skevctl"),
+        ("/usr/bin/vmreclaimctl", STAGED_VMRECLAIMCTL, "com.apple.vmreclaimctl"),
+        ("/usr/bin/rockerctl", STAGED_ROCKERCTL, "com.apple.rockerctl"),
+        ("/usr/bin/rxnu32ctl", STAGED_RXNU32CTL, "com.apple.rxnu32ctl"),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -784,6 +799,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/vmcompctl",
         "/usr/bin/lsi53cctl",
         "/usr/bin/rxnu31ctl",
+        "/usr/bin/machlabelctl",
+        "/usr/bin/l4skevctl",
+        "/usr/bin/vmreclaimctl",
+        "/usr/bin/rockerctl",
+        "/usr/bin/rxnu32ctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

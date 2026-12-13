@@ -122,6 +122,11 @@ members = [
     "bin-vmcompctl",
     "bin-lsi53cctl",
     "bin-rxnu31ctl",
+    "bin-machlabelctl",
+    "bin-l4skevctl",
+    "bin-vmreclaimctl",
+    "bin-rockerctl",
+    "bin-rxnu32ctl",
 ]
 
 [profile.release]

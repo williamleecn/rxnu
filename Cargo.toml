@@ -47,6 +47,7 @@ members = [
     "drivers/drv-pci-ehci2",
     "drivers/drv-pci-megasas",
     "drivers/drv-pci-lsi53c895a",
+    "drivers/drv-pci-rocker",
     "drivers/drv-intel-e1000e",
     "drivers/drv-intel-igc",
     "drivers/drv-hid-input",
@@ -58,7 +59,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "31.0.0"
+version = "32.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

@@ -159,6 +159,10 @@ name = "bin-ktrace-lite"
 version = "0.1.0"
 
 [[package]]
+name = "bin-l4skevctl"
+version = "31.2.0"
+
+[[package]]
 name = "bin-lockstatctl"
 version = "11.2.0"
 
@@ -181,6 +185,10 @@ version = "18.0.0"
 [[package]]
 name = "bin-machclockctl"
 version = "27.1.0"
+
+[[package]]
+name = "bin-machlabelctl"
+version = "31.1.0"
 
 [[package]]
 name = "bin-machreplyctl"
@@ -299,6 +307,10 @@ name = "bin-rlimitctl"
 version = "10.0.0"
 
 [[package]]
+name = "bin-rockerctl"
+version = "31.4.0"
+
+[[package]]
 name = "bin-rtl8139ctl"
 version = "26.4.0"
 
@@ -337,6 +349,10 @@ version = "30.0.0"
 [[package]]
 name = "bin-rxnu31ctl"
 version = "31.0.0"
+
+[[package]]
+name = "bin-rxnu32ctl"
+version = "32.0.0"
 
 [[package]]
 name = "bin-rxsh"
@@ -454,6 +470,10 @@ name = "bin-vmpressctl"
 version = "19.3.0"
 
 [[package]]
+name = "bin-vmreclaimctl"
+version = "31.3.0"
+
+[[package]]
 name = "bin-vmxnetctl"
 version = "25.4.0"
 
@@ -491,4 +511,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "31.0.0"
+version = "32.0.0"

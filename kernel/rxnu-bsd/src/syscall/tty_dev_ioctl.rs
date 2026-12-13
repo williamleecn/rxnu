@@ -232,6 +232,31 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.phase32.launch_constraints_v31.ioctl_dev_launchcons(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_machlabel_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase33.mach_service_label.ioctl_dev_machlabel(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_l4skev_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase33.l4s_kev_net.ioctl_dev_l4skev(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_vmreclaim_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase33.vm_deferred_reclaim.ioctl_dev_vmreclaim(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_pci_rocker_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase33.pci_rocker.ioctl_dev_rocker0(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_runningboard_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase33.runningboard_v32.ioctl_dev_runningboard(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }

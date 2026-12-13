@@ -197,6 +197,11 @@ pub enum VfsEntry {
     VmCompDev,
     PciLsi53cDev,
     LaunchConsDev,
+    MachLabelDev,
+    L4sKevDev,
+    VmReclaimDev,
+    PciRockerDev,
+    RunningBoardDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -136,4 +136,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_VMCOMPCTL_MACHO", "vmcompctl.macho");
     stage_optional_macho(&out_dir, "RXNU_LSI53CCTL_MACHO", "lsi53cctl.macho");
     stage_optional_macho(&out_dir, "RXNU_RXNU31CTL_MACHO", "rxnu31ctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MACHLABELCTL_MACHO", "machlabelctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_L4SKEVCTL_MACHO", "l4skevctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VMRECLAIMCTL_MACHO", "vmreclaimctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_ROCKERCTL_MACHO", "rockerctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_RXNU32CTL_MACHO", "rxnu32ctl.macho");
 }

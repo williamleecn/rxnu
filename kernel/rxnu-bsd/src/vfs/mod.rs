@@ -131,6 +131,7 @@ pub struct RamFs {
     pub phase30: crate::phase30_hub::Phase30Hub,
     pub phase31: crate::phase31_hub::Phase31Hub,
     pub phase32: crate::phase32_hub::Phase32Hub,
+    pub phase33: crate::phase33_hub::Phase33Hub,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -256,6 +257,7 @@ impl RamFs {
             phase30: crate::phase30_hub::Phase30Hub::new(),
             phase31: crate::phase31_hub::Phase31Hub::new(),
             phase32: crate::phase32_hub::Phase32Hub::new(),
+            phase33: crate::phase33_hub::Phase33Hub::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -297,16 +299,15 @@ impl RamFs {
             ("/dev/iosurface", VfsEntry::IoSurfaceDev), ("/dev/ehci0", VfsEntry::PciEhciDev),
             ("/dev/corpse", VfsEntry::CorpseDev), ("/dev/dlil", VfsEntry::DlilDev),
             ("/dev/vmxnet0", VfsEntry::PciVmxnet3Dev), ("/dev/hv", VfsEntry::HypervisorHvDev),
-            ("/dev/nstat", VfsEntry::NstatDev), ("/dev/rtl8139_0", VfsEntry::PciRtl8139Dev),
-            ("/dev/dext", VfsEntry::DriverKitDextDev), ("/dev/ipsec", VfsEntry::IpsecDev),
-            ("/dev/smc0", VfsEntry::SmcDev), ("/dev/tulip0", VfsEntry::PciTulipDev),
-            ("/dev/cfil", VfsEntry::ContentFilterDev), ("/dev/iohid", VfsEntry::IohidDev),
-            ("/dev/pfroute", VfsEntry::PfRouteDev), ("/dev/kperf", VfsEntry::KperfDev),
-            ("/dev/ehci1", VfsEntry::PciEhci2Dev), ("/dev/trustcache", VfsEntry::TrustCacheDev),
-            ("/dev/machboot", VfsEntry::MachBootDev), ("/dev/dummynet", VfsEntry::DummynetDev),
-            ("/dev/ioaccel0", VfsEntry::IoAccelDev), ("/dev/megasas0", VfsEntry::PciMegasasDev),
-            ("/dev/tcc", VfsEntry::TccDev), ("/dev/machreply", VfsEntry::MachReplyDev), ("/dev/pktap", VfsEntry::PktapDev),
-            ("/dev/vmcomp", VfsEntry::VmCompDev), ("/dev/lsi0", VfsEntry::PciLsi53cDev), ("/dev/launchcons", VfsEntry::LaunchConsDev),
+            ("/dev/nstat", VfsEntry::NstatDev), ("/dev/rtl8139_0", VfsEntry::PciRtl8139Dev), ("/dev/dext", VfsEntry::DriverKitDextDev),
+            ("/dev/ipsec", VfsEntry::IpsecDev), ("/dev/smc0", VfsEntry::SmcDev), ("/dev/tulip0", VfsEntry::PciTulipDev),
+            ("/dev/cfil", VfsEntry::ContentFilterDev), ("/dev/iohid", VfsEntry::IohidDev), ("/dev/pfroute", VfsEntry::PfRouteDev),
+            ("/dev/kperf", VfsEntry::KperfDev), ("/dev/ehci1", VfsEntry::PciEhci2Dev), ("/dev/trustcache", VfsEntry::TrustCacheDev),
+            ("/dev/machboot", VfsEntry::MachBootDev), ("/dev/dummynet", VfsEntry::DummynetDev), ("/dev/ioaccel0", VfsEntry::IoAccelDev),
+            ("/dev/megasas0", VfsEntry::PciMegasasDev), ("/dev/tcc", VfsEntry::TccDev), ("/dev/machreply", VfsEntry::MachReplyDev),
+            ("/dev/pktap", VfsEntry::PktapDev), ("/dev/vmcomp", VfsEntry::VmCompDev), ("/dev/lsi0", VfsEntry::PciLsi53cDev),
+            ("/dev/launchcons", VfsEntry::LaunchConsDev), ("/dev/machlabel", VfsEntry::MachLabelDev), ("/dev/l4skev", VfsEntry::L4sKevDev),
+            ("/dev/vmreclaim", VfsEntry::VmReclaimDev), ("/dev/rocker0", VfsEntry::PciRockerDev), ("/dev/runningboard", VfsEntry::RunningBoardDev),
         ] {
             g.insert(String::from(p), e);
         }
@@ -933,6 +934,7 @@ impl RamFs {
         self.phase30.on_process_exit(pid);
         self.phase31.on_process_exit(pid);
         self.phase32.on_process_exit(pid);
+        self.phase33.on_process_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

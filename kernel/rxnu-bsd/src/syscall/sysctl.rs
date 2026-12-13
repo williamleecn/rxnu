@@ -295,6 +295,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.vm_compressor_wkdm_summary" => Some(&[1, 239]),
         "kern.pci_lsi53c895a_summary" => Some(&[1, 240]),
         "kern.launch_constraints_v31_summary" => Some(&[1, 241]),
+        "kern.mach_service_label_summary" => Some(&[1, 242]),
+        "kern.l4s_kev_net_summary" => Some(&[1, 243]),
+        "kern.vm_deferred_reclaim_summary" => Some(&[1, 244]),
+        "kern.pci_rocker_summary" => Some(&[1, 245]),
+        "kern.runningboard_v32_summary" => Some(&[1, 246]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -370,7 +375,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v31.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v32.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -737,7 +742,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             s.push('\0');
             Ok((s.into_bytes(), false))
         }
-        (1, leaf @ 175..=241) => {
+        (1, leaf @ 175..=246) => {
             super::sysctl_phase25::try_resolve_phase_summary_oid(proc, leaf)
                 .unwrap_or(Err(Errno::Enoent))
         }
