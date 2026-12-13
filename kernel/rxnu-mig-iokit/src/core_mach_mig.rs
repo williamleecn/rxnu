@@ -724,6 +724,7 @@ impl IokitMigServer {
         let Some((vma_start, vma_sz, vma_prot)) = task.vm.lock().query_vm_region(query_addr) else {
             return Err(KernReturn::InvalidAddress);
         };
+        let pages = ((vma_sz / 4096).max(1)).min(u32::MAX as u64) as u32;
         let mut words = alloc::vec![0u32; req_cnt];
         if !words.is_empty() {
             words[0] = vma_prot.to_mach_prot() as u32;
@@ -733,6 +734,12 @@ impl IokitMigServer {
         }
         if words.len() > 2 {
             words[2] = 1; // VM_INHERIT_COPY
+        }
+        if words.len() > 6 {
+            words[6] = pages; // pages_resident
+        }
+        if words.len() > 13 {
+            words[13] = 2; // share_mode = SM_PRIVATE (2) at byte +52, is_submap = 0 at byte +53
         }
         let mut out = Vec::with_capacity(60 + words.len() * 4);
         MachMsgHeaderWire {
@@ -766,20 +773,68 @@ impl IokitMigServer {
         let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
         r.skip_ndr()?;
         let query_addr = r.read_u64()?;
-        let _flavor = r.read_u32()?;
-        let req_cnt = (r.read_u32()? as usize).min(10);
+        let flavor = r.read_u32()?;
+        let req_cnt = (r.read_u32()? as usize).min(16);
         let Some((vma_start, vma_sz, vma_prot)) = task.vm.lock().query_vm_region(query_addr) else {
             return Err(KernReturn::InvalidAddress);
         };
-        let mut words = alloc::vec![0u32; req_cnt];
-        if !words.is_empty() {
-            words[0] = vma_prot.to_mach_prot() as u32;
-        }
-        if words.len() > 1 {
-            words[1] = 7; // max_protection
-        }
-        if words.len() > 2 {
-            words[2] = 1; // VM_INHERIT_COPY
+        let pages = ((vma_sz / 4096).max(1)).min(u32::MAX as u64) as u32;
+        let out_cnt = match flavor {
+            12 => req_cnt.min(5),
+            10 | 11 | 13 => req_cnt.min(11),
+            _ => req_cnt.min(10),
+        };
+        let mut words = alloc::vec![0u32; out_cnt];
+        match flavor {
+            12 => {
+                // `VM_REGION_TOP_INFO` (`5` words): `obj_id`, `ref_count`, `private_pages_resident`,
+                // `shared_pages_resident`, `share_mode` (`SM_PRIVATE = 2` in low byte at `+16`)
+                if !words.is_empty() {
+                    words[0] = ((vma_start >> 12) as u32).max(1);
+                }
+                if words.len() > 1 {
+                    words[1] = 1;
+                }
+                if words.len() > 2 {
+                    words[2] = pages;
+                }
+                if words.len() > 3 {
+                    words[3] = 0;
+                }
+                if words.len() > 4 {
+                    words[4] = 2; // SM_PRIVATE = 2
+                }
+            }
+            10 | 11 | 13 => {
+                // `VM_REGION_EXTENDED_INFO` (`9..=11` words): `share_mode` at byte `+28` (`words[7]`)
+                if !words.is_empty() {
+                    words[0] = vma_prot.to_mach_prot() as u32;
+                }
+                if words.len() > 1 {
+                    words[1] = 0;
+                }
+                if words.len() > 2 {
+                    words[2] = pages;
+                }
+                if words.len() > 7 {
+                    words[7] = 2; // SM_PRIVATE = 2
+                }
+                if words.len() > 8 {
+                    words[8] = 1;
+                }
+            }
+            _ => {
+                // `VM_REGION_BASIC_INFO_64` (`9` words)
+                if !words.is_empty() {
+                    words[0] = vma_prot.to_mach_prot() as u32;
+                }
+                if words.len() > 1 {
+                    words[1] = 7; // max_protection
+                }
+                if words.len() > 2 {
+                    words[2] = 1; // VM_INHERIT_COPY
+                }
+            }
         }
         let mut out = Vec::with_capacity(68 + words.len() * 4);
         MachMsgHeaderWire {

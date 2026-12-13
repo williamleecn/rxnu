@@ -48,14 +48,15 @@ pub(super) fn encode_darwin_stat64_info(
     } else {
         (uid, gid)
     };
+    let norm_mode = if matches!(norm_path, "/private/var/db/mds" | "/var/db/mds") && (info.mode & 0o170000) == 0o040000 { 0o040755 } else { info.mode };
     let mut b = [0u8; 144];
     b[0..4].copy_from_slice(&dev_id.to_le_bytes());
-    b[4..6].copy_from_slice(&info.mode.to_le_bytes());
+    b[4..6].copy_from_slice(&norm_mode.to_le_bytes());
     b[6..8].copy_from_slice(&1u16.to_le_bytes());
     b[8..16].copy_from_slice(&info.ino.to_le_bytes());
     b[16..20].copy_from_slice(&eff_uid.to_le_bytes());
     b[20..24].copy_from_slice(&eff_gid.to_le_bytes());
-    let rdev = crate::macos_cli_top_ps::darwin_rdev_for_dev_path(norm_path, info.ino, info.mode);
+    let rdev = crate::macos_cli_top_ps::darwin_rdev_for_dev_path(norm_path, info.ino, norm_mode);
     if rdev != 0 {
         b[24..28].copy_from_slice(&rdev.to_le_bytes());
     }

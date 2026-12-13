@@ -422,6 +422,7 @@ const ALLOWED_GUI_LAUNCH_DAEMONS: &[&str] = &[
     "com.apple.DiskArbitration.diskarbitrationd.plist", "com.apple.opendirectoryd.plist",
     "com.apple.configd.plist", "com.apple.SystemConfiguration.configd.plist",
     "com.apple.fontd.plist", "com.apple.MobileFileIntegrity.plist",
+    "com.apple.systemkeychain.plist",
 ];
 
 const ALLOWED_GUI_LAUNCH_AGENTS: &[&str] = &[
@@ -442,7 +443,8 @@ const GUI_RECOVERY_DIRS: &[&str] = &[
     "/private/var/db/mds", "/private/var/db/mds/system", "/private/var/db/mds/messages",
     "/private/var/db/hidd", "/private/var/db/RunningBoard", "/private/var/db/locationd",
     "/private/var/root", "/private/var/root/Library", "/private/var/root/Library/Caches",
-    "/private/var/root/Library/Preferences", "/private/var/folders", "/private/var/folders/zz",
+    "/private/var/root/Library/Preferences", "/private/var/root/Library/Keychains",
+    "/private/var/folders", "/private/var/folders/zz",
     "/private/var/protected", "/private/var/protected/trustd",
     "/private/var/protected/trustd/private", "/private/var/Keychains", "/private/etc",
     "/Library", "/Library/Caches", "/Library/Caches/com.apple.iconservices.store",
@@ -684,6 +686,8 @@ pub fn provision_gui_recovery_launchd_overlay(vfs: &RamFs) {
         "/System/Library/CoreServices/RecoveryOS Agent.app/Contents/MacOS/RecoveryOS Agent",
         "/System/Library/CoreServices/Language Chooser.app/Contents/MacOS/Language Chooser",
         "/System/Installation/CDIS/Recovery Springboard.app/Contents/MacOS/Recovery Springboard",
+        "/System/Installation/CDIS/launchprogresswindow",
+        "/usr/sbin/systemkeychain",
     ] {
         if let Ok(src) = vfs.open_file_page_source(gui_bin) {
             let _ = MachOCodeSignature::verify_page0_and_extract(&src, true);

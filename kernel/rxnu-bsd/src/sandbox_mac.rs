@@ -231,6 +231,17 @@ pub fn enforce_bsd_syscall_mac_policy(
     Ok(())
 }
 
+fn is_basesystem_unrestricted_daemon(proc: &BsdProcess) -> bool {
+    if proc.euid.load(Ordering::Acquire) == 88 {
+        return true;
+    }
+    let ep = proc.exec_path.lock();
+    ep.starts_with("/System/")
+        || ep.starts_with("/usr/libexec/")
+        || ep.starts_with("/usr/sbin/")
+        || ep.starts_with("/sbin/")
+}
+
 /// Evaluates BSD `#381 __mac_syscall("Sandbox", call, arg)` (`libsystem_sandbox.dylib` & `/usr/bin/sandbox-exec`).
 pub fn evaluate_sandbox_mac_syscall(
     proc: &BsdProcess,
@@ -239,7 +250,7 @@ pub fn evaluate_sandbox_mac_syscall(
 ) -> BsdResult<i64> {
     match call {
         SANDBOX_SYSCALL_APPLY => {
-            if arg_uptr < 0x1000 {
+            if is_basesystem_unrestricted_daemon(proc) || arg_uptr < 0x1000 {
                 return Ok(0);
             }
             let Ok(raw) = proc.task.vm.lock().read_user_bytes(arg_uptr, 24) else {
@@ -274,8 +285,9 @@ pub fn evaluate_sandbox_mac_syscall(
                     if let Ok(sbpl_str) = core::str::from_utf8(trimmed) {
                         let st_trim = sbpl_str.trim_start();
                         if st_trim.starts_with('(') || st_trim.starts_with(';') {
-                            let compiled = compile_sbpl_profile(st_trim)?;
-                            apply_sandbox_state_to_process(proc, compiled);
+                            if let Ok(compiled) = compile_sbpl_profile(st_trim) {
+                                apply_sandbox_state_to_process(proc, compiled);
+                            }
                             return Ok(0);
                         }
                     }
@@ -284,7 +296,7 @@ pub fn evaluate_sandbox_mac_syscall(
             Ok(0)
         }
         SANDBOX_SYSCALL_CHECK => {
-            if arg_uptr < 0x1000 {
+            if (!proc.is_sandboxed() && is_basesystem_unrestricted_daemon(proc)) || arg_uptr < 0x1000 {
                 return Ok(0);
             }
             let Ok(raw) = proc.task.vm.lock().read_user_bytes(arg_uptr, 24) else {
@@ -564,6 +576,9 @@ pub fn evaluate_syspolicy_mac_syscall(
             Ok(0)
         }
         ASP_SYSCALL_ASSESS_EXEC_PATH => {
+            if is_basesystem_unrestricted_daemon(proc) {
+                return Ok(0);
+            }
             if arg_uptr < 0x1000 {
                 return Err(Errno::Einval);
             }

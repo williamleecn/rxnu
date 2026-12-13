@@ -259,3 +259,61 @@ fn test_m93_system_override_vfs_purge_rlimit_control_socket_delegate_and_sysctl(
         SyscallAction::ReturnToUser(0)
     ));
 }
+
+#[test]
+fn test_wave6_launchd_u64_max_system_override_and_mds_stat64_mode() {
+    use rxnu_bsd::syscall::SYS_LSTAT64;
+    let vfs = RamFs::new(true);
+    vfs.mkdir("/private").unwrap();
+    vfs.mkdir("/private/var").unwrap();
+    vfs.mkdir("/private/var/db").unwrap();
+    vfs.mkdir("/private/var/db/mds").unwrap();
+    vfs.chmod_path("/private/var/db/mds", 0o1777, false).unwrap();
+
+    let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let router = XnuSyscallRouter::new(mig);
+    let root_proc = BsdProcess::spawn_new(9399, 0, Arc::clone(&vfs), false);
+    let mut stats = SyscallStats::default();
+
+    // 1. launchd quiesce worker `#454 system_override(u64::MAX, 0x3)` clamps and returns 0.
+    let umax_frame = bsd_frame(
+        SYS_SYSTEM_OVERRIDE,
+        u64::MAX,
+        SYS_OVERRIDE_IO_THROTTLE | SYS_OVERRIDE_CPU_THROTTLE,
+        0,
+        0,
+        0,
+        0,
+    );
+    assert!(matches!(
+        router.dispatch(&root_proc, &umax_frame, &mut stats),
+        SyscallAction::ReturnToUser(0)
+    ));
+    assert!(matches!(
+        router.dispatch(&root_proc, &bsd_frame(SYS_SYSTEM_OVERRIDE, 0, 0, 0, 0, 0, 0), &mut stats),
+        SyscallAction::ReturnToUser(0)
+    ));
+
+    // 2. `lstat64("/private/var/db/mds")` reports `0o040755` even when underlying mode is `0o041777`.
+    let va = root_proc
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0x4200_0000, false, true, 4096, 0, VmProt::RW)
+        .unwrap();
+    let path_va = va;
+    let st_va = va + 0x100;
+    root_proc
+        .task
+        .vm
+        .lock()
+        .write_user_bytes(path_va, b"/private/var/db/mds\0")
+        .unwrap();
+    assert!(matches!(
+        router.dispatch(&root_proc, &bsd_frame(SYS_LSTAT64, path_va, st_va, 0, 0, 0, 0), &mut stats),
+        SyscallAction::ReturnToUser(0)
+    ));
+    let raw_st = root_proc.task.vm.lock().read_user_bytes(st_va, 144).unwrap();
+    let st_mode = u16::from_le_bytes([raw_st[4], raw_st[5]]);
+    assert_eq!(st_mode, 0o040755, "expected 0o040755 for /private/var/db/mds, got {:#o}", st_mode);
+}

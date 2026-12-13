@@ -443,3 +443,101 @@ fn test_wave4_dirhelper_bootstrap_404_405_439_xpc_and_47213_reply() {
     assert!(hdr_xpc.is_complex());
     assert_ne!(u32::from_le_bytes(rep_xpc[28..32].try_into().unwrap()), 0);
 }
+
+#[test]
+fn test_wave6_top_mig_4816_vm_region_top_extended_basic_and_4815_share_mode() {
+    use rxnu_mach::vm::VmProt;
+    use rxnu_mig_iokit::{MIG_MACH_VM_REGION, MIG_MACH_VM_REGION_RECURSE};
+
+    let srv = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let task = MachTaskContext::new(777, 0, false);
+    let mapped_va = task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0, true, false, 16384, 0xFFF, VmProt::RW)
+        .unwrap();
+    let (task_port, reply_port) = {
+        let mut ipc = task.ipc.lock();
+        (
+            ipc.insert_send_right(IpcPort::new_kobject(KernelObject::Task { pid: 777, uid: 0 }))
+                .unwrap(),
+            ipc.allocate_receive_port(),
+        )
+    };
+
+    let build_vm_reg_req = |msgh_id: i32, addr: u64, arg1: u32, req_cnt: u32| -> Vec<u8> {
+        let mut out = Vec::new();
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+            msgh_size: 0,
+            msgh_remote_port: task_port,
+            msgh_local_port: reply_port,
+            msgh_voucher_port: 0,
+            msgh_id,
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&addr.to_le_bytes());
+        out.extend_from_slice(&arg1.to_le_bytes());
+        out.extend_from_slice(&req_cnt.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        out
+    };
+
+    // 1. `MIG 4816` `flavor = 12` (`VM_REGION_TOP_INFO`, 5 words): `words[4]` low byte == `SM_PRIVATE (2)`
+    let rep_top = srv.handle_request_packet(
+        &task,
+        &build_vm_reg_req(MIG_MACH_VM_REGION, mapped_va, 12, 5),
+    );
+    let hdr_top = MachMsgHeaderWire::decode(&rep_top).unwrap();
+    assert_eq!(hdr_top.msgh_id, 4916);
+    assert!(hdr_top.is_complex());
+    // Complex reply layout: Header(24) + desc_cnt(4) + PortDesc(12) + NDR(8) + addr(8) + size(8) + infoCnt(4) = 68
+    let cnt_top = u32::from_le_bytes(rep_top[64..68].try_into().unwrap()) as usize;
+    assert_eq!(cnt_top, 5);
+    let top_obj_id = u32::from_le_bytes(rep_top[68..72].try_into().unwrap());
+    let top_ref_cnt = u32::from_le_bytes(rep_top[72..76].try_into().unwrap());
+    let top_priv_pages = u32::from_le_bytes(rep_top[76..80].try_into().unwrap());
+    let top_share_mode = rep_top[68 + 16];
+    assert!(top_obj_id >= 1 && top_ref_cnt == 1 && top_priv_pages == 4);
+    assert_eq!(top_share_mode, 2, "VM_REGION_TOP_INFO share_mode must be SM_PRIVATE (2)");
+    assert!((1..=8).contains(&top_share_mode));
+
+    // 2. `MIG 4816` `flavor = 10` (`VM_REGION_EXTENDED_INFO`, 9..11 words): `words[7]` low byte == `SM_PRIVATE (2)`
+    let rep_ext = srv.handle_request_packet(
+        &task,
+        &build_vm_reg_req(MIG_MACH_VM_REGION, mapped_va, 10, 11),
+    );
+    let cnt_ext = u32::from_le_bytes(rep_ext[64..68].try_into().unwrap()) as usize;
+    assert_eq!(cnt_ext, 11);
+    let ext_pages = u32::from_le_bytes(rep_ext[68 + 8..68 + 12].try_into().unwrap());
+    let ext_share_mode = rep_ext[68 + 28];
+    assert_eq!(ext_pages, 4);
+    assert_eq!(ext_share_mode, 2, "VM_REGION_EXTENDED_INFO share_mode must be SM_PRIVATE (2)");
+
+    // 3. `MIG 4816` `flavor = 9` (`VM_REGION_BASIC_INFO_64`, 9 words)
+    let rep_bas = srv.handle_request_packet(
+        &task,
+        &build_vm_reg_req(MIG_MACH_VM_REGION, mapped_va, 9, 9),
+    );
+    let cnt_bas = u32::from_le_bytes(rep_bas[64..68].try_into().unwrap()) as usize;
+    assert_eq!(cnt_bas, 9);
+    assert_eq!(u32::from_le_bytes(rep_bas[68..72].try_into().unwrap()), 3); // RW
+    assert_eq!(u32::from_le_bytes(rep_bas[72..76].try_into().unwrap()), 7); // max_prot
+
+    // 4. `MIG 4815` (`mach_vm_region_recurse`, 19 words): `words[6] == 4`, `words[13]` low byte == `SM_PRIVATE (2)`
+    let rep_rec = srv.handle_request_packet(
+        &task,
+        &build_vm_reg_req(MIG_MACH_VM_REGION_RECURSE, mapped_va, 0, 19),
+    );
+    // Simple reply layout: Header(24) + NDR(8) + RetCode(4) + addr(8) + size(8) + depth(4) + infoCnt(4) = 60
+    assert_eq!(i32::from_le_bytes(rep_rec[32..36].try_into().unwrap()), 0);
+    let cnt_rec = u32::from_le_bytes(rep_rec[56..60].try_into().unwrap()) as usize;
+    assert_eq!(cnt_rec, 19);
+    let rec_pages = u32::from_le_bytes(rep_rec[60 + 24..60 + 28].try_into().unwrap());
+    let rec_share_mode = rep_rec[60 + 52];
+    let rec_is_submap = rep_rec[60 + 53];
+    assert_eq!(rec_pages, 4);
+    assert_eq!(rec_share_mode, 2);
+    assert_eq!(rec_is_submap, 0);
+}

@@ -126,7 +126,7 @@ impl SysOverrideSubsystem {
         if proc.euid.load(Ordering::Acquire) != 0 {
             return Err(Errno::Eperm);
         }
-        if (flags & !SYS_OVERRIDE_VALID_MASK) != 0 || timeout_ns > SYS_OVERRIDE_MAX_TIMEOUT_NS {
+        if (flags & !SYS_OVERRIDE_VALID_MASK) != 0 {
             return Err(Errno::Einval);
         }
 
@@ -135,7 +135,8 @@ impl SysOverrideSubsystem {
                 .store(SYS_OVERRIDE_DISABLE, Ordering::Release);
             self.deadline_ns.store(0, Ordering::Release);
         } else {
-            let deadline = rxnu_hal::time::monotonic_ns().saturating_add(timeout_ns);
+            let clamped_ns = timeout_ns.min(SYS_OVERRIDE_MAX_TIMEOUT_NS);
+            let deadline = rxnu_hal::time::monotonic_ns().saturating_add(clamped_ns);
             self.deadline_ns.store(deadline, Ordering::Release);
             self.active_mask.store(flags, Ordering::Release);
         }

@@ -573,7 +573,8 @@ impl RamFs {
             b.push_u32(0, ATTR_CMN_GRPID, 0);
         }
         if (cmn & ATTR_CMN_ACCESSMASK) != 0 {
-            b.push_u32(0, ATTR_CMN_ACCESSMASK, u32::from(st.mode));
+            let am = if matches!(full_path, "/private/var/db/mds" | "/var/db/mds") && (st.mode & 0o170000) == 0o040000 { 0o040755 } else { st.mode };
+            b.push_u32(0, ATTR_CMN_ACCESSMASK, u32::from(am));
         }
         if (cmn & ATTR_CMN_FLAGS) != 0 {
             b.push_u32(0, ATTR_CMN_FLAGS, 0);
