@@ -75,6 +75,10 @@ name = "bin-csrlinkctl"
 version = "17.0.0"
 
 [[package]]
+name = "bin-cxl3ctl"
+version = "33.4.0"
+
+[[package]]
 name = "bin-displayctl"
 version = "0.1.0"
 
@@ -203,6 +207,10 @@ name = "bin-machnotifyctl"
 version = "32.1.0"
 
 [[package]]
+name = "bin-machpsetctl"
+version = "33.1.0"
+
+[[package]]
 name = "bin-machreplyctl"
 version = "30.1.0"
 
@@ -241,6 +249,10 @@ version = "13.1.0"
 [[package]]
 name = "bin-net-hid"
 version = "1.0.0"
+
+[[package]]
+name = "bin-netagentctl"
+version = "33.2.0"
 
 [[package]]
 name = "bin-netbox"
@@ -375,6 +387,10 @@ name = "bin-rxnu33ctl"
 version = "33.0.0"
 
 [[package]]
+name = "bin-rxnu34ctl"
+version = "34.0.0"
+
+[[package]]
 name = "bin-rxsh"
 version = "1.0.0"
 
@@ -486,6 +502,10 @@ name = "bin-vmcompctl"
 version = "30.3.0"
 
 [[package]]
+name = "bin-vmledgerctl"
+version = "33.3.0"
+
+[[package]]
 name = "bin-vmpressctl"
 version = "19.3.0"
 
@@ -531,4 +551,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "33.0.0"
+version = "34.0.0"

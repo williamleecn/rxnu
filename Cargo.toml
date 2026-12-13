@@ -49,6 +49,7 @@ members = [
     "drivers/drv-pci-lsi53c895a",
     "drivers/drv-pci-rocker",
     "drivers/drv-pci-pvscsi",
+    "drivers/drv-pci-cxl-type3",
     "drivers/drv-intel-e1000e",
     "drivers/drv-intel-igc",
     "drivers/drv-hid-input",
@@ -60,7 +61,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "33.0.0"
+version = "34.0.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 

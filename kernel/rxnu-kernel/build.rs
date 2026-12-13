@@ -146,4 +146,9 @@ fn main() {
     stage_optional_macho(&out_dir, "RXNU_IOKITREPCTL_MACHO", "iokitrepctl.macho");
     stage_optional_macho(&out_dir, "RXNU_PVSCSICTL_MACHO", "pvscsictl.macho");
     stage_optional_macho(&out_dir, "RXNU_RXNU33CTL_MACHO", "rxnu33ctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_MACHPSETCTL_MACHO", "machpsetctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_NETAGENTCTL_MACHO", "netagentctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_VMLEDGERCTL_MACHO", "vmledgerctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_CXL3CTL_MACHO", "cxl3ctl.macho");
+    stage_optional_macho(&out_dir, "RXNU_RXNU34CTL_MACHO", "rxnu34ctl.macho");
 }

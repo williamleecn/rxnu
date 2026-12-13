@@ -239,6 +239,16 @@ const STAGED_PVSCSICTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pvscsictl.macho"));
 const STAGED_RXNU33CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rxnu33ctl.macho"));
+const STAGED_MACHPSETCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/machpsetctl.macho"));
+const STAGED_NETAGENTCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/netagentctl.macho"));
+const STAGED_VMLEDGERCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vmledgerctl.macho"));
+const STAGED_CXL3CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cxl3ctl.macho"));
+const STAGED_RXNU34CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rxnu34ctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -683,6 +693,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
         ("/usr/bin/iokitrepctl", STAGED_IOKITREPCTL, "com.apple.iokitrepctl"),
         ("/usr/bin/pvscsictl", STAGED_PVSCSICTL, "com.apple.pvscsictl"),
         ("/usr/bin/rxnu33ctl", STAGED_RXNU33CTL, "com.apple.rxnu33ctl"),
+        ("/usr/bin/machpsetctl", STAGED_MACHPSETCTL, "com.apple.machpsetctl"),
+        ("/usr/bin/netagentctl", STAGED_NETAGENTCTL, "com.apple.netagentctl"),
+        ("/usr/bin/vmledgerctl", STAGED_VMLEDGERCTL, "com.apple.vmledgerctl"),
+        ("/usr/bin/cxl3ctl", STAGED_CXL3CTL, "com.apple.cxl3ctl"),
+        ("/usr/bin/rxnu34ctl", STAGED_RXNU34CTL, "com.apple.rxnu34ctl"),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -824,6 +839,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/iokitrepctl",
         "/usr/bin/pvscsictl",
         "/usr/bin/rxnu33ctl",
+        "/usr/bin/machpsetctl",
+        "/usr/bin/netagentctl",
+        "/usr/bin/vmledgerctl",
+        "/usr/bin/cxl3ctl",
+        "/usr/bin/rxnu34ctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

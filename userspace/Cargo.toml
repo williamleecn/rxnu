@@ -132,6 +132,11 @@ members = [
     "bin-iokitrepctl",
     "bin-pvscsictl",
     "bin-rxnu33ctl",
+    "bin-machpsetctl",
+    "bin-netagentctl",
+    "bin-vmledgerctl",
+    "bin-cxl3ctl",
+    "bin-rxnu34ctl",
 ]
 
 [profile.release]

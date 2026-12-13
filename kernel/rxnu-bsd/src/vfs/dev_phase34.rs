@@ -68,6 +68,11 @@ pub(super) fn seed_all_phase_dev_nodes(g: &mut BTreeMap<String, VfsEntry>) {
         ("/dev/ioreport", VfsEntry::IoReportDev),
         ("/dev/pvscsi0", VfsEntry::PciPvscsiDev),
         ("/dev/sbxext", VfsEntry::SbxExtDev),
+        ("/dev/machportset", VfsEntry::MachPortSetDev),
+        ("/dev/netagent", VfsEntry::NetAgentDev),
+        ("/dev/vmledger", VfsEntry::VmLedgerDev),
+        ("/dev/cxl0", VfsEntry::PciCxlDev),
+        ("/dev/krngguard", VfsEntry::KrngGuardDev),
     ] {
         g.insert(String::from(p), e);
     }
@@ -115,6 +120,11 @@ pub(super) fn is_phase_char_read_dev(entry: &VfsEntry) -> bool {
             | VfsEntry::IoReportDev
             | VfsEntry::PciPvscsiDev
             | VfsEntry::SbxExtDev
+            | VfsEntry::MachPortSetDev
+            | VfsEntry::NetAgentDev
+            | VfsEntry::VmLedgerDev
+            | VfsEntry::PciCxlDev
+            | VfsEntry::KrngGuardDev
     )
 }
 
@@ -160,6 +170,11 @@ pub(super) fn read_phase_char_dev(
         VfsEntry::IoReportDev => vfs.phase34.iokit_reporter.read_at(offset, dst),
         VfsEntry::PciPvscsiDev => vfs.phase34.pci_pvscsi.read_status_bytes(offset, dst),
         VfsEntry::SbxExtDev => vfs.phase34.sbx_ext_v33.read_at(offset, dst),
+        VfsEntry::MachPortSetDev => vfs.phase35.mach_port_set.read_at(offset, dst),
+        VfsEntry::NetAgentDev => vfs.phase35.net_agent_eyeballs.read_at(offset, dst),
+        VfsEntry::VmLedgerDev => vfs.phase35.vm_footprint_jetsam.read_at(offset, dst),
+        VfsEntry::PciCxlDev => vfs.phase35.pci_cxl_type3.read_status_bytes(offset, dst),
+        VfsEntry::KrngGuardDev => vfs.phase35.addrperm_cfi_v34.read_at(offset, dst),
         _ => Err(Errno::Einval),
     }
 }
@@ -183,5 +198,25 @@ impl FdTable {
 
     pub fn is_sbxext_dev_fd(&self, fd: i32) -> bool {
         self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::SbxExtDev)).unwrap_or(false)
+    }
+
+    pub fn is_machportset_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::MachPortSetDev)).unwrap_or(false)
+    }
+
+    pub fn is_netagent_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::NetAgentDev)).unwrap_or(false)
+    }
+
+    pub fn is_vmledger_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::VmLedgerDev)).unwrap_or(false)
+    }
+
+    pub fn is_pci_cxl_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciCxlDev)).unwrap_or(false)
+    }
+
+    pub fn is_krngguard_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::KrngGuardDev)).unwrap_or(false)
     }
 }

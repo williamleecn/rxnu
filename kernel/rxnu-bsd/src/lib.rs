@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v33.0.0` 170-Milestone & 34-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v34.0.0` 175-Milestone & 35-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -171,7 +171,18 @@ pub mod net_clat46_nat64_consts;
 pub mod pci_pvscsi;
 pub mod pci_pvscsi_consts;
 pub mod phase33_hub;
+pub mod addrperm_cfi_v34;
+pub mod addrperm_cfi_v34_consts;
+pub mod mach_port_set;
+pub mod mach_port_set_consts;
+pub mod net_agent_eyeballs;
+pub mod net_agent_eyeballs_consts;
+pub mod pci_cxl_type3;
+pub mod pci_cxl_type3_consts;
 pub mod phase34_hub;
+pub mod phase35_hub;
+pub mod vm_footprint_jetsam;
+pub mod vm_footprint_jetsam_consts;
 pub mod sbx_ext_v33;
 pub mod sbx_ext_v33_consts;
 pub mod runningboard_v32;

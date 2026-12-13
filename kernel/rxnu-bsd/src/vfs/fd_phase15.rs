@@ -540,6 +540,11 @@ impl FdTable {
             VfsEntry::IoReportDev => Ok(String::from("/dev/ioreport")),
             VfsEntry::PciPvscsiDev => Ok(String::from("/dev/pvscsi0")),
             VfsEntry::SbxExtDev => Ok(String::from("/dev/sbxext")),
+            VfsEntry::MachPortSetDev => Ok(String::from("/dev/machportset")),
+            VfsEntry::NetAgentDev => Ok(String::from("/dev/netagent")),
+            VfsEntry::VmLedgerDev => Ok(String::from("/dev/vmledger")),
+            VfsEntry::PciCxlDev => Ok(String::from("/dev/cxl0")),
+            VfsEntry::KrngGuardDev => Ok(String::from("/dev/krngguard")),
             _ => Err(Errno::Einval),
         }
     }
