@@ -41,6 +41,7 @@ drv-ivshmem-pci = { path = "../../drivers/drv-ivshmem-pci" }
 drv-sdhci-pci = { path = "../../drivers/drv-sdhci-pci" }
 drv-pci-edu = { path = "../../drivers/drv-pci-edu" }
 drv-pci-ohci = { path = "../../drivers/drv-pci-ohci" }
+drv-pci-ehci = { path = "../../drivers/drv-pci-ehci" }
 rio-kit = { path = "../rio-kit" }
 rxnu-apfs = { path = "../rxnu-apfs" }
 rxnu-hfsplus = { path = "../rxnu-hfsplus" }

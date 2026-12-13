@@ -384,6 +384,9 @@ impl FdTable {
         if matches!(entry, VfsEntry::PtmxMux) {
             entry = self.vfs.allocate_ptmx_master()?;
         }
+        if let VfsEntry::BpfDev(slot) = entry {
+            self.vfs.phase26.bpf_filter.open_slot_for_pid_raw(0, self.owner_pid, slot as usize)?;
+        }
 
         if (flags & 0x3) != O_RDONLY {
             if let VfsEntry::StreamingApfsFile { ref path, .. } = entry {
@@ -465,8 +468,12 @@ impl FdTable {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         self.vfs.guarded_fd.check_unguarded_close(self.owner_pid, fd, entry)?;
         if let Some(rem) = self.table.remove(&fd) {
-            if let VfsEntry::Socket(sid) = rem.file.entry {
-                let _ = self.vfs.phase25.kctl_utun.disconnect_session_by_key(self.owner_pid, sid as u64);
+            match rem.file.entry {
+                VfsEntry::Socket(sid) => {
+                    let _ = self.vfs.phase25.kctl_utun.disconnect_session_by_key(self.owner_pid, sid as u64);
+                }
+                VfsEntry::BpfDev(slot) => self.vfs.phase26.bpf_filter.close_slot_raw(slot as usize),
+                _ => {}
             }
         }
         Ok(())
@@ -549,6 +556,12 @@ impl FdTable {
                 file.advance_offset(n);
                 Ok(n)
             }
+            VfsEntry::PciEhciDev => {
+                let n = self.vfs.phase26.pci_ehci.read_topology_bytes(file.offset(), dst)?;
+                file.advance_offset(n);
+                Ok(n)
+            }
+            VfsEntry::BpfDev(slot) => self.vfs.phase26.bpf_filter.read_captured_bytes(*slot as usize, dst),
             VfsEntry::HidDevice(hid) => Ok(hid.read_wire_bytes(dst)),
             VfsEntry::VtConsole(pty) => {
                 let _ = self.vfs.pump_hid_into_vt0_console();
@@ -613,7 +626,7 @@ impl FdTable {
             | VfsEntry::Kqueue(_)
             | VfsEntry::PipeWrite(_)
             | VfsEntry::PtmxMux
-            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::WatchdogDev => Err(Errno::Einval),
+            | VfsEntry::FsEventsControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::IoSurfaceDev | VfsEntry::WatchdogDev => Err(Errno::Einval),
         }
     }
 
@@ -714,6 +727,7 @@ impl FdTable {
                 file.advance_offset(n);
                 Ok(n)
             }
+            VfsEntry::BpfDev(slot) => self.vfs.phase26.bpf_filter.inject_or_tap_packet_raw(*slot as usize, src),
             VfsEntry::Socket(sid) => {
                 if self.vfs.phase25.kctl_utun.has_utun_session(self.owner_pid, *sid as u64) {
                     return self.vfs.phase25.kctl_utun.inject_utun_packet_raw(self.owner_pid, *sid as u64, src);
@@ -741,68 +755,7 @@ impl FdTable {
             | VfsEntry::PtmxMux
             | VfsEntry::FsEventsControl
             | VfsEntry::FsEventsClone(_)
-            | VfsEntry::PciOhciDev | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::WatchdogDev => Err(Errno::Eacces),
-        }
-    }
-
-    pub fn ftruncate(&mut self, fd: i32, new_len: usize) -> BsdResult<()> {
-        if new_len > MAX_RAMFS_FILE_BYTES {
-            return Err(Errno::Efbig);
-        }
-        let file = Arc::clone(&self.table.get(&fd).ok_or(Errno::Ebadf)?.file);
-        if (file.flags() & 0x3) == O_RDONLY {
-            return Err(Errno::Einval);
-        }
-        match &file.entry {
-            VfsEntry::RegularFile {
-                path,
-                buf,
-                cache_id,
-                mode,
-            } => {
-                self.vfs.rlimit_ledger.check_fsize_and_record_write(
-                    &self.vfs,
-                    self.owner_pid,
-                    new_len,
-                    0,
-                )?;
-                let need_fat = self.vfs.match_fat32_mount(path).is_some();
-                let need_apfs = self.vfs.has_apfs_rw_target(path);
-                let (extended, snap) = {
-                    let mut g = buf.lock();
-                    let ext = new_len > g.len();
-                    g.resize(new_len, 0);
-                    let s = if need_fat || need_apfs {
-                        Some(g.clone())
-                    } else {
-                        None
-                    };
-                    (ext, s)
-                };
-                rotate_regular_file_cache_id(cache_id);
-                self.vfs.ubc.invalidate_file(path);
-                if let Some(ref b) = snap {
-                    if need_fat {
-                        self.vfs.persist_fat32_file_if_mounted(path, b)?;
-                    }
-                    if need_apfs {
-                        self.vfs.persist_apfs_rw_file_if_mounted(path, *mode, b)?;
-                    }
-                }
-                let notes = if extended {
-                    NOTE_WRITE | NOTE_EXTEND
-                } else {
-                    NOTE_WRITE | NOTE_ATTRIB
-                };
-                self.vfs
-                    .emit_vfs_mutation_event(path, notes, 0, Some(FSE_CONTENT_MODIFIED));
-                Ok(())
-            }
-            VfsEntry::PosixShm(shm) => {
-                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
-                shm.resize(new_len, use_hw)
-            }
-            _ => Err(Errno::Einval),
+            | VfsEntry::PciOhciDev | VfsEntry::PciEhciDev | VfsEntry::IoSurfaceDev | VfsEntry::DisplayControl | VfsEntry::PacketFilter | VfsEntry::NecpHandle(_) | VfsEntry::SkywalkCtl(_) | VfsEntry::SkywalkChannel(_) | VfsEntry::VsockDev | VfsEntry::VirtioBalloon | VfsEntry::EndpointSec | VfsEntry::EventlinkDev | VfsEntry::VirtioScsi | VfsEntry::VirtioCrypto | VfsEntry::WatchdogDev => Err(Errno::Eacces),
         }
     }
 
@@ -825,6 +778,7 @@ impl FdTable {
             VfsEntry::SdhciMmcDev => self.vfs.phase23.sdhci_mmc.read_at(offset, dst),
             VfsEntry::PciEduDev => self.vfs.phase24.pci_edu.read_at(offset, dst),
             VfsEntry::PciOhciDev => self.vfs.phase25.pci_ohci.read_topology_bytes(offset, dst),
+            VfsEntry::PciEhciDev => self.vfs.phase26.pci_ehci.read_topology_bytes(offset, dst),
             VfsEntry::PosixShm(shm) => {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.read_bytes_at(offset, dst, use_hw)

@@ -386,6 +386,12 @@ impl XnuSyscallRouter {
                             changes.push(KeventQosWire::decode(chunk)?);
                         }
                     }
+                    if num == SYS_KEVENT_ID
+                        && (proc.vfs.phase26.kqueue_gcd_v25.has_workloop(proc.pid, frame.arg0_rdi)
+                            || changes.iter().any(|c| matches!(c.filter, -10 | -13)))
+                    {
+                        return proc.vfs.phase26.kqueue_gcd_v25.handle_sys_kevent_id(proc, frame);
+                    }
 
                     let mut ready = {
                         let fds_guard = proc.fds.lock();

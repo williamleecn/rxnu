@@ -1,4 +1,4 @@
-//! Phase XIX..XXV (`CTL_KERN = 1`, leaf OIDs `175..=206`) Telemetry Summary `sysctl` Resolver.
+//! Phase XIX..XXVI (`CTL_KERN = 1`, leaf OIDs `175..=211`) Telemetry Summary `sysctl` Resolver.
 
 use crate::errno::BsdResult;
 use crate::proc::BsdProcess;
@@ -41,6 +41,11 @@ pub(super) fn try_resolve_phase_summary_oid(
         204 => proc.vfs.phase25.kctl_utun.format_summary(),
         205 => proc.vfs.phase25.pci_ohci.format_summary(),
         206 => proc.vfs.phase25.darwin24_parity.format_summary(),
+        207 => proc.vfs.phase26.iosurface_mig.format_summary(),
+        208 => proc.vfs.phase26.bpf_filter.format_summary(),
+        209 => proc.vfs.phase26.thread_rt_workgroup.format_summary(),
+        210 => proc.vfs.phase26.pci_ehci.format_summary(),
+        211 => proc.vfs.phase26.kqueue_gcd_v25.format_summary(),
         _ => return None,
     };
     s.push('\0');

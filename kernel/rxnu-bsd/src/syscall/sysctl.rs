@@ -260,6 +260,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.kctl_utun_summary" => Some(&[1, 204]),
         "kern.pci_ohci_usb_summary" => Some(&[1, 205]),
         "kern.darwin24_parity_summary" => Some(&[1, 206]),
+        "kern.iosurface_mig_summary" => Some(&[1, 207]),
+        "kern.bpf_capture_summary" => Some(&[1, 208]),
+        "kern.thread_rt_workgroup_summary" => Some(&[1, 209]),
+        "kern.pci_ehci_usb2_summary" => Some(&[1, 210]),
+        "kern.kqueue_gcd_v25_summary" => Some(&[1, 211]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => None,
@@ -268,6 +273,12 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
 
 pub(super) fn apply_sysctl_write_if_any(proc: &BsdProcess, mib: &[i32], newp: u64, newlen: usize) {
     if newp == 0 || newlen < 4 || mib.len() < 2 {
+        return;
+    }
+    if (mib[0], mib[1]) == (1, 209) && newlen >= crate::thread_rt_workgroup::THREAD_RT_CTL_WIRE_LEN {
+        if let Ok(raw24) = proc.task.vm.lock().read_user_bytes(newp, crate::thread_rt_workgroup::THREAD_RT_CTL_WIRE_LEN) {
+            let _ = proc.vfs.phase26.thread_rt_workgroup.apply_sysctl_ctl_wire(proc.pid, &raw24);
+        }
         return;
     }
     if (mib[0], mib[1]) == (1, 108) && newlen >= 8 && proc.pid == 1 {
@@ -305,7 +316,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v24.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v25.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -672,7 +683,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             s.push('\0');
             Ok((s.into_bytes(), false))
         }
-        (1, leaf @ 175..=206) => {
+        (1, leaf @ 175..=211) => {
             super::sysctl_phase25::try_resolve_phase_summary_oid(proc, leaf)
                 .unwrap_or(Err(Errno::Enoent))
         }

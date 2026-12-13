@@ -2,6 +2,7 @@
 //! - Stage M71 (`v13.1.0`): `VfsEntry::NecpHandle(u64)` (`#501 necp_open`, `#522 necp_session_open`)
 
 use super::*;
+use crate::vfs::fsevents_consts::{FSE_CONTENT_MODIFIED, NOTE_ATTRIB, NOTE_EXTEND, NOTE_WRITE};
 
 impl FdTable {
     pub fn alloc_necp_fd(&mut self, handle_id: u64) -> BsdResult<i32> {
@@ -145,6 +146,83 @@ impl FdTable {
             .map(|e| matches!(e.file.entry, VfsEntry::PciOhciDev))
             .unwrap_or(false)
     }
+
+    pub fn is_iosurface_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::IoSurfaceDev)).unwrap_or(false)
+    }
+
+    pub fn bpf_dev_slot(&self, fd: i32) -> Option<usize> {
+        self.table.get(&fd).and_then(|e| match e.file.entry {
+            VfsEntry::BpfDev(s) => Some(s as usize),
+            _ => None,
+        })
+    }
+
+    pub fn is_pci_ehci_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciEhciDev)).unwrap_or(false)
+    }
+
+    pub fn ftruncate(&mut self, fd: i32, new_len: usize) -> BsdResult<()> {
+        if new_len > MAX_RAMFS_FILE_BYTES {
+            return Err(Errno::Efbig);
+        }
+        let file = Arc::clone(&self.table.get(&fd).ok_or(Errno::Ebadf)?.file);
+        if (file.flags() & 0x3) == O_RDONLY {
+            return Err(Errno::Einval);
+        }
+        match &file.entry {
+            VfsEntry::RegularFile {
+                path,
+                buf,
+                cache_id,
+                mode,
+            } => {
+                self.vfs.rlimit_ledger.check_fsize_and_record_write(
+                    &self.vfs,
+                    self.owner_pid,
+                    new_len,
+                    0,
+                )?;
+                let need_fat = self.vfs.match_fat32_mount(path).is_some();
+                let need_apfs = self.vfs.has_apfs_rw_target(path);
+                let (extended, snap) = {
+                    let mut g = buf.lock();
+                    let ext = new_len > g.len();
+                    g.resize(new_len, 0);
+                    let s = if need_fat || need_apfs {
+                        Some(g.clone())
+                    } else {
+                        None
+                    };
+                    (ext, s)
+                };
+                rotate_regular_file_cache_id(cache_id);
+                self.vfs.ubc.invalidate_file(path);
+                if let Some(ref b) = snap {
+                    if need_fat {
+                        self.vfs.persist_fat32_file_if_mounted(path, b)?;
+                    }
+                    if need_apfs {
+                        self.vfs.persist_apfs_rw_file_if_mounted(path, *mode, b)?;
+                    }
+                }
+                let notes = if extended {
+                    NOTE_WRITE | NOTE_EXTEND
+                } else {
+                    NOTE_WRITE | NOTE_ATTRIB
+                };
+                self.vfs
+                    .emit_vfs_mutation_event(path, notes, 0, Some(FSE_CONTENT_MODIFIED));
+                Ok(())
+            }
+            VfsEntry::PosixShm(shm) => {
+                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                shm.resize(new_len, use_hw)
+            }
+            _ => Err(Errno::Einval),
+        }
+    }
+
 
     pub fn check_write_syscall_guard(&self, fd: i32, guard_opt: Option<u64>) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
@@ -299,6 +377,9 @@ impl FdTable {
             VfsEntry::SdhciMmcDev => Ok(String::from("/dev/mmcblk0")),
             VfsEntry::PciEduDev => Ok(String::from("/dev/edu0")),
             VfsEntry::PciOhciDev => Ok(String::from("/dev/ohci0")),
+            VfsEntry::IoSurfaceDev => Ok(String::from("/dev/iosurface")),
+            VfsEntry::BpfDev(s) => Ok(alloc::format!("/dev/bpf{}", s)),
+            VfsEntry::PciEhciDev => Ok(String::from("/dev/ehci0")),
             _ => Err(Errno::Einval),
         }
     }

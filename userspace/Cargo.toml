@@ -87,6 +87,11 @@ members = [
     "bin-utunctl",
     "bin-ohcictl",
     "bin-rxnu24ctl",
+    "bin-iosurfctl",
+    "bin-bpfctl",
+    "bin-thpolctl",
+    "bin-ehcictl",
+    "bin-rxnu25ctl",
 ]
 
 [profile.release]

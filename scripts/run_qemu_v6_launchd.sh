@@ -78,14 +78,14 @@ case "${ACCEL_MODE}" in
 esac
 
 if [ "${RXNU_SKIP_BUILD:-0}" != "1" ]; then
-echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v24.0.0 Major GA (M125) [accel=${ACCEL_MODE}] ==="
+echo "=== [1/3] Building UEFI Bootloader, Dynamic .rkext AHCI, Pure-Rust User Tools & RXNU v25.0.0 Quarter-Bicentennial GA (M130) [accel=${ACCEL_MODE}] ==="
 RUSTFLAGS="-D warnings" cargo build --release -p rxnu-boot-uefi --target x86_64-unknown-uefi
 RUSTFLAGS="-D warnings" cargo build --release -p elf2macho
 
 mkdir -p "${ROOT_DIR}/target/rkext_build"
 (
     cd "${ROOT_DIR}/userspace"
-    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite bin-eventlinkctl bin-msgxctl bin-stackshotctl bin-vscsictl bin-csrlinkctl bin-machbridgectl bin-maclabelctl bin-overridectl bin-vcryptoctl bin-graftpgoctl bin-aioctl bin-sendfilectl bin-clonectl bin-wdogctl bin-rxnu100ctl bin-sysvsemctl bin-aclextctl bin-vmpressctl bin-pvpanicctl bin-pidfreezectl bin-acctcoprocctl bin-fssnapctl bin-vmadvctl bin-ivshmemctl bin-fhmacctl bin-adjtimectl bin-quotactl-lite bin-iopolctl bin-sdhcictl bin-mountprivctl bin-fileportctl bin-tcredctl bin-pthcwdctl bin-eductl bin-macexecctl bin-machvmctl bin-migpolctl bin-utunctl bin-ohcictl bin-rxnu24ctl; do
+    for upkg in bin-codesign-allocate bin-vm-stat bin-xattr bin-sandbox-exec bin-fswatch bin-audioctl bin-displayctl bin-rlimitctl bin-vblkctl bin-ptractl bin-pfctl-lite bin-ktrace-lite bin-shmregionctl bin-nvramctl bin-lockstatctl bin-ulockctl bin-schedqosctl bin-psynchctl bin-psemctl bin-workintctl bin-coalitionctl bin-vnetctl bin-auditctl-lite bin-necpctl-lite bin-skywalkctl bin-voucherctl bin-vsockctl bin-guardfdctl bin-uuidpolctl bin-sfictl bin-connectxctl bin-vconctl bin-reasonctl bin-fdinfoctl bin-sysrejctl bin-netqosctl bin-vballoonctl bin-esctl-lite bin-eventlinkctl bin-msgxctl bin-stackshotctl bin-vscsictl bin-csrlinkctl bin-machbridgectl bin-maclabelctl bin-overridectl bin-vcryptoctl bin-graftpgoctl bin-aioctl bin-sendfilectl bin-clonectl bin-wdogctl bin-rxnu100ctl bin-sysvsemctl bin-aclextctl bin-vmpressctl bin-pvpanicctl bin-pidfreezectl bin-acctcoprocctl bin-fssnapctl bin-vmadvctl bin-ivshmemctl bin-fhmacctl bin-adjtimectl bin-quotactl-lite bin-iopolctl bin-sdhcictl bin-mountprivctl bin-fileportctl bin-tcredctl bin-pthcwdctl bin-eductl bin-macexecctl bin-machvmctl bin-migpolctl bin-utunctl bin-ohcictl bin-rxnu24ctl bin-iosurfctl bin-bpfctl bin-thpolctl bin-ehcictl bin-rxnu25ctl; do
         RUSTFLAGS="-D warnings" cargo rustc --release -p "${upkg}" --target x86_64-unknown-none -- \
             -C relocation-model=pic \
             -C link-arg=-Tuser_pie.ld \
@@ -326,6 +326,21 @@ mkdir -p "${ROOT_DIR}/target/rkext_build"
 "${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
     --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu24ctl" \
     --out "${ROOT_DIR}/target/rkext_build/rxnu24ctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-iosurfctl" \
+    --out "${ROOT_DIR}/target/rkext_build/iosurfctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-bpfctl" \
+    --out "${ROOT_DIR}/target/rkext_build/bpfctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-thpolctl" \
+    --out "${ROOT_DIR}/target/rkext_build/thpolctl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-ehcictl" \
+    --out "${ROOT_DIR}/target/rkext_build/ehcictl.macho"
+"${ROOT_DIR}/target/release/elf2macho" --mode static-pie-exe --entry main \
+    --in "${ROOT_DIR}/userspace/target/x86_64-unknown-none/release/bin-rxnu25ctl" \
+    --out "${ROOT_DIR}/target/rkext_build/rxnu25ctl.macho"
 
 CARGO_TARGET_DIR="${ROOT_DIR}/target/rkext_build" \
 RUSTFLAGS="-D warnings -C relocation-model=pic" \
@@ -413,6 +428,11 @@ RXNU_MIGPOLCTL_MACHO="${ROOT_DIR}/target/rkext_build/migpolctl.macho" \
 RXNU_UTUNCTL_MACHO="${ROOT_DIR}/target/rkext_build/utunctl.macho" \
 RXNU_OHCICTL_MACHO="${ROOT_DIR}/target/rkext_build/ohcictl.macho" \
 RXNU_RXNU24CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu24ctl.macho" \
+RXNU_IOSURFCTL_MACHO="${ROOT_DIR}/target/rkext_build/iosurfctl.macho" \
+RXNU_BPFCTL_MACHO="${ROOT_DIR}/target/rkext_build/bpfctl.macho" \
+RXNU_THPOLCTL_MACHO="${ROOT_DIR}/target/rkext_build/thpolctl.macho" \
+RXNU_EHCICTL_MACHO="${ROOT_DIR}/target/rkext_build/ehcictl.macho" \
+RXNU_RXNU25CTL_MACHO="${ROOT_DIR}/target/rkext_build/rxnu25ctl.macho" \
 CARGO_TARGET_DIR="${ROOT_DIR}/target/prod_build" \
 RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=large -C link-arg=-T${ROOT_DIR}/kernel/rxnu-kernel/linker.ld -C link-arg=--no-rosegment" \
     cargo build --release -p rxnu-kernel --target x86_64-unknown-none
@@ -495,7 +515,7 @@ GPT_PY
 }
 
 if [ "${MODE}" = "--verify-fast" ]; then
-    echo "=== [2/3] Fast Phase XXV (M121..M125, v24.0.0 Major GA, 25 VT-d Domains) 4-Core QEMU Q35 Live Verification ==="
+    echo "=== [2/3] Fast Phase XXVI (M126..M130, v25.0.0 Quarter-Bicentennial GA, 26 VT-d Domains) 4-Core QEMU Q35 Live Verification ==="
     FAST_DIR="$(mktemp -d)"
     FAST_VBLK_IMG="${FAST_DIR}/virtio_blk_fast.img"
     FAST_SD_IMG="${FAST_DIR}/sd_mmc0_fast.img"
@@ -559,18 +579,18 @@ if [ "${MODE}" = "--verify-fast" ]; then
             printf '%s\n' "${line}"
             sleep 0.05
         done << 'FAST_GUEST_CMDS'
-/usr/bin/machvmctl && echo "M121_MACHVMCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M121_MACHVMCTL_RUN_EXIT=0
-/usr/bin/migpolctl && echo "M122_MIGPOLCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M122_MIGPOLCTL_RUN_EXIT=0
-/usr/bin/utunctl && echo "M123_UTUNCTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M123_UTUNCTL_RUN_EXIT=0
-/usr/bin/ohcictl && echo "M124_OHCICTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M124_OHCICTL_RUN_EXIT=0
-/usr/bin/rxnu24ctl && echo "M125_RXNU24CTL_""RUN_EXIT=$?"
-__WAIT_FOR__ M125_RXNU24CTL_RUN_EXIT=0
-/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.mach_vm_mig_summary kern.mach_policy_pset_summary kern.kctl_utun_summary kern.pci_ohci_usb_summary kern.darwin24_parity_summary && echo "PHASE25_M121_M125_""DONE=1"
-__WAIT_FOR__ PHASE25_M121_M125_DONE=1
+/usr/bin/iosurfctl && echo "M126_IOSURFCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M126_IOSURFCTL_RUN_EXIT=0
+/usr/bin/bpfctl && echo "M127_BPFCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M127_BPFCTL_RUN_EXIT=0
+/usr/bin/thpolctl && echo "M128_THPOLCTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M128_THPOLCTL_RUN_EXIT=0
+/usr/bin/ehcictl && echo "M129_EHCICTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M129_EHCICTL_RUN_EXIT=0
+/usr/bin/rxnu25ctl && echo "M130_RXNU25CTL_""RUN_EXIT=$?"
+__WAIT_FOR__ M130_RXNU25CTL_RUN_EXIT=0
+/usr/sbin/sysctl kern.version hw.activecpu kern.dyld_flags kern.iosurface_mig_summary kern.bpf_capture_summary kern.thread_rt_workgroup_summary kern.pci_ehci_usb2_summary kern.kqueue_gcd_v25_summary && echo "PHASE26_M126_M130_""DONE=1"
+__WAIT_FOR__ PHASE26_M126_M130_DONE=1
 /sbin/ping 127.0.0.1
 __SEND_LIVE_CTRL_C__
 echo "FAST_PING_CTRL_C_""RECOVERED_OK=1"
@@ -605,6 +625,8 @@ FAST_GUEST_CMDS
         -device "edu,id=edu0,dma_mask=0xffffffffffffffff" \
         -device "pci-ohci,id=ohci0" \
         -device "usb-kbd,bus=ohci0.0,id=ohcikbd0" \
+        -device "ich9-usb-ehci1,id=ehci0" \
+        -device "usb-tablet,bus=ehci0.0,id=ehcitab0" \
         -drive id=vblk_ssd,if=none,format=raw,file="${FAST_VBLK_IMG}" \
         -device "virtio-blk-pci,drive=vblk_ssd,serial=RXNU-VBLK-1300,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
@@ -622,24 +644,24 @@ FAST_GUEST_CMDS
     QEMU_RC="${PIPESTATUS[1]}"
     set -e
     BOOT_END_EPOCH="$(date +%s)"
-    echo "=== Fast Phase XXV QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
+    echo "=== Fast Phase XXVI QEMU Exit Code: ${QEMU_RC} (Elapsed: $((BOOT_END_EPOCH - BOOT_START_EPOCH))s) ==="
     if [ "${QEMU_RC}" -ne 33 ]; then
         echo "ERROR: Expected QEMU exit code 33, got ${QEMU_RC}" >&2
         exit 1
     fi
     for marker in \
-        "RXNU v24.0.0 Pure-Rust x86_64 Framekernel" \
+        "RXNU v25.0.0 Pure-Rust x86_64 Framekernel" \
         "hw.activecpu: 4" \
-        "Apple-USB-OHCI-PCI 106b:003f online: DID=25" \
-        "M121_MACHVMCTL_RUN_EXIT=0" \
-        "M122_MIGPOLCTL_RUN_EXIT=0" \
-        "M123_UTUNCTL_RUN_EXIT=0" \
-        "M124_OHCICTL_RUN_EXIT=0" \
-        "M125_RXNU24CTL_RUN_EXIT=0" \
-        "kern.mach_vm_mig_summary:" \
-        "kern.kctl_utun_summary:" \
-        "kern.pci_ohci_usb_summary:" \
-        "kern.darwin24_parity_summary:" \
+        "Intel-ICH9-EHCI-PCI 8086:293a online: DID=26" \
+        "M126_IOSURFCTL_RUN_EXIT=0" \
+        "M127_BPFCTL_RUN_EXIT=0" \
+        "M128_THPOLCTL_RUN_EXIT=0" \
+        "M129_EHCICTL_RUN_EXIT=0" \
+        "M130_RXNU25CTL_RUN_EXIT=0" \
+        "kern.iosurface_mig_summary:" \
+        "kern.bpf_capture_summary:" \
+        "kern.pci_ehci_usb2_summary:" \
+        "kern.kqueue_gcd_v25_summary:" \
         "127.0.0.1 ping statistics" \
         "FAST_PING_CTRL_C_RECOVERED_OK=1"; do
         if ! grep -q "${marker}" "${OUT_LOG}"; then
@@ -647,7 +669,7 @@ FAST_GUEST_CMDS
             exit 1
         fi
     done
-    echo "=== PHASE XXV (M121..M125, v24.0.0 MAJOR GA, 25 VT-d DOMAINS) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
+    echo "=== PHASE XXVI (M126..M130, v25.0.0 QUARTER-BICENTENNIAL GA, 26 VT-d DOMAINS) FAST 4-CORE LIVE VERIFICATION PASSED! ==="
     exit 0
 fi
 
@@ -1099,6 +1121,8 @@ GUEST_CMDS
         -device "edu,id=edu0,dma_mask=0xffffffffffffffff" \
         -device "pci-ohci,id=ohci0" \
         -device "usb-kbd,bus=ohci0.0,id=ohcikbd0" \
+        -device "ich9-usb-ehci1,id=ehci0" \
+        -device "usb-tablet,bus=ehci0.0,id=ehcitab0" \
         -drive id=vblk_ssd,if=none,format=raw,file="${VIRTIO_BLK_IMG}" \
         -device "virtio-blk-pci,drive=vblk_ssd,serial=RXNU-VBLK-1010,disable-legacy=on,iommu_platform=${VIRTIO_GPU_IOMMU}" \
         -audiodev none,id=snd0 \

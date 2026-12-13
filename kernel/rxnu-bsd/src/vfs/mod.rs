@@ -124,6 +124,7 @@ pub struct RamFs {
     pub phase23: crate::phase23_hub::Phase23Hub,
     pub phase24: crate::phase24_hub::Phase24Hub,
     pub phase25: crate::phase25_hub::Phase25Hub,
+    pub phase26: crate::phase26_hub::Phase26Hub,
     pub shared_region_state: IrqSpinLock<SharedRegionState>,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
@@ -197,6 +198,9 @@ impl RamFs {
         init.insert(String::from("/dev/mmcblk0"), VfsEntry::SdhciMmcDev);
         init.insert(String::from("/dev/edu0"), VfsEntry::PciEduDev);
         init.insert(String::from("/dev/ohci0"), VfsEntry::PciOhciDev);
+        init.insert(String::from("/dev/iosurface"), VfsEntry::IoSurfaceDev);
+        for s in 0..4u8 { init.insert(alloc::format!("/dev/bpf{}", s), VfsEntry::BpfDev(s)); }
+        init.insert(String::from("/dev/ehci0"), VfsEntry::PciEhciDev);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
@@ -259,6 +263,7 @@ impl RamFs {
             phase23: crate::phase23_hub::Phase23Hub::new(),
             phase24: crate::phase24_hub::Phase24Hub::new(),
             phase25: crate::phase25_hub::Phase25Hub::new(),
+            phase26: crate::phase26_hub::Phase26Hub::new(),
             shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
@@ -309,6 +314,9 @@ impl RamFs {
         g.insert(String::from("/dev/mmcblk0"), VfsEntry::SdhciMmcDev);
         g.insert(String::from("/dev/edu0"), VfsEntry::PciEduDev);
         g.insert(String::from("/dev/ohci0"), VfsEntry::PciOhciDev);
+        g.insert(String::from("/dev/iosurface"), VfsEntry::IoSurfaceDev);
+        for s in 0..4u8 { g.insert(alloc::format!("/dev/bpf{}", s), VfsEntry::BpfDev(s)); }
+        g.insert(String::from("/dev/ehci0"), VfsEntry::PciEhciDev);
     }
 
     pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {
@@ -916,6 +924,7 @@ impl RamFs {
         self.phase23.on_process_exit(pid);
         self.phase24.on_process_exit(pid);
         self.phase25.on_process_exit(pid);
+        self.phase26.on_process_exit(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

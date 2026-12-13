@@ -87,6 +87,21 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.phase25.pci_ohci.ioctl_dev_ohci0(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_iosurface_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase26.iosurface_mig.ioctl_dev_iosurface(cmd, arg_uptr, proc);
+    }
+    if let Some(bpf_slot) = proc.fds.lock().bpf_dev_slot(fd) {
+        if !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD) {
+            return proc.vfs.phase26.bpf_filter.ioctl_dev_bpf(bpf_slot, cmd, arg_uptr, proc);
+        }
+    }
+    if proc.fds.lock().is_pci_ehci_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase26.pci_ehci.ioctl_dev_ehci0(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }
