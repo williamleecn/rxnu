@@ -1,0 +1,6 @@
+[package]
+name = "bin-vmpressctl"
+version = "19.3.0"
+edition = "2021"
+
+[dependencies]
