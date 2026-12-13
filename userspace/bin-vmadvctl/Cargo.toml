@@ -1,0 +1,6 @@
+[package]
+name = "bin-vmadvctl"
+version = "20.3.0"
+edition = "2021"
+
+[dependencies]
