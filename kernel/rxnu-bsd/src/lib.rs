@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-bsd` (`v30.0.0` Tricennial Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
+//! `rxnu-bsd` (`v31.0.0` 160-Milestone & 32-VT-d-Domain Major Architecture GA) — 100% `#![forbid(unsafe_code)]` BSD/POSIX subsystem, 64-bit `Commpage` (`v14`),
 //! modular `RamFs` + `UnifiedBufferCache` + `rxnu-apfs` VFS, `kqueue`/`kevent64`/`kevent_qos`,
 //! 64-bit `Mach-O` + `/usr/lib/dyld`, `dyld` Shared Region Slide v2/v3 (`#294`/`#536`) + `SharedDylibAccelerator`,
 //! System V Shared Memory (`#262..#265`), `kdebug` (`#177..#180`), `AMFI`, `Seatbelt Sandbox`,
@@ -148,7 +148,18 @@ pub mod mach_audit_ool_consts;
 pub mod pci_megasas;
 pub mod pci_megasas_consts;
 pub mod phase30_hub;
+pub mod launch_constraints_v31;
+pub mod launch_constraints_v31_consts;
+pub mod mach_reply_sync;
+pub mod mach_reply_sync_consts;
+pub mod pci_lsi53c895a;
+pub mod pci_lsi53c895a_consts;
 pub mod phase31_hub;
+pub mod phase32_hub;
+pub mod pktap_mcast;
+pub mod pktap_mcast_consts;
+pub mod vm_compressor_wkdm;
+pub mod vm_compressor_wkdm_consts;
 pub mod tcc_lwcr_v30;
 pub mod tcc_lwcr_v30_consts;
 pub mod trustcache_execpol;

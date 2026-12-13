@@ -117,6 +117,11 @@ members = [
     "bin-ioaccelctl",
     "bin-megasasctl",
     "bin-rxnu30ctl",
+    "bin-machreplyctl",
+    "bin-pktapctl",
+    "bin-vmcompctl",
+    "bin-lsi53cctl",
+    "bin-rxnu31ctl",
 ]
 
 [profile.release]

@@ -163,6 +163,10 @@ name = "bin-lockstatctl"
 version = "11.2.0"
 
 [[package]]
+name = "bin-lsi53cctl"
+version = "30.4.0"
+
+[[package]]
 name = "bin-macexecctl"
 version = "23.0.0"
 
@@ -177,6 +181,10 @@ version = "18.0.0"
 [[package]]
 name = "bin-machclockctl"
 version = "27.1.0"
+
+[[package]]
+name = "bin-machreplyctl"
+version = "30.1.0"
 
 [[package]]
 name = "bin-machvmctl"
@@ -251,6 +259,10 @@ name = "bin-pidfreezectl"
 version = "20.0.0"
 
 [[package]]
+name = "bin-pktapctl"
+version = "30.2.0"
+
+[[package]]
 name = "bin-pmsetsmcctl"
 version = "27.3.0"
 
@@ -321,6 +333,10 @@ version = "29.0.0"
 [[package]]
 name = "bin-rxnu30ctl"
 version = "30.0.0"
+
+[[package]]
+name = "bin-rxnu31ctl"
+version = "31.0.0"
 
 [[package]]
 name = "bin-rxsh"
@@ -430,6 +446,10 @@ name = "bin-vmadvctl"
 version = "20.3.0"
 
 [[package]]
+name = "bin-vmcompctl"
+version = "30.3.0"
+
+[[package]]
 name = "bin-vmpressctl"
 version = "19.3.0"
 
@@ -471,4 +491,4 @@ version = "1.0.0"
 
 [[package]]
 name = "rxnu-crypto"
-version = "30.0.0"
+version = "31.0.0"

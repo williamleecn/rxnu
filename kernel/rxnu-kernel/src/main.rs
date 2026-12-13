@@ -382,6 +382,7 @@ mod sdhci_boot;
 #[cfg(all(not(feature = "interactive-shell"), not(feature = "ktest")))]
 mod edu_boot;
 mod ehci2_boot;
+mod lsi53c895a_boot;
 mod megasas_boot;
 mod ehci_boot;
 mod ohci_boot;

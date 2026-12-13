@@ -209,6 +209,16 @@ const STAGED_MEGASASCTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/megasasctl.macho"));
 const STAGED_RXNU30CTL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rxnu30ctl.macho"));
+const STAGED_MACHREPLYCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/machreplyctl.macho"));
+const STAGED_PKTAPCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/pktapctl.macho"));
+const STAGED_VMCOMPCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vmcompctl.macho"));
+const STAGED_LSI53CCTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/lsi53cctl.macho"));
+const STAGED_RXNU31CTL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rxnu31ctl.macho"));
 
 pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
     if !STAGED_CODESIGN_ALLOCATE.is_empty() {
@@ -638,6 +648,11 @@ pub(crate) fn provision_staged_rxnu_tools(vfs: &RamFs) {
         ("/usr/bin/ioaccelctl", STAGED_IOACCELCTL, "com.apple.ioaccelctl"),
         ("/usr/bin/megasasctl", STAGED_MEGASASCTL, "com.apple.megasasctl"),
         ("/usr/bin/rxnu30ctl", STAGED_RXNU30CTL, "com.apple.rxnu30ctl"),
+        ("/usr/bin/machreplyctl", STAGED_MACHREPLYCTL, "com.apple.machreplyctl"),
+        ("/usr/bin/pktapctl", STAGED_PKTAPCTL, "com.apple.pktapctl"),
+        ("/usr/bin/vmcompctl", STAGED_VMCOMPCTL, "com.apple.vmcompctl"),
+        ("/usr/bin/lsi53cctl", STAGED_LSI53CCTL, "com.apple.lsi53cctl"),
+        ("/usr/bin/rxnu31ctl", STAGED_RXNU31CTL, "com.apple.rxnu31ctl"),
     ] {
         if !bytes.is_empty() {
             let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_bytes(vfs, path, bytes, ident);
@@ -764,6 +779,11 @@ pub(crate) fn prewarm_amfi_core_and_staged_binaries(vfs: &RamFs) {
         "/usr/bin/ioaccelctl",
         "/usr/bin/megasasctl",
         "/usr/bin/rxnu30ctl",
+        "/usr/bin/machreplyctl",
+        "/usr/bin/pktapctl",
+        "/usr/bin/vmcompctl",
+        "/usr/bin/lsi53cctl",
+        "/usr/bin/rxnu31ctl",
     ] {
         let _ = rxnu_bsd::amfi::verify_and_cache_macho_path(vfs, seed_bin);
     }

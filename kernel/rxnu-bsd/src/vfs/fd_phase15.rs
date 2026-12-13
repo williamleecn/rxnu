@@ -246,6 +246,26 @@ impl FdTable {
         self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::TccDev)).unwrap_or(false)
     }
 
+    pub fn is_machreply_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::MachReplyDev)).unwrap_or(false)
+    }
+
+    pub fn is_pktap_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PktapDev)).unwrap_or(false)
+    }
+
+    pub fn is_vmcomp_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::VmCompDev)).unwrap_or(false)
+    }
+
+    pub fn is_pci_lsi53c_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::PciLsi53cDev)).unwrap_or(false)
+    }
+
+    pub fn is_launchcons_dev_fd(&self, fd: i32) -> bool {
+        self.table.get(&fd).map(|e| matches!(e.file.entry, VfsEntry::LaunchConsDev)).unwrap_or(false)
+    }
+
     pub fn ftruncate(&mut self, fd: i32, new_len: usize) -> BsdResult<()> {
         if new_len > MAX_RAMFS_FILE_BYTES {
             return Err(Errno::Efbig);
@@ -485,6 +505,11 @@ impl FdTable {
             VfsEntry::IoAccelDev => Ok(String::from("/dev/ioaccel0")),
             VfsEntry::PciMegasasDev => Ok(String::from("/dev/megasas0")),
             VfsEntry::TccDev => Ok(String::from("/dev/tcc")),
+            VfsEntry::MachReplyDev => Ok(String::from("/dev/machreply")),
+            VfsEntry::PktapDev => Ok(String::from("/dev/pktap")),
+            VfsEntry::VmCompDev => Ok(String::from("/dev/vmcomp")),
+            VfsEntry::PciLsi53cDev => Ok(String::from("/dev/lsi0")),
+            VfsEntry::LaunchConsDev => Ok(String::from("/dev/launchcons")),
             _ => Err(Errno::Einval),
         }
     }

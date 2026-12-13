@@ -207,6 +207,31 @@ pub(super) fn handle_sys_ioctl(
     {
         return proc.vfs.phase31.tcc_lwcr_v30.ioctl_dev_tcc(cmd, arg_uptr, proc);
     }
+    if proc.fds.lock().is_machreply_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase32.mach_reply_sync.ioctl_dev_machreply(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_pktap_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase32.pktap_mcast.ioctl_dev_pktap(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_vmcomp_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase32.vm_compressor_wkdm.ioctl_dev_vmcomp(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_pci_lsi53c_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase32.pci_lsi53c895a.ioctl_dev_lsi0(cmd, arg_uptr, proc);
+    }
+    if proc.fds.lock().is_launchcons_dev_fd(fd)
+        && !matches!(cmd, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+    {
+        return proc.vfs.phase32.launch_constraints_v31.ioctl_dev_launchcons(cmd, arg_uptr, proc);
+    }
     if proc.fds.lock().is_pf_device_fd(fd) {
         return crate::vfs::pf_dev::handle_pf_device_ioctl(proc, cmd, arg_uptr);
     }
