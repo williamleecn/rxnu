@@ -1,0 +1,6 @@
+[package]
+name = "bin-iodmasgctl"
+version = "39.3.0"
+edition = "2021"
+
+[dependencies]
