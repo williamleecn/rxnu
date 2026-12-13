@@ -27,7 +27,7 @@ const EINTR: u64 = 4;
 
 const SIG_BLOCK: u64 = 1;
 const SIG_SETMASK: u64 = 3;
-const SIGUSR1: u32 = 30;
+const SIGUSR1: u32 = 20; // SIGCHLD (default disposition Ignore -> clean EINTR wakeup)
 
 const TEST_SLEW_DELTA_US: i64 = 2500;
 const KERN_ADJTIME_SIGSUSPEND_SUMMARY_OID: i32 = 192;

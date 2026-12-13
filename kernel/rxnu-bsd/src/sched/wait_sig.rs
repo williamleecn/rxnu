@@ -563,3 +563,37 @@ pub(super) fn handle_mach_semaphore_trap(num: u32, frame: &SyscallFrame) -> Sysc
         _ => SyscallAction::ReturnToUser(0),
     }
 }
+
+pub(super) fn handle_preempt_sigsuspend_syscall(frame: &SyscallFrame) -> SyscallAction {
+    let proc = {
+        let mut g = GLOBAL_PREEMPT_SCHED.lock();
+        let Some(sched) = g.as_mut() else {
+            return SyscallAction::ReturnBsdError(Errno::Eintr.code());
+        };
+        sched.stats.bsd_syscalls += 1;
+        let cur = sched.active_idx();
+        sched.tasks[cur].syscalls_made += 1;
+        let p = Arc::clone(&sched.tasks[cur].proc);
+        let _ = sched.pump_process_workqueues(&p);
+        p
+    };
+    let temp_mask = frame.arg0_rdi as u32;
+    let (saved_mask, has_sig) = {
+        let mut sigs = proc.signals.lock();
+        let prev = sigs.blocked_mask;
+        let (eff_temp, _) = proc.vfs.phase23.adjtime_sigsuspend.evaluate_sigsuspend_raw(
+            proc.pid,
+            prev,
+            temp_mask,
+            sigs.pending_mask,
+        );
+        sigs.set_blocked_mask(eff_temp);
+        (prev, sigs.has_deliverable_signal())
+    };
+    if has_sig {
+        let act = deliver_pending_signal_or_eintr(&proc, frame);
+        proc.signals.lock().set_blocked_mask(saved_mask);
+        return act;
+    }
+    suspend_or_short_spin_restart(frame, &proc, 250_000_000)
+}

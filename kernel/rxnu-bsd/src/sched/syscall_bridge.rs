@@ -596,28 +596,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             }
         }
         XnuSyscall::UnixBsd(111 | 410) => {
-            let proc = {
-                let mut g = GLOBAL_PREEMPT_SCHED.lock();
-                let Some(sched) = g.as_mut() else {
-                    return SyscallAction::ReturnBsdError(Errno::Eintr.code());
-                };
-                sched.stats.bsd_syscalls += 1;
-                let cur = sched.active_idx();
-                sched.tasks[cur].syscalls_made += 1;
-                let p = Arc::clone(&sched.tasks[cur].proc);
-                let _ = sched.pump_process_workqueues(&p);
-                p
-            };
-            let temp_mask = frame.arg0_rdi as u32;
-            let has_sig = {
-                let mut sigs = proc.signals.lock();
-                sigs.set_blocked_mask(temp_mask);
-                sigs.has_deliverable_signal()
-            };
-            if has_sig {
-                return wait_sig::deliver_pending_signal_or_eintr(&proc, frame);
-            }
-            return suspend_or_short_spin_restart(frame, &proc, 250_000_000);
+            return wait_sig::handle_preempt_sigsuspend_syscall(frame);
         }
         XnuSyscall::UnixBsd(SYS_BSDTHREAD_CREATE) => {
             let proc = {
