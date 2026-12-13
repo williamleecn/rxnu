@@ -1,0 +1,6 @@
+[package]
+name = "bin-mptsasctl"
+version = "37.4.0"
+edition = "2021"
+
+[dependencies]
