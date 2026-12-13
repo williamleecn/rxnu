@@ -55,6 +55,7 @@ pub enum Errno {
     Eoverflow = 84,
     Ebadexec = 85,
     Ebadarch = 86,
+    Enomsg = 91,
     Enoattr = 93,
 }
 
