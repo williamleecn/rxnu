@@ -840,7 +840,7 @@ impl XnuSyscallRouter {
                                 }
                                 if trailer_cap >= 52 {
                                     // `mach_msg_audit_trailer_t`: `audit_token_t` at trailer[20..52]
-                                    trailer[20..52].copy_from_slice(&proc.task.audit_token.to_le_bytes());
+                                    trailer[20..52].copy_from_slice(&rxnu_mach::AuditToken::KERNEL.to_le_bytes());
                                 }
                                 if trailer_cap >= 60 {
                                     let pctx = proc

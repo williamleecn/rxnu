@@ -307,21 +307,25 @@ impl BsmAuditKauthSubsystem {
                 }
                 let raw = read_vm(proc, in_va, 4)?;
                 let auid = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                let mut g = self.audit.lock();
-                let aia = g
-                    .proc_audit
-                    .entry(proc.pid)
-                    .or_insert_with(AuditInfoAddr::initial_session);
-                aia.ai_auid = auid;
-                if auid != AU_DEFAUDITID {
-                    aia.ai_flags |= AU_SESSION_FLAG_HAS_AUTHENTICATED;
-                }
-                if aia.ai_asid <= 0 {
-                    aia.ai_asid = INITIAL_PID1_ASID;
-                }
-                let asid = aia.ai_asid;
-                let copy_aia = *aia;
-                g.sessions.insert(asid, copy_aia);
+                let copy_aia = {
+                    let mut g = self.audit.lock();
+                    let aia = g
+                        .proc_audit
+                        .entry(proc.pid)
+                        .or_insert_with(AuditInfoAddr::initial_session);
+                    aia.ai_auid = auid;
+                    if auid != AU_DEFAUDITID {
+                        aia.ai_flags |= AU_SESSION_FLAG_HAS_AUTHENTICATED;
+                    }
+                    if aia.ai_asid <= 0 {
+                        aia.ai_asid = INITIAL_PID1_ASID;
+                    }
+                    let asid = aia.ai_asid;
+                    let c = *aia;
+                    g.sessions.insert(asid, c);
+                    c
+                };
+                proc.task.update_audit_session(copy_aia.ai_auid, copy_aia.ai_asid as u32);
                 Ok(0)
             }
             SYS_GETAUDIT => {
@@ -362,6 +366,8 @@ impl BsmAuditKauthSubsystem {
                 }
                 g.proc_audit.insert(proc.pid, aia);
                 g.sessions.insert(aia.ai_asid, aia);
+                drop(g);
+                proc.task.update_audit_session(aia.ai_auid, aia.ai_asid as u32);
                 Ok(0)
             }
             SYS_GETAUDIT_ADDR_CMD => {
@@ -405,6 +411,7 @@ impl BsmAuditKauthSubsystem {
                     g.proc_audit.insert(proc.pid, aia);
                     g.sessions.insert(aia.ai_asid, aia);
                 }
+                proc.task.update_audit_session(aia.ai_auid, aia.ai_asid as u32);
                 let wb_res = write_vm(proc, in_va, &aia.encode_48b());
                 if needed_assign {
                     wb_res?;
@@ -469,14 +476,18 @@ impl BsmAuditKauthSubsystem {
                         return Err(Errno::Einval);
                     }
                 };
-                let mut g = self.audit.lock();
-                let sess_aia = g
-                    .sessions
-                    .get(&target_asid)
-                    .copied()
-                    .unwrap_or_else(|| AuditInfoAddr::initial_for_asid(target_asid));
-                g.sessions.insert(target_asid, sess_aia);
-                g.proc_audit.insert(proc.pid, sess_aia);
+                let sess_aia = {
+                    let mut g = self.audit.lock();
+                    let s = g
+                        .sessions
+                        .get(&target_asid)
+                        .copied()
+                        .unwrap_or_else(|| AuditInfoAddr::initial_for_asid(target_asid));
+                    g.sessions.insert(target_asid, s);
+                    g.proc_audit.insert(proc.pid, s);
+                    s
+                };
+                proc.task.update_audit_session(sess_aia.ai_auid, sess_aia.ai_asid as u32);
                 self.session_joins.fetch_add(1, Ordering::Relaxed);
                 Ok(target_asid as i64)
             }

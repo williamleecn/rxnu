@@ -448,32 +448,7 @@ impl XnuSyscallRouter {
             SYS_PROC_INFO_EXTENDED_ID => {
                 proc.vfs.fdinfo_ext.handle_sys_proc_info_extended_id(proc, frame)
             }
-            SYS_PROC_INFO => {
-                let callnum = frame.arg0_rdi as i32;
-                let pid = frame.arg1_rsi as i32;
-                let flavor = frame.arg2_rdx as i32;
-                let arg = frame.arg3_r10;
-                let buf_va = frame.arg4_r8;
-                if buf_va == 0 && frame.arg5_r9 != 0 {
-                    return Err(Errno::Efault);
-                }
-                let bufsize = if buf_va == 0 {
-                    0
-                } else if callnum == 9 {
-                    512
-                } else {
-                    (frame.arg5_r9 as usize).min(131072)
-                };
-                let (bytes, ret) = proc.vfs.query_proc_info_with_arg(callnum, pid, flavor, arg, bufsize)?;
-                if buf_va != 0 && !bytes.is_empty() {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(buf_va, &bytes)
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(ret)
-            }
+            SYS_PROC_INFO => proc.vfs.handle_sys_proc_info(proc, frame),
 
             SYS_BSDTHREAD_REGISTER => {
                 if !is_native && frame.arg0_rdi == 0 {

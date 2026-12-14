@@ -633,6 +633,9 @@ impl IoFramebufferService {
         content[16..20].copy_from_slice(&vbl_count.to_le_bytes());
 
         for (notify_type, port, refcon) in ports {
+            if (notify_type == 0 && refcon == 0) || port.pending_messages() >= 2 {
+                continue;
+            }
             let payload = if notify_type == 0 {
                 let mut leg = Vec::with_capacity(32);
                 leg.extend_from_slice(&refcon.to_le_bytes());

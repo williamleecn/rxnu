@@ -306,3 +306,21 @@ fn test_iopm_root_domain_always_registered_uid_88_and_selectors_0_to_32() {
         let _ = call_pm(sel, &[1, 2]);
     }
 }
+
+#[test]
+fn test_registry_entry_canonical_service_port_coalescing_in_ipc_space() {
+    use rxnu_mach::IpcSpace;
+
+    let reg = IoRegistry::new();
+    let fb = reg.root().publish_named_child(
+        "AppleGOPFramebuffer@0",
+        "com.apple.iokit.IOGraphicsFamily",
+        Arc::new(MockIntelFb),
+    );
+    let mut ipc = IpcSpace::new(32);
+    let p1 = ipc.insert_send_right(fb.into_service_port()).unwrap();
+    let p2 = ipc.insert_send_right(fb.into_service_port()).unwrap();
+    let p3 = ipc.insert_send_right(fb.into_service_port()).unwrap();
+    assert_eq!(p1, p2, "same RegistryEntry must coalesce to identical Mach PortName");
+    assert_eq!(p2, p3);
+}

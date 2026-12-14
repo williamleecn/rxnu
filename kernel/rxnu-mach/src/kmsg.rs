@@ -458,7 +458,7 @@ pub fn copyin_mach_message_from_task(
     };
     let ext = TranslatedKmsgExt {
         reply_right,
-        sender_audit: sender.audit_token,
+        sender_audit: sender.current_audit_token(),
         complex_descriptors,
     };
     Ok((dest_port, QueuedKmsg { msg, ext: Some(ext) }))
@@ -649,7 +649,7 @@ pub fn copyout_mach_message_with_trailer(
             } else {
                 msg.msgh_bits
             };
-            (norm_bits, msg.local_port, receiver.audit_token, msg.payload)
+            (norm_bits, msg.local_port, AuditToken::KERNEL, msg.payload)
         };
 
     let mut wire = Vec::with_capacity(rounded_msg_len + max_trailer_len);

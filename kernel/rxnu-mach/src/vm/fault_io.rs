@@ -696,6 +696,7 @@ pub struct MachTaskContext {
     pub uid: u32,
     euid: core::sync::atomic::AtomicU32,
     pub audit_token: crate::AuditToken,
+    audit_live: IrqSpinLock<crate::AuditToken>,
     pub ipc: IrqSpinLock<crate::IpcSpace>,
     pub vm: IrqSpinLock<TaskVmSpace>,
     single_user_null_bootstrap: core::sync::atomic::AtomicBool,
@@ -713,11 +714,13 @@ impl MachTaskContext {
 
     pub fn new_with_slot(pid: u32, uid: u32, use_hardware_pmap: bool, slot: u64) -> Arc<Self> {
         let gid = if uid == 0 { 0 } else { 20 };
+        let tok = crate::AuditToken::for_task(pid, uid, gid);
         Arc::new(Self {
             pid,
             uid,
             euid: core::sync::atomic::AtomicU32::new(uid),
-            audit_token: crate::AuditToken::for_task(pid, uid, gid),
+            audit_token: tok,
+            audit_live: IrqSpinLock::new(tok),
             ipc: IrqSpinLock::new(crate::IpcSpace::new(pid)),
             vm: IrqSpinLock::new(TaskVmSpace::with_slot(use_hardware_pmap, slot)),
             single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(false),
@@ -732,11 +735,13 @@ impl MachTaskContext {
     pub fn new_isolated_cr3(pid: u32, uid: u32) -> Result<Arc<Self>, KernReturn> {
         let vm = TaskVmSpace::new_isolated_cr3()?;
         let gid = if uid == 0 { 0 } else { 20 };
+        let tok = crate::AuditToken::for_task(pid, uid, gid);
         Ok(Arc::new(Self {
             pid,
             uid,
             euid: core::sync::atomic::AtomicU32::new(uid),
-            audit_token: crate::AuditToken::for_task(pid, uid, gid),
+            audit_token: tok,
+            audit_live: IrqSpinLock::new(tok),
             ipc: IrqSpinLock::new(crate::IpcSpace::new(pid)),
             vm: IrqSpinLock::new(vm),
             single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(false),
@@ -754,11 +759,26 @@ impl MachTaskContext {
         let di = *self.dyld_all_image_info.lock();
         let cur_euid = self.effective_uid();
         let gid = if cur_euid == 0 { 0 } else { 20 };
+        let parent_tok = self.current_audit_token();
+        let fresh_pv = crate::AuditToken::for_task(child_pid, cur_euid, gid).vals[7];
+        let child_tok = crate::AuditToken {
+            vals: [
+                parent_tok.vals[0],
+                parent_tok.vals[1],
+                parent_tok.vals[2],
+                parent_tok.vals[3],
+                parent_tok.vals[4],
+                child_pid,
+                parent_tok.vals[6],
+                fresh_pv,
+            ],
+        };
         Ok(Arc::new(Self {
             pid: child_pid,
             uid: cur_euid,
             euid: core::sync::atomic::AtomicU32::new(cur_euid),
-            audit_token: crate::AuditToken::for_task(child_pid, cur_euid, gid),
+            audit_token: child_tok,
+            audit_live: IrqSpinLock::new(child_tok),
             ipc: IrqSpinLock::new(crate::IpcSpace::new(child_pid)),
             vm: IrqSpinLock::new(child_vm),
             single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(su),
@@ -768,6 +788,25 @@ impl MachTaskContext {
             exception_ports: IrqSpinLock::new(self.exception_ports.lock().clone()),
             registered_ports: IrqSpinLock::new(self.registered_ports.lock().clone()),
         }))
+    }
+
+    #[inline]
+    pub fn current_audit_token(&self) -> crate::AuditToken {
+        *self.audit_live.lock()
+    }
+
+    pub fn update_audit_credentials(&self, ruid: u32, euid: u32, rgid: u32, egid: u32) {
+        let mut g = self.audit_live.lock();
+        g.vals[1] = euid;
+        g.vals[2] = egid;
+        g.vals[3] = ruid;
+        g.vals[4] = rgid;
+    }
+
+    pub fn update_audit_session(&self, auid: u32, asid: u32) {
+        let mut g = self.audit_live.lock();
+        g.vals[0] = auid;
+        g.vals[6] = asid;
     }
 
     #[inline]

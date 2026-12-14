@@ -102,6 +102,7 @@ pub struct RegistryEntry {
     static_props: IrqSpinLock<PropMap>,
     service: IrqSpinLock<Option<Arc<dyn ServiceInstance>>>,
     self_weak: IrqSpinLock<Weak<RegistryEntry>>,
+    kobject_port: IrqSpinLock<Weak<IpcPort>>,
     parent: IrqSpinLock<Option<Weak<RegistryEntry>>>,
     children: IrqSpinLock<Vec<Arc<RegistryEntry>>>,
 }
@@ -118,6 +119,7 @@ impl RegistryEntry {
             static_props: IrqSpinLock::new(props),
             service: IrqSpinLock::new(None),
             self_weak: IrqSpinLock::new(Weak::new()),
+            kobject_port: IrqSpinLock::new(Weak::new()),
             parent: IrqSpinLock::new(None),
             children: IrqSpinLock::new(Vec::new()),
         });
@@ -307,14 +309,22 @@ impl RegistryEntry {
     ) -> Result<Arc<IpcPort>, KernReturn> {
         let svc = self.service.lock().clone().ok_or(KernReturn::IoUnsupported)?;
         let client = svc.new_user_client(creds, connect_type, init_props)?;
-        Ok(UserClientKObject::into_port_with_service(
-            client,
-            self.upgrade_self(),
-        ))
+        let owner = client.service_entry().or_else(|| self.upgrade_self());
+        Ok(UserClientKObject::into_port_with_service(client, owner))
     }
 
     pub fn into_service_port(self: &Arc<Self>) -> Arc<IpcPort> {
-        IpcPort::new_kobject(KernelObject::IoService(Arc::clone(self) as Arc<dyn KObjectOps>))
+        let mut guard = self.kobject_port.lock();
+        if let Some(existing) = guard.upgrade() {
+            if existing.is_active() {
+                return existing;
+            }
+        }
+        let port = IpcPort::new_kobject(KernelObject::IoService(
+            Arc::clone(self) as Arc<dyn KObjectOps>,
+        ));
+        *guard = Arc::downgrade(&port);
+        port
     }
 }
 

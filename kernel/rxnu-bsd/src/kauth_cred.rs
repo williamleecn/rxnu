@@ -281,6 +281,7 @@ impl KauthCredCache {
                     cur.groups[0] = frame.arg2_rdx as u32;
                     cur.ngroups = cur.ngroups.max(1);
                 }
+                proc.task.update_audit_credentials(cur.ruid, cur.euid, cur.rgid, cur.egid);
                 self.install_cow(proc.pid, cur);
                 Ok(0)
             }
@@ -442,6 +443,7 @@ impl KauthCredCache {
             }
             _ => {}
         }
+        proc.task.update_audit_credentials(cur.ruid, cur.euid, cur.rgid, cur.egid);
         self.install_cow(proc.pid, cur);
         Ok(0)
     }

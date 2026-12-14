@@ -549,10 +549,10 @@ impl IokitMigServer {
         let ool_output_addr = r.read_u64()?;
         let ool_output_max = r.read_u64()? as usize;
 
-        if ool_input_addr != 0 && ool_input_size <= IO_STRUCT_INBAND_MAX {
+        if ool_input_addr != 0 && (ool_input_size == 0 || inband_in_len != 0) {
             return Err(KernReturn::IoBadArgument);
         }
-        if ool_output_addr != 0 && ool_output_max <= IO_STRUCT_INBAND_MAX {
+        if ool_output_addr != 0 && (ool_output_max == 0 || inband_out_max != 0) {
             return Err(KernReturn::IoBadArgument);
         }
 
@@ -589,6 +589,12 @@ impl IokitMigServer {
             dispatch_sync_checked(uc.as_ref(), selector, &mut args)?;
         }
 
+        if uc.client_class_name().starts_with("IOSurface")
+            && !struct_out.is_empty()
+            && scalars_out.len() > scalar_out_max
+        {
+            scalars_out.truncate(scalar_out_max);
+        }
         if scalars_out.len() > scalar_out_max {
             return Err(KernReturn::NoSpace);
         }
@@ -601,6 +607,22 @@ impl IokitMigServer {
             &mut scalars_out,
             &mut struct_out,
         )?;
+
+        if uc.client_class_name().starts_with("IOSurface")
+            && struct_out.len() >= K_IOSURFACE_MIN_CLIENT_DATA_BYTES
+        {
+            if ool_output_addr != 0 {
+                if struct_out.len() < ool_output_max && ool_output_max <= 0xC68 {
+                    struct_out.resize(ool_output_max, 0);
+                }
+            } else if struct_out.len() < inband_out_max && inband_out_max <= 0xC68 {
+                struct_out.resize(inband_out_max, 0);
+            } else if struct_out.len() > inband_out_max
+                && inband_out_max >= K_IOSURFACE_MIN_CLIENT_DATA_BYTES
+            {
+                struct_out.truncate(inband_out_max);
+            }
+        }
 
         let mut actual_inband_out: &[u8] = &[];
         let mut actual_ool_out_size: u64 = 0;
@@ -684,7 +706,7 @@ impl IokitMigServer {
         };
 
         let ool_guard = if ool_input_addr != 0 && ool_input_size > 0 {
-            if ool_input_size <= IO_STRUCT_INBAND_MAX {
+            if inband_in_len != 0 {
                 return Err(KernReturn::IoBadArgument);
             }
             Some(task.vm.lock().acquire_ool_input(ool_input_addr, ool_input_size)?)
@@ -719,6 +741,12 @@ impl IokitMigServer {
             dispatch_sync_checked(uc.as_ref(), selector, &mut args)?;
         }
 
+        if uc.client_class_name().starts_with("IOSurface")
+            && !struct_out.is_empty()
+            && scalars_out.len() > scalar_out_max
+        {
+            scalars_out.truncate(scalar_out_max);
+        }
         if scalars_out.len() > scalar_out_max {
             return Err(KernReturn::NoSpace);
         }
@@ -731,6 +759,13 @@ impl IokitMigServer {
             &mut scalars_out,
             &mut struct_out,
         )?;
+
+        if uc.client_class_name().starts_with("IOSurface")
+            && struct_out.len() >= K_IOSURFACE_MIN_CLIENT_DATA_BYTES
+            && struct_out.len() < 0xC68
+        {
+            struct_out.resize(0xC68, 0);
+        }
 
         let len = struct_out.len() as u32;
         let ool_va = if len == 0 {

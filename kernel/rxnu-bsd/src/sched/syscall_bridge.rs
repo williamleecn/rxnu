@@ -706,7 +706,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     let is_stream_or_sig = matches!(
         decoded,
         XnuSyscall::UnixBsd(
-            SYS_KILL | SYS_PTHREAD_KILL | SYS_PTRACE | SYS_WRITE | SYS_WRITE_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL
+            SYS_KILL | SYS_PTHREAD_KILL | SYS_PTRACE | crate::syscall::SYS_PROC_INFO | crate::syscall::SYS_TERMINATE_WITH_PAYLOAD | SYS_WRITE | SYS_WRITE_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL
             | SYS_SENDTO | SYS_SENDTO_NOCANCEL | SYS_SENDMSG | SYS_SENDMSG_NOCANCEL | SYS_CONNECT
             | SYS_CONNECT_NOCANCEL | SYS_CLOSE | SYS_CLOSE_NOCANCEL
         )
@@ -734,6 +734,9 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         }
     } else if is_stream_or_sig || is_mach_send {
         if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+            if matches!(decoded, XnuSyscall::UnixBsd(SYS_KILL | SYS_PTHREAD_KILL | crate::syscall::SYS_PROC_INFO | crate::syscall::SYS_TERMINATE_WITH_PAYLOAD)) {
+                sched.wake_expired_sleepers(monotonic_ns());
+            }
             let _ = sched.pump_all_workqueues();
             for t in &mut sched.tasks {
                 if !matches!(t.state, SchedProcState::SleepingUntilNs(_)) || t.sleep_is_post_syscall {
@@ -755,9 +758,6 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                         t.state = SchedProcState::Ready;
                     }
                 }
-            }
-            if matches!(decoded, XnuSyscall::UnixBsd(SYS_KILL | SYS_PTHREAD_KILL)) {
-                sched.wake_expired_sleepers(monotonic_ns());
             }
             sched.notify_idle_aps_if_ready();
         }
@@ -838,8 +838,17 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         && matches!(act, SyscallAction::ReturnToUser(0x1000_4003))
     {
         let rcv_port = rxnu_mach::PortName(frame.arg4_r8 as u32);
-        if !proc.task.ipc.lock().is_active_receive_or_pset(rcv_port) {
+        let active_rcv = proc.task.ipc.lock().is_active_receive_or_pset(rcv_port);
+        let fatal_sig = if active_rcv { proc.signals.lock().take_pending_default_terminate() } else { None };
+        if !active_rcv {
             act = SyscallAction::ReturnToUser(0x1000_4009);
+        } else if let Some(sig) = fatal_sig {
+            if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                let cur = sched.active_idx();
+                sched.tasks[cur].io_wait_deadline_ns = None;
+                return sched.terminate_current_entry(-(sig as i32), true);
+            }
+            return SyscallAction::ExitRing3Session(-(sig as i64));
         } else if is_multi_task_preempt_active()
             || proc.psynch.is_workq_opened()
             || ap_preempt::is_ap_preempt_session_active()

@@ -8,7 +8,8 @@
   "eager_prefixes": [
     "/private/",
     "/System/Library/LaunchDaemons/",
-    "/Library/RXNU/"
+    "/Library/RXNU/",
+    "/Library/Preferences/"
   ],
   "dirs": {
     "common": [
@@ -67,11 +68,16 @@
       "/private/var/db/hidd",
       "/private/var/db/RunningBoard",
       "/private/var/db/locationd",
+      "/private/var/db/securityagent",
+      "/private/var/db/nsurlsessiond",
+      "/private/var/db/darwindaemon",
+      "/private/var/db/cvms",
       "/private/var/root/Library",
       "/private/var/root/Library/Caches",
       "/private/var/root/Library/Preferences",
       "/private/var/root/Library/Keychains",
       "/private/var/folders/zz",
+      "/Library/LaunchAgents",
       "/Library/Caches",
       "/Library/Caches/com.apple.iconservices.store",
       "/Library/Preferences",
@@ -110,6 +116,8 @@
         "com.apple.recoveryosd.plist",
         "com.apple.recoverylogd.plist",
         "com.apple.securityd.plist",
+        "com.apple.securityd.system.plist",
+        "com.apple.security.agent.login.plist",
         "com.apple.trustd.plist",
         "com.apple.trustdFileHelper.plist",
         "com.apple.TrustEvaluationAgent.system.plist",
@@ -118,6 +126,9 @@
         "com.apple.coreservicesd.plist",
         "com.apple.coreservices.launchservicesd.plist",
         "com.apple.coreservices.appleevents.plist",
+        "com.apple.coreservices.sharedfilelistd.plist",
+        "com.apple.FileCoordination.plist",
+        "com.apple.cvmsServ.plist",
         "com.apple.lsd.plist",
         "com.apple.distnoted.xpc.daemon.plist",
         "com.apple.pboard.plist",
@@ -158,7 +169,17 @@
         "com.apple.trustd.agent.plist",
         "com.apple.TrustEvaluationAgent.plist",
         "com.apple.containermanagerd.plist",
-        "com.apple.UserEventAgent-Aqua.plist"
+        "com.apple.UserEventAgent-Aqua.plist",
+        "com.apple.cvmsCompAgent_x86_64.plist",
+        "com.apple.cvmsCompAgent_x86_64_1.plist",
+        "com.apple.imklaunchagent.plist",
+        "com.apple.TextInputMenuAgent.plist",
+        "com.apple.TextInputSwitcher.plist",
+        "com.apple.universalaccessd.plist",
+        "com.apple.AccessibilityVisualsAgent.plist",
+        "com.apple.secd.plist",
+        "com.apple.security.agent.plist",
+        "com.apple.coreservices.sharedfilelistd.plist"
       ]
     }
   },

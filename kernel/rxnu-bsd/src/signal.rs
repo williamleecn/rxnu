@@ -374,4 +374,33 @@ impl SignalTable {
         }
         None
     }
+
+    /// Dequeues an unblocked pending fatal default-action signal (`SIGKILL`, or any signal at
+    /// `SIG_DFL` whose default action terminates the process), leaving caught signals untouched.
+    pub fn take_pending_default_terminate(&mut self) -> Option<u32> {
+        let eff_blocked = self.blocked_mask & !UNBLOCKABLE_SIG_MASK;
+        let deliverable = self.pending_mask & !eff_blocked;
+        if deliverable == 0 {
+            return None;
+        }
+        if (deliverable & sig_bit(SIGKILL)) != 0 {
+            self.pending_mask &= !sig_bit(SIGKILL);
+            return Some(SIGKILL);
+        }
+        for sig in 1..=NSIG_MAX {
+            let bit = sig_bit(sig);
+            if (deliverable & bit) == 0 {
+                continue;
+            }
+            let act = self.actions[sig as usize];
+            if act.handler_rip == SIG_DFL
+                && !is_default_ignore_signal(sig)
+                && !is_default_stop_signal(sig)
+            {
+                self.pending_mask &= !bit;
+                return Some(sig);
+            }
+        }
+        None
+    }
 }

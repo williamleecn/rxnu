@@ -146,7 +146,7 @@ impl MachExceptionPtraceSubsystem {
         };
         if enqueue_mach_exception_upcall(
             exc_port,
-            target_task.audit_token,
+            target_task.current_audit_token(),
             target_pid,
             target_tid,
             target_uid,

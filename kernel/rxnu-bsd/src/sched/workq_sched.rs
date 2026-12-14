@@ -23,12 +23,13 @@ use rxnu_mach::vm::VmProt;
 use rxnu_mach::{IpcPort, KernelObject, PortName};
 
 /// Maximum concurrent + parked `wqthread` worker slots allocated per process.
-const MAX_ACTIVE_WORKQ_SLOTS_PER_PROC: usize = 16;
+const MAX_ACTIVE_WORKQ_SLOTS_PER_PROC: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkqOwner {
     Idle,
     Workloop(u64),
+    EventManager,
     WorkqKevent,
     PlainWorker,
 }
@@ -168,7 +169,7 @@ impl SchedulerInner {
             if t.proc.pthread_reg.lock().wqthread == 0 {
                 continue;
             }
-            if !self.is_workq_kevent_currently_owned(t.proc.pid) {
+            if !self.is_workq_event_manager_currently_owned(t.proc.pid) || !self.is_workq_kevent_currently_owned(t.proc.pid) {
                 if let Some(d) = t.proc.workq_kqueue.lock().earliest_timer_deadline_ns() {
                     best = Some(best.map_or(d, |cur| cur.min(d)));
                 }
@@ -192,6 +193,17 @@ impl SchedulerInner {
                     .workq_pool
                     .get(&t.tid)
                     .map_or(false, |b| b.owner == WorkqOwner::Workloop(kqid))
+        })
+    }
+
+    fn is_workq_event_manager_currently_owned(&self, pid: u32) -> bool {
+        self.tasks.iter().any(|t| {
+            t.proc.pid == pid
+                && !matches!(t.state, SchedProcState::Exited(_) | SchedProcState::ParkedWorkq)
+                && self
+                    .workq_pool
+                    .get(&t.tid)
+                    .map_or(false, |b| b.owner == WorkqOwner::EventManager)
         })
     }
 
@@ -403,8 +415,13 @@ impl SchedulerInner {
             .map(|(&id, kq)| (id, Arc::clone(kq)))
             .collect();
 
+        let has_runnable_thread = self.tasks.iter().any(|t| {
+            t.proc.pid == proc.pid
+                && matches!(t.state, SchedProcState::Running | SchedProcState::Ready)
+        });
+
         for (kqid, kq) in workloops {
-            let sync_owned = {
+            let sync_owned = if has_runnable_thread {
                 let vm_read_cb = |uaddr: u64| -> Option<u64> {
                     proc.task
                         .vm
@@ -414,6 +431,8 @@ impl SchedulerInner {
                         .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
                 };
                 kq.has_active_workloop_sync_owner(kqid, Some(&vm_read_cb))
+            } else {
+                kq.has_active_workloop_sync_owner(kqid, None)
             };
             if self.is_workloop_currently_owned(proc.pid, kqid) || sync_owned {
                 continue;
@@ -436,7 +455,7 @@ impl SchedulerInner {
                 kq.process_qos_full(
                     &proc.task.ipc.lock(),
                     Some(&poll_cb),
-                    Some(&vm_read_cb),
+                    if has_runnable_thread { Some(&vm_read_cb) } else { None },
                     &[],
                     WQ_KEVENT_LIST_LEN,
                     false,
@@ -470,17 +489,39 @@ impl SchedulerInner {
             }
         }
 
-        // 2. Drain global `workq_kqueue` (`KEVENT_FLAG_WORKQ`, `<= 1` active event delivery worker)
+        // 2. Drain global `workq_kqueue` (`KEVENT_FLAG_WORKQ`) split into XNU Event Manager (`_PTHREAD_PRIORITY_EVENT_MANAGER_FLAG`) vs regular QoS kevent worker buckets!
         let wq_kq = Arc::clone(&proc.workq_kqueue.lock());
-        if !wq_kq.is_empty() && !self.is_workq_kevent_currently_owned(proc.pid) {
-            if let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) {
+        if !wq_kq.is_empty() {
+            for (want_mgr, already_owned, owner_kind, mode_flags) in [
+                (
+                    true,
+                    self.is_workq_event_manager_currently_owned(proc.pid),
+                    WorkqOwner::EventManager,
+                    WQ_FLAG_THREAD_KEVENT
+                        | WQ_FLAG_THREAD_EVENT_MANAGER
+                        | WQ_FLAG_THREAD_OVERCOMMIT
+                        | WQ_THREAD_QOS_USER_INITIATED,
+                ),
+                (
+                    false,
+                    self.is_workq_kevent_currently_owned(proc.pid),
+                    WorkqOwner::WorkqKevent,
+                    WQ_FLAG_THREAD_KEVENT | WQ_THREAD_QOS_USER_INITIATED,
+                ),
+            ] {
+                if already_owned {
+                    continue;
+                }
+                let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
+                    break;
+                };
                 let mut ready = {
                     let fds_guard = proc.fds.lock();
                     let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                    wq_kq.process_qos_with_fd_poll(
+                    wq_kq.process_workq_qos_bucket(
                         &proc.task.ipc.lock(),
                         Some(&poll_cb),
-                        &[],
+                        want_mgr,
                         WQ_KEVENT_LIST_LEN,
                     )
                 };
@@ -491,18 +532,16 @@ impl SchedulerInner {
                         .map(|s| s.msg_data_va)
                         .unwrap_or(0);
                     materialize_worker_machport_kevents(proc, &wq_kq, &mut ready, msg_data_va);
-                    if ready.is_empty() {
-                        return woken;
-                    }
-                    let mode_flags = WQ_FLAG_THREAD_KEVENT | WQ_THREAD_QOS_USER_INITIATED;
-                    if self.arm_workq_upcall(
-                        worker_idx,
-                        wqthread_rip,
-                        WorkqOwner::WorkqKevent,
-                        0,
-                        Some(&ready),
-                        mode_flags,
-                    ) {
+                    if !ready.is_empty()
+                        && self.arm_workq_upcall(
+                            worker_idx,
+                            wqthread_rip,
+                            owner_kind,
+                            0,
+                            Some(&ready),
+                            mode_flags,
+                        )
+                    {
                         woken += 1;
                     }
                 }
@@ -663,14 +702,25 @@ impl SchedulerInner {
                                         .ok()
                                         .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
                                 };
-                                kq.process_qos_full(
+                                let r = kq.process_qos_full(
                                     &proc.task.ipc.lock(),
                                     Some(&poll_cb),
                                     Some(&vm_read_cb),
                                     &changes,
                                     WQ_KEVENT_LIST_LEN,
                                     true,
-                                )
+                                );
+                                for c in &changes {
+                                    if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0
+                                        && (c.flags & crate::kqueue::EV_DELETE) == 0
+                                        && c.filter == crate::kqueue::EVFILT_PROC
+                                    {
+                                        if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
+                                            kq.notify_proc_exit(c.ident as u32, ws);
+                                        }
+                                    }
+                                }
+                                r
                             };
                             if !err_ready.is_empty() {
                                 let wqthread_rip = proc.pthread_reg.lock().wqthread;
@@ -680,6 +730,14 @@ impl SchedulerInner {
                                         kqid,
                                         WQ_FLAG_THREAD_WORKLOOP
                                             | WQ_FLAG_THREAD_KEVENT
+                                            | WQ_FLAG_THREAD_OVERCOMMIT
+                                            | WQ_THREAD_QOS_USER_INITIATED,
+                                    ),
+                                    WorkqOwner::EventManager => (
+                                        WorkqOwner::EventManager,
+                                        0,
+                                        WQ_FLAG_THREAD_KEVENT
+                                            | WQ_FLAG_THREAD_EVENT_MANAGER
                                             | WQ_FLAG_THREAD_OVERCOMMIT
                                             | WQ_THREAD_QOS_USER_INITIATED,
                                     ),

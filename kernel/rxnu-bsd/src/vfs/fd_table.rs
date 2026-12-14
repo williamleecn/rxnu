@@ -621,15 +621,26 @@ impl FdTable {
                     return Ok(0);
                 }
                 let _ = self.vfs.poll_console_serial_rx();
-                let popped = self.vfs.console_rx_fifo.lock().pop_front();
-                match popped {
-                    Some(0x04) if (file.flags() & O_NONBLOCK) == 0 => Ok(0),
-                    Some(b) => {
-                        dst[0] = b;
-                        Ok(1)
-                    }
-                    None => Err(Errno::Eagain),
+                let mut fifo = self.vfs.console_rx_fifo.lock();
+                let Some(first) = fifo.pop_front() else {
+                    return Err(Errno::Eagain);
+                };
+                if first == 0x04 && (file.flags() & O_NONBLOCK) == 0 {
+                    return Ok(0);
                 }
+                dst[0] = first;
+                let mut n = 1usize;
+                if first != 0x0A && first != 0x0D {
+                    while n < dst.len() {
+                        let Some(&peek) = fifo.front() else { break };
+                        if peek == 0x04 { break; }
+                        let b = fifo.pop_front().unwrap();
+                        dst[n] = b;
+                        n += 1;
+                        if b == 0x0A || b == 0x0D { break; }
+                    }
+                }
+                Ok(n)
             }
             VfsEntry::CharNull => Ok(0),
             VfsEntry::OsLog { stream } => self.vfs.oslog.read_stream(*stream, dst),

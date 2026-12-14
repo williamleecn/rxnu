@@ -266,6 +266,9 @@ impl KqueueInstance {
         wlh_id: u64,
         vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
     ) -> bool {
+        let Some(read_fn) = vm_read_u64 else {
+            return false;
+        };
         let g = self.notes.lock();
         for (&(filt, ident), kn) in g.iter() {
             if filt == EVFILT_WORKLOOP
@@ -275,7 +278,7 @@ impl KqueueInstance {
                 return true;
             }
         }
-        if let (Some(kn), Some(read_fn)) = (g.get(&(EVFILT_WORKLOOP, wlh_id)), vm_read_u64) {
+        if let Some(kn) = g.get(&(EVFILT_WORKLOOP, wlh_id)) {
             let wl_addr = kn.ext[EV_EXTIDX_WL_ADDR];
             if wl_addr >= 0x1000 {
                 if let Some(dq_state) = read_fn(wl_addr) {
@@ -394,6 +397,10 @@ impl KqueueInstance {
         self.process_qos_full(ipc, fd_poll, None, changes, max_events, false)
     }
 
+    pub fn process_workq_qos_bucket(&self, ipc: &IpcSpace, fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>, event_mgr_bucket: bool, max_events: usize) -> Vec<KeventQosWire> {
+        self.process_qos_inner(ipc, fd_poll, None, None, &[], max_events, false, Some(event_mgr_bucket))
+    }
+
     pub fn process_qos_full(
         &self,
         ipc: &IpcSpace,
@@ -403,15 +410,7 @@ impl KqueueInstance {
         max_events: usize,
         error_events_only: bool,
     ) -> Vec<KeventQosWire> {
-        self.process_qos_with_vnode(
-            ipc,
-            fd_poll,
-            None,
-            vm_read_u64,
-            changes,
-            max_events,
-            error_events_only,
-        )
+        self.process_qos_inner(ipc, fd_poll, None, vm_read_u64, changes, max_events, error_events_only, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -424,6 +423,21 @@ impl KqueueInstance {
         changes: &[KeventQosWire],
         max_events: usize,
         error_events_only: bool,
+    ) -> Vec<KeventQosWire> {
+        self.process_qos_inner(ipc, fd_poll, fd_vnode_path, vm_read_u64, changes, max_events, error_events_only, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_qos_inner(
+        &self,
+        ipc: &IpcSpace,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
+        vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
+        changes: &[KeventQosWire],
+        max_events: usize,
+        error_events_only: bool,
+        event_mgr_filter: Option<bool>,
     ) -> Vec<KeventQosWire> {
         let mut g = self.notes.lock();
         let mut ready = Vec::new();
@@ -454,7 +468,8 @@ impl KqueueInstance {
                                         ext: ch.ext,
                                     });
                                 }
-                            } else if max_events > 0
+                            } else if !error_events_only
+                                && max_events > 0
                                 && ready.len() < max_events
                                 && (ch.flags & EV_RECEIPT) != 0
                             {
@@ -497,7 +512,7 @@ impl KqueueInstance {
                     }
                     continue;
                 }
-                if max_events > 0 && ready.len() < max_events && (ch.flags & EV_RECEIPT) != 0 {
+                if !error_events_only && max_events > 0 && ready.len() < max_events && (ch.flags & EV_RECEIPT) != 0 {
                     ready.push(KeventQosWire {
                         ident: ch.ident,
                         filter: ch.filter,
@@ -562,7 +577,9 @@ impl KqueueInstance {
                     triggered: timer_immediate,
                     enabled: (ch.flags & EV_DISABLE) == 0,
                 });
-                let prev_wl_sync = if ch.filter == EVFILT_WORKLOOP {
+                let prev_wl_sync = if ch.filter == EVFILT_WORKLOOP
+                    && (ch.fflags & NOTE_WL_END_OWNERSHIP) == 0
+                {
                     entry.watch_fflags & (NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE)
                 } else {
                     0
@@ -627,6 +644,13 @@ impl KqueueInstance {
             }
 
             if ch.filter == EVFILT_WORKLOOP {
+                if (ch.fflags & NOTE_WL_END_OWNERSHIP) != 0 {
+                    for (&(filt, _), okn) in g.iter_mut() {
+                        if filt == EVFILT_WORKLOOP {
+                            okn.watch_fflags &= !NOTE_WL_SYNC_WAKE;
+                        }
+                    }
+                }
                 if let Some(kn) = g.get_mut(&key) {
                     if (ch.fflags & NOTE_WL_SYNC_WAKE) != 0 {
                         kn.watch_fflags |= NOTE_WL_SYNC_WAKE;
@@ -667,7 +691,7 @@ impl KqueueInstance {
                     continue;
                 }
             }
-            if max_events > 0 && ready.len() < max_events && (ch.flags & EV_RECEIPT) != 0 {
+            if !error_events_only && max_events > 0 && ready.len() < max_events && (ch.flags & EV_RECEIPT) != 0 {
                 ready.push(KeventQosWire {
                     ident: ch.ident,
                     filter: ch.filter,
@@ -697,6 +721,12 @@ impl KqueueInstance {
                 };
                 if !kn.enabled {
                     continue;
+                }
+                if let Some(want_mgr) = event_mgr_filter {
+                    let is_mgr = ((kn.qos as u32) & crate::psynch_consts::PTHREAD_PRIORITY_EVENT_MANAGER_FLAG) != 0;
+                    if is_mgr != want_mgr {
+                        continue;
+                    }
                 }
 
                 if let Some(poll_fn) = fd_poll {
@@ -811,10 +841,15 @@ impl KqueueInstance {
                     kn.watch_fflags
                 };
 
+                let proc_exit_flag = if kn.filter == EVFILT_PROC && (out_fflags & NOTE_EXIT) != 0 {
+                    EV_ONESHOT
+                } else {
+                    0
+                };
                 ready.push(KeventQosWire {
                     ident: kn.ident,
                     filter: kn.filter,
-                    flags: kn.flags & !EV_VANISHED,
+                    flags: (kn.flags & !EV_VANISHED) | proc_exit_flag,
                     qos: kn.qos,
                     udata: kn.udata,
                     fflags: out_fflags,
@@ -898,15 +933,7 @@ impl KqueueInstance {
                 ext: [c.ext[0], c.ext[1], 0, 0],
             })
             .collect();
-        self.process_qos_with_vnode(
-            ipc,
-            fd_poll,
-            fd_vnode_path,
-            None,
-            &qos_changes,
-            max_events,
-            false,
-        )
+        self.process_qos_with_vnode(ipc, fd_poll, fd_vnode_path, None, &qos_changes, max_events, false)
         .into_iter()
         .map(|q| Kevent64Wire {
             ident: q.ident,
@@ -952,15 +979,7 @@ impl KqueueInstance {
                 ext: [0; 4],
             })
             .collect();
-        self.process_qos_with_vnode(
-            ipc,
-            fd_poll,
-            fd_vnode_path,
-            None,
-            &qos_changes,
-            max_events,
-            false,
-        )
+        self.process_qos_with_vnode(ipc, fd_poll, fd_vnode_path, None, &qos_changes, max_events, false)
         .into_iter()
         .map(|q| KeventWire {
             ident: q.ident,

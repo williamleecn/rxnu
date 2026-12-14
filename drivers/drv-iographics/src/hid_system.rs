@@ -5,6 +5,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -97,7 +98,21 @@ impl HidState {
         params.insert("HIDKeyRepeat".to_string(), OsValue::u64(83_333_333));
         params.insert("HIDInitialKeyRepeat".to_string(), OsValue::u64(500_000_000));
         params.insert("HIDClickTime".to_string(), OsValue::u64(500_000_000));
+        params.insert(
+            "HIDClickSpace".to_string(),
+            OsValue::Array(vec![OsValue::u32(5), OsValue::u32(5)]),
+        );
         params.insert("HIDMouseAcceleration".to_string(), OsValue::u32(0x0001_0000));
+        params.insert("HIDPointerAcceleration".to_string(), OsValue::u32(0x0000_b000));
+        params.insert("HIDScrollAcceleration".to_string(), OsValue::u32(0x0000_5000));
+        params.insert("HIDTrackpadAcceleration".to_string(), OsValue::u32(0x0000_b000));
+        params.insert("HIDPointerButtonMode".to_string(), OsValue::u32(2));
+        params.insert("HIDF12EjectDelay".to_string(), OsValue::u32(250));
+        params.insert("HIDWaitCursorFrameInterval".to_string(), OsValue::u32(33_333_333));
+        params.insert("HIDAutoDimTime".to_string(), OsValue::u64(0));
+        params.insert("HIDAutoDimThreshold".to_string(), OsValue::u64(0));
+        params.insert("HIDAutoDimState".to_string(), OsValue::u32(0));
+        params.insert("HIDIdleTime".to_string(), OsValue::u64(0));
 
         let mut st = Self {
             ev_globals,
@@ -563,6 +578,9 @@ impl ServiceInstance for IoHidSystemService {
             "HIDParameters",
             OsValue::Dict(st.params.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
         );
+        for (k, v) in &st.params {
+            out.insert(k.as_str(), v.clone());
+        }
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
@@ -918,14 +936,15 @@ impl UserClient for IoHidParamUserClient {
     }
 }
 
-/// Publishes the singleton `IOHIDSystem` node under the `IoRegistry` root.
+/// Publishes the singleton `IOHIDSystem` node under `/IOResources` (`IOService:/IOResources/IOHIDSystem`).
 pub fn publish_hid_system(registry: &Arc<IoRegistry>) -> (Arc<IoHidSystemService>, Arc<RegistryEntry>) {
     let svc = IoHidSystemService::new();
-    let entry = registry.root().publish_named_child(
+    let entry = registry.io_resources_entry().publish_named_child(
         "IOHIDSystem",
         "com.apple.iokit.IOHIDSystem",
         Arc::clone(&svc) as Arc<dyn ServiceInstance>,
     );
     svc.bind_entry(&entry);
+    registry.publish_resource("IOHIDSystem");
     (svc, entry)
 }

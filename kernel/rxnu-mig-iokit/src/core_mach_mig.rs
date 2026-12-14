@@ -202,7 +202,7 @@ impl IokitMigServer {
                 words.truncate(10);
             }
             15 if cnt >= 8 => {
-                words[..8].copy_from_slice(&task.audit_token.vals);
+                words[..8].copy_from_slice(&task.current_audit_token().vals);
                 words.truncate(8);
             }
             17 if cnt >= 5 => {

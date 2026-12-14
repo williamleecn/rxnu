@@ -273,11 +273,14 @@ fn find_descendant_by_segment(
     seg: &str,
     base_name: &str,
 ) -> Option<Arc<RegistryEntry>> {
-    for child in node.children() {
+    let children = node.children();
+    for child in &children {
         if child.name() == seg || child.name() == base_name || child.class_name() == base_name {
-            return Some(child);
+            return Some(Arc::clone(child));
         }
-        if let Some(found) = find_descendant_by_segment(&child, seg, base_name) {
+    }
+    for child in &children {
+        if let Some(found) = find_descendant_by_segment(child, seg, base_name) {
             return Some(found);
         }
     }

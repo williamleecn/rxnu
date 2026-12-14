@@ -203,7 +203,7 @@ impl XnuSyscallRouter {
                         );
                         let mut late_proc = false;
                         for c in &changes {
-                            if (c.flags & crate::kqueue::EV_ADD) != 0 && c.filter == crate::kqueue::EVFILT_PROC {
+                            if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0 && (c.flags & crate::kqueue::EV_DELETE) == 0 && c.filter == crate::kqueue::EVFILT_PROC {
                                 if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
                                     kq.notify_proc_exit(c.ident as u32, ws);
                                     late_proc = true;
@@ -355,7 +355,7 @@ impl XnuSyscallRouter {
                         );
                         let mut late_proc = false;
                         for c in &changes {
-                            if (c.flags & crate::kqueue::EV_ADD) != 0 && c.filter == crate::kqueue::EVFILT_PROC {
+                            if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0 && (c.flags & crate::kqueue::EV_DELETE) == 0 && c.filter == crate::kqueue::EVFILT_PROC {
                                 if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
                                     kq.notify_proc_exit(c.ident as u32, ws);
                                     late_proc = true;
@@ -484,6 +484,7 @@ impl XnuSyscallRouter {
                         }
                     }
                     if num == SYS_KEVENT_ID
+                        && proc.pthread_reg.lock().wqthread == 0
                         && (proc.vfs.phase26.kqueue_gcd_v25.has_workloop(proc.pid, frame.arg0_rdi)
                             || changes.iter().any(|c| matches!(c.filter, -10 | -13)))
                     {
@@ -513,7 +514,7 @@ impl XnuSyscallRouter {
                         );
                         let mut late_proc = false;
                         for c in &changes {
-                            if (c.flags & crate::kqueue::EV_ADD) != 0 && c.filter == crate::kqueue::EVFILT_PROC {
+                            if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0 && (c.flags & crate::kqueue::EV_DELETE) == 0 && c.filter == crate::kqueue::EVFILT_PROC {
                                 if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
                                     kq.notify_proc_exit(c.ident as u32, ws);
                                     late_proc = true;

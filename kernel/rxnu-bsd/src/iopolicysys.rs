@@ -370,16 +370,13 @@ impl IoPolicySysSubsystem {
             return Err(Errno::Efault);
         }
 
-        let (raw, copy_len) = {
+        let raw = {
             let mut vm = proc.task.vm.lock();
             match vm.read_user_bytes(arg_va, IOPOL_PARAM_WIRE_LEN) {
-                Ok(b) => (b, IOPOL_PARAM_WIRE_LEN),
-                Err(_) => {
-                    let b12 = vm
-                        .read_user_bytes(arg_va, IOPOL_PARAM_MIN_DECODE_LEN)
-                        .map_err(Errno::from_kern_return)?;
-                    (b12, IOPOL_PARAM_MIN_DECODE_LEN)
-                }
+                Ok(b) => b,
+                Err(_) => vm
+                    .read_user_bytes(arg_va, IOPOL_PARAM_MIN_DECODE_LEN)
+                    .map_err(Errno::from_kern_return)?,
             }
         };
 
@@ -392,7 +389,7 @@ impl IoPolicySysSubsystem {
             proc.task
                 .vm
                 .lock()
-                .write_user_bytes(arg_va, &updated[..copy_len])
+                .write_user_bytes(arg_va, &updated[..IOPOL_PARAM_MIN_DECODE_LEN])
                 .map_err(Errno::from_kern_return)?;
         }
         Ok(0)

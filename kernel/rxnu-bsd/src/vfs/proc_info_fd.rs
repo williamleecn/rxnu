@@ -466,4 +466,222 @@ impl RamFs {
             _ => Err(Errno::Einval),
         }
     }
+
+    fn resolve_audittoken_pid(&self, raw_tok: &[u8]) -> BsdResult<u32> {
+        if raw_tok.len() < SIZEOF_AUDIT_TOKEN_T {
+            return Err(Errno::Einval);
+        }
+        let target_pid = u32::from_le_bytes([raw_tok[20], raw_tok[21], raw_tok[22], raw_tok[23]]);
+        if target_pid == 0 {
+            return Err(Errno::Esrch);
+        }
+        let tok_idver = u32::from_le_bytes([raw_tok[28], raw_tok[29], raw_tok[30], raw_tok[31]]);
+        let g = self.proc_signals.lock();
+        let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
+        if meta.sigs.strong_count() == 0 {
+            return Err(Errno::Esrch);
+        }
+        if tok_idver != 0 {
+            if let Some(t) = meta.task.upgrade() {
+                let cur_idver = t.current_audit_token().vals[7];
+                if cur_idver != 0 && cur_idver != tok_idver {
+                    return Err(Errno::Esrch);
+                }
+            }
+        }
+        Ok(target_pid)
+    }
+
+    fn check_cansignal_target(&self, caller: &crate::proc::BsdProcess, target_pid: u32) -> BsdResult<u32> {
+        let g = self.proc_signals.lock();
+        let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
+        if meta.sigs.strong_count() == 0 {
+            return Err(Errno::Esrch);
+        }
+        let target_uid = meta.uid.load(Ordering::Acquire);
+        let dirty = meta.dirty_state.load(Ordering::Acquire);
+        drop(g);
+        let caller_euid = caller.euid.load(Ordering::Acquire);
+        let caller_ruid = caller.ruid.load(Ordering::Acquire);
+        if caller_euid != 0 && caller_euid != target_uid && caller_ruid != target_uid {
+            return Err(Errno::Eperm);
+        }
+        Ok(dirty)
+    }
+
+    fn proc_terminate_target(&self, caller: &crate::proc::BsdProcess, target_pid: u32) -> BsdResult<i64> {
+        if target_pid == 0 {
+            return Err(Errno::Einval);
+        }
+        if target_pid == caller.pid || target_pid == 1 {
+            return Err(Errno::Eperm);
+        }
+        let dirty = self.check_cansignal_target(caller, target_pid)?;
+        let sig = if (dirty & PROC_DIRTY_TRACKED) != 0 && (dirty & PROC_DIRTY_IS_DIRTY) == 0 {
+            crate::signal::SIGKILL
+        } else {
+            crate::signal::SIGTERM
+        };
+        self.signal_pid(target_pid, sig)?;
+        Ok(sig as i64)
+    }
+
+    pub fn handle_sys_proc_info(
+        &self,
+        proc: &crate::proc::BsdProcess,
+        frame: &rxnu_hal::arch::SyscallFrame,
+    ) -> BsdResult<i64> {
+        let callnum = frame.arg0_rdi as i32;
+        let pid = frame.arg1_rsi as i32;
+        let flavor = frame.arg2_rdx as i32;
+        let arg = frame.arg3_r10;
+        let buf_va = frame.arg4_r8;
+        let raw_bufsize = frame.arg5_r9 as usize;
+
+        match callnum {
+            PROC_INFO_CALL_TERMINATE => {
+                if pid <= 0 {
+                    return Err(Errno::Einval);
+                }
+                return self.proc_terminate_target(proc, pid as u32);
+            }
+            PROC_INFO_CALL_DIRTYCONTROL => {
+                if pid <= 0 {
+                    return Err(Errno::Einval);
+                }
+                let target_pid = pid as u32;
+                let g = self.proc_signals.lock();
+                let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
+                if meta.sigs.strong_count() == 0 {
+                    return Err(Errno::Esrch);
+                }
+                let target_uid = meta.uid.load(Ordering::Acquire);
+                let caller_euid = proc.euid.load(Ordering::Acquire);
+                if flavor != PROC_DIRTYCONTROL_GET
+                    && caller_euid != 0
+                    && target_pid != proc.pid
+                    && caller_euid != target_uid
+                {
+                    return Err(Errno::Eperm);
+                }
+                let flags = arg as u32;
+                match flavor {
+                    PROC_DIRTYCONTROL_TRACK => {
+                        let mut mapped = 0u32;
+                        if (flags & PROC_DIRTY_TRACK) != 0 {
+                            mapped |= PROC_DIRTY_TRACKED;
+                        }
+                        if (flags & PROC_DIRTY_ALLOW_IDLE_EXIT) != 0 {
+                            mapped |= PROC_DIRTY_ALLOWS_IDLE_EXIT;
+                        }
+                        if (flags & PROC_DIRTY_LAUNCH_IN_PROGRESS) != 0 {
+                            mapped |= PROC_DIRTY_LAUNCH_IS_IN_PROGRESS;
+                        }
+                        let prev = meta.dirty_state.load(Ordering::Acquire) & PROC_DIRTY_IS_DIRTY;
+                        meta.dirty_state.store(mapped | prev, Ordering::Release);
+                        return Ok(0);
+                    }
+                    PROC_DIRTYCONTROL_SET => {
+                        if (flags & 1) != 0 {
+                            let cur = meta.dirty_state.load(Ordering::Acquire);
+                            meta.dirty_state.store(
+                                (cur | PROC_DIRTY_IS_DIRTY) & !PROC_DIRTY_LAUNCH_IS_IN_PROGRESS,
+                                Ordering::Release,
+                            );
+                        } else {
+                            meta.dirty_state.fetch_and(!PROC_DIRTY_IS_DIRTY, Ordering::AcqRel);
+                        }
+                        return Ok(0);
+                    }
+                    PROC_DIRTYCONTROL_GET => {
+                        return Ok(meta.dirty_state.load(Ordering::Acquire) as i64);
+                    }
+                    PROC_DIRTYCONTROL_CLEAR => {
+                        meta.dirty_state.fetch_and(!flags, Ordering::AcqRel);
+                        return Ok(0);
+                    }
+                    _ => return Err(Errno::Einval),
+                }
+            }
+            PROC_INFO_CALL_TERMINATE_RSR => {
+                let sig = arg as u32;
+                if sig != crate::signal::SIGKILL && sig != crate::signal::SIGTERM {
+                    return Err(Errno::Einval);
+                }
+                return Ok(sig as i64);
+            }
+            PROC_INFO_CALL_SIGNAL_AUDITTOKEN | PROC_INFO_CALL_TERMINATE_AUDITTOKEN => {
+                if buf_va == 0 || raw_bufsize != SIZEOF_AUDIT_TOKEN_T {
+                    return Err(Errno::Einval);
+                }
+                let tok = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(buf_va, SIZEOF_AUDIT_TOKEN_T)
+                    .map_err(Errno::from_kern_return)?;
+                let target_pid = self.resolve_audittoken_pid(&tok)?;
+                if callnum == PROC_INFO_CALL_TERMINATE_AUDITTOKEN {
+                    return self.proc_terminate_target(proc, target_pid);
+                }
+                if !(1..=(crate::signal::NSIG_MAX as i32)).contains(&flavor) {
+                    return Err(Errno::Einval);
+                }
+                if target_pid == 1 && flavor == crate::signal::SIGKILL as i32 {
+                    return Err(Errno::Eperm);
+                }
+                let _ = self.check_cansignal_target(proc, target_pid)?;
+                self.signal_pid(target_pid, flavor as u32)?;
+                return Ok(0);
+            }
+            PROC_INFO_CALL_DELEGATE_SIGNAL | PROC_INFO_CALL_DELEGATE_TERMINATE => {
+                if buf_va == 0 || raw_bufsize != SIZEOF_PROC_DELEGATED_SIGNAL_INFO {
+                    return Err(Errno::Einval);
+                }
+                let raw = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(buf_va, SIZEOF_PROC_DELEGATED_SIGNAL_INFO)
+                    .map_err(Errno::from_kern_return)?;
+                let _instigator_pid = self.resolve_audittoken_pid(&raw[0..SIZEOF_AUDIT_TOKEN_T])?;
+                let target_pid = self.resolve_audittoken_pid(
+                    &raw[SIZEOF_AUDIT_TOKEN_T..SIZEOF_PROC_DELEGATED_SIGNAL_INFO],
+                )?;
+                if callnum == PROC_INFO_CALL_DELEGATE_TERMINATE {
+                    return self.proc_terminate_target(proc, target_pid);
+                }
+                if !(1..=(crate::signal::NSIG_MAX as i32)).contains(&flavor) {
+                    return Err(Errno::Einval);
+                }
+                if target_pid == 1 && flavor == crate::signal::SIGKILL as i32 {
+                    return Err(Errno::Eperm);
+                }
+                let _ = self.check_cansignal_target(proc, target_pid)?;
+                self.signal_pid(target_pid, flavor as u32)?;
+                return Ok(0);
+            }
+            _ => {}
+        }
+
+        if buf_va == 0 && frame.arg5_r9 != 0 {
+            return Err(Errno::Efault);
+        }
+        let bufsize = if buf_va == 0 {
+            0
+        } else if callnum == PROC_INFO_CALL_PIDRUSAGE {
+            512
+        } else {
+            raw_bufsize.min(131072)
+        };
+        let (bytes, ret) = self.query_proc_info_with_arg(callnum, pid, flavor, arg, bufsize)?;
+        if buf_va != 0 && !bytes.is_empty() {
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(buf_va, &bytes)
+                .map_err(Errno::from_kern_return)?;
+        }
+        Ok(ret)
+    }
 }

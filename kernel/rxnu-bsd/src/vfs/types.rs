@@ -302,6 +302,7 @@ pub(super) fn fnv1a_ino(s: &str) -> u64 {
 
 pub struct RegisteredProcMeta {
     pub ppid: AtomicU32,
+    pub dirty_state: AtomicU32,
     pub pgid: Arc<AtomicU32>,
     pub sid: Arc<AtomicU32>,
     pub code_sig: Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>,

@@ -9,6 +9,27 @@ pub const PROC_INFO_CALL_PIDFILEPORTINFO: i32 = 6;
 pub const PROC_INFO_CALL_TERMINATE: i32 = 7;
 pub const PROC_INFO_CALL_DIRTYCONTROL: i32 = 8;
 pub const PROC_INFO_CALL_PIDRUSAGE: i32 = 9;
+pub const PROC_INFO_CALL_TERMINATE_RSR: i32 = 0x10;
+pub const PROC_INFO_CALL_SIGNAL_AUDITTOKEN: i32 = 0x11;
+pub const PROC_INFO_CALL_TERMINATE_AUDITTOKEN: i32 = 0x12;
+pub const PROC_INFO_CALL_DELEGATE_SIGNAL: i32 = 0x13;
+pub const PROC_INFO_CALL_DELEGATE_TERMINATE: i32 = 0x14;
+
+// `PROC_INFO_CALL_DIRTYCONTROL` flavors & flags (`xnu/bsd/sys/proc_info.h`)
+pub const PROC_DIRTYCONTROL_TRACK: i32 = 1;
+pub const PROC_DIRTYCONTROL_SET: i32 = 2;
+pub const PROC_DIRTYCONTROL_GET: i32 = 3;
+pub const PROC_DIRTYCONTROL_CLEAR: i32 = 4;
+pub const PROC_DIRTY_TRACK: u32 = 0x1;
+pub const PROC_DIRTY_ALLOW_IDLE_EXIT: u32 = 0x2;
+pub const PROC_DIRTY_DEFER: u32 = 0x4;
+pub const PROC_DIRTY_LAUNCH_IN_PROGRESS: u32 = 0x8;
+pub const PROC_DIRTY_TRACKED: u32 = 0x1;
+pub const PROC_DIRTY_ALLOWS_IDLE_EXIT: u32 = 0x2;
+pub const PROC_DIRTY_IS_DIRTY: u32 = 0x4;
+pub const PROC_DIRTY_LAUNCH_IS_IN_PROGRESS: u32 = 0x8;
+pub const SIZEOF_AUDIT_TOKEN_T: usize = 32;
+pub const SIZEOF_PROC_DELEGATED_SIGNAL_INFO: usize = 64;
 
 // `PROC_INFO_CALL_PIDINFO` flavors (`xnu/bsd/sys/proc_info.h`)
 pub const PROC_PIDLISTFDS: i32 = 1;

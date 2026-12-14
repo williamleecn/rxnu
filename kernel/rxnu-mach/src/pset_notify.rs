@@ -41,6 +41,10 @@ impl Default for AuditToken {
 }
 
 impl AuditToken {
+    pub const KERNEL: Self = Self {
+        vals: [u32::MAX, 0, 0, 0, 0, 0, 100_000, 0],
+    };
+
     pub fn for_task(pid: u32, uid: u32, gid: u32) -> Self {
         let pv = NEXT_AUDIT_PIDVERSION.fetch_add(1, Ordering::Relaxed);
         Self {

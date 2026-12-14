@@ -389,6 +389,7 @@ impl RamFs {
             pid,
             RegisteredProcMeta {
                 ppid: AtomicU32::new(ppid),
+                dirty_state: AtomicU32::new(0),
                 pgid,
                 sid,
                 code_sig,
@@ -537,10 +538,7 @@ impl RamFs {
                 self.rlimit_ledger
                     .encode_proc_pid_rusage(self, pid as u32, flavor, buffersize)
             }
-            _ => {
-                let n = buffersize.min(64);
-                Ok((vec![0u8; n], 0))
-            }
+            _ => Ok((Vec::new(), 0)),
         }
     }
 

@@ -185,7 +185,15 @@ impl IokitMigServer {
             .downcast_ref::<UserClientKObject>()
             .ok_or(KernReturn::InvalidRight)?
             .client();
-        uc.call_trap(index, p1, p2, p3, p4, p5, p6)
+        let res = uc.call_trap(index, p1, p2, p3, p4, p5, p6)?;
+        if uc.client_class_name().starts_with("IOSurface") && (index == 2 || index == 3) {
+            if p3 != 0 {
+                let seed_u32 = res as u32;
+                task.vm.lock().write_user_bytes(p3, &seed_u32.to_le_bytes())?;
+            }
+            return Ok(0);
+        }
+        Ok(res)
     }
 
     fn encode_single_port_complex_reply(

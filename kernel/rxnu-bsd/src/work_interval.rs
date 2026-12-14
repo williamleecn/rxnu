@@ -503,7 +503,11 @@ impl WorkIntervalSubsystem {
                 proc.workloop_kqueues
                     .lock()
                     .entry(wl_id)
-                    .or_insert_with(KqueueInstance::new);
+                    .or_insert_with(|| {
+                        let created = KqueueInstance::new();
+                        proc.vfs.register_kqueue_watcher_for_pid(proc.pid, &created);
+                        created
+                    });
                 self.workloops.lock().insert(
                     (proc.pid, wl_id),
                     WorkloopCtlRecord {

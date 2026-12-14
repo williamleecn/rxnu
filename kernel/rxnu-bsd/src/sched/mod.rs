@@ -257,7 +257,43 @@ impl SchedulerInner {
         }
     }
 
+    pub(crate) fn reap_cross_proc_fatal_signals(&mut self) {
+        if self.tasks.is_empty() {
+            return;
+        }
+        let cur_idx = self.active_idx();
+        let cur_pid = self.tasks.get(cur_idx).map_or(0, |t| t.proc.pid);
+        let cur_cr3 = self.tasks.get(cur_idx).map_or(0, |t| t.ctx.cr3_phys);
+        let mut idx = 0usize;
+        while idx < self.tasks.len() {
+            let pid = self.tasks[idx].proc.pid;
+            let cr3 = self.tasks[idx].ctx.cr3_phys;
+            if idx != cur_idx
+                && pid > 1
+                && pid != cur_pid
+                && cr3 != cur_cr3
+                && !matches!(self.tasks[idx].state, SchedProcState::Exited(_))
+                && !ap_preempt::is_idx_or_cr3_active_on_any_cpu(idx, cr3)
+                && !self.tasks.iter().any(|o| o.proc.pid == pid && o.state == SchedProcState::Running)
+            {
+                let fatal_opt = self.tasks[idx].proc.signals.lock().take_pending_default_terminate();
+                if let Some(sig) = fatal_opt {
+                    for sib in &self.tasks {
+                        if sib.proc.pid == pid && !matches!(sib.state, SchedProcState::Exited(_)) {
+                            crate::psynch::global_psynch_detach_thread(sib.tid, None, true);
+                            ulock_turnstile::detach_turnstile_thread(sib.tid, false);
+                            qos_clutch::detach_clutch_thread(sib.tid);
+                        }
+                    }
+                    self.record_task_exit_bookkeeping(idx, -(sig as i32), true);
+                }
+            }
+            idx += 1;
+        }
+    }
+
     pub(crate) fn wake_expired_sleepers(&mut self, now_ns: u64) {
+        self.reap_cross_proc_fatal_signals();
         for t in &mut self.tasks {
             match t.state {
                 SchedProcState::SleepingUntilNs(deadline) => {

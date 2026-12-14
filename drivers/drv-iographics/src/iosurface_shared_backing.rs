@@ -71,17 +71,17 @@ pub const K_IOSURFACE_VERSION_DARWIN24: u32 = 372;
 pub const K_IOSURFACE_ROW_ALIGN_BYTES: u32 = 64;
 pub const K_IOSURFACE_OFFSET_ALIGN_MASK: u32 = 63;
 pub const K_IOSURFACE_MAX_DIM: u32 = 16_384;
-pub const K_IOSURFACE_MAX_PLANES: usize = 8;
+pub const K_IOSURFACE_MAX_PLANES: usize = 20;
 pub const K_IOSURFACE_MAX_SURFACES: usize = 512;
 pub const K_IOSURFACE_MAX_PAGES_PER_SURFACE: usize = 16_384;
 pub const K_IOSURFACE_LIMITS_WIRE_SIZE: usize = 0x18;
-pub const K_IOSURFACE_CLIENT_HEADER_SIZE: usize = 0x68;
-pub const K_IOSURFACE_PLANE_CLIENT_SIZE: usize = 0x80;
+pub const K_IOSURFACE_CLIENT_HEADER_SIZE: usize = 0x88;
+pub const K_IOSURFACE_PLANE_CLIENT_SIZE: usize = 0x98;
 pub const K_IOSURFACE_MIN_LOCK_RESULT_SIZE: usize = 0xE8;
-pub const K_IOSURFACE_STD_LOCK_RESULT_SIZE: usize = 0xA68;
+pub const K_IOSURFACE_STD_LOCK_RESULT_SIZE: usize = 0xC68;
 pub const K_IOSURFACE_FAST_CREATE_WIRE_SIZE: usize = 32;
-pub const K_IOSURFACE_BULK_PAYLOAD_SIZE: usize = 0x70;
-pub const K_IOSURFACE_BULK_WIRE_SIZE: usize = 0x88;
+pub const K_IOSURFACE_BULK_PAYLOAD_SIZE: usize = 0x74;
+pub const K_IOSURFACE_BULK_WIRE_SIZE: usize = 0x90;
 pub const K_IOSURFACE_MEMTYPE_STATE_PAGE_BIT: u32 = 0x8000_0000;
 pub const K_IOSURFACE_MEMTYPE_TIMESTAMP_PAGE_BIT: u32 = 0x4000_0000;
 pub const K_IOSURFACE_MEMTYPE_ID_MASK: u32 = 0x3FFF_FFFF;
@@ -283,25 +283,36 @@ impl SharedIoSurfaceBacking {
     pub fn encode_client_data(&self, user_addr: u64, shared_state_va: u64, timestamp_va: u64, min_out_size: usize) -> Vec<u8> {
         let planes_len = self.spec.planes.len().max(1);
         let base_len = K_IOSURFACE_CLIENT_HEADER_SIZE + planes_len * K_IOSURFACE_PLANE_CLIENT_SIZE;
-        let mut out = vec![0u8; base_len.max(min_out_size).max(K_IOSURFACE_MIN_LOCK_RESULT_SIZE)];
-        let alloc_u32 = u32::try_from(self.spec.alloc_size).unwrap_or(u32::MAX);
-        put_u64(&mut out, 0x00, user_addr); put_u64(&mut out, 0x08, shared_state_va); put_u64(&mut out, 0x10, timestamp_va);
-        put_u32(&mut out, 0x18, self.surface_id); put_u32(&mut out, 0x1C, alloc_u32);
-        put_u32(&mut out, 0x20, self.spec.width); put_u32(&mut out, 0x24, self.spec.height);
-        put_u32(&mut out, 0x28, self.spec.bytes_per_row); put_u32(&mut out, 0x2C, self.spec.buffer_offset);
-        put_u32(&mut out, 0x30, self.spec.pixel_format); put_u32(&mut out, 0x34, alloc_u32);
-        put_u32(&mut out, 0x38, planes_len as u32);
-        out[0x40..0x42].copy_from_slice(&self.spec.bytes_per_element.to_le_bytes());
-        out[0x42] = self.spec.element_width; out[0x43] = self.spec.element_height;
-        put_u32(&mut out, 0x44, self.spec.cache_mode); put_u32(&mut out, 0x50, self.spec.parent_id);
-        put_u32(&mut out, 0x54, 1); put_u64(&mut out, 0x58, self.trace_id);
+        let mut out = vec![0u8; base_len.max(min_out_size).max(0x120)];
+        put_u64(&mut out, 0x00, user_addr);
+        put_u64(&mut out, 0x08, shared_state_va);
+        put_u64(&mut out, 0x10, timestamp_va);
+        put_u32(&mut out, 0x18, self.surface_id);
+        put_u64(&mut out, 0x20, self.spec.alloc_size as u64);
+        put_u64(&mut out, 0x28, self.spec.width as u64);
+        put_u64(&mut out, 0x30, self.spec.height as u64);
+        put_u64(&mut out, 0x38, self.spec.bytes_per_row as u64);
+        put_u64(&mut out, 0x40, self.spec.buffer_offset as u64);
+        put_u32(&mut out, 0x48, self.spec.pixel_format);
+        put_u32(&mut out, 0x4C, self.spec.cache_mode);
+        put_u32(&mut out, 0x50, self.spec.parent_id);
+        put_u32(&mut out, 0x58, planes_len as u32);
+        out[0x60..0x62].copy_from_slice(&self.spec.bytes_per_element.to_le_bytes());
+        out[0x62] = self.spec.element_width;
+        out[0x63] = self.spec.element_height;
+        put_u32(&mut out, 0x68, self.seed());
+        put_u64(&mut out, 0x70, self.trace_id);
         for (idx, p) in self.spec.planes.iter().enumerate() {
             let b = K_IOSURFACE_CLIENT_HEADER_SIZE + idx * K_IOSURFACE_PLANE_CLIENT_SIZE;
-            put_u32(&mut out, b, p.width); put_u32(&mut out, b + 4, p.height);
-            put_u32(&mut out, b + 8, p.bytes_per_row); put_u32(&mut out, b + 12, p.offset);
-            put_u32(&mut out, b + 20, p.size);
-            out[b + 24..b + 26].copy_from_slice(&p.bytes_per_element.to_le_bytes());
-            out[b + 26] = p.element_width; out[b + 27] = p.element_height; out[b + 28] = p.component_count;
+            put_u64(&mut out, b, p.width as u64);
+            put_u64(&mut out, b + 0x08, p.height as u64);
+            put_u64(&mut out, b + 0x10, p.size as u64);
+            put_u64(&mut out, b + 0x18, p.offset as u64);
+            put_u64(&mut out, b + 0x20, p.bytes_per_row as u64);
+            out[b + 0x30..b + 0x32].copy_from_slice(&p.bytes_per_element.to_le_bytes());
+            out[b + 0x32] = p.element_width;
+            out[b + 0x33] = p.element_height;
+            out[b + 0x34] = p.component_count;
         }
         out
     }
@@ -432,6 +443,7 @@ impl IoSurfaceSharedRegistry {
         let surf = self.get_surface(surface_id).ok_or(KernReturn::IoNotFound)?;
         let mut m = surf.meta.lock();
         m.use_count = m.use_count.saturating_add(1);
+        surf.state_page.lock().write_u64(0x18, m.use_count as u64);
         Ok(m.use_count)
     }
 
@@ -441,6 +453,7 @@ impl IoSurfaceSharedRegistry {
         let (rem_use, notify_opt, destroy_now) = {
             let mut m = surf.meta.lock();
             if m.use_count > 0 { m.use_count -= 1; }
+            surf.state_page.lock().write_u64(0x18, m.use_count as u64);
             let notify = if m.use_count == 0 { m.zero_use_notify.clone() } else { None };
             (m.use_count, notify, m.use_count == 0 && m.per_task_refs.is_empty() && m.mach_port_refs == 0)
         };
@@ -530,7 +543,11 @@ impl IoSurfaceSharedUserClient {
     fn handle_set_value(&self, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
         if args.struct_in.len() < 8 { return Err(KernReturn::IoBadArgument); }
         let surf = self.registry.get_surface(read_le_u32(args.struct_in, 0).ok_or(KernReturn::IoBadArgument)?).ok_or(KernReturn::IoNotFound)?;
-        let parsed = decode_auto(&args.struct_in[8..]).map_err(|_| KernReturn::IoBadArgument)?;
+        let parsed = if args.struct_in.len() > 12 {
+            decode_auto(&args.struct_in[12..]).or_else(|_| decode_auto(&args.struct_in[8..]))
+        } else {
+            decode_auto(&args.struct_in[8..])
+        }.map_err(|_| KernReturn::IoBadArgument)?;
         let (gen, ser_len) = {
             let mut m = surf.meta.lock();
             match parsed {
@@ -550,6 +567,7 @@ impl IoSurfaceSharedUserClient {
         let (gen, bin) = { let m = surf.meta.lock(); (m.value_gen, encode_binary(&m.values.to_os_value()).map_err(|_| KernReturn::Failure)?) };
         args.struct_out.extend_from_slice(&0u32.to_le_bytes());
         args.struct_out.extend_from_slice(&gen.to_le_bytes());
+        args.struct_out.extend_from_slice(&0u32.to_le_bytes());
         args.struct_out.extend_from_slice(&bin);
         Ok(())
     }
@@ -557,7 +575,11 @@ impl IoSurfaceSharedUserClient {
         if args.struct_in.is_empty() && args.scalars_in.len() >= 2 { return self.handle_set_purgeable(args); }
         if args.struct_in.len() < 8 { return Err(KernReturn::IoBadArgument); }
         let surf = self.registry.get_surface(read_le_u32(args.struct_in, 0).ok_or(KernReturn::IoBadArgument)?).ok_or(KernReturn::IoNotFound)?;
-        let raw_key = &args.struct_in[8..];
+        let raw_key = if args.struct_in.len() > 12 && args.struct_in[4..12] == [0; 8] {
+            &args.struct_in[12..]
+        } else {
+            &args.struct_in[8..]
+        };
         let nul_pos = raw_key.iter().position(|&b| b == 0).unwrap_or(raw_key.len());
         let key_str = core::str::from_utf8(&raw_key[..nul_pos]).unwrap_or("");
         let gen = {
@@ -650,9 +672,18 @@ impl UserClient for IoSurfaceSharedUserClient {
                 Ok(())
             }
             K_IOSURFACE_SEL_SET_BULK_ATTACHMENTS => {
-                if args.struct_in.len() < K_IOSURFACE_BULK_WIRE_SIZE { return Err(KernReturn::IoBadArgument); }
-                let sid = read_le_u32(args.struct_in, 0x80).ok_or(KernReturn::IoBadArgument)?;
-                let valid_sz = (read_le_u64(args.struct_in, 0x70).unwrap_or(0) as usize).min(K_IOSURFACE_BULK_PAYLOAD_SIZE);
+                if args.struct_in.len() < 0x88 { return Err(KernReturn::IoBadArgument); }
+                let (sid, valid_sz) = if args.struct_in.len() >= K_IOSURFACE_BULK_WIRE_SIZE {
+                    (
+                        read_le_u32(args.struct_in, 0x88).ok_or(KernReturn::IoBadArgument)?,
+                        (read_le_u64(args.struct_in, 0x78).unwrap_or(0) as usize).min(K_IOSURFACE_BULK_PAYLOAD_SIZE),
+                    )
+                } else {
+                    (
+                        read_le_u32(args.struct_in, 0x80).ok_or(KernReturn::IoBadArgument)?,
+                        (read_le_u64(args.struct_in, 0x70).unwrap_or(0) as usize).min(0x70),
+                    )
+                };
                 let surf = self.registry.get_surface(sid).ok_or(KernReturn::IoNotFound)?;
                 surf.meta.lock().bulk_attachments[..valid_sz].copy_from_slice(&args.struct_in[..valid_sz]);
                 surf.state_page.lock().write_bytes(0x30, &args.struct_in[..valid_sz]);
@@ -671,6 +702,50 @@ impl UserClient for IoSurfaceSharedUserClient {
                 Ok(())
             }
             8 | 21..=23 | 25 | 26 | 28..=32 | 36..=44 | 46..=55 => Ok(()),
+            _ => Err(KernReturn::IoUnsupported),
+        }
+    }
+
+    fn call_trap(
+        &self,
+        index: u32,
+        p1: u64,
+        p2: u64,
+        _p3: u64,
+        _p4: u64,
+        _p5: u64,
+        _p6: u64,
+    ) -> Result<u64, KernReturn> {
+        match index {
+            0 => {
+                self.registry.increment_use_count(p1 as u32)?;
+                Ok(0)
+            }
+            1 => {
+                self.registry.decrement_use_count(p1 as u32)?;
+                Ok(0)
+            }
+            2 => {
+                let seed = self.registry.lock_surface(p1 as u32, p2 as u32)?;
+                Ok(seed as u64)
+            }
+            3 => {
+                let seed = self.registry.unlock_surface(p1 as u32, p2 as u32)?;
+                Ok(seed as u64)
+            }
+            4 => {
+                let _ = self
+                    .registry
+                    .get_surface(p1 as u32)
+                    .ok_or(KernReturn::IoNotFound)?;
+                Ok(0)
+            }
+            5 => {
+                let _ = self
+                    .registry
+                    .release_surface_for_task(self.owner_pid, p1 as u32)?;
+                Ok(0)
+            }
             _ => Err(KernReturn::IoUnsupported),
         }
     }
