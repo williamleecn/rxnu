@@ -15,13 +15,6 @@ impl XnuSyscallRouter {
         let mut handled = true;
         let res: BsdResult<i64> = (|| {
             match num {
-            SYS_REBOOT => {
-                if proc.euid.load(Ordering::Acquire) != 0 {
-                    return Err(Errno::Eperm);
-                }
-                let howto = frame.arg0_rdi as i32;
-                rxnu_hal::time::acpi_system_reset_or_poweroff(0, (howto & RB_HALT) != 0);
-            }
             SYS_GETPID => Ok(proc.pid as i64),
             SYS_GETPPID => Ok(proc.ppid as i64),
             SYS_THREAD_SELFID_BSD => Ok(self.current_active_tid().unwrap_or_else(|| proc.main_tid()) as i64),

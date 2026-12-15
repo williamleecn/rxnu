@@ -135,6 +135,7 @@ pub fn bootstrap_and_enter(
         boot_info.pml4_phys_addr
     );
 
+    time::register_boot_acpi_rsdp(boot_info.platform.acpi_rsdp_phys);
     time::init_tsc_calibration();
     kprintln!(
         "[rxnu-hal] TSC calibrated at {} MHz (Commpage nt_scale=0x{:08x}, CMOS UTC epoch={}s, ChaCha20 CSPRNG ready).",

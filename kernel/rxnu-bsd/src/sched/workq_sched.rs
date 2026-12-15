@@ -834,6 +834,26 @@ impl SchedulerInner {
                     }
                 }
 
+                // Wake any `BlockedWorkloopSync` waiters satisfied by piggybacked `NOTE_WL_SYNC_WAKE`
+                // changes immediately, even if this worker is re-armed on another queue below!
+                for t in &mut self.tasks {
+                    if t.proc.pid == proc.pid {
+                        if let SchedProcState::BlockedWorkloopSync { wl_id, waiter_ident } = t.state {
+                            let woke = t
+                                .proc
+                                .workloop_kqueues
+                                .lock()
+                                .get(&wl_id)
+                                .map_or(true, |kq| kq.try_consume_workloop_sync_wake(waiter_ident));
+                            if woke {
+                                t.ctx.rax = 0;
+                                t.ctx.rflags &= !1u64;
+                                t.state = SchedProcState::Ready;
+                            }
+                        }
+                    }
+                }
+
                 // Park this worker thread! Never return `0` to `__workq_kernreturn` user callsite!
                 self.tasks[cur].state = SchedProcState::ParkedWorkq;
                 self.tasks[cur].io_wait_deadline_ns = None;

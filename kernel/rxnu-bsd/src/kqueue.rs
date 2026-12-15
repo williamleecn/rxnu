@@ -189,9 +189,16 @@ impl KqueueInstance {
             if (kn.watch_fflags & NOTE_WL_SYNC_WAIT) != 0 {
                 if (kn.watch_fflags & NOTE_WL_SYNC_WAKE) != 0 {
                     kn.watch_fflags &= !(NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE);
+                    kn.pending_fflags &= !(NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE);
                 } else {
                     still_waiting = true;
                 }
+            }
+        }
+        if !still_waiting {
+            for (_, kn) in g.range_mut((EVFILT_WORKLOOP, waiter_ident, 0)..=(EVFILT_WORKLOOP, waiter_ident, u64::MAX)) {
+                kn.watch_fflags &= !NOTE_WL_SYNC_WAKE;
+                kn.pending_fflags &= !NOTE_WL_SYNC_WAKE;
             }
         }
         !still_waiting
@@ -368,15 +375,35 @@ impl KqueueInstance {
         let mut g = self.notes.lock();
         let mut ready = Vec::new();
         let now_ns = monotonic_ns();
+        let batch_sync_wait_ident: Option<u64> = changes.iter().find_map(|c| {
+            (c.filter == EVFILT_WORKLOOP
+                && (c.flags & EV_DELETE) == 0
+                && (c.fflags & NOTE_WL_SYNC_WAIT) != 0)
+                .then_some(c.ident)
+        });
+        let mut batch_owner_confirmed_other = false;
 
         for raw_ch in changes {
             let mut ch = *raw_ch;
             let key = resolve_knote_key(&g, ch.filter, ch.ident, ch.flags, ch.udata);
+            let is_waiter_discover_owner = ch.filter == EVFILT_WORKLOOP
+                && (ch.fflags & NOTE_WL_DISCOVER_OWNER) != 0
+                && batch_sync_wait_ident.is_some_and(|w| w != ch.ident);
 
+            let mut wl_state_verified_unchanged = false;
             if ch.filter == EVFILT_WORKLOOP && ch.ext[EV_EXTIDX_WL_ADDR] >= 0x1000 {
                 self.wl_state_va.store(ch.ext[EV_EXTIDX_WL_ADDR], Ordering::Release);
                 if let Some(read_u64) = vm_read_u64 {
                     if let Some(actual) = read_u64(ch.ext[EV_EXTIDX_WL_ADDR]) {
+                        if is_waiter_discover_owner {
+                            if let Some(waiter_id) = batch_sync_wait_ident {
+                                let actual_owner = (actual as u32) & !3u32;
+                                let waiter_owner = (waiter_id as u32) & !3u32;
+                                if actual_owner != 0 && actual_owner != waiter_owner {
+                                    batch_owner_confirmed_other = true;
+                                }
+                            }
+                        }
                         let expected = ch.ext[EV_EXTIDX_WL_VALUE];
                         let mask = ch.ext[EV_EXTIDX_WL_MASK];
                         ch.ext[EV_EXTIDX_WL_VALUE] = actual;
@@ -414,17 +441,23 @@ impl KqueueInstance {
                             }
                             if (ch.fflags & (NOTE_WL_END_OWNERSHIP | NOTE_WL_DISCOVER_OWNER)) != 0 {
                                 g.remove(&(EVFILT_WORKLOOP, 0, 0));
-                                if (ch.fflags & NOTE_WL_SYNC_WAKE) == 0 && ch.ident != 0 {
-                                    for (&(filt, id, _), okn) in g.iter_mut() {
-                                        if filt == EVFILT_WORKLOOP && id == ch.ident {
-                                            okn.watch_fflags &= !NOTE_WL_SYNC_WAKE;
-                                            okn.pending_fflags &= !NOTE_WL_SYNC_WAKE;
-                                        }
+                            }
+                            if (ch.fflags
+                                & (NOTE_WL_END_OWNERSHIP | NOTE_WL_DISCOVER_OWNER | NOTE_WL_SYNC_WAIT))
+                                != 0
+                                && (ch.fflags & NOTE_WL_SYNC_WAKE) == 0
+                                && ch.ident != 0
+                            {
+                                for (&(filt, id, _), okn) in g.iter_mut() {
+                                    if filt == EVFILT_WORKLOOP && id == ch.ident {
+                                        okn.watch_fflags &= !NOTE_WL_SYNC_WAKE;
+                                        okn.pending_fflags &= !NOTE_WL_SYNC_WAKE;
                                     }
                                 }
                             }
-                            if (ch.fflags & (NOTE_WL_IGNORE_ESTALE | NOTE_WL_SYNC_WAKE))
-                                == (NOTE_WL_IGNORE_ESTALE | NOTE_WL_SYNC_WAKE)
+                            if !is_waiter_discover_owner
+                                && (ch.fflags & (NOTE_WL_IGNORE_ESTALE | NOTE_WL_SYNC_WAKE))
+                                    == (NOTE_WL_IGNORE_ESTALE | NOTE_WL_SYNC_WAKE)
                                 && ch.ident != 0
                             {
                                 let entry = g.entry(key).or_insert(Knote {
@@ -445,8 +478,19 @@ impl KqueueInstance {
                                     enabled: false,
                                 });
                                 entry.watch_fflags |= NOTE_WL_SYNC_WAKE;
+                                for (&(filt, id, _), okn) in g.iter_mut() {
+                                    if filt == EVFILT_WORKLOOP
+                                        && id == ch.ident
+                                        && (okn.watch_fflags & NOTE_WL_SYNC_WAIT) != 0
+                                    {
+                                        okn.watch_fflags |= NOTE_WL_SYNC_WAKE;
+                                    }
+                                }
                             }
                             continue;
+                        }
+                        if mask != 0 {
+                            wl_state_verified_unchanged = true;
                         }
                     }
                 }
@@ -454,7 +498,24 @@ impl KqueueInstance {
 
             if ch.filter == EVFILT_WORKLOOP && (ch.fflags & NOTE_WL_DISCOVER_OWNER) != 0 {
                 g.remove(&(EVFILT_WORKLOOP, 0, 0));
-                if ch.ident == 0 {
+                if ch.ident == 0 || is_waiter_discover_owner {
+                    if !error_events_only
+                        && max_events > 0
+                        && ready.len() < max_events
+                        && (ch.flags & EV_RECEIPT) != 0
+                    {
+                        ready.push(KeventQosWire {
+                            ident: ch.ident,
+                            filter: ch.filter,
+                            flags: EV_ERROR,
+                            qos: ch.qos,
+                            udata: ch.udata,
+                            fflags: 0,
+                            xflags: 0,
+                            data: 0,
+                            ext: [0; 4],
+                        });
+                    }
                     continue;
                 }
             }
@@ -568,7 +629,17 @@ impl KqueueInstance {
                 let prev_wl_sync = if ch.filter == EVFILT_WORKLOOP
                     && (ch.fflags & NOTE_WL_END_OWNERSHIP) == 0
                 {
-                    entry.watch_fflags & (NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE)
+                    // When `NOTE_WL_SYNC_WAIT` verified `*WL_ADDR` still holds the old owner (`!ESTALE`),
+                    // any prior `NOTE_WL_SYNC_WAKE` on this slot is stale from an earlier cycle and must
+                    // NEVER prematurely release the waiter while the current owner still holds the queue.
+                    if (wl_state_verified_unchanged || batch_owner_confirmed_other)
+                        && (ch.fflags & NOTE_WL_SYNC_WAIT) != 0
+                        && (ch.fflags & NOTE_WL_SYNC_WAKE) == 0
+                    {
+                        0
+                    } else {
+                        entry.watch_fflags & (NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE)
+                    }
                 } else {
                     0
                 };
@@ -645,6 +716,16 @@ impl KqueueInstance {
                         && (ch.fflags & NOTE_WL_THREAD_REQUEST) != 0
                     {
                         kn.triggered = false;
+                    }
+                }
+                if (ch.fflags & NOTE_WL_SYNC_WAKE) != 0 && ch.ident != 0 {
+                    for (&(filt, id, _), okn) in g.iter_mut() {
+                        if filt == EVFILT_WORKLOOP
+                            && id == ch.ident
+                            && (okn.watch_fflags & NOTE_WL_SYNC_WAIT) != 0
+                        {
+                            okn.watch_fflags |= NOTE_WL_SYNC_WAKE;
+                        }
                     }
                 }
             }

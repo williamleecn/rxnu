@@ -48,6 +48,7 @@ pub const SYS_SIGALTSTACK: u32 = 53;
 pub const SYS_IOCTL: u32 = 54;
 pub const SYS_REBOOT: u32 = 55;
 pub const RB_HALT: i32 = 0x08;
+pub const RB_QUICK: i32 = 0x0400;
 pub const SYS_REVOKE: u32 = 56;
 pub const SYS_SYMLINK: u32 = 57;
 pub const SYS_CHROOT: u32 = 61;

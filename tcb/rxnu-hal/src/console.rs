@@ -261,7 +261,9 @@ pub enum QemuExitCode {
     Failed = 0x11,
 }
 
-pub fn halt_or_qemu_exit(code: QemuExitCode) -> ! {
+/// Attempts to exit QEMU via the optional `isa-debug-exit` (`0xF4`) port without halting.
+/// Returns normally when `isa-debug-exit` is not attached (e.g. interactive QEMU GUI / bare metal).
+pub fn try_qemu_debug_exit(code: QemuExitCode) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     unsafe {
         core::arch::asm!(
@@ -270,16 +272,22 @@ pub fn halt_or_qemu_exit(code: QemuExitCode) -> ! {
             in("eax") code as u32,
             options(nomem, nostack, preserves_flags)
         );
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    let _ = code;
+}
+
+pub fn halt_or_qemu_exit(code: QemuExitCode) -> ! {
+    try_qemu_debug_exit(code);
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    unsafe {
         loop {
             core::arch::asm!("cli; hlt", options(nomem, nostack));
         }
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-    {
-        let _ = code;
-        loop {
-            core::hint::spin_loop();
-        }
+    loop {
+        core::hint::spin_loop();
     }
 }
 

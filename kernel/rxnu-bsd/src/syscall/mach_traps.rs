@@ -125,6 +125,10 @@ impl XnuSyscallRouter {
                 } else {
                     proc.task.ipc.lock().allocate_receive_port()
                 };
+                proc.vfs
+                    .phase25
+                    .darwin24_parity
+                    .clear_port_guard_raw(proc.pid, pname.raw());
                 if let Err(kr) = proc
                     .task
                     .vm
@@ -136,75 +140,25 @@ impl XnuSyscallRouter {
                 KernReturn::Success.code() as i64
             }
             MACH_TRAP_KERNELRPC_PORT_CONSTRUCT => {
-                let opts_va = frame.arg1_rsi;
-                let ctx_val = frame.arg2_rdx;
-                let out_va = frame.arg3_r10;
-                let opts_flags = if opts_va != 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .read_user_bytes(opts_va, 4)
-                        .ok()
-                        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                let pname = {
-                    let mut ipc = proc.task.ipc.lock();
-                    let p = ipc.allocate_receive_port();
-                    // `MPO_INSERT_SEND_RIGHT` (0x10) in `osfmk/mach/mach_port.h`
-                    if (opts_flags & 0x10) != 0 {
-                        let _ = ipc.make_send_from_receive(p);
-                    }
-                    if ctx_val != 0 {
-                        if let Ok(port_obj) = ipc.lookup_receive_or_send(p) {
-                            port_obj.set_context(ctx_val);
-                        }
-                    }
-                    p
-                };
-                if let Err(kr) = proc
-                    .task
-                    .vm
-                    .lock()
-                    .write_user_bytes(out_va, &pname.raw().to_le_bytes())
-                {
-                    return kr.code() as i64;
-                }
-                KernReturn::Success.code() as i64
+                proc.vfs
+                    .phase25
+                    .darwin24_parity
+                    .handle_trap_port_construct(proc, frame)
             }
             MACH_TRAP_KERNELRPC_PORT_GET_SET_STATUS => {
                 proc.vfs.phase25.mach_policy_pset.handle_trap_port_get_set_status(proc, frame)
             }
             MACH_TRAP_KERNELRPC_PORT_DEALLOCATE => {
-                let name = PortName(frame.arg1_rsi as u32);
-                if let Err(kr) = proc.vfs.phase25.darwin24_parity.check_port_destroy_or_move_raw(proc.pid, name.raw(), false) {
-                    return kr.code() as i64;
-                }
-                if name.raw() != 0
-                    && name != proc.task_self_port
-                    && name != proc.thread_self_port
-                    && name != proc.host_self_port
-                {
-                    let _ = proc.task.ipc.lock().deallocate_port(name);
-                }
-                KernReturn::Success.code() as i64
+                proc.vfs
+                    .phase25
+                    .darwin24_parity
+                    .handle_trap_port_deallocate(proc, frame)
             }
             MACH_TRAP_KERNELRPC_PORT_DESTRUCT => {
-                let name = PortName(frame.arg1_rsi as u32);
-                let srdelta = frame.arg2_rdx as i32;
-                if let Err(kr) = proc.vfs.phase25.darwin24_parity.check_port_destroy_or_move_raw(proc.pid, name.raw(), false) {
-                    return kr.code() as i64;
-                }
-                if name.raw() != 0
-                    && name != proc.task_self_port
-                    && name != proc.thread_self_port
-                    && name != proc.host_self_port
-                {
-                    let _ = proc.task.ipc.lock().destruct_port(name, srdelta);
-                }
-                KernReturn::Success.code() as i64
+                proc.vfs
+                    .phase25
+                    .darwin24_parity
+                    .handle_trap_port_destruct(proc, frame)
             }
             MACH_TRAP_KERNELRPC_PORT_MOD_REFS => {
                 let name = PortName(frame.arg1_rsi as u32);
@@ -215,6 +169,12 @@ impl XnuSyscallRouter {
                     && name != proc.host_self_port
                 {
                     let _ = proc.task.ipc.lock().mod_refs(name, right, delta);
+                    if right == 1 && delta < 0 {
+                        proc.vfs
+                            .phase25
+                            .darwin24_parity
+                            .clear_port_guard_raw(proc.pid, name.raw());
+                    }
                 }
                 KernReturn::Success.code() as i64
             }
@@ -383,10 +343,26 @@ impl XnuSyscallRouter {
                 KernReturn::Success.code() as i64
             }
             MACH_TRAP_REPLY_PORT | MACH_TRAP_THREAD_GET_SPECIAL_REPLY_PORT => {
-                proc.task.ipc.lock().allocate_receive_port().raw() as i64
+                let p = proc.task.ipc.lock().allocate_receive_port();
+                proc.vfs
+                    .phase25
+                    .darwin24_parity
+                    .clear_port_guard_raw(proc.pid, p.raw());
+                p.raw() as i64
             }
             MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT => {
-                proc.vfs.phase25.mach_policy_pset.handle_trap_destruct_special_reply_port(proc, frame)
+                let rc = proc
+                    .vfs
+                    .phase25
+                    .mach_policy_pset
+                    .handle_trap_destruct_special_reply_port(proc, frame);
+                if rc == 0 {
+                    proc.vfs
+                        .phase25
+                        .darwin24_parity
+                        .clear_port_guard_raw(proc.pid, frame.arg0_rdi as u32);
+                }
+                rc
             }
             MACH_TRAP_THREAD_SELF => {
                 let gs = current_syscall_user_gs_base();
@@ -761,11 +737,14 @@ impl XnuSyscallRouter {
                         match rxnu_mach::kmsg::copyin_mach_message_from_task(&proc.task, &req) {
                             Ok((dest_port, qmsg)) => {
                                 if let Err(kr) = dest_port.enqueue_kmsg(qmsg) {
-                                    return if is_native_ipc {
-                                        0x1000_0003i64
-                                    } else {
-                                        kr.code() as i64
-                                    };
+                                    // XNU `ipc_mqueue_send`: once `ipc_kmsg_copyin` succeeded and
+                                    // consumed rights/OOL descriptors, a concurrent destination
+                                    // death destroys `qmsg` (firing `MACH_NOTIFY_SEND_ONCE` on
+                                    // `reply_right`) and completes as `MACH_MSG_SUCCESS` so
+                                    // `libxpc` is never double-notified via `DISPATCH_MACH_MSG_UNSENT`.
+                                    if !is_native_ipc {
+                                        return kr.code() as i64;
+                                    }
                                 }
                             }
                             Err(send_err) => {

@@ -448,3 +448,118 @@ fn test_m125_10_phase25_hub_atomic_on_process_exit_purges_all_per_pid_state() {
     assert!(hub.darwin24_parity.guard_entry_for_port(pid_k, 0x502).is_some());
     assert_eq!(hub.darwin24_parity.guarded_ports_count(), 1);
 }
+
+#[test]
+fn test_m125_11_port_destruct_and_generation_wraparound_never_leaks_or_zeroes_xpc_context() {
+    let sub = Darwin24ParitySubsystem::new();
+    let vfs = RamFs::new(false);
+    let proc = BsdProcess::spawn_new(12599, 0, Arc::clone(&vfs), false);
+    let task_self = proc.task_self_port.raw() as u64;
+
+    // Simulate >63 sequential `libxpc` async reply cycles (`allocate -> guard(strict=0) -> destruct(guard)`),
+    // forcing 6-bit `PortName` generation wraparound on the LIFO-recycled slot!
+    let mut first_name = None;
+    let mut saw_wrapped_reuse = false;
+    for cycle in 1u64..=80 {
+        let recv_port = proc.task.ipc.lock().allocate_receive_port();
+        if first_name.is_none() {
+            first_name = Some(recv_port);
+        } else if first_name == Some(recv_port) {
+            saw_wrapped_reuse = true;
+        }
+        let ctx = 0x6000_0100_0000u64 + cycle * 0x100;
+        let rc_guard = sub.handle_trap_port_guard(
+            &proc,
+            &mach_trap_frame(MACH_TRAP_PORT_GUARD_RAW, task_self, recv_port.raw() as u64, ctx, 0),
+        );
+        assert_eq!(
+            rc_guard,
+            KernReturn::Success.code() as i64,
+            "cycle {cycle}: guard on recycled port 0x{:x} must succeed",
+            recv_port.raw()
+        );
+        let actual_ctx = proc
+            .task
+            .ipc
+            .lock()
+            .lookup_receive_or_send(recv_port)
+            .unwrap()
+            .context();
+        assert_eq!(actual_ctx, ctx, "cycle {cycle}: port context must never remain 0");
+
+        let rc_dest = sub.handle_trap_port_destruct(
+            &proc,
+            &mach_trap_frame(0x0100_0019, task_self, recv_port.raw() as u64, 0, ctx),
+        );
+        assert_eq!(rc_dest, KernReturn::Success.code() as i64);
+        assert_eq!(sub.guarded_ports_count(), 0, "cycle {cycle}: destruct must clear guard");
+    }
+    assert!(saw_wrapped_reuse, "test must exercise 6-bit PortName generation wraparound");
+
+    // Strict guard must reject wrong guard on `mach_port_destruct`, then succeed on exact guard!
+    let strict_p = proc.task.ipc.lock().allocate_receive_port();
+    let strict_ctx = 0x6000_DEAD_BEEF_1234u64;
+    assert_eq!(
+        sub.handle_trap_port_guard(
+            &proc,
+            &mach_trap_frame(MACH_TRAP_PORT_GUARD_RAW, task_self, strict_p.raw() as u64, strict_ctx, 1),
+        ),
+        KernReturn::Success.code() as i64
+    );
+    assert_eq!(
+        sub.handle_trap_port_destruct(
+            &proc,
+            &mach_trap_frame(0x0100_0019, task_self, strict_p.raw() as u64, 0, strict_ctx ^ 1),
+        ),
+        KERN_PORT_GUARD_VIOLATION.code() as i64
+    );
+    assert_eq!(sub.guarded_ports_count(), 1);
+    assert_eq!(
+        sub.handle_trap_port_destruct(
+            &proc,
+            &mach_trap_frame(0x0100_0019, task_self, strict_p.raw() as u64, 0, strict_ctx),
+        ),
+        KernReturn::Success.code() as i64
+    );
+    assert_eq!(sub.guarded_ports_count(), 0);
+
+    // Even if a guarded port is destroyed out-of-band (e.g. via MIG 3232 bypassing trap -25)
+    // and the exact same `PortName` wraps around 63 generations later, `handle_trap_port_guard`
+    // detects the changed `IpcPort::kuid()` and purges the stale guard entry cleanly!
+    let oob_p = proc.task.ipc.lock().allocate_receive_port();
+    assert_eq!(
+        sub.handle_trap_port_guard(
+            &proc,
+            &mach_trap_frame(MACH_TRAP_PORT_GUARD_RAW, task_self, oob_p.raw() as u64, 0x1111_2222, 0),
+        ),
+        KernReturn::Success.code() as i64
+    );
+    proc.task.ipc.lock().destruct_port(oob_p, 0).unwrap();
+    let mut wrapped_p = 0u32;
+    for _ in 0..64 {
+        let p = proc.task.ipc.lock().allocate_receive_port();
+        if p == oob_p {
+            wrapped_p = p.raw();
+            break;
+        }
+        proc.task.ipc.lock().destruct_port(p, 0).unwrap();
+    }
+    assert_eq!(wrapped_p, oob_p.raw());
+    let fresh_ctx = 0x6000_CAFE_BABE_0001u64;
+    assert_eq!(
+        sub.handle_trap_port_guard(
+            &proc,
+            &mach_trap_frame(MACH_TRAP_PORT_GUARD_RAW, task_self, wrapped_p as u64, fresh_ctx, 0),
+        ),
+        KernReturn::Success.code() as i64
+    );
+    assert_eq!(
+        proc.task
+            .ipc
+            .lock()
+            .lookup_receive_or_send(oob_p)
+            .unwrap()
+            .context(),
+        fresh_ctx
+    );
+}

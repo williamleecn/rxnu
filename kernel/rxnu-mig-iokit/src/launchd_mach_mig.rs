@@ -546,16 +546,16 @@ impl IokitMigServer {
             }
             MIG_MACH_PORT_GET_CONTEXT => {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-                let ctx = if r.skip_ndr().is_ok() {
-                    r.read_u32()
-                        .ok()
-                        .and_then(|raw| target.ipc.lock().lookup_receive_or_send(PortName(raw)).ok())
-                        .map(|p| p.context())
-                        .unwrap_or(0)
-                } else {
-                    0
+                if r.skip_ndr().is_err() {
+                    return Ok(encode_mig_error_reply(req_hdr, KernReturn::MigBadArguments));
+                }
+                let Ok(raw) = r.read_u32() else {
+                    return Ok(encode_mig_error_reply(req_hdr, KernReturn::MigBadArguments));
                 };
-                Ok(Self::encode_single_u64_reply(req_hdr, ctx))
+                match target.ipc.lock().lookup_receive_or_send(PortName(raw)) {
+                    Ok(p) => Ok(Self::encode_single_u64_reply(req_hdr, p.context())),
+                    Err(kr) => Ok(encode_mig_error_reply(req_hdr, kr)),
+                }
             }
             3229 | 3233 | 3237 => {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);

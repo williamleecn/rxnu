@@ -40,7 +40,27 @@ impl XnuSyscallRouter {
                 if proc.euid.load(Ordering::Acquire) != 0 {
                     return Err(Errno::Eperm);
                 }
-                rxnu_hal::console::halt_or_qemu_exit(rxnu_hal::console::QemuExitCode::Success);
+                let howto = frame.arg0_rdi as i32;
+                let poweroff = (howto & RB_HALT) != 0;
+                let quick = (howto & RB_QUICK) != 0;
+                let _ = proc.vfs.flush_mounted_volumes();
+                rxnu_hal::kprintln!(
+                    "[pid {}: {}] SYS_REBOOT(howto=0x{:x}) -> {}",
+                    proc.pid,
+                    proc.comm.lock().as_str(),
+                    howto as u32,
+                    if poweroff {
+                        "ACPI S5 poweroff"
+                    } else {
+                        "hardware reset (FADT/0xCF9)"
+                    }
+                );
+                // Preserve QEMU `isa-debug-exit` RC=33 for headless CI `/sbin/reboot -q`, while
+                // falling straight through to real hardware reset/poweroff in interactive GUI/metal.
+                if quick {
+                    rxnu_hal::console::try_qemu_debug_exit(rxnu_hal::console::QemuExitCode::Success);
+                }
+                rxnu_hal::time::acpi_system_reset_or_poweroff(0, poweroff);
             }
 
             // Stage M115 (`v22.0.0` GA): `mount` (`#167`), `fmount` (`#526`), `unmount` (`#159`), `funmount` (`#164`)

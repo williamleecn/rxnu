@@ -306,11 +306,16 @@ impl IpcPort {
     }
 
     pub fn enqueue_kmsg(&self, mut qmsg: kmsg::QueuedKmsg) -> Result<(), KernReturn> {
-        if !self.is_active() {
-            return Err(KernReturn::InvalidRight);
-        }
-        let dest_hold = qmsg.ext.as_mut().and_then(|e| e.dest_hold.take());
-        self.mqueue.lock().push_back(qmsg);
+        let dest_hold = {
+            let mut mq = self.mqueue.lock();
+            if !self.is_active() {
+                drop(mq);
+                return Err(KernReturn::InvalidRight);
+            }
+            let dh = qmsg.ext.as_mut().and_then(|e| e.dest_hold.take());
+            mq.push_back(qmsg);
+            dh
+        };
         drop(dest_hold);
         Ok(())
     }

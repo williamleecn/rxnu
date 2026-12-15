@@ -339,13 +339,13 @@ impl SchedulerInner {
                     wl_id,
                     waiter_ident,
                 } => {
-                    let still_pending = t
+                    let woke = t
                         .proc
                         .workloop_kqueues
                         .lock()
                         .get(&wl_id)
-                        .map_or(false, |kq| kq.is_workloop_sync_wait_pending(waiter_ident));
-                    if !still_pending {
+                        .map_or(true, |kq| kq.try_consume_workloop_sync_wake(waiter_ident));
+                    if woke {
                         t.ctx.rax = 0;
                         t.ctx.rflags &= !1u64;
                         t.state = SchedProcState::Ready;

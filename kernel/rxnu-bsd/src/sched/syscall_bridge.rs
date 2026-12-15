@@ -565,14 +565,19 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     {
         let wl_id = frame.arg0_rdi;
         let nch = frame.arg2_rdx as usize;
-        let last_off = (nch - 1) * crate::kqueue::KeventQosWire::SIZE;
         let sync_wait_ident = proc.task.vm.lock()
-            .read_user_bytes(frame.arg1_rsi.saturating_add(last_off as u64), crate::kqueue::KeventQosWire::SIZE)
-            .ok().and_then(|raw| crate::kqueue::KeventQosWire::decode(&raw).ok())
-            .and_then(|kev| {
-                (kev.filter == crate::kqueue::EVFILT_WORKLOOP
-                    && (kev.fflags & crate::kqueue::NOTE_WL_SYNC_WAIT) != 0
-                    && (kev.flags & crate::kqueue::EV_DELETE) == 0).then_some(kev.ident)
+            .read_user_bytes(frame.arg1_rsi, nch * crate::kqueue::KeventQosWire::SIZE)
+            .ok()
+            .and_then(|raw| {
+                raw.chunks_exact(crate::kqueue::KeventQosWire::SIZE)
+                    .rev()
+                    .find_map(|chunk| {
+                        let kev = crate::kqueue::KeventQosWire::decode(chunk).ok()?;
+                        (kev.filter == crate::kqueue::EVFILT_WORKLOOP
+                            && (kev.fflags & crate::kqueue::NOTE_WL_SYNC_WAIT) != 0
+                            && (kev.flags & crate::kqueue::EV_DELETE) == 0)
+                            .then_some(kev.ident)
+                    })
             });
         if let Some(waiter_ident) = sync_wait_ident {
             let pending = proc.workloop_kqueues.lock().get(&wl_id)

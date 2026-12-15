@@ -22,6 +22,22 @@ static TSC_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
 static BOOT_TSC_BASE: AtomicU64 = AtomicU64::new(0);
 static NT_SCALE_Q32: AtomicU64 = AtomicU64::new(0);
 static BOOT_UNIX_EPOCH_SEC: AtomicU64 = AtomicU64::new(1_767_225_600); // Fallback: 2026-01-01T00:00:00Z
+static BOOT_ACPI_RSDP_PHYS: AtomicU64 = AtomicU64::new(0);
+
+/// Records the UEFI-supplied ACPI RSDP physical address during early HAL bootstrap so
+/// later `acpi_system_reset_or_poweroff(0, ...)` calls can locate FADT `RESET_REG` and `PM1a_CNT_BLK`.
+#[inline]
+pub fn register_boot_acpi_rsdp(rsdp_phys: u64) {
+    if rsdp_phys != 0 {
+        BOOT_ACPI_RSDP_PHYS.store(rsdp_phys, Ordering::Release);
+    }
+}
+
+/// Returns the cached boot-time ACPI RSDP physical address (`0` if unavailable).
+#[inline]
+pub fn boot_acpi_rsdp_phys() -> u64 {
+    BOOT_ACPI_RSDP_PHYS.load(Ordering::Acquire)
+}
 
 /// Decoded hardware MC146818 CMOS Real-Time Clock (`0x70`/`0x71`) UTC calendar timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -548,11 +564,19 @@ pub fn probe_cpuid_tsc_freq_hz() -> Option<u64> {
 pub fn acpi_system_reset_or_poweroff(rsdp_phys: u64, poweroff: bool) -> ! {
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     unsafe {
-        if let Some(fadt) = probe_acpi_fadt(rsdp_phys) {
+        core::arch::asm!("cli", options(nomem, nostack));
+        crate::apic::stop_lapic_timer();
+        let eff_rsdp = if rsdp_phys != 0 {
+            rsdp_phys
+        } else {
+            BOOT_ACPI_RSDP_PHYS.load(Ordering::Acquire)
+        };
+        if let Some(fadt) = probe_acpi_fadt(eff_rsdp) {
             if poweroff && fadt.pm1a_cnt_blk != 0 && fadt.pm1a_cnt_blk <= 0xFFFF {
                 let port = fadt.pm1a_cnt_blk as u16;
-                // Standard S5 SLP_EN (bit 13 = 0x2000)
+                // QEMU Q35 ICH9 S5 (`SLP_TYP=0 | SLP_EN`) then standard ACPI S5 (`SLP_TYP=5 | SLP_EN`)
                 core::arch::asm!("out dx, ax", in("dx") port, in("ax") 0x2000u16, options(nomem, nostack));
+                core::arch::asm!("out dx, ax", in("dx") port, in("ax") 0x3400u16, options(nomem, nostack));
             } else if !poweroff && fadt.reset_io_port != 0 {
                 core::arch::asm!(
                     "out dx, al",
@@ -562,11 +586,23 @@ pub fn acpi_system_reset_or_poweroff(rsdp_phys: u64, poweroff: bool) -> ! {
                 );
             }
         }
-        if !poweroff {
-            // PCI System Control Port `0xCF9` (`0x06` = SYS_RST | RST_CPU)
+        if poweroff {
+            // Direct QEMU Q35 ICH9 (`0x0604`) and PIIX4 (`0xB004`) ACPI S5 fallbacks
+            for &port in &[0x0604u16, 0xB004u16] {
+                core::arch::asm!("out dx, ax", in("dx") port, in("ax") 0x2000u16, options(nomem, nostack));
+                core::arch::asm!("out dx, ax", in("dx") port, in("ax") 0x3400u16, options(nomem, nostack));
+            }
+        } else {
+            // Intel Q35 ICH9 PCI Reset Control Register `0xCF9`:
+            // arm SYS_RST (`0x02`), trigger RST_CPU 0->1 hard reset (`0x06`), then FULL_RST (`0x0E`).
+            core::arch::asm!("out dx, al", in("dx") 0x0CF9u16, in("al") 0x02u8, options(nomem, nostack));
             core::arch::asm!("out dx, al", in("dx") 0x0CF9u16, in("al") 0x06u8, options(nomem, nostack));
+            core::arch::asm!("out dx, al", in("dx") 0x0CF9u16, in("al") 0x0Eu8, options(nomem, nostack));
             // PS/2 Keyboard Controller `0x64` pulse CPU reset line (`0xFE`)
             core::arch::asm!("out dx, al", in("dx") 0x0064u16, in("al") 0xFEu8, options(nomem, nostack));
+            // Last-resort x86_64 triple-fault reset (zero-length IDTR + software trap)
+            let null_idtr = [0u8; 10];
+            core::arch::asm!("lidt [{}]", "int3", in(reg) null_idtr.as_ptr(), options(nostack));
         }
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]

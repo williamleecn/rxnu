@@ -68,6 +68,7 @@ impl ExcGuardRing {
 /// 4-tier `TASK_PORT_FLAVOR_*` capability checks, and `Commpage v14` continuous time calibration.
 pub struct Darwin24ParitySubsystem {
     guarded_ports: IrqRwLock<BTreeMap<(u32, u32), MachPortGuardEntry>>,
+    guarded_port_kuids: IrqRwLock<BTreeMap<(u32, u32), u64>>,
     exc_ring: IrqSpinLock<ExcGuardRing>,
     total_sleep_delta_ns: AtomicU64,
     guard_ops: AtomicU64,
@@ -89,6 +90,7 @@ impl Darwin24ParitySubsystem {
     pub const fn new() -> Self {
         Self {
             guarded_ports: IrqRwLock::new(BTreeMap::new()),
+            guarded_port_kuids: IrqRwLock::new(BTreeMap::new()),
             exc_ring: IrqSpinLock::new(ExcGuardRing::new()),
             total_sleep_delta_ns: AtomicU64::new(0),
             guard_ops: AtomicU64::new(0),
@@ -167,8 +169,80 @@ impl Darwin24ParitySubsystem {
         }
         map.remove(&(pid, port_name));
         drop(map);
+        self.guarded_port_kuids.write().remove(&(pid, port_name));
 
         self.unguard_ops.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Removes any guard entry tracked for `(pid, port_name)` (used when a port is destroyed
+    /// or its name slot is freshly allocated for a new `IpcPort`).
+    pub fn clear_port_guard_raw(&self, pid: u32, port_name: u32) {
+        self.guarded_ports.write().remove(&(pid, port_name));
+        self.guarded_port_kuids.write().remove(&(pid, port_name));
+    }
+
+    /// Purges a stale `(pid, port_name)` guard entry if the currently installed port object has
+    /// a different `kuid` (e.g. the previous port was destroyed via MIG or `MOVE_RECEIVE` and its
+    /// generational slot wrapped around and was recycled).
+    fn purge_stale_guard_for_kuid(&self, pid: u32, port_name: u32, live_kuid: u64) {
+        let prev_kuid = self.guarded_port_kuids.read().get(&(pid, port_name)).copied();
+        if matches!(prev_kuid, Some(old) if old != live_kuid) {
+            self.clear_port_guard_raw(pid, port_name);
+        }
+    }
+
+    /// Validates and clears a Mach port guard for `mach_port_destruct(task, name, srdelta, guard)`.
+    ///
+    /// - Unguarded ports succeed immediately.
+    /// - Stale entries whose recorded `kuid` differs from `live_kuid` are purged and succeed.
+    /// - Matching `guard` removes the guard entry and permits destruction (including `MPG_STRICT`).
+    /// - Mismatched `guard` on `MPG_STRICT` records `KGUARD_EXC_DESTROY` (`KERN_PORT_GUARD_VIOLATION`);
+    ///   mismatched non-zero `guard` on non-strict ports records `KGUARD_EXC_INVALID_VALUE`
+    ///   (`KERN_PORT_GUARD_MISMATCH`).
+    pub fn destruct_port_guard_raw(
+        &self,
+        pid: u32,
+        port_name: u32,
+        guard: u64,
+        live_kuid: Option<u64>,
+    ) -> Result<(), KernReturn> {
+        if let Some(kuid) = live_kuid {
+            self.purge_stale_guard_for_kuid(pid, port_name, kuid);
+        }
+        let mut map = self.guarded_ports.write();
+        let Some(&entry) = map.get(&(pid, port_name)) else {
+            return Ok(());
+        };
+        if entry.context == guard {
+            map.remove(&(pid, port_name));
+            drop(map);
+            self.guarded_port_kuids.write().remove(&(pid, port_name));
+            return Ok(());
+        }
+        if (entry.flags & MPG_STRICT) != 0 {
+            drop(map);
+            self.record_guard_violation(MachPortGuardExcRecord {
+                pid,
+                port_name,
+                exc_flavor: KGUARD_EXC_DESTROY,
+                attempted_ctx: guard,
+            });
+            return Err(KERN_PORT_GUARD_VIOLATION);
+        }
+        if guard != 0 {
+            drop(map);
+            self.record_guard_violation(MachPortGuardExcRecord {
+                pid,
+                port_name,
+                exc_flavor: KGUARD_EXC_INVALID_VALUE,
+                attempted_ctx: guard,
+            });
+            return Err(KERN_PORT_GUARD_MISMATCH);
+        }
+        map.remove(&(pid, port_name));
+        drop(map);
+        self.guarded_port_kuids.write().remove(&(pid, port_name));
         Ok(())
     }
 
@@ -285,10 +359,137 @@ impl Darwin24ParitySubsystem {
             Ok(p) => p,
             Err(kr) => return kr.code() as i64,
         };
+        self.purge_stale_guard_for_kuid(proc.pid, name, port_obj.kuid());
         if let Err(kr) = self.guard_port_raw(proc.pid, name, guard, strict, strict) {
             return kr.code() as i64;
         }
+        self.guarded_port_kuids
+            .write()
+            .insert((proc.pid, name), port_obj.kuid());
         port_obj.set_context(guard);
+        KernReturn::Success.code() as i64
+    }
+
+    /// Handles Mach `Trap -24` (`_kernelrpc_mach_port_construct_trap`): allocates a receive port,
+    /// clears any stale guard on its recycled name, and installs a guard if `MPO_CONTEXT_AS_GUARD`
+    /// (`0x01`) is set with a non-zero context.
+    pub fn handle_trap_port_construct(&self, proc: &BsdProcess, frame: &SyscallFrame) -> i64 {
+        let opts_va = frame.arg1_rsi;
+        let ctx_val = frame.arg2_rdx;
+        let out_va = frame.arg3_r10;
+        let opts_flags = if opts_va != 0 {
+            proc.task
+                .vm
+                .lock()
+                .read_user_bytes(opts_va, 4)
+                .ok()
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let (pname, port_kuid) = {
+            let mut ipc = proc.task.ipc.lock();
+            let p = ipc.allocate_receive_port();
+            // `MPO_INSERT_SEND_RIGHT` (0x10) in `osfmk/mach/mach_port.h`
+            if (opts_flags & 0x10) != 0 {
+                let _ = ipc.make_send_from_receive(p);
+            }
+            let kuid = if let Ok(port_obj) = ipc.lookup_receive_or_send(p) {
+                if ctx_val != 0 {
+                    port_obj.set_context(ctx_val);
+                }
+                Some(port_obj.kuid())
+            } else {
+                None
+            };
+            (p, kuid)
+        };
+        self.clear_port_guard_raw(proc.pid, pname.raw());
+        // `MPO_CONTEXT_AS_GUARD` (`0x01`), `MPO_STRICT` (`0x20`), `MPO_IMMOVABLE_RECEIVE` (`0x80`)
+        if (opts_flags & 0x01) != 0 && ctx_val != 0 {
+            let strict = (opts_flags & 0x20) != 0;
+            let immovable = (opts_flags & 0x80) != 0;
+            if self
+                .guard_port_raw(proc.pid, pname.raw(), ctx_val, strict, immovable)
+                .is_ok()
+            {
+                if let Some(kuid) = port_kuid {
+                    self.guarded_port_kuids
+                        .write()
+                        .insert((proc.pid, pname.raw()), kuid);
+                }
+            }
+        }
+        if let Err(kr) = proc
+            .task
+            .vm
+            .lock()
+            .write_user_bytes(out_va, &pname.raw().to_le_bytes())
+        {
+            return kr.code() as i64;
+        }
+        KernReturn::Success.code() as i64
+    }
+
+    /// Handles Mach `Trap -18` (`_kernelrpc_mach_port_deallocate_trap`), enforcing strict guards
+    /// only when deallocation would actually destroy the receive right and clearing guard tracking
+    /// once the receive right is gone.
+    pub fn handle_trap_port_deallocate(&self, proc: &BsdProcess, frame: &SyscallFrame) -> i64 {
+        let name = PortName(frame.arg1_rsi as u32);
+        let (live_kuid, only_receive) = {
+            let ipc = proc.task.ipc.lock();
+            let kuid = ipc.lookup_any_port(name).ok().map(|p| p.kuid());
+            let only_rcv = ipc.port_type_mask(name).ok() == Some(0x0002_0000);
+            (kuid, only_rcv)
+        };
+        if let Some(kuid) = live_kuid {
+            self.purge_stale_guard_for_kuid(proc.pid, name.raw(), kuid);
+        }
+        if only_receive {
+            if let Err(kr) = self.check_port_destroy_or_move_raw(proc.pid, name.raw(), false) {
+                return kr.code() as i64;
+            }
+        }
+        if name.raw() != 0
+            && name != proc.task_self_port
+            && name != proc.thread_self_port
+            && name != proc.host_self_port
+        {
+            let mut ipc = proc.task.ipc.lock();
+            let _ = ipc.deallocate_port(name);
+            if ipc.lookup_receive_only(name).is_err() {
+                drop(ipc);
+                self.clear_port_guard_raw(proc.pid, name.raw());
+            }
+        }
+        KernReturn::Success.code() as i64
+    }
+
+    /// Handles Mach `Trap -25` (`_kernelrpc_mach_port_destruct_trap(target, name, srdelta, guard)`),
+    /// verifying `guard` against `guarded_ports`, clearing the guard entry on match, and destroying
+    /// the receive right atomically.
+    pub fn handle_trap_port_destruct(&self, proc: &BsdProcess, frame: &SyscallFrame) -> i64 {
+        let name = PortName(frame.arg1_rsi as u32);
+        let srdelta = frame.arg2_rdx as i32;
+        let guard = frame.arg3_r10;
+        let live_kuid = proc
+            .task
+            .ipc
+            .lock()
+            .lookup_any_port(name)
+            .ok()
+            .map(|p| p.kuid());
+        if let Err(kr) = self.destruct_port_guard_raw(proc.pid, name.raw(), guard, live_kuid) {
+            return kr.code() as i64;
+        }
+        if name.raw() != 0
+            && name != proc.task_self_port
+            && name != proc.thread_self_port
+            && name != proc.host_self_port
+        {
+            let _ = proc.task.ipc.lock().destruct_port(name, srdelta);
+        }
         KernReturn::Success.code() as i64
     }
 
@@ -315,6 +516,9 @@ impl Darwin24ParitySubsystem {
     /// Reclaims all per-process Mach port guard table entries when `pid` exits.
     pub fn on_process_exit(&self, pid: u32) {
         self.guarded_ports
+            .write()
+            .retain(|&(owner_pid, _), _| owner_pid != pid);
+        self.guarded_port_kuids
             .write()
             .retain(|&(owner_pid, _), _| owner_pid != pid);
     }

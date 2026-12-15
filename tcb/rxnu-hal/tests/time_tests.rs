@@ -53,3 +53,11 @@ fn test_parse_fadt_bytes_q35() {
     assert_eq!(fadt.reset_io_port, 0x0CF9);
     assert_eq!(fadt.reset_value, 0x06);
 }
+
+#[test]
+fn test_register_boot_acpi_rsdp_caches_nonzero_address() {
+    register_boot_acpi_rsdp(0x7FB7_E014);
+    assert_eq!(boot_acpi_rsdp_phys(), 0x7FB7_E014);
+    register_boot_acpi_rsdp(0);
+    assert_eq!(boot_acpi_rsdp_phys(), 0x7FB7_E014);
+}

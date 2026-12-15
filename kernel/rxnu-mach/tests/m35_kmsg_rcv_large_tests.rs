@@ -189,3 +189,63 @@ fn test_wave8ai_null_port_descriptor_copy_send_converts_to_move_send_for_carende
         }
     }
 }
+
+#[test]
+fn test_m35_failed_complex_copyin_never_fires_spurious_send_once_notify() {
+    use rxnu_mach::wire::{mach_msgh_bits, MACH_MSGH_BITS_COMPLEX};
+    let sender = MachTaskContext::new(3540, 0, false);
+    let receiver = MachTaskContext::new(3541, 0, false);
+
+    let srv_port_name = receiver.ipc.lock().allocate_receive_port();
+    let srv_arc = receiver.ipc.lock().lookup_receive_or_send(srv_port_name).unwrap();
+    let send_to_srv = sender.ipc.lock().insert_send_right(srv_arc.clone()).unwrap();
+    let reply_name = sender.ipc.lock().allocate_receive_port();
+    let reply_arc = sender.ipc.lock().lookup_receive_or_send(reply_name).unwrap();
+
+    // Complex message with valid `msgh_local_port` (`MAKE_SEND_ONCE`) + truncated descriptor body!
+    let mut bad_pkt = Vec::new();
+    MachMsgHeaderWire {
+        msgh_bits: MACH_MSGH_BITS_COMPLEX
+            | mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+        msgh_size: 28, // claims 1 descriptor but omits its 12 bytes -> MACH_SEND_INVALID_HEADER
+        msgh_remote_port: send_to_srv,
+        msgh_local_port: reply_name,
+        msgh_voucher_port: 0,
+        msgh_id: 0x1000_0000,
+    }
+    .encode(&mut bad_pkt);
+    bad_pkt.extend_from_slice(&1u32.to_le_bytes());
+
+    let err = copyin_mach_message_from_task(&sender, &bad_pkt)
+        .err()
+        .expect("truncated complex message must fail copyin");
+    assert_eq!(err, rxnu_mach::kmsg::MACH_SEND_INVALID_HEADER);
+
+    // Reply port MUST NOT receive a spurious `MACH_NOTIFY_SEND_ONCE` (`71`)!
+    assert!(
+        reply_arc.dequeue_message().is_none(),
+        "failed mach_msg copyin must never enqueue spurious MACH_NOTIFY_SEND_ONCE on reply port"
+    );
+
+    // Enqueueing to a dead port atomically rejects without stranding `qmsg` in `mqueue`.
+    receiver.ipc.lock().destruct_port(srv_port_name, 0).unwrap();
+    assert!(!srv_arc.is_active());
+    let mut ok_pkt = Vec::new();
+    MachMsgHeaderWire {
+        msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+        msgh_size: 24,
+        msgh_remote_port: send_to_srv,
+        msgh_local_port: reply_name,
+        msgh_voucher_port: 0,
+        msgh_id: 0x1000_0000,
+    }
+    .encode(&mut ok_pkt);
+    let dead_err = copyin_mach_message_from_task(&sender, &ok_pkt)
+        .err()
+        .expect("dead destination must fail copyin with MACH_SEND_INVALID_DEST");
+    assert_eq!(dead_err, rxnu_mach::kmsg::MACH_SEND_INVALID_DEST);
+    assert!(
+        reply_arc.dequeue_message().is_none(),
+        "MACH_SEND_INVALID_DEST must never fire spurious MACH_NOTIFY_SEND_ONCE on reply port"
+    );
+}

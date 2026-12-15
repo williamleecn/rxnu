@@ -74,6 +74,17 @@ impl InFlightPortRight {
         self.consumed = true;
         (Arc::clone(&self.port), self.kind)
     }
+
+    /// Releases an in-flight right when a `mach_msg` copyin fails before handoff to the
+    /// destination port, suppressing `MACH_NOTIFY_SEND_ONCE` on unsent reply rights.
+    pub fn abort_without_notify(mut self) {
+        self.consumed = true;
+        match self.kind {
+            InFlightRightKind::Receive => self.port.mark_receive_dead_and_notify(),
+            InFlightRightKind::Send => self.port.dec_senders(),
+            InFlightRightKind::SendOnce => self.port.dec_send_once(false),
+        }
+    }
 }
 
 impl Drop for InFlightPortRight {
@@ -301,8 +312,10 @@ pub fn copyin_mach_message_from_task(
         (dest, d_hold, rep)
     };
 
-    let mut complex_descriptors = None;
-    if hdr.is_complex() {
+    let complex_res: Result<Option<(Vec<KmsgDescriptor>, Vec<u8>)>, u32> = (|| {
+        if !hdr.is_complex() {
+            return Ok(None);
+        }
         if packet.len() < MachMsgHeaderWire::SIZE + 4 {
             return Err(MACH_SEND_INVALID_HEADER);
         }
@@ -455,8 +468,20 @@ pub fn copyin_mach_message_from_task(
             }
         }
         let trailing = packet[cursor..].to_vec();
-        complex_descriptors = Some((descs, trailing));
-    }
+        Ok(Some((descs, trailing)))
+    })();
+    let complex_descriptors = match complex_res {
+        Ok(cd) => cd,
+        Err(send_err) => {
+            if let Some(rr) = reply_right {
+                rr.abort_without_notify();
+            }
+            if let Some(dh) = dest_hold {
+                dh.abort_without_notify();
+            }
+            return Err(send_err);
+        }
+    };
 
     let out_local_disp: u32 = match remote_disp {
         MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
