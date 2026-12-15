@@ -216,6 +216,57 @@ impl IoMem {
         }
         Ok(())
     }
+
+    /// Copies a 4 KiB direct-mapped RAM page (`from_phys_range`) into `dst` using normal
+    /// vectorized loads (never permitted on MMIO apertures mapped via `map_mmio`).
+    pub fn copy_ram_page_u64(&self, dst: &mut [u64; 512]) -> Result<(), HalError> {
+        if self.mmio_unmap_range.is_some() || self.size_bytes < PAGE_SIZE || (self.base_vaddr & 7) != 0
+        {
+            return Err(HalError::InvalidArgument);
+        }
+        let src = unsafe { core::slice::from_raw_parts(self.base_vaddr as *const u64, 512) };
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+
+    /// Fast-diffs a 4 KiB direct-mapped RAM page against `shadow` using an explicit 64-bit word
+    /// loop (avoiding byte-wise `compiler_builtins::memcmp` under `-sse,-sse2` kernel targets).
+    /// Returns immediately with zero callbacks when the page is unchanged; otherwise updates
+    /// changed `u64` words in `shadow` and invokes `on_changed(word_index)` for each differing word.
+    pub fn diff_and_sync_ram_page_u64<F>(
+        &self,
+        shadow: &mut [u64; 512],
+        mut on_changed: F,
+    ) -> Result<bool, HalError>
+    where
+        F: FnMut(usize),
+    {
+        if self.mmio_unmap_range.is_some() || self.size_bytes < PAGE_SIZE || (self.base_vaddr & 7) != 0
+        {
+            return Err(HalError::InvalidArgument);
+        }
+        let src = unsafe { core::slice::from_raw_parts(self.base_vaddr as *const u64, 512) };
+        let mut any_diff = 0u64;
+        let mut i = 0usize;
+        while i < 512 {
+            any_diff |= (src[i] ^ shadow[i])
+                | (src[i + 1] ^ shadow[i + 1])
+                | (src[i + 2] ^ shadow[i + 2])
+                | (src[i + 3] ^ shadow[i + 3]);
+            i += 4;
+        }
+        if any_diff == 0 {
+            return Ok(false);
+        }
+        for idx in 0..512 {
+            let cur = src[idx];
+            if cur != shadow[idx] {
+                shadow[idx] = cur;
+                on_changed(idx);
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl Drop for IoMem {

@@ -52,7 +52,7 @@ pub(crate) fn init_iographics_core_and_gop(
         });
     }
 
-    let gop_tree =
+    let gop_tree = if fb_info.is_present() {
         match register_gop_iographics_framebuffer(registry, fb_info, Some(&wrangler)) {
             Ok(tree) => {
                 let stride_bytes = fb_info.pixels_per_scanline.max(fb_info.width) * 4;
@@ -73,7 +73,13 @@ pub(crate) fn init_iographics_core_and_gop(
                 );
                 None
             }
-        };
+        }
+    } else {
+        kprintln!(
+            "[pid 0: kernel_task] UEFI GOP deferred/absent; VirtIO-GPU 2D primary ready (IODisplayWrangler + IOHIDSystem ready)"
+        );
+        None
+    };
 
     let gop_dims = if gop_tree.is_some() && fb_info.width > 0 && fb_info.height > 0 {
         Some((fb_info.width, fb_info.height))

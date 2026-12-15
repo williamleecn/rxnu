@@ -15,6 +15,10 @@ pub const VIRTIO_GPU_CONTROLQ_INDEX: u16 = 0;
 pub const VIRTIO_GPU_CURSORQ_INDEX: u16 = 1;
 pub const VIRTIO_GPU_CONTROLQ_SIZE: u16 = 8;
 pub const VIRTIO_GPU_CURSORQ_SIZE: u16 = 8;
+/// Additional 4 KiB command buffer pages chained after the primary `controlq` page (`1 + 11 = 12`
+/// pages = `48 KiB`, fitting in `VIRTIO_GPU_IOVA_BASE + 0x3000..0xE000` and carrying up to `3,070`
+/// fragmented SG backing entries for full-HD scanout surfaces when `iommu_platform=off`).
+pub const VIRTIO_GPU_EXTRA_CMD_PAGES: usize = 11;
 
 // VirtIO 1.0 Modern Device Status & Feature Bits
 pub const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;

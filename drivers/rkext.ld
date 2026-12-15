@@ -26,5 +26,7 @@ SECTIONS
         *(.debug*)
         *(.comment*)
         *(.note*)
+        *(.llvmbc*)
+        *(.llvmcmd*)
     }
 }

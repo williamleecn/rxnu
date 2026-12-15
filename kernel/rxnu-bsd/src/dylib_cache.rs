@@ -161,7 +161,9 @@ pub fn prewarm_macho_path(
     let Ok(raw_source) = vfs.open_file_page_source(path) else {
         return false;
     };
-    let _ = crate::amfi::verify_and_cache_macho_path(vfs, path);
+    if !crate::codesign::is_cs_crypto_verify_disabled() {
+        let _ = crate::amfi::verify_and_cache_macho_path(vfs, path);
+    }
 
     let mut hdr_probe = [0u8; 4096];
     let _ = cached_streaming_read_at(&raw_source, 0, &mut hdr_probe);

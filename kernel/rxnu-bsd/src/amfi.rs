@@ -58,6 +58,9 @@ pub fn record_trusted_cdhash(cdhash: [u8; CS_CDHASH_LEN]) {
 
 /// Returns `true` if `cdhash` has been validated and cached in the kernel `AMFI` trust store.
 pub fn is_cdhash_in_trust_cache(cdhash: &[u8; CS_CDHASH_LEN]) -> bool {
+    if crate::codesign::is_cs_crypto_verify_disabled() {
+        return true;
+    }
     global_amfi_inner().trusted_cdhashes.lock().contains(cdhash)
 }
 
@@ -72,8 +75,17 @@ pub fn verify_and_cache_macho_path(
         || vfs_path.starts_with("/sbin/")
         || vfs_path.starts_with("/usr/")
         || vfs_path.starts_with("/System/");
-    let sig = MachOCodeSignature::extract_from_source(&src, is_platform).ok_or(Errno::Ebadexec)?;
-    let verified_pages = sig.verify_all_source_pages(&src)?;
+    let bypass = crate::codesign::is_cs_crypto_verify_disabled();
+    let sig = match MachOCodeSignature::extract_from_source(&src, is_platform) {
+        Some(s) => s,
+        None if bypass => MachOCodeSignature::default(),
+        None => return Err(Errno::Ebadexec),
+    };
+    let verified_pages = if bypass {
+        0
+    } else {
+        sig.verify_all_source_pages(&src)?
+    };
     record_trusted_cdhash(sig.cdhash);
     let mut hdr_probe = [0u8; 4096];
     if let Ok(got) = src.read_at(0, &mut hdr_probe) {

@@ -572,6 +572,13 @@ pub(crate) fn bootstrap_external_disks_and_launchd(
         };
         let _ = crate::staged_tools_boot::mount_external_test_tools_disk(vfs, &test_disk);
     }
+    let no_cs_verify_sentinel = vfs.lookup_ex("/usr/bin/rxnu_no_cs_verify", false).is_ok();
+    if no_cs_verify_sentinel && !rxnu_bsd::codesign::is_cs_crypto_verify_disabled() {
+        rxnu_bsd::codesign::set_cs_crypto_verify_disabled(true);
+        kprintln!(
+            "[pid 0: kernel_task] Fast-dev switch active (/usr/bin/rxnu_no_cs_verify): cryptographic code-signature SHA-256 verification disabled"
+        );
+    }
     let gui_mode = vfs.lookup_ex("/usr/bin/rxnu_gui_mode", false).is_ok();
     if gui_mode {
         kprintln!("[pid 0: kernel_task] RXNU Graphical RecoveryOS mode active (/usr/bin/rxnu_gui_mode)");
@@ -604,7 +611,7 @@ pub(crate) fn bootstrap_external_disks_and_launchd(
     provision_darwin_var_folders_for_uids(vfs, DEFAULT_DARWIN_SYSTEM_VAR_FOLDERS);
     crate::staged_tools_boot::provision_staged_rxnu_tools(vfs);
     vfs.enable_oslog_device();
-    if gui_mode {
+    if gui_mode && !rxnu_bsd::codesign::is_cs_crypto_verify_disabled() {
         prewarm_gui_recovery_cdhashes(vfs);
     }
 

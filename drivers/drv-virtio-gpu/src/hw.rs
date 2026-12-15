@@ -7,12 +7,13 @@ pub use crate::pci_driver::VirtioGpuDriver;
 use crate::{
     compute_damage_rect_byte_offset, encode_move_cursor, encode_resource_attach_backing,
     encode_resource_create_2d, encode_resource_flush, encode_resource_unref, encode_set_scanout,
-    encode_transfer_to_host_2d, encode_update_cursor, synthesize_arrow_cursor_64x64_bgra,
-    VirtioGpuCtrlHdr, VIRTIO_GPU_CONTROLQ_INDEX, VIRTIO_GPU_CURSORQ_INDEX,
-    VIRTIO_GPU_CURSOR_CMD_LEN, VIRTIO_GPU_CURSOR_HEIGHT, VIRTIO_GPU_CURSOR_IOVA_BASE,
-    VIRTIO_GPU_CURSOR_PAGES, VIRTIO_GPU_CURSOR_WIDTH, VIRTIO_GPU_DEFAULT_CURSOR_RESOURCE_ID,
-    VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, VIRTIO_GPU_RESP_OK_NODATA,
-    VIRTIO_GPU_SURFACE_IOVA_BASE, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+    encode_transfer_to_host_2d, encode_update_cursor, pack_cursor_64x64_bgra,
+    synthesize_arrow_cursor_64x64_bgra, VirtioGpuCtrlHdr, VIRTIO_GPU_CONTROLQ_INDEX,
+    VIRTIO_GPU_CURSORQ_INDEX, VIRTIO_GPU_CURSOR_CMD_LEN, VIRTIO_GPU_CURSOR_HEIGHT,
+    VIRTIO_GPU_CURSOR_IOVA_BASE, VIRTIO_GPU_CURSOR_PAGES, VIRTIO_GPU_CURSOR_WIDTH,
+    VIRTIO_GPU_DEFAULT_CURSOR_RESOURCE_ID, VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
+    VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, VIRTIO_GPU_RESP_OK_NODATA, VIRTIO_GPU_SURFACE_IOVA_BASE,
+    VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
 };
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -34,6 +35,9 @@ pub(crate) struct VirtioGpuHwState {
     pub(crate) cmd_dma_addr: u64,
     pub(crate) _cmd_buf_dma: DmaCoherent<[u8; 4096]>,
     pub(crate) cmd_buf_io: IoMem,
+    pub(crate) _cmd_extra_frames: Vec<PhysFrame>,
+    pub(crate) cmd_extra_dma_addrs: Vec<u64>,
+    pub(crate) cmd_extra_ios: Vec<IoMem>,
     pub(crate) resp_dma_addr: u64,
     pub(crate) _resp_buf_dma: DmaCoherent<[u8; 4096]>,
     pub(crate) resp_buf_io: IoMem,
@@ -142,54 +146,99 @@ impl VirtioGpuController {
         }
     }
 
+    fn write_bytes_to_iomem(io: &IoMem, bytes: &[u8]) -> Result<(), KernReturn> {
+        let mut off = 0usize;
+        while off + 8 <= bytes.len() {
+            let word = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            io.write_u64(off, word).map_err(|_| KernReturn::Failure)?;
+            off += 8;
+        }
+        while off < bytes.len() {
+            io.write_u8(off, bytes[off])
+                .map_err(|_| KernReturn::Failure)?;
+            off += 1;
+        }
+        Ok(())
+    }
+
     pub(crate) fn submit_controlq_locked(
         st: &mut VirtioGpuHwState,
         cmd_bytes: &[u8],
         resp_len: usize,
     ) -> Result<Vec<u8>, KernReturn> {
-        if cmd_bytes.is_empty() || cmd_bytes.len() > 4096 || resp_len < 24 || resp_len > 4096 {
+        let total_cmd_pages = 1 + st.cmd_extra_ios.len().min(st.cmd_extra_dma_addrs.len());
+        let max_cmd_bytes = total_cmd_pages * PAGE_SIZE;
+        if cmd_bytes.is_empty()
+            || cmd_bytes.len() > max_cmd_bytes
+            || resp_len < 24
+            || resp_len > 4096
+        {
             return Err(KernReturn::IoBadArgument);
         }
-        for (i, &b) in cmd_bytes.iter().enumerate() {
-            st.cmd_buf_io
-                .write_u8(i, b)
-                .map_err(|_| KernReturn::Failure)?;
-        }
-        for i in 0..resp_len {
-            st.resp_buf_io
-                .write_u8(i, 0)
-                .map_err(|_| KernReturn::Failure)?;
-        }
-
-        // Descriptor 0: outgoing command buffer (`VRING_DESC_F_NEXT -> 1`)
-        st.ctrl_ring_io
-            .write_u64(0, st.cmd_dma_addr)
-            .map_err(|_| KernReturn::Failure)?;
-        st.ctrl_ring_io
-            .write_u32(8, cmd_bytes.len() as u32)
-            .map_err(|_| KernReturn::Failure)?;
-        st.ctrl_ring_io
-            .write_u16(12, VRING_DESC_F_NEXT)
-            .map_err(|_| KernReturn::Failure)?;
-        st.ctrl_ring_io
-            .write_u16(14, 1)
-            .map_err(|_| KernReturn::Failure)?;
-
-        // Descriptor 1: device-writable response buffer (`VRING_DESC_F_WRITE`)
-        st.ctrl_ring_io
-            .write_u64(16, st.resp_dma_addr)
-            .map_err(|_| KernReturn::Failure)?;
-        st.ctrl_ring_io
-            .write_u32(24, resp_len as u32)
-            .map_err(|_| KernReturn::Failure)?;
-        st.ctrl_ring_io
-            .write_u16(28, VRING_DESC_F_WRITE)
-            .map_err(|_| KernReturn::Failure)?;
-        st.ctrl_ring_io
-            .write_u16(30, 0)
-            .map_err(|_| KernReturn::Failure)?;
-
+        let num_out_descs = cmd_bytes.len().div_ceil(PAGE_SIZE);
         let qsz = st.queue_size.max(2);
+        if num_out_descs + 1 > qsz as usize {
+            return Err(KernReturn::IoBadArgument);
+        }
+
+        // Write command payload across 1..N chained 4 KiB outgoing descriptors (`out_sg`)
+        for desc_idx in 0..num_out_descs {
+            let start = desc_idx * PAGE_SIZE;
+            let end = (start + PAGE_SIZE).min(cmd_bytes.len());
+            let chunk = &cmd_bytes[start..end];
+            let (io_ref, dma_addr) = if desc_idx == 0 {
+                (&st.cmd_buf_io, st.cmd_dma_addr)
+            } else {
+                (
+                    &st.cmd_extra_ios[desc_idx - 1],
+                    st.cmd_extra_dma_addrs[desc_idx - 1],
+                )
+            };
+            Self::write_bytes_to_iomem(io_ref, chunk)?;
+            let d_off = desc_idx * 16;
+            st.ctrl_ring_io
+                .write_u64(d_off, dma_addr)
+                .map_err(|_| KernReturn::Failure)?;
+            st.ctrl_ring_io
+                .write_u32(d_off + 8, chunk.len() as u32)
+                .map_err(|_| KernReturn::Failure)?;
+            st.ctrl_ring_io
+                .write_u16(d_off + 12, VRING_DESC_F_NEXT)
+                .map_err(|_| KernReturn::Failure)?;
+            st.ctrl_ring_io
+                .write_u16(d_off + 14, (desc_idx + 1) as u16)
+                .map_err(|_| KernReturn::Failure)?;
+        }
+
+        let mut z_off = 0usize;
+        while z_off + 8 <= resp_len {
+            st.resp_buf_io
+                .write_u64(z_off, 0)
+                .map_err(|_| KernReturn::Failure)?;
+            z_off += 8;
+        }
+        while z_off < resp_len {
+            st.resp_buf_io
+                .write_u8(z_off, 0)
+                .map_err(|_| KernReturn::Failure)?;
+            z_off += 1;
+        }
+
+        // Final descriptor: device-writable response buffer (`VRING_DESC_F_WRITE`)
+        let resp_desc_off = num_out_descs * 16;
+        st.ctrl_ring_io
+            .write_u64(resp_desc_off, st.resp_dma_addr)
+            .map_err(|_| KernReturn::Failure)?;
+        st.ctrl_ring_io
+            .write_u32(resp_desc_off + 8, resp_len as u32)
+            .map_err(|_| KernReturn::Failure)?;
+        st.ctrl_ring_io
+            .write_u16(resp_desc_off + 12, VRING_DESC_F_WRITE)
+            .map_err(|_| KernReturn::Failure)?;
+        st.ctrl_ring_io
+            .write_u16(resp_desc_off + 14, 0)
+            .map_err(|_| KernReturn::Failure)?;
+
         let slot = (st.avail_idx % qsz) as usize;
         st.ctrl_ring_io
             .write_u16(0x404 + slot * 2, 0)
@@ -457,16 +506,81 @@ impl VirtioGpuController {
         Ok((st.damage_rect_flushes, st.page_flips))
     }
 
-    /// Creates/uploads the `64x64` `B8G8R8A8_UNORM` hardware arrow cursor resource on `controlq`
-    /// and binds it to Scanout 0 via `VIRTIO_GPU_CMD_UPDATE_CURSOR` on `cursorq` (`queue #1`)!
-    pub fn install_default_cursor(
+    /// Batches multiple disjoint damage rectangles `(rx, ry, rw, rh)` for `surface_id` under a
+    /// single `state` lock acquisition (e.g. old and new cursor bounds across distant scanlines).
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_iosurface_damage_rects(
         &self,
+        surface_id: u32,
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+        phys_pages: &[u64],
+        rects: &[(u32, u32, u32, u32)],
+    ) -> Result<(u64, u64), KernReturn> {
+        if width == 0 || height == 0 || phys_pages.is_empty() || rects.is_empty() {
+            return Err(KernReturn::IoBadArgument);
+        }
+        let pitch_pixels = (stride_bytes / 4).max(width);
+        let resource_id = surface_id.max(1);
+
+        let mut st = self.state.lock();
+        Self::ensure_iosurface_resource_locked(
+            &mut st,
+            resource_id,
+            pitch_pixels,
+            height,
+            phys_pages,
+        )?;
+
+        if st.active_resource_id != resource_id {
+            let prev = st.active_resource_id;
+            let scanout_cmd = encode_set_scanout(0, resource_id, 0, 0, width, height);
+            Self::submit_expect_ok_nodata_locked(&mut st, &scanout_cmd)?;
+            if prev != 0 {
+                st.backbuffer_resource_id = prev;
+                st.double_buffered = true;
+                st.page_flips += 1;
+            }
+            st.active_resource_id = resource_id;
+        }
+
+        let mut flushed_any = false;
+        for &(rx, ry, rw, rh) in rects {
+            if rx >= width || ry >= height || rw == 0 || rh == 0 {
+                continue;
+            }
+            let eff_w = rw.min(width - rx);
+            let eff_h = rh.min(height - ry);
+            let byte_off = compute_damage_rect_byte_offset(stride_bytes, rx, ry);
+            let transfer_cmd =
+                encode_transfer_to_host_2d(resource_id, byte_off, rx, ry, eff_w, eff_h);
+            Self::submit_expect_ok_nodata_locked(&mut st, &transfer_cmd)?;
+            let flush_cmd = encode_resource_flush(resource_id, rx, ry, eff_w, eff_h);
+            Self::submit_expect_ok_nodata_locked(&mut st, &flush_cmd)?;
+            flushed_any = true;
+        }
+        if flushed_any {
+            st.scanout_flushes += 1;
+            st.damage_rect_flushes += 1;
+        }
+        Ok((st.damage_rect_flushes, st.page_flips))
+    }
+
+    /// Uploads an arbitrary `width x height` `B8G8R8A8_UNORM` cursor bitmap (padded to `64x64`)
+    /// onto `controlq` and binds it to Scanout `0` via `VIRTIO_GPU_CMD_UPDATE_CURSOR` on `cursorq`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_cursor_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        bgra_pixels: &[u8],
         x: u32,
         y: u32,
         hot_x: u32,
         hot_y: u32,
     ) -> Result<u64, KernReturn> {
-        let arrow = synthesize_arrow_cursor_64x64_bgra();
+        let packed = pack_cursor_64x64_bgra(width, height, bgra_pixels);
         let mut st = self.state.lock();
         if st.cursor_img_frames.len() < VIRTIO_GPU_CURSOR_PAGES {
             return Err(KernReturn::NoSpace);
@@ -474,10 +588,8 @@ impl VirtioGpuController {
         for (p_idx, frame) in st.cursor_img_frames.iter().enumerate() {
             let io = IoMem::from_phys_range(frame.phys_addr(), PAGE_SIZE)
                 .map_err(|_| KernReturn::Failure)?;
-            let slice = &arrow[p_idx * PAGE_SIZE..(p_idx + 1) * PAGE_SIZE];
-            for (off, &b) in slice.iter().enumerate() {
-                io.write_u8(off, b).map_err(|_| KernReturn::Failure)?;
-            }
+            let slice = &packed[p_idx * PAGE_SIZE..(p_idx + 1) * PAGE_SIZE];
+            Self::write_bytes_to_iomem(&io, slice)?;
         }
 
         let res_id = VIRTIO_GPU_DEFAULT_CURSOR_RESOURCE_ID;
@@ -530,6 +642,39 @@ impl VirtioGpuController {
         st.cursor_resource_id = res_id;
         st.cursor_x = clamped_x;
         st.cursor_y = clamped_y;
+        Ok(cnt)
+    }
+
+    /// Creates/uploads the `64x64` `B8G8R8A8_UNORM` hardware arrow cursor resource on `controlq`
+    /// and binds it to Scanout 0 via `VIRTIO_GPU_CMD_UPDATE_CURSOR` on `cursorq` (`queue #1`)!
+    pub fn install_default_cursor(
+        &self,
+        x: u32,
+        y: u32,
+        hot_x: u32,
+        hot_y: u32,
+    ) -> Result<u64, KernReturn> {
+        let arrow = synthesize_arrow_cursor_64x64_bgra();
+        self.install_cursor_bgra(
+            VIRTIO_GPU_CURSOR_WIDTH,
+            VIRTIO_GPU_CURSOR_HEIGHT,
+            &arrow,
+            x,
+            y,
+            hot_x,
+            hot_y,
+        )
+    }
+
+    /// Hides the hardware cursor on Scanout `0` by submitting `UPDATE_CURSOR` with `resource_id = 0`.
+    pub fn hide_cursor(&self) -> Result<u64, KernReturn> {
+        let mut st = self.state.lock();
+        if st.cursor_resource_id == 0 {
+            return Ok(st.cursorq_commands);
+        }
+        let upd_cmd = encode_update_cursor(0, st.cursor_x, st.cursor_y, 0, 0, 0);
+        let cnt = Self::submit_cursorq_locked(&mut st, &upd_cmd)?;
+        st.cursor_resource_id = 0;
         Ok(cnt)
     }
 

@@ -62,7 +62,9 @@ fn prod_hw_e1000e_socket_pump() {
     let now_ns = monotonic_ns();
     let prev_vbl = LAST_VBL_PUMP_NS.load(Ordering::Relaxed);
     if now_ns >= prev_vbl.saturating_add(16_666_667)
-        && LAST_VBL_PUMP_NS.compare_exchange(prev_vbl, now_ns, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        && LAST_VBL_PUMP_NS
+            .compare_exchange(prev_vbl, now_ns, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     {
         let _ = drv_iographics::tick_all_framebuffers_vblank(now_ns);
     }
@@ -353,10 +355,17 @@ fn clear_gop_framebuffer_black(fb_info: rxnu_hal::boot_proto::FramebufferInfo) {
         return;
     }
     let map_sz = (fb_info.size_bytes as usize).max(rxnu_hal::mm::PAGE_SIZE);
-    if let Ok(io) = rxnu_hal::io::IoMem::map_mmio(fb_info.phys_addr, map_sz) {
-        let limit = io.len() & !3usize;
+    let io_res = rxnu_hal::io::IoMem::map_framebuffer_wb(fb_info.phys_addr, map_sz)
+        .or_else(|_| rxnu_hal::io::IoMem::map_mmio(fb_info.phys_addr, map_sz));
+    if let Ok(io) = io_res {
+        let limit8 = io.len() & !7usize;
         let mut off = 0usize;
-        while off < limit {
+        while off < limit8 {
+            let _ = io.write_u64(off, 0);
+            off += 8;
+        }
+        let limit4 = io.len() & !3usize;
+        while off < limit4 {
             let _ = io.write_u32(off, 0);
             off += 4;
         }
@@ -485,9 +494,31 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     )
     .unwrap_or(0);
     let _ahci_rkext = load_boot_ahci_rkext(ctx, &registry, &pci_mgr);
+    let _amfi_node = rxnu_bsd::amfi::register_amfi_service(&registry);
+    let _syspolicy_node = rxnu_bsd::sandbox::register_syspolicy_service(&registry);
+    let _nvram_node = rxnu_bsd::nvram::register_iodtnvram_service(&registry, ctx.apple_device_tree_bytes());
+    let boot_args = rxnu_bsd::nvram::get_kernel_nvram_string("boot-args").unwrap_or_default();
+    if boot_args.contains("cs_enforcement_disable=1")
+        || boot_args.contains("rxnu_no_cs_verify=1")
+        || boot_args.contains("amfi_get_out_of_my_way=1")
+    {
+        rxnu_bsd::codesign::set_cs_crypto_verify_disabled(true);
+    }
+    if rxnu_bsd::codesign::is_cs_crypto_verify_disabled() {
+        kprintln!(
+            "[pid 0: kernel_task] Fast-dev switch active: cryptographic code-signature SHA-256 verification disabled (entitlements preserved)"
+        );
+    }
+    let prefer_virtio_gpu_primary = cfg!(feature = "virtio-gpu-primary")
+        || boot_args.contains("rxnu_gpu=virtio");
+    let effective_gop_fb = if prefer_virtio_gpu_primary {
+        rxnu_hal::boot_proto::FramebufferInfo::NONE
+    } else {
+        ctx.boot_info().framebuffer
+    };
     let gfx_core = crate::intel_gpu_boot::init_iographics_core_and_gop(
         &registry,
-        ctx.boot_info().framebuffer,
+        effective_gop_fb,
     );
     crate::intel_gpu_boot::init_experimental_intel_gpu_subsystem(
         &registry,
@@ -497,9 +528,6 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     let (_shared_iosurf_reg, _iosurf_root, _iocore_surf_root) =
         drv_iographics::iosurface_shared_backing::register_shared_iosurface_roots(&registry);
     let iosurface_svc = drv_virtio_gpu::IoSurfaceRootService::new();
-    let _amfi_node = rxnu_bsd::amfi::register_amfi_service(&registry);
-    let _syspolicy_node = rxnu_bsd::sandbox::register_syspolicy_service(&registry);
-    let _nvram_node = rxnu_bsd::nvram::register_iodtnvram_service(&registry, ctx.apple_device_tree_bytes());
 
     let _commpage = MappedCommpage::install_global(
         ctx.boot_info().total_usable_ram_bytes(),
@@ -536,6 +564,33 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             &iosurface_svc,
             &gfx_core,
         );
+        if drv_iographics::active_framebuffer_count() == 0
+            && ctx.boot_info().framebuffer.is_present()
+        {
+            let fb_info = ctx.boot_info().framebuffer;
+            if drv_gop_fb::register_gop_iographics_framebuffer(
+                &registry,
+                fb_info,
+                Some(&gfx_core.wrangler),
+            )
+            .is_ok()
+            {
+                root_vfs
+                    .default_hid
+                    .configure_screen_bounds(fb_info.width, fb_info.height);
+                gfx_core.hid_system.set_cursor_bounds(drv_iographics::IoGBounds {
+                    minx: 0,
+                    maxx: fb_info.width.min(i16::MAX as u32) as i16,
+                    miny: 0,
+                    maxy: fb_info.height.min(i16::MAX as u32) as i16,
+                });
+                kprintln!(
+                    "[pid 0: kernel_task] VirtIO-GPU absent; fell back to UEFI GOP AppleGOPFramebuffer@0 {}x{}",
+                    fb_info.width,
+                    fb_info.height
+                );
+            }
+        }
         crate::audio_boot::init_intel_hda_audio_subsystem(vtd, &registry, &pci_mgr);
         crate::vblk_boot::init_virtio_blk_storage_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
         crate::vnet_boot::init_virtio_net_subsystem(vtd, &registry, &pci_mgr);
@@ -692,13 +747,15 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             prewarmed,
             pc_pages
         );
-        crate::staged_tools_boot::prewarm_amfi_core_and_staged_binaries(&root_vfs);
-        let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_copy(
-            &root_vfs,
-            "/bin/ls",
-            "/usr/local/bin/ls_amfi_signed",
-            "com.apple.ls",
-        );
+        if !rxnu_bsd::codesign::is_cs_crypto_verify_disabled() {
+            crate::staged_tools_boot::prewarm_amfi_core_and_staged_binaries(&root_vfs);
+            let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_copy(
+                &root_vfs,
+                "/bin/ls",
+                "/usr/local/bin/ls_amfi_signed",
+                "com.apple.ls",
+            );
+        }
         let mut ssh_seed = [0u8; 32];
         rxnu_hal::csprng::fill_csprng_bytes(&mut ssh_seed);
         root_vfs.provision_ephemeral_ssh_keys_if_missing(ssh_seed);

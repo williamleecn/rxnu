@@ -456,3 +456,88 @@ fn test_virtio_fb_software_vram_vblank_flush_and_global_shared_iosurface_import(
     let grant = shared_uc.client_memory_for_type(res_sc[0] as u32, 0).unwrap();
     assert_eq!(grant.phys_frames, shared_surf.phys_frames());
 }
+
+#[test]
+fn test_virtio_primary_2d_cursor_packing_dirty_rect_diff_and_untruncated_sg_runs() {
+    use drv_virtio_gpu::edid::coalesce_sg_page_runs;
+    use drv_virtio_gpu::iographics_bridge::{
+        diff_vram_words_dirty_rect, register_virtio_framebuffer_primary,
+    };
+    use drv_virtio_gpu::{pack_cursor_64x64_bgra, VIRTIO_GPU_CURSOR_BYTES};
+
+    // 1. Primary 2D VirtIO framebuffer omits stub IOAccelTypes and publishes AAPL,boot-display
+    let registry = IoRegistry::new();
+    let wrangler = IoDisplayWranglerService::new();
+    let (_entry, iosurf_svc) = register_iosurface_root_with_service(&registry);
+    let tree = register_virtio_framebuffer_primary(
+        &registry,
+        registry.root(),
+        iosurf_svc,
+        None,
+        0,
+        Some(&wrangler),
+    );
+    assert_eq!(tree.fb_entry.name(), "AppleVirtIOFramebuffer@0");
+    let props = tree.fb_entry.snapshot_properties();
+    assert_eq!(props.get("AAPL,boot-display"), Some(&OsValue::Bool(true)));
+    assert_eq!(
+        props.get("RXNU_VirtIO_Primary2D"),
+        Some(&OsValue::Bool(true))
+    );
+    assert!(
+        !props.contains_key("IOAccelTypes"),
+        "primary 2D VirtIO framebuffer must omit stub IOAccelTypes so SkyLight routes directly onto WB VRAM"
+    );
+    assert!(!tree.fb_service.backend().supports_hw_cursor());
+
+    // 2. pack_cursor_64x64_bgra pads small 16x16 BGRA bitmaps cleanly and falls back when empty
+    let mut small_cursor = vec![0u8; 16 * 16 * 4];
+    small_cursor[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+    small_cursor[(15 * 16 + 15) * 4..(15 * 16 + 15) * 4 + 4]
+        .copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF]);
+    let packed = pack_cursor_64x64_bgra(16, 16, &small_cursor);
+    assert_eq!(packed.len(), VIRTIO_GPU_CURSOR_BYTES);
+    assert_eq!(&packed[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+    let dst_corner = (15 * 64 + 15) * 4;
+    assert_eq!(&packed[dst_corner..dst_corner + 4], &[0xAA, 0xBB, 0xCC, 0xFF]);
+    assert_eq!(&packed[16 * 4..16 * 4 + 4], &[0, 0, 0, 0]);
+    let fallback = pack_cursor_64x64_bgra(0, 0, &[]);
+    assert_eq!(fallback.len(), VIRTIO_GPU_CURSOR_BYTES);
+    assert_eq!(fallback[3], 0xFF); // synthesized arrow top-left pixel is opaque
+
+    // 3. diff_vram_words_dirty_rect skips static frames and computes tight dirty bounding boxes
+    let (w, h, stride) = (64u32, 32u32, 256u32); // 32 u64 words per scanline
+    let mut shadow = vec![0u64; (h as usize * stride as usize) / 8];
+    let mut cur = shadow.clone();
+    assert_eq!(
+        diff_vram_words_dirty_rect(&mut shadow, &cur, w, h, stride),
+        None
+    );
+    // Modify pixel pair at (x=10..11, y=5) and (x=24..25, y=12)
+    cur[5 * 32 + 5] = 0xFFFF_FFFF_1122_3344;
+    cur[12 * 32 + 12] = 0xFFFF_FFFF_5566_7788;
+    assert_eq!(
+        diff_vram_words_dirty_rect(&mut shadow, &cur, w, h, stride),
+        Some((10, 5, 16, 8))
+    );
+    // Shadow is now synced -> next static VBL emits None (0 VirtIO commands!)
+    assert_eq!(
+        diff_vram_words_dirty_rect(&mut shadow, &cur, w, h, stride),
+        None
+    );
+
+    // 4. diff_vram_words_dirty_rects splits distant cursor bands into disjoint minimal transfers
+    let (bw, bh, bstride) = (64u32, 256u32, 256u32);
+    let mut bshadow = vec![0u64; (bh as usize * bstride as usize) / 8];
+    let mut bcur = bshadow.clone();
+    bcur[10 * 32 + 4] = 0xFFFF_FFFF_AAAA_BBBB; // top band (y=10, x=8..9)
+    bcur[200 * 32 + 20] = 0xFFFF_FFFF_CCCC_DDDD; // bottom band (y=200, x=40..41)
+    let bands = drv_virtio_gpu::diff_vram_words_dirty_rects(&mut bshadow, &bcur, bw, bh, bstride);
+    assert_eq!(bands, vec![(8, 10, 2, 1), (40, 200, 2, 1)]);
+
+    // 5. coalesce_sg_page_runs preserves all 1,000 fragmented pages without truncating at 240
+    let fragmented: Vec<u64> = (0..1000u64).map(|i| 0x1000_0000 + i * 0x2000).collect();
+    let runs = coalesce_sg_page_runs(&fragmented, 4096);
+    assert_eq!(runs.len(), 1000);
+    assert_eq!(runs[999], (0x1000_0000 + 999 * 0x2000, 4096));
+}

@@ -237,6 +237,68 @@ impl HidEventQueue {
         }
     }
 
+    /// Delivers a coalesced `(abs_x, abs_y)` hardware tablet movement as a single atomic pointer
+    /// update (1 `IOHIDSystem` `NX_MOUSEMOVED` + 1 cursor callback) instead of staircase X/Y splits.
+    pub fn push_coalesced_abs_move(&self, abs_x: Option<i32>, abs_y: Option<i32>) {
+        if abs_x.is_none() && abs_y.is_none() {
+            return;
+        }
+        let sw = self.screen_w.load(Ordering::Acquire).max(1);
+        let sh = self.screen_h.load(Ordering::Acquire).max(1);
+        let ts = monotonic_ns();
+        if let Some(vx) = abs_x {
+            let max_x = self.abs_max_x.load(Ordering::Acquire) as i32;
+            let nx = scale_tablet_abs_to_screen(vx, 0, max_x.max(1), sw);
+            self.pointer_x.store(nx, Ordering::Release);
+            self.total_events.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(vy) = abs_y {
+            let max_y = self.abs_max_y.load(Ordering::Acquire) as i32;
+            let ny = scale_tablet_abs_to_screen(vy, 0, max_y.max(1), sh);
+            self.pointer_y.store(ny, Ordering::Release);
+            self.total_events.fetch_add(1, Ordering::Relaxed);
+        }
+        {
+            let mut g = self.events.lock();
+            if let Some(vx) = abs_x {
+                if g.len() < 256 {
+                    g.push_back(HidEventWire {
+                        timestamp_ns: ts,
+                        ev_type: HID_EV_ABS,
+                        code: ABS_X,
+                        value: vx,
+                    });
+                }
+            }
+            if let Some(vy) = abs_y {
+                if g.len() < 256 {
+                    g.push_back(HidEventWire {
+                        timestamp_ns: ts,
+                        ev_type: HID_EV_ABS,
+                        code: ABS_Y,
+                        value: vy,
+                    });
+                }
+            }
+        }
+        if let Some(svc) = self.hid_system.lock().clone() {
+            svc.post_evdev_abs_xy(abs_x, abs_y, ts);
+        }
+        let (px, py) = self.pointer_position();
+        if let Some(ref cb) = *self.cursor_hook.lock() {
+            cb(px, py);
+        }
+    }
+
+    /// Flushes any deferred coalesced pointer-motion wakeup in `IOHIDSystem` once its pacing
+    /// window elapses so resting pointer coordinates at the end of a sweep are never stuck.
+    pub fn flush_deferred_hid_notify(&self) -> bool {
+        if let Some(svc) = self.hid_system.lock().clone() {
+            return svc.flush_deferred_move_notify(monotonic_ns());
+        }
+        false
+    }
+
     pub fn readable_bytes(&self) -> usize {
         self.events.lock().len() * HidEventWire::SIZE
     }
@@ -330,11 +392,13 @@ impl VirtioHidDevice {
     pub fn poll_hardware_events(&self) -> usize {
         let mut hw = self.hw.lock();
         let mut count = 0usize;
+        let mut pending_abs_x: Option<i32> = None;
+        let mut pending_abs_y: Option<i32> = None;
+        let qsz = hw.queue_size.max(8) as usize;
         while let Ok(used_idx) = hw.ring_io.read_u16(0x802) {
             if used_idx == hw.last_used_idx {
                 break;
             }
-            let qsz = hw.queue_size.max(8) as usize;
             let slot = (hw.last_used_idx as usize) % qsz;
             let desc_id = hw.ring_io.read_u32(0x804 + slot * 8).unwrap_or(0) as usize;
             hw.last_used_idx = hw.last_used_idx.wrapping_add(1);
@@ -343,18 +407,37 @@ impl VirtioHidDevice {
             let ev_type = hw.buf_io.read_u16(boff).unwrap_or(0);
             let code = hw.buf_io.read_u16(boff + 2).unwrap_or(0);
             let value = hw.buf_io.read_u32(boff + 4).unwrap_or(0) as i32;
-            self.queue.push_event(ev_type, code, value);
             self.events_delivered.fetch_add(1, Ordering::Relaxed);
             count += 1;
+
+            match (ev_type, code) {
+                (HID_EV_ABS, ABS_X) => pending_abs_x = Some(value),
+                (HID_EV_ABS, ABS_Y) => pending_abs_y = Some(value),
+                (HID_EV_SYN, 0) => {}
+                _ => {
+                    if pending_abs_x.is_some() || pending_abs_y.is_some() {
+                        self.queue
+                            .push_coalesced_abs_move(pending_abs_x.take(), pending_abs_y.take());
+                    }
+                    self.queue.push_event(ev_type, code, value);
+                }
+            }
 
             let rslot = (hw.avail_idx as usize) % qsz;
             let _ = hw.ring_io.write_u16(0x404 + rslot * 2, desc_id as u16);
             hw.avail_idx = hw.avail_idx.wrapping_add(1);
+        }
+        if count > 0 {
             let next_av = hw.avail_idx;
             let _ = hw.ring_io.write_u16(0x402, next_av);
             if let Some(mmio) = hw.notify_bar_mmio.try_access() {
                 let _ = mmio.write_u16(hw.notify_off_bytes, 0);
             }
+        }
+        drop(hw);
+        if pending_abs_x.is_some() || pending_abs_y.is_some() {
+            self.queue
+                .push_coalesced_abs_move(pending_abs_x, pending_abs_y);
         }
         count
     }
@@ -433,6 +516,9 @@ impl VirtioHidDriver {
         let mut total = 0usize;
         for dev in list {
             total += dev.poll_hardware_events();
+        }
+        if self.hid_queue.flush_deferred_hid_notify() && total == 0 {
+            total = 1;
         }
         total
     }

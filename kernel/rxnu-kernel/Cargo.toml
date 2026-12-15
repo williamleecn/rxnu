@@ -11,6 +11,8 @@ ktest = []
 interactive-shell = []
 embedded-core-tools = []
 embedded-test-tools = []
+no-cs-verify = ["rxnu-bsd/no-cs-verify"]
+virtio-gpu-primary = []
 
 [[bin]]
 name = "rxnu-kernel"

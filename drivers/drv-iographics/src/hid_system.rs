@@ -19,7 +19,10 @@ use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::{IpcPort, KernReturn};
 use rxnu_osserialize::{OsValue, PropMap};
 
-use self::hid_event_ring::{dispatch_hid_wakeups, HidNotifyEntry, HidState};
+use self::hid_event_ring::{
+    dispatch_hid_move_wakeups_coalesced, dispatch_hid_wakeups, HidNotifyEntry, HidState,
+    HID_MOVE_NOTIFY_MIN_INTERVAL_NS,
+};
 pub use self::hid_event_ring::register_hid_port_wake_hook;
 use crate::consts::*;
 pub use crate::hid_keymap::*;
@@ -410,6 +413,10 @@ impl IoHidSystemService {
 
             if let Some(rec) = maybe_rec {
                 st.push_nx_event(rec);
+                st.pending_move_notify = false;
+                if matches!(ev_type, EV_KEY) {
+                    st.last_move_notify_ns = 0;
+                }
                 st.notify_snapshot()
             } else {
                 Vec::new()
@@ -417,6 +424,100 @@ impl IoHidSystemService {
         };
 
         dispatch_hid_wakeups(ports_to_notify);
+    }
+
+    /// Atomically applies a coalesced `(abs_x, abs_y)` tablet move from a single VirtIO-Input
+    /// hardware poll batch, emitting at most one diagonal `NX_MOUSEMOVED` (coalesced into any
+    /// unread tail motion slot) instead of two staircase X-then-Y wakeups.
+    pub fn post_evdev_abs_xy(
+        &self,
+        abs_x: Option<i32>,
+        abs_y: Option<i32>,
+        timestamp_ns: u64,
+    ) {
+        if abs_x.is_none() && abs_y.is_none() {
+            return;
+        }
+        let ports_to_notify: Vec<(Arc<IpcPort>, u32, u64)> = {
+            let mut st = self.core.state.lock();
+            if !st.events_enabled {
+                return;
+            }
+            let prev_x = st.cursor_x;
+            let prev_y = st.cursor_y;
+            if let Some(vx) = abs_x {
+                let span = ((st.bounds.maxx as i64) - (st.bounds.minx as i64)).max(1);
+                let scaled =
+                    ((vx.clamp(0, st.abs_max_x) as i64) * span) / (st.abs_max_x as i64);
+                st.cursor_x = (st.bounds.minx as i32).saturating_add(scaled as i32);
+            }
+            if let Some(vy) = abs_y {
+                let span = ((st.bounds.maxy as i64) - (st.bounds.miny as i64)).max(1);
+                let scaled =
+                    ((vy.clamp(0, st.abs_max_y) as i64) * span) / (st.abs_max_y as i64);
+                st.cursor_y = (st.bounds.miny as i32).saturating_add(scaled as i32);
+            }
+            st.clamp_cursor();
+            let dx = st.cursor_x.saturating_sub(prev_x);
+            let dy = st.cursor_y.saturating_sub(prev_y);
+            let rec = NxEventRecord {
+                ev_type: st.move_event_type(),
+                x: st.cursor_x,
+                y: st.cursor_y,
+                timestamp_ns,
+                flags: st.modifiers,
+                window: 0,
+                data0: ((dx as u32) as u64) | (((dy as u32) as u64) << 32),
+                data1: 0,
+                ..NxEventRecord::default()
+            };
+            st.push_nx_move_coalesced(rec);
+            let due = st.last_move_notify_ns == 0
+                || timestamp_ns < st.last_move_notify_ns
+                || timestamp_ns
+                    >= st
+                        .last_move_notify_ns
+                        .saturating_add(HID_MOVE_NOTIFY_MIN_INTERVAL_NS);
+            if due {
+                st.last_move_notify_ns = timestamp_ns.max(1);
+                st.pending_move_notify = false;
+                st.notify_snapshot()
+            } else {
+                st.pending_move_notify = true;
+                Vec::new()
+            }
+        };
+        if !ports_to_notify.is_empty() {
+            dispatch_hid_move_wakeups_coalesced(ports_to_notify);
+        }
+    }
+
+    /// Flushes any deferred coalesced pointer-motion Mach notification once the `15 ms` pacing
+    /// window has elapsed so the final resting coordinate at the end of a mouse sweep is never
+    /// left undelivered.
+    pub fn flush_deferred_move_notify(&self, now_ns: u64) -> bool {
+        let ports_to_notify: Vec<(Arc<IpcPort>, u32, u64)> = {
+            let mut st = self.core.state.lock();
+            if !st.pending_move_notify || !st.events_enabled {
+                return false;
+            }
+            if now_ns >= st.last_move_notify_ns
+                && now_ns
+                    < st
+                        .last_move_notify_ns
+                        .saturating_add(HID_MOVE_NOTIFY_MIN_INTERVAL_NS)
+            {
+                return false;
+            }
+            st.last_move_notify_ns = now_ns.max(1);
+            st.pending_move_notify = false;
+            st.notify_snapshot()
+        };
+        if ports_to_notify.is_empty() {
+            return false;
+        }
+        dispatch_hid_move_wakeups_coalesced(ports_to_notify);
+        true
     }
 }
 

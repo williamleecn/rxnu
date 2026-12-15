@@ -77,6 +77,22 @@ impl IoSurfaceRootService {
             .map(|ent| (ent.phys_addrs.clone(), ent.alloc_bytes))
     }
 
+    /// Returns `(phys_addrs, width, height, stride_bytes, has_live_frames)` for `surface_id`.
+    pub fn surface_backing_info(
+        &self,
+        surface_id: u32,
+    ) -> Option<(Vec<u64>, u32, u32, u32, bool)> {
+        self.inner.surfaces.lock().get(&surface_id).map(|ent| {
+            (
+                ent.phys_addrs.clone(),
+                ent.width,
+                ent.height,
+                ent.stride,
+                ent.has_live_frames,
+            )
+        })
+    }
+
     pub fn fill_surface_solid_bgra(&self, surface_id: u32, bgra_pixel: u32) -> Result<(), KernReturn> {
         let ent = self
             .inner
@@ -207,6 +223,35 @@ impl IoSurfaceRootService {
         )
     }
 
+    /// Presents one or more disjoint damage rectangles for `surface_id` under a single GPU lock.
+    pub fn present_surface_damage_rects(
+        &self,
+        surface_id: u32,
+        rects: &[(u32, u32, u32, u32)],
+    ) -> Result<(u64, u64), KernReturn> {
+        let ent = self
+            .inner
+            .surfaces
+            .lock()
+            .get(&surface_id)
+            .cloned()
+            .ok_or(KernReturn::IoNotFound)?;
+        let gpu = self
+            .inner
+            .bound_gpu
+            .lock()
+            .clone()
+            .ok_or(KernReturn::NotSupported)?;
+        gpu.present_iosurface_damage_rects(
+            surface_id,
+            ent.width,
+            ent.height,
+            ent.stride,
+            &ent.phys_addrs,
+            rects,
+        )
+    }
+
     /// Uploads the 64x64 BGRA hardware arrow cursor resource and activates it on `cursorq` (`queue #1`).
     pub fn install_hardware_cursor(
         &self,
@@ -222,6 +267,39 @@ impl IoSurfaceRootService {
             .clone()
             .ok_or(KernReturn::NotSupported)?;
         gpu.install_default_cursor(x, y, hot_x, hot_y)
+    }
+
+    /// Uploads a real `width x height` `B8G8R8A8` cursor bitmap to the VirtIO-GPU `64x64` hardware
+    /// cursor resource and activates it on `cursorq` (`queue #1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_hardware_cursor_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        bgra_pixels: &[u8],
+        x: u32,
+        y: u32,
+        hot_x: u32,
+        hot_y: u32,
+    ) -> Result<u64, KernReturn> {
+        let gpu = self
+            .inner
+            .bound_gpu
+            .lock()
+            .clone()
+            .ok_or(KernReturn::NotSupported)?;
+        gpu.install_cursor_bgra(width, height, bgra_pixels, x, y, hot_x, hot_y)
+    }
+
+    /// Hides the active VirtIO-GPU hardware cursor on `cursorq` (`resource_id = 0`).
+    pub fn hide_hardware_cursor(&self) -> Result<u64, KernReturn> {
+        let gpu = self
+            .inner
+            .bound_gpu
+            .lock()
+            .clone()
+            .ok_or(KernReturn::NotSupported)?;
+        gpu.hide_cursor()
     }
 
     /// Moves the active 64x64 hardware cursor via `VIRTIO_GPU_CMD_MOVE_CURSOR` on `cursorq` (`queue #1`).
@@ -242,6 +320,31 @@ impl IoSurfaceRootService {
             return (t.display_width, t.display_height);
         }
         *self.inner.active_mode.lock()
+    }
+
+    /// Commits a display mode change directly onto an already-allocated primary scanout surface
+    /// without creating extra scratch surfaces or overwriting the scanout with test patterns.
+    pub fn commit_primary_scanout_mode(
+        &self,
+        surface_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), KernReturn> {
+        let (_, parsed) = self.edid_info();
+        if !parsed.supports_mode(width, height) {
+            return Err(KernReturn::IoBadArgument);
+        }
+        let gpu_opt = self.inner.bound_gpu.lock().clone();
+        if let Some(gpu) = gpu_opt {
+            let _ = self.present_surface_to_scanout(surface_id)?;
+            let switches = gpu.commit_display_mode(width, height)?;
+            *self.inner.active_mode.lock() = (width, height);
+            self.inner.mode_switches.store(switches, Ordering::Release);
+            return Ok(());
+        }
+        *self.inner.active_mode.lock() = (width, height);
+        self.inner.mode_switches.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     pub fn edid_info(&self) -> (Vec<u8>, edid::ParsedVesaEdid) {

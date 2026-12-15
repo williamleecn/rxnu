@@ -208,4 +208,48 @@ fn test_hid_queue_attach_syncs_bounds_and_delivers_dual_hid0_and_evglobals_with_
         .try_recv_message(notify_port)
         .unwrap()
         .is_none());
+
+    // 4) Release left button, then verify rapid coalesced hardware tablet sweeps collapse
+    // into 1 unread NX_MOUSEMOVED slot & 1 Mach wakeup (`evMsgPending` semantics)
+    q.push_event(HID_EV_KEY, BTN_LEFT, 0);
+    let _ = task.ipc.lock().try_recv_message(notify_port).unwrap();
+    q.push_coalesced_abs_move(Some(4096), Some(8192));
+    q.push_coalesced_abs_move(Some(12288), Some(16384));
+    q.push_coalesced_abs_move(Some(24576), Some(20480));
+    let w1 = task
+        .ipc
+        .lock()
+        .try_recv_message(notify_port)
+        .unwrap()
+        .expect("single evMsgPending wakeup");
+    assert_eq!(w1.msgh_id, K_IOHID_EVENT_NOTIFY_ID);
+    assert!(
+        task.ipc.lock().try_recv_message(notify_port).unwrap().is_none(),
+        "rapid coalesced mouse sweeps must not flood the HID Mach notification port"
+    );
+    let raw2 = hid_svc.snapshot_ev_globals_bytes();
+    assert_eq!(read_u32_le(&raw2, EV_GLOBALS_OFF_EVENT_TAIL), 8);
+    let coalesced = hid_svc.read_ring_event(7).unwrap();
+    assert_eq!(coalesced.ev_type, NX_MOUSEMOVED);
+    let (px, py) = q.pointer_position();
+    assert!((coalesced.x - px as i32).abs() <= 1);
+    assert!((coalesced.y - py as i32).abs() <= 1);
+    assert!((coalesced.x - 1200).abs() <= 1);
+    assert!((coalesced.y - 562).abs() <= 1);
+
+    // 5) High-rate 500Hz motion burst within <22ms pacing window updates EvGlobals in-place
+    // without flooding WindowServer, then flushes the resting coordinate once 22ms elapses
+    hid_svc.post_evdev_abs_xy(Some(10_000), Some(10_000), 1_000_000_000);
+    let m1 = task.ipc.lock().try_recv_message(notify_port).unwrap();
+    assert!(m1.is_some(), "first move after idle must wake immediately");
+    hid_svc.post_evdev_abs_xy(Some(14_000), Some(12_000), 1_004_000_000);
+    hid_svc.post_evdev_abs_xy(Some(18_000), Some(14_000), 1_016_000_000);
+    assert!(
+        task.ipc.lock().try_recv_message(notify_port).unwrap().is_none(),
+        "sub-22ms motion samples must be paced rather than starving WindowServer compositing"
+    );
+    assert!(!hid_svc.flush_deferred_move_notify(1_018_000_000));
+    assert!(hid_svc.flush_deferred_move_notify(1_024_000_000));
+    let m2 = task.ipc.lock().try_recv_message(notify_port).unwrap();
+    assert!(m2.is_some(), "deferred resting coordinate must flush once 22ms window elapses");
 }

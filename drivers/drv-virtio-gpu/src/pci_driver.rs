@@ -22,10 +22,10 @@ use crate::{
     decode_display_info_primary, encode_get_display_info, VirtioGpuCtrlHdr,
     VIRTIO_F_ACCESS_PLATFORM_HI, VIRTIO_F_VERSION_1_HI, VIRTIO_GPU_CONTROLQ_INDEX,
     VIRTIO_GPU_CURSORQ_INDEX, VIRTIO_GPU_CURSOR_IOVA_BASE, VIRTIO_GPU_CURSOR_PAGES,
-    VIRTIO_GPU_DISPLAY_INFO_RESP_LEN, VIRTIO_GPU_EDID_RESP_LEN, VIRTIO_GPU_F_EDID_LO,
-    VIRTIO_GPU_IOVA_BASE, VIRTIO_GPU_PCI_MATCH_TABLE, VIRTIO_GPU_RESP_OK_DISPLAY_INFO,
-    VIRTIO_GPU_VTD_DOMAIN_ID, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER,
-    VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FEATURES_OK,
+    VIRTIO_GPU_DISPLAY_INFO_RESP_LEN, VIRTIO_GPU_EDID_RESP_LEN, VIRTIO_GPU_EXTRA_CMD_PAGES,
+    VIRTIO_GPU_F_EDID_LO, VIRTIO_GPU_IOVA_BASE, VIRTIO_GPU_PCI_MATCH_TABLE,
+    VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_VTD_DOMAIN_ID, VIRTIO_STATUS_ACKNOWLEDGE,
+    VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FEATURES_OK,
 };
 
 pub struct VirtioGpuDriver {
@@ -104,6 +104,15 @@ impl Driver<PciBus> for VirtioGpuDriver {
         for _ in 0..VIRTIO_GPU_CURSOR_PAGES {
             cursor_img_frames.push(alloc_frame().map_err(|_| KernReturn::NoSpace)?);
         }
+        let mut cmd_extra_frames = Vec::with_capacity(VIRTIO_GPU_EXTRA_CMD_PAGES);
+        let mut cmd_extra_ios = Vec::with_capacity(VIRTIO_GPU_EXTRA_CMD_PAGES);
+        for _ in 0..VIRTIO_GPU_EXTRA_CMD_PAGES {
+            let f = alloc_frame().map_err(|_| KernReturn::NoSpace)?;
+            let io = IoMem::from_phys_range(f.phys_addr(), PAGE_SIZE)
+                .map_err(|_| KernReturn::Failure)?;
+            cmd_extra_frames.push(f);
+            cmd_extra_ios.push(io);
+        }
 
         let ctrl_ring_io =
             IoMem::from_phys_range(ctrl_ring_dma.iova(), 4096).map_err(|_| KernReturn::Failure)?;
@@ -145,6 +154,16 @@ impl Driver<PciBus> for VirtioGpuDriver {
                 false,
             )
             .map_err(|_| KernReturn::Failure)?;
+        for (idx, frame) in cmd_extra_frames.iter().enumerate() {
+            domain
+                .map_iova_4k(
+                    VIRTIO_GPU_IOVA_BASE + 0x3000 + (idx as u64) * (PAGE_SIZE as u64),
+                    frame.phys_addr(),
+                    true,
+                    false,
+                )
+                .map_err(|_| KernReturn::Failure)?;
+        }
         for (idx, frame) in cursor_img_frames.iter().enumerate() {
             domain
                 .map_iova_4k(
@@ -294,6 +313,17 @@ impl Driver<PciBus> for VirtioGpuDriver {
         } else {
             cmd_buf_dma.iova()
         };
+        let cmd_extra_dma_addrs: Vec<u64> = cmd_extra_frames
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| {
+                if use_vtd_iova {
+                    VIRTIO_GPU_IOVA_BASE + 0x3000 + (idx as u64) * (PAGE_SIZE as u64)
+                } else {
+                    f.phys_addr()
+                }
+            })
+            .collect();
         let resp_dma_addr = if use_vtd_iova {
             VIRTIO_GPU_IOVA_BASE + 0x2000
         } else {
@@ -315,6 +345,9 @@ impl Driver<PciBus> for VirtioGpuDriver {
             cmd_dma_addr,
             _cmd_buf_dma: cmd_buf_dma,
             cmd_buf_io,
+            _cmd_extra_frames: cmd_extra_frames,
+            cmd_extra_dma_addrs,
+            cmd_extra_ios,
             resp_dma_addr,
             _resp_buf_dma: resp_buf_dma,
             resp_buf_io,

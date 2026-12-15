@@ -16,6 +16,12 @@ use crate::hid_keymap::NxEventRecord;
 use crate::shmem_wire::{set_iographics_port_wake_hook, wake_iographics_notification_port};
 use crate::wire::{IoGBounds, SharedPageBuffer};
 
+/// Minimum interval (`22 ms`, ~`45.5 Hz`, safely above macOS 15.2 `WindowServer`'s `16.67 ms`
+/// frame-coalescing window) between continuous pointer-motion `K_IOHID_EVENT_NOTIFY_ID` Mach
+/// wakeups so high-rate `125–500 Hz` hardware tablet/mouse streams never starve `CGXUpdateDisplay()`
+/// while keeping `EvGlobals` cursor coordinates live at `500 Hz` and click/start latency at `0 ms`.
+pub(super) const HID_MOVE_NOTIFY_MIN_INTERVAL_NS: u64 = 22_000_000;
+
 pub(super) struct HidNotifyEntry {
     pub(super) client_id: u64,
     pub(super) notify_type: u32,
@@ -42,6 +48,8 @@ pub(super) struct HidState {
     pub(super) abs_max_y: i32,
     pub(super) total_enqueued: u64,
     pub(super) last_push_coalesced: bool,
+    pub(super) last_move_notify_ns: u64,
+    pub(super) pending_move_notify: bool,
     pub(super) notify_ports: Vec<HidNotifyEntry>,
     pub(super) params: BTreeMap<String, OsValue>,
 }
@@ -94,6 +102,8 @@ impl HidState {
             abs_max_y: HID_DEFAULT_ABS_MAX,
             total_enqueued: 0,
             last_push_coalesced: false,
+            last_move_notify_ns: 0,
+            pending_move_notify: false,
             notify_ports: Vec::new(),
             params,
         };
@@ -282,6 +292,34 @@ impl HidState {
         self.push_nx_raw_slot(rec.encode());
     }
 
+    /// Enqueues a pointer motion event (`NX_MOUSEMOVED` / `NX_LMOUSEDRAGGED` / `NX_RMOUSEDRAGGED`),
+    /// coalescing in-place into the unread tail slot when the previous unread event is an identical
+    /// pointer motion type so fast mouse sweeps never accumulate stale rubber-banding lag.
+    pub(super) fn push_nx_move_coalesced(&mut self, rec: NxEventRecord) {
+        self.adopt_ring3_head();
+        if self.head != self.tail {
+            let prev_idx =
+                ((self.tail as usize) + EV_GLOBALS_RING_CAPACITY - 1) % EV_GLOBALS_RING_CAPACITY;
+            let off = EV_GLOBALS_HEADER_SIZE + prev_idx * NX_EQ_ELEMENT_SIZE;
+            if let Some(prev_type) = self.ev_globals.read_u32(off + NX_EQ_OFF_TYPE) {
+                if prev_type == rec.ev_type {
+                    let next_idx = ((prev_idx + 1) % EV_GLOBALS_RING_CAPACITY) as i32;
+                    let mut slot_bytes = rec.encode();
+                    slot_bytes[NX_EQ_OFF_NEXT..NX_EQ_OFF_NEXT + 4]
+                        .copy_from_slice(&next_idx.to_le_bytes());
+                    slot_bytes[NX_EQ_OFF_SEMA..NX_EQ_OFF_SEMA + 4]
+                        .copy_from_slice(&0i32.to_le_bytes());
+                    self.ev_globals.write_bytes(off, &slot_bytes);
+                    self.last_push_coalesced = false;
+                    self.total_enqueued = self.total_enqueued.saturating_add(1);
+                    self.sync_header();
+                    return;
+                }
+            }
+        }
+        self.push_nx_raw_slot(rec.encode());
+    }
+
     pub(super) fn pop_nx_event(&mut self) -> Option<NxEventRecord> {
         self.adopt_ring3_head();
         if self.head == self.tail {
@@ -327,6 +365,26 @@ pub(super) fn dispatch_hid_wakeups(ports: Vec<(Arc<IpcPort>, u32, u64)>) {
             local_port: PortName::NULL,
             payload,
         });
+        wake_iographics_notification_port(&port);
+    }
+}
+
+/// Coalesced wakeup for continuous hardware pointer motion (`XNU evMsgPending` semantics):
+/// enqueues at most one pending `K_IOHID_EVENT_NOTIFY_ID` message per port so rapid mouse sweeps
+/// never flood `WindowServer`'s HID event port and starve display compositing until motion stops.
+pub(super) fn dispatch_hid_move_wakeups_coalesced(ports: Vec<(Arc<IpcPort>, u32, u64)>) {
+    for (port, _ntype, refcon) in ports {
+        if port.pending_messages() == 0 {
+            let mut payload = Vec::with_capacity(8);
+            payload.extend_from_slice(&refcon.to_le_bytes());
+            let _ = port.enqueue_message(MachMessage {
+                msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
+                msgh_id: K_IOHID_EVENT_NOTIFY_ID,
+                remote_port: PortName::NULL,
+                local_port: PortName::NULL,
+                payload,
+            });
+        }
         wake_iographics_notification_port(&port);
     }
 }

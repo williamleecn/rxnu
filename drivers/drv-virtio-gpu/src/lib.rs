@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod consts;
+pub mod dirty_rect;
 pub mod edid;
 pub mod hw;
 pub mod iographics_bridge;
@@ -15,10 +16,11 @@ pub mod iosurface_legacy;
 pub mod pci_driver;
 
 pub use consts::*;
+pub use dirty_rect::{diff_vram_words_dirty_rect, diff_vram_words_dirty_rects, DirtyBandAccumulator};
 pub use hw::{VirtioGpuController, VirtioGpuDriver, VirtioGpuTelemetry};
 pub use iographics_bridge::{
-    register_virtio_iographics_stack, PublishedVirtioGraphics, VirtioAcceleratorBackend,
-    VirtioFramebufferBackend,
+    register_virtio_framebuffer_primary, register_virtio_iographics_stack, PublishedVirtioGraphics,
+    VirtioAcceleratorBackend, VirtioFramebufferBackend,
 };
 pub use iosurface_legacy::{
     register_iosurface_root, register_iosurface_root_with_service, IoSurfaceRootService,
@@ -187,6 +189,32 @@ pub fn synthesize_arrow_cursor_64x64_bgra() -> Vec<u8> {
         }
     }
     buf
+}
+
+/// Packs an arbitrary `width x height` `B8G8R8A8` cursor bitmap into a transparent-padded
+/// `64x64` (`16,384`-byte) VirtIO-GPU hardware cursor buffer. Falls back to the synthesized
+/// arrow cursor when `width == 0`, `height == 0`, or `bgra_pixels` is empty.
+pub fn pack_cursor_64x64_bgra(width: u32, height: u32, bgra_pixels: &[u8]) -> Vec<u8> {
+    if width == 0 || height == 0 || bgra_pixels.is_empty() {
+        return synthesize_arrow_cursor_64x64_bgra();
+    }
+    let mut out = vec![0u8; VIRTIO_GPU_CURSOR_BYTES];
+    let src_stride = (width as usize).saturating_mul(4);
+    let copy_w = (width as usize).min(VIRTIO_GPU_CURSOR_WIDTH as usize);
+    let copy_h = (height as usize).min(VIRTIO_GPU_CURSOR_HEIGHT as usize);
+    let copy_row_bytes = copy_w.saturating_mul(4);
+    let dst_stride = (VIRTIO_GPU_CURSOR_WIDTH as usize) * 4;
+    for row in 0..copy_h {
+        let src_start = row.saturating_mul(src_stride);
+        if src_start >= bgra_pixels.len() {
+            break;
+        }
+        let avail = (bgra_pixels.len() - src_start).min(copy_row_bytes);
+        let dst_start = row * dst_stride;
+        out[dst_start..dst_start + avail]
+            .copy_from_slice(&bgra_pixels[src_start..src_start + avail]);
+    }
+    out
 }
 
 /// Encodes `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` (`24` bytes).

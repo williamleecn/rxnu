@@ -567,7 +567,7 @@ pub fn pump_hw_network_io() {
     }
     let now_ns = rxnu_hal::time::monotonic_ns();
     let prev_ns = LAST_HID_POLL_NS.load(Ordering::Relaxed);
-    if now_ns >= prev_ns.saturating_add(1_000_000)
+    if now_ns >= prev_ns.saturating_add(2_000_000)
         && LAST_HID_POLL_NS
             .compare_exchange(prev_ns, now_ns, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()

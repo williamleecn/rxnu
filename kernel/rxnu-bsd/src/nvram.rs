@@ -433,6 +433,19 @@ pub fn set_kernel_nvram_data(key: &str, data: &[u8]) {
     });
 }
 
+/// Reads a string/data NVRAM variable (`boot-args`, etc.) from `IODTNVRAM` (`/options`).
+pub fn get_kernel_nvram_string(key: &str) -> Option<String> {
+    let norm = normalize_nvram_key(key);
+    with_nvram_state(|st| match st.vars.get(&norm) {
+        Some(OsValue::Str(s)) | Some(OsValue::Symbol(s)) => Some(s.clone()),
+        Some(OsValue::Data(d)) => {
+            let trimmed = d.split(|&b| b == 0).next().unwrap_or(d);
+            core::str::from_utf8(trimmed).ok().map(String::from)
+        }
+        _ => None,
+    })
+}
+
 /// Registers (or clears) the persistent cold-disk NVRAM flush hook (`8192`-byte `RXNV` image).
 pub fn register_nvram_persist_hook(hook: Option<NvramPersistHookFn>) {
     with_nvram_state(|st| {

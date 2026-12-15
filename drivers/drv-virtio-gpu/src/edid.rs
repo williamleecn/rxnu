@@ -324,8 +324,8 @@ pub fn synthesize_vesa_edid_128(pref_width: u32, pref_height: u32) -> [u8; VESA_
 }
 
 /// Coalesces adjacent 4 KiB page addresses (`addr[i+1] == addr[i] + page_size`) into compact
-/// `(start_addr, total_bytes)` runs so full-HD `IOSurface` buffers attach in `<= 240` descriptors
-/// even when VT-d IOVA is bypassed (e.g., macOS `-accel hvf`).
+/// `(start_addr, total_bytes)` runs without truncating any backing pages so full-resolution
+/// `IOSurface` buffers attach completely even when fragmented under `iommu_platform=off`.
 pub fn coalesce_sg_page_runs(page_addrs: &[u64], page_size: u32) -> Vec<(u64, u32)> {
     let mut runs: Vec<(u64, u32)> = Vec::new();
     let psz = page_size as u64;
@@ -339,9 +339,6 @@ pub fn coalesce_sg_page_runs(page_addrs: &[u64], page_size: u32) -> Vec<(u64, u3
             }
         }
         runs.push((pa, page_size));
-    }
-    if runs.len() > 240 {
-        runs.truncate(240);
     }
     runs
 }

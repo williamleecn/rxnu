@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "100% Safe Rust (#![forbid(unsafe_code)]) BSD/POSIX subsystem, Commpage, VFS+APFS, Sockets, HID, kqueue/kevent_qos, Mach-O/dyld & posix_spawn"
 
+[features]
+default = []
+no-cs-verify = []
+
 [dependencies]
 drv-hid-input = { path = "../../drivers/drv-hid-input" }
 rio-kit = { path = "../rio-kit" }

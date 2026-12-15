@@ -213,9 +213,10 @@ def main() -> None:
     ap.add_argument("--out", default="", help="Output RXNUTD01 disk image path")
     ap.add_argument("--force-build", action="store_true")
     ap.add_argument("--enable-gui", action="store_true", help="Pack rxnu_gui_mode sentinel for WindowServer -> Recovery Springboard GUI boot")
+    ap.add_argument("--no-cs-verify", action="store_true", help="Pack rxnu_no_cs_verify sentinel to bypass SHA-256 code-signature verification at boot (fast dev mode)")
     args = ap.parse_args()
 
-    if args.ensure_core or args.enable_gui:
+    if args.ensure_core or args.enable_gui or args.no_cs_verify:
         ensure_built(CORE_DARWIN_TOOLS, force=args.force_build)
 
     if args.profile == "none" or not args.out:
@@ -246,7 +247,11 @@ def main() -> None:
                 selected.append(item)
 
     built_entries = ensure_built(selected, force=args.force_build)
-    extra = [("rxnu_gui_mode", (RKEXT_BUILD_DIR / "sandbox_exec.macho").read_bytes())] if args.enable_gui else []
+    extra = []
+    if args.enable_gui:
+        extra.append(("rxnu_gui_mode", (RKEXT_BUILD_DIR / "sandbox_exec.macho").read_bytes()))
+    if args.no_cs_verify:
+        extra.append(("rxnu_no_cs_verify", (RKEXT_BUILD_DIR / "sandbox_exec.macho").read_bytes()))
     count, total_bytes = write_rxtd_image(Path(args.out), built_entries, extra_blobs=extra)
     print(
         f"[RXNUTD01] Packed {count} test tools ({total_bytes // 1024} KiB payload) -> {args.out}"

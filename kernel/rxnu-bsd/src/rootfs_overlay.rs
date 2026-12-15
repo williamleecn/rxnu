@@ -276,7 +276,9 @@ pub fn apply_rxnu_overlay_partition(
                 });
                 let perm = if mode == 0 { 0o100755 } else { 0o100000 | (mode & 0o7777) };
                 let _ = vfs.insert_file_with_mode(path, perm, stub.clone());
-                let _ = crate::amfi::verify_and_cache_macho_path(vfs, path);
+                if !crate::codesign::is_cs_crypto_verify_disabled() {
+                    let _ = crate::amfi::verify_and_cache_macho_path(vfs, path);
+                }
                 stats.exit0_stubs += 1;
             }
             ENTRY_KIND_SYMLINK => {
@@ -312,7 +314,7 @@ pub fn apply_rxnu_overlay_partition(
                     stats.lazy_files += 1;
                     stats.lazy_logical_bytes = stats.lazy_logical_bytes.saturating_add(data_len);
                 }
-                if (flags & FLAG_VERIFY_AMFI) != 0 {
+                if (flags & FLAG_VERIFY_AMFI) != 0 && !crate::codesign::is_cs_crypto_verify_disabled() {
                     let _ = crate::amfi::verify_and_cache_macho_path(vfs, path);
                 }
             }

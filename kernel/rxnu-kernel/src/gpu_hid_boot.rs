@@ -8,7 +8,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use bus_pcie::PciBus;
 use drv_hid_input::{HidEventQueue, VirtioHidDriver};
-use drv_virtio_gpu::iographics_bridge::register_virtio_iographics_stack;
+use drv_iographics::IoGBounds;
+use drv_virtio_gpu::iographics_bridge::register_virtio_framebuffer_primary;
 use drv_virtio_gpu::{IoSurfaceRootService, VirtioGpuController, VirtioGpuDriver};
 use drv_virtio_rng::{VirtioRngDevice, VirtioRngDriver, VIRTIO_RNG_CHUNK_BYTES};
 use rio_kit::{BusManager, IoRegistry};
@@ -218,13 +219,26 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
             );
 
             if gfx.gop_tree.is_none() {
-                let _virtio_gfx = register_virtio_iographics_stack(
+                gfx.hid_system.set_cursor_bounds(IoGBounds {
+                    minx: 0,
+                    maxx: tel.display_width.min(i16::MAX as u32) as i16,
+                    miny: 0,
+                    maxy: tel.display_height.min(i16::MAX as u32) as i16,
+                });
+                let virtio_fb = register_virtio_framebuffer_primary(
                     registry,
                     registry.root(),
                     iosurface_svc.clone(),
                     Some(Arc::clone(&gpu)),
-                    1,
+                    0,
                     Some(&gfx.wrangler),
+                );
+                let vram_kib = virtio_fb.fb_service.backend().vram_size_bytes() / 1024;
+                kprintln!(
+                    "[pid 0: kernel_task] IOGraphics VirtIO-GPU 2D primary online: AppleVirtIOFramebuffer@0 {}x{}x32bpp VRAM={} KiB (hw-cursor + dirty-rect VBL ready)",
+                    tel.display_width,
+                    tel.display_height,
+                    vram_kib
                 );
             }
             let parsed_edid = gpu.parsed_edid();
