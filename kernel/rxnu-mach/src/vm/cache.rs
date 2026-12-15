@@ -159,6 +159,19 @@ impl VmPmapMode {
         }
     }
 
+    pub(crate) fn map_4k_slice(
+        &self,
+        start_vaddr: u64,
+        phys_addrs: &[u64],
+        perms: PagePerms,
+    ) -> Result<(), HalError> {
+        match self {
+            Self::HostSimulated => Ok(()),
+            Self::SharedKernelPmap => KERNEL_PMAP.map_4k_slice(start_vaddr, phys_addrs, perms),
+            Self::IsolatedCr3(up) => up.map_4k_slice(start_vaddr, phys_addrs, perms),
+        }
+    }
+
     pub(super) fn set_perms_4k_no_shootdown(
         &self,
         vaddr: u64,
@@ -218,17 +231,23 @@ pub struct SharedCowFrame {
 }
 
 impl SharedCowFrame {
+    /// Allocates a physical frame (already zeroed by `alloc_frame()`) and copies `init_bytes`
+    /// without redundant 4 KiB heap allocation or double zero-filling trailing bytes.
     pub fn alloc_with_data(init_bytes: &[u8]) -> Result<Arc<Self>, KernReturn> {
         if init_bytes.len() > PAGE_SIZE {
             return Err(KernReturn::InvalidArgument);
         }
         let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
         let pa = frame.phys_addr();
-        let mut page = vec![0u8; PAGE_SIZE];
-        page[..init_bytes.len()].copy_from_slice(init_bytes);
-        KERNEL_PMAP
-            .copy_to_mapped_vaddr(rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa, &page)
-            .map_err(|_| KernReturn::Failure)?;
+        if !init_bytes.is_empty() && rxnu_hal::mm::copy_to_phys(pa, init_bytes).is_err() {
+            if KERNEL_PMAP
+                .copy_to_mapped_vaddr(rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa, init_bytes)
+                .is_err()
+            {
+                dealloc_frame(frame);
+                return Err(KernReturn::Failure);
+            }
+        }
         Ok(Arc::new(Self { frame: Some(frame) }))
     }
 
@@ -414,11 +433,14 @@ pub(crate) fn fetch_or_populate_hw_page_cache(
     }
 
     // Perform backing file / streaming APFS read OUTSIDE the global page-cache spinlock!
-    let mut page_buf = vec![0u8; PAGE_SIZE];
-    if valid_bytes > 0 {
-        let _ = source.read_at(file_page_offset, &mut page_buf[..valid_bytes])?;
-    }
-    let new_frame = SharedCowFrame::alloc_with_data(&page_buf)?;
+    let new_frame = if valid_bytes == 0 {
+        SharedCowFrame::alloc_with_data(&[])?
+    } else {
+        let clamped = valid_bytes.min(PAGE_SIZE);
+        let mut page_buf = [0u8; PAGE_SIZE];
+        let n = source.read_at(file_page_offset, &mut page_buf[..clamped])?;
+        SharedCowFrame::alloc_with_data(&page_buf[..n.min(clamped)])?
+    };
 
     if cid != 0 {
         let mut g = GLOBAL_FILE_PAGE_CACHE.lock();

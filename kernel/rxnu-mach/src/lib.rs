@@ -246,6 +246,7 @@ pub struct IpcPort {
     pub(crate) dead_name_watchers: IrqSpinLock<Vec<(u32, Arc<IpcPort>, PortName)>>,
     pub(crate) send_possible_watchers: IrqSpinLock<Vec<(u32, Arc<IpcPort>, PortName)>>,
     pub(crate) port_destroyed_notify: IrqSpinLock<Option<Arc<IpcPort>>>,
+    pub(crate) receiver_pid: AtomicU32,
     pub(crate) is_mk_timer: AtomicBool,
     pub(crate) mk_timer_deadline_ns: AtomicU64,
 }
@@ -265,6 +266,7 @@ impl IpcPort {
             dead_name_watchers: IrqSpinLock::new(Vec::new()),
             send_possible_watchers: IrqSpinLock::new(Vec::new()),
             port_destroyed_notify: IrqSpinLock::new(None),
+            receiver_pid: AtomicU32::new(0),
             is_mk_timer: AtomicBool::new(false),
             mk_timer_deadline_ns: AtomicU64::new(0),
         })
@@ -429,6 +431,7 @@ impl IpcSpace {
 
     pub fn allocate_receive_port(&mut self) -> PortName {
         let port = IpcPort::new_message_queue();
+        port.set_receiver_pid(self.task_pid);
         self.alloc_slot(PortEntry {
             port,
             send_urefs: 0,
@@ -877,6 +880,7 @@ impl IpcSpace {
             return Err(KernReturn::InvalidRight);
         }
         let port = Arc::clone(&entry.port);
+        port.set_receiver_pid(0);
         entry.has_receive = false;
         if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.is_port_set {
             slot.entry = None;
@@ -932,6 +936,7 @@ impl IpcSpace {
     }
 
     pub(crate) fn adopt_inflight_receive(&mut self, port: Arc<IpcPort>) -> PortName {
+        port.set_receiver_pid(self.task_pid);
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(ref mut e) = slot.entry {
                 if !e.is_port_set && e.port.kuid() == port.kuid() {

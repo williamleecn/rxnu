@@ -24,6 +24,11 @@ use rxnu_mach::{IpcPort, KernelObject, PortName};
 /// Maximum concurrent + parked `wqthread` worker slots allocated per process.
 const MAX_ACTIVE_WORKQ_SLOTS_PER_PROC: usize = 64;
 
+#[inline]
+fn pid_matches_slice(pid: u32, pids: &[u32]) -> bool {
+    pid != 0 && pids.iter().any(|&p| p == pid)
+}
+
 struct PidSeenSet {
     low_bits: [u64; 8],
     high_overflow: Vec<u32>,
@@ -622,14 +627,19 @@ impl SchedulerInner {
         })
     }
 
-    fn pump_workqueues_filtered(&mut self, filter_pids: Option<(u32, u32)>) -> usize {
+    fn pump_workqueues_filtered(&mut self, filter_pids: Option<&[u32]>) -> usize {
+        if let Some(allowed) = filter_pids {
+            if !allowed.iter().any(|&p| p != 0) {
+                return 0;
+            }
+        }
         let now_ns = super::monotonic_ns();
         let mut seen = PidSeenSet::new();
         let mut procs: Vec<Arc<BsdProcess>> = Vec::new();
         for t in &self.tasks {
             let pid = t.proc.pid;
-            if let Some((p0, p1)) = filter_pids {
-                if pid != p0 && pid != p1 {
+            if let Some(allowed) = filter_pids {
+                if !pid_matches_slice(pid, allowed) {
                     continue;
                 }
             }
@@ -646,8 +656,8 @@ impl SchedulerInner {
         }
         let mut total = 0usize;
         for t in &mut self.tasks {
-            if let Some((p0, p1)) = filter_pids {
-                if t.proc.pid != p0 && t.proc.pid != p1 {
+            if let Some(allowed) = filter_pids {
+                if !pid_matches_slice(t.proc.pid, allowed) {
                     continue;
                 }
             }
@@ -672,10 +682,14 @@ impl SchedulerInner {
         total
     }
 
-    /// Pumps workqueues for a targeted destination PID (and caller PID if distinct).
-    pub fn pump_targeted_workqueues(&mut self, dst_pid: u32, caller_pid: u32) -> usize {
-        let filter = (dst_pid != 0).then_some((dst_pid, caller_pid));
-        self.pump_workqueues_filtered(filter)
+    /// Pumps workqueues for a targeted slice of PIDs (ignoring `0`s and deduplicating).
+    pub(crate) fn pump_targeted_workqueues_slice(&mut self, pids: &[u32]) -> usize {
+        self.pump_workqueues_filtered(Some(pids))
+    }
+
+    /// Pumps workqueues for a targeted pair of PIDs (`0` entries ignored).
+    pub fn pump_targeted_workqueues(&mut self, pid_a: u32, pid_b: u32) -> usize {
+        self.pump_targeted_workqueues_slice(&[pid_a, pid_b])
     }
 
     /// Pumps workqueues across all live native `libdispatch` processes with ready events.
@@ -823,7 +837,7 @@ impl SchedulerInner {
                 // Park this worker thread! Never return `0` to `__workq_kernreturn` user callsite!
                 self.tasks[cur].state = SchedProcState::ParkedWorkq;
                 self.tasks[cur].io_wait_deadline_ns = None;
-                let _ = self.pump_all_workqueues();
+                let _ = self.pump_process_workqueues(proc);
                 if matches!(self.tasks[cur].state, SchedProcState::Ready)
                     && !self.tasks[cur].proc.task.is_suspended()
                 {

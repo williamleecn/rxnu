@@ -360,12 +360,12 @@ impl IoResourcesService {
         })
     }
 
-    fn set_resource(&self, key: &str, val: OsValue) {
+    pub fn set_resource(&self, key: &str, val: OsValue) {
         self.resources.lock().insert(key.to_string());
         self.props.lock().insert(key.to_string(), val);
     }
 
-    fn get_resource(&self, key: &str) -> Option<OsValue> {
+    pub fn get_resource(&self, key: &str) -> Option<OsValue> {
         self.props.lock().get(key).cloned()
     }
 }
@@ -380,9 +380,8 @@ impl ServiceInstance for IoResourcesService {
     }
 
     fn export_properties(&self, out: &mut PropMap) {
-        let g = self.props.lock();
-        for (k, v) in g.iter() {
-            out.insert(k, v.clone());
+        for (k, v) in self.props.lock().iter() {
+            out.insert(k.as_str(), v.clone());
         }
     }
 
@@ -390,21 +389,27 @@ impl ServiceInstance for IoResourcesService {
         let OsValue::Dict(entries) = props else {
             return Err(KernReturn::IoBadArgument);
         };
-        let mut r_set = self.resources.lock();
-        let mut p_map = self.props.lock();
+        let mut r = self.resources.lock();
+        let mut p = self.props.lock();
         for (k, v) in entries {
-            r_set.insert(k.clone());
-            p_map.insert(k.clone(), v.clone());
+            r.insert(k.clone());
+            p.insert(k.clone(), v.clone());
         }
         Ok(())
     }
 }
 
+/// Thread-safe cursor over a snapshot of matching `RegistryEntry` items (`io_iterator_t`),
+/// supporting hierarchical `io_registry_iterator_enter_entry` / `exit_entry` traversal.
 pub struct RegistryIterator {
+    state: IrqSpinLock<RegistryIteratorState>,
+}
+
+struct RegistryIteratorState {
     initial_items: Vec<Arc<RegistryEntry>>,
     recursive: bool,
-    frames: IrqSpinLock<Vec<(Vec<Arc<RegistryEntry>>, usize)>>,
-    last_returned: IrqSpinLock<Option<Arc<RegistryEntry>>>,
+    stack: Vec<(Vec<Arc<RegistryEntry>>, usize)>,
+    last_yielded: Option<Arc<RegistryEntry>>,
 }
 
 impl RegistryIterator {
@@ -413,47 +418,58 @@ impl RegistryIterator {
     }
 
     pub fn new_tree(items: Vec<Arc<RegistryEntry>>, recursive: bool) -> Arc<Self> {
+        let initial = items.clone();
         Arc::new(Self {
-            initial_items: items.clone(),
-            recursive,
-            frames: IrqSpinLock::new(alloc::vec![(items, 0)]),
-            last_returned: IrqSpinLock::new(None),
+            state: IrqSpinLock::new(RegistryIteratorState {
+                initial_items: initial,
+                recursive,
+                stack: alloc::vec![(items, 0)],
+                last_yielded: None,
+            }),
         })
     }
 
     pub fn next(&self) -> Option<Arc<RegistryEntry>> {
-        let mut stack = self.frames.lock();
+        let mut st = self.state.lock();
         loop {
-            let top = stack.last_mut()?;
-            if top.1 < top.0.len() {
-                let item = Arc::clone(&top.0[top.1]);
+            let (items_len, cur_idx) = {
+                let top = st.stack.last()?;
+                (top.0.len(), top.1)
+            };
+            if cur_idx < items_len {
+                let top = st.stack.last_mut()?;
+                let item = Arc::clone(&top.0[cur_idx]);
                 top.1 += 1;
-                if self.recursive {
-                    let kids = item.children();
-                    if !kids.is_empty() {
-                        stack.push((kids, 0));
+                if st.recursive {
+                    let ch = item.children();
+                    if !ch.is_empty() {
+                        st.stack.push((ch, 0));
                     }
                 }
-                *self.last_returned.lock() = Some(Arc::clone(&item));
+                st.last_yielded = Some(Arc::clone(&item));
                 return Some(item);
             }
-            if !self.recursive || stack.len() <= 1 {
+            if st.recursive && st.stack.len() > 1 {
+                st.stack.pop();
+            } else {
                 return None;
             }
-            let _ = stack.pop();
         }
     }
 
     pub fn enter_entry(&self) {
-        if let Some(last) = self.last_returned.lock().clone() {
-            self.frames.lock().push((last.children(), 0));
+        let mut st = self.state.lock();
+        if let Some(ref last) = st.last_yielded {
+            let children = last.children();
+            st.stack.push((children, 0));
         }
     }
 
     pub fn exit_entry(&self) -> bool {
-        let mut stack = self.frames.lock();
-        if stack.len() > 1 {
-            let _ = stack.pop();
+        let mut st = self.state.lock();
+        if st.stack.len() > 1 {
+            st.stack.pop();
+            st.last_yielded = None;
             true
         } else {
             false
@@ -461,22 +477,28 @@ impl RegistryIterator {
     }
 
     pub fn reset(&self) {
-        let mut stack = self.frames.lock();
-        stack.clear();
-        stack.push((self.initial_items.clone(), 0));
-        *self.last_returned.lock() = None;
+        let mut st = self.state.lock();
+        let init = st.initial_items.clone();
+        st.stack.clear();
+        st.stack.push((init, 0));
+        st.last_yielded = None;
     }
 
     pub fn len(&self) -> usize {
-        self.initial_items.len()
+        self.state
+            .lock()
+            .stack
+            .first()
+            .map(|(v, _)| v.len())
+            .unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.initial_items.is_empty()
+        self.len() == 0
     }
 
-    pub fn into_iterator_port(self: &Arc<Self>) -> Arc<IpcPort> {
-        IpcPort::new_kobject(KernelObject::IoIterator(Arc::clone(self) as Arc<dyn KObjectOps>))
+    pub fn into_iterator_port(self: Arc<Self>) -> Arc<IpcPort> {
+        IpcPort::new_kobject(KernelObject::IoIterator(self))
     }
 }
 
@@ -501,9 +523,7 @@ pub struct IoRegistry {
 
 impl IoRegistry {
     fn build_inner() -> Self {
-        let mut props = PropMap::new();
-        props.insert("IOKitBuildVersion", OsValue::string("RXNU-Rust-0.3.0"));
-        let root = RegistryEntry::new("Root", "IORegistryEntry", props);
+        let root = RegistryEntry::new("Root", "IORegistryEntry", PropMap::new());
         let resources = Arc::new(IrqSpinLock::new(BTreeSet::new()));
         let io_resources_svc = IoResourcesService::new(Arc::clone(&resources));
         let io_resources_entry = root.publish_named_child(
@@ -615,6 +635,37 @@ fn collect_matches_dfs(
     }
 }
 
+/// Compares a candidate `IORegistry` property value against a matching criterion using XNU IOKit
+/// `OSObject::isEqualTo` / `IOService::passiveMatch` semantics:
+/// - Width-agnostic `Number` comparison (`u32` == `u64` when numeric values match),
+/// - `Str` == `Symbol` equivalence (`OSString` vs `OSSymbol`),
+/// - Recursive subset `Dict` matching (every key in `match_val` exists in `prop_val` and matches).
+pub fn os_value_matches(prop_val: &OsValue, match_val: &OsValue) -> bool {
+    match (prop_val, match_val) {
+        (OsValue::Number { value: a, .. }, OsValue::Number { value: b, .. }) => a == b,
+        (OsValue::Str(a) | OsValue::Symbol(a), OsValue::Str(b) | OsValue::Symbol(b)) => a == b,
+        (OsValue::Dict(target), OsValue::Dict(sub)) => sub.iter().all(|(sk, sv)| {
+            target
+                .iter()
+                .find(|(tk, _)| tk == sk)
+                .is_some_and(|(_, tv)| os_value_matches(tv, sv))
+        }),
+        (OsValue::Array(pa), OsValue::Array(ma)) | (OsValue::Set(pa), OsValue::Set(ma)) => {
+            pa.len() == ma.len()
+                && pa
+                    .iter()
+                    .zip(ma.iter())
+                    .all(|(p_it, m_it)| os_value_matches(p_it, m_it))
+        }
+        _ => prop_val == match_val,
+    }
+}
+
+fn entry_matches_dict_props(props: &PropMap, sub: &[(String, OsValue)]) -> bool {
+    sub.iter()
+        .all(|(sk, sv)| props.get(sk).is_some_and(|pv| os_value_matches(pv, sv)))
+}
+
 fn entry_matches_dict(node: &RegistryEntry, matching: &OsValue) -> bool {
     let OsValue::Dict(criteria) = matching else {
         return false;
@@ -667,17 +718,19 @@ fn entry_matches_dict(node: &RegistryEntry, matching: &OsValue) -> bool {
                 }
             }
             "IOPropertyMatch" => {
-                let OsValue::Dict(sub) = v else {
-                    return false;
+                let matched = match v {
+                    OsValue::Dict(sub) => entry_matches_dict_props(&props, sub),
+                    OsValue::Array(items) => items.iter().any(|item| {
+                        matches!(item, OsValue::Dict(sub) if entry_matches_dict_props(&props, sub))
+                    }),
+                    _ => false,
                 };
-                for (sk, sv) in sub {
-                    if props.get(sk) != Some(sv) {
-                        return false;
-                    }
+                if !matched {
+                    return false;
                 }
             }
             _ => {
-                if props.get(k) != Some(v) {
+                if !props.get(k).is_some_and(|pv| os_value_matches(pv, v)) {
                     return false;
                 }
             }

@@ -7,13 +7,13 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::wire::{mach_msgh_bits, MACH_MSG_TYPE_COPY_SEND};
 use rxnu_mach::{IpcPort, MachMessage, PortName};
 use rxnu_osserialize::OsValue;
 
 use crate::consts::*;
 use crate::hid_keymap::NxEventRecord;
+use crate::shmem_wire::{set_iographics_port_wake_hook, wake_iographics_notification_port};
 use crate::wire::{IoGBounds, SharedPageBuffer};
 
 pub(super) struct HidNotifyEntry {
@@ -41,6 +41,7 @@ pub(super) struct HidState {
     pub(super) abs_max_x: i32,
     pub(super) abs_max_y: i32,
     pub(super) total_enqueued: u64,
+    pub(super) last_push_coalesced: bool,
     pub(super) notify_ports: Vec<HidNotifyEntry>,
     pub(super) params: BTreeMap<String, OsValue>,
 }
@@ -92,6 +93,7 @@ impl HidState {
             abs_max_x: HID_DEFAULT_ABS_MAX,
             abs_max_y: HID_DEFAULT_ABS_MAX,
             total_enqueued: 0,
+            last_push_coalesced: false,
             notify_ports: Vec::new(),
             params,
         };
@@ -170,8 +172,97 @@ impl HidState {
         }
     }
 
+    fn try_coalesce_tail_move(&mut self, slot_bytes: &[u8; NX_EQ_ELEMENT_SIZE]) -> bool {
+        let ev_type = u32::from_le_bytes([
+            slot_bytes[NX_EQ_OFF_TYPE],
+            slot_bytes[NX_EQ_OFF_TYPE + 1],
+            slot_bytes[NX_EQ_OFF_TYPE + 2],
+            slot_bytes[NX_EQ_OFF_TYPE + 3],
+        ]);
+        if !matches!(ev_type, NX_MOUSEMOVED | NX_LMOUSEDRAGGED | NX_RMOUSEDRAGGED) {
+            return false;
+        }
+        let flags = u32::from_le_bytes([
+            slot_bytes[NX_EQ_OFF_FLAGS],
+            slot_bytes[NX_EQ_OFF_FLAGS + 1],
+            slot_bytes[NX_EQ_OFF_FLAGS + 2],
+            slot_bytes[NX_EQ_OFF_FLAGS + 3],
+        ]);
+        if (flags & NX_NONCOALSESCEDMASK) != 0 {
+            return false;
+        }
+        if self
+            .ev_globals
+            .read_u32(EV_GLOBALS_OFF_DONT_WANT_COALESCE)
+            .unwrap_or(0)
+            != 0
+        {
+            return false;
+        }
+        let head_idx = (self.head as usize) % EV_GLOBALS_RING_CAPACITY;
+        let tail_idx = (self.tail as usize) % EV_GLOBALS_RING_CAPACITY;
+        let used = (tail_idx + EV_GLOBALS_RING_CAPACITY - head_idx) % EV_GLOBALS_RING_CAPACITY;
+        if used == 0 {
+            return false;
+        }
+        let moved_mask = self
+            .ev_globals
+            .read_u32(EV_GLOBALS_OFF_MOVED_MASK)
+            .unwrap_or(0);
+        if (moved_mask & (1u32 << ev_type)) == 0 && used < 8 {
+            return false;
+        }
+        let prev_idx = (tail_idx + EV_GLOBALS_RING_CAPACITY - 1) % EV_GLOBALS_RING_CAPACITY;
+        let prev_off = EV_GLOBALS_HEADER_SIZE + prev_idx * NX_EQ_ELEMENT_SIZE;
+        let prev_sema = self.ev_globals.read_i32(prev_off + NX_EQ_OFF_SEMA).unwrap_or(1);
+        let prev_type = self
+            .ev_globals
+            .read_u32(prev_off + NX_EQ_OFF_TYPE)
+            .unwrap_or(NX_NULLEVENT);
+        let prev_flags = self
+            .ev_globals
+            .read_u32(prev_off + NX_EQ_OFF_FLAGS)
+            .unwrap_or(0);
+        if prev_sema != 0 || prev_type != ev_type || prev_flags != flags {
+            return false;
+        }
+
+        // Update `(x, y)` and `timestamp_ns` (bytes `12..28`) and sum `(dx, dy)` in `data0` in-place.
+        self.ev_globals.write_bytes(
+            prev_off + NX_EQ_OFF_X,
+            &slot_bytes[NX_EQ_OFF_X..NX_EQ_OFF_TIMESTAMP_NS + 8],
+        );
+        let prev_d0 = self
+            .ev_globals
+            .read_u64(prev_off + NX_EQ_OFF_DATA0)
+            .unwrap_or(0);
+        let new_d0 = u64::from_le_bytes([
+            slot_bytes[NX_EQ_OFF_DATA0],
+            slot_bytes[NX_EQ_OFF_DATA0 + 1],
+            slot_bytes[NX_EQ_OFF_DATA0 + 2],
+            slot_bytes[NX_EQ_OFF_DATA0 + 3],
+            slot_bytes[NX_EQ_OFF_DATA0 + 4],
+            slot_bytes[NX_EQ_OFF_DATA0 + 5],
+            slot_bytes[NX_EQ_OFF_DATA0 + 6],
+            slot_bytes[NX_EQ_OFF_DATA0 + 7],
+        ]);
+        let sum_dx = ((prev_d0 as u32) as i32).saturating_add((new_d0 as u32) as i32) as u32 as u64;
+        let sum_dy = (((prev_d0 >> 32) as u32) as i32)
+            .saturating_add(((new_d0 >> 32) as u32) as i32) as u32 as u64;
+        self.ev_globals
+            .write_u64(prev_off + NX_EQ_OFF_DATA0, sum_dx | (sum_dy << 32));
+        self.e_num = self.e_num.wrapping_add(1).max(1);
+        self.sync_header();
+        true
+    }
+
     pub(super) fn push_nx_raw_slot(&mut self, mut slot_bytes: [u8; NX_EQ_ELEMENT_SIZE]) {
         self.adopt_ring3_head();
+        if self.try_coalesce_tail_move(&slot_bytes) {
+            self.last_push_coalesced = true;
+            return;
+        }
+        self.last_push_coalesced = false;
         let idx = (self.tail as usize) % EV_GLOBALS_RING_CAPACITY;
         let next_idx = ((idx + 1) % EV_GLOBALS_RING_CAPACITY) as i32;
         let off = EV_GLOBALS_HEADER_SIZE + idx * NX_EQ_ELEMENT_SIZE;
@@ -198,7 +289,10 @@ impl HidState {
         }
         let idx = (self.head as usize) % EV_GLOBALS_RING_CAPACITY;
         let off = EV_GLOBALS_HEADER_SIZE + idx * NX_EQ_ELEMENT_SIZE;
-        let raw = self.ev_globals.read_bytes_vec(off, NX_EQ_ELEMENT_SIZE)?;
+        let mut raw = [0u8; NX_EQ_ELEMENT_SIZE];
+        if !self.ev_globals.read_bytes_into(off, &mut raw) {
+            return None;
+        }
         let rec = NxEventRecord::decode(&raw)?;
         self.head = ((idx + 1) % EV_GLOBALS_RING_CAPACITY) as u32;
         self.sync_header();
@@ -206,21 +300,23 @@ impl HidState {
     }
 
     pub(super) fn notify_snapshot(&self) -> Vec<(Arc<IpcPort>, u32, u64)> {
-        self.notify_ports
-            .iter()
-            .map(|e| (Arc::clone(&e.port), e.notify_type, e.refcon))
-            .collect()
+        let mut out = Vec::with_capacity(self.notify_ports.len());
+        for e in &self.notify_ports {
+            if self.last_push_coalesced && e.port.pending_messages() >= 1 {
+                wake_iographics_notification_port(&e.port);
+                continue;
+            }
+            out.push((Arc::clone(&e.port), e.notify_type, e.refcon));
+        }
+        out
     }
 }
 
-static HID_PORT_WAKE_HOOK: IrqSpinLock<Option<fn(&Arc<IpcPort>)>> = IrqSpinLock::new(None);
-
 pub fn register_hid_port_wake_hook(hook: fn(&Arc<IpcPort>)) {
-    *HID_PORT_WAKE_HOOK.lock() = Some(hook);
+    set_iographics_port_wake_hook(hook);
 }
 
 pub(super) fn dispatch_hid_wakeups(ports: Vec<(Arc<IpcPort>, u32, u64)>) {
-    let wake_cb = *HID_PORT_WAKE_HOOK.lock();
     for (port, _ntype, refcon) in ports {
         let mut payload = Vec::with_capacity(8);
         payload.extend_from_slice(&refcon.to_le_bytes());
@@ -231,8 +327,6 @@ pub(super) fn dispatch_hid_wakeups(ports: Vec<(Arc<IpcPort>, u32, u64)>) {
             local_port: PortName::NULL,
             payload,
         });
-        if let Some(cb) = wake_cb {
-            cb(&port);
-        }
+        wake_iographics_notification_port(&port);
     }
 }

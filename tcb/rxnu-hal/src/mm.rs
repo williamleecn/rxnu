@@ -455,8 +455,11 @@ unsafe fn raw_map_4k_in_pml4(
     let pte_ptr = (PHYS_DIRECT_MAP_BASE + table_pa + (idxs[3] as u64) * 8) as *mut u64;
     let old_pte = *pte_ptr;
     *pte_ptr = (phys_addr & PTE_ADDR_MASK) | leaf_bits;
-    flush_tlb_page(vaddr);
-    Ok((old_pte & 1) != 0)
+    let was_present = (old_pte & 1) != 0;
+    if was_present {
+        flush_tlb_page(vaddr);
+    }
+    Ok(was_present)
 }
 
 unsafe fn raw_set_perms_4k_in_pml4(
@@ -604,6 +607,47 @@ unsafe fn raw_copy_to_pml4(pml4_pa: u64, vaddr: u64, src: &[u8]) -> Result<(), H
     Ok(())
 }
 
+
+/// Copies `dst.len()` bytes directly from physical address `phys_addr` via `PHYS_DIRECT_MAP_BASE`
+/// without page-table walks or spinlocks. Returns `Err(HalError::OutOfBounds)` if outside direct map.
+pub fn copy_from_phys(phys_addr: u64, dst: &mut [u8]) -> Result<(), HalError> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let end = phys_addr.checked_add(dst.len() as u64).ok_or(HalError::OutOfBounds)?;
+    if end > direct_map_limit() || direct_map_limit() == 0 {
+        return Err(HalError::OutOfBounds);
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (PHYS_DIRECT_MAP_BASE + phys_addr) as *const u8,
+            dst.as_mut_ptr(),
+            dst.len(),
+        );
+    }
+    Ok(())
+}
+
+/// Copies `src.len()` bytes directly to physical address `phys_addr` via `PHYS_DIRECT_MAP_BASE`
+/// without page-table walks or spinlocks. Returns `Err(HalError::OutOfBounds)` if outside direct map.
+pub fn copy_to_phys(phys_addr: u64, src: &[u8]) -> Result<(), HalError> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let end = phys_addr.checked_add(src.len() as u64).ok_or(HalError::OutOfBounds)?;
+    if end > direct_map_limit() || direct_map_limit() == 0 {
+        return Err(HalError::OutOfBounds);
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            src.as_ptr(),
+            (PHYS_DIRECT_MAP_BASE + phys_addr) as *mut u8,
+            src.len(),
+        );
+    }
+    Ok(())
+}
+
 /// Safe 4-level kernel page table manager (`Pmap`).
 pub struct Pmap {
     pml4_phys: IrqSpinLock<u64>,
@@ -630,6 +674,15 @@ impl Pmap {
         let _ = unsafe { raw_map_4k_in_pml4(pml4_pa, vaddr, phys_addr, perms, None)? };
         if vaddr == COMM_PAGE64_BASE_ADDR && perms.user {
             GLOBAL_COMMPAGE_PHYS.store(phys_addr, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub fn map_4k_slice(&self, start_vaddr: u64, phys_addrs: &[u64], perms: PagePerms) -> Result<(), HalError> {
+        let pml4_pa = *self.pml4_phys.lock();
+        for (i, &pa) in phys_addrs.iter().enumerate() {
+            let va = start_vaddr.checked_add((i * PAGE_SIZE) as u64).ok_or(HalError::OutOfBounds)?;
+            let _ = unsafe { raw_map_4k_in_pml4(pml4_pa, va, pa, perms, None)? };
         }
         Ok(())
     }

@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::mm::PAGE_SIZE;
+use rxnu_hal::mm::{PagePerms, PAGE_SIZE};
 use rxnu_mach::vm::*;
 use rxnu_mach::KernReturn;
 
@@ -83,7 +84,10 @@ fn test_vma_interval_splitting_map_fixed_mprotect_munmap_and_page_cache() {
     assert_eq!(&cross[0..4], &[0, 0, 0, 0]);
     assert_eq!(&cross[4..12], b"__DATA00");
     // Verify partial tail + BSS zeroing on page 1 and pure BSS page 2!
-    assert_eq!(&vm1.read_user_bytes(base + 4096 + 1896, 16).unwrap(), b"TAIL_END\0\0\0\0\0\0\0\0");
+    assert_eq!(
+        &vm1.read_user_bytes(base + 4096 + 1896, 16).unwrap(),
+        b"TAIL_END\0\0\0\0\0\0\0\0"
+    );
     assert_eq!(&vm1.read_user_bytes(base + 8192, 8).unwrap(), &[0u8; 8]);
 
     // 5. Private CoW write to __DATA page 1 must NOT pollute PageCache for a second process `vm2`!
@@ -97,7 +101,11 @@ fn test_vma_interval_splitting_map_fixed_mprotect_munmap_and_page_cache() {
         .unwrap();
     assert_eq!(&vm2.read_user_bytes(b2, 8).unwrap(), b"__DATA00");
     let (_, hits_after, _) = global_page_cache_stats();
-    assert_eq!(hits_after, hits_before + 1, "second process must hit GLOBAL_FILE_PAGE_CACHE!");
+    assert_eq!(
+        hits_after,
+        hits_before + 1,
+        "second process must hit GLOBAL_FILE_PAGE_CACHE!"
+    );
 
     // 6. Sub-range mprotect (`RW -> RO`, like `__DATA_CONST` hardening!) and sub-range munmap!
     vm1.mprotect_region(base + 4096, PAGE_SIZE, VmProt::RO)
@@ -137,8 +145,10 @@ fn test_read_user_u64_and_batched_multipage_protect_unmap() {
     vm.write_user_bytes(base + 0xFF0, &v_page_end.to_le_bytes()).unwrap();
     // Cross-page write & read at offset 0xFFF..0x1007 (1B in page 0, 7B in page 1)
     vm.write_user_bytes(base + 0xFFF, &v_cross_page.to_le_bytes()).unwrap();
-    vm.write_user_bytes(base + (2 * PAGE_SIZE as u64), &v_p2.to_le_bytes()).unwrap();
-    vm.write_user_bytes(base + (3 * PAGE_SIZE as u64), &v_p3.to_le_bytes()).unwrap();
+    vm.write_user_bytes(base + (2 * PAGE_SIZE as u64), &v_p2.to_le_bytes())
+        .unwrap();
+    vm.write_user_bytes(base + (3 * PAGE_SIZE as u64), &v_p3.to_le_bytes())
+        .unwrap();
 
     assert_eq!(vm.read_user_u64(base), Ok(v_aligned));
     assert_eq!(vm.read_user_u64(base + 13), Ok(v_unaligned));
@@ -176,7 +186,10 @@ fn test_read_user_u64_and_batched_multipage_protect_unmap() {
     // Multi-page unmap_range across pages 1..3 leaves page 0 and page 3 intact
     vm.unmap_range(base + (PAGE_SIZE as u64), 2 * PAGE_SIZE)
         .unwrap();
-    assert_eq!(vm.read_user_u64(base + 0xFFF), Err(KernReturn::InvalidAddress));
+    assert_eq!(
+        vm.read_user_u64(base + 0xFFF),
+        Err(KernReturn::InvalidAddress)
+    );
     assert_eq!(
         vm.read_user_u64(base + (PAGE_SIZE as u64)),
         Err(KernReturn::InvalidAddress)
@@ -187,4 +200,124 @@ fn test_read_user_u64_and_batched_multipage_protect_unmap() {
     );
     assert_eq!(vm.read_user_u64(base), Ok(v_aligned));
     assert_eq!(vm.read_user_u64(base + (3 * PAGE_SIZE as u64)), Ok(v_p3));
+}
+
+#[test]
+fn test_multi_vma_copy_page_boundary_cstring_and_coalesced_mirror_shared_phys() {
+    let mut vm = TaskVmSpace::new(false);
+
+    // 1. Three adjacent distinct VMAs: [base..+8K RW], [base+8K..+12K RW], [base+12K..+16K RO]
+    let base = 0x0000_2000_0000_0000u64;
+    vm.map_mmap_anonymous_lazy(base, false, 2 * PAGE_SIZE, VmProt::RW)
+        .unwrap();
+    vm.map_mmap_anonymous_lazy(base + 2 * (PAGE_SIZE as u64), false, PAGE_SIZE, VmProt::RW)
+        .unwrap();
+    vm.map_fixed_range(
+        base + 3 * (PAGE_SIZE as u64),
+        PAGE_SIZE,
+        b"RO_TAIL_SEGMENT!",
+        VmProt::RO,
+    )
+    .unwrap();
+    assert_eq!(vm.vma_count(), 3);
+
+    // Multi-VMA write spanning VMA 0 (pages 0..2) into VMA 1 (page 2)
+    let span_payload: Vec<u8> = (0..5000usize).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+    let write_start = base + (PAGE_SIZE as u64) - 200;
+    vm.write_user_bytes(write_start, &span_payload).unwrap();
+    assert_eq!(
+        vm.read_user_bytes(write_start, span_payload.len()).unwrap(),
+        span_payload
+    );
+
+    // Multi-VMA write extending into VMA 2 (RO) must fail cleanly without partial mutation
+    let before_ro_err = vm.read_user_bytes(base + 2 * (PAGE_SIZE as u64) + 4090, 12).unwrap();
+    assert_eq!(
+        vm.write_user_bytes(base + 2 * (PAGE_SIZE as u64) + 4090, b"0123456789AB"),
+        Err(KernReturn::ProtectionFailure)
+    );
+    assert_eq!(
+        vm.read_user_bytes(base + 2 * (PAGE_SIZE as u64) + 4090, 12).unwrap(),
+        before_ro_err
+    );
+    // Multi-VMA read across RW -> RO boundary succeeds!
+    let rw_to_ro = vm
+        .read_user_bytes(base + 3 * (PAGE_SIZE as u64) - 4, 20)
+        .unwrap();
+    assert_eq!(&rw_to_ro[4..20], b"RO_TAIL_SEGMENT!");
+
+    // 2. Page-boundary `read_user_cstring`:
+    // (a) Multi-chunk (> 128B) string crossing page 0 -> page 1 boundary
+    let long_s: String = (0..220).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let mut long_c = long_s.as_bytes().to_vec();
+    long_c.push(0);
+    let straddle_va = base + (PAGE_SIZE as u64) - 37;
+    vm.write_user_bytes(straddle_va, &long_c).unwrap();
+    assert_eq!(vm.read_user_cstring(straddle_va, 1024), Ok(long_s));
+
+    // (b) String ending right at the last byte (`0xFFF`) of a mapped page followed by an UNMAPPED hole
+    // must succeed with `max_len = 1024` without faulting the unmapped page!
+    let solo_page = 0x0000_2100_0000_0000u64;
+    vm.map_mmap_anonymous_lazy(solo_page, false, PAGE_SIZE, VmProt::RW)
+        .unwrap();
+    vm.write_user_bytes(solo_page + (PAGE_SIZE as u64) - 6, b"rxnu!\0")
+        .unwrap();
+    assert_eq!(
+        vm.read_user_cstring(solo_page + (PAGE_SIZE as u64) - 6, 1024),
+        Ok(String::from("rxnu!"))
+    );
+    // Unterminated string running off `solo_page` into unmapped `solo_page + 4096` returns InvalidAddress
+    vm.write_user_bytes(solo_page + (PAGE_SIZE as u64) - 4, b"ABCD")
+        .unwrap();
+    assert_eq!(
+        vm.read_user_cstring(solo_page + (PAGE_SIZE as u64) - 4, 1024),
+        Err(KernReturn::InvalidAddress)
+    );
+
+    // 3. Coalesced `mirror_shared_phys_mappings`:
+    // 3 contiguous RX pages + 2 contiguous RW pages + 1 discontiguous RO page => exactly 3 coalesced VMAs (not 6!)
+    let mut mirror_vm = TaskVmSpace::new(false);
+    let sc_base = 0x0000_7FF8_0020_0000u64;
+    let pages = [
+        (sc_base, 0x9000_0000, PagePerms::USER_RX),
+        (sc_base + 0x1000, 0x9000_5000, PagePerms::USER_RX),
+        (sc_base + 0x2000, 0x9000_9000, PagePerms::USER_RX),
+        (sc_base + 0x3000, 0x9001_0000, PagePerms::USER_RW),
+        (sc_base + 0x4000, 0x9001_4000, PagePerms::USER_RW),
+        (sc_base + 0x8000, 0x9002_0000, PagePerms::USER_RO),
+    ];
+    mirror_vm.mirror_shared_phys_mappings(&pages).unwrap();
+    assert_eq!(mirror_vm.vma_count(), 3);
+    assert_eq!(mirror_vm.resident_page_count(), 6);
+    assert_eq!(
+        mirror_vm.query_vm_region(sc_base),
+        Some((sc_base, 3 * (PAGE_SIZE as u64), VmProt::RX))
+    );
+    assert_eq!(
+        mirror_vm.query_vm_region(sc_base + 0x3000),
+        Some((sc_base + 0x3000, 2 * (PAGE_SIZE as u64), VmProt::RW))
+    );
+    assert_eq!(
+        mirror_vm.query_vm_region(sc_base + 0x8000),
+        Some((sc_base + 0x8000, PAGE_SIZE as u64, VmProt::RO))
+    );
+    // Cross-page write/read across coalesced RW shared VMA + interval split on sub-range unmap!
+    mirror_vm
+        .write_user_bytes(sc_base + 0x3FF8, b"SHARED_CACHE_RW!")
+        .unwrap();
+    assert_eq!(
+        &mirror_vm.read_user_bytes(sc_base + 0x3FF8, 16).unwrap(),
+        b"SHARED_CACHE_RW!"
+    );
+    mirror_vm
+        .unmap_range(sc_base + 0x1000, PAGE_SIZE)
+        .unwrap();
+    assert_eq!(
+        mirror_vm.query_vm_region(sc_base),
+        Some((sc_base, PAGE_SIZE as u64, VmProt::RX))
+    );
+    assert_eq!(
+        mirror_vm.query_vm_region(sc_base + 0x2000),
+        Some((sc_base + 0x2000, PAGE_SIZE as u64, VmProt::RX))
+    );
 }

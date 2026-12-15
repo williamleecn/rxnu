@@ -93,16 +93,22 @@ impl SmpPreemptBalancer {
             }
         }
 
-        let collect_skipped = |chosen_tid: u64| -> alloc::vec::Vec<u64> {
-            tasks
-                .iter()
-                .filter(|t| {
-                    t.tid != chosen_tid
-                        && t.state == SchedProcState::Ready
-                        && !t.proc.task.is_suspended()
-                })
-                .map(|t| t.tid)
-                .collect()
+        let collect_skipped = |chosen_tid: u64| -> ([u64; 64], usize) {
+            let mut buf = [0u64; 64];
+            let mut cnt = 0usize;
+            for t in tasks {
+                if t.tid != chosen_tid
+                    && t.state == SchedProcState::Ready
+                    && !t.proc.task.is_suspended()
+                {
+                    buf[cnt] = t.tid;
+                    cnt += 1;
+                    if cnt == buf.len() {
+                        break;
+                    }
+                }
+            }
+            (buf, cnt)
         };
 
         // 1. Pick the highest Clutch-scored runnable task from local core's deque (affinity + FIFO tie-break)!
@@ -129,8 +135,13 @@ impl SmpPreemptBalancer {
             let _ = self.ready_deques[local_cpu].remove(q_idx);
             self.per_cpu_dispatches[local_cpu] += 1;
             tasks[pos].proc.record_thread_cpu(tid, local_cpu);
-            let skipped = collect_skipped(tid);
-            super::qos_clutch::commit_clutch_dispatch(tid, local_cpu, self.online_cpus, &skipped);
+            let (skipped_buf, skipped_cnt) = collect_skipped(tid);
+            super::qos_clutch::commit_clutch_dispatch(
+                tid,
+                local_cpu,
+                self.online_cpus,
+                &skipped_buf[..skipped_cnt],
+            );
             return Some((pos, local_cpu, false));
         }
         self.ready_deques[local_cpu].clear();
@@ -159,8 +170,13 @@ impl SmpPreemptBalancer {
                         self.work_steals += 1;
                         self.per_cpu_dispatches[local_cpu] += 1;
                         tasks[pos].proc.record_thread_cpu(tid, local_cpu);
-                        let skipped = collect_skipped(tid);
-                        super::qos_clutch::commit_clutch_dispatch(tid, local_cpu, self.online_cpus, &skipped);
+                        let (skipped_buf, skipped_cnt) = collect_skipped(tid);
+                        super::qos_clutch::commit_clutch_dispatch(
+                            tid,
+                            local_cpu,
+                            self.online_cpus,
+                            &skipped_buf[..skipped_cnt],
+                        );
                         return Some((pos, local_cpu, true));
                     }
                 }
@@ -180,8 +196,13 @@ impl SmpPreemptBalancer {
                     self.work_steals += 1;
                     self.per_cpu_dispatches[local_cpu] += 1;
                     tasks[pos].proc.record_thread_cpu(tid, local_cpu);
-                    let skipped = collect_skipped(tid);
-                    super::qos_clutch::commit_clutch_dispatch(tid, local_cpu, self.online_cpus, &skipped);
+                    let (skipped_buf, skipped_cnt) = collect_skipped(tid);
+                    super::qos_clutch::commit_clutch_dispatch(
+                        tid,
+                        local_cpu,
+                        self.online_cpus,
+                        &skipped_buf[..skipped_cnt],
+                    );
                     return Some((pos, local_cpu, true));
                 }
             }

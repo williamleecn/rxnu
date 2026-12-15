@@ -2,7 +2,7 @@
 
 use super::{
     dealloc_frame, raw_copy_from_pml4, raw_copy_to_pml4, raw_map_4k_in_pml4,
-    raw_set_perms_4k_in_pml4, raw_translate_in_pml4, raw_unmap_4k_in_pml4, PagePerms, PhysFrame,
+    raw_set_perms_4k_in_pml4, raw_translate_in_pml4, raw_unmap_4k_in_pml4, PagePerms, PhysFrame, PAGE_SIZE,
 };
 use crate::sync::IrqSpinLock;
 use crate::HalError;
@@ -88,6 +88,43 @@ impl UserPmap {
         };
         if replaced {
             let _ = crate::smp_tlb::shootdown_tlb_for_cr3(pml4_pa, vaddr, 1);
+        }
+        Ok(())
+    }
+
+    /// Batch-maps contiguous 4 KiB pages starting at `start_vaddr` under a single `UserPmap`
+    /// spinlock acquisition, emitting zero `invlpg`s on fresh PTEs and at most 1 batched cross-core
+    /// TLB shootdown if any previously present PTE was replaced.
+    pub fn map_4k_slice(
+        &self,
+        start_vaddr: u64,
+        phys_addrs: &[u64],
+        perms: PagePerms,
+    ) -> Result<(), HalError> {
+        if phys_addrs.is_empty() {
+            return Ok(());
+        }
+        let span = (phys_addrs.len() as u64)
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(HalError::OutOfBounds)?;
+        let end_va = start_vaddr.checked_add(span).ok_or(HalError::OutOfBounds)?;
+        if end_va > 0x0000_8000_0000_0000 {
+            return Err(HalError::OutOfBounds);
+        }
+        let (pml4_pa, any_replaced) = {
+            let mut g = self.inner.lock();
+            let pa = g.pml4_frame.phys_addr();
+            let mut any_rep = false;
+            for (i, &phys) in phys_addrs.iter().enumerate() {
+                let va = start_vaddr + (i * PAGE_SIZE) as u64;
+                if unsafe { raw_map_4k_in_pml4(pa, va, phys, perms, Some(&mut g.pt_frames))? } {
+                    any_rep = true;
+                }
+            }
+            (pa, any_rep)
+        };
+        if any_replaced {
+            let _ = crate::smp_tlb::shootdown_tlb_for_cr3(pml4_pa, start_vaddr, phys_addrs.len());
         }
         Ok(())
     }

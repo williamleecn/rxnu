@@ -99,7 +99,9 @@ impl IoFramebufferUserClient {
         let mut st = self.core.state.lock();
         st.cursor_version = ver_low as i32;
         st.cursor_frames_count = frames;
+        st.loaded_backend_frame = None;
         st.cursor_image_synced_mask = 0;
+        st.cursor_frame_hashes = [0; K_IOFB_MAX_CURSOR_FRAMES];
         st.explicit_new_cursor_called = false;
         st.cursor_max_w = max_w;
         st.cursor_max_h = max_h;
@@ -165,36 +167,70 @@ impl IoFramebufferUserClient {
         let hw = self.core.backend.supports_hw_cursor();
         let maybe_img = {
             let mut st = self.core.state.lock();
-            if (frame as usize) >= st.cursor_frames_count {
+            let frame_idx = frame as usize;
+            if frame_idx >= st.cursor_frames_count {
                 return Err(KernReturn::IoBadArgument);
             }
             let bit = 1u32.checked_shl(frame).unwrap_or(0);
-            if !force && ((st.cursor_image_synced_mask & bit) != 0 || st.shmem.is_none()) {
+            let backend_has_frame = st.loaded_backend_frame == Some(frame);
+            if !force
+                && backend_has_frame
+                && ((st.cursor_image_synced_mask & bit) != 0 || st.shmem.is_none())
+            {
                 None
             } else {
                 let max_w = st.cursor_max_w;
                 let max_h = st.cursor_max_h;
                 let stride = (max_w as usize).saturating_mul(max_h as usize).saturating_mul(4);
-                let buf = st.ensure_shmem(hw);
-                let direct_sz = if (frame as usize) < STD_FB_SHMEM_CURSOR_META_SLOTS {
-                    StdFbShmemLayout::cursor_size(buf, frame as usize).unwrap_or((0, 0))
-                } else {
-                    (0, 0)
+                let cached_hash = st
+                    .cursor_frame_hashes
+                    .get(frame_idx)
+                    .copied()
+                    .unwrap_or(0);
+                let (w, h, hx, hy, pixel_bytes, live_hash) = {
+                    let buf = st.ensure_shmem(hw);
+                    let direct_sz = if frame_idx < STD_FB_SHMEM_CURSOR_META_SLOTS {
+                        StdFbShmemLayout::cursor_size(buf, frame_idx).unwrap_or((0, 0))
+                    } else {
+                        (0, 0)
+                    };
+                    let slot = if direct_sz.0 > 0 && direct_sz.1 > 0 {
+                        frame_idx
+                    } else {
+                        usize::from(frame != 0)
+                    };
+                    let (sw, sh) = StdFbShmemLayout::cursor_size(buf, slot).unwrap_or((0, 0));
+                    let w = if sw == 0 { max_w } else { (sw as u32).min(max_w) };
+                    let h = if sh == 0 { max_h } else { (sh as u32).min(max_h) };
+                    let (hx, hy) = StdFbShmemLayout::hot_spot(buf, slot).unwrap_or((0, 0));
+                    let pixel_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                    let live_hash = StdFbShmemLayout::hash_cursor_frame_fnv1a(
+                        buf,
+                        frame_idx,
+                        stride,
+                        w,
+                        h,
+                        hx,
+                        hy,
+                        pixel_bytes,
+                    );
+                    (w, h, hx, hy, pixel_bytes, live_hash)
                 };
-                let slot = if direct_sz.0 > 0 && direct_sz.1 > 0 {
-                    frame as usize
+                if backend_has_frame && cached_hash != 0 && cached_hash == live_hash {
+                    st.cursor_image_synced_mask |= bit;
+                    None
                 } else {
-                    usize::from(frame != 0)
-                };
-                let (sw, sh) = StdFbShmemLayout::cursor_size(buf, slot).unwrap_or((0, 0));
-                let w = if sw == 0 { max_w } else { (sw as u32).min(max_w) };
-                let h = if sh == 0 { max_h } else { (sh as u32).min(max_h) };
-                let (hx, hy) = StdFbShmemLayout::hot_spot(buf, slot).unwrap_or((0, 0));
-                let pixel_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-                let pixels =
-                    StdFbShmemLayout::read_cursor_frame(buf, frame as usize, stride, pixel_bytes);
-                st.cursor_image_synced_mask |= bit;
-                Some((w, h, hx, hy, pixels))
+                    let pixels = {
+                        let buf = st.ensure_shmem(hw);
+                        StdFbShmemLayout::read_cursor_frame(buf, frame_idx, stride, pixel_bytes)
+                    };
+                    if frame_idx < K_IOFB_MAX_CURSOR_FRAMES {
+                        st.cursor_frame_hashes[frame_idx] = live_hash;
+                    }
+                    st.loaded_backend_frame = Some(frame);
+                    st.cursor_image_synced_mask |= bit;
+                    Some((w, h, hx, hy, pixels))
+                }
             }
         };
         if let Some((w, h, hx, hy, pixels)) = maybe_img {
@@ -411,7 +447,10 @@ impl UserClient for IoFramebufferUserClient {
                     if (frame as usize) >= st.cursor_frames_count {
                         return Err(KernReturn::IoBadArgument);
                     }
-                    let moved = x != st.cursor_x || y != st.cursor_y || st.cursor_image_synced_mask == 0;
+                    let moved = x != st.cursor_x
+                        || y != st.cursor_y
+                        || frame != st.active_cursor_frame
+                        || st.cursor_image_synced_mask == 0;
                     st.cursor_x = x;
                     st.cursor_y = y;
                     st.active_cursor_frame = frame;

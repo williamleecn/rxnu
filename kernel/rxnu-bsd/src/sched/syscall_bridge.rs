@@ -334,12 +334,39 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     if matches!(decoded, XnuSyscall::UnixBsd(SYS_EXECVE)) {
         ap_preempt::drain_sibling_threads_before_exec(proc.pid);
     }
-    let is_mach_send = matches!(decoded, XnuSyscall::MachTrap(rxnu_hal::arch::MACH_TRAP_MACH_MSG2))
+    use crate::syscall::{
+        SYS_CLOSE, SYS_CLOSE_NOCANCEL, SYS_CONNECT, SYS_CONNECT_NOCANCEL, SYS_GUARDED_CLOSE_NP,
+        SYS_GUARDED_WRITEV_NP, SYS_GUARDED_WRITE_NP, SYS_KEVENT_ID, SYS_KEVENT_QOS, SYS_KILL,
+        SYS_PTHREAD_KILL, SYS_PTRACE, SYS_SENDMSG, SYS_SENDMSG_NOCANCEL, SYS_SENDTO,
+        SYS_SENDTO_NOCANCEL, SYS_WORKQ_OPEN, SYS_WRITE, SYS_WRITEV, SYS_WRITEV_NOCANCEL,
+        SYS_WRITE_NOCANCEL,
+    };
+    let is_fd_close = matches!(
+        decoded,
+        XnuSyscall::UnixBsd(SYS_CLOSE | SYS_CLOSE_NOCANCEL | SYS_GUARDED_CLOSE_NP)
+    );
+    let is_fd_write = matches!(
+        decoded,
+        XnuSyscall::UnixBsd(
+            SYS_WRITE | SYS_WRITE_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL
+            | SYS_GUARDED_WRITE_NP | SYS_GUARDED_WRITEV_NP
+        )
+    );
+    let pre_close_targets = if is_fd_close {
+        proc.fds.lock().resolve_fd_peer_wake_pids(frame.arg0_rdi as i32, true)
+    } else {
+        None
+    };
+
+    let is_mach2 = matches!(decoded, XnuSyscall::MachTrap(rxnu_hal::arch::MACH_TRAP_MACH_MSG2));
+    let mut is_mach_send = (is_mach2 && !proc.task.is_single_user_null_bootstrap())
         || (matches!(
             decoded,
             XnuSyscall::MachTrap(rxnu_hal::arch::MACH_TRAP_MACH_MSG | rxnu_hal::arch::MACH_TRAP_MACH_MSG_OVERWRITE)
         ) && (frame.arg1_rsi & 0x1) != 0);
-    let mach_dst_pid = if is_mach_send && frame.arg0_rdi >= 0x1000 {
+    let mut is_mach_complex = false;
+    let mut mach_wake_targets: Option<[u32; 3]> = None;
+    if is_mach_send && frame.arg0_rdi >= 0x1000 {
         let (bits_opt, ports_opt) = {
             let mut vm = proc.task.vm.lock();
             (
@@ -349,45 +376,60 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         };
         if let (Some(bits_sz), Some(ports)) = (bits_opt, ports_opt) {
             let msgh_bits = bits_sz as u32;
+            is_mach_complex = (msgh_bits & 0x8000_0000) != 0;
             let remote_pn = rxnu_mach::PortName(ports as u32);
-            if (msgh_bits & 0x8000_0000) == 0
-                && matches!(msgh_bits & 0x1F, 19..=21)
-                && proc.task.ipc.lock().lookup_receive_only(remote_pn).is_ok()
-            {
-                proc.pid
+            if let Ok(port) = proc.task.ipc.lock().lookup_any_port(remote_pn) {
+                if !matches!(port.kobject(), rxnu_mach::KernelObject::None) {
+                    if !is_mach2 && (frame.arg1_rsi & 0x2) != 0 {
+                        is_mach_send = false;
+                    } else {
+                        mach_wake_targets = Some([proc.pid, 0, 0]);
+                    }
+                } else {
+                    let rcv = port.receiver_pid();
+                    let ns = if (msgh_bits & 0x1F) == 17 { port.no_senders_receiver_pid() } else { 0 };
+                    if rcv > 0 {
+                        mach_wake_targets = Some([proc.pid, rcv, ns]);
+                    }
+                }
             } else {
-                0
+                mach_wake_targets = Some([proc.pid, 0, 0]);
             }
-        } else {
-            0
         }
-    } else {
-        0
-    };
+    }
 
     let disp_cpu = current_cpu_slot();
     router.push_active_thread_on_cpu(disp_cpu, Arc::clone(&proc), cur_tid);
     let mut local = SyscallStats::default();
     let mut act = router.dispatch(&proc, frame, &mut local);
     let _ = router.pop_active_thread_on_cpu(disp_cpu);
-    use crate::syscall::{
-        SYS_CLOSE, SYS_CLOSE_NOCANCEL, SYS_CONNECT, SYS_CONNECT_NOCANCEL, SYS_KEVENT_ID,
-        SYS_KEVENT_QOS, SYS_KILL, SYS_PTHREAD_KILL, SYS_PTRACE, SYS_SENDMSG, SYS_SENDMSG_NOCANCEL,
-        SYS_SENDTO, SYS_SENDTO_NOCANCEL, SYS_WORKQ_OPEN, SYS_WRITE, SYS_WRITEV,
-        SYS_WRITEV_NOCANCEL, SYS_WRITE_NOCANCEL,
-    };
+
+    if is_mach_send
+        && is_mach_complex
+        && !matches!(act, SyscallAction::ReturnToUser(0 | 0x1000_4003 | 0x1000_4004))
+    {
+        mach_wake_targets = None;
+    }
+
     let is_local_wq =
         matches!(decoded, XnuSyscall::UnixBsd(SYS_KEVENT_QOS | SYS_KEVENT_ID | SYS_WORKQ_OPEN));
-    let is_stream_or_sig = matches!(
+    let is_sig_or_kill = matches!(
         decoded,
         XnuSyscall::UnixBsd(
             SYS_KILL | SYS_PTHREAD_KILL | SYS_PTRACE | crate::syscall::SYS_PROC_INFO
-            | crate::syscall::SYS_TERMINATE_WITH_PAYLOAD | SYS_WRITE | SYS_WRITE_NOCANCEL
-            | SYS_WRITEV | SYS_WRITEV_NOCANCEL | SYS_SENDTO | SYS_SENDTO_NOCANCEL
-            | SYS_SENDMSG | SYS_SENDMSG_NOCANCEL | SYS_CONNECT | SYS_CONNECT_NOCANCEL
-            | SYS_CLOSE | SYS_CLOSE_NOCANCEL
+            | crate::syscall::SYS_TERMINATE_WITH_PAYLOAD
         )
     );
+    let is_stream_or_sig = is_sig_or_kill
+        || is_fd_write
+        || is_fd_close
+        || matches!(
+            decoded,
+            XnuSyscall::UnixBsd(
+                SYS_SENDTO | SYS_SENDTO_NOCANCEL | SYS_SENDMSG | SYS_SENDMSG_NOCANCEL
+                | SYS_CONNECT | SYS_CONNECT_NOCANCEL
+            )
+        );
 
     if is_local_wq {
         if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
@@ -413,24 +455,35 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             sched.notify_idle_aps_if_ready();
         }
     } else if is_stream_or_sig || is_mach_send {
+        let fd_wake_targets = if is_fd_close {
+            pre_close_targets
+        } else if is_fd_write {
+            proc.fds.lock().resolve_fd_peer_wake_pids(frame.arg0_rdi as i32, false)
+        } else {
+            None
+        };
+        let target_pids: Option<[u32; 5]> = if is_mach_send {
+            mach_wake_targets.map(|m| [m[0], m[1], m[2], 0, 0])
+        } else if !is_sig_or_kill && (is_fd_write || is_fd_close) {
+            fd_wake_targets.map(|f| [proc.pid, f[0], f[1], f[2], f[3]])
+        } else {
+            None
+        };
+
         if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
-            if matches!(
-                decoded,
-                XnuSyscall::UnixBsd(
-                    SYS_KILL | SYS_PTHREAD_KILL | crate::syscall::SYS_PROC_INFO | crate::syscall::SYS_TERMINATE_WITH_PAYLOAD
-                )
-            ) {
+            if is_sig_or_kill {
                 sched.wake_expired_sleepers(monotonic_ns());
             }
-            let targeted_only = !is_stream_or_sig && mach_dst_pid > 0;
-            if targeted_only {
-                let _ = sched.pump_targeted_workqueues(mach_dst_pid, proc.pid);
+            if let Some(ref pids) = target_pids {
+                let _ = sched.pump_targeted_workqueues_slice(pids);
             } else {
                 let _ = sched.pump_all_workqueues();
             }
             for t in &mut sched.tasks {
-                if targeted_only && t.proc.pid != mach_dst_pid && t.proc.pid != proc.pid {
-                    continue;
+                if let Some(ref pids) = target_pids {
+                    if t.proc.pid == 0 || !pids.contains(&t.proc.pid) {
+                        continue;
+                    }
                 }
                 if !matches!(t.state, SchedProcState::SleepingUntilNs(_)) || t.sleep_is_post_syscall {
                     continue;
@@ -606,7 +659,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                         rcv_only_frame.arg2_rdx = 0;
                     }
                     let max_idle = proc.task.ipc.lock().next_mk_timer_deadline_ns()
-                        .map_or(250_000_000, |dl| dl.saturating_sub(now).clamp(5_000_000, 50_000_000));
+                        .map_or(2_000_000_000, |dl| dl.saturating_sub(now).clamp(5_000_000, 50_000_000));
                     return suspend_or_short_spin_restart(&rcv_only_frame, &proc, (eff_dl - now).min(max_idle));
                 }
             }

@@ -25,9 +25,9 @@ use crate::display::{
 };
 pub use crate::fb_user_client::{IoFramebufferSharedUserClient, IoFramebufferUserClient};
 use crate::wire::{
-    encode_os_notification_header64, IoColorEntry, IoDetailedTimingV2, IoDisplayModeInfo,
-    IoFbDisplayModeDescription, IoGBounds, IoHardwareCursorDescriptor, IoPixelInformation,
-    SharedPageBuffer, StdFbShmemLayout,
+    encode_os_notification_header64, wake_iographics_notification_port, IoColorEntry,
+    IoDetailedTimingV2, IoDisplayModeInfo, IoFbDisplayModeDescription, IoGBounds,
+    IoHardwareCursorDescriptor, IoPixelInformation, SharedPageBuffer, StdFbShmemLayout,
 };
 
 static NEXT_DEPENDENT_ID: AtomicU64 = AtomicU64::new(0x0000_0001_0000_0001);
@@ -266,7 +266,9 @@ pub(crate) struct FbState {
     pub(crate) cursor_y: i32,
     pub(crate) cursor_visible: bool,
     pub(crate) active_cursor_frame: u32,
+    pub(crate) loaded_backend_frame: Option<u32>,
     pub(crate) cursor_image_synced_mask: u32,
+    pub(crate) cursor_frame_hashes: [u64; K_IOFB_MAX_CURSOR_FRAMES],
     pub(crate) explicit_new_cursor_called: bool,
     pub(crate) startup_mode: (i32, i32),
     pub(crate) gamma_table: Vec<u8>,
@@ -347,7 +349,9 @@ impl FbState {
             cursor_y: 0,
             cursor_visible: true,
             active_cursor_frame: 0,
+            loaded_backend_frame: None,
             cursor_image_synced_mask: 0,
+            cursor_frame_hashes: [0; K_IOFB_MAX_CURSOR_FRAMES],
             explicit_new_cursor_called: false,
             startup_mode: cur,
             gamma_table: Vec::new(),
@@ -556,6 +560,9 @@ impl IoFramebufferService {
         if frame_idx >= st.cursor_frames_count {
             return Err(KernReturn::IoBadArgument);
         }
+        if frame_idx < K_IOFB_MAX_CURSOR_FRAMES {
+            st.cursor_frame_hashes[frame_idx] = 0;
+        }
         let stride = (st.cursor_max_w as usize)
             .saturating_mul(st.cursor_max_h as usize)
             .saturating_mul(4);
@@ -618,18 +625,24 @@ impl IoFramebufferService {
             st.last_vbl_ns = vbl_time;
             st.vbl_count = st.vbl_count.wrapping_add(1);
             let cnt = st.vbl_count;
-            let hw = self.core.backend.supports_hw_cursor();
-            let buf = st.ensure_shmem(hw);
-            StdFbShmemLayout::set_vbl(buf, vbl_time, vbl_delta, cnt);
-            let cloned: Vec<(u32, Arc<IpcPort>, u64)> = st
-                .notify_ports
-                .iter()
-                .map(|(nt, p, rc)| (*nt, Arc::clone(p), *rc))
-                .collect();
+            if let Some(ref mut buf) = st.shmem {
+                StdFbShmemLayout::set_vbl(buf, vbl_time, vbl_delta, cnt);
+            }
+            let cloned = if st.notify_ports.is_empty() {
+                Vec::new()
+            } else {
+                st.notify_ports
+                    .iter()
+                    .map(|(nt, p, rc)| (*nt, Arc::clone(p), *rc))
+                    .collect()
+            };
             (cloned, vbl_time, vbl_delta, cnt)
         };
 
         self.core.backend.on_vblank_tick();
+        if ports.is_empty() {
+            return;
+        }
 
         let mut content = [0u8; OS_NOTIFICATION_VBL_CONTENT_SIZE];
         content[0..8].copy_from_slice(&vbl_time.to_le_bytes());
@@ -637,7 +650,11 @@ impl IoFramebufferService {
         content[16..20].copy_from_slice(&vbl_count.to_le_bytes());
 
         for (notify_type, port, refcon) in ports {
-            if (notify_type == 0 && refcon == 0) || port.pending_messages() >= 2 {
+            if notify_type == 0 && refcon == 0 {
+                continue;
+            }
+            if port.pending_messages() >= 2 {
+                wake_iographics_notification_port(&port);
                 continue;
             }
             let payload = if notify_type == 0 {
@@ -650,13 +667,18 @@ impl IoFramebufferService {
             } else {
                 encode_os_notification_header64(notify_type, refcon, &content)
             };
-            let _ = port.enqueue_message(MachMessage {
-                msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
-                msgh_id: K_OS_NOTIFICATION_MESSAGE_ID,
-                remote_port: PortName::NULL,
-                local_port: PortName::NULL,
-                payload,
-            });
+            if port
+                .enqueue_message(MachMessage {
+                    msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
+                    msgh_id: K_OS_NOTIFICATION_MESSAGE_ID,
+                    remote_port: PortName::NULL,
+                    local_port: PortName::NULL,
+                    payload,
+                })
+                .is_ok()
+            {
+                wake_iographics_notification_port(&port);
+            }
         }
     }
 }

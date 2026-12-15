@@ -118,16 +118,64 @@ pub(crate) const BUILTIN_CLASS_SUPERCLASSES: &[(&str, &[&str])] = &[
     ("IOHIDEventService", &["IOService", "IORegistryEntry", "OSObject"]),
     ("IOHIDDevice", &["IOService", "IORegistryEntry", "OSObject"]),
     ("IOHIDInterface", &["IOService", "IORegistryEntry", "OSObject"]),
-    // Storage hierarchy (`IOStorageFamily`)
+    // Storage hierarchy (`IOStorageFamily` & `apfs.kext`)
     (
         "AppleGUIDPartitionScheme",
+        &["IOPartitionScheme", "IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "IOGUIDPartitionScheme",
+        &["IOPartitionScheme", "IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "IOApplePartitionScheme",
+        &["IOPartitionScheme", "IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "IOFDiskPartitionScheme",
         &["IOPartitionScheme", "IOStorage", "IOService", "IORegistryEntry", "OSObject"],
     ),
     (
         "IOPartitionScheme",
         &["IOStorage", "IOService", "IORegistryEntry", "OSObject"],
     ),
+    (
+        "AppleAPFSMedia",
+        &["IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "AppleAPFSVolume",
+        &["IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "AppleAPFSSnapshot",
+        &["IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "IOCDMedia",
+        &["IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "IODVDMedia",
+        &["IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "IOBDMedia",
+        &["IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
     ("IOMedia", &["IOStorage", "IOService", "IORegistryEntry", "OSObject"]),
+    (
+        "AppleAPFSContainerScheme",
+        &["IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "AppleAPFSContainer",
+        &["IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    (
+        "AppleVirtIOBlockStorage",
+        &["IOStorage", "IOService", "IORegistryEntry", "OSObject"],
+    ),
     (
         "IOBlockStorageDriver",
         &["IOStorage", "IOService", "IORegistryEntry", "OSObject"],

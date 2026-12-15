@@ -241,7 +241,26 @@ impl IpcPort {
 
     /// Rescues the receive right via `MACH_NOTIFY_PORT_DESTROYED` (`69`) if registered (e.g. `launchd`
     /// `MachServices` endpoints), otherwise marks `active = false`, drains `mqueue`, and fires `MACH_NOTIFY_DEAD_NAME` (`72`).
+    #[inline]
+    pub fn receiver_pid(&self) -> u32 {
+        self.receiver_pid.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_receiver_pid(&self, pid: u32) {
+        self.receiver_pid.store(pid, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn no_senders_receiver_pid(&self) -> u32 {
+        self.no_senders_notify
+            .lock()
+            .as_ref()
+            .map_or(0, |(np, _)| np.receiver_pid())
+    }
+
     pub(crate) fn mark_receive_dead_and_notify(self: &Arc<Self>) {
+        self.set_receiver_pid(0);
         if self.is_active() {
             let pd_notify = self.port_destroyed_notify.lock().take();
             if let Some(np) = pd_notify {
@@ -630,6 +649,7 @@ impl IpcSpace {
         port: Arc<IpcPort>,
         kind: kmsg::InFlightRightKind,
     ) -> Result<(), KernReturn> {
+        let owner_pid = self.task_pid();
         if target_name.raw() == 0 || target_name == PortName::DEAD {
             return Err(KernReturn::InvalidName);
         }
@@ -653,6 +673,7 @@ impl IpcSpace {
                                 e.send_once_urefs = e.send_once_urefs.saturating_add(1);
                             }
                             kmsg::InFlightRightKind::Receive => {
+                                e.port.set_receiver_pid(owner_pid);
                                 e.has_receive = true;
                             }
                         }
@@ -680,7 +701,10 @@ impl IpcSpace {
                 let (su, sou, hr) = match kind {
                     kmsg::InFlightRightKind::Send => (1, 0, false),
                     kmsg::InFlightRightKind::SendOnce => (0, 1, false),
-                    kmsg::InFlightRightKind::Receive => (0, 0, true),
+                    kmsg::InFlightRightKind::Receive => {
+                        port.set_receiver_pid(owner_pid);
+                        (0, 0, true)
+                    }
                 };
                 slot.entry = Some(Box::new(PortEntry {
                     port,

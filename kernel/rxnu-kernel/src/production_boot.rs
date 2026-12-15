@@ -571,7 +571,8 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
 
     let mut mounted_hfs = false;
     let mut hfs_port_idx: Option<u64> = None;
-    let mut mounted_hfs_disk: Option<Arc<dyn BlockDevice>> = None;
+    let mut mounted_hfs_outer_disk: Option<Arc<dyn BlockDevice>> = None;
+    let mut mounted_hfs_part: Option<(Arc<dyn BlockDevice>, u64)> = None;
     let mut rw_apfs_data_probe: Option<ProbedRwApfsData> = None;
     let mut ahci_test_tools_uc: Option<Arc<dyn rio_kit::UserClient>> = None;
     let mut match_map = PropMap::new();
@@ -603,9 +604,19 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
                                 files,
                                 folders
                             );
+                            let part_slice_and_lbas = parse_gpt_from_device(disk.as_ref())
+                                .ok()
+                                .and_then(|gpt| {
+                                    let p = gpt.partitions.iter().find(|pt| pt.is_apple_hfsplus())?;
+                                    let slice = PartitionSlice::new(Arc::clone(&disk), p.first_lba, p.last_lba).ok()?;
+                                    let lbas = slice.total_sectors();
+                                    Some((slice as Arc<dyn BlockDevice>, lbas))
+                                })
+                                .unwrap_or_else(|| (Arc::clone(&disk), 4_194_304));
                             mounted_hfs = true;
                             hfs_port_idx = Some(port_idx);
-                            mounted_hfs_disk = Some(Arc::clone(&disk));
+                            mounted_hfs_outer_disk = Some(Arc::clone(&disk));
+                            mounted_hfs_part = Some(part_slice_and_lbas);
                             break;
                         }
                     }
@@ -647,15 +658,19 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             }
             None => (None, 4_194_304),
         };
+        let (hfs_part_dev_opt, hfs_part_lbas) = match mounted_hfs_part.take() {
+            Some((d, l)) => (Some(d), l),
+            None => (None, 4_194_304),
+        };
         rxnu_bsd::vfs::disk_dev::register_iostorage_hierarchy_with_data(
             &registry,
-            2_147_483_648,
+            hfs_part_lbas * 512,
             data_lbas * 512,
         );
-        let root_disk_for_overlay = mounted_hfs_disk.clone();
+        let root_disk_for_overlay = mounted_hfs_outer_disk.take();
         root_vfs.provision_disk_devices_with_data(
-            mounted_hfs_disk.take(),
-            4_194_304,
+            hfs_part_dev_opt,
+            hfs_part_lbas,
             data_dev_for_nodes,
             data_lbas,
         );
@@ -690,10 +705,10 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
 
         match rw_apfs_data_probe.take() {
             Some(ProbedRwApfsData::Native(nvol, _, _)) => {
-                let _ = root_vfs.mount_rw_native_apfs_data_volume(nvol, "disk1s1");
+                let _ = root_vfs.mount_rw_native_apfs_data_volume(nvol, "disk3s1");
             }
             Some(ProbedRwApfsData::Legacy(apfs_vol, apfs_dev, _)) => {
-                let _ = root_vfs.mount_rw_apfs_data_volume(apfs_vol, Some(apfs_dev), "disk1s1");
+                let _ = root_vfs.mount_rw_apfs_data_volume(apfs_vol, Some(apfs_dev), "disk3s1");
             }
             None => {}
         }

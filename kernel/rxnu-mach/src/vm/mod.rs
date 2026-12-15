@@ -27,10 +27,11 @@ use rxnu_hal::HalError;
 pub mod consts;
 mod cache;
 mod fault_io;
+mod task_ctx;
 
-pub use consts::*;
 pub use cache::*;
-pub use fault_io::MachTaskContext;
+pub use consts::*;
+pub use task_ctx::*;
 use cache::{align_up_page, ResidentPage, VmaArea, VmaSource};
 
 /// Manages a user task's Mach VM allocations, interval-splitting VMAs, lazy file `mmap`s, CoW pages, and driver grants.
@@ -163,7 +164,9 @@ impl TaskVmSpace {
             cache::ResidentPage::ExternalPhys { phys_addr, .. } => *phys_addr,
             cache::ResidentPage::SimulatedPrivate(b) => (b.as_ptr() as usize) as u64,
             cache::ResidentPage::SimulatedShared { bytes, .. } => (bytes.as_ptr() as usize) as u64,
-            cache::ResidentPage::SimulatedSharedRw(arc) => (alloc::sync::Arc::as_ptr(arc) as usize) as u64,
+            cache::ResidentPage::SimulatedSharedRw(arc) => {
+                (alloc::sync::Arc::as_ptr(arc) as usize) as u64
+            }
         };
         Some(base_id.wrapping_add(page_off))
     }
@@ -190,55 +193,105 @@ impl TaskVmSpace {
         out
     }
 
-    /// Mirrors shared physical pages (such as `dyld_shared_cache` at `0x7FF8_0020_0000`) into this `TaskVmSpace`!
+    fn install_mirrored_run(
+        &mut self,
+        run_start_va: u64,
+        run_pas: Vec<u64>,
+        run_perms: PagePerms,
+    ) -> Result<(), KernReturn> {
+        let is_hw = self.uses_hardware_pmap();
+        self.pmap_mode
+            .map_4k_slice(run_start_va, &run_pas, run_perms)
+            .map_err(|_| KernReturn::ResourceShortage)?;
+        let mut sim_pages = if is_hw {
+            Vec::new()
+        } else {
+            Vec::with_capacity(run_pas.len())
+        };
+        for (i, &pa) in run_pas.iter().enumerate() {
+            let page_va = run_start_va + (i as u64) * (PAGE_SIZE as u64);
+            if is_hw {
+                self.resident.insert(
+                    page_va,
+                    ResidentPage::ExternalPhys {
+                        phys_addr: pa,
+                        writable: run_perms.writable,
+                    },
+                );
+            } else {
+                let sp = fault_io::lookup_or_create_sim_driver_page(pa);
+                self.resident
+                    .insert(page_va, ResidentPage::SimulatedSharedRw(Arc::clone(&sp)));
+                sim_pages.push(sp);
+            }
+        }
+        let run_bytes = run_pas.len() * PAGE_SIZE;
+        let prot = VmProt {
+            readable: true,
+            writable: run_perms.writable,
+            executable: run_perms.executable,
+        };
+        self.vmas.insert(
+            run_start_va,
+            VmaArea {
+                start_vaddr: run_start_va,
+                size_bytes: run_bytes,
+                unaligned_len: run_bytes,
+                prot,
+                source: VmaSource::DriverSharedPhys {
+                    phys_addrs: Arc::new(run_pas),
+                    base_index: 0,
+                    writable: run_perms.writable,
+                    mapped_in_pmap: is_hw,
+                    keep_alive_frames: None,
+                    sim_rw_pages: if is_hw { None } else { Some(Arc::new(sim_pages)) },
+                },
+            },
+        );
+        Ok(())
+    }
+
+    /// Mirrors shared physical pages (such as `dyld_shared_cache` at `0x7FF8_0020_0000`) into this
+    /// `TaskVmSpace`, coalescing contiguous `(va, perms)` runs into single `DriverSharedPhys` VMAs
+    /// mapped via batched `map_4k_slice`!
     pub fn mirror_shared_phys_mappings(
         &mut self,
         pages: &[(u64, u64, PagePerms)],
     ) -> Result<(), KernReturn> {
-        if !self.is_isolated_cr3() {
+        if matches!(self.pmap_mode, VmPmapMode::SharedKernelPmap) {
             return Ok(());
         }
-        for &(va, pa, perms) in pages {
+        let mut cur_run: Option<(u64, PagePerms, Vec<u64>)> = None;
+        for &(raw_va, raw_pa, perms) in pages {
+            let va = raw_va & !0xFFFu64;
+            let pa = raw_pa & !0xFFFu64;
             if self.find_vma_containing(va).is_some() {
                 continue;
             }
-            self.pmap_mode
-                .map_4k(va, pa, perms)
-                .map_err(|_| KernReturn::ResourceShortage)?;
-            let prot = VmProt {
-                readable: true,
-                writable: perms.writable,
-                executable: perms.executable,
-            };
-            self.vmas.insert(
-                va,
-                VmaArea {
-                    start_vaddr: va,
-                    size_bytes: PAGE_SIZE,
-                    unaligned_len: PAGE_SIZE,
-                    prot,
-                    source: VmaSource::DriverSharedPhys {
-                        phys_addrs: Arc::new(vec![pa]),
-                        base_index: 0,
-                        writable: perms.writable,
-                        mapped_in_pmap: true,
-                        keep_alive_frames: None,
-                        sim_rw_pages: None,
-                    },
-                },
-            );
-            self.resident.insert(
-                va,
-                ResidentPage::ExternalPhys {
-                    phys_addr: pa,
-                    writable: perms.writable,
-                },
-            );
+            if let Some((start_va, run_perms, ref mut pas)) = cur_run {
+                let run_end_va = start_va + (pas.len() as u64) * (PAGE_SIZE as u64);
+                if va >= start_va && va < run_end_va {
+                    continue;
+                }
+                if va == run_end_va && perms == run_perms {
+                    pas.push(pa);
+                    continue;
+                }
+                let (flush_va, flush_perms, flush_pas) = cur_run.take().unwrap();
+                self.install_mirrored_run(flush_va, flush_pas, flush_perms)?;
+                if self.find_vma_containing(va).is_some() {
+                    continue;
+                }
+            }
+            cur_run = Some((va, perms, vec![pa]));
+        }
+        if let Some((flush_va, flush_perms, flush_pas)) = cur_run {
+            self.install_mirrored_run(flush_va, flush_pas, flush_perms)?;
         }
         Ok(())
     }
 
-    fn find_vma_containing(&self, vaddr: u64) -> Option<&VmaArea> {
+    pub(super) fn find_vma_containing(&self, vaddr: u64) -> Option<&VmaArea> {
         let (_, vma) = self.vmas.range(..=vaddr).next_back()?;
         if vaddr < vma.end_vaddr() {
             Some(vma)
@@ -258,7 +311,11 @@ impl TaskVmSpace {
     }
 
     /// Finds a non-overlapping canonical user virtual address range of `size_bytes` satisfying `(addr & align_mask) == 0`.
-    pub fn reserve_va_range_aligned(&mut self, size_bytes: usize, align_mask: u64) -> Result<u64, KernReturn> {
+    pub fn reserve_va_range_aligned(
+        &mut self,
+        size_bytes: usize,
+        align_mask: u64,
+    ) -> Result<u64, KernReturn> {
         let aligned = align_up_page(size_bytes.max(PAGE_SIZE));
         let eff_mask = if align_mask <= 0xFFF {
             0xFFFu64
@@ -294,11 +351,39 @@ impl TaskVmSpace {
     }
 
     /// Finds a non-overlapping canonical user virtual address range of `size_bytes`.
-    fn reserve_va_range(&mut self, size_bytes: usize) -> Result<u64, KernReturn> {
+    pub(super) fn reserve_va_range(&mut self, size_bytes: usize) -> Result<u64, KernReturn> {
         self.reserve_va_range_aligned(size_bytes, 0xFFF)
     }
 
-    fn check_no_overlap(&self, vaddr: u64, aligned_size: usize) -> Result<(), KernReturn> {
+    fn resolve_mmap_target_va(
+        &mut self,
+        addr_hint: u64,
+        fixed_overwrite: bool,
+        aligned_size: usize,
+    ) -> Result<u64, KernReturn> {
+        if fixed_overwrite {
+            if addr_hint == 0 || (addr_hint & 0xFFF) != 0 {
+                return Err(KernReturn::InvalidArgument);
+            }
+            let end = addr_hint
+                .checked_add(aligned_size as u64)
+                .ok_or(KernReturn::InvalidAddress)?;
+            if end > USER_CANONICAL_LIMIT {
+                return Err(KernReturn::InvalidAddress);
+            }
+            self.unmap_range(addr_hint, aligned_size)?;
+            Ok(addr_hint)
+        } else if addr_hint != 0
+            && (addr_hint & 0xFFF) == 0
+            && self.check_no_overlap(addr_hint, aligned_size).is_ok()
+        {
+            Ok(addr_hint)
+        } else {
+            self.reserve_va_range(aligned_size)
+        }
+    }
+
+    pub(super) fn check_no_overlap(&self, vaddr: u64, aligned_size: usize) -> Result<(), KernReturn> {
         if vaddr == 0 {
             return Err(KernReturn::InvalidAddress);
         }
@@ -317,7 +402,7 @@ impl TaskVmSpace {
     }
 
     /// Splits any VMA straddling the 4 KiB page boundary `split_va` into `[start, split_va)` and `[split_va, end)`.
-    fn split_vma_at(&mut self, split_va: u64) {
+    pub(super) fn split_vma_at(&mut self, split_va: u64) {
         if (split_va & 0xFFF) != 0 {
             return;
         }
@@ -471,28 +556,36 @@ impl TaskVmSpace {
         let is_hw = self.uses_hardware_pmap();
         for i in 0..pages {
             let page_va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-            let mut page_buf = [0u8; PAGE_SIZE];
             let src_start = i * PAGE_SIZE;
-            if src_start < init_data.len() {
-                let take = (init_data.len() - src_start).min(PAGE_SIZE);
-                page_buf[..take].copy_from_slice(&init_data[src_start..src_start + take]);
-            }
             if is_hw {
                 let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
-                if !prot.is_none() {
-                    if self.pmap_mode.map_4k(page_va, frame.phys_addr(), perms).is_err() {
-                        dealloc_frame(frame);
-                        return Err(KernReturn::ResourceShortage);
+                let pa = frame.phys_addr();
+                if !prot.is_none() && self.pmap_mode.map_4k(page_va, pa, perms).is_err() {
+                    dealloc_frame(frame);
+                    return Err(KernReturn::ResourceShortage);
+                }
+                if src_start < init_data.len() {
+                    let take = (init_data.len() - src_start).min(PAGE_SIZE);
+                    let slice = &init_data[src_start..src_start + take];
+                    if rxnu_hal::mm::copy_to_phys(pa, slice).is_err()
+                        && KERNEL_PMAP
+                            .copy_to_mapped_vaddr(
+                                rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa,
+                                slice,
+                            )
+                            .is_err()
+                    {
+                        return Err(KernReturn::Failure);
                     }
                 }
-                KERNEL_PMAP
-                    .copy_to_mapped_vaddr(
-                        rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + frame.phys_addr(),
-                        &page_buf,
-                    )
-                    .map_err(|_| KernReturn::Failure)?;
-                self.resident.insert(page_va, ResidentPage::ExclusiveHw(frame));
+                self.resident
+                    .insert(page_va, ResidentPage::ExclusiveHw(frame));
             } else {
+                let mut page_buf = [0u8; PAGE_SIZE];
+                if src_start < init_data.len() {
+                    let take = (init_data.len() - src_start).min(PAGE_SIZE);
+                    page_buf[..take].copy_from_slice(&init_data[src_start..src_start + take]);
+                }
                 self.resident
                     .insert(page_va, ResidentPage::SimulatedPrivate(Box::new(page_buf)));
             }
@@ -614,23 +707,7 @@ impl TaskVmSpace {
         }
         let _ = prot.to_page_perms()?;
         let aligned_size = align_up_page(size_bytes);
-        let target_va = if fixed_overwrite {
-            if addr_hint == 0 || (addr_hint & 0xFFF) != 0 {
-                return Err(KernReturn::InvalidArgument);
-            }
-            let end = addr_hint
-                .checked_add(aligned_size as u64)
-                .ok_or(KernReturn::InvalidAddress)?;
-            if end > USER_CANONICAL_LIMIT {
-                return Err(KernReturn::InvalidAddress);
-            }
-            self.unmap_range(addr_hint, aligned_size)?;
-            addr_hint
-        } else if addr_hint != 0 && (addr_hint & 0xFFF) == 0 && self.check_no_overlap(addr_hint, aligned_size).is_ok() {
-            addr_hint
-        } else {
-            self.reserve_va_range(aligned_size)?
-        };
+        let target_va = self.resolve_mmap_target_va(addr_hint, fixed_overwrite, aligned_size)?;
 
         self.vmas.insert(
             target_va,
@@ -664,23 +741,7 @@ impl TaskVmSpace {
         }
         let _ = prot.to_page_perms()?;
         let aligned_size = align_up_page(size_bytes);
-        let target_va = if fixed_overwrite {
-            if addr_hint == 0 || (addr_hint & 0xFFF) != 0 {
-                return Err(KernReturn::InvalidArgument);
-            }
-            let end = addr_hint
-                .checked_add(aligned_size as u64)
-                .ok_or(KernReturn::InvalidAddress)?;
-            if end > USER_CANONICAL_LIMIT {
-                return Err(KernReturn::InvalidAddress);
-            }
-            self.unmap_range(addr_hint, aligned_size)?;
-            addr_hint
-        } else if addr_hint != 0 && (addr_hint & 0xFFF) == 0 && self.check_no_overlap(addr_hint, aligned_size).is_ok() {
-            addr_hint
-        } else {
-            self.reserve_va_range(aligned_size)?
-        };
+        let target_va = self.resolve_mmap_target_va(addr_hint, fixed_overwrite, aligned_size)?;
 
         let cid = source.cache_id();
         let avail_in_file = source.file_len().saturating_sub(file_offset);
@@ -712,7 +773,11 @@ impl TaskVmSpace {
                     MAX_EAGER_PREFAULT_CACHED_PAGES,
                 ) {
                     let page_va = target_va + rel_off;
-                    if self.pmap_mode.map_4k(page_va, sh_frame.phys_addr(), hw_perms).is_ok() {
+                    if self
+                        .pmap_mode
+                        .map_4k(page_va, sh_frame.phys_addr(), hw_perms)
+                        .is_ok()
+                    {
                         self.resident.insert(
                             page_va,
                             ResidentPage::SharedHw {
@@ -770,28 +835,15 @@ impl TaskVmSpace {
         let avail_pages = if self.uses_hardware_pmap() {
             phys_addrs.len()
         } else {
-            sim_rw_pages.as_ref().map(|v| v.len()).unwrap_or(phys_addrs.len())
+            sim_rw_pages
+                .as_ref()
+                .map(|v| v.len())
+                .unwrap_or(phys_addrs.len())
         };
         if base_index.saturating_add(needed_pages) > avail_pages {
             return Err(KernReturn::InvalidArgument);
         }
-        let target_va = if fixed_overwrite {
-            if addr_hint == 0 || (addr_hint & 0xFFF) != 0 {
-                return Err(KernReturn::InvalidArgument);
-            }
-            let end = addr_hint
-                .checked_add(aligned_size as u64)
-                .ok_or(KernReturn::InvalidAddress)?;
-            if end > USER_CANONICAL_LIMIT {
-                return Err(KernReturn::InvalidAddress);
-            }
-            self.unmap_range(addr_hint, aligned_size)?;
-            addr_hint
-        } else if addr_hint != 0 && (addr_hint & 0xFFF) == 0 && self.check_no_overlap(addr_hint, aligned_size).is_ok() {
-            addr_hint
-        } else {
-            self.reserve_va_range(aligned_size)?
-        };
+        let target_va = self.resolve_mmap_target_va(addr_hint, fixed_overwrite, aligned_size)?;
 
         self.vmas.insert(
             target_va,
@@ -811,130 +863,5 @@ impl TaskVmSpace {
             },
         );
         Ok(target_va)
-    }
-
-    pub fn map_ool_readonly(&mut self, data: Arc<Vec<u8>>) -> Result<u64, KernReturn> {
-        if data.is_empty() {
-            return Err(KernReturn::InvalidArgument);
-        }
-        let size = data.len();
-        let aligned_size = align_up_page(size);
-        let vaddr = self.reserve_va_range(aligned_size)?;
-
-        if self.uses_hardware_pmap() {
-            let pages = aligned_size / PAGE_SIZE;
-            for i in 0..pages {
-                let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
-                let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-                self.pmap_mode
-                    .map_4k(va, frame.phys_addr(), PagePerms::USER_RO)
-                    .map_err(|_| KernReturn::ResourceShortage)?;
-                let chunk_start = i * PAGE_SIZE;
-                let chunk_end = (chunk_start + PAGE_SIZE).min(size);
-                self.pmap_mode
-                    .copy_to_mapped_vaddr(va, &data[chunk_start..chunk_end])
-                    .map_err(|_| KernReturn::Failure)?;
-                self.resident.insert(va, ResidentPage::ExclusiveHw(frame));
-            }
-        } else {
-            let pages = aligned_size / PAGE_SIZE;
-            for i in 0..pages {
-                let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-                let mut page_buf = [0u8; PAGE_SIZE];
-                let chunk_start = i * PAGE_SIZE;
-                if chunk_start < size {
-                    let take = (size - chunk_start).min(PAGE_SIZE);
-                    page_buf[..take].copy_from_slice(&data[chunk_start..chunk_start + take]);
-                }
-                self.resident
-                    .insert(va, ResidentPage::SimulatedPrivate(Box::new(page_buf)));
-            }
-        }
-
-        self.vmas.insert(
-            vaddr,
-            VmaArea {
-                start_vaddr: vaddr,
-                size_bytes: aligned_size,
-                unaligned_len: size,
-                prot: VmProt::RO,
-                source: VmaSource::StaticBuffer {
-                    data,
-                    data_offset: 0,
-                },
-            },
-        );
-        Ok(vaddr)
-    }
-
-    pub fn alloc_user_rw_buffer(&mut self, size_bytes: usize) -> Result<u64, KernReturn> {
-        if size_bytes == 0 {
-            return Err(KernReturn::InvalidArgument);
-        }
-        let aligned_size = align_up_page(size_bytes);
-        let vaddr = self.reserve_va_range(aligned_size)?;
-        let pages = aligned_size / PAGE_SIZE;
-
-        if self.uses_hardware_pmap() {
-            for i in 0..pages {
-                let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
-                let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-                self.pmap_mode
-                    .map_4k(va, frame.phys_addr(), PagePerms::USER_RW)
-                    .map_err(|_| KernReturn::ResourceShortage)?;
-                self.resident.insert(va, ResidentPage::ExclusiveHw(frame));
-            }
-        } else {
-            for i in 0..pages {
-                let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-                self.resident
-                    .insert(va, ResidentPage::SimulatedPrivate(Box::new([0u8; PAGE_SIZE])));
-            }
-        }
-
-        self.vmas.insert(
-            vaddr,
-            VmaArea {
-                start_vaddr: vaddr,
-                size_bytes: aligned_size,
-                unaligned_len: size_bytes,
-                prot: VmProt::RW,
-                source: VmaSource::AnonymousZero,
-            },
-        );
-        Ok(vaddr)
-    }
-
-    /// Maximum Out-of-Line (`MACH_MSG_OOL_DESCRIPTOR`) transfer size (`16 MiB`) preventing kernel heap DoS.
-    pub const MAX_OOL_INPUT_BYTES: usize = 16 * 1024 * 1024;
-
-    pub fn acquire_ool_input(
-        &mut self,
-        vaddr: u64,
-        size_bytes: usize,
-    ) -> Result<Arc<Vec<u8>>, KernReturn> {
-        if size_bytes > Self::MAX_OOL_INPUT_BYTES {
-            return Err(KernReturn::ResourceShortage);
-        }
-        if let Some(vma) = self.find_vma_containing(vaddr) {
-            let offset = (vaddr - vma.start_vaddr) as usize;
-            if offset.saturating_add(size_bytes) <= vma.unaligned_len {
-                if let VmaSource::StaticBuffer {
-                    ref data,
-                    data_offset,
-                } = vma.source
-                {
-                    if data_offset == 0 && offset == 0 && size_bytes == data.len() {
-                        return Ok(Arc::clone(data));
-                    }
-                    let s = data_offset + offset;
-                    if s + size_bytes <= data.len() {
-                        return Ok(Arc::new(data[s..s + size_bytes].to_vec()));
-                    }
-                }
-            }
-        }
-        let bytes = self.read_user_bytes(vaddr, size_bytes)?;
-        Ok(Arc::new(bytes))
     }
 }

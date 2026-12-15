@@ -686,5 +686,5 @@ pub(super) fn handle_preempt_sigsuspend_syscall(frame: &SyscallFrame) -> Syscall
         proc.signals.lock().set_blocked_mask(saved_mask);
         return act;
     }
-    suspend_or_short_spin_restart(frame, &proc, 250_000_000)
+    suspend_or_short_spin_restart(frame, &proc, 5_000_000_000)
 }

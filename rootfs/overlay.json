@@ -84,6 +84,7 @@
       "/private/var/db/nsurlsessiond",
       "/private/var/db/darwindaemon",
       "/private/var/db/cvms",
+      "/private/var/db/fseventsd",
       "/private/var/root/Library",
       "/private/var/root/Library/Caches",
       "/private/var/root/Library/Preferences",
@@ -136,6 +137,7 @@
         "com.apple.cfprefsd.xpc.daemon.plist",
         "com.apple.diskmanagementstartup.plist",
         "com.apple.storagekitd.plist",
+        "com.apple.DiskArbitration.diskarbitrationd.plist",
         "com.apple.sysmond.plist"
       ],
       "/System/Library/LaunchAgents": []
@@ -156,11 +158,11 @@
         "com.apple.coreservicesd.plist",
         "com.apple.coreservices.launchservicesd.plist",
         "com.apple.coreservices.appleevents.plist",
+        "com.apple.coreservices.sharedfilelistd.plist",
         "com.apple.FileCoordination.plist",
         "com.apple.cvmsServ.plist",
         "com.apple.lsd.plist",
         "com.apple.distnoted.xpc.daemon.plist",
-        "com.apple.pboard.plist",
         "com.apple.secinitd.plist",
         "com.apple.notifyd.plist",
         "com.apple.bsd.dirhelper.plist",
@@ -168,6 +170,12 @@
         "com.apple.diskmanagementstartup.plist",
         "com.apple.storagekitd.plist",
         "com.apple.diskimagesiod.plist",
+        "com.apple.diskimagesiod.ram.plist",
+        "com.apple.diskimagesiod.spb.plist",
+        "com.apple.hdiejectd.plist",
+        "com.apple.fseventsd.plist",
+        "com.apple.iconservices.iconservicesd.plist",
+        "com.apple.iconservices.iconservicesagent.plist",
         "com.apple.logd.plist",
         "com.apple.logd_helper.plist",
         "com.apple.InstallerProgress.plist",
@@ -197,7 +205,11 @@
         "com.apple.cvmsCompAgent_x86_64.plist",
         "com.apple.cvmsCompAgent_x86_64_1.plist",
         "com.apple.secd.plist",
-        "com.apple.security.agent.plist"
+        "com.apple.security.agent.plist",
+        "com.apple.iconservices.iconservicesagent.plist",
+        "com.apple.tccd.plist",
+        "com.apple.installerauthagent.plist",
+        "com.apple.coreservices.sharedfilelistd.plist"
       ]
     }
   },

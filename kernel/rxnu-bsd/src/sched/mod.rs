@@ -271,6 +271,10 @@ impl SchedulerInner {
 
     pub(crate) fn wake_expired_sleepers(&mut self, now_ns: u64) {
         self.reap_cross_proc_fatal_signals();
+        self.wake_expired_sleepers_without_reap(now_ns);
+    }
+
+    fn wake_expired_sleepers_without_reap(&mut self, now_ns: u64) {
         for t in &mut self.tasks {
             match t.state {
                 SchedProcState::SleepingUntilNs(deadline) => {
@@ -486,7 +490,10 @@ impl SchedulerInner {
             return PreemptDecision::FinishSchedulerLoop(0);
         }
         let now_ns = monotonic_ns();
-        self.wake_expired_sleepers(now_ns);
+        if cpu == 0 {
+            self.reap_cross_proc_fatal_signals();
+        }
+        self.wake_expired_sleepers_without_reap(now_ns);
         if cpu == 0 && (self.timer_ticks & 3) == 0 {
             let _ = self.pump_all_workqueues();
         }
@@ -619,6 +626,8 @@ impl SchedulerInner {
 
 pub(crate) static GLOBAL_PREEMPT_SCHED: IrqSpinLock<Option<SchedulerInner>> =
     IrqSpinLock::new(None);
+static CACHED_PREEMPT_ROOT_VFS: IrqSpinLock<Option<Arc<crate::vfs::RamFs>>> =
+    IrqSpinLock::new(None);
 
 pub(crate) fn is_multi_task_preempt_active() -> bool {
     GLOBAL_PREEMPT_SCHED
@@ -664,10 +673,7 @@ fn preempt_page_fault_bridge(fault_va: u64, error_code: u64, cr3_phys: u64) -> b
 fn preempt_timer_bridge(ctx: &SavedRing3Context) -> PreemptDecision {
     if current_cpu_slot() == 0 {
         pump_hw_network_io();
-        let vfs_opt = GLOBAL_PREEMPT_SCHED
-            .lock()
-            .as_ref()
-            .and_then(|s| s.tasks.first().map(|t| Arc::clone(&t.proc.vfs)));
+        let vfs_opt = CACHED_PREEMPT_ROOT_VFS.lock().as_ref().cloned();
         if let Some(vfs) = vfs_opt {
             let _ = vfs.poll_console_serial_rx();
         }
@@ -740,6 +746,7 @@ fn run_preemptive_processes_inner(
     }
 
     update_global_commpage_preempt_ticks(0);
+    *CACHED_PREEMPT_ROOT_VFS.lock() = tasks.first().map(|t| Arc::clone(&t.proc.vfs));
 
     *GLOBAL_PREEMPT_SCHED.lock() = Some(SchedulerInner {
         router,
@@ -765,6 +772,7 @@ fn run_preemptive_processes_inner(
     register_preempt_timer_handler(None);
     register_user_exception_handler(None);
     register_page_fault_handler(None);
+    *CACHED_PREEMPT_ROOT_VFS.lock() = None;
 
     let finished = GLOBAL_PREEMPT_SCHED
         .lock()

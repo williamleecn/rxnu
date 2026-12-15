@@ -41,6 +41,7 @@ struct SavedCursorPixel {
     byte_off: usize,
     under_u32: u32,
     drawn_u32: u32,
+    src_bgra: [u8; 4],
 }
 
 struct GopCursorState {
@@ -52,6 +53,7 @@ struct GopCursorState {
     x: i32,
     y: i32,
     visible: bool,
+    image_dirty: bool,
     image: Vec<u8>,
     opaque_pixels: Vec<(i16, i16, [u8; 4])>,
     image_updates: u64,
@@ -70,6 +72,7 @@ impl Default for GopCursorState {
             x: 0,
             y: 0,
             visible: true,
+            image_dirty: false,
             image: Vec::new(),
             opaque_pixels: Vec::new(),
             image_updates: 0,
@@ -84,6 +87,15 @@ fn blend_cursor_pixel(format: PixelFormat, under_u32: u32, src_bgra: [u8; 4]) ->
     let a = src_bgra[3];
     if a == 0 {
         return None;
+    }
+    if a == 0xFF {
+        let opaque = match format {
+            PixelFormat::Rgbx8888 => [src_bgra[2], src_bgra[1], src_bgra[0], 0xFF],
+            PixelFormat::Bgrx8888 | PixelFormat::None => {
+                [src_bgra[0], src_bgra[1], src_bgra[2], 0xFF]
+            }
+        };
+        return Some(u32::from_le_bytes(opaque));
     }
     let inv_a = (255u32).saturating_sub(a as u32);
     let blend_ch = |src_c: u8, dst_c: u8| -> u8 {
@@ -282,6 +294,7 @@ impl GopFramebufferBackend {
     /// Restores any previously saved under-cursor pixels (preserving concurrent Ring-3 window
     /// writes via `cur_u32 == sp.drawn_u32`) and alpha-blits the current cursor onto GOP VRAM.
     fn refresh_cursor_on_vram(&self, g: &mut GopCursorState) {
+        g.image_dirty = false;
         let can_draw = g.visible && !g.opaque_pixels.is_empty();
         let origin_x = g.x.saturating_sub(g.hot_x as i32);
         let origin_y = g.y.saturating_sub(g.hot_y as i32);
@@ -322,6 +335,7 @@ impl GopFramebufferBackend {
                                     byte_off: vram_off,
                                     under_u32,
                                     drawn_u32,
+                                    src_bgra,
                                 });
                             }
                         }
@@ -356,6 +370,7 @@ impl GopFramebufferBackend {
                                 byte_off: vram_off,
                                 under_u32,
                                 drawn_u32,
+                                src_bgra,
                             });
                         }
                     }
@@ -365,6 +380,55 @@ impl GopFramebufferBackend {
         }
 
         g.saved_pixels.clear();
+    }
+
+    /// Repairs ONLY stationary cursor pixels overwritten by Ring-3 `WindowServer` since the last
+    /// blit (`cur_u32 != sp.drawn_u32`), performing zero VRAM writes when untouched.
+    fn repair_stationary_cursor_on_vblank(&self, g: &mut GopCursorState) {
+        if g.image_dirty {
+            self.refresh_cursor_on_vram(g);
+            return;
+        }
+        if !g.visible || g.saved_pixels.is_empty() {
+            return;
+        }
+        let fmt = self.info.format;
+        if let Some(ref rev) = self.vram_mmio {
+            let Some(guard) = rev.try_access() else {
+                return;
+            };
+            for sp in &mut g.saved_pixels {
+                if sp.byte_off + 4 <= guard.len() {
+                    if let Ok(cur_u32) = guard.read_u32(sp.byte_off) {
+                        if cur_u32 != sp.drawn_u32 {
+                            sp.under_u32 = cur_u32;
+                            if let Some(drawn_u32) = blend_cursor_pixel(fmt, cur_u32, sp.src_bgra) {
+                                if guard.write_u32(sp.byte_off, drawn_u32).is_ok() {
+                                    sp.drawn_u32 = drawn_u32;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(ref fb_lock) = self.fallback_vram {
+            let mut buf = fb_lock.lock();
+            for sp in &mut g.saved_pixels {
+                if sp.byte_off + 4 <= buf.len() {
+                    if let Some(cur_u32) = buf.read_u32(sp.byte_off) {
+                        if cur_u32 != sp.drawn_u32 {
+                            sp.under_u32 = cur_u32;
+                            if let Some(drawn_u32) = blend_cursor_pixel(fmt, cur_u32, sp.src_bgra) {
+                                buf.write_u32(sp.byte_off, drawn_u32);
+                                sp.drawn_u32 = drawn_u32;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn native_mode(&self) -> DisplayModeDesc {
@@ -471,6 +535,7 @@ impl FramebufferBackend for GopFramebufferBackend {
         g.height = height;
         g.hot_x = hot_x;
         g.hot_y = hot_y;
+        g.image_dirty = true;
         g.image = rgba_pixels.to_vec();
         g.opaque_pixels.clear();
         let w = width as usize;
@@ -496,6 +561,9 @@ impl FramebufferBackend for GopFramebufferBackend {
             }
         }
         g.image_updates = g.image_updates.saturating_add(1);
+        if g.visible && !g.saved_pixels.is_empty() {
+            self.refresh_cursor_on_vram(&mut g);
+        }
         Ok(())
     }
 
@@ -510,7 +578,9 @@ impl FramebufferBackend for GopFramebufferBackend {
         let needs_blit = x != g.x
             || y != g.y
             || visible != g.visible
-            || (visible && g.saved_pixels.is_empty() && !g.image.is_empty());
+            || frame != g.frame
+            || g.image_dirty
+            || (visible && g.saved_pixels.is_empty() && !g.opaque_pixels.is_empty());
         g.x = x;
         g.y = y;
         g.visible = visible;
@@ -520,6 +590,11 @@ impl FramebufferBackend for GopFramebufferBackend {
             self.refresh_cursor_on_vram(&mut g);
         }
         Ok(())
+    }
+
+    fn on_vblank_tick(&self) {
+        let mut g = self.cursor.lock();
+        self.repair_stationary_cursor_on_vblank(&mut g);
     }
 
     fn extra_properties(&self, out: &mut PropMap) {

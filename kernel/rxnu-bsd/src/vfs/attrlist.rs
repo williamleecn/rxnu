@@ -470,7 +470,7 @@ impl RamFs {
             b.push_cstring(1, ATTR_VOL_FSTYPENAME, fsname);
         }
         if (vol & ATTR_VOL_FSSUBTYPE) != 0 {
-            b.push_u32(1, ATTR_VOL_FSSUBTYPE, 0);
+            b.push_u32(1, ATTR_VOL_FSSUBTYPE, mnt.fssubtype);
         }
         if (vol & ATTR_VOL_OWNER) != 0 {
             b.push_u32(1, ATTR_VOL_OWNER, 0);

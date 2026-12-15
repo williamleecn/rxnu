@@ -324,3 +324,124 @@ fn test_registry_entry_canonical_service_port_coalescing_in_ipc_space() {
     assert_eq!(p1, p2, "same RegistryEntry must coalesce to identical Mach PortName");
     assert_eq!(p2, p3);
 }
+
+#[test]
+fn test_wave11_iostorage_apfs_conforms_to_and_semantic_property_matching() {
+    let reg = IoRegistry::new();
+
+    for scheme_cls in [
+        "IOGUIDPartitionScheme",
+        "IOApplePartitionScheme",
+        "IOFDiskPartitionScheme",
+        "AppleGUIDPartitionScheme",
+    ] {
+        let scheme = RegistryEntry::new(scheme_cls, scheme_cls, PropMap::new());
+        assert_eq!(scheme.superclass_name(), "IOPartitionScheme");
+        assert!(scheme.conforms_to("IOPartitionScheme"));
+        assert!(scheme.conforms_to("IOStorage"));
+        assert!(scheme.conforms_to("IOService"));
+        assert!(!scheme.conforms_to("IOMedia"));
+    }
+
+    for storage_cls in [
+        "AppleAPFSContainerScheme",
+        "AppleAPFSContainer",
+        "AppleVirtIOBlockStorage",
+    ] {
+        let st = RegistryEntry::new(storage_cls, storage_cls, PropMap::new());
+        assert_eq!(st.superclass_name(), "IOStorage");
+        assert!(st.conforms_to("IOStorage"));
+        assert!(!st.conforms_to("IOMedia"));
+    }
+
+    for media_cls in [
+        "AppleAPFSMedia",
+        "AppleAPFSVolume",
+        "AppleAPFSSnapshot",
+        "IOCDMedia",
+        "IODVDMedia",
+        "IOBDMedia",
+    ] {
+        let m = RegistryEntry::new(media_cls, media_cls, PropMap::new());
+        assert_eq!(m.superclass_name(), "IOMedia");
+        assert!(m.conforms_to("IOMedia"));
+        assert!(m.conforms_to("IOStorage"));
+        assert!(m.conforms_to("IOService"));
+    }
+
+    let mut proto = PropMap::new();
+    proto.insert("Physical Interconnect", OsValue::string("Virtual Interface"));
+    proto.insert("Physical Interconnect Location", OsValue::string("Internal"));
+
+    let mut vol_props = PropMap::new();
+    vol_props.insert("BSD Name", OsValue::string("disk3s1"));
+    vol_props.insert("BSD Unit", OsValue::u64(3));
+    vol_props.insert("BSD Minor", OsValue::u64(49));
+    vol_props.insert("Leaf", OsValue::Bool(true));
+    vol_props.insert(
+        "Content Hint",
+        OsValue::string("41504653-0000-11AA-AA11-00306543ECAC"),
+    );
+    vol_props.insert("Protocol Characteristics", proto.into_os_value());
+
+    let apfs_vol = RegistryEntry::new("Macintosh HD - Data@1", "AppleAPFSVolume", vol_props);
+    let vol_id = apfs_vol.entry_id();
+    RegistryEntry::attach_child(reg.root(), Arc::clone(&apfs_vol));
+
+    // 1. Top-level `IOBSDNameMatching` with `Symbol` vs stored `Str`, and width-agnostic `u32` vs `u64`
+    let bsd_match = OsValue::Dict(vec![
+        ("IOProviderClass".to_string(), OsValue::sym("IOMedia")),
+        ("BSD Name".to_string(), OsValue::sym("disk3s1")),
+    ]);
+    assert_eq!(reg.find_matching_services(&bsd_match).len(), 1);
+
+    let id_match_u32_or_u64 = OsValue::Dict(vec![(
+        "IORegistryEntryID".to_string(),
+        OsValue::Number {
+            value: vol_id,
+            bit_width: 32,
+        },
+    )]);
+    assert_eq!(reg.find_matching_services(&id_match_u32_or_u64).len(), 1);
+
+    // 2. `IOPropertyMatch` with width-agnostic `u32` (`BSD Unit`) + recursive subset `Dict` (`Protocol Characteristics`)
+    let subset_match = OsValue::Dict(vec![
+        ("IOProviderClass".to_string(), OsValue::string("IOStorage")),
+        (
+            "IOPropertyMatch".to_string(),
+            OsValue::Dict(vec![
+                ("BSD Unit".to_string(), OsValue::u32(3)),
+                (
+                    "Protocol Characteristics".to_string(),
+                    OsValue::Dict(vec![(
+                        "Physical Interconnect".to_string(),
+                        OsValue::sym("Virtual Interface"),
+                    )]),
+                ),
+            ]),
+        ),
+    ]);
+    assert_eq!(reg.find_matching_services(&subset_match).len(), 1);
+
+    // 3. `IOPropertyMatch` as an `Array` of `Dict`s (logical OR across personality clauses)
+    let array_or_match = OsValue::Dict(vec![
+        ("IOProviderClass".to_string(), OsValue::sym("IOMedia")),
+        (
+            "IOPropertyMatch".to_string(),
+            OsValue::Array(vec![
+                OsValue::Dict(vec![("Content Hint".to_string(), OsValue::string("Apple_HFS"))]),
+                OsValue::Dict(vec![
+                    (
+                        "Content Hint".to_string(),
+                        OsValue::sym("41504653-0000-11AA-AA11-00306543ECAC"),
+                    ),
+                    ("Leaf".to_string(), OsValue::Bool(true)),
+                    ("BSD Minor".to_string(), OsValue::u32(49)),
+                ]),
+            ]),
+        ),
+    ]);
+    let it = reg.find_matching_services(&array_or_match);
+    assert_eq!(it.len(), 1);
+    assert_eq!(it.next().unwrap().entry_id(), vol_id);
+}

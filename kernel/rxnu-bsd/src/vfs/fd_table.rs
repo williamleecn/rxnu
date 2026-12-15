@@ -18,6 +18,55 @@ pub struct FdTable {
 }
 
 impl FdTable {
+    #[inline]
+    pub(super) fn record_entry_holder_pid(entry: &VfsEntry, pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        match entry {
+            VfsEntry::PipeRead(p) => p.record_reader_pid(pid),
+            VfsEntry::PipeWrite(p) => p.record_writer_pid(pid),
+            VfsEntry::PtyMaster(p) => p.record_master_pid(pid),
+            VfsEntry::PtySlave(p) | VfsEntry::VtConsole(p) => p.record_slave_pid(pid),
+            _ => {}
+        }
+    }
+
+    /// Resolves peer PIDs to wake on `write` (`is_close = false`) or `close` (`is_close = true`):
+    /// - `Some([0; 4])` for local-only endpoints (`RegularFile`, `CharNull`, `CharRandom`, `CharZero`, `OsLog`, `DiskDevice`, or unheld peer);
+    /// - `Some(peer_pids)` for `PipeRead`/`PipeWrite`/`PtyMaster`/`PtySlave` when `!pid_overflow`;
+    /// - `None` for sockets or overflowed/unrecorded endpoints to preserve full broadcast wakeup semantics.
+    pub fn resolve_fd_peer_wake_pids(&self, fd: i32, is_close: bool) -> Option<[u32; 4]> {
+        let Some(entry) = self.table.get(&fd) else {
+            return Some([0; 4]);
+        };
+        match &entry.file.entry {
+            VfsEntry::RegularFile { .. }
+            | VfsEntry::StreamingApfsFile { .. }
+            | VfsEntry::Directory(_)
+            | VfsEntry::Symlink { .. }
+            | VfsEntry::CharNull
+            | VfsEntry::CharRandom
+            | VfsEntry::CharZero
+            | VfsEntry::OsLog { .. }
+            | VfsEntry::DiskDevice(_)
+            | VfsEntry::Kqueue(_)
+            | VfsEntry::PosixShm(_)
+            | VfsEntry::CharConsole => Some([0; 4]),
+            VfsEntry::PipeWrite(p) => p.peer_reader_wake_pids(),
+            VfsEntry::PipeRead(p) => {
+                if is_close {
+                    p.peer_writer_wake_pids()
+                } else {
+                    Some([0; 4])
+                }
+            }
+            VfsEntry::PtyMaster(p) => p.peer_slave_wake_pids(is_close),
+            VfsEntry::PtySlave(p) => p.peer_master_wake_pids(),
+            _ => None,
+        }
+    }
+
     pub fn new_with_stdio(vfs: Arc<RamFs>) -> Self {
         let mut table = BTreeMap::new();
         table.insert(
@@ -45,7 +94,16 @@ impl FdTable {
     }
 
     pub fn set_owner_pid(&mut self, pid: u32) {
+        let prev_pid = self.owner_pid;
         self.owner_pid = pid;
+        if pid != 0 {
+            for entry in self.table.values() {
+                if prev_pid != 0 && prev_pid != pid {
+                    Self::record_entry_holder_pid(&entry.file.entry, prev_pid);
+                }
+                Self::record_entry_holder_pid(&entry.file.entry, pid);
+            }
+        }
     }
 
     pub fn clone_for_fork(&self) -> Self {
@@ -53,7 +111,10 @@ impl FdTable {
             .table
             .iter()
             .filter(|(_, e)| crate::guarded_fd::GuardedFdSubsystem::should_inherit_on_fork(e))
-            .map(|(&k, v)| (k, v.clone()))
+            .map(|(&k, v)| {
+                Self::record_entry_holder_pid(&v.file.entry, self.owner_pid);
+                (k, v.clone())
+            })
             .collect();
         Self { vfs: Arc::clone(&self.vfs), owner_pid: self.owner_pid, table }
     }
@@ -280,6 +341,7 @@ impl FdTable {
         let fd = self.alloc_free_fd_from(0)?;
         let cloexec = (flags & O_CLOEXEC) != 0 || guard_id != 0;
         let open_file = OpenFile::new(entry, flags, init_offset, &self.vfs);
+        Self::record_entry_holder_pid(&open_file.entry, self.owner_pid);
         self.table.insert(
             fd,
             FdEntry::new_guarded(open_file, cloexec, guard_id, guard_flags),
@@ -288,7 +350,9 @@ impl FdTable {
     }
 
     pub fn clone_fd_entry(&self, fd: i32) -> BsdResult<OpenFileDesc> {
-        self.table.get(&fd).cloned().ok_or(Errno::Ebadf)
+        let desc = self.table.get(&fd).cloned().ok_or(Errno::Ebadf)?;
+        Self::record_entry_holder_pid(&desc.file.entry, self.owner_pid);
+        Ok(desc)
     }
 
     pub fn install_any_free_fd(&mut self, mut desc: OpenFileDesc) -> BsdResult<i32> {
@@ -296,6 +360,7 @@ impl FdTable {
         desc.fd_flags &= !FD_CLOEXEC;
         desc.guard_id = 0;
         desc.guard_flags = 0;
+        Self::record_entry_holder_pid(&desc.file.entry, self.owner_pid);
         self.table.insert(fd, desc);
         Ok(fd)
     }
@@ -307,6 +372,7 @@ impl FdTable {
         desc.fd_flags &= !FD_CLOEXEC;
         desc.guard_id = 0;
         desc.guard_flags = 0;
+        Self::record_entry_holder_pid(&desc.file.entry, self.owner_pid);
         self.table.insert(dst_fd, desc);
         Ok(())
     }
@@ -365,6 +431,7 @@ impl FdTable {
         if (file.flags() & 0x3) == O_WRONLY {
             return Err(Errno::Ebadf);
         }
+        Self::record_entry_holder_pid(&file.entry, self.owner_pid);
         match &file.entry {
             VfsEntry::RegularFile { path, buf, .. } => {
                 let g = buf.lock();
@@ -484,6 +551,7 @@ impl FdTable {
         if (file.flags() & 0x3) == O_RDONLY {
             return Err(Errno::Ebadf);
         }
+        Self::record_entry_holder_pid(&file.entry, self.owner_pid);
         match &file.entry {
             VfsEntry::RegularFile {
                 path,
@@ -783,7 +851,6 @@ impl FdTable {
             _ => Err(Errno::Einval),
         }
     }
-
 }
 
 #[path = "fd_poll_dup_tty.rs"]

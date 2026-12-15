@@ -20,6 +20,23 @@ static NEXT_PTY_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 static PTY_HANDLE_REGISTRY: IrqSpinLock<BTreeMap<u64, Weak<PtyPair>>> =
     IrqSpinLock::new(BTreeMap::new());
 
+#[inline]
+fn insert_holder_pid(slots: &mut [u32; 4], overflow: &mut bool, pid: u32) {
+    if pid == 0 || *overflow {
+        return;
+    }
+    for s in slots.iter_mut() {
+        if *s == pid {
+            return;
+        }
+        if *s == 0 {
+            *s = pid;
+            return;
+        }
+    }
+    *overflow = true;
+}
+
 /// Resolves a tagged PTY `EVFILT_READ` identifier (`"__pty_m:<id>"` or `"__pty_s:<id>"`)
 /// to `(exact_readable_bytes, peer_closed_eof)` without locking `FdTable`.
 pub fn poll_pty_evfilt_read(tag: &str) -> Option<(usize, bool)> {
@@ -125,6 +142,9 @@ struct PipeInner {
     buf: VecDeque<u8>,
     readers_open: usize,
     writers_open: usize,
+    reader_pids: [u32; 4],
+    writer_pids: [u32; 4],
+    pid_overflow: bool,
 }
 
 /// Thread-safe POSIX anonymous pipe buffer (`PIPE_BUF = 16384`, max buffered `256 KiB`)
@@ -150,6 +170,9 @@ impl PipeBuffer {
                 buf: VecDeque::with_capacity(4096),
                 readers_open: 0,
                 writers_open: 0,
+                reader_pids: [0; 4],
+                writer_pids: [0; 4],
+                pid_overflow: false,
             }),
         })
     }
@@ -161,6 +184,9 @@ impl PipeBuffer {
                 buf: VecDeque::with_capacity(4096),
                 readers_open: 1,
                 writers_open: 1,
+                reader_pids: [0; 4],
+                writer_pids: [0; 4],
+                pid_overflow: false,
             }),
         })
     }
@@ -172,6 +198,9 @@ impl PipeBuffer {
     pub fn remove_reader(&self) {
         let mut g = self.inner.lock();
         g.readers_open = g.readers_open.saturating_sub(1);
+        if g.readers_open == 0 {
+            g.reader_pids = [0; 4];
+        }
     }
 
     pub fn add_writer(&self) {
@@ -181,6 +210,45 @@ impl PipeBuffer {
     pub fn remove_writer(&self) {
         let mut g = self.inner.lock();
         g.writers_open = g.writers_open.saturating_sub(1);
+        if g.writers_open == 0 {
+            g.writer_pids = [0; 4];
+        }
+    }
+
+    pub fn record_reader_pid(&self, pid: u32) {
+        let mut g = self.inner.lock();
+        let mut ov = g.pid_overflow;
+        insert_holder_pid(&mut g.reader_pids, &mut ov, pid);
+        g.pid_overflow = ov;
+    }
+
+    pub fn record_writer_pid(&self, pid: u32) {
+        let mut g = self.inner.lock();
+        let mut ov = g.pid_overflow;
+        insert_holder_pid(&mut g.writer_pids, &mut ov, pid);
+        g.pid_overflow = ov;
+    }
+
+    pub fn peer_reader_wake_pids(&self) -> Option<[u32; 4]> {
+        let g = self.inner.lock();
+        if g.readers_open == 0 {
+            Some([0; 4])
+        } else if g.pid_overflow || g.reader_pids == [0; 4] {
+            None
+        } else {
+            Some(g.reader_pids)
+        }
+    }
+
+    pub fn peer_writer_wake_pids(&self) -> Option<[u32; 4]> {
+        let g = self.inner.lock();
+        if g.writers_open == 0 {
+            Some([0; 4])
+        } else if g.pid_overflow || g.writer_pids == [0; 4] {
+            None
+        } else {
+            Some(g.writer_pids)
+        }
     }
 
     pub fn write(&self, src: &[u8]) -> BsdResult<usize> {
@@ -250,6 +318,9 @@ struct PtyInner {
     master_ever_opened: bool,
     slave_ever_opened: bool,
     pending_eof: usize,
+    master_pids: [u32; 4],
+    slave_pids: [u32; 4],
+    pid_overflow: bool,
 }
 
 /// Multi-instance Master/Slave Pseudo-Terminal & Console Line Discipline with full `termios`!
@@ -295,6 +366,9 @@ impl PtyPair {
                 master_ever_opened: false,
                 slave_ever_opened: false,
                 pending_eof: 0,
+                master_pids: [0; 4],
+                slave_pids: [0; 4],
+                pid_overflow: false,
             }),
         });
         {
@@ -334,6 +408,62 @@ impl PtyPair {
         g.master_ever_opened = false;
         g.slave_ever_opened = false;
         g.pending_eof = 0;
+        g.master_pids = [0; 4];
+        g.slave_pids = [0; 4];
+        g.pid_overflow = false;
+    }
+
+    pub fn record_master_pid(&self, pid: u32) {
+        let mut g = self.inner.lock();
+        let mut ov = g.pid_overflow;
+        insert_holder_pid(&mut g.master_pids, &mut ov, pid);
+        g.pid_overflow = ov;
+    }
+
+    pub fn record_slave_pid(&self, pid: u32) {
+        let mut g = self.inner.lock();
+        let mut ov = g.pid_overflow;
+        insert_holder_pid(&mut g.slave_pids, &mut ov, pid);
+        g.pid_overflow = ov;
+    }
+
+    pub fn peer_slave_wake_pids(&self, is_close: bool) -> Option<[u32; 4]> {
+        let g = self.inner.lock();
+        if is_close && g.masters_open <= 1 && g.fg_pgid > 1 {
+            return None;
+        }
+        if g.slaves_open == 0 && g.masters_open <= 1 {
+            return Some([0; 4]);
+        }
+        if g.pid_overflow {
+            return None;
+        }
+        let mut out = g.slave_pids;
+        let mut ov = false;
+        if g.fg_pgid > 1 {
+            insert_holder_pid(&mut out, &mut ov, g.fg_pgid);
+        }
+        if g.masters_open > 1 {
+            for &mp in &g.master_pids {
+                insert_holder_pid(&mut out, &mut ov, mp);
+            }
+        }
+        if ov || (g.slaves_open > 0 && out == [0; 4]) {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    pub fn peer_master_wake_pids(&self) -> Option<[u32; 4]> {
+        let g = self.inner.lock();
+        if g.masters_open == 0 {
+            Some([0; 4])
+        } else if g.pid_overflow || g.master_pids == [0; 4] {
+            None
+        } else {
+            Some(g.master_pids)
+        }
     }
 
     pub fn add_master(&self) {
@@ -352,6 +482,9 @@ impl PtyPair {
         let mut g = self.inner.lock();
         let was_open = g.masters_open > 0;
         g.masters_open = g.masters_open.saturating_sub(1);
+        if g.masters_open == 0 {
+            g.master_pids = [0; 4];
+        }
         if was_open && g.masters_open == 0 && g.fg_pgid > 1 {
             Some(g.fg_pgid)
         } else {
@@ -368,6 +501,9 @@ impl PtyPair {
     pub fn remove_slave(&self) {
         let mut g = self.inner.lock();
         g.slaves_open = g.slaves_open.saturating_sub(1);
+        if g.slaves_open == 0 {
+            g.slave_pids = [0; 4];
+        }
     }
 
     pub fn is_slave_closed_eof(&self) -> bool {
@@ -683,7 +819,13 @@ impl PtyPair {
     }
 
     pub fn set_foreground_pgid(&self, pgid: u32) {
-        self.inner.lock().fg_pgid = pgid;
+        let mut g = self.inner.lock();
+        g.fg_pgid = pgid;
+        if pgid > 1 {
+            let mut ov = g.pid_overflow;
+            insert_holder_pid(&mut g.slave_pids, &mut ov, pgid);
+            g.pid_overflow = ov;
+        }
     }
 
     pub fn controlling_session(&self) -> Option<u32> {
@@ -693,9 +835,17 @@ impl PtyPair {
     pub fn set_controlling_session(&self, sid: u32, pgid: u32) {
         let mut g = self.inner.lock();
         g.controlling_sid = Some(sid);
+        let mut ov = g.pid_overflow;
+        if sid > 1 {
+            insert_holder_pid(&mut g.slave_pids, &mut ov, sid);
+        }
         if pgid != 0 {
             g.fg_pgid = pgid;
+            if pgid > 1 {
+                insert_holder_pid(&mut g.slave_pids, &mut ov, pgid);
+            }
         }
+        g.pid_overflow = ov;
     }
 
     pub fn clear_controlling_session(&self, caller_sid: u32) {

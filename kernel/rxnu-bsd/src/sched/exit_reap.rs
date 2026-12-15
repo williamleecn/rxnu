@@ -2,6 +2,40 @@
 
 use super::*;
 
+struct RunningPidBitset {
+    low_bits: [u64; 8],
+    high_overflow: Vec<u32>,
+}
+
+impl RunningPidBitset {
+    fn new() -> Self {
+        Self {
+            low_bits: [0; 8],
+            high_overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, pid: u32) {
+        let word = (pid as usize) >> 6;
+        if word < self.low_bits.len() {
+            self.low_bits[word] |= 1u64 << (pid & 63);
+        } else if !self.high_overflow.contains(&pid) {
+            self.high_overflow.push(pid);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, pid: u32) -> bool {
+        let word = (pid as usize) >> 6;
+        if word < self.low_bits.len() {
+            (self.low_bits[word] & (1u64 << (pid & 63))) != 0
+        } else {
+            self.high_overflow.contains(&pid)
+        }
+    }
+}
+
 pub(crate) fn notify_proc_all_kqueues_exit(
     target: &BsdProcess,
     exited_pid: u32,
@@ -38,6 +72,12 @@ impl SchedulerInner {
         if self.tasks.is_empty() {
             return;
         }
+        let mut running_pids = RunningPidBitset::new();
+        for t in &self.tasks {
+            if t.state == SchedProcState::Running {
+                running_pids.insert(t.proc.pid);
+            }
+        }
         let cur_idx = self.active_idx();
         let cur_pid = self.tasks.get(cur_idx).map_or(0, |t| t.proc.pid);
         let cur_cr3 = self.tasks.get(cur_idx).map_or(0, |t| t.ctx.cr3_phys);
@@ -51,7 +91,7 @@ impl SchedulerInner {
                 && cr3 != cur_cr3
                 && !matches!(self.tasks[idx].state, SchedProcState::Exited(_))
                 && !ap_preempt::is_idx_or_cr3_active_on_any_cpu(idx, cr3)
-                && !self.tasks.iter().any(|o| o.proc.pid == pid && o.state == SchedProcState::Running)
+                && !running_pids.contains(pid)
             {
                 let fatal_opt = self.tasks[idx].proc.signals.lock().take_pending_default_terminate();
                 if let Some(sig) = fatal_opt {

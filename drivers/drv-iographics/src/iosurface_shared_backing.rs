@@ -488,11 +488,12 @@ impl IoSurfaceSharedRegistry {
         let (copy_w, copy_h) = (width.min(surf.spec.width - src_x) as usize, height.min(surf.spec.height - src_y) as usize);
         let (row_bytes, src_stride) = (copy_w.saturating_mul(4), surf.spec.bytes_per_row as usize);
         let src_guard = surf.pixel_backing.lock();
+        let mut row_buf = vec![0u8; row_bytes];
         let mut copied = 0usize;
         for row in 0..copy_h {
             let s_off = ((src_y as usize) + row).saturating_mul(src_stride).saturating_add((src_x as usize) * 4);
             let d_off = ((dst_y as usize) + row).saturating_mul(dst_stride_bytes).saturating_add((dst_x as usize) * 4);
-            if let Some(src_row) = src_guard.read_bytes_vec(s_off, row_bytes) { dst_buf.write_bytes(d_off, &src_row); copied += row_bytes; }
+            if src_guard.read_bytes_into(s_off, &mut row_buf) { dst_buf.write_bytes(d_off, &row_buf); copied += row_bytes; }
         }
         Ok(copied)
     }

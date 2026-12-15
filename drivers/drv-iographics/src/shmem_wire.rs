@@ -1,27 +1,53 @@
 //! Coherent physical-frame shared memory buffer (`SharedPageBuffer`), Darwin 64-bit
 //! `OSNotificationHeader64` Mach notification codec, and `StdFBShmem_t` layout helpers.
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE;
 use rxnu_hal::io::IoMem;
-use rxnu_hal::mm::{alloc_frame, PhysFrame, KERNEL_PMAP, PAGE_SIZE};
+use rxnu_hal::mm::{alloc_frame, copy_from_phys, copy_to_phys, PhysFrame, PAGE_SIZE};
+use rxnu_hal::sync::IrqSpinLock;
+use rxnu_mach::IpcPort;
 
 use crate::consts::*;
 use crate::wire::IoGBounds;
 
 static NEXT_SYNTHETIC_PA: AtomicU64 = AtomicU64::new(SYNTHETIC_SHMEM_PA_BASE);
 
+static IOGRAPHICS_PORT_WAKE_HOOK: IrqSpinLock<Option<fn(&Arc<IpcPort>)>> = IrqSpinLock::new(None);
+
+/// Registers the shared kernel thread-wakeup callback invoked whenever an `IOHIDSystem` or
+/// `IOFramebuffer` VBlank notification Mach message is enqueued onto a listener `IpcPort`.
+pub fn set_iographics_port_wake_hook(hook: fn(&Arc<IpcPort>)) {
+    *IOGRAPHICS_PORT_WAKE_HOOK.lock() = Some(hook);
+}
+
+/// Wakes any threads sleeping on `port` via the registered IOGraphics/HID port-wake callback.
+#[inline]
+pub fn wake_iographics_notification_port(port: &Arc<IpcPort>) {
+    if let Some(cb) = *IOGRAPHICS_PORT_WAKE_HOOK.lock() {
+        cb(port);
+    }
+}
+
+#[inline]
+fn phys_frame_in_direct_map(frame_pa: u64) -> bool {
+    let mut probe = [0u8; 1];
+    copy_from_phys(frame_pa.saturating_add((PAGE_SIZE - 1) as u64), &mut probe).is_ok()
+}
+
 /// Page-backed shared memory buffer supporting both bare-metal physical RAM frames
-/// (`PhysFrame` accessed directly through `PHYS_DIRECT_MAP_BASE` via `KERNEL_PMAP`) and
-/// host unit tests (shadow `Vec<u8>` with deterministic page-aligned synthetic physical
-/// addresses when `FRAME_ALLOCATOR` / `KERNEL_PMAP` is inactive).
+/// (`PhysFrame` accessed directly via `rxnu_hal::mm::{copy_from_phys, copy_to_phys}` with zero
+/// heap shadow allocation when the kernel direct physical map is active) and host unit tests
+/// (shadow `Vec<u8>` with deterministic page-aligned synthetic physical addresses).
 pub struct SharedPageBuffer {
     frames: Vec<PhysFrame>,
     synthetic_phys: Vec<u64>,
     shadow: Vec<u8>,
+    byte_len: usize,
+    zero_shadow_hw: bool,
 }
 
 impl SharedPageBuffer {
@@ -32,15 +58,22 @@ impl SharedPageBuffer {
             frames: Vec::new(),
             synthetic_phys: Vec::new(),
             shadow: Vec::new(),
+            byte_len: 0,
+            zero_shadow_hw: false,
         };
         buf.append_pages(count);
         buf
     }
 
+    #[inline]
+    fn is_zero_shadow_hw(&self) -> bool {
+        self.zero_shadow_hw
+    }
+
     /// Grows the buffer in place if it currently has fewer than `page_count` pages,
     /// preserving all existing page physical addresses and contents.
     pub fn ensure_pages(&mut self, page_count: usize) {
-        let cur_pages = self.shadow.len() / PAGE_SIZE;
+        let cur_pages = self.byte_len / PAGE_SIZE;
         if page_count > cur_pages {
             self.append_pages(page_count - cur_pages);
         }
@@ -50,6 +83,7 @@ impl SharedPageBuffer {
         if add_pages == 0 {
             return;
         }
+        let add_bytes = add_pages.saturating_mul(PAGE_SIZE);
         let use_real_frames = self.synthetic_phys.is_empty();
         if use_real_frames {
             let mut newly_alloc = Vec::with_capacity(add_pages);
@@ -63,28 +97,50 @@ impl SharedPageBuffer {
                 }
             }
             if all_ok {
-                let zero_page = [0u8; PAGE_SIZE];
-                for frame in &newly_alloc {
-                    let kva = PHYS_DIRECT_MAP_BASE + frame.phys_addr();
-                    let _ = KERNEL_PMAP.copy_to_mapped_vaddr(kva, &zero_page);
+                let direct_ok = newly_alloc
+                    .iter()
+                    .all(|f| phys_frame_in_direct_map(f.phys_addr()));
+                let prev_len = self.byte_len;
+                self.byte_len = prev_len.saturating_add(add_bytes);
+                if direct_ok && (prev_len == 0 || self.zero_shadow_hw) {
+                    // `alloc_frame()` already zeroes every physical frame; when covered by the
+                    // active kernel direct map, skip any redundant zero-fill loop and keep
+                    // `self.shadow` empty (`0` bytes on the kernel heap).
+                    self.frames.extend(newly_alloc);
+                    self.zero_shadow_hw = true;
+                    return;
                 }
+                if self.zero_shadow_hw && self.shadow.len() < prev_len {
+                    let mut materialized = vec![0u8; prev_len];
+                    let _ = self.read_from_phys(0, &mut materialized);
+                    self.shadow = materialized;
+                }
+                self.zero_shadow_hw = false;
                 self.frames.extend(newly_alloc);
-                self.shadow.resize(self.shadow.len() + add_pages * PAGE_SIZE, 0);
+                self.shadow.resize(self.byte_len, 0);
                 return;
             }
-            // Fall back cleanly if FRAME_ALLOCATOR is unavailable (host unit tests).
+            // Fall back cleanly if `FRAME_ALLOCATOR` is unavailable or exhausted (host unit tests).
             let existing = self.frames.len();
+            if existing > 0 && self.shadow.len() < self.byte_len {
+                let mut materialized = vec![0u8; self.byte_len];
+                let _ = self.read_from_phys(0, &mut materialized);
+                self.shadow = materialized;
+            }
+            self.zero_shadow_hw = false;
             self.frames.clear();
             for _ in 0..existing {
                 let pa = NEXT_SYNTHETIC_PA.fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
                 self.synthetic_phys.push(pa);
             }
         }
+        self.zero_shadow_hw = false;
         for _ in 0..add_pages {
             let pa = NEXT_SYNTHETIC_PA.fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
             self.synthetic_phys.push(pa);
         }
-        self.shadow.resize(self.shadow.len() + add_pages * PAGE_SIZE, 0);
+        self.byte_len = self.byte_len.saturating_add(add_bytes);
+        self.shadow.resize(self.byte_len, 0);
     }
 
     /// Returns the ordered list of 4 KiB-aligned physical page addresses backing this buffer.
@@ -103,24 +159,23 @@ impl SharedPageBuffer {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.shadow.len()
+        self.byte_len
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.shadow.is_empty()
+        self.byte_len == 0
     }
 
-    /// Returns a shadow slice reference; prefer `snapshot_vec()` or `read_bytes_vec()` when
-    /// reading data that Ring 3 `WindowServer` may have mutated directly through `UserPmap` PTEs.
+    /// Returns a shadow slice reference in host unit tests (`direct_map_limit == 0`).
+    /// Prefer `read_bytes_into()`, `read_bytes_vec()`, or `snapshot_vec()` for hardware-coherent reads.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         &self.shadow
     }
 
     /// Copies `dst.len()` bytes starting at `offset` directly from the backing physical RAM frames
-    /// (`PHYS_DIRECT_MAP_BASE + frame.phys_addr()` via `KERNEL_PMAP.copy_from_mapped_vaddr`)
-    /// whenever `!self.frames.is_empty()`, returning `true` if physical read succeeded.
+    /// via `rxnu_hal::mm::copy_from_phys` whenever `!self.frames.is_empty()`.
     fn read_from_phys(&self, offset: usize, dst: &mut [u8]) -> bool {
         if self.frames.is_empty() {
             return false;
@@ -128,7 +183,7 @@ impl SharedPageBuffer {
         let Some(end) = offset.checked_add(dst.len()) else {
             return false;
         };
-        if end > self.shadow.len() {
+        if end > self.byte_len {
             return false;
         }
         if dst.is_empty() {
@@ -143,17 +198,15 @@ impl SharedPageBuffer {
             let Some(frame) = self.frames.get(page_idx) else {
                 return false;
             };
-            let kva = PHYS_DIRECT_MAP_BASE + frame.phys_addr() + (in_page as u64);
-            if KERNEL_PMAP
-                .copy_from_mapped_vaddr(kva, &mut dst[copied..copied + chunk])
-                .is_err()
-            {
+            let pa = frame.phys_addr() + (in_page as u64);
+            let dst_chunk = &mut dst[copied..copied + chunk];
+            if copy_from_phys(pa, dst_chunk).is_err() {
                 if let Ok(io) = IoMem::from_phys_range(frame.phys_addr(), PAGE_SIZE) {
-                    for i in 0..chunk {
+                    for (i, slot) in dst_chunk.iter_mut().enumerate() {
                         let Ok(b) = io.read_u8(in_page + i) else {
                             return false;
                         };
-                        dst[copied + i] = b;
+                        *slot = b;
                     }
                 } else {
                     return false;
@@ -164,8 +217,7 @@ impl SharedPageBuffer {
         true
     }
 
-    /// Mirrors `data` out to the backing `PhysFrame` pages via `KERNEL_PMAP.copy_to_mapped_vaddr`
-    /// (`PHYS_DIRECT_MAP_BASE + frame.phys_addr()`), falling back to `IoMem::from_phys_range`.
+    /// Writes `data` directly to the backing `PhysFrame` pages via `rxnu_hal::mm::copy_to_phys`.
     fn mirror_to_phys(&self, offset: usize, data: &[u8]) {
         if self.frames.is_empty() || data.is_empty() {
             return;
@@ -178,8 +230,8 @@ impl SharedPageBuffer {
             let chunk = (PAGE_SIZE - in_page).min(data.len() - written);
             if let Some(frame) = self.frames.get(page_idx) {
                 let slice = &data[written..written + chunk];
-                let kva = PHYS_DIRECT_MAP_BASE + frame.phys_addr() + (in_page as u64);
-                if KERNEL_PMAP.copy_to_mapped_vaddr(kva, slice).is_err() {
+                let pa = frame.phys_addr() + (in_page as u64);
+                if copy_to_phys(pa, slice).is_err() {
                     if let Ok(io) = IoMem::from_phys_range(frame.phys_addr(), PAGE_SIZE) {
                         let mut i = 0usize;
                         while i < slice.len() {
@@ -205,15 +257,17 @@ impl SharedPageBuffer {
         }
     }
 
-    /// Bounds-checked write into both the shadow buffer and physical backing pages.
+    /// Bounds-checked write into physical backing pages (and host shadow buffer when active).
     pub fn write_bytes(&mut self, offset: usize, data: &[u8]) {
         let Some(end) = offset.checked_add(data.len()) else {
             return;
         };
-        if end > self.shadow.len() {
+        if end > self.byte_len {
             return;
         }
-        self.shadow[offset..end].copy_from_slice(data);
+        if !self.is_zero_shadow_hw() && end <= self.shadow.len() {
+            self.shadow[offset..end].copy_from_slice(data);
+        }
         self.mirror_to_phys(offset, data);
     }
 
@@ -252,23 +306,45 @@ impl SharedPageBuffer {
         self.write_bytes(offset, &val.to_le_bytes());
     }
 
-    /// Coherent byte-range read: reads directly from physical frames (`PHYS_DIRECT_MAP_BASE`)
-    /// whenever `!self.frames.is_empty()`, falling back to `self.shadow` in host unit tests.
+    /// Zero-allocation coherent byte-range read into caller-supplied `dst`.
+    pub fn read_bytes_into(&self, offset: usize, dst: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(dst.len()) else {
+            return false;
+        };
+        if end > self.byte_len {
+            return false;
+        }
+        if dst.is_empty() {
+            return true;
+        }
+        if self.read_from_phys(offset, dst) {
+            return true;
+        }
+        if let Some(src) = self.shadow.get(offset..end) {
+            dst.copy_from_slice(src);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Coherent byte-range read returning a freshly allocated `Vec<u8>`.
     pub fn read_bytes_vec(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
         let end = offset.checked_add(len)?;
-        if end > self.shadow.len() {
+        if end > self.byte_len {
             return None;
         }
         let mut out = vec![0u8; len];
-        if !self.read_from_phys(offset, &mut out) {
-            out.copy_from_slice(&self.shadow[offset..end]);
+        if self.read_bytes_into(offset, &mut out) {
+            Some(out)
+        } else {
+            None
         }
-        Some(out)
     }
 
     /// Returns a full coherent snapshot of the entire shared buffer from physical frames (or shadow).
     pub fn snapshot_vec(&self) -> Vec<u8> {
-        self.read_bytes_vec(0, self.shadow.len()).unwrap_or_default()
+        self.read_bytes_vec(0, self.byte_len).unwrap_or_default()
     }
 
     pub fn read_slice(&self, offset: usize, len: usize) -> Option<&[u8]> {
@@ -277,15 +353,8 @@ impl SharedPageBuffer {
     }
 
     pub fn read_u8(&self, offset: usize) -> Option<u8> {
-        if offset >= self.shadow.len() {
-            return None;
-        }
         let mut b = [0u8; 1];
-        if self.read_from_phys(offset, &mut b) {
-            Some(b[0])
-        } else {
-            self.shadow.get(offset).copied()
-        }
+        self.read_bytes_into(offset, &mut b).then_some(b[0])
     }
 
     pub fn read_i8(&self, offset: usize) -> Option<i8> {
@@ -293,15 +362,9 @@ impl SharedPageBuffer {
     }
 
     pub fn read_u16(&self, offset: usize) -> Option<u16> {
-        let end = offset.checked_add(2)?;
-        if end > self.shadow.len() {
-            return None;
-        }
         let mut b = [0u8; 2];
-        if !self.read_from_phys(offset, &mut b) {
-            b.copy_from_slice(&self.shadow[offset..end]);
-        }
-        Some(u16::from_le_bytes(b))
+        self.read_bytes_into(offset, &mut b)
+            .then_some(u16::from_le_bytes(b))
     }
 
     pub fn read_i16(&self, offset: usize) -> Option<i16> {
@@ -309,15 +372,9 @@ impl SharedPageBuffer {
     }
 
     pub fn read_u32(&self, offset: usize) -> Option<u32> {
-        let end = offset.checked_add(4)?;
-        if end > self.shadow.len() {
-            return None;
-        }
         let mut b = [0u8; 4];
-        if !self.read_from_phys(offset, &mut b) {
-            b.copy_from_slice(&self.shadow[offset..end]);
-        }
-        Some(u32::from_le_bytes(b))
+        self.read_bytes_into(offset, &mut b)
+            .then_some(u32::from_le_bytes(b))
     }
 
     pub fn read_i32(&self, offset: usize) -> Option<i32> {
@@ -325,15 +382,9 @@ impl SharedPageBuffer {
     }
 
     pub fn read_u64(&self, offset: usize) -> Option<u64> {
-        let end = offset.checked_add(8)?;
-        if end > self.shadow.len() {
-            return None;
-        }
         let mut b = [0u8; 8];
-        if !self.read_from_phys(offset, &mut b) {
-            b.copy_from_slice(&self.shadow[offset..end]);
-        }
-        Some(u64::from_le_bytes(b))
+        self.read_bytes_into(offset, &mut b)
+            .then_some(u64::from_le_bytes(b))
     }
 }
 
@@ -447,8 +498,10 @@ impl StdFbShmemLayout {
     }
 
     pub fn screen_bounds(buf: &SharedPageBuffer) -> Option<IoGBounds> {
-        let bytes = buf.read_bytes_vec(STD_FB_SHMEM_OFF_SCREEN_BOUNDS, IO_GBOUNDS_SIZE)?;
-        IoGBounds::decode(&bytes)
+        let mut bytes = [0u8; IO_GBOUNDS_SIZE];
+        buf.read_bytes_into(STD_FB_SHMEM_OFF_SCREEN_BOUNDS, &mut bytes)
+            .then(|| IoGBounds::decode(&bytes))
+            .flatten()
     }
 
     pub fn set_vbl(buf: &mut SharedPageBuffer, vbl_time: u64, vbl_delta: u64, vbl_count: u32) {
@@ -520,5 +573,46 @@ impl StdFbShmemLayout {
         let off = Self::cursor_frame_offset(frame_idx, frame_stride_bytes);
         buf.read_bytes_vec(off, pixel_bytes)
             .unwrap_or_else(|| vec![0u8; pixel_bytes])
+    }
+
+    /// Computes a zero-allocation 64-bit FNV-1a checksum over `(w, h, hot_x, hot_y)` and
+    /// `pixel_bytes` of cursor `frame_idx` in `buf`, returning a guaranteed non-zero hash.
+    pub fn hash_cursor_frame_fnv1a(
+        buf: &SharedPageBuffer,
+        frame_idx: usize,
+        frame_stride_bytes: usize,
+        w: u32,
+        h: u32,
+        hot_x: i16,
+        hot_y: i16,
+        pixel_bytes: usize,
+    ) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = FNV_OFFSET;
+        let mut header = [0u8; 12];
+        header[0..4].copy_from_slice(&w.to_le_bytes());
+        header[4..8].copy_from_slice(&h.to_le_bytes());
+        header[8..10].copy_from_slice(&hot_x.to_le_bytes());
+        header[10..12].copy_from_slice(&hot_y.to_le_bytes());
+        for &b in &header {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        let base_off = Self::cursor_frame_offset(frame_idx, frame_stride_bytes);
+        let mut chunk = [0u8; 256];
+        let mut done = 0usize;
+        while done < pixel_bytes {
+            let n = (pixel_bytes - done).min(chunk.len());
+            if !buf.read_bytes_into(base_off + done, &mut chunk[..n]) {
+                chunk[..n].fill(0);
+            }
+            for &b in &chunk[..n] {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+            done += n;
+        }
+        if hash == 0 { 1 } else { hash }
     }
 }

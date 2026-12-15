@@ -199,6 +199,7 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "hw.targettype" => Some(&[6, 111]),
         "hw.osenvironment" => Some(&[1, 107]),
         "hw.ephemeral_storage" => Some(&[1, 106]),
+        "hw.use_kernelmanagerd" => Some(&[6, 113]),
         "security.mac.amfi.developer_mode_status"
         | "security.mac.amfi.developer_mode_resolved" => Some(&[1, 106]),
         "security.mac.amfi.allow_only_platform_code"
@@ -880,6 +881,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (6, 110) => Ok((b"RXNU Virtual x86_64 CPU\0".to_vec(), false)),
         (6, 111) => Ok((b"Mac\0".to_vec(), false)),
         (6, 112) => Ok((1_000_000_000u64.to_le_bytes().to_vec(), true)),
+        (6, 113) => Ok((0u32.to_le_bytes().to_vec(), true)),
         _ => Err(Errno::Enoent),
     }
 }

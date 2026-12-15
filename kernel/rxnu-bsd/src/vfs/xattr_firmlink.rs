@@ -33,6 +33,7 @@ pub const DATA_VOLUME_MOUNT_POINT: &str = "/System/Volumes/Data";
 #[derive(Debug, Clone)]
 pub struct VfsMountStatEntry {
     pub fstype_id: u32,
+    pub fssubtype: u32,
     pub fstype_name: &'static [u8],
     pub mnton: String,
     pub mntfrom: String,
@@ -61,7 +62,7 @@ impl VfsMountStatEntry {
         s[56..60].copy_from_slice(&0u32.to_le_bytes());
         s[60..64].copy_from_slice(&self.fstype_id.to_le_bytes());
         s[64..68].copy_from_slice(&self.flags.to_le_bytes());
-        s[68..72].copy_from_slice(&0u32.to_le_bytes());
+        s[68..72].copy_from_slice(&self.fssubtype.to_le_bytes());
         let ft_len = self.fstype_name.len().min(15);
         s[72..72 + ft_len].copy_from_slice(&self.fstype_name[..ft_len]);
         let on_bytes = self.mnton.as_bytes();
@@ -273,6 +274,7 @@ impl RamFs {
             let total_files = (hfs.file_count() as u64) + (hfs.folder_count() as u64);
             list.push(VfsMountStatEntry {
                 fstype_id: 0x11,
+                fssubtype: 1, // Journaled HFS+ (`HFSJ`)
                 fstype_name: b"hfs",
                 mnton: String::from("/"),
                 mntfrom: String::from("/dev/disk0s2"),
@@ -288,6 +290,7 @@ impl RamFs {
             let file_cnt = self.files.lock().len() as u64;
             list.push(VfsMountStatEntry {
                 fstype_id: 0x1A,
+                fssubtype: 1, // Case-insensitive APFS
                 fstype_name: b"apfs",
                 mnton: String::from("/"),
                 mntfrom: String::from("/dev/disk0s1"),
@@ -303,6 +306,7 @@ impl RamFs {
 
         list.push(VfsMountStatEntry {
             fstype_id: 0x13,
+            fssubtype: 0,
             fstype_name: b"devfs",
             mnton: String::from("/dev"),
             mntfrom: String::from("devfs"),
@@ -321,6 +325,7 @@ impl RamFs {
             {
                 list.push(VfsMountStatEntry {
                     fstype_id: 0x1A,
+                    fssubtype: 1, // Case-insensitive APFS
                     fstype_name: b"apfs",
                     mnton: String::from(DATA_VOLUME_MOUNT_POINT),
                     mntfrom: format!("/dev/{}", bsd),
@@ -336,6 +341,7 @@ impl RamFs {
                 let data_files = self.files.lock().len() as u64;
                 list.push(VfsMountStatEntry {
                     fstype_id: 0x1A,
+                    fssubtype: 1, // Case-insensitive APFS
                     fstype_name: b"apfs",
                     mnton: String::from(DATA_VOLUME_MOUNT_POINT),
                     mntfrom: String::from("/dev/disk1s1"),
@@ -354,9 +360,10 @@ impl RamFs {
             let _ = fat_vol;
             list.push(VfsMountStatEntry {
                 fstype_id: 0x10,
+                fssubtype: 0,
                 fstype_name: b"msdos",
                 mnton: mp.clone(),
-                mntfrom: format!("/dev/disk{}s1", idx + 2),
+                mntfrom: format!("/dev/disk{}s1", idx + 4),
                 bsize: 4096,
                 blocks: 2048,
                 bfree: 1536,
