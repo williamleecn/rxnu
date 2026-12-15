@@ -53,6 +53,7 @@ struct GopCursorState {
     y: i32,
     visible: bool,
     image: Vec<u8>,
+    opaque_pixels: Vec<(i16, i16, [u8; 4])>,
     image_updates: u64,
     state_updates: u64,
     saved_pixels: Vec<SavedCursorPixel>,
@@ -70,6 +71,7 @@ impl Default for GopCursorState {
             y: 0,
             visible: true,
             image: Vec::new(),
+            opaque_pixels: Vec::new(),
             image_updates: 0,
             state_updates: 0,
             saved_pixels: Vec::new(),
@@ -280,10 +282,7 @@ impl GopFramebufferBackend {
     /// Restores any previously saved under-cursor pixels (preserving concurrent Ring-3 window
     /// writes via `cur_u32 == sp.drawn_u32`) and alpha-blits the current cursor onto GOP VRAM.
     fn refresh_cursor_on_vram(&self, g: &mut GopCursorState) {
-        let can_draw = g.visible
-            && g.width > 0
-            && g.height > 0
-            && g.image.len() >= (g.width as usize).saturating_mul(g.height as usize).saturating_mul(4);
+        let can_draw = g.visible && !g.opaque_pixels.is_empty();
         let origin_x = g.x.saturating_sub(g.hot_x as i32);
         let origin_y = g.y.saturating_sub(g.hot_y as i32);
         let eff_w = self.effective_width as i32;
@@ -308,39 +307,22 @@ impl GopFramebufferBackend {
             if !can_draw {
                 return;
             }
-            let cw = g.width as i32;
-            let ch = g.height as i32;
-            for cy in 0..ch {
-                let sy = origin_y + cy;
-                if sy < 0 || sy >= eff_h {
+            for &(cx, cy, src_bgra) in &g.opaque_pixels {
+                let sx = origin_x + (cx as i32);
+                let sy = origin_y + (cy as i32);
+                if sx < 0 || sx >= eff_w || sy < 0 || sy >= eff_h {
                     continue;
                 }
-                for cx in 0..cw {
-                    let sx = origin_x + cx;
-                    if sx < 0 || sx >= eff_w {
-                        continue;
-                    }
-                    let img_off = ((cy as usize) * (g.width as usize) + (cx as usize)) * 4;
-                    let src_bgra = [
-                        g.image[img_off],
-                        g.image[img_off + 1],
-                        g.image[img_off + 2],
-                        g.image[img_off + 3],
-                    ];
-                    if src_bgra[3] == 0 {
-                        continue;
-                    }
-                    let vram_off = ((sy as usize) * stride + (sx as usize)) * 4;
-                    if vram_off + 4 <= guard.len() {
-                        if let Ok(under_u32) = guard.read_u32(vram_off) {
-                            if let Some(drawn_u32) = blend_cursor_pixel(fmt, under_u32, src_bgra) {
-                                if guard.write_u32(vram_off, drawn_u32).is_ok() {
-                                    g.saved_pixels.push(SavedCursorPixel {
-                                        byte_off: vram_off,
-                                        under_u32,
-                                        drawn_u32,
-                                    });
-                                }
+                let vram_off = ((sy as usize) * stride + (sx as usize)) * 4;
+                if vram_off + 4 <= guard.len() {
+                    if let Ok(under_u32) = guard.read_u32(vram_off) {
+                        if let Some(drawn_u32) = blend_cursor_pixel(fmt, under_u32, src_bgra) {
+                            if guard.write_u32(vram_off, drawn_u32).is_ok() {
+                                g.saved_pixels.push(SavedCursorPixel {
+                                    byte_off: vram_off,
+                                    under_u32,
+                                    drawn_u32,
+                                });
                             }
                         }
                     }
@@ -359,39 +341,22 @@ impl GopFramebufferBackend {
             if !can_draw {
                 return;
             }
-            let cw = g.width as i32;
-            let ch = g.height as i32;
-            for cy in 0..ch {
-                let sy = origin_y + cy;
-                if sy < 0 || sy >= eff_h {
+            for &(cx, cy, src_bgra) in &g.opaque_pixels {
+                let sx = origin_x + (cx as i32);
+                let sy = origin_y + (cy as i32);
+                if sx < 0 || sx >= eff_w || sy < 0 || sy >= eff_h {
                     continue;
                 }
-                for cx in 0..cw {
-                    let sx = origin_x + cx;
-                    if sx < 0 || sx >= eff_w {
-                        continue;
-                    }
-                    let img_off = ((cy as usize) * (g.width as usize) + (cx as usize)) * 4;
-                    let src_bgra = [
-                        g.image[img_off],
-                        g.image[img_off + 1],
-                        g.image[img_off + 2],
-                        g.image[img_off + 3],
-                    ];
-                    if src_bgra[3] == 0 {
-                        continue;
-                    }
-                    let vram_off = ((sy as usize) * stride + (sx as usize)) * 4;
-                    if vram_off + 4 <= buf.len() {
-                        if let Some(under_u32) = buf.read_u32(vram_off) {
-                            if let Some(drawn_u32) = blend_cursor_pixel(fmt, under_u32, src_bgra) {
-                                buf.write_u32(vram_off, drawn_u32);
-                                g.saved_pixels.push(SavedCursorPixel {
-                                    byte_off: vram_off,
-                                    under_u32,
-                                    drawn_u32,
-                                });
-                            }
+                let vram_off = ((sy as usize) * stride + (sx as usize)) * 4;
+                if vram_off + 4 <= buf.len() {
+                    if let Some(under_u32) = buf.read_u32(vram_off) {
+                        if let Some(drawn_u32) = blend_cursor_pixel(fmt, under_u32, src_bgra) {
+                            buf.write_u32(vram_off, drawn_u32);
+                            g.saved_pixels.push(SavedCursorPixel {
+                                byte_off: vram_off,
+                                under_u32,
+                                drawn_u32,
+                            });
                         }
                     }
                 }
@@ -507,6 +472,29 @@ impl FramebufferBackend for GopFramebufferBackend {
         g.hot_x = hot_x;
         g.hot_y = hot_y;
         g.image = rgba_pixels.to_vec();
+        g.opaque_pixels.clear();
+        let w = width as usize;
+        let h = height as usize;
+        if w > 0 && h > 0 && rgba_pixels.len() >= w.saturating_mul(h).saturating_mul(4) {
+            for cy in 0..h {
+                for cx in 0..w {
+                    let off = (cy * w + cx) * 4;
+                    let a = rgba_pixels[off + 3];
+                    if a != 0 {
+                        g.opaque_pixels.push((
+                            cx as i16,
+                            cy as i16,
+                            [
+                                rgba_pixels[off],
+                                rgba_pixels[off + 1],
+                                rgba_pixels[off + 2],
+                                a,
+                            ],
+                        ));
+                    }
+                }
+            }
+        }
         g.image_updates = g.image_updates.saturating_add(1);
         Ok(())
     }

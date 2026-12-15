@@ -450,7 +450,7 @@ extern "sysv64" fn ap_entry_rust(cpu_index: u64) -> ! {
             continue;
         }
         unsafe {
-            core::arch::asm!("sti", "hlt", options(nomem, nostack));
+            core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
         }
     }
 }

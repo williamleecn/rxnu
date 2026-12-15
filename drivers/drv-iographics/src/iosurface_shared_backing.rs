@@ -71,10 +71,11 @@ pub const K_IOSURFACE_VERSION_DARWIN24: u32 = 372;
 pub const K_IOSURFACE_ROW_ALIGN_BYTES: u32 = 64;
 pub const K_IOSURFACE_OFFSET_ALIGN_MASK: u32 = 63;
 pub const K_IOSURFACE_MAX_DIM: u32 = 16_384;
+pub const K_IOSURFACE_MAX_BYTES_PER_ROW: u64 = 0x7FFF_FFFF;
 pub const K_IOSURFACE_MAX_PLANES: usize = 20;
-pub const K_IOSURFACE_MAX_SURFACES: usize = 512;
+pub const K_IOSURFACE_MAX_SURFACES: usize = 2048;
 pub const K_IOSURFACE_MAX_PAGES_PER_SURFACE: usize = 16_384;
-pub const K_IOSURFACE_LIMITS_WIRE_SIZE: usize = 0x18;
+pub const K_IOSURFACE_LIMITS_WIRE_SIZE: usize = 0x28;
 pub const K_IOSURFACE_CLIENT_HEADER_SIZE: usize = 0x88;
 pub const K_IOSURFACE_PLANE_CLIENT_SIZE: usize = 0x98;
 pub const K_IOSURFACE_MIN_LOCK_RESULT_SIZE: usize = 0xE8;
@@ -319,10 +320,16 @@ impl SharedIoSurfaceBacking {
 }
 
 pub fn encode_iosurface_limits_wire() -> [u8; K_IOSURFACE_LIMITS_WIRE_SIZE] {
+    // Darwin 24 (`macOS 15.2 x86_64`, `IOSurface-372`) 40-byte `IOSurfaceLimits` wire layout:
+    // +0x00 u32 offset align mask (`63` -> `align=64`), +0x04 u32 bpr align mask (`63` -> `align=64`),
+    // +0x08 u64 max_bpr, +0x10 u64 max_width, +0x18 u64 max_height, +0x22 u16 version (`1`).
     let mut out = [0u8; K_IOSURFACE_LIMITS_WIRE_SIZE];
-    put_u32(&mut out, 0x00, K_IOSURFACE_OFFSET_ALIGN_MASK); put_u32(&mut out, 0x04, K_IOSURFACE_ROW_ALIGN_BYTES - 1);
-    put_u32(&mut out, 0x08, K_IOSURFACE_MAX_DIM); put_u32(&mut out, 0x0C, K_IOSURFACE_MAX_DIM);
-    out[0x16..0x18].copy_from_slice(&1u16.to_le_bytes());
+    put_u32(&mut out, 0x00, K_IOSURFACE_OFFSET_ALIGN_MASK);
+    put_u32(&mut out, 0x04, K_IOSURFACE_ROW_ALIGN_BYTES - 1);
+    put_u64(&mut out, 0x08, K_IOSURFACE_MAX_BYTES_PER_ROW);
+    put_u64(&mut out, 0x10, K_IOSURFACE_MAX_DIM as u64);
+    put_u64(&mut out, 0x18, K_IOSURFACE_MAX_DIM as u64);
+    out[0x22..0x24].copy_from_slice(&1u16.to_le_bytes());
     out
 }
 

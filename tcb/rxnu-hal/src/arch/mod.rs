@@ -540,10 +540,15 @@ mod hw {
     pub unsafe fn enter_forked_ring3_reentrant(
         raw_ctx: &SavedRing3Context,
     ) -> Result<i64, crate::HalError> {
+        let prev_rflags: u64;
+        asm!("pushfq; pop {}; cli", out(reg) prev_rflags, options(nomem));
         let ctx = raw_ctx.sanitized_for_ring3();
         let cpu = current_cpu_slot();
         let depth = PER_CPU_NEST_DEPTH[cpu];
         if depth >= MAX_RING3_NESTING {
+            if (prev_rflags & (1 << 9)) != 0 {
+                asm!("sti", options(nomem, nostack));
+            }
             return Err(crate::HalError::OutOfMemory);
         }
         record_cpu_ring3_dispatch(cpu);
@@ -608,6 +613,9 @@ mod hw {
         PER_CPU_TSS[cpu].rsp[0] = prev_krsp;
         wrmsr(0xC000_0101, prev_gs_base);
         wrmsr(0xC000_0102, prev_kernel_gs_base);
+        if (prev_rflags & (1 << 9)) != 0 {
+            asm!("sti", options(nomem, nostack));
+        }
 
         Ok(exit_code)
     }
@@ -621,9 +629,14 @@ mod hw {
         cr3_phys: u64,
         enable_interrupts: bool,
     ) -> Result<i64, crate::HalError> {
+        let prev_rflags: u64;
+        asm!("pushfq; pop {}; cli", out(reg) prev_rflags, options(nomem));
         let cpu = current_cpu_slot();
         let depth = PER_CPU_NEST_DEPTH[cpu];
         if depth >= MAX_RING3_NESTING {
+            if (prev_rflags & (1 << 9)) != 0 {
+                asm!("sti", options(nomem, nostack));
+            }
             return Err(crate::HalError::OutOfMemory);
         }
         record_cpu_ring3_dispatch(cpu);
@@ -668,6 +681,9 @@ mod hw {
         PER_CPU_TSS[cpu].rsp[0] = prev_krsp;
         wrmsr(0xC000_0101, prev_gs_base);
         wrmsr(0xC000_0102, prev_kernel_gs_base);
+        if (prev_rflags & (1 << 9)) != 0 {
+            asm!("sti", options(nomem, nostack));
+        }
 
         Ok(exit_code)
     }

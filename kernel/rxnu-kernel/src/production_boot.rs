@@ -56,6 +56,7 @@ use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, StorageEr
 static PROD_E1000E_PUMP: IrqSpinLock<Option<(Arc<E1000eController>, Arc<NetStack>, u64)>> =
     IrqSpinLock::new(None);
 static LAST_VBL_PUMP_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_NET_PUMP_NS: AtomicU64 = AtomicU64::new(0);
 
 fn prod_hw_e1000e_socket_pump() {
     let now_ns = monotonic_ns();
@@ -64,6 +65,14 @@ fn prod_hw_e1000e_socket_pump() {
         && LAST_VBL_PUMP_NS.compare_exchange(prev_vbl, now_ns, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
         let _ = drv_iographics::tick_all_framebuffers_vblank(now_ns);
+    }
+    let prev_net = LAST_NET_PUMP_NS.load(Ordering::Relaxed);
+    if now_ns < prev_net.saturating_add(250_000)
+        || LAST_NET_PUMP_NS
+            .compare_exchange(prev_net, now_ns, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
     }
     let Some((nic, stack, last_rto_us)) = PROD_E1000E_PUMP.lock().clone() else {
         return;
@@ -721,7 +730,8 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         )
         .expect("activate PID 1 /sbin/launchd Mach-O image");
     let router = XnuSyscallRouter::new(Arc::clone(&mig_server));
-    let report = run_interactive_preemptive_process(router, pid1, launch, 5_000_000);
+    // 625_000 ticks @ 62.5 MHz (QEMU HVF 1 GHz / div-16) ~= 10 ms preemption slice (100 Hz)
+    let report = run_interactive_preemptive_process(router, pid1, launch, 625_000);
     kprintln!(
         "[pid 0: kernel_task] PID 1 supervisor exited (ok={}).",
         report.is_ok()

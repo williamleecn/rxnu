@@ -122,10 +122,7 @@
       "/System/Library/CoreServices/PowerChime.app",
       "/System/Library/CoreServices/NotificationCenter.app",
       "/System/Library/CoreServices/Keychain Circle Notification.app",
-      "/System/Library/Input Methods",
-      "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/XPCServices",
-      "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/XPCServices",
-      "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/XPCServices"
+      "/System/Library/Input Methods"
     ]
   },
   "prune_dirs": {
@@ -134,7 +131,8 @@
         "com.apple.notifyd.plist",
         "com.apple.bsd.dirhelper.plist",
         "com.apple.cfprefsd.xpc.daemon.plist",
-        "com.apple.diskmanagementstartup.plist"
+        "com.apple.diskmanagementstartup.plist",
+        "com.apple.storagekitd.plist"
       ],
       "/System/Library/LaunchAgents": []
     },
@@ -164,7 +162,11 @@
         "com.apple.bsd.dirhelper.plist",
         "com.apple.cfprefsd.xpc.daemon.plist",
         "com.apple.diskmanagementstartup.plist",
+        "com.apple.storagekitd.plist",
+        "com.apple.diskimagesiod.plist",
         "com.apple.logd.plist",
+        "com.apple.logd_helper.plist",
+        "com.apple.InstallerProgress.plist",
         "com.apple.DiskArbitration.diskarbitrationd.plist",
         "com.apple.opendirectoryd.plist",
         "com.apple.configd.plist",

@@ -604,3 +604,33 @@ fn test_wave8af_unrestricted_zero_cursor_bounds_preserves_screen_scaling() {
     assert!((718..=722).contains(&cx), "expected cx ~720, got {}", cx);
     assert!((438..=442).contains(&cy), "expected cy ~440, got {}", cy);
 }
+
+#[test]
+fn test_darwin24_iosurface_limits_wire_layout_40_bytes() {
+    let reg = IoRegistry::new();
+    let (_shared_reg, root_node, _core_node) = register_shared_iosurface_roots(&reg);
+    let uc = root_node
+        .service_instance()
+        .unwrap()
+        .new_user_client(&TaskCredentials::KERNEL_SELF, 0, None)
+        .unwrap();
+    let (sc, lim) = call_uc(uc.as_ref(), K_IOSURFACE_SEL_GET_LIMITS_OR_MACH_PORT, &[], &[]).unwrap();
+    assert!(sc.is_empty());
+    assert_eq!(lim.len(), K_IOSURFACE_LIMITS_WIRE_SIZE);
+    assert_eq!(lim.len(), 0x28);
+    assert_eq!(u32::from_le_bytes(lim[0x00..0x04].try_into().unwrap()), 63);
+    assert_eq!(u32::from_le_bytes(lim[0x04..0x08].try_into().unwrap()), 63);
+    assert_eq!(
+        u64::from_le_bytes(lim[0x08..0x10].try_into().unwrap()),
+        K_IOSURFACE_MAX_BYTES_PER_ROW
+    );
+    assert_eq!(
+        u64::from_le_bytes(lim[0x10..0x18].try_into().unwrap()),
+        K_IOSURFACE_MAX_DIM as u64
+    );
+    assert_eq!(
+        u64::from_le_bytes(lim[0x18..0x20].try_into().unwrap()),
+        K_IOSURFACE_MAX_DIM as u64
+    );
+    assert_eq!(u16::from_le_bytes(lim[0x22..0x24].try_into().unwrap()), 1);
+}

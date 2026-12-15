@@ -363,7 +363,10 @@ pub(crate) fn bsp_preempt_supervisor_loop(lapic_initial_count: u32) -> Result<i6
             }
             Some(Err(true)) => continue,
             Some(Err(false)) => {
-                start_lapic_periodic_timer(lapic_initial_count);
+                // Use a fast idle wakeup cadence (~2.5ms on QEMU HVF) so VirtIO-HID mouse/keyboard
+                // polling and 60Hz VBL notifications are never delayed by the full preemption slice.
+                let idle_lapic_cnt = (lapic_initial_count / 4).clamp(62_500, 250_000);
+                start_lapic_periodic_timer(idle_lapic_cnt);
                 pump_hw_network_io();
                 if let Some(vfs) = vfs_opt {
                     let _ = vfs.poll_console_serial_rx();
