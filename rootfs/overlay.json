@@ -3,13 +3,17 @@
   "modes": {
     "/private/etc/master.passwd": "0600",
     "/private/var/empty": "0555",
-    "/private/var/root/.ssh": "0700"
+    "/private/var/root/.ssh": "0700",
+    "/System/Library/xpc/launchd.plist": "0644",
+    "/System/Library/xpc/extensions.plist": "0644",
+    "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents/MacOS/KeyRecoveryAssistant": "0755"
   },
   "eager_prefixes": [
     "/private/",
     "/System/Library/LaunchDaemons/",
     "/Library/RXNU/",
-    "/Library/Preferences/"
+    "/Library/Preferences/",
+    "/System/Library/xpc/"
   ],
   "dirs": {
     "common": [
@@ -57,7 +61,12 @@
       "/private/var/db/diagnostics/HighVolume",
       "/private/var/db/uuidtext",
       "/private/var/db/uuidtext/dsc",
-      "/Volumes"
+      "/Volumes",
+      "/private/var/folders/zz",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T"
     ],
     "gui": [
       "/private/var/audit",
@@ -83,7 +92,15 @@
       "/Library/Preferences",
       "/System",
       "/System/Installation",
-      "/System/Installation/CDIS"
+      "/System/Installation/CDIS",
+      "/private/var/db/CVMS",
+      "/Library/ColorSync",
+      "/Library/ColorSync/Profiles",
+      "/Library/ColorSync/Profiles/Displays",
+      "/System/Library/xpc",
+      "/System/Installation/CDIS/KeyRecoveryAssistant.app",
+      "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents",
+      "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents/MacOS"
     ]
   },
   "whiteouts": {
@@ -97,7 +114,19 @@
       "/System/Library/Frameworks/Security.framework/XPCServices",
       "/System/Library/Frameworks/Security.framework/Versions/A/XPCServices"
     ],
-    "gui": []
+    "gui": [
+      "/System/Library/ExtensionKit/Extensions",
+      "/Applications/DiagsLoader.app",
+      "/System/Library/CoreServices/VoiceOver.app",
+      "/System/Library/CoreServices/Dwell Control.app",
+      "/System/Library/CoreServices/PowerChime.app",
+      "/System/Library/CoreServices/NotificationCenter.app",
+      "/System/Library/CoreServices/Keychain Circle Notification.app",
+      "/System/Library/Input Methods",
+      "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/XPCServices",
+      "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/XPCServices",
+      "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/XPCServices"
+    ]
   },
   "prune_dirs": {
     "cli": {
@@ -112,7 +141,6 @@
     "gui": {
       "/System/Library/LaunchDaemons": [
         "com.apple.WindowServer.plist",
-        "com.apple.hidd.plist",
         "com.apple.recoveryosd.plist",
         "com.apple.recoverylogd.plist",
         "com.apple.securityd.plist",
@@ -126,19 +154,12 @@
         "com.apple.coreservicesd.plist",
         "com.apple.coreservices.launchservicesd.plist",
         "com.apple.coreservices.appleevents.plist",
-        "com.apple.coreservices.sharedfilelistd.plist",
         "com.apple.FileCoordination.plist",
         "com.apple.cvmsServ.plist",
         "com.apple.lsd.plist",
         "com.apple.distnoted.xpc.daemon.plist",
         "com.apple.pboard.plist",
-        "com.apple.iconservices.iconservicesd.plist",
-        "com.apple.iconservices.iconservicesagent.plist",
-        "com.apple.InstallerProgress.plist",
-        "com.apple.powerd.plist",
-        "com.apple.UserEventAgent-System.plist",
         "com.apple.secinitd.plist",
-        "com.apple.containermanagerd.system.plist",
         "com.apple.notifyd.plist",
         "com.apple.bsd.dirhelper.plist",
         "com.apple.cfprefsd.xpc.daemon.plist",
@@ -160,26 +181,16 @@
         "com.apple.fontd.useragent.plist",
         "com.apple.fontworker.plist",
         "com.apple.FontWorker.plist",
-        "com.apple.lsd.plist",
         "com.apple.pbs.plist",
         "com.apple.pboard.plist",
-        "com.apple.tccd.plist",
-        "com.apple.iconservices.iconservicesagent.plist",
         "com.apple.trustdAgent.plist",
         "com.apple.trustd.agent.plist",
         "com.apple.TrustEvaluationAgent.plist",
-        "com.apple.containermanagerd.plist",
         "com.apple.UserEventAgent-Aqua.plist",
         "com.apple.cvmsCompAgent_x86_64.plist",
         "com.apple.cvmsCompAgent_x86_64_1.plist",
-        "com.apple.imklaunchagent.plist",
-        "com.apple.TextInputMenuAgent.plist",
-        "com.apple.TextInputSwitcher.plist",
-        "com.apple.universalaccessd.plist",
-        "com.apple.AccessibilityVisualsAgent.plist",
         "com.apple.secd.plist",
-        "com.apple.security.agent.plist",
-        "com.apple.coreservices.sharedfilelistd.plist"
+        "com.apple.security.agent.plist"
       ]
     }
   },
@@ -190,7 +201,9 @@
       "/usr/sbin/BootCacheControl"
     ],
     "gui": [
-      "/System/Installation/CDIS/mountrecursive"
+      "/System/Installation/CDIS/mountrecursive",
+      "/System/Installation/CDIS/launchprogresswindow",
+      "/usr/bin/pmset"
     ]
   }
 }

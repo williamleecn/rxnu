@@ -218,6 +218,7 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[1, 284], name: "kern.iokit_dma_sg_mapper_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 285], name: "kern.pci_virtio_9p_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 286], name: "kern.txm_domain_guard_v40_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 287], name: "kern.rxnu_sched_dump", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[2, 2], name: "vm.loadavg", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,loadavg" },
     SysctlOidMeta { mib: &[2, 5], name: "vm.swapusage", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,xsw_usage" },
     SysctlOidMeta { mib: &[4, 2, 0, 1], name: "net.inet.ip.forwarding", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },

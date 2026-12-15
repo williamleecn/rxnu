@@ -71,6 +71,7 @@ struct HidState {
     events_enabled: bool,
     cursor_enabled: bool,
     e_num: u32,
+    mouse_event_num: u16,
     head: u32,
     tail: u32,
     modifiers: u32,
@@ -121,6 +122,7 @@ impl HidState {
             events_enabled: true,
             cursor_enabled: true,
             e_num: 1,
+            mouse_event_num: 0,
             head: 0,
             tail: 0,
             modifiers: 0,
@@ -149,6 +151,12 @@ impl HidState {
             .write_u32(EV_GLOBALS_OFF_RING_CAPACITY, EV_GLOBALS_RING_CAPACITY as u32);
         st.ev_globals
             .write_u32(EV_GLOBALS_OFF_RING_OFFSET, EV_GLOBALS_HEADER_SIZE as u32);
+        for idx in 0..EV_GLOBALS_RING_CAPACITY {
+            let off = EV_GLOBALS_HEADER_SIZE + idx * NX_EQ_ELEMENT_SIZE;
+            let next_idx = ((idx + 1) % EV_GLOBALS_RING_CAPACITY) as i32;
+            st.ev_globals.write_i32(off + NX_EQ_OFF_NEXT, next_idx);
+            st.ev_globals.write_i32(off + NX_EQ_OFF_SEMA, 0);
+        }
         st.sync_header();
         st
     }
@@ -165,41 +173,23 @@ impl HidState {
 
     fn sync_header(&mut self) {
         self.ev_globals.write_u32(EV_GLOBALS_OFF_ENUM, self.e_num);
-        self.ev_globals
-            .write_u32(EV_GLOBALS_OFF_VERSION, self.shmem_version);
-        self.ev_globals
-            .write_u32(EV_GLOBALS_OFF_EVENT_HEAD, self.head);
-        self.ev_globals
-            .write_u32(EV_GLOBALS_OFF_EVENT_TAIL, self.tail);
-        self.ev_globals
-            .write_u32(EV_GLOBALS_OFF_EVENT_FLAGS, self.modifiers);
-        self.ev_globals
-            .write_u32(EV_GLOBALS_OFF_BUTTONS, self.buttons);
-        self.ev_globals.write_i16(
-            EV_GLOBALS_OFF_CURSOR_LOC,
-            self.cursor_x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        );
-        self.ev_globals.write_i16(
-            EV_GLOBALS_OFF_CURSOR_LOC + 2,
-            self.cursor_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        );
-        self.ev_globals
-            .write_i32(EV_GLOBALS_OFF_CURSOR_X, self.cursor_x);
-        self.ev_globals
-            .write_i32(EV_GLOBALS_OFF_CURSOR_Y, self.cursor_y);
-        let enc_bounds = self.bounds.encode();
-        self.ev_globals
-            .write_bytes(EV_GLOBALS_OFF_WORK_BOUNDS, &enc_bounds);
-        self.ev_globals
-            .write_i16(EV_GLOBALS_OFF_BOUNDS_MINX, self.bounds.minx);
-        self.ev_globals
-            .write_i16(EV_GLOBALS_OFF_BOUNDS_MAXX, self.bounds.maxx);
-        self.ev_globals
-            .write_i16(EV_GLOBALS_OFF_BOUNDS_MINY, self.bounds.miny);
-        self.ev_globals
-            .write_i16(EV_GLOBALS_OFF_BOUNDS_MAXY, self.bounds.maxy);
-        self.ev_globals
-            .write_u64(EV_GLOBALS_OFF_TOTAL_ENQUEUED, self.total_enqueued);
+        self.ev_globals.write_u32(EV_GLOBALS_OFF_VERSION, self.shmem_version);
+        self.ev_globals.write_u32(EV_GLOBALS_OFF_EVENT_HEAD, self.head);
+        self.ev_globals.write_u32(EV_GLOBALS_OFF_EVENT_TAIL, self.tail);
+        self.ev_globals.write_u32(EV_GLOBALS_OFF_EVENT_FLAGS, self.modifiers);
+        self.ev_globals.write_u32(EV_GLOBALS_OFF_BUTTONS, self.buttons);
+        let cx16 = self.cursor_x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let cy16 = self.cursor_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        self.ev_globals.write_i16(EV_GLOBALS_OFF_CURSOR_LOC, cx16);
+        self.ev_globals.write_i16(EV_GLOBALS_OFF_CURSOR_LOC + 2, cy16);
+        self.ev_globals.write_i32(EV_GLOBALS_OFF_CURSOR_X, self.cursor_x);
+        self.ev_globals.write_i32(EV_GLOBALS_OFF_CURSOR_Y, self.cursor_y);
+        self.ev_globals.write_bytes(EV_GLOBALS_OFF_WORK_BOUNDS, &self.bounds.encode());
+        self.ev_globals.write_i16(EV_GLOBALS_OFF_BOUNDS_MINX, self.bounds.minx);
+        self.ev_globals.write_i16(EV_GLOBALS_OFF_BOUNDS_MAXX, self.bounds.maxx);
+        self.ev_globals.write_i16(EV_GLOBALS_OFF_BOUNDS_MINY, self.bounds.miny);
+        self.ev_globals.write_i16(EV_GLOBALS_OFF_BOUNDS_MAXY, self.bounds.maxy);
+        self.ev_globals.write_u64(EV_GLOBALS_OFF_TOTAL_ENQUEUED, self.total_enqueued);
     }
 
     fn clamp_cursor(&mut self) {
@@ -221,18 +211,25 @@ impl HidState {
         }
     }
 
-    fn push_nx_event(&mut self, rec: NxEventRecord) {
+    fn push_nx_raw_slot(&mut self, mut slot_bytes: [u8; NX_EQ_ELEMENT_SIZE]) {
         self.adopt_ring3_head();
         let idx = (self.tail as usize) % EV_GLOBALS_RING_CAPACITY;
+        let next_idx = ((idx + 1) % EV_GLOBALS_RING_CAPACITY) as i32;
         let off = EV_GLOBALS_HEADER_SIZE + idx * NX_EQ_ELEMENT_SIZE;
-        self.ev_globals.write_bytes(off, &rec.encode());
-        self.tail = ((idx + 1) % EV_GLOBALS_RING_CAPACITY) as u32;
+        slot_bytes[NX_EQ_OFF_NEXT..NX_EQ_OFF_NEXT + 4].copy_from_slice(&next_idx.to_le_bytes());
+        slot_bytes[NX_EQ_OFF_SEMA..NX_EQ_OFF_SEMA + 4].copy_from_slice(&0i32.to_le_bytes());
+        self.ev_globals.write_bytes(off, &slot_bytes);
+        self.tail = next_idx as u32;
         if self.tail == self.head {
             self.head = ((self.head as usize + 1) % EV_GLOBALS_RING_CAPACITY) as u32;
         }
         self.e_num = self.e_num.wrapping_add(1).max(1);
         self.total_enqueued = self.total_enqueued.saturating_add(1);
         self.sync_header();
+    }
+
+    fn push_nx_event(&mut self, rec: NxEventRecord) {
+        self.push_nx_raw_slot(rec.encode());
     }
 
     fn pop_nx_event(&mut self) -> Option<NxEventRecord> {
@@ -256,19 +253,16 @@ impl HidState {
             .collect()
     }
 
-    fn modifier_mask_for_evdev(code: u16) -> Option<(u32, bool)> {
-        match code {
-            42 | 54 => Some((NX_SHIFTMASK, false)),
-            29 | 97 => Some((NX_CONTROLMASK, false)),
-            56 | 100 => Some((NX_ALTERNATEMASK, false)),
-            125 | 126 => Some((NX_COMMANDMASK, false)),
-            58 => Some((NX_ALPHASHIFTMASK, true)),
-            _ => None,
-        }
-    }
+}
+
+static HID_PORT_WAKE_HOOK: IrqSpinLock<Option<fn(&Arc<IpcPort>)>> = IrqSpinLock::new(None);
+
+pub fn register_hid_port_wake_hook(hook: fn(&Arc<IpcPort>)) {
+    *HID_PORT_WAKE_HOOK.lock() = Some(hook);
 }
 
 fn dispatch_hid_wakeups(ports: Vec<(Arc<IpcPort>, u32, u64)>) {
+    let wake_cb = *HID_PORT_WAKE_HOOK.lock();
     for (port, _ntype, refcon) in ports {
         let mut payload = Vec::with_capacity(8);
         payload.extend_from_slice(&refcon.to_le_bytes());
@@ -279,6 +273,9 @@ fn dispatch_hid_wakeups(ports: Vec<(Arc<IpcPort>, u32, u64)>) {
             local_port: PortName::NULL,
             payload,
         });
+        if let Some(cb) = wake_cb {
+            cb(&port);
+        }
     }
 }
 
@@ -366,46 +363,34 @@ impl IoHidSystemService {
             }
             let maybe_rec = match ev_type {
                 EV_KEY => match code {
-                    BTN_LEFT => {
-                        if value != 0 {
-                            st.buttons |= 1;
+                    BTN_LEFT | BTN_RIGHT => {
+                        let is_right = code == BTN_RIGHT;
+                        let bit = if is_right { 2u32 } else { 1u32 };
+                        let down = value != 0;
+                        if down {
+                            st.buttons |= bit;
+                            st.mouse_event_num = (st.mouse_event_num % 32767) + 1;
                         } else {
-                            st.buttons &= !1;
+                            st.buttons &= !bit;
                         }
+                        let ev_num = st.mouse_event_num.max(1);
+                        let (data0, data1) =
+                            encode_nx_mouse_button_data(ev_num, 1, down, u8::from(is_right));
+                        let ev_type = match (is_right, down) {
+                            (false, true) => NX_LMOUSEDOWN,
+                            (false, false) => NX_LMOUSEUP,
+                            (true, true) => NX_RMOUSEDOWN,
+                            (true, false) => NX_RMOUSEUP,
+                        };
                         Some(NxEventRecord {
-                            ev_type: if value != 0 {
-                                NX_LMOUSEDOWN
-                            } else {
-                                NX_LMOUSEUP
-                            },
+                            ev_type,
                             x: st.cursor_x,
                             y: st.cursor_y,
                             timestamp_ns,
                             flags: st.modifiers,
                             window: 0,
-                            data0: 0,
-                            data1: st.buttons as u64,
-                        })
-                    }
-                    BTN_RIGHT => {
-                        if value != 0 {
-                            st.buttons |= 2;
-                        } else {
-                            st.buttons &= !2;
-                        }
-                        Some(NxEventRecord {
-                            ev_type: if value != 0 {
-                                NX_RMOUSEDOWN
-                            } else {
-                                NX_RMOUSEUP
-                            },
-                            x: st.cursor_x,
-                            y: st.cursor_y,
-                            timestamp_ns,
-                            flags: st.modifiers,
-                            window: 0,
-                            data0: 1,
-                            data1: st.buttons as u64,
+                            data0,
+                            data1,
                         })
                     }
                     BTN_MIDDLE => {
@@ -427,7 +412,7 @@ impl IoHidSystemService {
                     }
                     _ => {
                         let mac_key = evdev_to_mac_keycode(code);
-                        if let Some((mask, is_toggle)) = HidState::modifier_mask_for_evdev(code) {
+                        if let Some((mask, is_toggle)) = modifier_mask_for_evdev(code) {
                             if is_toggle {
                                 if value != 0 {
                                     st.modifiers ^= mask;
@@ -444,8 +429,8 @@ impl IoHidSystemService {
                                 timestamp_ns,
                                 flags: st.modifiers,
                                 window: 0,
-                                data0: mac_key as u64,
-                                data1: st.modifiers as u64,
+                                data0: 0,
+                                data1: mac_key as u64,
                             })
                         } else {
                             Some(NxEventRecord {
@@ -453,18 +438,20 @@ impl IoHidSystemService {
                                 x: st.cursor_x,
                                 y: st.cursor_y,
                                 timestamp_ns,
-                                flags: st.modifiers,
+                                flags: st.modifiers | mac_keycode_extra_flags(mac_key),
                                 window: 0,
-                                data0: mac_key as u64,
-                                data1: u64::from(value == 2),
+                                data0: u64::from(value == 2) << 16,
+                                data1: mac_key as u64,
                             })
                         }
                     }
                 },
                 EV_REL => match code {
                     REL_X => {
+                        let prev_x = st.cursor_x;
                         st.cursor_x = st.cursor_x.saturating_add(value);
                         st.clamp_cursor();
+                        let dx = st.cursor_x.saturating_sub(prev_x);
                         Some(NxEventRecord {
                             ev_type: st.move_event_type(),
                             x: st.cursor_x,
@@ -472,13 +459,15 @@ impl IoHidSystemService {
                             timestamp_ns,
                             flags: st.modifiers,
                             window: 0,
-                            data0: (value as i64) as u64,
+                            data0: (dx as u32) as u64,
                             data1: 0,
                         })
                     }
                     REL_Y => {
+                        let prev_y = st.cursor_y;
                         st.cursor_y = st.cursor_y.saturating_add(value);
                         st.clamp_cursor();
+                        let dy = st.cursor_y.saturating_sub(prev_y);
                         Some(NxEventRecord {
                             ev_type: st.move_event_type(),
                             x: st.cursor_x,
@@ -486,8 +475,8 @@ impl IoHidSystemService {
                             timestamp_ns,
                             flags: st.modifiers,
                             window: 0,
-                            data0: 0,
-                            data1: (value as i64) as u64,
+                            data0: ((dy as u32) as u64) << 32,
+                            data1: 0,
                         })
                     }
                     REL_WHEEL => Some(NxEventRecord {
@@ -504,11 +493,13 @@ impl IoHidSystemService {
                 },
                 EV_ABS => match code {
                     ABS_X => {
+                        let prev_x = st.cursor_x;
                         let span = ((st.bounds.maxx as i64) - (st.bounds.minx as i64)).max(1);
                         let scaled =
                             ((value.clamp(0, st.abs_max_x) as i64) * span) / (st.abs_max_x as i64);
                         st.cursor_x = (st.bounds.minx as i32).saturating_add(scaled as i32);
                         st.clamp_cursor();
+                        let dx = st.cursor_x.saturating_sub(prev_x);
                         Some(NxEventRecord {
                             ev_type: st.move_event_type(),
                             x: st.cursor_x,
@@ -516,16 +507,18 @@ impl IoHidSystemService {
                             timestamp_ns,
                             flags: st.modifiers,
                             window: 0,
-                            data0: st.cursor_x as u64,
-                            data1: st.cursor_y as u64,
+                            data0: (dx as u32) as u64,
+                            data1: 0,
                         })
                     }
                     ABS_Y => {
+                        let prev_y = st.cursor_y;
                         let span = ((st.bounds.maxy as i64) - (st.bounds.miny as i64)).max(1);
                         let scaled =
                             ((value.clamp(0, st.abs_max_y) as i64) * span) / (st.abs_max_y as i64);
                         st.cursor_y = (st.bounds.miny as i32).saturating_add(scaled as i32);
                         st.clamp_cursor();
+                        let dy = st.cursor_y.saturating_sub(prev_y);
                         Some(NxEventRecord {
                             ev_type: st.move_event_type(),
                             x: st.cursor_x,
@@ -533,8 +526,8 @@ impl IoHidSystemService {
                             timestamp_ns,
                             flags: st.modifiers,
                             window: 0,
-                            data0: st.cursor_x as u64,
-                            data1: st.cursor_y as u64,
+                            data0: ((dy as u32) as u64) << 32,
+                            data1: 0,
                         })
                     }
                     _ => None,
@@ -676,9 +669,24 @@ impl UserClient for IoHidUserClient {
                     st.cursor_enabled = args.scalars_in.first().copied().unwrap_or(1) != 0;
                 }
                 K_IOHID_UC_EXT_POST_EVENT => {
-                    let rec = if args.struct_in.len() >= NX_EQ_ELEMENT_SIZE {
-                        NxEventRecord::decode(args.struct_in).ok_or(KernReturn::IoBadArgument)?
-                    } else if !args.scalars_in.is_empty() {
+                    if let Some((slot, nx, ny, set_cur)) = build_iohid_post_event_slot(
+                        args.struct_in,
+                        st.cursor_x,
+                        st.cursor_y,
+                        st.modifiers,
+                        monotonic_ns(),
+                    ) {
+                        if set_cur {
+                            st.cursor_x = nx;
+                            st.cursor_y = ny;
+                            st.clamp_cursor();
+                        }
+                        st.push_nx_raw_slot(slot);
+                        ports_to_wake = st.notify_snapshot();
+                    } else {
+                        let rec = if args.struct_in.len() >= NX_EQ_ELEMENT_SIZE {
+                            NxEventRecord::decode(args.struct_in).ok_or(KernReturn::IoBadArgument)?
+                        } else if !args.scalars_in.is_empty() {
                         let ev_t = args.scalars_in[0] as u32;
                         let x = args
                             .scalars_in
@@ -713,27 +721,35 @@ impl UserClient for IoHidUserClient {
                     } else {
                         return Err(KernReturn::IoBadArgument);
                     };
-                    st.push_nx_event(rec);
-                    ports_to_wake = st.notify_snapshot();
+                        st.push_nx_event(rec);
+                        ports_to_wake = st.notify_snapshot();
+                    }
                 }
                 K_IOHID_UC_EXT_SET_MOUSE_LOCATION => {
                     st.adopt_ring3_head();
                     if args.struct_in.len() >= IO_GBOUNDS_SIZE {
-                        st.bounds =
-                            IoGBounds::decode(args.struct_in).ok_or(KernReturn::IoBadArgument)?;
+                        let b = IoGBounds::decode(args.struct_in).ok_or(KernReturn::IoBadArgument)?;
+                        if b.maxx > b.minx && b.maxy > b.miny {
+                            st.bounds = b;
+                        }
                     } else if args.scalars_in.len() >= 4 {
-                        st.bounds = IoGBounds {
+                        let b = IoGBounds {
                             minx: args.scalars_in[0] as i16,
                             maxx: args.scalars_in[1] as i16,
                             miny: args.scalars_in[2] as i16,
                             maxy: args.scalars_in[3] as i16,
                         };
+                        if b.maxx > b.minx && b.maxy > b.miny {
+                            st.bounds = b;
+                        }
                     } else if args.struct_in.len() == 4 {
                         st.cursor_x = i16::from_le_bytes([args.struct_in[0], args.struct_in[1]]) as i32;
                         st.cursor_y = i16::from_le_bytes([args.struct_in[2], args.struct_in[3]]) as i32;
                     } else if args.scalars_in.len() >= 2 {
-                        st.cursor_x = args.scalars_in[0] as i32;
-                        st.cursor_y = args.scalars_in[1] as i32;
+                        if args.scalars_in[0] > 4 {
+                            st.cursor_x = args.scalars_in[0] as i32;
+                            st.cursor_y = args.scalars_in[1] as i32;
+                        }
                     } else {
                         return Err(KernReturn::IoBadArgument);
                     }
@@ -741,7 +757,10 @@ impl UserClient for IoHidUserClient {
                     st.sync_header();
                 }
                 K_IOHID_UC_EXT_SET_FIXED_MOUSE_LOCATION => {
-                    if args.struct_in.len() >= 8 {
+                    if args.struct_in.len() >= 24 {
+                        st.cursor_x = i32::from_le_bytes([args.struct_in[16], args.struct_in[17], args.struct_in[18], args.struct_in[19]]) >> 16;
+                        st.cursor_y = i32::from_le_bytes([args.struct_in[20], args.struct_in[21], args.struct_in[22], args.struct_in[23]]) >> 16;
+                    } else if args.struct_in.len() >= 8 {
                         st.cursor_x = i32::from_le_bytes([args.struct_in[0], args.struct_in[1], args.struct_in[2], args.struct_in[3]]) >> 16;
                         st.cursor_y = i32::from_le_bytes([args.struct_in[4], args.struct_in[5], args.struct_in[6], args.struct_in[7]]) >> 16;
                     } else if args.scalars_in.len() >= 2 {
@@ -773,14 +792,22 @@ impl UserClient for IoHidUserClient {
                     if args.struct_in.len() >= 12 {
                         st.cursor_x = i16::from_le_bytes([args.struct_in[0], args.struct_in[1]]) as i32;
                         st.cursor_y = i16::from_le_bytes([args.struct_in[2], args.struct_in[3]]) as i32;
-                        if let Some(b) = IoGBounds::decode(&args.struct_in[4..12]) {
+                        let b = IoGBounds {
+                            minx: i16::from_le_bytes([args.struct_in[4], args.struct_in[5]]),
+                            miny: i16::from_le_bytes([args.struct_in[6], args.struct_in[7]]),
+                            maxx: i16::from_le_bytes([args.struct_in[8], args.struct_in[9]]),
+                            maxy: i16::from_le_bytes([args.struct_in[10], args.struct_in[11]]),
+                        };
+                        if b.maxx > b.minx && b.maxy > b.miny {
                             st.bounds = b;
                         }
                         st.clamp_cursor();
                         st.sync_header();
                     } else if args.struct_in.len() >= IO_GBOUNDS_SIZE {
                         if let Some(b) = IoGBounds::decode(args.struct_in) {
-                            st.bounds = b;
+                            if b.maxx > b.minx && b.maxy > b.miny {
+                                st.bounds = b;
+                            }
                             st.clamp_cursor();
                             st.sync_header();
                         }

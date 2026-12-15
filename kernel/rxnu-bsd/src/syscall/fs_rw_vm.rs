@@ -219,6 +219,9 @@ impl XnuSyscallRouter {
                     }
                     Err(e) => return Err(e),
                 };
+                if fd == 2 && n > 0 {
+                    crate::sched::ap_preempt::record_pid_fd2_tail(proc.pid, &kbuf[..n]);
+                }
                 pump_hw_network_io();
                 Ok(n as i64)
             }
@@ -271,6 +274,9 @@ impl XnuSyscallRouter {
                         }
                         Err(e) => return Err(e),
                     };
+                    if fd == 2 && n > 0 {
+                        crate::sched::ap_preempt::record_pid_fd2_tail(proc.pid, &kbuf[..n]);
+                    }
                     total += n;
                     if n < ilen {
                         break;

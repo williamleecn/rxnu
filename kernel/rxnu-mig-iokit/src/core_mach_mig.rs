@@ -93,6 +93,25 @@ impl IokitMigServer {
         Ok(Self::encode_single_u64_reply(req_hdr, packed))
     }
 
+    pub(super) fn srv_1001_clock_get_attributes(&self, req_hdr: &MachMsgHeaderWire) -> Result<Vec<u8>, KernReturn> {
+        let mut out = Vec::with_capacity(44);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
     pub(super) fn srv_202_host_page_size(&self, req_hdr: &MachMsgHeaderWire) -> Result<Vec<u8>, KernReturn> {
         Ok(Self::encode_single_u32_reply(req_hdr, 4096))
     }

@@ -394,8 +394,9 @@ impl StdFbShmemLayout {
         buf.write_i32(STD_FB_SHMEM_OFF_STRUCT_SIZE, struct_size);
         buf.write_u8(STD_FB_SHMEM_OFF_HW_CURSOR_CAPABLE, u8::from(hw_cursor_capable));
         buf.write_u8(STD_FB_SHMEM_OFF_HW_CURSOR_ACTIVE, 0);
+        let _ = (max_w, max_h);
         for slot in 0..STD_FB_SHMEM_CURSOR_META_SLOTS {
-            Self::set_cursor_size(buf, slot, max_w, max_h);
+            Self::set_cursor_size(buf, slot, 0, 0);
             Self::set_hot_spot(buf, slot, 0, 0);
         }
     }

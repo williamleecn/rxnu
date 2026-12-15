@@ -438,6 +438,9 @@ impl FdTable {
         if (flags & O_DIRECTORY) != 0 && !matches!(entry, VfsEntry::Directory(_)) {
             return Err(Errno::Enotdir);
         }
+        if matches!(entry, VfsEntry::Directory(_)) && ((flags & 0x3) != O_RDONLY || (flags & O_TRUNC) != 0) {
+            return Err(Errno::Eisdir);
+        }
 
         if matches!(entry, VfsEntry::PtmxMux) {
             entry = self.vfs.allocate_ptmx_master()?;
@@ -677,6 +680,7 @@ impl FdTable {
                 file.advance_offset(n);
                 Ok(n)
             }
+            VfsEntry::Directory(_) => Err(Errno::Eisdir),
             _ => Err(Errno::Einval),
         }
     }
@@ -836,6 +840,7 @@ impl FdTable {
                 let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
                 shm.read_bytes_at(offset, dst, use_hw)
             }
+            VfsEntry::Directory(_) => Err(Errno::Eisdir),
             _ => Err(Errno::Espipe),
         }
     }
@@ -917,6 +922,7 @@ impl FdTable {
             VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.shm_size_bytes() as i64,
             VfsEntry::SdhciMmcDev => self.vfs.phase23.sdhci_mmc.total_size_bytes() as i64,
             VfsEntry::PciEduDev => self.vfs.phase24.pci_edu.sram_size_bytes() as i64,
+            VfsEntry::Directory(p) => self.vfs.list_dir_entries_typed(p).map(|v| v.len() as i64).unwrap_or(0),
             _ => return Err(Errno::Espipe),
         };
         if whence == SEEK_HOLE {
@@ -960,6 +966,7 @@ impl FdTable {
             VfsEntry::StreamingApfsFile { source, .. } => {
                 Ok(Arc::clone(source) as Arc<dyn FilePageSource>)
             }
+            VfsEntry::Directory(_) => Err(Errno::Enodev),
             _ => Err(Errno::Einval),
         }
     }
@@ -978,6 +985,7 @@ impl FdTable {
                 }
                 Ok(Arc::new(out))
             }
+            VfsEntry::Directory(_) => Err(Errno::Eisdir),
             _ => Err(Errno::Einval),
         }
     }

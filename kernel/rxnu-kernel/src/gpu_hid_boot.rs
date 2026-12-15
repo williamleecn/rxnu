@@ -174,6 +174,10 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
     root_vfs
         .default_hid
         .attach_hid_system(Arc::clone(&gfx.hid_system));
+    if let Some((gw, gh)) = gfx.gop_dims {
+        root_vfs.default_hid.configure_screen_bounds(gw, gh);
+    }
+    drv_iographics::register_hid_port_wake_hook(rxnu_bsd::sched::ap_preempt::wake_hid_mach_port);
 
     let gpu_drv = VirtioGpuDriver::new(Arc::clone(vtd));
     if pci_mgr.register_driver(gpu_drv.clone()) > 0 {
@@ -195,9 +199,11 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
             }
 
             let tel = gpu.telemetry();
-            root_vfs
-                .default_hid
-                .configure_screen_bounds(tel.display_width, tel.display_height);
+            if gfx.gop_dims.is_none() {
+                root_vfs
+                    .default_hid
+                    .configure_screen_bounds(tel.display_width, tel.display_height);
+            }
             let gpu_for_cursor = Arc::clone(&gpu);
             root_vfs.default_hid.set_cursor_move_hook(move |cx, cy| {
                 let _ = gpu_for_cursor.move_cursor(cx, cy);
@@ -211,14 +217,16 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                 Some(prod_hw_display_edid_summary_hook),
             );
 
-            let _virtio_gfx = register_virtio_iographics_stack(
-                registry,
-                registry.root(),
-                iosurface_svc.clone(),
-                Some(Arc::clone(&gpu)),
-                1,
-                Some(&gfx.wrangler),
-            );
+            if gfx.gop_tree.is_none() {
+                let _virtio_gfx = register_virtio_iographics_stack(
+                    registry,
+                    registry.root(),
+                    iosurface_svc.clone(),
+                    Some(Arc::clone(&gpu)),
+                    1,
+                    Some(&gfx.wrangler),
+                );
+            }
             let parsed_edid = gpu.parsed_edid();
             let fsts = vtd.fault_status().unwrap_or(0);
             kprintln!(
@@ -254,7 +262,15 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
     let bound_hid = pci_mgr.register_driver(hid_drv.clone());
     if bound_hid > 0 {
         let _ = hid_drv.poll_all_devices();
+        let (mut has_mouse, mut has_kbd) = (false, false);
         for d in hid_drv.devices() {
+            if d.supports_ev_abs() {
+                has_mouse = true;
+                rxnu_bsd::nvram::set_kernel_nvram_data("lca_has_mouse", b"1");
+            } else {
+                has_kbd = true;
+                rxnu_bsd::nvram::set_kernel_nvram_data("lca_has_keyboard", b"1");
+            }
             kprintln!(
                 "[pid 0: kernel_task] VirtIO-Input 1af4:1052 bound: '{}' ({}, DID={}, IOVA=0x{:x}, EV_ABS={})",
                 d.device_name(),
@@ -263,6 +279,9 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                 d.vtd_iova_base(),
                 d.supports_ev_abs()
             );
+        }
+        if has_mouse && has_kbd {
+            rxnu_bsd::nvram::set_kernel_nvram_data("lca_ignore_combo", b"1");
         }
     }
     *PROD_HID_STATE.lock() = Some((hid_drv, Arc::clone(&root_vfs.default_hid)));

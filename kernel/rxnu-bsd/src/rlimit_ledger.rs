@@ -321,7 +321,7 @@ impl RlimitLedgerSubsystem {
                     return Err(Errno::Esrch);
                 }
                 m.task.upgrade()
-            } else if target_pid <= 1 {
+            } else if target_pid <= 1 || vfs.exited_children.lock().contains_key(&target_pid) {
                 None
             } else {
                 return Err(Errno::Esrch);

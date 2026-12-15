@@ -160,23 +160,68 @@ impl BsmAuditKauthSubsystem {
     }
 
     pub fn inherit_on_fork(&self, parent_pid: u32, child_pid: u32) {
-        {
-            let mut g = self.audit.lock();
-            let mut aia = g
-                .proc_audit
-                .get(&parent_pid)
-                .copied()
-                .unwrap_or_else(AuditInfoAddr::initial_session);
-            if aia.ai_asid <= 0 {
-                aia.ai_asid = INITIAL_PID1_ASID;
-            }
-            if aia.at_type != AU_IPV6 {
-                aia.at_type = AU_IPV4;
-            }
-            g.sessions.entry(aia.ai_asid).or_insert(aia);
-            g.proc_audit.insert(child_pid, aia);
-        }
+        let _ = self.copy_parent_aia_to_child(parent_pid, child_pid);
         self.kauth.inherit_on_fork(parent_pid, child_pid);
+    }
+
+    pub fn inherit_on_fork_to_task(
+        &self,
+        parent_pid: u32,
+        child_pid: u32,
+        child_task: &rxnu_mach::vm::MachTaskContext,
+    ) {
+        let aia = self.copy_parent_aia_to_child(parent_pid, child_pid);
+        child_task.update_audit_session(aia.ai_auid, aia.ai_asid as u32);
+        self.kauth.inherit_on_fork(parent_pid, child_pid);
+    }
+
+    fn copy_parent_aia_to_child(&self, parent_pid: u32, child_pid: u32) -> AuditInfoAddr {
+        let mut g = self.audit.lock();
+        let mut aia = g
+            .proc_audit
+            .get(&parent_pid)
+            .copied()
+            .unwrap_or_else(AuditInfoAddr::initial_session);
+        if aia.ai_asid <= 0 {
+            aia.ai_asid = INITIAL_PID1_ASID;
+        }
+        if aia.at_type != AU_IPV6 {
+            aia.at_type = AU_IPV4;
+        }
+        g.sessions.entry(aia.ai_asid).or_insert(aia);
+        g.proc_audit.insert(child_pid, aia);
+        aia
+    }
+
+    /// Joins `proc` to the BSM audit session referenced by `port` (`PSPA_AU_SESSION` in `posix_spawn`).
+    pub fn join_audit_session_from_port(
+        &self,
+        proc: &BsdProcess,
+        port: &Arc<IpcPort>,
+    ) -> BsdResult<i32> {
+        let target_asid = match *port.kobject() {
+            KernelObject::IoService(ref kobj) => kobj
+                .as_any()
+                .downcast_ref::<AuditSessionKObject>()
+                .map(|s| if s.asid > 0 { s.asid } else { self.alloc_positive_asid() })
+                .ok_or(Errno::Einval)?,
+            _ => return Err(Errno::Einval),
+        };
+        let sess_aia = {
+            let mut g = self.audit.lock();
+            let s = g
+                .sessions
+                .get(&target_asid)
+                .copied()
+                .unwrap_or_else(|| AuditInfoAddr::initial_for_asid(target_asid));
+            g.sessions.insert(target_asid, s);
+            g.proc_audit.insert(proc.pid, s);
+            s
+        };
+        proc.task
+            .update_audit_session(sess_aia.ai_auid, sess_aia.ai_asid as u32);
+        self.session_joins.fetch_add(1, Ordering::Relaxed);
+        Ok(target_asid)
     }
 
     pub fn cleanup_for_pid(&self, pid: u32) {
@@ -408,6 +453,12 @@ impl BsmAuditKauthSubsystem {
                 }
                 {
                     let mut g = self.audit.lock();
+                    if let Some(prev) = g.sessions.get(&aia.ai_asid) {
+                        aia.ai_flags |= prev.ai_flags
+                            & (AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS
+                                | AU_SESSION_FLAG_HAS_TTY
+                                | AU_SESSION_FLAG_HAS_CONSOLE_ACCESS);
+                    }
                     g.proc_audit.insert(proc.pid, aia);
                     g.sessions.insert(aia.ai_asid, aia);
                 }

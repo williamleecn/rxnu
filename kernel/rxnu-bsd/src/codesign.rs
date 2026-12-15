@@ -602,7 +602,7 @@ pub fn evaluate_csops_syscall(
         caller
             .vfs
             .get_pid_code_sig(raw_pid as u32)
-            .unwrap_or_else(|| Arc::clone(&caller.code_sig))
+            .ok_or(Errno::Esrch)?
     };
 
     let copy_cs_blob = |blob: &[u8]| -> BsdResult<i64> {
@@ -699,8 +699,11 @@ pub fn evaluate_csops_syscall(
                     g.identity.clone()
                 }
             };
+            if ops == CS_OPS_TEAMID && s.trim().is_empty() {
+                return Err(Errno::Enoent);
+            }
             let mut blob = Vec::with_capacity(8 + s.len() + 1);
-            blob.extend_from_slice(&0u32.to_be_bytes());
+            blob.extend_from_slice(&CSMAGIC_BLOBWRAPPER.to_be_bytes());
             blob.extend_from_slice(&((8 + s.len() + 1) as u32).to_be_bytes());
             blob.extend_from_slice(s.as_bytes());
             blob.push(0);
@@ -738,6 +741,7 @@ pub fn evaluate_csops_syscall(
             }
             Ok(0)
         }
+        CS_OPS_CLEAR_LV => Ok(0),
         CS_OPS_VALIDATION_CATEGORY => {
             if user_addr != 0 && user_size >= 4 {
                 caller

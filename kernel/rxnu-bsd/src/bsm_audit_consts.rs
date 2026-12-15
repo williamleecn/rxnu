@@ -166,8 +166,14 @@ impl AuditInfoAddr {
 
     pub const fn initial_for_asid(asid: i32) -> Self {
         let safe_asid = if asid > 0 { asid } else { INITIAL_PID1_ASID };
+        let flags = if safe_asid == INITIAL_PID1_ASID {
+            AU_SESSION_FLAG_IS_INITIAL | AU_SESSION_FLAG_HAS_CONSOLE_ACCESS
+        } else {
+            AU_SESSION_FLAG_HAS_CONSOLE_ACCESS
+        };
         Self {
             ai_asid: safe_asid,
+            ai_flags: flags,
             ..Self::initial_session()
         }
     }

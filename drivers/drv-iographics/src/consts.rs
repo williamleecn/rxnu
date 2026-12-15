@@ -293,44 +293,51 @@ pub const EV_OFFSETS_SIZE: usize = 8;
 pub const EV_OFFSETS_OFF_GLOBALS: usize = 0;
 pub const EV_OFFSETS_OFF_SHMEM: usize = 4;
 
-pub const EV_GLOBALS_RING_CAPACITY: usize = 240;
-pub const NX_EQ_ELEMENT_SIZE: usize = 48;
-pub const EV_GLOBALS_HEADER_SIZE: usize = 128;
+/// Authentic macOS 15.2 LP64 `IOHIDShared.h` `EvOffsets(8) + EvGlobals(224) + lleq[80 * 96]` (`7,912` bytes).
+pub const EV_GLOBALS_RING_CAPACITY: usize = 80;
+pub const NX_EQ_ELEMENT_SIZE: usize = 96;
+pub const EV_GLOBALS_HEADER_SIZE: usize = 232;
 pub const EV_GLOBALS_TOTAL_BYTES: usize =
     EV_GLOBALS_HEADER_SIZE + EV_GLOBALS_RING_CAPACITY * NX_EQ_ELEMENT_SIZE;
 /// 4 pages = 16 KiB backing buffer for `EvOffsets` + `EvGlobals`.
 pub const EV_GLOBALS_PAGES: usize = 4;
 
-/// `EvGlobals` field offsets relative to the start of the mapped page (`EvOffsets` = bytes `0..8`).
+/// `EvGlobals` field offsets relative to the start of the mapped page (`EvOffsets` = bytes `0..8`, `evg = +8`).
 pub const EV_GLOBALS_OFF_CURSOR_SEMA: usize = 8;
 pub const EV_GLOBALS_OFF_ENUM: usize = 12;
 pub const EV_GLOBALS_OFF_BUTTONS: usize = 16;
 pub const EV_GLOBALS_OFF_EVENT_FLAGS: usize = 20;
 pub const EV_GLOBALS_OFF_CURSOR_LOC: usize = 24;
-pub const EV_GLOBALS_OFF_WORK_BOUNDS: usize = 32;
-pub const EV_GLOBALS_OFF_BOUNDS_MINX: usize = 40;
-pub const EV_GLOBALS_OFF_BOUNDS_MAXX: usize = 42;
-pub const EV_GLOBALS_OFF_BOUNDS_MINY: usize = 44;
-pub const EV_GLOBALS_OFF_BOUNDS_MAXY: usize = 46;
-pub const EV_GLOBALS_OFF_VERSION: usize = 48;
-pub const EV_GLOBALS_OFF_STRUCT_SIZE: usize = 52;
+pub const EV_GLOBALS_OFF_WORK_BOUNDS: usize = 36;
+pub const EV_GLOBALS_OFF_BOUNDS_MINX: usize = 44;
+pub const EV_GLOBALS_OFF_BOUNDS_MAXX: usize = 46;
+pub const EV_GLOBALS_OFF_BOUNDS_MINY: usize = 48;
+pub const EV_GLOBALS_OFF_BOUNDS_MAXY: usize = 50;
+pub const EV_GLOBALS_OFF_VERSION: usize = 56;
+pub const EV_GLOBALS_OFF_STRUCT_SIZE: usize = 60;
 pub const EV_GLOBALS_OFF_CURSOR_X: usize = 64;
 pub const EV_GLOBALS_OFF_CURSOR_Y: usize = 68;
-pub const EV_GLOBALS_OFF_EVENT_HEAD: usize = 88;
-pub const EV_GLOBALS_OFF_EVENT_TAIL: usize = 92;
-pub const EV_GLOBALS_OFF_EVENT_LAST: usize = 96;
 pub const EV_GLOBALS_OFF_TOTAL_ENQUEUED: usize = 104;
 pub const EV_GLOBALS_OFF_RING_CAPACITY: usize = 112;
 pub const EV_GLOBALS_OFF_RING_OFFSET: usize = 116;
+pub const EV_GLOBALS_OFF_DONT_WANT_COALESCE: usize = 188;
+pub const EV_GLOBALS_OFF_MOVED_MASK: usize = 192;
+pub const EV_GLOBALS_OFF_EVENT_HEAD: usize = 220;
+pub const EV_GLOBALS_OFF_EVENT_TAIL: usize = 224;
+pub const EV_GLOBALS_OFF_EVENT_LAST: usize = 228;
 
-pub const NX_EQ_OFF_TYPE: usize = 0;
-pub const NX_EQ_OFF_X: usize = 4;
-pub const NX_EQ_OFF_Y: usize = 8;
-pub const NX_EQ_OFF_TIMESTAMP_NS: usize = 16;
-pub const NX_EQ_OFF_FLAGS: usize = 24;
-pub const NX_EQ_OFF_WINDOW: usize = 28;
-pub const NX_EQ_OFF_DATA0: usize = 32;
-pub const NX_EQ_OFF_DATA1: usize = 40;
+pub const NX_EQ_OFF_NEXT: usize = 0;
+pub const NX_EQ_OFF_SEMA: usize = 4;
+pub const NX_EQ_OFF_TYPE: usize = 8;
+pub const NX_EQ_OFF_X: usize = 12;
+pub const NX_EQ_OFF_Y: usize = 16;
+pub const NX_EQ_OFF_TIMESTAMP_NS: usize = 20;
+pub const NX_EQ_OFF_FLAGS: usize = 28;
+pub const NX_EQ_OFF_WINDOW: usize = 32;
+pub const NX_EQ_OFF_SERVICE_ID: usize = 36;
+pub const NX_EQ_OFF_EXT_PID: usize = 44;
+pub const NX_EQ_OFF_DATA0: usize = 48;
+pub const NX_EQ_OFF_DATA1: usize = 56;
 
 pub const NX_NULLEVENT: u32 = 0;
 pub const NX_LMOUSEDOWN: u32 = 1;
@@ -351,6 +358,8 @@ pub const NX_SHIFTMASK: u32 = 0x0002_0000;
 pub const NX_CONTROLMASK: u32 = 0x0004_0000;
 pub const NX_ALTERNATEMASK: u32 = 0x0008_0000;
 pub const NX_COMMANDMASK: u32 = 0x0010_0000;
+pub const NX_NUMERICPADMASK: u32 = 0x0020_0000;
+pub const NX_SECONDARYFNMASK: u32 = 0x0080_0000;
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;

@@ -7,7 +7,20 @@
 //! `GLOBAL_HFS_SOURCE_CACHE` canonical dylib/executable `FilePageSource` reuse!
 
 use super::*;
+use rxnu_hal::sync::IrqSpinLock;
 use rxnu_hfsplus::HfsNodeKind;
+
+static GLOBAL_HFS_CNID_PATH_MAP: IrqSpinLock<BTreeMap<u64, String>> =
+    IrqSpinLock::new(BTreeMap::new());
+
+fn record_hfs_cnid_path(cnid: u32, path: &str) {
+    if cnid >= 2 && path.starts_with('/') && !path.contains('\0') {
+        let mut g = GLOBAL_HFS_CNID_PATH_MAP.lock();
+        if g.len() < 16_384 {
+            g.entry(cnid as u64).or_insert_with(|| String::from(path));
+        }
+    }
+}
 
 #[inline]
 fn is_overlay_free_canonical_hfs_candidate(
@@ -94,6 +107,42 @@ impl RamFs {
 
     pub fn mounted_hfsplus_root(&self) -> Option<Arc<HfsPlusVolume>> {
         self.hfs_root.lock().clone()
+    }
+
+    /// Resolves a 64-bit `obj_id` (`ATTR_CMN_FILEID` / `ATTR_CMN_OBJID` / HFS+ `CNID`) to its POSIX path
+    /// for `#427 fsgetpath` & `#217 fsgetpath_ext` (`CoreServicesInternal` / `LaunchServices` / `lsd`).
+    pub fn resolve_fsgetpath(&self, objid: u64) -> BsdResult<String> {
+        if objid == 2 {
+            return Ok(String::from("/"));
+        }
+        {
+            let map = self.files.lock();
+            for k in map.keys() {
+                let ino = fnv1a_ino(k);
+                if ino == objid || (ino & 0xFFFF_FFFF) == objid {
+                    return Ok(k.clone());
+                }
+            }
+        }
+        let cached_cnid_path = GLOBAL_HFS_CNID_PATH_MAP.lock().get(&objid).cloned();
+        if let Some(cp) = cached_cnid_path {
+            let whiteout = is_whiteout_path(&self.hfs_whiteouts.lock(), &cp);
+            if !whiteout {
+                return Ok(cp);
+            }
+        }
+        if objid <= u32::MAX as u64 {
+            let hfs_opt = self.hfs_root.lock().clone();
+            if let Some(hfs) = hfs_opt {
+                if let Ok(Some(p)) = hfs.resolve_cnid_to_path(objid as u32) {
+                    let whiteout = is_whiteout_path(&self.hfs_whiteouts.lock(), &p);
+                    if !whiteout {
+                        return Ok(p);
+                    }
+                }
+            }
+        }
+        Err(Errno::Enoent)
     }
 
     /// Unified symlink-aware path resolver checking `RamFs` overlay first, then mounted `HfsPlusVolume`.
@@ -213,6 +262,7 @@ impl RamFs {
             return Some(cached);
         }
         let (canon, info) = hfs.lookup_path(norm_path, false).ok()?;
+        record_hfs_cnid_path(info.cnid, &canon);
         let built = match info.kind {
             HfsNodeKind::Directory { .. } => VfsEntry::Directory(canon),
             HfsNodeKind::Symlink { target } => VfsEntry::Symlink {
@@ -237,7 +287,8 @@ impl RamFs {
             return None;
         }
         let hfs = self.hfs_root.lock().clone()?;
-        let (_, info) = hfs.lookup_path(norm_path, false).ok()?;
+        let (canon, info) = hfs.lookup_path(norm_path, false).ok()?;
+        record_hfs_cnid_path(info.cnid, &canon);
         Some(VfsStatInfo {
             mode: info.mode,
             ino: info.cnid as u64,

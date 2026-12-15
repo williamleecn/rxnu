@@ -243,7 +243,8 @@ pub struct IpcPort {
     kobject: KernelObject,
     mqueue: IrqSpinLock<VecDeque<kmsg::QueuedKmsg>>,
     pub(crate) no_senders_notify: IrqSpinLock<Option<(Arc<IpcPort>, u32)>>,
-    pub(crate) dead_name_watchers: IrqSpinLock<Vec<(Arc<IpcPort>, PortName)>>,
+    pub(crate) dead_name_watchers: IrqSpinLock<Vec<(u32, Arc<IpcPort>, PortName)>>,
+    pub(crate) send_possible_watchers: IrqSpinLock<Vec<(u32, Arc<IpcPort>, PortName)>>,
     pub(crate) port_destroyed_notify: IrqSpinLock<Option<Arc<IpcPort>>>,
     pub(crate) is_mk_timer: AtomicBool,
     pub(crate) mk_timer_deadline_ns: AtomicU64,
@@ -262,6 +263,7 @@ impl IpcPort {
             mqueue: IrqSpinLock::new(VecDeque::new()),
             no_senders_notify: IrqSpinLock::new(None),
             dead_name_watchers: IrqSpinLock::new(Vec::new()),
+            send_possible_watchers: IrqSpinLock::new(Vec::new()),
             port_destroyed_notify: IrqSpinLock::new(None),
             is_mk_timer: AtomicBool::new(false),
             mk_timer_deadline_ns: AtomicU64::new(0),
@@ -301,11 +303,13 @@ impl IpcPort {
         self.enqueue_kmsg(kmsg::QueuedKmsg { msg, ext: None })
     }
 
-    pub fn enqueue_kmsg(&self, qmsg: kmsg::QueuedKmsg) -> Result<(), KernReturn> {
+    pub fn enqueue_kmsg(&self, mut qmsg: kmsg::QueuedKmsg) -> Result<(), KernReturn> {
         if !self.is_active() {
             return Err(KernReturn::InvalidRight);
         }
+        let dest_hold = qmsg.ext.as_mut().and_then(|e| e.dest_hold.take());
         self.mqueue.lock().push_back(qmsg);
+        drop(dest_hold);
         Ok(())
     }
 
@@ -373,6 +377,7 @@ pub(crate) struct PortEntry {
     pub(crate) send_once_urefs: u32,
     pub(crate) has_receive: bool,
     pub(crate) is_port_set: bool,
+    pub(crate) dead_name_uref_granted: bool,
     pub(crate) pset_members: Vec<PortName>,
     pub(crate) pset_rr_cursor: usize,
 }
@@ -430,6 +435,7 @@ impl IpcSpace {
             send_once_urefs: 0,
             has_receive: true,
             is_port_set: false,
+            dead_name_uref_granted: false,
             pset_members: Vec::new(),
             pset_rr_cursor: 0,
         })
@@ -458,6 +464,7 @@ impl IpcSpace {
             send_once_urefs: 0,
             has_receive: false,
             is_port_set: false,
+            dead_name_uref_granted: false,
             pset_members: Vec::new(),
             pset_rr_cursor: 0,
         }))
@@ -570,7 +577,7 @@ impl IpcSpace {
             entry.port.dec_send_once(false);
         }
         let res = entry.port.enqueue_message(msg);
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set {
+        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
             slot.entry = None;
             self.free_slots.push(idx);
         }
@@ -635,10 +642,16 @@ impl IpcSpace {
                     }
                     entry.send_urefs = entry.send_urefs.saturating_add(delta as u32);
                 } else {
-                    let sub = (-delta) as u32;
-                    entry.send_urefs = entry.send_urefs.saturating_sub(sub);
-                    if entry.send_urefs == 0 {
-                        entry.port.dec_senders();
+                    let mut sub = (-delta) as u32;
+                    if !entry.port.is_active() && entry.dead_name_uref_granted && sub > 0 {
+                        entry.dead_name_uref_granted = false;
+                        sub -= 1;
+                    }
+                    if sub > 0 && entry.send_urefs > 0 {
+                        entry.send_urefs = entry.send_urefs.saturating_sub(sub);
+                        if entry.send_urefs == 0 {
+                            entry.port.dec_senders();
+                        }
                     }
                 }
             }
@@ -664,7 +677,7 @@ impl IpcSpace {
             }
             _ => {}
         }
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set {
+        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
             slot.entry = None;
             self.free_slots.push(idx);
         }
@@ -679,7 +692,9 @@ impl IpcSpace {
         }
         let entry = slot.entry.as_mut().ok_or(KernReturn::InvalidName)?;
 
-        if entry.send_urefs > 0 {
+        if !entry.port.is_active() && entry.dead_name_uref_granted {
+            entry.dead_name_uref_granted = false;
+        } else if entry.send_urefs > 0 {
             entry.send_urefs -= 1;
             if entry.send_urefs == 0 {
                 entry.port.dec_senders();
@@ -695,7 +710,7 @@ impl IpcSpace {
             entry.pset_members.clear();
         }
 
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set {
+        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
             slot.entry = None;
             self.free_slots.push(idx);
         }
@@ -738,11 +753,23 @@ impl IpcSpace {
         Ok(Arc::clone(&entry.port))
     }
 
+    pub fn set_dead_name_uref_granted(&mut self, name: PortName, granted: bool) {
+        if let Some(idx) = name.slot_index() {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                if slot.generation == name.generation() {
+                    if let Some(ref mut entry) = slot.entry {
+                        entry.dead_name_uref_granted = granted;
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn consume_dest_right_for_send(
         &mut self,
         name: PortName,
         remote_disp: u8,
-    ) -> Result<Arc<IpcPort>, KernReturn> {
+    ) -> Result<(Arc<IpcPort>, Option<kmsg::InFlightPortRight>), KernReturn> {
         let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
         let slot = self.slots.get_mut(idx).ok_or(KernReturn::InvalidName)?;
         if slot.generation != name.generation() {
@@ -753,6 +780,7 @@ impl IpcSpace {
             return Err(KernReturn::InvalidRight);
         }
         let port = Arc::clone(&entry.port);
+        let mut dest_hold = None;
         match remote_disp {
             wire::MACH_MSG_TYPE_MOVE_SEND_ONCE => {
                 if entry.send_once_urefs == 0 && !entry.has_receive && entry.send_urefs == 0 {
@@ -769,7 +797,11 @@ impl IpcSpace {
                 }
                 entry.send_urefs -= 1;
                 if entry.send_urefs == 0 {
-                    port.dec_senders();
+                    // Defer `dec_senders()` until `enqueue_kmsg` pushes `qmsg` so `NO_SENDERS` never precedes `qmsg`!
+                    dest_hold = Some(kmsg::InFlightPortRight::new(
+                        Arc::clone(&port),
+                        kmsg::InFlightRightKind::Send,
+                    ));
                 }
             }
             wire::MACH_MSG_TYPE_MAKE_SEND | wire::MACH_MSG_TYPE_MAKE_SEND_ONCE => {
@@ -783,11 +815,11 @@ impl IpcSpace {
                 }
             }
         }
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set {
+        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
             slot.entry = None;
             self.free_slots.push(idx);
         }
-        Ok(port)
+        Ok((port, dest_hold))
     }
 
     pub(crate) fn extract_one_send_for_move(&mut self, name: PortName) -> Result<Arc<IpcPort>, KernReturn> {
@@ -808,7 +840,7 @@ impl IpcSpace {
             // Transfer the single active sender holder directly to the in-flight right!
             entry.send_urefs = 0;
         }
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set {
+        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
             slot.entry = None;
             self.free_slots.push(idx);
         }
@@ -827,7 +859,7 @@ impl IpcSpace {
         }
         let port = Arc::clone(&entry.port);
         entry.send_once_urefs -= 1;
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set {
+        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
             slot.entry = None;
             self.free_slots.push(idx);
         }
@@ -879,6 +911,7 @@ impl IpcSpace {
             send_once_urefs: 0,
             has_receive: false,
             is_port_set: false,
+            dead_name_uref_granted: false,
             pset_members: Vec::new(),
             pset_rr_cursor: 0,
         })
@@ -892,6 +925,7 @@ impl IpcSpace {
             send_once_urefs: 1,
             has_receive: false,
             is_port_set: false,
+            dead_name_uref_granted: false,
             pset_members: Vec::new(),
             pset_rr_cursor: 0,
         })
@@ -912,6 +946,7 @@ impl IpcSpace {
             send_once_urefs: 0,
             has_receive: true,
             is_port_set: false,
+            dead_name_uref_granted: false,
             pset_members: Vec::new(),
             pset_rr_cursor: 0,
         })

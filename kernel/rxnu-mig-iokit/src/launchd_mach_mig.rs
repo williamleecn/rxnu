@@ -266,6 +266,7 @@ impl IokitMigServer {
             )),
 
             MIG_CLOCK_GET_TIME => self.srv_1000_clock_get_time(req_hdr),
+            MIG_CLOCK_GET_ATTRIBUTES => self.srv_1001_clock_get_attributes(req_hdr),
 
             // `mach_port_names` (`MIG 3200`)
             3200 => {
@@ -432,9 +433,16 @@ impl IokitMigServer {
                             .flatten()
                             .map(|ir| ir.consume().0)
                     };
-                    let tp = target.ipc.lock().lookup_any_port(PortName(target_raw))?;
+                    let (tp, t_pid) = {
+                        let mut ipc = target.ipc.lock();
+                        let p = ipc.lookup_any_port(PortName(target_raw))?;
+                        if matches!(msgid, 66 | 72) {
+                            ipc.set_dead_name_uref_granted(PortName(target_raw), notify_port_opt.is_some());
+                        }
+                        (p, ipc.task_pid())
+                    };
                     let prev_port =
-                        tp.request_notification(msgid, sync, PortName(target_raw), notify_port_opt)?;
+                        tp.request_notification_for_task(t_pid, msgid, sync, PortName(target_raw), notify_port_opt)?;
                     let mut prev_name = PortName::NULL;
                     if let Some(pp) = prev_port {
                         if pp.is_active() {
@@ -691,7 +699,7 @@ impl IokitMigServer {
             // `mach_port_is_connection_for_service` (`MIG 3240`): `filter_policy_id = 0`
             3240 => Ok(Self::encode_single_u64_reply(req_hdr, 0)),
             3241 => Err(KernReturn::NotSupported),
-            3202 | 3203 | 3210 | 3216 | MIG_MACH_PORT_SET_ATTRIBUTES | 3220 | 3221 | 3242 => {
+            3202 | 3203 | 3210 | 3216 | MIG_MACH_PORT_SET_ATTRIBUTES | 3221 | 3222 | 3242 => {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
 
@@ -905,9 +913,9 @@ impl IokitMigServer {
                 self.srv_3612_thread_info_or_state(caller, req_hdr, body)
             }
             MIG_THREAD_POLICY_GET => self.srv_3618_thread_policy_get(caller, req_hdr, body),
-            MIG_THREAD_POLICY | MIG_THREAD_POLICY_SET | MIG_THREAD_SET_POLICY => {
-                self.srv_3617_thread_policy_set(caller, req_hdr, body)
-            }
+            MIG_THREAD_POLICY => self.srv_3616_thread_policy(caller, req_hdr, body),
+            MIG_THREAD_POLICY_SET => self.srv_3617_thread_policy_set(caller, req_hdr, body),
+            MIG_THREAD_SET_POLICY => self.srv_3624_thread_set_policy(caller, req_hdr, body),
             3604 | 3609 | MIG_THREAD_SET_SPECIAL_PORT | MIG_THREAD_SET_MACH_VOUCHER => {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }

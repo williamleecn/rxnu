@@ -51,6 +51,94 @@ impl RamFs {
         }
         res
     }
+
+    pub fn set_path_bsd_flags(&self, raw_path: &str, flags: u32, follow_leaf: bool) -> BsdResult<()> {
+        let resolved = self.resolve_path_with_symlinks(raw_path, follow_leaf)?;
+        let folded = self.fold_firmlink_path(&resolved);
+        let _ = self.stat_path_ex(&folded, false)?;
+        if flags == 0 {
+            self.bsd_flags.lock().remove(&folded);
+        } else {
+            self.bsd_flags.lock().insert(folded.clone(), flags);
+        }
+        self.emit_vfs_mutation_event(
+            &folded,
+            super::fsevents_consts::NOTE_ATTRIB,
+            0,
+            Some(super::fsevents_consts::FSE_STAT_CHANGED),
+        );
+        Ok(())
+    }
+
+    pub fn get_path_bsd_flags(&self, raw_path: &str, follow_leaf: bool) -> u32 {
+        let resolved = self
+            .resolve_path_with_symlinks(raw_path, follow_leaf)
+            .unwrap_or_else(|_| String::from(raw_path));
+        let folded = self.fold_firmlink_path(&resolved);
+        self.bsd_flags.lock().get(&folded).copied().unwrap_or(0)
+    }
+
+    pub fn rename_with_flags(&self, old_path: &str, new_path: &str, flags: u32) -> BsdResult<()> {
+        let known = RENAME_SECLUDE_DARWIN | RENAME_SWAP_DARWIN | RENAME_EXCL_DARWIN;
+        if (flags & !known) != 0
+            || (flags & (RENAME_SWAP_DARWIN | RENAME_EXCL_DARWIN))
+                == (RENAME_SWAP_DARWIN | RENAME_EXCL_DARWIN)
+        {
+            return Err(Errno::Einval);
+        }
+        let (old_folded, new_folded) = {
+            let g = self.files.lock();
+            (
+                self.resolve_with_mounts(&g, old_path, false)?,
+                self.resolve_with_mounts(&g, new_path, false)?,
+            )
+        };
+        let _ = self.stat_path_ex(&old_folded, false)?;
+        let dst_exists = self.stat_path_ex(&new_folded, false).is_ok();
+        if (flags & RENAME_EXCL_DARWIN) != 0 && dst_exists {
+            return Err(Errno::Eexist);
+        }
+        if (flags & RENAME_SWAP_DARWIN) != 0 {
+            if !dst_exists {
+                return Err(Errno::Enoent);
+            }
+            if old_folded == new_folded {
+                return Ok(());
+            }
+            let tmp = format!("{}.__rxnu_swap__", old_folded);
+            self.rename(&old_folded, &tmp)?;
+            if let Err(e) = self.rename(&new_folded, &old_folded) {
+                let _ = self.rename(&tmp, &old_folded);
+                return Err(e);
+            }
+            self.rename(&tmp, &new_folded)?;
+            let mut fl_map = self.bsd_flags.lock();
+            let old_fl = fl_map.remove(&old_folded);
+            let new_fl = fl_map.remove(&new_folded);
+            if let Some(v) = old_fl {
+                fl_map.insert(new_folded, v);
+            }
+            if let Some(v) = new_fl {
+                fl_map.insert(old_folded, v);
+            }
+            return Ok(());
+        }
+        let old_fl = self.bsd_flags.lock().get(&old_folded).copied();
+        self.rename(old_path, new_path)?;
+        if old_folded != new_folded {
+            let mut fl_map = self.bsd_flags.lock();
+            fl_map.remove(&old_folded);
+            match old_fl {
+                Some(v) if v != 0 => {
+                    fl_map.insert(new_folded, v);
+                }
+                _ => {
+                    fl_map.remove(&new_folded);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl FdTable {
@@ -338,7 +426,7 @@ static GLOBAL_HW_RNG_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLoc
 static GLOBAL_HW_VBLK_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
 static GLOBAL_HW_VNET_SUMMARY_HOOK: IrqSpinLock<Option<HwSummaryFn>> = IrqSpinLock::new(None);
 static GLOBAL_HW_VNET_PROBE_HOOK: IrqSpinLock<Option<HwVnetProbeFn>> = IrqSpinLock::new(None);
-static HID_PUMP_DECIMATOR: AtomicU64 = AtomicU64::new(0);
+static LAST_HID_POLL_NS: AtomicU64 = AtomicU64::new(0);
 static RNG_RESEED_DECIMATOR: AtomicU64 = AtomicU64::new(0);
 
 pub fn register_hw_network_hooks(ifcfg: Option<HwIfconfigFn>, ping: Option<HwPingFn>) {
@@ -423,7 +511,13 @@ pub fn pump_hw_network_io() {
     if let Some(cb) = cb_opt {
         cb();
     }
-    if (HID_PUMP_DECIMATOR.fetch_add(1, Ordering::Relaxed) & 0x3F) == 0 {
+    let now_ns = rxnu_hal::time::monotonic_ns();
+    let prev_ns = LAST_HID_POLL_NS.load(Ordering::Relaxed);
+    if now_ns >= prev_ns.saturating_add(1_000_000)
+        && LAST_HID_POLL_NS
+            .compare_exchange(prev_ns, now_ns, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
         let hid_cb = *GLOBAL_HW_HID_POLL_HOOK.lock();
         if let Some(hcb) = hid_cb {
             hcb();

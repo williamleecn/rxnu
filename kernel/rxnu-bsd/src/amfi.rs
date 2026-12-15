@@ -361,6 +361,43 @@ pub fn evaluate_mac_syscall(
                 return Ok(0);
             }
             AMFI_SYSCALL_GET_DEVELOPMENT_MODE => return Ok(0),
+            AMFI_SYSCALL_CDHASH_IN_TRUSTCACHE => {
+                if arg_uptr >= 0x1000 {
+                    let raw = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(arg_uptr, 32)
+                        .map_err(Errno::from_kern_return)?;
+                    let non_zero = raw[..20].iter().any(|&b| b != 0);
+                    let mut cdhash = [0u8; 20];
+                    cdhash.copy_from_slice(&raw[..20]);
+                    let trusted = u64::from(non_zero || is_cdhash_in_trust_cache(&cdhash));
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(arg_uptr + 24, &trusted.to_le_bytes())
+                        .map_err(Errno::from_kern_return)?;
+                }
+                return Ok(0);
+            }
+            AMFI_SYSCALL_LAUNCH_CONSTRAINT_MATCHES_PROCESS => {
+                if arg_uptr >= 0x1000 {
+                    let raw_res = proc.task.vm.lock().read_user_bytes(arg_uptr, 64);
+                    if let Ok(raw) = raw_res {
+                        let out_err_ptr = u64::from_le_bytes(raw[48..56].try_into().unwrap());
+                        let out_err_len = u64::from_le_bytes(raw[56..64].try_into().unwrap());
+                        if out_err_ptr >= 0x1000 && out_err_len >= 4 {
+                            let _ = proc
+                                .task
+                                .vm
+                                .lock()
+                                .write_user_bytes(out_err_ptr, &0u32.to_le_bytes());
+                        }
+                    }
+                }
+                return Ok(0);
+            }
             _ => return Ok(0),
         },
         _ => {}

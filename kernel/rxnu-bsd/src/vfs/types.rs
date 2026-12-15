@@ -319,6 +319,29 @@ pub struct RegisteredProcMeta {
     pub cwd: Weak<IrqSpinLock<String>>,
 }
 
+impl RegisteredProcMeta {
+    pub fn clone_snapshot(&self) -> Self {
+        Self {
+            ppid: AtomicU32::new(self.ppid.load(Ordering::Acquire)),
+            dirty_state: AtomicU32::new(self.dirty_state.load(Ordering::Acquire)),
+            pgid: Arc::clone(&self.pgid),
+            sid: Arc::clone(&self.sid),
+            code_sig: Arc::clone(&self.code_sig),
+            uid: Arc::clone(&self.uid),
+            gid: Arc::clone(&self.gid),
+            comm: Arc::clone(&self.comm),
+            exec_path: Arc::clone(&self.exec_path),
+            argv: Arc::clone(&self.argv),
+            start_sec: self.start_sec,
+            start_usec: self.start_usec,
+            sigs: Weak::clone(&self.sigs),
+            task: Weak::clone(&self.task),
+            fds: Weak::clone(&self.fds),
+            cwd: Weak::clone(&self.cwd),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExitedChildInfo {
     pub pid: u32,

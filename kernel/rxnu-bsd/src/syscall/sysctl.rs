@@ -39,6 +39,7 @@ pub(super) fn encode_darwin_stat64_info(
     dev_id: i32,
     uid: u32,
     gid: u32,
+    st_flags: u32,
 ) -> [u8; 144] {
     let is_dir_or_root_sys = (info.mode & 0o170000) == 0o040000 || info.mode == 0o100600;
     let (eff_uid, eff_gid) = if let Some(owner_uid) = darwin_var_folder_owner_uid(norm_path) {
@@ -69,6 +70,7 @@ pub(super) fn encode_darwin_stat64_info(
     let blocks = ((info.size + 511) / 512) as i64;
     b[104..112].copy_from_slice(&blocks.to_le_bytes());
     b[112..116].copy_from_slice(&4096i32.to_le_bytes());
+    b[116..120].copy_from_slice(&st_flags.to_le_bytes());
     b
 }
 
@@ -142,7 +144,9 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         | "kern.serverperfmode"
         | "kern.willshutdown"
         | "kern.willuserspacereboot"
-        | "kern.darkboot" => Some(&[1, 104]),
+        | "kern.darkboot"
+        | "vm.memory_pressure" => Some(&[1, 104]),
+        "kern.memorystatus_vm_pressure_level" => Some(&[1, 296]),
         "net.inet.ip.forwarding" => Some(&[4, 2, 0, 1]),
         "net.inet.raw.pcblist_n" | "net.inet.raw.pcblist64" | "net.inet.raw.pcblist" => {
             Some(&[4, 2, 0, 301])
@@ -365,6 +369,7 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.iokit_dma_sg_mapper_summary" => Some(&[1, 284]),
         "kern.pci_virtio_9p_summary" => Some(&[1, 285]),
         "kern.txm_domain_guard_v40_summary" => Some(&[1, 286]),
+        "kern.rxnu_sched_dump" => Some(&[1, 287]),
         "sysctl.proc_cputype" => Some(&[1, 295]),
         "sysctl.proc_native" => Some(&[1, 296]),
         "vm.loadavg" => Some(&[2, 2]),
@@ -780,37 +785,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             s.push('\0');
             Ok((s.into_bytes(), false))
         }
-        (1, 169) => {
-            let mut s = proc.vfs.stackshot.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 170) => {
-            let mut s = proc.vfs.vscsi.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 171) => {
-            let mut s = proc.vfs.csr_maplink.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 172) => {
-            let mut s = proc.vfs.mach_bridge_time.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 173) => {
-            let mut s = proc.vfs.mac_label.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 174) => {
-            let mut s = proc.vfs.sys_override.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, leaf @ 175..=286) => {
+        (1, leaf @ 169..=287) => {
             super::sysctl_phase25::try_resolve_phase_summary_oid(proc, leaf)
                 .unwrap_or(Err(Errno::Enoent))
         }

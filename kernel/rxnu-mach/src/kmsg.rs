@@ -111,13 +111,14 @@ pub enum KmsgDescriptor {
 }
 
 pub struct TranslatedKmsgExt {
+    pub dest_hold: Option<InFlightPortRight>,
     pub reply_right: Option<InFlightPortRight>,
     pub sender_audit: AuditToken,
     pub complex_descriptors: Option<(Vec<KmsgDescriptor>, Vec<u8>)>,
 }
 
 pub const MACH_RCV_LARGE: u64 = 0x0000_0004;
-pub const MACH_RCV_LARGE_IDENTITY: u64 = 0x0000_0800;
+pub const MACH_RCV_LARGE_IDENTITY: u64 = 0x0000_0008;
 
 /// Computes `REQUESTED_TRAILER_SIZE(options)` per `xnu/osfmk/mach/message.h` (`MACH_RCV_TRAILER_ELEMENTS`).
 #[inline]
@@ -161,6 +162,22 @@ impl QueuedKmsg {
     #[inline]
     pub fn rounded_wire_msg_len(&self) -> usize {
         (self.wire_msg_len() + 3) & !3
+    }
+}
+
+/// Converts a sender Mach port disposition into the receiver wire disposition (`ipc_object_copyin_type`),
+/// even when the port name is `MACH_PORT_NULL` (`0`) or `MACH_PORT_DEAD` (`!0`).
+pub const fn copyin_wire_disposition(disp: u8, is_null_or_dead: bool) -> Result<u8, u32> {
+    match disp {
+        0 if is_null_or_dead => Ok(0),
+        MACH_MSG_TYPE_MOVE_RECEIVE => Ok(MACH_MSG_TYPE_MOVE_RECEIVE),
+        MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MAKE_SEND => {
+            Ok(MACH_MSG_TYPE_MOVE_SEND)
+        }
+        MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+            Ok(MACH_MSG_TYPE_MOVE_SEND_ONCE)
+        }
+        _ => Err(MACH_SEND_INVALID_TYPE),
     }
 }
 
@@ -268,9 +285,9 @@ pub fn copyin_mach_message_from_task(
     let remote_disp = (hdr.msgh_bits & 0x1F) as u8;
     let local_disp = ((hdr.msgh_bits >> 8) & 0x1F) as u8;
 
-    let (dest_port, reply_right) = {
+    let (dest_port, dest_hold, reply_right) = {
         let mut ipc = sender.ipc.lock();
-        let dest = ipc
+        let (dest, d_hold) = ipc
             .consume_dest_right_for_send(hdr.msgh_remote_port, remote_disp)
             .map_err(|_| MACH_SEND_INVALID_DEST)?;
         let rep = if hdr.msgh_local_port.raw() != 0 && local_disp != 0 {
@@ -279,7 +296,7 @@ pub fn copyin_mach_message_from_task(
         } else {
             None
         };
-        (dest, rep)
+        (dest, d_hold, rep)
     };
 
     let mut complex_descriptors = None;
@@ -305,12 +322,14 @@ pub fn copyin_mach_message_from_task(
                 MACH_MSG_PORT_DESCRIPTOR => {
                     let pd = MachPortDescriptorWire::decode(&packet[cursor..cursor + 12])
                         .map_err(|_| MACH_SEND_INVALID_TYPE)?;
+                    let is_null = pd.name.raw() == 0 || pd.name == PortName::DEAD;
+                    let norm_disp = copyin_wire_disposition(pd.disposition, is_null)?;
                     let right =
                         copyin_port_right(&mut sender.ipc.lock(), pd.name, pd.disposition)?;
                     let out_disp = right
                         .as_ref()
                         .map(|r| r.kind.wire_disposition())
-                        .unwrap_or(pd.disposition);
+                        .unwrap_or(norm_disp);
                     descs.push(KmsgDescriptor::Port(right, out_disp));
                     cursor += 12;
                 }
@@ -328,11 +347,13 @@ pub fn copyin_mach_message_from_task(
                         packet[cursor + 14],
                         packet[cursor + 15],
                     ]));
+                    let is_null = pname.raw() == 0 || pname == PortName::DEAD;
+                    let norm_disp = copyin_wire_disposition(disp, is_null)?;
                     let right = copyin_port_right(&mut sender.ipc.lock(), pname, disp)?;
                     let out_disp = right
                         .as_ref()
                         .map(|r| r.kind.wire_disposition())
-                        .unwrap_or(disp);
+                        .unwrap_or(norm_disp);
                     descs.push(KmsgDescriptor::GuardedPort {
                         right,
                         out_disp,
@@ -409,7 +430,7 @@ pub fn copyin_mach_message_from_task(
                         b
                     };
                     let mut rights = Vec::with_capacity(count);
-                    let mut out_disp = disp;
+                    let mut out_disp = copyin_wire_disposition(disp, true)?;
                     {
                         let mut ipc = sender.ipc.lock();
                         for ch in raw_names.chunks_exact(4) {
@@ -457,6 +478,7 @@ pub fn copyin_mach_message_from_task(
         payload: packet[MachMsgHeaderWire::SIZE..].to_vec(),
     };
     let ext = TranslatedKmsgExt {
+        dest_hold,
         reply_right,
         sender_audit: sender.current_audit_token(),
         complex_descriptors,
@@ -750,6 +772,7 @@ pub fn enqueue_mach_exception_upcall(
             payload: Vec::new(),
         },
         ext: Some(TranslatedKmsgExt {
+            dest_hold: None,
             reply_right: Some(reply_right),
             sender_audit,
             complex_descriptors: Some((descs, trailing)),

@@ -280,6 +280,7 @@ struct VirtioHidHw {
     _buf_dma: DmaCoherent<[u8; 4096]>,
     buf_io: IoMem,
     _vtd_domain: VtdDomain,
+    queue_size: u16,
     last_used_idx: u16,
     avail_idx: u16,
 }
@@ -333,11 +334,12 @@ impl VirtioHidDevice {
             if used_idx == hw.last_used_idx {
                 break;
             }
-            let slot = (hw.last_used_idx % 8) as usize;
+            let qsz = hw.queue_size.max(8) as usize;
+            let slot = (hw.last_used_idx as usize) % qsz;
             let desc_id = hw.ring_io.read_u32(0x804 + slot * 8).unwrap_or(0) as usize;
             hw.last_used_idx = hw.last_used_idx.wrapping_add(1);
 
-            let boff = (desc_id % 8) * 8;
+            let boff = (desc_id % qsz) * 8;
             let ev_type = hw.buf_io.read_u16(boff).unwrap_or(0);
             let code = hw.buf_io.read_u16(boff + 2).unwrap_or(0);
             let value = hw.buf_io.read_u32(boff + 4).unwrap_or(0) as i32;
@@ -345,7 +347,7 @@ impl VirtioHidDevice {
             self.events_delivered.fetch_add(1, Ordering::Relaxed);
             count += 1;
 
-            let rslot = (hw.avail_idx % 8) as usize;
+            let rslot = (hw.avail_idx as usize) % qsz;
             let _ = hw.ring_io.write_u16(0x404 + rslot * 2, desc_id as u16);
             hw.avail_idx = hw.avail_idx.wrapping_add(1);
             let next_av = hw.avail_idx;
@@ -540,6 +542,7 @@ impl Driver<PciBus> for VirtioHidDriver {
             abs_max_y,
             q_notify_off,
             use_vtd_iova,
+            configured_qsz,
         ) = {
             let mmio = common_bar_mmio.try_access().ok_or(KernReturn::Failure)?;
             mmio.write_u8(c_off + 0x14, 0).map_err(|_| KernReturn::Failure)?;
@@ -590,7 +593,9 @@ impl Driver<PciBus> for VirtioHidDriver {
             let _ = d_mmio.write_u8(d_off, VIRTIO_INPUT_CFG_UNSET);
 
             mmio.write_u16(c_off + 0x16, 0).map_err(|_| KernReturn::Failure)?;
-            mmio.write_u16(c_off + 0x18, 8).map_err(|_| KernReturn::Failure)?;
+            let max_qsz = mmio.read_u16(c_off + 0x18).unwrap_or(64);
+            let qsz = if max_qsz == 0 { 64 } else { max_qsz.clamp(8, 64) };
+            mmio.write_u16(c_off + 0x18, qsz).map_err(|_| KernReturn::Failure)?;
             let noff = mmio.read_u16(c_off + 0x1E).map_err(|_| KernReturn::Failure)?;
             let ring_addr = if iova_active {
                 iova_base
@@ -610,7 +615,7 @@ impl Driver<PciBus> for VirtioHidDriver {
                 .map_err(|_| KernReturn::Failure)?;
             mmio.write_u16(c_off + 0x1C, 1).map_err(|_| KernReturn::Failure)?;
 
-            for slot in 0..8usize {
+            for slot in 0..(qsz as usize) {
                 let d = slot * 16;
                 ring_io
                     .write_u64(d, buf_addr + (slot as u64) * 8)
@@ -622,7 +627,7 @@ impl Driver<PciBus> for VirtioHidDriver {
                     .write_u16(0x404 + slot * 2, slot as u16)
                     .map_err(|_| KernReturn::Failure)?;
             }
-            ring_io.write_u16(0x402, 8).map_err(|_| KernReturn::Failure)?;
+            ring_io.write_u16(0x402, qsz).map_err(|_| KernReturn::Failure)?;
 
             mmio.write_u8(c_off + 0x14, 15).map_err(|_| KernReturn::Failure)?;
             let notify_bytes = (notify_cap.offset as usize)
@@ -640,6 +645,7 @@ impl Driver<PciBus> for VirtioHidDriver {
                 my,
                 notify_bytes,
                 iova_active,
+                qsz,
             )
         };
 
@@ -676,8 +682,9 @@ impl Driver<PciBus> for VirtioHidDriver {
                 _buf_dma: buf_dma,
                 buf_io,
                 _vtd_domain: domain,
+                queue_size: configured_qsz,
                 last_used_idx: 0,
-                avail_idx: 8,
+                avail_idx: configured_qsz,
             }),
         });
         self.devices.lock().push(Arc::clone(&hid));

@@ -551,7 +551,15 @@ impl RamFs {
                 }
                 let target_pid = pid as u32;
                 let g = self.proc_signals.lock();
-                let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
+                let Some(meta) = g.get(&target_pid) else {
+                    drop(g);
+                    if flavor == PROC_DIRTYCONTROL_GET {
+                        if let Some((d, _, _)) = self.exited_dirty.lock().get(&target_pid).cloned() {
+                            return Ok(d as i64);
+                        }
+                    }
+                    return Err(Errno::Esrch);
+                };
                 if meta.sigs.strong_count() == 0 {
                     return Err(Errno::Esrch);
                 }

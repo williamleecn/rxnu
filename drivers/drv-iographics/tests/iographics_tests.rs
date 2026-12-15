@@ -653,7 +653,7 @@ fn test_iohid_system_evglobals_mig_2863_evdev_translation_and_mig_2867() {
     assert_eq!((read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_HEAD), read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_TAIL)), (0, 6));
     assert_eq!((read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_FLAGS), read_u32_le(&raw, EV_GLOBALS_OFF_BUTTONS)), (NX_SHIFTMASK, 1));
     assert_eq!(read_u64_le(&raw, EV_GLOBALS_OFF_TOTAL_ENQUEUED), 6);
-    assert_eq!((read_u32_le(&raw, EV_GLOBALS_OFF_RING_CAPACITY), read_u32_le(&raw, EV_GLOBALS_OFF_RING_OFFSET)), (240, 128));
+    assert_eq!((read_u32_le(&raw, EV_GLOBALS_OFF_RING_CAPACITY), read_u32_le(&raw, EV_GLOBALS_OFF_RING_OFFSET)), (EV_GLOBALS_RING_CAPACITY as u32, EV_GLOBALS_HEADER_SIZE as u32));
 
     let e1 = hid_svc.read_ring_event(1).unwrap();
     assert_eq!((e1.ev_type, e1.data0, e1.flags), (NX_KEYDOWN, 0x00, NX_SHIFTMASK));
@@ -759,7 +759,7 @@ fn test_iohid_ring_pop_and_wraparound() {
     let uc = hid.new_user_client(&TaskCredentials::KERNEL_SELF, K_IOHID_USER_CONNECT_TYPE, None).unwrap();
 
     let (sh, _) = call_uc(uc.as_ref(), K_IOHID_UC_CREATE_SHMEM, &[], &[]).unwrap();
-    assert_eq!(sh, vec![(EV_GLOBALS_PAGES * 4096) as u64, 240, 128]);
+    assert_eq!(sh, vec![(EV_GLOBALS_PAGES * 4096) as u64, EV_GLOBALS_RING_CAPACITY as u64, EV_GLOBALS_HEADER_SIZE as u64]);
 
     for i in 0..245u64 {
         hid.post_evdev_event(EV_KEY, 30, 1, 10_000 + i);

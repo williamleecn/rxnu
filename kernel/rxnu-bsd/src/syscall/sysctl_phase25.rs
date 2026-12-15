@@ -9,6 +9,12 @@ pub(super) fn try_resolve_phase_summary_oid(
     leaf: i32,
 ) -> Option<BsdResult<(Vec<u8>, bool)>> {
     let mut s = match leaf {
+        169 => proc.vfs.stackshot.telemetry_summary(),
+        170 => proc.vfs.vscsi.telemetry_summary(),
+        171 => proc.vfs.csr_maplink.telemetry_summary(),
+        172 => proc.vfs.mach_bridge_time.telemetry_summary(),
+        173 => proc.vfs.mac_label.telemetry_summary(),
+        174 => proc.vfs.sys_override.telemetry_summary(),
         175 => proc.vfs.vcrypto.telemetry_summary(),
         176 => proc.vfs.graft_pgo.telemetry_summary(),
         177 => proc.vfs.phase20.posix_aio.telemetry_summary(),
@@ -121,6 +127,7 @@ pub(super) fn try_resolve_phase_summary_oid(
         284 => proc.vfs.phase41.iokit_dma_sg_mapper.format_summary(),
         285 => proc.vfs.phase41.pci_virtio_9p.format_summary(),
         286 => proc.vfs.phase41.txm_domain_guard_v40.format_summary(),
+        287 => crate::sched::ap_preempt::format_rxnu_sched_dump(),
         _ => return None,
     };
     s.push('\0');

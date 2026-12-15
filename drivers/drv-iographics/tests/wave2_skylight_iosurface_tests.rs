@@ -577,3 +577,30 @@ fn test_coredisplay_x86_64_aperture_0_validate_204b_always_show_0x0f_and_sel21_4
     )
     .expect("selector 21 with 4 scalars from CoreDisplay::Framebuffer must succeed");
 }
+
+#[test]
+fn test_wave8af_unrestricted_zero_cursor_bounds_preserves_screen_scaling() {
+    let registry = IoRegistry::new();
+    let (hid, _entry) = publish_hid_system(&registry);
+    hid.set_cursor_bounds(IoGBounds {
+        minx: 0,
+        maxx: 1280,
+        miny: 0,
+        maxy: 800,
+    });
+    let uc = hid
+        .new_user_client(&TaskCredentials::KERNEL_SELF, K_IOHID_SERVER_CONNECT_TYPE, None)
+        .unwrap();
+
+    // CoreDisplay `0x97d21` ("IOHidSetCursorBounds unrestricted") passes `{0, 0, 0, 0}` on selector 6
+    let unrestricted = IoGBounds::default().encode();
+    call_uc(uc.as_ref(), K_IOHID_UC_SET_CURSOR_BOUNDS, &[], &unrestricted).unwrap();
+
+    // Subsequent VirtIO-Tablet EV_ABS (720, 440) -> (18446, 18044) MUST scale to ~(720, 440), NEVER (0, 0)!
+    hid.post_evdev_event(EV_ABS, ABS_X, 18446, 1_000);
+    hid.post_evdev_event(EV_ABS, ABS_Y, 18044, 1_001);
+    let (sc, _) = call_uc(uc.as_ref(), K_IOHID_UC_EXT_GET_BUTTON_EVENT_NUM, &[], &[]).unwrap();
+    let (cx, cy) = (sc[4] as i32, sc[5] as i32);
+    assert!((718..=722).contains(&cx), "expected cx ~720, got {}", cx);
+    assert!((438..=442).contains(&cy), "expected cy ~440, got {}", cy);
+}

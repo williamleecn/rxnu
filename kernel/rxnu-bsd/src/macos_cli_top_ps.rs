@@ -190,17 +190,69 @@ pub fn snapshot_live_proc_row(
 
 /// Snapshots all live non-reaped processes in PID order from `RamFs`.
 pub fn snapshot_all_live_procs(vfs: &RamFs) -> Vec<LiveProcIntrospectionRow> {
-    let mut g = vfs.proc_signals.lock();
-    g.retain(|_, m| m.sigs.strong_count() > 0);
-    g.iter().map(|(&pid, m)| snapshot_live_proc_row(vfs, pid, m)).collect()
+    let snaps: Vec<(u32, RegisteredProcMeta)> = {
+        let mut g = vfs.proc_signals.lock();
+        g.retain(|_, m| m.sigs.strong_count() > 0);
+        g.iter().map(|(&pid, m)| (pid, m.clone_snapshot())).collect()
+    };
+    snaps
+        .iter()
+        .map(|(pid, m)| snapshot_live_proc_row(vfs, *pid, m))
+        .collect()
 }
 
 /// Snapshots a single live process `pid` from `RamFs` (`Err(Errno::Esrch)` if absent).
+const P_ZOMBIE_ROW_FLAG: u32 = 1 << 31;
+
 pub fn snapshot_single_live_proc(vfs: &RamFs, pid: u32) -> BsdResult<LiveProcIntrospectionRow> {
-    let mut g = vfs.proc_signals.lock();
-    g.retain(|_, m| m.sigs.strong_count() > 0);
-    let m = g.get(&pid).ok_or(Errno::Esrch)?;
-    Ok(snapshot_live_proc_row(vfs, pid, m))
+    let live_meta = {
+        let mut g = vfs.proc_signals.lock();
+        g.retain(|_, m| m.sigs.strong_count() > 0);
+        g.get(&pid).map(|m| m.clone_snapshot())
+    };
+    if let Some(m) = live_meta {
+        return Ok(snapshot_live_proc_row(vfs, pid, &m));
+    }
+    let z = vfs.exited_children.lock().get(&pid).copied().ok_or(Errno::Esrch)?;
+    let (_, gid, raw_comm) = vfs
+        .exited_dirty
+        .lock()
+        .get(&pid)
+        .cloned()
+        .unwrap_or((0, 0, String::from("zombie")));
+    let short_s = raw_comm.rsplit('/').next().unwrap_or(raw_comm.as_str());
+    let comm_short = if short_s.is_empty() { String::from("zombie") } else { String::from(short_s) };
+    Ok(LiveProcIntrospectionRow {
+        pid: z.pid,
+        ppid: z.ppid,
+        pgid: z.pgid,
+        sid: z.pgid,
+        uid: z.uid,
+        gid,
+        ruid: z.uid,
+        rgid: gid,
+        comm_short,
+        exec_path: raw_comm,
+        argv: Vec::new(),
+        start_sec: 1,
+        start_usec: 0,
+        open_files: 0,
+        tdev: DARWIN_NODEV,
+        tpgid: 0,
+        has_ctty: false,
+        is_session_leader: false,
+        is_suspended: false,
+        extra_p_flags: P_ZOMBIE_ROW_FLAG,
+        virtual_bytes: 0,
+        resident_bytes: 0,
+        resident_pages: 0,
+        vma_regions: 0,
+        user_time_ns: 1_000_000,
+        system_time_ns: 500_000,
+        faults: 1,
+        pageins: 0,
+        cow_faults: 0,
+    })
 }
 
 // 1. BSD `#336 proc_info` Serializers (`proc_bsdinfo`, `proc_taskinfo`, `proc_taskallinfo`)
@@ -252,7 +304,13 @@ pub fn encode_proc_bsdinfo_from_row(
     if (row.extra_p_flags & P_TRACED) != 0 {
         pbi_flags |= PROC_FLAG_TRACED;
     }
-    let status = if row.is_suspended { BSD_SSTOP } else { BSD_SRUN };
+    let status = if (row.extra_p_flags & P_ZOMBIE_ROW_FLAG) != 0 {
+        BSD_SZOMB
+    } else if row.is_suspended {
+        BSD_SSTOP
+    } else {
+        BSD_SRUN
+    };
 
     put_u32(&mut b, PBI_OFF_FLAGS, pbi_flags);
     put_u32(&mut b, PBI_OFF_STATUS, status);
@@ -323,7 +381,13 @@ pub fn encode_proc_shortbsdinfo_from_row(
     row: &LiveProcIntrospectionRow,
 ) -> [u8; SIZEOF_PROC_BSDSHORTINFO] {
     let mut sb = [0u8; SIZEOF_PROC_BSDSHORTINFO];
-    let status = if row.is_suspended { BSD_SSTOP } else { BSD_SRUN };
+    let status = if (row.extra_p_flags & P_ZOMBIE_ROW_FLAG) != 0 {
+        BSD_SZOMB
+    } else if row.is_suspended {
+        BSD_SSTOP
+    } else {
+        BSD_SRUN
+    };
     let mut pbsf = PROC_FLAG_LP64;
     if row.is_session_leader {
         pbsf |= PROC_FLAG_SLEADER;

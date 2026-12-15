@@ -438,6 +438,10 @@ pub fn apply_darwin24_posix_spawn_to_child(
             PSPA_EXCEPTION => {
                 child.task.set_exception_port(pa.exception_mask, p_opt, pa.behavior, pa.flavor);
             }
+            PSPA_AU_SESSION => {
+                let port = p_opt.ok_or(Errno::Einval)?;
+                child.vfs.bsm_audit.join_audit_session_from_port(child, &port)?;
+            }
             4 => {
                 has_reg_override = true;
                 reg_override.push(p_opt);

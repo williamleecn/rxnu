@@ -30,3 +30,9 @@ pub const SEEK_DATA: i32 = 4;
 
 pub const MAX_SYMLINK_HOPS: usize = 16;
 pub const MAX_RAMFS_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+// Darwin `sys/stdio.h` (`renameatx_np`) & `sys/stat.h` (`chflags` / `UF_DATAVAULT`):
+pub const RENAME_SECLUDE_DARWIN: u32 = 0x0000_0001;
+pub const RENAME_SWAP_DARWIN: u32 = 0x0000_0002;
+pub const RENAME_EXCL_DARWIN: u32 = 0x0000_0004;
+pub const UF_DATAVAULT_DARWIN: u32 = 0x0000_0080;

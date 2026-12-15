@@ -565,9 +565,7 @@ impl XnuSyscallRouter {
                     child.euid.load(Ordering::Acquire),
                     encoded_wait_status,
                 );
-                proc.fds
-                    .lock()
-                    .notify_kqueues_proc_exit(child_pid, encoded_wait_status);
+                crate::sched::notify_proc_all_kqueues_exit(proc, child_pid, encoded_wait_status);
                 *self.last_spawned_child.lock() = Some(child);
 
                 SyscallAction::ReturnDualToUser(child_pid as i64, 0)

@@ -27,7 +27,11 @@ impl RamFs {
         if peek_only {
             g.get(&matched_pid).copied()
         } else {
-            g.remove(&matched_pid)
+            let res = g.remove(&matched_pid);
+            drop(g);
+            self.exited_dirty.lock().remove(&matched_pid);
+            self.rlimit_ledger.cleanup_on_exit(matched_pid);
+            res
         }
     }
 

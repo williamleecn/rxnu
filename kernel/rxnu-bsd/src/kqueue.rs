@@ -5,72 +5,23 @@
 //!   `EVFILT_SIGNAL` (`-6`), `EVFILT_TIMER` (`-7`: real `monotonic_ns()` deadline tracking with `NOTE_SECONDS`/`NOTE_USECONDS`/`NOTE_NSECONDS`/`NOTE_MACHTIME`),
 //!   `EVFILT_MACHPORT` (`-8`), `EVFILT_USER` (`-10`), and `EVFILT_WORKLOOP` (`-17`).
 
-use crate::errno::{BsdResult, Errno};
-pub use crate::vfs::fsevents_consts::{
-    NOTE_ATTRIB, NOTE_DELETE, NOTE_EXTEND, NOTE_FUNLOCK, NOTE_LINK, NOTE_NONE, NOTE_RENAME,
-    NOTE_REVOKE, NOTE_VNODE_ALL_MASK, NOTE_WRITE,
-};
+
+use crate::errno::Errno;
+pub use crate::kqueue_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::sync::IrqSpinLock;
-use rxnu_hal::time::monotonic_ns;
+use rxnu_hal::time::{monotonic_ns, wall_clock_unix_us};
 use rxnu_mach::{IpcSpace, PortName};
 
-pub const EVFILT_READ: i16 = -1;
-pub const EVFILT_WRITE: i16 = -2;
-pub const EVFILT_VNODE: i16 = -4;
-pub const EVFILT_PROC: i16 = -5;
-pub const EVFILT_SIGNAL: i16 = -6;
-pub const EVFILT_TIMER: i16 = -7;
-pub const EVFILT_MACHPORT: i16 = -8;
-pub const EVFILT_USER: i16 = -10;
-pub const EVFILT_WORKLOOP: i16 = -17;
-
-pub const NOTE_WL_THREAD_REQUEST: u32 = 0x0000_0001;
-pub const NOTE_WL_SYNC_WAIT: u32 = 0x0000_0004;
-pub const NOTE_WL_SYNC_WAKE: u32 = 0x0000_0008;
-pub const NOTE_WL_UPDATE_QOS: u32 = 0x0000_0010;
-pub const NOTE_WL_END_OWNERSHIP: u32 = 0x0000_0020;
-pub const NOTE_WL_DISCOVER_OWNER: u32 = 0x0000_0080;
-pub const NOTE_WL_IGNORE_ESTALE: u32 = 0x0000_0100;
-pub const NOTE_WL_SYNC_IPC: u32 = 0x8000_0000;
-pub const EV_EXTIDX_WL_ADDR: usize = 1;
-pub const EV_EXTIDX_WL_MASK: usize = 2;
-pub const EV_EXTIDX_WL_VALUE: usize = 3;
-pub const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x0000_0002;
-pub const ESTALE_ERRNO: i64 = 70;
-pub const MACH_RCV_MSG_FFLAG: u32 = 0x0000_0002;
-
-pub const EV_ADD: u16 = 0x0001;
-pub const EV_DELETE: u16 = 0x0002;
-pub const EV_ENABLE: u16 = 0x0004;
-pub const EV_DISABLE: u16 = 0x0008;
-pub const EV_ONESHOT: u16 = 0x0010;
-pub const EV_CLEAR: u16 = 0x0020;
-pub const EV_RECEIPT: u16 = 0x0040;
-pub const EV_DISPATCH: u16 = 0x0080;
-pub const EV_VANISHED: u16 = 0x0200;
-pub const EV_ERROR: u16 = 0x4000;
-
-pub const NOTE_TRIGGER: u32 = 0x0100_0000;
-
-// `EVFILT_PROC` fflags (`xnu/bsd/sys/event.h`)
-pub const NOTE_EXIT: u32 = 0x8000_0000;
-pub const NOTE_FORK: u32 = 0x4000_0000;
-pub const NOTE_EXEC: u32 = 0x2000_0000;
-pub const NOTE_SIGNAL: u32 = 0x0800_0000;
-pub const NOTE_EXITSTATUS: u32 = 0x0400_0000;
-
-// `EVFILT_TIMER` unit & mode fflags (`xnu/bsd/sys/event.h`)
-pub const NOTE_SECONDS: u32 = 0x0000_0001;
-pub const NOTE_USECONDS: u32 = 0x0000_0002;
-pub const NOTE_NSECONDS: u32 = 0x0000_0004;
-pub const NOTE_ABSOLUTE: u32 = 0x0000_0008;
-pub const NOTE_MACHTIME: u32 = 0x0000_0010;
-
 /// Converts Darwin `EVFILT_TIMER` `(data, fflags)` into `(period_ns, initial_deadline_ns)`.
+/// Matches XNU `filt_timervalidate` (`bsd/kern/kern_event.c`):
+/// - `NOTE_MACHTIME` (`0x100`) uses monotonic / continuous Mach time (1 tick = 1 ns on RXNU x86_64).
+/// - `NOTE_ABSOLUTE` (`0x08`) without `NOTE_MACHTIME` compares against Unix calendar epoch (`gettimeofday`),
+///   such as `libdispatch` `DISPATCH_CLOCK_WALL` (`fflags = 0x9c / 0xbc / 0xdc`).
 fn compute_timer_schedule_ns(data: i64, fflags: u32, now_ns: u64) -> (u64, u64) {
     let raw = data.max(0) as u64;
     let unit_ns = if (fflags & NOTE_SECONDS) != 0 {
@@ -83,146 +34,18 @@ fn compute_timer_schedule_ns(data: i64, fflags: u32, now_ns: u64) -> (u64, u64) 
         raw.saturating_mul(1_000_000)
     };
     if (fflags & NOTE_ABSOLUTE) != 0 {
-        (0, unit_ns)
+        let deadline_ns = if (fflags & NOTE_MACHTIME) != 0 {
+            unit_ns
+        } else {
+            let (sec, usec) = wall_clock_unix_us();
+            let wall_ns = (sec.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add((usec.max(0) as u64).saturating_mul(1_000));
+            now_ns.saturating_add(unit_ns.saturating_sub(wall_ns))
+        };
+        (0, deadline_ns)
     } else {
         (unit_ns, now_ns.saturating_add(unit_ns))
-    }
-}
-
-/// 32-byte Darwin x86_64 `struct kevent` (`#363 kevent`, `#pragma pack(4)`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct KeventWire {
-    pub ident: u64,
-    pub filter: i16,
-    pub flags: u16,
-    pub fflags: u32,
-    pub data: i64,
-    pub udata: u64,
-}
-
-impl KeventWire {
-    pub const SIZE: usize = 32;
-
-    pub fn decode(b: &[u8]) -> BsdResult<Self> {
-        if b.len() < Self::SIZE {
-            return Err(Errno::Efault);
-        }
-        Ok(Self {
-            ident: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-            filter: i16::from_le_bytes([b[8], b[9]]),
-            flags: u16::from_le_bytes([b[10], b[11]]),
-            fflags: u32::from_le_bytes(b[12..16].try_into().unwrap()),
-            data: i64::from_le_bytes(b[16..24].try_into().unwrap()),
-            udata: u64::from_le_bytes(b[24..32].try_into().unwrap()),
-        })
-    }
-
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.ident.to_le_bytes());
-        out.extend_from_slice(&self.filter.to_le_bytes());
-        out.extend_from_slice(&self.flags.to_le_bytes());
-        out.extend_from_slice(&self.fflags.to_le_bytes());
-        out.extend_from_slice(&self.data.to_le_bytes());
-        out.extend_from_slice(&self.udata.to_le_bytes());
-    }
-}
-
-/// 48-byte `struct kevent64_s` (`bsd/sys/event.h`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Kevent64Wire {
-    pub ident: u64,
-    pub filter: i16,
-    pub flags: u16,
-    pub fflags: u32,
-    pub data: i64,
-    pub udata: u64,
-    pub ext: [u64; 2],
-}
-
-impl Kevent64Wire {
-    pub const SIZE: usize = 48;
-
-    pub fn decode(b: &[u8]) -> BsdResult<Self> {
-        if b.len() < Self::SIZE {
-            return Err(Errno::Efault);
-        }
-        Ok(Self {
-            ident: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-            filter: i16::from_le_bytes([b[8], b[9]]),
-            flags: u16::from_le_bytes([b[10], b[11]]),
-            fflags: u32::from_le_bytes(b[12..16].try_into().unwrap()),
-            data: i64::from_le_bytes(b[16..24].try_into().unwrap()),
-            udata: u64::from_le_bytes(b[24..32].try_into().unwrap()),
-            ext: [
-                u64::from_le_bytes(b[32..40].try_into().unwrap()),
-                u64::from_le_bytes(b[40..48].try_into().unwrap()),
-            ],
-        })
-    }
-
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.ident.to_le_bytes());
-        out.extend_from_slice(&self.filter.to_le_bytes());
-        out.extend_from_slice(&self.flags.to_le_bytes());
-        out.extend_from_slice(&self.fflags.to_le_bytes());
-        out.extend_from_slice(&self.data.to_le_bytes());
-        out.extend_from_slice(&self.udata.to_le_bytes());
-        out.extend_from_slice(&self.ext[0].to_le_bytes());
-        out.extend_from_slice(&self.ext[1].to_le_bytes());
-    }
-}
-
-/// 72-byte `struct kevent_qos_s` (`bsd/sys/event_private.h`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct KeventQosWire {
-    pub ident: u64,
-    pub filter: i16,
-    pub flags: u16,
-    pub qos: i32,
-    pub udata: u64,
-    pub fflags: u32,
-    pub xflags: u32,
-    pub data: i64,
-    pub ext: [u64; 4],
-}
-
-impl KeventQosWire {
-    pub const SIZE: usize = 72;
-
-    pub fn decode(b: &[u8]) -> BsdResult<Self> {
-        if b.len() < Self::SIZE {
-            return Err(Errno::Efault);
-        }
-        Ok(Self {
-            ident: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-            filter: i16::from_le_bytes([b[8], b[9]]),
-            flags: u16::from_le_bytes([b[10], b[11]]),
-            qos: i32::from_le_bytes(b[12..16].try_into().unwrap()),
-            udata: u64::from_le_bytes(b[16..24].try_into().unwrap()),
-            fflags: u32::from_le_bytes(b[24..28].try_into().unwrap()),
-            xflags: u32::from_le_bytes(b[28..32].try_into().unwrap()),
-            data: i64::from_le_bytes(b[32..40].try_into().unwrap()),
-            ext: [
-                u64::from_le_bytes(b[40..48].try_into().unwrap()),
-                u64::from_le_bytes(b[48..56].try_into().unwrap()),
-                u64::from_le_bytes(b[56..64].try_into().unwrap()),
-                u64::from_le_bytes(b[64..72].try_into().unwrap()),
-            ],
-        })
-    }
-
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.ident.to_le_bytes());
-        out.extend_from_slice(&self.filter.to_le_bytes());
-        out.extend_from_slice(&self.flags.to_le_bytes());
-        out.extend_from_slice(&self.qos.to_le_bytes());
-        out.extend_from_slice(&self.udata.to_le_bytes());
-        out.extend_from_slice(&self.fflags.to_le_bytes());
-        out.extend_from_slice(&self.xflags.to_le_bytes());
-        out.extend_from_slice(&self.data.to_le_bytes());
-        for &e in &self.ext {
-            out.extend_from_slice(&e.to_le_bytes());
-        }
     }
 }
 
@@ -244,15 +67,41 @@ struct Knote {
     enabled: bool,
 }
 
+fn resolve_knote_key(
+    g: &BTreeMap<(i16, u64, u64), Knote>,
+    filter: i16,
+    ident: u64,
+    flags: u16,
+    udata: u64,
+) -> (i16, u64, u64) {
+    if (flags & EV_UDATA_SPECIFIC) != 0 {
+        return (filter, ident, udata);
+    }
+    if g.contains_key(&(filter, ident, 0)) {
+        return (filter, ident, 0);
+    }
+    if (flags & EV_ADD) == 0 {
+        if udata != 0 && g.contains_key(&(filter, ident, udata)) {
+            return (filter, ident, udata);
+        }
+        if let Some((&k, _)) = g.range((filter, ident, 0)..=(filter, ident, u64::MAX)).next() {
+            return k;
+        }
+    }
+    (filter, ident, 0)
+}
+
 /// Kernel `kqueue` instance supporting `kevent` (`#363`), `kevent64` (`#369`) & `kevent_qos` (`#374`).
 pub struct KqueueInstance {
-    notes: IrqSpinLock<BTreeMap<(i16, u64), Knote>>,
+    notes: IrqSpinLock<BTreeMap<(i16, u64, u64), Knote>>,
+    wl_state_va: AtomicU64,
 }
 
 impl KqueueInstance {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             notes: IrqSpinLock::new(BTreeMap::new()),
+            wl_state_va: AtomicU64::new(0),
         })
     }
 
@@ -266,28 +115,33 @@ impl KqueueInstance {
         wlh_id: u64,
         vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
     ) -> bool {
-        let Some(read_fn) = vm_read_u64 else {
-            return false;
-        };
         let g = self.notes.lock();
-        for (&(filt, ident), kn) in g.iter() {
+        if let Some(read_fn) = vm_read_u64 {
+            let mut wl_addr = self.wl_state_va.load(Ordering::Acquire);
+            if wl_addr < 0x1000 {
+                for (&(filt, _, _), kn) in g.iter() {
+                    if filt == EVFILT_WORKLOOP && kn.ext[EV_EXTIDX_WL_ADDR] >= 0x1000 {
+                        wl_addr = kn.ext[EV_EXTIDX_WL_ADDR];
+                        break;
+                    }
+                }
+            }
+            if wl_addr >= 0x1000 {
+                if let Some(dq_state) = read_fn(wl_addr) {
+                    if (dq_state >> 32) != 0 {
+                        return (dq_state & crate::psynch_consts::DISPATCH_QUEUE_DRAIN_OWNER_MASK)
+                            != 0;
+                    }
+                }
+            }
+        }
+        for (&(filt, ident, _), kn) in g.iter() {
             if filt == EVFILT_WORKLOOP
+                && ident != 0
                 && ident != wlh_id
                 && (kn.watch_fflags & NOTE_WL_SYNC_WAKE) != 0
             {
                 return true;
-            }
-        }
-        if let Some(kn) = g.get(&(EVFILT_WORKLOOP, wlh_id)) {
-            let wl_addr = kn.ext[EV_EXTIDX_WL_ADDR];
-            if wl_addr >= 0x1000 {
-                if let Some(dq_state) = read_fn(wl_addr) {
-                    if (dq_state >> 32) != 0
-                        && (dq_state & crate::psynch_consts::DISPATCH_QUEUE_DRAIN_OWNER_MASK) != 0
-                    {
-                        return true;
-                    }
-                }
             }
         }
         false
@@ -295,16 +149,32 @@ impl KqueueInstance {
 
     pub fn is_workloop_sync_wait_pending(&self, waiter_ident: u64) -> bool {
         let g = self.notes.lock();
-        g.get(&(EVFILT_WORKLOOP, waiter_ident)).map_or(false, |kn| {
-            (kn.watch_fflags & NOTE_WL_SYNC_WAIT) != 0
-                && (kn.watch_fflags & NOTE_WL_SYNC_WAKE) == 0
-        })
+        g.range((EVFILT_WORKLOOP, waiter_ident, 0)..=(EVFILT_WORKLOOP, waiter_ident, u64::MAX))
+            .any(|(_, kn)| {
+                (kn.watch_fflags & NOTE_WL_SYNC_WAIT) != 0
+                    && (kn.watch_fflags & NOTE_WL_SYNC_WAKE) == 0
+            })
+    }
+
+    pub fn try_consume_workloop_sync_wake(&self, waiter_ident: u64) -> bool {
+        let mut g = self.notes.lock();
+        let mut still_waiting = false;
+        for (_, kn) in g.range_mut((EVFILT_WORKLOOP, waiter_ident, 0)..=(EVFILT_WORKLOOP, waiter_ident, u64::MAX)) {
+            if (kn.watch_fflags & NOTE_WL_SYNC_WAIT) != 0 {
+                if (kn.watch_fflags & NOTE_WL_SYNC_WAKE) != 0 {
+                    kn.watch_fflags &= !(NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE);
+                } else {
+                    still_waiting = true;
+                }
+            }
+        }
+        !still_waiting
     }
 
     /// Delivers an `EVFILT_PROC` lifecycle notification (`NOTE_EXIT`, `NOTE_FORK`, `NOTE_EXEC`, `NOTE_SIGNAL`).
     pub fn notify_proc_event(&self, pid: u32, event_fflag: u32, status_or_child_data: i64) {
         let mut g = self.notes.lock();
-        if let Some(kn) = g.get_mut(&(EVFILT_PROC, pid as u64)) {
+        for (_, kn) in g.range_mut((EVFILT_PROC, pid as u64, 0)..=(EVFILT_PROC, pid as u64, u64::MAX)) {
             let mask = if kn.watch_fflags == 0 {
                 NOTE_EXIT
             } else {
@@ -313,8 +183,21 @@ impl KqueueInstance {
             if (mask & event_fflag) != 0
                 || (event_fflag == NOTE_EXIT && (mask & NOTE_EXITSTATUS) != 0)
             {
-                kn.pending_fflags |= event_fflag | (mask & NOTE_EXITSTATUS);
-                kn.data = status_or_child_data;
+                let exit_st_bit = if event_fflag == NOTE_EXIT {
+                    mask & NOTE_EXITSTATUS
+                } else {
+                    0
+                };
+                kn.pending_fflags |= event_fflag | exit_st_bit;
+                kn.data = if event_fflag == NOTE_EXIT {
+                    if exit_st_bit != 0 {
+                        ((status_or_child_data as u64) & 0xFFFF) as i64
+                    } else {
+                        0
+                    }
+                } else {
+                    status_or_child_data
+                };
                 kn.triggered = true;
             }
         }
@@ -327,7 +210,7 @@ impl KqueueInstance {
     /// Delivers an `EVFILT_SIGNAL` knote notification when `signo` is posted to the process.
     pub fn notify_signal(&self, signo: u32) {
         let mut g = self.notes.lock();
-        if let Some(kn) = g.get_mut(&(EVFILT_SIGNAL, signo as u64)) {
+        for (_, kn) in g.range_mut((EVFILT_SIGNAL, signo as u64, 0)..=(EVFILT_SIGNAL, signo as u64, u64::MAX)) {
             kn.data = kn.data.saturating_add(1).max(1);
             kn.triggered = true;
         }
@@ -337,7 +220,7 @@ impl KqueueInstance {
     /// `NOTE_LINK`/`NOTE_RENAME`/`NOTE_REVOKE`/`NOTE_FUNLOCK`) to all knotes watching `canonical_path`.
     pub fn notify_vnode_event(&self, canonical_path: &str, vnode_fflags: u32) {
         let mut g = self.notes.lock();
-        for (&(filt, _), kn) in g.iter_mut() {
+        for (&(filt, _, _), kn) in g.iter_mut() {
             if filt == EVFILT_VNODE && kn.vnode_path.as_deref() == Some(canonical_path) {
                 let matched = kn.watch_fflags & vnode_fflags;
                 if matched != 0 {
@@ -352,7 +235,7 @@ impl KqueueInstance {
     /// their bound vnode path to `new_canonical` so subsequent writes/unlinks continue tracking the open vnode!
     pub fn notify_vnode_rename(&self, old_canonical: &str, new_canonical: &str) {
         let mut g = self.notes.lock();
-        for (&(filt, _), kn) in g.iter_mut() {
+        for (&(filt, _, _), kn) in g.iter_mut() {
             if filt == EVFILT_VNODE && kn.vnode_path.as_deref() == Some(old_canonical) {
                 kn.vnode_path = Some(String::from(new_canonical));
                 if (kn.watch_fflags & NOTE_RENAME) != 0 {
@@ -365,9 +248,25 @@ impl KqueueInstance {
 
     /// Returns the earliest `monotonic_ns()` deadline among enabled `EVFILT_TIMER` knotes, if any.
     pub fn earliest_timer_deadline_ns(&self) -> Option<u64> {
+        self.earliest_timer_deadline_ns_for_bucket(None)
+    }
+
+    /// Returns the earliest armed (`< u64::MAX`) `EVFILT_TIMER` deadline, optionally filtered by `EventManager` QoS bucket.
+    pub fn earliest_timer_deadline_ns_for_bucket(&self, event_mgr_bucket: Option<bool>) -> Option<u64> {
         let g = self.notes.lock();
         g.values()
-            .filter(|kn| kn.enabled && kn.filter == EVFILT_TIMER)
+            .filter(|kn| {
+                if !kn.enabled || kn.filter != EVFILT_TIMER || kn.timer_deadline_ns == u64::MAX {
+                    return false;
+                }
+                if let Some(want_mgr) = event_mgr_bucket {
+                    let is_mgr = ((kn.qos as u32) & crate::psynch_consts::PTHREAD_PRIORITY_EVENT_MANAGER_FLAG) != 0;
+                    if is_mgr != want_mgr {
+                        return false;
+                    }
+                }
+                true
+            })
             .map(|kn| kn.timer_deadline_ns)
             .min()
     }
@@ -382,7 +281,8 @@ impl KqueueInstance {
     }
 
     pub fn set_knote_enabled(&self, filter: i16, ident: u64, enabled: bool) {
-        if let Some(kn) = self.notes.lock().get_mut(&(filter, ident)) {
+        let mut g = self.notes.lock();
+        for (_, kn) in g.range_mut((filter, ident, 0)..=(filter, ident, u64::MAX)) {
             kn.enabled = enabled;
         }
     }
@@ -445,9 +345,10 @@ impl KqueueInstance {
 
         for raw_ch in changes {
             let mut ch = *raw_ch;
-            let key = (ch.filter, ch.ident);
+            let key = resolve_knote_key(&g, ch.filter, ch.ident, ch.flags, ch.udata);
 
             if ch.filter == EVFILT_WORKLOOP && ch.ext[EV_EXTIDX_WL_ADDR] >= 0x1000 {
+                self.wl_state_va.store(ch.ext[EV_EXTIDX_WL_ADDR], Ordering::Release);
                 if let Some(read_u64) = vm_read_u64 {
                     if let Some(actual) = read_u64(ch.ext[EV_EXTIDX_WL_ADDR]) {
                         let expected = ch.ext[EV_EXTIDX_WL_VALUE];
@@ -485,8 +386,60 @@ impl KqueueInstance {
                                     ext: [0; 4],
                                 });
                             }
+                            if (ch.fflags & (NOTE_WL_END_OWNERSHIP | NOTE_WL_DISCOVER_OWNER)) != 0 {
+                                g.remove(&(EVFILT_WORKLOOP, 0, 0));
+                                if (ch.fflags & NOTE_WL_SYNC_WAKE) == 0 && ch.ident != 0 {
+                                    for (&(filt, id, _), okn) in g.iter_mut() {
+                                        if filt == EVFILT_WORKLOOP && id == ch.ident {
+                                            okn.watch_fflags &= !NOTE_WL_SYNC_WAKE;
+                                            okn.pending_fflags &= !NOTE_WL_SYNC_WAKE;
+                                        }
+                                    }
+                                }
+                            }
+                            if (ch.fflags & (NOTE_WL_IGNORE_ESTALE | NOTE_WL_SYNC_WAKE))
+                                == (NOTE_WL_IGNORE_ESTALE | NOTE_WL_SYNC_WAKE)
+                                && ch.ident != 0
+                            {
+                                let entry = g.entry(key).or_insert(Knote {
+                                    ident: ch.ident,
+                                    filter: ch.filter,
+                                    flags: ch.flags,
+                                    qos: ch.qos,
+                                    udata: ch.udata,
+                                    watch_fflags: NOTE_WL_SYNC_WAKE,
+                                    pending_fflags: 0,
+                                    data: ch.data,
+                                    ext: ch.ext,
+                                    vnode_path: None,
+                                    timer_period_ns: 0,
+                                    timer_deadline_ns: 0,
+                                    triggered: false,
+                                    enabled: false,
+                                });
+                                entry.watch_fflags |= NOTE_WL_SYNC_WAKE;
+                            }
                             continue;
                         }
+                    }
+                }
+            }
+
+            if ch.filter == EVFILT_WORKLOOP && (ch.fflags & NOTE_WL_DISCOVER_OWNER) != 0 {
+                g.remove(&(EVFILT_WORKLOOP, 0, 0));
+                if ch.ident == 0 {
+                    continue;
+                }
+            }
+            if ch.filter == EVFILT_WORKLOOP
+                && (ch.fflags & NOTE_WL_END_OWNERSHIP) != 0
+                && (ch.fflags & NOTE_WL_SYNC_WAKE) == 0
+                && ch.ident != 0
+            {
+                for (&(filt, id, _), okn) in g.iter_mut() {
+                    if filt == EVFILT_WORKLOOP && id == ch.ident {
+                        okn.watch_fflags &= !NOTE_WL_SYNC_WAKE;
+                        okn.pending_fflags &= !NOTE_WL_SYNC_WAKE;
                     }
                 }
             }
@@ -560,11 +513,16 @@ impl KqueueInstance {
                 } else {
                     (0, 0)
                 };
+                let eff_flags = if ch.filter == EVFILT_TIMER && (ch.fflags & NOTE_ABSOLUTE) != 0 {
+                    (ch.flags | EV_ONESHOT) & !EV_CLEAR
+                } else {
+                    ch.flags
+                };
                 let timer_immediate = ch.filter == EVFILT_TIMER && now_ns >= deadline_ns;
                 let entry = g.entry(key).or_insert(Knote {
                     ident: ch.ident,
                     filter: ch.filter,
-                    flags: ch.flags,
+                    flags: eff_flags,
                     qos: ch.qos,
                     udata: ch.udata,
                     watch_fflags: ch.fflags & !NOTE_TRIGGER,
@@ -584,7 +542,7 @@ impl KqueueInstance {
                 } else {
                     0
                 };
-                entry.flags = ch.flags;
+                entry.flags = eff_flags;
                 entry.qos = ch.qos;
                 entry.udata = ch.udata;
                 entry.watch_fflags = (ch.fflags & !NOTE_TRIGGER) | prev_wl_sync;
@@ -618,6 +576,7 @@ impl KqueueInstance {
             } else if (ch.flags & EV_DISABLE) != 0 {
                 if let Some(kn) = g.get_mut(&key) {
                     kn.enabled = false;
+                    kn.triggered = false;
                 }
             } else if (ch.flags & EV_ENABLE) != 0 {
                 if let Some(kn) = g.get_mut(&key) {
@@ -635,7 +594,8 @@ impl KqueueInstance {
                         kn.ext = ch.ext;
                     }
                     if ch.filter == EVFILT_TIMER && ch.data != 0 {
-                        let (p_ns, d_ns) = compute_timer_schedule_ns(ch.data, ch.fflags, now_ns);
+                        let eff_ff = if ch.fflags != 0 { ch.fflags } else { kn.watch_fflags };
+                        let (p_ns, d_ns) = compute_timer_schedule_ns(ch.data, eff_ff, now_ns);
                         kn.timer_period_ns = p_ns;
                         kn.timer_deadline_ns = d_ns;
                         kn.triggered = now_ns >= d_ns;
@@ -644,13 +604,6 @@ impl KqueueInstance {
             }
 
             if ch.filter == EVFILT_WORKLOOP {
-                if (ch.fflags & NOTE_WL_END_OWNERSHIP) != 0 {
-                    for (&(filt, _), okn) in g.iter_mut() {
-                        if filt == EVFILT_WORKLOOP {
-                            okn.watch_fflags &= !NOTE_WL_SYNC_WAKE;
-                        }
-                    }
-                }
                 if let Some(kn) = g.get_mut(&key) {
                     if (ch.fflags & NOTE_WL_SYNC_WAKE) != 0 {
                         kn.watch_fflags |= NOTE_WL_SYNC_WAKE;
@@ -710,7 +663,7 @@ impl KqueueInstance {
             return ready;
         }
         let poll_now_ns = monotonic_ns();
-        let keys: Vec<(i16, u64)> = g.keys().copied().collect();
+        let keys: Vec<(i16, u64, u64)> = g.keys().copied().collect();
         for key in keys {
             if ready.len() >= max_events {
                 break;
@@ -751,13 +704,7 @@ impl KqueueInstance {
 
                 if kn.filter == EVFILT_MACHPORT {
                     let pname = PortName(kn.ident as u32);
-                    let pending = ipc
-                        .pending_messages_on_port_or_pset(pname)
-                        .or_else(|_| {
-                            ipc.lookup_receive_or_send(pname)
-                                .map(|p| p.pending_messages())
-                        })
-                        .unwrap_or(0);
+                    let pending = ipc.pending_messages_on_port_or_pset(pname).unwrap_or(0);
                     if pending > 0 {
                         if (kn.watch_fflags & MACH_RCV_MSG_FFLAG) == 0 {
                             let member_pn = ipc
@@ -774,7 +721,7 @@ impl KqueueInstance {
                 }
 
                 if kn.filter == EVFILT_TIMER {
-                    if poll_now_ns >= kn.timer_deadline_ns {
+                    if kn.timer_deadline_ns < u64::MAX && poll_now_ns >= kn.timer_deadline_ns {
                         let elapsed = poll_now_ns.saturating_sub(kn.timer_deadline_ns);
                         let expirations = if kn.timer_period_ns > 0 {
                             (elapsed / kn.timer_period_ns).saturating_add(1)
@@ -797,40 +744,45 @@ impl KqueueInstance {
                     continue;
                 }
 
-                if kn.filter == EVFILT_WORKLOOP
-                    && (kn.watch_fflags & NOTE_WL_THREAD_REQUEST) != 0
-                    && kn.ext[EV_EXTIDX_WL_ADDR] >= 0x1000
-                {
-                    if let Some(read_fn) = vm_read_u64 {
-                        if let Some(dq_state) = read_fn(kn.ext[EV_EXTIDX_WL_ADDR]) {
-                            if (dq_state >> 32) != 0 {
-                                if (dq_state
-                                    & crate::psynch_consts::DISPATCH_QUEUE_DRAIN_OWNER_MASK)
-                                    != 0
-                                {
-                                    continue;
-                                }
-                                let is_base_wlh = (dq_state
-                                    & crate::psynch_consts::DISPATCH_QUEUE_ROLE_MASK)
-                                    == crate::psynch_consts::DISPATCH_QUEUE_ROLE_BASE_WLH;
-                                let is_enqueued = (dq_state
-                                    & crate::psynch_consts::DISPATCH_QUEUE_ENQUEUED)
-                                    != 0;
-                                let on_mgr = (dq_state
-                                    & crate::psynch_consts::DISPATCH_QUEUE_ENQUEUED_ON_MGR)
-                                    != 0;
-                                if !is_base_wlh || !is_enqueued || on_mgr {
-                                    kn.triggered = false;
-                                    kn.pending_fflags = 0;
-                                    continue;
+                if kn.filter == EVFILT_WORKLOOP && (kn.watch_fflags & NOTE_WL_THREAD_REQUEST) != 0 {
+                    let wl_va = if kn.ext[EV_EXTIDX_WL_ADDR] >= 0x1000 {
+                        kn.ext[EV_EXTIDX_WL_ADDR]
+                    } else {
+                        self.wl_state_va.load(Ordering::Acquire)
+                    };
+                    if wl_va >= 0x1000 {
+                        if let Some(read_fn) = vm_read_u64 {
+                            if let Some(dq_state) = read_fn(wl_va) {
+                                if (dq_state >> 32) != 0 {
+                                    if (dq_state
+                                        & crate::psynch_consts::DISPATCH_QUEUE_DRAIN_OWNER_MASK)
+                                        != 0
+                                    {
+                                        continue;
+                                    }
+                                    let is_base_wlh = (dq_state
+                                        & crate::psynch_consts::DISPATCH_QUEUE_ROLE_MASK)
+                                        == crate::psynch_consts::DISPATCH_QUEUE_ROLE_BASE_WLH;
+                                    let is_enqueued = (dq_state
+                                        & crate::psynch_consts::DISPATCH_QUEUE_ENQUEUED)
+                                        != 0;
+                                    let on_mgr = (dq_state
+                                        & crate::psynch_consts::DISPATCH_QUEUE_ENQUEUED_ON_MGR)
+                                        != 0;
+                                    if !is_base_wlh || !is_enqueued || on_mgr {
+                                        kn.triggered = false;
+                                        kn.pending_fflags = 0;
+                                        continue;
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                let out_fflags = if kn.filter == EVFILT_MACHPORT
-                    && (kn.watch_fflags & MACH_RCV_MSG_FFLAG) == 0
+                let out_fflags = if (kn.filter == EVFILT_MACHPORT
+                    && (kn.watch_fflags & MACH_RCV_MSG_FFLAG) == 0)
+                    || matches!(kn.filter, EVFILT_TIMER | EVFILT_SIGNAL)
                 {
                     0
                 } else if kn.filter == EVFILT_USER {
@@ -843,19 +795,25 @@ impl KqueueInstance {
 
                 let proc_exit_flag = if kn.filter == EVFILT_PROC && (out_fflags & NOTE_EXIT) != 0 {
                     EV_ONESHOT
+                        | EV_EOF
+                        | if (kn.flags & EV_UDATA_SPECIFIC) != 0 { EV_DELETE } else { 0 }
                 } else {
                     0
                 };
+                let mut out_ext = kn.ext;
+                if kn.filter == EVFILT_TIMER {
+                    out_ext[0] = 0;
+                }
                 ready.push(KeventQosWire {
                     ident: kn.ident,
                     filter: kn.filter,
-                    flags: (kn.flags & !EV_VANISHED) | proc_exit_flag,
+                    flags: (kn.flags & !(EV_ADD | EV_ENABLE | EV_DISABLE | EV_RECEIPT | EV_VANISHED)) | proc_exit_flag,
                     qos: kn.qos,
                     udata: kn.udata,
                     fflags: out_fflags,
                     xflags: 0,
                     data: kn.data,
-                    ext: kn.ext,
+                    ext: out_ext,
                 });
 
                 if kn.filter == EVFILT_USER {

@@ -181,11 +181,19 @@ mod hw {
         };
 
         fn new_gate(handler_addr: u64, ist_index: u8) -> Self {
+            Self::new_gate_with_attr(handler_addr, ist_index, 0x8E)
+        }
+
+        fn new_user_gate(handler_addr: u64, ist_index: u8) -> Self {
+            Self::new_gate_with_attr(handler_addr, ist_index, 0xEE)
+        }
+
+        fn new_gate_with_attr(handler_addr: u64, ist_index: u8, type_attr: u8) -> Self {
             Self {
                 offset_low: handler_addr as u16,
                 selector: KERNEL_CS,
                 ist: ist_index & 0x7,
-                type_attr: 0x8E,
+                type_attr,
                 offset_mid: (handler_addr >> 16) as u16,
                 offset_high: (handler_addr >> 32) as u32,
                 zero: 0,
@@ -435,7 +443,7 @@ mod hw {
         enable_cpu_simd_and_fpu();
 
         IDT[0] = IdtEntry::new_gate(isr_divide_error as *const () as usize as u64, 0);
-        IDT[3] = IdtEntry::new_gate(isr_breakpoint as *const () as usize as u64, 0);
+        IDT[3] = IdtEntry::new_user_gate(isr_breakpoint as *const () as usize as u64, 0);
         IDT[6] = IdtEntry::new_gate(isr_invalid_opcode as *const () as usize as u64, 0);
         IDT[7] = IdtEntry::new_gate(isr_device_not_available as *const () as usize as u64, 0);
         IDT[8] = IdtEntry::new_gate(isr_double_fault as *const () as usize as u64, 1);

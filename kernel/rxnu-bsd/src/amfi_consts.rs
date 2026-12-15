@@ -10,6 +10,8 @@ pub const HOST_SYSPOLICYD_PORT: i32 = 29;
 /// `__mac_syscall("AMFI", call, arg)` selector numbers (`libamfi.h`).
 pub const AMFI_SYSCALL_CHECK_DYLD_POLICY_SELF: i32 = 90;
 pub const AMFI_SYSCALL_GET_DEVELOPMENT_MODE: i32 = 91;
+pub const AMFI_SYSCALL_CDHASH_IN_TRUSTCACHE: i32 = 95;
+pub const AMFI_SYSCALL_LAUNCH_CONSTRAINT_MATCHES_PROCESS: i32 = 102;
 
 /// `amfi_dyld_policy_input_flag_set` & `amfi_dyld_policy_output_flag_set` (`DyldProcessConfig.cpp`).
 pub const AMFI_DYLD_INPUT_PROC_IN_SIMULATOR: u64 = 1 << 0;

@@ -57,6 +57,7 @@ pub mod kauth_cred;
 pub mod kdebug;
 pub mod kdebug_consts;
 pub mod kqueue;
+pub mod kqueue_consts;
 pub mod mac_exec_v23;
 pub mod mac_exec_v23_consts;
 pub mod mac_label;

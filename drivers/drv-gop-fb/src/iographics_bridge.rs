@@ -36,6 +36,13 @@ pub struct GopCursorSnapshot {
     pub state_updates: u64,
 }
 
+#[derive(Clone, Copy)]
+struct SavedCursorPixel {
+    byte_off: usize,
+    under_u32: u32,
+    drawn_u32: u32,
+}
+
 struct GopCursorState {
     frame: u32,
     width: u32,
@@ -48,6 +55,7 @@ struct GopCursorState {
     image: Vec<u8>,
     image_updates: u64,
     state_updates: u64,
+    saved_pixels: Vec<SavedCursorPixel>,
 }
 
 impl Default for GopCursorState {
@@ -64,8 +72,37 @@ impl Default for GopCursorState {
             image: Vec::new(),
             image_updates: 0,
             state_updates: 0,
+            saved_pixels: Vec::new(),
         }
     }
+}
+
+#[inline]
+fn blend_cursor_pixel(format: PixelFormat, under_u32: u32, src_bgra: [u8; 4]) -> Option<u32> {
+    let a = src_bgra[3];
+    if a == 0 {
+        return None;
+    }
+    let inv_a = (255u32).saturating_sub(a as u32);
+    let blend_ch = |src_c: u8, dst_c: u8| -> u8 {
+        ((src_c as u32) + (((dst_c as u32) * inv_a + 127) / 255)).min(255) as u8
+    };
+    let dst = under_u32.to_le_bytes();
+    let out = match format {
+        PixelFormat::Rgbx8888 => [
+            blend_ch(src_bgra[2], dst[0]),
+            blend_ch(src_bgra[1], dst[1]),
+            blend_ch(src_bgra[0], dst[2]),
+            0xFF,
+        ],
+        PixelFormat::Bgrx8888 | PixelFormat::None => [
+            blend_ch(src_bgra[0], dst[0]),
+            blend_ch(src_bgra[1], dst[1]),
+            blend_ch(src_bgra[2], dst[2]),
+            0xFF,
+        ],
+    };
+    Some(u32::from_le_bytes(out))
 }
 
 /// Concrete `drv_iographics::FramebufferBackend` for UEFI GOP linear framebuffers.
@@ -224,6 +261,147 @@ impl GopFramebufferBackend {
         Err(KernReturn::IoNoDevice)
     }
 
+    /// Reads a raw 32bpp pixel at `(x, y)` from mapped GOP VRAM or the headless fallback buffer.
+    pub fn read_pixel(&self, x: u32, y: u32) -> Option<u32> {
+        if x >= self.effective_width || y >= self.effective_height {
+            return None;
+        }
+        let off = ((y as usize) * (self.effective_pps as usize) + (x as usize)) * 4;
+        if let Some(ref rev) = self.vram_mmio {
+            let guard = rev.try_access()?;
+            return guard.read_u32(off).ok();
+        }
+        if let Some(ref fb_lock) = self.fallback_vram {
+            return fb_lock.lock().read_u32(off);
+        }
+        None
+    }
+
+    /// Restores any previously saved under-cursor pixels (preserving concurrent Ring-3 window
+    /// writes via `cur_u32 == sp.drawn_u32`) and alpha-blits the current cursor onto GOP VRAM.
+    fn refresh_cursor_on_vram(&self, g: &mut GopCursorState) {
+        let can_draw = g.visible
+            && g.width > 0
+            && g.height > 0
+            && g.image.len() >= (g.width as usize).saturating_mul(g.height as usize).saturating_mul(4);
+        let origin_x = g.x.saturating_sub(g.hot_x as i32);
+        let origin_y = g.y.saturating_sub(g.hot_y as i32);
+        let eff_w = self.effective_width as i32;
+        let eff_h = self.effective_height as i32;
+        let stride = self.effective_pps as usize;
+        let fmt = self.info.format;
+
+        if let Some(ref rev) = self.vram_mmio {
+            let Some(guard) = rev.try_access() else {
+                g.saved_pixels.clear();
+                return;
+            };
+            for sp in g.saved_pixels.drain(..) {
+                if sp.byte_off + 4 <= guard.len() {
+                    if let Ok(cur) = guard.read_u32(sp.byte_off) {
+                        if cur == sp.drawn_u32 {
+                            let _ = guard.write_u32(sp.byte_off, sp.under_u32);
+                        }
+                    }
+                }
+            }
+            if !can_draw {
+                return;
+            }
+            let cw = g.width as i32;
+            let ch = g.height as i32;
+            for cy in 0..ch {
+                let sy = origin_y + cy;
+                if sy < 0 || sy >= eff_h {
+                    continue;
+                }
+                for cx in 0..cw {
+                    let sx = origin_x + cx;
+                    if sx < 0 || sx >= eff_w {
+                        continue;
+                    }
+                    let img_off = ((cy as usize) * (g.width as usize) + (cx as usize)) * 4;
+                    let src_bgra = [
+                        g.image[img_off],
+                        g.image[img_off + 1],
+                        g.image[img_off + 2],
+                        g.image[img_off + 3],
+                    ];
+                    if src_bgra[3] == 0 {
+                        continue;
+                    }
+                    let vram_off = ((sy as usize) * stride + (sx as usize)) * 4;
+                    if vram_off + 4 <= guard.len() {
+                        if let Ok(under_u32) = guard.read_u32(vram_off) {
+                            if let Some(drawn_u32) = blend_cursor_pixel(fmt, under_u32, src_bgra) {
+                                if guard.write_u32(vram_off, drawn_u32).is_ok() {
+                                    g.saved_pixels.push(SavedCursorPixel {
+                                        byte_off: vram_off,
+                                        under_u32,
+                                        drawn_u32,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if let Some(ref fb_lock) = self.fallback_vram {
+            let mut buf = fb_lock.lock();
+            for sp in g.saved_pixels.drain(..) {
+                if sp.byte_off + 4 <= buf.len() && buf.read_u32(sp.byte_off) == Some(sp.drawn_u32) {
+                    buf.write_u32(sp.byte_off, sp.under_u32);
+                }
+            }
+            if !can_draw {
+                return;
+            }
+            let cw = g.width as i32;
+            let ch = g.height as i32;
+            for cy in 0..ch {
+                let sy = origin_y + cy;
+                if sy < 0 || sy >= eff_h {
+                    continue;
+                }
+                for cx in 0..cw {
+                    let sx = origin_x + cx;
+                    if sx < 0 || sx >= eff_w {
+                        continue;
+                    }
+                    let img_off = ((cy as usize) * (g.width as usize) + (cx as usize)) * 4;
+                    let src_bgra = [
+                        g.image[img_off],
+                        g.image[img_off + 1],
+                        g.image[img_off + 2],
+                        g.image[img_off + 3],
+                    ];
+                    if src_bgra[3] == 0 {
+                        continue;
+                    }
+                    let vram_off = ((sy as usize) * stride + (sx as usize)) * 4;
+                    if vram_off + 4 <= buf.len() {
+                        if let Some(under_u32) = buf.read_u32(vram_off) {
+                            if let Some(drawn_u32) = blend_cursor_pixel(fmt, under_u32, src_bgra) {
+                                buf.write_u32(vram_off, drawn_u32);
+                                g.saved_pixels.push(SavedCursorPixel {
+                                    byte_off: vram_off,
+                                    under_u32,
+                                    drawn_u32,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        g.saved_pixels.clear();
+    }
+
     fn native_mode(&self) -> DisplayModeDesc {
         let mut mode = DisplayModeDesc::simple_32bpp(
             GOP_NATIVE_MODE_ID,
@@ -306,7 +484,7 @@ impl FramebufferBackend for GopFramebufferBackend {
     }
 
     fn supports_hw_cursor(&self) -> bool {
-        true
+        false
     }
 
     fn max_cursor_size(&self) -> (u32, u32) {
@@ -341,11 +519,18 @@ impl FramebufferBackend for GopFramebufferBackend {
         frame: u32,
     ) -> Result<(), KernReturn> {
         let mut g = self.cursor.lock();
+        let needs_blit = x != g.x
+            || y != g.y
+            || visible != g.visible
+            || (visible && g.saved_pixels.is_empty() && !g.image.is_empty());
         g.x = x;
         g.y = y;
         g.visible = visible;
         g.frame = frame;
         g.state_updates = g.state_updates.saturating_add(1);
+        if needs_blit {
+            self.refresh_cursor_on_vram(&mut g);
+        }
         Ok(())
     }
 

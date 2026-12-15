@@ -266,6 +266,8 @@ pub(crate) struct FbState {
     pub(crate) cursor_y: i32,
     pub(crate) cursor_visible: bool,
     pub(crate) active_cursor_frame: u32,
+    pub(crate) cursor_image_synced_mask: u32,
+    pub(crate) explicit_new_cursor_called: bool,
     pub(crate) startup_mode: (i32, i32),
     pub(crate) gamma_table: Vec<u8>,
     pub(crate) gamma_params: (u32, u32, u32),
@@ -345,6 +347,8 @@ impl FbState {
             cursor_y: 0,
             cursor_visible: true,
             active_cursor_frame: 0,
+            cursor_image_synced_mask: 0,
+            explicit_new_cursor_called: false,
             startup_mode: cur,
             gamma_table: Vec::new(),
             gamma_params: (

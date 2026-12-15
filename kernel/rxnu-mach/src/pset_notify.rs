@@ -64,9 +64,9 @@ impl AuditToken {
 /// Synthesizes a 12-byte MIG body (`[NDR_record_t (8B), arg_u32 (4B)]`) for `MACH_NOTIFY_NO_SENDERS` (`not_count`)
 /// or `MACH_NOTIFY_DEAD_NAME` (`not_port`), yielding a 36-byte total Mach notification message (`24B hdr + 12B body`).
 pub fn build_mach_notify_message(notify_id: i32, arg_u32: u32) -> MachMessage {
-    let mut body = Vec::with_capacity(12);
-    body.extend_from_slice(&NDR_RECORD_X86_64);
+    let mut body = Vec::with_capacity(if notify_id == MACH_NOTIFY_SEND_ONCE { 0 } else { 12 });
     if notify_id != MACH_NOTIFY_SEND_ONCE {
+        body.extend_from_slice(&NDR_RECORD_X86_64);
         body.extend_from_slice(&arg_u32.to_le_bytes());
     }
     MachMessage {
@@ -102,6 +102,7 @@ impl IpcPort {
         if self.send_right_holders.load(Ordering::Acquire) == 0 && mscount <= cur_msc {
             let notify_opt = self.no_senders_notify.lock().take();
             if let Some((np, msc)) = notify_opt {
+                np.dec_send_once(false);
                 let _ = np.enqueue_message(build_mach_notify_message(
                     MACH_NOTIFY_NO_SENDERS,
                     cur_msc.max(msc).max(1),
@@ -111,13 +112,23 @@ impl IpcPort {
         prev
     }
 
-    /// Registers a `MACH_NOTIFY_DEAD_NAME` (`72`) watcher `(notify_port, watched_name)` on `self`.
+    /// Registers a `MACH_NOTIFY_DEAD_NAME` (`72`) watcher `(owner_pid, notify_port, watched_name)` on `self`.
     pub fn register_dead_name_watcher(
         &self,
         notify_port: Arc<IpcPort>,
         watched_name: PortName,
     ) -> Option<Arc<IpcPort>> {
+        self.register_dead_name_watcher_for_task(0, notify_port, watched_name)
+    }
+
+    pub fn register_dead_name_watcher_for_task(
+        &self,
+        owner_pid: u32,
+        notify_port: Arc<IpcPort>,
+        watched_name: PortName,
+    ) -> Option<Arc<IpcPort>> {
         if !self.is_active() {
+            notify_port.dec_send_once(false);
             let _ = notify_port.enqueue_message(build_mach_notify_message(
                 MACH_NOTIFY_DEAD_NAME,
                 watched_name.raw(),
@@ -126,10 +137,10 @@ impl IpcPort {
         }
         let mut g = self.dead_name_watchers.lock();
         let mut old = None;
-        if let Some(pos) = g.iter().position(|(_, wn)| *wn == watched_name) {
-            old = Some(g.remove(pos).0);
+        if let Some(pos) = g.iter().position(|(pid, _, wn)| *pid == owner_pid && *wn == watched_name) {
+            old = Some(g.remove(pos).1);
         }
-        g.push((notify_port, watched_name));
+        g.push((owner_pid, notify_port, watched_name));
         old
     }
 
@@ -138,10 +149,14 @@ impl IpcPort {
     }
 
     pub fn cancel_dead_name_watcher(&self, watched_name: PortName) -> Option<Arc<IpcPort>> {
+        self.cancel_dead_name_watcher_for_task(0, watched_name)
+    }
+
+    pub fn cancel_dead_name_watcher_for_task(&self, owner_pid: u32, watched_name: PortName) -> Option<Arc<IpcPort>> {
         let mut g = self.dead_name_watchers.lock();
         g.iter()
-            .position(|(_, wn)| *wn == watched_name)
-            .map(|pos| g.remove(pos).0)
+            .position(|(pid, _, wn)| *pid == owner_pid && *wn == watched_name)
+            .map(|pos| g.remove(pos).1)
     }
 
     pub fn set_port_destroyed_notify(&self, notify_opt: Option<Arc<IpcPort>>) -> Option<Arc<IpcPort>> {
@@ -149,11 +164,19 @@ impl IpcPort {
         core::mem::replace(&mut *g, notify_opt)
     }
 
-    /// Unified `mach_port_request_notification` (`Trap #77` / `MIG 3213`) supporting
-    /// `MACH_NOTIFY_PORT_DESTROYED` (`69`), `MACH_NOTIFY_NO_SENDERS` (`70`), `MACH_NOTIFY_DEAD_NAME` (`72`),
-    /// and `notify_opt = None` (`MACH_PORT_NULL`) cancellation!
     pub fn request_notification(
         &self,
+        msgid: i32,
+        sync: u32,
+        watched_name: PortName,
+        notify_opt: Option<Arc<IpcPort>>,
+    ) -> Result<Option<Arc<IpcPort>>, KernReturn> {
+        self.request_notification_for_task(0, msgid, sync, watched_name, notify_opt)
+    }
+
+    pub fn request_notification_for_task(
+        &self,
+        owner_pid: u32,
         msgid: i32,
         sync: u32,
         watched_name: PortName,
@@ -166,31 +189,40 @@ impl IpcPort {
                 None => self.cancel_no_senders_notify(),
             }),
             MACH_NOTIFY_DEAD_NAME => Ok(match notify_opt {
-                Some(np) => self.register_dead_name_watcher(np, watched_name),
-                None => self.cancel_dead_name_watcher(watched_name),
+                Some(np) => self.register_dead_name_watcher_for_task(owner_pid, np, watched_name),
+                None => self.cancel_dead_name_watcher_for_task(owner_pid, watched_name),
             }),
-            MACH_NOTIFY_SEND_POSSIBLE => match notify_opt {
-                None => Ok(self.cancel_dead_name_watcher(watched_name)),
-                Some(np) => {
-                    if !self.is_active() {
-                        let prev = self.cancel_dead_name_watcher(watched_name);
-                        let _ = np.enqueue_message(build_mach_notify_message(
-                            MACH_NOTIFY_DEAD_NAME,
-                            watched_name.raw(),
-                        ));
-                        Ok(prev)
-                    } else if sync != 0 {
-                        let prev = self.cancel_dead_name_watcher(watched_name);
-                        let _ = np.enqueue_message(build_mach_notify_message(
-                            MACH_NOTIFY_SEND_POSSIBLE,
-                            watched_name.raw(),
-                        ));
-                        Ok(prev)
-                    } else {
-                        Ok(self.register_dead_name_watcher(np, watched_name))
+            MACH_NOTIFY_SEND_POSSIBLE => {
+                let mut sp = self.send_possible_watchers.lock();
+                let prev = sp
+                    .iter()
+                    .position(|(pid, _, wn)| *pid == owner_pid && *wn == watched_name)
+                    .map(|pos| sp.remove(pos).1);
+                match notify_opt {
+                    None => Ok(prev),
+                    Some(np) => {
+                        drop(sp);
+                        if !self.is_active() {
+                            np.dec_send_once(false);
+                            let _ = np.enqueue_message(build_mach_notify_message(
+                                MACH_NOTIFY_DEAD_NAME,
+                                watched_name.raw(),
+                            ));
+                            Ok(prev)
+                        } else if sync != 0 {
+                            np.dec_send_once(false);
+                            let _ = np.enqueue_message(build_mach_notify_message(
+                                MACH_NOTIFY_SEND_POSSIBLE,
+                                watched_name.raw(),
+                            ));
+                            Ok(prev)
+                        } else {
+                            self.send_possible_watchers.lock().push((owner_pid, np, watched_name));
+                            Ok(prev)
+                        }
                     }
                 }
-            },
+            }
             _ => Err(KernReturn::InvalidArgument),
         }
     }
@@ -198,6 +230,7 @@ impl IpcPort {
     pub(crate) fn fire_no_senders_if_registered(&self) {
         let taken = self.no_senders_notify.lock().take();
         if let Some((np, msc)) = taken {
+            np.dec_send_once(false);
             let cur_msc = self.make_send_count.load(Ordering::Acquire);
             let _ = np.enqueue_message(build_mach_notify_message(
                 MACH_NOTIFY_NO_SENDERS,
@@ -206,14 +239,53 @@ impl IpcPort {
         }
     }
 
-    /// Marks the receive right destroyed (`active = false`) and broadcasts `MACH_NOTIFY_DEAD_NAME` (`72`)
-    /// to every registered dead-name watcher!
-    pub(crate) fn mark_receive_dead_and_notify(&self) {
+    /// Rescues the receive right via `MACH_NOTIFY_PORT_DESTROYED` (`69`) if registered (e.g. `launchd`
+    /// `MachServices` endpoints), otherwise marks `active = false`, drains `mqueue`, and fires `MACH_NOTIFY_DEAD_NAME` (`72`).
+    pub(crate) fn mark_receive_dead_and_notify(self: &Arc<Self>) {
+        if self.is_active() {
+            let pd_notify = self.port_destroyed_notify.lock().take();
+            if let Some(np) = pd_notify {
+                if np.is_active() {
+                    np.dec_send_once(false);
+                    let rescued = crate::kmsg::InFlightPortRight::new(
+                        Arc::clone(self),
+                        crate::kmsg::InFlightRightKind::Receive,
+                    );
+                    let qmsg = crate::kmsg::QueuedKmsg {
+                        msg: MachMessage {
+                            msgh_bits: crate::wire::MACH_MSGH_BITS_COMPLEX | (18u32 << 8),
+                            msgh_id: MACH_NOTIFY_PORT_DESTROYED,
+                            remote_port: PortName::NULL,
+                            local_port: PortName::NULL,
+                            payload: Vec::new(),
+                        },
+                        ext: Some(crate::kmsg::TranslatedKmsgExt {
+                            dest_hold: None,
+                            reply_right: None,
+                            sender_audit: crate::AuditToken::KERNEL,
+                            complex_descriptors: Some((
+                                vec![crate::kmsg::KmsgDescriptor::Port(
+                                    Some(rescued),
+                                    crate::wire::MACH_MSG_TYPE_MOVE_RECEIVE,
+                                )],
+                                Vec::new(),
+                            )),
+                        }),
+                    };
+                    let _ = np.enqueue_kmsg(qmsg);
+                    return;
+                }
+            }
+        }
         let was_active = self.active.swap(false, Ordering::AcqRel);
         if was_active {
-            let watchers: Vec<(Arc<IpcPort>, PortName)> =
+            let stale_msgs = core::mem::take(&mut *self.mqueue.lock());
+            drop(stale_msgs);
+            let mut watchers: Vec<(u32, Arc<IpcPort>, PortName)> =
                 core::mem::take(&mut *self.dead_name_watchers.lock());
-            for (np, watched_name) in watchers {
+            watchers.extend(core::mem::take(&mut *self.send_possible_watchers.lock()));
+            for (_, np, watched_name) in watchers {
+                np.dec_send_once(false);
                 let _ = np.enqueue_message(build_mach_notify_message(
                     MACH_NOTIFY_DEAD_NAME,
                     watched_name.raw(),
@@ -233,6 +305,7 @@ impl IpcSpace {
             send_once_urefs: 0,
             has_receive: false,
             is_port_set: true,
+            dead_name_uref_granted: false,
             pset_members: Vec::new(),
             pset_rr_cursor: 0,
         })
@@ -455,25 +528,24 @@ impl IpcSpace {
         sync: u32,
         notify_name: PortName,
     ) -> Result<Option<PortName>, KernReturn> {
-        let notify_port = self.lookup_receive_or_send(notify_name)?;
-        let target_port = self.lookup_receive_or_send(target_name)?;
+        let notify_opt = if notify_name == PortName::NULL || notify_name == PortName::DEAD {
+            None
+        } else {
+            Some(self.lookup_receive_or_send(notify_name)?)
+        };
+        let target_port = self.lookup_any_port(target_name)?;
+        if msgid == MACH_NOTIFY_DEAD_NAME {
+            self.set_dead_name_uref_granted(target_name, notify_opt.is_some());
+        }
+        let owner_pid = self.task_pid;
         let prev_opt = match msgid {
-            MACH_NOTIFY_NO_SENDERS => Some(target_port.register_no_senders_notify(notify_port, sync)),
-            MACH_NOTIFY_DEAD_NAME => {
-                Some(target_port.register_dead_name_watcher(notify_port, target_name))
-            }
-            MACH_NOTIFY_SEND_POSSIBLE => {
-                if !target_port.is_active() {
-                    let _ = notify_port.enqueue_message(build_mach_notify_message(MACH_NOTIFY_DEAD_NAME, target_name.raw()));
-                    None
-                } else if sync != 0 {
-                    let _ = notify_port.enqueue_message(build_mach_notify_message(MACH_NOTIFY_SEND_POSSIBLE, target_name.raw()));
-                    None
-                } else {
-                    Some(target_port.register_dead_name_watcher(notify_port, target_name))
-                }
-            }
-            MACH_NOTIFY_PORT_DESTROYED | MACH_NOTIFY_SEND_ONCE | MACH_NOTIFY_PORT_DELETED => None,
+            MACH_NOTIFY_PORT_DESTROYED
+            | MACH_NOTIFY_NO_SENDERS
+            | MACH_NOTIFY_DEAD_NAME
+            | MACH_NOTIFY_SEND_POSSIBLE => target_port
+                .request_notification_for_task(owner_pid, msgid, sync, target_name, notify_opt)
+                .ok(),
+            MACH_NOTIFY_SEND_ONCE | MACH_NOTIFY_PORT_DELETED => None,
             _ => return Err(KernReturn::InvalidArgument),
         };
         if let Some(Some(prev_port)) = prev_opt {
@@ -615,7 +687,7 @@ impl IpcSpace {
                     send_urefs: su,
                     send_once_urefs: sou,
                     has_receive: hr,
-                    is_port_set: false,
+                    dead_name_uref_granted: false, is_port_set: false,
                     pset_members: Vec::new(),
                     pset_rr_cursor: 0,
                 }));

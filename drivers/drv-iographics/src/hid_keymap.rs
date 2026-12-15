@@ -26,7 +26,13 @@ impl NxEventRecord {
             .copy_from_slice(&self.timestamp_ns.to_le_bytes());
         out[NX_EQ_OFF_FLAGS..NX_EQ_OFF_FLAGS + 4].copy_from_slice(&self.flags.to_le_bytes());
         out[NX_EQ_OFF_WINDOW..NX_EQ_OFF_WINDOW + 4].copy_from_slice(&self.window.to_le_bytes());
-        out[NX_EQ_OFF_DATA0..NX_EQ_OFF_DATA0 + 8].copy_from_slice(&self.data0.to_le_bytes());
+        let mut safe_d0 = self.data0;
+        if matches!(self.ev_type, NX_KEYDOWN | NX_KEYUP | NX_FLAGSCHANGED)
+            && (safe_d0 & 0xFFFF) > 8
+        {
+            safe_d0 &= !0xFFFFu64;
+        }
+        out[NX_EQ_OFF_DATA0..NX_EQ_OFF_DATA0 + 8].copy_from_slice(&safe_d0.to_le_bytes());
         out[NX_EQ_OFF_DATA1..NX_EQ_OFF_DATA1 + 8].copy_from_slice(&self.data1.to_le_bytes());
         out
     }
@@ -148,5 +154,96 @@ pub const fn evdev_to_mac_keycode(code: u16) -> u16 {
         125 => 0x37, // KEY_LEFTMETA -> kVK_Command
         126 => 0x36, // KEY_RIGHTMETA -> kVK_RightCommand
         _ => 0xFF,
+    }
+}
+
+/// Decodes macOS 15.2 `IOKit.framework` `_IOHIDPostEvent` 72-byte (`0x48`) `IOHIDSystemPostEventData`
+/// into a 96-byte `NXEQElement` ring slot, enforcing `uniCharCount <= 8` on keyboard/modifier events
+/// so `SkyLight` V3 `SLSEventRecord` serialization never dereferences a null `0xe0` appendix.
+pub fn build_iohid_post_event_slot(
+    src: &[u8],
+    cur_x: i32,
+    cur_y: i32,
+    cur_flags: u32,
+    timestamp_ns: u64,
+) -> Option<([u8; NX_EQ_ELEMENT_SIZE], i32, i32, bool)> {
+    if src.len() != 72 {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
+    let i32_at = |o: usize| i32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
+    let i16_at = |o: usize| i16::from_le_bytes([src[o], src[o + 1]]);
+
+    let ev_type = u32_at(4);
+    let loc_x = i16_at(8) as i32;
+    let loc_y = i16_at(10) as i32;
+    let options = u32_at(60);
+    let set_cursor = (options & 1) != 0;
+    let (eff_x, eff_y) = if set_cursor || loc_x != 0 || loc_y != 0 {
+        (loc_x, loc_y)
+    } else {
+        (cur_x, cur_y)
+    };
+    let raw_flags = u32_at(64);
+    let eff_flags = if (options & 2) != 0 || raw_flags != 0 {
+        raw_flags
+    } else {
+        cur_flags
+    };
+    let ext_pid = i32_at(68);
+
+    let mut out = [0u8; NX_EQ_ELEMENT_SIZE];
+    out[NX_EQ_OFF_TYPE..NX_EQ_OFF_TYPE + 4].copy_from_slice(&ev_type.to_le_bytes());
+    out[NX_EQ_OFF_X..NX_EQ_OFF_X + 4].copy_from_slice(&eff_x.to_le_bytes());
+    out[NX_EQ_OFF_Y..NX_EQ_OFF_Y + 4].copy_from_slice(&eff_y.to_le_bytes());
+    out[NX_EQ_OFF_TIMESTAMP_NS..NX_EQ_OFF_TIMESTAMP_NS + 8]
+        .copy_from_slice(&timestamp_ns.to_le_bytes());
+    out[NX_EQ_OFF_FLAGS..NX_EQ_OFF_FLAGS + 4].copy_from_slice(&eff_flags.to_le_bytes());
+    out[NX_EQ_OFF_EXT_PID..NX_EQ_OFF_EXT_PID + 4].copy_from_slice(&ext_pid.to_le_bytes());
+    out[NX_EQ_OFF_DATA0..NX_EQ_OFF_DATA0 + 48].copy_from_slice(&src[12..60]);
+    if matches!(ev_type, NX_KEYDOWN | NX_KEYUP | NX_FLAGSCHANGED) {
+        let uni_cnt = u16::from_le_bytes([out[NX_EQ_OFF_DATA0], out[NX_EQ_OFF_DATA0 + 1]]);
+        if uni_cnt > 8 {
+            out[NX_EQ_OFF_DATA0] = 0;
+            out[NX_EQ_OFF_DATA0 + 1] = 0;
+        }
+    }
+    Some((out, eff_x, eff_y, set_cursor))
+}
+
+/// Returns extra `IOLLEvent.h` non-sticky key event flags (`NX_SECONDARYFNMASK`, `NX_NUMERICPADMASK`)
+/// required by `SkyLight` (`sHIDContinuation`) and AppKit for function, navigation, and arrow keys.
+pub const fn mac_keycode_extra_flags(mac_key: u16) -> u32 {
+    match mac_key {
+        0x7B..=0x7E => NX_NUMERICPADMASK | NX_SECONDARYFNMASK,
+        0x60..=0x65 | 0x67 | 0x6D | 0x6F | 0x73..=0x7A => NX_SECONDARYFNMASK,
+        _ => 0,
+    }
+}
+
+/// Encodes `NXEventData.mouse` (`data0`, `data1`) for `NX_LMOUSEDOWN`/`UP` and `NX_RMOUSEDOWN`/`UP`:
+/// - `data0`: `subx(u8) | suby(u8)<<8 | eventNum(u16)<<16 | click(u32)<<32`
+/// - `data1`: `pressure(u8) | buttonNumber(u8)<<8 | subType(u8=0)<<16`
+pub const fn encode_nx_mouse_button_data(
+    event_num: u16,
+    click_count: u32,
+    down: bool,
+    button_num: u8,
+) -> (u64, u64) {
+    let d0 = ((event_num as u64) << 16) | ((click_count as u64) << 32);
+    let pressure = if down { 0xFFu64 } else { 0u64 };
+    let d1 = pressure | ((button_num as u64) << 8);
+    (d0, d1)
+}
+
+/// Maps Linux evdev modifier scancodes (`Shift`, `Ctrl`, `Option`, `Command`, `CapsLock`) to `(mask, is_toggle)`.
+pub const fn modifier_mask_for_evdev(code: u16) -> Option<(u32, bool)> {
+    match code {
+        42 | 54 => Some((NX_SHIFTMASK, false)),
+        29 | 97 => Some((NX_CONTROLMASK, false)),
+        56 | 100 => Some((NX_ALTERNATEMASK, false)),
+        125 | 126 => Some((NX_COMMANDMASK, false)),
+        58 => Some((NX_ALPHASHIFTMASK, true)),
+        _ => None,
     }
 }

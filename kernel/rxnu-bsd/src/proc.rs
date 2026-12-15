@@ -156,6 +156,9 @@ impl BsdProcess {
             &signals,
         );
         vfs.set_registered_task(pid, &task);
+        if ppid > 0 {
+            vfs.bsm_audit.inherit_on_fork_to_task(ppid, pid, &task);
+        }
         let mut fdt = FdTable::new_with_stdio(Arc::clone(&vfs));
         fdt.set_owner_pid(pid);
         let init_fds = Arc::new(IrqSpinLock::new(fdt));
@@ -307,7 +310,8 @@ impl BsdProcess {
         cloned_fds.set_owner_pid(child_pid);
         self.vfs.posix_sem.clone_handles_for_fork(self.pid, child_pid);
         self.vfs.coalition_persona.inherit_on_fork(self.pid, child_pid);
-        self.vfs.bsm_audit.inherit_on_fork(self.pid, child_pid);
+        self.vfs.phase24.thread_cred_ugid.inherit_issetugid_on_fork(self.pid, child_pid);
+        self.vfs.bsm_audit.inherit_on_fork_to_task(self.pid, child_pid, &child_task);
         let cloned_cwd = self.cwd.lock().clone();
         let cloned_sr = self.shared_region.lock().clone();
         let cloned_tls = *self.cthread_tls_base.lock();
@@ -547,6 +551,10 @@ impl BsdProcess {
             &raw_exe_source,
             self.vfs.mounted_hfsplus_root().is_some(),
         )?;
+        self.vfs.phase24.thread_cred_ugid.clear_issetugid_on_exec(self.pid);
+        if self.vfs.stat_path_ex(&resolved_exec, true).map_or(false, |st| (st.mode & 0o6000) != 0) {
+            self.vfs.phase24.thread_cred_ugid.mark_issetugid_tainted(self.pid);
+        }
 
         *self.comm.lock() = String::from(argv.first().copied().unwrap_or(exec_path));
         *self.exec_path.lock() = resolved_exec.clone();

@@ -228,6 +228,12 @@ impl DecmpfsLruCache {
     pub(crate) fn get(&mut self, cnid: u32) -> Option<Arc<[u8]>> {
         if let Some(b) = self.files.get(&cnid).cloned() {
             self.hits += 1;
+            if self.order.back().copied() != Some(cnid) {
+                if let Some(pos) = self.order.iter().position(|&x| x == cnid) {
+                    self.order.remove(pos);
+                    self.order.push_back(cnid);
+                }
+            }
             Some(b)
         } else {
             None

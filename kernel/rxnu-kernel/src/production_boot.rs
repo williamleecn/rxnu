@@ -339,6 +339,21 @@ fn init_gop_vt0_console_sink(fb_info: rxnu_hal::boot_proto::FramebufferInfo) {
     }
 }
 
+fn clear_gop_framebuffer_black(fb_info: rxnu_hal::boot_proto::FramebufferInfo) {
+    if !fb_info.is_present() {
+        return;
+    }
+    let map_sz = (fb_info.size_bytes as usize).max(rxnu_hal::mm::PAGE_SIZE);
+    if let Ok(io) = rxnu_hal::io::IoMem::map_mmio(fb_info.phys_addr, map_sz) {
+        let limit = io.len() & !3usize;
+        let mut off = 0usize;
+        while off < limit {
+            let _ = io.write_u32(off, 0);
+            off += 4;
+        }
+    }
+}
+
 enum ProbedRwApfsData {
     Native(NativeApfsVolume, Arc<dyn BlockDevice>, u64),
     Legacy(ApfsVolume, Arc<dyn BlockDevice>, u64),
@@ -476,7 +491,6 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     let _amfi_node = rxnu_bsd::amfi::register_amfi_service(&registry);
     let _syspolicy_node = rxnu_bsd::sandbox::register_syspolicy_service(&registry);
     let _nvram_node = rxnu_bsd::nvram::register_iodtnvram_service(&registry, ctx.apple_device_tree_bytes());
-    init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
 
     let _commpage = MappedCommpage::install_global(
         ctx.boot_info().total_usable_ram_bytes(),
@@ -643,6 +657,9 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             ahci_test_tools_uc.take(),
         ) {
             *PROD_GOP_VT0.lock() = None;
+            clear_gop_framebuffer_black(ctx.boot_info().framebuffer);
+        } else {
+            init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
         }
         let prewarmed = rxnu_bsd::dylib_cache::prewarm_core_system_dylibs(&root_vfs, true);
         let (pc_pages, _, _) = rxnu_mach::vm::global_page_cache_stats();
@@ -673,6 +690,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         }
         root_vfs.set_interactive_serial_input(true);
     } else {
+        init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
         let _ = populate_standard_system_ramfs(&root_vfs);
     }
 

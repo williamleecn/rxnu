@@ -112,7 +112,6 @@ impl XnuSyscallRouter {
 
                 crate::sandbox::check_posix_spawn_allowed(proc, &exec_path)?;
                 let child_pid = proc.vfs.alloc_child_pid();
-                proc.vfs.bsm_audit.inherit_on_fork(proc.pid, child_pid);
                 let cur_euid = proc.euid.load(Ordering::Acquire);
                 let child = if is_iso_cr3 {
                     BsdProcess::spawn_isolated_cr3_with_ppid(
@@ -191,9 +190,7 @@ impl XnuSyscallRouter {
                     child.euid.load(Ordering::Acquire),
                     encoded_wait_status,
                 );
-                proc.fds
-                    .lock()
-                    .notify_kqueues_proc_exit(child_pid, encoded_wait_status);
+                crate::sched::notify_proc_all_kqueues_exit(proc, child_pid, encoded_wait_status);
                 *self.last_spawned_child.lock() = Some(child);
 
                 if pid_out_uptr != 0 {

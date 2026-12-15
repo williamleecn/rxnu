@@ -1,7 +1,7 @@
 //! Darwin VFS Path, Open/Guarded-Open, `stat64`, `getdirentries64`, `xattr`, `fsctl`, and `fcntl` Syscalls.
 
 use super::*;
-use crate::vfs::fsevents_consts::{FSE_CHOWN, FSE_STAT_CHANGED, NOTE_ATTRIB};
+use crate::vfs::fsevents_consts::{FSE_CHOWN, NOTE_ATTRIB};
 
 impl XnuSyscallRouter {
     pub(super) fn try_handle_fs_syscall(
@@ -299,7 +299,7 @@ impl XnuSyscallRouter {
                 let cwd = proc.cwd.lock().clone();
                 let old_p = resolve_cwd_path(&cwd, &old_raw)?;
                 let new_p = resolve_cwd_path(&cwd, &new_raw)?;
-                proc.vfs.rename(&old_p, &new_p)?;
+                proc.vfs.rename_with_flags(&old_p, &new_p, 0)?;
                 Ok(0)
             }
             SYS_RENAMEAT | SYS_RENAMEATX_NP => {
@@ -315,7 +315,8 @@ impl XnuSyscallRouter {
                 };
                 let old_p = resolve_dirfd_path(proc, frame.arg0_rdi as i32, &old_raw)?;
                 let new_p = resolve_dirfd_path(proc, frame.arg2_rdx as i32, &new_raw)?;
-                proc.vfs.rename(&old_p, &new_p)?;
+                let rflags = if num == SYS_RENAMEATX_NP { frame.arg4_r8 as u32 } else { 0 };
+                proc.vfs.rename_with_flags(&old_p, &new_p, rflags)?;
                 Ok(0)
             }
 
@@ -401,8 +402,7 @@ impl XnuSyscallRouter {
                 } else if num == SYS_CHOWN || num == SYS_LCHOWN {
                     proc.vfs.emit_vfs_mutation_event(&norm, NOTE_ATTRIB, 0, Some(FSE_CHOWN));
                 } else if num == SYS_CHFLAGS {
-                    proc.vfs
-                        .emit_vfs_mutation_event(&norm, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
+                    proc.vfs.set_path_bsd_flags(&norm, frame.arg1_rsi as u32, true)?;
                 }
                 Ok(0)
             }
@@ -485,9 +485,14 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_FCHOWN | SYS_FCHFLAGS => {
-                if let Ok(p) = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32) {
-                    let fse = if num == SYS_FCHOWN { FSE_CHOWN } else { FSE_STAT_CHANGED };
-                    proc.vfs.emit_vfs_mutation_event(&p, NOTE_ATTRIB, 0, Some(fse));
+                let fd = frame.arg0_rdi as i32;
+                let _ = proc.fds.lock().stat_fd_ex(fd)?;
+                if let Ok(p) = proc.fds.lock().get_fd_path(fd) {
+                    if num == SYS_FCHFLAGS {
+                        proc.vfs.set_path_bsd_flags(&p, frame.arg1_rsi as u32, false)?;
+                    } else {
+                        proc.vfs.emit_vfs_mutation_event(&p, NOTE_ATTRIB, 0, Some(FSE_CHOWN));
+                    }
                 }
                 Ok(0)
             }
@@ -529,7 +534,8 @@ impl XnuSyscallRouter {
                 let norm = resolve_cwd_path(&cwd, &raw_path)?;
                 let info = proc.vfs.stat_path_ex(&norm, follow_leaf)?;
                 let dev_id = proc.vfs.fast_fsid0_for_path(&norm);
-                let wire = encode_darwin_stat64_info(info, &norm, dev_id, proc.euid.load(Ordering::Acquire), proc.egid.load(Ordering::Acquire));
+                let st_fl = proc.vfs.get_path_bsd_flags(&norm, follow_leaf);
+                let wire = encode_darwin_stat64_info(info, &norm, dev_id, proc.euid.load(Ordering::Acquire), proc.egid.load(Ordering::Acquire), st_fl);
                 proc.task.vm.lock().write_user_bytes(stat_va, &wire).map_err(Errno::from_kern_return)?;
                 if matches!(num, SYS_STAT64_EXTENDED | SYS_LSTAT64_EXTENDED | SYS_STAT_EXTENDED | SYS_LSTAT_EXTENDED) {
                     proc.vfs.phase21.kauth_acl_ext.handle_sys_xsecurity_readout(proc, &norm, frame.arg2_rdx, frame.arg3_r10)?;
@@ -551,7 +557,8 @@ impl XnuSyscallRouter {
                 let norm = resolve_dirfd_path(proc, dirfd, &raw_path)?;
                 let info = proc.vfs.stat_path_ex(&norm, follow_leaf)?;
                 let dev_id = proc.vfs.fast_fsid0_for_path(&norm);
-                let wire = encode_darwin_stat64_info(info, &norm, dev_id, proc.euid.load(Ordering::Acquire), proc.egid.load(Ordering::Acquire));
+                let st_fl = proc.vfs.get_path_bsd_flags(&norm, follow_leaf);
+                let wire = encode_darwin_stat64_info(info, &norm, dev_id, proc.euid.load(Ordering::Acquire), proc.egid.load(Ordering::Acquire), st_fl);
                 proc.task
                     .vm
                     .lock()
@@ -567,10 +574,10 @@ impl XnuSyscallRouter {
                     let inf = fds.stat_fd_ex(fd)?;
                     (inf, fds.get_fd_path(fd).ok())
                 };
-                let dev_id = proc
-                    .vfs
-                    .fast_fsid0_for_path(fd_path_opt.as_deref().unwrap_or("/"));
-                let wire = encode_darwin_stat64_info(info, fd_path_opt.as_deref().unwrap_or("/"), dev_id, proc.euid.load(Ordering::Acquire), proc.egid.load(Ordering::Acquire));
+                let p_ref = fd_path_opt.as_deref().unwrap_or("/");
+                let dev_id = proc.vfs.fast_fsid0_for_path(p_ref);
+                let st_fl = proc.vfs.get_path_bsd_flags(p_ref, false);
+                let wire = encode_darwin_stat64_info(info, p_ref, dev_id, proc.euid.load(Ordering::Acquire), proc.egid.load(Ordering::Acquire), st_fl);
                 proc.task.vm.lock().write_user_bytes(stat_va, &wire).map_err(Errno::from_kern_return)?;
                 if matches!(num, SYS_FSTAT64_EXTENDED | SYS_FSTAT_EXTENDED) {
                     proc.vfs.phase21.kauth_acl_ext.handle_sys_xsecurity_readout(
@@ -686,42 +693,23 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_SETATTRLIST => {
-                let raw_path = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_cstring(frame.arg0_rdi, 1024)
-                    .map_err(Errno::from_kern_return)?;
-                let cwd = proc.cwd.lock().clone();
-                let norm = resolve_cwd_path(&cwd, &raw_path)?;
-                let follow = (frame.arg4_r8 as u32 & 0x1) == 0;
-                let _ = proc.vfs.stat_path_ex(&norm, follow)?;
-                proc.vfs
-                    .emit_vfs_mutation_event(&norm, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
+                let raw_path = proc.task.vm.lock().read_user_cstring(frame.arg0_rdi, 1024).map_err(Errno::from_kern_return)?;
+                let norm = resolve_cwd_path(&proc.cwd.lock().clone(), &raw_path)?;
+                proc.vfs.apply_setattrlist_for_path(proc, &norm, frame.arg1_rsi, frame.arg2_rdx, frame.arg3_r10 as usize, (frame.arg4_r8 as u32 & 0x1) == 0)?;
                 Ok(0)
             }
             SYS_FSETATTRLIST => {
                 let fd = frame.arg0_rdi as i32;
                 let _ = proc.fds.lock().stat_fd_ex(fd)?;
                 if let Ok(p) = proc.fds.lock().get_fd_path(fd) {
-                    proc.vfs
-                        .emit_vfs_mutation_event(&p, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
+                    proc.vfs.apply_setattrlist_for_path(proc, &p, frame.arg1_rsi, frame.arg2_rdx, frame.arg3_r10 as usize, false)?;
                 }
                 Ok(0)
             }
             SYS_SETATTRLISTAT => {
-                let dirfd = frame.arg0_rdi as i32;
-                let raw_path = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_cstring(frame.arg1_rsi, 1024)
-                    .map_err(Errno::from_kern_return)?;
-                let norm = resolve_dirfd_path(proc, dirfd, &raw_path)?;
-                let follow = (frame.arg5_r9 as u32 & 0x1) == 0;
-                let _ = proc.vfs.stat_path_ex(&norm, follow)?;
-                proc.vfs
-                    .emit_vfs_mutation_event(&norm, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
+                let raw_path = proc.task.vm.lock().read_user_cstring(frame.arg1_rsi, 1024).map_err(Errno::from_kern_return)?;
+                let norm = resolve_dirfd_path(proc, frame.arg0_rdi as i32, &raw_path)?;
+                proc.vfs.apply_setattrlist_for_path(proc, &norm, frame.arg2_rdx, frame.arg3_r10, frame.arg4_r8 as usize, (frame.arg5_r9 as u32 & 0x1) == 0)?;
                 Ok(0)
             }
             SYS_GETATTRLISTBULK => {
@@ -844,7 +832,14 @@ impl XnuSyscallRouter {
                 };
                 Ok(v)
             }
-            SYS_FSGETPATH | SYS_FSGETPATH_EXT => Err(Errno::Enotsup),
+            SYS_FSGETPATH | SYS_FSGETPATH_EXT => proc.vfs.handle_sys_fsgetpath(
+                proc,
+                frame.arg0_rdi,
+                frame.arg1_rsi as usize,
+                frame.arg2_rdx,
+                frame.arg3_r10,
+                if num == SYS_FSGETPATH_EXT { frame.arg4_r8 } else { 0 },
+            ),
             SYS_FSCTL | SYS_FFSCTL => super::fsctl::handle_fsctl_or_ffsctl(proc, frame, num == SYS_FFSCTL),
 
             SYS_GETDIRENTRIES64 => {

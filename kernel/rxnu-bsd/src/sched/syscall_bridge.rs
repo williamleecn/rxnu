@@ -26,7 +26,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             sched.stats.bsd_syscalls += 1;
             let cur = sched.active_idx();
             sched.tasks[cur].syscalls_made += 1;
-            return sched.terminate_current_entry(frame.arg0_rdi as i32, true);
+            return sched.terminate_current_entry((frame.arg0_rdi as i32) & 0xFF, true);
         }
         XnuSyscall::UnixBsd(SYS_BSDTHREAD_TERMINATE) => {
             let (proc, cur_tid) = {
@@ -168,7 +168,9 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             if (spawn_flags & crate::macos_cli_clang_git_consts::POSIX_SPAWN_SETEXEC) != 0 {
                 ap_preempt::drain_sibling_threads_before_exec(proc.pid);
                 if let Some(ref d24_desc) = spawn_desc {
-                    let _ = crate::macos_cli_clang_git::apply_darwin24_posix_spawn_to_child(&proc, &proc, d24_desc, proc.current_umask());
+                    if let Err(e) = crate::macos_cli_clang_git::apply_darwin24_posix_spawn_to_child(&proc, &proc, d24_desc, proc.current_umask()) {
+                        return SyscallAction::ReturnBsdError(e.code());
+                    }
                 }
                 match proc.execve_replace_image(&exec_path, &argv_refs, &envp_refs) {
                     Ok(launch) => {
@@ -185,6 +187,8 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                             }
                             sched.tasks[cur].is_main_thread = true;
                             sched.tasks[cur].ctx = new_ctx;
+                            let _ = sched.pump_all_workqueues();
+                            sched.notify_idle_aps_if_ready();
                             if (spawn_flags & crate::macos_cli_clang_git_consts::POSIX_SPAWN_START_SUSPENDED) != 0 {
                                 proc.task.set_suspended(true);
                                 sched.tasks[cur].state = SchedProcState::Ready;
@@ -719,9 +723,9 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             for t in &mut sched.tasks {
                 if t.proc.pid == proc.pid {
                     if let SchedProcState::BlockedWorkloopSync { wl_id, waiter_ident } = t.state {
-                        let pend = t.proc.workloop_kqueues.lock().get(&wl_id)
-                            .map_or(false, |kq| kq.is_workloop_sync_wait_pending(waiter_ident));
-                        if !pend {
+                        let woke = t.proc.workloop_kqueues.lock().get(&wl_id)
+                            .map_or(true, |kq| kq.try_consume_workloop_sync_wake(waiter_ident));
+                        if woke {
                             t.ctx.rax = 0;
                             t.ctx.rflags &= !1u64;
                             t.state = SchedProcState::Ready;
@@ -784,7 +788,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 .workloop_kqueues
                 .lock()
                 .get(&wl_id)
-                .map_or(false, |kq| kq.is_workloop_sync_wait_pending(waiter_ident));
+                .map_or(false, |kq| !kq.try_consume_workloop_sync_wake(waiter_ident));
             if pending {
                 let gs_now = current_syscall_user_gs_base();
                 let saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), gs_now);
@@ -796,7 +800,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                         sched.tasks[cur].io_wait_deadline_ns = None;
                         sched.tasks[cur].ctx = saved;
                         let still_pend = proc.workloop_kqueues.lock().get(&wl_id)
-                            .map_or(false, |kq| kq.is_workloop_sync_wait_pending(waiter_ident));
+                            .map_or(false, |kq| !kq.try_consume_workloop_sync_wake(waiter_ident));
                         if still_pend && (ap_preempt::is_ap_preempt_session_active() || sched.has_other_active_or_timed_peers(cur)) {
                             sched.tasks[cur].state = SchedProcState::BlockedWorkloopSync {
                                 wl_id,
@@ -874,7 +878,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                         rcv_only_frame.arg2_rdx = 0;
                     }
                     let max_idle = proc.task.ipc.lock().next_mk_timer_deadline_ns()
-                        .map_or(250_000_000, |dl| dl.saturating_sub(now).clamp(1_000_000, 30_000_000));
+                        .map_or(250_000_000, |dl| dl.saturating_sub(now).clamp(5_000_000, 50_000_000));
                     return suspend_or_short_spin_restart(&rcv_only_frame, &proc, (eff_dl - now).min(max_idle));
                 }
             }
@@ -894,7 +898,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 let cur = sched.active_idx();
                 sched.tasks[cur].io_wait_deadline_ns = Some(eff_dl);
             }
-            return suspend_or_short_spin_restart(frame, &proc, 1_000_000);
+            return suspend_or_short_spin_restart(frame, &proc, (eff_dl - now).min(50_000_000));
         }
     }
 
@@ -938,7 +942,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 let cur = sched.active_idx();
                 sched.tasks[cur].io_wait_deadline_ns = Some(eff_dl);
             }
-            return suspend_or_short_spin_restart(frame, &proc, (eff_dl - now).min(15_000_000));
+            return suspend_or_short_spin_restart(frame, &proc, (eff_dl - now).min(100_000_000));
         }
     }
 

@@ -76,5 +76,5 @@ pub const BTREE_NODE_CACHE_CAPACITY: usize = 1_024;
 pub const DENTRY_CACHE_CAPACITY: usize = 8_192;
 pub const PATH_CACHE_CAPACITY: usize = 4_096;
 pub const DIR_CACHE_CAPACITY: usize = 1_024;
-pub const DECMPFS_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub const DECMPFS_CACHE_MAX_BYTES: usize = 768 * 1024 * 1024;
 pub const MAX_CLUSTER_READAHEAD_BLOCKS: u32 = 16;

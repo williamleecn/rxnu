@@ -283,6 +283,45 @@ impl HfsPlusVolume {
         self.folder_count
     }
 
+    /// Resolves a Catalog Node ID (`CNID`) back to its canonical POSIX path in `O(depth * log N)`
+    /// by walking HFS+ Catalog `Thread` records (`kHFSPlusFolderThreadRecord` / `kHFSPlusFileThreadRecord`).
+    pub fn resolve_cnid_to_path(&self, cnid: u32) -> HfsResult<Option<String>> {
+        if cnid == CNID_ROOT_FOLDER {
+            return Ok(Some(String::from("/")));
+        }
+        if cnid < CNID_ROOT_FOLDER {
+            return Ok(None);
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = cnid;
+        for _ in 0..64 {
+            let Some((_, HfsCatalogRecord::Thread { parent_cnid, name, .. })) =
+                self.lookup_catalog_raw(cur, &[])?
+            else {
+                return Ok(None);
+            };
+            if parent_cnid == CNID_ROOT_PARENT {
+                break;
+            }
+            if Some(parent_cnid) == self.private_meta_dir_cnid || name.contains('\0') {
+                return Ok(None);
+            }
+            if !name.is_empty() {
+                parts.push(name);
+            }
+            if parent_cnid == CNID_ROOT_FOLDER {
+                let mut out = String::new();
+                for seg in parts.iter().rev() {
+                    out.push('/');
+                    out.push_str(seg);
+                }
+                return Ok(Some(if out.is_empty() { String::from("/") } else { out }));
+            }
+            cur = parent_cnid;
+        }
+        Ok(None)
+    }
+
     /// Reads `alloc_block` with opportunistic `run_blocks` (`1..=16`, up to `64 KiB`) contiguous SG-DMA cluster read-ahead!
     fn read_alloc_block_cluster(&self, alloc_block: u32, run_blocks: u32) -> HfsResult<Arc<[u8]>> {
         if let Some(hit) = self.block_cache.lock().get(alloc_block) {

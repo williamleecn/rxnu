@@ -573,7 +573,7 @@ fn m42_task_audit_token_unification_and_named_memory_entry_4817_4811() {
     let vfs = RamFs::new(false);
     let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
     let proc = BsdProcess::spawn_new(4260, 0, Arc::clone(&vfs), false);
-    let expected_words = proc.task.audit_token.vals;
+    let expected_words = proc.task.current_audit_token().vals;
     assert_eq!(expected_words[5], 4260);
     assert_ne!(expected_words[7], 0);
 

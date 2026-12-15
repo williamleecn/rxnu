@@ -297,6 +297,11 @@ impl SignalTable {
     }
 
     #[inline]
+    pub fn has_any_pending_raw(&self) -> bool {
+        self.pending_mask != 0
+    }
+
+    #[inline]
     pub fn has_deliverable_signal(&self) -> bool {
         let eff_blocked = self.blocked_mask & !UNBLOCKABLE_SIG_MASK;
         (self.pending_mask & !eff_blocked) != 0

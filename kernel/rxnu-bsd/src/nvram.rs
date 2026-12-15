@@ -40,7 +40,7 @@ fn default_platform_nvram_vars() -> PropMap {
     m.insert("auto-boot?", OsValue::string("true"));
     m.insert("boot-args", OsValue::string("dyld_flags=0x00000008"));
     m.insert("csr-active-config", OsValue::Data(alloc::vec![0, 0, 0, 0]));
-    m.insert("prev-lang:kbd", OsValue::Data(b"en-US:0".to_vec()));
+    m.insert("ROS_SLEEP_ON_FAILURE", OsValue::Data(b"1".to_vec()));
     m.insert("SystemAudioVolume", OsValue::Data(alloc::vec![0x30]));
     m
 }
@@ -419,6 +419,18 @@ pub fn register_iodtnvram_service(
     let node = RegistryEntry::with_service("options", "com.apple.driver.AppleEFINVRAM", svc);
     RegistryEntry::attach_child(registry.root(), Arc::clone(&node));
     node
+}
+
+/// Publishes a hardware-discovered platform NVRAM data property into `IODTNVRAM` (`/options`).
+pub fn set_kernel_nvram_data(key: &str, data: &[u8]) {
+    let norm = normalize_nvram_key(key);
+    with_nvram_state(|st| {
+        if st.vars.len() < NVRAM_MAX_VARIABLES || st.vars.contains_key(&norm) {
+            st.vars.insert(&norm, OsValue::Data(data.to_vec()));
+            let (_, crc) = encode_rxnv_image(&st.vars);
+            NVRAM_LAST_CRC32.store(crc as u64, Ordering::Relaxed);
+        }
+    });
 }
 
 /// Registers (or clears) the persistent cold-disk NVRAM flush hook (`8192`-byte `RXNV` image).

@@ -415,10 +415,16 @@ pub const DEFAULT_DARWIN_SYSTEM_VAR_FOLDERS: &[(u32, &str)] = &[
     (65, "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000084000021"),
     (88, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r"),
     (89, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b400002s"),
+    (92, ""),
     (200, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000s0000068"),
     (202, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000s800006_"),
     (205, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000sm00006d"),
+    (208, ""),
+    (240, ""),
+    (241, ""),
     (242, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00000y800007k"),
+    (261, ""),
+    (282, ""),
     (501, "/private/var/folders/zz/zyxvpxvq6csfxvn_n00001ym0000gn"),
 ];
 
@@ -522,6 +528,8 @@ pub fn provision_darwin_var_folders_for_uids(vfs: &RamFs, entries: &[(u32, &str)
         if uid == 88 {
             mkdir_with_mode(vfs, &format!("{}/T/com.apple.WindowServer", base), 0o0700);
             mkdir_with_mode(vfs, &format!("{}/C/com.apple.WindowServer", base), 0o0700);
+            mkdir_with_mode(vfs, &format!("{}/T/WindowServer", base), 0o0700);
+            mkdir_with_mode(vfs, &format!("{}/C/WindowServer", base), 0o0700);
         } else if uid == 0 {
             mkdir_with_mode(vfs, &format!("{}/T/com.apple.tccd", base), 0o0700);
             mkdir_with_mode(vfs, &format!("{}/C/com.apple.tccd", base), 0o0700);

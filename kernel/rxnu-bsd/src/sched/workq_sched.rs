@@ -11,7 +11,6 @@
 //!   servicing worker returns via `WQOPS_THREAD_WORKLOOP_RETURN` (`0x100`).
 
 use super::{SchedProcState, ScheduledProcess, SchedulerInner};
-use crate::errno::Errno;
 use crate::kqueue::{KeventQosWire, KqueueInstance, EVFILT_MACHPORT, EV_DISPATCH, MACH_RCV_MSG_FFLAG};
 use crate::proc::BsdProcess;
 use crate::psynch_consts::*;
@@ -23,7 +22,7 @@ use rxnu_mach::vm::VmProt;
 use rxnu_mach::{IpcPort, KernelObject, PortName};
 
 /// Maximum concurrent + parked `wqthread` worker slots allocated per process.
-const MAX_ACTIVE_WORKQ_SLOTS_PER_PROC: usize = 24;
+const MAX_ACTIVE_WORKQ_SLOTS_PER_PROC: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkqOwner {
@@ -91,6 +90,10 @@ fn materialize_worker_machport_kevents(
             (0, 0, false)
         };
         if dest_va == 0 {
+            if (ev.flags & EV_DISPATCH) != 0 {
+                kq.set_knote_enabled(EVFILT_MACHPORT, ev.ident, true);
+            }
+            ev.filter = 0;
             continue;
         }
         let popped = proc
@@ -116,6 +119,8 @@ fn materialize_worker_machport_kevents(
                     if proc.task.vm.lock().write_user_bytes(dest_va, &wire).is_ok() {
                         ev.ext[0] = dest_va;
                         ev.ext[1] = wire.len() as u64;
+                        ev.ext[2] = 0;
+                        ev.ext[3] = 0;
                         ev.data = member_port.raw() as i64;
                         ev.fflags = 0;
                         if from_stack {
@@ -135,6 +140,8 @@ fn materialize_worker_machport_kevents(
                     }
                     ev.ext[0] = 0;
                     ev.ext[1] = needed_len as u64;
+                    ev.ext[2] = 0;
+                    ev.ext[3] = 0;
                     ev.data = member_port.raw() as i64;
                     ev.fflags = rxnu_mach::kmsg::MACH_RCV_TOO_LARGE;
                 }
@@ -169,10 +176,14 @@ impl SchedulerInner {
             if t.proc.pthread_reg.lock().wqthread == 0 {
                 continue;
             }
-            if !self.is_workq_event_manager_currently_owned(t.proc.pid) || !self.is_workq_kevent_currently_owned(t.proc.pid) {
-                if let Some(d) = t.proc.workq_kqueue.lock().earliest_timer_deadline_ns() {
+            let wq_kq = Arc::clone(&t.proc.workq_kqueue.lock());
+            if !self.is_workq_event_manager_currently_owned(t.proc.pid) {
+                if let Some(d) = wq_kq.earliest_timer_deadline_ns_for_bucket(Some(true)) {
                     best = Some(best.map_or(d, |cur| cur.min(d)));
                 }
+            }
+            if let Some(d) = wq_kq.earliest_timer_deadline_ns_for_bucket(Some(false)) {
+                best = Some(best.map_or(d, |cur| cur.min(d)));
             }
             for (&kqid, kq) in t.proc.workloop_kqueues.lock().iter() {
                 if !self.is_workloop_currently_owned(t.proc.pid, kqid) {
@@ -207,15 +218,24 @@ impl SchedulerInner {
         })
     }
 
-    fn is_workq_kevent_currently_owned(&self, pid: u32) -> bool {
-        self.tasks.iter().any(|t| {
-            t.proc.pid == pid
-                && !matches!(t.state, SchedProcState::Exited(_) | SchedProcState::ParkedWorkq)
-                && self
-                    .workq_pool
-                    .get(&t.tid)
-                    .map_or(false, |b| b.owner == WorkqOwner::WorkqKevent)
-        })
+    fn can_acquire_or_spawn_workq_slot(&self, proc: &Arc<BsdProcess>) -> bool {
+        if self.tasks.iter().any(|t| {
+            t.proc.pid == proc.pid
+                && t.state == SchedProcState::ParkedWorkq
+                && self.workq_pool.contains_key(&t.tid)
+        }) {
+            return true;
+        }
+        let live_slots = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.proc.pid == proc.pid
+                    && !matches!(t.state, SchedProcState::Exited(_))
+                    && self.workq_pool.contains_key(&t.tid)
+            })
+            .count();
+        live_slots < MAX_ACTIVE_WORKQ_SLOTS_PER_PROC
     }
 
     fn acquire_or_spawn_workq_slot(&mut self, proc: &Arc<BsdProcess>) -> Option<usize> {
@@ -406,7 +426,91 @@ impl SchedulerInner {
 
         let mut woken = 0usize;
 
-        // 1. Drain serial `workloop_kqueues` (`<= 1` active worker per `kqid`)
+        // 1. Drain global `workq_kqueue` (`KEVENT_FLAG_WORKQ`) FIRST: `EventManager` is serial (`<= 1` owner),
+        //    while `WorkqKevent` (`want_mgr = false`, e.g. `launchd` `EVFILT_PROC`) is concurrent (`EV_DISPATCH`/`EV_ONESHOT`)!
+        let wq_kq = Arc::clone(&proc.workq_kqueue.lock());
+        if !wq_kq.is_empty() {
+            if !self.is_workq_event_manager_currently_owned(proc.pid)
+                && self.can_acquire_or_spawn_workq_slot(proc)
+            {
+                let mut ready = {
+                    let fds_guard = proc.fds.lock();
+                    let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                    wq_kq.process_workq_qos_bucket(
+                        &proc.task.ipc.lock(),
+                        Some(&poll_cb),
+                        true,
+                        WQ_KEVENT_LIST_LEN,
+                    )
+                };
+                if !ready.is_empty() {
+                    if let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) {
+                        let msg_data_va = self
+                            .workq_pool
+                            .get(&self.tasks[worker_idx].tid)
+                            .map(|s| s.msg_data_va)
+                            .unwrap_or(0);
+                        materialize_worker_machport_kevents(proc, &wq_kq, &mut ready, msg_data_va);
+                        if !ready.is_empty()
+                            && self.arm_workq_upcall(
+                                worker_idx,
+                                wqthread_rip,
+                                WorkqOwner::EventManager,
+                                0,
+                                Some(&ready),
+                                WQ_FLAG_THREAD_KEVENT
+                                    | WQ_FLAG_THREAD_EVENT_MANAGER
+                                    | WQ_FLAG_THREAD_OVERCOMMIT
+                                    | WQ_THREAD_QOS_USER_INITIATED,
+                            )
+                        {
+                            woken += 1;
+                        }
+                    }
+                }
+            }
+            while self.can_acquire_or_spawn_workq_slot(proc) {
+                let mut ready = {
+                    let fds_guard = proc.fds.lock();
+                    let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                    wq_kq.process_workq_qos_bucket(
+                        &proc.task.ipc.lock(),
+                        Some(&poll_cb),
+                        false,
+                        WQ_KEVENT_LIST_LEN,
+                    )
+                };
+                if ready.is_empty() {
+                    break;
+                }
+                let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
+                    break;
+                };
+                let msg_data_va = self
+                    .workq_pool
+                    .get(&self.tasks[worker_idx].tid)
+                    .map(|s| s.msg_data_va)
+                    .unwrap_or(0);
+                materialize_worker_machport_kevents(proc, &wq_kq, &mut ready, msg_data_va);
+                if ready.is_empty() {
+                    break;
+                }
+                if self.arm_workq_upcall(
+                    worker_idx,
+                    wqthread_rip,
+                    WorkqOwner::WorkqKevent,
+                    0,
+                    Some(&ready),
+                    WQ_FLAG_THREAD_KEVENT | WQ_THREAD_QOS_USER_INITIATED,
+                ) {
+                    woken += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // 2. Drain serial `workloop_kqueues` (`<= 1` active worker per `kqid`)
         let workloops: Vec<(u64, Arc<crate::kqueue::KqueueInstance>)> = proc
             .workloop_kqueues
             .lock()
@@ -415,13 +519,8 @@ impl SchedulerInner {
             .map(|(&id, kq)| (id, Arc::clone(kq)))
             .collect();
 
-        let has_runnable_thread = self.tasks.iter().any(|t| {
-            t.proc.pid == proc.pid
-                && matches!(t.state, SchedProcState::Running | SchedProcState::Ready)
-        });
-
         for (kqid, kq) in workloops {
-            let sync_owned = if has_runnable_thread {
+            let sync_owned = {
                 let vm_read_cb = |uaddr: u64| -> Option<u64> {
                     proc.task
                         .vm
@@ -431,16 +530,13 @@ impl SchedulerInner {
                         .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
                 };
                 kq.has_active_workloop_sync_owner(kqid, Some(&vm_read_cb))
-            } else {
-                kq.has_active_workloop_sync_owner(kqid, None)
             };
             if self.is_workloop_currently_owned(proc.pid, kqid) || sync_owned {
                 continue;
             }
-            // Make sure a worker slot is available BEFORE consuming edge-triggered events!
-            let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
+            if !self.can_acquire_or_spawn_workq_slot(proc) {
                 break;
-            };
+            }
             let mut ready = {
                 let fds_guard = proc.fds.lock();
                 let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
@@ -455,7 +551,7 @@ impl SchedulerInner {
                 kq.process_qos_full(
                     &proc.task.ipc.lock(),
                     Some(&poll_cb),
-                    if has_runnable_thread { Some(&vm_read_cb) } else { None },
+                    Some(&vm_read_cb),
                     &[],
                     WQ_KEVENT_LIST_LEN,
                     false,
@@ -464,6 +560,9 @@ impl SchedulerInner {
             if ready.is_empty() {
                 continue;
             }
+            let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
+                break;
+            };
             let msg_data_va = self
                 .workq_pool
                 .get(&self.tasks[worker_idx].tid)
@@ -486,65 +585,6 @@ impl SchedulerInner {
                 mode_flags,
             ) {
                 woken += 1;
-            }
-        }
-
-        // 2. Drain global `workq_kqueue` (`KEVENT_FLAG_WORKQ`) split into XNU Event Manager (`_PTHREAD_PRIORITY_EVENT_MANAGER_FLAG`) vs regular QoS kevent worker buckets!
-        let wq_kq = Arc::clone(&proc.workq_kqueue.lock());
-        if !wq_kq.is_empty() {
-            for (want_mgr, already_owned, owner_kind, mode_flags) in [
-                (
-                    true,
-                    self.is_workq_event_manager_currently_owned(proc.pid),
-                    WorkqOwner::EventManager,
-                    WQ_FLAG_THREAD_KEVENT
-                        | WQ_FLAG_THREAD_EVENT_MANAGER
-                        | WQ_FLAG_THREAD_OVERCOMMIT
-                        | WQ_THREAD_QOS_USER_INITIATED,
-                ),
-                (
-                    false,
-                    self.is_workq_kevent_currently_owned(proc.pid),
-                    WorkqOwner::WorkqKevent,
-                    WQ_FLAG_THREAD_KEVENT | WQ_THREAD_QOS_USER_INITIATED,
-                ),
-            ] {
-                if already_owned {
-                    continue;
-                }
-                let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
-                    break;
-                };
-                let mut ready = {
-                    let fds_guard = proc.fds.lock();
-                    let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                    wq_kq.process_workq_qos_bucket(
-                        &proc.task.ipc.lock(),
-                        Some(&poll_cb),
-                        want_mgr,
-                        WQ_KEVENT_LIST_LEN,
-                    )
-                };
-                if !ready.is_empty() {
-                    let msg_data_va = self
-                        .workq_pool
-                        .get(&self.tasks[worker_idx].tid)
-                        .map(|s| s.msg_data_va)
-                        .unwrap_or(0);
-                    materialize_worker_machport_kevents(proc, &wq_kq, &mut ready, msg_data_va);
-                    if !ready.is_empty()
-                        && self.arm_workq_upcall(
-                            worker_idx,
-                            wqthread_rip,
-                            owner_kind,
-                            0,
-                            Some(&ready),
-                            mode_flags,
-                        )
-                    {
-                        woken += 1;
-                    }
-                }
             }
         }
 
@@ -597,13 +637,13 @@ impl SchedulerInner {
                 waiter_ident,
             } = t.state
             {
-                let still_pending = t
+                let woke = t
                     .proc
                     .workloop_kqueues
                     .lock()
                     .get(&wl_id)
-                    .map_or(false, |kq| kq.is_workloop_sync_wait_pending(waiter_ident));
-                if !still_pending {
+                    .map_or(true, |kq| kq.try_consume_workloop_sync_wake(waiter_ident));
+                if woke {
                     t.ctx.rax = 0;
                     t.ctx.rflags &= !1u64;
                     t.state = SchedProcState::Ready;
@@ -694,6 +734,7 @@ impl SchedulerInner {
                             let err_ready = {
                                 let fds_guard = proc.fds.lock();
                                 let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                                let vpath_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
                                 let vm_read_cb = |uaddr: u64| -> Option<u64> {
                                     proc.task
                                         .vm
@@ -702,26 +743,26 @@ impl SchedulerInner {
                                         .ok()
                                         .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
                                 };
-                                let r = kq.process_qos_full(
+                                kq.process_qos_with_vnode(
                                     &proc.task.ipc.lock(),
                                     Some(&poll_cb),
+                                    Some(&vpath_cb),
                                     Some(&vm_read_cb),
                                     &changes,
                                     WQ_KEVENT_LIST_LEN,
                                     true,
-                                );
-                                for c in &changes {
-                                    if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0
-                                        && (c.flags & crate::kqueue::EV_DELETE) == 0
-                                        && c.filter == crate::kqueue::EVFILT_PROC
-                                    {
-                                        if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
-                                            kq.notify_proc_exit(c.ident as u32, ws);
-                                        }
+                                )
+                            };
+                            for c in &changes {
+                                if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0
+                                    && (c.flags & crate::kqueue::EV_DELETE) == 0
+                                    && c.filter == crate::kqueue::EVFILT_PROC
+                                {
+                                    if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
+                                        kq.notify_proc_exit(c.ident as u32, ws);
                                     }
                                 }
-                                r
-                            };
+                            }
                             if !err_ready.is_empty() {
                                 let wqthread_rip = proc.pthread_reg.lock().wqthread;
                                 let (re_owner, re_kqid, re_flags) = match prev_owner {
@@ -770,6 +811,14 @@ impl SchedulerInner {
                 self.tasks[cur].state = SchedProcState::ParkedWorkq;
                 self.tasks[cur].io_wait_deadline_ns = None;
                 let _ = self.pump_all_workqueues();
+                if matches!(self.tasks[cur].state, SchedProcState::Ready)
+                    && !self.tasks[cur].proc.task.is_suspended()
+                {
+                    self.tasks[cur].state = SchedProcState::Running;
+                    self.context_switches += 1;
+                    self.notify_idle_aps_if_ready();
+                    return SyscallAction::SwitchToRing3Context(self.tasks[cur].ctx);
+                }
 
                 if super::ap_preempt::is_ap_preempt_session_active() {
                     return self.switch_to_next_ready_or_park_cpu(cur);
@@ -783,6 +832,7 @@ impl SchedulerInner {
 
                 // If only a future `EVFILT_TIMER` on a workloop/workq kqueue remains, wait until it fires!
                 while let Some(dl) = self.earliest_workq_timer_deadline_ns() {
+                    let entered_past = rxnu_hal::time::monotonic_ns() >= dl;
                     while rxnu_hal::time::monotonic_ns() < dl {
                         crate::vfs::pump_hw_network_io();
                         self.wake_expired_sleepers(rxnu_hal::time::monotonic_ns());
@@ -799,9 +849,12 @@ impl SchedulerInner {
                         self.context_switches += 1;
                         return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
                     }
+                    if entered_past {
+                        break;
+                    }
                 }
 
-                SyscallAction::ReturnBsdError(Errno::Eagain.code())
+                SyscallAction::ExitRing3Session(0)
             }
             _ => {
                 let _ = self.pump_process_workqueues(proc);

@@ -351,11 +351,18 @@ impl XnuSyscallRouter {
                         Err(err_code) => return err_code as i64,
                     }
                 };
-                let target_port = match proc.task.ipc.lock().lookup_any_port(name) {
-                    Ok(p) => p,
-                    Err(kr) => return kr.code() as i64,
+                let target_port = {
+                    let mut ipc = proc.task.ipc.lock();
+                    let p = match ipc.lookup_any_port(name) {
+                        Ok(p) => p,
+                        Err(kr) => return kr.code() as i64,
+                    };
+                    if matches!(msgid, 66 | 72) {
+                        ipc.set_dead_name_uref_granted(name, notify_opt.is_some());
+                    }
+                    p
                 };
-                let prev_port = match target_port.request_notification(msgid, sync, name, notify_opt) {
+                let prev_port = match target_port.request_notification_for_task(proc.pid, msgid, sync, name, notify_opt) {
                     Ok(p) => p,
                     Err(kr) => return kr.code() as i64,
                 };
@@ -383,18 +390,26 @@ impl XnuSyscallRouter {
             }
             MACH_TRAP_THREAD_SELF => {
                 let gs = current_syscall_user_gs_base();
-                if gs >= 0x1000 {
-                    if let Ok(b) = proc.task.vm.lock().read_user_bytes(gs + 0x18, 4) {
-                        let kp = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                        if kp != 0 {
-                            return kp as i64;
-                        }
-                    }
-                }
-                proc.thread_self_port.raw() as i64
+                let p = if gs >= 0x1000 {
+                    proc.task.vm.lock().read_user_bytes(gs + 0x18, 4).ok()
+                        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .filter(|&kp| kp != 0)
+                        .map(PortName)
+                        .unwrap_or(proc.thread_self_port)
+                } else {
+                    proc.thread_self_port
+                };
+                let _ = proc.task.ipc.lock().mod_refs(p, 0, 1);
+                p.raw() as i64
             }
-            MACH_TRAP_TASK_SELF => proc.task_self_port.raw() as i64,
-            MACH_TRAP_HOST_SELF => proc.host_self_port.raw() as i64,
+            MACH_TRAP_TASK_SELF => {
+                let _ = proc.task.ipc.lock().mod_refs(proc.task_self_port, 0, 1);
+                proc.task_self_port.raw() as i64
+            }
+            MACH_TRAP_HOST_SELF => {
+                let _ = proc.task.ipc.lock().mod_refs(proc.host_self_port, 0, 1);
+                proc.host_self_port.raw() as i64
+            }
 
             MACH_TRAP_SEMAPHORE_SIGNAL
             | MACH_TRAP_SEMAPHORE_SIGNAL_ALL
@@ -478,6 +493,7 @@ impl XnuSyscallRouter {
                     return KernReturn::Failure.code() as i64;
                 }
                 let port_raw = if target_pid == 0 || target_pid == proc.pid {
+                    let _ = proc.task.ipc.lock().mod_refs(proc.task_self_port, 0, 1);
                     proc.task_self_port.raw()
                 } else {
                     let uid = self

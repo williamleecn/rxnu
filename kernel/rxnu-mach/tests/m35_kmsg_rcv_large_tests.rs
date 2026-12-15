@@ -126,3 +126,66 @@ fn test_m35_ipc_space_destruct_port_and_active_receive_or_pset() {
         .expect("expected MACH_NOTIFY_DEAD_NAME after destruct_port");
     assert_eq!(dead_notif.msgh_id, MACH_NOTIFY_DEAD_NAME);
 }
+
+#[test]
+fn test_wave8ai_null_port_descriptor_copy_send_converts_to_move_send_for_carenderserver() {
+    use rxnu_mach::wire::{
+        MachPortDescriptorWire, MACH_MSGH_BITS_COMPLEX, MACH_MSG_TYPE_MOVE_SEND,
+    };
+
+    let sender = MachTaskContext::new(301, 0, false);
+    let receiver = MachTaskContext::new(88, 88, false);
+    let srv_port_name = receiver.ipc.lock().allocate_receive_port();
+    let srv_arc = receiver.ipc.lock().lookup_receive_or_send(srv_port_name).unwrap();
+    let cli_dest = sender.ipc.lock().insert_send_right(srv_arc).unwrap();
+    let cli_live_port = sender.ipc.lock().allocate_receive_port();
+    sender.ipc.lock().make_send_from_receive(cli_live_port).unwrap();
+
+    // Emulate QuartzCore __CASRegisterClient (msgh_id = 40202): 4 port descriptors with COPY_SEND (0x13),
+    // where descriptors #1 & #2 are live ports and descriptors #3 & #4 are MACH_PORT_NULL (0).
+    let mut pkt = Vec::new();
+    MachMsgHeaderWire {
+        msgh_bits: MACH_MSGH_BITS_COMPLEX | (MACH_MSG_TYPE_COPY_SEND as u32),
+        msgh_size: 0,
+        msgh_remote_port: cli_dest,
+        msgh_local_port: PortName::NULL,
+        msgh_voucher_port: 0,
+        msgh_id: 40202,
+    }
+    .encode(&mut pkt);
+    pkt.extend_from_slice(&4u32.to_le_bytes());
+    for pname in [cli_live_port, cli_live_port, PortName::NULL, PortName::NULL] {
+        MachPortDescriptorWire {
+            name: pname,
+            disposition: MACH_MSG_TYPE_COPY_SEND,
+        }
+        .encode(&mut pkt);
+    }
+    finalize_mach_msg_size(&mut pkt);
+
+    let (dest_arc, kmsg) = copyin_mach_message_from_task(&sender, &pkt).expect("copyin 40202");
+    dest_arc.enqueue_kmsg(kmsg).unwrap();
+
+    let (dq, member, ctx) = receiver
+        .ipc
+        .lock()
+        .try_recv_kmsg_from_port_or_pset(srv_port_name)
+        .unwrap()
+        .unwrap();
+    let wire = copyout_mach_message_with_trailer(&receiver, dq, member, ctx, 256, 8, 8).ok().expect("copyout 40202");
+
+    // All 4 descriptors (including MACH_PORT_NULL at #3 and #4) MUST carry disposition 0x11 (MOVE_SEND / PORT_SEND)!
+    for idx in 0..4usize {
+        let off = 28 + idx * 12;
+        let pd = MachPortDescriptorWire::decode(&wire[off..off + 12]).unwrap();
+        assert_eq!(
+            pd.disposition, MACH_MSG_TYPE_MOVE_SEND,
+            "descriptor #{idx} disposition must convert 0x13 -> 0x11 even for MACH_PORT_NULL"
+        );
+        if idx >= 2 {
+            assert_eq!(pd.name, PortName::NULL);
+        } else {
+            assert_ne!(pd.name, PortName::NULL);
+        }
+    }
+}

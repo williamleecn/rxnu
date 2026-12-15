@@ -153,7 +153,9 @@ pub struct RamFs {
     pub net_stack: Arc<NetStack>,
     next_proc_slot: AtomicU64,
     next_spawn_pid: AtomicU32,
-    exited_children: IrqSpinLock<BTreeMap<u32, ExitedChildInfo>>,
+    pub(crate) exited_children: IrqSpinLock<BTreeMap<u32, ExitedChildInfo>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) exited_dirty: IrqSpinLock<BTreeMap<u32, (u32, u32, String)>>,
     pub(crate) proc_signals: IrqSpinLock<BTreeMap<u32, RegisteredProcMeta>>,
     proc_kqueues: IrqSpinLock<Vec<(u32, Weak<KqueueInstance>)>>,
     fat32_mounts: IrqSpinLock<Vec<(String, Arc<Fat32Volume>)>>,
@@ -164,6 +166,7 @@ pub struct RamFs {
     #[allow(clippy::type_complexity)]
     xattr_overlay: IrqSpinLock<BTreeMap<String, BTreeMap<String, Option<Vec<u8>>>>>,
     mtime_overrides: IrqSpinLock<BTreeMap<String, i64>>,
+    pub(super) bsd_flags: IrqSpinLock<BTreeMap<String, u32>>,
     #[allow(clippy::type_complexity)]
     scm_rights_queues: IrqSpinLock<BTreeMap<u32, alloc::collections::VecDeque<Vec<Arc<OpenFile>>>>>,
     data_firmlinks_active: AtomicBool,
@@ -288,6 +291,7 @@ impl RamFs {
             next_proc_slot: AtomicU64::new(0),
             next_spawn_pid: AtomicU32::new(2),
             exited_children: IrqSpinLock::new(BTreeMap::new()),
+            exited_dirty: IrqSpinLock::new(BTreeMap::new()),
             proc_signals: IrqSpinLock::new(BTreeMap::new()),
             proc_kqueues: IrqSpinLock::new(Vec::new()),
             fat32_mounts: IrqSpinLock::new(Vec::new()),
@@ -297,6 +301,7 @@ impl RamFs {
             posix_shm: IrqSpinLock::new(BTreeMap::new()),
             xattr_overlay: IrqSpinLock::new(BTreeMap::new()),
             mtime_overrides: IrqSpinLock::new(BTreeMap::new()),
+            bsd_flags: IrqSpinLock::new(BTreeMap::new()),
             scm_rights_queues: IrqSpinLock::new(BTreeMap::new()),
             data_firmlinks_active: AtomicBool::new(false),
         })
@@ -508,7 +513,18 @@ impl RamFs {
         g.retain(|_, m| m.sigs.strong_count() > 0);
         match callnum {
             2 => {
-                let m = g.get(&(pid as u32)).ok_or(Errno::Esrch)?;
+                if matches!(flavor, 24 | 25) && self.exited_children.lock().contains_key(&(pid as u32)) {
+                    return Err(Errno::Enoent);
+                }
+                let Some(m) = g.get(&(pid as u32)) else {
+                    drop(g);
+                    if self.exited_children.lock().contains_key(&(pid as u32))
+                        && matches!(flavor, 24 | 25)
+                    {
+                        return Err(Errno::Enoent);
+                    }
+                    return Err(Errno::Esrch);
+                };
                 if let Some(ext_res) =
                     self.query_proc_pidinfo_extended(pid as u32, m, flavor, arg, buffersize)
                 {
@@ -704,16 +720,19 @@ impl RamFs {
         fallback_uid: u32,
         wstatus: i32,
     ) {
-        let (ppid, pgid, uid) = {
+        let (ppid, pgid, uid, dirty_st, gid, comm_s) = {
             let mut g = self.proc_signals.lock();
             let resolved = if let Some(m) = g.get(&pid) {
                 (
                     m.ppid.load(Ordering::Acquire),
                     m.pgid.load(Ordering::Acquire),
                     m.uid.load(Ordering::Acquire),
+                    m.dirty_state.load(Ordering::Acquire),
+                    m.gid.load(Ordering::Acquire),
+                    m.comm.lock().clone(),
                 )
             } else {
-                (fallback_ppid, fallback_pgid, fallback_uid)
+                (fallback_ppid, fallback_pgid, fallback_uid, 0, 0, String::new())
             };
             if pid != 1 {
                 for (&other_pid, meta) in g.iter_mut() {
@@ -747,10 +766,10 @@ impl RamFs {
             );
         }
 
+        self.exited_dirty.lock().insert(pid, (dirty_st, gid, comm_s));
         if ppid != 0 && ppid != pid {
             let _ = self.signal_pid(ppid, SIGCHLD);
         }
-        self.rlimit_ledger.cleanup_on_exit(pid);
         self.mach_exc.cleanup_on_exit(pid);
         self.sysv_shm.cleanup_on_exec_or_exit(pid);
         self.phase21.on_process_exit(pid);

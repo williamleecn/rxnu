@@ -4,13 +4,13 @@
 pub const DYLIB_CACHE_PAGE_BYTES: usize = 4096;
 
 /// Maximum 4 KiB slices retained in `GLOBAL_DYLIB_PREAD_CACHE` (`32,768` pages = `128 MiB` of Mach-O headers & `__LINKEDIT`).
-pub const MAX_CACHED_DYLIB_PREAD_PAGES: usize = 32_768;
+pub const MAX_CACHED_DYLIB_PREAD_PAGES: usize = 65_536;
 
 /// Maximum single `pread`/`read` request size served through `GLOBAL_DYLIB_PREAD_CACHE` (`64 KiB`).
 pub const MAX_DYLIB_PREAD_CACHE_REQ_BYTES: usize = 64 * 1024;
 
 /// Maximum canonical HFS+ `VfsEntry` file-source descriptors retained in `GLOBAL_HFS_SOURCE_CACHE`.
-pub const MAX_CACHED_HFS_SOURCES: usize = 2048;
+pub const MAX_CACHED_HFS_SOURCES: usize = 8192;
 
 /// Number of initial 4 KiB pages pre-warmed into `GLOBAL_FILE_PAGE_CACHE` per core system dylib (`32` pages = `128 KiB`).
 pub const PREWARM_PAGES_PER_CORE_DYLIB: usize = 32;

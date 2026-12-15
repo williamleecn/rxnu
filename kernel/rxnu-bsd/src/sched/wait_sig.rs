@@ -124,6 +124,30 @@ pub(super) fn preempt_user_exception_bridge(
     let _ = proc.signals.lock().post_signal(signo);
     let disp = proc.signals.lock().take_next_disposition_for_thread(proc.pid, cur_tid);
 
+    if vector == 6 || vector == 3 {
+        let mut bt = alloc::string::String::new();
+        {
+            let mut vm = proc.task.vm.lock();
+            let mut fp = interrupted_ctx.rbp;
+            for depth in 0..10 {
+                if fp < 0x1000 || (fp & 0x7) != 0 {
+                    break;
+                }
+                let Ok(fb) = vm.read_user_bytes(fp, 16) else { break };
+                let next_fp = u64::from_le_bytes(fb[0..8].try_into().unwrap_or([0; 8]));
+                let ret_ip = u64::from_le_bytes(fb[8..16].try_into().unwrap_or([0; 8]));
+                bt.push_str(&alloc::format!(" f{}=0x{:x}", depth, ret_ip));
+                if next_fp <= fp || next_fp.saturating_sub(fp) > 0x10_0000 {
+                    break;
+                }
+                fp = next_fp;
+            }
+        }
+        rxnu_hal::kprintln!(
+            "[rxnu-bsd] #UD trace pid={} tid={} rip=0x{:x} rsp=0x{:x} rbp=0x{:x} rdi=0x{:x}{}",
+            proc.pid, cur_tid, interrupted_ctx.rip, interrupted_ctx.rsp, interrupted_ctx.rbp, interrupted_ctx.rdi, bt
+        );
+    }
     if let Some(SignalDisposition::InvokeHandler { sig, action }) = disp {
         if let Some(mut sig_ctx) = build_ring3_signal_handler_context_for_thread(
             &proc, cur_tid, sig, &action, vector as u16, error_code as u32, fault_addr, 1, *interrupted_ctx,
@@ -228,6 +252,15 @@ pub(super) fn deliver_sync_self_signal_on_ok0(
             Some(SyscallAction::SwitchToRing3Context(sig_ctx))
         }
         Some(SignalDisposition::TerminateDefault { sig }) => {
+            if sig == crate::signal::SIGABRT {
+                rxnu_hal::kprintln!(
+                    "[rxnu-bsd] SIGABRT self-terminate pid={} ('{}') tid=0x{:x} rip=0x{:x}",
+                    proc.pid,
+                    proc.comm.lock().as_str(),
+                    cur_tid,
+                    frame.to_saved_ring3_context(0, 0, 0).rip
+                );
+            }
             Some(SyscallAction::ExitRing3Session(-(sig as i64)))
         }
         None => None,

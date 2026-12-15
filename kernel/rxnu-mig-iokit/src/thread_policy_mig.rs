@@ -33,7 +33,60 @@ fn resolve_remote_thread_tid(caller: &MachTaskContext, remote_port: PortName) ->
 }
 
 impl IokitMigServer {
-    /// `MIG 3616` (`thread_policy`), `3617` (`thread_policy_set`), `3624` (`thread_set_policy`).
+    /// `MIG 3616`: `thread_policy(thr_act, policy: POLICY_TIMESHARE/RR/FIFO, base, baseCnt, set_limit)`.
+    pub(crate) fn srv_3616_thread_policy(
+        &self,
+        caller: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        MIG_THREAD_POLICY_OPS.fetch_add(1, Ordering::Relaxed);
+        let tid = resolve_remote_thread_tid(caller, req_hdr.msgh_remote_port)
+            .unwrap_or(((caller.pid as u64) << 16) | 1);
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let policy = r.read_u32()?;
+        let cnt = (r.read_u32().unwrap_or(0) as usize).min(16);
+        let first_prio = if cnt > 0 { r.read_u32().unwrap_or(31) as i32 } else { 31 };
+        if matches!(policy, 1 | 2 | 4) {
+            if let Some(hook) = THREAD_POLICY_HOOKS.lock().0 {
+                let prec = if matches!(policy, 2 | 4) { 16 } else { (first_prio - 31).clamp(-16, 16) };
+                let _ = hook(tid, 3, &[prec]);
+            }
+            Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+        } else {
+            Err(KernReturn::InvalidArgument)
+        }
+    }
+
+    /// `MIG 3624`: `thread_set_policy(thr_act, pset: port_descriptor, policy, base, limit)`.
+    pub(crate) fn srv_3624_thread_set_policy(
+        &self,
+        caller: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        MIG_THREAD_POLICY_OPS.fetch_add(1, Ordering::Relaxed);
+        let tid = resolve_remote_thread_tid(caller, req_hdr.msgh_remote_port)
+            .unwrap_or(((caller.pid as u64) << 16) | 1);
+        let start_off = if (req_hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 {
+            MachMsgHeaderWire::SIZE + 16
+        } else {
+            MachMsgHeaderWire::SIZE
+        };
+        let mut r = WireReader::new(body, start_off);
+        r.skip_ndr()?;
+        let policy = r.read_u32()?;
+        if matches!(policy, 1 | 2 | 4) {
+            if let Some(hook) = THREAD_POLICY_HOOKS.lock().0 {
+                let prec = if matches!(policy, 2 | 4) { 16 } else { 0 };
+                let _ = hook(tid, 3, &[prec]);
+            }
+        }
+        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+    }
+
+    /// `MIG 3617` (`thread_policy_set`).
     pub(crate) fn srv_3617_thread_policy_set(
         &self,
         caller: &MachTaskContext,

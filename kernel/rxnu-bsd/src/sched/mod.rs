@@ -46,6 +46,20 @@ use workq_sched::{PlainWorkqRequest, WorkqThreadBinding};
 pub const SYS_BSDTHREAD_CREATE: u32 = 360;
 pub const SYS_BSDTHREAD_TERMINATE: u32 = 361;
 pub const SYS_THREAD_SELFID: u32 = 372;
+pub(crate) fn notify_proc_all_kqueues_exit(
+    target: &BsdProcess,
+    exited_pid: u32,
+    enc_status: i32,
+) {
+    target.fds.lock().notify_kqueues_proc_exit(exited_pid, enc_status);
+    target.workq_kqueue.lock().notify_proc_exit(exited_pid, enc_status);
+    let workloops: Vec<Arc<crate::kqueue::KqueueInstance>> =
+        target.workloop_kqueues.lock().values().cloned().collect();
+    for kq in workloops {
+        kq.notify_proc_exit(exited_pid, enc_status);
+    }
+}
+
 pub const SYS_ULOCK_WAIT: u32 = 515;
 pub const SYS_ULOCK_WAKE: u32 = 516;
 
@@ -197,6 +211,15 @@ impl SchedulerInner {
         if ap_preempt::is_ap_preempt_session_active() {
             self.wake_expired_sleepers(monotonic_ns());
             let _ = self.pump_all_workqueues();
+            if matches!(self.tasks[from_idx].state, SchedProcState::Ready)
+                && !self.tasks[from_idx].proc.task.is_suspended()
+            {
+                self.set_active_idx(from_idx);
+                self.tasks[from_idx].state = SchedProcState::Running;
+                self.context_switches += 1;
+                self.notify_idle_aps_if_ready();
+                return SyscallAction::SwitchToRing3Context(self.tasks[from_idx].ctx);
+            }
             if let Some(next_idx) = self.next_ready_after(from_idx) {
                 self.set_active_idx(next_idx);
                 self.tasks[next_idx].state = SchedProcState::Running;
@@ -257,6 +280,23 @@ impl SchedulerInner {
         }
     }
 
+    pub(crate) fn broadcast_proc_exit_to_kqueues(&mut self, exited_pid: u32, enc_status: i32) {
+        let mut seen_pids = Vec::new();
+        let mut targets = Vec::new();
+        for t in &self.tasks {
+            let p = t.proc.pid;
+            if p != exited_pid && !seen_pids.contains(&p) {
+                seen_pids.push(p);
+                targets.push(Arc::clone(&t.proc));
+            }
+        }
+        for proc in targets {
+            notify_proc_all_kqueues_exit(&proc, exited_pid, enc_status);
+        }
+        let _ = self.pump_all_workqueues();
+        self.notify_idle_aps_if_ready();
+    }
+
     pub(crate) fn reap_cross_proc_fatal_signals(&mut self) {
         if self.tasks.is_empty() {
             return;
@@ -297,15 +337,32 @@ impl SchedulerInner {
         for t in &mut self.tasks {
             match t.state {
                 SchedProcState::SleepingUntilNs(deadline) => {
-                    let sig_ready = t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid);
-                    if now_ns >= deadline || sig_ready {
+                    let is_sigwait = !t.sleep_is_post_syscall
+                        && matches!(t.ctx.rax & 0xFFFF_FFFF, 0x0200_014A | 0x0200_019A);
+                    let sig_ready = {
+                        let sigs = t.proc.signals.lock();
+                        sigs.has_deliverable_for_thread(t.proc.pid, t.tid)
+                            || (is_sigwait && sigs.has_any_pending_raw())
+                    };
+                    let mach_rcv_ready = !t.sleep_is_post_syscall
+                        && matches!(t.ctx.rax & 0xFFFF_FFFF, 0x0100_001F | 0x0100_0020)
+                        && {
+                            let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
+                            let ipc = t.proc.task.ipc.lock();
+                            !ipc.is_active_receive_or_pset(rp)
+                                || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
+                        };
+                    if now_ns >= deadline || sig_ready || mach_rcv_ready {
+                        let boost_interactive = t.sleep_is_post_syscall || sig_ready || mach_rcv_ready;
                         if t.sleep_is_post_syscall && sig_ready && now_ns < deadline {
                             t.ctx.rax = Errno::Eintr.code() as u64;
                             t.ctx.rflags |= 1u64;
                         }
                         t.sleep_is_post_syscall = false;
                         t.state = SchedProcState::Ready;
-                        qos_clutch::note_thread_interactive_wakeup(t.tid);
+                        if boost_interactive {
+                            qos_clutch::note_thread_interactive_wakeup(t.tid);
+                        }
                     }
                 }
                 SchedProcState::BlockedSemaphore {
@@ -535,6 +592,7 @@ impl SchedulerInner {
                     }
                 }
             }
+            let online_cpus = self.smp_balancer.online_cpus();
             let max_peer_prio = self
                 .tasks
                 .iter()
@@ -542,7 +600,7 @@ impl SchedulerInner {
                 .filter(|&(i, t)| {
                     i != cur && t.state == SchedProcState::Ready && !t.proc.task.is_suspended()
                 })
-                .map(|(_, t)| qos_clutch::evaluate_thread_clutch_score(t.tid, cpu, 4).0)
+                .map(|(_, t)| qos_clutch::evaluate_thread_clutch_score(t.tid, cpu, online_cpus).0)
                 .max();
             if max_peer_prio.is_some()
                 && qos_clutch::on_running_thread_quantum_tick(self.tasks[cur].tid, max_peer_prio)
@@ -632,6 +690,10 @@ impl SchedulerInner {
         if self.tasks[cur].is_main_thread || terminate_whole_proc {
             ap_preempt::record_last_main_exit_code(raw_exit_or_neg_sig as i64);
         }
+        if terminate_whole_proc {
+            let comm_s = self.tasks[cur].proc.comm.lock().clone();
+            ap_preempt::record_last_exited_proc(self.tasks[cur].proc.pid, self.tasks[cur].tid, raw_exit_or_neg_sig, self.tasks[cur].ctx.rip, &comm_s);
+        }
         let cur_tid = self.tasks[cur].tid;
         let pid = self.tasks[cur].proc.pid;
         let ppid = self.tasks[cur].proc.vfs.get_registered_ppid(pid);
@@ -646,6 +708,18 @@ impl SchedulerInner {
         ulock_turnstile::detach_turnstile_thread(cur_tid, false);
         qos_clutch::detach_clutch_thread(cur_tid);
         if terminate_whole_proc {
+            for t in &mut self.tasks {
+                if t.proc.pid == pid && !matches!(t.state, SchedProcState::Exited(_)) {
+                    if t.tid != cur_tid {
+                        self.workq_pool.remove(&t.tid);
+                        crate::psynch::global_psynch_detach_thread(t.tid, None, true);
+                        ulock_turnstile::detach_turnstile_thread(t.tid, false);
+                        qos_clutch::detach_clutch_thread(t.tid);
+                    }
+                    t.io_wait_deadline_ns = None;
+                    t.state = SchedProcState::Exited(raw_exit_or_neg_sig);
+                }
+            }
             self.cleanup_workq_for_pid(pid);
             self.tasks[cur].proc.vfs.posix_sem.close_all_for_pid(pid);
             self.tasks[cur].proc.vfs.work_interval.cleanup_for_pid(pid);
@@ -653,16 +727,12 @@ impl SchedulerInner {
             self.tasks[cur].proc.vfs.bsm_audit.cleanup_for_pid(pid);
             self.tasks[cur].proc.fds.lock().close_all();
             self.tasks[cur].proc.task.ipc.lock().teardown_all_rights();
-            for t in &mut self.tasks {
-                if t.proc.pid == pid && !matches!(t.state, SchedProcState::Exited(_)) {
-                    t.state = SchedProcState::Exited(raw_exit_or_neg_sig);
-                }
-            }
             // Reparent children, post SIGCHLD to ppid & fire EVFILT_PROC NOTE_EXIT
             self.tasks[cur]
                 .proc
                 .vfs
                 .record_child_exit_for_proc(pid, ppid, pgid, uid, enc_status);
+            self.broadcast_proc_exit_to_kqueues(pid, enc_status);
 
             // Wake parent if currently blocked in `wait4` / `waitid`!
             for t in &mut self.tasks {
@@ -717,6 +787,7 @@ impl SchedulerInner {
                 t.state = SchedProcState::Ready;
             }
         }
+        self.notify_idle_aps_if_ready();
     }
 
     pub(crate) fn terminate_current_entry(

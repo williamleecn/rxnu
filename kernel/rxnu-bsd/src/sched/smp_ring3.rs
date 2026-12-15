@@ -154,7 +154,7 @@ fn smp_ring3_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             rq.ulock_wakes.fetch_add(1, Ordering::AcqRel);
             return SyscallAction::ReturnToUser(0);
         }
-        XnuSyscall::UnixBsd(SYS_ULOCK_WAIT) => {
+        XnuSyscall::UnixBsd(SYS_ULOCK_WAIT | crate::syscall::consts::SYS_ULOCK_WAIT2_BSD) => {
             let Some(proc) = router.current_active_process() else {
                 return SyscallAction::ReturnBsdError(Errno::Esrch.code());
             };

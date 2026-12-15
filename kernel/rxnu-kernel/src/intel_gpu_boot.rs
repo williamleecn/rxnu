@@ -21,7 +21,8 @@ static PROD_INTEL_GPU_STATE: IrqSpinLock<Option<Arc<IntelGpuController>>> = IrqS
 pub(crate) struct GraphicsCoreHandles {
     pub(crate) wrangler: Arc<IoDisplayWranglerService>,
     pub(crate) hid_system: Arc<IoHidSystemService>,
-    pub(crate) _gop_tree: Option<PublishedFramebufferTree>,
+    pub(crate) gop_tree: Option<PublishedFramebufferTree>,
+    pub(crate) gop_dims: Option<(u32, u32)>,
 }
 
 /// Initializes the guaranteed macOS 15.2 `IOGraphics` baseline:
@@ -74,10 +75,16 @@ pub(crate) fn init_iographics_core_and_gop(
             }
         };
 
+    let gop_dims = if gop_tree.is_some() && fb_info.width > 0 && fb_info.height > 0 {
+        Some((fb_info.width, fb_info.height))
+    } else {
+        None
+    };
     GraphicsCoreHandles {
         wrangler,
         hid_system,
-        _gop_tree: gop_tree,
+        gop_tree,
+        gop_dims,
     }
 }
 

@@ -62,7 +62,8 @@ pub const CS_OPS_IDENTITY: u32 = 11;
 pub const CS_OPS_CLEARINSTALLER: u32 = 12;
 pub const CS_OPS_CLEARPLATFORM: u32 = 13;
 pub const CS_OPS_TEAMID: u32 = 14;
-pub const CS_OPS_DER_ENTITLEMENTS_BLOB: u32 = 15;
+pub const CS_OPS_CLEAR_LV: u32 = 15;
+pub const CS_OPS_DER_ENTITLEMENTS_BLOB: u32 = 16;
 pub const CS_OPS_VALIDATION_CATEGORY: u32 = 17;
 
 // `csops` status flags

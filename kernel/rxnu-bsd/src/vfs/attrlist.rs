@@ -236,6 +236,9 @@ impl RamFs {
         if pack_invalid && (!return_valid || (alp.forkattr != 0 && !use_ext)) {
             return Err(Errno::Einval);
         }
+        if !return_valid && (alp.commonattr & ATTR_CMN_ERROR) != 0 {
+            return Err(Errno::Einval);
+        }
         let follow = (options & (FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)) == 0;
         let resolved_path = self.resolve_path_with_symlinks(norm_path, follow)?;
         if (options & FSOPT_NOFOLLOW_ANY) != 0 && resolved_path != norm_path {
@@ -283,10 +286,8 @@ impl RamFs {
         let vtag = fstype_to_vtag(mnt.fstype_id);
         let mtime = root_st.mtime_sec as i64;
 
-        // Exact XNU `getvolattrlist` common attribute order (`xnu/bsd/vfs/vfs_attrlist.c`)
-        if (cmn & ATTR_CMN_ERROR) != 0 {
-            b.push_u32(0, ATTR_CMN_ERROR, 0);
-        }
+        // Exact XNU `getvolattrlist` common attribute order (`xnu/bsd/vfs/vfs_attrlist.c`):
+        // `ATTR_CMN_ERROR` is omitted when `error == 0`.
         if (cmn & ATTR_CMN_NAME) != 0 {
             b.push_cstring(0, ATTR_CMN_NAME, vol_name);
         }
@@ -413,17 +414,23 @@ impl RamFs {
                 | VOL_CAP_FMT_HARDLINKS
                 | VOL_CAP_FMT_JOURNAL
                 | VOL_CAP_FMT_JOURNAL_ACTIVE
+                | VOL_CAP_FMT_NO_ROOT_TIMES
+                | VOL_CAP_FMT_SPARSE_FILES
+                | VOL_CAP_FMT_ZERO_RUNS
                 | VOL_CAP_FMT_CASE_PRESERVING
                 | VOL_CAP_FMT_FAST_STATFS
                 | VOL_CAP_FMT_2TB_FILESIZE
                 | VOL_CAP_FMT_HIDDEN_FILES
+                | VOL_CAP_FMT_PATH_FROM_ID
                 | VOL_CAP_FMT_DECMPFS_COMPRESSION
                 | VOL_CAP_FMT_64BIT_OBJECT_IDS;
             let int_caps = VOL_CAP_INT_ATTRLIST
                 | VOL_CAP_INT_READDIRATTR
                 | VOL_CAP_INT_FLOCK
                 | VOL_CAP_INT_USERACCESS
-                | VOL_CAP_INT_EXTENDED_ATTR;
+                | VOL_CAP_INT_EXTENDED_ATTR
+                | VOL_CAP_INT_RENAME_SWAP
+                | VOL_CAP_INT_RENAME_EXCL;
             let mut caps = [0u8; 32];
             caps[0..4].copy_from_slice(&fmt_caps.to_le_bytes());
             caps[4..8].copy_from_slice(&int_caps.to_le_bytes());
@@ -510,9 +517,8 @@ impl RamFs {
             self.stat_path_ex(par, true).map(|p| p.ino).unwrap_or(2)
         };
 
-        if (cmn & ATTR_CMN_ERROR) != 0 {
-            b.push_u32(0, ATTR_CMN_ERROR, 0);
-        }
+        // Per `xnu/bsd/vfs/vfs_attrlist.c`, `ATTR_CMN_ERROR` is omitted when `error == 0`
+        // so `CoreServicesInternal` `_DirEnumOpen` (`bt $0x1d`) unpacks `ATTR_CMN_OBJTYPE`.
         if (cmn & ATTR_CMN_NAME) != 0 {
             b.push_cstring(0, ATTR_CMN_NAME, base_name);
         }
@@ -577,7 +583,7 @@ impl RamFs {
             b.push_u32(0, ATTR_CMN_ACCESSMASK, u32::from(am));
         }
         if (cmn & ATTR_CMN_FLAGS) != 0 {
-            b.push_u32(0, ATTR_CMN_FLAGS, 0);
+            b.push_u32(0, ATTR_CMN_FLAGS, self.get_path_bsd_flags(full_path, false));
         }
         if (cmn & ATTR_CMN_GEN_COUNT) != 0 {
             b.push_u32(0, ATTR_CMN_GEN_COUNT, 1);
@@ -724,6 +730,114 @@ impl RamFs {
     }
 }
 
+impl RamFs {
+    /// Evaluates `#427 fsgetpath` & `#217 fsgetpath_ext` returning byte count written including trailing NUL.
+    pub fn handle_sys_fsgetpath(
+        &self,
+        proc: &crate::proc::BsdProcess,
+        buf_va: u64,
+        buflen: usize,
+        fsid_va: u64,
+        objid: u64,
+        options: u64,
+    ) -> BsdResult<i64> {
+        let fsid0 = if fsid_va >= 0x1000 {
+            proc.task
+                .vm
+                .lock()
+                .read_user_bytes(fsid_va, 4)
+                .ok()
+                .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+        } else {
+            None
+        };
+        let raw_path = if objid == 2 && fsid0 == Some(0x0100_0010) && self.has_data_volume_firmlinks() {
+            String::from(super::xattr_firmlink::DATA_VOLUME_MOUNT_POINT)
+        } else {
+            self.resolve_fsgetpath(objid)?
+        };
+        let path = if (options & FSOPT_NOFIRMLINKPATH) != 0 {
+            self.getpath_nofirmlink(&raw_path)
+        } else {
+            raw_path
+        };
+        let need = path.len() + 1;
+        if buflen < need {
+            return Err(Errno::Enospc);
+        }
+        if buf_va < 0x1000 {
+            return Err(Errno::Efault);
+        }
+        let mut out = Vec::with_capacity(need);
+        out.extend_from_slice(path.as_bytes());
+        out.push(0);
+        proc.task
+            .vm
+            .lock()
+            .write_user_bytes(buf_va, &out)
+            .map_err(Errno::from_kern_return)?;
+        Ok(need as i64)
+    }
+
+    /// Evaluates `#221 setattrlist`, `#229 fsetattrlist` & `#524 setattrlistat`.
+    pub fn apply_setattrlist_for_path(
+        &self,
+        proc: &crate::proc::BsdProcess,
+        norm_path: &str,
+        al_va: u64,
+        buf_va: u64,
+        buf_sz: usize,
+        follow: bool,
+    ) -> BsdResult<()> {
+        let _ = self.stat_path_ex(norm_path, follow)?;
+        if al_va >= 0x1000 && buf_va >= 0x1000 && buf_sz >= 4 {
+            let (alp_opt, raw_buf) = {
+                let mut vm = proc.task.vm.lock();
+                let al_b = vm.read_user_bytes(al_va, AttrListReq::SIZE).ok();
+                let buf_b = vm.read_user_bytes(buf_va, buf_sz.min(512)).ok();
+                (al_b.and_then(|b| AttrListReq::decode(&b).ok()), buf_b)
+            };
+            if let (Some(alp), Some(buf)) = (alp_opt, raw_buf) {
+                let cmn = alp.commonattr;
+                let mut off = 0usize;
+                if (cmn & ATTR_CMN_SCRIPT) != 0 { off = off.saturating_add(4); }
+                if (cmn & ATTR_CMN_CRTIME) != 0 { off = off.saturating_add(16); }
+                if (cmn & ATTR_CMN_MODTIME) != 0 {
+                    if off + 8 <= buf.len() {
+                        let sec = i64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+                        let _ = self.set_path_mtime(norm_path, sec, follow);
+                    }
+                    off = off.saturating_add(16);
+                }
+                if (cmn & ATTR_CMN_CHGTIME) != 0 { off = off.saturating_add(16); }
+                if (cmn & ATTR_CMN_ACCTIME) != 0 { off = off.saturating_add(16); }
+                if (cmn & ATTR_CMN_BKUPTIME) != 0 { off = off.saturating_add(16); }
+                if (cmn & ATTR_CMN_FNDRINFO) != 0 { off = off.saturating_add(32); }
+                if (cmn & ATTR_CMN_OWNERID) != 0 { off = off.saturating_add(4); }
+                if (cmn & ATTR_CMN_GRPID) != 0 { off = off.saturating_add(4); }
+                if (cmn & ATTR_CMN_ACCESSMASK) != 0 {
+                    if off + 4 <= buf.len() {
+                        let m = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as u16;
+                        let _ = self.chmod_path(norm_path, m, follow);
+                    }
+                    off = off.saturating_add(4);
+                }
+                if (cmn & ATTR_CMN_FLAGS) != 0 && off + 4 <= buf.len() {
+                    let fl = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+                    self.set_path_bsd_flags(norm_path, fl, follow)?;
+                }
+            }
+        }
+        self.emit_vfs_mutation_event(
+            norm_path,
+            super::fsevents_consts::NOTE_ATTRIB,
+            0,
+            Some(super::fsevents_consts::FSE_STAT_CHANGED),
+        );
+        Ok(())
+    }
+}
+
 impl FdTable {
     /// Evaluates `#461 getattrlistbulk(dirfd, alist, attributeBuffer, bufferSize, options)`.
     pub fn read_getattrlistbulk(
@@ -744,7 +858,10 @@ impl FdTable {
             VfsEntry::Directory(p) => (p.clone(), file.offset()),
             _ => return Err(Errno::Enotdir),
         };
-        if dir_path.starts_with("/System/Library/") && dir_path.ends_with("/XPCServices") {
+        if dir_path.starts_with("/System/Library/")
+            && dir_path.ends_with("/XPCServices")
+            && !dir_path.contains("/Security.framework/")
+        {
             return Ok((Vec::new(), 0));
         }
         let entries = self.vfs.list_dir_entries_typed(&dir_path)?;

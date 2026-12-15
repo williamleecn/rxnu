@@ -373,3 +373,83 @@ fn test_gop_user_client_modes_cursor_vram_mapping_and_windowserver_rendezvous() 
     assert_eq!(vbl.msgh_id, K_IOFB_VBL_NOTIFY_ID);
     assert_eq!(read_u64_le(&vbl.payload, 0), 0x00C0_FFEE_1234_5678);
 }
+
+#[test]
+fn test_gop_cursor_save_under_restore_and_concurrent_repaint_guard() {
+    let registry = IoRegistry::new();
+    // 64x64x4 = 16,384 bytes (exact 4-page GOP_FALLBACK_VRAM_PAGES headless buffer)
+    let fb_info = FramebufferInfo {
+        phys_addr: 0,
+        size_bytes: 64 * 64 * 4,
+        width: 64,
+        height: 64,
+        pixels_per_scanline: 64,
+        format: PixelFormat::Bgrx8888,
+    };
+    let backend = GopFramebufferBackend::new(fb_info);
+    let bg_pixel = u32::from_le_bytes([76, 76, 78, 0xFF]); // RecoveryOS charcoal BGRX
+    backend.fill_rect(0, 0, 64, 64, bg_pixel).unwrap();
+    assert_eq!(backend.read_pixel(10, 12), Some(bg_pixel));
+
+    let tree = publish_framebuffer_tree(
+        &registry,
+        registry.root(),
+        Arc::clone(&backend) as Arc<dyn FramebufferBackend>,
+        0,
+        None,
+    );
+    let uc = tree
+        .fb_service
+        .new_user_client(&TaskCredentials::KERNEL_SELF, K_IOFB_SERVER_CONNECT_TYPE, None)
+        .unwrap();
+
+    call_uc(uc.as_ref(), K_IOFB_EXT_CREATE_SHARED_CURSOR, &[2, 16, 16], &[]).unwrap();
+    // 2x2 cursor: top-left opaque white, top-right transparent, bottom-left opaque black, bottom-right 50% shadow
+    let cursor_bgra: Vec<u8> = vec![
+        255, 255, 255, 255,   0, 0, 0, 0,
+        0,   0,   0,   255,   0, 0, 0, 128,
+    ];
+    tree.fb_service
+        .write_shmem_cursor_frame(0, 2, 2, 0, 0, &cursor_bgra)
+        .unwrap();
+
+    // Move cursor to (10, 12) WITHOUT calling selector 10 first -> lazy-syncs from StdFBShmem_t & blits!
+    call_uc(uc.as_ref(), K_IOFB_EXT_SET_CURSOR_POSITION, &[10, 12, 0], &[]).unwrap();
+    assert_eq!(backend.read_pixel(10, 12), Some(u32::from_le_bytes([255, 255, 255, 0xFF])));
+    assert_eq!(backend.read_pixel(11, 12), Some(bg_pixel)); // transparent pixel untouched
+    assert_eq!(backend.read_pixel(10, 13), Some(u32::from_le_bytes([0, 0, 0, 0xFF])));
+    let shadow_px = backend.read_pixel(11, 13).unwrap().to_le_bytes();
+    assert!(shadow_px[0] < 45 && shadow_px[0] > 30);
+
+    // Move cursor to (28, 30) -> (10..12, 12..14) restored 100% to bg_pixel, new pixels blitted at (28, 30)!
+    call_uc(uc.as_ref(), K_IOFB_EXT_SET_CURSOR_POSITION, &[28, 30, 0], &[]).unwrap();
+    assert_eq!(backend.read_pixel(10, 12), Some(bg_pixel));
+    assert_eq!(backend.read_pixel(10, 13), Some(bg_pixel));
+    assert_eq!(backend.read_pixel(11, 13), Some(bg_pixel));
+    assert_eq!(backend.read_pixel(28, 30), Some(u32::from_le_bytes([255, 255, 255, 0xFF])));
+
+    // Simulate concurrent Ring-3 WindowServer window repaint over (28, 30) while cursor is there
+    let aqua_white = u32::from_le_bytes([242, 242, 245, 0xFF]);
+    backend.fill_rect(28, 30, 1, 1, aqua_white).unwrap();
+
+    // Move cursor to (40, 42) -> (28, 30) keeps WindowServer's new aqua_white (never clobbered with stale bg_pixel!),
+    // while un-repainted (28, 31) restores cleanly to bg_pixel!
+    call_uc(uc.as_ref(), K_IOFB_EXT_SET_CURSOR_POSITION, &[40, 42, 0], &[]).unwrap();
+    assert_eq!(backend.read_pixel(28, 30), Some(aqua_white));
+    assert_eq!(backend.read_pixel(28, 31), Some(bg_pixel));
+    assert_eq!(backend.read_pixel(40, 42), Some(u32::from_le_bytes([255, 255, 255, 0xFF])));
+
+    // Verify high wait-cursor frame (frame = 17 >= 4, metadata written in slot 1 per CoreDisplay `setne al`)
+    // moves and blits cleanly with 2x2 dimensions (never falling back to 16x16 max_w)!
+    call_uc(uc.as_ref(), K_IOFB_EXT_CREATE_SHARED_CURSOR, &[(30u64 << 16) | 3, 16, 16], &[]).unwrap();
+    tree.fb_service
+        .write_shmem_cursor_frame(1, 2, 2, 0, 0, &cursor_bgra)
+        .unwrap();
+    tree.fb_service
+        .write_shmem_cursor_frame(17, 2, 2, 0, 0, &cursor_bgra)
+        .unwrap();
+    call_uc(uc.as_ref(), K_IOFB_EXT_SET_CURSOR_POSITION, &[50, 52, 17], &[]).unwrap();
+    assert_eq!(backend.read_pixel(40, 42), Some(bg_pixel));
+    assert_eq!(backend.read_pixel(50, 52), Some(u32::from_le_bytes([255, 255, 255, 0xFF])));
+    assert_eq!(backend.cursor_snapshot().width, 2);
+}
