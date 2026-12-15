@@ -159,11 +159,31 @@ impl VmPmapMode {
         }
     }
 
-    pub(crate) fn unmap_4k(&self, vaddr: u64) -> Result<u64, HalError> {
+    pub(super) fn set_perms_4k_no_shootdown(
+        &self,
+        vaddr: u64,
+        perms: PagePerms,
+    ) -> Result<(), HalError> {
         match self {
-            Self::HostSimulated => Ok(0),
-            Self::SharedKernelPmap => KERNEL_PMAP.unmap_4k(vaddr),
-            Self::IsolatedCr3(up) => up.unmap_4k(vaddr),
+            Self::HostSimulated => Ok(()),
+            Self::SharedKernelPmap => KERNEL_PMAP.set_perms_4k_no_flush(vaddr, perms),
+            Self::IsolatedCr3(up) => up.set_perms_4k_no_shootdown(vaddr, perms),
+        }
+    }
+
+    pub(super) fn unmap_4k_no_shootdown(&self, vaddr: u64) -> Result<u64, HalError> {
+        match self {
+            Self::HostSimulated => Err(HalError::NotMapped),
+            Self::SharedKernelPmap => KERNEL_PMAP.unmap_4k_no_flush(vaddr),
+            Self::IsolatedCr3(up) => up.unmap_4k_no_shootdown(vaddr),
+        }
+    }
+
+    pub(super) fn shootdown_tlb_range(&self, start_vaddr: u64, page_count: usize) {
+        match self {
+            Self::HostSimulated => {}
+            Self::SharedKernelPmap => KERNEL_PMAP.shootdown_tlb_range(start_vaddr, page_count),
+            Self::IsolatedCr3(up) => up.shootdown_tlb_range(start_vaddr, page_count),
         }
     }
 

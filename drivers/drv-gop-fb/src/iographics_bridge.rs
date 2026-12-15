@@ -155,7 +155,7 @@ impl GopFramebufferBackend {
         let vram_bytes = (vram_pages as u64).saturating_mul(PAGE_SIZE as u64);
 
         let (vram_mmio, fallback_vram) = if fb_info.phys_addr != 0 {
-            let mmio = IoMem::map_mmio(fb_info.phys_addr, vram_bytes as usize)
+            let mmio = IoMem::map_framebuffer_wb(fb_info.phys_addr, vram_bytes as usize)
                 .ok()
                 .map(Revocable::new);
             (mmio, None)

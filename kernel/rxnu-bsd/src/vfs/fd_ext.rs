@@ -205,7 +205,8 @@ impl FdTable {
         }
     }
 
-    /// Resolves an open `fd` to its canonical folded VFS path for `EVFILT_VNODE` attachment.
+    /// Resolves an open `fd` to its canonical folded VFS path for `EVFILT_VNODE` attachment
+    /// or its unique PTY endpoint tag (`__pty_m:<id>` / `__pty_s:<id>`) for `EVFILT_READ` EOF tracking.
     pub fn canonical_vnode_path_for_fd(&self, fd: i32) -> Option<String> {
         let entry = self.table.get(&fd)?;
         match &entry.file.entry {
@@ -213,7 +214,34 @@ impl FdTable {
             | VfsEntry::StreamingApfsFile { path, .. }
             | VfsEntry::Symlink { path, .. }
             | VfsEntry::Directory(path) => Some(self.vfs.canonical_vnode_watch_path(path)),
+            VfsEntry::PtyMaster(pty) => Some(format!("__pty_m:{}", pty.pty_handle_id())),
+            VfsEntry::PtySlave(pty) => Some(format!("__pty_s:{}", pty.pty_handle_id())),
             _ => None,
+        }
+    }
+
+    /// Returns exact unread byte count for `ioctl(fd, FIONREAD, &n)` (`0` at PTY/pipe EOF, never `1`).
+    pub fn fionread_bytes(&self, fd: i32) -> BsdResult<usize> {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &entry.file.entry {
+            VfsEntry::PtyMaster(pty) => Ok(pty.readable_master_bytes()),
+            VfsEntry::PtySlave(pty) => Ok(pty.readable_slave_bytes()),
+            VfsEntry::PipeRead(p) => Ok(p.readable_bytes()),
+            _ => Ok(self.poll_fd_readiness(fd).0),
+        }
+    }
+
+    /// Returns Darwin `<sys/conf.h>` device classification for `ioctl(fd, FIODTYPE, &dtype)`.
+    pub fn fiodtype_code(&self, fd: i32) -> BsdResult<i32> {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &entry.file.entry {
+            VfsEntry::PtyMaster(_)
+            | VfsEntry::PtySlave(_)
+            | VfsEntry::VtConsole(_)
+            | VfsEntry::CharConsole
+            | VfsEntry::VirtioConsole => Ok(crate::tty_consts::D_TTY),
+            VfsEntry::DiskDevice(_) => Ok(crate::tty_consts::D_DISK),
+            _ => Err(Errno::Enotty),
         }
     }
 
@@ -224,12 +252,14 @@ impl FdTable {
         if op == super::fsevents_consts::LOCK_UN_DARWIN {
             if entry.file.set_flocked(false) {
                 if let Some(vpath) = self.canonical_vnode_path_for_fd(fd) {
-                    self.vfs.emit_vfs_mutation_event(
-                        &vpath,
-                        super::fsevents_consts::NOTE_FUNLOCK,
-                        0,
-                        None,
-                    );
+                    if !vpath.starts_with("__pty_") {
+                        self.vfs.emit_vfs_mutation_event(
+                            &vpath,
+                            super::fsevents_consts::NOTE_FUNLOCK,
+                            0,
+                            None,
+                        );
+                    }
                 }
             }
             Ok(())
@@ -347,7 +377,7 @@ impl FdTable {
     }
 
     /// Computes `<sys/poll.h>` `revents` for `fd` (delivering `POLLHUP` on closed-writer `PipeRead`
-    /// and `POLLERR` on broken-reader `PipeWrite` for `git` / `clang` subprocess pipe loops).
+    /// and PTY peer hangup, plus `POLLERR` on broken-reader `PipeWrite`).
     pub fn poll_fd_revents(&self, fd: i32, events: i16) -> i16 {
         const P_IN: i16 = 0x0001;
         const P_OUT: i16 = 0x0004;
@@ -375,6 +405,30 @@ impl FdTable {
                 } else if p.readable_bytes() < PipeBuffer::MAX_PIPE_BUFFER_BYTES
                     && (events & P_OUT) != 0
                 {
+                    revents |= P_OUT;
+                }
+            }
+            VfsEntry::PtyMaster(pty) => {
+                let hung_up = pty.is_slave_closed_eof();
+                if (pty.readable_master_bytes() > 0 || hung_up) && (events & (P_IN | P_RDNORM)) != 0
+                {
+                    revents |= events & (P_IN | P_RDNORM);
+                }
+                if hung_up {
+                    revents |= P_HUP;
+                } else if (events & P_OUT) != 0 {
+                    revents |= P_OUT;
+                }
+            }
+            VfsEntry::PtySlave(pty) => {
+                let hung_up = pty.is_master_closed_eof();
+                if (pty.readable_slave_bytes() > 0 || hung_up) && (events & (P_IN | P_RDNORM)) != 0
+                {
+                    revents |= events & (P_IN | P_RDNORM);
+                }
+                if hung_up {
+                    revents |= P_HUP;
+                } else if (events & P_OUT) != 0 {
                     revents |= P_OUT;
                 }
             }

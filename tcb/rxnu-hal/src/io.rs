@@ -1,4 +1,4 @@
-//! Bounds-checked MMIO region (`IoMem`), RAM-excluded dynamic uncacheable MMIO mapper, and `DmaCoherent<T>`.
+//! Bounds-checked MMIO region (`IoMem`), RAM-excluded dynamic uncacheable/write-back aperture mapper, and `DmaCoherent<T>`.
 
 #[cfg(not(feature = "rkext-guest"))]
 use crate::mm::is_protected_kernel_phys_range;
@@ -10,7 +10,7 @@ use crate::HalError;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_boot_proto::PHYS_DIRECT_MAP_BASE;
 
-/// Dedicated kernel virtual address window for uncacheable (`PCD|PWT|NX`) PCIe ECAM & BAR MMIO mappings.
+/// Dedicated kernel virtual address window for dynamic PCIe ECAM, BAR MMIO, and GOP VRAM mappings.
 const MMIO_VM_BASE: u64 = 0xFFFF_FF00_0000_0000;
 const MMIO_VM_LIMIT: u64 = 0xFFFF_FF7F_0000_0000;
 static NEXT_MMIO_VADDR: AtomicU64 = AtomicU64::new(MMIO_VM_BASE);
@@ -41,7 +41,7 @@ unsafe impl Send for IoMem {}
 unsafe impl Sync for IoMem {}
 
 impl IoMem {
-    /// Maps a hardware MMIO physical aperture (`PCIe ECAM`, `BAR`, `LAPIC`, `VT-d`, `GOP VRAM`)
+    /// Maps a hardware MMIO physical aperture (`PCIe ECAM`, `BAR`, `LAPIC`, `VT-d`)
     /// with uncacheable (`PCD|PWT|NX`) kernel attributes, strictly rejecting any overlap with
     /// usable system RAM or protected kernel text/data/page-table/heap memory!
     pub fn map_mmio(phys_addr: u64, size_bytes: usize) -> Result<Self, HalError> {
@@ -63,6 +63,40 @@ impl IoMem {
             owned_backing: None,
             mmio_unmap_range: Some((page_va, pages)),
         })
+    }
+
+    /// Maps a linear framebuffer physical aperture (`UEFI GOP VRAM`) into `[MMIO_VM_BASE..MMIO_VM_LIMIT)`
+    /// with cacheable Write-Back (`PagePerms::KERNEL_RW`) attributes — matching `WindowServer`'s
+    /// `PagePerms::USER_RW` mapping and eliminating uncacheable MMIO traps on software cursor blits —
+    /// while enforcing identical RAM/protected-kernel-range exclusion and `Drop` unmap cleanup.
+    pub fn map_framebuffer_wb(phys_addr: u64, size_bytes: usize) -> Result<Self, HalError> {
+        #[cfg(feature = "rkext-guest")]
+        {
+            return Self::map_mmio(phys_addr, size_bytes);
+        }
+        #[cfg(not(feature = "rkext-guest"))]
+        {
+            let mut base_va = 0usize;
+            let mut page_va = 0u64;
+            let mut pages = 0usize;
+            let rc = map_aperture_with_perms(
+                phys_addr,
+                size_bytes,
+                PagePerms::KERNEL_RW,
+                &mut base_va,
+                &mut page_va,
+                &mut pages,
+            );
+            if rc != 0 {
+                return Err(HalError::InvalidArgument);
+            }
+            Ok(Self {
+                base_vaddr: base_va,
+                size_bytes,
+                owned_backing: None,
+                mmio_unmap_range: Some((page_va, pages)),
+            })
+        }
     }
 
     /// Creates a bounds-checked volatile window over an allocated DMA buffer physical range,
@@ -259,9 +293,10 @@ extern "sysv64" {
     fn __rxnu_sym_unmap_mmio(page_va: u64, pages: usize);
 }
 
-pub extern "sysv64" fn kmod_shared_map_mmio(
+fn map_aperture_with_perms(
     phys_addr: u64,
     size_bytes: usize,
+    perms: PagePerms,
     out_base_va: *mut usize,
     out_page_va: *mut u64,
     out_pages: *mut usize,
@@ -277,7 +312,7 @@ pub extern "sysv64" fn kmod_shared_map_mmio(
     let num_pages = (total_len + PAGE_SIZE - 1) / PAGE_SIZE;
     let span_bytes = (num_pages as u64) * (PAGE_SIZE as u64);
 
-    // Block mapping usable system RAM or protected kernel physical memory via `map_mmio`!
+    // Block mapping usable system RAM or protected kernel physical memory via `IoMem` aperture mappers!
     if is_usable_ram_or_protected_phys_range(phys_page, span_bytes as usize) {
         return -1;
     }
@@ -289,11 +324,7 @@ pub extern "sysv64" fn kmod_shared_map_mmio(
     for i in 0..num_pages {
         let off = (i as u64) * (PAGE_SIZE as u64);
         if KERNEL_PMAP
-            .map_4k(
-                vaddr_page + off,
-                phys_page + off,
-                PagePerms::KERNEL_MMIO_UC,
-            )
+            .map_4k(vaddr_page + off, phys_page + off, perms)
             .is_err()
         {
             return -1;
@@ -305,6 +336,23 @@ pub extern "sysv64" fn kmod_shared_map_mmio(
         *out_pages = num_pages;
     }
     0
+}
+
+pub extern "sysv64" fn kmod_shared_map_mmio(
+    phys_addr: u64,
+    size_bytes: usize,
+    out_base_va: *mut usize,
+    out_page_va: *mut u64,
+    out_pages: *mut usize,
+) -> i32 {
+    map_aperture_with_perms(
+        phys_addr,
+        size_bytes,
+        PagePerms::KERNEL_MMIO_UC,
+        out_base_va,
+        out_page_va,
+        out_pages,
+    )
 }
 
 pub extern "sysv64" fn kmod_shared_unmap_mmio(vaddr_page: u64, num_pages: usize) {

@@ -2,6 +2,7 @@
 //! Extracted from `net_kq.rs` so all syscall modules remain well below the 1,000-line Rule 2 ceiling.
 
 use super::*;
+use crate::tty_consts::{FIODTYPE, TIOCGSID, TIOCSTART, TIOCSTAT, TIOCSTOP};
 
 pub(super) fn handle_sys_ioctl(
     proc: &Arc<BsdProcess>,
@@ -492,6 +493,18 @@ pub(super) fn handle_sys_ioctl(
             proc.fds.lock().set_cloexec_flags(fd, 0)?;
             return Ok(0);
         }
+        FIODTYPE => {
+            if arg_uptr == 0 {
+                return Err(Errno::Efault);
+            }
+            let dtype = proc.fds.lock().fiodtype_code(fd)?;
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(arg_uptr, &dtype.to_le_bytes())
+                .map_err(Errno::from_kern_return)?;
+            return Ok(0);
+        }
         crate::ipc_tty::TIOCPTYGRANT | crate::ipc_tty::TIOCPTYUNLK => {
             let _ = proc.fds.lock().get_tty_pty(fd)?;
             return Ok(0);
@@ -523,10 +536,7 @@ pub(super) fn handle_sys_ioctl(
         }
         FIONREAD => {
             pump_hw_network_io();
-            let fg = proc.fds.lock();
-            let _ = fg.get_fd_flags(fd)?;
-            let (rd, _) = fg.poll_fd_readiness(fd);
-            drop(fg);
+            let rd = proc.fds.lock().fionread_bytes(fd)?;
             if arg_uptr != 0 {
                 proc.task
                     .vm
@@ -576,7 +586,7 @@ pub(super) fn handle_sys_ioctl(
             }
             return Ok(0);
         }
-        TIOCDRAIN | TIOCSBRK | TIOCCBRK | TIOCSETD | TIOCPKT => {
+        TIOCDRAIN | TIOCSBRK | TIOCCBRK | TIOCSETD | TIOCPKT | TIOCSTART | TIOCSTOP | TIOCSTAT => {
             let _ = proc.fds.lock().get_tty_pty(fd)?;
             return Ok(0);
         }
@@ -611,6 +621,24 @@ pub(super) fn handle_sys_ioctl(
 
     let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
     match cmd {
+        TIOCGSID => {
+            if arg_uptr == 0 {
+                return Err(Errno::Efault);
+            }
+            let sid = match pty_opt {
+                Some(p) => p.controlling_session().or_else(|| {
+                    (p.tty_index() >= 998).then(|| proc.sid.load(Ordering::Acquire))
+                }),
+                None => Some(proc.sid.load(Ordering::Acquire)),
+            }
+            .ok_or(Errno::Enotty)?;
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(arg_uptr, &(sid as i32).to_le_bytes())
+                .map_err(Errno::from_kern_return)?;
+            Ok(0)
+        }
         TIOCGWINSZ => {
             if arg_uptr == 0 {
                 return Err(Errno::Efault);

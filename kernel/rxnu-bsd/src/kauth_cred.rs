@@ -245,41 +245,37 @@ impl KauthCredCache {
                     return Err(Errno::Eperm);
                 }
                 let mut cur = (*self.snapshot(proc)).clone();
-                if num == SYS_SETGROUPS {
-                    let cnt = frame.arg0_rdi as usize;
-                    let list_va = frame.arg1_rsi;
-                    if cnt > KAUTH_NGROUPS_MAX {
-                        return Err(Errno::Einval);
-                    }
-                    cur.groups = [0u32; KAUTH_NGROUPS_MAX];
-                    if cnt == 0 {
-                        cur.groups[0] = cur.egid;
-                        cur.ngroups = 1;
-                    } else {
-                        if list_va == 0 {
-                            return Err(Errno::Efault);
-                        }
-                        let raw = proc
-                            .task
-                            .vm
-                            .lock()
-                            .read_user_bytes(list_va, cnt * 4)
-                            .map_err(Errno::from_kern_return)?;
-                        for i in 0..cnt {
-                            cur.groups[i] = u32::from_le_bytes([
-                                raw[i * 4],
-                                raw[i * 4 + 1],
-                                raw[i * 4 + 2],
-                                raw[i * 4 + 3],
-                            ]);
-                        }
-                        cur.ngroups = cnt;
-                        cur.egid = cur.groups[0];
-                        proc.egid.store(cur.egid, Ordering::Release);
-                    }
+                let cnt = (frame.arg0_rdi as u32) as usize;
+                let list_va = frame.arg1_rsi;
+                let _gmuid = (num == SYS_INITGROUPS).then_some(frame.arg2_rdx as i32);
+                if cnt > KAUTH_NGROUPS_MAX {
+                    return Err(Errno::Einval);
+                }
+                cur.groups = [0u32; KAUTH_NGROUPS_MAX];
+                if cnt == 0 {
+                    cur.groups[0] = cur.egid;
+                    cur.ngroups = 1;
                 } else {
-                    cur.groups[0] = frame.arg2_rdx as u32;
-                    cur.ngroups = cur.ngroups.max(1);
+                    if list_va == 0 {
+                        return Err(Errno::Efault);
+                    }
+                    let raw = proc
+                        .task
+                        .vm
+                        .lock()
+                        .read_user_bytes(list_va, cnt * 4)
+                        .map_err(Errno::from_kern_return)?;
+                    for i in 0..cnt {
+                        cur.groups[i] = u32::from_le_bytes([
+                            raw[i * 4],
+                            raw[i * 4 + 1],
+                            raw[i * 4 + 2],
+                            raw[i * 4 + 3],
+                        ]);
+                    }
+                    cur.ngroups = cnt;
+                    cur.egid = cur.groups[0];
+                    proc.egid.store(cur.egid, Ordering::Release);
                 }
                 proc.task.update_audit_credentials(cur.ruid, cur.euid, cur.rgid, cur.egid);
                 self.install_cow(proc.pid, cur);

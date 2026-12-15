@@ -71,6 +71,7 @@ SKIP_NAMES = {".DS_Store", ".gitkeep"}
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import extract_basesystem_hfs  # noqa: E402
+import rxnu_sysmond_builder  # noqa: E402
 
 
 def fnv1a64(data: bytes) -> int:
@@ -257,6 +258,15 @@ def build_rxnuovl1_partition(
             counts["eager_files"] += 1
         else:
             counts["lazy_files"] += 1
+
+    # 5b. On-the-fly cross-compiled `/usr/libexec/sysmond` (`com.apple.sysmond` + `com.apple.InstallerProgress`)
+    if "/usr/libexec/sysmond" not in overridden_common_paths:
+        sysmond_bytes = rxnu_sysmond_builder.build_sysmond_macho()
+        sysmond_mode = modes_map.get("/usr/libexec/sysmond", 0o0755)
+        records.append(
+            (ENTRY_KIND_FILE, PROFILE_COMMON, sysmond_mode, FLAG_EAGER, "/usr/libexec/sysmond", sysmond_bytes)
+        )
+        counts["eager_files"] += 1
 
     # 6. Auto-generated build manifest inside `/private/etc/rxnu-rootfs-manifest.txt`
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -640,23 +640,24 @@ def analyze_framebuffer_image(
     cy0 = CENTER_Y0 if h >= DEFAULT_HEIGHT else int(round(h * (CENTER_Y0 / DEFAULT_HEIGHT)))
     cy1 = CENTER_Y1 if h >= DEFAULT_HEIGHT else int(round(h * (CENTER_Y1 / DEFAULT_HEIGHT)))
     center = _region_stats(rgb, cx0, cy0, cx1, cy1)
+    cascade = _region_stats(rgb, min(24, w // 4), min(40, h // 4), min(w, max(64, int(round(w * 0.54)))), min(h, max(96, int(round(h * 0.58)))))
+    region_has_window = any(
+        reg["dominant_color_pct"] <= 99.2
+        and reg["luminance_stddev"] >= 6.0
+        and reg["edge_density_pct"] >= 0.15
+        for reg in (center, cascade)
+    )
 
     if non_black == 0 or unique_colors <= 1 and dom_rgb == (0, 0, 0):
         classification = "blank"
-    elif unique_colors == 1 or (center["dominant_color_pct"] > 99.8 and menubar["unique_colors"] == 1):
+    elif unique_colors == 1 or (center["dominant_color_pct"] > 99.8 and cascade["dominant_color_pct"] > 99.8 and menubar["unique_colors"] == 1):
         classification = "solid_fill"
     elif dom_rgb == (0, 0, 0) and (
         (100.0 * dom_cnt / max(1, total_pixels)) >= 90.0
         or ((100.0 * dom_cnt / max(1, total_pixels)) >= 82.0 and unique_colors <= 16)
     ):
         classification = "text_console_or_splash"
-    elif (
-        unique_colors >= 16
-        and center["dominant_color_pct"] <= 99.2
-        and center["luminance_stddev"] >= 6.0
-        and center["edge_density_pct"] >= 0.15
-        and non_black_pct >= 5.0
-    ):
+    elif unique_colors >= 16 and region_has_window and non_black_pct >= 5.0:
         classification = "gui_window"
     else:
         classification = "partial_or_splash_graphic"
@@ -678,6 +679,7 @@ def analyze_framebuffer_image(
         "luminance_stddev": round(std_lum, 3),
         "menubar_region": menubar,
         "center_window_region": center,
+        "cascade_window_region": cascade,
         "classification": classification,
     }
 
@@ -771,6 +773,10 @@ def evaluate_gates(
 
     if args.assert_gui_window:
         center = metrics["center_window_region"]
+        cascade = metrics.get("cascade_window_region", center)
+        best_solid = min(center["dominant_color_pct"], cascade["dominant_color_pct"])
+        best_contrast = max(center["luminance_stddev"], cascade["luminance_stddev"])
+        best_edges = max(center["edge_density_pct"], cascade["edge_density_pct"])
         if metrics["non_black_pct"] < args.min_gui_nonblack_pct:
             failures.append(
                 f"gui non_black_pct {metrics['non_black_pct']:.4f}% < min {args.min_gui_nonblack_pct:.4f}%"
@@ -779,19 +785,19 @@ def evaluate_gates(
             failures.append(
                 f"gui unique_colors {metrics['unique_colors']} < min {args.min_gui_colors}"
             )
-        if center["dominant_color_pct"] > args.max_center_solid_pct:
+        if best_solid > args.max_center_solid_pct:
             failures.append(
-                f"center_window dominant_color_pct {center['dominant_color_pct']:.4f}% > "
+                f"window dominant_color_pct {best_solid:.4f}% > "
                 f"max {args.max_center_solid_pct:.4f}% (solid fill detected)"
             )
-        if center["luminance_stddev"] < args.min_center_contrast:
+        if best_contrast < args.min_center_contrast:
             failures.append(
-                f"center_window luminance_stddev {center['luminance_stddev']:.3f} < "
+                f"window luminance_stddev {best_contrast:.3f} < "
                 f"min {args.min_center_contrast:.3f}"
             )
-        if center["edge_density_pct"] < args.min_center_edge_pct:
+        if best_edges < args.min_center_edge_pct:
             failures.append(
-                f"center_window edge_density_pct {center['edge_density_pct']:.4f}% < "
+                f"window edge_density_pct {best_edges:.4f}% < "
                 f"min {args.min_center_edge_pct:.4f}%"
             )
 

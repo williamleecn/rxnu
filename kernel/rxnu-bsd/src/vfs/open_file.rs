@@ -2,7 +2,7 @@
 //! - `OpenFile` (`fileglob`) owns the underlying `VfsEntry`, shared `AtomicUsize` file offset,
 //!   shared `AtomicI32` open status flags (`O_NONBLOCK`, `O_APPEND`, access mode), advisory `flock`
 //!   ownership (`NOTE_FUNLOCK`), and exact RAII endpoint reference counting (`PipeRead` reader count,
-//!   `PipeWrite` writer count, and last-holder `Socket` close)!
+//!   `PipeWrite` writer count, `PtyMaster` last-close `SIGHUP`+`SIGCONT`, and last-holder `Socket` close)!
 //! - `FdEntry` (`fileproc`) owns an `Arc<OpenFile>` plus per-descriptor `fd_flags` (`FD_CLOEXEC`)
 //!   and optional Darwin guarded-FD attributes (`GUARD_CLOSE`, `guardid`) for `/sbin/launchd`!
 
@@ -92,7 +92,14 @@ impl Drop for OpenFile {
         match &self.entry {
             VfsEntry::PipeRead(p) => p.remove_reader(),
             VfsEntry::PipeWrite(p) => p.remove_writer(),
-            VfsEntry::PtyMaster(p) => p.remove_master(),
+            VfsEntry::PtyMaster(p) => {
+                if let Some(fg_pgid) = p.remove_master_hup_pgid() {
+                    if let Some(vfs) = self.vfs.upgrade() {
+                        let _ = vfs.signal_process_group(fg_pgid, crate::signal::SIGHUP);
+                        let _ = vfs.signal_process_group(fg_pgid, crate::signal::SIGCONT);
+                    }
+                }
+            }
             VfsEntry::PtySlave(p) => p.remove_slave(),
             VfsEntry::Socket(sid) => {
                 if let Some(vfs) = self.vfs.upgrade() {

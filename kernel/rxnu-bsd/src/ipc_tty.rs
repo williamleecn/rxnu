@@ -7,15 +7,43 @@
 use crate::errno::{BsdResult, Errno};
 use crate::signal::{SIGINT, SIGQUIT, SIGTSTP};
 pub use crate::tty_consts::*;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::sync::IrqSpinLock;
 
 static NEXT_PIPE_HANDLE_ID: AtomicU64 = AtomicU64::new(0x5049_5045_0000);
+static NEXT_PTY_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+static PTY_HANDLE_REGISTRY: IrqSpinLock<BTreeMap<u64, Weak<PtyPair>>> =
+    IrqSpinLock::new(BTreeMap::new());
+
+/// Resolves a tagged PTY `EVFILT_READ` identifier (`"__pty_m:<id>"` or `"__pty_s:<id>"`)
+/// to `(exact_readable_bytes, peer_closed_eof)` without locking `FdTable`.
+pub fn poll_pty_evfilt_read(tag: &str) -> Option<(usize, bool)> {
+    let (is_master, id_str) = if let Some(rest) = tag.strip_prefix("__pty_m:") {
+        (true, rest)
+    } else if let Some(rest) = tag.strip_prefix("__pty_s:") {
+        (false, rest)
+    } else {
+        return None;
+    };
+    let hid = id_str.parse::<u64>().ok()?;
+    let pty = PTY_HANDLE_REGISTRY.lock().get(&hid).and_then(Weak::upgrade)?;
+    if is_master {
+        Some((pty.readable_master_bytes(), pty.is_slave_closed_eof()))
+    } else {
+        let peer_eof = pty.is_master_closed_eof();
+        let rd = if peer_eof {
+            pty.raw_slave_unread_bytes()
+        } else {
+            pty.readable_slave_bytes()
+        };
+        Some((rd, peer_eof))
+    }
+}
 
 /// 72-byte Darwin `x86_64` LP64 `struct termios` wire layout (`xnu/bsd/sys/termios.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +254,7 @@ struct PtyInner {
 
 /// Multi-instance Master/Slave Pseudo-Terminal & Console Line Discipline with full `termios`!
 pub struct PtyPair {
+    handle_id: u64,
     tty_index: u32,
     inner: IrqSpinLock<PtyInner>,
 }
@@ -246,14 +275,16 @@ impl PtyPair {
         xpixel: u16,
         ypixel: u16,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let handle_id = NEXT_PTY_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        let pair = Arc::new(Self {
+            handle_id,
             tty_index,
             inner: IrqSpinLock::new(PtyInner {
                 master_to_slave: VecDeque::with_capacity(1024),
                 slave_to_master: VecDeque::with_capacity(1024),
                 canon_line_buf: Vec::with_capacity(256),
                 termios: DarwinTermios::default(),
-                fg_pgid: 1,
+                fg_pgid: 0,
                 controlling_sid: None,
                 rows: rows.max(1),
                 cols: cols.max(1),
@@ -265,7 +296,44 @@ impl PtyPair {
                 slave_ever_opened: false,
                 pending_eof: 0,
             }),
-        })
+        });
+        {
+            let mut reg = PTY_HANDLE_REGISTRY.lock();
+            if reg.len() >= 128 {
+                reg.retain(|_, w| w.strong_count() > 0);
+            }
+            reg.insert(handle_id, Arc::downgrade(&pair));
+        }
+        pair
+    }
+
+    #[inline]
+    pub const fn pty_handle_id(&self) -> u64 {
+        self.handle_id
+    }
+
+    pub fn is_unused(&self) -> bool {
+        let g = self.inner.lock();
+        g.masters_open == 0 && g.slaves_open == 0
+    }
+
+    pub fn reset_for_reuse(&self) {
+        let mut g = self.inner.lock();
+        g.master_to_slave.clear();
+        g.slave_to_master.clear();
+        g.canon_line_buf.clear();
+        g.termios = DarwinTermios::default();
+        g.fg_pgid = 0;
+        g.controlling_sid = None;
+        g.rows = 25;
+        g.cols = 80;
+        g.xpixel = 0;
+        g.ypixel = 0;
+        g.masters_open = 0;
+        g.slaves_open = 0;
+        g.master_ever_opened = false;
+        g.slave_ever_opened = false;
+        g.pending_eof = 0;
     }
 
     pub fn add_master(&self) {
@@ -275,8 +343,20 @@ impl PtyPair {
     }
 
     pub fn remove_master(&self) {
+        let _ = self.remove_master_hup_pgid();
+    }
+
+    /// Decrements `masters_open` and returns `Some(fg_pgid)` when the last master closes
+    /// and a valid foreground process group (`fg_pgid > 1`) should receive `SIGHUP` + `SIGCONT`.
+    pub fn remove_master_hup_pgid(&self) -> Option<u32> {
         let mut g = self.inner.lock();
+        let was_open = g.masters_open > 0;
         g.masters_open = g.masters_open.saturating_sub(1);
+        if was_open && g.masters_open == 0 && g.fg_pgid > 1 {
+            Some(g.fg_pgid)
+        } else {
+            None
+        }
     }
 
     pub fn add_slave(&self) {
@@ -344,7 +424,9 @@ impl PtyPair {
                     }
                     g.slave_to_master.extend([b'\r', b'\n']);
                 }
-                generated_sigs.push((fg, SIGINT));
+                if fg > 1 {
+                    generated_sigs.push((fg, SIGINT));
+                }
                 continue;
             }
             if isig && cc_quit != POSIX_VDISABLE && b == cc_quit {
@@ -355,7 +437,9 @@ impl PtyPair {
                     }
                     g.slave_to_master.extend([b'\r', b'\n']);
                 }
-                generated_sigs.push((fg, SIGQUIT));
+                if fg > 1 {
+                    generated_sigs.push((fg, SIGQUIT));
+                }
                 continue;
             }
             if isig && cc_susp != POSIX_VDISABLE && b == cc_susp {
@@ -365,7 +449,9 @@ impl PtyPair {
                     }
                     g.slave_to_master.extend([b'\r', b'\n']);
                 }
-                generated_sigs.push((fg, SIGTSTP));
+                if fg > 1 {
+                    generated_sigs.push((fg, SIGTSTP));
+                }
                 continue;
             }
 
@@ -514,10 +600,14 @@ impl PtyPair {
         }
     }
 
+    pub fn raw_slave_unread_bytes(&self) -> usize {
+        self.inner.lock().master_to_slave.len()
+    }
+
     pub fn readable_slave_bytes(&self) -> usize {
         let g = self.inner.lock();
         let len = g.master_to_slave.len();
-        if len == 0 && g.pending_eof > 0 {
+        if len == 0 && g.pending_eof > 0 && !(g.master_ever_opened && g.masters_open == 0) {
             1
         } else {
             len
@@ -556,12 +646,15 @@ impl PtyPair {
         } else {
             g.ypixel
         };
-        let changed = new_rows != g.rows || new_cols != g.cols;
+        let changed = new_rows != g.rows
+            || new_cols != g.cols
+            || new_xpix != g.xpixel
+            || new_ypix != g.ypixel;
         g.rows = new_rows;
         g.cols = new_cols;
         g.xpixel = new_xpix;
         g.ypixel = new_ypix;
-        Ok(if changed && g.fg_pgid != 0 {
+        Ok(if changed && g.fg_pgid > 1 {
             Some(g.fg_pgid)
         } else {
             None

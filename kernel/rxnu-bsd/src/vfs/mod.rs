@@ -149,6 +149,7 @@ pub struct RamFs {
     hid_kbd_state: IrqSpinLock<tty_sshd::HidKeyboardState>,
     vt_capture: IrqSpinLock<Vec<u8>>,
     next_pty_index: AtomicU32,
+    pty_slots: IrqSpinLock<BTreeMap<u32, Arc<PtyPair>>>,
     pub default_hid: Arc<HidEventQueue>,
     pub net_stack: Arc<NetStack>,
     next_proc_slot: AtomicU64,
@@ -286,6 +287,7 @@ impl RamFs {
             hid_kbd_state: IrqSpinLock::new(tty_sshd::HidKeyboardState::default()),
             vt_capture: IrqSpinLock::new(Vec::new()),
             next_pty_index: AtomicU32::new(0),
+            pty_slots: IrqSpinLock::new(BTreeMap::new()),
             default_hid: hid,
             net_stack,
             next_proc_slot: AtomicU64::new(0),
@@ -324,15 +326,50 @@ impl RamFs {
         if idx == 0 {
             return Ok(VfsEntry::PtyMaster(Arc::clone(&self.default_pty)));
         }
-        if idx >= 64 {
-            return Err(Errno::Enospc);
+        if idx < 64 {
+            let pair = PtyPair::new_with_index(idx);
+            let slave_path = pair.slave_dev_path();
+            self.pty_slots.lock().insert(idx, Arc::clone(&pair));
+            self.files
+                .lock()
+                .insert(slave_path, VfsEntry::PtySlave(Arc::clone(&pair)));
+            return Ok(VfsEntry::PtyMaster(pair));
         }
-        let pair = PtyPair::new_with_index(idx);
-        let slave_path = pair.slave_dev_path();
-        self.files
-            .lock()
-            .insert(slave_path, VfsEntry::PtySlave(Arc::clone(&pair)));
-        Ok(VfsEntry::PtyMaster(pair))
+        let recycled = {
+            let mut pool = self.pty_slots.lock();
+            let mut found = None;
+            for slot in 1..64u32 {
+                if let Some(existing) = pool.get(&slot) {
+                    if existing.is_unused() {
+                        existing.reset_for_reuse();
+                        found = Some(Arc::clone(existing));
+                        break;
+                    }
+                } else {
+                    let created = PtyPair::new_with_index(slot);
+                    pool.insert(slot, Arc::clone(&created));
+                    found = Some(created);
+                    break;
+                }
+            }
+            found
+        };
+        if let Some(pair) = recycled {
+            let slave_path = pair.slave_dev_path();
+            self.files
+                .lock()
+                .insert(slave_path, VfsEntry::PtySlave(Arc::clone(&pair)));
+            return Ok(VfsEntry::PtyMaster(pair));
+        }
+        if self.default_pty.is_unused() {
+            self.default_pty.reset_for_reuse();
+            self.files.lock().insert(
+                String::from("/dev/ttys000"),
+                VfsEntry::PtySlave(Arc::clone(&self.default_pty)),
+            );
+            return Ok(VfsEntry::PtyMaster(Arc::clone(&self.default_pty)));
+        }
+        Err(Errno::Enospc)
     }
 
     pub fn register_kqueue_watcher(&self, kq: &Arc<KqueueInstance>) {

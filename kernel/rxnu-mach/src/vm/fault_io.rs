@@ -279,6 +279,71 @@ impl TaskVmSpace {
         Ok(())
     }
 
+    #[inline]
+    fn read_resident_chunk(
+        &self,
+        cur_va: u64,
+        page_va: u64,
+        page_off: usize,
+        is_hw: bool,
+        dst: &mut [u8],
+    ) -> Result<(), KernReturn> {
+        if is_hw {
+            self.pmap_mode
+                .copy_from_mapped_vaddr(cur_va, dst)
+                .map_err(|_| KernReturn::InvalidAddress)
+        } else {
+            match self.resident.get(&page_va) {
+                Some(ResidentPage::SimulatedPrivate(b)) => {
+                    dst.copy_from_slice(&b[page_off..page_off + dst.len()]);
+                    Ok(())
+                }
+                Some(ResidentPage::SimulatedShared { bytes, .. }) => {
+                    dst.copy_from_slice(&bytes[page_off..page_off + dst.len()]);
+                    Ok(())
+                }
+                Some(ResidentPage::SimulatedSharedRw(sp)) => {
+                    dst.copy_from_slice(&sp.lock()[page_off..page_off + dst.len()]);
+                    Ok(())
+                }
+                _ => Err(KernReturn::InvalidAddress),
+            }
+        }
+    }
+
+    /// Zero-heap-allocation 8-byte little-endian user read (`[0u8; 8]` stack buffer),
+    /// handling both single-page (`page_off <= PAGE_SIZE - 8`) and cross-page (`page_off > PAGE_SIZE - 8`) spans.
+    pub fn read_user_u64(&mut self, vaddr: u64) -> Result<u64, KernReturn> {
+        let end_va = vaddr.checked_add(8).ok_or(KernReturn::InvalidAddress)?;
+        if end_va > USER_CANONICAL_LIMIT {
+            return Err(KernReturn::InvalidAddress);
+        }
+        let page_va = vaddr & !0xFFFu64;
+        let page_off = (vaddr & 0xFFFu64) as usize;
+        let vma0 = self.find_vma_containing(page_va).ok_or(KernReturn::InvalidAddress)?;
+        if vma0.prot.is_none() || (!vma0.prot.readable && !vma0.prot.executable) {
+            return Err(KernReturn::ProtectionFailure);
+        }
+        let is_hw = self.uses_hardware_pmap();
+        let mut buf = [0u8; 8];
+        if page_off <= PAGE_SIZE - 8 {
+            self.ensure_page_resident(page_va, false)?;
+            self.read_resident_chunk(vaddr, page_va, page_off, is_hw, &mut buf)?;
+        } else {
+            let next_page_va = page_va + (PAGE_SIZE as u64);
+            let vma1 = self.find_vma_containing(next_page_va).ok_or(KernReturn::InvalidAddress)?;
+            if vma1.prot.is_none() || (!vma1.prot.readable && !vma1.prot.executable) {
+                return Err(KernReturn::ProtectionFailure);
+            }
+            let first_len = PAGE_SIZE - page_off;
+            self.ensure_page_resident(page_va, false)?;
+            self.read_resident_chunk(vaddr, page_va, page_off, is_hw, &mut buf[..first_len])?;
+            self.ensure_page_resident(next_page_va, false)?;
+            self.read_resident_chunk(next_page_va, next_page_va, 0, is_hw, &mut buf[first_len..])?;
+        }
+        Ok(u64::from_le_bytes(buf))
+    }
+
     /// Reads `len` bytes from user virtual space `[vaddr .. vaddr + len)`, transparently faulting
     /// any lazy `AnonymousZero` or `LazyFile` pages and spanning adjacent VMAs cleanly!
     pub fn read_user_bytes(&mut self, vaddr: u64, len: usize) -> Result<Vec<u8>, KernReturn> {
@@ -315,24 +380,7 @@ impl TaskVmSpace {
             let chunk = (len - copied).min(PAGE_SIZE - page_off);
 
             self.ensure_page_resident(page_va, false)?;
-            if is_hw {
-                self.pmap_mode
-                    .copy_from_mapped_vaddr(cur_va, &mut out[copied..copied + chunk])
-                    .map_err(|_| KernReturn::InvalidAddress)?;
-            } else {
-                match self.resident.get(&page_va) {
-                    Some(ResidentPage::SimulatedPrivate(buf)) => {
-                        out[copied..copied + chunk].copy_from_slice(&buf[page_off..page_off + chunk]);
-                    }
-                    Some(ResidentPage::SimulatedShared { bytes, .. }) => {
-                        out[copied..copied + chunk].copy_from_slice(&bytes[page_off..page_off + chunk]);
-                    }
-                    Some(ResidentPage::SimulatedSharedRw(sp)) => {
-                        out[copied..copied + chunk].copy_from_slice(&sp.lock()[page_off..page_off + chunk]);
-                    }
-                    _ => return Err(KernReturn::InvalidAddress),
-                }
-            }
+            self.read_resident_chunk(cur_va, page_va, page_off, is_hw, &mut out[copied..copied + chunk])?;
             copied += chunk;
         }
         Ok(out)
@@ -583,24 +631,60 @@ impl TaskVmSpace {
         Ok(child)
     }
 
+    fn clear_all_resident_pages_batched(&mut self) {
+        let mut min_va: Option<u64> = None;
+        let mut max_va: u64 = 0;
+        let page_vas: Vec<u64> = self.resident.keys().copied().collect();
+        for page_va in page_vas {
+            if let Some(entry) = self.resident.remove(&page_va) {
+                if self.release_resident_page_no_shootdown(page_va, entry) {
+                    min_va = Some(min_va.map_or(page_va, |m| m.min(page_va)));
+                    max_va = max_va.max(page_va);
+                }
+            }
+        }
+        if let Some(lo) = min_va {
+            let page_count = (((max_va - lo) / (PAGE_SIZE as u64)) + 1) as usize;
+            self.pmap_mode.shootdown_tlb_range(lo, page_count);
+        }
+    }
+
     /// Clears all user-space VMAs and PTE mappings in place for `execve` (`#59`),
     /// preserving the `TaskVmSpace` and its hardware `CR3` `UserPmap` root!
     pub fn reset_for_execve(&mut self) {
         self.vmas.clear();
-        let page_vas: Vec<u64> = self.resident.keys().copied().collect();
-        for page_va in page_vas {
-            if let Some(entry) = self.resident.remove(&page_va) {
-                self.release_resident_page_entry(page_va, entry);
-            }
-        }
+        self.clear_all_resident_pages_batched();
         self.next_vaddr = USER_TASK_VM_ALLOC_BASE;
         self.demand_faults_resolved = 0;
         self.cow_faults_resolved = 0;
         self.file_faults_resolved = 0;
     }
 
+    fn update_hw_pte_perms_no_shootdown(
+        &self,
+        page_va: u64,
+        phys_addr: u64,
+        prot_is_none: bool,
+        perms: PagePerms,
+    ) -> Result<bool, KernReturn> {
+        if prot_is_none {
+            Ok(self.pmap_mode.unmap_4k_no_shootdown(page_va).is_ok())
+        } else {
+            match self.pmap_mode.set_perms_4k_no_shootdown(page_va, perms) {
+                Ok(()) => Ok(true),
+                Err(HalError::NotMapped) => {
+                    self.pmap_mode
+                        .map_4k(page_va, phys_addr, perms)
+                        .map_err(|_| KernReturn::ProtectionFailure)?;
+                    Ok(false)
+                }
+                Err(_) => Err(KernReturn::ProtectionFailure),
+            }
+        }
+    }
+
     /// Updates hardware PTE & logical permissions of `[vaddr .. vaddr + align_up(size_bytes, 4096))` (`mprotect` `#74`),
-    /// splitting straddling VMAs at both boundaries and strictly enforcing `W^X`!
+    /// splitting straddling VMAs at both boundaries, enforcing `W^X`, and issuing at most 1 batched TLB shootdown!
     pub fn mprotect_region(
         &mut self,
         vaddr: u64,
@@ -631,62 +715,59 @@ impl TaskVmSpace {
         }
 
         let is_hw = self.uses_hardware_pmap();
+        let is_none = prot.is_none();
+        let ro_cow_perms = prot.to_readonly_cow_perms();
         let res_keys: Vec<u64> = self.resident.range(vaddr..end_va).map(|(&k, _)| k).collect();
+        let mut min_mod_va: Option<u64> = None;
+        let mut max_mod_va: u64 = 0;
         for page_va in res_keys {
-            if let Some(entry) = self.resident.get_mut(&page_va) {
-                match entry {
-                    ResidentPage::SharedHw { frame, cow_writable } => {
-                        *cow_writable = prot.writable;
-                        if is_hw {
-                            if prot.is_none() {
-                                let _ = self.pmap_mode.unmap_4k(page_va);
-                            } else {
-                                self.pmap_mode
-                                    .map_4k(page_va, frame.phys_addr(), prot.to_readonly_cow_perms())
-                                    .map_err(|_| KernReturn::ProtectionFailure)?;
-                            }
-                        }
-                    }
-                    ResidentPage::SimulatedShared { cow_writable, .. } => *cow_writable = prot.writable,
-                    ResidentPage::ExclusiveHw(frame) => {
-                        if is_hw {
-                            if prot.is_none() {
-                                let _ = self.pmap_mode.unmap_4k(page_va);
-                            } else {
-                                self.pmap_mode
-                                    .map_4k(page_va, frame.phys_addr(), new_perms)
-                                    .map_err(|_| KernReturn::ProtectionFailure)?;
-                            }
-                        }
-                    }
-                    ResidentPage::ExternalPhys { phys_addr, .. } => {
-                        if is_hw {
-                            if prot.is_none() {
-                                let _ = self.pmap_mode.unmap_4k(page_va);
-                            } else {
-                                self.pmap_mode
-                                    .map_4k(page_va, *phys_addr, new_perms)
-                                    .map_err(|_| KernReturn::ProtectionFailure)?;
-                            }
-                        }
-                    }
-                    ResidentPage::SimulatedPrivate(_) | ResidentPage::SimulatedSharedRw(_) => {}
+            let modified = match self.resident.get_mut(&page_va) {
+                Some(ResidentPage::SharedHw { frame, cow_writable }) => {
+                    *cow_writable = prot.writable;
+                    let pa = frame.phys_addr();
+                    is_hw && self.update_hw_pte_perms_no_shootdown(page_va, pa, is_none, ro_cow_perms)?
                 }
+                Some(ResidentPage::SimulatedShared { cow_writable, .. }) => {
+                    *cow_writable = prot.writable;
+                    false
+                }
+                Some(ResidentPage::ExclusiveHw(frame)) => {
+                    let pa = frame.phys_addr();
+                    is_hw && self.update_hw_pte_perms_no_shootdown(page_va, pa, is_none, new_perms)?
+                }
+                Some(ResidentPage::ExternalPhys { phys_addr, .. }) => {
+                    let pa = *phys_addr;
+                    is_hw && self.update_hw_pte_perms_no_shootdown(page_va, pa, is_none, new_perms)?
+                }
+                _ => false,
+            };
+            if modified {
+                min_mod_va = Some(min_mod_va.map_or(page_va, |m| m.min(page_va)));
+                max_mod_va = max_mod_va.max(page_va);
             }
         }
+        if let Some(min_va) = min_mod_va {
+            let page_count = (((max_mod_va - min_va) / (PAGE_SIZE as u64)) + 1) as usize;
+            self.pmap_mode.shootdown_tlb_range(min_va, page_count);
+        }
         Ok(())
+    }
+
+    #[inline]
+    pub fn protect_range(
+        &mut self,
+        vaddr: u64,
+        size_bytes: usize,
+        prot: VmProt,
+    ) -> Result<(), KernReturn> {
+        self.mprotect_region(vaddr, size_bytes, prot)
     }
 }
 
 impl Drop for TaskVmSpace {
     fn drop(&mut self) {
         self.vmas.clear();
-        let page_vas: Vec<u64> = self.resident.keys().copied().collect();
-        for page_va in page_vas {
-            if let Some(entry) = self.resident.remove(&page_va) {
-                self.release_resident_page_entry(page_va, entry);
-            }
-        }
+        self.clear_all_resident_pages_batched();
     }
 }
 

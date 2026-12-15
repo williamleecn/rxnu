@@ -355,13 +355,17 @@ impl TaskVmSpace {
         );
     }
 
-    fn release_resident_page_entry(&self, page_va: u64, entry: ResidentPage) {
-        if self.uses_hardware_pmap() {
-            let _ = self.pmap_mode.unmap_4k(page_va);
-        }
+    pub(super) fn release_resident_page_no_shootdown(
+        &self,
+        page_va: u64,
+        entry: ResidentPage,
+    ) -> bool {
+        let unmapped =
+            self.uses_hardware_pmap() && self.pmap_mode.unmap_4k_no_shootdown(page_va).is_ok();
         if let ResidentPage::ExclusiveHw(frame) = entry {
             dealloc_frame(frame);
         }
+        unmapped
     }
 
     /// Unmaps `[vaddr .. vaddr + align_up(size_bytes, 4096))`, splitting any straddling VMAs at both
@@ -381,24 +385,25 @@ impl TaskVmSpace {
         self.split_vma_at(vaddr);
         self.split_vma_at(end_va);
 
-        let vma_keys: Vec<u64> = self
-            .vmas
-            .range(vaddr..end_va)
-            .map(|(&k, _)| k)
-            .collect();
+        let vma_keys: Vec<u64> = self.vmas.range(vaddr..end_va).map(|(&k, _)| k).collect();
         for k in vma_keys {
             self.vmas.remove(&k);
         }
 
-        let res_keys: Vec<u64> = self
-            .resident
-            .range(vaddr..end_va)
-            .map(|(&k, _)| k)
-            .collect();
+        let res_keys: Vec<u64> = self.resident.range(vaddr..end_va).map(|(&k, _)| k).collect();
+        let mut min_unmapped_va: Option<u64> = None;
+        let mut max_unmapped_va: u64 = 0;
         for page_va in res_keys {
             if let Some(entry) = self.resident.remove(&page_va) {
-                self.release_resident_page_entry(page_va, entry);
+                if self.release_resident_page_no_shootdown(page_va, entry) {
+                    min_unmapped_va = Some(min_unmapped_va.map_or(page_va, |m| m.min(page_va)));
+                    max_unmapped_va = max_unmapped_va.max(page_va);
+                }
             }
+        }
+        if let Some(min_va) = min_unmapped_va {
+            let page_count = (((max_unmapped_va - min_va) / (PAGE_SIZE as u64)) + 1) as usize;
+            self.pmap_mode.shootdown_tlb_range(min_va, page_count);
         }
         Ok(())
     }

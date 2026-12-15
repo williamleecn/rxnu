@@ -2,7 +2,266 @@
 
 use super::*;
 
+pub(crate) struct KeventEvalOutcome {
+    pub out_count: i64,
+    pub wait_ns: Option<u64>,
+    pub earliest_timer_dl_ns: Option<u64>,
+}
+
 impl XnuSyscallRouter {
+    pub(crate) fn evaluate_kevent_once(
+        &self,
+        proc: &Arc<BsdProcess>,
+        frame: &SyscallFrame,
+        apply_changes: bool,
+    ) -> BsdResult<KeventEvalOutcome> {
+        pump_hw_network_io();
+        let kq_fd = frame.arg0_rdi as i32;
+        let ch_ptr = frame.arg1_rsi;
+        let raw_nchanges = frame.arg2_rdx as i32;
+        let ev_ptr = frame.arg3_r10;
+        let raw_nevents = frame.arg4_r8 as i32;
+        let timeout_va = frame.arg5_r9;
+        if raw_nchanges < 0 || raw_nevents < 0 {
+            return Err(Errno::Einval);
+        }
+        let nchanges = if apply_changes {
+            (raw_nchanges as usize).min(64)
+        } else {
+            0
+        };
+        let nevents = if ev_ptr == 0 || raw_nevents <= 0 {
+            0
+        } else {
+            (raw_nevents as usize).min(64)
+        };
+
+        let kq = proc.fds.lock().get_kqueue(kq_fd)?;
+        let raw_wait_ns = if timeout_va == 0 {
+            None
+        } else {
+            let tb = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(timeout_va, 16)
+                .map_err(Errno::from_kern_return)?;
+            let tv_sec = i64::from_le_bytes(tb[0..8].try_into().unwrap());
+            let tv_nsec = i64::from_le_bytes(tb[8..16].try_into().unwrap());
+            if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+                return Err(Errno::Einval);
+            }
+            Some(
+                (tv_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(tv_nsec as u64),
+            )
+        };
+
+        let mut changes = Vec::with_capacity(nchanges);
+        if ch_ptr != 0 && nchanges > 0 {
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(ch_ptr, nchanges * KeventWire::SIZE)
+                .map_err(Errno::from_kern_return)?;
+            for chunk in raw.chunks_exact(KeventWire::SIZE) {
+                changes.push(KeventWire::decode(chunk)?);
+            }
+        }
+        let mut ready = {
+            let fds_guard = proc.fds.lock();
+            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
+            kq.process_kevent_with_vnode(
+                &proc.task.ipc.lock(),
+                Some(&poll_cb),
+                Some(&vnode_cb),
+                &changes,
+                nevents,
+            )
+        };
+        let mut late_proc = false;
+        for c in &changes {
+            if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0
+                && (c.flags & crate::kqueue::EV_DELETE) == 0
+                && c.filter == crate::kqueue::EVFILT_PROC
+            {
+                if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
+                    kq.notify_proc_exit(c.ident as u32, ws);
+                    late_proc = true;
+                }
+            }
+        }
+        if late_proc && ready.len() < nevents {
+            let fds_guard = proc.fds.lock();
+            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
+            ready.extend(kq.process_kevent_with_vnode(
+                &proc.task.ipc.lock(),
+                Some(&poll_cb),
+                Some(&vnode_cb),
+                &[],
+                nevents - ready.len(),
+            ));
+        }
+        if ev_ptr != 0 && !ready.is_empty() {
+            let mut out_bytes = Vec::with_capacity(ready.len() * KeventWire::SIZE);
+            for ev in &ready {
+                ev.encode(&mut out_bytes);
+            }
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(ev_ptr, &out_bytes)
+                .map_err(Errno::from_kern_return)?;
+        }
+        let wait_ns = if !ready.is_empty() || nevents == 0 {
+            Some(0)
+        } else {
+            raw_wait_ns
+        };
+        Ok(KeventEvalOutcome {
+            out_count: ready.len() as i64,
+            wait_ns,
+            earliest_timer_dl_ns: kq.earliest_timer_deadline_ns(),
+        })
+    }
+
+    pub(crate) fn evaluate_kevent64_once(
+        &self,
+        proc: &Arc<BsdProcess>,
+        frame: &SyscallFrame,
+        apply_changes: bool,
+    ) -> BsdResult<KeventEvalOutcome> {
+        pump_hw_network_io();
+        let kq_fd = frame.arg0_rdi as i32;
+        let ch_ptr = frame.arg1_rsi;
+        let raw_nchanges = frame.arg2_rdx as i32;
+        let ev_ptr = frame.arg3_r10;
+        let raw_nevents = frame.arg4_r8 as i32;
+        let kevent64_flags = frame.arg5_r9 as u32;
+        if raw_nchanges < 0 || raw_nevents < 0 {
+            return Err(Errno::Einval);
+        }
+        let nchanges = if apply_changes {
+            (raw_nchanges as usize).min(64)
+        } else {
+            0
+        };
+        let nevents = if ev_ptr == 0 || raw_nevents <= 0 || (kevent64_flags & 0x0002) != 0 {
+            0
+        } else {
+            (raw_nevents as usize).min(64)
+        };
+
+        let raw_wait_ns: Option<u64> = if (kevent64_flags & 0x0001) != 0 {
+            Some(0)
+        } else {
+            let ts_ptr = proc
+                .task
+                .vm
+                .lock()
+                .read_user_u64(frame.user_rsp.wrapping_add(8))
+                .unwrap_or(0);
+            if ts_ptr == 0 {
+                None
+            } else {
+                let ts_raw = proc
+                    .task
+                    .vm
+                    .lock()
+                    .read_user_bytes(ts_ptr, 16)
+                    .map_err(Errno::from_kern_return)?;
+                let tv_sec = i64::from_le_bytes(ts_raw[0..8].try_into().unwrap());
+                let tv_nsec = i64::from_le_bytes(ts_raw[8..16].try_into().unwrap());
+                if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+                    return Err(Errno::Einval);
+                }
+                Some(
+                    (tv_sec as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(tv_nsec as u64),
+                )
+            }
+        };
+        let kq = if kq_fd == -1 || (kevent64_flags & 0x0020) != 0 {
+            Arc::clone(&proc.workq_kqueue.lock())
+        } else {
+            proc.fds.lock().get_kqueue(kq_fd)?
+        };
+        let mut changes = Vec::with_capacity(nchanges);
+        if ch_ptr != 0 && nchanges > 0 {
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(ch_ptr, nchanges * Kevent64Wire::SIZE)
+                .map_err(Errno::from_kern_return)?;
+            for chunk in raw.chunks_exact(Kevent64Wire::SIZE) {
+                changes.push(Kevent64Wire::decode(chunk)?);
+            }
+        }
+        let mut ready = {
+            let fds_guard = proc.fds.lock();
+            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
+            kq.process_kevent64_with_vnode(
+                &proc.task.ipc.lock(),
+                Some(&poll_cb),
+                Some(&vnode_cb),
+                &changes,
+                nevents,
+            )
+        };
+        let mut late_proc = false;
+        for c in &changes {
+            if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0
+                && (c.flags & crate::kqueue::EV_DELETE) == 0
+                && c.filter == crate::kqueue::EVFILT_PROC
+            {
+                if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
+                    kq.notify_proc_exit(c.ident as u32, ws);
+                    late_proc = true;
+                }
+            }
+        }
+        if late_proc && ready.len() < nevents {
+            let fds_guard = proc.fds.lock();
+            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
+            ready.extend(kq.process_kevent64_with_vnode(
+                &proc.task.ipc.lock(),
+                Some(&poll_cb),
+                Some(&vnode_cb),
+                &[],
+                nevents - ready.len(),
+            ));
+        }
+        if ev_ptr != 0 && !ready.is_empty() {
+            let mut out_bytes = Vec::with_capacity(ready.len() * Kevent64Wire::SIZE);
+            for ev in &ready {
+                ev.encode(&mut out_bytes);
+            }
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(ev_ptr, &out_bytes)
+                .map_err(Errno::from_kern_return)?;
+        }
+        let wait_ns = if !ready.is_empty() || nevents == 0 || (kevent64_flags & 0x0003) != 0 {
+            Some(0)
+        } else {
+            raw_wait_ns
+        };
+        Ok(KeventEvalOutcome {
+            out_count: ready.len() as i64,
+            wait_ns,
+            earliest_timer_dl_ns: kq.earliest_timer_deadline_ns(),
+        })
+    }
+
     pub(super) fn try_handle_kq_sig_syscall(
         &self,
         proc: &Arc<BsdProcess>,
@@ -150,13 +409,11 @@ impl XnuSyscallRouter {
                 }
                 SYS_GUARDED_KQUEUE_NP => {
                     let guard_id = if frame.arg0_rdi != 0 {
-                        let gb = proc
-                            .task
+                        proc.task
                             .vm
                             .lock()
-                            .read_user_bytes(frame.arg0_rdi, 8)
-                            .map_err(Errno::from_kern_return)?;
-                        u64::from_le_bytes(gb.try_into().unwrap())
+                            .read_user_u64(frame.arg0_rdi)
+                            .map_err(Errno::from_kern_return)?
                     } else {
                         0
                     };
@@ -168,264 +425,55 @@ impl XnuSyscallRouter {
                     Ok(fd as i64)
                 }
 
-                SYS_KEVENT => {
-                    pump_hw_network_io();
-                    let kq_fd = frame.arg0_rdi as i32;
-                    let ch_ptr = frame.arg1_rsi;
-                    let nchanges = (frame.arg2_rdx as usize).min(64);
-                    let ev_ptr = frame.arg3_r10;
-                    let nevents = if ev_ptr == 0 {
-                        0
+                SYS_KEVENT | SYS_KEVENT64 => {
+                    let is_64 = num == SYS_KEVENT64;
+                    let mut out = if is_64 {
+                        self.evaluate_kevent64_once(proc, frame, true)?
                     } else {
-                        (frame.arg4_r8 as usize).min(64)
+                        self.evaluate_kevent_once(proc, frame, true)?
                     };
-                    let timeout_va = frame.arg5_r9;
-
-                    let kq = proc.fds.lock().get_kqueue(kq_fd)?;
-                    let mut changes = Vec::with_capacity(nchanges);
-                    if ch_ptr != 0 && nchanges > 0 {
-                        let raw = proc
-                            .task
-                            .vm
-                            .lock()
-                            .read_user_bytes(ch_ptr, nchanges * KeventWire::SIZE)
-                            .map_err(Errno::from_kern_return)?;
-                        for chunk in raw.chunks_exact(KeventWire::SIZE) {
-                            changes.push(KeventWire::decode(chunk)?);
-                        }
-                    }
-                    let mut ready = {
-                        let fds_guard = proc.fds.lock();
-                        let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                        let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-                        kq.process_kevent_with_vnode(
-                            &proc.task.ipc.lock(),
-                            Some(&poll_cb),
-                            Some(&vnode_cb),
-                            &changes,
-                            nevents,
-                        )
-                    };
-                    let mut late_proc = false;
-                    for c in &changes {
-                        if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0 && (c.flags & crate::kqueue::EV_DELETE) == 0 && c.filter == crate::kqueue::EVFILT_PROC {
-                            if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
-                                kq.notify_proc_exit(c.ident as u32, ws);
-                                late_proc = true;
-                            }
-                        }
-                    }
-                    if late_proc && ready.len() < nevents {
-                        let fds_guard = proc.fds.lock();
-                        let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                        let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-                        ready.extend(kq.process_kevent_with_vnode(&proc.task.ipc.lock(), Some(&poll_cb), Some(&vnode_cb), &[], nevents - ready.len()));
-                    }
-                    if ready.is_empty() && nevents > 0 {
-                        let deadline_opt = if timeout_va == 0 {
-                            Some(
-                                kq.earliest_timer_deadline_ns()
-                                    .unwrap_or_else(|| monotonic_ns().saturating_add(250_000_000)),
-                            )
-                        } else {
-                            let tb = proc
-                                .task
-                                .vm
-                                .lock()
-                                .read_user_bytes(timeout_va, 16)
-                                .map_err(Errno::from_kern_return)?;
-                            let s = i64::from_le_bytes(tb[0..8].try_into().unwrap()).max(0) as u64;
-                            let ns = i64::from_le_bytes(tb[8..16].try_into().unwrap()).max(0) as u64;
-                            let wait_ns = s.saturating_mul(1_000_000_000).saturating_add(ns);
-                            if wait_ns == 0 {
-                                None
-                            } else {
-                                Some(monotonic_ns().saturating_add(wait_ns))
-                            }
+                    if out.out_count == 0
+                        && out.wait_ns != Some(0)
+                        && !crate::sched::is_multi_task_preempt_active()
+                    {
+                        let start_ns = monotonic_ns();
+                        let deadline_opt = match out.wait_ns {
+                            Some(w) => Some(start_ns.saturating_add(w)),
+                            None if !is_64 => Some(
+                                out.earliest_timer_dl_ns
+                                    .unwrap_or_else(|| start_ns.saturating_add(250_000_000)),
+                            ),
+                            None => None,
                         };
                         if let Some(deadline) = deadline_opt {
-                            if !crate::sched::is_multi_task_preempt_active() {
-                                while monotonic_ns() < deadline {
-                                    pump_hw_network_io();
-                                    if proc.signals.lock().has_deliverable_signal() {
-                                        return Err(Errno::Eintr);
-                                    }
-                                    {
-                                        let fds_guard = proc.fds.lock();
-                                        let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                                        let vnode_cb =
-                                            |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-                                        ready = kq.process_kevent_with_vnode(
-                                            &proc.task.ipc.lock(),
-                                            Some(&poll_cb),
-                                            Some(&vnode_cb),
-                                            &[],
-                                            nevents,
-                                        );
-                                    }
-                                    if !ready.is_empty() {
-                                        break;
-                                    }
-                                    rxnu_hal::arch::wait_for_interrupt_once();
+                            let mut stagnant_spins = 0u32;
+                            while {
+                                let cur_ns = monotonic_ns();
+                                if cur_ns == start_ns {
+                                    stagnant_spins += 1;
+                                    stagnant_spins < 8
+                                } else {
+                                    cur_ns < deadline
                                 }
-                            }
-                        }
-                    }
-                    if ev_ptr != 0 && !ready.is_empty() {
-                        let mut out_bytes = Vec::with_capacity(ready.len() * KeventWire::SIZE);
-                        for ev in &ready {
-                            ev.encode(&mut out_bytes);
-                        }
-                        proc.task
-                            .vm
-                            .lock()
-                            .write_user_bytes(ev_ptr, &out_bytes)
-                            .map_err(Errno::from_kern_return)?;
-                    }
-                    Ok(ready.len() as i64)
-                }
-
-                SYS_KEVENT64 => {
-                    pump_hw_network_io();
-                    let kq_fd = frame.arg0_rdi as i32;
-                    let ch_ptr = frame.arg1_rsi;
-                    let nchanges = (frame.arg2_rdx as usize).min(64);
-                    let ev_ptr = frame.arg3_r10;
-                    let kevent64_flags = frame.arg5_r9 as u32;
-                    let nevents = if ev_ptr == 0 || (kevent64_flags & 0x0002) != 0 {
-                        0
-                    } else {
-                        (frame.arg4_r8 as usize).min(64)
-                    };
-
-                    let timeout_wait_ns: Option<u64> = if (kevent64_flags & 0x0001) != 0 {
-                        Some(0)
-                    } else {
-                        let ts_ptr = proc
-                            .task
-                            .vm
-                            .lock()
-                            .read_user_bytes(frame.user_rsp.wrapping_add(8), 8)
-                            .ok()
-                            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-                            .unwrap_or(0);
-                        if ts_ptr == 0 {
-                            None
-                        } else {
-                            let ts_raw = proc
-                                .task
-                                .vm
-                                .lock()
-                                .read_user_bytes(ts_ptr, 16)
-                                .map_err(Errno::from_kern_return)?;
-                            let tv_sec = i64::from_le_bytes(ts_raw[0..8].try_into().unwrap());
-                            let tv_nsec = i64::from_le_bytes(ts_raw[8..16].try_into().unwrap());
-                            if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
-                                return Err(Errno::Einval);
-                            }
-                            Some(
-                                (tv_sec as u64)
-                                    .saturating_mul(1_000_000_000)
-                                    .saturating_add(tv_nsec as u64),
-                            )
-                        }
-                    };
-                    let kq = if kq_fd == -1 || (kevent64_flags & 0x0020) != 0 {
-                        Arc::clone(&proc.workq_kqueue.lock())
-                    } else {
-                        proc.fds.lock().get_kqueue(kq_fd)?
-                    };
-                    let mut changes = Vec::with_capacity(nchanges);
-                    if ch_ptr != 0 && nchanges > 0 {
-                        let raw = proc
-                            .task
-                            .vm
-                            .lock()
-                            .read_user_bytes(ch_ptr, nchanges * Kevent64Wire::SIZE)
-                            .map_err(Errno::from_kern_return)?;
-                        for chunk in raw.chunks_exact(Kevent64Wire::SIZE) {
-                            changes.push(Kevent64Wire::decode(chunk)?);
-                        }
-                    }
-
-                    let mut ready = {
-                        let fds_guard = proc.fds.lock();
-                        let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                        let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-                        kq.process_kevent64_with_vnode(
-                            &proc.task.ipc.lock(),
-                            Some(&poll_cb),
-                            Some(&vnode_cb),
-                            &changes,
-                            nevents,
-                        )
-                    };
-                    let mut late_proc = false;
-                    for c in &changes {
-                        if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0 && (c.flags & crate::kqueue::EV_DELETE) == 0 && c.filter == crate::kqueue::EVFILT_PROC {
-                            if let Some(ws) = proc.vfs.peek_exited_or_missing_proc_wstatus(c.ident as u32) {
-                                kq.notify_proc_exit(c.ident as u32, ws);
-                                late_proc = true;
-                            }
-                        }
-                    }
-                    if late_proc && ready.len() < nevents {
-                        let fds_guard = proc.fds.lock();
-                        let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                        let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-                        ready.extend(kq.process_kevent64_with_vnode(&proc.task.ipc.lock(), Some(&poll_cb), Some(&vnode_cb), &[], nevents - ready.len()));
-                    }
-                    if ready.is_empty() && nevents > 0 && (kevent64_flags & 0x0003) == 0 {
-                        if let Some(wait_ns) = timeout_wait_ns {
-                            if wait_ns > 0 && !crate::sched::is_multi_task_preempt_active() {
-                                let start_ns = monotonic_ns();
-                                let deadline = start_ns.saturating_add(wait_ns);
-                                let mut stagnant_spins = 0u32;
-                                while {
-                                    let cur_ns = monotonic_ns();
-                                    if cur_ns == start_ns {
-                                        stagnant_spins += 1;
-                                        stagnant_spins < 8
-                                    } else {
-                                        cur_ns < deadline
-                                    }
-                                } {
-                                    pump_hw_network_io();
-                                    let _ = proc.vfs.poll_console_serial_rx();
-                                    if proc.signals.lock().has_deliverable_signal() {
-                                        return Err(Errno::Eintr);
-                                    }
-                                    {
-                                        let fds_guard = proc.fds.lock();
-                                        let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                                        ready = kq.process_kevent64_with_vnode(
-                                            &proc.task.ipc.lock(),
-                                            Some(&poll_cb),
-                                            None,
-                                            &[],
-                                            nevents,
-                                        );
-                                    }
-                                    if !ready.is_empty() {
-                                        break;
-                                    }
-                                    rxnu_hal::arch::wait_for_interrupt_once();
+                            } {
+                                pump_hw_network_io();
+                                let _ = proc.vfs.poll_console_serial_rx();
+                                if proc.signals.lock().has_deliverable_signal() {
+                                    return Err(Errno::Eintr);
                                 }
+                                out = if is_64 {
+                                    self.evaluate_kevent64_once(proc, frame, false)?
+                                } else {
+                                    self.evaluate_kevent_once(proc, frame, false)?
+                                };
+                                if out.out_count > 0 {
+                                    break;
+                                }
+                                rxnu_hal::arch::wait_for_interrupt_once();
                             }
                         }
                     }
-                    if ev_ptr != 0 && !ready.is_empty() {
-                        let mut out_bytes = Vec::with_capacity(ready.len() * Kevent64Wire::SIZE);
-                        for ev in &ready {
-                            ev.encode(&mut out_bytes);
-                        }
-                        proc.task
-                            .vm
-                            .lock()
-                            .write_user_bytes(ev_ptr, &out_bytes)
-                            .map_err(Errno::from_kern_return)?;
-                    }
-                    Ok(ready.len() as i64)
+                    Ok(out.out_count)
                 }
 
                 SYS_KEVENT_QOS | SYS_KEVENT_ID => {
@@ -436,16 +484,9 @@ impl XnuSyscallRouter {
                     let data_out_va = frame.arg5_r9;
                     let (data_avail_ptr, mut data_avail_rem, kevent_flags) = {
                         let mut vm = proc.task.vm.lock();
-                        let da_ptr = vm
-                            .read_user_bytes(frame.user_rsp.wrapping_add(8), 8)
-                            .ok()
-                            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-                            .unwrap_or(0);
+                        let da_ptr = vm.read_user_u64(frame.user_rsp.wrapping_add(8)).unwrap_or(0);
                         let da_val = if da_ptr != 0 {
-                            vm.read_user_bytes(da_ptr, 8)
-                                .ok()
-                                .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)
-                                .unwrap_or(0)
+                            vm.read_user_u64(da_ptr).unwrap_or(0) as usize
                         } else {
                             0
                         };
@@ -504,12 +545,7 @@ impl XnuSyscallRouter {
                     }
 
                     let vm_read_cb = |uaddr: u64| -> Option<u64> {
-                        proc.task
-                            .vm
-                            .lock()
-                            .read_user_bytes(uaddr, 8)
-                            .ok()
-                            .and_then(|b| b.try_into().ok().map(u64::from_le_bytes))
+                        proc.task.vm.lock().read_user_u64(uaddr).ok()
                     };
                     let mut ready = {
                         let fds_guard = proc.fds.lock();

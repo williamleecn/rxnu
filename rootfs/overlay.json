@@ -6,7 +6,8 @@
     "/private/var/root/.ssh": "0700",
     "/System/Library/xpc/launchd.plist": "0644",
     "/System/Library/xpc/extensions.plist": "0644",
-    "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents/MacOS/KeyRecoveryAssistant": "0755"
+    "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents/MacOS/KeyRecoveryAssistant": "0755",
+    "/System/Library/LaunchDaemons/com.apple.sysmond.plist": "0644"
   },
   "eager_prefixes": [
     "/private/",
@@ -32,6 +33,8 @@
       "/private/var/protected/trustd/private",
       "/private/var/Keychains",
       "/private/etc",
+      "/private/etc/security",
+      "/private/etc/pam.d",
       "/private/etc/ssh",
       "/Library",
       "/Library/LaunchDaemons",
@@ -132,7 +135,8 @@
         "com.apple.bsd.dirhelper.plist",
         "com.apple.cfprefsd.xpc.daemon.plist",
         "com.apple.diskmanagementstartup.plist",
-        "com.apple.storagekitd.plist"
+        "com.apple.storagekitd.plist",
+        "com.apple.sysmond.plist"
       ],
       "/System/Library/LaunchAgents": []
     },
@@ -173,7 +177,8 @@
         "com.apple.SystemConfiguration.configd.plist",
         "com.apple.fontd.plist",
         "com.apple.MobileFileIntegrity.plist",
-        "com.apple.systemkeychain.plist"
+        "com.apple.systemkeychain.plist",
+        "com.apple.sysmond.plist"
       ],
       "/System/Library/LaunchAgents": [
         "com.apple.recoveryos_agent.plist",

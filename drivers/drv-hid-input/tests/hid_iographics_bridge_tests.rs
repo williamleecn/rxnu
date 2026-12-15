@@ -16,7 +16,7 @@ use drv_iographics::{
     EV_GLOBALS_OFF_EVENT_FLAGS, EV_GLOBALS_OFF_EVENT_HEAD, EV_GLOBALS_OFF_EVENT_TAIL,
     EV_GLOBALS_OFF_TOTAL_ENQUEUED, EV_GLOBALS_PAGES, K_IOHID_EVENT_NOTIFY_ID,
     K_IOHID_GLOBAL_MEMORY, K_IOHID_USER_CONNECT_TYPE, NX_FLAGSCHANGED, NX_KEYDOWN,
-    NX_LMOUSEDRAGGED, NX_LMOUSEDOWN, NX_MOUSEMOVED, NX_SHIFTMASK,
+    NX_DEVICELSHIFTKEYMASK, NX_LMOUSEDRAGGED, NX_LMOUSEDOWN, NX_MOUSEMOVED, NX_SHIFTMASK,
 };
 use rio_kit::IoRegistry;
 use rxnu_hal::executor::KernelExecutor;
@@ -167,14 +167,15 @@ fn test_hid_queue_attach_syncs_bounds_and_delivers_dual_hid0_and_evglobals_with_
     let raw = hid_svc.snapshot_ev_globals_bytes();
     assert_eq!(read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_HEAD), 0);
     assert_eq!(read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_TAIL), 6);
-    assert_eq!(read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_FLAGS), NX_SHIFTMASK);
+    let expected_lshift = NX_SHIFTMASK | NX_DEVICELSHIFTKEYMASK;
+    assert_eq!(read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_FLAGS), expected_lshift);
     assert_eq!(read_u64_le(&raw, EV_GLOBALS_OFF_TOTAL_ENQUEUED), 6);
 
     let e0 = hid_svc.read_ring_event(0).unwrap();
-    assert_eq!((e0.ev_type, e0.flags, e0.timestamp_ns), (NX_FLAGSCHANGED, NX_SHIFTMASK, wires[0].timestamp_ns));
+    assert_eq!((e0.ev_type, e0.flags, e0.timestamp_ns), (NX_FLAGSCHANGED, expected_lshift, wires[0].timestamp_ns));
 
     let e1 = hid_svc.read_ring_event(1).unwrap();
-    assert_eq!((e1.ev_type, e1.data0, e1.flags, e1.timestamp_ns), (NX_KEYDOWN, 0x00, NX_SHIFTMASK, wires[1].timestamp_ns));
+    assert_eq!((e1.ev_type, e1.data0, e1.flags, e1.timestamp_ns), (NX_KEYDOWN, 1 | ((b'A' as u64) << 48), expected_lshift, wires[1].timestamp_ns));
 
     let e2 = hid_svc.read_ring_event(2).unwrap();
     assert_eq!(e2.ev_type, NX_MOUSEMOVED);

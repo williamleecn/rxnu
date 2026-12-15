@@ -315,22 +315,18 @@ pub(crate) fn bsp_preempt_supervisor_loop(lapic_initial_count: u32) -> Result<i6
     AP_PREEMPT_SESSION_ACTIVE.store(true, Ordering::SeqCst);
 
     loop {
-        let mut vfs_opt = None;
-        let step = {
+        pump_hw_network_io();
+        let (vfs_opt, step) = {
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
             let Some(sched) = g.as_mut() else {
                 break;
             };
-            pump_hw_network_io();
-            if let Some(first) = sched.tasks.first() {
-                let _ = first.proc.vfs.poll_console_serial_rx();
-                vfs_opt = Some(Arc::clone(&first.proc.vfs));
-            }
+            let vfs_opt = sched.tasks.first().map(|t| Arc::clone(&t.proc.vfs));
             sched.wake_expired_sleepers(monotonic_ns());
             let _ = sched.pump_all_workqueues();
             sched.prune_inactive_exited_tasks();
 
-            if let Some((ctx, rem_ready)) = sched.claim_ready_task_for_cpu(0) {
+            let next_step = if let Some((ctx, rem_ready)) = sched.claim_ready_task_for_cpu(0) {
                 Some(Ok((ctx, rem_ready)))
             } else {
                 set_cpu_active_task_idx(0, IDLE_TASK_IDX);
@@ -350,8 +346,12 @@ pub(crate) fn bsp_preempt_supervisor_loop(lapic_initial_count: u32) -> Result<i6
                     }
                     Some(Err(false))
                 }
-            }
+            };
+            (vfs_opt, next_step)
         };
+        if let Some(ref vfs) = vfs_opt {
+            let _ = vfs.poll_console_serial_rx();
+        }
 
         match step {
             Some(Ok((ctx, rem_ready))) => {

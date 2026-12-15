@@ -338,6 +338,9 @@ pub const NX_EQ_OFF_SERVICE_ID: usize = 36;
 pub const NX_EQ_OFF_EXT_PID: usize = 44;
 pub const NX_EQ_OFF_DATA0: usize = 48;
 pub const NX_EQ_OFF_DATA1: usize = 56;
+pub const NX_EQ_OFF_KEYBOARD_TYPE: usize = 64;
+pub const NX_EQ_OFF_UNI_CHAR: usize = 80;
+pub const NX_EQ_MAX_UNI_CHARS: usize = 8;
 
 pub const NX_NULLEVENT: u32 = 0;
 pub const NX_LMOUSEDOWN: u32 = 1;
@@ -353,6 +356,16 @@ pub const NX_FLAGSCHANGED: u32 = 12;
 pub const NX_SYSDEFINED: u32 = 14;
 pub const NX_SCROLLWHEEL: u32 = 22;
 
+pub const NX_DEVICELCTLKEYMASK: u32 = 0x0000_0001;
+pub const NX_DEVICELSHIFTKEYMASK: u32 = 0x0000_0002;
+pub const NX_DEVICERSHIFTKEYMASK: u32 = 0x0000_0004;
+pub const NX_DEVICELCMDKEYMASK: u32 = 0x0000_0008;
+pub const NX_DEVICERCMDKEYMASK: u32 = 0x0000_0010;
+pub const NX_DEVICELALTKEYMASK: u32 = 0x0000_0020;
+pub const NX_DEVICERALTKEYMASK: u32 = 0x0000_0040;
+pub const NX_NONCOALSESCEDMASK: u32 = 0x0000_0100;
+pub const NX_DEVICERCTLKEYMASK: u32 = 0x0000_2000;
+
 pub const NX_ALPHASHIFTMASK: u32 = 0x0001_0000;
 pub const NX_SHIFTMASK: u32 = 0x0002_0000;
 pub const NX_CONTROLMASK: u32 = 0x0004_0000;
@@ -360,6 +373,11 @@ pub const NX_ALTERNATEMASK: u32 = 0x0008_0000;
 pub const NX_COMMANDMASK: u32 = 0x0010_0000;
 pub const NX_NUMERICPADMASK: u32 = 0x0020_0000;
 pub const NX_SECONDARYFNMASK: u32 = 0x0080_0000;
+
+pub const K_KEYBOARD_ANSI: u32 = 40;
+pub const K_IOHID_SET_CURSOR_POSITION: u32 = 1;
+pub const K_IOHID_SET_GLOBAL_EVENT_FLAGS: u32 = 2;
+pub const IOHID_POST_EVENT_DATA_SIZE: usize = 72;
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;

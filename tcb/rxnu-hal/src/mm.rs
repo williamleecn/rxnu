@@ -463,6 +463,7 @@ unsafe fn raw_set_perms_4k_in_pml4(
     pml4_pa: u64,
     vaddr: u64,
     perms: PagePerms,
+    flush_local: bool,
 ) -> Result<(), HalError> {
     if (vaddr & 0xFFF) != 0 {
         return Err(HalError::InvalidArgument);
@@ -491,11 +492,17 @@ unsafe fn raw_set_perms_4k_in_pml4(
         return Err(HalError::NotMapped);
     }
     *pte_ptr = (old & PTE_ADDR_MASK) | leaf_bits;
-    flush_tlb_page(vaddr);
+    if flush_local {
+        flush_tlb_page(vaddr);
+    }
     Ok(())
 }
 
-unsafe fn raw_unmap_4k_in_pml4(pml4_pa: u64, vaddr: u64) -> Result<u64, HalError> {
+unsafe fn raw_unmap_4k_in_pml4(
+    pml4_pa: u64,
+    vaddr: u64,
+    flush_local: bool,
+) -> Result<u64, HalError> {
     if (vaddr & 0xFFF) != 0 {
         return Err(HalError::InvalidArgument);
     }
@@ -522,7 +529,9 @@ unsafe fn raw_unmap_4k_in_pml4(pml4_pa: u64, vaddr: u64) -> Result<u64, HalError
         return Err(HalError::NotMapped);
     }
     *pte_ptr = 0;
-    flush_tlb_page(vaddr);
+    if flush_local {
+        flush_tlb_page(vaddr);
+    }
     Ok(old & PTE_ADDR_MASK)
 }
 
@@ -627,16 +636,40 @@ impl Pmap {
 
     pub fn set_perms_4k(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
         let pml4_pa = *self.pml4_phys.lock();
-        unsafe { raw_set_perms_4k_in_pml4(pml4_pa, vaddr, perms) }
+        unsafe { raw_set_perms_4k_in_pml4(pml4_pa, vaddr, perms, true) }
+    }
+
+    pub fn set_perms_4k_no_flush(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
+        let pml4_pa = *self.pml4_phys.lock();
+        unsafe { raw_set_perms_4k_in_pml4(pml4_pa, vaddr, perms, false) }
     }
 
     pub fn unmap_4k(&self, vaddr: u64) -> Result<u64, HalError> {
         let pml4_pa = *self.pml4_phys.lock();
-        let pa = unsafe { raw_unmap_4k_in_pml4(pml4_pa, vaddr)? };
+        let pa = unsafe { raw_unmap_4k_in_pml4(pml4_pa, vaddr, true)? };
         if vaddr == COMM_PAGE64_BASE_ADDR {
             GLOBAL_COMMPAGE_PHYS.store(0, Ordering::Release);
         }
         Ok(pa)
+    }
+
+    pub fn unmap_4k_no_flush(&self, vaddr: u64) -> Result<u64, HalError> {
+        let pml4_pa = *self.pml4_phys.lock();
+        let pa = unsafe { raw_unmap_4k_in_pml4(pml4_pa, vaddr, false)? };
+        if vaddr == COMM_PAGE64_BASE_ADDR {
+            GLOBAL_COMMPAGE_PHYS.store(0, Ordering::Release);
+        }
+        Ok(pa)
+    }
+
+    pub fn shootdown_tlb_range(&self, start_vaddr: u64, page_count: usize) {
+        if page_count > 0 {
+            let _ = crate::smp_tlb::shootdown_tlb_for_cr3(
+                self.pml4_phys(),
+                start_vaddr,
+                page_count,
+            );
+        }
     }
 
     pub fn translate(&self, vaddr: u64) -> Option<u64> {
@@ -671,139 +704,9 @@ impl Pmap {
     }
 }
 
-struct UserPmapInner {
-    pml4_frame: PhysFrame,
-    pt_frames: Vec<PhysFrame>,
-}
-
-/// Independent per-process 4-level `CR3` page table (`UserPmap`):
-/// - Zeroes user lower half `PML4[0..256]` (enforcing unmapped `0..4GiB` `__PAGEZERO` & independent user VAs).
-/// - Shares kernel high half `PML4[256..512]` (`PHYS_DIRECT_MAP_BASE`, `.rkext`, MMIO, kernel `.text`/`.data`).
-/// - Automatically maps global 64-bit `Commpage` (`0x0000_7FFF_FFE0_0000`) if installed.
-/// - Reclaims 100% of allocated user page-table frames (`PML4` + `PDPT`/`PD`/`PT`) on `Drop`!
-pub struct UserPmap {
-    inner: IrqSpinLock<UserPmapInner>,
-}
-
-impl UserPmap {
-    pub fn new() -> Result<Self, HalError> {
-        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-        {
-            return Err(HalError::NotInitialized);
-        }
-
-        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        {
-            let kernel_pml4_pa = KERNEL_PMAP.pml4_phys();
-            if kernel_pml4_pa == 0 {
-                return Err(HalError::NotInitialized);
-            }
-            let pml4_frame = alloc_frame()?;
-            let user_pml4_pa = pml4_frame.phys_addr();
-            unsafe {
-                let src_hi = (PHYS_DIRECT_MAP_BASE + kernel_pml4_pa + 256 * 8) as *const u64;
-                let dst_hi = (PHYS_DIRECT_MAP_BASE + user_pml4_pa + 256 * 8) as *mut u64;
-                core::ptr::copy_nonoverlapping(src_hi, dst_hi, 256);
-            }
-
-            let mut pt_frames = Vec::new();
-            let cp_pa = GLOBAL_COMMPAGE_PHYS.load(Ordering::Acquire);
-            if cp_pa != 0 {
-                unsafe {
-                    let _ = raw_map_4k_in_pml4(
-                        user_pml4_pa,
-                        COMM_PAGE64_BASE_ADDR,
-                        cp_pa,
-                        PagePerms::USER_RO_COMMPAGE,
-                        Some(&mut pt_frames),
-                    )?;
-                }
-            }
-
-            Ok(Self {
-                inner: IrqSpinLock::new(UserPmapInner {
-                    pml4_frame,
-                    pt_frames,
-                }),
-            })
-        }
-    }
-
-    #[inline]
-    pub fn cr3_phys(&self) -> u64 {
-        self.inner.lock().pml4_frame.phys_addr()
-    }
-
-    pub fn map_4k(&self, vaddr: u64, phys_addr: u64, perms: PagePerms) -> Result<(), HalError> {
-        if vaddr >= 0x0000_8000_0000_0000 {
-            return Err(HalError::OutOfBounds);
-        }
-        let (pml4_pa, replaced) = {
-            let mut g = self.inner.lock();
-            let pa = g.pml4_frame.phys_addr();
-            let rep =
-                unsafe { raw_map_4k_in_pml4(pa, vaddr, phys_addr, perms, Some(&mut g.pt_frames))? };
-            (pa, rep)
-        };
-        if replaced {
-            let _ = crate::smp_tlb::shootdown_tlb_for_cr3(pml4_pa, vaddr, 1);
-        }
-        Ok(())
-    }
-
-    pub fn set_perms_4k(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
-        if vaddr >= 0x0000_8000_0000_0000 {
-            return Err(HalError::OutOfBounds);
-        }
-        let pml4_pa = {
-            let g = self.inner.lock();
-            let pa = g.pml4_frame.phys_addr();
-            unsafe { raw_set_perms_4k_in_pml4(pa, vaddr, perms)? };
-            pa
-        };
-        let _ = crate::smp_tlb::shootdown_tlb_for_cr3(pml4_pa, vaddr, 1);
-        Ok(())
-    }
-
-    pub fn unmap_4k(&self, vaddr: u64) -> Result<u64, HalError> {
-        if vaddr >= 0x0000_8000_0000_0000 {
-            return Err(HalError::OutOfBounds);
-        }
-        let (pml4_pa, old_pa) = {
-            let g = self.inner.lock();
-            let pa = g.pml4_frame.phys_addr();
-            let old = unsafe { raw_unmap_4k_in_pml4(pa, vaddr)? };
-            (pa, old)
-        };
-        let _ = crate::smp_tlb::shootdown_tlb_for_cr3(pml4_pa, vaddr, 1);
-        Ok(old_pa)
-    }
-
-    pub fn translate(&self, vaddr: u64) -> Option<u64> {
-        let g = self.inner.lock();
-        unsafe { raw_translate_in_pml4(g.pml4_frame.phys_addr(), vaddr) }
-    }
-
-    pub fn copy_from_mapped_vaddr(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), HalError> {
-        let g = self.inner.lock();
-        unsafe { raw_copy_from_pml4(g.pml4_frame.phys_addr(), vaddr, dst) }
-    }
-
-    pub fn copy_to_mapped_vaddr(&self, vaddr: u64, src: &[u8]) -> Result<(), HalError> {
-        let g = self.inner.lock();
-        unsafe { raw_copy_to_pml4(g.pml4_frame.phys_addr(), vaddr, src) }
-    }
-}
-
-impl Drop for UserPmap {
-    fn drop(&mut self) {
-        let mut g = self.inner.lock();
-        g.pt_frames.clear(); // PhysFrame::drop reclaims every user page table frame automatically!
-        let dummy = PhysFrame { phys_addr: 0 };
-        let pml4 = core::mem::replace(&mut g.pml4_frame, dummy);
-        dealloc_frame(pml4);
-    }
-}
+#[path = "user_pmap.rs"]
+mod user_pmap;
+pub use user_pmap::UserPmap;
 
 /// Reads the currently active hardware `CR3` register (`PML4` physical address).
 #[inline]

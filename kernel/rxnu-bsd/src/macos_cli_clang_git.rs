@@ -458,8 +458,10 @@ pub fn apply_darwin24_posix_spawn_to_child(
         child.egid.store(parent.gid.load(Ordering::Acquire), Ordering::Release);
     }
     if desc.attr.has_setsid() {
+        child.is_session_leader.store(true, Ordering::Release);
         child.sid.store(child.pid, Ordering::Release);
         child.pgid.store(child.pid, Ordering::Release);
+        *child.ctty_dev.lock() = None;
     } else if desc.attr.has_setpgroup() {
         let new_pg = if desc.attr.pgroup == 0 { child.pid } else { desc.attr.pgroup as u32 };
         child.pgid.store(new_pg, Ordering::Release);
@@ -485,7 +487,12 @@ pub fn apply_darwin24_posix_spawn_to_child(
         match act {
             ParsedSpawnFileAction::Open { fd, oflag, mode, path } => {
                 let cur_cwd = child.cwd.lock().clone();
-                let abs = resolve_cwd_path(&cur_cwd, path)?;
+                let mut abs = resolve_cwd_path(&cur_cwd, path)?;
+                if abs == "/dev/tty" {
+                    if let Some(ctty) = child.ctty_dev.lock().clone() {
+                        abs = ctty;
+                    }
+                }
                 let is_excl = (*oflag & (DARWIN_O_CREAT | DARWIN_O_EXCL))
                     == (DARWIN_O_CREAT | DARWIN_O_EXCL);
                 if is_excl {

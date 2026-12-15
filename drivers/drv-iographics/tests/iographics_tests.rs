@@ -651,12 +651,12 @@ fn test_iohid_system_evglobals_mig_2863_evdev_translation_and_mig_2867() {
     let raw = hid_svc.snapshot_ev_globals_bytes();
     assert_eq!(read_u32_le(&raw, EV_GLOBALS_OFF_STRUCT_SIZE), EV_GLOBALS_TOTAL_BYTES as u32);
     assert_eq!((read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_HEAD), read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_TAIL)), (0, 6));
-    assert_eq!((read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_FLAGS), read_u32_le(&raw, EV_GLOBALS_OFF_BUTTONS)), (NX_SHIFTMASK, 1));
+    assert_eq!((read_u32_le(&raw, EV_GLOBALS_OFF_EVENT_FLAGS), read_u32_le(&raw, EV_GLOBALS_OFF_BUTTONS)), (NX_SHIFTMASK | NX_DEVICELSHIFTKEYMASK, 1));
     assert_eq!(read_u64_le(&raw, EV_GLOBALS_OFF_TOTAL_ENQUEUED), 6);
     assert_eq!((read_u32_le(&raw, EV_GLOBALS_OFF_RING_CAPACITY), read_u32_le(&raw, EV_GLOBALS_OFF_RING_OFFSET)), (EV_GLOBALS_RING_CAPACITY as u32, EV_GLOBALS_HEADER_SIZE as u32));
 
     let e1 = hid_svc.read_ring_event(1).unwrap();
-    assert_eq!((e1.ev_type, e1.data0, e1.flags), (NX_KEYDOWN, 0x00, NX_SHIFTMASK));
+    assert_eq!((e1.ev_type, e1.data0, e1.flags, e1.uni_chars[0]), (NX_KEYDOWN, 1 | ((b'A' as u64) << 48), NX_SHIFTMASK | NX_DEVICELSHIFTKEYMASK, b'A' as u16));
     let e2 = hid_svc.read_ring_event(2).unwrap();
     assert_eq!(e2.ev_type, NX_MOUSEMOVED);
     assert!((e2.x - 960).abs() <= 1);
@@ -771,7 +771,7 @@ fn test_iohid_ring_pop_and_wraparound() {
     let (pop_sc, pop_st) = call_uc(uc.as_ref(), K_IOHID_UC_POP_EVENT, &[], &[]).unwrap();
     assert_eq!((pop_sc, pop_st.len()), (vec![1], NX_EQ_ELEMENT_SIZE));
     let popped = NxEventRecord::decode(&pop_st).unwrap();
-    assert_eq!((popped.ev_type, popped.data0), (NX_KEYDOWN, 0x00));
+    assert_eq!((popped.ev_type, popped.data0, popped.uni_chars[0]), (NX_KEYDOWN, 1 | ((b'a' as u64) << 48), b'a' as u16));
 
     let (st_sc, _) = call_uc(uc.as_ref(), K_IOHID_UC_GET_EVENT_STATUS, &[], &[]).unwrap();
     assert_eq!(st_sc[6], 245);

@@ -245,22 +245,26 @@ impl XnuSyscallRouter {
         );
     }
 
-    pub fn evaluate_select(
+    pub fn evaluate_select_timeout_opt(
         &self,
         proc: &BsdProcess,
         frame: &SyscallFrame,
         is_pselect: bool,
         write_zero_on_empty: bool,
-    ) -> BsdResult<(i64, u64)> {
+    ) -> BsdResult<(i64, Option<u64>)> {
         pump_hw_network_io();
-        let nfds = (frame.arg0_rdi as i32).clamp(0, 256) as usize;
+        let raw_nfds = frame.arg0_rdi as i32;
+        if raw_nfds < 0 {
+            return Err(Errno::Einval);
+        }
+        let nfds = (raw_nfds as usize).min(1024);
         let rfds_va = frame.arg1_rsi;
         let wfds_va = frame.arg2_rdx;
         let efds_va = frame.arg3_r10;
         let timeout_va = frame.arg4_r8;
 
-        let wait_ns = if timeout_va == 0 {
-            5_000_000_000u64
+        let wait_opt = if timeout_va == 0 {
+            None
         } else {
             let raw = proc
                 .task
@@ -275,12 +279,12 @@ impl XnuSyscallRouter {
                 (i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]).max(0) as u64)
                     .saturating_mul(1_000)
             };
-            sec.saturating_mul(1_000_000_000).saturating_add(sub_ns)
+            Some(sec.saturating_mul(1_000_000_000).saturating_add(sub_ns))
         };
 
         let nbytes = ((nfds + 31) / 32) * 4;
         if nbytes == 0 {
-            return Ok((0, wait_ns));
+            return Ok((0, wait_opt));
         }
 
         let (in_r, in_w, in_e) = {
@@ -335,7 +339,7 @@ impl XnuSyscallRouter {
             }
         }
 
-        if total_bits > 0 || write_zero_on_empty || wait_ns == 0 {
+        if total_bits > 0 || write_zero_on_empty || wait_opt == Some(0) {
             let mut vm = proc.task.vm.lock();
             if rfds_va != 0 {
                 vm.write_user_bytes(rfds_va, &out_r)
@@ -350,21 +354,37 @@ impl XnuSyscallRouter {
                     .map_err(Errno::from_kern_return)?;
             }
         }
-        Ok((total_bits, wait_ns))
+        Ok((total_bits, wait_opt))
     }
 
-    pub fn evaluate_poll(&self, proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<(i64, u64)> {
+    pub fn evaluate_select(
+        &self,
+        proc: &BsdProcess,
+        frame: &SyscallFrame,
+        is_pselect: bool,
+        write_zero_on_empty: bool,
+    ) -> BsdResult<(i64, u64)> {
+        let (bits, wait_opt) =
+            self.evaluate_select_timeout_opt(proc, frame, is_pselect, write_zero_on_empty)?;
+        Ok((bits, wait_opt.unwrap_or(5_000_000_000)))
+    }
+
+    pub fn evaluate_poll_timeout_opt(
+        &self,
+        proc: &BsdProcess,
+        frame: &SyscallFrame,
+    ) -> BsdResult<(i64, Option<u64>)> {
         pump_hw_network_io();
         let fds_va = frame.arg0_rdi;
-        let nfds = (frame.arg1_rsi as usize).min(64);
+        let nfds = (frame.arg1_rsi as usize).min(1024);
         let timeout_ms = frame.arg2_rdx as i32;
-        let wait_ns = if timeout_ms < 0 {
-            5_000_000_000u64
+        let wait_opt = if timeout_ms < 0 {
+            None
         } else {
-            (timeout_ms as u64).saturating_mul(1_000_000)
+            Some((timeout_ms as u64).saturating_mul(1_000_000))
         };
         if nfds == 0 {
-            return Ok((0, wait_ns));
+            return Ok((0, wait_opt));
         }
         let mut raw = proc
             .task
@@ -393,7 +413,12 @@ impl XnuSyscallRouter {
             .lock()
             .write_user_bytes(fds_va, &raw)
             .map_err(Errno::from_kern_return)?;
-        Ok((ready_cnt, wait_ns))
+        Ok((ready_cnt, wait_opt))
+    }
+
+    pub fn evaluate_poll(&self, proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<(i64, u64)> {
+        let (cnt, wait_opt) = self.evaluate_poll_timeout_opt(proc, frame)?;
+        Ok((cnt, wait_opt.unwrap_or(5_000_000_000)))
     }
 
     pub fn dispatch(
@@ -830,24 +855,20 @@ impl XnuSyscallRouter {
         if let Some(r) = self.try_handle_spawn_syscall(proc, num, frame, stats, is_native) {
             return r;
         }
-        match num {
-            _ => {
-                if is_native {
-                    let c = ENOSYS_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
-                    if c < 32 {
-                        kprintln!(
-                            "  [rxnu-bsd-enosys] pid={} ({}) bsd=#{} rip=0x{:x} rdi=0x{:x} rsi=0x{:x}",
-                            proc.pid,
-                            proc.comm.lock().as_str(),
-                            num,
-                            frame.user_rip,
-                            frame.arg0_rdi,
-                            frame.arg1_rsi
-                        );
-                    }
-                }
-                Err(Errno::Enosys)
+        if is_native {
+            let c = ENOSYS_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
+            if c < 32 {
+                kprintln!(
+                    "  [rxnu-bsd-enosys] pid={} ({}) bsd=#{} rip=0x{:x} rdi=0x{:x} rsi=0x{:x}",
+                    proc.pid,
+                    proc.comm.lock().as_str(),
+                    num,
+                    frame.user_rip,
+                    frame.arg0_rdi,
+                    frame.arg1_rsi
+                );
             }
         }
+        Err(Errno::Enosys)
     }
 }

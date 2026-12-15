@@ -3,6 +3,16 @@
 use super::*;
 use crate::vfs::fsevents_consts::{FSE_CHOWN, NOTE_ATTRIB};
 
+#[inline]
+fn resolve_ctty_alias(proc: &BsdProcess, path: String) -> String {
+    if path == "/dev/tty" {
+        if let Some(ctty) = proc.ctty_dev.lock().clone() {
+            return ctty;
+        }
+    }
+    path
+}
+
 impl XnuSyscallRouter {
     pub(super) fn try_handle_fs_syscall(
         &self,
@@ -24,12 +34,7 @@ impl XnuSyscallRouter {
                     .read_user_cstring(frame.arg0_rdi, 1024)
                     .map_err(Errno::from_kern_return)?;
                 let cwd = proc.cwd.lock().clone();
-                let mut path = resolve_cwd_path(&cwd, &raw_path)?;
-                if path == "/dev/tty" {
-                    if let Some(ctty) = proc.ctty_dev.lock().clone() {
-                        path = ctty;
-                    }
-                }
+                let path = resolve_ctty_alias(proc, resolve_cwd_path(&cwd, &raw_path)?);
                 proc.vfs.endpoint_sec.evaluate_auth_event(
                     crate::endpoint_sec_consts::ES_EVENT_TYPE_AUTH_OPEN,
                     proc.pid,
@@ -67,7 +72,7 @@ impl XnuSyscallRouter {
                 let guard_flags = frame.arg2_rdx as u32;
                 let flags = frame.arg3_r10 as i32;
                 let cwd = proc.cwd.lock().clone();
-                let path = resolve_cwd_path(&cwd, &raw_path)?;
+                let path = resolve_ctty_alias(proc, resolve_cwd_path(&cwd, &raw_path)?);
                 let mode = frame.arg4_r8 as u16;
                 let fd = proc.fds.lock().open_guarded_with_mode(
                     &path,
@@ -110,7 +115,7 @@ impl XnuSyscallRouter {
                     .lock()
                     .read_user_cstring(frame.arg1_rsi, 1024)
                     .map_err(Errno::from_kern_return)?;
-                let path = resolve_dirfd_path(proc, dirfd, &raw_path)?;
+                let path = resolve_ctty_alias(proc, resolve_dirfd_path(proc, dirfd, &raw_path)?);
                 proc.vfs.endpoint_sec.evaluate_auth_event(
                     crate::endpoint_sec_consts::ES_EVENT_TYPE_AUTH_OPEN,
                     proc.pid,

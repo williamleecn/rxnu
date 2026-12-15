@@ -203,11 +203,11 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                 root_vfs
                     .default_hid
                     .configure_screen_bounds(tel.display_width, tel.display_height);
+                let gpu_for_cursor = Arc::clone(&gpu);
+                root_vfs.default_hid.set_cursor_move_hook(move |cx, cy| {
+                    let _ = gpu_for_cursor.move_cursor(cx, cy);
+                });
             }
-            let gpu_for_cursor = Arc::clone(&gpu);
-            root_vfs.default_hid.set_cursor_move_hook(move |cx, cy| {
-                let _ = gpu_for_cursor.move_cursor(cx, cy);
-            });
             *PROD_GPU_STATE.lock() = Some(Arc::clone(&gpu));
             *PROD_IOSURFACE_STATE.lock() = Some(iosurface_svc.clone());
             register_hw_display_edid_hooks(
