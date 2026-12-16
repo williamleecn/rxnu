@@ -171,6 +171,8 @@ pub struct RamFs {
     xattr_overlay: IrqSpinLock<BTreeMap<String, BTreeMap<String, Option<Vec<u8>>>>>,
     mtime_overrides: IrqSpinLock<BTreeMap<String, i64>>,
     pub(super) bsd_flags: IrqSpinLock<BTreeMap<String, u32>>,
+    pub(super) owner_overrides: IrqSpinLock<BTreeMap<String, (u32, u32)>>,
+    pub(super) dir_mode_overrides: IrqSpinLock<BTreeMap<String, u16>>,
     #[allow(clippy::type_complexity)]
     scm_rights_queues: IrqSpinLock<BTreeMap<u32, alloc::collections::VecDeque<Vec<Arc<OpenFile>>>>>,
     data_firmlinks_active: AtomicBool,
@@ -308,6 +310,8 @@ impl RamFs {
             xattr_overlay: IrqSpinLock::new(BTreeMap::new()),
             mtime_overrides: IrqSpinLock::new(BTreeMap::new()),
             bsd_flags: IrqSpinLock::new(BTreeMap::new()),
+            owner_overrides: IrqSpinLock::new(BTreeMap::new()),
+            dir_mode_overrides: IrqSpinLock::new(BTreeMap::new()),
             scm_rights_queues: IrqSpinLock::new(BTreeMap::new()),
             data_firmlinks_active: AtomicBool::new(false),
         })

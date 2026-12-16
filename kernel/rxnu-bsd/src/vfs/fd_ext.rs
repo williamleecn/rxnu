@@ -88,6 +88,107 @@ impl RamFs {
         self.bsd_flags.lock().get(&folded).copied().unwrap_or(0)
     }
 
+    pub fn set_path_owner(
+        &self,
+        raw_path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        follow_leaf: bool,
+    ) -> BsdResult<()> {
+        let resolved = self.resolve_path_with_symlinks(raw_path, follow_leaf)?;
+        let folded = self.fold_firmlink_path(&resolved);
+        let _ = self.stat_path_ex(&folded, false)?;
+        if uid.is_some() || gid.is_some() {
+            let mut g = self.owner_overrides.lock();
+            let (cur_u, cur_g) = g.get(&folded).copied().unwrap_or((0, 0));
+            let next_u = uid.unwrap_or(cur_u);
+            let next_g = gid.unwrap_or(cur_g);
+            g.insert(folded.clone(), (next_u, next_g));
+        }
+        self.emit_vfs_mutation_event(
+            &folded,
+            super::fsevents_consts::NOTE_ATTRIB,
+            0,
+            Some(super::fsevents_consts::FSE_CHOWN),
+        );
+        Ok(())
+    }
+
+    pub fn get_path_owner(&self, raw_path: &str, follow_leaf: bool) -> Option<(u32, u32)> {
+        let resolved = self
+            .resolve_path_with_symlinks(raw_path, follow_leaf)
+            .unwrap_or_else(|_| String::from(raw_path));
+        let folded = self.fold_firmlink_path(&resolved);
+        self.owner_overrides.lock().get(&folded).copied()
+    }
+
+    pub fn set_dir_mode_override(
+        &self,
+        raw_path: &str,
+        perm: u16,
+        follow_leaf: bool,
+    ) -> BsdResult<()> {
+        let resolved = self.resolve_path_with_symlinks(raw_path, follow_leaf)?;
+        let folded = self.fold_firmlink_path(&resolved);
+        let st = self.stat_path_ex(&folded, false)?;
+        if (st.mode & 0o170000) == 0o040000 {
+            self.dir_mode_overrides.lock().insert(folded, perm & 0o7777);
+        }
+        Ok(())
+    }
+
+    pub fn get_dir_mode_override(&self, raw_path: &str, follow_leaf: bool) -> Option<u16> {
+        let resolved = self
+            .resolve_path_with_symlinks(raw_path, follow_leaf)
+            .unwrap_or_else(|_| String::from(raw_path));
+        let folded = self.fold_firmlink_path(&resolved);
+        self.dir_mode_overrides.lock().get(&folded).copied()
+    }
+
+    pub fn remove_path_metadata_overrides(&self, raw_path: &str) {
+        let folded = self.fold_firmlink_path(raw_path);
+        let prefix = format!("{}/", folded);
+        self.bsd_flags
+            .lock()
+            .retain(|k, _| *k != folded && !k.starts_with(&prefix));
+        self.owner_overrides
+            .lock()
+            .retain(|k, _| *k != folded && !k.starts_with(&prefix));
+        self.dir_mode_overrides
+            .lock()
+            .retain(|k, _| *k != folded && !k.starts_with(&prefix));
+    }
+
+    /// Enforces Darwin `O_NOFOLLOW_ANY` / `RENAME_NOFOLLOW_ANY` (`ELOOP` if any intermediate
+    /// component or existing leaf is a symbolic link).
+    pub fn check_nofollow_any_path(&self, raw_path: &str) -> BsdResult<()> {
+        if raw_path.is_empty() || !raw_path.starts_with('/') {
+            return Err(Errno::Einval);
+        }
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in raw_path.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                stack.pop();
+                continue;
+            }
+            stack.push(seg);
+            let mut prefix = String::new();
+            for s in &stack {
+                prefix.push('/');
+                prefix.push_str(s);
+            }
+            if let Ok(st) = self.stat_path_ex(&prefix, false) {
+                if (st.mode & 0o170000) == 0o120000 {
+                    return Err(Errno::Eloop);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn relocate_prefix_btree<V>(map: &mut BTreeMap<String, V>, old_norm: &str, new_norm: &str) {
         if old_norm == new_norm || map.is_empty() {
             return;
@@ -211,6 +312,8 @@ impl RamFs {
             }
         }
         Self::relocate_prefix_btree(&mut self.bsd_flags.lock(), old_norm, new_norm);
+        Self::relocate_prefix_btree(&mut self.owner_overrides.lock(), old_norm, new_norm);
+        Self::relocate_prefix_btree(&mut self.dir_mode_overrides.lock(), old_norm, new_norm);
         Self::relocate_prefix_btree(&mut self.xattr_overlay.lock(), old_norm, new_norm);
         Self::relocate_prefix_btree(&mut self.mtime_overrides.lock(), old_norm, new_norm);
         self.phase21.kauth_acl_ext.relocate_path_prefix(old_norm, new_norm);
@@ -236,12 +339,19 @@ impl RamFs {
     }
 
     pub fn rename_with_flags(&self, old_path: &str, new_path: &str, flags: u32) -> BsdResult<()> {
-        let known = RENAME_SECLUDE_DARWIN | RENAME_SWAP_DARWIN | RENAME_EXCL_DARWIN;
+        let known = RENAME_SECLUDE_DARWIN
+            | RENAME_SWAP_DARWIN
+            | RENAME_EXCL_DARWIN
+            | RENAME_NOFOLLOW_ANY_DARWIN;
         if (flags & !known) != 0
             || (flags & (RENAME_SWAP_DARWIN | RENAME_EXCL_DARWIN))
                 == (RENAME_SWAP_DARWIN | RENAME_EXCL_DARWIN)
         {
             return Err(Errno::Einval);
+        }
+        if (flags & RENAME_NOFOLLOW_ANY_DARWIN) != 0 {
+            self.check_nofollow_any_path(old_path)?;
+            self.check_nofollow_any_path(new_path)?;
         }
         let (old_folded, new_folded) = {
             let g = self.files.lock();

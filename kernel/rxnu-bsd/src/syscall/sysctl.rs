@@ -14,6 +14,116 @@ static SYSCTL_MINIMAL_BOOT: AtomicI32 = AtomicI32::new(0);
 static SYSCTL_HW_MEMPATH: rxnu_hal::sync::IrqSpinLock<Vec<u8>> =
     rxnu_hal::sync::IrqSpinLock::new(Vec::new());
 
+const SYSTEM_VERSION_PLIST_PATH: &str = "/System/Library/CoreServices/SystemVersion.plist";
+
+#[derive(Clone)]
+struct DynamicDarwinOsIdentity {
+    osrelease_nul: Vec<u8>,
+    osversion_nul: Vec<u8>,
+    osproductversion_nul: Vec<u8>,
+    kern_version_nul: Vec<u8>,
+    iossupportversion_nul: Option<Vec<u8>>,
+}
+
+static APFS_ROOT_OS_IDENTITY_CACHE: rxnu_hal::sync::IrqSpinLock<
+    alloc::collections::BTreeMap<u64, Option<DynamicDarwinOsIdentity>>,
+> = rxnu_hal::sync::IrqSpinLock::new(alloc::collections::BTreeMap::new());
+
+fn derive_darwin_osrelease_from_build(build_ver: &str) -> Option<String> {
+    let bytes = build_ver.as_bytes();
+    let digit_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return None;
+    }
+    let major: u32 = build_ver[..digit_len].parse().ok()?;
+    let minor: u32 = match bytes.get(digit_len) {
+        Some(&ch) if ch.is_ascii_alphabetic() => (ch.to_ascii_uppercase() - b'A') as u32,
+        _ => 0,
+    };
+    Some(alloc::format!("{}.{}.0", major, minor))
+}
+
+fn extract_plist_xml_key_string<'a>(xml: &'a str, target_key: &str) -> Option<&'a str> {
+    let mut cursor = xml;
+    while let Some(k_pos) = cursor.find("<key>") {
+        let after_k = &cursor[k_pos + 5..];
+        let k_end = after_k.find("</key>")?;
+        let found_key = after_k[..k_end].trim();
+        let rest = after_k[k_end + 6..].trim_start();
+        if found_key == target_key {
+            let after_s = rest.strip_prefix("<string>")?;
+            let s_end = after_s.find("</string>")?;
+            return Some(after_s[..s_end].trim());
+        }
+        cursor = rest;
+    }
+    None
+}
+
+fn parse_darwin_system_version_plist(raw: &[u8]) -> Option<DynamicDarwinOsIdentity> {
+    let clean = match raw.iter().position(|&b| b == 0) {
+        Some(end) => &raw[..end],
+        None => raw,
+    };
+    let xml = core::str::from_utf8(clean)
+        .ok()?
+        .trim_start_matches('\u{feff}')
+        .trim();
+    let parsed_dict = rxnu_osserialize::decode_xml_subset(xml).ok();
+    let lookup_field = |key: &str| -> Option<String> {
+        if let Some(ref d) = parsed_dict {
+            if let Some(v) = d.dict_get(key).and_then(|v| v.as_str()) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some(String::from(t));
+                }
+            }
+        }
+        extract_plist_xml_key_string(xml, key)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+
+    let product_ver =
+        lookup_field("ProductVersion").or_else(|| lookup_field("ProductUserVisibleVersion"))?;
+    if product_ver.starts_with("15.") {
+        return None;
+    }
+    let build_ver = lookup_field("ProductBuildVersion")?;
+    let osrelease = derive_darwin_osrelease_from_build(&build_ver)?;
+    let ios_ver = lookup_field("iOSSupportVersion");
+
+    Some(DynamicDarwinOsIdentity {
+        osrelease_nul: alloc::format!("{}\0", osrelease).into_bytes(),
+        osversion_nul: alloc::format!("{}\0", build_ver).into_bytes(),
+        osproductversion_nul: alloc::format!("{}\0", product_ver).into_bytes(),
+        kern_version_nul: alloc::format!(
+            "Darwin Kernel Version {}: RXNU v40.0.0 Pure-Rust x86_64 Framekernel\0",
+            osrelease
+        )
+        .into_bytes(),
+        iossupportversion_nul: ios_ver.map(|v| alloc::format!("{}\0", v).into_bytes()),
+    })
+}
+
+fn resolve_mounted_apfs_os_identity(vfs: &crate::vfs::RamFs) -> Option<DynamicDarwinOsIdentity> {
+    let apfs_root = vfs.mounted_apfs_root()?;
+    let ns = apfs_root.volume_cache_ns;
+    if let Some(cached) = APFS_ROOT_OS_IDENTITY_CACHE.lock().get(&ns).cloned() {
+        return cached;
+    }
+    let parsed = vfs
+        .read_file_bytes(SYSTEM_VERSION_PLIST_PATH)
+        .ok()
+        .and_then(|bytes| parse_darwin_system_version_plist(&bytes));
+    let mut cache = APFS_ROOT_OS_IDENTITY_CACHE.lock();
+    if cache.len() >= 64 && !cache.contains_key(&ns) {
+        cache.clear();
+    }
+    cache.insert(ns, parsed.clone());
+    parsed
+}
+
 pub fn set_launchd_single_user_mode(enabled: bool) {
     SYSCTL_SINGLE_USER_MODE.store(i32::from(enabled), Ordering::Release);
 }
@@ -157,6 +267,7 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         | "kern.willshutdown"
         | "kern.willuserspacereboot"
         | "kern.darkboot"
+        | "kern.system_version_compat"
         | "vm.memory_pressure"
         | "vm.shared_region_pivot" => Some(&[1, 104]),
         "kern.memorystatus_vm_pressure_level" => Some(&[1, 296]),
@@ -534,24 +645,35 @@ pub(super) fn evaluate_sysctl_mib(
             Ok((0i32.to_le_bytes().to_vec(), true))
         }
         (1, 1) => Ok((b"Darwin\0".to_vec(), false)),
-        (1, 2) => Ok((
-            if is_native {
-                b"24.2.0\0".to_vec()
-            } else {
-                b"24.0.0\0".to_vec()
-            },
-            false,
-        )),
+        (1, 2) => {
+            if let Some(id) = resolve_mounted_apfs_os_identity(&proc.vfs) {
+                return Ok((id.osrelease_nul, false));
+            }
+            Ok((
+                if is_native {
+                    b"24.2.0\0".to_vec()
+                } else {
+                    b"24.0.0\0".to_vec()
+                },
+                false,
+            ))
+        }
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
-        (1, 4) => Ok((
-            if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v40.0.0 Pure-Rust x86_64 Framekernel\0"
-                    .to_vec()
-            } else {
-                b"RXNU Kernel Version 4.0.0: RXNU v40.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
-            },
-            false,
-        )),
+        (1, 4) => {
+            if let Some(id) = resolve_mounted_apfs_os_identity(&proc.vfs) {
+                return Ok((id.kern_version_nul, false));
+            }
+            Ok((
+                if is_native {
+                    b"Darwin Kernel Version 24.2.0: RXNU v40.0.0 Pure-Rust x86_64 Framekernel\0"
+                        .to_vec()
+                } else {
+                    b"RXNU Kernel Version 4.0.0: RXNU v40.0.0 Pure-Rust x86_64 Framekernel\0"
+                        .to_vec()
+                },
+                false,
+            ))
+        }
         (1, 5) => Ok((65536i32.to_le_bytes().to_vec(), true)),
         (1, 6) => Ok((1024i32.to_le_bytes().to_vec(), true)),
         (1, 7) => Ok((12288i32.to_le_bytes().to_vec(), true)),
@@ -593,9 +715,19 @@ pub(super) fn evaluate_sysctl_mib(
             let ustack = proc.user_stack_top.load(Ordering::Acquire);
             Ok((ustack.to_le_bytes().to_vec(), true))
         }
-        (1, 65) => Ok((b"24C101\0".to_vec(), false)),
+        (1, 65) => {
+            if let Some(id) = resolve_mounted_apfs_os_identity(&proc.vfs) {
+                return Ok((id.osversion_nul, false));
+            }
+            Ok((b"24C101\0".to_vec(), false))
+        }
         (1, 71) => Ok((0i32.to_le_bytes().to_vec(), true)),
-        (1, 101) => Ok((b"15.2\0".to_vec(), false)),
+        (1, 101) => {
+            if let Some(id) = resolve_mounted_apfs_os_identity(&proc.vfs) {
+                return Ok((id.osproductversion_nul, false));
+            }
+            Ok((b"15.2\0".to_vec(), false))
+        }
         (1, 102) => {
             let single_user = SYSCTL_SINGLE_USER_MODE.load(Ordering::Acquire) != 0;
             Ok((
@@ -634,7 +766,14 @@ pub(super) fn evaluate_sysctl_mib(
         )),
         (1, 111) => Ok((b"/\0".to_vec(), false)),
         (1, 112) => Ok((b"Release\0".to_vec(), false)),
-        (1, 113) => Ok((b"18.2\0".to_vec(), false)),
+        (1, 113) => {
+            if let Some(ios) =
+                resolve_mounted_apfs_os_identity(&proc.vfs).and_then(|id| id.iossupportversion_nul)
+            {
+                return Ok((ios, false));
+            }
+            Ok((b"18.2\0".to_vec(), false))
+        }
         (1, 114) => {
             let flags: u64 = if proc.vfs.mounted_hfsplus_root().is_some() {
                 0x0000_0008

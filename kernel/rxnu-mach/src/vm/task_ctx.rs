@@ -701,6 +701,69 @@ impl TaskVmSpace {
         Ok(vaddr)
     }
 
+    /// Maps a private writable (`VM_PROT_READ | VM_PROT_WRITE`) copy of `data` into the task's
+    /// user address space for MIG out-of-line reply arrays (matching XNU `vm_map_copyout`),
+    /// allowing callers such as `lsmp` and `Activity Monitor` to sort/mutate returned arrays
+    /// in-place before `vm_deallocate`.
+    pub fn map_ool_copy_rw(&mut self, data: Arc<Vec<u8>>) -> Result<u64, KernReturn> {
+        if data.is_empty() {
+            return Err(KernReturn::InvalidArgument);
+        }
+        let size = data.len();
+        let aligned_size = align_up_page(size);
+        let vaddr = self.reserve_va_range(aligned_size)?;
+        let pages = aligned_size / PAGE_SIZE;
+
+        if self.uses_hardware_pmap() {
+            for i in 0..pages {
+                let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                let pa = frame.phys_addr();
+                let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
+                if self.pmap_mode.map_4k(va, pa, PagePerms::USER_RW).is_err() {
+                    dealloc_frame(frame);
+                    return Err(KernReturn::ResourceShortage);
+                }
+                let mut page_buf = [0u8; PAGE_SIZE];
+                let chunk_start = i * PAGE_SIZE;
+                if chunk_start < size {
+                    let take = (size - chunk_start).min(PAGE_SIZE);
+                    page_buf[..take].copy_from_slice(&data[chunk_start..chunk_start + take]);
+                }
+                if rxnu_hal::mm::copy_to_phys(pa, &page_buf).is_err() {
+                    self.pmap_mode
+                        .copy_to_mapped_vaddr(va, &page_buf)
+                        .map_err(|_| KernReturn::Failure)?;
+                }
+                self.resident.insert(va, ResidentPage::ExclusiveHw(frame));
+            }
+        } else {
+            for i in 0..pages {
+                let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
+                let mut page_buf = [0u8; PAGE_SIZE];
+                let chunk_start = i * PAGE_SIZE;
+                if chunk_start < size {
+                    let take = (size - chunk_start).min(PAGE_SIZE);
+                    page_buf[..take].copy_from_slice(&data[chunk_start..chunk_start + take]);
+                }
+                self.resident
+                    .insert(va, ResidentPage::SimulatedPrivate(Box::new(page_buf)));
+            }
+        }
+
+        self.vmas.insert(
+            vaddr,
+            VmaArea {
+                start_vaddr: vaddr,
+                size_bytes: aligned_size,
+                unaligned_len: size,
+                prot: VmProt::RW,
+                is_jit: false,
+                source: VmaSource::AnonymousZero,
+            },
+        );
+        Ok(vaddr)
+    }
+
     pub fn alloc_user_rw_buffer(&mut self, size_bytes: usize) -> Result<u64, KernReturn> {
         if size_bytes == 0 {
             return Err(KernReturn::InvalidArgument);

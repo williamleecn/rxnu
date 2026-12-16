@@ -93,8 +93,9 @@ pub unsafe fn map_4kib_page(
 }
 
 /// Builds the complete initial RXNU 4-level PML4:
-/// 1. Identity map `0..4GiB` (2MiB pages) so execution continues smoothly right after `mov cr3`.
-/// 2. High-half linear direct map `PHYS_DIRECT_MAP_BASE + phys` (`0..direct_map_limit`, `RW- NX`).
+/// 1. Identity map `0..identity_limit` (covering `>= 4 GiB` OVMF `LoadImage` placement on 4+ GiB VMs)
+///    so execution continues smoothly across `mov cr3` -> high-half `jmp`.
+/// 2. High-half linear direct map `PHYS_DIRECT_MAP_BASE + phys` (`0..aligned_limit`, `RW- NX`).
 /// 3. High-half kernel ELF segments at `0xFFFF_FF80_0020_0000+` enforcing strict `W^X` (`PF_W` / `PF_X`).
 pub unsafe fn build_initial_pml4(
     pool: &mut BootPtPool,
@@ -103,16 +104,19 @@ pub unsafe fn build_initial_pml4(
 ) -> Result<u64, &'static str> {
     let pml4_phys = pool.alloc_table()?;
 
-    // 1. Identity map first 4 GiB for smooth UEFI -> Kernel trampoline transition.
     let four_gib = 4u64 * 1024 * 1024 * 1024;
+    let aligned_limit = ((direct_map_limit.max(four_gib)) + 0x1F_FFFF) & !0x1F_FFFFu64;
+    let identity_limit = aligned_limit.min(32u64 * 1024 * 1024 * 1024);
+
+    // 1. Identity map `0..identity_limit` for smooth UEFI -> Kernel trampoline transition
+    //    even when OVMF places `BOOTX64.EFI` above the 4 GiB Q35 MMIO hole (`0x1_0000_0000+`).
     let mut addr = 0u64;
-    while addr < four_gib {
+    while addr < identity_limit {
         map_2mib_huge(pml4_phys, addr, addr, PTE_WRITABLE, pool)?;
         addr += 2 * 1024 * 1024;
     }
 
     // 2. High-half linear physical direct map (`RW- NX Global`).
-    let aligned_limit = ((direct_map_limit.max(four_gib)) + 0x1F_FFFF) & !0x1F_FFFFu64;
     let mut phys = 0u64;
     while phys < aligned_limit {
         map_2mib_huge(

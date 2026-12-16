@@ -31,7 +31,7 @@ impl IokitMigServer {
                 let n_va = if n_bytes.is_empty() {
                     0
                 } else {
-                    match caller.vm.lock().map_ool_readonly(Arc::new(n_bytes)) {
+                    match caller.vm.lock().map_ool_copy_rw(Arc::new(n_bytes)) {
                         Ok(va) => va,
                         Err(e) => return Some(Err(e)),
                     }
@@ -39,7 +39,7 @@ impl IokitMigServer {
                 let t_va = if t_bytes.is_empty() {
                     0
                 } else {
-                    match caller.vm.lock().map_ool_readonly(Arc::new(t_bytes)) {
+                    match caller.vm.lock().map_ool_copy_rw(Arc::new(t_bytes)) {
                         Ok(va) => va,
                         Err(e) => return Some(Err(e)),
                     }
@@ -129,7 +129,7 @@ impl IokitMigServer {
                 let va = if raw.is_empty() {
                     0
                 } else {
-                    caller.vm.lock().map_ool_readonly(Arc::new(raw))?
+                    caller.vm.lock().map_ool_copy_rw(Arc::new(raw))?
                 };
                 Ok(Self::encode_single_ool_complex_reply(
                     req_hdr,
@@ -205,6 +205,10 @@ impl IokitMigServer {
                 Ok(Self::encode_single_port_complex_reply(req_hdr, caller_pn, None))
             })())?,
             MIG_MACH_PORT_GET_ATTRIBUTES => self.srv_3218_mach_port_get_attributes(req_hdr, body),
+            // `mach_port_space_info_from_user` / `mach_port_space_info` (`MIG 3223`)
+            3223 => Some(Self::srv_3223_mach_port_space_info(caller, target, req_hdr))?,
+            // `mach_port_dnrequest_info` (`MIG 3224`)
+            3224 => Some(Self::srv_3224_mach_port_dnrequest_info(target, req_hdr, body))?,
             3226 => {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 if r.skip_ndr().is_ok() {
@@ -350,6 +354,135 @@ impl IokitMigServer {
             _ => return None,
         };
         Some(res)
+    }
+
+    fn srv_3223_mach_port_space_info(
+        caller: &MachTaskContext,
+        target: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+    ) -> Result<Vec<u8>, KernReturn> {
+        const IPC_INFO_NAME_BYTES: usize = 28; // 7 * sizeof(natural_t)
+        let entries: Vec<(u32, u32, u32)> = {
+            let ipc = target.ipc.lock();
+            let (names, types) = ipc.port_names_and_types();
+            let mut list = Vec::with_capacity(names.len());
+            for (&raw_name, &ptype) in names.iter().zip(types.iter()) {
+                let obj_id = ipc
+                    .lookup_any_port(PortName(raw_name))
+                    .map(|p| ((p.kuid() as u32).wrapping_mul(0x9E37_79B1)) | 1)
+                    .unwrap_or(1);
+                list.push((raw_name, ptype, obj_id));
+            }
+            list
+        };
+
+        let max_idx = entries
+            .iter()
+            .map(|&(n, _, _)| (n >> 8) as usize)
+            .max()
+            .unwrap_or(0);
+        let use_indexed = max_idx <= 4096;
+        let table_cnt = if use_indexed {
+            (max_idx + 1).max(1)
+        } else {
+            entries.len() + 1
+        };
+
+        let mut table_bytes = alloc::vec![0u8; table_cnt * IPC_INFO_NAME_BYTES];
+        // Slot 0 sentinel matching XNU `mach_port_space_info` (`iin_name = 0xff, iin_type = 0`).
+        table_bytes[0..4].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+
+        for (seq_i, &(raw_name, ptype, obj_id)) in entries.iter().enumerate() {
+            let slot = if use_indexed {
+                ((raw_name >> 8) as usize).min(table_cnt - 1)
+            } else {
+                seq_i + 1
+            };
+            let base = slot * IPC_INFO_NAME_BYTES;
+            let words = [raw_name, 0u32, ptype, 1u32, obj_id, 0u32, 0u32];
+            for (wi, &w) in words.iter().enumerate() {
+                table_bytes[base + wi * 4..base + (wi + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+
+        let table_byte_len = table_bytes.len() as u32;
+        let table_va = caller.vm.lock().map_ool_copy_rw(Arc::new(table_bytes))?;
+        let table_cnt_u32 = table_cnt as u32;
+        let table_next_u32 = table_cnt_u32.next_power_of_two().max(64);
+        let space_info_words = [0x0000_00FFu32, table_cnt_u32, table_next_u32, 0, 0, 0];
+
+        let mut out = Vec::with_capacity(100);
+        MachMsgHeaderWire {
+            msgh_bits: MACH_MSGH_BITS_COMPLEX | mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&2u32.to_le_bytes());
+        MachOolDescriptor64Wire {
+            address: table_va,
+            deallocate: false,
+            copy_options: MACH_MSG_VIRTUAL_COPY,
+            size: table_byte_len,
+        }
+        .encode(&mut out);
+        MachOolDescriptor64Wire {
+            address: 0,
+            deallocate: false,
+            copy_options: MACH_MSG_VIRTUAL_COPY,
+            size: 0,
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        for w in space_info_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&table_cnt_u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
+    fn srv_3224_mach_port_dnrequest_info(
+        target: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        if r.skip_ndr().is_err() {
+            return Ok(encode_mig_error_reply(req_hdr, KernReturn::MigBadArguments));
+        }
+        let Ok(raw_name) = r.read_u32() else {
+            return Ok(encode_mig_error_reply(req_hdr, KernReturn::MigBadArguments));
+        };
+        let used = match target.ipc.lock().lookup_any_port(PortName(raw_name)) {
+            Ok(port) => port.dead_name_watcher_count() as u32,
+            Err(kr) => return Ok(encode_mig_error_reply(req_hdr, kr)),
+        };
+        let total = if used == 0 {
+            0
+        } else {
+            used.next_power_of_two().max(16)
+        };
+        let mut out = Vec::with_capacity(44);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&used.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
     }
 
     fn srv_3213_mach_port_request_notification(

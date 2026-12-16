@@ -12,6 +12,37 @@ fn copyin_path_or_fd(proc: &BsdProcess, va_or_fd: u64, by_path: bool) -> BsdResu
     }
 }
 
+#[inline]
+fn encode_stat64_with_overrides(
+    proc: &BsdProcess,
+    mut info: VfsStatInfo,
+    path_ref: &str,
+    follow_leaf: bool,
+) -> [u8; 144] {
+    if (info.mode & 0o170000) == 0o040000
+        && !matches!(path_ref, "/private/var/db/mds" | "/var/db/mds")
+    {
+        if let Some(dir_perm) = proc.vfs.get_dir_mode_override(path_ref, follow_leaf) {
+            info.mode = 0o040000 | (dir_perm & 0o7777);
+        }
+    }
+    let dev_id = proc.vfs.fast_fsid0_for_path(path_ref);
+    let st_fl = proc.vfs.get_path_bsd_flags(path_ref, follow_leaf);
+    let owner_opt = proc.vfs.get_path_owner(path_ref, follow_leaf);
+    let (uid, gid) = owner_opt.unwrap_or_else(|| {
+        (
+            proc.euid.load(Ordering::Acquire),
+            proc.egid.load(Ordering::Acquire),
+        )
+    });
+    let mut wire = encode_darwin_stat64_info(info, path_ref, dev_id, uid, gid, st_fl);
+    if let Some((ov_u, ov_g)) = owner_opt {
+        wire[16..20].copy_from_slice(&ov_u.to_le_bytes());
+        wire[20..24].copy_from_slice(&ov_g.to_le_bytes());
+    }
+    wire
+}
+
 impl XnuSyscallRouter {
     pub(super) fn try_handle_fs_stat_attr_syscall(
         &self,
@@ -35,16 +66,7 @@ impl XnuSyscallRouter {
                     matches!(num, SYS_STAT64 | SYS_STAT64_EXTENDED | SYS_STAT | SYS_STAT_EXTENDED);
                 let norm = copyin_cwd_path(proc, frame.arg0_rdi)?;
                 let info = proc.vfs.stat_path_ex(&norm, follow_leaf)?;
-                let dev_id = proc.vfs.fast_fsid0_for_path(&norm);
-                let st_fl = proc.vfs.get_path_bsd_flags(&norm, follow_leaf);
-                let wire = encode_darwin_stat64_info(
-                    info,
-                    &norm,
-                    dev_id,
-                    proc.euid.load(Ordering::Acquire),
-                    proc.egid.load(Ordering::Acquire),
-                    st_fl,
-                );
+                let wire = encode_stat64_with_overrides(proc, info, &norm, follow_leaf);
                 proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
                 if matches!(
                     num,
@@ -65,16 +87,7 @@ impl XnuSyscallRouter {
                 let follow_leaf =
                     (flag & (AT_SYMLINK_NOFOLLOW_DARWIN | AT_SYMLINK_NOFOLLOW_ANY_DARWIN)) == 0;
                 let info = proc.vfs.stat_path_ex(&norm, follow_leaf)?;
-                let dev_id = proc.vfs.fast_fsid0_for_path(&norm);
-                let st_fl = proc.vfs.get_path_bsd_flags(&norm, follow_leaf);
-                let wire = encode_darwin_stat64_info(
-                    info,
-                    &norm,
-                    dev_id,
-                    proc.euid.load(Ordering::Acquire),
-                    proc.egid.load(Ordering::Acquire),
-                    st_fl,
-                );
+                let wire = encode_stat64_with_overrides(proc, info, &norm, follow_leaf);
                 proc.task.vm.lock().write_user_bytes(frame.arg2_rdx, &wire).map_err(Errno::from_kern_return)?;
                 Ok(0)
             }
@@ -85,16 +98,7 @@ impl XnuSyscallRouter {
                     (fds.stat_fd_ex(fd)?, fds.get_fd_path(fd).ok())
                 };
                 let p_ref = fd_path_opt.as_deref().unwrap_or("/");
-                let dev_id = proc.vfs.fast_fsid0_for_path(p_ref);
-                let st_fl = proc.vfs.get_path_bsd_flags(p_ref, false);
-                let wire = encode_darwin_stat64_info(
-                    info,
-                    p_ref,
-                    dev_id,
-                    proc.euid.load(Ordering::Acquire),
-                    proc.egid.load(Ordering::Acquire),
-                    st_fl,
-                );
+                let wire = encode_stat64_with_overrides(proc, info, p_ref, false);
                 proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
                 if matches!(num, SYS_FSTAT64_EXTENDED | SYS_FSTAT_EXTENDED) {
                     proc.vfs.phase21.kauth_acl_ext.handle_sys_xsecurity_readout(

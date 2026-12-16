@@ -292,7 +292,7 @@ impl IokitMigServer {
         }
         let byte_len = raw_bytes.len() as u32;
         let word_cnt = words.len() as u32;
-        let ool_va = caller.vm.lock().map_ool_readonly(Arc::new(raw_bytes))?;
+        let ool_va = caller.vm.lock().map_ool_copy_rw(Arc::new(raw_bytes))?;
 
         let mut out = Vec::with_capacity(60);
         MachMsgHeaderWire {

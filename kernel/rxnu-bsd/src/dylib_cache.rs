@@ -1,13 +1,14 @@
-//! Stage M51 (`v9.1.0`), Wave 13 (`M244`) & Wave 14 (`M249`) — System-Wide Pre-Warmed Shared Dylib,
-//! Cryptex/Apps `FilePageSource`, `VfsStatInfo`, & Negative `ENOENT` Accelerator:
-//! 1. Canonical immutable HFS+ `VfsEntry::StreamingApfsFile` source cache (`GLOBAL_HFS_SOURCE_CACHE`)
-//!    covering `IMMUTABLE_DYLIB_PREFIXES` (`/System/`, `/usr/lib/`, `/Applications/`, `/Library/Apple/`,
-//!    `/Install macOS Sequoia.app/`, etc.) with zero-allocation `&str` read-lock lookups!
-//! 2. `O(1)` immutable HFS+ `VfsStatInfo` metadata cache (`GLOBAL_HFS_STAT_CACHE`, capped at `4,096`)
-//!    and negative `ENOENT` / resolved-miss caches (`GLOBAL_HFS_NEGATIVE_CACHE`, `GLOBAL_HFS_RESOLVE_MISS_CACHE`).
+//! Stage M51 (`v9.1.0`), Wave 13 (`M244`), Wave 14 (`M249`) & Wave 16 — System-Wide Pre-Warmed Shared Dylib,
+//! Cryptex/Apps `FilePageSource`, `VfsStatInfo`, & Negative `ENOENT` Accelerator (HFS+ & Native APFS Root):
+//! 1. Canonical immutable disk-root `VfsEntry` source cache (`GLOBAL_HFS_SOURCE_CACHE`) covering
+//!    immutable system trees (`/System/`, `/usr/`, `/Library/`, `/Applications/`, `/bin/`, `/sbin/`,
+//!    `/Install macOS ...`) with zero-allocation `&str` read-lock lookups!
+//! 2. `O(1)` immutable `VfsStatInfo` metadata cache (`GLOBAL_HFS_STAT_CACHE`, capped at `4,096`),
+//!    positive symlink-resolution cache (`GLOBAL_HFS_RESOLVE_HIT_CACHE`), and negative `ENOENT` /
+//!    resolved-miss caches (`GLOBAL_HFS_NEGATIVE_CACHE`, `GLOBAL_HFS_RESOLVE_MISS_CACHE`).
 //! 3. `4 KiB` slice-cached `StreamingApfsFile` `pread`/`read` fast-path (`GLOBAL_DYLIB_PREAD_CACHE`, `64 MiB`),
 //!    zero-allocation `GLOBAL_FILE_PAGE_CACHE` / `GLOBAL_DYLIB_PREAD_CACHE` cross-layer reuse for
-//!    `VerifiedCodePageSource`, and boot-time core Darwin 24 dylib pre-warmer (`prewarm_core_system_dylibs`).
+//!    `VerifiedCodePageSource`, and boot-time core Darwin dylib pre-warmer (`prewarm_core_system_dylibs`).
 
 pub use crate::dylib_cache_consts::*;
 use crate::mach_fat::{fat_slice_cache_hits, query_x86_64_slice_range, unwrap_fat_macho_source};
@@ -31,6 +32,8 @@ static GLOBAL_HFS_STAT_CACHE: IrqRwLock<BTreeMap<usize, BTreeMap<String, VfsStat
     IrqRwLock::new(BTreeMap::new());
 static GLOBAL_HFS_NEGATIVE_CACHE: IrqRwLock<BTreeMap<usize, BTreeSet<String>>> =
     IrqRwLock::new(BTreeMap::new());
+static GLOBAL_HFS_RESOLVE_HIT_CACHE: IrqRwLock<BTreeMap<(usize, bool), BTreeMap<String, String>>> =
+    IrqRwLock::new(BTreeMap::new());
 static GLOBAL_HFS_RESOLVE_MISS_CACHE: IrqRwLock<BTreeMap<(usize, bool), BTreeMap<String, String>>> =
     IrqRwLock::new(BTreeMap::new());
 static GLOBAL_DYLIB_PREAD_CACHE: IrqRwLock<BTreeMap<(u64, u64), Arc<Vec<u8>>>> =
@@ -45,12 +48,52 @@ static DYLIB_PREAD_PAGE_MISSES: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn is_cacheable_immutable_hfs_path(norm_path: &str) -> bool {
-    if norm_path == "/System/Volumes/Data" || norm_path.starts_with("/System/Volumes/Data/") {
+    if norm_path.len() <= 1
+        || !norm_path.starts_with('/')
+        || norm_path.ends_with('/')
+        || norm_path.contains("//")
+        || norm_path.ends_with("/.")
+        || norm_path.ends_with("/..")
+        || norm_path.contains("/./")
+        || norm_path.contains("/../")
+    {
         return false;
+    }
+    if norm_path == "/System/Volumes/Data"
+        || norm_path.starts_with("/System/Volumes/Data/")
+        || norm_path == "/dev"
+        || norm_path.starts_with("/dev/")
+        || norm_path == "/private"
+        || norm_path.starts_with("/private/")
+        || norm_path == "/Volumes"
+        || norm_path.starts_with("/Volumes/")
+        || norm_path.starts_with("/tmp")
+        || norm_path == "/var"
+        || norm_path.starts_with("/var/")
+        || norm_path == "/etc"
+        || norm_path.starts_with("/etc/")
+        || norm_path == "/Users"
+        || norm_path.starts_with("/Users/")
+    {
+        return false;
+    }
+    if matches!(
+        norm_path,
+        "/System" | "/usr" | "/Library" | "/Applications" | "/bin" | "/sbin"
+    ) || norm_path.starts_with("/usr/")
+        || norm_path.starts_with("/Library/")
+        || norm_path.starts_with("/Install macOS ")
+    {
+        return true;
     }
     IMMUTABLE_DYLIB_PREFIXES
         .iter()
         .any(|&prefix| norm_path.starts_with(prefix))
+}
+
+#[inline]
+pub fn is_cacheable_hfs_path(norm_path: &str) -> bool {
+    is_cacheable_immutable_hfs_path(norm_path)
 }
 
 pub fn lookup_cached_hfs_entry(hfs_vol_key: usize, norm_path: &str) -> Option<VfsEntry> {
@@ -74,13 +117,13 @@ pub fn insert_cached_hfs_entry(hfs_vol_key: usize, norm_path: &str, entry: &VfsE
     }
     if !matches!(
         entry,
-        VfsEntry::StreamingApfsFile { .. } | VfsEntry::Symlink { .. }
+        VfsEntry::StreamingApfsFile { .. } | VfsEntry::Symlink { .. } | VfsEntry::Directory(_)
     ) {
         return;
     }
     let mut g = GLOBAL_HFS_SOURCE_CACHE.write();
     if g.get(&hfs_vol_key)
-        .map_or(false, |m| m.contains_key(norm_path))
+        .is_some_and(|m| m.contains_key(norm_path))
     {
         return;
     }
@@ -118,7 +161,7 @@ pub fn insert_cached_hfs_stat(hfs_vol_key: usize, norm_path: &str, stat: VfsStat
     }
     let mut g = GLOBAL_HFS_STAT_CACHE.write();
     if g.get(&hfs_vol_key)
-        .map_or(false, |m| m.contains_key(norm_path))
+        .is_some_and(|m| m.contains_key(norm_path))
     {
         return;
     }
@@ -142,11 +185,16 @@ pub fn is_cached_hfs_negative_path(hfs_vol_key: usize, norm_path: &str) -> bool 
     let hit = GLOBAL_HFS_NEGATIVE_CACHE
         .read()
         .get(&hfs_vol_key)
-        .map_or(false, |s| s.contains(norm_path));
+        .is_some_and(|s| s.contains(norm_path));
     if hit {
         HFS_NEGATIVE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
     }
     hit
+}
+
+#[inline]
+pub fn lookup_negative_hfs_path(hfs_vol_key: usize, norm_path: &str) -> bool {
+    is_cached_hfs_negative_path(hfs_vol_key, norm_path)
 }
 
 pub fn insert_cached_hfs_negative_path(hfs_vol_key: usize, norm_path: &str) {
@@ -154,7 +202,7 @@ pub fn insert_cached_hfs_negative_path(hfs_vol_key: usize, norm_path: &str) {
         return;
     }
     let mut g = GLOBAL_HFS_NEGATIVE_CACHE.write();
-    if g.get(&hfs_vol_key).map_or(false, |s| s.contains(norm_path)) {
+    if g.get(&hfs_vol_key).is_some_and(|s| s.contains(norm_path)) {
         return;
     }
     let total: usize = g.values().map(|s| s.len()).sum();
@@ -168,6 +216,61 @@ pub fn insert_cached_hfs_negative_path(hfs_vol_key: usize, norm_path: &str) {
     g.entry(hfs_vol_key)
         .or_default()
         .insert(String::from(norm_path));
+}
+
+#[inline]
+pub fn insert_negative_hfs_path(hfs_vol_key: usize, norm_path: &str) {
+    insert_cached_hfs_negative_path(hfs_vol_key, norm_path);
+}
+
+pub fn lookup_cached_hfs_resolved_hit(
+    hfs_vol_key: usize,
+    follow_leaf: bool,
+    path: &str,
+) -> Option<String> {
+    if hfs_vol_key == 0 || !is_cacheable_immutable_hfs_path(path) {
+        return None;
+    }
+    let hit = GLOBAL_HFS_RESOLVE_HIT_CACHE
+        .read()
+        .get(&(hfs_vol_key, follow_leaf))
+        .and_then(|m| m.get(path))
+        .cloned();
+    if hit.is_some() {
+        HFS_STAT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    hit
+}
+
+pub fn insert_cached_hfs_resolved_hit(
+    hfs_vol_key: usize,
+    follow_leaf: bool,
+    path: &str,
+    resolved_canon: &str,
+) {
+    if hfs_vol_key == 0
+        || !is_cacheable_immutable_hfs_path(path)
+        || !is_cacheable_immutable_hfs_path(resolved_canon)
+    {
+        return;
+    }
+    let mut g = GLOBAL_HFS_RESOLVE_HIT_CACHE.write();
+    if g.get(&(hfs_vol_key, follow_leaf))
+        .is_some_and(|m| m.contains_key(path))
+    {
+        return;
+    }
+    let total: usize = g.values().map(|m| m.len()).sum();
+    if total >= MAX_CACHED_HFS_STATS {
+        if let Some(sub) = g.values_mut().find(|m| !m.is_empty()) {
+            if let Some(first_k) = sub.keys().next().cloned() {
+                sub.remove(first_k.as_str());
+            }
+        }
+    }
+    g.entry((hfs_vol_key, follow_leaf))
+        .or_default()
+        .insert(String::from(path), String::from(resolved_canon));
 }
 
 pub fn lookup_cached_hfs_resolved_miss(
@@ -203,7 +306,7 @@ pub fn insert_cached_hfs_resolved_miss(
     }
     let mut g = GLOBAL_HFS_RESOLVE_MISS_CACHE.write();
     if g.get(&(hfs_vol_key, follow_leaf))
-        .map_or(false, |m| m.contains_key(path))
+        .is_some_and(|m| m.contains_key(path))
     {
         return;
     }
@@ -232,19 +335,28 @@ pub fn invalidate_cached_hfs_path(norm_path: &str) {
     {
         let mut g = GLOBAL_HFS_SOURCE_CACHE.write();
         for sub in g.values_mut() {
-            sub.remove(norm_path);
+            sub.retain(|k, _| !path_equals_or_is_under(k.as_str(), norm_path));
         }
     }
     {
         let mut g = GLOBAL_HFS_STAT_CACHE.write();
         for sub in g.values_mut() {
-            sub.remove(norm_path);
+            sub.retain(|k, _| !path_equals_or_is_under(k.as_str(), norm_path));
         }
     }
     {
         let mut g = GLOBAL_HFS_NEGATIVE_CACHE.write();
         for sub in g.values_mut() {
             sub.retain(|k| !path_equals_or_is_under(k.as_str(), norm_path));
+        }
+    }
+    {
+        let mut g = GLOBAL_HFS_RESOLVE_HIT_CACHE.write();
+        for sub in g.values_mut() {
+            sub.retain(|k, v| {
+                !path_equals_or_is_under(k.as_str(), norm_path)
+                    && !path_equals_or_is_under(v.as_str(), norm_path)
+            });
         }
     }
     {

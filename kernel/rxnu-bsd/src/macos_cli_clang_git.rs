@@ -128,24 +128,51 @@ pub struct ParsedPosixSpawnArgsDesc {
     pub port_actions: Vec<ParsedSpawnPortAction>,
 }
 
-/// Parses a serialized `struct _posix_spawnattr` byte slice (`>= 16` bytes on `x86_64-apple-darwin`).
+/// Parses a serialized `struct _posix_spawnattr` byte slice (`x86_64-apple-darwin` Darwin 24 & Darwin 25),
+/// tolerating short prefixes, higher `psa_flags` bits, and extended Darwin 25 Conclave
+/// (`_posix_spawnattr_set_conclave_id_np`) / MAC policy extension fields without returning `EINVAL`.
 pub fn parse_posix_spawnattr_bytes(raw: &[u8]) -> BsdResult<ParsedSpawnAttr> {
-    if raw.len() < PSA_MIN_BYTES {
-        return Err(Errno::Einval);
-    }
+    let flags = if raw.len() >= PSA_OFF_FLAGS + 2 {
+        read_le_u16(raw, PSA_OFF_FLAGS)?
+    } else {
+        0
+    };
+    let sigdefault = if raw.len() >= PSA_OFF_SIGDEFAULT + 4 {
+        read_le_u32(raw, PSA_OFF_SIGDEFAULT)?
+    } else {
+        0
+    };
+    let sigmask = if raw.len() >= PSA_OFF_SIGMASK + 4 {
+        read_le_u32(raw, PSA_OFF_SIGMASK)?
+    } else {
+        0
+    };
+    let pgroup = if raw.len() >= PSA_OFF_PGROUP + 4 {
+        read_le_i32(raw, PSA_OFF_PGROUP)?
+    } else {
+        0
+    };
     let mut binprefs = [0i32; 4];
     if raw.len() >= PSA_OFF_BINPREFS + 16 {
         for (i, slot) in binprefs.iter_mut().enumerate() {
             *slot = read_le_i32(raw, PSA_OFF_BINPREFS + i * 4)?;
         }
     }
-    let pcontrol = if raw.len() >= PSA_OFF_PCONTROL + 4 { read_le_i32(raw, PSA_OFF_PCONTROL)? } else { 0 };
-    let apptype = if raw.len() >= PSA_OFF_APPTYPE + 4 { read_le_i32(raw, PSA_OFF_APPTYPE)? } else { 0 };
+    let pcontrol = if raw.len() >= PSA_OFF_PCONTROL + 4 {
+        read_le_i32(raw, PSA_OFF_PCONTROL)?
+    } else {
+        0
+    };
+    let apptype = if raw.len() >= PSA_OFF_APPTYPE + 4 {
+        read_le_i32(raw, PSA_OFF_APPTYPE)?
+    } else {
+        0
+    };
     Ok(ParsedSpawnAttr {
-        flags: read_le_u16(raw, PSA_OFF_FLAGS)?,
-        sigdefault: read_le_u32(raw, PSA_OFF_SIGDEFAULT)?,
-        sigmask: read_le_u32(raw, PSA_OFF_SIGMASK)?,
-        pgroup: read_le_i32(raw, PSA_OFF_PGROUP)?,
+        flags,
+        sigdefault,
+        sigmask,
+        pgroup,
         binprefs,
         pcontrol,
         apptype,
@@ -309,20 +336,34 @@ pub fn decode_darwin24_posix_spawn_args_desc(
         (0, 0)
     };
 
-    let attr = if attr_uptr != 0 || attr_size != 0 {
+    let attr = if attr_size == 0 {
+        ParsedSpawnAttr::default()
+    } else {
         if !is_valid_user_va(attr_uptr) {
             return Err(Errno::Efault);
         }
-        if !(PSA_MIN_BYTES..=PSA_MAX_BYTES).contains(&attr_size) {
-            return Err(Errno::Einval);
-        }
-        let ab = vm.read_user_bytes(attr_uptr, attr_size.min(PSA_READ_PREFIX_BYTES)).map_err(Errno::from_kern_return)?;
+        let prefix_len = attr_size.min(PSA_READ_PREFIX_BYTES);
+        let ab = match vm.read_user_bytes(attr_uptr, prefix_len) {
+            Ok(b) => b,
+            Err(_) if prefix_len > (PSA_OFF_APPTYPE + 4) => {
+                match vm.read_user_bytes(attr_uptr, PSA_OFF_APPTYPE + 4) {
+                    Ok(b) => b,
+                    Err(_) => vm
+                        .read_user_bytes(attr_uptr, attr_size.min(PSA_MIN_BYTES))
+                        .map_err(Errno::from_kern_return)?,
+                }
+            }
+            Err(_) if prefix_len > 2 => vm
+                .read_user_bytes(attr_uptr, 2)
+                .map_err(Errno::from_kern_return)?,
+            Err(kr) => return Err(Errno::from_kern_return(kr)),
+        };
         parse_posix_spawnattr_bytes(&ab)?
-    } else {
-        ParsedSpawnAttr::default()
     };
 
-    let file_actions = if fa_uptr != 0 || fa_size != 0 {
+    let file_actions = if fa_size == 0 {
+        Vec::new()
+    } else {
         if !is_valid_user_va(fa_uptr) {
             return Err(Errno::Efault);
         }
@@ -331,11 +372,11 @@ pub fn decode_darwin24_posix_spawn_args_desc(
         }
         let fb = vm.read_user_bytes(fa_uptr, fa_size).map_err(Errno::from_kern_return)?;
         parse_posix_spawn_file_actions_bytes(&fb)?
-    } else {
-        Vec::new()
     };
 
-    let port_actions = if pa_uptr != 0 || pa_size != 0 {
+    let port_actions = if pa_size == 0 {
+        Vec::new()
+    } else {
         if !is_valid_user_va(pa_uptr) {
             return Err(Errno::Efault);
         }
@@ -344,8 +385,6 @@ pub fn decode_darwin24_posix_spawn_args_desc(
         }
         let pb = vm.read_user_bytes(pa_uptr, pa_size).map_err(Errno::from_kern_return)?;
         parse_posix_spawn_port_actions_bytes(&pb)?
-    } else {
-        Vec::new()
     };
 
     Ok(ParsedPosixSpawnArgsDesc { attr, file_actions, port_actions })

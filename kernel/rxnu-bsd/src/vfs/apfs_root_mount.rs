@@ -4,7 +4,8 @@
 //! (backed by `NativeApfsVolume`'s bounded B-Tree block, extent, path, directory, and `decmpfs`
 //! LRU caches) and resolves all files, directories, symlinks, and extended attributes on demand
 //! while keeping `/dev`, `/private/tmp`, `/private/var`, `RXNUOVL1`, and copy-up writes mutable
-//! in the `RamFs` overlay.
+//! in the `RamFs` overlay, accelerated by `O(1)` lock-free `dylib_cache` positive `VfsEntry` /
+//! `VfsStatInfo` and negative `ENOENT` fast-paths (`dyld-1387.2` shared-cache probe storm guard).
 
 use super::*;
 use rxnu_apfs::{ApfsError, ApfsNodeKind};
@@ -12,15 +13,20 @@ use rxnu_hal::sync::IrqSpinLock;
 
 const APFS_ROOT_METADATA_CACHE_BLOCKS: usize = 2_048;
 
-static GLOBAL_APFS_OID_PATH_MAP: IrqSpinLock<BTreeMap<u64, String>> =
+static GLOBAL_APFS_OID_PATH_MAP: IrqSpinLock<BTreeMap<(u64, u64), String>> =
     IrqSpinLock::new(BTreeMap::new());
 
-fn record_apfs_oid_path(oid: u64, path: &str) {
+fn record_apfs_oid_path(volume_cache_ns: u64, oid: u64, path: &str) {
     if oid >= 2 && path.starts_with('/') && !path.contains('\0') {
+        let owned_path = String::from(path);
+        let key = (volume_cache_ns, oid);
         let mut g = GLOBAL_APFS_OID_PATH_MAP.lock();
-        if g.len() < 16_384 {
-            g.entry(oid).or_insert_with(|| String::from(path));
+        if g.len() >= 16_384 && !g.contains_key(&key) {
+            if let Some(&first_k) = g.keys().next() {
+                g.remove(&first_k);
+            }
         }
+        g.entry(key).or_insert(owned_path);
     }
 }
 
@@ -35,6 +41,22 @@ fn is_whiteout_path_apfs(whiteouts: &alloc::collections::BTreeSet<String>, path:
         }
         cur = &cur[..slash];
         if whiteouts.contains(cur) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn has_ramfs_overlay_or_symlink_prefix(
+    map: &BTreeMap<String, VfsEntry>,
+    canon_path: &str,
+) -> bool {
+    if map.contains_key(canon_path) {
+        return true;
+    }
+    for (idx, b) in canon_path.bytes().enumerate().skip(1) {
+        if b == b'/' && matches!(map.get(&canon_path[..idx]), Some(VfsEntry::Symlink { .. })) {
             return true;
         }
     }
@@ -61,6 +83,20 @@ impl MountedApfsRoot {
     pub fn cache_id_for_oid(&self, oid: u64) -> u64 {
         self.volume_cache_ns | (oid & 0x0000_FFFF_FFFF_FFFF)
     }
+
+    /// Returns a unique, non-zero `dylib_cache` volume key immune to heap `Arc` address reuse
+    /// across distinct `RamFs` instances.
+    #[inline]
+    pub fn dylib_cache_vol_key(&self) -> usize {
+        #[cfg(target_pointer_width = "64")]
+        {
+            self.volume_cache_ns as usize
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            ((self.volume_cache_ns >> 32) as usize) | 1
+        }
+    }
 }
 
 impl RamFs {
@@ -77,7 +113,7 @@ impl RamFs {
             let apsb = vg.apsb().clone();
             let has_tmp = vg
                 .lookup_path("/tmp", false)
-                .map_or(false, |(_, info)| matches!(info.kind, ApfsNodeKind::Symlink { .. }));
+                .is_ok_and(|(_, info)| matches!(info.kind, ApfsNodeKind::Symlink { .. }));
             (
                 apsb.volname,
                 vg.block_size() as u32,
@@ -130,22 +166,33 @@ impl RamFs {
     /// Returns `true` when either a lazy HFS+ root or a lazy native APFS root volume is mounted.
     #[inline]
     pub fn has_mounted_disk_root(&self) -> bool {
-        self.hfs_root.lock().is_some() || self.apfs_root.lock().is_some()
+        let has_hfs = self.hfs_root.lock().is_some();
+        has_hfs || self.apfs_root.lock().is_some()
     }
 
     pub(super) fn resolve_apfs_oid_for_fsgetpath(&self, objid: u64) -> Option<String> {
-        if let Some(cp) = GLOBAL_APFS_OID_PATH_MAP.lock().get(&objid).cloned() {
-            if !is_whiteout_path_apfs(&self.hfs_whiteouts.lock(), &cp) {
+        let apfs = self.apfs_root.lock().clone()?;
+        // Bind outside `if let` so `GLOBAL_APFS_OID_PATH_MAP` drops BEFORE `self.hfs_whiteouts.lock()`!
+        let cached_oid_path = {
+            let g = GLOBAL_APFS_OID_PATH_MAP.lock();
+            g.get(&(apfs.volume_cache_ns, objid)).cloned()
+        };
+        if let Some(cp) = cached_oid_path {
+            let whiteout = is_whiteout_path_apfs(&self.hfs_whiteouts.lock(), &cp);
+            if !whiteout {
                 return Some(cp);
             }
         }
-        let apfs = self.apfs_root.lock().clone()?;
-        let path_opt = apfs.vol.lock().resolve_oid_to_path(objid).ok()?;
+        let path_opt = {
+            let mut vg = apfs.vol.lock();
+            vg.resolve_oid_to_path(objid).ok()?
+        };
         let p = path_opt?;
-        if is_whiteout_path_apfs(&self.hfs_whiteouts.lock(), &p) {
+        let whiteout = is_whiteout_path_apfs(&self.hfs_whiteouts.lock(), &p);
+        if whiteout {
             return None;
         }
-        record_apfs_oid_path(objid, &p);
+        record_apfs_oid_path(apfs.volume_cache_ns, objid, &p);
         Some(p)
     }
 
@@ -153,10 +200,66 @@ impl RamFs {
         apfs: &Arc<MountedApfsRoot>,
         cand: &str,
     ) -> Option<String> {
-        let (_, info) = apfs.vol.lock().lookup_path(cand, false).ok()?;
+        let vol_key = apfs.dylib_cache_vol_key();
+        if let Some(cached_entry) = crate::dylib_cache::lookup_cached_hfs_entry(vol_key, cand) {
+            return match cached_entry {
+                VfsEntry::Symlink { target, .. } => Some(target),
+                _ => None,
+            };
+        }
+        if let Some(st) = crate::dylib_cache::lookup_cached_hfs_stat(vol_key, cand) {
+            if (st.mode & 0o170000) != 0o120000 {
+                return None;
+            }
+        }
+        if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, cand) {
+            return None;
+        }
+
+        let lookup_res = {
+            let mut vg = apfs.vol.lock();
+            vg.lookup_path(cand, false)
+        };
+        let (canon, info) = match lookup_res {
+            Ok(v) => v,
+            Err(ApfsError::NotFound) => {
+                crate::dylib_cache::insert_cached_hfs_negative_path(vol_key, cand);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        record_apfs_oid_path(apfs.volume_cache_ns, info.oid, &canon);
+        if canon == cand {
+            crate::dylib_cache::insert_cached_hfs_stat(
+                vol_key,
+                &canon,
+                VfsStatInfo {
+                    mode: info.mode,
+                    ino: info.oid,
+                    size: info.size,
+                    mtime_sec: info.mtime_unix,
+                },
+            );
+        }
         match info.kind {
-            ApfsNodeKind::Symlink { target } => Some(target),
-            _ => None,
+            ApfsNodeKind::Symlink { target } => {
+                if canon == cand {
+                    let sym_entry = VfsEntry::Symlink {
+                        path: canon,
+                        target: target.clone(),
+                    };
+                    crate::dylib_cache::insert_cached_hfs_entry(vol_key, cand, &sym_entry);
+                }
+                Some(target)
+            }
+            ApfsNodeKind::Directory => {
+                if canon == cand {
+                    let dir_entry = VfsEntry::Directory(canon);
+                    crate::dylib_cache::insert_cached_hfs_entry(vol_key, cand, &dir_entry);
+                }
+                None
+            }
+            ApfsNodeKind::RegularFile { .. } => None,
         }
     }
 
@@ -167,39 +270,143 @@ impl RamFs {
         path: &str,
         follow_leaf: bool,
     ) -> Option<BsdResult<String>> {
-        match apfs.vol.lock().lookup_path(path, follow_leaf) {
-            Ok((canon, _)) => {
+        let vol_key = apfs.dylib_cache_vol_key();
+        if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, path) {
+            return None;
+        }
+        if let Some(st) = crate::dylib_cache::lookup_cached_hfs_stat(vol_key, path) {
+            let is_symlink = (st.mode & 0o170000) == 0o120000;
+            if (!follow_leaf || !is_symlink)
+                && !is_whiteout_path_apfs(whiteouts, path)
+                && !has_ramfs_overlay_or_symlink_prefix(map, path)
+            {
+                return Some(Ok(String::from(path)));
+            }
+        }
+        if let Some(canon) =
+            crate::dylib_cache::lookup_cached_hfs_resolved_hit(vol_key, follow_leaf, path)
+        {
+            if !canon.starts_with("/private/")
+                && !canon.starts_with("/dev/")
+                && !is_whiteout_path_apfs(whiteouts, &canon)
+                && !has_ramfs_overlay_or_symlink_prefix(map, &canon)
+            {
+                return Some(Ok(canon));
+            }
+        }
+
+        let lookup_res = {
+            let mut vg = apfs.vol.lock();
+            match vg.lookup_path(path, follow_leaf) {
+                Ok(v) => Ok(v),
+                Err(ApfsError::NotFound) => {
+                    let parent = match path.rfind('/') {
+                        Some(0) | None => "/",
+                        Some(idx) => &path[..idx],
+                    };
+                    let parent_is_direct_dir = parent == "/"
+                        || matches!(
+                            vg.lookup_path(parent, false),
+                            Ok((ref cp, ref pi))
+                                if cp == parent && matches!(pi.kind, ApfsNodeKind::Directory)
+                        );
+                    let leaf_absent = !follow_leaf
+                        || matches!(vg.lookup_path(path, false), Err(ApfsError::NotFound));
+                    Err((ApfsError::NotFound, parent_is_direct_dir && leaf_absent))
+                }
+                Err(e) => Err((e, false)),
+            }
+        };
+
+        match lookup_res {
+            Ok((canon, info)) => {
                 if !canon.starts_with("/private/")
                     && !canon.starts_with("/dev/")
                     && !is_whiteout_path_apfs(whiteouts, &canon)
-                    && !map.contains_key(&canon)
+                    && !has_ramfs_overlay_or_symlink_prefix(map, &canon)
                 {
+                    record_apfs_oid_path(apfs.volume_cache_ns, info.oid, &canon);
+                    crate::dylib_cache::insert_cached_hfs_stat(
+                        vol_key,
+                        &canon,
+                        VfsStatInfo {
+                            mode: info.mode,
+                            ino: info.oid,
+                            size: info.size,
+                            mtime_sec: info.mtime_unix,
+                        },
+                    );
+                    if canon != path {
+                        crate::dylib_cache::insert_cached_hfs_resolved_hit(
+                            vol_key,
+                            follow_leaf,
+                            path,
+                            &canon,
+                        );
+                    }
                     return Some(Ok(canon));
                 }
                 None
             }
-            Err(ApfsError::InvalidPath) => Some(Err(Errno::Eloop)),
+            Err((ApfsError::NotFound, direct_absent)) => {
+                if direct_absent
+                    && !is_whiteout_path_apfs(whiteouts, path)
+                    && !has_ramfs_overlay_or_symlink_prefix(map, path)
+                {
+                    crate::dylib_cache::insert_cached_hfs_negative_path(vol_key, path);
+                }
+                None
+            }
+            Err((ApfsError::InvalidPath, _)) => Some(Err(Errno::Eloop)),
             Err(_) => None,
         }
     }
 
     pub(super) fn lookup_apfs_root_fallback(&self, norm_path: &str) -> Option<VfsEntry> {
-        if norm_path.starts_with("/dev/")
-            || is_whiteout_path_apfs(&self.hfs_whiteouts.lock(), norm_path)
-        {
+        if norm_path.starts_with("/dev/") {
+            return None;
+        }
+        let whiteout = is_whiteout_path_apfs(&self.hfs_whiteouts.lock(), norm_path);
+        if whiteout {
             return None;
         }
         let apfs = self.apfs_root.lock().clone()?;
-        let vol_key = Arc::as_ptr(&apfs) as usize;
+        let vol_key = apfs.dylib_cache_vol_key();
         if let Some(cached) = crate::dylib_cache::lookup_cached_hfs_entry(vol_key, norm_path) {
             return Some(cached);
         }
-        let (canon, info) = apfs.vol.lock().lookup_path(norm_path, false).ok()?;
-        record_apfs_oid_path(info.oid, &canon);
+        if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, norm_path) {
+            return None;
+        }
+        let lookup_res = {
+            let mut vg = apfs.vol.lock();
+            vg.lookup_path(norm_path, false)
+        };
+        let (canon, info) = match lookup_res {
+            Ok(v) => v,
+            Err(ApfsError::NotFound) => {
+                crate::dylib_cache::insert_cached_hfs_negative_path(vol_key, norm_path);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        record_apfs_oid_path(apfs.volume_cache_ns, info.oid, &canon);
+        if canon == norm_path {
+            crate::dylib_cache::insert_cached_hfs_stat(
+                vol_key,
+                &canon,
+                VfsStatInfo {
+                    mode: info.mode,
+                    ino: info.oid,
+                    size: info.size,
+                    mtime_sec: info.mtime_unix,
+                },
+            );
+        }
         let built = match info.kind {
-            ApfsNodeKind::Directory => VfsEntry::Directory(canon),
+            ApfsNodeKind::Directory => VfsEntry::Directory(canon.clone()),
             ApfsNodeKind::Symlink { target } => VfsEntry::Symlink {
-                path: canon,
+                path: canon.clone(),
                 target,
             },
             ApfsNodeKind::RegularFile { .. } => {
@@ -211,30 +418,62 @@ impl RamFs {
                     cid,
                 );
                 VfsEntry::StreamingApfsFile {
-                    path: canon,
+                    path: canon.clone(),
                     source: src,
                     mode: info.mode,
                 }
             }
         };
-        crate::dylib_cache::insert_cached_hfs_entry(vol_key, norm_path, &built);
+        if canon == norm_path {
+            crate::dylib_cache::insert_cached_hfs_entry(vol_key, norm_path, &built);
+        }
         Some(built)
     }
 
     pub(super) fn stat_apfs_root_fallback(&self, norm_path: &str) -> Option<VfsStatInfo> {
-        if norm_path.starts_with("/dev/")
-            || is_whiteout_path_apfs(&self.hfs_whiteouts.lock(), norm_path)
-        {
+        if norm_path.starts_with("/dev/") {
+            return None;
+        }
+        let whiteout = is_whiteout_path_apfs(&self.hfs_whiteouts.lock(), norm_path);
+        if whiteout {
             return None;
         }
         let apfs = self.apfs_root.lock().clone()?;
-        let (canon, info) = apfs.vol.lock().lookup_path(norm_path, false).ok()?;
-        record_apfs_oid_path(info.oid, &canon);
-        Some(VfsStatInfo {
+        let vol_key = apfs.dylib_cache_vol_key();
+        if let Some(mut cached_stat) =
+            crate::dylib_cache::lookup_cached_hfs_stat(vol_key, norm_path)
+        {
+            cached_stat.mtime_sec = self.effective_mtime(norm_path, cached_stat.mtime_sec);
+            return Some(cached_stat);
+        }
+        if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, norm_path) {
+            return None;
+        }
+        let lookup_res = {
+            let mut vg = apfs.vol.lock();
+            vg.lookup_path(norm_path, false)
+        };
+        let (canon, info) = match lookup_res {
+            Ok(v) => v,
+            Err(ApfsError::NotFound) => {
+                crate::dylib_cache::insert_cached_hfs_negative_path(vol_key, norm_path);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        record_apfs_oid_path(apfs.volume_cache_ns, info.oid, &canon);
+        let raw_stat = VfsStatInfo {
             mode: info.mode,
             ino: info.oid,
             size: info.size,
-            mtime_sec: self.effective_mtime(norm_path, info.mtime_unix),
+            mtime_sec: info.mtime_unix,
+        };
+        if canon == norm_path {
+            crate::dylib_cache::insert_cached_hfs_stat(vol_key, norm_path, raw_stat);
+        }
+        Some(VfsStatInfo {
+            mtime_sec: self.effective_mtime(norm_path, raw_stat.mtime_sec),
+            ..raw_stat
         })
     }
 
@@ -249,7 +488,11 @@ impl RamFs {
         let Some(apfs) = self.apfs_root.lock().clone() else {
             return;
         };
-        let Ok(entries) = apfs.vol.lock().readdir_entries(norm_dir) else {
+        let entries_opt = {
+            let mut vg = apfs.vol.lock();
+            vg.readdir_entries(norm_dir).ok()
+        };
+        let Some(entries) = entries_opt else {
             return;
         };
         let whiteouts = self.hfs_whiteouts.lock();

@@ -681,19 +681,56 @@ pub(super) fn handle_preempt_sigsuspend_syscall(frame: &SyscallFrame) -> Syscall
         (p, tid)
     };
     let temp_mask = frame.arg0_rdi as u32;
-    let (saved_mask, has_sig) = {
+    let disp_opt = {
         let mut sigs = proc.signals.lock();
         let prev = sigs.blocked_mask;
         let (eff_temp, _) = proc.vfs.phase23.adjtime_sigsuspend.evaluate_sigsuspend_raw(
             proc.pid, prev, temp_mask, sigs.pending_mask,
         );
         sigs.set_blocked_mask(eff_temp);
-        (prev, sigs.has_deliverable_for_thread(proc.pid, cur_tid))
+        let disp = if sigs.has_deliverable_for_thread(proc.pid, cur_tid) {
+            sigs.take_next_disposition_for_thread(proc.pid, cur_tid)
+        } else {
+            None
+        };
+        sigs.set_blocked_mask(prev);
+        disp
     };
-    if has_sig {
-        let act = deliver_pending_signal_or_eintr(&proc, frame);
-        proc.signals.lock().set_blocked_mask(saved_mask);
-        return act;
+    if let Some(disp) = disp_opt {
+        if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+            let cur = sched.active_idx();
+            sched.tasks[cur].io_wait_deadline_ns = None;
+        }
+        return match disp {
+            SignalDisposition::InvokeHandler { sig, action } => {
+                let gs_now = current_syscall_user_gs_base();
+                let mut saved_ctx =
+                    frame.to_saved_ring3_context(Errno::Eintr.code() as u64, proc.cr3_phys(), gs_now);
+                saved_ctx.rflags |= 1u64;
+                if let Some(mut sig_ctx) = build_ring3_signal_handler_context_for_thread(
+                    &proc, cur_tid, sig, &action, 0, 0, 0, 0, saved_ctx,
+                ) {
+                    sig_ctx.rflags |= 0x200;
+                    SyscallAction::SwitchToRing3Context(sig_ctx)
+                } else {
+                    SyscallAction::ReturnBsdError(Errno::Eintr.code())
+                }
+            }
+            SignalDisposition::TerminateDefault { sig } => {
+                let mut g = GLOBAL_PREEMPT_SCHED.lock();
+                if let Some(sched) = g.as_mut() {
+                    return sched.terminate_current_entry(-(sig as i32), true);
+                }
+                SyscallAction::ExitRing3Session(-(sig as i64))
+            }
+        };
     }
-    suspend_or_short_spin_restart(frame, &proc, 5_000_000_000)
+    if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+        let cur = sched.active_idx();
+        if sched.tasks[cur].io_wait_deadline_ns.is_none() {
+            sched.tasks[cur].io_wait_deadline_ns =
+                Some(monotonic_ns().saturating_add(3_600_000_000_000));
+        }
+    }
+    suspend_or_short_spin_restart(frame, &proc, 15_000_000)
 }

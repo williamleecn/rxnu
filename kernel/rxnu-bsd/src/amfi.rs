@@ -323,6 +323,147 @@ pub fn build_adhoc_signed_static_exit0_macho(identity: &str) -> BsdResult<Vec<u8
     sign_macho64_bytes_adhoc(&raw, identity)
 }
 
+/// Synthesizes and ad-hoc signs (`CS_CodeDirectory` SHA-256) a pure-Rust 64-bit `MH_DYLIB` for
+/// `/System/Library/PrivateFrameworks/SafeEjectGPU.framework/Versions/A/SafeEjectGPU` exporting
+/// `_OBJC_CLASS_$_SafeEjectGPU` and `_OBJC_METACLASS_$_SafeEjectGPU` as `EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE = 0` (`nil`),
+/// so `dyld-1387.2` binds `Activity Monitor` `GOT 0x100077080` to `nil` (`0x0`) with zero ObjC class metadata
+/// and `[[SafeEjectGPU alloc] init]` / `[nil gpus]` returns `nil` cleanly without throwing!
+pub fn build_adhoc_signed_nil_safeejectgpu_dylib() -> BsdResult<Vec<u8>> {
+    const ID_PATH: &[u8] =
+        b"/System/Library/PrivateFrameworks/SafeEjectGPU.framework/Versions/A/SafeEjectGPU\0";
+    const LIBSYS_PATH: &[u8] = b"/usr/lib/libSystem.B.dylib\0";
+    const LINKEDIT_OFF: u32 = 0x1000;
+
+    // 1. Monotonic `__LINKEDIT` tables: `chained_fixups < exports_trie < symtab < strtab < code_signature`.
+    let mut le = Vec::with_capacity(224);
+    let cf_off = LINKEDIT_OFF;
+    for &w in &[0u32, 32, 48, 48, 0, 1, 0, 0, 2, 0, 0, 0] {
+        le.extend_from_slice(&w.to_le_bytes());
+    }
+    le.extend_from_slice(&[0u8; 8]);
+    let cf_sz = (le.len() as u32) - (cf_off - LINKEDIT_OFF); // 56 bytes (0x1000..0x1038)
+
+    let trie_off = LINKEDIT_OFF + (le.len() as u32);
+    let trie_start = le.len();
+    // Node 0 (off 0): root -> "_OBJC_" -> Node 1 (off 10)
+    le.extend_from_slice(&[0x00, 0x01]);
+    le.extend_from_slice(b"_OBJC_\0");
+    le.push(10);
+    // Node 1 (off 10): "CLASS_$_SafeEjectGPU" -> Node 2 (off 60), "METACLASS_$_SafeEjectGPU" -> Node 3 (off 64)
+    le.extend_from_slice(&[0x00, 0x02]);
+    le.extend_from_slice(b"CLASS_$_SafeEjectGPU\0");
+    le.push(60);
+    le.extend_from_slice(b"METACLASS_$_SafeEjectGPU\0");
+    le.push(64);
+    // Node 2 (off 60) & Node 3 (off 64): terminal_size=2, flags=KIND_ABSOLUTE(0x02), addr=0x00, children=0
+    le.extend_from_slice(&[0x02, 0x02, 0x00, 0x00]);
+    le.extend_from_slice(&[0x02, 0x02, 0x00, 0x00]);
+    le.extend_from_slice(&[0u8; 4]);
+    let trie_sz = (le.len() - trie_start) as u32; // 72 bytes (0x1038..0x1080)
+
+    let symoff = LINKEDIT_OFF + (le.len() as u32);
+    for &n_strx in &[2u32, 29u32] {
+        le.extend_from_slice(&n_strx.to_le_bytes());
+        le.extend_from_slice(&[0x03, 0x00, 0x00, 0x00]); // N_ABS (0x02) | N_EXT (0x01), NO_SECT
+        le.extend_from_slice(&0u64.to_le_bytes());
+    }
+
+    let stroff = LINKEDIT_OFF + (le.len() as u32);
+    let str_start = le.len();
+    le.extend_from_slice(b" \0_OBJC_CLASS_$_SafeEjectGPU\0_OBJC_METACLASS_$_SafeEjectGPU\0\0\0\0\0");
+    let strsize = (le.len() - str_start) as u32; // 64 bytes (0x10A0..0x10E0)
+
+    // 2. Mach-O 64 Load Commands (`MH_DYLIB`, no `__PAGEZERO`).
+    let mut cmds = Vec::with_capacity(608);
+    let pad16 = |s: &[u8]| -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[..s.len()].copy_from_slice(s);
+        b
+    };
+    // LC_SEGMENT_64 `__TEXT` (72 + 80 = 152 bytes) with 1 section `__TEXT,__text` @ 0x400
+    cmds.extend_from_slice(&0x19u32.to_le_bytes());
+    cmds.extend_from_slice(&152u32.to_le_bytes());
+    cmds.extend_from_slice(&pad16(b"__TEXT"));
+    for &q in &[0u64, 0x1000, 0, 0x1000] {
+        cmds.extend_from_slice(&q.to_le_bytes());
+    }
+    for &w in &[5u32, 5, 1, 0] {
+        cmds.extend_from_slice(&w.to_le_bytes());
+    }
+    cmds.extend_from_slice(&pad16(b"__text"));
+    cmds.extend_from_slice(&pad16(b"__TEXT"));
+    cmds.extend_from_slice(&0x400u64.to_le_bytes());
+    cmds.extend_from_slice(&4u64.to_le_bytes());
+    for &w in &[0x400u32, 2, 0, 0, 0x8000_0400, 0, 0, 0] {
+        cmds.extend_from_slice(&w.to_le_bytes());
+    }
+    // LC_SEGMENT_64 `__LINKEDIT` (72 bytes) @ 0x1000
+    cmds.extend_from_slice(&0x19u32.to_le_bytes());
+    cmds.extend_from_slice(&72u32.to_le_bytes());
+    cmds.extend_from_slice(&pad16(b"__LINKEDIT"));
+    for &q in &[0x1000u64, 0x4000, 0x1000, le.len() as u64] {
+        cmds.extend_from_slice(&q.to_le_bytes());
+    }
+    for &w in &[1u32, 1, 0, 0] {
+        cmds.extend_from_slice(&w.to_le_bytes());
+    }
+    let push_dylib = |c: &mut Vec<u8>, cmd: u32, ts: u32, path: &[u8]| {
+        let sz = (24 + path.len() + 7) & !7;
+        for &w in &[cmd, sz as u32, 24, ts, 0x0001_0000, 0x0001_0000] {
+            c.extend_from_slice(&w.to_le_bytes());
+        }
+        c.extend_from_slice(path);
+        c.resize(c.len() + (sz - 24 - path.len()), 0);
+    };
+    push_dylib(&mut cmds, 0x0D, 1, ID_PATH); // LC_ID_DYLIB
+    for &(cmd, off_v, sz_v) in &[
+        (0x8000_0034u32, cf_off, cf_sz),     // LC_DYLD_CHAINED_FIXUPS
+        (0x8000_0033u32, trie_off, trie_sz), // LC_DYLD_EXPORTS_TRIE
+    ] {
+        for &w in &[cmd, 16, off_v, sz_v] {
+            cmds.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    for &w in &[0x02u32, 24, symoff, 2, stroff, strsize] {
+        cmds.extend_from_slice(&w.to_le_bytes()); // LC_SYMTAB
+    }
+    for &w in &[0x0Bu32, 80, 0, 0, 0, 2, 2, 0] {
+        cmds.extend_from_slice(&w.to_le_bytes()); // LC_DYSYMTAB header + local/extdef/undef
+    }
+    cmds.extend_from_slice(&[0u8; 48]); // remaining 12 zeroed LC_DYSYMTAB fields
+    cmds.extend_from_slice(&0x1Bu32.to_le_bytes()); // LC_UUID
+    cmds.extend_from_slice(&24u32.to_le_bytes());
+    cmds.extend_from_slice(b"RXNU_SEGPU_NIL26");
+    for &w in &[0x32u32, 24, 1, 0x000F_0000, 0x000F_0200, 0] {
+        cmds.extend_from_slice(&w.to_le_bytes()); // LC_BUILD_VERSION (PLATFORM_MACOS, 15.0 / 15.2)
+    }
+    for &w in &[0x2Au32, 16, 0, 0] {
+        cmds.extend_from_slice(&w.to_le_bytes()); // LC_SOURCE_VERSION
+    }
+    push_dylib(&mut cmds, 0x0C, 2, LIBSYS_PATH); // LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
+
+    let mut raw = vec![0u8; (LINKEDIT_OFF as usize) + le.len()];
+    for (i, &w) in [
+        0xFEED_FACFu32,
+        0x0100_0007,
+        3,
+        6, // MH_DYLIB
+        11,
+        cmds.len() as u32,
+        0x0010_0085, // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_NO_REEXPORTED_DYLIBS
+        0,
+    ]
+    .iter()
+    .enumerate()
+    {
+        raw[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    raw[32..32 + cmds.len()].copy_from_slice(&cmds);
+    raw[0x400..0x404].copy_from_slice(&[0x31, 0xC0, 0xC3, 0x90]); // xor eax, eax; ret; nop
+    raw[LINKEDIT_OFF as usize..].copy_from_slice(&le);
+    sign_macho64_bytes_adhoc(&raw, "com.apple.SafeEjectGPU")
+}
+
 /// Evaluates BSD `#381 __mac_syscall(const char *policy, int call, void *arg)` (`xnu/security/mac_base.c`).
 pub fn evaluate_mac_syscall(
     proc: &BsdProcess,

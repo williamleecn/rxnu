@@ -72,7 +72,36 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             sched.stats.bsd_syscalls += 1;
             let cur = sched.active_idx();
             sched.tasks[cur].syscalls_made += 1;
+            sched.tasks[cur].ctx.rip = frame.user_rip;
+            sched.tasks[cur].ctx.rsp = frame.user_rsp;
             return sched.terminate_current_entry((frame.arg0_rdi as i32) & 0xFF, true);
+        }
+        XnuSyscall::UnixBsd(crate::syscall::SYS_REBOOT) => {
+            let howto = frame.arg0_rdi as u32;
+            if (howto & 0x0800) != 0 {
+                let mut g = GLOBAL_PREEMPT_SCHED.lock();
+                if let Some(sched) = g.as_mut() {
+                    let cur = sched.active_idx();
+                    if cur < sched.tasks.len()
+                        && sched.tasks[cur].proc.pid > 1
+                        && sched.tasks[cur].proc.euid.load(Ordering::Acquire) == 0
+                    {
+                        sched.stats.bsd_syscalls += 1;
+                        sched.tasks[cur].syscalls_made += 1;
+                        sched.tasks[cur].ctx.rip = frame.user_rip;
+                        sched.tasks[cur].ctx.rsp = frame.user_rsp;
+                        let pid = sched.tasks[cur].proc.pid;
+                        let comm_s = sched.tasks[cur].proc.comm.lock().clone();
+                        rxnu_hal::kprintln!(
+                            "[pid {}: {}] intercepted non-PID-1 daemon SYS_REBOOT(RB_PANIC howto=0x{:x}) -> terminating caller process",
+                            pid,
+                            comm_s,
+                            howto
+                        );
+                        return sched.terminate_current_entry(134, true);
+                    }
+                }
+            }
         }
         XnuSyscall::UnixBsd(SYS_BSDTHREAD_TERMINATE) => {
             let (proc, cur_tid) = {

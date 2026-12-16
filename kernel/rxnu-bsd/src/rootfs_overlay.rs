@@ -177,6 +177,7 @@ fn mkdir_parents_and_leaf(vfs: &RamFs, path: &str, mode: u16) {
     }
     if mode != 0 {
         let _ = vfs.chmod_path(trimmed, mode & 0o7777, false);
+        let _ = vfs.set_dir_mode_override(trimmed, mode & 0o7777, false);
     }
 }
 
@@ -286,6 +287,13 @@ pub fn apply_rxnu_overlay_partition(
             }
             ENTRY_KIND_DIR => {
                 mkdir_parents_and_leaf(vfs, path, mode);
+                if path.starts_with("/private/var/folders/zz/zyxvpxvq") {
+                    let _ = vfs.set_path_bsd_flags(
+                        path,
+                        crate::vfs::consts::UF_NOUNLINK_DARWIN,
+                        false,
+                    );
+                }
                 stats.dirs += 1;
             }
             ENTRY_KIND_EXIT0_STUB => {
@@ -360,5 +368,21 @@ pub fn mount_gpt_rootfs_overlay(
         .map_err(|_| "RXNUOVL1 partition slice out of bounds")?;
     ACTIVE_OVERLAY_GUI_MODE.store(gui_mode, Ordering::Release);
     let active_profile = if gui_mode { PROFILE_GUI } else { PROFILE_CLI };
-    apply_rxnu_overlay_partition(vfs, slice, active_profile)
+    let stats = apply_rxnu_overlay_partition(vfs, slice, active_profile)?;
+    if gui_mode && vfs.mounted_apfs_root().is_some() {
+        const SAFEEJECTGPU_DYLIB_PATH: &str =
+            "/System/Library/PrivateFrameworks/SafeEjectGPU.framework/Versions/A/SafeEjectGPU";
+        const OPEN_AND_SAVE_PANEL_XPC_PATH: &str =
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/com.apple.appkit.xpc.openAndSavePanelService.xpc";
+        let _ = vfs.unlink(OPEN_AND_SAVE_PANEL_XPC_PATH);
+        let dylib = crate::amfi::build_adhoc_signed_nil_safeejectgpu_dylib()
+            .map_err(|_| "failed building ad-hoc signed SafeEjectGPU dylib")?;
+        vfs.insert_file_with_mode(SAFEEJECTGPU_DYLIB_PATH, 0o100755, dylib)
+            .map_err(|_| "failed inserting SafeEjectGPU dylib into RamFs overlay")?;
+        if !crate::codesign::is_cs_crypto_verify_disabled() {
+            crate::amfi::verify_and_cache_macho_path(vfs, SAFEEJECTGPU_DYLIB_PATH)
+                .map_err(|_| "failed verifying ad-hoc signed SafeEjectGPU dylib")?;
+        }
+    }
+    Ok(stats)
 }

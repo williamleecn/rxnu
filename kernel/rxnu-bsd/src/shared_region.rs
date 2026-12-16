@@ -468,12 +468,7 @@ fn rebase_v2_chain(
             count += 1;
             page_off = page_off.checked_add(delta).ok_or(Errno::Einval)?;
         }
-        if page_off + 4 == PAGE_SIZE_FOR_SR_SLIDE && page_off + 4 <= page.len() {
-            let lo = u32::from_le_bytes(page[page_off..page_off + 4].try_into().unwrap());
-            let slid_lo = lo.wrapping_add(slide_amount);
-            page[page_off..page_off + 4].copy_from_slice(&slid_lo.to_le_bytes());
-            count += 1;
-        } else if page_off > last_off {
+        if delta != 0 || page_off > last_off {
             return Err(Errno::Einval);
         }
     } else {

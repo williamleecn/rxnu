@@ -1,0 +1,227 @@
+# RXNU Milestone & Release Changelog
+
+This document archives RXNU's major release milestones and architectural progression across
+Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
+specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
+
+## Phase LII (`v51.0.0` GA, Milestones `M256–M260`) — macOS 26.7.3 Tahoe Graphical Desktop, APFS Root VFS Fast-Path & Dual-OS Zero-Regression
+
+- **`M256` — Native APFS `decmpfs` Root, Lazy `dyld-1387.2` Split Shared Region & Dynamic `SystemVersion.plist` Identity**:
+  - Mounted unmodified Apple `macOS 26.7.3` (`25G342` / Darwin 25) `Apple_APFS` root
+    (`com.apple.decmpfs` Types 8/9 64 KiB chunked LZVN & inline `0xCC` decompression) alongside
+    GPT Partition 2 `RXNUOVL1` (`rootfs_26/`, `174` entries), backed by
+    zero-copy demand-paged `dyld-1387.2` `+0x200000` split shared-cache rebasing
+    (`dyld_shared_cache_x86_64` + `.01` Slide v2 via `SharedRegionSlidePageSource`) and
+    `corecrypto v26.0` post-quantum FIPS POST (`ML-KEM` / `ML-DSA`).
+  - Derived runtime `sysctl` OS identity (`kern.osrelease`, `kern.osproductversion`,
+    `kern.osversion`, `kern.version`) dynamically from the mounted root's
+    `/System/Library/CoreServices/SystemVersion.plist` (`Darwin 25.6.0` on `macOS 26.7.3`
+    `25G342` vs. `Darwin 24.2.0` on `macOS 15.2` `24C101`).
+- **`M257` — APFS Root VFS Lookup Fast-Path & Darwin 25 `dirhelper` Mutability Closure**:
+  - Added positive/negative APFS root VFS metadata and `ENOENT` lookup caching plus immutable
+    system dylib path acceleration to eliminate repeated B-tree traversals during multi-daemon
+    GUI bring-up.
+  - Closed Darwin 25 `/usr/libexec/dirhelper` per-UID `/private/var/folders` initialization via
+    `#466 renameatx_np` `RENAME_NOFOLLOW_ANY = 0x10`, persistent VFS `chown`/`fchown`
+    `owner_overrides` across APFS/overlay nodes, and `chflags`/`fchflags` `UF_NOUNLINK`
+    user-immutable unlink enforcement.
+- **`M258` — Darwin 25 `WindowServer` `CompositorSW`, `SkyLight` 10-Service Bootstrap, Writable MIG OOL & `RB_PANIC` Guard**:
+  - Orchestrated Darwin 25 `WindowServer` (`UID 88`, `CompositorSW`, `useGPUWrangler = false`)
+    across its 10-service `SkyLight` / `com.apple.iohideventsystem` /
+    `com.apple.backboard.hid-services.xpc` / `CARenderServer` XPC graph, paired with `hidd`
+    (`hidpreferenceshelper`) and `recoveryosd` `LoginWindow -> Aqua` (`gui/0`) session handoff.
+  - Upgraded Mach MIG out-of-line copy delivery (`map_ool_copy_rw`) so recipient tasks receive
+    writable `VM_PROT_READ | VM_PROT_WRITE` copy-on-write OOL mappings, and guarded `#55 reboot`
+    `RB_PANIC` for non-`PID 1` callers so auxiliary daemon abort paths cannot halt the kernel.
+- **`M259` — Native Darwin 25 Desktop Suite (`TextEdit.app`, `Activity Monitor.app` + `sysmond` v2 & `Terminal.app` `zsh 5.9`)**:
+  - Executed unmodified Apple `TextEdit.app` `v1.20`, `Activity Monitor.app` `v10.14` (driven by
+    clean-room `/usr/libexec/sysmond` v2 `Type 1` process-coalition & `Type 2` system/CPU/VM XPC
+    telemetry), and `Terminal.app` `v2.15` interactive `VirtIO-Keyboard` PTY sessions running
+    `/bin/zsh` `5.9` on `AppleGOPFramebuffer@0` (`1280x800x32bpp`).
+- **`M260` — 5-Stage `verify_macos26_gui.py` Gate, macOS 15.2 Zero-Regression & `5/5` Dual-OS Guardrails**:
+  - Verified the 5-stage `scripts/verify_macos26_gui.py` QMP graphical pipeline (`387.95s`),
+    confirmed full `macOS 15.2 Sequoia` (`24C101`) zero-regression (`--verify-fast`
+    `155.87s` `Exit Code: 33` + 10-stage
+    `verify_graphical_recoveryos.py --stages 10`), enforced pure-intro `README.md` (`<= 220`
+    lines, zero changelogs), and passed `1,604` externalized host tests
+    alongside `5/5` dual-OS engineering guardrails (`[G1]..[G5]`).
+
+## Darwin 25 Foundation (`410d6f3`) — macOS 26.7.3 Tahoe APFS Root & Lazy `dyld-1387.2` Shared Region
+
+- **Pure-Rust APFS `com.apple.decmpfs` Decompression (`rxnu-apfs`)**:
+  - Implemented transparent APFS `com.apple.decmpfs` decompression (`Types 1/3/4/7/8/9`), including
+    64 KiB random-access chunked LZVN (`Type 8` in `com.apple.ResourceFork`, `0xC7`/`0xCF` `lrg_d`
+    opcodes), inline uncompressed `Type 9` markers, true-LRU full-file/chunk/table caches, cached
+    extents with batched 64 KiB DMA reads, and a `4 GiB` uncompressed cap for `dyld_shared_cache`.
+- **Zero-Preload Native APFS RootFS & Unified `RXNUOVL1` Bootstrap (`rxnu-bsd`, `rxnu-kernel`)**:
+  - Added `RamFs::mount_native_apfs_root` (`APFS_VOL_ROLE_SYSTEM`) across VFS path/symlink
+    resolution, `stat`, `readdir`, `fsgetpath`, `xattr`, `statfs`, `attrlist`, directory pruning,
+    and `CS_PLATFORM_BINARY` AMFI verification.
+  - Unified `production_boot.rs` and `scripts/build_rxnu_rootfs_img.py` so `Apple_APFS`
+    (`BaseSystem_26.7.3_rxnu.img` + `rootfs_26/` `RXNUOVL1` Partition 2) and `Apple_HFS`
+    (`BaseSystem_15.2_rxnu.img` + `rootfs/`) share identical `< 0.2s` `--update-in-place` and
+    `--verify-only` workflows.
+- **Zero-Copy Demand-Paged `dyld-1387.2` Split Shared Region (`#294` & `#536`)**:
+  - Replaced eager shared-cache loading with `SharedRegionSlidePageSource: FilePageSource`,
+    performing per-page in-place Slide v2/v3/legacy pointer rebasing on `#PF` directly into
+    `GLOBAL_FILE_PAGE_CACHE` for cross-`CR3` physical sharing and per-process CoW `__DATA` mappings.
+  - Added full `dyld-1387.2` `#536 shared_region_map_and_slide_2_np` parity: `dyld_v1 x86_64h\0`
+    header acceptance, `sf_fd == -1` `DynamicRegion` configuration capture, `__LINKEDIT`-resolved
+    `sms_slide_start` backing across split `dyld_shared_cache_x86_64` +
+    `dyld_shared_cache_x86_64.01` (`719` frameworks, `6.08 GiB` VA span), and writable Darwin 25
+    `hw.mempath` `sysctl`.
+- **Live QEMU Darwin 25 CLI & Profiling Suite**:
+  - Verified live QEMU boot of unmodified `macOS 26.7.3` (`25G342`) `PID 1 /sbin/launchd`
+    (`launchd-3102`), Apple `corecrypto v26.0` post-quantum FIPS POST (`ML-KEM` / `ML-DSA`),
+    `/bin/bash`, `/bin/zsh 5.9`, `sw_vers`, `vm_stat`, and 55 `x86_64` debugging/profiling tools
+    (`lldb`, `samply`, `vmmap`, `heap`, `leaks`, `atos`, `fs_usage`, `hyperfine`).
+
+## Phases XLII–LI (`v41.0.0` .. `v50.0.0` Golden Jubilee GA, Milestones `M206–M255`)
+
+Post-`v40.0.0` declarative RootFS decoupling, demand-paged macOS `x86_64` developer toolchains,
+deep VM/IPC/SMP/filesystem accelerations, and the complete 10-stage Graphical RecoveryOS Aqua
+Desktop Suite on `macOS 15.2` (`24C101`).
+
+### Declarative `RXNUOVL1` Overlay & Demand-Paged `RXNUDEV1` Developer Toolchain (`Phases XLII–XLV`, `v41.0.0` .. `v44.0.0`)
+
+- **Dual-Partition GPT `BaseSystem_15.2_rxnu.img`**:
+  - Decoupled all userland plists, whiteouts, daemon allowlists (`prune_dirs`), 129-account
+    `/private/etc/{passwd,master.passwd}`, 158-group `/private/etc/group`, `CoreDisplay`
+    (`useGPUWrangler = false`), and `KeyRecoveryAssistant` exit-`200` auth gate into GPT
+    Partition 2 (`RXNUOVL1`, packed from `rootfs/` by pure-Python
+    `scripts/build_rxnu_rootfs_img.py` and hydrated via zero-RAM `OverlaySlicePageSource`).
+- **Demand-Paged `RXNUDEV1` `/usr/local` Toolchain (`SATA Port 5`)**:
+  - Built reproducible external `Fat32ClusterPageSource` developer volume
+    (`scripts/build_macos_devtools_disk.py`) with automatic AMFI SHA-256 `CDHash` TrustCache
+    pre-warming, `#322 iopolicysys` 12-byte `_iopol_param_t` writeback, `MIG 4815/4816`
+    `VM_REGION_TOP_INFO` `SM_PRIVATE`, TSD `%gs:0x18` `mach_thread_self_offset`, and
+    `fork`-fallback `pthread_reg` binding.
+  - Enabled unmodified execution of `/bin/ps`, `/usr/bin/pgrep`, `/usr/bin/pkill` (via standalone
+    clean-room `/usr/libexec/sysmond`), `/usr/sbin/diskutil list`, `/usr/bin/top`, **LLVM/Clang
+    `18.1.8` + `ld64.lld` + `MacOSX15.2.sdk`**, **CPython `3.12.8`**, **Git `2.49.0`**, and **Go
+    `1.23.6` (`darwin-amd64`)**.
+
+### `WindowServer` `CompositorSW`, `IOSurface-372` & 3-Stage Aqua Bring-Up (`Phase XLVI`, `v45.0.0`)
+
+- **Mach Disposition, `CARenderServer` & Software Aqua Rasterization**:
+  - Implemented XNU `ipc_object_copyin_type` post-copyin `COPY_SEND -> PORT_SEND` conversion
+    (including `MACH_PORT_NULL` and `task_name_for_pid` `send_urefs` retention) to unblock
+    `QuartzCore` `__CASRegisterClient` (`40202`) against `WindowServer` (`UID 88`)
+    `com.apple.CARenderServer` and `CompositorSW` + `CA::OGL::SWContext` rendering onto
+    `AppleGOPFramebuffer@0` (`1280x800x32bpp`).
+  - Added Darwin 24 `IOSurface-372` (`0x88`-byte `ClientData`, 20-plane `0x98` descriptors, `0xC68`
+    lock payload, Mach Trap `#100` `IOConnectTrap`), `MACH_NOTIFY_PORT_DESTROYED` (`69`) `launchd`
+    port rescue, `#336 proc_info` lifecycle callnums (`0x7`, `0x8`, `0x10..0x14`) for
+    `LoginWindow -> Aqua` (`gui/0`) transition, `WorkqOwner::EventManager` QoS isolation,
+    multi-knote `EV_UDATA_SPECIFIC` `kqueue`, `EVFILT_WORKLOOP`, and `EVFILT_TIMER` `NOTE_MACHTIME`.
+- **GOP Save-Under Cursor, `IOHIDSystem` & 3-Stage Interactive `Terminal.app`**:
+  - Delivered cacheable Write-Back GOP framebuffer mapping (`IoMem::map_framebuffer_wb`),
+    save-under premultiplied BGRA alpha-blit cursor, `/IOResources/IOHIDSystem` `EvGlobals` shared
+    ring with unrestricted `1280x800` cursor scaling and full US-ANSI shifted + `NX_DEVICE*KEYMASK`
+    keymap, single-IPI `UserPmap::shootdown_tlb_range`, `com.apple.InstallerProgress` +
+    `ViewBridgeAuxiliary.xpc` retention (`0` `#UD` across `> 65s` `Recovery Springboard.app`
+    uptime), `select$1050(1024)`, PTY `EV_EOF`/`POLLHUP`, and live `VirtIO-Keyboard` typing in
+    `Terminal.app` `v2.14`.
+
+### Storage Manager, Multi-Process `Safari` + `WebKit` & All-Utilities Suite (`Phases XLVII–XLIX`, `v46.0.0` .. `v48.0.0`)
+
+- **Phase XLVII (`M231–M235`, `v46.0.0` GA) — `Disk Utility.app` `v22.7` & Zero-Shadow `IOSurface`**:
+  - Enabled unmodified `Disk Utility.app` `v22.7` split-view storage manager via `storagekitd`
+    (`com.apple.storagekitd.dm`), `diskarbitrationd`, and `disk0s2` `Apple_HFS` `PartitionSlice`
+    IORegistry publishing.
+  - Added `O(1)` atomic `IpcPort::receiver_pid` targeted wakeups, synchronous kernel-MIG zero-lock
+    short-circuiting, zero-shadow `IOSurface` `SharedPageBuffer`, single-lock
+    `UserPmap::map_4k_slice` (`0` `invlpg` on fresh PTEs), 1-IPI `fork_cow_isolated_cr3`,
+    direct-physical `read_user_bytes`/`write_user_bytes`, GOP cursor FNV-1a stationary VBlank
+    repair, and `EvGlobals` tail-1 mouse-move coalescing.
+- **Phase XLVIII (`M236–M240`, `v47.0.0` GA) — `Safari.app` `v18.2` + `WebKit` Multi-Process Engine**:
+  - Delivered `MAP_JIT` sub-range `W^X` `mprotect`, zero-copy OOL `MachNamedMemoryEntry`
+    (`IKOT_NAMED_ENTRY`, `MIG 4811/4813/4817/4821` & `4900..=4902`), lazy 64 KiB HFS+
+    `DecmpfsChunkLruCache`, 16-page clustered `#PF` read-ahead, `O(1)` TID-indexed wakeups, `NECP`
+    routing, `AF_UNIX` `SCM_RIGHTS`, `#499 work_interval_ctl`, recursive `RamFs::rename_with_flags`
+    (`RENAME_SWAP`), `PROC_PIDPLATFORMINFO = 30`, Darwin 24
+    `#381 __mac_syscall("Sandbox", 75|76|77)`, `PSA_MAX_BYTES = 1 MiB`,
+    `secinitd`/`containermanagerd`, and `MIG 3600/3605..3608` `thread_suspend`/`thread_resume`
+    parking to run `Safari.app` `v18.2` (`WebContent`, `Networking`, `SandboxBroker` XPC processes)
+    with clean `Cmd+Q` exit.
+- **Phase XLIX (`M241–M245`, `v48.0.0` GA) — 7-Stage Utilities (`Time Machine` & `Startup Security Utility`)**:
+  - Completed Intel `x86_64` `IODeviceTree:/` (`/rom@0` `firmware-features`, `/efi` `Apple`
+    `firmware-vendor`, `/chosen/asmb`, `/filesystems`), `IODTNVRAM` `<GUID>:<Name>` secure
+    variables (`FirmwareFeatures`, `AppleSecureBootPolicy`, `StartupManagerPolicy`), `#483 csrctl`
+    (`CSR_SYSCALL_GET_PENDING_CONFIG`), `16 MiB` chunked `read`/`write`/`readv`/`writev`, `Sandbox`
+    `0x105` `_rootless_set_storage_class`, `PTE_BORROWED_RO` borrowed physical mappings, and
+    `GLOBAL_HFS_STAT_CACHE`, unblocking `Time Machine System Restore.app` and
+    `Startup Security Utility.app` `v3.1`.
+
+### Complete 10-Stage Golden Jubilee Desktop, Dual-Window & Live Loopback HTTP (`Phases L–LI`, `v49.0.0` .. `v50.0.0`)
+
+- **Phase L (`M246–M250`, `v49.0.0` Semicentennial GA) — 9-Stage Desktop (`Install macOS` & `Startup Disk`)**:
+  - Added `Install macOS Sequoia.app` `v20.2.05` (`InstallAssistant -RunInOSIEnv`) and
+    `Startup Disk.app` `v1.0` (Apple Menu) via `sysctl.proc_translated = 0`, `kern.imgsrcinfo`,
+    `disk3s1` `VolBootable = false` overlay filtering, and 17 on-demand RecoveryOS
+    `LaunchDaemons`/`LaunchAgents` (`smd`, `system_installd`, `SCHelper`, `bootinstalld`).
+  - Introduced batch `2 MiB` PT-leaf `UserPmap` mapping (`65 -> 2` page-table walks per 32-page
+    `#PF`), a `384 MiB` zero-`BTreeMap` `PTE_BORROWED_RO` physical page pool, lock-free
+    exclusive-`CR3` `TaskVmSpace::drop`, `IOSurface` `MACH_NOTIFY_NO_SENDERS` physical-frame
+    reclamation, and unified `VerifiedCodePageSource` `execve`/`mmap` cache sharing.
+- **Phase LI (`M251–M255`, `v50.0.0` Golden Jubilee GA) — 10-Stage Dual-Window, Loopback TCP/HTTP & Modular Kernel**:
+  - Closed `Recovery Springboard.app` `Window -> Recovery Log` (`IFXLogWindowController`)
+    dual-window Aqua `CompositorSW` compositing (`Cmd+L` open, traffic-light / `Cmd+W` close,
+    lossless 4-row restoration) and seeded `efi-boot-device` / `efi-boot-device-data` in
+    `IODeviceTree:/options` NVRAM for native `Cmd+Q` exit in `Startup Disk.app` `v1.0`.
+  - Implemented loopback TCP half-close (`CloseWait -> FIN`), directional `SYS_SHUTDOWN(how)`,
+    `SO_NREAD`/`FIONREAD`, `SO_REUSEPORT`/`SO_REUSEADDR`, and regular-file `select`/`poll` EOF
+    readability to power live `/usr/bin/nc` + `/usr/bin/curl` HTTP `200 OK` inside `Terminal.app`
+    `v2.14`.
+  - Landed HFS+ `256 KiB` lazy `decmpfs` page-source with 9-bit `[u16; 512]` DEFLATE Huffman LUT,
+    SMP foreground Aqua Clutch QoS boost, `mk_timer` Ring-0 re-sleep, and `< 635`-line modular
+    splits across `kqueue.rs`, `syscall/fs_ops.rs`, `syscall/mach_traps.rs`, `syscall/net_kq.rs`,
+    and `rxnu-net/src/rx_engine.rs`.
+
+## Phases XXV–XLI (`v24.0.0` .. `v40.0.0` Quadragesimal GA, Milestones `M121–M205`)
+
+- **Advanced Mach VM & IPC Engine**:
+  - Full Mach VM `4800` subsystem, `WKdm` `VM Compressor`, deferred page reclamation,
+    `IKOT_NAMED_ENTRY`, Mach Port Guard enforcement, `TH_OPT_IPC_HANDOFF` direct thread handoff,
+    `EVFILT_MACHPORT`, and `MACH_PORT_QLIMIT_MAX`.
+- **Carrier-Grade Darwin Network Stack**:
+  - `DLIL` link layer, `if_bridge`, `if_bond` (IEEE 802.3ad LACP), `IPsec ESP`, `MPTCP` (`BLEST`
+    scheduler), `QUIC GSO`, `FQ-CoDel`, `L4S`, `CLAT46`, `BBRv3` congestion control, `TCP-AO`, and
+    `TCP Fast Open`.
+- **Virtualization, Extensions & Platform Security**:
+  - `Hypervisor.framework` (`/dev/hv`), `DriverKit` (`/dev/dext`), `TrustCache`, `TCC` `LWCR`,
+    `LaunchConstraints`, `RunningBoard`, `KTRR`, and `TXM & SPTM` (`/dev/txmguard`).
+- **Slim `0-ctl` Kernel & 41-Domain PCIe/VT-d Topology**:
+  - Externalized all diagnostic `*ctl.macho` tools to `RXNUTD01` (`0` embedded binaries in
+    `KERNEL.ELF`) and isolated **`41` Intel VT-d IOMMU protection domains** across `Bus 0` and the
+    8-function secondary PCIe root-port cluster (`00:1e.0..00:1e.7` -> `Bus 1..=8`: `PVSCSI`,
+    `CXL 2.0 Type-3`, `VirtIO-Mem`, `VirtIO-Pmem`, `i82559c`, `MPTSAS`, `82545EM`, `VirtIO-9P`).
+
+## Phases VIII–XXIV (`v7.0.0` .. `v23.0.0` GA, Milestones `M36–M120`)
+
+- **Storage, Firmlinks & Shared Region**:
+  - HFS+ `com.apple.decmpfs` transparent decompression (zlib/LZVN), macOS Synthetic Firmlinks,
+    persistent CoW APFS `/System/Volumes/Data`, `dyld` Shared Region Slide v2/v3, and persistent
+    `IODTNVRAM` (`RXNV`).
+- **Networking, Graphics, Audio & Security Subsystems**:
+  - Native `:22` `/usr/sbin/sshd`, dual-stack IPv4/IPv6 with `/dev/pf` packet filter, `VirtIO-GPU`
+    2D/EDID display, `ICH9-HDA` audio, AMFI/`codesign` verification, Seatbelt `Sandbox`, and
+    `EndpointSecurity`.
+- **Scheduler, Synchronization & `100%` BSD Syscall Parity**:
+  - Turnstile priority inheritance, 6-band Clutch/QoS thread scheduler, `psynch`/`ulock`
+    primitives, `necp`/Skywalk/`kdebug` telemetry, and complete **`455 / 455` (`100%`) XNU
+    `syscalls.master` BSD system-call coverage**.
+
+## Phases I–VII (`v0.1.0` .. `v6.0.0` GA, Milestones `M1–M35`)
+
+- **Framekernel TCB & SMP Hardware Foundation**:
+  - Dual-entry UEFI and OpenCore TCB (`tcb/rxnu-hal` & `boot/`), isolated per-process `CR3`
+    `UserPmap`, 4-core ACPI MADT SMP bring-up, `SYSCALL`/`swapgs` Ring-3 transitions, and Vector
+    `0x43` cross-core TLB shootdowns.
+- **Core Bus/Storage/Network Drivers & Filesystems**:
+  - Safe-Rust `.rkext` dynamic SATA AHCI module, NVMe 1.4, foundational Intel VT-d IOMMU DMAR, xHCI
+    USB 3.0, Intel `e1000e`/`igc` Ethernet, and clean-room `rxnu-apfs`, `rxnu-hfsplus`, and
+    `rxnu-fat32` drivers.
+- **Mach/BSD Exec Pipeline & Apple `PID 1` Bootstrap**:
+  - `dyld-1241.17` dual-image Mach-O `execve`, `Commpage` v14, cross-task `ipc_kmsg` Mach IPC, and
+    unmodified official Apple `PID 1 /sbin/launchd` bootstrap from `BaseSystem_15.2_24C101.dmg`.
