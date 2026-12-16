@@ -48,6 +48,8 @@ pub const PROC_PIDLISTFILEPORTS: i32 = 14;
 pub const PROC_PIDARCHINFO: i32 = 19;
 pub const PROC_PIDREGIONPATHINFO2: i32 = 22;
 pub const PROC_PIDREGIONPATHINFO3: i32 = 23;
+pub const PROC_PIDPLATFORMINFO: i32 = 30;
+pub const DARWIN_PLATFORM_MACOS: u32 = 1;
 
 // `PROC_INFO_CALL_PIDFDINFO` flavors (`xnu/bsd/sys/proc_info.h`)
 pub const PROC_PIDFDVNODEINFO: i32 = 1;

@@ -23,17 +23,27 @@ pub const NECP_OPEN_FLAG_PUSH_OBSERVER: i32 = 0x04;
 pub const NECP_OPEN_VALID_FLAGS_MASK: i32 =
     NECP_OPEN_FLAG_OBSERVER | NECP_OPEN_FLAG_BACKGROUND | NECP_OPEN_FLAG_PUSH_OBSERVER;
 
-/// `necp_client_action` (`#502`) action opcodes (`xnu/bsd/net/necp_client.h`).
+/// `necp_client_action` (`#502`) action opcodes (`xnu/bsd/net/necp.h`).
 pub const NECP_CLIENT_ACTION_ADD: u32 = 1;
 pub const NECP_CLIENT_ACTION_REMOVE: u32 = 2;
 pub const NECP_CLIENT_ACTION_COPY_PARAMETERS: u32 = 3;
 pub const NECP_CLIENT_ACTION_COPY_RESULT: u32 = 4;
 pub const NECP_CLIENT_ACTION_COPY_LIST: u32 = 5;
+pub const NECP_CLIENT_ACTION_REQUEST_NEXUS_INSTANCE: u32 = 6;
+pub const NECP_CLIENT_ACTION_AGENT: u32 = 7;
+pub const NECP_CLIENT_ACTION_COPY_AGENT: u32 = 8;
 pub const NECP_CLIENT_ACTION_COPY_INTERFACE: u32 = 9;
+pub const NECP_CLIENT_ACTION_SET_STATISTICS: u32 = 10;
 pub const NECP_CLIENT_ACTION_COPY_ROUTE_STATISTICS: u32 = 11;
+pub const NECP_CLIENT_ACTION_AGENT_USE: u32 = 12;
+pub const NECP_CLIENT_ACTION_MAP_SYSCTLS: u32 = 13;
 pub const NECP_CLIENT_ACTION_UPDATE_CACHE: u32 = 14;
+pub const NECP_CLIENT_ACTION_COPY_CLIENT_UPDATE: u32 = 15;
+pub const NECP_CLIENT_ACTION_COPY_UPDATED_RESULT: u32 = 16;
 pub const NECP_CLIENT_ACTION_ADD_FLOW: u32 = 17;
 pub const NECP_CLIENT_ACTION_REMOVE_FLOW: u32 = 18;
+pub const NECP_CLIENT_ACTION_CLAIM: u32 = 20;
+pub const NECP_CLIENT_ACTION_SIGN: u32 = 21;
 
 /// `necp_session_action` (`#523`) action opcodes (`xnu/bsd/net/necp.h`).
 pub const NECP_SESSION_ACTION_POLICY_ADD: u32 = 1;
@@ -113,6 +123,23 @@ pub const NECP_MAX_BUFFER_SIZE: usize = 65_536;
 pub const NECP_MAX_POLICIES_PER_SESSION: usize = 1_024;
 pub const NECP_MAX_CLIENTS_PER_FD: usize = 1_024;
 pub const NECP_MAX_FLOWS_PER_CLIENT: usize = 256;
+
+fn extract_necp_addr_bytes(val: &[u8]) -> BsdResult<Vec<u8>> {
+    match val.len() {
+        NECP_IPV4_BYTES => Ok(val.to_vec()),
+        16 => {
+            if val[1] == 2 && (val[0] == 16 || (val[0] == 0 && val[8..16] == [0u8; 8])) {
+                Ok(val[4..8].to_vec())
+            } else {
+                Ok(val.to_vec())
+            }
+        }
+        17 if val[2] == 2 => Ok(val[5..9].to_vec()),
+        28 if val[1] == 30 || val[0] == 28 || val[0] == 30 => Ok(val[8..24].to_vec()),
+        29 if val[2] == 30 => Ok(val[9..25].to_vec()),
+        _ => Err(Errno::Einval),
+    }
+}
 
 /// 24-byte `necp_aggregate_result` wire payload returned by `#460 necp_match_policy` and
 /// `#502 necp_client_action(NECP_CLIENT_ACTION_COPY_RESULT)`.
@@ -228,19 +255,9 @@ impl NecpPolicyCondition {
                 };
                 Ok(Self::IpProtocol(proto))
             }
-            NECP_POLICY_CONDITION_LOCAL_ADDR => {
-                if val.len() != NECP_IPV4_BYTES && val.len() != NECP_IPV6_BYTES {
-                    return Err(Errno::Einval);
-                }
-                Ok(Self::LocalAddr(val.to_vec()))
-            }
-            NECP_POLICY_CONDITION_REMOTE_ADDR => {
-                if val.len() != NECP_IPV4_BYTES && val.len() != NECP_IPV6_BYTES {
-                    return Err(Errno::Einval);
-                }
-                Ok(Self::RemoteAddr(val.to_vec()))
-            }
-            _ => Err(Errno::Einval),
+            NECP_POLICY_CONDITION_LOCAL_ADDR => Ok(Self::LocalAddr(extract_necp_addr_bytes(val)?)),
+            NECP_POLICY_CONDITION_REMOTE_ADDR => Ok(Self::RemoteAddr(extract_necp_addr_bytes(val)?)),
+            2 | 5 | 14..=255 => Ok(Self::Default),
         }
     }
 

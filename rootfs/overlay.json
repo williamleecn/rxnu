@@ -7,14 +7,17 @@
     "/System/Library/xpc/launchd.plist": "0644",
     "/System/Library/xpc/extensions.plist": "0644",
     "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents/MacOS/KeyRecoveryAssistant": "0755",
-    "/System/Library/LaunchDaemons/com.apple.sysmond.plist": "0644"
+    "/System/Library/LaunchDaemons/com.apple.sysmond.plist": "0644",
+    "/System/Library/LaunchAgents/com.apple.secinitd.plist": "0644",
+    "/System/Library/LaunchAgents/com.apple.containermanagerd.plist": "0644"
   },
   "eager_prefixes": [
     "/private/",
     "/System/Library/LaunchDaemons/",
     "/Library/RXNU/",
     "/Library/Preferences/",
-    "/System/Library/xpc/"
+    "/System/Library/xpc/",
+    "/System/Library/LaunchAgents/"
   ],
   "dirs": {
     "common": [
@@ -83,12 +86,31 @@
       "/private/var/db/securityagent",
       "/private/var/db/nsurlsessiond",
       "/private/var/db/darwindaemon",
+      "/private/var/db/appinstalld",
       "/private/var/db/cvms",
       "/private/var/db/fseventsd",
+      "/private/var/containers",
+      "/private/var/containers/Bundle",
+      "/private/var/containers/Bundle/Application",
+      "/private/var/containers/Data",
+      "/private/var/containers/Shared",
+      "/private/var/containers/Temp",
+      "/private/var/containers/Shared/SystemGroup",
+      "/private/var/db/containermanagerd",
       "/private/var/root/Library",
       "/private/var/root/Library/Caches",
+      "/private/var/root/Library/Caches/com.apple.containermanagerd",
       "/private/var/root/Library/Preferences",
       "/private/var/root/Library/Keychains",
+      "/private/var/root/Library/Containers",
+      "/private/var/root/Library/Daemon Containers",
+      "/private/var/root/Library/Group Containers",
+      "/private/var/root/Library/ContainerManager",
+      "/private/var/root/Library/Safari",
+      "/private/var/root/Library/Cookies",
+      "/private/var/root/Library/WebKit",
+      "/private/var/root/Library/HTTPStorages",
+      "/private/var/root/Library/Saved Application State",
       "/private/var/folders/zz",
       "/Library/LaunchAgents",
       "/Library/Caches",
@@ -104,7 +126,8 @@
       "/System/Library/xpc",
       "/System/Installation/CDIS/KeyRecoveryAssistant.app",
       "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents",
-      "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents/MacOS"
+      "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents/MacOS",
+      "/System/Library/LaunchAgents"
     ]
   },
   "whiteouts": {
@@ -164,6 +187,9 @@
         "com.apple.lsd.plist",
         "com.apple.distnoted.xpc.daemon.plist",
         "com.apple.secinitd.plist",
+        "com.apple.pluginkit.pkd.plist",
+        "com.apple.ContainerMigrationService.plist",
+        "com.apple.containermanagerd.system.plist",
         "com.apple.notifyd.plist",
         "com.apple.bsd.dirhelper.plist",
         "com.apple.cfprefsd.xpc.daemon.plist",
@@ -209,7 +235,10 @@
         "com.apple.iconservices.iconservicesagent.plist",
         "com.apple.tccd.plist",
         "com.apple.installerauthagent.plist",
-        "com.apple.coreservices.sharedfilelistd.plist"
+        "com.apple.coreservices.sharedfilelistd.plist",
+        "com.apple.secinitd.plist",
+        "com.apple.containermanagerd.plist",
+        "com.apple.ContainerMigrationService.plist"
       ]
     }
   },

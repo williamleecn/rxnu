@@ -206,12 +206,16 @@ impl XnuSyscallRouter {
                     .lock()
                     .read_user_bytes(ubuf, len)
                     .map_err(Errno::from_kern_return)?;
-                let n = match proc.fds.lock().write(fd, &kbuf) {
+                let wr = { proc.fds.lock().write(fd, &kbuf) };
+                let n = match wr {
                     Ok(v) => v,
                     Err(Errno::Epipe) => {
+                        let so_nsp = { proc.fds.lock().get_socket_id(fd) }
+                            .is_ok_and(|sid| proc.vfs.net_stack.socket_nosigpipe(sid));
                         if crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
                             .get_fd_nosigpipe(proc.pid, fd)
                             == 0
+                            && !so_nsp
                         {
                             let _ = proc.signals.lock().post_signal(crate::signal::SIGPIPE);
                         }
@@ -258,12 +262,16 @@ impl XnuSyscallRouter {
                         .lock()
                         .read_user_bytes(base, ilen)
                         .map_err(Errno::from_kern_return)?;
-                    let n = match proc.fds.lock().write(fd, &kbuf) {
+                    let wr = { proc.fds.lock().write(fd, &kbuf) };
+                let n = match wr {
                         Ok(v) => v,
                         Err(Errno::Epipe) => {
+                            let so_nsp = { proc.fds.lock().get_socket_id(fd) }
+                                .is_ok_and(|sid| proc.vfs.net_stack.socket_nosigpipe(sid));
                             if crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
                                 .get_fd_nosigpipe(proc.pid, fd)
                                 == 0
+                                && !so_nsp
                             {
                                 let _ = proc.signals.lock().post_signal(crate::signal::SIGPIPE);
                             }
@@ -323,12 +331,10 @@ impl XnuSyscallRouter {
                 }
                 let start = addr & !0xFFFu64;
                 let end = (addr.saturating_add(len).saturating_add(0xFFF)) & !0xFFFu64;
-                let prot = VmProt::from_mach_prot((frame.arg2_rdx as i32) & 0x07)
-                    .map_err(Errno::from_kern_return)?;
                 proc.task
                     .vm
                     .lock()
-                    .mprotect_region(start, (end - start) as usize, prot)
+                    .mprotect_region_raw(start, (end - start) as usize, (frame.arg2_rdx as i32) & 0x07)
                     .map_err(Errno::from_kern_return)?;
                 Ok(0)
             }
@@ -371,18 +377,42 @@ impl XnuSyscallRouter {
             SYS_PREAD | SYS_PREAD_NOCANCEL => {
                 let fd = frame.arg0_rdi as i32;
                 let ubuf = frame.arg1_rsi;
-                let len = (frame.arg2_rdx as usize).min(65536);
+                let len = (frame.arg2_rdx as usize).min(16 * 1024 * 1024);
+                if (frame.arg3_r10 as i64) < 0 {
+                    return Err(Errno::Einval);
+                }
                 let off = frame.arg3_r10 as usize;
-                let mut kbuf = vec![0u8; len];
-                let n = proc.fds.lock().pread(fd, &mut kbuf, off)?;
-                if n > 0 {
+                if len == 0 {
+                    let _ = { proc.fds.lock().pread(fd, &mut [], off) }?;
+                    return Ok(0);
+                }
+                let mut kchunk = [0u8; 4096];
+                let mut total = 0usize;
+                while total < len {
+                    let ask = (len - total).min(kchunk.len());
+                    let n = match {
+                        proc.fds
+                            .lock()
+                            .pread(fd, &mut kchunk[..ask], off.saturating_add(total))
+                    } {
+                        Ok(v) => v,
+                        Err(_) if total > 0 => break,
+                        Err(e) => return Err(e),
+                    };
+                    if n == 0 {
+                        break;
+                    }
                     proc.task
                         .vm
                         .lock()
-                        .write_user_bytes(ubuf, &kbuf[..n])
+                        .write_user_bytes(ubuf.saturating_add(total as u64), &kchunk[..n])
                         .map_err(Errno::from_kern_return)?;
+                    total += n;
+                    if n < ask {
+                        break;
+                    }
                 }
-                Ok(n as i64)
+                Ok(total as i64)
             }
 
             SYS_PWRITE | SYS_PWRITE_NOCANCEL | SYS_GUARDED_PWRITE_NP => {
@@ -420,7 +450,11 @@ impl XnuSyscallRouter {
             SYS_PREADV | SYS_PREADV_NOCANCEL => {
                 let fd = frame.arg0_rdi as i32;
                 let iov_va = frame.arg1_rsi;
-                let iovcnt = (frame.arg2_rdx as usize).min(64);
+                let raw_iovcnt = frame.arg2_rdx as i32;
+                if raw_iovcnt <= 0 || (frame.arg3_r10 as i64) < 0 {
+                    return Err(Errno::Einval);
+                }
+                let iovcnt = (raw_iovcnt as usize).min(64);
                 let mut off = frame.arg3_r10 as usize;
                 let raw_iov = proc
                     .task
@@ -428,28 +462,45 @@ impl XnuSyscallRouter {
                     .lock()
                     .read_user_bytes(iov_va, iovcnt * 16)
                     .map_err(Errno::from_kern_return)?;
+                let mut kchunk = [0u8; 4096];
                 let mut total = 0usize;
-                for chunk in raw_iov.chunks_exact(16) {
+                let mut saw_nonempty = false;
+                'iov_loop: for chunk in raw_iov.chunks_exact(16) {
                     let base = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-                    let ilen = (u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize)
-                        .min(65536);
+                    let raw_ilen = u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize;
+                    let ilen = raw_ilen.min(16 * 1024 * 1024);
                     if ilen == 0 {
                         continue;
                     }
-                    let mut kbuf = vec![0u8; ilen];
-                    let n = proc.fds.lock().pread(fd, &mut kbuf, off)?;
-                    if n > 0 {
-                        proc.task
-                            .vm
-                            .lock()
-                            .write_user_bytes(base, &kbuf[..n])
-                            .map_err(Errno::from_kern_return)?;
-                        off += n;
-                        total += n;
+                    saw_nonempty = true;
+                    let mut iov_done = 0usize;
+                    while iov_done < ilen {
+                        let ask = (ilen - iov_done).min(kchunk.len());
+                        let n = match { proc.fds.lock().pread(fd, &mut kchunk[..ask], off) } {
+                            Ok(v) => v,
+                            Err(_) if total > 0 => break 'iov_loop,
+                            Err(e) => return Err(e),
+                        };
+                        if n > 0 {
+                            proc.task
+                                .vm
+                                .lock()
+                                .write_user_bytes(base.saturating_add(iov_done as u64), &kchunk[..n])
+                                .map_err(Errno::from_kern_return)?;
+                            off = off.saturating_add(n);
+                            iov_done += n;
+                            total += n;
+                        }
+                        if n < ask {
+                            break 'iov_loop;
+                        }
                     }
-                    if n < ilen {
-                        break;
+                    if raw_ilen > ilen {
+                        break 'iov_loop;
                     }
+                }
+                if !saw_nonempty {
+                    let _ = { proc.fds.lock().pread(fd, &mut [], off) }?;
                 }
                 Ok(total as i64)
             }

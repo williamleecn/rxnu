@@ -34,6 +34,22 @@ const fn fb_spec(
     }
 }
 
+#[inline]
+fn compute_cursor_frame_loaded_mask(
+    synced_mask: u32,
+    hashes: &[u64; K_IOFB_MAX_CURSOR_FRAMES],
+) -> u8 {
+    let mut mask = 0u8;
+    let mut idx = 0usize;
+    while idx < 8 && idx < K_IOFB_MAX_CURSOR_FRAMES {
+        if (synced_mask & (1u32 << idx)) != 0 && hashes[idx] != 0 {
+            mask |= 1u8 << idx;
+        }
+        idx += 1;
+    }
+    mask
+}
+
 /// Complete external method validation table for `IOFramebufferUserClient` selectors `0..=25`.
 static IOFB_USER_CLIENT_METHODS: [MethodSpec; 26] = [
     fb_spec(K_IOFB_EXT_CREATE_SHARED_CURSOR, CountSpec::Exact(3), SizeSpec::Exact(0), CountSpec::Exact(0), SizeSpec::Exact(0)),
@@ -172,21 +188,27 @@ impl IoFramebufferUserClient {
                 return Err(KernReturn::IoBadArgument);
             }
             let bit = 1u32.checked_shl(frame).unwrap_or(0);
+            let cached_hash = st
+                .cursor_frame_hashes
+                .get(frame_idx)
+                .copied()
+                .unwrap_or(0);
+            let cursor_frame_loaded_mask: u8 = compute_cursor_frame_loaded_mask(
+                st.cursor_image_synced_mask,
+                &st.cursor_frame_hashes,
+            );
+            let frame_loaded = if frame < 8 {
+                (cursor_frame_loaded_mask & (1u8 << frame)) != 0
+            } else {
+                (st.cursor_image_synced_mask & bit) != 0 && cached_hash != 0
+            };
             let backend_has_frame = st.loaded_backend_frame == Some(frame);
-            if !force
-                && backend_has_frame
-                && ((st.cursor_image_synced_mask & bit) != 0 || st.shmem.is_none())
-            {
+            if !force && backend_has_frame && (frame_loaded || st.shmem.is_none()) {
                 None
             } else {
                 let max_w = st.cursor_max_w;
                 let max_h = st.cursor_max_h;
                 let stride = (max_w as usize).saturating_mul(max_h as usize).saturating_mul(4);
-                let cached_hash = st
-                    .cursor_frame_hashes
-                    .get(frame_idx)
-                    .copied()
-                    .unwrap_or(0);
                 let (w, h, hx, hy, pixel_bytes, live_hash) = {
                     let buf = st.ensure_shmem(hw);
                     let direct_sz = if frame_idx < STD_FB_SHMEM_CURSOR_META_SLOTS {
@@ -224,11 +246,16 @@ impl IoFramebufferUserClient {
                         let buf = st.ensure_shmem(hw);
                         StdFbShmemLayout::read_cursor_frame(buf, frame_idx, stride, pixel_bytes)
                     };
-                    if frame_idx < K_IOFB_MAX_CURSOR_FRAMES {
-                        st.cursor_frame_hashes[frame_idx] = live_hash;
-                    }
+                    let has_opaque = force
+                        || st.explicit_new_cursor_called
+                        || pixels.chunks_exact(4).any(|px| px[3] != 0);
                     st.loaded_backend_frame = Some(frame);
-                    st.cursor_image_synced_mask |= bit;
+                    if has_opaque {
+                        if frame_idx < K_IOFB_MAX_CURSOR_FRAMES {
+                            st.cursor_frame_hashes[frame_idx] = live_hash.max(1);
+                        }
+                        st.cursor_image_synced_mask |= bit;
+                    }
                     Some((w, h, hx, hy, pixels))
                 }
             }
@@ -244,7 +271,15 @@ impl IoFramebufferUserClient {
     fn handle_set_new_cursor(&self, args: &MethodArgs<'_>) -> Result<(), KernReturn> {
         let frame = args.scalars_in[1] as u32;
         let hw = self.core.backend.supports_hw_cursor();
-        self.core.state.lock().explicit_new_cursor_called = true;
+        {
+            let mut st = self.core.state.lock();
+            st.explicit_new_cursor_called = true;
+            let bit = 1u32.checked_shl(frame).unwrap_or(0);
+            st.cursor_image_synced_mask &= !bit;
+            if (frame as usize) < K_IOFB_MAX_CURSOR_FRAMES {
+                st.cursor_frame_hashes[frame as usize] = 0;
+            }
+        }
         self.sync_cursor_frame_from_shmem(frame, true)?;
 
         let mut st = self.core.state.lock();
@@ -418,12 +453,7 @@ impl UserClient for IoFramebufferUserClient {
                             }
                         }
                     }
-                    let (x, y, f, exp) = (
-                        st.cursor_x,
-                        st.cursor_y,
-                        st.active_cursor_frame,
-                        st.explicit_new_cursor_called,
-                    );
+                    let (x, y, f, exp) = (st.cursor_x, st.cursor_y, st.active_cursor_frame, st.explicit_new_cursor_called);
                     if let Some(ref mut buf) = st.shmem {
                         StdFbShmemLayout::set_cursor_show(buf, i32::from(visible));
                     }
@@ -454,8 +484,7 @@ impl UserClient for IoFramebufferUserClient {
                     st.cursor_x = x;
                     st.cursor_y = y;
                     st.active_cursor_frame = frame;
-                    let vis = st.cursor_visible;
-                    let exp = st.explicit_new_cursor_called;
+                    let (vis, exp) = (st.cursor_visible, st.explicit_new_cursor_called);
                     if let Some(ref mut buf) = st.shmem {
                         StdFbShmemLayout::set_frame(buf, frame as i32);
                         StdFbShmemLayout::set_cursor_loc(

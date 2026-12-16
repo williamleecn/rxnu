@@ -19,6 +19,14 @@ use rxnu_mach::{
 use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, SECTOR_SIZE};
 
 use crate::vfs::RamFs;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+static ACTIVE_OVERLAY_GUI_MODE: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn is_gui_overlay_active() -> bool {
+    ACTIVE_OVERLAY_GUI_MODE.load(Ordering::Acquire)
+}
 
 pub const RXNU_OVERLAY_MAGIC: &[u8; 8] = b"RXNUOVL1";
 pub const RXNU_OVERLAY_VERSION_V1: u32 = 1;
@@ -339,6 +347,7 @@ pub fn mount_gpt_rootfs_overlay(
         .ok_or("no RXNUOVL1 overlay partition on root disk")?;
     let slice = PartitionSlice::new(Arc::clone(root_disk), ovl_part.first_lba, ovl_part.last_lba)
         .map_err(|_| "RXNUOVL1 partition slice out of bounds")?;
+    ACTIVE_OVERLAY_GUI_MODE.store(gui_mode, Ordering::Release);
     let active_profile = if gui_mode { PROFILE_GUI } else { PROFILE_CLI };
     apply_rxnu_overlay_partition(vfs, slice, active_profile)
 }

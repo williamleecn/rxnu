@@ -204,6 +204,42 @@ impl IoMem {
         Ok(())
     }
 
+    /// Bulk bounds- and 4-byte-alignment-checked 32-bit scanline/aperture read across `[offset .. offset + dst.len() * 4)`.
+    pub fn read_u32_slice(&self, offset: usize, dst: &mut [u32]) -> Result<(), HalError> {
+        if (offset & 3) != 0 || (self.base_vaddr & 3) != 0 {
+            return Err(HalError::MisalignedAccess);
+        }
+        let byte_len = dst.len().checked_mul(4).ok_or(HalError::OutOfBounds)?;
+        let end = offset.checked_add(byte_len).ok_or(HalError::OutOfBounds)?;
+        if end > self.size_bytes {
+            return Err(HalError::OutOfBounds);
+        }
+        let src_ptr = (self.base_vaddr + offset) as *const u32;
+        for (i, slot) in dst.iter_mut().enumerate() {
+            *slot = unsafe { core::ptr::read_volatile(src_ptr.add(i)) };
+        }
+        Ok(())
+    }
+
+    /// Bulk bounds- and 4-byte-alignment-checked 32-bit scanline/aperture write across `[offset .. offset + src.len() * 4)`.
+    pub fn write_u32_slice(&self, offset: usize, src: &[u32]) -> Result<(), HalError> {
+        if (offset & 3) != 0 || (self.base_vaddr & 3) != 0 {
+            return Err(HalError::MisalignedAccess);
+        }
+        let byte_len = src.len().checked_mul(4).ok_or(HalError::OutOfBounds)?;
+        let end = offset.checked_add(byte_len).ok_or(HalError::OutOfBounds)?;
+        if end > self.size_bytes {
+            return Err(HalError::OutOfBounds);
+        }
+        let dst_ptr = (self.base_vaddr + offset) as *mut u32;
+        for (i, &word) in src.iter().enumerate() {
+            unsafe {
+                core::ptr::write_volatile(dst_ptr.add(i), word);
+            }
+        }
+        Ok(())
+    }
+
     pub fn read_u64(&self, offset: usize) -> Result<u64, HalError> {
         let addr = self.check_access(offset, 8)?;
         Ok(unsafe { core::ptr::read_volatile(addr as *const u64) })

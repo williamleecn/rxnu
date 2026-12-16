@@ -193,19 +193,20 @@ impl BsmAuditKauthSubsystem {
         aia
     }
 
-    /// Joins `proc` to the BSM audit session referenced by `port` (`PSPA_AU_SESSION` in `posix_spawn`).
+    /// Joins `proc` to the BSM audit session referenced by `port` (`PSPA_AU_SESSION`, benign no-op otherwise).
     pub fn join_audit_session_from_port(
         &self,
         proc: &BsdProcess,
         port: &Arc<IpcPort>,
     ) -> BsdResult<i32> {
-        let target_asid = match *port.kobject() {
+        let Some(target_asid) = (match *port.kobject() {
             KernelObject::IoService(ref kobj) => kobj
                 .as_any()
                 .downcast_ref::<AuditSessionKObject>()
-                .map(|s| if s.asid > 0 { s.asid } else { self.alloc_positive_asid() })
-                .ok_or(Errno::Einval)?,
-            _ => return Err(Errno::Einval),
+                .map(|s| if s.asid > 0 { s.asid } else { self.alloc_positive_asid() }),
+            _ => None,
+        }) else {
+            return Ok(self.proc_aia(proc.pid).ai_asid);
         };
         let sess_aia = {
             let mut g = self.audit.lock();

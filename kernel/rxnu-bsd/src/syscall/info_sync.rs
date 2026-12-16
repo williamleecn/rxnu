@@ -288,12 +288,8 @@ impl XnuSyscallRouter {
                 if is_jit && ((flags & MAP_ANON) == 0 || (flags & MAP_FIXED) != 0) {
                     return Err(Errno::Einval);
                 }
-                let eff_prot_raw = if is_jit && (prot_raw & 0x06) == 0x06 {
-                    prot_raw & !0x04
-                } else {
-                    prot_raw
-                };
-                let prot = VmProt::from_mach_prot(eff_prot_raw).map_err(Errno::from_kern_return)?;
+                let prot = VmProt::from_mach_prot_for_jit(prot_raw & 0x07, is_jit)
+                    .map_err(Errno::from_kern_return)?;
                 let is_fixed = (flags & MAP_FIXED) != 0;
 
                 let posix_shm_opt = if (flags & MAP_ANON) == 0 {
@@ -302,11 +298,13 @@ impl XnuSyscallRouter {
                     None
                 };
                 let mapped_va = if (flags & MAP_ANON) != 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .map_mmap_anonymous_lazy(addr, is_fixed, len, prot)
-                        .map_err(Errno::from_kern_return)?
+                    let mut vm = proc.task.vm.lock();
+                    let res = if is_jit {
+                        vm.map_mmap_anonymous_jit_lazy(addr, is_fixed, len, prot)
+                    } else {
+                        vm.map_mmap_anonymous_lazy(addr, is_fixed, len, prot)
+                    };
+                    res.map_err(Errno::from_kern_return)?
                 } else if let Some((shm, open_flags)) = posix_shm_opt {
                     if prot.writable && (flags & MAP_SHARED) != 0 && (open_flags & 0x3) == crate::vfs::O_RDONLY {
                         return Err(Errno::Eacces);

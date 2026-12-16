@@ -6,15 +6,33 @@ use alloc::collections::VecDeque;
 use rxnu_hal::apic::online_cpu_count;
 use rxnu_hal::smp_tlb::MAX_SMP_CPUS;
 
+#[inline]
+fn resolve_ready_task_idx(
+    tasks: &[ScheduledProcess],
+    tid: u64,
+    hint_idx: usize,
+) -> Option<usize> {
+    if let Some(t) = tasks.get(hint_idx).filter(|t| t.tid == tid) {
+        return (t.state == SchedProcState::Ready && !t.proc.task.is_task_or_thread_suspended(t.tid))
+            .then_some(hint_idx);
+    }
+    tasks.iter().position(|t| {
+        t.tid == tid && t.state == SchedProcState::Ready && !t.proc.task.is_task_or_thread_suspended(t.tid)
+    })
+}
+
 /// Per-CPU RunQueue & Work-Stealing Telemetry integrated into `SchedulerInner`.
 #[derive(Debug, Clone)]
 pub struct SmpPreemptBalancer {
     online_cpus: usize,
     virtual_cpu_cursor: usize,
     spawn_cpu_rr: usize,
-    ready_deques: [VecDeque<u64>; MAX_SMP_CPUS],
+    ready_deques: [VecDeque<(u64, usize)>; MAX_SMP_CPUS],
     work_steals: u64,
     per_cpu_dispatches: [u64; MAX_SMP_CPUS],
+    pub(crate) min_sleep_deadline_ns: u64,
+    pub(crate) last_reaped_sig_gen: u64,
+    pub(crate) has_exited_tasks: bool,
 }
 
 impl SmpPreemptBalancer {
@@ -31,6 +49,9 @@ impl SmpPreemptBalancer {
             ready_deques: core::array::from_fn(|_| VecDeque::new()),
             work_steals: 0,
             per_cpu_dispatches: [0; MAX_SMP_CPUS],
+            min_sleep_deadline_ns: u64::MAX,
+            last_reaped_sig_gen: 0,
+            has_exited_tasks: true,
         }
     }
 
@@ -56,6 +77,18 @@ impl SmpPreemptBalancer {
         slot
     }
 
+    #[inline]
+    fn enqueue_ready_hint(&mut self, cpu: usize, tid: u64, idx: usize) {
+        if let Some(slot) = self.ready_deques[cpu]
+            .iter_mut()
+            .find(|(q_tid, _)| *q_tid == tid)
+        {
+            slot.1 = idx;
+        } else {
+            self.ready_deques[cpu].push_back((tid, idx));
+        }
+    }
+
     /// Hardware CPU-slot-aware run-queue selection (`local_cpu_raw` from `SIDT` `0..online_cpus`).
     /// When `from_idx >= tasks.len()` (idle CPU claiming work from Ring 0), all `0..tasks.len()`
     /// `Ready` tasks are eligible immediately.
@@ -71,23 +104,34 @@ impl SmpPreemptBalancer {
         }
         let local_cpu = local_cpu_raw % self.online_cpus;
         let has_from = from_idx < n;
+        let mut ready_tids = [0u64; 65];
+        let mut ready_len = 0usize;
         if has_from {
+            let ft = &tasks[from_idx];
+            if ft.state == SchedProcState::Ready && !ft.proc.task.is_task_or_thread_suspended(ft.tid) {
+                ready_tids[ready_len] = ft.tid;
+                ready_len += 1;
+            }
             for offset in 1..n {
                 let idx = (from_idx + offset) % n;
                 let t = &tasks[idx];
-                if t.state == SchedProcState::Ready && !t.proc.task.is_suspended() {
+                if t.state == SchedProcState::Ready && !t.proc.task.is_task_or_thread_suspended(t.tid) {
                     let cpu = self.task_home_cpu(t);
-                    if !self.ready_deques[cpu].contains(&t.tid) {
-                        self.ready_deques[cpu].push_back(t.tid);
+                    self.enqueue_ready_hint(cpu, t.tid, idx);
+                    if ready_len < ready_tids.len() {
+                        ready_tids[ready_len] = t.tid;
+                        ready_len += 1;
                     }
                 }
             }
         } else {
-            for t in tasks {
-                if t.state == SchedProcState::Ready && !t.proc.task.is_suspended() {
+            for (idx, t) in tasks.iter().enumerate() {
+                if t.state == SchedProcState::Ready && !t.proc.task.is_task_or_thread_suspended(t.tid) {
                     let cpu = self.task_home_cpu(t);
-                    if !self.ready_deques[cpu].contains(&t.tid) {
-                        self.ready_deques[cpu].push_back(t.tid);
+                    self.enqueue_ready_hint(cpu, t.tid, idx);
+                    if ready_len < ready_tids.len() {
+                        ready_tids[ready_len] = t.tid;
+                        ready_len += 1;
                     }
                 }
             }
@@ -96,12 +140,9 @@ impl SmpPreemptBalancer {
         let collect_skipped = |chosen_tid: u64| -> ([u64; 64], usize) {
             let mut buf = [0u64; 64];
             let mut cnt = 0usize;
-            for t in tasks {
-                if t.tid != chosen_tid
-                    && t.state == SchedProcState::Ready
-                    && !t.proc.task.is_suspended()
-                {
-                    buf[cnt] = t.tid;
+            for &rtid in &ready_tids[..ready_len] {
+                if rtid != chosen_tid {
+                    buf[cnt] = rtid;
                     cnt += 1;
                     if cnt == buf.len() {
                         break;
@@ -113,10 +154,8 @@ impl SmpPreemptBalancer {
 
         // 1. Pick the highest Clutch-scored runnable task from local core's deque (affinity + FIFO tie-break)!
         let mut best_local: Option<(usize, usize, u64, u8, bool)> = None;
-        for (q_idx, &tid) in self.ready_deques[local_cpu].iter().enumerate() {
-            if let Some(pos) = tasks.iter().position(|t| {
-                t.tid == tid && t.state == SchedProcState::Ready && !t.proc.task.is_suspended()
-            }) {
+        for (q_idx, &(tid, hint_idx)) in self.ready_deques[local_cpu].iter().enumerate() {
+            if let Some(pos) = resolve_ready_task_idx(tasks, tid, hint_idx) {
                 if has_from && pos == from_idx && n > 1 {
                     continue;
                 }
@@ -158,12 +197,8 @@ impl SmpPreemptBalancer {
 
         if let Some((victim_cpu, vlen)) = best_victim {
             for _ in 0..vlen {
-                if let Some(tid) = self.ready_deques[victim_cpu].pop_back() {
-                    if let Some(pos) = tasks.iter().position(|t| {
-                        t.tid == tid
-                            && t.state == SchedProcState::Ready
-                            && !t.proc.task.is_suspended()
-                    }) {
+                if let Some((tid, hint_idx)) = self.ready_deques[victim_cpu].pop_back() {
+                    if let Some(pos) = resolve_ready_task_idx(tasks, tid, hint_idx) {
                         if has_from && pos == from_idx && n > 1 {
                             continue;
                         }
@@ -186,10 +221,8 @@ impl SmpPreemptBalancer {
         // 3. Scan any remaining non-empty remote core for a runnable peer
         for delta in 1..self.online_cpus {
             let cand_cpu = (local_cpu + delta) % self.online_cpus;
-            while let Some(tid) = self.ready_deques[cand_cpu].pop_front() {
-                if let Some(pos) = tasks.iter().position(|t| {
-                    t.tid == tid && t.state == SchedProcState::Ready && !t.proc.task.is_suspended()
-                }) {
+            while let Some((tid, hint_idx)) = self.ready_deques[cand_cpu].pop_front() {
+                if let Some(pos) = resolve_ready_task_idx(tasks, tid, hint_idx) {
                     if has_from && pos == from_idx && n > 1 {
                         continue;
                     }
@@ -211,7 +244,7 @@ impl SmpPreemptBalancer {
         // 4. No waiting peer is runnable: continue `from_idx` if it is still `Ready`
         if has_from {
             let ft = &tasks[from_idx];
-            if ft.state == SchedProcState::Ready && !ft.proc.task.is_suspended() {
+            if ft.state == SchedProcState::Ready && !ft.proc.task.is_task_or_thread_suspended(ft.tid) {
                 let home = self.task_home_cpu(ft);
                 let stole = home != local_cpu;
                 if stole {

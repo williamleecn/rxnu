@@ -42,8 +42,11 @@ pub const PSAD_OFF_PORT_ACTIONS: usize = 40;
 /// Minimum prefix of `struct _posix_spawnattr` covering `psa_flags`, `psa_sigdefault`, `psa_sigmask`, `psa_pgroup`.
 pub const PSA_MIN_BYTES: usize = 16;
 
-/// Maximum reasonable `attr_size` accepted from user space (`4 KiB`).
-pub const PSA_MAX_BYTES: usize = 4096;
+/// Maximum `attr_size` accepted from user space (`1 MiB`, accommodating large Darwin 24 spawn attributes).
+pub const PSA_MAX_BYTES: usize = 1_048_576;
+
+/// Prefix bytes copied in from `_posix_spawnattr` covering all parsed Darwin 24 header fields.
+pub const PSA_READ_PREFIX_BYTES: usize = 4096;
 
 /// `+0x00` (`short` / `u16` + 2B alignment padding): `psa_flags`.
 pub const PSA_OFF_FLAGS: usize = 0;

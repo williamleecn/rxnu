@@ -8,7 +8,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rio_kit::{
     CountSpec, IoRegistry, MemCacheMode, MethodArgs, MethodSpec, RegistryEntry, ServiceInstance,
     SharedMemGrant, SizeSpec, TaskCredentials, UserClient,
@@ -127,6 +127,17 @@ fn put_u32(dst: &mut [u8], off: usize, v: u32) { dst[off..off + 4].copy_from_sli
 fn put_u64(dst: &mut [u8], off: usize, v: u64) { dst[off..off + 8].copy_from_slice(&v.to_le_bytes()); }
 fn dict_u32(dict: &OsValue, key: &str) -> Option<u32> { dict.dict_get(key)?.as_u64().and_then(|v| u32::try_from(v).ok()) }
 
+fn approx_osvalue_wire_bytes(v: &OsValue) -> usize {
+    match v {
+        OsValue::Bool(_) => 4,
+        OsValue::Number { .. } => 12,
+        OsValue::Symbol(s) | OsValue::Str(s) => 4 + ((s.len() + 4) & !3),
+        OsValue::Data(b) => 4 + ((b.len() + 3) & !3),
+        OsValue::Array(items) | OsValue::Set(items) => 4 + items.iter().map(approx_osvalue_wire_bytes).sum::<usize>(),
+        OsValue::Dict(entries) => 4 + entries.iter().map(|(k, val)| 4 + ((k.len() + 4) & !3) + approx_osvalue_wire_bytes(val)).sum::<usize>(),
+    }
+}
+
 impl IoSurfaceCreateSpec {
     pub fn from_raw_geometry(
         width: u32, height: u32, bytes_per_element: u32, bytes_per_row_hint: u32,
@@ -222,20 +233,30 @@ pub struct IoSurfaceSnapshot {
 }
 
 struct SurfaceMutableMeta {
-    per_task_refs: BTreeMap<u32, u32>, mach_port_refs: u32, use_count: u32,
-    read_locks: u32, write_locked: bool, purgeable_state: u32,
-    ycbcr_matrix: u32, bound_accel_id: u16, value_gen: u32, values: PropMap,
+    per_task_refs: BTreeMap<u32, u32>, mach_port_refs: u32, purgeable_state: u32,
+    ycbcr_matrix: u32, bound_accel_id: u16, value_gen: u32, approx_ser_len: usize, values: PropMap,
     bulk_attachments: [u8; K_IOSURFACE_BULK_PAYLOAD_SIZE],
     timestamps: [u64; 4], zero_use_notify: Option<(Arc<IpcPort>, u64)>,
 }
 
+impl SurfaceMutableMeta {
+    fn upsert_value(&mut self, key: &str, val: OsValue) {
+        let new_cost = approx_osvalue_wire_bytes(&val);
+        if let Some(old) = self.values.get(key) {
+            self.approx_ser_len = self.approx_ser_len.saturating_sub(approx_osvalue_wire_bytes(old)).saturating_add(new_cost);
+        } else {
+            self.approx_ser_len = self.approx_ser_len.saturating_add(4 + ((key.len() + 4) & !3) + new_cost);
+        }
+        self.values.insert(key, val);
+    }
+}
+
 pub struct SharedIoSurfaceBacking {
     pub surface_id: u32, pub creator_pid: u32, pub spec: IoSurfaceCreateSpec, pub trace_id: u64,
-    seed: AtomicU32,
-    pixel_backing: IrqSpinLock<SharedPageBuffer>,
-    state_page: IrqSpinLock<SharedPageBuffer>,
-    timestamp_page: IrqSpinLock<SharedPageBuffer>,
-    meta: IrqSpinLock<SurfaceMutableMeta>,
+    alive: AtomicBool, atomic_seed: AtomicU32, atomic_readers: AtomicU32,
+    atomic_write_locked: AtomicBool, atomic_use_count: AtomicU32,
+    pixel_backing: IrqSpinLock<SharedPageBuffer>, state_page: IrqSpinLock<SharedPageBuffer>,
+    timestamp_page: IrqSpinLock<SharedPageBuffer>, meta: IrqSpinLock<SurfaceMutableMeta>,
 }
 
 impl SharedIoSurfaceBacking {
@@ -250,22 +271,69 @@ impl SharedIoSurfaceBacking {
         let mut per_task_refs = BTreeMap::new();
         per_task_refs.insert(creator_pid, 1);
         Self {
-            surface_id, creator_pid, spec, trace_id, seed: AtomicU32::new(1),
+            surface_id, creator_pid, spec, trace_id,
+            alive: AtomicBool::new(true), atomic_seed: AtomicU32::new(1),
+            atomic_readers: AtomicU32::new(0), atomic_write_locked: AtomicBool::new(false),
+            atomic_use_count: AtomicU32::new(0),
             pixel_backing: IrqSpinLock::new(pixel_buf), state_page: IrqSpinLock::new(st),
             timestamp_page: IrqSpinLock::new(SharedPageBuffer::new(1)),
             meta: IrqSpinLock::new(SurfaceMutableMeta {
-                per_task_refs, mach_port_refs: 0, use_count: 0, read_locks: 0, write_locked: false,
+                per_task_refs, mach_port_refs: 0,
                 purgeable_state: K_IOSURFACE_PURGEABLE_NONVOLATILE, ycbcr_matrix: 0, bound_accel_id: 0,
-                value_gen: 1, values: PropMap::new(), bulk_attachments: [0u8; K_IOSURFACE_BULK_PAYLOAD_SIZE],
+                value_gen: 1, approx_ser_len: 8, values: PropMap::new(),
+                bulk_attachments: [0u8; K_IOSURFACE_BULK_PAYLOAD_SIZE],
                 timestamps: [0u64; 4], zero_use_notify: None,
             }),
         }
     }
 
+    #[inline] pub fn is_alive(&self) -> bool { self.alive.load(Ordering::Acquire) }
+    #[inline] pub fn use_count(&self) -> u32 { self.atomic_use_count.load(Ordering::Acquire) }
+    #[inline] pub fn is_write_locked(&self) -> bool { self.atomic_write_locked.load(Ordering::Acquire) }
+    #[inline] pub fn reader_lock_count(&self) -> u32 { self.atomic_readers.load(Ordering::Acquire) }
+
+    #[inline]
+    pub fn lock_fast(&self, options: u32) -> u32 {
+        if (options & K_IOSURFACE_LOCK_READ_ONLY) != 0 {
+            let _ = self.atomic_readers.try_update(Ordering::AcqRel, Ordering::Acquire, |r| Some(r.saturating_add(1)));
+        } else {
+            self.atomic_write_locked.store(true, Ordering::Release);
+        }
+        self.seed()
+    }
+
+    #[inline]
+    pub fn unlock_fast(&self, options: u32) -> u32 {
+        if (options & K_IOSURFACE_LOCK_READ_ONLY) != 0 {
+            let _ = self.atomic_readers.try_update(Ordering::AcqRel, Ordering::Acquire, |r| Some(r.saturating_sub(1)));
+            self.seed()
+        } else {
+            self.atomic_write_locked.store(false, Ordering::Release);
+            let next = self.atomic_seed.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            self.state_page.lock().write_u32(0x0C, next);
+            next
+        }
+    }
+
+    #[inline]
+    pub fn increment_use_fast(&self) -> u32 {
+        let next = self.atomic_use_count.try_update(Ordering::AcqRel, Ordering::Acquire, |u| Some(u.saturating_add(1))).unwrap_or(0).saturating_add(1);
+        self.state_page.lock().write_u64(0x18, next as u64);
+        next
+    }
+
+    #[inline]
+    fn try_decrement_use_above_one_fast(&self) -> Option<u32> {
+        let prev = self.atomic_use_count.try_update(Ordering::AcqRel, Ordering::Acquire, |u| (u > 1).then_some(u - 1)).ok()?;
+        let rem = prev - 1;
+        self.state_page.lock().write_u64(0x18, rem as u64);
+        Some(rem)
+    }
+
     pub fn phys_frames(&self) -> Vec<u64> { self.pixel_backing.lock().phys_frames() }
     pub fn state_page_phys_frames(&self) -> Vec<u64> { self.state_page.lock().phys_frames() }
     pub fn timestamp_page_phys_frames(&self) -> Vec<u64> { self.timestamp_page.lock().phys_frames() }
-    pub fn seed(&self) -> u32 { self.seed.load(Ordering::Acquire) }
+    pub fn seed(&self) -> u32 { self.atomic_seed.load(Ordering::Acquire) }
     pub fn write_pixels(&self, offset: usize, data: &[u8]) { self.pixel_backing.lock().write_bytes(offset, data); }
     pub fn read_pixels(&self, offset: usize, len: usize) -> Option<Vec<u8>> { self.pixel_backing.lock().read_bytes_vec(offset, len) }
 
@@ -275,7 +343,7 @@ impl SharedIoSurfaceBacking {
             surface_id: self.surface_id, creator_pid: self.creator_pid, width: self.spec.width,
             height: self.spec.height, bytes_per_row: self.spec.bytes_per_row,
             alloc_size: self.spec.alloc_size, pixel_format: self.spec.pixel_format,
-            plane_count: self.spec.planes.len(), seed: self.seed(), use_count: m.use_count,
+            plane_count: self.spec.planes.len(), seed: self.seed(), use_count: self.use_count(),
             purgeable_state: m.purgeable_state, client_ref_total: m.per_task_refs.values().copied().sum(),
             mach_port_tokens: m.mach_port_refs,
         }
@@ -320,9 +388,6 @@ impl SharedIoSurfaceBacking {
 }
 
 pub fn encode_iosurface_limits_wire() -> [u8; K_IOSURFACE_LIMITS_WIRE_SIZE] {
-    // Darwin 24 (`macOS 15.2 x86_64`, `IOSurface-372`) 40-byte `IOSurfaceLimits` wire layout:
-    // +0x00 u32 offset align mask (`63` -> `align=64`), +0x04 u32 bpr align mask (`63` -> `align=64`),
-    // +0x08 u64 max_bpr, +0x10 u64 max_width, +0x18 u64 max_height, +0x22 u16 version (`1`).
     let mut out = [0u8; K_IOSURFACE_LIMITS_WIRE_SIZE];
     put_u32(&mut out, 0x00, K_IOSURFACE_OFFSET_ALIGN_MASK);
     put_u32(&mut out, 0x04, K_IOSURFACE_ROW_ALIGN_BYTES - 1);
@@ -381,8 +446,7 @@ impl IoSurfaceSharedRegistry {
         let token = MACH_PORT_TOKEN_MAGIC | self.next_token_seq.fetch_add(1, Ordering::Relaxed);
         g.port_tokens.insert(token, surface_id);
         drop(g);
-        let mut m = surf.meta.lock();
-        m.mach_port_refs = m.mach_port_refs.saturating_add(1);
+        { let mut m = surf.meta.lock(); m.mach_port_refs = m.mach_port_refs.saturating_add(1); }
         Ok(token)
     }
 
@@ -407,9 +471,12 @@ impl IoSurfaceSharedRegistry {
         let dead = {
             let mut m = surf.meta.lock();
             if let Some(cnt) = m.per_task_refs.get_mut(&caller_pid) { if *cnt > 1 { *cnt -= 1; } else { m.per_task_refs.remove(&caller_pid); } }
-            m.per_task_refs.is_empty() && m.mach_port_refs == 0 && m.use_count == 0
+            m.per_task_refs.is_empty() && m.mach_port_refs == 0 && surf.use_count() == 0
         };
-        if dead { g.surfaces.remove(&surface_id); }
+        if dead {
+            surf.alive.store(false, Ordering::Release);
+            g.surfaces.remove(&surface_id);
+        }
         Ok(dead)
     }
 
@@ -419,7 +486,10 @@ impl IoSurfaceSharedRegistry {
         for (&sid, surf) in g.surfaces.iter() {
             let mut m = surf.meta.lock();
             m.per_task_refs.remove(&pid);
-            if m.per_task_refs.is_empty() && m.mach_port_refs == 0 && m.use_count == 0 { reaped.push(sid); }
+            if m.per_task_refs.is_empty() && m.mach_port_refs == 0 && surf.use_count() == 0 {
+                surf.alive.store(false, Ordering::Release);
+                reaped.push(sid);
+            }
         }
         let count = reaped.len();
         for sid in reaped { g.surfaces.remove(&sid); }
@@ -427,44 +497,31 @@ impl IoSurfaceSharedRegistry {
     }
 
     pub fn lock_surface(&self, surface_id: u32, options: u32) -> Result<u32, KernReturn> {
-        let surf = self.get_surface(surface_id).ok_or(KernReturn::IoNotFound)?;
-        { let mut m = surf.meta.lock(); if (options & K_IOSURFACE_LOCK_READ_ONLY) != 0 { m.read_locks = m.read_locks.saturating_add(1); } else { m.write_locked = true; } }
-        Ok(surf.seed())
+        Ok(self.get_surface(surface_id).ok_or(KernReturn::IoNotFound)?.lock_fast(options))
     }
 
     pub fn unlock_surface(&self, surface_id: u32, options: u32) -> Result<u32, KernReturn> {
-        let surf = self.get_surface(surface_id).ok_or(KernReturn::IoNotFound)?;
-        let mut m = surf.meta.lock();
-        if (options & K_IOSURFACE_LOCK_READ_ONLY) != 0 {
-            if m.read_locks > 0 { m.read_locks -= 1; }
-            Ok(surf.seed())
-        } else {
-            m.write_locked = false;
-            let next = surf.seed.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            surf.state_page.lock().write_u32(0x0C, next);
-            Ok(next)
-        }
+        Ok(self.get_surface(surface_id).ok_or(KernReturn::IoNotFound)?.unlock_fast(options))
     }
 
     pub fn increment_use_count(&self, surface_id: u32) -> Result<u32, KernReturn> {
-        let surf = self.get_surface(surface_id).ok_or(KernReturn::IoNotFound)?;
-        let mut m = surf.meta.lock();
-        m.use_count = m.use_count.saturating_add(1);
-        surf.state_page.lock().write_u64(0x18, m.use_count as u64);
-        Ok(m.use_count)
+        Ok(self.get_surface(surface_id).ok_or(KernReturn::IoNotFound)?.increment_use_fast())
     }
 
     pub fn decrement_use_count(&self, surface_id: u32) -> Result<u32, KernReturn> {
         let mut g = self.inner.lock();
         let surf = g.surfaces.get(&surface_id).cloned().ok_or(KernReturn::IoNotFound)?;
         let (rem_use, notify_opt, destroy_now) = {
-            let mut m = surf.meta.lock();
-            if m.use_count > 0 { m.use_count -= 1; }
-            surf.state_page.lock().write_u64(0x18, m.use_count as u64);
-            let notify = if m.use_count == 0 { m.zero_use_notify.clone() } else { None };
-            (m.use_count, notify, m.use_count == 0 && m.per_task_refs.is_empty() && m.mach_port_refs == 0)
+            let m = surf.meta.lock();
+            let rem = surf.atomic_use_count.try_update(Ordering::AcqRel, Ordering::Acquire, |u| Some(u.saturating_sub(1))).unwrap_or(0).saturating_sub(1);
+            surf.state_page.lock().write_u64(0x18, rem as u64);
+            let notify = if rem == 0 { m.zero_use_notify.clone() } else { None };
+            (rem, notify, rem == 0 && m.per_task_refs.is_empty() && m.mach_port_refs == 0)
         };
-        if destroy_now { g.surfaces.remove(&surface_id); }
+        if destroy_now {
+            surf.alive.store(false, Ordering::Release);
+            g.surfaces.remove(&surface_id);
+        }
         drop(g);
         if let Some((port, refcon)) = notify_opt {
             let mut payload = Vec::with_capacity(16);
@@ -524,15 +581,19 @@ impl ServiceInstance for IoSurfaceSharedRootService {
         Ok(Arc::new(IoSurfaceSharedUserClient {
             registry: Arc::clone(&self.registry), owner_pid: creds.pid,
             last_surface_id: AtomicU32::new(0), notify_port: IrqSpinLock::new(None),
+            hot_cache: IrqSpinLock::new(([(0, None), (0, None), (0, None), (0, None)], 0)),
         }))
     }
 }
+
+type ClientSurfaceCacheSlot = (u32, Option<Arc<SharedIoSurfaceBacking>>);
 
 pub struct IoSurfaceSharedUserClient {
     registry: Arc<IoSurfaceSharedRegistry>,
     owner_pid: u32,
     last_surface_id: AtomicU32,
     notify_port: IrqSpinLock<Option<(Arc<IpcPort>, u64)>>,
+    hot_cache: IrqSpinLock<([ClientSurfaceCacheSlot; 4], usize)>,
 }
 
 impl IoSurfaceSharedUserClient {
@@ -543,14 +604,48 @@ impl IoSurfaceSharedUserClient {
         let raw = memory_type & K_IOSURFACE_MEMTYPE_ID_MASK;
         if raw == 0 { self.last_surface_id.load(Ordering::Acquire) } else { raw }
     }
-    fn emit_reply(&self, surf: &SharedIoSurfaceBacking, args: &mut MethodArgs<'_>) {
+    fn cache_put(&self, surf: &Arc<SharedIoSurfaceBacking>) {
+        let sid = surf.surface_id;
+        let mut g = self.hot_cache.lock();
+        for slot in &mut g.0 {
+            if slot.0 == sid { slot.1 = Some(Arc::clone(surf)); return; }
+        }
+        let idx = g.1 & 3;
+        g.0[idx] = (sid, Some(Arc::clone(surf)));
+        g.1 = (idx + 1) & 3;
+    }
+    fn cache_invalidate(&self, sid: u32) {
+        let mut g = self.hot_cache.lock();
+        for slot in &mut g.0 { if slot.0 == sid { *slot = (0, None); } }
+    }
+    fn get_surface_cached(&self, sid: u32) -> Option<Arc<SharedIoSurfaceBacking>> {
+        if sid == 0 { return None; }
+        {
+            let mut g = self.hot_cache.lock();
+            for idx in 0..4 {
+                if g.0[idx].0 == sid {
+                    if let Some(ref arc) = g.0[idx].1 {
+                        if arc.is_alive() { let hit = Arc::clone(arc); g.1 = (idx + 1) & 3; return Some(hit); }
+                    }
+                    g.0[idx] = (0, None);
+                    break;
+                }
+            }
+        }
+        let surf = self.registry.get_surface(sid)?;
+        self.cache_put(&surf);
+        Some(surf)
+    }
+    fn emit_reply(&self, surf: &Arc<SharedIoSurfaceBacking>, args: &mut MethodArgs<'_>) {
         self.last_surface_id.store(surf.surface_id, Ordering::Release);
+        self.cache_put(surf);
         args.scalars_out.extend_from_slice(&[surf.surface_id as u64, surf.spec.alloc_size as u64, surf.spec.bytes_per_row as u64, (surf.spec.alloc_size / PAGE_SIZE).max(1) as u64]);
         args.struct_out.extend_from_slice(&surf.encode_client_data(0, 0, 0, K_IOSURFACE_MIN_LOCK_RESULT_SIZE));
     }
     fn handle_set_value(&self, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
         if args.struct_in.len() < 8 { return Err(KernReturn::IoBadArgument); }
-        let surf = self.registry.get_surface(read_le_u32(args.struct_in, 0).ok_or(KernReturn::IoBadArgument)?).ok_or(KernReturn::IoNotFound)?;
+        let sid = read_le_u32(args.struct_in, 0).ok_or(KernReturn::IoBadArgument)?;
+        let surf = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?;
         let parsed = if args.struct_in.len() > 12 {
             decode_auto(&args.struct_in[12..]).or_else(|_| decode_auto(&args.struct_in[8..]))
         } else {
@@ -559,19 +654,23 @@ impl IoSurfaceSharedUserClient {
         let (gen, ser_len) = {
             let mut m = surf.meta.lock();
             match parsed {
-                OsValue::Array(items) if items.len() >= 2 => { if let Some(key) = items[1].as_str() { m.values.insert(key, items[0].clone()); } }
-                OsValue::Dict(entries) => { for (k, v) in entries { m.values.insert(&k, v); } }
+                OsValue::Array(items) if items.len() >= 2 => {
+                    if let Some(key) = items[1].as_str() { m.upsert_value(key, items[0].clone()); }
+                }
+                OsValue::Dict(entries) => {
+                    for (k, v) in entries { m.upsert_value(&k, v); }
+                }
                 _ => return Err(KernReturn::IoBadArgument),
             }
             m.value_gen = (m.value_gen.wrapping_add(2)) | 1;
-            (m.value_gen, encode_binary(&m.values.to_os_value()).map(|b| b.len() as u32).unwrap_or(1).max(1))
+            (m.value_gen, (m.approx_ser_len.saturating_add(32) as u32).max(1))
         };
         { let mut st = surf.state_page.lock(); st.write_u32(0x20, gen); st.write_u32(0x28, ser_len); }
         args.struct_out.extend_from_slice(&gen.to_le_bytes());
         Ok(())
     }
     fn handle_copy_value(&self, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
-        let surf = self.registry.get_surface(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
+        let surf = self.get_surface_cached(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
         let (gen, bin) = { let m = surf.meta.lock(); (m.value_gen, encode_binary(&m.values.to_os_value()).map_err(|_| KernReturn::Failure)?) };
         args.struct_out.extend_from_slice(&0u32.to_le_bytes());
         args.struct_out.extend_from_slice(&gen.to_le_bytes());
@@ -582,21 +681,24 @@ impl IoSurfaceSharedUserClient {
     fn handle_remove_value(&self, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
         if args.struct_in.is_empty() && args.scalars_in.len() >= 2 { return self.handle_set_purgeable(args); }
         if args.struct_in.len() < 8 { return Err(KernReturn::IoBadArgument); }
-        let surf = self.registry.get_surface(read_le_u32(args.struct_in, 0).ok_or(KernReturn::IoBadArgument)?).ok_or(KernReturn::IoNotFound)?;
-        let raw_key = if args.struct_in.len() > 12 && args.struct_in[4..12] == [0; 8] {
-            &args.struct_in[12..]
-        } else {
-            &args.struct_in[8..]
-        };
+        let sid = read_le_u32(args.struct_in, 0).ok_or(KernReturn::IoBadArgument)?;
+        let surf = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?;
+        let raw_key = if args.struct_in.len() > 12 && args.struct_in[4..12] == [0; 8] { &args.struct_in[12..] } else { &args.struct_in[8..] };
         let nul_pos = raw_key.iter().position(|&b| b == 0).unwrap_or(raw_key.len());
         let key_str = core::str::from_utf8(&raw_key[..nul_pos]).unwrap_or("");
-        let gen = {
+        let (gen, ser_len) = {
             let mut m = surf.meta.lock();
-            if key_str.is_empty() { m.values = PropMap::new(); } else { let _ = m.values.remove(key_str); }
+            if key_str.is_empty() {
+                m.values = PropMap::new();
+                m.approx_ser_len = 8;
+            } else if let Some(removed) = m.values.remove(key_str) {
+                let cost = 4 + ((key_str.len() + 4) & !3) + approx_osvalue_wire_bytes(&removed);
+                m.approx_ser_len = m.approx_ser_len.saturating_sub(cost).max(8);
+            }
             m.value_gen = (m.value_gen.wrapping_add(2)) | 1;
-            m.value_gen
+            (m.value_gen, (m.approx_ser_len.saturating_add(32) as u32).max(1))
         };
-        surf.state_page.lock().write_u32(0x20, gen);
+        { let mut st = surf.state_page.lock(); st.write_u32(0x20, gen); st.write_u32(0x28, ser_len); }
         args.struct_out.extend_from_slice(&gen.to_le_bytes());
         Ok(())
     }
@@ -604,7 +706,7 @@ impl IoSurfaceSharedUserClient {
         let sid = Self::read_sid(args)?;
         let new_state = args.scalars_in.get(1).copied().unwrap_or(0) as u32;
         if new_state > K_IOSURFACE_PURGEABLE_KEEP_CURRENT { return Err(KernReturn::IoBadArgument); }
-        let surf = self.registry.get_surface(sid).ok_or(KernReturn::IoNotFound)?;
+        let surf = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?;
         let mut m = surf.meta.lock();
         let old = m.purgeable_state;
         if new_state != K_IOSURFACE_PURGEABLE_KEEP_CURRENT { m.purgeable_state = new_state; }
@@ -625,18 +727,24 @@ impl UserClient for IoSurfaceSharedUserClient {
                 self.emit_reply(&surf, args);
                 Ok(())
             }
-            K_IOSURFACE_SEL_RELEASE => { args.scalars_out.push(u64::from(self.registry.release_surface_for_task(self.owner_pid, Self::read_sid(args)?)?)); Ok(()) }
+            K_IOSURFACE_SEL_RELEASE => {
+                let sid = Self::read_sid(args)?;
+                self.cache_invalidate(sid);
+                args.scalars_out.push(u64::from(self.registry.release_surface_for_task(self.owner_pid, sid)?));
+                Ok(())
+            }
             K_IOSURFACE_SEL_LOCK | K_IOSURFACE_SEL_UNLOCK => {
                 let sid = Self::read_sid(args)?;
                 let opts = args.scalars_in.get(1).copied().map(|v| v as u32).or_else(|| read_le_u32(args.struct_in, 4)).unwrap_or(0);
-                let seed = if selector == K_IOSURFACE_SEL_LOCK { self.registry.lock_surface(sid, opts)? } else { self.registry.unlock_surface(sid, opts)? };
+                let surf = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?;
+                let seed = if selector == K_IOSURFACE_SEL_LOCK { surf.lock_fast(opts) } else { surf.unlock_fast(opts) };
                 args.scalars_out.push(seed as u64);
                 args.struct_out.extend_from_slice(&seed.to_le_bytes());
                 Ok(())
             }
             K_IOSURFACE_SEL_LOOKUP => { let surf = self.registry.lookup_surface_for_task(self.owner_pid, Self::read_sid(args)?)?; self.emit_reply(&surf, args); Ok(()) }
             K_IOSURFACE_SEL_SET_YCBCR_MATRIX => {
-                let surf = self.registry.get_surface(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
+                let surf = self.get_surface_cached(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
                 let matrix = args.scalars_in.get(1).copied().unwrap_or(0) as u32;
                 surf.meta.lock().ycbcr_matrix = matrix;
                 surf.state_page.lock().write_u32(0x24, matrix);
@@ -646,7 +754,7 @@ impl UserClient for IoSurfaceSharedUserClient {
             K_IOSURFACE_SEL_COPY_VALUE => self.handle_copy_value(args),
             K_IOSURFACE_SEL_REMOVE_VALUE => self.handle_remove_value(args),
             K_IOSURFACE_SEL_BIND_ACCEL => {
-                let surf = self.registry.get_surface(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
+                let surf = self.get_surface_cached(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
                 let accel_id = args.scalars_in.get(1).copied().unwrap_or(0) as u16;
                 surf.meta.lock().bound_accel_id = accel_id;
                 surf.state_page.lock().write_u16(0x08, accel_id);
@@ -657,21 +765,39 @@ impl UserClient for IoSurfaceSharedUserClient {
                 else { args.scalars_out.push(self.registry.create_mach_port_token(Self::read_sid(args)?)?); }
                 Ok(())
             }
-            K_IOSURFACE_SEL_INCREMENT_USE_COUNT => { args.scalars_out.push(self.registry.increment_use_count(Self::read_sid(args)?)? as u64); Ok(()) }
-            K_IOSURFACE_SEL_DECREMENT_USE_COUNT => { args.scalars_out.push(self.registry.decrement_use_count(Self::read_sid(args)?)? as u64); Ok(()) }
+            K_IOSURFACE_SEL_INCREMENT_USE_COUNT => {
+                let surf = self.get_surface_cached(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
+                args.scalars_out.push(surf.increment_use_fast() as u64);
+                Ok(())
+            }
+            K_IOSURFACE_SEL_DECREMENT_USE_COUNT => {
+                let sid = Self::read_sid(args)?;
+                let rem = match self.get_surface_cached(sid).and_then(|s| s.try_decrement_use_above_one_fast()) {
+                    Some(rem) => rem,
+                    None => {
+                        let r = self.registry.decrement_use_count(sid)?;
+                        if r == 0 {
+                            self.cache_invalidate(sid);
+                        }
+                        r
+                    }
+                };
+                args.scalars_out.push(rem as u64);
+                Ok(())
+            }
             K_IOSURFACE_SEL_IS_IN_USE => {
-                let surf = self.registry.get_surface(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
-                args.scalars_out.push(u64::from(surf.meta.lock().use_count > 0));
+                let surf = self.get_surface_cached(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
+                args.scalars_out.push(u64::from(surf.use_count() > 0));
                 Ok(())
             }
             K_IOSURFACE_SEL_SET_SURFACE_NOTIFY | K_IOSURFACE_SEL_REMOVE_SURFACE_NOTIFY => {
-                let surf = self.registry.get_surface(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
+                let surf = self.get_surface_cached(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
                 surf.meta.lock().zero_use_notify = if selector == K_IOSURFACE_SEL_SET_SURFACE_NOTIFY { self.notify_port.lock().clone() } else { None };
                 Ok(())
             }
             K_IOSURFACE_SEL_SET_PURGEABLE => self.handle_set_purgeable(args),
             K_IOSURFACE_SEL_SET_TIMESTAMP | K_IOSURFACE_SEL_SET_INDEXED_TIMESTAMP => {
-                let surf = self.registry.get_surface(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
+                let surf = self.get_surface_cached(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
                 let (idx, ts) = if selector == K_IOSURFACE_SEL_SET_INDEXED_TIMESTAMP {
                     ((args.scalars_in.get(1).copied().unwrap_or(0) as usize) & 3, args.scalars_in.get(2).copied().unwrap_or(0))
                 } else { (0, args.scalars_in.get(1).copied().unwrap_or(0)) };
@@ -682,17 +808,11 @@ impl UserClient for IoSurfaceSharedUserClient {
             K_IOSURFACE_SEL_SET_BULK_ATTACHMENTS => {
                 if args.struct_in.len() < 0x88 { return Err(KernReturn::IoBadArgument); }
                 let (sid, valid_sz) = if args.struct_in.len() >= K_IOSURFACE_BULK_WIRE_SIZE {
-                    (
-                        read_le_u32(args.struct_in, 0x88).ok_or(KernReturn::IoBadArgument)?,
-                        (read_le_u64(args.struct_in, 0x78).unwrap_or(0) as usize).min(K_IOSURFACE_BULK_PAYLOAD_SIZE),
-                    )
+                    (read_le_u32(args.struct_in, 0x88).ok_or(KernReturn::IoBadArgument)?, (read_le_u64(args.struct_in, 0x78).unwrap_or(0) as usize).min(K_IOSURFACE_BULK_PAYLOAD_SIZE))
                 } else {
-                    (
-                        read_le_u32(args.struct_in, 0x80).ok_or(KernReturn::IoBadArgument)?,
-                        (read_le_u64(args.struct_in, 0x70).unwrap_or(0) as usize).min(0x70),
-                    )
+                    (read_le_u32(args.struct_in, 0x80).ok_or(KernReturn::IoBadArgument)?, (read_le_u64(args.struct_in, 0x70).unwrap_or(0) as usize).min(0x70))
                 };
-                let surf = self.registry.get_surface(sid).ok_or(KernReturn::IoNotFound)?;
+                let surf = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?;
                 surf.meta.lock().bulk_attachments[..valid_sz].copy_from_slice(&args.struct_in[..valid_sz]);
                 surf.state_page.lock().write_bytes(0x30, &args.struct_in[..valid_sz]);
                 Ok(())
@@ -705,8 +825,8 @@ impl UserClient for IoSurfaceSharedUserClient {
                 Ok(())
             }
             19 => {
-                let surf = self.registry.get_surface(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
-                args.scalars_out.push(surf.meta.lock().use_count as u64);
+                let surf = self.get_surface_cached(Self::read_sid(args)?).ok_or(KernReturn::IoNotFound)?;
+                args.scalars_out.push(surf.use_count() as u64);
                 Ok(())
             }
             8 | 21..=23 | 25 | 26 | 28..=32 | 36..=44 | 46..=55 => Ok(()),
@@ -714,46 +834,22 @@ impl UserClient for IoSurfaceSharedUserClient {
         }
     }
 
-    fn call_trap(
-        &self,
-        index: u32,
-        p1: u64,
-        p2: u64,
-        _p3: u64,
-        _p4: u64,
-        _p5: u64,
-        _p6: u64,
-    ) -> Result<u64, KernReturn> {
+    fn call_trap(&self, index: u32, p1: u64, p2: u64, _p3: u64, _p4: u64, _p5: u64, _p6: u64) -> Result<u64, KernReturn> {
+        let sid = p1 as u32;
         match index {
-            0 => {
-                self.registry.increment_use_count(p1 as u32)?;
-                Ok(0)
-            }
+            0 => { let _ = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?.increment_use_fast(); Ok(0) }
             1 => {
-                self.registry.decrement_use_count(p1 as u32)?;
+                if self.get_surface_cached(sid).and_then(|s| s.try_decrement_use_above_one_fast()).is_none() {
+                    if self.registry.decrement_use_count(sid)? == 0 {
+                        self.cache_invalidate(sid);
+                    }
+                }
                 Ok(0)
             }
-            2 => {
-                let seed = self.registry.lock_surface(p1 as u32, p2 as u32)?;
-                Ok(seed as u64)
-            }
-            3 => {
-                let seed = self.registry.unlock_surface(p1 as u32, p2 as u32)?;
-                Ok(seed as u64)
-            }
-            4 => {
-                let _ = self
-                    .registry
-                    .get_surface(p1 as u32)
-                    .ok_or(KernReturn::IoNotFound)?;
-                Ok(0)
-            }
-            5 => {
-                let _ = self
-                    .registry
-                    .release_surface_for_task(self.owner_pid, p1 as u32)?;
-                Ok(0)
-            }
+            2 => Ok(self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?.lock_fast(p2 as u32) as u64),
+            3 => Ok(self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?.unlock_fast(p2 as u32) as u64),
+            4 => { let _ = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?; Ok(0) }
+            5 => { self.cache_invalidate(sid); let _ = self.registry.release_surface_for_task(self.owner_pid, sid)?; Ok(0) }
             _ => Err(KernReturn::IoUnsupported),
         }
     }
@@ -761,7 +857,7 @@ impl UserClient for IoSurfaceSharedUserClient {
     fn client_memory_for_type(&self, memory_type: u32, _flags: u32) -> Result<SharedMemGrant, KernReturn> {
         let sid = self.resolve_mem_sid(memory_type);
         if sid == 0 { return Err(KernReturn::IoNotFound); }
-        let surf = self.registry.get_surface(sid).ok_or(KernReturn::IoNotFound)?;
+        let surf = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?;
         let frames = if (memory_type & K_IOSURFACE_MEMTYPE_STATE_PAGE_BIT) != 0 { surf.state_page_phys_frames() }
             else if (memory_type & K_IOSURFACE_MEMTYPE_TIMESTAMP_PAGE_BIT) != 0 { surf.timestamp_page_phys_frames() }
             else { surf.phys_frames() };
@@ -769,7 +865,7 @@ impl UserClient for IoSurfaceSharedUserClient {
     }
 
     fn client_memory_attrs(&self, memory_type: u32) -> (MemCacheMode, usize, usize) {
-        let mode = self.registry.get_surface(self.resolve_mem_sid(memory_type)).map(|s| match s.spec.cache_mode {
+        let mode = self.get_surface_cached(self.resolve_mem_sid(memory_type)).map(|s| match s.spec.cache_mode {
             1 => MemCacheMode::Uncacheable, 4 => MemCacheMode::WriteCombining, _ => MemCacheMode::WriteBack,
         }).unwrap_or(MemCacheMode::WriteBack);
         (mode, 0, 0)
@@ -784,6 +880,7 @@ impl UserClient for IoSurfaceSharedUserClient {
 
     fn client_close(&self) {
         *self.notify_port.lock() = None;
+        *self.hot_cache.lock() = ([(0, None), (0, None), (0, None), (0, None)], 0);
         let _ = self.registry.detach_process(self.owner_pid);
     }
 }

@@ -538,7 +538,9 @@ pub fn format_rxnu_sched_dump() -> alloc::string::String {
         let st = match state {
             SchedProcState::Exited(_) | SchedProcState::ParkedWorkq => continue,
             SchedProcState::Running => alloc::string::String::from("Running"),
-            SchedProcState::Ready if proc.task.is_suspended() => alloc::string::String::from("Suspended"),
+            SchedProcState::Ready if proc.task.is_task_or_thread_suspended(tid) => {
+                alloc::string::String::from("Suspended")
+            }
             SchedProcState::Ready => alloc::string::String::from("Runnable"),
             SchedProcState::BlockedWorkloopSync { wl_id, waiter_ident } => {
                 alloc::format!("BlockedKeventWlSync(wl=0x{:x},waiter=0x{:x})", wl_id, waiter_ident)

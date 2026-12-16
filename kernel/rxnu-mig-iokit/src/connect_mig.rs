@@ -2,24 +2,149 @@
 //! `2862`, `2863`, `2864`, `2865`, `2867`, `2871`, `2872`) with Apple `#pragma pack(4)` wire compatibility.
 
 use super::*;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::any::Any;
-use rio_kit::{dispatch_sync_checked, MethodArgs, UserClient};
+use rio_kit::{dispatch_sync_checked, MethodArgs, SharedMemDescriptor, UserClient};
+use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::KObjectOps;
 use rxnu_osserialize::OsValue;
 
 const K_IO_MAP_ANYWHERE: u32 = 0x0000_0001;
 const K_IO_MAP_READ_ONLY: u32 = 0x0000_0100;
-
 const K_IOSURFACE_MIN_CLIENT_DATA_BYTES: usize = 0xE8;
 const K_IOSURFACE_MEMTYPE_STATE_PAGE_BIT: u32 = 0x8000_0000;
 const K_IOSURFACE_MEMTYPE_TIMESTAMP_PAGE_BIT: u32 = 0x4000_0000;
+const K_IOSURFACE_SEL_CREATE: u32 = 0;
+const K_IOSURFACE_SEL_RELEASE: u32 = 1;
+const K_IOSURFACE_SEL_LOOKUP: u32 = 4;
+const K_IOSURFACE_SEL_CREATE_FAST_PATH: u32 = 6;
+const K_IOSURFACE_SEL_WRAP_CLIENT_MEM: u32 = 7;
 const K_IOSURFACE_SEL_GET_LIMITS_OR_MACH_PORT: u32 = 13;
 const K_IOSURFACE_SEL_LOOKUP_FROM_MACH_PORT: u32 = 34;
 const K_IOSURFACE_SEL_CREATE_MACH_PORT_EXT: u32 = 35;
+const K_IOSURFACE_SEL_CREATE_OR_ACCEL_EXT: u32 = 45;
+const MAX_IOSURFACE_VA_CACHE_ENTRIES: usize = 8192;
 
-/// Kernel-object payload attached to send-only Mach ports minted by `IOSurfaceCreateMachPort*`
-/// (`Selector 13` 1-scalar / `Selector 35`) so the surface token survives cross-process Mach IPC!
+type IoSurfaceVaCacheEntry = (u64, u64, u64, usize);
+
+/// Per-`(pid, surface_id)` Ring-3 VA cache `(pix_va, state_va, ts_va, alloc_size)` avoiding duplicate mappings.
+static IOSURFACE_TASK_VA_CACHE: IrqSpinLock<BTreeMap<(u32, u32), IoSurfaceVaCacheEntry>> =
+    IrqSpinLock::new(BTreeMap::new());
+
+pub(crate) fn evict_iosurface_task_va(pid: u32, sid: u32) {
+    if sid != 0 {
+        IOSURFACE_TASK_VA_CACHE.lock().remove(&(pid, sid));
+    }
+}
+
+fn evict_iosurface_recycled_sid(sid: u32) {
+    if sid != 0 {
+        IOSURFACE_TASK_VA_CACHE.lock().retain(|&(_, s), _| s != sid);
+    }
+}
+
+fn evict_iosurface_task_va_by_addr(pid: u32, vaddr: u64) {
+    let page_va = vaddr & !0xFFFu64;
+    if page_va != 0 {
+        IOSURFACE_TASK_VA_CACHE
+            .lock()
+            .retain(|&(p, _), &mut (pix_va, st_va, ts_va, _)| {
+                p != pid
+                    || ((pix_va & !0xFFFu64) != page_va
+                        && (st_va & !0xFFFu64) != page_va
+                        && (ts_va & !0xFFFu64) != page_va)
+            });
+    }
+}
+
+#[inline]
+fn read_le_u32_at(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn read_le_u64_at(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+    ])
+}
+
+fn extract_request_sid_hint(scalars_in: &[u64], struct_in: &[u8]) -> Option<u32> {
+    scalars_in
+        .first()
+        .copied()
+        .map(|v| v as u32)
+        .or_else(|| (struct_in.len() >= 4).then(|| read_le_u32_at(struct_in, 0)))
+        .filter(|&id| id != 0)
+}
+
+fn is_cached_desc_mapping_valid(
+    vm: &rxnu_mach::vm::TaskVmSpace,
+    va: u64,
+    desc: &SharedMemDescriptor,
+) -> bool {
+    if va == 0 || desc.phys_frames.is_empty() {
+        return false;
+    }
+    let page_va = va & !0xFFFu64;
+    if ((va & 0xFFFu64) as usize) != (desc.byte_offset & 0xFFF) {
+        return false;
+    }
+    let req_span = (desc.phys_frames.len() * 4096) as u64;
+    let Some((reg_start, reg_size, prot)) = vm.query_vm_region(page_va) else {
+        return false;
+    };
+    let reg_end = reg_start.saturating_add(reg_size);
+    if page_va < reg_start || page_va >= reg_end || reg_end.saturating_sub(page_va) < req_span {
+        return false;
+    }
+    if !prot.readable || prot.writable != desc.writable {
+        return false;
+    }
+    if vm.uses_hardware_pmap() {
+        if let Some(&first_pa) = desc.phys_frames.first() {
+            if vm.translate_vaddr(page_va).map(|pa| pa & !0xFFFu64) != Some(first_pa & !0xFFFu64) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn validate_cached_iosurface_entry(
+    task: &MachTaskContext,
+    entry: IoSurfaceVaCacheEntry,
+    alloc_size: usize,
+    pix_desc: &SharedMemDescriptor,
+    st_desc: Option<&SharedMemDescriptor>,
+    ts_desc: Option<&SharedMemDescriptor>,
+) -> bool {
+    let (pix_va, st_va, ts_va, cached_sz) = entry;
+    if alloc_size != 0 && cached_sz != 0 && cached_sz != alloc_size {
+        return false;
+    }
+    if st_desc.is_some() != (st_va != 0) || ts_desc.is_some() != (ts_va != 0) {
+        return false;
+    }
+    let vm = task.vm.lock();
+    if !is_cached_desc_mapping_valid(&vm, pix_va, pix_desc) {
+        return false;
+    }
+    if let Some(sd) = st_desc {
+        if !is_cached_desc_mapping_valid(&vm, st_va, sd) {
+            return false;
+        }
+    }
+    if let Some(td) = ts_desc {
+        if !is_cached_desc_mapping_valid(&vm, ts_va, td) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Kernel-object payload attached to send-only Mach ports minted by `IOSurfaceCreateMachPort*`.
 struct IoSurfaceMachPortKObject {
     token: u64,
 }
@@ -40,11 +165,7 @@ fn extract_iosurface_port_token(port: &IpcPort) -> Option<u64> {
         }
     }
     let ctx = port.context();
-    if ctx != 0 {
-        Some(ctx)
-    } else {
-        None
-    }
+    (ctx != 0).then_some(ctx)
 }
 
 fn parse_optional_complex_prefix(
@@ -65,8 +186,7 @@ fn parse_optional_complex_prefix(
         if pos + 12 > body.len() {
             return Err(KernReturn::MigTypeError);
         }
-        let dtype = body[pos + 11];
-        match dtype {
+        match body[pos + 11] {
             0 => {
                 let pd = MachPortDescriptorWire::decode(&body[pos..pos + 12])?;
                 if first_port.is_none() {
@@ -74,12 +194,7 @@ fn parse_optional_complex_prefix(
                 }
                 pos += 12;
             }
-            1..=4 => {
-                if pos + 16 > body.len() {
-                    return Err(KernReturn::MigTypeError);
-                }
-                pos += 16;
-            }
+            1..=4 if pos + 16 <= body.len() => pos += 16,
             _ => return Err(KernReturn::MigTypeError),
         }
     }
@@ -102,25 +217,11 @@ fn resolve_iosurface_lookup_inputs(
     let cand_port = if let Some(pn) = first_port_desc.filter(|p| p.raw() != 0) {
         Some(pn)
     } else if let Some(&raw_sc) = scalars_in.first() {
-        u32::try_from(raw_sc)
-            .ok()
-            .filter(|&v| v != 0)
-            .map(PortName)
+        u32::try_from(raw_sc).ok().filter(|&v| v != 0).map(PortName)
     } else if struct_in_bytes.len() >= 4
-        && (struct_in_bytes.len() < 8
-            || u32::from_le_bytes([
-                struct_in_bytes[4],
-                struct_in_bytes[5],
-                struct_in_bytes[6],
-                struct_in_bytes[7],
-            ]) == 0)
+        && (struct_in_bytes.len() < 8 || read_le_u32_at(struct_in_bytes, 4) == 0)
     {
-        let raw_u32 = u32::from_le_bytes([
-            struct_in_bytes[0],
-            struct_in_bytes[1],
-            struct_in_bytes[2],
-            struct_in_bytes[3],
-        ]);
+        let raw_u32 = read_le_u32_at(struct_in_bytes, 0);
         (raw_u32 != 0).then_some(PortName(raw_u32))
     } else {
         None
@@ -148,14 +249,20 @@ fn finalize_iosurface_method_outputs(
     uc: &dyn UserClient,
     selector: u32,
     had_inputs: bool,
+    req_sid_hint: Option<u32>,
     scalars_out: &mut [u64],
     struct_out: &mut [u8],
 ) -> Result<(), KernReturn> {
     if !uc.client_class_name().starts_with("IOSurface") {
         return Ok(());
     }
+    if selector == K_IOSURFACE_SEL_RELEASE {
+        if let Some(rel_sid) = req_sid_hint {
+            evict_iosurface_task_va(task.pid, rel_sid);
+        }
+        return Ok(());
+    }
 
-    // 1. Mint a real cross-task `IpcPort` send right in `caller.ipc` on `s_create_mach_port*`!
     if (selector == K_IOSURFACE_SEL_CREATE_MACH_PORT_EXT
         || (selector == K_IOSURFACE_SEL_GET_LIMITS_OR_MACH_PORT && had_inputs))
         && !scalars_out.is_empty()
@@ -165,62 +272,107 @@ fn finalize_iosurface_method_outputs(
         let kobj = Arc::new(IoSurfaceMachPortKObject { token: tok });
         let port = IpcPort::new_kobject(KernelObject::IoMemoryEntry(kobj));
         port.set_context(tok);
-        let pn = task.ipc.lock().insert_send_right(port)?;
-        scalars_out[0] = pn.raw() as u64;
+        scalars_out[0] = task.ipc.lock().insert_send_right(port)?.raw() as u64;
     }
 
-    // 2. Auto-map `IOSurfaceClientData` (`+0x00 user_addr`, `+0x08 shared_state_va`, `+0x10 timestamp_va`)
-    //    into `caller.vm` whenever `struct_out.len() >= 0xE8`, `+0x00 == 0`, and `+0x18 surface_id != 0`!
     if struct_out.len() >= K_IOSURFACE_MIN_CLIENT_DATA_BYTES {
-        let cur_user_addr = u64::from_le_bytes([
-            struct_out[0],
-            struct_out[1],
-            struct_out[2],
-            struct_out[3],
-            struct_out[4],
-            struct_out[5],
-            struct_out[6],
-            struct_out[7],
-        ]);
-        let sid = u32::from_le_bytes([
-            struct_out[0x18],
-            struct_out[0x19],
-            struct_out[0x1A],
-            struct_out[0x1B],
-        ]);
+        let cur_user_addr = read_le_u64_at(struct_out, 0x00);
+        let sid = read_le_u32_at(struct_out, 0x18);
+        let alloc_size = read_le_u64_at(struct_out, 0x20) as usize;
+        let is_create = matches!(
+            selector,
+            K_IOSURFACE_SEL_CREATE
+                | K_IOSURFACE_SEL_CREATE_FAST_PATH
+                | K_IOSURFACE_SEL_WRAP_CLIENT_MEM
+                | K_IOSURFACE_SEL_CREATE_OR_ACCEL_EXT
+        );
+        let is_id_lookup = selector == K_IOSURFACE_SEL_LOOKUP;
+        if is_create && sid != 0 {
+            evict_iosurface_recycled_sid(sid);
+        }
+
         if cur_user_addr == 0 && sid != 0 && (sid & 0xC000_0000) == 0 {
             if let Ok(pix_desc) = uc.client_memory_descriptor(sid, K_IO_MAP_ANYWHERE) {
-                let (pix_va, _) = task
+                let st_desc_opt = uc
+                    .client_memory_descriptor(
+                        K_IOSURFACE_MEMTYPE_STATE_PAGE_BIT | sid,
+                        K_IO_MAP_ANYWHERE,
+                    )
+                    .ok();
+                let ts_desc_opt = uc
+                    .client_memory_descriptor(
+                        K_IOSURFACE_MEMTYPE_TIMESTAMP_PAGE_BIT | sid,
+                        K_IO_MAP_ANYWHERE,
+                    )
+                    .ok();
+
+                if is_id_lookup {
+                    let cached = IOSURFACE_TASK_VA_CACHE.lock().get(&(task.pid, sid)).copied();
+                    if let Some(entry) = cached {
+                        if validate_cached_iosurface_entry(
+                            task,
+                            entry,
+                            alloc_size,
+                            &pix_desc,
+                            st_desc_opt.as_ref(),
+                            ts_desc_opt.as_ref(),
+                        ) {
+                            let (pix_va, st_va, ts_va, _) = entry;
+                            struct_out[0x00..0x08].copy_from_slice(&pix_va.to_le_bytes());
+                            if st_va != 0 {
+                                struct_out[0x08..0x10].copy_from_slice(&st_va.to_le_bytes());
+                            }
+                            if ts_va != 0 {
+                                struct_out[0x10..0x18].copy_from_slice(&ts_va.to_le_bytes());
+                            }
+                            return Ok(());
+                        }
+                        evict_iosurface_task_va(task.pid, sid);
+                    }
+                }
+
+                let (pix_va, mapped_pix_sz) = task
                     .vm
                     .lock()
                     .map_driver_shared_pages(pix_desc.phys_frames, pix_desc.writable)?;
                 let out_pix_va = pix_va.saturating_add(pix_desc.byte_offset as u64);
                 struct_out[0x00..0x08].copy_from_slice(&out_pix_va.to_le_bytes());
 
-                if let Ok(st_desc) = uc.client_memory_descriptor(
-                    K_IOSURFACE_MEMTYPE_STATE_PAGE_BIT | sid,
-                    K_IO_MAP_ANYWHERE,
-                ) {
+                let mut out_st_va = 0u64;
+                if let Some(st_desc) = st_desc_opt {
                     if let Ok((st_va, _)) = task
                         .vm
                         .lock()
                         .map_driver_shared_pages(st_desc.phys_frames, st_desc.writable)
                     {
+                        out_st_va = st_va;
                         struct_out[0x08..0x10].copy_from_slice(&st_va.to_le_bytes());
                     }
                 }
 
-                if let Ok(ts_desc) = uc.client_memory_descriptor(
-                    K_IOSURFACE_MEMTYPE_TIMESTAMP_PAGE_BIT | sid,
-                    K_IO_MAP_ANYWHERE,
-                ) {
+                let mut out_ts_va = 0u64;
+                if let Some(ts_desc) = ts_desc_opt {
                     if let Ok((ts_va, _)) = task
                         .vm
                         .lock()
                         .map_driver_shared_pages(ts_desc.phys_frames, ts_desc.writable)
                     {
+                        out_ts_va = ts_va;
                         struct_out[0x10..0x18].copy_from_slice(&ts_va.to_le_bytes());
                     }
+                }
+
+                if is_create || is_id_lookup {
+                    let eff_sz = if alloc_size != 0 { alloc_size } else { mapped_pix_sz };
+                    let mut cache = IOSURFACE_TASK_VA_CACHE.lock();
+                    if !cache.contains_key(&(task.pid, sid))
+                        && cache.len() >= MAX_IOSURFACE_VA_CACHE_ENTRIES
+                    {
+                        if let Some(&first_k) = cache.keys().next() {
+                            cache.remove(&first_k);
+                        }
+                    }
+                    cache.insert((task.pid, sid), (out_pix_va, out_st_va, out_ts_va, eff_sz));
                 }
             }
         }
@@ -251,11 +403,12 @@ fn lookup_service_entry(
     let KernelObject::IoService(ref k_svc) = *port.kobject() else {
         return Err(KernReturn::InvalidRight);
     };
-    let entry = k_svc
+    k_svc
         .as_any()
         .downcast_ref::<RegistryEntry>()
-        .ok_or(KernReturn::InvalidRight)?;
-    entry.upgrade_self().ok_or(KernReturn::InvalidRight)
+        .ok_or(KernReturn::InvalidRight)?
+        .upgrade_self()
+        .ok_or(KernReturn::InvalidRight)
 }
 
 fn open_user_client_for_task(
@@ -289,8 +442,7 @@ impl IokitMigServer {
             if desc_count < 1 {
                 return Err(KernReturn::MigTypeError);
             }
-            let _owning_task_desc =
-                MachPortDescriptorWire::decode(r.read_bytes(MachPortDescriptorWire::SIZE)?)?;
+            let _ = MachPortDescriptorWire::decode(r.read_bytes(MachPortDescriptorWire::SIZE)?)?;
             for _ in 1..desc_count {
                 let _ = r.read_bytes(MachPortDescriptorWire::SIZE)?;
             }
@@ -303,9 +455,7 @@ impl IokitMigServer {
         };
         let conn_name =
             open_user_client_for_task(task, req_hdr.msgh_remote_port, connect_type, None)?;
-        Ok(Self::encode_single_port_complex_reply(
-            req_hdr, conn_name, None,
-        ))
+        Ok(Self::encode_single_port_complex_reply(req_hdr, conn_name, None))
     }
 
     /// `2817`: `io_connect_get_service(connection, out service)`.
@@ -317,9 +467,7 @@ impl IokitMigServer {
         let (_uc, entry_opt) = lookup_user_client_kobj(task, req_hdr.msgh_remote_port)?;
         let entry = entry_opt.ok_or(KernReturn::IoNotFound)?;
         let svc_name = task.ipc.lock().insert_send_right(entry.into_service_port())?;
-        Ok(Self::encode_single_port_complex_reply(
-            req_hdr, svc_name, None,
-        ))
+        Ok(Self::encode_single_port_complex_reply(req_hdr, svc_name, None))
     }
 
     /// `2820`: `io_connect_add_client(connection, connect_to)`.
@@ -333,8 +481,7 @@ impl IokitMigServer {
             return Err(KernReturn::MigTypeError);
         }
         let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-        let desc_count = r.read_u32()?;
-        if desc_count < 1 {
+        if r.read_u32()? < 1 {
             return Err(KernReturn::MigTypeError);
         }
         let peer_desc =
@@ -364,15 +511,8 @@ impl IokitMigServer {
             }
         }
         let parent = entry.parent().ok_or(KernReturn::IoNotFound)?;
-        let parent_name = task
-            .ipc
-            .lock()
-            .insert_send_right(parent.into_service_port())?;
-        Ok(Self::encode_single_port_complex_reply(
-            req_hdr,
-            parent_name,
-            None,
-        ))
+        let parent_name = task.ipc.lock().insert_send_right(parent.into_service_port())?;
+        Ok(Self::encode_single_port_complex_reply(req_hdr, parent_name, None))
     }
 
     /// `2862`: `io_service_open_extended(service, owningTask, connect_type, ndr, properties, out result, out connection)`.
@@ -390,8 +530,7 @@ impl IokitMigServer {
         if desc_count < 1 {
             return Err(KernReturn::MigTypeError);
         }
-        let _owning_task_desc =
-            MachPortDescriptorWire::decode(r.read_bytes(MachPortDescriptorWire::SIZE)?)?;
+        let _ = MachPortDescriptorWire::decode(r.read_bytes(MachPortDescriptorWire::SIZE)?)?;
         let mut init_props = None;
         if desc_count >= 2 {
             let prop_ool =
@@ -406,7 +545,6 @@ impl IokitMigServer {
         }
         r.skip_ndr()?;
         let connect_type = r.read_u32()?;
-
         let conn_name = open_user_client_for_task(
             task,
             req_hdr.msgh_remote_port,
@@ -420,9 +558,7 @@ impl IokitMigServer {
         ))
     }
 
-    /// `2863`: `io_connect_map_memory_into_task` — resolves descriptor 0 (`into_task` -> target `TaskVmSpace`),
-    /// honors `kIOMapReadOnly` (`0x0100`) and fixed `req_addr` (`(flags & 0x0001) == 0 && req_addr != 0`),
-    /// and returns the exact Apple `#pragma pack(4)` 52B reply.
+    /// `2863`: `io_connect_map_memory_into_task`.
     pub(crate) fn srv_2863_map_memory_into_task(
         &self,
         task: &Arc<MachTaskContext>,
@@ -434,7 +570,6 @@ impl IokitMigServer {
             Some(pn) if pn != PortName::NULL => self.resolve_target_task(task, pn),
             _ => Arc::clone(task),
         };
-
         let mut r = WireReader::new(body, start);
         r.skip_ndr()?;
         let memory_type = r.read_u32()?;
@@ -450,11 +585,7 @@ impl IokitMigServer {
         let (uc, _) = lookup_user_client_kobj(task, req_hdr.msgh_remote_port)?;
         let desc = uc.client_memory_descriptor(memory_type, flags)?;
         let writable = desc.writable && (flags & K_IO_MAP_READ_ONLY) == 0;
-        let fixed_va = if (flags & K_IO_MAP_ANYWHERE) == 0 && req_addr != 0 {
-            Some(req_addr)
-        } else {
-            None
-        };
+        let fixed_va = ((flags & K_IO_MAP_ANYWHERE) == 0 && req_addr != 0).then_some(req_addr);
         let (mapped_va, mapped_size) = target_task
             .vm
             .lock()
@@ -463,11 +594,7 @@ impl IokitMigServer {
         let byte_off = desc.byte_offset.min(mapped_size);
         let out_va = mapped_va.saturating_add(byte_off as u64);
         let avail = mapped_size.saturating_sub(byte_off);
-        let out_size = if desc.byte_len == 0 {
-            avail
-        } else {
-            desc.byte_len.min(avail)
-        } as u64;
+        let out_size = (if desc.byte_len == 0 { avail } else { desc.byte_len.min(avail) }) as u64;
 
         let mut out = Vec::with_capacity(MIG_2863_REPLY_PACKED_BYTES);
         MachMsgHeaderWire {
@@ -487,8 +614,7 @@ impl IokitMigServer {
         Ok(out)
     }
 
-    /// `2864`: `io_connect_unmap_memory_from_task` — resolves `from_task` descriptor 0 and accepts
-    /// both Apple `#pragma pack(4)` (60B) and legacy padded (64B) requests.
+    /// `2864`: `io_connect_unmap_memory_from_task`.
     pub(crate) fn srv_2864_unmap_memory_from_task(
         &self,
         task: &Arc<MachTaskContext>,
@@ -510,11 +636,12 @@ impl IokitMigServer {
         }
         let address = r.read_u64()?;
         target_task.vm.lock().unmap_region(address)?;
+        evict_iosurface_task_va_by_addr(target_task.pid, address);
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
 
     /// `2865`: `io_connect_method` — supports optional complex port descriptors, `IOSurfaceClientData`
-    /// (`>= 0xE8`B) Ring 3 auto-mapping (`+0x00`, `+0x08`, `+0x10`), and cross-task `IOSurface` Mach port rights.
+    /// (`>= 0xE8`B) Ring 3 auto-mapping (`+0x00`, `+0x08`, `+0x10`) with physical-frame-verified VA reuse, and `IOSurface` ports.
     pub(crate) fn srv_2865_connect_method(
         &self,
         task: &MachTaskContext,
@@ -534,7 +661,6 @@ impl IokitMigServer {
         for _ in 0..scalar_in_cnt {
             scalars_in.push(r.read_u64()?);
         }
-
         let inband_in_len = r.read_u32()? as usize;
         if inband_in_len > IO_STRUCT_INBAND_MAX {
             return Err(KernReturn::IoBadArgument);
@@ -555,16 +681,12 @@ impl IokitMigServer {
         if ool_output_addr != 0 && (ool_output_max == 0 || inband_out_max != 0) {
             return Err(KernReturn::IoBadArgument);
         }
-
         let ool_guard = if ool_input_addr != 0 && ool_input_size > 0 {
             Some(task.vm.lock().acquire_ool_input(ool_input_addr, ool_input_size)?)
         } else {
             None
         };
-        let struct_in_bytes: &[u8] = match ool_guard {
-            Some(ref arc_vec) => arc_vec.as_slice(),
-            None => inband_in_slice,
-        };
+        let struct_in_bytes: &[u8] = ool_guard.as_ref().map_or(inband_in_slice, |v| v.as_slice());
 
         let (uc, _) = lookup_user_client_kobj(task, req_hdr.msgh_remote_port)?;
         resolve_iosurface_lookup_inputs(
@@ -576,6 +698,7 @@ impl IokitMigServer {
             struct_in_bytes,
         );
         let had_inputs = !scalars_in.is_empty() || !struct_in_bytes.is_empty();
+        let req_sid_hint = extract_request_sid_hint(&scalars_in, struct_in_bytes);
 
         let mut scalars_out = Vec::new();
         let mut struct_out = Vec::new();
@@ -604,6 +727,7 @@ impl IokitMigServer {
             uc.as_ref(),
             selector,
             had_inputs,
+            req_sid_hint,
             &mut scalars_out,
             &mut struct_out,
         )?;
@@ -626,7 +750,6 @@ impl IokitMigServer {
 
         let mut actual_inband_out: &[u8] = &[];
         let mut actual_ool_out_size: u64 = 0;
-
         if ool_output_addr != 0 {
             if struct_out.len() > ool_output_max {
                 return Err(KernReturn::NoSpace);
@@ -652,25 +775,21 @@ impl IokitMigServer {
         .encode(&mut out);
         out.extend_from_slice(&NDR_RECORD_X86_64);
         out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-
         out.extend_from_slice(&(actual_inband_out.len() as u32).to_le_bytes());
         out.extend_from_slice(actual_inband_out);
         while (out.len() & 3) != 0 {
             out.push(0);
         }
-
         out.extend_from_slice(&(scalars_out.len() as u32).to_le_bytes());
         for &val in &scalars_out {
             out.extend_from_slice(&val.to_le_bytes());
         }
-
         out.extend_from_slice(&actual_ool_out_size.to_le_bytes());
         finalize_mach_msg_size(&mut out);
         Ok(out)
     }
 
-    /// `2872`: `io_connect_method_var_output` — parses trailing `inband_outputCnt` and scalar `outputCnt`
-    /// when present, and encodes the exact Apple complex OOL reply (`no RetCode`!).
+    /// `2872`: `io_connect_method_var_output` — encodes exact Apple complex OOL reply (`no RetCode`).
     pub(crate) fn srv_2872_connect_method_var_output(
         &self,
         task: &MachTaskContext,
@@ -698,7 +817,6 @@ impl IokitMigServer {
         r.align4();
         let ool_input_addr = r.read_u64()?;
         let ool_input_size = r.read_u64()? as usize;
-
         let (_inband_out_max, scalar_out_max) = if r.remaining() >= 8 {
             (r.read_u32()? as usize, r.read_u32()? as usize)
         } else {
@@ -713,10 +831,7 @@ impl IokitMigServer {
         } else {
             None
         };
-        let struct_in_bytes: &[u8] = match ool_guard {
-            Some(ref arc_vec) => arc_vec.as_slice(),
-            None => inband_in_slice,
-        };
+        let struct_in_bytes: &[u8] = ool_guard.as_ref().map_or(inband_in_slice, |v| v.as_slice());
 
         let (uc, _) = lookup_user_client_kobj(task, req_hdr.msgh_remote_port)?;
         resolve_iosurface_lookup_inputs(
@@ -728,6 +843,7 @@ impl IokitMigServer {
             struct_in_bytes,
         );
         let had_inputs = !scalars_in.is_empty() || !struct_in_bytes.is_empty();
+        let req_sid_hint = extract_request_sid_hint(&scalars_in, struct_in_bytes);
 
         let mut scalars_out = Vec::new();
         let mut struct_out = Vec::new();
@@ -756,6 +872,7 @@ impl IokitMigServer {
             uc.as_ref(),
             selector,
             had_inputs,
+            req_sid_hint,
             &mut scalars_out,
             &mut struct_out,
         )?;
@@ -774,8 +891,6 @@ impl IokitMigServer {
             task.vm.lock().map_ool_readonly(Arc::new(struct_out))?
         };
 
-        // Exact Apple MIG complex reply (`no RetCode`):
-        // `Header(24) + Body(4) + OOL(16) + NDR(8) + inband_outputCnt(0, 4B) + outputCnt(4B) + output(N*8B) + var_outputCnt(4B)`
         let mut out = Vec::with_capacity(64 + scalars_out.len() * 8);
         MachMsgHeaderWire {
             msgh_bits: MACH_MSGH_BITS_COMPLEX | mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
@@ -795,18 +910,17 @@ impl IokitMigServer {
         }
         .encode(&mut out);
         out.extend_from_slice(&NDR_RECORD_X86_64);
-        out.extend_from_slice(&0u32.to_le_bytes()); // inband_outputCnt = 0
-        out.extend_from_slice(&(scalars_out.len() as u32).to_le_bytes()); // outputCnt
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(scalars_out.len() as u32).to_le_bytes());
         for &val in &scalars_out {
             out.extend_from_slice(&val.to_le_bytes());
         }
-        out.extend_from_slice(&len.to_le_bytes()); // var_outputCnt
+        out.extend_from_slice(&len.to_le_bytes());
         finalize_mach_msg_size(&mut out);
         Ok(out)
     }
 
-    /// `2867`: `io_connect_set_notification_port_64` — accepts both Apple `#pragma pack(4)` (60B)
-    /// and legacy padded (64B) requests, and passes the resolved `Arc<IpcPort>` to the `UserClient`.
+    /// `2867`: `io_connect_set_notification_port_64`.
     pub(crate) fn srv_2867_set_notification_port(
         &self,
         task: &MachTaskContext,
@@ -817,8 +931,7 @@ impl IokitMigServer {
             return Err(KernReturn::MigTypeError);
         }
         let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-        let desc_count = r.read_u32()?;
-        if desc_count != 1 {
+        if r.read_u32()? != 1 {
             return Err(KernReturn::MigTypeError);
         }
         let port_desc =
@@ -848,7 +961,6 @@ impl IokitMigServer {
         req_hdr: &MachMsgHeaderWire,
     ) -> Result<Vec<u8>, KernReturn> {
         let entry = lookup_service_entry(task, req_hdr.msgh_remote_port)?;
-
         let mut out = Vec::with_capacity(MIG_2871_REPLY_PACKED_BYTES);
         MachMsgHeaderWire {
             msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),

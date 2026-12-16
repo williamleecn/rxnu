@@ -652,6 +652,9 @@ impl FdTable {
                 if self.vfs.phase25.kctl_utun.has_utun_session(self.owner_pid, *sid as u64) {
                     return self.vfs.phase25.kctl_utun.inject_utun_packet_raw(self.owner_pid, *sid as u64, src);
                 }
+                if self.vfs.net_stack.is_loopback_stream_peer_closed(*sid) {
+                    return Err(Errno::Epipe);
+                }
                 self.vfs.net_stack.sendto(*sid, src, None).map_err(Errno::from_net_error)
             }
             VfsEntry::PosixShm(shm) => {

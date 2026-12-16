@@ -26,6 +26,7 @@ pub struct WorkIntervalEntry {
     pub creator_pid: u32,
     pub create_flags: u32,
     pub port_name: u32,
+    pub port_kuid: u64,
     pub name: String,
     pub workload_id: String,
     pub joined_tids: BTreeSet<u64>,
@@ -52,6 +53,7 @@ pub struct WorkloopCtlRecord {
 pub struct WorkIntervalSubsystem {
     intervals: IrqSpinLock<BTreeMap<u64, WorkIntervalEntry>>,
     port_map: IrqSpinLock<BTreeMap<(u32, u32), u64>>,
+    port_kuid_map: IrqSpinLock<BTreeMap<u64, u64>>,
     thread_membership: IrqSpinLock<BTreeMap<u64, u64>>,
     workloops: IrqSpinLock<BTreeMap<(u32, u64), WorkloopCtlRecord>>,
     created_total: AtomicU64,
@@ -89,6 +91,7 @@ impl WorkIntervalSubsystem {
         Self {
             intervals: IrqSpinLock::new(BTreeMap::new()),
             port_map: IrqSpinLock::new(BTreeMap::new()),
+            port_kuid_map: IrqSpinLock::new(BTreeMap::new()),
             thread_membership: IrqSpinLock::new(BTreeMap::new()),
             workloops: IrqSpinLock::new(BTreeMap::new()),
             created_total: AtomicU64::new(0),
@@ -128,6 +131,23 @@ impl WorkIntervalSubsystem {
         }
     }
 
+    fn resolve_port_to_wi_id(&self, proc: &BsdProcess, raw_port: u32) -> Option<u64> {
+        if raw_port == 0 {
+            return None;
+        }
+        if let Some(&wi_id) = self.port_map.lock().get(&(proc.pid, raw_port)) {
+            return Some(wi_id);
+        }
+        let kuid = proc
+            .task
+            .ipc
+            .lock()
+            .lookup_receive_or_send(rxnu_mach::PortName(raw_port))
+            .ok()
+            .map(|p| p.kuid())?;
+        self.port_kuid_map.lock().get(&kuid).copied()
+    }
+
     /// Handles `#499 work_interval_ctl(operation, work_interval_id, arg, len)`.
     pub fn handle_work_interval_ctl(
         &self,
@@ -158,6 +178,7 @@ impl WorkIntervalSubsystem {
                         creator_pid: proc.pid,
                         create_flags,
                         port_name: 0,
+                        port_kuid: 0,
                         name: String::new(),
                         workload_id: String::new(),
                         joined_tids: joined,
@@ -193,15 +214,19 @@ impl WorkIntervalSubsystem {
                 let create_flags = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
                 let wi_id = NEXT_WORK_INTERVAL_ID.fetch_add(1, Ordering::Relaxed);
                 let joinable = (create_flags & WORK_INTERVAL_FLAG_JOINABLE) != 0;
-                let port_name = if joinable {
-                    proc.task
+                let (port_name, port_kuid) = if joinable {
+                    let port = IpcPort::new_kobject(KernelObject::Host);
+                    let kuid = port.kuid();
+                    let pn = proc
+                        .task
                         .ipc
                         .lock()
-                        .insert_send_right(IpcPort::new_kobject(KernelObject::Host))
+                        .insert_send_right(port)
                         .map_err(Errno::from_kern_return)?
-                        .raw()
+                        .raw();
+                    (pn, kuid)
                 } else {
-                    0
+                    (0, 0)
                 };
                 let mut joined = BTreeSet::new();
                 if !joinable {
@@ -214,6 +239,7 @@ impl WorkIntervalSubsystem {
                         creator_pid: proc.pid,
                         create_flags,
                         port_name,
+                        port_kuid,
                         name: String::new(),
                         workload_id: String::new(),
                         joined_tids: joined,
@@ -226,6 +252,7 @@ impl WorkIntervalSubsystem {
                 );
                 if joinable {
                     self.port_map.lock().insert((proc.pid, port_name), wi_id);
+                    self.port_kuid_map.lock().insert(port_kuid, wi_id);
                 } else {
                     self.apply_join_membership(caller_tid, wi_id, create_flags);
                     self.joins_total.fetch_add(1, Ordering::Relaxed);
@@ -254,6 +281,9 @@ impl WorkIntervalSubsystem {
                 if let Some(ent) = removed {
                     if ent.port_name != 0 {
                         self.port_map.lock().remove(&(proc.pid, ent.port_name));
+                    }
+                    if ent.port_kuid != 0 {
+                        self.port_kuid_map.lock().remove(&ent.port_kuid);
                     }
                     if (ent.create_flags & WORK_INTERVAL_FLAG_JOINABLE) == 0 {
                         self.leave_thread(caller_tid);
@@ -325,11 +355,9 @@ impl WorkIntervalSubsystem {
                     self.leave_thread(caller_tid);
                     return Ok(0);
                 }
-                let resolved_wi = self
-                    .port_map
-                    .lock()
-                    .get(&(proc.pid, port_or_id as u32))
-                    .copied()
+                let resolved_wi = u32::try_from(port_or_id)
+                    .ok()
+                    .and_then(|p| self.resolve_port_to_wi_id(proc, p))
                     .unwrap_or(port_or_id);
                 let cflags = {
                     let mut g = self.intervals.lock();
@@ -350,10 +378,7 @@ impl WorkIntervalSubsystem {
                 }
                 let port = wi_id_arg as u32;
                 let wi_id = self
-                    .port_map
-                    .lock()
-                    .get(&(proc.pid, port))
-                    .copied()
+                    .resolve_port_to_wi_id(proc, port)
                     .ok_or(Errno::Einval)?;
                 let cflags = self
                     .intervals
@@ -480,7 +505,7 @@ impl WorkIntervalSubsystem {
                     if (flags & KQ_WORKLOOP_CREATE_SCHED_PRI) != 0 && sched_pri > 0 {
                         set_thread_qos_override_priority(
                             caller_tid,
-                            (sched_pri.clamp(1, MAXPRI_USER as i32)) as u8,
+                            (sched_pri.clamp(1, BASEPRI_USER_INTERACTIVE as i32)) as u8,
                         );
                     }
                     if let Some(wid) = wi_id {
@@ -553,7 +578,23 @@ impl WorkIntervalSubsystem {
     }
 
     pub fn cleanup_for_pid(&self, pid: u32) {
-        self.intervals.lock().retain(|_, e| e.creator_pid != pid);
+        let mut removed_kuids = alloc::vec::Vec::new();
+        self.intervals.lock().retain(|_, e| {
+            if e.creator_pid == pid {
+                if e.port_kuid != 0 {
+                    removed_kuids.push(e.port_kuid);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_kuids.is_empty() {
+            let mut km = self.port_kuid_map.lock();
+            for k in removed_kuids {
+                km.remove(&k);
+            }
+        }
         self.port_map.lock().retain(|&(p, _), _| p != pid);
         self.workloops.lock().retain(|&(p, _), _| p != pid);
     }

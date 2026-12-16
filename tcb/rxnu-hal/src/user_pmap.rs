@@ -2,7 +2,9 @@
 
 use super::{
     dealloc_frame, raw_copy_from_pml4, raw_copy_to_pml4, raw_map_4k_in_pml4,
-    raw_set_perms_4k_in_pml4, raw_translate_in_pml4, raw_unmap_4k_in_pml4, PagePerms, PhysFrame, PAGE_SIZE,
+    raw_map_4k_in_pml4_opts, raw_set_perms_4k_in_pml4,
+    raw_set_perms_4k_user_jit_no_flush_in_pml4, raw_translate_in_pml4, raw_unmap_4k_in_pml4,
+    PagePerms, PhysAddr, PhysFrame, VirtAddr, PAGE_SIZE,
 };
 use crate::sync::IrqSpinLock;
 use crate::HalError;
@@ -92,6 +94,29 @@ impl UserPmap {
         Ok(())
     }
 
+    pub fn map_4k_user_jit(
+        &self,
+        vaddr: VirtAddr,
+        paddr: PhysAddr,
+        perms: PagePerms,
+    ) -> Result<(), HalError> {
+        if vaddr >= 0x0000_8000_0000_0000 {
+            return Err(HalError::OutOfBounds);
+        }
+        let (pml4_pa, replaced) = {
+            let mut g = self.inner.lock();
+            let pa = g.pml4_frame.phys_addr();
+            let rep = unsafe {
+                raw_map_4k_in_pml4_opts(pa, vaddr, paddr, perms, true, Some(&mut g.pt_frames))?
+            };
+            (pa, rep)
+        };
+        if replaced {
+            let _ = crate::smp_tlb::shootdown_tlb_for_cr3(pml4_pa, vaddr, 1);
+        }
+        Ok(())
+    }
+
     /// Batch-maps contiguous 4 KiB pages starting at `start_vaddr` under a single `UserPmap`
     /// spinlock acquisition, emitting zero `invlpg`s on fresh PTEs and at most 1 batched cross-core
     /// TLB shootdown if any previously present PTE was replaced.
@@ -150,6 +175,19 @@ impl UserPmap {
         let g = self.inner.lock();
         let pa = g.pml4_frame.phys_addr();
         unsafe { raw_set_perms_4k_in_pml4(pa, vaddr, perms, false) }
+    }
+
+    pub fn set_perms_4k_user_jit_no_shootdown(
+        &self,
+        vaddr: VirtAddr,
+        perms: PagePerms,
+    ) -> Result<bool, HalError> {
+        if vaddr >= 0x0000_8000_0000_0000 {
+            return Err(HalError::OutOfBounds);
+        }
+        let g = self.inner.lock();
+        let pa = g.pml4_frame.phys_addr();
+        unsafe { raw_set_perms_4k_user_jit_no_flush_in_pml4(pa, vaddr, perms) }
     }
 
     pub fn unmap_4k(&self, vaddr: u64) -> Result<u64, HalError> {

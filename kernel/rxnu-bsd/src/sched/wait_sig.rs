@@ -221,7 +221,9 @@ pub(crate) fn sleep_until_deadline_or_signal(deadline_ns: u64, proc: &BsdProcess
     let cur_tid = current_sched_tid_for_proc(proc);
     while monotonic_ns() < deadline_ns {
         pump_hw_network_io();
-        let _ = proc.vfs.poll_console_serial_rx();
+        if proc.vfs.poll_console_serial_rx() > 0 {
+            exit_reap::note_cross_proc_signal_posted();
+        }
         if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
             return true;
         }
@@ -367,11 +369,13 @@ pub(super) fn handle_nanosleep_or_semwait_syscall(
                 sched.tasks[cur].ctx = saved;
                 sched.tasks[cur].sleep_is_post_syscall = true;
                 sched.tasks[cur].state = SchedProcState::SleepingUntilNs(deadline);
+                sched.note_sleep_deadline(deadline);
                 return sched.switch_to_next_ready_or_park_cpu(cur);
             } else if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
                 sched.tasks[cur].ctx = saved;
                 sched.tasks[cur].sleep_is_post_syscall = true;
                 sched.tasks[cur].state = SchedProcState::SleepingUntilNs(deadline);
+                sched.note_sleep_deadline(deadline);
                 sched.set_active_idx(next_idx);
                 sched.tasks[next_idx].state = SchedProcState::Running;
                 sched.context_switches += 1;
@@ -417,12 +421,14 @@ pub(super) fn suspend_or_short_spin_restart(
                 sched.tasks[cur].ctx = restart_ctx;
                 sched.tasks[cur].sleep_is_post_syscall = false;
                 sched.tasks[cur].state = SchedProcState::SleepingUntilNs(wake_at);
+                sched.note_sleep_deadline(wake_at);
                 return sched.switch_to_next_ready_or_park_cpu(cur);
             }
             if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
                 sched.tasks[cur].ctx = restart_ctx;
                 sched.tasks[cur].sleep_is_post_syscall = false;
                 sched.tasks[cur].state = SchedProcState::SleepingUntilNs(wake_at);
+                sched.note_sleep_deadline(wake_at);
                 sched.set_active_idx(next_idx);
                 sched.tasks[next_idx].state = SchedProcState::Running;
                 sched.context_switches += 1;
@@ -449,11 +455,13 @@ pub(crate) fn try_block_task_or_restore(
     {
         sched.tasks[cur].ctx = saved_ctx;
         sched.tasks[cur].state = blocked_state;
+        sched.note_blocked_state(blocked_state);
         return Some(sched.switch_to_next_ready_or_park_cpu(cur));
     }
     let prev_ctx = sched.tasks[cur].ctx;
     sched.tasks[cur].ctx = saved_ctx;
     sched.tasks[cur].state = blocked_state;
+    sched.note_blocked_state(blocked_state);
     if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
         sched.set_active_idx(next_idx);
         sched.tasks[next_idx].state = SchedProcState::Running;
@@ -627,6 +635,7 @@ pub(super) fn handle_mach_semaphore_trap(num: u32, frame: &SyscallFrame) -> Sysc
                 return act;
             }
             sched.tasks[cur].state = st;
+            sched.note_blocked_state(st);
             while let Some(dl) = sched.earliest_workq_timer_deadline_ns() {
                 while monotonic_ns() < dl {
                     crate::vfs::pump_hw_network_io();

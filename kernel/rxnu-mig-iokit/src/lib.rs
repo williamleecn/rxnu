@@ -58,6 +58,7 @@ mod launchd_mach_mig;
 mod nvram_mig;
 mod registry_mig;
 pub mod thread_policy_mig;
+pub mod vm_mig;
 pub mod voucher_mig;
 
 pub use consts::*;
@@ -186,17 +187,21 @@ impl IokitMigServer {
             .ok_or(KernReturn::InvalidRight)?
             .client();
         let res = uc.call_trap(index, p1, p2, p3, p4, p5, p6)?;
-        if uc.client_class_name().starts_with("IOSurface") && (index == 2 || index == 3) {
-            if p3 != 0 {
-                let seed_u32 = res as u32;
-                task.vm.lock().write_user_bytes(p3, &seed_u32.to_le_bytes())?;
+        if uc.client_class_name().starts_with("IOSurface") {
+            if index == 5 {
+                connect_mig::evict_iosurface_task_va(task.pid, p1 as u32);
+            } else if index == 2 || index == 3 {
+                if p3 != 0 {
+                    let seed_u32 = res as u32;
+                    task.vm.lock().write_user_bytes(p3, &seed_u32.to_le_bytes())?;
+                }
+                return Ok(0);
             }
-            return Ok(0);
         }
         Ok(res)
     }
 
-    fn encode_single_port_complex_reply(
+    pub(crate) fn encode_single_port_complex_reply(
         req_hdr: &MachMsgHeaderWire,
         port_name: PortName,
         trailing_result: Option<KernReturn>,

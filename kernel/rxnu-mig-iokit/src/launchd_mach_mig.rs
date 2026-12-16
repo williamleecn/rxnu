@@ -1,5 +1,5 @@
 //! Stage M34 (`v5.4.0`) — Target-Task-Bound Mach & `launchd` MIG Subsystems
-//! (`host_priv 400`, `mach_port 3200`, `task 3400`, `thread_act 3600`, `mach_vm 4800`, `dirhelper 47213`).
+//! (`host_priv 400`, `mach_port 3200`, `task 3400`, `thread_act 3600`, `mach_vm 4800`, `memory_entry 4900`, `dirhelper 47213`).
 
 use super::*;
 use alloc::collections::BTreeMap;
@@ -916,6 +916,11 @@ impl IokitMigServer {
             MIG_THREAD_POLICY => self.srv_3616_thread_policy(caller, req_hdr, body),
             MIG_THREAD_POLICY_SET => self.srv_3617_thread_policy_set(caller, req_hdr, body),
             MIG_THREAD_SET_POLICY => self.srv_3624_thread_set_policy(caller, req_hdr, body),
+            MIG_THREAD_TERMINATE
+            | MIG_THREAD_SUSPEND
+            | MIG_THREAD_RESUME
+            | MIG_THREAD_ABORT
+            | MIG_THREAD_ABORT_SAFELY => self.srv_thread_act_lifecycle(caller, req_hdr),
             3604 | 3609 | MIG_THREAD_SET_SPECIAL_PORT | MIG_THREAD_SET_MACH_VOUCHER => {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
@@ -932,6 +937,9 @@ impl IokitMigServer {
             203 | 215 | 4817 => self.srv_4817_mach_make_memory_entry(&target, caller, req_hdr, body),
             MIG_MACH_VM_PURGABLE_CONTROL => Ok(Self::encode_single_u32_reply(req_hdr, 0)),
             4822..=4825 => Err(KernReturn::NotSupported),
+            4900 => self.srv_4900_memory_entry_purgable_control(caller, req_hdr, body),
+            4901 => self.srv_4901_memory_entry_access_tracking(caller, req_hdr, body),
+            4902 => self.srv_4902_memory_entry_ownership(caller, req_hdr, body),
             MIG_BOOTSTRAP_REGISTER => self.srv_404_bootstrap_register(caller, req_hdr, body),
             MIG_BOOTSTRAP_LOOK_UP | MIG_XPC_DOMAIN_BOOTSTRAP_LOOK_UP => {
                 self.srv_bootstrap_look_up_with_fallback(caller, req_hdr, body)

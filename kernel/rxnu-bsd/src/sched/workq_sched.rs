@@ -836,6 +836,7 @@ impl SchedulerInner {
 
                 // Wake any `BlockedWorkloopSync` waiters satisfied by piggybacked `NOTE_WL_SYNC_WAKE`
                 // changes immediately, even if this worker is re-armed on another queue below!
+                let mut woke_wl_sync = false;
                 for t in &mut self.tasks {
                     if t.proc.pid == proc.pid {
                         if let SchedProcState::BlockedWorkloopSync { wl_id, waiter_ident } = t.state {
@@ -849,9 +850,13 @@ impl SchedulerInner {
                                 t.ctx.rax = 0;
                                 t.ctx.rflags &= !1u64;
                                 t.state = SchedProcState::Ready;
+                                woke_wl_sync = true;
                             }
                         }
                     }
+                }
+                if woke_wl_sync {
+                    super::note_sched_async_wake();
                 }
 
                 // Park this worker thread! Never return `0` to `__workq_kernreturn` user callsite!
@@ -859,7 +864,10 @@ impl SchedulerInner {
                 self.tasks[cur].io_wait_deadline_ns = None;
                 let _ = self.pump_process_workqueues(proc);
                 if matches!(self.tasks[cur].state, SchedProcState::Ready)
-                    && !self.tasks[cur].proc.task.is_suspended()
+                    && !self.tasks[cur]
+                        .proc
+                        .task
+                        .is_task_or_thread_suspended(self.tasks[cur].tid)
                 {
                     self.tasks[cur].state = SchedProcState::Running;
                     self.context_switches += 1;

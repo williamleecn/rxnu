@@ -114,6 +114,7 @@ impl BsdProcess {
         vfs: Arc<RamFs>,
         task: Arc<MachTaskContext>,
     ) -> Arc<Self> {
+        crate::sandbox::clear_sandbox_pid_entry(pid);
         let (host_self_port, task_self_port, thread_self_port) = {
             let mut ipc = task.ipc.lock();
             let hp = ipc
@@ -477,6 +478,7 @@ impl BsdProcess {
             self.vfs.mounted_hfsplus_root().is_some(),
         )?;
         crate::sandbox::check_and_transition_on_exec(self, exec_path)?;
+        crate::sandbox::register_sandbox_pid_signing_id(self.pid, &verified_cs.identity);
         *self.code_sig.lock() = verified_cs;
 
         crate::macos_cli_clang_git::flush_shared_file_mmaps_range(self, None);
@@ -550,6 +552,9 @@ impl BsdProcess {
             &raw_exe_source,
             self.vfs.mounted_hfsplus_root().is_some(),
         )?;
+        let exec_signing_id = self.code_sig.lock().identity.clone();
+        crate::sandbox::register_sandbox_pid_signing_id(self.pid, &exec_signing_id);
+        self.task.clear_suspended_threads();
         self.vfs.phase24.thread_cred_ugid.clear_issetugid_on_exec(self.pid);
         if self.vfs.stat_path_ex(&resolved_exec, true).map_or(false, |st| (st.mode & 0o6000) != 0) {
             self.vfs.phase24.thread_cred_ugid.mark_issetugid_tainted(self.pid);

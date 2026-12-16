@@ -33,6 +33,50 @@ fn resolve_remote_thread_tid(caller: &MachTaskContext, remote_port: PortName) ->
 }
 
 impl IokitMigServer {
+    fn resolve_remote_thread_target(
+        &self,
+        caller: &Arc<MachTaskContext>,
+        remote_port: PortName,
+    ) -> Result<(Arc<MachTaskContext>, u64), KernReturn> {
+        let port = caller.ipc.lock().lookup_receive_or_send(remote_port)?;
+        match *port.kobject() {
+            KernelObject::Thread { pid, tid } => {
+                let task = if pid == caller.pid {
+                    Arc::clone(caller)
+                } else {
+                    self.lookup_task_by_pid(pid).ok_or(KernReturn::Failure)?
+                };
+                Ok((task, tid))
+            }
+            _ => Err(KernReturn::InvalidArgument),
+        }
+    }
+
+    /// `MIG 3600, 3605..=3608`: `thread_terminate`, `thread_suspend`, `thread_resume`,
+    /// `thread_abort`, and `thread_abort_safely` (`xnu/osfmk/mach/thread_act.defs`).
+    pub(crate) fn srv_thread_act_lifecycle(
+        &self,
+        caller: &Arc<MachTaskContext>,
+        req_hdr: &MachMsgHeaderWire,
+    ) -> Result<Vec<u8>, KernReturn> {
+        let (task, tid) = self.resolve_remote_thread_target(caller, req_hdr.msgh_remote_port)?;
+        match req_hdr.msgh_id {
+            MIG_THREAD_TERMINATE | MIG_THREAD_SUSPEND => {
+                task.suspend_thread(tid);
+                Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+            }
+            MIG_THREAD_RESUME => {
+                task.resume_thread(tid);
+                Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+            }
+            MIG_THREAD_ABORT | MIG_THREAD_ABORT_SAFELY => {
+                let _ = (task, tid);
+                Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+            }
+            _ => Err(KernReturn::MigBadId),
+        }
+    }
+
     /// `MIG 3616`: `thread_policy(thr_act, policy: POLICY_TIMESHARE/RR/FIFO, base, baseCnt, set_limit)`.
     pub(crate) fn srv_3616_thread_policy(
         &self,

@@ -58,11 +58,26 @@ pub(crate) struct SocketEntry {
     pub(crate) ooo_segments: BTreeMap<u32, Vec<u8>>,
     pub(crate) accept_queue: VecDeque<u32>,
     pub(crate) rx_stream: VecDeque<u8>,
+    pub(crate) rx_stream_read_total: u64,
+    pub(crate) rx_cmsg_records: VecDeque<(u64, usize)>,
     pub(crate) rx_dgrams: VecDeque<(SockAddrIn, Vec<u8>)>,
+    pub(crate) rx_dgrams_pushed: u64,
+    pub(crate) rx_dgrams_popped: u64,
+    pub(crate) rx_dgram_cmsg_seqs: VecDeque<u64>,
     pub(crate) rx_dgrams_v6: VecDeque<(SockAddrIn6, u32, Vec<u8>)>,
     pub(crate) kctl_id: u32,
     pub(crate) kctl_unit: u32,
     pub(crate) kev_filter: (u32, u32, u32),
+    pub(crate) so_nosigpipe: bool,
+    pub(crate) so_reuseaddr: bool,
+    pub(crate) so_reuseport: bool,
+    pub(crate) so_keepalive: bool,
+    pub(crate) so_sndbuf: u32,
+    pub(crate) so_rcvbuf: u32,
+    pub(crate) so_np_extensions: u32,
+    pub(crate) tcp_nodelay: bool,
+    pub(crate) tcp_keepalive: u32,
+    pub(crate) ipv6_v6only: bool,
     pub(crate) eof: bool,
     pub(crate) last_error: i32,
 }
@@ -96,11 +111,26 @@ impl SocketEntry {
             ooo_segments: BTreeMap::new(),
             accept_queue: VecDeque::new(),
             rx_stream: VecDeque::new(),
+            rx_stream_read_total: 0,
+            rx_cmsg_records: VecDeque::new(),
             rx_dgrams: VecDeque::new(),
+            rx_dgrams_pushed: 0,
+            rx_dgrams_popped: 0,
+            rx_dgram_cmsg_seqs: VecDeque::new(),
             rx_dgrams_v6: VecDeque::new(),
             kctl_id: 0,
             kctl_unit: 0,
             kev_filter: (0, 0, 0),
+            so_nosigpipe: false,
+            so_reuseaddr: false,
+            so_reuseport: false,
+            so_keepalive: false,
+            so_sndbuf: DEFAULT_TCP_WINDOW as u32,
+            so_rcvbuf: DEFAULT_TCP_WINDOW as u32,
+            so_np_extensions: 0,
+            tcp_nodelay: false,
+            tcp_keepalive: 7_200,
+            ipv6_v6only: false,
             eof: false,
             last_error: 0,
         }
@@ -108,6 +138,55 @@ impl SocketEntry {
 
     pub(crate) fn update_rcv_wnd(&mut self) {
         self.rcv_wnd = DEFAULT_TCP_WINDOW.saturating_sub(self.rx_stream.len()) as u16;
+    }
+
+    /// Encodes a Darwin `<sys/un.h>` `struct sockaddr_un` (`sun_len`, `AF_UNIX = 1`, NUL-padded `sun_path`).
+    pub(crate) fn encode_darwin_sockaddr_un(path: &str) -> Vec<u8> {
+        if path.is_empty() {
+            return alloc::vec![2u8, 1u8];
+        }
+        let pb = path.as_bytes();
+        let copy_n = pb.len().min(103);
+        let sun_len = (2 + copy_n + 1) as u8;
+        let mut out = Vec::with_capacity(sun_len as usize);
+        out.push(sun_len);
+        out.push(1u8);
+        out.extend_from_slice(&pb[..copy_n]);
+        out.push(0u8);
+        out
+    }
+
+    /// Encodes a 108-byte Darwin `<netinet/tcp.h>` `struct tcp_connection_info` (`TCP_CONNECTION_INFO = 0x106`).
+    pub(crate) fn encode_darwin_tcp_connection_info(&self) -> [u8; 108] {
+        let mut out = [0u8; 108];
+        out[0] = match self.tcp_state {
+            TcpState::Closed => 0,
+            TcpState::Listen => 1,
+            TcpState::SynSent => 2,
+            TcpState::SynReceived => 3,
+            TcpState::Established => 4,
+            TcpState::CloseWait => 5,
+            TcpState::FinWait1 => 6,
+        };
+        let rto_ms = (self.rto_us / 1_000) as u32;
+        let srtt_ms = (self.srtt_us / 1_000) as u32;
+        let rttvar_ms = (self.rttvar_us / 1_000) as u32;
+        let sbbytes = if self.sock_type == SOCK_STREAM {
+            self.snd_nxt.wrapping_sub(self.snd_una)
+        } else {
+            0
+        };
+        out[12..16].copy_from_slice(&rto_ms.to_le_bytes());
+        out[16..20].copy_from_slice(&TCP_DEFAULT_MSS.to_le_bytes());
+        out[20..24].copy_from_slice(&self.ssthresh.to_le_bytes());
+        out[24..28].copy_from_slice(&self.cwnd.to_le_bytes());
+        out[28..32].copy_from_slice(&(self.snd_wnd as u32).to_le_bytes());
+        out[32..36].copy_from_slice(&sbbytes.to_le_bytes());
+        out[36..40].copy_from_slice(&(self.rcv_wnd as u32).to_le_bytes());
+        out[40..44].copy_from_slice(&srtt_ms.to_le_bytes());
+        out[44..48].copy_from_slice(&srtt_ms.to_le_bytes());
+        out[48..52].copy_from_slice(&rttvar_ms.to_le_bytes());
+        out
     }
 
     /// RFC 6298 Jacobson/Karels adaptive RTO estimator!

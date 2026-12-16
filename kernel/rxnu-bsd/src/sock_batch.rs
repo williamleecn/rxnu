@@ -421,7 +421,12 @@ impl SockBatchNetagentSubsystem {
         match endpoint {
             SendEndpoint::PipeWrite(pipe) => {
                 if !pipe.has_open_readers() {
-                    let _ = proc.signals.lock().post_signal(SIGPIPE);
+                    if crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
+                        .get_fd_nosigpipe(proc.pid, fd)
+                        == 0
+                    {
+                        let _ = proc.signals.lock().post_signal(SIGPIPE);
+                    }
                     return Err(Errno::Epipe);
                 }
                 let key = Self::pipe_endpoint_key(&pipe);
@@ -432,7 +437,12 @@ impl SockBatchNetagentSubsystem {
                 }
             }
             SendEndpoint::Socket(sid) => {
-                let peer_opt = proc.vfs.net_stack.connected_peer_socket_id(sid);
+                let is_dgram = proc.vfs.net_stack.socket_type(sid) == Ok(SOCK_DGRAM);
+                let peer_opt = if is_dgram {
+                    proc.vfs.net_stack.connected_peer_socket_id(sid)
+                } else {
+                    None
+                };
                 let is_v6 = proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid);
                 for pkt in packets {
                     if is_v6 {

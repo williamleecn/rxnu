@@ -57,7 +57,7 @@ impl XnuSyscallRouter {
                 );
                 // Preserve QEMU `isa-debug-exit` RC=33 for headless CI `/sbin/reboot -q`, while
                 // falling straight through to real hardware reset/poweroff in interactive GUI/metal.
-                if quick {
+                if quick || (!poweroff && !crate::rootfs_overlay::is_gui_overlay_active()) {
                     rxnu_hal::console::try_qemu_debug_exit(rxnu_hal::console::QemuExitCode::Success);
                 }
                 rxnu_hal::time::acpi_system_reset_or_poweroff(0, poweroff);

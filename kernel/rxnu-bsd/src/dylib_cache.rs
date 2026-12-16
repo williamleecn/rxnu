@@ -114,28 +114,57 @@ pub fn cached_streaming_read_at(
         if in_page_off >= page_valid {
             break;
         }
-
-        let cached_opt = GLOBAL_DYLIB_PREAD_CACHE.read().get(&(cid, page_off)).cloned();
-        let page_arc = if let Some(hit) = cached_opt {
+        let want_in_page = (page_valid - in_page_off).min(max_avail - copied);
+        if want_in_page == 0 {
+            break;
+        }
+        if let Some(hit) = GLOBAL_DYLIB_PREAD_CACHE.read().get(&(cid, page_off)).cloned() {
             DYLIB_PREAD_PAGE_HITS.fetch_add(1, Ordering::Relaxed);
-            hit
-        } else {
-            let mut tmp = vec![0u8; page_valid];
-            let got = source.read_at(page_off, &mut tmp)?;
-            tmp.truncate(got);
-            let arc = Arc::new(tmp);
-            if got > 0 {
-                let mut g = GLOBAL_DYLIB_PREAD_CACHE.write();
-                if !g.contains_key(&(cid, page_off)) && g.len() >= MAX_CACHED_DYLIB_PREAD_PAGES {
-                    if let Some(&first_k) = g.keys().next() {
-                        g.remove(&first_k);
-                    }
-                }
-                g.entry((cid, page_off)).or_insert_with(|| Arc::clone(&arc));
-                DYLIB_PREAD_PAGE_MISSES.fetch_add(1, Ordering::Relaxed);
+            if in_page_off >= hit.len() {
+                break;
             }
-            arc
-        };
+            let take = (hit.len() - in_page_off).min(max_avail - copied);
+            if take == 0 {
+                break;
+            }
+            dst[copied..copied + take].copy_from_slice(&hit[in_page_off..in_page_off + take]);
+            copied += take;
+            if take < want_in_page {
+                break;
+            }
+            continue;
+        }
+
+        if let Some(hw_got) = rxnu_mach::vm::read_cached_hw_page_slice(
+            cid,
+            page_off,
+            in_page_off,
+            &mut dst[copied..copied + want_in_page],
+        ) {
+            if hw_got > 0 {
+                DYLIB_PREAD_PAGE_HITS.fetch_add(1, Ordering::Relaxed);
+                copied += hw_got;
+                if hw_got < want_in_page {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        let mut tmp = vec![0u8; page_valid];
+        let got = source.read_at(page_off, &mut tmp)?;
+        tmp.truncate(got);
+        let page_arc = Arc::new(tmp);
+        if got > 0 {
+            let mut g = GLOBAL_DYLIB_PREAD_CACHE.write();
+            if !g.contains_key(&(cid, page_off)) && g.len() >= MAX_CACHED_DYLIB_PREAD_PAGES {
+                if let Some(&first_k) = g.keys().next() {
+                    g.remove(&first_k);
+                }
+            }
+            g.entry((cid, page_off)).or_insert_with(|| Arc::clone(&page_arc));
+            DYLIB_PREAD_PAGE_MISSES.fetch_add(1, Ordering::Relaxed);
+        }
 
         if in_page_off >= page_arc.len() {
             break;

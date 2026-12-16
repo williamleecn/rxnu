@@ -38,24 +38,6 @@ pub fn is_cs_crypto_verify_disabled() -> bool {
     CS_CRYPTO_VERIFY_DISABLED.load(Ordering::Relaxed)
 }
 
-fn fast_noncrypto_cdhash(cd: &[u8]) -> [u8; CS_CDHASH_LEN] {
-    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
-    let mut h2 = 0x8422_2325_cbf2_9ce4u64 ^ (cd.len() as u64);
-    let sample = cd.len().min(256);
-    for &b in &cd[..sample] {
-        h1 = (h1 ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3);
-        h2 = h2.rotate_left(7) ^ (b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-    let mut out = [0u8; CS_CDHASH_LEN];
-    out[0..8].copy_from_slice(&h1.to_le_bytes());
-    out[8..16].copy_from_slice(&h2.to_le_bytes());
-    out[16..20].copy_from_slice(&((h1 ^ h2) as u32).to_le_bytes());
-    if out == [0u8; CS_CDHASH_LEN] {
-        out[0] = 1;
-    }
-    out
-}
-
 #[allow(clippy::type_complexity)]
 static GLOBAL_CS_SIG_CACHE: IrqSpinLock<BTreeMap<(u64, bool), Option<Arc<MachOCodeSignature>>>> =
     IrqSpinLock::new(BTreeMap::new());
@@ -303,15 +285,11 @@ impl MachOCodeSignature {
         };
 
         let bypass_crypto = is_cs_crypto_verify_disabled();
-        // Compute 20-byte `CDHash` = `SHA256(CodeDirectory)[0..20]` (or fast non-crypto digest when bypassed)
-        let cdhash = if bypass_crypto {
-            fast_noncrypto_cdhash(cd)
-        } else {
-            let cd_digest = Sha256::digest(cd);
-            let mut h = [0u8; CS_CDHASH_LEN];
-            h.copy_from_slice(&cd_digest[..CS_CDHASH_LEN]);
-            h
-        };
+        // Always compute real 20-byte `CDHash` = `SHA256(CodeDirectory)[0..20]` over the compact
+        // `CS_CodeDirectory` header so `csops(CS_OPS_CDHASH)` matches `CS_OPS_BLOB` for XPC peer checks.
+        let cd_digest = Sha256::digest(cd);
+        let mut cdhash = [0u8; CS_CDHASH_LEN];
+        cdhash.copy_from_slice(&cd_digest[..CS_CDHASH_LEN]);
 
         let mut page_sha256_hashes = Vec::new();
         if !bypass_crypto && hash_type == CS_HASHTYPE_SHA256 && hash_size == CS_SHA256_DIGEST_LEN {

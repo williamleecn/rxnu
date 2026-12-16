@@ -107,6 +107,86 @@ impl ConnectxSubsystem {
             .map_err(Errno::from_kern_return)
     }
 
+    pub(crate) fn read_getsockopt_cap(
+        proc: &BsdProcess,
+        optlen_va: u64,
+        default_cap: usize,
+    ) -> BsdResult<usize> {
+        if optlen_va == 0 {
+            return Ok(default_cap);
+        }
+        let lb = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(optlen_va, 4)
+            .map_err(Errno::from_kern_return)?;
+        let raw_len = i32::from_le_bytes([lb[0], lb[1], lb[2], lb[3]]);
+        if raw_len < 0 {
+            return Err(Errno::Einval);
+        }
+        Ok(raw_len as usize)
+    }
+
+    pub(crate) fn write_clamped_sockopt(
+        proc: &BsdProcess,
+        optval_va: u64,
+        optlen_va: u64,
+        payload: &[u8],
+    ) -> BsdResult<()> {
+        if optval_va == 0 {
+            return Ok(());
+        }
+        if optlen_va == 0 {
+            return Err(Errno::Efault);
+        }
+        let cap = Self::read_getsockopt_cap(proc, optlen_va, payload.len())?;
+        let write_len = cap.min(payload.len());
+        let mut vm = proc.task.vm.lock();
+        if optval_va != 0 && write_len > 0 {
+            vm.write_user_bytes(optval_va, &payload[..write_len])
+                .map_err(Errno::from_kern_return)?;
+        }
+        if optlen_va != 0 {
+            vm.write_user_bytes(optlen_va, &(write_len as u32).to_le_bytes())
+                .map_err(Errno::from_kern_return)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `wire` into `(addr_va, len_va)`, strictly clamping the copied bytes to caller `*len_va`
+    /// while updating `*len_va` to the full `wire.len()` per BSD/Darwin `getsockname`/`accept` semantics.
+    pub(crate) fn write_clamped_sockaddr(
+        proc: &BsdProcess,
+        addr_va: u64,
+        len_va: u64,
+        wire: &[u8],
+    ) -> BsdResult<()> {
+        let mut vm = proc.task.vm.lock();
+        let cap = if len_va != 0 {
+            let lb = vm
+                .read_user_bytes(len_va, 4)
+                .map_err(Errno::from_kern_return)?;
+            let raw_len = i32::from_le_bytes([lb[0], lb[1], lb[2], lb[3]]);
+            if raw_len < 0 {
+                return Err(Errno::Einval);
+            }
+            raw_len as usize
+        } else {
+            wire.len()
+        };
+        if addr_va != 0 && cap > 0 && !wire.is_empty() {
+            let copy_n = cap.min(wire.len());
+            vm.write_user_bytes(addr_va, &wire[..copy_n])
+                .map_err(Errno::from_kern_return)?;
+        }
+        if len_va != 0 {
+            vm.write_user_bytes(len_va, &(wire.len() as u32).to_le_bytes())
+                .map_err(Errno::from_kern_return)?;
+        }
+        Ok(())
+    }
+
     #[inline]
     fn extract_bsd_family(raw: &[u8]) -> u8 {
         if raw.len() >= 2 && raw[1] != 0 {
@@ -244,7 +324,11 @@ impl ConnectxSubsystem {
         }
     }
 
-    fn connect_unix_destination(proc: &BsdProcess, sid: u32, dst_raw: &[u8]) -> BsdResult<()> {
+    /// Resolves a `sockaddr_un` (`AF_UNIX = 1`) destination buffer to `(peer_sid, loopback_addr, abs_path)`.
+    pub(crate) fn resolve_unix_target(
+        proc: &BsdProcess,
+        dst_raw: &[u8],
+    ) -> BsdResult<(u32, SockAddrIn, String)> {
         if dst_raw.len() < 3 {
             return Err(Errno::Einval);
         }
@@ -259,39 +343,34 @@ impl ConnectxSubsystem {
         }
         let cwd = proc.cwd.lock().clone();
         let abs_p = resolve_cwd_path(&cwd, sun_p)?;
-        let max_id = sid.saturating_add(CONNECTX_UNIX_SCAN_WINDOW);
-        let mut peer_port = None;
-        let mut cand = 1u32;
-        while cand <= max_id {
-            if cand != sid {
-                if let Some(snap) = proc.vfs.net_stack.inspect_socket(cand) {
-                    if snap.unix_path == abs_p && snap.local_port != 0 {
-                        peer_port = Some(snap.local_port);
-                        if snap.tcp_state == TcpState::Listen || snap.sock_type == SOCK_DGRAM {
-                            break;
-                        }
-                    }
-                }
-            }
-            cand += 1;
-        }
-        let Some(port) = peer_port else {
+        let Some((peer_sid, port)) = proc.vfs.net_stack.resolve_unix_socket_by_path(&abs_p) else {
             return if proc.vfs.lookup_ex(&abs_p, true).is_ok() {
                 Err(Errno::Econnrefused)
             } else {
                 Err(Errno::Enoent)
             };
         };
+        Ok((
+            peer_sid,
+            SockAddrIn {
+                ip: [127, 0, 0, 1],
+                port,
+            },
+            abs_p,
+        ))
+    }
+
+    /// Connects `sid` to an `AF_UNIX` (`sun_family = 1`) filesystem socket endpoint.
+    pub(crate) fn connect_unix_destination(
+        proc: &BsdProcess,
+        sid: u32,
+        dst_raw: &[u8],
+    ) -> BsdResult<()> {
+        let (_, dst_sa, abs_p) = Self::resolve_unix_target(proc, dst_raw)?;
         proc.vfs.net_stack.set_unix_socket_path(sid, &abs_p);
         proc.vfs
             .net_stack
-            .connect(
-                sid,
-                SockAddrIn {
-                    ip: [127, 0, 0, 1],
-                    port,
-                },
-            )
+            .connect(sid, dst_sa)
             .map_err(Errno::from_net_error)
     }
 

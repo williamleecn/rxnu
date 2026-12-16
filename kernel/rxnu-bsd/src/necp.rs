@@ -339,7 +339,11 @@ impl NecpSubsystem {
             self.lookup_pid_fd(proc.pid, frame.arg0_rdi as i32).ok_or(Errno::Ebadf)?
         };
         if !self.client_handles.lock().contains_key(&hid) {
-            return Err(if self.session_handles.lock().contains_key(&hid) { Errno::Einval } else { Errno::Ebadf });
+            return Err(if self.session_handles.lock().contains_key(&hid) {
+                Errno::Einval
+            } else {
+                Errno::Ebadf
+            });
         }
 
         let (action, cid_uptr, cid_len) = (frame.arg1_rsi as u32, frame.arg2_rdx, frame.arg3_r10 as usize);
@@ -416,12 +420,30 @@ impl NecpSubsystem {
                 }
                 Ok(raw.len() as i64)
             }
-            NECP_CLIENT_ACTION_COPY_RESULT => {
-                let cid = Self::read_uuid(proc, cid_uptr, cid_len)?;
+            NECP_CLIENT_ACTION_COPY_RESULT | NECP_CLIENT_ACTION_COPY_UPDATED_RESULT => {
                 if buf_uptr == 0 || buf_size < NECP_AGGREGATE_RESULT_BYTES {
                     return Err(Errno::Einval);
                 }
-                let res = self.client_handles.lock().get(&hid).ok_or(Errno::Ebadf)?.clients.get(&cid).map(|c| c.cached_result).ok_or(Errno::Enoent)?;
+                let res = if cid_uptr == 0 && cid_len == 0 {
+                    NecpAggregateResult {
+                        policy_result: NECP_KERNEL_POLICY_RESULT_PASS,
+                        policy_result_parameter: 0,
+                        routed_ifindex: NECP_IFINDEX_EN0,
+                        matched_policy_id: 0,
+                        filter_control_unit: 0,
+                        flow_divert_unit: 0,
+                    }
+                } else {
+                    let cid = Self::read_uuid(proc, cid_uptr, cid_len)?;
+                    self.client_handles
+                        .lock()
+                        .get(&hid)
+                        .ok_or(Errno::Ebadf)?
+                        .clients
+                        .get(&cid)
+                        .map(|c| c.cached_result)
+                        .ok_or(Errno::Enoent)?
+                };
                 Self::write_user(proc, buf_uptr, &res.to_bytes())?;
                 Ok(NECP_AGGREGATE_RESULT_BYTES as i64)
             }
@@ -482,23 +504,28 @@ impl NecpSubsystem {
                 Self::write_user(proc, buf_uptr, &stats)?;
                 Ok(NECP_ROUTE_STATS_BYTES as i64)
             }
+            NECP_CLIENT_ACTION_SET_STATISTICS => Ok(0),
             NECP_CLIENT_ACTION_UPDATE_CACHE => {
                 let queries: Vec<([u8; NECP_UUID_BYTES], NecpMatchQuery)> = {
                     let guards = self.client_handles.lock();
                     let cfd = guards.get(&hid).ok_or(Errno::Ebadf)?;
                     if cid_uptr != 0 && cid_len == NECP_UUID_BYTES {
                         let cid = Self::read_uuid(proc, cid_uptr, cid_len)?;
-                        let c = cfd.clients.get(&cid).ok_or(Errno::Enoent)?;
-                        vec![(cid, c.query.clone())]
+                        cfd.clients
+                            .get(&cid)
+                            .map(|c| vec![(cid, c.query.clone())])
+                            .unwrap_or_default()
                     } else {
                         cfd.clients.values().map(|c| (c.client_id, c.query.clone())).collect()
                     }
                 };
                 let refreshed: Vec<_> = queries.into_iter().map(|(cid, q)| (cid, self.evaluate_query(&q))).collect();
-                if let Some(cfd) = self.client_handles.lock().get_mut(&hid) {
-                    for (cid, agg) in refreshed {
-                        if let Some(c) = cfd.clients.get_mut(&cid) {
-                            c.cached_result = agg;
+                if !refreshed.is_empty() {
+                    if let Some(cfd) = self.client_handles.lock().get_mut(&hid) {
+                        for (cid, agg) in refreshed {
+                            if let Some(c) = cfd.clients.get_mut(&cid) {
+                                c.cached_result = agg;
+                            }
                         }
                     }
                 }
@@ -563,6 +590,19 @@ impl NecpSubsystem {
                     return Err(Errno::Enoent);
                 }
                 self.subtract_flows(1);
+                Ok(0)
+            }
+            NECP_CLIENT_ACTION_COPY_CLIENT_UPDATE
+            | NECP_CLIENT_ACTION_COPY_AGENT
+            | NECP_CLIENT_ACTION_REQUEST_NEXUS_INSTANCE => Err(Errno::Enoent),
+            NECP_CLIENT_ACTION_AGENT
+            | NECP_CLIENT_ACTION_AGENT_USE
+            | NECP_CLIENT_ACTION_CLAIM
+            | NECP_CLIENT_ACTION_SIGN => {
+                if buf_uptr != 0 && buf_size > 0 {
+                    let zlen = buf_size.min(NECP_MAX_BUFFER_SIZE);
+                    Self::write_user(proc, buf_uptr, &vec![0u8; zlen])?;
+                }
                 Ok(0)
             }
             _ => Err(Errno::Einval),

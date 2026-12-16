@@ -11,12 +11,36 @@ use rxnu_boot_proto::{
     PHYS_DIRECT_MAP_BASE,
 };
 
+pub type VirtAddr = u64;
+pub type PhysAddr = u64;
+
 pub const PAGE_SIZE: usize = 4096;
 const MIN_ALLOC_PHYS_ADDR: u64 = 0x0010_0000;
 const INITIAL_KERNEL_HEAP_PAGES: usize = 4096; // 16 MiB base arena + dynamic on-demand expansion
 const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+const PTE_PRESENT: u64 = 1 << 0;
+const PTE_WRITABLE: u64 = 1 << 1;
+const PTE_USER: u64 = 1 << 2;
+const PTE_PWT: u64 = 1 << 3;
+const PTE_PCD: u64 = 1 << 4;
+const PTE_ACCESSED_DIRTY_MASK: u64 = (1 << 5) | (1 << 6);
+const PTE_HUGE: u64 = 1 << 7;
+const PTE_GLOBAL: u64 = 1 << 8;
+const PTE_NO_EXECUTE: u64 = 1 << 63;
+const PTE_PERM_MASK: u64 =
+    PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_GLOBAL | PTE_NO_EXECUTE;
 
 static GLOBAL_COMMPAGE_PHYS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+const fn pml4_idxs(vaddr: u64) -> [usize; 4] {
+    [
+        ((vaddr >> 39) & 0x1FF) as usize,
+        ((vaddr >> 30) & 0x1FF) as usize,
+        ((vaddr >> 21) & 0x1FF) as usize,
+        ((vaddr >> 12) & 0x1FF) as usize,
+    ]
+}
 
 /// Capability token representing exclusive RAII ownership of a 4KiB physical page frame.
 /// Automatically reclaims the underlying physical page back to `FRAME_ALLOCATOR` on `Drop`
@@ -321,7 +345,7 @@ pub fn is_usable_ram_or_protected_phys_range(phys_start: u64, size_bytes: usize)
     g.overlaps_protected(phys_start, phys_end) || g.overlaps_usable_ram(phys_start, phys_end)
 }
 
-/// Page mapping protection attributes (enforces `W^X`: writable + executable is rejected).
+/// Page mapping protection attributes (enforces `W^X` by default; explicit user `MAP_JIT` opts in via `*_user_jit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagePerms {
     pub writable: bool,
@@ -331,111 +355,81 @@ pub struct PagePerms {
 }
 
 impl PagePerms {
-    pub const KERNEL_RO: Self = Self {
-        writable: false,
-        executable: false,
-        user: false,
-        uncacheable: false,
-    };
-    pub const KERNEL_RW: Self = Self {
-        writable: true,
-        executable: false,
-        user: false,
-        uncacheable: false,
-    };
-    pub const KERNEL_RX: Self = Self {
-        writable: false,
-        executable: true,
-        user: false,
-        uncacheable: false,
-    };
-    pub const KERNEL_MMIO_UC: Self = Self {
-        writable: true,
-        executable: false,
-        user: false,
-        uncacheable: true,
-    };
-    pub const USER_RO_COMMPAGE: Self = Self {
-        writable: false,
-        executable: true,
-        user: true,
-        uncacheable: false,
-    };
-    pub const USER_RX: Self = Self {
-        writable: false,
-        executable: true,
-        user: true,
-        uncacheable: false,
-    };
-    pub const USER_RO: Self = Self {
-        writable: false,
-        executable: false,
-        user: true,
-        uncacheable: false,
-    };
-    pub const USER_RW: Self = Self {
-        writable: true,
-        executable: false,
-        user: true,
-        uncacheable: false,
-    };
+    pub const KERNEL_RO: Self = Self { writable: false, executable: false, user: false, uncacheable: false };
+    pub const KERNEL_RW: Self = Self { writable: true, executable: false, user: false, uncacheable: false };
+    pub const KERNEL_RX: Self = Self { writable: false, executable: true, user: false, uncacheable: false };
+    pub const KERNEL_MMIO_UC: Self = Self { writable: true, executable: false, user: false, uncacheable: true };
+    pub const USER_RO_COMMPAGE: Self = Self { writable: false, executable: true, user: true, uncacheable: false };
+    pub const USER_RX: Self = Self { writable: false, executable: true, user: true, uncacheable: false };
+    pub const USER_RO: Self = Self { writable: false, executable: false, user: true, uncacheable: false };
+    pub const USER_RW: Self = Self { writable: true, executable: false, user: true, uncacheable: false };
+    pub const USER_RWX: Self = Self { writable: true, executable: true, user: true, uncacheable: false };
 
-    pub(crate) fn to_pte_bits(self) -> Result<u64, HalError> {
-        if self.writable && self.executable {
+    #[inline]
+    pub const fn to_pte_bits(self) -> Result<u64, HalError> {
+        self.to_pte_bits_allow_user_jit(false)
+    }
+
+    pub const fn to_pte_bits_allow_user_jit(self, allow_user_jit: bool) -> Result<u64, HalError> {
+        if self.writable && self.executable && !(allow_user_jit && self.user && !self.uncacheable) {
             return Err(HalError::WxViolation);
         }
-        let mut bits = 1u64; // Present
+        let mut bits = PTE_PRESENT;
         if self.writable {
-            bits |= 1 << 1;
+            bits |= PTE_WRITABLE;
         }
         if self.user {
-            bits |= 1 << 2;
+            bits |= PTE_USER;
         }
         if self.uncacheable {
-            bits |= (1 << 3) | (1 << 4);
+            bits |= PTE_PWT | PTE_PCD;
         }
         if !self.user {
-            bits |= 1 << 8; // Global for kernel mappings only (never Global on per-process user PTEs!)
+            bits |= PTE_GLOBAL; // Global for kernel mappings only (never Global on per-process user PTEs!)
         }
         if !self.executable {
-            bits |= 1 << 63;
+            bits |= PTE_NO_EXECUTE;
         }
         Ok(bits)
     }
 }
 
-unsafe fn raw_map_4k_in_pml4(
+unsafe fn raw_map_4k_in_pml4_opts(
     pml4_pa: u64,
     vaddr: u64,
     phys_addr: u64,
     perms: PagePerms,
+    allow_user_jit: bool,
     mut owned_tables: Option<&mut Vec<PhysFrame>>,
 ) -> Result<bool, HalError> {
     if (vaddr & 0xFFF) != 0 || (phys_addr & 0xFFF) != 0 {
         return Err(HalError::InvalidArgument);
     }
+    let leaf_bits = if allow_user_jit {
+        let bits = perms.to_pte_bits_allow_user_jit(true)?;
+        if !perms.user {
+            return Err(HalError::InvalidArgument);
+        }
+        bits
+    } else {
+        perms.to_pte_bits()?
+    };
     if pml4_pa == 0 {
         return Err(HalError::NotInitialized);
     }
-    let leaf_bits = perms.to_pte_bits()?;
-    let idxs = [
-        ((vaddr >> 39) & 0x1FF) as usize,
-        ((vaddr >> 30) & 0x1FF) as usize,
-        ((vaddr >> 21) & 0x1FF) as usize,
-        ((vaddr >> 12) & 0x1FF) as usize,
-    ];
-    let inter_flags = 0x3u64 | if perms.user { 1 << 2 } else { 0 };
+    let idxs = pml4_idxs(vaddr);
+    let inter_flags = (PTE_PRESENT | PTE_WRITABLE) | if perms.user { PTE_USER } else { 0 };
 
     let mut table_pa = pml4_pa;
     for &idx in &idxs[..3] {
         let entry_ptr = (PHYS_DIRECT_MAP_BASE + table_pa + (idx as u64) * 8) as *mut u64;
         let entry = *entry_ptr;
-        if (entry & 1) != 0 {
-            if (entry & (1 << 7)) != 0 {
+        if (entry & PTE_PRESENT) != 0 {
+            if (entry & PTE_HUGE) != 0 {
                 return Err(HalError::AlreadyMappedHugePage);
             }
-            if perms.user && (entry & (1 << 2)) == 0 {
-                *entry_ptr = entry | (1 << 2);
+            if perms.user && (entry & PTE_USER) == 0 {
+                *entry_ptr = entry | PTE_USER;
             }
             table_pa = entry & PTE_ADDR_MASK;
         } else {
@@ -444,7 +438,6 @@ unsafe fn raw_map_4k_in_pml4(
             if let Some(ref mut list) = owned_tables {
                 list.push(new_pt);
             } else {
-                // Permanent `KERNEL_PMAP` intermediate table node
                 let _ = new_pt.into_raw_phys();
             }
             *entry_ptr = new_pa | inter_flags;
@@ -455,11 +448,22 @@ unsafe fn raw_map_4k_in_pml4(
     let pte_ptr = (PHYS_DIRECT_MAP_BASE + table_pa + (idxs[3] as u64) * 8) as *mut u64;
     let old_pte = *pte_ptr;
     *pte_ptr = (phys_addr & PTE_ADDR_MASK) | leaf_bits;
-    let was_present = (old_pte & 1) != 0;
+    let was_present = (old_pte & PTE_PRESENT) != 0;
     if was_present {
         flush_tlb_page(vaddr);
     }
     Ok(was_present)
+}
+
+#[inline]
+unsafe fn raw_map_4k_in_pml4(
+    pml4_pa: u64,
+    vaddr: u64,
+    phys_addr: u64,
+    perms: PagePerms,
+    owned_tables: Option<&mut Vec<PhysFrame>>,
+) -> Result<bool, HalError> {
+    raw_map_4k_in_pml4_opts(pml4_pa, vaddr, phys_addr, perms, false, owned_tables)
 }
 
 unsafe fn raw_set_perms_4k_in_pml4(
@@ -475,23 +479,18 @@ unsafe fn raw_set_perms_4k_in_pml4(
     if pml4_pa == 0 {
         return Err(HalError::NotInitialized);
     }
-    let idxs = [
-        ((vaddr >> 39) & 0x1FF) as usize,
-        ((vaddr >> 30) & 0x1FF) as usize,
-        ((vaddr >> 21) & 0x1FF) as usize,
-        ((vaddr >> 12) & 0x1FF) as usize,
-    ];
+    let idxs = pml4_idxs(vaddr);
     let mut table_pa = pml4_pa;
     for &idx in &idxs[..3] {
         let entry = *((PHYS_DIRECT_MAP_BASE + table_pa + (idx as u64) * 8) as *const u64);
-        if (entry & 1) == 0 || (entry & (1 << 7)) != 0 {
+        if (entry & PTE_PRESENT) == 0 || (entry & PTE_HUGE) != 0 {
             return Err(HalError::NotMapped);
         }
         table_pa = entry & PTE_ADDR_MASK;
     }
     let pte_ptr = (PHYS_DIRECT_MAP_BASE + table_pa + (idxs[3] as u64) * 8) as *mut u64;
     let old = *pte_ptr;
-    if (old & 1) == 0 {
+    if (old & PTE_PRESENT) == 0 {
         return Err(HalError::NotMapped);
     }
     *pte_ptr = (old & PTE_ADDR_MASK) | leaf_bits;
@@ -499,6 +498,42 @@ unsafe fn raw_set_perms_4k_in_pml4(
         flush_tlb_page(vaddr);
     }
     Ok(())
+}
+
+unsafe fn raw_set_perms_4k_user_jit_no_flush_in_pml4(
+    pml4_pa: u64,
+    vaddr: u64,
+    perms: PagePerms,
+) -> Result<bool, HalError> {
+    if (vaddr & 0xFFF) != 0 {
+        return Err(HalError::InvalidArgument);
+    }
+    let leaf_bits = perms.to_pte_bits_allow_user_jit(true)?;
+    if !perms.user {
+        return Err(HalError::InvalidArgument);
+    }
+    if pml4_pa == 0 {
+        return Err(HalError::NotInitialized);
+    }
+    let idxs = pml4_idxs(vaddr);
+    let mut table_pa = pml4_pa;
+    for &idx in &idxs[..3] {
+        let entry = *((PHYS_DIRECT_MAP_BASE + table_pa + (idx as u64) * 8) as *const u64);
+        if (entry & PTE_PRESENT) == 0 {
+            return Ok(false);
+        }
+        if (entry & PTE_HUGE) != 0 {
+            return Err(HalError::AlreadyMappedHugePage);
+        }
+        table_pa = entry & PTE_ADDR_MASK;
+    }
+    let pte_ptr = (PHYS_DIRECT_MAP_BASE + table_pa + (idxs[3] as u64) * 8) as *mut u64;
+    let old = *pte_ptr;
+    if (old & PTE_PRESENT) == 0 || (old & PTE_PERM_MASK) == leaf_bits {
+        return Ok(false);
+    }
+    *pte_ptr = (old & (PTE_ADDR_MASK | PTE_ACCESSED_DIRTY_MASK)) | leaf_bits;
+    Ok(true)
 }
 
 unsafe fn raw_unmap_4k_in_pml4(
@@ -512,12 +547,7 @@ unsafe fn raw_unmap_4k_in_pml4(
     if pml4_pa == 0 {
         return Err(HalError::NotInitialized);
     }
-    let idxs = [
-        ((vaddr >> 39) & 0x1FF) as usize,
-        ((vaddr >> 30) & 0x1FF) as usize,
-        ((vaddr >> 21) & 0x1FF) as usize,
-        ((vaddr >> 12) & 0x1FF) as usize,
-    ];
+    let idxs = pml4_idxs(vaddr);
     let mut table_pa = pml4_pa;
     for &idx in &idxs[..3] {
         let entry = *((PHYS_DIRECT_MAP_BASE + table_pa + (idx as u64) * 8) as *const u64);
@@ -542,12 +572,7 @@ unsafe fn raw_translate_in_pml4(pml4_pa: u64, vaddr: u64) -> Option<u64> {
     if pml4_pa == 0 {
         return None;
     }
-    let idxs = [
-        ((vaddr >> 39) & 0x1FF) as usize,
-        ((vaddr >> 30) & 0x1FF) as usize,
-        ((vaddr >> 21) & 0x1FF) as usize,
-        ((vaddr >> 12) & 0x1FF) as usize,
-    ];
+    let idxs = pml4_idxs(vaddr);
     let mut table_pa = pml4_pa;
     for (level, &idx) in idxs.iter().enumerate() {
         let entry = *((PHYS_DIRECT_MAP_BASE + table_pa + (idx as u64) * 8) as *const u64);
@@ -606,7 +631,6 @@ unsafe fn raw_copy_to_pml4(pml4_pa: u64, vaddr: u64, src: &[u8]) -> Result<(), H
     }
     Ok(())
 }
-
 
 /// Copies `dst.len()` bytes directly from physical address `phys_addr` via `PHYS_DIRECT_MAP_BASE`
 /// without page-table walks or spinlocks. Returns `Err(HalError::OutOfBounds)` if outside direct map.
@@ -678,6 +702,12 @@ impl Pmap {
         Ok(())
     }
 
+    pub fn map_4k_user_jit(&self, vaddr: VirtAddr, paddr: PhysAddr, perms: PagePerms) -> Result<(), HalError> {
+        let pml4_pa = *self.pml4_phys.lock();
+        let _ = unsafe { raw_map_4k_in_pml4_opts(pml4_pa, vaddr, paddr, perms, true, None)? };
+        Ok(())
+    }
+
     pub fn map_4k_slice(&self, start_vaddr: u64, phys_addrs: &[u64], perms: PagePerms) -> Result<(), HalError> {
         let pml4_pa = *self.pml4_phys.lock();
         for (i, &pa) in phys_addrs.iter().enumerate() {
@@ -695,6 +725,11 @@ impl Pmap {
     pub fn set_perms_4k_no_flush(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
         let pml4_pa = *self.pml4_phys.lock();
         unsafe { raw_set_perms_4k_in_pml4(pml4_pa, vaddr, perms, false) }
+    }
+
+    pub fn set_perms_4k_user_jit_no_shootdown(&self, vaddr: VirtAddr, perms: PagePerms) -> Result<bool, HalError> {
+        let pml4_pa = *self.pml4_phys.lock();
+        unsafe { raw_set_perms_4k_user_jit_no_flush_in_pml4(pml4_pa, vaddr, perms) }
     }
 
     pub fn unmap_4k(&self, vaddr: u64) -> Result<u64, HalError> {
@@ -717,11 +752,7 @@ impl Pmap {
 
     pub fn shootdown_tlb_range(&self, start_vaddr: u64, page_count: usize) {
         if page_count > 0 {
-            let _ = crate::smp_tlb::shootdown_tlb_for_cr3(
-                self.pml4_phys(),
-                start_vaddr,
-                page_count,
-            );
+            let _ = crate::smp_tlb::shootdown_tlb_for_cr3(self.pml4_phys(), start_vaddr, page_count);
         }
     }
 

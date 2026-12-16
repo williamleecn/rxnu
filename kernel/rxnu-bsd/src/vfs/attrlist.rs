@@ -861,6 +861,12 @@ impl FdTable {
         if dir_path.starts_with("/System/Library/")
             && dir_path.ends_with("/XPCServices")
             && !dir_path.contains("/Security.framework/")
+            && !dir_path.contains("/WebKit")
+            && !dir_path.contains("/Safari")
+            && !dir_path.contains("/ViewBridge")
+            && !dir_path.contains("/HIServices")
+            && !dir_path.contains("/CFNetwork")
+            && !dir_path.contains("/CoreServices")
         {
             return Ok((Vec::new(), 0));
         }

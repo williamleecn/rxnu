@@ -41,6 +41,7 @@ pub mod ulock_consts;
 pub mod ulock_turnstile;
 pub(crate) mod wait_sig;
 pub mod workq_sched;
+pub use exit_reap::note_cross_proc_signal_posted;
 pub(crate) use exit_reap::notify_proc_all_kqueues_exit;
 pub(crate) use wait_sig::{build_ring3_signal_handler_context, sleep_until_deadline_or_signal};
 use wait_sig::preempt_user_exception_bridge;
@@ -51,6 +52,13 @@ pub const SYS_BSDTHREAD_TERMINATE: u32 = 361;
 pub const SYS_THREAD_SELFID: u32 = 372;
 pub const SYS_ULOCK_WAIT: u32 = 515;
 pub const SYS_ULOCK_WAKE: u32 = 516;
+
+pub(crate) static SCHED_ASYNC_WAKE_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn note_sched_async_wake() {
+    SCHED_ASYNC_WAKE_GEN.fetch_add(1, Ordering::Release);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedProcState {
@@ -123,6 +131,42 @@ pub struct SchedulerInner {
 
 impl SchedulerInner {
     #[inline]
+    pub(crate) fn note_sleep_deadline(&mut self, dl: u64) {
+        self.smp_balancer.min_sleep_deadline_ns = self.smp_balancer.min_sleep_deadline_ns.min(dl);
+    }
+
+    #[inline]
+    pub(crate) fn note_blocked_state(&mut self, st: SchedProcState) {
+        match st {
+            SchedProcState::SleepingUntilNs(dl)
+            | SchedProcState::BlockedSemaphore {
+                deadline_ns: Some(dl),
+                ..
+            }
+            | SchedProcState::BlockedPsynch {
+                is_cv: true,
+                deadline_ns: Some(dl),
+                ..
+            }
+            | SchedProcState::BlockedUlock {
+                deadline_ns: Some(dl),
+                ..
+            } => {
+                self.note_sleep_deadline(dl);
+            }
+            SchedProcState::BlockedWorkloopSync { .. } => {
+                note_sched_async_wake();
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_has_exited_tasks(&mut self) {
+        self.smp_balancer.has_exited_tasks = true;
+    }
+
+    #[inline]
     pub(crate) fn active_idx(&self) -> usize {
         if ap_preempt::is_ap_preempt_session_active() {
             let slot_idx = ap_preempt::cpu_active_task_idx(current_cpu_slot());
@@ -157,7 +201,9 @@ impl SchedulerInner {
     pub(crate) fn ready_runnable_count(&self) -> usize {
         self.tasks
             .iter()
-            .filter(|t| t.state == SchedProcState::Ready && !t.proc.task.is_suspended())
+            .filter(|t| {
+                t.state == SchedProcState::Ready && !t.proc.task.is_task_or_thread_suspended(t.tid)
+            })
             .count()
     }
 
@@ -177,7 +223,6 @@ impl SchedulerInner {
                 && (matches!(
                     t.state,
                     SchedProcState::Running
-                        | SchedProcState::Ready
                         | SchedProcState::SleepingUntilNs(_)
                         | SchedProcState::BlockedUlock {
                             deadline_ns: Some(_),
@@ -192,7 +237,8 @@ impl SchedulerInner {
                             deadline_ns: Some(_),
                             ..
                         }
-                ))
+                ) || (t.state == SchedProcState::Ready
+                    && !t.proc.task.is_task_or_thread_suspended(t.tid)))
         })
     }
 
@@ -201,7 +247,10 @@ impl SchedulerInner {
             self.wake_expired_sleepers(monotonic_ns());
             let _ = self.pump_all_workqueues();
             if matches!(self.tasks[from_idx].state, SchedProcState::Ready)
-                && !self.tasks[from_idx].proc.task.is_suspended()
+                && !self.tasks[from_idx]
+                    .proc
+                    .task
+                    .is_task_or_thread_suspended(self.tasks[from_idx].tid)
             {
                 self.set_active_idx(from_idx);
                 self.tasks[from_idx].state = SchedProcState::Running;
@@ -229,17 +278,22 @@ impl SchedulerInner {
     }
 
     pub(crate) fn prune_inactive_exited_tasks(&mut self) {
-        if !self.prune_exited || self.tasks.len() <= 1 {
+        if !self.prune_exited || !self.smp_balancer.has_exited_tasks || self.tasks.len() <= 1 {
             return;
         }
         let cur_idx = self.current_idx.min(self.tasks.len() - 1);
         let cur_cr3 = self.tasks[cur_idx].ctx.cr3_phys;
         let mut new_cur = cur_idx;
+        let mut still_has_exited = false;
         let mut idx = 0usize;
         while idx < self.tasks.len() {
+            let is_exited = matches!(self.tasks[idx].state, SchedProcState::Exited(_));
+            if !is_exited {
+                idx += 1;
+                continue;
+            }
             let t_cr3 = self.tasks[idx].ctx.cr3_phys;
             let can_drop = idx != new_cur
-                && matches!(self.tasks[idx].state, SchedProcState::Exited(_))
                 && t_cr3 != cur_cr3
                 && !ap_preempt::is_idx_or_cr3_active_on_any_cpu(idx, t_cr3);
             if can_drop {
@@ -251,10 +305,12 @@ impl SchedulerInner {
                     new_cur -= 1;
                 }
             } else {
+                still_has_exited = true;
                 idx += 1;
             }
         }
         self.current_idx = new_cur;
+        self.smp_balancer.has_exited_tasks = still_has_exited;
     }
 
     pub(crate) fn next_ready_after(&mut self, from: usize) -> Option<usize> {
@@ -275,27 +331,33 @@ impl SchedulerInner {
     }
 
     fn wake_expired_sleepers_without_reap(&mut self, now_ns: u64) {
+        let mut next_min_dl = u64::MAX;
         for t in &mut self.tasks {
             match t.state {
                 SchedProcState::SleepingUntilNs(deadline) => {
+                    let expired = now_ns >= deadline;
+                    let raw_rax = t.ctx.rax & 0xFFFF_FFFF;
                     let is_sigwait = !t.sleep_is_post_syscall
-                        && matches!(t.ctx.rax & 0xFFFF_FFFF, 0x0200_014A | 0x0200_019A);
+                        && matches!(raw_rax, 0x0200_014A | 0x0200_019A);
                     let sig_ready = {
                         let sigs = t.proc.signals.lock();
                         sigs.has_deliverable_for_thread(t.proc.pid, t.tid)
                             || (is_sigwait && sigs.has_any_pending_raw())
                     };
-                    let mach_rcv_ready = !t.sleep_is_post_syscall
-                        && matches!(t.ctx.rax & 0xFFFF_FFFF, 0x0100_001F | 0x0100_0020)
+                    let mach_rcv_ready = !expired
+                        && !sig_ready
+                        && !t.sleep_is_post_syscall
+                        && matches!(raw_rax, 0x0100_001F | 0x0100_0020)
                         && {
                             let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
                             let ipc = t.proc.task.ipc.lock();
                             !ipc.is_active_receive_or_pset(rp)
                                 || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
                         };
-                    if now_ns >= deadline || sig_ready || mach_rcv_ready {
-                        let boost_interactive = t.sleep_is_post_syscall || sig_ready || mach_rcv_ready;
-                        if t.sleep_is_post_syscall && sig_ready && now_ns < deadline {
+                    if expired || sig_ready || mach_rcv_ready {
+                        let boost_interactive =
+                            t.sleep_is_post_syscall || sig_ready || mach_rcv_ready;
+                        if t.sleep_is_post_syscall && sig_ready && !expired {
                             t.ctx.rax = Errno::Eintr.code() as u64;
                             t.ctx.rflags |= 1u64;
                         }
@@ -304,6 +366,8 @@ impl SchedulerInner {
                         if boost_interactive {
                             qos_clutch::note_thread_interactive_wakeup(t.tid);
                         }
+                    } else {
+                        next_min_dl = next_min_dl.min(deadline);
                     }
                 }
                 SchedProcState::BlockedSemaphore {
@@ -319,6 +383,8 @@ impl SchedulerInner {
                             t.ctx.rax = rxnu_mach::KernReturn::OperationTimedOut.code() as u64;
                             t.ctx.rflags &= !1u64;
                             t.state = SchedProcState::Ready;
+                        } else {
+                            next_min_dl = next_min_dl.min(deadline);
                         }
                     }
                 }
@@ -333,6 +399,8 @@ impl SchedulerInner {
                         t.ctx.rax = Errno::Etimedout.code() as u64;
                         t.ctx.rflags |= 1u64;
                         t.state = SchedProcState::Ready;
+                    } else {
+                        next_min_dl = next_min_dl.min(deadline);
                     }
                 }
                 SchedProcState::BlockedWorkloopSync {
@@ -366,11 +434,14 @@ impl SchedulerInner {
                             t.ctx.rflags |= 1u64;
                         }
                         t.state = SchedProcState::Ready;
+                    } else {
+                        next_min_dl = next_min_dl.min(deadline);
                     }
                 }
                 _ => {}
             }
         }
+        self.smp_balancer.min_sleep_deadline_ns = next_min_dl;
     }
 
     fn activate_ready_task_with_signals(&mut self, next_idx: usize, prev_idx: usize) -> PreemptDecision {
@@ -413,7 +484,9 @@ impl SchedulerInner {
     pub(crate) fn next_ready_or_wake_sleeper_after(&mut self, from: usize) -> Option<usize> {
         pump_hw_network_io();
         if let Some(first) = self.tasks.first() {
-            let _ = first.proc.vfs.poll_console_serial_rx();
+            if first.proc.vfs.poll_console_serial_rx() > 0 {
+                exit_reap::note_cross_proc_signal_posted();
+            }
         }
         self.wake_expired_sleepers(monotonic_ns());
         let _ = self.pump_all_workqueues();
@@ -449,7 +522,9 @@ impl SchedulerInner {
             let wait_until = deadline.min(wq_dl);
             while monotonic_ns() < wait_until {
                 pump_hw_network_io();
-                let _ = self.tasks[sleep_idx].proc.vfs.poll_console_serial_rx();
+                if self.tasks[sleep_idx].proc.vfs.poll_console_serial_rx() > 0 {
+                    exit_reap::note_cross_proc_signal_posted();
+                }
                 if self.pump_all_workqueues() > 0 {
                     break;
                 }
@@ -457,6 +532,7 @@ impl SchedulerInner {
                     matches!(t.state, SchedProcState::SleepingUntilNs(_))
                         && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid)
                 }) {
+                    note_sched_async_wake();
                     break;
                 }
                 core::hint::spin_loop();
@@ -468,6 +544,10 @@ impl SchedulerInner {
             }
             if monotonic_ns() >= deadline
                 && matches!(self.tasks[sleep_idx].state, SchedProcState::SleepingUntilNs(_))
+                && !self.tasks[sleep_idx]
+                    .proc
+                    .task
+                    .is_task_or_thread_suspended(self.tasks[sleep_idx].tid)
             {
                 self.tasks[sleep_idx].state = SchedProcState::Ready;
                 return Some(sleep_idx);
@@ -491,6 +571,9 @@ impl SchedulerInner {
         }
         let now_ns = monotonic_ns();
         if cpu == 0 {
+            if (self.timer_ticks & 63) == 0 {
+                exit_reap::note_cross_proc_signal_posted();
+            }
             self.reap_cross_proc_fatal_signals();
         }
         self.wake_expired_sleepers_without_reap(now_ns);
@@ -540,11 +623,17 @@ impl SchedulerInner {
                 .iter()
                 .enumerate()
                 .filter(|&(i, t)| {
-                    i != cur && t.state == SchedProcState::Ready && !t.proc.task.is_suspended()
+                    i != cur
+                        && t.state == SchedProcState::Ready
+                        && !t.proc.task.is_task_or_thread_suspended(t.tid)
                 })
                 .map(|(_, t)| qos_clutch::evaluate_thread_clutch_score(t.tid, cpu, online_cpus).0)
                 .max();
-            if max_peer_prio.is_some()
+            if !self.tasks[cur]
+                .proc
+                .task
+                .is_task_or_thread_suspended(self.tasks[cur].tid)
+                && max_peer_prio.is_some()
                 && qos_clutch::on_running_thread_quantum_tick(self.tasks[cur].tid, max_peer_prio)
             {
                 return PreemptDecision::ContinueCurrent;
@@ -593,7 +682,9 @@ impl SchedulerInner {
             let wait_until = deadline.min(wq_dl);
             while monotonic_ns() < wait_until {
                 pump_hw_network_io();
-                let _ = self.tasks[sleep_idx].proc.vfs.poll_console_serial_rx();
+                if self.tasks[sleep_idx].proc.vfs.poll_console_serial_rx() > 0 {
+                    exit_reap::note_cross_proc_signal_posted();
+                }
                 if self.pump_all_workqueues() > 0 {
                     break;
                 }
@@ -601,6 +692,7 @@ impl SchedulerInner {
                     matches!(t.state, SchedProcState::SleepingUntilNs(_))
                         && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid)
                 }) {
+                    note_sched_async_wake();
                     break;
                 }
                 core::hint::spin_loop();
@@ -612,6 +704,10 @@ impl SchedulerInner {
             }
             if monotonic_ns() >= deadline
                 && matches!(self.tasks[sleep_idx].state, SchedProcState::SleepingUntilNs(_))
+                && !self.tasks[sleep_idx]
+                    .proc
+                    .task
+                    .is_task_or_thread_suspended(self.tasks[sleep_idx].tid)
             {
                 self.tasks[sleep_idx].state = SchedProcState::Running;
                 self.current_idx = sleep_idx;
@@ -666,8 +762,8 @@ fn preempt_page_fault_bridge(fault_va: u64, error_code: u64, cr3_phys: u64) -> b
     let Some(proc) = proc_opt else {
         return false;
     };
-    let handled = proc.task.vm.lock().handle_page_fault(fault_va, error_code);
-    handled
+    let ok = proc.task.vm.lock().handle_page_fault(fault_va, error_code);
+    ok
 }
 
 fn preempt_timer_bridge(ctx: &SavedRing3Context) -> PreemptDecision {
@@ -675,7 +771,9 @@ fn preempt_timer_bridge(ctx: &SavedRing3Context) -> PreemptDecision {
         pump_hw_network_io();
         let vfs_opt = CACHED_PREEMPT_ROOT_VFS.lock().as_ref().cloned();
         if let Some(vfs) = vfs_opt {
-            let _ = vfs.poll_console_serial_rx();
+            if vfs.poll_console_serial_rx() > 0 {
+                exit_reap::note_cross_proc_signal_posted();
+            }
         }
     }
     let mut g = GLOBAL_PREEMPT_SCHED.lock();

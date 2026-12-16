@@ -73,20 +73,18 @@ impl XnuSyscallRouter {
                 KernReturn::Success.code() as i64
             }
             MACH_TRAP_KERNELRPC_VM_PROTECT => {
-                let addr = frame.arg1_rsi;
-                let size = frame.arg2_rdx;
+                let (addr, size) = (frame.arg1_rsi, frame.arg2_rdx);
                 if size == 0 {
                     return KernReturn::Success.code() as i64;
                 }
                 let prot_raw = (frame.arg4_r8 as i32) & 0x07;
-                let Ok(prot) = VmProt::from_mach_prot(prot_raw) else {
-                    return KernReturn::InvalidArgument.code() as i64;
-                };
                 let start = addr & !0xFFFu64;
                 let end = (addr.saturating_add(size).saturating_add(0xFFF)) & !0xFFFu64;
                 let mut vm = proc.task.vm.lock();
-                let _ = vm.mprotect_region(start, (end - start) as usize, prot);
-                KernReturn::Success.code() as i64
+                match vm.mprotect_region_raw(start, (end - start) as usize, prot_raw) {
+                    Ok(()) => KernReturn::Success.code() as i64,
+                    Err(e) => e.code() as i64,
+                }
             }
             MACH_TRAP_KERNELRPC_VM_MAP => {
                 let addr_va = frame.arg1_rsi;
@@ -366,7 +364,7 @@ impl XnuSyscallRouter {
             }
             MACH_TRAP_THREAD_SELF => {
                 let gs = current_syscall_user_gs_base();
-                let p = if gs >= 0x1000 {
+                let mut p = if gs >= 0x1000 {
                     proc.task.vm.lock().read_user_bytes(gs + 0x18, 4).ok()
                         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                         .filter(|&kp| kp != 0)
@@ -375,6 +373,19 @@ impl XnuSyscallRouter {
                 } else {
                     proc.thread_self_port
                 };
+                if let Some(active_tid) = self.current_active_tid().filter(|&t| t != proc.main_tid()) {
+                    let mut ipc = proc.task.ipc.lock();
+                    let matches_tid = ipc.lookup_receive_or_send(p).ok().map_or(false, |port| {
+                        matches!(*port.kobject(), KernelObject::Thread { tid, .. } if tid == active_tid)
+                    });
+                    if !matches_tid {
+                        if let Ok(tp) = ipc.insert_send_right(IpcPort::new_kobject(
+                            KernelObject::Thread { tid: active_tid, pid: proc.pid },
+                        )) {
+                            p = tp;
+                        }
+                    }
+                }
                 let _ = proc.task.ipc.lock().mod_refs(p, 0, 1);
                 p.raw() as i64
             }

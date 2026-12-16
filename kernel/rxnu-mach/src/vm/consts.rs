@@ -9,4 +9,7 @@ pub const MAX_GLOBAL_PAGE_CACHE_FRAMES: usize = 65_536;
 /// Maximum already-cached 4 KiB pages installed eagerly into `TaskVmSpace` during a single `mmap` (`128 KiB`).
 pub const MAX_EAGER_PREFAULT_CACHED_PAGES: usize = 32;
 
+/// Clustered `#PF` demand-paging read-ahead window (`16` pages = `64 KiB`) for `VmaSource::LazyFile`.
+pub const FAULT_READAHEAD_CLUSTER_PAGES: usize = 16;
+
 pub const MAX_OOL_INPUT_BYTES: usize = 16 * 1024 * 1024;

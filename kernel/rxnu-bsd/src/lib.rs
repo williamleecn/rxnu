@@ -294,6 +294,7 @@ pub mod rxnu_centennial_consts;
 pub mod rlimit_ledger_consts;
 pub mod sandbox;
 pub mod sandbox_consts;
+pub mod sandbox_darwin24;
 pub mod sandbox_mac;
 pub mod sched;
 pub mod sdhci_mmc;

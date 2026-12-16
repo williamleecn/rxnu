@@ -101,6 +101,7 @@ pub enum NamedEntryBacking {
 pub struct MachNamedMemoryEntry {
     pub byte_len: usize,
     pub protection: i32,
+    pub data_offset: u16,
     pub backing: NamedEntryBacking,
 }
 
@@ -135,16 +136,19 @@ impl MachNamedMemoryEntry {
                     let pidx = cur / 4096;
                     let poff = cur & 0xFFF;
                     let chunk = (4096 - poff).min(take - done);
+                    let dst_chunk = &mut out[done..done + chunk];
                     if let Some(sim_vec) = sim_rw_pages {
                         if let Some(sp) = sim_vec.get(pidx) {
                             let g = sp.lock();
-                            out[done..done + chunk].copy_from_slice(&g[poff..poff + chunk]);
+                            dst_chunk.copy_from_slice(&g[poff..poff + chunk]);
                         }
                     } else if let Some(&pa) = phys_addrs.get(pidx) {
-                        let _ = rxnu_hal::mm::KERNEL_PMAP.copy_from_mapped_vaddr(
-                            rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa + (poff as u64),
-                            &mut out[done..done + chunk],
-                        );
+                        if rxnu_hal::mm::copy_from_phys(pa + (poff as u64), dst_chunk).is_err() {
+                            let _ = rxnu_hal::mm::KERNEL_PMAP.copy_from_mapped_vaddr(
+                                rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa + (poff as u64),
+                                dst_chunk,
+                            );
+                        }
                     }
                     done += chunk;
                 }

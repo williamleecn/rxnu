@@ -182,7 +182,11 @@ impl HidState {
         }
     }
 
-    fn try_coalesce_tail_move(&mut self, slot_bytes: &[u8; NX_EQ_ELEMENT_SIZE]) -> bool {
+    fn try_coalesce_tail_move(
+        &mut self,
+        slot_bytes: &[u8; NX_EQ_ELEMENT_SIZE],
+        force_coalesce: bool,
+    ) -> bool {
         let ev_type = u32::from_le_bytes([
             slot_bytes[NX_EQ_OFF_TYPE],
             slot_bytes[NX_EQ_OFF_TYPE + 1],
@@ -215,12 +219,14 @@ impl HidState {
         if used == 0 {
             return false;
         }
-        let moved_mask = self
-            .ev_globals
-            .read_u32(EV_GLOBALS_OFF_MOVED_MASK)
-            .unwrap_or(0);
-        if (moved_mask & (1u32 << ev_type)) == 0 && used < 8 {
-            return false;
+        if !force_coalesce {
+            let moved_mask = self
+                .ev_globals
+                .read_u32(EV_GLOBALS_OFF_MOVED_MASK)
+                .unwrap_or(0);
+            if (moved_mask & (1u32 << ev_type)) == 0 && used < 8 {
+                return false;
+            }
         }
         let prev_idx = (tail_idx + EV_GLOBALS_RING_CAPACITY - 1) % EV_GLOBALS_RING_CAPACITY;
         let prev_off = EV_GLOBALS_HEADER_SIZE + prev_idx * NX_EQ_ELEMENT_SIZE;
@@ -266,12 +272,16 @@ impl HidState {
         true
     }
 
-    pub(super) fn push_nx_raw_slot(&mut self, mut slot_bytes: [u8; NX_EQ_ELEMENT_SIZE]) {
+    pub(super) fn push_nx_raw_slot(&mut self, slot_bytes: [u8; NX_EQ_ELEMENT_SIZE]) {
         self.adopt_ring3_head();
-        if self.try_coalesce_tail_move(&slot_bytes) {
+        if self.try_coalesce_tail_move(&slot_bytes, false) {
             self.last_push_coalesced = true;
             return;
         }
+        self.push_nx_coalesce_fallback(slot_bytes);
+    }
+
+    fn push_nx_coalesce_fallback(&mut self, mut slot_bytes: [u8; NX_EQ_ELEMENT_SIZE]) {
         self.last_push_coalesced = false;
         let idx = (self.tail as usize) % EV_GLOBALS_RING_CAPACITY;
         let next_idx = ((idx + 1) % EV_GLOBALS_RING_CAPACITY) as i32;
@@ -293,31 +303,16 @@ impl HidState {
     }
 
     /// Enqueues a pointer motion event (`NX_MOUSEMOVED` / `NX_LMOUSEDRAGGED` / `NX_RMOUSEDRAGGED`),
-    /// coalescing in-place into the unread tail slot when the previous unread event is an identical
-    /// pointer motion type so fast mouse sweeps never accumulate stale rubber-banding lag.
+    /// coalescing via `try_coalesce_tail_move` (`prev_sema == 0`, `(dx, dy)` delta accumulation,
+    /// `e_num += 1`, and `flags` match) or falling back to a fresh ring slot.
     pub(super) fn push_nx_move_coalesced(&mut self, rec: NxEventRecord) {
         self.adopt_ring3_head();
-        if self.head != self.tail {
-            let prev_idx =
-                ((self.tail as usize) + EV_GLOBALS_RING_CAPACITY - 1) % EV_GLOBALS_RING_CAPACITY;
-            let off = EV_GLOBALS_HEADER_SIZE + prev_idx * NX_EQ_ELEMENT_SIZE;
-            if let Some(prev_type) = self.ev_globals.read_u32(off + NX_EQ_OFF_TYPE) {
-                if prev_type == rec.ev_type {
-                    let next_idx = ((prev_idx + 1) % EV_GLOBALS_RING_CAPACITY) as i32;
-                    let mut slot_bytes = rec.encode();
-                    slot_bytes[NX_EQ_OFF_NEXT..NX_EQ_OFF_NEXT + 4]
-                        .copy_from_slice(&next_idx.to_le_bytes());
-                    slot_bytes[NX_EQ_OFF_SEMA..NX_EQ_OFF_SEMA + 4]
-                        .copy_from_slice(&0i32.to_le_bytes());
-                    self.ev_globals.write_bytes(off, &slot_bytes);
-                    self.last_push_coalesced = false;
-                    self.total_enqueued = self.total_enqueued.saturating_add(1);
-                    self.sync_header();
-                    return;
-                }
-            }
+        let slot_bytes = rec.encode();
+        if self.try_coalesce_tail_move(&slot_bytes, true) {
+            self.last_push_coalesced = true;
+            return;
         }
-        self.push_nx_raw_slot(rec.encode());
+        self.push_nx_coalesce_fallback(slot_bytes);
     }
 
     pub(super) fn pop_nx_event(&mut self) -> Option<NxEventRecord> {

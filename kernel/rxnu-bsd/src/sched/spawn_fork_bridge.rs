@@ -86,6 +86,7 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
                             t.state = SchedProcState::Exited(0);
                         }
                     }
+                    sched.note_has_exited_tasks();
                     sched.tasks[cur].is_main_thread = true;
                     sched.tasks[cur].ctx = new_ctx;
                     let _ = sched.pump_all_workqueues();
@@ -111,7 +112,7 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
     }
     let child_pid = proc.vfs.alloc_child_pid();
     proc.vfs.rlimit_ledger.inherit_on_fork(proc.pid, child_pid);
-    let child = if is_iso_cr3 {
+    let child_proc = if is_iso_cr3 {
         match BsdProcess::spawn_isolated_cr3_with_ppid(child_pid, proc.pid, cur_euid, Arc::clone(&proc.vfs)) {
             Ok(c) => c,
             Err(e) => return SyscallAction::ReturnBsdError(e.code()),
@@ -119,36 +120,37 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
     } else {
         BsdProcess::spawn_new_with_ppid(child_pid, proc.pid, cur_euid, Arc::clone(&proc.vfs), use_hw_pmap)
     };
-    crate::sandbox::inherit_sandbox_to_child(&proc, &child);
+    proc.vfs.coalition_persona.inherit_on_fork(proc.pid, child_proc.pid);
+    crate::sandbox::inherit_sandbox_to_child(&proc, &child_proc);
 
-    child.umask.store(proc.current_umask(), Ordering::Release);
+    child_proc.umask.store(proc.current_umask(), Ordering::Release);
     let fd_res: crate::errno::BsdResult<()> = (|| {
         if let Some(ref d24_desc) = spawn_desc {
-            *child.fds.lock() = proc.fds.lock().clone_all_for_posix_spawn();
-            child.fds.lock().set_owner_pid(child.pid);
-            *child.cwd.lock() = proc.cwd.lock().clone();
+            *child_proc.fds.lock() = proc.fds.lock().clone_all_for_posix_spawn();
+            child_proc.fds.lock().set_owner_pid(child_proc.pid);
+            *child_proc.cwd.lock() = proc.cwd.lock().clone();
             crate::macos_cli_clang_git::apply_darwin24_posix_spawn_to_child(
-                &proc, &child, d24_desc, proc.current_umask(),
+                &proc, &child_proc, d24_desc, proc.current_umask(),
             )?;
         } else if raw_rdx > 0 && raw_rdx < 256 {
             let inherited = proc.fds.lock().clone_fd_entry(raw_rdx as i32)?;
-            child.fds.lock().install_inherited_fd(1, inherited)?;
+            child_proc.fds.lock().install_inherited_fd(1, inherited)?;
         } else {
-            child.fds.lock().close_cloexec_on_exec();
+            child_proc.fds.lock().close_cloexec_on_exec();
         }
         Ok(())
     })();
     if let Err(e) = fd_res {
         return SyscallAction::ReturnBsdError(e.code());
     }
-    let launch = match child.execve_from_vfs(&exec_path, &argv_refs, &envp_refs) {
+    let launch = match child_proc.execve_from_vfs(&exec_path, &argv_refs, &envp_refs) {
         Ok(l) => l,
         Err(e) => return SyscallAction::ReturnBsdError(e.code()),
     };
     if (spawn_flags & crate::macos_cli_clang_git_consts::POSIX_SPAWN_START_SUSPENDED) != 0 {
-        child.task.set_suspended(true);
+        child_proc.task.set_suspended(true);
     }
-    router.mig_server_ref().register_task(&child.task);
+    router.mig_server_ref().register_task(&child_proc.task);
 
     if pid_out_uptr != 0
         && proc.task.vm.lock().write_user_bytes(pid_out_uptr, &(child_pid as i32).to_le_bytes()).is_err()
@@ -157,14 +159,14 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
     }
 
     let mut child_ctx = SavedRing3Context::new_entry(
-        launch.entry_rip, launch.initial_user_rsp, launch.mh_execute_header_vaddr, child.cr3_phys(),
+        launch.entry_rip, launch.initial_user_rsp, launch.mh_execute_header_vaddr, child_proc.cr3_phys(),
     );
     child_ctx.rflags |= 0x200;
     let child_tid = ((child_pid as u64) << 16) | 1;
     if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
         sched.stats.spawned_children += 1;
         sched.tasks.push(ScheduledProcess {
-            proc: child,
+            proc: child_proc,
             tid: child_tid,
             is_main_thread: true,
             ctx: child_ctx,

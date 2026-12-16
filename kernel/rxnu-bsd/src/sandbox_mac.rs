@@ -7,8 +7,11 @@ use crate::proc::BsdProcess;
 use crate::sandbox::{
     apply_sandbox_state_to_process, canonicalize_seatbelt_path, check_posix_spawn_allowed,
     check_proc_op, compile_named_seatbelt_profile, compile_sbpl_profile, global_sandbox,
-    issue_sandbox_extension_token, parse_op_token, verify_sandbox_extension_token,
-    ConsumedExtension, SandboxOpKind,
+    issue_sandbox_extension_token, parse_op_token, resolve_container_path_for_pid,
+    verify_sandbox_extension_token, ConsumedExtension, SandboxOpKind,
+};
+use crate::sandbox_darwin24::{
+    apply_darwin24_compiled_bytecode, evaluate_darwin24_sandbox_selector,
 };
 use crate::sandbox_consts::*;
 use crate::syscall::consts::*;
@@ -250,7 +253,7 @@ pub fn evaluate_sandbox_mac_syscall(
 ) -> BsdResult<i64> {
     match call {
         SANDBOX_SYSCALL_APPLY => {
-            if is_basesystem_unrestricted_daemon(proc) || arg_uptr < 0x1000 {
+            if arg_uptr < 0x1000 {
                 return Ok(0);
             }
             let Ok(raw) = proc.task.vm.lock().read_user_bytes(arg_uptr, 24) else {
@@ -260,6 +263,12 @@ pub fn evaluate_sandbox_mac_syscall(
             let data_ptr = u64::from_le_bytes(raw[8..16].try_into().unwrap());
             let data_len = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
 
+            if builtin_ptr >= 0x1000 && data_ptr > 0 {
+                return apply_darwin24_compiled_bytecode(proc, arg_uptr, builtin_ptr, data_ptr);
+            }
+            if is_basesystem_unrestricted_daemon(proc) {
+                return Ok(0);
+            }
             if builtin_ptr >= 0x1000 && data_ptr == 0 && data_len == 0 {
                 if let Ok(name) = proc.task.vm.lock().read_user_cstring(builtin_ptr, 128) {
                     if let Some(compiled) = compile_named_seatbelt_profile(&name) {
@@ -482,15 +491,7 @@ pub fn evaluate_sandbox_mac_syscall(
             } else {
                 target_pid as u32
             };
-            let cpath = if eff_pid == proc.pid {
-                proc.sandbox.lock().container_path.clone()
-            } else {
-                global_sandbox()
-                    .pid_table
-                    .lock()
-                    .get(&eff_pid)
-                    .and_then(|s| s.container_path.clone())
-            };
+            let cpath = resolve_container_path_for_pid(proc, eff_pid);
             let Some(cp) = cpath else {
                 return Err(Errno::Enoent);
             };
@@ -552,7 +553,7 @@ pub fn evaluate_sandbox_mac_syscall(
                 .map_err(Errno::from_kern_return)?;
             Ok(0)
         }
-        SANDBOX_SYSCALL_NOTE | _ => Ok(0),
+        other => evaluate_darwin24_sandbox_selector(proc, other, arg_uptr),
     }
 }
 

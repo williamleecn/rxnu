@@ -245,6 +245,15 @@ impl RamFs {
                 Some(Ok((ai[..take].to_vec(), take as i64)))
             }
 
+            PROC_PIDPLATFORMINFO => {
+                if buffersize == 0 {
+                    return Some(Ok((Vec::new(), 4)));
+                }
+                let bytes = DARWIN_PLATFORM_MACOS.to_le_bytes();
+                let take = bytes.len().min(buffersize);
+                Some(Ok((bytes[..take].to_vec(), take as i64)))
+            }
+
             _ => {
                 let _ = (uid, gid);
                 None

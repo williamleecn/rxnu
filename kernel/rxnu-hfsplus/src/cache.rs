@@ -1,5 +1,6 @@
-//! Stage M36 (`v6.1.0`) & Stage M46 (`v8.1.0`) — Bounded Zero-Copy Block, B-Tree Node,
-//! Positive/Negative Dentry, Dual-Mode Path, Directory `readdir`, and `256 MiB` `decmpfs` Decompression Caches.
+//! Stage M36 (`v6.1.0`), Stage M46 (`v8.1.0`) & Wave 12 — Bounded Zero-Copy Block, B-Tree Node,
+//! Positive/Negative Dentry, Dual-Mode Path, Directory `readdir`, Full-File `decmpfs`, and
+//! `64 MiB` True-LRU `64 KiB`-Chunk `DecmpfsChunkLruCache` Decompression Caches.
 //!
 //! Eliminates `O(K^2)` UTF-16BE B-Tree traversals, repeated directory leaf scans, and redundant
 //! software LZVN/zlib `com.apple.decmpfs` decompressions across `fork + execve` dylib loading:
@@ -8,11 +9,11 @@
 //! 3. `DentryLruCache`: `(parent_cnid, component) -> Option<(String, HfsNodeInfo)>` (positive & negative).
 //! 4. `PathLruCache`: `(follow_leaf, path) -> Option<(String, HfsNodeInfo)>` (positive & negative for both modes!).
 //! 5. `DirLruCache`: `dir_cnid -> Arc<[HfsDirEntry]>` (`1,024` decoded directories).
-//! 6. `DecmpfsLruCache`: `file_cnid -> Arc<[u8]>` (byte-budgeted `256 MiB` decompressed dylib/binary cache).
+//! 6. `DecmpfsLruCache`: `file_cnid -> Arc<[u8]>` + embedded `DecmpfsChunkLruCache` (`(cnid, chunk_idx) -> Arc<[u8]>`).
 
 use crate::consts::{
     BLOCK_CACHE_CAPACITY, BTREE_NODE_CACHE_CAPACITY, DECMPFS_CACHE_MAX_BYTES,
-    DENTRY_CACHE_CAPACITY, DIR_CACHE_CAPACITY, PATH_CACHE_CAPACITY,
+    DECMPFS_CHUNK_CACHE_MAX_BYTES, DENTRY_CACHE_CAPACITY, DIR_CACHE_CAPACITY, PATH_CACHE_CAPACITY,
 };
 use crate::{HfsDirEntry, HfsNodeInfo};
 use alloc::collections::{BTreeMap, VecDeque};
@@ -200,12 +201,102 @@ impl DirLruCache {
     }
 }
 
+/// Byte-budgeted (`64 MiB`) `O(log N)` true-LRU `decmpfs` `64 KiB`-chunk cache keyed by `(cnid, chunk_idx)`.
+pub struct DecmpfsChunkLruCache {
+    chunks: BTreeMap<(u32, u32), (u64, Arc<[u8]>)>,
+    lru_order: BTreeMap<u64, (u32, u32)>,
+    next_stamp: u64,
+    max_bytes: usize,
+    total_bytes: usize,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+}
+
+impl Default for DecmpfsChunkLruCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecmpfsChunkLruCache {
+    pub fn new() -> Self {
+        Self::with_max_bytes(DECMPFS_CHUNK_CACHE_MAX_BYTES)
+    }
+
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            chunks: BTreeMap::new(),
+            lru_order: BTreeMap::new(),
+            next_stamp: 0,
+            max_bytes,
+            total_bytes: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    #[inline]
+    pub fn stats(&self) -> (usize, usize, u64, u64) {
+        (self.chunks.len(), self.total_bytes, self.hits, self.misses)
+    }
+
+    #[inline]
+    pub fn get(&mut self, key: (u32, u32)) -> Option<Arc<[u8]>> {
+        if let Some((stamp_ref, data_ref)) = self.chunks.get_mut(&key) {
+            self.hits += 1;
+            let data = Arc::clone(data_ref);
+            let old_stamp = *stamp_ref;
+            self.next_stamp += 1;
+            let fresh_stamp = self.next_stamp;
+            self.lru_order.remove(&old_stamp);
+            *stamp_ref = fresh_stamp;
+            self.lru_order.insert(fresh_stamp, key);
+            Some(data)
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: (u32, u32), data: Arc<[u8]>) {
+        if let Some((stamp_ref, _)) = self.chunks.get_mut(&key) {
+            let old_stamp = *stamp_ref;
+            self.next_stamp += 1;
+            let fresh_stamp = self.next_stamp;
+            self.lru_order.remove(&old_stamp);
+            *stamp_ref = fresh_stamp;
+            self.lru_order.insert(fresh_stamp, key);
+            return;
+        }
+        self.misses += 1;
+        let sz = data.len();
+        if sz > self.max_bytes {
+            return;
+        }
+        while self.total_bytes.saturating_add(sz) > self.max_bytes {
+            let Some((&oldest_stamp, &evict_key)) = self.lru_order.iter().next() else {
+                self.total_bytes = 0;
+                break;
+            };
+            self.lru_order.remove(&oldest_stamp);
+            if let Some((_, old)) = self.chunks.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        self.next_stamp += 1;
+        let stamp = self.next_stamp;
+        self.total_bytes = self.total_bytes.saturating_add(sz);
+        self.lru_order.insert(stamp, key);
+        self.chunks.insert(key, (stamp, data));
+    }
+}
+
 pub(crate) struct DecmpfsLruCache {
     order: VecDeque<u32>,
     files: BTreeMap<u32, Arc<[u8]>>,
     total_bytes: usize,
     pub(crate) hits: u64,
     pub(crate) misses: u64,
+    pub(crate) chunks: DecmpfsChunkLruCache,
 }
 
 impl DecmpfsLruCache {
@@ -216,6 +307,7 @@ impl DecmpfsLruCache {
             total_bytes: 0,
             hits: 0,
             misses: 0,
+            chunks: DecmpfsChunkLruCache::new(),
         }
     }
 

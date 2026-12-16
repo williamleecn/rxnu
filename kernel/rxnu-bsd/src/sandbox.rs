@@ -1,15 +1,16 @@
-//! Stage M50 (`v9.0.0` GA) — 100% `#![forbid(unsafe_code)]` Darwin Seatbelt `Sandbox` Mandatory
-//! Access Control (`MACF`) Policy Compiler & Evaluator, Firmlink-Aware Path Canonicalization, and
-//! HMAC-Authenticated Sandbox Extensions (`rxnu-sbx-v1:<class>:<target>:<mac>`).
+//! Stage M50 (`v9.0.0` GA) & Wave 12 (`v47.0.0` GA) — 100% `#![forbid(unsafe_code)]` Darwin
+//! Seatbelt `Sandbox` Mandatory Access Control (`MACF`) Policy Compiler & Evaluator, Firmlink-Aware
+//! Path Canonicalization, Signing-ID Container Registry, and HMAC-Authenticated Sandbox Extensions.
 
 pub use crate::sandbox_consts::*;
+pub use crate::sandbox_darwin24::*;
 pub use crate::sandbox_mac::*;
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
 use crate::vfs::resolve_cwd_path;
 use crate::vfs::xattr_firmlink::translate_data_firmlink_to_canonical;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -78,6 +79,9 @@ pub(crate) struct GlobalSandboxTelemetry {
     pub(crate) extensions_consumed: AtomicU64,
     pub(crate) asp_assessments: AtomicU64,
     pub(crate) pid_table: IrqSpinLock<BTreeMap<u32, SandboxProcessState>>,
+    pub(crate) pid_signing_ids: IrqSpinLock<BTreeMap<u32, String>>,
+    pub(crate) signing_id_containers: IrqSpinLock<BTreeMap<String, String>>,
+    pub(crate) protected_app_containers: IrqSpinLock<BTreeSet<String>>,
 }
 
 static GLOBAL_SANDBOX: IrqSpinLock<Option<Arc<GlobalSandboxTelemetry>>> = IrqSpinLock::new(None);
@@ -95,9 +99,63 @@ pub(crate) fn global_sandbox() -> Arc<GlobalSandboxTelemetry> {
         extensions_consumed: AtomicU64::new(0),
         asp_assessments: AtomicU64::new(0),
         pid_table: IrqSpinLock::new(BTreeMap::new()),
+        pid_signing_ids: IrqSpinLock::new(BTreeMap::new()),
+        signing_id_containers: IrqSpinLock::new(BTreeMap::new()),
+        protected_app_containers: IrqSpinLock::new(BTreeSet::new()),
     });
     *g = Some(Arc::clone(&created));
     created
+}
+
+pub fn clear_sandbox_pid_entry(pid: u32) {
+    let existing_opt = { GLOBAL_SANDBOX.lock().as_ref().cloned() };
+    if let Some(existing) = existing_opt {
+        existing.pid_table.lock().remove(&pid);
+        existing.pid_signing_ids.lock().remove(&pid);
+    }
+}
+
+pub fn register_sandbox_pid_signing_id(pid: u32, signing_id: &str) {
+    let g = global_sandbox();
+    if signing_id.is_empty() {
+        g.pid_signing_ids.lock().remove(&pid);
+    } else {
+        g.pid_signing_ids
+            .lock()
+            .insert(pid, String::from(signing_id));
+    }
+}
+
+pub fn resolve_container_path_for_pid(proc: &BsdProcess, eff_pid: u32) -> Option<String> {
+    if eff_pid == proc.pid {
+        let local_cp = { proc.sandbox.lock().container_path.clone() };
+        if local_cp.is_some() {
+            return local_cp;
+        }
+    }
+    let g = global_sandbox();
+    let tbl_cp = {
+        g.pid_table
+            .lock()
+            .get(&eff_pid)
+            .and_then(|s| s.container_path.clone())
+    };
+    if tbl_cp.is_some() {
+        return tbl_cp;
+    }
+    let sid = if eff_pid == proc.pid {
+        let local_id = proc.code_sig.lock().identity.clone();
+        if !local_id.is_empty() {
+            Some(local_id)
+        } else {
+            g.pid_signing_ids.lock().get(&eff_pid).cloned()
+        }
+    } else {
+        g.pid_signing_ids.lock().get(&eff_pid).cloned()
+    };
+    let sid = sid.filter(|s| !s.is_empty())?;
+    let found = g.signing_id_containers.lock().get(&sid).cloned();
+    found
 }
 
 pub fn sandbox_telemetry_summary() -> String {
@@ -169,6 +227,28 @@ pub fn issue_sandbox_extension_token(ext_class: &str, raw_target: &str) -> Resul
     Ok(format!("rxnu-sbx-v1:{}:{}:{}", ext_class, canon_target, mac))
 }
 
+pub fn issue_darwin24_sandbox_extension_token(
+    ext_class: &str,
+    raw_target: &str,
+) -> Result<String, Errno> {
+    if ext_class.is_empty() {
+        return Err(Errno::Einval);
+    }
+    let safe_cls = ext_class.replace(':', "%3A");
+    let canon_target = if raw_target.is_empty() {
+        String::from("*")
+    } else if raw_target.starts_with('/') {
+        canonicalize_seatbelt_path(raw_target).replace(':', "%3A")
+    } else {
+        raw_target.replace(':', "%3A")
+    };
+    let mac = compute_extension_mac_hex(&safe_cls, &canon_target);
+    global_sandbox()
+        .extensions_issued
+        .fetch_add(1, Ordering::Relaxed);
+    Ok(format!("rxnu-sbx-v1:{}:{}:{}", safe_cls, canon_target, mac))
+}
+
 pub fn verify_sandbox_extension_token(token: &str) -> Result<(String, String), Errno> {
     let mut parts = token.split(':');
     let Some(magic) = parts.next() else {
@@ -190,7 +270,17 @@ pub fn verify_sandbox_extension_token(token: &str) -> Result<(String, String), E
     if sig != expected {
         return Err(Errno::Eperm);
     }
-    Ok((String::from(cls), String::from(target)))
+    Ok((cls.replace("%3A", ":"), target.replace("%3A", ":")))
+}
+
+pub fn consume_darwin24_sandbox_extension_token(token: &str) -> Result<(String, String), Errno> {
+    if token.is_empty() {
+        return Err(Errno::Einval);
+    }
+    if token.starts_with("rxnu-sbx-v1:") {
+        return verify_sandbox_extension_token(token);
+    }
+    Ok((String::from(SANDBOX_CONTAINER_EXT_CLASS), String::from(token)))
 }
 
 fn add_safe_console_write_exceptions(rules: &mut Vec<SandboxRule>) {
@@ -410,7 +500,10 @@ pub fn compile_sbpl_profile(sbpl: &str) -> Result<SandboxProcessState, Errno> {
         if inner.starts_with("import") || inner.starts_with("debug") {
             continue;
         }
-        let head_tok = inner.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+        let head_tok = inner
+            .split(|c: char| c.is_whitespace() || c == '(')
+            .next()
+            .unwrap_or("");
         if matches!(
             head_tok,
             "define"
@@ -664,11 +757,20 @@ pub(crate) fn check_proc_op(
     }
 }
 
-pub fn apply_sandbox_state_to_process(proc: &BsdProcess, state: SandboxProcessState) {
+pub fn apply_sandbox_state_to_process(proc: &BsdProcess, mut state: SandboxProcessState) {
+    let g = global_sandbox();
+    if state.container_path.is_none() {
+        let local_cp = { proc.sandbox.lock().container_path.clone() };
+        state.container_path = local_cp.or_else(|| {
+            g.pid_table
+                .lock()
+                .get(&proc.pid)
+                .and_then(|s| s.container_path.clone())
+        });
+    }
     let is_act = state.active;
     *proc.sandbox.lock() = state.clone();
     proc.set_sandboxed(is_act);
-    let g = global_sandbox();
     if is_act {
         g.profiles_applied.fetch_add(1, Ordering::Relaxed);
         g.pid_table.lock().insert(proc.pid, state);
@@ -696,12 +798,16 @@ pub fn check_posix_spawn_allowed(parent: &BsdProcess, exec_path: &str) -> BsdRes
 }
 
 pub fn inherit_sandbox_to_child(parent: &BsdProcess, child: &BsdProcess) {
+    let sid = parent.code_sig.lock().identity.clone();
+    register_sandbox_pid_signing_id(child.pid, &sid);
     if parent.is_sandboxed() {
         let mut cloned = parent.sandbox.lock().clone();
         cloned.pending_initial_exec = false;
         *child.sandbox.lock() = cloned.clone();
         child.set_sandboxed(true);
         global_sandbox().pid_table.lock().insert(child.pid, cloned);
+    } else {
+        global_sandbox().pid_table.lock().remove(&child.pid);
     }
 }
 

@@ -310,6 +310,48 @@ impl KauthAclExtSubsystem {
         removed
     }
 
+    /// Relocates extended security attributes for `old_norm` and all `old_norm/...` descendants to `new_norm`.
+    pub fn relocate_path_prefix(&self, old_norm: &str, new_norm: &str) {
+        let (old_key, new_key) = (canonical_sec_key(old_norm), canonical_sec_key(new_norm));
+        if old_key.is_empty() || new_key.is_empty() || old_key == new_key {
+            return;
+        }
+        let old_prefix = format!("{}/", old_key);
+        let new_prefix = format!("{}/", new_key);
+        let mut map = self.entries.write();
+        if map.is_empty() {
+            return;
+        }
+        let stale: Vec<String> = map
+            .keys()
+            .filter(|k| *k == &new_key || k.starts_with(&new_prefix))
+            .cloned()
+            .collect();
+        for k in stale {
+            map.remove(&k);
+        }
+        let moved: Vec<String> = map
+            .keys()
+            .filter(|k| *k == &old_key || k.starts_with(&old_prefix))
+            .cloned()
+            .collect();
+        if moved.is_empty() {
+            self.refresh_acl_node_count(&map);
+            return;
+        }
+        for k in moved {
+            if let Some(val) = map.remove(&k) {
+                let dst = if k == old_key {
+                    new_key.clone()
+                } else {
+                    format!("{}{}", new_prefix, &k[old_prefix.len()..])
+                };
+                map.insert(dst, val);
+            }
+        }
+        self.refresh_acl_node_count(&map);
+    }
+
     /// Strictly evaluates Darwin XNU Kauth + POSIX file access authorization on `path`.
     pub fn evaluate_access(
         &self,

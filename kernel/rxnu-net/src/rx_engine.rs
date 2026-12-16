@@ -192,6 +192,8 @@ impl NetStack {
         sb.local = Some(addr_b);
         sb.remote = Some(addr_a);
         if eff_type == SOCK_STREAM {
+            sa.cwnd = 65_535;
+            sb.cwnd = 65_535;
             sa.tcp_state = TcpState::Established;
             sb.tcp_state = TcpState::Established;
             sa.rcv_nxt = sb.snd_nxt;
@@ -280,6 +282,9 @@ impl NetStack {
             let la = sock.local.unwrap();
             let seq = sock.snd_nxt;
             if st == SOCK_STREAM {
+                if dst.ip[0] == 127 && sock.owner_pid != 0 {
+                    sock.cwnd = 65_535;
+                }
                 sock.tcp_state = TcpState::SynSent;
                 sock.snd_nxt = sock.snd_nxt.wrapping_add(1);
             }
@@ -351,20 +356,33 @@ impl NetStack {
         Ok((peer_sid, remote))
     }
 
+    #[inline]
     pub fn sendto(
         &self,
         sid: u32,
         payload: &[u8],
         dst_override: Option<SockAddrIn>,
     ) -> Result<usize, NetError> {
+        self.sendto_with_cmsg(sid, payload, dst_override, false)
+            .map(|(n, _)| n)
+    }
+
+    pub fn sendto_with_cmsg(
+        &self,
+        id: SocketId,
+        payload: &[u8],
+        dst_override: Option<SockAddrIn>,
+        has_cmsg: bool,
+    ) -> Result<(usize, Option<SocketId>), NetError> {
         const MAX_TCP_WIRE_CHUNK: usize = 1400;
         let special_kind = {
             let g = self.inner.lock();
-            let sock = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
-            sock.proto_kind
+            g.sockets.get(&id).ok_or(NetError::BadDescriptor)?.proto_kind
         };
         if special_kind != SocketProtoKind::TcpOrUdp {
-            return self.handle_special_sendto(sid, special_kind, payload, dst_override);
+            return self
+                .handle_special_sendto(id, special_kind, payload, dst_override)
+                .map(|n| (n, None));
         }
         let mut g = self.inner.lock();
         g.clock_us += 500;
@@ -373,14 +391,10 @@ impl NetStack {
         let def_ip = g.local_ip;
 
         let (sock_type, mut local_addr, dst_addr, mut seq, ack, rcv_wnd, rto_us, send_len) = {
-            let sock = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
+            let sock = g.sockets.get_mut(&id).ok_or(NetError::BadDescriptor)?;
             let dst = dst_override.or(sock.remote).ok_or(NetError::NotConnected)?;
             if sock.local.is_none() {
-                let ip = if dst.ip[0] == 127 {
-                    [127, 0, 0, 1]
-                } else {
-                    def_ip
-                };
+                let ip = if dst.ip[0] == 127 { [127, 0, 0, 1] } else { def_ip };
                 sock.local = Some(SockAddrIn { ip, port: eph });
             }
             let la = sock.local.unwrap();
@@ -404,16 +418,7 @@ impl NetStack {
             if sock.sock_type == SOCK_STREAM {
                 sock.snd_nxt = sock.snd_nxt.wrapping_add(actual_len as u32);
             }
-            (
-                sock.sock_type,
-                la,
-                dst,
-                sq,
-                sock.rcv_nxt,
-                sock.rcv_wnd,
-                sock.rto_us,
-                actual_len,
-            )
+            (sock.sock_type, la, dst, sq, sock.rcv_nxt, sock.rcv_wnd, sock.rto_us, actual_len)
         };
         if local_addr.port == eph {
             g.ephemeral_port = g.ephemeral_port.wrapping_add(1);
@@ -423,50 +428,30 @@ impl NetStack {
         }
 
         if sock_type == SOCK_DGRAM {
-            let udp = build_udp_segment(
-                local_addr.ip,
-                dst_addr.ip,
-                local_addr.port,
-                dst_addr.port,
-                payload,
-            );
+            let udp = build_udp_segment(local_addr.ip, dst_addr.ip, local_addr.port, dst_addr.port, payload);
             Self::route_ipv4_locked(&self.pf, &mut g, local_addr.ip, dst_addr.ip, IPPROTO_UDP, &udp)?;
-            return Ok(payload.len());
+            let psid = Self::resolve_and_record_cmsg_locked(&mut g, id, true, local_addr, dst_addr, payload.len(), has_cmsg);
+            return Ok((payload.len(), psid));
         }
 
         if send_len == 0 {
             let tcp = build_tcp_segment(
-                local_addr.ip,
-                dst_addr.ip,
-                local_addr.port,
-                dst_addr.port,
-                seq,
-                ack,
-                TCP_PSH | TCP_ACK,
-                rcv_wnd,
-                &[],
+                local_addr.ip, dst_addr.ip, local_addr.port, dst_addr.port, seq, ack, TCP_PSH | TCP_ACK, rcv_wnd, &[],
             );
             if g.drop_next_tx_once {
                 g.drop_next_tx_once = false;
             } else {
                 Self::route_ipv4_locked(&self.pf, &mut g, local_addr.ip, dst_addr.ip, IPPROTO_TCP, &tcp)?;
             }
-            return Ok(0);
+            let psid = Self::resolve_and_record_cmsg_locked(&mut g, id, false, local_addr, dst_addr, 0, has_cmsg);
+            return Ok((0, psid));
         }
 
         for chunk in payload[..send_len].chunks(MAX_TCP_WIRE_CHUNK) {
             let tcp = build_tcp_segment(
-                local_addr.ip,
-                dst_addr.ip,
-                local_addr.port,
-                dst_addr.port,
-                seq,
-                ack,
-                TCP_PSH | TCP_ACK,
-                rcv_wnd,
-                chunk,
+                local_addr.ip, dst_addr.ip, local_addr.port, dst_addr.port, seq, ack, TCP_PSH | TCP_ACK, rcv_wnd, chunk,
             );
-            if let Some(sock) = g.sockets.get_mut(&sid) {
+            if let Some(sock) = g.sockets.get_mut(&id) {
                 sock.unacked_queue.push_back(UnackedTcpSegment {
                     seq_end: seq.wrapping_add(chunk.len() as u32),
                     sent_ts_us: now_us,
@@ -483,7 +468,8 @@ impl NetStack {
                 Self::route_ipv4_locked(&self.pf, &mut g, local_addr.ip, dst_addr.ip, IPPROTO_TCP, &tcp)?;
             }
         }
-        Ok(send_len)
+        let psid = Self::resolve_and_record_cmsg_locked(&mut g, id, false, local_addr, dst_addr, send_len, has_cmsg);
+        Ok((send_len, psid))
     }
 
     pub fn recvfrom(
@@ -495,6 +481,7 @@ impl NetStack {
         let sock = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
         if sock.sock_type == SOCK_DGRAM {
             let (peer, dgram) = sock.rx_dgrams.pop_front().ok_or(NetError::WouldBlock)?;
+            sock.rx_dgrams_popped = sock.rx_dgrams_popped.saturating_add(1);
             let n = dgram.len().min(dst.len());
             dst[..n].copy_from_slice(&dgram[..n]);
             Ok((n, Some(peer)))
@@ -510,21 +497,25 @@ impl NetStack {
             for slot in dst.iter_mut().take(n) {
                 *slot = sock.rx_stream.pop_front().unwrap();
             }
+            sock.rx_stream_read_total = sock.rx_stream_read_total.saturating_add(n as u64);
+            let cur_off = sock.rx_stream_read_total;
+            while sock.rx_cmsg_records.front().is_some_and(|&(st, ln)| {
+                (ln == 0 && st < cur_off) || (ln > 0 && st.saturating_add(ln as u64) <= cur_off)
+            }) {
+                sock.rx_cmsg_records.pop_front();
+            }
             sock.update_rcv_wnd();
             let new_wnd = sock.rcv_wnd;
             let remote = sock.remote;
-            let win_update = if prev_wnd < 16384
-                && new_wnd >= 32768
-                && sock.tcp_state == TcpState::Established
-            {
+            let win_update = if sock.tcp_state == TcpState::Established {
                 match (sock.local, sock.remote) {
-                    (Some(la), Some(ra)) if ra.ip[0] != 127 => Some((
-                        la,
-                        ra,
-                        sock.snd_nxt,
-                        sock.rcv_nxt,
-                        new_wnd,
-                    )),
+                    (Some(la), Some(ra))
+                        if (prev_wnd < 16384 && new_wnd >= 32768)
+                            || (prev_wnd == 0 && new_wnd > 0)
+                            || (ra.ip[0] == 127 && new_wnd > prev_wnd) =>
+                    {
+                        Some((la, ra, sock.snd_nxt, sock.rcv_nxt, new_wnd))
+                    }
                     _ => None,
                 }
             } else {
@@ -588,7 +579,7 @@ impl NetStack {
             return (0, false);
         };
         if sock.sock_type == SOCK_DGRAM {
-            let r = sock.rx_dgrams.front().map(|(_, b)| b.len()).unwrap_or(0);
+            let r = sock.rx_dgrams.front().map(|(_, b)| b.len().max(1)).unwrap_or(0);
             (r, true)
         } else if sock.tcp_state == TcpState::Listen {
             (sock.accept_queue.len(), false)
@@ -598,6 +589,12 @@ impl NetStack {
             }
             let r = if !sock.rx_stream.is_empty() {
                 sock.rx_stream.len()
+            } else if sock
+                .rx_cmsg_records
+                .front()
+                .is_some_and(|&(st, ln)| st <= sock.rx_stream_read_total && ln == 0)
+            {
+                1
             } else {
                 usize::from(sock.eof)
             };
@@ -704,6 +701,7 @@ impl NetStack {
                         if let Some(la) = sock.local {
                             if la.port == dport && (la.ip == dst_ip || la.ip == [0, 0, 0, 0] || la.ip == [127, 0, 0, 1]) {
                                 sock.rx_dgrams.push_back((src_sa, l4[8..ulen].to_vec()));
+                                sock.rx_dgrams_pushed = sock.rx_dgrams_pushed.saturating_add(1);
                                 break;
                             }
                         }
@@ -895,22 +893,35 @@ impl NetStack {
                 }
 
                 if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
-                    let has_listener = g.sockets.values().any(|s| {
-                        s.sock_type == SOCK_STREAM
-                            && s.tcp_state == TcpState::Listen
-                            && s.local.is_some_and(|la| {
-                                la.port == dport
-                                    && (la.ip == dst_ip
-                                        || la.ip == [0, 0, 0, 0]
-                                        || s.bound_wildcard)
-                            })
-                    });
-                    if has_listener {
+                    let listener_meta = g
+                        .sockets
+                        .values()
+                        .find(|s| {
+                            s.sock_type == SOCK_STREAM
+                                && s.tcp_state == TcpState::Listen
+                                && s.local.is_some_and(|la| {
+                                    la.port == dport
+                                        && (la.ip == dst_ip
+                                            || la.ip == [0, 0, 0, 0]
+                                            || s.bound_wildcard)
+                                })
+                        })
+                        .map(|ls| (ls.domain, ls.unix_path.clone()));
+                    if let Some((ls_domain, ls_unix_path)) = listener_meta {
                         let new_id = g.next_sock_id;
                         g.next_sock_id += 1;
                         let iss = 0x2000_0000u32.wrapping_add(new_id.wrapping_mul(0x1_0000));
                         let rcv_nxt = seq.wrapping_add(1);
                         let mut srv_sock = SocketEntry::new(new_id, SOCK_STREAM);
+                        srv_sock.domain = ls_domain;
+                        srv_sock.unix_path = ls_unix_path;
+                        if dst_ip[0] == 127 {
+                            srv_sock.cwnd = 65_535;
+                        }
+                        if ls_domain == AF_INET6 {
+                            srv_sock.local_v6 = Some(SockAddrIn6::loopback(dport));
+                            srv_sock.remote_v6 = Some(SockAddrIn6::loopback(sport));
+                        }
                         srv_sock.local = Some(dst_sa);
                         srv_sock.remote = Some(peer_sa);
                         srv_sock.tcp_state = TcpState::SynReceived;

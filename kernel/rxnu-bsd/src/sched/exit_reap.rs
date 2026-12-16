@@ -2,6 +2,16 @@
 
 use super::*;
 
+static PENDING_FATAL_SIG_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Marks that a cross-process signal may have been posted (bumping both fatal-signal reap
+/// generation and async sleeper-wakeup generation).
+#[inline]
+pub fn note_cross_proc_signal_posted() {
+    PENDING_FATAL_SIG_GEN.fetch_add(1, Ordering::Release);
+    note_sched_async_wake();
+}
+
 struct RunningPidBitset {
     low_bits: [u64; 8],
     high_overflow: Vec<u32>,
@@ -72,6 +82,8 @@ impl SchedulerInner {
         if self.tasks.is_empty() {
             return;
         }
+        self.smp_balancer.last_reaped_sig_gen = PENDING_FATAL_SIG_GEN.load(Ordering::Acquire);
+
         let mut running_pids = RunningPidBitset::new();
         for t in &self.tasks {
             if t.state == SchedProcState::Running {
@@ -137,6 +149,8 @@ impl SchedulerInner {
 
         self.tasks[cur].state = SchedProcState::Exited(raw_exit_or_neg_sig);
         self.tasks[cur].io_wait_deadline_ns = None;
+        self.tasks[cur].proc.task.clear_thread_suspended(cur_tid);
+        self.note_has_exited_tasks();
         self.workq_pool.remove(&cur_tid);
         crate::psynch::global_psynch_detach_thread(cur_tid, None, true);
         ulock_turnstile::detach_turnstile_thread(cur_tid, false);
@@ -154,6 +168,7 @@ impl SchedulerInner {
                     t.state = SchedProcState::Exited(raw_exit_or_neg_sig);
                 }
             }
+            self.tasks[cur].proc.task.clear_suspended_threads();
             self.cleanup_workq_for_pid(pid);
             self.tasks[cur].proc.vfs.posix_sem.close_all_for_pid(pid);
             self.tasks[cur].proc.vfs.work_interval.cleanup_for_pid(pid);
@@ -166,6 +181,7 @@ impl SchedulerInner {
                 .proc
                 .vfs
                 .record_child_exit_for_proc(pid, ppid, pgid, uid, enc_status);
+            note_cross_proc_signal_posted();
             self.broadcast_proc_exit_to_kqueues(pid, enc_status);
 
             // Wake parent if currently blocked in `wait4` / `waitid`!
@@ -215,6 +231,8 @@ impl SchedulerInner {
                 }
             }
             let _ = self.pump_all_workqueues();
+        } else {
+            note_sched_async_wake();
         }
         for t in &mut self.tasks {
             if t.io_wait_deadline_ns.is_some()
