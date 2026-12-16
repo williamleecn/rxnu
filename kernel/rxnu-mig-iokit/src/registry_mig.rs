@@ -1,7 +1,7 @@
-//! Stage M38 (`v6.3.0`) .. Stage M61 (`v11.1.0`) — Complete `IORegistry` Mach MIG (`2800..2890`)
-//! Server Routines (`xnu/osfmk/device/device.defs` & `xnu/iokit/Kernel/IOUserClient.cpp`), powering
-//! unmodified Apple `/usr/sbin/ioreg`, `/usr/sbin/diskutil`, `diskarbitrationd`, `/usr/sbin/nvram`,
-//! `securityd` (`_IORegisterForSystemPower`), `CoreDisplay`, and `IOSurface.framework`.
+//! Stage M38 (`v6.3.0`) .. Wave 13 (`Phase XLIX`) — Complete `IORegistry` & `IODeviceTree`
+//! Mach MIG (`2800..2890`) Server Routines (`xnu/osfmk/device/device.defs` & `xnu/iokit/Kernel/IOUserClient.cpp`),
+//! powering unmodified Apple `/usr/sbin/ioreg`, `/usr/sbin/diskutil`, `diskarbitrationd`, `/usr/sbin/nvram`,
+//! `Startup Security Utility.app`, `Time Machine System Restore.app`, `securityd`, `CoreDisplay`, & `IOSurface`.
 
 use super::*;
 use alloc::format;
@@ -223,11 +223,15 @@ fn lookup_registry_entry(
 
 fn build_registry_path(entry: &RegistryEntry, plane: &str) -> String {
     let eff_plane = if plane.is_empty() { "IOService" } else { plane };
+    let is_dt = eff_plane == "IODeviceTree";
+    if is_dt && (entry.class_name() == "IOPlatformExpertDevice" || entry.name() == "Root") {
+        return String::from("IODeviceTree:/");
+    }
     let mut segs = Vec::new();
     segs.push(String::from(entry.name()));
     let mut cur = entry.parent();
     while let Some(p) = cur {
-        if p.parent().is_some() {
+        if p.parent().is_some() && !(is_dt && p.class_name() == "IOPlatformExpertDevice") {
             segs.push(String::from(p.name()));
         }
         cur = p.parent();
@@ -245,27 +249,6 @@ fn build_registry_path(entry: &RegistryEntry, plane: &str) -> String {
         }
         s
     }
-}
-
-fn resolve_entry_by_path(root: &Arc<RegistryEntry>, raw_path: &str) -> Option<Arc<RegistryEntry>> {
-    let after_colon = match raw_path.split_once(':') {
-        Some((_, rest)) => rest,
-        None => raw_path,
-    };
-    let trimmed = after_colon.trim_matches('/');
-    if trimmed.is_empty() || trimmed == "Root" {
-        return Some(Arc::clone(root));
-    }
-    let mut cur = Arc::clone(root);
-    for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
-        let base_name = seg.split('@').next().unwrap_or(seg);
-        let next = cur
-            .children()
-            .into_iter()
-            .find(|c| c.name() == seg || c.name() == base_name || c.class_name() == base_name)?;
-        cur = next;
-    }
-    Some(cur)
 }
 
 fn find_descendant_by_segment(
@@ -288,9 +271,10 @@ fn find_descendant_by_segment(
 }
 
 /// Resolves multi-plane IOKit paths (`"IOPower:/IOPowerConnection/IOPMrootDomain"`,
-/// `"IOService:/IOResources/IODisplayWrangler"`, `"IODeviceTree:/options"`) across `IoRegistry`.
+/// `"IOService:/IOResources/IODisplayWrangler"`, `"IODeviceTree:/options"`, `"IODeviceTree:/efi"`,
+/// `"IODeviceTree:/rom@0"`, `"IODeviceTree:/rom@e0000"`, `"IODeviceTree:/chosen/asmb"`) across `IoRegistry`.
 fn resolve_entry_for_2809(registry: &IoRegistry, raw_path: &str) -> Option<Arc<RegistryEntry>> {
-    if let Some(exact) = resolve_entry_by_path(registry.root(), raw_path) {
+    if let Some(exact) = nvram_mig::resolve_devicetree_or_registry_path(registry, raw_path, false) {
         return Some(exact);
     }
     if raw_path.contains("IOPMrootDomain")
@@ -660,14 +644,20 @@ impl IokitMigServer {
                 let entry = lookup_registry_entry(task, req_hdr.msgh_remote_port)?;
                 if let Some((_, loc)) = entry.name().split_once('@') {
                     Ok(encode_mig_cstring_reply(req_hdr, loc, 128))
-                } else if let Some(loc_v) = entry.snapshot_properties().get("IOLocation") {
-                    Ok(encode_mig_cstring_reply(
-                        req_hdr,
-                        loc_v.as_str().unwrap_or(""),
-                        128,
-                    ))
                 } else {
-                    Err(KernReturn::IoNotFound)
+                    let props = entry.snapshot_properties();
+                    if let Some(loc_v) = props.get("IOLocation") {
+                        Ok(encode_mig_cstring_reply(
+                            req_hdr,
+                            loc_v.as_str().unwrap_or(""),
+                            128,
+                        ))
+                    } else if let Some(OsValue::Number { value, .. }) = props.get("Partition ID") {
+                        let loc_s = format!("{}", value);
+                        Ok(encode_mig_cstring_reply(req_hdr, &loc_s, 128))
+                    } else {
+                        Err(KernReturn::IoNotFound)
+                    }
                 }
             })(),
 
@@ -744,7 +734,10 @@ impl IokitMigServer {
                 };
                 Ok(encode_mig_cstring_reply(req_hdr, sup, 128))
             })(),
-            2861 => Ok(encode_mig_cstring_reply(req_hdr, "com.apple.kernel.iokit", 128)),
+            2861 => {
+                let bid = self.resolve_2861_bundle_identifier(task, req_hdr, body);
+                Ok(encode_mig_cstring_reply(req_hdr, &bid, 128))
+            }
 
             // `2868`: `io_service_add_notification_64` (inband XML), `2870`: OOL, `2884`: binary inband
             2868 | 2870 | 2884 => (|| {
@@ -856,7 +849,8 @@ impl IokitMigServer {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 let exists = if r.skip_ndr().is_ok() {
                     if let Ok(nm) = read_mig_cstring(&mut r, 128) {
-                        resolve_entry_by_path(self.registry.root(), &nm).is_some()
+                        nvram_mig::resolve_devicetree_or_registry_path(&self.registry, &nm, true)
+                            .is_some()
                     } else {
                         false
                     }

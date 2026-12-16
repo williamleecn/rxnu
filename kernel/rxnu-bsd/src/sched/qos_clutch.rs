@@ -1,9 +1,11 @@
-//! Stage M64 (`v11.4.0`) — Darwin Clutch / QoS 6-Band Multi-Core Preemptive CPU Scheduler
-//! (`xnu/osfmk/kern/sched_clutch.c` & `xnu/osfmk/kern/thread_policy.c`).
+//! Stage M64 (`v11.4.0`) & Wave 13 (`M244`) — Darwin Clutch / QoS 6-Band Multi-Core Preemptive CPU
+//! Scheduler (`xnu/osfmk/kern/sched_clutch.c` & `xnu/osfmk/kern/thread_policy.c`).
 //!
 //! Unifies:
 //! - 6 Darwin QoS Clutch Buckets (`MAINTENANCE`, `BACKGROUND`, `UTILITY`, `LEGACY/DEFAULT`,
 //!   `USER_INITIATED`, `USER_INTERACTIVE`) + Stage M63 Turnstile Priority-Inheritance boosts.
+//! - Interactive Console (`PID 18` session) & PTY (`Terminal.app` `ttys`) foreground Clutch QoS boost
+//!   with CPU-hog quantum decay and `+28` anti-starvation aging.
 //! - Last-CPU & `THREAD_AFFINITY_POLICY` L2 Cache-Affinity placement (`affinity_hits`).
 //! - Per-Tier Quantum Continuation (`1..8` ticks) & CPU-Hog Priority Decay (`quantum_decays`).
 //! - Interactive Sleep / I/O / Lock Wakeup Boost (`+4` transient priority, `wakeup_boosts`).
@@ -113,13 +115,17 @@ pub fn qos_tier_to_clutch_band(qos_tier: u8, effective_prio: u8) -> usize {
 }
 
 #[inline]
-fn compute_dynamic_priority_inner(tid: u64, meta: &ClutchThreadMeta) -> (u8, usize) {
+fn compute_dynamic_priority_biased(tid: u64, meta: &ClutchThreadMeta, prio_bias: i8) -> (u8, usize) {
     let snap = thread_priority_snapshot(tid);
-    let base_eff = if meta.realtime_constraint {
-        MAXPRI_USER
+    let raw_base = if meta.realtime_constraint {
+        MAXPRI_USER as i32
+    } else if prio_bias > 0 {
+        let boosted = (snap.effective_prio() as i32) + (prio_bias as i32);
+        boosted.min(CLUTCH_CONSOLE_MAX_BASE_PRIO).max(snap.effective_prio() as i32)
     } else {
-        snap.effective_prio()
+        ((snap.effective_prio() as i32) + (prio_bias as i32)).clamp(1, MAXPRI_USER as i32)
     };
+    let base_eff = raw_base.clamp(1, MAXPRI_USER as i32) as u8;
     let band = qos_tier_to_clutch_band(snap.qos_tier, base_eff);
     let raw = (base_eff as i32)
         + (meta.precedence_offset as i32)
@@ -129,19 +135,31 @@ fn compute_dynamic_priority_inner(tid: u64, meta: &ClutchThreadMeta) -> (u8, usi
     (raw.clamp(1, MAXPRI_USER as i32) as u8, band)
 }
 
+/// Returns `(dynamic_priority, clutch_band, has_cpu_affinity)` for `(tid)` on `target_cpu` with an
+/// optional process-role `prio_bias` (e.g. interactive console/PTY boost or lingering boot-app demotion).
+pub fn evaluate_thread_clutch_score_with_bias(
+    tid: u64,
+    target_cpu: usize,
+    online_cpus: usize,
+    prio_bias: i8,
+) -> (u8, usize, bool) {
+    let eng = GLOBAL_CLUTCH_ENGINE.read();
+    let meta = eng.threads.get(&tid).copied().unwrap_or_default();
+    let (dyn_prio, band) = compute_dynamic_priority_biased(tid, &meta, prio_bias);
+    let cpus = online_cpus.max(1);
+    let tag_match = meta.affinity_tag != 0 && ((meta.affinity_tag as usize) % cpus) == target_cpu;
+    let last_match = meta.last_cpu == Some(target_cpu as u8);
+    (dyn_prio, band, tag_match || last_match)
+}
+
 /// Returns `(dynamic_priority, clutch_band, has_cpu_affinity)` for `(tid)` on `target_cpu`.
+#[inline]
 pub fn evaluate_thread_clutch_score(
     tid: u64,
     target_cpu: usize,
     online_cpus: usize,
 ) -> (u8, usize, bool) {
-    let eng = GLOBAL_CLUTCH_ENGINE.read();
-    let meta = eng.threads.get(&tid).copied().unwrap_or_default();
-    let (dyn_prio, band) = compute_dynamic_priority_inner(tid, &meta);
-    let cpus = online_cpus.max(1);
-    let tag_match = meta.affinity_tag != 0 && ((meta.affinity_tag as usize) % cpus) == target_cpu;
-    let last_match = meta.last_cpu == Some(target_cpu as u8);
-    (dyn_prio, band, tag_match || last_match)
+    evaluate_thread_clutch_score_with_bias(tid, target_cpu, online_cpus, 0)
 }
 
 /// Preferred home CPU for `tid`, honoring `THREAD_AFFINITY_POLICY` tag or `last_cpu` cache warmth!
@@ -158,13 +176,13 @@ pub fn preferred_cpu_for_thread(tid: u64, fallback_cpu: usize, online_cpus: usiz
 
 /// Records dispatch of `selected_tid` on `cpu`, consuming transient wakeup/aging boosts, reloading
 /// quantum if needed, and aging all `skipped_ready_tids` to guarantee zero lower-band starvation!
-pub fn commit_clutch_dispatch(
+pub fn commit_clutch_dispatch_with_bias(
     selected_tid: u64,
     cpu: usize,
     online_cpus: usize,
+    prio_bias: i8,
     skipped_ready_tids: &[u64],
 ) {
-    let snap = thread_priority_snapshot(selected_tid);
     let mut eng = GLOBAL_CLUTCH_ENGINE.write();
     let cpus = online_cpus.max(1);
 
@@ -172,7 +190,7 @@ pub fn commit_clutch_dispatch(
         let m = eng.threads.entry(selected_tid).or_default();
         let hit = m.last_cpu == Some(cpu as u8)
             || (m.affinity_tag != 0 && ((m.affinity_tag as usize) % cpus) == cpu);
-        let band = qos_tier_to_clutch_band(snap.qos_tier, snap.effective_prio());
+        let (_, band) = compute_dynamic_priority_biased(selected_tid, m, prio_bias);
         if m.quantum_remaining == 0 {
             m.quantum_remaining = CLUTCH_BAND_QUANTUM_TICKS[band];
         }
@@ -200,7 +218,8 @@ pub fn commit_clutch_dispatch(
             if sm.wait_skips >= CLUTCH_AGING_SKIP_THRESHOLD {
                 sm.wait_skips = 0;
                 if sm.aging_boost < CLUTCH_AGING_MAX_BOOST {
-                    sm.aging_boost = (sm.aging_boost + CLUTCH_AGING_STEP).min(CLUTCH_AGING_MAX_BOOST);
+                    sm.aging_boost =
+                        (sm.aging_boost + CLUTCH_AGING_STEP).min(CLUTCH_AGING_MAX_BOOST);
                     promoted = true;
                 }
             }
@@ -211,18 +230,26 @@ pub fn commit_clutch_dispatch(
     }
 }
 
-/// Invoked on LAPIC preemption timer tick for a running thread `cur_tid`:
-/// - Returns `true` (`ContinueCurrent`) if `cur_tid` still has remaining Clutch quantum ticks AND
-///   strictly outranks `max_ready_peer_prio` (avoiding wasteful context switches into lower QoS bands!).
-/// - Otherwise consumes/reloads quantum, applies CPU-bound priority decay if quantum hit `0`, and returns `false`.
-pub fn on_running_thread_quantum_tick(
+#[inline]
+pub fn commit_clutch_dispatch(
+    selected_tid: u64,
+    cpu: usize,
+    online_cpus: usize,
+    skipped_ready_tids: &[u64],
+) {
+    commit_clutch_dispatch_with_bias(selected_tid, cpu, online_cpus, 0, skipped_ready_tids);
+}
+
+/// Bias-aware variant of `on_running_thread_quantum_tick`.
+pub fn on_running_thread_quantum_tick_with_bias(
     cur_tid: u64,
+    cur_prio_bias: i8,
     max_ready_peer_prio: Option<u8>,
 ) -> bool {
     let mut eng = GLOBAL_CLUTCH_ENGINE.write();
     let (cur_dyn, band) = {
         let m = eng.threads.entry(cur_tid).or_default();
-        compute_dynamic_priority_inner(cur_tid, m)
+        compute_dynamic_priority_biased(cur_tid, m, cur_prio_bias)
     };
 
     let mut decayed = false;
@@ -258,6 +285,15 @@ pub fn on_running_thread_quantum_tick(
     false
 }
 
+/// Invoked on LAPIC preemption timer tick for a running thread `cur_tid`:
+/// - Returns `true` (`ContinueCurrent`) if `cur_tid` still has remaining Clutch quantum ticks AND
+///   strictly outranks `max_ready_peer_prio` (avoiding wasteful context switches into lower QoS bands!).
+/// - Otherwise consumes/reloads quantum, applies CPU-bound priority decay if quantum hit `0`, and returns `false`.
+#[inline]
+pub fn on_running_thread_quantum_tick(cur_tid: u64, max_ready_peer_prio: Option<u8>) -> bool {
+    on_running_thread_quantum_tick_with_bias(cur_tid, 0, max_ready_peer_prio)
+}
+
 /// Grants an interactive wakeup boost (`+4`) and clears CPU-hog decay when `tid` wakes from sleep/I/O/lock wait.
 pub fn note_thread_interactive_wakeup(tid: u64) {
     let mut eng = GLOBAL_CLUTCH_ENGINE.write();
@@ -290,7 +326,8 @@ fn hook_mig_thread_policy_set(tid: u64, flavor: u32, info: &[i32]) -> Result<(),
             }
             let tier = info[0];
             let importance = info[1];
-            if !(0..=6).contains(&tier) || !(THREAD_QOS_MIN_TIER_IMPORTANCE..=0).contains(&importance)
+            if !(0..=6).contains(&tier)
+                || !(THREAD_QOS_MIN_TIER_IMPORTANCE..=0).contains(&importance)
             {
                 return Err(KernReturn::InvalidArgument);
             }

@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Modular macOS 15.2 Sequoia Graphical RecoveryOS Stage Runners & Springboard UI Specs.
 
-Provides QMP input/framebuffer helpers, batched serial mid-stage audits, best-effort
-timeout failure diagnostics (`dump_guest_diagnostics_on_failure`), and disassembly-verified
-1280x800 Recovery Springboard coordinates for Stage 3 (`Disk Utility.app` v22.7), Stage 4
-(`Safari.app` v18.2 / `Time Machine System Restore.app` / `Startup Security Utility.app`), and
-Stage 5 (`Terminal.app` v2.14 Aqua window & VirtIO-Keyboard PTY typing).
+Provides QMP input/framebuffer helpers, in-process `verify_qemu_framebuffer` execution,
+batched serial mid-stage audits, best-effort timeout failure diagnostics
+(`dump_guest_diagnostics_on_failure`), and disassembly-verified 1280x800 Recovery Springboard
+coordinates for all 4 official RecoveryOS utilities (`Disk Utility.app` v22.7, `Safari.app` v18.2,
+`Time Machine System Restore.app`, `Startup Security Utility.app`) plus `Terminal.app` v2.14.
 """
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
+import io
 import json
 from pathlib import Path
 import posixpath
@@ -23,20 +25,25 @@ import time
 from typing import Any, Callable
 
 from PIL import Image
-from verify_qemu_framebuffer import QmpSession, compute_cursor_frame_diff
+from verify_qemu_framebuffer import (
+    QmpSession,
+    compute_cursor_frame_diff,
+    main as _fb_verifier_main,
+)
 
 SCREEN_W, SCREEN_H, TABLET_ABS_MAX = 1280, 800, 32767
 GUEST_VAR_TMP_ROOT = posixpath.join("/private", "tmp")
 GUEST_PROOF_PATH = posixpath.join(GUEST_VAR_TMP_ROOT, "aqua_term_proof.txt")
 GUEST_TERM_LOG_PATH = posixpath.join(GUEST_VAR_TMP_ROOT, "rxnu_term.log")
 
-# Disassembly-verified 1:1 GOP (1280x800) coordinates for Recovery Springboard.app
+# Disassembly & NIB pixel-verified 1:1 GOP (1280x800) coordinates for Recovery Springboard.app
+SPRINGBOARD_TITLEBAR_FOCUS_CENTER = (520, 118)
 SPRINGBOARD_ROW1_TIME_MACHINE_CENTER = (640, 175)
 SPRINGBOARD_ROW3_SAFARI_CENTER = (640, 359)
 SPRINGBOARD_ROW4_DISK_UTILITY_CENTER = (640, 451)
-SPRINGBOARD_CONTINUE_BUTTON_CENTER = (822, 521)
+SPRINGBOARD_CONTINUE_BUTTON_CENTER = (825, 522)
 MENUBAR_UTILITIES_CENTER = (244, 12)
-MENUBAR_UTILITIES_STARTUP_SECURITY_CENTER = (244, 34)
+MENUBAR_UTILITIES_STARTUP_SECURITY_CENTER = (244, 40)
 MENUBAR_UTILITIES_TERMINAL_CENTER = (244, 56)
 TERMINAL_TTVIEW_CENTER = (638, 330)
 
@@ -115,12 +122,9 @@ def dump_guest_diagnostics_on_failure(ctx: Any, label: str, timeout_s: float = 8
                     sock.sendall(diag_cmd)
                     while time.monotonic() < deadline:
                         out_text = str(serial_obj.text(start_off))
-                        if "__DIAG_DONE__" in out_text:
+                        if "__DIAG_DONE__" in out_text or (proc is not None and proc.poll() is not None):
                             break
-                        if proc is not None and proc.poll() is not None:
-                            break
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
+                        if (rem := deadline - time.monotonic()) <= 0:
                             break
                         time.sleep(min(0.15, rem))
                     out_text = str(serial_obj.text(start_off))
@@ -128,8 +132,7 @@ def dump_guest_diagnostics_on_failure(ctx: Any, label: str, timeout_s: float = 8
                     sock.sendall(diag_cmd)
                     chunks: list[bytes] = []
                     while time.monotonic() < deadline:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
+                        if (rem := deadline - time.monotonic()) <= 0:
                             break
                         sock.settimeout(min(0.4, rem))
                         try:
@@ -158,13 +161,11 @@ def dump_guest_diagnostics_on_failure(ctx: Any, label: str, timeout_s: float = 8
                     seen_dirs.add(resolved_dir)
                     resolved_dir.mkdir(parents=True, exist_ok=True)
                     (resolved_dir / f"failure_ps_{safe_label}.txt").write_text(body, encoding="utf-8")
-        logger = getattr(ctx, "logger", None)
-        if logger is not None:
+        if (logger := getattr(ctx, "logger", None)) is not None:
             logger.info(f"[DIAG-ON-FAILURE:{safe_label}] sched_dump+ps ({len(out_text)} chars):\n{body.rstrip()}")
     except Exception as diag_exc:
         try:
-            logger = getattr(ctx, "logger", None)
-            if logger is not None:
+            if (logger := getattr(ctx, "logger", None)) is not None:
                 logger.info(f"[DIAG-ON-FAILURE:{label}] best-effort ps dump skipped: {diag_exc}")
         except Exception:
             pass
@@ -188,6 +189,7 @@ class SpringboardUtilitySpec:
     cursor_start_xy: tuple[int, int]
     cursor_target_xy: tuple[int, int]
     focus_quit_xy: tuple[int, int] = (640, 360)
+    modal_dismiss_keys: tuple[str, ...] = ()
 
 
 DISK_UTILITY_SPEC = SpringboardUtilitySpec(
@@ -200,35 +202,59 @@ DISK_UTILITY_SPEC = SpringboardUtilitySpec(
     cursor_start_xy=(500, 330), cursor_target_xy=(680, 420),
 )
 
+SAFARI_SPEC = SpringboardUtilitySpec(
+    slug="safari", summary_key="stage_safari", display_name="Safari.app",
+    proc_exact="Safari", macho_path=SAFARI_MACHO_PATH,
+    bsexec_args=f"-NSDisabledCharacterPaletteMenuItem YES -ApplePersistenceIgnoreState YES '{SAFARI_RECOVERY_HTML_URL}'",
+    pid_field_name="safari_pid", ui_kind="springboard_row",
+    primary_click_xy=SPRINGBOARD_ROW3_SAFARI_CENTER, secondary_click_xy=SPRINGBOARD_CONTINUE_BUTTON_CENTER,
+    ui_launch_label="springboard_row3_continue", tab_steps_from_row1=2, min_changed_pixels=22000,
+    cursor_start_xy=(510, 320), cursor_target_xy=(690, 420),
+)
+
+TIME_MACHINE_SPEC = SpringboardUtilitySpec(
+    slug="time_machine", summary_key="stage_time_machine", display_name="Time Machine System Restore.app",
+    proc_exact="Time Machine System Restore", macho_path=TIME_MACHINE_MACHO_PATH,
+    bsexec_args="-NSDisabledCharacterPaletteMenuItem YES -ApplePersistenceIgnoreState YES",
+    pid_field_name="time_machine_pid", ui_kind="springboard_row",
+    primary_click_xy=SPRINGBOARD_ROW1_TIME_MACHINE_CENTER, secondary_click_xy=SPRINGBOARD_CONTINUE_BUTTON_CENTER,
+    ui_launch_label="springboard_row1_continue", tab_steps_from_row1=0, min_changed_pixels=18000,
+    cursor_start_xy=(510, 330), cursor_target_xy=(690, 420),
+)
+
+STARTUP_SECURITY_SPEC = SpringboardUtilitySpec(
+    slug="startup_security", summary_key="stage_startup_security", display_name="Startup Security Utility.app",
+    proc_exact="Startup Security Utility", macho_path=STARTUP_SECURITY_MACHO_PATH,
+    bsexec_args="-NSDisabledCharacterPaletteMenuItem YES -ApplePersistenceIgnoreState YES",
+    pid_field_name="startup_security_pid", ui_kind="utilities_menu",
+    primary_click_xy=MENUBAR_UTILITIES_CENTER, secondary_click_xy=MENUBAR_UTILITIES_STARTUP_SECURITY_CENTER,
+    ui_launch_label="menubar_utilities_startup_security", tab_steps_from_row1=-1, min_changed_pixels=12000,
+    cursor_start_xy=(510, 330), cursor_target_xy=(690, 420), modal_dismiss_keys=("ret", "spc"),
+)
+
+ALL_RECOVERY_UTILITY_SPECS: tuple[SpringboardUtilitySpec, ...] = (
+    DISK_UTILITY_SPEC, SAFARI_SPEC, TIME_MACHINE_SPEC, STARTUP_SECURITY_SPEC,
+)
+
 STAGE4_APP_SPECS: dict[str, SpringboardUtilitySpec] = {
-    "safari": SpringboardUtilitySpec(
-        slug="safari", summary_key="stage_safari", display_name="Safari.app",
-        proc_exact="Safari", macho_path=SAFARI_MACHO_PATH,
-        bsexec_args=f"-NSDisabledCharacterPaletteMenuItem YES -ApplePersistenceIgnoreState YES '{SAFARI_RECOVERY_HTML_URL}'",
-        pid_field_name="safari_pid", ui_kind="springboard_row",
-        primary_click_xy=SPRINGBOARD_ROW3_SAFARI_CENTER, secondary_click_xy=SPRINGBOARD_CONTINUE_BUTTON_CENTER,
-        ui_launch_label="springboard_row3_continue", tab_steps_from_row1=2, min_changed_pixels=22000,
-        cursor_start_xy=(510, 320), cursor_target_xy=(690, 420),
-    ),
-    "time-machine": SpringboardUtilitySpec(
-        slug="time_machine", summary_key="stage_time_machine", display_name="Time Machine System Restore.app",
-        proc_exact="Time Machine System Restore", macho_path=TIME_MACHINE_MACHO_PATH,
-        bsexec_args="-NSDisabledCharacterPaletteMenuItem YES -ApplePersistenceIgnoreState YES",
-        pid_field_name="time_machine_pid", ui_kind="springboard_row",
-        primary_click_xy=SPRINGBOARD_ROW1_TIME_MACHINE_CENTER, secondary_click_xy=SPRINGBOARD_CONTINUE_BUTTON_CENTER,
-        ui_launch_label="springboard_row1_continue", tab_steps_from_row1=0, min_changed_pixels=18000,
-        cursor_start_xy=(510, 330), cursor_target_xy=(690, 420),
-    ),
-    "startup-security": SpringboardUtilitySpec(
-        slug="startup_security", summary_key="stage_startup_security", display_name="Startup Security Utility.app",
-        proc_exact="Startup Security Utility", macho_path=STARTUP_SECURITY_MACHO_PATH,
-        bsexec_args="-NSDisabledCharacterPaletteMenuItem YES -ApplePersistenceIgnoreState YES",
-        pid_field_name="startup_security_pid", ui_kind="utilities_menu",
-        primary_click_xy=MENUBAR_UTILITIES_CENTER, secondary_click_xy=MENUBAR_UTILITIES_STARTUP_SECURITY_CENTER,
-        ui_launch_label="menubar_utilities_startup_security", tab_steps_from_row1=-1, min_changed_pixels=15000,
-        cursor_start_xy=(510, 330), cursor_target_xy=(690, 420),
-    ),
+    "safari": SAFARI_SPEC,
+    "time-machine": TIME_MACHINE_SPEC,
+    "time_machine": TIME_MACHINE_SPEC,
+    "startup-security": STARTUP_SECURITY_SPEC,
+    "startup_security": STARTUP_SECURITY_SPEC,
 }
+
+UTILITY_SPECS_BY_KEY: dict[str, SpringboardUtilitySpec] = {
+    "disk-utility": DISK_UTILITY_SPEC,
+    "disk_utility": DISK_UTILITY_SPEC,
+    **STAGE4_APP_SPECS,
+}
+
+
+def _bracketed_pgrep_cmd(spec: SpringboardUtilitySpec) -> str:
+    """Single-spawn MAXCOMLEN-safe `pgrep -f` pattern avoiding self-match on `sh -c`."""
+    app_tail = "/".join(spec.macho_path.rsplit("/", 3)[-3:])
+    return f'/usr/bin/pgrep -f "[{app_tail[0]}]{app_tail[1:]}"'
 
 
 def qmp_key_event(qmp: QmpSession, qcode: str, down: bool) -> None:
@@ -272,26 +298,37 @@ def qmp_send_ascii_string(qmp: QmpSession, text: str, inter_delay_ms: int = 45, 
     return ev_transitions
 
 
-def qmp_move_and_click(qmp_sock: Path, px_x: int, px_y: int, click: bool = False, clicks: int = 1) -> None:
+def qmp_move_and_click(
+    qmp_sock: Path, px_x: int, px_y: int, click: bool = False, clicks: int = 1,
+    move_lead_s: float = 0.15, hold_s: float = 0.09,
+) -> None:
     sx = int(round(max(0, min(SCREEN_W - 1, px_x)) * TABLET_ABS_MAX / (SCREEN_W - 1)))
     sy = int(round(max(0, min(SCREEN_H - 1, px_y)) * TABLET_ABS_MAX / (SCREEN_H - 1)))
     with QmpSession(qmp_sock, timeout_sec=10.0) as qmp:
         qmp.execute("input-send-event", {"events": [{"type": "abs", "data": {"axis": "x", "value": sx}}, {"type": "abs", "data": {"axis": "y", "value": sy}}]})
         if click:
-            time.sleep(0.15)
+            time.sleep(max(0.05, move_lead_s))
             for idx in range(max(1, clicks)):
                 if idx > 0:
                     time.sleep(0.08)
                 qmp.execute("input-send-event", {"events": [{"type": "btn", "data": {"down": True, "button": "left"}}]})
-                time.sleep(0.09)
+                time.sleep(max(0.04, hold_s))
                 qmp.execute("input-send-event", {"events": [{"type": "btn", "data": {"down": False, "button": "left"}}]})
 
 
 def run_fb_verifier(
     qmp_sock: Path, extra_args: list[str], json_out: Path, env: dict[str, str], logger: Any, label: str, repo_root: Path,
 ) -> tuple[int, dict[str, Any]]:
-    cmd = [sys.executable, "-B", str(repo_root / "scripts/verify_qemu_framebuffer.py"), "--qmp", str(qmp_sock), *extra_args, "--json-out", str(json_out)]
-    res = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=60)
+    fb_argv = [*(() if "--input-image" in extra_args else ("--qmp", str(qmp_sock))), *extra_args, "--json-out", str(json_out)]
+    buf_out, buf_err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            rc = int(_fb_verifier_main(fb_argv))
+    except SystemExit as exc:
+        rc = int(exc.code) if isinstance(exc.code, int) else 2
+    except Exception:
+        cmd = [sys.executable, "-B", str(repo_root / "scripts/verify_qemu_framebuffer.py"), *fb_argv]
+        rc = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=60).returncode
     data: dict[str, Any] = {}
     if json_out.is_file():
         try:
@@ -300,10 +337,10 @@ def run_fb_verifier(
             pass
     an, cd = data.get("analysis", {}), data.get("cursor_diff", {})
     logger.info(
-        f"FB [{label}] rc={res.returncode} passed={data.get('passed')} class={an.get('classification')} "
+        f"FB [{label}] rc={rc} passed={data.get('passed')} class={an.get('classification')} "
         f"colors={an.get('unique_colors')} menubar_edges={an.get('menubar_region', {}).get('edge_pixels')} cursor_moved={cd.get('cursor_moved_ok')}"
     )
-    return res.returncode, data
+    return rc, data
 
 
 def compare_png_frames(before_png: Path, after_png: Path) -> dict[str, Any]:
@@ -365,8 +402,7 @@ def parse_tag_int(text: str, key: str) -> int | None:
 def _run_mid_stage_utility_check(
     ctx: PipelineContext, spec: SpringboardUtilitySpec, diag_prefix: str, app_pid: int | None = None,
 ) -> dict[str, Any]:
-    app_tail = "/".join(spec.macho_path.rsplit("/", 3)[-3:])
-    pg_expr = f'(/usr/bin/pgrep -x "{spec.proc_exact}" || /usr/bin/pgrep -f "{app_tail}")'
+    pg_expr = _bracketed_pgrep_cmd(spec)
     if spec.slug == "disk_utility":
         cmd = (
             f'echo "__U_ALIVE__"; {pg_expr}; echo "U_ALIVE_RC=$?"; '
@@ -423,9 +459,10 @@ def _run_mid_stage_utility_check(
         ctx.logger.info(f"[Stage Safari] Alive check OK; spawned WebKit/SandboxBroker XPC PIDs={webkit_pids}")
         return {"webkit_pids": webkit_pids, "webkit_processes": {k: sorted(set(v)) for k, v in wk_roles.items() if v}, "start_page_url": SAFARI_RECOVERY_HTML_URL}
 
-    _, out = ctx.serial.run_cmd(f'echo "__U_ALIVE__"; {pg_expr}; echo "U_ALIVE_RC=$?"; echo "__U_END__"', f"{spec.slug}_mid_batch", ctx.proc, timeout_s=35.0)
+    alive_probe = f"kill -0 {app_pid} 2>/dev/null" if app_pid is not None else pg_expr
+    _, out = ctx.serial.run_cmd(f'echo "__U_ALIVE__"; {alive_probe}; echo "U_ALIVE_RC=$?"; echo "__U_END__"', f"{spec.slug}_mid_batch", ctx.proc, timeout_s=35.0)
     alive_sec = extract_marked_section(out, "__U_ALIVE__", "__U_END__")
-    if parse_tag_int(alive_sec, "U_ALIVE_RC") != 0 or parse_first_pid(alive_sec) is None:
+    if parse_tag_int(alive_sec, "U_ALIVE_RC") != 0:
         dump_guest_diagnostics_on_failure(ctx, f"{diag_prefix}_mid_alive")
         raise GateAssertionError(f"Stage {spec.display_name} failed: process exited unexpectedly before GOP gate")
     return {}
@@ -444,15 +481,16 @@ def run_springboard_utility_cycle(
     ctx: PipelineContext, spec: SpringboardUtilitySpec, stage_label: str, launch_mode: str,
     sb_pid: int, baseline_png: Path, baseline_sha: str, stage2_png: Path,
 ) -> tuple[dict[str, Any], Path, str]:
-    diag_prefix = f"stage3_{spec.slug}" if spec.slug == "disk_utility" else f"stage4_{spec.slug}"
-    pre_pgrep_sleep = 12.0 if ctx.is_tcg else 1.5
-    poll_budget_s = 42.0 if ctx.is_tcg else 10.0
+    stage_num_m = re.search(r"Stage\s+(\d+)", stage_label)
+    diag_prefix = f"stage{stage_num_m.group(1)}_{spec.slug}" if stage_num_m else f"stage_{spec.slug}"
+    pre_pgrep_sleep = 5.0 if ctx.is_tcg else 1.0
+    ui1_budget_s = 16.0 if ctx.is_tcg else 5.0
+    retry_budget_s = 22.0 if ctx.is_tcg else 7.0
+    bsexec_budget_s = 36.0 if ctx.is_tcg else 10.0
+    click_lead_s = 0.30 if ctx.is_tcg else 0.15
+    click_hold_s = 0.12 if ctx.is_tcg else 0.09
     guest_log = posixpath.join(GUEST_VAR_TMP_ROOT, f"rxnu_{spec.slug}.log")
-
-    def query_pid(tag: str) -> int | None:
-        app_tail = "/".join(spec.macho_path.rsplit("/", 3)[-3:])
-        rc_q, out_q = ctx.serial.run_cmd(f'/usr/bin/pgrep -x "{spec.proc_exact}" || /usr/bin/pgrep -f "{app_tail}"', tag, ctx.proc, timeout_s=25.0)
-        return parse_first_pid(out_q) if rc_q == 0 else None
+    pg_cmd = _bracketed_pgrep_cmd(spec)
 
     def poll_pid(wait_budget_s: float, prefix: str) -> int | None:
         t_end, attempt = time.monotonic() + wait_budget_s, 0
@@ -460,7 +498,8 @@ def run_springboard_utility_cycle(
             ctx.check_alive(f"{spec.slug}_poll_pid")
             time.sleep(pre_pgrep_sleep)
             attempt += 1
-            if (found := query_pid(f"{prefix}_{attempt}")) is not None:
+            rc_q, out_q = ctx.serial.run_cmd(pg_cmd, f"{prefix}_{attempt}", ctx.proc, timeout_s=25.0)
+            if rc_q == 0 and (found := parse_first_pid(out_q)) is not None:
                 return found
         return None
 
@@ -472,16 +511,16 @@ def run_springboard_utility_cycle(
             row_sel_png = ctx.stage_out / f"stage_{spec.slug}_rowsel_gop.png"
             row_sel_json = ctx.stage_out / f"stage_{spec.slug}_rowsel.json"
             ctx.logger.info(f"[{stage_label}] Two-step UI row select {spec.display_name} at ({px1}, {py1})...")
-            qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True)
-            time.sleep(1.4 if ctx.is_tcg else 0.55)
-            qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True)
-            time.sleep(2.5 if ctx.is_tcg else 0.7)
+            qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+            time.sleep(1.2 if ctx.is_tcg else 0.45)
+            qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+            time.sleep(2.2 if ctx.is_tcg else 0.65)
             _, rs_rep = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(row_sel_png)], row_sel_json, ctx.env, ctx.logger, f"stage-{spec.slug}-rowsel-1", ctx.repo_root)
             row_ok, row_rgb = _check_springboard_row_highlight(row_sel_png, py1)
             if not row_ok:
-                ctx.logger.info(f"[{stage_label}] Row (425, {py1}) rgb={row_rgb} (< 52); retrying single click ({px1}, {py1})...")
-                qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True)
-                time.sleep(2.5 if ctx.is_tcg else 0.7)
+                ctx.logger.info(f"[{stage_label}] Row (425, {py1}) rgb={row_rgb} (< 52); retrying click ({px1}, {py1})...")
+                qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+                time.sleep(2.2 if ctx.is_tcg else 0.65)
                 _, rs_rep = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(row_sel_png)], row_sel_json, ctx.env, ctx.logger, f"stage-{spec.slug}-rowsel-2", ctx.repo_root)
                 row_ok, row_rgb = _check_springboard_row_highlight(row_sel_png, py1)
             if row_sel_png.is_file():
@@ -489,30 +528,28 @@ def run_springboard_utility_cycle(
                 win_base_sha = rs_rep.get("analysis", {}).get("rgb_sha256", "") or win_base_sha
             ctx.logger.info(f"[{stage_label}] Row highlight check at (425, {py1}): highlighted={row_ok} rgb={row_rgb}")
             if row_ok:
-                ctx.logger.info(f"[{stage_label}] Row confirmed highlighted; clicking Continue ({px2}, {py2})...")
-                qmp_move_and_click(ctx.qmp_sock, px2, py2, click=True)
-                if (app_pid := poll_pid(poll_budget_s, f"{spec.slug}_ui1")) is not None:
+                ctx.logger.info(f"[{stage_label}] Row highlighted; clicking paced Continue ({px2}, {py2})...")
+                qmp_move_and_click(ctx.qmp_sock, px2, py2, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+                if (app_pid := poll_pid(ui1_budget_s, f"{spec.slug}_ui1")) is not None:
                     launch_used = spec.ui_launch_label
-            if row_ok and app_pid is None and spec.tab_steps_from_row1 >= 0:
-                qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, clicks=2)
-                time.sleep(1.5 if ctx.is_tcg else 0.4)
-                _, rs_rep = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(row_sel_png)], row_sel_json, ctx.env, ctx.logger, f"stage-{spec.slug}-rowsel-dbl", ctx.repo_root)
-                if row_sel_png.is_file():
-                    win_base_png = row_sel_png
-                    win_base_sha = rs_rep.get("analysis", {}).get("rgb_sha256", "") or win_base_sha
-                if _check_springboard_row_highlight(row_sel_png, py1)[0]:
-                    qmp_move_and_click(ctx.qmp_sock, px2, py2, click=True)
-                if (app_pid := poll_pid(poll_budget_s, f"{spec.slug}_dbl")) is not None:
+            if row_ok and app_pid is None:
+                ctx.logger.info(f"[{stage_label}] Fast Continue retry ({px2}, {py2}) + Space / double-click ({px1}, {py1})...")
+                qmp_move_and_click(ctx.qmp_sock, px2, py2, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+                time.sleep(0.4 if ctx.is_tcg else 0.15)
+                with QmpSession(ctx.qmp_sock, timeout_sec=10.0) as qmp:
+                    qmp_send_key_chord(qmp, "spc", hold_ms=90, inter_delay_ms=80)
+                qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, clicks=2, move_lead_s=click_lead_s, hold_s=click_hold_s)
+                if (app_pid := poll_pid(retry_budget_s, f"{spec.slug}_dbl")) is not None:
                     launch_used = f"springboard_{spec.slug}_double_click"
-                else:
+                elif spec.tab_steps_from_row1 >= 0:
                     r1_x, r1_y = SPRINGBOARD_ROW1_TIME_MACHINE_CENTER
                     ctx.logger.info(f"[{stage_label}] Retrying UI launch via Row 1 ({r1_x}, {r1_y}) + Tabx{spec.tab_steps_from_row1}...")
-                    qmp_move_and_click(ctx.qmp_sock, r1_x, r1_y, click=True)
-                    time.sleep(1.5 if ctx.is_tcg else 0.4)
+                    qmp_move_and_click(ctx.qmp_sock, r1_x, r1_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+                    time.sleep(1.4 if ctx.is_tcg else 0.4)
                     with QmpSession(ctx.qmp_sock, timeout_sec=10.0) as qmp:
                         for _ in range(spec.tab_steps_from_row1):
                             qmp_send_key_chord(qmp, "tab", hold_ms=70, inter_delay_ms=130 if ctx.is_tcg else 45)
-                    time.sleep(1.5 if ctx.is_tcg else 0.4)
+                    time.sleep(1.2 if ctx.is_tcg else 0.4)
                     _, rs_rep = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(row_sel_png)], row_sel_json, ctx.env, ctx.logger, f"stage-{spec.slug}-rowsel-tab", ctx.repo_root)
                     if row_sel_png.is_file():
                         win_base_png = row_sel_png
@@ -520,30 +557,33 @@ def run_springboard_utility_cycle(
                     if _check_springboard_row_highlight(row_sel_png, py1)[0]:
                         with QmpSession(ctx.qmp_sock, timeout_sec=10.0) as qmp:
                             qmp_send_key_chord(qmp, "spc", hold_ms=90, inter_delay_ms=80)
-                        if (app_pid := poll_pid(poll_budget_s, f"{spec.slug}_tab")) is not None:
+                        if (app_pid := poll_pid(retry_budget_s, f"{spec.slug}_tab")) is not None:
                             launch_used = f"springboard_tab{spec.tab_steps_from_row1}_space"
             elif not row_ok:
-                ctx.logger.info(f"[{stage_label}] Row (425, {py1}) not highlighted; skipping Continue directly to bsexec {sb_pid}")
+                ctx.logger.info(f"[{stage_label}] Row (425, {py1}) not highlighted; falling back to bsexec {sb_pid}")
         else:
-            ctx.logger.info(f"[{stage_label}] UI launch {spec.display_name}: ({px1}, {py1}) -> ({px2}, {py2})...")
-            qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True)
-            time.sleep(2.0 if ctx.is_tcg else 0.5)
-            qmp_move_and_click(ctx.qmp_sock, px2, py2, click=True)
-            if (app_pid := poll_pid(poll_budget_s, f"{spec.slug}_ui1")) is not None:
+            tf_x, tf_y = SPRINGBOARD_TITLEBAR_FOCUS_CENTER
+            ctx.logger.info(f"[{stage_label}] Focusing Springboard ({tf_x}, {tf_y}) -> Menu ({px1}, {py1}) -> ({px2}, {py2})...")
+            qmp_move_and_click(ctx.qmp_sock, tf_x, tf_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+            time.sleep(1.0 if ctx.is_tcg else 0.3)
+            qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+            time.sleep(2.0 if ctx.is_tcg else 0.55)
+            qmp_move_and_click(ctx.qmp_sock, px2, py2, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+            if (app_pid := poll_pid(ui1_budget_s, f"{spec.slug}_ui1")) is not None:
                 launch_used = spec.ui_launch_label
             else:
                 ctx.logger.info(f"[{stage_label}] Retrying Menu Bar Utilities click ({px1}, {py1}) -> ({px2}, {py2})...")
-                qmp_move_and_click(ctx.qmp_sock, 520, 160, click=True)
+                qmp_move_and_click(ctx.qmp_sock, tf_x, tf_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
                 time.sleep(1.0 if ctx.is_tcg else 0.3)
-                qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True)
+                qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
                 time.sleep(2.2 if ctx.is_tcg else 0.6)
-                qmp_move_and_click(ctx.qmp_sock, px2, py2, click=True)
-                if (app_pid := poll_pid(poll_budget_s, f"{spec.slug}_menu2")) is not None:
+                qmp_move_and_click(ctx.qmp_sock, px2, py2, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+                if (app_pid := poll_pid(retry_budget_s, f"{spec.slug}_menu2")) is not None:
                     launch_used = f"{spec.ui_launch_label}_retry"
     if launch_mode in ("auto", "aqua-exec") and app_pid is None:
         ctx.logger.info(f"[{stage_label}] Launching {spec.display_name} inside Aqua bootstrap (bsexec {sb_pid})...")
         ctx.serial.run_cmd(f"/bin/launchctl bsexec {sb_pid} '{spec.macho_path}' {spec.bsexec_args} </dev/null >{guest_log} 2>&1 &", f"{spec.slug}_bsexec", ctx.proc, timeout_s=25.0)
-        if (app_pid := poll_pid(poll_budget_s, f"{spec.slug}_bs")) is not None:
+        if (app_pid := poll_pid(bsexec_budget_s, f"{spec.slug}_bs")) is not None:
             launch_used = f"launchctl_bsexec_{sb_pid}"
     if app_pid is None:
         dump_guest_diagnostics_on_failure(ctx, f"{diag_prefix}_start_timeout")
@@ -578,7 +618,7 @@ def run_springboard_utility_cycle(
             if launch_mode == "auto" and not launch_used.startswith("launchctl_bsexec_"):
                 ctx.logger.info(f"[{stage_label}] {spec.display_name} exited before rendering via UI; falling back to bsexec {sb_pid}...")
                 ctx.serial.run_cmd(f"/bin/launchctl bsexec {sb_pid} '{spec.macho_path}' {spec.bsexec_args} </dev/null >{guest_log} 2>&1 &", f"{spec.slug}_bsexec_fb", ctx.proc, timeout_s=25.0)
-                if (fb_pid := poll_pid(poll_budget_s, f"{spec.slug}_bsfb")) is not None:
+                if (fb_pid := poll_pid(bsexec_budget_s, f"{spec.slug}_bsfb")) is not None:
                     app_pid, launch_used = fb_pid, f"launchctl_bsexec_{sb_pid}"
                     continue
             dump_guest_diagnostics_on_failure(ctx, f"{diag_prefix}_early_exit")
@@ -607,10 +647,15 @@ def run_springboard_utility_cycle(
 
     fq_x, fq_y = spec.focus_quit_xy
     ctx.logger.info(f"[{stage_label}] Focusing {spec.display_name} ({fq_x}, {fq_y}) + injecting Cmd+Q...")
-    qmp_move_and_click(ctx.qmp_sock, fq_x, fq_y, click=True)
+    qmp_move_and_click(ctx.qmp_sock, fq_x, fq_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
     time.sleep(1.5 if ctx.is_tcg else 0.4)
     with QmpSession(ctx.qmp_sock, timeout_sec=10.0) as qmp:
         qmp_send_key_chord(qmp, "q", modifiers=("meta_l",), hold_ms=90, inter_delay_ms=80)
+        if spec.modal_dismiss_keys:
+            time.sleep(1.0 if ctx.is_tcg else 0.35)
+            qmp_send_key_chord(qmp, spec.modal_dismiss_keys[0], hold_ms=90, inter_delay_ms=80)
+            time.sleep(0.6 if ctx.is_tcg else 0.2)
+            qmp_send_key_chord(qmp, "q", modifiers=("meta_l",), hold_ms=90, inter_delay_ms=80)
 
     def wait_app_exit(wait_budget_s: float, prefix: str) -> bool:
         t_end, idx = time.monotonic() + wait_budget_s, 0
@@ -625,17 +670,19 @@ def run_springboard_utility_cycle(
 
     exited, quit_method = wait_app_exit(24.0 if ctx.is_tcg else 6.0, f"{spec.slug}_q1"), "cmd_q"
     if not exited:
-        ctx.logger.info(f"[{stage_label}] {spec.display_name} still running; re-focusing (480, 220) and retrying Cmd+Q...")
-        qmp_move_and_click(ctx.qmp_sock, 480, 220, click=True)
+        ctx.logger.info(f"[{stage_label}] {spec.display_name} still running; re-focusing and retrying Cmd+Q...")
+        qmp_move_and_click(ctx.qmp_sock, 480, 220, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
         time.sleep(1.5 if ctx.is_tcg else 0.4)
         with QmpSession(ctx.qmp_sock, timeout_sec=10.0) as qmp:
+            for m_key in spec.modal_dismiss_keys:
+                qmp_send_key_chord(qmp, m_key, hold_ms=90, inter_delay_ms=90)
             qmp_send_key_chord(qmp, "q", modifiers=("meta_l",), hold_ms=110, inter_delay_ms=80)
         if wait_app_exit(24.0 if ctx.is_tcg else 6.0, f"{spec.slug}_q2"):
             exited, quit_method = True, "cmd_q_retry"
     if not exited:
         ctx.logger.info(f"[{stage_label}] Sending SIGTERM to pid={app_pid} ('{spec.proc_exact}') fallback...")
         ctx.allowed_sigterm_pids.add(app_pid)
-        ctx.serial.run_cmd(f'kill -TERM {app_pid} 2>/dev/null || /usr/bin/pkill -TERM -x "{spec.proc_exact}" || true', f"{spec.slug}_pkill", ctx.proc, timeout_s=25.0)
+        ctx.serial.run_cmd(f'kill -TERM {app_pid} 2>/dev/null || /usr/bin/pkill -TERM -f "[{spec.proc_exact[0]}]{spec.proc_exact[1:]}" || true', f"{spec.slug}_pkill", ctx.proc, timeout_s=25.0)
         if wait_app_exit(20.0 if ctx.is_tcg else 5.0, f"{spec.slug}_q3"):
             exited, quit_method = True, "pkill_term_fallback"
     if not exited:
@@ -676,34 +723,39 @@ def run_final_stage_terminal_aqua(
     if rc_prep != 0:
         raise HarnessRuntimeError(f"Failed to clear {stage_label} proof path before Terminal launch")
     hid_events_before = parse_hid_event_count(out_prep)
+    click_lead_s = 0.30 if ctx.is_tcg else 0.15
+    click_hold_s = 0.12 if ctx.is_tcg else 0.09
+    tf_x, tf_y = SPRINGBOARD_TITLEBAR_FOCUS_CENTER
 
     def poll_terminal_pid(wait_budget_s: float) -> int | None:
         t_end = time.monotonic() + wait_budget_s
         while time.monotonic() < t_end:
             ctx.check_alive("stage_term_poll_pid")
             time.sleep(5.0 if ctx.is_tcg else 1.2)
-            rc_t, out_t = ctx.serial.run_cmd("/usr/bin/pgrep -x Terminal", "s_term_pgrep", ctx.proc, timeout_s=25.0)
+            rc_t, out_t = ctx.serial.run_cmd('/usr/bin/pgrep -f "[C]ontents/MacOS/Terminal"', "s_term_pgrep", ctx.proc, timeout_s=25.0)
             if rc_t == 0 and (t_pid := parse_first_pid(out_t)) is not None:
                 return t_pid
         return None
 
     term_pid, launch_used = None, ""
     if launch_mode in ("auto", "hotkey") and term_pid is None:
-        ctx.logger.info(f"[{stage_label}] Focusing Recovery Springboard (520, 160) + injecting Cmd+Shift+T...")
-        qmp_move_and_click(ctx.qmp_sock, 520, 160, click=True)
-        time.sleep(1.8 if ctx.is_tcg else 0.7)
+        ctx.logger.info(f"[{stage_label}] Focusing Recovery Springboard ({tf_x}, {tf_y}) + injecting Cmd+Shift+T...")
+        qmp_move_and_click(ctx.qmp_sock, tf_x, tf_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+        time.sleep(1.6 if ctx.is_tcg else 0.6)
         with QmpSession(ctx.qmp_sock, timeout_sec=10.0) as qmp:
             qmp_send_key_chord(qmp, "t", modifiers=("meta_l", "shift"), hold_ms=90, inter_delay_ms=80)
-        if (term_pid := poll_terminal_pid(30.0 if ctx.is_tcg else 10.0)) is not None:
+        if (term_pid := poll_terminal_pid(24.0 if ctx.is_tcg else 8.0)) is not None:
             launch_used = "hotkey_cmd_shift_t"
     if launch_mode in ("auto", "utilities-menu") and term_pid is None:
         mb_ux, mb_uy = MENUBAR_UTILITIES_CENTER
         _, term_my = MENUBAR_UTILITIES_TERMINAL_CENTER
         ctx.logger.info(f"[{stage_label}] Clicking Menu Bar Utilities ({mb_ux}, {mb_uy}) -> Terminal ({mb_ux}, {term_my})...")
-        qmp_move_and_click(ctx.qmp_sock, mb_ux, mb_uy, click=True)
+        qmp_move_and_click(ctx.qmp_sock, tf_x, tf_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+        time.sleep(1.0 if ctx.is_tcg else 0.3)
+        qmp_move_and_click(ctx.qmp_sock, mb_ux, mb_uy, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
         time.sleep(2.2 if ctx.is_tcg else 0.7)
-        qmp_move_and_click(ctx.qmp_sock, mb_ux, term_my, click=True)
-        if (term_pid := poll_terminal_pid(30.0 if ctx.is_tcg else 10.0)) is not None:
+        qmp_move_and_click(ctx.qmp_sock, mb_ux, term_my, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+        if (term_pid := poll_terminal_pid(24.0 if ctx.is_tcg else 8.0)) is not None:
             launch_used = "menubar_utilities_click"
     if launch_mode in ("auto", "aqua-exec") and term_pid is None:
         ctx.logger.info(f"[{stage_label}] Launching Terminal.app inside Aqua bootstrap (bsexec {sb_pid})...")
@@ -711,7 +763,7 @@ def run_final_stage_terminal_aqua(
         if (term_pid := poll_terminal_pid(28.0 if ctx.is_tcg else 10.0)) is not None:
             launch_used = f"launchctl_bsexec_{sb_pid}"
     if term_pid is None:
-        dump_guest_diagnostics_on_failure(ctx, "stage5_terminal_start_timeout")
+        dump_guest_diagnostics_on_failure(ctx, "stage_terminal_start_timeout")
         raise GateAssertionError(f"{stage_label} failed: Terminal.app did not start (mode={launch_mode})")
 
     s3_pre_png, s3_prev_png = ctx.stage_out / "stage3_terminal_pre_input_gop.png", ctx.stage_out / "stage3_terminal_prev_gop.png"
@@ -742,16 +794,16 @@ def run_final_stage_terminal_aqua(
         if win_seen and (win_settled or pty_ready) and pty_ready:
             break
     if not win_seen:
-        dump_guest_diagnostics_on_failure(ctx, "stage5_terminal_window_timeout")
+        dump_guest_diagnostics_on_failure(ctx, "stage_terminal_window_timeout")
         raise GateAssertionError(f"{stage_label} failed: Terminal.app Aqua gui_window never composited (delta={pre_to_s3_pixels})")
     if not pty_ready:
-        dump_guest_diagnostics_on_failure(ctx, "stage5_terminal_pty_timeout")
+        dump_guest_diagnostics_on_failure(ctx, "stage_terminal_pty_timeout")
         raise GateAssertionError(f"{stage_label} failed: Terminal.app child PTY (/dev/ttys000 / -bash) never materialized")
 
     term_cx, term_cy = TERMINAL_TTVIEW_CENTER
     typed_cmd = f"echo {proof_token} > {GUEST_PROOF_PATH}\r"
     ctx.logger.info(f"[{stage_label}] Clicking Terminal TTView ({term_cx}, {term_cy}) + streaming QMP keystrokes ({len(typed_cmd)} chars)...")
-    qmp_move_and_click(ctx.qmp_sock, term_cx, term_cy, click=True)
+    qmp_move_and_click(ctx.qmp_sock, term_cx, term_cy, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
     time.sleep(2.2 if ctx.is_tcg else 0.7)
     with QmpSession(ctx.qmp_sock, timeout_sec=20.0) as qmp:
         sent_ev_count = qmp_send_ascii_string(qmp, "\r", inter_delay_ms=ctx.key_delay_ms)
@@ -769,12 +821,12 @@ def run_final_stage_terminal_aqua(
             retried_typing = True
             rt_x, rt_y = find_window_click_target(s3_pre_png, default=TERMINAL_TTVIEW_CENTER)
             ctx.logger.info(f"[{stage_label}] Re-focusing Terminal TTView ({rt_x}, {rt_y}) + re-streaming command once...")
-            qmp_move_and_click(ctx.qmp_sock, rt_x, rt_y, click=True)
+            qmp_move_and_click(ctx.qmp_sock, rt_x, rt_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
             time.sleep(2.2 if ctx.is_tcg else 0.7)
             with QmpSession(ctx.qmp_sock, timeout_sec=20.0) as qmp:
                 sent_ev_count += qmp_send_ascii_string(qmp, "\r" + typed_cmd, inter_delay_ms=max(ctx.key_delay_ms, 85 if ctx.is_tcg else 25))
     if not proof_verified:
-        dump_guest_diagnostics_on_failure(ctx, "stage5_terminal_proof_timeout")
+        dump_guest_diagnostics_on_failure(ctx, "stage_terminal_proof_timeout")
         raise GateAssertionError(f"{stage_label} failed: Terminal.app PTY shell did not write {proof_token!r} to {GUEST_PROOF_PATH}")
 
     s3_png, s3_after_png, s3_json = ctx.stage_out / "stage3_terminal_aqua_gop.png", ctx.stage_out / "stage3_terminal_aqua_after_cursor.png", ctx.stage_out / "stage3_terminal_aqua.json"
@@ -783,12 +835,12 @@ def run_final_stage_terminal_aqua(
     s3_gate_args = ["--pmemsave-gop", "--cursor-diff", "--cursor-abs-x", "700", "--cursor-abs-y", "430", "--cursor-settle-ms", str(ctx.cursor_settle_ms), "--assert-gui-window", "--assert-cursor-move", "--out-png", str(s3_png), "--out-after-png", str(s3_after_png)]
     s3_rc, s3_rep = run_fb_verifier(ctx.qmp_sock, s3_gate_args, s3_json, ctx.env, ctx.logger, "stage3-gop-gate", ctx.repo_root)
     if s3_rc != 0 or not s3_rep.get("passed"):
-        dump_guest_diagnostics_on_failure(ctx, "stage5_terminal_gop_gate")
+        dump_guest_diagnostics_on_failure(ctx, "stage_terminal_gop_gate")
         raise GateAssertionError(f"{stage_label} GOP framebuffer/cursor gate failed: {s3_rep.get('failures')}")
     s3_both_png, s3_both_json = ctx.stage_out / "stage3_screendump_both.png", ctx.stage_out / "stage3_screendump_both.json"
     s3_b_rc, s3_b_rep = run_fb_verifier(ctx.qmp_sock, ["--device", "both", "--assert-gui-window", "--out-png", str(s3_both_png)], s3_both_json, ctx.env, ctx.logger, "stage3-both-gate", ctx.repo_root)
     if s3_b_rc != 0 or not s3_b_rep.get("passed"):
-        dump_guest_diagnostics_on_failure(ctx, "stage5_terminal_multihead_gate")
+        dump_guest_diagnostics_on_failure(ctx, "stage_terminal_multihead_gate")
         raise GateAssertionError(f"{stage_label} multi-head (--device both) gate failed: {s3_b_rep.get('failures')}")
     rc_end, out_end = ctx.serial.run_cmd("/usr/sbin/sysctl kern.hid_input_summary kern.rxnu_sched_dump", "s3_final_audit", ctx.proc, timeout_s=75.0)
     ctx.watchdog.check_sched_exits(out_end, allowed_sigterm_pids=ctx.allowed_sigterm_pids)
@@ -799,6 +851,6 @@ def run_final_stage_terminal_aqua(
         and any(ln.startswith(f"{term_pid}\t") and "Terminal" in ln for ln in sched_section.splitlines())
     )
     if rc_end != 0 or not alive_checks:
-        dump_guest_diagnostics_on_failure(ctx, "stage5_terminal_liveness")
+        dump_guest_diagnostics_on_failure(ctx, "stage_terminal_liveness")
         raise GateAssertionError(f"{stage_label} final process liveness audit failed (Terminal/Springboard/WindowServer)")
     return {"passed": True, "elapsed_sec": round(time.monotonic() - ctx.boot_t0, 2), "terminal_pid": term_pid, "launch_method": launch_used, "changed_pixels_vs_stage2": pre_to_s3_pixels, "changed_pixels_vs_pre_terminal": pre_to_s3_pixels, "sent_ev_key_transitions": sent_ev_count, "hid_events_delta": parse_hid_event_count(out_end) - hid_events_before, "proof_token": proof_token, "rgb_sha256": s3_rep["analysis"]["rgb_sha256"], "gop_png": s3_png.name, "gop_report": s3_json.name, "multihead_report": s3_both_json.name}

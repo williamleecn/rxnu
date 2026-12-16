@@ -1,4 +1,4 @@
-//! `TaskVmSpace` Demand-Paging `#PF` Resolver, Shared Slice Installer & Direct-Phys User Copy I/O.
+//! `TaskVmSpace` Demand-Paging `#PF` Resolver, Borrowed-RO CoW Split, Shared Slice Installer & Direct-Phys User Copy I/O.
 
 use super::*;
 
@@ -61,10 +61,7 @@ impl TaskVmSpace {
                 let page_va = target_va + (i as u64) * (PAGE_SIZE as u64);
                 self.resident.insert(
                     page_va,
-                    ResidentPage::ExternalPhys {
-                        phys_addr: pa,
-                        writable: prot.writable,
-                    },
+                    ResidentPage::ExternalPhys { phys_addr: pa, writable: prot.writable },
                 );
             }
         } else if !is_hw && !prot.is_none() {
@@ -126,9 +123,9 @@ impl TaskVmSpace {
         Ok((perms, aligned_size, base_index, needed_pages))
     }
 
-    /// Materializes `page_va` under caller-validated `(vma_prot, vma_is_jit)` (splitting CoW if `for_write`),
-    /// using `map_4k_user_jit` on `MAP_JIT` `RWX` VMAs, and returning `Ok(Some(phys_addr))` for hardware
-    /// pages without cloning `VmaArea` or walking 4-level page tables on resident hits.
+    /// Materializes `page_va` under caller-validated `(vma_prot, vma_is_jit)` (splitting CoW if `for_write`,
+    /// including zero-`BTreeMap` `PTE_BORROWED_RO` pages!), returning `Ok(Some(phys_addr))` when backed
+    /// by a direct physical or borrowed-RO address without cloning `VmaArea`.
     pub(super) fn ensure_page_resident_with_prot(
         &mut self,
         page_va: u64,
@@ -155,16 +152,11 @@ impl TaskVmSpace {
                         dealloc_frame(priv_frame);
                         return Err(e);
                     }
-                    if self
-                        .pmap_mode
-                        .map_4k_for_vma(page_va, dst_pa, perms, vma_is_jit)
-                        .is_err()
-                    {
+                    if self.pmap_mode.map_4k_for_vma(page_va, dst_pa, perms, vma_is_jit).is_err() {
                         dealloc_frame(priv_frame);
                         return Err(KernReturn::ResourceShortage);
                     }
-                    self.resident
-                        .insert(page_va, ResidentPage::ExclusiveHw(priv_frame));
+                    self.resident.insert(page_va, ResidentPage::ExclusiveHw(priv_frame));
                     self.inc_cow_fault();
                     return Ok(Some(dst_pa));
                 }
@@ -174,8 +166,7 @@ impl TaskVmSpace {
                             return Err(KernReturn::ProtectionFailure);
                         }
                         let copied = Box::new(**bytes);
-                        self.resident
-                            .insert(page_va, ResidentPage::SimulatedPrivate(copied));
+                        self.resident.insert(page_va, ResidentPage::SimulatedPrivate(copied));
                         self.inc_cow_fault();
                     }
                     return Ok(None);
@@ -184,6 +175,39 @@ impl TaskVmSpace {
                     return Ok(None);
                 }
             }
+        }
+
+        if let Some(borrowed_pa) = self.pmap_mode.translate_borrowed_ro_4k(page_va) {
+            if !for_write {
+                return Ok(Some(borrowed_pa));
+            }
+            if !vma_prot.writable {
+                return Err(KernReturn::ProtectionFailure);
+            }
+            let perms = vma_prot.to_page_perms_allow_jit(vma_is_jit)?;
+            if self.uses_hardware_pmap() {
+                let priv_frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                let dst_pa = priv_frame.phys_addr();
+                if let Err(e) = copy_phys_page(borrowed_pa, dst_pa) {
+                    dealloc_frame(priv_frame);
+                    return Err(e);
+                }
+                if self.pmap_mode.map_4k_for_vma(page_va, dst_pa, perms, vma_is_jit).is_err() {
+                    dealloc_frame(priv_frame);
+                    return Err(KernReturn::ResourceShortage);
+                }
+                self.resident.insert(page_va, ResidentPage::ExclusiveHw(priv_frame));
+                self.borrowed_ro_pages = self.borrowed_ro_pages.saturating_sub(1);
+                self.inc_cow_fault();
+                return Ok(Some(dst_pa));
+            }
+            let copied =
+                cache::clone_immutable_sim_frame_box(borrowed_pa).ok_or(KernReturn::Failure)?;
+            let _ = self.pmap_mode.unmap_4k_no_shootdown(page_va);
+            self.resident.insert(page_va, ResidentPage::SimulatedPrivate(copied));
+            self.borrowed_ro_pages = self.borrowed_ro_pages.saturating_sub(1);
+            self.inc_cow_fault();
+            return Ok(None);
         }
 
         let Some(vma) = self.find_vma_containing(page_va).cloned() else {
@@ -215,23 +239,14 @@ impl TaskVmSpace {
             VmaSource::StaticBuffer { data, data_offset } => {
                 let start = data_offset.saturating_add(rel_off as usize);
                 if is_hw {
-                    let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
-                    let pa = frame.phys_addr();
-                    if start < data.len() {
+                    let slice = if start < data.len() {
                         let take = (data.len() - start).min(PAGE_SIZE);
-                        let slice = &data[start..start + take];
-                        if rxnu_hal::mm::copy_to_phys(pa, slice).is_err()
-                            && KERNEL_PMAP
-                                .copy_to_mapped_vaddr(
-                                    rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa,
-                                    slice,
-                                )
-                                .is_err()
-                        {
-                            dealloc_frame(frame);
-                            return Err(KernReturn::Failure);
-                        }
-                    }
+                        &data[start..start + take]
+                    } else {
+                        &[]
+                    };
+                    let frame = cache::alloc_populated_phys_frame(slice)?;
+                    let pa = frame.phys_addr();
                     if self.pmap_mode.map_4k_for_vma(page_va, pa, perms, vma.is_jit).is_err() {
                         dealloc_frame(frame);
                         return Err(KernReturn::ResourceShortage);
@@ -263,82 +278,69 @@ impl TaskVmSpace {
                         self.resident.insert(page_va, ResidentPage::ExclusiveHw(frame));
                         self.inc_demand_fault();
                         return Ok(Some(pa));
-                    } else {
-                        self.resident
-                            .insert(page_va, ResidentPage::SimulatedPrivate(Box::new([0u8; PAGE_SIZE])));
-                        self.inc_demand_fault();
-                        return Ok(None);
                     }
+                    self.resident
+                        .insert(page_va, ResidentPage::SimulatedPrivate(Box::new([0u8; PAGE_SIZE])));
+                    self.inc_demand_fault();
+                    return Ok(None);
+                }
+
+                if !for_write {
+                    self.fault_lazy_file_read_cluster(
+                        page_va,
+                        vma.start_vaddr,
+                        vma.size_bytes,
+                        vma.prot,
+                        vma.is_jit,
+                        source,
+                        file_offset,
+                        valid_bytes,
+                    )?;
+                    if let Some(bpa) = self.pmap_mode.translate_borrowed_ro_4k(page_va) {
+                        return Ok(Some(bpa));
+                    }
+                    if is_hw {
+                        if let Some(ResidentPage::SharedHw { frame, .. }) =
+                            self.resident.get(&page_va)
+                        {
+                            return Ok(Some(frame.phys_addr()));
+                        }
+                    }
+                    return Ok(None);
                 }
 
                 let valid_in_page = ((valid_bytes - rel_off) as usize).min(PAGE_SIZE);
                 let file_page_off = file_offset + rel_off;
-
                 if is_hw {
-                    let sh_frame =
-                        fetch_or_populate_hw_page_cache(&source, file_page_off, valid_in_page)?;
-                    let out_pa = if for_write {
-                        let priv_frame =
-                            alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
-                        let dst_pa = priv_frame.phys_addr();
-                        if let Err(e) = copy_phys_page(sh_frame.phys_addr(), dst_pa) {
-                            dealloc_frame(priv_frame);
-                            return Err(e);
-                        }
-                        if self.pmap_mode.map_4k_for_vma(page_va, dst_pa, perms, vma.is_jit).is_err() {
-                            dealloc_frame(priv_frame);
-                            return Err(KernReturn::ResourceShortage);
-                        }
-                        self.resident
-                            .insert(page_va, ResidentPage::ExclusiveHw(priv_frame));
-                        self.inc_cow_fault();
-                        dst_pa
-                    } else {
-                        let hw_perms = vma.prot.to_readonly_cow_perms();
-                        let pa = sh_frame.phys_addr();
-                        self.pmap_mode
-                            .map_4k(page_va, pa, hw_perms)
-                            .map_err(|_| KernReturn::ResourceShortage)?;
-                        self.resident.insert(
-                            page_va,
-                            ResidentPage::SharedHw {
-                                frame: sh_frame,
-                                cow_writable: vma.prot.writable,
-                            },
-                        );
-                        pa
-                    };
+                    let src_pa =
+                        super::fetch_or_populate_hw_page_source_pa(&source, file_page_off, valid_in_page)?;
+                    let priv_frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                    let dst_pa = priv_frame.phys_addr();
+                    if let Err(e) = copy_phys_page(src_pa, dst_pa) {
+                        dealloc_frame(priv_frame);
+                        return Err(e);
+                    }
+                    if self.pmap_mode.map_4k_for_vma(page_va, dst_pa, perms, vma.is_jit).is_err() {
+                        dealloc_frame(priv_frame);
+                        return Err(KernReturn::ResourceShortage);
+                    }
+                    self.resident.insert(page_va, ResidentPage::ExclusiveHw(priv_frame));
+                    self.inc_cow_fault();
                     self.inc_file_fault();
                     self.inc_demand_fault();
-                    Ok(Some(out_pa))
+                    Ok(Some(dst_pa))
                 } else {
                     let sh_bytes =
-                        fetch_or_populate_sim_page_cache(&source, file_page_off, valid_in_page)?;
-                    if for_write {
-                        self.resident
-                            .insert(page_va, ResidentPage::SimulatedPrivate(Box::new(*sh_bytes)));
-                        self.inc_cow_fault();
-                    } else {
-                        self.resident.insert(
-                            page_va,
-                            ResidentPage::SimulatedShared {
-                                bytes: sh_bytes,
-                                cow_writable: vma.prot.writable,
-                            },
-                        );
-                    }
+                        super::fetch_or_populate_sim_page_cache(&source, file_page_off, valid_in_page)?;
+                    self.resident
+                        .insert(page_va, ResidentPage::SimulatedPrivate(Box::new(*sh_bytes)));
+                    self.inc_cow_fault();
                     self.inc_file_fault();
                     self.inc_demand_fault();
                     Ok(None)
                 }
             }
-            VmaSource::DriverSharedPhys {
-                phys_addrs,
-                base_index,
-                writable,
-                sim_rw_pages,
-                ..
-            } => {
+            VmaSource::DriverSharedPhys { phys_addrs, base_index, writable, sim_rw_pages, .. } => {
                 let idx = base_index + ((rel_off as usize) / PAGE_SIZE);
                 if is_hw {
                     let &pa = phys_addrs.get(idx).ok_or(KernReturn::InvalidAddress)?;
@@ -371,9 +373,7 @@ impl TaskVmSpace {
             return if vma.prot.writable { Ok(()) } else { Err(KernReturn::ProtectionFailure) };
         }
 
-        let end_va = vaddr
-            .checked_add(data.len() as u64)
-            .ok_or(KernReturn::InvalidAddress)?;
+        let end_va = vaddr.checked_add(data.len() as u64).ok_or(KernReturn::InvalidAddress)?;
         if end_va > USER_CANONICAL_LIMIT {
             return Err(KernReturn::InvalidAddress);
         }
@@ -399,9 +399,7 @@ impl TaskVmSpace {
             let cur_va = vaddr + (written as u64);
             let page_va = cur_va & !0xFFFu64;
             if page_va >= cur_vma_end {
-                let vma = self
-                    .find_vma_containing(page_va)
-                    .ok_or(KernReturn::InvalidAddress)?;
+                let vma = self.find_vma_containing(page_va).ok_or(KernReturn::InvalidAddress)?;
                 cur_vma_end = vma.end_vaddr();
                 cur_vma_prot = vma.prot;
                 cur_vma_jit = vma.is_jit;
@@ -457,6 +455,11 @@ impl TaskVmSpace {
                 .copy_from_mapped_vaddr(cur_va, dst)
                 .map_err(|_| KernReturn::InvalidAddress)
         } else {
+            if let Some(sim_pa) = pa_opt {
+                if cache::copy_from_immutable_sim_frame(sim_pa, page_off, dst) {
+                    return Ok(());
+                }
+            }
             match self.resident.get(&page_va) {
                 Some(ResidentPage::SimulatedPrivate(b)) => {
                     dst.copy_from_slice(&b[page_off..page_off + dst.len()]);
@@ -475,7 +478,6 @@ impl TaskVmSpace {
         }
     }
 
-    /// Zero-heap-allocation 8-byte little-endian user read (`[0u8; 8]` stack buffer).
     pub fn read_user_u64(&mut self, vaddr: u64) -> Result<u64, KernReturn> {
         let end_va = vaddr.checked_add(8).ok_or(KernReturn::InvalidAddress)?;
         if end_va > USER_CANONICAL_LIMIT {
@@ -498,7 +500,9 @@ impl TaskVmSpace {
         } else {
             let next_page_va = page_va + (PAGE_SIZE as u64);
             let (vma1_prot, vma1_jit) = {
-                let vma1 = self.find_vma_containing(next_page_va).ok_or(KernReturn::InvalidAddress)?;
+                let vma1 = self
+                    .find_vma_containing(next_page_va)
+                    .ok_or(KernReturn::InvalidAddress)?;
                 if vma1.prot.is_none() || (!vma1.prot.readable && !vma1.prot.executable) {
                     return Err(KernReturn::ProtectionFailure);
                 }
@@ -514,8 +518,6 @@ impl TaskVmSpace {
         Ok(u64::from_le_bytes(buf))
     }
 
-    /// Reads `len` bytes from user virtual space `[vaddr .. vaddr + len)`, transparently faulting
-    /// any lazy `AnonymousZero` or `LazyFile` pages and spanning adjacent VMAs cleanly!
     pub fn read_user_bytes(&mut self, vaddr: u64, len: usize) -> Result<Vec<u8>, KernReturn> {
         if len == 0 {
             if self.find_vma_containing(vaddr & !0xFFFu64).is_none() {
@@ -560,21 +562,12 @@ impl TaskVmSpace {
 
             let pa_opt =
                 self.ensure_page_resident_with_prot(page_va, cur_vma_prot, cur_vma_jit, false)?;
-            self.read_resident_chunk(
-                cur_va,
-                page_va,
-                page_off,
-                is_hw,
-                pa_opt,
-                &mut out[copied..copied + chunk],
-            )?;
+            self.read_resident_chunk(cur_va, page_va, page_off, is_hw, pa_opt, &mut out[copied..copied + chunk])?;
             copied += chunk;
         }
         Ok(out)
     }
 
-    /// Reads a NUL-terminated UTF-8 string up to `max_len` bytes using a `[0u8; 128]` stack chunk
-    /// clamped to 4 KiB page boundaries so unmapped pages after the terminator are never touched.
     pub fn read_user_cstring(&mut self, vaddr: u64, max_len: usize) -> Result<String, KernReturn> {
         if vaddr >= USER_CANONICAL_LIMIT || max_len == 0 {
             return Err(KernReturn::InvalidAddress);
@@ -701,13 +694,7 @@ impl TaskVmSpace {
     pub fn shared_region_info(&self, vaddr: u64) -> Option<(&[u64], bool, bool)> {
         let vma = self.vmas.get(&vaddr)?;
         match &vma.source {
-            VmaSource::DriverSharedPhys {
-                phys_addrs,
-                base_index,
-                writable,
-                mapped_in_pmap,
-                ..
-            } => {
+            VmaSource::DriverSharedPhys { phys_addrs, base_index, writable, mapped_in_pmap, .. } => {
                 let count = vma.size_bytes / PAGE_SIZE;
                 let slice = phys_addrs.get(*base_index..*base_index + count)?;
                 Some((slice, *writable, *mapped_in_pmap))
@@ -716,7 +703,6 @@ impl TaskVmSpace {
         }
     }
 
-    /// Reserves `[vaddr .. vaddr + size_bytes]` as a lazy Demand-Paged Zero region (`0` physical frames up front!).
     pub fn map_lazy_demand_zero(
         &mut self,
         vaddr: u64,
@@ -743,8 +729,6 @@ impl TaskVmSpace {
         Ok(aligned_size)
     }
 
-    /// Maps `template_pages` at `vaddr` initially with hardware `PagePerms::USER_RO`,
-    /// while marking logical `vma.prot = VmProt::RW` so a CPL=3 write triggers a `#PF` CoW split!
     pub fn map_hardware_cow(
         &mut self,
         vaddr: u64,
@@ -781,7 +765,7 @@ impl TaskVmSpace {
     }
 
     /// Resolves live `#PF` (`Vector 14`) hardware page faults for `AnonymousZero` (`MAP_JIT` aware),
-    /// `LazyFile` (`16`-page `64 KiB` clustered read-ahead), and `CoW` VMAs without redundant `translate` locks!
+    /// `LazyFile` (`32`-page `128 KiB` `PTE_BORROWED_RO` clustered read-ahead), and `CoW` VMAs!
     pub fn handle_page_fault(&mut self, fault_va: u64, error_code: u64) -> bool {
         if !self.uses_hardware_pmap() {
             return false;
@@ -789,8 +773,10 @@ impl TaskVmSpace {
         let page_va = fault_va & !0xFFFu64;
         let is_write = (error_code & 0x2) != 0;
         let is_ifetch = (error_code & 0x10) != 0;
+        let was_borrowed = self.pmap_mode.translate_borrowed_ro_4k(page_va).is_some();
         let was_resident = self.resident.contains_key(&page_va);
-        let was_shared_cow = matches!(self.resident.get(&page_va), Some(ResidentPage::SharedHw { .. }));
+        let was_shared_cow =
+            was_borrowed || matches!(self.resident.get(&page_va), Some(ResidentPage::SharedHw { .. }));
 
         let (vma_prot, vma_jit, lazy_cluster_opt) = {
             let Some(vma) = self.find_vma_containing(page_va) else {
@@ -802,7 +788,7 @@ impl TaskVmSpace {
             {
                 return false;
             }
-            let cluster = if !is_write && !was_resident {
+            let cluster = if !is_write && !was_resident && !was_borrowed {
                 if let VmaSource::LazyFile { ref source, file_offset, valid_bytes } = vma.source {
                     Some((vma.start_vaddr, vma.size_bytes, Arc::clone(source), file_offset, valid_bytes))
                 } else {
@@ -832,17 +818,19 @@ impl TaskVmSpace {
         match self.ensure_page_resident_with_prot(page_va, vma_prot, vma_jit, is_write) {
             Ok(Some(pa)) => {
                 if was_resident && !(was_shared_cow && is_write) {
-                    let perms = if matches!(self.resident.get(&page_va), Some(ResidentPage::SharedHw { .. })) {
-                        if is_write {
-                            return false;
-                        }
-                        vma_prot.to_readonly_cow_perms()
-                    } else {
-                        let Ok(p) = vma_prot.to_page_perms_allow_jit(vma_jit) else {
-                            return false;
+                    let perms =
+                        if matches!(self.resident.get(&page_va), Some(ResidentPage::SharedHw { .. }))
+                        {
+                            if is_write {
+                                return false;
+                            }
+                            vma_prot.to_readonly_cow_perms()
+                        } else {
+                            let Ok(p) = vma_prot.to_page_perms_allow_jit(vma_jit) else {
+                                return false;
+                            };
+                            p
                         };
-                        p
-                    };
                     if self.pmap_mode.map_4k_for_vma(page_va, pa, perms, vma_jit).is_err() {
                         return false;
                     }

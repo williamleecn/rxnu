@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Stage M90 (`v17.0.0` GA) — Darwin `#483 csrctl` (`xnu/bsd/sys/csr.h` System Integrity
-//! Protection `CSR_ALLOW_*` State Machine & NVRAM `csr-active-config` Sync),
-//! `#550 map_with_linking_np` (Zero-Fault Page-In Chained-Fixup Batch Region Mapper),
-//! `#556 sys_coalition_policy_set` / `#557 sys_coalition_policy_get` Coalition QoS Suppression
-//! Engine, & `sysctl kern.csr_maplink_summary` (`[1, 171]`) Protocol/ABI Constants & Wire Codecs.
+//! Stage M90 (`v17.0.0` GA) & Wave 13 (`Phase XLIX`, `M242`) — Darwin `#483 csrctl`
+//! (`xnu/bsd/sys/csr.h` System Integrity Protection `CSR_ALLOW_*` State Machine, Op 2 Pending Config
+//! & NVRAM `csr-active-config` Sync), `#550 map_with_linking_np` (Zero-Fault Page-In Chained-Fixup
+//! Batch Region Mapper), `#556 sys_coalition_policy_set` / `#557 sys_coalition_policy_get` Coalition
+//! QoS Suppression Engine, & `sysctl kern.csr_maplink_summary` (`[1, 171]`) Constants & Wire Codecs.
 
 /// Darwin BSD syscall `#483 csrctl(uint32_t op, void *useraddr, size_t usersize)`.
 pub const SYS_CSRCTL_NUM: u32 = 483;
@@ -36,9 +36,10 @@ pub const CSR_ALLOW_UNAPPROVED_KEXTS: u32 = 1 << 9;
 pub const CSR_ALLOW_EXECUTABLE_POLICY_OVERRIDE: u32 = 1 << 10;
 pub const CSR_ALLOW_UNAUTHENTICATED_ROOT: u32 = 1 << 11;
 pub const CSR_ALLOW_RESEARCH_GUESTS: u32 = 1 << 12;
+pub const CSR_ALLOW_EXEC_MAPPED_FILES: u32 = 1 << 13;
 
-/// Bitmask of all valid Darwin SIP `CSR_ALLOW_*` bits (`bits 0..=12`, `0x0000_1FFF`).
-pub const CSR_VALID_FLAGS_MASK: u32 = 0x0000_1FFF;
+/// Bitmask of all valid Darwin 24 SIP `CSR_ALLOW_*` bits (`bits 0..=13`, `0x0000_3FFF`).
+pub const CSR_VALID_FLAGS_MASK: u32 = 0x0000_3FFF;
 
 /// Default active SIP configuration for macOS 15.2 `BaseSystem.dmg` boot (`0x0000_066F`, `CSR_ALLOW_APPLE_INTERNAL` cleared).
 pub const CSR_DEFAULT_BASESYSTEM_CONFIG: u32 = 0x0000_066F;
@@ -48,6 +49,9 @@ pub const CSR_SYSCALL_CHECK: u32 = 0;
 
 /// `#483 csrctl` operation selector: copy out 32-bit active SIP config to `*useraddr` (`1`).
 pub const CSR_SYSCALL_GET_ACTIVE_CONFIG: u32 = 1;
+
+/// `#483 csrctl` operation selector: copy out 32-bit pending NVRAM SIP config to `*useraddr` (`2`).
+pub const CSR_SYSCALL_GET_PENDING_CONFIG: u32 = 2;
 
 /// `#483 csrctl` RXNU privileged operation selector: update active SIP config (`0x5258`, `'RX'`).
 pub const CSR_SYSCALL_SET_ACTIVE_CONFIG_RXNU: u32 = 0x5258;

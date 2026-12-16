@@ -1,10 +1,10 @@
-//! Lazy Zero-RAM-Preload `HfsPlusVolume` Root VFS Backend (`Stage M33..M51` — `BaseSystem_15.2_24C101.dmg`).
+//! Lazy Zero-RAM-Preload `HfsPlusVolume` Root VFS Backend (`Stage M33..M51` & `Wave 13` — `BaseSystem_15.2_24C101.dmg`).
 //!
 //! Unlike RAM-preloaded archives, `mount_hfsplus_root` stores only `Arc<HfsPlusVolume>` (bounded LRU
 //! zero-copy B-Tree node, dentry, path, and `64 KiB` cluster caches) and resolves all `54,920` files,
 //! `12,466` directories, and `6,419` symlinks on demand while keeping `/dev`, `/private/tmp`,
-//! `/private/var`, and copy-up edits mutable in the `RamFs` writable overlay, plus Stage M51
-//! `GLOBAL_HFS_SOURCE_CACHE` canonical dylib/executable `FilePageSource` reuse!
+//! `/private/var`, and copy-up edits mutable in the `RamFs` writable overlay, plus Stage M51 & Wave 13
+//! `GLOBAL_HFS_SOURCE_CACHE`, `GLOBAL_HFS_STAT_CACHE`, and negative `ENOENT` short-circuiting!
 
 use super::*;
 use rxnu_hal::sync::IrqSpinLock;
@@ -146,8 +146,9 @@ impl RamFs {
     }
 
     /// Unified symlink-aware path resolver checking `RamFs` overlay first, then mounted `HfsPlusVolume`.
-    /// Stage M36 (`v6.1.0`) adds a zero-allocation `O(1)` `PathLruCache` fast-path for clean read-only
-    /// `/System`, `/Library`, `/usr`, `/bin`, and `/sbin` paths untouched by `RamFs` overlay or whiteouts.
+    /// Wave 13 adds zero-allocation `O(1)` positive, `VfsStatInfo`-seeding, and negative (`ENOENT`)
+    /// short-circuit fast-paths for overlay-free immutable `/System`, `/Applications`, `/Library`,
+    /// `/usr`, `/bin`, and `/sbin` paths while preserving `/var`, `/tmp`, `/etc` -> `RamFs` symlink crossings!
     pub(super) fn resolve_with_mounts(
         &self,
         map: &BTreeMap<String, VfsEntry>,
@@ -159,20 +160,88 @@ impl RamFs {
         }
         let hfs_opt = self.hfs_root.lock().clone();
         let whiteouts = self.hfs_whiteouts.lock();
+        let mut hfs_not_found_vol_key: Option<usize> = None;
 
         if let Some(ref hfs) = hfs_opt {
-            if !is_whiteout_path(&whiteouts, path) && is_overlay_free_canonical_hfs_candidate(map, path) {
+            if !is_whiteout_path(&whiteouts, path)
+                && is_overlay_free_canonical_hfs_candidate(map, path)
+            {
+                let vol_key = Arc::as_ptr(hfs) as usize;
+                if let Some(cached_miss) = crate::dylib_cache::lookup_cached_hfs_resolved_miss(
+                    vol_key,
+                    follow_leaf,
+                    path,
+                ) {
+                    if !cached_miss.starts_with("/private/")
+                        && !cached_miss.starts_with("/dev/")
+                        && !is_whiteout_path(&whiteouts, &cached_miss)
+                        && is_overlay_free_canonical_hfs_candidate(map, &cached_miss)
+                    {
+                        return Ok(cached_miss);
+                    }
+                }
                 match hfs.lookup_path(path, follow_leaf) {
-                    Ok((canon, _)) => {
+                    Ok((canon, info)) => {
                         if !canon.starts_with("/private/")
                             && !canon.starts_with("/dev/")
                             && !is_whiteout_path(&whiteouts, &canon)
                             && !map.contains_key(&canon)
                         {
+                            record_hfs_cnid_path(info.cnid, &canon);
+                            crate::dylib_cache::insert_cached_hfs_stat(
+                                vol_key,
+                                &canon,
+                                VfsStatInfo {
+                                    mode: info.mode,
+                                    ino: info.cnid as u64,
+                                    size: info.size,
+                                    mtime_sec: info.mtime_unix,
+                                },
+                            );
                             return Ok(canon);
                         }
                     }
                     Err(rxnu_hfsplus::HfsError::SymlinkLoop) => return Err(Errno::Eloop),
+                    Err(rxnu_hfsplus::HfsError::NotFound) => {
+                        hfs_not_found_vol_key = Some(vol_key);
+                        if crate::dylib_cache::is_cacheable_immutable_hfs_path(path) {
+                            let parent = match path.rfind('/') {
+                                Some(0) | None => "/",
+                                Some(idx) => &path[..idx],
+                            };
+                            let parent_is_direct_dir = parent == "/"
+                                || matches!(
+                                    hfs.lookup_path(parent, false),
+                                    Ok((ref cp, ref pi))
+                                        if cp == parent
+                                            && matches!(pi.kind, HfsNodeKind::Directory { .. })
+                                );
+                            let leaf_absent = !follow_leaf
+                                || matches!(
+                                    hfs.lookup_path(path, false),
+                                    Err(rxnu_hfsplus::HfsError::NotFound)
+                                );
+                            if parent_is_direct_dir && leaf_absent {
+                                let folded = self.fold_firmlink_path(path);
+                                if crate::dylib_cache::is_cacheable_immutable_hfs_path(&folded)
+                                    && !is_whiteout_path(&whiteouts, &folded)
+                                    && is_overlay_free_canonical_hfs_candidate(map, &folded)
+                                {
+                                    crate::dylib_cache::insert_cached_hfs_resolved_miss(
+                                        vol_key,
+                                        follow_leaf,
+                                        path,
+                                        &folded,
+                                    );
+                                    crate::dylib_cache::insert_cached_hfs_negative_path(
+                                        vol_key,
+                                        &folded,
+                                    );
+                                    return Ok(folded);
+                                }
+                            }
+                        }
+                    }
                     Err(_) => {}
                 }
             }
@@ -249,11 +318,30 @@ impl RamFs {
             out.push('/');
             out.push_str(&r);
         }
-        Ok(self.fold_firmlink_path(&out))
+        let folded = self.fold_firmlink_path(&out);
+        if let Some(vol_key) = hfs_not_found_vol_key {
+            if crate::dylib_cache::is_cacheable_immutable_hfs_path(path)
+                && crate::dylib_cache::is_cacheable_immutable_hfs_path(&folded)
+                && !folded.starts_with("/private/")
+                && !folded.starts_with("/dev/")
+                && !is_whiteout_path(&whiteouts, &folded)
+                && is_overlay_free_canonical_hfs_candidate(map, &folded)
+            {
+                crate::dylib_cache::insert_cached_hfs_resolved_miss(
+                    vol_key,
+                    follow_leaf,
+                    path,
+                    &folded,
+                );
+            }
+        }
+        Ok(folded)
     }
 
     pub(super) fn lookup_hfs_fallback(&self, norm_path: &str) -> Option<VfsEntry> {
-        if norm_path.starts_with("/dev/") || is_whiteout_path(&self.hfs_whiteouts.lock(), norm_path) {
+        if norm_path.starts_with("/dev/")
+            || is_whiteout_path(&self.hfs_whiteouts.lock(), norm_path)
+        {
             return None;
         }
         let hfs = self.hfs_root.lock().clone()?;
@@ -261,8 +349,28 @@ impl RamFs {
         if let Some(cached) = crate::dylib_cache::lookup_cached_hfs_entry(vol_key, norm_path) {
             return Some(cached);
         }
-        let (canon, info) = hfs.lookup_path(norm_path, false).ok()?;
+        if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, norm_path) {
+            return None;
+        }
+        let (canon, info) = match hfs.lookup_path(norm_path, false) {
+            Ok(v) => v,
+            Err(rxnu_hfsplus::HfsError::NotFound) => {
+                crate::dylib_cache::insert_cached_hfs_negative_path(vol_key, norm_path);
+                return None;
+            }
+            Err(_) => return None,
+        };
         record_hfs_cnid_path(info.cnid, &canon);
+        crate::dylib_cache::insert_cached_hfs_stat(
+            vol_key,
+            norm_path,
+            VfsStatInfo {
+                mode: info.mode,
+                ino: info.cnid as u64,
+                size: info.size,
+                mtime_sec: info.mtime_unix,
+            },
+        );
         let built = match info.kind {
             HfsNodeKind::Directory { .. } => VfsEntry::Directory(canon),
             HfsNodeKind::Symlink { target } => VfsEntry::Symlink {
@@ -283,17 +391,41 @@ impl RamFs {
     }
 
     pub(super) fn stat_hfs_fallback(&self, norm_path: &str) -> Option<VfsStatInfo> {
-        if norm_path.starts_with("/dev/") || is_whiteout_path(&self.hfs_whiteouts.lock(), norm_path) {
+        if norm_path.starts_with("/dev/")
+            || is_whiteout_path(&self.hfs_whiteouts.lock(), norm_path)
+        {
             return None;
         }
         let hfs = self.hfs_root.lock().clone()?;
-        let (canon, info) = hfs.lookup_path(norm_path, false).ok()?;
+        let vol_key = Arc::as_ptr(&hfs) as usize;
+        if let Some(mut cached_stat) =
+            crate::dylib_cache::lookup_cached_hfs_stat(vol_key, norm_path)
+        {
+            cached_stat.mtime_sec = self.effective_mtime(norm_path, cached_stat.mtime_sec);
+            return Some(cached_stat);
+        }
+        if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, norm_path) {
+            return None;
+        }
+        let (canon, info) = match hfs.lookup_path(norm_path, false) {
+            Ok(v) => v,
+            Err(rxnu_hfsplus::HfsError::NotFound) => {
+                crate::dylib_cache::insert_cached_hfs_negative_path(vol_key, norm_path);
+                return None;
+            }
+            Err(_) => return None,
+        };
         record_hfs_cnid_path(info.cnid, &canon);
-        Some(VfsStatInfo {
+        let raw_stat = VfsStatInfo {
             mode: info.mode,
             ino: info.cnid as u64,
             size: info.size,
-            mtime_sec: self.effective_mtime(norm_path, info.mtime_unix),
+            mtime_sec: info.mtime_unix,
+        };
+        crate::dylib_cache::insert_cached_hfs_stat(vol_key, norm_path, raw_stat);
+        Some(VfsStatInfo {
+            mtime_sec: self.effective_mtime(norm_path, raw_stat.mtime_sec),
+            ..raw_stat
         })
     }
 

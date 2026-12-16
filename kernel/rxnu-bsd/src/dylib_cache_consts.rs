@@ -1,9 +1,10 @@
-//! Stage M51 (`v9.1.0`) — System-Wide Pre-Warmed Shared Dylib & Mach-O Header Accelerator Constants.
+//! Stage M51 (`v9.1.0`) & Wave 13 (`M244`) — System-Wide Pre-Warmed Shared Dylib, Cryptex/Application
+//! Source, `VfsStatInfo`, & Negative `ENOENT` Accelerator Constants.
 
 /// Page size (`4 KiB`) used by `GLOBAL_DYLIB_PREAD_CACHE`.
 pub const DYLIB_CACHE_PAGE_BYTES: usize = 4096;
 
-/// Maximum 4 KiB slices retained in `GLOBAL_DYLIB_PREAD_CACHE` (`32,768` pages = `128 MiB` of Mach-O headers & `__LINKEDIT`).
+/// Maximum 4 KiB slices retained in `GLOBAL_DYLIB_PREAD_CACHE` (`65,536` pages = `256 MiB` of Mach-O headers & `__LINKEDIT`).
 pub const MAX_CACHED_DYLIB_PREAD_PAGES: usize = 65_536;
 
 /// Maximum single `pread`/`read` request size served through `GLOBAL_DYLIB_PREAD_CACHE` (`64 KiB`).
@@ -11,6 +12,15 @@ pub const MAX_DYLIB_PREAD_CACHE_REQ_BYTES: usize = 64 * 1024;
 
 /// Maximum canonical HFS+ `VfsEntry` file-source descriptors retained in `GLOBAL_HFS_SOURCE_CACHE`.
 pub const MAX_CACHED_HFS_SOURCES: usize = 8192;
+
+/// Maximum immutable HFS+ `VfsStatInfo` records retained in `GLOBAL_HFS_STAT_CACHE`.
+pub const MAX_CACHED_HFS_STATS: usize = 4096;
+
+/// Maximum immutable HFS+ negative (`ENOENT`) canonical paths retained in `GLOBAL_HFS_NEGATIVE_CACHE`.
+pub const MAX_CACHED_HFS_NEGATIVE_PATHS: usize = 16_384;
+
+/// Maximum immutable HFS+ `(follow_leaf, raw_path) -> resolved_norm_path` miss entries retained in `GLOBAL_HFS_RESOLVE_MISS_CACHE`.
+pub const MAX_CACHED_HFS_RESOLVE_MISSES: usize = 8192;
 
 /// Number of initial 4 KiB pages pre-warmed into `GLOBAL_FILE_PAGE_CACHE` per core system dylib (`32` pages = `128 KiB`).
 pub const PREWARM_PAGES_PER_CORE_DYLIB: usize = 32;

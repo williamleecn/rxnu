@@ -1,5 +1,5 @@
-//! Stage M64 (`v11.4.0`) — Darwin Clutch / QoS 6-Band Multi-Core Preemptive Scheduler & Mach
-//! `thread_policy` Constants (`xnu/osfmk/kern/sched_clutch.c`, `xnu/osfmk/mach/thread_policy.h`).
+//! Stage M64 (`v11.4.0`) & Wave 13 (`M244`) — Darwin Clutch / QoS 6-Band Multi-Core Preemptive
+//! Scheduler & Mach `thread_policy` Constants (`xnu/osfmk/kern/sched_clutch.c`, `xnu/osfmk/mach/thread_policy.h`).
 
 /// 6 Darwin Clutch Scheduler Buckets (`0 = Maintenance` .. `5 = User Interactive / Realtime`).
 pub const CLUTCH_BAND_COUNT: usize = 6;
@@ -32,6 +32,24 @@ pub const CLUTCH_WAKEUP_INTERACTIVE_BOOST: u8 = 4;
 pub const CLUTCH_AGING_SKIP_THRESHOLD: u16 = 6;
 pub const CLUTCH_AGING_STEP: u8 = 4;
 pub const CLUTCH_AGING_MAX_BOOST: u8 = 28;
+
+/// Wave 13 interactive serial-console (`PID 18` session) & PTY (`ttys`/`pts`) foreground QoS boost:
+/// elevates `BASEPRI_DEFAULT` (`31`) CLI shells/tools to `49` (`CLUTCH_BAND_UI`, capped at `52`
+/// before CPU-hog decay so realtime `63` and aged background peers `up to 59` never starve).
+pub const CLUTCH_CONSOLE_INTERACTIVE_BOOST: i8 = 18;
+pub const CLUTCH_CONSOLE_MAX_BASE_PRIO: i32 = 52;
+
+/// Priority demotion applied to lingering `Language Chooser` threads after `Recovery Springboard`
+/// becomes active (still eligible for full `+28` anti-starvation aging).
+pub const CLUTCH_LINGERING_BOOT_APP_PENALTY: i8 = -12;
+
+/// Minimum priority advantage required for an occupied core to steal a high-QoS waiting peer from
+/// another core's runqueue before draining lower-band local tasks.
+pub const CLUTCH_REMOTE_STEAL_PRIO_MARGIN: u8 = 8;
+
+/// Maximum interval (`2 ms`) during which redundant `O(N)` speculative wake/workq sweeps are
+/// skipped on context switches when `now_ns < min_sleep_deadline_ns` and `SCHED_ASYNC_WAKE_GEN` is unchanged.
+pub const SCHED_FAST_WAKE_SWEEP_INTERVAL_NS: u64 = 2_000_000;
 
 // Authoritative XNU Mach `thread_policy_flavor_t` (`xnu/osfmk/mach/thread_policy.h` & `thread_policy_private.h`)
 pub const THREAD_EXTENDED_POLICY: u32 = 1;

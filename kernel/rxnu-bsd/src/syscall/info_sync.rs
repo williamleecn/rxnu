@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Darwin Process Credentials, `rlimit`/`rusage`, `mmap`, `sysctl`, `proc_info`, `bsdthread`/`psynch` & `csops` Syscalls.
 
 use super::*;
@@ -650,16 +652,6 @@ impl XnuSyscallRouter {
                     frame.arg2_rdx,
                     frame.arg3_r10 as usize,
                 )
-            }
-            SYS_CSRCTL => {
-                if frame.arg0_rdi == 1 && frame.arg1_rsi != 0 && (frame.arg2_rdx as usize) >= 4 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(frame.arg1_rsi, &0u32.to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(0)
             }
             SYS_MAC_SYSCALL => crate::amfi::evaluate_mac_syscall(
                 proc,

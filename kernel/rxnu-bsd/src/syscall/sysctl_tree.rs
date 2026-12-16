@@ -1,4 +1,4 @@
-//! Stage M37 (`v6.2.0`) .. Stage M52 (`v9.2.0`) —
+//! Stage M37 (`v6.2.0`) .. Phase XLIX (`v48.0.0`) —
 //! Darwin `CTL_SYSCTL` (`[0, 1..4]`) Tree Introspection (`sysctl -a`, `sysctl.name`, `sysctl.next`,
 //! `sysctl.name2oid`, `sysctl.oidfmt`) (`xnu/bsd/kern/kern_newsysctl.c`, `xnu/bsd/sys/sysctl.h`).
 
@@ -243,10 +243,74 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[6, 106], name: "hw.l1icachesize", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "Q" },
     SysctlOidMeta { mib: &[6, 107], name: "hw.l2cachesize", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "Q" },
     SysctlOidMeta { mib: &[6, 108], name: "hw.packages", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
-    SysctlOidMeta { mib: &[6, 110], name: "machdep.cpu.brand_string", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 111], name: "hw.targettype", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 112], name: "hw.tbfrequency", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+    SysctlOidMeta { mib: &[7, 1, 0], name: "machdep.cpu.brand_string", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[7, 1, 1], name: "machdep.cpu.vendor", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[7, 1, 2], name: "machdep.cpu.family", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[7, 1, 3], name: "machdep.cpu.model", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[7, 1, 4], name: "machdep.cpu.extmodel", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[7, 1, 5], name: "machdep.cpu.extfamily", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[7, 1, 6], name: "machdep.cpu.stepping", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[7, 1, 7], name: "machdep.cpu.core_count", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[7, 1, 8], name: "machdep.cpu.thread_count", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[7, 1, 9], name: "machdep.cpu.cores_per_package", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[7, 1, 10], name: "machdep.cpu.logical_per_package", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[7, 1, 11], name: "machdep.cpu.features", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[7, 1, 12], name: "machdep.cpu.leaf7_features", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[7, 1, 13], name: "machdep.cpu.extfeatures", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[7, 1, 14], name: "machdep.cpu.feature_bits", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+    SysctlOidMeta { mib: &[7, 1, 15], name: "machdep.cpu.leaf7_feature_bits", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+    SysctlOidMeta { mib: &[7, 1, 16], name: "machdep.cpu.extfeature_bits", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
+    SysctlOidMeta { mib: &[7, 1, 17, 1], name: "machdep.cpu.address_bits.physical", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[7, 1, 17, 2], name: "machdep.cpu.address_bits.virtual", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 1, 1], name: "security.mac.amfi.allow_only_platform_code", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 1, 2], name: "security.mac.amfi.developer_mode_resolved", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 1, 3], name: "security.mac.amfi.developer_mode_status", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 1, 4], name: "security.mac.amfi.force_policy", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 1, 5], name: "security.mac.amfi.qa_root_certs_allowed", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 1, 6], name: "security.mac.amfi.unsigned_code_policy", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 1, 7], name: "security.mac.amfi.verbose_cs", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 2, 1], name: "security.mac.asp.active", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 2, 2], name: "security.mac.asp.bastion_profile_hash", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[9, 1, 2, 3], name: "security.mac.asp.recovery_boot_mode", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[9, 1, 2, 4], name: "security.mac.asp.willshutdown", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 3, 1], name: "security.mac.endpointsecurity.log_level", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 4, 1], name: "security.mac.sandbox.sandcastle.enabled", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 4, 2], name: "security.mac.sandbox.sentinel", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[9, 1, 8], name: "security.mac.vnode_enforce", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 9], name: "security.mac.proc_enforce", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 10], name: "security.mac.device_enforce", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
 ];
+
+const fn mib_strictly_less(a: &[i32], b: &[i32]) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i = 0;
+    while i < min_len {
+        if a[i] < b[i] {
+            return true;
+        }
+        if a[i] > b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+const _: () = {
+    let mut idx = 1;
+    while idx < SORTED_SYSCTL_LEAF_OIDS.len() {
+        assert!(
+            mib_strictly_less(
+                SORTED_SYSCTL_LEAF_OIDS[idx - 1].mib,
+                SORTED_SYSCTL_LEAF_OIDS[idx].mib
+            ),
+            "SORTED_SYSCTL_LEAF_OIDS must remain strictly sorted by mib"
+        );
+        idx += 1;
+    }
+};
 
 fn lookup_top_node_name(top: i32) -> Option<&'static str> {
     match top {
@@ -258,8 +322,21 @@ fn lookup_top_node_name(top: i32) -> Option<&'static str> {
         6 => Some("hw"),
         7 => Some("machdep"),
         8 => Some("user"),
+        9 => Some("security"),
         _ => None,
     }
+}
+
+fn is_interior_node_prefix(target: &[i32]) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    if target.len() == 1 && lookup_top_node_name(target[0]).is_some() {
+        return true;
+    }
+    SORTED_SYSCTL_LEAF_OIDS
+        .iter()
+        .any(|e| e.mib.len() > target.len() && e.mib.starts_with(target))
 }
 
 /// Handles `CTL_SYSCTL` (`mib[0] == 0`) meta-queries (`[0, 1]` `name`, `[0, 2]` `next`, `[0, 4]` `oidfmt`, `[0, 5]` `oiddescr`).
@@ -288,7 +365,9 @@ pub(super) fn try_handle_ctl_sysctl_meta(
                 if let Some(top_name) = lookup_top_node_name(target[0]) {
                     let mut b = top_name.as_bytes().to_vec();
                     b.push(0);
-                    return Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, &b, false));
+                    return Some(super::sysctl::write_sysctl_output(
+                        proc, oldp, oldlenp, &b, false,
+                    ));
                 }
             }
             Some(Err(Errno::Enoent))
@@ -297,7 +376,9 @@ pub(super) fn try_handle_ctl_sysctl_meta(
             let next_opt = if target.is_empty() || target == [1] {
                 SORTED_SYSCTL_LEAF_OIDS.first()
             } else if target.len() == 1 {
-                SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib[0] >= target[0])
+                SORTED_SYSCTL_LEAF_OIDS
+                    .iter()
+                    .find(|e| e.mib[0] >= target[0])
             } else {
                 SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib > target)
             };
@@ -322,17 +403,23 @@ pub(super) fn try_handle_ctl_sysctl_meta(
                 out.extend_from_slice(&ent.kind.to_le_bytes());
                 out.extend_from_slice(ent.fmt.as_bytes());
                 out.push(0);
-                return Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, &out, false));
+                return Some(super::sysctl::write_sysctl_output(
+                    proc, oldp, oldlenp, &out, false,
+                ));
             }
-            if target.len() == 1 && lookup_top_node_name(target[0]).is_some() {
+            if is_interior_node_prefix(target) {
                 let mut out = Vec::with_capacity(6);
                 out.extend_from_slice(&(CTLFLAG_RD | CTLTYPE_NODE).to_le_bytes());
                 out.extend_from_slice(b"N\0");
-                return Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, &out, false));
+                return Some(super::sysctl::write_sysctl_output(
+                    proc, oldp, oldlenp, &out, false,
+                ));
             }
             Some(Err(Errno::Enoent))
         }
-        5 => Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, b"\0", false)),
+        5 => Some(super::sysctl::write_sysctl_output(
+            proc, oldp, oldlenp, b"\0", false,
+        )),
         _ => None,
     }
 }

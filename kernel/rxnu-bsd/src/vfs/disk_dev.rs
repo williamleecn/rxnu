@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Stage M43 (`v7.3.0`), Stage M48 (`v8.3.0`), Stage M56 (`v10.1.0`) & Wave 11 (`Phase XLVII`) —
 //! Apple `IOStorageFamily` + `AppleAPFS` `IORegistry` Tree (`IOGUIDPartitionScheme`,
 //! `AppleAPFSContainerScheme -> AppleAPFSMedia (disk3) -> AppleAPFSContainer -> AppleAPFSVolume (disk3s1)`),
@@ -679,9 +681,13 @@ fn attach_synthesized_apfs_container(store_media: &Arc<RegistryEntry>, p1_bytes:
     vol_props.insert("Sealed", OsValue::string("No"));
     vol_props.insert("Status", OsValue::string("Online"));
     vol_props.insert("FormattedBy", OsValue::string("newfs_apfs (2313.60.2)"));
+    vol_props.insert("IOLocation", OsValue::string("1"));
     let apfs_vol = new_storage_class_entry(
-        "Macintosh HD - Data", "AppleAPFSVolume",
-        SUPERS_IOMEDIA, "com.apple.filesystems.apfs", vol_props,
+        "Macintosh HD - Data@1",
+        "AppleAPFSVolume",
+        SUPERS_IOMEDIA,
+        "com.apple.filesystems.apfs",
+        vol_props,
     );
     RegistryEntry::attach_child(&apfs_container, apfs_vol);
 }

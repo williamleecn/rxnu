@@ -49,7 +49,13 @@ pub(super) fn encode_darwin_stat64_info(
     } else {
         (uid, gid)
     };
-    let norm_mode = if matches!(norm_path, "/private/var/db/mds" | "/var/db/mds") && (info.mode & 0o170000) == 0o040000 { 0o040755 } else { info.mode };
+    let norm_mode = if matches!(norm_path, "/private/var/db/mds" | "/var/db/mds")
+        && (info.mode & 0o170000) == 0o040000
+    {
+        0o040755
+    } else {
+        info.mode
+    };
     let mut b = [0u8; 144];
     b[0..4].copy_from_slice(&dev_id.to_le_bytes());
     b[4..6].copy_from_slice(&norm_mode.to_le_bytes());
@@ -74,7 +80,11 @@ pub(super) fn encode_darwin_stat64_info(
     b
 }
 
-pub(super) fn resolve_dirfd_path(proc: &BsdProcess, dirfd: i32, raw_path: &str) -> BsdResult<String> {
+pub(super) fn resolve_dirfd_path(
+    proc: &BsdProcess,
+    dirfd: i32,
+    raw_path: &str,
+) -> BsdResult<String> {
     if raw_path.starts_with('/') {
         return resolve_cwd_path("/", raw_path);
     }
@@ -145,7 +155,8 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         | "kern.willshutdown"
         | "kern.willuserspacereboot"
         | "kern.darkboot"
-        | "vm.memory_pressure" => Some(&[1, 104]),
+        | "vm.memory_pressure"
+        | "vm.shared_region_pivot" => Some(&[1, 104]),
         "kern.memorystatus_vm_pressure_level" => Some(&[1, 296]),
         "net.inet.ip.forwarding" => Some(&[4, 2, 0, 1]),
         "net.inet.raw.pcblist_n" | "net.inet.raw.pcblist64" | "net.inet.raw.pcblist" => {
@@ -171,10 +182,10 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "hw.usermem" => Some(&[6, 6]),
         "hw.pagesize" | "hw.pagesize_compat" | "vm.pagesize" => Some(&[6, 7]),
         "hw.tbfrequency" | "hw.tbfrequency_compat" | "machdep.tsc.frequency" => Some(&[6, 112]),
-        "hw.cpufrequency" | "hw.cpufrequency_max" | "hw.cpufrequency_min"
-        | "hw.busfrequency" => Some(&[6, 112]),
+        "hw.cpufrequency" | "hw.cpufrequency_max" | "hw.cpufrequency_min" | "hw.busfrequency" => {
+            Some(&[6, 112])
+        }
         "hw.memsize" => Some(&[6, 24]),
-        "security.mac.asp.recovery_boot_mode" => Some(&[1, 100]),
         "hw.activecpu" | "hw.logicalcpu" | "hw.logicalcpu_max" | "hw.physicalcpu"
         | "hw.physicalcpu_max" => Some(&[6, 25]),
         "hw.cputype" => Some(&[6, 101]),
@@ -195,18 +206,10 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         | "hw.optional.mmx" => Some(&[6, 103]),
         "hw.optional.avx1_0" | "hw.optional.avx2_0" | "hw.optional.avx512f" | "hw.optional.aes"
         | "hw.optional.rdrand" | "hw.optional.bmi1" | "hw.optional.bmi2" => Some(&[6, 109]),
-        "machdep.cpu.brand_string" => Some(&[6, 110]),
         "hw.targettype" => Some(&[6, 111]),
         "hw.osenvironment" => Some(&[1, 107]),
         "hw.ephemeral_storage" => Some(&[1, 106]),
         "hw.use_kernelmanagerd" => Some(&[6, 113]),
-        "security.mac.amfi.developer_mode_status"
-        | "security.mac.amfi.developer_mode_resolved" => Some(&[1, 106]),
-        "security.mac.amfi.allow_only_platform_code"
-        | "security.mac.sandbox.sandcastle.enabled"
-        | "security.mac.asp.willshutdown"
-        | "vm.shared_region_pivot" => Some(&[1, 104]),
-        "security.mac.sandbox.sentinel" => Some(&[1, 107]),
         "kern.smp_per_cpu_dispatches" => Some(&[1, 124]),
         "kern.smp_per_cpu_syscalls" => Some(&[1, 125]),
         "kern.smp_per_cpu_ticks" => Some(&[1, 126]),
@@ -342,7 +345,9 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.addrperm_cfi_v34_summary" => Some(&[1, 256]),
         "kern.mach_workgroup_interval_summary" => Some(&[1, 257]),
         "kern.net_quic_gso_pacing_summary" => Some(&[1, 258]),
-        "kern.iokit_darkwake_summary" | "kern.iokit_pm_clamshell_darkwake_summary" => Some(&[1, 259]),
+        "kern.iokit_darkwake_summary" | "kern.iokit_pm_clamshell_darkwake_summary" => {
+            Some(&[1, 259])
+        }
         "kern.pci_virtio_mem_summary" => Some(&[1, 260]),
         "kern.kauth_cred_pac_v35_summary" => Some(&[1, 261]),
         "kern.mach_voucher_recipe_summary" => Some(&[1, 262]),
@@ -375,41 +380,95 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "sysctl.proc_native" => Some(&[1, 296]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
-        _ => None,
+        _ => super::sysctl_phase25::map_wave13_sysctl_name_to_mib(name),
     }
 }
 
-pub(super) fn apply_sysctl_write_if_any(proc: &BsdProcess, mib: &[i32], newp: u64, newlen: usize) {
+pub(super) fn apply_sysctl_write_if_any(
+    proc: &BsdProcess,
+    mib: &[i32],
+    newp: u64,
+    newlen: usize,
+) {
     if newp == 0 || newlen < 4 || mib.len() < 2 {
         return;
     }
-    if (mib[0], mib[1]) == (1, 209) && newlen >= crate::thread_rt_workgroup::THREAD_RT_CTL_WIRE_LEN {
-        if let Ok(raw24) = proc.task.vm.lock().read_user_bytes(newp, crate::thread_rt_workgroup::THREAD_RT_CTL_WIRE_LEN) {
-            let _ = proc.vfs.phase26.thread_rt_workgroup.apply_sysctl_ctl_wire(proc.pid, &raw24);
+    if (mib[0], mib[1]) == (1, 209)
+        && newlen >= crate::thread_rt_workgroup::THREAD_RT_CTL_WIRE_LEN
+    {
+        if let Ok(raw24) = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(newp, crate::thread_rt_workgroup::THREAD_RT_CTL_WIRE_LEN)
+        {
+            let _ = proc
+                .vfs
+                .phase26
+                .thread_rt_workgroup
+                .apply_sysctl_ctl_wire(proc.pid, &raw24);
         }
         return;
     }
     if (mib[0], mib[1]) == (1, 214) && newlen >= crate::atm_bank_voucher::ATM_BANK_CTL_WIRE_LEN {
-        if let Ok(raw24) = proc.task.vm.lock().read_user_bytes(newp, crate::atm_bank_voucher::ATM_BANK_CTL_WIRE_LEN) {
-            let _ = proc.vfs.phase27.atm_bank_voucher.apply_sysctl_ctl_wire(proc.pid, &raw24);
+        if let Ok(raw24) = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(newp, crate::atm_bank_voucher::ATM_BANK_CTL_WIRE_LEN)
+        {
+            let _ = proc
+                .vfs
+                .phase27
+                .atm_bank_voucher
+                .apply_sysctl_ctl_wire(proc.pid, &raw24);
         }
         return;
     }
     if (mib[0], mib[1]) == (1, 217) && newlen >= crate::mk_timer_sem::MK_TIMER_SEM_CTL_WIRE_LEN {
-        if let Ok(raw24) = proc.task.vm.lock().read_user_bytes(newp, crate::mk_timer_sem::MK_TIMER_SEM_CTL_WIRE_LEN) {
-            let _ = proc.vfs.phase28.mk_timer_sem.apply_sysctl_ctl_wire(proc.pid, &raw24);
+        if let Ok(raw24) = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(newp, crate::mk_timer_sem::MK_TIMER_SEM_CTL_WIRE_LEN)
+        {
+            let _ = proc
+                .vfs
+                .phase28
+                .mk_timer_sem
+                .apply_sysctl_ctl_wire(proc.pid, &raw24);
         }
         return;
     }
-    if (mib[0], mib[1]) == (1, 219) && newlen >= crate::dyld_named_entry::DYLD_NAMED_CTL_WIRE_LEN {
-        if let Ok(raw24) = proc.task.vm.lock().read_user_bytes(newp, crate::dyld_named_entry::DYLD_NAMED_CTL_WIRE_LEN) {
-            let _ = proc.vfs.phase28.dyld_named_entry.apply_sysctl_ctl_wire(proc.pid, &raw24);
+    if (mib[0], mib[1]) == (1, 219)
+        && newlen >= crate::dyld_named_entry::DYLD_NAMED_CTL_WIRE_LEN
+    {
+        if let Ok(raw24) = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(newp, crate::dyld_named_entry::DYLD_NAMED_CTL_WIRE_LEN)
+        {
+            let _ = proc
+                .vfs
+                .phase28
+                .dyld_named_entry
+                .apply_sysctl_ctl_wire(proc.pid, &raw24);
         }
         return;
     }
     if (mib[0], mib[1]) == (1, 222) && newlen >= crate::mach_clock_rpc::MACH_CLOCK_CTL_WIRE_LEN {
-        if let Ok(raw24) = proc.task.vm.lock().read_user_bytes(newp, crate::mach_clock_rpc::MACH_CLOCK_CTL_WIRE_LEN) {
-            let _ = proc.vfs.phase29.mach_clock_rpc.apply_sysctl_ctl_wire(proc.pid, &raw24);
+        if let Ok(raw24) = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(newp, crate::mach_clock_rpc::MACH_CLOCK_CTL_WIRE_LEN)
+        {
+            let _ = proc
+                .vfs
+                .phase29
+                .mach_clock_rpc
+                .apply_sysctl_ctl_wire(proc.pid, &raw24);
         }
         return;
     }
@@ -438,17 +497,29 @@ pub(super) fn apply_sysctl_write_if_any(proc: &BsdProcess, mib: &[i32], newp: u6
     }
 }
 
-pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: bool) -> BsdResult<(Vec<u8>, bool)> {
+pub(super) fn evaluate_sysctl_mib(
+    proc: &BsdProcess,
+    mib: &[i32],
+    is_native: bool,
+) -> BsdResult<(Vec<u8>, bool)> {
     if mib.len() < 2 {
         return Err(Errno::Einval);
     }
     match (mib[0], mib[1]) {
         (1, 1) => Ok((b"Darwin\0".to_vec(), false)),
-        (1, 2) => Ok((if is_native { b"24.2.0\0".to_vec() } else { b"24.0.0\0".to_vec() }, false)),
+        (1, 2) => Ok((
+            if is_native {
+                b"24.2.0\0".to_vec()
+            } else {
+                b"24.0.0\0".to_vec()
+            },
+            false,
+        )),
         (1, 3) => Ok((199506i32.to_le_bytes().to_vec(), true)),
         (1, 4) => Ok((
             if is_native {
-                b"Darwin Kernel Version 24.2.0: RXNU v40.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
+                b"Darwin Kernel Version 24.2.0: RXNU v40.0.0 Pure-Rust x86_64 Framekernel\0"
+                    .to_vec()
             } else {
                 b"RXNU Kernel Version 4.0.0: RXNU v40.0.0 Pure-Rust x86_64 Framekernel\0".to_vec()
             },
@@ -467,7 +538,10 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             } else {
                 let what = mib.get(2).copied().unwrap_or(0);
                 let arg = mib.get(3).copied().unwrap_or(0);
-                Ok((crate::macos_cli_top_ps::encode_kern_proc_kinfo_list(&proc.vfs, what, arg), false))
+                Ok((
+                    crate::macos_cli_top_ps::encode_kern_proc_kinfo_list(&proc.vfs, what, arg),
+                    false,
+                ))
             }
         }
         (1, 18) => Ok((16i32.to_le_bytes().to_vec(), true)),
@@ -482,7 +556,10 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 30) => Ok((512i32.to_le_bytes().to_vec(), true)),
         (1, 38) | (1, 49) => {
             let target_pid = mib.get(2).copied().unwrap_or(proc.pid as i32) as u32;
-            Ok((crate::macos_cli_top_ps::encode_kern_procargs2(&proc.vfs, target_pid)?, false))
+            Ok((
+                crate::macos_cli_top_ps::encode_kern_procargs2(&proc.vfs, target_pid)?,
+                false,
+            ))
         }
         (1, 100) => Ok((b"normal\0".to_vec(), false)),
         (1, 59) => {
@@ -493,28 +570,50 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (1, 71) => Ok((0i32.to_le_bytes().to_vec(), true)),
         (1, 101) => Ok((b"15.2\0".to_vec(), false)),
         (1, 102) => {
-            if SYSCTL_SINGLE_USER_MODE.load(Ordering::Acquire) != 0 {
-                Ok((b"-v -s dyld_flags=0x00000008\0".to_vec(), false))
-            } else {
-                Ok((b"dyld_flags=0x00000008\0".to_vec(), false))
-            }
+            let single_user = SYSCTL_SINGLE_USER_MODE.load(Ordering::Acquire) != 0;
+            Ok((
+                super::sysctl_phase25::resolve_live_kern_bootargs(single_user),
+                false,
+            ))
         }
         (1, 103) | (1, 118) => Ok((b"52584E55-1502-6000-8000-001122334455\0".to_vec(), false)),
         (1, 104) => Ok((0i32.to_le_bytes().to_vec(), true)),
-        (1, 105) => Ok((SYSCTL_SINGLE_USER_MODE.load(Ordering::Acquire).to_le_bytes().to_vec(), true)),
+        (1, 105) => Ok((
+            SYSCTL_SINGLE_USER_MODE
+                .load(Ordering::Acquire)
+                .to_le_bytes()
+                .to_vec(),
+            true,
+        )),
         (1, 106) => Ok((1i32.to_le_bytes().to_vec(), true)),
         (1, 107) => Ok((b"\0".to_vec(), false)),
         (1, 108) => {
             let status = SYSCTL_OSVARIANT_STATUS.load(Ordering::Acquire);
             Ok((status.to_le_bytes().to_vec(), true))
         }
-        (1, 109) => Ok((SYSCTL_MINIMAL_BOOT.load(Ordering::Acquire).to_le_bytes().to_vec(), true)),
-        (1, 110) => Ok((SYSCTL_INITPROC_SPAWNED.load(Ordering::Acquire).to_le_bytes().to_vec(), true)),
+        (1, 109) => Ok((
+            SYSCTL_MINIMAL_BOOT
+                .load(Ordering::Acquire)
+                .to_le_bytes()
+                .to_vec(),
+            true,
+        )),
+        (1, 110) => Ok((
+            SYSCTL_INITPROC_SPAWNED
+                .load(Ordering::Acquire)
+                .to_le_bytes()
+                .to_vec(),
+            true,
+        )),
         (1, 111) => Ok((b"/\0".to_vec(), false)),
         (1, 112) => Ok((b"Release\0".to_vec(), false)),
         (1, 113) => Ok((b"18.2\0".to_vec(), false)),
         (1, 114) => {
-            let flags: u64 = if proc.vfs.mounted_hfsplus_root().is_some() { 0x0000_0008 } else { 0 };
+            let flags: u64 = if proc.vfs.mounted_hfsplus_root().is_some() {
+                0x0000_0008
+            } else {
+                0
+            };
             Ok((flags.to_le_bytes().to_vec(), true))
         }
         (1, 115) => Ok((b"release\0".to_vec(), false)),
@@ -562,231 +661,7 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
                 .unwrap_or(0);
             Ok((xid.to_le_bytes().to_vec(), true))
         }
-        (1, 128) => {
-            let mut s = crate::vfs::query_hw_hid_summary(&proc.vfs);
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 129) => {
-            let mut s = crate::vfs::query_hw_gpu_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 130) => {
-            let mut s = crate::sandbox::sandbox_telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 131) => {
-            let mut s = crate::dylib_cache::dylib_cache_telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 132) => {
-            let mut s = crate::vfs::query_hw_rng_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 133) => {
-            let mut s = proc.vfs.fsevents.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 134) => {
-            let mut s = proc.vfs.audio_dsp.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 135) => {
-            let mut s = proc.vfs.display_ctl.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 136) => {
-            let mut s = proc.vfs.rlimit_ledger.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 137) => {
-            let mut s = crate::vfs::query_hw_vblk_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 138) => {
-            let mut s = proc.vfs.mach_exc.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 139) => {
-            let mut s = proc.vfs.net_stack.pf.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 140) => {
-            let mut s = proc.vfs.kdebug.format_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 141) => {
-            let mut s = proc
-                .vfs
-                .sysv_shm
-                .format_combined_summary(&proc.vfs.shared_region_telemetry);
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 142) => {
-            let mut s = crate::nvram::nvram_telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 143) => {
-            let st = rxnu_hal::sync::snapshot_lock_stats();
-            let s = alloc::format!(
-                "spin_fast={} spin_contended={} spin_loops={} spin_try_fails={} rw_rfast={} rw_rcont={} rw_wfast={} rw_wcont={} seq_reads={} seq_writes={} seq_retries={} sleep_cont={} active_lock_cpus={} selftest_ok={}\0",
-                st.spin_fast,
-                st.spin_contended,
-                st.spin_wait_loops,
-                st.spin_try_fails,
-                st.rw_read_fast,
-                st.rw_read_contended,
-                st.rw_write_fast,
-                st.rw_write_contended,
-                st.seqlock_reads,
-                st.seqlock_writes,
-                st.seqlock_retries,
-                st.sleep_mutex_contentions,
-                st.active_lock_cpus,
-                u8::from(st.selftest_passed),
-            );
-            Ok((s.into_bytes(), false))
-        }
-        (1, 144) => {
-            let mut s = crate::sched::ulock_turnstile::ulock_turnstile_telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 145) => {
-            let mut s = crate::sched::qos_clutch::sched_qos_telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 146) => {
-            let mut s = crate::psynch::psynch_telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 147) => {
-            let mut s = proc.vfs.posix_sem.telemetry_summary(proc.vfs.active_posix_shm_count());
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 148) => {
-            let mut s = proc.vfs.work_interval.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 149) => {
-            let mut s = proc.vfs.coalition_persona.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 150) => {
-            let mut s = crate::vfs::query_hw_vnet_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 151) => {
-            let mut s = proc.vfs.bsm_audit.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 152) => {
-            let mut s = proc.vfs.necp.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 153) => {
-            let mut s = proc.vfs.skywalk.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 154) => {
-            let mut s = rxnu_mach::voucher::voucher_telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 155) => {
-            let mut s = proc.vfs.vsock.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 156) => {
-            let mut s = proc.vfs.guarded_fd.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 157) => {
-            let mut s = proc.vfs.uuid_policy.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 158) => {
-            let mut s = proc.vfs.sfi_policy.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 159) => {
-            let mut s = proc.vfs.connectx.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 160) => {
-            let mut s = proc.vfs.vconsole.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 161) => {
-            let mut s = proc.vfs.os_reason.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 162) => {
-            let mut s = proc.vfs.fdinfo_ext.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 163) => {
-            let mut s = proc.vfs.syscall_reject.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 164) => {
-            let mut s = proc.vfs.net_tracker_qos.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 165) => {
-            let mut s = proc.vfs.vballoon.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 166) => {
-            let mut s = proc.vfs.endpoint_sec.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 167) => {
-            let mut s = proc.vfs.eventlink.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, 168) => {
-            let mut s = proc.vfs.sock_batch.telemetry_summary();
-            s.push('\0');
-            Ok((s.into_bytes(), false))
-        }
-        (1, leaf @ 169..=287) => {
+        (1, leaf @ 128..=287) => {
             super::sysctl_phase25::try_resolve_phase_summary_oid(proc, leaf)
                 .unwrap_or(Err(Errno::Enoent))
         }
@@ -818,9 +693,18 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
             let proto = mib.get(2).copied().unwrap_or(0);
             let leaf = mib.get(3).copied().unwrap_or(0);
             match (proto, leaf) {
-                (6, 301) => Ok((proc.vfs.net_stack.encode_pcblist_n(rxnu_net::IPPROTO_TCP), false)),
-                (17, 301) => Ok((proc.vfs.net_stack.encode_pcblist_n(rxnu_net::IPPROTO_UDP), false)),
-                (0, 301) => Ok((proc.vfs.net_stack.encode_pcblist_n(rxnu_net::IPPROTO_ICMP), false)),
+                (6, 301) => Ok((
+                    proc.vfs.net_stack.encode_pcblist_n(rxnu_net::IPPROTO_TCP),
+                    false,
+                )),
+                (17, 301) => Ok((
+                    proc.vfs.net_stack.encode_pcblist_n(rxnu_net::IPPROTO_UDP),
+                    false,
+                )),
+                (0, 301) => Ok((
+                    proc.vfs.net_stack.encode_pcblist_n(rxnu_net::IPPROTO_ICMP),
+                    false,
+                )),
                 (6, 302) | (17, 302) | (0, 302) => Ok((vec![0u8; 512], false)),
                 (0, 1) => Ok((0i32.to_le_bytes().to_vec(), true)),
                 _ => Err(Errno::Enoent),
@@ -833,7 +717,12 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
                 let af = mib.get(3).copied().unwrap_or(0);
                 let op = mib.get(4).copied().unwrap_or(rxnu_net::NET_RT_IFLIST2);
                 let if_idx = mib.get(5).copied().unwrap_or(0).max(0) as u16;
-                Ok((proc.vfs.net_stack.encode_net_rt_sysctl_filtered(op, af, if_idx), false))
+                Ok((
+                    proc.vfs
+                        .net_stack
+                        .encode_net_rt_sysctl_filtered(op, af, if_idx),
+                    false,
+                ))
             }
         }
         (4, 18) => {
@@ -866,9 +755,12 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (6, 4) => Ok((1234i32.to_le_bytes().to_vec(), true)),
         (6, 5) | (6, 6) => Ok(((2048u64 * 1024 * 1024).to_le_bytes().to_vec(), true)),
         (6, 7) => Ok((4096u64.to_le_bytes().to_vec(), true)),
-        (6, 24) | (6, 240) => {
-            Ok((crate::macos_cli_top_ps::live_hw_memsize_bytes().to_le_bytes().to_vec(), true))
-        }
+        (6, 24) | (6, 240) => Ok((
+            crate::macos_cli_top_ps::live_hw_memsize_bytes()
+                .to_le_bytes()
+                .to_vec(),
+            true,
+        )),
         (6, 101) => Ok((0x0100_0007u32.to_le_bytes().to_vec(), true)),
         (6, 102) => Ok((3u32.to_le_bytes().to_vec(), true)),
         (6, 103) => Ok((1u32.to_le_bytes().to_vec(), true)),
@@ -882,6 +774,8 @@ pub(super) fn evaluate_sysctl_mib(proc: &BsdProcess, mib: &[i32], is_native: boo
         (6, 111) => Ok((b"Mac\0".to_vec(), false)),
         (6, 112) => Ok((1_000_000_000u64.to_le_bytes().to_vec(), true)),
         (6, 113) => Ok((0u32.to_le_bytes().to_vec(), true)),
+        (7, _) | (9, _) => super::sysctl_phase25::try_evaluate_wave13_sysctl_mib(mib)
+            .unwrap_or(Err(Errno::Enoent)),
         _ => Err(Errno::Enoent),
     }
 }

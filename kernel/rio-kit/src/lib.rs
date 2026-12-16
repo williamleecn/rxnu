@@ -544,6 +544,7 @@ impl IoRegistry {
             Arc::clone(&pm_root_domain_svc) as Arc<dyn ServiceInstance>,
         );
         pm_root_domain_svc.bind_entry(&pm_root_domain_entry);
+        iopm_root_domain::seed_platform_devicetree_nodes(&platform_expert_entry);
         Self {
             root,
             resources,
@@ -692,9 +693,8 @@ fn entry_matches_dict(node: &RegistryEntry, matching: &OsValue) -> bool {
                         node.name() == s.as_str() || ioname_prop == Some(s.as_str())
                     }
                     OsValue::Array(items) => items.iter().any(|item| {
-                        item.as_str().is_some_and(|s| {
-                            node.name() == s || ioname_prop == Some(s)
-                        })
+                        item.as_str()
+                            .is_some_and(|s| node.name() == s || ioname_prop == Some(s))
                     }),
                     _ => false,
                 };

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable 5-Stage macOS 15.2 Sequoia Graphical RecoveryOS Aqua, Storage, Browser & Terminal Verifier.
+"""Portable 3..7-Stage macOS 15.2 Sequoia Graphical RecoveryOS All-Utilities & Terminal Verifier.
 
 Drives and asserts the complete unmodified Apple Graphical RecoveryOS pipeline on RXNU:
   - Stage 1 (`Language Chooser.app`): GOP `--pmemsave-gop --cursor-diff --assert-gui-window
@@ -8,16 +8,12 @@ Drives and asserts the complete unmodified Apple Graphical RecoveryOS pipeline o
     `Language Chooser`, visual/menubar change vs Stage 1, survival past `T + 60.0s`
     `_fireReleaseTimer:` (`--springboard-dwell-sec`, default 65s) with 0 `#UD` crashes, GOP
     cursor gate, and batched `RC=0` on `/usr/bin/pgrep` & `/usr/bin/pkill -0` via `sysmond`.
-  - Stage 3 (`Disk Utility.app` v22.7 + `/usr/sbin/diskutil list` + `Cmd+Q`, when `--stages` >= 4):
-    Launches unmodified Apple `Disk Utility.app` from `Recovery Springboard.app` Row 4 `(640, 451)`
-    + `Continue` `(822, 521)`, verifies settled Aqua split-view window + GOP cursor gate, asserts
-    `/usr/sbin/diskutil list` `RC=0` (`disk0` + `Apple_HFS`), and quits via `Cmd+Q`.
-  - Stage 4 (`Safari.app` v18.2 / `Time Machine System Restore.app` / `Startup Security Utility.app`
-    + `Cmd+Q`, when `--stages 5`): Launches the selected official Apple RecoveryOS GUI app (default
-    `Safari.app` from Row 3 `(640, 359)` + `Continue` `(822, 521)` rendering Apple's local Recovery
-    HTML `RecoveryInformationIntel.html`), audits `Safari` & `WebKit` XPC processes + GOP cursor
-    gate, and quits cleanly via `Cmd+Q` (`exit_code == 0`) restoring `Recovery Springboard.app`.
-  - Stage 5 / Final Stage (`Terminal.app` v2.14 Aqua Window & VirtIO-Keyboard PTY Input): Launches
+  - Intermediate Utility Stages (`--stages 4..7` or `--utilities`):
+    * `Disk Utility.app` v22.7 (Row 4 `(640, 451)` + `Continue` `(825, 522)`, `/usr/sbin/diskutil list`, `Cmd+Q`)
+    * `Safari.app` v18.2 (Row 3 `(640, 359)` + `Continue` `(825, 522)`, `RecoveryInformationIntel.html`, WebKit XPC audit, `Cmd+Q`)
+    * `Time Machine System Restore.app` (Row 1 `(640, 175)` + `Continue` `(825, 522)`, GOP cursor gate, `Cmd+Q`)
+    * `Startup Security Utility.app` (Menu Bar `Utilities` `(244, 12)` -> `(244, 40)`, GOP cursor gate, modal-safe `Cmd+Q`)
+  - Final Stage (`Terminal.app` v2.14 Aqua Window & VirtIO-Keyboard PTY Input): Launches
     unmodified Apple `Terminal.app` (`Cmd+Shift+T`), waits for cascade window & PTY (`/dev/ttys000`
     `-bash`) settle, clicks `TTView` `(638, 330)`, streams QMP VirtIO-Keyboard keystrokes, verifies
     PTY proof file output, and runs final GOP + multi-head (`--device both`) framebuffer gates.
@@ -46,6 +42,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from recoveryos_gui_stages import (  # noqa: E402,F401
+    ALL_RECOVERY_UTILITY_SPECS,
     ASCII_TO_QCODE,
     DISK_UTILITY_SPEC,
     GUEST_PROOF_PATH,
@@ -55,15 +52,20 @@ from recoveryos_gui_stages import (  # noqa: E402,F401
     MENUBAR_UTILITIES_STARTUP_SECURITY_CENTER,
     MENUBAR_UTILITIES_TERMINAL_CENTER,
     SAFARI_RECOVERY_HTML_URL,
+    SAFARI_SPEC,
     SCREEN_H,
     SCREEN_W,
     SPRINGBOARD_CONTINUE_BUTTON_CENTER,
     SPRINGBOARD_ROW1_TIME_MACHINE_CENTER,
     SPRINGBOARD_ROW3_SAFARI_CENTER,
     SPRINGBOARD_ROW4_DISK_UTILITY_CENTER,
+    SPRINGBOARD_TITLEBAR_FOCUS_CENTER,
     STAGE4_APP_SPECS,
+    STARTUP_SECURITY_SPEC,
     TABLET_ABS_MAX,
     TERMINAL_TTVIEW_CENTER,
+    TIME_MACHINE_SPEC,
+    UTILITY_SPECS_BY_KEY,
     GateAssertionError,
     HarnessRuntimeError,
     PipelineContext,
@@ -457,13 +459,14 @@ def run_stage2_recovery_springboard(
             s2_poll_json, ctx.env, ctx.logger, f"stage2-poll-{sb_poll}", ctx.repo_root,
         )
         an2 = poll_rep.get("analysis", {})
-        sha2, mb_edges2 = an2.get("rgb_sha256", ""), int(an2.get("menubar_region", {}).get("edge_pixels", 0))
+        sha2 = an2.get("rgb_sha256", "")
         colors2 = int(an2.get("unique_colors", 0))
-        if sha2 and sha2 != s1_sha and s2_poll_png.is_file() and an2.get("classification") == "gui_window" and colors2 >= 1800:
+        if sha2 and sha2 != s1_sha:
             sb_started_t0 = sb_started_t0 or time.monotonic()
+        if sha2 and sha2 != s1_sha and s2_poll_png.is_file() and an2.get("classification") == "gui_window" and colors2 >= 1800:
             s2_visual_ok = True
             break
-        if sb_poll in (18, 32) and not s2_visual_ok and an2.get("classification") == "gui_window":
+        if sb_poll in (18, 32) and not s2_visual_ok and sha2 == s1_sha and an2.get("classification") == "gui_window":
             ctx.logger.info("[Stage 2] Language Chooser still visible; re-focusing (640, 344) + retrying Return...")
             qmp_move_and_click(ctx.qmp_sock, 640, 344, click=True)
             time.sleep(2.5 if ctx.is_tcg else 0.6)
@@ -472,8 +475,8 @@ def run_stage2_recovery_springboard(
     if not s2_visual_ok or sb_started_t0 is None:
         dump_guest_diagnostics_on_failure(ctx, "stage2_springboard_timeout")
         raise GateAssertionError("Stage 2 failed: Recovery Springboard 4-row Utilities window + Menu Bar not observed")
-    # Preserve >= 65.0s _fireReleaseTimer: dwell 100% untouched
-    ctx.logger.info(f"[Stage 2] Dwelling >= {dwell_sec:.1f}s since Springboard start (T+60s _fireReleaseTimer: 0-#UD check)...")
+    # Preserve >= 65.0s _fireReleaseTimer: dwell 100% untouched from initial Springboard transition
+    ctx.logger.info(f"[Stage 2] Dwelling >= {dwell_sec:.1f}s since Springboard transition (T+60s _fireReleaseTimer: 0-#UD check)...")
     while (elapsed_sb := time.monotonic() - sb_started_t0) < dwell_sec:
         ctx.check_alive("stage2_springboard_dwell")
         time.sleep(min(2.0, dwell_sec - elapsed_sb))
@@ -500,7 +503,7 @@ def run_stage2_recovery_springboard(
         'echo "__S2_PS__"; /bin/ps auxww; '
         'echo "__S2_SCHED__"; /usr/sbin/sysctl kern.rxnu_sched_dump; '
         'echo "__S2_PG_WS__"; /usr/bin/pgrep -x WindowServer; echo "S2_PG_WS_RC=$?"; '
-        'echo "__S2_PG_SB__"; /usr/bin/pgrep -f "Recovery Springboard"; echo "S2_PG_SB_RC=$?"; '
+        'echo "__S2_PG_SB__"; /usr/bin/pgrep -f "[R]ecovery Springboard"; echo "S2_PG_SB_RC=$?"; '
         'echo "__S2_PK_WS__"; /usr/bin/pkill -0 WindowServer 2>&1; echo "S2_PK_WS_RC=$?"; echo "__S2_END__"'
     )
     _, s2_out = ctx.serial.run_cmd(batched_s2_cmd, "s2_batch_audit", ctx.proc, timeout_s=45.0)
@@ -520,7 +523,7 @@ def run_stage2_recovery_springboard(
     sb_pid = parse_first_pid(pg_sb_sec)
     if parse_tag_int(pg_sb_sec, "S2_PG_SB_RC") != 0 or sb_pid is None:
         dump_guest_diagnostics_on_failure(ctx, "stage2_pgrep_sb")
-        raise GateAssertionError(f'Stage 2 /usr/bin/pgrep -f "Recovery Springboard" failed:\n{pg_sb_sec}')
+        raise GateAssertionError(f'Stage 2 /usr/bin/pgrep -f "[R]ecovery Springboard" failed:\n{pg_sb_sec}')
     if parse_tag_int(pk_ws_sec, "S2_PK_WS_RC") != 0 or "sysmond service not found" in pk_ws_sec or "Cannot get process list" in pk_ws_sec:
         dump_guest_diagnostics_on_failure(ctx, "stage2_pkill_ws")
         raise GateAssertionError(f"Stage 2 /usr/bin/pkill -0 WindowServer failed:\n{pk_ws_sec}")
@@ -533,22 +536,46 @@ def run_stage2_recovery_springboard(
     }, s2_png, s2_sha, ws_pid, sb_pid
 
 
+def resolve_utility_pipeline(args: argparse.Namespace) -> list[SpringboardUtilitySpec]:
+    """Resolves the ordered list of RecoveryOS utility apps to run between Stage 2 and Terminal.app."""
+    if getattr(args, "utilities", None):
+        tokens = [tok.strip().lower() for tok in str(args.utilities).split(",") if tok.strip()]
+        if not tokens:
+            raise HarnessRuntimeError("--utilities must specify at least one utility key")
+        unknown = [tok for tok in tokens if tok not in UTILITY_SPECS_BY_KEY]
+        if unknown:
+            valid = ", ".join(sorted(UTILITY_SPECS_BY_KEY))
+            raise HarnessRuntimeError(f"Unknown --utilities key(s) {unknown}; valid keys: {valid}")
+        return [UTILITY_SPECS_BY_KEY[tok] for tok in tokens]
+    stages_n = int(args.stages)
+    if stages_n <= 3:
+        return []
+    if stages_n == 4:
+        return [DISK_UTILITY_SPEC]
+    if stages_n == 5:
+        return [DISK_UTILITY_SPEC, STAGE4_APP_SPECS[args.stage4_app]]
+    if stages_n == 6:
+        return [DISK_UTILITY_SPEC, SAFARI_SPEC, TIME_MACHINE_SPEC]
+    return list(ALL_RECOVERY_UTILITY_SPECS)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     default_base = Path(os.environ.get("BASESYSTEM_HFS_IMG", str(REPO_ROOT.parent / "macos15_base" / "BaseSystem_15.2_rxnu.img")))
     env_dt, env_ovmf = os.environ.get("RXNU_DEVTOOLS_IMG"), os.environ.get("OVMF_CODE")
     env_art, env_smp, env_to = os.environ.get("RXNU_GUI_ARTIFACT_DIR"), os.environ.get("RXNU_GUI_SMP"), os.environ.get("QEMU_TIMEOUT")
     p = argparse.ArgumentParser(
         description=(
-            "End-to-end 5-Stage (or 4/3-Stage) macOS 15.2 Sequoia Graphical RecoveryOS verifier: "
+            "End-to-end 3..7-Stage macOS 15.2 Sequoia Graphical RecoveryOS All-Utilities verifier: "
             "Language Chooser.app -> Recovery Springboard.app (+ >=65s dwell & sysmond/pgrep/pkill) "
-            "-> Disk Utility.app (+ /usr/sbin/diskutil list & Cmd+Q) "
-            "-> Safari.app / Time Machine / Startup Security (+ WebKit/Aqua audit & Cmd+Q) "
-            "-> Apple Terminal.app Aqua Window & QMP VirtIO-Keyboard PTY command execution."
+            "-> Disk Utility.app -> Safari.app (+ WebKit XPC) -> Time Machine System Restore.app "
+            "-> Startup Security Utility.app -> Apple Terminal.app Aqua Window & VirtIO-Keyboard PTY."
         )
     )
-    p.add_argument("--stages", choices=("5", "4", "3"), default="5", help="Graphical RecoveryOS pipeline stages: 5 adds Stage-4 RecoveryOS GUI app; 4 stops after Disk Utility -> Terminal; 3 runs Chooser -> Springboard -> Terminal (default: 5)")
-    p.add_argument("--stage4-app", choices=("safari", "time-machine", "startup-security"), default="safari", help="Official Apple RecoveryOS GUI app launched in Stage 4 when --stages 5 is active (default: safari)")
-    p.add_argument("--stage4-launch-mode", choices=("auto", "springboard-ui", "aqua-exec"), default="auto", help="Stage 4 RecoveryOS GUI app launch strategy when --stages 5 is active (default: auto)")
+    p.add_argument("--stages", choices=("7", "6", "5", "4", "3"), default="5", help="Graphical RecoveryOS pipeline stages: 7 runs all 4 utilities + Terminal; 6 runs Disk Utility + Safari + Time Machine + Terminal; 5 runs Disk Utility + --stage4-app + Terminal; 4 runs Disk Utility + Terminal; 3 runs Chooser -> Springboard -> Terminal (default: 5)")
+    p.add_argument("--stage4-app", choices=("safari", "time-machine", "time_machine", "startup-security", "startup_security"), default="safari", help="Official Apple RecoveryOS GUI app launched in Stage 4 when --stages 5 is active (default: safari)")
+    p.add_argument("--stage4-launch-mode", choices=("auto", "springboard-ui", "aqua-exec"), default="auto", help="Stage 4+ RecoveryOS GUI app launch strategy (default: auto)")
+    p.add_argument("--utilities", default=None, help="Optional comma-separated utility list overriding intermediate stages (e.g. disk_utility,safari,time_machine,startup_security)")
+    p.add_argument("--utility-launch-mode", choices=("auto", "springboard-ui", "aqua-exec"), default=None, help="Optional unified launch strategy override for all intermediate utility stages")
     p.add_argument("--basesystem-img", type=Path, default=default_base, help="Dual-partition BaseSystem_15.2_rxnu.img path")
     p.add_argument("--devtools-img", type=Path, default=Path(env_dt) if env_dt else None, help="Optional RXNUDEV1 FAT32 disk image")
     p.add_argument("--ovmf-code", type=Path, default=Path(env_ovmf) if env_ovmf else None, help="UEFI OVMF_CODE.fd / edk2-x86_64-code.fd path")
@@ -560,18 +587,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-cs-verify", action="store_true", default=os.environ.get("RXNU_NO_CS_VERIFY") == "1", help="Pack rxnu_no_cs_verify sentinel to bypass SHA-256 code-signature verification (fast dev mode)")
     p.add_argument("--artifact-dir", type=Path, default=Path(env_art) if env_art else None, help="Directory to export stage PNGs, JSON reports, logs & summary.json")
     p.add_argument("--keep-workdir", action="store_true", help="Retain temporary mkdtemp workspace directory after exit")
-    p.add_argument("--timeout-sec", type=int, default=int(env_to) if env_to else None, help="Outer wall-clock timeout in seconds (default on tcg: 2600 for 5-stage, 2100 for 4-stage, 1600 for 3-stage; 480 on kvm/hvf)")
+    p.add_argument("--timeout-sec", type=int, default=int(env_to) if env_to else None, help="Outer wall-clock timeout in seconds (default on tcg: 3600 for 7-stage, 3100 for 6-stage, 2600 for 5-stage, 2100 for 4-stage, 1600 for 3-stage; 480-720 on kvm/hvf)")
     p.add_argument("--springboard-dwell-sec", type=float, default=65.0, help="Mandatory Recovery Springboard survival dwell in seconds past T+60s _fireReleaseTimer: (default: 65.0)")
     p.add_argument("--cursor-settle-ms", type=int, default=None, help="Pointer settle window in ms for --cursor-diff (default: 3000 on tcg, 1200 on kvm/hvf)")
     p.add_argument("--key-delay-ms", type=int, default=None, help="Inter-keystroke delay in ms for VirtIO-Keyboard typing (default: 65 on tcg, 25 on kvm/hvf)")
-    p.add_argument("--disk-utility-launch-mode", choices=("auto", "springboard-ui", "aqua-exec"), default="auto", help="Disk Utility.app launch strategy when --stages >= 4 (default: auto)")
+    p.add_argument("--disk-utility-launch-mode", choices=("auto", "springboard-ui", "aqua-exec"), default="auto", help="Disk Utility.app launch strategy when --utility-launch-mode is unset (default: auto)")
     p.add_argument("--terminal-launch-mode", choices=("auto", "hotkey", "utilities-menu", "aqua-exec"), default="auto", help="Terminal.app launch strategy (default: auto)")
     p.add_argument("--proof-token", default="RXNU_AQUA_TERMINAL_OK", help="Proof string typed via QMP VirtIO-Keyboard into Terminal.app")
     return p
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
-    pipeline_stages = int(args.stages)
     workdir = Path(tempfile.mkdtemp(prefix="rxnu_gui_verify_"))
     stage_out = workdir / "artifacts"
     stage_out.mkdir(parents=True, exist_ok=True)
@@ -580,16 +606,22 @@ def run_pipeline(args: argparse.Namespace) -> int:
     serial = SerialConsoleClient(serial_sock, stage_out / "serial.log", logger, watchdog)
     proc: subprocess.Popen[str] | None = None
     allowed_sigterm_pids: set[int] = set()
-    summary: dict[str, Any] = {"passed": False, "pipeline_stages": pipeline_stages, "stages": {}}
-    if pipeline_stages >= 5:
-        summary["stage4_app"] = args.stage4_app
+    summary: dict[str, Any] = {"passed": False, "pipeline_stages": int(args.stages), "stages": {}}
     try:
+        utility_specs = resolve_utility_pipeline(args)
+        pipeline_stages = 3 + len(utility_specs)
+        summary["pipeline_stages"] = pipeline_stages
+        summary["utilities_executed"] = [u.slug for u in utility_specs]
+        if int(args.stages) >= 5 and not args.utilities:
+            summary["stage4_app"] = args.stage4_app.replace("_", "-")
         env = build_toolchain_env()
         accel_mode, accel_args, virtio_iommu = resolve_accel(args.accel, args.qemu_bin)
         is_tcg = accel_mode == "tcg"
         smp = args.smp if args.smp is not None else (2 if is_tcg else 4)
-        default_tcg_to = {"5": 2600, "4": 2100, "3": 1600}[args.stages]
-        timeout_sec = args.timeout_sec if args.timeout_sec is not None else (default_tcg_to if is_tcg else 480)
+        base_tcg_to = {"7": 3600, "6": 3100, "5": 2600, "4": 2100, "3": 1600}[str(args.stages)]
+        default_tcg_to = max(base_tcg_to, 1600 + 500 * len(utility_specs))
+        default_hw_to = 720 if len(utility_specs) >= 3 else 480
+        timeout_sec = args.timeout_sec if args.timeout_sec is not None else (default_tcg_to if is_tcg else default_hw_to)
         cursor_settle_ms = args.cursor_settle_ms if args.cursor_settle_ms is not None else (3000 if is_tcg else 1200)
         key_delay_ms = args.key_delay_ms if args.key_delay_ms is not None else (65 if is_tcg else 25)
         poll_slice_s = 7.5 if is_tcg else 2.5
@@ -623,15 +655,17 @@ def run_pipeline(args: argparse.Namespace) -> int:
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-display", "none", "-no-reboot",
         ])
         summary["config"] = {
-            "pipeline_stages": pipeline_stages, "stage4_app": args.stage4_app if pipeline_stages >= 5 else None,
+            "pipeline_stages": pipeline_stages, "requested_stages": int(args.stages),
+            "stage4_app": summary.get("stage4_app"), "utilities": [u.slug for u in utility_specs],
             "accel": accel_mode, "smp": smp, "memory_mb": args.memory_mb, "timeout_sec": timeout_sec,
             "springboard_dwell_sec": args.springboard_dwell_sec, "cursor_settle_ms": cursor_settle_ms,
             "key_delay_ms": key_delay_ms, "poll_slice_sec": poll_slice_s,
             "disk_utility_launch_mode": args.disk_utility_launch_mode,
-            "stage4_launch_mode": args.stage4_launch_mode, "terminal_launch_mode": args.terminal_launch_mode,
+            "stage4_launch_mode": args.stage4_launch_mode, "utility_launch_mode": args.utility_launch_mode,
+            "terminal_launch_mode": args.terminal_launch_mode,
         }
         logger.info(
-            f"Booting QEMU Graphical RecoveryOS [stages={pipeline_stages}, stage4_app={args.stage4_app}, "
+            f"Booting QEMU Graphical RecoveryOS [stages={pipeline_stages}, utilities={[u.slug for u in utility_specs]}, "
             f"accel={accel_mode}, smp={smp}, timeout={timeout_sec}s]..."
         )
         boot_t0 = time.monotonic()
@@ -670,22 +704,17 @@ def run_pipeline(args: argparse.Namespace) -> int:
         summary["stages"]["stage2_recovery_springboard"] = s2_rec
         cur_base_png, cur_base_sha = s2_png, s2_sha
 
-        if pipeline_stages >= 4:
-            du_rec, cur_base_png, cur_base_sha = run_springboard_utility_cycle(
-                ctx, DISK_UTILITY_SPEC, "Stage 3 (Disk Utility.app)", args.disk_utility_launch_mode,
+        for stage_idx, u_spec in enumerate(utility_specs, start=3):
+            u_mode = args.utility_launch_mode or (
+                args.disk_utility_launch_mode if u_spec.slug == "disk_utility" else args.stage4_launch_mode
+            )
+            u_rec, cur_base_png, cur_base_sha = run_springboard_utility_cycle(
+                ctx, u_spec, f"Stage {stage_idx} ({u_spec.display_name})", u_mode,
                 sb_pid, cur_base_png, cur_base_sha, s2_png,
             )
-            summary["stages"][DISK_UTILITY_SPEC.summary_key] = du_rec
-
-        if pipeline_stages >= 5:
-            s4_spec = STAGE4_APP_SPECS[args.stage4_app]
-            s4_rec, cur_base_png, cur_base_sha = run_springboard_utility_cycle(
-                ctx, s4_spec, f"Stage 4 ({s4_spec.display_name})", args.stage4_launch_mode,
-                sb_pid, cur_base_png, cur_base_sha, s2_png,
-            )
-            summary["stages"][s4_spec.summary_key] = s4_rec
-            if "webkit_pids" in s4_rec:
-                summary["webkit_pids"] = s4_rec["webkit_pids"]
+            summary["stages"][u_spec.summary_key] = u_rec
+            if "webkit_pids" in u_rec:
+                summary["webkit_pids"] = u_rec["webkit_pids"]
 
         term_stage_label = f"Stage {pipeline_stages} (Terminal.app)"
         term_rec = run_final_stage_terminal_aqua(
@@ -697,7 +726,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         summary["total_elapsed_sec"] = round(time.monotonic() - boot_t0, 2)
         logger.info(
             f"ALL {pipeline_stages} GRAPHICAL RECOVERYOS STAGES PASSED in {summary['total_elapsed_sec']:.1f}s "
-            f"(ws={ws_pid}, sb={sb_pid}, term={term_rec['terminal_pid']}, crashes=0)!"
+            f"(ws={ws_pid}, sb={sb_pid}, utilities={[u.slug for u in utility_specs]}, term={term_rec['terminal_pid']}, crashes=0)!"
         )
         return EXIT_OK
     except GateAssertionError as exc:

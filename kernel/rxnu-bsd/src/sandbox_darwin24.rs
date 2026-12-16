@@ -1,6 +1,6 @@
-//! Wave 12 (`Phase XLVIII`, `v47.0.0` GA) — 100% `#![forbid(unsafe_code)]` Darwin 24
-//! (`macOS 15.2`, `Sandbox-2401.61.2`) Real `#381 __mac_syscall("Sandbox", call, arg)` ABI
-//! Handlers backing `libsystem_sandbox.dylib`, `libsystem_secinit.dylib`, `/usr/libexec/secinitd`,
+//! Wave 12 (`Phase XLVIII`, `v47.0.0` GA) & Wave 13 (`Phase XLIX`) — 100% `#![forbid(unsafe_code)]`
+//! Darwin 24 (`macOS 15.2`, `Sandbox-2401.61.2`) Real `#381 __mac_syscall("Sandbox", call, arg)`
+//! ABI Handlers backing `libsystem_sandbox.dylib`, `libsystem_secinit.dylib`, `/usr/libexec/secinitd`,
 //! `/usr/libexec/containermanagerd`, `/Applications/Safari.app`, and `WebKit` XPC Helpers!
 
 use crate::errno::{BsdResult, Errno};
@@ -67,7 +67,8 @@ pub fn apply_darwin24_compiled_bytecode(
     Ok(0)
 }
 
-/// Evaluates Darwin 24 real `#381 __mac_syscall("Sandbox", call, arg)` selectors (`3, 4, 5, 6, 7, 13, 51, 66, 67, 80`).
+/// Evaluates Darwin 24 real `#381 __mac_syscall("Sandbox", call, arg)` selectors
+/// (`1, 3..7, 13, 51, 66, 67, 75..77, 80, 0x105`).
 pub fn evaluate_darwin24_sandbox_selector(
     proc: &BsdProcess,
     call: i32,
@@ -475,6 +476,35 @@ pub fn evaluate_darwin24_sandbox_selector(
                     .write_user_bytes(out_ptr, &flags.to_le_bytes())
                     .map_err(Errno::from_kern_return)?;
             }
+            Ok(0)
+        }
+        SANDBOX_DARWIN24_ROOTLESS_SET_STORAGE_CLASS => {
+            if arg_uptr < 0x1000 {
+                return Err(Errno::Einval);
+            }
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr, 16)
+                .map_err(Errno::from_kern_return)?;
+            let fd = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as i32;
+            let class_ptr = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+            if class_ptr < 0x1000 {
+                return Err(Errno::Einval);
+            }
+            let storage_class = proc
+                .task
+                .vm
+                .lock()
+                .read_user_cstring(class_ptr, 128)
+                .map_err(Errno::from_kern_return)?;
+            if storage_class.is_empty() {
+                return Err(Errno::Einval);
+            }
+            let path = proc.fds.lock().get_fd_path(fd)?;
+            proc.vfs
+                .set_xattr(&path, XATTR_APPLE_ROOTLESS, storage_class.into_bytes(), 0)?;
             Ok(0)
         }
         _ => Ok(0),

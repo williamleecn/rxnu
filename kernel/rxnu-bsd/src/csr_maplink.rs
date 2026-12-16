@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Stage M90 (`v17.0.0` GA) — Darwin `#483 csrctl` (`xnu/bsd/sys/csr.h` System Integrity
-//! Protection `CSR_ALLOW_*` State Machine & NVRAM `csr-active-config` Sync),
-//! `#550 map_with_linking_np` (Zero-Fault Page-In Chained-Fixup Batch Region Mapper),
-//! & `#556 sys_coalition_policy_set` / `#557 sys_coalition_policy_get` Coalition QoS Suppression
-//! Engine + `sysctl kern.csr_maplink_summary` (`[1, 171]`) Subsystem.
+//! Stage M90 (`v17.0.0` GA) & Wave 13 (`Phase XLIX`, `M242`) — Darwin `#483 csrctl`
+//! (`xnu/bsd/sys/csr.h` System Integrity Protection `CSR_ALLOW_*` State Machine, Op 2 Pending
+//! Config & NVRAM `csr-active-config` Bidirectional Sync), `#550 map_with_linking_np`
+//! (Zero-Fault Page-In Chained-Fixup Batch Region Mapper), & `#556 sys_coalition_policy_set` /
+//! `#557 sys_coalition_policy_get` Coalition QoS Suppression Engine + `sysctl` (`[1, 171]`).
 
 pub use crate::csr_maplink_consts::*;
 
@@ -43,7 +43,7 @@ impl Default for CsrMaplinkSubsystem {
 }
 
 impl CsrMaplinkSubsystem {
-    /// Creates a `CsrMaplinkSubsystem` initialized with `CSR_DEFAULT_BASESYSTEM_CONFIG` (`0x067F`).
+    /// Creates a `CsrMaplinkSubsystem` initialized with `CSR_DEFAULT_BASESYSTEM_CONFIG` (`0x066F`).
     pub const fn new() -> Self {
         Self {
             active_csr_config: AtomicU32::new(CSR_DEFAULT_BASESYSTEM_CONFIG),
@@ -64,7 +64,28 @@ impl CsrMaplinkSubsystem {
         self.active_csr_config.load(Ordering::Acquire)
     }
 
-    /// Synchronizes `active_csr_config` from a 4-byte little-endian `IODTNVRAM` `csr-active-config` blob.
+    /// Returns the pending 32-bit SIP `CSR_ALLOW_*` bitmask stored in `IODTNVRAM` (`csr-active-config`),
+    /// returning `0` if explicitly cleared (`csrutil clear`), or falling back to `active_csr_config()`.
+    #[inline]
+    pub fn pending_csr_config(&self) -> u32 {
+        if let Some(raw) = crate::nvram::get_kernel_nvram_u32_le(CSR_NVRAM_ACTIVE_CONFIG_KEY) {
+            raw & CSR_VALID_FLAGS_MASK
+        } else if crate::nvram::is_nvram_csr_config_cleared() {
+            0
+        } else {
+            self.active_csr_config()
+        }
+    }
+
+    /// Promotes the current pending `IODTNVRAM` `csr-active-config` value into `active_csr_config`.
+    #[inline]
+    pub fn sync_active_from_nvram(&self) -> u32 {
+        let cfg = self.pending_csr_config();
+        self.active_csr_config.store(cfg, Ordering::Release);
+        cfg
+    }
+
+    /// Synchronizes `active_csr_config` and `IODTNVRAM` from a 4-byte little-endian `csr-active-config` blob.
     #[inline]
     pub fn sync_nvram_csr_active_config(&self, nvram_le_bytes: &[u8]) -> Option<u32> {
         if nvram_le_bytes.len() < CSR_CONFIG_WIRE_LEN {
@@ -77,6 +98,7 @@ impl CsrMaplinkSubsystem {
             nvram_le_bytes[3],
         ]) & CSR_VALID_FLAGS_MASK;
         self.active_csr_config.store(cfg, Ordering::Release);
+        crate::nvram::set_kernel_nvram_data(CSR_NVRAM_ACTIVE_CONFIG_KEY, &cfg.to_le_bytes());
         Some(cfg)
     }
 
@@ -162,6 +184,18 @@ impl CsrMaplinkSubsystem {
                     .map_err(Errno::from_kern_return)?;
                 Ok(0)
             }
+            CSR_SYSCALL_GET_PENDING_CONFIG => {
+                if uaddr == 0 || usz != CSR_CONFIG_WIRE_LEN {
+                    return Err(Errno::Einval);
+                }
+                let cfg_bytes = self.pending_csr_config().to_le_bytes();
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(uaddr, &cfg_bytes)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(0)
+            }
             CSR_SYSCALL_CHECK => {
                 self.csr_checks.fetch_add(1, Ordering::Relaxed);
                 if uaddr == 0 || usz < CSR_CONFIG_WIRE_LEN {
@@ -203,6 +237,10 @@ impl CsrMaplinkSubsystem {
                     return Err(Errno::Einval);
                 }
                 self.active_csr_config.store(new_cfg, Ordering::Release);
+                crate::nvram::set_kernel_nvram_data(
+                    CSR_NVRAM_ACTIVE_CONFIG_KEY,
+                    &new_cfg.to_le_bytes(),
+                );
                 Ok(0)
             }
             _ => Err(Errno::Einval),

@@ -2,9 +2,10 @@
 #![forbid(unsafe_code)]
 
 //! `rxnu-hfsplus` — 100% `#![forbid(unsafe_code)]` Read-Only Apple TN1150 HFS Plus (`H+` v4 & `HX` v5)
-//! Filesystem Driver (`Stages M33 & M36`) with Zero-Copy `Arc<[u8]>` B-Tree Node Cache, Positive/Negative
-//! Dentry & Dual-Mode Path Caches, `64 KiB` Contiguous Extent Cluster Read-Ahead, and Demand-Paged
-//! `HfsPlusPageSource` mounting official Apple `BaseSystem_15.2_24C101.dmg` (`54,920` files, `12,466` folders).
+//! Filesystem Driver (`Stages M33 & M36`, `Wave 13`) with Zero-Copy `Arc<[u8]>` B-Tree Node Cache,
+//! Zero-Alloc Positive/Negative Dentry & Dual-Mode Path Caches, `64 KiB` Contiguous Extent Cluster
+//! Read-Ahead, and Demand-Paged `HfsPlusPageSource` mounting official Apple `BaseSystem_15.2_24C101.dmg`
+//! (`54,920` files, `12,466` folders).
 
 extern crate alloc;
 
@@ -24,7 +25,9 @@ use btree::{
     btree_list_children, btree_lookup_catalog, btree_lookup_overflow_extents, BtHeader,
     HfsCatalogRecord, HfsForkData,
 };
-use cache::{BTreeNodeLruCache, BlockLruCache, DecmpfsLruCache, DentryLruCache, DirLruCache, PathLruCache};
+use cache::{
+    BTreeNodeLruCache, BlockLruCache, DecmpfsLruCache, DentryLruCache, DirLruCache, PathLruCache,
+};
 use consts::*;
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::{alloc_file_page_cache_id, FilePageSource};
@@ -315,7 +318,11 @@ impl HfsPlusVolume {
                     out.push('/');
                     out.push_str(seg);
                 }
-                return Ok(Some(if out.is_empty() { String::from("/") } else { out }));
+                return Ok(Some(if out.is_empty() {
+                    String::from("/")
+                } else {
+                    out
+                }));
             }
             cur = parent_cnid;
         }
@@ -441,7 +448,8 @@ impl HfsPlusVolume {
             let in_blk_off = (cur_off % (bsz as u64)) as usize;
             let chunk = (bsz - in_blk_off).min(max_avail - copied);
 
-            let (alloc_blk, ext_rem) = self.resolve_file_alloc_run(cnid, fork_type, fork, file_blk)?;
+            let (alloc_blk, ext_rem) =
+                self.resolve_file_alloc_run(cnid, fork_type, fork, file_blk)?;
             let fork_rem = total_fork_blks.saturating_sub(file_blk).max(1);
             let run = ext_rem.min(fork_rem).min(MAX_CLUSTER_READAHEAD_BLOCKS);
             let blk = self.read_alloc_block_cluster(alloc_blk, run)?;
@@ -610,7 +618,7 @@ impl HfsPlusVolume {
         }
     }
 
-    /// Resolves an absolute POSIX path (`/`-prefixed) with O(1) positive & negative dual-mode path/dentry caching!
+    /// Resolves an absolute POSIX path (`/`-prefixed) with zero-alloc positive & negative dual-mode path/dentry caching!
     pub fn lookup_path(&self, path: &str, follow_leaf: bool) -> HfsResult<(String, HfsNodeInfo)> {
         if path.is_empty() || !path.starts_with('/') {
             return Err(HfsError::NotFound);
@@ -671,9 +679,11 @@ impl HfsPlusVolume {
             };
 
             let Some((disk_name, node)) = self.lookup_dentry_cached(parent_cnid, &seg)? else {
-                self.path_cache
-                    .lock()
-                    .insert(follow_leaf, String::from(path), None);
+                let mut pc = self.path_cache.lock();
+                pc.insert(follow_leaf, String::from(path), None);
+                if hops == 0 && !path.contains("/..") {
+                    pc.insert(!follow_leaf, String::from(path), None);
+                }
                 return Err(HfsError::NotFound);
             };
             let is_last = pending.is_empty();
@@ -729,6 +739,32 @@ impl HfsPlusVolume {
         }
     }
 
+    /// Returns total `PathLruCache` hits (`positive_hits + negative_hits`).
+    pub fn path_cache_hits(&self) -> u64 {
+        let (_, _, pos_hits, neg_hits, _) = self.path_cache.lock().stats();
+        pos_hits + neg_hits
+    }
+
+    /// Returns positive `PathLruCache` hits (`Ok((canon, info))`).
+    pub fn positive_path_cache_hits(&self) -> u64 {
+        self.path_cache.lock().stats().2
+    }
+
+    /// Returns negative (`ENOENT` / `HfsError::NotFound`) `PathLruCache` hits.
+    pub fn negative_cache_hits(&self) -> u64 {
+        self.path_cache.lock().stats().3
+    }
+
+    /// Returns `PathLruCache` lookup misses.
+    pub fn path_cache_misses(&self) -> u64 {
+        self.path_cache.lock().stats().4
+    }
+
+    /// Returns `(positive_entries, negative_entries, positive_hits, negative_hits, misses)` of `PathLruCache`.
+    pub fn path_cache_stats(&self) -> (usize, usize, u64, u64, u64) {
+        self.path_cache.lock().stats()
+    }
+
     /// Returns `(cached_files, total_bytes, hits, misses)` of the `decmpfs` decompression cache.
     pub fn decmpfs_cache_stats(&self) -> (usize, usize, u64, u64) {
         self.decmpfs_cache.lock().stats()
@@ -778,7 +814,9 @@ impl HfsPlusVolume {
             });
         }
         let arc_entries: Arc<[HfsDirEntry]> = Arc::from(entries);
-        self.dir_cache.lock().insert(dir_info.cnid, Arc::clone(&arc_entries));
+        self.dir_cache
+            .lock()
+            .insert(dir_info.cnid, Arc::clone(&arc_entries));
         Ok(arc_entries)
     }
 
@@ -824,7 +862,9 @@ impl HfsPlusVolume {
                 is_decmpfs,
             } => {
                 if is_decmpfs {
-                    Ok(self.decompress_decmpfs_cached(info.cnid, resource_fork)?.to_vec())
+                    Ok(self
+                        .decompress_decmpfs_cached(info.cnid, resource_fork)?
+                        .to_vec())
                 } else {
                     let mut out = vec![0u8; data_fork.logical_size as usize];
                     if !out.is_empty() {

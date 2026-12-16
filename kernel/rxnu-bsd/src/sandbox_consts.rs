@@ -1,6 +1,6 @@
-//! Stage M50 (`v9.0.0` GA) & Wave 12 (`v47.0.0` GA) — Darwin Seatbelt `Sandbox` Mandatory Access
-//! Control (`MACF`), `HOST_SEATBELT_PORT` (`14`), `HOST_SYSPOLICYD_PORT` (`29`), Darwin 24
-//! `libsystem_sandbox.dylib` (`Sandbox-2401.61.2`) Real `#381 __mac_syscall("Sandbox", ...)`
+//! Stage M50 (`v9.0.0` GA), Wave 12 (`v47.0.0` GA) & Wave 13 (`Phase XLIX`) — Darwin Seatbelt
+//! `Sandbox` Mandatory Access Control (`MACF`), `HOST_SEATBELT_PORT` (`14`), `HOST_SYSPOLICYD_PORT`
+//! (`29`), Darwin 24 `libsystem_sandbox.dylib` (`Sandbox-2401.61.2`) Real `#381 __mac_syscall("Sandbox", ...)`
 //! Selectors, & `AppleSystemPolicy` (`ASP`) Constants (`host_special_ports.h` & `sandbox/private.h`).
 
 pub const MAC_POLICY_NAME_SANDBOX: &str = "Sandbox";
@@ -29,6 +29,10 @@ pub const SANDBOX_DARWIN24_REGISTER_APP_CONTAINER: i32 = 75;
 pub const SANDBOX_DARWIN24_UNREGISTER_APP_CONTAINER: i32 = 76;
 pub const SANDBOX_DARWIN24_CHECK_PROTECTED_APP_CONTAINER: i32 = 77;
 pub const SANDBOX_DARWIN24_EXTENSION_RELEASE_LAST: i32 = 80;
+pub const SANDBOX_DARWIN24_ROOTLESS_SET_STORAGE_CLASS: i32 = 0x105;
+
+/// Extended attribute checked by `libsystem_sandbox.dylib` `_rootless_check_datavault_flag`.
+pub const XATTR_APPLE_ROOTLESS: &str = "com.apple.rootless";
 
 // RXNU Stage M50 host integration test capability extension & container introspection selectors
 pub const SANDBOX_SYSCALL_EXTENSION_ISSUE: i32 = 101;

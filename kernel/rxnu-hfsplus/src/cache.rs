@@ -1,22 +1,24 @@
-//! Stage M36 (`v6.1.0`), Stage M46 (`v8.1.0`) & Wave 12 — Bounded Zero-Copy Block, B-Tree Node,
-//! Positive/Negative Dentry, Dual-Mode Path, Directory `readdir`, Full-File `decmpfs`, and
-//! `64 MiB` True-LRU `64 KiB`-Chunk `DecmpfsChunkLruCache` Decompression Caches.
+//! Stage M36 (`v6.1.0`), Stage M46 (`v8.1.0`), Wave 12 & Wave 13 — Bounded Zero-Copy Block, B-Tree Node,
+//! Zero-Alloc `&str` Positive/Negative Dentry & Dual-Mode Path Caches, Directory `readdir`, Full-File
+//! `decmpfs`, and `128 MiB` True-LRU `64 KiB`-Chunk `DecmpfsChunkLruCache` Decompression Caches.
 //!
-//! Eliminates `O(K^2)` UTF-16BE B-Tree traversals, repeated directory leaf scans, and redundant
-//! software LZVN/zlib `com.apple.decmpfs` decompressions across `fork + execve` dylib loading:
+//! Eliminates `O(K^2)` UTF-16BE B-Tree traversals, per-lookup heap `String` allocations, `dyld`/`CFBundle`
+//! `ENOENT` localization storms, and redundant software LZVN/zlib `com.apple.decmpfs` decompressions:
 //! 1. `BlockLruCache`: `alloc_block -> Arc<[u8]>` (`16,384` blocks = `64 MiB`).
 //! 2. `BTreeNodeLruCache`: `(fork_cnid, node_num) -> Arc<[u8]>` (`1,024` zero-copy B-Tree nodes).
-//! 3. `DentryLruCache`: `(parent_cnid, component) -> Option<(String, HfsNodeInfo)>` (positive & negative).
-//! 4. `PathLruCache`: `(follow_leaf, path) -> Option<(String, HfsNodeInfo)>` (positive & negative for both modes!).
+//! 3. `DentryLruCache`: `parent_cnid -> seg -> Option<(String, HfsNodeInfo)>` (`32,768` entries, zero-alloc `&str` lookup).
+//! 4. `PathLruCache`: separate `follow_leaf = false | true` positive (`16,384`) & negative `ENOENT` (`16,384`)
+//!    tables with zero-alloc `&str` lookup and hit/miss telemetry.
 //! 5. `DirLruCache`: `dir_cnid -> Arc<[HfsDirEntry]>` (`1,024` decoded directories).
 //! 6. `DecmpfsLruCache`: `file_cnid -> Arc<[u8]>` + embedded `DecmpfsChunkLruCache` (`(cnid, chunk_idx) -> Arc<[u8]>`).
 
 use crate::consts::{
     BLOCK_CACHE_CAPACITY, BTREE_NODE_CACHE_CAPACITY, DECMPFS_CACHE_MAX_BYTES,
-    DECMPFS_CHUNK_CACHE_MAX_BYTES, DENTRY_CACHE_CAPACITY, DIR_CACHE_CAPACITY, PATH_CACHE_CAPACITY,
+    DECMPFS_CHUNK_CACHE_MAX_BYTES, DENTRY_CACHE_CAPACITY, DIR_CACHE_CAPACITY,
+    NEGATIVE_PATH_CACHE_CAPACITY, PATH_CACHE_CAPACITY,
 };
 use crate::{HfsDirEntry, HfsNodeInfo};
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 
@@ -86,7 +88,7 @@ impl BTreeNodeLruCache {
 
 pub(crate) struct DentryLruCache {
     order: VecDeque<(u32, String)>,
-    entries: BTreeMap<(u32, String), Option<(String, HfsNodeInfo)>>,
+    entries: BTreeMap<u32, BTreeMap<String, Option<(String, HfsNodeInfo)>>>,
 }
 
 impl DentryLruCache {
@@ -100,7 +102,8 @@ impl DentryLruCache {
     #[inline]
     pub(crate) fn get(&self, parent: u32, seg: &str) -> Option<Option<(String, HfsNodeInfo)>> {
         self.entries
-            .get(&(parent, String::from(seg)))
+            .get(&parent)
+            .and_then(|children| children.get(seg))
             .cloned()
     }
 
@@ -110,38 +113,95 @@ impl DentryLruCache {
         seg: String,
         val: Option<(String, HfsNodeInfo)>,
     ) {
-        let key = (parent, seg);
-        if self.entries.contains_key(&key) {
+        if self
+            .entries
+            .get(&parent)
+            .map_or(false, |children| children.contains_key(seg.as_str()))
+        {
             return;
         }
         if self.order.len() >= DENTRY_CACHE_CAPACITY {
-            if let Some(evict) = self.order.pop_front() {
-                self.entries.remove(&evict);
+            if let Some((ev_parent, ev_seg)) = self.order.pop_front() {
+                let remove_parent = if let Some(children) = self.entries.get_mut(&ev_parent) {
+                    children.remove(ev_seg.as_str());
+                    children.is_empty()
+                } else {
+                    false
+                };
+                if remove_parent {
+                    self.entries.remove(&ev_parent);
+                }
             }
         }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, val);
+        self.order.push_back((parent, seg.clone()));
+        self.entries.entry(parent).or_default().insert(seg, val);
     }
 }
 
 pub(crate) struct PathLruCache {
-    order: VecDeque<(bool, String)>,
-    nodes: BTreeMap<(bool, String), Option<(String, HfsNodeInfo)>>,
+    pos_order: VecDeque<(bool, String)>,
+    pos_false: BTreeMap<String, (String, HfsNodeInfo)>,
+    pos_true: BTreeMap<String, (String, HfsNodeInfo)>,
+    neg_order: VecDeque<(bool, String)>,
+    neg_false: BTreeSet<String>,
+    neg_true: BTreeSet<String>,
+    pub(crate) positive_hits: u64,
+    pub(crate) negative_hits: u64,
+    pub(crate) misses: u64,
 }
 
 impl PathLruCache {
     pub(crate) fn new() -> Self {
         Self {
-            order: VecDeque::new(),
-            nodes: BTreeMap::new(),
+            pos_order: VecDeque::new(),
+            pos_false: BTreeMap::new(),
+            pos_true: BTreeMap::new(),
+            neg_order: VecDeque::new(),
+            neg_false: BTreeSet::new(),
+            neg_true: BTreeSet::new(),
+            positive_hits: 0,
+            negative_hits: 0,
+            misses: 0,
         }
     }
 
     #[inline]
-    pub(crate) fn get(&self, follow_leaf: bool, path: &str) -> Option<Option<(String, HfsNodeInfo)>> {
-        self.nodes
-            .get(&(follow_leaf, String::from(path)))
-            .cloned()
+    pub(crate) fn stats(&self) -> (usize, usize, u64, u64, u64) {
+        (
+            self.pos_order.len(),
+            self.neg_order.len(),
+            self.positive_hits,
+            self.negative_hits,
+            self.misses,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn get(
+        &mut self,
+        follow_leaf: bool,
+        path: &str,
+    ) -> Option<Option<(String, HfsNodeInfo)>> {
+        let pos_map = if follow_leaf {
+            &self.pos_true
+        } else {
+            &self.pos_false
+        };
+        if let Some(hit) = pos_map.get(path) {
+            self.positive_hits += 1;
+            return Some(Some(hit.clone()));
+        }
+        let neg_set = if follow_leaf {
+            &self.neg_true
+        } else {
+            &self.neg_false
+        };
+        if neg_set.contains(path) {
+            self.negative_hits += 1;
+            return Some(None);
+        }
+        self.misses += 1;
+        None
     }
 
     pub(crate) fn insert(
@@ -150,17 +210,60 @@ impl PathLruCache {
         path: String,
         val: Option<(String, HfsNodeInfo)>,
     ) {
-        let key = (follow_leaf, path);
-        if self.nodes.contains_key(&key) {
-            return;
-        }
-        if self.order.len() >= PATH_CACHE_CAPACITY {
-            if let Some(evict) = self.order.pop_front() {
-                self.nodes.remove(&evict);
+        match val {
+            Some(hit) => {
+                let already_pos = if follow_leaf {
+                    self.pos_true.contains_key(path.as_str())
+                } else {
+                    self.pos_false.contains_key(path.as_str())
+                };
+                if already_pos {
+                    return;
+                }
+                if self.pos_order.len() >= PATH_CACHE_CAPACITY {
+                    if let Some((ev_follow, ev_path)) = self.pos_order.pop_front() {
+                        if ev_follow {
+                            self.pos_true.remove(ev_path.as_str());
+                        } else {
+                            self.pos_false.remove(ev_path.as_str());
+                        }
+                    }
+                }
+                self.pos_order.push_back((follow_leaf, path.clone()));
+                if follow_leaf {
+                    self.pos_true.insert(path, hit);
+                } else {
+                    self.pos_false.insert(path, hit);
+                }
+            }
+            None => {
+                let already_known = if follow_leaf {
+                    self.neg_true.contains(path.as_str())
+                        || self.pos_true.contains_key(path.as_str())
+                } else {
+                    self.neg_false.contains(path.as_str())
+                        || self.pos_false.contains_key(path.as_str())
+                };
+                if already_known {
+                    return;
+                }
+                if self.neg_order.len() >= NEGATIVE_PATH_CACHE_CAPACITY {
+                    if let Some((ev_follow, ev_path)) = self.neg_order.pop_front() {
+                        if ev_follow {
+                            self.neg_true.remove(ev_path.as_str());
+                        } else {
+                            self.neg_false.remove(ev_path.as_str());
+                        }
+                    }
+                }
+                self.neg_order.push_back((follow_leaf, path.clone()));
+                if follow_leaf {
+                    self.neg_true.insert(path);
+                } else {
+                    self.neg_false.insert(path);
+                }
             }
         }
-        self.order.push_back(key.clone());
-        self.nodes.insert(key, val);
     }
 }
 
@@ -201,7 +304,7 @@ impl DirLruCache {
     }
 }
 
-/// Byte-budgeted (`64 MiB`) `O(log N)` true-LRU `decmpfs` `64 KiB`-chunk cache keyed by `(cnid, chunk_idx)`.
+/// Byte-budgeted (`128 MiB`) `O(log N)` true-LRU `decmpfs` `64 KiB`-chunk cache keyed by `(cnid, chunk_idx)`.
 pub struct DecmpfsChunkLruCache {
     chunks: BTreeMap<(u32, u32), (u64, Arc<[u8]>)>,
     lru_order: BTreeMap<u64, (u32, u32)>,

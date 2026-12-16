@@ -1,5 +1,5 @@
-//! Built-in Darwin `IOPlatformExpertDevice` & `IOPMrootDomain` (`IORegisterForSystemPower`)
-//! services and `RootDomainUserClient` / `IOPMrootDomainUserClient` (`selectors 0..=32`).
+//! Built-in Darwin `IOPlatformExpertDevice`, `IODeviceTree` (`/efi`, `/rom@0`, `/chosen`, `/filesystems`),
+//! & `IOPMrootDomain` (`IORegisterForSystemPower`) services and `RootDomainUserClient` (`selectors 0..=32`).
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -61,7 +61,72 @@ static IOPM_ROOT_DOMAIN_METHODS: [MethodSpec; 33] = [
     pm_method(30), pm_method(31), pm_method(32),
 ];
 
-/// Root platform node (`AppleACPIPlatformExpert` / `IOPlatformExpertDevice`) parenting `IOPMrootDomain`.
+/// Seeds standard Intel `x86_64` `IODeviceTree` nodes (`/efi`, `/efi/platform`, `/rom@0`,
+/// `/chosen`, `/chosen/asmb`, `/chosen/memory-map`, `/filesystems`) under `platform_expert_entry`.
+pub(crate) fn seed_platform_devicetree_nodes(platform_expert_entry: &Arc<RegistryEntry>) {
+    let mut efi_props = PropMap::new();
+    efi_props.insert(
+        "firmware-vendor",
+        OsValue::Data(b"A\x00p\x00p\x00l\x00e\x00\x00\x00".to_vec()),
+    );
+    efi_props.insert("firmware-abi", OsValue::Data(b"EFI64\0".to_vec()));
+    efi_props.insert(
+        "firmware-revision",
+        OsValue::Data(0x0001_0000u32.to_le_bytes().to_vec()),
+    );
+    let efi_entry = RegistryEntry::new("efi", "IORegistryEntry", efi_props);
+
+    let mut efi_plat_props = PropMap::new();
+    efi_plat_props.insert(
+        "FSBFrequency",
+        OsValue::Data(100_000_000u64.to_le_bytes().to_vec()),
+    );
+    efi_plat_props.insert("InitialTSC", OsValue::Data(0u64.to_le_bytes().to_vec()));
+    efi_plat_props.insert(
+        "DevicePathsSupported",
+        OsValue::Data(1u32.to_le_bytes().to_vec()),
+    );
+    let efi_plat_entry = RegistryEntry::new("platform", "IORegistryEntry", efi_plat_props);
+    RegistryEntry::attach_child(&efi_entry, efi_plat_entry);
+    RegistryEntry::attach_child(platform_expert_entry, efi_entry);
+
+    let mut rom_props = PropMap::new();
+    rom_props.insert("firmware-features", OsValue::u64(0xFDDF_F576));
+    rom_props.insert("firmware-features-mask", OsValue::u64(0xFFFF_FFF3));
+    rom_props.insert("rom-version", OsValue::Data(b"1554.80.3.0.0\0".to_vec()));
+    let rom_entry = RegistryEntry::new("rom@0", "IORegistryEntry", rom_props);
+    RegistryEntry::attach_child(platform_expert_entry, rom_entry);
+
+    let mut chosen_props = PropMap::new();
+    chosen_props.insert(
+        "boot-args",
+        OsValue::Data(b"dyld_flags=0x00000008\0".to_vec()),
+    );
+    chosen_props.insert(
+        "boot-uuid",
+        OsValue::Data(b"52584E55-1502-4000-8000-001122334455\0".to_vec()),
+    );
+    chosen_props.insert(
+        "random-seed",
+        OsValue::Data(vec![0x52, 0x58, 0x4E, 0x55, 0x15, 0x02, 0x24, 0xC1]),
+    );
+    chosen_props.insert(
+        "machine-signature",
+        OsValue::Data(0u32.to_le_bytes().to_vec()),
+    );
+    let chosen_entry = RegistryEntry::new("chosen", "IORegistryEntry", chosen_props);
+    let asmb_entry = RegistryEntry::new("asmb", "IORegistryEntry", PropMap::new());
+    let memmap_entry = RegistryEntry::new("memory-map", "IORegistryEntry", PropMap::new());
+    RegistryEntry::attach_child(&chosen_entry, asmb_entry);
+    RegistryEntry::attach_child(&chosen_entry, memmap_entry);
+    RegistryEntry::attach_child(platform_expert_entry, chosen_entry);
+
+    let fs_entry = RegistryEntry::new("filesystems", "IORegistryEntry", PropMap::new());
+    RegistryEntry::attach_child(platform_expert_entry, fs_entry);
+}
+
+/// Root platform node (`AppleACPIPlatformExpert` / `IOPlatformExpertDevice`) parenting `IOPMrootDomain`
+/// and the `IODeviceTree:/` hardware plane root.
 pub struct IoPlatformExpertService {
     custom_props: IrqSpinLock<BTreeMap<String, OsValue>>,
 }
@@ -104,6 +169,13 @@ impl ServiceInstance for IoPlatformExpertService {
             "board-id",
             OsValue::Data(b"Mac-E1008331FDC96864\0".to_vec()),
         );
+        out.insert(
+            "compatible",
+            OsValue::Data(b"MacBookPro16,1\0MacPro7,1\0".to_vec()),
+        );
+        out.insert("target-type", OsValue::Data(b"Mac\0".to_vec()));
+        out.insert("product-name", OsValue::Data(b"MacBook Pro\0".to_vec()));
+        out.insert("system-type", OsValue::Data(vec![0x02]));
         for (k, v) in self.custom_props.lock().iter() {
             out.insert(k, v.clone());
         }

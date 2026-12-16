@@ -9,6 +9,8 @@
 //! - `2803`: `io_iterator_reset`
 //! - `2804`: `io_service_get_matching_services`
 //! - `2816`: `io_service_close`
+//! - `2841`: `io_registry_entry_get_child_entry`
+//! - `2842`: `io_service_match_property_table`
 //! - `2857`: `io_service_get_matching_services_ool`
 //! - `2862`: `io_service_open_extended`
 //! - `2863`: `io_connect_map_memory_into_task`
@@ -20,6 +22,7 @@
 //! - `2872`: `io_connect_method_var_output`
 //! - `2878`: `io_registry_entry_get_properties_bin`
 //! - `2881`: `io_service_get_matching_services_bin`
+//! - `2883`: `io_service_match_property_table_ool`
 
 extern crate alloc;
 
@@ -29,8 +32,8 @@ use alloc::vec::Vec;
 use rxnu_hal::sync::IrqSpinLock;
 
 use rio_kit::{
-    validate_method_inputs, IoRegistry, OwnedMethodArgs,
-    RegistryEntry, RegistryIterator, TaskCredentials, UserClientKObject,
+    validate_method_inputs, IoRegistry, OwnedMethodArgs, RegistryEntry, RegistryIterator,
+    TaskCredentials, UserClientKObject,
 };
 use rxnu_hal::executor::KernelExecutor;
 use rxnu_mach::vm::MachTaskContext;
@@ -123,6 +126,12 @@ impl IokitMigServer {
             MIG_IOKIT_REGISTRY_ENTRY_GET_PARENT_ENTRY => {
                 self.srv_2840_get_parent_entry(task, &req_hdr, body)
             }
+            MIG_IOKIT_REGISTRY_ENTRY_GET_CHILD_ENTRY => {
+                self.srv_2841_get_child_entry(task, &req_hdr, body)
+            }
+            MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE => {
+                self.srv_2842_match_property_table(task, &req_hdr, body)
+            }
             MIG_IOKIT_GET_MATCHING_SERVICES_OOL => self.srv_2857_matching_ool(task, &req_hdr, body),
             MIG_IOKIT_SERVICE_OPEN_EXTENDED => self.srv_2862_service_open(task, &req_hdr, body),
             MIG_IOKIT_CONNECT_MAP_MEMORY_INTO_TASK => {
@@ -147,6 +156,9 @@ impl IokitMigServer {
             }
             MIG_IOKIT_GET_MATCHING_SERVICES_BIN => {
                 self.srv_2881_matching_bin(task, &req_hdr, body)
+            }
+            MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_OOL => {
+                self.srv_2883_match_property_table_ool(task, &req_hdr, body)
             }
             _ => {
                 if let Some(reg_res) = self.try_handle_registry_mig(task, &req_hdr, body) {

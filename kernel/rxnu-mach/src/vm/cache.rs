@@ -1,4 +1,5 @@
 //! Demand-Paged `FilePageSource`, `VmProt` (`MAP_JIT` `RWX`), `SharedCowFrame`,
+//! Permanent `IMMUTABLE_RO_FRAME_POOL` (`PTE_BORROWED_RO` `Bit 9`),
 //! Pinned Second-Chance Clock-LRU `SharedFilePageCache` & VMA Descriptors.
 
 use super::*;
@@ -9,13 +10,23 @@ static GLOBAL_EAGER_MMAP_PREFAULT_ENABLED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_EAGER_MMAP_CALLS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_EAGER_MMAP_PTES: AtomicU64 = AtomicU64::new(0);
 
-/// Allocates a unique monotonic cache ID for a `FilePageSource` inode.
+static IMMUTABLE_RO_HW_POOL: IrqSpinLock<Vec<PhysFrame>> = IrqSpinLock::new(Vec::new());
+static IMMUTABLE_RO_SIM_POOL: IrqSpinLock<BTreeMap<u64, Arc<[u8; PAGE_SIZE]>>> =
+    IrqSpinLock::new(BTreeMap::new());
+static IMMUTABLE_RO_TOTAL_FRAMES: AtomicU64 = AtomicU64::new(0);
+static NEXT_IMMUTABLE_SIM_PA: AtomicU64 = AtomicU64::new(0x0000_5000_0000_0000);
+
 pub fn alloc_file_page_cache_id() -> u64 {
     NEXT_FILE_CACHE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Enables or disables default eager `mmap` installation of already-cached `GLOBAL_FILE_PAGE_CACHE` frames
-/// on newly created `TaskVmSpace` instances (`Stage M51` `SharedDylibAccelerator`).
+/// Returns total permanent 4 KiB immutable read-only frames retained in `IMMUTABLE_RO_FRAME_POOL`
+/// (`<= MAX_IMMUTABLE_RO_CACHE_FRAMES = 32,768` / `128 MiB`).
+#[inline]
+pub fn immutable_ro_frame_pool_count() -> usize {
+    IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Acquire) as usize
+}
+
 pub fn set_global_eager_mmap_cached_prefault(enabled: bool) {
     GLOBAL_EAGER_MMAP_PREFAULT_ENABLED.store(enabled, Ordering::Release);
 }
@@ -25,7 +36,6 @@ pub fn is_global_eager_mmap_cached_prefault_enabled() -> bool {
     GLOBAL_EAGER_MMAP_PREFAULT_ENABLED.load(Ordering::Acquire)
 }
 
-/// Returns `(eager_mmap_calls_accelerated, eager_ptes_installed_without_pf)`.
 pub fn eager_mmap_prefault_stats() -> (u64, u64) {
     (
         GLOBAL_EAGER_MMAP_CALLS.load(Ordering::Acquire),
@@ -41,14 +51,14 @@ pub(crate) fn record_eager_mmap_prefault(installed_ptes: u64) {
     }
 }
 
-/// Demand-paged file backing trait implemented by `RamFs` regular files and `ApfsStreamingVolume` inodes.
+/// Demand-paged file backing trait implemented by `RamFs`, `HfsPlusVolume`, and `ApfsStreamingVolume` inodes.
 pub trait FilePageSource: Send + Sync {
-    /// Unique stable identifier for `(file, version)` in `GLOBAL_FILE_PAGE_CACHE`.
     fn cache_id(&self) -> u64;
-    /// Logical byte size of the backing file.
     fn file_len(&self) -> u64;
-    /// Reads up to `dst.len()` bytes starting at `file_offset`, returning bytes read.
     fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn>;
+    fn is_immutable_backing(&self) -> bool {
+        true
+    }
 }
 
 /// Mach / POSIX VM protection flags (`VM_PROT_NONE = 0`, `VM_PROT_READ = 1`, `VM_PROT_WRITE = 2`, `VM_PROT_EXECUTE = 4`).
@@ -121,7 +131,7 @@ impl VmProt {
 
 #[derive(Clone)]
 pub enum VmPmapMode {
-    HostSimulated,
+    HostSimulated(Arc<SimPmap>),
     SharedKernelPmap,
     IsolatedCr3(Arc<UserPmap>),
 }
@@ -129,13 +139,13 @@ pub enum VmPmapMode {
 impl VmPmapMode {
     #[inline]
     pub const fn is_hardware_backed(&self) -> bool {
-        !matches!(self, Self::HostSimulated)
+        !matches!(self, Self::HostSimulated(_))
     }
 
     #[inline]
     pub fn cr3_phys(&self) -> u64 {
         match self {
-            Self::HostSimulated => 0,
+            Self::HostSimulated(_) => 0,
             Self::SharedKernelPmap => KERNEL_PMAP.pml4_phys(),
             Self::IsolatedCr3(up) => up.cr3_phys(),
         }
@@ -143,8 +153,9 @@ impl VmPmapMode {
 
     pub(crate) fn map_4k(&self, vaddr: u64, phys_addr: u64, perms: PagePerms) -> Result<(), HalError> {
         match self {
-            Self::HostSimulated => {
+            Self::HostSimulated(sim) => {
                 let _ = perms.to_pte_bits()?;
+                let _ = sim.unmap_4k(vaddr);
                 Ok(())
             }
             Self::SharedKernelPmap => KERNEL_PMAP.map_4k(vaddr, phys_addr, perms),
@@ -152,15 +163,11 @@ impl VmPmapMode {
         }
     }
 
-    pub(crate) fn map_4k_user_jit(
-        &self,
-        vaddr: u64,
-        phys_addr: u64,
-        perms: PagePerms,
-    ) -> Result<(), HalError> {
+    pub(crate) fn map_4k_user_jit(&self, vaddr: u64, phys_addr: u64, perms: PagePerms) -> Result<(), HalError> {
         match self {
-            Self::HostSimulated => {
+            Self::HostSimulated(sim) => {
                 let _ = perms.to_pte_bits_allow_user_jit(true)?;
+                let _ = sim.unmap_4k(vaddr);
                 Ok(())
             }
             Self::SharedKernelPmap => KERNEL_PMAP.map_4k_user_jit(vaddr, phys_addr, perms),
@@ -183,15 +190,11 @@ impl VmPmapMode {
         }
     }
 
-    pub(crate) fn map_4k_slice(
-        &self,
-        start_vaddr: u64,
-        phys_addrs: &[u64],
-        perms: PagePerms,
-    ) -> Result<(), HalError> {
+    pub(crate) fn map_4k_slice(&self, start_vaddr: u64, phys_addrs: &[u64], perms: PagePerms) -> Result<(), HalError> {
         match self {
-            Self::HostSimulated => {
+            Self::HostSimulated(sim) => {
                 let _ = perms.to_pte_bits()?;
+                let _ = sim.unmap_range_4k_no_shootdown(start_vaddr, phys_addrs.len());
                 Ok(())
             }
             Self::SharedKernelPmap => KERNEL_PMAP.map_4k_slice(start_vaddr, phys_addrs, perms),
@@ -199,31 +202,76 @@ impl VmPmapMode {
         }
     }
 
-    pub(super) fn set_perms_4k_no_shootdown(
+    pub(crate) fn map_4k_borrowed_ro_slice(
         &self,
-        vaddr: u64,
+        start_vaddr: u64,
+        phys_addrs: &[u64],
         perms: PagePerms,
-    ) -> Result<(), HalError> {
+    ) -> Result<usize, HalError> {
         match self {
-            Self::HostSimulated => {
+            Self::HostSimulated(sim) => sim.map_4k_borrowed_ro_slice(start_vaddr, phys_addrs, perms),
+            Self::SharedKernelPmap => KERNEL_PMAP.map_4k_borrowed_ro_slice(start_vaddr, phys_addrs, perms),
+            Self::IsolatedCr3(up) => up.map_4k_borrowed_ro_slice(start_vaddr, phys_addrs, perms),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn translate_borrowed_ro_4k(&self, vaddr: u64) -> Option<u64> {
+        match self {
+            Self::HostSimulated(sim) => sim.translate_borrowed_ro_4k(vaddr),
+            Self::SharedKernelPmap => KERNEL_PMAP.translate_borrowed_ro_4k(vaddr),
+            Self::IsolatedCr3(up) => up.translate_borrowed_ro_4k(vaddr),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unmapped_prefix_len(&self, start_vaddr: u64, max_pages: usize) -> usize {
+        match self {
+            Self::HostSimulated(sim) => sim.unmapped_prefix_len(start_vaddr, max_pages),
+            Self::SharedKernelPmap => KERNEL_PMAP.unmapped_prefix_len(start_vaddr, max_pages),
+            Self::IsolatedCr3(up) => up.unmapped_prefix_len(start_vaddr, max_pages),
+        }
+    }
+
+    pub(crate) fn unmap_range_4k_no_shootdown(&self, start_vaddr: u64, page_count: usize) -> (usize, Option<(u64, u64)>) {
+        match self {
+            Self::HostSimulated(sim) => sim.unmap_range_4k_no_shootdown(start_vaddr, page_count),
+            Self::SharedKernelPmap => KERNEL_PMAP.unmap_range_4k_no_flush(start_vaddr, page_count),
+            Self::IsolatedCr3(up) => up.unmap_range_4k_no_shootdown(start_vaddr, page_count),
+        }
+    }
+
+    pub(crate) fn update_borrowed_ro_range_no_shootdown(
+        &self,
+        start_vaddr: u64,
+        page_count: usize,
+        unmap: bool,
+        ro_perms: PagePerms,
+    ) -> Result<(usize, Option<(u64, u64)>), HalError> {
+        match self {
+            Self::HostSimulated(sim) => sim.update_borrowed_ro_range_no_shootdown(start_vaddr, page_count, unmap, ro_perms),
+            Self::SharedKernelPmap => KERNEL_PMAP.update_borrowed_ro_range_no_flush(start_vaddr, page_count, unmap, ro_perms),
+            Self::IsolatedCr3(up) => up.update_borrowed_ro_range_no_shootdown(start_vaddr, page_count, unmap, ro_perms),
+        }
+    }
+
+    pub(super) fn set_perms_4k_no_shootdown(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
+        match self {
+            Self::HostSimulated(sim) => {
                 let _ = perms.to_pte_bits()?;
-                Ok(())
+                match sim.set_perms_4k(vaddr, perms) {
+                    Ok(()) | Err(HalError::NotMapped) => Ok(()),
+                    Err(e) => Err(e),
+                }
             }
             Self::SharedKernelPmap => KERNEL_PMAP.set_perms_4k_no_flush(vaddr, perms),
             Self::IsolatedCr3(up) => up.set_perms_4k_no_shootdown(vaddr, perms),
         }
     }
 
-    pub(crate) fn set_perms_4k_user_jit_no_shootdown(
-        &self,
-        vaddr: u64,
-        perms: PagePerms,
-    ) -> Result<bool, HalError> {
+    pub(crate) fn set_perms_4k_user_jit_no_shootdown(&self, vaddr: u64, perms: PagePerms) -> Result<bool, HalError> {
         match self {
-            Self::HostSimulated => {
-                let _ = perms.to_pte_bits_allow_user_jit(true)?;
-                Ok(false)
-            }
+            Self::HostSimulated(sim) => sim.set_perms_4k_user_jit_no_shootdown(vaddr, perms),
             Self::SharedKernelPmap => KERNEL_PMAP.set_perms_4k_user_jit_no_shootdown(vaddr, perms),
             Self::IsolatedCr3(up) => up.set_perms_4k_user_jit_no_shootdown(vaddr, perms),
         }
@@ -231,7 +279,7 @@ impl VmPmapMode {
 
     pub(super) fn unmap_4k_no_shootdown(&self, vaddr: u64) -> Result<u64, HalError> {
         match self {
-            Self::HostSimulated => Err(HalError::NotMapped),
+            Self::HostSimulated(sim) => sim.unmap_4k(vaddr),
             Self::SharedKernelPmap => KERNEL_PMAP.unmap_4k_no_flush(vaddr),
             Self::IsolatedCr3(up) => up.unmap_4k_no_shootdown(vaddr),
         }
@@ -239,7 +287,7 @@ impl VmPmapMode {
 
     pub(super) fn shootdown_tlb_range(&self, start_vaddr: u64, page_count: usize) {
         match self {
-            Self::HostSimulated => {}
+            Self::HostSimulated(_) => {}
             Self::SharedKernelPmap => KERNEL_PMAP.shootdown_tlb_range(start_vaddr, page_count),
             Self::IsolatedCr3(up) => up.shootdown_tlb_range(start_vaddr, page_count),
         }
@@ -247,7 +295,7 @@ impl VmPmapMode {
 
     pub fn translate(&self, vaddr: u64) -> Option<u64> {
         match self {
-            Self::HostSimulated => None,
+            Self::HostSimulated(sim) => sim.translate(vaddr),
             Self::SharedKernelPmap => KERNEL_PMAP.translate(vaddr),
             Self::IsolatedCr3(up) => up.translate(vaddr),
         }
@@ -255,7 +303,7 @@ impl VmPmapMode {
 
     pub(crate) fn copy_from_mapped_vaddr(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), HalError> {
         match self {
-            Self::HostSimulated => Err(HalError::NotInitialized),
+            Self::HostSimulated(_) => Err(HalError::NotInitialized),
             Self::SharedKernelPmap => KERNEL_PMAP.copy_from_mapped_vaddr(vaddr, dst),
             Self::IsolatedCr3(up) => up.copy_from_mapped_vaddr(vaddr, dst),
         }
@@ -263,40 +311,79 @@ impl VmPmapMode {
 
     pub(crate) fn copy_to_mapped_vaddr(&self, vaddr: u64, src: &[u8]) -> Result<(), HalError> {
         match self {
-            Self::HostSimulated => Err(HalError::NotInitialized),
+            Self::HostSimulated(_) => Err(HalError::NotInitialized),
             Self::SharedKernelPmap => KERNEL_PMAP.copy_to_mapped_vaddr(vaddr, src),
             Self::IsolatedCr3(up) => up.copy_to_mapped_vaddr(vaddr, src),
         }
     }
 }
 
-/// Reference-counted physical frame shared read-only across Copy-on-Write (`CoW`) VMAs and `GLOBAL_FILE_PAGE_CACHE`.
+pub(super) fn alloc_populated_phys_frame(init_bytes: &[u8]) -> Result<PhysFrame, KernReturn> {
+    if init_bytes.len() > PAGE_SIZE {
+        return Err(KernReturn::InvalidArgument);
+    }
+    let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+    let pa = frame.phys_addr();
+    if !init_bytes.is_empty()
+        && rxnu_hal::mm::copy_to_phys(pa, init_bytes).is_err()
+        && KERNEL_PMAP
+            .copy_to_mapped_vaddr(rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa, init_bytes)
+            .is_err()
+    {
+        dealloc_frame(frame);
+        return Err(KernReturn::Failure);
+    }
+    Ok(frame)
+}
+
+fn try_promote_hw_frame_to_immutable_pool(frame: PhysFrame) -> Result<u64, PhysFrame> {
+    let mut pool = IMMUTABLE_RO_HW_POOL.lock();
+    if (IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Relaxed) as usize) >= MAX_IMMUTABLE_RO_CACHE_FRAMES {
+        return Err(frame);
+    }
+    let pa = frame.phys_addr();
+    pool.push(frame);
+    IMMUTABLE_RO_TOTAL_FRAMES.fetch_add(1, Ordering::Release);
+    Ok(pa)
+}
+
+fn try_promote_sim_bytes_to_immutable_pool(bytes: &Arc<[u8; PAGE_SIZE]>) -> Option<u64> {
+    let mut pool = IMMUTABLE_RO_SIM_POOL.lock();
+    if (IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Relaxed) as usize) >= MAX_IMMUTABLE_RO_CACHE_FRAMES {
+        return None;
+    }
+    let sim_pa = NEXT_IMMUTABLE_SIM_PA.fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
+    pool.insert(sim_pa, Arc::clone(bytes));
+    IMMUTABLE_RO_TOTAL_FRAMES.fetch_add(1, Ordering::Release);
+    Some(sim_pa)
+}
+
+#[inline]
+pub(super) fn copy_from_immutable_sim_frame(sim_pa: u64, in_page_off: usize, dst: &mut [u8]) -> bool {
+    let pool = IMMUTABLE_RO_SIM_POOL.lock();
+    let Some(bytes) = pool.get(&(sim_pa & !0xFFFu64)) else {
+        return false;
+    };
+    dst.copy_from_slice(&bytes[in_page_off..in_page_off + dst.len()]);
+    true
+}
+
+pub(super) fn clone_immutable_sim_frame_box(sim_pa: u64) -> Option<Box<[u8; PAGE_SIZE]>> {
+    let pool = IMMUTABLE_RO_SIM_POOL.lock();
+    let bytes = pool.get(&(sim_pa & !0xFFFu64))?;
+    Some(Box::new(**bytes))
+}
+
+/// Reference-counted physical frame shared read-only across Copy-on-Write (`CoW`) VMAs and fallback cache entries.
 pub struct SharedCowFrame {
     frame: Option<PhysFrame>,
 }
 
 impl SharedCowFrame {
-    /// Allocates a physical frame (already zeroed by `alloc_frame()`) and copies `init_bytes`
-    /// without redundant 4 KiB heap allocation or double zero-filling trailing bytes.
     pub fn alloc_with_data(init_bytes: &[u8]) -> Result<Arc<Self>, KernReturn> {
-        if init_bytes.len() > PAGE_SIZE {
-            return Err(KernReturn::InvalidArgument);
-        }
-        let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
-        let pa = frame.phys_addr();
-        if !init_bytes.is_empty() && rxnu_hal::mm::copy_to_phys(pa, init_bytes).is_err() {
-            if KERNEL_PMAP
-                .copy_to_mapped_vaddr(rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa, init_bytes)
-                .is_err()
-            {
-                dealloc_frame(frame);
-                return Err(KernReturn::Failure);
-            }
-        }
-        Ok(Arc::new(Self { frame: Some(frame) }))
+        Ok(Self::from_owned_frame(alloc_populated_phys_frame(init_bytes)?))
     }
 
-    /// Wraps an already-populated `PhysFrame` directly as a `SharedCowFrame` (`O(1)` zero-copy `fork` CoW!).
     pub fn from_owned_frame(frame: PhysFrame) -> Arc<Self> {
         Arc::new(Self { frame: Some(frame) })
     }
@@ -315,18 +402,32 @@ impl Drop for SharedCowFrame {
     }
 }
 
-type PageCacheKey = (u64, u64, u16);
+pub(super) type PageCacheKey = (u64, u64, u16);
 
-struct CachedPageEntry {
-    hw_frame: Option<Arc<SharedCowFrame>>,
-    sim_bytes: Option<Arc<[u8; PAGE_SIZE]>>,
-    referenced: bool,
-    pinned: bool,
-    is_eof_page: bool,
+#[derive(Clone)]
+pub(super) enum CachedClusterSlot {
+    BorrowedRo(u64),
+    SharedHw(Arc<SharedCowFrame>),
+    SharedSim(Arc<[u8; PAGE_SIZE]>),
 }
 
-struct SharedFilePageCache {
-    entries: BTreeMap<PageCacheKey, CachedPageEntry>,
+pub(super) enum PopulatedClusterInput {
+    Hw(PhysFrame),
+    Sim(Arc<[u8; PAGE_SIZE]>),
+}
+
+pub(super) struct CachedPageEntry {
+    pub(super) cached_ro_phys: u64,
+    pub(super) sim_ro_phys: u64,
+    pub(super) hw_frame: Option<Arc<SharedCowFrame>>,
+    pub(super) sim_bytes: Option<Arc<[u8; PAGE_SIZE]>>,
+    pub(super) referenced: bool,
+    pub(super) pinned: bool,
+    pub(super) is_eof_page: bool,
+}
+
+pub(super) struct SharedFilePageCache {
+    pub(super) entries: BTreeMap<PageCacheKey, CachedPageEntry>,
     clock_ring: Vec<PageCacheKey>,
     clock_hand: usize,
     hits: u64,
@@ -344,7 +445,6 @@ impl SharedFilePageCache {
         }
     }
 
-    /// Second-chance Clock-LRU eviction skipping `pinned: true` boot-prewarmed (`dyld`/`libSystem`) frames.
     fn evict_one_clock_lru(&mut self) -> bool {
         let max_scans = self.clock_ring.len().saturating_mul(2).saturating_add(1);
         for _ in 0..max_scans {
@@ -360,7 +460,7 @@ impl SharedFilePageCache {
                 self.clock_ring.remove(self.clock_hand);
                 continue;
             };
-            if ent.pinned {
+            if ent.pinned || ent.cached_ro_phys != 0 || ent.sim_ro_phys != 0 {
                 self.clock_hand = (self.clock_hand + 1) % self.clock_ring.len();
                 continue;
             }
@@ -391,88 +491,125 @@ impl SharedFilePageCache {
         true
     }
 
-    fn lookup_hw(&mut self, key: &PageCacheKey, pin: bool) -> Option<Arc<SharedCowFrame>> {
+    pub(super) fn lookup_hw_slot(&mut self, key: &PageCacheKey, pin: bool) -> Option<CachedClusterSlot> {
         let ent = self.entries.get_mut(key)?;
-        let f = Arc::clone(ent.hw_frame.as_ref()?);
+        let slot = if ent.cached_ro_phys != 0 {
+            CachedClusterSlot::BorrowedRo(ent.cached_ro_phys)
+        } else {
+            CachedClusterSlot::SharedHw(Arc::clone(ent.hw_frame.as_ref()?))
+        };
         ent.referenced = true;
         ent.pinned |= pin;
         self.hits += 1;
-        Some(f)
+        Some(slot)
     }
 
-    fn lookup_sim(&mut self, key: &PageCacheKey, pin: bool) -> Option<Arc<[u8; PAGE_SIZE]>> {
+    pub(super) fn lookup_sim_slot(&mut self, key: &PageCacheKey, pin: bool) -> Option<CachedClusterSlot> {
         let ent = self.entries.get_mut(key)?;
-        let b = Arc::clone(ent.sim_bytes.as_ref()?);
+        let slot = if ent.sim_ro_phys != 0 {
+            CachedClusterSlot::BorrowedRo(ent.sim_ro_phys)
+        } else {
+            CachedClusterSlot::SharedSim(Arc::clone(ent.sim_bytes.as_ref()?))
+        };
         ent.referenced = true;
         ent.pinned |= pin;
         self.hits += 1;
-        Some(b)
+        Some(slot)
     }
 
-    fn insert_or_get_hw(
+    pub(super) fn insert_or_get_hw_slot(
         &mut self,
         key: PageCacheKey,
-        new_frame: &Arc<SharedCowFrame>,
+        frame: PhysFrame,
         pin: bool,
         is_eof: bool,
-    ) -> Arc<SharedCowFrame> {
-        if let Some(ex) = self.lookup_hw(&key, pin) {
+        is_immut: bool,
+    ) -> CachedClusterSlot {
+        if let Some(ex) = self.lookup_hw_slot(&key, pin) {
+            dealloc_frame(frame);
             return ex;
         }
         self.misses += 1;
-        if self.ensure_room_for_new_key(&key) {
-            let is_new = !self.entries.contains_key(&key);
-            let ent = self.entries.entry(key).or_insert(CachedPageEntry {
-                hw_frame: None,
-                sim_bytes: None,
-                referenced: true,
-                pinned: pin,
-                is_eof_page: is_eof,
-            });
-            ent.hw_frame = Some(Arc::clone(new_frame));
-            ent.referenced = true;
-            ent.pinned |= pin;
-            ent.is_eof_page |= is_eof;
-            if is_new {
-                self.clock_ring.push(key);
+        if !self.ensure_room_for_new_key(&key) {
+            return CachedClusterSlot::SharedHw(SharedCowFrame::from_owned_frame(frame));
+        }
+        let is_new = !self.entries.contains_key(&key);
+        let ent = self.entries.entry(key).or_insert(CachedPageEntry {
+            cached_ro_phys: 0,
+            sim_ro_phys: 0,
+            hw_frame: None,
+            sim_bytes: None,
+            referenced: true,
+            pinned: pin,
+            is_eof_page: is_eof,
+        });
+        ent.referenced = true;
+        ent.pinned |= pin;
+        ent.is_eof_page |= is_eof;
+        if is_new {
+            self.clock_ring.push(key);
+        }
+        if is_immut {
+            match try_promote_hw_frame_to_immutable_pool(frame) {
+                Ok(pa) => {
+                    ent.cached_ro_phys = pa;
+                    return CachedClusterSlot::BorrowedRo(pa);
+                }
+                Err(returned_frame) => {
+                    let scf = SharedCowFrame::from_owned_frame(returned_frame);
+                    ent.hw_frame = Some(Arc::clone(&scf));
+                    return CachedClusterSlot::SharedHw(scf);
+                }
             }
         }
-        Arc::clone(new_frame)
+        let scf = SharedCowFrame::from_owned_frame(frame);
+        ent.hw_frame = Some(Arc::clone(&scf));
+        CachedClusterSlot::SharedHw(scf)
     }
 
-    fn insert_or_get_sim(
+    pub(super) fn insert_or_get_sim_slot(
         &mut self,
         key: PageCacheKey,
         new_bytes: &Arc<[u8; PAGE_SIZE]>,
         pin: bool,
         is_eof: bool,
-    ) -> Arc<[u8; PAGE_SIZE]> {
-        if let Some(ex) = self.lookup_sim(&key, pin) {
+        is_immut: bool,
+    ) -> CachedClusterSlot {
+        if let Some(ex) = self.lookup_sim_slot(&key, pin) {
             return ex;
         }
         self.misses += 1;
-        if self.ensure_room_for_new_key(&key) {
-            let is_new = !self.entries.contains_key(&key);
-            let ent = self.entries.entry(key).or_insert(CachedPageEntry {
-                hw_frame: None,
-                sim_bytes: None,
-                referenced: true,
-                pinned: pin,
-                is_eof_page: is_eof,
-            });
-            ent.sim_bytes = Some(Arc::clone(new_bytes));
-            ent.referenced = true;
-            ent.pinned |= pin;
-            ent.is_eof_page |= is_eof;
-            if is_new {
-                self.clock_ring.push(key);
+        if !self.ensure_room_for_new_key(&key) {
+            return CachedClusterSlot::SharedSim(Arc::clone(new_bytes));
+        }
+        let is_new = !self.entries.contains_key(&key);
+        let ent = self.entries.entry(key).or_insert(CachedPageEntry {
+            cached_ro_phys: 0,
+            sim_ro_phys: 0,
+            hw_frame: None,
+            sim_bytes: None,
+            referenced: true,
+            pinned: pin,
+            is_eof_page: is_eof,
+        });
+        ent.sim_bytes = Some(Arc::clone(new_bytes));
+        ent.referenced = true;
+        ent.pinned |= pin;
+        ent.is_eof_page |= is_eof;
+        if is_new {
+            self.clock_ring.push(key);
+        }
+        if is_immut {
+            if let Some(sim_pa) = try_promote_sim_bytes_to_immutable_pool(new_bytes) {
+                ent.sim_ro_phys = sim_pa;
+                return CachedClusterSlot::BorrowedRo(sim_pa);
             }
         }
-        Arc::clone(new_bytes)
+        CachedClusterSlot::SharedSim(Arc::clone(new_bytes))
     }
 }
 
-static GLOBAL_FILE_PAGE_CACHE: IrqSpinLock<SharedFilePageCache> =
+pub(super) static GLOBAL_FILE_PAGE_CACHE: IrqSpinLock<SharedFilePageCache> =
     IrqSpinLock::new(SharedFilePageCache::new());
 
 static GLOBAL_VM_DEMAND_FAULTS: AtomicU64 = AtomicU64::new(0);
@@ -494,7 +631,6 @@ pub(crate) fn record_global_file_fault() {
     GLOBAL_VM_FILE_FAULTS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Returns `(demand_zero_faults, cow_faults, file_pageins)` resolved across all tasks since boot.
 pub fn global_vm_fault_stats() -> (u64, u64, u64) {
     (
         GLOBAL_VM_DEMAND_FAULTS.load(Ordering::Acquire),
@@ -503,13 +639,11 @@ pub fn global_vm_fault_stats() -> (u64, u64, u64) {
     )
 }
 
-/// Returns `(cached_page_count, cache_hits, cache_misses)` of the global cross-`CR3` file page cache.
 pub fn global_page_cache_stats() -> (usize, u64, u64) {
     let g = GLOBAL_FILE_PAGE_CACHE.lock();
     (g.entries.len(), g.hits, g.misses)
 }
 
-/// Invalidates all cached pages belonging to `cache_id` (called when a mutable file is modified/unlinked).
 pub fn invalidate_global_page_cache_file(cache_id: u64) {
     if cache_id == 0 {
         return;
@@ -532,8 +666,6 @@ pub fn invalidate_global_page_cache_file(cache_id: u64) {
     }
 }
 
-/// Evicts unpinned entries via second-chance Clock-LRU until `entries.len() <= target_max`
-/// (or only `pinned: true` entries remain), returning the number of evicted unpinned entries.
 pub fn trim_global_page_cache_to(target_max: usize) -> usize {
     let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
     let mut evicted = 0usize;
@@ -546,7 +678,6 @@ pub fn trim_global_page_cache_to(target_max: usize) -> usize {
     evicted
 }
 
-/// Queries `(is_cached, is_pinned)` for `(cache_id, file_page_offset)` in `GLOBAL_FILE_PAGE_CACHE`.
 pub fn is_global_page_cached(cache_id: u64, file_page_offset: u64) -> (bool, bool) {
     if cache_id == 0 || (file_page_offset & 0xFFF) != 0 {
         return (false, false);
@@ -563,8 +694,6 @@ pub fn is_global_page_cached(cache_id: u64, file_page_offset: u64) -> (bool, boo
     }
 }
 
-/// Copies up to `dst.len()` bytes directly from an already-cached hardware `SharedCowFrame` in
-/// `GLOBAL_FILE_PAGE_CACHE` via `rxnu_hal::mm::copy_from_phys`, returning `None` on cache miss.
 pub fn read_cached_hw_page_slice(
     cache_id: u64,
     file_page_offset: u64,
@@ -580,7 +709,11 @@ pub fn read_cached_hw_page_slice(
             .entries
             .range_mut((cache_id, file_page_offset, 0)..=(cache_id, file_page_offset, PAGE_SIZE as u16))
             .next_back()?;
-        let pa = ent.hw_frame.as_ref().map(|f| f.phys_addr());
+        let pa = if ent.cached_ro_phys != 0 {
+            Some(ent.cached_ro_phys)
+        } else {
+            ent.hw_frame.as_ref().map(|f| f.phys_addr())
+        };
         let sim = if pa.is_none() { ent.sim_bytes.as_ref().map(Arc::clone) } else { None };
         if pa.is_none() && sim.is_none() {
             return None;
@@ -615,193 +748,6 @@ pub fn read_cached_hw_page_slice(
     Some(take)
 }
 
-/// Pre-warms up to `max_pages` 4 KiB pages starting at `start_offset` of `source` into
-/// `GLOBAL_FILE_PAGE_CACHE` with `pinned = true` (protecting boot-warmed `dyld`/`libSystem` from eviction).
-pub fn warm_file_page_cache_range(
-    source: &Arc<dyn FilePageSource>,
-    start_offset: u64,
-    max_pages: usize,
-    use_hw: bool,
-) -> usize {
-    let flen = source.file_len();
-    let aligned_start = start_offset & !0xFFFu64;
-    if aligned_start >= flen || max_pages == 0 || source.cache_id() == 0 {
-        return 0;
-    }
-    let mut warmed = 0usize;
-    for idx in 0..max_pages {
-        let off = aligned_start.saturating_add((idx as u64) * (PAGE_SIZE as u64));
-        if off >= flen {
-            break;
-        }
-        let valid = ((flen - off) as usize).min(PAGE_SIZE);
-        let ok = if use_hw {
-            fetch_or_populate_hw_page_cache_inner(source, off, valid, true).is_ok()
-        } else {
-            fetch_or_populate_sim_page_cache_inner(source, off, valid, true).is_ok()
-        };
-        if !ok {
-            break;
-        }
-        warmed += 1;
-    }
-    warmed
-}
-
-pub(crate) fn collect_cached_hw_frames_for_mmap(
-    cid: u64,
-    file_offset: u64,
-    clamped_valid: u64,
-    max_pages: usize,
-) -> Vec<(u64, Arc<SharedCowFrame>)> {
-    if cid == 0 || clamped_valid == 0 || max_pages == 0 {
-        return Vec::new();
-    }
-    let total_pages = (clamped_valid.div_ceil(PAGE_SIZE as u64) as usize).min(max_pages);
-    let mut out = Vec::new();
-    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
-    for i in 0..total_pages {
-        let rel_off = (i as u64) * (PAGE_SIZE as u64);
-        let valid_in_page = ((clamped_valid - rel_off) as usize).min(PAGE_SIZE);
-        let key = (cid, file_offset + rel_off, valid_in_page as u16);
-        if let Some(f) = g.lookup_hw(&key, false) {
-            out.push((rel_off, f));
-        }
-    }
-    out
-}
-
-pub(crate) fn collect_cached_sim_pages_for_mmap(
-    cid: u64,
-    file_offset: u64,
-    clamped_valid: u64,
-    max_pages: usize,
-) -> Vec<(u64, Arc<[u8; PAGE_SIZE]>)> {
-    if cid == 0 || clamped_valid == 0 || max_pages == 0 {
-        return Vec::new();
-    }
-    let total_pages = (clamped_valid.div_ceil(PAGE_SIZE as u64) as usize).min(max_pages);
-    let mut out = Vec::new();
-    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
-    for i in 0..total_pages {
-        let rel_off = (i as u64) * (PAGE_SIZE as u64);
-        let valid_in_page = ((clamped_valid - rel_off) as usize).min(PAGE_SIZE);
-        let key = (cid, file_offset + rel_off, valid_in_page as u16);
-        if let Some(b) = g.lookup_sim(&key, false) {
-            out.push((rel_off, b));
-        }
-    }
-    out
-}
-
-pub(super) fn lookup_cached_hw_cluster(
-    cid: u64,
-    base_file_off: u64,
-    rem_valid: u64,
-    page_count: usize,
-) -> [Option<Arc<SharedCowFrame>>; FAULT_READAHEAD_CLUSTER_PAGES] {
-    let mut out: [Option<Arc<SharedCowFrame>>; FAULT_READAHEAD_CLUSTER_PAGES] =
-        core::array::from_fn(|_| None);
-    if cid == 0 || rem_valid == 0 || page_count == 0 {
-        return out;
-    }
-    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
-    for (i, slot) in out.iter_mut().take(page_count).enumerate() {
-        let rel = (i as u64) * (PAGE_SIZE as u64);
-        if rel >= rem_valid {
-            break;
-        }
-        let valid_in_page = ((rem_valid - rel) as usize).min(PAGE_SIZE);
-        let key = (cid, base_file_off + rel, valid_in_page as u16);
-        *slot = g.lookup_hw(&key, false);
-    }
-    out
-}
-
-pub(super) fn insert_populated_hw_cluster(
-    newly_populated: &[(PageCacheKey, Arc<SharedCowFrame>, bool, usize)],
-    frames: &mut [Option<Arc<SharedCowFrame>>; FAULT_READAHEAD_CLUSTER_PAGES],
-) {
-    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
-    for &(key, ref new_frame, is_eof, slot_idx) in newly_populated {
-        let resolved = g.insert_or_get_hw(key, new_frame, false, is_eof);
-        frames[slot_idx] = Some(resolved);
-    }
-}
-
-pub(crate) fn fetch_or_populate_hw_page_cache(
-    source: &Arc<dyn FilePageSource>,
-    file_page_offset: u64,
-    valid_bytes: usize,
-) -> Result<Arc<SharedCowFrame>, KernReturn> {
-    fetch_or_populate_hw_page_cache_inner(source, file_page_offset, valid_bytes, false)
-}
-
-fn fetch_or_populate_hw_page_cache_inner(
-    source: &Arc<dyn FilePageSource>,
-    file_page_offset: u64,
-    valid_bytes: usize,
-    pin: bool,
-) -> Result<Arc<SharedCowFrame>, KernReturn> {
-    let cid = source.cache_id();
-    let key = (cid, file_page_offset, valid_bytes as u16);
-    if cid != 0 {
-        if let Some(f) = GLOBAL_FILE_PAGE_CACHE.lock().lookup_hw(&key, pin) {
-            return Ok(f);
-        }
-    }
-    let is_eof = file_page_offset.saturating_add(valid_bytes as u64) >= source.file_len();
-    let new_frame = if valid_bytes == 0 {
-        SharedCowFrame::alloc_with_data(&[])?
-    } else {
-        let clamped = valid_bytes.min(PAGE_SIZE);
-        let mut page_buf = [0u8; PAGE_SIZE];
-        let n = source.read_at(file_page_offset, &mut page_buf[..clamped])?;
-        SharedCowFrame::alloc_with_data(&page_buf[..n.min(clamped)])?
-    };
-    if cid != 0 {
-        return Ok(GLOBAL_FILE_PAGE_CACHE
-            .lock()
-            .insert_or_get_hw(key, &new_frame, pin, is_eof));
-    }
-    Ok(new_frame)
-}
-
-pub(crate) fn fetch_or_populate_sim_page_cache(
-    source: &Arc<dyn FilePageSource>,
-    file_page_offset: u64,
-    valid_bytes: usize,
-) -> Result<Arc<[u8; PAGE_SIZE]>, KernReturn> {
-    fetch_or_populate_sim_page_cache_inner(source, file_page_offset, valid_bytes, false)
-}
-
-fn fetch_or_populate_sim_page_cache_inner(
-    source: &Arc<dyn FilePageSource>,
-    file_page_offset: u64,
-    valid_bytes: usize,
-    pin: bool,
-) -> Result<Arc<[u8; PAGE_SIZE]>, KernReturn> {
-    let cid = source.cache_id();
-    let key = (cid, file_page_offset, valid_bytes as u16);
-    if cid != 0 {
-        if let Some(b) = GLOBAL_FILE_PAGE_CACHE.lock().lookup_sim(&key, pin) {
-            return Ok(b);
-        }
-    }
-    let is_eof = file_page_offset.saturating_add(valid_bytes as u64) >= source.file_len();
-    let mut page_buf = [0u8; PAGE_SIZE];
-    if valid_bytes > 0 {
-        let _ = source.read_at(file_page_offset, &mut page_buf[..valid_bytes])?;
-    }
-    let arc_bytes = Arc::new(page_buf);
-    if cid != 0 {
-        return Ok(GLOBAL_FILE_PAGE_CACHE
-            .lock()
-            .insert_or_get_sim(key, &arc_bytes, pin, is_eof));
-    }
-    Ok(arc_bytes)
-}
-
 #[derive(Clone)]
 pub(crate) enum VmaSource {
     AnonymousZero,
@@ -830,20 +776,10 @@ impl VmaSource {
         match self {
             Self::AnonymousZero => (Self::AnonymousZero, Self::AnonymousZero),
             Self::StaticBuffer { data, data_offset } => (
-                Self::StaticBuffer {
-                    data: Arc::clone(data),
-                    data_offset: *data_offset,
-                },
-                Self::StaticBuffer {
-                    data: Arc::clone(data),
-                    data_offset: data_offset.saturating_add(delta),
-                },
+                Self::StaticBuffer { data: Arc::clone(data), data_offset: *data_offset },
+                Self::StaticBuffer { data: Arc::clone(data), data_offset: data_offset.saturating_add(delta) },
             ),
-            Self::LazyFile {
-                source,
-                file_offset,
-                valid_bytes,
-            } => (
+            Self::LazyFile { source, file_offset, valid_bytes } => (
                 Self::LazyFile {
                     source: Arc::clone(source),
                     file_offset: *file_offset,

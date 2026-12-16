@@ -188,7 +188,11 @@ pub(crate) const BUILTIN_CLASS_SUPERCLASSES: &[(&str, &[&str])] = &[
     ("IOStorage", &["IOService", "IORegistryEntry", "OSObject"]),
     // PCIe / NVRAM / Core IOKit base hierarchy
     ("IOPCIDevice", &["IOService", "IORegistryEntry", "OSObject"]),
-    ("IODTNVRAM", &["IOService", "IORegistryEntry", "OSObject"]),
+    (
+        "IODTNVRAM",
+        &["IONVRAMController", "IOService", "IORegistryEntry", "OSObject"],
+    ),
+    ("IONVRAMController", &["IOService", "IORegistryEntry", "OSObject"]),
     ("IOBusBridge", &["IOService", "IORegistryEntry", "OSObject"]),
     ("IOUserClient", &["IOService", "IORegistryEntry", "OSObject"]),
     ("IOService", &["IORegistryEntry", "OSObject"]),

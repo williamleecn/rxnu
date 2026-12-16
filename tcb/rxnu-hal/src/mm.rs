@@ -7,8 +7,7 @@ use crate::HalError;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_boot_proto::{
-    PhysMemRegion, RustBootInfo, COMM_PAGE64_BASE_ADDR, MAX_PHYS_MEM_REGIONS,
-    PHYS_DIRECT_MAP_BASE,
+    PhysMemRegion, RustBootInfo, COMM_PAGE64_BASE_ADDR, MAX_PHYS_MEM_REGIONS, PHYS_DIRECT_MAP_BASE,
 };
 
 pub type VirtAddr = u64;
@@ -16,7 +15,7 @@ pub type PhysAddr = u64;
 
 pub const PAGE_SIZE: usize = 4096;
 const MIN_ALLOC_PHYS_ADDR: u64 = 0x0010_0000;
-const INITIAL_KERNEL_HEAP_PAGES: usize = 4096; // 16 MiB base arena + dynamic on-demand expansion
+const INITIAL_KERNEL_HEAP_PAGES: usize = 4096;
 const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const PTE_PRESENT: u64 = 1 << 0;
 const PTE_WRITABLE: u64 = 1 << 1;
@@ -26,9 +25,10 @@ const PTE_PCD: u64 = 1 << 4;
 const PTE_ACCESSED_DIRTY_MASK: u64 = (1 << 5) | (1 << 6);
 const PTE_HUGE: u64 = 1 << 7;
 const PTE_GLOBAL: u64 = 1 << 8;
+/// Intel SDM x86_64 4-KiB leaf PTE OS-available bit `Bit 9` (`0x200`) marking non-owned immutable
+/// read-only `GLOBAL_FILE_PAGE_CACHE` physical frames (`W^X` enforced: never writable).
+pub const PTE_BORROWED_RO: u64 = 1 << 9;
 const PTE_NO_EXECUTE: u64 = 1 << 63;
-const PTE_PERM_MASK: u64 =
-    PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_GLOBAL | PTE_NO_EXECUTE;
 
 static GLOBAL_COMMPAGE_PHYS: AtomicU64 = AtomicU64::new(0);
 
@@ -43,8 +43,6 @@ const fn pml4_idxs(vaddr: u64) -> [usize; 4] {
 }
 
 /// Capability token representing exclusive RAII ownership of a 4KiB physical page frame.
-/// Automatically reclaims the underlying physical page back to `FRAME_ALLOCATOR` on `Drop`
-/// unless explicitly transferred via `into_raw_phys()` or `dealloc_frame()`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PhysFrame {
     phys_addr: u64,
@@ -61,8 +59,6 @@ impl PhysFrame {
         PHYS_DIRECT_MAP_BASE + self.phys_addr
     }
 
-    /// Consumes the `PhysFrame` RAII handle without freeing the underlying physical page
-    /// (used strictly for permanent `KERNEL_PMAP` page tables and `.rkext` FFI ownership handoff).
     #[inline]
     pub(crate) fn into_raw_phys(mut self) -> u64 {
         let pa = self.phys_addr;
@@ -135,15 +131,10 @@ impl FrameAllocInner {
         self.regions = norm_regs;
         self.region_count = cnt;
         self.total_managed_frames = total_frames;
-
         self.protected_count = 0;
-        // 1. Low 1 MiB BIOS / SIPI AP trampoline / real-mode tables
         self.push_protected_range(0, MIN_ALLOC_PHYS_ADDR);
-        // 2. Kernel ELF `.text`/`.rodata`/`.data`/`.bss`
         self.push_protected_range(boot_info.kernel_phys_base, boot_info.kernel_size_bytes);
-        // 3. Root Kernel `PML4` page table
         self.push_protected_range(boot_info.pml4_phys_addr, PAGE_SIZE as u64);
-        // 4. Preloaded `\EFI\RXNU\INITRD.RKX` boot archive
         self.push_protected_range(
             boot_info.boot_archive.phys_addr,
             boot_info.boot_archive.size_bytes,
@@ -169,9 +160,7 @@ impl FrameAllocInner {
         }
         for i in 0..self.region_count {
             let r = self.regions[i];
-            let rs = r.phys_start;
-            let re = r.phys_end();
-            if phys_start < re && phys_end > rs {
+            if phys_start < r.phys_end() && phys_end > r.phys_start {
                 return true;
             }
         }
@@ -181,15 +170,13 @@ impl FrameAllocInner {
     fn alloc_one(&mut self) -> Result<PhysFrame, HalError> {
         if let Some(phys) = self.recycled_head {
             let vaddr = (PHYS_DIRECT_MAP_BASE + phys) as *const RecycledNode;
-            let next = unsafe { (*vaddr).next };
-            self.recycled_head = next;
+            self.recycled_head = unsafe { (*vaddr).next };
             unsafe {
                 core::ptr::write_bytes((PHYS_DIRECT_MAP_BASE + phys) as *mut u8, 0, PAGE_SIZE);
             }
             self.allocated_frames += 1;
             return Ok(PhysFrame { phys_addr: phys });
         }
-
         let phys = self.alloc_contiguous_raw(1)?;
         self.allocated_frames += 1;
         Ok(PhysFrame { phys_addr: phys })
@@ -250,9 +237,7 @@ pub extern "sysv64" fn kmod_shared_alloc_frame(out_pa: *mut u64) -> i32 {
     }
     match FRAME_ALLOCATOR.lock().alloc_one() {
         Ok(f) => {
-            unsafe {
-                *out_pa = f.into_raw_phys();
-            }
+            unsafe { *out_pa = f.into_raw_phys() };
             0
         }
         Err(_) => -1,
@@ -271,8 +256,7 @@ pub fn alloc_frame() -> Result<PhysFrame, HalError> {
     #[cfg(feature = "rkext-guest")]
     {
         let mut pa = 0u64;
-        let rc = unsafe { __rxnu_sym_alloc_frame(&mut pa) };
-        if rc == 0 {
+        if unsafe { __rxnu_sym_alloc_frame(&mut pa) } == 0 {
             Ok(PhysFrame { phys_addr: pa })
         } else {
             Err(HalError::OutOfMemory)
@@ -283,12 +267,10 @@ pub fn alloc_frame() -> Result<PhysFrame, HalError> {
 #[inline]
 fn dealloc_phys_raw(pa: u64) {
     #[cfg(not(feature = "rkext-guest"))]
-    {
-        FRAME_ALLOCATOR.lock().dealloc_raw_pa(pa);
-    }
+    FRAME_ALLOCATOR.lock().dealloc_raw_pa(pa);
     #[cfg(feature = "rkext-guest")]
-    {
-        unsafe { __rxnu_sym_dealloc_frame(pa) };
+    unsafe {
+        __rxnu_sym_dealloc_frame(pa);
     }
 }
 
@@ -319,8 +301,6 @@ pub(crate) fn direct_map_limit() -> u64 {
     FRAME_ALLOCATOR.lock().direct_map_limit
 }
 
-/// Returns `true` if `[phys_start, phys_start + size_bytes)` overlaps any protected static kernel
-/// region (low 1 MiB, kernel `.text`/`.data`, root `PML4`, initial kernel heap, or boot archive).
 pub fn is_protected_kernel_phys_range(phys_start: u64, size_bytes: usize) -> bool {
     if size_bytes == 0 {
         return false;
@@ -331,9 +311,6 @@ pub fn is_protected_kernel_phys_range(phys_start: u64, size_bytes: usize) -> boo
     FRAME_ALLOCATOR.lock().overlaps_protected(phys_start, phys_end)
 }
 
-/// Returns `true` if `[phys_start, phys_start + size_bytes)` overlaps EITHER a protected kernel
-/// region OR any `PhysMemKind::Usable` system RAM region (used to enforce strict MMIO-only mapping
-/// in `IoMem::map_mmio`).
 pub fn is_usable_ram_or_protected_phys_range(phys_start: u64, size_bytes: usize) -> bool {
     if size_bytes == 0 {
         return false;
@@ -385,13 +362,77 @@ impl PagePerms {
             bits |= PTE_PWT | PTE_PCD;
         }
         if !self.user {
-            bits |= PTE_GLOBAL; // Global for kernel mappings only (never Global on per-process user PTEs!)
+            bits |= PTE_GLOBAL;
         }
         if !self.executable {
             bits |= PTE_NO_EXECUTE;
         }
         Ok(bits)
     }
+
+    /// Encodes a borrowed immutable user read-only leaf PTE (`PTE_BORROWED_RO = 0x200`).
+    pub const fn to_borrowed_ro_pte_bits(self) -> Result<u64, HalError> {
+        if self.writable || !self.user || self.uncacheable {
+            return Err(HalError::InvalidArgument);
+        }
+        match self.to_pte_bits() {
+            Ok(bits) => Ok(bits | PTE_BORROWED_RO),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Applies `set_perms` to an existing leaf PTE word, rejecting writable upgrades on `PTE_BORROWED_RO`.
+    pub const fn apply_set_perms_to_pte(
+        old_pte: u64,
+        perms: PagePerms,
+        allow_user_jit: bool,
+    ) -> Result<u64, HalError> {
+        if (old_pte & PTE_PRESENT) == 0 {
+            return Err(HalError::NotMapped);
+        }
+        let leaf_bits = if allow_user_jit {
+            if !perms.user {
+                return Err(HalError::InvalidArgument);
+            }
+            match perms.to_pte_bits_allow_user_jit(true) {
+                Ok(b) => b,
+                Err(e) => return Err(e),
+            }
+        } else {
+            match perms.to_pte_bits() {
+                Ok(b) => b,
+                Err(e) => return Err(e),
+            }
+        };
+        if (old_pte & PTE_BORROWED_RO) != 0 {
+            if perms.writable {
+                return Err(HalError::WxViolation);
+            }
+            return Ok(
+                (old_pte & (PTE_ADDR_MASK | PTE_ACCESSED_DIRTY_MASK | PTE_BORROWED_RO)) | leaf_bits,
+            );
+        }
+        Ok((old_pte & (PTE_ADDR_MASK | PTE_ACCESSED_DIRTY_MASK)) | leaf_bits)
+    }
+}
+
+unsafe fn walk_4k_leaf_ptr(pml4_pa: u64, vaddr: u64, huge_err: HalError) -> Result<*mut u64, HalError> {
+    if pml4_pa == 0 {
+        return Err(HalError::NotInitialized);
+    }
+    let idxs = pml4_idxs(vaddr);
+    let mut table_pa = pml4_pa;
+    for &idx in &idxs[..3] {
+        let entry = *((PHYS_DIRECT_MAP_BASE + table_pa + (idx as u64) * 8) as *const u64);
+        if (entry & PTE_PRESENT) == 0 {
+            return Err(HalError::NotMapped);
+        }
+        if (entry & PTE_HUGE) != 0 {
+            return Err(huge_err);
+        }
+        table_pa = entry & PTE_ADDR_MASK;
+    }
+    Ok((PHYS_DIRECT_MAP_BASE + table_pa + (idxs[3] as u64) * 8) as *mut u64)
 }
 
 unsafe fn raw_map_4k_in_pml4_opts(
@@ -419,7 +460,6 @@ unsafe fn raw_map_4k_in_pml4_opts(
     }
     let idxs = pml4_idxs(vaddr);
     let inter_flags = (PTE_PRESENT | PTE_WRITABLE) | if perms.user { PTE_USER } else { 0 };
-
     let mut table_pa = pml4_pa;
     for &idx in &idxs[..3] {
         let entry_ptr = (PHYS_DIRECT_MAP_BASE + table_pa + (idx as u64) * 8) as *mut u64;
@@ -444,11 +484,9 @@ unsafe fn raw_map_4k_in_pml4_opts(
             table_pa = new_pa;
         }
     }
-
     let pte_ptr = (PHYS_DIRECT_MAP_BASE + table_pa + (idxs[3] as u64) * 8) as *mut u64;
-    let old_pte = *pte_ptr;
+    let was_present = (*pte_ptr & PTE_PRESENT) != 0;
     *pte_ptr = (phys_addr & PTE_ADDR_MASK) | leaf_bits;
-    let was_present = (old_pte & PTE_PRESENT) != 0;
     if was_present {
         flush_tlb_page(vaddr);
     }
@@ -466,76 +504,6 @@ unsafe fn raw_map_4k_in_pml4(
     raw_map_4k_in_pml4_opts(pml4_pa, vaddr, phys_addr, perms, false, owned_tables)
 }
 
-unsafe fn raw_set_perms_4k_in_pml4(
-    pml4_pa: u64,
-    vaddr: u64,
-    perms: PagePerms,
-    flush_local: bool,
-) -> Result<(), HalError> {
-    if (vaddr & 0xFFF) != 0 {
-        return Err(HalError::InvalidArgument);
-    }
-    let leaf_bits = perms.to_pte_bits()?;
-    if pml4_pa == 0 {
-        return Err(HalError::NotInitialized);
-    }
-    let idxs = pml4_idxs(vaddr);
-    let mut table_pa = pml4_pa;
-    for &idx in &idxs[..3] {
-        let entry = *((PHYS_DIRECT_MAP_BASE + table_pa + (idx as u64) * 8) as *const u64);
-        if (entry & PTE_PRESENT) == 0 || (entry & PTE_HUGE) != 0 {
-            return Err(HalError::NotMapped);
-        }
-        table_pa = entry & PTE_ADDR_MASK;
-    }
-    let pte_ptr = (PHYS_DIRECT_MAP_BASE + table_pa + (idxs[3] as u64) * 8) as *mut u64;
-    let old = *pte_ptr;
-    if (old & PTE_PRESENT) == 0 {
-        return Err(HalError::NotMapped);
-    }
-    *pte_ptr = (old & PTE_ADDR_MASK) | leaf_bits;
-    if flush_local {
-        flush_tlb_page(vaddr);
-    }
-    Ok(())
-}
-
-unsafe fn raw_set_perms_4k_user_jit_no_flush_in_pml4(
-    pml4_pa: u64,
-    vaddr: u64,
-    perms: PagePerms,
-) -> Result<bool, HalError> {
-    if (vaddr & 0xFFF) != 0 {
-        return Err(HalError::InvalidArgument);
-    }
-    let leaf_bits = perms.to_pte_bits_allow_user_jit(true)?;
-    if !perms.user {
-        return Err(HalError::InvalidArgument);
-    }
-    if pml4_pa == 0 {
-        return Err(HalError::NotInitialized);
-    }
-    let idxs = pml4_idxs(vaddr);
-    let mut table_pa = pml4_pa;
-    for &idx in &idxs[..3] {
-        let entry = *((PHYS_DIRECT_MAP_BASE + table_pa + (idx as u64) * 8) as *const u64);
-        if (entry & PTE_PRESENT) == 0 {
-            return Ok(false);
-        }
-        if (entry & PTE_HUGE) != 0 {
-            return Err(HalError::AlreadyMappedHugePage);
-        }
-        table_pa = entry & PTE_ADDR_MASK;
-    }
-    let pte_ptr = (PHYS_DIRECT_MAP_BASE + table_pa + (idxs[3] as u64) * 8) as *mut u64;
-    let old = *pte_ptr;
-    if (old & PTE_PRESENT) == 0 || (old & PTE_PERM_MASK) == leaf_bits {
-        return Ok(false);
-    }
-    *pte_ptr = (old & (PTE_ADDR_MASK | PTE_ACCESSED_DIRTY_MASK)) | leaf_bits;
-    Ok(true)
-}
-
 unsafe fn raw_unmap_4k_in_pml4(
     pml4_pa: u64,
     vaddr: u64,
@@ -544,21 +512,9 @@ unsafe fn raw_unmap_4k_in_pml4(
     if (vaddr & 0xFFF) != 0 {
         return Err(HalError::InvalidArgument);
     }
-    if pml4_pa == 0 {
-        return Err(HalError::NotInitialized);
-    }
-    let idxs = pml4_idxs(vaddr);
-    let mut table_pa = pml4_pa;
-    for &idx in &idxs[..3] {
-        let entry = *((PHYS_DIRECT_MAP_BASE + table_pa + (idx as u64) * 8) as *const u64);
-        if (entry & 1) == 0 || (entry & (1 << 7)) != 0 {
-            return Err(HalError::NotMapped);
-        }
-        table_pa = entry & PTE_ADDR_MASK;
-    }
-    let pte_ptr = (PHYS_DIRECT_MAP_BASE + table_pa + (idxs[3] as u64) * 8) as *mut u64;
+    let pte_ptr = walk_4k_leaf_ptr(pml4_pa, vaddr, HalError::NotMapped)?;
     let old = *pte_ptr;
-    if (old & 1) == 0 {
+    if (old & PTE_PRESENT) == 0 {
         return Err(HalError::NotMapped);
     }
     *pte_ptr = 0;
@@ -576,10 +532,10 @@ unsafe fn raw_translate_in_pml4(pml4_pa: u64, vaddr: u64) -> Option<u64> {
     let mut table_pa = pml4_pa;
     for (level, &idx) in idxs.iter().enumerate() {
         let entry = *((PHYS_DIRECT_MAP_BASE + table_pa + (idx as u64) * 8) as *const u64);
-        if (entry & 1) == 0 {
+        if (entry & PTE_PRESENT) == 0 {
             return None;
         }
-        if level == 2 && (entry & (1 << 7)) != 0 {
+        if level == 2 && (entry & PTE_HUGE) != 0 {
             return Some((entry & 0x000F_FFFF_FFE0_0000) | (vaddr & 0x1F_FFFF));
         }
         if level == 3 {
@@ -599,8 +555,7 @@ unsafe fn raw_copy_from_pml4(pml4_pa: u64, vaddr: u64, dst: &mut [u8]) -> Result
         if phys >= limit {
             return Err(HalError::OutOfBounds);
         }
-        let page_rem = PAGE_SIZE - ((cur_va as usize) & (PAGE_SIZE - 1));
-        let chunk = (dst.len() - copied).min(page_rem);
+        let chunk = (dst.len() - copied).min(PAGE_SIZE - ((cur_va as usize) & (PAGE_SIZE - 1)));
         core::ptr::copy_nonoverlapping(
             (PHYS_DIRECT_MAP_BASE + phys) as *const u8,
             dst.as_mut_ptr().add(copied),
@@ -620,8 +575,7 @@ unsafe fn raw_copy_to_pml4(pml4_pa: u64, vaddr: u64, src: &[u8]) -> Result<(), H
         if phys >= limit {
             return Err(HalError::OutOfBounds);
         }
-        let page_rem = PAGE_SIZE - ((cur_va as usize) & (PAGE_SIZE - 1));
-        let chunk = (src.len() - written).min(page_rem);
+        let chunk = (src.len() - written).min(PAGE_SIZE - ((cur_va as usize) & (PAGE_SIZE - 1)));
         core::ptr::copy_nonoverlapping(
             src.as_ptr().add(written),
             (PHYS_DIRECT_MAP_BASE + phys) as *mut u8,
@@ -632,14 +586,13 @@ unsafe fn raw_copy_to_pml4(pml4_pa: u64, vaddr: u64, src: &[u8]) -> Result<(), H
     Ok(())
 }
 
-/// Copies `dst.len()` bytes directly from physical address `phys_addr` via `PHYS_DIRECT_MAP_BASE`
-/// without page-table walks or spinlocks. Returns `Err(HalError::OutOfBounds)` if outside direct map.
 pub fn copy_from_phys(phys_addr: u64, dst: &mut [u8]) -> Result<(), HalError> {
     if dst.is_empty() {
         return Ok(());
     }
     let end = phys_addr.checked_add(dst.len() as u64).ok_or(HalError::OutOfBounds)?;
-    if end > direct_map_limit() || direct_map_limit() == 0 {
+    let lim = direct_map_limit();
+    if end > lim || lim == 0 {
         return Err(HalError::OutOfBounds);
     }
     unsafe {
@@ -652,14 +605,13 @@ pub fn copy_from_phys(phys_addr: u64, dst: &mut [u8]) -> Result<(), HalError> {
     Ok(())
 }
 
-/// Copies `src.len()` bytes directly to physical address `phys_addr` via `PHYS_DIRECT_MAP_BASE`
-/// without page-table walks or spinlocks. Returns `Err(HalError::OutOfBounds)` if outside direct map.
 pub fn copy_to_phys(phys_addr: u64, src: &[u8]) -> Result<(), HalError> {
     if src.is_empty() {
         return Ok(());
     }
     let end = phys_addr.checked_add(src.len() as u64).ok_or(HalError::OutOfBounds)?;
-    if end > direct_map_limit() || direct_map_limit() == 0 {
+    let lim = direct_map_limit();
+    if end > lim || lim == 0 {
         return Err(HalError::OutOfBounds);
     }
     unsafe {
@@ -679,9 +631,7 @@ pub struct Pmap {
 
 impl Pmap {
     pub(crate) const fn new() -> Self {
-        Self {
-            pml4_phys: IrqSpinLock::new(0),
-        }
+        Self { pml4_phys: IrqSpinLock::new(0) }
     }
 
     pub(crate) fn init(&self, pml4_phys: u64) {
@@ -717,24 +667,63 @@ impl Pmap {
         Ok(())
     }
 
-    pub fn set_perms_4k(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
+    pub fn map_4k_borrowed_ro_slice(
+        &self,
+        start_vaddr: u64,
+        phys_addrs: &[u64],
+        perms: PagePerms,
+    ) -> Result<usize, HalError> {
         let pml4_pa = *self.pml4_phys.lock();
-        unsafe { raw_set_perms_4k_in_pml4(pml4_pa, vaddr, perms, true) }
+        let (newly, _) = unsafe {
+            user_pmap::raw_map_4k_borrowed_ro_slice_in_pml4(pml4_pa, start_vaddr, phys_addrs, perms, None)?
+        };
+        Ok(newly)
+    }
+
+    pub fn translate_borrowed_ro_4k(&self, vaddr: u64) -> Option<u64> {
+        unsafe { user_pmap::raw_translate_borrowed_ro_4k_in_pml4(*self.pml4_phys.lock(), vaddr) }
+    }
+
+    pub fn unmapped_prefix_len(&self, start_vaddr: u64, max_pages: usize) -> usize {
+        unsafe { user_pmap::raw_unmapped_prefix_len_in_pml4(*self.pml4_phys.lock(), start_vaddr, max_pages) }
+    }
+
+    pub fn unmap_range_4k_no_flush(&self, start_vaddr: u64, page_count: usize) -> (usize, Option<(u64, u64)>) {
+        unsafe { user_pmap::raw_unmap_range_4k_in_pml4(*self.pml4_phys.lock(), start_vaddr, page_count, true) }
+    }
+
+    pub fn update_borrowed_ro_range_no_flush(
+        &self,
+        start_vaddr: u64,
+        page_count: usize,
+        unmap: bool,
+        ro_perms: PagePerms,
+    ) -> Result<(usize, Option<(u64, u64)>), HalError> {
+        unsafe {
+            user_pmap::raw_update_borrowed_ro_range_in_pml4(
+                *self.pml4_phys.lock(),
+                start_vaddr,
+                page_count,
+                unmap,
+                ro_perms,
+            )
+        }
+    }
+
+    pub fn set_perms_4k(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
+        unsafe { user_pmap::raw_set_perms_4k_in_pml4(*self.pml4_phys.lock(), vaddr, perms, true) }
     }
 
     pub fn set_perms_4k_no_flush(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
-        let pml4_pa = *self.pml4_phys.lock();
-        unsafe { raw_set_perms_4k_in_pml4(pml4_pa, vaddr, perms, false) }
+        unsafe { user_pmap::raw_set_perms_4k_in_pml4(*self.pml4_phys.lock(), vaddr, perms, false) }
     }
 
     pub fn set_perms_4k_user_jit_no_shootdown(&self, vaddr: VirtAddr, perms: PagePerms) -> Result<bool, HalError> {
-        let pml4_pa = *self.pml4_phys.lock();
-        unsafe { raw_set_perms_4k_user_jit_no_flush_in_pml4(pml4_pa, vaddr, perms) }
+        unsafe { user_pmap::raw_set_perms_4k_user_jit_no_flush_in_pml4(*self.pml4_phys.lock(), vaddr, perms) }
     }
 
     pub fn unmap_4k(&self, vaddr: u64) -> Result<u64, HalError> {
-        let pml4_pa = *self.pml4_phys.lock();
-        let pa = unsafe { raw_unmap_4k_in_pml4(pml4_pa, vaddr, true)? };
+        let pa = unsafe { raw_unmap_4k_in_pml4(*self.pml4_phys.lock(), vaddr, true)? };
         if vaddr == COMM_PAGE64_BASE_ADDR {
             GLOBAL_COMMPAGE_PHYS.store(0, Ordering::Release);
         }
@@ -742,8 +731,7 @@ impl Pmap {
     }
 
     pub fn unmap_4k_no_flush(&self, vaddr: u64) -> Result<u64, HalError> {
-        let pml4_pa = *self.pml4_phys.lock();
-        let pa = unsafe { raw_unmap_4k_in_pml4(pml4_pa, vaddr, false)? };
+        let pa = unsafe { raw_unmap_4k_in_pml4(*self.pml4_phys.lock(), vaddr, false)? };
         if vaddr == COMM_PAGE64_BASE_ADDR {
             GLOBAL_COMMPAGE_PHYS.store(0, Ordering::Release);
         }
@@ -757,8 +745,7 @@ impl Pmap {
     }
 
     pub fn translate(&self, vaddr: u64) -> Option<u64> {
-        let pml4_pa = *self.pml4_phys.lock();
-        unsafe { raw_translate_in_pml4(pml4_pa, vaddr) }
+        unsafe { raw_translate_in_pml4(*self.pml4_phys.lock(), vaddr) }
     }
 
     pub fn write_u64_checked(&self, vaddr: u64, val: u64) -> Result<(), HalError> {
@@ -769,13 +756,11 @@ impl Pmap {
     }
 
     pub fn copy_from_mapped_vaddr(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), HalError> {
-        let pml4_pa = *self.pml4_phys.lock();
-        unsafe { raw_copy_from_pml4(pml4_pa, vaddr, dst) }
+        unsafe { raw_copy_from_pml4(*self.pml4_phys.lock(), vaddr, dst) }
     }
 
     pub fn copy_to_mapped_vaddr(&self, vaddr: u64, src: &[u8]) -> Result<(), HalError> {
-        let pml4_pa = *self.pml4_phys.lock();
-        unsafe { raw_copy_to_pml4(pml4_pa, vaddr, src) }
+        unsafe { raw_copy_to_pml4(*self.pml4_phys.lock(), vaddr, src) }
     }
 
     pub fn read_u64_checked(&self, vaddr: u64) -> Result<u64, HalError> {
@@ -790,9 +775,8 @@ impl Pmap {
 
 #[path = "user_pmap.rs"]
 mod user_pmap;
-pub use user_pmap::UserPmap;
+pub use user_pmap::{SimPmap, UserPmap};
 
-/// Reads the currently active hardware `CR3` register (`PML4` physical address).
 #[inline]
 pub fn active_cr3() -> u64 {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -802,22 +786,17 @@ pub fn active_cr3() -> u64 {
         val & PTE_ADDR_MASK
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-    {
-        0
-    }
+    0
 }
 
-/// Switches hardware `CR3` to `pml4_phys` if different from the currently loaded `CR3`.
 #[inline]
 pub fn switch_cr3(pml4_phys: u64) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    {
-        if pml4_phys != 0 {
-            crate::smp_tlb::record_cpu_active_cr3(crate::smp_tlb::current_cpu_slot(), pml4_phys);
-            if active_cr3() != pml4_phys {
-                unsafe {
-                    core::arch::asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
-                }
+    if pml4_phys != 0 {
+        crate::smp_tlb::record_cpu_active_cr3(crate::smp_tlb::current_cpu_slot(), pml4_phys);
+        if active_cr3() != pml4_phys {
+            unsafe {
+                core::arch::asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
             }
         }
     }
@@ -825,7 +804,6 @@ pub fn switch_cr3(pml4_phys: u64) {
     let _ = pml4_phys;
 }
 
-/// Restores hardware `CR3` to `KERNEL_PMAP`.
 #[inline]
 pub fn restore_kernel_cr3() {
     let k_cr3 = KERNEL_PMAP.pml4_phys();
@@ -894,23 +872,16 @@ pub extern "sysv64" fn kmod_shared_dealloc(ptr: *mut u8, size: usize, align: usi
         crate::heap::raw_heap_dealloc(ptr, size, align);
     }
     #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "rkext-guest"))]
-    {
-        let _ = (ptr, size, align);
-    }
+    let _ = (ptr, size, align);
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-    {
-        if let Ok(layout) = core::alloc::Layout::from_size_align(size, align) {
-            unsafe { alloc::alloc::dealloc(ptr, layout) };
-        }
+    if let Ok(layout) = core::alloc::Layout::from_size_align(size, align) {
+        unsafe { alloc::alloc::dealloc(ptr, layout) };
     }
 }
 
 pub(crate) fn init_mm(boot_info: &RustBootInfo) -> Result<(), HalError> {
     FRAME_ALLOCATOR.lock().init(boot_info);
     KERNEL_PMAP.init(boot_info.pml4_phys_addr);
-
-    // Pre-populate `PML4[510]` (`0xFFFF_FF00_0000_0000..` MMIO & `.rkext` window) in `KERNEL_PMAP`
-    // so every `UserPmap` copying `PML4[256..512]` automatically sees all dynamic MMIO & `.rkext` mappings!
     unsafe {
         let p510_ptr = (PHYS_DIRECT_MAP_BASE + boot_info.pml4_phys_addr + 510 * 8) as *mut u64;
         if (*p510_ptr & 1) == 0 {
@@ -918,7 +889,6 @@ pub(crate) fn init_mm(boot_info: &RustBootInfo) -> Result<(), HalError> {
             *p510_ptr = pdpt.into_raw_phys() | 0x3;
         }
     }
-
     let heap_phys = alloc_contiguous_phys(INITIAL_KERNEL_HEAP_PAGES)?;
     FRAME_ALLOCATOR
         .lock()
@@ -926,11 +896,8 @@ pub(crate) fn init_mm(boot_info: &RustBootInfo) -> Result<(), HalError> {
     let heap_vaddr = (PHYS_DIRECT_MAP_BASE + heap_phys) as usize;
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     crate::heap::init_heap(heap_vaddr, INITIAL_KERNEL_HEAP_PAGES);
-    #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "rkext-guest"))]
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
     let _ = heap_vaddr;
-    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-    let _ = heap_vaddr;
-
     Ok(())
 }
 
@@ -941,7 +908,5 @@ pub fn kernel_heap_stats() -> (usize, usize) {
         (g.arenas_count, g.total_heap_bytes)
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
-    {
-        (1, INITIAL_KERNEL_HEAP_PAGES * PAGE_SIZE)
-    }
+    (1, INITIAL_KERNEL_HEAP_PAGES * PAGE_SIZE)
 }
