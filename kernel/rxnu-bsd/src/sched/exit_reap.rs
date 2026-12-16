@@ -174,6 +174,8 @@ impl SchedulerInner {
             self.tasks[cur].proc.vfs.work_interval.cleanup_for_pid(pid);
             self.tasks[cur].proc.vfs.coalition_persona.record_process_exit(pid);
             self.tasks[cur].proc.vfs.bsm_audit.cleanup_for_pid(pid);
+            crate::sandbox::clear_sandbox_pid_entry(pid);
+            rxnu_mig_iokit::cleanup_iosurface_va_cache_for_pid(pid);
             self.tasks[cur].proc.fds.lock().close_all();
             self.tasks[cur].proc.task.ipc.lock().teardown_all_rights();
             // Reparent children, post SIGCHLD to ppid & fire EVFILT_PROC NOTE_EXIT

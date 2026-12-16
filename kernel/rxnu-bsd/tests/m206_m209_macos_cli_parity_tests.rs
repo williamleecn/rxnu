@@ -832,7 +832,7 @@ fn test_w2_05_clang_git_map_shared_writeback_map_jit_open_umask_excl_access_xok_
 #[test]
 fn test_w2_06_gui_dyld_mach_msg2_isolated_cr3_regioninfo_dylib_cache_csops_audittoken_csr_and_sbpl() {
     // 1. `dylib_cache` capacity & paths + `CSR_DEFAULT_BASESYSTEM_CONFIG` (`0x066F`).
-    assert_eq!(MAX_CACHED_DYLIB_PREAD_PAGES, 65_536);
+    assert_eq!(MAX_CACHED_DYLIB_PREAD_PAGES, 16_384);
     assert!(is_cacheable_immutable_hfs_path("/System/Installation/CDIS/inst.dylib"));
     assert!(is_cacheable_immutable_hfs_path("/usr/local/lib/libgit2.dylib"));
     assert_eq!(CSR_DEFAULT_BASESYSTEM_CONFIG, 0x0000_066F);

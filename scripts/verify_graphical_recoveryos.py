@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable 3..7-Stage macOS 15.2 Sequoia Graphical RecoveryOS All-Utilities & Terminal Verifier.
+"""Portable 3..9-Stage macOS 15.2 Sequoia Graphical RecoveryOS Complete All-Utilities & Terminal Verifier.
 
 Drives and asserts the complete unmodified Apple Graphical RecoveryOS pipeline on RXNU:
   - Stage 1 (`Language Chooser.app`): GOP `--pmemsave-gop --cursor-diff --assert-gui-window
@@ -8,12 +8,14 @@ Drives and asserts the complete unmodified Apple Graphical RecoveryOS pipeline o
     `Language Chooser`, visual/menubar change vs Stage 1, survival past `T + 60.0s`
     `_fireReleaseTimer:` (`--springboard-dwell-sec`, default 65s) with 0 `#UD` crashes, GOP
     cursor gate, and batched `RC=0` on `/usr/bin/pgrep` & `/usr/bin/pkill -0` via `sysmond`.
-  - Intermediate Utility Stages (`--stages 4..7` or `--utilities`):
-    * `Disk Utility.app` v22.7 (Row 4 `(640, 451)` + `Continue` `(825, 522)`, `/usr/sbin/diskutil list`, `Cmd+Q`)
-    * `Safari.app` v18.2 (Row 3 `(640, 359)` + `Continue` `(825, 522)`, `RecoveryInformationIntel.html`, WebKit XPC audit, `Cmd+Q`)
-    * `Time Machine System Restore.app` (Row 1 `(640, 175)` + `Continue` `(825, 522)`, GOP cursor gate, `Cmd+Q`)
-    * `Startup Security Utility.app` (Menu Bar `Utilities` `(244, 12)` -> `(244, 40)`, GOP cursor gate, modal-safe `Cmd+Q`)
-  - Final Stage (`Terminal.app` v2.14 Aqua Window & VirtIO-Keyboard PTY Input): Launches
+  - Intermediate Utility Stages (`--stages 4..9`, default `9`, or `--utilities`):
+    * Stage 3: `Disk Utility.app` v22.7 (Row 4 `(640, 451)` + `Continue` `(825, 522)`, `/usr/sbin/diskutil list`, `Cmd+Q`)
+    * Stage 4: `Safari.app` v18.2 (Row 3 `(640, 359)` + `Continue` `(825, 522)`, `RecoveryInformationIntel.html`, WebKit XPC audit, `Cmd+Q`)
+    * Stage 5: `Time Machine System Restore.app` (Row 1 `(640, 175)` + `Continue` `(825, 522)`, GOP cursor gate, `Cmd+Q`)
+    * Stage 6: `Install macOS Sequoia.app` (Row 2 `(640, 267)` + `Continue` `(825, 522)`, `InstallAssistant` + `OSInstallerSetup`, `Cmd+Q`)
+    * Stage 7: `Startup Disk.app` (Apple Menu `(18, 12)` + safe `NSMenu` `"sta"` / `Up` type-select + `Return`, GOP cursor gate, `Cmd+Q`)
+    * Stage 8: `Startup Security Utility.app` (Menu Bar `Utilities` `(244, 12)` -> `(244, 40)`, GOP cursor gate, modal-safe `Cmd+Q`)
+  - Stage 9 / Final Stage (`Terminal.app` v2.14 Aqua Window & VirtIO-Keyboard PTY Input): Launches
     unmodified Apple `Terminal.app` (`Cmd+Shift+T`), waits for cascade window & PTY (`/dev/ttys000`
     `-bash`) settle, clicks `TTView` `(638, 330)`, streams QMP VirtIO-Keyboard keystrokes, verifies
     PTY proof file output, and runs final GOP + multi-head (`--device both`) framebuffer gates.
@@ -48,6 +50,10 @@ from recoveryos_gui_stages import (  # noqa: E402,F401
     GUEST_PROOF_PATH,
     GUEST_TERM_LOG_PATH,
     GUEST_VAR_TMP_ROOT,
+    INSTALL_MACOS_MACHO_PATH,
+    INSTALL_MACOS_SPEC,
+    MENUBAR_APPLE_CENTER,
+    MENUBAR_APPLE_STARTUP_DISK_CENTER,
     MENUBAR_UTILITIES_CENTER,
     MENUBAR_UTILITIES_STARTUP_SECURITY_CENTER,
     MENUBAR_UTILITIES_TERMINAL_CENTER,
@@ -57,10 +63,13 @@ from recoveryos_gui_stages import (  # noqa: E402,F401
     SCREEN_W,
     SPRINGBOARD_CONTINUE_BUTTON_CENTER,
     SPRINGBOARD_ROW1_TIME_MACHINE_CENTER,
+    SPRINGBOARD_ROW2_INSTALL_MACOS_CENTER,
     SPRINGBOARD_ROW3_SAFARI_CENTER,
     SPRINGBOARD_ROW4_DISK_UTILITY_CENTER,
     SPRINGBOARD_TITLEBAR_FOCUS_CENTER,
     STAGE4_APP_SPECS,
+    STARTUP_DISK_MACHO_PATH,
+    STARTUP_DISK_SPEC,
     STARTUP_SECURITY_SPEC,
     TABLET_ABS_MAX,
     TERMINAL_TTVIEW_CENTER,
@@ -105,7 +114,14 @@ CRITICAL_GUI_COMMS = (
     "WindowServer", "recoveryosd", "RecoveryOS Agent",
     "Language Chooser", "Recovery Springboard", "sysmond",
     "Disk Utility", "storagekitd", "Safari",
-    "Time Machine System Restore", "Startup Security Utility", "Terminal",
+    "Time Machine System Restore", "InstallAssistant",
+    "Startup Disk", "Startup Security Utility", "Terminal",
+)
+CLEAN_CHILD_TEARDOWN_PREFIXES = (
+    "com.apple.WebKit",
+    "com.apple.Safari",
+    "com.apple.OSInstallerSetup",
+    "osinstallersetupd",
 )
 
 
@@ -149,7 +165,11 @@ class CrashWatchdog:
                 pid_val, code_val, comm = int(m.group(1)), int(m.group(2)), m.group(3)
                 if allowed_sigterm_pids and pid_val in allowed_sigterm_pids and code_val in (-15, -9):
                     continue
-                if comm.startswith(("com.apple.WebKit", "com.apple.Safari")) and code_val in (-15, -9):
+                if (
+                    comm.startswith(CLEAN_CHILD_TEARDOWN_PREFIXES)
+                    or "osinstallersetupd" in comm
+                    or "OSInstallerSetup" in comm
+                ) and code_val in (-15, -9):
                     continue
                 if any(tok in comm or comm.endswith(tok[:12]) for tok in CRITICAL_GUI_COMMS):
                     raise GateAssertionError(f"Critical GUI process fatal exit: {ln}")
@@ -554,9 +574,7 @@ def resolve_utility_pipeline(args: argparse.Namespace) -> list[SpringboardUtilit
         return [DISK_UTILITY_SPEC]
     if stages_n == 5:
         return [DISK_UTILITY_SPEC, STAGE4_APP_SPECS[args.stage4_app]]
-    if stages_n == 6:
-        return [DISK_UTILITY_SPEC, SAFARI_SPEC, TIME_MACHINE_SPEC]
-    return list(ALL_RECOVERY_UTILITY_SPECS)
+    return list(ALL_RECOVERY_UTILITY_SPECS[: stages_n - 3])
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -565,16 +583,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     env_art, env_smp, env_to = os.environ.get("RXNU_GUI_ARTIFACT_DIR"), os.environ.get("RXNU_GUI_SMP"), os.environ.get("QEMU_TIMEOUT")
     p = argparse.ArgumentParser(
         description=(
-            "End-to-end 3..7-Stage macOS 15.2 Sequoia Graphical RecoveryOS All-Utilities verifier: "
+            "End-to-end 3..9-Stage macOS 15.2 Sequoia Graphical RecoveryOS Complete Suite verifier: "
             "Language Chooser.app -> Recovery Springboard.app (+ >=65s dwell & sysmond/pgrep/pkill) "
             "-> Disk Utility.app -> Safari.app (+ WebKit XPC) -> Time Machine System Restore.app "
-            "-> Startup Security Utility.app -> Apple Terminal.app Aqua Window & VirtIO-Keyboard PTY."
+            "-> Install macOS Sequoia.app -> Startup Disk.app -> Startup Security Utility.app "
+            "-> Apple Terminal.app Aqua Window & VirtIO-Keyboard PTY."
         )
     )
-    p.add_argument("--stages", choices=("7", "6", "5", "4", "3"), default="5", help="Graphical RecoveryOS pipeline stages: 7 runs all 4 utilities + Terminal; 6 runs Disk Utility + Safari + Time Machine + Terminal; 5 runs Disk Utility + --stage4-app + Terminal; 4 runs Disk Utility + Terminal; 3 runs Chooser -> Springboard -> Terminal (default: 5)")
-    p.add_argument("--stage4-app", choices=("safari", "time-machine", "time_machine", "startup-security", "startup_security"), default="safari", help="Official Apple RecoveryOS GUI app launched in Stage 4 when --stages 5 is active (default: safari)")
+    p.add_argument("--stages", choices=("9", "8", "7", "6", "5", "4", "3"), default="9", help="Graphical RecoveryOS pipeline stages: 9 runs all 6 utilities + Terminal (default: 9); 8 runs first 5 utilities + Terminal; 7 runs first 4 utilities + Terminal; 6 runs Disk Utility + Safari + Time Machine + Terminal; 5 runs Disk Utility + --stage4-app + Terminal; 4 runs Disk Utility + Terminal; 3 runs Chooser -> Springboard -> Terminal")
+    p.add_argument("--stage4-app", choices=tuple(STAGE4_APP_SPECS.keys()), default="safari", help="Official Apple RecoveryOS GUI app launched in Stage 4 when --stages 5 is active (default: safari)")
     p.add_argument("--stage4-launch-mode", choices=("auto", "springboard-ui", "aqua-exec"), default="auto", help="Stage 4+ RecoveryOS GUI app launch strategy (default: auto)")
-    p.add_argument("--utilities", default=None, help="Optional comma-separated utility list overriding intermediate stages (e.g. disk_utility,safari,time_machine,startup_security)")
+    p.add_argument("--utilities", default=None, help="Optional comma-separated utility list overriding intermediate stages (e.g. disk_utility,safari,time_machine,install_macos,startup_disk,startup_security)")
     p.add_argument("--utility-launch-mode", choices=("auto", "springboard-ui", "aqua-exec"), default=None, help="Optional unified launch strategy override for all intermediate utility stages")
     p.add_argument("--basesystem-img", type=Path, default=default_base, help="Dual-partition BaseSystem_15.2_rxnu.img path")
     p.add_argument("--devtools-img", type=Path, default=Path(env_dt) if env_dt else None, help="Optional RXNUDEV1 FAT32 disk image")
@@ -587,7 +606,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-cs-verify", action="store_true", default=os.environ.get("RXNU_NO_CS_VERIFY") == "1", help="Pack rxnu_no_cs_verify sentinel to bypass SHA-256 code-signature verification (fast dev mode)")
     p.add_argument("--artifact-dir", type=Path, default=Path(env_art) if env_art else None, help="Directory to export stage PNGs, JSON reports, logs & summary.json")
     p.add_argument("--keep-workdir", action="store_true", help="Retain temporary mkdtemp workspace directory after exit")
-    p.add_argument("--timeout-sec", type=int, default=int(env_to) if env_to else None, help="Outer wall-clock timeout in seconds (default on tcg: 3600 for 7-stage, 3100 for 6-stage, 2600 for 5-stage, 2100 for 4-stage, 1600 for 3-stage; 480-720 on kvm/hvf)")
+    p.add_argument("--timeout-sec", type=int, default=int(env_to) if env_to else None, help="Outer wall-clock timeout in seconds (default on tcg: 4600 for 9-stage .. 1600 for 3-stage; 480-900 on kvm/hvf)")
     p.add_argument("--springboard-dwell-sec", type=float, default=65.0, help="Mandatory Recovery Springboard survival dwell in seconds past T+60s _fireReleaseTimer: (default: 65.0)")
     p.add_argument("--cursor-settle-ms", type=int, default=None, help="Pointer settle window in ms for --cursor-diff (default: 3000 on tcg, 1200 on kvm/hvf)")
     p.add_argument("--key-delay-ms", type=int, default=None, help="Inter-keystroke delay in ms for VirtIO-Keyboard typing (default: 65 on tcg, 25 on kvm/hvf)")
@@ -618,9 +637,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
         accel_mode, accel_args, virtio_iommu = resolve_accel(args.accel, args.qemu_bin)
         is_tcg = accel_mode == "tcg"
         smp = args.smp if args.smp is not None else (2 if is_tcg else 4)
-        base_tcg_to = {"7": 3600, "6": 3100, "5": 2600, "4": 2100, "3": 1600}[str(args.stages)]
+        base_tcg_to = {"9": 4600, "8": 4100, "7": 3600, "6": 3100, "5": 2600, "4": 2100, "3": 1600}[str(args.stages)]
         default_tcg_to = max(base_tcg_to, 1600 + 500 * len(utility_specs))
-        default_hw_to = 720 if len(utility_specs) >= 3 else 480
+        default_hw_to = 900 if len(utility_specs) >= 5 else (720 if len(utility_specs) >= 3 else 480)
         timeout_sec = args.timeout_sec if args.timeout_sec is not None else (default_tcg_to if is_tcg else default_hw_to)
         cursor_settle_ms = args.cursor_settle_ms if args.cursor_settle_ms is not None else (3000 if is_tcg else 1200)
         key_delay_ms = args.key_delay_ms if args.key_delay_ms is not None else (65 if is_tcg else 25)
@@ -715,6 +734,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
             summary["stages"][u_spec.summary_key] = u_rec
             if "webkit_pids" in u_rec:
                 summary["webkit_pids"] = u_rec["webkit_pids"]
+            if "osinstallersetup_pids" in u_rec:
+                summary["osinstallersetup_pids"] = u_rec["osinstallersetup_pids"]
 
         term_stage_label = f"Stage {pipeline_stages} (Terminal.app)"
         term_rec = run_final_stage_terminal_aqua(

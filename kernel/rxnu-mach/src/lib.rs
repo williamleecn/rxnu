@@ -6,17 +6,18 @@
 
 extern crate alloc;
 
+pub mod bootstrap;
 pub mod kmsg;
 pub mod pset_notify;
 pub mod vm;
 pub mod voucher;
 pub mod voucher_consts;
 pub mod wire;
+pub use bootstrap::BootstrapSpace;
 pub use pset_notify::*;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
-use alloc::string::String;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -130,69 +131,7 @@ pub trait KObjectOps: Send + Sync + 'static {
     fn on_no_senders(&self) {}
 }
 
-/// System/domain Mach Bootstrap service directory (`launchd` XPC / Mach service namespace).
-pub struct BootstrapSpace {
-    services: IrqSpinLock<BTreeMap<String, Arc<IpcPort>>>,
-}
-
-impl BootstrapSpace {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            services: IrqSpinLock::new(BTreeMap::new()),
-        })
-    }
-
-    pub fn register(&self, name: &str, port: Arc<IpcPort>) -> Result<(), KernReturn> {
-        self.register_checked(name, port, 0)
-    }
-
-    /// Privilege-aware Mach Bootstrap registration (`launchd` / `bootstrap_register` `#404`):
-    /// - Rejects unprivileged (`caller_uid != 0`) callers attempting to claim system-reserved
-    ///   `com.apple.*` or `org.rxnu.system.*` namespaces;
-    /// - Rejects unprivileged (`caller_uid != 0`) callers attempting to overwrite/hijack an
-    ///   already-active registered service endpoint!
-    pub fn register_checked(
-        &self,
-        name: &str,
-        port: Arc<IpcPort>,
-        caller_uid: u32,
-    ) -> Result<(), KernReturn> {
-        if name.is_empty() || name.len() > 255 || !port.is_active() {
-            return Err(KernReturn::InvalidArgument);
-        }
-        if caller_uid != 0
-            && (name.starts_with("com.apple.") || name.starts_with("org.rxnu.system."))
-        {
-            return Err(KernReturn::BootstrapNotPrivileged);
-        }
-        let mut g = self.services.lock();
-        if caller_uid != 0 {
-            if let Some(existing) = g.get(name) {
-                if existing.is_active() {
-                    return Err(KernReturn::BootstrapServiceActive);
-                }
-            }
-        }
-        g.insert(String::from(name), port);
-        Ok(())
-    }
-
-    pub fn look_up(&self, name: &str) -> Result<Arc<IpcPort>, KernReturn> {
-        let port = self
-            .services
-            .lock()
-            .get(name)
-            .cloned()
-            .ok_or(KernReturn::BootstrapUnknownService)?;
-        if !port.is_active() {
-            return Err(KernReturn::InvalidRight);
-        }
-        Ok(port)
-    }
-}
-
 /// Strongly-typed replacement for XNU's untyped `ipc_kobject_t` pointer.
-
 #[derive(Clone)]
 pub enum KernelObject {
     None,
@@ -389,6 +328,36 @@ pub(crate) struct PortEntry {
     pub(crate) pset_rr_cursor: usize,
 }
 
+impl PortEntry {
+    #[inline]
+    fn with_rights(
+        port: Arc<IpcPort>,
+        send_urefs: u32,
+        send_once_urefs: u32,
+        has_receive: bool,
+    ) -> Self {
+        Self {
+            port,
+            send_urefs,
+            send_once_urefs,
+            has_receive,
+            is_port_set: false,
+            dead_name_uref_granted: false,
+            pset_members: Vec::new(),
+            pset_rr_cursor: 0,
+        }
+    }
+
+    #[inline]
+    fn is_vacant(&self) -> bool {
+        self.send_urefs == 0
+            && self.send_once_urefs == 0
+            && !self.has_receive
+            && !self.is_port_set
+            && !self.dead_name_uref_granted
+    }
+}
+
 pub(crate) struct PortSlot {
     pub(crate) generation: u8,
     pub(crate) entry: Option<Box<PortEntry>>,
@@ -437,16 +406,7 @@ impl IpcSpace {
     pub fn allocate_receive_port(&mut self) -> PortName {
         let port = IpcPort::new_message_queue();
         port.set_receiver_pid(self.task_pid);
-        self.alloc_slot(PortEntry {
-            port,
-            send_urefs: 0,
-            send_once_urefs: 0,
-            has_receive: true,
-            is_port_set: false,
-            dead_name_uref_granted: false,
-            pset_members: Vec::new(),
-            pset_rr_cursor: 0,
-        })
+        self.alloc_slot(PortEntry::with_rights(port, 0, 0, true))
     }
 
     pub fn insert_send_right(&mut self, port: Arc<IpcPort>) -> Result<PortName, KernReturn> {
@@ -466,16 +426,7 @@ impl IpcSpace {
         }
 
         port.inc_senders();
-        Ok(self.alloc_slot(PortEntry {
-            port,
-            send_urefs: 1,
-            send_once_urefs: 0,
-            has_receive: false,
-            is_port_set: false,
-            dead_name_uref_granted: false,
-            pset_members: Vec::new(),
-            pset_rr_cursor: 0,
-        }))
+        Ok(self.alloc_slot(PortEntry::with_rights(port, 1, 0, false)))
     }
 
     pub fn make_send_from_receive(&mut self, recv_name: PortName) -> Result<PortName, KernReturn> {
@@ -585,7 +536,7 @@ impl IpcSpace {
             entry.port.dec_send_once(false);
         }
         let res = entry.port.enqueue_message(msg);
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
+        if entry.is_vacant() {
             slot.entry = None;
             self.free_slots.push(idx);
         }
@@ -685,7 +636,10 @@ impl IpcSpace {
             }
             _ => {}
         }
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
+        if delta < 0 && entry.port.is_active() {
+            let _ = entry.port.prune_inactive_watchers();
+        }
+        if entry.is_vacant() {
             slot.entry = None;
             self.free_slots.push(idx);
         }
@@ -718,22 +672,25 @@ impl IpcSpace {
             entry.pset_members.clear();
         }
 
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
+        if entry.port.is_active() {
+            let _ = entry.port.prune_inactive_watchers();
+        }
+        if entry.is_vacant() {
             slot.entry = None;
             self.free_slots.push(idx);
         }
         Ok(())
     }
-
 }
 
 impl IpcSpace {
     /// Immediately releases every receive, send, and send-once right in this `IpcSpace`
     /// upon process exit, firing `MACH_NOTIFY_DEAD_NAME` (`72`), `MACH_NOTIFY_NO_SENDERS` (`70`),
-    /// and `MACH_NOTIFY_SEND_ONCE` (`71`) to watching tasks (such as `PID 1 /sbin/launchd`)!
+    /// and `MACH_NOTIFY_SEND_ONCE` (`71`) to watching tasks (such as `PID 1 /sbin/launchd`),
+    /// then prunes any dead watcher `Arc<IpcPort>` references from surviving daemon ports!
     pub fn teardown_all_rights(&mut self) {
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(entry) = slot.entry.take() {
+        for slot in &mut self.slots {
+            if let Some(ref entry) = slot.entry {
                 if entry.send_urefs > 0 {
                     entry.port.dec_senders();
                 }
@@ -742,6 +699,13 @@ impl IpcSpace {
                 }
                 if entry.has_receive {
                     entry.port.mark_receive_dead_and_notify();
+                }
+            }
+        }
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(entry) = slot.entry.take() {
+                if entry.port.is_active() {
+                    let _ = entry.port.prune_inactive_watchers();
                 }
                 self.free_slots.push(idx);
             }
@@ -823,7 +787,7 @@ impl IpcSpace {
                 }
             }
         }
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
+        if entry.is_vacant() {
             slot.entry = None;
             self.free_slots.push(idx);
         }
@@ -848,7 +812,7 @@ impl IpcSpace {
             // Transfer the single active sender holder directly to the in-flight right!
             entry.send_urefs = 0;
         }
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
+        if entry.is_vacant() {
             slot.entry = None;
             self.free_slots.push(idx);
         }
@@ -867,7 +831,7 @@ impl IpcSpace {
         }
         let port = Arc::clone(&entry.port);
         entry.send_once_urefs -= 1;
-        if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.has_receive && !entry.is_port_set && !entry.dead_name_uref_granted {
+        if entry.is_vacant() {
             slot.entry = None;
             self.free_slots.push(idx);
         }
@@ -914,30 +878,12 @@ impl IpcSpace {
                 }
             }
         }
-        self.alloc_slot(PortEntry {
-            port,
-            send_urefs: 1,
-            send_once_urefs: 0,
-            has_receive: false,
-            is_port_set: false,
-            dead_name_uref_granted: false,
-            pset_members: Vec::new(),
-            pset_rr_cursor: 0,
-        })
+        self.alloc_slot(PortEntry::with_rights(port, 1, 0, false))
     }
 
     pub fn adopt_inflight_send_once(&mut self, port: Arc<IpcPort>) -> PortName {
         // Per XNU `ipc_right_copyout`: every SEND_ONCE right gets its own unique `PortName`!
-        self.alloc_slot(PortEntry {
-            port,
-            send_urefs: 0,
-            send_once_urefs: 1,
-            has_receive: false,
-            is_port_set: false,
-            dead_name_uref_granted: false,
-            pset_members: Vec::new(),
-            pset_rr_cursor: 0,
-        })
+        self.alloc_slot(PortEntry::with_rights(port, 0, 1, false))
     }
 
     pub(crate) fn adopt_inflight_receive(&mut self, port: Arc<IpcPort>) -> PortName {
@@ -950,18 +896,8 @@ impl IpcSpace {
                 }
             }
         }
-        self.alloc_slot(PortEntry {
-            port,
-            send_urefs: 0,
-            send_once_urefs: 0,
-            has_receive: true,
-            is_port_set: false,
-            dead_name_uref_granted: false,
-            pset_members: Vec::new(),
-            pset_rr_cursor: 0,
-        })
+        self.alloc_slot(PortEntry::with_rights(port, 0, 0, true))
     }
-
 }
 
 impl Drop for IpcSpace {

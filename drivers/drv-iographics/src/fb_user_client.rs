@@ -679,8 +679,7 @@ impl UserClient for IoFramebufferUserClient {
         self.core
             .state
             .lock()
-            .notify_ports
-            .push((notify_type, Arc::clone(&port), refcon));
+            .register_notify_port(notify_type, Arc::clone(&port), refcon);
         if notify_type == 0 {
             port.enqueue_message(MachMessage {
                 msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
@@ -715,6 +714,7 @@ impl UserClient for IoFramebufferUserClient {
 
     fn client_close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.core.open_clients.try_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
             self.core.state.lock().notify_ports.clear();
             self.core.ws_started.store(false, Ordering::Release);
             self.core.server_open.store(false, Ordering::Release);
@@ -726,6 +726,7 @@ impl UserClient for IoFramebufferUserClient {
 pub struct IoFramebufferSharedUserClient {
     pub(crate) core: Arc<FbCore>,
     pub(crate) darwin_v3_rw: bool,
+    pub(crate) closed: AtomicBool,
 }
 
 impl UserClient for IoFramebufferSharedUserClient {
@@ -789,12 +790,18 @@ impl UserClient for IoFramebufferSharedUserClient {
         self.core
             .state
             .lock()
-            .notify_ports
-            .push((notify_type, port, refcon));
+            .register_notify_port(notify_type, port, refcon);
         Ok(())
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
         self.core.state.lock().apply_properties(props)
+    }
+
+    fn client_close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.core.open_clients.try_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+            self.core.state.lock().notify_ports.retain(|(_, p, _)| p.is_active());
+        }
     }
 }

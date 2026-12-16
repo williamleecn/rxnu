@@ -85,6 +85,31 @@ impl IpcPort {
         self.mqueue.lock().push_front(qmsg);
     }
 
+    /// Prunes inactive (`!watcher_port.is_active()`) entries from `dead_name_watchers` and
+    /// `send_possible_watchers` so long-lived daemons never accumulate dead `Arc<IpcPort>` watchers.
+    pub fn prune_inactive_watchers(&self) -> usize {
+        let mut removed = 0usize;
+        {
+            let mut g = self.dead_name_watchers.lock();
+            let before = g.len();
+            g.retain(|(_, watcher_port, _)| watcher_port.is_active());
+            removed += before - g.len();
+        }
+        {
+            let mut sp = self.send_possible_watchers.lock();
+            let before = sp.len();
+            sp.retain(|(_, watcher_port, _)| watcher_port.is_active());
+            removed += before - sp.len();
+        }
+        removed
+    }
+
+    /// Returns the number of currently registered `MACH_NOTIFY_DEAD_NAME` watcher entries on `self`.
+    #[inline]
+    pub fn dead_name_watcher_count(&self) -> usize {
+        self.dead_name_watchers.lock().len()
+    }
+
     /// Registers a `MACH_NOTIFY_NO_SENDERS` (`70`) send-once target on `self` (`xnu/osfmk/ipc/ipc_notify.c`).
     /// Returns any superseded notification port. If `send_right_holders == 0` and `mscount == 0` (or `>= make_send_count`),
     /// fires immediately!
@@ -129,10 +154,12 @@ impl IpcPort {
     ) -> Option<Arc<IpcPort>> {
         if !self.is_active() {
             notify_port.dec_send_once(false);
-            let _ = notify_port.enqueue_message(build_mach_notify_message(
-                MACH_NOTIFY_DEAD_NAME,
-                watched_name.raw(),
-            ));
+            if notify_port.is_active() {
+                let _ = notify_port.enqueue_message(build_mach_notify_message(
+                    MACH_NOTIFY_DEAD_NAME,
+                    watched_name.raw(),
+                ));
+            }
             return None;
         }
         let mut g = self.dead_name_watchers.lock();
@@ -140,7 +167,10 @@ impl IpcPort {
         if let Some(pos) = g.iter().position(|(pid, _, wn)| *pid == owner_pid && *wn == watched_name) {
             old = Some(g.remove(pos).1);
         }
-        g.push((owner_pid, notify_port, watched_name));
+        g.retain(|(_, watcher_port, _)| watcher_port.is_active());
+        if notify_port.is_active() {
+            g.push((owner_pid, notify_port, watched_name));
+        }
         old
     }
 
@@ -154,9 +184,12 @@ impl IpcPort {
 
     pub fn cancel_dead_name_watcher_for_task(&self, owner_pid: u32, watched_name: PortName) -> Option<Arc<IpcPort>> {
         let mut g = self.dead_name_watchers.lock();
-        g.iter()
+        let old = g
+            .iter()
             .position(|(pid, _, wn)| *pid == owner_pid && *wn == watched_name)
-            .map(|pos| g.remove(pos).1)
+            .map(|pos| g.remove(pos).1);
+        g.retain(|(_, watcher_port, _)| watcher_port.is_active());
+        old
     }
 
     pub fn set_port_destroyed_notify(&self, notify_opt: Option<Arc<IpcPort>>) -> Option<Arc<IpcPort>> {
@@ -198,26 +231,33 @@ impl IpcPort {
                     .iter()
                     .position(|(pid, _, wn)| *pid == owner_pid && *wn == watched_name)
                     .map(|pos| sp.remove(pos).1);
+                sp.retain(|(_, watcher_port, _)| watcher_port.is_active());
                 match notify_opt {
                     None => Ok(prev),
                     Some(np) => {
                         drop(sp);
                         if !self.is_active() {
                             np.dec_send_once(false);
-                            let _ = np.enqueue_message(build_mach_notify_message(
-                                MACH_NOTIFY_DEAD_NAME,
-                                watched_name.raw(),
-                            ));
+                            if np.is_active() {
+                                let _ = np.enqueue_message(build_mach_notify_message(
+                                    MACH_NOTIFY_DEAD_NAME,
+                                    watched_name.raw(),
+                                ));
+                            }
                             Ok(prev)
                         } else if sync != 0 {
                             np.dec_send_once(false);
-                            let _ = np.enqueue_message(build_mach_notify_message(
-                                MACH_NOTIFY_SEND_POSSIBLE,
-                                watched_name.raw(),
-                            ));
+                            if np.is_active() {
+                                let _ = np.enqueue_message(build_mach_notify_message(
+                                    MACH_NOTIFY_SEND_POSSIBLE,
+                                    watched_name.raw(),
+                                ));
+                            }
                             Ok(prev)
                         } else {
-                            self.send_possible_watchers.lock().push((owner_pid, np, watched_name));
+                            if np.is_active() {
+                                self.send_possible_watchers.lock().push((owner_pid, np, watched_name));
+                            }
                             Ok(prev)
                         }
                     }
@@ -231,11 +271,13 @@ impl IpcPort {
         let taken = self.no_senders_notify.lock().take();
         if let Some((np, msc)) = taken {
             np.dec_send_once(false);
-            let cur_msc = self.make_send_count.load(Ordering::Acquire);
-            let _ = np.enqueue_message(build_mach_notify_message(
-                MACH_NOTIFY_NO_SENDERS,
-                cur_msc.max(msc).max(1),
-            ));
+            if np.is_active() {
+                let cur_msc = self.make_send_count.load(Ordering::Acquire);
+                let _ = np.enqueue_message(build_mach_notify_message(
+                    MACH_NOTIFY_NO_SENDERS,
+                    cur_msc.max(msc).max(1),
+                ));
+            }
         }
     }
 
@@ -305,10 +347,12 @@ impl IpcPort {
             watchers.extend(core::mem::take(&mut *self.send_possible_watchers.lock()));
             for (_, np, watched_name) in watchers {
                 np.dec_send_once(false);
-                let _ = np.enqueue_message(build_mach_notify_message(
-                    MACH_NOTIFY_DEAD_NAME,
-                    watched_name.raw(),
-                ));
+                if np.is_active() {
+                    let _ = np.enqueue_message(build_mach_notify_message(
+                        MACH_NOTIFY_DEAD_NAME,
+                        watched_name.raw(),
+                    ));
+                }
             }
         }
     }
@@ -600,6 +644,9 @@ impl IpcSpace {
                     entry.port.dec_senders();
                 }
             }
+            if entry.port.is_active() {
+                let _ = entry.port.prune_inactive_watchers();
+            }
             if entry.send_urefs == 0
                 && entry.send_once_urefs == 0
                 && !entry.has_receive
@@ -711,7 +758,8 @@ impl IpcSpace {
                     send_urefs: su,
                     send_once_urefs: sou,
                     has_receive: hr,
-                    dead_name_uref_granted: false, is_port_set: false,
+                    dead_name_uref_granted: false,
+                    is_port_set: false,
                     pset_members: Vec::new(),
                     pset_rr_cursor: 0,
                 }));
@@ -746,7 +794,7 @@ impl IpcSpace {
         };
         if slot.generation != recv_or_pset.generation() {
             return false;
-        }
+        };
         let Some(ref entry) = slot.entry else {
             return false;
         };

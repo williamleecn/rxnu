@@ -6,7 +6,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE;
 use rxnu_hal::mm::{alloc_frame, PhysFrame, KERNEL_PMAP, PAGE_SIZE};
@@ -212,6 +212,12 @@ impl PmRootState {
         }
     }
 
+    fn prune_inactive_notify_ports(&mut self) -> usize {
+        let before = self.notify_ports.len();
+        self.notify_ports.retain(|(_, port, _)| port.is_active());
+        before.saturating_sub(self.notify_ports.len())
+    }
+
     fn ensure_shmem_pa(&mut self) -> u64 {
         if self.shmem_pa != 0 {
             return self.shmem_pa;
@@ -300,6 +306,18 @@ impl IoPmRootDomainService {
     pub fn open_client_count(&self) -> u64 {
         self.core.open_clients.load(Ordering::Acquire)
     }
+
+    /// Prunes dead (`!port.is_active()`) notification ports and returns how many were reclaimed.
+    pub fn prune_inactive_notify_ports(&self) -> usize {
+        self.core.state.lock().prune_inactive_notify_ports()
+    }
+
+    /// Prunes inactive notification ports and returns the active notification port count.
+    pub fn notify_port_count(&self) -> usize {
+        let mut st = self.core.state.lock();
+        st.prune_inactive_notify_ports();
+        st.notify_ports.len()
+    }
 }
 
 impl ServiceInstance for IoPmRootDomainService {
@@ -354,10 +372,12 @@ impl ServiceInstance for IoPmRootDomainService {
         connect_type: u32,
         _init_props: Option<&OsValue>,
     ) -> Result<Arc<dyn UserClient>, KernReturn> {
+        self.core.state.lock().prune_inactive_notify_ports();
         self.core.open_clients.fetch_add(1, Ordering::AcqRel);
         Ok(Arc::new(IoPmRootDomainUserClient {
             core: Arc::clone(&self.core),
             connect_type,
+            closed: AtomicBool::new(false),
         }))
     }
 }
@@ -366,6 +386,7 @@ impl ServiceInstance for IoPmRootDomainService {
 pub struct IoPmRootDomainUserClient {
     core: Arc<PmRootCore>,
     connect_type: u32,
+    closed: AtomicBool,
 }
 
 /// Type alias matching Apple's `IOPMrootDomainUserClient` naming.
@@ -480,11 +501,11 @@ impl UserClient for IoPmRootDomainUserClient {
         port: Arc<IpcPort>,
         refcon: u64,
     ) -> Result<(), KernReturn> {
-        self.core
-            .state
-            .lock()
-            .notify_ports
-            .push((notify_type, port, refcon));
+        let mut st = self.core.state.lock();
+        st.prune_inactive_notify_ports();
+        if port.is_active() {
+            st.notify_ports.push((notify_type, port, refcon));
+        }
         Ok(())
     }
 
@@ -497,5 +518,23 @@ impl UserClient for IoPmRootDomainUserClient {
             st.custom_props.insert(k.clone(), v.clone());
         }
         Ok(())
+    }
+
+    fn client_close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let mut cur = self.core.open_clients.load(Ordering::Acquire);
+            while cur > 0 {
+                match self.core.open_clients.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(next) => cur = next,
+                }
+            }
+        }
+        self.core.state.lock().prune_inactive_notify_ports();
     }
 }

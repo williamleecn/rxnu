@@ -8,7 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rio_kit::{IoRegistry, RegistryEntry, ServiceInstance, TaskCredentials, UserClient};
 use rxnu_hal::mm::PAGE_SIZE;
@@ -429,6 +429,13 @@ impl FbState {
         }
         Ok(())
     }
+
+    pub(crate) fn register_notify_port(&mut self, notify_type: u32, port: Arc<IpcPort>, refcon: u64) {
+        self.notify_ports.retain(|(_, p, _)| p.is_active());
+        if port.is_active() {
+            self.notify_ports.push((notify_type, port, refcon));
+        }
+    }
 }
 
 pub(crate) struct FbCore {
@@ -438,6 +445,7 @@ pub(crate) struct FbCore {
     pub(crate) registry: Weak<IoRegistry>,
     pub(crate) self_entry: IrqSpinLock<Weak<RegistryEntry>>,
     pub(crate) server_open: AtomicBool,
+    pub(crate) open_clients: AtomicU32,
     pub(crate) ws_started: AtomicBool,
     pub(crate) window_server_published: AtomicBool,
     pub(crate) state: IrqSpinLock<FbState>,
@@ -492,6 +500,7 @@ impl IoFramebufferService {
                 registry: Arc::downgrade(registry),
                 self_entry: IrqSpinLock::new(Weak::new()),
                 server_open: AtomicBool::new(false),
+                open_clients: AtomicU32::new(0),
                 ws_started: AtomicBool::new(false),
                 window_server_published: AtomicBool::new(false),
                 state: IrqSpinLock::new(st),
@@ -532,6 +541,16 @@ impl IoFramebufferService {
     #[inline]
     pub fn is_ws_started(&self) -> bool {
         self.core.ws_started.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn open_clients(&self) -> u32 {
+        self.core.open_clients.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn notify_port_count(&self) -> usize {
+        self.core.state.lock().notify_ports.len()
     }
 
     pub fn vbl_count(&self) -> u32 {
@@ -628,6 +647,7 @@ impl IoFramebufferService {
             if let Some(ref mut buf) = st.shmem {
                 StdFbShmemLayout::set_vbl(buf, vbl_time, vbl_delta, cnt);
             }
+            st.notify_ports.retain(|(_, p, _)| p.is_active());
             let cloned = if st.notify_ports.is_empty() {
                 Vec::new()
             } else {
@@ -782,6 +802,7 @@ impl ServiceInstance for IoFramebufferService {
                 {
                     return Err(KernReturn::IoExclusiveAccess);
                 }
+                self.core.open_clients.fetch_add(1, Ordering::AcqRel);
                 Ok(Arc::new(IoFramebufferUserClient {
                     core: Arc::clone(&self.core),
                     closed: AtomicBool::new(false),
@@ -791,15 +812,19 @@ impl ServiceInstance for IoFramebufferService {
                 if !self.core.server_open.load(Ordering::Acquire) {
                     return Err(KernReturn::IoNotOpen);
                 }
+                self.core.open_clients.fetch_add(1, Ordering::AcqRel);
                 Ok(Arc::new(IoFramebufferSharedUserClient {
                     core: Arc::clone(&self.core),
                     darwin_v3_rw: false,
+                    closed: AtomicBool::new(false),
                 }))
             }
             K_IOFB_DIAGNOSE_CONNECT_TYPE | K_IOFB_SHARED_CONNECT_TYPE_V3 => {
+                self.core.open_clients.fetch_add(1, Ordering::AcqRel);
                 Ok(Arc::new(IoFramebufferSharedUserClient {
                     core: Arc::clone(&self.core),
                     darwin_v3_rw: true,
+                    closed: AtomicBool::new(false),
                 }))
             }
             _ => Err(KernReturn::IoBadArgument),

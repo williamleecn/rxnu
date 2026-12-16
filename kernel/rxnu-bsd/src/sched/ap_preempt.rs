@@ -293,6 +293,7 @@ fn ap_preempt_worker_entry(cpu_slot: usize, _apic_id: u8) {
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
             g.as_mut().and_then(|s| s.claim_ready_task_for_cpu(cpu_slot))
         };
+        drop(super::smp_preempt::take_deferred_reaped_tasks());
         let Some((ctx, rem_ready)) = claimed else {
             set_cpu_active_task_idx(cpu_slot, IDLE_TASK_IDX);
             break;
@@ -302,6 +303,7 @@ fn ap_preempt_worker_entry(cpu_slot: usize, _apic_id: u8) {
         let _ = run_forked_ring3_context(&ctx);
         stop_lapic_timer();
         set_cpu_active_task_idx(cpu_slot, IDLE_TASK_IDX);
+        drop(super::smp_preempt::take_deferred_reaped_tasks());
     }
 }
 
@@ -316,7 +318,7 @@ pub(crate) fn bsp_preempt_supervisor_loop(lapic_initial_count: u32) -> Result<i6
 
     loop {
         pump_hw_network_io();
-        let (vfs_opt, step) = {
+        let (vfs_opt, reaped_tasks, step) = {
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
             let Some(sched) = g.as_mut() else {
                 break;
@@ -324,7 +326,7 @@ pub(crate) fn bsp_preempt_supervisor_loop(lapic_initial_count: u32) -> Result<i6
             let vfs_opt = sched.tasks.first().map(|t| Arc::clone(&t.proc.vfs));
             sched.wake_expired_sleepers(monotonic_ns());
             let _ = sched.pump_all_workqueues();
-            sched.prune_inactive_exited_tasks();
+            let reaped_tasks = sched.take_pruned_inactive_exited_tasks();
 
             let next_step = if let Some((ctx, rem_ready)) = sched.claim_ready_task_for_cpu(0) {
                 Some(Ok((ctx, rem_ready)))
@@ -347,8 +349,9 @@ pub(crate) fn bsp_preempt_supervisor_loop(lapic_initial_count: u32) -> Result<i6
                     Some(Err(false))
                 }
             };
-            (vfs_opt, next_step)
+            (vfs_opt, reaped_tasks, next_step)
         };
+        drop(reaped_tasks);
         if let Some(ref vfs) = vfs_opt {
             let _ = vfs.poll_console_serial_rx();
         }
@@ -385,6 +388,7 @@ pub(crate) fn bsp_preempt_supervisor_loop(lapic_initial_count: u32) -> Result<i6
         core::hint::spin_loop();
     }
     register_ap_ring3_worker(None);
+    drop(super::smp_preempt::take_deferred_reaped_tasks());
     Ok(LAST_MAIN_EXIT_CODE.load(Ordering::Acquire))
 }
 
@@ -586,6 +590,71 @@ pub fn format_rxnu_sched_dump() -> alloc::string::String {
             .and_then(|e| core::str::from_utf8(&e.1[..e.2]).ok())
             .unwrap_or("");
         let _ = writeln!(out, "EXIT pid={} tid=0x{:x} code={} rip=0x{:x} comm={} stderr={:?}", pid, tid, code, rip, comm, err_tail);
+    }
+    out
+}
+
+/// Lock-minimal active process (`PID\tCOMM`) + recent `LAST_EXITED` summary for
+/// `kern.rxnu_sched_exit_summary` (`[1, 288]`), avoiding per-thread `ipc` lock scans.
+pub fn format_rxnu_sched_exit_summary() -> alloc::string::String {
+    format_rxnu_sched_exit_summary_for_proc(None)
+}
+
+pub fn format_rxnu_sched_exit_summary_for_proc(
+    proc_opt: Option<&crate::proc::BsdProcess>,
+) -> alloc::string::String {
+    use core::fmt::Write;
+    let procs = {
+        let g = super::GLOBAL_PREEMPT_SCHED.lock();
+        if let Some(sched) = g.as_ref() {
+            let mut seen = super::smp_preempt::PidSeenSet::new();
+            let mut list = alloc::vec::Vec::new();
+            for t in &sched.tasks {
+                if matches!(t.state, SchedProcState::Exited(_) | SchedProcState::ParkedWorkq) {
+                    continue;
+                }
+                if seen.insert(t.proc.pid) {
+                    list.push((t.proc.pid, Arc::clone(&t.proc.comm)));
+                }
+            }
+            list
+        } else {
+            drop(g);
+            if let Some(caller) = proc_opt {
+                let ps = caller.vfs.proc_signals.lock();
+                ps.iter()
+                    .filter(|(_, m)| m.sigs.strong_count() > 0)
+                    .map(|(&pid, m)| (pid, Arc::clone(&m.comm)))
+                    .collect()
+            } else {
+                alloc::vec::Vec::new()
+            }
+        }
+    };
+    let mut out = alloc::format!("PID\tCOMM (procs={})\n", procs.len());
+    for (pid, comm_lock) in procs {
+        let comm = comm_lock.lock().clone();
+        let _ = writeln!(out, "{}\t{}", pid, comm);
+    }
+    let (ring, total) = *LAST_EXITED_RING.lock();
+    let stderr_snap = LAST_STDERR_RING.lock().0;
+    let count = total.min(24);
+    let start = total.saturating_sub(count);
+    let _ = writeln!(out, "=== LAST_EXITED ({}) ===", count);
+    for seq in start..total {
+        let (pid, tid, code, rip, raw_comm) = ring[seq % 24];
+        let end = raw_comm.iter().position(|&b| b == 0).unwrap_or(28);
+        let comm = core::str::from_utf8(&raw_comm[..end]).unwrap_or("?");
+        let err_tail = stderr_snap
+            .iter()
+            .find(|e| e.0 == pid && e.2 > 0)
+            .and_then(|e| core::str::from_utf8(&e.1[..e.2]).ok())
+            .unwrap_or("");
+        let _ = writeln!(
+            out,
+            "EXIT pid={} tid=0x{:x} code={} rip=0x{:x} comm={} stderr={:?}",
+            pid, tid, code, rip, comm, err_tail
+        );
     }
     out
 }

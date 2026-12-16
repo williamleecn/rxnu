@@ -8,6 +8,7 @@ pub const CTLTYPE_NODE: u32 = 1;
 pub const CTLTYPE_INT: u32 = 2;
 pub const CTLTYPE_STRING: u32 = 3;
 pub const CTLTYPE_QUAD: u32 = 4;
+pub const CTLTYPE_OPAQUE: u32 = 5;
 pub const CTLTYPE_STRUCT: u32 = 5;
 pub const CTLFLAG_RD: u32 = 0x8000_0000;
 pub const CTLFLAG_WR: u32 = 0x4000_0000;
@@ -21,6 +22,7 @@ pub struct SysctlOidMeta {
 
 /// Lexicographically sorted by `mib` so `sysctl.next` (`[0, 2, ...]`) walks all leaf nodes in order!
 pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
+    SysctlOidMeta { mib: &[0, 100], name: "sysctl.proc_translated", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[1, 1], name: "kern.ostype", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 2], name: "kern.osrelease", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 3], name: "kern.osrevision", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
@@ -219,6 +221,8 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[1, 285], name: "kern.pci_virtio_9p_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 286], name: "kern.txm_domain_guard_v40_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[1, 287], name: "kern.rxnu_sched_dump", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 288], name: "kern.rxnu_sched_exit_summary", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[1, 289], name: "kern.imgsrcinfo", kind: CTLFLAG_RD | CTLTYPE_OPAQUE, fmt: "S,imgsrcinfo" },
     SysctlOidMeta { mib: &[2, 2], name: "vm.loadavg", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,loadavg" },
     SysctlOidMeta { mib: &[2, 5], name: "vm.swapusage", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,xsw_usage" },
     SysctlOidMeta { mib: &[4, 2, 0, 1], name: "net.inet.ip.forwarding", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
@@ -314,6 +318,7 @@ const _: () = {
 
 fn lookup_top_node_name(top: i32) -> Option<&'static str> {
     match top {
+        0 => Some("sysctl"),
         1 => Some("kern"),
         2 => Some("vm"),
         3 => Some("vfs"),
@@ -373,7 +378,7 @@ pub(super) fn try_handle_ctl_sysctl_meta(
             Some(Err(Errno::Enoent))
         }
         2 => {
-            let next_opt = if target.is_empty() || target == [1] {
+            let next_opt = if target.is_empty() {
                 SORTED_SYSCTL_LEAF_OIDS.first()
             } else if target.len() == 1 {
                 SORTED_SYSCTL_LEAF_OIDS

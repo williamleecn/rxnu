@@ -22,6 +22,20 @@ use rxnu_hal::apic::online_cpu_count;
 use rxnu_hal::smp_tlb::MAX_SMP_CPUS;
 use rxnu_mach::PortName;
 
+static DEFERRED_REAPED_TASKS: rxnu_hal::sync::IrqSpinLock<Vec<ScheduledProcess>> =
+    rxnu_hal::sync::IrqSpinLock::new(Vec::new());
+
+/// Drains exited `ScheduledProcess` entries queued during `GLOBAL_PREEMPT_SCHED`-locked fast paths
+/// so their `TaskVmSpace` allocations drop completely outside `GLOBAL_PREEMPT_SCHED`.
+pub(crate) fn take_deferred_reaped_tasks() -> Vec<ScheduledProcess> {
+    let mut g = DEFERRED_REAPED_TASKS.lock();
+    if g.is_empty() {
+        Vec::new()
+    } else {
+        core::mem::take(&mut *g)
+    }
+}
+
 pub(super) struct PidSeenSet {
     low_bits: [u64; 8],
     high_overflow: Vec<u32>,
@@ -666,7 +680,7 @@ impl SchedulerInner {
         })
     }
 
-    pub(crate) fn prune_inactive_exited_tasks(&mut self) {
+    fn collect_inactive_exited_tasks_into(&mut self, reaped: &mut Vec<ScheduledProcess>) {
         if !self.prune_exited || !self.smp_balancer.has_exited_tasks || self.tasks.len() <= 1 {
             return;
         }
@@ -687,7 +701,7 @@ impl SchedulerInner {
             if can_drop {
                 let dead_tid = self.tasks[idx].tid;
                 self.workq_pool.remove(&dead_tid);
-                self.tasks.remove(idx);
+                reaped.push(self.tasks.remove(idx));
                 ap_preempt::adjust_active_indices_after_remove(idx);
                 if idx < new_cur {
                     new_cur -= 1;
@@ -699,5 +713,20 @@ impl SchedulerInner {
         }
         self.current_idx = new_cur;
         self.smp_balancer.has_exited_tasks = still_has_exited;
+    }
+
+    pub(crate) fn take_pruned_inactive_exited_tasks(&mut self) -> Vec<ScheduledProcess> {
+        let mut reaped = take_deferred_reaped_tasks();
+        self.collect_inactive_exited_tasks_into(&mut reaped);
+        reaped
+    }
+
+    pub(crate) fn prune_inactive_exited_tasks(&mut self) -> Vec<ScheduledProcess> {
+        let mut reaped = Vec::new();
+        self.collect_inactive_exited_tasks_into(&mut reaped);
+        if !reaped.is_empty() && ap_preempt::is_ap_preempt_session_active() {
+            DEFERRED_REAPED_TASKS.lock().append(&mut reaped);
+        }
+        reaped
     }
 }

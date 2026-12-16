@@ -4,8 +4,9 @@
 Provides QMP input/framebuffer helpers, in-process `verify_qemu_framebuffer` execution,
 batched serial mid-stage audits, best-effort timeout failure diagnostics
 (`dump_guest_diagnostics_on_failure`), and disassembly-verified 1280x800 Recovery Springboard
-coordinates for all 4 official RecoveryOS utilities (`Disk Utility.app` v22.7, `Safari.app` v18.2,
-`Time Machine System Restore.app`, `Startup Security Utility.app`) plus `Terminal.app` v2.14.
+& Menu Bar coordinates for all 6 official RecoveryOS utilities (`Disk Utility.app` v22.7,
+`Safari.app` v18.2, `Time Machine System Restore.app`, `Install macOS Sequoia.app`,
+`Startup Disk.app`, `Startup Security Utility.app`) plus `Terminal.app` v2.14.
 """
 
 from __future__ import annotations
@@ -25,11 +26,7 @@ import time
 from typing import Any, Callable
 
 from PIL import Image
-from verify_qemu_framebuffer import (
-    QmpSession,
-    compute_cursor_frame_diff,
-    main as _fb_verifier_main,
-)
+from verify_qemu_framebuffer import QmpSession, compute_cursor_frame_diff, main as _fb_verifier_main
 
 SCREEN_W, SCREEN_H, TABLET_ABS_MAX = 1280, 800, 32767
 GUEST_VAR_TMP_ROOT = posixpath.join("/private", "tmp")
@@ -39,9 +36,12 @@ GUEST_TERM_LOG_PATH = posixpath.join(GUEST_VAR_TMP_ROOT, "rxnu_term.log")
 # Disassembly & NIB pixel-verified 1:1 GOP (1280x800) coordinates for Recovery Springboard.app
 SPRINGBOARD_TITLEBAR_FOCUS_CENTER = (520, 118)
 SPRINGBOARD_ROW1_TIME_MACHINE_CENTER = (640, 175)
+SPRINGBOARD_ROW2_INSTALL_MACOS_CENTER = (640, 267)
 SPRINGBOARD_ROW3_SAFARI_CENTER = (640, 359)
 SPRINGBOARD_ROW4_DISK_UTILITY_CENTER = (640, 451)
 SPRINGBOARD_CONTINUE_BUTTON_CENTER = (825, 522)
+MENUBAR_APPLE_CENTER = (18, 12)
+MENUBAR_APPLE_STARTUP_DISK_CENTER = (56, 86)
 MENUBAR_UTILITIES_CENTER = (244, 12)
 MENUBAR_UTILITIES_STARTUP_SECURITY_CENTER = (244, 40)
 MENUBAR_UTILITIES_TERMINAL_CENTER = (244, 56)
@@ -50,6 +50,8 @@ TERMINAL_TTVIEW_CENTER = (638, 330)
 DISK_UTILITY_MACHO_PATH = "/System/Applications/Utilities/Disk Utility.app/Contents/MacOS/Disk Utility"
 SAFARI_MACHO_PATH = "/Applications/Safari.app/Contents/MacOS/Safari"
 TIME_MACHINE_MACHO_PATH = "/System/Installation/CDIS/Time Machine System Restore.app/Contents/MacOS/Time Machine System Restore"
+INSTALL_MACOS_MACHO_PATH = "/Install macOS Sequoia.app/Contents/MacOS/InstallAssistant"
+STARTUP_DISK_MACHO_PATH = "/System/Applications/Utilities/Startup Disk.app/Contents/MacOS/Startup Disk"
 STARTUP_SECURITY_MACHO_PATH = "/System/Applications/Utilities/Startup Security Utility.app/Contents/MacOS/Startup Security Utility"
 TERMINAL_MACHO_PATH = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
 SAFARI_RECOVERY_HTML_URL = "file:///System/Installation/CDIS/Recovery%20Springboard.app/Contents/Resources/en.lproj/RecoveryInformationIntel.html"
@@ -104,36 +106,29 @@ class PipelineContext:
 def dump_guest_diagnostics_on_failure(ctx: Any, label: str, timeout_s: float = 8.0) -> None:
     """Best-effort `<= 8.0s` `kern.rxnu_sched_dump` + `/bin/ps auxww` snapshot before `GateAssertionError`."""
     try:
-        budget_s = min(max(0.25, float(timeout_s)), 8.0)
-        deadline = time.monotonic() + budget_s
+        deadline = time.monotonic() + min(max(0.25, float(timeout_s)), 8.0)
         safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(label)).strip("_") or "stage"
         serial_obj = getattr(ctx, "serial", None)
         sock = getattr(ctx, "serial_sock", None) or getattr(serial_obj, "sock", None)
-        proc = getattr(ctx, "proc", None)
-        out_text = ""
+        proc, out_text = getattr(ctx, "proc", None), ""
         diag_cmd = f'/usr/sbin/sysctl kern.rxnu_sched_dump; /bin/ps auxww; /bin/cat {GUEST_VAR_TMP_ROOT}/rxnu_*.log 2>/dev/null || true; echo "__DIAG""_DONE__"\n'.encode("utf-8")
         if sock is not None and (proc is None or proc.poll() is None):
             prev_to = sock.gettimeout()
             try:
                 sock.settimeout(min(1.0, max(0.15, deadline - time.monotonic())))
-                has_buf = callable(getattr(serial_obj, "size", None)) and callable(getattr(serial_obj, "text", None))
-                if has_buf:
+                if callable(getattr(serial_obj, "size", None)) and callable(getattr(serial_obj, "text", None)):
                     start_off = int(serial_obj.size())
                     sock.sendall(diag_cmd)
-                    while time.monotonic() < deadline:
+                    while (rem := deadline - time.monotonic()) > 0:
                         out_text = str(serial_obj.text(start_off))
                         if "__DIAG_DONE__" in out_text or (proc is not None and proc.poll() is not None):
-                            break
-                        if (rem := deadline - time.monotonic()) <= 0:
                             break
                         time.sleep(min(0.15, rem))
                     out_text = str(serial_obj.text(start_off))
                 else:
                     sock.sendall(diag_cmd)
                     chunks: list[bytes] = []
-                    while time.monotonic() < deadline:
-                        if (rem := deadline - time.monotonic()) <= 0:
-                            break
+                    while (rem := deadline - time.monotonic()) > 0:
                         sock.settimeout(min(0.4, rem))
                         try:
                             chunk = sock.recv(4096)
@@ -148,27 +143,21 @@ def dump_guest_diagnostics_on_failure(ctx: Any, label: str, timeout_s: float = 8
                             break
                     out_text = b"".join(chunks).decode("utf-8", errors="replace")
             finally:
-                try:
+                with contextlib.suppress(Exception):
                     sock.settimeout(prev_to)
-                except Exception:
-                    pass
         body = out_text if out_text.strip() else "<no sched_dump/ps output captured within 8.0s diagnostic timeout>\n"
         seen_dirs: set[Path] = set()
         for raw_dir in (getattr(ctx, "stage_out", None), getattr(ctx, "artifact_dir", None)):
-            if raw_dir is not None:
-                resolved_dir = Path(raw_dir).resolve()
-                if resolved_dir not in seen_dirs:
-                    seen_dirs.add(resolved_dir)
-                    resolved_dir.mkdir(parents=True, exist_ok=True)
-                    (resolved_dir / f"failure_ps_{safe_label}.txt").write_text(body, encoding="utf-8")
+            if raw_dir is not None and (resolved_dir := Path(raw_dir).resolve()) not in seen_dirs:
+                seen_dirs.add(resolved_dir)
+                resolved_dir.mkdir(parents=True, exist_ok=True)
+                (resolved_dir / f"failure_ps_{safe_label}.txt").write_text(body, encoding="utf-8")
         if (logger := getattr(ctx, "logger", None)) is not None:
             logger.info(f"[DIAG-ON-FAILURE:{safe_label}] sched_dump+ps ({len(out_text)} chars):\n{body.rstrip()}")
     except Exception as diag_exc:
-        try:
+        with contextlib.suppress(Exception):
             if (logger := getattr(ctx, "logger", None)) is not None:
                 logger.info(f"[DIAG-ON-FAILURE:{label}] best-effort ps dump skipped: {diag_exc}")
-        except Exception:
-            pass
 
 
 @dataclass(frozen=True)
@@ -222,6 +211,26 @@ TIME_MACHINE_SPEC = SpringboardUtilitySpec(
     cursor_start_xy=(510, 330), cursor_target_xy=(690, 420),
 )
 
+INSTALL_MACOS_SPEC = SpringboardUtilitySpec(
+    slug="install_macos", summary_key="stage_install_macos", display_name="Install macOS Sequoia.app",
+    proc_exact="InstallAssistant", macho_path=INSTALL_MACOS_MACHO_PATH,
+    bsexec_args="-RunInOSIEnv -NSDisabledCharacterPaletteMenuItem YES -ApplePersistenceIgnoreState YES",
+    pid_field_name="install_macos_pid", ui_kind="springboard_row",
+    primary_click_xy=SPRINGBOARD_ROW2_INSTALL_MACOS_CENTER, secondary_click_xy=SPRINGBOARD_CONTINUE_BUTTON_CENTER,
+    ui_launch_label="springboard_row2_continue", tab_steps_from_row1=1, min_changed_pixels=30000,
+    cursor_start_xy=(510, 330), cursor_target_xy=(690, 420), modal_dismiss_keys=("ret", "spc"),
+)
+
+STARTUP_DISK_SPEC = SpringboardUtilitySpec(
+    slug="startup_disk", summary_key="stage_startup_disk", display_name="Startup Disk.app",
+    proc_exact="Startup Disk", macho_path=STARTUP_DISK_MACHO_PATH,
+    bsexec_args="-NSDisabledCharacterPaletteMenuItem YES -ApplePersistenceIgnoreState YES",
+    pid_field_name="startup_disk_pid", ui_kind="apple_menu",
+    primary_click_xy=MENUBAR_APPLE_CENTER, secondary_click_xy=MENUBAR_APPLE_STARTUP_DISK_CENTER,
+    ui_launch_label="menubar_apple_startup_disk", tab_steps_from_row1=-1, min_changed_pixels=16000,
+    cursor_start_xy=(510, 330), cursor_target_xy=(690, 420),
+)
+
 STARTUP_SECURITY_SPEC = SpringboardUtilitySpec(
     slug="startup_security", summary_key="stage_startup_security", display_name="Startup Security Utility.app",
     proc_exact="Startup Security Utility", macho_path=STARTUP_SECURITY_MACHO_PATH,
@@ -233,21 +242,19 @@ STARTUP_SECURITY_SPEC = SpringboardUtilitySpec(
 )
 
 ALL_RECOVERY_UTILITY_SPECS: tuple[SpringboardUtilitySpec, ...] = (
-    DISK_UTILITY_SPEC, SAFARI_SPEC, TIME_MACHINE_SPEC, STARTUP_SECURITY_SPEC,
+    DISK_UTILITY_SPEC, SAFARI_SPEC, TIME_MACHINE_SPEC,
+    INSTALL_MACOS_SPEC, STARTUP_DISK_SPEC, STARTUP_SECURITY_SPEC,
 )
 
 STAGE4_APP_SPECS: dict[str, SpringboardUtilitySpec] = {
-    "safari": SAFARI_SPEC,
-    "time-machine": TIME_MACHINE_SPEC,
-    "time_machine": TIME_MACHINE_SPEC,
-    "startup-security": STARTUP_SECURITY_SPEC,
-    "startup_security": STARTUP_SECURITY_SPEC,
+    "safari": SAFARI_SPEC, "time-machine": TIME_MACHINE_SPEC, "time_machine": TIME_MACHINE_SPEC,
+    "install-macos": INSTALL_MACOS_SPEC, "install_macos": INSTALL_MACOS_SPEC,
+    "startup-disk": STARTUP_DISK_SPEC, "startup_disk": STARTUP_DISK_SPEC,
+    "startup-security": STARTUP_SECURITY_SPEC, "startup_security": STARTUP_SECURITY_SPEC,
 }
 
 UTILITY_SPECS_BY_KEY: dict[str, SpringboardUtilitySpec] = {
-    "disk-utility": DISK_UTILITY_SPEC,
-    "disk_utility": DISK_UTILITY_SPEC,
-    **STAGE4_APP_SPECS,
+    "disk-utility": DISK_UTILITY_SPEC, "disk_utility": DISK_UTILITY_SPEC, **STAGE4_APP_SPECS,
 }
 
 
@@ -278,10 +285,8 @@ def qmp_send_key_chord(
             time.sleep(mod_lead_ms / 1000.0)
     finally:
         for mod in reversed(pressed):
-            try:
+            with contextlib.suppress(Exception):
                 qmp_key_event(qmp, mod, False)
-            except Exception:
-                pass
     time.sleep(max(0, inter_delay_ms) / 1000.0)
 
 
@@ -331,10 +336,8 @@ def run_fb_verifier(
         rc = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=60).returncode
     data: dict[str, Any] = {}
     if json_out.is_file():
-        try:
+        with contextlib.suppress(json.JSONDecodeError):
             data = json.loads(json_out.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            pass
     an, cd = data.get("analysis", {}), data.get("cursor_diff", {})
     logger.info(
         f"FB [{label}] rc={rc} passed={data.get('passed')} class={an.get('classification')} "
@@ -421,48 +424,54 @@ def _run_mid_stage_utility_check(
             raise GateAssertionError(f"Stage Disk Utility /usr/sbin/diskutil list failed (rc={du_rc}):\n{du_sec[-800:]}")
         return {"storagekitd_pid": parse_first_pid(sk_sec), "diskutil_list_rc": 0}
 
-    if spec.slug == "safari":
+    if spec.slug in ("safari", "install_macos"):
         alive_probe = f"kill -0 {app_pid} 2>/dev/null" if app_pid is not None else pg_expr
-        cmd = (
-            f'echo "__U_ALIVE__"; {alive_probe}; echo "U_ALIVE_RC=$?"; '
-            'echo "__U_SCHED__"; /usr/sbin/sysctl kern.rxnu_sched_dump; echo "__U_END__"'
-        )
-        _, out = ctx.serial.run_cmd(cmd, "safari_mid_batch", ctx.proc, timeout_s=180.0)
+        cmd = f'echo "__U_ALIVE__"; {alive_probe}; echo "U_ALIVE_RC=$?"; echo "__U_SCHED__"; /usr/sbin/sysctl kern.rxnu_sched_dump; echo "__U_END__"'
+        _, out = ctx.serial.run_cmd(cmd, f"{spec.slug}_mid_batch", ctx.proc, timeout_s=180.0 if spec.slug == "safari" else 120.0)
         alive_sec = extract_marked_section(out, "__U_ALIVE__", "__U_SCHED__")
         sched_sec = extract_marked_section(out, "__U_SCHED__", "__U_END__")
         wk_roles: dict[str, list[int]] = {"WebContent": [], "Networking": [], "SandboxBroker": []}
-        wk_set: set[int] = set()
-        safari_in_sched = False
+        helper_set: set[int] = set()
+        main_in_sched, in_exited = False, False
+        main_tok = "/Safari.app/Contents/MacOS/Safari" if spec.slug == "safari" else "InstallAssistant"
         for raw_ln in sched_sec.splitlines():
             ln_s = raw_ln.strip()
             if ln_s.startswith("=== LAST_EXITED"):
-                break
-            cols = ln_s.split()
-            if len(cols) < 5:
+                in_exited = True
                 continue
-            pid_v = int(cols[0]) if cols[0].isdigit() else (int(cols[1]) if cols[1].isdigit() else None)
+            if in_exited:
+                if spec.slug == "install_macos" and ("osinstallersetupd" in ln_s or "OSInstallerSetup" in ln_s) and (m_ex := re.match(r"^EXIT\s+pid=(\d+)\b", ln_s)):
+                    helper_set.add(int(m_ex.group(1)))
+                continue
+            cols = ln_s.split()
+            pid_v = (int(cols[0]) if cols[0].isdigit() else (int(cols[1]) if cols[1].isdigit() else None)) if len(cols) >= 5 else None
             if pid_v is None or pid_v <= 1:
                 continue
-            if (app_pid is not None and pid_v == app_pid) or "/Safari.app/Contents/MacOS/Safari" in ln_s:
-                safari_in_sched = True
-            for role, marker in (("WebContent", "com.apple.WebKit.WebContent"), ("Networking", "com.apple.WebKit.Networking"), ("SandboxBroker", "com.apple.Safari.SandboxBroker")):
-                if marker in ln_s:
-                    wk_roles[role].append(pid_v)
-                    wk_set.add(pid_v)
-            if "com.apple.WebKit." in ln_s:
-                wk_set.add(pid_v)
-        if parse_tag_int(alive_sec, "U_ALIVE_RC") != 0 and not safari_in_sched:
+            if (app_pid is not None and pid_v == app_pid) or main_tok in ln_s:
+                main_in_sched = True
+            if spec.slug == "safari":
+                for role, marker in (("WebContent", "com.apple.WebKit.WebContent"), ("Networking", "com.apple.WebKit.Networking"), ("SandboxBroker", "com.apple.Safari.SandboxBroker")):
+                    if marker in ln_s:
+                        wk_roles[role].append(pid_v)
+                        helper_set.add(pid_v)
+                if "com.apple.WebKit." in ln_s:
+                    helper_set.add(pid_v)
+            elif "osinstallersetupd" in ln_s or "OSInstallerSetup" in ln_s:
+                helper_set.add(pid_v)
+        if parse_tag_int(alive_sec, "U_ALIVE_RC") != 0 and not main_in_sched:
             dump_guest_diagnostics_on_failure(ctx, f"{diag_prefix}_mid_alive")
-            raise GateAssertionError("Stage Safari failed: Safari.app exited unexpectedly before GOP gate")
-        webkit_pids = sorted(wk_set)
-        ctx.allowed_sigterm_pids.update(webkit_pids)
-        ctx.logger.info(f"[Stage Safari] Alive check OK; spawned WebKit/SandboxBroker XPC PIDs={webkit_pids}")
-        return {"webkit_pids": webkit_pids, "webkit_processes": {k: sorted(set(v)) for k, v in wk_roles.items() if v}, "start_page_url": SAFARI_RECOVERY_HTML_URL}
+            raise GateAssertionError(f"Stage {spec.display_name} failed: process exited unexpectedly before GOP gate")
+        helper_pids = sorted(helper_set)
+        ctx.allowed_sigterm_pids.update(helper_pids)
+        if spec.slug == "safari":
+            ctx.logger.info(f"[Stage Safari] Alive check OK; spawned WebKit/SandboxBroker XPC PIDs={helper_pids}")
+            return {"webkit_pids": helper_pids, "webkit_processes": {k: sorted(set(v)) for k, v in wk_roles.items() if v}, "start_page_url": SAFARI_RECOVERY_HTML_URL}
+        ctx.logger.info(f"[Stage Install macOS] Alive check OK; OSInstallerSetup helper PIDs={helper_pids}")
+        return {"osinstallersetup_pids": helper_pids}
 
     alive_probe = f"kill -0 {app_pid} 2>/dev/null" if app_pid is not None else pg_expr
     _, out = ctx.serial.run_cmd(f'echo "__U_ALIVE__"; {alive_probe}; echo "U_ALIVE_RC=$?"; echo "__U_END__"', f"{spec.slug}_mid_batch", ctx.proc, timeout_s=35.0)
-    alive_sec = extract_marked_section(out, "__U_ALIVE__", "__U_END__")
-    if parse_tag_int(alive_sec, "U_ALIVE_RC") != 0:
+    if parse_tag_int(extract_marked_section(out, "__U_ALIVE__", "__U_END__"), "U_ALIVE_RC") != 0:
         dump_guest_diagnostics_on_failure(ctx, f"{diag_prefix}_mid_alive")
         raise GateAssertionError(f"Stage {spec.display_name} failed: process exited unexpectedly before GOP gate")
     return {}
@@ -472,8 +481,7 @@ def _check_springboard_row_highlight(png_path: Path, row_y: int) -> tuple[bool, 
     if not png_path.is_file():
         return False, (0, 0, 0)
     with Image.open(png_path) as im:
-        rgb = im.convert("RGB")
-        px = rgb.getpixel((425, max(0, min(SCREEN_H - 1, row_y))))[:3]
+        px = im.convert("RGB").getpixel((425, max(0, min(SCREEN_H - 1, row_y))))[:3]
     return max(px) >= 52, (int(px[0]), int(px[1]), int(px[2]))
 
 
@@ -483,12 +491,9 @@ def run_springboard_utility_cycle(
 ) -> tuple[dict[str, Any], Path, str]:
     stage_num_m = re.search(r"Stage\s+(\d+)", stage_label)
     diag_prefix = f"stage{stage_num_m.group(1)}_{spec.slug}" if stage_num_m else f"stage_{spec.slug}"
-    pre_pgrep_sleep = 5.0 if ctx.is_tcg else 1.0
-    ui1_budget_s = 16.0 if ctx.is_tcg else 5.0
-    retry_budget_s = 22.0 if ctx.is_tcg else 7.0
-    bsexec_budget_s = 36.0 if ctx.is_tcg else 10.0
-    click_lead_s = 0.30 if ctx.is_tcg else 0.15
-    click_hold_s = 0.12 if ctx.is_tcg else 0.09
+    ui1_budget_s, retry_budget_s, bsexec_budget_s = (16.0, 22.0, 36.0) if ctx.is_tcg else (5.0, 7.0, 10.0)
+    click_lead_s, click_hold_s = (0.30, 0.12) if ctx.is_tcg else (0.15, 0.09)
+    settle_slice_s = 3.0 if ctx.is_tcg else 1.0
     guest_log = posixpath.join(GUEST_VAR_TMP_ROOT, f"rxnu_{spec.slug}.log")
     pg_cmd = _bracketed_pgrep_cmd(spec)
 
@@ -496,7 +501,7 @@ def run_springboard_utility_cycle(
         t_end, attempt = time.monotonic() + wait_budget_s, 0
         while time.monotonic() < t_end:
             ctx.check_alive(f"{spec.slug}_poll_pid")
-            time.sleep(pre_pgrep_sleep)
+            time.sleep((2.0 if attempt == 0 else 3.5) if ctx.is_tcg else (0.6 if attempt == 0 else 1.0))
             attempt += 1
             rc_q, out_q = ctx.serial.run_cmd(pg_cmd, f"{prefix}_{attempt}", ctx.proc, timeout_s=25.0)
             if rc_q == 0 and (found := parse_first_pid(out_q)) is not None:
@@ -506,26 +511,24 @@ def run_springboard_utility_cycle(
     app_pid, launch_used = None, ""
     win_base_png, win_base_sha = baseline_png, baseline_sha
     (px1, py1), (px2, py2) = spec.primary_click_xy, spec.secondary_click_xy
+    tf_x, tf_y = SPRINGBOARD_TITLEBAR_FOCUS_CENTER
     if launch_mode in ("auto", "springboard-ui") and app_pid is None:
         if spec.ui_kind == "springboard_row":
             row_sel_png = ctx.stage_out / f"stage_{spec.slug}_rowsel_gop.png"
             row_sel_json = ctx.stage_out / f"stage_{spec.slug}_rowsel.json"
-            ctx.logger.info(f"[{stage_label}] Two-step UI row select {spec.display_name} at ({px1}, {py1})...")
+            ctx.logger.info(f"[{stage_label}] Single-click UI row select {spec.display_name} at ({px1}, {py1})...")
             qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-            time.sleep(1.2 if ctx.is_tcg else 0.45)
-            qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-            time.sleep(2.2 if ctx.is_tcg else 0.65)
+            time.sleep(1.8 if ctx.is_tcg else 0.55)
             _, rs_rep = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(row_sel_png)], row_sel_json, ctx.env, ctx.logger, f"stage-{spec.slug}-rowsel-1", ctx.repo_root)
             row_ok, row_rgb = _check_springboard_row_highlight(row_sel_png, py1)
             if not row_ok:
-                ctx.logger.info(f"[{stage_label}] Row (425, {py1}) rgb={row_rgb} (< 52); retrying click ({px1}, {py1})...")
+                ctx.logger.info(f"[{stage_label}] Row (425, {py1}) rgb={row_rgb} (< 52); retrying 2nd click ({px1}, {py1})...")
                 qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-                time.sleep(2.2 if ctx.is_tcg else 0.65)
+                time.sleep(2.0 if ctx.is_tcg else 0.60)
                 _, rs_rep = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(row_sel_png)], row_sel_json, ctx.env, ctx.logger, f"stage-{spec.slug}-rowsel-2", ctx.repo_root)
                 row_ok, row_rgb = _check_springboard_row_highlight(row_sel_png, py1)
             if row_sel_png.is_file():
-                win_base_png = row_sel_png
-                win_base_sha = rs_rep.get("analysis", {}).get("rgb_sha256", "") or win_base_sha
+                win_base_png, win_base_sha = row_sel_png, rs_rep.get("analysis", {}).get("rgb_sha256", "") or win_base_sha
             ctx.logger.info(f"[{stage_label}] Row highlight check at (425, {py1}): highlighted={row_ok} rgb={row_rgb}")
             if row_ok:
                 ctx.logger.info(f"[{stage_label}] Row highlighted; clicking paced Continue ({px2}, {py2})...")
@@ -552,8 +555,7 @@ def run_springboard_utility_cycle(
                     time.sleep(1.2 if ctx.is_tcg else 0.4)
                     _, rs_rep = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(row_sel_png)], row_sel_json, ctx.env, ctx.logger, f"stage-{spec.slug}-rowsel-tab", ctx.repo_root)
                     if row_sel_png.is_file():
-                        win_base_png = row_sel_png
-                        win_base_sha = rs_rep.get("analysis", {}).get("rgb_sha256", "") or win_base_sha
+                        win_base_png, win_base_sha = row_sel_png, rs_rep.get("analysis", {}).get("rgb_sha256", "") or win_base_sha
                     if _check_springboard_row_highlight(row_sel_png, py1)[0]:
                         with QmpSession(ctx.qmp_sock, timeout_sec=10.0) as qmp:
                             qmp_send_key_chord(qmp, "spc", hold_ms=90, inter_delay_ms=80)
@@ -561,8 +563,33 @@ def run_springboard_utility_cycle(
                             launch_used = f"springboard_tab{spec.tab_steps_from_row1}_space"
             elif not row_ok:
                 ctx.logger.info(f"[{stage_label}] Row (425, {py1}) not highlighted; falling back to bsexec {sb_pid}")
+        elif spec.ui_kind == "apple_menu":
+            # Safety invariant: NEVER click y < 78 inside Apple Menu (Restart y~40, Shut Down y~58);
+            # select "Startup Disk..." strictly via NSMenu type-select ("s","t","a" + Return) or Up-arrow wrap.
+            ctx.logger.info(f"[{stage_label}] Focusing Springboard ({tf_x}, {tf_y}) -> Apple Menu ({px1}, {py1}) + type-select 'sta' + Return...")
+            qmp_move_and_click(ctx.qmp_sock, tf_x, tf_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+            time.sleep(0.8 if ctx.is_tcg else 0.3)
+            qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+            time.sleep(1.0 if ctx.is_tcg else 0.35)
+            with QmpSession(ctx.qmp_sock, timeout_sec=10.0) as qmp:
+                for k_ch in ("s", "t", "a"):
+                    qmp_send_key_chord(qmp, k_ch, hold_ms=45, inter_delay_ms=80)
+                time.sleep(0.25 if ctx.is_tcg else 0.10)
+                qmp_send_key_chord(qmp, "ret", hold_ms=80, inter_delay_ms=80)
+            if (app_pid := poll_pid(ui1_budget_s, f"{spec.slug}_ui1")) is not None:
+                launch_used = spec.ui_launch_label
+            else:
+                ctx.logger.info(f"[{stage_label}] Retrying Apple Menu ({px1}, {py1}) via Up-arrow wrap + Return...")
+                qmp_move_and_click(ctx.qmp_sock, tf_x, tf_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+                time.sleep(0.8 if ctx.is_tcg else 0.3)
+                qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+                time.sleep(1.0 if ctx.is_tcg else 0.35)
+                with QmpSession(ctx.qmp_sock, timeout_sec=10.0) as qmp:
+                    qmp_send_key_chord(qmp, "up", hold_ms=60, inter_delay_ms=120 if ctx.is_tcg else 60)
+                    qmp_send_key_chord(qmp, "ret", hold_ms=80, inter_delay_ms=80)
+                if (app_pid := poll_pid(retry_budget_s, f"{spec.slug}_apple2")) is not None:
+                    launch_used = f"{spec.ui_launch_label}_up_arrow"
         else:
-            tf_x, tf_y = SPRINGBOARD_TITLEBAR_FOCUS_CENTER
             ctx.logger.info(f"[{stage_label}] Focusing Springboard ({tf_x}, {tf_y}) -> Menu ({px1}, {py1}) -> ({px2}, {py2})...")
             qmp_move_and_click(ctx.qmp_sock, tf_x, tf_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
             time.sleep(1.0 if ctx.is_tcg else 0.3)
@@ -591,25 +618,29 @@ def run_springboard_utility_cycle(
 
     poll_png, prev_png = ctx.stage_out / f"stage_{spec.slug}_poll_gop.png", ctx.stage_out / f"stage_{spec.slug}_prev_gop.png"
     poll_json = ctx.stage_out / f"stage_{spec.slug}_poll.json"
-    win_seen, win_settled, settle_polls, base_delta = False, False, 0, 0
+    win_seen, win_settled, settle_polls, base_delta, prev_sha = False, False, 0, 0, ""
     for u_poll in range(1, 56):
         ctx.check_alive(f"{spec.slug}_window_poll")
-        time.sleep(ctx.poll_slice_s)
+        time.sleep(settle_slice_s if win_seen else ctx.poll_slice_s)
         _, u_rep = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(poll_png)], poll_json, ctx.env, ctx.logger, f"stage-{spec.slug}-poll-{u_poll}", ctx.repo_root)
         an_u = u_rep.get("analysis", {})
         cur_sha = an_u.get("rgb_sha256", "")
         if an_u.get("classification") == "gui_window" and cur_sha and cur_sha != win_base_sha and poll_png.is_file():
-            cur_delta = int(compare_png_frames(win_base_png, poll_png).get("changed_pixels", 0))
+            cur_delta = base_delta if (win_seen and cur_sha == prev_sha) else int(compare_png_frames(win_base_png, poll_png).get("changed_pixels", 0))
             if cur_delta >= spec.min_changed_pixels:
                 base_delta = cur_delta
                 if not win_seen:
-                    win_seen = True
+                    win_seen, prev_sha = True, cur_sha
                     shutil.copy2(poll_png, prev_png)
                     ctx.logger.info(f"[{stage_label}] {spec.display_name} rendered (delta={cur_delta} px); waiting frame settle...")
                     continue
                 settle_polls += 1
-                inter_delta = int(compare_png_frames(prev_png, poll_png).get("changed_pixels", 0)) if prev_png.is_file() else 0
-                shutil.copy2(poll_png, prev_png)
+                if cur_sha == prev_sha:
+                    inter_delta = 0
+                else:
+                    inter_delta = int(compare_png_frames(prev_png, poll_png).get("changed_pixels", 0)) if prev_png.is_file() else 0
+                    prev_sha = cur_sha
+                    shutil.copy2(poll_png, prev_png)
                 ctx.logger.info(f"[{stage_label}] Settle poll {settle_polls}: inter_frame_changed={inter_delta} px")
                 if inter_delta <= 180 or settle_polls >= 3:
                     win_settled = True
@@ -661,10 +692,9 @@ def run_springboard_utility_cycle(
         t_end, idx = time.monotonic() + wait_budget_s, 0
         while time.monotonic() < t_end:
             ctx.check_alive(f"{spec.slug}_wait_exit")
-            time.sleep(4.5 if ctx.is_tcg else 1.0)
+            time.sleep((2.0 if idx == 0 else 3.5) if ctx.is_tcg else (0.5 if idx == 0 else 1.0))
             idx += 1
-            rc_k, _ = ctx.serial.run_cmd(f"kill -0 {app_pid} 2>/dev/null", f"{prefix}_{idx}", ctx.proc, timeout_s=25.0)
-            if rc_k != 0:
+            if ctx.serial.run_cmd(f"kill -0 {app_pid} 2>/dev/null", f"{prefix}_{idx}", ctx.proc, timeout_s=25.0)[0] != 0:
                 return True
         return False
 
@@ -700,7 +730,7 @@ def run_springboard_utility_cycle(
     sb_restored, restore_delta, post_sha = False, 0, ""
     for rs_poll in range(1, 34):
         ctx.check_alive(f"{spec.slug}_restore_springboard_poll")
-        time.sleep(ctx.poll_slice_s)
+        time.sleep((2.5 if rs_poll == 1 else ctx.poll_slice_s) if ctx.is_tcg else (0.8 if rs_poll == 1 else ctx.poll_slice_s))
         _, rs_rep = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(post_png)], post_json, ctx.env, ctx.logger, f"stage-{spec.slug}-restore-{rs_poll}", ctx.repo_root)
         an_rs = rs_rep.get("analysis", {})
         rs_sha, rs_colors, rs_mb_edges = an_rs.get("rgb_sha256", ""), int(an_rs.get("unique_colors", 0)), int(an_rs.get("menubar_region", {}).get("edge_pixels", 0))
@@ -723,15 +753,16 @@ def run_final_stage_terminal_aqua(
     if rc_prep != 0:
         raise HarnessRuntimeError(f"Failed to clear {stage_label} proof path before Terminal launch")
     hid_events_before = parse_hid_event_count(out_prep)
-    click_lead_s = 0.30 if ctx.is_tcg else 0.15
-    click_hold_s = 0.12 if ctx.is_tcg else 0.09
+    click_lead_s, click_hold_s = (0.30, 0.12) if ctx.is_tcg else (0.15, 0.09)
+    settle_slice_s = 3.0 if ctx.is_tcg else 1.0
     tf_x, tf_y = SPRINGBOARD_TITLEBAR_FOCUS_CENTER
 
     def poll_terminal_pid(wait_budget_s: float) -> int | None:
-        t_end = time.monotonic() + wait_budget_s
+        t_end, attempt = time.monotonic() + wait_budget_s, 0
         while time.monotonic() < t_end:
             ctx.check_alive("stage_term_poll_pid")
-            time.sleep(5.0 if ctx.is_tcg else 1.2)
+            time.sleep((2.0 if attempt == 0 else 3.5) if ctx.is_tcg else (0.6 if attempt == 0 else 1.0))
+            attempt += 1
             rc_t, out_t = ctx.serial.run_cmd('/usr/bin/pgrep -f "[C]ontents/MacOS/Terminal"', "s_term_pgrep", ctx.proc, timeout_s=25.0)
             if rc_t == 0 and (t_pid := parse_first_pid(out_t)) is not None:
                 return t_pid
@@ -768,28 +799,32 @@ def run_final_stage_terminal_aqua(
 
     s3_pre_png, s3_prev_png = ctx.stage_out / "stage3_terminal_pre_input_gop.png", ctx.stage_out / "stage3_terminal_prev_gop.png"
     s3_pre_json = ctx.stage_out / "stage3_terminal_pre_input.json"
-    pty_ready, win_seen, win_settled, settle_polls, pre_to_s3_pixels = False, False, False, 0, 0
+    pty_ready, win_seen, win_settled, settle_polls, pre_to_s3_pixels, prev_sha = False, False, False, 0, 0, ""
     for t_poll in range(1, 56):
         ctx.check_alive("stage_term_pty_and_window_poll")
-        time.sleep(ctx.poll_slice_s)
+        time.sleep(settle_slice_s if win_seen else ctx.poll_slice_s)
         _, rep3 = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(s3_pre_png)], s3_pre_json, ctx.env, ctx.logger, f"stage3-window-poll-{t_poll}", ctx.repo_root)
         an3 = rep3.get("analysis", {})
-        if an3.get("classification") == "gui_window" and an3.get("rgb_sha256") != pre_terminal_sha and int(an3.get("unique_colors", 0)) >= 200 and s3_pre_png.is_file():
-            cur_delta = int(compare_png_frames(pre_terminal_png, s3_pre_png).get("changed_pixels", 0))
+        cur_sha = an3.get("rgb_sha256", "")
+        if an3.get("classification") == "gui_window" and cur_sha and cur_sha != pre_terminal_sha and int(an3.get("unique_colors", 0)) >= 200 and s3_pre_png.is_file():
+            cur_delta = pre_to_s3_pixels if (win_seen and cur_sha == prev_sha) else int(compare_png_frames(pre_terminal_png, s3_pre_png).get("changed_pixels", 0))
             if cur_delta >= 20000:
                 pre_to_s3_pixels = cur_delta
                 if not win_seen:
-                    win_seen = True
+                    win_seen, prev_sha = True, cur_sha
                     shutil.copy2(s3_pre_png, s3_prev_png)
                 else:
                     settle_polls += 1
-                    inter_d = int(compare_png_frames(s3_prev_png, s3_pre_png).get("changed_pixels", 0)) if s3_prev_png.is_file() else 0
-                    shutil.copy2(s3_pre_png, s3_prev_png)
+                    if cur_sha == prev_sha:
+                        inter_d = 0
+                    else:
+                        inter_d = int(compare_png_frames(s3_prev_png, s3_pre_png).get("changed_pixels", 0)) if s3_prev_png.is_file() else 0
+                        prev_sha = cur_sha
+                        shutil.copy2(s3_pre_png, s3_prev_png)
                     if inter_d <= 220 or settle_polls >= 2:
                         win_settled = True
         if win_seen and not pty_ready:
-            rc_pty, _ = ctx.serial.run_cmd(f"([ -e /dev/ttys000 ] || [ -e /dev/ttys001 ]) && /usr/bin/pgrep -P {term_pid}", f"s3_pty_{t_poll}", ctx.proc, timeout_s=30.0)
-            if rc_pty == 0:
+            if ctx.serial.run_cmd(f"([ -e /dev/ttys000 ] || [ -e /dev/ttys001 ]) && /usr/bin/pgrep -P {term_pid}", f"s3_pty_{t_poll}", ctx.proc, timeout_s=30.0)[0] == 0:
                 pty_ready = True
         if win_seen and (win_settled or pty_ready) and pty_ready:
             break

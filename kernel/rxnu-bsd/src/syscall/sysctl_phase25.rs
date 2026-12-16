@@ -31,6 +31,7 @@ pub(super) fn resolve_live_kern_bootargs(single_user_mode: bool) -> Vec<u8> {
 /// Maps `machdep.cpu.*`, `security.mac.*`, and top-level/subtree node names to canonical MIBs.
 pub(super) fn map_wave13_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
     match name {
+        "sysctl" => Some(&[0]),
         "kern" => Some(&[1]),
         "vm" => Some(&[2]),
         "vfs" => Some(&[3]),
@@ -315,6 +316,7 @@ pub(super) fn try_resolve_phase_summary_oid(
         285 => proc.vfs.phase41.pci_virtio_9p.format_summary(),
         286 => proc.vfs.phase41.txm_domain_guard_v40.format_summary(),
         287 => crate::sched::ap_preempt::format_rxnu_sched_dump(),
+        288 => crate::sched::ap_preempt::format_rxnu_sched_exit_summary_for_proc(Some(proc)),
         _ => return None,
     };
     s.push('\0');

@@ -629,6 +629,22 @@ impl UserClient for IoAccelSharedUserClient {
     fn client_memory_attrs(&self, _memory_type: u32) -> (MemCacheMode, usize, usize) {
         (MemCacheMode::WriteBack, 0, 0)
     }
+
+    fn client_close(&self) {
+        let (resources, shmems) = {
+            let mut st = self.state.lock();
+            st.mtl_events.clear();
+            (
+                core::mem::take(&mut st.resources),
+                core::mem::take(&mut st.shmems),
+            )
+        };
+        drop(shmems);
+        for (res_id, stored) in resources {
+            drop(stored);
+            let _ = self.core.backend.free_resource(res_id);
+        }
+    }
 }
 
 /// Connect type `8`: `IGAccelCommandQueue`.

@@ -4,6 +4,8 @@
 <dict>
     <key>AlwaysRestoreSessionAtLaunch</key>
     <false/>
+    <key>AutoFillPasswords</key>
+    <false/>
     <key>HomePage</key>
     <string>file:///System/Installation/CDIS/Recovery%20Springboard.app/Contents/Resources/en.lproj/RecoveryInformationIntel.html</string>
     <key>LastDisplayedWelcomePageVersionString</key>
@@ -12,5 +14,11 @@
     <integer>0</integer>
     <key>NewWindowBehavior</key>
     <integer>0</integer>
+    <key>PreloadTopHit</key>
+    <false/>
+    <key>SuppressSearchSuggestions</key>
+    <true/>
+    <key>UniversalSearchEnabled</key>
+    <false/>
 </dict>
 </plist>

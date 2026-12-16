@@ -675,6 +675,7 @@ fn attach_synthesized_apfs_container(store_media: &Arc<RegistryEntry>, p1_bytes:
     );
     vol_props.insert("Virtual", OsValue::Bool(true));
     vol_props.insert("RoleValue", OsValue::u64(0x40));
+    vol_props.insert("VolBootable", OsValue::Bool(false));
     vol_props.insert("CaseSensitive", OsValue::Bool(false));
     vol_props.insert("Encrypted", OsValue::Bool(false));
     vol_props.insert("EncryptionType", OsValue::string("None"));

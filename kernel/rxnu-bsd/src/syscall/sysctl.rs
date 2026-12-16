@@ -376,8 +376,11 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "kern.pci_virtio_9p_summary" => Some(&[1, 285]),
         "kern.txm_domain_guard_v40_summary" => Some(&[1, 286]),
         "kern.rxnu_sched_dump" => Some(&[1, 287]),
+        "kern.rxnu_sched_exit_summary" => Some(&[1, 288]),
+        "kern.imgsrcinfo" => Some(&[1, 289]),
         "sysctl.proc_cputype" => Some(&[1, 295]),
         "sysctl.proc_native" => Some(&[1, 296]),
+        "sysctl.proc_translated" => Some(&[0, 100]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
         _ => super::sysctl_phase25::map_wave13_sysctl_name_to_mib(name),
@@ -506,6 +509,14 @@ pub(super) fn evaluate_sysctl_mib(
         return Err(Errno::Einval);
     }
     match (mib[0], mib[1]) {
+        (0, 100) => {
+            if let Some(&target_pid) = mib.get(2) {
+                if target_pid < 0 {
+                    return Err(Errno::Esrch);
+                }
+            }
+            Ok((0i32.to_le_bytes().to_vec(), true))
+        }
         (1, 1) => Ok((b"Darwin\0".to_vec(), false)),
         (1, 2) => Ok((
             if is_native {
@@ -661,10 +672,11 @@ pub(super) fn evaluate_sysctl_mib(
                 .unwrap_or(0);
             Ok((xid.to_le_bytes().to_vec(), true))
         }
-        (1, leaf @ 128..=287) => {
+        (1, leaf @ 128..=288) => {
             super::sysctl_phase25::try_resolve_phase_summary_oid(proc, leaf)
                 .unwrap_or(Err(Errno::Enoent))
         }
+        (1, 289) => Ok((Vec::new(), false)),
         (1, 295) => {
             if let Some(&target_pid) = mib.get(2) {
                 if target_pid < 0 {

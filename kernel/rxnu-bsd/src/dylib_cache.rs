@@ -1,14 +1,15 @@
-//! Stage M51 (`v9.1.0`) & Wave 13 (`M244`) — System-Wide Pre-Warmed Shared Dylib, Cryptex/Apps
-//! `FilePageSource`, `VfsStatInfo`, & Negative `ENOENT` Accelerator:
+//! Stage M51 (`v9.1.0`), Wave 13 (`M244`) & Wave 14 (`M249`) — System-Wide Pre-Warmed Shared Dylib,
+//! Cryptex/Apps `FilePageSource`, `VfsStatInfo`, & Negative `ENOENT` Accelerator:
 //! 1. Canonical immutable HFS+ `VfsEntry::StreamingApfsFile` source cache (`GLOBAL_HFS_SOURCE_CACHE`)
-//!    covering `/System/Library`, `/usr/lib`, `/System/Cryptexes`, `/System/Applications`, `/Applications`,
-//!    and `/Library/Apple` with zero-allocation `&str` read-lock lookups!
+//!    covering `IMMUTABLE_DYLIB_PREFIXES` (`/System/`, `/usr/lib/`, `/Applications/`, `/Library/Apple/`,
+//!    `/Install macOS Sequoia.app/`, etc.) with zero-allocation `&str` read-lock lookups!
 //! 2. `O(1)` immutable HFS+ `VfsStatInfo` metadata cache (`GLOBAL_HFS_STAT_CACHE`, capped at `4,096`)
 //!    and negative `ENOENT` / resolved-miss caches (`GLOBAL_HFS_NEGATIVE_CACHE`, `GLOBAL_HFS_RESOLVE_MISS_CACHE`).
-//! 3. `4 KiB` slice-cached `StreamingApfsFile` `pread`/`read` fast-path (`GLOBAL_DYLIB_PREAD_CACHE`)
-//!    and boot-time core Darwin 24 dylib pre-warmer (`prewarm_core_system_dylibs`).
+//! 3. `4 KiB` slice-cached `StreamingApfsFile` `pread`/`read` fast-path (`GLOBAL_DYLIB_PREAD_CACHE`, `64 MiB`),
+//!    zero-allocation `GLOBAL_FILE_PAGE_CACHE` / `GLOBAL_DYLIB_PREAD_CACHE` cross-layer reuse for
+//!    `VerifiedCodePageSource`, and boot-time core Darwin 24 dylib pre-warmer (`prewarm_core_system_dylibs`).
 
-use crate::dylib_cache_consts::*;
+pub use crate::dylib_cache_consts::*;
 use crate::mach_fat::{fat_slice_cache_hits, query_x86_64_slice_range, unwrap_fat_macho_source};
 use crate::vfs::{RamFs, VfsEntry, VfsStatInfo};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -44,19 +45,12 @@ static DYLIB_PREAD_PAGE_MISSES: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn is_cacheable_immutable_hfs_path(norm_path: &str) -> bool {
-    norm_path.starts_with("/usr/lib/")
-        || norm_path.starts_with("/System/Library/")
-        || norm_path.starts_with("/System/Cryptexes/")
-        || norm_path.starts_with("/System/Applications/")
-        || norm_path.starts_with("/Applications/")
-        || norm_path.starts_with("/Library/Apple/")
-        || norm_path.starts_with("/bin/")
-        || norm_path.starts_with("/sbin/")
-        || norm_path.starts_with("/usr/bin/")
-        || norm_path.starts_with("/usr/sbin/")
-        || norm_path.starts_with("/usr/libexec/")
-        || norm_path.starts_with("/System/Installation/")
-        || norm_path.starts_with("/usr/local/")
+    if norm_path == "/System/Volumes/Data" || norm_path.starts_with("/System/Volumes/Data/") {
+        return false;
+    }
+    IMMUTABLE_DYLIB_PREFIXES
+        .iter()
+        .any(|&prefix| norm_path.starts_with(prefix))
 }
 
 pub fn lookup_cached_hfs_entry(hfs_vol_key: usize, norm_path: &str) -> Option<VfsEntry> {
@@ -262,6 +256,135 @@ pub fn invalidate_cached_hfs_path(norm_path: &str) {
             });
         }
     }
+}
+
+/// Copies `[file_offset .. file_offset + max_avail)` directly from `GLOBAL_FILE_PAGE_CACHE` /
+/// `IMMUTABLE_RO_HW_POOL` (`read_cached_hw_page_slice`) or `GLOBAL_DYLIB_PREAD_CACHE` when every
+/// overlapping 4 KiB page is already resident in RAM, without allocating or mutating caches on a miss.
+pub fn try_copy_cached_source_range(
+    cid: u64,
+    file_len: u64,
+    file_offset: u64,
+    dst: &mut [u8],
+) -> Option<usize> {
+    if cid == 0 {
+        return None;
+    }
+    if dst.is_empty() || file_offset >= file_len {
+        return Some(0);
+    }
+    let max_avail = ((file_len - file_offset) as usize).min(dst.len());
+    let mut copied = 0usize;
+    while copied < max_avail {
+        let cur_off = file_offset + (copied as u64);
+        let page_off = cur_off & !((DYLIB_CACHE_PAGE_BYTES as u64) - 1);
+        let in_page_off = (cur_off - page_off) as usize;
+        let page_valid = ((file_len - page_off) as usize).min(DYLIB_CACHE_PAGE_BYTES);
+        if in_page_off >= page_valid {
+            return None;
+        }
+        let want_in_page = (page_valid - in_page_off).min(max_avail - copied);
+        if want_in_page == 0 {
+            break;
+        }
+        if let Some(hw_got) = rxnu_mach::vm::read_cached_hw_page_slice(
+            cid,
+            page_off,
+            in_page_off,
+            &mut dst[copied..copied + want_in_page],
+        ) {
+            if hw_got == want_in_page {
+                DYLIB_PREAD_PAGE_HITS.fetch_add(1, Ordering::Relaxed);
+                copied += hw_got;
+                continue;
+            }
+        }
+        let pread_hit = {
+            let g = GLOBAL_DYLIB_PREAD_CACHE.read();
+            g.get(&(cid, page_off)).and_then(|hit| {
+                let end = in_page_off.checked_add(want_in_page)?;
+                let slice = hit.get(in_page_off..end)?;
+                dst[copied..copied + want_in_page].copy_from_slice(slice);
+                Some(want_in_page)
+            })
+        };
+        if let Some(got) = pread_hit {
+            DYLIB_PREAD_PAGE_HITS.fetch_add(1, Ordering::Relaxed);
+            copied += got;
+            continue;
+        }
+        return None;
+    }
+    Some(copied)
+}
+
+/// Reads from `source` at `file_offset` into `dst`, first reusing any 4 KiB pages already cached
+/// under `source.cache_id()` (or `alt_parent = Some((raw_cid, slice_offset, raw_file_len))` for
+/// Universal Fat `0xCAFEBABE` slices) in `GLOBAL_FILE_PAGE_CACHE` or `GLOBAL_DYLIB_PREAD_CACHE`,
+/// and coalescing contiguous cache misses into minimal underlying `source.read_at` calls!
+pub fn read_source_reusing_caches(
+    source: &Arc<dyn FilePageSource>,
+    alt_parent: Option<(u64, u64, u64)>,
+    file_offset: u64,
+    dst: &mut [u8],
+) -> Result<usize, KernReturn> {
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    let flen = source.file_len();
+    if file_offset >= flen {
+        return Ok(0);
+    }
+    let cid = source.cache_id();
+    if cid == 0 && alt_parent.is_none() {
+        return source.read_at(file_offset, dst);
+    }
+    let max_avail = ((flen - file_offset) as usize).min(dst.len());
+    let mut cursor = 0usize;
+    let mut pending_miss: Option<(usize, usize)> = None;
+
+    while cursor < max_avail {
+        let cur_off = file_offset + (cursor as u64);
+        let page_off = cur_off & !((DYLIB_CACHE_PAGE_BYTES as u64) - 1);
+        let in_page_off = (cur_off - page_off) as usize;
+        let page_valid = ((flen - page_off) as usize).min(DYLIB_CACHE_PAGE_BYTES);
+        let chunk_len = (page_valid - in_page_off).min(max_avail - cursor);
+        if chunk_len == 0 {
+            break;
+        }
+        let hit = {
+            let chunk_dst = &mut dst[cursor..cursor + chunk_len];
+            try_copy_cached_source_range(cid, flen, cur_off, chunk_dst) == Some(chunk_len)
+                || alt_parent.is_some_and(|(raw_cid, slice_off, raw_flen)| {
+                    slice_off.checked_add(cur_off).is_some_and(|phys_off| {
+                        try_copy_cached_source_range(raw_cid, raw_flen, phys_off, chunk_dst)
+                            == Some(chunk_len)
+                    })
+                })
+        };
+        if hit {
+            if let Some((m_start, m_end)) = pending_miss.take() {
+                let got = source.read_at(file_offset + (m_start as u64), &mut dst[m_start..m_end])?;
+                if got < (m_end - m_start) {
+                    return Ok(m_start + got);
+                }
+            }
+        } else {
+            match pending_miss {
+                Some((_, ref mut m_end)) => *m_end = cursor + chunk_len,
+                None => pending_miss = Some((cursor, cursor + chunk_len)),
+            }
+        }
+        cursor += chunk_len;
+    }
+
+    if let Some((m_start, m_end)) = pending_miss.take() {
+        let got = source.read_at(file_offset + (m_start as u64), &mut dst[m_start..m_end])?;
+        if got < (m_end - m_start) {
+            return Ok(m_start + got);
+        }
+    }
+    Ok(max_avail)
 }
 
 /// Serves `StreamingApfsFile` `pread`/`read` requests (`<= 64 KiB`, `cache_id != 0`) from

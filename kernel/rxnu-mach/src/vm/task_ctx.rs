@@ -1,7 +1,15 @@
-//! `MachTaskContext` and `TaskVmSpace` lifecycle, `fork` CoW, `MAP_JIT`-aware `mprotect`,
-//! `PTE_BORROWED_RO` range updates, and OOL helpers.
+//! `MachTaskContext` and `TaskVmSpace` lifecycle, fast exclusive-`CR3` teardown, `fork` CoW,
+//! `MAP_JIT`-aware `mprotect`, `PTE_BORROWED_RO` range updates, and OOL helpers.
 
 use super::*;
+
+static FAST_EXCLUSIVE_CR3_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns total `TaskVmSpace::drop` executions that took the `O(R)` fast exclusive-`CR3` teardown path.
+#[inline]
+pub fn fast_exclusive_cr3_drop_count() -> u64 {
+    FAST_EXCLUSIVE_CR3_DROPS.load(Ordering::Acquire)
+}
 
 /// Bundled user/kernel `MachTask` context combining `IpcSpace` + `TaskVmSpace` + credentials.
 pub struct MachTaskContext {
@@ -268,7 +276,32 @@ impl MachTaskContext {
 }
 
 impl TaskVmSpace {
-    fn clear_all_resident_pages_batched(&mut self) {
+    /// Wraps an explicitly supplied isolated `UserPmap` handle (`IsolatedCr3`) into a `TaskVmSpace`.
+    pub fn from_isolated_user_pmap(up: Arc<UserPmap>) -> Self {
+        Self {
+            next_vaddr: USER_TASK_VM_ALLOC_BASE,
+            pmap_mode: VmPmapMode::IsolatedCr3(up),
+            eager_cached_prefault: is_global_eager_mmap_cached_prefault_enabled(),
+            vmas: BTreeMap::new(),
+            resident: BTreeMap::new(),
+            borrowed_ro_pages: 0,
+            demand_faults_resolved: 0,
+            cow_faults_resolved: 0,
+            file_faults_resolved: 0,
+        }
+    }
+
+    fn reset_vm_space_inner(&mut self, is_final_drop: bool) {
+        if is_final_drop
+            && matches!(&self.pmap_mode, VmPmapMode::IsolatedCr3(up) if Arc::strong_count(up) == 1)
+        {
+            let _ = core::mem::take(&mut self.resident);
+            self.vmas.clear();
+            self.borrowed_ro_pages = 0;
+            FAST_EXCLUSIVE_CR3_DROPS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
         let mut min_va: Option<u64> = None;
         let mut max_va: u64 = 0;
         for vma in self.vmas.values() {
@@ -282,19 +315,7 @@ impl TaskVmSpace {
             }
         }
         self.vmas.clear();
-        let page_vas: Vec<u64> = self.resident.keys().copied().collect();
-        for page_va in page_vas {
-            if let Some(entry) = self.resident.remove(&page_va) {
-                if self.uses_hardware_pmap() && self.pmap_mode.unmap_4k_no_shootdown(page_va).is_ok()
-                {
-                    min_va = Some(min_va.map_or(page_va, |m| m.min(page_va)));
-                    max_va = max_va.max(page_va);
-                }
-                if let ResidentPage::ExclusiveHw(frame) = entry {
-                    dealloc_frame(frame);
-                }
-            }
-        }
+        let _ = core::mem::take(&mut self.resident);
         self.borrowed_ro_pages = 0;
         if let Some(lo) = min_va {
             let page_count = (((max_va - lo) / (PAGE_SIZE as u64)) + 1) as usize;
@@ -304,7 +325,7 @@ impl TaskVmSpace {
 
     /// Clears all user-space VMAs and PTE mappings (including `PTE_BORROWED_RO`) in place for `execve` (`#59`).
     pub fn reset_for_execve(&mut self) {
-        self.clear_all_resident_pages_batched();
+        self.reset_vm_space_inner(false);
         self.next_vaddr = USER_TASK_VM_ALLOC_BASE;
         self.demand_faults_resolved = 0;
         self.cow_faults_resolved = 0;
@@ -779,6 +800,6 @@ impl TaskVmSpace {
 
 impl Drop for TaskVmSpace {
     fn drop(&mut self) {
-        self.clear_all_resident_pages_batched();
+        self.reset_vm_space_inner(true);
     }
 }

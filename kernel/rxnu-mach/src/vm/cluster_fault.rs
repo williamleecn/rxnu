@@ -1,9 +1,9 @@
 //! Zero-`BTreeMap` `PTE_BORROWED_RO` (`Bit 9`) Clustered `32`-Page (`128 KiB`) `#PF` Read-Ahead,
-//! Global Page-Cache Cluster/Prefault Loaders, & Zero-Copy `MachNamedMemoryEntry` Sub-Range Pinning.
+//! Global Page-Cache Range-Cursor Cluster/Prefault Loaders, & Zero-Copy `MachNamedMemoryEntry` Sub-Range Pinning.
 
 use super::cache::{
-    alloc_populated_phys_frame, CachedClusterSlot, PageCacheKey, PopulatedClusterInput,
-    GLOBAL_FILE_PAGE_CACHE,
+    alloc_populated_phys_frame, CachedClusterSlot, CachedPageEntry, PageCacheKey,
+    PopulatedClusterInput, GLOBAL_FILE_PAGE_CACHE,
 };
 use super::*;
 
@@ -16,6 +16,77 @@ pub type PinnedSharedRange = (
     Option<Arc<Vec<Arc<SharedCowFrame>>>>,
     Option<Arc<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>>,
 );
+
+#[inline]
+fn extract_entry_slot(ent: &mut CachedPageEntry, use_hw: bool) -> Option<CachedClusterSlot> {
+    let slot = if use_hw {
+        if ent.cached_ro_phys != 0 {
+            Some(CachedClusterSlot::BorrowedRo(ent.cached_ro_phys))
+        } else {
+            ent.hw_frame.as_ref().map(|f| CachedClusterSlot::SharedHw(Arc::clone(f)))
+        }
+    } else if ent.sim_ro_phys != 0 {
+        Some(CachedClusterSlot::BorrowedRo(ent.sim_ro_phys))
+    } else {
+        ent.sim_bytes.as_ref().map(|b| CachedClusterSlot::SharedSim(Arc::clone(b)))
+    }?;
+    ent.referenced = true;
+    Some(slot)
+}
+
+fn visit_cached_page_range<F>(
+    cid: u64,
+    start_off: u64,
+    rem_valid: u64,
+    max_pages: usize,
+    use_hw: bool,
+    mut on_hit: F,
+) where
+    F: FnMut(usize, u64, CachedClusterSlot),
+{
+    if cid == 0 || rem_valid == 0 || max_pages == 0 {
+        return;
+    }
+    let span_pages = (rem_valid.div_ceil(PAGE_SIZE as u64) as usize).min(max_pages);
+    if span_pages == 0 {
+        return;
+    }
+    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
+    if span_pages == 1 {
+        let key = (cid, start_off, (rem_valid as usize).min(PAGE_SIZE) as u16);
+        let slot = if use_hw {
+            g.lookup_hw_slot(&key, false)
+        } else {
+            g.lookup_sim_slot(&key, false)
+        };
+        if let Some(s) = slot {
+            on_hit(0, 0, s);
+        }
+        return;
+    }
+    let Some(end_off) = start_off.checked_add(((span_pages - 1) as u64) * (PAGE_SIZE as u64)) else {
+        return;
+    };
+    for (&(_, k_off, k_valid), ent) in g
+        .entries
+        .range_mut((cid, start_off, 0)..=(cid, end_off, PAGE_SIZE as u16))
+    {
+        let rel = k_off - start_off;
+        if (rel & 0xFFF) != 0 || rel >= rem_valid {
+            continue;
+        }
+        let expected_valid = ((rem_valid - rel) as usize).min(PAGE_SIZE) as u16;
+        if k_valid != expected_valid {
+            continue;
+        }
+        let idx = (rel / (PAGE_SIZE as u64)) as usize;
+        if idx < span_pages {
+            if let Some(s) = extract_entry_slot(ent, use_hw) {
+                on_hit(idx, rel, s);
+            }
+        }
+    }
+}
 
 /// Pre-warms up to `max_pages` 4 KiB pages starting at `start_offset` of `source` into
 /// `GLOBAL_FILE_PAGE_CACHE` with `pinned = true` (and `IMMUTABLE_RO_FRAME_POOL` when immutable).
@@ -57,25 +128,10 @@ pub(super) fn collect_cached_slots_for_mmap(
     max_pages: usize,
     use_hw: bool,
 ) -> Vec<(u64, CachedClusterSlot)> {
-    if cid == 0 || clamped_valid == 0 || max_pages == 0 {
-        return Vec::new();
-    }
-    let total_pages = (clamped_valid.div_ceil(PAGE_SIZE as u64) as usize).min(max_pages);
     let mut out = Vec::new();
-    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
-    for i in 0..total_pages {
-        let rel_off = (i as u64) * (PAGE_SIZE as u64);
-        let valid_in_page = ((clamped_valid - rel_off) as usize).min(PAGE_SIZE);
-        let key = (cid, file_offset + rel_off, valid_in_page as u16);
-        let slot = if use_hw {
-            g.lookup_hw_slot(&key, false)
-        } else {
-            g.lookup_sim_slot(&key, false)
-        };
-        if let Some(s) = slot {
-            out.push((rel_off, s));
-        }
-    }
+    visit_cached_page_range(cid, file_offset, clamped_valid, max_pages, use_hw, |_, rel, s| {
+        out.push((rel, s));
+    });
     out
 }
 
@@ -88,23 +144,10 @@ pub(super) fn lookup_cached_cluster(
 ) -> [Option<CachedClusterSlot>; FAULT_READAHEAD_CLUSTER_PAGES] {
     let mut out: [Option<CachedClusterSlot>; FAULT_READAHEAD_CLUSTER_PAGES] =
         core::array::from_fn(|_| None);
-    if cid == 0 || rem_valid == 0 || page_count == 0 {
-        return out;
-    }
-    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
-    for (i, slot) in out.iter_mut().take(page_count).enumerate() {
-        let rel = (i as u64) * (PAGE_SIZE as u64);
-        if rel >= rem_valid {
-            break;
-        }
-        let valid_in_page = ((rem_valid - rel) as usize).min(PAGE_SIZE);
-        let key = (cid, base_file_off + rel, valid_in_page as u16);
-        *slot = if use_hw {
-            g.lookup_hw_slot(&key, false)
-        } else {
-            g.lookup_sim_slot(&key, false)
-        };
-    }
+    let capped = page_count.min(FAULT_READAHEAD_CLUSTER_PAGES);
+    visit_cached_page_range(cid, base_file_off, rem_valid, capped, use_hw, |idx, _, s| {
+        out[idx] = Some(s);
+    });
     out
 }
 
@@ -224,17 +267,19 @@ impl TaskVmSpace {
     fn flush_borrowed_run(
         &mut self,
         run_start: u64,
-        run_pas: &mut Vec<u64>,
+        bor_pas: &[u64; FAULT_READAHEAD_CLUSTER_PAGES],
+        bor_len: &mut usize,
         hw_perms: PagePerms,
     ) -> Result<u64, KernReturn> {
-        if run_pas.is_empty() {
+        let len = *bor_len;
+        if len == 0 {
             return Ok(0);
         }
-        let res = self
+        *bor_len = 0;
+        let newly = self
             .pmap_mode
-            .map_4k_borrowed_ro_slice(run_start, run_pas, hw_perms);
-        run_pas.clear();
-        let newly = res.map_err(|_| KernReturn::ResourceShortage)?;
+            .map_4k_borrowed_ro_slice(run_start, &bor_pas[..len], hw_perms)
+            .map_err(|_| KernReturn::ResourceShortage)?;
         self.borrowed_ro_pages += newly;
         Ok(newly as u64)
     }
@@ -242,25 +287,29 @@ impl TaskVmSpace {
     fn flush_shared_hw_run(
         &mut self,
         run_start: u64,
-        run_pas: &mut Vec<u64>,
-        run_frames: &mut Vec<(u64, Arc<SharedCowFrame>)>,
+        sh_pas: &[u64; FAULT_READAHEAD_CLUSTER_PAGES],
+        sh_frames: &mut [Option<(u64, Arc<SharedCowFrame>)>; FAULT_READAHEAD_CLUSTER_PAGES],
+        sh_len: &mut usize,
         hw_perms: PagePerms,
         cow_writable: bool,
     ) -> Result<u64, KernReturn> {
-        if run_pas.is_empty() {
+        let len = *sh_len;
+        if len == 0 {
             return Ok(0);
         }
-        let res = self.pmap_mode.map_4k_slice(run_start, run_pas, hw_perms);
-        run_pas.clear();
-        if res.is_err() {
-            run_frames.clear();
+        *sh_len = 0;
+        if self.pmap_mode.map_4k_slice(run_start, &sh_pas[..len], hw_perms).is_err() {
+            for slot in &mut sh_frames[..len] {
+                *slot = None;
+            }
             return Err(KernReturn::ResourceShortage);
         }
         let mut count = 0u64;
-        for (va, frame) in run_frames.drain(..) {
-            self.resident
-                .insert(va, ResidentPage::SharedHw { frame, cow_writable });
-            count += 1;
+        for slot in &mut sh_frames[..len] {
+            if let Some((va, frame)) = slot.take() {
+                self.resident.insert(va, ResidentPage::SharedHw { frame, cow_writable });
+                count += 1;
+            }
         }
         Ok(count)
     }
@@ -276,65 +325,68 @@ impl TaskVmSpace {
     {
         let mut installed = 0u64;
         let mut bor_start = 0u64;
-        let mut bor_pas: Vec<u64> = Vec::new();
+        let mut bor_pas = [0u64; FAULT_READAHEAD_CLUSTER_PAGES];
+        let mut bor_len = 0usize;
         let mut sh_start = 0u64;
-        let mut sh_pas: Vec<u64> = Vec::new();
-        let mut sh_frames: Vec<(u64, Arc<SharedCowFrame>)> = Vec::new();
+        let mut sh_pas = [0u64; FAULT_READAHEAD_CLUSTER_PAGES];
+        let mut sh_frames: [Option<(u64, Arc<SharedCowFrame>)>; FAULT_READAHEAD_CLUSTER_PAGES] =
+            core::array::from_fn(|_| None);
+        let mut sh_len = 0usize;
 
         for (page_va, slot) in items {
             match slot {
                 CachedClusterSlot::BorrowedRo(pa) => {
                     installed += self.flush_shared_hw_run(
-                        sh_start,
-                        &mut sh_pas,
-                        &mut sh_frames,
-                        hw_perms,
-                        cow_writable,
+                        sh_start, &sh_pas, &mut sh_frames, &mut sh_len, hw_perms, cow_writable,
                     )?;
-                    if !bor_pas.is_empty()
-                        && page_va == bor_start + (bor_pas.len() as u64) * (PAGE_SIZE as u64)
+                    if bor_len > 0
+                        && bor_len < FAULT_READAHEAD_CLUSTER_PAGES
+                        && page_va == bor_start + (bor_len as u64) * (PAGE_SIZE as u64)
                     {
-                        bor_pas.push(pa);
+                        bor_pas[bor_len] = pa;
+                        bor_len += 1;
                     } else {
-                        installed += self.flush_borrowed_run(bor_start, &mut bor_pas, hw_perms)?;
+                        installed +=
+                            self.flush_borrowed_run(bor_start, &bor_pas, &mut bor_len, hw_perms)?;
                         bor_start = page_va;
-                        bor_pas.push(pa);
+                        bor_pas[0] = pa;
+                        bor_len = 1;
                     }
                 }
                 CachedClusterSlot::SharedHw(frame) => {
-                    installed += self.flush_borrowed_run(bor_start, &mut bor_pas, hw_perms)?;
+                    installed +=
+                        self.flush_borrowed_run(bor_start, &bor_pas, &mut bor_len, hw_perms)?;
                     let pa = frame.phys_addr();
-                    if !sh_pas.is_empty()
-                        && page_va == sh_start + (sh_pas.len() as u64) * (PAGE_SIZE as u64)
+                    if sh_len > 0
+                        && sh_len < FAULT_READAHEAD_CLUSTER_PAGES
+                        && page_va == sh_start + (sh_len as u64) * (PAGE_SIZE as u64)
                     {
-                        sh_pas.push(pa);
-                        sh_frames.push((page_va, frame));
+                        sh_pas[sh_len] = pa;
+                        sh_frames[sh_len] = Some((page_va, frame));
+                        sh_len += 1;
                     } else {
                         installed += self.flush_shared_hw_run(
-                            sh_start,
-                            &mut sh_pas,
-                            &mut sh_frames,
-                            hw_perms,
-                            cow_writable,
+                            sh_start, &sh_pas, &mut sh_frames, &mut sh_len, hw_perms, cow_writable,
                         )?;
                         sh_start = page_va;
-                        sh_pas.push(pa);
-                        sh_frames.push((page_va, frame));
+                        sh_pas[0] = pa;
+                        sh_frames[0] = Some((page_va, frame));
+                        sh_len = 1;
                     }
                 }
                 CachedClusterSlot::SharedSim(bytes) => {
-                    installed += self.flush_borrowed_run(bor_start, &mut bor_pas, hw_perms)?;
-                    self.resident.insert(
-                        page_va,
-                        ResidentPage::SimulatedShared { bytes, cow_writable },
-                    );
+                    installed +=
+                        self.flush_borrowed_run(bor_start, &bor_pas, &mut bor_len, hw_perms)?;
+                    self.resident
+                        .insert(page_va, ResidentPage::SimulatedShared { bytes, cow_writable });
                     installed += 1;
                 }
             }
         }
-        installed += self.flush_borrowed_run(bor_start, &mut bor_pas, hw_perms)?;
-        installed +=
-            self.flush_shared_hw_run(sh_start, &mut sh_pas, &mut sh_frames, hw_perms, cow_writable)?;
+        installed += self.flush_borrowed_run(bor_start, &bor_pas, &mut bor_len, hw_perms)?;
+        installed += self.flush_shared_hw_run(
+            sh_start, &sh_pas, &mut sh_frames, &mut sh_len, hw_perms, cow_writable,
+        )?;
         Ok(installed)
     }
 
@@ -358,9 +410,7 @@ impl TaskVmSpace {
         }
         let hw_perms = prot.to_readonly_cow_perms();
         if let Ok(installed) = self.install_cached_slot_runs(
-            cached
-                .into_iter()
-                .map(|(rel_off, slot)| (target_va + rel_off, slot)),
+            cached.into_iter().map(|(rel_off, slot)| (target_va + rel_off, slot)),
             hw_perms,
             prot.writable,
         ) {
@@ -396,19 +446,18 @@ impl TaskVmSpace {
         let vma_rem_pages = ((vma_end - fault_page_va) / (PAGE_SIZE as u64)) as usize;
         let valid_rem_pages = (valid_bytes - base_rel).div_ceil(PAGE_SIZE as u64) as usize;
         let max_cand = max_window.min(vma_rem_pages).min(valid_rem_pages);
-        let unmapped_run = self.pmap_mode.unmapped_prefix_len(fault_page_va, max_cand);
-        if unmapped_run == 0 {
+        let mut prefix_pages = self.pmap_mode.unmapped_prefix_len(fault_page_va, max_cand);
+        if prefix_pages == 0 {
             return Ok(());
         }
-
-        let mut cluster_count = 1usize;
-        while cluster_count < unmapped_run {
-            let cand_va = fault_page_va + (cluster_count as u64) * (PAGE_SIZE as u64);
-            if self.resident.contains_key(&cand_va) {
-                break;
+        if prefix_pages > 1 {
+            let next_va = fault_page_va + (PAGE_SIZE as u64);
+            let window_end_va = fault_page_va + (prefix_pages as u64) * (PAGE_SIZE as u64);
+            if let Some((&first_res_va, _)) = self.resident.range(next_va..window_end_va).next() {
+                prefix_pages = ((first_res_va - fault_page_va) / (PAGE_SIZE as u64)) as usize;
             }
-            cluster_count += 1;
         }
+        let mut cluster_count = prefix_pages;
 
         let is_hw = self.uses_hardware_pmap();
         let is_immut = source.is_immutable_backing();
@@ -521,19 +570,25 @@ impl TaskVmSpace {
             }
         }
 
-        let mut ready: Vec<(u64, CachedClusterSlot)> = Vec::with_capacity(cluster_count);
-        for (i, slot) in slots.iter_mut().take(cluster_count).enumerate() {
-            let Some(resolved) = slot.take() else {
+        let mut ready_vas = [0u64; FAULT_READAHEAD_CLUSTER_PAGES];
+        let mut ready_len = 0usize;
+        for i in 0..cluster_count {
+            if slots[i].is_none() {
                 break;
-            };
-            ready.push((fault_page_va + (i as u64) * (PAGE_SIZE as u64), resolved));
+            }
+            ready_vas[i] = fault_page_va + (i as u64) * (PAGE_SIZE as u64);
+            ready_len += 1;
         }
-        if ready.is_empty() {
+        if ready_len == 0 {
             return Err(KernReturn::Failure);
         }
 
         let hw_perms = vma_prot.to_readonly_cow_perms();
-        let _ = self.install_cached_slot_runs(ready, hw_perms, vma_prot.writable)?;
+        let _ = self.install_cached_slot_runs(
+            (0..ready_len).filter_map(|i| slots[i].take().map(|s| (ready_vas[i], s))),
+            hw_perms,
+            vma_prot.writable,
+        )?;
         self.inc_file_fault();
         self.inc_demand_fault();
         Ok(())
@@ -555,11 +610,7 @@ impl TaskVmSpace {
         }
         if !vma_prot.is_none() {
             let perms = vma_prot.to_page_perms_allow_jit(vma_jit)?;
-            if self
-                .pmap_mode
-                .map_4k_for_vma(page_va, pa, perms, vma_jit)
-                .is_err()
-            {
+            if self.pmap_mode.map_4k_for_vma(page_va, pa, perms, vma_jit).is_err() {
                 dealloc_frame(priv_frame);
                 return Err(KernReturn::ResourceShortage);
             }
@@ -572,10 +623,7 @@ impl TaskVmSpace {
         let priv_scf = SharedCowFrame::from_owned_frame(priv_frame);
         self.resident.insert(
             page_va,
-            ResidentPage::ExternalPhys {
-                phys_addr: pa,
-                writable: vma_prot.writable,
-            },
+            ResidentPage::ExternalPhys { phys_addr: pa, writable: vma_prot.writable },
         );
         Ok((pa, priv_scf))
     }
@@ -593,14 +641,8 @@ impl TaskVmSpace {
         }
         let page_start = start_va & !0xFFFu64;
         let in_off = (start_va & 0xFFFu64) as usize;
-        let span = align_up_page(
-            size_bytes
-                .checked_add(in_off)
-                .ok_or(KernReturn::InvalidArgument)?,
-        );
-        let end_va = page_start
-            .checked_add(span as u64)
-            .ok_or(KernReturn::InvalidAddress)?;
+        let span = align_up_page(size_bytes.checked_add(in_off).ok_or(KernReturn::InvalidArgument)?);
+        let end_va = page_start.checked_add(span as u64).ok_or(KernReturn::InvalidAddress)?;
         if page_start == 0 || end_va > USER_CANONICAL_LIMIT {
             return Err(KernReturn::InvalidAddress);
         }
@@ -639,9 +681,7 @@ impl TaskVmSpace {
         for i in 0..page_count {
             let page_va = page_start + (i as u64) * (PAGE_SIZE as u64);
             let (vma_prot, vma_jit, existing_ka, existing_pa) = {
-                let vma = self
-                    .find_vma_containing(page_va)
-                    .ok_or(KernReturn::InvalidAddress)?;
+                let vma = self.find_vma_containing(page_va).ok_or(KernReturn::InvalidAddress)?;
                 let rel_idx = ((page_va - vma.start_vaddr) as usize) / PAGE_SIZE;
                 let (ka, pa_opt) = if let VmaSource::DriverSharedPhys {
                     ref phys_addrs,
@@ -650,10 +690,7 @@ impl TaskVmSpace {
                     ..
                 } = vma.source
                 {
-                    (
-                        keep_alive_frames.clone(),
-                        phys_addrs.get(base_index + rel_idx).copied(),
-                    )
+                    (keep_alive_frames.clone(), phys_addrs.get(base_index + rel_idx).copied())
                 } else {
                     (None, None)
                 };
@@ -677,8 +714,7 @@ impl TaskVmSpace {
                     let cell = Arc::new(IrqSpinLock::new([0u8; PAGE_SIZE]));
                     phys_addrs.push(sim_pa);
                     sim_pages.push(Arc::clone(&cell));
-                    self.resident
-                        .insert(page_va, ResidentPage::SimulatedSharedRw(cell));
+                    self.resident.insert(page_va, ResidentPage::SimulatedSharedRw(cell));
                 }
                 continue;
             }
@@ -695,19 +731,12 @@ impl TaskVmSpace {
                             pinned_frames.push(scf);
                             self.resident.insert(
                                 page_va,
-                                ResidentPage::ExternalPhys {
-                                    phys_addr: pa,
-                                    writable: vma_prot.writable,
-                                },
+                                ResidentPage::ExternalPhys { phys_addr: pa, writable: vma_prot.writable },
                             );
                         }
                         ResidentPage::SharedHw { frame, .. } => {
                             let (pa, priv_scf) = self.export_copy_out_hw_page(
-                                page_va,
-                                frame.phys_addr(),
-                                vma_prot,
-                                vma_jit,
-                                false,
+                                page_va, frame.phys_addr(), vma_prot, vma_jit, false,
                             )?;
                             phys_addrs.push(pa);
                             pinned_frames.push(priv_scf);
@@ -748,8 +777,7 @@ impl TaskVmSpace {
                     };
                     phys_addrs.push(sim_pa);
                     sim_pages.push(Arc::clone(&cell));
-                    self.resident
-                        .insert(page_va, ResidentPage::SimulatedSharedRw(cell));
+                    self.resident.insert(page_va, ResidentPage::SimulatedSharedRw(cell));
                 }
             } else {
                 let borrowed_pa = self
@@ -757,13 +785,8 @@ impl TaskVmSpace {
                     .translate_borrowed_ro_4k(page_va)
                     .ok_or(KernReturn::InvalidAddress)?;
                 if is_hw {
-                    let (pa, priv_scf) = self.export_copy_out_hw_page(
-                        page_va,
-                        borrowed_pa,
-                        vma_prot,
-                        vma_jit,
-                        true,
-                    )?;
+                    let (pa, priv_scf) =
+                        self.export_copy_out_hw_page(page_va, borrowed_pa, vma_prot, vma_jit, true)?;
                     phys_addrs.push(pa);
                     pinned_frames.push(priv_scf);
                 } else {
@@ -777,8 +800,7 @@ impl TaskVmSpace {
                     let cell = Arc::new(IrqSpinLock::new(*copied));
                     phys_addrs.push(sim_pa);
                     sim_pages.push(Arc::clone(&cell));
-                    self.resident
-                        .insert(page_va, ResidentPage::SimulatedSharedRw(cell));
+                    self.resident.insert(page_va, ResidentPage::SimulatedSharedRw(cell));
                 }
             }
         }

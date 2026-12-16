@@ -1,11 +1,13 @@
-//! Stage M51 (`v9.1.0`) & Wave 13 (`M244`) — System-Wide Pre-Warmed Shared Dylib, Cryptex/Application
-//! Source, `VfsStatInfo`, & Negative `ENOENT` Accelerator Constants.
+//! Stage M51 (`v9.1.0`), Wave 13 (`M244`) & Wave 14 (`M249`) — System-Wide Pre-Warmed Shared Dylib,
+//! Cryptex/Application Source, `VfsStatInfo`, & Negative `ENOENT` Accelerator Constants.
 
 /// Page size (`4 KiB`) used by `GLOBAL_DYLIB_PREAD_CACHE`.
 pub const DYLIB_CACHE_PAGE_BYTES: usize = 4096;
 
-/// Maximum 4 KiB slices retained in `GLOBAL_DYLIB_PREAD_CACHE` (`65,536` pages = `256 MiB` of Mach-O headers & `__LINKEDIT`).
-pub const MAX_CACHED_DYLIB_PREAD_PAGES: usize = 65_536;
+/// Maximum 4 KiB slices retained in `GLOBAL_DYLIB_PREAD_CACHE` (`16,384` pages = `64 MiB` of Mach-O
+/// headers & `__LINKEDIT`), rebalanced in Wave 14 (`M249`) from `65,536` (`256 MiB`) to free `192 MiB`
+/// of guest RAM for `IMMUTABLE_RO_HW_POOL`'s `384 MiB` (`98,304` zero-copy physical frames).
+pub const MAX_CACHED_DYLIB_PREAD_PAGES: usize = 16_384;
 
 /// Maximum single `pread`/`read` request size served through `GLOBAL_DYLIB_PREAD_CACHE` (`64 KiB`).
 pub const MAX_DYLIB_PREAD_CACHE_REQ_BYTES: usize = 64 * 1024;
@@ -24,6 +26,24 @@ pub const MAX_CACHED_HFS_RESOLVE_MISSES: usize = 8192;
 
 /// Number of initial 4 KiB pages pre-warmed into `GLOBAL_FILE_PAGE_CACHE` per core system dylib (`32` pages = `128 KiB`).
 pub const PREWARM_PAGES_PER_CORE_DYLIB: usize = 32;
+
+/// Canonical immutable HFS+ / BaseSystem / RecoveryOS path prefixes eligible for zero-copy
+/// `GLOBAL_HFS_SOURCE_CACHE`, `GLOBAL_HFS_STAT_CACHE`, negative `ENOENT` short-circuiting,
+/// and `GLOBAL_DYLIB_PREAD_CACHE` / `IMMUTABLE_RO_HW_POOL` page sharing (including
+/// `/Install macOS Sequoia.app/` for `InstallAssistant`, `IA.bundle`, and `OSInstallerSetup.framework`).
+pub const IMMUTABLE_DYLIB_PREFIXES: &[&str] = &[
+    "/System/",
+    "/usr/lib/",
+    "/Applications/",
+    "/Library/Apple/",
+    "/Install macOS Sequoia.app/",
+    "/bin/",
+    "/sbin/",
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/usr/libexec/",
+    "/usr/local/",
+];
 
 /// Canonical Darwin 24 / macOS 15.2 `BaseSystem` core dylibs & linkers pre-warmed at boot.
 pub const CORE_PREWARM_DYLIB_PATHS: &[&str] = &[

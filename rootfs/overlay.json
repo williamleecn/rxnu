@@ -209,7 +209,6 @@
         "com.apple.hdiejectd.plist",
         "com.apple.fseventsd.plist",
         "com.apple.iconservices.iconservicesd.plist",
-        "com.apple.iconservices.iconservicesagent.plist",
         "com.apple.logd.plist",
         "com.apple.logd_helper.plist",
         "com.apple.InstallerProgress.plist",
@@ -220,7 +219,15 @@
         "com.apple.fontd.plist",
         "com.apple.MobileFileIntegrity.plist",
         "com.apple.systemkeychain.plist",
-        "com.apple.sysmond.plist"
+        "com.apple.sysmond.plist",
+        "com.apple.xpc.smd.plist",
+        "com.apple.system_installd.plist",
+        "com.apple.installd.plist",
+        "com.apple.InstallerDiagnostics.installerdiagd.BaseSystem.plist",
+        "com.apple.SCHelper.plist",
+        "com.apple.bootinstalld.plist",
+        "com.apple.corestorage.corestoragehelperd.installer.plist",
+        "com.apple.softwareupdatemaccontrollerd.plist"
       ],
       "/System/Library/LaunchAgents": [
         "com.apple.recoveryos_agent.plist",
@@ -247,7 +254,8 @@
         "com.apple.coreservices.sharedfilelistd.plist",
         "com.apple.secinitd.plist",
         "com.apple.containermanagerd.plist",
-        "com.apple.ContainerMigrationService.plist"
+        "com.apple.ContainerMigrationService.plist",
+        "com.apple.installd.user.plist"
       ]
     }
   },

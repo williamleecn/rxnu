@@ -57,15 +57,21 @@ mod core_mach_mig;
 mod dirhelper_xpc_mig;
 pub mod exc_mig;
 mod host_pset_mig;
+mod iosurface_connect_mig;
 mod launchd_mach_mig;
+mod mach_port_space_mig;
 mod nvram_mig;
 mod registry_mig;
 pub mod thread_policy_mig;
+pub mod vm_memory_entry_mig;
 pub mod vm_mig;
 pub mod voucher_mig;
 
 pub use consts::*;
 pub use exc_mig::mach_exc_ports_ops_count;
+pub use iosurface_connect_mig::{
+    cleanup_iosurface_va_cache_for_pid, iosurface_va_cache_count_for_pid,
+};
 pub use thread_policy_mig::{mig_thread_policy_ops_count, register_thread_policy_hooks};
 
 /// Stateless wire reader over a MIG request body.
@@ -201,7 +207,7 @@ impl IokitMigServer {
         let res = uc.call_trap(index, p1, p2, p3, p4, p5, p6)?;
         if uc.client_class_name().starts_with("IOSurface") {
             if index == 5 {
-                connect_mig::evict_iosurface_task_va(task.pid, p1 as u32);
+                iosurface_connect_mig::evict_iosurface_task_va(task.pid, p1 as u32);
             } else if index == 2 || index == 3 {
                 if p3 != 0 {
                     let seed_u32 = res as u32;
@@ -226,7 +232,7 @@ impl IokitMigServer {
         )
     }
 
-    fn encode_single_port_complex_reply_with_disp(
+    pub(crate) fn encode_single_port_complex_reply_with_disp(
         req_hdr: &MachMsgHeaderWire,
         port_name: PortName,
         disposition: u8,
@@ -256,7 +262,7 @@ impl IokitMigServer {
         out
     }
 
-    fn encode_single_ool_complex_reply(
+    pub(crate) fn encode_single_ool_complex_reply(
         req_hdr: &MachMsgHeaderWire,
         ool_addr: u64,
         ool_len: u32,

@@ -269,6 +269,10 @@ pub trait UserClient: Send + Sync + 'static {
     }
 
     fn client_close(&self) {}
+
+    /// Releases an exported Mach-port token (e.g. `IOSurfaceCreateMachPort` `sel=35/13`)
+    /// when all send rights to its `KernelObject` port have been destroyed (`on_no_senders`).
+    fn release_mach_port_token(&self, _token: u64) {}
 }
 
 pub fn validate_method_inputs(

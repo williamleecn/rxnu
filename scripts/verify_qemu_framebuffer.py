@@ -26,7 +26,6 @@ QEMU 7.2+ Multi-Head `screendump` Ground Truth (with `-display none`):
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 import hashlib
 import json
 import math
@@ -38,7 +37,7 @@ import tempfile
 import time
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 
 EXIT_OK = 0
@@ -54,6 +53,7 @@ CENTER_X1 = 1040
 CENTER_Y0 = 120
 CENTER_Y1 = 680
 TABLET_ABS_MAX = 32767
+_L1_CHANNEL_SUM_MATRIX = (1.0, 1.0, 1.0, 0.0)
 
 
 class QmpError(RuntimeError):
@@ -440,6 +440,82 @@ def _luminance(r: int, g: int, b: int) -> float:
     return 0.299 * r + 0.587 * g + 0.114 * b
 
 
+def _get_colors_fast(im: Image.Image, total: int) -> list[tuple[int, tuple[int, int, int]]]:
+    """Fetches exact `(count, (r, g, b))` pairs in C using adaptive hash-table sizing."""
+    if total <= 0:
+        return []
+    colors = im.getcolors(maxcolors=min(total, 16384))
+    if colors is None:
+        colors = im.getcolors(maxcolors=min(total, 131072))
+    if colors is None:
+        colors = im.getcolors(maxcolors=total)
+    return colors or []
+
+
+def _resolve_dominant_color(
+    im: Image.Image,
+    colors: list[tuple[int, tuple[int, int, int]]],
+    raw_bytes: bytes | None = None,
+) -> tuple[tuple[int, int, int], int]:
+    """Returns `(dominant_rgb, max_count)` with raster-order tie-breaking matching `Counter`."""
+    if not colors:
+        return (0, 0, 0), 0
+    dom_cnt = max(cnt for cnt, _ in colors)
+    tied = [rgb for cnt, rgb in colors if cnt == dom_cnt]
+    if len(tied) == 1:
+        return tied[0], dom_cnt
+    tied_set = set(tied)
+    buf = raw_bytes if raw_bytes is not None else im.tobytes()
+    for off in range(0, len(buf), 3):
+        cand = (buf[off], buf[off + 1], buf[off + 2])
+        if cand in tied_set:
+            return cand, dom_cnt
+    return tied[0], dom_cnt
+
+
+def _edge_counts_fast(
+    crop: Image.Image,
+    rw: int,
+    rh: int,
+    edge_l1_threshold: int,
+    strong_edge_l1_threshold: int,
+) -> tuple[int, int]:
+    """Computes exact L1 horizontal/vertical max-gradient edge pixel counts in Pillow C."""
+    if rw <= 1 or rh <= 1:
+        return 0, 0
+    if max(edge_l1_threshold, strong_edge_l1_threshold) <= 255:
+        tl = crop.crop((0, 0, rw - 1, rh - 1))
+        tr = crop.crop((1, 0, rw, rh - 1))
+        bl = crop.crop((0, 1, rw - 1, rh))
+        dx = ImageChops.difference(tl, tr).convert("L", _L1_CHANNEL_SUM_MATRIX)
+        dy = ImageChops.difference(tl, bl).convert("L", _L1_CHANNEL_SUM_MATRIX)
+        grad_hist = ImageChops.lighter(dx, dy).histogram()
+        t_edge = max(0, min(256, edge_l1_threshold))
+        t_strong = max(0, min(256, strong_edge_l1_threshold))
+        return sum(grad_hist[t_edge:]), sum(grad_hist[t_strong:])
+
+    raw = crop.tobytes()
+    edge_pixels = 0
+    strong_edge_pixels = 0
+    row_stride = rw * 3
+    for y in range(rh - 1):
+        base_row = y * row_stride
+        next_row = base_row + row_stride
+        for x in range(0, (rw - 1) * 3, 3):
+            p = base_row + x
+            pr = p + 3
+            pd = next_row + x
+            r0, g0, b0 = raw[p], raw[p + 1], raw[p + 2]
+            dx_v = abs(r0 - raw[pr]) + abs(g0 - raw[pr + 1]) + abs(b0 - raw[pr + 2])
+            dy_v = abs(r0 - raw[pd]) + abs(g0 - raw[pd + 1]) + abs(b0 - raw[pd + 2])
+            grad = dx_v if dx_v >= dy_v else dy_v
+            if grad >= edge_l1_threshold:
+                edge_pixels += 1
+                if grad >= strong_edge_l1_threshold:
+                    strong_edge_pixels += 1
+    return edge_pixels, strong_edge_pixels
+
+
 def _region_stats(
     im: Image.Image,
     x0: int,
@@ -473,33 +549,31 @@ def _region_stats(
             "strong_edge_density_pct": 0.0,
         }
 
-    crop = im.crop((rx0, ry0, rx1, ry1))
-    raw = crop.tobytes()
-    color_counts: Counter[tuple[int, int, int]] = Counter()
+    crop = im if (rx0 == 0 and ry0 == 0 and rx1 == w and ry1 == h) else im.crop((rx0, ry0, rx1, ry1))
+    colors = _get_colors_fast(crop, total)
     lum_hist = [0] * 256
-    non_black = 0
+    non_black = total
     sum_r = 0
     sum_g = 0
     sum_b = 0
     sum_lum = 0.0
     sum_lum_sq = 0.0
 
-    for idx in range(0, len(raw), 3):
-        r = raw[idx]
-        g = raw[idx + 1]
-        b = raw[idx + 2]
-        rgb = (r, g, b)
-        color_counts[rgb] += 1
-        if r != 0 or g != 0 or b != 0:
-            non_black += 1
-        sum_r += r
-        sum_g += g
-        sum_b += b
+    for cnt, (r, g, b) in colors:
+        if r == 0 and g == 0 and b == 0:
+            non_black -= cnt
+        sum_r += cnt * r
+        sum_g += cnt * g
+        sum_b += cnt * b
         lum = _luminance(r, g, b)
-        sum_lum += lum
-        sum_lum_sq += lum * lum
-        lum_bin = max(0, min(255, int(round(lum))))
-        lum_hist[lum_bin] += 1
+        sum_lum += cnt * lum
+        sum_lum_sq += cnt * (lum * lum)
+        lum_bin = int(round(lum))
+        if lum_bin < 0:
+            lum_bin = 0
+        elif lum_bin > 255:
+            lum_bin = 255
+        lum_hist[lum_bin] += cnt
 
     mean_lum = sum_lum / total
     variance = max(0.0, (sum_lum_sq / total) - (mean_lum * mean_lum))
@@ -516,29 +590,12 @@ def _region_stats(
 
     p05 = percentile_from_hist(0.05)
     p95 = percentile_from_hist(0.95)
-    dom_rgb, dom_cnt = color_counts.most_common(1)[0]
+    dom_rgb, dom_cnt = _resolve_dominant_color(crop, colors)
 
-    edge_pixels = 0
-    strong_edge_pixels = 0
     interior_total = max(0, (rw - 1) * (rh - 1))
-    row_stride = rw * 3
-    if interior_total > 0:
-        for y in range(rh - 1):
-            base_row = y * row_stride
-            next_row = base_row + row_stride
-            for x in range(rw - 1):
-                p = base_row + x * 3
-                pr = p + 3
-                pd = next_row + x * 3
-                r0, g0, b0 = raw[p], raw[p + 1], raw[p + 2]
-                dx = abs(r0 - raw[pr]) + abs(g0 - raw[pr + 1]) + abs(b0 - raw[pr + 2])
-                dy = abs(r0 - raw[pd]) + abs(g0 - raw[pd + 1]) + abs(b0 - raw[pd + 2])
-                grad = dx if dx >= dy else dy
-                if grad >= edge_l1_threshold:
-                    edge_pixels += 1
-                    if grad >= strong_edge_l1_threshold:
-                        strong_edge_pixels += 1
-
+    edge_pixels, strong_edge_pixels = _edge_counts_fast(
+        crop, rw, rh, edge_l1_threshold, strong_edge_l1_threshold
+    )
     edge_pct = (100.0 * edge_pixels / interior_total) if interior_total else 0.0
     strong_edge_pct = (100.0 * strong_edge_pixels / interior_total) if interior_total else 0.0
 
@@ -547,7 +604,7 @@ def _region_stats(
         "pixels": total,
         "non_black_pixels": non_black,
         "non_black_pct": round(100.0 * non_black / total, 4),
-        "unique_colors": len(color_counts),
+        "unique_colors": len(colors),
         "dominant_color_rgb": list(dom_rgb),
         "dominant_color_pct": round(100.0 * dom_cnt / total, 4),
         "mean_rgb": [
@@ -571,19 +628,18 @@ def _menubar_border_gradient(im: Image.Image, bar_y1: int = MENUBAR_Y1) -> float
     w, h = im.size
     if w == 0 or h <= bar_y1 + 2:
         return 0.0
-    raw = im.tobytes()
-    stride = w * 3
+    y_start = max(1, bar_y1 - 10)
+    y_end = min(h - 1, bar_y1 + 4)
+    if y_start >= y_end:
+        return 0.0
+    diff_strip = ImageChops.difference(
+        im.crop((0, y_start - 1, w, y_end - 1)),
+        im.crop((0, y_start, w, y_end)),
+    )
     best = 0.0
-    for y in range(max(1, bar_y1 - 10), min(h - 1, bar_y1 + 4)):
-        r_top = (y - 1) * stride
-        r_bot = y * stride
-        diff_sum = 0
-        for x in range(0, stride, 3):
-            diff_sum += (
-                abs(raw[r_top + x] - raw[r_bot + x])
-                + abs(raw[r_top + x + 1] - raw[r_bot + x + 1])
-                + abs(raw[r_top + x + 2] - raw[r_bot + x + 2])
-            )
+    for ry in range(y_end - y_start):
+        h_hist = diff_strip.crop((0, ry, w, ry + 1)).histogram()
+        diff_sum = sum((idx & 255) * cnt for idx, cnt in enumerate(h_hist) if cnt)
         avg_l1 = diff_sum / w
         if avg_l1 > best:
             best = avg_l1
@@ -596,30 +652,26 @@ def analyze_framebuffer_image(
     expected_height: int = DEFAULT_HEIGHT,
 ) -> dict[str, Any]:
     """Computes full-frame, top menu-bar, and center window pixel metrics on an RGB image."""
-    rgb = im.convert("RGB")
+    rgb = im if im.mode == "RGB" else im.convert("RGB")
     w, h = rgb.size
     raw = rgb.tobytes()
     total_pixels = w * h
     rgb_sha256 = hashlib.sha256(raw).hexdigest()
 
-    color_counts: Counter[tuple[int, int, int]] = Counter()
-    non_black = 0
+    colors = _get_colors_fast(rgb, total_pixels)
+    non_black = total_pixels
     non_near_black = 0
     sum_lum = 0.0
     sum_lum_sq = 0.0
 
-    for idx in range(0, len(raw), 3):
-        r = raw[idx]
-        g = raw[idx + 1]
-        b = raw[idx + 2]
-        color_counts[(r, g, b)] += 1
-        if r != 0 or g != 0 or b != 0:
-            non_black += 1
-            if r > 4 or g > 4 or b > 4:
-                non_near_black += 1
+    for cnt, (r, g, b) in colors:
+        if r == 0 and g == 0 and b == 0:
+            non_black -= cnt
+        elif r > 4 or g > 4 or b > 4:
+            non_near_black += cnt
         lum = _luminance(r, g, b)
-        sum_lum += lum
-        sum_lum_sq += lum * lum
+        sum_lum += cnt * lum
+        sum_lum_sq += cnt * (lum * lum)
 
     mean_lum = (sum_lum / total_pixels) if total_pixels else 0.0
     std_lum = (
@@ -627,10 +679,10 @@ def analyze_framebuffer_image(
         if total_pixels
         else 0.0
     )
-    dom_rgb, dom_cnt = color_counts.most_common(1)[0] if color_counts else ((0, 0, 0), 0)
+    dom_rgb, dom_cnt = _resolve_dominant_color(rgb, colors, raw_bytes=raw)
     non_black_pct = (100.0 * non_black / total_pixels) if total_pixels else 0.0
     non_near_black_pct = (100.0 * non_near_black / total_pixels) if total_pixels else 0.0
-    unique_colors = len(color_counts)
+    unique_colors = len(colors)
 
     menubar = _region_stats(rgb, 0, MENUBAR_Y0, w, min(h, MENUBAR_Y1))
     menubar["boundary_vertical_l1_max"] = _menubar_border_gradient(rgb, MENUBAR_Y1)
@@ -640,7 +692,13 @@ def analyze_framebuffer_image(
     cy0 = CENTER_Y0 if h >= DEFAULT_HEIGHT else int(round(h * (CENTER_Y0 / DEFAULT_HEIGHT)))
     cy1 = CENTER_Y1 if h >= DEFAULT_HEIGHT else int(round(h * (CENTER_Y1 / DEFAULT_HEIGHT)))
     center = _region_stats(rgb, cx0, cy0, cx1, cy1)
-    cascade = _region_stats(rgb, min(24, w // 4), min(40, h // 4), min(w, max(64, int(round(w * 0.54)))), min(h, max(96, int(round(h * 0.58)))))
+    cascade = _region_stats(
+        rgb,
+        min(24, w // 4),
+        min(40, h // 4),
+        min(w, max(64, int(round(w * 0.54)))),
+        min(h, max(96, int(round(h * 0.58)))),
+    )
     region_has_window = any(
         reg["dominant_color_pct"] <= 99.2
         and reg["luminance_stddev"] >= 6.0
@@ -650,7 +708,11 @@ def analyze_framebuffer_image(
 
     if non_black == 0 or unique_colors <= 1 and dom_rgb == (0, 0, 0):
         classification = "blank"
-    elif unique_colors == 1 or (center["dominant_color_pct"] > 99.8 and cascade["dominant_color_pct"] > 99.8 and menubar["unique_colors"] == 1):
+    elif unique_colors == 1 or (
+        center["dominant_color_pct"] > 99.8
+        and cascade["dominant_color_pct"] > 99.8
+        and menubar["unique_colors"] == 1
+    ):
         classification = "solid_fill"
     elif dom_rgb == (0, 0, 0) and (
         (100.0 * dom_cnt / max(1, total_pixels)) >= 90.0
@@ -689,9 +751,9 @@ def compute_cursor_frame_diff(
     after_im: Image.Image,
     channel_threshold: int = 6,
 ) -> dict[str, Any]:
-    """Computes pixel difference & bounding box between two consecutive frames."""
-    a = before_im.convert("RGB")
-    b = after_im.convert("RGB")
+    """Computes pixel difference & bounding box between two consecutive frames in Pillow C."""
+    a = before_im if before_im.mode == "RGB" else before_im.convert("RGB")
+    b = after_im if after_im.mode == "RGB" else after_im.convert("RGB")
     if a.size != b.size:
         return {
             "comparable": False,
@@ -705,38 +767,49 @@ def compute_cursor_frame_diff(
     raw_a = a.tobytes()
     raw_b = b.tobytes()
     total = w * h
+    sha_a = hashlib.sha256(raw_a).hexdigest()
+    if raw_a == raw_b or total == 0:
+        return {
+            "comparable": True,
+            "before_rgb_sha256": sha_a,
+            "after_rgb_sha256": sha_a,
+            "changed_pixels": 0,
+            "changed_pct": 0.0,
+            "max_channel_delta": 0,
+            "diff_bbox": None,
+            "diff_bbox_area": 0,
+            "cursor_moved_ok": False,
+        }
 
-    changed = 0
+    sha_b = hashlib.sha256(raw_b).hexdigest()
+    dr_im, dg_im, db_im = ImageChops.difference(a, b).split()
+    max_ch = ImageChops.lighter(ImageChops.lighter(dr_im, dg_im), db_im)
+    hist = max_ch.histogram()
+
     max_delta = 0
-    min_x, min_y = w, h
-    max_x, max_y = -1, -1
+    for idx in range(255, -1, -1):
+        if hist[idx]:
+            max_delta = idx
+            break
 
-    for p_idx in range(total):
-        off = p_idx * 3
-        dr = abs(raw_a[off] - raw_b[off])
-        dg = abs(raw_a[off + 1] - raw_b[off + 1])
-        db = abs(raw_a[off + 2] - raw_b[off + 2])
-        m = max(dr, dg, db)
-        if m > max_delta:
-            max_delta = m
-        if m >= channel_threshold:
-            changed += 1
-            y, x = divmod(p_idx, w)
-            if x < min_x:
-                min_x = x
-            if x > max_x:
-                max_x = x
-            if y < min_y:
-                min_y = y
-            if y > max_y:
-                max_y = y
+    thr = max(0, channel_threshold)
+    changed = sum(hist[thr:]) if thr <= 255 else 0
+    if changed > 0:
+        if thr <= 0:
+            bbox: list[int] | None = [0, 0, w, h]
+        else:
+            lut = [0] * thr + [255] * (256 - thr)
+            raw_bbox = max_ch.point(lut).getbbox()
+            bbox = list(raw_bbox) if raw_bbox is not None else None
+        bbox_area = ((bbox[2] - bbox[0]) * (bbox[3] - bbox[1])) if bbox is not None else 0
+    else:
+        bbox = None
+        bbox_area = 0
 
-    bbox = [min_x, min_y, max_x + 1, max_y + 1] if changed > 0 else None
-    bbox_area = ((max_x - min_x + 1) * (max_y - min_y + 1)) if changed > 0 else 0
     return {
         "comparable": True,
-        "before_rgb_sha256": hashlib.sha256(raw_a).hexdigest(),
-        "after_rgb_sha256": hashlib.sha256(raw_b).hexdigest(),
+        "before_rgb_sha256": sha_a,
+        "after_rgb_sha256": sha_b,
         "changed_pixels": changed,
         "changed_pct": round(100.0 * changed / max(1, total), 4),
         "max_channel_delta": max_delta,
@@ -835,7 +908,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument(
         "--qmp",
         type=Path,
-        help="Path to QEMU QMP Unix domain socket (e.g. /tmp/rxnu_qmp.sock)",
+        help="Path to QEMU QMP Unix domain socket (e.g. qmp.sock)",
     )
     src.add_argument(
         "--input-image",

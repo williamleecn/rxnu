@@ -506,8 +506,8 @@ fn test_map_jit_lazy_1gib_reservation_rwx_and_mprotect_region_raw() {
 
 #[test]
 fn test_pinned_second_chance_clock_lru_and_wave13_consts() {
-    assert_eq!(MAX_IMMUTABLE_RO_CACHE_FRAMES, 32_768);
-    assert_eq!(MAX_EAGER_PREFAULT_CACHED_PAGES, 64);
+    assert_eq!(MAX_IMMUTABLE_RO_CACHE_FRAMES, 98_304);
+    assert_eq!(MAX_EAGER_PREFAULT_CACHED_PAGES, 256);
     assert_eq!(FAULT_READAHEAD_CLUSTER_PAGES, 32);
 
     let pinned_cid = alloc_file_page_cache_id();
