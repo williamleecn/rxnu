@@ -142,6 +142,9 @@ impl RamFs {
                 }
             }
         }
+        if let Some(p) = self.resolve_apfs_oid_for_fsgetpath(objid) {
+            return Ok(p);
+        }
         Err(Errno::Enoent)
     }
 
@@ -159,6 +162,11 @@ impl RamFs {
             return Err(Errno::Einval);
         }
         let hfs_opt = self.hfs_root.lock().clone();
+        let apfs_opt = if hfs_opt.is_none() {
+            self.apfs_root.lock().clone()
+        } else {
+            None
+        };
         let whiteouts = self.hfs_whiteouts.lock();
         let mut hfs_not_found_vol_key: Option<usize> = None;
 
@@ -245,6 +253,14 @@ impl RamFs {
                     Err(_) => {}
                 }
             }
+        } else if let Some(ref apfs) = apfs_opt {
+            if !is_whiteout_path(&whiteouts, path) && is_overlay_free_canonical_hfs_candidate(map, path) {
+                if let Some(res) =
+                    Self::fast_resolve_apfs_root_with(apfs, map, &whiteouts, path, follow_leaf)
+                {
+                    return res;
+                }
+            }
         }
 
         let mut pending: Vec<String> = path
@@ -282,6 +298,8 @@ impl RamFs {
             } else if !cand.starts_with("/dev/") && !is_whiteout_path(&whiteouts, &cand) {
                 if let Some(ref hfs) = hfs_opt {
                     hfs.readlink(&cand).ok()
+                } else if let Some(ref apfs) = apfs_opt {
+                    Self::readlink_apfs_root_component_with(apfs, &cand)
                 } else {
                     None
                 }
@@ -344,7 +362,9 @@ impl RamFs {
         {
             return None;
         }
-        let hfs = self.hfs_root.lock().clone()?;
+        let Some(hfs) = self.hfs_root.lock().clone() else {
+            return self.lookup_apfs_root_fallback(norm_path);
+        };
         let vol_key = Arc::as_ptr(&hfs) as usize;
         if let Some(cached) = crate::dylib_cache::lookup_cached_hfs_entry(vol_key, norm_path) {
             return Some(cached);
@@ -396,7 +416,9 @@ impl RamFs {
         {
             return None;
         }
-        let hfs = self.hfs_root.lock().clone()?;
+        let Some(hfs) = self.hfs_root.lock().clone() else {
+            return self.stat_apfs_root_fallback(norm_path);
+        };
         let vol_key = Arc::as_ptr(&hfs) as usize;
         if let Some(mut cached_stat) =
             crate::dylib_cache::lookup_cached_hfs_stat(vol_key, norm_path)
@@ -438,6 +460,7 @@ impl RamFs {
             return;
         }
         let Some(hfs) = self.hfs_root.lock().clone() else {
+            self.merge_apfs_root_readdir(norm_dir, seen);
             return;
         };
         let Ok(entries) = hfs.readdir_arc(norm_dir) else {

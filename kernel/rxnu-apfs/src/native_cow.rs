@@ -566,6 +566,7 @@ impl NativeApfsVolume {
         self.nx_omap_tree_pbn = new_nx_omap_tree_pbn;
         self.vol_omap_tree_pbn = new_vol_omap_tree_pbn;
         self.root_tree_pbn = new_root_pbn;
+        self.invalidate_read_caches();
         self.apsb.pbn = new_apsb_pbn;
         self.apsb.xid = new_xid;
         self.apsb.omap_oid = new_vol_omap_pbn;

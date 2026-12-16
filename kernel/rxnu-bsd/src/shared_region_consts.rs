@@ -19,12 +19,18 @@ pub const VM_PROT_ZF: i32 = 0x10;
 pub const VM_PROT_SLIDE: i32 = 0x20;
 pub const VM_PROT_NOAUTH: i32 = 0x40;
 pub const VM_PROT_TRANSLATED_ALLOW_EXECUTE: i32 = 0x80;
+pub const VM_PROT_TPRO: i32 = 0x0200;
 pub const VM_PROT_SFM_EXTENSIONS_MASK: i32 =
-    VM_PROT_COW | VM_PROT_ZF | VM_PROT_SLIDE | VM_PROT_NOAUTH | VM_PROT_TRANSLATED_ALLOW_EXECUTE;
+    VM_PROT_COW | VM_PROT_ZF | VM_PROT_SLIDE | VM_PROT_NOAUTH | VM_PROT_TRANSLATED_ALLOW_EXECUTE | VM_PROT_TPRO;
+
+/// `dyld4` `mapSplitCacheSystemWide` sentinel `sf_fd == -1` for the read-only `DynamicRegion` config page.
+pub const SF_FD_DYNAMIC_CONFIG: i32 = -1;
 
 /// 16-byte `dyld_cache_header.magic` identifiers on `x86_64` / `x86_64h` (`Haswell`).
 pub const DYLD_CACHE_MAGIC_X86_64: &[u8; 16] = b"dyld_v1  x86_64\0";
 pub const DYLD_CACHE_MAGIC_X86_64H: &[u8; 16] = b"dyld_v1  x86_64h";
+/// Real macOS 15/26 `x86_64h` Haswell cache header magic (1 space + NUL terminator).
+pub const DYLD_CACHE_MAGIC_X86_64H_NUL: &[u8; 16] = b"dyld_v1 x86_64h\0";
 
 /// Minimum header size covering `magic[16]` through `uuid[16]` (`offset 80..96`) in `dyld_cache_header`.
 pub const DYLD_CACHE_HEADER_MIN_SIZE: usize = 96;
@@ -56,5 +62,6 @@ pub const SLIDE_V3_BOT43_MASK: u64 = 0x0000_07FF_FFFF_FFFF;
 /// Safety limits for `#536 shared_region_map_and_slide_2_np`.
 pub const MAX_SHARED_REGION_FILES: u32 = 16;
 pub const MAX_SHARED_REGION_MAPPINGS: u32 = 256;
-pub const MAX_SLIDE_INFO_BYTES: usize = 1024 * 1024;
+pub const MAX_SLIDE_INFO_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LEGACY_SLIDE_BYTES: usize = 65536;
+pub const MAX_DYNAMIC_CONFIG_BYTES: usize = 256 * 1024;

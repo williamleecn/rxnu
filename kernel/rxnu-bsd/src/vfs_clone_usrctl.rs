@@ -331,7 +331,7 @@ impl VfsCloneUsrctlSubsystem {
             return Ok(root);
         }
 
-        let has_hfs = proc.vfs.mounted_hfsplus_root().is_some();
+        let has_hfs = proc.vfs.has_mounted_disk_root();
         let mut queue = VecDeque::new();
         let mut visited_dirs = BTreeSet::new();
         queue.push_back(String::from("/"));

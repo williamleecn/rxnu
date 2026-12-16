@@ -179,6 +179,20 @@ impl RamFs {
             if let Ok(Some(val)) = hfs.get_xattr(&folded, attr_name, false) {
                 return Ok(val);
             }
+        } else if let Some(apfs) = self.mounted_apfs_root() {
+            let mut vg = apfs.vol.lock();
+            if attr_name == rxnu_apfs::APFS_RSRC_FORK_XATTR_NAME
+                && (options & XATTR_SHOWCOMPRESSION) == 0
+            {
+                if let Ok((_, info)) = vg.lookup_path(&folded, false) {
+                    if (info.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0 {
+                        return Err(Errno::Enoattr);
+                    }
+                }
+            }
+            if let Ok(val) = vg.get_xattr_nofollow(&folded, attr_name) {
+                return Ok(val);
+            }
         }
         Err(Errno::Enoattr)
     }
@@ -245,6 +259,20 @@ impl RamFs {
                     }
                 }
             }
+        } else if let Some(apfs) = self.mounted_apfs_root() {
+            let mut vg = apfs.vol.lock();
+            let is_comp = vg
+                .lookup_path(&folded, false)
+                .map_or(false, |(_, i)| (i.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0);
+            if let Ok(apfs_list) = vg.list_xattrs_nofollow(&folded) {
+                for n in apfs_list {
+                    let hide_rsrc =
+                        is_comp && n == rxnu_apfs::APFS_RSRC_FORK_XATTR_NAME && !show_comp;
+                    if (n != DECMPFS_XATTR_NAME || show_comp) && !hide_rsrc {
+                        names.insert(n);
+                    }
+                }
+            }
         }
         if let Some(per_file) = self.xattr_overlay.lock().get(&folded) {
             for (k, v_opt) in per_file {
@@ -284,6 +312,22 @@ impl RamFs {
                 files: total_files.max(1024),
                 ffree: 32_768,
                 fsid0: 0x0100_0002,
+                flags: DARWIN_MNT_LOCAL | DARWIN_MNT_ROOTFS | DARWIN_MNT_JOURNALED,
+            });
+        } else if let Some(apfs) = self.mounted_apfs_root() {
+            let total_files = apfs.num_files.saturating_add(apfs.num_directories);
+            list.push(VfsMountStatEntry {
+                fstype_id: 0x1A,
+                fssubtype: 1, // Case-insensitive APFS
+                fstype_name: b"apfs",
+                mnton: String::from("/"),
+                mntfrom: String::from("/dev/disk0s1"),
+                bsize: apfs.block_size,
+                blocks: apfs.total_blocks.max(16),
+                bfree: apfs.free_blocks,
+                files: total_files.max(1024),
+                ffree: 32_768,
+                fsid0: 0x0100_0001,
                 flags: DARWIN_MNT_LOCAL | DARWIN_MNT_ROOTFS | DARWIN_MNT_JOURNALED,
             });
         } else {

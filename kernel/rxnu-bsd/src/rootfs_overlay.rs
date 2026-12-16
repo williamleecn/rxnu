@@ -271,6 +271,17 @@ pub fn apply_rxnu_overlay_partition(
                             }
                         }
                     }
+                } else if let Some(apfs) = vfs.mounted_apfs_root() {
+                    let entries_opt = apfs.vol.lock().readdir_entries(path).ok();
+                    if let Some(entries) = entries_opt {
+                        for ent in entries.iter() {
+                            if !keep.contains(ent.name.as_str()) {
+                                let child = format!("{}/{}", path.trim_end_matches('/'), ent.name);
+                                let _ = vfs.unlink(&child);
+                                stats.pruned_entries += 1;
+                            }
+                        }
+                    }
                 }
             }
             ENTRY_KIND_DIR => {

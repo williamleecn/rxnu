@@ -32,7 +32,9 @@ use rxnu_mach::KernReturn;
 use rxnu_net::NetStack;
 
 mod apfs_mount;
+mod apfs_root_mount;
 mod apfs_rw_mount;
+pub use apfs_root_mount::MountedApfsRoot;
 pub mod consts;
 mod fat32_mount;
 mod hfsplus_mount;
@@ -162,6 +164,7 @@ pub struct RamFs {
     fat32_mounts: IrqSpinLock<Vec<(String, Arc<Fat32Volume>)>>,
     apfs_data_rw: IrqSpinLock<Option<Arc<MountedRwApfsDataVolume>>>,
     hfs_root: IrqSpinLock<Option<Arc<HfsPlusVolume>>>,
+    apfs_root: IrqSpinLock<Option<Arc<MountedApfsRoot>>>,
     hfs_whiteouts: IrqSpinLock<BTreeSet<String>>,
     posix_shm: IrqSpinLock<BTreeMap<String, Arc<PosixShmObject>>>,
     #[allow(clippy::type_complexity)]
@@ -299,6 +302,7 @@ impl RamFs {
             fat32_mounts: IrqSpinLock::new(Vec::new()),
             apfs_data_rw: IrqSpinLock::new(None),
             hfs_root: IrqSpinLock::new(None),
+            apfs_root: IrqSpinLock::new(None),
             hfs_whiteouts: IrqSpinLock::new(BTreeSet::new()),
             posix_shm: IrqSpinLock::new(BTreeMap::new()),
             xattr_overlay: IrqSpinLock::new(BTreeMap::new()),

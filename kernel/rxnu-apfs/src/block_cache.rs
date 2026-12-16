@@ -67,6 +67,18 @@ impl StreamingBlockCache {
         self.block_size
     }
 
+    /// Resize the bounded metadata block LRU cache capacity (clamped to `>= 16`).
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(16);
+        while self.entries.len() > self.capacity {
+            if let Some((&oldest_pbn, _)) = self.entries.iter().min_by_key(|(_, (ts, _))| *ts) {
+                self.entries.remove(&oldest_pbn);
+            } else {
+                break;
+            }
+        }
+    }
+
     #[inline]
     pub fn partition_start_lba(&self) -> u64 {
         self.partition_start_lba
@@ -162,6 +174,43 @@ impl StreamingBlockCache {
         self.device
             .read_sectors(lba, out)
             .map_err(|_| ApfsError::IoError)
+    }
+
+    /// Batch-read `n` contiguous full APFS blocks (`out.len() == n * block_size`) directly from
+    /// the device in `<= 64 KiB` DMA chunks, overlaying any dirty/cached blocks for coherency.
+    pub fn read_blocks_uncached(&self, start_pbn: u64, out: &mut [u8]) -> Result<(), ApfsError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        if self.block_size == 0 || (out.len() % self.block_size) != 0 {
+            return Err(ApfsError::InvalidImageSize);
+        }
+        let total_blocks = out.len() / self.block_size;
+        const MAX_BATCH_BLOCKS: usize = 16; // 64 KiB (128 sectors) per AHCI DMA request
+        let mut done = 0usize;
+        while done < total_blocks {
+            let take = (total_blocks - done).min(MAX_BATCH_BLOCKS);
+            let cur_pbn = start_pbn
+                .checked_add(done as u64)
+                .ok_or(ApfsError::InvalidImageSize)?;
+            let lba = self.pbn_to_lba(cur_pbn)?;
+            let byte_start = done * self.block_size;
+            let byte_end = byte_start + take * self.block_size;
+            self.device
+                .read_sectors(lba, &mut out[byte_start..byte_end])
+                .map_err(|_| ApfsError::IoError)?;
+            if !self.entries.is_empty() {
+                for b in 0..take {
+                    let pbn = cur_pbn + b as u64;
+                    if let Some((_, cached)) = self.entries.get(&pbn) {
+                        let dst_off = byte_start + b * self.block_size;
+                        out[dst_off..dst_off + self.block_size].copy_from_slice(cached);
+                    }
+                }
+            }
+            done += take;
+        }
+        Ok(())
     }
 
     /// Write a single physical APFS block synchronously to the backing device and update cache.

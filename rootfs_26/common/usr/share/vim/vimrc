@@ -1,0 +1,23 @@
+" System-wide Vim configuration for RXNU rebuilt BaseSystem_15.2 rootfs
+set modelines=0
+
+set nocompatible
+set backspace=indent,eol,start
+set showmode
+set ruler
+set showcmd
+set wildmenu
+set autoindent
+set incsearch
+set history=200
+set ttimeout
+set ttimeoutlen=50
+
+" Enable syntax highlighting automatically when full runtime files are bundled
+if has("syntax") && filereadable($VIMRUNTIME . "/syntax/syntax.vim")
+  syntax enable
+endif
+
+" Avoid leaving backup files when editing system temporary files
+au BufWrite /private/tmp/crontab.* set nowritebackup nobackup
+au BufWrite /private/etc/pw.* set nowritebackup nobackup

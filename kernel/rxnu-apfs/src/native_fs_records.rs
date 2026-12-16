@@ -376,7 +376,15 @@ impl FsInodeVal {
     }
 
     #[inline]
+    pub fn is_compressed(&self) -> bool {
+        (self.bsd_flags & APFS_UF_COMPRESSED) != 0
+    }
+
+    #[inline]
     pub fn file_size(&self) -> u64 {
+        if self.is_compressed() && self.uncompressed_size > 0 {
+            return self.uncompressed_size;
+        }
         self.dstream.map(|d| d.size).unwrap_or(0)
     }
 

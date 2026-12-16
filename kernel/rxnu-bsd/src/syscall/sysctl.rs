@@ -11,6 +11,8 @@ static SYSCTL_INITPROC_SPAWNED: AtomicI32 = AtomicI32::new(0);
 static SYSCTL_OSVARIANT_STATUS: AtomicU64 = AtomicU64::new(0);
 static SYSCTL_SINGLE_USER_MODE: AtomicI32 = AtomicI32::new(0);
 static SYSCTL_MINIMAL_BOOT: AtomicI32 = AtomicI32::new(0);
+static SYSCTL_HW_MEMPATH: rxnu_hal::sync::IrqSpinLock<Vec<u8>> =
+    rxnu_hal::sync::IrqSpinLock::new(Vec::new());
 
 pub fn set_launchd_single_user_mode(enabled: bool) {
     SYSCTL_SINGLE_USER_MODE.store(i32::from(enabled), Ordering::Release);
@@ -210,6 +212,7 @@ pub(super) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
         "hw.osenvironment" => Some(&[1, 107]),
         "hw.ephemeral_storage" => Some(&[1, 106]),
         "hw.use_kernelmanagerd" => Some(&[6, 113]),
+        "hw.mempath" => Some(&[6, 114]),
         "kern.smp_per_cpu_dispatches" => Some(&[1, 124]),
         "kern.smp_per_cpu_syscalls" => Some(&[1, 125]),
         "kern.smp_per_cpu_ticks" => Some(&[1, 126]),
@@ -393,7 +396,20 @@ pub(super) fn apply_sysctl_write_if_any(
     newp: u64,
     newlen: usize,
 ) {
-    if newp == 0 || newlen < 4 || mib.len() < 2 {
+    if newp == 0 || newlen == 0 || mib.len() < 2 {
+        return;
+    }
+    if (mib[0], mib[1]) == (6, 114) {
+        let take = newlen.min(1024);
+        if let Ok(mut raw) = proc.task.vm.lock().read_user_bytes(newp, take) {
+            if !raw.ends_with(&[0]) {
+                raw.push(0);
+            }
+            *SYSCTL_HW_MEMPATH.lock() = raw;
+        }
+        return;
+    }
+    if newlen < 4 {
         return;
     }
     if (mib[0], mib[1]) == (1, 209)
@@ -786,6 +802,14 @@ pub(super) fn evaluate_sysctl_mib(
         (6, 111) => Ok((b"Mac\0".to_vec(), false)),
         (6, 112) => Ok((1_000_000_000u64.to_le_bytes().to_vec(), true)),
         (6, 113) => Ok((0u32.to_le_bytes().to_vec(), true)),
+        (6, 114) => {
+            let g = SYSCTL_HW_MEMPATH.lock();
+            if g.is_empty() {
+                Ok((b"\0".to_vec(), false))
+            } else {
+                Ok((g.clone(), false))
+            }
+        }
         (7, _) | (9, _) => super::sysctl_phase25::try_evaluate_wave13_sysctl_mib(mib)
             .unwrap_or(Err(Errno::Enoent)),
         _ => Err(Errno::Enoent),

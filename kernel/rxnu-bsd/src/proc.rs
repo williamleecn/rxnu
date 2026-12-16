@@ -475,7 +475,7 @@ impl BsdProcess {
         };
         let verified_cs = crate::codesign::MachOCodeSignature::verify_page0_and_extract(
             &sig_target_src,
-            self.vfs.mounted_hfsplus_root().is_some(),
+            self.vfs.has_mounted_disk_root(),
         )?;
         crate::sandbox::check_and_transition_on_exec(self, exec_path)?;
         crate::sandbox::register_sandbox_pid_signing_id(self.pid, &verified_cs.identity);
@@ -550,7 +550,7 @@ impl BsdProcess {
         let parsed_exe = parse_macho64_from_source(&exe_source)?;
         *self.code_sig.lock() = crate::codesign::MachOCodeSignature::verify_page0_and_extract(
             &raw_exe_source,
-            self.vfs.mounted_hfsplus_root().is_some(),
+            self.vfs.has_mounted_disk_root(),
         )?;
         let exec_signing_id = self.code_sig.lock().identity.clone();
         crate::sandbox::register_sandbox_pid_signing_id(self.pid, &exec_signing_id);

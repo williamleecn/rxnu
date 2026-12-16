@@ -387,6 +387,7 @@ impl RamFs {
             let dirs = self
                 .mounted_hfsplus_root()
                 .map(|h| h.folder_count())
+                .or_else(|| self.mounted_apfs_root().map(|a| a.num_directories as u32))
                 .unwrap_or(256);
             b.push_u32(1, ATTR_VOL_DIRCOUNT, dirs);
         }

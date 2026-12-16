@@ -132,7 +132,7 @@ impl RamFs {
         }
         let old_prefix = format!("{}/", old_norm);
         let new_prefix = format!("{}/", new_norm);
-        let has_hfs = self.hfs_root.lock().is_some();
+        let has_hfs = self.has_mounted_disk_root();
         let (overwrote, moved_pairs, root_file_payload, root_symlink_target) = {
             let mut g = self.files.lock();
             if !g.contains_key(old_norm) {

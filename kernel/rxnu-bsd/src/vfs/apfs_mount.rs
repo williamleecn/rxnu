@@ -563,9 +563,10 @@ impl RamFs {
         }
         let overwrote = g.contains_key(&new_norm);
         let removed = g.remove(&old_norm).ok_or(Errno::Enoent)?;
+        let has_disk_root = self.has_mounted_disk_root();
         {
             let mut wo = self.hfs_whiteouts.lock();
-            if self.hfs_root.lock().is_some() {
+            if has_disk_root {
                 wo.insert(old_norm.clone());
             }
             wo.remove(&new_norm);

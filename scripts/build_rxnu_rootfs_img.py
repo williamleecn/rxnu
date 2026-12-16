@@ -41,6 +41,10 @@ APPLE_HFSPLUS_TYPE_GUID = bytes([
     0x00, 0x53, 0x46, 0x48, 0x00, 0x00, 0xAA, 0x11,
     0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
 ])
+APPLE_APFS_TYPE_GUID = bytes([
+    0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11,
+    0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+])
 RXNU_OVERLAY_TYPE_GUID = bytes([
     0x55, 0x4E, 0x58, 0x52, 0x56, 0x4F, 0x59, 0x4C,
     0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
@@ -385,7 +389,7 @@ def inject_rxnuovl1_into_gpt_image(
         raw_entries = bytearray(f.read(array_bytes_len))
 
         # Keep all existing non-overlay partitions and find highest used LBA
-        hfs_found = False
+        root_found = False
         max_used_lba = first_usable - 1
         free_slot_idx: Optional[int] = None
 
@@ -401,14 +405,14 @@ def inject_rxnuovl1_into_gpt_image(
                 if free_slot_idx is None:
                     free_slot_idx = idx
                 continue
-            if tguid == APPLE_HFSPLUS_TYPE_GUID:
-                hfs_found = True
+            if tguid in (APPLE_HFSPLUS_TYPE_GUID, APPLE_APFS_TYPE_GUID):
+                root_found = True
             _, part_last_lba = struct.unpack_from("<QQ", raw_entries, base + 32)
             if part_last_lba > max_used_lba:
                 max_used_lba = part_last_lba
 
-        if not hfs_found:
-            raise RuntimeError(f"{img_path}: no Apple HFS+ partition found in GPT")
+        if not root_found:
+            raise RuntimeError(f"{img_path}: no Apple HFS+ or Apple APFS partition found in GPT")
         if free_slot_idx is None:
             raise RuntimeError(f"{img_path}: no free GPT partition entry slot")
 
@@ -524,6 +528,7 @@ def verify_rxnu_rootfs_image(img_path: Path) -> Dict[str, int]:
             raise RuntimeError("Backup GPT Header CRC32 mismatch")
 
         hfs_span = None
+        apfs_span = None
         ovl_span = None
         for idx in range(num_entries):
             base = idx * entry_size
@@ -531,21 +536,46 @@ def verify_rxnu_rootfs_image(img_path: Path) -> Dict[str, int]:
             fl, ll = struct.unpack_from("<QQ", raw_entries, base + 32)
             if tguid == APPLE_HFSPLUS_TYPE_GUID:
                 hfs_span = (fl, ll)
+            elif tguid == APPLE_APFS_TYPE_GUID:
+                apfs_span = (fl, ll)
             elif tguid == RXNU_OVERLAY_TYPE_GUID:
                 ovl_span = (fl, ll)
 
-        if hfs_span is None:
-            raise RuntimeError("Missing Apple HFS+ partition")
+        if hfs_span is None and apfs_span is None:
+            raise RuntimeError("Missing Apple HFS+ or Apple APFS partition")
         if ovl_span is None:
             raise RuntimeError("Missing RXNUOVL1 overlay partition")
 
-        # Verify HFS+ volume header
-        f.seek(hfs_span[0] * SECTOR_SIZE + 1024)
-        vh = f.read(512)
-        sig, ver = struct.unpack_from(">HH", vh, 0)
-        if not ((sig == 0x482B and ver == 4) or (sig == 0x4858 and ver == 5)):
-            raise RuntimeError(f"Invalid HFS+ volume header sig=0x{sig:04x} ver={ver}")
-        hfs_files, hfs_folders = struct.unpack_from(">II", vh, 32)
+        fs_type = "HFS+"
+        root_sectors = 0
+        hfs_files = 0
+        hfs_folders = 0
+        apfs_blocks = 0
+        apfs_volumes = 0
+        if hfs_span is not None:
+            root_sectors = hfs_span[1] - hfs_span[0] + 1
+            f.seek(hfs_span[0] * SECTOR_SIZE + 1024)
+            vh = f.read(512)
+            sig, ver = struct.unpack_from(">HH", vh, 0)
+            if not ((sig == 0x482B and ver == 4) or (sig == 0x4858 and ver == 5)):
+                raise RuntimeError(f"Invalid HFS+ volume header sig=0x{sig:04x} ver={ver}")
+            hfs_files, hfs_folders = struct.unpack_from(">II", vh, 32)
+        else:
+            assert apfs_span is not None
+            fs_type = "APFS"
+            root_sectors = apfs_span[1] - apfs_span[0] + 1
+            f.seek(apfs_span[0] * SECTOR_SIZE)
+            nxsb = f.read(4096)
+            if len(nxsb) < 4096 or nxsb[32:36] != b"NXSB":
+                raise RuntimeError(f"Invalid APFS container superblock magic={nxsb[32:36]!r}")
+            blk_sz, blk_cnt = struct.unpack_from("<IQ", nxsb, 36)
+            if blk_sz != 4096 or blk_cnt == 0:
+                raise RuntimeError(f"Invalid APFS NXSB block_size={blk_sz} block_count={blk_cnt}")
+            apfs_blocks = blk_cnt
+            max_fs = min(struct.unpack_from("<I", nxsb, 180)[0], 100)
+            apfs_volumes = sum(
+                1 for x in struct.unpack_from(f"<{max_fs}Q", nxsb, 184) if x != 0
+            )
 
         # Verify RXNUOVL1 superblock & table FNV-1a64
         f.seek(ovl_span[0] * SECTOR_SIZE)
@@ -561,10 +591,14 @@ def verify_rxnu_rootfs_image(img_path: Path) -> Dict[str, int]:
             raise RuntimeError("RXNUOVL1 entry table FNV-1a64 mismatch")
 
     return {
+        "fs_type": fs_type,
         "total_sectors": total_sectors,
-        "hfs_sectors": hfs_span[1] - hfs_span[0] + 1,
+        "root_sectors": root_sectors,
+        "hfs_sectors": root_sectors if fs_type == "HFS+" else 0,
         "hfs_files": hfs_files,
         "hfs_folders": hfs_folders,
+        "apfs_blocks": apfs_blocks,
+        "apfs_volumes": apfs_volumes,
         "ovl_first_lba": ovl_span[0],
         "ovl_sectors": ovl_total_sec,
         "ovl_entries": entry_cnt,
@@ -635,6 +669,41 @@ def parse_args() -> argparse.Namespace:
     return ap.parse_args()
 
 
+def format_fs_summary(info: Dict[str, object]) -> str:
+    if info["fs_type"] == "APFS":
+        return f"APFS={info['apfs_blocks']} blocks/{info['apfs_volumes']} vols"
+    return f"HFS+={info['hfs_files']} files/{info['hfs_folders']} folders"
+
+
+def extract_dmg_to_raw(dmg_path: Path, dst_path: Path) -> None:
+    """Extracts either a raw UDRO UDIF DMG (e.g. BaseSystem_26.7.3) or a compressed UDIF DMG."""
+    sz = dmg_path.stat().st_size
+    with open(dmg_path, "rb") as f:
+        head = f.read(1024)
+        is_raw_gpt = (
+            len(head) >= 1024
+            and head[510] == 0x55
+            and head[511] == 0xAA
+            and head[446 + 4] == 0xEE
+            and head[512:520] == b"EFI PART"
+        )
+        if is_raw_gpt and sz > 1024:
+            # Determine exact GPT raw byte length from BackupLBA + 1 (excludes trailing UDIF koly/plist)
+            _, bak_lba = struct.unpack_from("<QQ", head, 512 + 24)
+            raw_bytes = min(sz, (bak_lba + 1) * SECTOR_SIZE)
+            f.seek(0)
+            with open(dst_path, "wb") as out:
+                rem = raw_bytes
+                while rem > 0:
+                    chunk = f.read(min(rem, 8 * 1024 * 1024))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    rem -= len(chunk)
+            return
+    extract_basesystem_hfs.extract_udif_to_sparse_raw(str(dmg_path), str(dst_path))
+
+
 def main() -> None:
     args = parse_args()
 
@@ -643,7 +712,7 @@ def main() -> None:
         print(
             f"[build_rxnu_rootfs_img] VALID '{args.verify_only}': "
             f"{(info['total_sectors'] * SECTOR_SIZE) / (1024 ** 3):.2f} GiB, "
-            f"HFS+={info['hfs_files']} files/{info['hfs_folders']} folders, "
+            f"{format_fs_summary(info)}, "
             f"RXNUOVL1={info['ovl_entries']} entries ({(info['ovl_sectors'] * SECTOR_SIZE) / (1024 ** 2):.2f} MiB @ LBA {info['ovl_first_lba']})"
         )
         return
@@ -697,7 +766,7 @@ def main() -> None:
                 raise FileNotFoundError(f"Base DMG not found: {args.base_dmg}")
             base_label = args.base_dmg.name
             print(f"[build_rxnu_rootfs_img] Extracting '{args.base_dmg}' -> '{tmp_img.name}'...")
-            extract_basesystem_hfs.extract_udif_to_sparse_raw(str(args.base_dmg), str(tmp_img))
+            extract_dmg_to_raw(args.base_dmg, tmp_img)
         else:
             if not args.base_img.is_file():
                 raise FileNotFoundError(f"Base image not found: {args.base_img}")
@@ -714,7 +783,7 @@ def main() -> None:
         print(
             f"[build_rxnu_rootfs_img] READY '{out_path}': "
             f"{(info['total_sectors'] * SECTOR_SIZE) / (1024 ** 3):.2f} GiB "
-            f"(HFS+={info['hfs_files']} files/{info['hfs_folders']} folders, "
+            f"({format_fs_summary(info)}, "
             f"RXNUOVL1={info['ovl_entries']} entries / {(info['ovl_sectors'] * SECTOR_SIZE) / (1024 ** 2):.2f} MiB @ LBA {info['ovl_first_lba']}, "
             f"eager={counts['eager_files']}, lazy={counts['lazy_files']}, dirs={counts['dirs']}, whiteouts={counts['whiteouts']})"
         )

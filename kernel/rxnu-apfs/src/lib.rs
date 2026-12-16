@@ -26,6 +26,7 @@ use rxnu_storage::BlockDevice;
 pub mod block_cache;
 pub mod consts;
 mod cow_ops;
+pub mod decmpfs;
 pub mod hash;
 pub mod native_btree;
 mod native_btree_build;
@@ -46,7 +47,10 @@ pub use native_fs_records::{
 pub use native_spaceman::{
     format_native_apfs_container, is_native_apfs_block0, NativeSpaceman, NxSuperblock,
 };
-pub use native_volume::{NativeApfsContainer, NativeApfsVolume, NativeApfsVolumeInfo, NativeApsb};
+pub use native_volume::{
+    ApfsDirEntry, ApfsNodeInfo, ApfsNodeKind, NativeApfsContainer, NativeApfsVolume,
+    NativeApfsVolumeInfo, NativeApsb,
+};
 pub use streaming_builder::{ApfsImageBuilder, ApfsStreamingVolume};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

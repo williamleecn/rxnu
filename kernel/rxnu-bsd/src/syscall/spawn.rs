@@ -332,26 +332,66 @@ impl XnuSyscallRouter {
                     proc.shared_region.lock().check_np(&mut vm, frame.arg0_rdi)?;
                     return Ok(0);
                 }
-                if is_native || proc.vfs.mounted_hfsplus_root().is_some() {
+                let use_global_apfs_sr = proc.vfs.mounted_apfs_root().is_some();
+                if !use_global_apfs_sr
+                    && (is_native || proc.vfs.mounted_hfsplus_root().is_some())
+                {
+                    return Err(Errno::Einval);
+                }
+                let global_sr = proc.vfs.shared_region_state.lock().clone();
+                if global_sr.mapped_start_address.is_none() {
                     return Err(Errno::Einval);
                 }
                 let mut vm = proc.task.vm.lock();
-                proc.vfs
-                    .shared_region_state
-                    .lock()
-                    .check_np(&mut vm, frame.arg0_rdi)?;
-                if vm.is_isolated_cr3() {
+                if let Some(ref bundle) = global_sr.bundle {
+                    crate::shared_region::attach_lazy_shared_region_bundle(&mut vm, bundle)?;
+                } else if vm.is_isolated_cr3() {
                     let sr_pages = proc.vfs.shared_region_vm.lock().export_physical_mappings();
                     vm.mirror_shared_phys_mappings(&sr_pages)
                         .map_err(Errno::from_kern_return)?;
                 }
+                global_sr.check_np(&mut vm, frame.arg0_rdi)?;
+                *proc.shared_region.lock() = global_sr;
                 Ok(0)
             }
 
             SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP => {
                 let fds = proc.fds.lock();
                 let mut caller_vm = proc.task.vm.lock();
-                if is_native || proc.vfs.mounted_hfsplus_root().is_some() {
+                let use_global_apfs_sr = proc.vfs.mounted_apfs_root().is_some();
+                if use_global_apfs_sr {
+                    let existing = proc.vfs.shared_region_state.lock().clone();
+                    if let Some(ref bundle) = existing.bundle {
+                        crate::shared_region::attach_lazy_shared_region_bundle(
+                            &mut caller_vm,
+                            bundle,
+                        )?;
+                        *proc.shared_region.lock() = existing;
+                        return Ok(0);
+                    }
+                    let bundle = crate::shared_region::SharedRegionState::build_lazy_bundle(
+                        &mut caller_vm,
+                        &fds,
+                        frame.arg0_rdi as u32,
+                        frame.arg1_rsi,
+                        frame.arg2_rdx as u32,
+                        frame.arg3_r10,
+                        Some(&proc.vfs.shared_region_telemetry),
+                    )?;
+                    let installed_sr = {
+                        let mut sr_state = proc.vfs.shared_region_state.lock();
+                        if let Some(ref winner) = sr_state.bundle {
+                            crate::shared_region::attach_lazy_shared_region_bundle(
+                                &mut caller_vm,
+                                winner,
+                            )?;
+                        } else {
+                            sr_state.install_bundle_into(&mut caller_vm, bundle)?;
+                        }
+                        sr_state.clone()
+                    };
+                    *proc.shared_region.lock() = installed_sr;
+                } else if is_native || proc.vfs.mounted_hfsplus_root().is_some() {
                     proc.shared_region.lock().map_and_slide_2_np_direct(
                         &mut caller_vm,
                         &fds,
@@ -362,11 +402,8 @@ impl XnuSyscallRouter {
                         Some(&proc.vfs.shared_region_telemetry),
                     )?;
                 } else {
-                    let mut sr_vm = proc.vfs.shared_region_vm.lock();
-                    let mut sr_state = proc.vfs.shared_region_state.lock();
-                    sr_state.map_and_slide_2_np_into_with_telemetry(
+                    let bundle = crate::shared_region::SharedRegionState::build_lazy_bundle(
                         &mut caller_vm,
-                        &mut sr_vm,
                         &fds,
                         frame.arg0_rdi as u32,
                         frame.arg1_rsi,
@@ -374,13 +411,18 @@ impl XnuSyscallRouter {
                         frame.arg3_r10,
                         Some(&proc.vfs.shared_region_telemetry),
                     )?;
-                    *proc.shared_region.lock() = *sr_state;
-                    if caller_vm.is_isolated_cr3() {
-                        let sr_pages = sr_vm.export_physical_mappings();
-                        caller_vm
-                            .mirror_shared_phys_mappings(&sr_pages)
-                            .map_err(Errno::from_kern_return)?;
+                    let mut sr_vm = proc.vfs.shared_region_vm.lock();
+                    let mut sr_state = proc.vfs.shared_region_state.lock();
+                    if sr_state.mapped_start_address.is_none() {
+                        sr_state.install_bundle_into(&mut sr_vm, Arc::clone(&bundle))?;
                     }
+                    if let Some(ref active_bundle) = sr_state.bundle {
+                        crate::shared_region::attach_lazy_shared_region_bundle(
+                            &mut caller_vm,
+                            active_bundle,
+                        )?;
+                    }
+                    *proc.shared_region.lock() = sr_state.clone();
                 }
                 Ok(0)
             }

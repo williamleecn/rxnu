@@ -147,6 +147,30 @@ pub struct NativeApfsVolumeInfo {
     pub sealed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApfsNodeKind {
+    Directory,
+    Symlink { target: String },
+    RegularFile { is_compressed: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApfsNodeInfo {
+    pub oid: u64,
+    pub mode: u16,
+    pub size: u64,
+    pub mtime_unix: i64,
+    pub bsd_flags: u32,
+    pub kind: ApfsNodeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApfsDirEntry {
+    pub name: String,
+    pub oid: u64,
+    pub dtype: u8,
+}
+
 // ---------------------------------------------------------------------------
 // Multi-Volume Native APFS Container Inspector
 // ---------------------------------------------------------------------------
@@ -236,6 +260,18 @@ impl NativeApfsContainer {
         NativeApfsVolume::from_container_parts(self.cache, self.ckpt, self.nx_omap_tree_pbn, fs_oid)
     }
 
+    /// Open first volume matching `role`, falling back to volume index `0` if none matches.
+    pub fn open_volume_by_role_or_first(mut self, role: u16) -> Result<NativeApfsVolume, ApfsError> {
+        let vols = self.list_volumes()?;
+        let fs_oid = vols
+            .iter()
+            .find(|v| v.role == role)
+            .or_else(|| vols.first())
+            .map(|v| v.fs_oid)
+            .ok_or(ApfsError::NotFound)?;
+        NativeApfsVolume::from_container_parts(self.cache, self.ckpt, self.nx_omap_tree_pbn, fs_oid)
+    }
+
     /// Open first volume matching `volname`.
     pub fn open_volume_by_name(mut self, name: &str) -> Result<NativeApfsVolume, ApfsError> {
         let vols = self.list_volumes()?;
@@ -264,6 +300,10 @@ pub struct NativeApfsVolume {
     pub(crate) case_insensitive: bool,
     pub(crate) cow_commits: u64,
     pub(crate) reclaimed_blocks: u64,
+    pub(crate) decmpfs_cache: crate::decmpfs::ApfsDecmpfsCache,
+    pub(crate) extent_cache: BTreeMap<u64, Arc<[FsFileExtent]>>,
+    pub(crate) path_cache: BTreeMap<(bool, String), Option<(String, ApfsNodeInfo)>>,
+    pub(crate) dir_cache: BTreeMap<u64, Arc<[ApfsDirEntry]>>,
 }
 
 impl NativeApfsVolume {
@@ -346,6 +386,10 @@ impl NativeApfsVolume {
             case_insensitive,
             cow_commits: 0,
             reclaimed_blocks: 0,
+            decmpfs_cache: crate::decmpfs::ApfsDecmpfsCache::new(),
+            extent_cache: BTreeMap::new(),
+            path_cache: BTreeMap::new(),
+            dir_cache: BTreeMap::new(),
         })
     }
 
@@ -416,6 +460,19 @@ impl NativeApfsVolume {
     #[inline]
     pub fn cached_block_count(&self) -> usize {
         self.cache.cached_block_count()
+    }
+
+    /// Resize the bounded metadata block LRU cache (e.g. `2048` blocks = `8 MiB` for root volumes).
+    pub fn set_cache_capacity(&mut self, capacity: usize) {
+        self.cache.set_capacity(capacity);
+    }
+
+    /// Invalidates all derived read/metadata/decompression caches after a CoW tree mutation.
+    pub fn invalidate_read_caches(&mut self) {
+        self.decmpfs_cache.clear();
+        self.extent_cache.clear();
+        self.path_cache.clear();
+        self.dir_cache.clear();
     }
 
     #[inline]
@@ -541,11 +598,23 @@ impl NativeApfsVolume {
         Ok(trim_nul_utf8(&raw))
     }
 
+    /// Resolve an absolute or relative POSIX path to `(canonical_path, inode_oid)`.
+    /// Follows intermediate symlinks automatically; follows the final component's
+    /// symlink iff `follow_final` is `true`.
+    pub fn resolve_path_with_canon(
+        &mut self,
+        path: &str,
+        follow_final: bool,
+    ) -> Result<(String, u64), ApfsError> {
+        self.resolve_path_oid_depth(path, follow_final, 0)
+    }
+
     /// Resolve an absolute or relative POSIX path to its inode OID.
     /// Follows intermediate symlinks automatically; follows the final component's
     /// symlink iff `follow_final` is `true`.
     pub fn resolve_path_oid(&mut self, path: &str, follow_final: bool) -> Result<u64, ApfsError> {
         self.resolve_path_oid_depth(path, follow_final, 0)
+            .map(|(_, oid)| oid)
     }
 
     fn resolve_path_oid_depth(
@@ -553,7 +622,7 @@ impl NativeApfsVolume {
         path: &str,
         follow_final: bool,
         depth: usize,
-    ) -> Result<u64, ApfsError> {
+    ) -> Result<(String, u64), ApfsError> {
         if depth > 40 {
             return Err(ApfsError::InvalidPath);
         }
@@ -562,7 +631,7 @@ impl NativeApfsVolume {
             .filter(|s| !s.is_empty() && *s != ".")
             .collect();
         if parts.is_empty() {
-            return Ok(APFS_ROOT_DIR_OID);
+            return Ok((String::from("/"), APFS_ROOT_DIR_OID));
         }
         let mut cur_oid = APFS_ROOT_DIR_OID;
         let mut resolved_stack: Vec<String> = Vec::new();
@@ -604,10 +673,143 @@ impl NativeApfsVolume {
                 }
                 return self.resolve_path_oid_depth(&next_path, follow_final, depth + 1);
             }
-            resolved_stack.push(String::from(comp));
+            resolved_stack.push(drec.name);
             cur_oid = drec.file_id;
         }
-        Ok(cur_oid)
+        let canon = if resolved_stack.is_empty() {
+            String::from("/")
+        } else {
+            let mut p = String::new();
+            for s in &resolved_stack {
+                p.push('/');
+                p.push_str(s);
+            }
+            p
+        };
+        Ok((canon, cur_oid))
+    }
+
+    /// Cached lazy path lookup returning `(canonical_path, ApfsNodeInfo)` for VFS mounts.
+    /// Caches both positive and `NotFound` results up to `PATH_CACHE_CAPACITY`.
+    pub fn lookup_path(
+        &mut self,
+        path: &str,
+        follow_leaf: bool,
+    ) -> Result<(String, ApfsNodeInfo), ApfsError> {
+        let key = (follow_leaf, String::from(path));
+        if let Some(cached) = self.path_cache.get(&key) {
+            return cached.clone().ok_or(ApfsError::NotFound);
+        }
+        let resolved = match self.resolve_path_with_canon(path, follow_leaf) {
+            Ok(v) => v,
+            Err(ApfsError::NotFound) => {
+                if self.path_cache.len() >= PATH_CACHE_CAPACITY {
+                    if let Some(first) = self.path_cache.keys().next().cloned() {
+                        self.path_cache.remove(&first);
+                    }
+                }
+                self.path_cache.insert(key, None);
+                return Err(ApfsError::NotFound);
+            }
+            Err(e) => return Err(e),
+        };
+        let (canon, oid) = resolved;
+        let ino = self.stat_oid(oid)?;
+        let mtime_unix = (ino.mod_time / 1_000_000_000) as i64;
+        let (size, kind) = if ino.is_dir() {
+            (0, ApfsNodeKind::Directory)
+        } else if ino.is_symlink() {
+            let target = self.read_symlink_oid(oid).unwrap_or_default();
+            (target.len() as u64, ApfsNodeKind::Symlink { target })
+        } else {
+            let eff_sz = self.effective_file_size(oid, &ino);
+            (
+                eff_sz,
+                ApfsNodeKind::RegularFile {
+                    is_compressed: ino.is_compressed(),
+                },
+            )
+        };
+        let info = ApfsNodeInfo {
+            oid,
+            mode: ino.mode,
+            size,
+            mtime_unix,
+            bsd_flags: ino.bsd_flags,
+            kind,
+        };
+        if self.path_cache.len() >= PATH_CACHE_CAPACITY {
+            if let Some(first) = self.path_cache.keys().next().cloned() {
+                self.path_cache.remove(&first);
+            }
+        }
+        self.path_cache.insert(key, Some((canon.clone(), info.clone())));
+        Ok((canon, info))
+    }
+
+    /// Cached lazy `readdir` returning `Arc<[ApfsDirEntry]>` without stat'ing each child inode.
+    pub fn readdir_entries(&mut self, path: &str) -> Result<Arc<[ApfsDirEntry]>, ApfsError> {
+        let (_, info) = self.lookup_path(path, true)?;
+        if !matches!(info.kind, ApfsNodeKind::Directory) {
+            return Err(ApfsError::NotADirectory);
+        }
+        if let Some(cached) = self.dir_cache.get(&info.oid) {
+            return Ok(Arc::clone(cached));
+        }
+        let drecs = self.readdir_oid(info.oid)?;
+        let entries: Vec<ApfsDirEntry> = drecs
+            .into_iter()
+            .map(|d| ApfsDirEntry {
+                name: d.name,
+                oid: d.file_id,
+                dtype: (d.flags & DREC_TYPE_MASK) as u8,
+            })
+            .collect();
+        let arc_entries: Arc<[ApfsDirEntry]> = Arc::from(entries);
+        if self.dir_cache.len() >= DIR_CACHE_CAPACITY {
+            if let Some(&first) = self.dir_cache.keys().next() {
+                self.dir_cache.remove(&first);
+            }
+        }
+        self.dir_cache.insert(info.oid, Arc::clone(&arc_entries));
+        Ok(arc_entries)
+    }
+
+    /// Reconstructs the POSIX path of `oid` by walking `FsInodeVal.parent_id` + `INO_EXT_TYPE_NAME`.
+    pub fn resolve_oid_to_path(&mut self, oid: u64) -> Result<Option<String>, ApfsError> {
+        if oid == APFS_ROOT_DIR_OID {
+            return Ok(Some(String::from("/")));
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = oid;
+        for _ in 0..64 {
+            if cur == APFS_ROOT_DIR_OID {
+                break;
+            }
+            let ino = match self.stat_oid(cur) {
+                Ok(v) => v,
+                Err(ApfsError::NotFound) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let Some(name) = ino.name else {
+                return Ok(None);
+            };
+            parts.push(name);
+            if ino.parent_id == APFS_ROOT_DIR_PARENT_OID || ino.parent_id == cur {
+                break;
+            }
+            cur = ino.parent_id;
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        parts.reverse();
+        let mut out = String::new();
+        for p in parts {
+            out.push('/');
+            out.push_str(&p);
+        }
+        Ok(Some(out))
     }
 
     pub fn stat_path(&mut self, path: &str) -> Result<(u64, FsInodeVal), ApfsError> {
@@ -646,8 +848,25 @@ impl NativeApfsVolume {
         Ok(exts)
     }
 
+    /// Cached list of all `APFS_TYPE_FILE_EXTENT` extents belonging to `data_oid`.
+    fn read_extents_cached(&mut self, data_oid: u64) -> Result<Arc<[FsFileExtent]>, ApfsError> {
+        if let Some(hit) = self.extent_cache.get(&data_oid) {
+            return Ok(Arc::clone(hit));
+        }
+        let exts = self.read_extents(data_oid)?;
+        let arc_exts: Arc<[FsFileExtent]> = Arc::from(exts);
+        if self.extent_cache.len() >= EXTENT_CACHE_CAPACITY {
+            if let Some(&first) = self.extent_cache.keys().next() {
+                self.extent_cache.remove(&first);
+            }
+        }
+        self.extent_cache.insert(data_oid, Arc::clone(&arc_exts));
+        Ok(arc_exts)
+    }
+
     /// Stream bytes `[offset .. offset + out.len())` directly from disk extents of `data_oid`
-    /// clamped to `logical_size`. Fills sparse holes (`phys_block_num == 0`) with zeros.
+    /// clamped to `logical_size`. Fills sparse holes (`phys_block_num == 0`) with zeros and
+    /// batches contiguous aligned 4 KiB blocks in `<= 64 KiB` DMA requests.
     pub fn read_dstream_range(
         &mut self,
         data_oid: u64,
@@ -661,15 +880,21 @@ impl NativeApfsVolume {
         let to_read = ((logical_size - offset) as usize).min(out.len());
         // Pre-zero so sparse holes / unmapped regions automatically read as 0.
         out[..to_read].fill(0);
-        let bs = self.block_size() as u64;
+        let block_sz = self.block_size();
+        let bs = block_sz as u64;
         let end_off = offset + to_read as u64;
-        let extents = self.read_extents(data_oid)?;
-        let mut blk_buf = vec![0u8; self.block_size()];
+        let extents = self.read_extents_cached(data_oid)?;
+        let first_idx =
+            extents.partition_point(|ext| ext.logical_addr.saturating_add(ext.length) <= offset);
+        let mut blk_buf: Option<Vec<u8>> = None;
 
-        for ext in extents {
+        for ext in &extents[first_idx..] {
             let ext_start = ext.logical_addr;
+            if ext_start >= end_off {
+                break;
+            }
             let ext_end = ext.logical_addr.saturating_add(ext.length);
-            if ext_end <= offset || ext_start >= end_off {
+            if ext_end <= offset {
                 continue;
             }
             if ext.phys_block_num == 0 {
@@ -683,48 +908,81 @@ impl NativeApfsVolume {
                 let rel_in_ext = cur - ext_start;
                 let blk_idx = rel_in_ext / bs;
                 let blk_off = (rel_in_ext % bs) as usize;
-                let take = ((ov_end - cur) as usize).min(self.block_size() - blk_off);
+                let rem = (ov_end - cur) as usize;
                 let dst_off = (cur - offset) as usize;
-                self.cache
-                    .read_block_uncached(ext.phys_block_num + blk_idx, &mut blk_buf)?;
-                out[dst_off..dst_off + take].copy_from_slice(&blk_buf[blk_off..blk_off + take]);
-                cur += take as u64;
+                if blk_off == 0 && rem >= block_sz {
+                    let full_blocks = rem / block_sz;
+                    let batch_bytes = full_blocks * block_sz;
+                    self.cache.read_blocks_uncached(
+                        ext.phys_block_num + blk_idx,
+                        &mut out[dst_off..dst_off + batch_bytes],
+                    )?;
+                    cur += batch_bytes as u64;
+                } else {
+                    let take = rem.min(block_sz - blk_off);
+                    let scratch = blk_buf.get_or_insert_with(|| vec![0u8; block_sz]);
+                    self.cache
+                        .read_block_uncached(ext.phys_block_num + blk_idx, scratch)?;
+                    out[dst_off..dst_off + take]
+                        .copy_from_slice(&scratch[blk_off..blk_off + take]);
+                    cur += take as u64;
+                }
             }
         }
         Ok(to_read)
     }
 
-    /// Streaming range read for a regular file by OID.
+    /// Streaming range read for a regular file by OID (transparently decompressing `UF_COMPRESSED`
+    /// `com.apple.decmpfs` files across Types `1`/`3`/`4`/`7`/`8`/`9`!).
     pub fn read_file_range_by_oid(
         &mut self,
         oid: u64,
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize, ApfsError> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if let Some(full) = self.decmpfs_cache.get_full(oid) {
+            let off = offset as usize;
+            if off >= full.len() {
+                return Ok(0);
+            }
+            let take = (full.len() - off).min(out.len());
+            out[..take].copy_from_slice(&full[off..off + take]);
+            return Ok(take);
+        }
+        if let Some(table) = self.decmpfs_cache.get_table(oid) {
+            return self.read_compressed_file_range_with_table(oid, &table, offset, out);
+        }
         let ino = self.stat_oid(oid)?;
         if ino.is_dir() {
             return Err(ApfsError::IsADirectory);
+        }
+        if ino.is_compressed() {
+            return self.read_compressed_file_range(oid, &ino, offset, out);
         }
         let size = ino.file_size();
         self.read_dstream_range(ino.private_id, size, offset, out)
     }
 
-    /// Read an entire file by POSIX path.
+    /// Read an entire file by POSIX path (transparently decompressing `com.apple.decmpfs` files).
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>, ApfsError> {
         let (oid, ino) = self.stat_path(path)?;
         if ino.is_dir() {
             return Err(ApfsError::IsADirectory);
         }
-        let size = ino.file_size() as usize;
+        let size = self.effective_file_size(oid, &ino) as usize;
         let mut buf = vec![0u8; size];
         if size > 0 {
-            let _ = self.read_file_range_by_oid(oid, 0, &mut buf)?;
+            let got = self.read_file_range_by_oid(oid, 0, &mut buf)?;
+            buf.truncate(got);
         }
         Ok(buf)
     }
 
-    /// Read an extended attribute by OID (transparently handling both inline and external dstream xattrs).
-    pub fn get_xattr_by_oid(&mut self, oid: u64, name: &str) -> Result<Vec<u8>, ApfsError> {
+    /// Look up raw `FsXattr` metadata by OID without eagerly reading a `Dstream` payload.
+    pub fn lookup_xattr_raw_by_oid(&mut self, oid: u64, name: &str) -> Result<FsXattr, ApfsError> {
         let target_key = FsXattr::encode_key(oid, name);
         let mut matches = Vec::new();
         let addr = self.fs_addr();
@@ -737,13 +995,49 @@ impl NativeApfsVolume {
             &mut matches,
         )?;
         let (k, v) = matches.first().ok_or(ApfsError::NotFound)?;
-        let xa = FsXattr::decode(k, v)?;
+        FsXattr::decode(k, v)
+    }
+
+    /// Stream bytes `[offset .. offset + out.len())` from either an inline or dstream xattr payload.
+    pub fn read_xattr_payload_range(
+        &mut self,
+        payload: &FsXattrPayload,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ApfsError> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        match payload {
+            FsXattrPayload::Inline(data) => {
+                let off = offset as usize;
+                if off >= data.len() {
+                    return Ok(0);
+                }
+                let take = (data.len() - off).min(out.len());
+                out[..take].copy_from_slice(&data[off..off + take]);
+                Ok(take)
+            }
+            FsXattrPayload::Dstream {
+                xattr_obj_id,
+                dstream,
+            } => self.read_dstream_range(*xattr_obj_id, dstream.size, offset, out),
+        }
+    }
+
+    /// Read an extended attribute by OID (transparently handling both inline and external dstream xattrs).
+    pub fn get_xattr_by_oid(&mut self, oid: u64, name: &str) -> Result<Vec<u8>, ApfsError> {
+        let xa = self.lookup_xattr_raw_by_oid(oid, name)?;
         match xa.payload {
             FsXattrPayload::Inline(data) => Ok(data),
             FsXattrPayload::Dstream {
                 xattr_obj_id,
                 dstream,
             } => {
+                const MAX_DIRECT_XATTR_READ: u64 = 16 * 1024 * 1024;
+                if dstream.size > MAX_DIRECT_XATTR_READ {
+                    return Err(ApfsError::InvalidImageSize);
+                }
                 let mut buf = vec![0u8; dstream.size as usize];
                 if !buf.is_empty() {
                     let _ = self.read_dstream_range(xattr_obj_id, dstream.size, 0, &mut buf)?;
@@ -755,6 +1049,11 @@ impl NativeApfsVolume {
 
     pub fn get_xattr(&mut self, path: &str, name: &str) -> Result<Vec<u8>, ApfsError> {
         let oid = self.resolve_path_oid(path, true)?;
+        self.get_xattr_by_oid(oid, name)
+    }
+
+    pub fn get_xattr_nofollow(&mut self, path: &str, name: &str) -> Result<Vec<u8>, ApfsError> {
+        let oid = self.resolve_path_oid(path, false)?;
         self.get_xattr_by_oid(oid, name)
     }
 
@@ -773,6 +1072,11 @@ impl NativeApfsVolume {
 
     pub fn list_xattrs(&mut self, path: &str) -> Result<Vec<String>, ApfsError> {
         let oid = self.resolve_path_oid(path, true)?;
+        self.list_xattrs_by_oid(oid)
+    }
+
+    pub fn list_xattrs_nofollow(&mut self, path: &str) -> Result<Vec<String>, ApfsError> {
+        let oid = self.resolve_path_oid(path, false)?;
         self.list_xattrs_by_oid(oid)
     }
 
