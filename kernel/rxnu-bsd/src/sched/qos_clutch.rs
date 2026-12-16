@@ -1,15 +1,17 @@
-//! Stage M64 (`v11.4.0`) & Wave 13 (`M244`) — Darwin Clutch / QoS 6-Band Multi-Core Preemptive CPU
-//! Scheduler (`xnu/osfmk/kern/sched_clutch.c` & `xnu/osfmk/kern/thread_policy.c`).
+//! Stage M64 (`v11.4.0`), Wave 13 (`M244`) & Wave 15 (`Phase LI`, `M254`, `v50.0.0`) — Darwin
+//! Clutch / QoS 6-Band Multi-Core Preemptive CPU Scheduler
+//! (`xnu/osfmk/kern/sched_clutch.c` & `xnu/osfmk/kern/thread_policy.c`).
 //!
 //! Unifies:
 //! - 6 Darwin QoS Clutch Buckets (`MAINTENANCE`, `BACKGROUND`, `UTILITY`, `LEGACY/DEFAULT`,
 //!   `USER_INITIATED`, `USER_INTERACTIVE`) + Stage M63 Turnstile Priority-Inheritance boosts.
-//! - Interactive Console (`PID 18` session) & PTY (`Terminal.app` `ttys`) foreground Clutch QoS boost
-//!   with CPU-hog quantum decay and `+28` anti-starvation aging.
+//! - Dual-vCPU `WindowServer` (`+22` up to `56`), Foreground Aqua Utility (`+18` up to `52`),
+//!   Interactive Console (`/dev/console`) & PTY (`Terminal.app` `ttys`) foreground Clutch QoS boosts.
+//! - Background / Occluded Aging Cap (`CLUTCH_BG_AGING_CAP = 12` when `prio_bias <= -8`) while
+//!   preserving full `+28` anti-starvation aging for unbiased/foreground peers.
 //! - Last-CPU & `THREAD_AFFINITY_POLICY` L2 Cache-Affinity placement (`affinity_hits`).
 //! - Per-Tier Quantum Continuation (`1..8` ticks) & CPU-Hog Priority Decay (`quantum_decays`).
 //! - Interactive Sleep / I/O / Lock Wakeup Boost (`+4` transient priority, `wakeup_boosts`).
-//! - Anti-Starvation Aging (`+4` every 6 skipped dispatches up to `+28`, `aging_promotions`).
 //! - Authoritative Mach `MIG 3616`/`3617`/`3618`/`3624` (`thread_policy_set` / `thread_policy_get`).
 
 use alloc::collections::BTreeMap;
@@ -120,23 +122,33 @@ fn compute_dynamic_priority_biased(tid: u64, meta: &ClutchThreadMeta, prio_bias:
     let raw_base = if meta.realtime_constraint {
         MAXPRI_USER as i32
     } else if prio_bias > 0 {
+        let cap = if prio_bias >= CLUTCH_WINDOWSERVER_COMPOSITOR_BOOST {
+            CLUTCH_GUI_SERVER_MAX_BASE_PRIO
+        } else {
+            CLUTCH_CONSOLE_MAX_BASE_PRIO
+        };
         let boosted = (snap.effective_prio() as i32) + (prio_bias as i32);
-        boosted.min(CLUTCH_CONSOLE_MAX_BASE_PRIO).max(snap.effective_prio() as i32)
+        boosted.min(cap).max(snap.effective_prio() as i32)
     } else {
         ((snap.effective_prio() as i32) + (prio_bias as i32)).clamp(1, MAXPRI_USER as i32)
     };
     let base_eff = raw_base.clamp(1, MAXPRI_USER as i32) as u8;
     let band = qos_tier_to_clutch_band(snap.qos_tier, base_eff);
+    let eff_aging = if prio_bias <= CLUTCH_OCCLUDED_SPRINGBOARD_PENALTY {
+        (meta.aging_boost as i32).min(CLUTCH_BG_AGING_CAP)
+    } else {
+        meta.aging_boost as i32
+    };
     let raw = (base_eff as i32)
         + (meta.precedence_offset as i32)
         - (meta.cpu_decay as i32)
         + (meta.wakeup_boost as i32)
-        + (meta.aging_boost as i32);
+        + eff_aging;
     (raw.clamp(1, MAXPRI_USER as i32) as u8, band)
 }
 
 /// Returns `(dynamic_priority, clutch_band, has_cpu_affinity)` for `(tid)` on `target_cpu` with an
-/// optional process-role `prio_bias` (e.g. interactive console/PTY boost or lingering boot-app demotion).
+/// optional process-role `prio_bias` (e.g. `WindowServer`, foreground Aqua utility, console/PTY, or occluded demotion).
 pub fn evaluate_thread_clutch_score_with_bias(
     tid: u64,
     target_cpu: usize,

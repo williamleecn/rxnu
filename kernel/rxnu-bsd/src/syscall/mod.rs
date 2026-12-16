@@ -327,8 +327,8 @@ impl XnuSyscallRouter {
                     continue;
                 }
                 let _ = fds_guard.get_fd_flags(fd as i32)?;
-                let (rd_avail, wr_ok) = fds_guard.poll_fd_readiness(fd as i32);
-                if want_r && rd_avail > 0 {
+                let (rd_ok, wr_ok) = fds_guard.poll_select_readiness(fd as i32);
+                if want_r && rd_ok {
                     out_r[b_idx] |= bit;
                     total_bits += 1;
                 }

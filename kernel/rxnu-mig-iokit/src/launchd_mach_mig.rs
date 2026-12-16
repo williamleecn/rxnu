@@ -9,10 +9,31 @@ use rxnu_mach::kmsg::copyin_port_right;
 use rxnu_mach::wire::MACH_MSG_OOL_PORTS_DESCRIPTOR;
 
 impl IokitMigServer {
+    #[inline]
+    fn mig_server_tag(&self) -> usize {
+        let raw = (core::ptr::from_ref(self) as usize)
+            ^ (Arc::as_ptr(&self.bootstrap) as usize).rotate_left(13);
+        (raw & (usize::MAX >> 1)) | 1
+    }
+
     pub fn register_task(&self, task: &Arc<MachTaskContext>) {
+        let tag = self.mig_server_tag();
+        if task.is_mig_registered_for_server(tag) {
+            return;
+        }
         let mut g = self.tasks_by_pid.lock();
-        g.retain(|_, w| w.strong_count() > 0);
-        g.insert(task.pid, Arc::downgrade(task));
+        let is_live_same = g
+            .get(&task.pid)
+            .is_some_and(|w| w.strong_count() > 0 && core::ptr::eq(w.as_ptr(), Arc::as_ptr(task)));
+        if !is_live_same {
+            let needs_gc = g.get(&task.pid).map_or(true, |w| w.strong_count() == 0);
+            if needs_gc {
+                g.retain(|_, w| w.strong_count() > 0);
+            }
+            g.insert(task.pid, Arc::downgrade(task));
+        }
+        drop(g);
+        task.mark_mig_registered_for_server(tag);
     }
 
     pub fn lookup_task_by_pid(&self, pid: u32) -> Option<Arc<MachTaskContext>> {

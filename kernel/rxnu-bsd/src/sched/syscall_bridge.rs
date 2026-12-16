@@ -327,30 +327,15 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 }
             }
         }
-        XnuSyscall::UnixBsd(111 | 410) => {
-            return wait_sig::handle_preempt_sigsuspend_syscall(frame);
-        }
-        XnuSyscall::UnixBsd(SYS_BSDTHREAD_CREATE) => {
-            return spawn_fork_bridge::handle_preempt_bsdthread_create(frame);
-        }
+        XnuSyscall::UnixBsd(111 | 410) => return wait_sig::handle_preempt_sigsuspend_syscall(frame),
+        XnuSyscall::UnixBsd(SYS_BSDTHREAD_CREATE) => return spawn_fork_bridge::handle_preempt_bsdthread_create(frame),
         XnuSyscall::UnixBsd(SYS_ULOCK_WAIT | SYS_ULOCK_WAIT2_BSD) => {
-            return handle_ulock_wait(
-                frame,
-                matches!(decoded, XnuSyscall::UnixBsd(SYS_ULOCK_WAIT2_BSD)),
-            );
+            return handle_ulock_wait(frame, matches!(decoded, XnuSyscall::UnixBsd(SYS_ULOCK_WAIT2_BSD)));
         }
-        XnuSyscall::UnixBsd(SYS_ULOCK_WAKE) => {
-            return handle_ulock_wake(frame);
-        }
-        XnuSyscall::UnixBsd(num @ (271 | 273 | 420)) => {
-            return crate::posix_sem::handle_posix_sem_trap(num, frame);
-        }
-        XnuSyscall::UnixBsd(num @ (297..=309 | 312)) => {
-            return handle_psynch_trap(num, frame);
-        }
-        XnuSyscall::MachTrap(num @ 33..=39) => {
-            return handle_mach_semaphore_trap(num, frame);
-        }
+        XnuSyscall::UnixBsd(SYS_ULOCK_WAKE) => return handle_ulock_wake(frame),
+        XnuSyscall::UnixBsd(num @ (271 | 273 | 420)) => return crate::posix_sem::handle_posix_sem_trap(num, frame),
+        XnuSyscall::UnixBsd(num @ (297..=309 | 312)) => return handle_psynch_trap(num, frame),
+        XnuSyscall::MachTrap(num @ 33..=39) => return handle_mach_semaphore_trap(num, frame),
         _ => {}
     }
 
@@ -444,6 +429,21 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     let mut local = SyscallStats::default();
     let mut act = router.dispatch(&proc, frame, &mut local);
     let _ = router.pop_active_thread_on_cpu(disp_cpu);
+
+    if matches!(
+        decoded,
+        XnuSyscall::MachTrap(
+            rxnu_hal::arch::MACH_TRAP_MK_TIMER_ARM | rxnu_hal::arch::MACH_TRAP_MK_TIMER_ARM_LEEWAY
+        )
+    ) && matches!(act, SyscallAction::ReturnToUser(0))
+    {
+        note_sched_async_wake();
+        let now = monotonic_ns();
+        let next_mk_dl = proc.task.ipc.lock().next_mk_timer_deadline_ns();
+        if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+            sched.on_mk_timer_armed(&proc, now, next_mk_dl);
+        }
+    }
 
     if is_kobj_mig {
         note_sched_async_wake();
@@ -743,8 +743,13 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                         rcv_only_frame.arg1_rsi &= !1u64;
                         rcv_only_frame.arg2_rdx = 0;
                     }
-                    let max_idle = proc.task.ipc.lock().next_mk_timer_deadline_ns()
-                        .map_or(2_000_000_000, |dl| dl.saturating_sub(now).clamp(5_000_000, 50_000_000));
+                    let max_idle = proc.task.ipc.lock().next_mk_timer_deadline_ns().map_or(
+                        qos_clutch_consts::MACH_RCV_DEFAULT_IDLE_SLICE_NS,
+                        |dl| dl.saturating_sub(now).clamp(
+                            qos_clutch_consts::MK_TIMER_SLEEP_SLICE_MIN_NS,
+                            qos_clutch_consts::MK_TIMER_SLEEP_SLICE_MAX_NS,
+                        ),
+                    );
                     return suspend_or_short_spin_restart(&rcv_only_frame, &proc, (eff_dl - now).min(max_idle));
                 }
             }
@@ -842,6 +847,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         if let SyscallAction::SwitchToRing3Context(ref mut new_ctx) = act {
             if matches!(decoded, XnuSyscall::UnixBsd(SYS_EXECVE)) {
                 sched.cleanup_workq_for_pid(proc.pid);
+                sched.smp_balancer.invalidate_pid_classification(proc.pid);
                 for (i, t) in sched.tasks.iter_mut().enumerate() {
                     if i != cur && t.proc.pid == proc.pid {
                         t.state = SchedProcState::Exited(0);

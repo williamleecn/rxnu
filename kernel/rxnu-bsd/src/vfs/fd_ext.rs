@@ -160,7 +160,12 @@ impl RamFs {
                         format!("{}{}", new_prefix, &k[old_prefix.len()..])
                     };
                     let updated = match ent {
-                        VfsEntry::RegularFile { buf, cache_id, mode, .. } => VfsEntry::RegularFile {
+                        VfsEntry::RegularFile {
+                            buf,
+                            cache_id,
+                            mode,
+                            ..
+                        } => VfsEntry::RegularFile {
                             path: dst.clone(),
                             buf,
                             cache_id,
@@ -377,14 +382,24 @@ impl FdTable {
         }
     }
 
-    /// Returns exact unread byte count for `ioctl(fd, FIONREAD, &n)` (`0` at PTY/pipe EOF, never `1`).
+    /// Returns exact unread byte count for `ioctl(fd, FIONREAD, &n)` (`0` at socket/PTY/pipe EOF, never `1`).
     pub fn fionread_bytes(&self, fd: i32) -> BsdResult<usize> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         match &entry.file.entry {
             VfsEntry::PtyMaster(pty) => Ok(pty.readable_master_bytes()),
             VfsEntry::PtySlave(pty) => Ok(pty.readable_slave_bytes()),
             VfsEntry::PipeRead(p) => Ok(p.readable_bytes()),
+            VfsEntry::Socket(sid) => Ok(self.vfs.net_stack.readable_bytes(*sid)),
             _ => Ok(self.poll_fd_readiness(fd).0),
+        }
+    }
+
+    /// Queries `(eof, last_error)` when `fd` refers to a network socket (`None` for non-socket descriptors).
+    pub fn socket_eof_and_error(&self, fd: i32) -> Option<(bool, i32)> {
+        let entry = self.table.get(&fd)?;
+        match &entry.file.entry {
+            VfsEntry::Socket(sid) => Some(self.vfs.net_stack.socket_eof_and_error(*sid)),
+            _ => None,
         }
     }
 
@@ -420,7 +435,9 @@ impl FdTable {
                 }
             }
             Ok(())
-        } else if (op & (super::fsevents_consts::LOCK_SH_DARWIN | super::fsevents_consts::LOCK_EX_DARWIN)) != 0 {
+        } else if (op & (super::fsevents_consts::LOCK_SH_DARWIN | super::fsevents_consts::LOCK_EX_DARWIN))
+            != 0
+        {
             let _ = entry.file.set_flocked(true);
             Ok(())
         } else {
@@ -533,8 +550,13 @@ impl FdTable {
         Ok(info)
     }
 
+    #[inline]
+    pub fn poll_one_fd(&self, fd: i32, events: i16) -> i16 {
+        self.poll_fd_revents(fd, events)
+    }
+
     /// Computes `<sys/poll.h>` `revents` for `fd` (delivering `POLLHUP` on closed-writer `PipeRead`
-    /// and PTY peer hangup, plus `POLLERR` on broken-reader `PipeWrite`).
+    /// and PTY peer hangup, `POLLERR` on broken-reader `PipeWrite`, and POSIX EOF readability on regular files).
     pub fn poll_fd_revents(&self, fd: i32, events: i16) -> i16 {
         const P_IN: i16 = 0x0001;
         const P_OUT: i16 = 0x0004;
@@ -590,8 +612,8 @@ impl FdTable {
                 }
             }
             _ => {
-                let (rd_avail, wr_ok) = self.poll_fd_readiness(fd);
-                if (events & (P_IN | P_RDNORM)) != 0 && rd_avail > 0 {
+                let (rd_ok, wr_ok) = self.poll_select_readiness(fd);
+                if (events & (P_IN | P_RDNORM)) != 0 && rd_ok {
                     revents |= events & (P_IN | P_RDNORM);
                 }
                 if (events & P_OUT) != 0 && wr_ok {

@@ -38,7 +38,9 @@ impl FdTable {
                 let rd = pty.readable_slave_bytes();
                 (if rd > 0 || pty.is_master_closed_eof() { rd.max(1) } else { 0 }, true)
             }
-            VfsEntry::DiskDevice(disk) => ((disk.total_bytes() as usize).saturating_sub(off), disk.writable),
+            VfsEntry::DiskDevice(disk) => {
+                ((disk.total_bytes() as usize).saturating_sub(off), disk.writable)
+            }
             VfsEntry::VtConsole(pty) => {
                 let _ = self.vfs.pump_hid_into_vt0_console();
                 (pty.readable_slave_bytes(), true)
@@ -53,6 +55,22 @@ impl FdTable {
             VfsEntry::OsLog { stream } => (self.vfs.oslog.poll_stream_readable(*stream), false),
             VfsEntry::FsEventsClone(watcher) => (watcher.poll_readable_bytes(), false),
             _ => (0, false),
+        }
+    }
+
+    /// POSIX `<sys/select.h>` & `<poll.h>` readiness for `fd`: regular files (`RegularFile` and
+    /// `StreamingApfsFile`) always report `(true, true)` even when `off >= len` so `read(2)` can
+    /// immediately return `0` EOF, while `poll_fd_readiness` preserves `(len - off, true)` for `kqueue`.
+    pub fn poll_select_readiness(&self, fd: i32) -> (bool, bool) {
+        let Some(entry) = self.table.get(&fd) else {
+            return (false, false);
+        };
+        match &entry.file.entry {
+            VfsEntry::RegularFile { .. } | VfsEntry::StreamingApfsFile { .. } => (true, true),
+            _ => {
+                let (r, w) = self.poll_fd_readiness(fd);
+                (r > 0, w)
+            }
         }
     }
 
@@ -116,8 +134,10 @@ impl FdTable {
                 | VfsEntry::PipeWrite(_)
                 | VfsEntry::PtyMaster(_)
                 | VfsEntry::PtySlave(_)
-                | VfsEntry::Socket(_) | VfsEntry::Vsock(_)
-                | VfsEntry::CharConsole | VfsEntry::VirtioConsole
+                | VfsEntry::Socket(_)
+                | VfsEntry::Vsock(_)
+                | VfsEntry::CharConsole
+                | VfsEntry::VirtioConsole
                 | VfsEntry::VtConsole(_)
                 | VfsEntry::OsLog { .. }
                 | VfsEntry::FsEventsClone(_)

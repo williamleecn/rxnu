@@ -1,7 +1,7 @@
-//! Stage M38 (`v6.3.0`) & Wave 12 — 100% `#![forbid(unsafe_code)]` Pure-Rust `zlib`/DEFLATE
-//! (RFC 1950 & 1951) and Apple `LZVN` Decompressors backing HFS+/APFS `com.apple.decmpfs`
-//! Transparent Decompression (Types `3` & `4` `zlib`, Types `7` & `8` `LZVN`) with Zero-Alloc
-//! Pre-Sized Buffer Decode (`decode_decmpfs_chunk_zlib_into` & `decode_decmpfs_chunk_lzvn_into`).
+//! Stage M38 (`v6.3.0`), Wave 12 & Wave 15 — 100% `#![forbid(unsafe_code)]` Pure-Rust `zlib`/DEFLATE
+//! (RFC 1950 & 1951) with `9`-Bit Primary Huffman Lookup Table (`fast_lut: [u16; 512]`) and Apple `LZVN`
+//! Decompressors backing HFS+/APFS `com.apple.decmpfs` Transparent Decompression (Types `3` & `4` `zlib`,
+//! Types `7` & `8` `LZVN`) with Zero-Alloc Pre-Sized Buffer Decode.
 
 use crate::consts::DECMPFS_CHUNK_SIZE;
 use crate::{HfsError, HfsResult};
@@ -10,6 +10,9 @@ use alloc::vec::Vec;
 
 const MAX_HUFFMAN_SYMBOLS: usize = 288;
 const MAX_DYNAMIC_CODE_LENGTHS: usize = 320;
+const FAST_LUT_BITS: usize = 9;
+const FAST_LUT_SIZE: usize = 1 << FAST_LUT_BITS;
+const FAST_LUT_MASK: u64 = (FAST_LUT_SIZE as u64) - 1;
 
 const LENGTH_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -49,11 +52,27 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     fn refill(&mut self, min_bits: u8) {
-        while self.bit_cnt < min_bits && self.byte_pos < self.src.len() {
-            self.bit_buf |= (self.src[self.byte_pos] as u64) << self.bit_cnt;
-            self.byte_pos += 1;
-            self.bit_cnt += 8;
+        if self.bit_cnt < min_bits {
+            while self.bit_cnt <= 56 && self.byte_pos < self.src.len() {
+                self.bit_buf |= (self.src[self.byte_pos] as u64) << self.bit_cnt;
+                self.byte_pos += 1;
+                self.bit_cnt += 8;
+            }
         }
+    }
+
+    #[inline(always)]
+    fn peek_bits(&mut self, min_bits: u8) -> u64 {
+        if self.bit_cnt < min_bits {
+            self.refill(min_bits);
+        }
+        self.bit_buf
+    }
+
+    #[inline(always)]
+    fn consume_bits(&mut self, n: u8) {
+        self.bit_buf >>= n;
+        self.bit_cnt -= n;
     }
 
     #[inline]
@@ -108,6 +127,7 @@ impl<'a> BitReader<'a> {
 }
 
 struct HuffmanDecoder {
+    fast_lut: [u16; FAST_LUT_SIZE],
     counts: [u16; 16],
     symbols: [u16; MAX_HUFFMAN_SYMBOLS],
     num_symbols: u16,
@@ -144,7 +164,36 @@ impl HuffmanDecoder {
                 symbols[pos] = sym as u16;
             }
         }
+
+        let mut fast_lut = [0u16; FAST_LUT_SIZE];
+        let mut first = 0u32;
+        let mut index = 0usize;
+        for bits in 1..=15usize {
+            let count = counts[bits] as u32;
+            if first + count > (1u32 << bits) {
+                return Err(HfsError::CorruptBTree);
+            }
+            if bits <= FAST_LUT_BITS {
+                let shift = 16 - bits;
+                let step = 1usize << bits;
+                let len_tag = (bits as u16) << 9;
+                for j in 0..(count as usize) {
+                    let code = (first + (j as u32)) as u16;
+                    let rev = (code.reverse_bits() >> shift) as usize;
+                    let entry = len_tag | symbols[index + j];
+                    let mut slot = rev;
+                    while slot < FAST_LUT_SIZE {
+                        fast_lut[slot] = entry;
+                        slot += step;
+                    }
+                }
+            }
+            index += count as usize;
+            first = (first + count) << 1;
+        }
+
         Ok(Self {
+            fast_lut,
             counts,
             symbols,
             num_symbols: total,
@@ -167,6 +216,18 @@ impl HuffmanDecoder {
 
     #[inline]
     fn decode(&self, br: &mut BitReader<'_>) -> HfsResult<u16> {
+        let buf = br.peek_bits(15);
+        let entry = self.fast_lut[(buf & FAST_LUT_MASK) as usize];
+        let len = (entry >> 9) as u8;
+        if len != 0 && br.bit_cnt >= len {
+            br.consume_bits(len);
+            return Ok(entry & 0x1FF);
+        }
+        self.decode_slow(br)
+    }
+
+    #[cold]
+    fn decode_slow(&self, br: &mut BitReader<'_>) -> HfsResult<u16> {
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0usize;

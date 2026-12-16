@@ -11,6 +11,30 @@ pub const AF_INET: u8 = 2;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
 
+// BSD `shutdown(2)` directional half-close modes (`xnu/bsd/sys/socket.h`)
+pub const SHUT_RD: i32 = 0;
+pub const SHUT_WR: i32 = 1;
+pub const SHUT_RDWR: i32 = 2;
+
+// Darwin `SOL_SOCKET` (`0xFFFF`) option identifiers (`xnu/bsd/sys/socket.h`)
+pub const SOL_SOCKET_DARWIN: i32 = 0xFFFF;
+pub const SO_REUSEADDR: i32 = 0x0004;
+pub const SO_KEEPALIVE: i32 = 0x0008;
+pub const SO_LINGER: i32 = 0x0080;
+pub const SO_REUSEPORT: i32 = 0x0200;
+pub const SO_SNDBUF: i32 = 0x1001;
+pub const SO_RCVBUF: i32 = 0x1002;
+pub const SO_ERROR: i32 = 0x1007;
+pub const SO_TYPE: i32 = 0x1008;
+pub const SO_NREAD: i32 = 0x1020;
+pub const SO_NOSIGPIPE: i32 = 0x1022;
+pub const SO_NWRITE: i32 = 0x1024;
+pub const SO_NP_EXTENSIONS: i32 = 0x1083;
+
+// IANA / Darwin ephemeral client port range (`49152..=65535`)
+pub const EPHEMERAL_PORT_MIN: u16 = 49_152;
+pub const EPHEMERAL_PORT_MAX: u16 = 65_535;
+
 pub const TCP_FIN: u8 = 0x01;
 pub const TCP_SYN: u8 = 0x02;
 pub const TCP_RST: u8 = 0x04;

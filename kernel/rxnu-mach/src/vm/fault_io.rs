@@ -518,53 +518,58 @@ impl TaskVmSpace {
         Ok(u64::from_le_bytes(buf))
     }
 
-    pub fn read_user_bytes(&mut self, vaddr: u64, len: usize) -> Result<Vec<u8>, KernReturn> {
+    fn validate_user_read_range(&self, vaddr: u64, len: usize) -> Result<(), KernReturn> {
         if len == 0 {
-            if self.find_vma_containing(vaddr & !0xFFFu64).is_none() {
-                return Err(KernReturn::InvalidAddress);
-            }
-            return Ok(Vec::new());
+            return self.find_vma_containing(vaddr & !0xFFFu64).map(|_| ()).ok_or(KernReturn::InvalidAddress);
         }
         let end_va = vaddr.checked_add(len as u64).ok_or(KernReturn::InvalidAddress)?;
         if end_va > USER_CANONICAL_LIMIT {
             return Err(KernReturn::InvalidAddress);
         }
-
-        let mut p = vaddr & !0xFFFu64;
-        let last_page = (end_va - 1) & !0xFFFu64;
+        let (mut p, last_page) = (vaddr & !0xFFFu64, (end_va - 1) & !0xFFFu64);
         while p <= last_page {
-            let Some(vma) = self.find_vma_containing(p) else {
-                return Err(KernReturn::InvalidAddress);
-            };
+            let vma = self.find_vma_containing(p).ok_or(KernReturn::InvalidAddress)?;
             if vma.prot.is_none() || (!vma.prot.readable && !vma.prot.executable) {
                 return Err(KernReturn::ProtectionFailure);
             }
             p = vma.end_vaddr();
         }
+        Ok(())
+    }
 
-        let is_hw = self.uses_hardware_pmap();
-        let mut out = vec![0u8; len];
-        let mut copied = 0usize;
-        let mut cur_vma_end = 0u64;
-        let mut cur_vma_prot = VmProt::NONE;
-        let mut cur_vma_jit = false;
+    fn copy_validated_user_into(&mut self, vaddr: u64, dst: &mut [u8]) -> Result<(), KernReturn> {
+        let (len, is_hw) = (dst.len(), self.uses_hardware_pmap());
+        let (mut copied, mut cur_vma_end, mut cur_vma_prot, mut cur_vma_jit) =
+            (0usize, 0u64, VmProt::NONE, false);
         while copied < len {
             let cur_va = vaddr + (copied as u64);
             let page_va = cur_va & !0xFFFu64;
             if page_va >= cur_vma_end {
                 let vma = self.find_vma_containing(page_va).ok_or(KernReturn::InvalidAddress)?;
-                cur_vma_end = vma.end_vaddr();
-                cur_vma_prot = vma.prot;
-                cur_vma_jit = vma.is_jit;
+                (cur_vma_end, cur_vma_prot, cur_vma_jit) = (vma.end_vaddr(), vma.prot, vma.is_jit);
             }
             let page_off = (cur_va & 0xFFFu64) as usize;
             let chunk = (len - copied).min(PAGE_SIZE - page_off);
-
             let pa_opt =
                 self.ensure_page_resident_with_prot(page_va, cur_vma_prot, cur_vma_jit, false)?;
-            self.read_resident_chunk(cur_va, page_va, page_off, is_hw, pa_opt, &mut out[copied..copied + chunk])?;
+            self.read_resident_chunk(cur_va, page_va, page_off, is_hw, pa_opt, &mut dst[copied..copied + chunk])?;
             copied += chunk;
         }
+        Ok(())
+    }
+
+    pub fn read_user_into(&mut self, vaddr: u64, dst: &mut [u8]) -> Result<(), KernReturn> {
+        self.validate_user_read_range(vaddr, dst.len())?;
+        self.copy_validated_user_into(vaddr, dst)
+    }
+
+    pub fn read_user_bytes(&mut self, vaddr: u64, len: usize) -> Result<Vec<u8>, KernReturn> {
+        self.validate_user_read_range(vaddr, len)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0u8; len];
+        self.copy_validated_user_into(vaddr, &mut out)?;
         Ok(out)
     }
 

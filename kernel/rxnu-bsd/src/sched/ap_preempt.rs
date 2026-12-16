@@ -1,5 +1,6 @@
-//! Stage M47 (`v8.2.0`) — True 4-Core Hardware AP Ring 3 Concurrent Preemptive User Execution
-//! (`CPU#0..CPU#3` symmetric Ring-0 supervisor/worker dispatch via `Vector 0x44` + per-CPU LAPIC timer).
+//! Stage M47 (`v8.2.0`) & Wave 15 (`Phase LI`, `M254`, `v50.0.0`) — True 4-Core Hardware AP
+//! Ring 3 Concurrent Preemptive User Execution (`CPU#0..CPU#3` symmetric Ring-0 supervisor/worker
+//! dispatch via `Vector 0x44` + per-CPU LAPIC timer).
 
 use super::{
     wait_sig::build_ring3_signal_handler_context_for_thread, SchedProcState, SchedulerInner,
@@ -95,6 +96,37 @@ pub fn adjust_active_indices_after_remove(removed_idx: usize) {
     }
 }
 
+pub(crate) fn snapshot_active_state_for_compaction() -> ([usize; MAX_SMP_CPUS], [u64; MAX_SMP_CPUS]) {
+    let online = online_cpu_mask();
+    let mut idxs = [IDLE_TASK_IDX; MAX_SMP_CPUS];
+    let mut cr3s = [0u64; MAX_SMP_CPUS];
+    for slot in 0..MAX_SMP_CPUS {
+        idxs[slot] = PER_CPU_ACTIVE_TASK_IDX[slot].load(Ordering::Acquire);
+        if (online & (1u64 << slot)) != 0 {
+            cr3s[slot] = cpu_active_cr3(slot);
+        }
+    }
+    (idxs, cr3s)
+}
+
+pub(crate) fn remap_active_indices_after_compaction(
+    old_idxs: &[usize; MAX_SMP_CPUS],
+    new_idxs: &[usize; MAX_SMP_CPUS],
+) {
+    for slot in 0..MAX_SMP_CPUS {
+        let old = old_idxs[slot];
+        let new = new_idxs[slot];
+        if old != IDLE_TASK_IDX && old != new {
+            let _ = PER_CPU_ACTIVE_TASK_IDX[slot].compare_exchange(
+                old,
+                new,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
+
 pub fn any_other_cpu_running_pid(caller_cpu: usize, pid: u32) -> bool {
     let g = GLOBAL_PREEMPT_SCHED.lock();
     let Some(sched) = g.as_ref() else {
@@ -123,10 +155,16 @@ pub fn drain_sibling_threads_before_exec(pid: u32) {
         if let Some(sched) = g.as_mut() {
             let cur = sched.active_idx();
             sched.cleanup_workq_for_pid(pid);
+            sched.smp_balancer.note_pending_exec(pid);
+            let mut marked_any = false;
             for (i, t) in sched.tasks.iter_mut().enumerate() {
                 if i != cur && t.proc.pid == pid {
                     t.state = SchedProcState::Exited(0);
+                    marked_any = true;
                 }
+            }
+            if marked_any {
+                sched.note_has_exited_tasks();
             }
         }
     }

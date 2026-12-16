@@ -20,6 +20,9 @@ pub struct MachTaskContext {
     audit_live: IrqSpinLock<crate::AuditToken>,
     pub ipc: IrqSpinLock<crate::IpcSpace>,
     pub vm: IrqSpinLock<TaskVmSpace>,
+    is_isolated_cr3_cached: bool,
+    mig_registered: core::sync::atomic::AtomicBool,
+    mig_registered_server_id: core::sync::atomic::AtomicUsize,
     single_user_null_bootstrap: core::sync::atomic::AtomicBool,
     suspended: core::sync::atomic::AtomicBool,
     suspended_thread_count: core::sync::atomic::AtomicU32,
@@ -34,6 +37,7 @@ impl MachTaskContext {
     fn from_vm(pid: u32, uid: u32, vm: TaskVmSpace) -> Arc<Self> {
         let gid = if uid == 0 { 0 } else { 20 };
         let tok = crate::AuditToken::for_task(pid, uid, gid);
+        let is_iso = vm.is_isolated_cr3();
         Arc::new(Self {
             pid,
             uid,
@@ -42,6 +46,9 @@ impl MachTaskContext {
             audit_live: IrqSpinLock::new(tok),
             ipc: IrqSpinLock::new(crate::IpcSpace::new(pid)),
             vm: IrqSpinLock::new(vm),
+            is_isolated_cr3_cached: is_iso,
+            mig_registered: core::sync::atomic::AtomicBool::new(false),
+            mig_registered_server_id: core::sync::atomic::AtomicUsize::new(0),
             single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(false),
             suspended: core::sync::atomic::AtomicBool::new(false),
             suspended_thread_count: core::sync::atomic::AtomicU32::new(0),
@@ -67,6 +74,7 @@ impl MachTaskContext {
 
     pub fn fork_cow_from(&self, child_pid: u32) -> Result<Arc<Self>, KernReturn> {
         let child_vm = self.vm.lock().fork_cow_isolated_cr3()?;
+        let is_iso = child_vm.is_isolated_cr3();
         let su = self.is_single_user_null_bootstrap();
         let di = *self.dyld_all_image_info.lock();
         let cur_euid = self.effective_uid();
@@ -84,6 +92,9 @@ impl MachTaskContext {
             audit_live: IrqSpinLock::new(child_tok),
             ipc: IrqSpinLock::new(crate::IpcSpace::new(child_pid)),
             vm: IrqSpinLock::new(child_vm),
+            is_isolated_cr3_cached: is_iso,
+            mig_registered: core::sync::atomic::AtomicBool::new(false),
+            mig_registered_server_id: core::sync::atomic::AtomicUsize::new(0),
             single_user_null_bootstrap: core::sync::atomic::AtomicBool::new(su),
             suspended: core::sync::atomic::AtomicBool::new(false),
             suspended_thread_count: core::sync::atomic::AtomicU32::new(0),
@@ -96,22 +107,48 @@ impl MachTaskContext {
     }
 
     #[inline]
+    pub fn is_mig_registered(&self) -> bool {
+        self.mig_registered.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn mark_mig_registered(&self) {
+        let _ = self
+            .mig_registered_server_id
+            .compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire);
+        self.mig_registered.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_mig_registered_for_server(&self, server_id: usize) -> bool {
+        let cur = self.mig_registered_server_id.load(Ordering::Acquire);
+        cur != 0 && (cur == server_id || cur == usize::MAX)
+    }
+
+    #[inline]
+    pub fn mark_mig_registered_for_server(&self, server_id: usize) {
+        self.mig_registered_server_id.store(server_id, Ordering::Release);
+        self.mig_registered.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_native_ipc(&self) -> bool {
+        self.is_single_user_null_bootstrap() || self.is_isolated_cr3_cached
+    }
+
+    #[inline]
     pub fn current_audit_token(&self) -> crate::AuditToken {
         *self.audit_live.lock()
     }
 
     pub fn update_audit_credentials(&self, ruid: u32, euid: u32, rgid: u32, egid: u32) {
         let mut g = self.audit_live.lock();
-        g.vals[1] = euid;
-        g.vals[2] = egid;
-        g.vals[3] = ruid;
-        g.vals[4] = rgid;
+        (g.vals[1], g.vals[2], g.vals[3], g.vals[4]) = (euid, egid, ruid, rgid);
     }
 
     pub fn update_audit_session(&self, auid: u32, asid: u32) {
         let mut g = self.audit_live.lock();
-        g.vals[0] = auid;
-        g.vals[6] = asid;
+        (g.vals[0], g.vals[6]) = (auid, asid);
     }
 
     #[inline]
@@ -126,8 +163,7 @@ impl MachTaskContext {
 
     #[inline]
     pub fn set_single_user_null_bootstrap(&self, enabled: bool) {
-        self.single_user_null_bootstrap
-            .store(enabled, Ordering::Release);
+        self.single_user_null_bootstrap.store(enabled, Ordering::Release);
     }
 
     #[inline]
@@ -155,11 +191,7 @@ impl MachTaskContext {
     }
 
     pub fn get_special_port(&self, which: i32) -> Option<Arc<crate::IpcPort>> {
-        self.special_ports
-            .lock()
-            .get(&which)
-            .filter(|p| p.is_active())
-            .cloned()
+        self.special_ports.lock().get(&which).filter(|p| p.is_active()).cloned()
     }
 
     #[inline]
@@ -186,8 +218,7 @@ impl MachTaskContext {
         if let Some(cnt) = g.get_mut(&tid) {
             if *cnt <= 1 {
                 g.remove(&tid);
-                self.suspended_thread_count
-                    .store(g.len() as u32, Ordering::Release);
+                self.suspended_thread_count.store(g.len() as u32, Ordering::Release);
             } else {
                 *cnt -= 1;
             }
@@ -200,8 +231,7 @@ impl MachTaskContext {
         }
         let mut g = self.suspended_threads.lock();
         if g.remove(&tid).is_some() {
-            self.suspended_thread_count
-                .store(g.len() as u32, Ordering::Release);
+            self.suspended_thread_count.store(g.len() as u32, Ordering::Release);
         }
     }
 
@@ -209,8 +239,7 @@ impl MachTaskContext {
         if self.suspended_thread_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut g = self.suspended_threads.lock();
-        g.clear();
+        self.suspended_threads.lock().clear();
         self.suspended_thread_count.store(0, Ordering::Release);
     }
 
@@ -305,10 +334,9 @@ impl TaskVmSpace {
         let mut min_va: Option<u64> = None;
         let mut max_va: u64 = 0;
         for vma in self.vmas.values() {
-            let pages = vma.size_bytes / PAGE_SIZE;
             let (_, span) = self
                 .pmap_mode
-                .unmap_range_4k_no_shootdown(vma.start_vaddr, pages);
+                .unmap_range_4k_no_shootdown(vma.start_vaddr, vma.size_bytes / PAGE_SIZE);
             if let Some((lo, hi)) = span {
                 min_va = Some(min_va.map_or(lo, |m| m.min(lo)));
                 max_va = max_va.max(hi);
@@ -327,9 +355,8 @@ impl TaskVmSpace {
     pub fn reset_for_execve(&mut self) {
         self.reset_vm_space_inner(false);
         self.next_vaddr = USER_TASK_VM_ALLOC_BASE;
-        self.demand_faults_resolved = 0;
-        self.cow_faults_resolved = 0;
-        self.file_faults_resolved = 0;
+        (self.demand_faults_resolved, self.cow_faults_resolved, self.file_faults_resolved) =
+            (0, 0, 0);
     }
 
     fn update_hw_pte_perms_no_shootdown(
@@ -343,10 +370,7 @@ impl TaskVmSpace {
         if prot_is_none {
             Ok(self.pmap_mode.unmap_4k_no_shootdown(page_va).is_ok())
         } else if allow_jit_rwx && perms.writable && perms.executable {
-            match self
-                .pmap_mode
-                .set_perms_4k_user_jit_no_shootdown(page_va, perms)
-            {
+            match self.pmap_mode.set_perms_4k_user_jit_no_shootdown(page_va, perms) {
                 Ok(true) => Ok(true),
                 Ok(false) => {
                     if self.pmap_mode.translate(page_va).is_none() {
@@ -384,9 +408,7 @@ impl TaskVmSpace {
         }
         let new_perms = prot.to_page_perms_allow_jit(allow_jit_rwx)?;
         let aligned_size = align_up_page(size_bytes);
-        let end_va = vaddr
-            .checked_add(aligned_size as u64)
-            .ok_or(KernReturn::InvalidAddress)?;
+        let end_va = vaddr.checked_add(aligned_size as u64).ok_or(KernReturn::InvalidAddress)?;
         if end_va > USER_CANONICAL_LIMIT || self.find_vma_containing(vaddr).is_none() {
             return Err(KernReturn::InvalidAddress);
         }
@@ -394,9 +416,7 @@ impl TaskVmSpace {
         if allow_jit_rwx && prot.writable && prot.executable {
             let mut cur = vaddr;
             while cur < end_va {
-                let Some(vma) = self.find_vma_containing(cur) else {
-                    return Err(KernReturn::InvalidAddress);
-                };
+                let vma = self.find_vma_containing(cur).ok_or(KernReturn::InvalidAddress)?;
                 if !vma.is_jit {
                     return Err(KernReturn::ProtectionFailure);
                 }
@@ -417,9 +437,8 @@ impl TaskVmSpace {
             }
         }
 
-        let is_hw = self.uses_hardware_pmap();
-        let is_none = prot.is_none();
-        let ro_cow_perms = prot.to_readonly_cow_perms();
+        let (is_hw, is_none, ro_cow_perms) =
+            (self.uses_hardware_pmap(), prot.is_none(), prot.to_readonly_cow_perms());
         let (borrowed_unmapped, borrowed_span) = self
             .pmap_mode
             .update_borrowed_ro_range_no_shootdown(
@@ -436,10 +455,7 @@ impl TaskVmSpace {
         let res_keys: Vec<u64> = self.resident.range(vaddr..end_va).map(|(&k, _)| k).collect();
         for page_va in res_keys {
             let modified = match self.resident.get_mut(&page_va) {
-                Some(ResidentPage::SharedHw {
-                    frame,
-                    cow_writable,
-                }) => {
+                Some(ResidentPage::SharedHw { frame, cow_writable }) => {
                     *cow_writable = prot.writable;
                     let pa = frame.phys_addr();
                     is_hw
@@ -466,10 +482,7 @@ impl TaskVmSpace {
                             allow_jit_rwx,
                         )?
                 }
-                Some(ResidentPage::ExternalPhys {
-                    phys_addr,
-                    writable,
-                }) => {
+                Some(ResidentPage::ExternalPhys { phys_addr, writable }) => {
                     *writable = prot.writable;
                     let pa = *phys_addr;
                     is_hw
@@ -495,41 +508,21 @@ impl TaskVmSpace {
         Ok(())
     }
 
-    pub fn mprotect_region(
-        &mut self,
-        vaddr: u64,
-        size_bytes: usize,
-        prot: VmProt,
-    ) -> Result<(), KernReturn> {
+    pub fn mprotect_region(&mut self, vaddr: u64, size_bytes: usize, prot: VmProt) -> Result<(), KernReturn> {
         self.mprotect_region_inner(vaddr, size_bytes, prot, false)
     }
 
-    pub fn mprotect_region_raw(
-        &mut self,
-        vaddr: u64,
-        size_bytes: usize,
-        raw_prot: i32,
-    ) -> Result<(), KernReturn> {
+    pub fn mprotect_region_raw(&mut self, vaddr: u64, size_bytes: usize, raw_prot: i32) -> Result<(), KernReturn> {
         let masked = raw_prot & 0x07;
         if (masked & 0x06) != 0x06 {
             self.mprotect_region(vaddr, size_bytes, VmProt::from_mach_prot(masked)?)
         } else {
-            self.mprotect_region_inner(
-                vaddr,
-                size_bytes,
-                VmProt::from_mach_prot_for_jit(masked, true)?,
-                true,
-            )
+            self.mprotect_region_inner(vaddr, size_bytes, VmProt::from_mach_prot_for_jit(masked, true)?, true)
         }
     }
 
     #[inline]
-    pub fn protect_range(
-        &mut self,
-        vaddr: u64,
-        size_bytes: usize,
-        prot: VmProt,
-    ) -> Result<(), KernReturn> {
+    pub fn protect_range(&mut self, vaddr: u64, size_bytes: usize, prot: VmProt) -> Result<(), KernReturn> {
         self.mprotect_region(vaddr, size_bytes, prot)
     }
 
@@ -559,9 +552,8 @@ impl TaskVmSpace {
             };
 
         for page_va in page_vas {
-            let Some((vma_prot, vma_jit)) = self
-                .find_vma_containing(page_va)
-                .map(|v| (v.prot, v.is_jit))
+            let Some((vma_prot, vma_jit)) =
+                self.find_vma_containing(page_va).map(|v| (v.prot, v.is_jit))
             else {
                 continue;
             };
@@ -590,41 +582,26 @@ impl TaskVmSpace {
                     }
                     self.resident.insert(
                         page_va,
-                        ResidentPage::SharedHw {
-                            frame: Arc::clone(&sh),
-                            cow_writable: cow_w,
-                        },
+                        ResidentPage::SharedHw { frame: Arc::clone(&sh), cow_writable: cow_w },
                     );
                     child.resident.insert(
                         page_va,
-                        ResidentPage::SharedHw {
-                            frame: sh,
-                            cow_writable: cow_w,
-                        },
+                        ResidentPage::SharedHw { frame: sh, cow_writable: cow_w },
                     );
                 }
-                ResidentPage::SharedHw {
-                    frame,
-                    cow_writable,
-                } => {
+                ResidentPage::SharedHw { frame, cow_writable } => {
                     if !vma_prot.is_none() {
                         child_map_req =
                             Some((frame.phys_addr(), vma_prot.to_readonly_cow_perms(), false));
                     }
                     child.resident.insert(
                         page_va,
-                        ResidentPage::SharedHw {
-                            frame: Arc::clone(&frame),
-                            cow_writable,
-                        },
+                        ResidentPage::SharedHw { frame: Arc::clone(&frame), cow_writable },
                     );
                     self.resident
                         .insert(page_va, ResidentPage::SharedHw { frame, cow_writable });
                 }
-                ResidentPage::ExternalPhys {
-                    phys_addr,
-                    writable,
-                } => {
+                ResidentPage::ExternalPhys { phys_addr, writable } => {
                     if !vma_prot.is_none() {
                         let perms = vma_prot.to_page_perms_allow_jit(vma_jit)?;
                         child_map_req =
@@ -718,10 +695,7 @@ impl TaskVmSpace {
                 unaligned_len: size,
                 prot: VmProt::RO,
                 is_jit: false,
-                source: VmaSource::StaticBuffer {
-                    data,
-                    data_offset: 0,
-                },
+                source: VmaSource::StaticBuffer { data, data_offset: 0 },
             },
         );
         Ok(vaddr)
@@ -768,22 +742,14 @@ impl TaskVmSpace {
 
     pub const MAX_OOL_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
-    pub fn acquire_ool_input(
-        &mut self,
-        vaddr: u64,
-        size_bytes: usize,
-    ) -> Result<Arc<Vec<u8>>, KernReturn> {
+    pub fn acquire_ool_input(&mut self, vaddr: u64, size_bytes: usize) -> Result<Arc<Vec<u8>>, KernReturn> {
         if size_bytes > Self::MAX_OOL_INPUT_BYTES {
             return Err(KernReturn::ResourceShortage);
         }
         if let Some(vma) = self.find_vma_containing(vaddr) {
             let offset = (vaddr - vma.start_vaddr) as usize;
             if offset.saturating_add(size_bytes) <= vma.unaligned_len {
-                if let VmaSource::StaticBuffer {
-                    ref data,
-                    data_offset,
-                } = vma.source
-                {
+                if let VmaSource::StaticBuffer { ref data, data_offset } = vma.source {
                     if data_offset == 0 && offset == 0 && size_bytes == data.len() {
                         return Ok(Arc::clone(data));
                     }

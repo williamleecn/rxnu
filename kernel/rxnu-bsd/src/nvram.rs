@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! Stage M61 (`v11.1.0`) & Wave 13 (`Phase XLIX`, `M242`) — Apple `IODTNVRAM` (`IODeviceTree:/options`)
-//! Subsystem, Case-Insensitive EFI `<GUID>:<Name>` Resolver, Apple SecureBoot/FirmwareFeatures/TRB
-//! Seeds, `csr-active-config` Mirror, UEFI `RXNV` Handoff Decoder & Cold-Disk Persistence Engine.
+//! Stage M61 (`v11.1.0`), Wave 13 (`Phase XLIX`, `M242`) & Wave 15 (`Phase LI`, `M252`) —
+//! Apple `IODTNVRAM` (`IODeviceTree:/options`) Subsystem, Case-Insensitive EFI `<GUID>:<Name>`
+//! Resolver, `efi-boot-device` / `efi-boot-device-data` (`/usr/sbin/bless` & `Startup Disk.app`)
+//! & SecureBoot/FirmwareFeatures/TRB Seeds, `IONVRAMUserClient`, `csr-active-config` Mirror,
+//! UEFI `RXNV` Handoff Decoder & Cold-Disk Persistence Engine.
 //!
 //! Models XNU's `IODTNVRAM` (`xnu/iokit/Kernel/IONVRAM.cpp`):
 //! - Attaches as `/options` (`IOClass = "IODTNVRAM"`) directly under `IORegistry` `Root`, so
 //!   `IORegistryEntryFromPath(mainPort, "IODeviceTree:/options")` (`MIG 2809`/`2886`) and
 //!   `io_device_tree_entry_exists_with_name("options")` (`MIG 2887`) resolve natively for unmodified
-//!   Apple `/usr/sbin/nvram`, `/usr/bin/csrutil`, `Startup Security Utility.app`, and `IOKit.framework`.
+//!   Apple `/usr/sbin/nvram`, `/usr/sbin/bless`, `/usr/bin/csrutil`, `Startup Disk.app`,
+//!   `Startup Security Utility.app`, and `IOKit.framework`.
 //! - `override_serialized_properties()` emits **only** the canonical NVRAM variable dictionary
 //!   (omitting synthetic `IOClass`, `IORegistryEntryID`, and `CFBundleIdentifier` keys), matching
 //!   `IODTNVRAM::serializeProperties` so `/usr/sbin/nvram -p` prints pure NVRAM variables.
@@ -19,11 +22,14 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use rio_kit::{IoRegistry, RegistryEntry, ServiceInstance, TaskCredentials};
+use rio_kit::{
+    prune_seeded_devicetree_options, IoRegistry, MethodArgs, MethodSpec, RegistryEntry,
+    ServiceInstance, TaskCredentials, UserClient,
+};
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
@@ -50,6 +56,14 @@ fn default_platform_nvram_vars() -> PropMap {
     );
     m.insert("ROS_SLEEP_ON_FAILURE", OsValue::Data(b"1".to_vec()));
     m.insert("SystemAudioVolume", OsValue::Data(alloc::vec![0x30]));
+    m.insert(
+        NVRAM_EFI_BOOT_DEVICE_KEY,
+        OsValue::string(DEFAULT_EFI_BOOT_DEVICE_XML),
+    );
+    m.insert(
+        NVRAM_EFI_BOOT_DEVICE_DATA_KEY,
+        OsValue::Data(DEFAULT_EFI_BOOT_DEVICE_DATA.to_vec()),
+    );
     m.insert(
         NVRAM_FIRMWARE_FEATURES_KEY,
         OsValue::Data(DEFAULT_APPLE_FIRMWARE_FEATURES.to_le_bytes().to_vec()),
@@ -380,7 +394,117 @@ fn sanitize_nvram_value(norm_key: &str, val: &OsValue) -> Result<OsValue, KernRe
     }
 }
 
-pub struct IoDtNvramService;
+fn apply_nvram_set_properties(creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+    if !creds.is_root || creds.uid != 0 {
+        NVRAM_PERM_DENIALS.fetch_add(1, Ordering::Relaxed);
+        return Err(KernReturn::IoNotPrivileged);
+    }
+    let OsValue::Dict(dict) = props else {
+        return Err(KernReturn::IoBadArgument);
+    };
+    if dict.is_empty() {
+        return Ok(());
+    }
+
+    let mut dirty = false;
+    let mut force_sync = false;
+    let mut flush_payload: Option<(NvramPersistHookFn, Vec<u8>, u32)> = None;
+
+    with_nvram_state(|st| -> Result<(), KernReturn> {
+        for (raw_key, val) in dict.iter() {
+            let norm_ctrl = normalize_nvram_key(raw_key);
+            match norm_ctrl.as_str() {
+                IONVRAM_SYNCNOW_PROPERTY_KEY | IONVRAM_FORCESYNCNOW_PROPERTY_KEY => {
+                    NVRAM_SYNC_OPS.fetch_add(1, Ordering::Relaxed);
+                    force_sync = true;
+                }
+                IONVRAM_DELETE_PROPERTY_KEY | IONVRAM_DELETEWRET_PROPERTY_KEY => {
+                    let must_exist = norm_ctrl == IONVRAM_DELETEWRET_PROPERTY_KEY;
+                    let target = extract_target_name(val).ok_or(KernReturn::IoBadArgument)?;
+                    let norm = normalize_nvram_key(&target);
+                    if norm.starts_with(NVRAM_KERNEL_ONLY_PREFIX) {
+                        NVRAM_PERM_DENIALS.fetch_add(1, Ordering::Relaxed);
+                        return Err(KernReturn::IoNotPrivileged);
+                    }
+                    let removed = st.vars.remove(&norm);
+                    if must_exist && removed.is_none() {
+                        return Err(KernReturn::IoNotFound);
+                    }
+                    if norm == CSR_NVRAM_ACTIVE_CONFIG_KEY {
+                        NVRAM_CSR_CONFIG_MIRROR.store(0, Ordering::Release);
+                        NVRAM_CSR_CONFIG_CLEARED.store(true, Ordering::Release);
+                    }
+                    NVRAM_DELETE_OPS.fetch_add(1, Ordering::Relaxed);
+                    if removed.is_some() {
+                        dirty = true;
+                    }
+                }
+                _ => {
+                    if norm_ctrl.is_empty() || norm_ctrl.len() > NVRAM_MAX_KEY_LEN {
+                        return Err(KernReturn::IoBadArgument);
+                    }
+                    if norm_ctrl.starts_with(NVRAM_KERNEL_ONLY_PREFIX) {
+                        NVRAM_PERM_DENIALS.fetch_add(1, Ordering::Relaxed);
+                        return Err(KernReturn::IoNotPrivileged);
+                    }
+                    let clean_val = sanitize_nvram_value(&norm_ctrl, val)?;
+                    if !st.vars.contains_key(&norm_ctrl) && st.vars.len() >= NVRAM_MAX_VARIABLES {
+                        return Err(KernReturn::NoSpace);
+                    }
+                    if norm_ctrl == CSR_NVRAM_ACTIVE_CONFIG_KEY {
+                        sync_csr_mirror_on_write(&clean_val);
+                    }
+                    st.vars.insert(&norm_ctrl, clean_val);
+                    NVRAM_WRITE_OPS.fetch_add(1, Ordering::Relaxed);
+                    dirty = true;
+                }
+            }
+        }
+
+        if dirty || force_sync {
+            let (disk_blk, crc) = encode_rxnv_disk_block(&st.vars);
+            NVRAM_LAST_CRC32.store(crc as u64, Ordering::Relaxed);
+            if let Some(hook) = st.persist_hook {
+                flush_payload = Some((hook, disk_blk, crc));
+            }
+        }
+        Ok(())
+    })?;
+
+    if let Some((hook, disk_blk, _crc)) = flush_payload {
+        if !hook(&disk_blk) {
+            return Err(KernReturn::Failure);
+        }
+        NVRAM_PERSIST_FLUSHES.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+pub struct IoDtNvramUserClient {
+    entry: Weak<RegistryEntry>,
+}
+
+impl UserClient for IoDtNvramUserClient {
+    fn client_class_name(&self) -> &'static str {
+        "IONVRAMUserClient"
+    }
+    fn method_table(&self) -> &'static [MethodSpec] {
+        &[]
+    }
+    fn service_entry(&self) -> Option<Arc<RegistryEntry>> {
+        self.entry.upgrade()
+    }
+    fn call_sync(&self, _selector: u32, _args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
+        Err(KernReturn::IoUnsupported)
+    }
+    fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        apply_nvram_set_properties(creds, props)
+    }
+}
+
+pub struct IoDtNvramService {
+    self_entry: IrqSpinLock<Weak<RegistryEntry>>,
+}
 
 impl IoDtNvramService {
     pub fn new(boot_rxnv_opt: Option<&[u8]>) -> Arc<Self> {
@@ -404,7 +528,9 @@ impl IoDtNvramService {
         with_nvram_state(|st| {
             st.vars = seed;
         });
-        Arc::new(Self)
+        Arc::new(Self {
+            self_entry: IrqSpinLock::new(Weak::new()),
+        })
     }
 }
 
@@ -425,90 +551,18 @@ impl ServiceInstance for IoDtNvramService {
     }
 
     fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        if !creds.is_root || creds.uid != 0 {
-            NVRAM_PERM_DENIALS.fetch_add(1, Ordering::Relaxed);
-            return Err(KernReturn::IoNotPrivileged);
-        }
-        let OsValue::Dict(dict) = props else {
-            return Err(KernReturn::IoBadArgument);
-        };
-        if dict.is_empty() {
-            return Ok(());
-        }
+        apply_nvram_set_properties(creds, props)
+    }
 
-        let mut dirty = false;
-        let mut force_sync = false;
-        let mut flush_payload: Option<(NvramPersistHookFn, Vec<u8>, u32)> = None;
-
-        with_nvram_state(|st| -> Result<(), KernReturn> {
-            for (raw_key, val) in dict.iter() {
-                let norm_ctrl = normalize_nvram_key(raw_key);
-                match norm_ctrl.as_str() {
-                    IONVRAM_SYNCNOW_PROPERTY_KEY | IONVRAM_FORCESYNCNOW_PROPERTY_KEY => {
-                        NVRAM_SYNC_OPS.fetch_add(1, Ordering::Relaxed);
-                        force_sync = true;
-                    }
-                    IONVRAM_DELETE_PROPERTY_KEY | IONVRAM_DELETEWRET_PROPERTY_KEY => {
-                        let must_exist = norm_ctrl == IONVRAM_DELETEWRET_PROPERTY_KEY;
-                        let target = extract_target_name(val).ok_or(KernReturn::IoBadArgument)?;
-                        let norm = normalize_nvram_key(&target);
-                        if norm.starts_with(NVRAM_KERNEL_ONLY_PREFIX) {
-                            NVRAM_PERM_DENIALS.fetch_add(1, Ordering::Relaxed);
-                            return Err(KernReturn::IoNotPrivileged);
-                        }
-                        let removed = st.vars.remove(&norm);
-                        if must_exist && removed.is_none() {
-                            return Err(KernReturn::IoNotFound);
-                        }
-                        if norm == CSR_NVRAM_ACTIVE_CONFIG_KEY {
-                            NVRAM_CSR_CONFIG_MIRROR.store(0, Ordering::Release);
-                            NVRAM_CSR_CONFIG_CLEARED.store(true, Ordering::Release);
-                        }
-                        NVRAM_DELETE_OPS.fetch_add(1, Ordering::Relaxed);
-                        if removed.is_some() {
-                            dirty = true;
-                        }
-                    }
-                    _ => {
-                        if norm_ctrl.is_empty() || norm_ctrl.len() > NVRAM_MAX_KEY_LEN {
-                            return Err(KernReturn::IoBadArgument);
-                        }
-                        if norm_ctrl.starts_with(NVRAM_KERNEL_ONLY_PREFIX) {
-                            NVRAM_PERM_DENIALS.fetch_add(1, Ordering::Relaxed);
-                            return Err(KernReturn::IoNotPrivileged);
-                        }
-                        let clean_val = sanitize_nvram_value(&norm_ctrl, val)?;
-                        if !st.vars.contains_key(&norm_ctrl) && st.vars.len() >= NVRAM_MAX_VARIABLES
-                        {
-                            return Err(KernReturn::NoSpace);
-                        }
-                        if norm_ctrl == CSR_NVRAM_ACTIVE_CONFIG_KEY {
-                            sync_csr_mirror_on_write(&clean_val);
-                        }
-                        st.vars.insert(&norm_ctrl, clean_val);
-                        NVRAM_WRITE_OPS.fetch_add(1, Ordering::Relaxed);
-                        dirty = true;
-                    }
-                }
-            }
-
-            if dirty || force_sync {
-                let (disk_blk, crc) = encode_rxnv_disk_block(&st.vars);
-                NVRAM_LAST_CRC32.store(crc as u64, Ordering::Relaxed);
-                if let Some(hook) = st.persist_hook {
-                    flush_payload = Some((hook, disk_blk, crc));
-                }
-            }
-            Ok(())
-        })?;
-
-        if let Some((hook, disk_blk, _crc)) = flush_payload {
-            if !hook(&disk_blk) {
-                return Err(KernReturn::Failure);
-            }
-            NVRAM_PERSIST_FLUSHES.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(())
+    fn new_user_client(
+        &self,
+        _creds: &TaskCredentials,
+        _connect_type: u32,
+        _init_props: Option<&OsValue>,
+    ) -> Result<Arc<dyn UserClient>, KernReturn> {
+        Ok(Arc::new(IoDtNvramUserClient {
+            entry: self.self_entry.lock().clone(),
+        }))
     }
 }
 
@@ -517,8 +571,10 @@ pub fn register_iodtnvram_service(
     registry: &Arc<IoRegistry>,
     boot_rxnv_opt: Option<&[u8]>,
 ) -> Arc<RegistryEntry> {
+    prune_seeded_devicetree_options(registry.root());
     let svc = IoDtNvramService::new(boot_rxnv_opt);
-    let node = RegistryEntry::with_service("options", "com.apple.driver.AppleEFINVRAM", svc);
+    let node = RegistryEntry::with_service("options", "com.apple.driver.AppleEFINVRAM", Arc::clone(&svc) as Arc<dyn ServiceInstance>);
+    *svc.self_entry.lock() = Arc::downgrade(&node);
     RegistryEntry::attach_child(registry.root(), Arc::clone(&node));
     node
 }
@@ -562,7 +618,7 @@ pub fn get_kernel_nvram_u32_le(key: &str) -> Option<u32> {
     with_nvram_state(|st| st.vars.get(&norm).and_then(decode_osvalue_u32_le))
 }
 
-/// Reads a string/data NVRAM variable (`boot-args`, etc.) from `IODTNVRAM` (`/options`).
+/// Reads a string/data NVRAM variable (`boot-args`, `efi-boot-device`, etc.) from `IODTNVRAM` (`/options`).
 pub fn get_kernel_nvram_string(key: &str) -> Option<String> {
     let norm = normalize_nvram_key(key);
     with_nvram_state(|st| match st.vars.get(&norm) {

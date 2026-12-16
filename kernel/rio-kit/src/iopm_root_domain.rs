@@ -1,5 +1,7 @@
-//! Built-in Darwin `IOPlatformExpertDevice`, `IODeviceTree` (`/efi`, `/rom@0`, `/chosen`, `/filesystems`),
-//! & `IOPMrootDomain` (`IORegisterForSystemPower`) services and `RootDomainUserClient` (`selectors 0..=32`).
+#![forbid(unsafe_code)]
+
+//! Built-in Darwin `IOPlatformExpertDevice`, `IODeviceTree` (`/options`, `/efi`, `/rom@0`, `/chosen`,
+//! `/filesystems`), & `IOPMrootDomain` (`IORegisterForSystemPower`) services and `RootDomainUserClient`.
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -14,6 +16,7 @@ use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::{IpcPort, KernReturn};
 use rxnu_osserialize::{OsValue, PropMap};
 
+use crate::consts::*;
 use crate::{
     CountSpec, MemCacheMode, MethodArgs, MethodSpec, RegistryEntry, ServiceInstance,
     SharedMemGrant, SizeSpec, TaskCredentials, UserClient,
@@ -61,31 +64,183 @@ static IOPM_ROOT_DOMAIN_METHODS: [MethodSpec; 33] = [
     pm_method(30), pm_method(31), pm_method(32),
 ];
 
-/// Seeds standard Intel `x86_64` `IODeviceTree` nodes (`/efi`, `/efi/platform`, `/rom@0`,
+fn normalize_dt_nvram_key(raw: &str) -> String {
+    if let Some((prefix, rest)) = raw.split_once(':') {
+        let b = prefix.as_bytes();
+        let valid_guid = b.len() == 36
+            && b.iter().enumerate().all(|(i, &ch)| {
+                if matches!(i, 8 | 13 | 18 | 23) { ch == b'-' } else { ch.is_ascii_hexdigit() }
+            });
+        if valid_guid {
+            if prefix.eq_ignore_ascii_case(APPLE_NVRAM_COMMON_GUID) {
+                return rest.to_string();
+            }
+            return alloc::format!("{}:{}", prefix.to_ascii_uppercase(), rest);
+        }
+    }
+    raw.to_string()
+}
+
+fn apply_dt_options_set_properties(
+    vars: &IrqSpinLock<PropMap>,
+    creds: &TaskCredentials,
+    props: &OsValue,
+) -> Result<(), KernReturn> {
+    if !creds.is_root || creds.uid != 0 {
+        return Err(KernReturn::IoNotPrivileged);
+    }
+    let OsValue::Dict(entries) = props else {
+        return Err(KernReturn::IoBadArgument);
+    };
+    let mut g = vars.lock();
+    for (raw_k, val) in entries {
+        let norm = normalize_dt_nvram_key(raw_k);
+        match norm.as_str() {
+            IONVRAM_SYNCNOW_PROPERTY_KEY | IONVRAM_FORCESYNCNOW_PROPERTY_KEY => {}
+            IONVRAM_DELETE_PROPERTY_KEY | IONVRAM_DELETEWRET_PROPERTY_KEY => {
+                let target = match val {
+                    OsValue::Str(s) | OsValue::Symbol(s) if !s.is_empty() => s.clone(),
+                    OsValue::Data(b) if !b.is_empty() => {
+                        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                        let s = core::str::from_utf8(&b[..end]).map_err(|_| KernReturn::IoBadArgument)?;
+                        if s.is_empty() { return Err(KernReturn::IoBadArgument); }
+                        s.to_string()
+                    }
+                    _ => return Err(KernReturn::IoBadArgument),
+                };
+                let tnorm = normalize_dt_nvram_key(&target);
+                if tnorm.starts_with(NVRAM_KERNEL_ONLY_PREFIX) {
+                    return Err(KernReturn::IoNotPrivileged);
+                }
+                if g.remove(&tnorm).is_none() && norm == IONVRAM_DELETEWRET_PROPERTY_KEY {
+                    return Err(KernReturn::IoNotFound);
+                }
+            }
+            _ => {
+                if norm.is_empty() {
+                    return Err(KernReturn::IoBadArgument);
+                }
+                if norm.starts_with(NVRAM_KERNEL_ONLY_PREFIX) {
+                    return Err(KernReturn::IoNotPrivileged);
+                }
+                let clean = match val {
+                    OsValue::Symbol(s) => OsValue::Str(s.clone()),
+                    OsValue::Str(_) | OsValue::Data(_) | OsValue::Bool(_) | OsValue::Number { .. } => val.clone(),
+                    _ => return Err(KernReturn::IoBadArgument),
+                };
+                g.insert(&norm, clean);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds the default `IODeviceTree:/options` NVRAM dictionary including `efi-boot-device` & `efi-boot-device-data`.
+pub fn default_devicetree_options_props() -> PropMap {
+    let mut m = PropMap::new();
+    m.insert(NVRAM_AUTO_BOOT_KEY, OsValue::string(NVRAM_AUTO_BOOT_DEFAULT));
+    m.insert(NVRAM_BOOT_ARGS_KEY, OsValue::string(NVRAM_BOOT_ARGS_DEFAULT));
+    m.insert(NVRAM_CSR_ACTIVE_CONFIG_KEY, OsValue::Data(NVRAM_CSR_DEFAULT_BASESYSTEM_CONFIG.to_le_bytes().to_vec()));
+    m.insert(NVRAM_ROS_SLEEP_ON_FAILURE_KEY, OsValue::Data(NVRAM_ROS_SLEEP_ON_FAILURE_DEFAULT.to_vec()));
+    m.insert(NVRAM_SYSTEM_AUDIO_VOLUME_KEY, OsValue::Data(vec![NVRAM_SYSTEM_AUDIO_VOLUME_DEFAULT]));
+    m.insert(NVRAM_EFI_BOOT_DEVICE_KEY, OsValue::string(DEFAULT_EFI_BOOT_DEVICE_XML));
+    m.insert(NVRAM_EFI_BOOT_DEVICE_DATA_KEY, OsValue::Data(DEFAULT_EFI_BOOT_DEVICE_DATA.to_vec()));
+    m.insert(NVRAM_FIRMWARE_FEATURES_KEY, OsValue::Data(DEFAULT_APPLE_FIRMWARE_FEATURES.to_le_bytes().to_vec()));
+    m.insert(NVRAM_FIRMWARE_FEATURES_MASK_KEY, OsValue::Data(DEFAULT_APPLE_FIRMWARE_FEATURES_MASK.to_le_bytes().to_vec()));
+    m.insert(NVRAM_EXT_FIRMWARE_FEATURES_KEY, OsValue::Data(DEFAULT_APPLE_EXT_FIRMWARE_FEATURES.to_le_bytes().to_vec()));
+    m.insert(NVRAM_EXT_FIRMWARE_FEATURES_MASK_KEY, OsValue::Data(DEFAULT_APPLE_EXT_FIRMWARE_FEATURES_MASK.to_le_bytes().to_vec()));
+    m.insert(NVRAM_APPLE_SECURE_BOOT_POLICY_KEY, OsValue::Data(vec![DEFAULT_APPLE_SECURE_BOOT_POLICY]));
+    m.insert(NVRAM_STARTUP_MANAGER_POLICY_KEY, OsValue::Data(vec![DEFAULT_STARTUP_MANAGER_POLICY]));
+    m.insert(NVRAM_TRB_FPW_STATUS_KEY, OsValue::Data(vec![0, 0, 0, 0]));
+    m
+}
+
+struct SeededDtOptionsService {
+    vars: Arc<IrqSpinLock<PropMap>>,
+    self_entry: IrqSpinLock<Weak<RegistryEntry>>,
+}
+
+struct SeededDtOptionsUserClient {
+    vars: Arc<IrqSpinLock<PropMap>>,
+    entry: Weak<RegistryEntry>,
+}
+
+impl UserClient for SeededDtOptionsUserClient {
+    fn client_class_name(&self) -> &'static str { "IONVRAMUserClient" }
+    fn method_table(&self) -> &'static [MethodSpec] { &[] }
+    fn service_entry(&self) -> Option<Arc<RegistryEntry>> { self.entry.upgrade() }
+    fn call_sync(&self, _sel: u32, _args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
+        Err(KernReturn::IoUnsupported)
+    }
+    fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        apply_dt_options_set_properties(&self.vars, creds, props)
+    }
+}
+
+impl ServiceInstance for SeededDtOptionsService {
+    fn class_name(&self) -> &'static str { "IORegistryEntry" }
+    fn override_serialized_properties(&self) -> Option<PropMap> { Some(self.vars.lock().clone()) }
+    fn get_single_property(&self, key: &str) -> Option<OsValue> {
+        self.vars.lock().get(&normalize_dt_nvram_key(key)).cloned()
+    }
+    fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
+        apply_dt_options_set_properties(&self.vars, creds, props)
+    }
+    fn new_user_client(
+        &self,
+        _creds: &TaskCredentials,
+        _connect_type: u32,
+        _init_props: Option<&OsValue>,
+    ) -> Result<Arc<dyn UserClient>, KernReturn> {
+        Ok(Arc::new(SeededDtOptionsUserClient {
+            vars: Arc::clone(&self.vars),
+            entry: self.self_entry.lock().clone(),
+        }))
+    }
+}
+
+/// Removes the initial `options@0` placeholder from `root` when `IODTNVRAM` (`"options"`) attaches.
+pub fn prune_seeded_devicetree_options(root: &Arc<RegistryEntry>) {
+    root.children.lock().retain(|c| c.name() != SEEDED_DT_OPTIONS_NODE_NAME);
+}
+
+/// Resolves the active `IODeviceTree:/options` node under `root` (preferring `"options"` over `"options@0"`).
+pub fn lookup_devicetree_options_entry(root: &Arc<RegistryEntry>) -> Option<Arc<RegistryEntry>> {
+    let children = root.children();
+    children
+        .iter()
+        .find(|c| c.name() == DT_OPTIONS_CANONICAL_NAME)
+        .or_else(|| children.iter().find(|c| c.name() == SEEDED_DT_OPTIONS_NODE_NAME))
+        .cloned()
+}
+
+/// Seeds standard Intel `x86_64` `IODeviceTree` nodes (`/options@0`, `/efi`, `/efi/platform`, `/rom@0`,
 /// `/chosen`, `/chosen/asmb`, `/chosen/memory-map`, `/filesystems`) under `platform_expert_entry`.
 pub(crate) fn seed_platform_devicetree_nodes(platform_expert_entry: &Arc<RegistryEntry>) {
+    let opt_svc = Arc::new(SeededDtOptionsService {
+        vars: Arc::new(IrqSpinLock::new(default_devicetree_options_props())),
+        self_entry: IrqSpinLock::new(Weak::new()),
+    });
+    let opt_entry = RegistryEntry::with_service(
+        SEEDED_DT_OPTIONS_NODE_NAME,
+        DT_OPTIONS_BUNDLE_ID,
+        Arc::clone(&opt_svc) as Arc<dyn ServiceInstance>,
+    );
+    opt_entry.set_property("IOName", OsValue::string(DT_OPTIONS_CANONICAL_NAME));
+    *opt_svc.self_entry.lock() = Arc::downgrade(&opt_entry);
+    let opt_parent = platform_expert_entry.parent().unwrap_or_else(|| Arc::clone(platform_expert_entry));
+    RegistryEntry::attach_child(&opt_parent, opt_entry);
+
     let mut efi_props = PropMap::new();
-    efi_props.insert(
-        "firmware-vendor",
-        OsValue::Data(b"A\x00p\x00p\x00l\x00e\x00\x00\x00".to_vec()),
-    );
+    efi_props.insert("firmware-vendor", OsValue::Data(b"A\x00p\x00p\x00l\x00e\x00\x00\x00".to_vec()));
     efi_props.insert("firmware-abi", OsValue::Data(b"EFI64\0".to_vec()));
-    efi_props.insert(
-        "firmware-revision",
-        OsValue::Data(0x0001_0000u32.to_le_bytes().to_vec()),
-    );
+    efi_props.insert("firmware-revision", OsValue::Data(0x0001_0000u32.to_le_bytes().to_vec()));
     let efi_entry = RegistryEntry::new("efi", "IORegistryEntry", efi_props);
 
     let mut efi_plat_props = PropMap::new();
-    efi_plat_props.insert(
-        "FSBFrequency",
-        OsValue::Data(100_000_000u64.to_le_bytes().to_vec()),
-    );
+    efi_plat_props.insert("FSBFrequency", OsValue::Data(100_000_000u64.to_le_bytes().to_vec()));
     efi_plat_props.insert("InitialTSC", OsValue::Data(0u64.to_le_bytes().to_vec()));
-    efi_plat_props.insert(
-        "DevicePathsSupported",
-        OsValue::Data(1u32.to_le_bytes().to_vec()),
-    );
+    efi_plat_props.insert("DevicePathsSupported", OsValue::Data(1u32.to_le_bytes().to_vec()));
     let efi_plat_entry = RegistryEntry::new("platform", "IORegistryEntry", efi_plat_props);
     RegistryEntry::attach_child(&efi_entry, efi_plat_entry);
     RegistryEntry::attach_child(platform_expert_entry, efi_entry);
@@ -98,22 +253,10 @@ pub(crate) fn seed_platform_devicetree_nodes(platform_expert_entry: &Arc<Registr
     RegistryEntry::attach_child(platform_expert_entry, rom_entry);
 
     let mut chosen_props = PropMap::new();
-    chosen_props.insert(
-        "boot-args",
-        OsValue::Data(b"dyld_flags=0x00000008\0".to_vec()),
-    );
-    chosen_props.insert(
-        "boot-uuid",
-        OsValue::Data(b"52584E55-1502-4000-8000-001122334455\0".to_vec()),
-    );
-    chosen_props.insert(
-        "random-seed",
-        OsValue::Data(vec![0x52, 0x58, 0x4E, 0x55, 0x15, 0x02, 0x24, 0xC1]),
-    );
-    chosen_props.insert(
-        "machine-signature",
-        OsValue::Data(0u32.to_le_bytes().to_vec()),
-    );
+    chosen_props.insert("boot-args", OsValue::Data(b"dyld_flags=0x00000008\0".to_vec()));
+    chosen_props.insert("boot-uuid", OsValue::Data(b"52584E55-1502-4000-8000-001122334455\0".to_vec()));
+    chosen_props.insert("random-seed", OsValue::Data(vec![0x52, 0x58, 0x4E, 0x55, 0x15, 0x02, 0x24, 0xC1]));
+    chosen_props.insert("machine-signature", OsValue::Data(0u32.to_le_bytes().to_vec()));
     let chosen_entry = RegistryEntry::new("chosen", "IORegistryEntry", chosen_props);
     let asmb_entry = RegistryEntry::new("asmb", "IORegistryEntry", PropMap::new());
     let memmap_entry = RegistryEntry::new("memory-map", "IORegistryEntry", PropMap::new());
@@ -133,46 +276,28 @@ pub struct IoPlatformExpertService {
 
 impl IoPlatformExpertService {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            custom_props: IrqSpinLock::new(BTreeMap::new()),
-        })
+        Arc::new(Self { custom_props: IrqSpinLock::new(BTreeMap::new()) })
     }
 }
 
 impl Default for IoPlatformExpertService {
     fn default() -> Self {
-        Self {
-            custom_props: IrqSpinLock::new(BTreeMap::new()),
-        }
+        Self { custom_props: IrqSpinLock::new(BTreeMap::new()) }
     }
 }
 
 impl ServiceInstance for IoPlatformExpertService {
-    fn class_name(&self) -> &'static str {
-        "IOPlatformExpertDevice"
-    }
-
-    fn superclasses(&self) -> &'static [&'static str] {
-        &["IOPlatformExpert", "IOService"]
-    }
+    fn class_name(&self) -> &'static str { "IOPlatformExpertDevice" }
+    fn superclasses(&self) -> &'static [&'static str] { &["IOPlatformExpert", "IOService"] }
 
     fn export_properties(&self, out: &mut PropMap) {
         out.insert("IOName", OsValue::string("IOPlatformExpertDevice"));
-        out.insert(
-            "IOPlatformUUID",
-            OsValue::string("00000000-0000-1000-8000-52584E553031"),
-        );
+        out.insert("IOPlatformUUID", OsValue::string("00000000-0000-1000-8000-52584E553031"));
         out.insert("IOPlatformSerialNumber", OsValue::string("RXNU1520X86"));
         out.insert("manufacturer", OsValue::Data(b"Apple Inc.\0".to_vec()));
         out.insert("model", OsValue::Data(b"MacBookPro16,1\0".to_vec()));
-        out.insert(
-            "board-id",
-            OsValue::Data(b"Mac-E1008331FDC96864\0".to_vec()),
-        );
-        out.insert(
-            "compatible",
-            OsValue::Data(b"MacBookPro16,1\0MacPro7,1\0".to_vec()),
-        );
+        out.insert("board-id", OsValue::Data(b"Mac-E1008331FDC96864\0".to_vec()));
+        out.insert("compatible", OsValue::Data(b"MacBookPro16,1\0MacPro7,1\0".to_vec()));
         out.insert("target-type", OsValue::Data(b"Mac\0".to_vec()));
         out.insert("product-name", OsValue::Data(b"MacBook Pro\0".to_vec()));
         out.insert("system-type", OsValue::Data(vec![0x02]));
@@ -182,9 +307,7 @@ impl ServiceInstance for IoPlatformExpertService {
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        let OsValue::Dict(entries) = props else {
-            return Err(KernReturn::IoBadArgument);
-        };
+        let OsValue::Dict(entries) = props else { return Err(KernReturn::IoBadArgument); };
         let mut g = self.custom_props.lock();
         for (k, v) in entries {
             g.insert(k.clone(), v.clone());
@@ -283,29 +406,19 @@ impl IoPmRootDomainService {
     }
 
     #[inline]
-    pub fn allow_power_change_count(&self) -> u64 {
-        self.core.allow_power_changes.load(Ordering::Acquire)
-    }
+    pub fn allow_power_change_count(&self) -> u64 { self.core.allow_power_changes.load(Ordering::Acquire) }
 
     #[inline]
-    pub fn cancel_power_change_count(&self) -> u64 {
-        self.core.cancel_power_changes.load(Ordering::Acquire)
-    }
+    pub fn cancel_power_change_count(&self) -> u64 { self.core.cancel_power_changes.load(Ordering::Acquire) }
 
     #[inline]
-    pub fn activity_tickle_count(&self) -> u64 {
-        self.core.activity_tickles.load(Ordering::Acquire)
-    }
+    pub fn activity_tickle_count(&self) -> u64 { self.core.activity_tickles.load(Ordering::Acquire) }
 
     #[inline]
-    pub fn last_power_change_ref(&self) -> u64 {
-        self.core.last_power_change_ref.load(Ordering::Acquire)
-    }
+    pub fn last_power_change_ref(&self) -> u64 { self.core.last_power_change_ref.load(Ordering::Acquire) }
 
     #[inline]
-    pub fn open_client_count(&self) -> u64 {
-        self.core.open_clients.load(Ordering::Acquire)
-    }
+    pub fn open_client_count(&self) -> u64 { self.core.open_clients.load(Ordering::Acquire) }
 
     /// Prunes dead (`!port.is_active()`) notification ports and returns how many were reclaimed.
     pub fn prune_inactive_notify_ports(&self) -> usize {
@@ -321,22 +434,14 @@ impl IoPmRootDomainService {
 }
 
 impl ServiceInstance for IoPmRootDomainService {
-    fn class_name(&self) -> &'static str {
-        "IOPMrootDomain"
-    }
-
-    fn superclasses(&self) -> &'static [&'static str] {
-        &["IOService"]
-    }
+    fn class_name(&self) -> &'static str { "IOPMrootDomain" }
+    fn superclasses(&self) -> &'static [&'static str] { &["IOService"] }
 
     fn export_properties(&self, out: &mut PropMap) {
         out.insert("IOName", OsValue::string("IOPMrootDomain"));
         out.insert("IOUserClientClass", OsValue::string("RootDomainUserClient"));
         out.insert("IOSleepSupported", OsValue::Bool(true));
-        out.insert(
-            "IOPMSystemSleepType",
-            OsValue::u32(self.core.sleep_type.load(Ordering::Acquire)),
-        );
+        out.insert("IOPMSystemSleepType", OsValue::u32(self.core.sleep_type.load(Ordering::Acquire)));
         out.insert("System Capabilities", OsValue::u32(0x0000_801F));
         out.insert("Wake Type", OsValue::string("UserActivity Assertion"));
         out.insert("Wake Reason", OsValue::string("EC.PowerButton (User)"));
@@ -354,9 +459,7 @@ impl ServiceInstance for IoPmRootDomainService {
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        let OsValue::Dict(entries) = props else {
-            return Err(KernReturn::IoBadArgument);
-        };
+        let OsValue::Dict(entries) = props else { return Err(KernReturn::IoBadArgument); };
         let mut st = self.core.state.lock();
         for (k, v) in entries {
             st.custom_props.insert(k.clone(), v.clone());
@@ -396,23 +499,13 @@ pub type RootDomainUserClient = IoPmRootDomainUserClient;
 
 impl IoPmRootDomainUserClient {
     #[inline]
-    pub fn connect_type(&self) -> u32 {
-        self.connect_type
-    }
+    pub fn connect_type(&self) -> u32 { self.connect_type }
 }
 
 impl UserClient for IoPmRootDomainUserClient {
-    fn client_class_name(&self) -> &'static str {
-        "RootDomainUserClient"
-    }
-
-    fn method_table(&self) -> &'static [MethodSpec] {
-        &IOPM_ROOT_DOMAIN_METHODS
-    }
-
-    fn service_entry(&self) -> Option<Arc<RegistryEntry>> {
-        self.core.self_entry.lock().upgrade()
-    }
+    fn client_class_name(&self) -> &'static str { "RootDomainUserClient" }
+    fn method_table(&self) -> &'static [MethodSpec] { &IOPM_ROOT_DOMAIN_METHODS }
+    fn service_entry(&self) -> Option<Arc<RegistryEntry>> { self.core.self_entry.lock().upgrade() }
 
     fn call_sync(&self, selector: u32, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
         match selector {
@@ -425,14 +518,7 @@ impl UserClient for IoPmRootDomainUserClient {
             }
             K_PM_GET_AGGRESSIVENESS => {
                 let factor = args.scalars_in.first().copied().unwrap_or(0);
-                let val = self
-                    .core
-                    .state
-                    .lock()
-                    .aggressiveness
-                    .get(&factor)
-                    .copied()
-                    .unwrap_or(0);
+                let val = self.core.state.lock().aggressiveness.get(&factor).copied().unwrap_or(0);
                 args.scalars_out.push(val);
                 Ok(())
             }
@@ -460,8 +546,7 @@ impl UserClient for IoPmRootDomainUserClient {
                 Ok(())
             }
             K_PM_GET_SYSTEM_SLEEP_TYPE => {
-                args.scalars_out
-                    .push(self.core.sleep_type.load(Ordering::Acquire) as u64);
+                args.scalars_out.push(self.core.sleep_type.load(Ordering::Acquire) as u64);
                 Ok(())
             }
             K_PM_SET_DISPLAY_POWER_ON => {
@@ -482,11 +567,7 @@ impl UserClient for IoPmRootDomainUserClient {
         }
     }
 
-    fn client_memory_for_type(
-        &self,
-        _memory_type: u32,
-        _flags: u32,
-    ) -> Result<SharedMemGrant, KernReturn> {
+    fn client_memory_for_type(&self, _memory_type: u32, _flags: u32) -> Result<SharedMemGrant, KernReturn> {
         let pa = self.core.state.lock().ensure_shmem_pa();
         Ok(SharedMemGrant::new(vec![pa], true))
     }
@@ -495,12 +576,7 @@ impl UserClient for IoPmRootDomainUserClient {
         (MemCacheMode::WriteBack, 0, 0)
     }
 
-    fn register_notification_port_arc(
-        &self,
-        notify_type: u32,
-        port: Arc<IpcPort>,
-        refcon: u64,
-    ) -> Result<(), KernReturn> {
+    fn register_notification_port_arc(&self, notify_type: u32, port: Arc<IpcPort>, refcon: u64) -> Result<(), KernReturn> {
         let mut st = self.core.state.lock();
         st.prune_inactive_notify_ports();
         if port.is_active() {
@@ -510,9 +586,7 @@ impl UserClient for IoPmRootDomainUserClient {
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        let OsValue::Dict(entries) = props else {
-            return Err(KernReturn::IoBadArgument);
-        };
+        let OsValue::Dict(entries) = props else { return Err(KernReturn::IoBadArgument); };
         let mut st = self.core.state.lock();
         for (k, v) in entries {
             st.custom_props.insert(k.clone(), v.clone());
@@ -524,12 +598,7 @@ impl UserClient for IoPmRootDomainUserClient {
         if !self.closed.swap(true, Ordering::AcqRel) {
             let mut cur = self.core.open_clients.load(Ordering::Acquire);
             while cur > 0 {
-                match self.core.open_clients.compare_exchange_weak(
-                    cur,
-                    cur - 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
+                match self.core.open_clients.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => break,
                     Err(next) => cur = next,
                 }

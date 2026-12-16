@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Stage M61 (`v11.1.0`) & Wave 13 (`Phase XLIX`, `M242`) — Apple `IODTNVRAM` (`IODeviceTree:/options`),
-//! Apple EFI Firmware/SecureBoot/TRB Variable Namespaces, & `RXNV` Binary Persistence Constants
-//! (`xnu/iokit/Kernel/IONVRAM.cpp`, `xnu/iokit/IOKit/IOKitKeys.h`).
+//! Stage M61 (`v11.1.0`), Wave 13 (`Phase XLIX`, `M242`) & Wave 15 (`Phase LI`, `M252`) —
+//! Apple `IODTNVRAM` (`IODeviceTree:/options`), `efi-boot-device` / `efi-boot-device-data` Seeds
+//! for `/usr/sbin/bless` & `Startup Disk.app`, Apple EFI Firmware/SecureBoot/TRB Variable Namespaces,
+//! & `RXNV` Binary Persistence Constants (`xnu/iokit/Kernel/IONVRAM.cpp`, `xnu/iokit/IOKit/IOKitKeys.h`).
 
 pub const RXNV_MAGIC: [u8; 4] = *b"RXNV";
 pub const RXNV_VERSION: u32 = 1;
@@ -56,6 +57,36 @@ pub const DEFAULT_APPLE_EXT_FIRMWARE_FEATURES: u64 = 0x0000_0000_FDDF_F576;
 pub const DEFAULT_APPLE_EXT_FIRMWARE_FEATURES_MASK: u64 = 0x0000_0000_FFFF_FFF3;
 pub const DEFAULT_APPLE_SECURE_BOOT_POLICY: u8 = 0x02;
 pub const DEFAULT_STARTUP_MANAGER_POLICY: u8 = 0x00;
+
+/// Wave 15 (`Phase LI`, `M252`) — `/usr/sbin/bless` & `Startup Disk.app` NVRAM boot-device keys & defaults.
+pub const NVRAM_EFI_BOOT_DEVICE_KEY: &str = "efi-boot-device";
+pub const NVRAM_EFI_BOOT_DEVICE_DATA_KEY: &str = "efi-boot-device-data";
+
+/// RXNU primary `disk0s2` (`macOS Base System@2`) BSD name & GPT partition UUID (`disk_dev.rs`).
+pub const RXNU_BOOT_DISK0S2_BSD_NAME: &str = "disk0s2";
+pub const RXNU_BOOT_DISK0S2_GPT_UUID: &str = "52584E55-D150-4000-8000-000000000002";
+
+/// Mixed-endian UEFI `EFI_GUID` bytes for `52584E55-D150-4000-8000-000000000002`.
+pub const RXNU_BOOT_DISK0S2_GPT_GUID_MIXED_ENDIAN: [u8; 16] = [
+    0x55, 0x4e, 0x58, 0x52, 0x50, 0xd1, 0x00, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+];
+
+/// Default Apple `IOCFSerialize` `IOMatch` XML array for `efi-boot-device` targeting `disk0s2`.
+pub const DEFAULT_EFI_BOOT_DEVICE_XML: &str = "<array><dict><key>IOMatch</key><dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key><dict><key>UUID</key><string>52584E55-D150-4000-8000-000000000002</string></dict></dict><key>BLLastBSDName</key><string>disk0s2</string></dict></array>";
+
+/// Default 46-byte UEFI HardDrive Media Device Path (`0x04, 0x01, 0x2a, 0x00, ...`) + End-Entire
+/// (`0x7f, 0xff, 0x04, 0x00`) for `efi-boot-device-data` targeting GPT partition 2 (`disk0s2`,
+/// start LBA `64`, size `4,194,304` sectors, GUID `52584E55-D150-4000-8000-000000000002` mixed-endian).
+pub const DEFAULT_EFI_BOOT_DEVICE_DATA: [u8; 46] = [
+    0x04, 0x01, 0x2a, 0x00, // Type = Media (0x04), SubType = HardDrive (0x01), Length = 42 (0x002a LE)
+    0x02, 0x00, 0x00, 0x00, // PartitionNumber = 2 (u32 LE)
+    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // PartitionStart = LBA 64 (u64 LE)
+    0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, // PartitionSize = 0x0040_0000 LBAs (u64 LE)
+    0x55, 0x4e, 0x58, 0x52, 0x50, 0xd1, 0x00, 0x40, // Signature GUID Data1..Data3 (mixed-endian)
+    0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, // Signature GUID Data4 (big-endian)
+    0x02, 0x02, // MBRType = 0x02 (GPT), SignatureType = 0x02 (GUID)
+    0x7f, 0xff, 0x04, 0x00, // End-Entire Device Path (Type 0x7f, SubType 0xff, Length 4)
+];
 
 /// Special `IODTNVRAM::setProperties` control keys (`xnu/iokit/IOKit/IOKitKeys.h`).
 pub const IONVRAM_DELETE_PROPERTY_KEY: &str = "IONVRAM-DELETE-PROPERTY";

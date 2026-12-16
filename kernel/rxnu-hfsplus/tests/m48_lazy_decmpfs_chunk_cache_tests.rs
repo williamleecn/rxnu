@@ -1,7 +1,7 @@
-//! Wave 12 Step 12.2 & Group E — Integration & Unit Tests for Zero-Alloc `decode_decmpfs_chunk_*_into`
+//! Wave 12 Step 12.2, Group E & Wave 15 — Integration & Unit Tests for Zero-Alloc `decode_decmpfs_chunk_*_into`
 //! (including `0xFF` & Apple LZVN `0x06` raw chunk escapes), `128 MiB` True-LRU `DecmpfsChunkLruCache`,
-//! Hybrid `16 MiB` Eager `make_node_page_source`, and Lazy `64 KiB`-Chunk Type 4 (`zlib`) & Type 8 (`LZVN`)
-//! Resource-Fork `DecmpfsPageSource`.
+//! `256 KiB` Default Lazy `make_node_page_source` (plus `16 MiB` `DECMPFS_LAZY_THRESHOLD_BYTES` Eager Override),
+//! and Lazy `64 KiB`-Chunk Type 4 (`zlib`) & Type 8 (`LZVN`) Resource-Fork `DecmpfsPageSource`.
 
 #![forbid(unsafe_code)]
 
@@ -257,6 +257,7 @@ fn make_decmpfs_hdr(comp_type: u32, uncomp_sz: u64) -> Vec<u8> {
 #[test]
 fn test_w12_zero_alloc_decode_decmpfs_chunk_zlib_and_lzvn_into_buffers() {
     assert_eq!(DECMPFS_LAZY_THRESHOLD_BYTES, 16 * 1024 * 1024);
+    assert_eq!(DECMPFS_PAGE_SOURCE_LAZY_THRESHOLD_BYTES, 256 * 1024);
     assert_eq!(DECMPFS_CHUNK_CACHE_MAX_BYTES, 128 * 1024 * 1024);
 
     let (plain64, lzvn64) = make_compressible_pattern_and_lzvn(0x37, DECMPFS_CHUNK_SIZE);
@@ -534,16 +535,36 @@ fn test_w12_lazy_multi_chunk_type4_zlib_and_type8_lzvn_page_source_matches_full_
     assert_eq!(&tail8_buf[..25_000], &t8_expected[tail8_off..]);
     assert_eq!(ps8.read_at(t8_expected.len() as u64, &mut tail8_buf).unwrap(), 0);
 
-    // 6. Default `make_node_page_source` (`<= 16 MiB` threshold) eagerly populates `decmpfs_cache` in 1 bulk read!
-    let eager4 = vol.make_node_page_source(&info4).unwrap();
-    let eager8 = vol.make_node_page_source(&info8).unwrap();
-    assert_eq!(vol.decmpfs_cache_stats().0, 2);
+    // 6. Wave 15: Default `make_node_page_source` (`<= 256 KiB` threshold) keeps `~279 KiB` / `~285 KiB`
+    //    Type-4/Type-8 files lazy (`decmpfs_cache_stats().0 == 0`) and serves `read_at` via `decmpfs_chunk_cache`,
+    //    while explicit `DECMPFS_LAZY_THRESHOLD_BYTES` (`16 MiB`) and `read_all` populate `decmpfs_cache`!
+    let hits_before_default = vol.decmpfs_chunk_cache_stats().2;
+    let default_lazy4 = vol.make_node_page_source(&info4).unwrap();
+    let default_lazy8 = vol.make_node_page_source(&info8).unwrap();
+    assert_eq!(vol.decmpfs_cache_stats().0, 0);
     let mut full4 = vec![0u8; t4_expected.len()];
-    assert_eq!(eager4.read_at(0, &mut full4).unwrap(), t4_expected.len());
+    assert_eq!(default_lazy4.read_at(0, &mut full4).unwrap(), t4_expected.len());
     assert_eq!(full4, t4_expected);
     let mut full8 = vec![0u8; t8_expected.len()];
+    assert_eq!(default_lazy8.read_at(0, &mut full8).unwrap(), t8_expected.len());
+    assert_eq!(full8, t8_expected);
+    assert_eq!(vol.decmpfs_cache_stats().0, 0);
+    assert_eq!(vol.decmpfs_chunk_cache_stats().2, hits_before_default + 10);
+
+    let eager4 = vol
+        .make_node_page_source_with_threshold(&info4, DECMPFS_LAZY_THRESHOLD_BYTES)
+        .unwrap();
+    let eager8 = vol
+        .make_node_page_source_with_threshold(&info8, DECMPFS_LAZY_THRESHOLD_BYTES)
+        .unwrap();
+    assert_eq!(vol.decmpfs_cache_stats().0, 2);
+    full4.fill(0);
+    assert_eq!(eager4.read_at(0, &mut full4).unwrap(), t4_expected.len());
+    assert_eq!(full4, t4_expected);
+    full8.fill(0);
     assert_eq!(eager8.read_at(0, &mut full8).unwrap(), t8_expected.len());
     assert_eq!(full8, t8_expected);
     assert_eq!(vol.read_all("/BigZlibType4.dylib").unwrap(), t4_expected);
     assert_eq!(vol.read_all("/BigLzvnType8.dylib").unwrap(), t8_expected);
+    assert_eq!(vol.decmpfs_cache_stats().0, 2);
 }

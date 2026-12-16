@@ -1,0 +1,333 @@
+//! Process, signal, vnode notification delivery, timer deadline query, and zero-`Vec`
+//! single-pass `poll_ready_knotes` engine for `KqueueInstance`.
+
+use super::{
+    EV_ADD, EV_CLEAR, EV_DELETE, EV_DISABLE, EV_DISPATCH, EV_ENABLE, EV_EOF, EV_ONESHOT,
+    EV_RECEIPT, EV_UDATA_SPECIFIC, EV_VANISHED, EVFILT_MACHPORT, EVFILT_PROC, EVFILT_READ,
+    EVFILT_SIGNAL, EVFILT_TIMER, EVFILT_USER, EVFILT_VNODE, EVFILT_WORKLOOP, EVFILT_WRITE,
+    KeventQosWire, Knote, KqueueInstance, MACH_RCV_MSG_FFLAG, NOTE_EXIT, NOTE_EXITSTATUS,
+    NOTE_RENAME, NOTE_WL_THREAD_REQUEST,
+};
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use rxnu_mach::{IpcSpace, PortName};
+
+impl KqueueInstance {
+    /// Delivers an `EVFILT_PROC` lifecycle notification (`NOTE_EXIT`, `NOTE_FORK`, `NOTE_EXEC`, `NOTE_SIGNAL`).
+    pub fn notify_proc_event(&self, pid: u32, event_fflag: u32, status_or_child_data: i64) {
+        let mut g = self.notes.lock();
+        for (_, kn) in
+            g.range_mut((EVFILT_PROC, pid as u64, 0)..=(EVFILT_PROC, pid as u64, u64::MAX))
+        {
+            let mask = if kn.watch_fflags == 0 {
+                NOTE_EXIT
+            } else {
+                kn.watch_fflags
+            };
+            if (mask & event_fflag) != 0
+                || (event_fflag == NOTE_EXIT && (mask & NOTE_EXITSTATUS) != 0)
+            {
+                let exit_st_bit = if event_fflag == NOTE_EXIT {
+                    mask & NOTE_EXITSTATUS
+                } else {
+                    0
+                };
+                kn.pending_fflags |= event_fflag | exit_st_bit;
+                kn.data = if event_fflag == NOTE_EXIT {
+                    if exit_st_bit != 0 {
+                        ((status_or_child_data as u64) & 0xFFFF) as i64
+                    } else {
+                        0
+                    }
+                } else {
+                    status_or_child_data
+                };
+                kn.triggered = true;
+            }
+        }
+    }
+
+    pub fn notify_proc_exit(&self, pid: u32, exit_status: i32) {
+        self.notify_proc_event(pid, NOTE_EXIT, exit_status as i64);
+    }
+
+    /// Delivers an `EVFILT_SIGNAL` knote notification when `signo` is posted to the process.
+    pub fn notify_signal(&self, signo: u32) {
+        let mut g = self.notes.lock();
+        for (_, kn) in
+            g.range_mut((EVFILT_SIGNAL, signo as u64, 0)..=(EVFILT_SIGNAL, signo as u64, u64::MAX))
+        {
+            kn.data = kn.data.saturating_add(1).max(1);
+            kn.triggered = true;
+        }
+    }
+
+    /// Delivers an `EVFILT_VNODE` notification (`NOTE_DELETE`/`NOTE_WRITE`/`NOTE_EXTEND`/`NOTE_ATTRIB`/
+    /// `NOTE_LINK`/`NOTE_RENAME`/`NOTE_REVOKE`/`NOTE_FUNLOCK`) to all knotes watching `canonical_path`.
+    pub fn notify_vnode_event(&self, canonical_path: &str, vnode_fflags: u32) {
+        let mut g = self.notes.lock();
+        for (&(filt, _, _), kn) in g.iter_mut() {
+            if filt == EVFILT_VNODE && kn.vnode_path.as_deref() == Some(canonical_path) {
+                let matched = kn.watch_fflags & vnode_fflags;
+                if matched != 0 {
+                    kn.pending_fflags |= matched;
+                    kn.triggered = true;
+                }
+            }
+        }
+    }
+
+    /// Fires `NOTE_RENAME` on all `EVFILT_VNODE` knotes attached to `old_canonical` and updates
+    /// their bound vnode path to `new_canonical` so subsequent writes/unlinks continue tracking the open vnode!
+    pub fn notify_vnode_rename(&self, old_canonical: &str, new_canonical: &str) {
+        let mut g = self.notes.lock();
+        for (&(filt, _, _), kn) in g.iter_mut() {
+            if filt == EVFILT_VNODE && kn.vnode_path.as_deref() == Some(old_canonical) {
+                kn.vnode_path = Some(String::from(new_canonical));
+                if (kn.watch_fflags & NOTE_RENAME) != 0 {
+                    kn.pending_fflags |= NOTE_RENAME;
+                    kn.triggered = true;
+                }
+            }
+        }
+    }
+
+    /// Returns the earliest `monotonic_ns()` deadline among enabled `EVFILT_TIMER` knotes, if any.
+    pub fn earliest_timer_deadline_ns(&self) -> Option<u64> {
+        self.earliest_timer_deadline_ns_for_bucket(None)
+    }
+
+    /// Returns the earliest armed (`< u64::MAX`) `EVFILT_TIMER` deadline, optionally filtered by `EventManager` QoS bucket.
+    pub fn earliest_timer_deadline_ns_for_bucket(
+        &self,
+        event_mgr_bucket: Option<bool>,
+    ) -> Option<u64> {
+        let g = self.notes.lock();
+        g.values()
+            .filter(|kn| {
+                if !kn.enabled || kn.filter != EVFILT_TIMER || kn.timer_deadline_ns == u64::MAX {
+                    return false;
+                }
+                if let Some(want_mgr) = event_mgr_bucket {
+                    let is_mgr = ((kn.qos as u32)
+                        & crate::psynch_consts::PTHREAD_PRIORITY_EVENT_MANAGER_FLAG)
+                        != 0;
+                    if is_mgr != want_mgr {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|kn| kn.timer_deadline_ns)
+            .min()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn poll_ready_knotes(
+        &self,
+        g: &mut BTreeMap<(i16, u64, u64), Knote>,
+        ipc: &IpcSpace,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
+        vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
+        max_events: usize,
+        event_mgr_filter: Option<bool>,
+        poll_now_ns: u64,
+    ) -> Vec<KeventQosWire> {
+        let mut ready = Vec::with_capacity(max_events.min(16));
+        let mut oneshot_inline = [(0i16, 0u64, 0u64); 8];
+        let mut oneshot_inline_len = 0usize;
+        let mut oneshot_spill: Vec<(i16, u64, u64)> = Vec::new();
+
+        for (&key, kn) in g.iter_mut() {
+            if ready.len() >= max_events {
+                break;
+            }
+            if !kn.enabled {
+                continue;
+            }
+            if let Some(want_mgr) = event_mgr_filter {
+                let is_mgr = ((kn.qos as u32)
+                    & crate::psynch_consts::PTHREAD_PRIORITY_EVENT_MANAGER_FLAG)
+                    != 0;
+                if is_mgr != want_mgr {
+                    continue;
+                }
+            }
+
+            if let Some(poll_fn) = fd_poll {
+                if kn.filter == EVFILT_READ {
+                    let (readable, writable) = poll_fn(kn.ident as i32);
+                    let pty_status = if readable > 0 || writable {
+                        if let Some(vfn) = fd_vnode_path {
+                            if kn
+                                .vnode_path
+                                .as_deref()
+                                .is_none_or(|p| p.starts_with("__pty_"))
+                            {
+                                kn.vnode_path = vfn(kn.ident as i32);
+                            }
+                        }
+                        kn.vnode_path
+                            .as_deref()
+                            .and_then(crate::ipc_tty::poll_pty_evfilt_read)
+                    } else {
+                        None
+                    };
+                    if let Some((pty_rd, peer_eof)) = pty_status {
+                        kn.data = pty_rd as i64;
+                        kn.pty_eof = peer_eof;
+                        kn.triggered = pty_rd > 0 || peer_eof;
+                    } else {
+                        kn.pty_eof = false;
+                        kn.data = readable as i64;
+                        kn.triggered = readable > 0;
+                    }
+                } else if kn.filter == EVFILT_WRITE {
+                    let (_, writable) = poll_fn(kn.ident as i32);
+                    if writable {
+                        kn.data = 4096;
+                        kn.triggered = true;
+                    } else {
+                        kn.triggered = false;
+                    }
+                }
+            }
+
+            if kn.filter == EVFILT_MACHPORT {
+                let pname = PortName(kn.ident as u32);
+                if (kn.watch_fflags & MACH_RCV_MSG_FFLAG) == 0 {
+                    if let Some(member) = ipc.first_ready_member_on_port_or_pset(pname) {
+                        let data_val = member.raw() as i64;
+                        kn.data = data_val;
+                        kn.triggered = true;
+                    } else {
+                        kn.triggered = false;
+                    }
+                } else {
+                    let pending = ipc.pending_messages_on_port_or_pset(pname).unwrap_or(0);
+                    if pending > 0 {
+                        kn.data = pending as i64;
+                        kn.triggered = true;
+                    } else {
+                        kn.triggered = false;
+                    }
+                }
+            }
+
+            if kn.filter == EVFILT_TIMER {
+                if kn.timer_deadline_ns < u64::MAX && poll_now_ns >= kn.timer_deadline_ns {
+                    let elapsed = poll_now_ns.saturating_sub(kn.timer_deadline_ns);
+                    let expirations = if kn.timer_period_ns > 0 {
+                        (elapsed / kn.timer_period_ns).saturating_add(1)
+                    } else {
+                        1
+                    };
+                    kn.data = expirations as i64;
+                    kn.triggered = true;
+                    if kn.timer_period_ns > 0 {
+                        kn.timer_deadline_ns = poll_now_ns.saturating_add(kn.timer_period_ns);
+                    } else {
+                        kn.timer_deadline_ns = u64::MAX;
+                    }
+                } else {
+                    kn.triggered = false;
+                }
+            }
+
+            if !kn.triggered {
+                continue;
+            }
+
+            if kn.filter == EVFILT_WORKLOOP
+                && (kn.watch_fflags & NOTE_WL_THREAD_REQUEST) != 0
+                && !self.allow_workloop_thread_request_emit(kn, vm_read_u64)
+            {
+                continue;
+            }
+
+            let out_fflags = if (kn.filter == EVFILT_MACHPORT
+                && (kn.watch_fflags & MACH_RCV_MSG_FFLAG) == 0)
+                || matches!(kn.filter, EVFILT_TIMER | EVFILT_SIGNAL)
+            {
+                0
+            } else if kn.filter == EVFILT_USER {
+                kn.pending_fflags & 0x00FF_FFFF
+            } else if kn.pending_fflags != 0 {
+                kn.pending_fflags
+            } else {
+                kn.watch_fflags
+            };
+
+            let extra_flags = if kn.filter == EVFILT_PROC && (out_fflags & NOTE_EXIT) != 0 {
+                EV_ONESHOT
+                    | EV_EOF
+                    | if (kn.flags & EV_UDATA_SPECIFIC) != 0 {
+                        EV_DELETE
+                    } else {
+                        0
+                    }
+            } else if kn.filter == EVFILT_READ && kn.pty_eof {
+                EV_EOF
+            } else {
+                0
+            };
+            let mut out_ext = kn.ext;
+            if kn.filter == EVFILT_TIMER {
+                out_ext[0] = 0;
+            }
+            ready.push(KeventQosWire {
+                ident: kn.ident,
+                filter: kn.filter,
+                flags: (kn.flags & !(EV_ADD | EV_ENABLE | EV_DISABLE | EV_RECEIPT | EV_VANISHED))
+                    | extra_flags,
+                qos: kn.qos,
+                udata: kn.udata,
+                fflags: out_fflags,
+                xflags: 0,
+                data: kn.data,
+                ext: out_ext,
+            });
+
+            if kn.filter == EVFILT_USER {
+                kn.triggered = false;
+                if (kn.flags & EV_CLEAR) != 0 {
+                    kn.pending_fflags = 0;
+                }
+            } else if (kn.flags & EV_CLEAR) != 0
+                || matches!(
+                    kn.filter,
+                    EVFILT_MACHPORT | EVFILT_WORKLOOP | EVFILT_TIMER | EVFILT_SIGNAL | EVFILT_PROC
+                )
+            {
+                kn.triggered = false;
+                kn.pending_fflags = 0;
+                if kn.filter == EVFILT_SIGNAL {
+                    kn.data = 0;
+                }
+            }
+            if (kn.flags & EV_DISPATCH) != 0 {
+                kn.enabled = false;
+            }
+            let remove_oneshot = (kn.flags & EV_ONESHOT) != 0
+                || (kn.filter == EVFILT_PROC && (out_fflags & NOTE_EXIT) != 0);
+            if remove_oneshot {
+                if oneshot_inline_len < oneshot_inline.len() {
+                    oneshot_inline[oneshot_inline_len] = key;
+                    oneshot_inline_len += 1;
+                } else {
+                    oneshot_spill.push(key);
+                }
+            }
+        }
+
+        for key in &oneshot_inline[..oneshot_inline_len] {
+            g.remove(key);
+        }
+        for key in &oneshot_spill {
+            g.remove(key);
+        }
+        ready
+    }
+}

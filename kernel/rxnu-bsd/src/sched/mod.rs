@@ -260,7 +260,9 @@ impl SchedulerInner {
                 SchedProcState::SleepingUntilNs(deadline) => {
                     let expired = now_ns >= deadline;
                     let raw_rax = t.ctx.rax & 0xFFFF_FFFF;
-                    let sig_ready = if expired {
+                    let is_mach_rcv =
+                        !t.sleep_is_post_syscall && matches!(raw_rax, 0x0100_001F | 0x0100_0020);
+                    let sig_ready = if expired && !is_mach_rcv {
                         false
                     } else {
                         let is_sigwait = !t.sleep_is_post_syscall
@@ -269,16 +271,31 @@ impl SchedulerInner {
                         sigs.has_deliverable_for_thread(t.proc.pid, t.tid)
                             || (is_sigwait && sigs.has_any_pending_raw())
                     };
-                    let mach_rcv_ready = !expired
-                        && !sig_ready
-                        && !t.sleep_is_post_syscall
-                        && matches!(raw_rax, 0x0100_001F | 0x0100_0020)
-                        && {
-                            let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
-                            let ipc = t.proc.task.ipc.lock();
-                            !ipc.is_active_receive_or_pset(rp)
-                                || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
-                        };
+                    let (mach_rcv_ready, next_mk_dl) = if !sig_ready && is_mach_rcv {
+                        let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
+                        let ipc = t.proc.task.ipc.lock();
+                        let ready = !ipc.is_active_receive_or_pset(rp)
+                            || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0;
+                        let mk_dl = if !ready && expired { ipc.next_mk_timer_deadline_ns() } else { None };
+                        (ready, mk_dl)
+                    } else {
+                        (false, None)
+                    };
+                    if expired && is_mach_rcv && !sig_ready && !mach_rcv_ready {
+                        if let Some(eff_dl) = t.io_wait_deadline_ns.filter(|&d| now_ns < d) {
+                            let max_idle = next_mk_dl.map_or(
+                                qos_clutch_consts::MACH_RCV_DEFAULT_IDLE_SLICE_NS,
+                                |dl| dl.saturating_sub(now_ns).clamp(
+                                    qos_clutch_consts::MK_TIMER_SLEEP_SLICE_MIN_NS,
+                                    qos_clutch_consts::MK_TIMER_SLEEP_SLICE_MAX_NS,
+                                ),
+                            );
+                            let next_slice = now_ns.saturating_add((eff_dl - now_ns).min(max_idle));
+                            t.state = SchedProcState::SleepingUntilNs(next_slice);
+                            next_min_dl = next_min_dl.min(next_slice);
+                            continue;
+                        }
+                    }
                     if expired || sig_ready || mach_rcv_ready {
                         let boost_interactive =
                             t.sleep_is_post_syscall || sig_ready || mach_rcv_ready;
@@ -295,10 +312,7 @@ impl SchedulerInner {
                         next_min_dl = next_min_dl.min(deadline);
                     }
                 }
-                SchedProcState::BlockedSemaphore {
-                    sem_kuid,
-                    deadline_ns,
-                } => {
+                SchedProcState::BlockedSemaphore { sem_kuid, deadline_ns } => {
                     if rxnu_mach::is_semaphore_destroyed(sem_kuid) {
                         t.ctx.rax = rxnu_mach::KernReturn::Terminated.code() as u64;
                         t.ctx.rflags &= !1u64;
@@ -328,10 +342,7 @@ impl SchedulerInner {
                         next_min_dl = next_min_dl.min(deadline);
                     }
                 }
-                SchedProcState::BlockedWorkloopSync {
-                    wl_id,
-                    waiter_ident,
-                } => {
+                SchedProcState::BlockedWorkloopSync { wl_id, waiter_ident } => {
                     let woke = t
                         .proc
                         .workloop_kqueues
@@ -435,30 +446,16 @@ impl SchedulerInner {
             .enumerate()
             .filter_map(|(i, t)| match t.state {
                 SchedProcState::SleepingUntilNs(d) if i != from => Some((i, d)),
-                SchedProcState::BlockedUlock {
-                    deadline_ns: Some(d),
-                    ..
-                } => Some((i, d)),
-                SchedProcState::BlockedSemaphore {
-                    deadline_ns: Some(d),
-                    ..
-                } => Some((i, d)),
-                SchedProcState::BlockedPsynch {
-                    is_cv: true,
-                    deadline_ns: Some(d),
-                    ..
-                } => Some((i, d)),
+                SchedProcState::BlockedUlock { deadline_ns: Some(d), .. } => Some((i, d)),
+                SchedProcState::BlockedSemaphore { deadline_ns: Some(d), .. } => Some((i, d)),
+                SchedProcState::BlockedPsynch { is_cv: true, deadline_ns: Some(d), .. } => Some((i, d)),
                 _ => None,
             })
             .min_by_key(|&(_, d)| d)
         {
             let now_pre = monotonic_ns();
             let raw_wq_dl = self.earliest_workq_timer_deadline_ns().unwrap_or(u64::MAX);
-            let wq_dl = if raw_wq_dl <= now_pre {
-                u64::MAX
-            } else {
-                raw_wq_dl
-            };
+            let wq_dl = if raw_wq_dl <= now_pre { u64::MAX } else { raw_wq_dl };
             let wait_until = deadline.min(wq_dl);
             while monotonic_ns() < wait_until {
                 pump_hw_network_io();
@@ -485,8 +482,7 @@ impl SchedulerInner {
             if let Some(ready_idx) = self.next_ready_after(from) {
                 return Some(ready_idx);
             }
-            if monotonic_ns() >= deadline
-                && matches!(self.tasks[sleep_idx].state, SchedProcState::SleepingUntilNs(_))
+            if matches!(self.tasks[sleep_idx].state, SchedProcState::SleepingUntilNs(d) if monotonic_ns() >= d)
                 && !self.tasks[sleep_idx]
                     .proc
                     .task
@@ -548,15 +544,7 @@ impl SchedulerInner {
                     SignalDisposition::InvokeHandler { sig, action } => {
                         if let Some(mut sig_ctx) =
                             wait_sig::build_ring3_signal_handler_context_for_thread(
-                                &proc,
-                                cur_tid,
-                                sig,
-                                &action,
-                                0,
-                                0,
-                                0,
-                                0,
-                                *interrupted_ctx,
+                                &proc, cur_tid, sig, &action, 0, 0, 0, 0, *interrupted_ctx,
                             )
                         {
                             sig_ctx.rflags |= 0x200;
@@ -621,36 +609,22 @@ impl SchedulerInner {
             return PreemptDecision::FinishSchedulerLoop(0);
         }
 
-        if let Some((sleep_idx, deadline)) = self
+        while let Some((sleep_idx, deadline)) = self
             .tasks
             .iter()
             .enumerate()
             .filter_map(|(i, t)| match t.state {
                 SchedProcState::SleepingUntilNs(d) => Some((i, d)),
-                SchedProcState::BlockedUlock {
-                    deadline_ns: Some(d),
-                    ..
-                } => Some((i, d)),
-                SchedProcState::BlockedSemaphore {
-                    deadline_ns: Some(d),
-                    ..
-                } => Some((i, d)),
-                SchedProcState::BlockedPsynch {
-                    is_cv: true,
-                    deadline_ns: Some(d),
-                    ..
-                } => Some((i, d)),
+                SchedProcState::BlockedUlock { deadline_ns: Some(d), .. } => Some((i, d)),
+                SchedProcState::BlockedSemaphore { deadline_ns: Some(d), .. } => Some((i, d)),
+                SchedProcState::BlockedPsynch { is_cv: true, deadline_ns: Some(d), .. } => Some((i, d)),
                 _ => None,
             })
             .min_by_key(|&(_, d)| d)
         {
             let now_pre = monotonic_ns();
             let raw_wq_dl = self.earliest_workq_timer_deadline_ns().unwrap_or(u64::MAX);
-            let wq_dl = if raw_wq_dl <= now_pre {
-                u64::MAX
-            } else {
-                raw_wq_dl
-            };
+            let wq_dl = if raw_wq_dl <= now_pre { u64::MAX } else { raw_wq_dl };
             let wait_until = deadline.min(wq_dl);
             while monotonic_ns() < wait_until {
                 pump_hw_network_io();
@@ -677,8 +651,7 @@ impl SchedulerInner {
             if let Some(ready_idx) = self.next_ready_after(cur) {
                 return self.activate_ready_task_with_signals(ready_idx, cur);
             }
-            if monotonic_ns() >= deadline
-                && matches!(self.tasks[sleep_idx].state, SchedProcState::SleepingUntilNs(_))
+            if matches!(self.tasks[sleep_idx].state, SchedProcState::SleepingUntilNs(d) if monotonic_ns() >= d)
                 && !self.tasks[sleep_idx]
                     .proc
                     .task

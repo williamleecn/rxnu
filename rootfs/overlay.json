@@ -190,7 +190,6 @@
         "com.apple.coreservices.appleevents.plist",
         "com.apple.coreservices.sharedfilelistd.plist",
         "com.apple.FileCoordination.plist",
-        "com.apple.cvmsServ.plist",
         "com.apple.lsd.plist",
         "com.apple.distnoted.xpc.daemon.plist",
         "com.apple.secinitd.plist",
@@ -223,11 +222,8 @@
         "com.apple.xpc.smd.plist",
         "com.apple.system_installd.plist",
         "com.apple.installd.plist",
-        "com.apple.InstallerDiagnostics.installerdiagd.BaseSystem.plist",
         "com.apple.SCHelper.plist",
-        "com.apple.bootinstalld.plist",
-        "com.apple.corestorage.corestoragehelperd.installer.plist",
-        "com.apple.softwareupdatemaccontrollerd.plist"
+        "com.apple.bootinstalld.plist"
       ],
       "/System/Library/LaunchAgents": [
         "com.apple.recoveryos_agent.plist",
@@ -243,8 +239,6 @@
         "com.apple.trustd.agent.plist",
         "com.apple.TrustEvaluationAgent.plist",
         "com.apple.UserEventAgent-Aqua.plist",
-        "com.apple.cvmsCompAgent_x86_64.plist",
-        "com.apple.cvmsCompAgent_x86_64_1.plist",
         "com.apple.secd.plist",
         "com.apple.security.agent.plist",
         "com.apple.CoreAuthentication.agent.plist",

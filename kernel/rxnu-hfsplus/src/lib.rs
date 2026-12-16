@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 
 //! `rxnu-hfsplus` — 100% `#![forbid(unsafe_code)]` Read-Only Apple TN1150 HFS Plus (`H+` v4 & `HX` v5)
-//! Filesystem Driver (`Stages M33 & M36`, `Wave 13`) with Zero-Copy `Arc<[u8]>` B-Tree Node Cache,
+//! Filesystem Driver (`Stages M33 & M36`, `Waves 13 & 15`) with Zero-Copy `Arc<[u8]>` B-Tree Node Cache,
 //! Zero-Alloc Positive/Negative Dentry & Dual-Mode Path Caches, `64 KiB` Contiguous Extent Cluster
-//! Read-Ahead, and Demand-Paged `HfsPlusPageSource` mounting official Apple `BaseSystem_15.2_24C101.dmg`
-//! (`54,920` files, `12,466` folders).
+//! Read-Ahead, and `256 KiB`-Threshold Lazy `decmpfs` Demand-Paged `HfsPlusPageSource` mounting
+//! official Apple `BaseSystem_15.2_24C101.dmg` (`54,920` files, `12,466` folders).
 
 extern crate alloc;
 
@@ -115,7 +115,12 @@ pub struct HfsPlusVolume {
     dentry_cache: IrqSpinLock<DentryLruCache>,
     path_cache: IrqSpinLock<PathLruCache>,
     pub(crate) dir_cache: IrqSpinLock<DirLruCache>,
+    pub(crate) decmpfs_has_eager: core::sync::atomic::AtomicBool,
     pub(crate) decmpfs_cache: IrqSpinLock<DecmpfsLruCache>,
+    pub(crate) decmpfs_chunk_cache: IrqSpinLock<cache::DecmpfsChunkLruCache>,
+    pub(crate) decmpfs_scratch: IrqSpinLock<cache::DecmpfsScratchPool>,
+    pub(crate) decmpfs_rsrc_tables:
+        IrqSpinLock<alloc::collections::BTreeMap<u32, (xattr_decmpfs::DecmpfsCodec, usize, Arc<[(u64, u32)]>)>>,
 }
 
 impl HfsPlusVolume {
@@ -201,7 +206,13 @@ impl HfsPlusVolume {
             dentry_cache: IrqSpinLock::new(DentryLruCache::new()),
             path_cache: IrqSpinLock::new(PathLruCache::new()),
             dir_cache: IrqSpinLock::new(DirLruCache::new()),
+            decmpfs_has_eager: core::sync::atomic::AtomicBool::new(false),
             decmpfs_cache: IrqSpinLock::new(DecmpfsLruCache::new()),
+            decmpfs_chunk_cache: IrqSpinLock::new(cache::DecmpfsChunkLruCache::with_max_bytes(
+                consts::DECMPFS_VOLUME_CHUNK_CACHE_MAX_BYTES,
+            )),
+            decmpfs_scratch: IrqSpinLock::new(cache::DecmpfsScratchPool::new()),
+            decmpfs_rsrc_tables: IrqSpinLock::new(alloc::collections::BTreeMap::new()),
         };
 
         let mut cat_n0 = vec![0u8; 512];
@@ -210,10 +221,7 @@ impl HfsPlusVolume {
 
         if extents_fork.logical_size >= 512 {
             let mut ext_n0 = vec![0u8; 512];
-            if tmp_vol
-                .read_fork_range(CNID_EXTENTS_FILE, &extents_fork, 0, &mut ext_n0)
-                .is_ok()
-            {
+            if tmp_vol.read_fork_range(CNID_EXTENTS_FILE, &extents_fork, 0, &mut ext_n0).is_ok() {
                 tmp_vol.extents_bt = BtHeader::parse_from_node0(&ext_n0).ok();
             }
         }
@@ -318,11 +326,7 @@ impl HfsPlusVolume {
                     out.push('/');
                     out.push_str(seg);
                 }
-                return Ok(Some(if out.is_empty() {
-                    String::from("/")
-                } else {
-                    out
-                }));
+                return Ok(Some(if out.is_empty() { String::from("/") } else { out }));
             }
             cur = parent_cnid;
         }
@@ -338,9 +342,7 @@ impl HfsPlusVolume {
             return Err(HfsError::Storage(StorageError::OutOfBounds));
         }
         let max_avail = self.total_blocks - alloc_block;
-        let cluster = run_blocks
-            .clamp(1, MAX_CLUSTER_READAHEAD_BLOCKS)
-            .min(max_avail) as usize;
+        let cluster = run_blocks.clamp(1, MAX_CLUSTER_READAHEAD_BLOCKS).min(max_avail) as usize;
         let bsz = self.block_size;
         let lba = (alloc_block as u64) * self.sectors_per_block;
         let mut buf = vec![0u8; cluster * bsz];
@@ -476,9 +478,7 @@ impl HfsPlusVolume {
             return Err(HfsError::CorruptBTree);
         }
         let arc_node: Arc<[u8]> = Arc::from(buf);
-        self.btree_cache
-            .lock()
-            .insert((cnid, node_num), Arc::clone(&arc_node));
+        self.btree_cache.lock().insert((cnid, node_num), Arc::clone(&arc_node));
         Ok(arc_node)
     }
 
@@ -518,9 +518,7 @@ impl HfsPlusVolume {
             }
             None => None,
         };
-        self.dentry_cache
-            .lock()
-            .insert(parent_cnid, String::from(seg), res.clone());
+        self.dentry_cache.lock().insert(parent_cnid, String::from(seg), res.clone());
         Ok(res)
     }
 
@@ -697,11 +695,7 @@ impl HfsPlusVolume {
                     if target.starts_with('/') {
                         stack.clear();
                     }
-                    for t_seg in target
-                        .split('/')
-                        .filter(|s| !s.is_empty() && *s != ".")
-                        .rev()
-                    {
+                    for t_seg in target.split('/').filter(|s| !s.is_empty() && *s != ".").rev() {
                         pending.push(String::from(t_seg));
                     }
                     continue;
@@ -814,9 +808,7 @@ impl HfsPlusVolume {
             });
         }
         let arc_entries: Arc<[HfsDirEntry]> = Arc::from(entries);
-        self.dir_cache
-            .lock()
-            .insert(dir_info.cnid, Arc::clone(&arc_entries));
+        self.dir_cache.lock().insert(dir_info.cnid, Arc::clone(&arc_entries));
         Ok(arc_entries)
     }
 
@@ -835,14 +827,7 @@ impl HfsPlusVolume {
                 is_decmpfs,
             } => {
                 if is_decmpfs {
-                    let full = self.decompress_decmpfs_cached(info.cnid, resource_fork)?;
-                    let off = offset as usize;
-                    if off >= full.len() || dst.is_empty() {
-                        return Ok(0);
-                    }
-                    let take = (full.len() - off).min(dst.len());
-                    dst[..take].copy_from_slice(&full[off..off + take]);
-                    Ok(take)
+                    self.read_decmpfs_file_range(info.cnid, resource_fork, offset, dst)
                 } else {
                     self.read_fork_range(info.cnid, data_fork, offset, dst)
                 }
@@ -862,9 +847,7 @@ impl HfsPlusVolume {
                 is_decmpfs,
             } => {
                 if is_decmpfs {
-                    Ok(self
-                        .decompress_decmpfs_cached(info.cnid, resource_fork)?
-                        .to_vec())
+                    Ok(self.decompress_decmpfs_cached(info.cnid, resource_fork)?.to_vec())
                 } else {
                     let mut out = vec![0u8; data_fork.logical_size as usize];
                     if !out.is_empty() {

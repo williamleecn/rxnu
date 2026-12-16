@@ -1,6 +1,7 @@
-//! Stage M36 (`v6.1.0`), Stage M46 (`v8.1.0`), Wave 12 & Wave 13 — Bounded Zero-Copy Block, B-Tree Node,
-//! Zero-Alloc `&str` Positive/Negative Dentry & Dual-Mode Path Caches, Directory `readdir`, Full-File
-//! `decmpfs`, and `128 MiB` True-LRU `64 KiB`-Chunk `DecmpfsChunkLruCache` Decompression Caches.
+//! Stage M36 (`v6.1.0`), Stage M46 (`v8.1.0`), Wave 12, Wave 13 & Wave 15 — Bounded Zero-Copy Block,
+//! B-Tree Node, Zero-Alloc `&str` Positive/Negative Dentry & Dual-Mode Path Caches, Directory `readdir`,
+//! Full-File `decmpfs`, `128 MiB` `O(1)`-MRU + `O(log N)` True-LRU `64 KiB`-Chunk `DecmpfsChunkLruCache`,
+//! and Bounded `DecmpfsScratchPool` Decompression Buffers.
 //!
 //! Eliminates `O(K^2)` UTF-16BE B-Tree traversals, per-lookup heap `String` allocations, `dyld`/`CFBundle`
 //! `ENOENT` localization storms, and redundant software LZVN/zlib `com.apple.decmpfs` decompressions:
@@ -10,17 +11,20 @@
 //! 4. `PathLruCache`: separate `follow_leaf = false | true` positive (`16,384`) & negative `ENOENT` (`16,384`)
 //!    tables with zero-alloc `&str` lookup and hit/miss telemetry.
 //! 5. `DirLruCache`: `dir_cnid -> Arc<[HfsDirEntry]>` (`1,024` decoded directories).
-//! 6. `DecmpfsLruCache`: `file_cnid -> Arc<[u8]>` + embedded `DecmpfsChunkLruCache` (`(cnid, chunk_idx) -> Arc<[u8]>`).
+//! 6. `DecmpfsLruCache`: `file_cnid -> Arc<[u8]>` (`<= 256 KiB` eager files).
+//! 7. `DecmpfsChunkLruCache`: `(cnid, chunk_idx) -> Arc<[u8]>` (`O(1)` `mru_fast` slot + `128 MiB` true-LRU).
+//! 8. `DecmpfsScratchPool`: bounded (`4`-slot) reusable `(comp, decomp)` `64 KiB` scratch buffers.
 
 use crate::consts::{
     BLOCK_CACHE_CAPACITY, BTREE_NODE_CACHE_CAPACITY, DECMPFS_CACHE_MAX_BYTES,
-    DECMPFS_CHUNK_CACHE_MAX_BYTES, DENTRY_CACHE_CAPACITY, DIR_CACHE_CAPACITY,
-    NEGATIVE_PATH_CACHE_CAPACITY, PATH_CACHE_CAPACITY,
+    DECMPFS_CHUNK_CACHE_MAX_BYTES, DECMPFS_CHUNK_SIZE, DECMPFS_SCRATCH_POOL_CAPACITY,
+    DENTRY_CACHE_CAPACITY, DIR_CACHE_CAPACITY, NEGATIVE_PATH_CACHE_CAPACITY, PATH_CACHE_CAPACITY,
 };
 use crate::{HfsDirEntry, HfsNodeInfo};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 pub(crate) struct BlockLruCache {
     order: VecDeque<u32>,
@@ -304,8 +308,10 @@ impl DirLruCache {
     }
 }
 
-/// Byte-budgeted (`128 MiB`) `O(log N)` true-LRU `decmpfs` `64 KiB`-chunk cache keyed by `(cnid, chunk_idx)`.
+/// Byte-budgeted (`128 MiB`) `decmpfs` `64 KiB`-chunk cache keyed by `(cnid, chunk_idx)` with an
+/// `O(1)` `mru_fast` slot for consecutive `4 KiB` sub-chunk page-ins plus `O(log N)` true-LRU eviction.
 pub struct DecmpfsChunkLruCache {
+    mru_fast: Option<((u32, u32), Arc<[u8]>)>,
     chunks: BTreeMap<(u32, u32), (u64, Arc<[u8]>)>,
     lru_order: BTreeMap<u64, (u32, u32)>,
     next_stamp: u64,
@@ -328,6 +334,7 @@ impl DecmpfsChunkLruCache {
 
     pub fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
+            mru_fast: None,
             chunks: BTreeMap::new(),
             lru_order: BTreeMap::new(),
             next_stamp: 0,
@@ -343,8 +350,21 @@ impl DecmpfsChunkLruCache {
         (self.chunks.len(), self.total_bytes, self.hits, self.misses)
     }
 
+    pub fn clear(&mut self) {
+        self.mru_fast = None;
+        self.chunks.clear();
+        self.lru_order.clear();
+        self.total_bytes = 0;
+    }
+
     #[inline]
     pub fn get(&mut self, key: (u32, u32)) -> Option<Arc<[u8]>> {
+        if let Some((fast_key, ref fast_arc)) = self.mru_fast {
+            if fast_key == key {
+                self.hits += 1;
+                return Some(Arc::clone(fast_arc));
+            }
+        }
         if let Some((stamp_ref, data_ref)) = self.chunks.get_mut(&key) {
             self.hits += 1;
             let data = Arc::clone(data_ref);
@@ -354,6 +374,7 @@ impl DecmpfsChunkLruCache {
             self.lru_order.remove(&old_stamp);
             *stamp_ref = fresh_stamp;
             self.lru_order.insert(fresh_stamp, key);
+            self.mru_fast = Some((key, Arc::clone(&data)));
             Some(data)
         } else {
             None
@@ -361,13 +382,14 @@ impl DecmpfsChunkLruCache {
     }
 
     pub fn insert(&mut self, key: (u32, u32), data: Arc<[u8]>) {
-        if let Some((stamp_ref, _)) = self.chunks.get_mut(&key) {
+        if let Some((stamp_ref, data_ref)) = self.chunks.get_mut(&key) {
             let old_stamp = *stamp_ref;
             self.next_stamp += 1;
             let fresh_stamp = self.next_stamp;
             self.lru_order.remove(&old_stamp);
             *stamp_ref = fresh_stamp;
             self.lru_order.insert(fresh_stamp, key);
+            self.mru_fast = Some((key, Arc::clone(data_ref)));
             return;
         }
         self.misses += 1;
@@ -378,9 +400,17 @@ impl DecmpfsChunkLruCache {
         while self.total_bytes.saturating_add(sz) > self.max_bytes {
             let Some((&oldest_stamp, &evict_key)) = self.lru_order.iter().next() else {
                 self.total_bytes = 0;
+                self.mru_fast = None;
                 break;
             };
             self.lru_order.remove(&oldest_stamp);
+            if self
+                .mru_fast
+                .as_ref()
+                .map_or(false, |(k, _)| *k == evict_key)
+            {
+                self.mru_fast = None;
+            }
             if let Some((_, old)) = self.chunks.remove(&evict_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.len());
             }
@@ -389,7 +419,65 @@ impl DecmpfsChunkLruCache {
         let stamp = self.next_stamp;
         self.total_bytes = self.total_bytes.saturating_add(sz);
         self.lru_order.insert(stamp, key);
+        self.mru_fast = Some((key, Arc::clone(&data)));
         self.chunks.insert(key, (stamp, data));
+    }
+}
+
+/// Bounded (`DECMPFS_SCRATCH_POOL_CAPACITY = 4`) pool of `(compressed, decompressed)` `64 KiB`
+/// scratch buffers eliminating per-chunk `128 KiB` heap allocation churn during lazy page-ins.
+pub struct DecmpfsScratchPool {
+    pool: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Default for DecmpfsScratchPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecmpfsScratchPool {
+    pub fn new() -> Self {
+        Self {
+            pool: Vec::with_capacity(DECMPFS_SCRATCH_POOL_CAPACITY),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.pool.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pool.is_empty()
+    }
+
+    pub fn take(&mut self) -> (Vec<u8>, Vec<u8>) {
+        if let Some((mut comp, mut decomp)) = self.pool.pop() {
+            comp.clear();
+            decomp.clear();
+            if comp.capacity() < DECMPFS_CHUNK_SIZE + 64 {
+                comp.reserve(DECMPFS_CHUNK_SIZE + 64);
+            }
+            if decomp.capacity() < DECMPFS_CHUNK_SIZE {
+                decomp.reserve(DECMPFS_CHUNK_SIZE);
+            }
+            (comp, decomp)
+        } else {
+            (
+                Vec::with_capacity(DECMPFS_CHUNK_SIZE + 64),
+                Vec::with_capacity(DECMPFS_CHUNK_SIZE),
+            )
+        }
+    }
+
+    pub fn put(&mut self, mut comp: Vec<u8>, mut decomp: Vec<u8>) {
+        if self.pool.len() < DECMPFS_SCRATCH_POOL_CAPACITY {
+            comp.clear();
+            decomp.clear();
+            self.pool.push((comp, decomp));
+        }
     }
 }
 
@@ -399,7 +487,6 @@ pub(crate) struct DecmpfsLruCache {
     total_bytes: usize,
     pub(crate) hits: u64,
     pub(crate) misses: u64,
-    pub(crate) chunks: DecmpfsChunkLruCache,
 }
 
 impl DecmpfsLruCache {
@@ -410,7 +497,6 @@ impl DecmpfsLruCache {
             total_bytes: 0,
             hits: 0,
             misses: 0,
-            chunks: DecmpfsChunkLruCache::new(),
         }
     }
 
@@ -435,14 +521,14 @@ impl DecmpfsLruCache {
         }
     }
 
-    pub(crate) fn insert(&mut self, cnid: u32, data: Arc<[u8]>) {
+    pub(crate) fn insert(&mut self, cnid: u32, data: Arc<[u8]>) -> bool {
         if self.files.contains_key(&cnid) {
-            return;
+            return true;
         }
         self.misses += 1;
         let sz = data.len();
         if sz > DECMPFS_CACHE_MAX_BYTES / 2 {
-            return;
+            return !self.files.is_empty();
         }
         while self.total_bytes.saturating_add(sz) > DECMPFS_CACHE_MAX_BYTES {
             let Some(evict) = self.order.pop_front() else {
@@ -456,5 +542,6 @@ impl DecmpfsLruCache {
         self.total_bytes = self.total_bytes.saturating_add(sz);
         self.order.push_back(cnid);
         self.files.insert(cnid, data);
+        true
     }
 }

@@ -1,11 +1,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-net` (`v10.3.0` M58) — 100% `#![forbid(unsafe_code)]` Production-Grade Pure-Rust Network Stack:
+//! `rxnu-net` (`v50.0.0` M253) — 100% `#![forbid(unsafe_code)]` Production-Grade Pure-Rust Network Stack:
 //! - `Ethernet II` + `ARP` + `IPv4` + `ICMPv4` (`SOCK_DGRAM`/`SOCK_RAW` `IPPROTO_ICMP`) + `UDP`
 //! - Dual-Stack `IPv6` (`AF_INET6 = 30`, `::1`, KAME-scoped `fe80::`, RFC 4443 `ICMPv6` Echo + `IPV6_PKTINFO`/`IPV6_HOPLIMIT`)
-//! - `TCP` 3-way handshake, Sliding Window (`snd_una`/`snd_wnd`/`rcv_wnd`), Out-of-Order Reassembly
-//!   (`BTreeMap<u32, Vec<u8>>`), and RFC 6298 Jacobson/Karels Adaptive `RTO` Retransmission Queue
+//! - `TCP` 3-way handshake, Full Directional Half-Close (`SHUT_RD`/`SHUT_WR`/`SHUT_RDWR`, `CloseWait -> LastAck -> Closed`,
+//!   `FinWait1 -> FinWait2 -> TimeWait/Closed`), `SO_REUSEADDR`/`SO_REUSEPORT`, Sliding Window (`snd_una`/`snd_wnd`/`rcv_wnd`),
+//!   Out-of-Order Reassembly (`BTreeMap<u32, Vec<u8>>`), and RFC 6298 Jacobson/Karels Adaptive `RTO` Retransmission Queue
 //! - RFC 1035 UDP `DNS` Query/Response Wire Codec (with `0xC0` label compression pointers)
 //! - Darwin `AF_INET`, `AF_INET6`, `AF_ROUTE` (`PF_ROUTE`), and `AF_SYSTEM` (`PF_SYSTEM` `SYSPROTO_CONTROL` / `SYSPROTO_EVENT`)
 //!   + `NET_RT_IFLIST2` / `NET_RT_DUMP2` / `pcblist_n` binary `sysctl` wire encoders
@@ -40,6 +41,30 @@ pub use socket_entry::{TcpState, TcpTransportMetrics};
 
 pub type SocketId = u32;
 
+#[allow(non_upper_case_globals)]
+impl NetError {
+    /// Invalid `shutdown(how)` or socket argument (`EINVAL`).
+    pub const InvalidArgument: Self = Self::NotBound;
+    /// Write direction shut down via `SHUT_WR` / `SHUT_RDWR` (`EPIPE` / `ENOTCONN`).
+    pub const BrokenPipe: Self = Self::NotConnected;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TcpCloseSubstate {
+    #[default]
+    None,
+    FinWait2,
+    LastAck,
+    TimeWait,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SocketHalfCloseMeta {
+    pub(crate) shut_rd: bool,
+    pub(crate) shut_wr: bool,
+    pub(crate) close_sub: TcpCloseSubstate,
+}
+
 #[derive(Debug, Clone)]
 pub struct SocketInspectSnapshot {
     pub sock_id: u32,
@@ -56,7 +81,7 @@ pub struct SocketInspectSnapshot {
     pub rx_queued: usize,
     pub unix_path: alloc::string::String,
 }
-use socket_entry::{SocketEntry, SocketProtoKind, UnackedTcpSegment};
+use socket_entry::{SocketEntry, SocketProtoKind};
 
 pub(crate) struct NetStackInner {
     pub(crate) next_sock_id: u32,
@@ -69,6 +94,7 @@ pub(crate) struct NetStackInner {
     pub(crate) gateway_ip: [u8; 4],
     pub(crate) arp_cache: BTreeMap<[u8; 4], [u8; 6]>,
     pub(crate) sockets: BTreeMap<u32, SocketEntry>,
+    pub(crate) half_close: BTreeMap<u32, SocketHalfCloseMeta>,
     pub(crate) nic_tx_queue: VecDeque<Vec<u8>>,
     pub(crate) packets_routed: u64,
     pub(crate) tcp_handshakes_completed: u64,
@@ -128,13 +154,13 @@ impl NetStack {
         let mut g = self.inner.lock();
         let s = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
         match (level, optname) {
-            (0xFFFF, 0x1022) => s.so_nosigpipe = val_u32 != 0,
-            (0xFFFF, 0x0004) => s.so_reuseaddr = val_u32 != 0,
-            (0xFFFF, 0x0200) => s.so_reuseport = val_u32 != 0,
-            (0xFFFF, 0x0008) => s.so_keepalive = val_u32 != 0,
-            (0xFFFF, 0x1001) => s.so_sndbuf = val_u32.clamp(4_096, 4 * 1024 * 1024),
-            (0xFFFF, 0x1002) => s.so_rcvbuf = val_u32.clamp(4_096, 4 * 1024 * 1024),
-            (0xFFFF, 0x1083) => s.so_np_extensions = val_u32,
+            (SOL_SOCKET_DARWIN, SO_NOSIGPIPE) => s.so_nosigpipe = val_u32 != 0,
+            (SOL_SOCKET_DARWIN, SO_REUSEADDR) => s.so_reuseaddr = val_u32 != 0,
+            (SOL_SOCKET_DARWIN, SO_REUSEPORT) => s.so_reuseport = val_u32 != 0,
+            (SOL_SOCKET_DARWIN, SO_KEEPALIVE) => s.so_keepalive = val_u32 != 0,
+            (SOL_SOCKET_DARWIN, SO_SNDBUF) => s.so_sndbuf = val_u32.clamp(4_096, 4 * 1024 * 1024),
+            (SOL_SOCKET_DARWIN, SO_RCVBUF) => s.so_rcvbuf = val_u32.clamp(4_096, 4 * 1024 * 1024),
+            (SOL_SOCKET_DARWIN, SO_NP_EXTENSIONS) => s.so_np_extensions = val_u32,
             (6, 0x01) => s.tcp_nodelay = val_u32 != 0,
             (6, 0x10) => s.tcp_keepalive = val_u32,
             (41, 27) => s.ipv6_v6only = val_u32 != 0,
@@ -149,16 +175,16 @@ impl NetStack {
         level: i32,
         optname: i32,
     ) -> Result<Vec<u8>, NetError> {
-        if (level, optname) == (0xFFFF, 0x1007) {
+        if (level, optname) == (SOL_SOCKET_DARWIN, SO_ERROR) {
             return Ok(self.take_socket_error(sid)?.to_le_bytes().to_vec());
         }
-        let (rd_avail, _) = self.poll_readiness(sid);
+        let exact_nread = self.readable_bytes(sid);
         let g = self.inner.lock();
         let s = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
         let bytes = match (level, optname) {
-            (0xFFFF, 0x1008) => s.sock_type.to_le_bytes().to_vec(),
-            (0xFFFF, 0x1020) => (rd_avail as i32).to_le_bytes().to_vec(),
-            (0xFFFF, 0x1024) => {
+            (SOL_SOCKET_DARWIN, SO_TYPE) => s.sock_type.to_le_bytes().to_vec(),
+            (SOL_SOCKET_DARWIN, SO_NREAD) => (exact_nread as i32).to_le_bytes().to_vec(),
+            (SOL_SOCKET_DARWIN, SO_NWRITE) => {
                 let nwrite = if s.sock_type == SOCK_STREAM {
                     s.snd_nxt.wrapping_sub(s.snd_una) as i32
                 } else {
@@ -166,18 +192,18 @@ impl NetStack {
                 };
                 nwrite.to_le_bytes().to_vec()
             }
-            (0xFFFF, 0x1022) => i32::from(s.so_nosigpipe).to_le_bytes().to_vec(),
-            (0xFFFF, 0x0004) => i32::from(s.so_reuseaddr).to_le_bytes().to_vec(),
-            (0xFFFF, 0x0200) => i32::from(s.so_reuseport).to_le_bytes().to_vec(),
-            (0xFFFF, 0x0008) => i32::from(s.so_keepalive).to_le_bytes().to_vec(),
-            (0xFFFF, 0x1001) => (s.so_sndbuf as i32).to_le_bytes().to_vec(),
-            (0xFFFF, 0x1002) => (s.so_rcvbuf as i32).to_le_bytes().to_vec(),
-            (0xFFFF, 0x1083) => {
+            (SOL_SOCKET_DARWIN, SO_NOSIGPIPE) => i32::from(s.so_nosigpipe).to_le_bytes().to_vec(),
+            (SOL_SOCKET_DARWIN, SO_REUSEADDR) => i32::from(s.so_reuseaddr).to_le_bytes().to_vec(),
+            (SOL_SOCKET_DARWIN, SO_REUSEPORT) => i32::from(s.so_reuseport).to_le_bytes().to_vec(),
+            (SOL_SOCKET_DARWIN, SO_KEEPALIVE) => i32::from(s.so_keepalive).to_le_bytes().to_vec(),
+            (SOL_SOCKET_DARWIN, SO_SNDBUF) => (s.so_sndbuf as i32).to_le_bytes().to_vec(),
+            (SOL_SOCKET_DARWIN, SO_RCVBUF) => (s.so_rcvbuf as i32).to_le_bytes().to_vec(),
+            (SOL_SOCKET_DARWIN, SO_NP_EXTENSIONS) => {
                 let mut b = [0u8; 8];
                 b[0..4].copy_from_slice(&s.so_np_extensions.to_le_bytes());
                 b.to_vec()
             }
-            (0xFFFF, 0x0080) => vec![0u8; 8],
+            (SOL_SOCKET_DARWIN, SO_LINGER) => vec![0u8; 8],
             (6, 0x01) => i32::from(s.tcp_nodelay).to_le_bytes().to_vec(),
             (6, 0x02) => (TCP_DEFAULT_MSS as i32).to_le_bytes().to_vec(),
             (6, 0x10) => (s.tcp_keepalive as i32).to_le_bytes().to_vec(),
@@ -314,6 +340,9 @@ impl NetStack {
         let mut g = self.inner.lock();
         let sock = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
         if sock.sock_type == SOCK_DGRAM {
+            if sock.rx_dgrams.is_empty() && sock.eof {
+                return Ok((0, sock.remote, 0, false));
+            }
             let (peer, dgram) = sock.rx_dgrams.pop_front().ok_or(NetError::WouldBlock)?;
             let cur_seq = sock.rx_dgrams_popped;
             sock.rx_dgrams_popped = sock.rx_dgrams_popped.saturating_add(1);
@@ -529,7 +558,7 @@ impl NetStack {
             pf: PfFirewall::new(),
             inner: IrqSpinLock::new(NetStackInner {
                 next_sock_id: 1,
-                ephemeral_port: 49152,
+                ephemeral_port: EPHEMERAL_PORT_MIN,
                 ip_ident: 1,
                 clock_us: 1_000,
                 drop_next_tx_once: false,
@@ -538,6 +567,7 @@ impl NetStack {
                 gateway_ip: [local_ip[0], local_ip[1], local_ip[2], 2],
                 arp_cache: arp,
                 sockets: BTreeMap::new(),
+                half_close: BTreeMap::new(),
                 nic_tx_queue: VecDeque::new(),
                 packets_routed: 0,
                 tcp_handshakes_completed: 0,
