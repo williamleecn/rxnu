@@ -116,6 +116,50 @@ impl IokitMigServer {
         out
     }
 
+    /// Encodes the non-complex `SameCount` reply for `task_get_exception_ports_info` (`MIG 3460`)
+    /// and `thread_get_exception_ports_info` (`MIG 3630`), matching Darwin 25 `libsystem_kernel.dylib`
+    /// (`msgh_size == 40 + 20 * masksCnt`: `40` bytes when `masksCnt == 0`, with `masks[N]`,
+    /// `ipc_info_port_t[N]` (`8` B each), `behaviors[N]`, and `flavors[N]` packed consecutively).
+    pub(super) fn encode_exception_ports_info_reply(
+        req_hdr: &MachMsgHeaderWire,
+        entries: &[(u32, Arc<IpcPort>, i32, i32)],
+    ) -> Vec<u8> {
+        let cnt = entries.len().min(32);
+        let mut out = Vec::with_capacity(40 + cnt * 20);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&(cnt as u32).to_le_bytes());
+        for &(mask, _, _, _) in entries.iter().take(cnt) {
+            out.extend_from_slice(&mask.to_le_bytes());
+        }
+        for (_, port, _, _) in entries.iter().take(cnt) {
+            let iip_port_obj = ((port.kuid() as u32).wrapping_mul(0x9E37_79B1)) | 1;
+            let iip_receiver_obj = match *port.kobject() {
+                KernelObject::Task { pid, .. } | KernelObject::Thread { pid, .. } => pid,
+                _ => 0,
+            };
+            out.extend_from_slice(&iip_port_obj.to_le_bytes());
+            out.extend_from_slice(&iip_receiver_obj.to_le_bytes());
+        }
+        for &(_, _, beh, _) in entries.iter().take(cnt) {
+            out.extend_from_slice(&beh.to_le_bytes());
+        }
+        for &(_, _, _, flv) in entries.iter().take(cnt) {
+            out.extend_from_slice(&flv.to_le_bytes());
+        }
+        finalize_mach_msg_size(&mut out);
+        out
+    }
+
     pub(super) fn encode_ool_ports_reply(
         caller: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
@@ -137,7 +181,7 @@ impl IokitMigServer {
         let va = if raw.is_empty() {
             0
         } else {
-            caller.vm.lock().map_ool_readonly(Arc::new(raw))?
+            caller.vm.lock().map_ool_copy_rw(Arc::new(raw))?
         };
         let cnt = ports.len() as u32;
         let mut out = Vec::with_capacity(56);
@@ -403,9 +447,12 @@ impl IokitMigServer {
                 finalize_mach_msg_size(&mut out);
                 Ok(out)
             }
-            // `task_suspend` (`MIG 3407`), `task_resume` (`MIG 3408`), `task_suspend2` (`MIG 3436`), `task_resume2` (`MIG 3437`)
+            // `task_suspend` (`MIG 3407`), `task_resume` (`MIG 3408`), `task_suspend2` (`MIG 3436`), `task_resume2` (`MIG 3437`):
+            // Never freeze `PID 1` (`launchd`) when userland tools (`vmmap 1`, `sample 1`, `lsmp -p 1`) inspect init.
             3407 => {
-                target.set_suspended(true);
+                if target.pid > 1 {
+                    target.set_suspended(true);
+                }
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
             3408 | 3437 => {
@@ -413,7 +460,7 @@ impl IokitMigServer {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
             3436 | 3457 | 3458 => {
-                if req_hdr.msgh_id == 3436 {
+                if req_hdr.msgh_id == 3436 && target.pid > 1 {
                     target.set_suspended(true);
                 }
                 let tok = caller
@@ -424,7 +471,12 @@ impl IokitMigServer {
                         uid: target.uid,
                     }))
                     .unwrap_or(PortName::NULL);
-                Ok(Self::encode_single_port_complex_reply(req_hdr, tok, None))
+                let disp = if req_hdr.msgh_id == 3436 {
+                    MACH_MSG_TYPE_MOVE_SEND_ONCE
+                } else {
+                    MACH_MSG_TYPE_MOVE_SEND
+                };
+                Ok(Self::encode_single_port_complex_reply_with_disp(req_hdr, tok, disp, None))
             }
             MIG_TASK_INFO | MIG_TASK_POLICY_GET => self.srv_3405_task_info(&target, req_hdr, body),
             MIG_TASK_GET_SPECIAL_PORT => {
@@ -458,6 +510,21 @@ impl IokitMigServer {
             3413..=3415 | 3613..=3615 => {
                 self.srv_task_or_thread_exception_ports(&target, caller, req_hdr, body)
             }
+            // `task_get_exception_ports_info` (`MIG 3460`) & `thread_get_exception_ports_info` (`MIG 3630`)
+            3460 | 3630 => {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                let mask = if r.skip_ndr().is_ok() {
+                    r.read_u32().unwrap_or(0xFFFF_FFFF)
+                } else {
+                    0xFFFF_FFFF
+                };
+                let entries = if req_hdr.msgh_id == 3460 && mask != 0 {
+                    target.get_exception_ports(mask)
+                } else {
+                    Vec::new()
+                };
+                Ok(Self::encode_exception_ports_info_reply(req_hdr, &entries))
+            }
 
             MIG_SEMAPHORE_DESTROY => {
                 if req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 16 {
@@ -478,8 +545,12 @@ impl IokitMigServer {
                 let is_self = u32::from(target.pid == caller.pid);
                 Ok(Self::encode_single_u32_reply(req_hdr, is_self))
             }
+            // `mach_memory_info` (`MIG 227`), `task_generate_corpse` (`MIG 3442`), `task_map_corpse_info_64` (`MIG 3450`)
+            227 | 3442 | 3450 => Err(KernReturn::NotSupported),
+            voucher_mig::MIG_MACH_VOUCHER_DEBUG_INFO => {
+                voucher_mig::srv_5404_mach_voucher_debug_info(&target, req_hdr, body)
+            }
             225
-            | 227
             | MIG_HOST_REQUEST_NOTIFICATION
             | MIG_TASK_SET_INFO
             | MIG_TASK_POLICY_SET
@@ -515,15 +586,20 @@ impl IokitMigServer {
             MIG_MACH_VM_ALLOCATE => self.srv_4800_mach_vm_allocate(&target, req_hdr, body),
             MIG_MACH_VM_DEALLOCATE => self.srv_4801_mach_vm_deallocate(&target, req_hdr, body),
             MIG_MACH_VM_PROTECT => self.srv_4802_mach_vm_protect(&target, req_hdr, body),
+            4804 => self.srv_4804_mach_vm_read(&target, caller, req_hdr, body),
+            4807 => self.srv_4807_mach_vm_copy(&target, req_hdr, body),
+            4808 => self.srv_4808_mach_vm_read_overwrite(&target, caller, req_hdr, body),
             4803 | 4809 | 4810 | 4812 => Ok(encode_mig_error_reply(req_hdr, KernReturn::Success)),
             MIG_MACH_VM_MAP => self.srv_4811_mach_vm_map(&target, caller, req_hdr, body),
             4813 | 4821 => self.srv_4813_mach_vm_remap(&target, caller, req_hdr, body),
+            4814 => self.srv_4814_mach_vm_page_query(&target, req_hdr, body),
             MIG_MACH_VM_REGION_RECURSE => {
                 self.srv_4815_mach_vm_region_recurse(&target, req_hdr, body)
             }
             MIG_MACH_VM_REGION => self.srv_4816_mach_vm_region(&target, req_hdr, body),
             203 | 215 | 4817 => self.srv_4817_mach_make_memory_entry(&target, caller, req_hdr, body),
             MIG_MACH_VM_PURGABLE_CONTROL => Ok(Self::encode_single_u32_reply(req_hdr, 0)),
+            4820 => self.srv_4820_mach_vm_page_range_query(&target, caller, req_hdr, body),
             4822..=4825 => Err(KernReturn::NotSupported),
             4900 => self.srv_4900_memory_entry_purgable_control(caller, req_hdr, body),
             4901 => self.srv_4901_memory_entry_access_tracking(caller, req_hdr, body),

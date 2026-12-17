@@ -223,11 +223,10 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 let g = GLOBAL_PREEMPT_SCHED.lock();
                 g.as_ref()
                     .map(|sched| {
-                        let cur = sched.active_idx();
-                        sched.tasks.iter().enumerate().any(|(i, t)| {
-                            i != cur
+                        sched.tasks.iter().any(|t| {
+                            t.proc.pid != proc.pid
                                 && !matches!(t.state, SchedProcState::Exited(_))
-                                && t.proc.vfs.get_registered_ppid(t.proc.pid) == proc.pid
+                                && (t.proc.ppid == proc.pid || t.proc.vfs.get_registered_ppid(t.proc.pid) == proc.pid)
                                 && (req_pid < 0
                                     || (req_pid == 0 && t.proc.pgid.load(Ordering::Acquire) == caller_pgid)
                                     || t.proc.pid == (req_pid as u32))
@@ -236,6 +235,29 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                     .unwrap_or(false)
             };
             if !has_matching_live {
+                if let Some(reaped) =
+                    proc.vfs.reap_child_or_traced_stop(proc.pid, caller_pgid, req_pid, options, peek_only)
+                {
+                    if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                        sched.prune_inactive_exited_tasks();
+                    }
+                    if is_waitid {
+                        if siginfo_uptr != 0
+                            && proc.task.vm.lock().write_user_bytes(siginfo_uptr, &encode_waitid_siginfo(&reaped)).is_err()
+                        {
+                            return SyscallAction::ReturnBsdError(Errno::Efault.code());
+                        }
+                        return SyscallAction::ReturnToUser(0);
+                    }
+                    let mut vm = proc.task.vm.lock();
+                    if status_uptr != 0 && vm.write_user_bytes(status_uptr, &reaped.wstatus.to_le_bytes()).is_err() {
+                        return SyscallAction::ReturnBsdError(Errno::Efault.code());
+                    }
+                    if let Err(e) = crate::macos_cli_clang_git::write_darwin_wait4_rusage_if_present(&mut vm, rusage_uptr, 1_000, 500) {
+                        return SyscallAction::ReturnBsdError(e.code());
+                    }
+                    return SyscallAction::ReturnToUser(reaped.pid as i64);
+                }
                 return SyscallAction::ReturnBsdError(Errno::Echild.code());
             }
             if (options & 1) != 0 {
@@ -276,7 +298,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 if ap_preempt::is_ap_preempt_session_active() || sched.has_other_active_or_timed_peers(cur) {
                     sched.tasks[cur].ctx = saved;
                     sched.tasks[cur].state = SchedProcState::BlockedWait4 {
-                        target_pid: req_pid, status_uptr, rusage_uptr, siginfo_uptr, is_waitid,
+                        target_pid: req_pid, status_uptr, rusage_uptr, siginfo_uptr, is_waitid, peek_only,
                     };
                     return sched.switch_to_next_ready_or_park_cpu(cur);
                 }

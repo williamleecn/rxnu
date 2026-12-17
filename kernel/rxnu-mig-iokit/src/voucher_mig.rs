@@ -1,5 +1,5 @@
 //! Stage M73 (`v13.3.0`) — Darwin XNU Mach `ipc_voucher` & `thread_act` Voucher MIG Wire Server
-//! (`MIG 222` `host_create_mach_voucher`, `MIG 5400..5403` `mach_voucher_*`, and
+//! (`MIG 222` `host_create_mach_voucher`, `MIG 5400..5404` `mach_voucher_*`, and
 //! `MIG 3625..3627` `thread_{get,set,swap}_mach_voucher`).
 
 use alloc::sync::Arc;
@@ -10,7 +10,7 @@ use rxnu_mach::voucher::{
     create_voucher_send_right_from_raw_recipes, execute_voucher_attr_command,
     extract_voucher_all_attr_recipes, extract_voucher_attr_content, extract_voucher_attr_recipe,
     get_thread_voucher, insert_voucher_send_right, lookup_voucher_port_in_task,
-    set_thread_voucher, swap_thread_voucher, IpcVoucherObject,
+    set_thread_voucher, swap_thread_voucher, voucher_from_ipc_port, IpcVoucherObject,
 };
 use rxnu_mach::voucher_consts::*;
 use rxnu_mach::wire::{
@@ -21,6 +21,9 @@ use rxnu_mach::wire::{
 use rxnu_mach::{KernReturn, KernelObject, PortName, MACH_PORT_NULL};
 
 use crate::wire_helpers::WireReader;
+
+/// MIG Routine `5404`: `mach_voucher_debug_info` (`xnu/osfmk/mach/ipc_space.defs` / `mach_voucher.defs`).
+pub const MIG_MACH_VOUCHER_DEBUG_INFO: i32 = 5404;
 
 fn encode_single_port_reply(req_hdr: &MachMsgHeaderWire, port_name: PortName) -> Vec<u8> {
     let mut out = Vec::with_capacity(40);
@@ -277,6 +280,46 @@ fn srv_5403_voucher_attr_command(
     Ok(encode_byte_array_reply(req_hdr, &out_bytes))
 }
 
+/// `MIG 5404` (`mach_voucher_debug_info(ipc_space_t task, mach_port_name_t target_port_name, ...)`):
+/// Decodes `(voucher_name: u32, max_len: u32)` after `NDR` (`40`-byte request) and encodes the
+/// `40 + align4(recipe_len)` non-complex byte-array reply verified against Darwin 25
+/// `libsystem_kernel.dylib` (`40` bytes when empty, `Err(KernReturn::InvalidName)` when `voucher_name == 0`).
+pub(crate) fn srv_5404_mach_voucher_debug_info(
+    target: &MachTaskContext,
+    req_hdr: &MachMsgHeaderWire,
+    body: &[u8],
+) -> Result<Vec<u8>, KernReturn> {
+    let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+    r.skip_ndr()?;
+    let voucher_name = r.read_u32()?;
+    let max_len = (r
+        .read_u32()
+        .unwrap_or(MACH_VOUCHER_ATTR_MAX_RAW_RECIPE_ARRAY_SIZE as u32) as usize)
+        .min(MACH_VOUCHER_ATTR_MAX_RAW_RECIPE_ARRAY_SIZE);
+    if voucher_name == MACH_PORT_NULL || voucher_name == PortName::DEAD.raw() {
+        return Err(KernReturn::InvalidName);
+    }
+    let port_opt = target
+        .ipc
+        .lock()
+        .lookup_receive_or_send(PortName(voucher_name))
+        .ok();
+    let Some(port) = port_opt else {
+        if target.is_single_user_null_bootstrap() {
+            return Ok(encode_byte_array_reply(req_hdr, &[]));
+        }
+        return Err(KernReturn::InvalidName);
+    };
+    let recipes = match voucher_from_ipc_port(&port) {
+        Ok(voucher) => extract_voucher_all_attr_recipes(&voucher),
+        Err(_) => Vec::new(),
+    };
+    if recipes.len() > max_len {
+        return Err(KernReturn::NoSpace);
+    }
+    Ok(encode_byte_array_reply(req_hdr, &recipes))
+}
+
 fn srv_3625_thread_get_mach_voucher(
     task: &MachTaskContext,
     req_hdr: &MachMsgHeaderWire,
@@ -324,7 +367,7 @@ fn srv_3627_thread_swap_mach_voucher(
     Ok(encode_single_port_reply(req_hdr, prev_pname))
 }
 
-/// Dispatches Stage M73 Mach Voucher & Thread Voucher MIG routines (`222`, `3625..3627`, `5400..5403`),
+/// Dispatches Stage M73 / M264 Mach Voucher & Thread Voucher MIG routines (`222`, `3625..3627`, `5400..5404`),
 /// returning `Some(reply_packet)` when `req_hdr.msgh_id` matches and `None` otherwise.
 pub fn try_handle_voucher_mig(
     task: &Arc<MachTaskContext>,
@@ -341,6 +384,20 @@ pub fn try_handle_voucher_mig(
             srv_5402_extract_all_attr_recipes(task, req_hdr, body)
         }
         MIG_MACH_VOUCHER_ATTR_COMMAND => srv_5403_voucher_attr_command(task, req_hdr, body),
+        MIG_MACH_VOUCHER_DEBUG_INFO => {
+            let is_foreign_task = task
+                .ipc
+                .lock()
+                .lookup_receive_or_send(req_hdr.msgh_remote_port)
+                .ok()
+                .is_some_and(|p| {
+                    matches!(*p.kobject(), KernelObject::Task { pid, .. } if pid != task.pid)
+                });
+            if is_foreign_task {
+                return None;
+            }
+            srv_5404_mach_voucher_debug_info(task, req_hdr, body)
+        }
         MIG_THREAD_GET_MACH_VOUCHER => srv_3625_thread_get_mach_voucher(task, req_hdr, body),
         MIG_THREAD_SET_MACH_VOUCHER => srv_3626_thread_set_mach_voucher(task, req_hdr, body),
         MIG_THREAD_SWAP_MACH_VOUCHER => srv_3627_thread_swap_mach_voucher(task, req_hdr, body),

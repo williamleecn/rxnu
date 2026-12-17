@@ -74,7 +74,7 @@ impl PidSeenSet {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-enum ClutchProcRole {
+pub enum ClutchProcRole {
     Unclassified = 0,
     Normal = 1,
     WindowServer = 2,
@@ -90,7 +90,7 @@ fn is_interactive_tty_path(s: &str) -> bool {
     s.contains("ttys") || s.contains("pts") || s.contains("console")
 }
 
-fn classify_exec_basename(base: &str) -> ClutchProcRole {
+pub fn classify_exec_basename(base: &str) -> ClutchProcRole {
     if base.is_empty() {
         return ClutchProcRole::Unclassified;
     }
@@ -98,8 +98,9 @@ fn classify_exec_basename(base: &str) -> ClutchProcRole {
         "WindowServer" => ClutchProcRole::WindowServer,
         "Recovery Springboard" => ClutchProcRole::RecoverySpringboard,
         "Language Chooser" => ClutchProcRole::LanguageChooser,
-        "Disk Utility" | "Safari" | "Time Machine" | "Time Machine System Restore"
-        | "InstallAssistant" | "Startup Disk" | "Startup Security Utility" | "Terminal" => {
+        "Disk Utility" | "Safari" | "Web Browser" | "TextEdit" | "Activity Monitor"
+        | "Time Machine" | "Time Machine System Restore" | "InstallAssistant"
+        | "Startup Disk" | "Startup Security Utility" | "Terminal" => {
             ClutchProcRole::ForegroundAquaUtility
         }
         "logd" | "logd_helper" | "recoverylogd" | "fseventsd" | "launchprogresswindow" => {

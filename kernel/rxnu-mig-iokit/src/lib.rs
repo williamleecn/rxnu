@@ -65,6 +65,7 @@ mod registry_mig;
 pub mod thread_policy_mig;
 pub mod vm_memory_entry_mig;
 pub mod vm_mig;
+mod vm_read_query_mig;
 pub mod voucher_mig;
 
 pub use consts::*;

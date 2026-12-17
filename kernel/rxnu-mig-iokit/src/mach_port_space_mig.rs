@@ -560,22 +560,33 @@ impl IokitMigServer {
         if r.skip_ndr().is_ok() {
             if let Ok(raw) = r.read_u32() {
                 if let Ok(p) = target.ipc.lock().lookup_receive_or_send(PortName(raw)) {
-                    ktype = match p.kobject() {
-                        KernelObject::None => 0,
-                        KernelObject::Task { .. } => 2,
-                        KernelObject::Thread { .. } => 1,
-                        KernelObject::Host => 3,
-                        KernelObject::Semaphore(_) => 19,
-                        _ => 30,
-                    };
-                    if ktype != 0 {
-                        kaddr = 0x5258_4E55_0000_0000 | p.kuid();
+                    match p.kobject() {
+                        KernelObject::None => {}
+                        KernelObject::Task { pid, .. } => {
+                            ktype = 0x2d;
+                            kaddr = 0x5258_4E55_0001_0000 | (*pid as u64);
+                        }
+                        KernelObject::Thread { tid, .. } => {
+                            ktype = 1;
+                            kaddr = 0x5258_4E55_0002_0000 | *tid;
+                        }
+                        KernelObject::Host => {
+                            ktype = 3;
+                            kaddr = 0x5258_4E55_0003_0001;
+                        }
+                        KernelObject::Semaphore(_) => {
+                            ktype = 19;
+                            kaddr = 0x5258_4E55_0000_0000 | p.kuid();
+                        }
+                        _ => {
+                            ktype = 30;
+                            kaddr = 0x5258_4E55_0000_0000 | p.kuid();
+                        }
                     }
                 }
             }
         }
-        let words = [ktype, 0, kaddr as u32, (kaddr >> 32) as u32];
-        let mut out = Vec::with_capacity(if req_hdr.msgh_id == 3239 { 116 } else { 52 });
+        let mut out = Vec::with_capacity(if req_hdr.msgh_id == 3239 { 60 } else { 48 });
         MachMsgHeaderWire {
             msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
             msgh_size: 0,
@@ -587,11 +598,12 @@ impl IokitMigServer {
         .encode(&mut out);
         out.extend_from_slice(&NDR_RECORD_X86_64);
         out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-        for w in words {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
+        out.extend_from_slice(&ktype.to_le_bytes());
+        out.extend_from_slice(&kaddr.to_le_bytes());
         if req_hdr.msgh_id == 3239 {
-            out.extend_from_slice(&[0u8; 64]);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&[0u8; 4]);
         }
         finalize_mach_msg_size(&mut out);
         out

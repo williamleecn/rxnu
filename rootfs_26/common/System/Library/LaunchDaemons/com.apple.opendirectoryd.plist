@@ -3,6 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key><string>com.apple.opendirectoryd</string>
+    <key>Disabled</key><true/>
     <key>ProgramArguments</key><array><string>/usr/libexec/opendirectoryd</string></array>
     <key>StandardInPath</key><string>/dev/null</string>
     <key>StandardOutPath</key><string>/dev/null</string>
@@ -14,8 +15,6 @@
         <key>__CF_USER_TEXT_ENCODING</key><string>0x0:0:0</string>
     </dict>
     <key>MachServices</key>
-    <dict>
-        <key>com.apple.system.opendirectoryd.api</key><true/>
-    </dict>
+    <dict/>
 </dict>
 </plist>

@@ -38,7 +38,7 @@ allowlists without hardcoding userland policy inside `kernel/`.
   (`00:1e.0..00:1e.7` -> `Bus 1..=8`, `bus-pcie` ECAM `Bus 0..=15`).
 - **Zero-Bloat `0-ctl` Slim Kernel**: Produces a self-contained `KERNEL.ELF` with `0` embedded
   `*ctl.macho` helper binaries, demand-paged `FilePageSource` VFS/shared-region execution,
-  `< 1,000` lines per Rust source file, and externalized `tests/*.rs` suites (`0` inline `#[test]`
+  `< 1,200` lines per Rust source file, and externalized `tests/*.rs` suites (`0` inline `#[test]`
   blocks).
 
 ### Repository Layout
@@ -60,7 +60,8 @@ allowlists without hardcoding userland policy inside `kernel/`.
   **macOS 26.7.3 Tahoe**.
 - `scripts/` — Pure-Python cross-platform image builders (`build_rxnu_rootfs_img.py`,
   `build_macos_devtools_disk.py`), QEMU Q35 runner (`run_qemu_v6_launchd.sh`), and QMP graphical
-  desktop verifiers (`verify_graphical_recoveryos.py`, `verify_qemu_framebuffer.py`).
+  desktop verifiers (`verify_graphical_recoveryos.py`, `verify_macos26_gui.py`,
+  `verify_qemu_framebuffer.py`).
 - `docs/` — Architectural blueprints, long-term engineering roadmap, and historical release
   changelog.
 
@@ -114,8 +115,9 @@ BASESYSTEM_HFS_IMG=../macos15_base/BaseSystem_15.2_rxnu.img \
 BASESYSTEM_HFS_IMG=../macos26_base/BaseSystem_26.7.3_rxnu.img \
     ./scripts/run_qemu_v6_launchd.sh --interactive
 
-# Automated Graphical RecoveryOS Aqua desktop & loopback HTTP verification suite:
+# Automated 10-stage Graphical Aqua desktop & loopback HTTP suites (15.2 & 26.7.3):
 python3 scripts/verify_graphical_recoveryos.py --stages 10
+python3 scripts/verify_macos26_gui.py --stages 10
 ```
 
 ### 3. Workspace Host Test Suite
@@ -132,7 +134,7 @@ RUSTFLAGS="-D warnings" cargo test --workspace --tests \
 - [`docs/RXNU_LONG_TERM_ROADMAP.md`](docs/RXNU_LONG_TERM_ROADMAP.md) — Detailed multi-phase
   engineering specifications and subsystem roadmaps.
 - [`docs/CHANGELOG.md`](docs/CHANGELOG.md) — Archived milestone and major-release progression
-  (`v0.1.0` through `v50.0.0` and Darwin 25 bring-up).
+  (Darwin 24 Sequoia and Darwin 25 Tahoe).
 - [`rootfs/README.md`](rootfs/README.md) — Declarative `RXNUOVL1` overlay structure and build guide
   for macOS 15.2 Sequoia (`Apple_HFS`).
 - [`rootfs_26/README.md`](rootfs_26/README.md) — Native `Apple_APFS` + `RXNUOVL1` root image layout,

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Bootstrap Pipeline (`v9.2.0` M52).
 //!
 //! Completely isolated from `--features ktest`:
@@ -756,21 +758,24 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             }
             None => (None, 4_194_304),
         };
+        let is_apfs_root = root_vfs.mounted_apfs_root().is_some();
         let (root_part_dev_opt, root_part_lbas) = match mounted_root_part.take() {
             Some((d, l)) => (Some(d), l),
             None => (None, 4_194_304),
         };
-        rxnu_bsd::vfs::disk_dev::register_iostorage_hierarchy_with_data(
+        rxnu_bsd::vfs::disk_dev::register_iostorage_hierarchy_for_root(
             &registry,
             root_part_lbas * 512,
             data_lbas * 512,
+            is_apfs_root,
         );
         let root_disk_for_overlay = mounted_root_outer_disk.take();
-        root_vfs.provision_disk_devices_with_data(
+        root_vfs.provision_disk_devices_for_root(
             root_part_dev_opt,
             root_part_lbas,
             data_dev_for_nodes,
             data_lbas,
+            is_apfs_root,
         );
 
         if crate::devtools_gui_boot::bootstrap_external_disks_and_launchd(

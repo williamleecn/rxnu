@@ -8,7 +8,7 @@
 //!    - `MIG 4005` / `MIG 4010` (`processor_set_tasks_with_flavor`) permitting non-root on `TASK_FLAVOR_INSPECT (2)` / `NAME (3)`
 //!    - `MIG 3405` (`task_info`) `TASK_VM_INFO (22)` & `TASK_VM_INFO_PURGEABLE (23)` with `words[3] = 4096`,
 //!      live non-zero `internal` (`words[16..18]`), `external` (`words[18..20]`), `phys_footprint` (`words[46..48]`),
-//!      and `req_cnt.min(93)` truncation.
+//!      and `req_cnt.min(94)` truncation.
 //! 3. `WindowServer` & `IOSurface` MIG parity:
 //!    - `MIG 2878` (`io_registry_entry_get_properties_bin`) 56-byte OOL reply without `RetCode`
 //!    - `MIG 2872` (`io_connect_method_var_output`) complex OOL reply without `RetCode` + `inband_outputCnt`/`outputCnt`
@@ -350,11 +350,11 @@ fn test_wave2_top_libtop_host_stats64_pset_flavor_and_task_vm_info_22_23() {
 
     // 3. MIG 3405 (`task_info`) flavors 22 (`TASK_VM_INFO`) & 23 (`TASK_VM_INFO_PURGEABLE`):
     for flavor in [22u32, 23u32] {
-        let req_3405 = build_mig_u32_pair_req(MIG_TASK_INFO, task_port, reply_port, flavor, 94);
+        let req_3405 = build_mig_u32_pair_req(MIG_TASK_INFO, task_port, reply_port, flavor, 95);
         let rep_3405 = srv.handle_request_packet(&user_task, &req_3405);
         assert_eq!(i32::from_le_bytes(rep_3405[32..36].try_into().unwrap()), 0);
         let out_cnt = u32::from_le_bytes(rep_3405[36..40].try_into().unwrap()) as usize;
-        assert_eq!(out_cnt, 93, "must truncate to req_cnt.min(93)");
+        assert_eq!(out_cnt, 94, "must truncate to req_cnt.min(94)");
         let word = |idx: usize| -> u32 {
             let off = 40 + idx * 4;
             u32::from_le_bytes(rep_3405[off..off + 4].try_into().unwrap())

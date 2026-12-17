@@ -372,16 +372,25 @@ pub fn mount_gpt_rootfs_overlay(
     if gui_mode && vfs.mounted_apfs_root().is_some() {
         const SAFEEJECTGPU_DYLIB_PATH: &str =
             "/System/Library/PrivateFrameworks/SafeEjectGPU.framework/Versions/A/SafeEjectGPU";
+        const RECAP_DYLIB_PATH: &str =
+            "/System/Library/PrivateFrameworks/RecapPerformanceTesting.framework/Versions/A/RecapPerformanceTesting";
         const OPEN_AND_SAVE_PANEL_XPC_PATH: &str =
             "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/com.apple.appkit.xpc.openAndSavePanelService.xpc";
         let _ = vfs.unlink(OPEN_AND_SAVE_PANEL_XPC_PATH);
-        let dylib = crate::amfi::build_adhoc_signed_nil_safeejectgpu_dylib()
+        let seg_dylib = crate::amfi::build_adhoc_signed_nil_safeejectgpu_dylib()
             .map_err(|_| "failed building ad-hoc signed SafeEjectGPU dylib")?;
-        vfs.insert_file_with_mode(SAFEEJECTGPU_DYLIB_PATH, 0o100755, dylib)
-            .map_err(|_| "failed inserting SafeEjectGPU dylib into RamFs overlay")?;
-        if !crate::codesign::is_cs_crypto_verify_disabled() {
-            crate::amfi::verify_and_cache_macho_path(vfs, SAFEEJECTGPU_DYLIB_PATH)
-                .map_err(|_| "failed verifying ad-hoc signed SafeEjectGPU dylib")?;
+        let recap_dylib = crate::amfi::build_adhoc_signed_nil_recap_dylib()
+            .map_err(|_| "failed building ad-hoc signed RecapPerformanceTesting dylib")?;
+        for (dst_path, bytes) in [
+            (SAFEEJECTGPU_DYLIB_PATH, seg_dylib),
+            (RECAP_DYLIB_PATH, recap_dylib),
+        ] {
+            vfs.insert_file_with_mode(dst_path, 0o100755, bytes)
+                .map_err(|_| "failed inserting synthesized compat stub dylib into RamFs overlay")?;
+            if !crate::codesign::is_cs_crypto_verify_disabled() {
+                crate::amfi::verify_and_cache_macho_path(vfs, dst_path)
+                    .map_err(|_| "failed verifying ad-hoc signed compat stub dylib")?;
+            }
         }
     }
     Ok(stats)

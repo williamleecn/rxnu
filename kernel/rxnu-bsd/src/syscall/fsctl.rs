@@ -1,6 +1,9 @@
-//! Stage M48 (`v8.3.0`) — Darwin `fsctl` (`#242`) & `ffsctl` (`#245`) Evaluator
-//! (`APFSIOC_GET_DEV_BY_ROLE`, `APFSIOC_GET_VOLUME_INFO`, `FSIOC_SYNC_VOLUME`, `APFSIOC_GET_PURGEABLE_FILE_FLAGS`,
-//! `FSIOC_GET_GRAFT_INFO`, `FSIOC_CAS_BSDFLAGS`, `SPOTLIGHT_IOC_GET_MOUNT_TIME`).
+#![forbid(unsafe_code)]
+
+//! Stage M48 (`v8.3.0`) & Phase LIII (`M261`, `v52.0.0`) — Darwin `fsctl` (`#242`) & `ffsctl` (`#245`)
+//! Evaluator (`APFSIOC_GET_DEV_BY_ROLE`, `APFSIOC_GET_VOLUME_INFO`, `FSIOC_SYNC_VOLUME`,
+//! `APFSIOC_GET_PURGEABLE_FILE_FLAGS`, `FSIOC_GET_GRAFT_INFO`, `FSIOC_CAS_BSDFLAGS`,
+//! `SPOTLIGHT_IOC_GET_MOUNT_TIME`).
 
 use super::fsctl_consts::*;
 use super::*;
@@ -68,6 +71,8 @@ pub(super) fn handle_fsctl_or_ffsctl(
             APFS_VOL_ROLE_SYSTEM => {
                 if proc.vfs.mounted_hfsplus_root().is_some() {
                     String::from("/dev/disk0s2")
+                } else if proc.vfs.mounted_apfs_root().is_some() {
+                    String::from("/dev/disk4s1")
                 } else {
                     String::from("/dev/disk0s1")
                 }

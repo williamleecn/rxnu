@@ -245,13 +245,14 @@ impl SchedulerInner {
                     rusage_uptr,
                     siginfo_uptr,
                     is_waitid,
+                    peek_only,
                 } = t.state
                 {
                     let caller_pgid = t.proc.pgid.load(Ordering::Acquire);
                     if let Some(reaped) =
                         t.proc
                             .vfs
-                            .reap_child_for_parent(ppid, caller_pgid, target_pid, false)
+                            .reap_child_for_parent(ppid, caller_pgid, target_pid, peek_only)
                     {
                         if is_waitid {
                             if siginfo_uptr != 0 {
@@ -271,7 +272,9 @@ impl SchedulerInner {
                         }
                         t.ctx.rflags &= !1u64;
                         t.state = SchedProcState::Ready;
-                        break;
+                        if !peek_only {
+                            break;
+                        }
                     }
                 }
             }

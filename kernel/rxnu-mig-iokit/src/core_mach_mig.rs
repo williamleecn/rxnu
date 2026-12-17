@@ -258,13 +258,13 @@ impl IokitMigServer {
                 words.truncate(12);
             }
             22 | 23 => {
-                let out_cnt = cnt.min(93);
+                let out_cnt = cnt.min(94);
                 let ext_bytes = ((ffaults as u64).max(1) * 4096).min((res_bytes / 2).max(4096));
                 let int_bytes = res_bytes.saturating_sub(ext_bytes).max(4096);
                 let eff_res = res_bytes.max(int_bytes + ext_bytes);
                 let eff_virt = virt_bytes.max(eff_res);
                 let footprint = int_bytes;
-                let mut w = [0u32; 93];
+                let mut w = [0u32; 94];
                 w[0] = eff_virt as u32;
                 w[1] = (eff_virt >> 32) as u32;
                 w[2] = vmas.max(1) as u32;

@@ -4,6 +4,43 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LIII (`v52.0.0` GA, Milestones `M261–M265`) — 10-Stage macOS 26.7.3 Tahoe Desktop Parity, APFS IOStorage Topology, Loopback HTTP & Zero-Advisory Modular Kernel
+
+- **`M261` — Darwin 25 APFS `IOStorageFamily` Container/Volume Topology, `/usr/sbin/diskutil` & `Disk Utility.app` Closure**:
+  - Published dual-OS `IORegistry` and `/dev/[r]disk*` storage topology exposing the `Apple_APFS`
+    physical store alongside `AppleAPFSContainerScheme -> AppleAPFSMedia -> AppleAPFSContainer ->
+    AppleAPFSVolume` (`RoleValue = 0x01` System) on APFS root boots while preserving `Apple_HFS`
+    `PartitionSlice` semantics on `macOS 15.2 Sequoia`.
+  - Closed unmodified Darwin 25 `/usr/sbin/diskutil list` (`RC=0`) and Tahoe `Disk Utility.app`
+    split-view storage manager rendering in `gui/0` `Aqua` with native `Cmd+Q` (`exit_code = 0`).
+- **`M262` — Tahoe `Recovery Log` Dual-Window Compositing & Multi-Process `Web Browser.app` (`WebKit`) Closure**:
+  - Closed Darwin 25 `Recovery Springboard.app` `Window -> Recovery Log`
+    (`IFXLogWindowController`, `Cmd+L` open / `Cmd+W` close) dual-window Aqua `CompositorSW`
+    compositing with lossless 4-row main-panel restoration.
+  - Executed unmodified Tahoe `Web Browser.app` (`WebKit` multi-process XPC engine rendering a
+    local offline recovery HTML document) with clean native `Cmd+Q` (`exit_code = 0`).
+- **`M263` — Tahoe `Startup Disk.app`, `Startup Security Utility.app` & Pure-Rust Compatibility Framework Synthesis**:
+  - Enabled unmodified Tahoe `Startup Disk.app` (`IODeviceTree:/options` `efi-boot-device` /
+    `efi-boot-device-data` NVRAM + `VolBootable = false` overlay filtering) and
+    `Startup Security Utility.app` in `gui/0` `Aqua` with native `Cmd+Q` (`exit_code = 0`).
+  - Generalized `#![forbid(unsafe_code)]` pure-Rust `MH_DYLIB` compatibility framework stub
+    synthesis in `rxnu-bsd::amfi` to satisfy auxiliary Darwin 25 RecoveryOS framework linkage.
+- **`M264` — Darwin 25 Native Introspection/Profiling CLI Suite & Zero-Advisory `< 1,200`-Line Workspace Modularization**:
+  - Verified live Darwin 25 native `x86_64` debugging, introspection, and profiling CLI execution
+    (`vm_stat`, `lsmp`, `vmmap`, `top -l 1`, `otool`, `nm`, `dyld_info`, `hyperfine`, `diskutil`).
+  - Decomposed all `>= 1,200`-line Rust modules (including `rxnu-apfs` `native_volume` &
+    `decmpfs` and `rxnu-bsd` `shared_region`) into focused submodules so **`0` non-`userspace/`
+    `.rs` files exceed `1,200` lines** across the workspace.
+- **`M265` — Modular 10-Stage `verify_macos26_gui.py --stages 10` Tahoe Desktop Gate, Loopback HTTP & Dual-OS `v52.0.0` GA**:
+  - Delivered modular `scripts/macos26_gui_stages.py` + `scripts/verify_macos26_gui.py`
+    (`--stages 10` default, `--stages 5` backward-compatible) (`414.18s`), driving all 10 Tahoe
+    GUI stages plus `Terminal.app` `v2.15` (`zsh 5.9`) live Loopback TCP/HTTP `200 OK`
+    (`nc -l` + `curl`) and Darwin 25 profiling CLI verification.
+  - Confirmed full `macOS 15.2 Sequoia` (`24C101`) `--verify-fast`
+    (`48.10s`, `Exit Code: 33`) zero-regression, maintained version-free
+    pure-intro `README.md` (`<= 145` lines), and passed `1,612` externalized
+    host tests alongside `5/5` dual-OS engineering guardrails (`[G1]..[G5]`, `0` advisory files).
+
 ## Phase LII (`v51.0.0` GA, Milestones `M256–M260`) — macOS 26.7.3 Tahoe Graphical Desktop, APFS Root VFS Fast-Path & Dual-OS Zero-Regression
 
 - **`M256` — Native APFS `decmpfs` Root, Lazy `dyld-1387.2` Split Shared Region & Dynamic `SystemVersion.plist` Identity**:

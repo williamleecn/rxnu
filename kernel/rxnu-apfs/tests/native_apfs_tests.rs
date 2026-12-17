@@ -13,11 +13,12 @@
 use std::sync::Arc;
 
 use rxnu_apfs::*;
-use rxnu_storage::{
-    parse_gpt_from_device, RamBlockDevice, APPLE_APFS_PART_TYPE_GUID, SECTOR_SIZE,
-};
+use rxnu_storage::RamBlockDevice;
+#[cfg(target_os = "macos")]
+use rxnu_storage::{parse_gpt_from_device, APPLE_APFS_PART_TYPE_GUID, SECTOR_SIZE};
 
 /// Build a valid GPT disk image wrapping an APFS partition starting at LBA 40 (`20480` bytes).
+#[cfg(target_os = "macos")]
 fn wrap_apfs_in_gpt(apfs_bytes: &[u8]) -> Vec<u8> {
     let part_start_lba: u64 = 40;
     let part_sectors: u64 = (apfs_bytes.len() / SECTOR_SIZE) as u64;
@@ -94,6 +95,7 @@ fn wrap_apfs_in_gpt(apfs_bytes: &[u8]) -> Vec<u8> {
     disk
 }
 
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn write_gpt_header(
     hdr: &mut [u8],
@@ -122,6 +124,7 @@ fn write_gpt_header(
     hdr[16..20].copy_from_slice(&hdr_crc.to_le_bytes());
 }
 
+#[cfg(target_os = "macos")]
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {

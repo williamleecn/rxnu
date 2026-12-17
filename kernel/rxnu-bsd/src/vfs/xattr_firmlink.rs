@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Stage M38 (`v6.3.0`), Stage M48 (`v8.3.0`) & Stage M52 (`v9.2.0`) — VFS Extended Attributes
 //! (`getxattr`/`setxattr`/`listxattr`/`removexattr` + `FSE_XATTR_MODIFIED`/`FSE_XATTR_REMOVED`),
 //! macOS 15 `/System/Volumes/Data` Firmlink Architecture (`/Users`, `/Library`, `/private`, `/usr/local`),
@@ -321,7 +323,7 @@ impl RamFs {
                 fssubtype: 1, // Case-insensitive APFS
                 fstype_name: b"apfs",
                 mnton: String::from("/"),
-                mntfrom: String::from("/dev/disk0s1"),
+                mntfrom: String::from("/dev/disk4s1"),
                 bsize: apfs.block_size,
                 blocks: apfs.total_blocks.max(16),
                 bfree: apfs.free_blocks,
@@ -400,6 +402,7 @@ impl RamFs {
             }
         }
 
+        let fat_disk_base = if self.mounted_apfs_root().is_some() { 5 } else { 4 };
         for (idx, (mp, fat_vol)) in self.fat32_mounts.lock().iter().enumerate() {
             let _ = fat_vol;
             list.push(VfsMountStatEntry {
@@ -407,7 +410,7 @@ impl RamFs {
                 fssubtype: 0,
                 fstype_name: b"msdos",
                 mnton: mp.clone(),
-                mntfrom: format!("/dev/disk{}s1", idx + 4),
+                mntfrom: format!("/dev/disk{}s1", idx + fat_disk_base),
                 bsize: 4096,
                 blocks: 2048,
                 bfree: 1536,

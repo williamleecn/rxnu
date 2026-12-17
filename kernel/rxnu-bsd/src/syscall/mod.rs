@@ -10,16 +10,12 @@ use crate::ipc_tty::{
 use crate::kqueue::{Kevent64Wire, KeventQosWire, KeventWire, KqueueInstance};
 use crate::proc::{BsdProcess, PthreadRegistration};
 use crate::signal::{SigActionEntry, UContextWire};
-use crate::vfs::{
-    execute_hw_ping, pump_hw_network_io, query_hw_ifconfig, resolve_cwd_path, VfsEntry,
-    VfsStatInfo,
-};
+use crate::vfs::{pump_hw_network_io, resolve_cwd_path, VfsEntry, VfsStatInfo};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::apic::online_cpu_count;
 use rxnu_hal::arch::{
     current_syscall_user_gs_base, decode_xnu_syscall, run_forked_ring3_context,
     run_mapped_ring3_process, run_mapped_ring3_process_with_cr3, set_active_syscall_user_gs_base,

@@ -90,6 +90,7 @@ pub enum SchedProcState {
         rusage_uptr: u64,
         siginfo_uptr: u64,
         is_waitid: bool,
+        peek_only: bool,
     },
     SleepingUntilNs(u64),
     Exited(i32),
@@ -844,3 +845,12 @@ mod smp_work;
 pub use smp_work::*;
 pub mod smp_ring3;
 pub use smp_ring3::*;
+
+pub fn with_global_preempt_sched<R>(f: impl FnOnce(&mut Option<SchedulerInner>) -> R) -> R {
+    let mut g = GLOBAL_PREEMPT_SCHED.lock();
+    f(&mut g)
+}
+
+pub fn dispatch_preempt_syscall(frame: &SyscallFrame) -> SyscallAction {
+    preempt_syscall_bridge(frame)
+}

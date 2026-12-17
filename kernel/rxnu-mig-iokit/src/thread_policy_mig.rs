@@ -62,7 +62,9 @@ impl IokitMigServer {
         let (task, tid) = self.resolve_remote_thread_target(caller, req_hdr.msgh_remote_port)?;
         match req_hdr.msgh_id {
             MIG_THREAD_TERMINATE | MIG_THREAD_SUSPEND => {
-                task.suspend_thread(tid);
+                if task.pid > 1 {
+                    task.suspend_thread(tid);
+                }
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
             MIG_THREAD_RESUME => {

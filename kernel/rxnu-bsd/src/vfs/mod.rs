@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Modular capability-safe VFS (`RamFs` + `UnifiedBufferCache` + Streaming `rxnu-apfs` Overlay +
 //! Persistent Read-Write APFS `/System/Volumes/Data` + POSIX Symbolic Links (`<= 16` hops) +
 //! `FilePageSource` + `KqueueInstance` (`EVFILT_VNODE`) + `/dev/fsevents` + `PipeBuffer` + Multi-PTY)
@@ -45,6 +47,7 @@ mod fd_table;
 mod open_file;
 pub mod disk_consts;
 pub mod disk_dev;
+pub mod disk_dev_apfs;
 pub mod audio_dsp;
 pub mod audio_dsp_consts;
 pub mod display_ctl;

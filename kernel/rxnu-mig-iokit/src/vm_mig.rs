@@ -5,8 +5,9 @@
 //! - `4811`: `mach_vm_map` (`VM_PROT_IS_MASK`-aware zero-copy `NamedEntryBacking::SharedPages` + `align_mask` + `VM_FLAGS_RETURN_DATA_ADDR` / `4K`)
 //! - `4813` / `4821`: `mach_vm_remap` / `mach_vm_remap_new` (deadlock-safe two-phase zero-copy physical page sharing)
 //!
-//! `mach_vm_region*` (`4815`/`4816`), `mach_make_memory_entry*` (`203`/`215`/`4817`), and
-//! `mach_memory_entry_*` (`4900..=4902`) live in `crate::vm_memory_entry_mig` and are re-exported here.
+//! `mach_vm_read` / `mach_vm_copy` / `mach_vm_read_overwrite` / `mach_vm_page_*query` (`4804`/`4807`/`4808`/`4814`/`4820`)
+//! live in `crate::vm_read_query_mig`; `mach_vm_region*` (`4815`/`4816`), `mach_make_memory_entry*` (`203`/`215`/`4817`),
+//! and `mach_memory_entry_*` (`4900..=4902`) live in `crate::vm_memory_entry_mig` and are re-exported here.
 
 use super::*;
 use rxnu_hal::arch::USER_CANONICAL_LIMIT;

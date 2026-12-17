@@ -159,7 +159,7 @@ fn test_lazy_native_apfs_root_vfs_overlay_whiteouts_and_statfs() {
     // 3. statfs reports real APFS root
     let mnt = vfs.statfs_for_path("/");
     assert_eq!(mnt.fstype_name, b"apfs");
-    assert_eq!(mnt.mntfrom, "/dev/disk0s1");
+    assert_eq!(mnt.mntfrom, "/dev/disk4s1");
     assert_eq!(mnt.blocks, 512);
 }
 

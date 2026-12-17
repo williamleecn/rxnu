@@ -1,5 +1,6 @@
-//! Stage M45 (`v8.0.0` GA) & Stage M50 (`v9.0.0` GA) — 100% `#![forbid(unsafe_code)]`
+//! Stage M45 (`v8.0.0` GA), Stage M50 (`v9.0.0` GA) & Phase LIII (`M263`) — 100% `#![forbid(unsafe_code)]`
 //! `AppleMobileFileIntegrity` (`AMFI`) Kernel Trust Cache, `IORegistry` Service, Ad-Hoc Mach-O Signer,
+//! Compatibility `MH_DYLIB` Synthesizer (`SafeEjectGPU` + `RecapPerformanceTesting`),
 //! and BSD `#381 __mac_syscall` Policy Router (`"AMFI"` | `"Sandbox"` | `"ASP"`)!
 
 pub use crate::amfi_consts::*;
@@ -237,28 +238,13 @@ pub fn sign_macho64_bytes_adhoc(raw_macho: &[u8], identity: &str) -> BsdResult<V
 
     let aligned_code_end = (base.len() + 15) & !15usize;
     base.resize(aligned_code_end, 0);
-    let probe_sb = build_macho_cs_superblob_execseg(
-        &base,
-        identity,
-        12,
-        CS_ADHOC,
-        text_off,
-        text_sz,
-        None,
-        None,
-    );
+    let probe_sb =
+        build_macho_cs_superblob_execseg(&base, identity, 12, CS_ADHOC, text_off, text_sz, None, None);
     let alloc_len = (probe_sb.len() + 15) & !15usize;
     let mut allocated = crate::codesign_alloc::assure_macho64_signature_space(&base, alloc_len)?;
     let sig_off = allocated.len().saturating_sub(alloc_len);
     let final_sb = build_macho_cs_superblob_execseg(
-        &allocated[..sig_off],
-        identity,
-        12,
-        CS_ADHOC,
-        text_off,
-        text_sz,
-        None,
-        None,
+        &allocated[..sig_off], identity, 12, CS_ADHOC, text_off, text_sz, None, None,
     );
     allocated[sig_off..sig_off + final_sb.len()].copy_from_slice(&final_sb);
     Ok(allocated)
@@ -323,58 +309,176 @@ pub fn build_adhoc_signed_static_exit0_macho(identity: &str) -> BsdResult<Vec<u8
     sign_macho64_bytes_adhoc(&raw, identity)
 }
 
+#[inline]
+fn uleb128_len(mut val: u64) -> usize {
+    let mut n = 1usize;
+    while val >= 0x80 {
+        val >>= 7;
+        n += 1;
+    }
+    n
+}
+
+#[inline]
+fn push_uleb128(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut b = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+struct AbsZeroTrieNode<'a> {
+    is_terminal: bool,
+    edges: Vec<(&'a [u8], usize)>,
+    offset: usize,
+}
+
+fn build_abs_zero_trie_node<'a>(
+    syms: &[&'a str],
+    start: usize,
+    end: usize,
+    depth: usize,
+    nodes: &mut Vec<AbsZeroTrieNode<'a>>,
+) -> usize {
+    let idx = nodes.len();
+    nodes.push(AbsZeroTrieNode { is_terminal: false, edges: Vec::new(), offset: 0 });
+    if start >= end {
+        return idx;
+    }
+    let is_term = syms[start].len() == depth;
+    nodes[idx].is_terminal = is_term;
+    let mut cur = if is_term { start + 1 } else { start };
+    while cur < end {
+        let first_b = syms[cur].as_bytes()[depth];
+        let mut g_end = cur + 1;
+        while g_end < end && syms[g_end].as_bytes()[depth] == first_b {
+            g_end += 1;
+        }
+        let a = &syms[cur].as_bytes()[depth..];
+        let b = &syms[g_end - 1].as_bytes()[depth..];
+        let lcp = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+        let edge = &a[..lcp];
+        let child_idx = build_abs_zero_trie_node(syms, cur, g_end, depth + lcp, nodes);
+        nodes[idx].edges.push((edge, child_idx));
+        cur = g_end;
+    }
+    idx
+}
+
+/// Encodes a compressed Patricia `LC_DYLD_EXPORTS_TRIE` mapping every sorted symbol in `sorted_syms`
+/// to `EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE (0x02)` = `0x0` (`nil`), with fixed-point ULEB128 child offsets.
+fn build_abs_zero_exports_trie(sorted_syms: &[&str]) -> Vec<u8> {
+    let mut nodes = Vec::new();
+    build_abs_zero_trie_node(sorted_syms, 0, sorted_syms.len(), 0, &mut nodes);
+    for _ in 0..16 {
+        let mut cur_off = 0usize;
+        let mut changed = false;
+        for i in 0..nodes.len() {
+            if nodes[i].offset != cur_off {
+                nodes[i].offset = cur_off;
+                changed = true;
+            }
+            cur_off += if nodes[i].is_terminal { 4 } else { 2 };
+            for k in 0..nodes[i].edges.len() {
+                let (edge, child_idx) = nodes[i].edges[k];
+                cur_off += edge.len() + 1 + uleb128_len(nodes[child_idx].offset as u64);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for node in &nodes {
+        if node.is_terminal {
+            out.extend_from_slice(&[0x02, 0x02, 0x00]);
+        } else {
+            out.push(0x00);
+        }
+        out.push(node.edges.len() as u8);
+        for &(edge, child_idx) in &node.edges {
+            out.extend_from_slice(edge);
+            out.push(0x00);
+            push_uleb128(&mut out, nodes[child_idx].offset as u64);
+        }
+    }
+    let aligned = (out.len().max(1) + 7) & !7;
+    out.resize(aligned, 0);
+    out
+}
+
 /// Synthesizes and ad-hoc signs (`CS_CodeDirectory` SHA-256) a pure-Rust 64-bit `MH_DYLIB` for
-/// `/System/Library/PrivateFrameworks/SafeEjectGPU.framework/Versions/A/SafeEjectGPU` exporting
-/// `_OBJC_CLASS_$_SafeEjectGPU` and `_OBJC_METACLASS_$_SafeEjectGPU` as `EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE = 0` (`nil`),
-/// so `dyld-1387.2` binds `Activity Monitor` `GOT 0x100077080` to `nil` (`0x0`) with zero ObjC class metadata
-/// and `[[SafeEjectGPU alloc] init]` / `[nil gpus]` returns `nil` cleanly without throwing!
-pub fn build_adhoc_signed_nil_safeejectgpu_dylib() -> BsdResult<Vec<u8>> {
-    const ID_PATH: &[u8] =
-        b"/System/Library/PrivateFrameworks/SafeEjectGPU.framework/Versions/A/SafeEjectGPU\0";
+/// `install_name` exporting every symbol in `abs_zero_symbols` as `EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE = 0` (`nil`),
+/// with monotonic `__LINKEDIT` tables (`chained_fixups < exports_trie < symtab < strtab < code_signature`).
+pub fn build_adhoc_signed_compat_stub_dylib(
+    install_name: &str,
+    code_sign_id: &str,
+    current_version: u32,
+    compat_version: u32,
+    uuid_16: [u8; 16],
+    abs_zero_symbols: &[&str],
+) -> BsdResult<Vec<u8>> {
     const LIBSYS_PATH: &[u8] = b"/usr/lib/libSystem.B.dylib\0";
     const LINKEDIT_OFF: u32 = 0x1000;
 
+    if install_name.is_empty() || install_name.as_bytes().contains(&0) || code_sign_id.is_empty() {
+        return Err(Errno::Einval);
+    }
+    let mut syms: Vec<&str> = Vec::with_capacity(abs_zero_symbols.len());
+    for &s in abs_zero_symbols {
+        if s.is_empty() || s.as_bytes().contains(&0) {
+            return Err(Errno::Einval);
+        }
+        syms.push(s);
+    }
+    syms.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    syms.dedup();
+
     // 1. Monotonic `__LINKEDIT` tables: `chained_fixups < exports_trie < symtab < strtab < code_signature`.
-    let mut le = Vec::with_capacity(224);
+    let mut le = Vec::with_capacity(512);
     let cf_off = LINKEDIT_OFF;
     for &w in &[0u32, 32, 48, 48, 0, 1, 0, 0, 2, 0, 0, 0] {
         le.extend_from_slice(&w.to_le_bytes());
     }
     le.extend_from_slice(&[0u8; 8]);
-    let cf_sz = (le.len() as u32) - (cf_off - LINKEDIT_OFF); // 56 bytes (0x1000..0x1038)
+    let cf_sz = (le.len() as u32) - (cf_off - LINKEDIT_OFF);
 
     let trie_off = LINKEDIT_OFF + (le.len() as u32);
-    let trie_start = le.len();
-    // Node 0 (off 0): root -> "_OBJC_" -> Node 1 (off 10)
-    le.extend_from_slice(&[0x00, 0x01]);
-    le.extend_from_slice(b"_OBJC_\0");
-    le.push(10);
-    // Node 1 (off 10): "CLASS_$_SafeEjectGPU" -> Node 2 (off 60), "METACLASS_$_SafeEjectGPU" -> Node 3 (off 64)
-    le.extend_from_slice(&[0x00, 0x02]);
-    le.extend_from_slice(b"CLASS_$_SafeEjectGPU\0");
-    le.push(60);
-    le.extend_from_slice(b"METACLASS_$_SafeEjectGPU\0");
-    le.push(64);
-    // Node 2 (off 60) & Node 3 (off 64): terminal_size=2, flags=KIND_ABSOLUTE(0x02), addr=0x00, children=0
-    le.extend_from_slice(&[0x02, 0x02, 0x00, 0x00]);
-    le.extend_from_slice(&[0x02, 0x02, 0x00, 0x00]);
-    le.extend_from_slice(&[0u8; 4]);
-    let trie_sz = (le.len() - trie_start) as u32; // 72 bytes (0x1038..0x1080)
+    let trie_bytes = build_abs_zero_exports_trie(&syms);
+    let trie_sz = trie_bytes.len() as u32;
+    le.extend_from_slice(&trie_bytes);
+
+    let mut strtab = Vec::from(&b" \0"[..]);
+    let mut str_offsets = Vec::with_capacity(syms.len());
+    for &sym in &syms {
+        str_offsets.push(strtab.len() as u32);
+        strtab.extend_from_slice(sym.as_bytes());
+        strtab.push(0);
+    }
+    while (strtab.len() & 7) != 0 {
+        strtab.push(0);
+    }
 
     let symoff = LINKEDIT_OFF + (le.len() as u32);
-    for &n_strx in &[2u32, 29u32] {
+    for &n_strx in &str_offsets {
         le.extend_from_slice(&n_strx.to_le_bytes());
         le.extend_from_slice(&[0x03, 0x00, 0x00, 0x00]); // N_ABS (0x02) | N_EXT (0x01), NO_SECT
         le.extend_from_slice(&0u64.to_le_bytes());
     }
 
     let stroff = LINKEDIT_OFF + (le.len() as u32);
-    let str_start = le.len();
-    le.extend_from_slice(b" \0_OBJC_CLASS_$_SafeEjectGPU\0_OBJC_METACLASS_$_SafeEjectGPU\0\0\0\0\0");
-    let strsize = (le.len() - str_start) as u32; // 64 bytes (0x10A0..0x10E0)
+    let strsize = strtab.len() as u32;
+    le.extend_from_slice(&strtab);
 
     // 2. Mach-O 64 Load Commands (`MH_DYLIB`, no `__PAGEZERO`).
-    let mut cmds = Vec::with_capacity(608);
+    let mut cmds = Vec::with_capacity(640);
     let pad16 = |s: &[u8]| -> [u8; 16] {
         let mut b = [0u8; 16];
         b[..s.len()].copy_from_slice(s);
@@ -398,24 +502,28 @@ pub fn build_adhoc_signed_nil_safeejectgpu_dylib() -> BsdResult<Vec<u8>> {
         cmds.extend_from_slice(&w.to_le_bytes());
     }
     // LC_SEGMENT_64 `__LINKEDIT` (72 bytes) @ 0x1000
+    let le_vmsz = ((le.len() as u64).max(1) + 0x3FFF) & !0x3FFFu64;
     cmds.extend_from_slice(&0x19u32.to_le_bytes());
     cmds.extend_from_slice(&72u32.to_le_bytes());
     cmds.extend_from_slice(&pad16(b"__LINKEDIT"));
-    for &q in &[0x1000u64, 0x4000, 0x1000, le.len() as u64] {
+    for &q in &[0x1000u64, le_vmsz, 0x1000, le.len() as u64] {
         cmds.extend_from_slice(&q.to_le_bytes());
     }
     for &w in &[1u32, 1, 0, 0] {
         cmds.extend_from_slice(&w.to_le_bytes());
     }
-    let push_dylib = |c: &mut Vec<u8>, cmd: u32, ts: u32, path: &[u8]| {
+    let push_dylib = |c: &mut Vec<u8>, cmd: u32, ts: u32, path: &[u8], cur_v: u32, cmp_v: u32| {
         let sz = (24 + path.len() + 7) & !7;
-        for &w in &[cmd, sz as u32, 24, ts, 0x0001_0000, 0x0001_0000] {
+        for &w in &[cmd, sz as u32, 24, ts, cur_v, cmp_v] {
             c.extend_from_slice(&w.to_le_bytes());
         }
         c.extend_from_slice(path);
         c.resize(c.len() + (sz - 24 - path.len()), 0);
     };
-    push_dylib(&mut cmds, 0x0D, 1, ID_PATH); // LC_ID_DYLIB
+    let mut id_path = Vec::with_capacity(install_name.len() + 1);
+    id_path.extend_from_slice(install_name.as_bytes());
+    id_path.push(0);
+    push_dylib(&mut cmds, 0x0D, 1, &id_path, current_version, compat_version); // LC_ID_DYLIB
     for &(cmd, off_v, sz_v) in &[
         (0x8000_0034u32, cf_off, cf_sz),     // LC_DYLD_CHAINED_FIXUPS
         (0x8000_0033u32, trie_off, trie_sz), // LC_DYLD_EXPORTS_TRIE
@@ -424,44 +532,75 @@ pub fn build_adhoc_signed_nil_safeejectgpu_dylib() -> BsdResult<Vec<u8>> {
             cmds.extend_from_slice(&w.to_le_bytes());
         }
     }
-    for &w in &[0x02u32, 24, symoff, 2, stroff, strsize] {
+    let nsyms = syms.len() as u32;
+    for &w in &[0x02u32, 24, symoff, nsyms, stroff, strsize] {
         cmds.extend_from_slice(&w.to_le_bytes()); // LC_SYMTAB
     }
-    for &w in &[0x0Bu32, 80, 0, 0, 0, 2, 2, 0] {
+    for &w in &[0x0Bu32, 80, 0, 0, 0, nsyms, nsyms, 0] {
         cmds.extend_from_slice(&w.to_le_bytes()); // LC_DYSYMTAB header + local/extdef/undef
     }
-    cmds.extend_from_slice(&[0u8; 48]); // remaining 12 zeroed LC_DYSYMTAB fields
+    cmds.extend_from_slice(&[0u8; 48]);
     cmds.extend_from_slice(&0x1Bu32.to_le_bytes()); // LC_UUID
     cmds.extend_from_slice(&24u32.to_le_bytes());
-    cmds.extend_from_slice(b"RXNU_SEGPU_NIL26");
+    cmds.extend_from_slice(&uuid_16);
     for &w in &[0x32u32, 24, 1, 0x000F_0000, 0x000F_0200, 0] {
-        cmds.extend_from_slice(&w.to_le_bytes()); // LC_BUILD_VERSION (PLATFORM_MACOS, 15.0 / 15.2)
+        cmds.extend_from_slice(&w.to_le_bytes()); // LC_BUILD_VERSION
     }
     for &w in &[0x2Au32, 16, 0, 0] {
         cmds.extend_from_slice(&w.to_le_bytes()); // LC_SOURCE_VERSION
     }
-    push_dylib(&mut cmds, 0x0C, 2, LIBSYS_PATH); // LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
+    push_dylib(&mut cmds, 0x0C, 2, LIBSYS_PATH, 0x0001_0000, 0x0001_0000); // LC_LOAD_DYLIB
+    if 32 + cmds.len() > 0x400 {
+        return Err(Errno::Einval);
+    }
 
     let mut raw = vec![0u8; (LINKEDIT_OFF as usize) + le.len()];
-    for (i, &w) in [
-        0xFEED_FACFu32,
-        0x0100_0007,
-        3,
-        6, // MH_DYLIB
-        11,
-        cmds.len() as u32,
-        0x0010_0085, // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_NO_REEXPORTED_DYLIBS
-        0,
-    ]
-    .iter()
-    .enumerate()
-    {
+    let hdr = [0xFEED_FACFu32, 0x0100_0007, 3, 6, 11, cmds.len() as u32, 0x0010_0085, 0];
+    for (i, &w) in hdr.iter().enumerate() {
         raw[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
     }
     raw[32..32 + cmds.len()].copy_from_slice(&cmds);
     raw[0x400..0x404].copy_from_slice(&[0x31, 0xC0, 0xC3, 0x90]); // xor eax, eax; ret; nop
     raw[LINKEDIT_OFF as usize..].copy_from_slice(&le);
-    sign_macho64_bytes_adhoc(&raw, "com.apple.SafeEjectGPU")
+    sign_macho64_bytes_adhoc(&raw, code_sign_id)
+}
+
+/// Synthesizes and ad-hoc signs (`CS_CodeDirectory` SHA-256) a pure-Rust 64-bit `MH_DYLIB` for
+/// `/System/Library/PrivateFrameworks/SafeEjectGPU.framework/Versions/A/SafeEjectGPU` exporting
+/// `_OBJC_CLASS_$_SafeEjectGPU` and `_OBJC_METACLASS_$_SafeEjectGPU` as `EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE = 0` (`nil`)!
+pub fn build_adhoc_signed_nil_safeejectgpu_dylib() -> BsdResult<Vec<u8>> {
+    build_adhoc_signed_compat_stub_dylib(
+        "/System/Library/PrivateFrameworks/SafeEjectGPU.framework/Versions/A/SafeEjectGPU",
+        "com.apple.SafeEjectGPU",
+        0x0001_0000,
+        0x0001_0000,
+        *b"RXNU_SEGPU_NIL26",
+        &[
+            "_OBJC_CLASS_$_SafeEjectGPU",
+            "_OBJC_METACLASS_$_SafeEjectGPU",
+        ],
+    )
+}
+
+/// Synthesizes and ad-hoc signs (`CS_CodeDirectory` SHA-256) a pure-Rust 64-bit `MH_DYLIB` for
+/// `/System/Library/PrivateFrameworks/RecapPerformanceTesting.framework/Versions/A/RecapPerformanceTesting`
+/// exporting all 3 `RPT*` ObjC classes & metaclasses imported by `TextEdit.app` as `KIND_ABSOLUTE = 0` (`nil`)!
+pub fn build_adhoc_signed_nil_recap_dylib() -> BsdResult<Vec<u8>> {
+    build_adhoc_signed_compat_stub_dylib(
+        "/System/Library/PrivateFrameworks/RecapPerformanceTesting.framework/Versions/A/RecapPerformanceTesting",
+        "com.apple.RecapPerformanceTesting",
+        0x0032_0000,
+        0x0001_0000,
+        *b"RXNU_RECAP_NIL26",
+        &[
+            "_OBJC_CLASS_$_RPTResizeTestParameters",
+            "_OBJC_METACLASS_$_RPTResizeTestParameters",
+            "_OBJC_CLASS_$_RPTScrollViewTestParameters",
+            "_OBJC_METACLASS_$_RPTScrollViewTestParameters",
+            "_OBJC_CLASS_$_RPTTestRunner",
+            "_OBJC_METACLASS_$_RPTTestRunner",
+        ],
+    )
 }
 
 /// Evaluates BSD `#381 __mac_syscall(const char *policy, int call, void *arg)` (`xnu/security/mac_base.c`).
