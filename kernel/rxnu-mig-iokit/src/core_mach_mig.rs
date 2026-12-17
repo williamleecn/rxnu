@@ -176,6 +176,7 @@ impl IokitMigServer {
     pub(super) fn srv_3405_task_info(
         &self,
         task: &MachTaskContext,
+        caller: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
@@ -236,7 +237,11 @@ impl IokitMigServer {
                 words.truncate(8);
             }
             17 if cnt >= 5 => {
-                let (addr, sz) = task.dyld_all_image_info();
+                let (addr, sz) = if caller.pid != task.pid && caller.suppress_remote_dyld_walk() {
+                    (0, 0)
+                } else {
+                    task.dyld_all_image_info()
+                };
                 words[0] = addr as u32;
                 words[1] = (addr >> 32) as u32;
                 words[2] = sz as u32;

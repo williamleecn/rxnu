@@ -43,6 +43,7 @@ pub struct MachSegment64 {
     pub filesize: u64,
     pub maxprot: i32,
     pub initprot: i32,
+    pub all_image_info_section: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +65,14 @@ pub struct ParsedMachO64 {
     pub lc_main_stacksize: u64,
     pub unixthread_rip: Option<u64>,
     pub uuid: Option<[u8; 16]>,
+}
+
+impl ParsedMachO64 {
+    /// Returns `(section_vmaddr, section_size)` for `(__DATA_DIRTY, __all_image_info)`
+    /// or `(__DATA, __all_image_info)` when present in the Mach-O image.
+    pub fn all_image_info_section(&self) -> Option<(u64, u64)> {
+        self.segments.iter().find_map(|s| s.all_image_info_section)
+    }
 }
 
 fn read_u16_le(b: &[u8], off: usize) -> BsdResult<u16> {
@@ -402,6 +411,24 @@ pub fn parse_macho64(raw_bytes: &[u8]) -> BsdResult<ParsedMachO64> {
                 let filesize = read_u64_le(lc_slice, 48)?;
                 let maxprot = read_u32_le(lc_slice, 56)? as i32;
                 let initprot = read_u32_le(lc_slice, 60)? as i32;
+                let nsects = read_u32_le(lc_slice, 64)? as usize;
+                let mut all_image_info_section = None;
+                if (segname == "__DATA_DIRTY" || segname == "__DATA") && nsects <= 256 {
+                    for s_idx in 0..nsects {
+                        let s_off = 72 + s_idx * 80;
+                        if s_off + 80 > lc_slice.len() {
+                            break;
+                        }
+                        if parse_segname16(&lc_slice[s_off..s_off + 16]) == "__all_image_info" {
+                            let sec_va = read_u64_le(lc_slice, s_off + 32)?;
+                            let sec_sz = read_u64_le(lc_slice, s_off + 40)?;
+                            if sec_sz > 0 {
+                                all_image_info_section = Some((sec_va, sec_sz));
+                                break;
+                            }
+                        }
+                    }
+                }
                 segments.push(MachSegment64 {
                     segname,
                     vmaddr,
@@ -410,6 +437,7 @@ pub fn parse_macho64(raw_bytes: &[u8]) -> BsdResult<ParsedMachO64> {
                     filesize,
                     maxprot,
                     initprot,
+                    all_image_info_section,
                 });
             }
             LC_LOAD_DYLINKER => {

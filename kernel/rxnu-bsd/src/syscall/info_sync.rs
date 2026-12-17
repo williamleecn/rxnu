@@ -384,7 +384,9 @@ impl XnuSyscallRouter {
                     mib.push(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
                 }
 
-                if let Some(meta_res) = super::sysctl_tree::try_handle_ctl_sysctl_meta(proc, &mib, oldp, oldlenp) {
+                if let Some(meta_res) =
+                    info_sync_ext::try_handle_phase55_ctl_sysctl_meta(proc, &mib, oldp, oldlenp)
+                {
                     return meta_res;
                 }
                 if mib[0] == 1 && mib[1] == crate::kdebug_consts::KERN_KDEBUG {
@@ -392,7 +394,7 @@ impl XnuSyscallRouter {
                         proc, &mib, oldp, oldlenp, newp, newlen,
                     );
                 }
-                // `CTL_SYSCTL` `[0, 3]` (`sysctl.name2oid`) used by `libsystem_c` `sysctlbyname()`!
+                // `CTL_SYSCTL` `[0, 3]` (`sysctl.name2oid`) used by `libsystem_c` `sysctlbyname()` & `/usr/sbin/sysctl`!
                 if mib[0] == 0 && mib[1] == 3 {
                     if newp == 0 || newlen == 0 || newlen > 256 {
                         return Err(Errno::Einval);
@@ -406,7 +408,8 @@ impl XnuSyscallRouter {
                     let clean_end = raw_str.iter().position(|&b| b == 0).unwrap_or(raw_str.len());
                     let s = core::str::from_utf8(&raw_str[..clean_end])
                         .map_err(|_| Errno::Einval)?;
-                    let oid = map_sysctl_name_to_mib(s).ok_or(Errno::Enoent)?;
+                    let oid = info_sync_ext::resolve_phase55_sysctl_name_to_mib(s)
+                        .ok_or(Errno::Enoent)?;
                     let mut oid_bytes = Vec::with_capacity(oid.len() * 4);
                     for &v in oid {
                         oid_bytes.extend_from_slice(&v.to_le_bytes());
@@ -415,7 +418,11 @@ impl XnuSyscallRouter {
                 }
 
                 apply_sysctl_write_if_any(proc, &mib, newp, newlen);
-                let (val_bytes, is_num) = evaluate_sysctl_mib(proc, &mib, is_native)?;
+                let (val_bytes, is_num) =
+                    match info_sync_ext::try_evaluate_phase55_vfs_sysctl(&mib) {
+                        Some(r) => r?,
+                        None => evaluate_sysctl_mib(proc, &mib, is_native)?,
+                    };
                 write_sysctl_output(proc, oldp, oldlenp, &val_bytes, is_num)
             }
 
@@ -435,9 +442,14 @@ impl XnuSyscallRouter {
                     .map_err(Errno::from_kern_return)?;
                 let clean_end = raw_str.iter().position(|&b| b == 0).unwrap_or(raw_str.len());
                 let s = core::str::from_utf8(&raw_str[..clean_end]).map_err(|_| Errno::Einval)?;
-                let oid = map_sysctl_name_to_mib(s).ok_or(Errno::Enoent)?;
+                let oid =
+                    info_sync_ext::resolve_phase55_sysctl_name_to_mib(s).ok_or(Errno::Enoent)?;
                 apply_sysctl_write_if_any(proc, oid, frame.arg4_r8, frame.arg5_r9 as usize);
-                let (val_bytes, is_num) = evaluate_sysctl_mib(proc, oid, is_native)?;
+                let (val_bytes, is_num) =
+                    match info_sync_ext::try_evaluate_phase55_vfs_sysctl(oid) {
+                        Some(r) => r?,
+                        None => evaluate_sysctl_mib(proc, oid, is_native)?,
+                    };
                 write_sysctl_output(proc, oldp, oldlenp, &val_bytes, is_num)
             }
 

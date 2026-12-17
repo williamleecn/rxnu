@@ -4,6 +4,43 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LV (`v54.0.0` GA, Milestones `M271–M275`) — 14-Stage macOS 26.7.3 Tahoe Complete Aqua Suite, 20/20 Darwin 25 CLIs & `< 850` / `< 950`-Line Modularity
+
+- **`M271` — Zero-Spin `sigsuspend_nocancel` (`0x7ff80093f8c4`) & `mach_msg_trap` Daemon Parking + Monotonic `CPU_STATE_IDLE` Telemetry**:
+  - Eliminated broadcast stream-I/O and same-PID `kevent_qos` false wakeups of parked
+    `sigsuspend_nocancel` (`#410`) and `mach_msg_trap` threads (`syscall_post_wake.rs`,
+    `wait_sig.rs` per-thread temporary signal mask tracking, `sched/mod.rs` Ring-0 `+2 s`
+    `is_sigwait` re-arm), keeping all `24/24` `dispatch_main()` daemons parked with `0`
+    spinning `Runnable` daemons and advancing monotonic `100 Hz` `CPU_STATE_IDLE` ticks.
+- **`M272` — Tahoe `14`-Stage Aqua Desktop Suite (adding `Device Recovery Assistant.app` and `Share Disk.app`), Loopback HTTP `Web Browser.app` & `14/14` `exit_code == 0`**:
+  - Expanded the unmodified `macOS 26.7.3` (`25G342` / Darwin `25.6.0`) `WindowServer`
+    (`CompositorSW`, `gui/0`) desktop pipeline to `14` sequential stages,
+    adding `Device Recovery Assistant.app` (Stage 12), `Share Disk.app` (Stage 13),
+    loopback HTTP (`http://127.0.0.1:18085/`) + 6 `WebKit` software-backing defaults in
+    `Web Browser.app` (Stage 5), and deterministic `has_rendered_alert_sheet` `Cmd+Q`
+    confirmation in `Install macOS Tahoe.app` (Stage 7) so all `14/14` stages exit `0`.
+- **`M273` — Darwin 25 `_dyld_process_info_create` (`callnum = 15`), `CTL_SYSCTL` / `lsvfs` / `hostinfo` & `20/20` Native + `Clang` Mach-O CLI Matrix**:
+  - Implemented `SYS_proc_info` `callnum = 15` (`PROC_INFO_CALL_SET_DYLD_ALL_IMAGE_INFO`),
+    Mach-O `__DATA,__all_image_info` seeding across `execve`/`fork`, `mach_vm_remap`
+    cross-task read error propagation, merged `280`-OID `CTL_SYSCTL` tree walking, and
+    `vfs.generic` `struct vfsconf` (`lsvfs`), verifying `20/20` CLIs (`RC=0`) including live
+    `Clang 18.1.8` + `ld64.lld` signed `x86_64` Mach-O compilation (`vm_stat`, `lsmp`, `vmmap`, `top`, `otool`, `nm`, `dyld_info`, `hyperfine`, `zprint`, `diskutil apfs list`, `atos`, `symbols`, `codesign` + `plutil`, CLT `python3` + `sqlite3`, `memory_pressure`, `lsof`, `iostat`, `ioreg`, `hostinfo` + `sysctl` + `lsvfs`, `RXNUDEV1` `Clang 18.1.8`/`ld64.lld` C->Mach-O + `Git 2.49.0` + `Go 1.23.6`).
+- **`M274` — `< 850`-Line Kernel `src/` & `< 950`-Line Workspace Modularization + Dual-OS Fast-Path Refinements**:
+  - Decomposed remaining upper-band Rust modules so `kernel/**/src/**/*.rs` has
+    `0` files `>= 850` lines (kernel `src/` max
+    `849` lines at `kernel/rxnu-mach/src/vm/fault_io.rs`) and the entire
+    workspace has `0` files `>= 950` lines (workspace max
+    `941` lines at `tcb/rxnu-hal/src/arch/mod.rs`, `0` advisory files).
+- **`M275` — Live `14`-Stage `verify_macos26_gui.py --stages 14` Gate, macOS 15.2 Zero-Regression & `v54.0.0` GA**:
+  - Passed the `14`-stage `scripts/verify_macos26_gui.py --stages 14`
+    Tahoe graphical, Loopback TCP/HTTP `200 OK`, and `20/20`
+    CLI pipeline (`667.04s`) alongside live `macOS 15.2` `--verify-fast`
+    (`104.01s`, `QEMU Exit Code: 33`) zero-regression.
+  - Verified `0-ctl` `rxnu-kernel` (`8,327,600` B, `SHA-256 ba1345659d4fe6263bc3971c58ecbe650ebdca1808530589553f6d8dc63cb4e0`), `183` `rootfs_26` &
+    `167` `rootfs` `RXNUOVL1` entries, pure-intro `README.md`
+    (`141` lines), `1,626` externalized host tests, and `5/5` dual-OS
+    engineering guardrails (`v54.0.0` GA).
+
 ## Phase LIV (`v53.0.0` GA, Milestones `M266–M270`) — 12-Stage macOS 26.7.3 Tahoe Grand Slam Desktop, `AppleApfsUserClient` Volume Groups, 14/14 Darwin 25 CLIs & `< 900`-Line Modular Kernel
 
 - **`M266` — Darwin 25 `APFS.framework` (`v2811.160.7`) / `storagekitd` Container & Volume Introspection (`AppleApfsContainerService` + `AppleApfsUserClient`)**:

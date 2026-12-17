@@ -281,6 +281,10 @@ impl BsdProcess {
             .task
             .fork_cow_from(child_pid)
             .map_err(Errno::from_kern_return)?;
+        let (dyld_addr, dyld_size) = self.task.dyld_all_image_info();
+        if dyld_addr != 0 {
+            child_task.set_dyld_all_image_info(dyld_addr, dyld_size);
+        }
         let cur_ruid = self.ruid.load(Ordering::Acquire);
         let cur_suid = self.suid.load(Ordering::Acquire);
         let cur_uid = self.euid.load(Ordering::Acquire);
@@ -490,6 +494,11 @@ impl BsdProcess {
         self.vfs.posix_sem.close_all_for_pid(self.pid);
         *self.shared_region.lock() = SharedRegionState::default();
         self.task.vm.lock().reset_for_execve();
+        self.task.set_dyld_all_image_info(0, 0);
+        let base_comm = exec_path.rsplit('/').next().unwrap_or(exec_path);
+        self.task.set_suppress_remote_dyld_walk(matches!(
+            base_comm, "logd" | "logd_helper" | "diagnosticd" | "spindump" | "ReportCrash"
+        ));
         *self.cthread_tls_base.lock() = 0;
         *self.pthread_reg.lock() = PthreadRegistration::default();
         self.psynch.reset_for_exec();
@@ -642,17 +651,34 @@ impl BsdProcess {
             &mut vm,
         )?;
 
-        let (entry_rip, dyld_header_vaddr) = if let Some(ref dyld_path) = loaded_exe.dylinker_path {
-            let raw_dyld = self.vfs.read_file_bytes(dyld_path)?;
-            let dyld_slice = unwrap_fat_macho_bytes(&raw_dyld)?;
-            let parsed_dyld = parse_macho64(dyld_slice)?;
-            let loaded_dyld = map_macho64_into_vm(dyld_slice, &parsed_dyld, &mut vm, dyld_slide)?;
-            let rip = loaded_dyld.direct_entry_rip.ok_or(Errno::Enoexec)?;
-            (rip, Some(loaded_dyld.mh_header_vaddr))
-        } else {
-            let rip = loaded_exe.direct_entry_rip.ok_or(Errno::Enoexec)?;
-            (rip, None)
-        };
+        let (entry_rip, dyld_header_vaddr, dyld_info_seed) =
+            if let Some(ref dyld_path) = loaded_exe.dylinker_path {
+                let raw_dyld = self.vfs.read_file_bytes(dyld_path)?;
+                let dyld_slice = unwrap_fat_macho_bytes(&raw_dyld)?;
+                let parsed_dyld = parse_macho64(dyld_slice)?;
+                let loaded_dyld =
+                    map_macho64_into_vm(dyld_slice, &parsed_dyld, &mut vm, dyld_slide)?;
+                let rip = loaded_dyld.direct_entry_rip.ok_or(Errno::Enoexec)?;
+                let seed = parsed_dyld
+                    .all_image_info_section()
+                    .map(|(va, sz)| (va.wrapping_add(loaded_dyld.slide), sz))
+                    .or_else(|| {
+                        parsed_exe
+                            .all_image_info_section()
+                            .map(|(va, sz)| (va.wrapping_add(loaded_exe.slide), sz))
+                    })
+                    .unwrap_or((0, 0));
+                (rip, Some(loaded_dyld.mh_header_vaddr), seed)
+            } else {
+                let rip = loaded_exe.direct_entry_rip.ok_or(Errno::Enoexec)?;
+                let seed = parsed_exe
+                    .all_image_info_section()
+                    .map(|(va, sz)| (va.wrapping_add(loaded_exe.slide), sz))
+                    .unwrap_or((0, 0));
+                (rip, None, seed)
+            };
+        self.task
+            .set_dyld_all_image_info(dyld_info_seed.0, dyld_info_seed.1);
 
         let apple_entry = format!("executable_path={}", resolved_exec);
         let apple_slice = [apple_entry.as_str()];
@@ -770,6 +796,17 @@ impl BsdProcess {
         let loaded_dyld =
             map_macho64_lazy_from_source(&verified_dyld_src, parsed_dyld, &mut vm, dyld_slide)?;
         let entry_rip = loaded_dyld.direct_entry_rip.ok_or(Errno::Enoexec)?;
+        let dyld_info_seed = parsed_dyld
+            .all_image_info_section()
+            .map(|(va, sz)| (va.wrapping_add(loaded_dyld.slide), sz))
+            .or_else(|| {
+                parsed_exe
+                    .all_image_info_section()
+                    .map(|(va, sz)| (va.wrapping_add(loaded_exe.slide), sz))
+            })
+            .unwrap_or((0, 0));
+        self.task
+            .set_dyld_all_image_info(dyld_info_seed.0, dyld_info_seed.1);
 
         let initial_user_rsp = build_xnu_lazy_execve_stack_at(
             &mut vm,

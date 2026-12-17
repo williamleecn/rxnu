@@ -5,6 +5,7 @@
 //! `/bin/ps`, and `libproc.dylib`.
 
 use super::*;
+pub use crate::syscall::proc_info_consts::PROC_INFO_CALL_SET_DYLD_ALL_IMAGE_INFO;
 use crate::syscall::proc_info_consts::*;
 
 const SIZEOF_PSEM_FDINFO: usize = 1184;
@@ -597,6 +598,24 @@ impl RamFs {
         let raw_bufsize = frame.arg5_r9 as usize;
 
         match callnum {
+            PROC_INFO_CALL_SET_DYLD_ALL_IMAGE_INFO => {
+                if pid != 0 && (pid < 0 || pid as u32 != proc.pid) {
+                    return Err(Errno::Einval);
+                }
+                if (frame.arg5_r9 as i32) < 0
+                    || !(PROC_DYLD_ALL_IMAGE_INFO_MIN_SIZE..=PROC_DYLD_ALL_IMAGE_INFO_MAX_SIZE)
+                        .contains(&raw_bufsize)
+                    || !(PROC_DYLD_ALL_IMAGE_INFO_MIN_VA..PROC_DYLD_ALL_IMAGE_INFO_MAX_VA_EXCL)
+                        .contains(&buf_va)
+                    || buf_va
+                        .checked_add(raw_bufsize as u64)
+                        .map_or(true, |end| end > PROC_DYLD_ALL_IMAGE_INFO_MAX_VA_EXCL)
+                {
+                    return Err(Errno::Einval);
+                }
+                proc.task.set_dyld_all_image_info(buf_va, raw_bufsize as u64);
+                return Ok(0);
+            }
             PROC_INFO_CALL_TERMINATE => {
                 if pid <= 0 {
                     return Err(Errno::Einval);

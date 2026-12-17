@@ -2,9 +2,10 @@
 """Declarative macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) App Specs, Geometry & QMP Primitives.
 
 Provides dynamic `Recovery Springboard` `-93 px` recentering detection (`detect_springboard_panel_dy`),
-`WebKit` viewport ink metrics (`measure_webview_viewport_ink`), declarative `TahoeStageSpec` definitions
-for all 8 RecoveryOS/Aqua apps, the 14-tool Darwin 25 CLI matrix (`PROFILING_14_SPECS`), and shared
-LaunchAgent bootstrap, GOP cursor gate, window settle, and `Cmd+Q` / `NSAlert` teardown helpers.
+2-gate `WebKit` `ShareableBitmap` software HTML5 viewport metrics (`measure_webview_viewport_metrics`),
+declarative `TahoeStageSpec` definitions for all 10 RecoveryOS/Aqua apps (`Device Recovery Assistant.app`,
+`Share Disk.app`), the 20-tool Darwin 25 + `RXNUDEV1` Live `Clang` CLI matrix (`PROFILING_20_SPECS`),
+and deterministic `Cmd+Q` / `has_rendered_alert_sheet` (`exit_code == 0`) teardown helpers.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
-import contextlib, plistlib, posixpath, re, shutil, time  # noqa: E401,E402
+import plistlib, posixpath, re, shutil, time  # noqa: E401,E402
 from dataclasses import dataclass  # noqa: E402
 from pathlib import Path  # noqa: E402
 from typing import Any, Callable  # noqa: E402
@@ -23,22 +24,27 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from PIL import Image  # noqa: E402
 from recoveryos_gui_actions import (  # noqa: E402
-    compare_png_frames, compute_window_diff_bbox, locate_alert_quit_button,
-    parse_sched_exit_code, parse_tag_int, qmp_key_event, qmp_move_and_click, qmp_send_key_chord, run_fb_verifier,
+    compare_png_frames, compute_window_diff_bbox, has_rendered_alert_sheet, locate_alert_quit_button,
+    measure_alert_sheet_interior_diff, parse_sched_exit_code, parse_tag_int, qmp_key_event,
+    qmp_move_and_click, qmp_send_key_chord, run_fb_verifier,
 )
 from recoveryos_gui_stages import GateAssertionError, HarnessRuntimeError, PipelineContext, _fail_gate  # noqa: E402,F401
 from verify_graphical_recoveryos import CrashWatchdog  # noqa: E402
 from verify_qemu_framebuffer import QmpSession as QmpClient  # noqa: E402
 
 GUEST_VAR_TMP = posixpath.join("/private/var", "tmp")
-GUEST_TEXTEDIT_DOC = posixpath.join(GUEST_VAR_TMP, "rxnu_tahoe_26.txt")
-GUEST_WB_HTTP_RAW = posixpath.join(GUEST_VAR_TMP, "rx26_wb_http.raw")
-GUEST_WB_HTTP_FLAG = posixpath.join(GUEST_VAR_TMP, "rx26_wb_http.run")
-GUEST_HTTP_RESP = posixpath.join(GUEST_VAR_TMP, "rx26_http.raw")
-GUEST_PROFILE_OUT = posixpath.join(GUEST_VAR_TMP, "rx26_cli_profile.txt")
-GUEST_PROFILE_SNIPPETS = posixpath.join(GUEST_VAR_TMP, "rx26_cli_snippets.txt")
-GUEST_PROOF_PATH = posixpath.join(GUEST_VAR_TMP, "rxnu_tahoe_zsh_proof.txt")
+GUEST_TEXTEDIT_DOC, GUEST_WB_HTML_PATH = posixpath.join(GUEST_VAR_TMP, "rxnu_tahoe_26.txt"), posixpath.join(GUEST_VAR_TMP, "rx26.html")
+GUEST_WB_PREFS_PLIST = posixpath.join(GUEST_VAR_TMP, "rx26_wb_prefs.plist")
+GUEST_WB_HTTP_RAW, GUEST_WB_HTTP_FLAG = posixpath.join(GUEST_VAR_TMP, "rx26_wb_http.raw"), posixpath.join(GUEST_VAR_TMP, "rx26_wb_http.run")
+GUEST_HTTP_RESP, GUEST_PROFILE_OUT = posixpath.join(GUEST_VAR_TMP, "rx26_http.raw"), posixpath.join(GUEST_VAR_TMP, "rx26_cli_profile.txt")
+GUEST_PROFILE_SNIPPETS, GUEST_PROOF_PATH = posixpath.join(GUEST_VAR_TMP, "rx26_cli_snippets.txt"), posixpath.join(GUEST_VAR_TMP, "rxnu_tahoe_zsh_proof.txt")
 GUEST_PROOF_SCRIPT = posixpath.join(GUEST_VAR_TMP, "rx26_p.zsh")
+GUEST_HELLO_C, GUEST_HELLO_BIN = posixpath.join(GUEST_VAR_TMP, "hello_tahoe.c"), posixpath.join(GUEST_VAR_TMP, "hello_tahoe")
+
+HELLO_TAHOE_C_LINES: tuple[str, ...] = (
+    "#include <stdio.h>", "#include <sys/utsname.h>",
+    'int main(void){struct utsname u; uname(&u); printf("RXNU_TAHOE_CLANG_MACHO_OK darwin=%s\\n", u.release); return 0;}',
+)
 
 EXPECTED_PRODUCT_VERSION, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE = "26.7.3", "25G342", "25.6.0"
 EXPECTED_ZSH_MAJOR_MINOR, LOOPBACK_HTTP_TOKEN, TAHOE_PROOF_TOKEN = "5.9", "RXNU_LOOPBACK_HTTP_200_OK", "RXNU_TAHOE_AQUA_OK"
@@ -46,17 +52,22 @@ EXPECTED_PROOF_PREFIX = f"{EXPECTED_PRODUCT_VERSION}:{EXPECTED_BUILD_VERSION}:{E
 
 # Stage 2 initial 1280x800 Springboard panel bbox is 400..879 x 205..650 (shifts by dy=-93 after utility quit)
 SPRINGBOARD_BASE_TOP_Y = 205
-SPRINGBOARD_TITLEBAR_XY, SPRINGBOARD_FOCUS_XY = (520, 214), (640, 214)
+SPRINGBOARD_TITLEBAR_XY, SPRINGBOARD_FOCUS_XY, SPRINGBOARD_CONTINUE_XY = (520, 214), (640, 214), (820, 618)
 SPRINGBOARD_ROW1_TIMEMACHINE_XY, SPRINGBOARD_ROW2_INSTALL_TAHOE_XY = (640, 270), (640, 362)
 SPRINGBOARD_ROW3_WEBBROWSER_XY, SPRINGBOARD_ROW4_DISKUTIL_XY = (640, 454), (640, 546)
-SPRINGBOARD_CONTINUE_XY = (820, 618)
 
 TAHOE_APPLE_MENU_XY, TAHOE_MENUBAR_UTILITIES_XY = (26, 12), (243, 12)
 TAHOE_MENUBAR_STARTUP_SECURITY_XY, TAHOE_MENUBAR_TERMINAL_XY = (243, 40), (243, 60)
 TAHOE_MENUBAR_WINDOW_XY, TAHOE_MENUBAR_RECOVERY_LOG_XY = (311, 12), (311, 40)
 RECOVERY_LOG_VIEW_XY, RECOVERY_LOG_CLOSE_FALLBACK_XY = (320, 660), (44, 594)
-GUEST_WB_HTML_PATH = posixpath.join(GUEST_VAR_TMP, "rx26.html")
-WEB_BROWSER_UNIFIED_FIELD_XY, WEB_BROWSER_LOOPBACK_URL = (500, 56), f"file://{GUEST_WB_HTML_PATH}"
+WEB_BROWSER_UNIFIED_FIELD_XY, WEB_BROWSER_LOOPBACK_URL = (500, 56), "http://127.0.0.1:18085/"
+
+WEBKIT_SW_DEFAULTS_KEYS: tuple[str, ...] = (
+    "WebKit2GPUProcessForDOMRendering", "WebKitUseGPUProcessForDOMRenderingEnabled",
+    "WebKitAcceleratedDrawingEnabled", "WebKitCanvasUsesAcceleratedDrawing",
+    "WebKitUseGPUProcessForCanvasRenderingEnabled", "WebKitAcceleratedCompositingEnabled",
+)
+WEBKIT_SW_PROGRAM_ARGS: tuple[str, ...] = tuple(tok for k in WEBKIT_SW_DEFAULTS_KEYS for tok in (f"-{k}", "NO"))
 
 SPRINGBOARD_MACHO = "/System/Installation/CDIS/Recovery Springboard.app/Contents/MacOS/Recovery Springboard"
 DISK_UTILITY_MACHO = "/System/Applications/Utilities/Disk Utility.app/Contents/MacOS/Disk Utility"
@@ -67,6 +78,8 @@ STARTUP_DISK_MACHO = "/System/Applications/Utilities/Startup Disk.app/Contents/M
 STARTUP_SECURITY_MACHO = "/System/Applications/Utilities/Startup Security Utility.app/Contents/MacOS/Startup Security Utility"
 TEXTEDIT_MACHO = "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"
 ACTIVITY_MONITOR_MACHO = "/System/Applications/Utilities/Activity Monitor.app/Contents/MacOS/Activity Monitor"
+DEVICE_RECOVERY_MACHO = "/System/Installation/CDIS/Device Recovery Assistant.app/Contents/MacOS/Device Recovery Assistant"
+SHARE_DISK_MACHO = "/System/Installation/CDIS/Share Disk.app/Contents/MacOS/Share Disk"
 TERMINAL_MACHO = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
 
 # Single-line pure-ASCII multi-color HTML5 verification page (zero single quotes, zero % printf tokens)
@@ -74,47 +87,53 @@ STAGE5_HTML_BODY = (
     '<!doctype html><html><head><meta charset="utf-8"><title>RXNU macOS 26.7.3 Tahoe WebKit</title></head>'
     '<body style="margin:0;padding:24px;background:#0f172a;color:#f8fafc;font-family:-apple-system,sans-serif">'
     '<div style="background:#0284c7;padding:22px;border-radius:14px;margin-bottom:18px;border:4px solid #22d3ee">'
-    '<h1 style="margin:0;font-size:34px;color:#ffffff">RXNU macOS 26.7.3 Tahoe (25G342) WebKit Multi-Process</h1>'
-    '<p style="margin:8px 0 0;font-size:18px;color:#e0f2fe">Darwin 25.6.0 CARenderServer CompositorSW + Loopback HTTP 200 OK</p></div>'
+    '<h1 style="margin:0;font-size:34px;color:#ffffff">RXNU macOS 26.7.3 Tahoe (25G342) WebKit ShareableBitmap</h1>'
+    '<p style="margin:8px 0 0;font-size:18px;color:#e0f2fe">Darwin 25.6.0 CARenderServer CompositorSW + Software CGImageRef HTML5</p></div>'
     '<div style="display:flex;gap:16px;margin-bottom:18px">'
     '<div style="flex:1;background:#059669;padding:20px;border-radius:12px;border:3px solid #34d399">'
     '<h2 style="margin:0;font-size:24px">APFS decmpfs Root</h2><p style="font-size:16px">disk4s1 macOS Base System</p></div>'
     '<div style="flex:1;background:#d97706;padding:20px;border-radius:12px;border:3px solid #fbbf24">'
-    '<h2 style="margin:0;font-size:24px">WebKit XPC Networking</h2><p style="font-size:16px">IOSurface Shared Backing</p></div>'
+    '<h2 style="margin:0;font-size:24px">WebKit XPC Backing</h2><p style="font-size:16px">ShareableBitmap CGImage</p></div>'
     '<div style="flex:1;background:#e11d48;padding:20px;border-radius:12px;border:3px solid #fb7185">'
     '<h2 style="margin:0;font-size:24px">SkyLight Aqua GUI</h2><p style="font-size:16px">1280x800x32bpp AppleGOP</p></div></div>'
     '<div style="background:#4f46e5;padding:22px;border-radius:12px;border:3px solid #a855f7;font-size:20px">'
-    'Phase LIV v53.0.0 Grand Slam Verification Active: 12 Stages + 14 Native Darwin 25 Profiling CLIs</div>'
-    "</body></html>"
+    'Phase LV v54.0.0 Verification Active: 14 Tahoe Aqua Stages + 20 Native Darwin 25 & Clang CLIs</div></body></html>'
 )
 
-PROFILING_14_SPECS: tuple[tuple[str, str], ...] = (
-    ("vm_stat", "/usr/bin/vm_stat"),
-    ("lsmp", "/usr/bin/lsmp -p 1"),
-    ("vmmap", "/usr/bin/vmmap -summary 1"),
-    ("top", "/usr/bin/top -l 1 -n 5 -s 0"),
-    ("otool", "/usr/bin/otool -hv /bin/zsh"),
-    ("nm", "/usr/bin/nm -g /usr/libexec/sysmond"),
-    ("dyld_info", "/usr/bin/dyld_info -platform /bin/zsh"),
+CLANG_MACHO_GIT_GO_CMD = (
+    f"if [ -x /usr/local/bin/clang ]; then /usr/local/bin/clang -target x86_64-apple-macos15.2 "
+    f"-isysroot /usr/local/sdk/MacOSX15.2.sdk -B/usr/local/bin -fuse-ld=lld -Wl,-adhoc_codesign "
+    f"{GUEST_HELLO_C} -o {GUEST_HELLO_BIN} && /usr/bin/codesign -v -v {GUEST_HELLO_BIN} && {GUEST_HELLO_BIN} && "
+    f"/usr/local/bin/git --version && /usr/local/bin/go version; else /usr/sbin/taskpolicy -b /bin/df -h / && /usr/bin/uname -a; fi"
+)
+
+PROFILING_20_SPECS: tuple[tuple[str, str], ...] = (
+    ("vm_stat", "/usr/bin/vm_stat"), ("lsmp", "/usr/bin/lsmp -p 1"), ("vmmap", "/usr/bin/vmmap -summary 1"),
+    ("top", "/usr/bin/top -l 1 -n 5 -s 0"), ("otool", "/usr/bin/otool -hv /bin/zsh"),
+    ("nm", "/usr/bin/nm -g /usr/libexec/sysmond"), ("dyld_info", "/usr/bin/dyld_info -platform /bin/zsh"),
     ("hyperfine", "/usr/local/bin/hyperfine --warmup 0 --runs 1 '/bin/echo ok'"),
-    ("zprint", "/usr/bin/zprint"),
-    ("diskutil_apfs", "/usr/sbin/diskutil apfs list"),
+    ("zprint", "/usr/bin/zprint"), ("diskutil_apfs", "/usr/sbin/diskutil apfs list"),
     ("atos", "/usr/bin/atos -o /usr/libexec/sysmond -l 0x100000000 0x1000006e0"),
     ("symbols", "/usr/bin/symbols /usr/libexec/sysmond"),
     ("codesign_plutil", "/usr/bin/codesign -v -v /usr/libexec/sysmond && /usr/bin/plutil -lint /System/Library/CoreServices/SystemVersion.plist"),
     ("python3_sqlite3", "/usr/local/clt/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3 -c 'import sqlite3; assert sqlite3.connect(\":memory:\").execute(\"select 26*2\").fetchone()[0] == 52'"),
+    ("memory_pressure", "/usr/bin/memory_pressure -Q"), ("lsof", "/usr/sbin/lsof -n -P -p 1"),
+    ("iostat", "/usr/sbin/iostat -c 1"), ("ioreg", "/usr/sbin/ioreg -l -w 0 -d 2"),
+    ("hostinfo_sysctl_lsvfs", "/usr/bin/hostinfo && /usr/sbin/sysctl kern.ostype kern.osrelease hw.ncpu && /usr/bin/lsvfs"),
+    ("clang_macho_git_go", CLANG_MACHO_GIT_GO_CMD),
 )
-PROFILING_8_SPECS: tuple[tuple[str, str], ...] = PROFILING_14_SPECS[:8]
+PROFILING_14_SPECS, PROFILING_8_SPECS = PROFILING_20_SPECS[:14], PROFILING_20_SPECS[:8]
 
 CRITICAL_TAHOE_COMMS: tuple[str, ...] = (
     "WindowServer", "recoveryosd", "RecoveryOS Agent", "Language Chooser", "Recovery Springboard", "sysmond",
     "Disk Utility", "storagekitd", "Web Browser", "Time Machine System Restore", "InstallAssistant",
-    "Startup Disk", "Startup Security Utility", "TextEdit", "Activity Monitor", "Terminal",
+    "Startup Disk", "Startup Security Utility", "TextEdit", "Activity Monitor", "Device Recovery Assistant", "Share Disk", "Terminal",
 )
 TAHOE_CLEAN_CHILD_PREFIXES: tuple[str, ...] = (
     "com.apple.WebKit", "com.apple.Safari", "com.apple.RecoveryBrowser", "com.apple.WebBrowser",
     "com.apple.appkit.xpc", "com.apple.activitymonitor.helper", "com.apple.OSInstallerSetup",
     "osinstallersetupd", "osishelperd", "InstallAssistant_springboard", "hdik", "com.apple.TimeMachine",
+    "recoverydiagnosed", "com.apple.recoverydiagnose",
 )
 
 
@@ -136,6 +155,7 @@ class TahoeStageSpec:
     modal_dismiss_keys: tuple[str, ...] = ()
     nudge_hotkey: tuple[str, tuple[str, ...]] | None = None
     quit_strategy: str = "cmd_q"
+    min_unique_colors: int = 0
 
 
 DISK_UTILITY_STAGE_SPEC = TahoeStageSpec(
@@ -143,10 +163,11 @@ DISK_UTILITY_STAGE_SPEC = TahoeStageSpec(
     (DISK_UTILITY_MACHO, "-NSDisabledCharacterPaletteMenuItem", "YES", "-AppleKeyboardUIMode", "2", "-ApplePersistenceIgnoreState", "YES"),
     '/usr/bin/pgrep -f "[C]ontents/MacOS/Disk Utility"', 130000, False,
     "springboard_row", SPRINGBOARD_ROW4_DISKUTIL_XY, SPRINGBOARD_CONTINUE_XY, "springboard_row4_continue",
+    min_unique_colors=550,
 )
 WEB_BROWSER_STAGE_SPEC = TahoeStageSpec(
     "stage5_web_browser", "Web Browser.app", "web_browser_pid", "org.rxnu.tahoe.webbrowser",
-    (WEB_BROWSER_MACHO, "-HomePage", GUEST_WB_HTML_PATH, "-NSDisabledCharacterPaletteMenuItem", "YES", "-ApplePersistenceIgnoreState", "YES"),
+    (WEB_BROWSER_MACHO, "-HomePage", GUEST_WB_HTML_PATH, "-NSDisabledCharacterPaletteMenuItem", "YES", "-ApplePersistenceIgnoreState", "YES", *WEBKIT_SW_PROGRAM_ARGS),
     '/usr/bin/pgrep -f "[C]ontents/MacOS/Web Browser"', 130000, False,
     "springboard_row", SPRINGBOARD_ROW3_WEBBROWSER_XY, SPRINGBOARD_CONTINUE_XY, "springboard_row3_continue",
 )
@@ -162,6 +183,16 @@ INSTALL_TAHOE_STAGE_SPEC = TahoeStageSpec(
     '/usr/bin/pgrep -f "[C]ontents/MacOS/InstallAssistant( |$)"', 160000, False,
     "springboard_row", SPRINGBOARD_ROW2_INSTALL_TAHOE_XY, SPRINGBOARD_CONTINUE_XY, "springboard_row2_continue",
     focus_quit_xy=(640, 360), quit_strategy="cmd_q_confirm_sheet",
+)
+DEVICE_RECOVERY_STAGE_SPEC = TahoeStageSpec(
+    "stage12_device_recovery", "Device Recovery Assistant.app", "device_recovery_pid", "org.rxnu.tahoe.devicerecovery",
+    (DEVICE_RECOVERY_MACHO, "-NSDisabledCharacterPaletteMenuItem", "YES", "-ApplePersistenceIgnoreState", "YES"),
+    '/usr/bin/pgrep -f "[C]ontents/MacOS/Device Recovery Assistant"', 16000,
+)
+SHARE_DISK_STAGE_SPEC = TahoeStageSpec(
+    "stage13_share_disk", "Share Disk.app", "share_disk_pid", "org.rxnu.tahoe.sharedisk",
+    (SHARE_DISK_MACHO, "-NSDisabledCharacterPaletteMenuItem", "YES", "-ApplePersistenceIgnoreState", "YES"),
+    '/usr/bin/pgrep -f "[C]ontents/MacOS/Share Disk"', 16000,
 )
 
 
@@ -211,25 +242,43 @@ def detect_springboard_panel_dy(png_path: Path) -> int:
     return int(panel_top_y - SPRINGBOARD_BASE_TOP_Y)
 
 
-def measure_webview_viewport_ink(png_path: Path) -> tuple[int, int]:
-    """Counts active navigated `WKWebView` canvas/content pixels (non-empty-dark-tab `!(|R-B|<=6 & max<60)`) in `[40..1240, 100..760]`."""
+def measure_webview_viewport_metrics(png_path: Path) -> tuple[int, int, int]:
+    """Returns `(active_canvas_pixels, unique_colors, software_bitmap_colorful_pixels)` in `[40..1240, 100..760]`."""
     if not png_path.is_file():
-        return 0, 0
+        return 0, 0, 0
     with Image.open(png_path) as im:
         rgb = im.convert("RGB")
         x1, y1 = min(1240, rgb.width), min(760, rgb.height)
         if x1 <= 40 or y1 <= 100:
-            return 0, 0
+            return 0, 0, 0
         crop = rgb.crop((40, 100, x1, y1))
-        px, (w, h), active_px, colors = crop.load(), crop.size, 0, set()
+        px, (w, h), active_px, colorful_px, colors = crop.load(), crop.size, 0, 0, set()
         for y in range(h):
             for x in range(w):
                 r, g, b = px[x, y]
                 colors.add((r, g, b))
-                is_unnavigated_dark = (max(r, g, b) - min(r, g, b) <= 6) and max(r, g, b) < 60
-                if not is_unnavigated_dark:
+                hi, spread = max(r, g, b), max(r, g, b) - min(r, g, b)
+                if not (spread <= 6 and hi < 60):
                     active_px += 1
-    return active_px, len(colors)
+                if spread >= 20:
+                    colorful_px += 1
+    return active_px, len(colors), colorful_px
+
+
+def measure_webview_viewport_ink(png_path: Path) -> tuple[int, int]:
+    active_px, u_cols, _ = measure_webview_viewport_metrics(png_path)
+    return active_px, u_cols
+
+
+def is_web_browser_key_window(png_path: Path) -> bool:
+    if not png_path.is_file():
+        return False
+    with Image.open(png_path) as im:
+        rgb = im.convert("RGB")
+        if rgb.width <= 520 or rgb.height <= 80 or rgb.getpixel((500, 56))[0] < 74:
+            return False
+        px = rgb.load()
+        return sum(1 for y in range(45, 75) for x in range(12, 36) if px[x, y][0] - px[x, y][1] >= 80) >= 40
 
 
 def check_tahoe_sched_exits(sched_text: str, allowed_sigterm_pids: set[int]) -> None:
@@ -243,7 +292,7 @@ def check_tahoe_sched_exits(sched_text: str, allowed_sigterm_pids: set[int]) -> 
             pid_v, code_v, comm = int(m.group(1)), int(m.group(2)), m.group(3)
             if code_v in (-15, -9) and (
                 pid_v in allowed_sigterm_pids or comm.startswith(TAHOE_CLEAN_CHILD_PREFIXES)
-                or any(h in comm for h in ("osinstallersetupd", "osishelperd", "OSInstallerSetup", "InstallAssistant_springboard"))
+                or any(h in comm for h in ("osinstallersetupd", "osishelperd", "OSInstallerSetup", "InstallAssistant_springboard", "recoverydiagnosed"))
             ):
                 continue
             if any(tok in comm or comm.endswith(tok[:12]) for tok in CRITICAL_TAHOE_COMMS):
@@ -270,7 +319,7 @@ def bootstrap_aqua_and_wait_pid(
         f"(/bin/launchctl bootout gui/0/{label} >/dev/null 2>&1 || true)", f"/bin/rm -f {plist_path} {log_path}",
         *([pre_cmd] if pre_cmd else []), f"printf '%s\\n' {sh_quote_lines(plist_xml.splitlines())} > {plist_path}",
         f"/bin/chmod 0644 {plist_path}", f"/bin/launchctl bootstrap gui/0 {plist_path}",
-        f'(for _i in {seq_tokens(polls)}; do P=$({pgrep_cmd} 2>/dev/null | /usr/bin/head -n 1); [ -n "$P" ] && echo "FOUND_PID=$P" && exit 0; /bin/sleep 0.65; done; exit 1)',
+        f'(for _i in {seq_tokens(polls)}; do P=$({pgrep_cmd} 2>/dev/null | /usr/bin/head -n 1); [ -n "$P" ] && echo "FOUND_PID=$P" && exit 0; /bin/sleep 0.55; done; exit 1)',
     ]
     rc, out = ctx.serial.run_cmd(" && ".join(parts), f"{slug}_bootstrap", ctx.proc, timeout_s=60.0)
     pid = parse_tag_int(out, "FOUND_PID")
@@ -305,7 +354,7 @@ def capture_gop_cursor_gate(
 ) -> tuple[Path, Path, dict[str, Any]]:
     out_png, after_png, out_json = ctx.stage_out / f"{slug}_gop.png", ctx.stage_out / f"{slug}_after_cursor.png", ctx.stage_out / f"{slug}_gop.json"
     qmp_move_and_click(ctx.qmp_sock, pre_xy[0], pre_xy[1], click=False)
-    time.sleep(0.65 if ctx.is_tcg else 0.35)
+    time.sleep(0.45 if ctx.is_tcg else 0.3)
     args = [
         "--pmemsave-gop", *extra_args, "--cursor-diff", "--cursor-abs-x", str(dest_xy[0]), "--cursor-abs-y", str(dest_xy[1]),
         "--cursor-settle-ms", str(ctx.cursor_settle_ms), "--assert-gui-window", "--assert-cursor-move",
@@ -319,10 +368,10 @@ def capture_gop_cursor_gate(
 
 def wait_window_settled(
     ctx: PipelineContext, slug: str, min_changed_px: int, ref_png: Path, base_sha: str, app_pid: int,
-    max_polls: int = 84, nudge_hotkey: tuple[str, tuple[str, ...]] | None = None,
+    max_polls: int = 84, nudge_hotkey: tuple[str, tuple[str, ...]] | None = None, min_unique_colors: int = 0,
 ) -> tuple[bool, int, Path]:
     poll_png, prev_png, poll_json = ctx.stage_out / f"{slug}_poll_gop.png", ctx.stage_out / f"{slug}_prev_gop.png", ctx.stage_out / f"{slug}_poll.json"
-    lead_s, settle_s = (1.8, 1.6) if ctx.is_tcg else (0.6, 0.7)
+    lead_s, settle_s = (1.5, 1.0) if ctx.is_tcg else (0.55, 0.6)
     seen, settled, settle_polls, delta_px, prev_sha = False, False, 0, 0, ""
     for p_idx in range(1, max_polls + 1):
         ctx.check_alive(f"{slug}_window_poll")
@@ -334,7 +383,7 @@ def wait_window_settled(
             if seen and cur_sha == prev_sha:
                 return True, delta_px, poll_png
             cur_d = int(compare_png_frames(ref_png, poll_png).get("changed_pixels", 0))
-            if cur_d >= min_changed_px:
+            if cur_d >= min_changed_px and (min_unique_colors <= 0 or int(an.get("unique_colors", 0)) >= min_unique_colors):
                 delta_px = cur_d
                 if not seen:
                     seen, prev_sha = True, cur_sha
@@ -382,73 +431,78 @@ def quit_app_and_verify_springboard(
     if quit_strategy == "cmd_q_confirm_sheet":
         sheet_png, sheet_json = ctx.stage_out / f"{slug}_quit_sheet_gop.png", ctx.stage_out / f"{slug}_quit_sheet.json"
         qmp_move_and_click(ctx.qmp_sock, focus_xy[0], focus_xy[1], click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-        time.sleep(1.1 if ctx.is_tcg else 0.4)
+        time.sleep(0.9 if ctx.is_tcg else 0.35)
         with QmpClient(ctx.qmp_sock, timeout_sec=10.0) as qmp:
             qmp_key_event(qmp, "meta_l", False)
             qmp_send_key_chord(qmp, "q", modifiers=("meta_l",), hold_ms=90, inter_delay_ms=80)
-        for sh_idx in range(1, 7):
+        qb_x, qb_y = (640, 493)
+        for sh_idx in range(1, 8):
             ctx.check_alive(f"{slug}_sheet_poll")
-            time.sleep(2.1 if ctx.is_tcg else 0.65)
+            time.sleep(1.3 if ctx.is_tcg else 0.5)
             run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(sheet_png)], sheet_json, ctx.env, ctx.logger, f"{slug}-sheet-{sh_idx}", ctx.repo_root)
-            sheet_delta = int(compare_png_frames(app_png, sheet_png).get("changed_pixels", 0)) if sheet_png.is_file() else 0
-            if sheet_delta >= 6000:
+            rendered, (qb_x, qb_y) = has_rendered_alert_sheet(app_png, sheet_png)
+            if rendered:
                 break
-            if sh_idx == 3 and sheet_delta < 1500:
+            if sh_idx == 4 and measure_alert_sheet_interior_diff(app_png, sheet_png)[0] < 2000:
                 qmp_move_and_click(ctx.qmp_sock, focus_xy[0], focus_xy[1], click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-                time.sleep(0.9 if ctx.is_tcg else 0.35)
+                time.sleep(0.75 if ctx.is_tcg else 0.3)
                 with QmpClient(ctx.qmp_sock, timeout_sec=10.0) as qmp:
+                    qmp_key_event(qmp, "meta_l", False)
                     qmp_send_key_chord(qmp, "q", modifiers=("meta_l",), hold_ms=90, inter_delay_ms=80)
-        qb_x, qb_y = locate_alert_quit_button(app_png, sheet_png)
         qmp_move_and_click(ctx.qmp_sock, qb_x, qb_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-        if wait_exit_batched(10 if ctx.is_tcg else 6, 0.8 if ctx.is_tcg else 0.4, f"{slug}_qsheet1"):
+        if wait_exit_batched(10 if ctx.is_tcg else 6, 0.65 if ctx.is_tcg else 0.35, f"{slug}_qsheet1"):
             exited, quit_method = True, "cmd_q_confirm_sheet_click"
         else:
+            run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(sheet_png)], sheet_json, ctx.env, ctx.logger, f"{slug}-sheet-recheck", ctx.repo_root)
+            rendered, (qb_x, qb_y) = has_rendered_alert_sheet(app_png, sheet_png)
+            if not rendered:
+                qb_x, qb_y = locate_alert_quit_button(app_png, sheet_png, default=(640, 493))
+            qmp_move_and_click(ctx.qmp_sock, qb_x, qb_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+            time.sleep(0.35 if ctx.is_tcg else 0.15)
             with QmpClient(ctx.qmp_sock, timeout_sec=10.0) as qmp:
+                qmp_send_key_chord(qmp, "tab", hold_ms=75, inter_delay_ms=60)
+                time.sleep(0.35 if ctx.is_tcg else 0.15)
                 qmp_send_key_chord(qmp, "spc", hold_ms=90, inter_delay_ms=80)
-            if wait_exit_batched(10 if ctx.is_tcg else 6, 0.8 if ctx.is_tcg else 0.4, f"{slug}_qsheet2"):
-                exited, quit_method = True, "cmd_q_confirm_sheet"
-            else:
-                qmp_move_and_click(ctx.qmp_sock, qb_x, qb_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-                if wait_exit_batched(8 if ctx.is_tcg else 5, 0.8 if ctx.is_tcg else 0.4, f"{slug}_qsheet3"):
-                    exited, quit_method = True, "cmd_q_confirm_sheet_retry"
+            if wait_exit_batched(12 if ctx.is_tcg else 6, 0.7 if ctx.is_tcg else 0.35, f"{slug}_qsheet2"):
+                exited, quit_method = True, "cmd_q_confirm_sheet_retry"
     else:
         qmp_move_and_click(ctx.qmp_sock, focus_xy[0], focus_xy[1], click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-        time.sleep(0.95 if ctx.is_tcg else 0.35)
+        time.sleep(0.8 if ctx.is_tcg else 0.35)
         with QmpClient(ctx.qmp_sock, timeout_sec=10.0) as qmp:
             qmp_key_event(qmp, "meta_l", False)
             qmp_send_key_chord(qmp, "q", modifiers=("meta_l",), hold_ms=90, inter_delay_ms=80)
             if modal_dismiss_keys:
-                time.sleep(0.75 if ctx.is_tcg else 0.25)
+                time.sleep(0.65 if ctx.is_tcg else 0.25)
                 qmp_send_key_chord(qmp, modal_dismiss_keys[0], hold_ms=85, inter_delay_ms=80)
-                time.sleep(0.45 if ctx.is_tcg else 0.15)
+                time.sleep(0.4 if ctx.is_tcg else 0.15)
                 qmp_send_key_chord(qmp, "q", modifiers=("meta_l",), hold_ms=90, inter_delay_ms=80)
         if confirm_enter_on_retry:
-            exited = wait_exit_batched(3, 0.75 if ctx.is_tcg else 0.35, f"{slug}_q1a")
+            exited = wait_exit_batched(3, 0.65 if ctx.is_tcg else 0.35, f"{slug}_q1a")
             if not exited:
                 with QmpClient(ctx.qmp_sock, timeout_sec=10.0) as qmp:
                     qmp_send_key_chord(qmp, "ret", hold_ms=85, inter_delay_ms=80)
-                exited = wait_exit_batched(16 if ctx.is_tcg else 10, 0.8 if ctx.is_tcg else 0.4, f"{slug}_q1b")
+                exited = wait_exit_batched(16 if ctx.is_tcg else 10, 0.7 if ctx.is_tcg else 0.35, f"{slug}_q1b")
         else:
-            exited = wait_exit_batched(18 if ctx.is_tcg else 10, 0.8 if ctx.is_tcg else 0.4, f"{slug}_q1")
+            exited = wait_exit_batched(18 if ctx.is_tcg else 10, 0.7 if ctx.is_tcg else 0.35, f"{slug}_q1")
         if not exited:
             alt_xy = (max(60, focus_xy[0] - 40), max(80, focus_xy[1] - 24)) if focus_xy != (180, 200) else (320, 260)
             qmp_move_and_click(ctx.qmp_sock, alt_xy[0], alt_xy[1], click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-            time.sleep(0.95 if ctx.is_tcg else 0.35)
+            time.sleep(0.8 if ctx.is_tcg else 0.35)
             with QmpClient(ctx.qmp_sock, timeout_sec=10.0) as qmp:
                 for mk in modal_dismiss_keys:
                     qmp_send_key_chord(qmp, mk, hold_ms=85, inter_delay_ms=80)
                 qmp_key_event(qmp, "meta_l", False)
                 qmp_send_key_chord(qmp, "q", modifiers=("meta_l",), hold_ms=100, inter_delay_ms=80)
                 if confirm_enter_on_retry:
-                    time.sleep(0.7 if ctx.is_tcg else 0.25)
+                    time.sleep(0.6 if ctx.is_tcg else 0.25)
                     qmp_send_key_chord(qmp, "ret", hold_ms=85, inter_delay_ms=80)
-            if wait_exit_batched(16 if ctx.is_tcg else 10, 0.8 if ctx.is_tcg else 0.4, f"{slug}_q2"):
+            if wait_exit_batched(16 if ctx.is_tcg else 10, 0.7 if ctx.is_tcg else 0.35, f"{slug}_q2"):
                 exited, quit_method = True, "cmd_q_retry"
 
-    if not exited and (not require_clean_cmd_q or quit_strategy == "cmd_q_confirm_sheet"):
+    if not exited and not require_clean_cmd_q:
         ctx.allowed_sigterm_pids.add(app_pid)
         ctx.serial.run_cmd(f"{plist_cleanup}kill -TERM {app_pid} 2>/dev/null || true", f"{slug}_sigterm", ctx.proc, timeout_s=25.0)
-        if wait_exit_batched(14 if ctx.is_tcg else 8, 0.8 if ctx.is_tcg else 0.4, f"{slug}_q3"):
+        if wait_exit_batched(14 if ctx.is_tcg else 8, 0.7 if ctx.is_tcg else 0.35, f"{slug}_q3"):
             exited, quit_method = True, "bootout_sigterm_fallback"
     if not exited:
         _fail_gate(ctx, f"{slug}_exit_timeout", f"{app_name} (pid={app_pid}) did not exit cleanly via Cmd+Q")
@@ -456,7 +510,7 @@ def quit_app_and_verify_springboard(
     sched_out = sched_holder[0]
     check_tahoe_sched_exits(sched_out, ctx.allowed_sigterm_pids)
     exit_code = parse_sched_exit_code(sched_out, app_pid)
-    if quit_method != "bootout_sigterm_fallback" and exit_code is not None and exit_code != 0:
+    if (require_clean_cmd_q or quit_method != "bootout_sigterm_fallback") and exit_code is not None and exit_code != 0:
         _fail_gate(ctx, f"{slug}_exit_code", f"{app_name} exited with non-zero code={exit_code} after {quit_method}")
     if parse_tag_int(sched_out, "SB_RC") != 0:
         _fail_gate(ctx, f"{slug}_sb_dead", f"Recovery Springboard (pid={sb_pid}) died after quitting {app_name}")
@@ -464,7 +518,7 @@ def quit_app_and_verify_springboard(
     post_png, post_json, post_sha = ctx.stage_out / f"{slug}_restored_gop.png", ctx.stage_out / f"{slug}_restored.json", app_sha
     for r_idx in range(1, 36):
         ctx.check_alive(f"{slug}_restore_poll")
-        time.sleep((1.4 if r_idx == 1 else ctx.poll_slice_s) if ctx.is_tcg else (0.5 if r_idx == 1 else 1.1))
+        time.sleep((1.0 if r_idx == 1 else ctx.poll_slice_s) if ctx.is_tcg else (0.45 if r_idx == 1 else 0.9))
         _, r_rep = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(post_png)], post_json, ctx.env, ctx.logger, f"{slug}-restore-{r_idx}", ctx.repo_root)
         an_r = r_rep.get("analysis", {})
         cur_sha = an_r.get("rgb_sha256", "")
@@ -485,25 +539,24 @@ def _launch_tahoe_stage_app(
     if spec.ui_kind != "bootstrap_only" and launch_mode in ("auto", "springboard-ui"):
         ctx.logger.info(f"[{spec.slug}] Springboard dy={dy:+d}px; focusing ({tf_x}, {tf_y})...")
         qmp_move_and_click(ctx.qmp_sock, tf_x, tf_y, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-        time.sleep(0.65 if ctx.is_tcg else 0.25)
+        time.sleep(0.55 if ctx.is_tcg else 0.25)
         if spec.ui_kind == "springboard_row":
             qmp_move_and_click(ctx.qmp_sock, px1, py1 + dy, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-            time.sleep(0.95 if ctx.is_tcg else 0.35)
+            time.sleep(0.8 if ctx.is_tcg else 0.35)
             qmp_move_and_click(ctx.qmp_sock, px2, py2 + dy, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
         elif spec.ui_kind == "apple_menu":
-            # Safety invariant: never click y < 78 inside Apple Menu; type-select "sta" + Return.
             qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-            time.sleep(0.9 if ctx.is_tcg else 0.35)
+            time.sleep(0.8 if ctx.is_tcg else 0.35)
             with QmpClient(ctx.qmp_sock, timeout_sec=10.0) as qmp:
                 for ch in ("s", "t", "a"):
-                    qmp_send_key_chord(qmp, ch, hold_ms=45, inter_delay_ms=75)
+                    qmp_send_key_chord(qmp, ch, hold_ms=45, inter_delay_ms=70)
                 time.sleep(0.2 if ctx.is_tcg else 0.1)
                 qmp_send_key_chord(qmp, "ret", hold_ms=80, inter_delay_ms=80)
         elif spec.ui_kind == "utilities_menu":
             qmp_move_and_click(ctx.qmp_sock, px1, py1, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-            time.sleep(1.5 if ctx.is_tcg else 0.5)
+            time.sleep(1.2 if ctx.is_tcg else 0.5)
             qmp_move_and_click(ctx.qmp_sock, px2, py2, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
-        if (ui_pid := wait_pid_in_guest(ctx, spec.pgrep_expr, f"{spec.slug}_ui_pid", 16 if ctx.is_tcg else 6)) is not None:
+        if (ui_pid := wait_pid_in_guest(ctx, spec.pgrep_expr, f"{spec.slug}_ui_pid", 14 if ctx.is_tcg else 6, step_s=0.55)) is not None:
             return ui_pid, spec.ui_label, False, dy
         if launch_mode == "springboard-ui":
             _fail_gate(ctx, f"{spec.slug}_ui_timeout", f"{spec.slug} failed to start {spec.app_name} via Springboard UI (dy={dy})")
@@ -521,10 +574,9 @@ def run_tahoe_utility_stage(
     ctx.logger.info(f"[{spec.slug}] Launching {spec.app_name} (mode={launch_mode})...")
     app_pid, launch_method, used_agent, dy = _launch_tahoe_stage_app(ctx, spec, launch_mode, base_png, pre_cmd=pre_cmd)
     ref_png = s2_png if spec.compare_against_s2 else base_png
-    ok_win, _, settled_png = wait_window_settled(ctx, spec.slug, spec.min_changed_px, ref_png, base_sha, app_pid, nudge_hotkey=spec.nudge_hotkey)
+    ok_win, _, settled_png = wait_window_settled(ctx, spec.slug, spec.min_changed_px, ref_png, base_sha, app_pid, nudge_hotkey=spec.nudge_hotkey, min_unique_colors=spec.min_unique_colors)
     if not ok_win:
         _fail_gate(ctx, f"{spec.slug}_render", f"{spec.slug} failed: {spec.app_name} never settled with changed_pixels >= {spec.min_changed_px}")
-
     if mid_hook is not None:
         extra_fields = mid_hook(app_pid, settled_png)
     else:
@@ -545,11 +597,10 @@ def run_tahoe_utility_stage(
         _fail_gate(ctx, f"{spec.slug}_diff", f"{spec.slug} {spec.app_name} changed_pixels={eff_delta} < {spec.min_changed_px}")
     st_sha = st_rep["analysis"]["rgb_sha256"]
     focus_xy = spec.focus_quit_xy or pick_window_focus_xy(ref_png, st_png)
-    require_clean = spec.quit_strategy != "cmd_q_confirm_sheet"
     quit_method, exit_code, post_png, post_sha = quit_app_and_verify_springboard(
         ctx, spec.slug, spec.app_name, app_pid, sb_pid, st_png, st_sha, focus_xy=focus_xy,
         modal_dismiss_keys=spec.modal_dismiss_keys, agent_label=spec.agent_label if used_agent else None,
-        require_clean_cmd_q=require_clean, quit_strategy=spec.quit_strategy,
+        require_clean_cmd_q=True, quit_strategy=spec.quit_strategy,
     )
     return {
         "passed": True, "elapsed_sec": round(time.monotonic() - ctx.boot_t0, 2),

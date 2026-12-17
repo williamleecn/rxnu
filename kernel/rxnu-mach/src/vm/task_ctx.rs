@@ -28,6 +28,7 @@ pub struct MachTaskContext {
     suspended_thread_count: core::sync::atomic::AtomicU32,
     suspended_threads: IrqSpinLock<BTreeMap<u64, u32>>,
     dyld_all_image_info: IrqSpinLock<(u64, u64)>,
+    suppress_remote_dyld_walk: core::sync::atomic::AtomicBool,
     special_ports: IrqSpinLock<BTreeMap<i32, Arc<crate::IpcPort>>>,
     exception_ports: IrqSpinLock<Vec<(u32, Arc<crate::IpcPort>, i32, i32)>>,
     registered_ports: IrqSpinLock<Vec<Option<Arc<crate::IpcPort>>>>,
@@ -54,6 +55,7 @@ impl MachTaskContext {
             suspended_thread_count: core::sync::atomic::AtomicU32::new(0),
             suspended_threads: IrqSpinLock::new(BTreeMap::new()),
             dyld_all_image_info: IrqSpinLock::new((0, 0)),
+            suppress_remote_dyld_walk: core::sync::atomic::AtomicBool::new(false),
             special_ports: IrqSpinLock::new(BTreeMap::new()),
             exception_ports: IrqSpinLock::new(Vec::new()),
             registered_ports: IrqSpinLock::new(Vec::new()),
@@ -100,6 +102,7 @@ impl MachTaskContext {
             suspended_thread_count: core::sync::atomic::AtomicU32::new(0),
             suspended_threads: IrqSpinLock::new(BTreeMap::new()),
             dyld_all_image_info: IrqSpinLock::new(di),
+            suppress_remote_dyld_walk: core::sync::atomic::AtomicBool::new(self.suppress_remote_dyld_walk()),
             special_ports: IrqSpinLock::new(self.special_ports.lock().clone()),
             exception_ports: IrqSpinLock::new(self.exception_ports.lock().clone()),
             registered_ports: IrqSpinLock::new(self.registered_ports.lock().clone()),
@@ -179,6 +182,16 @@ impl MachTaskContext {
     #[inline]
     pub fn dyld_all_image_info(&self) -> (u64, u64) {
         *self.dyld_all_image_info.lock()
+    }
+
+    #[inline]
+    pub fn set_suppress_remote_dyld_walk(&self, val: bool) {
+        self.suppress_remote_dyld_walk.store(val, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn suppress_remote_dyld_walk(&self) -> bool {
+        self.suppress_remote_dyld_walk.load(Ordering::Acquire)
     }
 
     pub fn set_special_port(&self, which: i32, port: Option<Arc<crate::IpcPort>>) {

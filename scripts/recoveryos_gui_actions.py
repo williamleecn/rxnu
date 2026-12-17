@@ -1,27 +1,20 @@
 #!/usr/bin/env python3
 """Cleanroom QMP Input, Framebuffer Pixel Diff & Guest Diagnostic Helpers for RecoveryOS GUI.
 
-Extracted from `recoveryos_gui_stages.py` for Wave 15 (`Phase LI`, `v50.0.0` Golden Jubilee GA)
-to provide reusable QMP VirtIO-Keyboard/Tablet actions, in-process `verify_qemu_framebuffer`
-execution, Pillow frame diff, Aqua red traffic-light & `NSAlert` sheet button localization
-(`locate_window_close_traffic_light`, `locate_alert_quit_button`), and failure diagnostics.
+Provides reusable QMP VirtIO-Keyboard/Tablet actions, in-process `verify_qemu_framebuffer`
+execution, Pillow frame diff, Aqua red traffic-light & deterministic `NSAlert` sheet localization
+(`locate_window_close_traffic_light`, `locate_alert_quit_button`, `has_rendered_alert_sheet`),
+and bounded failure diagnostics.
 """
 
 from __future__ import annotations
-
-import contextlib
-import io
-import json
-from pathlib import Path
-import posixpath
-import re
-import socket
-import subprocess
 import sys
-import time
-from typing import Any
 
 sys.dont_write_bytecode = True
+
+import contextlib, io, json, posixpath, re, socket, subprocess, time  # noqa: E401,E402
+from pathlib import Path  # noqa: E402
+from typing import Any  # noqa: E402
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -34,6 +27,7 @@ SCREEN_W, SCREEN_H, TABLET_ABS_MAX = 1280, 800, 32767
 GUEST_VAR_TMP_ROOT = posixpath.join("/private", "tmp")
 TERMINAL_TTVIEW_CENTER = (220, 240)
 ALERT_QUIT_BUTTON_DEFAULT = (640, 446)
+TAHOE_SHEET_QUIT_DEFAULT = (640, 493)
 
 ASCII_TO_QCODE: dict[str, tuple[bool, str]] = {
     " ": (False, "spc"), "\r": (False, "ret"), "\n": (False, "ret"),
@@ -280,6 +274,50 @@ def locate_alert_quit_button(
         bg_x = max(16, bx0 - 16)
         q_ys = [y for y in range(by1 + 4, min(h - 24, by1 + 46)) if max(abs(c - b) for c, b in zip(rgb1.getpixel((bcx, y)), rgb1.getpixel((bg_x, y)))) >= 12]
         return bcx, ((q_ys[0] + q_ys[-1]) // 2 if len(q_ys) >= 12 else min(h - 24, by1 + 8 + bh // 2))
+
+
+def measure_alert_sheet_interior_diff(before_png: Path, sheet_png: Path) -> tuple[int, list[tuple[int, int]], tuple[int, int]]:
+    """Measures central sheet changed pixels (`[w//2-240..w//2+240, 140..min(560,h-120)]` minus `(640,360)` cursor box) & blue pill."""
+    if not before_png.is_file() or not sheet_png.is_file():
+        return 0, [], TAHOE_SHEET_QUIT_DEFAULT
+    with Image.open(before_png) as im0, Image.open(sheet_png) as im1:
+        rgb0, rgb1 = im0.convert("RGB"), im1.convert("RGB")
+        if rgb0.size != rgb1.size:
+            return 0, [], TAHOE_SHEET_QUIT_DEFAULT
+        w, h = rgb1.size
+        px0, px1 = rgb0.load(), rgb1.load()
+        x_lo, x_hi = max(0, w // 2 - 240), min(w - 1, w // 2 + 240)
+        y_lo, y_hi = max(36, 140), min(560, h - 120)
+        interior_changed, blue_pts = 0, []
+        for y in range(y_lo, y_hi + 1):
+            in_cy = 336 <= y <= 384
+            in_by = 340 <= y <= 520
+            for x in range(x_lo, x_hi + 1):
+                if in_cy and 616 <= x <= 664:
+                    continue
+                r0, g0, b0 = px0[x, y]
+                r1, g1, b1 = px1[x, y]
+                if max(abs(r1 - r0), abs(g1 - g0), abs(b1 - b0)) >= 8:
+                    interior_changed += 1
+                    if in_by and r1 < 45 and 95 <= g1 <= 165 and b1 >= 215:
+                        blue_pts.append((x, y))
+        if len(blue_pts) < 45:
+            return interior_changed, blue_pts, TAHOE_SHEET_QUIT_DEFAULT
+        bxs, bys = sorted(p[0] for p in blue_pts), sorted(p[1] for p in blue_pts)
+        bx0, bx1, by0, by1 = bxs[len(bxs) // 16], bxs[(len(bxs) * 15) // 16], bys[len(bys) // 12], bys[(len(bys) * 11) // 12]
+        bw, bh, bcx, bcy = max(1, bx1 - bx0), max(22, min(34, by1 - by0)), (bx0 + bx1) // 2, (by0 + by1) // 2
+        if bw < 155 and bcx > w // 2 + 24:
+            return interior_changed, blue_pts, (max(x_lo + 20, bx0 - 12 - bw // 2), bcy)
+        bg_x = max(16, bx0 - 16)
+        q_ys = [y for y in range(by1 + 4, min(560, by1 + 50)) if max(abs(c - b) for c, b in zip(px1[bcx, y], px1[bg_x, y])) >= 10]
+        quit_y = (q_ys[0] + q_ys[-1]) // 2 if len(q_ys) >= 10 else min(556, by1 + 10 + bh // 2)
+        return interior_changed, blue_pts, (bcx, quit_y)
+
+
+def has_rendered_alert_sheet(before_png: Path, sheet_png: Path) -> tuple[bool, tuple[int, int]]:
+    """Returns `(True, quit_xy)` strictly when central `NSAlert` sheet (`>= 14000` px) and blue default pill (`>= 45` px) rendered."""
+    interior_changed, blue_pts, quit_xy = measure_alert_sheet_interior_diff(before_png, sheet_png)
+    return (interior_changed >= 14000 and len(blue_pts) >= 45), quit_xy
 
 
 def parse_first_pid(output: str) -> int | None:

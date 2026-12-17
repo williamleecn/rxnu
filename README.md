@@ -38,7 +38,7 @@ allowlists without hardcoding userland policy inside `kernel/`.
   (`00:1e.0..00:1e.7` -> `Bus 1..=8`, `bus-pcie` ECAM `Bus 0..=15`).
 - **Zero-Bloat `0-ctl` Slim Kernel**: Produces a self-contained `KERNEL.ELF` with `0` embedded
   `*ctl.macho` helper binaries, demand-paged `FilePageSource` VFS/shared-region execution,
-  `< 1,200` lines per Rust source file, and externalized `tests/*.rs` suites (`0` inline `#[test]`
+  `< 950` lines per Rust source file, and externalized `tests/*.rs` suites (`0` inline `#[test]`
   blocks).
 
 ### Repository Layout
@@ -115,9 +115,9 @@ BASESYSTEM_HFS_IMG=../macos15_base/BaseSystem_15.2_rxnu.img \
 BASESYSTEM_HFS_IMG=../macos26_base/BaseSystem_26.7.3_rxnu.img \
     ./scripts/run_qemu_v6_launchd.sh --interactive
 
-# Automated Graphical Aqua desktop & loopback HTTP suites (15.2 10-stage & 26.7.3 12-stage):
+# Automated Graphical Aqua desktop & loopback HTTP suites (15.2 10-stage & 26.7.3 14-stage):
 python3 scripts/verify_graphical_recoveryos.py --stages 10
-python3 scripts/verify_macos26_gui.py --stages 12
+python3 scripts/verify_macos26_gui.py --stages 14
 ```
 
 ### 3. Workspace Host Test Suite

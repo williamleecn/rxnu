@@ -481,7 +481,7 @@ impl IokitMigServer {
                 };
                 Ok(Self::encode_single_port_complex_reply_with_disp(req_hdr, tok, disp, None))
             }
-            MIG_TASK_INFO | MIG_TASK_POLICY_GET => self.srv_3405_task_info(&target, req_hdr, body),
+            MIG_TASK_INFO | MIG_TASK_POLICY_GET => self.srv_3405_task_info(&target, caller, req_hdr, body),
             MIG_TASK_GET_SPECIAL_PORT => {
                 self.srv_3409_task_get_special_port_for(&target, caller, req_hdr, body)
             }

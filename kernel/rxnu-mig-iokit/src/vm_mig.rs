@@ -357,23 +357,29 @@ impl IokitMigServer {
     ) -> Result<Vec<u8>, KernReturn> {
         let mut src_task = Arc::clone(target);
         let start = if req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 16 {
-            if let Ok(pd) = MachPortDescriptorWire::decode(
+            let pd = MachPortDescriptorWire::decode(
                 &body[MachMsgHeaderWire::SIZE + 4..MachMsgHeaderWire::SIZE + 16],
-            ) {
-                if pd.name.raw() != 0 {
-                    if let Ok(p) = caller.ipc.lock().lookup_receive_or_send(pd.name) {
-                        if let KernelObject::Task { pid, .. } = *p.kobject() {
+            )?;
+            if pd.name.raw() != 0 {
+                if let Ok(p) = caller.ipc.lock().lookup_receive_or_send(pd.name) {
+                    match *p.kobject() {
+                        KernelObject::Task { pid, .. } => {
                             if pid == caller.pid {
                                 src_task = Arc::clone(caller);
                             } else if pid == target.pid {
                                 src_task = Arc::clone(target);
-                            } else if let Some(t) =
-                                self.tasks_by_pid.lock().get(&pid).and_then(|w| w.upgrade())
-                            {
+                            } else if let Some(t) = self.lookup_task_by_pid(pid) {
                                 src_task = t;
+                            } else {
+                                return Err(KernReturn::Failure);
                             }
                         }
+                        _ => return Err(KernReturn::InvalidArgument),
                     }
+                } else if pd.name == req_hdr.msgh_remote_port {
+                    src_task = Arc::clone(target);
+                } else {
+                    return Err(KernReturn::Failure);
                 }
             }
             MachMsgHeaderWire::SIZE + 16
@@ -493,7 +499,11 @@ impl IokitMigServer {
                     })
                     .map(|(_, _, pr)| pr)
                     .ok_or(KernReturn::InvalidAddress)?;
-                let bytes = svm.read_user_bytes(src_page, span).unwrap_or_default();
+                let bytes = if p.is_none() {
+                    Vec::new()
+                } else {
+                    svm.read_user_bytes(src_page, span)?
+                };
                 (p, bytes)
             };
             let (cur_prot, max_out) = compute_remap_protections(

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Post-Router Preemptive Syscall Wakeups (`EVFILT_WORKLOOP`, Mach IPC, Pipe/Socket Peers),
-//! Blocking `kevent` / `mach_msg` / Stream `EAGAIN` Sleep-Restart, and `execve` Finalization.
+//! Signal-Scoped `sigsuspend` / `mach_msg_trap` Wake Filtering, and `execve` Finalization.
 
 use super::*;
 
@@ -16,15 +16,12 @@ pub(super) fn dispatch_and_post_process_syscall(
     use crate::syscall::{
         SYS_CLOSE, SYS_CLOSE_NOCANCEL, SYS_CONNECT, SYS_CONNECTX, SYS_CONNECT_NOCANCEL,
         SYS_DISCONNECTX, SYS_GUARDED_CLOSE_NP, SYS_GUARDED_WRITEV_NP, SYS_GUARDED_WRITE_NP,
-        SYS_KEVENT_ID, SYS_KEVENT_QOS, SYS_KILL, SYS_PROC_INFO,
-        SYS_PTHREAD_KILL, SYS_PTRACE, SYS_SENDFILE, SYS_SENDMSG, SYS_SENDMSG_NOCANCEL,
-        SYS_SENDMSG_X, SYS_SENDTO, SYS_SENDTO_NOCANCEL, SYS_SHUTDOWN, SYS_TERMINATE_WITH_PAYLOAD,
-        SYS_WORKQ_OPEN, SYS_WRITE, SYS_WRITEV, SYS_WRITEV_NOCANCEL, SYS_WRITE_NOCANCEL,
+        SYS_KEVENT_ID, SYS_KEVENT_QOS, SYS_KILL, SYS_PROC_INFO, SYS_PTHREAD_KILL, SYS_PTRACE,
+        SYS_SENDFILE, SYS_SENDMSG, SYS_SENDMSG_NOCANCEL, SYS_SENDMSG_X, SYS_SENDTO,
+        SYS_SENDTO_NOCANCEL, SYS_SHUTDOWN, SYS_TERMINATE_WITH_PAYLOAD, SYS_WORKQ_OPEN, SYS_WRITE,
+        SYS_WRITEV, SYS_WRITEV_NOCANCEL, SYS_WRITE_NOCANCEL,
     };
-    let is_fd_close = matches!(
-        decoded,
-        XnuSyscall::UnixBsd(SYS_CLOSE | SYS_CLOSE_NOCANCEL | SYS_GUARDED_CLOSE_NP)
-    );
+    let is_fd_close = matches!(decoded, XnuSyscall::UnixBsd(SYS_CLOSE | SYS_CLOSE_NOCANCEL | SYS_GUARDED_CLOSE_NP));
     let is_fd_write = matches!(
         decoded,
         XnuSyscall::UnixBsd(
@@ -50,10 +47,7 @@ pub(super) fn dispatch_and_post_process_syscall(
     if is_mach_send && frame.arg0_rdi >= 0x1000 {
         let (bits_opt, ports_opt) = {
             let mut vm = proc.task.vm.lock();
-            (
-                vm.read_user_u64(frame.arg0_rdi).ok(),
-                vm.read_user_u64(frame.arg0_rdi.wrapping_add(8)).ok(),
-            )
+            (vm.read_user_u64(frame.arg0_rdi).ok(), vm.read_user_u64(frame.arg0_rdi.wrapping_add(8)).ok())
         };
         if let (Some(bits_sz), Some(ports)) = (bits_opt, ports_opt) {
             let msgh_bits = bits_sz as u32;
@@ -88,35 +82,25 @@ pub(super) fn dispatch_and_post_process_syscall(
 
     if matches!(
         decoded,
-        XnuSyscall::MachTrap(
-            rxnu_hal::arch::MACH_TRAP_MK_TIMER_ARM | rxnu_hal::arch::MACH_TRAP_MK_TIMER_ARM_LEEWAY
-        )
+        XnuSyscall::MachTrap(rxnu_hal::arch::MACH_TRAP_MK_TIMER_ARM | rxnu_hal::arch::MACH_TRAP_MK_TIMER_ARM_LEEWAY)
     ) && matches!(act, SyscallAction::ReturnToUser(0))
     {
         note_sched_async_wake();
-        let now = monotonic_ns();
-        let next_mk_dl = proc.task.ipc.lock().next_mk_timer_deadline_ns();
+        let (now, next_mk_dl) = (monotonic_ns(), proc.task.ipc.lock().next_mk_timer_deadline_ns());
         if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
             sched.on_mk_timer_armed(&proc, now, next_mk_dl);
         }
     }
-
     if is_kobj_mig {
         note_sched_async_wake();
     }
-    if is_mach_send
-        && is_mach_complex
-        && !matches!(act, SyscallAction::ReturnToUser(0 | 0x1000_4003 | 0x1000_4004))
-    {
+    if is_mach_send && is_mach_complex && !matches!(act, SyscallAction::ReturnToUser(0 | 0x1000_4003 | 0x1000_4004)) {
         mach_wake_targets = None;
     }
 
-    let is_local_wq =
-        matches!(decoded, XnuSyscall::UnixBsd(SYS_KEVENT_QOS | SYS_KEVENT_ID | SYS_WORKQ_OPEN));
+    let is_local_wq = matches!(decoded, XnuSyscall::UnixBsd(SYS_KEVENT_QOS | SYS_KEVENT_ID | SYS_WORKQ_OPEN));
     let is_sig_or_kill = match decoded {
-        XnuSyscall::UnixBsd(
-            SYS_KILL | SYS_PTHREAD_KILL | SYS_PTRACE | SYS_TERMINATE_WITH_PAYLOAD,
-        ) => true,
+        XnuSyscall::UnixBsd(SYS_KILL | SYS_PTHREAD_KILL | SYS_PTRACE | SYS_TERMINATE_WITH_PAYLOAD) => true,
         XnuSyscall::UnixBsd(SYS_PROC_INFO) => (frame.arg0_rdi as u32) == 8,
         _ => false,
     };
@@ -126,24 +110,13 @@ pub(super) fn dispatch_and_post_process_syscall(
         || matches!(
             decoded,
             XnuSyscall::UnixBsd(
-                SYS_SENDTO
-                    | SYS_SENDTO_NOCANCEL
-                    | SYS_SENDMSG
-                    | SYS_SENDMSG_NOCANCEL
-                    | SYS_SENDMSG_X
-                    | SYS_SENDFILE
-                    | SYS_CONNECT
-                    | SYS_CONNECT_NOCANCEL
-                    | SYS_CONNECTX
-                    | SYS_DISCONNECTX
-                    | SYS_SHUTDOWN
+                SYS_SENDTO | SYS_SENDTO_NOCANCEL | SYS_SENDMSG | SYS_SENDMSG_NOCANCEL
+                | SYS_SENDMSG_X | SYS_SENDFILE | SYS_CONNECT | SYS_CONNECT_NOCANCEL
+                | SYS_CONNECTX | SYS_DISCONNECTX | SYS_SHUTDOWN
             )
         );
 
-    if is_sig_or_kill
-        || (is_stream_or_sig
-            && matches!(act, SyscallAction::ReturnBsdError(code) if code == Errno::Epipe.code()))
-    {
+    if is_sig_or_kill || (is_stream_or_sig && matches!(act, SyscallAction::ReturnBsdError(code) if code == Errno::Epipe.code())) {
         exit_reap::note_cross_proc_signal_posted();
     }
 
@@ -164,7 +137,18 @@ pub(super) fn dispatch_and_post_process_syscall(
                         && !t.sleep_is_post_syscall
                         && t.io_wait_deadline_ns.is_some()
                     {
-                        t.state = SchedProcState::Ready;
+                        let raw_num = t.ctx.rax & 0xFFFF_FFFF;
+                        let should_wake = if wait_sig::is_sig_wait_restart_num(raw_num) {
+                            wait_sig::task_has_sigsuspend_wake(&t.proc, t.tid, raw_num, t.ctx.rdi)
+                        } else if wait_sig::is_mach_rcv_restart_num(raw_num) {
+                            wait_sig::mach_rcv_port_ready(&t.proc, t.ctx.r8 as u32)
+                                || t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid)
+                        } else {
+                            true
+                        };
+                        if should_wake {
+                            t.state = SchedProcState::Ready;
+                        }
                     }
                 }
             }
@@ -206,31 +190,30 @@ pub(super) fn dispatch_and_post_process_syscall(
                         continue;
                     }
                 }
-                if is_fd_write
-                    && !peer_sig_seen
-                    && t.proc.pid != proc.pid
-                    && t.proc.signals.lock().has_any_pending_raw()
-                {
+                if is_fd_write && !peer_sig_seen && t.proc.pid != proc.pid && t.proc.signals.lock().has_any_pending_raw() {
                     peer_sig_seen = true;
                 }
                 if !matches!(t.state, SchedProcState::SleepingUntilNs(_)) || t.sleep_is_post_syscall {
                     continue;
                 }
                 let raw_num = t.ctx.rax & 0xFFFF_FFFF;
-                let is_mach_rcv = matches!(raw_num, 0x0100_001F | 0x0100_0020);
+                let is_mach_rcv = wait_sig::is_mach_rcv_restart_num(raw_num);
+                let is_sig_wait_only = wait_sig::is_sig_wait_restart_num(raw_num);
                 let is_kevent_wait = matches!(raw_num, 0x0200_016B | 0x0200_0171);
                 if is_mach_send && is_mach_rcv {
-                    let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
-                    let ready = {
-                        let ipc = t.proc.task.ipc.lock();
-                        !ipc.is_active_receive_or_pset(rp)
-                            || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
-                    };
-                    if ready {
+                    if wait_sig::mach_rcv_port_ready(&t.proc, t.ctx.r8 as u32) {
                         t.state = SchedProcState::Ready;
                     }
                 } else if is_mach_send && is_kevent_wait {
                     if t.io_wait_deadline_ns.is_some() {
+                        t.state = SchedProcState::Ready;
+                    }
+                } else if is_stream_or_sig && is_sig_wait_only {
+                    let sig_ready = wait_sig::task_has_sigsuspend_wake(&t.proc, t.tid, raw_num, t.ctx.rdi);
+                    let targeted_non_null_kill = is_sig_or_kill
+                        && (t.proc.pid == (frame.arg0_rdi as u32) || t.proc.pid == (frame.arg1_rsi as u32))
+                        && !matches!(decoded, XnuSyscall::UnixBsd(SYS_KILL) if frame.arg1_rsi == 0);
+                    if t.io_wait_deadline_ns.is_some() && (sig_ready || targeted_non_null_kill) {
                         t.state = SchedProcState::Ready;
                     }
                 } else if is_stream_or_sig
@@ -264,8 +247,7 @@ pub(super) fn dispatch_and_post_process_syscall(
             })
         };
         if yield_ns > 0 && !proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
-            let gs_now = current_syscall_user_gs_base();
-            let mut saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), gs_now);
+            let mut saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), current_syscall_user_gs_base());
             saved.rflags = (saved.rflags & !1u64) | 0x200;
             let dl = monotonic_ns().saturating_add(yield_ns);
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
@@ -297,28 +279,24 @@ pub(super) fn dispatch_and_post_process_syscall(
         && (1..=8).contains(&frame.arg2_rdx)
         && frame.arg1_rsi >= 0x1000
     {
-        let wl_id = frame.arg0_rdi;
-        let nch = frame.arg2_rdx as usize;
+        let (wl_id, nch) = (frame.arg0_rdi, frame.arg2_rdx as usize);
         let sync_wait_ident = proc.task.vm.lock()
             .read_user_bytes(frame.arg1_rsi, nch * crate::kqueue::KeventQosWire::SIZE)
             .ok()
             .and_then(|raw| {
-                raw.chunks_exact(crate::kqueue::KeventQosWire::SIZE)
-                    .rev()
-                    .find_map(|chunk| {
-                        let kev = crate::kqueue::KeventQosWire::decode(chunk).ok()?;
-                        (kev.filter == crate::kqueue::EVFILT_WORKLOOP
-                            && (kev.fflags & crate::kqueue::NOTE_WL_SYNC_WAIT) != 0
-                            && (kev.flags & crate::kqueue::EV_DELETE) == 0)
-                            .then_some(kev.ident)
-                    })
+                raw.chunks_exact(crate::kqueue::KeventQosWire::SIZE).rev().find_map(|chunk| {
+                    let kev = crate::kqueue::KeventQosWire::decode(chunk).ok()?;
+                    (kev.filter == crate::kqueue::EVFILT_WORKLOOP
+                        && (kev.fflags & crate::kqueue::NOTE_WL_SYNC_WAIT) != 0
+                        && (kev.flags & crate::kqueue::EV_DELETE) == 0)
+                        .then_some(kev.ident)
+                })
             });
         if let Some(waiter_ident) = sync_wait_ident {
             let pending = proc.workloop_kqueues.lock().get(&wl_id)
                 .map_or(false, |kq| !kq.try_consume_workloop_sync_wake(waiter_ident));
             if pending {
-                let gs_now = current_syscall_user_gs_base();
-                let saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), gs_now);
+                let saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), current_syscall_user_gs_base());
                 let switch_to = {
                     let mut g = GLOBAL_PREEMPT_SCHED.lock();
                     if let Some(sched) = g.as_mut() {
@@ -347,138 +325,22 @@ pub(super) fn dispatch_and_post_process_syscall(
         }
     }
 
-    if matches!(
-        decoded,
-        XnuSyscall::MachTrap(rxnu_hal::arch::MACH_TRAP_MACH_MSG | rxnu_hal::arch::MACH_TRAP_MACH_MSG_OVERWRITE)
-    ) && (frame.arg1_rsi & 0x2) != 0
-        && existing_dl.is_some()
-        && matches!(act, SyscallAction::ReturnToUser(0x1000_4002))
-    {
-        act = SyscallAction::ReturnToUser(0x1000_4009);
+    if let Some(park_act) = wait_sig::try_park_post_syscall_retry(decoded, frame, &proc, cur_tid, existing_dl, &local, &mut act) {
+        return park_act;
     }
 
-    if matches!(
-        decoded,
-        XnuSyscall::MachTrap(rxnu_hal::arch::MACH_TRAP_MACH_MSG | rxnu_hal::arch::MACH_TRAP_MACH_MSG_OVERWRITE)
-    ) && (frame.arg1_rsi & 0x2) != 0
-        && matches!(act, SyscallAction::ReturnToUser(0x1000_4003))
-    {
-        let rcv_port = rxnu_mach::PortName(frame.arg4_r8 as u32);
-        let active_rcv = proc.task.ipc.lock().is_active_receive_or_pset(rcv_port);
-        let fatal_sig = if active_rcv { proc.signals.lock().take_pending_default_terminate() } else { None };
-        if !active_rcv {
-            act = SyscallAction::ReturnToUser(0x1000_4009);
-        } else if let Some(sig) = fatal_sig {
-            if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
-                let cur = sched.active_idx();
-                sched.tasks[cur].io_wait_deadline_ns = None;
-                return sched.terminate_current_entry(-(sig as i32), true);
-            }
-            return SyscallAction::ExitRing3Session(-(sig as i64));
-        } else if is_multi_task_preempt_active()
-            || proc.psynch.is_workq_opened()
-            || ap_preempt::is_ap_preempt_session_active()
-        {
-            let has_timeout = (frame.arg1_rsi & 0x0100) != 0;
-            let timeout_ms = frame.arg5_r9;
-            if !has_timeout || timeout_ms > 0 {
-                let now = monotonic_ns();
-                let eff_dl = if has_timeout {
-                    existing_dl.unwrap_or_else(|| now.saturating_add(timeout_ms.saturating_mul(1_000_000)))
-                } else {
-                    now.saturating_add(3_600_000_000_000)
-                };
-                if now < eff_dl {
-                    if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
-                        sched.stats.mach_traps += local.mach_traps;
-                        let cur = sched.active_idx();
-                        sched.tasks[cur].io_wait_deadline_ns = Some(eff_dl);
-                    }
-                    let mut rcv_only_frame = *frame;
-                    if (rcv_only_frame.arg1_rsi & 0x1) != 0 {
-                        rcv_only_frame.arg1_rsi &= !1u64;
-                        rcv_only_frame.arg2_rdx = 0;
-                    }
-                    let max_idle = proc.task.ipc.lock().next_mk_timer_deadline_ns().map_or(
-                        qos_clutch_consts::MACH_RCV_DEFAULT_IDLE_SLICE_NS,
-                        |dl| dl.saturating_sub(now).clamp(
-                            qos_clutch_consts::MK_TIMER_SLEEP_SLICE_MIN_NS,
-                            qos_clutch_consts::MK_TIMER_SLEEP_SLICE_MAX_NS,
-                        ),
-                    );
-                    return suspend_or_short_spin_restart(&rcv_only_frame, &proc, (eff_dl - now).min(max_idle));
-                }
-            }
-        }
-    }
-
-    if matches!(
-        decoded,
-        XnuSyscall::UnixBsd(crate::syscall::SYS_SIGWAIT | crate::syscall::SYS_SIGWAIT_NOCANCEL)
-    ) && matches!(act, SyscallAction::ReturnBsdError(code) if code == Errno::Eagain.code())
-    {
-        let now = monotonic_ns();
-        let eff_dl = existing_dl.unwrap_or_else(|| now.saturating_add(3_600_000_000_000));
-        if now < eff_dl {
-            if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
-                sched.stats.bsd_syscalls += local.bsd_syscalls;
-                let cur = sched.active_idx();
-                sched.tasks[cur].io_wait_deadline_ns = Some(eff_dl);
-            }
-            return suspend_or_short_spin_restart(frame, &proc, (eff_dl - now).min(50_000_000));
-        }
-    }
-
-    if matches!(
-        decoded,
-        XnuSyscall::UnixBsd(
-            SYS_READ | SYS_READ_NOCANCEL | SYS_READV | SYS_READV_NOCANCEL
-            | SYS_RECVFROM | SYS_RECVFROM_NOCANCEL | SYS_RECVMSG | SYS_RECVMSG_NOCANCEL
-            | SYS_ACCEPT | SYS_ACCEPT_NOCANCEL | crate::syscall::SYS_WRITE
-            | crate::syscall::SYS_WRITE_NOCANCEL | crate::syscall::SYS_WRITEV
-            | crate::syscall::SYS_WRITEV_NOCANCEL | crate::syscall::SYS_SENDTO
-            | crate::syscall::SYS_SENDTO_NOCANCEL | crate::syscall::SYS_SENDMSG
-            | crate::syscall::SYS_SENDMSG_NOCANCEL
-        )
-    ) && matches!(act, SyscallAction::ReturnBsdError(code) if code == Errno::Eagain.code())
-        && proc.fds.lock().is_blocking_stream_fd(frame.arg0_rdi as i32)
-    {
-        if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
-            if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
-                let cur = sched.active_idx();
-                sched.tasks[cur].io_wait_deadline_ns = None;
-            }
-            return wait_sig::deliver_pending_signal_or_eintr(&proc, frame);
-        }
-        let now = monotonic_ns();
-        let eff_dl = existing_dl.unwrap_or_else(|| now.saturating_add(3_600_000_000_000));
-        if now < eff_dl {
-            if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
-                sched.stats.bsd_syscalls += local.bsd_syscalls;
-                let cur = sched.active_idx();
-                sched.tasks[cur].io_wait_deadline_ns = Some(eff_dl);
-            }
-            return suspend_or_short_spin_restart(frame, &proc, (eff_dl - now).min(100_000_000));
-        }
-    }
-
-    if matches!(decoded, XnuSyscall::UnixBsd(SYS_PTHREAD_KILL | SYS_KILL))
-        && matches!(act, SyscallAction::ReturnToUser(0))
-    {
+    if matches!(decoded, XnuSyscall::UnixBsd(SYS_PTHREAD_KILL | SYS_KILL)) && matches!(act, SyscallAction::ReturnToUser(0)) {
         if let Some(sig_act) = wait_sig::deliver_sync_self_signal_on_ok0(&proc, cur_tid, frame) {
             act = sig_act;
         }
     }
 
     let self_suspended_ctx = if let SyscallAction::ReturnToUser(ret_val) = act {
-        if proc.task.is_task_or_thread_suspended(cur_tid) {
-            let gs_now = current_syscall_user_gs_base();
-            let mut saved = frame.to_saved_ring3_context(ret_val as u64, proc.cr3_phys(), gs_now);
+        proc.task.is_task_or_thread_suspended(cur_tid).then(|| {
+            let mut saved = frame.to_saved_ring3_context(ret_val as u64, proc.cr3_phys(), current_syscall_user_gs_base());
             saved.rflags = (saved.rflags & !1u64) | 0x200;
-            Some(saved)
-        } else {
-            None
-        }
+            saved
+        })
     } else {
         None
     };
@@ -512,10 +374,7 @@ pub(super) fn dispatch_and_post_process_syscall(
                 sched.note_has_exited_tasks();
                 sched.tasks[cur].is_main_thread = true;
             }
-            if matches!(
-                decoded,
-                XnuSyscall::UnixBsd(SYS_EXECVE | crate::syscall::SYS_SIGRETURN | SYS_PTHREAD_KILL | SYS_KILL)
-            ) {
+            if matches!(decoded, XnuSyscall::UnixBsd(SYS_EXECVE | crate::syscall::SYS_SIGRETURN | SYS_PTHREAD_KILL | SYS_KILL)) {
                 new_ctx.rflags |= 0x200;
                 sched.tasks[cur].ctx = *new_ctx;
             }

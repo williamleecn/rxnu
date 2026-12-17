@@ -1,5 +1,8 @@
-//! Stage M43 (`v7.3.0`) & Stage M47 (`v8.2.0`) — Live Hardware Mach Host & Processor-Set Statistics MIG Routines
-//! (`MIG 200` `host_info`, `MIG 204` `host_processor_info`, `MIG 213` `processor_set_default`,
+#![forbid(unsafe_code)]
+
+//! Stage M43 (`v7.3.0`), Stage M47 (`v8.2.0`) & Phase LV (`M273-A`, `v54.0.0`) —
+//! Live Hardware Mach Host & Processor-Set Statistics MIG Routines
+//! (`MIG 200` `host_info`, `MIG 204` `host_processor_info` RW OOL, `MIG 213` `processor_set_default`,
 //! `MIG 216` `host_statistics`, `MIG 219` `host_statistics64`, `MIG 407` `host_processors`,
 //! `MIG 419` `host_processor_sets`, `MIG 420` `host_processor_set_priv`, `MIG 4000` `processor_set_statistics`,
 //! `MIG 4004/4005` `processor_set_tasks`, `MIG 4006` `processor_set_threads`, `MIG 4009` `processor_set_info`,
@@ -257,6 +260,8 @@ impl IokitMigServer {
     }
 
     /// `MIG 204`: `host_processor_info(host, flavor, out out_processor_count, out out_processor_info)`
+    /// Maps the returned `processor_info_array_t` OOL allocation via `map_ool_copy_rw` (`VmProt::RW`)
+    /// so Darwin 25 `/usr/bin/hostinfo` and subsequent `vm_deallocate` / `mach_vm_deallocate` calls succeed.
     pub(super) fn srv_204_host_processor_info(
         &self,
         caller: &MachTaskContext,
@@ -294,6 +299,7 @@ impl IokitMigServer {
         let byte_len = raw_bytes.len() as u32;
         let word_cnt = words.len() as u32;
         let ool_va = caller.vm.lock().map_ool_copy_rw(Arc::new(raw_bytes))?;
+        debug_assert_eq!(ool_va & 0xFFF, 0);
 
         let mut out = Vec::with_capacity(60);
         MachMsgHeaderWire {
