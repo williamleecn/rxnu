@@ -47,8 +47,23 @@ impl IokitMigServer {
             if address == 0 {
                 return Err(KernReturn::InvalidAddress);
             }
-            let data = target.vm.lock().read_user_bytes(address, size)?;
-            caller.vm.lock().map_ool_copy_rw(Arc::new(data))?
+            if size >= 2 * 1024 * 1024 && (address & VM_PAGE_MASK) == 0 {
+                let (_, snap) = target
+                    .vm
+                    .lock()
+                    .export_sparse_copy_snapshot(address, size)?;
+                caller.vm.lock().import_sparse_copy_snapshot(
+                    0,
+                    true,
+                    false,
+                    VM_PAGE_MASK,
+                    rxnu_mach::vm::VmProt::RW,
+                    snap,
+                )?
+            } else {
+                let data = target.vm.lock().read_user_bytes(address, size)?;
+                caller.vm.lock().map_ool_copy_rw(Arc::new(data))?
+            }
         };
         let data_cnt = size as u32;
         let mut out = Vec::with_capacity(56);

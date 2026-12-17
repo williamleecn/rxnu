@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Darwin `mach_vm_region*` (`4815`/`4816`), `mach_make_memory_entry*` (`203`/`215`/`4817`),
 //! and `memory_entry` (`4900..=4902`) MIG KernelServer Handlers.
 
@@ -15,6 +17,7 @@ pub const VM_PURGABLE_NONVOLATILE: u32 = 0;
 pub const MIG_MEMORY_ENTRY_PURGABLE_CONTROL: i32 = 4900;
 pub const MIG_MEMORY_ENTRY_ACCESS_TRACKING: i32 = 4901;
 pub const MIG_MEMORY_ENTRY_OWNERSHIP: i32 = 4902;
+pub const MIG_MEMORY_ENTRY_GET_PAGE_COUNTS: i32 = 4903;
 
 fn validate_memory_entry_or_task_port(
     caller: &MachTaskContext,
@@ -239,13 +242,20 @@ impl IokitMigServer {
         let Some((vma_start, vma_sz, vma_prot)) = task.vm.lock().query_vm_region(query_addr) else {
             return Err(KernReturn::InvalidAddress);
         };
-        let pages = ((vma_sz / 4096).max(1)).min(u32::MAX as u64) as u32;
+        let is_none = vma_prot.is_none();
+        let max_prot = if is_none { 0u32 } else { 7u32 };
+        let pages = if is_none {
+            0u32
+        } else {
+            ((vma_sz / 4096).max(1)).min(u32::MAX as u64) as u32
+        };
+        let share_mode = if is_none { 3u32 } else { 2u32 }; // SM_EMPTY (3) vs SM_PRIVATE (2)
         let mut words = alloc::vec![0u32; req_cnt];
         if !words.is_empty() {
             words[0] = vma_prot.to_mach_prot() as u32;
         }
         if words.len() > 1 {
-            words[1] = 7; // max_protection
+            words[1] = max_prot;
         }
         if words.len() > 2 {
             words[2] = 1; // VM_INHERIT_COPY
@@ -254,7 +264,7 @@ impl IokitMigServer {
             words[6] = pages; // pages_resident
         }
         if words.len() > 13 {
-            words[13] = 2; // share_mode = SM_PRIVATE (2) at byte +52, is_submap = 0 at byte +53
+            words[13] = share_mode; // share_mode at byte +52, is_submap = 0 at byte +53
         }
         let mut out = Vec::with_capacity(60 + words.len() * 4);
         MachMsgHeaderWire {
@@ -293,7 +303,14 @@ impl IokitMigServer {
         let Some((vma_start, vma_sz, vma_prot)) = task.vm.lock().query_vm_region(query_addr) else {
             return Err(KernReturn::InvalidAddress);
         };
-        let pages = ((vma_sz / 4096).max(1)).min(u32::MAX as u64) as u32;
+        let is_none = vma_prot.is_none();
+        let max_prot = if is_none { 0u32 } else { 7u32 };
+        let pages = if is_none {
+            0u32
+        } else {
+            ((vma_sz / 4096).max(1)).min(u32::MAX as u64) as u32
+        };
+        let share_mode = if is_none { 3u32 } else { 2u32 }; // SM_EMPTY (3) vs SM_PRIVATE (2)
         let out_cnt = match flavor {
             12 => req_cnt.min(5),
             10 | 11 | 13 => req_cnt.min(11),
@@ -306,7 +323,7 @@ impl IokitMigServer {
                     words[0] = ((vma_start >> 12) as u32).max(1);
                 }
                 if words.len() > 1 {
-                    words[1] = 1;
+                    words[1] = if is_none { 0 } else { 1 };
                 }
                 if words.len() > 2 {
                     words[2] = pages;
@@ -315,7 +332,7 @@ impl IokitMigServer {
                     words[3] = 0;
                 }
                 if words.len() > 4 {
-                    words[4] = 2; // SM_PRIVATE = 2
+                    words[4] = share_mode;
                 }
             }
             10 | 11 | 13 => {
@@ -329,10 +346,10 @@ impl IokitMigServer {
                     words[2] = pages;
                 }
                 if words.len() > 7 {
-                    words[7] = 2; // SM_PRIVATE = 2
+                    words[7] = share_mode;
                 }
                 if words.len() > 8 {
-                    words[8] = 1;
+                    words[8] = if is_none { 0 } else { 1 };
                 }
             }
             _ => {
@@ -340,7 +357,7 @@ impl IokitMigServer {
                     words[0] = vma_prot.to_mach_prot() as u32;
                 }
                 if words.len() > 1 {
-                    words[1] = 7; // max_protection
+                    words[1] = max_prot;
                 }
                 if words.len() > 2 {
                     words[2] = 1; // VM_INHERIT_COPY
@@ -430,5 +447,42 @@ impl IokitMigServer {
     ) -> Result<Vec<u8>, KernReturn> {
         validate_memory_entry_or_task_port(caller, req_hdr.msgh_remote_port)?;
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+    }
+
+    /// `MIG 4903`: `mach_memory_entry_get_page_counts(mem_entry, out resident, out dirty, out swapped)` (`60`-byte reply).
+    pub(crate) fn srv_4903_memory_entry_get_page_counts(
+        &self,
+        caller: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        _body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        validate_memory_entry_or_task_port(caller, req_hdr.msgh_remote_port)?;
+        let pages: u64 = caller
+            .ipc
+            .lock()
+            .lookup_receive_or_send(req_hdr.msgh_remote_port)
+            .ok()
+            .and_then(|p| match *p.kobject() {
+                KernelObject::NamedMemoryEntry(ref e) => Some((e.byte_len.div_ceil(4096)).max(1) as u64),
+                _ => None,
+            })
+            .unwrap_or(1);
+        let mut out = Vec::with_capacity(60);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&pages.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
     }
 }

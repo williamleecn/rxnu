@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Stage M34 (`v5.4.0`) — Apple `/sbin/launchd` (`PID 1`) & `libxpc` Darwin BSD Syscall Surface:
 //! - `#55`: `reboot(int howto)` (root-privileged system halt/reboot)
 //! - `#351/#353/#354/#357/#358/#428/#429/#430`: BSM Audit (`auditon`, `audit_session_self`/`join`/`port`)
@@ -43,11 +45,29 @@ impl XnuSyscallRouter {
                 let howto = frame.arg0_rdi as i32;
                 let poweroff = (howto & RB_HALT) != 0;
                 let quick = (howto & RB_QUICK) != 0;
+                let comm_s = proc.comm.lock().clone();
+                let leaf = comm_s.rsplit('/').next().unwrap_or(comm_s.as_str());
+                let base_comm = leaf.split_whitespace().next().unwrap_or(leaf);
+                let explicit_reboot_cli = matches!(base_comm, "reboot" | "halt" | "shutdown");
+                if crate::rootfs_overlay::is_gui_overlay_active() && !quick && !explicit_reboot_cli
+                {
+                    rxnu_hal::kprintln!(
+                        "[pid {}: {}] fenced unsolicited GUI SYS_REBOOT(howto=0x{:x})",
+                        proc.pid,
+                        comm_s,
+                        howto as u32
+                    );
+                    return if proc.pid == 1 {
+                        Err(Errno::Ebusy)
+                    } else {
+                        Err(Errno::Eperm)
+                    };
+                }
                 let _ = proc.vfs.flush_mounted_volumes();
                 rxnu_hal::kprintln!(
                     "[pid {}: {}] SYS_REBOOT(howto=0x{:x}) -> {}",
                     proc.pid,
-                    proc.comm.lock().as_str(),
+                    comm_s,
                     howto as u32,
                     if poweroff {
                         "ACPI S5 poweroff"
@@ -60,7 +80,10 @@ impl XnuSyscallRouter {
                 if quick || (!poweroff && !crate::rootfs_overlay::is_gui_overlay_active()) {
                     rxnu_hal::console::try_qemu_debug_exit(rxnu_hal::console::QemuExitCode::Success);
                 }
+                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
                 rxnu_hal::time::acpi_system_reset_or_poweroff(0, poweroff);
+                #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+                Ok(0)
             }
 
             // Stage M115 (`v22.0.0` GA): `mount` (`#167`), `fmount` (`#526`), `unmount` (`#159`), `funmount` (`#164`)

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Mach Semaphores (`xnu/osfmk/kern/sync_sema.c`), Named Memory Entries
 //! (`mach_make_memory_entry_64`, `MIG 4817`), and `mk_timer` Kernel Timer Ports
 //! (`xnu/osfmk/kern/mk_timer.c`).

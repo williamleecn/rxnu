@@ -10,6 +10,7 @@ use super::cache::{
 use super::*;
 
 mod shared_entry;
+pub use shared_entry::*;
 
 /// Return tuple for `TaskVmSpace::export_or_pin_shared_range`.
 pub type PinnedSharedRange = (

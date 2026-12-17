@@ -6,6 +6,11 @@
 	<true/>
 	<key>EnableTransactions</key>
 	<true/>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>NSRunningFromLaunchd</key>
+		<string>1</string>
+	</dict>
 	<key>Label</key>
 	<string>com.apple.pbs</string>
 	<key>LimitLoadToSessionType</key>

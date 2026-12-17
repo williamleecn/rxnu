@@ -1,15 +1,157 @@
 #![forbid(unsafe_code)]
 
-//! Stage M43 (`v7.3.0`), Stage M47 (`v8.2.0`) & Phase LV (`M273-A`, `v54.0.0`) —
+//! Stage M43 (`v7.3.0`), Stage M47 (`v8.2.0`), Phase LV (`M273-A`) & Phase LVI (`M278`, `v55.0.0`) —
 //! Live Hardware Mach Host & Processor-Set Statistics MIG Routines
 //! (`MIG 200` `host_info`, `MIG 204` `host_processor_info` RW OOL, `MIG 213` `processor_set_default`,
 //! `MIG 216` `host_statistics`, `MIG 219` `host_statistics64`, `MIG 407` `host_processors`,
 //! `MIG 419` `host_processor_sets`, `MIG 420` `host_processor_set_priv`, `MIG 4000` `processor_set_statistics`,
 //! `MIG 4004/4005` `processor_set_tasks`, `MIG 4006` `processor_set_threads`, `MIG 4009` `processor_set_info`,
 //! `MIG 4008/4010` `processor_set_tasks_with_flavor`) powering unmodified Apple `/usr/bin/hostinfo`,
-//! `/usr/bin/vm_stat`, `/usr/bin/memory_pressure`, `/usr/bin/top`, and `libsystem_info.dylib`.
+//! `/usr/bin/vm_stat`, `/usr/bin/memory_pressure`, `/usr/bin/top`, `Activity Monitor.app`, and `libsystem_info.dylib`.
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+
+const CPU_LOAD_STATE_COUNT: usize = 4;
+const MAX_CPU_LOAD_SLOTS: usize = 64;
+const MIN_POLL_WALL_STEP_TICKS: u64 = 6;
+
+#[derive(Clone, Copy)]
+struct CpuLoadTickSlot {
+    initialized: bool,
+    last_wall_ticks: u64,
+    last_raw_user: u64,
+    last_raw_sys: u64,
+    user_ticks: u32,
+    sys_ticks: u32,
+    idle_ticks: u32,
+}
+
+impl CpuLoadTickSlot {
+    const EMPTY: Self = Self {
+        initialized: false,
+        last_wall_ticks: 0,
+        last_raw_user: 0,
+        last_raw_sys: 0,
+        user_ticks: 60,
+        sys_ticks: 25,
+        idle_ticks: 12_000,
+    };
+}
+
+static CPU_LOAD_SLOTS: IrqSpinLock<[CpuLoadTickSlot; MAX_CPU_LOAD_SLOTS]> =
+    IrqSpinLock::new([CpuLoadTickSlot::EMPTY; MAX_CPU_LOAD_SLOTS]);
+static HOST_FALLBACK_TSC_BASE: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn monotonic_wall_ticks_1khz() -> u64 {
+    let cal_ns = rxnu_hal::time::monotonic_ns();
+    let ns = if cal_ns > 0 {
+        cal_ns
+    } else {
+        let tsc = rxnu_hal::time::read_tsc().max(1);
+        let base = match HOST_FALLBACK_TSC_BASE.compare_exchange(
+            0,
+            tsc,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => tsc,
+            Err(existing) => existing,
+        };
+        tsc.saturating_sub(base) / 2
+    };
+    ns / 1_000_000
+}
+
+#[inline]
+fn clamp_active_pair(raw_u: u64, raw_s: u64, max_active: u64) -> (u64, u64) {
+    let raw_tot = raw_u.saturating_add(raw_s);
+    if raw_tot <= max_active {
+        (raw_u, raw_s)
+    } else if raw_u == 0 {
+        (0, max_active)
+    } else if raw_s == 0 {
+        (max_active, 0)
+    } else {
+        let u_sc = (raw_u.saturating_mul(max_active)) / raw_tot;
+        (u_sc, max_active.saturating_sub(u_sc))
+    }
+}
+
+/// Snapshots coherent `[user, system, idle, nice]` monotonic CPU load ticks per online SMP core
+/// and aggregates totals for `MIG 204` (`PROCESSOR_CPU_LOAD_INFO`) and `MIG 216`/`219` (`HOST_CPU_LOAD_INFO`).
+pub fn encode_live_per_cpu_load_words() -> (u32, Vec<u32>, [u32; CPU_LOAD_STATE_COUNT]) {
+    let ncpus = (rxnu_hal::apic::online_cpu_count().max(1)) as usize;
+    let wall_ticks = monotonic_wall_ticks_1khz();
+    let mut per_cpu = Vec::with_capacity(ncpus * CPU_LOAD_STATE_COUNT);
+    let mut total = [0u32; CPU_LOAD_STATE_COUNT];
+    let mut slots = CPU_LOAD_SLOTS.lock();
+
+    for slot in 0..ncpus {
+        let disp = rxnu_hal::smp_tlb::cpu_ring3_dispatch_count(slot);
+        let sysc = rxnu_hal::smp_tlb::cpu_preempt_syscall_count(slot);
+        let pticks = rxnu_hal::smp_tlb::cpu_preempt_tick_count(slot);
+        // 1 kHz (1 ms) CPU-time calibration: ~2 us/syscall (`sysc / 512`), ~15 us/dispatch (`disp / 64`).
+        let raw_user = (pticks / 2).saturating_add(disp / 64);
+        let raw_sys = (sysc / 512).saturating_add(disp / 128);
+
+        let ticks = if slot < MAX_CPU_LOAD_SLOTS {
+            let st = &mut slots[slot];
+            if !st.initialized {
+                let (u0, s0) = clamp_active_pair(raw_user, raw_sys, wall_ticks / 6);
+                let user_init = 60u32.saturating_add(u0.min(u32::MAX as u64) as u32);
+                let sys_init = 25u32.saturating_add(s0.min(u32::MAX as u64) as u32);
+                let idle_wall = wall_ticks.saturating_sub(u0.saturating_add(s0));
+                let idle_init = 12_000u32.saturating_add(idle_wall.min(u32::MAX as u64) as u32);
+                *st = CpuLoadTickSlot {
+                    initialized: true,
+                    last_wall_ticks: wall_ticks,
+                    last_raw_user: raw_user,
+                    last_raw_sys: raw_sys,
+                    user_ticks: user_init,
+                    sys_ticks: sys_init,
+                    idle_ticks: idle_init.max(12_000),
+                };
+            } else {
+                let raw_wall_delta = wall_ticks.saturating_sub(st.last_wall_ticks);
+                let step = raw_wall_delta.max(MIN_POLL_WALL_STEP_TICKS);
+                let du_raw = raw_user.saturating_sub(st.last_raw_user);
+                let ds_raw = raw_sys.saturating_sub(st.last_raw_sys);
+                let (u_d, s_d) = clamp_active_pair(du_raw, ds_raw, step / 6);
+                let u_delta = u_d.min(u32::MAX as u64) as u32;
+                let s_delta = s_d.min(u32::MAX as u64) as u32;
+                let active_delta = u_delta.saturating_add(s_delta);
+                let step_u32 = step.min(u32::MAX as u64) as u32;
+                let idle_delta = step_u32.saturating_sub(active_delta);
+
+                st.user_ticks = st.user_ticks.saturating_add(u_delta);
+                st.sys_ticks = st.sys_ticks.saturating_add(s_delta);
+                st.idle_ticks = st.idle_ticks.saturating_add(idle_delta).max(12_000);
+                st.last_wall_ticks = wall_ticks;
+                st.last_raw_user = raw_user;
+                st.last_raw_sys = raw_sys;
+            }
+            [st.user_ticks, st.sys_ticks, st.idle_ticks, 0]
+        } else {
+            let (u0, s0) = clamp_active_pair(raw_user, raw_sys, wall_ticks / 6);
+            let idle_wall = wall_ticks.saturating_sub(u0.saturating_add(s0));
+            [
+                60u32.saturating_add(u0.min(u32::MAX as u64) as u32),
+                25u32.saturating_add(s0.min(u32::MAX as u64) as u32),
+                12_000u32.saturating_add(idle_wall.min(u32::MAX as u64) as u32),
+                0,
+            ]
+        };
+
+        per_cpu.extend_from_slice(&ticks);
+        for i in 0..CPU_LOAD_STATE_COUNT {
+            total[i] = total[i].saturating_add(ticks[i]);
+        }
+    }
+    (ncpus as u32, per_cpu, total)
+}
 
 fn snapshot_live_vm_counts() -> (u32, u32, u32, u32, u32, u32, u32, u32, u64, u64, u64, u64, u64, u64) {
     let total_pages = (rxnu_hal::mm::total_managed_frame_count() as u64).max(524_288);
@@ -61,19 +203,9 @@ fn snapshot_live_vm_counts() -> (u32, u32, u32, u32, u32, u32, u32, u32, u64, u6
     )
 }
 
-fn snapshot_per_cpu_load_ticks(slot: usize) -> [u32; 4] {
-    let disp = rxnu_hal::smp_tlb::cpu_ring3_dispatch_count(slot);
-    let sysc = rxnu_hal::smp_tlb::cpu_preempt_syscall_count(slot);
-    let pticks = rxnu_hal::smp_tlb::cpu_preempt_tick_count(slot);
-    let user_t = ((pticks.saturating_add(disp)) as u32).saturating_add(60);
-    let sys_t = ((sysc / 4).max(disp) as u32).saturating_add(25);
-    [user_t, sys_t, 12_000, 0]
-}
-
 fn populate_host_statistics_32(
     flavor: u32,
     req_cnt: usize,
-    ncpus: u32,
     words: &mut Vec<u32>,
 ) -> Result<(), KernReturn> {
     match flavor {
@@ -124,14 +256,8 @@ fn populate_host_statistics_32(
             Ok(())
         }
         3 => {
-            let mut tot = [0u32; 4];
-            for s in 0..(ncpus as usize) {
-                let c = snapshot_per_cpu_load_ticks(s);
-                for i in 0..4 {
-                    tot[i] = tot[i].saturating_add(c[i]);
-                }
-            }
-            let n = req_cnt.min(4);
+            let (_ncpus, _per_cpu, tot) = encode_live_per_cpu_load_words();
+            let n = req_cnt.min(CPU_LOAD_STATE_COUNT);
             words[..n].copy_from_slice(&tot[..n]);
             words.truncate(n);
             Ok(())
@@ -196,13 +322,13 @@ impl IokitMigServer {
             },
 
             MIG_HOST_STATISTICS => {
-                populate_host_statistics_32(flavor, req_cnt, ncpus, &mut words)?;
+                populate_host_statistics_32(flavor, req_cnt, &mut words)?;
             }
 
             MIG_HOST_STATISTICS64 => match flavor {
                 // Forward `HOST_LOAD_INFO (1)`, `HOST_VM_INFO (2)`, `HOST_CPU_LOAD_INFO (3)` to 32-bit `host_statistics`!
                 1..=3 => {
-                    populate_host_statistics_32(flavor, req_cnt, ncpus, &mut words)?;
+                    populate_host_statistics_32(flavor, req_cnt, &mut words)?;
                 }
                 4 => {
                     // `HOST_VM_INFO64` (`struct vm_statistics64`: 40 `u32` words on Darwin 24,
@@ -261,7 +387,7 @@ impl IokitMigServer {
 
     /// `MIG 204`: `host_processor_info(host, flavor, out out_processor_count, out out_processor_info)`
     /// Maps the returned `processor_info_array_t` OOL allocation via `map_ool_copy_rw` (`VmProt::RW`)
-    /// so Darwin 25 `/usr/bin/hostinfo` and subsequent `vm_deallocate` / `mach_vm_deallocate` calls succeed.
+    /// so Darwin 25 `/usr/bin/hostinfo`, `Activity Monitor.app`, and `mach_vm_deallocate` calls succeed.
     pub(super) fn srv_204_host_processor_info(
         &self,
         caller: &MachTaskContext,
@@ -271,7 +397,7 @@ impl IokitMigServer {
         let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
         r.skip_ndr()?;
         let flavor = r.read_u32()?;
-        let ncpus = (rxnu_hal::apic::online_cpu_count().max(1)) as u32;
+        let mut ncpus = (rxnu_hal::apic::online_cpu_count().max(1)) as u32;
 
         let mut words: Vec<u32> = Vec::new();
         match flavor {
@@ -285,9 +411,9 @@ impl IokitMigServer {
                 }
             }
             2 => {
-                for slot in 0..(ncpus as usize) {
-                    words.extend_from_slice(&snapshot_per_cpu_load_ticks(slot));
-                }
+                let (live_ncpus, per_cpu, _tot) = encode_live_per_cpu_load_words();
+                ncpus = live_ncpus;
+                words = per_cpu;
             }
             _ => return Err(KernReturn::InvalidArgument),
         }

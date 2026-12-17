@@ -287,6 +287,11 @@ impl IokitMigServer {
                 words.clear();
                 words.extend_from_slice(&w[..out_cnt]);
             }
+            28 if cnt >= 1 => {
+                // `TASK_FLAGS_INFO` (`0x1c`): `TF_LP64 (0x1) | TF_64B_DATA (0x2)` for 64-bit Darwin x86_64 tasks.
+                words[0] = 0x3;
+                words.truncate(1);
+            }
             _ => {}
         }
         Ok(Self::encode_simple_word_array_reply(req_hdr, &words))

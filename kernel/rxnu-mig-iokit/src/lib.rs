@@ -71,6 +71,7 @@ pub mod zone_memory_mig;
 
 pub use consts::*;
 pub use exc_mig::mach_exc_ports_ops_count;
+pub use host_pset_mig::encode_live_per_cpu_load_words;
 pub use iosurface_connect_mig::{
     cleanup_iosurface_va_cache_for_pid, iosurface_va_cache_count_for_pid,
 };

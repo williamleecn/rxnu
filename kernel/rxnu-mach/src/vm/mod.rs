@@ -194,6 +194,23 @@ impl TaskVmSpace {
         Some(base_id.wrapping_add(page_off))
     }
 
+    /// Materializes a lazy shared/anonymous page if needed and returns its canonical physical/shared identity (`ulock` shared keys).
+    pub fn ensure_shared_backing_key(&mut self, vaddr: u64) -> Option<u64> {
+        if let Some(pa) = self.shared_backing_key(vaddr) {
+            return Some(pa);
+        }
+        let page_va = vaddr & !0xFFFu64;
+        let (prot, is_jit) = {
+            let vma = self.find_vma_containing(page_va)?;
+            if vma.prot.is_none() || (!vma.prot.readable && !vma.prot.executable) {
+                return None;
+            }
+            (vma.prot, vma.is_jit)
+        };
+        let _ = self.ensure_page_resident_with_prot(page_va, prot, is_jit, false).ok()?;
+        self.shared_backing_key(vaddr)
+    }
+
     /// Exports `(vaddr, phys_addr, perms)` of all hardware-mapped pages in this `TaskVmSpace`.
     pub fn export_physical_mappings(&self) -> Vec<(u64, u64, PagePerms)> {
         let mut out = Vec::new();

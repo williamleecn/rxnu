@@ -5,8 +5,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::MachTaskContext;
 use super::{
     put_i32, put_i64, put_u32, put_u64, snapshot_all_live_procs, snapshot_single_live_proc,
@@ -15,40 +13,7 @@ use super::{
 use crate::errno::BsdResult;
 use crate::macos_cli_top_ps_consts::*;
 use crate::vfs::RamFs;
-const MAX_CPU_LOAD_SLOTS: usize = 64;
-#[derive(Clone, Copy)]
-struct CpuIdleTickSlot {
-    initialized: bool,
-    last_wall_ticks: u64,
-    last_active_ticks: u64,
-    idle_ticks: u32,
-}
-impl CpuIdleTickSlot {
-    const EMPTY: Self = Self {
-        initialized: false,
-        last_wall_ticks: 0,
-        last_active_ticks: 0,
-        idle_ticks: 12_000,
-    };
-}
-static CPU_IDLE_SLOTS: IrqSpinLock<[CpuIdleTickSlot; MAX_CPU_LOAD_SLOTS]> =
-    IrqSpinLock::new([CpuIdleTickSlot::EMPTY; MAX_CPU_LOAD_SLOTS]);
-static HOST_FALLBACK_TSC_BASE: AtomicU64 = AtomicU64::new(0);
-#[inline]
-fn monotonic_wall_ticks_100hz() -> u64 {
-    let cal_ns = rxnu_hal::time::monotonic_ns();
-    let ns = if cal_ns > 0 {
-        cal_ns
-    } else {
-        let tsc = rxnu_hal::time::read_tsc().max(1);
-        let base = match HOST_FALLBACK_TSC_BASE.compare_exchange(0, tsc, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => tsc,
-            Err(existing) => existing,
-        };
-        tsc.saturating_sub(base) / 2
-    };
-    ns / 10_000_000
-}
+
 pub fn encode_kinfo_proc_x86_64(row: &LiveProcIntrospectionRow) -> [u8; SIZEOF_KINFO_PROC_X86_64] {
     let mut kp = [0u8; SIZEOF_KINFO_PROC_X86_64];
     put_i64(&mut kp, KP_OFF_START_SEC, row.start_sec);
@@ -215,55 +180,11 @@ pub fn encode_live_vm_statistics64_words() -> [u32; HOST_VM_INFO64_COUNT] {
     }
     words
 }
-/// Snapshots `[user, system, idle, nice]` CPU ticks per SMP core (`>= 12_000` monotonic wall-clock
-/// `100 Hz` idle ticks minus active `(user + sys)` deltas) and aggregates across all online cores.
+/// Delegates directly to `rxnu_mig_iokit::encode_live_per_cpu_load_words()` so BSD introspection
+/// and Mach `MIG 204`/`216`/`219` share the single stateful per-CPU load tracker.
+#[inline]
 pub fn encode_live_per_cpu_load_words() -> (u32, Vec<u32>, [u32; HOST_CPU_LOAD_INFO_COUNT]) {
-    let ncpus = (rxnu_hal::apic::online_cpu_count().max(1)) as usize;
-    let wall_ticks = monotonic_wall_ticks_100hz();
-    let mut per_cpu = Vec::with_capacity(ncpus * CPU_STATE_MAX);
-    let mut total = [0u32; HOST_CPU_LOAD_INFO_COUNT];
-    let mut slots = CPU_IDLE_SLOTS.lock();
-    for slot in 0..ncpus {
-        let disp = rxnu_hal::smp_tlb::cpu_ring3_dispatch_count(slot);
-        let sysc = rxnu_hal::smp_tlb::cpu_preempt_syscall_count(slot);
-        let pticks = rxnu_hal::smp_tlb::cpu_preempt_tick_count(slot);
-        let user = ((pticks / 4).saturating_add(disp / 64) as u32).saturating_add(60);
-        let sys = ((sysc / 128).saturating_add(disp / 64) as u32).saturating_add(25);
-        let active = (user as u64).saturating_add(sys as u64);
-        let idle = if slot < MAX_CPU_LOAD_SLOTS {
-            let st = &mut slots[slot];
-            if !st.initialized {
-                let init_idle = 12_000u64
-                    .saturating_add(wall_ticks.saturating_sub(active.saturating_sub(85)))
-                    .min(u32::MAX as u64) as u32;
-                *st = CpuIdleTickSlot {
-                    initialized: true,
-                    last_wall_ticks: wall_ticks,
-                    last_active_ticks: active,
-                    idle_ticks: init_idle.max(12_000),
-                };
-                st.idle_ticks
-            } else {
-                let wall_delta = wall_ticks.saturating_sub(st.last_wall_ticks);
-                if wall_delta > 0 {
-                    let active_delta = active.saturating_sub(st.last_active_ticks);
-                    let idle_delta = wall_delta.saturating_sub(active_delta).min(u32::MAX as u64) as u32;
-                    st.idle_ticks = st.idle_ticks.saturating_add(idle_delta).max(12_000);
-                    st.last_wall_ticks = wall_ticks;
-                    st.last_active_ticks = active;
-                }
-                st.idle_ticks
-            }
-        } else {
-            12_000u32.saturating_add((wall_ticks.min(u32::MAX as u64)) as u32)
-        };
-        let ticks = [user, sys, idle, 0];
-        per_cpu.extend_from_slice(&ticks);
-        for i in 0..CPU_STATE_MAX {
-            total[i] = total[i].saturating_add(ticks[i]);
-        }
-    }
-    (ncpus as u32, per_cpu, total)
+    rxnu_mig_iokit::encode_live_per_cpu_load_words()
 }
 pub fn encode_mach_task_basic_info_bytes(task: &MachTaskContext) -> [u8; SIZEOF_MACH_TASK_BASIC_INFO] {
     let (vmas, res_pages, dfaults, cfaults) = {

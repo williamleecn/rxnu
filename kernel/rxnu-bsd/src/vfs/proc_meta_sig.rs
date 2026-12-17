@@ -1,6 +1,52 @@
+#![forbid(unsafe_code)]
+
 //! Process `proc_info` Queries, POSIX Signal Delivery, Process Group Queries, and Child Exit / Reaping Helpers for `RamFs`.
 
 use super::*;
+
+#[inline]
+pub(crate) fn is_protected_gui_daemon_comm(comm: &str) -> bool {
+    let base = comm.rsplit('/').next().unwrap_or(comm);
+    matches!(
+        base,
+        "configd"
+            | "WindowServer"
+            | "Recovery Springboard"
+            | "recoveryosd"
+            | "RecoveryOS Agent"
+            | "sysmond"
+            | "storagekitd"
+            | "opendirectoryd"
+            | "diskarbitrationd"
+    )
+}
+
+#[inline]
+fn resolve_effective_daemon_signal(comm: &str, signo: u32) -> Option<u32> {
+    if signo == 0 {
+        return None;
+    }
+    if crate::rootfs_overlay::is_gui_overlay_active() {
+        if is_protected_gui_daemon_comm(comm)
+            && matches!(
+                signo,
+                crate::signal::SIGTERM
+                    | crate::signal::SIGINT
+                    | crate::signal::SIGHUP
+                    | crate::signal::SIGKILL
+            )
+        {
+            return None;
+        }
+        return Some(signo);
+    }
+    if comm.rsplit('/').next().unwrap_or(comm) == "configd"
+        && matches!(signo, crate::signal::SIGTERM | crate::signal::SIGINT)
+    {
+        return Some(crate::signal::SIGKILL);
+    }
+    Some(signo)
+}
 
 impl RamFs {
     pub fn query_proc_info(
@@ -100,7 +146,7 @@ impl RamFs {
     }
 
     pub fn signal_pid(&self, target_pid: u32, signo: u32) -> BsdResult<()> {
-        let (sigs, task_opt, uid_val) = {
+        let (sigs, task_opt, uid_val, comm_arc) = {
             let g = self.proc_signals.lock();
             let Some(m) = g.get(&target_pid) else {
                 return Err(Errno::Esrch);
@@ -109,19 +155,21 @@ impl RamFs {
                 m.sigs.upgrade().ok_or(Errno::Esrch)?,
                 m.task.upgrade(),
                 m.uid.load(Ordering::Acquire),
+                Arc::clone(&m.comm),
             )
         };
-        if signo == 0 {
+        let comm_s = comm_arc.lock().clone();
+        let Some(eff_sig) = resolve_effective_daemon_signal(&comm_s, signo) else {
             return Ok(());
-        }
+        };
         if let Some(ref t) = task_opt {
             self.mach_exc
-                .maybe_deliver_signal_exception(t, target_pid, uid_val, signo);
-            if signo == crate::signal::SIGCONT || signo == crate::signal::SIGKILL {
+                .maybe_deliver_signal_exception(t, target_pid, uid_val, eff_sig);
+            if eff_sig == crate::signal::SIGCONT || eff_sig == crate::signal::SIGKILL {
                 t.set_suspended(false);
             }
         }
-        sigs.lock().post_signal(signo)?;
+        sigs.lock().post_signal(eff_sig)?;
         let watchers: Vec<Arc<KqueueInstance>> = {
             let mut wk = self.proc_kqueues.lock();
             wk.retain(|(_, w)| w.strong_count() > 0);
@@ -131,7 +179,7 @@ impl RamFs {
                 .collect()
         };
         for kq in watchers {
-            kq.notify_signal(signo);
+            kq.notify_signal(eff_sig);
         }
         Ok(())
     }
@@ -193,37 +241,59 @@ impl RamFs {
             u32,
             Arc<IrqSpinLock<SignalTable>>,
             Option<Arc<rxnu_mach::vm::MachTaskContext>>,
+            Arc<IrqSpinLock<String>>,
         )> = {
             let g = self.proc_signals.lock();
             g.iter()
                 .filter(|(&pid, m)| pid != 1 && m.pgid.load(Ordering::Acquire) == target_pgid)
-                .filter_map(|(&pid, m)| m.sigs.upgrade().map(|s| (pid, s, m.task.upgrade())))
+                .filter_map(|(&pid, m)| {
+                    m.sigs
+                        .upgrade()
+                        .map(|s| (pid, s, m.task.upgrade(), Arc::clone(&m.comm)))
+                })
                 .collect()
         };
         if targets.is_empty() {
             return if target_pgid == 1 { Ok(0) } else { Err(Errno::Esrch) };
         }
         if signo != 0 {
-            for (_, sigs, task_opt) in &targets {
-                if signo == crate::signal::SIGCONT || signo == crate::signal::SIGKILL {
+            let mut delivered: Vec<(u32, u32)> = Vec::with_capacity(targets.len());
+            for (tpid, sigs, task_opt, comm_arc) in &targets {
+                let comm_s = comm_arc.lock().clone();
+                let Some(eff_sig) = resolve_effective_daemon_signal(&comm_s, signo) else {
+                    continue;
+                };
+                if eff_sig == crate::signal::SIGCONT || eff_sig == crate::signal::SIGKILL {
                     if let Some(t) = task_opt {
                         t.set_suspended(false);
                     }
                 }
-                sigs.lock().post_signal(signo)?;
+                sigs.lock().post_signal(eff_sig)?;
+                delivered.push((*tpid, eff_sig));
             }
-            let watchers: Vec<Arc<KqueueInstance>> = {
+            if !delivered.is_empty() {
                 let mut wk = self.proc_kqueues.lock();
                 wk.retain(|(_, w)| w.strong_count() > 0);
-                wk.iter()
-                    .filter(|(owner, _)| {
-                        *owner == 0 || targets.iter().any(|(tpid, _, _)| *tpid == *owner)
-                    })
-                    .filter_map(|(_, w)| w.upgrade())
-                    .collect()
-            };
-            for kq in watchers {
-                kq.notify_signal(signo);
+                let watchers: Vec<(u32, Arc<KqueueInstance>)> = wk
+                    .iter()
+                    .filter_map(|(owner, w)| w.upgrade().map(|kq| (*owner, kq)))
+                    .collect();
+                drop(wk);
+                for (owner, kq) in watchers {
+                    if owner == 0 {
+                        let mut last_sig = 0u32;
+                        for &(_, eff_sig) in &delivered {
+                            if eff_sig != last_sig {
+                                kq.notify_signal(eff_sig);
+                                last_sig = eff_sig;
+                            }
+                        }
+                    } else if let Some(&(_, eff_sig)) =
+                        delivered.iter().find(|&&(tpid, _)| tpid == owner)
+                    {
+                        kq.notify_signal(eff_sig);
+                    }
+                }
             }
         }
         Ok(targets.len())

@@ -396,6 +396,10 @@ impl XnuSyscallRouter {
                         proc.vfs.signal_process_group((-raw_pid) as u32, sig)?;
                         Ok(0)
                     } else if raw_pid > 0 {
+                        if sig == crate::signal::SIGKILL {
+                            let c = proc.comm.lock().clone();
+                            rxnu_hal::kprintln!("  [sys_kill_9] pid={} ({}) -> target_pid={}", proc.pid, c, raw_pid);
+                        }
                         proc.vfs.signal_pid(raw_pid as u32, sig)?;
                         Ok(0)
                     } else {

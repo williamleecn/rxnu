@@ -4,6 +4,25 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LVI (`v55.0.0` GA, Milestones `M276–M280`) — 55th Major Release: 16-Stage macOS 26.7.3 Tahoe Complete Aqua Suite, 25/25 Darwin 25 CLIs & `< 800` / `< 900`-Line Modularity
+
+- **`M276` — `WebKit2` `RemoteLayerBackingStore` `ShareableBitmap` (`MIG 4817`/`4811`/`4903`) Colorful HTML5 + Inline SVG DOM Rasterization in `Web Browser.app`**:
+  - Completed `memory_entry` `MIG 4903` (`mach_memory_entry_get_page_counts`) alongside `MIG 4817`/`4811` zero-copy `ShareableBitmap` -> `CGImageRef` -> `CA::Render::Shmem`, restored `WebKitAcceleratedCompositingEnabled` for Darwin 25 `RemoteLayerTreeDrawingArea`, and delivered vibrant HTML5 + inline SVG DOM rasterization inside sandboxed `Web Browser.app` (`com.apple.RecoveryBrowser`, `software_bitmap_colorful_pixels >= 1,500`).
+- **`M277` — `configd -b` `0x7ff800b00a45` Shutdown Guard + Tahoe `16`-Stage Complete Aqua Desktop Suite (adding `macOS Update Assistant.app` and `Recovery Diagnose.app`) & `16/16` `exit_code == 0`**:
+  - Resolved Darwin 25 `/usr/libexec/configd -b` `CFArrayGetCount(NULL)` (`0x7ff800b00a45`) `SIGTERM` teardown fault and fenced unsolicited GUI `SYS_REBOOT` while allowing `/sbin/reboot`, expanding the unmodified `macOS 26.7.3` (`25G342` / Darwin `25.6.0`) `WindowServer` (`CompositorSW`, `gui/0`) pipeline on `AppleGOPFramebuffer@0` (`1280x800x32bpp`) to `16` stages (adding `macOS Update Assistant.app` and `Recovery Diagnose.app` via `nvram __RD_DIAGNOSTIC_UI=1`), with `16/16` `exit_code == 0` transitions.
+- **`M278` — Unified Live `>= 80% Idle` CPU Load Telemetry (`MIG 204`/`216`/`219`) in `Activity Monitor.app` & `top` + Zero-Churn `pbs` (`NSRunningFromLaunchd=1`)**:
+  - Unified stateful `1 kHz` `monotonic_ns()` per-CPU `CPU_STATE_*` tick delta accounting across `host_processor_info` (`MIG 204`) and `processor_set_statistics` (`MIG 216`/`219`) so both `Activity Monitor.app` and `/usr/bin/top` report real `>= 80% Idle` CPU telemetry, and injected `NSRunningFromLaunchd=1` into `/System/Library/CoreServices/pbs` (`0` `EXIT code=1` respawns, permanent `BlockedSysRestart` server-mode parking).
+- **`M279` — Darwin 25 `CoreSymbolication` (`TASK_FLAGS_INFO = 28`, `SparseVmCopySnapshot` `MIG 4813`/`4804`, `PROC_PIDREGIONPATHINFO*`, `MIG 4815`/`4816` & Cross-Task `MIG 3603`/`3612`), `25/25` CLI Matrix & `< 800`/`< 900`-Line Modularity**:
+  - Implemented `MIG 3405` `TASK_FLAGS_INFO = 28` (`TF_LP64 | TF_64B_DATA`), `SparseVmCopySnapshot` sparse `512 MiB` `MALLOC_NANO` remapping across `MIG 4813`/`4804`, live `TaskVmSpace` VMA + `dyld_shared_cache` `#336 proc_info` `PROC_PIDREGIONPATHINFO` (`8`/`22`/`23`), `VmProt::NONE` `max_protection = 0`, and cross-task `MIG 3603`/`3612` thread state to unlock clean 64-bit `CoreSymbolication` (`Load Address: 0x100010000`) and `/usr/bin/heap 1` (`RC=0`) alongside `25/25` `RC=0` CLIs (`zsh 5.9`, `ps`, `vm_stat`, `top`, `sysctl`, `df`, `mount`, `diskutil`, `uname`, `sw_vers`, `ifconfig`, `netstat`, `route`, `lsof`, `iostat`, `ioreg`, `hostinfo`, `vmmap`, `otool + nm`, `clang (C -> native Darwin Mach-O) + git + go`, `heap`, `clang++ (C++20 libc++.1.dylib -> Mach-O)`, `python3 (CPython 3.12.8 sqlite3 + tomllib)`, `go 1.23.6 + gofmt`, `nvram`), while reducing `>= 800`-line `kernel/**/src/**/*.rs` files to `0` (max `795` L at `kernel/rxnu-bsd/src/macos_cli_go_py.rs`) and `>= 900`-line workspace `.rs` files to `0` (max `897` L at `drivers/drv-iographics/src/hid_system.rs`).
+- **`M280` — Tahoe-Exclusive Focus, Live `16`-Stage `verify_macos26_gui.py --stages 16` Gate & 55th Major Release `v55.0.0` GA**:
+  - Consolidated all active target engineering and verification exclusively on `macOS 26.7.3` Tahoe (`25G342` / Darwin `25.6.0`),
+    passing the `16`-stage `scripts/verify_macos26_gui.py --stages 16`
+    Tahoe graphical, Loopback TCP/HTTP `200 OK`, and `25/25`
+    CLI pipeline (`871.35s`).
+  - Verified `0-ctl` `rxnu-kernel` (`8,283,280` B, `SHA-256 0257f220133d3946cfdcf4ecf380b9e4b97be33b12e949c8fbdcc24e5cbf0629`), `183` `rootfs_26` `RXNUOVL1` entries,
+    Tahoe-focused pure-intro `README.md` (`118` lines), `1,635` externalized
+    host tests, and `5/5` Tahoe engineering guardrails with default `<= 799` / `<= 899`-line `[G4]` enforcement (`v55.0.0` GA).
+
 ## Phase LV (`v54.0.0` GA, Milestones `M271–M275`) — 14-Stage macOS 26.7.3 Tahoe Complete Aqua Suite, 20/20 Darwin 25 CLIs & `< 850` / `< 950`-Line Modularity
 
 - **`M271` — Zero-Spin `sigsuspend_nocancel` (`0x7ff80093f8c4`) & `mach_msg_trap` Daemon Parking + Monotonic `CPU_STATE_IDLE` Telemetry**:

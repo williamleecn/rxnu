@@ -194,6 +194,7 @@
         "com.apple.WindowServer.plist",
         "com.apple.hidd.plist",
         "com.apple.powerd.plist",
+        "com.apple.recoverydiagnosed.plist",
         "com.apple.recoveryosd.plist",
         "com.apple.recoverylogd.plist",
         "com.apple.securityd.plist",

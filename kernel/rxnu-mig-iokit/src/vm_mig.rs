@@ -413,7 +413,13 @@ impl IokitMigServer {
         let anywhere = (flags & 0x0001) != 0;
         let overwrite = (flags & 0x4000) != 0;
 
-        let (out_page, cur_prot, max_prot_out) = if !copy {
+        // Sparse multi-MiB VM reservations (`MALLOC_NANO` 512 MiB, `STACK` 8 MiB, `dyld_shared_cache` 544 MiB)
+        // remapped by `Symbolication` (`VMUTaskMemoryCache`, `copy = FALSE`) or `CoreSymbolication` (`copy = TRUE`)
+        // use O(resident) sparse snapshot mapping rather than eager 131,072-page physical pinning.
+        const SPARSE_REMAP_SPAN_THRESHOLD: usize = 4 * 1024 * 1024;
+        let use_sparse_snapshot = copy || span > SPARSE_REMAP_SPAN_THRESHOLD;
+
+        let (out_page, cur_prot, max_prot_out) = if !use_sparse_snapshot {
             // Step A: export/pin live physical pages from `src_task` and drop `src_task.vm` lock
             // before locking `target.vm` (preventing self-deadlock when `Arc::ptr_eq(target, &src_task)`).
             let export_res = {
@@ -490,47 +496,25 @@ impl IokitMigServer {
                 (mapped_page, cur_prot, max_out)
             }
         } else {
-            let (src_prot, copied) = {
-                let mut svm = src_task.vm.lock();
-                let p = svm
-                    .query_vm_region(src_page)
-                    .filter(|&(vma_s, vma_sz, _)| {
-                        src_page >= vma_s && src_page < vma_s.saturating_add(vma_sz)
-                    })
-                    .map(|(_, _, pr)| pr)
-                    .ok_or(KernReturn::InvalidAddress)?;
-                let bytes = if p.is_none() {
-                    Vec::new()
-                } else {
-                    svm.read_user_bytes(src_page, span)?
-                };
-                (p, bytes)
-            };
+            let (src_prot, snapshot) = src_task
+                .vm
+                .lock()
+                .export_sparse_copy_snapshot(src_page, span)?;
             let (cur_prot, max_out) = compute_remap_protections(
                 src_prot,
-                true,
+                copy,
                 is_remap_new,
                 req_cur_raw,
                 req_max_raw,
             )?;
-            let mapped_page = {
-                let mut tvm = target.vm.lock();
-                let va = tvm.map_mach_vm_anonymous_lazy(
-                    dst_page_hint,
-                    anywhere,
-                    overwrite,
-                    span,
-                    mask,
-                    rxnu_mach::vm::VmProt::RW,
-                )?;
-                if !copied.is_empty() {
-                    let _ = tvm.write_user_bytes(va, &copied);
-                }
-                if cur_prot != rxnu_mach::vm::VmProt::RW {
-                    let _ = tvm.mprotect_region(va, span, cur_prot);
-                }
-                va
-            };
+            let mapped_page = target.vm.lock().import_sparse_copy_snapshot(
+                dst_page_hint,
+                anywhere,
+                overwrite,
+                mask,
+                cur_prot,
+                snapshot,
+            )?;
             (mapped_page, cur_prot, max_out)
         };
 

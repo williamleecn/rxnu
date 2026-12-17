@@ -117,6 +117,7 @@ impl XnuSyscallRouter {
             }
             XnuSyscall::UnixBsd(SYS_TERMINATE_WITH_PAYLOAD) => {
                 stats.bsd_syscalls += 1;
+                self.log_abort_with_payload(proc, true, frame);
                 match proc.vfs.os_reason.handle_sys_terminate_with_payload(proc, frame) {
                     Ok(v) => SyscallAction::ReturnToUser(v),
                     Err(e) => SyscallAction::ReturnBsdError(e.code()),
