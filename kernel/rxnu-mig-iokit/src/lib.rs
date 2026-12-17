@@ -67,6 +67,7 @@ pub mod vm_memory_entry_mig;
 pub mod vm_mig;
 mod vm_read_query_mig;
 pub mod voucher_mig;
+pub mod zone_memory_mig;
 
 pub use consts::*;
 pub use exc_mig::mach_exc_ports_ops_count;

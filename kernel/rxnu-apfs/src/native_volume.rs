@@ -18,7 +18,7 @@ use crate::block_cache::StreamingBlockCache;
 use crate::consts::*;
 use crate::hash::{drec_mode_from_incompat, rd_u16, rd_u32, rd_u64, verify_obj_checksum};
 use crate::native_btree::{omap_lookup, parse_omap_header, ChildAddressing};
-use crate::native_fs_records::{pack_jkey_hdr, trim_nul_utf8, FsFileExtent};
+use crate::native_fs_records::{pack_jkey_hdr, trim_nul_utf8, FsFileExtent, FsInodeVal};
 use crate::native_spaceman::{
     format_native_apfs_container, is_native_apfs_block0, scan_latest_checkpoint, CheckpointState,
     NativeSpaceman, NxSuperblock,
@@ -295,6 +295,9 @@ pub struct NativeApfsVolume {
     pub(crate) extent_cache: BTreeMap<u64, Arc<[FsFileExtent]>>,
     pub(crate) path_cache: BTreeMap<(bool, String), Option<(String, ApfsNodeInfo)>>,
     pub(crate) dir_cache: BTreeMap<u64, Arc<[ApfsDirEntry]>>,
+    pub(crate) omap_cache: BTreeMap<u64, u64>,
+    pub(crate) dentry_cache: BTreeMap<(u64, String), crate::native_volume_cache::CachedDentry>,
+    pub(crate) inode_cache: BTreeMap<u64, FsInodeVal>,
 }
 
 impl NativeApfsVolume {
@@ -381,6 +384,9 @@ impl NativeApfsVolume {
             extent_cache: BTreeMap::new(),
             path_cache: BTreeMap::new(),
             dir_cache: BTreeMap::new(),
+            omap_cache: BTreeMap::new(),
+            dentry_cache: BTreeMap::new(),
+            inode_cache: BTreeMap::new(),
         })
     }
 
@@ -464,6 +470,9 @@ impl NativeApfsVolume {
         self.extent_cache.clear();
         self.path_cache.clear();
         self.dir_cache.clear();
+        self.omap_cache.clear();
+        self.dentry_cache.clear();
+        self.inode_cache.clear();
     }
 
     #[inline]

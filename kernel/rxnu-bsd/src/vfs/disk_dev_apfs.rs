@@ -1,9 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! Phase LIII (`M261`, `v52.0.0`) — Dual-OS Apple `IOStorageFamily` + `AppleAPFS` `IORegistry`
-//! Hierarchy Builder (`IOGUIDPartitionScheme`, Data APFS `disk1s1 -> disk3 -> disk3s1`,
-//! Boot System APFS `disk0s2 -> disk4 -> disk4s1` on macOS 26.7.3 Tahoe, HFS+ `disk0s2` on
-//! macOS 15.2 Sequoia, and PCIe `virtio-blk` `disk2 -> disk2s1`).
+//! Phase LIII (`M261`, `v52.0.0`) & Phase LIV (`M266`, `v53.0.0`) — Dual-OS Apple
+//! `IOStorageFamily` + `AppleAPFS` `IORegistry` Hierarchy Builder (`IOGUIDPartitionScheme`,
+//! Data APFS `disk1s1 -> disk3 -> disk3s1`, Boot System APFS `disk0s2 -> disk4 -> disk4s1`
+//! on macOS 26.7.3 Tahoe, HFS+ `disk0s2` on macOS 15.2 Sequoia, `AppleAPFSUserClient` on
+//! `AppleAPFSContainer`, and PCIe `virtio-blk` `disk2 -> disk2s1`).
+
+#[path = "apfs_user_client.rs"]
+pub mod apfs_user_client;
+pub use apfs_user_client::{AppleApfsContainerService, AppleApfsUserClient};
 
 use super::disk_consts::*;
 use alloc::{sync::Arc, vec, vec::Vec};
@@ -36,6 +41,21 @@ fn new_storage_class_entry(
         supers,
     });
     let entry = RegistryEntry::with_service(node_name, bundle_id, svc);
+    for (k, v) in props.into_entries() {
+        entry.set_property(&k, v);
+    }
+    entry
+}
+
+fn new_apfs_container_entry(
+    svc: Arc<AppleApfsContainerService>,
+    props: PropMap,
+) -> Arc<RegistryEntry> {
+    let entry = RegistryEntry::with_service(
+        "AppleAPFSContainer",
+        "com.apple.filesystems.apfs",
+        svc,
+    );
     for (k, v) in props.into_entries() {
         entry.set_property(&k, v);
     }
@@ -80,6 +100,7 @@ fn build_iomedia_props(
     p.insert("UUID", OsValue::string(uuid));
     if apfs_data_role {
         p.insert("FullName", OsValue::string("Macintosh HD - Data"));
+        p.insert("Volume Name", OsValue::string("Macintosh HD - Data"));
         p.insert("Role", OsValue::Array(vec![OsValue::string("Data")]));
         p.insert("VolGroupUUID", OsValue::string(UUID_STR_RXNU_APFS_VOLGROUP));
     }
@@ -173,11 +194,13 @@ fn attach_synthesized_apfs_container(store_media: &Arc<RegistryEntry>, p1_bytes:
         "DesignatedPhysicalStore",
         OsValue::string("52584E55-D150-4000-8000-000000000102"),
     );
-    let apfs_container = new_storage_class_entry(
-        "AppleAPFSContainer",
-        "AppleAPFSContainer",
-        SUPERS_IOSTORAGE,
-        "com.apple.filesystems.apfs",
+    let apfs_container = new_apfs_container_entry(
+        AppleApfsContainerService::new_data_volume(
+            p1_bytes,
+            "disk3",
+            "disk3s1",
+            UUID_STR_RXNU_APFS_VOLGROUP,
+        ),
         container_props,
     );
     RegistryEntry::attach_child(&apfs_media, Arc::clone(&apfs_container));
@@ -265,11 +288,13 @@ fn attach_synthesized_boot_apfs_container(store_media: &Arc<RegistryEntry>, p0_b
         "DesignatedPhysicalStore",
         OsValue::string(UUID_STR_RXNU_DISK0S2_STORE),
     );
-    let apfs_container = new_storage_class_entry(
-        "AppleAPFSContainer",
-        "AppleAPFSContainer",
-        SUPERS_IOSTORAGE,
-        "com.apple.filesystems.apfs",
+    let apfs_container = new_apfs_container_entry(
+        AppleApfsContainerService::new_boot_system(
+            p0_bytes,
+            "disk4",
+            "disk4s1",
+            UUID_STR_RXNU_BOOT_APFS_VOL,
+        ),
         container_props,
     );
     RegistryEntry::attach_child(&apfs_media, Arc::clone(&apfs_container));
@@ -290,6 +315,7 @@ fn attach_synthesized_boot_apfs_container(store_media: &Arc<RegistryEntry>, p0_b
         false,
     );
     vol_props.insert("FullName", OsValue::string("macOS Base System"));
+    vol_props.insert("Volume Name", OsValue::string("macOS Base System"));
     vol_props.insert("Role", OsValue::Array(vec![OsValue::string("System")]));
     vol_props.insert("VolGroupUUID", OsValue::string(UUID_STR_RXNU_BOOT_APFS_VOL));
     vol_props.insert("Virtual", OsValue::Bool(true));
@@ -356,6 +382,8 @@ fn attach_single_disk_chain_with_bus(
     stats.insert("Bytes (Write)", OsValue::u64(0));
     stats.insert("Operations (Read)", OsValue::u64(1024));
     stats.insert("Operations (Write)", OsValue::u64(0));
+    stats.insert("Latency Time (Read)", OsValue::u64(0));
+    stats.insert("Latency Time (Write)", OsValue::u64(0));
     let mut drv_props = PropMap::new();
     drv_props.insert("Statistics", stats.into_os_value());
     drv_props.insert("CFBundleIdentifier", OsValue::string("com.apple.iokit.IOStorageFamily"));

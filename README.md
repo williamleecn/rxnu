@@ -115,9 +115,9 @@ BASESYSTEM_HFS_IMG=../macos15_base/BaseSystem_15.2_rxnu.img \
 BASESYSTEM_HFS_IMG=../macos26_base/BaseSystem_26.7.3_rxnu.img \
     ./scripts/run_qemu_v6_launchd.sh --interactive
 
-# Automated 10-stage Graphical Aqua desktop & loopback HTTP suites (15.2 & 26.7.3):
+# Automated Graphical Aqua desktop & loopback HTTP suites (15.2 10-stage & 26.7.3 12-stage):
 python3 scripts/verify_graphical_recoveryos.py --stages 10
-python3 scripts/verify_macos26_gui.py --stages 10
+python3 scripts/verify_macos26_gui.py --stages 12
 ```
 
 ### 3. Workspace Host Test Suite

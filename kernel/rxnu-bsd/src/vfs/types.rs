@@ -78,11 +78,20 @@ pub struct NativeApfsPageSource {
     pub(super) vol: Arc<IrqSpinLock<NativeApfsVolume>>,
     pub(super) oid: u64,
     size_bytes: u64,
+    immutable_root: bool,
+    last_window: IrqSpinLock<Option<(u64, Arc<[u8]>)>>,
 }
 
 impl NativeApfsPageSource {
     pub fn new(vol: Arc<IrqSpinLock<NativeApfsVolume>>, oid: u64, size_bytes: u64) -> Arc<Self> {
-        Self::new_with_cache_id(vol, oid, size_bytes, alloc_file_page_cache_id())
+        Arc::new(Self {
+            cache_id: alloc_file_page_cache_id(),
+            vol,
+            oid,
+            size_bytes,
+            immutable_root: false,
+            last_window: IrqSpinLock::new(None),
+        })
     }
 
     pub fn new_with_cache_id(
@@ -96,6 +105,8 @@ impl NativeApfsPageSource {
             vol,
             oid,
             size_bytes,
+            immutable_root: true,
+            last_window: IrqSpinLock::new(None),
         })
     }
 
@@ -114,6 +125,56 @@ impl FilePageSource for NativeApfsPageSource {
     }
 
     fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
+        if dst.is_empty() || file_offset >= self.size_bytes {
+            return Ok(0);
+        }
+        if self.immutable_root {
+            let want = dst.len().min((self.size_bytes - file_offset) as usize);
+            let cached_win = self.last_window.lock().clone();
+            if let Some((win_base, win_bytes)) = cached_win {
+                if file_offset >= win_base {
+                    let rel = (file_offset - win_base) as usize;
+                    if rel < win_bytes.len() && win_bytes.len() - rel >= want {
+                        dst[..want].copy_from_slice(&win_bytes[rel..rel + want]);
+                        return Ok(want);
+                    }
+                }
+            }
+            let mut vg = self.vol.lock();
+            if let Some((win_base, win_bytes)) = vg
+                .read_compressed_window_by_oid(self.oid, file_offset)
+                .map_err(|_| KernReturn::Failure)?
+            {
+                if win_bytes.is_empty() || file_offset < win_base {
+                    return Ok(0);
+                }
+                let rel = (file_offset - win_base) as usize;
+                if rel >= win_bytes.len() {
+                    return Ok(0);
+                }
+                let avail = win_bytes.len() - rel;
+                if avail >= want {
+                    dst[..want].copy_from_slice(&win_bytes[rel..rel + want]);
+                    drop(vg);
+                    *self.last_window.lock() = Some((win_base, win_bytes));
+                    return Ok(want);
+                }
+                dst[..avail].copy_from_slice(&win_bytes[rel..rel + avail]);
+                let tail = vg
+                    .read_file_range_by_oid(
+                        self.oid,
+                        file_offset + avail as u64,
+                        &mut dst[avail..want],
+                    )
+                    .map_err(|_| KernReturn::Failure)?;
+                drop(vg);
+                *self.last_window.lock() = Some((win_base, win_bytes));
+                return Ok(avail + tail);
+            }
+            return vg
+                .read_file_range_by_oid(self.oid, file_offset, dst)
+                .map_err(|_| KernReturn::Failure);
+        }
         self.vol
             .lock()
             .read_file_range_by_oid(self.oid, file_offset, dst)

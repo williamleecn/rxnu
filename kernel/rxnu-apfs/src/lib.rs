@@ -40,6 +40,7 @@ pub mod native_fs_records;
 mod native_fs_records_ext;
 pub mod native_spaceman;
 pub mod native_volume;
+mod native_volume_cache;
 mod native_volume_read;
 mod streaming_builder;
 

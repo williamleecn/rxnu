@@ -7,6 +7,7 @@
 //!
 //! 100% Safe Rust (`#![forbid(unsafe_code)]`), `#![no_std]` + `alloc`.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
@@ -253,21 +254,26 @@ pub fn parse_omap_header(
     cache: &mut StreamingBlockCache,
     omap_pbn: u64,
 ) -> Result<OmapHeader, ApfsError> {
-    let blk = cache.read_block(omap_pbn)?;
-    verify_obj_checksum(blk, omap_pbn)?;
-    let o_type = rd_u32(blk, 0x18)?;
+    let (blk, verified) = cache.read_block_arc(omap_pbn)?;
+    if !verified {
+        verify_obj_checksum(&blk, omap_pbn)?;
+    }
+    let o_type = rd_u32(&blk, 0x18)?;
     if (o_type & OBJECT_TYPE_MASK) != OBJ_TYPE_OMAP {
         return Err(ApfsError::CorruptBTree);
     }
+    if !verified {
+        cache.mark_verified(omap_pbn);
+    }
     Ok(OmapHeader {
         pbn: omap_pbn,
-        flags: rd_u32(blk, 0x20)?,
-        snap_count: rd_u32(blk, 0x24)?,
-        tree_type: rd_u32(blk, 0x28)?,
-        snapshot_tree_type: rd_u32(blk, 0x2C)?,
-        tree_oid: rd_u64(blk, 0x30)?,
-        snapshot_tree_oid: rd_u64(blk, 0x38)?,
-        most_recent_snap: rd_u64(blk, 0x40)?,
+        flags: rd_u32(&blk, 0x20)?,
+        snap_count: rd_u32(&blk, 0x24)?,
+        tree_type: rd_u32(&blk, 0x28)?,
+        snapshot_tree_type: rd_u32(&blk, 0x2C)?,
+        tree_oid: rd_u64(&blk, 0x30)?,
+        snapshot_tree_oid: rd_u64(&blk, 0x38)?,
+        most_recent_snap: rd_u64(&blk, 0x40)?,
     })
 }
 
@@ -283,8 +289,11 @@ pub fn omap_lookup(
     let mut fixed_v = 16usize;
 
     for _depth in 0..16 {
-        let blk = cache.read_block_owned(cur_pbn)?;
-        let node = NativeBTreeNode::parse(&blk, cur_pbn, true)?;
+        let (blk, verified) = cache.read_block_arc(cur_pbn)?;
+        let node = NativeBTreeNode::parse(&blk, cur_pbn, !verified)?;
+        if !verified {
+            cache.mark_verified(cur_pbn);
+        }
         if let Some(info) = node.info {
             if info.bt_key_size != 0 {
                 fixed_k = info.bt_key_size as usize;
@@ -379,8 +388,11 @@ fn collect_omap_subtree(
         return Err(ApfsError::CorruptBTree);
     }
     out_node_pbns.push(pbn);
-    let blk = cache.read_block_owned(pbn)?;
-    let node = NativeBTreeNode::parse(&blk, pbn, true)?;
+    let (blk, verified) = cache.read_block_arc(pbn)?;
+    let node = NativeBTreeNode::parse(&blk, pbn, !verified)?;
+    if !verified {
+        cache.mark_verified(pbn);
+    }
     if let Some(info) = node.info {
         if info.bt_key_size != 0 {
             fixed_k = info.bt_key_size as usize;
@@ -455,7 +467,23 @@ pub fn btree_scan_range<F>(
 where
     F: Fn(&[u8]) -> Ordering,
 {
-    btree_scan_node(cache, root_pbn, addr, 0, 0, 0, key_cmp, out)
+    btree_scan_range_cached(cache, root_pbn, addr, None, key_cmp, out)
+}
+
+/// Stream all `(key, val)` leaf entries satisfying `key_cmp(k) == Ordering::Equal`,
+/// memoizing virtual `oid -> pbn` resolutions in `omap_cache` when provided.
+pub fn btree_scan_range_cached<F>(
+    cache: &mut StreamingBlockCache,
+    root_pbn: u64,
+    addr: ChildAddressing,
+    mut omap_cache: Option<&mut BTreeMap<u64, u64>>,
+    key_cmp: &F,
+    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<(), ApfsError>
+where
+    F: Fn(&[u8]) -> Ordering,
+{
+    btree_scan_node(cache, root_pbn, addr, &mut omap_cache, 0, 0, 0, key_cmp, out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -463,6 +491,7 @@ fn btree_scan_node<F>(
     cache: &mut StreamingBlockCache,
     pbn: u64,
     addr: ChildAddressing,
+    omap_cache: &mut Option<&mut BTreeMap<u64, u64>>,
     mut fixed_k: usize,
     mut fixed_v: usize,
     depth: usize,
@@ -475,8 +504,11 @@ where
     if depth >= 16 {
         return Err(ApfsError::CorruptBTree);
     }
-    let blk = cache.read_block_owned(pbn)?;
-    let node = NativeBTreeNode::parse(&blk, pbn, true)?;
+    let (blk, verified) = cache.read_block_arc(pbn)?;
+    let node = NativeBTreeNode::parse(&blk, pbn, !verified)?;
+    if !verified {
+        cache.mark_verified(pbn);
+    }
     if let Some(info) = node.info {
         fixed_k = info.bt_key_size as usize;
         fixed_v = info.bt_val_size as usize;
@@ -545,14 +577,30 @@ where
             ChildAddressing::Virtual {
                 omap_tree_pbn,
                 max_xid,
-            } => omap_lookup(cache, omap_tree_pbn, cid, max_xid)?
-                .ok_or(ApfsError::CorruptBTree)?
-                .paddr,
+            } => {
+                if let Some(hit_pbn) = omap_cache.as_deref().and_then(|m| m.get(&cid).copied()) {
+                    hit_pbn
+                } else {
+                    let paddr = omap_lookup(cache, omap_tree_pbn, cid, max_xid)?
+                        .ok_or(ApfsError::CorruptBTree)?
+                        .paddr;
+                    if let Some(m) = omap_cache.as_deref_mut() {
+                        if m.len() >= OMAP_CACHE_CAPACITY && !m.contains_key(&cid) {
+                            if let Some(&first) = m.keys().next() {
+                                m.remove(&first);
+                            }
+                        }
+                        m.insert(cid, paddr);
+                    }
+                    paddr
+                }
+            }
         };
         btree_scan_node(
             cache,
             child_pbn,
             addr,
+            omap_cache,
             fixed_k,
             fixed_v,
             depth + 1,
@@ -589,8 +637,11 @@ fn btree_collect_all_node(
         return Err(ApfsError::CorruptBTree);
     }
     out_node_pbns.push(pbn);
-    let blk = cache.read_block_owned(pbn)?;
-    let node = NativeBTreeNode::parse(&blk, pbn, true)?;
+    let (blk, verified) = cache.read_block_arc(pbn)?;
+    let node = NativeBTreeNode::parse(&blk, pbn, !verified)?;
+    if !verified {
+        cache.mark_verified(pbn);
+    }
     if let Some(info) = node.info {
         fixed_k = info.bt_key_size as usize;
         fixed_v = info.bt_val_size as usize;

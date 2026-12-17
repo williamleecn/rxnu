@@ -678,6 +678,11 @@ fn entry_matches_dict(node: &RegistryEntry, matching: &OsValue) -> bool {
 
     for (k, v) in criteria {
         match k.as_str() {
+            "IORegistryEntryID" => {
+                if v.as_u64() != Some(node.entry_id()) {
+                    return false;
+                }
+            }
             "IOProviderClass" | "IOClass" => {
                 let Some(target_cls) = v.as_str() else {
                     return false;

@@ -4,7 +4,7 @@
 //! `MIG 419` `host_processor_sets`, `MIG 420` `host_processor_set_priv`, `MIG 4000` `processor_set_statistics`,
 //! `MIG 4004/4005` `processor_set_tasks`, `MIG 4006` `processor_set_threads`, `MIG 4009` `processor_set_info`,
 //! `MIG 4008/4010` `processor_set_tasks_with_flavor`) powering unmodified Apple `/usr/bin/hostinfo`,
-//! `/usr/bin/vm_stat`, `/usr/bin/top`, and `libsystem_info.dylib`.
+//! `/usr/bin/vm_stat`, `/usr/bin/memory_pressure`, `/usr/bin/top`, and `libsystem_info.dylib`.
 
 use super::*;
 
@@ -202,7 +202,8 @@ impl IokitMigServer {
                     populate_host_statistics_32(flavor, req_cnt, ncpus, &mut words)?;
                 }
                 4 => {
-                    // `HOST_VM_INFO64` (`struct vm_statistics64`, 160 bytes = 40 `u32` words!)
+                    // `HOST_VM_INFO64` (`struct vm_statistics64`: 40 `u32` words on Darwin 24,
+                    // widened to 62 `u32` words = 248 bytes for Darwin 25 `/usr/bin/memory_pressure`).
                     let (
                         free_p,
                         active_p,
@@ -219,7 +220,7 @@ impl IokitMigServer {
                         lkp,
                         hits,
                     ) = snapshot_live_vm_counts();
-                    let mut vm64 = [0u8; 160];
+                    let mut vm64 = [0u8; 248];
                     vm64[0..4].copy_from_slice(&free_p.to_le_bytes());
                     vm64[4..8].copy_from_slice(&active_p.to_le_bytes());
                     vm64[8..12].copy_from_slice(&inactive_p.to_le_bytes());
@@ -234,12 +235,12 @@ impl IokitMigServer {
                     vm64[92..96].copy_from_slice(&spec_p.to_le_bytes());
                     vm64[136..140].copy_from_slice(&ext_p.to_le_bytes());
                     vm64[140..144].copy_from_slice(&int_p.to_le_bytes());
-                    let mut w40 = [0u32; 40];
+                    let mut w62 = [0u32; 62];
                     for (i, ch) in vm64.chunks_exact(4).enumerate() {
-                        w40[i] = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                        w62[i] = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
                     }
-                    let n = req_cnt.min(40);
-                    words[..n].copy_from_slice(&w40[..n]);
+                    let n = req_cnt.min(62);
+                    words[..n].copy_from_slice(&w62[..n]);
                     words.truncate(n);
                 }
                 5 => {

@@ -8,7 +8,7 @@
 //! `VfsStatInfo` and negative `ENOENT` fast-paths (`dyld-1387.2` shared-cache probe storm guard).
 
 use super::*;
-use rxnu_apfs::{ApfsError, ApfsNodeKind};
+use rxnu_apfs::{ApfsError, ApfsNodeInfo, ApfsNodeKind};
 use rxnu_hal::sync::IrqSpinLock;
 
 const APFS_ROOT_METADATA_CACHE_BLOCKS: usize = 2_048;
@@ -45,6 +45,34 @@ fn is_whiteout_path_apfs(whiteouts: &alloc::collections::BTreeSet<String>, path:
         }
     }
     false
+}
+
+fn build_apfs_vfs_entry(
+    apfs: &Arc<MountedApfsRoot>,
+    canon: &str,
+    info: &ApfsNodeInfo,
+) -> VfsEntry {
+    match &info.kind {
+        ApfsNodeKind::Directory => VfsEntry::Directory(String::from(canon)),
+        ApfsNodeKind::Symlink { target } => VfsEntry::Symlink {
+            path: String::from(canon),
+            target: target.clone(),
+        },
+        ApfsNodeKind::RegularFile { .. } => {
+            let cid = apfs.cache_id_for_oid(info.oid);
+            let src: Arc<dyn FilePageSource> = NativeApfsPageSource::new_with_cache_id(
+                Arc::clone(&apfs.vol),
+                info.oid,
+                info.size,
+                cid,
+            );
+            VfsEntry::StreamingApfsFile {
+                path: String::from(canon),
+                source: src,
+                mode: info.mode,
+            }
+        }
+    }
 }
 
 #[inline]
@@ -295,28 +323,65 @@ impl RamFs {
             }
         }
 
-        let lookup_res = {
+        let parent_for_miss = match path.rfind('/') {
+            Some(0) | None => "/",
+            Some(idx) => &path[..idx],
+        };
+        let cached_parent_dir: Option<bool> = if parent_for_miss == "/" {
+            Some(true)
+        } else {
+            crate::dylib_cache::lookup_cached_hfs_stat(vol_key, parent_for_miss)
+                .map(|pst| (pst.mode & 0o170000) == 0o040000)
+        };
+
+        let (lookup_res, fresh_parent_info) = {
             let mut vg = apfs.vol.lock();
             match vg.lookup_path(path, follow_leaf) {
-                Ok(v) => Ok(v),
+                Ok(v) => (Ok(v), None),
                 Err(ApfsError::NotFound) => {
-                    let parent = match path.rfind('/') {
-                        Some(0) | None => "/",
-                        Some(idx) => &path[..idx],
+                    let mut seeded_parent: Option<ApfsNodeInfo> = None;
+                    let parent_is_direct_dir = match cached_parent_dir {
+                        Some(is_dir) => is_dir,
+                        None => match vg.lookup_path(parent_for_miss, false) {
+                            Ok((cp, pi)) if cp == parent_for_miss => {
+                                let is_dir = matches!(pi.kind, ApfsNodeKind::Directory);
+                                seeded_parent = Some(pi);
+                                is_dir
+                            }
+                            _ => false,
+                        },
                     };
-                    let parent_is_direct_dir = parent == "/"
-                        || matches!(
-                            vg.lookup_path(parent, false),
-                            Ok((ref cp, ref pi))
-                                if cp == parent && matches!(pi.kind, ApfsNodeKind::Directory)
-                        );
                     let leaf_absent = !follow_leaf
+                        || !parent_is_direct_dir
                         || matches!(vg.lookup_path(path, false), Err(ApfsError::NotFound));
-                    Err((ApfsError::NotFound, parent_is_direct_dir && leaf_absent))
+                    (
+                        Err((ApfsError::NotFound, parent_is_direct_dir && leaf_absent)),
+                        seeded_parent,
+                    )
                 }
-                Err(e) => Err((e, false)),
+                Err(e) => (Err((e, false)), None),
             }
         };
+
+        if let Some(pinfo) = fresh_parent_info {
+            if !parent_for_miss.starts_with("/private/")
+                && !parent_for_miss.starts_with("/dev/")
+                && !is_whiteout_path_apfs(whiteouts, parent_for_miss)
+                && !has_ramfs_overlay_or_symlink_prefix(map, parent_for_miss)
+            {
+                record_apfs_oid_path(apfs.volume_cache_ns, pinfo.oid, parent_for_miss);
+                crate::dylib_cache::insert_cached_hfs_stat(
+                    vol_key,
+                    parent_for_miss,
+                    VfsStatInfo {
+                        mode: pinfo.mode,
+                        ino: pinfo.oid,
+                        size: pinfo.size,
+                        mtime_sec: pinfo.mtime_unix,
+                    },
+                );
+            }
+        }
 
         match lookup_res {
             Ok((canon, info)) => {
@@ -336,6 +401,10 @@ impl RamFs {
                             mtime_sec: info.mtime_unix,
                         },
                     );
+                    if canon == path || !matches!(info.kind, ApfsNodeKind::Symlink { .. }) {
+                        let built = build_apfs_vfs_entry(apfs, &canon, &info);
+                        crate::dylib_cache::insert_cached_hfs_entry(vol_key, &canon, &built);
+                    }
                     if canon != path {
                         crate::dylib_cache::insert_cached_hfs_resolved_hit(
                             vol_key,
@@ -403,27 +472,7 @@ impl RamFs {
                 },
             );
         }
-        let built = match info.kind {
-            ApfsNodeKind::Directory => VfsEntry::Directory(canon.clone()),
-            ApfsNodeKind::Symlink { target } => VfsEntry::Symlink {
-                path: canon.clone(),
-                target,
-            },
-            ApfsNodeKind::RegularFile { .. } => {
-                let cid = apfs.cache_id_for_oid(info.oid);
-                let src: Arc<dyn FilePageSource> = NativeApfsPageSource::new_with_cache_id(
-                    Arc::clone(&apfs.vol),
-                    info.oid,
-                    info.size,
-                    cid,
-                );
-                VfsEntry::StreamingApfsFile {
-                    path: canon.clone(),
-                    source: src,
-                    mode: info.mode,
-                }
-            }
-        };
+        let built = build_apfs_vfs_entry(&apfs, &canon, &info);
         if canon == norm_path {
             crate::dylib_cache::insert_cached_hfs_entry(vol_key, norm_path, &built);
         }

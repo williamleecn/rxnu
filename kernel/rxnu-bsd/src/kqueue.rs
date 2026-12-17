@@ -72,6 +72,7 @@ struct Knote {
     pty_eof: bool,
     triggered: bool,
     enabled: bool,
+    defer_delete: bool,
 }
 
 #[inline]
@@ -174,7 +175,7 @@ impl KqueueInstance {
             if !kn.enabled {
                 return false;
             }
-            if kn.triggered {
+            if kn.triggered || kn.defer_delete {
                 return true;
             }
             match kn.filter {
@@ -203,6 +204,9 @@ impl KqueueInstance {
         let mut g = self.notes.lock();
         for (_, kn) in g.range_mut((filter, ident, 0)..=(filter, ident, u64::MAX)) {
             kn.enabled = enabled;
+            if enabled && kn.defer_delete {
+                kn.triggered = true;
+            }
         }
     }
 
@@ -290,6 +294,23 @@ impl KqueueInstance {
                 };
 
                 if (ch.flags & EV_DELETE) != 0 {
+                    const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+                    if (ch.flags & EV_ENABLE) == 0 {
+                        if let Some(kn) = g.get_mut(&key) {
+                            if (kn.flags & EV_DISPATCH2) == EV_DISPATCH2 && !kn.enabled {
+                                kn.defer_delete = true;
+                                push_error_if_room(
+                                    &mut ready,
+                                    &ch,
+                                    ch.flags | EV_ERROR,
+                                    ch.fflags,
+                                    Errno::Einprogress.code() as i64,
+                                    max_events,
+                                );
+                                continue;
+                            }
+                        }
+                    }
                     let removed = g.remove(&key);
                     if removed.is_none()
                         && matches!(ch.filter, EVFILT_WORKLOOP | EVFILT_VNODE)
@@ -348,6 +369,7 @@ impl KqueueInstance {
                         pty_eof: false,
                         triggered: timer_immediate,
                         enabled: (ch.flags & EV_DISABLE) == 0,
+                        defer_delete: false,
                     });
                     let prev_wl_sync = kqueue_workloop::preserved_workloop_sync_bits(
                         &ch,
@@ -355,6 +377,7 @@ impl KqueueInstance {
                         wl_state_verified_unchanged,
                         batch_owner_confirmed_other,
                     );
+                    entry.defer_delete = false;
                     entry.flags = eff_flags;
                     entry.qos = ch.qos;
                     entry.udata = ch.udata;
@@ -395,25 +418,30 @@ impl KqueueInstance {
                 } else if (ch.flags & EV_ENABLE) != 0 {
                     if let Some(kn) = g.get_mut(&key) {
                         kn.enabled = true;
-                        if ch.qos != 0 {
-                            kn.qos = ch.qos;
-                        }
-                        if ch.udata != 0 {
-                            kn.udata = ch.udata;
-                        }
-                        if ch.fflags != 0 {
-                            kn.watch_fflags = ch.fflags & !NOTE_TRIGGER;
-                        }
-                        if ch.ext != [0; 4] {
-                            kn.ext = ch.ext;
-                        }
-                        if ch.filter == EVFILT_TIMER && ch.data != 0 {
-                            let eff_ff =
-                                if ch.fflags != 0 { ch.fflags } else { kn.watch_fflags };
-                            let (p_ns, d_ns) = compute_timer_schedule_ns(ch.data, eff_ff, now_ns);
-                            kn.timer_period_ns = p_ns;
-                            kn.timer_deadline_ns = d_ns;
-                            kn.triggered = now_ns >= d_ns;
+                        if kn.defer_delete {
+                            kn.triggered = true;
+                        } else {
+                            if ch.qos != 0 {
+                                kn.qos = ch.qos;
+                            }
+                            if ch.udata != 0 && (kn.flags & EV_UDATA_SPECIFIC) == 0 {
+                                kn.udata = ch.udata;
+                            }
+                            if ch.fflags != 0 {
+                                kn.watch_fflags = ch.fflags & !NOTE_TRIGGER;
+                            }
+                            if ch.ext != [0; 4] {
+                                kn.ext = ch.ext;
+                            }
+                            if ch.filter == EVFILT_TIMER && ch.data != 0 {
+                                let eff_ff =
+                                    if ch.fflags != 0 { ch.fflags } else { kn.watch_fflags };
+                                let (p_ns, d_ns) =
+                                    compute_timer_schedule_ns(ch.data, eff_ff, now_ns);
+                                kn.timer_period_ns = p_ns;
+                                kn.timer_deadline_ns = d_ns;
+                                kn.triggered = now_ns >= d_ns;
+                            }
                         }
                     }
                 }

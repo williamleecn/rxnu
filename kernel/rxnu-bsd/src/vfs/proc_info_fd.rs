@@ -1,10 +1,13 @@
 //! Stage M43 (`v7.3.0`) — `#336 proc_info` Process & File Descriptor Introspection Engine
 //! (`PROC_PIDLISTFDS`, `PROC_PIDVNODEPATHINFO`, `PROC_PIDREGIONPATHINFO`, `PROC_PIDFDVNODEINFO`,
-//! `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDFDSOCKETINFO`, `PROC_PIDFDPIPEINFO`, `PROC_PIDFDKQUEUEINFO`)
-//! powering unmodified Apple `/usr/sbin/lsof`, `/bin/ps`, and `libproc.dylib`.
+//! `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDFDSOCKETINFO`, `PROC_PIDFDPSEMINFO`, `PROC_PIDFDPSHMINFO`,
+//! `PROC_PIDFDPIPEINFO`, `PROC_PIDFDKQUEUEINFO`) powering unmodified Apple `/usr/sbin/lsof`,
+//! `/bin/ps`, and `libproc.dylib`.
 
 use super::*;
 use crate::syscall::proc_info_consts::*;
+
+const SIZEOF_PSEM_FDINFO: usize = 1184;
 
 fn fdtype_for_entry(entry: &VfsEntry) -> u32 {
     crate::fdinfo_ext::ProcFdInfoExtSubsystem::classify_vfs_entry_fdtype(entry)
@@ -154,9 +157,19 @@ impl RamFs {
             }
 
             PROC_PIDREGIONINFO => {
-                if arg > 0x0000_7FFF_FFFF_F000 {
+                const MAIN_BASE: u64 = 0x0000_0001_0000_0000;
+                const MAIN_SIZE: u64 = 0x0001_0000;
+                const DSC_BASE: u64 = 0x0000_7FF8_0000_0000;
+                const DSC_SIZE: u64 = 0x0010_0000;
+                let (reg_base, reg_size) = if arg < MAIN_BASE.saturating_add(MAIN_SIZE) {
+                    (MAIN_BASE, MAIN_SIZE)
+                } else if arg < DSC_BASE.saturating_add(DSC_SIZE) {
+                    (DSC_BASE, DSC_SIZE)
+                } else if arg <= 0x0000_7FFF_FFFF_F000 {
                     return Some(Err(Errno::Einval));
-                }
+                } else {
+                    return Some(Err(Errno::Einval));
+                };
                 if buffersize == 0 {
                     return Some(Ok((Vec::new(), SIZEOF_PROC_REGIONINFO as i64)));
                 }
@@ -164,8 +177,8 @@ impl RamFs {
                 ri[0..4].copy_from_slice(&5u32.to_le_bytes()); // VM_PROT_READ | VM_PROT_EXECUTE
                 ri[4..8].copy_from_slice(&5u32.to_le_bytes());
                 ri[24..28].copy_from_slice(&16u32.to_le_bytes()); // pages_resident
-                ri[80..88].copy_from_slice(&0x0000_0001_0000_0000u64.to_le_bytes());
-                ri[88..96].copy_from_slice(&0x0001_0000u64.to_le_bytes());
+                ri[80..88].copy_from_slice(&reg_base.to_le_bytes());
+                ri[88..96].copy_from_slice(&reg_size.to_le_bytes());
                 let take = ri.len().min(buffersize);
                 ri.truncate(take);
                 Some(Ok((ri, take as i64)))
@@ -175,7 +188,7 @@ impl RamFs {
                 if arg > 0x0000_7FFF_FFFF_F000 {
                     return Some(Err(Errno::Einval));
                 }
-                if buffersize == 0 {
+                if buffersize == 0 && arg == 0 {
                     return Some(Ok((Vec::new(), SIZEOF_PROC_REGIONWITHPATHINFO as i64)));
                 }
                 let ep = {
@@ -195,13 +208,21 @@ impl RamFs {
                     size: 65536,
                     mtime_sec: 1_733_529_600,
                 });
+                let reg_base = 0x0000_0001_0000_0000u64;
+                let reg_size = st.size.max(0x4000);
+                if arg >= reg_base.saturating_add(reg_size) {
+                    return Some(Err(Errno::Einval));
+                }
+                if buffersize == 0 {
+                    return Some(Ok((Vec::new(), SIZEOF_PROC_REGIONWITHPATHINFO as i64)));
+                }
                 let mut out = vec![0u8; SIZEOF_PROC_REGIONWITHPATHINFO];
                 out[0..4].copy_from_slice(&5u32.to_le_bytes()); // prot = R|X
                 out[4..8].copy_from_slice(&5u32.to_le_bytes());
                 out[24..28].copy_from_slice(&16u32.to_le_bytes());
                 out[52..56].copy_from_slice(&4u32.to_le_bytes()); // SM_SHARED
-                out[80..88].copy_from_slice(&0x0000_0001_0000_0000u64.to_le_bytes());
-                out[88..96].copy_from_slice(&st.size.max(0x4000).to_le_bytes());
+                out[80..88].copy_from_slice(&reg_base.to_le_bytes());
+                out[88..96].copy_from_slice(&reg_size.to_le_bytes());
                 let vip = encode_vnode_info_path(self, &ep, st.mode, st.ino, 0, 0, st.size, 0);
                 out[SIZEOF_PROC_REGIONINFO..SIZEOF_PROC_REGIONWITHPATHINFO].copy_from_slice(&vip);
                 let take = out.len().min(buffersize);
@@ -371,6 +392,34 @@ impl RamFs {
                 let vst = encode_vinfo_stat(0, 0o020600, 0x4B51_0000 + (fd as u64), uid, gid, 0, 0, 1_733_529_600);
                 out[24..160].copy_from_slice(&vst);
                 out[160..164].copy_from_slice(&0x30u32.to_le_bytes()); // PROC_KQUEUE_64 | PROC_KQUEUE_QOS
+                let take = out.len().min(buffersize);
+                out.truncate(take);
+                Ok((out, take as i64))
+            }
+
+            PROC_PIDFDPSEMINFO => {
+                if fdtype_for_entry(&vfs_entry) != PROX_FDTYPE_PSEM && !path_str.starts_with("/sem.") {
+                    return Err(Errno::Einval);
+                }
+                if buffersize == 0 {
+                    return Ok((Vec::new(), SIZEOF_PSEM_FDINFO as i64));
+                }
+                let mut out = vec![0u8; SIZEOF_PSEM_FDINFO];
+                out[0..SIZEOF_PROC_FILEINFO].copy_from_slice(&pfi);
+                let vst = encode_vinfo_stat(
+                    0,
+                    st_info.mode,
+                    st_info.ino,
+                    uid,
+                    gid,
+                    st_info.size,
+                    0,
+                    1_733_529_600,
+                );
+                out[24..160].copy_from_slice(&vst);
+                let nb = path_str.as_bytes();
+                let ntake = nb.len().min(1023);
+                out[160..160 + ntake].copy_from_slice(&nb[..ntake]);
                 let take = out.len().min(buffersize);
                 out.truncate(take);
                 Ok((out, take as i64))

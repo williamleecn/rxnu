@@ -230,6 +230,7 @@ impl KqueueInstance {
                             pty_eof: false,
                             triggered: false,
                             enabled: false,
+                            defer_delete: false,
                         });
                         entry.watch_fflags |= NOTE_WL_SYNC_WAKE;
                         propagate_workloop_sync_wake(g, ch.ident);

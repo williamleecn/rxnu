@@ -12,7 +12,7 @@ use core::cmp::Ordering;
 
 use crate::consts::*;
 use crate::hash::{apfs_drec_hash22, apfs_names_equal, rd_u32, rd_u64};
-use crate::native_btree::{btree_collect_all, btree_scan_range};
+use crate::native_btree::{btree_collect_all, btree_scan_range_cached};
 use crate::native_fs_records::{
     decode_sibling_link, trim_nul_utf8, unpack_jkey_hdr, FsDirRec, FsFileExtent, FsInodeVal,
     FsXattr, FsXattrPayload,
@@ -34,10 +34,11 @@ impl NativeApfsVolume {
         let mut out = Vec::new();
         let addr = self.fs_addr();
         let root_pbn = self.root_tree_pbn;
-        btree_scan_range(
+        btree_scan_range_cached(
             &mut self.cache,
             root_pbn,
             addr,
+            Some(&mut self.omap_cache),
             &|k| {
                 if k.len() < 8 {
                     return Ordering::Less;
@@ -53,6 +54,9 @@ impl NativeApfsVolume {
 
     /// Look up a single child entry `name` inside directory `parent_oid` in `O(log N)` B-Tree steps.
     pub fn lookup_child(&mut self, parent_oid: u64, name: &str) -> Result<FsDirRec, ApfsError> {
+        if let Some(cached) = self.lookup_cached_dentry(parent_oid, name) {
+            return cached;
+        }
         let mut matches = Vec::new();
         let addr = self.fs_addr();
         let root_pbn = self.root_tree_pbn;
@@ -61,10 +65,11 @@ impl NativeApfsVolume {
 
         if hashed {
             let target_hash = apfs_drec_hash22(name, ci);
-            btree_scan_range(
+            btree_scan_range_cached(
                 &mut self.cache,
                 root_pbn,
                 addr,
+                Some(&mut self.omap_cache),
                 &|k| {
                     if k.len() < 8 {
                         return Ordering::Less;
@@ -91,17 +96,24 @@ impl NativeApfsVolume {
         for (k, v) in matches {
             let drec = FsDirRec::decode(&k, &v, hashed)?;
             if apfs_names_equal(&drec.name, name, ci) {
+                self.store_cached_dentry_hit(parent_oid, &drec);
                 return Ok(drec);
             }
         }
+        self.store_cached_dentry_miss(parent_oid, name);
         Err(ApfsError::NotFound)
     }
 
     /// Read inode metadata (`APFS_TYPE_INODE`) by OID.
     pub fn stat_oid(&mut self, oid: u64) -> Result<FsInodeVal, ApfsError> {
+        if let Some(ino) = self.lookup_cached_inode(oid) {
+            return Ok(ino);
+        }
         let rows = self.scan_fs_type(oid, APFS_TYPE_INODE)?;
         let (_, val) = rows.first().ok_or(ApfsError::NotFound)?;
-        FsInodeVal::decode(val)
+        let ino = FsInodeVal::decode(val)?;
+        self.store_cached_inode(oid, &ino);
+        Ok(ino)
     }
 
     /// List all directory entries under `dir_oid`.
@@ -112,6 +124,7 @@ impl NativeApfsVolume {
         for (k, v) in rows {
             out.push(FsDirRec::decode(&k, &v, hashed)?);
         }
+        self.seed_dentry_cache_from_drecs(dir_oid, &out);
         Ok(out)
     }
 
@@ -226,12 +239,7 @@ impl NativeApfsVolume {
         let resolved = match self.resolve_path_with_canon(path, follow_leaf) {
             Ok(v) => v,
             Err(ApfsError::NotFound) => {
-                if self.path_cache.len() >= PATH_CACHE_CAPACITY {
-                    if let Some(first) = self.path_cache.keys().next().cloned() {
-                        self.path_cache.remove(&first);
-                    }
-                }
-                self.path_cache.insert(key, None);
+                self.store_cached_path_miss(path, follow_leaf);
                 return Err(ApfsError::NotFound);
             }
             Err(e) => return Err(e),
@@ -261,12 +269,7 @@ impl NativeApfsVolume {
             bsd_flags: ino.bsd_flags,
             kind,
         };
-        if self.path_cache.len() >= PATH_CACHE_CAPACITY {
-            if let Some(first) = self.path_cache.keys().next().cloned() {
-                self.path_cache.remove(&first);
-            }
-        }
-        self.path_cache.insert(key, Some((canon.clone(), info.clone())));
+        self.store_cached_path_hit(path, follow_leaf, &canon, &info);
         Ok((canon, info))
     }
 
@@ -369,22 +372,6 @@ impl NativeApfsVolume {
             exts.push(FsFileExtent::decode(&k, &v)?);
         }
         Ok(exts)
-    }
-
-    /// Cached list of all `APFS_TYPE_FILE_EXTENT` extents belonging to `data_oid`.
-    fn read_extents_cached(&mut self, data_oid: u64) -> Result<Arc<[FsFileExtent]>, ApfsError> {
-        if let Some(hit) = self.extent_cache.get(&data_oid) {
-            return Ok(Arc::clone(hit));
-        }
-        let exts = self.read_extents(data_oid)?;
-        let arc_exts: Arc<[FsFileExtent]> = Arc::from(exts);
-        if self.extent_cache.len() >= EXTENT_CACHE_CAPACITY {
-            if let Some(&first) = self.extent_cache.keys().next() {
-                self.extent_cache.remove(&first);
-            }
-        }
-        self.extent_cache.insert(data_oid, Arc::clone(&arc_exts));
-        Ok(arc_exts)
     }
 
     /// Stream bytes `[offset .. offset + out.len())` directly from disk extents of `data_oid`
@@ -510,11 +497,13 @@ impl NativeApfsVolume {
         let mut matches = Vec::new();
         let addr = self.fs_addr();
         let root_pbn = self.root_tree_pbn;
-        btree_scan_range(
+        let hashed = self.hashed_drec;
+        btree_scan_range_cached(
             &mut self.cache,
             root_pbn,
             addr,
-            &|k| crate::native_fs_records::cmp_fs_key(k, &target_key, self.hashed_drec),
+            Some(&mut self.omap_cache),
+            &|k| crate::native_fs_records::cmp_fs_key(k, &target_key, hashed),
             &mut matches,
         )?;
         let (k, v) = matches.first().ok_or(ApfsError::NotFound)?;

@@ -323,6 +323,9 @@ impl IokitMigServer {
             }
 
             414..=416 => self.srv_host_exception_ports(caller, req_hdr, body),
+            zone_memory_mig::MIG_HOST_KEXT_REQUEST => {
+                self.srv_425_kext_request(caller, req_hdr, body)
+            }
 
             MIG_TASK_GET_MACH_VOUCHER
             | MIG_TASK_SWAP_MACH_VOUCHER
@@ -545,8 +548,10 @@ impl IokitMigServer {
                 let is_self = u32::from(target.pid == caller.pid);
                 Ok(Self::encode_single_u32_reply(req_hdr, is_self))
             }
-            // `mach_memory_info` (`MIG 227`), `task_generate_corpse` (`MIG 3442`), `task_map_corpse_info_64` (`MIG 3450`)
-            227 | 3442 | 3450 => Err(KernReturn::NotSupported),
+            // `mach_memory_info` (`MIG 227`) for `/usr/bin/zprint` (96-byte 3-OOL complex reply on Host port).
+            zone_memory_mig::MIG_MACH_MEMORY_INFO => self.srv_227_mach_memory_info(caller, req_hdr),
+            // `task_generate_corpse` (`MIG 3442`), `task_map_corpse_info_64` (`MIG 3450`)
+            3442 | 3450 => Err(KernReturn::NotSupported),
             voucher_mig::MIG_MACH_VOUCHER_DEBUG_INFO => {
                 voucher_mig::srv_5404_mach_voucher_debug_info(&target, req_hdr, body)
             }

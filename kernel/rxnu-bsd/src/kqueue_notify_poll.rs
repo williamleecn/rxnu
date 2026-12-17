@@ -156,6 +156,27 @@ impl KqueueInstance {
                 }
             }
 
+            if kn.defer_delete {
+                ready.push(KeventQosWire {
+                    ident: kn.ident,
+                    filter: kn.filter,
+                    flags: EV_DISPATCH | EV_UDATA_SPECIFIC | EV_ONESHOT | EV_DELETE,
+                    qos: kn.qos,
+                    udata: kn.udata,
+                    fflags: 0,
+                    xflags: 0,
+                    data: 0,
+                    ext: [0; 4],
+                });
+                if oneshot_inline_len < oneshot_inline.len() {
+                    oneshot_inline[oneshot_inline_len] = key;
+                    oneshot_inline_len += 1;
+                } else {
+                    oneshot_spill.push(key);
+                }
+                continue;
+            }
+
             if let Some(poll_fn) = fd_poll {
                 if kn.filter == EVFILT_READ {
                     let (readable, writable) = poll_fn(kn.ident as i32);

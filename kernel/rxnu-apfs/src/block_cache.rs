@@ -1,7 +1,9 @@
-//! Bounded LRU Streaming Block Cache over `rxnu_storage::BlockDevice`.
+//! Bounded True-LRU Streaming Block Cache over `rxnu_storage::BlockDevice`.
 //!
 //! Guarantees zero full-disk RAM preload: only recently accessed 4 KiB APFS
-//! blocks (typically 256–512 blocks = 1–2 MiB) stay resident in memory.
+//! metadata blocks stay resident in memory as reference-counted `Arc<[u8]>`
+//! slices with verified-once Fletcher-64 tracking (`verified: bool`) and
+//! `O(log N)` stamp-indexed LRU eviction (`lru: BTreeMap<u64, u64>`).
 //! Works in `#![no_std]` + `alloc` with `#![forbid(unsafe_code)]`.
 
 use alloc::collections::BTreeMap;
@@ -14,14 +16,21 @@ use rxnu_storage::BlockDevice;
 use crate::consts::{APFS_BLOCK_SIZE, DEFAULT_BLOCK_CACHE_CAPACITY, SECTORS_PER_APFS_BLOCK};
 use crate::ApfsError;
 
-/// Bounded LRU cache of 4 KiB APFS blocks backed directly by a `BlockDevice`.
+struct CachedBlock {
+    stamp: u64,
+    verified: bool,
+    data: Arc<[u8]>,
+}
+
+/// Bounded `O(log N)` true-LRU cache of 4 KiB APFS blocks backed directly by a `BlockDevice`.
 pub struct StreamingBlockCache {
     device: Arc<dyn BlockDevice>,
     partition_start_lba: u64,
     block_size: usize,
     capacity: usize,
     tick: u64,
-    entries: BTreeMap<u64, (u64, Vec<u8>)>,
+    entries: BTreeMap<u64, CachedBlock>,
+    lru: BTreeMap<u64, u64>,
     hits: u64,
     misses: u64,
     writes: u64,
@@ -46,6 +55,7 @@ impl StreamingBlockCache {
             capacity: capacity.max(16),
             tick: 0,
             entries: BTreeMap::new(),
+            lru: BTreeMap::new(),
             hits: 0,
             misses: 0,
             writes: 0,
@@ -67,11 +77,18 @@ impl StreamingBlockCache {
         self.block_size
     }
 
+    #[inline]
+    fn next_stamp(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
     /// Resize the bounded metadata block LRU cache capacity (clamped to `>= 16`).
     pub fn set_capacity(&mut self, capacity: usize) {
         self.capacity = capacity.max(16);
         while self.entries.len() > self.capacity {
-            if let Some((&oldest_pbn, _)) = self.entries.iter().min_by_key(|(_, (ts, _))| *ts) {
+            if let Some((&oldest_stamp, &oldest_pbn)) = self.lru.iter().next() {
+                self.lru.remove(&oldest_stamp);
                 self.entries.remove(&oldest_pbn);
             } else {
                 break;
@@ -123,25 +140,30 @@ impl StreamingBlockCache {
             .ok_or(ApfsError::InvalidImageSize)
     }
 
-    /// Evict least-recently-used entry if at capacity.
+    /// Evict least-recently-used entry in `O(log N)` if at capacity.
     fn evict_if_full(&mut self) {
-        if self.entries.len() < self.capacity {
-            return;
-        }
-        if let Some((&oldest_pbn, _)) = self.entries.iter().min_by_key(|(_, (ts, _))| *ts) {
-            self.entries.remove(&oldest_pbn);
+        while self.entries.len() >= self.capacity {
+            if let Some((&oldest_stamp, &oldest_pbn)) = self.lru.iter().next() {
+                self.lru.remove(&oldest_stamp);
+                self.entries.remove(&oldest_pbn);
+            } else {
+                break;
+            }
         }
     }
 
-    /// Read a physical APFS block through the bounded LRU cache.
-    pub fn read_block(&mut self, pbn: u64) -> Result<&[u8], ApfsError> {
-        self.tick = self.tick.wrapping_add(1);
-        let now = self.tick;
-        if self.entries.contains_key(&pbn) {
+    /// Read a physical APFS block as a zero-clone `(Arc<[u8]>, already_verified)` pair.
+    /// Avoids `4 KiB` heap copies and allows callers to skip repeated Fletcher-64 verification
+    /// once `mark_verified(pbn)` has recorded a valid checksum for the resident block.
+    pub fn read_block_arc(&mut self, pbn: u64) -> Result<(Arc<[u8]>, bool), ApfsError> {
+        let now = self.next_stamp();
+        if let Some(old_stamp) = self.entries.get(&pbn).map(|e| e.stamp) {
             self.hits += 1;
+            self.lru.remove(&old_stamp);
+            self.lru.insert(now, pbn);
             let entry = self.entries.get_mut(&pbn).ok_or(ApfsError::IoError)?;
-            entry.0 = now;
-            return Ok(entry.1.as_slice());
+            entry.stamp = now;
+            return Ok((Arc::clone(&entry.data), entry.verified));
         }
 
         self.misses += 1;
@@ -151,13 +173,37 @@ impl StreamingBlockCache {
             .read_sectors(lba, &mut buf)
             .map_err(|_| ApfsError::IoError)?;
         self.evict_if_full();
-        self.entries.insert(pbn, (now, buf));
-        Ok(self.entries.get(&pbn).ok_or(ApfsError::IoError)?.1.as_slice())
+        let arc_data: Arc<[u8]> = Arc::from(buf);
+        self.lru.insert(now, pbn);
+        self.entries.insert(
+            pbn,
+            CachedBlock {
+                stamp: now,
+                verified: false,
+                data: Arc::clone(&arc_data),
+            },
+        );
+        Ok((arc_data, false))
+    }
+
+    /// Mark resident block `pbn` as Fletcher-64 checksum-verified in RAM.
+    #[inline]
+    pub fn mark_verified(&mut self, pbn: u64) {
+        if let Some(entry) = self.entries.get_mut(&pbn) {
+            entry.verified = true;
+        }
+    }
+
+    /// Read a physical APFS block through the bounded LRU cache.
+    pub fn read_block(&mut self, pbn: u64) -> Result<&[u8], ApfsError> {
+        let _ = self.read_block_arc(pbn)?;
+        Ok(&self.entries.get(&pbn).ok_or(ApfsError::IoError)?.data)
     }
 
     /// Read a physical APFS block into a newly owned `Vec<u8>`.
     pub fn read_block_owned(&mut self, pbn: u64) -> Result<Vec<u8>, ApfsError> {
-        Ok(self.read_block(pbn)?.to_vec())
+        let (arc, _) = self.read_block_arc(pbn)?;
+        Ok(arc.to_vec())
     }
 
     /// Read a physical APFS block directly from the device without polluting the metadata cache
@@ -166,8 +212,8 @@ impl StreamingBlockCache {
         if out.len() != self.block_size {
             return Err(ApfsError::InvalidImageSize);
         }
-        if let Some((_, cached)) = self.entries.get(&pbn) {
-            out.copy_from_slice(cached);
+        if let Some(cached) = self.entries.get(&pbn) {
+            out.copy_from_slice(&cached.data);
             return Ok(());
         }
         let lba = self.pbn_to_lba(pbn)?;
@@ -202,9 +248,9 @@ impl StreamingBlockCache {
             if !self.entries.is_empty() {
                 for b in 0..take {
                     let pbn = cur_pbn + b as u64;
-                    if let Some((_, cached)) = self.entries.get(&pbn) {
+                    if let Some(cached) = self.entries.get(&pbn) {
                         let dst_off = byte_start + b * self.block_size;
-                        out[dst_off..dst_off + self.block_size].copy_from_slice(cached);
+                        out[dst_off..dst_off + self.block_size].copy_from_slice(&cached.data);
                     }
                 }
             }
@@ -223,14 +269,27 @@ impl StreamingBlockCache {
             .write_sectors(lba, data)
             .map_err(|_| ApfsError::IoError)?;
         self.writes += 1;
-        self.tick = self.tick.wrapping_add(1);
-        let now = self.tick;
-        if let Some(entry) = self.entries.get_mut(&pbn) {
-            entry.0 = now;
-            entry.1.copy_from_slice(data);
+        let now = self.next_stamp();
+        let arc_data: Arc<[u8]> = Arc::from(data);
+        if let Some(old_stamp) = self.entries.get(&pbn).map(|e| e.stamp) {
+            self.lru.remove(&old_stamp);
+            self.lru.insert(now, pbn);
+            if let Some(entry) = self.entries.get_mut(&pbn) {
+                entry.stamp = now;
+                entry.verified = false;
+                entry.data = arc_data;
+            }
         } else {
             self.evict_if_full();
-            self.entries.insert(pbn, (now, data.to_vec()));
+            self.lru.insert(now, pbn);
+            self.entries.insert(
+                pbn,
+                CachedBlock {
+                    stamp: now,
+                    verified: false,
+                    data: arc_data,
+                },
+            );
         }
         Ok(())
     }
@@ -246,10 +305,15 @@ impl StreamingBlockCache {
             .write_sectors(lba, data)
             .map_err(|_| ApfsError::IoError)?;
         self.writes += 1;
-        if let Some(entry) = self.entries.get_mut(&pbn) {
-            self.tick = self.tick.wrapping_add(1);
-            entry.0 = self.tick;
-            entry.1.copy_from_slice(data);
+        if let Some(old_stamp) = self.entries.get(&pbn).map(|e| e.stamp) {
+            let now = self.next_stamp();
+            self.lru.remove(&old_stamp);
+            self.lru.insert(now, pbn);
+            if let Some(entry) = self.entries.get_mut(&pbn) {
+                entry.stamp = now;
+                entry.verified = false;
+                entry.data = Arc::from(data);
+            }
         }
         Ok(())
     }
@@ -261,10 +325,13 @@ impl StreamingBlockCache {
 
     /// Invalidate a single block or clear the entire cache.
     pub fn invalidate(&mut self, pbn: u64) {
-        self.entries.remove(&pbn);
+        if let Some(removed) = self.entries.remove(&pbn) {
+            self.lru.remove(&removed.stamp);
+        }
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.lru.clear();
     }
 }

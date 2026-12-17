@@ -4,6 +4,50 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LIV (`v53.0.0` GA, Milestones `M266–M270`) — 12-Stage macOS 26.7.3 Tahoe Grand Slam Desktop, `AppleApfsUserClient` Volume Groups, 14/14 Darwin 25 CLIs & `< 900`-Line Modular Kernel
+
+- **`M266` — Darwin 25 `APFS.framework` (`v2811.160.7`) / `storagekitd` Container & Volume Introspection (`AppleApfsContainerService` + `AppleApfsUserClient`)**:
+  - Implemented `AppleApfsContainerService` and `AppleApfsUserClient` (`IOServiceOpen` `MIG 2865`
+    & `io_connect_method` `MIG 2872` selectors `0x04..=0x47`, BSD disk-keyed
+    `_APFSExtendedSpaceInfo` dictionary & `IORegistryEntryID` matching).
+  - Enabled populated `Disk Utility.app` (`v22.7`) APFS Volume Group split-view
+    (`macOS Base System` `disk4s1` + `Macintosh HD - Data` `disk3s1`) and
+    `/usr/sbin/diskutil apfs list` (`RC=0`) while preserving `100%` `macOS 15.2` HFS+ compatibility.
+- **`M267` — Tahoe `Recovery Springboard` All-4-Rows Native Mouse-Click Launch (`-93 px` Recenter Compensation) & Interactive `WKWebView` HTML5 Navigation**:
+  - Closed native mouse-click launch across all 4 `Recovery Springboard` rows with dynamic
+    `-93 px` AppKit `showWindow` recenter compensation (`dy = panel_top_y - 205`): Row 1
+    `Time Machine System Restore.app` (`v1.1`, `Cmd+Q` `0`), Row 2 `Install macOS Tahoe.app`
+    (`InstallAssistant -RunInOSIEnv` `v21.7.12` + `NSAlert` Quit sheet), Row 3 `Web Browser.app`
+    (`v1.0`, `com.apple.RecoveryBrowser`, interactive `UnifiedField` `file://` local HTML5
+    navigation & `WKWebView` document canvas activation under `CompositorSW` with live
+    `WebKit.WebContent` / `WebKit.Networking` XPC helpers), and Row 4 `Disk Utility.app`.
+- **`M268` — Darwin 25 `MIG 227`/`425`/`2836..2852`, `EV_DISPATCH2` `kqueue` Parity & `14/14` Native Profiling CLIs**:
+  - Landed `MIG 227` (`mach_memory_info` 3-OOL complex reply for `/usr/bin/zprint`), `MIG 425`
+    (`kext_request` 2-OOL plist reply), `MIG 2836`/`2838`/`2847`/`2852` (`io_catalog_*`),
+    `62`-word `MIG 219` `HOST_VM_INFO64`, `proc_info_fd` region-walk termination +
+    `PROC_PIDFDPSEMINFO`, and XNU `EV_DISPATCH2` (`EV_DISPATCH | EV_UDATA_SPECIFIC`)
+    `KN_DEFERDELETE` / `EINPROGRESS` (`36`) `kqueue` lifecycle parity.
+  - Passed **`14/14`** native Darwin 25 CLIs
+    (`vm_stat`, `lsmp`, `vmmap`, `top`, `otool`, `nm`, `dyld_info`, `hyperfine`, `zprint`, `diskutil apfs list`, `atos`, `symbols`, `codesign` + `plutil`, CLT `python3` + `sqlite3`) inside `Terminal.app` (`v2.15`, `zsh 5.9`) with `RC=0`.
+- **`M269` — Strict `< 900`-Line Kernel `src/` Modularity, 3-File Tahoe GUI Harness & `#![forbid(unsafe_code)]` APFS Read/Paging Fast-Paths**:
+  - Enforced `< 900`-line kernel `src/` modularity (`0`
+    `kernel/**/src/**/*.rs` files `>= 900` lines; workspace max `992` lines
+    at `kernel/rxnu-bsd/tests/m43_iostorage_diskutil_procinfo_tests.rs`, `0` files in `1,200..1,799`
+    advisory band) and decomposed the Tahoe GUI harness into 3 files (`scripts/macos26_gui_apps.py`,
+    `scripts/macos26_gui_stages.py`, `scripts/verify_macos26_gui.py`, all `< 580` lines).
+  - Delivered 3 `#![forbid(unsafe_code)]` APFS read/paging fast-paths: verified-once `Arc<[u8]>`
+    `StreamingBlockCache` + `omap_cache`, `dentry_cache`/`inode_cache` + VFS entry cache, and
+    `256 KiB` lazy `decmpfs` cutoff + `NativeApfsPageSource::last_window`.
+- **`M270` — Live `12`-Stage `verify_macos26_gui.py --stages 12` Grand Slam Gate (`495.60s`), macOS 15.2 Zero-Regression & `v53.0.0` GA**:
+  - Passed the live `12`-stage `scripts/verify_macos26_gui.py --stages 12`
+    Tahoe Grand Slam Gate (`495.60s`, `12/12 PASS`,
+    `14/14` CLIs `RC=0`, `0` crashes) and live `macOS 15.2`
+    `--verify-fast` (`49.07s`, `QEMU Exit Code: 33`).
+  - Shipped `0-ctl` `rxnu-kernel` (`8,238,280` B, `SHA-256 2d5081ec356426b2eb20129f213720377aa5ec0ae25ca3cb5da49f47f1e61d81`),
+    `183` `rootfs_26` & `167` `rootfs` `RXNUOVL1` entries,
+    pure-intro `README.md` (`141` lines), `1,618` externalized host tests, and
+    `5/5` dual-OS engineering guardrails (`v53.0.0` GA).
+
 ## Phase LIII (`v52.0.0` GA, Milestones `M261–M265`) — 10-Stage macOS 26.7.3 Tahoe Desktop Parity, APFS IOStorage Topology, Loopback HTTP & Zero-Advisory Modular Kernel
 
 - **`M261` — Darwin 25 APFS `IOStorageFamily` Container/Volume Topology, `/usr/sbin/diskutil` & `Disk Utility.app` Closure**:

@@ -182,17 +182,21 @@ pub const APFS_RSRC_FORK_XATTR_NAME: &str = "com.apple.ResourceFork";
 pub const APFS_UF_COMPRESSED: u32 = 0x0000_0020;
 pub const DECMPFS_MAGIC: u32 = 0x636D_7066; // "cmpf" LE
 pub const DECMPFS_CHUNK_SIZE: usize = 65_536;
-/// Compressed files `<= 4 MiB` decompress in 1 batched ResourceFork read into `full_files` LRU;
-/// larger files (e.g. `947 MiB` `dyld_shared_cache_x86_64`) stream lazily per `64 KiB` chunk!
-pub const DECMPFS_EAGER_FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Compressed files `<= 256 KiB` decompress in 1 batched ResourceFork read into `full_files` LRU;
+/// larger files (`256 KiB..4 GiB` Mach-O frameworks & `dyld_shared_cache`) stream lazily per `64 KiB` chunk!
+pub const DECMPFS_EAGER_FILE_MAX_BYTES: u64 = 256 * 1024;
 /// Upper bound on uncompressed logical file size (`4 GiB`) so split `dyld_shared_cache` files load cleanly.
 pub const DECMPFS_MAX_UNCOMPRESSED: u64 = 4 * 1024 * 1024 * 1024;
-pub const DECMPFS_FULL_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-pub const DECMPFS_CHUNK_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const DECMPFS_FULL_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const DECMPFS_CHUNK_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const DECMPFS_TABLE_CACHE_CAPACITY: usize = 256;
+pub const DECMPFS_HEADER_CACHE_CAPACITY: usize = 4_096;
 pub const EXTENT_CACHE_CAPACITY: usize = 2_048;
 pub const PATH_CACHE_CAPACITY: usize = 4_096;
 pub const DIR_CACHE_CAPACITY: usize = 1_024;
+pub const OMAP_CACHE_CAPACITY: usize = 4_096;
+pub const DENTRY_CACHE_CAPACITY: usize = 4_096;
+pub const INODE_CACHE_CAPACITY: usize = 2_048;
 
 // Physical Extent Kinds (high 4 bits of phys_ext_val.len_and_kind)
 pub const APFS_KIND_NEW: u64 = 1;
