@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Incremental Builder & `RXNUTD01` External Test-Tools Disk Image Packer (`v38.0.0`).
+"""Incremental Builder & `RXNUTD01` External Test-Tools Disk Image Packer (`v56.0.0`).
 
 Decouples all 144+ `*ctl.macho` Ring 3 verification binaries from `KERNEL.ELF` onto an external
 read-only SATA Port 4 (`bus=ide.4`) disk image (`rxnu_test_tools.img`):
@@ -17,6 +17,8 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
 USERSPACE_DIR = ROOT / "userspace"

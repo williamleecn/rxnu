@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Core Mach MIG Subsystems (Host `200`/`400`, Clock `1000`, MachPort `3200`, Task `3400`, Thread `3600`).
 //! (`MachVM 4800` and `MemoryEntry 4900` handlers live in `crate::vm_mig` and are re-exported below.)
 
@@ -185,17 +187,23 @@ impl IokitMigServer {
         let flavor = r.read_u32()?;
         let cnt = (r.read_u32()? as usize).min(94);
         let mut words = alloc::vec![0u32; cnt];
-        let (vmas, res_pages, dfaults, cfaults, ffaults) = {
+        let (vmas, res_pages, fallback_pages, dfaults, cfaults, ffaults) = {
             let vm = task.vm.lock();
             (
                 vm.vma_count() as u64,
                 vm.resident_page_count() as u64,
+                vm.mapped_footprint_fallback_pages(),
                 vm.demand_faults_resolved as u32,
                 vm.cow_faults_resolved as u32,
                 vm.file_faults_resolved as u32,
             )
         };
-        let res_bytes = res_pages.max(1) * 4096;
+        let eff_res_pages = if res_pages >= 4 {
+            res_pages
+        } else {
+            res_pages.max(fallback_pages)
+        };
+        let res_bytes = eff_res_pages.max(1) * 4096;
         let virt_bytes = (vmas.max(1) * 65536).max(res_bytes);
         let susp = u32::from(task.is_suspended());
 
@@ -232,6 +240,27 @@ impl IokitMigServer {
                 words[9] = 1;
                 words.truncate(10);
             }
+            7 => {
+                // `TASK_KERNELMEMORY_INFO` (`8` `u32` words = `32` B):
+                // `[total_palloc: u64, total_pfree: u64, total_salloc: u64, total_sfree: u64]`.
+                let out_cnt = cnt.min(8);
+                let palloc: u64 = 16_384 + vmas.min(64) * 256;
+                let pfree: u64 = 4_096;
+                let salloc: u64 = 8_192;
+                let sfree: u64 = 0;
+                let km = [
+                    palloc as u32,
+                    (palloc >> 32) as u32,
+                    pfree as u32,
+                    (pfree >> 32) as u32,
+                    salloc as u32,
+                    (salloc >> 32) as u32,
+                    sfree as u32,
+                    (sfree >> 32) as u32,
+                ];
+                words.clear();
+                words.extend_from_slice(&km[..out_cnt]);
+            }
             15 if cnt >= 8 => {
                 words[..8].copy_from_slice(&task.current_audit_token().vals);
                 words.truncate(8);
@@ -262,9 +291,26 @@ impl IokitMigServer {
                 words[11] = susp;
                 words.truncate(12);
             }
+            18 | 21 => {
+                // `TASK_POWER_INFO` (`18`) / `TASK_POWER_INFO_V2` (`21`, `12` `u32` words = `48` B).
+                let out_cnt = cnt.min(12);
+                let mut pw = [0u32; 12];
+                pw[0] = 5_000_000; // total_user
+                pw[2] = 2_000_000; // total_system
+                pw[4] = 4; // task_interrupt_wakeups
+                pw[6] = 1; // task_platform_idle_wakeups
+                words.clear();
+                words.extend_from_slice(&pw[..out_cnt]);
+            }
             22 | 23 => {
+                // `#pragma pack(4)` `struct task_vm_info` (`93` `u32` words = `372` B on macOS 26.7.3 `top`):
+                // - `+48`  (`w[12..13]`): `internal`, `+56` (`w[14..15]`): `internal_peak`
+                // - `+64`  (`w[16..17]`): `external`, `+72` (`w[18..19]`): `external_peak`
+                // - `+104` (`w[26..27]`): `purgeable_volatile_resident` (`PURG` = `0`)
+                // - `+120` (`w[30..31]`): `phys_footprint` (`MEM` in `top`!)
+                // - `+144` (`w[36..37]`): `compressed` (`CMPRS` = `0`)
                 let out_cnt = cnt.min(94);
-                let ext_bytes = ((ffaults as u64).max(1) * 4096).min((res_bytes / 2).max(4096));
+                let ext_bytes = ((ffaults as u64).max(1) * 4096).min((res_bytes / 4).max(4096));
                 let int_bytes = res_bytes.saturating_sub(ext_bytes).max(4096);
                 let eff_res = res_bytes.max(int_bytes + ext_bytes);
                 let eff_virt = virt_bytes.max(eff_res);
@@ -278,12 +324,20 @@ impl IokitMigServer {
                 w[5] = (eff_res >> 32) as u32;
                 w[6] = eff_res as u32;
                 w[7] = (eff_res >> 32) as u32;
-                w[16] = int_bytes as u32;
-                w[17] = (int_bytes >> 32) as u32;
+                w[12] = int_bytes as u32;
+                w[13] = (int_bytes >> 32) as u32;
+                w[14] = int_bytes as u32;
+                w[15] = (int_bytes >> 32) as u32;
+                w[16] = ext_bytes as u32;
+                w[17] = (ext_bytes >> 32) as u32;
                 w[18] = ext_bytes as u32;
                 w[19] = (ext_bytes >> 32) as u32;
+                w[30] = footprint as u32;
+                w[31] = (footprint >> 32) as u32;
                 w[46] = footprint as u32;
                 w[47] = (footprint >> 32) as u32;
+                w[70] = footprint as u32;
+                w[71] = (footprint >> 32) as u32;
                 words.clear();
                 words.extend_from_slice(&w[..out_cnt]);
             }

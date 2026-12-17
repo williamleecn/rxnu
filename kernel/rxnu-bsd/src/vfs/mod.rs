@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Modular capability-safe VFS (`RamFs` + `UnifiedBufferCache` + Streaming `rxnu-apfs` Overlay +
-//! Persistent Read-Write APFS `/System/Volumes/Data` + POSIX Symbolic Links (`<= 16` hops) +
+//! Persistent Read-Write APFS `/System/Volumes/Data` + Dynamic Writable APFS Mounts +
+//! Dynamic `/dev/[r]diskN` RAMDisks + POSIX Symbolic Links (`<= 16` hops) +
 //! `FilePageSource` + `KqueueInstance` (`EVFILT_VNODE`) + `/dev/fsevents` + `PipeBuffer` + Multi-PTY)
 //! and XNU Two-Level `FdTable`!
 
@@ -48,6 +49,7 @@ mod open_file;
 pub mod disk_consts;
 pub mod disk_dev;
 pub mod disk_dev_apfs;
+pub mod hdix_ramdisk;
 pub mod audio_dsp;
 pub mod audio_dsp_consts;
 pub mod display_ctl;
@@ -70,6 +72,11 @@ pub use apfs_rw_mount::MountedRwApfsDataVolume;
 pub use audio_dsp::AudioDspSubsystem;
 pub use display_ctl::DisplayControlSubsystem;
 pub use fsevents::{FsEventRecord, FsEventsSubsystem, FsEventsWatcher};
+pub use hdix_ramdisk::{
+    attach_dynamic_ramdisk_iomedia_in_registry, eject_dynamic_ramdisk_in_vfs,
+    provision_dynamic_ramdisk_in_vfs, provision_dynamic_ramdisk_with_ioregistry,
+    DYNAMIC_RAMDISK_FIRST_UNIT, MAX_DYNAMIC_RAMDISK_SECTORS_512,
+};
 pub use posix_shm::PosixShmObject;
 
 pub use consts::*;
@@ -167,6 +174,10 @@ pub struct RamFs {
     proc_kqueues: IrqSpinLock<Vec<(u32, Weak<KqueueInstance>)>>,
     fat32_mounts: IrqSpinLock<Vec<(String, Arc<Fat32Volume>)>>,
     apfs_data_rw: IrqSpinLock<Option<Arc<MountedRwApfsDataVolume>>>,
+    #[allow(clippy::type_complexity)]
+    pub(super) apfs_dynamic_mounts: IrqSpinLock<Vec<(String, Arc<MountedRwApfsDataVolume>)>>,
+    pub(super) next_dynamic_disk_unit: AtomicU32,
+    pub(super) dynamic_ramdisk_units: IrqSpinLock<BTreeSet<u32>>,
     hfs_root: IrqSpinLock<Option<Arc<HfsPlusVolume>>>,
     apfs_root: IrqSpinLock<Option<Arc<MountedApfsRoot>>>,
     hfs_whiteouts: IrqSpinLock<BTreeSet<String>>,
@@ -302,11 +313,15 @@ impl RamFs {
             next_proc_slot: AtomicU64::new(0),
             next_spawn_pid: AtomicU32::new(2),
             exited_children: IrqSpinLock::new(BTreeMap::new()),
+            #[allow(clippy::type_complexity)]
             exited_dirty: IrqSpinLock::new(BTreeMap::new()),
             proc_signals: IrqSpinLock::new(BTreeMap::new()),
             proc_kqueues: IrqSpinLock::new(Vec::new()),
             fat32_mounts: IrqSpinLock::new(Vec::new()),
             apfs_data_rw: IrqSpinLock::new(None),
+            apfs_dynamic_mounts: IrqSpinLock::new(Vec::new()),
+            next_dynamic_disk_unit: AtomicU32::new(hdix_ramdisk::DYNAMIC_RAMDISK_FIRST_UNIT),
+            dynamic_ramdisk_units: IrqSpinLock::new(BTreeSet::new()),
             hfs_root: IrqSpinLock::new(None),
             apfs_root: IrqSpinLock::new(None),
             hfs_whiteouts: IrqSpinLock::new(BTreeSet::new()),

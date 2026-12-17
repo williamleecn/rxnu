@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rio-kit` — Pure-Rust, zero-`unsafe` modular driver & `IORegistry` framework for RXNU (M3..M61 ABI).
+//! `rio-kit` — Pure-Rust, zero-`unsafe` modular driver & `IORegistry` framework for RXNU (M3..M282 ABI).
 
 extern crate alloc;
 
@@ -18,12 +18,16 @@ use rxnu_osserialize::{encode_binary, OsValue, PropMap};
 
 pub mod bus;
 pub mod consts;
+pub mod hdix_controller;
 pub mod iopm_root_domain;
+pub mod matching;
 pub mod user_client;
 
 pub use bus::*;
 pub use consts::RIO_KIT_ABI_FINGERPRINT;
+pub use hdix_controller::*;
 pub use iopm_root_domain::*;
+pub use matching::os_value_matches;
 pub use user_client::*;
 
 /// Returns the built-in Darwin superclass chain for `class_name` (immediate parent first).
@@ -104,7 +108,7 @@ pub struct RegistryEntry {
     self_weak: IrqSpinLock<Weak<RegistryEntry>>,
     kobject_port: IrqSpinLock<Weak<IpcPort>>,
     parent: IrqSpinLock<Option<Weak<RegistryEntry>>>,
-    children: IrqSpinLock<Vec<Arc<RegistryEntry>>>,
+    pub(crate) children: IrqSpinLock<Vec<Arc<RegistryEntry>>>,
 }
 
 impl RegistryEntry {
@@ -279,14 +283,41 @@ impl RegistryEntry {
         self.snapshot_properties()
     }
 
-    /// Queries a single property by key, consulting any service-specific alias resolver first.
+    /// Queries a single property by key, consulting any service-specific alias resolver first
+    /// and normalizing `<GUID>:<Name>` NVRAM keys on `IODeviceTree:/options` (`IODTNVRAM`).
     pub fn lookup_service_property(&self, key: &str) -> Option<OsValue> {
         if let Some(ref svc) = *self.service.lock() {
             if let Some(v) = svc.get_single_property(key) {
                 return Some(v);
             }
         }
-        self.snapshot_user_properties().get(key).cloned()
+        let props = self.snapshot_user_properties();
+        if let Some(v) = props.get(key) {
+            return Some(v.clone());
+        }
+        if self.name == consts::DT_OPTIONS_CANONICAL_NAME
+            || self.name == consts::SEEDED_DT_OPTIONS_NODE_NAME
+            || self.conforms_to("IONVRAMController")
+        {
+            let norm = iopm_root_domain::normalize_dt_nvram_key(key);
+            if let Some(v) = props.get(&norm) {
+                return Some(v.clone());
+            }
+            if let Some((_, v)) = props
+                .entries()
+                .iter()
+                .find(|(k, _)| iopm_root_domain::normalize_dt_nvram_key(k) == norm)
+            {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
+    /// Alias for `lookup_service_property` matching `IORegistryEntry::getProperty`.
+    #[inline]
+    pub fn get_property(&self, key: &str) -> Option<OsValue> {
+        self.lookup_service_property(key)
     }
 
     /// Invokes `ServiceInstance::set_properties` (`IORegistryEntrySetCFProperties`, MIG `2828`).
@@ -341,6 +372,7 @@ impl KObjectOps for RegistryEntry {
 pub struct IoResourcesService {
     props: IrqSpinLock<BTreeMap<String, OsValue>>,
     resources: Arc<IrqSpinLock<BTreeSet<String>>>,
+    registry_weak: IrqSpinLock<Weak<IoRegistry>>,
 }
 
 impl IoResourcesService {
@@ -357,12 +389,22 @@ impl IoResourcesService {
         Arc::new(Self {
             props: IrqSpinLock::new(props),
             resources,
+            registry_weak: IrqSpinLock::new(Weak::new()),
         })
+    }
+
+    fn bind_registry(&self, registry: &Arc<IoRegistry>) {
+        *self.registry_weak.lock() = Arc::downgrade(registry);
     }
 
     pub fn set_resource(&self, key: &str, val: OsValue) {
         self.resources.lock().insert(key.to_string());
         self.props.lock().insert(key.to_string(), val);
+        if key == hdix_controller::K_HDIX_LOAD_RESOURCE_KEY {
+            if let Some(reg) = self.registry_weak.lock().upgrade() {
+                let _ = hdix_controller::publish_io_hdix_controller(&reg);
+            }
+        }
     }
 
     pub fn get_resource(&self, key: &str) -> Option<OsValue> {
@@ -389,11 +431,22 @@ impl ServiceInstance for IoResourcesService {
         let OsValue::Dict(entries) = props else {
             return Err(KernReturn::IoBadArgument);
         };
-        let mut r = self.resources.lock();
-        let mut p = self.props.lock();
-        for (k, v) in entries {
-            r.insert(k.clone());
-            p.insert(k.clone(), v.clone());
+        let mut load_hdix = false;
+        {
+            let mut r = self.resources.lock();
+            let mut p = self.props.lock();
+            for (k, v) in entries {
+                if k == hdix_controller::K_HDIX_LOAD_RESOURCE_KEY {
+                    load_hdix = true;
+                }
+                r.insert(k.clone());
+                p.insert(k.clone(), v.clone());
+            }
+        }
+        if load_hdix {
+            if let Some(reg) = self.registry_weak.lock().upgrade() {
+                let _ = hdix_controller::publish_io_hdix_controller(&reg);
+            }
         }
         Ok(())
     }
@@ -557,7 +610,9 @@ impl IoRegistry {
     }
 
     pub fn new() -> Arc<Self> {
-        Arc::new(Self::build_inner())
+        let arc = Arc::new(Self::build_inner());
+        arc.io_resources_svc.bind_registry(&arc);
+        arc
     }
 
     #[inline]
@@ -612,7 +667,7 @@ impl IoRegistry {
 
     pub fn find_matching_services(&self, matching_dict: &OsValue) -> Arc<RegistryIterator> {
         let mut matches = Vec::new();
-        collect_matches_dfs(&self.root, matching_dict, &mut matches);
+        matching::collect_matches_dfs(&self.root, matching_dict, &mut matches);
         RegistryIterator::new(matches)
     }
 }
@@ -621,159 +676,4 @@ impl Default for IoRegistry {
     fn default() -> Self {
         Self::build_inner()
     }
-}
-
-fn collect_matches_dfs(
-    node: &Arc<RegistryEntry>,
-    matching: &OsValue,
-    out: &mut Vec<Arc<RegistryEntry>>,
-) {
-    if entry_matches_dict(node, matching) {
-        out.push(Arc::clone(node));
-    }
-    for child in node.children() {
-        collect_matches_dfs(&child, matching, out);
-    }
-}
-
-/// Compares a candidate `IORegistry` property value against a matching criterion using XNU IOKit
-/// `OSObject::isEqualTo` / `IOService::passiveMatch` semantics:
-/// - Width-agnostic `Number` comparison (`u32` == `u64` when numeric values match),
-/// - `Str` == `Symbol` equivalence (`OSString` vs `OSSymbol`),
-/// - Recursive subset `Dict` matching (every key in `match_val` exists in `prop_val` and matches).
-pub fn os_value_matches(prop_val: &OsValue, match_val: &OsValue) -> bool {
-    match (prop_val, match_val) {
-        (OsValue::Number { value: a, .. }, OsValue::Number { value: b, .. }) => a == b,
-        (OsValue::Str(a) | OsValue::Symbol(a), OsValue::Str(b) | OsValue::Symbol(b)) => a == b,
-        (OsValue::Dict(target), OsValue::Dict(sub)) => sub.iter().all(|(sk, sv)| {
-            target
-                .iter()
-                .find(|(tk, _)| tk == sk)
-                .is_some_and(|(_, tv)| os_value_matches(tv, sv))
-        }),
-        (OsValue::Array(pa), OsValue::Array(ma)) | (OsValue::Set(pa), OsValue::Set(ma)) => {
-            pa.len() == ma.len()
-                && pa
-                    .iter()
-                    .zip(ma.iter())
-                    .all(|(p_it, m_it)| os_value_matches(p_it, m_it))
-        }
-        _ => prop_val == match_val,
-    }
-}
-
-fn entry_matches_dict_props(props: &PropMap, sub: &[(String, OsValue)]) -> bool {
-    sub.iter()
-        .all(|(sk, sv)| props.get(sk).is_some_and(|pv| os_value_matches(pv, sv)))
-}
-
-fn entry_matches_dict(node: &RegistryEntry, matching: &OsValue) -> bool {
-    let OsValue::Dict(criteria) = matching else {
-        return false;
-    };
-    if criteria.is_empty() {
-        return false;
-    }
-    let props = node.snapshot_properties();
-
-    for (k, v) in criteria {
-        match k.as_str() {
-            "IORegistryEntryID" => {
-                if v.as_u64() != Some(node.entry_id()) {
-                    return false;
-                }
-            }
-            "IOProviderClass" | "IOClass" => {
-                let Some(target_cls) = v.as_str() else {
-                    return false;
-                };
-                if !node.conforms_to(target_cls) {
-                    return false;
-                }
-            }
-            "IONameMatch" => {
-                let ioname_prop = props.get("IOName").and_then(|p| p.as_str());
-                let matched = match v {
-                    OsValue::Str(s) | OsValue::Symbol(s) => {
-                        node.name() == s.as_str() || ioname_prop == Some(s.as_str())
-                    }
-                    OsValue::Array(items) => items.iter().any(|item| {
-                        item.as_str()
-                            .is_some_and(|s| node.name() == s || ioname_prop == Some(s))
-                    }),
-                    _ => false,
-                };
-                if !matched {
-                    return false;
-                }
-            }
-            "IOPCIMatch" | "IOPCIPrimaryMatch" => {
-                let Some(mask_str) = v.as_str() else {
-                    return false;
-                };
-                let Some(vendor) = prop_u64_or_le_bytes(props.get("vendor-id")) else {
-                    return false;
-                };
-                let Some(device) = prop_u64_or_le_bytes(props.get("device-id")) else {
-                    return false;
-                };
-                let combined = ((device & 0xFFFF) << 16) | (vendor & 0xFFFF);
-                if !pci_match_token_list(combined as u32, mask_str) {
-                    return false;
-                }
-            }
-            "IOPropertyMatch" => {
-                let matched = match v {
-                    OsValue::Dict(sub) => entry_matches_dict_props(&props, sub),
-                    OsValue::Array(items) => items.iter().any(|item| {
-                        matches!(item, OsValue::Dict(sub) if entry_matches_dict_props(&props, sub))
-                    }),
-                    _ => false,
-                };
-                if !matched {
-                    return false;
-                }
-            }
-            _ => {
-                if !props.get(k).is_some_and(|pv| os_value_matches(pv, v)) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
-fn prop_u64_or_le_bytes(val: Option<&OsValue>) -> Option<u64> {
-    match val? {
-        OsValue::Number { value, .. } => Some(*value),
-        OsValue::Data(b) if b.len() >= 4 => {
-            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64)
-        }
-        OsValue::Data(b) if b.len() == 2 => Some(u16::from_le_bytes([b[0], b[1]]) as u64),
-        _ => None,
-    }
-}
-
-fn pci_match_token_list(dev_vendor_id: u32, expr: &str) -> bool {
-    for token in expr.split_whitespace() {
-        let mut parts = token.split('&');
-        let Some(val_s) = parts.next() else {
-            continue;
-        };
-        let mask_s = parts.next();
-        let Some(target) = parse_hex_u32(val_s) else {
-            continue;
-        };
-        let mask = mask_s.and_then(parse_hex_u32).unwrap_or(0xFFFF_FFFF);
-        if (dev_vendor_id & mask) == (target & mask) {
-            return true;
-        }
-    }
-    false
-}
-
-fn parse_hex_u32(s: &str) -> Option<u32> {
-    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
-    u32::from_str_radix(hex, 16).ok()
 }

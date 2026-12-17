@@ -529,3 +529,52 @@ fn test_w2_03_go_py_evfilt_user_note_ff_kevent64_timeout_nosigpipe_and_1gib_minc
     assert_eq!(proc.signals.lock().pending_mask & (1u32 << (SIGPIPE - 1)), 0);
 }
 
+#[test]
+fn test_darwin_sigurg_sigreturn_preserves_avx_ymm_hi128() {
+    let parity = rxnu_bsd::macos_cli_go_py::MacOsCliGoPyParitySubsystem::new();
+    let mut ctx = SavedRing3Context::new_entry(0x1_0001_2340, 0x7FFF_5000, 0, 0xCAFE_1000);
+    ctx.fxsave.set_xmm_u128(3, 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10);
+    ctx.ymm_hi.set_ymm_hi_u128(3, 0xA1A2_A3A4_A5A6_A7A8_B1B2_B3B4_B5B6_B7B8);
+    ctx.ymm_hi.set_ymm_hi_u128(14, 0xF0E1_D2C3_B4A5_9687_7869_5A4B_3C2D_1E0F);
+
+    let built = parity
+        .build_signal_delivery_frame(
+            77,
+            1,
+            rxnu_bsd::macos_cli_go_py_consts::DARWIN_SIGURG,
+            SA_SIGINFO | SA_64REGSET,
+            0,
+            0,
+            0x1_0000_4000,
+            0x7FF8_0010_0000,
+            0,
+            0,
+            0,
+            0,
+            &ctx,
+        )
+        .expect("signal frame build");
+    assert_eq!(built.entry_ctx.ymm_hi, rxnu_hal::arch::AvxYmmHiArea::ZERO);
+
+    let (restored, _) = parity
+        .restore_from_sigreturn(
+            &built.ucontext_bytes,
+            &built.mcontext_bytes,
+            0xCAFE_1000,
+            0,
+            UC_FLAVOR_64,
+        )
+        .expect("sigreturn restore");
+    assert_eq!(
+        restored.fxsave.xmm_u128(3),
+        0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10
+    );
+    assert_eq!(
+        restored.ymm_hi.ymm_hi_u128(3),
+        0xA1A2_A3A4_A5A6_A7A8_B1B2_B3B4_B5B6_B7B8
+    );
+    assert_eq!(
+        restored.ymm_hi.ymm_hi_u128(14),
+        0xF0E1_D2C3_B4A5_9687_7869_5A4B_3C2D_1E0F
+    );
+}

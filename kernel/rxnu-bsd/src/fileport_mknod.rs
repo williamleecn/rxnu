@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Stage M116 (`v22.1.0`, Phase XXIV) — Darwin Mach `fileport` Handle Bridge
-//! (`#430 fileport_makeport`, `#431 fileport_makefd`), Classic Special Node Syscalls
-//! (`#14 mknod`, `#132 mkfifo` — strictly on `RamFs`, zero APFS coupling), &
-//! `sysctl kern.fileport_mknod_summary` (`[1, 197]`) Subsystem.
+//! Stage M116 (`v22.1.0`, Phase XXIV) & Phase LVII (`v56.0.0`) — Darwin Mach `fileport` Handle
+//! Bridge (`#430 fileport_makeport`, `#431 fileport_makefd` with shared `fileglob`/`OpenFile`
+//! byte cursor), Classic Special Node Syscalls (`#14 mknod`, `#132 mkfifo` — strictly on `RamFs`,
+//! zero APFS coupling), & `sysctl kern.fileport_mknod_summary` (`[1, 197]`) Subsystem.
 
 pub use crate::fileport_mknod_consts::*;
 
@@ -23,8 +23,9 @@ use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
 use crate::vfs::{FD_CLOEXEC, FdEntry, RamFs, VfsEntry, normalize_vfs_path, resolve_cwd_path};
 
-/// Mach `IKOT_FILEPORT` kernel object wrapping a cloned `FdEntry` (with descriptor-local
-/// `FD_CLOEXEC` and guard metadata stripped) together with `(origin_pid, origin_fd)` provenance.
+/// Mach `IKOT_FILEPORT` kernel object wrapping a cloned `FdEntry` (sharing the underlying
+/// `Arc<OpenFile>` `fileglob` cursor/flags while stripping descriptor-local `FD_CLOEXEC`
+/// and guard metadata) together with `(origin_pid, origin_fd)` provenance.
 pub struct TrackedFileportKObject {
     pub desc: FdEntry,
     pub origin_pid: u32,
@@ -42,6 +43,18 @@ impl TrackedFileportKObject {
     #[inline]
     pub fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    /// Reads the live shared `fileglob` (`OpenFile`) byte offset (`fg_offset`).
+    #[inline]
+    pub fn shared_offset(&self) -> usize {
+        self.desc.file.offset()
+    }
+
+    /// Returns `true` when `other` shares the identical underlying `Arc<OpenFile>` (`fileglob`).
+    #[inline]
+    pub fn shares_open_file(&self, other: &FdEntry) -> bool {
+        Arc::ptr_eq(&self.desc.file, &other.file)
     }
 }
 
@@ -146,7 +159,8 @@ impl FileportMknodSubsystem {
     /// Exports open descriptor `fd` in `proc` as a Mach `fileport` send right (`#430 fileport_makeport`):
     /// - Enforces `GUARD_FILEPORT` via `GuardedFdSubsystem::check_fileport` (`Eperm`).
     /// - Rejects `VfsEntry::Kqueue(_)` (`Einval`, matching XNU `fileport_makeport`).
-    /// - Strips descriptor-local `FD_CLOEXEC` and guard attributes on the stored `FdEntry`.
+    /// - Shares the live `Arc<OpenFile>` (`fileglob`) cursor/flags while stripping descriptor-local
+    ///   `FD_CLOEXEC` and guard attributes on the stored `FdEntry`.
     pub fn makeport_for_proc(&self, proc: &BsdProcess, fd: i32) -> BsdResult<u32> {
         let mut desc = proc.fds.lock().clone_fd_entry(fd)?;
         proc.vfs.guarded_fd.check_fileport(proc.pid, fd, &desc)?;
@@ -176,8 +190,9 @@ impl FileportMknodSubsystem {
         Ok(port_raw)
     }
 
-    /// Reconstitutes a new lowest-available file descriptor (with `FD_CLOEXEC` cleared) in `proc`
-    /// from Mach `fileport` send right `port_raw` (`#431 fileport_makefd`).
+    /// Reconstitutes a new lowest-available file descriptor (with `FD_CLOEXEC` cleared and
+    /// shared `Arc<OpenFile>` `fileglob` cursor preserved) in `proc` from Mach `fileport`
+    /// send right `port_raw` (`#431 fileport_makefd`).
     pub fn makefd_for_proc(&self, proc: &BsdProcess, port_raw: u32) -> BsdResult<i32> {
         if port_raw == MACH_PORT_NULL {
             return Err(Errno::Einval);

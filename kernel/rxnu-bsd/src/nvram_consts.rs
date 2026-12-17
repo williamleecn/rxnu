@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Stage M61 (`v11.1.0`), Wave 13 (`Phase XLIX`, `M242`) & Wave 15 (`Phase LI`, `M252`) —
-//! Apple `IODTNVRAM` (`IODeviceTree:/options`), `efi-boot-device` / `efi-boot-device-data` Seeds
-//! for `/usr/sbin/bless` & `Startup Disk.app`, Apple EFI Firmware/SecureBoot/TRB Variable Namespaces,
-//! & `RXNV` Binary Persistence Constants (`xnu/iokit/Kernel/IONVRAM.cpp`, `xnu/iokit/IOKit/IOKitKeys.h`).
+//! Stage M61 (`v11.1.0`), Wave 13 (`Phase XLIX`, `M242`), Wave 15 (`Phase LI`, `M252`) &
+//! Phase LVII (`M282b`, `v56.0.0` GA) — Apple `IODTNVRAM` (`IODeviceTree:/options`),
+//! `efi-boot-device` / `efi-boot-device-data` & UEFI `BootOrder` / `Boot0080` (`EFI_LOAD_OPTION`)
+//! Seeds for `/usr/sbin/bless` & `Startup Disk.app`, Apple EFI Firmware/SecureBoot/TRB Variable
+//! Namespaces, & `RXNV` Binary Persistence Constants (`xnu/iokit/Kernel/IONVRAM.cpp`).
 
 pub const RXNV_MAGIC: [u8; 4] = *b"RXNV";
 pub const RXNV_VERSION: u32 = 1;
@@ -58,9 +59,14 @@ pub const DEFAULT_APPLE_EXT_FIRMWARE_FEATURES_MASK: u64 = 0x0000_0000_FFFF_FFF3;
 pub const DEFAULT_APPLE_SECURE_BOOT_POLICY: u8 = 0x02;
 pub const DEFAULT_STARTUP_MANAGER_POLICY: u8 = 0x00;
 
-/// Wave 15 (`Phase LI`, `M252`) — `/usr/sbin/bless` & `Startup Disk.app` NVRAM boot-device keys & defaults.
+/// Wave 15 (`Phase LI`, `M252`) & Phase LVII (`M282b`) — `/usr/sbin/bless` & `Startup Disk.app` NVRAM keys.
 pub const NVRAM_EFI_BOOT_DEVICE_KEY: &str = "efi-boot-device";
 pub const NVRAM_EFI_BOOT_DEVICE_DATA_KEY: &str = "efi-boot-device-data";
+pub const NVRAM_EFI_BOOT_ORDER_KEY: &str = "8BE4DF61-93CA-11D2-AA0D-00E098032B8C:BootOrder";
+pub const NVRAM_EFI_BOOT0080_KEY: &str = "8BE4DF61-93CA-11D2-AA0D-00E098032B8C:Boot0080";
+
+/// Default 2-byte UEFI `BootOrder` array selecting `Boot0080` (`0x0080u16` little-endian).
+pub const DEFAULT_EFI_BOOT_ORDER: [u8; 2] = [0x80, 0x00];
 
 /// RXNU primary `disk0s2` (`macOS Base System@2`) BSD name & GPT partition UUID (`disk_dev.rs`).
 pub const RXNU_BOOT_DISK0S2_BSD_NAME: &str = "disk0s2";
@@ -86,6 +92,26 @@ pub const DEFAULT_EFI_BOOT_DEVICE_DATA: [u8; 46] = [
     0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, // Signature GUID Data4 (big-endian)
     0x02, 0x02, // MBRType = 0x02 (GPT), SignatureType = 0x02 (GUID)
     0x7f, 0xff, 0x04, 0x00, // End-Entire Device Path (Type 0x7f, SubType 0xff, Length 4)
+];
+
+/// Default 70-byte UEFI `EFI_LOAD_OPTION` for `8BE4DF61-93CA-11D2-AA0D-00E098032B8C:Boot0080`:
+/// - `Attributes = 0x0000_0001u32` LE (`LOAD_OPTION_ACTIVE`, `4` B)
+/// - `FilePathListLength = 0x002eu16` LE (`46` B, `2` B)
+/// - `Description = "Mac OS X\0"` UTF-16LE (`18` B)
+/// - `FilePathList = DEFAULT_EFI_BOOT_DEVICE_DATA` (`46` B)
+pub const DEFAULT_EFI_BOOT0080_LOAD_OPTION: [u8; 70] = [
+    0x01, 0x00, 0x00, 0x00, // Attributes = LOAD_OPTION_ACTIVE (0x00000001 LE)
+    0x2e, 0x00, // FilePathListLength = 46 (0x002e LE)
+    b'M', 0x00, b'a', 0x00, b'c', 0x00, b' ', 0x00, b'O', 0x00, b'S', 0x00, b' ', 0x00, b'X',
+    0x00, 0x00, 0x00, // UTF-16LE "Mac OS X\0" (18 B)
+    0x04, 0x01, 0x2a, 0x00, // Media HardDrive Device Path (Length = 42)
+    0x02, 0x00, 0x00, 0x00, // PartitionNumber = 2
+    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // PartitionStart = LBA 64
+    0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, // PartitionSize = 0x0040_0000 LBAs
+    0x55, 0x4e, 0x58, 0x52, 0x50, 0xd1, 0x00, 0x40, // Signature GUID Data1..Data3
+    0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, // Signature GUID Data4
+    0x02, 0x02, // MBRType = GPT (2), SignatureType = GUID (2)
+    0x7f, 0xff, 0x04, 0x00, // End-Entire Device Path
 ];
 
 /// Special `IODTNVRAM::setProperties` control keys (`xnu/iokit/IOKit/IOKitKeys.h`).

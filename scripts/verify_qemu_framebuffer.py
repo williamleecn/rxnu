@@ -7,8 +7,8 @@ and `VirtIO-GPU 2D` on `vgpu0` / `console[1]`) via QMP `screendump` (PPM -> PNG 
 computes full-frame, top menu-bar (`y in 0..32`), and center window (`x in 240..1040,
 y in 120..680`) pixel/luminance/contrast/edge-density metrics, optionally injects QMP
 `input-send-event` mouse movements to measure live cursor-region diffs across consecutive
-frames, and enforces `--assert-nonblank`, `--assert-gui-window`, and `--assert-cursor-move`
-CI verification gates.
+frames, and enforces `--assert-nonblank`, `--assert-gui-window`, `--assert-cursor-move`,
+and strict `--device both` dual-head live Aqua parity CI verification gates.
 
 QEMU 7.2+ Multi-Head `screendump` Ground Truth (with `-display none`):
   - `/backend/console[0]` binds `-vga std` (`00:01.0` `1234:1111`, `BAR0 = 0xc000_0000`
@@ -25,6 +25,10 @@ QEMU 7.2+ Multi-Head `screendump` Ground Truth (with `-display none`):
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import hashlib
 import json
@@ -32,7 +36,6 @@ import math
 import os
 from pathlib import Path
 import socket
-import sys
 import tempfile
 import time
 from typing import Any
@@ -819,6 +822,200 @@ def compute_cursor_frame_diff(
     }
 
 
+def compute_dual_head_parity(
+    gop_im: Image.Image | None,
+    vgpu_im: Image.Image | None,
+    gop_metrics: dict[str, Any] | None = None,
+    vgpu_metrics: dict[str, Any] | None = None,
+    channel_tolerance: int = 6,
+) -> dict[str, Any]:
+    """Computes pixel-level dual-head Aqua scanout parity between `gop` and `vgpu0` in Pillow C."""
+    tol = max(0, int(channel_tolerance))
+    gop_size = (
+        [int(gop_metrics["width"]), int(gop_metrics["height"])]
+        if gop_metrics and "width" in gop_metrics and "height" in gop_metrics
+        else (list(gop_im.size) if gop_im is not None else None)
+    )
+    vgpu_size = (
+        [int(vgpu_metrics["width"]), int(vgpu_metrics["height"])]
+        if vgpu_metrics and "width" in vgpu_metrics and "height" in vgpu_metrics
+        else (list(vgpu_im.size) if vgpu_im is not None else None)
+    )
+    gop_nb = gop_metrics.get("non_black_pct") if gop_metrics else None
+    vgpu_nb = vgpu_metrics.get("non_black_pct") if vgpu_metrics else None
+    gop_uc = gop_metrics.get("unique_colors") if gop_metrics else None
+    vgpu_uc = vgpu_metrics.get("unique_colors") if vgpu_metrics else None
+    gop_cls = gop_metrics.get("classification") if gop_metrics else None
+    vgpu_cls = vgpu_metrics.get("classification") if vgpu_metrics else None
+    lum_delta = (
+        round(abs(float(gop_metrics["mean_luminance"]) - float(vgpu_metrics["mean_luminance"])), 4)
+        if gop_metrics and vgpu_metrics and "mean_luminance" in gop_metrics and "mean_luminance" in vgpu_metrics
+        else None
+    )
+
+    if gop_im is None or vgpu_im is None:
+        missing = "gop" if gop_im is None else "vgpu0"
+        return {
+            "comparable": False,
+            "reason": f"{missing} frame unavailable",
+            "gop_size": gop_size,
+            "vgpu0_size": vgpu_size,
+            "gop_rgb_sha256": gop_metrics.get("rgb_sha256") if gop_metrics else None,
+            "vgpu0_rgb_sha256": vgpu_metrics.get("rgb_sha256") if vgpu_metrics else None,
+            "exact_rgb_match": False,
+            "channel_tolerance": tol,
+            "total_pixels": 0,
+            "matching_pixels": 0,
+            "mismatched_pixels": 0,
+            "matching_pixels_pct": 0.0,
+            "mismatch_pct": 100.0,
+            "max_channel_delta": None,
+            "mean_max_channel_delta": None,
+            "diff_bbox": None,
+            "gop_non_black_pct": gop_nb,
+            "vgpu0_non_black_pct": vgpu_nb,
+            "gop_unique_colors": gop_uc,
+            "vgpu0_unique_colors": vgpu_uc,
+            "gop_classification": gop_cls,
+            "vgpu0_classification": vgpu_cls,
+            "mean_luminance_delta": lum_delta,
+        }
+
+    a = gop_im if gop_im.mode == "RGB" else gop_im.convert("RGB")
+    b = vgpu_im if vgpu_im.mode == "RGB" else vgpu_im.convert("RGB")
+    raw_a = a.tobytes()
+    raw_b = b.tobytes()
+    sha_a = (gop_metrics or {}).get("rgb_sha256") or hashlib.sha256(raw_a).hexdigest()
+    sha_b = (vgpu_metrics or {}).get("rgb_sha256") or hashlib.sha256(raw_b).hexdigest()
+
+    if a.size != b.size:
+        return {
+            "comparable": False,
+            "reason": f"resolution mismatch: gop={a.width}x{a.height} vs vgpu0={b.width}x{b.height}",
+            "gop_size": [a.width, a.height],
+            "vgpu0_size": [b.width, b.height],
+            "gop_rgb_sha256": sha_a,
+            "vgpu0_rgb_sha256": sha_b,
+            "exact_rgb_match": False,
+            "channel_tolerance": tol,
+            "total_pixels": 0,
+            "matching_pixels": 0,
+            "mismatched_pixels": 0,
+            "matching_pixels_pct": 0.0,
+            "mismatch_pct": 100.0,
+            "max_channel_delta": None,
+            "mean_max_channel_delta": None,
+            "diff_bbox": None,
+            "gop_non_black_pct": gop_nb,
+            "vgpu0_non_black_pct": vgpu_nb,
+            "gop_unique_colors": gop_uc,
+            "vgpu0_unique_colors": vgpu_uc,
+            "gop_classification": gop_cls,
+            "vgpu0_classification": vgpu_cls,
+            "mean_luminance_delta": lum_delta,
+        }
+
+    w, h = a.size
+    total = w * h
+    if total == 0:
+        return {
+            "comparable": False,
+            "reason": "zero-area framebuffer",
+            "gop_size": [w, h],
+            "vgpu0_size": [w, h],
+            "gop_rgb_sha256": sha_a,
+            "vgpu0_rgb_sha256": sha_b,
+            "exact_rgb_match": False,
+            "channel_tolerance": tol,
+            "total_pixels": 0,
+            "matching_pixels": 0,
+            "mismatched_pixels": 0,
+            "matching_pixels_pct": 0.0,
+            "mismatch_pct": 100.0,
+            "max_channel_delta": 0,
+            "mean_max_channel_delta": 0.0,
+            "diff_bbox": None,
+            "gop_non_black_pct": gop_nb,
+            "vgpu0_non_black_pct": vgpu_nb,
+            "gop_unique_colors": gop_uc,
+            "vgpu0_unique_colors": vgpu_uc,
+            "gop_classification": gop_cls,
+            "vgpu0_classification": vgpu_cls,
+            "mean_luminance_delta": lum_delta,
+        }
+
+    if raw_a == raw_b:
+        return {
+            "comparable": True,
+            "gop_size": [w, h],
+            "vgpu0_size": [w, h],
+            "gop_rgb_sha256": sha_a,
+            "vgpu0_rgb_sha256": sha_b,
+            "exact_rgb_match": True,
+            "channel_tolerance": tol,
+            "total_pixels": total,
+            "matching_pixels": total,
+            "mismatched_pixels": 0,
+            "matching_pixels_pct": 100.0,
+            "mismatch_pct": 0.0,
+            "max_channel_delta": 0,
+            "mean_max_channel_delta": 0.0,
+            "diff_bbox": None,
+            "gop_non_black_pct": gop_nb,
+            "vgpu0_non_black_pct": vgpu_nb,
+            "gop_unique_colors": gop_uc,
+            "vgpu0_unique_colors": vgpu_uc,
+            "gop_classification": gop_cls,
+            "vgpu0_classification": vgpu_cls,
+            "mean_luminance_delta": lum_delta if lum_delta is not None else 0.0,
+        }
+
+    dr_im, dg_im, db_im = ImageChops.difference(a, b).split()
+    max_ch = ImageChops.lighter(ImageChops.lighter(dr_im, dg_im), db_im)
+    hist = max_ch.histogram()
+
+    max_delta = 0
+    for idx in range(255, -1, -1):
+        if hist[idx]:
+            max_delta = idx
+            break
+
+    mean_max_delta = round(sum(idx * cnt for idx, cnt in enumerate(hist)) / total, 4)
+    mismatched = sum(hist[tol + 1 :]) if tol < 255 else 0
+    matching = total - mismatched
+    if mismatched > 0 and tol < 255:
+        lut = [0] * (tol + 1) + [255] * (255 - tol)
+        raw_bbox = max_ch.point(lut).getbbox()
+        bbox: list[int] | None = list(raw_bbox) if raw_bbox is not None else None
+    else:
+        bbox = None
+
+    return {
+        "comparable": True,
+        "gop_size": [w, h],
+        "vgpu0_size": [w, h],
+        "gop_rgb_sha256": sha_a,
+        "vgpu0_rgb_sha256": sha_b,
+        "exact_rgb_match": False,
+        "channel_tolerance": tol,
+        "total_pixels": total,
+        "matching_pixels": matching,
+        "mismatched_pixels": mismatched,
+        "matching_pixels_pct": round(100.0 * matching / total, 4),
+        "mismatch_pct": round(100.0 * mismatched / total, 4),
+        "max_channel_delta": max_delta,
+        "mean_max_channel_delta": mean_max_delta,
+        "diff_bbox": bbox,
+        "gop_non_black_pct": gop_nb,
+        "vgpu0_non_black_pct": vgpu_nb,
+        "gop_unique_colors": gop_uc,
+        "vgpu0_unique_colors": vgpu_uc,
+        "gop_classification": gop_cls,
+        "vgpu0_classification": vgpu_cls,
+        "mean_luminance_delta": lum_delta,
+    }
+
+
 def evaluate_gates(
     metrics: dict[str, Any],
     cursor_diff: dict[str, Any] | None,
@@ -883,6 +1080,89 @@ def evaluate_gates(
     return (len(failures) == 0, failures)
 
 
+def evaluate_dual_head_gates(
+    secondary_heads: dict[str, Any],
+    dual_head_parity: dict[str, Any] | None,
+    cursor_diffs_by_head: dict[str, dict[str, Any] | None] | None,
+    args: argparse.Namespace,
+) -> tuple[bool, list[str]]:
+    """Evaluates strict `--device both` dual-head live Aqua parity gates across `gop` and `vgpu0`."""
+    failures: list[str] = []
+    any_assert = bool(
+        getattr(args, "assert_nonblank", False)
+        or getattr(args, "assert_gui_window", False)
+        or getattr(args, "assert_cursor_move", False)
+    )
+    check_visual = bool(
+        getattr(args, "assert_nonblank", False)
+        or getattr(args, "assert_gui_window", False)
+    )
+    min_both_nb = float(getattr(args, "min_both_nonblack_pct", 10.0))
+    min_both_uc = int(getattr(args, "min_both_unique_colors", 250))
+    max_diff_pct = float(getattr(args, "max_both_head_diff_pct", 8.0))
+
+    for head_name in ("gop", "vgpu0"):
+        head_entry = secondary_heads.get(head_name) if secondary_heads else None
+        if head_entry is None:
+            if any_assert:
+                failures.append(f"[{head_name}] capture error: head not captured")
+            continue
+        if head_entry.get("error"):
+            if any_assert:
+                raw_err = str(head_entry["error"])
+                prefix = f"[{head_name}] capture error:"
+                failures.append(raw_err if raw_err.startswith(prefix) else f"{prefix} {raw_err}")
+            continue
+
+        head_analysis = head_entry.get("analysis")
+        if head_analysis is None and "width" in head_entry and "non_black_pct" in head_entry:
+            head_analysis = head_entry
+        if head_analysis is None:
+            if any_assert:
+                failures.append(f"[{head_name}] capture error: missing analysis metrics")
+            continue
+
+        head_cd = (
+            cursor_diffs_by_head.get(head_name)
+            if cursor_diffs_by_head is not None
+            else head_entry.get("cursor_diff")
+        )
+        if getattr(args, "assert_cursor_move", False) and isinstance(head_cd, dict) and head_cd.get("error"):
+            failures.append(f"[{head_name}] cursor_diff capture error: {head_cd['error']}")
+        _, head_failures = evaluate_gates(head_analysis, head_cd, args)
+        for msg in head_failures:
+            failures.append(f"[{head_name}] {msg}")
+
+        if check_visual:
+            if head_analysis["non_black_pct"] < min_both_nb:
+                failures.append(
+                    f"[{head_name}] dual-head non_black_pct "
+                    f"{head_analysis['non_black_pct']:.4f}% < min {min_both_nb:.4f}%"
+                )
+            if head_analysis["unique_colors"] < min_both_uc:
+                failures.append(
+                    f"[{head_name}] dual-head unique_colors "
+                    f"{head_analysis['unique_colors']} < min {min_both_uc}"
+                )
+
+    if any_assert:
+        if dual_head_parity is None:
+            failures.append("[dual-head] dual_head_parity missing for [gop] vs [vgpu0]")
+        elif not dual_head_parity.get("comparable", False):
+            reason = dual_head_parity.get("reason", "heads not comparable")
+            failures.append(
+                f"[dual-head] [gop] vs [vgpu0] parity not comparable: {reason}"
+            )
+        elif float(dual_head_parity.get("mismatch_pct", 100.0)) > max_diff_pct:
+            failures.append(
+                f"[dual-head] [gop] vs [vgpu0] pixel mismatch "
+                f"{dual_head_parity['mismatch_pct']:.4f}% > max {max_diff_pct:.4f}% "
+                f"(matching_pixels_pct={dual_head_parity.get('matching_pixels_pct', 0.0):.4f}%)"
+            )
+
+    return (len(failures) == 0, failures)
+
+
 def parse_size(spec: str) -> tuple[int, int]:
     parts = spec.lower().split("x")
     if len(parts) != 2:
@@ -927,7 +1207,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "QEMU graphic head to capture: 'gop'/'VGA' (default, console[0] AppleGOPFramebuffer@0), "
             "'vgpu0' (console[1] VirtIO-GPU 2D, requires id=vgpu0 on virtio-gpu-pci), "
-            "'both' (captures both GOP and vgpu0), or an explicit QDev id"
+            "'both' (captures both GOP and vgpu0 with dual-head parity check), or an explicit QDev id"
         ),
     )
     p.add_argument("--head", type=int, default=0, help="Graphic head index on device (default: 0)")
@@ -1037,6 +1317,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-center-solid-pct", type=float, default=99.2)
     p.add_argument("--min-center-contrast", type=float, default=6.0)
     p.add_argument("--min-center-edge-pct", type=float, default=0.15)
+    p.add_argument(
+        "--min-both-nonblack-pct",
+        type=float,
+        default=10.0,
+        help="Minimum non-black pixel percentage required on BOTH gop and vgpu0 for --device both (default: 10.0)",
+    )
+    p.add_argument(
+        "--min-both-unique-colors",
+        type=int,
+        default=250,
+        help="Minimum unique RGB colors required on BOTH gop and vgpu0 for --device both (default: 250)",
+    )
+    p.add_argument(
+        "--max-both-head-diff-pct",
+        type=float,
+        default=8.0,
+        help="Maximum allowed pixel mismatch percentage between gop and vgpu0 for --device both (default: 8.0)",
+    )
     return p
 
 
@@ -1062,6 +1360,27 @@ def _format_human_summary(report: dict[str, Any]) -> str:
             f"dominant_fill={cw['dominant_color_pct']:.2f}% colors={cw['unique_colors']}"
         ),
     ]
+    if report.get("dual_head_parity") is not None:
+        dhp = report["dual_head_parity"]
+        gs = dhp.get("gop_size")
+        vs = dhp.get("vgpu0_size")
+        gop_dim = f"{gs[0]}x{gs[1]}" if isinstance(gs, list) and len(gs) == 2 else "none"
+        vgpu_dim = f"{vs[0]}x{vs[1]}" if isinstance(vs, list) and len(vs) == 2 else "none"
+        gop_nb = dhp.get("gop_non_black_pct")
+        vgpu_nb = dhp.get("vgpu0_non_black_pct")
+        gop_nb_s = f"{gop_nb:.2f}%" if isinstance(gop_nb, (int, float)) else "n/a"
+        vgpu_nb_s = f"{vgpu_nb:.2f}%" if isinstance(vgpu_nb, (int, float)) else "n/a"
+        dh_line = (
+            f"[FB-DUAL-HEAD] comparable={dhp.get('comparable')} "
+            f"gop={gop_dim}(colors={dhp.get('gop_unique_colors')},non_black={gop_nb_s}) "
+            f"vgpu0={vgpu_dim}(colors={dhp.get('vgpu0_unique_colors')},non_black={vgpu_nb_s}) "
+            f"matching_pixels_pct={dhp.get('matching_pixels_pct', 0.0):.4f}% "
+            f"mismatch_pct={dhp.get('mismatch_pct', 100.0):.4f}% "
+            f"exact_rgb={dhp.get('exact_rgb_match')}"
+        )
+        if not dhp.get("comparable") and dhp.get("reason"):
+            dh_line += f" reason={dhp.get('reason')!r}"
+        lines.append(dh_line)
     if report.get("cursor_diff") is not None:
         cd = report["cursor_diff"]
         lines.append(
@@ -1080,8 +1399,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     exp_w, exp_h = args.expected_size
 
+    is_both = False
     secondary_heads: dict[str, Any] = {}
+    dual_head_parity: dict[str, Any] | None = None
     cursor_diff: dict[str, Any] | None = None
+    cursor_diffs_by_head: dict[str, dict[str, Any] | None] = {}
     pointer_injection: dict[str, Any] | None = None
     consoles: list[dict[str, Any]] = []
 
@@ -1109,6 +1431,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             out_png = args.out_png
             temp_out: Path | None = None
+            temp_vgpu_out: Path | None = None
             if out_png is None:
                 fd, raw_png = tempfile.mkstemp(prefix="rxnu_fb_", suffix=".png")
                 os.close(fd)
@@ -1129,6 +1452,7 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         capture_device_for_after = "gop"
                     elif args.device.strip().lower() == "both":
+                        is_both = True
                         base_stem = out_png.with_suffix("")
                         gop_png = Path(f"{base_stem}_gop.png") if args.out_png else out_png
                         gop_im, gop_meta = capture_qmp_frame_to_png(
@@ -1145,11 +1469,14 @@ def main(argv: list[str] | None = None) -> int:
                             "analysis": gop_analysis,
                         }
 
-                        vgpu_png = (
-                            Path(f"{base_stem}_vgpu0.png")
-                            if args.out_png
-                            else Path(f"{out_png}_vgpu0.png")
-                        )
+                        if args.out_png:
+                            vgpu_png = Path(f"{base_stem}_vgpu0.png")
+                        else:
+                            temp_vgpu_out = Path(f"{out_png}_vgpu0.png")
+                            vgpu_png = temp_vgpu_out
+
+                        vgpu_im: Image.Image | None = None
+                        vgpu_analysis: dict[str, Any] | None = None
                         try:
                             vgpu_im, vgpu_meta = capture_qmp_frame_to_png(
                                 qmp,
@@ -1165,15 +1492,25 @@ def main(argv: list[str] | None = None) -> int:
                             }
                         except QmpError as vgpu_err:
                             vgpu_im = None
-                            secondary_heads["vgpu0"] = {"error": str(vgpu_err)}
+                            vgpu_analysis = None
+                            secondary_heads["vgpu0"] = {
+                                "error": f"[vgpu0] capture error: {vgpu_err}",
+                            }
                             if not args.out_png and vgpu_png.exists():
                                 vgpu_png.unlink(missing_ok=True)
+
+                        dual_head_parity = compute_dual_head_parity(
+                            gop_im,
+                            vgpu_im,
+                            gop_analysis,
+                            vgpu_analysis,
+                        )
 
                         # Prefer whichever head has rendered GUI window content (or higher color richness)
                         if (
                             vgpu_im is not None
-                            and secondary_heads["vgpu0"]["analysis"]["unique_colors"]
-                            > gop_analysis["unique_colors"]
+                            and vgpu_analysis is not None
+                            and vgpu_analysis["unique_colors"] > gop_analysis["unique_colors"]
                         ):
                             primary_im = vgpu_im
                             capture_meta = secondary_heads["vgpu0"]["capture"]
@@ -1214,6 +1551,7 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         time.sleep(max(0, args.cursor_settle_ms) / 1000.0)
                         temp_after: Path | None = None
+                        temp_after_vgpu: Path | None = None
                         after_png = args.out_after_png
                         if after_png is None:
                             fd2, raw_after = tempfile.mkstemp(prefix="rxnu_fb_after_", suffix=".png")
@@ -1229,6 +1567,72 @@ def main(argv: list[str] | None = None) -> int:
                                     width=exp_w,
                                     height=exp_h,
                                 )
+                                cursor_diff = compute_cursor_frame_diff(primary_im, after_im)
+                                if args.out_after_png is not None:
+                                    cursor_diff["after_png"] = after_meta["out_png"]
+                            elif is_both:
+                                after_stem = after_png.with_suffix("")
+                                gop_after_png = (
+                                    Path(f"{after_stem}_gop.png")
+                                    if args.out_after_png is not None
+                                    else after_png
+                                )
+                                gop_after_im, gop_after_meta = capture_qmp_frame_to_png(
+                                    qmp,
+                                    out_png=gop_after_png,
+                                    device="gop",
+                                    head=args.head,
+                                    consoles=consoles,
+                                )
+                                gop_cd = compute_cursor_frame_diff(gop_im, gop_after_im)
+                                if args.out_after_png is not None:
+                                    gop_cd["after_png"] = gop_after_meta["out_png"]
+                                cursor_diffs_by_head["gop"] = gop_cd
+                                secondary_heads["gop"]["cursor_diff"] = gop_cd
+
+                                if vgpu_im is not None:
+                                    if args.out_after_png is not None:
+                                        vgpu_after_png = Path(f"{after_stem}_vgpu0.png")
+                                    else:
+                                        temp_after_vgpu = Path(f"{after_png}_vgpu0.png")
+                                        vgpu_after_png = temp_after_vgpu
+                                    try:
+                                        vgpu_after_im, vgpu_after_meta = capture_qmp_frame_to_png(
+                                            qmp,
+                                            out_png=vgpu_after_png,
+                                            device="vgpu0",
+                                            head=args.head,
+                                            consoles=consoles,
+                                        )
+                                        vgpu_cd = compute_cursor_frame_diff(vgpu_im, vgpu_after_im)
+                                        if args.out_after_png is not None:
+                                            vgpu_cd["after_png"] = vgpu_after_meta["out_png"]
+                                        cursor_diffs_by_head["vgpu0"] = vgpu_cd
+                                        secondary_heads["vgpu0"]["cursor_diff"] = vgpu_cd
+                                    except QmpError as vgpu_after_err:
+                                        err_cd: dict[str, Any] = {
+                                            "comparable": False,
+                                            "reason": str(vgpu_after_err),
+                                            "error": str(vgpu_after_err),
+                                            "changed_pixels": 0,
+                                            "changed_pct": 0.0,
+                                            "cursor_moved_ok": False,
+                                        }
+                                        cursor_diffs_by_head["vgpu0"] = err_cd
+                                        secondary_heads["vgpu0"]["cursor_diff"] = err_cd
+
+                                chosen_after_im = (
+                                    vgpu_after_im
+                                    if (
+                                        capture_device_for_after == "vgpu0"
+                                        and "vgpu0" in cursor_diffs_by_head
+                                        and not (cursor_diffs_by_head["vgpu0"] or {}).get("error")
+                                    )
+                                    else gop_after_im
+                                )
+                                if args.out_after_png is not None:
+                                    chosen_after_im.save(args.out_after_png, format="PNG")
+                                cursor_diff = cursor_diffs_by_head.get(capture_device_for_after) or gop_cd
                             else:
                                 after_im, after_meta = capture_qmp_frame_to_png(
                                     qmp,
@@ -1237,16 +1641,24 @@ def main(argv: list[str] | None = None) -> int:
                                     head=args.head,
                                     consoles=consoles,
                                 )
-                            cursor_diff = compute_cursor_frame_diff(primary_im, after_im)
-                            if args.out_after_png is not None:
-                                cursor_diff["after_png"] = after_meta["out_png"]
+                                cursor_diff = compute_cursor_frame_diff(primary_im, after_im)
+                                if args.out_after_png is not None:
+                                    cursor_diff["after_png"] = after_meta["out_png"]
                         finally:
                             if temp_after is not None and temp_after.exists():
                                 temp_after.unlink(missing_ok=True)
+                            if temp_after_vgpu is not None and temp_after_vgpu.exists():
+                                temp_after_vgpu.unlink(missing_ok=True)
             finally:
                 if temp_out is not None and temp_out.exists():
                     temp_out.unlink(missing_ok=True)
                     capture_meta.pop("out_png", None)
+                    if "gop" in secondary_heads and "capture" in secondary_heads["gop"]:
+                        secondary_heads["gop"]["capture"].pop("out_png", None)
+                if temp_vgpu_out is not None and temp_vgpu_out.exists():
+                    temp_vgpu_out.unlink(missing_ok=True)
+                    if "vgpu0" in secondary_heads and "capture" in secondary_heads["vgpu0"]:
+                        secondary_heads["vgpu0"]["capture"].pop("out_png", None)
 
     except (QmpError, OSError) as exc:
         err_report = {
@@ -1261,8 +1673,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[FB-VERIFY] ERROR: {exc}", file=sys.stderr)
         return EXIT_RUNTIME_ERROR
 
-    analysis = analyze_framebuffer_image(primary_im, exp_w, exp_h)
-    passed, failures = evaluate_gates(analysis, cursor_diff, args)
+    if is_both:
+        analysis = secondary_heads[capture_device_for_after]["analysis"]
+        passed, failures = evaluate_dual_head_gates(
+            secondary_heads,
+            dual_head_parity,
+            cursor_diffs_by_head if args.cursor_diff else None,
+            args,
+        )
+    else:
+        analysis = analyze_framebuffer_image(primary_im, exp_w, exp_h)
+        passed, failures = evaluate_gates(analysis, cursor_diff, args)
 
     report: dict[str, Any] = {
         "passed": passed,
@@ -1273,6 +1694,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     if secondary_heads:
         report["heads"] = secondary_heads
+    if dual_head_parity is not None:
+        report["dual_head_parity"] = dual_head_parity
     if pointer_injection is not None:
         report["pointer_injection"] = pointer_injection
     if cursor_diff is not None:

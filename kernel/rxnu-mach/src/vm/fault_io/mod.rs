@@ -88,6 +88,7 @@ impl TaskVmSpace {
                 unaligned_len: size_bytes,
                 prot,
                 is_jit: false,
+                user_tag: 0,
                 source: VmaSource::DriverSharedPhys {
                     phys_addrs,
                     base_index,
@@ -368,5 +369,4 @@ impl TaskVmSpace {
             }
         }
     }
-
 }

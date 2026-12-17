@@ -6,8 +6,9 @@ use super::*;
 fn capture_ring3_ctx_from_trap_frame(frame: &TrapFrame) -> SavedRing3Context {
     let cur_gs = unsafe { rdmsr(0xC000_0102) };
     let mut cur_fx = FxsaveArea::new_default();
+    let mut cur_ymm = AvxYmmHiArea::ZERO;
     unsafe {
-        hw_fxsave64(&mut cur_fx);
+        hw_xsave_simd(&mut cur_fx, &mut cur_ymm);
     }
     SavedRing3Context {
         rax: frame.rax,
@@ -33,6 +34,7 @@ fn capture_ring3_ctx_from_trap_frame(frame: &TrapFrame) -> SavedRing3Context {
         cr3_phys: active_cr3(),
         user_gs_base: cur_gs,
         fxsave: cur_fx,
+        ymm_hi: cur_ymm,
     }
 }
 
@@ -42,7 +44,7 @@ fn apply_sanitized_ring3_ctx_to_trap_frame(frame: &mut TrapFrame, raw_next: &Sav
     switch_cr3(next.cr3_phys);
     unsafe {
         wrmsr(0xC000_0102, next.user_gs_base);
-        hw_fxrstor64(&next.fxsave);
+        hw_xrstor_simd(&next.fxsave, &next.ymm_hi);
     }
     frame.rax = next.rax;
     frame.rbx = next.rbx;
@@ -71,7 +73,7 @@ unsafe fn write_sanitized_switch_iret_buf(raw_next: &SavedRing3Context) {
     let next = raw_next.sanitized_for_ring3();
     switch_cr3(next.cr3_phys);
     wrmsr(0xC000_0102, next.user_gs_base);
-    hw_fxrstor64(&next.fxsave);
+    hw_xrstor_simd(&next.fxsave, &next.ymm_hi);
     let cpu = current_cpu_slot();
     PER_CPU_GS_SCRATCH[cpu].switch_buf_ptr =
         core::ptr::addr_of!(PER_CPU_GS_SCRATCH[cpu].switch_iret_buf) as u64;
@@ -466,6 +468,9 @@ fn finalize_sysret_or_iret_fallback(frame: &mut SyscallFrame, rax_val: i64) -> R
     frame.user_rflags =
         (frame.user_rflags & (crate::arch::USER_RFLAGS_SAFE_MASK | 1)) | crate::arch::USER_RFLAGS_IF_ENABLED;
     if is_safe_sysret_rip_rsp(frame.user_rip, frame.user_rsp) {
+        unsafe {
+            restore_current_cpu_syscall_fx();
+        }
         return RawSyscallOutcome { rax_val, mode: 0 };
     }
     let fallback_ctx = frame.to_saved_ring3_context(

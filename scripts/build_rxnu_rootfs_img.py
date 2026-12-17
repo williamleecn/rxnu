@@ -1,37 +1,41 @@
 #!/usr/bin/env python3
 """
 `build_rxnu_rootfs_img.py` — Cross-Platform (Linux & macOS) Pure-Python
-Dual-Partition UEFI GPT (`Apple_HFS` + `RXNUOVL1`) RootFS Image Builder.
+Dual-Partition UEFI GPT (`Apple_APFS` / `Apple_HFS` + `RXNUOVL1`) RootFS Image Builder.
 
 Zero `hdiutil`, zero `mount`, zero `sudo`, zero third-party packages — runs
 identically inside unprivileged Linux CI/agent sandboxes and on macOS:
 
-  - GPT Partition 1 (`Apple_HFS`, `48465300-0000-11AA-AA11-00306543ECAC`):
-    Byte-for-byte intact official Apple `BaseSystem_15.2` HFS+ root volume
+  - GPT Partition 1 (`Apple_APFS` `7C3457EF-0000-11AA-AA11-00306543ECAC` or
+    `Apple_HFS` `48465300-0000-11AA-AA11-00306543ECAC`):
+    Byte-for-byte intact official Apple `BaseSystem_26.7.3` APFS root volume
     (all `com.apple.decmpfs` compressed Mach-O binaries untouched).
   - GPT Partition 2 (`RXNU_OVERLAY`, `52584E55-4F56-4C59-8000-000000000001`,
-    magic `RXNUOVL1`): Declarative overlay partition packed from `rootfs/`
+    magic `RXNUOVL1`): Declarative overlay partition packed from `rootfs_26/`
     (`overlay.json`, `common/`, `profiles/cli/`, `profiles/gui/`) into the
-    128 MiB free tail space of Apple's GPT (auto-expanding up to 4 GiB if needed).
+    free tail space of Apple's GPT (auto-expanding up to 4 GiB if needed).
 """
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
 
 import argparse
 import datetime
 import json
 import os
+from pathlib import Path
 import shutil
 import stat
 import struct
-import sys
-import zlib
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-
-sys.dont_write_bytecode = True
+import zlib
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
-DEFAULT_ROOTFS_DIR = REPO_ROOT / "rootfs"
+DEFAULT_ROOTFS_DIR = REPO_ROOT / "rootfs_26"
 
 SECTOR_SIZE = 512
 RXNU_MAX_SATA_SECTORS = 8_388_608  # 4096 MiB SATA root probe window in production_boot.rs
@@ -74,7 +78,6 @@ FLAG_EAGER = 0x0001
 SKIP_NAMES = {".DS_Store", ".gitkeep"}
 
 sys.path.insert(0, str(SCRIPT_DIR))
-import extract_basesystem_hfs  # noqa: E402
 import rxnu_sysmond_builder  # noqa: E402
 
 
@@ -121,7 +124,6 @@ def collect_tree_entries(
         files = sorted(f for f in files if f not in SKIP_NAMES)
         rel_root = Path(root).relative_to(src_dir)
 
-        # Handle symlinked directories if any
         kept_dirs = []
         for d in dirs:
             src_sub = Path(root) / d
@@ -163,7 +165,7 @@ def build_rxnuovl1_partition(
     use_host_vim: bool,
     base_label: str,
 ) -> Tuple[bytes, Dict[str, int]]:
-    """Packs `rootfs/` + optional host Vim runtime + extra overlays into an `RXNUOVL1` binary partition."""
+    """Packs `rootfs_26/` + optional host Vim runtime + extra overlays into an `RXNUOVL1` binary partition."""
     spec_path = rootfs_dir / "overlay.json"
     if not spec_path.is_file():
         raise FileNotFoundError(f"Missing overlay manifest: {spec_path}")
@@ -309,7 +311,7 @@ def build_rxnuovl1_partition(
                 mode & 0x7FFF,
                 flags,
                 len(path_b),
-                0,  # placeholder data_lba
+                0,
                 len(data),
                 fnv1a64(data),
             )
@@ -380,7 +382,7 @@ def inject_rxnuovl1_into_gpt_image(
         if pri_hdr[0:8] != b"EFI PART":
             raise RuntimeError(f"{img_path}: missing Primary GPT 'EFI PART'")
         hdr_size = struct.unpack_from("<I", pri_hdr, 12)[0]
-        first_usable, last_usable = struct.unpack_from("<QQ", pri_hdr, 40)
+        first_usable, _last_usable = struct.unpack_from("<QQ", pri_hdr, 40)
         entries_lba, num_entries, entry_size = struct.unpack_from("<QII", pri_hdr, 72)
 
         array_bytes_len = num_entries * entry_size
@@ -388,7 +390,6 @@ def inject_rxnuovl1_into_gpt_image(
         f.seek(entries_lba * SECTOR_SIZE)
         raw_entries = bytearray(f.read(array_bytes_len))
 
-        # Keep all existing non-overlay partitions and find highest used LBA
         root_found = False
         max_used_lba = first_usable - 1
         free_slot_idx: Optional[int] = None
@@ -419,7 +420,6 @@ def inject_rxnuovl1_into_gpt_image(
         ovl_first_lba = align_up(max_used_lba + 1, 8)
         ovl_last_lba = ovl_first_lba + ovl_sectors - 1
 
-        # Determine final total sectors (reuse existing trailing space if it fits, else grow cleanly)
         min_needed_sectors = ovl_last_lba + 1 + array_sectors + 1
         total_sectors = max(orig_sectors, align_up(min_needed_sectors, 8))
         if total_sectors > RXNU_MAX_SATA_SECTORS and not force_size:
@@ -434,7 +434,6 @@ def inject_rxnuovl1_into_gpt_image(
         if ovl_last_lba > new_last_usable:
             raise RuntimeError("Internal GPT sizing calculation error")
 
-        # Write Partition 2 entry
         ent = bytearray(entry_size)
         ent[0:16] = RXNU_OVERLAY_TYPE_GUID
         ent[16:32] = RXNU_OVERLAY_UNIQUE_GUID
@@ -445,21 +444,17 @@ def inject_rxnuovl1_into_gpt_image(
 
         entries_crc = crc32_ieee(bytes(raw_entries))
 
-        # Update Protective MBR total sector count if grown
         if total_sectors != orig_sectors:
             mbr_sectors = min(total_sectors - 1, 0xFFFFFFFF)
             struct.pack_into("<I", mbr, 446 + 12, mbr_sectors)
             f.seek(0)
             f.write(mbr)
 
-        # Ensure file size covers backup GPT
         f.truncate(total_sectors * SECTOR_SIZE)
 
-        # Write Partition 2 RXNUOVL1 payload
         f.seek(ovl_first_lba * SECTOR_SIZE)
         f.write(ovl_bytes)
 
-        # Update Primary GPT header & entries
         struct.pack_into("<QQ", pri_hdr, 24, 1, backup_hdr_lba)
         struct.pack_into("<QQ", pri_hdr, 40, first_usable, new_last_usable)
         struct.pack_into("<QIII", pri_hdr, 72, entries_lba, num_entries, entry_size, entries_crc)
@@ -472,7 +467,6 @@ def inject_rxnuovl1_into_gpt_image(
         f.seek(entries_lba * SECTOR_SIZE)
         f.write(raw_entries)
 
-        # Write Backup GPT entries & Backup GPT header
         bak_hdr = bytearray(pri_hdr)
         struct.pack_into("<QQ", bak_hdr, 24, backup_hdr_lba, 1)
         struct.pack_into("<Q", bak_hdr, 72, backup_entries_lba)
@@ -490,8 +484,8 @@ def inject_rxnuovl1_into_gpt_image(
     return total_sectors, ovl_first_lba, ovl_sectors
 
 
-def verify_rxnu_rootfs_image(img_path: Path) -> Dict[str, int]:
-    """Validates Protective MBR, Primary & Backup GPT CRCs, HFS+ Partition 1, and RXNUOVL1 Partition 2."""
+def verify_rxnu_rootfs_image(img_path: Path) -> Dict[str, object]:
+    """Validates Protective MBR, Primary & Backup GPT CRCs, APFS/HFS+ Partition 1, and RXNUOVL1 Partition 2."""
     size_bytes = img_path.stat().st_size
     total_sectors = size_bytes // SECTOR_SIZE
     with open(img_path, "rb") as f:
@@ -516,7 +510,6 @@ def verify_rxnu_rootfs_image(img_path: Path) -> Dict[str, int]:
         if crc32_ieee(raw_entries) != stored_ent_crc:
             raise RuntimeError("Primary GPT Entries CRC32 mismatch")
 
-        # Verify Backup GPT header CRC32 too
         f.seek(bak_lba * SECTOR_SIZE)
         bak_hdr = bytearray(f.read(SECTOR_SIZE))
         if bak_hdr[0:8] != b"EFI PART":
@@ -577,7 +570,6 @@ def verify_rxnu_rootfs_image(img_path: Path) -> Dict[str, int]:
                 1 for x in struct.unpack_from(f"<{max_fs}Q", nxsb, 184) if x != 0
             )
 
-        # Verify RXNUOVL1 superblock & table FNV-1a64
         f.seek(ovl_span[0] * SECTOR_SIZE)
         sb = f.read(SECTOR_SIZE)
         if sb[0:8] != RXNU_OVERLAY_MAGIC:
@@ -607,18 +599,18 @@ def verify_rxnu_rootfs_image(img_path: Path) -> Dict[str, int]:
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Cross-platform (Linux & macOS) pure-Python RXNU GPT (HFS+ + RXNUOVL1) RootFS builder."
+        description="Cross-platform (Linux & macOS) pure-Python RXNU GPT (APFS/HFS+ + RXNUOVL1) RootFS builder."
     )
     src_grp = ap.add_mutually_exclusive_group(required=True)
     src_grp.add_argument(
         "--base-dmg",
         type=Path,
-        help="Path to official Apple BaseSystem_15.2_24C101.dmg",
+        help="Path to official Apple BaseSystem_26.7.3_25G342.dmg",
     )
     src_grp.add_argument(
         "--base-img",
         type=Path,
-        help="Path to an already-extracted BaseSystem_15.2 GPT + HFS+ .img",
+        help="Path to an already-extracted BaseSystem_26.7.3 GPT + APFS .img",
     )
     src_grp.add_argument(
         "--update-in-place",
@@ -627,14 +619,16 @@ def parse_args() -> argparse.Namespace:
     )
     src_grp.add_argument(
         "--verify-only",
-        type=Path,
-        help="Verify GPT CRCs, HFS+ Partition 1, and RXNUOVL1 Partition 2 on an existing .img",
+        nargs="?",
+        const=True,
+        default=None,
+        help="Verify GPT CRCs, APFS/HFS+ Partition 1, and RXNUOVL1 Partition 2 on an existing .img (or --output path)",
     )
     ap.add_argument(
         "--output", "-o",
         type=Path,
         default=None,
-        help="Output path for rebuilt BaseSystem_15.2_rxnu.img (required for --base-dmg / --base-img)",
+        help="Output path for rebuilt BaseSystem_26.7.3_rxnu.img (required for --base-dmg / --base-img)",
     )
     ap.add_argument(
         "--rootfs-dir",
@@ -688,7 +682,6 @@ def extract_dmg_to_raw(dmg_path: Path, dst_path: Path) -> None:
             and head[512:520] == b"EFI PART"
         )
         if is_raw_gpt and sz > 1024:
-            # Determine exact GPT raw byte length from BackupLBA + 1 (excludes trailing UDIF koly/plist)
             _, bak_lba = struct.unpack_from("<QQ", head, 512 + 24)
             raw_bytes = min(sz, (bak_lba + 1) * SECTOR_SIZE)
             f.seek(0)
@@ -701,6 +694,14 @@ def extract_dmg_to_raw(dmg_path: Path, dst_path: Path) -> None:
                     out.write(chunk)
                     rem -= len(chunk)
             return
+
+    try:
+        import extract_basesystem_hfs  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Compressed UDIF DMG '{dmg_path}' requires extract_basesystem_hfs.py; "
+            "pass a raw GPT/UDRO DMG (BaseSystem_26.7.3) or an extracted --base-img instead."
+        ) from exc
     extract_basesystem_hfs.extract_udif_to_sparse_raw(str(dmg_path), str(dst_path))
 
 
@@ -708,12 +709,18 @@ def main() -> None:
     args = parse_args()
 
     if args.verify_only is not None:
-        info = verify_rxnu_rootfs_image(args.verify_only)
+        verify_target = Path(args.verify_only) if isinstance(args.verify_only, str) else args.output
+        if verify_target is None:
+            print("Error: --verify-only requires an image path argument or --output <IMG>", file=sys.stderr)
+            sys.exit(1)
+        info = verify_rxnu_rootfs_image(verify_target)
+        total_sectors = int(info["total_sectors"])
+        ovl_sectors = int(info["ovl_sectors"])
         print(
-            f"[build_rxnu_rootfs_img] VALID '{args.verify_only}': "
-            f"{(info['total_sectors'] * SECTOR_SIZE) / (1024 ** 3):.2f} GiB, "
+            f"[build_rxnu_rootfs_img] VALID '{verify_target}': "
+            f"{(total_sectors * SECTOR_SIZE) / (1024 ** 3):.2f} GiB, "
             f"{format_fs_summary(info)}, "
-            f"RXNUOVL1={info['ovl_entries']} entries ({(info['ovl_sectors'] * SECTOR_SIZE) / (1024 ** 2):.2f} MiB @ LBA {info['ovl_first_lba']})"
+            f"RXNUOVL1={info['ovl_entries']} entries ({(ovl_sectors * SECTOR_SIZE) / (1024 ** 2):.2f} MiB @ LBA {info['ovl_first_lba']})"
         )
         return
 
@@ -744,10 +751,12 @@ def main() -> None:
         )
         inject_rxnuovl1_into_gpt_image(target, ovl_bytes, force_size=args.force_size)
         info = verify_rxnu_rootfs_image(target)
+        total_sectors = int(info["total_sectors"])
+        ovl_sectors = int(info["ovl_sectors"])
         print(
             f"[build_rxnu_rootfs_img] UPDATED '{target}' in-place: "
-            f"{(info['total_sectors'] * SECTOR_SIZE) / (1024 ** 3):.2f} GiB, "
-            f"RXNUOVL1={info['ovl_entries']} entries ({(info['ovl_sectors'] * SECTOR_SIZE) / (1024 ** 2):.2f} MiB @ LBA {info['ovl_first_lba']}, "
+            f"{(total_sectors * SECTOR_SIZE) / (1024 ** 3):.2f} GiB, "
+            f"RXNUOVL1={info['ovl_entries']} entries ({(ovl_sectors * SECTOR_SIZE) / (1024 ** 2):.2f} MiB @ LBA {info['ovl_first_lba']}, "
             f"eager={counts['eager_files']}, lazy={counts['lazy_files']}, dirs={counts['dirs']}, whiteouts={counts['whiteouts']})"
         )
         return
@@ -780,14 +789,16 @@ def main() -> None:
         inject_rxnuovl1_into_gpt_image(tmp_img, ovl_bytes, force_size=args.force_size)
         info = verify_rxnu_rootfs_image(tmp_img)
         os.replace(tmp_img, out_path)
+        total_sectors = int(info["total_sectors"])
+        ovl_sectors = int(info["ovl_sectors"])
         print(
             f"[build_rxnu_rootfs_img] READY '{out_path}': "
-            f"{(info['total_sectors'] * SECTOR_SIZE) / (1024 ** 3):.2f} GiB "
+            f"{(total_sectors * SECTOR_SIZE) / (1024 ** 3):.2f} GiB "
             f"({format_fs_summary(info)}, "
-            f"RXNUOVL1={info['ovl_entries']} entries / {(info['ovl_sectors'] * SECTOR_SIZE) / (1024 ** 2):.2f} MiB @ LBA {info['ovl_first_lba']}, "
+            f"RXNUOVL1={info['ovl_entries']} entries / {(ovl_sectors * SECTOR_SIZE) / (1024 ** 2):.2f} MiB @ LBA {info['ovl_first_lba']}, "
             f"eager={counts['eager_files']}, lazy={counts['lazy_files']}, dirs={counts['dirs']}, whiteouts={counts['whiteouts']})"
         )
-        print(f"[build_rxnu_rootfs_img] Boot with: BASESYSTEM_HFS_IMG={out_path} ./scripts/run_qemu_v6_launchd.sh")
+        print(f"[build_rxnu_rootfs_img] Verify with: python3 scripts/verify_macos26_gui.py --stages 20 --basesystem {out_path}")
     finally:
         if tmp_img.exists():
             try:

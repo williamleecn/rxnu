@@ -430,6 +430,7 @@ pub(crate) struct VmaArea {
     pub(crate) unaligned_len: usize,
     pub(crate) prot: VmProt,
     pub is_jit: bool,
+    pub user_tag: u8,
     pub(crate) source: VmaSource,
 }
 

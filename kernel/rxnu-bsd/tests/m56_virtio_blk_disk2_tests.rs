@@ -85,9 +85,10 @@ fn stage_m56_virtio_blk_disk2_multi_sector_rw_unaligned_rmw_flush_and_ioregistry
 
     let mut fds = FdTable::new_with_stdio(Arc::clone(&vfs));
 
-    // Read-only disk0 rejects write with EROFS when opened O_RDWR
-    let ro_fd = fds.open("/dev/rdisk0s2", O_RDWR).expect("open rdisk0s2");
-    assert_eq!(fds.write(ro_fd, b"deny"), Err(Errno::Erofs));
+    // Read-only disk0 rejects O_RDWR open with EROFS (XNU spec_open) and rejects write on O_RDONLY fd
+    assert_eq!(fds.open("/dev/rdisk0s2", O_RDWR), Err(Errno::Erofs));
+    let ro_fd = fds.open("/dev/rdisk0s2", O_RDONLY).expect("open rdisk0s2 O_RDONLY");
+    assert_eq!(fds.write(ro_fd, b"deny"), Err(Errno::Ebadf));
     let _ = fds.close(ro_fd);
 
     // Whole /dev/disk2 exposes a valid IEEE CRC-32 GPT with "VirtIO Block Data" at LBA 64

@@ -8,7 +8,7 @@
     <array>
         <string>/bin/bash</string>
         <string>-c</string>
-        <string>export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/private/var/root TERM=vt100 GOROOT=/usr/local SDKROOT=/usr/local/sdk/MacOSX15.2.sdk; echo "[org.rxnu.console] /bin/bash console ready (PID=$$ PPID=$PPID)"; exec /bin/bash --norc --noprofile -s</string>
+        <string>export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/private/var/root TERM=vt100 GOROOT=/usr/local SDKROOT=/usr/local/sdk/MacOSX26.7.sdk; echo "[org.rxnu.console] /bin/bash console ready (PID=$$ PPID=$PPID)"; exec /bin/bash --norc --noprofile -s</string>
     </array>
     <key>RunAtLoad</key><true/>
     <key>AbandonProcessGroup</key><true/>

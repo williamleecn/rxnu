@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Per-Task Virtual Memory Space (`TaskVmSpace`) — Stage M22..Wave 13 Interval-Splitting VMA Engine:
+//! Per-Task Virtual Memory Space (`TaskVmSpace`) — Stage M22..Phase LVII Interval-Splitting VMA Engine:
 //! 1. Independent per-process 4-level `CR3` hardware page tables (`UserPmap`) OR shared kernel `Pmap`.
 //! 2. Interval-splitting VMA tree (`BTreeMap<u64, VmaArea>`) supporting `PROT_NONE` address reservations,
 //!    `MAP_FIXED` sub-range carving/overwrite (`dyld4` 6-segment dylib loader), `MAP_JIT` (`VmProt::RWX`),
-//!    sub-range `mprotect`, zero-copy shared `MemoryEntry` sub-range splitting, and sub-range `munmap`.
+//!    `VM_MAKE_TAG` `user_tag: u8` preservation (`leaks` / `vmmap` / `top`), sub-range `mprotect`,
+//!    zero-copy shared `MemoryEntry` sub-range splitting, and sub-range `munmap`.
 //! 3. Zero-`BTreeMap` `PTE_BORROWED_RO` (`Bit 9`) Cross-Process Immutable Page-Cache Frame Sharing with
 //!    `32`-page (`128 KiB`) clustered `#PF` read-ahead, `64`-page (`256 KiB`) eager `mmap` PTE installation,
 //!    automatic BSS tail zero-fill, `MAP_PRIVATE` Copy-on-Write (`CoW`), and Pinned Clock-LRU `GLOBAL_FILE_PAGE_CACHE`.
@@ -37,6 +38,18 @@ pub use cluster_fault::*;
 pub use consts::*;
 pub use task_ctx::*;
 use cache::{align_up_page, ResidentPage, VmaArea, VmaSource};
+
+/// Extended VMA metadata returned for `MIG 4815` (`mach_vm_region_recurse`) and `MIG 4816` (`mach_vm_region`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmRegionQueryInfo {
+    pub start_vaddr: u64,
+    pub size_bytes: u64,
+    pub prot: VmProt,
+    pub user_tag: u8,
+    pub is_shared: bool,
+    pub file_offset: u64,
+    pub resident_pages: u32,
+}
 
 /// Manages a user task's Mach VM allocations, interval-splitting VMAs, lazy file `mmap`s, CoW pages, and driver grants.
 pub struct TaskVmSpace {
@@ -134,6 +147,37 @@ impl TaskVmSpace {
     #[inline]
     pub fn resident_page_count(&self) -> usize {
         self.resident.len() + self.borrowed_ro_pages
+    }
+
+    /// Counts actual entries in `self.resident` within `[start_va, start_va + size_bytes)` in
+    /// `O(resident_in_range)` via `BTreeMap::range(start_va..end_va).count()`, avoiding sparse
+    /// `512 MiB` `MALLOC_NANO` virtual span inflation in `top` and `leaks`.
+    pub fn count_resident_pages_in_range(&self, start_va: u64, size_bytes: usize) -> u32 {
+        if size_bytes == 0 {
+            return 0;
+        }
+        let aligned_start = start_va & !0xFFFu64;
+        let end_va = aligned_start.saturating_add(align_up_page(size_bytes) as u64);
+        if end_va <= aligned_start {
+            return 0;
+        }
+        self.resident
+            .range(aligned_start..end_va)
+            .count()
+            .min(u32::MAX as usize) as u32
+    }
+
+    /// Bounded non-zero mapped footprint fallback (in 4 KiB pages) when a live task's VMAs have not
+    /// yet faulted physical pages into `self.resident`, capping each VMA at `8` pages (`32 KiB`)
+    /// so sparse `512 MiB` `MALLOC_NANO` reservations never inflate `TASK_VM_INFO`.
+    pub fn mapped_footprint_fallback_pages(&self) -> u64 {
+        let mut pages = 0u64;
+        for vma in self.vmas.values() {
+            if !vma.prot.is_none() {
+                pages = pages.saturating_add(((vma.size_bytes / PAGE_SIZE) as u64).clamp(1, 8));
+            }
+        }
+        pages.clamp(16, 128)
     }
 
     /// Number of per-page entries stored in `self.resident` (`0` for untouched `PTE_BORROWED_RO` pages!).
@@ -285,6 +329,7 @@ impl TaskVmSpace {
                 unaligned_len: run_bytes,
                 prot,
                 is_jit: false,
+                user_tag: 0,
                 source: VmaSource::DriverSharedPhys {
                     phys_addrs: Arc::new(run_pas),
                     base_index: 0,
@@ -354,6 +399,55 @@ impl TaskVmSpace {
             next_vma.size_bytes as u64,
             next_vma.prot,
         ))
+    }
+
+    /// Queries full VMA metadata (`user_tag`, `is_shared`, `file_offset`, and real `resident_pages`)
+    /// for the region containing or immediately following `query_addr` (`MIG 4815` / `MIG 4816`).
+    pub fn query_vm_region_info(&self, query_addr: u64) -> Option<VmRegionQueryInfo> {
+        let vma = if let Some(v) = self.find_vma_containing(query_addr) {
+            v
+        } else {
+            self.vmas.range(query_addr..).next()?.1
+        };
+        let (is_shared, file_offset) = match vma.source {
+            VmaSource::DriverSharedPhys { base_index, .. } => {
+                (true, (base_index as u64) * (PAGE_SIZE as u64))
+            }
+            VmaSource::LazyFile { file_offset, .. } => (false, file_offset),
+            VmaSource::StaticBuffer { data_offset, .. } => (false, data_offset as u64),
+            VmaSource::AnonymousZero => (false, 0),
+        };
+        let resident_pages = if vma.prot.is_none() {
+            0
+        } else {
+            self.count_resident_pages_in_range(vma.start_vaddr, vma.size_bytes)
+        };
+        Some(VmRegionQueryInfo {
+            start_vaddr: vma.start_vaddr,
+            size_bytes: vma.size_bytes as u64,
+            prot: vma.prot,
+            user_tag: vma.user_tag,
+            is_shared,
+            file_offset,
+            resident_pages,
+        })
+    }
+
+    /// Sets `user_tag` (`VM_MAKE_TAG(tag)` -> `(flags >> 24) & 0xff`) on the VMA containing `vaddr`.
+    pub fn set_vma_user_tag(&mut self, vaddr: u64, user_tag: u8) -> bool {
+        let page_va = vaddr & !0xFFFu64;
+        if let Some((_, vma)) = self.vmas.range_mut(..=page_va).next_back() {
+            if page_va < vma.end_vaddr() {
+                vma.user_tag = user_tag;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `user_tag` of the VMA containing `vaddr`, if mapped.
+    pub fn vma_user_tag(&self, vaddr: u64) -> Option<u8> {
+        self.find_vma_containing(vaddr & !0xFFFu64).map(|v| v.user_tag)
     }
 
     #[inline]
@@ -484,6 +578,7 @@ impl TaskVmSpace {
                 unaligned_len: orig.unaligned_len.min(left_size),
                 prot: orig.prot,
                 is_jit: orig.is_jit,
+                user_tag: orig.user_tag,
                 source: left_src,
             },
         );
@@ -495,6 +590,7 @@ impl TaskVmSpace {
                 unaligned_len: orig.unaligned_len.saturating_sub(left_size).max(right_size),
                 prot: orig.prot,
                 is_jit: orig.is_jit,
+                user_tag: orig.user_tag,
                 source: right_src,
             },
         );

@@ -94,6 +94,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     root_vfs
         .default_hid
         .attach_hid_system(Arc::clone(&gfx_core.hid_system));
+    crate::devtools_gui_boot::register_tahoe_hdix_and_dirhelper_hooks(&registry, &root_vfs);
     let vtd_guard = init_vtd_and_e1000e(ctx, &registry, &pci_mgr, &root_vfs);
     if let Some(ref vtd) = vtd_guard {
         crate::gpu_hid_boot::init_virtio_gpu_and_hid_subsystem(

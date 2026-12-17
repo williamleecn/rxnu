@@ -1,5 +1,7 @@
-//! `com.apple.bsd.dirhelper` Bootstrap/XPC Fallback & `MIG 47213 -> 47313` (`0xb86d -> 0xb8d1`)
-//! Kernel Server Fallback (`libsystem_c` / `libsystem_coreservices` `__dirhelper_create_user_local`).
+#![forbid(unsafe_code)]
+
+//! `com.apple.bsd.dirhelper` Bootstrap/XPC Fallback & Tahoe `MIG 47212..=47220`
+//! Kernel Server Fallback (`libsystem_c` / `libsystem_coreservices` `__dirhelper_create_*`).
 
 use super::*;
 use alloc::sync::Arc;
@@ -12,6 +14,92 @@ const XPC_TYPE_DICTIONARY: u32 = 0x0000_F000;
 const XPC_TYPE_MACH_SEND: u32 = 0x0000_D000;
 const XPC_MSGH_ID_SYNC_REPLY: i32 = 0x2000_0000;
 
+type DirhelperMkdirHookFn = fn(u32, &str);
+
+static DIRHELPER_MKDIR_HOOK: IrqSpinLock<Option<DirhelperMkdirHookFn>> = IrqSpinLock::new(None);
+
+/// Registers a VFS mkdir callback invoked on `com.apple.bsd.dirhelper` Tahoe MIG `47212..=47220`
+/// with `(caller_effective_uid, extracted_ascii_subdir_or_empty)` before replying `RetCode = 0`.
+pub fn register_dirhelper_mkdir_hook(hook: fn(u32, &str)) {
+    *DIRHELPER_MKDIR_HOOK.lock() = Some(hook);
+}
+
+fn is_valid_dirhelper_subdir_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'+' | b' ')
+}
+
+fn clean_subdir_slice(raw: &[u8]) -> Option<&str> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let slice = &raw[..end];
+    if slice.is_empty() || !slice.iter().all(|&b| is_valid_dirhelper_subdir_byte(b)) {
+        return None;
+    }
+    if !slice.iter().any(|&b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let s = core::str::from_utf8(slice).ok()?.trim_matches('/');
+    let s = s.trim();
+    if s.is_empty() || s.contains("..") {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// Extracts any ASCII subdirectory / bundle-ID suffix (e.g. `"com.apple.WebKit.WebContent"`)
+/// from a `dirhelper` MIG `47212..=47220` request payload (`&body[24..]`).
+pub(super) fn extract_dirhelper_ascii_subdir(payload_from_24: &[u8]) -> Option<&str> {
+    if payload_from_24.is_empty() {
+        return None;
+    }
+    let scan = if payload_from_24.len() >= 8 && payload_from_24[..8] == NDR_RECORD_X86_64 {
+        &payload_from_24[8..]
+    } else {
+        payload_from_24
+    };
+    for &hdr_off in &[0usize, 4, 8, 12] {
+        if scan.len() >= hdr_off + 8 {
+            let rem = &scan[hdr_off..];
+            let w0 = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+            let w1 = u32::from_le_bytes([rem[4], rem[5], rem[6], rem[7]]) as usize;
+            if w0 == 0 && (1..=1024).contains(&w1) && rem.len() >= 8 + w1 {
+                if let Some(found) = clean_subdir_slice(&rem[8..8 + w1]) {
+                    return Some(found);
+                }
+            }
+            let len1 = w0 as usize;
+            if (1..=1024).contains(&len1) && rem.len() >= 4 + len1 && rem[4].is_ascii_graphic() {
+                if let Some(found) = clean_subdir_slice(&rem[4..4 + len1]) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    let mut best: Option<&str> = None;
+    let mut i = 0usize;
+    while i < scan.len() {
+        let b = scan[i];
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'.') {
+            let start = i;
+            while i < scan.len() && is_valid_dirhelper_subdir_byte(scan[i]) {
+                i += 1;
+            }
+            let run = &scan[start..i];
+            let terminated = i == scan.len() || scan[i] == 0;
+            if terminated && run.len() >= 2 {
+                if let Some(cand) = clean_subdir_slice(run) {
+                    if best.map_or(true, |prev| cand.len() > prev.len()) {
+                        best = Some(cand);
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best
+}
+
 fn parse_mig_or_fixed_service_name(body: &[u8]) -> Result<&str, KernReturn> {
     if body.len() <= MachMsgHeaderWire::SIZE + 8 {
         return Err(KernReturn::InvalidArgument);
@@ -20,7 +108,6 @@ fn parse_mig_or_fixed_service_name(body: &[u8]) -> Result<&str, KernReturn> {
     if payload.is_empty() {
         return Err(KernReturn::InvalidArgument);
     }
-    // Distinguish dynamic MIG C-string (`[offset: u32, len: u32, bytes...]`) vs fixed inline `char name[128]`.
     if payload.len() >= 8 {
         let off_or_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
         let len2 = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
@@ -55,9 +142,35 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 impl IokitMigServer {
+    /// Registers a VFS mkdir callback invoked on `com.apple.bsd.dirhelper` Tahoe MIG `47212..=47220`.
+    pub fn register_dirhelper_mkdir_hook(hook: fn(u32, &str)) {
+        register_dirhelper_mkdir_hook(hook);
+    }
+
+    /// Services `com.apple.bsd.dirhelper` Tahoe MIG `47212..=47220`, extracting any ASCII subdir
+    /// suffix from `&body[24..]` and invoking `DIRHELPER_MKDIR_HOOK` before replying `RetCode = 0`.
+    pub(super) fn srv_dirhelper_create_mig(
+        &self,
+        caller: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let payload = if body.len() > MachMsgHeaderWire::SIZE {
+            &body[MachMsgHeaderWire::SIZE..]
+        } else {
+            &[]
+        };
+        let subdir = extract_dirhelper_ascii_subdir(payload).unwrap_or("");
+        let hook_opt = *DIRHELPER_MKDIR_HOOK.lock();
+        if let Some(hook) = hook_opt {
+            hook(caller.effective_uid(), subdir);
+        }
+        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+    }
+
     /// Resolves `svc_name` in `self.bootstrap`, minting a kernel-backed `KernelObject::Bootstrap`
     /// fallback port for `"com.apple.bsd.dirhelper"` when no live `dirhelper` daemon has checked in
-    /// so subsequent `MIG 47213` RPCs route directly to `IokitMigServer::handle_request_packet`!
+    /// so subsequent `MIG 47212..=47220` RPCs route directly to `IokitMigServer::handle_request_packet`!
     pub(super) fn resolve_bootstrap_service_or_dirhelper(
         &self,
         svc_name: &str,
@@ -88,7 +201,6 @@ impl IokitMigServer {
         let caller_port_name = task.ipc.lock().insert_send_right(shared_port)?;
 
         if req_hdr.msgh_id == MIG_XPC_DOMAIN_BOOTSTRAP_LOOK_UP {
-            // `libxpc` `MIG 439 -> 539` expects `56B` complex reply (`Header(24) + 1(4) + PortDesc(12) + NDR(8) + flags(8)`).
             let mut out = Vec::with_capacity(56);
             MachMsgHeaderWire {
                 msgh_bits: MACH_MSGH_BITS_COMPLEX
@@ -156,12 +268,11 @@ impl IokitMigServer {
                 disposition: MACH_MSG_TYPE_MOVE_SEND,
             }
             .encode(&mut out);
-            // XPC v5 binary dictionary `{"port": mach_send(descriptor[0])}` (`32` bytes):
             out.extend_from_slice(&XPC_SERIALIZER_MAGIC.to_le_bytes());
             out.extend_from_slice(&XPC_SERIALIZER_VERSION_5.to_le_bytes());
             out.extend_from_slice(&XPC_TYPE_DICTIONARY.to_le_bytes());
-            out.extend_from_slice(&16u32.to_le_bytes()); // body bytes: count(4) + "port\0\0\0\0"(8) + tag(4)
-            out.extend_from_slice(&1u32.to_le_bytes()); // 1 key-value entry
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
             out.extend_from_slice(b"port\0\0\0\0");
             out.extend_from_slice(&XPC_TYPE_MACH_SEND.to_le_bytes());
             finalize_mach_msg_size(&mut out);

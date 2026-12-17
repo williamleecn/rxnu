@@ -47,3 +47,32 @@ fn test_fxsave_area_alignment_and_mxcsr_sanitization() {
         0xCAFE_BABE_1234_5678_90AB_CDEF_0123_4567
     );
 }
+
+#[test]
+fn test_avx_ymm_hi_area_preservation_across_sanitization() {
+    assert_eq!(core::mem::align_of::<AvxYmmHiArea>(), 16);
+    assert_eq!(core::mem::size_of::<AvxYmmHiArea>(), 256);
+    assert_eq!(AvxYmmHiArea::SIZE, 256);
+
+    let mut ctx = SavedRing3Context::new_entry(0x1_0000_1000, 0x7FFF_0000, 42, 0x2000);
+    assert_eq!(ctx.ymm_hi, AvxYmmHiArea::ZERO);
+    ctx.fxsave.set_xmm_u128(7, 0x1111_2222_3333_4444_5555_6666_7777_8888);
+    ctx.ymm_hi.set_ymm_hi_u128(7, 0x9999_AAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0001);
+    ctx.ymm_hi.set_ymm_hi_u128(15, 0xDEAD_BEEF_CAFE_F00D_1357_2468_ACE0_BDF1);
+    ctx.cs = 0x08;
+
+    let clean = ctx.sanitized_for_ring3();
+    assert_eq!(clean.cs, USER_CS64_RPL3);
+    assert_eq!(
+        clean.fxsave.xmm_u128(7),
+        0x1111_2222_3333_4444_5555_6666_7777_8888
+    );
+    assert_eq!(
+        clean.ymm_hi.ymm_hi_u128(7),
+        0x9999_AAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0001
+    );
+    assert_eq!(
+        clean.ymm_hi.ymm_hi_u128(15),
+        0xDEAD_BEEF_CAFE_F00D_1357_2468_ACE0_BDF1
+    );
+}

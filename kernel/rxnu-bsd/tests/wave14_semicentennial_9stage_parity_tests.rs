@@ -1,6 +1,6 @@
 //! Wave 14 (`Phase L`, `M246 -> M250`, `v49.0.0` Semicentennial GA) External Integration Tests:
-//! - `rootfs/overlay.json` manifest invariants (`Install macOS Sequoia.app` & `Startup Disk.app`
-//!   daemons, `iconservicesagent` ONLY in `LaunchAgents`, UTF-8 XML `com.apple.Safari.plist`).
+//! - `rootfs_26/overlay.json` manifest invariants (`Install macOS Tahoe.app` & `Startup Disk.app`
+//!   daemons, `iconservicesagent` ONLY in `LaunchAgents`, UTF-8 XML `com.apple.RecoveryBrowser.plist`).
 //! - `IODeviceTree:/options` (`FirmwareFeatures == 0xFDDF_F576`, `AppleSecureBootPolicy`) &
 //!   `IOStorageFamily` (`disk0s2` `Apple_HFS`/HFS+, `disk3s1` `AppleAPFSVolume` `VolGroupUUID`/`Role`/`IOLocation`).
 //! - `PTE_BORROWED_RO` cross-process zero-copy sharing + 1-page CoW split across `2 MiB` PT boundary (`510..516`).
@@ -234,19 +234,21 @@ fn build_signed_test_macho(code_pages: usize, ident: &str) -> Vec<u8> {
 
 #[test]
 fn test_m246_overlay_json_gui_launchdaemons_install_and_startup_disk_plists() {
-    let overlay_json = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rootfs/overlay.json")).unwrap();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    assert!(repo_root.join("scripts/verify_macos26_gui.py").is_file());
+    let overlay_json = std::fs::read_to_string(repo_root.join("rootfs_26/overlay.json")).unwrap();
     let gui_daemons = extract_overlay_prune_list(&overlay_json, "gui", "/System/Library/LaunchDaemons");
     for required in [
         "com.apple.xpc.smd.plist", "com.apple.system_installd.plist", "com.apple.installd.plist",
         "com.apple.SCHelper.plist", "com.apple.startupdiskhelper.plist", "com.apple.bootinstalld.plist",
     ] {
-        assert!(gui_daemons.iter().any(|d| d == required), "missing {required} in gui LaunchDaemons");
+        assert!(gui_daemons.iter().any(|d| d == required), "missing {required} in rootfs_26 gui LaunchDaemons");
     }
 }
 
 #[test]
 fn test_m246_overlay_json_iconservicesagent_only_in_launchagents_not_launchdaemons() {
-    let overlay_json = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rootfs/overlay.json")).unwrap();
+    let overlay_json = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rootfs_26/overlay.json")).unwrap();
     let gui_daemons = extract_overlay_prune_list(&overlay_json, "gui", "/System/Library/LaunchDaemons");
     let gui_agents = extract_overlay_prune_list(&overlay_json, "gui", "/System/Library/LaunchAgents");
     let cli_daemons = extract_overlay_prune_list(&overlay_json, "cli", "/System/Library/LaunchDaemons");
@@ -259,12 +261,12 @@ fn test_m246_overlay_json_iconservicesagent_only_in_launchagents_not_launchdaemo
 
 #[test]
 fn test_m246_declarative_safari_plist_valid_utf8_xml_recovery_information_intel() {
-    let safari_xml = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rootfs/profiles/gui/Library/Preferences/com.apple.Safari.plist"),
-    ).expect("read com.apple.Safari.plist as valid UTF-8");
-    let trimmed = safari_xml.trim();
+    let browser_xml = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rootfs_26/profiles/gui/Library/Preferences/com.apple.RecoveryBrowser.plist"),
+    ).expect("read com.apple.RecoveryBrowser.plist as valid UTF-8");
+    let trimmed = browser_xml.trim();
     assert!(trimmed.starts_with("<?xml") && trimmed.ends_with("</plist>"));
-    assert!(safari_xml.contains("<plist") && safari_xml.contains("<dict>") && safari_xml.contains("RecoveryInformationIntel.html"));
+    assert!(browser_xml.contains("<plist") && browser_xml.contains("<dict>") && browser_xml.contains("RecoveryInformationIntel.html"));
 }
 
 #[test]

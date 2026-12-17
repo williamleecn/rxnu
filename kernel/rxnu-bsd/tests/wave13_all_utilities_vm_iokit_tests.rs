@@ -9,7 +9,7 @@
 //! - Chunked `> 64 KiB` (`96 KiB`) single-call `SYS_WRITE` / `SYS_READ` & `#381 SYS_MAC_SYSCALL`
 //!   (`"Sandbox"`, `0x105` `_rootless_set_storage_class` -> `"com.apple.rootless"` xattr).
 //! - `dylib_cache::is_cacheable_immutable_hfs_path` for `/System/Cryptexes/` & `/Applications/`.
-//! - Live `kern.bootargs` NVRAM reflection, `machdep.cpu.*`, `security.mac.*`, and declarative `rootfs/`.
+//! - Live `kern.bootargs` NVRAM reflection, `machdep.cpu.*`, `security.mac.*`, and declarative `rootfs_26/`.
 
 #![forbid(unsafe_code)]
 
@@ -485,15 +485,17 @@ fn test_m244_sysctl_live_nvram_bootargs_machdep_cpu_and_security_mac() {
 
 #[test]
 fn test_m245_declarative_rootfs_safari_preferences_and_zero_kernel_hardcoding() {
-    let rootfs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rootfs");
-    let safari_xml = std::fs::read_to_string(rootfs_dir.join("profiles/gui/Library/Preferences/com.apple.Safari.plist"))
-        .expect("read declarative rootfs com.apple.Safari.plist as valid UTF-8");
-    assert!(safari_xml.trim_start().starts_with("<?xml") && safari_xml.contains("<plist"));
-    assert!(safari_xml.contains("RecoveryInformationIntel.html"));
-    assert!(safari_xml.contains("NewWindowBehavior"));
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    assert!(repo_root.join("scripts/verify_macos26_gui.py").is_file());
+    let rootfs_dir = repo_root.join("rootfs_26");
+    let browser_xml = std::fs::read_to_string(rootfs_dir.join("profiles/gui/Library/Preferences/com.apple.RecoveryBrowser.plist"))
+        .expect("read declarative rootfs_26 com.apple.RecoveryBrowser.plist as valid UTF-8");
+    assert!(browser_xml.trim_start().starts_with("<?xml") && browser_xml.contains("<plist"));
+    assert!(browser_xml.contains("RecoveryInformationIntel.html"));
+    assert!(browser_xml.contains("NewWindowBehavior"));
 
-    let overlay_json_text = std::fs::read_to_string(rootfs_dir.join("overlay.json")).expect("read rootfs/overlay.json");
+    let overlay_json_text = std::fs::read_to_string(rootfs_dir.join("overlay.json")).expect("read rootfs_26/overlay.json");
     for required_daemon in ["com.apple.CoreAuthentication.daemon.plist", "com.apple.startupdiskhelper.plist"] {
-        assert!(overlay_json_text.contains(required_daemon), "missing {required_daemon} in rootfs/overlay.json");
+        assert!(overlay_json_text.contains(required_daemon), "missing {required_daemon} in rootfs_26/overlay.json");
     }
 }

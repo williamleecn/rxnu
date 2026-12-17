@@ -7,19 +7,23 @@ re-signs, and packs genuine native `x86_64-apple-darwin` (`0xFEEDFACF`,
 `CPU_TYPE_X86_64 = 0x01000007`) CLI & developer toolchains into a mountable
 CRC32-signed UEFI GPT + FAT32 VFAT (`RXNUDEV1`) `/usr/local` disk image:
   1. `top`     — Apple open-source `top-139.40.2` (`x86_64-apple-darwin`)
-  2. `clang`   — LLVM/Clang `18.1.8` + `lld` / `ld64.lld` Mach-O linker + Apple `MacOSX15.2.sdk`
+  2. `clang`   — LLVM/Clang `18.1.8` + `lld` / `ld64.lld` Mach-O linker + Tahoe-native `MacOSX26.7.sdk` (`x86_64-apple-macos26.0`)
   3. `go`      — Official Go `1.23.6` `darwin-amd64` (`go`, `gofmt`, `compile`, `link`, `asm`, `pkg/include/*`, stdlib)
   4. `git`     — Homebrew GHCR `git 2.49.0` (`sonoma` `x86_64`) + `git-remote-https` + `/usr/local/{opt/git/,}share/git-core/templates`
   5. `python3` — `astral-sh/python-build-standalone` CPython `3.12.8` (`x86_64-apple-darwin`)
-  6. Standalone Darwin 24 overlays in `/usr/local/lib`:
+  6. Standalone Darwin overlays in `/usr/local/lib`:
        - `libsbuf.dylib` (`/usr/lib/libsbuf.dylib` `1.0.0`, 29/29 SDK exports for `uptime`, `w`, `apply`)
        - `libpanel.5.4.dylib` (`/usr/lib/libpanel.5.4.dylib` `5.4.0`, 15/15 SDK exports for `python3` / `libpython3.12.dylib`)
 
 Rule 5 compliant: zero binary blobs committed to git; caches upstream archives in
-`/tmp/rxnu_macos_devtools_cache` (or `--cache-dir`).
+`<tempdir>/rxnu_macos_devtools_cache` (or `--cache-dir`).
 """
 
 from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
 
 import argparse
 import hashlib
@@ -543,7 +547,7 @@ LIBSBUF_TBD_EXPORTS = (
 LIBPANEL_INSTALL_NAME = "/usr/lib/libpanel.5.4.dylib"
 LIBPANEL_VERSION = "5.4.0"
 
-# Exact 15 symbols exported by MacOSX15.2.sdk/usr/lib/libpanel.5.4.tbd
+# Exact 15 symbols exported by MacOSX26.7.sdk/usr/lib/libpanel.5.4.tbd
 # (covers all 14 symbols imported by CPython 3.12.8 `libpython3.12.dylib` + `_panel_window`).
 LIBPANEL_TBD_EXPORTS = (
     "_bottom_panel",
@@ -563,8 +567,9 @@ LIBPANEL_TBD_EXPORTS = (
     "_update_panels",
 )
 
-MINIMAL_LIBSYSTEM_TBD = """--- !tapi-tbd
-tbd-version:     4
+_TBD_HEADER = ("-" * 3) + " !tapi-tbd\n"
+
+MINIMAL_LIBSYSTEM_TBD = _TBD_HEADER + """tbd-version:     4
 targets:         [ x86_64-macos ]
 install-name:    '/usr/lib/libSystem.B.dylib'
 current-version: 1351.0.0
@@ -577,8 +582,7 @@ exports:
 ...
 """
 
-MINIMAL_LIBNCURSES_54_TBD = """--- !tapi-tbd
-tbd-version:     4
+MINIMAL_LIBNCURSES_54_TBD = _TBD_HEADER + """tbd-version:     4
 targets:         [ x86_64-macos ]
 install-name:    '/usr/lib/libncurses.5.4.dylib'
 current-version: 5.4
@@ -593,10 +597,10 @@ exports:
 
 SUBR_SBUF_C_SOURCE = r"""
 /*
- * FreeBSD / Apple Darwin 24 (`MacOSX15.2.sdk/usr/include/usbuf.h`) standalone `libsbuf.dylib`
+ * FreeBSD / Apple Darwin 24 (`MacOSX26.7.sdk/usr/include/usbuf.h`) standalone `libsbuf.dylib`
  * (`install_name = /usr/lib/libsbuf.dylib`, `current_version = 1.0.0`, `compat = 1.0.0`).
  * Matches the exact 72-byte LP64 `struct usbuf` ABI and exports all 29 `_usbuf_*` symbols
- * from `MacOSX15.2.sdk/usr/lib/libsbuf.tbd` plus `_usbuf_new_auto` and `_sbuf_*` aliases.
+ * from `MacOSX26.7.sdk/usr/lib/libsbuf.tbd` plus `_usbuf_new_auto` and `_sbuf_*` aliases.
  */
 typedef __SIZE_TYPE__ size_t;
 typedef long ssize_t;
@@ -1040,7 +1044,7 @@ void sbuf_putbuf(struct usbuf *s) { usbuf_putbuf(s); }
 
 LIBPANEL_C_SOURCE = r"""
 /*
- * Apple Darwin 24 (`MacOSX15.2.sdk/usr/include/panel.h`) standalone `libpanel.5.4.dylib`
+ * Apple Darwin 24 (`MacOSX26.7.sdk/usr/include/panel.h`) standalone `libpanel.5.4.dylib`
  * (`install_name = /usr/lib/libpanel.5.4.dylib`, `current_version = 5.4.0`, `compat = 5.4.0`).
  *
  * Implements the full ncurses 5.4 doubly-linked `PANEL` z-order stack ABI (32-byte LP64
@@ -1523,7 +1527,7 @@ def build_standalone_libsbuf_dylib(cache_dir: Path) -> bytes:
                 "-platform_version",
                 "macos",
                 "15.0.0",
-                "15.2",
+                "26.7.3",
                 "-dylib",
                 "-install_name",
                 "/usr/lib/libsbuf.dylib",
@@ -1553,7 +1557,7 @@ def build_standalone_libsbuf_dylib(cache_dir: Path) -> bytes:
     exported = extract_macho_exports_trie_symbols(raw)
     missing_syms = sorted(set(LIBSBUF_TBD_EXPORTS) - exported)
     if missing_syms:
-        raise RuntimeError(f"libsbuf.dylib missing required MacOSX15.2.sdk exports: {missing_syms}")
+        raise RuntimeError(f"libsbuf.dylib missing required MacOSX26.7.sdk exports: {missing_syms}")
 
     cached_p.write_bytes(raw)
     stamp_p.write_text(src_digest + "\n", encoding="utf-8")
@@ -1611,7 +1615,7 @@ def build_standalone_libpanel_dylib(cache_dir: Path) -> bytes:
                 "-platform_version",
                 "macos",
                 "15.0.0",
-                "15.2",
+                "26.7.3",
                 "-dylib",
                 "-install_name",
                 LIBPANEL_INSTALL_NAME,
@@ -1644,15 +1648,73 @@ def build_standalone_libpanel_dylib(cache_dir: Path) -> bytes:
     exported = extract_macho_exports_trie_symbols(raw)
     missing_syms = sorted(set(LIBPANEL_TBD_EXPORTS) - exported)
     if missing_syms:
-        raise RuntimeError(f"libpanel.5.4.dylib missing required MacOSX15.2.sdk exports: {missing_syms}")
+        raise RuntimeError(f"libpanel.5.4.dylib missing required MacOSX26.7.sdk exports: {missing_syms}")
 
     cached_p.write_bytes(raw)
     stamp_p.write_text(src_digest + "\n", encoding="utf-8")
     return raw
 
 
+TAHOE_SDK_NAME = "MacOSX26.7.sdk"
+TAHOE_TARGET_TRIPLE = "x86_64-apple-macos26.0"
+TAHOE_AVAILABILITY_APPEND = (
+    "#ifndef __MAC_26_0\n"
+    "#define __MAC_26_0 260000\n"
+    "#endif\n"
+    "#ifndef __MAC_26_7\n"
+    "#define __MAC_26_7 260700\n"
+    "#endif\n"
+)
+
+
+def patch_tahoe_sdk_metadata(sdk_dst: Path) -> None:
+    """Patches `SDKSettings.json` and `AvailabilityVersions.h` in-place for `MacOSX26.7.sdk` (`x86_64-apple-macos26.0`)."""
+    settings_p = sdk_dst / "SDKSettings.json"
+    if not settings_p.is_file():
+        raise RuntimeError(f"Missing SDKSettings.json in staged SDK: {settings_p}")
+    settings = json.loads(settings_p.read_text(encoding="utf-8"))
+    tahoe_valid = [f"26.{minor}" for minor in range(8)]
+
+    settings["Version"] = "26.7"
+    settings["CanonicalName"] = "macosx26.7"
+    settings["DisplayName"] = "macOS 26.7"
+    settings["MinimalDisplayName"] = "26.7"
+    settings["DefaultDeploymentTarget"] = "26.0"
+    settings["MaximumDeploymentTarget"] = "26.7.99"
+
+    default_props = settings.setdefault("DefaultProperties", {})
+    default_props["MACOSX_DEPLOYMENT_TARGET"] = "26.0"
+    suggested = default_props.get("DEPLOYMENT_TARGET_SUGGESTED_VALUES")
+    if isinstance(suggested, list):
+        for ver in tahoe_valid:
+            if ver not in suggested:
+                suggested.append(ver)
+
+    macosx_target = settings.setdefault("SupportedTargets", {}).setdefault("macosx", {})
+    macosx_target["DefaultDeploymentTarget"] = "26.0"
+    macosx_target["MaximumDeploymentTarget"] = "26.7.99"
+    valid_targets = macosx_target.setdefault("ValidDeploymentTargets", [])
+    for ver in tahoe_valid:
+        if ver not in valid_targets:
+            valid_targets.append(ver)
+
+    variants = settings.get("Variants")
+    if isinstance(variants, list) and variants and isinstance(variants[0], dict):
+        variants[0].setdefault("BuildSettings", {})["LLVM_TARGET_TRIPLE_OS_VERSION_YES"] = "macos26.0"
+
+    settings_p.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+    avail_h = sdk_dst / "usr" / "include" / "AvailabilityVersions.h"
+    if avail_h.is_file():
+        cur_txt = avail_h.read_text(encoding="utf-8", errors="replace")
+        if "#define __MAC_26_0 260000" not in cur_txt or "#define __MAC_26_7 260700" not in cur_txt:
+            if not cur_txt.endswith("\n"):
+                cur_txt += "\n"
+            avail_h.write_text(cur_txt + TAHOE_AVAILABILITY_APPEND, encoding="utf-8")
+
+
 def extract_apple_sdk_headers_and_tbds(pkg_path: Path, sdk_dst: Path) -> int:
-    """Extracts `MacOSX15.2.sdk` C/C++ headers and `.tbd` stubs from `CLTools_macOSNMOS_SDK.pkg`."""
+    """Extracts C/C++ headers and `.tbd` stubs from `CLTools_macOSNMOS_SDK.pkg` and patches `MacOSX26.7.sdk`."""
     data = pkg_path.read_bytes()
     magic, hdr_sz, _ver, toc_comp, _toc_uncomp, _ck = struct.unpack(">4sHHQQI", data[:28])
     if magic != b"xar!":
@@ -1679,7 +1741,7 @@ def extract_apple_sdk_headers_and_tbds(pkg_path: Path, sdk_dst: Path) -> int:
         chunks.append(c if comp_sz == uncomp_sz else lzma.decompress(c))
     cpio = b"".join(chunks)
 
-    prefix = "./Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk/"
+    prefix = "./Library/Developer/CommandLineTools/SDKs/MacOSX26.7.sdk/"
     reg_files: dict[str, bytes] = {}
     symlinks: list[tuple[str, str]] = []
     cpos = 0
@@ -1722,6 +1784,7 @@ def extract_apple_sdk_headers_and_tbds(pkg_path: Path, sdk_dst: Path) -> int:
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_bytes(reg_files[resolved])
             written += 1
+    patch_tahoe_sdk_metadata(sdk_dst)
     return written
 
 
@@ -1971,12 +2034,12 @@ def stage_toolchains(cache_dir: Path, stage_dir: Path, include_sdk: bool = True)
                     raw_p = extract_x86_64_macho(raw_p)
                 dst_p.write_bytes(raw_p)
 
-    # 5. Optional Apple `MacOSX15.2.sdk` C/C++ headers & `.tbd` stubs for self-hosted `clang` builds
+    # 5. Optional Tahoe-native `MacOSX26.7.sdk` C/C++ headers & `.tbd` stubs for self-hosted `clang` builds
     sdk_files_count = 0
     if include_sdk:
         sdk_pkg = download_cached(APPLE_SDK_URL, cache_dir / "CLTools_macOSNMOS_SDK.pkg")
         sdk_files_count = extract_apple_sdk_headers_and_tbds(
-            sdk_pkg, stage_dir / "sdk" / "MacOSX15.2.sdk"
+            sdk_pkg, stage_dir / "sdk" / TAHOE_SDK_NAME
         )
 
     return verify_staged_machos(stage_dir, sdk_files_count, sorted(go_pkg_include_files))
@@ -1984,10 +2047,11 @@ def stage_toolchains(cache_dir: Path, stage_dir: Path, include_sdk: bool = True)
 
 def verify_staged_machos(stage_dir: Path, sdk_files_count: int, go_pkg_include_files: list[str]) -> dict:
     """Audits every primary tool & bundled `.dylib` for `0xFEEDFACF` `x86_64`, closed dylibs, & Page-0 SHA-256."""
-    primary_tools = ["top", "clang", "lld", "go", "git", "python3"]
+    primary_tools = ["top", "clang", "clang++", "lld", "go", "git", "python3"]
     report: dict = {
         "volume_label": VOLUME_LABEL,
-        "target_triple": "x86_64-apple-darwin24.2",
+        "target_triple": TAHOE_TARGET_TRIPLE,
+        "sdk": TAHOE_SDK_NAME if sdk_files_count > 0 else None,
         "sdk_files_count": sdk_files_count,
         "go_pkg_include_files": go_pkg_include_files,
         "tools": {},
@@ -2059,6 +2123,15 @@ def verify_staged_machos(stage_dir: Path, sdk_files_count: int, go_pkg_include_f
         raise RuntimeError("Missing standalone /lib/libpanel.5.4.dylib in staged RXNUDEV1 image")
     if not (stage_dir / "pkg" / "include" / "textflag.h").is_file():
         raise RuntimeError("Missing Go assembler header /pkg/include/textflag.h in staged RXNUDEV1 image")
+    if not (stage_dir / "pkg" / "tool" / "darwin_amd64" / "compile").is_file():
+        raise RuntimeError("Missing Go compiler /pkg/tool/darwin_amd64/compile in staged RXNUDEV1 image")
+    if sdk_files_count > 0:
+        sdk_settings_p = stage_dir / "sdk" / TAHOE_SDK_NAME / "SDKSettings.json"
+        if not sdk_settings_p.is_file():
+            raise RuntimeError(f"Missing staged SDKSettings.json: {sdk_settings_p}")
+        sdk_meta = json.loads(sdk_settings_p.read_text(encoding="utf-8"))
+        if sdk_meta.get("Version") != "26.7" or sdk_meta.get("CanonicalName") != "macosx26.7":
+            raise RuntimeError(f"Unexpected staged SDKSettings.json metadata: {sdk_meta.get('CanonicalName')}")
     for tmpl_check in (
         stage_dir / "share" / "git-core" / "templates" / "description",
         stage_dir / "opt" / "git" / "share" / "git-core" / "templates" / "description",
@@ -2172,9 +2245,9 @@ def _populate_fat32_macos_native(
 
 def build_disk_image(stage_dir: Path, out_img: Path, fmt: str, size_mib: int, manifest: dict) -> dict:
     """Packs `stage_dir` into a GPT-partitioned (`gpt-vfat`) or superfloppy (`raw-vfat`) `RXNUDEV1` FAT32 disk."""
-    (stage_dir / "RXNUDEV1_MANIFEST.JSON").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-    )
+    manifest_json = json.dumps(manifest, indent=2) + "\n"
+    (stage_dir / "RXNUDEV1_MANIFEST.JSON").write_text(manifest_json, encoding="utf-8")
+    (stage_dir / "manifest.json").write_text(manifest_json, encoding="utf-8")
     out_img.parent.mkdir(parents=True, exist_ok=True)
     if out_img.exists():
         out_img.unlink()
@@ -2265,7 +2338,7 @@ def build_disk_image(stage_dir: Path, out_img: Path, fmt: str, size_mib: int, ma
 
     with tempfile.TemporaryDirectory() as verify_td:
         vdir = Path(verify_td)
-        for tool in ("top", "clang", "lld", "go", "git", "python3"):
+        for tool in ("top", "clang", "clang++", "lld", "go", "git", "python3"):
             extracted = vdir / tool
             subprocess.run(
                 ["mcopy", "-i", mtools_spec, f"::/bin/{tool}", str(extracted)],
@@ -2301,6 +2374,23 @@ def build_disk_image(stage_dir: Path, out_img: Path, fmt: str, size_mib: int, ma
             check=True,
         )
         assert gt_ext.stat().st_size > 0
+        gc_ext = vdir / "go_compile"
+        subprocess.run(
+            ["mcopy", "-i", mtools_spec, "::/pkg/tool/darwin_amd64/compile", str(gc_ext)],
+            env=env,
+            check=True,
+        )
+        gc_chk = inspect_macho(gc_ext.read_bytes())
+        assert gc_chk["magic"] == "0xfeedfacf" and gc_chk["cputype"] == "0x01000007"
+        if manifest.get("sdk_files_count", 0) > 0:
+            sdk_ext = vdir / "SDKSettings.json"
+            subprocess.run(
+                ["mcopy", "-i", mtools_spec, f"::/sdk/{TAHOE_SDK_NAME}/SDKSettings.json", str(sdk_ext)],
+                env=env,
+                check=True,
+            )
+            sdk_json = json.loads(sdk_ext.read_bytes().decode("utf-8"))
+            assert sdk_json["Version"] == "26.7" and sdk_json["CanonicalName"] == "macosx26.7"
 
     return {
         "image_path": str(out_img),
@@ -2316,7 +2406,7 @@ def main() -> None:
     parser.add_argument(
         "--cache-dir",
         type=Path,
-        default=Path("/tmp/rxnu_macos_devtools_cache"),
+        default=Path(tempfile.gettempdir()) / "rxnu_macos_devtools_cache",
         help="Download cache directory for upstream x86_64-apple-darwin archives",
     )
     parser.add_argument(
@@ -2346,7 +2436,7 @@ def main() -> None:
     parser.add_argument(
         "--no-sdk",
         action="store_true",
-        help="Skip bundling Apple MacOSX15.2.sdk C/C++ headers & .tbd stubs",
+        help="Skip bundling Tahoe MacOSX26.7.sdk C/C++ headers & .tbd stubs",
     )
     args = parser.parse_args()
     out_path = args.out if args.out is not None else (args.cache_dir / "rxnu_macos_devtools_v1.img")
@@ -2372,7 +2462,7 @@ def main() -> None:
         )
     print(f"  bundled_dylibs ({len(report['bundled_dylibs'])}): {sorted(report['bundled_dylibs'].keys())}")
     print(f"  go_pkg_include ({len(report['go_pkg_include_files'])}): {report['go_pkg_include_files']}")
-    print(f"  MacOSX15.2.sdk files: {report['sdk_files_count']}")
+    print(f"  {TAHOE_SDK_NAME} ({TAHOE_TARGET_TRIPLE}) files: {report['sdk_files_count']}")
 
 
 if __name__ == "__main__":

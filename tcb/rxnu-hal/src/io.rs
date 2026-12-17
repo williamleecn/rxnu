@@ -4,11 +4,12 @@
 use crate::mm::is_protected_kernel_phys_range;
 use crate::mm::{
     alloc_frame, dealloc_frame, direct_map_limit, is_usable_ram_or_protected_phys_range,
-    PagePerms, PhysFrame, KERNEL_PMAP, PAGE_SIZE,
+    phys_to_virt_ptr, PagePerms, PhysFrame, KERNEL_PMAP, PAGE_SIZE,
 };
 use crate::HalError;
+use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_boot_proto::PHYS_DIRECT_MAP_BASE;
+use rxnu_boot_proto::PixelFormat;
 
 /// Dedicated kernel virtual address window for dynamic PCIe ECAM, BAR MMIO, and GOP VRAM mappings.
 const MMIO_VM_BASE: u64 = 0xFFFF_FF00_0000_0000;
@@ -28,15 +29,35 @@ unsafe impl Pod for u64 {}
 unsafe impl Pod for usize {}
 unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
 
-/// Capability-checked MMIO / device register window.
+/// Branchlessly swaps Red (`bits 0..8`) and Blue (`bits 16..24`) in both packed 32-bit lanes
+/// of a 64-bit `R8G8B8X8` <-> `B8G8R8X8` framebuffer word.
+#[inline(always)]
+pub const fn swap_rb_lanes_u64(word: u64) -> u64 {
+    (word & 0xFF00_FF00_FF00_FF00)
+        | ((word & 0x0000_00FF_0000_00FF) << 16)
+        | ((word & 0x00FF_0000_00FF_0000) >> 16)
+}
+
+/// Transforms a packed 2-pixel 64-bit UEFI GOP word into `B8G8R8X8_UNORM` layout.
+#[inline(always)]
+pub const fn transform_gop_u64_to_bgrx(word: u64, format: PixelFormat) -> u64 {
+    match format {
+        PixelFormat::Rgbx8888 => swap_rb_lanes_u64(word),
+        PixelFormat::Bgrx8888 | PixelFormat::None => word,
+    }
+}
+
+/// Capability-checked MMIO / linear framebuffer / DMA memory window.
 pub struct IoMem {
     base_vaddr: usize,
     size_bytes: usize,
+    is_uncacheable_mmio: bool,
     owned_backing: Option<PhysFrame>,
+    owned_sim_words: Option<Box<[u64]>>,
     mmio_unmap_range: Option<(u64, usize)>,
 }
 
-// SAFETY: `IoMem` represents a fixed MMIO or pinned physical window; register accesses are volatile.
+// SAFETY: `IoMem` represents a fixed MMIO or pinned physical/simulated window; accesses are bounds-checked & volatile.
 unsafe impl Send for IoMem {}
 unsafe impl Sync for IoMem {}
 
@@ -52,15 +73,18 @@ impl IoMem {
         let rc =
             kmod_shared_map_mmio(phys_addr, size_bytes, &mut base_va, &mut page_va, &mut pages);
         #[cfg(feature = "rkext-guest")]
-        let rc =
-            unsafe { __rxnu_sym_map_mmio(phys_addr, size_bytes, &mut base_va, &mut page_va, &mut pages) };
+        let rc = unsafe {
+            __rxnu_sym_map_mmio(phys_addr, size_bytes, &mut base_va, &mut page_va, &mut pages)
+        };
         if rc != 0 {
             return Err(HalError::InvalidArgument);
         }
         Ok(Self {
             base_vaddr: base_va,
             size_bytes,
+            is_uncacheable_mmio: true,
             owned_backing: None,
+            owned_sim_words: None,
             mmio_unmap_range: Some((page_va, pages)),
         })
     }
@@ -72,7 +96,9 @@ impl IoMem {
     pub fn map_framebuffer_wb(phys_addr: u64, size_bytes: usize) -> Result<Self, HalError> {
         #[cfg(feature = "rkext-guest")]
         {
-            return Self::map_mmio(phys_addr, size_bytes);
+            let mut io = Self::map_mmio(phys_addr, size_bytes)?;
+            io.is_uncacheable_mmio = false;
+            return Ok(io);
         }
         #[cfg(not(feature = "rkext-guest"))]
         {
@@ -93,7 +119,9 @@ impl IoMem {
             Ok(Self {
                 base_vaddr: base_va,
                 size_bytes,
+                is_uncacheable_mmio: false,
                 owned_backing: None,
+                owned_sim_words: None,
                 mmio_unmap_range: Some((page_va, pages)),
             })
         }
@@ -117,9 +145,11 @@ impl IoMem {
             return Err(HalError::InvalidArgument);
         }
         Ok(Self {
-            base_vaddr: (PHYS_DIRECT_MAP_BASE + phys_addr) as usize,
+            base_vaddr: phys_to_virt_ptr(phys_addr) as usize,
             size_bytes,
+            is_uncacheable_mmio: false,
             owned_backing: None,
+            owned_sim_words: None,
             mmio_unmap_range: None,
         })
     }
@@ -129,11 +159,31 @@ impl IoMem {
             return Err(HalError::InvalidArgument);
         }
         let frame = alloc_frame()?;
-        let vaddr = frame.direct_map_vaddr() as usize;
+        let vaddr = phys_to_virt_ptr(frame.phys_addr()) as usize;
         Ok(Self {
             base_vaddr: vaddr,
             size_bytes,
+            is_uncacheable_mmio: false,
             owned_backing: Some(frame),
+            owned_sim_words: None,
+            mmio_unmap_range: None,
+        })
+    }
+
+    /// Allocates an 8-byte-aligned zeroed simulated `IoMem` buffer (supporting multi-page VRAM apertures in tests).
+    pub fn alloc_simulated(size_bytes: usize) -> Result<Self, HalError> {
+        if size_bytes == 0 {
+            return Err(HalError::InvalidArgument);
+        }
+        let word_len = size_bytes.div_ceil(8);
+        let mut backing = alloc::vec![0u64; word_len].into_boxed_slice();
+        let base_vaddr = backing.as_mut_ptr() as usize;
+        Ok(Self {
+            base_vaddr,
+            size_bytes,
+            is_uncacheable_mmio: false,
+            owned_backing: None,
+            owned_sim_words: Some(backing),
             mmio_unmap_range: None,
         })
     }
@@ -253,10 +303,144 @@ impl IoMem {
         Ok(())
     }
 
+    #[inline]
+    fn validate_page_to_ram_u64(
+        &self,
+        src_page_offset: usize,
+        dst_ram_page: &IoMem,
+    ) -> Result<(*const u64, *mut u64), HalError> {
+        if self.is_uncacheable_mmio
+            || dst_ram_page.is_uncacheable_mmio
+            || dst_ram_page.mmio_unmap_range.is_some()
+        {
+            return Err(HalError::InvalidArgument);
+        }
+        if (src_page_offset & 7) != 0
+            || (self.base_vaddr & 7) != 0
+            || (dst_ram_page.base_vaddr & 7) != 0
+        {
+            return Err(HalError::MisalignedAccess);
+        }
+        let src_end = src_page_offset
+            .checked_add(PAGE_SIZE)
+            .ok_or(HalError::OutOfBounds)?;
+        if src_end > self.size_bytes || dst_ram_page.size_bytes < PAGE_SIZE {
+            return Err(HalError::OutOfBounds);
+        }
+        let src_addr = self.base_vaddr + src_page_offset;
+        let dst_addr = dst_ram_page.base_vaddr;
+        if src_addr < dst_addr.saturating_add(PAGE_SIZE)
+            && dst_addr < src_addr.saturating_add(PAGE_SIZE)
+        {
+            return Err(HalError::InvalidArgument);
+        }
+        Ok((src_addr as *const u64, dst_addr as *mut u64))
+    }
+
+    /// Bulk-copies one 4 KiB page (`512` `u64` words) from `self` at `src_page_offset` (Write-Back
+    /// GOP BAR0 `map_framebuffer_wb`, direct-mapped RAM, or simulated `IoMem`) into `dst_ram_page`,
+    /// transforming pixels into `B8G8R8X8_UNORM` layout according to `format`.
+    pub fn copy_page_to_ram_u64(
+        &self,
+        src_page_offset: usize,
+        dst_ram_page: &IoMem,
+        format: PixelFormat,
+    ) -> Result<(), HalError> {
+        let (src_ptr, dst_ptr) = self.validate_page_to_ram_u64(src_page_offset, dst_ram_page)?;
+        match format {
+            PixelFormat::Bgrx8888 | PixelFormat::None => {
+                for idx in 0..512 {
+                    let word = unsafe { core::ptr::read_volatile(src_ptr.add(idx)) };
+                    unsafe { core::ptr::write_volatile(dst_ptr.add(idx), word) };
+                }
+            }
+            PixelFormat::Rgbx8888 => {
+                for idx in 0..512 {
+                    let word = unsafe { core::ptr::read_volatile(src_ptr.add(idx)) };
+                    unsafe {
+                        core::ptr::write_volatile(dst_ptr.add(idx), swap_rb_lanes_u64(word));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fast bounds-checked 4 KiB page diff-and-copy from `self` at `src_page_offset` (Write-Back
+    /// GOP BAR0 `map_framebuffer_wb`, direct-mapped RAM, or simulated `IoMem`) into `dst_ram_page`,
+    /// transforming pixels into `B8G8R8X8_UNORM` layout (`Bgrx8888 | None` identity, `Rgbx8888`
+    /// per-`u32`-lane `R <-> B` swap). Returns `Ok(false)` with zero writes when all 512 `u64`
+    /// words match; otherwise updates changed `u64` words in `dst_ram_page` and invokes `on_changed(word_idx)`.
+    pub fn diff_and_copy_page_to_ram_u64<F>(
+        &self,
+        src_page_offset: usize,
+        dst_ram_page: &IoMem,
+        format: PixelFormat,
+        mut on_changed: F,
+    ) -> Result<bool, HalError>
+    where
+        F: FnMut(usize),
+    {
+        let (src_ptr, dst_ptr) = self.validate_page_to_ram_u64(src_page_offset, dst_ram_page)?;
+        let mut any_diff = 0u64;
+        let mut i = 0usize;
+        match format {
+            PixelFormat::Bgrx8888 | PixelFormat::None => {
+                while i < 512 {
+                    let s0 = unsafe { core::ptr::read_volatile(src_ptr.add(i)) };
+                    let s1 = unsafe { core::ptr::read_volatile(src_ptr.add(i + 1)) };
+                    let s2 = unsafe { core::ptr::read_volatile(src_ptr.add(i + 2)) };
+                    let s3 = unsafe { core::ptr::read_volatile(src_ptr.add(i + 3)) };
+                    let d0 = unsafe { core::ptr::read_volatile(dst_ptr.add(i)) };
+                    let d1 = unsafe { core::ptr::read_volatile(dst_ptr.add(i + 1)) };
+                    let d2 = unsafe { core::ptr::read_volatile(dst_ptr.add(i + 2)) };
+                    let d3 = unsafe { core::ptr::read_volatile(dst_ptr.add(i + 3)) };
+                    any_diff |= (s0 ^ d0) | (s1 ^ d1) | (s2 ^ d2) | (s3 ^ d3);
+                    i += 4;
+                }
+            }
+            PixelFormat::Rgbx8888 => {
+                while i < 512 {
+                    let s0 = swap_rb_lanes_u64(unsafe { core::ptr::read_volatile(src_ptr.add(i)) });
+                    let s1 =
+                        swap_rb_lanes_u64(unsafe { core::ptr::read_volatile(src_ptr.add(i + 1)) });
+                    let s2 =
+                        swap_rb_lanes_u64(unsafe { core::ptr::read_volatile(src_ptr.add(i + 2)) });
+                    let s3 =
+                        swap_rb_lanes_u64(unsafe { core::ptr::read_volatile(src_ptr.add(i + 3)) });
+                    let d0 = unsafe { core::ptr::read_volatile(dst_ptr.add(i)) };
+                    let d1 = unsafe { core::ptr::read_volatile(dst_ptr.add(i + 1)) };
+                    let d2 = unsafe { core::ptr::read_volatile(dst_ptr.add(i + 2)) };
+                    let d3 = unsafe { core::ptr::read_volatile(dst_ptr.add(i + 3)) };
+                    any_diff |= (s0 ^ d0) | (s1 ^ d1) | (s2 ^ d2) | (s3 ^ d3);
+                    i += 4;
+                }
+            }
+        }
+        if any_diff == 0 {
+            return Ok(false);
+        }
+        let mut changed_any = false;
+        for word_idx in 0..512 {
+            let raw = unsafe { core::ptr::read_volatile(src_ptr.add(word_idx)) };
+            let cur = transform_gop_u64_to_bgrx(raw, format);
+            let prev = unsafe { core::ptr::read_volatile(dst_ptr.add(word_idx)) };
+            if cur != prev {
+                unsafe { core::ptr::write_volatile(dst_ptr.add(word_idx), cur) };
+                on_changed(word_idx);
+                changed_any = true;
+            }
+        }
+        Ok(changed_any)
+    }
+
     /// Copies a 4 KiB direct-mapped RAM page (`from_phys_range`) into `dst` using normal
     /// vectorized loads (never permitted on MMIO apertures mapped via `map_mmio`).
     pub fn copy_ram_page_u64(&self, dst: &mut [u64; 512]) -> Result<(), HalError> {
-        if self.mmio_unmap_range.is_some() || self.size_bytes < PAGE_SIZE || (self.base_vaddr & 7) != 0
+        if self.mmio_unmap_range.is_some()
+            || self.is_uncacheable_mmio
+            || self.size_bytes < PAGE_SIZE
+            || (self.base_vaddr & 7) != 0
         {
             return Err(HalError::InvalidArgument);
         }
@@ -277,7 +461,10 @@ impl IoMem {
     where
         F: FnMut(usize),
     {
-        if self.mmio_unmap_range.is_some() || self.size_bytes < PAGE_SIZE || (self.base_vaddr & 7) != 0
+        if self.mmio_unmap_range.is_some()
+            || self.is_uncacheable_mmio
+            || self.size_bytes < PAGE_SIZE
+            || (self.base_vaddr & 7) != 0
         {
             return Err(HalError::InvalidArgument);
         }
@@ -318,6 +505,7 @@ impl Drop for IoMem {
         if let Some(frame) = self.owned_backing.take() {
             dealloc_frame(frame);
         }
+        let _ = self.owned_sim_words.take();
     }
 }
 
@@ -348,12 +536,14 @@ impl<T: Pod> DmaCoherent<T> {
     }
 
     pub fn read(&self) -> T {
-        let vaddr = self.frame.as_ref().unwrap().direct_map_vaddr() as *const T;
+        let pa = self.frame.as_ref().unwrap().phys_addr();
+        let vaddr = phys_to_virt_ptr(pa) as *const T;
         unsafe { core::ptr::read_volatile(vaddr) }
     }
 
     pub fn write(&mut self, value: T) {
-        let vaddr = self.frame.as_ref().unwrap().direct_map_vaddr() as *mut T;
+        let pa = self.frame.as_ref().unwrap().phys_addr();
+        let vaddr = phys_to_virt_ptr(pa) as *mut T;
         unsafe {
             core::ptr::write_volatile(vaddr, value);
         }

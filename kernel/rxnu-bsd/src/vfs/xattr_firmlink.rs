@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Stage M38 (`v6.3.0`), Stage M48 (`v8.3.0`) & Stage M52 (`v9.2.0`) — VFS Extended Attributes
-//! (`getxattr`/`setxattr`/`listxattr`/`removexattr` + `FSE_XATTR_MODIFIED`/`FSE_XATTR_REMOVED`),
-//! macOS 15 `/System/Volumes/Data` Firmlink Architecture (`/Users`, `/Library`, `/private`, `/usr/local`),
-//! Multi-Mount `statfs64` / `fstatfs64` / `getfsstat64` Table (`/`, `/dev`, `/System/Volumes/Data`, FAT32),
+//! Stage M38 (`v6.3.0`), Stage M48 (`v8.3.0`), Stage M52 (`v9.2.0`) & Phase LVII (`M282a`, `v56.0.0`) —
+//! VFS Extended Attributes (`getxattr`/`setxattr`/`listxattr`/`removexattr` + `FSE_XATTR_MODIFIED`/`FSE_XATTR_REMOVED`),
+//! macOS 15/26 `/System/Volumes/Data` Firmlink Architecture (`/Users`, `/Library`, `/private`, `/usr/local`),
+//! Multi-Mount `statfs64` / `fstatfs64` / `getfsstat64` Table (`/`, `/dev`, `/System/Volumes/Data`, FAT32, Dynamic APFS),
 //! and Per-Path Mutable `mtime` Persistence (`utimes`/`futimes`/`setattrlist`/`fsetattrlist`/`setattrlistat`).
 
 use super::fsevents_consts::{
@@ -299,7 +299,7 @@ impl RamFs {
     }
 
     pub fn active_mount_entries(&self) -> Vec<VfsMountStatEntry> {
-        let mut list = Vec::with_capacity(4);
+        let mut list = Vec::with_capacity(6);
         if let Some(hfs) = self.mounted_hfsplus_root() {
             let total_files = (hfs.file_count() as u64) + (hfs.folder_count() as u64);
             list.push(VfsMountStatEntry {
@@ -420,12 +420,17 @@ impl RamFs {
                 flags: DARWIN_MNT_LOCAL,
             });
         }
+
+        self.append_dynamic_apfs_statfs_entries(&mut list);
         list
     }
 
     pub fn fast_fsid0_for_path(&self, raw_path: &str) -> i32 {
         if raw_path == "/dev" || raw_path.starts_with("/dev/") {
             return 0x0200_0001;
+        }
+        if let Some(st) = self.match_dynamic_apfs_statfs(raw_path) {
+            return st.fsid0;
         }
         if self.has_data_volume_firmlinks()
             && (raw_path == DATA_VOLUME_MOUNT_POINT
@@ -442,6 +447,9 @@ impl RamFs {
     }
 
     pub fn statfs_for_path(&self, raw_path: &str) -> VfsMountStatEntry {
+        if let Some(st) = self.match_dynamic_apfs_statfs(raw_path) {
+            return st;
+        }
         let entries = self.active_mount_entries();
         if self.has_data_volume_firmlinks()
             && (raw_path == DATA_VOLUME_MOUNT_POINT

@@ -10,8 +10,10 @@ extern crate alloc;
 
 pub mod iographics_bridge;
 pub mod iographics_consts;
+pub mod scanout_mirror;
 pub use iographics_bridge::{
-    register_gop_iographics_framebuffer, GopCursorSnapshot, GopFramebufferBackend,
+    register_gop_iographics_framebuffer, register_gop_iographics_framebuffer_with_backend,
+    GopCursorSnapshot, GopFramebufferBackend, GopScanoutMirror,
 };
 
 use alloc::sync::Arc;

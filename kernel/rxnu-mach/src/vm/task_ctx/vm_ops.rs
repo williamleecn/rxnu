@@ -395,6 +395,7 @@ impl TaskVmSpace {
                 unaligned_len: size,
                 prot: VmProt::RO,
                 is_jit: false,
+                user_tag: 0,
                 source: VmaSource::StaticBuffer { data, data_offset: 0 },
             },
         );
@@ -458,6 +459,7 @@ impl TaskVmSpace {
                 unaligned_len: size,
                 prot: VmProt::RW,
                 is_jit: false,
+                user_tag: 0,
                 source: VmaSource::AnonymousZero,
             },
         );
@@ -497,6 +499,7 @@ impl TaskVmSpace {
                 unaligned_len: size_bytes,
                 prot: VmProt::RW,
                 is_jit: false,
+                user_tag: 0,
                 source: VmaSource::AnonymousZero,
             },
         );

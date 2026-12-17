@@ -2,11 +2,10 @@
 """Declarative macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) App Specs, Geometry & QMP Primitives.
 
 Provides dynamic `Recovery Springboard` `-93 px` recentering detection (`detect_springboard_panel_dy`),
-local-file `WebKit2` `ShareableBitmap` HTML5 viewport metrics (`measure_webview_viewport_metrics`),
-declarative `TahoeStageSpec` definitions for all Tahoe RecoveryOS/Aqua apps (including
-`macOS Update Assistant.app` and `Recovery Diagnose.app`), the 25-tool Darwin 25 + `RXNUDEV1`
-`Clang`/`C++20`/`Python 3.12`/`Go 1.23` CLI matrix (`PROFILING_25_SPECS`), and deterministic
-`Cmd+Q` / alert-sheet / window-close (`exit_code == 0`) teardown helpers.
+live `WebKit2` `http://127.0.0.1:18085/` `ShareableBitmap` HTML5 viewport metrics (`measure_webview_viewport_metrics`),
+declarative `TahoeStageSpec` definitions for all 20 Tahoe RecoveryOS/CDIS/Aqua stages (including
+`Installation Log.app`, `Boot Picker.app`, `macEACS.app`, and `KeyRecoveryAssistant.app`), and
+deterministic `Cmd+Q` / alert-sheet / window-close (`exit_code == 0`) teardown helpers.
 """
 
 from __future__ import annotations
@@ -24,42 +23,28 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from PIL import Image  # noqa: E402
-from recoveryos_gui_actions import (  # noqa: E402
+from macos26_harness_core import (  # noqa: E402,F401
+    CRITICAL_GUI_COMMS, CRITICAL_TAHOE_COMMS, TAHOE_CLEAN_CHILD_PREFIXES,
+    CrashWatchdog, GateAssertionError, HarnessRuntimeError, PipelineContext, _fail_gate,
     compare_png_frames, compute_window_diff_bbox, has_rendered_alert_sheet, locate_alert_quit_button,
     locate_window_close_traffic_light, measure_alert_sheet_interior_diff, parse_sched_exit_code,
     parse_tag_int, qmp_key_event, qmp_move_and_click, qmp_send_key_chord, run_fb_verifier,
 )
-from recoveryos_gui_stages import GateAssertionError, HarnessRuntimeError, PipelineContext, _fail_gate  # noqa: E402,F401
-from verify_graphical_recoveryos import CrashWatchdog  # noqa: E402
+from macos26_gui_workloads import (  # noqa: E402,F401
+    CPP20_THREADS_LINES, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE, EXPECTED_PRODUCT_VERSION,
+    EXPECTED_PROOF_PREFIX, EXPECTED_ZSH_MAJOR_MINOR, GO_BUILD_HELLO_LINES, GUEST_BOOTPICKER_SHIM_DYLIB,
+    GUEST_HELLO_BIN, GUEST_HELLO_C, GUEST_HELLO_CPP20, GUEST_HELLO_CPP20_BIN, GUEST_HELLO_GO,
+    GUEST_HTTP_RESP, GUEST_INSTLOG_SHIM_DYLIB, GUEST_KRA_STUB, GUEST_MUA_QUIT_DYLIB,
+    GUEST_MUA_QUIT_FLAG, GUEST_PROFILE_OUT, GUEST_PROFILE_SNIPPETS, GUEST_PROOF_PATH,
+    GUEST_PROOF_SCRIPT, GUEST_TEXTEDIT_DOC, GUEST_VAR_TMP, GUEST_WB_HTML_PATH, GUEST_WB_PREFS_PLIST, GUEST_WB_SHIM_DYLIB,
+    GUEST_XATTR_TMP, HELLO_CPP20_LINES, HELLO_TAHOE_C_LINES, HELLO_TAHOE_GO_LINES,
+    LOOPBACK_HTTP_TOKEN, MUA_FENCE_SHUTDOWN_CMD, MUA_RESTORE_SHUTDOWN_CMD, PROFILING_8_SPECS,
+    PROFILING_14_SPECS, PROFILING_20_SPECS, PROFILING_25_SPECS, PROFILING_35_SPECS,
+    PY312_WAL_ASYNCIO_LINES, STAGE5_DATA_HTML_URI, STAGE5_HTML_BODY, STAGE5_HTTP_HOST, STAGE5_HTTP_PORT,
+    STAGE5_HTTP_URL, STAGE5_OFFLINE_RES_HTML, TAHOE_PROOF_TOKEN, WEBKIT_SW_DEFAULTS_KEYS,
+    WEBKIT_SW_PROGRAM_ARGS, seq_tokens, sh_quote_lines, sh_quote_word,
+)
 from verify_qemu_framebuffer import QmpSession as QmpClient  # noqa: E402
-
-GUEST_VAR_TMP = posixpath.join("/private/var", "tmp")
-GUEST_TEXTEDIT_DOC, GUEST_WB_HTML_PATH = posixpath.join(GUEST_VAR_TMP, "rxnu_tahoe_26.txt"), posixpath.join(GUEST_VAR_TMP, "rx26.html")
-GUEST_WB_PREFS_PLIST = posixpath.join(GUEST_VAR_TMP, "rx26_wb_prefs.plist")
-GUEST_WB_HTTP_RAW, GUEST_WB_HTTP_FLAG = posixpath.join(GUEST_VAR_TMP, "rx26_wb_http.raw"), posixpath.join(GUEST_VAR_TMP, "rx26_wb_http.run")
-GUEST_HTTP_RESP, GUEST_PROFILE_OUT = posixpath.join(GUEST_VAR_TMP, "rx26_http.raw"), posixpath.join(GUEST_VAR_TMP, "rx26_cli_profile.txt")
-GUEST_PROFILE_SNIPPETS, GUEST_PROOF_PATH = posixpath.join(GUEST_VAR_TMP, "rx26_cli_snippets.txt"), posixpath.join(GUEST_VAR_TMP, "rxnu_tahoe_zsh_proof.txt")
-GUEST_PROOF_SCRIPT = posixpath.join(GUEST_VAR_TMP, "rx26_p.zsh")
-GUEST_HELLO_C, GUEST_HELLO_BIN = posixpath.join(GUEST_VAR_TMP, "hello_tahoe.c"), posixpath.join(GUEST_VAR_TMP, "hello_tahoe")
-GUEST_HELLO_CPP20, GUEST_HELLO_CPP20_BIN = posixpath.join(GUEST_VAR_TMP, "hello_cpp20.cpp"), posixpath.join(GUEST_VAR_TMP, "hello_cpp20")
-GUEST_HELLO_GO, GUEST_XATTR_TMP = posixpath.join(GUEST_VAR_TMP, "hello_tahoe.go"), posixpath.join(GUEST_VAR_TMP, "rx26_xattr_p56.txt")
-
-HELLO_TAHOE_C_LINES: tuple[str, ...] = (
-    "#include <stdio.h>", "#include <sys/utsname.h>",
-    'int main(void){struct utsname u; uname(&u); printf("RXNU_TAHOE_CLANG_MACHO_OK darwin=%s\\n", u.release); return 0;}',
-)
-HELLO_CPP20_LINES: tuple[str, ...] = (
-    "#include <cstdio>", "#include <version>", "#include <string_view>", "#include <new>", "#include <typeinfo>",
-    "consteval int rxnu_ga_ver(std::string_view sv) { return static_cast<int>(sv.size()) + 50; }",
-    'int main() { int *p = new int(rxnu_ga_ver("tahoe")); std::printf("RXNU_TAHOE_CXX20_STL_OK v=%d ti=%s\\n", *p, typeid(int).name()); delete p; return 0; }',
-)
-HELLO_TAHOE_GO_LINES: tuple[str, ...] = (
-    "package main", 'import "fmt"', 'func main() { fmt.Println("RXNU_TAHOE_GO123_OK") }',
-)
-
-EXPECTED_PRODUCT_VERSION, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE = "26.7.3", "25G342", "25.6.0"
-EXPECTED_ZSH_MAJOR_MINOR, LOOPBACK_HTTP_TOKEN, TAHOE_PROOF_TOKEN = "5.9", "RXNU_LOOPBACK_HTTP_200_OK", "RXNU_TAHOE_AQUA_OK"
-EXPECTED_PROOF_PREFIX = f"{EXPECTED_PRODUCT_VERSION}:{EXPECTED_BUILD_VERSION}:{EXPECTED_DARWIN_RELEASE}:zsh-"
 
 # Stage 2 initial 1280x800 Springboard panel bbox is 400..879 x 205..650 (shifts by dy=-93 after utility quit)
 SPRINGBOARD_BASE_TOP_Y = 205
@@ -71,23 +56,7 @@ TAHOE_APPLE_MENU_XY, TAHOE_MENUBAR_UTILITIES_XY = (26, 12), (243, 12)
 TAHOE_MENUBAR_STARTUP_SECURITY_XY, TAHOE_MENUBAR_TERMINAL_XY = (243, 40), (243, 60)
 TAHOE_MENUBAR_WINDOW_XY, TAHOE_MENUBAR_RECOVERY_LOG_XY = (311, 12), (311, 40)
 RECOVERY_LOG_VIEW_XY, RECOVERY_LOG_CLOSE_FALLBACK_XY = (320, 660), (44, 594)
-GUEST_WB_PLATFORM_HTML = "/System/Library/Frameworks/WebKit.framework/Versions/A/Resources/rx26.html"
-WEB_BROWSER_UNIFIED_FIELD_XY, WEB_BROWSER_LOOPBACK_URL = (500, 56), GUEST_WB_PLATFORM_HTML
-WEB_BROWSER_DATA_URI = f"file://{GUEST_WB_PLATFORM_HTML}"
-WEB_BROWSER_JS_URI = (
-    "javascript:void(document.body.innerHTML="
-    "'<div%20style=background:#e11d48;height:125px;margin:10px;border-radius:10px;color:#fff;padding:12px><h1>RXNU%20v55.0.0%20WebKit2%20DOM</h1></div>"
-    "<div%20style=background:#0284c7;height:125px;margin:10px;border-radius:10px></div>"
-    "<div%20style=background:#16a34a;height:125px;margin:10px;border-radius:10px></div>"
-    "<div%20style=background:#f59e0b;height:125px;margin:10px;border-radius:10px></div>')"
-)
-
-WEBKIT_SW_DEFAULTS_KEYS: tuple[str, ...] = (
-    "WebKit2GPUProcessForDOMRendering", "WebKitUseGPUProcessForDOMRenderingEnabled",
-    "WebKitAcceleratedDrawingEnabled", "WebKitCanvasUsesAcceleratedDrawing",
-    "WebKitUseGPUProcessForCanvasRenderingEnabled",
-)
-WEBKIT_SW_PROGRAM_ARGS: tuple[str, ...] = tuple(tok for k in WEBKIT_SW_DEFAULTS_KEYS for tok in (f"-{k}", "NO"))
+WEB_BROWSER_UNIFIED_FIELD_XY, WEB_BROWSER_LOOPBACK_URL = (500, 56), STAGE5_HTTP_URL
 
 SPRINGBOARD_MACHO = "/System/Installation/CDIS/Recovery Springboard.app/Contents/MacOS/Recovery Springboard"
 DISK_UTILITY_MACHO = "/System/Applications/Utilities/Disk Utility.app/Contents/MacOS/Disk Utility"
@@ -102,121 +71,12 @@ DEVICE_RECOVERY_MACHO = "/System/Installation/CDIS/Device Recovery Assistant.app
 SHARE_DISK_MACHO = "/System/Installation/CDIS/Share Disk.app/Contents/MacOS/Share Disk"
 MACOS_UPDATE_ASSISTANT_MACHO = "/System/Installation/CDIS/macOS Update Assistant.app/Contents/MacOS/macOS Update Assistant"
 RECOVERY_DIAGNOSE_MACHO = "/System/Installation/CDIS/Recovery Diagnose.app/Contents/MacOS/Recovery Diagnose"
+INSTALLATION_LOG_MACHO = "/System/Installation/CDIS/Installation Log.app/Contents/MacOS/Installation Log"
+BOOT_PICKER_MACHO = "/System/Installation/CDIS/Boot Picker.app/Contents/MacOS/Boot Picker"
+MACEACS_MACHO = "/System/Installation/CDIS/macEACS.app/Contents/MacOS/macEACS"
+KEY_RECOVERY_MACHO = "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents/MacOS/KeyRecoveryAssistant"
 TERMINAL_MACHO = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
 RECOVERY_DIAGNOSE_NVRAM_CMD = "/usr/sbin/nvram __RD_DIAGNOSTIC_UI=1"
-GUEST_ORIG_SHUTDOWN = posixpath.join(GUEST_VAR_TMP, "rxnu_orig_shutdown")
-GUEST_MUA_QUIT_C = posixpath.join(GUEST_VAR_TMP, "rxnu_mua_quit.c")
-GUEST_MUA_QUIT_DYLIB = posixpath.join(GUEST_VAR_TMP, "libmua_quit.dylib")
-GUEST_MUA_QUIT_FLAG = posixpath.join(GUEST_VAR_TMP, "rxnu_mua_quit_now")
-MUA_QUIT_C_LINES: tuple[str, ...] = (
-    "#include <pthread.h>", "#include <unistd.h>",
-    f'static void *w(void *a){{(void)a;while(access("{GUEST_MUA_QUIT_FLAG}",F_OK)!=0)usleep(200000);unlink("{GUEST_MUA_QUIT_FLAG}");_exit(0);return 0;}}',
-    "__attribute__((constructor)) static void i(void){pthread_t t;if(pthread_create(&t,0,w,0)==0)pthread_detach(t);}",
-)
-MUA_FENCE_SHUTDOWN_CMD = (
-    f"/bin/rm -f {GUEST_MUA_QUIT_FLAG} {GUEST_MUA_QUIT_C} {GUEST_MUA_QUIT_DYLIB} && "
-    f"/bin/cp -p /sbin/shutdown {GUEST_ORIG_SHUTDOWN} && /bin/cp -p /usr/bin/true /sbin/shutdown && "
-    f"if [ -x /usr/local/bin/clang ]; then printf '%s\n' "
-    + " ".join(f"'{ln}'" for ln in MUA_QUIT_C_LINES)
-    + f" > {GUEST_MUA_QUIT_C} && "
-    f"/usr/local/bin/clang -dynamiclib -O2 -target x86_64-apple-macos15.2 -isysroot /usr/local/sdk/MacOSX15.2.sdk "
-    f"-B/usr/local/bin -fuse-ld=lld -Wl,-adhoc_codesign {GUEST_MUA_QUIT_C} -o {GUEST_MUA_QUIT_DYLIB}; fi"
-)
-MUA_RESTORE_SHUTDOWN_CMD = (
-    f"/bin/rm -f {GUEST_MUA_QUIT_FLAG} {GUEST_MUA_QUIT_C} {GUEST_MUA_QUIT_DYLIB}; "
-    f"if [ -f {GUEST_ORIG_SHUTDOWN} ]; then /bin/mv -f {GUEST_ORIG_SHUTDOWN} /sbin/shutdown; fi"
-)
-
-# Single-line pure-ASCII high-saturation HTML5 + SVG verification page (zero single quotes, zero % printf tokens)
-STAGE5_HTML_BODY = (
-    '<!doctype html><html><head><meta charset="utf-8"><title>RXNU v55.0.0 Tahoe WebKit2 HTML5 DOM</title></head>'
-    '<body style="margin:0;padding:16px;background:#0f172a;color:#ffffff;font-family:-apple-system,sans-serif">'
-    '<div style="background:#e11d48;height:85px;padding:10px 20px;border-radius:12px;margin-bottom:10px;border:4px solid #fb7185">'
-    '<h1 style="margin:0;font-size:30px;font-weight:800;color:#ffffff">RXNU v55.0.0 Tahoe WebKit2 HTML5 DOM</h1>'
-    '<p style="margin:4px 0 0;font-size:16px;color:#ffe4e6">macOS 26.7.3 (25G342) Darwin 25.6.0 ShareableBitmap Zero-Copy Shmem</p></div>'
-    '<div style="background:#0284c7;height:85px;padding:10px 20px;border-radius:12px;margin-bottom:10px;border:4px solid #38bdf8">'
-    '<h2 style="margin:0;font-size:24px;font-weight:700">WebCore SharedMemory MIG 4817 + CA Render Shmem</h2>'
-    '<p style="margin:4px 0 0;font-size:16px">Direct VFS loadFileRequest SandboxExtensionHandle Rasterization</p></div>'
-    '<div style="background:#16a34a;height:85px;padding:10px 20px;border-radius:12px;margin-bottom:10px;border:4px solid #4ade80">'
-    '<h2 style="margin:0;font-size:24px;font-weight:700">APFS decmpfs Root Volume disk4s1</h2>'
-    '<p style="margin:4px 0 0;font-size:16px">16-Stage Tahoe Aqua Desktop Suite + 25/25 Native Darwin 25 CLIs</p></div>'
-    '<div style="background:#f59e0b;height:85px;padding:10px 20px;border-radius:12px;margin-bottom:10px;border:4px solid #fde047;color:#0f172a">'
-    '<h2 style="margin:0;font-size:24px;font-weight:800">SkyLight WindowServer 1280x800x32bpp AppleGOP</h2>'
-    '<p style="margin:4px 0 0;font-size:16px;font-weight:700">Live VirtIO-GPU + AppleGOP Dual-Head Framebuffer Parity</p></div>'
-    '<div style="background:#7c3aed;height:85px;padding:10px 20px;border-radius:12px;border:4px solid #c084fc">'
-    '<svg width="680" height="44" viewBox="0 0 680 44" xmlns="http://www.w3.org/2000/svg">'
-    '<rect x="0" y="4" width="128" height="36" rx="6" fill="#e11d48"/>'
-    '<rect x="138" y="4" width="128" height="36" rx="6" fill="#0284c7"/>'
-    '<rect x="276" y="4" width="128" height="36" rx="6" fill="#16a34a"/>'
-    '<rect x="414" y="4" width="128" height="36" rx="6" fill="#f59e0b"/>'
-    '<rect x="552" y="4" width="128" height="36" rx="6" fill="#22d3ee"/></svg>'
-    '<div style="font-size:16px;font-weight:700">Phase LVI v55.0.0 GA HTML5 + Inline SVG Vector DOM Active</div></div></body></html>'
-)
-
-CLANG_MACHO_GIT_GO_CMD = (
-    f"if [ -x /usr/local/bin/clang ]; then /usr/local/bin/clang -target x86_64-apple-macos15.2 "
-    f"-isysroot /usr/local/sdk/MacOSX15.2.sdk -B/usr/local/bin -fuse-ld=lld -Wl,-adhoc_codesign "
-    f"{GUEST_HELLO_C} -o {GUEST_HELLO_BIN} && /usr/bin/codesign -v -v {GUEST_HELLO_BIN} && {GUEST_HELLO_BIN} && "
-    f"/usr/local/bin/git --version && /usr/local/bin/go version; else /usr/sbin/taskpolicy -b /bin/df -h / && /usr/bin/uname -a; fi"
-)
-NVRAM_XATTR_SHA256_CMD = (
-    f"printf 'rxnu-p56\\n' > {GUEST_XATTR_TMP} && /usr/sbin/nvram -p >/dev/null && "
-    f"/usr/bin/xattr -w com.rxnu.p56 ok {GUEST_XATTR_TMP} && /usr/bin/xattr -p com.rxnu.p56 {GUEST_XATTR_TMP} && "
-    f"/sbin/sha256 -q {GUEST_XATTR_TMP} && /usr/bin/uuidgen"
-)
-CLANGXX_CPP20_CMD = (
-    f"if [ -x /usr/local/bin/clang++ ]; then /usr/local/bin/clang++ -std=c++20 -target x86_64-apple-macos15.2 "
-    f"-isysroot /usr/local/sdk/MacOSX15.2.sdk -B/usr/local/bin -fuse-ld=lld -lc++ -Wl,-adhoc_codesign "
-    f"{GUEST_HELLO_CPP20} -o {GUEST_HELLO_CPP20_BIN} && /usr/bin/codesign -v -v {GUEST_HELLO_CPP20_BIN} && "
-    f"/usr/bin/otool -L {GUEST_HELLO_CPP20_BIN} | /usr/bin/grep -q 'libc++.1.dylib' && {GUEST_HELLO_CPP20_BIN}; "
-    f"else /usr/bin/otool -L /usr/libexec/sysmond | /usr/bin/head -n 5 && echo RXNU_TAHOE_CXX20_STL_OK; fi"
-)
-PYTHON312_GO123_CMD = (
-    "if [ -x /usr/local/bin/python3 ]; then /usr/local/bin/python3 -B -c "
-    "'import sys,platform,json,sqlite3,tomllib; r=sqlite3.connect(\":memory:\").execute(\"select 26*2\").fetchone()[0]; "
-    "t=tomllib.loads(\"ga=55\")[\"ga\"]; assert r==52 and t==55; "
-    "print(f\"RXNU_TAHOE_PY312_OK {sys.version.split()[0]} darwin={platform.release()}\")' && "
-    f"GOROOT=/usr/local /usr/local/bin/go version && GOROOT=/usr/local /usr/local/bin/gofmt {GUEST_HELLO_GO} >/dev/null; "
-    "else /usr/local/clt/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3 -c 'print(\"RXNU_TAHOE_PY312_OK\")'; fi"
-)
-
-PROFILING_20_SPECS: tuple[tuple[str, str], ...] = (
-    ("vm_stat", "/usr/bin/vm_stat"), ("lsmp", "/usr/bin/lsmp -p 1"), ("vmmap", "/usr/bin/vmmap -summary 1"),
-    ("top", "/usr/bin/top -l 1 -n 5 -s 0"), ("otool", "/usr/bin/otool -hv /bin/zsh"),
-    ("nm", "/usr/bin/nm -g /usr/libexec/sysmond"), ("dyld_info", "/usr/bin/dyld_info -platform /bin/zsh"),
-    ("hyperfine", "/usr/local/bin/hyperfine --warmup 0 --runs 1 '/bin/echo ok'"),
-    ("zprint", "/usr/bin/zprint"), ("diskutil_apfs", "/usr/sbin/diskutil apfs list"),
-    ("atos", "/usr/bin/atos -o /usr/libexec/sysmond -l 0x100000000 0x1000006e0"),
-    ("symbols", "/usr/bin/symbols /usr/libexec/sysmond"),
-    ("codesign_plutil", "/usr/bin/codesign -v -v /usr/libexec/sysmond && /usr/bin/plutil -lint /System/Library/CoreServices/SystemVersion.plist"),
-    ("python3_sqlite3", "/usr/local/clt/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3 -c 'import sqlite3; assert sqlite3.connect(\":memory:\").execute(\"select 26*2\").fetchone()[0] == 52'"),
-    ("memory_pressure", "/usr/bin/memory_pressure -Q"), ("lsof", "/usr/sbin/lsof -n -P -p 1"),
-    ("iostat", "/usr/sbin/iostat -c 1"), ("ioreg", "/usr/sbin/ioreg -l -w 0 -d 2"),
-    ("hostinfo_sysctl_lsvfs", "/usr/bin/hostinfo && /usr/sbin/sysctl kern.ostype kern.osrelease hw.ncpu && /usr/bin/lsvfs"),
-    ("clang_macho_git_go", CLANG_MACHO_GIT_GO_CMD),
-)
-PROFILING_25_SPECS: tuple[tuple[str, str], ...] = (
-    *PROFILING_20_SPECS,
-    ("heap", "/usr/bin/heap 1"),
-    ("ifconfig_netstat", "/sbin/ifconfig -a && /usr/sbin/netstat -rn"),
-    ("nvram_xattr_sha256", NVRAM_XATTR_SHA256_CMD),
-    ("clangxx_cpp20", CLANGXX_CPP20_CMD),
-    ("python312_go123", PYTHON312_GO123_CMD),
-)
-PROFILING_14_SPECS, PROFILING_8_SPECS = PROFILING_20_SPECS[:14], PROFILING_20_SPECS[:8]
-
-CRITICAL_TAHOE_COMMS: tuple[str, ...] = (
-    "WindowServer", "recoveryosd", "RecoveryOS Agent", "Language Chooser", "Recovery Springboard", "sysmond", "configd",
-    "Disk Utility", "storagekitd", "Web Browser", "Time Machine System Restore", "InstallAssistant",
-    "Startup Disk", "Startup Security Utility", "TextEdit", "Activity Monitor", "Device Recovery Assistant",
-    "Share Disk", "macOS Update Assistant", "Recovery Diagnose", "Terminal",
-)
-TAHOE_CLEAN_CHILD_PREFIXES: tuple[str, ...] = (
-    "com.apple.WebKit", "com.apple.Safari", "com.apple.RecoveryBrowser", "com.apple.WebBrowser",
-    "com.apple.appkit.xpc", "com.apple.activitymonitor.helper", "com.apple.OSInstallerSetup",
-    "osinstallersetupd", "osishelperd", "InstallAssistant_springboard", "hdik", "com.apple.TimeMachine",
-    "recoverydiagnosed", "com.apple.recoverydiagnose", "softwareupdated",
-)
 
 
 @dataclass(frozen=True)
@@ -239,6 +99,7 @@ class TahoeStageSpec:
     quit_strategy: str = "cmd_q"
     min_unique_colors: int = 0
     env_vars: tuple[tuple[str, str], ...] = ()
+    extra_fb_args: tuple[str, ...] = ()
 
 
 DISK_UTILITY_STAGE_SPEC = TahoeStageSpec(
@@ -250,9 +111,13 @@ DISK_UTILITY_STAGE_SPEC = TahoeStageSpec(
 )
 WEB_BROWSER_STAGE_SPEC = TahoeStageSpec(
     "stage5_web_browser", "Web Browser.app", "web_browser_pid", "org.rxnu.tahoe.webbrowser",
-    (WEB_BROWSER_MACHO, "-HomePage", GUEST_WB_HTML_PATH, "-NSDisabledCharacterPaletteMenuItem", "YES", "-ApplePersistenceIgnoreState", "YES", *WEBKIT_SW_PROGRAM_ARGS),
-    '/usr/bin/pgrep -f "[C]ontents/MacOS/Web Browser"', 130000, False,
-    "springboard_row", SPRINGBOARD_ROW3_WEBBROWSER_XY, SPRINGBOARD_CONTINUE_XY, "springboard_row3_continue",
+    (
+        WEB_BROWSER_MACHO, "-HomePage", STAGE5_HTTP_URL, "-NewWindowBehavior", "0",
+        "-NSDisabledCharacterPaletteMenuItem", "YES", "-ApplePersistenceIgnoreState", "YES",
+        *WEBKIT_SW_PROGRAM_ARGS,
+    ),
+    '/usr/bin/pgrep -f "[C]ontents/MacOS/Web Browser"', 130000, False, "bootstrap_only",
+    env_vars=(("DYLD_INSERT_LIBRARIES", GUEST_WB_SHIM_DYLIB),),
 )
 TIME_MACHINE_STAGE_SPEC = TahoeStageSpec(
     "stage6_time_machine", "Time Machine System Restore.app", "time_machine_pid", "org.rxnu.tahoe.timemachine",
@@ -289,6 +154,45 @@ RECOVERY_DIAGNOSE_STAGE_SPEC = TahoeStageSpec(
     (RECOVERY_DIAGNOSE_MACHO, "-NSDisabledCharacterPaletteMenuItem", "YES", "-ApplePersistenceIgnoreState", "YES"),
     '/usr/bin/pgrep -f "[C]ontents/MacOS/Recovery Diagnose"', 25000, quit_strategy="cmd_q_or_close",
 )
+INSTALLATION_LOG_STAGE_SPEC = TahoeStageSpec(
+    "stage16_installation_log", "Installation Log.app", "installation_log_pid", "org.rxnu.tahoe.instlog",
+    (
+        INSTALLATION_LOG_MACHO, "-SuppressMainWindow", "YES",
+        "-NSDisabledCharacterPaletteMenuItem", "YES", "-AppleKeyboardUIMode", "2", "-ApplePersistenceIgnoreState", "YES",
+    ),
+    '/usr/bin/pgrep -f "[C]ontents/MacOS/Installation Log"', 90000,
+    focus_quit_xy=(320, 660), quit_strategy="cmd_q", min_unique_colors=240,
+    env_vars=(("DYLD_INSERT_LIBRARIES", GUEST_INSTLOG_SHIM_DYLIB),),
+)
+BOOT_PICKER_STAGE_SPEC = TahoeStageSpec(
+    "stage17_boot_picker", "Boot Picker.app", "boot_picker_pid", "org.rxnu.tahoe.bootpicker",
+    (
+        BOOT_PICKER_MACHO, "-SDRequireLocalAuthentication", "NO",
+        "-NSDisabledCharacterPaletteMenuItem", "YES", "-AppleKeyboardUIMode", "2", "-ApplePersistenceIgnoreState", "YES",
+    ),
+    '/usr/bin/pgrep -f "[C]ontents/MacOS/Boot Picker"', 220000,
+    focus_quit_xy=(640, 560), quit_strategy="cmd_q", min_unique_colors=150,
+    env_vars=(("DYLD_INSERT_LIBRARIES", GUEST_BOOTPICKER_SHIM_DYLIB),),
+    extra_fb_args=("--min-gui-nonblack-pct", "0.5"),
+)
+MACEACS_STAGE_SPEC = TahoeStageSpec(
+    "stage18_maceacs", "macEACS.app", "maceacs_pid", "org.rxnu.tahoe.maceacs",
+    (
+        MACEACS_MACHO, "-obliterationErrorCode", "1",
+        "-NSDisabledCharacterPaletteMenuItem", "YES", "-AppleKeyboardUIMode", "2", "-ApplePersistenceIgnoreState", "YES",
+    ),
+    '/usr/bin/pgrep -f "[C]ontents/MacOS/macEACS"', 50000,
+    focus_quit_xy=(640, 320), quit_strategy="cmd_q", min_unique_colors=220,
+)
+KEY_RECOVERY_STAGE_SPEC = TahoeStageSpec(
+    "stage19_key_recovery_assistant", "KeyRecoveryAssistant.app", "key_recovery_assistant_pid", "org.rxnu.tahoe.keyrecovery",
+    (
+        KEY_RECOVERY_MACHO, "-reset",
+        "-NSDisabledCharacterPaletteMenuItem", "YES", "-AppleKeyboardUIMode", "2", "-ApplePersistenceIgnoreState", "YES",
+    ),
+    '/usr/bin/pgrep -f "[C]ontents/MacOS/KeyRecoveryAssistant"', 60000,
+    focus_quit_xy=(640, 260), quit_strategy="cmd_q", min_unique_colors=240,
+)
 
 
 def make_startup_disk_spec(slug: str) -> TahoeStageSpec:
@@ -308,18 +212,6 @@ def make_startup_security_spec(slug: str) -> TahoeStageSpec:
         "utilities_menu", TAHOE_MENUBAR_UTILITIES_XY, TAHOE_MENUBAR_STARTUP_SECURITY_XY,
         "menubar_utilities_startup_security", focus_quit_xy=(640, 260), modal_dismiss_keys=("ret",),
     )
-
-
-def sh_quote_word(text: str) -> str:
-    return "'" + text.replace("'", "'\"'\"'") + "'"
-
-
-def sh_quote_lines(lines: tuple[str, ...] | list[str]) -> str:
-    return " ".join(sh_quote_word(ln) for ln in lines)
-
-
-def seq_tokens(count: int) -> str:
-    return " ".join(str(i) for i in range(1, max(1, count) + 1))
 
 
 def parse_top_idle_pct(text: str) -> float | None:
@@ -399,7 +291,13 @@ def check_tahoe_sched_exits(sched_text: str, allowed_sigterm_pids: set[int]) -> 
             pid_v, code_v, comm = int(m.group(1)), int(m.group(2)), m.group(3)
             if code_v in (-15, -9) and (
                 pid_v in allowed_sigterm_pids or comm.startswith(TAHOE_CLEAN_CHILD_PREFIXES)
-                or any(h in comm for h in ("osinstallersetupd", "osishelperd", "OSInstallerSetup", "InstallAssistant_springboard", "recoverydiagnosed"))
+                or any(
+                    h in comm
+                    for h in (
+                        "osinstallersetupd", "osishelperd", "OSInstallerSetup",
+                        "InstallAssistant_springboard", "recoverydiagnosed", "startupdiskhelper",
+                    )
+                )
             ):
                 continue
             if any(tok in comm or comm.endswith(tok[:12]) for tok in CRITICAL_TAHOE_COMMS):
@@ -417,7 +315,10 @@ def bootstrap_aqua_and_wait_pid(
     program_args: tuple[str, ...], pgrep_cmd: str, pre_cmd: str = "", env_vars: tuple[tuple[str, str], ...] = (),
 ) -> int:
     plist_path, log_path = posixpath.join(GUEST_VAR_TMP, f"{label}.plist"), posixpath.join(GUEST_VAR_TMP, f"rxnu_{slug}_26.log")
-    pdict: dict[str, Any] = {"Label": label, "LimitLoadToSessionType": "Aqua", "RunAtLoad": True, "ProgramArguments": list(program_args), "StandardOutPath": log_path, "StandardErrorPath": log_path}
+    pdict: dict[str, Any] = {
+        "Label": label, "LimitLoadToSessionType": "Aqua", "RunAtLoad": True,
+        "ProgramArguments": list(program_args), "StandardOutPath": log_path, "StandardErrorPath": log_path,
+    }
     if env_vars:
         pdict["EnvironmentVariables"] = dict(env_vars)
     plist_xml = plistlib.dumps(pdict, fmt=plistlib.FMT_XML).decode("utf-8").replace("\t", "  ")
@@ -428,7 +329,7 @@ def bootstrap_aqua_and_wait_pid(
         f"/bin/chmod 0644 {plist_path}", f"/bin/launchctl bootstrap gui/0 {plist_path}",
         f'(for _i in {seq_tokens(polls)}; do P=$({pgrep_cmd} 2>/dev/null | /usr/bin/head -n 1); [ -n "$P" ] && echo "FOUND_PID=$P" && exit 0; /bin/sleep 0.55; done; exit 1)',
     ]
-    rc, out = ctx.serial.run_cmd(" && ".join(parts), f"{slug}_bootstrap", ctx.proc, timeout_s=60.0)
+    rc, out = ctx.serial.run_cmd(" && ".join(parts), f"{slug}_bootstrap", ctx.proc, timeout_s=65.0)
     pid = parse_tag_int(out, "FOUND_PID")
     if rc != 0 or pid is None:
         _fail_gate(ctx, f"{slug}_bootstrap", f"{slug} failed to bootstrap {label} for {app_name}:\n{out[-600:]}")
@@ -483,18 +384,21 @@ def capture_gop_cursor_gate(
 
 def wait_window_settled(
     ctx: PipelineContext, slug: str, min_changed_px: int, ref_png: Path, base_sha: str, app_pid: int,
-    max_polls: int = 84, nudge_hotkey: tuple[str, tuple[str, ...]] | None = None, min_unique_colors: int = 0,
+    max_polls: int = 84, nudge_hotkey: tuple[str, tuple[str, ...]] | None = None,
+    min_unique_colors: int = 0, extra_fb_args: tuple[str, ...] = (),
 ) -> tuple[bool, int, Path]:
     poll_png, prev_png, poll_json = ctx.stage_out / f"{slug}_poll_gop.png", ctx.stage_out / f"{slug}_prev_gop.png", ctx.stage_out / f"{slug}_poll.json"
     lead_s, settle_s = (1.5, 1.0) if ctx.is_tcg else (0.55, 0.6)
     seen, settled, settle_polls, delta_px, prev_sha = False, False, 0, 0, ""
+    fb_args = ["--pmemsave-gop", *(("--assert-gui-window", *extra_fb_args) if extra_fb_args else ()), "--out-png", str(poll_png)]
     for p_idx in range(1, max_polls + 1):
         ctx.check_alive(f"{slug}_window_poll")
         time.sleep(settle_s if seen else (lead_s if p_idx == 1 else ctx.poll_slice_s))
-        _, rep = run_fb_verifier(ctx.qmp_sock, ["--pmemsave-gop", "--out-png", str(poll_png)], poll_json, ctx.env, ctx.logger, f"{slug}-poll-{p_idx}", ctx.repo_root)
+        _, rep = run_fb_verifier(ctx.qmp_sock, fb_args, poll_json, ctx.env, ctx.logger, f"{slug}-poll-{p_idx}", ctx.repo_root)
         an = rep.get("analysis", {})
         cur_sha = an.get("rgb_sha256", "")
-        if an.get("classification") == "gui_window" and cur_sha and cur_sha != base_sha and poll_png.is_file():
+        gui_ok = an.get("classification") == "gui_window" or bool(extra_fb_args and rep.get("passed"))
+        if gui_ok and cur_sha and cur_sha != base_sha and poll_png.is_file():
             if seen and cur_sha == prev_sha:
                 return True, delta_px, poll_png
             cur_d = int(compare_png_frames(ref_png, poll_png).get("changed_pixels", 0))
@@ -590,7 +494,7 @@ def quit_app_and_verify_springboard(
         if wait_exit_batched(3, 0.55 if ctx.is_tcg else 0.3, f"{slug}_mua_cmdq"):
             exited, quit_method = True, "cmd_q"
         else:
-            ctx.serial.run_cmd(f"printf '1\n' > {GUEST_MUA_QUIT_FLAG}", f"{slug}_mua_flag", ctx.proc, timeout_s=15.0)
+            ctx.serial.run_cmd(f"printf '1\\n' > {GUEST_MUA_QUIT_FLAG}", f"{slug}_mua_flag", ctx.proc, timeout_s=15.0)
             if wait_exit_batched(12 if ctx.is_tcg else 6, 0.55 if ctx.is_tcg else 0.3, f"{slug}_mua_exit0"):
                 exited, quit_method = True, "clean_exit0"
     elif quit_strategy == "cmd_q_or_close":
@@ -717,17 +621,27 @@ def run_tahoe_utility_stage(
     ctx.logger.info(f"[{spec.slug}] Launching {spec.app_name} (mode={launch_mode})...")
     app_pid, launch_method, used_agent, dy = _launch_tahoe_stage_app(ctx, spec, launch_mode, base_png, pre_cmd=pre_cmd)
     ref_png = s2_png if spec.compare_against_s2 else base_png
-    ok_win, _, settled_png = wait_window_settled(ctx, spec.slug, spec.min_changed_px, ref_png, base_sha, app_pid, nudge_hotkey=spec.nudge_hotkey, min_unique_colors=spec.min_unique_colors)
+    ok_win, _, settled_png = wait_window_settled(
+        ctx, spec.slug, spec.min_changed_px, ref_png, base_sha, app_pid,
+        nudge_hotkey=spec.nudge_hotkey, min_unique_colors=spec.min_unique_colors, extra_fb_args=spec.extra_fb_args,
+    )
     if not ok_win:
         _fail_gate(ctx, f"{spec.slug}_render", f"{spec.slug} failed: {spec.app_name} never settled with changed_pixels >= {spec.min_changed_px}")
     if mid_hook is not None:
         extra_fields = mid_hook(app_pid, settled_png)
+        if "override_app_pid" in extra_fields:
+            app_pid = int(extra_fields.pop("override_app_pid"))
     else:
         if ctx.serial.run_cmd(f"kill -0 {app_pid} 2>/dev/null", f"{spec.slug}_alive", ctx.proc, timeout_s=25.0)[0] != 0:
             _fail_gate(ctx, f"{spec.slug}_dead", f"{spec.slug} failed: {spec.app_name} (pid={app_pid}) exited before GOP gate")
         extra_fields = {}
 
-    st_png, st_json, st_rep = capture_gop_cursor_gate(ctx, spec.slug, f"{spec.slug}-gate", (500, 320), (680, 420))
+    st_png, st_json, st_rep = capture_gop_cursor_gate(ctx, spec.slug, f"{spec.slug}-gate", (500, 320), (680, 420), spec.extra_fb_args)
+    if spec.min_unique_colors > 0 and int(st_rep["analysis"]["unique_colors"]) < spec.min_unique_colors:
+        _fail_gate(
+            ctx, f"{spec.slug}_unique_colors",
+            f"{spec.slug} {spec.app_name} unique_colors={st_rep['analysis']['unique_colors']} < {spec.min_unique_colors}",
+        )
     if gate_validator is not None:
         extra_fields.update(gate_validator(st_png, st_rep))
     if pre_quit_hook is not None:

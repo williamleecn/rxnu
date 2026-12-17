@@ -1,7 +1,303 @@
+#![forbid(unsafe_code)]
+
 //! Darwin VFS `stat64`/`statfs64`, `getattrlist`/`setattrlist`, `xattr`, `fsgetpath`/`fsctl`,
-//! `getdirentries64`, and `dup`/`fcntl` Syscalls (split from `fs_ops.rs`).
+//! `getdirentries64`, and `dup`/`fcntl` Syscalls (including Phase LVII POSIX `F_GETLK`/`F_SETLK`/
+//! `F_SETLKW`/`F_SETLKWTIMEOUT` 24-byte `struct flock` advisory byte-range record locking for SQLite3 WAL).
 
 use super::*;
+use alloc::collections::BTreeMap;
+use alloc::sync::Weak;
+
+const F_GETLK_DARWIN: i32 = 7;
+const F_SETLK_DARWIN: i32 = 8;
+const F_SETLKW_DARWIN: i32 = 9;
+const F_SETLKWTIMEOUT_DARWIN: i32 = 10;
+
+const F_RDLCK_DARWIN: i16 = 1;
+const F_UNLCK_DARWIN: i16 = 2;
+const F_WRLCK_DARWIN: i16 = 3;
+
+const SEEK_SET_I16: i16 = 0;
+const SEEK_CUR_I16: i16 = 1;
+const SEEK_END_I16: i16 = 2;
+
+const DARWIN_FLOCK_WIRE_LEN: usize = 24;
+
+#[derive(Clone)]
+struct AdvisoryByteLock {
+    owner_pid: u32,
+    owner_fds: Weak<IrqSpinLock<crate::vfs::FdTable>>,
+    holders: Vec<Weak<crate::vfs::OpenFile>>,
+    start: u64,
+    end: u64,
+    l_type: i16,
+}
+
+type AdvisoryLockMap = BTreeMap<(usize, String), Vec<AdvisoryByteLock>>;
+
+static ADVISORY_BYTE_LOCKS: IrqSpinLock<AdvisoryLockMap> = IrqSpinLock::new(BTreeMap::new());
+
+#[inline]
+fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start <= b_end && b_start <= a_end
+}
+
+#[inline]
+fn locks_conflict(existing_type: i16, req_type: i16) -> bool {
+    existing_type == F_WRLCK_DARWIN || req_type == F_WRLCK_DARWIN
+}
+
+fn is_advisory_lock_live(vfs: &crate::vfs::RamFs, rec: &AdvisoryByteLock) -> bool {
+    if rec.owner_fds.strong_count() == 0 {
+        return false;
+    }
+    if !rec.holders.iter().any(|w| w.strong_count() > 0) {
+        return false;
+    }
+    if vfs.exited_children.lock().contains_key(&rec.owner_pid) {
+        return false;
+    }
+    vfs.proc_signals
+        .lock()
+        .get(&rec.owner_pid)
+        .map(|m| m.sigs.strong_count() > 0)
+        .unwrap_or(false)
+}
+
+fn subtract_pid_range(
+    list: Vec<AdvisoryByteLock>,
+    pid: u32,
+    cut_start: u64,
+    cut_end: u64,
+) -> Vec<AdvisoryByteLock> {
+    let mut out = Vec::with_capacity(list.len() + 1);
+    for mut rec in list {
+        if rec.owner_pid != pid || !ranges_overlap(rec.start, rec.end, cut_start, cut_end) {
+            out.push(rec);
+            continue;
+        }
+        if cut_start <= rec.start && rec.end <= cut_end {
+            continue;
+        }
+        if rec.start < cut_start && cut_end < rec.end {
+            let mut left = rec.clone();
+            left.end = cut_start - 1;
+            rec.start = cut_end + 1;
+            out.push(left);
+            out.push(rec);
+        } else if cut_start <= rec.start {
+            rec.start = cut_end + 1;
+            out.push(rec);
+        } else {
+            rec.end = cut_start - 1;
+            out.push(rec);
+        }
+    }
+    out
+}
+
+fn coalesce_pid_locks(mut list: Vec<AdvisoryByteLock>) -> Vec<AdvisoryByteLock> {
+    list.sort_by_key(|r| (r.owner_pid, r.start, r.end));
+    let mut merged: Vec<AdvisoryByteLock> = Vec::with_capacity(list.len());
+    for mut rec in list {
+        rec.holders.retain(|w| w.strong_count() > 0);
+        if let Some(prev) = merged.last_mut() {
+            let adjacent_or_overlapping =
+                prev.end == u64::MAX || prev.end.saturating_add(1) >= rec.start;
+            if prev.owner_pid == rec.owner_pid
+                && prev.l_type == rec.l_type
+                && adjacent_or_overlapping
+            {
+                if rec.end > prev.end {
+                    prev.end = rec.end;
+                }
+                for h in rec.holders {
+                    if !prev.holders.iter().any(|eh| Weak::ptr_eq(eh, &h)) {
+                        prev.holders.push(h);
+                    }
+                }
+                continue;
+            }
+        }
+        merged.push(rec);
+    }
+    merged
+}
+
+fn handle_fcntl_advisory_lock(
+    proc: &Arc<BsdProcess>,
+    fd: i32,
+    cmd: i32,
+    arg: u64,
+) -> BsdResult<i64> {
+    let (desc, stat_info, fd_path_opt) = {
+        let fds = proc.fds.lock();
+        let d = fds.clone_fd_entry(fd)?;
+        let st = fds.stat_fd_ex(fd)?;
+        let p = fds.get_fd_path(fd).ok();
+        (d, st, p)
+    };
+    if arg == 0 {
+        return Err(Errno::Efault);
+    }
+    let raw = proc
+        .task
+        .vm
+        .lock()
+        .read_user_bytes(arg, DARWIN_FLOCK_WIRE_LEN)
+        .map_err(|_| Errno::Efault)?;
+
+    let l_start = i64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let l_len = i64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    let l_type = i16::from_le_bytes([raw[20], raw[21]]);
+    let l_whence = i16::from_le_bytes([raw[22], raw[23]]);
+
+    if cmd == F_GETLK_DARWIN {
+        if !matches!(l_type, F_RDLCK_DARWIN | F_WRLCK_DARWIN) {
+            return Err(Errno::Einval);
+        }
+    } else {
+        if !matches!(l_type, F_RDLCK_DARWIN | F_UNLCK_DARWIN | F_WRLCK_DARWIN) {
+            return Err(Errno::Einval);
+        }
+        let accmode = desc.file.flags() & 0x3;
+        if l_type == F_RDLCK_DARWIN && accmode == crate::vfs::consts::O_WRONLY {
+            return Err(Errno::Ebadf);
+        }
+        if l_type == F_WRLCK_DARWIN && accmode == crate::vfs::consts::O_RDONLY {
+            return Err(Errno::Ebadf);
+        }
+    }
+
+    let base: i64 = match l_whence {
+        SEEK_SET_I16 => 0,
+        SEEK_CUR_I16 => i64::try_from(desc.file.offset()).map_err(|_| Errno::Eoverflow)?,
+        SEEK_END_I16 => i64::try_from(stat_info.size).map_err(|_| Errno::Eoverflow)?,
+        _ => return Err(Errno::Einval),
+    };
+    let raw_start = base.checked_add(l_start).ok_or(Errno::Eoverflow)?;
+    let (req_start, req_end): (u64, u64) = if l_len == 0 {
+        if raw_start < 0 {
+            return Err(Errno::Einval);
+        }
+        (raw_start as u64, u64::MAX)
+    } else if l_len > 0 {
+        if raw_start < 0 {
+            return Err(Errno::Einval);
+        }
+        let end_excl = raw_start.checked_add(l_len).ok_or(Errno::Eoverflow)?;
+        (raw_start as u64, (end_excl - 1) as u64)
+    } else {
+        let adj_start = raw_start.checked_add(l_len).ok_or(Errno::Einval)?;
+        if adj_start < 0 || raw_start <= 0 {
+            return Err(Errno::Einval);
+        }
+        (adj_start as u64, (raw_start - 1) as u64)
+    };
+
+    let vfs_id = Arc::as_ptr(&proc.vfs) as usize;
+    let target_key = match &desc.file.entry {
+        VfsEntry::PosixShm(shm) => alloc::format!("posix_shm:{:#x}:{}", shm.ino(), shm.name()),
+        _ => match fd_path_opt {
+            Some(p) => proc.vfs.getpath_nofirmlink(&p),
+            None => alloc::format!("ino:{:#x}", stat_info.ino),
+        },
+    };
+    let map_key = (vfs_id, target_key);
+
+    if cmd == F_GETLK_DARWIN {
+        let conflict_opt = {
+            let mut table = ADVISORY_BYTE_LOCKS.lock();
+            let mut found = None;
+            if let Some(entries) = table.get_mut(&map_key) {
+                entries.retain(|r| is_advisory_lock_live(&proc.vfs, r));
+                for rec in entries.iter() {
+                    if rec.owner_pid != proc.pid
+                        && ranges_overlap(rec.start, rec.end, req_start, req_end)
+                        && locks_conflict(rec.l_type, l_type)
+                    {
+                        found = Some((rec.start, rec.end, rec.owner_pid, rec.l_type));
+                        break;
+                    }
+                }
+                if entries.is_empty() {
+                    table.remove(&map_key);
+                }
+            }
+            found
+        };
+
+        let mut out = [0u8; DARWIN_FLOCK_WIRE_LEN];
+        out.copy_from_slice(&raw);
+        if let Some((c_start, c_end, c_pid, c_type)) = conflict_opt {
+            let c_len: i64 = if c_end == u64::MAX {
+                0
+            } else {
+                i64::try_from((c_end - c_start).saturating_add(1)).unwrap_or(i64::MAX)
+            };
+            out[0..8].copy_from_slice(&(c_start as i64).to_le_bytes());
+            out[8..16].copy_from_slice(&c_len.to_le_bytes());
+            out[16..20].copy_from_slice(&(c_pid as i32).to_le_bytes());
+            out[20..22].copy_from_slice(&c_type.to_le_bytes());
+            out[22..24].copy_from_slice(&SEEK_SET_I16.to_le_bytes());
+        } else {
+            out[20..22].copy_from_slice(&F_UNLCK_DARWIN.to_le_bytes());
+        }
+        proc.task
+            .vm
+            .lock()
+            .write_user_bytes(arg, &out)
+            .map_err(|_| Errno::Efault)?;
+        return Ok(0);
+    }
+
+    let mut table = ADVISORY_BYTE_LOCKS.lock();
+    let mut entries = table.remove(&map_key).unwrap_or_default();
+    entries.retain(|r| is_advisory_lock_live(&proc.vfs, r));
+
+    if l_type == F_UNLCK_DARWIN {
+        let updated = subtract_pid_range(entries, proc.pid, req_start, req_end);
+        if !updated.is_empty() {
+            table.insert(map_key, updated);
+        }
+        return Ok(0);
+    }
+
+    let has_conflict = entries.iter().any(|rec| {
+        rec.owner_pid != proc.pid
+            && ranges_overlap(rec.start, rec.end, req_start, req_end)
+            && locks_conflict(rec.l_type, l_type)
+    });
+    if has_conflict {
+        if !entries.is_empty() {
+            table.insert(map_key, entries);
+        }
+        return Err(if cmd == F_SETLKWTIMEOUT_DARWIN {
+            Errno::Etimedout
+        } else {
+            Errno::Eagain
+        });
+    }
+
+    let mut updated = subtract_pid_range(entries, proc.pid, req_start, req_end);
+    updated.push(AdvisoryByteLock {
+        owner_pid: proc.pid,
+        owner_fds: Arc::downgrade(&proc.fds),
+        holders: alloc::vec![Arc::downgrade(&desc.file)],
+        start: req_start,
+        end: req_end,
+        l_type,
+    });
+    let coalesced = coalesce_pid_locks(updated);
+    if !coalesced.is_empty() {
+        table.insert(map_key, coalesced);
+    }
+    Ok(0)
+}
 
 #[inline]
 fn copyin_path_or_fd(proc: &BsdProcess, va_or_fd: u64, by_path: bool) -> BsdResult<String> {
@@ -316,6 +612,10 @@ impl XnuSyscallRouter {
                         proc.fds.lock().set_fd_flags(fd, arg as i32)?;
                         Ok(0)
                     }
+                    F_GETLK_DARWIN
+                    | F_SETLK_DARWIN
+                    | F_SETLKW_DARWIN
+                    | F_SETLKWTIMEOUT_DARWIN => handle_fcntl_advisory_lock(proc, fd, cmd, arg),
                     crate::macos_cli_go_py_consts::F_SETNOSIGPIPE_DARWIN => {
                         let _ = proc.fds.lock().get_fd_flags(fd)?;
                         crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Per-Process `FdTable` (`fileproc -> Arc<OpenFile>`), POSIX `fdalloc` Lowest-Unused FD Allocator,
 //! Shared File Offsets, `FD_CLOEXEC`, Guarded FDs (`launchd`), Write-Through Storage Hooks & Stage M52 `EVFILT_VNODE` / `/dev/fsevents`.
 
@@ -5,6 +7,9 @@ use super::fsevents_consts::{
     FSE_CONTENT_MODIFIED, NOTE_ATTRIB, NOTE_EXTEND, NOTE_WRITE,
 };
 use super::*;
+
+const O_SHLOCK_DARWIN: i32 = 0x0010;
+const O_EXLOCK_DARWIN: i32 = 0x0020;
 
 pub(super) fn rotate_regular_file_cache_id(cache_id: &AtomicU64) {
     let prev = cache_id.swap(alloc_file_page_cache_id(), Ordering::AcqRel);
@@ -296,6 +301,11 @@ impl FdTable {
         if matches!(entry, VfsEntry::Directory(_)) && ((flags & 0x3) != O_RDONLY || (flags & O_TRUNC) != 0) {
             return Err(Errno::Eisdir);
         }
+        if let VfsEntry::DiskDevice(ref disk) = entry {
+            if !disk.writable && matches!(flags & 0x3, O_WRONLY | O_RDWR) {
+                return Err(Errno::Erofs);
+            }
+        }
 
         if matches!(entry, VfsEntry::PtmxMux) {
             entry = self.vfs.allocate_ptmx_master()?;
@@ -340,7 +350,12 @@ impl FdTable {
 
         let fd = self.alloc_free_fd_from(0)?;
         let cloexec = (flags & O_CLOEXEC) != 0 || guard_id != 0;
-        let open_file = OpenFile::new(entry, flags, init_offset, &self.vfs);
+        let status_flags =
+            flags & !(O_CREAT | O_TRUNC | O_EXCL | O_SHLOCK_DARWIN | O_EXLOCK_DARWIN);
+        let open_file = OpenFile::new(entry, status_flags, init_offset, &self.vfs);
+        if (flags & (O_SHLOCK_DARWIN | O_EXLOCK_DARWIN)) != 0 {
+            let _ = open_file.set_flocked(true);
+        }
         Self::record_entry_holder_pid(&open_file.entry, self.owner_pid);
         self.table.insert(
             fd,

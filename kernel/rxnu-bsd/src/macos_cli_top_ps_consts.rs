@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Wave 1 Track A3 — Darwin 24.2 (`macOS 15.2` `x86_64` LP64) Native CLI Introspection
-//! Constants, MIG Routine/Flavor Identifiers, `#336 proc_info` Wire Sizes, `648`-Byte
-//! `struct kinfo_proc` Exact Offsets, `KERN_PROCARGS2`, `vm_statistics64`,
-//! `mach_task_basic_info`, `task_vm_info`, and `TIOCGWINSZ` Geometry Fallbacks
-//! powering unmodified Apple `/usr/bin/top` (`libtop` + `ncurses`) and `/bin/ps`.
+//! Wave 1 Track A3 & Phase LVII (`M282b`, `v56.0.0` GA) — Darwin 24.2 / macOS 26.7.3 Tahoe
+//! (`x86_64` LP64) Native CLI Introspection Constants, MIG Routine/Flavor Identifiers,
+//! `#336 proc_info` Wire Sizes, `648`-Byte `struct kinfo_proc` Exact Offsets, `KERN_PROCARGS2`,
+//! `vm_statistics64`, `mach_task_basic_info`, `#pragma pack(4)` `task_vm_info` (`phys_footprint`
+//! at `+120` / `w[30..31]`), `TASK_KERNELMEMORY_INFO`, `TASK_POWER_INFO_V2`, and `TIOCGWINSZ`
+//! Geometry Fallbacks powering unmodified Apple `/usr/bin/top` (`libtop` + `ncurses`) and `/bin/ps`.
 
 // ============================================================================
 // 1. Mach Host, Processor & Processor-Set MIG Routines & Flavors
@@ -125,9 +126,11 @@ pub const TASK_EVENTS_INFO: u32 = 2;
 pub const TASK_THREAD_TIMES_INFO: u32 = 3;
 pub const TASK_BASIC_INFO_32: u32 = 4;
 pub const TASK_BASIC_INFO_64: u32 = 5;
+pub const TASK_KERNELMEMORY_INFO: u32 = 7;
 pub const TASK_AUDIT_TOKEN: u32 = 15;
 pub const TASK_DYLD_INFO: u32 = 17;
 pub const MACH_TASK_BASIC_INFO: u32 = 20;
+pub const TASK_POWER_INFO_V2: u32 = 21;
 pub const TASK_VM_INFO: u32 = 22;
 pub const TASK_VM_INFO_PURGEABLE: u32 = 23;
 
@@ -135,8 +138,12 @@ pub const TASK_VM_INFO_PURGEABLE: u32 = 23;
 pub const TASK_EVENTS_INFO_COUNT: usize = 8;
 pub const TASK_THREAD_TIMES_INFO_COUNT: usize = 4;
 pub const TASK_BASIC_INFO_64_COUNT: usize = 10;
+pub const TASK_KERNELMEMORY_INFO_COUNT: usize = 8;
+pub const SIZEOF_TASK_KERNELMEMORY_INFO: usize = 32;
 pub const MACH_TASK_BASIC_INFO_COUNT: usize = 12;
 pub const SIZEOF_MACH_TASK_BASIC_INFO: usize = 48;
+pub const TASK_POWER_INFO_V2_COUNT: usize = 12;
+pub const SIZEOF_TASK_POWER_INFO_V2: usize = 48;
 pub const TASK_VM_INFO_REV0_COUNT: usize = 29;
 pub const TASK_VM_INFO_REV1_COUNT: usize = 68;
 pub const TASK_VM_INFO_REV2_COUNT: usize = 87;
@@ -154,17 +161,38 @@ pub const MTBI_OFF_SYSTEM_TIME_USEC: usize = 36;
 pub const MTBI_OFF_POLICY: usize = 40;
 pub const MTBI_OFF_SUSPEND_COUNT: usize = 44;
 
-/// Key `u32` word indices in `task_vm_info_data_t` (`#pragma pack(4)`, `372` bytes = `93` words).
+/// Key `u32` word indices in `task_vm_info_data_t` (`#pragma pack(4)`, `372` bytes = `93` words):
+/// - `+0`   (`w[0..1]`):   `virtual_size`
+/// - `+8`   (`w[2]`):      `region_count`
+/// - `+12`  (`w[3]`):      `page_size` (`4096`)
+/// - `+16`  (`w[4..5]`):   `resident_size`
+/// - `+24`  (`w[6..7]`):   `resident_size_peak`
+/// - `+32`  (`w[8..9]`):   `device`
+/// - `+40`  (`w[10..11]`): `device_peak`
+/// - `+48`  (`w[12..13]`): `internal` (`peak` at `+56` / `w[14..15]`)
+/// - `+64`  (`w[16..17]`): `external` (`peak` at `+72` / `w[18..19]`)
+/// - `+80`  (`w[20..21]`): `reusable` (`peak` at `+88` / `w[22..23]`)
+/// - `+104` (`w[26..27]`): `purgeable_volatile_resident` (`PURG` column in `top`)
+/// - `+120` (`w[30..31]`): `phys_footprint` (`MEM` column in macOS 26.7.3 `/usr/bin/top`!)
+/// - `+144` (`w[36..37]`): `compressed` (`CMPRS` column in `top`)
 pub const TVMI_WORD_VIRTUAL_SIZE_LO: usize = 0;
 pub const TVMI_WORD_REGION_COUNT: usize = 2;
 pub const TVMI_WORD_PAGE_SIZE: usize = 3;
 pub const TVMI_WORD_RESIDENT_SIZE_LO: usize = 4;
 pub const TVMI_WORD_RESIDENT_PEAK_LO: usize = 6;
-pub const TVMI_WORD_INTERNAL_LO: usize = 16;
-pub const TVMI_WORD_EXTERNAL_LO: usize = 18;
+pub const TVMI_WORD_DEVICE_LO: usize = 8;
+pub const TVMI_WORD_DEVICE_PEAK_LO: usize = 10;
+pub const TVMI_WORD_INTERNAL_LO: usize = 12;
+pub const TVMI_WORD_INTERNAL_PEAK_LO: usize = 14;
+pub const TVMI_WORD_EXTERNAL_LO: usize = 16;
+pub const TVMI_WORD_EXTERNAL_PEAK_LO: usize = 18;
 pub const TVMI_WORD_REUSABLE_LO: usize = 20;
-/// `phys_footprint` sits at byte offset `184` (`u32` word index `46..48`) — primary `MEM` column in `top`!
-pub const TVMI_WORD_PHYS_FOOTPRINT_LO: usize = 46;
+pub const TVMI_WORD_REUSABLE_PEAK_LO: usize = 22;
+pub const TVMI_WORD_PURGEABLE_VOLATILE_RESIDENT_LO: usize = 26;
+/// `phys_footprint` sits at byte offset `+120` (`u32` word index `30..31`) — primary `MEM` column in `top`!
+pub const TVMI_WORD_PHYS_FOOTPRINT_LO: usize = 30;
+pub const TVMI_WORD_COMPRESSED_LO: usize = 36;
+pub const TVMI_WORD_PHYS_FOOTPRINT_PEAK_LO: usize = 70;
 
 /// `thread_info` flavors (`xnu/osfmk/mach/thread_info.h`).
 pub const THREAD_BASIC_INFO: u32 = 3;

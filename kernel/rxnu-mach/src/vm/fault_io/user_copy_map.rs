@@ -331,6 +331,7 @@ impl TaskVmSpace {
                 unaligned_len: size_bytes,
                 prot,
                 is_jit: false,
+                user_tag: 0,
                 source: VmaSource::DriverSharedPhys {
                     phys_addrs: Arc::new(phys_addrs),
                     base_index: 0,
@@ -376,6 +377,7 @@ impl TaskVmSpace {
                 unaligned_len: size_bytes,
                 prot,
                 is_jit: false,
+                user_tag: 0,
                 source: VmaSource::AnonymousZero,
             },
         );
@@ -411,6 +413,7 @@ impl TaskVmSpace {
                 unaligned_len: aligned_size,
                 prot: VmProt::RW,
                 is_jit: false,
+                user_tag: 0,
                 source: VmaSource::AnonymousZero,
             },
         );

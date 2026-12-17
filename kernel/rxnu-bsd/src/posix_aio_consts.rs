@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Stage M96 (`v18.1.0`) — Darwin / POSIX Asynchronous I/O (`xnu/bsd/sys/aio.h`,
-//! `xnu/bsd/kern/kern_aio.c`) Syscall Numbers (`#313..#320`, `#421`), `CTL_KERN` Leaf OID
-//! (`sysctl kern.posix_aio_summary` `[1, 177]`), Mode/Opcode Constants, and 80-Byte LP64
-//! `struct aiocb` (`Aiocb64Wire`) Wire Codec.
+//! Stage M96 (`v18.1.0`) & Phase LVII (`M282a`, `v56.0.0` GA) — Darwin / POSIX Asynchronous I/O
+//! (`xnu/bsd/sys/aio.h`, `xnu/bsd/kern/kern_aio.c`) Syscall Numbers (`#313..#320`, `#421`),
+//! `CTL_KERN` Leaf OID (`sysctl kern.posix_aio_summary` `[1, 177]`), Mode/Opcode Constants,
+//! `16 MiB` APFS Checkpoint Transfer Ceiling, and 80-Byte LP64 `struct aiocb` (`Aiocb64Wire`) Wire Codec.
 
 /// Darwin BSD syscall `#313 aio_fsync(int op, struct aiocb *aiocbp)`.
 pub const SYS_AIO_FSYNC_NUM: u32 = 313;
@@ -53,8 +53,8 @@ pub const LIO_WAIT: i32 = 0x2;
 /// Darwin `_AIO_LISTIO_MAX` (`16`) maximum control blocks per `lio_listio` / `aio_suspend` call.
 pub const AIO_LISTIO_MAX: usize = 16;
 
-/// Maximum per-request synchronous transfer slice (`64 KiB`).
-pub const AIO_MAX_TRANSFER_LEN: usize = 65536;
+/// Maximum per-request synchronous transfer slice (`16 MiB` for `newfs_apfs` / `fsck_apfs` checkpoint rings).
+pub const AIO_MAX_TRANSFER_LEN: usize = 16 * 1024 * 1024;
 
 /// Darwin `fcntl.h` synchronization flags accepted by `#313 aio_fsync(op, aiocbp)`.
 pub const O_SYNC_AIO: i32 = 0x0080;

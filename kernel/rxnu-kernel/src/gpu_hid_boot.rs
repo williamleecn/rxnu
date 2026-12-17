@@ -1,30 +1,57 @@
-//! Stage M49..M51 (`v8.4.0 -> v9.1.0`) — Production PCIe `virtio-gpu-pci` (`controlq` + `cursorq`
-//! Hardware Cursor & Double-Buffered Damage-Rect `IOSurface` Swapchain), Multi-Device PCIe
+//! Stage M49..M281a (`v8.4.0 -> v56.0.0`) — Production PCIe `virtio-gpu-pci` (`controlq` + `cursorq`
+//! Hardware Cursor, Double-Buffered Damage-Rect `IOSurface` Swapchain, & Dual-Head `AppleGOPFramebuffer@0`
+//! -> `VirtIO-GPU` Live `1280x800` `B8G8R8X8_UNORM` Scanout Mirror), Multi-Device PCIe
 //! `virtio-input-pci` (`virtio-keyboard-pci` & `virtio-tablet-pci` -> `IOHIDSystem`), & PCIe
 //! `virtio-rng-pci` (`1af4:1044` -> `AppleVirtIORNG` Hardware TRNG under Intel VT-d Domain `12`) Bootstrap.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use bus_pcie::PciBus;
+use drv_gop_fb::{GopFramebufferBackend, GopScanoutMirror};
 use drv_hid_input::{HidEventQueue, VirtioHidDriver};
 use drv_iographics::IoGBounds;
 use drv_virtio_gpu::iographics_bridge::register_virtio_framebuffer_primary;
-use drv_virtio_gpu::{IoSurfaceRootService, VirtioGpuController, VirtioGpuDriver};
+use drv_virtio_gpu::{
+    IoSurfaceRootService, VirtioGopScanoutMirror, VirtioGpuController, VirtioGpuDriver,
+};
 use drv_virtio_rng::{VirtioRngDevice, VirtioRngDriver, VIRTIO_RNG_CHUNK_BYTES};
 use rio_kit::{BusManager, IoRegistry};
-use alloc::vec::Vec;
 use rxnu_bsd::errno::Errno;
 use rxnu_bsd::vfs::display_ctl::register_hw_display_edid_hooks;
 use rxnu_bsd::vfs::{register_hw_hid_and_display_hooks, register_hw_rng_hooks, RamFs};
+use rxnu_hal::boot_proto::FramebufferInfo;
+use rxnu_hal::io::IoMem;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
 use rxnu_hal::sync::IrqSpinLock;
+
+struct KernelGopVirtioScanoutMirror {
+    mirror: Arc<VirtioGopScanoutMirror>,
+}
+
+impl GopScanoutMirror for KernelGopVirtioScanoutMirror {
+    fn on_gop_vblank(
+        &self,
+        gop_vram: &IoMem,
+        fb_info: FramebufferInfo,
+        dims_and_pps: (u32, u32, u32),
+        vbl_seq: u64,
+        cursor_dirty_seq: u64,
+    ) {
+        self.mirror
+            .on_gop_vblank(gop_vram, fb_info, dims_and_pps, vbl_seq, cursor_dirty_seq);
+    }
+}
 
 static PROD_HID_STATE: IrqSpinLock<Option<(Arc<VirtioHidDriver>, Arc<HidEventQueue>)>> =
     IrqSpinLock::new(None);
 static PROD_GPU_STATE: IrqSpinLock<Option<Arc<VirtioGpuController>>> = IrqSpinLock::new(None);
 static PROD_IOSURFACE_STATE: IrqSpinLock<Option<IoSurfaceRootService>> = IrqSpinLock::new(None);
+static PROD_GOP_MIRROR_STATE: IrqSpinLock<
+    Option<(Arc<GopFramebufferBackend>, Arc<VirtioGopScanoutMirror>)>,
+> = IrqSpinLock::new(None);
 static PROD_RNG_STATE: IrqSpinLock<Option<Arc<VirtioRngDevice>>> = IrqSpinLock::new(None);
 
 fn prod_hw_hid_poll_hook() {
@@ -61,6 +88,14 @@ fn prod_hw_hid_summary_hook() -> String {
 }
 
 fn prod_hw_gpu_summary_hook() -> String {
+    let mirror_pair = PROD_GOP_MIRROR_STATE.lock().clone();
+    if let Some((gop_fb, mirror)) = mirror_pair {
+        if gop_fb.is_vram_mapped() {
+            let _ = gop_fb.with_live_vram(|gop_vram, fb_info, dims_and_pps| {
+                mirror.sync_now(gop_vram, fb_info, dims_and_pps, false)
+            });
+        }
+    }
     let Some(gpu) = PROD_GPU_STATE.lock().clone() else {
         return String::from("scanouts=0 double_buffered=0 flips=0 damage_flushes=0 cursorq_cmds=0");
     };
@@ -239,6 +274,19 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                     tel.display_width,
                     tel.display_height,
                     vram_kib
+                );
+            } else if let Some(ref gop_fb) = gfx.gop_backend {
+                let mirror =
+                    VirtioGopScanoutMirror::new(iosurface_svc.clone(), Some(Arc::clone(&gpu)));
+                gop_fb.attach_scanout_mirror(Arc::new(KernelGopVirtioScanoutMirror {
+                    mirror: Arc::clone(&mirror),
+                }));
+                *PROD_GOP_MIRROR_STATE.lock() = Some((Arc::clone(gop_fb), mirror));
+                let (mw, mh, _) = gop_fb.effective_dimensions();
+                kprintln!(
+                    "[pid 0: kernel_task] Dual-Head GOP->VirtIO-GPU live scanout mirror armed: AppleGOPFramebuffer@0 ({}x{}) -> VirtIO-GPU scanout 0 (lazy activation on WindowServer VRAM map)",
+                    mw,
+                    mh
                 );
             }
             let parsed_edid = gpu.parsed_edid();

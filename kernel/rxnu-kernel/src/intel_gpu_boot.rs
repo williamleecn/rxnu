@@ -1,10 +1,10 @@
-//! macOS 15.2 `IOGraphicsFamily` core bootstrap (UEFI GOP primary framebuffer,
+//! macOS `IOGraphicsFamily` core bootstrap (UEFI GOP primary framebuffer,
 //! `IODisplayWrangler`, canonical singleton `IOHIDSystem`) and lightweight experimental
 //! Intel Gen9.5 (KBL/CFL) / Gen12 (TGL/ADL-P) iGPU probing.
 
 use alloc::sync::Arc;
 use bus_pcie::PciBus;
-use drv_gop_fb::register_gop_iographics_framebuffer;
+use drv_gop_fb::{register_gop_iographics_framebuffer_with_backend, GopFramebufferBackend};
 use drv_intel_gpu::{IntelGpuController, IntelGpuDriver};
 use drv_iographics::{
     publish_hid_system, IoDisplayWranglerService, IoGBounds, IoHidSystemService,
@@ -22,10 +22,11 @@ pub(crate) struct GraphicsCoreHandles {
     pub(crate) wrangler: Arc<IoDisplayWranglerService>,
     pub(crate) hid_system: Arc<IoHidSystemService>,
     pub(crate) gop_tree: Option<PublishedFramebufferTree>,
+    pub(crate) gop_backend: Option<Arc<GopFramebufferBackend>>,
     pub(crate) gop_dims: Option<(u32, u32)>,
 }
 
-/// Initializes the guaranteed macOS 15.2 `IOGraphics` baseline:
+/// Initializes the guaranteed macOS `IOGraphics` baseline:
 /// 1. `IODisplayWrangler` singleton under `IORegistry` root;
 /// 2. Canonical singleton `IOHIDSystem` (`EvGlobals` shared event ring) published FIRST so
 ///    `IOServiceGetMatchingService("IOHIDSystem")` always resolves to it;
@@ -52,9 +53,9 @@ pub(crate) fn init_iographics_core_and_gop(
         });
     }
 
-    let gop_tree = if fb_info.is_present() {
-        match register_gop_iographics_framebuffer(registry, fb_info, Some(&wrangler)) {
-            Ok(tree) => {
+    let (gop_tree, gop_backend) = if fb_info.is_present() {
+        match register_gop_iographics_framebuffer_with_backend(registry, fb_info, Some(&wrangler)) {
+            Ok((tree, backend)) => {
                 let stride_bytes = fb_info.pixels_per_scanline.max(fb_info.width) * 4;
                 let vram_bytes = (stride_bytes as u64) * (fb_info.height as u64);
                 kprintln!(
@@ -64,21 +65,21 @@ pub(crate) fn init_iographics_core_and_gop(
                     vram_bytes / 1024,
                     fb_info.phys_addr
                 );
-                Some(tree)
+                (Some(tree), Some(backend))
             }
             Err(err) => {
                 kprintln!(
                     "[pid 0: kernel_task] IOGraphics GOP registration skipped ({:?}); IODisplayWrangler + IOHIDSystem ready",
                     err
                 );
-                None
+                (None, None)
             }
         }
     } else {
         kprintln!(
             "[pid 0: kernel_task] UEFI GOP deferred/absent; VirtIO-GPU 2D primary ready (IODisplayWrangler + IOHIDSystem ready)"
         );
-        None
+        (None, None)
     };
 
     let gop_dims = if gop_tree.is_some() && fb_info.width > 0 && fb_info.height > 0 {
@@ -90,6 +91,7 @@ pub(crate) fn init_iographics_core_and_gop(
         wrangler,
         hid_system,
         gop_tree,
+        gop_backend,
         gop_dims,
     }
 }

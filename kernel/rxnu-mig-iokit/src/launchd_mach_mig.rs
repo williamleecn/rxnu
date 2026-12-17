@@ -1,19 +1,65 @@
 #![forbid(unsafe_code)]
 
-//! Stage M34 (`v5.4.0`) & Phase LVI (`M279`, `v55.0.0`) — Target-Task & Target-Thread-Bound
+//! Stage M34 (`v5.4.0`) .. Phase LVII (`M282b`, `v56.0.0`) — Target-Task & Target-Thread-Bound
 //! Mach & `launchd` MIG Subsystems (`host_priv 400`, `task 3400`, `thread_act 3600`,
-//! `mach_vm 4800`, `memory_entry 4900`, `dirhelper 47213`).
+//! `mach_vm 4800`, `memory_entry 4900`, `dirhelper 47212..=47220`).
 
 use super::*;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use rxnu_mach::kmsg::copyin_port_right;
-use rxnu_mach::wire::MACH_MSG_OOL_PORTS_DESCRIPTOR;
+use rxnu_mach::kmsg::{copyin_port_right, InFlightPortRight};
+use rxnu_mach::wire::{MACH_MSG_OOL_PORTS_DESCRIPTOR, MACH_MSG_TYPE_MAKE_SEND};
 
 const X86_THREAD_STATE: u32 = 1;
 const X86_THREAD_STATE64: u32 = 4;
 const X86_THREAD_STATE64_COUNT: usize = 42;
 const X86_THREAD_STATE_COUNT: usize = 44;
+const USER_CANONICAL_TOP: u64 = 0x0000_7FFF_FFFF_F000;
+const DYLD_NOTIFY_RING_CAP: usize = 16;
+
+type LiveThreadRegsHookFn = fn(u32, u64) -> Option<(u64, u64, u64)>;
+
+static DYLD_NOTIFY_KEEPALIVE_RING: IrqSpinLock<(usize, [Option<InFlightPortRight>; DYLD_NOTIFY_RING_CAP])> =
+    IrqSpinLock::new((
+        0,
+        [
+            None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
+        ],
+    ));
+static LIVE_THREAD_REGS_HOOK: IrqSpinLock<Option<LiveThreadRegsHookFn>> = IrqSpinLock::new(None);
+static SAVED_LIVE_THREAD_REGS: IrqSpinLock<Vec<(u32, u64, u64, u64, u64)>> = IrqSpinLock::new(Vec::new());
+
+fn retain_dyld_notify_right(right: InFlightPortRight) {
+    let mut ring = DYLD_NOTIFY_KEEPALIVE_RING.lock();
+    if let Some(empty_idx) = ring.1.iter().position(Option::is_none) {
+        ring.1[empty_idx] = Some(right);
+        return;
+    }
+    let idx = ring.0 % DYLD_NOTIFY_RING_CAP;
+    ring.1[idx] = Some(right);
+    ring.0 = (idx + 1) % DYLD_NOTIFY_RING_CAP;
+}
+
+fn copyin_dyld_notify_send_right(
+    ipc: &mut rxnu_mach::IpcSpace,
+    name: PortName,
+    disp: u8,
+) -> Option<InFlightPortRight> {
+    if name == PortName::NULL || name == PortName::DEAD {
+        return None;
+    }
+    copyin_port_right(ipc, name, disp)
+        .ok()
+        .flatten()
+        .or_else(|| copyin_port_right(ipc, name, MACH_MSG_TYPE_COPY_SEND).ok().flatten())
+        .or_else(|| copyin_port_right(ipc, name, MACH_MSG_TYPE_MAKE_SEND).ok().flatten())
+}
+
+#[inline]
+fn is_valid_live_user_rip_rsp(rip: u64, rsp: u64) -> bool {
+    (0x1000..USER_CANONICAL_TOP).contains(&rip) && (0x1000..USER_CANONICAL_TOP).contains(&rsp)
+}
 
 fn derive_target_canonical_rip_rsp_rbp(task: &MachTaskContext) -> (u64, u64, u64) {
     let vm = task.vm.lock();
@@ -25,7 +71,7 @@ fn derive_target_canonical_rip_rsp_rbp(task: &MachTaskContext) -> (u64, u64, u64
         .unwrap_or(0x0000_0001_0001_1000);
     let (rsp, rbp) = vm
         .query_vm_region(0x0000_7FFF_0000_0000)
-        .filter(|&(s, sz, p)| !p.is_none() && sz >= 0x200 && s < 0x0000_7FFF_FFFF_F000)
+        .filter(|&(s, sz, p)| !p.is_none() && sz >= 0x200 && s < USER_CANONICAL_TOP)
         .map(|(s, sz, _)| {
             let top = s.saturating_add(sz);
             let sp = top.saturating_sub(0x100) & !0xFu64;
@@ -33,6 +79,32 @@ fn derive_target_canonical_rip_rsp_rbp(task: &MachTaskContext) -> (u64, u64, u64
         })
         .unwrap_or((0x0000_7FFF_5FBF_FF00, 0x0000_7FFF_5FBF_FF20));
     (rip, rsp, rbp)
+}
+
+fn resolve_target_thread_rip_rsp_rbp(task: &MachTaskContext, tid: u64) -> (u64, u64, u64) {
+    let hook_opt = *LIVE_THREAD_REGS_HOOK.lock();
+    if let Some(hook) = hook_opt {
+        if let Some((rip, rsp, rbp)) = hook(task.pid, tid) {
+            if is_valid_live_user_rip_rsp(rip, rsp) {
+                return (rip, rsp, rbp);
+            }
+        }
+    }
+    {
+        let saved = SAVED_LIVE_THREAD_REGS.lock();
+        if let Some(&(_, _, rip, rsp, rbp)) = saved
+            .iter()
+            .find(|&&(p, t, rip, rsp, _)| p == task.pid && t == tid && is_valid_live_user_rip_rsp(rip, rsp))
+            .or_else(|| {
+                saved
+                    .iter()
+                    .find(|&&(p, _, rip, rsp, _)| p == task.pid && is_valid_live_user_rip_rsp(rip, rsp))
+            })
+        {
+            return (rip, rsp, rbp);
+        }
+    }
+    derive_target_canonical_rip_rsp_rbp(task)
 }
 
 fn fill_x86_thread_state64_words(dst42: &mut [u32], rip: u64, rsp: u64, rbp: u64) {
@@ -45,6 +117,32 @@ fn fill_x86_thread_state64_words(dst42: &mut [u32], rip: u64, rsp: u64, rbp: u64
 }
 
 impl IokitMigServer {
+    /// Registers an optional scheduler callback returning saved live Ring-3 `(rip, rsp, rbp)` for `(pid, tid)`.
+    pub fn register_live_thread_state_hook(hook: fn(u32, u64) -> Option<(u64, u64, u64)>) {
+        *LIVE_THREAD_REGS_HOOK.lock() = Some(hook);
+    }
+
+    /// Records or updates a thread's saved live Ring-3 `(rip, rsp, rbp)` for `MIG 3603` (`thread_get_state`).
+    pub fn record_live_thread_rip_rsp_rbp(pid: u32, tid: u64, rip: u64, rsp: u64, rbp: u64) {
+        if !is_valid_live_user_rip_rsp(rip, rsp) {
+            return;
+        }
+        let mut g = SAVED_LIVE_THREAD_REGS.lock();
+        if let Some(slot) = g.iter_mut().find(|(p, t, ..)| *p == pid && *t == tid) {
+            *slot = (pid, tid, rip, rsp, rbp);
+            return;
+        }
+        if g.len() >= 64 {
+            g.remove(0);
+        }
+        g.push((pid, tid, rip, rsp, rbp));
+    }
+
+    /// Evicts saved live Ring-3 thread registers when `pid` exits.
+    pub fn clear_live_thread_rip_rsp_rbp_for_pid(pid: u32) {
+        SAVED_LIVE_THREAD_REGS.lock().retain(|&(p, ..)| p != pid);
+    }
+
     #[inline]
     fn mig_server_tag(&self) -> usize {
         let raw = (core::ptr::from_ref(self) as usize) ^ (Arc::as_ptr(&self.bootstrap) as usize).rotate_left(13);
@@ -105,6 +203,83 @@ impl IokitMigServer {
         (Arc::clone(caller), ((caller.pid as u64) << 16) | 1)
     }
 
+    fn srv_3456_dyld_notify_register(
+        &self,
+        caller: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        if req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 4 {
+            let desc_cnt = u32::from_le_bytes(body[24..28].try_into().unwrap()) as usize;
+            let mut pos = MachMsgHeaderWire::SIZE + 4;
+            for _ in 0..desc_cnt.min(DYLD_NOTIFY_RING_CAP) {
+                if pos + 12 > body.len() {
+                    break;
+                }
+                match body[pos + 11] {
+                    0 => {
+                        if let Ok(pd) = MachPortDescriptorWire::decode(&body[pos..pos + 12]) {
+                            let right_opt = {
+                                let mut ipc = caller.ipc.lock();
+                                copyin_dyld_notify_send_right(&mut ipc, pd.name, pd.disposition)
+                            };
+                            if let Some(r) = right_opt {
+                                retain_dyld_notify_right(r);
+                            }
+                        }
+                        pos += 12;
+                    }
+                    1..=4 if pos + 16 <= body.len() => pos += 16,
+                    _ => break,
+                }
+            }
+        } else if !req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 12 {
+            let pn = PortName(u32::from_le_bytes(body[32..36].try_into().unwrap()));
+            let right_opt = {
+                let mut ipc = caller.ipc.lock();
+                copyin_dyld_notify_send_right(&mut ipc, pn, MACH_MSG_TYPE_COPY_SEND)
+            };
+            if let Some(r) = right_opt {
+                retain_dyld_notify_right(r);
+            }
+        }
+        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+    }
+
+    fn srv_3604_thread_set_state(
+        &self,
+        caller: &Arc<MachTaskContext>,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let (th_task, tid) = self.resolve_target_thread_context(caller, req_hdr.msgh_remote_port);
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        if r.skip_ndr().is_ok() {
+            let flavor = r.read_u32().unwrap_or(0);
+            let cnt = r.read_u32().unwrap_or(0) as usize;
+            let base_words = if flavor == X86_THREAD_STATE64 && cnt >= X86_THREAD_STATE64_COUNT {
+                Some(0usize)
+            } else if flavor == X86_THREAD_STATE && cnt >= X86_THREAD_STATE_COUNT {
+                Some(2usize)
+            } else {
+                None
+            };
+            if let Some(skip) = base_words {
+                let needed = (skip + X86_THREAD_STATE64_COUNT) * 4;
+                if r.remaining() >= needed {
+                    if let Ok(raw) = r.read_bytes(needed) {
+                        let b = &raw[skip * 4..];
+                        let rbp = u64::from_le_bytes(b[12 * 4..14 * 4].try_into().unwrap());
+                        let rsp = u64::from_le_bytes(b[14 * 4..16 * 4].try_into().unwrap());
+                        let rip = u64::from_le_bytes(b[32 * 4..34 * 4].try_into().unwrap());
+                        Self::record_live_thread_rip_rsp_rbp(th_task.pid, tid, rip, rsp, rbp);
+                    }
+                }
+            }
+        }
+        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+    }
+
     fn srv_target_thread_info_or_state(
         &self,
         caller: &Arc<MachTaskContext>,
@@ -125,11 +300,11 @@ impl IokitMigServer {
         let mut words = alloc::vec![0u32; cnt];
         if is_x86_state {
             if flavor == X86_THREAD_STATE64 && cnt >= X86_THREAD_STATE64_COUNT {
-                let (rip, rsp, rbp) = derive_target_canonical_rip_rsp_rbp(&th_task);
+                let (rip, rsp, rbp) = resolve_target_thread_rip_rsp_rbp(&th_task, tid);
                 words.truncate(X86_THREAD_STATE64_COUNT);
                 fill_x86_thread_state64_words(&mut words, rip, rsp, rbp);
             } else if flavor == X86_THREAD_STATE && cnt >= X86_THREAD_STATE_COUNT {
-                let (rip, rsp, rbp) = derive_target_canonical_rip_rsp_rbp(&th_task);
+                let (rip, rsp, rbp) = resolve_target_thread_rip_rsp_rbp(&th_task, tid);
                 words.truncate(X86_THREAD_STATE_COUNT);
                 (words[0], words[1]) = (X86_THREAD_STATE64, X86_THREAD_STATE64_COUNT as u32);
                 fill_x86_thread_state64_words(&mut words[2..X86_THREAD_STATE_COUNT], rip, rsp, rbp);
@@ -505,11 +680,14 @@ impl IokitMigServer {
             zone_memory_mig::MIG_MACH_MEMORY_INFO => self.srv_227_mach_memory_info(caller, req_hdr),
             3442 | 3450 => Err(KernReturn::NotSupported),
             voucher_mig::MIG_MACH_VOUCHER_DEBUG_INFO => voucher_mig::srv_5404_mach_voucher_debug_info(&target, req_hdr, body),
+            MIG_TASK_DYLD_INFO_NOTIFY_REGISTER => self.srv_3456_dyld_notify_register(caller, req_hdr, body),
+            47212..=47220 => self.srv_dirhelper_create_mig(caller, req_hdr, body),
             225 | MIG_HOST_REQUEST_NOTIFICATION | MIG_TASK_SET_INFO | MIG_TASK_POLICY_SET | 3423 | 3432
-            | MIG_TASK_SET_MACH_VOUCHER | 3445 | 3447..=3449 | 3453 | MIG_TASK_DYLD_INFO_NOTIFY_REGISTER
-            | 3459 | 8000 | 8001 | 47212..=47215 => Ok(encode_mig_error_reply(req_hdr, KernReturn::Success)),
+            | MIG_TASK_SET_MACH_VOUCHER | 3445 | 3447..=3449 | 3453
+            | 3459 | 8000 | 8001 => Ok(encode_mig_error_reply(req_hdr, KernReturn::Success)),
             MIG_TASK_REGISTER_DYLD_IMAGE_INFOS => self.srv_3439_register_dyld_image_infos(&target, req_hdr, body),
             MIG_THREAD_GET_STATE | MIG_THREAD_INFO => self.srv_target_thread_info_or_state(caller, req_hdr, body),
+            3604 => self.srv_3604_thread_set_state(caller, req_hdr, body),
             MIG_THREAD_POLICY_GET => self.srv_3618_thread_policy_get(caller, req_hdr, body),
             MIG_THREAD_POLICY => self.srv_3616_thread_policy(caller, req_hdr, body),
             MIG_THREAD_POLICY_SET => self.srv_3617_thread_policy_set(caller, req_hdr, body),
@@ -517,7 +695,7 @@ impl IokitMigServer {
             MIG_THREAD_TERMINATE | MIG_THREAD_SUSPEND | MIG_THREAD_RESUME | MIG_THREAD_ABORT | MIG_THREAD_ABORT_SAFELY => {
                 self.srv_thread_act_lifecycle(caller, req_hdr)
             }
-            3604 | 3609 | MIG_THREAD_SET_SPECIAL_PORT | MIG_THREAD_SET_MACH_VOUCHER => {
+            3609 | MIG_THREAD_SET_SPECIAL_PORT | MIG_THREAD_SET_MACH_VOUCHER => {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
             MIG_MACH_VM_ALLOCATE => self.srv_4800_mach_vm_allocate(&target, req_hdr, body),

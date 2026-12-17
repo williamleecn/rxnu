@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Darwin IOKit UserClient & Registry Relationship MIG Handlers (`2815`, `2817`, `2820`, `2840`,
 //! `2862`, `2863`, `2864`, `2865`, `2867`, `2871`, `2872`) with Apple `#pragma pack(4)` wire compatibility.
 
@@ -9,8 +11,48 @@ use super::iosurface_connect_mig::{
 };
 use super::*;
 use alloc::sync::Arc;
-use rio_kit::{dispatch_sync_checked, MethodArgs, UserClient};
+use rio_kit::{
+    dispatch_sync_checked, MethodArgs, UserClient, HDIX_USER_CLIENT_CLASS_NAME,
+    HDI_IMAGE_CREATE_BLOCK64_SIGNATURE, HDI_IMAGE_CREATE_BLOCK64_SIZE, HDI_MAX_XML_DATA_SIZE,
+};
 use rxnu_osserialize::OsValue;
+
+fn expand_hdix_create_drive64_input(
+    task: &MachTaskContext,
+    uc: &dyn UserClient,
+    selector: u32,
+    struct_in_bytes: &[u8],
+) -> Result<Option<Vec<u8>>, KernReturn> {
+    if uc.client_class_name() == HDIX_USER_CLIENT_CLASS_NAME
+        && selector == 0
+        && struct_in_bytes.len() == HDI_IMAGE_CREATE_BLOCK64_SIZE
+        && u32::from_le_bytes([
+            struct_in_bytes[0],
+            struct_in_bytes[1],
+            struct_in_bytes[2],
+            struct_in_bytes[3],
+        ]) == HDI_IMAGE_CREATE_BLOCK64_SIGNATURE
+    {
+        let xml_va = u64::from_le_bytes(struct_in_bytes[8..16].try_into().unwrap());
+        let xml_len = u64::from_le_bytes(struct_in_bytes[16..24].try_into().unwrap());
+        if !(1..=(HDI_MAX_XML_DATA_SIZE as u64)).contains(&xml_len) {
+            return Err(KernReturn::IoBadArgument);
+        }
+        if xml_va == 0 {
+            return Err(KernReturn::InvalidAddress);
+        }
+        let xml_bytes = task
+            .vm
+            .lock()
+            .read_user_bytes(xml_va, xml_len as usize)
+            .map_err(|_| KernReturn::InvalidAddress)?;
+        let mut combined = Vec::with_capacity(HDI_IMAGE_CREATE_BLOCK64_SIZE + xml_bytes.len());
+        combined.extend_from_slice(struct_in_bytes);
+        combined.extend_from_slice(&xml_bytes);
+        return Ok(Some(combined));
+    }
+    Ok(None)
+}
 
 fn parse_optional_complex_prefix(
     req_hdr: &MachMsgHeaderWire,
@@ -305,8 +347,8 @@ impl IokitMigServer {
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
 
-    /// `2865`: `io_connect_method` — supports optional complex port descriptors, `IOSurfaceClientData`
-    /// (`>= 0xE8`B) Ring 3 auto-mapping (`+0x00`, `+0x08`, `+0x10`) with physical-frame-verified VA reuse, and `IOSurface` ports.
+    /// `2865`: `io_connect_method` — supports optional complex port descriptors, `IOHDIXControllerUserClient`
+    /// `createDrive64` (`HDIImageCreateBlock64` `fXMLData` copy-in), `IOSurfaceClientData`, and `IOSurface` ports.
     pub(crate) fn srv_2865_connect_method(
         &self,
         task: &MachTaskContext,
@@ -362,15 +404,18 @@ impl IokitMigServer {
             &mut scalars_in,
             struct_in_bytes,
         );
-        let had_inputs = !scalars_in.is_empty() || !struct_in_bytes.is_empty();
-        let req_sid_hint = extract_request_sid_hint(&scalars_in, struct_in_bytes);
+        let hdix_expanded =
+            expand_hdix_create_drive64_input(task, uc.as_ref(), selector, struct_in_bytes)?;
+        let eff_struct_in: &[u8] = hdix_expanded.as_deref().unwrap_or(struct_in_bytes);
+        let had_inputs = !scalars_in.is_empty() || !eff_struct_in.is_empty();
+        let req_sid_hint = extract_request_sid_hint(&scalars_in, eff_struct_in);
 
         let mut scalars_out = Vec::new();
         let mut struct_out = Vec::new();
         {
             let mut args = MethodArgs {
                 scalars_in: &scalars_in,
-                struct_in: struct_in_bytes,
+                struct_in: eff_struct_in,
                 scalars_out: &mut scalars_out,
                 struct_out: &mut struct_out,
             };
@@ -495,15 +540,18 @@ impl IokitMigServer {
             &mut scalars_in,
             struct_in_bytes,
         );
-        let had_inputs = !scalars_in.is_empty() || !struct_in_bytes.is_empty();
-        let req_sid_hint = extract_request_sid_hint(&scalars_in, struct_in_bytes);
+        let hdix_expanded =
+            expand_hdix_create_drive64_input(task, uc.as_ref(), selector, struct_in_bytes)?;
+        let eff_struct_in: &[u8] = hdix_expanded.as_deref().unwrap_or(struct_in_bytes);
+        let had_inputs = !scalars_in.is_empty() || !eff_struct_in.is_empty();
+        let req_sid_hint = extract_request_sid_hint(&scalars_in, eff_struct_in);
 
         let mut scalars_out = Vec::new();
         let mut struct_out = Vec::new();
         {
             let mut args = MethodArgs {
                 scalars_in: &scalars_in,
-                struct_in: struct_in_bytes,
+                struct_in: eff_struct_in,
                 scalars_out: &mut scalars_out,
                 struct_out: &mut struct_out,
             };

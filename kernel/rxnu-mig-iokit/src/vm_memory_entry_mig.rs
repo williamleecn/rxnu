@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Darwin `mach_vm_region*` (`4815`/`4816`), `mach_make_memory_entry*` (`203`/`215`/`4817`),
-//! and `memory_entry` (`4900..=4902`) MIG KernelServer Handlers.
+//! and `memory_entry` (`4900..=4903`) MIG KernelServer Handlers.
 
 use super::vm_mig::VM_PROT_IS_MASK_FLAG;
 use super::*;
@@ -13,11 +13,27 @@ const MAP_MEM_NAMED_CREATE_MASK: i32 = 0x0002_0000 | 0x0200_0000;
 /// `xnu/osfmk/mach/vm_purgable.h`: `VM_PURGABLE_NONVOLATILE = 0`.
 pub const VM_PURGABLE_NONVOLATILE: u32 = 0;
 
-/// `xnu/osfmk/mach/memory_entry.defs` routine IDs (`4900..=4902`).
+/// `xnu/osfmk/mach/vm_region.h` flavor identifiers & `SM_*` share modes.
+pub const VM_REGION_BASIC_INFO_64: u32 = 9;
+pub const VM_REGION_BASIC_INFO: u32 = 10;
+pub const VM_REGION_EXTENDED_INFO: u32 = 11;
+pub const VM_REGION_TOP_INFO: u32 = 12;
+
+pub const SM_PRIVATE_MODE: u32 = 2;
+pub const SM_EMPTY_MODE: u32 = 3;
+pub const SM_SHARED_MODE: u32 = 4;
+
+/// `xnu/osfmk/mach/memory_entry.defs` routine IDs (`4900..=4903`).
 pub const MIG_MEMORY_ENTRY_PURGABLE_CONTROL: i32 = 4900;
 pub const MIG_MEMORY_ENTRY_ACCESS_TRACKING: i32 = 4901;
 pub const MIG_MEMORY_ENTRY_OWNERSHIP: i32 = 4902;
 pub const MIG_MEMORY_ENTRY_GET_PAGE_COUNTS: i32 = 4903;
+
+#[inline]
+fn synthesize_vma_object_id(vma_start: u64) -> u32 {
+    let page_num = vma_start >> 12;
+    ((page_num as u32) ^ ((page_num >> 20) as u32) ^ ((page_num >> 32) as u32)).max(1)
+}
 
 fn validate_memory_entry_or_task_port(
     caller: &MachTaskContext,
@@ -239,33 +255,59 @@ impl IokitMigServer {
         let query_addr = r.read_u64()?;
         let _depth = r.read_u32()?;
         let req_cnt = (r.read_u32()? as usize).min(19);
-        let Some((vma_start, vma_sz, vma_prot)) = task.vm.lock().query_vm_region(query_addr) else {
+        let Some(reg) = task.vm.lock().query_vm_region_info(query_addr) else {
             return Err(KernReturn::InvalidAddress);
         };
-        let is_none = vma_prot.is_none();
+        let is_none = reg.prot.is_none();
         let max_prot = if is_none { 0u32 } else { 7u32 };
-        let pages = if is_none {
+        let real_resident_pages = if is_none {
             0u32
+        } else if reg.resident_pages > 0 {
+            reg.resident_pages
+        } else if reg.size_bytes <= 4 * 1024 * 1024 {
+            (reg.size_bytes / 4096) as u32
         } else {
-            ((vma_sz / 4096).max(1)).min(u32::MAX as u64) as u32
+            0u32
         };
-        let share_mode = if is_none { 3u32 } else { 2u32 }; // SM_EMPTY (3) vs SM_PRIVATE (2)
-        let mut words = alloc::vec![0u32; req_cnt];
-        if !words.is_empty() {
-            words[0] = vma_prot.to_mach_prot() as u32;
-        }
-        if words.len() > 1 {
-            words[1] = max_prot;
-        }
-        if words.len() > 2 {
-            words[2] = 1; // VM_INHERIT_COPY
-        }
-        if words.len() > 6 {
-            words[6] = pages; // pages_resident
-        }
-        if words.len() > 13 {
-            words[13] = share_mode; // share_mode at byte +52, is_submap = 0 at byte +53
-        }
+        let share_mode = if is_none {
+            SM_EMPTY_MODE
+        } else if reg.is_shared {
+            SM_SHARED_MODE
+        } else {
+            SM_PRIVATE_MODE
+        };
+        let obj_id = synthesize_vma_object_id(reg.start_vaddr);
+        let obj_id_64 = obj_id as u64;
+
+        // `#pragma pack(4)` `vm_region_submap_info_data_64_t` (`19` words = `76` B):
+        // - `w[5]`  (`+20`): `user_tag`
+        // - `w[6]`  (`+24`): `pages_resident` (`real_resident_pages`)
+        // - `w[10]` (`+40`): `ref_count` (`1`)
+        // - `w[11]` (`+44`): `shadow_depth: u16 | external_pager: u8 | (share_mode << 24)` (`+47`)
+        // - `w[12]` (`+48`): `is_submap` (`0`)
+        // - `w[13]` (`+52`): `behavior` (`0`)
+        // - `w[14]` (`+56`): `object_id` (`obj_id`)
+        // - `w[17..18]` (`+68..+76`): `object_id_full` (`obj_id as u64`)
+        let mut w = [0u32; 19];
+        w[0] = reg.prot.to_mach_prot() as u32;
+        w[1] = max_prot;
+        w[2] = 1; // VM_INHERIT_COPY
+        w[3] = reg.file_offset as u32;
+        w[4] = (reg.file_offset >> 32) as u32;
+        w[5] = reg.user_tag as u32;
+        w[6] = real_resident_pages;
+        w[9] = if reg.prot.writable && !reg.is_shared {
+            real_resident_pages
+        } else {
+            0
+        };
+        w[10] = 1;
+        w[11] = (share_mode & 0xff) << 24;
+        w[14] = obj_id;
+        w[17] = obj_id_64 as u32;
+        w[18] = (obj_id_64 >> 32) as u32;
+        let words = &w[..req_cnt];
+
         let mut out = Vec::with_capacity(60 + words.len() * 4);
         MachMsgHeaderWire {
             msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
@@ -278,12 +320,12 @@ impl IokitMigServer {
         .encode(&mut out);
         out.extend_from_slice(&NDR_RECORD_X86_64);
         out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-        out.extend_from_slice(&vma_start.to_le_bytes());
-        out.extend_from_slice(&vma_sz.to_le_bytes());
+        out.extend_from_slice(&reg.start_vaddr.to_le_bytes());
+        out.extend_from_slice(&reg.size_bytes.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // nesting_depth = 0
         out.extend_from_slice(&(words.len() as u32).to_le_bytes());
-        for &w in &words {
-            out.extend_from_slice(&w.to_le_bytes());
+        for &word in words {
+            out.extend_from_slice(&word.to_le_bytes());
         }
         finalize_mach_msg_size(&mut out);
         Ok(out)
@@ -300,70 +342,81 @@ impl IokitMigServer {
         let query_addr = r.read_u64()?;
         let flavor = r.read_u32()?;
         let req_cnt = (r.read_u32()? as usize).min(16);
-        let Some((vma_start, vma_sz, vma_prot)) = task.vm.lock().query_vm_region(query_addr) else {
+        let Some(reg) = task.vm.lock().query_vm_region_info(query_addr) else {
             return Err(KernReturn::InvalidAddress);
         };
-        let is_none = vma_prot.is_none();
+        let is_none = reg.prot.is_none();
         let max_prot = if is_none { 0u32 } else { 7u32 };
-        let pages = if is_none {
+        let real_resident_pages = if is_none {
             0u32
+        } else if reg.resident_pages > 0 {
+            reg.resident_pages
+        } else if reg.size_bytes <= 4 * 1024 * 1024 {
+            (reg.size_bytes / 4096) as u32
         } else {
-            ((vma_sz / 4096).max(1)).min(u32::MAX as u64) as u32
+            0u32
         };
-        let share_mode = if is_none { 3u32 } else { 2u32 }; // SM_EMPTY (3) vs SM_PRIVATE (2)
+        let share_mode = if is_none {
+            SM_EMPTY_MODE
+        } else if reg.is_shared {
+            SM_SHARED_MODE
+        } else {
+            SM_PRIVATE_MODE
+        };
+        let obj_id = synthesize_vma_object_id(reg.start_vaddr);
+
+        let mut buf = [0u32; 9];
         let out_cnt = match flavor {
-            12 => req_cnt.min(5),
-            10 | 11 | 13 => req_cnt.min(11),
-            _ => req_cnt.min(10),
+            VM_REGION_TOP_INFO => {
+                // `VM_REGION_TOP_INFO = 12` (`5` words = `20` B):
+                // `[obj_id, ref_count=1, private_pages_resident, shared_pages_resident, share_mode]`
+                let (priv_res, shrd_res) = if reg.is_shared {
+                    (0, real_resident_pages)
+                } else {
+                    (real_resident_pages, 0)
+                };
+                buf[0] = obj_id;
+                buf[1] = 1;
+                buf[2] = priv_res;
+                buf[3] = shrd_res;
+                buf[4] = share_mode & 0xff;
+                req_cnt.min(5)
+            }
+            VM_REGION_EXTENDED_INFO | 13 => {
+                // `VM_REGION_EXTENDED_INFO = 11` (`8` words = `32` B):
+                // `[prot, user_tag, pages_resident, pages_shared_now_private=0, pages_swapped_out=0,
+                //   pages_dirtied=pages_resident, ref_count=1, (share_mode & 0xff) << 24]`
+                buf[0] = reg.prot.to_mach_prot() as u32;
+                buf[1] = reg.user_tag as u32;
+                buf[2] = real_resident_pages;
+                buf[3] = 0;
+                buf[4] = 0;
+                buf[5] = real_resident_pages;
+                buf[6] = 1;
+                buf[7] = (share_mode & 0xff) << 24;
+                if flavor == VM_REGION_EXTENDED_INFO {
+                    req_cnt.min(8)
+                } else {
+                    req_cnt.min(9)
+                }
+            }
+            VM_REGION_BASIC_INFO_64 | VM_REGION_BASIC_INFO | _ => {
+                // `VM_REGION_BASIC_INFO_64 = 9` / `VM_REGION_BASIC_INFO = 10` (`9` words = `36` B):
+                // `[prot, max_prot, inheritance=1, shared, reserved=0, offset_lo, offset_hi, behavior=0, user_wired=0]`
+                buf[0] = reg.prot.to_mach_prot() as u32;
+                buf[1] = max_prot;
+                buf[2] = 1; // VM_INHERIT_COPY
+                buf[3] = u32::from(reg.is_shared);
+                buf[4] = 0;
+                buf[5] = reg.file_offset as u32;
+                buf[6] = (reg.file_offset >> 32) as u32;
+                buf[7] = 0;
+                buf[8] = 0;
+                req_cnt.min(9)
+            }
         };
-        let mut words = alloc::vec![0u32; out_cnt];
-        match flavor {
-            12 => {
-                if !words.is_empty() {
-                    words[0] = ((vma_start >> 12) as u32).max(1);
-                }
-                if words.len() > 1 {
-                    words[1] = if is_none { 0 } else { 1 };
-                }
-                if words.len() > 2 {
-                    words[2] = pages;
-                }
-                if words.len() > 3 {
-                    words[3] = 0;
-                }
-                if words.len() > 4 {
-                    words[4] = share_mode;
-                }
-            }
-            10 | 11 | 13 => {
-                if !words.is_empty() {
-                    words[0] = vma_prot.to_mach_prot() as u32;
-                }
-                if words.len() > 1 {
-                    words[1] = 0;
-                }
-                if words.len() > 2 {
-                    words[2] = pages;
-                }
-                if words.len() > 7 {
-                    words[7] = share_mode;
-                }
-                if words.len() > 8 {
-                    words[8] = if is_none { 0 } else { 1 };
-                }
-            }
-            _ => {
-                if !words.is_empty() {
-                    words[0] = vma_prot.to_mach_prot() as u32;
-                }
-                if words.len() > 1 {
-                    words[1] = max_prot;
-                }
-                if words.len() > 2 {
-                    words[2] = 1; // VM_INHERIT_COPY
-                }
-            }
-        }
+        let words = &buf[..out_cnt];
+
         let mut out = Vec::with_capacity(68 + words.len() * 4);
         MachMsgHeaderWire {
             msgh_bits: MACH_MSGH_BITS_COMPLEX | mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
@@ -381,10 +434,10 @@ impl IokitMigServer {
         }
         .encode(&mut out);
         out.extend_from_slice(&NDR_RECORD_X86_64);
-        out.extend_from_slice(&vma_start.to_le_bytes());
-        out.extend_from_slice(&vma_sz.to_le_bytes());
+        out.extend_from_slice(&reg.start_vaddr.to_le_bytes());
+        out.extend_from_slice(&reg.size_bytes.to_le_bytes());
         out.extend_from_slice(&(words.len() as u32).to_le_bytes());
-        for &w in &words {
+        for &w in words {
             out.extend_from_slice(&w.to_le_bytes());
         }
         finalize_mach_msg_size(&mut out);

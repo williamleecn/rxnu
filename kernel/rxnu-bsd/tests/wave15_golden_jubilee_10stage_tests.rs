@@ -1,7 +1,7 @@
 //! Wave 15 (`Phase LI`, `M251 -> M255`, `v50.0.0` Golden Jubilee GA) External Integration Tests:
 //! `v40.0.0` `kern.version`/`txm_domain_guard_v40`, `proc_translated`/`imgsrcinfo`, `disk3s1`, `IODTNVRAM`,
 //! `127.0.0.1:18080` HTTP, `fionread_bytes`/`poll_fd_readiness`, `EVFILT_MACHPORT` Port-Set `EV_ONESHOT`,
-//! `EVFILT_WORKLOOP`/`EVFILT_TIMER`, Clutch `CLUTCH_BAND_UI`, `register_task`, 10-stage `IoSurfaceRoot`, & rootfs.
+//! `EVFILT_WORKLOOP`/`EVFILT_TIMER`, Clutch `CLUTCH_BAND_UI`, `register_task`, 10-stage `IoSurfaceRoot`, & `rootfs_26/`.
 #![forbid(unsafe_code)]
 extern crate alloc;
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
@@ -488,9 +488,10 @@ fn test_w15_11_iosurface_root_mach_port_token_reclamation_across_10stage_app_cyc
 fn test_w15_12_workspace_declarative_sources_apfs_overlay_json_and_recoveryos_verifier_guardrails() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     assert!(repo_root.join("kernel/rxnu-apfs/Cargo.toml").is_file() && repo_root.join("kernel/rxnu-apfs/src/lib.rs").is_file());
-    let verifier_py = repo_root.join("scripts/verify_graphical_recoveryos.py");
+    let verifier_py = repo_root.join("scripts/verify_macos26_gui.py");
     assert!(verifier_py.is_file() && std::fs::metadata(&verifier_py).unwrap().len() > 0);
-    let overlay_text = std::fs::read_to_string(repo_root.join("rootfs/overlay.json")).expect("read rootfs/overlay.json");
+    assert!(repo_root.join("rootfs_26/profiles/gui/Library/Preferences/com.apple.RecoveryBrowser.plist").is_file());
+    let overlay_text = std::fs::read_to_string(repo_root.join("rootfs_26/overlay.json")).expect("read rootfs_26/overlay.json");
     let b = overlay_text.as_bytes();
     let ver_pos = find_json_obj_field(b, 0, "version").expect("overlay.json version field");
     assert_eq!(core::str::from_utf8(&b[ver_pos..skip_json_val(b, ver_pos)]).unwrap().trim(), "1");
@@ -504,6 +505,6 @@ fn test_w15_12_workspace_declarative_sources_apfs_overlay_json_and_recoveryos_ve
         if i < b.len() && b[i] == b',' { i = skip_ws(b, i + 1); }
     }
     for required in ["com.apple.xpc.smd.plist", "com.apple.system_installd.plist", "com.apple.startupdiskhelper.plist"] {
-        assert!(gui_daemons.iter().any(|d| d == required), "missing {required} in gui LaunchDaemons keep-list");
+        assert!(gui_daemons.iter().any(|d| d == required), "missing {required} in rootfs_26 gui LaunchDaemons keep-list");
     }
 }

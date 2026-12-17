@@ -4,7 +4,7 @@
 //! (including macOS 15.2 `BaseSystem` `/sbin/launchd`, `logd` `bootsessionuuid`,
 //! `libsystem_darwin` `os_variant`, `Seatbelt` `kern.sandbox_summary`,
 //! `kern.dylib_cache_summary`, `kern.virtio_rng_summary`, `kern.fsevents_summary`,
-//! & `net.inet.{tcp,udp,raw}.pcblist_n` MIBs).
+//! `CTL_USER`/`USER_CS_PATH` (`confstr`), & `net.inet.{tcp,udp,raw}.pcblist_n` MIBs).
 
 mod darwin_ident;
 
@@ -483,6 +483,22 @@ pub(super) fn evaluate_sysctl_mib(
         }
         (7, _) | (9, _) => super::sysctl_phase25::try_evaluate_wave13_sysctl_mib(mib)
             .unwrap_or(Err(Errno::Enoent)),
+        (8, 1) => Ok((b"/usr/bin:/bin:/usr/sbin:/sbin\0".to_vec(), false)),
+        (8, leaf @ 2..=20) => {
+            let v: i32 = match leaf {
+                2 | 4 => 99,
+                3 | 8 => 2048,
+                5 => 1000,
+                6 => 2,
+                7 => 32,
+                9 | 20 => 255,
+                10 => 200112,
+                14 | 15 => 0,
+                19 => 20,
+                _ => 1,
+            };
+            Ok((v.to_le_bytes().to_vec(), true))
+        }
         _ => Err(Errno::Enoent),
     }
 }

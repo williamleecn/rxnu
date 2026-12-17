@@ -1,9 +1,9 @@
-//! Ring 3 SIMD Context (`FxsaveArea`), `SavedRing3Context` (with Mandatory Ring 3 Sanitization),
-//! `SyscallFrame`, Recoverable User-Exception Outcomes & XNU Syscall Decoder.
+//! Ring 3 SIMD Context (`FxsaveArea` + 256-bit AVX `AvxYmmHiArea`), `SavedRing3Context`
+//! (with Mandatory Ring 3 Sanitization), `SyscallFrame`, Recoverable User-Exception Outcomes & XNU Syscall Decoder.
 
 use super::consts::*;
 #[cfg(not(feature = "rkext-guest"))]
-use super::current_syscall_fxsave;
+use super::{current_syscall_fxsave, current_syscall_ymm_hi};
 
 /// 16-byte-aligned 512-byte `FXSAVE64` / `FXRSTOR64` architectural x87 FPU + SSE (`XMM0..XMM15` + `MXCSR`) state.
 #[repr(C, align(16))]
@@ -75,6 +75,37 @@ impl Default for FxsaveArea {
     }
 }
 
+/// 16-byte-aligned 256-byte `XSAVE64` / `XRSTOR64` Component 2 (`YMM_Hi128`: `YMM0_H..YMM15_H`,
+/// XSAVE offset `576..832`) upper 128-bit AVX register state (`XCR0[2] = 1`).
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AvxYmmHiArea(pub [u8; 256]);
+
+impl AvxYmmHiArea {
+    pub const SIZE: usize = 256;
+    pub const ZERO: Self = Self([0u8; 256]);
+
+    #[inline]
+    pub fn ymm_hi_u128(&self, reg_idx: usize) -> u128 {
+        let base = (reg_idx & 15) * 16;
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&self.0[base..base + 16]);
+        u128::from_le_bytes(b)
+    }
+
+    #[inline]
+    pub fn set_ymm_hi_u128(&mut self, reg_idx: usize, val: u128) {
+        let base = (reg_idx & 15) * 16;
+        self.0[base..base + 16].copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+impl Default for AvxYmmHiArea {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuSimdCapabilities {
     pub has_mmx: bool,
@@ -135,7 +166,7 @@ pub const fn is_safe_sysret_rip_rsp(rip: u64, rsp: u64) -> bool {
     rip < USER_SYSRET_RIP_LIMIT && rsp < USER_CANONICAL_LIMIT
 }
 
-/// Complete architectural Ring 3 thread state (`15 GPRs + RIP/CS/RFLAGS/RSP/SS + CR3 + %gs TLS + 512B FXSAVE64`).
+/// Complete architectural Ring 3 thread state (`15 GPRs + RIP/CS/RFLAGS/RSP/SS + CR3 + %gs TLS + 512B FXSAVE64 + 256B YMM_Hi128`).
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SavedRing3Context {
@@ -162,6 +193,7 @@ pub struct SavedRing3Context {
     pub cr3_phys: u64,
     pub user_gs_base: u64,
     pub fxsave: FxsaveArea,
+    pub ymm_hi: AvxYmmHiArea,
 }
 
 impl SavedRing3Context {
@@ -195,6 +227,7 @@ impl SavedRing3Context {
             cr3_phys,
             user_gs_base: 0,
             fxsave: FxsaveArea::new_default(),
+            ymm_hi: AvxYmmHiArea::ZERO,
         }
     }
 
@@ -272,6 +305,11 @@ impl SyscallFrame {
         #[cfg(feature = "rkext-guest")]
         let fxsave = FxsaveArea::new_default();
 
+        #[cfg(not(feature = "rkext-guest"))]
+        let ymm_hi = current_syscall_ymm_hi();
+        #[cfg(feature = "rkext-guest")]
+        let ymm_hi = AvxYmmHiArea::ZERO;
+
         SavedRing3Context {
             rax: rax_ret,
             rbx: self.rbx,
@@ -296,6 +334,7 @@ impl SyscallFrame {
             cr3_phys,
             user_gs_base,
             fxsave,
+            ymm_hi,
         }
     }
 }

@@ -331,8 +331,13 @@ fn install_usr_local_convenience_symlinks(vfs: &RamFs) {
         ("/usr/local/bin/python", "/usr/local/bin/python3"),
         ("/usr/bin/top", "/usr/local/bin/top"),
         ("/usr/lib/libsbuf.dylib", "/usr/local/lib/libsbuf.dylib"),
-        ("/Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk", "/usr/local/sdk/MacOSX15.2.sdk"),
-        ("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", "/usr/local/sdk/MacOSX15.2.sdk"),
+        ("/usr/local/sdk/MacOSX26.sdk", "/usr/local/sdk/MacOSX26.7.sdk"),
+        ("/usr/local/sdk/MacOSX15.2.sdk", "/usr/local/sdk/MacOSX26.7.sdk"),
+        ("/usr/local/go", "/usr/local"),
+        ("/Library/Developer/CommandLineTools/SDKs/MacOSX26.7.sdk", "/usr/local/sdk/MacOSX26.7.sdk"),
+        ("/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk", "/usr/local/sdk/MacOSX26.7.sdk"),
+        ("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", "/usr/local/sdk/MacOSX26.7.sdk"),
+        ("/Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk", "/usr/local/sdk/MacOSX26.7.sdk"),
     ] {
         if vfs.lookup_ex(target_path, false).is_ok() && vfs.lookup_ex(link_path, false).is_err() {
             let _ = vfs.insert_symlink(link_path, target_path);
@@ -625,4 +630,69 @@ pub(crate) fn bootstrap_external_disks_and_launchd(
         let _ = mount_external_macos_devtools_disk(vfs, devtools_disk);
     }
     gui_mode
+}
+
+static PROD_TAHOE_HOOK_CTX: rxnu_hal::sync::IrqSpinLock<
+    Option<(Arc<rio_kit::IoRegistry>, Arc<RamFs>)>,
+> = rxnu_hal::sync::IrqSpinLock::new(None);
+
+fn prod_hdix_attach_hook(req: rio_kit::HdixRamDiskRequest) -> Result<u32, rxnu_mach::KernReturn> {
+    let ctx_opt = PROD_TAHOE_HOOK_CTX.lock().clone();
+    let Some((reg, vfs)) = ctx_opt else {
+        return Err(rxnu_mach::KernReturn::Failure);
+    };
+    let (bsd_unit, _bsd_name, _blk_dev) =
+        rxnu_bsd::vfs::hdix_ramdisk::provision_dynamic_ramdisk_in_vfs(
+            &vfs,
+            req.sectors_512,
+            req.block_size,
+        )
+        .map_err(|_| rxnu_mach::KernReturn::NoSpace)?;
+    rio_kit::attach_hdix_iomedia_subtree(
+        &req.hdix_entry,
+        &reg,
+        bsd_unit,
+        bsd_unit,
+        req.sectors_512.saturating_mul(512),
+        req.block_size,
+        &req.unique_id,
+        &req.image_path_bytes,
+        req.autodiskmount,
+        req.system_image,
+    );
+    Ok(bsd_unit)
+}
+
+fn prod_dirhelper_mkdir_hook(uid: u32, subdir: &str) {
+    let ctx_opt = PROD_TAHOE_HOOK_CTX.lock().clone();
+    let Some((_reg, vfs)) = ctx_opt else {
+        return;
+    };
+    let spec = DEFAULT_DARWIN_SYSTEM_VAR_FOLDERS
+        .iter()
+        .find(|&&(u, s)| u == uid && !s.is_empty())
+        .map(|&(_, s)| s)
+        .unwrap_or("");
+    provision_darwin_var_folders_for_uids(&vfs, &[(uid, spec)]);
+    let clean = subdir.trim_matches('/');
+    if !clean.is_empty() && !clean.contains("..") {
+        let base = if spec.is_empty() {
+            darwin_var_folder_for_uid(uid)
+        } else {
+            String::from(spec)
+        };
+        for bucket in ["0", "T", "C"] {
+            mkdir_with_mode(&vfs, &format!("{}/{}/{}", base, bucket, clean), 0o0700);
+        }
+    }
+}
+
+pub(crate) fn register_tahoe_hdix_and_dirhelper_hooks(
+    registry: &Arc<rio_kit::IoRegistry>,
+    vfs: &Arc<RamFs>,
+) {
+    *PROD_TAHOE_HOOK_CTX.lock() = Some((Arc::clone(registry), Arc::clone(vfs)));
+    let _ = rio_kit::publish_io_hdix_controller(registry);
+    rio_kit::register_hdix_attach_hook(prod_hdix_attach_hook);
+    rxnu_mig_iokit::IokitMigServer::register_dirhelper_mkdir_hook(prod_dirhelper_mkdir_hook);
 }

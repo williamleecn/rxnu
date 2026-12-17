@@ -44,6 +44,10 @@ pub const K_PM_SET_DISPLAY_POWER_ON: u32 = 15;
 pub const K_IOPM_SLEEP_TYPE_NORMAL_SLEEP: u32 = 1;
 const SYNTHETIC_IOPM_SHMEM_PA: u64 = 0x7F00_0000;
 
+const NVRAM_EFI_BOOT_ORDER_KEY: &str = "8BE4DF61-93CA-11D2-AA0D-00E098032B8C:BootOrder";
+const NVRAM_EFI_BOOT_CURRENT_KEY: &str = "8BE4DF61-93CA-11D2-AA0D-00E098032B8C:BootCurrent";
+const NVRAM_EFI_BOOT0080_KEY: &str = "8BE4DF61-93CA-11D2-AA0D-00E098032B8C:Boot0080";
+
 const fn pm_method(selector: u32) -> MethodSpec {
     MethodSpec {
         selector,
@@ -64,7 +68,9 @@ static IOPM_ROOT_DOMAIN_METHODS: [MethodSpec; 33] = [
     pm_method(30), pm_method(31), pm_method(32),
 ];
 
-fn normalize_dt_nvram_key(raw: &str) -> String {
+/// Normalizes `<GUID>:<Name>` NVRAM keys on `IODeviceTree:/options` (`IODTNVRAM` convention):
+/// strips `7C436110-AB2A-4BBB-A880-FE41995C9F82:` and uppercases any other 36-char EFI GUID prefix.
+pub fn normalize_dt_nvram_key(raw: &str) -> String {
     if let Some((prefix, rest)) = raw.split_once(':') {
         let b = prefix.as_bytes();
         let valid_guid = b.len() == 36
@@ -79,6 +85,15 @@ fn normalize_dt_nvram_key(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+fn default_efi_boot0080_load_option() -> Vec<u8> {
+    let mut out = Vec::with_capacity(70);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(DEFAULT_EFI_BOOT_DEVICE_DATA.len() as u16).to_le_bytes());
+    out.extend_from_slice(b"M\x00a\x00c\x00 \x00O\x00S\x00 \x00X\x00\x00\x00");
+    out.extend_from_slice(&DEFAULT_EFI_BOOT_DEVICE_DATA);
+    out
 }
 
 fn apply_dt_options_set_properties(
@@ -135,7 +150,8 @@ fn apply_dt_options_set_properties(
     Ok(())
 }
 
-/// Builds the default `IODeviceTree:/options` NVRAM dictionary including `efi-boot-device` & `efi-boot-device-data`.
+/// Builds the default `IODeviceTree:/options` NVRAM dictionary including `efi-boot-device`,
+/// `efi-boot-device-data`, and `8BE4DF61-93CA-11D2-AA0D-00E098032B8C:{BootOrder,BootCurrent,Boot0080}`.
 pub fn default_devicetree_options_props() -> PropMap {
     let mut m = PropMap::new();
     m.insert(NVRAM_AUTO_BOOT_KEY, OsValue::string(NVRAM_AUTO_BOOT_DEFAULT));
@@ -145,6 +161,9 @@ pub fn default_devicetree_options_props() -> PropMap {
     m.insert(NVRAM_SYSTEM_AUDIO_VOLUME_KEY, OsValue::Data(vec![NVRAM_SYSTEM_AUDIO_VOLUME_DEFAULT]));
     m.insert(NVRAM_EFI_BOOT_DEVICE_KEY, OsValue::string(DEFAULT_EFI_BOOT_DEVICE_XML));
     m.insert(NVRAM_EFI_BOOT_DEVICE_DATA_KEY, OsValue::Data(DEFAULT_EFI_BOOT_DEVICE_DATA.to_vec()));
+    m.insert(NVRAM_EFI_BOOT_ORDER_KEY, OsValue::Data(vec![0x80, 0x00]));
+    m.insert(NVRAM_EFI_BOOT_CURRENT_KEY, OsValue::Data(vec![0x80, 0x00]));
+    m.insert(NVRAM_EFI_BOOT0080_KEY, OsValue::Data(default_efi_boot0080_load_option()));
     m.insert(NVRAM_FIRMWARE_FEATURES_KEY, OsValue::Data(DEFAULT_APPLE_FIRMWARE_FEATURES.to_le_bytes().to_vec()));
     m.insert(NVRAM_FIRMWARE_FEATURES_MASK_KEY, OsValue::Data(DEFAULT_APPLE_FIRMWARE_FEATURES_MASK.to_le_bytes().to_vec()));
     m.insert(NVRAM_EXT_FIRMWARE_FEATURES_KEY, OsValue::Data(DEFAULT_APPLE_EXT_FIRMWARE_FEATURES.to_le_bytes().to_vec()));
@@ -181,7 +200,15 @@ impl ServiceInstance for SeededDtOptionsService {
     fn class_name(&self) -> &'static str { "IORegistryEntry" }
     fn override_serialized_properties(&self) -> Option<PropMap> { Some(self.vars.lock().clone()) }
     fn get_single_property(&self, key: &str) -> Option<OsValue> {
-        self.vars.lock().get(&normalize_dt_nvram_key(key)).cloned()
+        let norm = normalize_dt_nvram_key(key);
+        let g = self.vars.lock();
+        if let Some(v) = g.get(&norm) {
+            return Some(v.clone());
+        }
+        g.entries()
+            .iter()
+            .find(|(k, _)| normalize_dt_nvram_key(k) == norm)
+            .map(|(_, v)| v.clone())
     }
     fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
         apply_dt_options_set_properties(&self.vars, creds, props)
@@ -443,6 +470,18 @@ impl ServiceInstance for IoPmRootDomainService {
         out.insert("IOSleepSupported", OsValue::Bool(true));
         out.insert("IOPMSystemSleepType", OsValue::u32(self.core.sleep_type.load(Ordering::Acquire)));
         out.insert("System Capabilities", OsValue::u32(0x0000_801F));
+        out.insert("Hibernate Mode", OsValue::u64(0));
+        out.insert(
+            "Supported Features",
+            OsValue::Dict(vec![
+                ("System Sleep".to_string(), OsValue::u64(1)),
+                ("Display Sleep".to_string(), OsValue::u64(1)),
+                ("Disk Sleep".to_string(), OsValue::u64(1)),
+                ("Wake On LAN".to_string(), OsValue::u64(1)),
+                ("Hibernate Mode".to_string(), OsValue::u64(1)),
+                ("Restarts Automatically".to_string(), OsValue::u64(1)),
+            ]),
+        );
         out.insert("Wake Type", OsValue::string("UserActivity Assertion"));
         out.insert("Wake Reason", OsValue::string("EC.PowerButton (User)"));
         out.insert(

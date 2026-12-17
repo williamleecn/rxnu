@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Stage M61 (`v11.1.0`), Wave 13 (`Phase XLIX`, `M242`) & Wave 15 (`Phase LI`, `M252`) —
-//! Apple `IODTNVRAM` (`IODeviceTree:/options`) Subsystem, Case-Insensitive EFI `<GUID>:<Name>`
-//! Resolver, `efi-boot-device` / `efi-boot-device-data` (`/usr/sbin/bless` & `Startup Disk.app`)
-//! & SecureBoot/FirmwareFeatures/TRB Seeds, `IONVRAMUserClient`, `csr-active-config` Mirror,
-//! UEFI `RXNV` Handoff Decoder & Cold-Disk Persistence Engine.
+//! Stage M61 (`v11.1.0`), Wave 13 (`Phase XLIX`, `M242`), Wave 15 (`Phase LI`, `M252`) &
+//! Phase LVII (`M282b`, `v56.0.0` GA) — Apple `IODTNVRAM` (`IODeviceTree:/options`) Subsystem,
+//! Case-Insensitive EFI `<GUID>:<Name>` Resolver, `efi-boot-device` / `efi-boot-device-data` &
+//! UEFI `BootOrder` / `Boot0080` (`/usr/sbin/bless` & `Startup Disk.app`), SecureBoot /
+//! FirmwareFeatures / TRB Seeds, `IONVRAMUserClient`, `csr-active-config` Mirror, UEFI `RXNV`
+//! Handoff Decoder & Cold-Disk Persistence Engine.
 //!
 //! Models XNU's `IODTNVRAM` (`xnu/iokit/Kernel/IONVRAM.cpp`):
 //! - Attaches as `/options` (`IOClass = "IODTNVRAM"`) directly under `IORegistry` `Root`, so
@@ -46,6 +47,32 @@ struct NvramRuntimeState {
     persist_hook: Option<NvramPersistHookFn>,
 }
 
+/// Backfills `8BE4DF61-93CA-11D2-AA0D-00E098032B8C:BootOrder` (`[0x80, 0x00]`) and
+/// `8BE4DF61-93CA-11D2-AA0D-00E098032B8C:Boot0080` (`70`-byte UEFI `EFI_LOAD_OPTION`)
+/// if absent or empty on `RXNV` load so `/usr/sbin/bless` always finds a valid `BootOrder`.
+pub fn backfill_missing_efi_boot_order_vars(vars: &mut PropMap) {
+    let missing_order = match vars.get(NVRAM_EFI_BOOT_ORDER_KEY) {
+        Some(OsValue::Data(d)) => d.len() < 2,
+        _ => true,
+    };
+    if missing_order && (vars.len() < NVRAM_MAX_VARIABLES || vars.contains_key(NVRAM_EFI_BOOT_ORDER_KEY)) {
+        vars.insert(
+            NVRAM_EFI_BOOT_ORDER_KEY,
+            OsValue::Data(DEFAULT_EFI_BOOT_ORDER.to_vec()),
+        );
+    }
+    let missing_boot80 = match vars.get(NVRAM_EFI_BOOT0080_KEY) {
+        Some(OsValue::Data(d)) => d.is_empty(),
+        _ => true,
+    };
+    if missing_boot80 && (vars.len() < NVRAM_MAX_VARIABLES || vars.contains_key(NVRAM_EFI_BOOT0080_KEY)) {
+        vars.insert(
+            NVRAM_EFI_BOOT0080_KEY,
+            OsValue::Data(DEFAULT_EFI_BOOT0080_LOAD_OPTION.to_vec()),
+        );
+    }
+}
+
 fn default_platform_nvram_vars() -> PropMap {
     let mut m = PropMap::new();
     m.insert("auto-boot?", OsValue::string("true"));
@@ -63,6 +90,14 @@ fn default_platform_nvram_vars() -> PropMap {
     m.insert(
         NVRAM_EFI_BOOT_DEVICE_DATA_KEY,
         OsValue::Data(DEFAULT_EFI_BOOT_DEVICE_DATA.to_vec()),
+    );
+    m.insert(
+        NVRAM_EFI_BOOT_ORDER_KEY,
+        OsValue::Data(DEFAULT_EFI_BOOT_ORDER.to_vec()),
+    );
+    m.insert(
+        NVRAM_EFI_BOOT0080_KEY,
+        OsValue::Data(DEFAULT_EFI_BOOT0080_LOAD_OPTION.to_vec()),
     );
     m.insert(
         NVRAM_FIRMWARE_FEATURES_KEY,
@@ -519,6 +554,7 @@ impl IoDtNvramService {
                 }
             }
         }
+        backfill_missing_efi_boot_order_vars(&mut seed);
         sync_csr_mirror_from_map(&seed);
         let (_, crc) = encode_rxnv_image(&seed);
         NVRAM_LAST_CRC32.store(crc as u64, Ordering::Relaxed);
@@ -573,7 +609,11 @@ pub fn register_iodtnvram_service(
 ) -> Arc<RegistryEntry> {
     prune_seeded_devicetree_options(registry.root());
     let svc = IoDtNvramService::new(boot_rxnv_opt);
-    let node = RegistryEntry::with_service("options", "com.apple.driver.AppleEFINVRAM", Arc::clone(&svc) as Arc<dyn ServiceInstance>);
+    let node = RegistryEntry::with_service(
+        "options",
+        "com.apple.driver.AppleEFINVRAM",
+        Arc::clone(&svc) as Arc<dyn ServiceInstance>,
+    );
     *svc.self_entry.lock() = Arc::downgrade(&node);
     RegistryEntry::attach_child(registry.root(), Arc::clone(&node));
     node
@@ -638,7 +678,8 @@ pub fn register_nvram_persist_hook(hook: Option<NvramPersistHookFn>) {
     });
 }
 
-/// Merges a cold-disk persisted `RXNV` image (if valid) into the live `IODTNVRAM` variable store.
+/// Merges a cold-disk persisted `RXNV` image (if valid) into the live `IODTNVRAM` variable store,
+/// backfilling EFI `BootOrder` and `Boot0080` if missing.
 pub fn import_persisted_nvram_image(raw: &[u8]) -> Result<usize, &'static str> {
     let decoded = decode_rxnv_image(raw)?;
     let count = decoded.len();
@@ -652,6 +693,7 @@ pub fn import_persisted_nvram_image(raw: &[u8]) -> Result<usize, &'static str> {
                 st.vars.insert(&norm, v);
             }
         }
+        backfill_missing_efi_boot_order_vars(&mut st.vars);
         let (_, crc) = encode_rxnv_image(&st.vars);
         NVRAM_LAST_CRC32.store(crc as u64, Ordering::Relaxed);
     });

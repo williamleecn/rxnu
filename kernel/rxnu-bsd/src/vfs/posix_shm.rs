@@ -1,12 +1,15 @@
-//! Stage M37 (`v6.2.0`) — POSIX Shared Memory (`shm_open` `#266` / `shm_unlink` `#267` / `MAP_SHARED`)
-//! (`xnu/bsd/kern/posix_shm.c`), backing Apple `notifyd` (`"apple.shm.notification_center"`), `logd`,
-//! and cross-process shared memory tables across isolated `CR3` hardware page tables and host tests.
+#![forbid(unsafe_code)]
+
+//! Stage M37 (`v6.2.0`) & Phase LVII (`v56.0.0`) — 64 MiB Lock-Free/Lazy POSIX Shared Memory
+//! (`shm_open` `#266` / `shm_unlink` `#267` / `MAP_SHARED`, `xnu/bsd/kern/posix_shm.c`), backing
+//! Apple `notifyd` (`"apple.shm.notification_center"`), `logd`, `instlogd` (`0x0400_0000`), and
+//! cross-process shared memory tables across isolated `CR3` hardware page tables and host tests.
 
 use super::*;
 use rxnu_hal::mm::PAGE_SIZE;
 use rxnu_mach::vm::SharedCowFrame;
 
-pub const MAX_POSIX_SHM_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_POSIX_SHM_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct PosixShmObject {
     name: String,
@@ -50,29 +53,110 @@ impl PosixShmObject {
         self.size_bytes.load(Ordering::Acquire)
     }
 
+    /// Ensures at least `needed_pages` 4 KiB pages are backed without ever holding
+    /// `self.hw_frames` or `self.sim_pages` (`IrqSpinLock`) during frame/page allocation,
+    /// freeing any raced surplus outside the `IrqSpinLock`.
+    pub fn ensure_backed_pages(&self, needed_pages: usize, use_hw: bool) -> BsdResult<()> {
+        if needed_pages > MAX_POSIX_SHM_BYTES / PAGE_SIZE {
+            return Err(Errno::Efbig);
+        }
+        if use_hw {
+            let zero_page = [0u8; PAGE_SIZE];
+            loop {
+                let cur_len = self.hw_frames.lock().len();
+                if cur_len >= needed_pages {
+                    break;
+                }
+                let delta = needed_pages - cur_len;
+                let mut staged = Vec::with_capacity(delta);
+                for _ in 0..delta {
+                    let frame = SharedCowFrame::alloc_with_data(&zero_page)
+                        .map_err(Errno::from_kern_return)?;
+                    staged.push(frame);
+                }
+                {
+                    let mut hw = self.hw_frames.lock();
+                    if hw.len() < needed_pages {
+                        let take = (needed_pages - hw.len()).min(staged.len());
+                        hw.extend(staged.drain(..take));
+                    }
+                }
+                drop(staged);
+            }
+        } else {
+            loop {
+                let cur_len = self.sim_pages.lock().len();
+                if cur_len >= needed_pages {
+                    break;
+                }
+                let delta = needed_pages - cur_len;
+                let mut staged = Vec::with_capacity(delta);
+                for _ in 0..delta {
+                    staged.push(Arc::new(IrqSpinLock::new([0u8; PAGE_SIZE])));
+                }
+                {
+                    let mut sp = self.sim_pages.lock();
+                    if sp.len() < needed_pages {
+                        let take = (needed_pages - sp.len()).min(staged.len());
+                        sp.extend(staged.drain(..take));
+                    }
+                }
+                drop(staged);
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates logical object size up to `MAX_POSIX_SHM_BYTES` (`64 MiB`).
+    /// Lazy on growth so `ftruncate` under `FdTable` `IrqSpinLock` never allocates physical frames
+    /// with interrupts disabled; on shrink, splits off and drops surplus frames outside `IrqSpinLock`
+    /// and zeroes any retained partial tail page.
     pub fn resize(&self, new_len: usize, use_hw: bool) -> BsdResult<()> {
         if new_len > MAX_POSIX_SHM_BYTES {
             return Err(Errno::Efbig);
         }
-        let needed_pages = (new_len + PAGE_SIZE - 1) / PAGE_SIZE;
+        let prev_len = self.size_bytes() as usize;
+        let needed_pages = new_len.div_ceil(PAGE_SIZE);
+        let tail_off = new_len % PAGE_SIZE;
+        let last_idx = new_len / PAGE_SIZE;
+
         if use_hw {
-            let mut hw = self.hw_frames.lock();
-            let zero_page = [0u8; PAGE_SIZE];
-            while hw.len() < needed_pages {
-                let frame = SharedCowFrame::alloc_with_data(&zero_page)
-                    .map_err(Errno::from_kern_return)?;
-                hw.push(frame);
+            let mut excess_hw: Vec<Arc<SharedCowFrame>> = Vec::new();
+            let mut tail_frame: Option<Arc<SharedCowFrame>> = None;
+            {
+                let mut hw = self.hw_frames.lock();
+                if needed_pages < hw.len() {
+                    excess_hw = hw.split_off(needed_pages);
+                }
+                if new_len < prev_len && tail_off != 0 {
+                    tail_frame = hw.get(last_idx).cloned();
+                }
             }
-            if needed_pages < hw.len() {
-                hw.truncate(needed_pages);
+            drop(excess_hw);
+            if let Some(frame) = tail_frame {
+                let zeros = vec![0u8; PAGE_SIZE - tail_off];
+                let _ = rxnu_hal::mm::KERNEL_PMAP.copy_to_mapped_vaddr(
+                    rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE
+                        + frame.phys_addr()
+                        + (tail_off as u64),
+                    &zeros,
+                );
             }
         } else {
-            let mut sp = self.sim_pages.lock();
-            while sp.len() < needed_pages {
-                sp.push(Arc::new(IrqSpinLock::new([0u8; PAGE_SIZE])));
+            let mut excess_sim: Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>> = Vec::new();
+            let mut tail_pg: Option<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>> = None;
+            {
+                let mut sp = self.sim_pages.lock();
+                if needed_pages < sp.len() {
+                    excess_sim = sp.split_off(needed_pages);
+                }
+                if new_len < prev_len && tail_off != 0 {
+                    tail_pg = sp.get(last_idx).cloned();
+                }
             }
-            if needed_pages < sp.len() {
-                sp.truncate(needed_pages);
+            drop(excess_sim);
+            if let Some(pg) = tail_pg {
+                pg.lock()[tail_off..PAGE_SIZE].fill(0);
             }
         }
         self.size_bytes.store(new_len as u64, Ordering::Release);
@@ -89,14 +173,15 @@ impl PosixShmObject {
         Option<Arc<Vec<Arc<SharedCowFrame>>>>,
         Option<Arc<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>>,
     )> {
+        if min_bytes > MAX_POSIX_SHM_BYTES {
+            return Err(Errno::Efbig);
+        }
         let cur = self.size_bytes() as usize;
         if cur < min_bytes {
             self.resize(min_bytes, use_hw)?;
-        } else if use_hw && self.hw_frames.lock().len() * PAGE_SIZE < min_bytes {
-            self.resize(cur.max(min_bytes), true)?;
-        } else if !use_hw && self.sim_pages.lock().len() * PAGE_SIZE < min_bytes {
-            self.resize(cur.max(min_bytes), false)?;
         }
+        let needed_pages = min_bytes.div_ceil(PAGE_SIZE);
+        self.ensure_backed_pages(needed_pages, use_hw)?;
 
         if use_hw {
             let hw_clone = self.hw_frames.lock().clone();
@@ -122,8 +207,8 @@ impl PosixShmObject {
             let poff = pos % PAGE_SIZE;
             let chunk = (take - done).min(PAGE_SIZE - poff);
             if use_hw {
-                let hw = self.hw_frames.lock();
-                if let Some(frame) = hw.get(pidx) {
+                let frame_opt = self.hw_frames.lock().get(pidx).cloned();
+                if let Some(frame) = frame_opt {
                     rxnu_hal::mm::KERNEL_PMAP
                         .copy_from_mapped_vaddr(
                             rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE
@@ -136,8 +221,8 @@ impl PosixShmObject {
                     dst[done..done + chunk].fill(0);
                 }
             } else {
-                let sp = self.sim_pages.lock();
-                if let Some(pg) = sp.get(pidx) {
+                let pg_opt = self.sim_pages.lock().get(pidx).cloned();
+                if let Some(pg) = pg_opt {
                     dst[done..done + chunk].copy_from_slice(&pg.lock()[poff..poff + chunk]);
                 } else {
                     dst[done..done + chunk].fill(0);
@@ -152,9 +237,13 @@ impl PosixShmObject {
         if src.is_empty() {
             return Ok(0);
         }
-        let end = offset.saturating_add(src.len());
+        let end = offset.checked_add(src.len()).ok_or(Errno::Efbig)?;
+        if end > MAX_POSIX_SHM_BYTES {
+            return Err(Errno::Efbig);
+        }
+        self.ensure_backed_pages(end.div_ceil(PAGE_SIZE), use_hw)?;
         if end > (self.size_bytes() as usize) {
-            self.resize(end, use_hw)?;
+            self.size_bytes.store(end as u64, Ordering::Release);
         }
         let mut done = 0usize;
         while done < src.len() {
@@ -163,8 +252,8 @@ impl PosixShmObject {
             let poff = pos % PAGE_SIZE;
             let chunk = (src.len() - done).min(PAGE_SIZE - poff);
             if use_hw {
-                let hw = self.hw_frames.lock();
-                if let Some(frame) = hw.get(pidx) {
+                let frame_opt = self.hw_frames.lock().get(pidx).cloned();
+                if let Some(frame) = frame_opt {
                     rxnu_hal::mm::KERNEL_PMAP
                         .copy_to_mapped_vaddr(
                             rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE
@@ -175,8 +264,8 @@ impl PosixShmObject {
                         .map_err(|_| Errno::Eio)?;
                 }
             } else {
-                let sp = self.sim_pages.lock();
-                if let Some(pg) = sp.get(pidx) {
+                let pg_opt = self.sim_pages.lock().get(pidx).cloned();
+                if let Some(pg) = pg_opt {
                     pg.lock()[poff..poff + chunk].copy_from_slice(&src[done..done + chunk]);
                 }
             }
@@ -203,29 +292,37 @@ impl RamFs {
         use_hw: bool,
     ) -> BsdResult<Arc<PosixShmObject>> {
         let key = normalize_posix_shm_name(raw_name)?;
-        let mut g = self.posix_shm.lock();
-        if let Some(existing) = g.get(&key).cloned() {
-            if (oflags & O_CREAT) != 0 && (oflags & O_EXCL) != 0 {
-                return Err(Errno::Eexist);
+        let (existing_opt, do_trunc) = {
+            let mut g = self.posix_shm.lock();
+            if let Some(existing) = g.get(&key).cloned() {
+                if (oflags & O_CREAT) != 0 && (oflags & O_EXCL) != 0 {
+                    return Err(Errno::Eexist);
+                }
+                let trunc = (oflags & O_TRUNC) != 0 && (oflags & 0x3) != O_RDONLY;
+                (Some(existing), trunc)
+            } else {
+                if (oflags & O_CREAT) == 0 {
+                    return Err(Errno::Enoent);
+                }
+                let created = PosixShmObject::new(key.clone(), mode);
+                g.insert(key, Arc::clone(&created));
+                self.posix_sem.note_shm_open();
+                return Ok(created);
             }
-            if (oflags & O_TRUNC) != 0 && (oflags & 0x3) != O_RDONLY {
-                existing.resize(0, use_hw)?;
-            }
-            self.posix_sem.note_shm_open();
-            return Ok(existing);
+        };
+        let existing = existing_opt.unwrap();
+        if do_trunc {
+            existing.resize(0, use_hw)?;
         }
-        if (oflags & O_CREAT) == 0 {
-            return Err(Errno::Enoent);
-        }
-        let created = PosixShmObject::new(key.clone(), mode);
-        g.insert(key, Arc::clone(&created));
         self.posix_sem.note_shm_open();
-        Ok(created)
+        Ok(existing)
     }
 
     pub fn shm_unlink(&self, raw_name: &str) -> BsdResult<()> {
         let key = normalize_posix_shm_name(raw_name)?;
-        if self.posix_shm.lock().remove(&key).is_some() {
+        let removed = self.posix_shm.lock().remove(&key);
+        if removed.is_some() {
+            drop(removed);
             self.posix_sem.note_shm_unlink();
             Ok(())
         } else {

@@ -1,0 +1,320 @@
+#![forbid(unsafe_code)]
+
+//! Preemptive Sleep/Semwait, Syscall Restart Parking, and Task Blocking Helpers.
+
+use super::{deliver_pending_signal_or_eintr, sleep_until_deadline_or_signal};
+use crate::sched::*;
+
+pub(crate) fn handle_nanosleep_or_semwait_syscall(
+    decoded: XnuSyscall,
+    frame: &SyscallFrame,
+) -> SyscallAction {
+    let (proc, cur_tid) = {
+        let mut g = GLOBAL_PREEMPT_SCHED.lock();
+        let Some(sched) = g.as_mut() else { return SyscallAction::ReturnToUser(0) };
+        sched.stats.bsd_syscalls += 1;
+        let cur = sched.active_idx();
+        sched.tasks[cur].syscalls_made += 1;
+        (Arc::clone(&sched.tasks[cur].proc), sched.tasks[cur].tid)
+    };
+    let is_nanosleep = matches!(decoded, XnuSyscall::UnixBsd(SYS_NANOSLEEP));
+    if is_nanosleep && proc.task.is_single_user_null_bootstrap() {
+        let router = Arc::clone(&GLOBAL_PREEMPT_SCHED.lock().as_ref().unwrap().router);
+        let disp_cpu = current_cpu_slot();
+        router.push_active_thread_on_cpu(disp_cpu, Arc::clone(&proc), cur_tid);
+        let mut local_stats = SyscallStats::default();
+        let act = router.dispatch(&proc, frame, &mut local_stats);
+        let _ = router.pop_active_thread_on_cpu(disp_cpu);
+        return act;
+    }
+    let is_timed_semwait = !is_nanosleep && (frame.arg2_rdx as i32) != 0;
+    let wait_ns = if is_nanosleep {
+        let Ok(raw) = proc.task.vm.lock().read_user_bytes(frame.arg0_rdi, 16) else {
+            return SyscallAction::ReturnBsdError(Errno::Efault.code());
+        };
+        let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap()).max(0) as u64;
+        let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap()).max(0) as u64;
+        sec.saturating_mul(1_000_000_000).saturating_add(nsec)
+    } else if is_timed_semwait {
+        let sec = (frame.arg4_r8 as i64).max(0) as u64;
+        let nsec = (frame.arg5_r9 as i32).max(0) as u64;
+        sec.saturating_mul(1_000_000_000).saturating_add(nsec)
+    } else {
+        10_000_000
+    };
+    if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+        return deliver_pending_signal_or_eintr(&proc, frame);
+    }
+    let deadline = monotonic_ns().saturating_add(wait_ns);
+    let gs_now = current_syscall_user_gs_base();
+    let mut saved = if is_timed_semwait {
+        let mut c = frame.to_saved_ring3_context(
+            Errno::Etimedout.code() as u64,
+            proc.cr3_phys(),
+            gs_now,
+        );
+        c.rflags |= 1u64;
+        c
+    } else {
+        frame.to_saved_ring3_context(0, proc.cr3_phys(), gs_now)
+    };
+    saved.rflags |= 0x200;
+    {
+        let mut g = GLOBAL_PREEMPT_SCHED.lock();
+        if let Some(sched) = g.as_mut() {
+            let cur = sched.active_idx();
+            if ap_preempt::is_ap_preempt_session_active() {
+                sched.tasks[cur].ctx = saved;
+                sched.tasks[cur].sleep_is_post_syscall = true;
+                sched.tasks[cur].state = SchedProcState::SleepingUntilNs(deadline);
+                sched.note_sleep_deadline(deadline);
+                return sched.switch_to_next_ready_or_park_cpu(cur);
+            } else if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
+                sched.tasks[cur].ctx = saved;
+                sched.tasks[cur].sleep_is_post_syscall = true;
+                sched.tasks[cur].state = SchedProcState::SleepingUntilNs(deadline);
+                sched.note_sleep_deadline(deadline);
+                sched.set_active_idx(next_idx);
+                sched.tasks[next_idx].state = SchedProcState::Running;
+                sched.context_switches += 1;
+                return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
+            }
+        }
+    }
+    if sleep_until_deadline_or_signal(deadline, &proc) {
+        return deliver_pending_signal_or_eintr(&proc, frame);
+    }
+    if is_timed_semwait {
+        SyscallAction::ReturnBsdError(Errno::Etimedout.code())
+    } else {
+        SyscallAction::ReturnToUser(0)
+    }
+}
+
+fn build_syscall_restart_context(
+    frame: &SyscallFrame,
+    cr3_phys: u64,
+    gs_base: u64,
+) -> SavedRing3Context {
+    let mut saved = frame.to_saved_ring3_context(frame.raw_rax, cr3_phys, gs_base);
+    saved.rcx = frame.arg3_r10;
+    saved.rip = frame.user_rip.saturating_sub(2);
+    saved.rflags |= 0x200;
+    saved
+}
+
+pub(crate) fn suspend_or_short_spin_restart(
+    frame: &SyscallFrame,
+    proc: &BsdProcess,
+    slice_ns: u64,
+) -> SyscallAction {
+    let gs_now = current_syscall_user_gs_base();
+    let restart_ctx = build_syscall_restart_context(frame, proc.cr3_phys(), gs_now);
+    let wake_at = monotonic_ns().saturating_add(slice_ns);
+    {
+        let mut g = GLOBAL_PREEMPT_SCHED.lock();
+        if let Some(sched) = g.as_mut() {
+            let cur = sched.active_idx();
+            if ap_preempt::is_ap_preempt_session_active() {
+                sched.tasks[cur].ctx = restart_ctx;
+                sched.tasks[cur].sleep_is_post_syscall = false;
+                sched.tasks[cur].state = SchedProcState::SleepingUntilNs(wake_at);
+                sched.note_sleep_deadline(wake_at);
+                return sched.switch_to_next_ready_or_park_cpu(cur);
+            }
+            if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
+                sched.tasks[cur].ctx = restart_ctx;
+                sched.tasks[cur].sleep_is_post_syscall = false;
+                sched.tasks[cur].state = SchedProcState::SleepingUntilNs(wake_at);
+                sched.note_sleep_deadline(wake_at);
+                sched.set_active_idx(next_idx);
+                sched.tasks[next_idx].state = SchedProcState::Running;
+                sched.context_switches += 1;
+                return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
+            }
+            sched.tasks[cur].ctx = restart_ctx;
+        }
+    }
+    let _ = sleep_until_deadline_or_signal(wake_at, proc);
+    SyscallAction::SwitchToRing3Context(restart_ctx)
+}
+
+pub(crate) fn try_park_post_syscall_retry(
+    decoded: XnuSyscall,
+    frame: &SyscallFrame,
+    proc: &Arc<BsdProcess>,
+    cur_tid: u64,
+    existing_dl: Option<u64>,
+    local: &SyscallStats,
+    act: &mut SyscallAction,
+) -> Option<SyscallAction> {
+    if matches!(
+        decoded,
+        XnuSyscall::MachTrap(
+            rxnu_hal::arch::MACH_TRAP_MACH_MSG | rxnu_hal::arch::MACH_TRAP_MACH_MSG_OVERWRITE
+        )
+    ) && (frame.arg1_rsi & 0x2) != 0
+    {
+        if existing_dl.is_some() && matches!(*act, SyscallAction::ReturnToUser(0x1000_4002)) {
+            *act = SyscallAction::ReturnToUser(0x1000_4009);
+        }
+        if matches!(*act, SyscallAction::ReturnToUser(0x1000_4003)) {
+            let rcv_port = rxnu_mach::PortName(frame.arg4_r8 as u32);
+            let active_rcv = proc.task.ipc.lock().is_active_receive_or_pset(rcv_port);
+            let fatal_sig = if active_rcv {
+                proc.signals.lock().take_pending_default_terminate()
+            } else {
+                None
+            };
+            if !active_rcv {
+                *act = SyscallAction::ReturnToUser(0x1000_4009);
+            } else if let Some(sig) = fatal_sig {
+                if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                    let cur = sched.active_idx();
+                    sched.tasks[cur].io_wait_deadline_ns = None;
+                    return Some(sched.terminate_current_entry(-(sig as i32), true));
+                }
+                return Some(SyscallAction::ExitRing3Session(-(sig as i64)));
+            } else if is_multi_task_preempt_active()
+                || proc.psynch.is_workq_opened()
+                || ap_preempt::is_ap_preempt_session_active()
+            {
+                let has_timeout = (frame.arg1_rsi & 0x0100) != 0;
+                let timeout_ms = frame.arg5_r9;
+                if !has_timeout || timeout_ms > 0 {
+                    let now = monotonic_ns();
+                    let eff_dl = if has_timeout {
+                        existing_dl
+                            .unwrap_or_else(|| now.saturating_add(timeout_ms.saturating_mul(1_000_000)))
+                    } else {
+                        now.saturating_add(3_600_000_000_000)
+                    };
+                    if now < eff_dl {
+                        if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                            sched.stats.mach_traps += local.mach_traps;
+                            let cur = sched.active_idx();
+                            sched.tasks[cur].io_wait_deadline_ns = Some(eff_dl);
+                        }
+                        let mut rcv_only = *frame;
+                        if (rcv_only.arg1_rsi & 0x1) != 0 {
+                            rcv_only.arg1_rsi &= !1u64;
+                            rcv_only.arg2_rdx = 0;
+                        }
+                        let max_idle = proc.task.ipc.lock().next_mk_timer_deadline_ns().map_or(
+                            qos_clutch_consts::MACH_RCV_DEFAULT_IDLE_SLICE_NS,
+                            |dl| {
+                                dl.saturating_sub(now).clamp(
+                                    qos_clutch_consts::MK_TIMER_SLEEP_SLICE_MIN_NS,
+                                    qos_clutch_consts::MK_TIMER_SLEEP_SLICE_MAX_NS,
+                                )
+                            },
+                        );
+                        return Some(suspend_or_short_spin_restart(
+                            &rcv_only,
+                            proc,
+                            (eff_dl - now).min(max_idle),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if matches!(
+        decoded,
+        XnuSyscall::UnixBsd(crate::syscall::SYS_SIGWAIT | crate::syscall::SYS_SIGWAIT_NOCANCEL)
+    ) && matches!(*act, SyscallAction::ReturnBsdError(code) if code == Errno::Eagain.code())
+    {
+        let now = monotonic_ns();
+        let eff_dl = existing_dl.unwrap_or_else(|| now.saturating_add(3_600_000_000_000));
+        if now < eff_dl {
+            if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                sched.stats.bsd_syscalls += local.bsd_syscalls;
+                let cur = sched.active_idx();
+                sched.tasks[cur].io_wait_deadline_ns = Some(eff_dl);
+            }
+            return Some(suspend_or_short_spin_restart(
+                frame,
+                proc,
+                (eff_dl - now).min(1_000_000_000),
+            ));
+        }
+    }
+    if matches!(
+        decoded,
+        XnuSyscall::UnixBsd(
+            SYS_READ
+                | SYS_READ_NOCANCEL
+                | SYS_READV
+                | SYS_READV_NOCANCEL
+                | SYS_RECVFROM
+                | SYS_RECVFROM_NOCANCEL
+                | SYS_RECVMSG
+                | SYS_RECVMSG_NOCANCEL
+                | SYS_ACCEPT
+                | SYS_ACCEPT_NOCANCEL
+                | crate::syscall::SYS_WRITE
+                | crate::syscall::SYS_WRITE_NOCANCEL
+                | crate::syscall::SYS_WRITEV
+                | crate::syscall::SYS_WRITEV_NOCANCEL
+                | crate::syscall::SYS_SENDTO
+                | crate::syscall::SYS_SENDTO_NOCANCEL
+                | crate::syscall::SYS_SENDMSG
+                | crate::syscall::SYS_SENDMSG_NOCANCEL
+        )
+    ) && matches!(*act, SyscallAction::ReturnBsdError(code) if code == Errno::Eagain.code())
+        && proc.fds.lock().is_blocking_stream_fd(frame.arg0_rdi as i32)
+    {
+        if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+            if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                let cur = sched.active_idx();
+                sched.tasks[cur].io_wait_deadline_ns = None;
+            }
+            return Some(deliver_pending_signal_or_eintr(proc, frame));
+        }
+        let now = monotonic_ns();
+        let eff_dl = existing_dl.unwrap_or_else(|| now.saturating_add(3_600_000_000_000));
+        if now < eff_dl {
+            if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                sched.stats.bsd_syscalls += local.bsd_syscalls;
+                let cur = sched.active_idx();
+                sched.tasks[cur].io_wait_deadline_ns = Some(eff_dl);
+            }
+            return Some(suspend_or_short_spin_restart(
+                frame,
+                proc,
+                (eff_dl - now).min(100_000_000),
+            ));
+        }
+    }
+    None
+}
+
+pub(crate) fn try_block_task_or_restore(
+    sched: &mut SchedulerInner,
+    cur: usize,
+    saved_ctx: SavedRing3Context,
+    blocked_state: SchedProcState,
+    has_deadline: bool,
+) -> Option<SyscallAction> {
+    if ap_preempt::is_ap_preempt_session_active()
+        && (has_deadline || sched.has_other_active_or_timed_peers(cur))
+    {
+        sched.tasks[cur].ctx = saved_ctx;
+        sched.tasks[cur].state = blocked_state;
+        sched.note_blocked_state(blocked_state);
+        return Some(sched.switch_to_next_ready_or_park_cpu(cur));
+    }
+    let prev_ctx = sched.tasks[cur].ctx;
+    sched.tasks[cur].ctx = saved_ctx;
+    sched.tasks[cur].state = blocked_state;
+    sched.note_blocked_state(blocked_state);
+    if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
+        sched.set_active_idx(next_idx);
+        sched.tasks[next_idx].state = SchedProcState::Running;
+        sched.context_switches += 1;
+        return Some(SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx));
+    }
+    sched.tasks[cur].ctx = prev_ctx;
+    sched.tasks[cur].state = SchedProcState::Running;
+    None
+}

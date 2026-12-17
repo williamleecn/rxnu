@@ -1,8 +1,10 @@
+#![forbid(unsafe_code)]
+
 //! Darwin `mach_vm` (`4800..4821`) MIG KernelServer Handlers:
-//! - `4800`: `mach_vm_allocate`
+//! - `4800`: `mach_vm_allocate` (`VM_MAKE_TAG` `user_tag` extraction)
 //! - `4801`: `mach_vm_deallocate`
 //! - `4802`: `mach_vm_protect` (`MAP_JIT` `W+X`-aware via `TaskVmSpace::mprotect_region_raw`)
-//! - `4811`: `mach_vm_map` (`VM_PROT_IS_MASK`-aware zero-copy `NamedEntryBacking::SharedPages` + `align_mask` + `VM_FLAGS_RETURN_DATA_ADDR` / `4K`)
+//! - `4811`: `mach_vm_map` (`VM_MAKE_TAG` `user_tag` + `VM_PROT_IS_MASK`-aware zero-copy `NamedEntryBacking::SharedPages` + `align_mask` + `VM_FLAGS_RETURN_DATA_ADDR` / `4K`)
 //! - `4813` / `4821`: `mach_vm_remap` / `mach_vm_remap_new` (deadlock-safe two-phase zero-copy physical page sharing)
 //!
 //! `mach_vm_read` / `mach_vm_copy` / `mach_vm_read_overwrite` / `mach_vm_page_*query` (`4804`/`4807`/`4808`/`4814`/`4820`)
@@ -135,16 +137,19 @@ impl IokitMigServer {
         r.skip_ndr()?;
         let addr_in = r.read_u64()?;
         let size = r.read_u64()? as usize;
-        let flags = r.read_u32()? as i32;
+        let raw_flags = r.read_u32()?;
+        let flags = raw_flags as i32;
+        let user_tag = ((raw_flags >> 24) & 0xff) as u8;
         let anywhere = (flags & 0x0001) != 0;
         let overwrite = (flags & 0x4000) != 0;
-        let out_va = task.vm.lock().map_mach_vm_anonymous_lazy(
+        let out_va = task.vm.lock().map_mach_vm_anonymous_lazy_tagged(
             addr_in,
             anywhere,
             overwrite,
             size.max(4096),
             0xFFF,
             rxnu_mach::vm::VmProt::RW,
+            user_tag,
         )?;
         Ok(Self::encode_single_u64_reply(req_hdr, out_va))
     }
@@ -212,7 +217,9 @@ impl IokitMigServer {
         let addr_in = r.read_u64()?;
         let size = r.read_u64()? as usize;
         let mask = r.read_u64()?;
-        let flags = r.read_u32()? as i32;
+        let raw_flags = r.read_u32()?;
+        let flags = raw_flags as i32;
+        let user_tag = ((raw_flags >> 24) & 0xff) as u8;
         let offset = r.read_u64()?;
         let copy = r.read_u32()?;
         let cur_prot_raw = r.read_u32()? as i32;
@@ -291,7 +298,7 @@ impl IokitMigServer {
                             )?;
                             let _ = tvm.unmap_range(hint_va, req_size);
                         }
-                        tvm.map_shared_pages_aligned(
+                        let va = tvm.map_shared_pages_aligned(
                             hint_va,
                             anywhere,
                             mask,
@@ -301,7 +308,11 @@ impl IokitMigServer {
                             Arc::clone(phys_addrs),
                             keep_alive_frames.clone(),
                             sim_rw_pages.clone(),
-                        )?
+                        )?;
+                        if user_tag != 0 {
+                            tvm.set_vma_user_tag(va, user_tag);
+                        }
+                        va
                     };
                     if ret_data_addr {
                         mapped_va + sub_off
@@ -313,13 +324,14 @@ impl IokitMigServer {
                     let copy_off = file_off as usize;
                     let slice = entry.read_copy_slice(copy_off, req_size);
                     let mut tvm = task.vm.lock();
-                    let va = tvm.map_mach_vm_anonymous_lazy(
+                    let va = tvm.map_mach_vm_anonymous_lazy_tagged(
                         addr_in & !0xFFFu64,
                         anywhere,
                         overwrite,
                         req_size,
                         mask,
                         rxnu_mach::vm::VmProt::RW,
+                        user_tag,
                     )?;
                     if !slice.is_empty() {
                         let _ = tvm.write_user_bytes(va, &slice);
@@ -336,13 +348,14 @@ impl IokitMigServer {
             }
         } else {
             let prot = rxnu_mach::vm::VmProt::from_mach_prot(cur_prot_raw & 0x07)?;
-            task.vm.lock().map_mach_vm_anonymous_lazy(
+            task.vm.lock().map_mach_vm_anonymous_lazy_tagged(
                 addr_in,
                 anywhere,
                 overwrite,
                 size.max(4096),
                 mask,
                 prot,
+                user_tag,
             )?
         };
         Ok(Self::encode_single_u64_reply(req_hdr, out_va))
@@ -391,7 +404,9 @@ impl IokitMigServer {
         let target_addr_in = r.read_u64()?;
         let size = r.read_u64()? as usize;
         let mask = r.read_u64()?;
-        let flags = r.read_u32()? as i32;
+        let raw_flags = r.read_u32()?;
+        let flags = raw_flags as i32;
+        let remap_tag = ((raw_flags >> 24) & 0xff) as u8;
         let src_addr = r.read_u64()?;
         let copy = r.read_u32()? != 0;
         let is_remap_new = req_hdr.msgh_id == 4821;
@@ -420,8 +435,6 @@ impl IokitMigServer {
         let use_sparse_snapshot = copy || span > SPARSE_REMAP_SPAN_THRESHOLD;
 
         let (out_page, cur_prot, max_prot_out) = if !use_sparse_snapshot {
-            // Step A: export/pin live physical pages from `src_task` and drop `src_task.vm` lock
-            // before locking `target.vm` (preventing self-deadlock when `Arc::ptr_eq(target, &src_task)`).
             let export_res = {
                 let mut svm = src_task.vm.lock();
                 match svm.export_or_pin_shared_range(src_page, span, false) {
@@ -464,7 +477,7 @@ impl IokitMigServer {
                         )?;
                         let _ = tvm.unmap_range(dst_page_hint, span);
                     }
-                    tvm.map_shared_pages_aligned(
+                    let va = tvm.map_shared_pages_aligned(
                         dst_page_hint,
                         anywhere,
                         mask,
@@ -474,7 +487,11 @@ impl IokitMigServer {
                         phys_addrs,
                         keep_alive,
                         sim_rw,
-                    )?
+                    )?;
+                    if remap_tag != 0 {
+                        tvm.set_vma_user_tag(va, remap_tag);
+                    }
+                    va
                 };
                 (mapped_page, cur_prot, max_out)
             } else {
@@ -485,13 +502,14 @@ impl IokitMigServer {
                     req_cur_raw,
                     req_max_raw,
                 )?;
-                let mapped_page = target.vm.lock().map_mach_vm_anonymous_lazy(
+                let mapped_page = target.vm.lock().map_mach_vm_anonymous_lazy_tagged(
                     dst_page_hint,
                     anywhere,
                     overwrite,
                     span,
                     mask,
                     cur_prot,
+                    remap_tag,
                 )?;
                 (mapped_page, cur_prot, max_out)
             }
@@ -507,14 +525,21 @@ impl IokitMigServer {
                 req_cur_raw,
                 req_max_raw,
             )?;
-            let mapped_page = target.vm.lock().import_sparse_copy_snapshot(
-                dst_page_hint,
-                anywhere,
-                overwrite,
-                mask,
-                cur_prot,
-                snapshot,
-            )?;
+            let mapped_page = {
+                let mut tvm = target.vm.lock();
+                let va = tvm.import_sparse_copy_snapshot(
+                    dst_page_hint,
+                    anywhere,
+                    overwrite,
+                    mask,
+                    cur_prot,
+                    snapshot,
+                )?;
+                if remap_tag != 0 {
+                    tvm.set_vma_user_tag(va, remap_tag);
+                }
+                va
+            };
             (mapped_page, cur_prot, max_out)
         };
 

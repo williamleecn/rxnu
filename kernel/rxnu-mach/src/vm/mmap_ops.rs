@@ -152,6 +152,7 @@ impl TaskVmSpace {
                 unaligned_len: size_bytes,
                 prot,
                 is_jit: false,
+                user_tag: 0,
                 source,
             },
         );
@@ -189,6 +190,28 @@ impl TaskVmSpace {
         size_bytes: usize,
         align_mask: u64,
         prot: VmProt,
+    ) -> Result<u64, KernReturn> {
+        self.map_mach_vm_anonymous_lazy_tagged(
+            addr_hint,
+            anywhere,
+            fixed_overwrite,
+            size_bytes,
+            align_mask,
+            prot,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_mach_vm_anonymous_lazy_tagged(
+        &mut self,
+        addr_hint: u64,
+        anywhere: bool,
+        fixed_overwrite: bool,
+        size_bytes: usize,
+        align_mask: u64,
+        prot: VmProt,
+        user_tag: u8,
     ) -> Result<u64, KernReturn> {
         if size_bytes == 0 {
             return Err(KernReturn::InvalidArgument);
@@ -230,6 +253,7 @@ impl TaskVmSpace {
                 unaligned_len: size_bytes,
                 prot,
                 is_jit: false,
+                user_tag,
                 source: VmaSource::AnonymousZero,
             },
         );
@@ -258,6 +282,7 @@ impl TaskVmSpace {
                 unaligned_len: size_bytes,
                 prot,
                 is_jit,
+                user_tag: 0,
                 source: VmaSource::AnonymousZero,
             },
         );
@@ -317,6 +342,7 @@ impl TaskVmSpace {
                 unaligned_len: size_bytes,
                 prot,
                 is_jit: false,
+                user_tag: 0,
                 source: VmaSource::LazyFile {
                     source,
                     file_offset,

@@ -8,6 +8,14 @@
     "/private/var/root/.ssh": "0700",
     "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C": "0700",
     "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T": "0700",
+    "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/com.apple.WebKit.WebContent": "0700",
+    "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/com.apple.WebKit.WebContent": "0700",
+    "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/com.apple.WebKit.Networking": "0700",
+    "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/com.apple.WebKit.Networking": "0700",
+    "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/com.apple.WebKit.GPU": "0700",
+    "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/com.apple.WebKit.GPU": "0700",
+    "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/com.apple.RecoveryBrowser": "0700",
+    "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/com.apple.RecoveryBrowser": "0700",
     "/System/Library/xpc/launchd.plist": "0644",
     "/System/Library/xpc/extensions.plist": "0644",
     "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents/MacOS/KeyRecoveryAssistant": "0755",
@@ -87,7 +95,15 @@
       "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000",
       "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0",
       "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C",
-      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T"
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/com.apple.WebKit.WebContent",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/com.apple.WebKit.WebContent",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/com.apple.WebKit.Networking",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/com.apple.WebKit.Networking",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/com.apple.WebKit.GPU",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/com.apple.WebKit.GPU",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/com.apple.RecoveryBrowser",
+      "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/com.apple.RecoveryBrowser"
     ],
     "gui": [
       "/private/var/audit",
@@ -285,8 +301,7 @@
     ],
     "gui": [
       "/System/Installation/CDIS/mountrecursive",
-      "/System/Installation/CDIS/launchprogresswindow",
-      "/usr/bin/pmset"
+      "/System/Installation/CDIS/launchprogresswindow"
     ]
   }
 }

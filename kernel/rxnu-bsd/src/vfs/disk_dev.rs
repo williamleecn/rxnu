@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Stage M43 (`v7.3.0`), Stage M48 (`v8.3.0`), Stage M56 (`v10.1.0`) & Phase LIII (`M261`, `v52.0.0`) —
-//! `/dev/[r]disk*` Storage Nodes (`disk0*`, `disk1*`, `disk2*`, Data APFS `disk3*`, Boot APFS `disk4*`)
-//! with On-the-Fly IEEE CRC-32 Protective MBR + Primary/Backup GPT Envelope, Live SATA HFS+/APFS
-//! `PartitionSlice` Backing, VirtIO-Blk (`disk2`), and `DKIOC*` `ioctl` Support.
+//! Stage M43 (`v7.3.0`), Stage M48 (`v8.3.0`), Stage M56 (`v10.1.0`), Phase LIII (`M261`, `v52.0.0`) &
+//! Phase LVII (`M282a`, `v56.0.0`) — `/dev/[r]disk*` Storage Nodes (`disk0*`, `disk1*`, `disk2*`,
+//! Data APFS `disk3*`, Boot APFS `disk4*`, Dynamic `hdik` RAMDisks `disk5+`) with On-the-Fly IEEE
+//! CRC-32 Protective MBR + Primary/Backup GPT Envelope, Live SATA/RAM `PartitionView` Backing,
+//! VirtIO-Blk (`disk2`), and `DKIOC*` (`DKIOCEJECT`, `DKIOCUNMAP`) `ioctl` Support.
 
 use super::disk_consts::*;
 use crate::errno::{BsdResult, Errno};
@@ -139,6 +140,50 @@ struct DiskNodeSpec<'a> {
 }
 
 impl VirtualDiskDevice {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_node(
+        bsd_name: String,
+        dev_path: String,
+        unit: u32,
+        minor: u32,
+        is_char_raw: bool,
+        writable: bool,
+        is_virtual: bool,
+        block_size: u32,
+        block_count: u64,
+        base_bytes: u64,
+        backing: Arc<DiskBackingKind>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            bsd_name,
+            dev_path,
+            unit,
+            minor,
+            is_char_raw,
+            writable,
+            is_virtual,
+            block_size,
+            block_count,
+            base_bytes,
+            backing,
+        })
+    }
+
+    /// Returns `(Arc<dyn BlockDevice>, start_lba)` (`0` for `PartitionView` and payload-sliced devices).
+    pub fn backing_block_device_and_start_lba(&self) -> Option<(Arc<dyn BlockDevice>, u64)> {
+        match self.backing.as_ref() {
+            DiskBackingKind::PartitionView {
+                payload_dev: Some(dev),
+                ..
+            } => Some((Arc::clone(dev), 0)),
+            DiskBackingKind::WholeGptEnvelope {
+                payload_dev: Some(dev),
+                ..
+            } => Some((Arc::clone(dev), 0)),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn rdev(&self) -> u32 {
         (DISK_MAJOR_DARWIN << 24) | (self.minor & 0x00FF_FFFF)
@@ -173,7 +218,8 @@ impl VirtualDiskDevice {
                 }
             }
             DiskBackingKind::PartitionView { block_count, payload_dev: Some(dev), .. } => {
-                let limit = (*block_count).min(dev.total_sectors());
+                let sector_cap = (*block_count).max(self.total_bytes() / 512);
+                let limit = sector_cap.min(dev.total_sectors());
                 (lba < limit).then_some((dev, lba, limit - lba))
             }
             _ => None,
@@ -335,6 +381,62 @@ impl VirtualDiskDevice {
         Ok(())
     }
 
+    fn handle_unmap_ioctl(&self, proc: &BsdProcess, arg_uptr: u64) -> BsdResult<i64> {
+        if !self.writable {
+            return Err(Errno::Erofs);
+        }
+        if arg_uptr == 0 {
+            return Ok(0);
+        }
+        if !matches!(
+            self.backing.as_ref(),
+            DiskBackingKind::PartitionView { payload_dev: Some(_), .. }
+        ) {
+            return Ok(0);
+        }
+        let (extents_va, extents_cnt) = {
+            let mut vm = proc.task.vm.lock();
+            let hdr = vm
+                .read_user_bytes(arg_uptr, 16)
+                .map_err(Errno::from_kern_return)?;
+            let ptr = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+            let cnt = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+            (ptr, cnt)
+        };
+        if extents_cnt > 65_536 {
+            return Err(Errno::Einval);
+        }
+        if extents_va == 0 || extents_cnt == 0 {
+            return Ok(0);
+        }
+        let capped_cnt = (extents_cnt as usize).min(4096);
+        let raw_extents = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(extents_va, capped_cnt * 16)
+            .map_err(Errno::from_kern_return)?;
+        let cap = self.total_bytes();
+        let zeros = [0u8; 4096];
+        for i in 0..capped_cnt {
+            let base = i * 16;
+            let off = u64::from_le_bytes(raw_extents[base..base + 8].try_into().unwrap());
+            let len = u64::from_le_bytes(raw_extents[base + 8..base + 16].try_into().unwrap());
+            if off >= cap || len == 0 {
+                continue;
+            }
+            let mut rem = len.min(cap - off);
+            let mut cur = off;
+            while rem > 0 {
+                let step = (rem as usize).min(zeros.len());
+                let _ = self.write_bytes_at(cur, &zeros[..step])?;
+                cur += step as u64;
+                rem -= step as u64;
+            }
+        }
+        Ok(0)
+    }
+
     pub fn handle_ioctl(&self, proc: &BsdProcess, cmd: u64, arg_uptr: u64) -> BsdResult<i64> {
         let write_bytes = |bytes: &[u8]| -> BsdResult<i64> {
             if arg_uptr == 0 {
@@ -395,7 +497,14 @@ impl VirtualDiskDevice {
                 self.flush_backing()?;
                 Ok(0)
             }
-            DKIOCREQUESTIDLE | DKIOCUNMAP | DKIOCEJECT | DKIOCQUIESCE_NOOP => Ok(0),
+            DKIOCUNMAP => self.handle_unmap_ioctl(proc, arg_uptr),
+            DKIOCEJECT => {
+                if proc.vfs.is_dynamic_ramdisk_unit(self.unit) {
+                    super::hdix_ramdisk::eject_dynamic_ramdisk_in_vfs(&proc.vfs, self.unit)?;
+                }
+                Ok(0)
+            }
+            DKIOCREQUESTIDLE | DKIOCQUIESCE_NOOP => Ok(0),
             _ => Err(Errno::Enotty),
         }
     }
@@ -548,19 +657,19 @@ impl RamFs {
         for sp in specs {
             for is_raw in [false, true] {
                 let path = if is_raw { format!("/dev/r{}", sp.bsd) } else { format!("/dev/{}", sp.bsd) };
-                let dev = Arc::new(VirtualDiskDevice {
-                    bsd_name: String::from(sp.bsd),
-                    dev_path: path.clone(),
-                    unit: sp.unit,
-                    minor: sp.minor,
-                    is_char_raw: is_raw,
-                    writable: sp.writable,
-                    is_virtual: sp.is_virtual,
-                    block_size: sp.block_size,
-                    block_count: sp.block_count,
-                    base_bytes: sp.base_bytes,
-                    backing: Arc::clone(&sp.backing),
-                });
+                let dev = VirtualDiskDevice::new_node(
+                    String::from(sp.bsd),
+                    path.clone(),
+                    sp.unit,
+                    sp.minor,
+                    is_raw,
+                    sp.writable,
+                    sp.is_virtual,
+                    sp.block_size,
+                    sp.block_count,
+                    sp.base_bytes,
+                    Arc::clone(&sp.backing),
+                );
                 g.insert(path, VfsEntry::DiskDevice(dev));
             }
         }

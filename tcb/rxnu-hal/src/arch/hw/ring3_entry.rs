@@ -1,4 +1,4 @@
-//! `x86_64` FPU/SSE/AVX `FXSAVE64`/`FXRSTOR64`, `CPUID`, MSR/GS helpers, and re-entrant Ring 3 entry.
+//! `x86_64` FPU/SSE/AVX `XSAVE64`/`XRSTOR64` (+ `FXSAVE64`/`FXRSTOR64` fallback), `CPUID`, MSR/GS helpers, and re-entrant Ring 3 entry.
 
 use super::*;
 
@@ -28,6 +28,73 @@ pub unsafe fn hw_fxrstor64(src: &FxsaveArea) {
     }
 }
 
+/// Saves full `x87 + SSE (XMM0..15) + AVX (YMM0_H..15_H)` architectural state using 64-byte-aligned
+/// `xsave64` (`RFBM = 0x7`) when `CR4.OSXSAVE` & `XCR0 = 0x7` are active, pre-initializing the
+/// per-CPU scratch buffer so Intel XSAVE init-optimization (`XSTATE_BV[i] == 0`) never leaks stale bytes.
+#[inline]
+pub unsafe fn hw_xsave_simd(dst_fx: &mut FxsaveArea, dst_ymm: &mut AvxYmmHiArea) {
+    if XSAVE_AVX_ACTIVE.load(Ordering::Acquire) {
+        let prev_rf: u64;
+        asm!("pushfq; pop {}; cli", out(reg) prev_rf, options(nomem));
+        let cpu = current_cpu_slot();
+        let sc = &mut PER_CPU_ALIGNED_XSAVE_SCRATCH[cpu];
+        sc.fx = FxsaveArea::new_default().0;
+        sc.xhdr = [0u8; 64];
+        sc.ymm_hi = [0u8; 256];
+        let sc_ptr = sc as *mut AlignedXsave64Scratch as *mut u8;
+        asm!(
+            "xsave64 [{}]",
+            in(reg) sc_ptr,
+            in("eax") 0x7u32,
+            in("edx") 0u32,
+            options(nostack, preserves_flags),
+        );
+        dst_fx.0 = sc.fx;
+        if (sc.xhdr[0] & 0x4) != 0 {
+            dst_ymm.0 = sc.ymm_hi;
+        } else {
+            dst_ymm.0 = [0u8; 256];
+        }
+        if (prev_rf & (1 << 9)) != 0 {
+            asm!("sti", options(nomem, nostack));
+        }
+    } else {
+        hw_fxsave64(dst_fx);
+        *dst_ymm = AvxYmmHiArea::ZERO;
+    }
+}
+
+/// Restores full `x87 + SSE (XMM0..15) + AVX (YMM0_H..15_H)` architectural state using 64-byte-aligned
+/// `xrstor64` (`RFBM = 0x7`, `XSTATE_BV = 0x7`, `XCOMP_BV = 0`, masked `MXCSR`) when `XCR0 = 0x7` is active.
+#[inline]
+pub unsafe fn hw_xrstor_simd(src_fx: &FxsaveArea, src_ymm: &AvxYmmHiArea) {
+    if XSAVE_AVX_ACTIVE.load(Ordering::Acquire) {
+        let prev_rf: u64;
+        asm!("pushfq; pop {}; cli", out(reg) prev_rf, options(nomem));
+        let cpu = current_cpu_slot();
+        let sc = &mut PER_CPU_ALIGNED_XSAVE_SCRATCH[cpu];
+        sc.fx = src_fx.0;
+        sc.fx[26] = 0;
+        sc.fx[27] = 0;
+        sc.xhdr = [0u8; 64];
+        sc.xhdr[0] = 0x7;
+        sc.ymm_hi = src_ymm.0;
+        let sc_ptr = sc as *const AlignedXsave64Scratch as *const u8;
+        asm!(
+            "xrstor64 [{}]",
+            in(reg) sc_ptr,
+            in("eax") 0x7u32,
+            in("edx") 0u32,
+            options(nostack, preserves_flags),
+        );
+        if (prev_rf & (1 << 9)) != 0 {
+            asm!("sti", options(nomem, nostack));
+        }
+    } else {
+        hw_fxrstor64(src_fx);
+    }
+}
+
 pub unsafe fn enable_cpu_simd_and_fpu() {
     let mut cr0: u64;
     asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
@@ -44,7 +111,7 @@ pub unsafe fn enable_cpu_simd_and_fpu() {
     asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
     cr4 |= (1u64 << 9) | (1u64 << 10); // Set CR4.OSFXSR | CR4.OSXMMEXCPT
     if has_xsave {
-        cr4 |= 1u64 << 18; // Set CR4.OSXSAVE for AVX/AVX2 (`x86-64-v3` macOS 15.2 frameworks)
+        cr4 |= 1u64 << 18; // Set CR4.OSXSAVE for AVX/AVX2 (`x86-64-v3` Darwin 25 frameworks & Go 1.23)
     }
     asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
 
@@ -58,10 +125,14 @@ pub unsafe fn enable_cpu_simd_and_fpu() {
             options(nomem, nostack)
         );
     }
+    XSAVE_AVX_ACTIVE.store(has_xsave && has_avx, Ordering::Release);
 
     asm!("fninit", options(nomem, nostack));
     let mxcsr: u32 = DEFAULT_SSE_MXCSR;
     asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, preserves_flags));
+    let clean_fx = FxsaveArea::new_default();
+    let clean_ymm = AvxYmmHiArea::ZERO;
+    hw_xrstor_simd(&clean_fx, &clean_ymm);
 }
 
 #[inline]
@@ -119,6 +190,14 @@ pub unsafe fn get_current_syscall_fxsave() -> FxsaveArea {
     PER_CPU_FXSAVE_SLOTS[cpu][slot]
 }
 
+#[inline]
+pub unsafe fn get_current_syscall_ymm_hi() -> AvxYmmHiArea {
+    let cpu = current_cpu_slot();
+    let slot = PER_CPU_NEST_DEPTH[cpu]
+        .saturating_sub(1)
+        .min(MAX_RING3_NESTING - 1);
+    PER_CPU_YMM_HI_SLOTS[cpu][slot]
+}
 
 #[unsafe(naked)]
 unsafe extern "sysv64" fn enter_ring3_raw(
@@ -212,8 +291,10 @@ pub unsafe fn enter_forked_ring3_reentrant(
     let prev_kernel_gs_base = rdmsr(0xC000_0102);
     let prev_cr3 = active_cr3();
     let prev_slot_fx = PER_CPU_FXSAVE_SLOTS[cpu][depth];
+    let prev_slot_ymm = PER_CPU_YMM_HI_SLOTS[cpu][depth];
     let mut prev_live_fx = FxsaveArea::new_default();
-    hw_fxsave64(&mut prev_live_fx);
+    let mut prev_live_ymm = AvxYmmHiArea::ZERO;
+    hw_xsave_simd(&mut prev_live_fx, &mut prev_live_ymm);
 
     PER_CPU_NEST_DEPTH[cpu] = depth + 1;
     let child_krsp = ring0_stack_top(cpu, depth);
@@ -228,7 +309,7 @@ pub unsafe fn enter_forked_ring3_reentrant(
     if ctx.cr3_phys != 0 {
         switch_cr3(ctx.cr3_phys);
     }
-    hw_fxrstor64(&ctx.fxsave);
+    hw_xrstor_simd(&ctx.fxsave, &ctx.ymm_hi);
 
     let buf = core::ptr::addr_of_mut!(PER_CPU_GS_SCRATCH[cpu].switch_iret_buf) as *mut u64;
     buf.add(0).write(ctx.r15);
@@ -258,7 +339,8 @@ pub unsafe fn enter_forked_ring3_reentrant(
     switch_cr3(prev_cr3);
     PER_CPU_NEST_DEPTH[cpu] = depth;
     PER_CPU_FXSAVE_SLOTS[cpu][depth] = prev_slot_fx;
-    hw_fxrstor64(&prev_live_fx);
+    PER_CPU_YMM_HI_SLOTS[cpu][depth] = prev_slot_ymm;
+    hw_xrstor_simd(&prev_live_fx, &prev_live_ymm);
     PER_CPU_GS_SCRATCH[cpu].kernel_rsp = prev_krsp;
     PER_CPU_GS_SCRATCH[cpu].user_rsp = prev_ursp;
     PER_CPU_GS_SCRATCH[cpu].ring0_saved_rsp = prev_saved_r0_rsp;
@@ -300,8 +382,10 @@ pub unsafe fn enter_ring3_reentrant(
     let prev_kernel_gs_base = rdmsr(0xC000_0102);
     let prev_cr3 = active_cr3();
     let prev_slot_fx = PER_CPU_FXSAVE_SLOTS[cpu][depth];
+    let prev_slot_ymm = PER_CPU_YMM_HI_SLOTS[cpu][depth];
     let mut prev_live_fx = FxsaveArea::new_default();
-    hw_fxsave64(&mut prev_live_fx);
+    let mut prev_live_ymm = AvxYmmHiArea::ZERO;
+    hw_xsave_simd(&mut prev_live_fx, &mut prev_live_ymm);
 
     PER_CPU_NEST_DEPTH[cpu] = depth + 1;
     let child_krsp = ring0_stack_top(cpu, depth);
@@ -317,7 +401,8 @@ pub unsafe fn enter_ring3_reentrant(
         switch_cr3(cr3_phys);
     }
     let clean_fx = FxsaveArea::new_default();
-    hw_fxrstor64(&clean_fx);
+    let clean_ymm = AvxYmmHiArea::ZERO;
+    hw_xrstor_simd(&clean_fx, &clean_ymm);
 
     let rflags = if enable_interrupts { 0x202 } else { 0x002 };
     let exit_code = enter_ring3_raw(user_rip, user_rsp, arg0_rdi, arg1_rsi, arg2_rdx, rflags);
@@ -326,7 +411,8 @@ pub unsafe fn enter_ring3_reentrant(
     switch_cr3(prev_cr3);
     PER_CPU_NEST_DEPTH[cpu] = depth;
     PER_CPU_FXSAVE_SLOTS[cpu][depth] = prev_slot_fx;
-    hw_fxrstor64(&prev_live_fx);
+    PER_CPU_YMM_HI_SLOTS[cpu][depth] = prev_slot_ymm;
+    hw_xrstor_simd(&prev_live_fx, &prev_live_ymm);
     PER_CPU_GS_SCRATCH[cpu].kernel_rsp = prev_krsp;
     PER_CPU_GS_SCRATCH[cpu].user_rsp = prev_ursp;
     PER_CPU_GS_SCRATCH[cpu].ring0_saved_rsp = prev_saved_r0_rsp;
@@ -370,5 +456,20 @@ pub(super) unsafe fn save_current_cpu_syscall_fx() {
     let slot = PER_CPU_NEST_DEPTH[cpu]
         .saturating_sub(1)
         .min(MAX_RING3_NESTING - 1);
-    hw_fxsave64(&mut PER_CPU_FXSAVE_SLOTS[cpu][slot]);
+    hw_xsave_simd(
+        &mut PER_CPU_FXSAVE_SLOTS[cpu][slot],
+        &mut PER_CPU_YMM_HI_SLOTS[cpu][slot],
+    );
+}
+
+#[inline]
+pub(super) unsafe fn restore_current_cpu_syscall_fx() {
+    let cpu = current_cpu_slot();
+    let slot = PER_CPU_NEST_DEPTH[cpu]
+        .saturating_sub(1)
+        .min(MAX_RING3_NESTING - 1);
+    hw_xrstor_simd(
+        &PER_CPU_FXSAVE_SLOTS[cpu][slot],
+        &PER_CPU_YMM_HI_SLOTS[cpu][slot],
+    );
 }

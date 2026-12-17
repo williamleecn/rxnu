@@ -1,6 +1,6 @@
 //! `x86_64` Per-CPU GDT, 64-bit TSS, IDT exception & hardware interrupt gates (`LAPIC Timer 0x20`,
-//! `PCIe MSI 0x30`, `SMP IPI 0x41..0x44`), x87/SSE/SIMD `CR0`/`CR4` + 512-byte `FXSAVE64`/`FXRSTOR64`
-//! symmetric multi-core Ring 3 context switch (`CR3` + GPRs + `%gs` TLS + `XMM0..XMM15`),
+//! `PCIe MSI 0x30`, `SMP IPI 0x41..0x44`), x87/SSE/AVX `CR0`/`CR4`/`XCR0` + `XSAVE64`/`XRSTOR64`
+//! symmetric multi-core Ring 3 context switch (`CR3` + GPRs + `%gs` TLS + `YMM0..YMM15`),
 //! XNU `SIDT` `_os_cpu_number()` ABI, re-entrant `SYSCALL`/`SYSRETQ` sessions (with CVE-2012-0217
 //! canonical `SYSRETQ` fallback & mandatory Ring 3 `CS`/`SS`/`RFLAGS` sanitization), recoverable
 //! user-mode CPU exceptions (`#DE`/`#UD`/`#GP`/`#PF`/`#MF`/`#XM`), and BSD `RFLAGS.CF` error ABI.
@@ -69,7 +69,7 @@ pub fn wait_for_interrupt_once() {
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
 mod hw {
     use super::{
-        is_safe_sysret_rip_rsp, CpuSimdCapabilities, FxsaveArea, PreemptDecision,
+        is_safe_sysret_rip_rsp, AvxYmmHiArea, CpuSimdCapabilities, FxsaveArea, PreemptDecision,
         SavedRing3Context, SyscallAction, SyscallFrame, UserExceptionAction, DEFAULT_SSE_MXCSR,
         PAGE_FAULT_HANDLER, PREEMPT_TIMER_HANDLER, SYSCALL_HANDLER, USER_EXCEPTION_HANDLER,
     };
@@ -88,6 +88,7 @@ mod hw {
         MAX_SMP_CPUS,
     };
     use core::arch::{asm, naked_asm};
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     const KERNEL_CS: u16 = 0x08;
     const KERNEL_DS: u16 = 0x10;
@@ -128,6 +129,23 @@ mod hw {
     #[derive(Clone, Copy)]
     struct AlignedStack128K([u8; 131072]);
 
+    /// 64-byte-aligned 832-byte `XSAVE64` / `XRSTOR64` standard layout (`512B Legacy + 64B Header + 256B YMM_Hi128`).
+    #[repr(C, align(64))]
+    #[derive(Clone, Copy)]
+    struct AlignedXsave64Scratch {
+        fx: [u8; 512],
+        xhdr: [u8; 64],
+        ymm_hi: [u8; 256],
+    }
+
+    impl AlignedXsave64Scratch {
+        const ZERO: Self = Self {
+            fx: FxsaveArea::new_default().0,
+            xhdr: [0u8; 64],
+            ymm_hi: [0u8; 256],
+        };
+    }
+
     const BASE_GDT_TEMPLATE: [u64; 8] = [
         0x0000_0000_0000_0000,
         0x00AF_9A00_0000_FFFF,
@@ -145,8 +163,13 @@ mod hw {
         [[AlignedStack128K([0; 131072]); MAX_RING3_NESTING]; MAX_SMP_CPUS];
     static mut PER_CPU_FXSAVE_SLOTS: [[FxsaveArea; MAX_RING3_NESTING]; MAX_SMP_CPUS] =
         [[FxsaveArea::new_default(); MAX_RING3_NESTING]; MAX_SMP_CPUS];
+    static mut PER_CPU_YMM_HI_SLOTS: [[AvxYmmHiArea; MAX_RING3_NESTING]; MAX_SMP_CPUS] =
+        [[AvxYmmHiArea::ZERO; MAX_RING3_NESTING]; MAX_SMP_CPUS];
     static mut PER_CPU_ALIGNED_FX_SCRATCH: [FxsaveArea; MAX_SMP_CPUS] =
         [FxsaveArea::new_default(); MAX_SMP_CPUS];
+    static mut PER_CPU_ALIGNED_XSAVE_SCRATCH: [AlignedXsave64Scratch; MAX_SMP_CPUS] =
+        [AlignedXsave64Scratch::ZERO; MAX_SMP_CPUS];
+    static XSAVE_AVX_ACTIVE: AtomicBool = AtomicBool::new(false);
     static mut PER_CPU_NEST_DEPTH: [usize; MAX_SMP_CPUS] = [0; MAX_SMP_CPUS];
     static mut PER_CPU_TSS: [Tss64; MAX_SMP_CPUS] = [Tss64::EMPTY; MAX_SMP_CPUS];
     static mut PER_CPU_GDT: [[u64; 8]; MAX_SMP_CPUS] = [BASE_GDT_TEMPLATE; MAX_SMP_CPUS];
@@ -202,7 +225,6 @@ mod hw {
     }
 
     static mut IDT: [IdtEntry; 257] = [IdtEntry::MISSING; 257];
-
 
     #[repr(C)]
     pub(super) struct TrapFrame {
@@ -353,7 +375,6 @@ mod hw {
 
         init_per_cpu_gdt_tss_and_syscall_msrs(0);
     }
-
 }
 
 pub(crate) fn init_arch() {
@@ -409,6 +430,18 @@ pub fn current_syscall_fxsave() -> FxsaveArea {
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     {
         FxsaveArea::new_default()
+    }
+}
+
+#[cfg(not(feature = "rkext-guest"))]
+pub fn current_syscall_ymm_hi() -> AvxYmmHiArea {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    unsafe {
+        hw::get_current_syscall_ymm_hi()
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        AvxYmmHiArea::ZERO
     }
 }
 

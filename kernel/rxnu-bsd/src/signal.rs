@@ -4,7 +4,7 @@
 //! and 16-byte-aligned 688-byte `UContextWire` (`176B GPR/mask + 512B FXSAVE64`).
 
 use crate::errno::{BsdResult, Errno};
-use rxnu_hal::arch::{FxsaveArea, SavedRing3Context};
+use rxnu_hal::arch::{AvxYmmHiArea, FxsaveArea, SavedRing3Context};
 
 pub const SIGHUP: u32 = 1;
 pub const SIGINT: u32 = 2;
@@ -177,6 +177,7 @@ impl UContextWire {
             cr3_phys,
             user_gs_base,
             fxsave,
+            ymm_hi: AvxYmmHiArea::ZERO,
         }
         .sanitized_for_ring3();
         Ok(Self {

@@ -1,4 +1,4 @@
-//! Stage M45..M49 (`v8.4.0`) — 100% `#![forbid(unsafe_code)]` PCIe `virtio-gpu-pci` (`1af4:1050`)
+//! Stage M45..M57 (`v8.4.0 -> v56.0.0`) — 100% `#![forbid(unsafe_code)]` PCIe `virtio-gpu-pci` (`1af4:1050`)
 //! VirtIO 1.0 Modern `controlq` (Queue #0) + `cursorq` (Queue #1) over Intel VT-d IOVA DMA,
 //! Hardware `64x64` BGRA Arrow Cursor, & Tear-Free Double-Buffered Damage-Rect `IOSurface` Compositor!
 
@@ -25,6 +25,12 @@ use rxnu_hal::iommu::VtdDomain;
 use rxnu_hal::mm::{PhysFrame, PAGE_SIZE};
 use rxnu_hal::sync::{IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
+
+const VIRTIO_RING_POLL_SPINS: usize = if cfg!(all(target_arch = "x86_64", target_os = "none")) {
+    400_000
+} else {
+    50_000_000
+};
 
 pub(crate) struct VirtioGpuHwState {
     pub(crate) notify_bar_mmio: Revocable<IoMem>,
@@ -181,7 +187,6 @@ impl VirtioGpuController {
             return Err(KernReturn::IoBadArgument);
         }
 
-        // Write command payload across 1..N chained 4 KiB outgoing descriptors (`out_sg`)
         for desc_idx in 0..num_out_descs {
             let start = desc_idx * PAGE_SIZE;
             let end = (start + PAGE_SIZE).min(cmd_bytes.len());
@@ -224,7 +229,6 @@ impl VirtioGpuController {
             z_off += 1;
         }
 
-        // Final descriptor: device-writable response buffer (`VRING_DESC_F_WRITE`)
         let resp_desc_off = num_out_descs * 16;
         st.ctrl_ring_io
             .write_u64(resp_desc_off, st.resp_dma_addr)
@@ -258,7 +262,7 @@ impl VirtioGpuController {
                 .map_err(|_| KernReturn::Failure)?;
         }
 
-        for _ in 0..400_000 {
+        for _ in 0..VIRTIO_RING_POLL_SPINS {
             let used_idx = st
                 .ctrl_ring_io
                 .read_u16(0x802)
@@ -339,7 +343,7 @@ impl VirtioGpuController {
                 .map_err(|_| KernReturn::Failure)?;
         }
 
-        for _ in 0..400_000 {
+        for _ in 0..VIRTIO_RING_POLL_SPINS {
             let used_idx = st
                 .cursor_ring_io
                 .read_u16(0x802)
@@ -372,11 +376,13 @@ impl VirtioGpuController {
 
         let slot_window = ((resource_id as u64 - 1) & 0x1F) * 0x0100_0000;
         let base_iova = VIRTIO_GPU_SURFACE_IOVA_BASE + slot_window;
-        for (idx, &pa) in phys_pages.iter().enumerate() {
-            let page_iova = base_iova + (idx as u64) * (PAGE_SIZE as u64);
-            st.vtd_domain
-                .map_iova_4k(page_iova, pa & !0xFFFu64, true, false)
-                .map_err(|_| KernReturn::Failure)?;
+        if cfg!(all(target_arch = "x86_64", target_os = "none")) || st.use_vtd_iova {
+            for (idx, &pa) in phys_pages.iter().enumerate() {
+                let page_iova = base_iova + (idx as u64) * (PAGE_SIZE as u64);
+                st.vtd_domain
+                    .map_iova_4k(page_iova, pa & !0xFFFu64, true, false)
+                    .map_err(|_| KernReturn::Failure)?;
+            }
         }
 
         let sg_entries: Vec<(u64, u32)> = if st.use_vtd_iova {
@@ -428,11 +434,11 @@ impl VirtioGpuController {
         Self::ensure_iosurface_resource_locked(&mut st, resource_id, pitch_pixels, height, phys_pages)?;
 
         let prev_active = st.active_resource_id;
-        let scanout_cmd = encode_set_scanout(0, resource_id, 0, 0, width, height);
-        Self::submit_expect_ok_nodata_locked(&mut st, &scanout_cmd)?;
-
         let transfer_cmd = encode_transfer_to_host_2d(resource_id, 0, 0, 0, width, height);
         Self::submit_expect_ok_nodata_locked(&mut st, &transfer_cmd)?;
+
+        let scanout_cmd = encode_set_scanout(0, resource_id, 0, 0, width, height);
+        Self::submit_expect_ok_nodata_locked(&mut st, &scanout_cmd)?;
 
         let flush_cmd = encode_resource_flush(resource_id, 0, 0, width, height);
         Self::submit_expect_ok_nodata_locked(&mut st, &flush_cmd)?;
@@ -507,7 +513,8 @@ impl VirtioGpuController {
     }
 
     /// Batches multiple disjoint damage rectangles `(rx, ry, rw, rh)` for `surface_id` under a
-    /// single `state` lock acquisition (e.g. old and new cursor bounds across distant scanlines).
+    /// single `state` lock acquisition, transferring all dirty regions via `TRANSFER_TO_HOST_2D`
+    /// **before** any `SET_SCANOUT(0, resource_id, ...)` switch, followed by `RESOURCE_FLUSH`.
     #[allow(clippy::too_many_arguments)]
     pub fn present_iosurface_damage_rects(
         &self,
@@ -521,6 +528,18 @@ impl VirtioGpuController {
         if width == 0 || height == 0 || phys_pages.is_empty() || rects.is_empty() {
             return Err(KernReturn::IoBadArgument);
         }
+        let mut clipped: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
+        for &(rx, ry, rw, rh) in rects {
+            if rx >= width || ry >= height || rw == 0 || rh == 0 {
+                continue;
+            }
+            clipped.push((rx, ry, rw.min(width - rx), rh.min(height - ry)));
+        }
+        if clipped.is_empty() {
+            let st = self.state.lock();
+            return Ok((st.damage_rect_flushes, st.page_flips));
+        }
+
         let pitch_pixels = (stride_bytes / 4).max(width);
         let resource_id = surface_id.max(1);
 
@@ -532,6 +551,13 @@ impl VirtioGpuController {
             height,
             phys_pages,
         )?;
+
+        for &(rx, ry, eff_w, eff_h) in &clipped {
+            let byte_off = compute_damage_rect_byte_offset(stride_bytes, rx, ry);
+            let transfer_cmd =
+                encode_transfer_to_host_2d(resource_id, byte_off, rx, ry, eff_w, eff_h);
+            Self::submit_expect_ok_nodata_locked(&mut st, &transfer_cmd)?;
+        }
 
         if st.active_resource_id != resource_id {
             let prev = st.active_resource_id;
@@ -545,25 +571,12 @@ impl VirtioGpuController {
             st.active_resource_id = resource_id;
         }
 
-        let mut flushed_any = false;
-        for &(rx, ry, rw, rh) in rects {
-            if rx >= width || ry >= height || rw == 0 || rh == 0 {
-                continue;
-            }
-            let eff_w = rw.min(width - rx);
-            let eff_h = rh.min(height - ry);
-            let byte_off = compute_damage_rect_byte_offset(stride_bytes, rx, ry);
-            let transfer_cmd =
-                encode_transfer_to_host_2d(resource_id, byte_off, rx, ry, eff_w, eff_h);
-            Self::submit_expect_ok_nodata_locked(&mut st, &transfer_cmd)?;
+        for &(rx, ry, eff_w, eff_h) in &clipped {
             let flush_cmd = encode_resource_flush(resource_id, rx, ry, eff_w, eff_h);
             Self::submit_expect_ok_nodata_locked(&mut st, &flush_cmd)?;
-            flushed_any = true;
         }
-        if flushed_any {
-            st.scanout_flushes += 1;
-            st.damage_rect_flushes += 1;
-        }
+        st.scanout_flushes += 1;
+        st.damage_rect_flushes += 1;
         Ok((st.damage_rect_flushes, st.page_flips))
     }
 
@@ -712,6 +725,9 @@ impl VirtioGpuController {
     pub fn unref_resource(&self, resource_id: u32) {
         let mut st = self.state.lock();
         if st.registered_resources.remove(&resource_id).is_some() {
+            if st.backbuffer_resource_id == resource_id {
+                st.backbuffer_resource_id = 0;
+            }
             let cmd = encode_resource_unref(resource_id);
             let _ = Self::submit_expect_ok_nodata_locked(&mut st, &cmd);
         }
