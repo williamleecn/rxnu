@@ -9,5 +9,7 @@ UseDNS no
 PermitRootLogin yes
 PasswordAuthentication yes
 PermitEmptyPasswords yes
+KbdInteractiveAuthentication no
 StrictModes no
 PidFile /private/var/run/sshd.pid
+SetEnv PATH=/usr/local/homebrew/bin:/usr/local/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin

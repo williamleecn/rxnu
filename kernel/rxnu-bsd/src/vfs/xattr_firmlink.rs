@@ -165,21 +165,85 @@ impl RamFs {
         String::from(path)
     }
 
+    #[inline]
+    pub(crate) fn current_vfs_mtime_ns(&self) -> (i64, i64) {
+        let (sec, nsec) = rxnu_hal::time::wall_clock_unix_ns();
+        let raw_total = (sec.max(0) as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec.clamp(0, 999_999_999) as u64);
+        let total = loop {
+            let prev = self.last_mtime_ns.load(Ordering::Relaxed);
+            let next = if raw_total > prev {
+                raw_total
+            } else {
+                prev.saturating_add(1)
+            };
+            if self
+                .last_mtime_ns
+                .compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                break next;
+            }
+        };
+        ((total / 1_000_000_000) as i64, (total % 1_000_000_000) as i64)
+    }
+
+    #[inline]
+    pub(super) fn touch_mtime_now(&self, norm_path: &str) {
+        let ts = self.current_vfs_mtime_ns();
+        self.mtime_overrides
+            .lock()
+            .insert(String::from(norm_path), ts);
+    }
+
+    #[inline]
+    pub(super) fn touch_parent_mtime_now(&self, norm_path: &str) {
+        let parent = match norm_path.rfind('/') {
+            Some(0) | None => "/",
+            Some(idx) => &norm_path[..idx],
+        };
+        self.touch_mtime_now(parent);
+    }
+
+    #[inline]
+    pub(super) fn remove_mtime_override(&self, norm_path: &str) {
+        self.mtime_overrides.lock().remove(norm_path);
+    }
+
     pub fn set_path_mtime(&self, raw_path: &str, mtime_sec: i64, follow_leaf: bool) -> BsdResult<()> {
+        self.set_path_mtime_ns(raw_path, mtime_sec, 0, follow_leaf)
+    }
+
+    pub fn set_path_mtime_ns(
+        &self,
+        raw_path: &str,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+        follow_leaf: bool,
+    ) -> BsdResult<()> {
         let resolved = self.resolve_path_with_symlinks(raw_path, follow_leaf)?;
         let folded = self.fold_firmlink_path(&resolved);
         let _ = self.stat_path_ex(&folded, false)?;
-        self.mtime_overrides.lock().insert(folded.clone(), mtime_sec);
+        let clamped_ns = mtime_nsec.clamp(0, 999_999_999);
+        self.mtime_overrides
+            .lock()
+            .insert(folded.clone(), (mtime_sec, clamped_ns));
         self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
         Ok(())
     }
 
-    pub(super) fn effective_mtime(&self, folded_path: &str, default_mtime: i64) -> i64 {
+    pub(super) fn effective_mtime_ns(
+        &self,
+        folded_path: &str,
+        default_sec: i64,
+        default_nsec: i64,
+    ) -> (i64, i64) {
         self.mtime_overrides
             .lock()
             .get(folded_path)
             .copied()
-            .unwrap_or(default_mtime)
+            .unwrap_or((default_sec, default_nsec))
     }
 
     pub fn get_xattr(&self, raw_path: &str, attr_name: &str, options: i32) -> BsdResult<Vec<u8>> {

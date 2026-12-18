@@ -320,6 +320,7 @@ pub struct VfsStatInfo {
     pub ino: u64,
     pub size: u64,
     pub mtime_sec: i64,
+    pub mtime_nsec: i64,
 }
 
 pub fn normalize_vfs_path(path: &str) -> BsdResult<String> {

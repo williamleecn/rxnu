@@ -322,6 +322,7 @@ impl FdTable {
                 };
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
+                self.vfs.touch_mtime_now(path);
                 if let Some(ref b) = snap {
                     if need_fat {
                         self.vfs.persist_fat32_file_if_mounted(path, b)?;

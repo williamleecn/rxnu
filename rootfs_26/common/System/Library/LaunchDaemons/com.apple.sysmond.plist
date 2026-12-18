@@ -11,6 +11,7 @@
     <key>MachServices</key>
     <dict>
         <key>com.apple.sysmond</key><true/>
+        <key>com.apple.InstallerProgress</key><true/>
     </dict>
 </dict>
 </plist>

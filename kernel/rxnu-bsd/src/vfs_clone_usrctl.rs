@@ -201,7 +201,7 @@ impl VfsCloneUsrctlSubsystem {
         }
 
         if let Ok(st) = proc.vfs.stat_path_ex(src_path, follow_src) {
-            let _ = proc.vfs.set_path_mtime(dst_path, st.mtime_sec, false);
+            let _ = proc.vfs.set_path_mtime_ns(dst_path, st.mtime_sec, st.mtime_nsec, false);
         }
 
         self.index_vfs_path(proc, src_path, follow_src);

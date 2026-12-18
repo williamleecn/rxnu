@@ -49,7 +49,12 @@ impl XnuSyscallRouter {
                 let leaf = comm_s.rsplit('/').next().unwrap_or(comm_s.as_str());
                 let base_comm = leaf.split_whitespace().next().unwrap_or(leaf);
                 let explicit_reboot_cli = matches!(base_comm, "reboot" | "halt" | "shutdown");
-                if crate::rootfs_overlay::is_gui_overlay_active() && !quick && !explicit_reboot_cli
+                let launchd_quiesced =
+                    proc.pid == 1 && proc.vfs.os_reason.is_launchd_fast_logout();
+                if crate::rootfs_overlay::is_gui_overlay_active()
+                    && !quick
+                    && !explicit_reboot_cli
+                    && !launchd_quiesced
                 {
                     rxnu_hal::kprintln!(
                         "[pid {}: {}] fenced unsolicited GUI SYS_REBOOT(howto=0x{:x})",

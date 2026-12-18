@@ -231,6 +231,8 @@ impl RamFs {
             },
         );
         drop(g);
+        self.touch_mtime_now(&norm);
+        self.touch_parent_mtime_now(&norm);
         crate::dylib_cache::invalidate_cached_hfs_path(&norm);
         self.persist_apfs_rw_symlink_if_mounted(&norm, target)?;
         self.emit_vfs_mutation_event(&norm, NOTE_WRITE, NOTE_WRITE, Some(FSE_CREATE_FILE));
@@ -283,6 +285,10 @@ impl RamFs {
             None
         };
         drop(g);
+        if let Some(src_ts) = self.mtime_overrides.lock().get(&src_norm).copied() {
+            self.mtime_overrides.lock().insert(dst_norm.clone(), src_ts);
+        }
+        self.touch_parent_mtime_now(&dst_norm);
         crate::dylib_cache::invalidate_cached_hfs_path(&dst_norm);
         if let Some(ref b) = snap {
             let _ = self.persist_apfs_rw_hardlink_if_mounted(&src_norm, &dst_norm, mode, b);
@@ -340,6 +346,10 @@ impl RamFs {
         } else {
             None
         };
+        self.touch_mtime_now(&norm);
+        if !existed {
+            self.touch_parent_mtime_now(&norm);
+        }
         crate::dylib_cache::invalidate_cached_hfs_path(&norm);
         self.ubc.invalidate_file(&norm);
         if let Some(ref b) = snapshot {
@@ -414,6 +424,8 @@ impl RamFs {
         self.hfs_whiteouts.lock().remove(&norm);
         g.insert(norm.clone(), VfsEntry::Directory(norm.clone()));
         drop(g);
+        self.touch_mtime_now(&norm);
+        self.touch_parent_mtime_now(&norm);
         self.persist_fat32_mkdir_if_mounted(&norm)?;
         self.persist_apfs_rw_mkdir_if_mounted(&norm)?;
         self.emit_vfs_mutation_event(&norm, 0, NOTE_WRITE | NOTE_LINK, Some(FSE_CREATE_DIR));
@@ -428,6 +440,8 @@ impl RamFs {
                 let cid = cache_id.load(Ordering::Acquire);
                 g.remove(&norm);
                 drop(g);
+                self.remove_mtime_override(&norm);
+                self.touch_parent_mtime_now(&norm);
                 crate::dylib_cache::invalidate_cached_hfs_path(&norm);
                 invalidate_global_page_cache_file(cid);
                 self.ubc.invalidate_file(&norm);
@@ -444,6 +458,8 @@ impl RamFs {
             Some(VfsEntry::StreamingApfsFile { .. }) | Some(VfsEntry::Symlink { .. }) => {
                 g.remove(&norm);
                 drop(g);
+                self.remove_mtime_override(&norm);
+                self.touch_parent_mtime_now(&norm);
                 crate::dylib_cache::invalidate_cached_hfs_path(&norm);
                 self.ubc.invalidate_file(&norm);
                 let _ = self.persist_apfs_rw_unlink_if_mounted(&norm);
@@ -461,6 +477,8 @@ impl RamFs {
                 drop(g);
                 if self.lookup_hfs_fallback(&norm).is_some() {
                     self.hfs_whiteouts.lock().insert(norm.clone());
+                    self.remove_mtime_override(&norm);
+                    self.touch_parent_mtime_now(&norm);
                     crate::dylib_cache::invalidate_cached_hfs_path(&norm);
                     self.ubc.invalidate_file(&norm);
                     self.emit_vfs_mutation_event(
@@ -494,6 +512,8 @@ impl RamFs {
         }
         g.remove(&norm);
         drop(g);
+        self.remove_mtime_override(&norm);
+        self.touch_parent_mtime_now(&norm);
         let _ = self.persist_fat32_rmdir_if_mounted(&norm);
         let _ = self.persist_apfs_rw_rmdir_if_mounted(&norm);
         self.emit_vfs_mutation_event(

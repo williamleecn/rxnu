@@ -93,9 +93,10 @@ impl AttrRecordBuilder {
     }
 
     #[inline]
-    fn push_timespec64(&mut self, group: usize, bit: u32, sec: i64) {
+    fn push_timespec64(&mut self, group: usize, bit: u32, sec: i64, nsec: i64) {
         self.fixed.extend_from_slice(&sec.to_le_bytes());
-        self.fixed.extend_from_slice(&0i64.to_le_bytes());
+        self.fixed
+            .extend_from_slice(&nsec.clamp(0, 999_999_999).to_le_bytes());
         self.actual[group] |= bit;
     }
 
@@ -293,7 +294,8 @@ impl RamFs {
         let vol = alp.volattr;
         let vol_name = volume_display_name(mnt);
         let vtag = fstype_to_vtag(mnt.fstype_id);
-        let mtime = root_st.mtime_sec as i64;
+        let mtime = root_st.mtime_sec;
+        let mtime_ns = root_st.mtime_nsec;
 
         // Exact XNU `getvolattrlist` common attribute order (`xnu/bsd/vfs/vfs_attrlist.c`):
         // `ATTR_CMN_ERROR` is omitted when `error == 0`.
@@ -319,19 +321,19 @@ impl RamFs {
             b.push_u32(0, ATTR_CMN_SCRIPT, 0x7E); // kTextEncodingMacUnicode
         }
         if (cmn & ATTR_CMN_CRTIME) != 0 {
-            b.push_timespec64(0, ATTR_CMN_CRTIME, mtime);
+            b.push_timespec64(0, ATTR_CMN_CRTIME, mtime, mtime_ns);
         }
         if (cmn & ATTR_CMN_MODTIME) != 0 {
-            b.push_timespec64(0, ATTR_CMN_MODTIME, mtime);
+            b.push_timespec64(0, ATTR_CMN_MODTIME, mtime, mtime_ns);
         }
         if (cmn & ATTR_CMN_CHGTIME) != 0 && (!return_valid || pack_invalid) {
-            b.push_timespec64(0, 0, mtime);
+            b.push_timespec64(0, 0, mtime, mtime_ns);
         }
         if (cmn & ATTR_CMN_ACCTIME) != 0 {
-            b.push_timespec64(0, ATTR_CMN_ACCTIME, mtime);
+            b.push_timespec64(0, ATTR_CMN_ACCTIME, mtime, mtime_ns);
         }
         if (cmn & ATTR_CMN_BKUPTIME) != 0 {
-            b.push_timespec64(0, ATTR_CMN_BKUPTIME, 0);
+            b.push_timespec64(0, ATTR_CMN_BKUPTIME, 0, 0);
         }
         if (cmn & ATTR_CMN_FNDRINFO) != 0 {
             b.push_fixed_bytes(0, ATTR_CMN_FNDRINFO, &[0u8; 32]);

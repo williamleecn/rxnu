@@ -276,6 +276,28 @@ int main(void) {
         });
         xpc_connection_resume(sysmon_listener);
     }
+
+    xpc_connection_t ip_listener = xpc_connection_create_mach_service(
+        "com.apple.InstallerProgress", q, XPC_CONNECTION_MACH_SERVICE_LISTENER
+    );
+    if (ip_listener) {
+        xpc_connection_set_event_handler(ip_listener, ^(xpc_object_t ev) {
+            if (xpc_get_type(ev) == XPC_TYPE_CONNECTION) {
+                xpc_connection_t peer = (xpc_connection_t)ev;
+                unsigned int slot = g_installer_ring_pos++ & 63U;
+                if (g_installer_peers[slot]) {
+                    xpc_release(g_installer_peers[slot]);
+                }
+                g_installer_peers[slot] = (xpc_connection_t)xpc_retain(peer);
+                xpc_connection_set_target_queue(peer, q);
+                xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
+                    (void)msg;
+                });
+                xpc_connection_resume(peer);
+            }
+        });
+        xpc_connection_resume(ip_listener);
+    }
     dispatch_main();
 }
 """

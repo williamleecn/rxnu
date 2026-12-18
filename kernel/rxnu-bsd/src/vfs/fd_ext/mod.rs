@@ -320,6 +320,8 @@ impl RamFs {
         Self::relocate_prefix_btree(&mut self.dir_mode_overrides.lock(), old_norm, new_norm);
         Self::relocate_prefix_btree(&mut self.xattr_overlay.lock(), old_norm, new_norm);
         Self::relocate_prefix_btree(&mut self.mtime_overrides.lock(), old_norm, new_norm);
+        self.touch_parent_mtime_now(old_norm);
+        self.touch_parent_mtime_now(new_norm);
         self.phase21.kauth_acl_ext.relocate_path_prefix(old_norm, new_norm);
         for (old_k, new_k) in &moved_pairs {
             crate::dylib_cache::invalidate_cached_hfs_path(old_k);

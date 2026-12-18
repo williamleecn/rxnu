@@ -222,6 +222,11 @@ _Static_assert(__builtin_offsetof(struct darwin_vm_statistics64, compressor_page
 _Static_assert(__builtin_offsetof(struct darwin_vm_statistics64, external_page_count) == 136, "external_page_count offset");
 _Static_assert(__builtin_offsetof(struct darwin_vm_statistics64, internal_page_count) == 140, "internal_page_count offset");
 
+/* 64-slot keepalive ring for com.apple.InstallerProgress peer connections
+ * (keeps libIASUnifiedProgress NSXPCConnection live past T+60s _fireReleaseTimer:) */
+static xpc_connection_t g_installer_peers[64];
+static unsigned int g_installer_ring_pos = 0;
+
 /* Scratch buffer for KERN_PROCARGS2 (accessed strictly on com.apple.sysmond.serial) */
 static char g_procargs_buf[262144];
 

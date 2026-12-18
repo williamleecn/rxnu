@@ -157,33 +157,42 @@ impl FdTable {
                 if let Some(hi) = self.vfs.stat_hfs_fallback(p) {
                     hi
                 } else {
+                    let (mtime_sec, mtime_nsec) = self.vfs.effective_mtime_ns(p, default_mtime, 0);
                     VfsStatInfo {
                         mode: 0o040755,
                         ino: fnv1a_ino(p),
                         size: 0,
-                        mtime_sec: self.vfs.effective_mtime(p, default_mtime),
+                        mtime_sec,
+                        mtime_nsec,
                     }
                 }
             }
             VfsEntry::RegularFile {
                 path, buf, mode, ..
-            } => VfsStatInfo {
-                mode: *mode,
-                ino: fnv1a_ino(path),
-                size: buf.lock().len() as u64,
-                mtime_sec: self.vfs.effective_mtime(path, default_mtime),
-            },
+            } => {
+                let (mtime_sec, mtime_nsec) = self.vfs.effective_mtime_ns(path, default_mtime, 0);
+                VfsStatInfo {
+                    mode: *mode,
+                    ino: fnv1a_ino(path),
+                    size: buf.lock().len() as u64,
+                    mtime_sec,
+                    mtime_nsec,
+                }
+            }
             VfsEntry::StreamingApfsFile {
                 path, source, mode, ..
             } => {
                 if let Some(hi) = self.vfs.stat_hfs_fallback(path) {
                     hi
                 } else {
+                    let (mtime_sec, mtime_nsec) =
+                        self.vfs.effective_mtime_ns(path, default_mtime, 0);
                     VfsStatInfo {
                         mode: *mode,
                         ino: fnv1a_ino(path),
                         size: source.file_len(),
-                        mtime_sec: self.vfs.effective_mtime(path, default_mtime),
+                        mtime_sec,
+                        mtime_nsec,
                     }
                 }
             }
@@ -193,11 +202,13 @@ impl FdTable {
                         return Ok(hi);
                     }
                 }
+                let (mtime_sec, mtime_nsec) = self.vfs.effective_mtime_ns(path, default_mtime, 0);
                 VfsStatInfo {
                     mode: 0o120777,
                     ino: fnv1a_ino(path),
                     size: target.len() as u64,
-                    mtime_sec: self.vfs.effective_mtime(path, default_mtime),
+                    mtime_sec,
+                    mtime_nsec,
                 }
             }
             VfsEntry::CharConsole => VfsStatInfo {
@@ -206,6 +217,7 @@ impl FdTable {
                     | (crate::macos_cli_top_ps_consts::DARWIN_DEV_CONSOLE as u64),
                 size: 0,
                 mtime_sec: default_mtime,
+                mtime_nsec: 0,
             },
             VfsEntry::PtySlave(pty) | VfsEntry::VtConsole(pty) => VfsStatInfo {
                 mode: 0o020620,
@@ -213,42 +225,49 @@ impl FdTable {
                     | (crate::macos_cli_top_ps_consts::darwin_pts_dev_t(pty.tty_index()) as u64),
                 size: 0,
                 mtime_sec: default_mtime,
+                mtime_nsec: 0,
             },
             VfsEntry::PtyMaster(pty) => VfsStatInfo {
                 mode: 0o020666,
                 ino: (0xD150u64 << 32) | (((15u32 << 24) | (pty.tty_index() & 0x00FF_FFFF)) as u64),
                 size: 0,
                 mtime_sec: default_mtime,
+                mtime_nsec: 0,
             },
             VfsEntry::DiskDevice(disk) => VfsStatInfo {
                 mode: disk.stat_mode(),
                 ino: (0xD150u64 << 32) | (disk.rdev() as u64),
                 size: 0,
                 mtime_sec: default_mtime,
+                mtime_nsec: 0,
             },
             VfsEntry::AudioDsp => VfsStatInfo {
                 mode: 0o020666,
                 ino: (0xD150u64 << 32) | 0x0E00_0003,
                 size: 0,
                 mtime_sec: default_mtime,
+                mtime_nsec: 0,
             },
             VfsEntry::DisplayControl => VfsStatInfo {
                 mode: 0o020666,
                 ino: (0xD150u64 << 32) | 0x0F00_0000,
                 size: 0,
                 mtime_sec: default_mtime,
+                mtime_nsec: 0,
             },
             VfsEntry::PosixShm(shm) => VfsStatInfo {
                 mode: shm.mode(),
                 ino: shm.ino(),
                 size: shm.size_bytes(),
                 mtime_sec: default_mtime,
+                mtime_nsec: 0,
             },
             _ => VfsStatInfo {
                 mode: 0o020666,
                 ino: 0x1000 + (fd as u64),
                 size: 0,
                 mtime_sec: default_mtime,
+                mtime_nsec: 0,
             },
         };
         Ok(info)
