@@ -25,6 +25,7 @@ use rxnu_storage::BlockDevice;
 
 pub mod block_cache;
 pub mod consts;
+pub mod cow_clone_snapshot;
 mod cow_commit;
 mod cow_ops;
 pub mod decmpfs;
@@ -46,6 +47,10 @@ mod streaming_builder;
 
 pub use block_cache::StreamingBlockCache;
 pub use consts::*;
+pub use cow_clone_snapshot::{
+    ApfsSnapshot, ApfsSnapshotRegistry, CloneInodeRecord, CowExtentTable, PhysExtent,
+    SnapshotListEntry,
+};
 pub use native_fs_records::{
     FsDirRec, FsDstream, FsFileExtent, FsInodeVal, FsXattr, FsXattrPayload, PhysExtentRef,
 };

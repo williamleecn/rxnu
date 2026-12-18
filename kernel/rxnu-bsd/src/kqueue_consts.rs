@@ -53,8 +53,13 @@ pub const NOTE_TRIGGER: u32 = 0x0100_0000;
 pub const NOTE_EXIT: u32 = 0x8000_0000;
 pub const NOTE_FORK: u32 = 0x4000_0000;
 pub const NOTE_EXEC: u32 = 0x2000_0000;
+pub const NOTE_REAP: u32 = 0x1000_0000;
 pub const NOTE_SIGNAL: u32 = 0x0800_0000;
 pub const NOTE_EXITSTATUS: u32 = 0x0400_0000;
+pub const NOTE_EXIT_DETAIL: u32 = 0x0200_0000;
+pub const NOTE_TRACK: u32 = 0x0000_0001;
+pub const NOTE_TRACKERR: u32 = 0x0000_0002;
+pub const NOTE_CHILD: u32 = 0x0000_0004;
 
 // `EVFILT_TIMER` unit & mode fflags (`xnu/bsd/sys/event.h:310-326`)
 pub const NOTE_SECONDS: u32 = 0x0000_0001;

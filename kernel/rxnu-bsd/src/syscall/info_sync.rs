@@ -4,7 +4,7 @@
 
 use super::*;
 
-#[path = "info_sync_ext.rs"]
+#[path = "info_sync_ext/mod.rs"]
 mod info_sync_ext;
 
 impl XnuSyscallRouter {

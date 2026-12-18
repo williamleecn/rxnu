@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Automated 24-Stage macOS 26.7.3 Tahoe (`25G342`, Darwin `25.6.0`) Aqua Desktop & 42-CLI Verifier.
+"""Automated 26-Stage macOS 26.7.3 Tahoe (`25G342`, Darwin `25.6.0`) Aqua Desktop & 48-CLI Verifier.
 
-Supports `--stages {24,22,20,16,14,12,10,5}` (default `24`), preserving `--stages 20` (Phase LVII),
-`--stages 16` (Phase LVI), `--stages 14` (Phase LV), `--stages 12` (Phase LIV), `--stages 10` (Phase LIII), and `--stages 5`:
+Supports `--stages {26,24,22,20,16,14,12,10,5}` (default `26`), preserving `--stages {24,22}` (Phase LVIII),
+`--stages 20` (Phase LVII), `--stages 16` (Phase LVI), `--stages 14` (Phase LV), `--stages 12` (Phase LIV),
+`--stages 10` (Phase LIII), and `--stages 5` (Phase LII):
   1. `Language Chooser.app`  2. `Recovery Springboard.app`  3. `Recovery Log`  4. `Disk Utility.app`
   5. `Web Browser.app` (`WebKit2` direct `http://127.0.0.1:18085/` HTML5 + SVG DOM)  6. `Time Machine System Restore.app`
   7. `Install macOS Tahoe.app` (deterministic `NSAlert` `Cmd+Q` `0`)  8. `Startup Disk.app`
@@ -11,8 +12,9 @@ Supports `--stages {24,22,20,16,14,12,10,5}` (default `24`), preserving `--stage
  15. `Recovery Diagnose.app` (`__RD_DIAGNOSTIC_UI=1`)  16. `Installation Log.app` (UDP `127.0.0.1:32376` + `Cmd+Q` `0`)
  17. `Boot Picker.app` (1TR dark canvas + `Cmd+Q` `0`)  18. `macEACS.app` (`-obliterationErrorCode 1` + `Cmd+Q` `0`)
  19. `KeyRecoveryAssistant.app` (unmasked APFS Mach-O `-reset` + `Cmd+Q` `0`)
- 20. `Boot Recovery Assistant.app`  21. `Lock App.app`  22. `Find My Mac Messenger.app`  23. `EAPTLSTrust.app`
- 24. `Terminal.app` (`/bin/zsh` `5.9` + `42/42` Darwin 25 CLIs + IPv4/IPv6 HTTP + Base64 SHA-256 readout + `--device both`).
+ 20. `Boot Recovery Assistant.app`  21. `Lock.app`  22. `FindMyMacMessenger.app`  23. `eaptlstrust.app`
+ 24. `webdav_cert_ui.app` (`SFCertificateTrustPanel`)  25. `DiskImages UI Agent.app` (`SLAPane.nib` `652x430` Aqua SLA)
+ 26. `Terminal.app` (`/bin/zsh` `5.9` + `48/48` Darwin 25 CLIs + IPv4/IPv6 HTTP + Base64 SHA-256 readout + `--device both`).
 """
 
 from __future__ import annotations
@@ -62,14 +64,23 @@ try:
         run_stage22_findmymac_messenger,
         run_stage23_eaptlstrust,
     )
-except ImportError:  # pragma: no cover - resolved once sibling module lands
+except ImportError:  # pragma: no cover
     run_stage20_boot_recovery_assistant = None  # type: ignore[assignment]
     run_stage21_lock_app = None  # type: ignore[assignment]
     run_stage22_findmymac_messenger = None  # type: ignore[assignment]
     run_stage23_eaptlstrust = None  # type: ignore[assignment]
 
-DEFAULT_TAHOE_STAGES = "24"
-VALID_STAGE_CHOICES = ("24", "22", "20", "16", "14", "12", "10", "5")
+try:
+    from macos26_gui_p59_stages import (  # noqa: E402
+        run_stage24_webdav_cert_ui,
+        run_stage25_diskimages_ui_agent,
+    )
+except ImportError:  # pragma: no cover
+    run_stage24_webdav_cert_ui = None  # type: ignore[assignment]
+    run_stage25_diskimages_ui_agent = None  # type: ignore[assignment]
+
+DEFAULT_TAHOE_STAGES = "26"
+VALID_STAGE_CHOICES = ("26", "24", "22", "20", "16", "14", "12", "10", "5")
 DEVTOOLS_IMG_NAME = "rxnu_macos_devtools_v1.img"
 PBS_EXIT1_SUBSTR = "('/System/Library/CoreServices/pbs') code=1"
 
@@ -125,8 +136,10 @@ def pack_rxnv_nvram_blob(boot_args: str) -> bytes:
 
 def _default_timeout_for_stages(stages_n: int, is_tcg: bool) -> int:
     if is_tcg:
-        return max(2400 if stages_n >= 22 else 1600, 800 + 220 * stages_n)
-    return max(1200 if stages_n >= 22 else 400, 240 + 80 * stages_n)
+        floor = 2700 if stages_n >= 26 else (2400 if stages_n >= 22 else 1600)
+        return max(floor, 800 + 220 * stages_n)
+    floor = 1400 if stages_n >= 26 else (1200 if stages_n >= 22 else 400)
+    return max(floor, 240 + 80 * stages_n)
 
 
 def ensure_kernel_and_gui_esp(
@@ -261,7 +274,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     env_rep = os.environ.get("RXNU_GUI_REPORT_DIR") or os.environ.get("RXNU_GUI_ARTIFACT_DIR")
     env_ovmf, env_smp, env_to = os.environ.get("OVMF_CODE"), os.environ.get("RXNU_GUI_SMP"), os.environ.get("QEMU_TIMEOUT")
     p = argparse.ArgumentParser(
-        description="Automated 24-Stage macOS 26.7.3 Tahoe (25G342 / Darwin 25.6.0) Aqua Desktop & 42-CLI Verifier.",
+        description="Automated 26-Stage macOS 26.7.3 Tahoe (25G342 / Darwin 25.6.0) Aqua Desktop & 48-CLI Verifier.",
     )
     p.add_argument("--basesystem", "--basesystem-img", dest="basesystem", type=Path, default=resolve_default_basesystem(), help="Path to BaseSystem_26.7.3_rxnu.img")
     p.add_argument("--devtools-img", type=Path, default=None, help="Optional RXNUDEV1 FAT32 disk image (auto-discovered from rxnu_macos_devtools_cache when omitted)")
@@ -269,7 +282,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernel", type=Path, default=None, help="Explicit rxnu-kernel ELF path override")
     p.add_argument("--report-dir", "--artifact-dir", dest="report_dir", type=Path, default=Path(env_rep) if env_rep else None, help="Directory to export stage PNGs, JSON reports, sched_dump.txt, logs & summary.json")
     p.add_argument("--skip-build", action="store_true", default=os.environ.get("RXNU_SKIP_BUILD") == "1", help="Skip cargo build and reuse existing UEFI/rkext/kernel artifacts")
-    p.add_argument("--stages", choices=VALID_STAGE_CHOICES, default=DEFAULT_TAHOE_STAGES, help="Tahoe GUI stages to execute ({24,22,20,16,14,12,10,5}, default: 24; 22 runs 22 stages + 42 CLIs; 20/16/14/12/10/5 preserve Phases LVII..LII)")
+    p.add_argument("--stages", choices=VALID_STAGE_CHOICES, default=DEFAULT_TAHOE_STAGES, help="Tahoe GUI stages to execute ({26,24,22,20,16,14,12,10,5}, default: 26; 26 runs 26 stages + 48 CLIs; 24/22/20/16/14/12/10/5 preserve Phases LVIII..LII)")
     p.add_argument("--utility-launch-mode", choices=("auto", "springboard-ui", "aqua-bootstrap"), default="auto", help="Launch mode for RecoveryOS Springboard/Menu utilities (default: auto)")
     p.add_argument("--memory", default=os.environ.get("RXNU_GUI_MEM", "3072M"), help="Guest RAM size (default: 3072M)")
     p.add_argument("--smp", type=int, default=int(env_smp) if env_smp else None, help="Guest vCPU count (default: 4 on kvm/hvf, 2 on tcg)")
@@ -278,7 +291,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--qemu-bin", default=os.environ.get("QEMU_SYSTEM_X86_64", "qemu-system-x86_64"), help="qemu-system-x86_64 binary")
     p.add_argument("--no-cs-verify", action="store_true", default=os.environ.get("RXNU_NO_CS_VERIFY") == "1", help="Enable fast-dev code-signature SHA-256 bypass sentinel")
     p.add_argument("--keep-workdir", action="store_true", help="Retain temporary rx26_ host workspace directory after exit")
-    p.add_argument("--timeout-sec", "--timeout", dest="timeout_sec", type=int, default=int(env_to) if env_to else None, help="Outer wall-clock timeout in seconds (default on tcg: >= 2400s for 22/24 stages)")
+    p.add_argument("--timeout-sec", "--timeout", dest="timeout_sec", type=int, default=int(env_to) if env_to else None, help="Outer wall-clock timeout in seconds (default on tcg: >= 2700s for 26 stages)")
     p.add_argument("--cursor-settle-ms", type=int, default=None, help="Pointer settle window in ms for --cursor-diff (default: 1000 on tcg, 750 on kvm/hvf)")
     p.add_argument("--key-delay-ms", type=int, default=None, help="Inter-keystroke delay in ms for VirtIO-Keyboard typing (default: 55 on tcg, 25 on kvm/hvf)")
     return p
@@ -329,7 +342,8 @@ def _resolve_pipeline_mode(stages_n: int) -> tuple[str, int]:
         20: ("phase57_tahoe20", 35),
         22: ("phase58_tahoe22", 42),
         24: ("phase58_tahoe24", 42),
-    }.get(stages_n, ("phase58_tahoe24", 42))
+        26: ("phase59_tahoe26", 48),
+    }.get(stages_n, ("phase59_tahoe26", 48))
 
 
 def _record_terminal_summary(summary: dict[str, Any], key: str, t_rec: dict[str, Any]) -> None:
@@ -339,13 +353,15 @@ def _record_terminal_summary(summary: dict[str, Any], key: str, t_rec: dict[str,
         "loopback_http_verified", "ipv6_loopback_http_verified",
         "profiling_cli_results", "cli_tools_verified",
         "profiling_8_verified", "profiling_14_verified", "profiling_20_verified",
-        "profiling_25_verified", "profiling_35_verified", "profiling_42_verified",
+        "profiling_25_verified", "profiling_35_verified", "profiling_42_verified", "profiling_48_verified",
         "devtools_clang_macho_verified", "devtools_clangxx_cpp20_verified", "devtools_python312_go123_verified",
         "gobuild_verified", "gomaxprocs2_preempt_verified", "cpp20_threads_verified",
         "sqlite_wal_asyncio_verified", "writable_apfs_verified", "apfs_mount_df_verified",
         "aa_archive_verified", "ditto_bom_verified", "malloc_history_verified",
         "df_mount_ps_verified", "xar_bsdtar_verified", "security_hdiutil_plist_verified",
         "sandbox_exec_uptime_verified",
+        "clonefile_evfilt_proc_verified", "notifyutil_state_ipc_verified", "defaults_cfprefs_verified",
+        "bintrans_md5_sha512_cksum_verified", "chflags_truncate_lockf_stat_verified", "cpio_pax_derq_arch_verified",
         "cssymbolicator_clean", "vmmap_pid1_load_address", "top_idle_pct",
         "dual_head_parity", "virtio_gpu_unique_colors",
         "virtio_gpu_dirty_flushes", "virtio_gpu_saved_bytes", "virtio_gpu_summary",
@@ -362,6 +378,7 @@ def _propagate_stage_meta(summary: dict[str, Any], rec: dict[str, Any]) -> None:
         "cpu_idle_pct", "configd_alive", "nvram_diagnostic_ui_enabled",
         "instlog_shim_loaded", "bootpicker_shim_loaded", "unmasked_macho_bytes", "ramfs_stub_restored",
         "boot_recovery_shim_loaded", "lock_app_shim_loaded", "findmymac_shim_loaded", "eaptlstrust_shim_loaded",
+        "webdav_cert_shim_loaded", "diskimages_ui_shim_loaded",
     ):
         if meta_k in rec:
             summary[meta_k] = rec[meta_k]
@@ -391,6 +408,16 @@ def _load_p58_cdis_runners() -> tuple[Any, Any, Any, Any]:
         run_stage23_eaptlstrust as s23_fn,
     )
     return s20_fn, s21_fn, s22_fn, s23_fn
+
+
+def _load_p59_stage_runners() -> tuple[Any, Any]:
+    if run_stage24_webdav_cert_ui is not None and run_stage25_diskimages_ui_agent is not None:
+        return run_stage24_webdav_cert_ui, run_stage25_diskimages_ui_agent
+    from macos26_gui_p59_stages import (
+        run_stage24_webdav_cert_ui as s24_fn,
+        run_stage25_diskimages_ui_agent as s25_fn,
+    )
+    return s24_fn, s25_fn
 
 
 def _execute_tahoe_stages(ctx: PipelineContext, stages_n: int, launch_mode: str, summary: dict[str, Any]) -> None:
@@ -486,7 +513,15 @@ def _execute_tahoe_stages(ctx: PipelineContext, stages_n: int, launch_mode: str,
         for key, p58_fn in (("stage22_findmymac_messenger", s22_fn), ("stage23_eaptlstrust", s23_fn)):
             rec, cur_png, cur_sha = p58_fn(ctx, sb_pid, s2_png, cur_png, cur_sha, launch_mode)
             _record_stage(summary, key, rec)
-        _record_terminal_summary(summary, "stage24_terminal", run_stage_terminal(ctx, "stage24_terminal", ws_pid, sb_pid, cur_png, cur_sha, cli_count=42))
+        if stages_n == 24:
+            _record_terminal_summary(summary, "stage24_terminal", run_stage_terminal(ctx, "stage24_terminal", ws_pid, sb_pid, cur_png, cur_sha, cli_count=42))
+            return
+        if stages_n >= 26:
+            s24_fn, s25_fn = _load_p59_stage_runners()
+            for key, p59_fn in (("stage24_webdav_cert_ui", s24_fn), ("stage25_diskimages_ui_agent", s25_fn)):
+                rec, cur_png, cur_sha = p59_fn(ctx, sb_pid, s2_png, cur_png, cur_sha, launch_mode)
+                _record_stage(summary, key, rec)
+            _record_terminal_summary(summary, "stage26_terminal", run_stage_terminal(ctx, "stage26_terminal", ws_pid, sb_pid, cur_png, cur_sha, cli_count=48))
 
 
 def run_pipeline(args: argparse.Namespace) -> int:

@@ -5,8 +5,8 @@ use super::{
     EV_ADD, EV_CLEAR, EV_DELETE, EV_DISABLE, EV_DISPATCH, EV_ENABLE, EV_EOF, EV_ONESHOT,
     EV_RECEIPT, EV_UDATA_SPECIFIC, EV_VANISHED, EVFILT_MACHPORT, EVFILT_PROC, EVFILT_READ,
     EVFILT_SIGNAL, EVFILT_TIMER, EVFILT_USER, EVFILT_VNODE, EVFILT_WORKLOOP, EVFILT_WRITE,
-    KeventQosWire, Knote, KqueueInstance, MACH_RCV_MSG_FFLAG, NOTE_EXIT, NOTE_EXITSTATUS,
-    NOTE_RENAME, NOTE_WL_THREAD_REQUEST,
+    KeventQosWire, Knote, KqueueInstance, MACH_RCV_MSG_FFLAG, NOTE_CHILD, NOTE_EXIT,
+    NOTE_EXITSTATUS, NOTE_FORK, NOTE_RENAME, NOTE_TRACK, NOTE_WL_THREAD_REQUEST,
 };
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -14,10 +14,12 @@ use alloc::vec::Vec;
 use rxnu_mach::{IpcSpace, PortName};
 
 impl KqueueInstance {
-    /// Delivers an `EVFILT_PROC` lifecycle notification (`NOTE_EXIT`, `NOTE_FORK`, `NOTE_EXEC`, `NOTE_SIGNAL`).
+    /// Delivers an `EVFILT_PROC` lifecycle notification (`NOTE_EXIT`, `NOTE_FORK`, `NOTE_EXEC`, `NOTE_SIGNAL`)
+    /// and propagates `NOTE_TRACK` (`0x1`) onto newly forked children with `NOTE_CHILD` (`0x4`).
     pub fn notify_proc_event(&self, pid: u32, event_fflag: u32, status_or_child_data: i64) {
         let mut g = self.notes.lock();
-        for (_, kn) in
+        let mut tracked_children: Vec<((i16, u64, u64), Knote)> = Vec::new();
+        for (&(_, _, key_udata), kn) in
             g.range_mut((EVFILT_PROC, pid as u64, 0)..=(EVFILT_PROC, pid as u64, u64::MAX))
         {
             let mask = if kn.watch_fflags == 0 {
@@ -25,6 +27,22 @@ impl KqueueInstance {
             } else {
                 kn.watch_fflags
             };
+            if event_fflag == NOTE_FORK && (mask & NOTE_TRACK) != 0 && status_or_child_data > 0 {
+                let child_ident = status_or_child_data as u64;
+                let mut child_kn = kn.clone();
+                child_kn.ident = child_ident;
+                child_kn.pending_fflags = NOTE_CHILD;
+                child_kn.data = pid as i64;
+                child_kn.triggered = true;
+                child_kn.defer_delete = false;
+                tracked_children.push(((EVFILT_PROC, child_ident, key_udata), child_kn));
+                if (mask & NOTE_FORK) != 0 {
+                    kn.pending_fflags |= NOTE_FORK;
+                    kn.data = status_or_child_data;
+                    kn.triggered = true;
+                }
+                continue;
+            }
             if (mask & event_fflag) != 0
                 || (event_fflag == NOTE_EXIT && (mask & NOTE_EXITSTATUS) != 0)
             {
@@ -45,6 +63,9 @@ impl KqueueInstance {
                 };
                 kn.triggered = true;
             }
+        }
+        for (ckey, ckn) in tracked_children {
+            g.entry(ckey).or_insert(ckn);
         }
     }
 

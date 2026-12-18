@@ -34,6 +34,7 @@ pub mod endpoint_sec_consts;
 pub mod errno;
 pub mod eventlink;
 pub mod eventlink_consts;
+pub mod evfilt_proc_lifecycle;
 pub mod fdinfo_ext;
 pub mod fdinfo_ext_consts;
 pub mod fh_mac_mount;

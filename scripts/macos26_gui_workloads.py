@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 42-CLI Matrix, Stage 5 HTTP Responder & ObjC Shim Builders.
+"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 48-CLI Matrix, Stage 5 HTTP Responder & ObjC Shim Builders.
 
-Encapsulates the 42-tool Darwin 25 + `RXNUDEV1` developer workload commands (`PROFILING_42_SPECS`),
+Encapsulates the 48-tool Darwin 25 + `RXNUDEV1` developer workload commands (`PROFILING_48_SPECS`),
 dual-stack IPv4 `127.0.0.1:18080` + IPv6 `[::1]:18086` loopback HTTP gates, the Stage 5 `127.0.0.1:18085`
 HTTP/1.1 responder + direct `-[WKWebView loadRequest:]` shim (`M286c`), Multi-Core `GOMAXPROCS=2` Go 1.23
 async `SIGURG` preemption workload (`M289b`), Stage 14/16/17/19 shims, and 1536-byte Base64 helpers.
@@ -14,6 +14,11 @@ sys.dont_write_bytecode = True
 
 import json, plistlib, posixpath  # noqa: E401,E402
 from macos26_msl_bridge import GUEST_MSL_DYLIB, GUEST_PRIV_TMP, ensure_msl_bridge_over_serial  # noqa: E402
+from macos26_gui_p59_workloads import (  # noqa: E402,F401
+    BINTRANS_MD5_SHA512_CKSUM_CMD, CHFLAGS_TRUNCATE_LOCKF_STAT_CMD, CLONEFILE_EVFILT_PROC_CMD,
+    CPIO_PAX_DERQ_ARCH_CMD, DEFAULTS_CFPREFS_CMD, NOTIFYUTIL_STATE_IPC_CMD,
+    P59_DARWIN25_CLI_SENTINELS, PROFILING_P59_6_SPECS,
+)
 
 EXPECTED_PRODUCT_VERSION, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE = "26.7.3", "25G342", "25.6.0"
 EXPECTED_ZSH_MAJOR_MINOR, LOOPBACK_HTTP_TOKEN, TAHOE_PROOF_TOKEN = "5.9", "RXNU_LOOPBACK_HTTP_200_OK", "RXNU_TAHOE_AQUA_OK"
@@ -590,16 +595,19 @@ PROFILING_42_SPECS: tuple[tuple[str, str], ...] = (
     ("malloc_history", MALLOC_HISTORY_CMD), ("df_mount_ps", DF_MOUNT_PS_CMD), ("xar_bsdtar", XAR_BSDTAR_CMD),
     ("security_hdiutil_plist", SECURITY_HDIUTIL_PLIST_CMD), ("sandbox_exec_uptime", SANDBOX_EXEC_UPTIME_CMD),
 )
+PROFILING_48_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_42_SPECS, *PROFILING_P59_6_SPECS)
 PROFILING_14_SPECS, PROFILING_8_SPECS = PROFILING_20_SPECS[:14], PROFILING_20_SPECS[:8]
 
 
 def resolve_cli_specs(cli_count: int) -> tuple[tuple[str, str], ...]:
     if cli_count <= 0:
         return ()
+    if cli_count >= 48:
+        return PROFILING_48_SPECS
     return {
         8: PROFILING_8_SPECS, 14: PROFILING_14_SPECS, 20: PROFILING_20_SPECS,
-        25: PROFILING_25_SPECS, 35: PROFILING_35_SPECS,
-    }.get(cli_count, PROFILING_42_SPECS)
+        25: PROFILING_25_SPECS, 35: PROFILING_35_SPECS, 42: PROFILING_42_SPECS,
+    }.get(cli_count, PROFILING_48_SPECS if cli_count > 42 else PROFILING_42_SPECS)
 
 
 def build_terminal_zsh_script_cmd(cli_count: int) -> str:
