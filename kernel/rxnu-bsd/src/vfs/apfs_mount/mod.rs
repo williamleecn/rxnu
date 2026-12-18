@@ -322,27 +322,24 @@ impl RamFs {
         Self::ensure_parent_dirs_pub(&mut g, &norm);
         self.hfs_whiteouts.lock().remove(&norm);
         let reg_mode = 0o100000 | (mode & 0o7777);
+        let buf_arc = Arc::new(IrqSpinLock::new(contents));
         g.insert(
             norm.clone(),
             VfsEntry::RegularFile {
                 path: norm.clone(),
-                buf: Arc::new(IrqSpinLock::new(contents)),
+                buf: Arc::clone(&buf_arc),
                 cache_id: Arc::new(AtomicU64::new(alloc_file_page_cache_id())),
                 mode: reg_mode,
             },
         );
+        drop(g);
         let need_fat = self.match_fat32_mount(&norm).is_some();
         let need_apfs = self.has_apfs_rw_target(&norm);
         let snapshot = if need_fat || need_apfs {
-            if let Some(VfsEntry::RegularFile { buf, .. }) = g.get(&norm) {
-                Some(buf.lock().clone())
-            } else {
-                None
-            }
+            Some(buf_arc.lock().clone())
         } else {
             None
         };
-        drop(g);
         crate::dylib_cache::invalidate_cached_hfs_path(&norm);
         self.ubc.invalidate_file(&norm);
         if let Some(ref b) = snapshot {

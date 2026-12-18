@@ -1,9 +1,13 @@
-//! `NetStack` Live Ethernet II / ARP / IPv4 / TCP / UDP Ingress & RFC 6298 Retransmit Engine.
+#![forbid(unsafe_code)]
+
+//! `NetStack` Live Ethernet II / ARP / IPv4 / Dual-Stack IPv6 Loopback / TCP / UDP Ingress & RFC 6298 Retransmit Engine.
 
 use super::*;
 
 #[path = "tcp_close_reuse.rs"]
 mod tcp_close_reuse;
+#[path = "tcp_io_shutdown.rs"]
+mod tcp_io_shutdown;
 
 impl NetStack {
     pub fn ingest_ethernet_frame(&self, frame: &[u8]) -> Result<ParsedEthEvent, NetError> {
@@ -288,18 +292,28 @@ impl NetStack {
                     ip: src_ip,
                     port: sport,
                 };
-                for (&sid, sock) in &mut g.sockets {
-                    let shut_rd = g.half_close.get(&sid).is_some_and(|m| m.shut_rd);
-                    if sock.sock_type == SOCK_DGRAM && !shut_rd {
-                        if let Some(la) = sock.local {
-                            if la.port == dport
-                                && (la.ip == dst_ip
-                                    || la.ip == [0, 0, 0, 0]
-                                    || la.ip == [127, 0, 0, 1])
-                            {
-                                sock.rx_dgrams.push_back((src_sa, l4[8..ulen].to_vec()));
-                                sock.rx_dgrams_pushed = sock.rx_dgrams_pushed.saturating_add(1);
-                                break;
+                let udp_dom = g
+                    .sockets
+                    .values()
+                    .find(|s| s.sock_type == SOCK_DGRAM && s.local == Some(src_sa))
+                    .map(|s| s.domain);
+                for exact in [true, false] {
+                    for (&sid, sock) in &mut g.sockets {
+                        let shut_rd = g.half_close.get(&sid).is_some_and(|m| m.shut_rd);
+                        if sock.sock_type == SOCK_DGRAM
+                            && !shut_rd
+                            && (!exact || udp_dom.is_none_or(|d| sock.domain == d))
+                        {
+                            if let Some(la) = sock.local {
+                                if la.port == dport
+                                    && (la.ip == dst_ip
+                                        || la.ip == [0, 0, 0, 0]
+                                        || la.ip == [127, 0, 0, 1])
+                                {
+                                    sock.rx_dgrams.push_back((src_sa, l4[8..ulen].to_vec()));
+                                    sock.rx_dgrams_pushed = sock.rx_dgrams_pushed.saturating_add(1);
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -329,16 +343,44 @@ impl NetStack {
                     ip: dst_ip,
                     port: dport,
                 };
+                let seg_adv =
+                    (data.len() as u32) + u32::from((flags & (TCP_SYN | TCP_FIN)) != 0);
+                let sender_dom_opt = g
+                    .sockets
+                    .values()
+                    .find(|s| {
+                        s.sock_type == SOCK_STREAM
+                            && s.tcp_state != TcpState::Listen
+                            && s.tcp_state != TcpState::Closed
+                            && s.local == Some(peer_sa)
+                            && s.remote == Some(dst_sa)
+                            && (s.snd_nxt == seq
+                                || s.snd_nxt == seq.wrapping_add(seg_adv)
+                                || s.unacked_queue
+                                    .iter()
+                                    .any(|u| u.seq_end == seq.wrapping_add(data.len() as u32)))
+                    })
+                    .map(|s| s.domain);
 
                 let connected_sid = g
                     .sockets
                     .iter()
                     .find(|(_, s)| {
                         s.sock_type == SOCK_STREAM
+                            && Some(s.domain) == sender_dom_opt
                             && s.tcp_state != TcpState::Listen
                             && s.tcp_state != TcpState::Closed
                             && s.local == Some(dst_sa)
                             && s.remote == Some(peer_sa)
+                    })
+                    .or_else(|| {
+                        g.sockets.iter().find(|(_, s)| {
+                            s.sock_type == SOCK_STREAM
+                                && s.tcp_state != TcpState::Listen
+                                && s.tcp_state != TcpState::Closed
+                                && s.local == Some(dst_sa)
+                                && s.remote == Some(peer_sa)
+                        })
                     })
                     .map(|(&id, _)| id);
 
@@ -509,28 +551,7 @@ impl NetStack {
                     g.tcp_metrics.ooo_reassembled += ooo_reasm_inc;
 
                     if completed_accept_for_listener {
-                        g.tcp_handshakes_completed += 1;
-                        let target_ls = g
-                            .sockets
-                            .iter()
-                            .rev()
-                            .find(|(&lid, s)| {
-                                !g.half_close.get(&lid).is_some_and(|m| m.shut_rd)
-                                    && s.sock_type == SOCK_STREAM
-                                    && s.tcp_state == TcpState::Listen
-                                    && s.local.is_some_and(|la| {
-                                        la.port == dport
-                                            && (la.ip == dst_ip
-                                                || la.ip == [0, 0, 0, 0]
-                                                || s.bound_wildcard)
-                                    })
-                            })
-                            .map(|(&lid, _)| lid);
-                        if let Some(lid) = target_ls {
-                            if let Some(ls) = g.sockets.get_mut(&lid) {
-                                ls.accept_queue.push_back(cid);
-                            }
-                        }
+                        Self::enqueue_completed_accept_locked(g, cid, dst_ip, dport);
                     }
                     if let Some(seg) = reply_seg {
                         Self::route_ipv4_locked(pf, g, dst_ip, src_ip, IPPROTO_TCP, &seg)?;
@@ -538,60 +559,21 @@ impl NetStack {
                     return Ok(());
                 }
 
-                if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
-                    let listener_meta = g
-                        .sockets
-                        .iter()
-                        .rev()
-                        .find(|(&lid, s)| {
-                            !g.half_close.get(&lid).is_some_and(|m| m.shut_rd)
-                                && s.sock_type == SOCK_STREAM
-                                && s.tcp_state == TcpState::Listen
-                                && s.local.is_some_and(|la| {
-                                    la.port == dport
-                                        && (la.ip == dst_ip
-                                            || la.ip == [0, 0, 0, 0]
-                                            || s.bound_wildcard)
-                                })
-                        })
-                        .map(|(_, ls)| (ls.domain, ls.unix_path.clone()));
-                    if let Some((ls_domain, ls_unix_path)) = listener_meta {
-                        let new_id = g.next_sock_id;
-                        g.next_sock_id += 1;
-                        let iss = 0x2000_0000u32.wrapping_add(new_id.wrapping_mul(0x1_0000));
-                        let rcv_nxt = seq.wrapping_add(1);
-                        let mut srv_sock = SocketEntry::new(new_id, SOCK_STREAM);
-                        srv_sock.domain = ls_domain;
-                        srv_sock.unix_path = ls_unix_path;
-                        if dst_ip[0] == 127 {
-                            srv_sock.cwnd = 65_535;
-                        }
-                        if ls_domain == AF_INET6 {
-                            srv_sock.local_v6 = Some(SockAddrIn6::loopback(dport));
-                            srv_sock.remote_v6 = Some(SockAddrIn6::loopback(sport));
-                        }
-                        srv_sock.local = Some(dst_sa);
-                        srv_sock.remote = Some(peer_sa);
-                        srv_sock.tcp_state = TcpState::SynReceived;
-                        srv_sock.snd_una = iss;
-                        srv_sock.snd_nxt = iss.wrapping_add(1);
-                        srv_sock.snd_wnd = peer_wnd;
-                        srv_sock.rcv_nxt = rcv_nxt;
-                        g.sockets.insert(new_id, srv_sock);
-
-                        let syn_ack = build_tcp_segment(
-                            dst_ip,
-                            src_ip,
-                            dport,
-                            sport,
-                            iss,
-                            rcv_nxt,
-                            TCP_SYN | TCP_ACK,
-                            DEFAULT_TCP_WINDOW as u16,
-                            &[],
-                        );
-                        Self::route_ipv4_locked(pf, g, dst_ip, src_ip, IPPROTO_TCP, &syn_ack)?;
+                if dst_ip[0] == 127
+                    && (flags & TCP_PSH) != 0
+                    && (flags & (TCP_SYN | TCP_FIN | TCP_RST)) == 0
+                {
+                    if let Some(res) =
+                        Self::handle_closewait_sink_locked(g, sender_dom_opt, peer_sa, dst_sa)
+                    {
+                        return res;
                     }
+                }
+
+                if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
+                    Self::accept_tcp_syn_locked(
+                        pf, g, src_ip, dst_ip, sport, dport, seq, peer_wnd,
+                    )?;
                 }
                 Ok(())
             }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Stage M65 (`v12.0.0` GA) — Multi-Core Contended `psynch` Scheduler, Writer-Preference RWLock,
 //! & Turnstile QoS Priority-Inheritance Handoff Engine (`#297..#309` & `#312`).
 //!
@@ -23,7 +25,9 @@ use crate::sched::ulock_turnstile::{
     detach_turnstile_thread, pop_turnstile_waiters_priority_ordered, register_turnstile_waiter,
     thread_effective_priority,
 };
-use crate::sched::wait_sig::{sleep_until_deadline_or_signal, try_block_task_or_restore};
+use crate::sched::wait_sig::{
+    deliver_ulock_signal_or_eintr, sleep_until_deadline_or_signal, try_block_task_or_restore,
+};
 use crate::sched::{SchedProcState, ScheduledProcess, SchedulerInner, GLOBAL_PREEMPT_SCHED};
 use crate::syscall::{
     SYS_PSYNCH_CVBROAD, SYS_PSYNCH_CVCLRPREPOST, SYS_PSYNCH_CVSIGNAL, SYS_PSYNCH_CVWAIT,
@@ -355,6 +359,10 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
                 }
             }
 
+            if proc.signals.lock().has_thread_targeted_deliverable(proc.pid, tid) {
+                return deliver_ulock_signal_or_eintr(&proc, tid, frame, false);
+            }
+
             let (sec, nsec_masked) = if frame.user_rsp >= 0x1000 {
                 proc.task
                     .vm
@@ -386,6 +394,11 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
             if global_psynch_cv_wait(cv_key, tid, is_pshared) {
                 return SyscallAction::ReturnToUser(PTHRW_INC as i64);
             }
+            if proc.signals.lock().has_thread_targeted_deliverable(proc.pid, tid) {
+                global_psynch_detach_thread(tid, Some(cv_key), false);
+                drop(g);
+                return deliver_ulock_signal_or_eintr(&proc, tid, frame, false);
+            }
             let Some(sched) = g.as_mut() else {
                 global_psynch_detach_thread(tid, Some(cv_key), false);
                 return SyscallAction::ReturnToUser(PTHRW_INC as i64);
@@ -404,7 +417,9 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
             global_psynch_detach_thread(tid, Some(cv_key), false);
             if let Some(dl) = deadline_ns {
                 drop(g);
-                let _ = sleep_until_deadline_or_signal(dl, &proc);
+                if sleep_until_deadline_or_signal(dl, &proc) {
+                    return deliver_ulock_signal_or_eintr(&proc, tid, frame, false);
+                }
                 SyscallAction::ReturnBsdError(Errno::Etimedout.code())
             } else {
                 SyscallAction::ReturnToUser(PTHRW_INC as i64)

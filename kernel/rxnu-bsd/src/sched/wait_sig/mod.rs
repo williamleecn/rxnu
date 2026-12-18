@@ -51,6 +51,92 @@ pub(crate) fn mach_rcv_port_ready(proc: &BsdProcess, port_raw: u32) -> bool {
     !ipc.is_active_receive_or_pset(rp) || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
 }
 
+/// Converts a `rip - 2` in-flight syscall-restart context to an post-`syscall` `EINTR` (or
+/// `MACH_RCV_INTERRUPTED`) return context before building an asynchronous signal frame on top of it.
+pub fn prepare_interrupted_restart_ctx_for_signal(task: &mut ScheduledProcess, sa_flags: i32) {
+    if task.io_wait_deadline_ns.is_none() || task.sleep_is_post_syscall {
+        return;
+    }
+    let sa_restart = (sa_flags & crate::macos_cli_go_py_consts::SA_RESTART) != 0;
+    match decode_xnu_syscall(task.ctx.rax) {
+        XnuSyscall::UnixBsd(
+            num @ (SYS_SELECT
+            | SYS_SELECT_NOCANCEL
+            | SYS_PSELECT
+            | SYS_PSELECT_NOCANCEL
+            | SYS_POLL
+            | SYS_POLL_NOCANCEL
+            | crate::syscall::SYS_KEVENT
+            | crate::syscall::SYS_KEVENT64
+            | crate::syscall::SYS_SIGSUSPEND
+            | crate::syscall::SYS_SIGSUSPEND_NOCANCEL),
+        ) => {
+            if matches!(
+                num,
+                crate::syscall::SYS_SIGSUSPEND | crate::syscall::SYS_SIGSUSPEND_NOCANCEL
+            ) {
+                clear_sigsuspend_temp_mask(task.proc.pid, task.tid);
+            }
+            task.ctx.rip = task.ctx.rip.wrapping_add(2);
+            task.ctx.rax = Errno::Eintr.code() as u64;
+            task.ctx.rflags |= 1u64;
+            task.io_wait_deadline_ns = None;
+        }
+        XnuSyscall::UnixBsd(
+            SYS_READ
+            | SYS_READ_NOCANCEL
+            | SYS_READV
+            | SYS_READV_NOCANCEL
+            | crate::syscall::SYS_PREAD
+            | crate::syscall::SYS_PREAD_NOCANCEL
+            | crate::syscall::SYS_PREADV
+            | crate::syscall::SYS_PREADV_NOCANCEL
+            | crate::syscall::SYS_WRITE
+            | crate::syscall::SYS_WRITE_NOCANCEL
+            | crate::syscall::SYS_WRITEV
+            | crate::syscall::SYS_WRITEV_NOCANCEL
+            | crate::syscall::SYS_PWRITE
+            | crate::syscall::SYS_PWRITE_NOCANCEL
+            | crate::syscall::SYS_PWRITEV
+            | crate::syscall::SYS_PWRITEV_NOCANCEL
+            | crate::syscall::SYS_GUARDED_WRITE_NP
+            | crate::syscall::SYS_GUARDED_PWRITE_NP
+            | crate::syscall::SYS_GUARDED_WRITEV_NP
+            | SYS_RECVFROM
+            | SYS_RECVFROM_NOCANCEL
+            | SYS_RECVMSG
+            | SYS_RECVMSG_NOCANCEL
+            | crate::syscall::SYS_RECVMSG_X
+            | crate::syscall::SYS_SENDTO
+            | crate::syscall::SYS_SENDTO_NOCANCEL
+            | crate::syscall::SYS_SENDMSG
+            | crate::syscall::SYS_SENDMSG_NOCANCEL
+            | crate::syscall::SYS_SENDMSG_X
+            | crate::syscall::SYS_SENDFILE
+            | SYS_ACCEPT
+            | SYS_ACCEPT_NOCANCEL,
+        ) if !sa_restart => {
+            task.ctx.rip = task.ctx.rip.wrapping_add(2);
+            task.ctx.rax = Errno::Eintr.code() as u64;
+            task.ctx.rflags |= 1u64;
+            task.io_wait_deadline_ns = None;
+        }
+        XnuSyscall::MachTrap(
+            rxnu_hal::arch::MACH_TRAP_MACH_MSG
+            | rxnu_hal::arch::MACH_TRAP_MACH_MSG_OVERWRITE
+            | rxnu_hal::arch::MACH_TRAP_MACH_MSG2,
+        ) => {
+            if (task.ctx.rsi & 0x0400) != 0 {
+                task.ctx.rip = task.ctx.rip.wrapping_add(2);
+                task.ctx.rax = 0x1000_4005;
+                task.ctx.rflags &= !1u64;
+                task.io_wait_deadline_ns = None;
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn task_has_sigsuspend_wake(
     proc: &BsdProcess,
     tid: u64,
@@ -86,16 +172,6 @@ pub(crate) fn current_sched_tid_for_proc(proc: &BsdProcess) -> u64 {
         .unwrap_or_else(|| proc.main_tid())
 }
 
-pub(crate) fn build_ring3_signal_handler_context(
-    proc: &BsdProcess,
-    signo: u32,
-    act: &SigActionEntry,
-    saved_ctx: SavedRing3Context,
-) -> Option<SavedRing3Context> {
-    let cur_tid = current_sched_tid_for_proc(proc);
-    build_ring3_signal_handler_context_for_thread(proc, cur_tid, signo, act, 0, 0, 0, 0, saved_ctx)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_ring3_signal_handler_context_for_thread(
     proc: &BsdProcess,
@@ -108,13 +184,14 @@ pub(crate) fn build_ring3_signal_handler_context_for_thread(
     si_code: i32,
     saved_ctx: SavedRing3Context,
 ) -> Option<SavedRing3Context> {
+    let is_main = tid == proc.main_tid();
     let is_native = proc.task.is_single_user_null_bootstrap();
     let darwin_abi_flags = crate::macos_cli_go_py_consts::SA_ONSTACK
         | crate::macos_cli_go_py_consts::SA_SIGINFO
         | crate::macos_cli_go_py_consts::SA_USERTRAMP
         | crate::macos_cli_go_py_consts::SA_64REGSET;
     if is_native || act.tramp_rip != 0 || (act.sa_flags & darwin_abi_flags) != 0 {
-        let prev_mask = proc.signals.lock().blocked_mask;
+        let prev_mask = proc.signals.lock().blocked_mask_for_thread(tid);
         let built = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
             .build_signal_delivery_frame(
                 proc.pid, tid, signo, act.sa_flags, act.sa_mask, prev_mask,
@@ -128,15 +205,22 @@ pub(crate) fn build_ring3_signal_handler_context_for_thread(
             vm.write_user_bytes(built.siginfo_va, &built.siginfo_bytes).ok()?;
             let _ = vm.write_user_bytes(built.return_slot_va, &0u64.to_le_bytes());
         }
-        proc.signals.lock().set_blocked_mask(built.next_blocked_mask);
+        proc.signals
+            .lock()
+            .set_blocked_mask_for_thread(tid, is_main, built.next_blocked_mask);
         return Some(built.entry_ctx);
     }
     let cr3 = proc.cr3_phys();
     let gs_now = saved_ctx.user_gs_base;
     let prev_mask = {
         let mut sigs = proc.signals.lock();
-        let pm = sigs.blocked_mask;
-        sigs.set_blocked_mask(pm | act.sa_mask | sig_bit(signo));
+        let pm = sigs.blocked_mask_for_thread(tid);
+        let next_mask = if (act.sa_flags & crate::macos_cli_go_py_consts::SA_NODEFER) != 0 {
+            pm | act.sa_mask
+        } else {
+            pm | act.sa_mask | sig_bit(signo)
+        };
+        sigs.set_blocked_mask_for_thread(tid, is_main, next_mask);
         pm
     };
     let uctx_bytes = UContextWire { ctx: saved_ctx, prev_blocked_mask: prev_mask }.encode();
@@ -148,7 +232,7 @@ pub(crate) fn build_ring3_signal_handler_context_for_thread(
     {
         let mut vm = proc.task.vm.lock();
         if vm.write_user_bytes(uctx_va, &uctx_bytes).is_err() {
-            proc.signals.lock().set_blocked_mask(prev_mask);
+            proc.signals.lock().set_blocked_mask_for_thread(tid, is_main, prev_mask);
             return None;
         }
         let _ = vm.write_user_bytes(siginfo_va, &siginfo);
@@ -173,6 +257,13 @@ pub(super) fn preempt_user_exception_bridge(
     let cur = sched.active_idx();
     if cur >= sched.tasks.len() {
         return UserExceptionAction::Unhandled;
+    }
+    if matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+        return match sched.switch_to_next_ready_or_park_cpu(cur) {
+            SyscallAction::SwitchToRing3Context(next_ctx) => UserExceptionAction::SwitchTo(next_ctx),
+            SyscallAction::ExitRing3Session(rc) => UserExceptionAction::ExitSession(rc),
+            _ => UserExceptionAction::ExitSession(0),
+        };
     }
     let cur_tid = sched.tasks[cur].tid;
     let proc = Arc::clone(&sched.tasks[cur].proc);
@@ -314,25 +405,45 @@ pub(crate) fn deliver_sync_self_signal_on_ok0(
     }
 }
 
-pub(crate) fn deliver_pending_signal_or_eintr(
+pub(crate) fn deliver_ulock_signal_or_eintr(
     proc: &Arc<BsdProcess>,
+    cur_tid: u64,
     frame: &SyscallFrame,
+    no_errno: bool,
 ) -> SyscallAction {
-    let cur_tid = current_sched_tid_for_proc(proc);
+    let fallback_act = if no_errno {
+        SyscallAction::ReturnToUser(-(Errno::Eintr.code() as i64))
+    } else {
+        SyscallAction::ReturnBsdError(Errno::Eintr.code())
+    };
     let disp_opt = proc.signals.lock().take_next_disposition_for_thread(proc.pid, cur_tid);
     match disp_opt {
         Some(SignalDisposition::InvokeHandler { sig, action }) => {
             let gs_now = current_syscall_user_gs_base();
-            let mut saved_ctx =
-                frame.to_saved_ring3_context(Errno::Eintr.code() as u64, proc.cr3_phys(), gs_now);
-            saved_ctx.rflags |= 1u64;
+            let eintr_rax = if no_errno {
+                (-(Errno::Eintr.code() as i64)) as u64
+            } else {
+                Errno::Eintr.code() as u64
+            };
+            let mut saved_ctx = frame.to_saved_ring3_context(eintr_rax, proc.cr3_phys(), gs_now);
+            if no_errno {
+                saved_ctx.rflags &= !1u64;
+            } else {
+                saved_ctx.rflags |= 1u64;
+            }
             if let Some(mut sig_ctx) = build_ring3_signal_handler_context_for_thread(
                 proc, cur_tid, sig, &action, 0, 0, 0, 0, saved_ctx,
             ) {
                 sig_ctx.rflags |= 0x200;
+                if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                    let cur = sched.active_idx();
+                    if cur < sched.tasks.len() && sched.tasks[cur].tid == cur_tid {
+                        sched.tasks[cur].ctx = sig_ctx;
+                    }
+                }
                 return SyscallAction::SwitchToRing3Context(sig_ctx);
             }
-            SyscallAction::ReturnBsdError(Errno::Eintr.code())
+            fallback_act
         }
         Some(SignalDisposition::TerminateDefault { sig }) => {
             if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
@@ -340,8 +451,16 @@ pub(crate) fn deliver_pending_signal_or_eintr(
             }
             SyscallAction::ExitRing3Session(-(sig as i64))
         }
-        None => SyscallAction::ReturnBsdError(Errno::Eintr.code()),
+        None => fallback_act,
     }
+}
+
+pub(crate) fn deliver_pending_signal_or_eintr(
+    proc: &Arc<BsdProcess>,
+    frame: &SyscallFrame,
+) -> SyscallAction {
+    let cur_tid = current_sched_tid_for_proc(proc);
+    deliver_ulock_signal_or_eintr(proc, cur_tid, frame, false)
 }
 
 pub(super) fn handle_preempt_sigsuspend_syscall(frame: &SyscallFrame) -> SyscallAction {
@@ -357,22 +476,23 @@ pub(super) fn handle_preempt_sigsuspend_syscall(frame: &SyscallFrame) -> Syscall
         let _ = sched.pump_process_workqueues(&p);
         (p, tid)
     };
+    let is_main = cur_tid == proc.main_tid();
     let (eff_temp, disp_opt) = {
         let mut sigs = proc.signals.lock();
-        let prev = sigs.blocked_mask;
+        let prev = sigs.blocked_mask_for_thread(cur_tid);
         let (eff_temp, _) = proc.vfs.phase23.adjtime_sigsuspend.evaluate_sigsuspend_raw(
             proc.pid,
             prev,
             frame.arg0_rdi as u32,
             sigs.pending_mask,
         );
-        sigs.set_blocked_mask(eff_temp);
+        sigs.set_blocked_mask_for_thread(cur_tid, is_main, eff_temp);
         let disp = if sigs.has_deliverable_for_thread(proc.pid, cur_tid) {
             sigs.take_next_disposition_for_thread(proc.pid, cur_tid)
         } else {
             None
         };
-        sigs.set_blocked_mask(prev);
+        sigs.set_blocked_mask_for_thread(cur_tid, is_main, prev);
         (eff_temp, disp)
     };
     if let Some(disp) = disp_opt {
@@ -393,6 +513,12 @@ pub(super) fn handle_preempt_sigsuspend_syscall(frame: &SyscallFrame) -> Syscall
                     &proc, cur_tid, sig, &action, 0, 0, 0, 0, saved_ctx,
                 ) {
                     sig_ctx.rflags |= 0x200;
+                    if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
+                        let cur = sched.active_idx();
+                        if cur < sched.tasks.len() && sched.tasks[cur].tid == cur_tid {
+                            sched.tasks[cur].ctx = sig_ctx;
+                        }
+                    }
                     SyscallAction::SwitchToRing3Context(sig_ctx)
                 } else {
                     SyscallAction::ReturnBsdError(Errno::Eintr.code())

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 //! `drv-virtio-gpu` — 100% `#![forbid(unsafe_code)]` PCIe `virtio-gpu-pci` (`1af4:1050`)
-//! VirtIO 1.0 Modern `controlq` + `cursorq` Hardware Cursor, Double-Buffered Damage-Rect
+//! VirtIO 1.0 Modern `controlq` + `cursorq` Hardware Cursor, Double-Buffered Dirty-Tile
 //! Compositor, Dual-Head UEFI GOP Live Scanout Mirror & Cross-Process Zero-Copy `IOSurfaceRoot` Service.
 
 extern crate alloc;
@@ -17,7 +17,10 @@ pub mod iosurface_legacy;
 pub mod pci_driver;
 
 pub use consts::*;
-pub use dirty_rect::{diff_vram_words_dirty_rect, diff_vram_words_dirty_rects, DirtyBandAccumulator};
+pub use dirty_rect::{
+    coalesce_damage_rects_cap, diff_vram_words_dirty_rect, diff_vram_words_dirty_rects,
+    DirtyBandAccumulator, TileSpanBoundingBoxBuilder, DIRTY_TILES_PER_ROW, DIRTY_TILE_WIDTH_PX,
+};
 pub use gop_mirror::{
     GopMirrorTelemetry, VirtioGopScanoutMirror, GOP_MIRROR_ACTIVE_VBL_STRIDE,
     GOP_MIRROR_IDLE_VBL_STRIDE, GOP_MIRROR_MAX_DAMAGE_RECTS,
@@ -441,6 +444,7 @@ impl SimulatedVirtioGpuRings {
             vtd_domain: VtdDomain::new(VIRTIO_GPU_VTD_DOMAIN_ID, 4).map_err(|_| KernReturn::Failure)?,
             use_vtd_iova: false, queue_size: 16, avail_idx: 0, last_used_idx: 0,
             controlq_commands: 0, cursorq_commands: 0, scanout_flushes: 0, damage_rect_flushes: 0,
+            dirty_flushes: 0, transferred_bytes: 0, saved_bytes: 0,
             page_flips: 0, active_resource_id: 0, backbuffer_resource_id: 0, double_buffered: false,
             cursor_resource_id: 0, cursor_x: 0, cursor_y: 0, registered_resources: BTreeMap::new(),
             display_width, display_height, display_enabled: true, edid_negotiated: true,

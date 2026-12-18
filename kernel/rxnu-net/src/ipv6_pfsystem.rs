@@ -1,5 +1,7 @@
-//! Stage M44 (`v7.4.0`) — Darwin `PF_SYSTEM` (`SYSPROTO_CONTROL` / `SYSPROTO_EVENT`),
-//! Dual-Stack IPv6 (`AF_INET6 = 30`, `SockAddrIn6`, EUI-64 `fe80::`, RFC 4443 `ICMPv6` Echo),
+#![forbid(unsafe_code)]
+
+//! Stage M44 (`v7.4.0`) & Phase LVIII (`M286b`) — Darwin `PF_SYSTEM` (`SYSPROTO_CONTROL` / `SYSPROTO_EVENT`),
+//! Dual-Stack IPv6 (`AF_INET6 = 30`, `SockAddrIn6`, `[::1]` Loopback TCP/UDP, EUI-64 `fe80::`, RFC 4443 `ICMPv6` Echo),
 //! & `net.inet.{tcp,udp,raw}.pcblist_n` Binary `sysctl` Encoder (`#pragma pack(4)` `XSO_*` Chunks).
 
 use super::*;
@@ -217,6 +219,42 @@ fn tcp_state_to_darwin_tcps(st: TcpState) -> i32 {
 }
 
 impl NetStack {
+    /// Validates whether `(raw_addr, raw_scope_id)` belongs to a local IPv6 interface (`::1`, `::` when
+    /// `allow_unspec`, `fe80::1` on `lo0`, `link_local_eui64(local_mac, 2)` on `en0`, or `fe80::` scoped to `lo0`/`en0`).
+    pub(crate) fn validate_local_ipv6_addr(
+        local_mac: [u8; 6],
+        raw_addr: [u8; 16],
+        raw_scope_id: u32,
+        allow_unspec: bool,
+    ) -> Option<([u8; 16], u32)> {
+        let (clean, emb) = SockAddrIn6::strip_kame_scope(raw_addr);
+        let scope = if raw_scope_id != 0 { raw_scope_id } else { emb };
+        if allow_unspec && clean == SockAddrIn6::UNSPEC_ADDR && scope == 0 {
+            return Some((clean, 0));
+        }
+        if clean == SockAddrIn6::LOOPBACK_ADDR && (scope == 0 || scope == 1) {
+            return Some((clean, scope));
+        }
+        let lo0_ll = SockAddrIn6::link_local_lo0(false);
+        let en0_ll = SockAddrIn6::link_local_eui64(local_mac, 2, false);
+        if clean == lo0_ll && (scope == 0 || scope == 1) {
+            return Some((clean, scope));
+        }
+        if clean == en0_ll && (scope == 0 || scope == 2) {
+            return Some((clean, scope));
+        }
+        let is_fe80 = clean[0] == 0xFE && (clean[1] & 0xC0) == 0x80;
+        if is_fe80
+            && clean != SockAddrIn6::UNSPEC_ADDR
+            && clean != lo0_ll
+            && clean != en0_ll
+            && (scope == 1 || scope == 2)
+        {
+            return Some((clean, scope));
+        }
+        None
+    }
+
     pub fn socket_domain(&self, sid: u32) -> Result<u8, NetError> {
         let g = self.inner.lock();
         Ok(g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?.domain)
@@ -258,7 +296,17 @@ impl NetStack {
             return Ok(v6);
         }
         let port = sock.local.map(|s| s.port).unwrap_or(0);
-        Ok(SockAddrIn6::loopback(port))
+        let addr = if sock.local.is_some() {
+            SockAddrIn6::LOOPBACK_ADDR
+        } else {
+            SockAddrIn6::UNSPEC_ADDR
+        };
+        Ok(SockAddrIn6 {
+            port,
+            flowinfo: 0,
+            addr,
+            scope_id: 0,
+        })
     }
 
     pub fn getpeername_v6(&self, sid: u32) -> Result<SockAddrIn6, NetError> {
@@ -290,43 +338,113 @@ impl NetStack {
         Ok(sock.kev_filter)
     }
 
-    pub fn bind_v6(&self, sid: u32, sa6: SockAddrIn6) -> Result<(), NetError> {
-        {
-            let mut g = self.inner.lock();
-            if let Some(s) = g.sockets.get_mut(&sid) {
-                s.local_v6 = Some(sa6);
+    pub fn bind_v6(&self, sid: u32, mut sa6: SockAddrIn6) -> Result<(), NetError> {
+        let clean_sa6 = {
+            let g = self.inner.lock();
+            let s = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
+            if s.domain != AF_INET6 {
+                return Err(NetError::BadFamily);
             }
-        }
-        let ip4 = if sa6.addr == SockAddrIn6::UNSPEC_ADDR {
+            let (clean_addr, norm_scope) =
+                Self::validate_local_ipv6_addr(g.local_mac, sa6.addr, sa6.scope_id, true)
+                    .ok_or(NetError::AddrNotAvail)?;
+            sa6.addr = clean_addr;
+            sa6.scope_id = norm_scope;
+            sa6
+        };
+        let ip4 = if clean_sa6.addr == SockAddrIn6::UNSPEC_ADDR {
             [0, 0, 0, 0]
         } else {
             [127, 0, 0, 1]
         };
-        self.bind(sid, SockAddrIn { ip: ip4, port: sa6.port })
+        self.bind_with_domain(
+            sid,
+            Some(AF_INET6),
+            SockAddrIn {
+                ip: ip4,
+                port: clean_sa6.port,
+            },
+            Some(clean_sa6),
+        )
+        .map(|_| ())
     }
 
-    pub fn connect_v6(&self, sid: u32, dst6: SockAddrIn6) -> Result<(), NetError> {
-        let is_icmp6 = {
+    pub fn connect_v6(&self, sid: u32, mut dst6: SockAddrIn6) -> Result<(), NetError> {
+        let (is_icmp6, prev_local_v6, prev_remote_v6) = {
             let mut g = self.inner.lock();
+            let local_mac = g.local_mac;
             let sock = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
-            sock.remote_v6 = Some(dst6);
-            if sock.local_v6.is_none() {
-                sock.local_v6 = Some(SockAddrIn6 {
-                    port: 0,
-                    flowinfo: 0,
-                    addr: dst6.addr,
-                    scope_id: dst6.scope_id,
-                });
+            if sock.domain != AF_INET6 {
+                return Err(NetError::BadFamily);
             }
-            sock.proto_kind == SocketProtoKind::Icmp
+            let (mut clean_addr, emb) = SockAddrIn6::strip_kame_scope(dst6.addr);
+            let norm_scope = if dst6.scope_id != 0 { dst6.scope_id } else { emb };
+            if clean_addr == SockAddrIn6::UNSPEC_ADDR && norm_scope == 0 {
+                clean_addr = SockAddrIn6::LOOPBACK_ADDR;
+            }
+            let (valid_addr, valid_scope) =
+                Self::validate_local_ipv6_addr(local_mac, clean_addr, norm_scope, false)
+                    .ok_or(NetError::Unreachable)?;
+            dst6.addr = valid_addr;
+            dst6.scope_id = valid_scope;
+
+            if sock.sock_type == SOCK_STREAM {
+                if sock.tcp_state == TcpState::SynSent {
+                    return Err(NetError::AlreadyConnecting);
+                }
+                if sock.tcp_state == TcpState::Established {
+                    return Err(NetError::AlreadyConnected);
+                }
+                if sock.last_error == 61 {
+                    return Err(NetError::ConnRefused);
+                }
+            }
+            let prev_l6 = sock.local_v6;
+            let prev_r6 = sock.remote_v6;
+            sock.remote_v6 = Some(dst6);
+            match sock.local_v6 {
+                None => {
+                    sock.local_v6 = Some(SockAddrIn6 {
+                        port: 0,
+                        flowinfo: 0,
+                        addr: dst6.addr,
+                        scope_id: dst6.scope_id,
+                    });
+                }
+                Some(mut lv6) if lv6.addr == SockAddrIn6::UNSPEC_ADDR => {
+                    lv6.addr = dst6.addr;
+                    lv6.scope_id = dst6.scope_id;
+                    sock.local_v6 = Some(lv6);
+                }
+                Some(_) => {}
+            }
+            (
+                sock.proto_kind == SocketProtoKind::Icmp,
+                prev_l6,
+                prev_r6,
+            )
         };
         if is_icmp6 {
             return Ok(());
         }
-        self.connect(sid, SockAddrIn { ip: [127, 0, 0, 1], port: dst6.port })
+        if let Err(e) = self.connect(
+            sid,
+            SockAddrIn {
+                ip: [127, 0, 0, 1],
+                port: dst6.port,
+            },
+        ) {
+            let mut g = self.inner.lock();
+            if let Some(sock) = g.sockets.get_mut(&sid) {
+                sock.local_v6 = prev_local_v6;
+                sock.remote_v6 = prev_remote_v6;
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
-    /// Sends an IPv6 datagram or `IPPROTO_ICMPV6` (`58`) packet on `sid`.
+    /// Sends an IPv6 stream segment, datagram, or `IPPROTO_ICMPV6` (`58`) packet on `sid`.
     /// Responds synchronously to local/link-local `ICMP6_ECHO_REQUEST` (`128`) with a verified
     /// RFC 4443 `ICMP6_ECHO_REPLY` (`129`)!
     pub fn sendto_v6(
@@ -335,19 +453,40 @@ impl NetStack {
         payload: &[u8],
         dst_override: Option<SockAddrIn6>,
     ) -> Result<usize, NetError> {
-        let (is_icmp, dst6, local_mac) = {
+        let (is_icmp, sock_type, dst6, local_mac) = {
             let g = self.inner.lock();
             let sock = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
             let d = dst_override
                 .or(sock.remote_v6)
                 .unwrap_or_else(|| SockAddrIn6::loopback(0));
-            (sock.proto_kind == SocketProtoKind::Icmp, d, g.local_mac)
+            (
+                sock.proto_kind == SocketProtoKind::Icmp,
+                sock.sock_type,
+                d,
+                g.local_mac,
+            )
         };
         if !is_icmp {
-            let dst4 = Some(SockAddrIn {
-                ip: [127, 0, 0, 1],
-                port: dst6.port,
-            });
+            let dst4 = if sock_type == SOCK_DGRAM {
+                if let Some(d6) = dst_override {
+                    let (mut clean, emb) = SockAddrIn6::strip_kame_scope(d6.addr);
+                    let sc = if d6.scope_id != 0 { d6.scope_id } else { emb };
+                    if clean == SockAddrIn6::UNSPEC_ADDR && sc == 0 {
+                        clean = SockAddrIn6::LOOPBACK_ADDR;
+                    }
+                    if Self::validate_local_ipv6_addr(local_mac, clean, sc, false).is_none() {
+                        return Err(NetError::Unreachable);
+                    }
+                    Some(SockAddrIn {
+                        ip: [127, 0, 0, 1],
+                        port: d6.port,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             return self.sendto(sid, payload, dst4);
         }
         if payload.len() < 8 {
@@ -415,7 +554,7 @@ impl NetStack {
         sid: u32,
         dst: &mut [u8],
     ) -> Result<(usize, Option<(SockAddrIn6, u32)>), NetError> {
-        {
+        let saved_remote_v6 = {
             let mut g = self.inner.lock();
             let sock = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
             if let Some((from6, if_idx, pkt)) = sock.rx_dgrams_v6.pop_front() {
@@ -424,9 +563,17 @@ impl NetStack {
                 dst[..n].copy_from_slice(&pkt[..n]);
                 return Ok((n, Some((from6, if_idx))));
             }
-        }
+            sock.remote_v6
+        };
         let (n, peer4) = self.recvfrom(sid, dst)?;
-        let peer6 = peer4.map(|p4| (SockAddrIn6::loopback(p4.port), 1u32));
+        let peer6 = match (saved_remote_v6, peer4) {
+            (Some(rv6), Some(_)) => {
+                let if_idx = if rv6.scope_id == 2 { 2 } else { 1 };
+                Some((rv6, if_idx))
+            }
+            (None, Some(p4)) => Some((SockAddrIn6::loopback(p4.port), 1u32)),
+            (_, None) => None,
+        };
         Ok((n, peer6))
     }
 

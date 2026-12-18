@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Stage M34 (`v5.4.0`) .. Phase LVII (`M282b`, `v56.0.0`) — Target-Task & Target-Thread-Bound
+//! Stage M34 (`v5.4.0`) .. Phase LVIII (`M289a`, `v57.0.0`) — Target-Task & Target-Thread-Bound
 //! Mach & `launchd` MIG Subsystems (`host_priv 400`, `task 3400`, `thread_act 3600`,
 //! `mach_vm 4800`, `memory_entry 4900`, `dirhelper 47212..=47220`).
 
@@ -9,6 +9,8 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use rxnu_mach::kmsg::{copyin_port_right, InFlightPortRight};
 use rxnu_mach::wire::{MACH_MSG_OOL_PORTS_DESCRIPTOR, MACH_MSG_TYPE_MAKE_SEND};
+
+mod task_suspend_mig;
 
 const X86_THREAD_STATE: u32 = 1;
 const X86_THREAD_STATE64: u32 = 4;
@@ -171,16 +173,23 @@ impl IokitMigServer {
     }
 
     pub(super) fn resolve_target_task(&self, caller: &Arc<MachTaskContext>, remote_port: PortName) -> Arc<MachTaskContext> {
-        let target_pid_opt = caller.ipc.lock().lookup_receive_or_send(remote_port).ok().and_then(|p| match *p.kobject() {
-            KernelObject::Task { pid, .. } | KernelObject::Thread { pid, .. } => Some(pid),
-            _ => None,
-        });
-        if let Some(tpid) = target_pid_opt {
-            if tpid == caller.pid {
-                return Arc::clone(caller);
-            }
-            if let Some(found) = self.lookup_task_by_pid(tpid) {
-                return found;
+        let port_opt = caller.ipc.lock().lookup_receive_or_send(remote_port).ok();
+        if let Some(p) = port_opt {
+            match *p.kobject() {
+                KernelObject::Task { pid, .. } | KernelObject::Thread { pid, .. } => {
+                    if pid == caller.pid {
+                        return Arc::clone(caller);
+                    }
+                    if let Some(found) = self.lookup_task_by_pid(pid) {
+                        return found;
+                    }
+                }
+                KernelObject::IoMemoryEntry(_) => {
+                    if let Some(found) = self.resolve_suspension_token_target(&p) {
+                        return found;
+                    }
+                }
+                _ => {}
             }
         }
         Arc::clone(caller)
@@ -550,95 +559,26 @@ impl IokitMigServer {
                 });
                 Self::encode_ool_ports_reply(caller, req_hdr, &[Some(th_port)])
             }
-            3403 => {
-                if req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 4 {
-                    let desc_cnt = u32::from_le_bytes(body[MachMsgHeaderWire::SIZE..MachMsgHeaderWire::SIZE + 4].try_into().unwrap()) as usize;
-                    if desc_cnt == 1 && body.len() >= MachMsgHeaderWire::SIZE + 20 && body[MachMsgHeaderWire::SIZE + 15] == MACH_MSG_OOL_PORTS_DESCRIPTOR {
-                        let addr = u64::from_le_bytes(body[MachMsgHeaderWire::SIZE + 4..MachMsgHeaderWire::SIZE + 12].try_into().unwrap());
-                        let cnt = u32::from_le_bytes(body[MachMsgHeaderWire::SIZE + 16..MachMsgHeaderWire::SIZE + 20].try_into().unwrap()) as usize;
-                        let take = cnt.min(16);
-                        let mut vec_ports = Vec::with_capacity(take);
-                        if addr != 0 && take > 0 {
-                            if let Ok(raw) = caller.vm.lock().read_user_bytes(addr, take * 4) {
-                                let ipc = caller.ipc.lock();
-                                for ch in raw.chunks_exact(4) {
-                                    let pn = PortName(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
-                                    vec_ports.push(ipc.lookup_receive_or_send(pn).ok());
-                                }
-                            }
-                        }
-                        target.set_registered_ports(vec_ports);
-                    } else {
-                        let take = desc_cnt.min(16);
-                        let mut vec_ports = Vec::with_capacity(take);
-                        let mut ipc = caller.ipc.lock();
-                        for idx in 0..take {
-                            let off = MachMsgHeaderWire::SIZE + 4 + idx * 12;
-                            if off + 12 > body.len() { break; }
-                            if let Ok(pd) = MachPortDescriptorWire::decode(&body[off..off + 12]) {
-                                if pd.name.raw() == 0 {
-                                    vec_ports.push(None);
-                                } else if let Ok(Some(ir)) = copyin_port_right(&mut ipc, pd.name, pd.disposition) {
-                                    vec_ports.push(Some(ir.consume().0));
-                                } else {
-                                    vec_ports.push(ipc.lookup_receive_or_send(pd.name).ok());
-                                }
-                            } else {
-                                vec_ports.push(None);
-                            }
-                        }
-                        target.set_registered_ports(vec_ports);
-                    }
-                }
-                Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
-            }
-            3404 => {
-                let reg = target.get_registered_ports();
-                let mut pnames = [PortName::NULL; 3];
-                {
-                    let mut ipc = caller.ipc.lock();
-                    for (i, slot) in pnames.iter_mut().enumerate() {
-                        if let Some(Some(p)) = reg.get(i) {
-                            if p.is_active() {
-                                *slot = ipc.insert_send_right(Arc::clone(p)).unwrap_or(PortName::NULL);
-                            }
-                        }
-                    }
-                }
-                let mut out = Vec::with_capacity(64);
-                MachMsgHeaderWire {
-                    msgh_bits: MACH_MSGH_BITS_COMPLEX | mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
-                    msgh_size: 0,
-                    msgh_remote_port: req_hdr.msgh_local_port,
-                    msgh_local_port: PortName::NULL,
-                    msgh_voucher_port: 0,
-                    msgh_id: req_hdr.msgh_id.wrapping_add(100),
-                }
-                .encode(&mut out);
-                out.extend_from_slice(&3u32.to_le_bytes());
-                for pn in pnames {
-                    MachPortDescriptorWire { name: pn, disposition: MACH_MSG_TYPE_MOVE_SEND }.encode(&mut out);
-                }
-                finalize_mach_msg_size(&mut out);
-                Ok(out)
-            }
+            3403 => self.srv_3403_mach_ports_register(&target, caller, req_hdr, body),
+            3404 => self.srv_3404_mach_ports_lookup(&target, caller, req_hdr),
             3407 => {
                 if target.pid > 1 { target.set_suspended(true); }
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
-            3408 | 3437 => {
+            3408 => {
+                task_suspend_mig::mark_all_tokens_resumed_for_pid(target.pid);
                 target.set_suspended(false);
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
-            3436 | 3457 | 3458 => {
-                if req_hdr.msgh_id == 3436 && target.pid > 1 { target.set_suspended(true); }
+            3436 => Ok(self.srv_3436_task_suspend2(&target, caller, req_hdr)),
+            3437 => self.srv_3437_task_resume2(caller, req_hdr, body),
+            3457 | 3458 => {
                 let tok = caller
                     .ipc
                     .lock()
                     .insert_send_right(IpcPort::new_kobject(KernelObject::Task { pid: target.pid, uid: target.uid }))
                     .unwrap_or(PortName::NULL);
-                let disp = if req_hdr.msgh_id == 3436 { MACH_MSG_TYPE_MOVE_SEND_ONCE } else { MACH_MSG_TYPE_MOVE_SEND };
-                Ok(Self::encode_single_port_complex_reply_with_disp(req_hdr, tok, disp, None))
+                Ok(Self::encode_single_port_complex_reply_with_disp(req_hdr, tok, MACH_MSG_TYPE_MOVE_SEND, None))
             }
             MIG_TASK_INFO | MIG_TASK_POLICY_GET => self.srv_3405_task_info(&target, caller, req_hdr, body),
             MIG_TASK_GET_SPECIAL_PORT => self.srv_3409_task_get_special_port_for(&target, caller, req_hdr, body),

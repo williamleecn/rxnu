@@ -1,9 +1,10 @@
 //! `rxnu-bsd::signal` — 100% `#![forbid(unsafe_code)]` Darwin / POSIX Signals (`sigaction` `#46`,
 //! `kill` `#37`, `sigprocmask` `#48`, `sigreturn` `#184`), authentic `sigmask(s) = 1 << (s - 1)`,
-//! `SIG_DFL` termination / ignore semantics, `execve` handler reset, CPU fault -> signal mapping,
-//! and 16-byte-aligned 688-byte `UContextWire` (`176B GPR/mask + 512B FXSAVE64`).
+//! per-thread signal masks (`thread_blocked_masks`), `SIG_DFL` termination / ignore semantics,
+//! `execve` handler reset, CPU fault -> signal mapping, and 688-byte `UContextWire`.
 
 use crate::errno::{BsdResult, Errno};
+use alloc::collections::BTreeMap;
 use rxnu_hal::arch::{AvxYmmHiArea, FxsaveArea, SavedRing3Context};
 
 pub const SIGHUP: u32 = 1;
@@ -206,6 +207,7 @@ pub struct SignalTable {
     actions: [SigActionEntry; (NSIG_MAX as usize) + 1],
     pub pending_mask: u32,
     pub blocked_mask: u32,
+    thread_blocked_masks: BTreeMap<u64, u32>,
 }
 
 impl Default for SignalTable {
@@ -225,6 +227,7 @@ impl SignalTable {
             }; (NSIG_MAX as usize) + 1],
             pending_mask: 0,
             blocked_mask: 0,
+            thread_blocked_masks: BTreeMap::new(),
         }
     }
 
@@ -241,17 +244,21 @@ impl SignalTable {
         }
         let prev = self.actions[sig as usize];
         self.actions[sig as usize] = entry;
+        let bit = sig_bit(sig);
+        let no_thread_blocks = (self.blocked_mask & bit) == 0
+            && self.thread_blocked_masks.values().all(|&m| (m & bit) == 0);
         if entry.handler_rip == SIG_IGN
-            || (entry.handler_rip == SIG_DFL && is_default_ignore_signal(sig))
+            || (entry.handler_rip == SIG_DFL && is_default_ignore_signal(sig) && no_thread_blocks)
         {
-            self.pending_mask &= !sig_bit(sig);
+            self.pending_mask &= !bit;
         }
         Ok(prev)
     }
 
-    /// POSIX `execve` signal reset: caught handlers (`handler_rip > SIG_IGN`) reset to `SIG_DFL`,
-    /// while `SIG_IGN` and `blocked_mask` are preserved across `execve`!
+    /// POSIX `execve` signal reset: caught handlers (`handler_rip > SIG_IGN`) reset to `SIG_DFL`
+    /// and non-main worker thread masks are cleared while preserving `SIG_IGN` and `blocked_mask`.
     pub fn reset_for_exec(&mut self) {
+        self.thread_blocked_masks.clear();
         for sig in 1..=NSIG_MAX {
             let act = &mut self.actions[sig as usize];
             if act.handler_rip > SIG_IGN {
@@ -263,9 +270,76 @@ impl SignalTable {
         }
     }
 
+    /// Resets `thread_blocked_masks` for a `fork()` child so it inherits only the calling
+    /// parent thread's blocked mask without carrying stale sibling worker thread masks.
+    pub(crate) fn reset_for_fork(&mut self, parent_tid: u64) {
+        let inherited = self.blocked_mask_for_thread(parent_tid);
+        self.thread_blocked_masks.clear();
+        self.blocked_mask = inherited;
+    }
+
+    #[inline]
+    pub fn blocked_mask_for_thread(&self, tid: u64) -> u32 {
+        let raw = if tid != 0 {
+            self.thread_blocked_masks
+                .get(&tid)
+                .copied()
+                .unwrap_or(self.blocked_mask)
+        } else {
+            self.blocked_mask
+        };
+        raw & !UNBLOCKABLE_SIG_MASK
+    }
+
+    #[inline]
+    pub fn set_blocked_mask_for_thread(&mut self, tid: u64, is_main: bool, mask: u32) {
+        let clean = mask & !UNBLOCKABLE_SIG_MASK;
+        if tid != 0 {
+            self.thread_blocked_masks.insert(tid, clean);
+        }
+        if tid == 0 || is_main || self.thread_blocked_masks.len() <= 1 {
+            self.blocked_mask = clean;
+        }
+    }
+
+    #[inline]
+    pub fn ensure_thread_mask_entry(&mut self, main_tid: u64, tid: u64) {
+        let base = self.blocked_mask_for_thread(main_tid);
+        if main_tid != 0 {
+            self.thread_blocked_masks.entry(main_tid).or_insert(base);
+        }
+        if tid != 0 {
+            self.thread_blocked_masks.entry(tid).or_insert(base);
+        }
+    }
+
+    #[inline]
+    pub fn inherit_thread_mask_on_create(&mut self, parent_tid: u64, child_tid: u64) {
+        let inherited = self.blocked_mask_for_thread(parent_tid);
+        if parent_tid != 0 && parent_tid != child_tid {
+            self.thread_blocked_masks
+                .entry(parent_tid)
+                .or_insert(inherited);
+        }
+        if child_tid != 0 {
+            self.thread_blocked_masks.insert(child_tid, inherited);
+        }
+    }
+
+    #[inline]
+    pub fn remove_thread_mask(&mut self, tid: u64) {
+        self.thread_blocked_masks.remove(&tid);
+    }
+
     #[inline]
     pub fn set_blocked_mask(&mut self, mask: u32) {
-        self.blocked_mask = mask & !UNBLOCKABLE_SIG_MASK;
+        let clean = mask & !UNBLOCKABLE_SIG_MASK;
+        self.blocked_mask = clean;
+        if self.thread_blocked_masks.len() == 1 {
+            for m in self.thread_blocked_masks.values_mut() {
+                *m = clean;
+            }
+        }
     }
 
     pub fn post_signal(&mut self, sig: u32) -> BsdResult<()> {
@@ -275,10 +349,10 @@ impl SignalTable {
         if sig != SIGKILL && sig != SIGSTOP {
             let act = self.actions[sig as usize];
             let bit = sig_bit(sig);
+            let no_thread_blocks = (self.blocked_mask & bit) == 0
+                && self.thread_blocked_masks.values().all(|&m| (m & bit) == 0);
             if act.handler_rip == SIG_IGN
-                || (act.handler_rip == SIG_DFL
-                    && is_default_ignore_signal(sig)
-                    && (self.blocked_mask & bit) == 0)
+                || (act.handler_rip == SIG_DFL && is_default_ignore_signal(sig) && no_thread_blocks)
             {
                 return Ok(());
             }
@@ -309,12 +383,23 @@ impl SignalTable {
     }
 
     #[inline]
+    pub fn has_thread_targeted_deliverable(&self, pid: u32, tid: u64) -> bool {
+        let eff = self.blocked_mask_for_thread(tid);
+        crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.has_thread_pending_signal(
+            pid,
+            tid,
+            eff,
+        )
+    }
+
+    #[inline]
     pub fn has_deliverable_for_thread(&self, pid: u32, tid: u64) -> bool {
-        self.has_deliverable_signal()
+        let eff = self.blocked_mask_for_thread(tid);
+        (self.pending_mask & !eff) != 0
             || crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.has_thread_pending_signal(
                 pid,
                 tid,
-                self.blocked_mask,
+                eff,
             )
     }
 
@@ -338,28 +423,9 @@ impl SignalTable {
         Some(SignalDisposition::InvokeHandler { sig, action: act })
     }
 
-    /// Dequeues the next unmasked signal disposition for `(pid, tid)`, prioritizing
-    /// thread-targeted `#328 __pthread_kill` signals (e.g. Go `SIGURG`) before process-wide signals.
-    pub fn take_next_disposition_for_thread(
-        &mut self,
-        pid: u32,
-        tid: u64,
-    ) -> Option<SignalDisposition> {
-        while let Some(tsig) = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
-            .take_thread_pending_signal(pid, tid, self.blocked_mask)
-        {
-            if let Some(disp) = self.resolve_disposition_for_sig(tsig) {
-                return Some(disp);
-            }
-        }
-        self.take_next_disposition()
-    }
-
-    /// Dequeues the next unmasked signal disposition (either invoking a registered user handler
-    /// or terminating the process under `SIG_DFL` / `SIGKILL`).
-    pub fn take_next_disposition(&mut self) -> Option<SignalDisposition> {
-        let eff_blocked = self.blocked_mask & !UNBLOCKABLE_SIG_MASK;
-        let mut deliverable = self.pending_mask & !eff_blocked;
+    fn take_next_disposition_with_mask(&mut self, eff_blocked: u32) -> Option<SignalDisposition> {
+        let clean_blocked = eff_blocked & !UNBLOCKABLE_SIG_MASK;
+        let mut deliverable = self.pending_mask & !clean_blocked;
         if deliverable == 0 {
             return None;
         }
@@ -381,10 +447,39 @@ impl SignalTable {
         None
     }
 
+    /// Dequeues the next unmasked signal disposition for `(pid, tid)`, prioritizing
+    /// thread-targeted `#328 __pthread_kill` signals (e.g. Go `SIGURG`) before process-wide signals.
+    pub fn take_next_disposition_for_thread(
+        &mut self,
+        pid: u32,
+        tid: u64,
+    ) -> Option<SignalDisposition> {
+        let eff = self.blocked_mask_for_thread(tid);
+        while let Some(tsig) = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
+            .take_thread_pending_signal(pid, tid, eff)
+        {
+            if let Some(disp) = self.resolve_disposition_for_sig(tsig) {
+                return Some(disp);
+            }
+        }
+        self.take_next_disposition_with_mask(eff)
+    }
+
+    /// Dequeues the next unmasked signal disposition (either invoking a registered user handler
+    /// or terminating the process under `SIG_DFL` / `SIGKILL`).
+    pub fn take_next_disposition(&mut self) -> Option<SignalDisposition> {
+        let eff = self.blocked_mask & !UNBLOCKABLE_SIG_MASK;
+        self.take_next_disposition_with_mask(eff)
+    }
+
     /// Dequeues an unblocked pending fatal default-action signal (`SIGKILL`, or any signal at
     /// `SIG_DFL` whose default action terminates the process), leaving caught signals untouched.
     pub fn take_pending_default_terminate(&mut self) -> Option<u32> {
-        let eff_blocked = self.blocked_mask & !UNBLOCKABLE_SIG_MASK;
+        let eff_blocked = self
+            .thread_blocked_masks
+            .values()
+            .fold(self.blocked_mask, |acc, &m| acc & m)
+            & !UNBLOCKABLE_SIG_MASK;
         let deliverable = self.pending_mask & !eff_blocked;
         if deliverable == 0 {
             return None;

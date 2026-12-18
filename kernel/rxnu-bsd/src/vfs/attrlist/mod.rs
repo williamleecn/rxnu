@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Stage M41 (`v7.1.0`) — 100% `#![forbid(unsafe_code)]` Darwin VFS `getattrlist` (`#220`),
-//! `fgetattrlist` (`#228`), `getattrlistat` (`#476`), and `getattrlistbulk` (`#461`) Wire Packer
-//! (`xnu/bsd/vfs/vfs_attrlist.c`).
+//! Stage M41 (`v7.1.0`) & Phase LVIII (`M287c`) — 100% `#![forbid(unsafe_code)]` Darwin VFS
+//! `getattrlist` (`#220`), `fgetattrlist` (`#228`), `getattrlistat` (`#476`), and
+//! `getattrlistbulk` (`#461`) Wire Packer (`xnu/bsd/vfs/vfs_attrlist.c`).
 
 use super::attrlist_consts::*;
 use super::xattr_firmlink::VfsMountStatEntry;
@@ -195,7 +195,12 @@ fn fstype_to_vtag(fstype_id: u32) -> u32 {
     }
 }
 
-fn volume_display_name(mnt: &VfsMountStatEntry) -> &'static str {
+fn volume_display_name(mnt: &VfsMountStatEntry) -> &str {
+    if let Some(ref name) = mnt.vol_name {
+        if !name.is_empty() {
+            return name.as_str();
+        }
+    }
     if mnt.mnton == "/" {
         if mnt.fstype_id == 0x11 {
             "macOS Base System"
@@ -332,7 +337,7 @@ impl RamFs {
             b.push_fixed_bytes(0, ATTR_CMN_FNDRINFO, &[0u8; 32]);
         }
         if (cmn & ATTR_CMN_OWNERID) != 0 {
-            b.push_u32(0, ATTR_CMN_OWNERID, 0);
+            b.push_u32(0, ATTR_CMN_OWNERID, mnt.owner);
         }
         if (cmn & ATTR_CMN_GRPID) != 0 {
             b.push_u32(0, ATTR_CMN_GRPID, 0);
@@ -349,8 +354,11 @@ impl RamFs {
 
         // Exact XNU `getvolattrlist` volume attribute order (`ATTR_VOL_SPACEUSED` follows `SPACEAVAIL`!)
         let bsz = (mnt.bsize as i64).max(512);
+        let bfree_clamped = mnt.bfree.min(mnt.blocks);
+        let bavail_clamped = mnt.bavail.min(bfree_clamped);
         let total_bytes = (mnt.blocks as i64).saturating_mul(bsz);
-        let free_bytes = (mnt.bfree as i64).saturating_mul(bsz);
+        let free_bytes = (bfree_clamped as i64).saturating_mul(bsz);
+        let avail_bytes = (bavail_clamped as i64).saturating_mul(bsz);
         let used_bytes = total_bytes.saturating_sub(free_bytes);
 
         if (vol & ATTR_VOL_FSTYPE) != 0 {
@@ -367,7 +375,7 @@ impl RamFs {
             b.push_i64(1, ATTR_VOL_SPACEFREE, free_bytes);
         }
         if (vol & ATTR_VOL_SPACEAVAIL) != 0 {
-            b.push_i64(1, ATTR_VOL_SPACEAVAIL, free_bytes);
+            b.push_i64(1, ATTR_VOL_SPACEAVAIL, avail_bytes);
         }
         if (vol & ATTR_VOL_SPACEUSED) != 0 {
             b.push_i64(1, ATTR_VOL_SPACEUSED, used_bytes);
@@ -379,7 +387,8 @@ impl RamFs {
             b.push_i64(1, ATTR_VOL_ALLOCATIONCLUMP, bsz);
         }
         if (vol & ATTR_VOL_IOBLOCKSIZE) != 0 {
-            b.push_u32(1, ATTR_VOL_IOBLOCKSIZE, 65_536);
+            let iob = if mnt.iosize > 0 { mnt.iosize } else { 65_536 };
+            b.push_u32(1, ATTR_VOL_IOBLOCKSIZE, iob);
         }
         if (vol & ATTR_VOL_OBJCOUNT) != 0 {
             b.push_u32(1, ATTR_VOL_OBJCOUNT, mnt.files as u32);
@@ -444,7 +453,10 @@ impl RamFs {
             b.push_fixed_bytes(1, ATTR_VOL_CAPABILITIES, &caps);
         }
         if (vol & ATTR_VOL_UUID) != 0 {
-            b.push_fixed_bytes(1, ATTR_VOL_UUID, &deterministic_vol_uuid(mnt.fsid0));
+            let vol_uuid = mnt
+                .vol_uuid
+                .unwrap_or_else(|| deterministic_vol_uuid(mnt.fsid0));
+            b.push_fixed_bytes(1, ATTR_VOL_UUID, &vol_uuid);
         }
         if (vol & ATTR_VOL_MOUNTEXTFLAGS) != 0 {
             b.push_u32(1, ATTR_VOL_MOUNTEXTFLAGS, 0);
@@ -478,7 +490,7 @@ impl RamFs {
             b.push_u32(1, ATTR_VOL_FSSUBTYPE, mnt.fssubtype);
         }
         if (vol & ATTR_VOL_OWNER) != 0 {
-            b.push_u32(1, ATTR_VOL_OWNER, 0);
+            b.push_u32(1, ATTR_VOL_OWNER, mnt.owner);
         }
         if (vol & ATTR_VOL_INFO) != 0 {
             b.actual[1] |= ATTR_VOL_INFO;

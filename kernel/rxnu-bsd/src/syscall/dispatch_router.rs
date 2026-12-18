@@ -145,7 +145,13 @@ impl XnuSyscallRouter {
                     child_pid,
                     proc.euid.load(Ordering::Acquire),
                 );
-                let gs_now = current_syscall_user_gs_base();
+                let active_tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                let raw_gs = current_syscall_user_gs_base();
+                let gs_now = if raw_gs != 0 {
+                    raw_gs
+                } else {
+                    proc.thread_user_gs_base(active_tid).unwrap_or(0)
+                };
                 let mut child_ctx =
                     frame.to_saved_ring3_context(proc.pid as u64, child.cr3_phys(), gs_now);
                 child_ctx.rdx = 1;
@@ -257,7 +263,14 @@ impl XnuSyscallRouter {
                 stats.bsd_syscalls += 1;
                 let uctx_ptr = frame.arg0_rdi;
                 let infostyle = frame.arg1_rsi as u32;
-                let gs_now = current_syscall_user_gs_base();
+                let main_tid = proc.main_tid();
+                let active_tid = self.current_active_tid().unwrap_or(main_tid);
+                let raw_gs = current_syscall_user_gs_base();
+                let gs_now = if raw_gs != 0 {
+                    raw_gs
+                } else {
+                    proc.thread_user_gs_base(active_tid).unwrap_or(0)
+                };
                 let cr3 = proc.cr3_phys();
                 let u56 = match proc.task.vm.lock().read_user_bytes(
                     uctx_ptr,
@@ -293,7 +306,17 @@ impl XnuSyscallRouter {
                             .restore_from_sigreturn(&u56, &mraw, cr3, gs_now, eff_style)
                         {
                             Ok((restored_ctx, restored_mask)) => {
-                                proc.signals.lock().set_blocked_mask(restored_mask);
+                                let mut sigs = proc.signals.lock();
+                                if active_tid != main_tid {
+                                    let m = sigs.blocked_mask_for_thread(main_tid);
+                                    sigs.set_blocked_mask_for_thread(main_tid, true, m);
+                                }
+                                sigs.set_blocked_mask_for_thread(
+                                    active_tid,
+                                    active_tid == main_tid,
+                                    restored_mask,
+                                );
+                                drop(sigs);
                                 SyscallAction::SwitchToRing3Context(restored_ctx)
                             }
                             Err(e) => SyscallAction::ReturnBsdError(e.code()),
@@ -308,7 +331,17 @@ impl XnuSyscallRouter {
                 };
                 match UContextWire::decode(&raw, cr3, gs_now) {
                     Ok(uctx) => {
-                        proc.signals.lock().set_blocked_mask(uctx.prev_blocked_mask);
+                        let mut sigs = proc.signals.lock();
+                        if active_tid != main_tid {
+                            let m = sigs.blocked_mask_for_thread(main_tid);
+                            sigs.set_blocked_mask_for_thread(main_tid, true, m);
+                        }
+                        sigs.set_blocked_mask_for_thread(
+                            active_tid,
+                            active_tid == main_tid,
+                            uctx.prev_blocked_mask,
+                        );
+                        drop(sigs);
                         SyscallAction::SwitchToRing3Context(uctx.ctx)
                     }
                     Err(e) => SyscallAction::ReturnBsdError(e.code()),
@@ -354,7 +387,11 @@ impl XnuSyscallRouter {
                         0,
                     );
                 }
-                let disp_opt = proc.signals.lock().take_next_disposition();
+                let active_tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                let disp_opt = proc
+                    .signals
+                    .lock()
+                    .take_next_disposition_for_thread(proc.pid, active_tid);
                 if let Some(disp) = disp_opt {
                     match disp {
                         crate::signal::SignalDisposition::TerminateDefault { sig } => {
@@ -362,21 +399,28 @@ impl XnuSyscallRouter {
                         }
                         crate::signal::SignalDisposition::InvokeHandler { sig, action } => {
                             let gs_now = current_syscall_user_gs_base();
+                            let eff_gs = if gs_now != 0 {
+                                gs_now
+                            } else {
+                                proc.thread_user_gs_base(active_tid).unwrap_or(0)
+                            };
                             let cr3 = proc.cr3_phys();
                             let (rax_ret, cf_flag) = match sys_res {
                                 Ok(v) => (v as u64, false),
                                 Err(e) => (e.code() as u64, true),
                             };
                             let mut saved_ctx =
-                                frame.to_saved_ring3_context(rax_ret, cr3, gs_now);
+                                frame.to_saved_ring3_context(rax_ret, cr3, eff_gs);
                             if cf_flag {
                                 saved_ctx.rflags |= 1;
                             } else {
                                 saved_ctx.rflags &= !1;
                             }
-                            if let Some(sig_ctx) = crate::sched::build_ring3_signal_handler_context(
-                                proc, sig, &action, saved_ctx,
-                            ) {
+                            if let Some(sig_ctx) =
+                                crate::sched::wait_sig::build_ring3_signal_handler_context_for_thread(
+                                    proc, active_tid, sig, &action, 0, 0, 0, 0, saved_ctx,
+                                )
+                            {
                                 return SyscallAction::SwitchToRing3Context(sig_ctx);
                             }
                         }
@@ -391,7 +435,11 @@ impl XnuSyscallRouter {
                 stats.mdep_traps += 1;
                 match set_active_syscall_user_gs_base(frame.arg0_rdi) {
                     Ok(()) => {
-                        *proc.cthread_tls_base.lock() = frame.arg0_rdi;
+                        let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                        proc.register_thread(tid, frame.arg0_rdi);
+                        if tid == proc.main_tid() {
+                            *proc.cthread_tls_base.lock() = frame.arg0_rdi;
+                        }
                         SyscallAction::ReturnToUser(0)
                     }
                     Err(_) => SyscallAction::ReturnToUser(KernReturn::InvalidAddress.code() as i64),

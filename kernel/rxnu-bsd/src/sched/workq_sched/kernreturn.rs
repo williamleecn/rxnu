@@ -19,9 +19,11 @@ impl SchedulerInner {
         if pending_plain.get(&proc.pid).map_or(false, |q| !q.is_empty()) {
             return true;
         }
-        let wq_ready = {
+        let wq_ready = if !owners.has_event_mgr(proc.pid) || !owners.has_workq_kevent(proc.pid) {
             let wq_kq = proc.workq_kqueue.lock();
             !wq_kq.is_empty() && wq_kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns)
+        } else {
+            false
         };
         if wq_ready {
             return true;
@@ -158,6 +160,19 @@ impl SchedulerInner {
                         o
                     })
                     .unwrap_or(WorkqOwner::Idle);
+                match prev_owner {
+                    WorkqOwner::Workloop(kqid) => {
+                        if let Some(kq) = proc.workloop_kqueues.lock().get(&kqid).cloned() {
+                            kq.clear_in_flight_oneshots_for_tid(cur_tid);
+                        }
+                    }
+                    WorkqOwner::EventManager | WorkqOwner::WorkqKevent => {
+                        proc.workq_kqueue
+                            .lock()
+                            .clear_in_flight_oneshots_for_tid(cur_tid);
+                    }
+                    _ => {}
+                }
 
                 let nchanges = (arg2.max(0) as usize).min(WQ_KEVENT_LIST_LEN);
                 if item_uptr >= 0x1000

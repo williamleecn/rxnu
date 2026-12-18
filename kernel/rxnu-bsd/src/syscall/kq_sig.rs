@@ -3,7 +3,7 @@
 use super::*;
 
 pub(crate) struct KeventEvalOutcome {
-    pub out_count: i64,
+    pub out_count: usize,
     pub wait_ns: Option<u64>,
     pub earliest_timer_dl_ns: Option<u64>,
 }
@@ -123,7 +123,7 @@ impl XnuSyscallRouter {
             raw_wait_ns
         };
         Ok(KeventEvalOutcome {
-            out_count: ready.len() as i64,
+            out_count: ready.len(),
             wait_ns,
             earliest_timer_dl_ns: kq.earliest_timer_deadline_ns(),
         })
@@ -256,7 +256,7 @@ impl XnuSyscallRouter {
             raw_wait_ns
         };
         Ok(KeventEvalOutcome {
-            out_count: ready.len() as i64,
+            out_count: ready.len(),
             wait_ns,
             earliest_timer_dl_ns: kq.earliest_timer_deadline_ns(),
         })
@@ -325,7 +325,9 @@ impl XnuSyscallRouter {
                     let how = frame.arg0_rdi as i32;
                     let set_uptr = frame.arg1_rsi;
                     let oset_uptr = frame.arg2_rdx;
-                    let prev = proc.signals.lock().blocked_mask;
+                    let main_tid = proc.main_tid();
+                    let tid = self.current_active_tid().unwrap_or(main_tid);
+                    let prev = proc.signals.lock().blocked_mask_for_thread(tid);
                     if set_uptr != 0 {
                         let b = proc
                             .task
@@ -335,13 +337,18 @@ impl XnuSyscallRouter {
                             .map_err(Errno::from_kern_return)?;
                         let mask = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                         let mut sigs = proc.signals.lock();
+                        let cur = sigs.blocked_mask_for_thread(tid);
                         let next = match how {
-                            1 => sigs.blocked_mask | mask,
-                            2 => sigs.blocked_mask & !mask,
+                            1 => cur | mask,
+                            2 => cur & !mask,
                             3 => mask,
                             _ => return Err(Errno::Einval),
                         };
-                        sigs.set_blocked_mask(next);
+                        if tid != main_tid {
+                            let m = sigs.blocked_mask_for_thread(main_tid);
+                            sigs.set_blocked_mask_for_thread(main_tid, true, m);
+                        }
+                        sigs.set_blocked_mask_for_thread(tid, tid == main_tid, next);
                     }
                     if oset_uptr != 0 {
                         proc.task
@@ -440,6 +447,7 @@ impl XnuSyscallRouter {
                         && out.wait_ns != Some(0)
                         && !crate::sched::is_multi_task_preempt_active()
                     {
+                        let active_tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
                         let start_ns = monotonic_ns();
                         let deadline_opt = match out.wait_ns {
                             Some(w) => Some(start_ns.saturating_add(w)),
@@ -462,7 +470,7 @@ impl XnuSyscallRouter {
                             } {
                                 pump_hw_network_io();
                                 let _ = proc.vfs.poll_console_serial_rx();
-                                if proc.signals.lock().has_deliverable_signal() {
+                                if proc.signals.lock().has_deliverable_for_thread(proc.pid, active_tid) {
                                     return Err(Errno::Eintr);
                                 }
                                 out = if is_64 {
@@ -477,7 +485,7 @@ impl XnuSyscallRouter {
                             }
                         }
                     }
-                    Ok(out.out_count)
+                    Ok(out.out_count as i64)
                 }
 
                 SYS_KEVENT_QOS | SYS_KEVENT_ID => {
@@ -661,13 +669,13 @@ impl XnuSyscallRouter {
                                     }
                                 } else {
                                     if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {
-                                        kq.set_knote_enabled(crate::kqueue::EVFILT_MACHPORT, ev.ident, true);
+                                        kq.set_knote_enabled_for_udata(crate::kqueue::EVFILT_MACHPORT, ev.ident, ev.udata, (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0, true);
                                     }
                                     ev.filter = 0;
                                 }
                             } else {
                                 if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {
-                                    kq.set_knote_enabled(crate::kqueue::EVFILT_MACHPORT, ev.ident, true);
+                                    kq.set_knote_enabled_for_udata(crate::kqueue::EVFILT_MACHPORT, ev.ident, ev.udata, (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0, true);
                                 }
                                 ev.filter = 0;
                             }

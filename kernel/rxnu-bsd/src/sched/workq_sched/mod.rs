@@ -41,6 +41,7 @@ fn pid_matches_slice(pid: u32, pids: &[u32]) -> bool {
 /// owners, eliminating nested `O(N * W)` `self.tasks` scans inside `pump_workqueues_filtered` & timer checks.
 struct ActiveWorkqOwners {
     event_mgr_pids: PidSeenSet,
+    workq_kevent_pids: PidSeenSet,
     owned_workloops: Vec<(u32, u64)>,
 }
 
@@ -49,6 +50,7 @@ impl ActiveWorkqOwners {
     const fn new() -> Self {
         Self {
             event_mgr_pids: PidSeenSet::new(),
+            workq_kevent_pids: PidSeenSet::new(),
             owned_workloops: Vec::new(),
         }
     }
@@ -62,6 +64,9 @@ impl ActiveWorkqOwners {
             match b.owner {
                 WorkqOwner::EventManager => {
                     let _ = self.event_mgr_pids.insert(t.proc.pid);
+                }
+                WorkqOwner::WorkqKevent => {
+                    let _ = self.workq_kevent_pids.insert(t.proc.pid);
                 }
                 WorkqOwner::Workloop(kqid) => {
                     self.mark_workloop(t.proc.pid, kqid);
@@ -93,6 +98,16 @@ impl ActiveWorkqOwners {
     #[inline]
     fn mark_event_mgr(&mut self, pid: u32) {
         let _ = self.event_mgr_pids.insert(pid);
+    }
+
+    #[inline]
+    fn has_workq_kevent(&self, pid: u32) -> bool {
+        self.workq_kevent_pids.contains(pid)
+    }
+
+    #[inline]
+    fn mark_workq_kevent(&mut self, pid: u32) {
+        let _ = self.workq_kevent_pids.insert(pid);
     }
 
     #[inline]
@@ -168,8 +183,10 @@ impl SchedulerInner {
                     best = Some(best.map_or(d, |cur| cur.min(d)));
                 }
             }
-            if let Some(d) = wq_kq.earliest_timer_deadline_ns_for_bucket(Some(false)) {
-                best = Some(best.map_or(d, |cur| cur.min(d)));
+            if !owners.has_workq_kevent(proc.pid) {
+                if let Some(d) = wq_kq.earliest_timer_deadline_ns_for_bucket(Some(false)) {
+                    best = Some(best.map_or(d, |cur| cur.min(d)));
+                }
             }
             for (&kqid, kq) in proc.workloop_kqueues.lock().iter() {
                 if !owners.has_workloop(proc.pid, kqid) {
@@ -263,6 +280,9 @@ impl SchedulerInner {
             .write_user_bytes(self_va + 0xf8, &kport.to_le_bytes())
             .ok()?;
         proc.register_thread(tid, self_va + 0xe0);
+        proc.signals
+            .lock()
+            .set_blocked_mask_for_thread(tid, false, !crate::signal::UNBLOCKABLE_SIG_MASK);
 
         let placeholder_ctx =
             SavedRing3Context::new_entry(reg.wqthread, initial_rsp, self_va, proc.cr3_phys());
@@ -358,6 +378,9 @@ impl SchedulerInner {
             mut_slot.initialized = true;
             mut_slot.owner = owner;
         }
+        proc.signals
+            .lock()
+            .set_blocked_mask_for_thread(tid, false, !crate::signal::UNBLOCKABLE_SIG_MASK);
         self.tasks[task_idx].ctx = ctx;
         self.tasks[task_idx].io_wait_deadline_ns = None;
         self.tasks[task_idx].state = SchedProcState::Ready;
@@ -423,13 +446,18 @@ impl SchedulerInner {
                                     | WQ_THREAD_QOS_USER_INITIATED,
                             )
                         {
+                            wq_kq.record_in_flight_oneshots_for_tid(
+                                self.tasks[worker_idx].tid,
+                                &ready,
+                            );
                             owners.mark_event_mgr(proc.pid);
                             woken += 1;
                         }
                     }
                 }
             }
-            while wq_kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns)
+            if !owners.has_workq_kevent(proc.pid)
+                && wq_kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns)
                 && self.can_acquire_or_spawn_workq_slot(proc)
             {
                 let mut ready = {
@@ -442,31 +470,31 @@ impl SchedulerInner {
                         WQ_KEVENT_LIST_LEN,
                     )
                 };
-                if ready.is_empty() {
-                    break;
-                }
-                let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
-                    break;
-                };
-                let msg_data_va = self
-                    .workq_pool
-                    .get(&self.tasks[worker_idx].tid)
-                    .map_or(0, |s| s.msg_data_va);
-                materialize_worker_machport_kevents(proc, &wq_kq, &mut ready, msg_data_va);
-                if ready.is_empty() {
-                    break;
-                }
-                if self.arm_workq_upcall(
-                    worker_idx,
-                    wqthread_rip,
-                    WorkqOwner::WorkqKevent,
-                    0,
-                    Some(&ready),
-                    WQ_FLAG_THREAD_KEVENT | WQ_THREAD_QOS_USER_INITIATED,
-                ) {
-                    woken += 1;
-                } else {
-                    break;
+                if !ready.is_empty() {
+                    if let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) {
+                        let msg_data_va = self
+                            .workq_pool
+                            .get(&self.tasks[worker_idx].tid)
+                            .map_or(0, |s| s.msg_data_va);
+                        materialize_worker_machport_kevents(proc, &wq_kq, &mut ready, msg_data_va);
+                        if !ready.is_empty()
+                            && self.arm_workq_upcall(
+                                worker_idx,
+                                wqthread_rip,
+                                WorkqOwner::WorkqKevent,
+                                0,
+                                Some(&ready),
+                                WQ_FLAG_THREAD_KEVENT | WQ_THREAD_QOS_USER_INITIATED,
+                            )
+                        {
+                            wq_kq.record_in_flight_oneshots_for_tid(
+                                self.tasks[worker_idx].tid,
+                                &ready,
+                            );
+                            owners.mark_workq_kevent(proc.pid);
+                            woken += 1;
+                        }
+                    }
                 }
             }
         }
@@ -546,6 +574,7 @@ impl SchedulerInner {
                 Some(&ready),
                 mode_flags,
             ) {
+                kq.record_in_flight_oneshots_for_tid(self.tasks[worker_idx].tid, &ready);
                 owners.mark_workloop(proc.pid, kqid);
                 woken += 1;
             }

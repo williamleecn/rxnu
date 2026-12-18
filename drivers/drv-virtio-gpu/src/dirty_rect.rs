@@ -1,14 +1,14 @@
-//! Multi-band disjoint dirty-rectangle accumulator for VirtIO-GPU 2D shadow VRAM diffing.
-//!
-//! Splits the display vertically into `DIRTY_BAND_COUNT` horizontal strips (`64 px` each) so fast
-//! pointer motion between distant screen regions flushes two tiny `~32x32` cursor rects instead
-//! of transferring megabytes of unchanged desktop pixels between them, while adjacent dirty bands
-//! (menus, windows, dialogs) automatically coalesce into a single tight rectangle.
+//! Disjoint 2D dirty-tile bounding-box engine (`TileSpanBoundingBoxBuilder`) and multi-band
+//! dirty-rectangle accumulator for VirtIO-GPU 2D shadow VRAM & Dual-Head UEFI GOP scanout diffing.
 
 use alloc::vec::Vec;
+use rxnu_hal::io::ScanlineDiffDigest;
 
 pub const DIRTY_BAND_SHIFT: u32 = 6; // 64 scanlines per band
 pub const DIRTY_BAND_COUNT: usize = 32; // covers up to 2048px vertical resolution
+
+pub const DIRTY_TILE_WIDTH_PX: u32 = 64;
+pub const DIRTY_TILES_PER_ROW: usize = 32;
 
 #[derive(Clone, Copy)]
 struct BandBounds {
@@ -91,8 +91,7 @@ impl DirtyBandAccumulator {
     }
 
     /// Returns merged dirty rectangles `(rx, ry, rw, rh)`. Vertically adjacent dirty bands
-    /// (gap `<= 1` scanline) coalesce into one rectangle, while distant bands (e.g. old and new
-    /// cursor positions on a fast sweep) remain separate minimal transfers.
+    /// coalesce into one rectangle, while distant bands remain separate minimal transfers.
     pub fn into_merged_rects(self) -> Vec<(u32, u32, u32, u32)> {
         if !self.any_dirty {
             return Vec::new();
@@ -103,7 +102,6 @@ impl DirtyBandAccumulator {
                 continue;
             }
             if let Some(prev) = out.last_mut() {
-                // Coalesce bands whose vertical span touches or is within 8 scanlines
                 if b.min_y <= prev.max_y.saturating_add(8) {
                     prev.min_x = prev.min_x.min(b.min_x);
                     prev.max_x = prev.max_x.max(b.max_x);
@@ -164,4 +162,248 @@ pub fn diff_vram_words_dirty_rect(
         max_y = max_y.max(ry + rh - 1);
     }
     Some((min_x, min_y, (max_x - min_x) + 1, (max_y - min_y) + 1))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveBoundingBox {
+    bx0: u32,
+    by0: u32,
+    bx1: u32,
+    by1: u32,
+}
+
+/// 2D per-scanline dirty-tile span extractor & disjoint bounding-box builder (`Phase LVIII M286a`).
+///
+/// Splits distant horizontal updates on the same or different scanlines into tight separate spans
+/// (bridging at most 1 clean `64px` tile gap while splitting gaps `>= 2` clean tiles / `>= 96..128px`),
+/// merges proximate spans vertically when `y <= by1 + 4` and `x0 <= bx1 + 32 && bx0 <= x1 + 32`,
+/// and finalizes into up to `max_rects` clamped `(x, y, w, h)` damage rectangles.
+pub struct TileSpanBoundingBoxBuilder {
+    fb_width: u32,
+    fb_height: u32,
+    active_boxes: Vec<ActiveBoundingBox>,
+    closed_boxes: Vec<ActiveBoundingBox>,
+}
+
+impl TileSpanBoundingBoxBuilder {
+    pub fn new(fb_width: u32, fb_height: u32) -> Self {
+        Self {
+            fb_width,
+            fb_height,
+            active_boxes: Vec::with_capacity(16),
+            closed_boxes: Vec::with_capacity(16),
+        }
+    }
+
+    #[inline]
+    pub fn push_scanline_digest(&mut self, y: u32, digest: &ScanlineDiffDigest) {
+        if digest.tile_dirty_mask != 0 {
+            self.push_row(
+                y,
+                digest.tile_dirty_mask,
+                &digest.tile_min_x,
+                &digest.tile_max_x,
+            );
+        }
+    }
+
+    /// Extracts horizontal dirty tile runs for scanline `y` and merges each tight `[span_x0, span_x1]`
+    /// span into the active 2D bounding-box set.
+    pub fn push_row(
+        &mut self,
+        y: u32,
+        tile_dirty_mask: u32,
+        tile_min_x: &[u16; DIRTY_TILES_PER_ROW],
+        tile_max_x: &[u16; DIRTY_TILES_PER_ROW],
+    ) {
+        if tile_dirty_mask == 0 || self.fb_width == 0 || self.fb_height == 0 || y >= self.fb_height
+        {
+            return;
+        }
+        let max_valid_x = self.fb_width - 1;
+        let mut open_span: Option<(usize, u32, u32)> = None;
+
+        for t in 0..DIRTY_TILES_PER_ROW {
+            if (tile_dirty_mask & (1u32 << t)) == 0 {
+                continue;
+            }
+            let raw_min = tile_min_x[t] as u32;
+            let raw_max = tile_max_x[t] as u32;
+            if raw_min > raw_max || raw_min > max_valid_x {
+                continue;
+            }
+            let t_min = raw_min.min(max_valid_x);
+            let t_max = raw_max.min(max_valid_x);
+
+            if let Some((prev_t, sx0, sx1)) = open_span {
+                let clean_tile_gap = t.saturating_sub(prev_t + 1);
+                let px_distance = t_min.saturating_sub(sx1);
+                // Bridge at most 1 clean 64px tile gap when pixel span gap stays compact (< 96px);
+                // split distant horizontal updates (>= 2 clean tiles / >= 128px, or wide intra-tile gap).
+                if clean_tile_gap <= 1 && px_distance < 96 {
+                    open_span = Some((t, sx0, sx1.max(t_max)));
+                } else {
+                    self.push_span(y, sx0, sx1);
+                    open_span = Some((t, t_min, t_max));
+                }
+            } else {
+                open_span = Some((t, t_min, t_max));
+            }
+        }
+
+        if let Some((_, sx0, sx1)) = open_span {
+            self.push_span(y, sx0, sx1);
+        }
+    }
+
+    /// Merges a single horizontal dirty pixel span `[x0, x1]` on scanline `y` into an open active
+    /// bounding box `(bx0, by0, bx1, by1)` when `y <= by1 + 4` and `x0 <= bx1 + 32 && bx0 <= x1 + 32`.
+    pub fn push_span(&mut self, y: u32, x0: u32, x1: u32) {
+        if self.fb_width == 0 || self.fb_height == 0 || y >= self.fb_height || x0 > x1 {
+            return;
+        }
+        let max_valid_x = self.fb_width - 1;
+        if x0 > max_valid_x {
+            return;
+        }
+        let cx0 = x0.min(max_valid_x);
+        let cx1 = x1.min(max_valid_x);
+
+        let mut idx = 0usize;
+        while idx < self.active_boxes.len() {
+            if y > self.active_boxes[idx].by1.saturating_add(4) {
+                let retired = self.active_boxes.swap_remove(idx);
+                self.closed_boxes.push(retired);
+            } else {
+                idx += 1;
+            }
+        }
+
+        let mut matched_idx: Option<usize> = None;
+        let mut i = 0usize;
+        while i < self.active_boxes.len() {
+            let b = self.active_boxes[i];
+            if y <= b.by1.saturating_add(4)
+                && cx0 <= b.bx1.saturating_add(32)
+                && b.bx0 <= cx1.saturating_add(32)
+            {
+                if let Some(first) = matched_idx {
+                    let other = self.active_boxes.remove(i);
+                    let primary = &mut self.active_boxes[first];
+                    primary.bx0 = primary.bx0.min(other.bx0);
+                    primary.by0 = primary.by0.min(other.by0);
+                    primary.bx1 = primary.bx1.max(other.bx1);
+                    primary.by1 = primary.by1.max(other.by1).max(y);
+                    continue;
+                } else {
+                    let primary = &mut self.active_boxes[i];
+                    primary.bx0 = primary.bx0.min(cx0);
+                    primary.bx1 = primary.bx1.max(cx1);
+                    primary.by1 = primary.by1.max(y);
+                    matched_idx = Some(i);
+                }
+            }
+            i += 1;
+        }
+
+        if matched_idx.is_none() {
+            self.active_boxes.push(ActiveBoundingBox {
+                bx0: cx0,
+                by0: y,
+                bx1: cx1,
+                by1: y,
+            });
+        }
+    }
+
+    /// Finalizes all accumulated bounding boxes into up to `max_rects` clamped `(x, y, w, h)`
+    /// damage rectangles via `coalesce_damage_rects_cap`.
+    pub fn finish(mut self, max_rects: usize) -> Vec<(u32, u32, u32, u32)> {
+        if self.fb_width == 0 || self.fb_height == 0 {
+            return Vec::new();
+        }
+        self.closed_boxes.append(&mut self.active_boxes);
+        if self.closed_boxes.is_empty() {
+            return Vec::new();
+        }
+
+        let max_x = self.fb_width - 1;
+        let max_y = self.fb_height - 1;
+        let mut boxes = self.closed_boxes;
+        for b in &mut boxes {
+            b.bx0 = b.bx0.min(max_x);
+            b.bx1 = b.bx1.min(max_x).max(b.bx0);
+            b.by0 = b.by0.min(max_y);
+            b.by1 = b.by1.min(max_y).max(b.by0);
+        }
+
+        // Coalesce any strictly overlapping 2D boxes so damage transfers are pairwise disjoint.
+        let mut merged_any = true;
+        while merged_any {
+            merged_any = false;
+            let mut i = 0usize;
+            while i < boxes.len() {
+                let mut j = i + 1;
+                while j < boxes.len() {
+                    let (a, b) = (boxes[i], boxes[j]);
+                    if a.bx0 <= b.bx1 && b.bx0 <= a.bx1 && a.by0 <= b.by1 && b.by0 <= a.by1 {
+                        boxes[i] = ActiveBoundingBox {
+                            bx0: a.bx0.min(b.bx0),
+                            by0: a.by0.min(b.by0),
+                            bx1: a.bx1.max(b.bx1),
+                            by1: a.by1.max(b.by1),
+                        };
+                        boxes.remove(j);
+                        merged_any = true;
+                    } else {
+                        j += 1;
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        boxes.sort_unstable_by_key(|b| (b.by0, b.bx0));
+        let mut rects: Vec<(u32, u32, u32, u32)> = boxes
+            .into_iter()
+            .map(|b| (b.bx0, b.by0, (b.bx1 - b.bx0) + 1, (b.by1 - b.by0) + 1))
+            .collect();
+        coalesce_damage_rects_cap(&mut rects, max_rects);
+        rects
+    }
+}
+
+/// Coalesces `rects` `(x, y, w, h)` down to at most `max_rects` rectangles by iteratively merging
+/// the 2D pair `(i, j)` with minimum dead-pixel union area overhead.
+pub fn coalesce_damage_rects_cap(rects: &mut Vec<(u32, u32, u32, u32)>, max_rects: usize) {
+    let cap = max_rects.max(1);
+    while rects.len() > cap {
+        let mut best_pair = (0usize, 1usize);
+        let mut best_waste = u64::MAX;
+        for i in 0..rects.len() {
+            let (ax, ay, aw, ah) = rects[i];
+            let area_a = (aw as u64) * (ah as u64);
+            for (j, &(bx, by, bw, bh)) in rects.iter().enumerate().skip(i + 1) {
+                let ux0 = ax.min(bx);
+                let uy0 = ay.min(by);
+                let ux1 = ax.saturating_add(aw).max(bx.saturating_add(bw));
+                let uy1 = ay.saturating_add(ah).max(by.saturating_add(bh));
+                let union_area = ((ux1 - ux0) as u64) * ((uy1 - uy0) as u64);
+                let area_b = (bw as u64) * (bh as u64);
+                let waste = union_area.saturating_sub(area_a.saturating_add(area_b));
+                if waste < best_waste {
+                    best_waste = waste;
+                    best_pair = (i, j);
+                }
+            }
+        }
+        let (i, j) = best_pair;
+        let ((ax, ay, aw, ah), (bx, by, bw, bh)) = (rects[i], rects[j]);
+        let ux0 = ax.min(bx);
+        let uy0 = ay.min(by);
+        let ux1 = ax.saturating_add(aw).max(bx.saturating_add(bw));
+        let uy1 = ay.saturating_add(ah).max(by.saturating_add(bh));
+        rects[i] = (ux0, uy0, ux1 - ux0, uy1 - uy0);
+        rects.remove(j);
+    }
 }

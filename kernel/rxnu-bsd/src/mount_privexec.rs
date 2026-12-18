@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Stage M115 (`v22.0.0` Major Milestone GA) & Phase LVII (`M282a`, `v56.0.0` GA) — Generic &
-//! Live Read-Write APFS (`332`-Byte `apfs_mount_args`) Dynamic VFS Mount Lifecycle
-//! (`#167 mount`, `#526 fmount`, `#159 unmount`, `#164 funmount`), Darwin `#152 setprivexec`,
-//! `#535 objc_bp_assist_cfg_np`, Classic System V `#252 msgsys` / `#253 shmsys` Multiplexers,
-//! and `sysctl [1, 196]` (`kern.mount_privexec_summary`) Subsystem.
+//! Stage M115 (`v22.0.0` Major Milestone GA), Phase LVII (`M282a`, `v56.0.0` GA) & Phase LVIII
+//! (`M287c`) — Generic & Live Read-Write APFS (`332`-Byte `apfs_mount_args`) Dynamic VFS Mount
+//! Lifecycle (`#167 mount`, `#526 fmount`, `#159 unmount`, `#164 funmount`) with Firmlink Folding
+//! & `MNT_UPDATE` `EROFS` Validation, Darwin `#152 setprivexec`, `#535 objc_bp_assist_cfg_np`,
+//! Classic System V `#252 msgsys` / `#253 shmsys` Multiplexers, and `sysctl [1, 196]`.
 
 pub use crate::mount_privexec_consts::*;
 
@@ -21,6 +21,7 @@ use crate::proc::BsdProcess;
 use crate::sysv_msg_sendfile_consts::{
     SYS_MSGCTL_NUM, SYS_MSGGET_NUM, SYS_MSGRCV_NUM, SYS_MSGSND_NUM,
 };
+use crate::vfs::xattr_firmlink::translate_data_firmlink_to_canonical;
 use crate::vfs::{normalize_vfs_path, resolve_cwd_path};
 
 /// Wire length in bytes of Darwin's `#pragma pack(4)` `struct apfs_mount_args` (`0x14C = 332`).
@@ -28,6 +29,16 @@ pub const APFS_MOUNT_ARGS_WIRE_LEN: usize = 332;
 
 /// Darwin `APFS_MOUNT_FILESYSTEM` mode (`mount_mode == 1`) in `struct apfs_mount_args`.
 pub const APFS_MOUNT_FILESYSTEM: u16 = 1;
+
+#[inline]
+fn normalize_mount_table_dir(norm_dir: &str) -> BsdResult<String> {
+    let canonical = normalize_vfs_path(norm_dir)?;
+    if let Some(folded) = translate_data_firmlink_to_canonical(&canonical) {
+        Ok(folded)
+    } else {
+        Ok(canonical)
+    }
+}
 
 /// Decoded header of Darwin's 332-byte (`0x14C`) `#pragma pack(4)` `struct apfs_mount_args`:
 /// - `+0x00`: `fspec_va: u64` (C-string pointer, e.g. `"/dev/disk5"` or `"/dev/rdisk5"`)
@@ -83,10 +94,10 @@ struct DynamicMountTable {
     entries: BTreeMap<String, DynamicMountRecord>,
 }
 
-/// Kernel-wide Stage M115 (`v22.0.0` GA) & Phase LVII (`v56.0.0` GA) subsystem managing the VFS
-/// dynamic mount table (`#167 mount`, `#526 fmount`, `#159 unmount`, `#164 funmount`), per-process
-/// Darwin `#152 setprivexec` & `#535 objc_bp_assist_cfg_np` state, and classic System V `#252 msgsys` /
-/// `#253 shmsys` syscall multiplexers.
+/// Kernel-wide Stage M115 (`v22.0.0` GA), Phase LVII (`v56.0.0` GA) & Phase LVIII (`M287c`)
+/// subsystem managing the VFS dynamic mount table (`#167 mount`, `#526 fmount`, `#159 unmount`,
+/// `#164 funmount`), per-process Darwin `#152 setprivexec` & `#535 objc_bp_assist_cfg_np` state,
+/// and classic System V `#252 msgsys` / `#253 shmsys` syscall multiplexers.
 pub struct MountPrivexecSubsystem {
     mounts: IrqRwLock<DynamicMountTable>,
     privexec_by_pid: IrqRwLock<BTreeMap<u32, bool>>,
@@ -123,7 +134,7 @@ impl MountPrivexecSubsystem {
     }
 
     fn rollback_mount_entry(&self, norm_dir: &str) {
-        if let Ok(canonical_dir) = normalize_vfs_path(norm_dir) {
+        if let Ok(canonical_dir) = normalize_mount_table_dir(norm_dir) {
             self.mounts.write().entries.remove(&canonical_dir);
         }
     }
@@ -149,7 +160,7 @@ impl MountPrivexecSubsystem {
         if norm_dir.is_empty() || !norm_dir.starts_with('/') {
             return Err(Errno::Einval);
         }
-        let canonical_dir = normalize_vfs_path(norm_dir)?;
+        let canonical_dir = normalize_mount_table_dir(norm_dir)?;
         let stored_flags = flags & !MNT_CMDFLAGS_MASK;
 
         if (flags & MNT_UPDATE) != 0 {
@@ -207,7 +218,7 @@ impl MountPrivexecSubsystem {
         if norm_dir.is_empty() || !norm_dir.starts_with('/') {
             return Err(Errno::Einval);
         }
-        let canonical_dir = normalize_vfs_path(norm_dir)?;
+        let canonical_dir = normalize_mount_table_dir(norm_dir)?;
         if canonical_dir == "/" {
             return Err(Errno::Ebusy);
         }
@@ -224,7 +235,7 @@ impl MountPrivexecSubsystem {
         if norm_dir.is_empty() || !norm_dir.starts_with('/') {
             return None;
         }
-        let canonical_dir = normalize_vfs_path(norm_dir).ok()?;
+        let canonical_dir = normalize_mount_table_dir(norm_dir).ok()?;
         self.mounts.read().entries.get(&canonical_dir).cloned()
     }
 
@@ -363,6 +374,31 @@ impl MountPrivexecSubsystem {
         proc.vfs.resolve_path_with_symlinks(&dir_path, true)
     }
 
+    fn copyin_apfs_mount_args(
+        proc: &BsdProcess,
+        data_va: u64,
+        require_fspec: bool,
+    ) -> BsdResult<(ApfsMountArgsWire, Option<String>)> {
+        let mut vm = proc.task.vm.lock();
+        let raw = vm
+            .read_user_bytes(data_va, APFS_MOUNT_ARGS_WIRE_LEN)
+            .map_err(Errno::from_kern_return)?;
+        let decoded = ApfsMountArgsWire::decode(&raw).ok_or(Errno::Einval)?;
+        if decoded.mount_mode != 0 && decoded.mount_mode != APFS_MOUNT_FILESYSTEM {
+            return Err(Errno::Einval);
+        }
+        if decoded.fspec_va == 0 {
+            if require_fspec {
+                return Err(Errno::Efault);
+            }
+            return Ok((decoded, None));
+        }
+        let fs_str = vm
+            .read_user_cstring(decoded.fspec_va, MAX_MOUNT_PATH_LEN)
+            .map_err(Errno::from_kern_return)?;
+        Ok((decoded, Some(fs_str)))
+    }
+
     fn execute_mount_common(
         &self,
         proc: &BsdProcess,
@@ -372,42 +408,47 @@ impl MountPrivexecSubsystem {
         flags: i32,
         data_va: u64,
     ) -> BsdResult<i64> {
+        let folded_dir = normalize_mount_table_dir(norm_dir)?;
+
         if fstype == "apfs" && (flags & MNT_UPDATE) == 0 && data_va != 0 {
-            let (args, fspec) = {
-                let mut vm = proc.task.vm.lock();
-                let raw = vm
-                    .read_user_bytes(data_va, APFS_MOUNT_ARGS_WIRE_LEN)
-                    .map_err(Errno::from_kern_return)?;
-                let decoded = ApfsMountArgsWire::decode(&raw).ok_or(Errno::Einval)?;
-                if decoded.mount_mode != 0 && decoded.mount_mode != APFS_MOUNT_FILESYSTEM {
-                    return Err(Errno::Einval);
-                }
-                if decoded.fspec_va == 0 {
-                    return Err(Errno::Efault);
-                }
-                let fs_str = vm
-                    .read_user_cstring(decoded.fspec_va, MAX_MOUNT_PATH_LEN)
-                    .map_err(Errno::from_kern_return)?;
-                (decoded, fs_str)
-            };
+            let (args, fspec_opt) = Self::copyin_apfs_mount_args(proc, data_va, true)?;
+            let fspec = fspec_opt.ok_or(Errno::Efault)?;
             let eff_flags = flags | ((args.apfs_flags as i32) & MNT_RDONLY);
-            let fsid0 = self.mount_raw(caller_euid, fstype, norm_dir, eff_flags)?;
-            if let Err(err) =
-                proc.vfs
-                    .mount_dynamic_native_apfs_from_fspec(&fspec, norm_dir, eff_flags, fsid0)
-            {
-                self.rollback_mount_entry(norm_dir);
+            let fsid0 = self.mount_raw(caller_euid, fstype, &folded_dir, eff_flags)?;
+            if let Err(err) = proc.vfs.mount_dynamic_native_apfs_from_fspec_with_owner(
+                &fspec,
+                &folded_dir,
+                eff_flags,
+                fsid0,
+                caller_euid,
+            ) {
+                self.rollback_mount_entry(&folded_dir);
                 return Err(err);
             }
             return Ok(0);
         }
 
-        let _ = self.mount_raw(caller_euid, fstype, norm_dir, flags)?;
-        if (flags & MNT_UPDATE) != 0 && fstype == "apfs" {
-            let _ = proc
+        if fstype == "apfs" && (flags & MNT_UPDATE) != 0 {
+            let eff_flags = if data_va != 0 {
+                let (args, _) = Self::copyin_apfs_mount_args(proc, data_va, false)?;
+                flags | ((args.apfs_flags as i32) & MNT_RDONLY)
+            } else {
+                flags
+            };
+            let vfs_updated = proc
                 .vfs
-                .update_dynamic_apfs_mount_flags(norm_dir, flags & !MNT_CMDFLAGS_MASK);
+                .update_dynamic_apfs_mount_flags(&folded_dir, eff_flags & !MNT_CMDFLAGS_MASK)?;
+            return match self.mount_raw(caller_euid, fstype, &folded_dir, eff_flags) {
+                Ok(_) => Ok(0),
+                Err(Errno::Enoent) if vfs_updated => {
+                    self.mount_ops.fetch_add(1, Ordering::Relaxed);
+                    Ok(0)
+                }
+                Err(e) => Err(e),
+            };
         }
+
+        let _ = self.mount_raw(caller_euid, fstype, &folded_dir, flags)?;
         Ok(0)
     }
 
@@ -418,12 +459,12 @@ impl MountPrivexecSubsystem {
         norm_dir: &str,
         flags: i32,
     ) -> BsdResult<i64> {
-        let canonical_dir = normalize_vfs_path(norm_dir)?;
-        if canonical_dir == "/" {
+        let folded_dir = normalize_mount_table_dir(norm_dir)?;
+        if folded_dir == "/" {
             return Err(Errno::Ebusy);
         }
-        let dyn_unmounted = proc.vfs.unmount_dynamic_apfs_volume(&canonical_dir)?;
-        match self.unmount_raw(caller_euid, &canonical_dir, flags) {
+        let dyn_unmounted = proc.vfs.unmount_dynamic_apfs_volume(&folded_dir)?;
+        match self.unmount_raw(caller_euid, &folded_dir, flags) {
             Ok(()) => Ok(0),
             Err(Errno::Einval) if dyn_unmounted => {
                 self.unmount_ops.fetch_add(1, Ordering::Relaxed);
@@ -446,11 +487,15 @@ impl MountPrivexecSubsystem {
         }
         let fstype = Self::read_fstype_cstr(proc, type_va)?;
         let norm_dir = Self::resolve_user_vfs_path(proc, dir_va)?;
-        let st = proc.vfs.stat_path_ex(&norm_dir, true)?;
+        let folded_dir = normalize_mount_table_dir(&norm_dir)?;
+        let st = proc
+            .vfs
+            .stat_path_ex(&norm_dir, true)
+            .or_else(|_| proc.vfs.stat_path_ex(&folded_dir, true))?;
         if (st.mode & MOUNT_S_IFMT_MASK) != MOUNT_S_IFDIR_MODE {
             return Err(Errno::Enotdir);
         }
-        self.execute_mount_common(proc, caller_euid, &fstype, &norm_dir, flags, data_va)
+        self.execute_mount_common(proc, caller_euid, &fstype, &folded_dir, flags, data_va)
     }
 
     /// Handles Darwin BSD syscall `#526 fmount(const char *type, int fd, int flags, void *data)`.
@@ -466,7 +511,8 @@ impl MountPrivexecSubsystem {
         }
         let fstype = Self::read_fstype_cstr(proc, type_va)?;
         let norm_dir = Self::resolve_open_dir_fd_path(proc, fd)?;
-        self.execute_mount_common(proc, caller_euid, &fstype, &norm_dir, flags, data_va)
+        let folded_dir = normalize_mount_table_dir(&norm_dir)?;
+        self.execute_mount_common(proc, caller_euid, &fstype, &folded_dir, flags, data_va)
     }
 
     /// Handles Darwin BSD syscall `#159 unmount(const char *path, int flags)`.

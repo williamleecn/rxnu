@@ -46,8 +46,8 @@ pub mod workq_sched;
 pub use exit_reap::note_cross_proc_signal_posted;
 pub(crate) use exit_reap::notify_proc_all_kqueues_exit;
 pub use timer_runner::{run_concurrent_preemptive_processes, run_interactive_preemptive_process};
-pub use wait_sig::sigsuspend_temp_mask_for_thread;
-pub(crate) use wait_sig::{build_ring3_signal_handler_context, sleep_until_deadline_or_signal};
+pub use wait_sig::{prepare_interrupted_restart_ctx_for_signal, sigsuspend_temp_mask_for_thread};
+pub(crate) use wait_sig::sleep_until_deadline_or_signal;
 use workq_sched::{PlainWorkqRequest, WorkqThreadBinding};
 
 pub const SYS_BSDTHREAD_CREATE: u32 = 360;
@@ -68,7 +68,7 @@ pub enum SchedProcState {
     Ready,
     Running,
     ParkedWorkq,
-    BlockedUlock { key: u64, deadline_ns: Option<u64>, no_errno: bool },
+    BlockedUlock { key: u64, deadline_ns: Option<u64>, no_errno: bool, interruptible: bool },
     BlockedSemaphore { sem_kuid: u64, deadline_ns: Option<u64> },
     BlockedPsynch { is_cv: bool, uaddr: u64, deadline_ns: Option<u64> },
     BlockedWorkloopSync { wl_id: u64, waiter_ident: u64 },
@@ -166,10 +166,51 @@ impl SchedulerInner {
         }
     }
 
+    fn activate_selected_task_for_switch(&mut self, next_idx: usize) -> Option<SavedRing3Context> {
+        self.set_active_idx(next_idx);
+        self.tasks[next_idx].state = SchedProcState::Running;
+        self.context_switches += 1;
+        let next_tid = self.tasks[next_idx].tid;
+        let proc = Arc::clone(&self.tasks[next_idx].proc);
+        let disp_opt = proc
+            .signals
+            .lock()
+            .take_next_disposition_for_thread(proc.pid, next_tid);
+        if let Some(disp) = disp_opt {
+            match disp {
+                SignalDisposition::InvokeHandler { sig, action } => {
+                    if self.tasks[next_idx].io_wait_deadline_ns.is_some()
+                        && !self.tasks[next_idx].sleep_is_post_syscall
+                    {
+                        wait_sig::prepare_interrupted_restart_ctx_for_signal(
+                            &mut self.tasks[next_idx],
+                            action.sa_flags,
+                        );
+                    }
+                    let saved = self.tasks[next_idx].ctx;
+                    if let Some(mut sig_ctx) = wait_sig::build_ring3_signal_handler_context_for_thread(
+                        &proc, next_tid, sig, &action, 0, 0, 0, 0, saved,
+                    ) {
+                        sig_ctx.rflags |= 0x200;
+                        self.tasks[next_idx].ctx = sig_ctx;
+                    }
+                }
+                SignalDisposition::TerminateDefault { sig } => {
+                    self.record_task_exit_bookkeeping(next_idx, -(sig as i32), true);
+                    self.clear_active_idx_on_current_cpu();
+                    return None;
+                }
+            }
+        }
+        self.notify_idle_aps_if_ready();
+        Some(self.tasks[next_idx].ctx)
+    }
+
     pub(crate) fn switch_to_next_ready_or_park_cpu(&mut self, from_idx: usize) -> SyscallAction {
         if let Some(t) = self.tasks.get(from_idx) {
             self.note_blocked_state(t.state);
         }
+        let limit = self.tasks.len().saturating_add(1);
         if ap_preempt::is_ap_preempt_session_active() {
             let now_ns = monotonic_ns();
             let async_gen = SCHED_ASYNC_WAKE_GEN.load(Ordering::Acquire);
@@ -186,12 +227,11 @@ impl SchedulerInner {
                 let _ = self.pump_all_workqueues();
                 pumped = true;
             }
-            if let Some(next_idx) = self.next_ready_after(from_idx) {
-                self.set_active_idx(next_idx);
-                self.tasks[next_idx].state = SchedProcState::Running;
-                self.context_switches += 1;
-                self.notify_idle_aps_if_ready();
-                return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
+            for _ in 0..limit {
+                let Some(next_idx) = self.next_ready_after(from_idx) else { break };
+                if let Some(ctx) = self.activate_selected_task_for_switch(next_idx) {
+                    return SyscallAction::SwitchToRing3Context(ctx);
+                }
             }
             if !swept || !pumped {
                 let now_fallback = monotonic_ns();
@@ -201,22 +241,21 @@ impl SchedulerInner {
                 if !pumped {
                     let _ = self.pump_all_workqueues();
                 }
-                if let Some(next_idx) = self.next_ready_after(from_idx) {
-                    self.set_active_idx(next_idx);
-                    self.tasks[next_idx].state = SchedProcState::Running;
-                    self.context_switches += 1;
-                    self.notify_idle_aps_if_ready();
-                    return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
+                for _ in 0..limit {
+                    let Some(next_idx) = self.next_ready_after(from_idx) else { break };
+                    if let Some(ctx) = self.activate_selected_task_for_switch(next_idx) {
+                        return SyscallAction::SwitchToRing3Context(ctx);
+                    }
                 }
             }
             self.clear_active_idx_on_current_cpu();
             return SyscallAction::ExitRing3Session(0);
         }
-        if let Some(next_idx) = self.next_ready_or_wake_sleeper_after(from_idx) {
-            self.set_active_idx(next_idx);
-            self.tasks[next_idx].state = SchedProcState::Running;
-            self.context_switches += 1;
-            return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
+        for _ in 0..limit {
+            let Some(next_idx) = self.next_ready_or_wake_sleeper_after(from_idx) else { break };
+            if let Some(ctx) = self.activate_selected_task_for_switch(next_idx) {
+                return SyscallAction::SwitchToRing3Context(ctx);
+            }
         }
         SyscallAction::ExitRing3Session(0)
     }
@@ -310,15 +349,24 @@ impl SchedulerInner {
                         }
                     }
                 }
-                SchedProcState::BlockedPsynch { is_cv: true, uaddr, deadline_ns: Some(deadline) } => {
-                    if now_ns >= deadline {
+                SchedProcState::BlockedPsynch { is_cv: true, uaddr, deadline_ns } => {
+                    if t.proc.signals.lock().has_thread_targeted_deliverable(t.proc.pid, t.tid) {
                         crate::psynch::global_psynch_detach_thread(t.tid, Some(uaddr), false);
                         t.proc.psynch.remove_waiter(uaddr, t.tid);
-                        t.ctx.rax = Errno::Etimedout.code() as u64;
+                        t.ctx.rax = Errno::Eintr.code() as u64;
                         t.ctx.rflags |= 1u64;
                         t.state = SchedProcState::Ready;
-                    } else {
-                        next_min_dl = next_min_dl.min(deadline);
+                        qos_clutch::note_thread_interactive_wakeup(t.tid);
+                    } else if let Some(deadline) = deadline_ns {
+                        if now_ns >= deadline {
+                            crate::psynch::global_psynch_detach_thread(t.tid, Some(uaddr), false);
+                            t.proc.psynch.remove_waiter(uaddr, t.tid);
+                            t.ctx.rax = Errno::Etimedout.code() as u64;
+                            t.ctx.rflags |= 1u64;
+                            t.state = SchedProcState::Ready;
+                        } else {
+                            next_min_dl = next_min_dl.min(deadline);
+                        }
                     }
                 }
                 SchedProcState::BlockedWorkloopSync { wl_id, waiter_ident } => {
@@ -330,19 +378,32 @@ impl SchedulerInner {
                         t.state = SchedProcState::Ready;
                     }
                 }
-                SchedProcState::BlockedUlock { deadline_ns: Some(deadline), no_errno, .. } => {
-                    if now_ns >= deadline {
-                        ulock_turnstile::detach_turnstile_thread(t.tid, true);
+                SchedProcState::BlockedUlock { deadline_ns, no_errno, interruptible, .. } => {
+                    if interruptible && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid) {
+                        ulock_turnstile::detach_turnstile_thread(t.tid, false);
                         if no_errno {
-                            t.ctx.rax = (-(Errno::Etimedout.code() as i64)) as u64;
+                            t.ctx.rax = (-(Errno::Eintr.code() as i64)) as u64;
                             t.ctx.rflags &= !1u64;
                         } else {
-                            t.ctx.rax = Errno::Etimedout.code() as u64;
+                            t.ctx.rax = Errno::Eintr.code() as u64;
                             t.ctx.rflags |= 1u64;
                         }
                         t.state = SchedProcState::Ready;
-                    } else {
-                        next_min_dl = next_min_dl.min(deadline);
+                        qos_clutch::note_thread_interactive_wakeup(t.tid);
+                    } else if let Some(deadline) = deadline_ns {
+                        if now_ns >= deadline {
+                            ulock_turnstile::detach_turnstile_thread(t.tid, true);
+                            if no_errno {
+                                t.ctx.rax = (-(Errno::Etimedout.code() as i64)) as u64;
+                                t.ctx.rflags &= !1u64;
+                            } else {
+                                t.ctx.rax = Errno::Etimedout.code() as u64;
+                                t.ctx.rflags |= 1u64;
+                            }
+                            t.state = SchedProcState::Ready;
+                        } else {
+                            next_min_dl = next_min_dl.min(deadline);
+                        }
                     }
                 }
                 _ => {}
@@ -351,7 +412,7 @@ impl SchedulerInner {
         self.smp_balancer.min_sleep_deadline_ns = next_min_dl;
     }
 
-    pub(crate) fn activate_ready_task_with_signals(&mut self, next_idx: usize, prev_idx: usize) -> PreemptDecision {
+    pub fn activate_ready_task_with_signals(&mut self, next_idx: usize, prev_idx: usize) -> PreemptDecision {
         self.tasks[next_idx].state = SchedProcState::Running;
         self.set_active_idx(next_idx);
         if next_idx != prev_idx {
@@ -363,6 +424,14 @@ impl SchedulerInner {
         if let Some(disp) = disp_opt {
             match disp {
                 SignalDisposition::InvokeHandler { sig, action } => {
+                    if self.tasks[next_idx].io_wait_deadline_ns.is_some()
+                        && !self.tasks[next_idx].sleep_is_post_syscall
+                    {
+                        wait_sig::prepare_interrupted_restart_ctx_for_signal(
+                            &mut self.tasks[next_idx],
+                            action.sa_flags,
+                        );
+                    }
                     let saved = self.tasks[next_idx].ctx;
                     if let Some(mut sig_ctx) = wait_sig::build_ring3_signal_handler_context_for_thread(
                         &proc, next_tid, sig, &action, 0, 0, 0, 0, saved,
@@ -426,8 +495,12 @@ impl SchedulerInner {
                     break;
                 }
                 if self.tasks.iter().any(|t| {
-                    matches!(t.state, SchedProcState::SleepingUntilNs(_))
-                        && wait_sig::task_has_sigsuspend_wake(&t.proc, t.tid, t.ctx.rax & 0xFFFF_FFFF, t.ctx.rdi)
+                    (matches!(t.state, SchedProcState::SleepingUntilNs(_))
+                        && wait_sig::task_has_sigsuspend_wake(&t.proc, t.tid, t.ctx.rax & 0xFFFF_FFFF, t.ctx.rdi))
+                        || (matches!(t.state, SchedProcState::BlockedUlock { interruptible: true, .. })
+                            && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid))
+                        || (matches!(t.state, SchedProcState::BlockedPsynch { is_cv: true, .. })
+                            && t.proc.signals.lock().has_thread_targeted_deliverable(t.proc.pid, t.tid))
                 }) {
                     note_sched_async_wake();
                     break;

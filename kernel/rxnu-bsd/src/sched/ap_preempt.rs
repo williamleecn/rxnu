@@ -1,10 +1,14 @@
+#![forbid(unsafe_code)]
+
 //! Stage M47 (`v8.2.0`) & Wave 15 (`Phase LI`, `M254`, `v50.0.0`) — True 4-Core Hardware AP
 //! Ring 3 Concurrent Preemptive User Execution (`CPU#0..CPU#3` symmetric Ring-0 supervisor/worker
 //! dispatch via `Vector 0x44` + per-CPU LAPIC timer).
 
 use super::{
-    wait_sig::build_ring3_signal_handler_context_for_thread, SchedProcState, SchedulerInner,
-    GLOBAL_PREEMPT_SCHED,
+    wait_sig::{
+        build_ring3_signal_handler_context_for_thread, prepare_interrupted_restart_ctx_for_signal,
+    },
+    SchedProcState, SchedulerInner, GLOBAL_PREEMPT_SCHED,
 };
 use crate::errno::Errno;
 use crate::signal::SignalDisposition;
@@ -209,7 +213,7 @@ pub fn wake_idle_aps_for_ready_count(ready_count: usize) {
 }
 
 impl SchedulerInner {
-    pub(crate) fn claim_ready_task_for_cpu(
+    pub fn claim_ready_task_for_cpu(
         &mut self,
         cpu_slot: usize,
     ) -> Option<(SavedRing3Context, usize)> {
@@ -234,6 +238,14 @@ impl SchedulerInner {
             if let Some(disp) = disp_opt {
                 match disp {
                     SignalDisposition::InvokeHandler { sig, action } => {
+                        if self.tasks[next_idx].io_wait_deadline_ns.is_some()
+                            && !self.tasks[next_idx].sleep_is_post_syscall
+                        {
+                            prepare_interrupted_restart_ctx_for_signal(
+                                &mut self.tasks[next_idx],
+                                action.sa_flags,
+                            );
+                        }
                         let saved = self.tasks[next_idx].ctx;
                         if let Some(mut sig_ctx) = build_ring3_signal_handler_context_for_thread(
                             &proc, next_tid, sig, &action, 0, 0, 0, 0, saved,

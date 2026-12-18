@@ -14,8 +14,8 @@ demand-pages the split `dyld` shared cache, runs POSIX/BSD/Mach command-line uti
 | :-- | :-- |
 | **RootFS & Overlay** | Native `Apple_APFS` (`decmpfs` 64 KiB chunked LZVN + `AppleAPFSUserClient`) on GPT Partition 1 + declarative `RXNUOVL1` overlay (`rootfs_26/`) on GPT Partition 2 |
 | **Shared Cache & Crypto** | Zero-copy demand-paged split `dyld_shared_cache_x86_64` + `.01` (`dyld-1387.2` Slide v2), AMFI `CDHash` TrustCache, and `corecrypto` post-quantum FIPS POST (`ML-KEM`/`ML-DSA`) |
-| **CLI & Developer Toolchains** | `zsh 5.9`, `bash`, `sw_vers`, `diskutil apfs list`, `vm_stat`, `lsmp`, `vmmap`, `heap`, `top`, `zprint`, `atos`, `symbols`, `otool`, `nm`, `dyld_info`, `lsof`, `ioreg`, `iostat`, `sshd`, plus `RXNUDEV1` (`clang`/`clang++`, `ld64.lld`, C++20 `libc++`, `python3`, `git`, `go`) |
-| **Aqua Graphical Desktop** | 20-stage Darwin 25 `WindowServer` (`CompositorSW`, `gui/0`) pipeline on `AppleGOPFramebuffer@0` (`1280x800x32bpp`) and `VirtIO-GPU`: `Language Chooser`, `Recovery Springboard`, `Recovery Log`, `Disk Utility`, `Web Browser` (`WebKit2` `ShareableBitmap` HTML5 DOM), `Time Machine`, `Install macOS Tahoe`, `Startup Disk`, `Startup Security Utility`, `TextEdit`, `Activity Monitor`, `Device Recovery Assistant`, `Share Disk`, `macOS Update Assistant`, `Recovery Diagnose`, and `Terminal` |
+| **CLI & Developer Toolchains** | `42` verified Darwin 25 CLIs (`zsh 5.9`, `diskutil apfs list`, `vm_stat`, `lsmp`, `vmmap`, `heap`, `leaks`, `sample`, `malloc_history`, `top`, `zprint`, `atos`, `symbols`, `otool`, `nm`, `dyld_info`, `aa`, `ditto`, `xar`, `bsdtar`, `security`, `hdiutil`, `sandbox-exec`, `lsof`, `ioreg`, `iostat`, `sshd`), `RXNUDEV1` (`clang`/`clang++` C++20, `ld64.lld`, `python3`, `git`, `GOMAXPROCS=2` SMP `go build`), and IPv4/IPv6 (`[::1]`) loopback HTTP `200 OK` |
+| **Aqua Graphical Desktop** | 24-stage Darwin 25 `WindowServer` (`CompositorSW`, `gui/0`) pipeline on `AppleGOPFramebuffer@0` (`1280x800x32bpp`) and dirty-rect `VirtIO-GPU` (`2,619` dirty flushes, `10,398,802,480` B saved): `Language Chooser`, `Recovery Springboard`, `Recovery Log`, `Disk Utility`, `Web Browser` (`WebKit2` `ShareableBitmap` HTML5 DOM), `Time Machine`, `Install macOS Tahoe`, `Startup Disk`, `Startup Security Utility`, `TextEdit`, `Activity Monitor`, `Device Recovery Assistant`, `Share Disk`, `macOS Update Assistant`, `Recovery Diagnose`, `Installation Log`, `Boot Picker`, `macEACS`, `KeyRecoveryAssistant`, `Boot Recovery Assistant`, `Lock`, `FindMyMacMessenger`, `eaptlstrust`, and `Terminal` |
 
 RXNU's dual-partition GPT disk layout keeps **Partition 1** as the untouched official Apple
 `BaseSystem` `Apple_APFS` container while **Partition 2 (`RXNUOVL1`)** supplies declarative
@@ -42,7 +42,7 @@ userland policy inside `kernel/`.
   (`00:1e.0..00:1e.7` -> `Bus 1..=8`, `bus-pcie` ECAM `Bus 0..=15`).
 - **Zero-Bloat `0-ctl` Slim Kernel**: Produces a self-contained `KERNEL.ELF` with `0` embedded
   `*ctl.macho` helper binaries, demand-paged `FilePageSource` VFS/shared-region execution,
-  `< 800` lines per Rust source file workspace-wide,
+  `< 750` lines per Rust source file workspace-wide,
   and externalized `tests/*.rs` suites (`0` inline `#[test]` blocks).
 
 ### Repository Layout
@@ -63,7 +63,7 @@ userland policy inside `kernel/`.
 - `scripts/` — Pure-Python cross-platform image builders (`build_rxnu_rootfs_img.py`,
   `build_macos_devtools_disk.py`), and Tahoe QMP
   graphical desktop verifiers (`verify_macos26_gui.py`, `macos26_gui_stages.py`,
-  `macos26_gui_apps.py`, `macos26_harness_core.py`, `verify_qemu_framebuffer.py`).
+  `macos26_gui_apps.py`, `macos26_gui_workloads.py`, `macos26_gui_terminal.py`, `macos26_gui_cdis_stages.py`, `macos26_harness_core.py`, `verify_qemu_framebuffer.py`).
 - `docs/` — Architectural blueprints, long-term engineering roadmap, and release changelog.
 
 ## Quick Start
@@ -88,11 +88,11 @@ python3 scripts/build_macos_devtools_disk.py \
     --out ../macos26_base/rxnu_macos_devtools_v1.img
 ```
 
-### 2. Live QEMU Q35 Tahoe Interactive Console & 20-Stage Aqua Desktop Suite
+### 2. Live QEMU Q35 Tahoe Interactive Console & 24-Stage Aqua Desktop Suite
 
 ```bash
-# Automated 20-stage macOS 26.7.3 Tahoe Aqua desktop, loopback HTTP & 35-CLI verification suite:
-python3 scripts/verify_macos26_gui.py --stages 20
+# Automated 24-stage macOS 26.7.3 Tahoe Aqua desktop, IPv4/IPv6 loopback HTTP & 42-CLI verification suite:
+python3 scripts/verify_macos26_gui.py --stages 24
 ```
 
 ### 3. Workspace Host Test Suite

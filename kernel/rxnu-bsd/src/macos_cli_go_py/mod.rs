@@ -20,7 +20,7 @@ pub use crate::macos_cli_go_py_consts::*;
 
 use alloc::collections::BTreeMap;
 
-use rxnu_hal::arch::{AvxYmmHiArea, FxsaveArea, SavedRing3Context};
+use rxnu_hal::arch::{AvxYmmHiArea, FxsaveArea, SavedRing3Context, USER_CANONICAL_LIMIT};
 use rxnu_hal::sync::IrqRwLock;
 
 use crate::errno::{BsdResult, Errno};
@@ -240,6 +240,13 @@ impl MacOsCliGoPyParitySubsystem {
         tid: u64,
         blocked_mask: u32,
     ) -> Option<u32> {
+        let unblocked = !(blocked_mask & !UNBLOCKABLE_SIG_MASK);
+        {
+            let st_r = self.state.read();
+            if st_r.thread_pending_sigs.get(&(pid, tid)).is_none_or(|&p| (p & unblocked) == 0) {
+                return None;
+            }
+        }
         let mut st = self.state.write();
         let pending = st.thread_pending_sigs.get_mut(&(pid, tid))?;
         let deliverable = *pending & !(blocked_mask & !UNBLOCKABLE_SIG_MASK);
@@ -439,6 +446,12 @@ impl MacOsCliGoPyParitySubsystem {
             .map(|(_, y)| y)
             .unwrap_or(AvxYmmHiArea::ZERO);
 
+        let eff_user_gs_base = if user_gs_base == 0 && mctx.ss.gs < USER_CANONICAL_LIMIT {
+            mctx.ss.gs
+        } else {
+            user_gs_base
+        };
+
         let restored = SavedRing3Context {
             rax: mctx.ss.rax,
             rbx: mctx.ss.rbx,
@@ -461,7 +474,7 @@ impl MacOsCliGoPyParitySubsystem {
             rsp: mctx.ss.rsp,
             ss: USER64_SS_SELECTOR,
             cr3_phys,
-            user_gs_base,
+            user_gs_base: eff_user_gs_base,
             fxsave,
             ymm_hi,
         }

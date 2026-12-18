@@ -1,5 +1,5 @@
-//! Stage M49..M281a (`v8.4.0 -> v56.0.0`) — Production PCIe `virtio-gpu-pci` (`controlq` + `cursorq`
-//! Hardware Cursor, Double-Buffered Damage-Rect `IOSurface` Swapchain, & Dual-Head `AppleGOPFramebuffer@0`
+//! Stage M49..M286a (`v8.4.0 -> v57.0.0`) — Production PCIe `virtio-gpu-pci` (`controlq` + `cursorq`
+//! Hardware Cursor, Double-Buffered Dirty-Tile `IOSurface` Swapchain, & Dual-Head `AppleGOPFramebuffer@0`
 //! -> `VirtIO-GPU` Live `1280x800` `B8G8R8X8_UNORM` Scanout Mirror), Multi-Device PCIe
 //! `virtio-input-pci` (`virtio-keyboard-pci` & `virtio-tablet-pci` -> `IOHIDSystem`), & PCIe
 //! `virtio-rng-pci` (`1af4:1044` -> `AppleVirtIORNG` Hardware TRNG under Intel VT-d Domain `12`) Bootstrap.
@@ -97,17 +97,21 @@ fn prod_hw_gpu_summary_hook() -> String {
         }
     }
     let Some(gpu) = PROD_GPU_STATE.lock().clone() else {
-        return String::from("scanouts=0 double_buffered=0 flips=0 damage_flushes=0 cursorq_cmds=0");
+        return String::from(
+            "scanouts=0 double_buffered=0 flips=0 damage_flushes=0 dirty_flushes=0 saved_bytes=0 cursorq_cmds=0",
+        );
     };
     let t = gpu.telemetry();
     format!(
-        "{}x{} scanouts={} double_buffered={} flips={} damage_flushes={} flushes={} controlq_cmds={} cursorq_cmds={} cursor={},{}",
+        "{}x{} scanouts={} double_buffered={} flips={} damage_flushes={} dirty_flushes={} saved_bytes={} flushes={} controlq_cmds={} cursorq_cmds={} cursor={},{}",
         t.display_width,
         t.display_height,
         t.num_scanouts,
         u8::from(t.double_buffered),
         t.page_flips,
         t.damage_rect_flushes,
+        t.dirty_flushes,
+        t.saved_bytes,
         t.scanout_flushes,
         t.controlq_commands,
         t.cursorq_commands,

@@ -483,7 +483,9 @@ pub fn query_hw_gpu_summary() -> String {
     if let Some(cb) = *GLOBAL_HW_GPU_SUMMARY_HOOK.lock() {
         return cb();
     }
-    String::from("scanouts=0 double_buffered=0 flips=0 damage_flushes=0 cursorq_cmds=0 cursor=0,0")
+    String::from(
+        "scanouts=0 double_buffered=0 flips=0 damage_flushes=0 dirty_flushes=0 saved_bytes=0 cursorq_cmds=0 cursor=0,0",
+    )
 }
 
 pub fn query_hw_ifconfig() -> Vec<u8> {

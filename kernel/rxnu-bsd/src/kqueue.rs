@@ -152,6 +152,7 @@ fn resolve_knote_key(
 /// Kernel `kqueue` instance supporting `kevent` (`#363`), `kevent64` (`#369`) & `kevent_qos` (`#374`).
 pub struct KqueueInstance {
     notes: IrqSpinLock<BTreeMap<(i16, u64, u64), Knote>>,
+    in_flight_oneshots: IrqSpinLock<Vec<(u64, i16, u64, u64)>>,
     wl_state_va: AtomicU64,
 }
 
@@ -159,8 +160,31 @@ impl KqueueInstance {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             notes: IrqSpinLock::new(BTreeMap::new()),
+            in_flight_oneshots: IrqSpinLock::new(Vec::new()),
             wl_state_va: AtomicU64::new(0),
         })
+    }
+
+    pub fn record_in_flight_oneshots_for_tid(&self, tid: u64, events: &[KeventQosWire]) {
+        const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+        let mut g = self.in_flight_oneshots.lock();
+        for ev in events {
+            if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2
+                && (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0
+            {
+                let item = (tid, ev.filter, ev.ident, ev.udata);
+                if !g.contains(&item) {
+                    g.push(item);
+                }
+            }
+        }
+    }
+
+    pub fn clear_in_flight_oneshots_for_tid(&self, tid: u64) {
+        let mut g = self.in_flight_oneshots.lock();
+        if !g.is_empty() {
+            g.retain(|e| e.0 != tid);
+        }
     }
 
     #[inline]
@@ -201,7 +225,27 @@ impl KqueueInstance {
     }
 
     pub fn set_knote_enabled(&self, filter: i16, ident: u64, enabled: bool) {
+        self.set_knote_enabled_for_udata(filter, ident, 0, false, enabled);
+    }
+
+    pub fn set_knote_enabled_for_udata(
+        &self,
+        filter: i16,
+        ident: u64,
+        udata: u64,
+        udata_specific: bool,
+        enabled: bool,
+    ) {
         let mut g = self.notes.lock();
+        if udata_specific {
+            if let Some(kn) = g.get_mut(&(filter, ident, udata)) {
+                kn.enabled = enabled;
+                if enabled && kn.defer_delete {
+                    kn.triggered = true;
+                }
+            }
+            return;
+        }
         for (_, kn) in g.range_mut((filter, ident, 0)..=(filter, ident, u64::MAX)) {
             kn.enabled = enabled;
             if enabled && kn.defer_delete {
@@ -309,6 +353,27 @@ impl KqueueInstance {
                                 );
                                 continue;
                             }
+                        } else if (ch.flags & EV_UDATA_SPECIFIC) != 0
+                            && self.in_flight_oneshots.lock().iter().any(|&(_, f, id, ud)| {
+                                f == ch.filter && id == ch.ident && ud == ch.udata
+                            })
+                        {
+                            push_error_if_room(
+                                &mut ready,
+                                &ch,
+                                ch.flags | EV_ERROR,
+                                ch.fflags,
+                                Errno::Einprogress.code() as i64,
+                                max_events,
+                            );
+                            continue;
+                        }
+                    } else if (ch.flags & EV_UDATA_SPECIFIC) != 0 {
+                        let mut infl = self.in_flight_oneshots.lock();
+                        if !infl.is_empty() {
+                            infl.retain(|&(_, f, id, ud)| {
+                                !(f == ch.filter && id == ch.ident && ud == ch.udata)
+                            });
                         }
                     }
                     let removed = g.remove(&key);
@@ -324,6 +389,14 @@ impl KqueueInstance {
                 }
 
                 if (ch.flags & EV_ADD) != 0 {
+                    if (ch.flags & EV_UDATA_SPECIFIC) != 0 {
+                        let mut infl = self.in_flight_oneshots.lock();
+                        if !infl.is_empty() {
+                            infl.retain(|&(_, f, id, ud)| {
+                                !(f == ch.filter && id == ch.ident && ud == ch.udata)
+                            });
+                        }
+                    }
                     let resolved_vnode = if ch.filter == EVFILT_VNODE {
                         if let Some(vpath_fn) = fd_vnode_path {
                             match vpath_fn(ch.ident as i32).filter(|p| !p.starts_with("__pty_")) {

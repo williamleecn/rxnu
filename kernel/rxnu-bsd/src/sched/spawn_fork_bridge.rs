@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Preemptive Scheduler `posix_spawn` (`#244`), `fork`/`vfork` (`#2`/`#66`), and `bsdthread_create` (`#360`) Bridge.
 
 use crate::sched::*;
@@ -229,7 +231,7 @@ pub(super) fn handle_preempt_fork(fk_num: u32, frame: &SyscallFrame) -> SyscallA
 }
 
 pub(super) fn handle_preempt_bsdthread_create(frame: &SyscallFrame) -> SyscallAction {
-    let proc = {
+    let (proc, caller_tid) = {
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
         let Some(sched) = g.as_mut() else {
             return SyscallAction::ReturnBsdError(Errno::Esrch.code());
@@ -237,7 +239,7 @@ pub(super) fn handle_preempt_bsdthread_create(frame: &SyscallFrame) -> SyscallAc
         sched.stats.bsd_syscalls += 1;
         let cur = sched.active_idx();
         sched.tasks[cur].syscalls_made += 1;
-        Arc::clone(&sched.tasks[cur].proc)
+        (Arc::clone(&sched.tasks[cur].proc), sched.tasks[cur].tid)
     };
     let cr3 = proc.cr3_phys();
     let tid = proc.alloc_tid();
@@ -313,10 +315,12 @@ pub(super) fn handle_preempt_bsdthread_create(frame: &SyscallFrame) -> SyscallAc
         proc.register_thread(tid, pthread_or_tls);
         (ctx, tid as i64)
     };
+    proc.signals.lock().inherit_thread_mask_on_create(caller_tid, tid);
     proc.vfs.phase20.centennial.record_sched_thread_create();
 
     let mut g = GLOBAL_PREEMPT_SCHED.lock();
     let Some(sched) = g.as_mut() else {
+        proc.signals.lock().remove_thread_mask(tid);
         return SyscallAction::ReturnBsdError(Errno::Esrch.code());
     };
     sched.tasks.push(ScheduledProcess {

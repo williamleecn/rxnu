@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Stage M48 (`v8.3.0`), Native Apple APFS & Phase LVII (`M282a`, `v56.0.0` GA) — Persistent
-//! Read-Write APFS `/System/Volumes/Data` (`/dev/disk1s1`) + Dynamic `#167 mount("apfs", ...)`
+//! Stage M48 (`v8.3.0`), Native Apple APFS, Phase LVII (`M282a`, `v56.0.0`) & Phase LVIII (`M287c`) —
+//! Persistent Read-Write APFS `/System/Volumes/Data` (`/dev/disk1s1`) + Dynamic `#167 mount("apfs", ...)`
 //! Write-Through Mount Engine over Live SATA/NVMe/RAMDisk `BlockDevice`.
 //!
 //! Supports BOTH:
@@ -15,9 +15,12 @@
 #[path = "apfs_rw_dynamic.rs"]
 mod apfs_rw_dynamic;
 
+pub use apfs_rw_dynamic::ApfsVolumeStatSnapshot;
+use apfs_rw_dynamic::alloc_apfs_mount_seq;
+
 use super::xattr_firmlink::{DATA_VOLUME_MOUNT_POINT, MACOS_FIRMLINK_PREFIXES};
 use super::*;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::AtomicI32;
 use rxnu_apfs::{ApfsCatalogEntry, ApfsError, ApfsVolume, NativeApfsVolume};
 use rxnu_storage::BlockDevice;
 
@@ -36,6 +39,8 @@ pub struct MountedRwApfsDataVolume {
     pub bsd_dev: String,
     pub mount_flags: AtomicI32,
     pub fsid0: i32,
+    pub owner_uid: u32,
+    pub mount_seq: u64,
 }
 
 impl MountedRwApfsDataVolume {
@@ -144,6 +149,43 @@ fn data_rel_to_canonical_vfs_key(rel: &str) -> String {
 }
 
 impl RamFs {
+    fn hydrate_data_dir(&self, path: &str) -> usize {
+        if is_ephemeral_runtime_data_subpath(path) {
+            return 0;
+        }
+        let vfs_key = data_rel_to_canonical_vfs_key(path);
+        let mut g = self.files.lock();
+        Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
+        g.insert(vfs_key.clone(), VfsEntry::Directory(vfs_key));
+        1
+    }
+
+    fn hydrate_data_symlink(&self, path: &str, target: String) -> usize {
+        if is_ephemeral_runtime_data_subpath(path) {
+            return 0;
+        }
+        let vfs_key = data_rel_to_canonical_vfs_key(path);
+        let mut g = self.files.lock();
+        Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
+        self.hfs_whiteouts.lock().remove(&vfs_key);
+        g.insert(vfs_key.clone(), VfsEntry::Symlink { path: vfs_key, target });
+        1
+    }
+
+    fn hydrate_data_xattrs(&self, all_xattrs: Vec<(String, String, Vec<u8>)>) {
+        if all_xattrs.is_empty() {
+            return;
+        }
+        let mut xo = self.xattr_overlay.lock();
+        for (rel_path, attr_name, val) in all_xattrs {
+            if is_ephemeral_runtime_data_subpath(&rel_path) {
+                continue;
+            }
+            let vfs_key = data_rel_to_canonical_vfs_key(&rel_path);
+            xo.entry(vfs_key).or_default().insert(attr_name, Some(val));
+        }
+    }
+
     /// Mounts a Read-Write Legacy `ApfsVolume` at `/System/Volumes/Data` (e.g. `bsd_dev = "disk1s1"`),
     /// hydrating all persisted catalog entries & extended attributes and enabling live CoW write-through!
     pub fn mount_rw_apfs_data_volume(
@@ -155,7 +197,6 @@ impl RamFs {
         if !self.has_data_volume_firmlinks() {
             self.enable_data_volume_firmlinks();
         }
-
         let catalog = vol.export_catalog_entries().map_err(map_apfs_err)?;
         let all_xattrs = vol.export_all_xattrs().map_err(map_apfs_err)?;
         let mut imported = 0usize;
@@ -163,31 +204,10 @@ impl RamFs {
         for item in catalog {
             match item {
                 ApfsCatalogEntry::Directory { path, .. } => {
-                    if is_ephemeral_runtime_data_subpath(&path) {
-                        continue;
-                    }
-                    let vfs_key = data_rel_to_canonical_vfs_key(&path);
-                    let mut g = self.files.lock();
-                    Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
-                    g.insert(vfs_key.clone(), VfsEntry::Directory(vfs_key));
-                    imported += 1;
+                    imported += self.hydrate_data_dir(&path);
                 }
                 ApfsCatalogEntry::Symlink { path, target, .. } => {
-                    if is_ephemeral_runtime_data_subpath(&path) {
-                        continue;
-                    }
-                    let vfs_key = data_rel_to_canonical_vfs_key(&path);
-                    let mut g = self.files.lock();
-                    Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
-                    self.hfs_whiteouts.lock().remove(&vfs_key);
-                    g.insert(
-                        vfs_key.clone(),
-                        VfsEntry::Symlink {
-                            path: vfs_key,
-                            target,
-                        },
-                    );
-                    imported += 1;
+                    imported += self.hydrate_data_symlink(&path, target);
                 }
                 ApfsCatalogEntry::RegularFile { path, mode, .. } => {
                     if is_ephemeral_runtime_data_subpath(&path) {
@@ -212,17 +232,7 @@ impl RamFs {
             }
         }
 
-        if !all_xattrs.is_empty() {
-            let mut xo = self.xattr_overlay.lock();
-            for (rel_path, attr_name, val) in all_xattrs {
-                if is_ephemeral_runtime_data_subpath(&rel_path) {
-                    continue;
-                }
-                let vfs_key = data_rel_to_canonical_vfs_key(&rel_path);
-                xo.entry(vfs_key).or_default().insert(attr_name, Some(val));
-            }
-        }
-
+        self.hydrate_data_xattrs(all_xattrs);
         *self.apfs_data_rw.lock() = Some(Arc::new(MountedRwApfsDataVolume {
             backend: RwApfsBackend::Legacy {
                 vol: IrqSpinLock::new(vol),
@@ -231,6 +241,8 @@ impl RamFs {
             bsd_dev: String::from(bsd_dev),
             mount_flags: AtomicI32::new(0),
             fsid0: DATA_VOL_DEFAULT_FSID0,
+            owner_uid: 0,
+            mount_seq: alloc_apfs_mount_seq(),
         }));
         Ok(imported)
     }
@@ -246,7 +258,6 @@ impl RamFs {
         if !self.has_data_volume_firmlinks() {
             self.enable_data_volume_firmlinks();
         }
-
         let shared_vol = Arc::new(IrqSpinLock::new(vol));
         let (catalog, all_xattrs) = {
             let mut vg = shared_vol.lock();
@@ -259,31 +270,10 @@ impl RamFs {
         for item in catalog {
             match item {
                 ApfsCatalogEntry::Directory { path, .. } => {
-                    if is_ephemeral_runtime_data_subpath(&path) {
-                        continue;
-                    }
-                    let vfs_key = data_rel_to_canonical_vfs_key(&path);
-                    let mut g = self.files.lock();
-                    Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
-                    g.insert(vfs_key.clone(), VfsEntry::Directory(vfs_key));
-                    imported += 1;
+                    imported += self.hydrate_data_dir(&path);
                 }
                 ApfsCatalogEntry::Symlink { path, target, .. } => {
-                    if is_ephemeral_runtime_data_subpath(&path) {
-                        continue;
-                    }
-                    let vfs_key = data_rel_to_canonical_vfs_key(&path);
-                    let mut g = self.files.lock();
-                    Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
-                    self.hfs_whiteouts.lock().remove(&vfs_key);
-                    g.insert(
-                        vfs_key.clone(),
-                        VfsEntry::Symlink {
-                            path: vfs_key,
-                            target,
-                        },
-                    );
-                    imported += 1;
+                    imported += self.hydrate_data_symlink(&path, target);
                 }
                 ApfsCatalogEntry::RegularFile {
                     path,
@@ -313,22 +303,14 @@ impl RamFs {
             }
         }
 
-        if !all_xattrs.is_empty() {
-            let mut xo = self.xattr_overlay.lock();
-            for (rel_path, attr_name, val) in all_xattrs {
-                if is_ephemeral_runtime_data_subpath(&rel_path) {
-                    continue;
-                }
-                let vfs_key = data_rel_to_canonical_vfs_key(&rel_path);
-                xo.entry(vfs_key).or_default().insert(attr_name, Some(val));
-            }
-        }
-
+        self.hydrate_data_xattrs(all_xattrs);
         *self.apfs_data_rw.lock() = Some(Arc::new(MountedRwApfsDataVolume {
             backend: RwApfsBackend::Native(shared_vol),
             bsd_dev: String::from(bsd_dev),
             mount_flags: AtomicI32::new(0),
             fsid0: DATA_VOL_DEFAULT_FSID0,
+            owner_uid: 0,
+            mount_seq: alloc_apfs_mount_seq(),
         }));
         Ok(imported)
     }
@@ -391,14 +373,9 @@ impl RamFs {
             }
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
-                    let mut v = vol.lock();
-                    v.commit_write_file_with_mode_cow(
-                        &rel,
-                        mode & 0o7777,
-                        data.to_vec(),
-                        dev.as_deref(),
-                    )
-                    .map_err(map_apfs_err)?;
+                    vol.lock()
+                        .commit_write_file_with_mode_cow(&rel, mode & 0o7777, data.to_vec(), dev.as_deref())
+                        .map_err(map_apfs_err)?;
                 }
                 RwApfsBackend::Native(vol) => {
                     let mut v = vol.lock();
@@ -421,13 +398,12 @@ impl RamFs {
             }
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
-                    let mut v = vol.lock();
-                    v.commit_mkdir_cow(&rel, 0o755, dev.as_deref())
+                    vol.lock()
+                        .commit_mkdir_cow(&rel, 0o755, dev.as_deref())
                         .map_err(map_apfs_err)?;
                 }
                 RwApfsBackend::Native(vol) => {
-                    let mut v = vol.lock();
-                    v.mkdir_all_cow(&rel, 0o755).map_err(map_apfs_err)?;
+                    vol.lock().mkdir_all_cow(&rel, 0o755).map_err(map_apfs_err)?;
                 }
             }
         }
@@ -448,8 +424,8 @@ impl RamFs {
             }
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
-                    let mut v = vol.lock();
-                    v.commit_symlink_cow(&rel, target, dev.as_deref())
+                    vol.lock()
+                        .commit_symlink_cow(&rel, target, dev.as_deref())
                         .map_err(map_apfs_err)?;
                 }
                 RwApfsBackend::Native(vol) => {
@@ -513,12 +489,10 @@ impl RamFs {
             }
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
-                    let mut v = vol.lock();
-                    let _ = v.commit_unlink_any_cow(&rel, dev.as_deref());
+                    let _ = vol.lock().commit_unlink_any_cow(&rel, dev.as_deref());
                 }
                 RwApfsBackend::Native(vol) => {
-                    let mut v = vol.lock();
-                    let _ = v.unlink_cow(&rel);
+                    let _ = vol.lock().unlink_cow(&rel);
                 }
             }
             let folded = self.fold_firmlink_path(norm_path);
@@ -588,13 +562,8 @@ impl RamFs {
                             v.commit_rename_cow(&r1, &r2, dev.as_deref())
                                 .map_err(map_apfs_err)?;
                         } else if let Some((mode, b)) = new_file_payload {
-                            v.commit_write_file_with_mode_cow(
-                                &r2,
-                                mode & 0o7777,
-                                b.to_vec(),
-                                dev.as_deref(),
-                            )
-                            .map_err(map_apfs_err)?;
+                            v.commit_write_file_with_mode_cow(&r2, mode & 0o7777, b.to_vec(), dev.as_deref())
+                                .map_err(map_apfs_err)?;
                         } else if let Some(t) = new_symlink_target {
                             v.commit_symlink_cow(&r2, t, dev.as_deref())
                                 .map_err(map_apfs_err)?;
@@ -699,12 +668,10 @@ impl RamFs {
             }
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
-                    let mut v = vol.lock();
-                    let _ = v.commit_remove_xattr_cow(&rel, attr_name, dev.as_deref());
+                    let _ = vol.lock().commit_remove_xattr_cow(&rel, attr_name, dev.as_deref());
                 }
                 RwApfsBackend::Native(vol) => {
-                    let mut v = vol.lock();
-                    let _ = v.remove_xattr_cow(&rel, attr_name);
+                    let _ = vol.lock().remove_xattr_cow(&rel, attr_name);
                 }
             }
         }
@@ -712,7 +679,8 @@ impl RamFs {
     }
 
     pub(super) fn flush_apfs_rw_if_mounted(&self) -> BsdResult<()> {
-        if let Some(mnt) = self.apfs_data_rw.lock().clone() {
+        let data_mnt = self.apfs_data_rw.lock().clone();
+        if let Some(mnt) = data_mnt {
             mnt.flush_backend()?;
         }
         self.flush_dynamic_apfs_rw_mounts()?;

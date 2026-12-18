@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! `rxnu-net` (`v50.0.0` M253) — 100% `#![forbid(unsafe_code)]` Production-Grade Pure-Rust Network Stack:
+//! `rxnu-net` (`v50.0.0` M253 / Phase LVIII `M286b`) — 100% `#![forbid(unsafe_code)]` Pure-Rust Network Stack:
 //! - `Ethernet II` + `ARP` + `IPv4` + `ICMPv4` (`SOCK_DGRAM`/`SOCK_RAW` `IPPROTO_ICMP`) + `UDP`
 //! - Dual-Stack `IPv6` (`AF_INET6 = 30`, `::1`, KAME-scoped `fe80::`, RFC 4443 `ICMPv6` Echo + `IPV6_PKTINFO`/`IPV6_HOPLIMIT`)
 //! - `TCP` 3-way handshake, Full Directional Half-Close (`SHUT_RD`/`SHUT_WR`/`SHUT_RDWR`, `CloseWait -> LastAck -> Closed`,
@@ -47,6 +47,10 @@ impl NetError {
     pub const InvalidArgument: Self = Self::NotBound;
     /// Write direction shut down via `SHUT_WR` / `SHUT_RDWR` (`EPIPE` / `ENOTCONN`).
     pub const BrokenPipe: Self = Self::NotConnected;
+    /// Non-local IPv6 bind address (`EADDRNOTAVAIL`).
+    pub const AddrNotAvail: Self = Self::NotListening;
+    /// Non-local or unreachable IPv6 destination (`ENETUNREACH`).
+    pub const Unreachable: Self = Self::BadSockType;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,6 +67,8 @@ pub(crate) struct SocketHalfCloseMeta {
     pub(crate) shut_rd: bool,
     pub(crate) shut_wr: bool,
     pub(crate) close_sub: TcpCloseSubstate,
+    pub(crate) closewait_sink_written: bool,
+    pub(crate) closewait_sink_clock_us: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -138,10 +144,38 @@ impl NetStack {
         let (Some(la), Some(ra)) = (sock.local, sock.remote) else {
             return false;
         };
-        ra.ip[0] == 127
-            && !g.sockets.iter().any(|(&oid, other)| {
-                oid != sid && other.local == Some(ra) && other.remote == Some(la)
-            })
+        if ra.ip[0] != 127 {
+            return false;
+        }
+        let sock_is_v4mapped_v6 = sock.domain == AF_INET6
+            && sock
+                .remote_v6
+                .is_some_and(|rv6| rv6.addr[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]);
+        let peer_alive = g.sockets.iter().any(|(&oid, other)| {
+            if oid == sid
+                || other.sock_type != SOCK_STREAM
+                || other.tcp_state == TcpState::Listen
+                || other.local != Some(ra)
+                || other.remote != Some(la)
+            {
+                return false;
+            }
+            other.domain == sock.domain
+                || (sock_is_v4mapped_v6 && other.domain == AF_INET)
+                || (sock.domain == AF_INET
+                    && other.domain == AF_INET6
+                    && other.remote_v6.is_some_and(|rv6| {
+                        rv6.addr[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]
+                    }))
+        });
+        if peer_alive {
+            return false;
+        }
+        let sink_written = g
+            .half_close
+            .get(&sid)
+            .is_some_and(|m| m.closewait_sink_written);
+        !(!sock.rx_stream.is_empty() && !sink_written)
     }
 
     pub fn set_socket_option(
@@ -240,10 +274,19 @@ impl NetStack {
         let sock = g.sockets.get(&sid)?;
         let la = sock.local?;
         let ra = sock.remote?;
+        let sock_domain = sock.domain;
         g.sockets
             .iter()
             .find(|(&other_id, other)| {
-                other_id != sid && other.local == Some(ra) && other.remote == Some(la)
+                other_id != sid
+                    && other.domain == sock_domain
+                    && other.local == Some(ra)
+                    && other.remote == Some(la)
+            })
+            .or_else(|| {
+                g.sockets.iter().find(|(&other_id, other)| {
+                    other_id != sid && other.local == Some(ra) && other.remote == Some(la)
+                })
             })
             .map(|(&other_id, _)| other_id)
     }
@@ -261,15 +304,21 @@ impl NetStack {
     ) -> Option<u32> {
         if let Some(dst) = dst_override {
             let g = self.inner.lock();
-            for (&other_id, other) in &g.sockets {
-                if other_id != sid && other.sock_type == SOCK_DGRAM {
-                    if let Some(la) = other.local {
-                        if la.port == dst.port
-                            && (la.ip == dst.ip
-                                || la.ip == [127, 0, 0, 1]
-                                || la.ip == [0, 0, 0, 0])
-                        {
-                            return Some(other_id);
+            let sender_dom = g.sockets.get(&sid).map(|s| s.domain);
+            for pass_exact in [true, false] {
+                for (&other_id, other) in &g.sockets {
+                    if other_id != sid
+                        && other.sock_type == SOCK_DGRAM
+                        && (!pass_exact || Some(other.domain) == sender_dom)
+                    {
+                        if let Some(la) = other.local {
+                            if la.port == dst.port
+                                && (la.ip == dst.ip
+                                    || la.ip == [127, 0, 0, 1]
+                                    || la.ip == [0, 0, 0, 0])
+                            {
+                                return Some(other_id);
+                            }
                         }
                     }
                 }
@@ -287,11 +336,13 @@ impl NetStack {
         sent_len: usize,
         has_cmsg: bool,
     ) -> Option<SocketId> {
+        let sender_dom = g.sockets.get(&sid).map(|s| s.domain);
         let peer_sid = if is_dgram {
             g.sockets
                 .iter()
                 .find(|(&oid, other)| {
                     oid != sid
+                        && Some(other.domain) == sender_dom
                         && other.sock_type == SOCK_DGRAM
                         && other.local.is_some_and(|la| {
                             la.port == dst_addr.port
@@ -300,16 +351,38 @@ impl NetStack {
                                     || la.ip == [127, 0, 0, 1])
                         })
                 })
+                .or_else(|| {
+                    g.sockets.iter().find(|(&oid, other)| {
+                        oid != sid
+                            && other.sock_type == SOCK_DGRAM
+                            && other.local.is_some_and(|la| {
+                                la.port == dst_addr.port
+                                    && (la.ip == dst_addr.ip
+                                        || la.ip == [0, 0, 0, 0]
+                                        || la.ip == [127, 0, 0, 1])
+                            })
+                    })
+                })
                 .map(|(&oid, _)| oid)
         } else {
             g.sockets
                 .iter()
                 .find(|(&oid, other)| {
                     oid != sid
+                        && Some(other.domain) == sender_dom
                         && other.sock_type == SOCK_STREAM
                         && other.tcp_state != TcpState::Listen
                         && other.local == Some(dst_addr)
                         && other.remote == Some(local_addr)
+                })
+                .or_else(|| {
+                    g.sockets.iter().find(|(&oid, other)| {
+                        oid != sid
+                            && other.sock_type == SOCK_STREAM
+                            && other.tcp_state != TcpState::Listen
+                            && other.local == Some(dst_addr)
+                            && other.remote == Some(local_addr)
+                    })
                 })
                 .map(|(&oid, _)| oid)
         }?;
@@ -439,65 +512,6 @@ impl NetStack {
             let _ = Self::route_ipv4_locked(&self.pf, &mut g, la.ip, ra.ip, IPPROTO_TCP, &ack_seg);
         }
         Ok((n, remote, stale, has_cmsg))
-    }
-
-    pub fn getsockname_wire(&self, sid: SocketId) -> Result<Vec<u8>, NetError> {
-        {
-            let g = self.inner.lock();
-            let s = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
-            if s.domain == 1 {
-                return Ok(SocketEntry::encode_darwin_sockaddr_un(&s.unix_path));
-            }
-        }
-        if self.is_ipv6_or_icmp6_socket(sid) {
-            Ok(self.getsockname_v6(sid)?.encode_darwin().to_vec())
-        } else {
-            Ok(self.getsockname(sid)?.encode_darwin().to_vec())
-        }
-    }
-
-    pub fn getpeername_wire(&self, sid: SocketId) -> Result<Vec<u8>, NetError> {
-        {
-            let g = self.inner.lock();
-            let s = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
-            if s.domain == 1 {
-                let la = s.local.ok_or(NetError::NotConnected)?;
-                let ra = s.remote.ok_or(NetError::NotConnected)?;
-                let mut path = s.unix_path.clone();
-                if path.is_empty() {
-                    if let Some((_, peer)) = g
-                        .sockets
-                        .iter()
-                        .find(|(&oid, o)| oid != sid && o.local == Some(ra) && o.remote == Some(la))
-                    {
-                        path = peer.unix_path.clone();
-                    }
-                }
-                return Ok(SocketEntry::encode_darwin_sockaddr_un(&path));
-            }
-        }
-        if self.is_ipv6_or_icmp6_socket(sid) {
-            Ok(self.getpeername_v6(sid)?.encode_darwin().to_vec())
-        } else {
-            Ok(self.getpeername(sid)?.encode_darwin().to_vec())
-        }
-    }
-
-    pub fn accept_with_wire_addr(&self, listen_sid: SocketId) -> Result<(u32, Vec<u8>), NetError> {
-        let (peer_sid, peer_sa4) = self.accept(listen_sid)?;
-        let g = self.inner.lock();
-        let s = g.sockets.get(&peer_sid).ok_or(NetError::BadDescriptor)?;
-        let wire = if s.domain == 1 {
-            SocketEntry::encode_darwin_sockaddr_un(&s.unix_path)
-        } else if s.domain == AF_INET6 {
-            s.remote_v6
-                .unwrap_or_else(|| SockAddrIn6::loopback(peer_sa4.port))
-                .encode_darwin()
-                .to_vec()
-        } else {
-            peer_sa4.encode_darwin().to_vec()
-        };
-        Ok((peer_sid, wire))
     }
 
     pub fn inspect_socket(&self, sid: u32) -> Option<SocketInspectSnapshot> {

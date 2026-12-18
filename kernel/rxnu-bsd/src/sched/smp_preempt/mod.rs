@@ -168,7 +168,7 @@ pub(in crate::sched) fn materialize_worker_machport_kevents(
         };
         if dest_va == 0 {
             if (ev.flags & EV_DISPATCH) != 0 {
-                kq.set_knote_enabled(EVFILT_MACHPORT, ev.ident, true);
+                kq.set_knote_enabled_for_udata(EVFILT_MACHPORT, ev.ident, ev.udata, (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0, true);
             }
             ev.filter = 0;
             continue;
@@ -211,7 +211,7 @@ pub(in crate::sched) fn materialize_worker_machport_kevents(
             }
         } else {
             if (ev.flags & EV_DISPATCH) != 0 {
-                kq.set_knote_enabled(EVFILT_MACHPORT, ev.ident, true);
+                kq.set_knote_enabled_for_udata(EVFILT_MACHPORT, ev.ident, ev.udata, (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0, true);
             }
             ev.filter = 0;
         }

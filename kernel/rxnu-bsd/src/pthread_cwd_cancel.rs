@@ -95,6 +95,23 @@ impl PthreadCwdCancelSubsystem {
                 return t.tid;
             }
         }
+        if let Some(tid) = crate::sched::with_global_preempt_sched(|opt| {
+            opt.as_ref().and_then(|s| {
+                let router_tid = s
+                    .router
+                    .current_active_process()
+                    .filter(|p| p.pid == proc.pid)
+                    .and_then(|_| s.router.current_active_tid());
+                router_tid.or_else(|| {
+                    s.tasks
+                        .get(s.active_idx())
+                        .filter(|t| t.proc.pid == proc.pid)
+                        .map(|t| t.tid)
+                })
+            })
+        }) {
+            return tid;
+        }
         proc.main_tid()
     }
 
@@ -361,19 +378,36 @@ impl PthreadCwdCancelSubsystem {
         Ok(self.clamp_to_chroot(proc.pid, &resolved))
     }
 
+    /// Handles Darwin BSD syscall `#331 __disable_threadsignal(int value)` for explicit `tid`,
+    /// scoping signal suppression strictly to `tid` without masking sibling threads!
+    pub fn handle_sys_disable_threadsignal_for_tid(
+        &self,
+        proc: &BsdProcess,
+        tid: u64,
+        frame: &SyscallFrame,
+    ) -> BsdResult<i64> {
+        let disable = frame.arg0_rdi != 0;
+        if disable {
+            let main_tid = proc.main_tid();
+            let mut sigs = proc.signals.lock();
+            if tid != main_tid {
+                let main_mask = sigs.blocked_mask_for_thread(main_tid);
+                sigs.set_blocked_mask_for_thread(main_tid, true, main_mask);
+            }
+            sigs.set_blocked_mask_for_thread(tid, tid == main_tid, !UNBLOCKABLE_SIG_MASK);
+        }
+        self.disable_threadsignal_raw(proc.pid, tid, disable);
+        Ok(0)
+    }
+
     /// Handles Darwin BSD syscall `#331 __disable_threadsignal(int value)`.
     pub fn handle_sys_disable_threadsignal(
         &self,
         proc: &BsdProcess,
         frame: &SyscallFrame,
     ) -> BsdResult<i64> {
-        let disable = frame.arg0_rdi != 0;
         let tid = Self::resolve_active_tid(proc);
-        if disable {
-            proc.signals.lock().blocked_mask = !UNBLOCKABLE_SIG_MASK;
-        }
-        self.disable_threadsignal_raw(proc.pid, tid, disable);
-        Ok(0)
+        self.handle_sys_disable_threadsignal_for_tid(proc, tid, frame)
     }
 
     /// Handles Darwin BSD syscall `#332 __pthread_markcancel(int thread_port)`.

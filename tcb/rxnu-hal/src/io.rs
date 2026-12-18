@@ -1,5 +1,9 @@
 //! Bounds-checked MMIO region (`IoMem`), RAM-excluded dynamic uncacheable/write-back aperture mapper, and `DmaCoherent<T>`.
 
+#[path = "io_scanline.rs"]
+mod io_scanline;
+pub use io_scanline::*;
+
 #[cfg(not(feature = "rkext-guest"))]
 use crate::mm::is_protected_kernel_phys_range;
 use crate::mm::{

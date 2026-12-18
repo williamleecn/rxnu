@@ -13,7 +13,7 @@ use rxnu_mach::{KernelObject, PortName};
 
 use crate::errno::Errno;
 use crate::proc::BsdProcess;
-use crate::sched::wait_sig::try_block_task_or_restore;
+use crate::sched::wait_sig::{deliver_ulock_signal_or_eintr, try_block_task_or_restore};
 use crate::sched::{SchedProcState, SchedulerInner, GLOBAL_PREEMPT_SCHED};
 
 #[inline]
@@ -208,6 +208,11 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
         }
     }
 
+    let interruptible = op != UL_UNFAIR_LOCK && op != UL_UNFAIR_LOCK64_SHARED;
+    if interruptible && proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+        return deliver_ulock_signal_or_eintr(&proc, cur_tid, frame, no_errno);
+    }
+
     let deadline_ns = if is_wait2 {
         let t_arg = frame.arg3_r10;
         if t_arg == 0 {
@@ -237,6 +242,10 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
     if !check_ulock_memory_matches(&proc, op, uaddr, expected).unwrap_or(false) {
         return SyscallAction::ReturnToUser(count_ulock_waiters(sched, key) as i64);
     }
+    if interruptible && proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+        drop(g);
+        return deliver_ulock_signal_or_eintr(&proc, cur_tid, frame, no_errno);
+    }
 
     let cur = sched.active_idx();
     let waiter_tid = sched.tasks[cur].tid;
@@ -247,6 +256,7 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
         key,
         deadline_ns,
         no_errno,
+        interruptible,
     };
     if let Some(act) = try_block_task_or_restore(sched, cur, saved, st, deadline_ns.is_some()) {
         return act;

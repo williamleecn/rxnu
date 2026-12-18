@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Darwin VFS `stat64`/`statfs64`, `getattrlist`/`setattrlist`, `xattr`, `fsgetpath`/`fsctl`,
-//! `getdirentries64`, and `dup`/`fcntl` Syscalls (including Phase LVII POSIX `F_GETLK`/`F_SETLK`/
-//! `F_SETLKW`/`F_SETLKWTIMEOUT` 24-byte `struct flock` advisory byte-range record locking for SQLite3 WAL).
+//! Darwin VFS `stat64`/`statfs64`/`getfsstat64`, `getattrlist`/`setattrlist`, `xattr`,
+//! `fsgetpath`/`fsctl`, `getdirentries64`, and `dup`/`fcntl` Syscalls (including Phase LVII POSIX
+//! `F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_SETLKWTIMEOUT` 24-byte `struct flock` advisory byte-range
+//! record locking for SQLite3 WAL & Phase LVIII `M287c` symlink-aware `st_dev` / `getfsstat64`).
 
 use super::*;
 use alloc::collections::BTreeMap;
@@ -322,7 +323,7 @@ fn encode_stat64_with_overrides(
             info.mode = 0o040000 | (dir_perm & 0o7777);
         }
     }
-    let dev_id = proc.vfs.fast_fsid0_for_path(path_ref);
+    let dev_id = proc.vfs.fast_fsid0_for_path_ex(path_ref, follow_leaf);
     let st_fl = proc.vfs.get_path_bsd_flags(path_ref, follow_leaf);
     let owner_opt = proc.vfs.get_path_owner(path_ref, follow_leaf);
     let (uid, gid) = owner_opt.unwrap_or_else(|| {
@@ -426,7 +427,11 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_GETFSSTAT64 | SYS_GETFSSTAT => {
-                let (buf_va, bufsize) = (frame.arg0_rdi, frame.arg1_rsi as usize);
+                let raw_bufsize = frame.arg1_rsi as i32;
+                if raw_bufsize < 0 {
+                    return Err(Errno::Einval);
+                }
+                let (buf_va, bufsize) = (frame.arg0_rdi, raw_bufsize as usize);
                 let mounts = proc.vfs.active_mount_entries();
                 if buf_va == 0 {
                     return Ok(mounts.len() as i64);

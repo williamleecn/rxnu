@@ -3,9 +3,9 @@
 
 Provides dynamic `Recovery Springboard` `-93 px` recentering detection (`detect_springboard_panel_dy`),
 live `WebKit2` `http://127.0.0.1:18085/` `ShareableBitmap` HTML5 viewport metrics (`measure_webview_viewport_metrics`),
-declarative `TahoeStageSpec` definitions for all 20 Tahoe RecoveryOS/CDIS/Aqua stages (including
-`Installation Log.app`, `Boot Picker.app`, `macEACS.app`, and `KeyRecoveryAssistant.app`), and
-deterministic `Cmd+Q` / alert-sheet / window-close (`exit_code == 0`) teardown helpers.
+declarative `TahoeStageSpec` definitions for all 24 Tahoe RecoveryOS/CDIS/Aqua stages (including
+`Installation Log.app`, `Boot Picker.app`, `macEACS.app`, `KeyRecoveryAssistant.app`, and optional
+`StandardInPath` LaunchAgent plumbing for `eaptlstrust.app`), and deterministic `Cmd+Q` (`exit_code == 0`) teardown.
 """
 
 from __future__ import annotations
@@ -75,6 +75,10 @@ INSTALLATION_LOG_MACHO = "/System/Installation/CDIS/Installation Log.app/Content
 BOOT_PICKER_MACHO = "/System/Installation/CDIS/Boot Picker.app/Contents/MacOS/Boot Picker"
 MACEACS_MACHO = "/System/Installation/CDIS/macEACS.app/Contents/MacOS/macEACS"
 KEY_RECOVERY_MACHO = "/System/Installation/CDIS/KeyRecoveryAssistant.app/Contents/MacOS/KeyRecoveryAssistant"
+BOOT_RECOVERY_ASSISTANT_MACHO = "/System/Installation/CDIS/Boot Recovery Assistant.app/Contents/MacOS/Boot Recovery Assistant"
+LOCK_APP_MACHO = "/System/Installation/CDIS/Lock.app/Contents/MacOS/Lock"
+FINDMYMAC_MESSENGER_MACHO = "/System/Library/PrivateFrameworks/FindMyMac.framework/Versions/A/Resources/FindMyMacMessenger.app/Contents/MacOS/FindMyMacMessenger"
+EAPTLSTRUST_MACHO = "/System/Library/PrivateFrameworks/EAP8021X.framework/Support/eaptlstrust.app/Contents/MacOS/eaptlstrust"
 TERMINAL_MACHO = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
 RECOVERY_DIAGNOSE_NVRAM_CMD = "/usr/sbin/nvram __RD_DIAGNOSTIC_UI=1"
 
@@ -100,6 +104,8 @@ class TahoeStageSpec:
     min_unique_colors: int = 0
     env_vars: tuple[tuple[str, str], ...] = ()
     extra_fb_args: tuple[str, ...] = ()
+    stdin_path: str | None = None
+    focus_top_header: bool = False
 
 
 DISK_UTILITY_STAGE_SPEC = TahoeStageSpec(
@@ -282,6 +288,7 @@ def is_web_browser_key_window(png_path: Path) -> bool:
 
 def check_tahoe_sched_exits(sched_text: str, allowed_sigterm_pids: set[int]) -> None:
     CrashWatchdog.check_sched_exits(sched_text, allowed_sigterm_pids=allowed_sigterm_pids)
+    extra_comms = ("Boot Recovery Assistant", "Lock", "FindMyMacMessenger", "eaptlstrust")
     for raw_ln in sched_text.splitlines():
         ln = raw_ln.strip()
         if not ln.startswith("EXIT "):
@@ -300,7 +307,7 @@ def check_tahoe_sched_exits(sched_text: str, allowed_sigterm_pids: set[int]) -> 
                 )
             ):
                 continue
-            if any(tok in comm or comm.endswith(tok[:12]) for tok in CRITICAL_TAHOE_COMMS):
+            if any(tok in comm or comm.endswith(tok[:12]) for tok in (*CRITICAL_TAHOE_COMMS, *extra_comms)):
                 raise GateAssertionError(f"Critical Tahoe GUI process fatal exit: {ln}")
 
 
@@ -313,6 +320,7 @@ def wait_pid_in_guest(ctx: PipelineContext, pgrep_cmd: str, label: str, polls: i
 def bootstrap_aqua_and_wait_pid(
     ctx: PipelineContext, slug: str, app_name: str, label: str,
     program_args: tuple[str, ...], pgrep_cmd: str, pre_cmd: str = "", env_vars: tuple[tuple[str, str], ...] = (),
+    stdin_path: str | None = None,
 ) -> int:
     plist_path, log_path = posixpath.join(GUEST_VAR_TMP, f"{label}.plist"), posixpath.join(GUEST_VAR_TMP, f"rxnu_{slug}_26.log")
     pdict: dict[str, Any] = {
@@ -321,6 +329,8 @@ def bootstrap_aqua_and_wait_pid(
     }
     if env_vars:
         pdict["EnvironmentVariables"] = dict(env_vars)
+    if stdin_path:
+        pdict["StandardInPath"] = stdin_path
     plist_xml = plistlib.dumps(pdict, fmt=plistlib.FMT_XML).decode("utf-8").replace("\t", "  ")
     polls = 40 if ctx.is_tcg else 18
     parts = [
@@ -336,7 +346,9 @@ def bootstrap_aqua_and_wait_pid(
     return pid
 
 
-def pick_window_focus_xy(before_png: Path, app_png: Path, fallback: tuple[int, int] = (220, 220)) -> tuple[int, int]:
+def pick_window_focus_xy(
+    before_png: Path, app_png: Path, fallback: tuple[int, int] = (220, 220), top_header: bool = False,
+) -> tuple[int, int]:
     if not before_png.is_file() or not app_png.is_file():
         return fallback
     with Image.open(before_png) as im0, Image.open(app_png) as im1:
@@ -345,8 +357,8 @@ def pick_window_focus_xy(before_png: Path, app_png: Path, fallback: tuple[int, i
             px0, px1 = rgb0.load(), rgb1.load()
             pts = [(x, y) for y in range(64, rgb1.height - 36, 4) for x in range(24, rgb1.width - 24, 4) if max(abs(a - b) for a, b in zip(px0[x, y], px1[x, y])) >= 16]
             if len(pts) >= 40:
-                ys = sorted(p[1] for p in pts)
-                body = [p for p in pts if p[1] >= ys[len(ys) // 20] + 40] or pts
+                top_y = sorted(p[1] for p in pts)[len(pts) // 20]
+                body = ([p for p in pts if top_y + 18 <= p[1] <= top_y + 44] if top_header else [p for p in pts if p[1] >= top_y + 40]) or pts
                 bxs, bys = sorted(p[0] for p in body), sorted(p[1] for p in body)
                 mx, my = bxs[len(bxs) // 2], bys[len(bys) // 2]
                 bx, by = min(body, key=lambda p: (p[0] - mx) ** 2 + (p[1] - my) ** 2)
@@ -354,7 +366,8 @@ def pick_window_focus_xy(before_png: Path, app_png: Path, fallback: tuple[int, i
     bbox = compute_window_diff_bbox(before_png, app_png)
     if not bbox or (bbox[2] - bbox[0]) < 80 or (bbox[3] - bbox[1]) < 60:
         return fallback
-    return int((bbox[0] + bbox[2]) // 2), int(max(bbox[1] + 56, min(bbox[3] - 36, (bbox[1] + bbox[3]) // 2)))
+    hy = min(bbox[3] - 24, bbox[1] + 28) if top_header else max(bbox[1] + 56, min(bbox[3] - 36, (bbox[1] + bbox[3]) // 2))
+    return int((bbox[0] + bbox[2]) // 2), int(hy)
 
 
 def capture_gop_cursor_gate(
@@ -607,7 +620,10 @@ def _launch_tahoe_stage_app(
             return ui_pid, spec.ui_label, False, dy
         if launch_mode == "springboard-ui":
             _fail_gate(ctx, f"{spec.slug}_ui_timeout", f"{spec.slug} failed to start {spec.app_name} via Springboard UI (dy={dy})")
-    pid = bootstrap_aqua_and_wait_pid(ctx, spec.slug, spec.app_name, spec.agent_label, spec.program_args, spec.pgrep_expr, pre_cmd=pre_cmd, env_vars=spec.env_vars)
+    pid = bootstrap_aqua_and_wait_pid(
+        ctx, spec.slug, spec.app_name, spec.agent_label, spec.program_args, spec.pgrep_expr,
+        pre_cmd=pre_cmd, env_vars=spec.env_vars, stdin_path=spec.stdin_path,
+    )
     return pid, f"launchctl_bootstrap_gui0:{spec.agent_label}", True, dy
 
 
@@ -653,7 +669,7 @@ def run_tahoe_utility_stage(
     if eff_delta < spec.min_changed_px:
         _fail_gate(ctx, f"{spec.slug}_diff", f"{spec.slug} {spec.app_name} changed_pixels={eff_delta} < {spec.min_changed_px}")
     st_sha = st_rep["analysis"]["rgb_sha256"]
-    focus_xy = spec.focus_quit_xy or pick_window_focus_xy(ref_png, st_png)
+    focus_xy = spec.focus_quit_xy or pick_window_focus_xy(ref_png, st_png, top_header=spec.focus_top_header)
     quit_method, exit_code, post_png, post_sha = quit_app_and_verify_springboard(
         ctx, spec.slug, spec.app_name, app_pid, sb_pid, st_png, st_sha, focus_xy=focus_xy,
         modal_dismiss_keys=spec.modal_dismiss_keys, agent_label=spec.agent_label if used_agent else None,

@@ -371,7 +371,11 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_DISABLE_THREADSIGNAL => {
-                proc.vfs.phase24.pthread_cwd_cancel.handle_sys_disable_threadsignal(proc, frame)
+                if let Some(tid) = self.current_active_tid() {
+                    proc.vfs.phase24.pthread_cwd_cancel.handle_sys_disable_threadsignal_for_tid(proc, tid, frame)
+                } else {
+                    proc.vfs.phase24.pthread_cwd_cancel.handle_sys_disable_threadsignal(proc, frame)
+                }
             }
             SYS_PTHREAD_MARKCANCEL => {
                 proc.vfs.phase24.pthread_cwd_cancel.handle_sys_pthread_markcancel(proc, frame)
@@ -383,30 +387,28 @@ impl XnuSyscallRouter {
                 let how = frame.arg0_rdi as i32;
                 let set_uptr = frame.arg1_rsi;
                 let oset_uptr = frame.arg2_rdx;
-                let prev = proc.signals.lock().blocked_mask;
+                let main_tid = proc.main_tid();
+                let tid = self.current_active_tid().unwrap_or(main_tid);
+                let prev = proc.signals.lock().blocked_mask_for_thread(tid);
                 if set_uptr != 0 {
-                    let b = proc
-                        .task
-                        .vm
-                        .lock()
-                        .read_user_bytes(set_uptr, 4)
-                        .map_err(Errno::from_kern_return)?;
+                    let b = proc.task.vm.lock().read_user_bytes(set_uptr, 4).map_err(Errno::from_kern_return)?;
                     let mask = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                     let mut sigs = proc.signals.lock();
+                    let cur = sigs.blocked_mask_for_thread(tid);
                     let next = match how {
-                        1 => sigs.blocked_mask | mask,
-                        2 => sigs.blocked_mask & !mask,
+                        1 => cur | mask,
+                        2 => cur & !mask,
                         3 => mask,
                         _ => return Err(Errno::Einval),
                     };
-                    sigs.set_blocked_mask(next);
+                    if tid != main_tid {
+                        let m = sigs.blocked_mask_for_thread(main_tid);
+                        sigs.set_blocked_mask_for_thread(main_tid, true, m);
+                    }
+                    sigs.set_blocked_mask_for_thread(tid, tid == main_tid, next);
                 }
                 if oset_uptr != 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(oset_uptr, &prev.to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
+                    proc.task.vm.lock().write_user_bytes(oset_uptr, &prev.to_le_bytes()).map_err(Errno::from_kern_return)?;
                 }
                 Ok(0)
             }

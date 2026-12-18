@@ -323,10 +323,27 @@ impl BsdProcess {
         self.vfs.bsm_audit.inherit_on_fork_to_task(self.pid, child_pid, &child_task);
         let cloned_cwd = self.cwd.lock().clone();
         let cloned_sr = self.shared_region.lock().clone();
-        let cloned_tls = *self.cthread_tls_base.lock();
+        let gs_cur = rxnu_hal::arch::current_syscall_user_gs_base();
+        let caller_tid = if gs_cur != 0 {
+            self.threads
+                .lock()
+                .iter()
+                .find(|t| t.active && t.user_gs_base == gs_cur)
+                .map(|t| t.tid)
+                .unwrap_or_else(|| self.main_tid())
+        } else {
+            self.main_tid()
+        };
+        let cloned_tls = if gs_cur != 0 {
+            gs_cur
+        } else {
+            self.thread_user_gs_base(caller_tid).unwrap_or(0)
+        };
         let cloned_pth = *self.pthread_reg.lock();
         let cloned_ustack = self.user_stack_top.load(Ordering::Acquire);
-        let cloned_sigs = Arc::new(IrqSpinLock::new(self.signals.lock().clone()));
+        let mut cloned_sig_tbl = self.signals.lock().clone();
+        cloned_sig_tbl.reset_for_fork(caller_tid);
+        let cloned_sigs = Arc::new(IrqSpinLock::new(cloned_sig_tbl));
         let child_euid = Arc::new(AtomicU32::new(cur_uid));
         let child_gid = Arc::new(AtomicU32::new(cur_gid));
         let child_pgid = Arc::new(AtomicU32::new(self.pgid.load(Ordering::Acquire)));
@@ -398,7 +415,7 @@ impl BsdProcess {
             threads: IrqSpinLock::new(vec![BsdThreadMeta {
                 tid: ((child_pid as u64) << 16) | 1,
                 is_main: true,
-                user_gs_base: 0,
+                user_gs_base: cloned_tls,
                 last_cpu_slot: 0,
                 active: true,
             }]),
@@ -417,18 +434,40 @@ impl BsdProcess {
     }
 
     pub fn register_thread(&self, tid: u64, user_gs_base: u64) {
-        let mut g = self.threads.lock();
-        if let Some(existing) = g.iter_mut().find(|t| t.tid == tid) {
-            existing.user_gs_base = user_gs_base;
-            existing.active = true;
+        let main_tid = self.main_tid();
+        {
+            let mut g = self.threads.lock();
+            if let Some(existing) = g.iter_mut().find(|t| t.tid == tid) {
+                existing.user_gs_base = user_gs_base;
+                existing.active = true;
+            } else {
+                g.push(BsdThreadMeta {
+                    tid,
+                    is_main: tid == main_tid,
+                    user_gs_base,
+                    last_cpu_slot: 0,
+                    active: true,
+                });
+            }
+        }
+        self.signals.lock().ensure_thread_mask_entry(main_tid, tid);
+    }
+
+    pub fn thread_user_gs_base(&self, tid: u64) -> Option<u64> {
+        if let Some(gs) = self
+            .threads
+            .lock()
+            .iter()
+            .find(|t| t.tid == tid && t.user_gs_base != 0)
+            .map(|t| t.user_gs_base)
+        {
+            return Some(gs);
+        }
+        let main_tls = *self.cthread_tls_base.lock();
+        if tid == self.main_tid() && main_tls != 0 {
+            Some(main_tls)
         } else {
-            g.push(BsdThreadMeta {
-                tid,
-                is_main: tid == self.main_tid(),
-                user_gs_base,
-                last_cpu_slot: 0,
-                active: true,
-            });
+            None
         }
     }
 
@@ -457,5 +496,4 @@ impl BsdProcess {
     pub fn alloc_tid(&self) -> u64 {
         self.next_tid.fetch_add(1, Ordering::Relaxed)
     }
-
 }

@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Stage M38 (`v6.3.0`), Stage M48 (`v8.3.0`), Stage M52 (`v9.2.0`) & Phase LVII (`M282a`, `v56.0.0`) —
-//! VFS Extended Attributes (`getxattr`/`setxattr`/`listxattr`/`removexattr` + `FSE_XATTR_MODIFIED`/`FSE_XATTR_REMOVED`),
-//! macOS 15/26 `/System/Volumes/Data` Firmlink Architecture (`/Users`, `/Library`, `/private`, `/usr/local`),
-//! Multi-Mount `statfs64` / `fstatfs64` / `getfsstat64` Table (`/`, `/dev`, `/System/Volumes/Data`, FAT32, Dynamic APFS),
-//! and Per-Path Mutable `mtime` Persistence (`utimes`/`futimes`/`setattrlist`/`fsetattrlist`/`setattrlistat`).
+//! Stage M38 (`v6.3.0`), Stage M48 (`v8.3.0`), Stage M52 (`v9.2.0`), Phase LVII (`M282a`, `v56.0.0`) &
+//! Phase LVIII (`M287c`) — VFS Extended Attributes (`getxattr`/`setxattr`/`listxattr`/`removexattr` +
+//! `FSE_XATTR_MODIFIED`/`FSE_XATTR_REMOVED`), macOS 15/26 `/System/Volumes/Data` Firmlink Architecture
+//! (`/Users`, `/Library`, `/private`, `/usr/local`), Symlink-Aware Multi-Mount `statfs64` / `fstatfs64` /
+//! `getfsstat64` Table (`/`, `/dev`, `/System/Volumes/Data`, FAT32, Dynamic APFS), and Mutable `mtime`.
 
+pub use super::apfs_rw_mount::ApfsVolumeStatSnapshot;
 use super::fsevents_consts::{
     FSE_STAT_CHANGED, FSE_XATTR_MODIFIED, FSE_XATTR_REMOVED, NOTE_ATTRIB,
 };
@@ -21,8 +22,9 @@ const DARWIN_MNT_LOCAL: u32 = 0x0000_1000;
 const DARWIN_MNT_ROOTFS: u32 = 0x0000_4000;
 const DARWIN_MNT_JOURNALED: u32 = 0x0080_0000;
 const DARWIN_MNT_DONTBROWSE: u32 = 0x0010_0000;
+const APFS_DEFAULT_IOSIZE: u32 = 1_048_576;
 
-/// Canonical macOS 15 (`/usr/share/firmlinks`) bidirectional root-to-Data Firmlink prefixes!
+/// Canonical macOS 15/26 (`/usr/share/firmlinks`) bidirectional root-to-Data Firmlink prefixes!
 pub const MACOS_FIRMLINK_PREFIXES: &[&str] = &[
     "/Users",
     "/Library",
@@ -40,28 +42,41 @@ pub struct VfsMountStatEntry {
     pub mnton: String,
     pub mntfrom: String,
     pub bsize: u32,
+    pub iosize: u32,
     pub blocks: u64,
     pub bfree: u64,
+    pub bavail: u64,
     pub files: u64,
     pub ffree: u64,
     pub fsid0: i32,
+    pub owner: u32,
     pub flags: u32,
+    pub vol_name: Option<String>,
+    pub vol_uuid: Option<[u8; 16]>,
 }
 
 impl VfsMountStatEntry {
     /// Encodes a 2168-byte Darwin LP64 `struct statfs64` (`xnu/bsd/sys/mount.h`)!
     pub fn encode_statfs64(&self) -> [u8; 2168] {
         let mut s = [0u8; 2168];
+        let iosize = if self.iosize > 0 {
+            self.iosize
+        } else {
+            self.bsize.max(4096)
+        };
+        let bfree = self.bfree.min(self.blocks);
+        let bavail = self.bavail.min(bfree);
+        let ffree = self.ffree.min(self.files);
         s[0..4].copy_from_slice(&self.bsize.to_le_bytes());
-        s[4..8].copy_from_slice(&(self.bsize.max(4096) as i32).to_le_bytes());
+        s[4..8].copy_from_slice(&(iosize as i32).to_le_bytes());
         s[8..16].copy_from_slice(&self.blocks.to_le_bytes());
-        s[16..24].copy_from_slice(&self.bfree.to_le_bytes());
-        s[24..32].copy_from_slice(&self.bfree.to_le_bytes());
+        s[16..24].copy_from_slice(&bfree.to_le_bytes());
+        s[24..32].copy_from_slice(&bavail.to_le_bytes());
         s[32..40].copy_from_slice(&self.files.to_le_bytes());
-        s[40..48].copy_from_slice(&self.ffree.to_le_bytes());
+        s[40..48].copy_from_slice(&ffree.to_le_bytes());
         s[48..52].copy_from_slice(&self.fsid0.to_le_bytes());
         s[52..56].copy_from_slice(&(self.fstype_id as i32).to_le_bytes());
-        s[56..60].copy_from_slice(&0u32.to_le_bytes());
+        s[56..60].copy_from_slice(&self.owner.to_le_bytes());
         s[60..64].copy_from_slice(&self.fstype_id.to_le_bytes());
         s[64..68].copy_from_slice(&self.flags.to_le_bytes());
         s[68..72].copy_from_slice(&self.fssubtype.to_le_bytes());
@@ -129,6 +144,16 @@ impl RamFs {
             }
         }
         String::from(norm_path)
+    }
+
+    /// Resolves VFS symlinks (e.g. `/var/...` -> `/private/var/...`, `/tmp/...` -> `/private/tmp/...`)
+    /// and folds Data firmlink paths for `statfs64` / `stat64` mount-point matching.
+    pub(crate) fn resolve_symlink_target_path(&self, raw_path: &str, follow_leaf: bool) -> String {
+        if let Ok(resolved) = self.resolve_path_with_symlinks(raw_path, follow_leaf) {
+            return resolved;
+        }
+        let norm = normalize_vfs_path(raw_path).unwrap_or_else(|_| String::from(raw_path));
+        self.fold_firmlink_path(&norm)
     }
 
     pub fn getpath_nofirmlink(&self, path: &str) -> String {
@@ -302,35 +327,51 @@ impl RamFs {
         let mut list = Vec::with_capacity(6);
         if let Some(hfs) = self.mounted_hfsplus_root() {
             let total_files = (hfs.file_count() as u64) + (hfs.folder_count() as u64);
+            let bsize = hfs.block_size() as u32;
+            let blocks = hfs.total_blocks() as u64;
+            let bfree = (hfs.free_blocks() as u64).min(blocks);
             list.push(VfsMountStatEntry {
                 fstype_id: 0x11,
                 fssubtype: 1, // Journaled HFS+ (`HFSJ`)
                 fstype_name: b"hfs",
                 mnton: String::from("/"),
                 mntfrom: String::from("/dev/disk0s2"),
-                bsize: hfs.block_size() as u32,
-                blocks: hfs.total_blocks() as u64,
-                bfree: hfs.free_blocks() as u64,
+                bsize,
+                iosize: bsize.max(4096),
+                blocks,
+                bfree,
+                bavail: bfree,
                 files: total_files.max(1024),
-                ffree: 32_768,
+                ffree: 32_768.min(total_files.max(1024)),
                 fsid0: 0x0100_0002,
+                owner: 0,
                 flags: DARWIN_MNT_LOCAL | DARWIN_MNT_ROOTFS | DARWIN_MNT_JOURNALED,
+                vol_name: None,
+                vol_uuid: None,
             });
         } else if let Some(apfs) = self.mounted_apfs_root() {
             let total_files = apfs.num_files.saturating_add(apfs.num_directories);
+            let bsize = apfs.block_size;
+            let blocks = apfs.total_blocks.max(16);
+            let bfree = apfs.free_blocks.min(blocks);
             list.push(VfsMountStatEntry {
                 fstype_id: 0x1A,
                 fssubtype: 1, // Case-insensitive APFS
                 fstype_name: b"apfs",
                 mnton: String::from("/"),
                 mntfrom: String::from("/dev/disk4s1"),
-                bsize: apfs.block_size,
-                blocks: apfs.total_blocks.max(16),
-                bfree: apfs.free_blocks,
+                bsize,
+                iosize: bsize.max(APFS_DEFAULT_IOSIZE),
+                blocks,
+                bfree,
+                bavail: bfree,
                 files: total_files.max(1024),
-                ffree: 32_768,
+                ffree: 32_768.min(total_files.max(1024)),
                 fsid0: 0x0100_0001,
+                owner: 0,
                 flags: DARWIN_MNT_LOCAL | DARWIN_MNT_ROOTFS | DARWIN_MNT_JOURNALED,
+                vol_name: None,
+                vol_uuid: None,
             });
         } else {
             let file_cnt = self.files.lock().len() as u64;
@@ -341,12 +382,17 @@ impl RamFs {
                 mnton: String::from("/"),
                 mntfrom: String::from("/dev/disk0s1"),
                 bsize: 4096,
+                iosize: APFS_DEFAULT_IOSIZE,
                 blocks: 262_144,
                 bfree: 196_608,
+                bavail: 196_608,
                 files: file_cnt + 4096,
                 ffree: 4096,
                 fsid0: 0x0100_0001,
+                owner: 0,
                 flags: DARWIN_MNT_LOCAL | DARWIN_MNT_ROOTFS | DARWIN_MNT_JOURNALED,
+                vol_name: None,
+                vol_uuid: None,
             });
         }
 
@@ -357,31 +403,47 @@ impl RamFs {
             mnton: String::from("/dev"),
             mntfrom: String::from("devfs"),
             bsize: 512,
+            iosize: 4096,
             blocks: 2,
             bfree: 0,
+            bavail: 0,
             files: 64,
             ffree: 0,
             fsid0: 0x0200_0001,
+            owner: 0,
             flags: DARWIN_MNT_LOCAL | DARWIN_MNT_DONTBROWSE,
+            vol_name: None,
+            vol_uuid: None,
         });
 
         if self.has_data_volume_firmlinks() {
-            if let Some((bsd, _xid, _used, total_blks, free_blks, ino_cnt, _role)) =
-                self.apfs_data_volume_telemetry()
-            {
+            let data_mnt_opt = self.apfs_data_rw.lock().clone();
+            if let Some(data_mnt) = data_mnt_opt {
+                let snap = data_mnt.statfs_snapshot();
+                let bsize = snap.block_size.max(512);
+                let blocks = snap.total_blocks.max(16);
+                let bfree = snap.free_blocks.min(blocks);
+                let bavail = bfree;
+                let ffree = bavail.saturating_mul((bsize / 1024).max(1) as u64);
+                let files = snap.inode_count.saturating_add(ffree);
                 list.push(VfsMountStatEntry {
                     fstype_id: 0x1A,
-                    fssubtype: 1, // Case-insensitive APFS
+                    fssubtype: snap.fssubtype,
                     fstype_name: b"apfs",
                     mnton: String::from(DATA_VOLUME_MOUNT_POINT),
-                    mntfrom: format!("/dev/{}", bsd),
-                    bsize: 4096,
-                    blocks: total_blks.max(16),
-                    bfree: free_blks,
-                    files: ino_cnt.saturating_add(free_blks.clamp(256, 65_536)),
-                    ffree: free_blks.clamp(256, 65_536),
-                    fsid0: 0x0100_0010,
+                    mntfrom: format!("/dev/{}", snap.bsd_dev),
+                    bsize,
+                    iosize: snap.iosize,
+                    blocks,
+                    bfree,
+                    bavail,
+                    files,
+                    ffree,
+                    fsid0: data_mnt.fsid0,
+                    owner: data_mnt.owner_uid,
                     flags: DARWIN_MNT_LOCAL | DARWIN_MNT_JOURNALED,
+                    vol_name: None,
+                    vol_uuid: None,
                 });
             } else {
                 let data_files = self.files.lock().len() as u64;
@@ -392,12 +454,17 @@ impl RamFs {
                     mnton: String::from(DATA_VOLUME_MOUNT_POINT),
                     mntfrom: String::from("/dev/disk1s1"),
                     bsize: 4096,
+                    iosize: APFS_DEFAULT_IOSIZE,
                     blocks: 524_288,
                     bfree: 516_096,
+                    bavail: 516_096,
                     files: data_files + 8192,
                     ffree: 8192,
                     fsid0: 0x0100_0010,
+                    owner: 0,
                     flags: DARWIN_MNT_LOCAL | DARWIN_MNT_JOURNALED,
+                    vol_name: None,
+                    vol_uuid: None,
                 });
             }
         }
@@ -412,12 +479,17 @@ impl RamFs {
                 mnton: mp.clone(),
                 mntfrom: format!("/dev/disk{}s1", idx + fat_disk_base),
                 bsize: 4096,
+                iosize: 4096,
                 blocks: 2048,
                 bfree: 1536,
+                bavail: 1536,
                 files: 512,
                 ffree: 480,
                 fsid0: 0x0300_0001 + (idx as i32),
+                owner: 0,
                 flags: DARWIN_MNT_LOCAL,
+                vol_name: None,
+                vol_uuid: None,
             });
         }
 
@@ -425,17 +497,42 @@ impl RamFs {
         list
     }
 
-    pub fn fast_fsid0_for_path(&self, raw_path: &str) -> i32 {
-        if raw_path == "/dev" || raw_path.starts_with("/dev/") {
+    #[inline]
+    fn fold_root_alias_fast(norm: &str) -> String {
+        for (alias, target) in [("/var", "/private/var"), ("/tmp", "/private/tmp"), ("/etc", "/private/etc")] {
+            if norm == alias {
+                return String::from(target);
+            }
+            if let Some(rest) = norm.strip_prefix(alias) {
+                if rest.starts_with('/') {
+                    let mut out = String::with_capacity(target.len() + rest.len());
+                    out.push_str(target);
+                    out.push_str(rest);
+                    return out;
+                }
+            }
+        }
+        String::from(norm)
+    }
+
+    pub fn fast_fsid0_for_path_ex(&self, raw_path: &str, follow_leaf: bool) -> i32 {
+        let has_dyn = !self.apfs_dynamic_mounts.lock().is_empty();
+        let resolved = if has_dyn {
+            self.resolve_symlink_target_path(raw_path, follow_leaf)
+        } else {
+            let norm = normalize_vfs_path(raw_path).unwrap_or_else(|_| String::from(raw_path));
+            Self::fold_root_alias_fast(&self.fold_firmlink_path(&norm))
+        };
+        if resolved == "/dev" || resolved.starts_with("/dev/") {
             return 0x0200_0001;
         }
-        if let Some(st) = self.match_dynamic_apfs_statfs(raw_path) {
+        if let Some(st) = self.match_dynamic_apfs_statfs_folded(&resolved) {
             return st.fsid0;
         }
         if self.has_data_volume_firmlinks()
-            && (raw_path == DATA_VOLUME_MOUNT_POINT
-                || raw_path.starts_with("/System/Volumes/Data/")
-                || map_canonical_to_nofirmlink_data_path(raw_path).is_some())
+            && (resolved == DATA_VOLUME_MOUNT_POINT
+                || resolved.starts_with("/System/Volumes/Data/")
+                || map_canonical_to_nofirmlink_data_path(&resolved).is_some())
         {
             return 0x0100_0010;
         }
@@ -446,31 +543,46 @@ impl RamFs {
         }
     }
 
+    #[inline]
+    pub fn fast_fsid0_for_path(&self, raw_path: &str) -> i32 {
+        self.fast_fsid0_for_path_ex(raw_path, true)
+    }
+
     pub fn statfs_for_path(&self, raw_path: &str) -> VfsMountStatEntry {
-        if let Some(st) = self.match_dynamic_apfs_statfs(raw_path) {
+        let has_dyn = !self.apfs_dynamic_mounts.lock().is_empty();
+        let resolved = if has_dyn {
+            self.resolve_symlink_target_path(raw_path, true)
+        } else {
+            let norm = normalize_vfs_path(raw_path).unwrap_or_else(|_| String::from(raw_path));
+            Self::fold_root_alias_fast(&self.fold_firmlink_path(&norm))
+        };
+        if let Some(st) = self.match_dynamic_apfs_statfs_folded(&resolved) {
             return st;
         }
         let entries = self.active_mount_entries();
+        let mut best: Option<&VfsMountStatEntry> = None;
+        for ent in &entries[1..] {
+            if resolved == ent.mnton
+                || (resolved.starts_with(&ent.mnton)
+                    && resolved.as_bytes().get(ent.mnton.len()) == Some(&b'/'))
+            {
+                if best.map_or(true, |b| ent.mnton.len() > b.mnton.len()) {
+                    best = Some(ent);
+                }
+            }
+        }
+        if let Some(b) = best {
+            return b.clone();
+        }
         if self.has_data_volume_firmlinks()
-            && (raw_path == DATA_VOLUME_MOUNT_POINT
-                || raw_path.starts_with("/System/Volumes/Data/")
-                || map_canonical_to_nofirmlink_data_path(raw_path).is_some())
+            && (resolved == DATA_VOLUME_MOUNT_POINT
+                || resolved.starts_with("/System/Volumes/Data/")
+                || map_canonical_to_nofirmlink_data_path(&resolved).is_some())
         {
             if let Some(d) = entries.iter().find(|e| e.mnton == DATA_VOLUME_MOUNT_POINT) {
                 return d.clone();
             }
         }
-        let mut best = &entries[0];
-        for ent in &entries[1..] {
-            if raw_path == ent.mnton
-                || (raw_path.starts_with(&ent.mnton)
-                    && raw_path.as_bytes().get(ent.mnton.len()) == Some(&b'/'))
-            {
-                if ent.mnton.len() > best.mnton.len() {
-                    best = ent;
-                }
-            }
-        }
-        best.clone()
+        entries[0].clone()
     }
 }

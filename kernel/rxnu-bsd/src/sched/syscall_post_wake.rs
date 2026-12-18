@@ -15,18 +15,28 @@ pub(super) fn dispatch_and_post_process_syscall(
 ) -> SyscallAction {
     use crate::syscall::{
         SYS_CLOSE, SYS_CLOSE_NOCANCEL, SYS_CONNECT, SYS_CONNECTX, SYS_CONNECT_NOCANCEL,
-        SYS_DISCONNECTX, SYS_GUARDED_CLOSE_NP, SYS_GUARDED_WRITEV_NP, SYS_GUARDED_WRITE_NP,
-        SYS_KEVENT_ID, SYS_KEVENT_QOS, SYS_KILL, SYS_PROC_INFO, SYS_PTHREAD_KILL, SYS_PTRACE,
-        SYS_SENDFILE, SYS_SENDMSG, SYS_SENDMSG_NOCANCEL, SYS_SENDMSG_X, SYS_SENDTO,
-        SYS_SENDTO_NOCANCEL, SYS_SHUTDOWN, SYS_TERMINATE_WITH_PAYLOAD, SYS_WORKQ_OPEN, SYS_WRITE,
-        SYS_WRITEV, SYS_WRITEV_NOCANCEL, SYS_WRITE_NOCANCEL,
+        SYS_DISCONNECTX, SYS_GUARDED_CLOSE_NP, SYS_GUARDED_PWRITE_NP, SYS_GUARDED_WRITEV_NP,
+        SYS_GUARDED_WRITE_NP, SYS_KEVENT_ID, SYS_KEVENT_QOS, SYS_KILL, SYS_PROC_INFO,
+        SYS_PTHREAD_KILL, SYS_PTRACE, SYS_PWRITE, SYS_PWRITEV, SYS_PWRITEV_NOCANCEL,
+        SYS_PWRITE_NOCANCEL, SYS_SENDFILE, SYS_SENDMSG, SYS_SENDMSG_NOCANCEL, SYS_SENDMSG_X,
+        SYS_SENDTO, SYS_SENDTO_NOCANCEL, SYS_SHUTDOWN, SYS_TERMINATE_WITH_PAYLOAD, SYS_WORKQ_OPEN,
+        SYS_WRITE, SYS_WRITEV, SYS_WRITEV_NOCANCEL, SYS_WRITE_NOCANCEL,
     };
     let is_fd_close = matches!(decoded, XnuSyscall::UnixBsd(SYS_CLOSE | SYS_CLOSE_NOCANCEL | SYS_GUARDED_CLOSE_NP));
     let is_fd_write = matches!(
         decoded,
         XnuSyscall::UnixBsd(
-            SYS_WRITE | SYS_WRITE_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL
-            | SYS_GUARDED_WRITE_NP | SYS_GUARDED_WRITEV_NP
+            SYS_WRITE
+                | SYS_WRITE_NOCANCEL
+                | SYS_WRITEV
+                | SYS_WRITEV_NOCANCEL
+                | SYS_PWRITE
+                | SYS_PWRITE_NOCANCEL
+                | SYS_PWRITEV
+                | SYS_PWRITEV_NOCANCEL
+                | SYS_GUARDED_WRITE_NP
+                | SYS_GUARDED_PWRITE_NP
+                | SYS_GUARDED_WRITEV_NP
         )
     );
     let pre_close_targets = if is_fd_close {
@@ -104,19 +114,27 @@ pub(super) fn dispatch_and_post_process_syscall(
         XnuSyscall::UnixBsd(SYS_PROC_INFO) => (frame.arg0_rdi as u32) == 8,
         _ => false,
     };
-    let is_stream_or_sig = is_sig_or_kill
-        || is_fd_write
+    let is_stream_io = is_fd_write
         || is_fd_close
         || matches!(
             decoded,
             XnuSyscall::UnixBsd(
-                SYS_SENDTO | SYS_SENDTO_NOCANCEL | SYS_SENDMSG | SYS_SENDMSG_NOCANCEL
-                | SYS_SENDMSG_X | SYS_SENDFILE | SYS_CONNECT | SYS_CONNECT_NOCANCEL
-                | SYS_CONNECTX | SYS_DISCONNECTX | SYS_SHUTDOWN
+                SYS_SENDTO
+                    | SYS_SENDTO_NOCANCEL
+                    | SYS_SENDMSG
+                    | SYS_SENDMSG_NOCANCEL
+                    | SYS_SENDMSG_X
+                    | SYS_SENDFILE
+                    | SYS_CONNECT
+                    | SYS_CONNECT_NOCANCEL
+                    | SYS_CONNECTX
+                    | SYS_DISCONNECTX
+                    | SYS_SHUTDOWN
             )
         );
+    let is_stream_or_sig = is_sig_or_kill || is_stream_io;
 
-    if is_sig_or_kill || (is_stream_or_sig && matches!(act, SyscallAction::ReturnBsdError(code) if code == Errno::Epipe.code())) {
+    if is_sig_or_kill || (is_stream_io && matches!(act, SyscallAction::ReturnBsdError(code) if code == Errno::Epipe.code())) {
         exit_reap::note_cross_proc_signal_posted();
     }
 
@@ -184,6 +202,7 @@ pub(super) fn dispatch_and_post_process_syscall(
                 let _ = sched.pump_all_workqueues();
             }
             let mut peer_sig_seen = false;
+            let mut woke_any = false;
             for t in &mut sched.tasks {
                 if let Some(ref pids) = target_pids {
                     if t.proc.pid == 0 || !pids.contains(&t.proc.pid) {
@@ -203,10 +222,14 @@ pub(super) fn dispatch_and_post_process_syscall(
                 if is_mach_send && is_mach_rcv {
                     if wait_sig::mach_rcv_port_ready(&t.proc, t.ctx.r8 as u32) {
                         t.state = SchedProcState::Ready;
+                        qos_clutch::note_thread_interactive_wakeup(t.tid);
+                        woke_any = true;
                     }
                 } else if is_mach_send && is_kevent_wait {
                     if t.io_wait_deadline_ns.is_some() {
                         t.state = SchedProcState::Ready;
+                        qos_clutch::note_thread_interactive_wakeup(t.tid);
+                        woke_any = true;
                     }
                 } else if is_stream_or_sig && is_sig_wait_only {
                     let sig_ready = wait_sig::task_has_sigsuspend_wake(&t.proc, t.tid, raw_num, t.ctx.rdi);
@@ -215,62 +238,27 @@ pub(super) fn dispatch_and_post_process_syscall(
                         && !matches!(decoded, XnuSyscall::UnixBsd(SYS_KILL) if frame.arg1_rsi == 0);
                     if t.io_wait_deadline_ns.is_some() && (sig_ready || targeted_non_null_kill) {
                         t.state = SchedProcState::Ready;
+                        qos_clutch::note_thread_interactive_wakeup(t.tid);
+                        woke_any = true;
                     }
-                } else if is_stream_or_sig
-                    && (!is_mach_rcv || t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid))
+                } else if (is_stream_io && !is_mach_rcv)
+                    || (is_stream_or_sig && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid))
                 {
                     if t.io_wait_deadline_ns.is_some() {
                         t.state = SchedProcState::Ready;
+                        qos_clutch::note_thread_interactive_wakeup(t.tid);
+                        woke_any = true;
                     }
                 }
+            }
+            if woke_any {
+                note_sched_async_wake();
             }
             if peer_sig_seen {
                 exit_reap::note_cross_proc_signal_posted();
                 sched.reap_cross_proc_fatal_signals();
             }
             sched.notify_idle_aps_if_ready();
-        }
-    }
-
-    if matches!(decoded, XnuSyscall::UnixBsd(crate::syscall::SYS_KEVENT))
-        && matches!(act, SyscallAction::ReturnToUser(0))
-        && frame.arg3_r10 != 0
-        && (frame.arg4_r8 as i32) > 0
-    {
-        let yield_ns = if frame.arg5_r9 == 0 {
-            10_000_000u64
-        } else {
-            proc.task.vm.lock().read_user_bytes(frame.arg5_r9, 16).ok().map_or(0, |tb| {
-                let s = i64::from_le_bytes(tb[0..8].try_into().unwrap()).max(0) as u64;
-                let ns = i64::from_le_bytes(tb[8..16].try_into().unwrap()).max(0) as u64;
-                s.saturating_mul(1_000_000_000).saturating_add(ns).min(10_000_000)
-            })
-        };
-        if yield_ns > 0 && !proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
-            let mut saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), current_syscall_user_gs_base());
-            saved.rflags = (saved.rflags & !1u64) | 0x200;
-            let dl = monotonic_ns().saturating_add(yield_ns);
-            let mut g = GLOBAL_PREEMPT_SCHED.lock();
-            if let Some(sched) = g.as_mut() {
-                sched.stats.bsd_syscalls += local.bsd_syscalls;
-                let cur = sched.active_idx();
-                if ap_preempt::is_ap_preempt_session_active() {
-                    sched.tasks[cur].ctx = saved;
-                    sched.tasks[cur].sleep_is_post_syscall = true;
-                    sched.tasks[cur].state = SchedProcState::SleepingUntilNs(dl);
-                    sched.note_sleep_deadline(dl);
-                    return sched.switch_to_next_ready_or_park_cpu(cur);
-                } else if let Some(next_idx) = sched.next_ready_or_wake_sleeper_after(cur) {
-                    sched.tasks[cur].ctx = saved;
-                    sched.tasks[cur].sleep_is_post_syscall = true;
-                    sched.tasks[cur].state = SchedProcState::SleepingUntilNs(dl);
-                    sched.note_sleep_deadline(dl);
-                    sched.set_active_idx(next_idx);
-                    sched.tasks[next_idx].state = SchedProcState::Running;
-                    sched.context_switches += 1;
-                    return SyscallAction::SwitchToRing3Context(sched.tasks[next_idx].ctx);
-                }
-            }
         }
     }
 
@@ -374,10 +362,8 @@ pub(super) fn dispatch_and_post_process_syscall(
                 sched.note_has_exited_tasks();
                 sched.tasks[cur].is_main_thread = true;
             }
-            if matches!(decoded, XnuSyscall::UnixBsd(SYS_EXECVE | crate::syscall::SYS_SIGRETURN | SYS_PTHREAD_KILL | SYS_KILL)) {
-                new_ctx.rflags |= 0x200;
-                sched.tasks[cur].ctx = *new_ctx;
-            }
+            new_ctx.rflags |= 0x200;
+            sched.tasks[cur].ctx = *new_ctx;
         }
     }
     act
