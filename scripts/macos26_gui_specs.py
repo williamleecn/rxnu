@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Declarative macOS 26.7.3 Tahoe (`25G342`) Stage Specs, Coordinates, Mach-O Paths & Viewport Metrics.
 
-Extracted from `macos26_gui_apps.py` for `< 650`-line modularity (`Phase LX`), providing:
+Extracted from `macos26_gui_apps.py` for `< 600`-line modularity (`Phase LXI`), providing:
   - `Recovery Springboard` & Aqua menu bar coordinates + `detect_springboard_panel_dy` (`-93 px` recentering).
   - Canonical unmodified Apple Mach-O paths across RecoveryOS, CDIS, CoreServices, and PrivateFrameworks.
-  - `TahoeStageSpec` dataclass and declarative specs for Stages 4..19.
+  - `TahoeStageSpec` dataclass (including optional `mach_services`) and declarative specs for Stages 4..19.
   - `WebKit2` `ShareableBitmap` HTML5 viewport ink/color metrics (`measure_webview_viewport_metrics`).
 """
 
@@ -66,6 +66,8 @@ ACCESSIBILITY_VISUALS_AGENT_MACHO = (
     "/System/Library/PrivateFrameworks/AccessibilitySupport.framework/Versions/A/Resources/"
     "AccessibilityVisualsAgent.app/Contents/MacOS/AccessibilityVisualsAgent"
 )
+DISKIMAGE_MOUNTER_MACHO = "/System/Library/CoreServices/DiskImageMounter.app/Contents/MacOS/DiskImageMounter"
+TEXT_INPUT_SWITCHER_MACHO = "/System/Library/CoreServices/TextInputSwitcher.app/Contents/MacOS/TextInputSwitcher"
 TERMINAL_MACHO = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
 RECOVERY_DIAGNOSE_NVRAM_CMD = "/usr/sbin/nvram __RD_DIAGNOSTIC_UI=1"
 
@@ -93,6 +95,7 @@ class TahoeStageSpec:
     extra_fb_args: tuple[str, ...] = ()
     stdin_path: str | None = None
     focus_top_header: bool = False
+    mach_services: tuple[str, ...] = ()
 
 
 DISK_UTILITY_STAGE_SPEC = TahoeStageSpec(

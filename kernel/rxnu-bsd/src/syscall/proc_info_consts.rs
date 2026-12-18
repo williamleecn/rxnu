@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Darwin `xnu/bsd/sys/proc_info.h` & `proc_info_private.h` Process & File Descriptor Introspection Constants.
 
 pub const PROC_INFO_CALL_LISTPIDS: i32 = 1;
@@ -38,7 +40,7 @@ pub const PROC_DIRTY_LAUNCH_IS_IN_PROGRESS: u32 = 0x8;
 pub const SIZEOF_AUDIT_TOKEN_T: usize = 32;
 pub const SIZEOF_PROC_DELEGATED_SIGNAL_INFO: usize = 64;
 
-// `PROC_INFO_CALL_PIDINFO` flavors (`xnu/bsd/sys/proc_info.h`)
+// `PROC_INFO_CALL_PIDINFO` flavors (`xnu/bsd/sys/proc_info.h` & `proc_info_private.h`)
 pub const PROC_PIDLISTFDS: i32 = 1;
 pub const PROC_PIDTASKALLINFO: i32 = 2;
 pub const PROC_PIDTBSDINFO: i32 = 3;
@@ -52,7 +54,10 @@ pub const PROC_PIDPATHINFO: i32 = 11;
 pub const PROC_PIDWORKQUEUEINFO: i32 = 12;
 pub const PROC_PIDT_SHORTBSDINFO: i32 = 13;
 pub const PROC_PIDLISTFILEPORTS: i32 = 14;
+pub const PROC_PIDUNIQIDENTIFIERINFO: i32 = 17;
 pub const PROC_PIDARCHINFO: i32 = 19;
+pub const PROC_PIDCOALITIONINFO: i32 = 20;
+pub const PROC_PIDORIGINATORINFO: i32 = 21;
 pub const PROC_PIDREGIONPATHINFO2: i32 = 22;
 pub const PROC_PIDREGIONPATHINFO3: i32 = 23;
 pub const PROC_PIDPLATFORMINFO: i32 = 30;
@@ -93,14 +98,19 @@ pub const VBLK_DARWIN: i32 = 3;
 pub const VCHR_DARWIN: i32 = 4;
 pub const VLNK_DARWIN: i32 = 5;
 
-// `socket_info` kinds & states
+// `socket_info` kinds, address-family vflags, & `soi_state` flags
 pub const SOCKINFO_GENERIC: i32 = 0;
 pub const SOCKINFO_IN: i32 = 1;
 pub const SOCKINFO_TCP: i32 = 2;
 pub const SOCKINFO_UN: i32 = 3;
 pub const INI_IPV4: u8 = 0x1;
+pub const INI_IPV6: u8 = 0x2;
+pub const SOI_S_ACCEPTCONN: i16 = 0x0001;
 pub const SOI_S_ISCONNECTED: i16 = 0x0002;
+pub const SOI_S_CANTSENDMORE: i16 = 0x0010;
+pub const SOI_S_CANTRCVMORE: i16 = 0x0020;
 
+// `tcp_sockinfo.tcpsi_state` (`TSI_S_*`) & MSS defaults
 pub const TSI_S_CLOSED: i32 = 0;
 pub const TSI_S_LISTEN: i32 = 1;
 pub const TSI_S_SYN_SENT: i32 = 2;
@@ -108,6 +118,14 @@ pub const TSI_S_SYN_RECEIVED: i32 = 3;
 pub const TSI_S_ESTABLISHED: i32 = 4;
 pub const TSI_S_CLOSE_WAIT: i32 = 5;
 pub const TSI_S_FIN_WAIT_1: i32 = 6;
+pub const TSI_S_CLOSING: i32 = 7;
+pub const TSI_S_LAST_ACK: i32 = 8;
+pub const TSI_S_FIN_WAIT_2: i32 = 9;
+pub const TSI_S_TIME_WAIT: i32 = 10;
+pub const DARWIN_TCP_LOOPBACK_MSS: i32 = 16_344;
+pub const DARWIN_TCP_DEFAULT_MSS: i32 = 1_448;
+pub const SOCK_MAXADDRLEN_DARWIN: usize = 255;
+pub const UN_SOCKINFO_ADDR_UNION_SIZE: usize = 256;
 
 // Exact x86_64 struct byte sizes verified with `cc -m64` against `xnu/bsd/sys/proc_info.h`
 pub const SIZEOF_PROC_FDINFO: usize = 8;
@@ -124,3 +142,6 @@ pub const SIZEOF_SOCKET_FDINFO: usize = 792;
 pub const SIZEOF_PSHM_FDINFO: usize = 1192;
 pub const SIZEOF_PROC_REGIONINFO: usize = 96;
 pub const SIZEOF_PROC_REGIONWITHPATHINFO: usize = 1272;
+pub const SIZEOF_PROC_UNIQIDENTIFIERINFO: usize = 56;
+pub const SIZEOF_PROC_PIDCOALITIONINFO: usize = 24;
+pub const SIZEOF_PROC_ORIGINATORINFO: usize = 36;

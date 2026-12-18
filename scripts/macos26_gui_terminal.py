@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 54-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
+"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 60-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
 
-Extracted from `macos26_gui_stages.py` and expanded for Phase LX (`M299`, `< 450` lines):
+Extracted from `macos26_gui_stages.py` and expanded for Phase LXI (`M304`, `< 450` lines):
   - `read_guest_file_lossless_b64` & `_extract_cli_snippet_block`: Host-ACK'd `1536`-byte Base64 + `/sbin/sha256 -q` UART readout.
-  - `run_stage_terminal`: Launches `Terminal.app`, types `/bin/zsh GUEST_PROOF_SCRIPT`, verifies `54/48/42/35/25/20/14/8/0`
+  - `run_stage_terminal`: Launches `Terminal.app`, types `/bin/zsh GUEST_PROOF_SCRIPT`, verifies `60/54/48/42/35/25/20/14/8/0`
     Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` CLIs, IPv4 & IPv6 loopback HTTP, `GOMAXPROCS=2` preemption,
-    APFS RAM-disk `df`/mount, Phase LIX `#43..#48` and Phase LX `#49..#54` Darwin 25 workloads (`CMake`/`Ninja`/`CTest`,
-    `OpenSSH`, `volfs`/`F_PUNCHHOLE`/`F_OFD_SETLK`/`TCP_CONNECTION_INFO`, `Radare2`, `Vim 9.1`/`rg`/`patch`, `Homebrew`),
-    `kern.virtio_gpu_summary`, dual-head `--device both` parity, and `Cmd+Q` `exit_code == 0`.
+    APFS RAM-disk `df`/mount, Phase LIX `#43..#48`, Phase LX `#49..#54`, and Phase LXI `#55..#60` Darwin 25 workloads
+    (`/bin/rm -rf` + IPv6 `PROC_PIDFDSOCKETINFO`, `GNU Make`/`ar`/`ranlib`/`strip`/`nm`, `tmux`, `Python 3.15`,
+    `rafind2`/`radiff2`/`shasum`, Diamond Jubilee audit), `kern.virtio_gpu_summary`, dual-head `--device both`, and `Cmd+Q` `0`.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from macos26_harness_core import (  # noqa: E402
 )
 from macos26_gui_p59_workloads import P59_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p60_workloads import P60_DARWIN25_CLI_SENTINELS  # noqa: E402
+from macos26_gui_p61_workloads import P61_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_workloads import (  # noqa: E402,F401
     DD_OD_AWK_B64_PROG, EXPECTED_PROOF_PREFIX, EXPECTED_ZSH_MAJOR_MINOR,
     GO_BUILD_MACHO_CMD, GUEST_GO_BUILD_BIN, GUEST_PROFILE_OUT, GUEST_PROFILE_SNIPPETS,
@@ -45,7 +46,7 @@ from macos26_gui_apps import (  # noqa: E402
 from verify_qemu_framebuffer import QmpSession as QmpClient  # noqa: E402
 
 B64_CHUNK_BYTES = 1536
-B64_MAX_SNIPPET_CHUNKS = 160
+B64_MAX_SNIPPET_CHUNKS = 180
 
 P58_DARWIN25_CLI_SENTINELS: tuple[tuple[str, str], ...] = (
     ("aa_archive_verified", "RXNU_TAHOE_AA_OK"),
@@ -63,6 +64,7 @@ __all__ = [
     "P58_DARWIN25_CLI_SENTINELS",
     "P59_DARWIN25_CLI_SENTINELS",
     "P60_DARWIN25_CLI_SENTINELS",
+    "P61_DARWIN25_CLI_SENTINELS",
     "_extract_cli_snippet_block",
     "_parse_terminal_proof",
     "build_terminal_zsh_script_cmd",
@@ -260,7 +262,7 @@ def run_stage_terminal(
         f'(for _i in 1 2 3 4 5; do if [ -s {GUEST_PROOF_PATH} ]; then echo "__PF__"; /bin/cat {GUEST_PROOF_PATH}; '
         f'echo "__CLI__"; (/bin/cat {GUEST_PROFILE_OUT} 2>/dev/null || true); echo "__END__"; exit 0; fi; /bin/sleep 0.9; done; exit 1)'
     )
-    max_proof_polls = 280 if len(expected_keys) >= 54 else (240 if len(expected_keys) >= 48 else 200)
+    max_proof_polls = 320 if len(expected_keys) >= 60 else (280 if len(expected_keys) >= 54 else (240 if len(expected_keys) >= 48 else 200))
     for p_idx in range(1, max_proof_polls):
         ctx.check_alive(f"{slug}_proof_poll")
         rc_pf, out_pf = ctx.serial.run_cmd(poll_cmd, f"{slug}_proof_{p_idx}", ctx.proc, timeout_s=45.0)
@@ -406,15 +408,20 @@ def run_stage_terminal(
             for cli_key, (ver_key, sentinel) in zip(expected_keys[42:48], P59_DARWIN25_CLI_SENTINELS):
                 blk = _extract_cli_snippet_block(cli_snippets, cli_key)
                 rec[ver_key] = (sentinel in blk) if f"=== {cli_key} (" in cli_snippets else (sentinel in cli_snippets)
-            req_48 = tuple(k for k, _ in P59_DARWIN25_CLI_SENTINELS)
-            if missing_48 := [k for k in req_48 if not rec.get(k)]:
+            if missing_48 := [k for k, _ in P59_DARWIN25_CLI_SENTINELS if not rec.get(k)]:
                 _fail_gate(ctx, f"{slug}_p59_workloads", f"{slug} failed Phase LIX Darwin 25 48-CLI workload assertions: {missing_48}")
         if len(expected_keys) >= 54:
             rec["profiling_54_verified"] = True
             for cli_key, (ver_key, sentinel) in zip(expected_keys[48:54], P60_DARWIN25_CLI_SENTINELS):
                 blk = _extract_cli_snippet_block(cli_snippets, cli_key)
                 rec[ver_key] = (sentinel in blk) if f"=== {cli_key} (" in cli_snippets else (sentinel in cli_snippets)
-            req_54 = tuple(k for k, _ in P60_DARWIN25_CLI_SENTINELS)
-            if missing_54 := [k for k in req_54 if not rec.get(k)]:
+            if missing_54 := [k for k, _ in P60_DARWIN25_CLI_SENTINELS if not rec.get(k)]:
                 _fail_gate(ctx, f"{slug}_p60_workloads", f"{slug} failed Phase LX Darwin 25 54-CLI workload assertions: {missing_54}")
+        if len(expected_keys) >= 60:
+            rec["profiling_60_verified"] = True
+            for cli_key, (ver_key, sentinel) in zip(expected_keys[54:60], P61_DARWIN25_CLI_SENTINELS):
+                blk = _extract_cli_snippet_block(cli_snippets, cli_key)
+                rec[ver_key] = (sentinel in blk) if f"=== {cli_key} (" in cli_snippets else (sentinel in cli_snippets)
+            if missing_60 := [k for k, _ in P61_DARWIN25_CLI_SENTINELS if not rec.get(k)]:
+                _fail_gate(ctx, f"{slug}_p61_workloads", f"{slug} failed Phase LXI Darwin 25 60-CLI workload assertions: {missing_60}")
     return rec

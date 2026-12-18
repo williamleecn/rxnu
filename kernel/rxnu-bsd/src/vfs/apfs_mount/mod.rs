@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `RamFs` Read-Only / Streaming APFS Root Overlay, Catalog Mount, Write-Through Mutation Hooks,
 //! & Stage M52 `EVFILT_VNODE` / `/dev/fsevents` Real-Time Mutation Notifications.
 
@@ -499,33 +501,7 @@ impl RamFs {
     }
 
     pub fn rmdir(&self, path: &str) -> BsdResult<()> {
-        let mut g = self.files.lock();
-        let norm = self.resolve_with_mounts(&g, path, false)?;
-        if norm == "/" {
-            return Err(Errno::Eperm);
-        }
-        let prefix = format!("{}/", norm);
-        let ram_is_dir = matches!(g.get(&norm), Some(VfsEntry::Directory(_)));
-        let hfs_is_dir = matches!(self.lookup_hfs_fallback(&norm), Some(VfsEntry::Directory(_)));
-        if !ram_is_dir && !hfs_is_dir {
-            return Err(Errno::Enoent);
-        }
-        if g.keys().any(|k| k.starts_with(&prefix)) {
-            return Err(Errno::Einval);
-        }
-        g.remove(&norm);
-        drop(g);
-        self.remove_mtime_override(&norm);
-        self.touch_parent_mtime_now(&norm);
-        let _ = self.persist_fat32_rmdir_if_mounted(&norm);
-        let _ = self.persist_apfs_rw_rmdir_if_mounted(&norm);
-        self.emit_vfs_mutation_event(
-            &norm,
-            NOTE_DELETE | NOTE_LINK,
-            NOTE_WRITE | NOTE_LINK,
-            Some(FSE_DELETE),
-        );
-        Ok(())
+        self.rmdir_checked(path)
     }
 
     pub fn chmod_path(&self, path: &str, new_perm: u16, follow_leaf: bool) -> BsdResult<()> {

@@ -2,8 +2,8 @@
 """macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Aqua Launch, Window Settlement, GOP Cursor Gate & Teardown.
 
 Re-exports declarative specs, coordinates, and viewport metrics from `macos26_gui_specs.py` while keeping
-`< 460` lines for Phase LX `< 650`-line modularity, and provides LaunchAgent bootstrap, GOP/cursor verification,
-and deterministic `Cmd+Q` (`exit_code == 0`) teardown across all 28 Tahoe RecoveryOS/CDIS/Aqua stages.
+`< 480` lines for Phase LXI `< 600`-line modularity, and provides LaunchAgent bootstrap (including `MachServices`),
+GOP/cursor verification, and deterministic `Cmd+Q` (`exit_code == 0`) teardown across all 30 Tahoe stages.
 """
 
 from __future__ import annotations
@@ -37,28 +37,29 @@ from macos26_gui_workloads import (  # noqa: E402,F401
     GUEST_WB_SHIM_DYLIB, GUEST_XATTR_TMP, HELLO_CPP20_LINES, HELLO_TAHOE_C_LINES, HELLO_TAHOE_GO_LINES,
     LOOPBACK_HTTP_TOKEN, MUA_FENCE_SHUTDOWN_CMD, MUA_RESTORE_SHUTDOWN_CMD, PROFILING_8_SPECS,
     PROFILING_14_SPECS, PROFILING_20_SPECS, PROFILING_25_SPECS, PROFILING_35_SPECS, PROFILING_42_SPECS,
-    PROFILING_48_SPECS, PROFILING_54_SPECS, PY312_WAL_ASYNCIO_LINES, STAGE5_DATA_HTML_URI,
+    PROFILING_48_SPECS, PROFILING_54_SPECS, PROFILING_60_SPECS, PY312_WAL_ASYNCIO_LINES, STAGE5_DATA_HTML_URI,
     STAGE5_HTML_BODY, STAGE5_HTTP_HOST, STAGE5_HTTP_PORT, STAGE5_HTTP_URL, STAGE5_OFFLINE_RES_HTML,
     TAHOE_PROOF_TOKEN, WEBKIT_SW_DEFAULTS_KEYS, WEBKIT_SW_PROGRAM_ARGS, seq_tokens, sh_quote_lines, sh_quote_word,
 )
 from macos26_gui_specs import (  # noqa: E402,F401
     ACCESSIBILITY_VISUALS_AGENT_MACHO, ACTIVITY_MONITOR_MACHO, BOOT_PICKER_MACHO, BOOT_PICKER_STAGE_SPEC,
-    BOOT_RECOVERY_ASSISTANT_MACHO, DEVICE_RECOVERY_MACHO, DEVICE_RECOVERY_STAGE_SPEC, DISK_UTILITY_MACHO,
-    DISK_UTILITY_STAGE_SPEC, EAPTLSTRUST_MACHO, FINDMYMAC_MESSENGER_MACHO, INSTALL_TAHOE_MACHO,
-    INSTALL_TAHOE_STAGE_SPEC, INSTALLATION_LOG_MACHO, INSTALLATION_LOG_STAGE_SPEC, KEY_RECOVERY_MACHO,
-    KEY_RECOVERY_STAGE_SPEC, LOCK_APP_MACHO, MACEACS_MACHO, MACEACS_STAGE_SPEC,
-    MACOS_UPDATE_ASSISTANT_MACHO, MACOS_UPDATE_ASSISTANT_STAGE_SPEC, RECOVERY_DIAGNOSE_MACHO,
-    RECOVERY_DIAGNOSE_NVRAM_CMD, RECOVERY_DIAGNOSE_STAGE_SPEC, RECOVERY_LOG_CLOSE_FALLBACK_XY,
-    RECOVERY_LOG_VIEW_XY, SHARE_DISK_MACHO, SHARE_DISK_STAGE_SPEC, SPRINGBOARD_BASE_TOP_Y,
-    SPRINGBOARD_CONTINUE_XY, SPRINGBOARD_FOCUS_XY, SPRINGBOARD_MACHO, SPRINGBOARD_ROW1_TIMEMACHINE_XY,
-    SPRINGBOARD_ROW2_INSTALL_TAHOE_XY, SPRINGBOARD_ROW3_WEBBROWSER_XY, SPRINGBOARD_ROW4_DISKUTIL_XY,
-    SPRINGBOARD_TITLEBAR_XY, STARTUP_DISK_MACHO, STARTUP_SECURITY_MACHO, TAHOE_APPLE_MENU_XY,
-    TAHOE_MENUBAR_RECOVERY_LOG_XY, TAHOE_MENUBAR_STARTUP_SECURITY_XY, TAHOE_MENUBAR_TERMINAL_XY,
-    TAHOE_MENUBAR_UTILITIES_XY, TAHOE_MENUBAR_WINDOW_XY, TERMINAL_MACHO, TEXTEDIT_MACHO,
-    TIME_MACHINE_MACHO, TIME_MACHINE_STAGE_SPEC, WEB_BROWSER_LOOPBACK_URL, WEB_BROWSER_MACHO,
-    WEB_BROWSER_STAGE_SPEC, WEB_BROWSER_UNIFIED_FIELD_XY, WIFI_AGENT_MACHO, TahoeStageSpec,
-    detect_springboard_panel_dy, is_web_browser_key_window, make_startup_disk_spec,
-    make_startup_security_spec, measure_webview_viewport_ink, measure_webview_viewport_metrics, parse_top_idle_pct,
+    BOOT_RECOVERY_ASSISTANT_MACHO, DEVICE_RECOVERY_MACHO, DEVICE_RECOVERY_STAGE_SPEC,
+    DISKIMAGE_MOUNTER_MACHO, DISK_UTILITY_MACHO, DISK_UTILITY_STAGE_SPEC, EAPTLSTRUST_MACHO,
+    FINDMYMAC_MESSENGER_MACHO, INSTALL_TAHOE_MACHO, INSTALL_TAHOE_STAGE_SPEC, INSTALLATION_LOG_MACHO,
+    INSTALLATION_LOG_STAGE_SPEC, KEY_RECOVERY_MACHO, KEY_RECOVERY_STAGE_SPEC, LOCK_APP_MACHO,
+    MACEACS_MACHO, MACEACS_STAGE_SPEC, MACOS_UPDATE_ASSISTANT_MACHO, MACOS_UPDATE_ASSISTANT_STAGE_SPEC,
+    RECOVERY_DIAGNOSE_MACHO, RECOVERY_DIAGNOSE_NVRAM_CMD, RECOVERY_DIAGNOSE_STAGE_SPEC,
+    RECOVERY_LOG_CLOSE_FALLBACK_XY, RECOVERY_LOG_VIEW_XY, SHARE_DISK_MACHO, SHARE_DISK_STAGE_SPEC,
+    SPRINGBOARD_BASE_TOP_Y, SPRINGBOARD_CONTINUE_XY, SPRINGBOARD_FOCUS_XY, SPRINGBOARD_MACHO,
+    SPRINGBOARD_ROW1_TIMEMACHINE_XY, SPRINGBOARD_ROW2_INSTALL_TAHOE_XY, SPRINGBOARD_ROW3_WEBBROWSER_XY,
+    SPRINGBOARD_ROW4_DISKUTIL_XY, SPRINGBOARD_TITLEBAR_XY, STARTUP_DISK_MACHO, STARTUP_SECURITY_MACHO,
+    TAHOE_APPLE_MENU_XY, TAHOE_MENUBAR_RECOVERY_LOG_XY, TAHOE_MENUBAR_STARTUP_SECURITY_XY,
+    TAHOE_MENUBAR_TERMINAL_XY, TAHOE_MENUBAR_UTILITIES_XY, TAHOE_MENUBAR_WINDOW_XY, TERMINAL_MACHO,
+    TEXT_INPUT_SWITCHER_MACHO, TEXTEDIT_MACHO, TIME_MACHINE_MACHO, TIME_MACHINE_STAGE_SPEC,
+    WEB_BROWSER_LOOPBACK_URL, WEB_BROWSER_MACHO, WEB_BROWSER_STAGE_SPEC, WEB_BROWSER_UNIFIED_FIELD_XY,
+    WIFI_AGENT_MACHO, TahoeStageSpec, detect_springboard_panel_dy, is_web_browser_key_window,
+    make_startup_disk_spec, make_startup_security_spec, measure_webview_viewport_ink,
+    measure_webview_viewport_metrics, parse_top_idle_pct,
 )
 from verify_qemu_framebuffer import QmpSession as QmpClient  # noqa: E402
 
@@ -68,6 +69,7 @@ def check_tahoe_sched_exits(sched_text: str, allowed_sigterm_pids: set[int]) -> 
     extra_comms = (
         "Boot Recovery Assistant", "Lock", "FindMyMacMessenger", "eaptlstrust",
         "webdav_cert_ui", "DiskImages UI Agent", "WiFiAgent", "AccessibilityVisualsAgent",
+        "DiskImageMounter", "TextInputSwitcher",
     )
     for raw_ln in sched_text.splitlines():
         ln = raw_ln.strip()
@@ -100,7 +102,7 @@ def wait_pid_in_guest(ctx: PipelineContext, pgrep_cmd: str, label: str, polls: i
 def bootstrap_aqua_and_wait_pid(
     ctx: PipelineContext, slug: str, app_name: str, label: str,
     program_args: tuple[str, ...], pgrep_cmd: str, pre_cmd: str = "", env_vars: tuple[tuple[str, str], ...] = (),
-    stdin_path: str | None = None,
+    stdin_path: str | None = None, mach_services: tuple[str, ...] = (),
 ) -> int:
     plist_path, log_path = posixpath.join(GUEST_VAR_TMP, f"{label}.plist"), posixpath.join(GUEST_VAR_TMP, f"rxnu_{slug}_26.log")
     pdict: dict[str, Any] = {
@@ -111,6 +113,8 @@ def bootstrap_aqua_and_wait_pid(
         pdict["EnvironmentVariables"] = dict(env_vars)
     if stdin_path:
         pdict["StandardInPath"] = stdin_path
+    if mach_services:
+        pdict["MachServices"] = {s: True for s in mach_services}
     plist_xml = plistlib.dumps(pdict, fmt=plistlib.FMT_XML).decode("utf-8").replace("\t", "  ")
     polls = 40 if ctx.is_tcg else 18
     parts = [
@@ -119,7 +123,7 @@ def bootstrap_aqua_and_wait_pid(
         f"/bin/chmod 0644 {plist_path}", f"/bin/launchctl bootstrap gui/0 {plist_path}",
         f'(for _i in {seq_tokens(polls)}; do P=$({pgrep_cmd} 2>/dev/null | /usr/bin/head -n 1); [ -n "$P" ] && echo "FOUND_PID=$P" && exit 0; /bin/sleep 0.55; done; exit 1)',
     ]
-    rc, out = ctx.serial.run_cmd(" && ".join(parts), f"{slug}_bootstrap", ctx.proc, timeout_s=65.0)
+    rc, out = ctx.serial.run_cmd(" && ".join(parts), f"{slug}_bootstrap", ctx.proc, timeout_s=175.0 if (ctx.is_tcg and pre_cmd) else 65.0)
     pid = parse_tag_int(out, "FOUND_PID")
     if rc != 0 or pid is None:
         _fail_gate(ctx, f"{slug}_bootstrap", f"{slug} failed to bootstrap {label} for {app_name}:\n{out[-600:]}")
@@ -402,7 +406,7 @@ def _launch_tahoe_stage_app(
             _fail_gate(ctx, f"{spec.slug}_ui_timeout", f"{spec.slug} failed to start {spec.app_name} via Springboard UI (dy={dy})")
     pid = bootstrap_aqua_and_wait_pid(
         ctx, spec.slug, spec.app_name, spec.agent_label, spec.program_args, spec.pgrep_expr,
-        pre_cmd=pre_cmd, env_vars=spec.env_vars, stdin_path=spec.stdin_path,
+        pre_cmd=pre_cmd, env_vars=spec.env_vars, stdin_path=spec.stdin_path, mach_services=spec.mach_services,
     )
     return pid, f"launchctl_bootstrap_gui0:{spec.agent_label}", True, dy
 

@@ -55,7 +55,9 @@ fn encode_stat64_with_overrides(
             proc.egid.load(Ordering::Acquire),
         )
     });
+    let nlink = proc.vfs.effective_nlink_for_path(path_ref, info.mode);
     let mut wire = encode_darwin_stat64_info(info, path_ref, dev_id, uid, gid, st_fl);
+    wire[6..8].copy_from_slice(&nlink.to_le_bytes());
     if let Some((ov_u, ov_g)) = owner_opt {
         wire[16..20].copy_from_slice(&ov_u.to_le_bytes());
         wire[20..24].copy_from_slice(&ov_g.to_le_bytes());
@@ -85,8 +87,9 @@ impl XnuSyscallRouter {
                 let follow_leaf =
                     matches!(num, SYS_STAT64 | SYS_STAT64_EXTENDED | SYS_STAT | SYS_STAT_EXTENDED);
                 let norm = copyin_cwd_path(proc, frame.arg0_rdi)?;
-                let info = proc.vfs.stat_path_ex(&norm, follow_leaf)?;
-                let wire = encode_stat64_with_overrides(proc, info, &norm, follow_leaf);
+                let canon = proc.vfs.resolve_path_with_symlinks(&norm, follow_leaf)?;
+                let info = proc.vfs.stat_path_ex(&canon, false)?;
+                let wire = encode_stat64_with_overrides(proc, info, &canon, false);
                 proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
                 if matches!(
                     num,
@@ -94,7 +97,7 @@ impl XnuSyscallRouter {
                 ) {
                     proc.vfs.phase21.kauth_acl_ext.handle_sys_xsecurity_readout(
                         proc,
-                        &norm,
+                        &canon,
                         frame.arg2_rdx,
                         frame.arg3_r10,
                     )?;
@@ -106,18 +109,32 @@ impl XnuSyscallRouter {
                 let flag = frame.arg3_r10 as i32;
                 let follow_leaf =
                     (flag & (AT_SYMLINK_NOFOLLOW_DARWIN | AT_SYMLINK_NOFOLLOW_ANY_DARWIN)) == 0;
-                let info = proc.vfs.stat_path_ex(&norm, follow_leaf)?;
-                let wire = encode_stat64_with_overrides(proc, info, &norm, follow_leaf);
+                let canon = proc.vfs.resolve_path_with_symlinks(&norm, follow_leaf)?;
+                let info = proc.vfs.stat_path_ex(&canon, false)?;
+                let wire = encode_stat64_with_overrides(proc, info, &canon, false);
                 proc.task.vm.lock().write_user_bytes(frame.arg2_rdx, &wire).map_err(Errno::from_kern_return)?;
                 Ok(0)
             }
             SYS_FSTAT64 | SYS_FSTAT64_EXTENDED | SYS_FSTAT | SYS_FSTAT_EXTENDED => {
                 let fd = frame.arg0_rdi as i32;
-                let (info, fd_path_opt) = {
+                let (mut info, fd_path_opt) = {
                     let fds = proc.fds.lock();
                     (fds.stat_fd_ex(fd)?, fds.get_fd_path(fd).ok())
                 };
-                let p_ref = fd_path_opt.as_deref().unwrap_or("/");
+                let canon_opt = fd_path_opt.as_deref().map(|p| {
+                    let follow = (info.mode & 0o170000) != 0o120000;
+                    proc.vfs
+                        .resolve_path_with_symlinks(p, follow)
+                        .unwrap_or_else(|_| String::from(p))
+                });
+                if let Some(ref cp) = canon_opt {
+                    if (info.mode & 0o170000) == 0o040000 {
+                        if let Ok(dir_st) = proc.vfs.stat_path_ex(cp, false) {
+                            info = dir_st;
+                        }
+                    }
+                }
+                let p_ref = canon_opt.as_deref().unwrap_or("/");
                 let wire = encode_stat64_with_overrides(proc, info, p_ref, false);
                 proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
                 if matches!(num, SYS_FSTAT64_EXTENDED | SYS_FSTAT_EXTENDED) {

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Phase XV (`v13.1.0 -> v14.0.0` GA) `FdTable` Descriptor Extensions:
 //! - Stage M71 (`v13.1.0`): `VfsEntry::NecpHandle(u64)` (`#501 necp_open`, `#522 necp_session_open`)
 
@@ -438,34 +440,9 @@ impl FdTable {
             VfsEntry::Directory(p) => (p.clone(), file.offset()),
             _ => return Err(Errno::Einval),
         };
-        let entries = self.vfs.list_dir_entries_typed(&dir_path)?;
-        let base_off = cur_idx as u64;
-        if cur_idx >= entries.len() {
-            return Ok((Vec::new(), base_off));
-        }
-
-        let mut out = Vec::new();
-        let mut idx = cur_idx;
-        while idx < entries.len() {
-            let (ref name, dtype, _) = entries[idx];
-            let namlen = name.len().min(255);
-            let reclen = (21 + namlen + 1 + 7) & !7usize;
-            if out.len() + reclen > max_bytes {
-                break;
-            }
-            let ino = fnv1a_ino(name);
-            let seekoff = (idx + 1) as u64;
-            let start = out.len();
-            out.resize(start + reclen, 0);
-            out[start..start + 8].copy_from_slice(&ino.to_le_bytes());
-            out[start + 8..start + 16].copy_from_slice(&seekoff.to_le_bytes());
-            out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-            out[start + 18..start + 20].copy_from_slice(&(namlen as u16).to_le_bytes());
-            out[start + 20] = dtype;
-            out[start + 21..start + 21 + namlen].copy_from_slice(&name.as_bytes()[..namlen]);
-            idx += 1;
-        }
-        file.set_offset(idx);
+        let (out, base_off, next_idx) =
+            self.vfs.encode_direntries64_page(&dir_path, cur_idx, max_bytes)?;
+        file.set_offset(next_idx);
         Ok((out, base_off))
     }
 

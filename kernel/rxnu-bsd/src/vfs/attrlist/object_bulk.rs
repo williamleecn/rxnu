@@ -153,18 +153,17 @@ impl RamFs {
         // Directory attributes (`vtype == VDIR`)
         if vtype == VDIR_DARWIN && alp.dirattr != 0 {
             let da = alp.dirattr;
-            let child_cnt = if is_bulk {
-                0u32
-            } else {
-                self.list_dir_entries_typed(full_path)
-                    .map(|v| v.len() as u32)
-                    .unwrap_or(0)
-            };
+            let (entry_cnt, subdir_cnt) =
+                if (da & (ATTR_DIR_LINKCOUNT | ATTR_DIR_ENTRYCOUNT)) != 0 {
+                    self.fast_dir_entry_and_subdir_counts(full_path, is_bulk)
+                } else {
+                    (0, 0)
+                };
             if (da & ATTR_DIR_LINKCOUNT) != 0 {
-                b.push_u32(2, ATTR_DIR_LINKCOUNT, child_cnt + 2);
+                b.push_u32(2, ATTR_DIR_LINKCOUNT, 2u32.saturating_add(subdir_cnt));
             }
             if (da & ATTR_DIR_ENTRYCOUNT) != 0 {
-                b.push_u32(2, ATTR_DIR_ENTRYCOUNT, child_cnt);
+                b.push_u32(2, ATTR_DIR_ENTRYCOUNT, entry_cnt);
             }
             if (da & ATTR_DIR_MOUNTSTATUS) != 0 {
                 let mstat = u32::from(full_path == mnt.mnton);
@@ -187,7 +186,8 @@ impl RamFs {
             let sz = st.size as i64;
             let alloc_sz = ((st.size + 4095) & !4095) as i64;
             if (fa & ATTR_FILE_LINKCOUNT) != 0 {
-                b.push_u32(3, ATTR_FILE_LINKCOUNT, 1);
+                let nlink = self.effective_nlink_for_path(full_path, st.mode) as u32;
+                b.push_u32(3, ATTR_FILE_LINKCOUNT, nlink);
             }
             if (fa & ATTR_FILE_TOTALSIZE) != 0 {
                 b.push_i64(3, ATTR_FILE_TOTALSIZE, sz);

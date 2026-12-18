@@ -7,43 +7,11 @@
 //! `DIOCGETSTATES_LITE`, `DIOCCLRSTATES_LITE`) and live dual-stack IPv4/IPv6 + `keep state`
 //! stateful packet filtering (`Stage M58` — `v10.3.0`).
 
-use core::arch::{asm, global_asm};
+mod helpers;
+
+use core::arch::global_asm;
 use core::panic::PanicInfo;
-
-const SYS_WRITE: u32 = 4;
-const SYS_OPEN: u32 = 5;
-const SYS_CLOSE: u32 = 6;
-const SYS_RECVFROM: u32 = 29;
-const SYS_IOCTL: u32 = 54;
-const SYS_SOCKET: u32 = 97;
-const SYS_BIND: u32 = 104;
-const SYS_SENDTO: u32 = 133;
-
-const O_RDWR: u64 = 0x0002;
-const AF_INET: u8 = 2;
-const AF_INET6: u8 = 30;
-const SOCK_DGRAM: u64 = 2;
-const IPPROTO_UDP: u8 = 17;
-const IPPROTO_ICMPV6: u8 = 58;
-
-const PF_PASS: u8 = 0;
-const PF_DROP: u8 = 1;
-const PF_IN: u8 = 1;
-const PF_OUT: u8 = 2;
-const PF_STATE_NONE: u8 = 0;
-const PF_STATE_NORMAL: u8 = 1;
-const PFRULE_QUICK: u8 = 0x01;
-
-const DIOCSTART: u64 = 0x2000_4401;
-const DIOCSTOP: u64 = 0x2000_4402;
-const DIOCGETSTATUS: u64 = 0xC1B8_4415;
-const DIOCADDRULE_LITE: u64 = 0xC060_4404;
-const DIOCGETRULES_LITE: u64 = 0xC060_4406;
-const DIOCGETRULE_LITE: u64 = 0xC060_4407;
-const DIOCCLRSTATES_LITE: u64 = 0xC008_4412;
-const DIOCGETSTATES_LITE: u64 = 0xC010_4419;
-const DIOCBEGINRULES_LITE: u64 = 0xC008_4451;
-const DIOCCOMMITRULES_LITE: u64 = 0x8008_4452;
+use helpers::*;
 
 global_asm!(
     ".global main",
@@ -57,126 +25,6 @@ global_asm!(
     "syscall",
     "ud2",
 );
-
-#[inline(always)]
-unsafe fn bsd_syscall6(
-    num: u32,
-    a0: u64,
-    a1: u64,
-    a2: u64,
-    a3: u64,
-    a4: u64,
-    a5: u64,
-) -> Result<u64, u64> {
-    let mut rax: u64 = 0x0200_0000u64 | (num as u64);
-    let cf: u8;
-    asm!(
-        "syscall",
-        "setc {cf}",
-        cf = out(reg_byte) cf,
-        inout("rax") rax,
-        in("rdi") a0,
-        in("rsi") a1,
-        inout("rdx") a2 => _,
-        in("r10") a3,
-        in("r8") a4,
-        in("r9") a5,
-        out("rcx") _,
-        out("r11") _,
-        options(nostack),
-    );
-    if cf != 0 {
-        Err(rax)
-    } else {
-        Ok(rax)
-    }
-}
-
-#[inline(always)]
-unsafe fn bsd_write(fd: i32, bytes: &[u8]) {
-    let _ = bsd_syscall6(
-        SYS_WRITE,
-        fd as u64,
-        bytes.as_ptr() as u64,
-        bytes.len() as u64,
-        0,
-        0,
-        0,
-    );
-}
-
-fn write_u64_dec(fd: i32, mut val: u64) {
-    let mut buf = [0u8; 20];
-    if val == 0 {
-        unsafe { bsd_write(fd, b"0") };
-        return;
-    }
-    let mut i = 20usize;
-    while val > 0 {
-        i -= 1;
-        buf[i] = b'0' + ((val % 10) as u8);
-        val /= 10;
-    }
-    unsafe { bsd_write(fd, &buf[i..20]) };
-}
-
-unsafe fn cstr_eq(mut p: *const u8, lit: &[u8]) -> bool {
-    if p.is_null() {
-        return false;
-    }
-    for &b in lit {
-        if *p != b {
-            return false;
-        }
-        p = p.add(1);
-    }
-    *p == 0
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_rule_wire(
-    ticket: u32,
-    action: u8,
-    direction: u8,
-    af: u8,
-    proto: u8,
-    keep_state: u8,
-    dst_prefix_len: u8,
-    flags: u8,
-    dst_port: u16,
-    dst_addr: [u8; 16],
-) -> [u8; 96] {
-    let mut r = [0u8; 96];
-    r[0..4].copy_from_slice(&ticket.to_le_bytes());
-    r[8] = action;
-    r[9] = direction;
-    r[10] = af;
-    r[11] = proto;
-    r[12] = keep_state;
-    r[14] = dst_prefix_len;
-    r[15] = flags;
-    r[20..22].copy_from_slice(&dst_port.to_le_bytes());
-    r[22..24].copy_from_slice(&dst_port.to_le_bytes());
-    r[40..56].copy_from_slice(&dst_addr);
-    r
-}
-
-fn encode_sockaddr_in(ip: [u8; 4], port: u16) -> [u8; 16] {
-    let mut sa = [0u8; 16];
-    sa[0] = 16;
-    sa[1] = AF_INET;
-    sa[2..4].copy_from_slice(&port.to_be_bytes());
-    sa[4..8].copy_from_slice(&ip);
-    sa
-}
-
-fn encode_sockaddr_in6_loopback() -> [u8; 28] {
-    let mut sa6 = [0u8; 28];
-    sa6[0] = 28;
-    sa6[1] = AF_INET6;
-    sa6[23] = 1; // ::1
-    sa6
-}
 
 #[no_mangle]
 pub unsafe extern "C" fn pfctl_lite_entry(argc: usize, argv: *const *const u8) -> i32 {

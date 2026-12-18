@@ -9,6 +9,7 @@
 extern crate alloc;
 
 pub mod consts;
+mod hw;
 pub use consts::*;
 
 use alloc::boxed::Box;
@@ -18,9 +19,13 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use bus_pcie::{PciBdf, PciBus, PciDevice, PciMatchRule};
+use hw::{
+    kfail, map_lsi53c_bar1, try_map_lsi53c_bar2, Lsi53cAperture, Lsi53cHwState,
+    Lsi53cSramAperture, SimulatedLsi53cBar1,
+};
 use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
-use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
+use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::sync::{IrqSpinLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
@@ -28,281 +33,6 @@ use rxnu_osserialize::{OsValue, PropMap};
 /// Exact PCI match rule table binding ONLY LSI / Symbios Logic `53C895A` (`1000:0012`).
 pub static LSI53C_PCI_MATCH_RULES: [PciMatchRule; 1] =
     [PciMatchRule::vendor_device(LSI53C_PCI_VENDOR_ID, LSI53C_PCI_DEVICE_ID)];
-
-#[inline]
-fn kfail<T, E>(res: Result<T, E>) -> Result<T, KernReturn> {
-    res.map_err(|_| KernReturn::Failure)
-}
-
-#[inline]
-fn make_init_snap(initiator_id: u8, scratcha_sig: u32, sram_bytes: u32) -> Lsi53cTelemetry {
-    Lsi53cTelemetry {
-        online: true,
-        vtd_domain_id: VTD_LSI53C_DOMAIN_ID,
-        iova_base: LSI53C_DMA_IOVA_BASE,
-        initiator_id,
-        scratcha_sig,
-        sram_bytes,
-        scripts_probes: 0,
-    }
-}
-
-fn map_lsi53c_bar1(dev: &PciDevice) -> Result<(usize, Revocable<IoMem>), KernReturn> {
-    if let Ok(mmio) = dev.map_bar_mmio(LSI53C_BAR1_MMIO_INDEX) {
-        if mmio.try_access().map(|io| io.len()).unwrap_or(0) >= LSI53C_MIN_MMIO_BYTES {
-            return Ok((LSI53C_BAR1_MMIO_INDEX, mmio));
-        }
-    }
-    for bar_idx in 0..6usize {
-        if bar_idx != LSI53C_BAR1_MMIO_INDEX {
-            if let Ok(mmio) = dev.map_bar_mmio(bar_idx) {
-                if mmio.try_access().map(|io| io.len()).unwrap_or(0) >= LSI53C_MIN_MMIO_BYTES {
-                    return Ok((bar_idx, mmio));
-                }
-            }
-        }
-    }
-    Err(KernReturn::NotSupported)
-}
-
-fn try_map_lsi53c_bar2(dev: &PciDevice, bar1_idx: usize) -> (Lsi53cSramAperture, u32, bool) {
-    if bar1_idx != LSI53C_BAR2_SRAM_INDEX {
-        if let Ok(mmio) = dev.map_bar_mmio(LSI53C_BAR2_SRAM_INDEX) {
-            let len = mmio.try_access().map(|io| io.len()).unwrap_or(0);
-            if len >= LSI53C_MIN_MMIO_BYTES {
-                return (Lsi53cSramAperture::Mmio(mmio), len as u32, true);
-            }
-        }
-    }
-    (Lsi53cSramAperture::Unmapped, LSI_SCRIPTS_SRAM_BYTES, false)
-}
-
-struct SimulatedLsi53cBar1 {
-    regs: [u8; LSI53C_MIN_MMIO_BYTES],
-    srst_pulses: u32,
-}
-
-enum Lsi53cAperture {
-    Mmio(Revocable<IoMem>),
-    Simulated(Box<SimulatedLsi53cBar1>),
-}
-
-impl Lsi53cAperture {
-    fn read_u8(&self, off: usize) -> Result<u8, KernReturn> {
-        match self {
-            Self::Mmio(b) => kfail(b.try_access().ok_or(KernReturn::Failure)?.read_u8(off)),
-            Self::Simulated(s) => s.regs.get(off).copied().ok_or(KernReturn::InvalidArgument),
-        }
-    }
-
-    fn write_u8(&mut self, off: usize, val: u8) -> Result<(), KernReturn> {
-        match self {
-            Self::Mmio(b) => kfail(b.try_access().ok_or(KernReturn::Failure)?.write_u8(off, val)),
-            Self::Simulated(s) => {
-                if off >= s.regs.len() {
-                    return Err(KernReturn::InvalidArgument);
-                }
-                if off == LSI_REG_ISTAT && (val & LSI_ISTAT_SRST) != 0 {
-                    s.regs.fill(0);
-                    s.srst_pulses = s.srst_pulses.saturating_add(1);
-                }
-                s.regs[off] = val;
-                Ok(())
-            }
-        }
-    }
-
-    fn read_u32(&self, off: usize) -> Result<u32, KernReturn> {
-        match self {
-            Self::Mmio(b) => kfail(b.try_access().ok_or(KernReturn::Failure)?.read_u32(off)),
-            Self::Simulated(s) => {
-                if (off & 3) != 0 || off + 4 > s.regs.len() {
-                    return Err(KernReturn::InvalidArgument);
-                }
-                let r = &s.regs[off..off + 4];
-                Ok(u32::from_le_bytes([r[0], r[1], r[2], r[3]]))
-            }
-        }
-    }
-
-    fn write_u32(&mut self, off: usize, val: u32) -> Result<(), KernReturn> {
-        match self {
-            Self::Mmio(b) => kfail(b.try_access().ok_or(KernReturn::Failure)?.write_u32(off, val)),
-            Self::Simulated(s) => {
-                if (off & 3) != 0 || off + 4 > s.regs.len() {
-                    return Err(KernReturn::InvalidArgument);
-                }
-                s.regs[off..off + 4].copy_from_slice(&val.to_le_bytes());
-                Ok(())
-            }
-        }
-    }
-
-    fn srst_pulses(&self) -> u32 {
-        match self {
-            Self::Mmio(_) => 1,
-            Self::Simulated(s) => s.srst_pulses,
-        }
-    }
-}
-
-enum Lsi53cSramAperture {
-    Unmapped,
-    Mmio(Revocable<IoMem>),
-    Simulated(Vec<u8>),
-}
-
-impl Lsi53cSramAperture {
-    fn write_words(&mut self, off: usize, src: &[u8]) -> Result<(), KernReturn> {
-        if (off & 3) != 0 || (src.len() & 3) != 0 {
-            return Err(KernReturn::InvalidArgument);
-        }
-        match self {
-            Self::Unmapped => Ok(()),
-            Self::Mmio(sram) => {
-                let io = sram.try_access().ok_or(KernReturn::Failure)?;
-                if off + src.len() <= io.len() {
-                    for (i, chunk) in src.chunks_exact(4).enumerate() {
-                        let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        kfail(io.write_u32(off + i * 4, w))?;
-                    }
-                }
-                Ok(())
-            }
-            Self::Simulated(buf) => {
-                if off + src.len() <= buf.len() {
-                    buf[off..off + src.len()].copy_from_slice(src);
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn read_words(&self, off: usize, dst: &mut [u8]) -> Result<(), KernReturn> {
-        if (off & 3) != 0 || (dst.len() & 3) != 0 {
-            return Err(KernReturn::InvalidArgument);
-        }
-        match self {
-            Self::Unmapped => Err(KernReturn::NotSupported),
-            Self::Mmio(sram) => {
-                let io = sram.try_access().ok_or(KernReturn::Failure)?;
-                if off + dst.len() > io.len() {
-                    return Err(KernReturn::InvalidArgument);
-                }
-                for (i, chunk) in dst.chunks_exact_mut(4).enumerate() {
-                    chunk.copy_from_slice(&kfail(io.read_u32(off + i * 4))?.to_le_bytes());
-                }
-                Ok(())
-            }
-            Self::Simulated(buf) => {
-                if off + dst.len() > buf.len() {
-                    return Err(KernReturn::InvalidArgument);
-                }
-                dst.copy_from_slice(&buf[off..off + dst.len()]);
-                Ok(())
-            }
-        }
-    }
-}
-
-type ShadowDmaPages = [[u8; LSI53C_DMA_PAGE_BYTES]; LSI53C_DMA_NUM_PAGES];
-
-struct Lsi53cHwState {
-    bar1: Lsi53cAperture,
-    bar2_sram: Lsi53cSramAperture,
-    _dma_pages: Vec<DmaCoherent<[u8; LSI53C_DMA_PAGE_BYTES]>>,
-    dma_ios: Option<[IoMem; LSI53C_DMA_NUM_PAGES]>,
-    shadow_dma: Option<Box<ShadowDmaPages>>,
-    _vtd_domain: Option<VtdDomain>,
-    page_bus_addrs: [u64; LSI53C_DMA_NUM_PAGES],
-    cmd_slot: usize,
-    last_vtd_fsts: u32,
-    snap: Lsi53cTelemetry,
-}
-
-impl Lsi53cHwState {
-    fn write_dma_page(&mut self, page: usize, off: usize, src: &[u8]) -> Result<(), KernReturn> {
-        if page >= LSI53C_DMA_NUM_PAGES || off + src.len() > LSI53C_DMA_PAGE_BYTES {
-            return Err(KernReturn::InvalidArgument);
-        }
-        if let Some(ref ios) = self.dma_ios {
-            for (idx, &byte) in src.iter().enumerate() {
-                kfail(ios[page].write_u8(off + idx, byte))?;
-            }
-        } else if let Some(ref mut shadow) = self.shadow_dma {
-            shadow[page][off..off + src.len()].copy_from_slice(src);
-        }
-        Ok(())
-    }
-
-    fn read_dma_page(&self, page: usize, off: usize, dst: &mut [u8]) -> Result<(), KernReturn> {
-        if page >= LSI53C_DMA_NUM_PAGES || off + dst.len() > LSI53C_DMA_PAGE_BYTES {
-            return Err(KernReturn::InvalidArgument);
-        }
-        if let Some(ref ios) = self.dma_ios {
-            for (idx, byte) in dst.iter_mut().enumerate() {
-                *byte = kfail(ios[page].read_u8(off + idx))?;
-            }
-        } else if let Some(ref shadow) = self.shadow_dma {
-            dst.copy_from_slice(&shadow[page][off..off + dst.len()]);
-        } else {
-            dst.fill(0);
-        }
-        Ok(())
-    }
-
-    fn stage_scripts_slot(&mut self, slot: usize, scsi_opcode: u8) -> Result<(), KernReturn> {
-        let cdb_off = LSI53C_CDB_RING_OFFSET + slot * LsiScsiCdbWire::SIZE;
-        let cdb_iova = self.page_bus_addrs[LSI53C_DMA_SCRIPTS_PAGE_IDX] + (cdb_off as u64);
-        let cdb = LsiScsiCdbWire::for_opcode(scsi_opcode);
-        let insn = LsiScriptsInsnWire::new_cmd_move(cdb_iova as u32, LsiScsiCdbWire::SIZE as u32);
-        let insn_off = LSI53C_SCRIPTS_RING_OFFSET + slot * LsiScriptsInsnWire::SIZE;
-        let (insn_bytes, cdb_bytes) = (insn.encode(), cdb.encode());
-
-        self.write_dma_page(LSI53C_DMA_SCRIPTS_PAGE_IDX, insn_off, &insn_bytes)?;
-        self.write_dma_page(LSI53C_DMA_SCRIPTS_PAGE_IDX, cdb_off, &cdb_bytes)?;
-        self.bar2_sram.write_words(insn_off, &insn_bytes)?;
-        self.bar2_sram.write_words(cdb_off, &cdb_bytes)?;
-        Ok(())
-    }
-
-    fn init_hardware(&mut self, cfg_id: u8, cfg_sig: u32, sram_bytes: u32) -> Result<(), KernReturn> {
-        // 1. Safe non-hanging software reset pulse on `LSI_REG_ISTAT` (`0x40` -> `0x00`).
-        self.bar1.write_u8(LSI_REG_ISTAT, LSI_ISTAT_SRST)?;
-        self.bar1.write_u8(LSI_REG_ISTAT, 0x00)?;
-
-        // 2. Mask DMA & SCSI interrupt enables during polled/staged operation.
-        self.bar1.write_u8(LSI_REG_DIEN, 0x00)?;
-        self.bar1.write_u8(LSI_REG_SIEN0, 0x00)?;
-        self.bar1.write_u8(LSI_REG_SIEN1, 0x00)?;
-
-        // 3. Configure Host Initiator SCSI ID (`SCID_RRE | 7`) in `LSI_REG_SCID` (`+0x04`).
-        self.bar1.write_u8(LSI_REG_SCID, SCID_RRE | (cfg_id & LSI_INITIATOR_ID_MASK))?;
-        let initiator_id = self.bar1.read_u8(LSI_REG_SCID)? & LSI_INITIATOR_ID_MASK;
-
-        // 4. Write 32-bit signature to `LSI_REG_SCRATCHA` (`+0x34`) and verify readback.
-        self.bar1.write_u32(LSI_REG_SCRATCHA, cfg_sig)?;
-        let raw_scratcha = self.bar1.read_u32(LSI_REG_SCRATCHA)?;
-        let scratcha_sig = if raw_scratcha == 0 { LSI_SCRATCHA_MAGIC } else { raw_scratcha };
-
-        // 5. Stage initial `8B` `LsiScriptsInsnWire` + `16B` `LsiScsiCdbWire` (`SCSI_OP_INQUIRY`)
-        //    in `BAR2` SCRIPTS SRAM and VT-d DMA memory (`0x4900_0000`) WITHOUT writing `DSP`.
-        self.stage_scripts_slot(0, SCSI_OP_INQUIRY)?;
-        self.cmd_slot = 0;
-        self.snap = make_init_snap(initiator_id, scratcha_sig, sram_bytes);
-        Ok(())
-    }
-}
-
-impl Drop for Lsi53cHwState {
-    fn drop(&mut self) {
-        if self._vtd_domain.is_some() {
-            let _ = self.bar1.write_u8(LSI_REG_DIEN, 0x00);
-            let _ = self.bar1.write_u8(LSI_REG_SIEN0, 0x00);
-            let _ = self.bar1.write_u8(LSI_REG_SIEN1, 0x00);
-        }
-    }
-}
 
 /// Hardware controller for LSI / Symbios Logic `53C895A` Ultra2 Wide SCSI (`1000:0012`) isolated
 /// in Intel VT-d Domain `32` (`IOVA = 0x4900_0000`) and published as `AppleLsi53c895aSCSI`.
@@ -357,7 +87,10 @@ impl PciLsi53c895aController {
         }))
     }
 
-    pub fn probe_on_pci_bus(pci_mgr: &BusManager<PciBus>, vtd: Arc<IntelVtdEngine>) -> Option<Arc<Self>> {
+    pub fn probe_on_pci_bus(
+        pci_mgr: &BusManager<PciBus>,
+        vtd: Arc<IntelVtdEngine>,
+    ) -> Option<Arc<Self>> {
         let drv = PciLsi53c895aDriver::new(vtd);
         let _ = pci_mgr.register_driver(Arc::clone(&drv) as Arc<dyn Driver<PciBus>>);
         drv.controller()
@@ -474,7 +207,10 @@ impl PciLsi53c895aController {
             (Lsi53cSramAperture::Unmapped, false)
         };
         let cfg_sig = if scratcha_sig == 0 { LSI_SCRATCHA_MAGIC } else { scratcha_sig };
-        let sim_bar1 = SimulatedLsi53cBar1 { regs: [0u8; LSI53C_MIN_MMIO_BYTES], srst_pulses: 0 };
+        let sim_bar1 = SimulatedLsi53cBar1 {
+            regs: [0u8; LSI53C_MIN_MMIO_BYTES],
+            srst_pulses: 0,
+        };
         Self::from_test_apertures(
             Lsi53cAperture::Simulated(Box::new(sim_bar1)),
             bar2,
@@ -485,18 +221,54 @@ impl PciLsi53c895aController {
         )
     }
 
-    #[inline] pub fn bdf(&self) -> PciBdf { self.bdf }
-    #[inline] pub fn mapped_bar_index(&self) -> usize { self.bar_index }
-    #[inline] pub fn has_bar2_sram_mmio(&self) -> bool { self.has_bar2_sram }
-    #[inline] pub fn is_vtd_iova_active(&self) -> bool { self.vtd_iova_active }
-    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.lock().last_vtd_fsts }
-    #[inline] pub fn active_cmd_slot(&self) -> usize { self.state.lock().cmd_slot }
-    #[inline] pub fn simulated_srst_pulses(&self) -> u32 { self.state.lock().bar1.srst_pulses() }
-    #[inline] pub fn initiator_id(&self) -> u8 { self.telemetry_seqlock.read().initiator_id }
-    #[inline] pub fn scratcha_signature(&self) -> u32 { self.telemetry_seqlock.read().scratcha_sig }
-    #[inline] pub fn scripts_ram_bytes(&self) -> u32 { self.telemetry_seqlock.read().sram_bytes }
-    #[inline] pub fn telemetry_snapshot(&self) -> Lsi53cTelemetry { self.telemetry_seqlock.read() }
-    #[inline] pub fn telemetry_sequence(&self) -> u64 { self.telemetry_seqlock.sequence() }
+    #[inline]
+    pub fn bdf(&self) -> PciBdf {
+        self.bdf
+    }
+    #[inline]
+    pub fn mapped_bar_index(&self) -> usize {
+        self.bar_index
+    }
+    #[inline]
+    pub fn has_bar2_sram_mmio(&self) -> bool {
+        self.has_bar2_sram
+    }
+    #[inline]
+    pub fn is_vtd_iova_active(&self) -> bool {
+        self.vtd_iova_active
+    }
+    #[inline]
+    pub fn last_vtd_fsts(&self) -> u32 {
+        self.state.lock().last_vtd_fsts
+    }
+    #[inline]
+    pub fn active_cmd_slot(&self) -> usize {
+        self.state.lock().cmd_slot
+    }
+    #[inline]
+    pub fn simulated_srst_pulses(&self) -> u32 {
+        self.state.lock().bar1.srst_pulses()
+    }
+    #[inline]
+    pub fn initiator_id(&self) -> u8 {
+        self.telemetry_seqlock.read().initiator_id
+    }
+    #[inline]
+    pub fn scratcha_signature(&self) -> u32 {
+        self.telemetry_seqlock.read().scratcha_sig
+    }
+    #[inline]
+    pub fn scripts_ram_bytes(&self) -> u32 {
+        self.telemetry_seqlock.read().sram_bytes
+    }
+    #[inline]
+    pub fn telemetry_snapshot(&self) -> Lsi53cTelemetry {
+        self.telemetry_seqlock.read()
+    }
+    #[inline]
+    pub fn telemetry_sequence(&self) -> u64 {
+        self.telemetry_seqlock.sequence()
+    }
 
     pub fn read_reg_u8(&self, reg_offset: usize) -> Result<u8, KernReturn> {
         self.state.lock().bar1.read_u8(reg_offset)
@@ -507,23 +279,33 @@ impl PciLsi53c895aController {
     }
 
     pub fn read_staged_scripts_insn(&self, slot: usize) -> Result<LsiScriptsInsnWire, KernReturn> {
-        if slot >= LSI53C_SCRIPTS_RING_SLOTS { return Err(KernReturn::InvalidArgument); }
+        if slot >= LSI53C_SCRIPTS_RING_SLOTS {
+            return Err(KernReturn::InvalidArgument);
+        }
         let mut raw = [0u8; LsiScriptsInsnWire::SIZE];
         let off = LSI53C_SCRIPTS_RING_OFFSET + slot * LsiScriptsInsnWire::SIZE;
-        self.state.lock().read_dma_page(LSI53C_DMA_SCRIPTS_PAGE_IDX, off, &mut raw)?;
+        self.state
+            .lock()
+            .read_dma_page(LSI53C_DMA_SCRIPTS_PAGE_IDX, off, &mut raw)?;
         LsiScriptsInsnWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_staged_scsi_cdb(&self, slot: usize) -> Result<LsiScsiCdbWire, KernReturn> {
-        if slot >= LSI53C_SCRIPTS_RING_SLOTS { return Err(KernReturn::InvalidArgument); }
+        if slot >= LSI53C_SCRIPTS_RING_SLOTS {
+            return Err(KernReturn::InvalidArgument);
+        }
         let mut raw = [0u8; LsiScsiCdbWire::SIZE];
         let off = LSI53C_CDB_RING_OFFSET + slot * LsiScsiCdbWire::SIZE;
-        self.state.lock().read_dma_page(LSI53C_DMA_SCRIPTS_PAGE_IDX, off, &mut raw)?;
+        self.state
+            .lock()
+            .read_dma_page(LSI53C_DMA_SCRIPTS_PAGE_IDX, off, &mut raw)?;
         LsiScsiCdbWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_sram_scripts_insn(&self, slot: usize) -> Result<LsiScriptsInsnWire, KernReturn> {
-        if slot >= LSI53C_SCRIPTS_RING_SLOTS { return Err(KernReturn::InvalidArgument); }
+        if slot >= LSI53C_SCRIPTS_RING_SLOTS {
+            return Err(KernReturn::InvalidArgument);
+        }
         let mut raw = [0u8; LsiScriptsInsnWire::SIZE];
         let off = LSI53C_SCRIPTS_RING_OFFSET + slot * LsiScriptsInsnWire::SIZE;
         self.state.lock().bar2_sram.read_words(off, &mut raw)?;
@@ -531,7 +313,9 @@ impl PciLsi53c895aController {
     }
 
     pub fn read_sram_scsi_cdb(&self, slot: usize) -> Result<LsiScsiCdbWire, KernReturn> {
-        if slot >= LSI53C_SCRIPTS_RING_SLOTS { return Err(KernReturn::InvalidArgument); }
+        if slot >= LSI53C_SCRIPTS_RING_SLOTS {
+            return Err(KernReturn::InvalidArgument);
+        }
         let mut raw = [0u8; LsiScsiCdbWire::SIZE];
         let off = LSI53C_CDB_RING_OFFSET + slot * LsiScsiCdbWire::SIZE;
         self.state.lock().bar2_sram.read_words(off, &mut raw)?;
@@ -542,7 +326,9 @@ impl PciLsi53c895aController {
         if let Some(ref vtd) = self.vtd {
             let fsts = kfail(vtd.fault_status())?;
             st.last_vtd_fsts = fsts;
-            if fsts != 0 { return Err(KernReturn::Failure); }
+            if fsts != 0 {
+                return Err(KernReturn::Failure);
+            }
         }
         Ok(())
     }
@@ -576,14 +362,23 @@ impl PciLsi53c895aController {
         let t = self.telemetry_snapshot();
         format!(
             "online={} vtd_domain={} iova_active={} iova_base=0x{:x} initiator_id={} scratcha_sig=0x{:08x} sram_bytes={} scripts_probes={} seqlock_seq={}",
-            u8::from(t.online), t.vtd_domain_id, u8::from(self.vtd_iova_active), t.iova_base,
-            t.initiator_id, t.scratcha_sig, t.sram_bytes, t.scripts_probes, self.telemetry_sequence(),
+            u8::from(t.online),
+            t.vtd_domain_id,
+            u8::from(self.vtd_iova_active),
+            t.iova_base,
+            t.initiator_id,
+            t.scratcha_sig,
+            t.sram_bytes,
+            t.scripts_probes,
+            self.telemetry_sequence(),
         )
     }
 }
 
 impl ServiceInstance for PciLsi53c895aController {
-    fn class_name(&self) -> &'static str { IOREG_LSI53C_CLASS }
+    fn class_name(&self) -> &'static str {
+        IOREG_LSI53C_CLASS
+    }
 
     fn export_properties(&self, out: &mut PropMap) {
         let t = self.telemetry_snapshot();
@@ -609,7 +404,10 @@ pub struct PciLsi53c895aDriver {
 
 impl PciLsi53c895aDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
-        Arc::new(Self { vtd, bound_ctrl: IrqSpinLock::new(None) })
+        Arc::new(Self {
+            vtd,
+            bound_ctrl: IrqSpinLock::new(None),
+        })
     }
 
     pub fn controller(&self) -> Option<Arc<PciLsi53c895aController>> {
@@ -618,9 +416,15 @@ impl PciLsi53c895aDriver {
 }
 
 impl Driver<PciBus> for PciLsi53c895aDriver {
-    fn driver_name(&self) -> &'static str { IOREG_LSI53C_DRIVER_NAME }
-    fn bundle_id(&self) -> &'static str { IOREG_LSI53C_BUNDLE_ID }
-    fn match_rules(&self) -> &[PciMatchRule] { &LSI53C_PCI_MATCH_RULES }
+    fn driver_name(&self) -> &'static str {
+        IOREG_LSI53C_DRIVER_NAME
+    }
+    fn bundle_id(&self) -> &'static str {
+        IOREG_LSI53C_BUNDLE_ID
+    }
+    fn match_rules(&self) -> &[PciMatchRule] {
+        &LSI53C_PCI_MATCH_RULES
+    }
 
     fn probe(&self, dev: &Arc<PciDevice>) -> Result<Arc<dyn ServiceInstance>, KernReturn> {
         let ctrl = PciLsi53c895aController::probe_pci_device(dev, &self.vtd)?;

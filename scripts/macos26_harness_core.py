@@ -513,3 +513,12 @@ def ensure_kernel_and_esp(env: dict[str, str], skip_build: bool, basesystem_img:
     shutil.copy2(kernel_elf, esp_dir / "EFI/RXNU/KERNEL.ELF")
     shutil.copy2(rkext_elf, esp_dir / "EFI/RXNU/INITRD.RKX")
     return esp_dir, tools_img
+
+def parse_memory_mib(raw_spec: str | int) -> int:
+    m = re.fullmatch(r"(\d+)\s*([MG]?B?)?", str(raw_spec).strip().upper())
+    if not m:
+        raise ValueError(f"Invalid --memory specification: {raw_spec!r} (expected e.g. 3072M or 4096M)")
+    val = int(m.group(1)) * (1024 if (m.group(2) or "M").startswith("G") else 1)
+    if val < 1024:
+        raise ValueError(f"--memory must be >= 1024M for macOS 26.7.3 Tahoe GUI (got {val}M)")
+    return val

@@ -452,6 +452,7 @@ pub const AT_FDCWD_DARWIN: i32 = -2;
 pub const AT_SYMLINK_NOFOLLOW_DARWIN: i32 = 0x0020;
 pub const AT_SYMLINK_NOFOLLOW_ANY_DARWIN: i32 = 0x0800;
 pub const AT_REMOVEDIR_DARWIN: i32 = 0x0080;
+pub const AT_REMOVEDIR_DATALESS_DARWIN: i32 = 0x0100;
 
 pub const F_DUPFD: i32 = 0;
 pub const F_GETFD: i32 = 1;

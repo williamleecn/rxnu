@@ -293,6 +293,14 @@ pub(super) fn handle_sys_getsockopt(
             (0xFFFF, 0x1022) => (nosig as i32).to_le_bytes().to_vec(),
             (0xFFFF, 0x1001 | 0x1002) => 65536i32.to_le_bytes().to_vec(),
             (0xFFFF, 0x1083) => vec![0u8; 8],
+            (0, 1) => {
+                let mut xu = vec![0u8; 76];
+                xu[4..8].copy_from_slice(&proc.euid.load(core::sync::atomic::Ordering::Acquire).to_le_bytes());
+                xu[8..10].copy_from_slice(&1i16.to_le_bytes());
+                xu[12..16].copy_from_slice(&proc.egid.load(core::sync::atomic::Ordering::Acquire).to_le_bytes());
+                xu
+            }
+            (0, 2 | 3) => (proc.pid as i32).to_le_bytes().to_vec(),
             _ => 0i32.to_le_bytes().to_vec(),
         };
         ConnectxSubsystem::write_clamped_sockopt(proc, optval_va, optlen_va, &payload)?;

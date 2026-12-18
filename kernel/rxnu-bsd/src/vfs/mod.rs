@@ -67,6 +67,7 @@ pub mod tty_sshd;
 pub mod attrlist;
 pub mod attrlist_consts;
 pub mod xattr_firmlink;
+pub mod dir_link_nlink;
 mod types;
 pub use apfs_rw_mount::MountedRwApfsDataVolume;
 pub use audio_dsp::AudioDspSubsystem;
@@ -561,36 +562,4 @@ impl RamFs {
         }
     }
 
-    pub(crate) fn commit_sparse_punchhole(
-        &self,
-        path: &str,
-        mode: u16,
-        cache_id: &AtomicU64,
-        buf: &IrqSpinLock<Vec<u8>>,
-    ) {
-        self.commit_shared_mmap_writeback(path, mode, cache_id, buf);
-        self.touch_mtime_now(path);
-        self.emit_vfs_mutation_event(
-            path,
-            fsevents_consts::NOTE_WRITE,
-            0,
-            Some(fsevents_consts::FSE_CONTENT_MODIFIED),
-        );
-    }
-
-    pub(crate) fn find_special_entry_ino_path(&self, target_ino: u64) -> Option<String> {
-        let g = self.files.lock();
-        for (k, entry) in g.iter() {
-            let special_ino = match entry {
-                VfsEntry::DiskDevice(disk) => (0xD150_0000u64) | (disk.rdev() as u64),
-                VfsEntry::AudioDsp => (0xD150u64 << 32) | 0x0E00_0003,
-                VfsEntry::DisplayControl => (0xD150u64 << 32) | 0x0F00_0000,
-                _ => continue,
-            };
-            if special_ino == target_ino {
-                return Some(k.clone());
-            }
-        }
-        None
-    }
 }

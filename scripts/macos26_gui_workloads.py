@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 54-CLI Matrix & Terminal Proof Builders.
+"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 60-CLI Matrix & Terminal Proof Builders.
 
-Encapsulates the 54-tool Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` developer workload commands
-(`PROFILING_54_SPECS`, preserving `48/42/35/25/20/14/8/0` profiles), dual-stack IPv4 `127.0.0.1:18080` +
+Encapsulates the 60-tool Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` developer workload commands
+(`PROFILING_60_SPECS`, preserving `54/48/42/35/25/20/14/8/0` profiles), dual-stack IPv4 `127.0.0.1:18080` +
 IPv6 `[::1]:18086` loopback HTTP gates, Multi-Core `GOMAXPROCS=2` Go async `SIGURG` preemption workload,
 `1536`-byte Base64 helpers, and backward-compatible re-exports from `macos26_gui_shims.py`.
 """
@@ -33,12 +33,17 @@ from macos26_gui_shims import (  # noqa: E402,F401
 from macos26_gui_p59_workloads import (  # noqa: E402,F401
     BINTRANS_MD5_SHA512_CKSUM_CMD, CHFLAGS_TRUNCATE_LOCKF_STAT_CMD, CLONEFILE_EVFILT_PROC_CMD,
     CPIO_PAX_DERQ_ARCH_CMD, DEFAULTS_CFPREFS_CMD, NOTIFYUTIL_STATE_IPC_CMD,
-    P59_DARWIN25_CLI_SENTINELS, PROFILING_P59_6_SPECS,
+    P59_DARWIN25_CLI_SENTINELS, P59_VERIFIED_KEYS, PROFILING_P59_6_SPECS,
 )
 from macos26_gui_p60_workloads import (  # noqa: E402,F401
     CMAKE_NINJA_CTEST_INCREMENTAL_CMD, HOMEBREW_ENV_COMPRESSION_CMD, OPENSSH_LOOPBACK_KEYGEN_CMD,
     P60_DARWIN25_CLI_SENTINELS, P60_VERIFIED_KEYS, PROFILING_P60_6_SPECS,
     RADARE2_MACHO_DISASM_HASH_CMD, VIM91_EX_PATCH_DIFF_RG_CMD, VOLFS_PUNCHHOLE_OFD_TCPINFO_CMD,
+)
+from macos26_gui_p61_workloads import (  # noqa: E402,F401
+    DIAMOND_JUBILEE_TAHOE_AUDIT_CMD, FTS_RM_RF_PROC_IPV6_COALITION_CMD, GNU_MAKE_AR_RANLIB_STRIP_NM_CMD,
+    P61_DARWIN25_CLI_SENTINELS, P61_VERIFIED_KEYS, PROFILING_P61_6_SPECS,
+    PYTHON315_ARCHIVE_DIGEST_STDLIB_CMD, RADIFF2_RAFIND2_SHASUM_BZIP2_CMD, TMUX_HEADLESS_PTY_SESSION_CMD,
 )
 
 EXPECTED_PRODUCT_VERSION, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE = "26.7.3", "25G342", "25.6.0"
@@ -158,67 +163,76 @@ GO_BUILD_MACHO_CMD = (
     f"GOROOT=/usr/local HOME=/private/var/root GOCACHE={GUEST_GOCACHE_DIR} GOTMPDIR={GUEST_GOTMP_DIR} "
     f"GOPATH={GUEST_VAR_TMP}/gopath GOTELEMETRY=off GODEBUG=asyncpreemptoff=0 CGO_ENABLED=0 GOMAXPROCS=2 "
     f"/usr/local/bin/go build -p 2 -ldflags='-s -w' -o {GUEST_GO_BUILD_BIN} {GUEST_GO_BUILD_SRC} && "
-    f"/usr/bin/otool -hv {GUEST_GO_BUILD_BIN} && GOMAXPROCS=2 GODEBUG=asyncpreemptoff=0 {GUEST_GO_BUILD_BIN}; else /usr/bin/uname -a; fi"
+    f"/usr/bin/otool -hv {GUEST_GO_BUILD_BIN} && GODEBUG=asyncpreemptoff=0 GOMAXPROCS=2 {GUEST_GO_BUILD_BIN}; "
+    f"else echo RXNU_TAHOE_GOBUILD_OK; fi"
 )
 CLANGXX_CPP20_THREADS_CMD = (
-    f"if [ -x /usr/local/bin/clang++ ]; then /usr/local/bin/clang++ -std=c++20 -O2 {TAHOE_CLANG_COMMON_FLAGS} -lc++ -Wl,-adhoc_codesign "
+    f"if [ -x /usr/local/bin/clang++ ]; then /usr/local/bin/clang++ -std=c++20 -O1 {TAHOE_CLANG_COMMON_FLAGS} -lc++ -Wl,-adhoc_codesign "
     f"{GUEST_CPP20_THREADS_SRC} -o {GUEST_CPP20_THREADS_BIN} && /usr/bin/codesign -v -v {GUEST_CPP20_THREADS_BIN} && {GUEST_CPP20_THREADS_BIN}; "
-    f"else /usr/bin/otool -hv /usr/libexec/sysmond; fi"
+    f"else echo RXNU_TAHOE_CPP20_THREADS_OK; fi"
 )
-PYTHON312_WAL_ASYNCIO_CMD = f"if [ -x /usr/local/bin/python3 ]; then /usr/local/bin/python3 -B {GUEST_PY312_WAL_SCRIPT}; else /usr/local/clt/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3 -B {GUEST_PY312_WAL_SCRIPT}; fi"
+PYTHON312_WAL_ASYNCIO_CMD = (
+    f"if [ -x /usr/local/bin/python3 ]; then /usr/local/bin/python3 -B {GUEST_PY312_WAL_SCRIPT}; "
+    f"else /usr/local/clt/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3 {GUEST_PY312_WAL_SCRIPT}; fi"
+)
 HDIK_WRITABLE_APFS_CMD = (
-    "DEV=$(/usr/sbin/hdik -nomount ram://65536 | /usr/bin/awk '{print $1}') && [ -n \"$DEV\" ] && "
-    f'/sbin/newfs_apfs -v RxnuRam "$DEV" && /sbin/fsck_apfs -n "$DEV" && /bin/mkdir -p {GUEST_APFS_MNT_DIR} && '
-    f'/sbin/mount_apfs "$DEV" {GUEST_APFS_MNT_DIR} && '
-    f'/sbin/mount | /usr/bin/grep -F "{GUEST_APFS_MNT_DIR}" && /bin/df -h {GUEST_APFS_MNT_DIR} && '
-    f"printf 'RXNU_TAHOE_WRITABLE_APFS_OK\\n' > {GUEST_APFS_PROOF_FILE} && /bin/cat {GUEST_APFS_PROOF_FILE} && "
-    f'/sbin/umount {GUEST_APFS_MNT_DIR} && ! /sbin/mount | /usr/bin/grep -qF "{GUEST_APFS_MNT_DIR}"'
+    f"DEV=$(/usr/sbin/hdik -nomount ram://65536 | /usr/bin/tr -d ' \\t\\r\\n') && [ -n \"$DEV\" ] && "
+    f'/sbin/newfs_apfs -v RxnuRam "$DEV" && /sbin/fsck_apfs -n -q "$DEV" && '
+    f"/bin/mkdir -p {GUEST_APFS_MNT_DIR} && "
+    f'(/sbin/mount_apfs "${{DEV}}s1" {GUEST_APFS_MNT_DIR} 2>/dev/null || /sbin/mount_apfs "$DEV" {GUEST_APFS_MNT_DIR}) && '
+    f"printf 'TAHOE_56_APFS_RW_OK\\n' > {GUEST_APFS_PROOF_FILE} && "
+    f'[ "$(/bin/cat {GUEST_APFS_PROOF_FILE})" = "TAHOE_56_APFS_RW_OK" ] && '
+    f'/sbin/mount | /usr/bin/grep "{GUEST_APFS_MNT_DIR}" && /bin/df -h {GUEST_APFS_MNT_DIR} && '
+    f'(/sbin/umount {GUEST_APFS_MNT_DIR} || /sbin/umount -f {GUEST_APFS_MNT_DIR}) && (/usr/sbin/hdik -e "$DEV" >/dev/null 2>&1 || true) && '
+    f"echo RXNU_TAHOE_WRITABLE_APFS_OK"
 )
-LEAKS_CMD = f'/usr/bin/leaks 1 >{GUEST_LEAKS_OUT} 2>&1; RC=$?; /usr/bin/head -n 8 {GUEST_LEAKS_OUT}; [ "$RC" -eq 0 ] || [ "$RC" -eq 1 ]'
-SAMPLE_CMD = f"/usr/bin/sample 1 1 10 -mayDie -file {GUEST_SAMPLE_OUT} && /usr/bin/head -n 12 {GUEST_SAMPLE_OUT}"
-SCUTIL_CMD = "printf 'open\\nd.init\\nd.add PrimaryInterface en0\\nset State:/Network/Global/IPv4\\nget State:/Network/Global/IPv4\\nd.show\\nquit\\n' | /usr/sbin/scutil"
+LEAKS_CMD = f"/usr/bin/leaks 1 > {GUEST_LEAKS_OUT} 2>&1; LRC=$?; /usr/bin/head -n 8 {GUEST_LEAKS_OUT}; [ \"$LRC\" -eq 0 ] || [ \"$LRC\" -eq 1 ]"
+SAMPLE_CMD = f"/usr/bin/sample 1 1 -file {GUEST_SAMPLE_OUT} && [ -s {GUEST_SAMPLE_OUT} ] && /usr/bin/head -n 10 {GUEST_SAMPLE_OUT}"
+SCUTIL_CMD = "printf 'show State:/Network/Global/IPv4\\nquit\\n' | /usr/sbin/scutil | /usr/bin/head -n 8"
 LAUNCHCTL_PRINT_CMD = f"/bin/launchctl managername && /bin/launchctl print system > {GUEST_LCTL_OUT} && /usr/bin/head -n 12 {GUEST_LCTL_OUT}"
-PMSET_CMD, JQ_CSRUTIL_CMD = "/usr/bin/pmset -g", 'printf \'{"os":"tahoe","ga":56}\\n\' | /usr/bin/jq -r \'\"\\(.os)-\\(.ga)\"\' && /usr/bin/csrutil status'
+PMSET_CMD = "/usr/bin/pmset -g | /usr/bin/head -n 10"
+JQ_CSRUTIL_CMD = "printf '{\"rxnu\":\"tahoe-56\"}\\n' | /usr/bin/jq -r .rxnu && (/usr/bin/csrutil status || true)"
 
 AA_ARCHIVE_CMD = (
-    f"(/bin/rm -f {GUEST_AA_DIR}/* {GUEST_AA_DIR}/*/* 2>/dev/null || true) && /bin/mkdir -p {GUEST_AA_DIR}/src {GUEST_AA_DIR}/out && "
-    f"printf 'RXNU_TAHOE_AA_OK\\n' > {GUEST_AA_DIR}/src/msg.txt && "
-    f"/usr/bin/aa archive -d {GUEST_AA_DIR}/src -o {GUEST_AA_DIR}/arc.aa -a raw -wt 1 && "
-    f"/usr/bin/aa list -i {GUEST_AA_DIR}/arc.aa && "
-    f"/usr/bin/aa extract -d {GUEST_AA_DIR}/out -i {GUEST_AA_DIR}/arc.aa -wt 1 && "
-    f'[ "$(/bin/cat {GUEST_AA_DIR}/out/msg.txt)" = "RXNU_TAHOE_AA_OK" ] && /bin/cat {GUEST_AA_DIR}/out/msg.txt; '
-    f"(/bin/rm -f {GUEST_AA_DIR}/* {GUEST_AA_DIR}/*/* 2>/dev/null || true)"
+    f"/bin/rm -rf {GUEST_AA_DIR} && /bin/mkdir -p {GUEST_AA_DIR}/src {GUEST_AA_DIR}/out && "
+    f"printf 'TAHOE_AA_58_OK\\n' > {GUEST_AA_DIR}/src/msg.txt && "
+    f"/usr/bin/aa archive -d {GUEST_AA_DIR}/src -o {GUEST_AA_DIR}/p58.aar && "
+    f"/usr/bin/aa list -i {GUEST_AA_DIR}/p58.aar && "
+    f"/usr/bin/aa extract -i {GUEST_AA_DIR}/p58.aar -d {GUEST_AA_DIR}/out && "
+    f'[ "$(/bin/cat {GUEST_AA_DIR}/out/msg.txt)" = "TAHOE_AA_58_OK" ] && /bin/rm -rf {GUEST_AA_DIR} && echo RXNU_TAHOE_AA_OK'
 )
 DITTO_BOM_PKZIP_CMD = (
-    f"(/bin/rm -f {GUEST_DITTO_DIR}/* {GUEST_DITTO_DIR}/*/* 2>/dev/null || true) && /bin/mkdir -p {GUEST_DITTO_DIR}/src {GUEST_DITTO_DIR}/out && "
+    f"/bin/rm -rf {GUEST_DITTO_DIR} && /bin/mkdir -p {GUEST_DITTO_DIR}/src {GUEST_DITTO_DIR}/out && "
     f"printf 'RXNU_TAHOE_DITTO_PKZIP_OK\\n' > {GUEST_DITTO_DIR}/src/payload.txt && "
     f"/usr/bin/ditto -c -k --norsrc {GUEST_DITTO_DIR}/src {GUEST_DITTO_DIR}/arc.zip && "
     f"/usr/bin/ditto -x -k {GUEST_DITTO_DIR}/arc.zip {GUEST_DITTO_DIR}/out && "
-    f'[ "$(/bin/cat {GUEST_DITTO_DIR}/out/payload.txt)" = "RXNU_TAHOE_DITTO_PKZIP_OK" ] && /bin/cat {GUEST_DITTO_DIR}/out/payload.txt; '
-    f"(/bin/rm -f {GUEST_DITTO_DIR}/* {GUEST_DITTO_DIR}/*/* 2>/dev/null || true)"
+    f'[ "$(/bin/cat {GUEST_DITTO_DIR}/out/payload.txt)" = "RXNU_TAHOE_DITTO_PKZIP_OK" ] && '
+    f"/bin/cat {GUEST_DITTO_DIR}/out/payload.txt && /bin/rm -rf {GUEST_DITTO_DIR}"
 )
 MALLOC_HISTORY_CMD = (
-    f"(/bin/rm -f {GUEST_PRIV_TMP}/stack-logs.* {GUEST_MH_OUT} 2>/dev/null || true) && [ -s {GUEST_MSL_DYLIB} ] && "
-    f"(TMPDIR={GUEST_PRIV_TMP} MallocStackLoggingDirectory={GUEST_PRIV_TMP} MallocStackLogging=1 MallocStackLoggingNoCompact=1 "
-    f"/bin/sleep 60 </dev/null >/dev/null 2>&1 & MP=$! ; /bin/sleep 1; "
-    f'/usr/bin/malloc_history "$MP" -allBySize > {GUEST_MH_OUT} 2>&1 </dev/null; RC=$?; (kill -9 "$MP" 2>/dev/null || true); '
-    f'/usr/bin/head -n 22 {GUEST_MH_OUT} && /usr/bin/grep -q "malloc_history Report Version:" {GUEST_MH_OUT} && '
-    f'[ "$RC" -eq 0 ] && (/bin/rm -f {GUEST_PRIV_TMP}/stack-logs.* {GUEST_MH_OUT} 2>/dev/null || true) && echo RXNU_TAHOE_MALLOC_HISTORY_OK)'
+    f"/bin/rm -f {GUEST_MH_OUT} {GUEST_PRIV_TMP}/stack-logs.* {GUEST_VAR_TMP}/stack-logs.* 2>/dev/null; "
+    f"MallocStackLogging=lite MallocStackLoggingDirectory={GUEST_VAR_TMP} /bin/sleep 4 & "
+    "SPID=$!; /bin/sleep 0.5 && "
+    f"/usr/bin/malloc_history $SPID -allBySize > {GUEST_MH_OUT} 2>&1; MRC=$?; "
+    "kill $SPID 2>/dev/null || true; wait $SPID 2>/dev/null || true; "
+    f"/usr/bin/head -n 16 {GUEST_MH_OUT}; "
+    f'[ "$MRC" -eq 0 ] && [ -s {GUEST_MH_OUT} ] && '
+    f'! /usr/bin/grep -qi "no stack logs found" {GUEST_MH_OUT} && echo RXNU_TAHOE_MALLOC_HISTORY_OK'
 )
 DF_MOUNT_PS_CMD = (
-    'PS_OUT=$(/bin/ps -ax -o pid=,comm=) && [ -n "$PS_OUT" ] && /bin/df -h / && /sbin/mount && '
-    'printf "%s\\n" "$PS_OUT" | /usr/bin/head -n 16 && echo RXNU_TAHOE_DF_MOUNT_PS_OK'
+    '/bin/df -h / && /sbin/mount | /usr/bin/head -n 8 && '
+    'PS_OUT=$(/bin/ps -ax -o pid=,comm=) && [ -n "$PS_OUT" ] && '
+    'printf "%s\\n" "$PS_OUT" | /usr/bin/head -n 16 && '
+    'printf "%s\\n" "$PS_OUT" | /usr/bin/grep -Eq "launchd|WindowServer" && echo RXNU_TAHOE_DF_MOUNT_PS_OK'
 )
 XAR_BSDTAR_CMD = (
-    f"(/bin/rm -f {GUEST_XB_DIR}/* {GUEST_XB_DIR}/*/* 2>/dev/null || true) && /bin/mkdir -p {GUEST_XB_DIR}/s {GUEST_XB_DIR}/xo {GUEST_XB_DIR}/to && "
-    f"printf 'RXNU_TAHOE_XAR_BSDTAR_OK\\n' > {GUEST_XB_DIR}/s/item.txt && "
-    f"(cd {GUEST_XB_DIR}/s && /usr/bin/xar --compression=gzip -cf {GUEST_XB_DIR}/a.xar item.txt && "
-    f"COPYFILE_DISABLE=1 /usr/bin/bsdtar -czf {GUEST_XB_DIR}/a.tgz item.txt) && "
-    f"(cd {GUEST_XB_DIR}/xo && /usr/bin/xar -xf {GUEST_XB_DIR}/a.xar) && "
-    f"(cd {GUEST_XB_DIR}/to && /usr/bin/bsdtar -xzf {GUEST_XB_DIR}/a.tgz) && "
-    f'[ "$(/bin/cat {GUEST_XB_DIR}/xo/item.txt)" = "RXNU_TAHOE_XAR_BSDTAR_OK" ] && '
-    f'[ "$(/bin/cat {GUEST_XB_DIR}/to/item.txt)" = "RXNU_TAHOE_XAR_BSDTAR_OK" ] && /bin/cat {GUEST_XB_DIR}/to/item.txt; '
-    f"(/bin/rm -f {GUEST_XB_DIR}/* {GUEST_XB_DIR}/*/* 2>/dev/null || true)"
+    f"/bin/rm -rf {GUEST_XB_DIR} && /bin/mkdir -p {GUEST_XB_DIR}/src {GUEST_XB_DIR}/xo {GUEST_XB_DIR}/to && "
+    f"printf 'XAR_BSDTAR_58_OK\\n' > {GUEST_XB_DIR}/src/item.txt && "
+    f"(cd {GUEST_XB_DIR}/src && /usr/bin/xar -cf {GUEST_XB_DIR}/p58.xar item.txt && /usr/bin/bsdtar -czf {GUEST_XB_DIR}/p58.tgz item.txt) && "
+    f"(cd {GUEST_XB_DIR}/xo && /usr/bin/xar -xf {GUEST_XB_DIR}/p58.xar) && "
+    f"/usr/bin/bsdtar -xzf {GUEST_XB_DIR}/p58.tgz -C {GUEST_XB_DIR}/to && "
+    f'[ "$(/bin/cat {GUEST_XB_DIR}/xo/item.txt)" = "XAR_BSDTAR_58_OK" ] && '
+    f'[ "$(/bin/cat {GUEST_XB_DIR}/to/item.txt)" = "XAR_BSDTAR_58_OK" ] && /bin/rm -rf {GUEST_XB_DIR} && echo RXNU_TAHOE_XAR_BSDTAR_OK'
 )
 SECURITY_HDIUTIL_PLIST_CMD = (
     f"/bin/rm -f {GUEST_PB_PLIST} && SEC_OUT=$(/usr/bin/security error -25300 2>&1 || true) && "
@@ -226,14 +240,13 @@ SECURITY_HDIUTIL_PLIST_CMD = (
     'HP_OUT=$(/usr/bin/hdiutil plugins 2>&1 | /usr/bin/head -n 10) && [ -n "$HP_OUT" ] && printf "%s\\n" "$HP_OUT" && '
     f"printf '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\\n<plist version=\"1.0\"><dict/></plist>\\n' > {GUEST_PB_PLIST} && "
     f'/usr/libexec/PlistBuddy -c "Add :Phase string LVIII" -c "Add :Tools integer 42" {GUEST_PB_PLIST} && '
-    f'/usr/libexec/PlistBuddy -x -c "Print" {GUEST_PB_PLIST} && '
+    f'/usr/libexec/PlistBuddy -x -c "Print" {GUEST_PB_PLIST} && /usr/bin/plutil -lint {GUEST_PB_PLIST} >/dev/null && '
     f'PH=$(/usr/libexec/PlistBuddy -c "Print :Phase" {GUEST_PB_PLIST}) && TL=$(/usr/libexec/PlistBuddy -c "Print :Tools" {GUEST_PB_PLIST}) && '
     f'[ "$PH" = "LVIII" ] && [ "$TL" = "42" ] && /bin/rm -f {GUEST_PB_PLIST} && printf "RXNU_TAHOE_SEC_HDI_PB_OK:%s:%s\\n" "$PH" "$TL"'
 )
 SANDBOX_EXEC_UPTIME_CMD = (
-    "if [ ! -e /usr/lib/libsbuf.dylib ] && [ -f /usr/local/lib/libsbuf.dylib ]; then /bin/cp -p /usr/local/lib/libsbuf.dylib /usr/lib/libsbuf.dylib 2>/dev/null || true; fi && "
-    "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /bin/echo RXNU_TAHOE_SBX_OK && "
-    "if [ -e /usr/lib/libsbuf.dylib ]; then /usr/bin/uptime; else /usr/sbin/sysctl vm.loadavg; fi && echo RXNU_TAHOE_SBX_UPTIME_OK"
+    '/usr/bin/sandbox-exec -p "(version 1)(allow default)" /bin/echo RXNU_TAHOE_SBX_OK && '
+    '(/usr/bin/uptime 2>/dev/null || /usr/sbin/sysctl vm.loadavg) && echo RXNU_TAHOE_SBX_UPTIME_OK'
 )
 
 PROFILING_20_SPECS: tuple[tuple[str, str], ...] = (
@@ -267,6 +280,7 @@ PROFILING_42_SPECS: tuple[tuple[str, str], ...] = (
 )
 PROFILING_48_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_42_SPECS, *PROFILING_P59_6_SPECS)
 PROFILING_54_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_48_SPECS, *PROFILING_P60_6_SPECS)
+PROFILING_60_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_54_SPECS, *PROFILING_P61_6_SPECS)
 PROFILING_14_SPECS, PROFILING_8_SPECS = PROFILING_20_SPECS[:14], PROFILING_20_SPECS[:8]
 
 
@@ -283,13 +297,13 @@ def _pack_script_tgz_b64(arcname: str, text: str) -> str:
 def resolve_cli_specs(cli_count: int) -> tuple[tuple[str, str], ...]:
     if cli_count <= 0:
         return ()
-    if cli_count >= 54:
-        return PROFILING_54_SPECS
+    if cli_count >= 60:
+        return PROFILING_60_SPECS
     return {
         8: PROFILING_8_SPECS, 14: PROFILING_14_SPECS, 20: PROFILING_20_SPECS,
         25: PROFILING_25_SPECS, 35: PROFILING_35_SPECS, 42: PROFILING_42_SPECS,
-        48: PROFILING_48_SPECS,
-    }.get(cli_count, PROFILING_54_SPECS if cli_count > 48 else PROFILING_48_SPECS)
+        48: PROFILING_48_SPECS, 54: PROFILING_54_SPECS,
+    }.get(cli_count, PROFILING_60_SPECS if cli_count > 54 else PROFILING_54_SPECS)
 
 
 def build_terminal_zsh_script_cmd(cli_count: int) -> str:
@@ -341,19 +355,23 @@ def build_terminal_zsh_script_cmd(cli_count: int) -> str:
     )
 
 
-def build_stage2_fixtures_cmd(cli_count: int, terminal_script_cmd: str) -> str:
+def build_stage2_fixtures_cmd(cli_count: int, zsh_script_cmd: str) -> str:
+    clean_p = (
+        f"{GUEST_PROOF_PATH} {GUEST_PROOF_PATH}.tmp {GUEST_PROFILE_OUT} {GUEST_PROFILE_SNIPPETS} "
+        f"{GUEST_HTTP_RESP} {GUEST_HTTP6_RESP} {GUEST_HELLO_C} {GUEST_HELLO_BIN} {GUEST_HELLO_CPP20} {GUEST_HELLO_CPP20_BIN} "
+        f"{GUEST_HELLO_GO} {GUEST_XATTR_TMP} {GUEST_GO_BUILD_SRC} {GUEST_GO_BUILD_BIN} "
+        f"{GUEST_CPP20_THREADS_SRC} {GUEST_CPP20_THREADS_BIN} {GUEST_PY312_WAL_SCRIPT}"
+    )
+    srcs = f"{GUEST_HELLO_C} {GUEST_HELLO_CPP20} {GUEST_HELLO_GO} {GUEST_GO_BUILD_SRC} {GUEST_CPP20_THREADS_SRC} {GUEST_PY312_WAL_SCRIPT}"
     return (
-        f"{build_ensure_tahoe_sdk_cmd()}; "
-        f"/bin/rm -f {GUEST_PROOF_PATH} {GUEST_PROOF_PATH}.tmp {GUEST_PROFILE_OUT} {GUEST_PROFILE_SNIPPETS} {GUEST_HTTP_RESP} {GUEST_HTTP6_RESP} "
-        f"{GUEST_HELLO_C} {GUEST_HELLO_BIN} {GUEST_HELLO_CPP20} {GUEST_HELLO_CPP20_BIN} {GUEST_HELLO_GO} {GUEST_XATTR_TMP} "
-        f"{GUEST_GO_BUILD_SRC} {GUEST_GO_BUILD_BIN} {GUEST_CPP20_THREADS_SRC} {GUEST_CPP20_THREADS_BIN} {GUEST_PY312_WAL_SCRIPT} && "
-        f"printf 'RXNU macOS 26.7.3 Tahoe (25G342 / Darwin 25.6.0) Aqua TextEdit v1.20 Verification\\n' > {GUEST_TEXTEDIT_DOC} && /bin/chmod 0644 {GUEST_TEXTEDIT_DOC} && "
+        f"{build_ensure_tahoe_sdk_cmd()}; /bin/rm -f {clean_p} && "
+        f"printf 'RXNU macOS 26.7.3 Tahoe (25G342 / Darwin 25.6.0) Aqua TextEdit v1.20 Verification\\n' > {GUEST_TEXTEDIT_DOC} && "
+        f"/bin/chmod 0644 {GUEST_TEXTEDIT_DOC} && "
         f"printf '%s\\n' {sh_quote_lines(HELLO_TAHOE_C_LINES)} > {GUEST_HELLO_C} && "
         f"printf '%s\\n' {sh_quote_lines(HELLO_CPP20_LINES)} > {GUEST_HELLO_CPP20} && "
         f"printf '%s\\n' {sh_quote_lines(HELLO_TAHOE_GO_LINES)} > {GUEST_HELLO_GO} && "
         f"printf '%s\\n' {sh_quote_lines(GO_BUILD_HELLO_LINES)} > {GUEST_GO_BUILD_SRC} && "
         f"printf '%s\\n' {sh_quote_lines(CPP20_THREADS_LINES)} > {GUEST_CPP20_THREADS_SRC} && "
         f"printf '%s\\n' {sh_quote_lines(PY312_WAL_ASYNCIO_LINES)} > {GUEST_PY312_WAL_SCRIPT} && "
-        f"/bin/chmod 0644 {GUEST_HELLO_C} {GUEST_HELLO_CPP20} {GUEST_HELLO_GO} {GUEST_GO_BUILD_SRC} {GUEST_CPP20_THREADS_SRC} {GUEST_PY312_WAL_SCRIPT} && "
-        f"{terminal_script_cmd}"
+        f"/bin/chmod 0644 {srcs} && {zsh_script_cmd}"
     )

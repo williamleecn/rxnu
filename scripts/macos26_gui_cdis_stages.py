@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Phase LVIII-LX Authentic Unmodified macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Stages 20..23 & Shared Shim.
+"""Phase LVIII-LXI Authentic Unmodified macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Stages 20..23 & Shared Shim.
 
 Implements Stages 20..23 against unmodified Apple Mach-O binaries (`cd_flags=0x0`) on `BaseSystem_26.7.3_rxnu.img`
-and compiles/stages `libcdis20_23_shim.dylib` (`g_rxnu_mode` `1..7`, cached at `rx26_cdis20_27_shim.cache`) shared
-with Phase LIX Stages 24..25 (`webdav_cert_ui.app`, `DiskImages UI Agent.app`) and Phase LX Stages 26..27
-(`WiFiAgent.app`, `AccessibilityVisualsAgent.app`):
+and compiles/stages `libcdis20_23_shim.dylib` (`g_rxnu_mode` `1..9`, cached at `rx26_cdis20_29_shim.cache`) shared
+with Phase LIX Stages 24..25 (`webdav_cert_ui.app`, `DiskImages UI Agent.app`), Phase LX Stages 26..27
+(`WiFiAgent.app`, `AccessibilityVisualsAgent.app`), and Phase LXI Stages 28..29 (`DiskImageMounter.app`, `TextInputSwitcher.app`):
   - Stage 20: `Boot Recovery Assistant.app` (`416,112` B, `-SBRForceRecoveryAction 4`, `/sbin/shutdown` fenced, `Cmd+Q` `0`).
   - Stage 21: `Lock.app` (`111,440` B, `-RecoveryLock` -> `LockUI.nib` / `LKLockWindow` 1TR lock canvas, `Cmd+Q` `0`).
   - Stage 22: `FindMyMacMessenger.app` (`62,096` B, `RecoveryMessageController` `RecoveryMessage.nib`, `Cmd+Q` `0`).
@@ -42,7 +42,7 @@ from rxnu_sysmond_builder import resolve_host_darwin_cross_toolchain  # noqa: E4
 GUEST_CDIS20_23_SHIM_C = posixpath.join(GUEST_VAR_TMP, "rxnu_cdis20_23_shim.c")
 GUEST_CDIS20_23_SHIM_DYLIB = posixpath.join(GUEST_USR_LIB, "libcdis20_23_shim.dylib")
 GUEST_CDIS20_23_VAR_TMP_DYLIB = posixpath.join(GUEST_VAR_TMP, "libcdis20_23_shim.dylib")
-GUEST_CDIS20_23_SHIM_CACHE = posixpath.join(GUEST_VAR_TMP, "rx26_cdis20_27_shim.cache")
+GUEST_CDIS20_23_SHIM_CACHE = posixpath.join(GUEST_VAR_TMP, "rx26_cdis20_29_shim.cache")
 GUEST_EAPTLSTRUST_STDIN_PLIST = posixpath.join(GUEST_VAR_TMP, "rx26_eaptlstrust_stdin.plist")
 
 _CACHED_HOST_SHIM_TGZ_B64: str | None = None
@@ -105,7 +105,7 @@ def _build_host_fallback_shim_tgz_b64() -> str:
     if _CACHED_HOST_SHIM_TGZ_B64 is not None:
         return _CACHED_HOST_SHIM_TGZ_B64
     clang_bin, ld_cmd = resolve_host_darwin_cross_toolchain()
-    with tempfile.TemporaryDirectory(prefix="rxnu_cdis20_27_") as td:
+    with tempfile.TemporaryDirectory(prefix="rxnu_cdis20_29_") as td:
         td_p = Path(td)
         c_p, o_p, dylib_p = td_p / "shim.c", td_p / "shim.o", td_p / "libcdis20_23_shim.dylib"
         lib_dir = td_p / "usr" / "lib"
@@ -150,15 +150,19 @@ def build_cdis20_23_prep_cmd(ctx: PipelineContext, fence_shutdown: bool = False)
             f"/bin/chmod 0755 {GUEST_CDIS20_23_SHIM_DYLIB} {GUEST_CDIS20_23_VAR_TMP_DYLIB}"
         )
     src_b64 = sh_quote_word(_build_shim_src_tgz_b64())
-    fallback_b64 = sh_quote_word(_build_host_fallback_shim_tgz_b64())
+    else_branch = (
+        f"else printf '%s\\n' {sh_quote_word(_build_host_fallback_shim_tgz_b64())} | "
+        f"/usr/bin/bintrans base64 -D | /usr/bin/bsdtar -xzOf - > {GUEST_CDIS20_23_SHIM_DYLIB}; fi && "
+        if ctx.no_devtools_disk else "else exit 19; fi && "
+    )
     return (
         f"{build_ensure_tahoe_sdk_cmd()}; /bin/rm -f {rm_targets} && {fence_part}"
         f"if [ -s {GUEST_CDIS20_23_SHIM_CACHE} ]; then /bin/cp -p {GUEST_CDIS20_23_SHIM_CACHE} {GUEST_CDIS20_23_SHIM_DYLIB}; "
         f"elif [ -x /usr/local/bin/clang ]; then "
         f"printf '%s\\n' {src_b64} | /usr/bin/bintrans base64 -D | /usr/bin/bsdtar -xzOf - > {GUEST_CDIS20_23_SHIM_C} && "
-        f"/usr/local/bin/clang -dynamiclib -O2 {TAHOE_CLANG_COMMON_FLAGS} -lobjc -Wl,-adhoc_codesign "
+        f"/usr/local/bin/clang -dynamiclib -O1 {TAHOE_CLANG_COMMON_FLAGS} -lobjc -Wl,-adhoc_codesign,-no_warn_inits "
         f"{GUEST_CDIS20_23_SHIM_C} -o {GUEST_CDIS20_23_SHIM_DYLIB}; "
-        f"else printf '%s\\n' {fallback_b64} | /usr/bin/bintrans base64 -D | /usr/bin/bsdtar -xzOf - > {GUEST_CDIS20_23_SHIM_DYLIB}; fi && "
+        f"{else_branch}"
         f"/bin/chmod 0755 {GUEST_CDIS20_23_SHIM_DYLIB} && "
         f"/bin/cp -p {GUEST_CDIS20_23_SHIM_DYLIB} {GUEST_CDIS20_23_VAR_TMP_DYLIB} && "
         f"/bin/cp -p {GUEST_CDIS20_23_SHIM_DYLIB} {GUEST_CDIS20_23_SHIM_CACHE} && "
@@ -190,103 +194,83 @@ def _audit_cdis_app_alive(ctx: PipelineContext, slug: str, app_name: str, app_pi
 
 
 def run_stage20_boot_recovery_assistant(
-    ctx: PipelineContext, sb_pid: int, s2_png: Path, base_png: Path, base_sha: str, launch_mode: str = "auto",
+    ctx: PipelineContext, sb_pid: int, s2_png: Path, prev_png: Path, prev_sha: str, launch_mode: str = "auto",
 ) -> tuple[dict[str, Any], Path, str]:
-    def bra_hook(bra_pid: int, _settled_png: Path) -> dict[str, Any]:
-        sz = _audit_cdis_app_alive(ctx, "stage20_bra", "Boot Recovery Assistant.app", bra_pid, BOOT_RECOVERY_ASSISTANT_MACHO)
-        return {
-            "bundle_id": "com.apple.SecureBootRecovery", "forced_recovery_action": 4,
-            "macho_bytes": sz, "boot_recovery_shim_loaded": True, "shutdown_fenced": True,
-        }
+    def bra_hook(app_pid: int, _settled_png: Path) -> dict[str, Any]:
+        sz = _audit_cdis_app_alive(ctx, "s20_bra", "Boot Recovery Assistant", app_pid, BOOT_RECOVERY_ASSISTANT_MACHO)
+        return {"boot_recovery_shim_loaded": True, "shutdown_fenced": True, "unmasked_macho_bytes": sz}
 
     try:
         return run_tahoe_utility_stage(
-            ctx, BOOT_RECOVERY_ASSISTANT_STAGE_SPEC, sb_pid, s2_png, base_png, base_sha,
+            ctx, BOOT_RECOVERY_ASSISTANT_STAGE_SPEC, sb_pid, s2_png, prev_png, prev_sha,
             launch_mode=launch_mode, pre_cmd=build_cdis20_23_prep_cmd(ctx, fence_shutdown=True), mid_hook=bra_hook,
         )
     finally:
         if ctx.proc.poll() is None:
-            ctx.serial.run_cmd(build_cdis20_23_cleanup_cmd(unfence_shutdown=True), "s20_bra_cleanup", ctx.proc, timeout_s=25.0)
+            ctx.serial.run_cmd(build_cdis20_23_cleanup_cmd(unfence_shutdown=True), "s20_bra_cleanup", ctx.proc, timeout_s=30.0)
 
 
 def run_stage21_lock_app(
-    ctx: PipelineContext, sb_pid: int, s2_png: Path, base_png: Path, base_sha: str, launch_mode: str = "auto",
+    ctx: PipelineContext, sb_pid: int, s2_png: Path, prev_png: Path, prev_sha: str, launch_mode: str = "auto",
 ) -> tuple[dict[str, Any], Path, str]:
-    def lock_hook(lk_pid: int, _settled_png: Path) -> dict[str, Any]:
-        sz = _audit_cdis_app_alive(ctx, "stage21_lock", "Lock.app", lk_pid, LOCK_APP_MACHO)
-        return {
-            "bundle_id": "com.apple.Lock", "recovery_lock_mode": True,
-            "macho_bytes": sz, "lock_app_shim_loaded": True, "shutdown_fenced": True,
-        }
+    def lock_hook(app_pid: int, _settled_png: Path) -> dict[str, Any]:
+        sz = _audit_cdis_app_alive(ctx, "s21_lock", "Lock.app", app_pid, LOCK_APP_MACHO)
+        return {"lock_app_shim_loaded": True, "recovery_lock_mode": "-RecoveryLock", "unmasked_macho_bytes": sz}
 
     try:
         return run_tahoe_utility_stage(
-            ctx, LOCK_APP_STAGE_SPEC, sb_pid, s2_png, base_png, base_sha,
+            ctx, LOCK_APP_STAGE_SPEC, sb_pid, s2_png, prev_png, prev_sha,
             launch_mode=launch_mode, pre_cmd=build_cdis20_23_prep_cmd(ctx, fence_shutdown=True), mid_hook=lock_hook,
         )
     finally:
         if ctx.proc.poll() is None:
-            ctx.serial.run_cmd(build_cdis20_23_cleanup_cmd(unfence_shutdown=True), "s21_lock_cleanup", ctx.proc, timeout_s=25.0)
+            ctx.serial.run_cmd(build_cdis20_23_cleanup_cmd(unfence_shutdown=True), "s21_lock_cleanup", ctx.proc, timeout_s=30.0)
 
 
 def run_stage22_findmymac_messenger(
-    ctx: PipelineContext, sb_pid: int, s2_png: Path, base_png: Path, base_sha: str, launch_mode: str = "auto",
+    ctx: PipelineContext, sb_pid: int, s2_png: Path, prev_png: Path, prev_sha: str, launch_mode: str = "auto",
 ) -> tuple[dict[str, Any], Path, str]:
-    def fmm_hook(fmm_pid: int, _settled_png: Path) -> dict[str, Any]:
-        sz = _audit_cdis_app_alive(ctx, "stage22_fmm", "FindMyMacMessenger.app", fmm_pid, FINDMYMAC_MESSENGER_MACHO)
-        return {
-            "bundle_id": "com.apple.FindMyMacMessenger", "recovery_message_nib_loaded": True,
-            "macho_bytes": sz, "findmymac_shim_loaded": True,
-        }
+    def fmm_hook(app_pid: int, _settled_png: Path) -> dict[str, Any]:
+        sz = _audit_cdis_app_alive(ctx, "s22_fmm", "FindMyMacMessenger", app_pid, FINDMYMAC_MESSENGER_MACHO)
+        return {"findmymac_shim_loaded": True, "unmasked_macho_bytes": sz}
 
     try:
         return run_tahoe_utility_stage(
-            ctx, FINDMYMAC_MESSENGER_STAGE_SPEC, sb_pid, s2_png, base_png, base_sha,
+            ctx, FINDMYMAC_MESSENGER_STAGE_SPEC, sb_pid, s2_png, prev_png, prev_sha,
             launch_mode=launch_mode, pre_cmd=build_cdis20_23_prep_cmd(ctx, fence_shutdown=False), mid_hook=fmm_hook,
         )
     finally:
         if ctx.proc.poll() is None:
-            ctx.serial.run_cmd(build_cdis20_23_cleanup_cmd(unfence_shutdown=False), "s22_fmm_cleanup", ctx.proc, timeout_s=20.0)
+            ctx.serial.run_cmd(build_cdis20_23_cleanup_cmd(unfence_shutdown=False), "s22_fmm_cleanup", ctx.proc, timeout_s=30.0)
 
 
 def run_stage23_eaptlstrust(
-    ctx: PipelineContext, sb_pid: int, s2_png: Path, base_png: Path, base_sha: str, launch_mode: str = "auto",
+    ctx: PipelineContext, sb_pid: int, s2_png: Path, prev_png: Path, prev_sha: str, launch_mode: str = "auto",
 ) -> tuple[dict[str, Any], Path, str]:
-    plist_xml = build_eaptlstrust_stdin_plist_xml()
-    prep_cmd = (
-        f"{build_cdis20_23_prep_cmd(ctx, fence_shutdown=False)} && /bin/rm -f {GUEST_EAPTLSTRUST_STDIN_PLIST} && "
-        f"printf '%s\\n' {sh_quote_lines(plist_xml.splitlines())} > {GUEST_EAPTLSTRUST_STDIN_PLIST} && "
-        f"/bin/chmod 0644 {GUEST_EAPTLSTRUST_STDIN_PLIST} && /usr/bin/plutil -lint {GUEST_EAPTLSTRUST_STDIN_PLIST} >/dev/null"
+    plist_lines = sh_quote_lines(build_eaptlstrust_stdin_plist_xml().splitlines())
+    prep = (
+        f"{build_cdis20_23_prep_cmd(ctx, fence_shutdown=False)} && "
+        f"printf '%s\\n' {plist_lines} > {GUEST_EAPTLSTRUST_STDIN_PLIST} && "
+        f"/bin/chmod 0644 {GUEST_EAPTLSTRUST_STDIN_PLIST}"
     )
 
-    def eap_hook(eap_pid: int, _settled_png: Path) -> dict[str, Any]:
-        sz = _audit_cdis_app_alive(ctx, "stage23_eap", "eaptlstrust.app", eap_pid, EAPTLSTRUST_MACHO)
+    def eaptls_hook(app_pid: int, _settled_png: Path) -> dict[str, Any]:
+        sz = _audit_cdis_app_alive(ctx, "s23_eaptls", "eaptlstrust", app_pid, EAPTLSTRUST_MACHO)
         return {
-            "bundle_id": "com.apple.eap8021x.eaptlstrust", "stdin_plist_path": GUEST_EAPTLSTRUST_STDIN_PLIST,
-            "x509_server_cn": EAPTLSTRUST_SERVER_CN, "x509_cert_der_bytes": len(base64.b64decode(build_eaptls_self_signed_cert_der_b64())),
-            "macho_bytes": sz, "eaptlstrust_shim_loaded": True,
+            "eaptlstrust_shim_loaded": True,
+            "tls_server_cn": EAPTLSTRUST_SERVER_CN,
+            "tls_cert_der_bytes": len(base64.b64decode(EAPTLSTRUST_SERVER_CERT_DER_B64)),
+            "unmasked_macho_bytes": sz,
         }
 
     try:
         return run_tahoe_utility_stage(
-            ctx, EAPTLSTRUST_STAGE_SPEC, sb_pid, s2_png, base_png, base_sha,
-            launch_mode=launch_mode, pre_cmd=prep_cmd, mid_hook=eap_hook,
+            ctx, EAPTLSTRUST_STAGE_SPEC, sb_pid, s2_png, prev_png, prev_sha,
+            launch_mode=launch_mode, pre_cmd=prep, mid_hook=eaptls_hook,
         )
     finally:
         if ctx.proc.poll() is None:
             ctx.serial.run_cmd(
                 build_cdis20_23_cleanup_cmd(unfence_shutdown=False, extra_rm=GUEST_EAPTLSTRUST_STDIN_PLIST),
-                "s23_eap_cleanup", ctx.proc, timeout_s=20.0,
+                "s23_eaptls_cleanup", ctx.proc, timeout_s=30.0,
             )
-
-
-__all__ = [
-    "BOOT_RECOVERY_ASSISTANT_MACHO", "BOOT_RECOVERY_ASSISTANT_STAGE_SPEC", "CDIS20_23_SHIM_C_LINES",
-    "EAPTLSTRUST_CALLER_LABEL", "EAPTLSTRUST_MACHO", "EAPTLSTRUST_SERVER_CERT_DER_B64", "EAPTLSTRUST_SERVER_CN",
-    "EAPTLSTRUST_STAGE_SPEC", "FINDMYMAC_MESSENGER_MACHO", "FINDMYMAC_MESSENGER_STAGE_SPEC",
-    "GUEST_CDIS20_23_SHIM_C", "GUEST_CDIS20_23_SHIM_CACHE", "GUEST_CDIS20_23_SHIM_DYLIB",
-    "GUEST_CDIS20_23_VAR_TMP_DYLIB", "GUEST_EAPTLSTRUST_STDIN_PLIST", "LOCK_APP_MACHO", "LOCK_APP_STAGE_SPEC",
-    "_audit_cdis_app_alive", "build_cdis20_23_cleanup_cmd", "build_cdis20_23_prep_cmd",
-    "build_eaptls_self_signed_cert_der_b64", "build_eaptlstrust_stdin_plist_xml",
-    "run_stage20_boot_recovery_assistant", "run_stage21_lock_app", "run_stage22_findmymac_messenger", "run_stage23_eaptlstrust",
-]

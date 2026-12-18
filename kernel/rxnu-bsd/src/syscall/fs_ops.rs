@@ -333,7 +333,7 @@ impl XnuSyscallRouter {
             SYS_UNLINKAT => {
                 let path = copyin_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?;
                 let resolved_opt = proc.vfs.resolve_path_with_symlinks(&path, false).ok();
-                if (frame.arg2_rdx as i32 & AT_REMOVEDIR_DARWIN) != 0 {
+                if (frame.arg2_rdx as i32 & (AT_REMOVEDIR_DARWIN | AT_REMOVEDIR_DATALESS_DARWIN)) != 0 {
                     proc.vfs.rmdir(&path)?;
                 } else {
                     proc.vfs.unlink(&path)?;
