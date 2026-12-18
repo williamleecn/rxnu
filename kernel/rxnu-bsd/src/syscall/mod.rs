@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Unified `#![forbid(unsafe_code)]` Multi-Class XNU Syscall Router (`Mach 0x01` + `BSD 0x02` + `Mdep 0x03`)
 //! supporting native macOS 15.2 `dyld-1241.17`, `libSystem.B.dylib`, `libobjc.A.dylib`, `CoreFoundation`,
 //! `/bin/ps`, `/bin/bash`, `/usr/bin/curl`, Seatbelt `Sandbox` MAC, and `/dev/fsevents` (`v9.2.0`).
@@ -57,6 +59,7 @@ use rxnu_net::SockAddrIn;
 
 pub mod consts;
 pub mod fsctl_consts;
+pub mod net_tcp_conn_info;
 pub mod proc_info_consts;
 mod dispatch_router;
 mod fs_ops;

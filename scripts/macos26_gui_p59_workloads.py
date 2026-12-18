@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase LIX (`v58.0.0` GA / `M294`) Darwin 25 + `RXNUDEV1` CLI Workloads `#43..#48`.
+"""Phase LIX (`v58.0.0` GA / `M294`) Darwin 25 + Tahoe SDK CLI Workloads `#43..#48`.
 
 Defines the 6 audited macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) CLI workload builders,
 command constants, and verification sentinels expanding the matrix from `42/42` to `48/48`:
@@ -19,7 +19,7 @@ sys.dont_write_bytecode = True
 import json, posixpath  # noqa: E401,E402
 
 P59_CLANG_TARGET, P59_SDK_PATH = "x86_64-apple-macos26.0", "/usr/local/sdk/MacOSX26.7.sdk"
-P59_CLANG_COMMON_FLAGS = f"-target {P59_CLANG_TARGET} -isysroot {P59_SDK_PATH} -B/usr/local/bin -fuse-ld=lld"
+P59_CLANG_COMMON_FLAGS = f"-target {P59_CLANG_TARGET} -isysroot {P59_SDK_PATH} -B/usr/local/bin"
 
 GUEST_VAR_TMP = posixpath.join("/private", "var", "tmp")
 GUEST_P59_CF_DIR = posixpath.join(GUEST_VAR_TMP, "rx26_p59_cf")
@@ -28,6 +28,11 @@ GUEST_CLONE_EVPROC_BIN = posixpath.join(GUEST_VAR_TMP, "rx26_clone_evproc")
 GUEST_P59_BT_DIR = posixpath.join(GUEST_VAR_TMP, "rx26_p59_bt")
 GUEST_P59_FL_TEMPLATE = posixpath.join(GUEST_VAR_TMP, "rx26_p59_fl.XXXXXX")
 GUEST_P59_CP_DIR = posixpath.join(GUEST_VAR_TMP, "rx26_p59_cp")
+
+_GUEST_PY_RMTREE = (
+    "/usr/local/bin/python3 -B -c "
+    "'import shutil,sys; [shutil.rmtree(p,ignore_errors=True) for p in sys.argv[1:]]'"
+)
 
 CLONEFILE_EVFILT_PROC_SENTINEL = "RXNU_TAHOE_CLONEFILE_EVPROC_OK"
 NOTIFYUTIL_STATE_IPC_SENTINEL = "RXNU_TAHOE_NOTIFYUTIL_OK"
@@ -158,16 +163,16 @@ CLONEFILE_EVFILT_PROC_C_LINES: tuple[str, ...] = (
 
 
 def build_clonefile_evfilt_proc_cmd() -> str:
-    """CLI #43: `clang` + `ld64.lld` + `codesign` Mach-O exercising `clonefile*`, xattr CoW & `EVFILT_PROC`."""
+    """CLI #43: Apple Clang 21 + native `ld` + `codesign` Mach-O exercising `clonefile*`, xattr CoW & `EVFILT_PROC`."""
     return (
         f"{_build_ensure_p59_sdk_cmd()}; "
-        f"/bin/rm -rf {GUEST_P59_CF_DIR} {GUEST_CLONE_EVPROC_C} {GUEST_CLONE_EVPROC_BIN} && "
+        f"{_GUEST_PY_RMTREE} {GUEST_P59_CF_DIR} && /bin/rm -f {GUEST_CLONE_EVPROC_C} {GUEST_CLONE_EVPROC_BIN} && "
         f"printf '%s\\n' {_sh_quote_lines(CLONEFILE_EVFILT_PROC_C_LINES)} > {GUEST_CLONE_EVPROC_C} && "
         f"/usr/local/bin/clang -O1 {P59_CLANG_COMMON_FLAGS} -Wl,-adhoc_codesign {GUEST_CLONE_EVPROC_C} -o {GUEST_CLONE_EVPROC_BIN} && "
         f"/usr/bin/codesign -v -v {GUEST_CLONE_EVPROC_BIN} && "
         f"/usr/bin/otool -L {GUEST_CLONE_EVPROC_BIN} | /usr/bin/grep -q 'libSystem.B.dylib' && "
         f"{GUEST_CLONE_EVPROC_BIN} && "
-        f"/bin/rm -rf {GUEST_P59_CF_DIR} {GUEST_CLONE_EVPROC_C} {GUEST_CLONE_EVPROC_BIN}"
+        f"{_GUEST_PY_RMTREE} {GUEST_P59_CF_DIR} && /bin/rm -f {GUEST_CLONE_EVPROC_C} {GUEST_CLONE_EVPROC_BIN}"
     )
 
 
@@ -304,6 +309,7 @@ __all__ = [
     "GUEST_P59_FL_TEMPLATE",
     "NOTIFYUTIL_STATE_IPC_CMD",
     "NOTIFYUTIL_STATE_IPC_SENTINEL",
+    "P59_CLANG_COMMON_FLAGS",
     "P59_DARWIN25_CLI_SENTINELS",
     "P59_VERIFIED_KEYS",
     "PROFILING_P59_6_SPECS",

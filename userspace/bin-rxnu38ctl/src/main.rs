@@ -26,35 +26,26 @@
 //!    `rxnu38ctl: release=v38.0.0 milestones=195 vm_permanent_seal=OK wx_remap_guard=EPERM smp_cpus=<N> <sysctl_summary> status=OK\n`
 //!    and exits `0`.
 
+mod sys;
+
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
-const SYS_EXIT: u32 = 1;
-const SYS_WRITE: u32 = 4;
-const SYS_OPEN: u32 = 5;
-const SYS_CLOSE: u32 = 6;
-const SYS_IOCTL: u32 = 54;
-const SYS_SYSCTL: u32 = 202;
-const SYS_SYSCTLBYNAME: u32 = 274;
+use sys::{
+    append_bytes, append_u64_dec, bsd_syscall6, contains_subslice, decode_audit_out_allowed,
+    decode_audit_out_seal_traps, decode_seal_out_handle, decode_seal_out_sealed_regions,
+    decode_seal_out_tag, encode_vmseal_audit_mutation_wire, encode_vmseal_seal_region_wire,
+    parse_kv_u64, sysctlbyname_or_mib_bytes, sysctlbyname_or_mib_i32, trim_cstr_summary,
+    verify_nonempty_kern_oid, write_all, CTL_HW, CTL_KERN, ERRNO_EPERM, HW_ACTIVECPU_OID,
+    KERN_VERSION_OID, O_RDWR, SYS_CLOSE, SYS_EXIT, SYS_IOCTL, SYS_OPEN, VMSEAL_IOC_AUDIT_MUTATION,
+    VMSEAL_IOC_SEAL_REGION,
+};
 
-const O_RDWR: u64 = 0x0002;
-const ERRNO_EPERM: u64 = 1;
-
-const CTL_KERN: i32 = 1;
-const CTL_HW: i32 = 6;
-const KERN_VERSION_OID: i32 = 4;
-const HW_ACTIVECPU_OID: i32 = 25;
 const KERN_MACH_KQUEUE_PORT_FILT_SUMMARY_OID: i32 = 272;
 const KERN_NET_TCP_BBR_V3_SUMMARY_OID: i32 = 273;
 const KERN_IOKIT_WORKLOOP_GATE_SUMMARY_OID: i32 = 274;
 const KERN_PCI_MPTSAS_SUMMARY_OID: i32 = 275;
 const KERN_VM_MAP_SEAL_V38_SUMMARY_OID: i32 = 276;
-
-const VMSEAL_IOC_SEAL_REGION: u64 = 0xC030_5601;
-const VMSEAL_IOC_AUDIT_MUTATION: u64 = 0xC028_5602;
-
-const VMSEAL_SEAL_REGION_WIRE_LEN: usize = 48;
-const VMSEAL_AUDIT_MUTATION_WIRE_LEN: usize = 40;
 
 const SEAL_FLAGS_PERMANENT_WX_STRICT_NO_OVERWRITE: u32 = 0x0D;
 const VM_PROT_RO: u32 = 0x01;
@@ -72,60 +63,6 @@ const EXPECTED_VTD_DOMAINS: u64 = 39;
 
 const DEV_VMMAPSEAL_CSTR: &[u8] = b"/dev/vmmapseal\0";
 
-fn encode_vmseal_seal_region_wire(
-    seal_flags: u32,
-    init_prot: u32,
-    vma_base: u64,
-    vma_len: u64,
-) -> [u8; VMSEAL_SEAL_REGION_WIRE_LEN] {
-    let mut out = [0u8; VMSEAL_SEAL_REGION_WIRE_LEN];
-    out[0..4].copy_from_slice(&seal_flags.to_le_bytes());
-    out[4..8].copy_from_slice(&init_prot.to_le_bytes());
-    out[8..16].copy_from_slice(&vma_base.to_le_bytes());
-    out[16..24].copy_from_slice(&vma_len.to_le_bytes());
-    out
-}
-
-fn decode_seal_out_handle(raw: &[u8; VMSEAL_SEAL_REGION_WIRE_LEN]) -> u64 {
-    u64::from_le_bytes([
-        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
-    ])
-}
-
-fn decode_seal_out_tag(raw: &[u8; VMSEAL_SEAL_REGION_WIRE_LEN]) -> u64 {
-    u64::from_le_bytes([
-        raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
-    ])
-}
-
-fn decode_seal_out_sealed_regions(raw: &[u8; VMSEAL_SEAL_REGION_WIRE_LEN]) -> u32 {
-    u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]])
-}
-
-fn encode_vmseal_audit_mutation_wire(
-    mutation_op: u32,
-    new_prot: u32,
-    seal_handle: u64,
-    seal_tag: u64,
-    target_addr: u64,
-) -> [u8; VMSEAL_AUDIT_MUTATION_WIRE_LEN] {
-    let mut out = [0u8; VMSEAL_AUDIT_MUTATION_WIRE_LEN];
-    out[0..4].copy_from_slice(&mutation_op.to_le_bytes());
-    out[4..8].copy_from_slice(&new_prot.to_le_bytes());
-    out[8..16].copy_from_slice(&seal_handle.to_le_bytes());
-    out[16..24].copy_from_slice(&seal_tag.to_le_bytes());
-    out[24..32].copy_from_slice(&target_addr.to_le_bytes());
-    out
-}
-
-fn decode_audit_out_allowed(raw: &[u8; VMSEAL_AUDIT_MUTATION_WIRE_LEN]) -> u32 {
-    u32::from_le_bytes([raw[32], raw[33], raw[34], raw[35]])
-}
-
-fn decode_audit_out_seal_traps(raw: &[u8; VMSEAL_AUDIT_MUTATION_WIRE_LEN]) -> u32 {
-    u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]])
-}
-
 global_asm!(
     ".global _start",
     ".global main",
@@ -140,225 +77,6 @@ global_asm!(
     "syscall",
     "ud2",
 );
-
-#[inline(always)]
-unsafe fn bsd_syscall6(
-    num: u32,
-    a0: u64,
-    a1: u64,
-    a2: u64,
-    a3: u64,
-    a4: u64,
-    a5: u64,
-) -> Result<u64, u64> {
-    let mut rax: u64 = 0x0200_0000u64 | (num as u64);
-    let cf: u8;
-    asm!(
-        "syscall",
-        "setc {cf}",
-        cf = out(reg_byte) cf,
-        inout("rax") rax,
-        in("rdi") a0,
-        in("rsi") a1,
-        inout("rdx") a2 => _,
-        in("r10") a3,
-        in("r8") a4,
-        in("r9") a5,
-        out("rcx") _,
-        out("r11") _,
-        options(nostack),
-    );
-    if cf != 0 {
-        Err(rax)
-    } else {
-        Ok(rax)
-    }
-}
-
-fn write_all(fd: u64, s: &[u8]) {
-    let _ = unsafe { bsd_syscall6(SYS_WRITE, fd, s.as_ptr() as u64, s.len() as u64, 0, 0, 0) };
-}
-
-fn append_bytes(buf: &mut [u8], pos: &mut usize, src: &[u8]) {
-    let take = src.len().min(buf.len().saturating_sub(*pos));
-    buf[*pos..*pos + take].copy_from_slice(&src[..take]);
-    *pos += take;
-}
-
-fn append_u64_dec(buf: &mut [u8], pos: &mut usize, mut val: u64) {
-    let mut tmp = [0u8; 20];
-    let mut n = 0usize;
-    if val == 0 {
-        tmp[0] = b'0';
-        n = 1;
-    } else {
-        while val > 0 {
-            tmp[n] = b'0' + (val % 10) as u8;
-            val /= 10;
-            n += 1;
-        }
-    }
-    while n > 0 {
-        n -= 1;
-        append_bytes(buf, pos, &tmp[n..n + 1]);
-    }
-}
-
-fn trim_cstr_summary(buf: &[u8], reported_len: usize) -> &[u8] {
-    let mut valid_len = reported_len.min(buf.len());
-    while valid_len > 0 && (buf[valid_len - 1] == 0 || buf[valid_len - 1] == b'\n') {
-        valid_len -= 1;
-    }
-    let mut nul_pos = 0usize;
-    while nul_pos < valid_len {
-        if buf[nul_pos] == 0 {
-            return &buf[..nul_pos];
-        }
-        nul_pos += 1;
-    }
-    &buf[..valid_len]
-}
-
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if haystack.len() < needle.len() {
-        return false;
-    }
-    let end = haystack.len() - needle.len();
-    let mut i = 0;
-    while i <= end {
-        if &haystack[i..i + needle.len()] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn parse_kv_u64(haystack: &[u8], key: &[u8]) -> Option<u64> {
-    if haystack.len() < key.len() {
-        return None;
-    }
-    let end = haystack.len() - key.len();
-    let mut i = 0;
-    while i <= end {
-        if &haystack[i..i + key.len()] == key {
-            let mut j = i + key.len();
-            let mut acc = 0u64;
-            let mut any = false;
-            while j < haystack.len() && haystack[j].is_ascii_digit() {
-                acc = acc
-                    .saturating_mul(10)
-                    .saturating_add((haystack[j] - b'0') as u64);
-                any = true;
-                j += 1;
-            }
-            return if any { Some(acc) } else { None };
-        }
-        i += 1;
-    }
-    None
-}
-
-unsafe fn sysctlbyname_or_mib_bytes(
-    name_cstr: &[u8],
-    fallback_ctl: i32,
-    fallback_oid: i32,
-    out: &mut [u8],
-) -> Result<usize, u64> {
-    let namelen = if !name_cstr.is_empty() && name_cstr[name_cstr.len() - 1] == 0 {
-        name_cstr.len() - 1
-    } else {
-        name_cstr.len()
-    };
-    let mut out_len: usize = out.len();
-    if bsd_syscall6(
-        SYS_SYSCTLBYNAME,
-        name_cstr.as_ptr() as u64,
-        namelen as u64,
-        out.as_mut_ptr() as u64,
-        (&mut out_len as *mut usize) as u64,
-        0,
-        0,
-    )
-    .is_ok()
-    {
-        return Ok(out_len);
-    }
-    let mib: [i32; 2] = [fallback_ctl, fallback_oid];
-    out_len = out.len();
-    bsd_syscall6(
-        SYS_SYSCTL,
-        mib.as_ptr() as u64,
-        2,
-        out.as_mut_ptr() as u64,
-        (&mut out_len as *mut usize) as u64,
-        0,
-        0,
-    )?;
-    Ok(out_len)
-}
-
-unsafe fn sysctlbyname_or_mib_i32(
-    name_cstr: &[u8],
-    fallback_ctl: i32,
-    fallback_oid: i32,
-) -> Result<i32, u64> {
-    let namelen = if !name_cstr.is_empty() && name_cstr[name_cstr.len() - 1] == 0 {
-        name_cstr.len() - 1
-    } else {
-        name_cstr.len()
-    };
-    let mut val: i32 = 0;
-    let mut val_len: usize = core::mem::size_of::<i32>();
-    if bsd_syscall6(
-        SYS_SYSCTLBYNAME,
-        name_cstr.as_ptr() as u64,
-        namelen as u64,
-        (&mut val as *mut i32) as u64,
-        (&mut val_len as *mut usize) as u64,
-        0,
-        0,
-    )
-    .is_ok()
-    {
-        return Ok(val);
-    }
-    let mib: [i32; 2] = [fallback_ctl, fallback_oid];
-    val_len = core::mem::size_of::<i32>();
-    bsd_syscall6(
-        SYS_SYSCTL,
-        mib.as_ptr() as u64,
-        2,
-        (&mut val as *mut i32) as u64,
-        (&mut val_len as *mut usize) as u64,
-        0,
-        0,
-    )?;
-    Ok(val)
-}
-
-unsafe fn verify_nonempty_kern_oid(name_cstr: &[u8], fallback_oid: i32) -> Result<(), i32> {
-    let mut buf = [0u8; 768];
-    let len = match sysctlbyname_or_mib_bytes(name_cstr, CTL_KERN, fallback_oid, &mut buf) {
-        Ok(len) => len,
-        Err(_) => {
-            write_all(2, b"rxnu38ctl: Phase XXXIX sysctlbyname failed: ");
-            write_all(2, &name_cstr[..name_cstr.len() - 1]);
-            write_all(2, b"\n");
-            return Err(4);
-        }
-    };
-    if trim_cstr_summary(&buf, len).is_empty() {
-        write_all(2, b"rxnu38ctl: empty Phase XXXIX sysctl summary: ");
-        write_all(2, &name_cstr[..name_cstr.len() - 1]);
-        write_all(2, b"\n");
-        return Err(5);
-    }
-    Ok(())
-}
 
 #[no_mangle]
 pub unsafe extern "C" fn rxnu38ctl_entry(_argc: usize, _argv: *const *const u8) -> i32 {

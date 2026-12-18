@@ -3,7 +3,8 @@
 //! Darwin VFS `stat64`/`statfs64`/`getfsstat64`, `getattrlist`/`setattrlist`, `xattr`,
 //! `fsgetpath`/`fsctl`, `getdirentries64`, and `dup`/`fcntl` Syscalls (including Phase LVII POSIX
 //! `F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_SETLKWTIMEOUT` 24-byte `struct flock` advisory byte-range
-//! record locking for SQLite3 WAL & Phase LVIII `M287c` symlink-aware `st_dev` / `getfsstat64`).
+//! record locking, Phase LVIII `M287c` symlink-aware `st_dev` / `getfsstat64`, and Phase LX `M296`
+//! `F_PREALLOCATE(42)` / `F_PUNCHHOLE(99)` / `F_TRIM_ACTIVE_FILE(100)` Sparse Block Engine).
 
 use super::*;
 #[path = "fs_stat_attr_locks.rs"]
@@ -13,6 +14,10 @@ use self::fcntl_locks::{
     F_GETLK_DARWIN, F_GETLKPID_DARWIN, F_OFD_GETLK_DARWIN, F_OFD_GETLKPID_DARWIN,
     F_OFD_SETLK_DARWIN, F_OFD_SETLKW_DARWIN, F_OFD_SETLKWTIMEOUT_DARWIN, F_SETLK_DARWIN,
     F_SETLKW_DARWIN, F_SETLKWTIMEOUT_DARWIN, handle_fcntl_advisory_lock,
+};
+use crate::vfs_volfs_punchhole::{
+    F_PREALLOCATE_DARWIN, F_PUNCHHOLE_DARWIN, F_TRIM_ACTIVE_FILE_DARWIN,
+    handle_fcntl_sparse_block_op,
 };
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -345,6 +350,9 @@ impl XnuSyscallRouter {
                     | F_OFD_GETLK_DARWIN
                     | F_OFD_SETLKWTIMEOUT_DARWIN
                     | F_OFD_GETLKPID_DARWIN => handle_fcntl_advisory_lock(proc, fd, cmd, arg),
+                    F_PREALLOCATE_DARWIN
+                    | F_PUNCHHOLE_DARWIN
+                    | F_TRIM_ACTIVE_FILE_DARWIN => handle_fcntl_sparse_block_op(proc, fd, cmd, arg),
                     crate::macos_cli_go_py_consts::F_SETNOSIGPIPE_DARWIN => {
                         let _ = proc.fds.lock().get_fd_flags(fd)?;
                         crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY

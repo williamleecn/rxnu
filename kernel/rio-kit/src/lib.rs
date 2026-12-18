@@ -5,7 +5,7 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -21,6 +21,7 @@ pub mod consts;
 pub mod hdix_controller;
 pub mod iopm_root_domain;
 pub mod matching;
+pub mod resources_iter;
 pub mod user_client;
 
 pub use bus::*;
@@ -28,6 +29,7 @@ pub use consts::RIO_KIT_ABI_FINGERPRINT;
 pub use hdix_controller::*;
 pub use iopm_root_domain::*;
 pub use matching::os_value_matches;
+pub use resources_iter::{IoResourcesService, RegistryIterator};
 pub use user_client::*;
 
 /// Returns the built-in Darwin superclass chain for `class_name` (immediate parent first).
@@ -362,202 +364,6 @@ impl RegistryEntry {
 impl KObjectOps for RegistryEntry {
     fn type_name(&self) -> &'static str {
         "IORegistryEntry"
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// Singleton `/IOResources` service backing `IOService::getResources()` & `IOService::publishResource`.
-pub struct IoResourcesService {
-    props: IrqSpinLock<BTreeMap<String, OsValue>>,
-    resources: Arc<IrqSpinLock<BTreeSet<String>>>,
-    registry_weak: IrqSpinLock<Weak<IoRegistry>>,
-}
-
-impl IoResourcesService {
-    fn new(resources: Arc<IrqSpinLock<BTreeSet<String>>>) -> Arc<Self> {
-        let mut props = BTreeMap::new();
-        props.insert("IOName".to_string(), OsValue::string("IOResources"));
-        props.insert("IOBSD".to_string(), OsValue::Bool(true));
-        props.insert("IOCatalogue".to_string(), OsValue::Bool(true));
-        {
-            let mut r = resources.lock();
-            r.insert("IOBSD".to_string());
-            r.insert("IOCatalogue".to_string());
-        }
-        Arc::new(Self {
-            props: IrqSpinLock::new(props),
-            resources,
-            registry_weak: IrqSpinLock::new(Weak::new()),
-        })
-    }
-
-    fn bind_registry(&self, registry: &Arc<IoRegistry>) {
-        *self.registry_weak.lock() = Arc::downgrade(registry);
-    }
-
-    pub fn set_resource(&self, key: &str, val: OsValue) {
-        self.resources.lock().insert(key.to_string());
-        self.props.lock().insert(key.to_string(), val);
-        if key == hdix_controller::K_HDIX_LOAD_RESOURCE_KEY {
-            if let Some(reg) = self.registry_weak.lock().upgrade() {
-                let _ = hdix_controller::publish_io_hdix_controller(&reg);
-            }
-        }
-    }
-
-    pub fn get_resource(&self, key: &str) -> Option<OsValue> {
-        self.props.lock().get(key).cloned()
-    }
-}
-
-impl ServiceInstance for IoResourcesService {
-    fn class_name(&self) -> &'static str {
-        "IOResources"
-    }
-
-    fn superclasses(&self) -> &'static [&'static str] {
-        &["IOService"]
-    }
-
-    fn export_properties(&self, out: &mut PropMap) {
-        for (k, v) in self.props.lock().iter() {
-            out.insert(k.as_str(), v.clone());
-        }
-    }
-
-    fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        let OsValue::Dict(entries) = props else {
-            return Err(KernReturn::IoBadArgument);
-        };
-        let mut load_hdix = false;
-        {
-            let mut r = self.resources.lock();
-            let mut p = self.props.lock();
-            for (k, v) in entries {
-                if k == hdix_controller::K_HDIX_LOAD_RESOURCE_KEY {
-                    load_hdix = true;
-                }
-                r.insert(k.clone());
-                p.insert(k.clone(), v.clone());
-            }
-        }
-        if load_hdix {
-            if let Some(reg) = self.registry_weak.lock().upgrade() {
-                let _ = hdix_controller::publish_io_hdix_controller(&reg);
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Thread-safe cursor over a snapshot of matching `RegistryEntry` items (`io_iterator_t`),
-/// supporting hierarchical `io_registry_iterator_enter_entry` / `exit_entry` traversal.
-pub struct RegistryIterator {
-    state: IrqSpinLock<RegistryIteratorState>,
-}
-
-struct RegistryIteratorState {
-    initial_items: Vec<Arc<RegistryEntry>>,
-    recursive: bool,
-    stack: Vec<(Vec<Arc<RegistryEntry>>, usize)>,
-    last_yielded: Option<Arc<RegistryEntry>>,
-}
-
-impl RegistryIterator {
-    pub fn new(items: Vec<Arc<RegistryEntry>>) -> Arc<Self> {
-        Self::new_tree(items, false)
-    }
-
-    pub fn new_tree(items: Vec<Arc<RegistryEntry>>, recursive: bool) -> Arc<Self> {
-        let initial = items.clone();
-        Arc::new(Self {
-            state: IrqSpinLock::new(RegistryIteratorState {
-                initial_items: initial,
-                recursive,
-                stack: alloc::vec![(items, 0)],
-                last_yielded: None,
-            }),
-        })
-    }
-
-    pub fn next(&self) -> Option<Arc<RegistryEntry>> {
-        let mut st = self.state.lock();
-        loop {
-            let (items_len, cur_idx) = {
-                let top = st.stack.last()?;
-                (top.0.len(), top.1)
-            };
-            if cur_idx < items_len {
-                let top = st.stack.last_mut()?;
-                let item = Arc::clone(&top.0[cur_idx]);
-                top.1 += 1;
-                if st.recursive {
-                    let ch = item.children();
-                    if !ch.is_empty() {
-                        st.stack.push((ch, 0));
-                    }
-                }
-                st.last_yielded = Some(Arc::clone(&item));
-                return Some(item);
-            }
-            if st.recursive && st.stack.len() > 1 {
-                st.stack.pop();
-            } else {
-                return None;
-            }
-        }
-    }
-
-    pub fn enter_entry(&self) {
-        let mut st = self.state.lock();
-        if let Some(ref last) = st.last_yielded {
-            let children = last.children();
-            st.stack.push((children, 0));
-        }
-    }
-
-    pub fn exit_entry(&self) -> bool {
-        let mut st = self.state.lock();
-        if st.stack.len() > 1 {
-            st.stack.pop();
-            st.last_yielded = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn reset(&self) {
-        let mut st = self.state.lock();
-        let init = st.initial_items.clone();
-        st.stack.clear();
-        st.stack.push((init, 0));
-        st.last_yielded = None;
-    }
-
-    pub fn len(&self) -> usize {
-        self.state
-            .lock()
-            .stack
-            .first()
-            .map(|(v, _)| v.len())
-            .unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn into_iterator_port(self: Arc<Self>) -> Arc<IpcPort> {
-        IpcPort::new_kobject(KernelObject::IoIterator(self))
-    }
-}
-
-impl KObjectOps for RegistryIterator {
-    fn type_name(&self) -> &'static str {
-        "IOIterator"
     }
     fn as_any(&self) -> &dyn Any {
         self

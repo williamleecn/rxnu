@@ -84,8 +84,25 @@ pub use fd_ext::*;
 pub use fd_table::*;
 pub use oslog::{OsLogRecord, OsLogSubsystem};
 pub use open_file::*;
-pub use types::*;
+pub use types::{
+    ExitedChildInfo, NativeApfsPageSource, RamFsPageSource, RegisteredProcMeta,
+    StreamingApfsPageSource, VfsEntry, VfsStatInfo, normalize_vfs_path,
+};
 use types::fnv1a_ino;
+
+pub fn resolve_cwd_path(cwd: &str, path: &str) -> BsdResult<String> {
+    if path.is_empty() {
+        return Err(Errno::Enoent);
+    }
+    if path.starts_with("/.vol/") {
+        return crate::vfs_volfs_punchhole::try_resolve_volfs_global(path).ok_or(Errno::Enoent);
+    }
+    let norm = types::resolve_cwd_path(cwd, path)?;
+    if norm.starts_with("/.vol/") {
+        return crate::vfs_volfs_punchhole::try_resolve_volfs_global(&norm).ok_or(Errno::Enoent);
+    }
+    Ok(norm)
+}
 
 pub struct RamFs {
     files: IrqSpinLock<BTreeMap<String, VfsEntry>>,
@@ -132,6 +149,7 @@ pub struct RamFs {
     pub sys_override: crate::sys_override::SysOverrideSubsystem,
     pub vcrypto: crate::vcrypto::VirtioCryptoSubsystem,
     pub graft_pgo: crate::graft_pgo::GraftPgoSubsystem,
+    pub volfs_sparse: crate::vfs_volfs_punchhole::VolfsSparseEngine,
     pub phase20: crate::phase20_hub::Phase20Hub,
     pub phase21: crate::phase21_hub::Phase21Hub,
     pub phase22: crate::phase22_hub::Phase22Hub,
@@ -206,14 +224,8 @@ impl RamFs {
         ));
         let mut init = BTreeMap::new();
         init.insert(String::from("/"), VfsEntry::Directory(String::from("/")));
-        init.insert(
-            String::from("/dev"),
-            VfsEntry::Directory(String::from("/dev")),
-        );
-        init.insert(
-            String::from("/tmp"),
-            VfsEntry::Directory(String::from("/tmp")),
-        );
+        init.insert(String::from("/dev"), VfsEntry::Directory(String::from("/dev")));
+        init.insert(String::from("/tmp"), VfsEntry::Directory(String::from("/tmp")));
         init.insert(String::from("/dev/console"), VfsEntry::CharConsole);
         init.insert(String::from("/dev/tty"), VfsEntry::CharConsole);
         init.insert(String::from("/dev/ttyv0"), VfsEntry::VtConsole(Arc::clone(&vt0_pty)));
@@ -225,15 +237,9 @@ impl RamFs {
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/ptmx"), VfsEntry::PtmxMux);
-        init.insert(
-            String::from("/dev/ttys000"),
-            VfsEntry::PtySlave(Arc::clone(&pty0)),
-        );
-        init.insert(
-            String::from("/dev/hid0"),
-            VfsEntry::HidDevice(Arc::clone(&hid)),
-        );
-        Arc::new(Self {
+        init.insert(String::from("/dev/ttys000"), VfsEntry::PtySlave(Arc::clone(&pty0)));
+        init.insert(String::from("/dev/hid0"), VfsEntry::HidDevice(Arc::clone(&hid)));
+        let vfs = Arc::new(Self {
             files: IrqSpinLock::new(init),
             console_capture: IrqSpinLock::new(Vec::new()),
             console_rx_fifo: IrqSpinLock::new(alloc::collections::VecDeque::with_capacity(256)),
@@ -278,6 +284,7 @@ impl RamFs {
             sys_override: crate::sys_override::SysOverrideSubsystem::new(),
             vcrypto: crate::vcrypto::VirtioCryptoSubsystem::new(),
             graft_pgo: crate::graft_pgo::GraftPgoSubsystem::new(),
+            volfs_sparse: crate::vfs_volfs_punchhole::VolfsSparseEngine::new(),
             phase20: crate::phase20_hub::Phase20Hub::new(),
             phase21: crate::phase21_hub::Phase21Hub::new(),
             phase22: crate::phase22_hub::Phase22Hub::new(),
@@ -335,7 +342,9 @@ impl RamFs {
             dir_mode_overrides: IrqSpinLock::new(BTreeMap::new()),
             scm_rights_queues: IrqSpinLock::new(BTreeMap::new()),
             data_firmlinks_active: AtomicBool::new(false),
-        })
+        });
+        crate::vfs_volfs_punchhole::register_volfs_ramfs(&vfs);
+        vfs
     }
 
     fn seed_phase_dev_nodes(g: &mut BTreeMap<String, VfsEntry>) {
@@ -550,5 +559,38 @@ impl RamFs {
                 let _ = self.persist_apfs_rw_file_if_mounted(path, mode, &snap);
             }
         }
+    }
+
+    pub(crate) fn commit_sparse_punchhole(
+        &self,
+        path: &str,
+        mode: u16,
+        cache_id: &AtomicU64,
+        buf: &IrqSpinLock<Vec<u8>>,
+    ) {
+        self.commit_shared_mmap_writeback(path, mode, cache_id, buf);
+        self.touch_mtime_now(path);
+        self.emit_vfs_mutation_event(
+            path,
+            fsevents_consts::NOTE_WRITE,
+            0,
+            Some(fsevents_consts::FSE_CONTENT_MODIFIED),
+        );
+    }
+
+    pub(crate) fn find_special_entry_ino_path(&self, target_ino: u64) -> Option<String> {
+        let g = self.files.lock();
+        for (k, entry) in g.iter() {
+            let special_ino = match entry {
+                VfsEntry::DiskDevice(disk) => (0xD150_0000u64) | (disk.rdev() as u64),
+                VfsEntry::AudioDsp => (0xD150u64 << 32) | 0x0E00_0003,
+                VfsEntry::DisplayControl => (0xD150u64 << 32) | 0x0F00_0000,
+                _ => continue,
+            };
+            if special_ino == target_ino {
+                return Some(k.clone());
+            }
+        }
+        None
     }
 }

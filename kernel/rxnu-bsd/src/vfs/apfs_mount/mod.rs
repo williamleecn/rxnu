@@ -285,8 +285,11 @@ impl RamFs {
             None
         };
         drop(g);
-        if let Some(src_ts) = self.mtime_overrides.lock().get(&src_norm).copied() {
-            self.mtime_overrides.lock().insert(dst_norm.clone(), src_ts);
+        {
+            let mut m = self.mtime_overrides.lock();
+            if let Some(src_ts) = m.get(&src_norm).copied() {
+                m.insert(dst_norm.clone(), src_ts);
+            }
         }
         self.touch_parent_mtime_now(&dst_norm);
         crate::dylib_cache::invalidate_cached_hfs_path(&dst_norm);

@@ -1,4 +1,6 @@
-//! Wave 15 (`Phase LI`, `M253`, `v50.0.0` Golden Jubilee GA) — BSD `SYS_SHUTDOWN` (`#134`, `how`),
+#![forbid(unsafe_code)]
+
+//! Wave 15 (`Phase LI`, `M253`, `v50.0.0` Golden Jubilee GA) & Phase LX (`M297`) — BSD `SYS_SHUTDOWN` (`#134`, `how`),
 //! `SYS_SOCKET` (`#97`), `SYS_SOCKETPAIR` (`#135`), `SYS_BIND` (`#104`), `SYS_LISTEN` (`#106`),
 //! `SYS_ACCEPT` (`#30`), `SYS_SETSOCKOPT` (`#105`), `SYS_GETSOCKOPT` (`#118`),
 //! & `SYS_GETSOCKNAME` (`#32`) / `SYS_GETPEERNAME` (`#31`) Helpers.
@@ -7,6 +9,9 @@ use crate::connectx::ConnectxSubsystem;
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
 use crate::syscall::consts::SYS_GETSOCKNAME;
+use crate::syscall::net_tcp_conn_info::{
+    note_socket_opened, try_handle_getsockopt, try_handle_setsockopt, TcpSocketOrigin,
+};
 use crate::vfs::pump_hw_network_io;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -33,6 +38,7 @@ pub(super) fn handle_sys_socket(
         .socket_with_proto(domain, sock_type, protocol)
         .map_err(Errno::from_net_error)?;
     proc.vfs.net_stack.set_socket_owner_pid(sid, proc.pid);
+    note_socket_opened(&proc.vfs.net_stack, sid, TcpSocketOrigin::ClientOrListener);
     let fd = proc.fds.lock().alloc_socket_fd(sid)?;
     Ok(fd as i64)
 }
@@ -55,6 +61,8 @@ pub(super) fn handle_sys_socketpair(
     }
     proc.vfs.net_stack.set_socket_owner_pid(sid_a, proc.pid);
     proc.vfs.net_stack.set_socket_owner_pid(sid_b, proc.pid);
+    note_socket_opened(&proc.vfs.net_stack, sid_a, TcpSocketOrigin::Socketpair);
+    note_socket_opened(&proc.vfs.net_stack, sid_b, TcpSocketOrigin::Socketpair);
     let (fd_a, fd_b) = {
         let mut fg = proc.fds.lock();
         let a = fg.alloc_socket_fd(sid_a)?;
@@ -174,6 +182,7 @@ pub(super) fn handle_sys_accept(
         .accept_with_wire_addr(listen_sid)
         .map_err(Errno::from_net_error)?;
     proc.vfs.net_stack.set_socket_owner_pid(peer_sid, proc.pid);
+    note_socket_opened(&proc.vfs.net_stack, peer_sid, TcpSocketOrigin::AcceptedServer);
     let new_fd = proc.fds.lock().alloc_socket_fd(peer_sid)?;
     if addr_va != 0 {
         ConnectxSubsystem::write_clamped_sockaddr(proc, addr_va, addrlen_va, &peer_wire)?;
@@ -245,6 +254,9 @@ pub(super) fn handle_sys_setsockopt(
             }
             _ => {}
         }
+    }
+    if let Some(res) = try_handle_setsockopt(proc, sid, level, optname, optval_va, optlen) {
+        return res;
     }
     proc.vfs
         .net_stack
@@ -333,6 +345,9 @@ pub(super) fn handle_sys_getsockopt(
                 .map_err(Errno::from_kern_return)?;
         }
         return Ok(0);
+    }
+    if let Some(res) = try_handle_getsockopt(proc, sid, level, optname, optval_va, optlen_va) {
+        return res;
     }
     let payload = proc
         .vfs

@@ -342,6 +342,7 @@ pub mod vfs_quota;
 pub mod vfs_quota_consts;
 pub mod vfs_snapshot;
 pub mod vfs_snapshot_consts;
+pub mod vfs_volfs_punchhole;
 pub mod vm_madvise_mincore;
 pub mod vm_madvise_mincore_consts;
 pub mod vm_pressure_inherit;
