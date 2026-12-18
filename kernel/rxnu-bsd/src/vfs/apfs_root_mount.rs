@@ -266,6 +266,7 @@ impl RamFs {
                     ino: info.oid,
                     size: info.size,
                     mtime_sec: info.mtime_unix,
+                    mtime_nsec: 0,
                 },
             );
         }
@@ -378,6 +379,7 @@ impl RamFs {
                         ino: pinfo.oid,
                         size: pinfo.size,
                         mtime_sec: pinfo.mtime_unix,
+                        mtime_nsec: 0,
                     },
                 );
             }
@@ -399,6 +401,7 @@ impl RamFs {
                             ino: info.oid,
                             size: info.size,
                             mtime_sec: info.mtime_unix,
+                            mtime_nsec: 0,
                         },
                     );
                     if canon == path || !matches!(info.kind, ApfsNodeKind::Symlink { .. }) {
@@ -469,6 +472,7 @@ impl RamFs {
                     ino: info.oid,
                     size: info.size,
                     mtime_sec: info.mtime_unix,
+                    mtime_nsec: 0,
                 },
             );
         }
@@ -492,7 +496,10 @@ impl RamFs {
         if let Some(mut cached_stat) =
             crate::dylib_cache::lookup_cached_hfs_stat(vol_key, norm_path)
         {
-            cached_stat.mtime_sec = self.effective_mtime(norm_path, cached_stat.mtime_sec);
+            let (s, ns) =
+                self.effective_mtime_ns(norm_path, cached_stat.mtime_sec, cached_stat.mtime_nsec);
+            cached_stat.mtime_sec = s;
+            cached_stat.mtime_nsec = ns;
             return Some(cached_stat);
         }
         if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, norm_path) {
@@ -516,12 +523,16 @@ impl RamFs {
             ino: info.oid,
             size: info.size,
             mtime_sec: info.mtime_unix,
+            mtime_nsec: 0,
         };
         if canon == norm_path {
             crate::dylib_cache::insert_cached_hfs_stat(vol_key, norm_path, raw_stat);
         }
+        let (mtime_sec, mtime_nsec) =
+            self.effective_mtime_ns(norm_path, raw_stat.mtime_sec, raw_stat.mtime_nsec);
         Some(VfsStatInfo {
-            mtime_sec: self.effective_mtime(norm_path, raw_stat.mtime_sec),
+            mtime_sec,
+            mtime_nsec,
             ..raw_stat
         })
     }

@@ -13,6 +13,12 @@ const F_GETLK_DARWIN: i32 = 7;
 const F_SETLK_DARWIN: i32 = 8;
 const F_SETLKW_DARWIN: i32 = 9;
 const F_SETLKWTIMEOUT_DARWIN: i32 = 10;
+const F_GETLKPID_DARWIN: i32 = 66;
+const F_OFD_SETLK_DARWIN: i32 = 90;
+const F_OFD_SETLKW_DARWIN: i32 = 91;
+const F_OFD_GETLK_DARWIN: i32 = 92;
+const F_OFD_SETLKWTIMEOUT_DARWIN: i32 = 93;
+const F_OFD_GETLKPID_DARWIN: i32 = 94;
 
 const F_RDLCK_DARWIN: i16 = 1;
 const F_UNLCK_DARWIN: i16 = 2;
@@ -24,8 +30,15 @@ const SEEK_END_I16: i16 = 2;
 
 const DARWIN_FLOCK_WIRE_LEN: usize = 24;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LockOwner {
+    PosixPid(u32),
+    Ofd(usize),
+}
+
 #[derive(Clone)]
 struct AdvisoryByteLock {
+    owner: LockOwner,
     owner_pid: u32,
     owner_fds: Weak<IrqSpinLock<crate::vfs::FdTable>>,
     holders: Vec<Weak<crate::vfs::OpenFile>>,
@@ -49,10 +62,13 @@ fn locks_conflict(existing_type: i16, req_type: i16) -> bool {
 }
 
 fn is_advisory_lock_live(vfs: &crate::vfs::RamFs, rec: &AdvisoryByteLock) -> bool {
-    if rec.owner_fds.strong_count() == 0 {
+    if !rec.holders.iter().any(|w| w.strong_count() > 0) {
         return false;
     }
-    if !rec.holders.iter().any(|w| w.strong_count() > 0) {
+    if matches!(rec.owner, LockOwner::Ofd(_)) {
+        return true;
+    }
+    if rec.owner_fds.strong_count() == 0 {
         return false;
     }
     if vfs.exited_children.lock().contains_key(&rec.owner_pid) {
@@ -65,15 +81,15 @@ fn is_advisory_lock_live(vfs: &crate::vfs::RamFs, rec: &AdvisoryByteLock) -> boo
         .unwrap_or(false)
 }
 
-fn subtract_pid_range(
+fn subtract_owner_range(
     list: Vec<AdvisoryByteLock>,
-    pid: u32,
+    owner: LockOwner,
     cut_start: u64,
     cut_end: u64,
 ) -> Vec<AdvisoryByteLock> {
     let mut out = Vec::with_capacity(list.len() + 1);
     for mut rec in list {
-        if rec.owner_pid != pid || !ranges_overlap(rec.start, rec.end, cut_start, cut_end) {
+        if rec.owner != owner || !ranges_overlap(rec.start, rec.end, cut_start, cut_end) {
             out.push(rec);
             continue;
         }
@@ -97,15 +113,15 @@ fn subtract_pid_range(
     out
 }
 
-fn coalesce_pid_locks(mut list: Vec<AdvisoryByteLock>) -> Vec<AdvisoryByteLock> {
-    list.sort_by_key(|r| (r.owner_pid, r.start, r.end));
+fn coalesce_owner_locks(mut list: Vec<AdvisoryByteLock>) -> Vec<AdvisoryByteLock> {
+    list.sort_by_key(|r| (r.owner, r.start, r.end));
     let mut merged: Vec<AdvisoryByteLock> = Vec::with_capacity(list.len());
     for mut rec in list {
         rec.holders.retain(|w| w.strong_count() > 0);
         if let Some(prev) = merged.last_mut() {
             let adjacent_or_overlapping =
                 prev.end == u64::MAX || prev.end.saturating_add(1) >= rec.start;
-            if prev.owner_pid == rec.owner_pid
+            if prev.owner == rec.owner
                 && prev.l_type == rec.l_type
                 && adjacent_or_overlapping
             {
@@ -154,10 +170,28 @@ fn handle_fcntl_advisory_lock(
     let l_len = i64::from_le_bytes([
         raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
     ]);
+    let l_pid_in = i32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
     let l_type = i16::from_le_bytes([raw[20], raw[21]]);
     let l_whence = i16::from_le_bytes([raw[22], raw[23]]);
 
-    if cmd == F_GETLK_DARWIN {
+    let is_ofd = matches!(
+        cmd,
+        F_OFD_SETLK_DARWIN
+            | F_OFD_SETLKW_DARWIN
+            | F_OFD_GETLK_DARWIN
+            | F_OFD_SETLKWTIMEOUT_DARWIN
+            | F_OFD_GETLKPID_DARWIN
+    );
+    let is_getlkpid = matches!(cmd, F_GETLKPID_DARWIN | F_OFD_GETLKPID_DARWIN);
+    let is_getlk = matches!(cmd, F_GETLK_DARWIN | F_OFD_GETLK_DARWIN) || is_getlkpid;
+    let is_timeout = matches!(cmd, F_SETLKWTIMEOUT_DARWIN | F_OFD_SETLKWTIMEOUT_DARWIN);
+    let owner = if is_ofd {
+        LockOwner::Ofd(Arc::as_ptr(&desc.file) as usize)
+    } else {
+        LockOwner::PosixPid(proc.pid)
+    };
+
+    if is_getlk {
         if !matches!(l_type, F_RDLCK_DARWIN | F_WRLCK_DARWIN) {
             return Err(Errno::Einval);
         }
@@ -210,18 +244,28 @@ fn handle_fcntl_advisory_lock(
     };
     let map_key = (vfs_id, target_key);
 
-    if cmd == F_GETLK_DARWIN {
+    if is_getlk {
         let conflict_opt = {
             let mut table = ADVISORY_BYTE_LOCKS.lock();
             let mut found = None;
             if let Some(entries) = table.get_mut(&map_key) {
                 entries.retain(|r| is_advisory_lock_live(&proc.vfs, r));
                 for rec in entries.iter() {
-                    if rec.owner_pid != proc.pid
+                    let owner_matches = if is_getlkpid && l_pid_in > 0 {
+                        rec.owner_pid == l_pid_in as u32
+                    } else {
+                        rec.owner != owner
+                    };
+                    if owner_matches
                         && ranges_overlap(rec.start, rec.end, req_start, req_end)
                         && locks_conflict(rec.l_type, l_type)
                     {
-                        found = Some((rec.start, rec.end, rec.owner_pid, rec.l_type));
+                        let rep_pid = if is_getlkpid || matches!(rec.owner, LockOwner::PosixPid(_)) {
+                            rec.owner_pid as i32
+                        } else {
+                            -1
+                        };
+                        found = Some((rec.start, rec.end, rep_pid, rec.l_type));
                         break;
                     }
                 }
@@ -242,7 +286,7 @@ fn handle_fcntl_advisory_lock(
             };
             out[0..8].copy_from_slice(&(c_start as i64).to_le_bytes());
             out[8..16].copy_from_slice(&c_len.to_le_bytes());
-            out[16..20].copy_from_slice(&(c_pid as i32).to_le_bytes());
+            out[16..20].copy_from_slice(&c_pid.to_le_bytes());
             out[20..22].copy_from_slice(&c_type.to_le_bytes());
             out[22..24].copy_from_slice(&SEEK_SET_I16.to_le_bytes());
         } else {
@@ -261,7 +305,7 @@ fn handle_fcntl_advisory_lock(
     entries.retain(|r| is_advisory_lock_live(&proc.vfs, r));
 
     if l_type == F_UNLCK_DARWIN {
-        let updated = subtract_pid_range(entries, proc.pid, req_start, req_end);
+        let updated = subtract_owner_range(entries, owner, req_start, req_end);
         if !updated.is_empty() {
             table.insert(map_key, updated);
         }
@@ -269,7 +313,7 @@ fn handle_fcntl_advisory_lock(
     }
 
     let has_conflict = entries.iter().any(|rec| {
-        rec.owner_pid != proc.pid
+        rec.owner != owner
             && ranges_overlap(rec.start, rec.end, req_start, req_end)
             && locks_conflict(rec.l_type, l_type)
     });
@@ -277,15 +321,16 @@ fn handle_fcntl_advisory_lock(
         if !entries.is_empty() {
             table.insert(map_key, entries);
         }
-        return Err(if cmd == F_SETLKWTIMEOUT_DARWIN {
+        return Err(if is_timeout {
             Errno::Etimedout
         } else {
             Errno::Eagain
         });
     }
 
-    let mut updated = subtract_pid_range(entries, proc.pid, req_start, req_end);
+    let mut updated = subtract_owner_range(entries, owner, req_start, req_end);
     updated.push(AdvisoryByteLock {
+        owner,
         owner_pid: proc.pid,
         owner_fds: Arc::downgrade(&proc.fds),
         holders: alloc::vec![Arc::downgrade(&desc.file)],
@@ -293,7 +338,7 @@ fn handle_fcntl_advisory_lock(
         end: req_end,
         l_type,
     });
-    let coalesced = coalesce_pid_locks(updated);
+    let coalesced = coalesce_owner_locks(updated);
     if !coalesced.is_empty() {
         table.insert(map_key, coalesced);
     }
@@ -620,7 +665,13 @@ impl XnuSyscallRouter {
                     F_GETLK_DARWIN
                     | F_SETLK_DARWIN
                     | F_SETLKW_DARWIN
-                    | F_SETLKWTIMEOUT_DARWIN => handle_fcntl_advisory_lock(proc, fd, cmd, arg),
+                    | F_SETLKWTIMEOUT_DARWIN
+                    | F_GETLKPID_DARWIN
+                    | F_OFD_SETLK_DARWIN
+                    | F_OFD_SETLKW_DARWIN
+                    | F_OFD_GETLK_DARWIN
+                    | F_OFD_SETLKWTIMEOUT_DARWIN
+                    | F_OFD_GETLKPID_DARWIN => handle_fcntl_advisory_lock(proc, fd, cmd, arg),
                     crate::macos_cli_go_py_consts::F_SETNOSIGPIPE_DARWIN => {
                         let _ = proc.fds.lock().get_fd_flags(fd)?;
                         crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY

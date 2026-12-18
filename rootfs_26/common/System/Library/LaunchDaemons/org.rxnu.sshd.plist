@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>org.rxnu.sshd</string>
+    <key>Program</key><string>/usr/sbin/sshd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/sbin/sshd</string>
+        <string>-D</string>
+        <string>-e</string>
+        <string>-f</string>
+        <string>/private/etc/ssh/sshd_config_rxnu</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>StandardInPath</key><string>/dev/null</string>
+    <key>StandardOutPath</key><string>/private/var/log/sshd.log</string>
+    <key>StandardErrorPath</key><string>/private/var/log/sshd.log</string>
+    <key>WorkingDirectory</key><string>/</string>
+</dict>
+</plist>

@@ -7,7 +7,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_hal::mm::PAGE_SIZE;
@@ -65,6 +65,7 @@ pub struct OsReasonSubsystem {
     terminate_records: AtomicU64,
     truncated_payloads: AtomicU64,
     last_exc_code: AtomicU64,
+    launchd_fast_logout: AtomicBool,
     ring: IrqSpinLock<VecDeque<OsReasonRecord>>,
 }
 
@@ -135,6 +136,7 @@ impl OsReasonSubsystem {
             terminate_records: AtomicU64::new(0),
             truncated_payloads: AtomicU64::new(0),
             last_exc_code: AtomicU64::new(0),
+            launchd_fast_logout: AtomicBool::new(false),
             ring: IrqSpinLock::new(VecDeque::new()),
         }
     }
@@ -167,6 +169,16 @@ impl OsReasonSubsystem {
     #[inline]
     pub fn fault_records(&self) -> u64 {
         self.fault_records.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn mark_launchd_fast_logout(&self) {
+        self.launchd_fast_logout.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_launchd_fast_logout(&self) -> bool {
+        self.launchd_fast_logout.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -421,6 +433,10 @@ impl OsReasonSubsystem {
         if target_pid == 1 {
             return Err(Errno::Eperm);
         }
+        let code = frame.arg2_rdx;
+        if proc.pid == 1 && namespace == OS_REASON_LIBXPC && code == 7 {
+            self.mark_launchd_fast_logout();
+        }
 
         let target_uid = {
             let g = proc.vfs.proc_signals.lock();
@@ -438,7 +454,6 @@ impl OsReasonSubsystem {
 
         proc.vfs.signal_pid(target_pid, SIGKILL)?;
 
-        let code = frame.arg2_rdx;
         let payload_va = frame.arg3_r10;
         let payload_sz = frame.arg4_r8 as u32;
         let reason_str_va = frame.arg5_r9;

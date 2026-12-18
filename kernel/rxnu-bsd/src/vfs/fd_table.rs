@@ -333,6 +333,7 @@ impl FdTable {
                 buf.lock().clear();
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
+                self.vfs.touch_mtime_now(path);
                 let _ = self.vfs.persist_fat32_file_if_mounted(path, &[]);
                 let _ = self.vfs.persist_apfs_rw_file_if_mounted(path, *mode, &[]);
                 if !freshly_created {

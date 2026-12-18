@@ -148,6 +148,7 @@ pub(super) fn apply_sysctl_write_if_any(
         (1, 105) if proc.pid == 1 => SYSCTL_SINGLE_USER_MODE.store(val, Ordering::Release),
         (1, 109) if proc.pid == 1 => SYSCTL_MINIMAL_BOOT.store(val, Ordering::Release),
         (1, 110) if proc.pid == 1 => SYSCTL_INITPROC_SPAWNED.store(val, Ordering::Release),
+        (1, 299) if proc.pid == 1 && val != 0 => proc.vfs.os_reason.mark_launchd_fast_logout(),
         (1, 143) if val == 1 => {
             let _ = rxnu_hal::sync::run_kernel_lock_selftest();
         }
@@ -373,6 +374,12 @@ pub(super) fn evaluate_sysctl_mib(
         }
         (1, 296) => Ok((1i32.to_le_bytes().to_vec(), true)),
         (1, 297) | (1, 298) => Ok((0u64.to_le_bytes().to_vec(), true)),
+        (1, 299) => Ok((
+            i32::from(proc.vfs.os_reason.is_launchd_fast_logout())
+                .to_le_bytes()
+                .to_vec(),
+            true,
+        )),
         (2, 2) => {
             let mut la = [0u8; 24];
             la[0..4].copy_from_slice(&450u32.to_le_bytes());

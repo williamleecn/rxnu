@@ -62,6 +62,29 @@ impl RamFs {
             _ => (None, None),
         };
         drop(g);
+        {
+            let mut m = self.mtime_overrides.lock();
+            let old_prefix = format!("{}/", old_norm);
+            let moved_keys: Vec<String> = m
+                .keys()
+                .filter(|k| k.as_str() == old_norm || k.starts_with(&old_prefix))
+                .cloned()
+                .collect();
+            let dst_prefix = format!("{}/", new_norm);
+            m.retain(|k, _| k.as_str() != new_norm && !k.starts_with(&dst_prefix));
+            for k in moved_keys {
+                if let Some(ts) = m.remove(&k) {
+                    let dst_k = if k == old_norm {
+                        new_norm.clone()
+                    } else {
+                        format!("{}{}", new_norm, &k[old_norm.len()..])
+                    };
+                    m.insert(dst_k, ts);
+                }
+            }
+        }
+        self.touch_parent_mtime_now(&old_norm);
+        self.touch_parent_mtime_now(&new_norm);
         crate::dylib_cache::invalidate_cached_hfs_path(&old_norm);
         crate::dylib_cache::invalidate_cached_hfs_path(&new_norm);
         self.ubc.invalidate_file(&old_norm);
@@ -170,55 +193,63 @@ impl RamFs {
             }
         }
         let ino = fnv1a_ino(&norm);
-        let mtime_sec = self.effective_mtime(&norm, 1_733_529_600);
+        let (mtime_sec, mtime_nsec) = self.effective_mtime_ns(&norm, 1_733_529_600, 0);
         let info = match entry {
             VfsEntry::Directory(_) => VfsStatInfo {
                 mode: 0o040755,
                 ino,
                 size: 0,
                 mtime_sec,
+                mtime_nsec,
             },
             VfsEntry::RegularFile { buf, mode, .. } => VfsStatInfo {
                 mode: *mode,
                 ino,
                 size: buf.lock().len() as u64,
                 mtime_sec,
+                mtime_nsec,
             },
             VfsEntry::StreamingApfsFile { source, mode, .. } => VfsStatInfo {
                 mode: *mode,
                 ino,
                 size: source.file_len(),
                 mtime_sec,
+                mtime_nsec,
             },
             VfsEntry::DiskDevice(disk) => VfsStatInfo {
                 mode: disk.stat_mode(),
                 ino: (0xD150_0000u64) | (disk.rdev() as u64),
                 size: 0,
                 mtime_sec,
+                mtime_nsec,
             },
             VfsEntry::AudioDsp => VfsStatInfo {
                 mode: 0o020666,
                 ino: (0xD150u64 << 32) | 0x0E00_0003,
                 size: 0,
                 mtime_sec,
+                mtime_nsec,
             },
             VfsEntry::DisplayControl => VfsStatInfo {
                 mode: 0o020666,
                 ino: (0xD150u64 << 32) | 0x0F00_0000,
                 size: 0,
                 mtime_sec,
+                mtime_nsec,
             },
             VfsEntry::Symlink { target, .. } => VfsStatInfo {
                 mode: 0o120777,
                 ino,
                 size: target.len() as u64,
                 mtime_sec,
+                mtime_nsec,
             },
             _ => VfsStatInfo {
                 mode: 0o020666,
                 ino,
                 size: 0,
                 mtime_sec,
+                mtime_nsec,
             },
         };
         Ok(info)

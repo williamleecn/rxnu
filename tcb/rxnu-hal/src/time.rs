@@ -466,6 +466,13 @@ pub fn boot_unix_epoch_sec() -> u64 {
 /// Returns hardware CMOS RTC-anchored `(tv_sec, tv_usec)` for BSD `#116 gettimeofday`.
 #[inline]
 pub fn wall_clock_unix_us() -> (i64, i32) {
+    let (sec, nsec) = wall_clock_unix_ns();
+    (sec, (nsec / 1_000) as i32)
+}
+
+/// Returns hardware CMOS RTC-anchored `(tv_sec, tv_nsec)` with nanosecond resolution.
+#[inline]
+pub fn wall_clock_unix_ns() -> (i64, i64) {
     let anchor = CLOCK_ANCHOR_SEQLOCK.read();
     let now = read_tsc();
     let ns = if anchor.tsc_freq_hz != 0 {
@@ -476,8 +483,8 @@ pub fn wall_clock_unix_us() -> (i64, i32) {
     };
     let base = anchor.boot_unix_epoch_sec as i64;
     let sec = base + ((ns / 1_000_000_000) as i64);
-    let usec = ((ns % 1_000_000_000) / 1_000) as i32;
-    (sec, usec)
+    let nsec = (ns % 1_000_000_000) as i64;
+    (sec, nsec)
 }
 
 #[inline]

@@ -111,10 +111,10 @@ impl RamFs {
         let has_valid_ep = !ep.is_empty() && ep.starts_with('/');
         let exe_st = if has_valid_ep {
             self.stat_path_ex(&ep, true).unwrap_or(VfsStatInfo {
-                mode: 0o100755, ino: fnv1a_ino(&ep), size: 65536, mtime_sec: 1_733_529_600,
+                mode: 0o100755, ino: fnv1a_ino(&ep), size: 65536, mtime_sec: 1_733_529_600, mtime_nsec: 0,
             })
         } else {
-            VfsStatInfo { mode: 0o100755, ino: 0, size: 65536, mtime_sec: 1_733_529_600 }
+            VfsStatInfo { mode: 0o100755, ino: 0, size: 65536, mtime_sec: 1_733_529_600, mtime_nsec: 0 }
         };
 
         let (sr_slide, sr_active_global) = {
@@ -234,7 +234,7 @@ impl RamFs {
             } else {
                 let fallback_sz = if is_cache { 0x2D5D_A000 } else { 0x11_7A40 };
                 self.stat_path_ex(vpath, true).unwrap_or(VfsStatInfo {
-                    mode: 0o100755, ino: fnv1a_ino(vpath), size: fallback_sz, mtime_sec: 1_733_529_600,
+                    mode: 0o100755, ino: fnv1a_ino(vpath), size: fallback_sz, mtime_sec: 1_733_529_600, mtime_nsec: 0,
                 })
             };
             let vip = super::encode_vnode_info_path(self, vpath, st.mode, st.ino, 0, 0, st.size, 0);

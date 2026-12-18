@@ -18,7 +18,10 @@ use rxnu_bsd::syscall::proc_info_consts::{
     PROC_DIRTYCONTROL_TRACK, PROC_DIRTY_TRACK, PROC_INFO_CALL_DIRTYCONTROL,
     PROC_INFO_CALL_TERMINATE,
 };
-use rxnu_bsd::syscall::{SyscallStats, XnuSyscallRouter, SYS_PROC_INFO, SYS_REBOOT};
+use rxnu_bsd::os_reason_consts::OS_REASON_LIBXPC;
+use rxnu_bsd::syscall::{
+    SyscallStats, XnuSyscallRouter, RB_HALT, SYS_PROC_INFO, SYS_REBOOT, SYS_TERMINATE_WITH_PAYLOAD,
+};
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::arch::{SyscallAction, SyscallFrame};
 use rxnu_hal::executor::KernelExecutor;
@@ -211,5 +214,30 @@ fn test_headless_configd_sigterm_maps_to_sigkill_and_gui_sys_reboot_is_fenced() 
         let r_reboot =
             router.dispatch(&reboot_cli, &make_bsd_frame(SYS_REBOOT, 0, 0, 0, 0), &mut stats);
         assert!(matches!(r_reboot, SyscallAction::ReturnToUser(0)));
+
+        // Part C: Once PID 1 `/sbin/launchd` commits to an intentional `"Fast logout"` teardown
+        // (`SYS_TERMINATE_WITH_PAYLOAD(ns = OS_REASON_LIBXPC, code = 7)`), GUI `SYS_REBOOT`
+        // (both Restart `0` and Shut Down `RB_HALT`) must proceed cleanly instead of deadlocking!
+        let r_fast_logout = router.dispatch(
+            &launchd,
+            &make_bsd_frame(
+                SYS_TERMINATE_WITH_PAYLOAD,
+                84,
+                OS_REASON_LIBXPC as u64,
+                7,
+                0,
+            ),
+            &mut stats,
+        );
+        assert!(matches!(r_fast_logout, SyscallAction::ReturnToUser(0)));
+        let r_pid1_restart =
+            router.dispatch(&launchd, &make_bsd_frame(SYS_REBOOT, 0, 0, 0, 0), &mut stats);
+        assert!(matches!(r_pid1_restart, SyscallAction::ReturnToUser(0)));
+        let r_pid1_halt = router.dispatch(
+            &launchd,
+            &make_bsd_frame(SYS_REBOOT, RB_HALT as u64, 0, 0, 0),
+            &mut stats,
+        );
+        assert!(matches!(r_pid1_halt, SyscallAction::ReturnToUser(0)));
     }
 }

@@ -24,7 +24,8 @@ impl RamFs {
         let cmn = alp.commonattr;
         let vtype = mode_to_darwin_vtype(u32::from(st.mode));
         let vtag = fstype_to_vtag(mnt.fstype_id);
-        let mtime = st.mtime_sec as i64;
+        let mtime = st.mtime_sec;
+        let mtime_ns = st.mtime_nsec;
         let base_name = explicit_name.unwrap_or_else(|| {
             if full_path == "/" {
                 "/"
@@ -75,19 +76,19 @@ impl RamFs {
             b.push_u32(0, ATTR_CMN_SCRIPT, 0x7E);
         }
         if (cmn & ATTR_CMN_CRTIME) != 0 {
-            b.push_timespec64(0, ATTR_CMN_CRTIME, mtime);
+            b.push_timespec64(0, ATTR_CMN_CRTIME, mtime, mtime_ns);
         }
         if (cmn & ATTR_CMN_MODTIME) != 0 {
-            b.push_timespec64(0, ATTR_CMN_MODTIME, mtime);
+            b.push_timespec64(0, ATTR_CMN_MODTIME, mtime, mtime_ns);
         }
         if (cmn & ATTR_CMN_CHGTIME) != 0 {
-            b.push_timespec64(0, ATTR_CMN_CHGTIME, mtime);
+            b.push_timespec64(0, ATTR_CMN_CHGTIME, mtime, mtime_ns);
         }
         if (cmn & ATTR_CMN_ACCTIME) != 0 {
-            b.push_timespec64(0, ATTR_CMN_ACCTIME, mtime);
+            b.push_timespec64(0, ATTR_CMN_ACCTIME, mtime, mtime_ns);
         }
         if (cmn & ATTR_CMN_BKUPTIME) != 0 {
-            b.push_timespec64(0, ATTR_CMN_BKUPTIME, 0);
+            b.push_timespec64(0, ATTR_CMN_BKUPTIME, 0, 0);
         }
         if (cmn & ATTR_CMN_FNDRINFO) != 0 {
             let mut fi = [0u8; 32];
@@ -143,7 +144,7 @@ impl RamFs {
             b.push_cstring(0, ATTR_CMN_FULLPATH, &p);
         }
         if (cmn & ATTR_CMN_ADDEDTIME) != 0 {
-            b.push_timespec64(0, ATTR_CMN_ADDEDTIME, mtime);
+            b.push_timespec64(0, ATTR_CMN_ADDEDTIME, mtime, mtime_ns);
         }
         if (cmn & ATTR_CMN_DATA_PROTECT_FLAGS) != 0 {
             b.push_u32(0, ATTR_CMN_DATA_PROTECT_FLAGS, 0);
@@ -328,7 +329,11 @@ impl RamFs {
                 if (cmn & ATTR_CMN_SCRIPT) != 0 { off = off.saturating_add(4); }
                 if (cmn & ATTR_CMN_CRTIME) != 0 { off = off.saturating_add(16); }
                 if (cmn & ATTR_CMN_MODTIME) != 0 {
-                    if off + 8 <= buf.len() {
+                    if off + 16 <= buf.len() {
+                        let sec = i64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+                        let nsec = i64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
+                        let _ = self.set_path_mtime_ns(norm_path, sec, nsec, follow);
+                    } else if off + 8 <= buf.len() {
                         let sec = i64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
                         let _ = self.set_path_mtime(norm_path, sec, follow);
                     }
@@ -425,6 +430,7 @@ impl FdTable {
                     ino: fnv1a_ino(&child_path),
                     size: sz,
                     mtime_sec: 1_733_529_600,
+                    mtime_nsec: 0,
                 }
             });
             let remaining = cap.saturating_sub(out.len());

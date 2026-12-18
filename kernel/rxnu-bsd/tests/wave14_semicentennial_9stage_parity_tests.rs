@@ -507,7 +507,7 @@ fn test_m250_dylib_cache_immutable_paths_and_sysctl_proc_translated_parity() {
     }
 
     let vol_key = 0x5731_345F_4846_53usize;
-    insert_cached_hfs_stat(vol_key, install_assistant, VfsStatInfo { mode: 0o100755, ino: 0x14_0250, size: 196_608, mtime_sec: 1_735_000_000 });
+    insert_cached_hfs_stat(vol_key, install_assistant, VfsStatInfo { mode: 0o100755, ino: 0x14_0250, size: 196_608, mtime_sec: 1_735_000_000, mtime_nsec: 0 });
     assert_eq!(lookup_cached_hfs_stat(vol_key, install_assistant).map(|s| s.ino), Some(0x14_0250));
     let missing_plug = "/Install macOS Sequoia.app/Contents/PlugIns/NonExistent.bundle";
     insert_cached_hfs_negative_path(vol_key, missing_plug);

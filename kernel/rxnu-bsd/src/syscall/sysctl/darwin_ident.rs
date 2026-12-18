@@ -172,10 +172,15 @@ pub(in crate::syscall) fn encode_darwin_stat64_info(
         b[24..28].copy_from_slice(&rdev.to_le_bytes());
     }
     let sec: i64 = info.mtime_sec;
+    let nsec: i64 = info.mtime_nsec.clamp(0, 999_999_999);
     b[32..40].copy_from_slice(&sec.to_le_bytes());
+    b[40..48].copy_from_slice(&nsec.to_le_bytes());
     b[48..56].copy_from_slice(&sec.to_le_bytes());
+    b[56..64].copy_from_slice(&nsec.to_le_bytes());
     b[64..72].copy_from_slice(&sec.to_le_bytes());
+    b[72..80].copy_from_slice(&nsec.to_le_bytes());
     b[80..88].copy_from_slice(&sec.to_le_bytes());
+    b[88..96].copy_from_slice(&nsec.to_le_bytes());
     b[96..104].copy_from_slice(&(info.size as i64).to_le_bytes());
     let blocks = ((info.size + 511) / 512) as i64;
     b[104..112].copy_from_slice(&blocks.to_le_bytes());
@@ -256,12 +261,12 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         "kern.netboot"
         | "kern.roots_installed"
         | "kern.serverperfmode"
-        | "kern.willshutdown"
         | "kern.willuserspacereboot"
         | "kern.darkboot"
         | "kern.system_version_compat"
         | "vm.memory_pressure"
         | "vm.shared_region_pivot" => Some(&[1, 104]),
+        "kern.willshutdown" => Some(&[1, 299]),
         "kern.memorystatus_vm_pressure_level" => Some(&[1, 296]),
         "net.inet.ip.forwarding" => Some(&[4, 2, 0, 1]),
         "net.inet.raw.pcblist_n" | "net.inet.raw.pcblist64" | "net.inet.raw.pcblist" => {

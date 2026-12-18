@@ -258,6 +258,11 @@ _Static_assert(__builtin_offsetof(struct darwin_vm_statistics64, compressor_page
 _Static_assert(__builtin_offsetof(struct darwin_vm_statistics64, external_page_count) == 136, "external_page_count offset");
 _Static_assert(__builtin_offsetof(struct darwin_vm_statistics64, internal_page_count) == 140, "internal_page_count offset");
 
+/* 64-slot keepalive ring for com.apple.InstallerProgress peer connections
+ * (keeps libIASUnifiedProgress NSXPCConnection live past T+60s _fireReleaseTimer:) */
+static xpc_connection_t g_installer_peers[64];
+static unsigned int g_installer_ring_pos = 0;
+
 /* Scratch buffer for KERN_PROCARGS2 (accessed strictly on com.apple.sysmond.serial) */
 static char g_procargs_buf[262144];
 
@@ -707,6 +712,28 @@ int main(void) {
             }
         });
         xpc_connection_resume(sysmon_listener);
+    }
+
+    xpc_connection_t ip_listener = xpc_connection_create_mach_service(
+        "com.apple.InstallerProgress", q, XPC_CONNECTION_MACH_SERVICE_LISTENER
+    );
+    if (ip_listener) {
+        xpc_connection_set_event_handler(ip_listener, ^(xpc_object_t ev) {
+            if (xpc_get_type(ev) == XPC_TYPE_CONNECTION) {
+                xpc_connection_t peer = (xpc_connection_t)ev;
+                unsigned int slot = g_installer_ring_pos++ & 63U;
+                if (g_installer_peers[slot]) {
+                    xpc_release(g_installer_peers[slot]);
+                }
+                g_installer_peers[slot] = (xpc_connection_t)xpc_retain(peer);
+                xpc_connection_set_target_queue(peer, q);
+                xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
+                    (void)msg;
+                });
+                xpc_connection_resume(peer);
+            }
+        });
+        xpc_connection_resume(ip_listener);
     }
     dispatch_main();
 }
