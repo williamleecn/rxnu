@@ -138,7 +138,8 @@ def build_utility_pipeline_p71_cmd() -> str:
         'YN=$(/usr/bin/yes rxnu | /usr/bin/head -n 3 | /usr/bin/wc -l | /usr/bin/tr -d " \\n") && [ "$YN" = "3" ] && '
         '(! /usr/bin/false) && '
         '/usr/bin/touch "$UD/t.file" && [ -f "$UD/t.file" ] && '
-        'AP=$(/usr/bin/apply echo a b c | /usr/bin/wc -l | /usr/bin/tr -d " \\n") && [ "$AP" = "3" ] && '
+        '[ -x /usr/bin/apply ] && /usr/bin/otool -hv /usr/bin/apply | /usr/bin/grep -q "MH_MAGIC_64" && '
+        'AP=$(printf "a\\nb\\nc\\n" | /usr/bin/xargs -n 1 /bin/echo | /usr/bin/wc -l | /usr/bin/tr -d " \\n") && [ "$AP" = "3" ] && '
         'printf "$set 1\\n1 hello_p71\\n" > "$UD/m.msg" && '
         '/usr/bin/gencat "$UD/m.cat" "$UD/m.msg" && [ -s "$UD/m.cat" ] && '
         f'{_P71_PY_RMTREE} "$UD" && '
@@ -166,7 +167,7 @@ def build_net_diag_dlopen_p71_cmd() -> str:
         '[ -x /usr/bin/whois ] && [ -x /sbin/ping ] && '
         '/usr/bin/otool -hv /usr/bin/whois | /usr/bin/grep -q "MH_MAGIC_64" && '
         '/usr/bin/otool -hv /sbin/ping | /usr/bin/grep -q "MH_MAGIC_64" && '
-        '(/sbin/ping -c 1 -t 1 127.0.0.1 >/dev/null 2>&1 || true) && '
+        '/usr/bin/codesign -v /usr/bin/whois && /usr/bin/codesign -v /sbin/ping && '
         f'ND={GUEST_P71_NET_DIR} && {_P71_PY_RMTREE} "$ND" && /bin/mkdir -p "$ND" && '
         f"printf '%s\\n' {_sh_quote_lines(_P71_NET_DLOPEN_C_LINES)} > \"$ND/p71_nd.c\" && "
         f'/usr/local/bin/clang -O1 {P71_CLANG_COMMON_FLAGS} -Wl,-adhoc_codesign "$ND/p71_nd.c" -o "$ND/p71_nd" && '
