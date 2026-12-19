@@ -4,6 +4,19 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LXVII (`v66.0.0` GA, Milestones `M331–M335`) — 66th Major Release: 42-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 96/96 Darwin 25 CLIs & `< 400`-Line Modularity
+
+- **`M331` — Darwin 25 BSD Process-Group, Session, Interval Timer & Credential Integrity Hardening (`timer_cred_pgrp_p67.rs`)**:
+  - Hardened `SYS_GETITIMER (86)`, `SYS_SETITIMER (83)`, `SYS_GETPGRP (81)`, `SYS_SETPGID (82)`, `SYS_GETPGID (151)`, `SYS_GETSID (310)`, `SYS_SETSID (147)`, `SYS_ISSETUGID (327)`, `SYS_GETGROUPS (79)`, and `SYS_SETGROUPS (80)` (`struct itimerval` 32 B validation, `EINVAL`/`ESRCH`/`EPERM` invariants).
+- **`M332` — Darwin 25 `CTL_KERN` `[1, 313..=318]` POSIX/IPC Introspection Sysctl Expansion (`kern_introspect_p67.rs`)**:
+  - Added `kern.posix1version=200112`, `kern.job_control=1`, `kern.coredump=1`, `kern.sugid_coredump=0`, `kern.ipc.somaxconn=128`, and `kern.ipc.nmbclusters=32768`.
+- **`M333` — Tahoe `42`-Stage Complete Aqua Desktop Suite (`Stage 40` `Assistive Control.app`, `Stage 41` `VoiceOver.app`, `Stage 42` `Terminal.app`)**:
+  - Extended `verify_macos26_gui.py --stages 42` with `Assistive Control.app` (mode `20`, `LSBackgroundOnly`, zero whiteout) and `VoiceOver.app` (mode `21`, `RXNUOVL1` whiteout unmasked via `/bin/mkdir -p`, `AppKit` `dlopen` + `atexit` run loop), driving `WindowServer` (`CompositorSW`, `gui/0`) through `Terminal.app`.
+- **`M334` — Universal `< 400`-Line (`<= 399` Lines) Modularity & Hygiene Gate**:
+  - Maintained `<= 399` lines across all workspace Rust source files and `scripts/**/*.py` (`1952` host tests; `0-ctl` `rxnu-kernel` `8,996,072` B, SHA-256 `fc9bb4e1578f2a8bc8bc6f9b1eca7cf5f3d2085467a9e11fc992b90072ef5919`).
+- **`M335` — Darwin 25 `96/96` Native + Toolchain CLI Matrix (`#91..#96`) & `v66.0.0` GA**:
+  - Added CLI workloads `#91..#96`: `timer_cred_pgrp_p67`, `sysctl_kern_p67`, `sort_comm_paste_join_p67`, `fold_nl_rev_split_p67`, `screenreader_ax_dlopen_p67`, `phase67_v66_lt400_tahoe_96cli_audit`.
+
 ## Phase LXVI (`v65.0.0` GA, Milestones `M326–M330`) — 65th Major Release: 40-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 90/90 Darwin 25 CLIs & `< 400`-Line Modularity
 
 - **`M326` — Darwin 25 Resource Limit, Priority & Exited-Child Rusage Hardening (`rlimit_rusage_p66.rs`)**:
