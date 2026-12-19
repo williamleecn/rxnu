@@ -58,10 +58,13 @@ impl XnuSyscallRouter {
                 SYS_BIND => net_shutdown::handle_sys_bind(proc, frame),
                 SYS_SETSOCKOPT => net_shutdown::handle_sys_setsockopt(proc, frame),
                 SYS_GETSOCKOPT => net_shutdown::handle_sys_getsockopt(proc, frame),
-                SYS_GETSOCKNAME | SYS_GETPEERNAME => {
+                SYS_GETSOCKNAME => {
                     net_shutdown::handle_sys_getsock_or_peer_name(proc, num, frame)
                 }
-                SYS_LISTEN => net_shutdown::handle_sys_listen(proc, frame),
+                SYS_GETPEERNAME => {
+                    super::mem_fs_sock_p68::handle_sys_getpeername_p68(proc, frame)
+                }
+                SYS_LISTEN => super::mem_fs_sock_p68::handle_sys_listen_p68(proc, frame),
                 SYS_ACCEPT | SYS_ACCEPT_NOCANCEL => net_shutdown::handle_sys_accept(proc, frame),
 
                 SYS_CONNECT | SYS_CONNECT_NOCANCEL => {

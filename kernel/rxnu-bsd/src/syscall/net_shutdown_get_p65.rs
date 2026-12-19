@@ -127,21 +127,6 @@ pub(crate) fn handle_sys_getsock_or_peer_name(
     Ok(0)
 }
 
-pub(crate) fn handle_sys_listen(proc: &Arc<BsdProcess>, frame: &SyscallFrame) -> BsdResult<i64> {
-    let fd = frame.arg0_rdi as i32;
-    let vid_opt = proc.fds.lock().get_vsock_id(fd);
-    if let Some(vid) = vid_opt {
-        proc.vfs.vsock.listen(vid, frame.arg1_rsi as i32)?;
-        return Ok(0);
-    }
-    let sid = proc.fds.lock().get_socket_id(fd)?;
-    proc.vfs
-        .net_stack
-        .listen(sid)
-        .map_err(Errno::from_net_error)?;
-    Ok(0)
-}
-
 /// Handles Darwin BSD `#134 shutdown(int s, int how)`:
 /// passes `how = frame.arg1_rsi as i32` (`SHUT_RD = 0`, `SHUT_WR = 1`, `SHUT_RDWR = 2`, returning
 /// `EINVAL` on invalid `how`) to `net_stack.shutdown_how(sid, how)` and wakes blocked `poll`/`select`/`kqueue` waiters.

@@ -73,35 +73,14 @@ impl XnuSyscallRouter {
             }
 
             SYS_MPROTECT => {
-                let addr = frame.arg0_rdi;
-                let len = frame.arg1_rsi;
-                if len == 0 {
-                    return Ok(0);
-                }
-                let start = addr & !0xFFFu64;
-                let end = (addr.saturating_add(len).saturating_add(0xFFF)) & !0xFFFu64;
-                proc.task
-                    .vm
-                    .lock()
-                    .mprotect_region_raw(
-                        start,
-                        (end - start) as usize,
-                        (frame.arg2_rdx as i32) & 0x07,
-                    )
-                    .map_err(Errno::from_kern_return)?;
-                Ok(0)
+                crate::syscall::mem_fs_sock_p68::handle_sys_mprotect_p68(proc, frame)
             }
-
-            SYS_MADVISE => proc
-                .vfs
-                .phase22
-                .vm_madvise_mincore
-                .handle_sys_madvise(proc, frame),
-            SYS_MINCORE => proc
-                .vfs
-                .phase22
-                .vm_madvise_mincore
-                .handle_sys_mincore(proc, frame),
+            SYS_MADVISE => {
+                crate::syscall::mem_fs_sock_p68::handle_sys_madvise_p68(proc, frame)
+            }
+            SYS_MINCORE => {
+                crate::syscall::mem_fs_sock_p68::handle_sys_mincore_p68(proc, frame)
+            }
             SYS_MLOCK => proc
                 .vfs
                 .phase22
@@ -122,25 +101,10 @@ impl XnuSyscallRouter {
             }
 
             SYS_FTRUNCATE => {
-                proc.fds
-                    .lock()
-                    .ftruncate(frame.arg0_rdi as i32, frame.arg1_rsi as usize)?;
-                Ok(0)
+                crate::syscall::mem_fs_sock_p68::handle_sys_ftruncate_p68(proc, frame)
             }
             SYS_TRUNCATE => {
-                let raw_path = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_cstring(frame.arg0_rdi, 1024)
-                    .map_err(Errno::from_kern_return)?;
-                let cwd = proc.cwd.lock().clone();
-                let path = resolve_cwd_path(&cwd, &raw_path)?;
-                let fd = proc.fds.lock().open(&path, 0x0002)?;
-                let res = proc.fds.lock().ftruncate(fd, frame.arg1_rsi as usize);
-                let _ = proc.fds.lock().close(fd);
-                res?;
-                Ok(0)
+                crate::syscall::mem_fs_sock_p68::handle_sys_truncate_p68(proc, frame)
             }
 
             SYS_PREAD | SYS_PREAD_NOCANCEL => {

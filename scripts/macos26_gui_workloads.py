@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 96-CLI Matrix & Terminal Proof Builders.
+"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 102-CLI Matrix & Terminal Proof Builders.
 
 Encapsulates the 90-tool Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` developer workload commands
 (`PROFILING_90_SPECS`, preserving `84/78/72/66/60/54/48/42/35/25/20/14/8/0` profiles), dual-stack IPv4 `127.0.0.1:18080` +
@@ -83,6 +83,11 @@ from macos26_gui_p67_workloads import (  # noqa: E402,F401
     FOLD_NL_REV_SPLIT_P67_CMD, P67_DARWIN25_CLI_SENTINELS, P67_VERIFIED_KEYS,
     PHASE67_V66_LT400_TAHOE_96CLI_AUDIT_CMD, PROFILING_P67_6_SPECS, SCREENREADER_AX_DLOPEN_P67_CMD,
     SORT_COMM_PASTE_JOIN_P67_CMD, SYSCTL_KERN_P67_CMD, TIMER_CRED_PGRP_P67_CMD,
+)
+from macos26_gui_p68_workloads import (  # noqa: E402,F401
+    COL_COLRM_COLUMN_LAM_RS_P68_CMD, EXPAND_UNEXPAND_FMT_PR_P68_CMD, IM_INPUTMETHOD_DLOPEN_P68_CMD,
+    MEM_FS_SOCK_P68_CMD, P68_DARWIN25_CLI_SENTINELS, P68_VERIFIED_KEYS,
+    PHASE68_V67_LT400_TAHOE_102CLI_AUDIT_CMD, PROFILING_P68_6_SPECS, SYSCTL_KERN_P68_CMD,
 )
 
 EXPECTED_PRODUCT_VERSION, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE = "26.7.3", "25G342", "25.6.0"
@@ -257,6 +262,7 @@ PROFILING_78_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_72_SPECS, *PROFILI
 PROFILING_84_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_78_SPECS, *PROFILING_P65_6_SPECS)
 PROFILING_90_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_84_SPECS, *PROFILING_P66_6_SPECS)
 PROFILING_96_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_90_SPECS, *PROFILING_P67_6_SPECS)
+PROFILING_102_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_96_SPECS, *PROFILING_P68_6_SPECS)
 PROFILING_14_SPECS, PROFILING_8_SPECS = PROFILING_20_SPECS[:14], PROFILING_20_SPECS[:8]
 
 
@@ -279,15 +285,15 @@ def b64_printf_stream_cmd(b64: str, width: int = 384) -> str:
 def resolve_cli_specs(cli_count: int) -> tuple[tuple[str, str], ...]:
     if cli_count <= 0:
         return ()
-    if cli_count >= 96:
-        return PROFILING_96_SPECS
+    if cli_count >= 102:
+        return PROFILING_102_SPECS
     return {
         8: PROFILING_8_SPECS, 14: PROFILING_14_SPECS, 20: PROFILING_20_SPECS,
         25: PROFILING_25_SPECS, 35: PROFILING_35_SPECS, 42: PROFILING_42_SPECS,
         48: PROFILING_48_SPECS, 54: PROFILING_54_SPECS, 60: PROFILING_60_SPECS,
         66: PROFILING_66_SPECS, 72: PROFILING_72_SPECS, 78: PROFILING_78_SPECS,
-        84: PROFILING_84_SPECS, 90: PROFILING_90_SPECS,
-    }.get(cli_count, PROFILING_96_SPECS if cli_count > 90 else PROFILING_90_SPECS)
+        84: PROFILING_84_SPECS, 90: PROFILING_90_SPECS, 96: PROFILING_96_SPECS,
+    }.get(cli_count, PROFILING_102_SPECS if cli_count > 96 else PROFILING_96_SPECS)
 
 
 def build_terminal_zsh_script_cmd(cli_count: int) -> str:

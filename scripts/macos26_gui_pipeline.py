@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Phase LXVII (`v66.0.0` GA) 42-Stage macOS 26.7.3 Tahoe (`25G342`) Pipeline Dispatcher.
+"""Phase LXVIII (`v67.0.0` GA) 44-Stage macOS 26.7.3 Tahoe (`25G342`) Pipeline Dispatcher.
 
 Encapsulates Stage 1 (`Language Chooser.app`), Stage 2 (`Recovery Springboard.app`), tier mode resolution,
-and the 17-tier `{42,40,38,36,34,32,30,28,26,24,22,20,16,14,12,10,5}` Aqua stage orchestrator under `< 400` lines.
+and the 18-tier `{44,42,40,38,36,34,32,30,28,26,24,22,20,16,14,12,10,5}` Aqua stage orchestrator under `< 400` lines.
 """
 
 from __future__ import annotations
@@ -31,8 +31,9 @@ from macos26_gui_p63_stages import run_stage32_installer_progress, run_stage33_a
 from macos26_gui_p64_stages import run_stage34_filesystem_ui_agent, run_stage35_dwell_control  # noqa: E402
 from macos26_gui_p65_stages import run_stage36_power_chime, run_stage37_loginwindow_lite  # noqa: E402
 from macos26_gui_p66_stages import run_stage38_keyboard_access_agent, run_stage39_btm_agent  # noqa: E402
-from macos26_gui_p67_stages import (  # noqa: E402
-    STAGE_META_KEYS, TERMINAL_SUMMARY_KEYS, run_stage40_assistive_control, run_stage41_voiceover,
+from macos26_gui_p67_stages import run_stage40_assistive_control, run_stage41_voiceover  # noqa: E402
+from macos26_gui_p68_stages import (  # noqa: E402
+    STAGE_META_KEYS, TERMINAL_SUMMARY_KEYS, run_stage42_japanese_im_romaji, run_stage43_korean_im,
 )
 from macos26_gui_stages import (  # noqa: E402
     run_stage3_tahoe_recovery_log, run_stage4_disk_utility, run_stage5_web_browser, run_stage6_time_machine,
@@ -136,8 +137,8 @@ def _resolve_pipeline_mode(stages_n: int) -> tuple[str, int]:
         22: ("phase58_tahoe22", 42), 24: ("phase58_tahoe24", 42), 26: ("phase59_tahoe26", 48),
         28: ("phase60_tahoe28", 54), 30: ("phase61_tahoe30", 60), 32: ("phase62_tahoe32", 66),
         34: ("phase63_tahoe34", 72), 36: ("phase64_tahoe36", 78), 38: ("phase65_tahoe38", 84),
-        40: ("phase66_tahoe40", 90), 42: ("phase67_tahoe42", 96),
-    }.get(stages_n, ("phase67_tahoe42", 96))
+        40: ("phase66_tahoe40", 90), 42: ("phase67_tahoe42", 96), 44: ("phase68_tahoe44", 102),
+    }.get(stages_n, ("phase68_tahoe44", 102))
 
 
 def _record_terminal_summary(summary: dict[str, Any], key: str, t_rec: dict[str, Any]) -> None:
@@ -232,6 +233,7 @@ def _execute_tahoe_stages(ctx: PipelineContext, stages_n: int, launch_mode: str,
         (38, 84, (("stage36_power_chime", run_stage36_power_chime), ("stage37_loginwindow_lite", run_stage37_loginwindow_lite))),
         (40, 90, (("stage38_keyboard_access_agent", run_stage38_keyboard_access_agent), ("stage39_btm_agent", run_stage39_btm_agent))),
         (42, 96, (("stage40_assistive_control", run_stage40_assistive_control), ("stage41_voiceover", run_stage41_voiceover))),
+        (44, 102, (("stage42_japanese_im_romaji", run_stage42_japanese_im_romaji), ("stage43_korean_im", run_stage43_korean_im))),
     )
     for tier_n, tier_clis, group in tier_groups:
         for key, stage_fn in group:
@@ -239,7 +241,7 @@ def _execute_tahoe_stages(ctx: PipelineContext, stages_n: int, launch_mode: str,
             _record_stage(summary, key, rec)
         if stages_n == tier_n:
             return finish_terminal(f"stage{tier_n}_terminal", tier_clis)
-    finish_terminal("stage42_terminal", 96)
+    finish_terminal("stage44_terminal", 102)
 
 
 __all__ = [

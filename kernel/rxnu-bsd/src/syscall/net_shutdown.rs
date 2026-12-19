@@ -47,6 +47,7 @@ pub(super) fn handle_sys_socketpair(
     proc: &Arc<BsdProcess>,
     frame: &SyscallFrame,
 ) -> BsdResult<i64> {
+    crate::syscall::mem_fs_sock_p68::validate_socketpair_args_p68(frame)?;
     let domain = frame.arg0_rdi as u8;
     let sock_type = frame.arg1_rsi as i32;
     let sv_va = frame.arg3_r10;
@@ -92,10 +93,7 @@ pub(super) fn handle_sys_bind(
 ) -> BsdResult<i64> {
     let fd = frame.arg0_rdi as i32;
     let addr_va = frame.arg1_rsi;
-    let addr_len = (frame.arg2_rdx as usize).min(128);
-    if addr_len < 4 {
-        return Err(Errno::Einval);
-    }
+    let addr_len = crate::syscall::mem_fs_sock_p68::validate_bind_args_p68(frame)?;
     let vid_opt = proc.fds.lock().get_vsock_id(fd);
     if let Some(vid) = vid_opt {
         let raw = proc
@@ -274,4 +272,4 @@ pub(super) fn handle_sys_setsockopt(
 
 #[path = "net_shutdown_get_p65.rs"]
 mod net_shutdown_get_p65;
-pub(crate) use self::net_shutdown_get_p65::{handle_sys_getsockopt, handle_sys_getsock_or_peer_name, handle_sys_listen, handle_sys_shutdown};
+pub(crate) use self::net_shutdown_get_p65::{handle_sys_getsockopt, handle_sys_getsock_or_peer_name, handle_sys_shutdown};

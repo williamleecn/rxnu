@@ -272,7 +272,7 @@ fn p66_sysctl_tree_transition_from_312_to_vm_2_2() {
 #[test]
 fn p66_sysctl_unknown_kern_313_returns_enoent() {
     let mut env = TestEnv::new(613);
-    let mib_bytes: Vec<u8> = [1i32, 319].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mib_bytes: Vec<u8> = [1i32, 9999].iter().flat_map(|v| v.to_le_bytes()).collect();
     env.wr(0x400, &mib_bytes);
     env.wr(0x500, &4usize.to_le_bytes());
     let err = env.err(SYS_SYSCTL, env.va + 0x400, 2, env.va + 0x600, env.va + 0x500, 0, 0);

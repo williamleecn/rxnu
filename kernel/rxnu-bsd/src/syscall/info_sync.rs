@@ -72,7 +72,7 @@ impl XnuSyscallRouter {
             SYS_GETLOGIN | SYS_SETLOGIN => {
                 proc.vfs.bsm_audit.handle_kauth_cred_syscall(proc, num, frame)
             }
-            SYS_UMASK => Ok(proc.swap_umask(frame.arg0_rdi as u16) as i64),
+            SYS_UMASK => super::mem_fs_sock_p68::handle_sys_umask_p68(proc, frame),
             SYS_UMASK_EXTENDED => {
                 proc.vfs.phase21.kauth_acl_ext.handle_sys_umask_extended(proc, frame)
             }
@@ -113,33 +113,7 @@ impl XnuSyscallRouter {
             SYS_SETITIMER => super::timer_cred_pgrp_p67::handle_sys_setitimer_p67(proc, frame),
             SYS_GETITIMER => super::timer_cred_pgrp_p67::handle_sys_getitimer_p67(proc, frame),
 
-            SYS_GETTIMEOFDAY => {
-                let tv_va = frame.arg0_rdi;
-                let mach_time_va = frame.arg2_rdx;
-                let (sec, usec) = rxnu_hal::time::wall_clock_unix_us();
-                let mach_abs = monotonic_ns().max(1);
-                if tv_va != 0 {
-                    let mut out = [0u8; 16];
-                    out[0..8].copy_from_slice(&sec.to_le_bytes());
-                    out[8..12].copy_from_slice(&usec.to_le_bytes());
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(tv_va, &out)
-                        .map_err(Errno::from_kern_return)?;
-                }
-                if frame.arg1_rsi != 0 {
-                    let _ = proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &[0u8; 8]);
-                }
-                if mach_time_va != 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(mach_time_va, &mach_abs.to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(0)
-            }
+            SYS_GETTIMEOFDAY => super::mem_fs_sock_p68::handle_sys_gettimeofday_p68(proc, frame),
             SYS_NTP_GETTIME => {
                 if frame.arg0_rdi != 0 {
                     let _ = proc.task.vm.lock().write_user_bytes(frame.arg0_rdi, &[0u8; 72]);

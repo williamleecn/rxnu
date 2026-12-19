@@ -70,6 +70,7 @@ mod info_sync;
 mod kq_sig;
 mod launchd_bsd;
 mod mach_traps;
+pub mod mem_fs_sock_p68;
 mod net_ioctl;
 mod net_kq;
 pub mod rlimit_rusage_p66;

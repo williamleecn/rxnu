@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freestanding ObjC Runtime Shim (`libcdis20_23_shim.dylib`, `g_rxnu_mode` `1..21`) & X.509 DER Fixtures.
+"""Freestanding ObjC Runtime Shim (`libcdis20_23_shim.dylib`, `g_rxnu_mode` `1..23`) & X.509 DER Fixtures.
 
 Modularized under `< 400` lines (`Phase LXV` / `M323`), supporting:
   - `g_rxnu_mode = 1..13`: Stages 20..33 (`Boot Recovery Assistant.app` .. `AppSSOAgent.app`)
@@ -11,6 +11,8 @@ Modularized under `< 400` lines (`Phase LXV` / `M323`), supporting:
   - `g_rxnu_mode = 19`: `BackgroundTaskManagementAgent.app` (`560x324` Aqua Background Task Management Agent, Stage 39)
   - `g_rxnu_mode = 20`: `Assistive Control.app` (`560x324` Aqua Assistive Control, Stage 40)
   - `g_rxnu_mode = 21`: `VoiceOver.app` (`dlopen` `AppKit` + `atexit` `560x324` Aqua VoiceOver, Stage 41)
+  - `g_rxnu_mode = 22`: `JapaneseIM-RomajiTyping.app` (`IMKServer` guard + `atexit` `560x324` Aqua, Stage 42)
+  - `g_rxnu_mode = 23`: `KoreanIM.app` (`IMKServer` guard + `atexit` `560x324` Aqua, Stage 43)
 """
 
 from __future__ import annotations
@@ -51,11 +53,8 @@ from macos26_gui_p66_shim_src import (  # noqa: E402
     P66_SHIM_HELPERS_C_LINES,
     P66_SHIM_INIT_C_LINES,
 )
-from macos26_gui_p67_shim_src import (  # noqa: E402
-    P67_SHIM_GLOBALS_C_LINES,
-    P67_SHIM_HELPERS_C_LINES,
-    P67_SHIM_INIT_C_LINES,
-)
+from macos26_gui_p67_shim_src import P67_SHIM_GLOBALS_C_LINES, P67_SHIM_HELPERS_C_LINES, P67_SHIM_INIT_C_LINES  # noqa: E402
+from macos26_gui_p68_shim_src import P68_SHIM_GLOBALS_C_LINES, P68_SHIM_HELPERS_C_LINES, P68_SHIM_INIT_C_LINES  # noqa: E402
 
 EAPTLSTRUST_SERVER_CN = "rxnu-tahoe-radius.local"
 EAPTLSTRUST_CALLER_LABEL = "Verify Certificate — RXNU Tahoe 802.1X Enterprise TLS (en0)"
@@ -117,6 +116,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     *P65_SHIM_GLOBALS_C_LINES,
     *P66_SHIM_GLOBALS_C_LINES,
     *P67_SHIM_GLOBALS_C_LINES,
+    *P68_SHIM_GLOBALS_C_LINES,
     'static id rxnu_nsstr(const char *s){Class c=objc_getClass("NSString");'
     'return (c&&s)?((id(*)(id,SEL,const char*))objc_msgSend)((id)c,sel_registerName("stringWithUTF8String:"),s):(id)0;}',
     'static id rxnu_new_dict(void){Class c=objc_getClass("NSMutableDictionary");'
@@ -134,7 +134,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "struct objc_super sup={s,sup_cls};return ((id(*)(struct objc_super*,SEL))objc_msgSendSuper)(&sup,c);}",
     "static void rxnu_exit0_action(id s, SEL c){(void)s;(void)c;_exit(0);}",
     "static void rxnu_quit_clean(id app) __attribute__((noreturn));",
-    "static void rxnu_quit_clean(id app){if(app&&g_rxnu_mode>=4&&g_rxnu_mode<=21){"
+    "static void rxnu_quit_clean(id app){if(app&&g_rxnu_mode>=4&&g_rxnu_mode<=23){"
     'SEL st=sel_registerName("terminate:");'
     "if(class_respondsToSelector(object_getClass(app),st))((void(*)(id,SEL,id))objc_msgSend)(app,st,(id)0);}_exit(0);}",
     "static void rxnu_app_send_event(id self, SEL _cmd, id ev){if(ev){"
@@ -211,6 +211,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     *P65_SHIM_HELPERS_C_LINES,
     *P66_SHIM_HELPERS_C_LINES,
     *P67_SHIM_HELPERS_C_LINES,
+    *P68_SHIM_HELPERS_C_LINES,
     "static void rxnu_present_for_mode(id app){"
     "if(g_rxnu_mode==5)rxnu_present_diskimages_sla(app);"
     "else if(g_rxnu_mode==6)rxnu_present_wifi_agent(app);"
@@ -228,7 +229,9 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==18)rxnu_present_keyboard_access_agent(app,(id)0);"
     "else if(g_rxnu_mode==19)rxnu_present_btm_agent(app,(id)0);"
     "else if(g_rxnu_mode==20)rxnu_present_assistive_control(app,(id)0);"
-    "else if(g_rxnu_mode==21)rxnu_present_voiceover(app,(id)0);}",
+    "else if(g_rxnu_mode==21)rxnu_present_voiceover(app,(id)0);"
+    "else if(g_rxnu_mode==22)rxnu_present_japanese_im(app,(id)0);"
+    "else if(g_rxnu_mode==23)rxnu_present_korean_im(app,(id)0);}",
     "static void rxnu_on_did_finish(id self, SEL _cmd, id note){(void)_cmd;(void)note;rxnu_present_for_mode(self);}",
     "static void rxnu_app_finish_launching(id self, SEL _cmd){rxnu_activate_app(self);"
     'if(g_rxnu_mode>=5){Class nc_c=objc_getClass("NSNotificationCenter");if(nc_c){'
@@ -264,6 +267,8 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==19&&(!g_btm_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_btm_agent(app,(id)0);"
     "else if(g_rxnu_mode==20&&(!g_ac_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_assistive_control(app,(id)0);"
     "else if(g_rxnu_mode==21&&(!g_vo_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_voiceover(app,(id)0);"
+    "else if(g_rxnu_mode==22&&(!g_jp_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_japanese_im(app,(id)0);"
+    "else if(g_rxnu_mode==23&&(!g_kr_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_korean_im(app,(id)0);"
     'rxnu_activate_app(app);if(tick<=20){id mw=(id)0;SEL smw=sel_registerName("modalWindow");'
     "if(class_respondsToSelector(object_getClass(app),smw))mw=((id(*)(id,SEL))objc_msgSend)(app,smw);"
     "if(!mw&&g_rxnu_mode==6&&g_wifi_win)mw=g_wifi_win;"
@@ -282,6 +287,8 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(!mw&&g_rxnu_mode==19&&g_btm_win)mw=g_btm_win;"
     "else if(!mw&&g_rxnu_mode==20&&g_ac_win)mw=g_ac_win;"
     "else if(!mw&&g_rxnu_mode==21&&g_vo_win)mw=g_vo_win;"
+    "else if(!mw&&g_rxnu_mode==22&&g_jp_win)mw=g_jp_win;"
+    "else if(!mw&&g_rxnu_mode==23&&g_kr_win)mw=g_kr_win;"
     'if(!mw){id ws=((id(*)(id,SEL))objc_msgSend)(app,sel_registerName("windows"));'
     'if(ws&&((unsigned long(*)(id,SEL))objc_msgSend)(ws,sel_registerName("count"))>0)'
     'mw=((id(*)(id,SEL,unsigned long))objc_msgSend)(ws,sel_registerName("objectAtIndex:"),0UL);}'
@@ -309,7 +316,9 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     'else if(strcmp(pn,"KeyboardAccessAgent")==0){g_rxnu_mode=18;(void)dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",1);}'
     'else if(strcmp(pn,"BackgroundTaskManagementAgent")==0)g_rxnu_mode=19;'
     'else if(strcmp(pn,"Assistive Control")==0)g_rxnu_mode=20;'
-    'else if(strcmp(pn,"VoiceOverStarter")==0){g_rxnu_mode=21;(void)dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",1);}else return;'
+    'else if(strcmp(pn,"VoiceOverStarter")==0){g_rxnu_mode=21;(void)dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",1);}'
+    'else if(strcmp(pn,"JapaneseIM-RomajiTyping")==0)g_rxnu_mode=22;'
+    'else if(strcmp(pn,"KoreanIM")==0)g_rxnu_mode=23;else return;'
     'Class ac=objc_getClass("NSApplication"),ims=(g_rxnu_mode==9)?objc_getClass("IMSwitcherApplication"):(Class)0;'
     'Class ec=ims?ims:ac;if(ec){'
     'Method ms=class_getInstanceMethod(ec,sel_registerName("sendEvent:"));if(ms)g_orig_send_event=method_setImplementation(ms,(IMP)rxnu_app_send_event);}'
@@ -347,6 +356,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     *P65_SHIM_INIT_C_LINES,
     *P66_SHIM_INIT_C_LINES,
     *P67_SHIM_INIT_C_LINES,
+    *P68_SHIM_INIT_C_LINES,
     "g_init_done=1;"
     "pthread_t th;if(pthread_create(&th,(const void*)0,rxnu_focus_thr,(void*)0)==0)pthread_detach(th);}",
 )
