@@ -4,6 +4,19 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LXX (`v69.0.0` GA, Milestones `M346–M350`) — 70th Phase & 350th Milestone Platinum Release: 48-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 114/114 Darwin 25 CLIs & `< 400`-Line Modularity
+
+- **`M346` — Darwin 25 BSD Memory, Filesystem & Socket Hardening (`mem_fs_sock_p70.rs`)**:
+  - Hardened Phase LXX BSD memory, filesystem, and socket invariants under `#![forbid(unsafe_code)]` (`0` kernel panics, strict `EINVAL`/`EBADF`/`EFAULT` validation).
+- **`M347` — Darwin 25 `CTL_KERN` Runtime & Scheduler Introspection Sysctl Expansion (`kern_introspect_p70.rs`)**:
+  - Expanded `CTL_KERN` runtime telemetry and scheduler introspection sysctls for the 70th Phase & 350th Milestone Platinum Release.
+- **`M348` — Tahoe `48`-Stage Complete Aqua Desktop Suite (`Stage 46` `JapaneseIM-KanaTyping.app`, `Stage 47` `VietnameseIM.app`, `Stage 48` `Terminal.app`)**:
+  - Extended `verify_macos26_gui.py --stages 48` with `JapaneseIM-KanaTyping.app` (`com.apple.JapaneseIM.KanaTyping`, `35,664` B) and `VietnameseIM.app` (`com.apple.VIM-Container`, `35,648` B), both direct `AppKit` input methods under `/System/Library/Input Methods`, driving `WindowServer` (`CompositorSW`, `gui/0`) through `Terminal.app`.
+- **`M349` — Universal `< 400`-Line (`<= 399` Lines) Modularity & Hygiene Gate**:
+  - Maintained `<= 399` lines across all workspace Rust source files and `scripts/**/*.py` (`2,048/2,048` host tests; `0-ctl` `rxnu-kernel` `9,015,304` B, SHA-256 `3653408fd9ee93f125c8fad53a6599240eba0eaa76f578348eb322efdd7f992a`).
+- **`M350` — 70th Phase & 350th Milestone Platinum Landmark: Darwin 25 `114/114` CLIs (`#109..#114`) & `v69.0.0` GA**:
+  - Added CLI workloads `#109..#114`: `sig_poll_iov_p70`, `sysctl_kern_p70`, `tar_egrep_fgrep_whoami_p70`, `banner_ul_tabs_what_whereis_p70`, `kana_viet_im_dlopen_p70`, `phase70_m350_v69_lt400_tahoe_114cli_audit`.
+
 ## Phase LXIX (`v68.0.0` GA, Milestones `M341–M345`) — 68th Major Release & `108/108` Darwin 25 CLI Landmark: 46-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 108/108 Darwin 25 CLIs & `< 400`-Line Modularity
 
 - **`M341` — Darwin 25 BSD Kernel & Input Method Hardening**:

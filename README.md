@@ -14,8 +14,8 @@ demand-pages the split `dyld` shared cache, runs POSIX/BSD/Mach command-line uti
 | :-- | :-- |
 | **RootFS & Overlay** | Native `Apple_APFS` (`decmpfs` 64 KiB chunked LZVN, CoW `clonefileat`/`fclonefileat`, `volfs`/`F_PUNCHHOLE`, `fs_snapshot`, and `AppleAPFSUserClient`) on GPT Partition 1 + declarative `RXNUOVL1` overlay (`rootfs_26/`) on GPT Partition 2 |
 | **Shared Cache & Crypto** | Zero-copy demand-paged split `dyld_shared_cache_x86_64` + `.01` (`dyld-1387.2` Slide v2), AMFI `CDHash` TrustCache, and `corecrypto` post-quantum FIPS POST (`ML-KEM`/`ML-DSA`) |
-| **CLI & Developer Toolchains** | `108/108` verified Darwin 25 CLIs (`zsh 5.9`, `diskutil apfs list`, `vm_stat`, `lsmp`, `vmmap`, `heap`, `leaks`, `top`, `zprint`, `atos`, `otool`, `nm`, `lipo`, `ditto`, `xar`, `notifyutil`, `defaults`, `security`, `hdiutil`, `sandbox-exec`, `lsof`, `ioreg`, `vim`, `brew`, `sshd`, `codesign`/`xattr`, `volfs`/`F_PUNCHHOLE`, `TCP_CONNECTION_INFO`), `RXNUDEV1` (`clang`/`clang++` C++20, `ld64.lld`, `cmake`/`ninja`/`ctest`, `r2`, `python3`, `git`, `GOMAXPROCS=2` SMP `go build`), and IPv4/IPv6 (`[::1]`) HTTP `200 OK` |
-| **Aqua Graphical Desktop** | 46-stage Darwin 25 `WindowServer` (`CompositorSW`, `gui/0`) pipeline on `AppleGOPFramebuffer@0` (`1280x800x32bpp`) and dirty-rect `VirtIO-GPU` (`4,098` dirty flushes, `16,328,591,344` B saved): `Language Chooser`, `Recovery Springboard`, `Disk Utility`, `Web Browser` (`WebKit2` HTML5), `Activity Monitor`, Stages 6..37 (recovery, security & system UI agents — see architecture doc), `KeyboardAccessAgent`, `BackgroundTaskManagementAgent`, `Assistive Control`, `VoiceOver`, `JapaneseIM-RomajiTyping`, `KoreanIM`, `SCIM`, `TCIM`, and `Terminal` |
+| **CLI & Developer Toolchains** | `114/114` verified Darwin 25 CLIs (`zsh 5.9`, `diskutil apfs list`, `vm_stat`, `lsmp`, `vmmap`, `heap`, `leaks`, `top`, `zprint`, `atos`, `otool`, `nm`, `lipo`, `ditto`, `xar`, `notifyutil`, `defaults`, `security`, `hdiutil`, `sandbox-exec`, `lsof`, `ioreg`, `vim`, `brew`, `sshd`, `codesign`/`xattr`, `volfs`/`F_PUNCHHOLE`, `TCP_CONNECTION_INFO`), `RXNUDEV1` (`clang`/`clang++` C++20, `ld64.lld`, `cmake`/`ninja`/`ctest`, `r2`, `python3`, `git`, `GOMAXPROCS=2` SMP `go build`), and IPv4/IPv6 (`[::1]`) HTTP `200 OK` |
+| **Aqua Graphical Desktop** | 48-stage Darwin 25 `WindowServer` (`CompositorSW`, `gui/0`) pipeline on `AppleGOPFramebuffer@0` (`1280x800x32bpp`) and dirty-rect `VirtIO-GPU` (`4,098` dirty flushes, `16,328,591,344` B saved): `Language Chooser`, `Recovery Springboard`, `Disk Utility`, `Web Browser` (`WebKit2` HTML5), `Activity Monitor`, Stages 6..37 (recovery, security & system UI agents — see architecture doc), `KeyboardAccessAgent`, `BackgroundTaskManagementAgent`, `Assistive Control`, `VoiceOver`, `JapaneseIM-RomajiTyping`, `KoreanIM`, `JapaneseIM-KanaTyping`, `VietnameseIM`, `SCIM`, `TCIM`, and `Terminal` |
 
 RXNU's dual-partition GPT disk layout keeps **Partition 1** as the untouched official Apple
 `BaseSystem` `Apple_APFS` container while **Partition 2 (`RXNUOVL1`)** supplies declarative
@@ -91,8 +91,8 @@ python3 scripts/build_macos_devtools_disk.py \
 ### 2. Live QEMU Q35 Tahoe Interactive Console & 40-Stage Aqua Desktop Suite
 
 ```bash
-# Automated 46-stage macOS 26.7.3 Tahoe Aqua desktop, IPv4/IPv6 HTTP & 108/108-CLI verification suite:
-python3 scripts/verify_macos26_gui.py --stages 46
+# Automated 48-stage macOS 26.7.3 Tahoe Aqua desktop, IPv4/IPv6 HTTP & 114/114-CLI verification suite:
+python3 scripts/verify_macos26_gui.py --stages 48
 ```
 
 ### 3. Workspace Host Test Suite
@@ -104,8 +104,8 @@ RUSTFLAGS="-D warnings" cargo test --workspace --tests \
 
 ## Documentation
 
-- [`docs/MACOS_26_7_3_TAHOE_STANDALONE_GUI_ARCHITECTURE.md`](docs/MACOS_26_7_3_TAHOE_STANDALONE_GUI_ARCHITECTURE.md) — Standalone 46-stage Tahoe Aqua
-  desktop pipeline, dual-head scanout parity, and 90-CLI verification architecture.
+- [`docs/MACOS_26_7_3_TAHOE_STANDALONE_GUI_ARCHITECTURE.md`](docs/MACOS_26_7_3_TAHOE_STANDALONE_GUI_ARCHITECTURE.md) — Standalone 48-stage Tahoe Aqua
+  desktop pipeline, dual-head scanout parity, and 114-CLI verification architecture.
 - [`docs/ARCHITECTURE_AND_ROADMAP.md`](docs/ARCHITECTURE_AND_ROADMAP.md) — Core Framekernel TCB
   boundaries, memory model, and subsystem design.
 - [`docs/RXNU_LONG_TERM_ROADMAP.md`](docs/RXNU_LONG_TERM_ROADMAP.md) — Detailed multi-phase
