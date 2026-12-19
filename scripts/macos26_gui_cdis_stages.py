@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
-"""Phase LVIII-LXII Authentic Unmodified macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Stages 20..23 & Shared Shim.
+"""Phase LVIII-LXIII Authentic Unmodified macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Stages 20..23 & Shared Shim.
 
 Implements Stages 20..23 against unmodified Apple Mach-O binaries on `BaseSystem_26.7.3_rxnu.img`
-and compiles/stages `libcdis20_23_shim.dylib` (`g_rxnu_mode` `1..11`, cached at `rx26_cdis20_31_shim.cache`) shared
-with Stages 24..25 (`webdav_cert_ui.app`, `DiskImages UI Agent.app`), Stages 26..27 (`WiFiAgent.app`,
-`AccessibilityVisualsAgent.app`), Stages 28..29 (`DiskImageMounter.app`, `TextInputSwitcher.app`), and
-Stages 30..31 (`FontRegistryUIAgent.app`, `NetAuthAgent.app`):
-  - Stage 20: `Boot Recovery Assistant.app` (`416,112` B, `-SBRForceRecoveryAction 4`, `/sbin/shutdown` fenced, `Cmd+Q` `0`).
-  - Stage 21: `Lock.app` (`111,440` B, `-RecoveryLock` -> `LockUI.nib` / `LKLockWindow` 1TR lock canvas, `Cmd+Q` `0`).
-  - Stage 22: `FindMyMacMessenger.app` (`62,096` B, `RecoveryMessageController` `RecoveryMessage.nib`, `Cmd+Q` `0`).
-  - Stage 23: `eaptlstrust.app` (`39,520` B, `StandardInPath` XML plist + X.509v3 DER -> `SFCertificateTrustPanel`, `Cmd+Q` `0`).
+and compiles/stages `libcdis20_23_shim.dylib` (`g_rxnu_mode` `1..13`, cached at `rx26_cdis20_33_shim.cache`) shared
+with Stages 24..33 (`webdav_cert_ui.app`, `DiskImages UI Agent.app`, `WiFiAgent.app`, `AccessibilityVisualsAgent.app`,
+`DiskImageMounter.app`, `TextInputSwitcher.app`, `FontRegistryUIAgent.app`, `NetAuthAgent.app`,
+`Installer Progress.app`, and `AppSSOAgent.app`).
 """
 
 from __future__ import annotations
@@ -43,7 +39,7 @@ from rxnu_sysmond_builder import resolve_host_darwin_cross_toolchain  # noqa: E4
 GUEST_CDIS20_23_SHIM_C = posixpath.join(GUEST_VAR_TMP, "rxnu_cdis20_23_shim.c")
 GUEST_CDIS20_23_SHIM_DYLIB = posixpath.join(GUEST_USR_LIB, "libcdis20_23_shim.dylib")
 GUEST_CDIS20_23_VAR_TMP_DYLIB = posixpath.join(GUEST_VAR_TMP, "libcdis20_23_shim.dylib")
-GUEST_CDIS20_23_SHIM_CACHE = posixpath.join(GUEST_VAR_TMP, "rx26_cdis20_31_shim.cache")
+GUEST_CDIS20_23_SHIM_CACHE = posixpath.join(GUEST_VAR_TMP, "rx26_cdis20_33_shim.cache")
 GUEST_EAPTLSTRUST_STDIN_PLIST = posixpath.join(GUEST_VAR_TMP, "rx26_eaptlstrust_stdin.plist")
 
 _CACHED_HOST_SHIM_TGZ_B64: str | None = None
@@ -106,7 +102,7 @@ def _build_host_fallback_shim_tgz_b64() -> str:
     if _CACHED_HOST_SHIM_TGZ_B64 is not None:
         return _CACHED_HOST_SHIM_TGZ_B64
     clang_bin, ld_cmd = resolve_host_darwin_cross_toolchain()
-    with tempfile.TemporaryDirectory(prefix="rxnu_cdis20_31_") as td:
+    with tempfile.TemporaryDirectory(prefix="rxnu_cdis20_33_") as td:
         td_p = Path(td)
         c_p, o_p, dylib_p = td_p / "shim.c", td_p / "shim.o", td_p / "libcdis20_23_shim.dylib"
         lib_dir = td_p / "usr" / "lib"

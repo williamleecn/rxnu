@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Freestanding ObjC Runtime Shim (`libcdis20_23_shim.dylib`, `g_rxnu_mode` `1..11`) & X.509 DER Fixtures.
+"""Freestanding ObjC Runtime Shim (`libcdis20_23_shim.dylib`, `g_rxnu_mode` `1..13`) & X.509 DER Fixtures.
 
-Extracted from `macos26_gui_cdis_stages.py` for `< 550`-line modularity (`Phase LXII` / `M308`), supporting:
+Extracted from `macos26_gui_cdis_stages.py` for `< 500`-line modularity (`Phase LXIII` / `M313`), supporting:
   - `g_rxnu_mode = 1`: `Boot Recovery Assistant.app` (Stage 20)
   - `g_rxnu_mode = 2`: `Lock.app` (`-RecoveryLock`, Stage 21)
   - `g_rxnu_mode = 3`: `FindMyMacMessenger.app` (Stage 22)
@@ -13,6 +13,8 @@ Extracted from `macos26_gui_cdis_stages.py` for `< 550`-line modularity (`Phase 
   - `g_rxnu_mode = 9`: `TextInputSwitcher.app` (`IMSwitcherApplication` + `540x300` Aqua HUD, Stage 29)
   - `g_rxnu_mode = 10`: `FontRegistryUIAgent.app` (`XTUIController` + `FontDownloadWindowController`, Stage 30)
   - `g_rxnu_mode = 11`: `NetAuthAgent.app` (`NAAppController` + `AuthDialogController`, Stage 31)
+  - `g_rxnu_mode = 12`: `Installer Progress.app` (`--showProgress`, `IPAppDelegate` + `560x320` Aqua window, Stage 32)
+  - `g_rxnu_mode = 13`: `AppSSOAgent.app` (`POBaseSystemSupport` + `560x324` Aqua Enterprise SSO window, Stage 33)
 """
 
 from __future__ import annotations
@@ -29,6 +31,11 @@ from macos26_gui_p62_shim_src import (  # noqa: E402
     P62_SHIM_GLOBALS_C_LINES,
     P62_SHIM_HELPERS_C_LINES,
     P62_SHIM_INIT_C_LINES,
+)
+from macos26_gui_p63_shim_src import (  # noqa: E402
+    P63_SHIM_GLOBALS_C_LINES,
+    P63_SHIM_HELPERS_C_LINES,
+    P63_SHIM_INIT_C_LINES,
 )
 
 EAPTLSTRUST_SERVER_CN = "rxnu-tahoe-radius.local"
@@ -82,8 +89,9 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "static id g_sla_ctl = (id)0, g_sla_win = (id)0, g_wifi_dlg = (id)0, g_wifi_win = (id)0, g_ax_agent = (id)0, g_ax_win = (id)0;",
     *P61_SHIM_GLOBALS_C_LINES,
     *P62_SHIM_GLOBALS_C_LINES,
+    *P63_SHIM_GLOBALS_C_LINES,
     'static const char *k_rxnu_sla_utf8 = "APPLE INC. SOFTWARE LICENSE AGREEMENT FOR macOS TAHOE 26.7.3 (25G342)\\n"'
-    '"Darwin Kernel Version 25.6.0 - RXNU Phase LXII DiskImages UI Agent Verification\\n\\n"'
+    '"Darwin Kernel Version 25.6.0 - RXNU Phase LXIII DiskImages UI Agent Verification\\n\\n"'
     '"PLEASE READ THIS SOFTWARE LICENSE AGREEMENT CAREFULLY BEFORE USING THE APPLE\\n"'
     '"SOFTWARE. BY CLICKING AGREE, YOU ARE AGREEING TO BE BOUND BY THE TERMS OF THIS\\n"'
     '"LICENSE. IF YOU DO NOT AGREE TO THE TERMS OF THIS LICENSE, CLICK DISAGREE OR\\n"'
@@ -233,8 +241,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     'if(ws&&((unsigned long(*)(id,SEL))objc_msgSend)(ws,sel_registerName("count"))>0UL){'
     'id w0=((id(*)(id,SEL,unsigned long))objc_msgSend)(ws,sel_registerName("objectAtIndex:"),0UL);'
     "rxnu_show_win(w0,app,img);}}}"
-    "if(!rxnu_has_vis_win(app))rxnu_build_fallback_sla_win(app,img);"
-    "rxnu_activate_app(app);}",
+    "if(!rxnu_has_vis_win(app))rxnu_build_fallback_sla_win(app,img);rxnu_activate_app(app);}",
     "static void rxnu_present_wifi_agent(id app){if(!app)return;rxnu_activate_app(app);"
     'Class cj=objc_getClass("CWManualJoinDialog_SL");'
     'if(cj&&!g_wifi_dlg){SEL smj=sel_registerName("manualJoinDialogWithScanResults:remember:");'
@@ -299,14 +306,18 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     'id app=((id(*)(id,SEL))objc_msgSend)((id)ca,sel_registerName("sharedApplication"));rxnu_present_axva(app,self);}',
     *P61_SHIM_HELPERS_C_LINES,
     *P62_SHIM_HELPERS_C_LINES,
-    "static void rxnu_on_did_finish(id self, SEL _cmd, id note){(void)_cmd;(void)note;"
-    "if(g_rxnu_mode==5)rxnu_present_diskimages_sla(self);"
-    "else if(g_rxnu_mode==6)rxnu_present_wifi_agent(self);"
-    "else if(g_rxnu_mode==7)rxnu_present_axva(self,(id)0);"
-    "else if(g_rxnu_mode==8)rxnu_present_diskimage_mounter(self,(id)0);"
-    "else if(g_rxnu_mode==9)rxnu_present_text_input_switcher(self,(id)0);"
-    "else if(g_rxnu_mode==10)rxnu_present_font_registry_ui(self,(id)0);"
-    "else if(g_rxnu_mode==11)rxnu_present_netauth_agent(self,(id)0);}",
+    *P63_SHIM_HELPERS_C_LINES,
+    "static void rxnu_present_for_mode(id app){"
+    "if(g_rxnu_mode==5)rxnu_present_diskimages_sla(app);"
+    "else if(g_rxnu_mode==6)rxnu_present_wifi_agent(app);"
+    "else if(g_rxnu_mode==7)rxnu_present_axva(app,(id)0);"
+    "else if(g_rxnu_mode==8)rxnu_present_diskimage_mounter(app,(id)0);"
+    "else if(g_rxnu_mode==9)rxnu_present_text_input_switcher(app,(id)0);"
+    "else if(g_rxnu_mode==10)rxnu_present_font_registry_ui(app,(id)0);"
+    "else if(g_rxnu_mode==11)rxnu_present_netauth_agent(app,(id)0);"
+    "else if(g_rxnu_mode==12)rxnu_present_installer_progress(app,(id)0);"
+    "else if(g_rxnu_mode==13)rxnu_present_appsso_agent(app,(id)0);}",
+    "static void rxnu_on_did_finish(id self, SEL _cmd, id note){(void)_cmd;(void)note;rxnu_present_for_mode(self);}",
     "static void rxnu_app_finish_launching(id self, SEL _cmd){rxnu_activate_app(self);"
     'if(g_rxnu_mode>=5){Class nc_c=objc_getClass("NSNotificationCenter");if(nc_c){'
     'id nc=((id(*)(id,SEL))objc_msgSend)((id)nc_c,sel_registerName("defaultCenter"));'
@@ -314,13 +325,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "if(nc&&class_respondsToSelector(object_getClass(nc),ao))((void(*)(id,SEL,id,SEL,id,id))objc_msgSend)"
     '(nc,ao,self,sel_registerName("rxnuDidFinishLaunching:"),rxnu_nsstr("NSApplicationDidFinishLaunchingNotification"),(id)0);}}'
     "if(g_orig_finish_launching)((void(*)(id,SEL))g_orig_finish_launching)(self,_cmd);"
-    "if(g_rxnu_mode==5)rxnu_present_diskimages_sla(self);"
-    "else if(g_rxnu_mode==6)rxnu_present_wifi_agent(self);"
-    "else if(g_rxnu_mode==7)rxnu_present_axva(self,(id)0);"
-    "else if(g_rxnu_mode==8)rxnu_present_diskimage_mounter(self,(id)0);"
-    "else if(g_rxnu_mode==9)rxnu_present_text_input_switcher(self,(id)0);"
-    "else if(g_rxnu_mode==10)rxnu_present_font_registry_ui(self,(id)0);"
-    "else if(g_rxnu_mode==11)rxnu_present_netauth_agent(self,(id)0);rxnu_activate_app(self);}",
+    "rxnu_present_for_mode(self);rxnu_activate_app(self);}",
     'static void rxnu_main_tick(void *ctx){int tick=(int)(long)ctx;Class ca=objc_getClass("NSApplication");'
     'if(!ca)return;id app=((id(*)(id,SEL))objc_msgSend)((id)ca,sel_registerName("sharedApplication"));if(!app)return;'
     'if(g_rxnu_mode==3&&!g_fmm_shown){Class rc=objc_getClass("RecoveryMessageController"),sc=objc_getClass("NSString");'
@@ -337,6 +342,8 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==9&&(!g_tis_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_text_input_switcher(app,(id)0);"
     "else if(g_rxnu_mode==10&&(!g_fru_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_font_registry_ui(app,(id)0);"
     "else if(g_rxnu_mode==11&&!g_na_nib_win&&!rxnu_has_vis_win(app))rxnu_present_netauth_agent(app,(id)0);"
+    "else if(g_rxnu_mode==12&&(!g_ip_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_installer_progress(app,(id)0);"
+    "else if(g_rxnu_mode==13&&(!g_sso_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_appsso_agent(app,(id)0);"
     'rxnu_activate_app(app);if(tick<=20){id mw=(id)0;SEL smw=sel_registerName("modalWindow");'
     "if(class_respondsToSelector(object_getClass(app),smw))mw=((id(*)(id,SEL))objc_msgSend)(app,smw);"
     "if(!mw&&g_rxnu_mode==6&&g_wifi_win)mw=g_wifi_win;"
@@ -345,6 +352,8 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(!mw&&g_rxnu_mode==9&&g_tis_win)mw=g_tis_win;"
     "else if(!mw&&g_rxnu_mode==10&&g_fru_win)mw=g_fru_win;"
     "else if(!mw&&g_rxnu_mode==11)mw=g_na_nib_win?g_na_nib_win:g_na_win;"
+    "else if(!mw&&g_rxnu_mode==12&&g_ip_win)mw=g_ip_win;"
+    "else if(!mw&&g_rxnu_mode==13&&g_sso_win)mw=g_sso_win;"
     'if(!mw){id ws=((id(*)(id,SEL))objc_msgSend)(app,sel_registerName("windows"));'
     'if(ws&&((unsigned long(*)(id,SEL))objc_msgSend)(ws,sel_registerName("count"))>0)'
     'mw=((id(*)(id,SEL,unsigned long))objc_msgSend)(ws,sel_registerName("objectAtIndex:"),0UL);}'
@@ -361,7 +370,9 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     'else if(strcmp(pn,"DiskImageMounter")==0)g_rxnu_mode=8;'
     'else if(strcmp(pn,"TextInputSwitcher")==0)g_rxnu_mode=9;'
     'else if(strcmp(pn,"FontRegistryUIAgent")==0)g_rxnu_mode=10;'
-    'else if(strcmp(pn,"NetAuthAgent")==0)g_rxnu_mode=11;else return;'
+    'else if(strcmp(pn,"NetAuthAgent")==0)g_rxnu_mode=11;'
+    'else if(strcmp(pn,"Installer Progress")==0)g_rxnu_mode=12;'
+    'else if(strcmp(pn,"AppSSOAgent")==0)g_rxnu_mode=13;else return;'
     'Class ac=objc_getClass("NSApplication"),ims=(g_rxnu_mode==9)?objc_getClass("IMSwitcherApplication"):(Class)0;'
     'Class ec=ims?ims:ac;if(ec){'
     'Method ms=class_getInstanceMethod(ec,sel_registerName("sendEvent:"));if(ms)g_orig_send_event=method_setImplementation(ms,(IMP)rxnu_app_send_event);}'
@@ -394,6 +405,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     'class_replaceMethod(ad,sel_registerName("applicationShouldTerminate:"),(IMP)rxnu_should_term,"Q@:@");}}',
     *P61_SHIM_INIT_C_LINES,
     *P62_SHIM_INIT_C_LINES,
+    *P63_SHIM_INIT_C_LINES,
     "pthread_t th;if(pthread_create(&th,(const void*)0,rxnu_focus_thr,(void*)0)==0)pthread_detach(th);}",
 )
 

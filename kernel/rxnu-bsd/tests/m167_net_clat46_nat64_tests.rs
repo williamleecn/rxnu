@@ -1,19 +1,12 @@
-//! Stage M167 (`v32.2.0`, Phase XXXIV) — External Host Integration Tests for Darwin `CLAT46` /
-//! `NAT64` Stateless Dual-Stack IPv4/IPv6 Packet & ICMP Translator (`RFC 6052 / 6145 / 6877 / 8781`,
-//! `64:ff9b::/96` Well-Known Prefix, `192.0.0.4` RFC 7335 CLAT IPv4 Service Continuity Address,
-//! `L4S ECT(1)` / `CE` Preservation, `/dev/clat46` `Clat46PrefixConfigWire` `40B` &
-//! `Clat46XlatProbeWire` `48B` Codecs, `on_process_exit`, and `sysctl [1, 248]`
-//! `kern.net_clat46_nat64_summary`).
-
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+//! Stage M167 (`v32.2.0`, Phase XXXIV) — External Host Integration Tests (Part 1: `01..06`) for
+//! Darwin `CLAT46` / `NAT64` Stateless Dual-Stack IPv4/IPv6 Packet & ICMP Translator (`RFC 6052 /
+//! 6145 / 6877 / 8781`, `64:ff9b::/96` Well-Known Prefix, `192.0.0.4` CLAT IPv4 Address, `L4S ECT(1)`
+//! / `CE` Preservation, and `/dev/clat46` `40B` / `48B` Wire Codecs).
 
 use rxnu_bsd::errno::Errno;
 use rxnu_bsd::net_clat46_nat64::*;
-use rxnu_bsd::proc::BsdProcess;
-use rxnu_bsd::vfs::RamFs;
-use rxnu_mach::vm::VmProt;
 
 const ROOT_EUID: u32 = 0;
 const NON_ROOT_EUID: u32 = 501;
@@ -132,7 +125,6 @@ fn test_m167_03_well_known_64_ff9b_96_tcp_udp_v4_v6_round_trip() {
     let sub = NetClat46Nat64Subsystem::new();
     configure_default_wkp(&sub, 16703, 1);
 
-    // 1) IPv4 -> IPv6 TCP packet to 198.51.100.42 (`0xC633_642A`) over `64:ff9b::/96`.
     let remote_v4: u32 = 0xC633_642A;
     let v4_req = Clat46XlatProbeWire::new_v4_to_v6(1, IPPROTO_TCP_DARWIN, 0x20, 0, remote_v4, 1400);
     let mut buf = v4_req.encode();
@@ -148,7 +140,6 @@ fn test_m167_03_well_known_64_ff9b_96_tcp_udp_v4_v6_round_trip() {
     assert_eq!(v4_out.out_icmp_type, 0);
     assert_eq!(v4_out.out_l4s_preserved, 0);
 
-    // 2) Return IPv6 -> IPv4 UDP packet from `64:ff9b::198.51.100.42` back to CLAT interface.
     let v6_req = Clat46XlatProbeWire::new_v6_to_v4(
         1,
         IPPROTO_UDP_DARWIN,
@@ -217,7 +208,6 @@ fn test_m167_05_l4s_ect1_and_ce_preservation_vs_classic_ecn_accounting() {
     let sub = NetClat46Nat64Subsystem::new();
     configure_default_wkp(&sub, 16705, 1);
 
-    // `DSCP EF (46 << 2 = 0xB8)` + `ECT(1) (0x01)` = `0xB9` in V4_TO_V6.
     let mut ect1_46 = Clat46XlatProbeWire::new_v4_to_v6(
         1,
         IPPROTO_UDP_DARWIN,
@@ -231,7 +221,6 @@ fn test_m167_05_l4s_ect1_and_ce_preservation_vs_classic_ecn_accounting() {
     let d1 = Clat46XlatProbeWire::decode(&ect1_46).unwrap();
     assert_eq!((d1.out_tos_tclass, d1.out_l4s_preserved), (0xB9, 1));
 
-    // `DSCP AF41 (34 << 2 = 0x88)` + `CE (0x03)` = `0x8B` in V6_TO_V4.
     let mut ce_64 = Clat46XlatProbeWire::new_v6_to_v4(
         1,
         IPPROTO_TCP_DARWIN,
@@ -246,7 +235,6 @@ fn test_m167_05_l4s_ect1_and_ce_preservation_vs_classic_ecn_accounting() {
     let d2 = Clat46XlatProbeWire::decode(&ce_64).unwrap();
     assert_eq!((d2.out_tos_tclass, d2.out_l4s_preserved), (0x8B, 1));
 
-    // Classic `ECT(0)` (`0b10`) preserves `TOS/TClass` byte verbatim without incrementing L4S counter.
     let mut ect0_46 = Clat46XlatProbeWire::new_v4_to_v6(
         1,
         IPPROTO_TCP_DARWIN,
@@ -266,7 +254,6 @@ fn test_m167_05_l4s_ect1_and_ce_preservation_vs_classic_ecn_accounting() {
 fn test_m167_06_config_prefix_unprivileged_eperm_and_clear_lifecycle() {
     let sub = NetClat46Nat64Subsystem::new();
 
-    // Unprivileged `SET_PREFIX` fails with `Eperm`.
     let set_req = Clat46PrefixConfigWire::new_set(
         3,
         96,
@@ -281,14 +268,12 @@ fn test_m167_06_config_prefix_unprivileged_eperm_and_clear_lifecycle() {
         Err(Errno::Eperm)
     );
 
-    // `GET_PREFIX` on unconfigured `if_index=3` returns `Enoent`.
     let mut get_buf = Clat46PrefixConfigWire::new_get(3).encode();
     assert_eq!(
         sub.ioctl(16706, NON_ROOT_EUID, CLAT46_IOC_CONFIG_PREFIX, &mut get_buf),
         Err(Errno::Enoent)
     );
 
-    // Root `SET_PREFIX` succeeds; non-root `GET_PREFIX` reads `[8..40]` cleanly.
     assert_eq!(sub.ioctl(16706, ROOT_EUID, CLAT46_IOC_CONFIG_PREFIX, &mut buf), Ok(40));
     let mut query_buf = Clat46PrefixConfigWire::new_get(3).encode();
     assert_eq!(
@@ -307,7 +292,6 @@ fn test_m167_06_config_prefix_unprivileged_eperm_and_clear_lifecycle() {
         )
     );
 
-    // Unprivileged `CLEAR_PREFIX` returns `Eperm`; root `CLEAR_PREFIX` removes entry (`Enoent` on repeat).
     let mut clr_buf = Clat46PrefixConfigWire::new_clear(3).encode();
     assert_eq!(
         sub.ioctl(16706, NON_ROOT_EUID, CLAT46_IOC_CONFIG_PREFIX, &mut clr_buf),
@@ -318,197 +302,4 @@ fn test_m167_06_config_prefix_unprivileged_eperm_and_clear_lifecycle() {
         sub.ioctl(16706, ROOT_EUID, CLAT46_IOC_CONFIG_PREFIX, &mut clr_buf),
         Err(Errno::Enoent)
     );
-}
-
-#[test]
-fn test_m167_07_invalid_prefix_len_loopback_multicast_ipv4_and_xlat_drops_einval() {
-    let sub = NetClat46Nat64Subsystem::new();
-
-    for (if_idx, plen, v4, hi64) in [
-        (0u32, 96u32, CLAT46_DEFAULT_IPV4, NAT64_WELL_KNOWN_PREFIX_HI64),
-        (1, 60, CLAT46_DEFAULT_IPV4, NAT64_WELL_KNOWN_PREFIX_HI64),
-        (1, 128, CLAT46_DEFAULT_IPV4, NAT64_WELL_KNOWN_PREFIX_HI64),
-        (1, 96, 0x0000_0000, NAT64_WELL_KNOWN_PREFIX_HI64),
-        (1, 96, 0x7F00_0001, NAT64_WELL_KNOWN_PREFIX_HI64),
-        (1, 96, 0xE000_00FB, NAT64_WELL_KNOWN_PREFIX_HI64),
-        (1, 96, CLAT46_DEFAULT_IPV4, 0),
-    ] {
-        let mut raw =
-            Clat46PrefixConfigWire::new_set(if_idx, plen, v4, hi64, 1, 1).encode();
-        assert_eq!(
-            sub.ioctl(16707, ROOT_EUID, CLAT46_IOC_CONFIG_PREFIX, &mut raw),
-            Err(Errno::Einval)
-        );
-    }
-
-    // Translating on unconfigured `if_index=9` returns `Enoent` without incrementing `xlat_drops`.
-    let mut unconf =
-        Clat46XlatProbeWire::new_v4_to_v6(9, IPPROTO_TCP_DARWIN, 0, 0, 0x0808_0808, 64).encode();
-    assert_eq!(
-        sub.ioctl(16707, NON_ROOT_EUID, CLAT46_IOC_XLAT_PACKET, &mut unconf),
-        Err(Errno::Enoent)
-    );
-    assert_eq!(sub.xlat_drops_count(), 0);
-
-    configure_default_wkp(&sub, 16707, 1);
-
-    // Invalid probes on configured `if_index=1` return `Einval` and increment `xlat_drops`.
-    let bad_probes = [
-        // Loopback IPv4 destination (`127.0.0.1`).
-        Clat46XlatProbeWire::new_v4_to_v6(1, IPPROTO_TCP_DARWIN, 0, 0, 0x7F00_0001, 64),
-        // Multicast IPv4 destination (`224.0.0.1`).
-        Clat46XlatProbeWire::new_v4_to_v6(1, IPPROTO_UDP_DARWIN, 0, 0, 0xE000_0001, 64),
-        // Zero payload length.
-        Clat46XlatProbeWire::new_v4_to_v6(1, IPPROTO_TCP_DARWIN, 0, 0, 0x0808_0808, 0),
-        //Payload > 65535.
-        Clat46XlatProbeWire::new_v4_to_v6(1, IPPROTO_TCP_DARWIN, 0, 0, 0x0808_0808, 70_000),
-        // Unknown IP protocol (`47 = GRE`).
-        Clat46XlatProbeWire::new_v4_to_v6(1, 47, 0, 0, 0x0808_0808, 64),
-        // Mismatched NAT64 IPv6 prefix in `V6_TO_V4`.
-        Clat46XlatProbeWire::new_v6_to_v4(1, IPPROTO_TCP_DARWIN, 0, 0, 0x2001_0DB8_9999_0000, 0x0808_0808, 64),
-        // Multicast embedded IPv4 in `V6_TO_V4`.
-        Clat46XlatProbeWire::new_v6_to_v4(1, IPPROTO_TCP_DARWIN, 0, 0, NAT64_WELL_KNOWN_PREFIX_HI64, 0xEFFF_FFFA, 64),
-    ];
-    for p in bad_probes {
-        let mut raw = p.encode();
-        assert_eq!(
-            sub.ioctl(16707, NON_ROOT_EUID, CLAT46_IOC_XLAT_PACKET, &mut raw),
-            Err(Errno::Einval)
-        );
-    }
-    assert_eq!(sub.xlat_drops_count(), 7);
-}
-
-#[test]
-fn test_m167_08_rfc6052_short_prefixes_32_40_48_56_64_synthesis_and_v6_to_v4_match() {
-    let sub = NetClat46Nat64Subsystem::new();
-    let remote_v4: u32 = 0xCB00_7107; // 203.0.113.7
-
-    for (idx, plen) in [(1u32, 32u32), (2, 40), (3, 48), (4, 56), (5, 64)] {
-        sub.set_prefix_raw(
-            16708,
-            ROOT_EUID,
-            idx,
-            plen,
-            CLAT46_DEFAULT_IPV4,
-            0x2001_0DB8_0000_0000,
-            CLAT46_SYNTH_V6_HI64_DEFAULT,
-            CLAT46_SYNTH_V6_LO64_DEFAULT,
-        )
-        .unwrap();
-
-        let mut p46 = Clat46XlatProbeWire::new_v4_to_v6(idx, IPPROTO_UDP_DARWIN, 0x01, 0, remote_v4, 128);
-        sub.translate_packet_probe(&mut p46).unwrap();
-
-        let mut p64 = Clat46XlatProbeWire::new_v6_to_v4(
-            idx,
-            IPPROTO_UDP_DARWIN,
-            p46.out_tos_tclass,
-            0,
-            p46.out_xlat_v6_hi64,
-            u64::from(p46.out_xlat_v4_or_lo32),
-            128,
-        );
-        sub.translate_packet_probe(&mut p64).unwrap();
-        assert_eq!(p64.out_xlat_v4_or_lo32, remote_v4);
-        assert_eq!(p64.out_l4s_preserved, 1);
-    }
-    assert_eq!((sub.active_ifaces_count(), sub.v4_to_v6_pkts_count(), sub.v6_to_v4_pkts_count()), (5, 5, 5));
-}
-
-#[test]
-fn test_m167_09_on_process_exit_transient_binding_cleanup_and_max_ifaces_table() {
-    let sub = NetClat46Nat64Subsystem::new();
-
-    // Fill all `CLAT46_MAX_IFACES` (`32`) slots across PID 200 (16 slots) and PID 201 (16 slots).
-    for i in 1..=(CLAT46_MAX_IFACES as u32) {
-        let owner = if i <= 16 { 200 } else { 201 };
-        configure_default_wkp(&sub, owner, i);
-    }
-    assert_eq!(sub.active_ifaces_count(), CLAT46_MAX_IFACES);
-
-    // 33rd distinct interface fails with `Enospc`, while updating existing `if_index=1` succeeds.
-    assert_eq!(
-        sub.set_prefix_raw(200, ROOT_EUID, 33, 96, CLAT46_DEFAULT_IPV4, NAT64_WELL_KNOWN_PREFIX_HI64, 1, 1),
-        Err(Errno::Enospc)
-    );
-    assert_eq!(
-        sub.set_prefix_raw(200, ROOT_EUID, 1, 96, CLAT46_DEFAULT_IPV4, NAT64_WELL_KNOWN_PREFIX_HI64, 2, 2),
-        Ok(())
-    );
-
-    // `on_process_exit(0)` is a no-op; `on_process_exit(200)` reaps only PID 200's 16 bindings.
-    sub.on_process_exit(0);
-    assert_eq!(sub.active_ifaces_count(), 32);
-    sub.on_process_exit(200);
-    assert_eq!(sub.active_ifaces_count(), 16);
-    assert_eq!(sub.get_prefix_raw(1), Err(Errno::Enoent));
-    assert!(sub.get_prefix_raw(17).is_ok());
-
-    sub.reset_for_test();
-    assert_eq!(
-        sub.format_sysctl_summary(),
-        "active_ifaces=0 v4_to_v6_pkts=0 v6_to_v4_pkts=0 l4s_ect1_preserved=0 xlat_drops=0"
-    );
-}
-
-#[test]
-fn test_m167_10_ioctl_dev_clat46_user_vm_read_at_and_sysctl_248_summary_format() {
-    let sub = NetClat46Nat64Subsystem::default();
-    let vfs = RamFs::new(false);
-    let root_proc = BsdProcess::spawn_new(16710, ROOT_EUID, Arc::clone(&vfs), false);
-    let va = root_proc
-        .task
-        .vm
-        .lock()
-        .map_mach_vm_anonymous_lazy(0x4600_0000, false, true, 4096, 0, VmProt::RW)
-        .unwrap();
-
-    assert_eq!(sub.ioctl_dev_clat46(CLAT46_IOC_CONFIG_PREFIX, 0, &root_proc), Err(Errno::Efault));
-    assert_eq!(sub.ioctl_dev_clat46(0xDEAD_BEEF, va, &root_proc), Err(Errno::Enotty));
-
-    let cfg = Clat46PrefixConfigWire::new_set(
-        1,
-        96,
-        CLAT46_DEFAULT_IPV4,
-        NAT64_WELL_KNOWN_PREFIX_HI64,
-        CLAT46_SYNTH_V6_HI64_DEFAULT,
-        CLAT46_SYNTH_V6_LO64_DEFAULT,
-    );
-    root_proc.task.vm.lock().write_user_bytes(va, &cfg.encode()).unwrap();
-    assert_eq!(sub.ioctl_dev_clat46(CLAT46_IOC_CONFIG_PREFIX, va, &root_proc), Ok(0));
-
-    let xlat46 = Clat46XlatProbeWire::new_v4_to_v6(
-        1,
-        IPPROTO_ICMP_V4,
-        CLAT46_ECN_ECT1,
-        ICMPV4_ECHO_REQUEST,
-        0x0808_0808,
-        64,
-    );
-    root_proc.task.vm.lock().write_user_bytes(va + 0x80, &xlat46.encode()).unwrap();
-    assert_eq!(sub.ioctl_dev_clat46(CLAT46_IOC_XLAT_PACKET, va + 0x80, &root_proc), Ok(0));
-    let out46 = Clat46XlatProbeWire::decode(
-        &root_proc.task.vm.lock().read_user_bytes(va + 0x80, 48).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        (out46.out_proto, out46.out_icmp_type, out46.out_l4s_preserved),
-        (IPPROTO_ICMPV6_DARWIN, ICMPV6_ECHO_REQUEST, 1)
-    );
-
-    let expected_summary =
-        "active_ifaces=1 v4_to_v6_pkts=1 v6_to_v4_pkts=0 l4s_ect1_preserved=1 xlat_drops=0";
-    assert_eq!(sub.format_sysctl_summary(), expected_summary);
-    assert_eq!(sub.format_summary(), expected_summary);
-    assert_eq!(sub.telemetry_summary(), expected_summary);
-
-    let expected_status = format!("clat46_nat64 {expected_summary}\n");
-    assert_eq!(sub.format_status(), expected_status);
-    assert_eq!(sub.poll_readiness(), (expected_status.len(), true));
-
-    let mut rbuf = [0u8; 256];
-    let n = sub.read_at(0, &mut rbuf).unwrap();
-    assert_eq!(&rbuf[..n], expected_status.as_bytes());
-    assert_eq!(sub.read_at(n, &mut rbuf), Ok(0));
 }

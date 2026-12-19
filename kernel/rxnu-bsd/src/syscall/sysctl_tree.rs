@@ -275,6 +275,8 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[9, 1, 1, 5], name: "security.mac.amfi.qa_root_certs_allowed", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[9, 1, 1, 6], name: "security.mac.amfi.unsigned_code_policy", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[9, 1, 1, 7], name: "security.mac.amfi.verbose_cs", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 1, 8], name: "security.mac.amfi.allow_any_signature", kind: CTLFLAG_RD | CTLFLAG_WR | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[9, 1, 1, 9], name: "security.mac.amfi.dyld_policy_allow_all", kind: CTLFLAG_RD | CTLFLAG_WR | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[9, 1, 2, 1], name: "security.mac.asp.active", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[9, 1, 2, 2], name: "security.mac.asp.bastion_profile_hash", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[9, 1, 2, 3], name: "security.mac.asp.recovery_boot_mode", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },

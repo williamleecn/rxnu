@@ -2,8 +2,8 @@
 """macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Aqua Launch, Window Settlement, GOP Cursor Gate & Teardown.
 
 Re-exports declarative specs, coordinates, and viewport metrics from `macos26_gui_specs.py` while keeping
-`< 485` lines for Phase LXII `< 550`-line modularity, and provides LaunchAgent bootstrap (including `MachServices`),
-GOP/cursor verification, and deterministic `Cmd+Q` (`exit_code == 0`) teardown across all 32 Tahoe stages.
+`< 485` lines for Phase LXIII `< 500`-line modularity, and provides LaunchAgent bootstrap (including `MachServices`),
+GOP/cursor verification, and deterministic `Cmd+Q` (`exit_code == 0`) teardown across all 34 Tahoe stages.
 """
 
 from __future__ import annotations
@@ -37,18 +37,18 @@ from macos26_gui_workloads import (  # noqa: E402,F401
     GUEST_WB_SHIM_DYLIB, GUEST_XATTR_TMP, HELLO_CPP20_LINES, HELLO_TAHOE_C_LINES, HELLO_TAHOE_GO_LINES,
     LOOPBACK_HTTP_TOKEN, MUA_FENCE_SHUTDOWN_CMD, MUA_RESTORE_SHUTDOWN_CMD, PROFILING_8_SPECS,
     PROFILING_14_SPECS, PROFILING_20_SPECS, PROFILING_25_SPECS, PROFILING_35_SPECS, PROFILING_42_SPECS,
-    PROFILING_48_SPECS, PROFILING_54_SPECS, PROFILING_60_SPECS, PROFILING_66_SPECS,
+    PROFILING_48_SPECS, PROFILING_54_SPECS, PROFILING_60_SPECS, PROFILING_66_SPECS, PROFILING_72_SPECS,
     PY312_WAL_ASYNCIO_LINES, STAGE5_DATA_HTML_URI, STAGE5_HTML_BODY, STAGE5_HTTP_HOST, STAGE5_HTTP_PORT,
     STAGE5_HTTP_URL, STAGE5_OFFLINE_RES_HTML, TAHOE_PROOF_TOKEN, WEBKIT_SW_DEFAULTS_KEYS,
     WEBKIT_SW_PROGRAM_ARGS, seq_tokens, sh_quote_lines, sh_quote_word,
 )
 from macos26_gui_specs import (  # noqa: E402,F401
-    ACCESSIBILITY_VISUALS_AGENT_MACHO, ACTIVITY_MONITOR_MACHO, BOOT_PICKER_MACHO, BOOT_PICKER_STAGE_SPEC,
-    BOOT_RECOVERY_ASSISTANT_MACHO, DEVICE_RECOVERY_MACHO, DEVICE_RECOVERY_STAGE_SPEC,
+    ACCESSIBILITY_VISUALS_AGENT_MACHO, ACTIVITY_MONITOR_MACHO, APPSSO_AGENT_MACHO, BOOT_PICKER_MACHO,
+    BOOT_PICKER_STAGE_SPEC, BOOT_RECOVERY_ASSISTANT_MACHO, DEVICE_RECOVERY_MACHO, DEVICE_RECOVERY_STAGE_SPEC,
     DISKIMAGE_MOUNTER_MACHO, DISK_UTILITY_MACHO, DISK_UTILITY_STAGE_SPEC, EAPTLSTRUST_MACHO,
     FINDMYMAC_MESSENGER_MACHO, FONT_REGISTRY_UI_AGENT_MACHO, INSTALL_TAHOE_MACHO, INSTALL_TAHOE_STAGE_SPEC,
-    INSTALLATION_LOG_MACHO, INSTALLATION_LOG_STAGE_SPEC, KEY_RECOVERY_MACHO, KEY_RECOVERY_STAGE_SPEC,
-    LOCK_APP_MACHO, MACEACS_MACHO, MACEACS_STAGE_SPEC, MACOS_UPDATE_ASSISTANT_MACHO,
+    INSTALLATION_LOG_MACHO, INSTALLATION_LOG_STAGE_SPEC, INSTALLER_PROGRESS_MACHO, KEY_RECOVERY_MACHO,
+    KEY_RECOVERY_STAGE_SPEC, LOCK_APP_MACHO, MACEACS_MACHO, MACEACS_STAGE_SPEC, MACOS_UPDATE_ASSISTANT_MACHO,
     MACOS_UPDATE_ASSISTANT_STAGE_SPEC, NETAUTH_AGENT_MACHO, RECOVERY_DIAGNOSE_MACHO,
     RECOVERY_DIAGNOSE_NVRAM_CMD, RECOVERY_DIAGNOSE_STAGE_SPEC, RECOVERY_LOG_CLOSE_FALLBACK_XY,
     RECOVERY_LOG_VIEW_XY, SHARE_DISK_MACHO, SHARE_DISK_STAGE_SPEC, SPRINGBOARD_BASE_TOP_Y,
@@ -72,6 +72,11 @@ def check_tahoe_sched_exits(sched_text: str, allowed_sigterm_pids: set[int]) -> 
         "Boot Recovery Assistant", "Lock", "FindMyMacMessenger", "eaptlstrust",
         "webdav_cert_ui", "DiskImages UI Agent", "WiFiAgent", "AccessibilityVisualsAgent",
         "DiskImageMounter", "TextInputSwitcher", "FontRegistryUIAgent", "NetAuthAgent",
+        "Installer Progress", "AppSSOAgent",
+    )
+    helpers = (
+        "osinstallersetupd", "osishelperd", "OSInstallerSetup",
+        "InstallAssistant_springboard", "recoverydiagnosed", "startupdiskhelper",
     )
     for raw_ln in sched_text.splitlines():
         ln = raw_ln.strip()
@@ -82,13 +87,7 @@ def check_tahoe_sched_exits(sched_text: str, allowed_sigterm_pids: set[int]) -> 
             pid_v, code_v, comm = int(m.group(1)), int(m.group(2)), m.group(3)
             if code_v in (-15, -9) and (
                 pid_v in allowed_sigterm_pids or comm.startswith(TAHOE_CLEAN_CHILD_PREFIXES)
-                or any(
-                    h in comm
-                    for h in (
-                        "osinstallersetupd", "osishelperd", "OSInstallerSetup",
-                        "InstallAssistant_springboard", "recoverydiagnosed", "startupdiskhelper",
-                    )
-                )
+                or any(h in comm for h in helpers)
             ):
                 continue
             if any(tok in comm or comm.endswith(tok[:12]) for tok in (*CRITICAL_TAHOE_COMMS, *extra_comms)):

@@ -1,30 +1,11 @@
 #!/usr/bin/env python3
-"""
-`rxnu_sysmond_builder.py` (v2) — On-the-fly Cross-Compiler (`clang` + `lld -flavor darwin`)
-for RXNU's Clean-Room `x86_64-apple-darwin24.2` `/usr/libexec/sysmond` Daemon.
+"""On-the-fly Cross-Compiler (`clang` + `lld -flavor darwin`) for RXNU's Clean-Room `/usr/libexec/sysmond` Daemon.
 
-Powers both unmodified Apple CLI process tools (`/usr/bin/pgrep`, `/usr/bin/pkill`) and
-macOS RecoveryOS `Activity Monitor.app` (`v10.14` + `libsysmon.dylib` `sysmond-133`) over
-Mach XPC service `com.apple.sysmond`:
-  1. `Type 1` (`SYSMON_REQ_PROCESS`, 10-byte `Header`, bits `0..79`):
-     - Force-enables `pid` (`4`), `pti_total_user` (`23`), and `pti_total_system` (`24`)
-       whenever `CPUUsage` (`51`) or `PowerScore` (`52`) is requested (plus `60` when `52`
-       is requested) so `libsysmon.dylib` synthesizes live client-side `Δcpu / ΔTimestamp`.
-     - Queries `proc_listpids(PROC_ALL_PIDS)`, `proc_pidinfo(PROC_PIDTBSDINFO = 3)`,
-       `proc_pidinfo(PROC_PIDTASKINFO = 4)`, `proc_pidinfo(PROC_PIDPATHINFO = 11)`, and
-       `sysctl([CTL_KERN, KERN_PROCARGS2, pid])`.
-     - Emits exact XPC value types expected by `Activity Monitor.app` and `pgrep`/`pkill`
-       (`xpc_double` for `51, 52, 62`; `xpc_bool` for `56`; `xpc_array` of `xpc_string`
-       for `44`; `xpc_string` for `12, 13, 43`; `xpc_date` for `20`; `xpc_uint64` for all
-       integer metrics) while preserving `xpc_array_get_count(row) == popcount(Header)`.
-  2. `Type 2` (`SYSMON_REQ_SYSTEM`, 5-byte `Header`, bits `0..39`, 1 row):
-     - Queries `sysctlbyname("hw.memsize")`, `sysctlbyname("hw.ncpu")`, and
-       `host_statistics64(mach_host_self(), HOST_VM_INFO64 = 4)`.
-     - Enforces `attr[34] (internal + external) >= attr[14] (external)` and
-       `attr[38] (active + wire + compressor + purgeable) >= attr[33] (purgeable)` so
-       `Activity Monitor.app` system memory gauges never underflow.
-  3. `Type 3` (`SYSMON_REQ_COALITION`, 2-byte `Header`, bits `0..15`):
-     - Returns valid header and empty `Table` array.
+Powers unmodified Apple CLI process tools (`/usr/bin/pgrep`, `/usr/bin/pkill`) and RecoveryOS
+`Activity Monitor.app` (`libsysmon.dylib` `sysmond-133`) over Mach XPC service `com.apple.sysmond`:
+  1. `Type 1` (`SYSMON_REQ_PROCESS`, 10-byte `Header`, bits `0..79`): live process/CPU/memory rows.
+  2. `Type 2` (`SYSMON_REQ_SYSTEM`, 5-byte `Header`, bits `0..39`, 1 row): `hw.memsize`, `hw.ncpu`, `HOST_VM_INFO64`.
+  3. `Type 3` (`SYSMON_REQ_COALITION`, 2-byte `Header`, bits `0..15`): valid header + empty `Table`.
 """
 
 import hashlib
@@ -86,27 +67,20 @@ static void count_live_procs_and_threads(uint64_t *out_procs, uint64_t *out_thre
 static xpc_object_t build_system_table(const uint8_t hdr_bits[5]) {
     xpc_object_t table = xpc_array_create(NULL, 0);
     xpc_object_t row = xpc_array_create(NULL, 0);
-
     uint64_t memsize = 0;
     size_t memsize_len = sizeof(memsize);
     if (sysctlbyname("hw.memsize", &memsize, &memsize_len, NULL, 0) != 0 || memsize < (256ULL << 20)) {
         int mib_mem[2] = { CTL_HW, HW_MEMSIZE };
         memsize_len = sizeof(memsize);
-        if (sysctl(mib_mem, 2, &memsize, &memsize_len, NULL, 0) != 0 || memsize < (256ULL << 20)) {
-            memsize = 2147483648ULL;
-        }
+        if (sysctl(mib_mem, 2, &memsize, &memsize_len, NULL, 0) != 0 || memsize < (256ULL << 20)) memsize = 2147483648ULL;
     }
-
     uint32_t ncpu = 0;
     size_t ncpu_len = sizeof(ncpu);
     if (sysctlbyname("hw.ncpu", &ncpu, &ncpu_len, NULL, 0) != 0 || ncpu == 0) {
         int mib_cpu[2] = { CTL_HW, HW_NCPU };
         ncpu_len = sizeof(ncpu);
-        if (sysctl(mib_cpu, 2, &ncpu, &ncpu_len, NULL, 0) != 0 || ncpu == 0) {
-            ncpu = 1U;
-        }
+        if (sysctl(mib_cpu, 2, &ncpu, &ncpu_len, NULL, 0) != 0 || ncpu == 0) ncpu = 1U;
     }
-
     uint64_t total_pages = memsize >> 12;
     if (total_pages < 65536ULL) total_pages = 524288ULL;
 
@@ -117,32 +91,20 @@ static xpc_object_t build_system_table(const uint8_t hdr_bits[5]) {
 
     uint64_t free_pages, active_pages, inactive_pages, wire_pages;
     uint64_t purgeable_pages, speculative_pages, compressor_pages, external_pages, internal_pages;
-
     if (kr == 0 && vm_cnt >= 36U) {
-        free_pages = (uint64_t)vm64.free_count;
-        active_pages = (uint64_t)vm64.active_count;
-        inactive_pages = (uint64_t)vm64.inactive_count;
-        wire_pages = (uint64_t)vm64.wire_count;
-        purgeable_pages = (uint64_t)vm64.purgeable_count;
-        speculative_pages = (uint64_t)vm64.speculative_count;
-        compressor_pages = (uint64_t)vm64.compressor_page_count;
-        external_pages = (uint64_t)vm64.external_page_count;
+        free_pages = (uint64_t)vm64.free_count; active_pages = (uint64_t)vm64.active_count;
+        inactive_pages = (uint64_t)vm64.inactive_count; wire_pages = (uint64_t)vm64.wire_count;
+        purgeable_pages = (uint64_t)vm64.purgeable_count; speculative_pages = (uint64_t)vm64.speculative_count;
+        compressor_pages = (uint64_t)vm64.compressor_page_count; external_pages = (uint64_t)vm64.external_page_count;
         internal_pages = (uint64_t)vm64.internal_page_count;
     } else {
-        wire_pages = 12288ULL;
-        external_pages = 2048ULL;
-        internal_pages = 8192ULL;
-        active_pages = 10240ULL;
-        inactive_pages = 2048ULL;
-        purgeable_pages = 512ULL;
-        speculative_pages = 256ULL;
-        compressor_pages = 0ULL;
+        wire_pages = 12288ULL; external_pages = 2048ULL; internal_pages = 8192ULL;
+        active_pages = 10240ULL; inactive_pages = 2048ULL; purgeable_pages = 512ULL;
+        speculative_pages = 256ULL; compressor_pages = 0ULL;
         free_pages = (total_pages > 25088ULL) ? (total_pages - 25088ULL) : 4096ULL;
     }
-
     uint64_t attr34_app_plus_ext = internal_pages + external_pages;
     if (attr34_app_plus_ext < external_pages) attr34_app_plus_ext = external_pages;
-
     uint64_t used_core_pages = active_pages + wire_pages + compressor_pages;
     if (used_core_pages > total_pages) used_core_pages = total_pages;
     uint64_t attr38_used_plus_purge = used_core_pages + purgeable_pages;
@@ -152,20 +114,18 @@ static xpc_object_t build_system_table(const uint8_t hdr_bits[5]) {
     if (bitarray_test(hdr_bits, 5, 23) || bitarray_test(hdr_bits, 5, 24)) {
         count_live_procs_and_threads(&total_procs, &total_threads);
     }
-
     for (unsigned int bit = 0; bit < 40U; bit++) {
         if (!bitarray_test(hdr_bits, 5, bit)) continue;
         uint64_t v = 0ULL;
         switch (bit) {
-            case 1:  v = 0ULL; break;
-            case 2:  v = (uint64_t)ncpu; break;
-            case 3:  v = free_pages; break;
-            case 4:  v = wire_pages; break;
-            case 5:  v = active_pages; break;
-            case 6:  v = inactive_pages; break;
-            case 7:  v = vm64.faults; break;
-            case 8:  v = vm64.cow_faults; break;
-            case 9:  v = vm64.zero_fill_count; break;
+            case 2: v = (uint64_t)ncpu; break;
+            case 3: v = free_pages; break;
+            case 4: v = wire_pages; break;
+            case 5: v = active_pages; break;
+            case 6: v = inactive_pages; break;
+            case 7: v = vm64.faults; break;
+            case 8: v = vm64.cow_faults; break;
+            case 9: v = vm64.zero_fill_count; break;
             case 10: v = vm64.reactivations; break;
             case 11: v = vm64.pageins; break;
             case 12: v = vm64.pageouts; break;
@@ -185,12 +145,8 @@ static xpc_object_t build_system_table(const uint8_t hdr_bits[5]) {
             default: v = 0ULL; break;
         }
         xpc_object_t xv = xpc_uint64_create(v);
-        if (xv) {
-            xpc_array_append_value(row, xv);
-            xpc_release(xv);
-        }
+        if (xv) { xpc_array_append_value(row, xv); xpc_release(xv); }
     }
-
     xpc_array_append_value(table, row);
     xpc_release(row);
     return table;
@@ -199,59 +155,39 @@ static xpc_object_t build_system_table(const uint8_t hdr_bits[5]) {
 static void handle_sysmond_request(xpc_connection_t peer, xpc_object_t msg) {
     uint64_t req_type = xpc_dictionary_get_uint64(msg, "Type");
     if (req_type == 0) req_type = 1;
-
     size_t hdr_len = (req_type == 2) ? 5U : ((req_type == 3) ? 2U : 10U);
     uint8_t hdr_bits[10];
     memset(hdr_bits, 0, sizeof(hdr_bits));
-
     size_t attr_len = 0;
     const void *attr_ptr = xpc_dictionary_get_data(msg, "Attributes", &attr_len);
     int has_attrs = (attr_ptr != NULL && attr_len > 0);
-    if (has_attrs) {
-        memcpy(hdr_bits, attr_ptr, (attr_len < hdr_len) ? attr_len : hdr_len);
-    }
+    if (has_attrs) memcpy(hdr_bits, attr_ptr, (attr_len < hdr_len) ? attr_len : hdr_len);
 
     if (req_type == 1) {
         if (!has_attrs) {
-            static const uint8_t k_default_proc_bits[] = {
-                1, 2, 4, 5, 6, 12, 13, 15, 21, 22, 23, 24, 36, 44, 50, 51, 53, 55, 66
-            };
-            for (size_t i = 0; i < sizeof(k_default_proc_bits); i++) {
-                bitarray_set(hdr_bits, 10, k_default_proc_bits[i]);
-            }
+            static const uint8_t k_def_p[] = {1, 2, 4, 5, 6, 12, 13, 15, 21, 22, 23, 24, 36, 44, 50, 51, 53, 55, 66};
+            for (size_t i = 0; i < sizeof(k_def_p); i++) bitarray_set(hdr_bits, 10, k_def_p[i]);
         }
         if (!has_attrs || bitarray_test(hdr_bits, 10, 51) || bitarray_test(hdr_bits, 10, 52)) {
-            bitarray_set(hdr_bits, 10, 4);
-            bitarray_set(hdr_bits, 10, 23);
-            bitarray_set(hdr_bits, 10, 24);
-            if (bitarray_test(hdr_bits, 10, 52)) {
-                bitarray_set(hdr_bits, 10, 60);
-            }
+            bitarray_set(hdr_bits, 10, 4); bitarray_set(hdr_bits, 10, 23); bitarray_set(hdr_bits, 10, 24);
+            if (bitarray_test(hdr_bits, 10, 52)) bitarray_set(hdr_bits, 10, 60);
         }
     } else if (req_type == 2 && !has_attrs) {
-        static const uint8_t k_default_sys_bits[] = {
-            1, 4, 14, 20, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 36, 38
-        };
-        for (size_t i = 0; i < sizeof(k_default_sys_bits); i++) {
-            bitarray_set(hdr_bits, 5, k_default_sys_bits[i]);
-        }
+        static const uint8_t k_def_s[] = {1, 4, 14, 20, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 36, 38};
+        for (size_t i = 0; i < sizeof(k_def_s); i++) bitarray_set(hdr_bits, 5, k_def_s[i]);
     }
 
     xpc_object_t rep = xpc_dictionary_create_reply(msg);
     if (!rep) rep = xpc_dictionary_create(NULL, NULL, 0);
     if (!rep) return;
-
     xpc_object_t ts = xpc_date_create_from_current();
     if (ts) { xpc_dictionary_set_value(rep, "Timestamp", ts); xpc_release(ts); }
-
     xpc_object_t hdr = xpc_data_create(hdr_bits, hdr_len);
     if (hdr) { xpc_dictionary_set_value(rep, "Header", hdr); xpc_release(hdr); }
-
     xpc_object_t table = (req_type == 1)
         ? build_process_table(hdr_bits)
         : ((req_type == 2) ? build_system_table(hdr_bits) : xpc_array_create(NULL, 0));
     if (table) { xpc_dictionary_set_value(rep, "Table", table); xpc_release(table); }
-
     xpc_connection_send_message(peer, rep);
     xpc_release(rep);
 }
@@ -267,16 +203,13 @@ int main(void) {
                 xpc_connection_t peer = (xpc_connection_t)ev;
                 xpc_connection_set_target_queue(peer, q);
                 xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
-                    if (xpc_get_type(msg) == XPC_TYPE_DICTIONARY) {
-                        handle_sysmond_request(peer, msg);
-                    }
+                    if (xpc_get_type(msg) == XPC_TYPE_DICTIONARY) handle_sysmond_request(peer, msg);
                 });
                 xpc_connection_resume(peer);
             }
         });
         xpc_connection_resume(sysmon_listener);
     }
-
     xpc_connection_t ip_listener = xpc_connection_create_mach_service(
         "com.apple.InstallerProgress", q, XPC_CONNECTION_MACH_SERVICE_LISTENER
     );
@@ -285,14 +218,10 @@ int main(void) {
             if (xpc_get_type(ev) == XPC_TYPE_CONNECTION) {
                 xpc_connection_t peer = (xpc_connection_t)ev;
                 unsigned int slot = g_installer_ring_pos++ & 63U;
-                if (g_installer_peers[slot]) {
-                    xpc_release(g_installer_peers[slot]);
-                }
+                if (g_installer_peers[slot]) xpc_release(g_installer_peers[slot]);
                 g_installer_peers[slot] = (xpc_connection_t)xpc_retain(peer);
                 xpc_connection_set_target_queue(peer, q);
-                xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
-                    (void)msg;
-                });
+                xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) { (void)msg; });
                 xpc_connection_resume(peer);
             }
         });
@@ -312,31 +241,25 @@ def resolve_host_darwin_cross_toolchain() -> Tuple[str, List[str]]:
         None,
     )
     if not clang_bin:
-        raise RuntimeError("Host `clang` is required to cross-compile x86_64-apple-darwin24.2 sysmond")
-
+        raise RuntimeError("Host `clang` is required to cross-compile sysmond")
     ld_cmd: Optional[List[str]] = None
     for cand in ("ld64.lld", "ld64.lld-18", "ld64.lld-17", "ld64.lld-16", "ld64.lld-15", "ld64.lld-14", "/usr/lib/llvm-14/bin/ld64.lld"):
         resolved = cand if Path(cand).is_file() else shutil.which(cand)
         if resolved:
             ld_cmd = [resolved]
             break
-
     if ld_cmd is None:
-        for flavor_cand in (
-            shutil.which("lld"),
-            shutil.which("lld-14"),
-            shutil.which("rust-lld"),
+        for fc in (
+            shutil.which("lld"), shutil.which("lld-14"), shutil.which("rust-lld"),
             "/usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld",
         ):
-            if flavor_cand and Path(flavor_cand).is_file():
-                ld_cmd = [flavor_cand, "-flavor", "darwin"]
+            if fc and Path(fc).is_file():
+                ld_cmd = [fc, "-flavor", "darwin"]
                 break
-
     if ld_cmd is None and sys.platform == "darwin" and shutil.which("ld"):
         ld_cmd = [shutil.which("ld")]  # type: ignore[list-item]
-
     if ld_cmd is None:
-        raise RuntimeError("Host `ld64.lld` / `lld` is required to link x86_64-apple-darwin24.2 sysmond")
+        raise RuntimeError("Host `ld64.lld` / `lld` is required to link sysmond")
     return clang_bin, ld_cmd
 
 
@@ -394,9 +317,7 @@ def inspect_and_verify_sysmond_macho(raw: bytes) -> Dict[str, object]:
     ident = ""
     for i in range(sb_cnt):
         stype, soff = struct.unpack_from(">II", sb, 12 + i * 8)
-        if stype != CSSLOT_CODEDIRECTORY and not (
-            CSSLOT_ALTERNATE_CODEDIRECTORIES <= stype < CSSLOT_ALTERNATE_CODEDIRECTORIES + 8
-        ):
+        if stype != CSSLOT_CODEDIRECTORY and not (CSSLOT_ALTERNATE_CODEDIRECTORIES <= stype < CSSLOT_ALTERNATE_CODEDIRECTORIES + 8):
             continue
         cd_magic, cd_len = struct.unpack_from(">II", sb, soff)
         if cd_magic != CSMAGIC_CODEDIRECTORY:
@@ -409,10 +330,8 @@ def inspect_and_verify_sysmond_macho(raw: bytes) -> Dict[str, object]:
             continue
         page_sz = 1 << page_shift
         for slot in range(n_code):
-            p_start = slot * page_sz
-            p_end = min(p_start + page_sz, code_limit)
-            expected = cd[hash_off + slot * 32 : hash_off + (slot + 1) * 32]
-            if hashlib.sha256(raw[p_start:p_end]).digest() != expected:
+            p_start, p_end = slot * page_sz, min((slot + 1) * page_sz, code_limit)
+            if hashlib.sha256(raw[p_start:p_end]).digest() != cd[hash_off + slot * 32 : hash_off + (slot + 1) * 32]:
                 raise RuntimeError(f"sysmond CS_CodeDirectory SHA-256 mismatch on page {slot}")
             verified_pages += 1
 
@@ -420,66 +339,48 @@ def inspect_and_verify_sysmond_macho(raw: bytes) -> Dict[str, object]:
         raise RuntimeError("sysmond CS_CodeDirectory contained 0 verified SHA-256 pages")
 
     return {
-        "size": len(raw),
-        "ncmds": ncmds,
-        "ident": ident,
-        "load_dylibs": load_dylibs,
-        "imported_symbols": sorted(imported_symbols),
-        "verified_pages": verified_pages,
+        "size": len(raw), "ncmds": ncmds, "ident": ident, "load_dylibs": load_dylibs,
+        "imported_symbols": sorted(imported_symbols), "verified_pages": verified_pages,
         "sha256": hashlib.sha256(raw).hexdigest(),
     }
 
 
 def build_sysmond_macho() -> bytes:
-    """Compiles `/usr/libexec/sysmond` (`x86_64-apple-darwin24.2`) in a temporary directory and returns raw Mach-O bytes."""
+    """Compiles `/usr/libexec/sysmond` (`x86_64-apple-macos26.0`) in a temporary directory and returns raw Mach-O bytes."""
     clang_bin, ld_cmd = resolve_host_darwin_cross_toolchain()
-
     with tempfile.TemporaryDirectory(prefix="rxnu_sysmond_") as td:
         td_p = Path(td)
-        c_file = td_p / "sysmond.c"
-        o_file = td_p / "sysmond.o"
-        out_bin = td_p / "sysmond"
+        c_file, o_file, out_bin = td_p / "sysmond.c", td_p / "sysmond.o", td_p / "sysmond"
         sdk_lib = td_p / "usr" / "lib"
         sdk_lib.mkdir(parents=True, exist_ok=True)
-
         c_file.write_text(SYSMOND_C_SOURCE, encoding="utf-8")
         (sdk_lib / "libSystem.tbd").write_text(SYSMOND_LIBSYSTEM_TBD, encoding="utf-8")
         (sdk_lib / "libSystem.B.tbd").write_text(SYSMOND_LIBSYSTEM_TBD, encoding="utf-8")
-
         subprocess.run(
             [
-                clang_bin, "--target=x86_64-apple-darwin24.2", "-mmacosx-version-min=15.0",
-                "-O2", "-fPIE", "-fblocks", "-fno-stack-protector",
-                "-Wall", "-Wextra", "-Werror", "-c", str(c_file), "-o", str(o_file),
+                clang_bin, "--target=x86_64-apple-macos26.0", "-O2", "-fPIE", "-fblocks",
+                "-fno-stack-protector", "-Wall", "-Wextra", "-Werror", "-c", str(c_file), "-o", str(o_file),
             ],
             check=True,
         )
         subprocess.run(
             [
-                *ld_cmd, "-arch", "x86_64", "-platform_version", "macos", "15.0.0", "15.2",
+                *ld_cmd, "-arch", "x86_64", "-platform_version", "macos", "26.0.0", "26.7",
                 "-execute", "-pie", "-adhoc_codesign", "-syslibroot", str(td_p),
                 "-L", str(sdk_lib), "-lSystem", str(o_file), "-o", str(out_bin),
             ],
             check=True,
         )
         raw = out_bin.read_bytes()
-
     inspect_and_verify_sysmond_macho(raw)
     return raw
 
 
 __all__ = [
-    "CSMAGIC_EMBEDDED_SIGNATURE",
-    "CSMAGIC_CODEDIRECTORY",
-    "CSSLOT_CODEDIRECTORY",
-    "CSSLOT_ALTERNATE_CODEDIRECTORIES",
-    "CS_HASHTYPE_SHA256",
-    "_TBD_HEADER",
-    "SYSMOND_LIBSYSTEM_TBD",
-    "SYSMOND_C_SOURCE",
-    "resolve_host_darwin_cross_toolchain",
-    "inspect_and_verify_sysmond_macho",
-    "build_sysmond_macho",
+    "CSMAGIC_EMBEDDED_SIGNATURE", "CSMAGIC_CODEDIRECTORY", "CSSLOT_CODEDIRECTORY",
+    "CSSLOT_ALTERNATE_CODEDIRECTORIES", "CS_HASHTYPE_SHA256", "_TBD_HEADER",
+    "SYSMOND_LIBSYSTEM_TBD", "SYSMOND_C_SOURCE", "resolve_host_darwin_cross_toolchain",
+    "inspect_and_verify_sysmond_macho", "build_sysmond_macho",
 ]
 
 

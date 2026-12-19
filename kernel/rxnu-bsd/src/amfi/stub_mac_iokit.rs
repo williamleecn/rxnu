@@ -1,15 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Compatibility `MH_DYLIB` Stub Synthesizer, BSD `#381 __mac_syscall` Router & `AMFI` IOKit Service.
+//! Compatibility `MH_DYLIB` Stub Synthesizer (`SafeEjectGPU` + `RecapPerformanceTesting`)
+//! & Re-exported `#381 __mac_syscall` Router / `AppleMobileFileIntegrity` IOKit Service.
+
+#[path = "stub_mac_iokit_p63.rs"]
+mod stub_mac_iokit_p63;
+pub use self::stub_mac_iokit_p63::*;
 
 use super::*;
-use crate::proc::BsdProcess;
-use rio_kit::{
-    CountSpec, IoRegistry, MethodArgs, MethodSpec, RegistryEntry, ServiceInstance, SizeSpec,
-    TaskCredentials, UserClient,
-};
-use rxnu_mach::KernReturn;
-use rxnu_osserialize::{OsValue, PropMap};
 
 #[inline]
 fn uleb128_len(mut val: u64) -> usize {
@@ -143,7 +141,6 @@ pub fn build_adhoc_signed_compat_stub_dylib(
     syms.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     syms.dedup();
 
-    // 1. Monotonic `__LINKEDIT` tables: `chained_fixups < exports_trie < symtab < strtab < code_signature`.
     let mut le = Vec::with_capacity(512);
     let cf_off = LINKEDIT_OFF;
     for &w in &[0u32, 32, 48, 48, 0, 1, 0, 0, 2, 0, 0, 0] {
@@ -171,7 +168,7 @@ pub fn build_adhoc_signed_compat_stub_dylib(
     let symoff = LINKEDIT_OFF + (le.len() as u32);
     for &n_strx in &str_offsets {
         le.extend_from_slice(&n_strx.to_le_bytes());
-        le.extend_from_slice(&[0x03, 0x00, 0x00, 0x00]); // N_ABS (0x02) | N_EXT (0x01), NO_SECT
+        le.extend_from_slice(&[0x03, 0x00, 0x00, 0x00]);
         le.extend_from_slice(&0u64.to_le_bytes());
     }
 
@@ -179,14 +176,12 @@ pub fn build_adhoc_signed_compat_stub_dylib(
     let strsize = strtab.len() as u32;
     le.extend_from_slice(&strtab);
 
-    // 2. Mach-O 64 Load Commands (`MH_DYLIB`, no `__PAGEZERO`).
     let mut cmds = Vec::with_capacity(640);
     let pad16 = |s: &[u8]| -> [u8; 16] {
         let mut b = [0u8; 16];
         b[..s.len()].copy_from_slice(s);
         b
     };
-    // LC_SEGMENT_64 `__TEXT` (72 + 80 = 152 bytes) with 1 section `__TEXT,__text` @ 0x400
     cmds.extend_from_slice(&0x19u32.to_le_bytes());
     cmds.extend_from_slice(&152u32.to_le_bytes());
     cmds.extend_from_slice(&pad16(b"__TEXT"));
@@ -203,7 +198,6 @@ pub fn build_adhoc_signed_compat_stub_dylib(
     for &w in &[0x400u32, 2, 0, 0, 0x8000_0400, 0, 0, 0] {
         cmds.extend_from_slice(&w.to_le_bytes());
     }
-    // LC_SEGMENT_64 `__LINKEDIT` (72 bytes) @ 0x1000
     let le_vmsz = ((le.len() as u64).max(1) + 0x3FFF) & !0x3FFFu64;
     cmds.extend_from_slice(&0x19u32.to_le_bytes());
     cmds.extend_from_slice(&72u32.to_le_bytes());
@@ -225,10 +219,10 @@ pub fn build_adhoc_signed_compat_stub_dylib(
     let mut id_path = Vec::with_capacity(install_name.len() + 1);
     id_path.extend_from_slice(install_name.as_bytes());
     id_path.push(0);
-    push_dylib(&mut cmds, 0x0D, 1, &id_path, current_version, compat_version); // LC_ID_DYLIB
+    push_dylib(&mut cmds, 0x0D, 1, &id_path, current_version, compat_version);
     for &(cmd, off_v, sz_v) in &[
-        (0x8000_0034u32, cf_off, cf_sz),     // LC_DYLD_CHAINED_FIXUPS
-        (0x8000_0033u32, trie_off, trie_sz), // LC_DYLD_EXPORTS_TRIE
+        (0x8000_0034u32, cf_off, cf_sz),
+        (0x8000_0033u32, trie_off, trie_sz),
     ] {
         for &w in &[cmd, 16, off_v, sz_v] {
             cmds.extend_from_slice(&w.to_le_bytes());
@@ -236,22 +230,22 @@ pub fn build_adhoc_signed_compat_stub_dylib(
     }
     let nsyms = syms.len() as u32;
     for &w in &[0x02u32, 24, symoff, nsyms, stroff, strsize] {
-        cmds.extend_from_slice(&w.to_le_bytes()); // LC_SYMTAB
+        cmds.extend_from_slice(&w.to_le_bytes());
     }
     for &w in &[0x0Bu32, 80, 0, 0, 0, nsyms, nsyms, 0] {
-        cmds.extend_from_slice(&w.to_le_bytes()); // LC_DYSYMTAB header + local/extdef/undef
+        cmds.extend_from_slice(&w.to_le_bytes());
     }
     cmds.extend_from_slice(&[0u8; 48]);
-    cmds.extend_from_slice(&0x1Bu32.to_le_bytes()); // LC_UUID
+    cmds.extend_from_slice(&0x1Bu32.to_le_bytes());
     cmds.extend_from_slice(&24u32.to_le_bytes());
     cmds.extend_from_slice(&uuid_16);
     for &w in &[0x32u32, 24, 1, 0x000F_0000, 0x000F_0200, 0] {
-        cmds.extend_from_slice(&w.to_le_bytes()); // LC_BUILD_VERSION
+        cmds.extend_from_slice(&w.to_le_bytes());
     }
     for &w in &[0x2Au32, 16, 0, 0] {
-        cmds.extend_from_slice(&w.to_le_bytes()); // LC_SOURCE_VERSION
+        cmds.extend_from_slice(&w.to_le_bytes());
     }
-    push_dylib(&mut cmds, 0x0C, 2, LIBSYS_PATH, 0x0001_0000, 0x0001_0000); // LC_LOAD_DYLIB
+    push_dylib(&mut cmds, 0x0C, 2, LIBSYS_PATH, 0x0001_0000, 0x0001_0000);
     if 32 + cmds.len() > 0x400 {
         return Err(Errno::Einval);
     }
@@ -262,14 +256,13 @@ pub fn build_adhoc_signed_compat_stub_dylib(
         raw[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
     }
     raw[32..32 + cmds.len()].copy_from_slice(&cmds);
-    raw[0x400..0x404].copy_from_slice(&[0x31, 0xC0, 0xC3, 0x90]); // xor eax, eax; ret; nop
+    raw[0x400..0x404].copy_from_slice(&[0x31, 0xC0, 0xC3, 0x90]);
     raw[LINKEDIT_OFF as usize..].copy_from_slice(&le);
     sign_macho64_bytes_adhoc(&raw, code_sign_id)
 }
 
 /// Synthesizes and ad-hoc signs (`CS_CodeDirectory` SHA-256) a pure-Rust 64-bit `MH_DYLIB` for
-/// `/System/Library/PrivateFrameworks/SafeEjectGPU.framework/Versions/A/SafeEjectGPU` exporting
-/// `_OBJC_CLASS_$_SafeEjectGPU` and `_OBJC_METACLASS_$_SafeEjectGPU` as `EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE = 0` (`nil`)!
+/// `/System/Library/PrivateFrameworks/SafeEjectGPU.framework/Versions/A/SafeEjectGPU`.
 pub fn build_adhoc_signed_nil_safeejectgpu_dylib() -> BsdResult<Vec<u8>> {
     build_adhoc_signed_compat_stub_dylib(
         "/System/Library/PrivateFrameworks/SafeEjectGPU.framework/Versions/A/SafeEjectGPU",
@@ -285,8 +278,7 @@ pub fn build_adhoc_signed_nil_safeejectgpu_dylib() -> BsdResult<Vec<u8>> {
 }
 
 /// Synthesizes and ad-hoc signs (`CS_CodeDirectory` SHA-256) a pure-Rust 64-bit `MH_DYLIB` for
-/// `/System/Library/PrivateFrameworks/RecapPerformanceTesting.framework/Versions/A/RecapPerformanceTesting`
-/// exporting all 3 `RPT*` ObjC classes & metaclasses imported by `TextEdit.app` as `KIND_ABSOLUTE = 0` (`nil`)!
+/// `/System/Library/PrivateFrameworks/RecapPerformanceTesting.framework/Versions/A/RecapPerformanceTesting`.
 pub fn build_adhoc_signed_nil_recap_dylib() -> BsdResult<Vec<u8>> {
     build_adhoc_signed_compat_stub_dylib(
         "/System/Library/PrivateFrameworks/RecapPerformanceTesting.framework/Versions/A/RecapPerformanceTesting",
@@ -303,215 +295,4 @@ pub fn build_adhoc_signed_nil_recap_dylib() -> BsdResult<Vec<u8>> {
             "_OBJC_METACLASS_$_RPTTestRunner",
         ],
     )
-}
-
-/// Evaluates BSD `#381 __mac_syscall(const char *policy, int call, void *arg)` (`xnu/security/mac_base.c`).
-pub fn evaluate_mac_syscall(
-    proc: &BsdProcess,
-    policy_uptr: u64,
-    call: i32,
-    arg_uptr: u64,
-) -> BsdResult<i64> {
-    let inner = global_amfi_inner();
-    inner.mac_policy_queries.fetch_add(1, Ordering::Relaxed);
-
-    if policy_uptr < 0x1000 {
-        return Ok(0);
-    }
-    let policy = proc
-        .task
-        .vm
-        .lock()
-        .read_user_cstring(policy_uptr, 64)
-        .unwrap_or_default();
-
-    match policy.as_str() {
-        "Sandbox" => return crate::sandbox::evaluate_sandbox_mac_syscall(proc, call, arg_uptr),
-        "ASP" => return crate::sandbox::evaluate_syspolicy_mac_syscall(proc, call, arg_uptr),
-        "AMFI" => match call {
-            AMFI_SYSCALL_CHECK_DYLD_POLICY_SELF => {
-                if arg_uptr >= 0x1000 {
-                    let raw = proc
-                        .task
-                        .vm
-                        .lock()
-                        .read_user_bytes(arg_uptr, 16)
-                        .map_err(Errno::from_kern_return)?;
-                    let out_uptr = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-                    if out_uptr >= 0x1000 {
-                        let mask = compute_amfi_dyld_policy_self_mask(proc);
-                        proc.task
-                            .vm
-                            .lock()
-                            .write_user_bytes(out_uptr, &mask.to_le_bytes())
-                            .map_err(Errno::from_kern_return)?;
-                    }
-                }
-                return Ok(0);
-            }
-            AMFI_SYSCALL_GET_DEVELOPMENT_MODE => return Ok(0),
-            AMFI_SYSCALL_CDHASH_IN_TRUSTCACHE => {
-                if arg_uptr >= 0x1000 {
-                    let raw = proc
-                        .task
-                        .vm
-                        .lock()
-                        .read_user_bytes(arg_uptr, 32)
-                        .map_err(Errno::from_kern_return)?;
-                    let non_zero = raw[..20].iter().any(|&b| b != 0);
-                    let mut cdhash = [0u8; 20];
-                    cdhash.copy_from_slice(&raw[..20]);
-                    let trusted = u64::from(non_zero || is_cdhash_in_trust_cache(&cdhash));
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(arg_uptr + 24, &trusted.to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
-                }
-                return Ok(0);
-            }
-            AMFI_SYSCALL_LAUNCH_CONSTRAINT_MATCHES_PROCESS => {
-                if arg_uptr >= 0x1000 {
-                    let raw_res = proc.task.vm.lock().read_user_bytes(arg_uptr, 64);
-                    if let Ok(raw) = raw_res {
-                        let out_err_ptr = u64::from_le_bytes(raw[48..56].try_into().unwrap());
-                        let out_err_len = u64::from_le_bytes(raw[56..64].try_into().unwrap());
-                        if out_err_ptr >= 0x1000 && out_err_len >= 4 {
-                            let _ = proc
-                                .task
-                                .vm
-                                .lock()
-                                .write_user_bytes(out_err_ptr, &0u32.to_le_bytes());
-                        }
-                    }
-                }
-                return Ok(0);
-            }
-            _ => return Ok(0),
-        },
-        _ => {}
-    }
-    Ok(0)
-}
-
-#[derive(Clone)]
-pub struct AppleMobileFileIntegrityService {
-    inner: Arc<AmfiTrustCacheInner>,
-}
-
-impl Default for AppleMobileFileIntegrityService {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AppleMobileFileIntegrityService {
-    pub fn new() -> Self {
-        Self {
-            inner: global_amfi_inner(),
-        }
-    }
-}
-
-static AMFI_METHODS: [MethodSpec; 2] = [
-    MethodSpec {
-        selector: K_AMFI_VERIFY_CDHASH,
-        scalar_in: CountSpec::Exact(0),
-        struct_in: SizeSpec::Exact(CS_CDHASH_LEN),
-        scalar_out: CountSpec::Exact(1),
-        struct_out: SizeSpec::Exact(0),
-        allow_async: false,
-    },
-    MethodSpec {
-        selector: K_AMFI_GET_TRUST_STATE,
-        scalar_in: CountSpec::Exact(0),
-        struct_in: SizeSpec::Exact(0),
-        scalar_out: CountSpec::Exact(3),
-        struct_out: SizeSpec::Exact(0),
-        allow_async: false,
-    },
-];
-
-pub struct AppleMobileFileIntegrityUserClient {
-    inner: Arc<AmfiTrustCacheInner>,
-}
-
-impl UserClient for AppleMobileFileIntegrityUserClient {
-    fn client_class_name(&self) -> &'static str {
-        "AppleMobileFileIntegrityUserClient"
-    }
-
-    fn method_table(&self) -> &'static [MethodSpec] {
-        &AMFI_METHODS
-    }
-
-    fn call_sync(&self, selector: u32, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
-        match selector {
-            K_AMFI_VERIFY_CDHASH => {
-                if args.struct_in.len() != CS_CDHASH_LEN {
-                    return Err(KernReturn::IoBadArgument);
-                }
-                let mut cdh = [0u8; CS_CDHASH_LEN];
-                cdh.copy_from_slice(args.struct_in);
-                let trusted = self.inner.trusted_cdhashes.lock().contains(&cdh);
-                args.scalars_out.push(u64::from(trusted));
-                Ok(())
-            }
-            K_AMFI_GET_TRUST_STATE => {
-                args.scalars_out
-                    .push(self.inner.trusted_cdhashes.lock().len() as u64);
-                args.scalars_out
-                    .push(self.inner.verified_binaries.load(Ordering::Acquire));
-                args.scalars_out.push(HOST_AMFID_PORT as u64);
-                Ok(())
-            }
-            _ => Err(KernReturn::IoUnsupported),
-        }
-    }
-}
-
-impl ServiceInstance for AppleMobileFileIntegrityService {
-    fn class_name(&self) -> &'static str {
-        "AppleMobileFileIntegrity"
-    }
-
-    fn export_properties(&self, out: &mut PropMap) {
-        out.insert(
-            "IOUserClientClass",
-            OsValue::string("AppleMobileFileIntegrityUserClient"),
-        );
-        out.insert("HostSpecialPort", OsValue::u64(HOST_AMFID_PORT as u64));
-        out.insert("AMFIAllowNonPlatform", OsValue::Bool(true));
-        out.insert(
-            "TrustedCdHashes",
-            OsValue::u64(self.inner.trusted_cdhashes.lock().len() as u64),
-        );
-        out.insert(
-            "VerifiedBinaries",
-            OsValue::u64(self.inner.verified_binaries.load(Ordering::Acquire)),
-        );
-    }
-
-    fn new_user_client(
-        &self,
-        _creds: &TaskCredentials,
-        _connect_type: u32,
-        _init_props: Option<&OsValue>,
-    ) -> Result<Arc<dyn UserClient>, KernReturn> {
-        Ok(Arc::new(AppleMobileFileIntegrityUserClient {
-            inner: Arc::clone(&self.inner),
-        }))
-    }
-}
-
-/// Registers `AppleMobileFileIntegrity` into `IoRegistry` under `Root` (`IORegistryEntry`).
-pub fn register_amfi_service(registry: &Arc<IoRegistry>) -> Arc<RegistryEntry> {
-    let svc = Arc::new(AppleMobileFileIntegrityService::new());
-    let node = RegistryEntry::with_service(
-        "AppleMobileFileIntegrity",
-        "com.apple.driver.AppleMobileFileIntegrity",
-        svc,
-    );
-    RegistryEntry::attach_child(registry.root(), Arc::clone(&node));
-    node
 }

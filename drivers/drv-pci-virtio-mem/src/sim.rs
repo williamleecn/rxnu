@@ -4,6 +4,10 @@
 //! (`Box<[u8; 0x4000]>`) QEMU 7.2.22 `virtio-mem-pci` (`1af4:1058`) `BAR4` MMIO Device Model,
 //! `VirtioMemAperture`, Compact `4 KiB` Host `IoMem` Seeder, and Virtqueue `0` Ring Processor.
 
+#[path = "sim_p63.rs"]
+mod sim_p63;
+pub use self::sim_p63::*;
+
 use crate::consts::*;
 use alloc::boxed::Box;
 use alloc::vec;
@@ -65,13 +69,35 @@ impl VirtioMemBarLayout {
 
 pub(crate) fn map_virtio_mem_bar4(
     dev: &PciDevice,
-) -> Result<(usize, Revocable<IoMem>, Option<Revocable<IoMem>>, VirtioMemBarLayout), KernReturn> {
-    let common_cap = dev.find_virtio_pci_cap(VIRTIO_PCI_CAP_COMMON_CFG).ok().flatten();
-    let isr_cap = dev.find_virtio_pci_cap(VIRTIO_PCI_CAP_ISR_CFG).ok().flatten();
-    let device_cap = dev.find_virtio_pci_cap(VIRTIO_PCI_CAP_DEVICE_CFG).ok().flatten();
-    let notify_cap = dev.find_virtio_pci_cap(VIRTIO_PCI_CAP_NOTIFY_CFG).ok().flatten();
+) -> Result<
+    (
+        usize,
+        Revocable<IoMem>,
+        Option<Revocable<IoMem>>,
+        VirtioMemBarLayout,
+    ),
+    KernReturn,
+> {
+    let common_cap = dev
+        .find_virtio_pci_cap(VIRTIO_PCI_CAP_COMMON_CFG)
+        .ok()
+        .flatten();
+    let isr_cap = dev
+        .find_virtio_pci_cap(VIRTIO_PCI_CAP_ISR_CFG)
+        .ok()
+        .flatten();
+    let device_cap = dev
+        .find_virtio_pci_cap(VIRTIO_PCI_CAP_DEVICE_CFG)
+        .ok()
+        .flatten();
+    let notify_cap = dev
+        .find_virtio_pci_cap(VIRTIO_PCI_CAP_NOTIFY_CFG)
+        .ok()
+        .flatten();
 
-    let preferred_bar = common_cap.map(|c| c.bar as usize).unwrap_or(VIRTIO_MEM_BAR4_MMIO_INDEX);
+    let preferred_bar = common_cap
+        .map(|c| c.bar as usize)
+        .unwrap_or(VIRTIO_MEM_BAR4_MMIO_INDEX);
     let mut chosen = None;
     for bar_idx in [preferred_bar, VIRTIO_MEM_BAR4_MMIO_INDEX, 0, 1, 2, 3, 5] {
         if let Ok(mmio) = dev.map_bar_mmio(bar_idx) {
@@ -102,7 +128,9 @@ pub(crate) fn map_virtio_mem_bar4(
         }
     }
     if let Some(dc) = device_cap {
-        if (dc.bar as usize) == bar_index && (dc.offset as usize) + VIRTIO_MEM_CONFIG_BYTES <= bar_len {
+        if (dc.bar as usize) == bar_index
+            && (dc.offset as usize) + VIRTIO_MEM_CONFIG_BYTES <= bar_len
+        {
             layout.device_off = dc.offset as usize;
         }
     }
@@ -134,12 +162,19 @@ pub(crate) fn read_pci_aer_and_ats_offsets(dev: &PciDevice) -> (u16, u16) {
     );
     let mut ptr = PCI_EXT_CAP_OFFSET_START;
     for _ in 0..PCI_EXT_CAP_MAX_HOPS {
-        if !(PCI_EXT_CAP_OFFSET_START..=0x0FF0).contains(&ptr) || (ptr & 3) != 0 { break; }
+        if !(PCI_EXT_CAP_OFFSET_START..=0x0FF0).contains(&ptr) || (ptr & 3) != 0 {
+            break;
+        }
         let Ok(hdr) = dev.read_cfg_u32(ptr) else { break };
-        if hdr == 0 || hdr == u32::MAX { break; }
+        if hdr == 0 || hdr == u32::MAX {
+            break;
+        }
         let cap_id = (hdr & 0xFFFF) as u16;
-        if cap_id == PCI_EXT_CAP_ID_AER { aer_off = ptr as u16; }
-        else if cap_id == PCI_EXT_CAP_ID_ATS { ats_off = ptr as u16; }
+        if cap_id == PCI_EXT_CAP_ID_AER {
+            aer_off = ptr as u16;
+        } else if cap_id == PCI_EXT_CAP_ID_ATS {
+            ats_off = ptr as u16;
+        }
         ptr = ((hdr >> 20) & 0x0FFC) as usize;
     }
     (aer_off, ats_off)
@@ -155,7 +190,11 @@ pub struct PassiveRamVirtioState {
 impl PassiveRamVirtioState {
     pub fn new(cfg: VirtioMemConfigWire) -> Self {
         let words = (cfg.usable_blocks() as usize).div_ceil(64).max(1);
-        Self { cfg, plugged_bitmap: vec![0u64; words], dev_used_idx: 0 }
+        Self {
+            cfg,
+            plugged_bitmap: vec![0u64; words],
+            dev_used_idx: 0,
+        }
     }
 }
 
@@ -177,7 +216,9 @@ impl VirtioMemAperture {
         match self {
             Self::Mmio(b) => {
                 let io = b.try_access().ok_or(KernReturn::Failure)?;
-                if off >= io.len() { return Err(KernReturn::InvalidArgument); }
+                if off >= io.len() {
+                    return Err(KernReturn::InvalidArgument);
+                }
                 kfail(io.read_u8(off))
             }
             Self::Simulated(s) => s.read_u8(off),
@@ -188,7 +229,9 @@ impl VirtioMemAperture {
         match self {
             Self::Mmio(b) => {
                 let io = b.try_access().ok_or(KernReturn::Failure)?;
-                if off >= io.len() { return Err(KernReturn::InvalidArgument); }
+                if off >= io.len() {
+                    return Err(KernReturn::InvalidArgument);
+                }
                 kfail(io.write_u8(off, val))
             }
             Self::Simulated(s) => s.write_u8(off, val),
@@ -199,7 +242,9 @@ impl VirtioMemAperture {
         match self {
             Self::Mmio(b) => {
                 let io = b.try_access().ok_or(KernReturn::Failure)?;
-                if (off & 1) != 0 || off + 2 > io.len() { return Err(KernReturn::InvalidArgument); }
+                if (off & 1) != 0 || off + 2 > io.len() {
+                    return Err(KernReturn::InvalidArgument);
+                }
                 kfail(io.read_u16(off))
             }
             Self::Simulated(s) => s.read_u16(off),
@@ -210,7 +255,9 @@ impl VirtioMemAperture {
         match self {
             Self::Mmio(b) => {
                 let io = b.try_access().ok_or(KernReturn::Failure)?;
-                if (off & 1) != 0 || off + 2 > io.len() { return Err(KernReturn::InvalidArgument); }
+                if (off & 1) != 0 || off + 2 > io.len() {
+                    return Err(KernReturn::InvalidArgument);
+                }
                 kfail(io.write_u16(off, val))
             }
             Self::Simulated(s) => s.write_u16(off, val),
@@ -221,7 +268,9 @@ impl VirtioMemAperture {
         match self {
             Self::Mmio(b) => {
                 let io = b.try_access().ok_or(KernReturn::Failure)?;
-                if (off & 3) != 0 || off + 4 > io.len() { return Err(KernReturn::InvalidArgument); }
+                if (off & 3) != 0 || off + 4 > io.len() {
+                    return Err(KernReturn::InvalidArgument);
+                }
                 kfail(io.read_u32(off))
             }
             Self::Simulated(s) => s.read_u32(off),
@@ -232,7 +281,9 @@ impl VirtioMemAperture {
         match self {
             Self::Mmio(b) => {
                 let io = b.try_access().ok_or(KernReturn::Failure)?;
-                if (off & 3) != 0 || off + 4 > io.len() { return Err(KernReturn::InvalidArgument); }
+                if (off & 3) != 0 || off + 4 > io.len() {
+                    return Err(KernReturn::InvalidArgument);
+                }
                 kfail(io.write_u32(off, val))
             }
             Self::Simulated(s) => s.write_u32(off, val),
@@ -243,7 +294,9 @@ impl VirtioMemAperture {
         match self {
             Self::Mmio(b) => {
                 let io = b.try_access().ok_or(KernReturn::Failure)?;
-                if (off & 7) != 0 || off + 8 > io.len() { return Err(KernReturn::InvalidArgument); }
+                if (off & 7) != 0 || off + 8 > io.len() {
+                    return Err(KernReturn::InvalidArgument);
+                }
                 kfail(io.read_u64(off))
             }
             Self::Simulated(s) => s.read_u64(off),
@@ -253,8 +306,13 @@ impl VirtioMemAperture {
 
 /// Seeds a `4096`-byte `IoMem::alloc_ram_backed_test_window(4096)` with VirtIO 1.2 `COMMON_CFG`
 /// (`+0x0000`), `ISR_CFG` (`+0x0100`), `56B` `virtio_mem_config` (`+0x0200`), and `NOTIFY_CFG` (`+0x0300`).
-pub fn seed_compact_4k_bar4_window(io: &IoMem, cfg: &VirtioMemConfigWire) -> Result<(), KernReturn> {
-    if io.len() < VIRTIO_MEM_MIN_MMIO_BYTES { return Err(KernReturn::NotSupported); }
+pub fn seed_compact_4k_bar4_window(
+    io: &IoMem,
+    cfg: &VirtioMemConfigWire,
+) -> Result<(), KernReturn> {
+    if io.len() < VIRTIO_MEM_MIN_MMIO_BYTES {
+        return Err(KernReturn::NotSupported);
+    }
     kfail(io.write_u32(COMMON_CFG_DF, VIRTIO_MEM_QEMU_DF1_DEFAULT))?;
     kfail(io.write_u16(COMMON_CFG_MSIX, VIRTIO_MSI_NO_VECTOR))?;
     kfail(io.write_u16(COMMON_CFG_NUMQ, VIRTIO_MEM_QEMU_NUM_QUEUES))?;
@@ -262,10 +320,18 @@ pub fn seed_compact_4k_bar4_window(io: &IoMem, cfg: &VirtioMemConfigWire) -> Res
     kfail(io.write_u16(COMMON_CFG_Q_MSIX, VIRTIO_MSI_NO_VECTOR))?;
     let raw_cfg = cfg.encode();
     for off in (0..VIRTIO_MEM_CONFIG_BYTES).step_by(4) {
-        let w = u32::from_le_bytes([raw_cfg[off], raw_cfg[off + 1], raw_cfg[off + 2], raw_cfg[off + 3]]);
+        let w = u32::from_le_bytes([
+            raw_cfg[off],
+            raw_cfg[off + 1],
+            raw_cfg[off + 2],
+            raw_cfg[off + 3],
+        ]);
         kfail(io.write_u32(VIRTIO_MEM_COMPACT_4K_DEVICE_CFG_OFFSET + off, w))?;
     }
-    kfail(io.write_u16(VIRTIO_MEM_COMPACT_4K_NOTIFY_CFG_OFFSET, VIRTIO_MEM_NOTIFY_DOORBELL_IDLE))
+    kfail(io.write_u16(
+        VIRTIO_MEM_COMPACT_4K_NOTIFY_CFG_OFFSET,
+        VIRTIO_MEM_NOTIFY_DOORBELL_IDLE,
+    ))
 }
 
 /// Processes pending Split Virtqueue `0` (`guest-request`) 2-descriptor chains in `shadow_dma`.
@@ -277,7 +343,9 @@ pub fn process_shadow_virtqueue0(
     cfg: &mut VirtioMemConfigWire,
     plugged_bitmap: &mut [u64],
 ) -> Result<usize, KernReturn> {
-    if q_size < 2 { return Err(KernReturn::NotSupported); }
+    if q_size < 2 {
+        return Err(KernReturn::NotSupported);
+    }
     let avail_idx = u16::from_le_bytes([
         shadow_dma[VIRTIO_MEM_DMA_AVAIL_PAGE_IDX][VRING_AVAIL_IDX_OFF],
         shadow_dma[VIRTIO_MEM_DMA_AVAIL_PAGE_IDX][VRING_AVAIL_IDX_OFF + 1],
@@ -285,34 +353,49 @@ pub fn process_shadow_virtqueue0(
     let mut processed = 0usize;
     while *dev_used_idx != avail_idx && processed < (q_size as usize) {
         let a_off = VRING_AVAIL_RING_OFF + ((*dev_used_idx % q_size) as usize) * 2;
-        if a_off + 2 > VIRTIO_MEM_DMA_PAGE_BYTES { return Err(KernReturn::Failure); }
+        if a_off + 2 > VIRTIO_MEM_DMA_PAGE_BYTES {
+            return Err(KernReturn::Failure);
+        }
         let head = u16::from_le_bytes([
             shadow_dma[VIRTIO_MEM_DMA_AVAIL_PAGE_IDX][a_off],
             shadow_dma[VIRTIO_MEM_DMA_AVAIL_PAGE_IDX][a_off + 1],
         ]);
-        if head >= q_size { return Err(KernReturn::Failure); }
+        if head >= q_size {
+            return Err(KernReturn::Failure);
+        }
 
-        let d0 = &shadow_dma[VIRTIO_MEM_DMA_DESC_PAGE_IDX][(head as usize) * 16..(head as usize) * 16 + 16];
+        let d0 = &shadow_dma[VIRTIO_MEM_DMA_DESC_PAGE_IDX]
+            [(head as usize) * 16..(head as usize) * 16 + 16];
         let req_addr = u64::from_le_bytes([d0[0], d0[1], d0[2], d0[3], d0[4], d0[5], d0[6], d0[7]]);
         let req_len = u32::from_le_bytes([d0[8], d0[9], d0[10], d0[11]]) as usize;
         let flags0 = u16::from_le_bytes([d0[12], d0[13]]);
         let next0 = u16::from_le_bytes([d0[14], d0[15]]);
-        if (flags0 & VRING_DESC_F_NEXT) == 0 || (flags0 & VRING_DESC_F_WRITE) != 0
-            || req_len < VIRTIO_MEM_REQ_BYTES || next0 >= q_size
+        if (flags0 & VRING_DESC_F_NEXT) == 0
+            || (flags0 & VRING_DESC_F_WRITE) != 0
+            || req_len < VIRTIO_MEM_REQ_BYTES
+            || next0 >= q_size
         {
             return Err(KernReturn::Failure);
         }
 
-        let d1 = &shadow_dma[VIRTIO_MEM_DMA_DESC_PAGE_IDX][(next0 as usize) * 16..(next0 as usize) * 16 + 16];
-        let resp_addr = u64::from_le_bytes([d1[0], d1[1], d1[2], d1[3], d1[4], d1[5], d1[6], d1[7]]);
+        let d1 = &shadow_dma[VIRTIO_MEM_DMA_DESC_PAGE_IDX]
+            [(next0 as usize) * 16..(next0 as usize) * 16 + 16];
+        let resp_addr =
+            u64::from_le_bytes([d1[0], d1[1], d1[2], d1[3], d1[4], d1[5], d1[6], d1[7]]);
         let resp_len = u32::from_le_bytes([d1[8], d1[9], d1[10], d1[11]]) as usize;
         let flags1 = u16::from_le_bytes([d1[12], d1[13]]);
         if (flags1 & VRING_DESC_F_WRITE) == 0 || resp_len < VIRTIO_MEM_RESP_BYTES {
             return Err(KernReturn::Failure);
         }
 
-        let req_off = req_addr.checked_sub(page3_bus_addr).map(|v| v as usize).ok_or(KernReturn::Failure)?;
-        let resp_off = resp_addr.checked_sub(page3_bus_addr).map(|v| v as usize).ok_or(KernReturn::Failure)?;
+        let req_off = req_addr
+            .checked_sub(page3_bus_addr)
+            .map(|v| v as usize)
+            .ok_or(KernReturn::Failure)?;
+        let resp_off = resp_addr
+            .checked_sub(page3_bus_addr)
+            .map(|v| v as usize)
+            .ok_or(KernReturn::Failure)?;
         if req_off.saturating_add(VIRTIO_MEM_REQ_BYTES) > VIRTIO_MEM_DMA_PAGE_BYTES
             || resp_off.saturating_add(VIRTIO_MEM_RESP_BYTES) > VIRTIO_MEM_DMA_PAGE_BYTES
         {
@@ -327,8 +410,10 @@ pub fn process_shadow_virtqueue0(
         shadow_dma[VIRTIO_MEM_DMA_PAYLOAD_PAGE_IDX][resp_off..resp_off + VIRTIO_MEM_RESP_BYTES]
             .copy_from_slice(&resp.encode());
 
-        let u_off = VRING_USED_RING_OFF + ((*dev_used_idx % q_size) as usize) * VRING_USED_ELEM_STRIDE;
-        shadow_dma[VIRTIO_MEM_DMA_USED_PAGE_IDX][u_off..u_off + 4].copy_from_slice(&(head as u32).to_le_bytes());
+        let u_off =
+            VRING_USED_RING_OFF + ((*dev_used_idx % q_size) as usize) * VRING_USED_ELEM_STRIDE;
+        shadow_dma[VIRTIO_MEM_DMA_USED_PAGE_IDX][u_off..u_off + 4]
+            .copy_from_slice(&(head as u32).to_le_bytes());
         shadow_dma[VIRTIO_MEM_DMA_USED_PAGE_IDX][u_off + 4..u_off + 8]
             .copy_from_slice(&(VIRTIO_MEM_RESP_BYTES as u32).to_le_bytes());
         *dev_used_idx = dev_used_idx.wrapping_add(1);
@@ -337,174 +422,4 @@ pub fn process_shadow_virtqueue0(
         processed += 1;
     }
     Ok(processed)
-}
-
-/// Heap-allocated `16 KiB` (`Box<[u8; 0x4000]>`) simulated QEMU 7.2.22 `virtio-mem-pci` `BAR4` model.
-pub struct SimulatedVirtioMemBar4 {
-    pub regs: Box<[u8; VIRTIO_MEM_BAR4_MMIO_BYTES]>,
-    pub cfg: VirtioMemConfigWire,
-    pub plugged_bitmap: Vec<u64>,
-    pub dfselect: u32,
-    pub gfselect: u32,
-    pub driver_features_lo: u32,
-    pub driver_features_hi: u32,
-    pub q_select: u16,
-    pub q_size: u16,
-    pub q_msix: u16,
-    pub q_enable: u16,
-    pub dev_used_idx: u16,
-    pub doorbell_pending: bool,
-    pub doorbell_count: u64,
-}
-
-impl SimulatedVirtioMemBar4 {
-    pub fn new(cfg: VirtioMemConfigWire) -> Result<Box<Self>, KernReturn> {
-        if !cfg.is_valid_geometry() || cfg.usable_blocks() > VIRTIO_MEM_MAX_SIMULATED_BLOCKS {
-            return Err(KernReturn::InvalidArgument);
-        }
-        let words = (cfg.usable_blocks() as usize).div_ceil(64).max(1);
-        let mut sim = Box::new(Self {
-            regs: Box::new([0u8; VIRTIO_MEM_BAR4_MMIO_BYTES]),
-            cfg,
-            plugged_bitmap: vec![0u64; words],
-            dfselect: 0, gfselect: 0, driver_features_lo: 0, driver_features_hi: 0,
-            q_select: 0, q_size: VIRTIO_MEM_QUEUE_SIZE_DEFAULT, q_msix: VIRTIO_MSI_NO_VECTOR,
-            q_enable: 0, dev_used_idx: 0, doorbell_pending: false, doorbell_count: 0,
-        });
-        sim.reset_common_regs();
-        sim.sync_device_cfg_regs(false);
-        Ok(sim)
-    }
-
-    fn reset_common_regs(&mut self) {
-        self.dfselect = 0;
-        self.gfselect = 0;
-        self.driver_features_lo = 0;
-        self.driver_features_hi = 0;
-        self.q_select = 0;
-        self.q_size = VIRTIO_MEM_QUEUE_SIZE_DEFAULT;
-        self.q_msix = VIRTIO_MSI_NO_VECTOR;
-        self.q_enable = 0;
-        self.dev_used_idx = 0;
-        self.doorbell_pending = false;
-        self.regs[0..0x40].fill(0);
-        self.regs[COMMON_CFG_DF..COMMON_CFG_DF + 4].copy_from_slice(&VIRTIO_MEM_QEMU_DF0_DEFAULT.to_le_bytes());
-        self.regs[COMMON_CFG_MSIX..COMMON_CFG_MSIX + 2].copy_from_slice(&VIRTIO_MSI_NO_VECTOR.to_le_bytes());
-        self.regs[COMMON_CFG_NUMQ..COMMON_CFG_NUMQ + 2].copy_from_slice(&VIRTIO_MEM_QEMU_NUM_QUEUES.to_le_bytes());
-        self.regs[COMMON_CFG_Q_SIZE..COMMON_CFG_Q_SIZE + 2].copy_from_slice(&self.q_size.to_le_bytes());
-        self.regs[COMMON_CFG_Q_MSIX..COMMON_CFG_Q_MSIX + 2].copy_from_slice(&self.q_msix.to_le_bytes());
-        self.regs[VIRTIO_MEM_ISR_CFG_OFFSET] = 0;
-    }
-
-    pub fn sync_device_cfg_regs(&mut self, bump_cfggen: bool) {
-        let enc = self.cfg.encode();
-        self.regs[VIRTIO_MEM_DEVICE_CFG_OFFSET..VIRTIO_MEM_DEVICE_CFG_OFFSET + VIRTIO_MEM_CONFIG_BYTES]
-            .copy_from_slice(&enc);
-        if bump_cfggen {
-            self.regs[COMMON_CFG_CFGGEN] = self.regs[COMMON_CFG_CFGGEN].wrapping_add(1);
-        }
-    }
-
-    pub fn read_u8(&mut self, off: usize) -> Result<u8, KernReturn> {
-        if off >= self.regs.len() { return Err(KernReturn::InvalidArgument); }
-        let val = self.regs[off];
-        if off == VIRTIO_MEM_ISR_CFG_OFFSET { self.regs[VIRTIO_MEM_ISR_CFG_OFFSET] = 0; }
-        Ok(val)
-    }
-
-    pub fn write_u8(&mut self, off: usize, val: u8) -> Result<(), KernReturn> {
-        if off >= self.regs.len() { return Err(KernReturn::InvalidArgument); }
-        if off == COMMON_CFG_STATUS {
-            if val == 0 {
-                self.reset_common_regs();
-            } else if (val & VIRTIO_STATUS_FEATURES_OK) != 0
-                && (self.driver_features_hi & VIRTIO_F_VERSION_1_HI) == 0
-            {
-                self.regs[COMMON_CFG_STATUS] = val & !VIRTIO_STATUS_FEATURES_OK;
-            } else {
-                self.regs[COMMON_CFG_STATUS] = val;
-            }
-            return Ok(());
-        }
-        self.regs[off] = val;
-        Ok(())
-    }
-
-    pub fn read_u16(&self, off: usize) -> Result<u16, KernReturn> {
-        if (off & 1) != 0 || off + 2 > self.regs.len() { return Err(KernReturn::InvalidArgument); }
-        Ok(u16::from_le_bytes([self.regs[off], self.regs[off + 1]]))
-    }
-
-    pub fn write_u16(&mut self, off: usize, val: u16) -> Result<(), KernReturn> {
-        if (off & 1) != 0 || off + 2 > self.regs.len() { return Err(KernReturn::InvalidArgument); }
-        self.regs[off..off + 2].copy_from_slice(&val.to_le_bytes());
-        match off {
-            COMMON_CFG_Q_SELECT => {
-                self.q_select = val;
-                let (qs, qm, qe) = if val == 0 {
-                    (self.q_size, self.q_msix, self.q_enable)
-                } else {
-                    (0, VIRTIO_MSI_NO_VECTOR, 0)
-                };
-                self.regs[COMMON_CFG_Q_SIZE..COMMON_CFG_Q_SIZE + 2].copy_from_slice(&qs.to_le_bytes());
-                self.regs[COMMON_CFG_Q_MSIX..COMMON_CFG_Q_MSIX + 2].copy_from_slice(&qm.to_le_bytes());
-                self.regs[COMMON_CFG_Q_ENABLE..COMMON_CFG_Q_ENABLE + 2].copy_from_slice(&qe.to_le_bytes());
-                self.regs[COMMON_CFG_Q_NOFF..COMMON_CFG_Q_NOFF + 2].copy_from_slice(&0u16.to_le_bytes());
-            }
-            COMMON_CFG_Q_SIZE if self.q_select == 0 && val > 0 && val <= VIRTIO_MEM_QUEUE_SIZE_DEFAULT => {
-                self.q_size = val;
-            }
-            COMMON_CFG_Q_MSIX if self.q_select == 0 => self.q_msix = val,
-            COMMON_CFG_Q_ENABLE if self.q_select == 0 => self.q_enable = val,
-            _ if off >= VIRTIO_MEM_NOTIFY_CFG_OFFSET && val == VIRTIO_MEM_VQ_GUEST_REQUEST => {
-                self.doorbell_count = self.doorbell_count.saturating_add(1);
-                self.doorbell_pending = true;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    pub fn read_u32(&self, off: usize) -> Result<u32, KernReturn> {
-        if (off & 3) != 0 || off + 4 > self.regs.len() { return Err(KernReturn::InvalidArgument); }
-        let s = &self.regs[off..off + 4];
-        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
-    pub fn write_u32(&mut self, off: usize, val: u32) -> Result<(), KernReturn> {
-        if (off & 3) != 0 || off + 4 > self.regs.len() { return Err(KernReturn::InvalidArgument); }
-        self.regs[off..off + 4].copy_from_slice(&val.to_le_bytes());
-        match off {
-            COMMON_CFG_DFSELECT => {
-                self.dfselect = val;
-                let df = match val {
-                    0 => VIRTIO_MEM_QEMU_DF0_DEFAULT,
-                    1 => VIRTIO_MEM_QEMU_DF1_DEFAULT,
-                    _ => 0,
-                };
-                self.regs[COMMON_CFG_DF..COMMON_CFG_DF + 4].copy_from_slice(&df.to_le_bytes());
-            }
-            COMMON_CFG_GFSELECT => {
-                self.gfselect = val;
-                let gf = match val {
-                    0 => self.driver_features_lo,
-                    1 => self.driver_features_hi,
-                    _ => 0,
-                };
-                self.regs[COMMON_CFG_GF..COMMON_CFG_GF + 4].copy_from_slice(&gf.to_le_bytes());
-            }
-            COMMON_CFG_GF => {
-                if self.gfselect == 0 { self.driver_features_lo = val; }
-                else if self.gfselect == 1 { self.driver_features_hi = val; }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    pub fn read_u64(&self, off: usize) -> Result<u64, KernReturn> {
-        if (off & 7) != 0 || off + 8 > self.regs.len() { return Err(KernReturn::InvalidArgument); }
-        let s = &self.regs[off..off + 8];
-        Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
-    }
 }

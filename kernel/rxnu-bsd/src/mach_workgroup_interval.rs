@@ -2,30 +2,19 @@
 
 //! Stage M176 (`v34.1.0`, Phase XXXVI) — Darwin 24.2 Mach `os_workgroup` Cooperative Real-Time
 //! Thread Group & Parallel `work_interval` Frame Deadline Arena (`/dev/machwg`, `sysctl [1, 257]`
-//! `kern.mach_workgroup_interval_summary`):
-//! - Bounded `MWG_MAX_GROUPS` (`32`) `os_workgroup` table (`wg_id >= 0xD101`) supporting
-//!   `MWG_TYPE_DEFAULT` (`1`), privileged `MWG_TYPE_COREAUDIO_REALTIME` (`2`, `euid == 0`),
-//!   `MWG_TYPE_METAL_FRAME` (`3`), and `MWG_TYPE_HID_COMPOSITOR` (`4`) with up to
-//!   `MWG_MAX_THREADS` (`32`) cooperative `(pid, tid)` thread members per group
-//! - Keyed 64-bit SipHash-2-4 `join_token` capability issuance and constant-time XOR verification
-//!   (`(group.join_token ^ in_join_token) == 0`) with `token_denials` telemetry on `Eperm`
-//! - Parallel `work_interval` frame deadline accounting (`MWG_IOC_FRAME_DEADLINE`) computing
-//!   `budget_ns` & microsecond slack/overrun `out_delta_us`, elevating `out_coop_boosted` when
-//!   `consumer_waiting != 0` and `< 25%` frame budget remains (`rem_ns * 4 < budget_ns`) or on
-//!   deadline miss, plus `on_process_exit(pid)` membership & empty creator-group teardown.
+//! `kern.mach_workgroup_interval_summary`).
+
+#[path = "mach_workgroup_interval_p63.rs"]
+mod mach_workgroup_interval_p63;
 
 pub use crate::mach_workgroup_interval_consts::*;
 
 use alloc::collections::BTreeMap;
-use alloc::format;
-use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
 
 use rxnu_hal::sync::IrqRwLock;
 
 use crate::errno::{BsdResult, Errno};
-use crate::proc::BsdProcess;
 
 /// Global static `/dev/machwg` Darwin 24.2 Mach `os_workgroup` Cooperative Real-Time Thread Group
 /// & Parallel `work_interval` Frame Deadline Arena subsystem instance.
@@ -121,10 +110,8 @@ impl MachWorkgroupIntervalSubsystem {
     }
 
     /// Executes `/dev/machwg` buffer-slice `ioctl` commands:
-    /// - `MWG_IOC_MEMBERSHIP` (`0xC028_5701`, `40` bytes): `CREATE_GROUP` (`1`),
-    ///   `JOIN_MEMBER` (`2`), `LEAVE_MEMBER` (`3`), and `DESTROY_GROUP` (`4`).
-    /// - `MWG_IOC_FRAME_DEADLINE` (`0xC030_5702`, `48` bytes): parallel `work_interval`
-    ///   frame deadline telemetry and `< 25%` remaining-budget cooperative QoS boost evaluation.
+    /// - `MWG_IOC_MEMBERSHIP` (`0xC028_5701`, `40` bytes)
+    /// - `MWG_IOC_FRAME_DEADLINE` (`0xC030_5702`, `48` bytes)
     pub fn ioctl(
         &self,
         caller_pid: u32,
@@ -340,181 +327,5 @@ impl MachWorkgroupIntervalSubsystem {
 
         arg_buf[..MACH_WI_FRAME_WIRE_LEN].copy_from_slice(&req.encode());
         Ok(MACH_WI_FRAME_WIRE_LEN)
-    }
-
-    /// Services Darwin `/dev/machwg` character device `ioctl` calls from user virtual memory.
-    pub fn ioctl_dev_machwg(
-        &self,
-        cmd: u64,
-        arg_va: u64,
-        proc: &BsdProcess,
-    ) -> BsdResult<i64> {
-        let wire_len = match cmd {
-            MWG_IOC_MEMBERSHIP => MACH_WG_MEMBERSHIP_WIRE_LEN,
-            MWG_IOC_FRAME_DEADLINE => MACH_WI_FRAME_WIRE_LEN,
-            _ => return Err(Errno::Enotty),
-        };
-        let ptr = Self::require_uptr(arg_va)?;
-        let mut buf = Self::read_user(proc, ptr, wire_len)?;
-        let caller_euid = proc.euid.load(Ordering::Relaxed);
-        let written = self.ioctl(proc.pid, caller_euid, cmd, &mut buf)?;
-        Self::write_user(proc, ptr, &buf[..written])?;
-        Ok(0)
-    }
-
-    /// Serves a human-readable `/dev/machwg` status snapshot for VFS `read`/`pread`.
-    pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> BsdResult<usize> {
-        if dst.is_empty() {
-            return Ok(0);
-        }
-        let status = self.format_status();
-        let bytes = status.as_bytes();
-        if offset >= bytes.len() {
-            return Ok(0);
-        }
-        let avail = &bytes[offset..];
-        let take = dst.len().min(avail.len());
-        dst[..take].copy_from_slice(&avail[..take]);
-        Ok(take)
-    }
-
-    /// Readiness tuple `(readable_bytes, writable)` for `kqueue`, `poll`, and `select` on `/dev/machwg`.
-    #[inline]
-    pub fn poll_readiness(&self) -> (usize, bool) {
-        (self.format_status().len(), true)
-    }
-
-    /// Formats the human-readable `/dev/machwg` character device status snapshot.
-    pub fn format_status(&self) -> String {
-        let st = self.state.read();
-        format!(
-            "dev={} sysctl_oid={} active_groups={} active_members={} frames_on_time={} deadline_misses={} token_denials={}\n",
-            DEV_MACHWG_PATH,
-            KERN_MACH_WORKGROUP_INTERVAL_SUMMARY_OID,
-            st.groups.len(),
-            st.total_active_members(),
-            st.frames_on_time,
-            st.deadline_misses,
-            st.token_denials,
-        )
-    }
-
-    /// Formats `sysctl kern.mach_workgroup_interval_summary` (`[1, 257]`) telemetry summary string.
-    pub fn format_sysctl_summary(&self) -> String {
-        let st = self.state.read();
-        format!(
-            "active_groups={} active_members={} frames_on_time={} deadline_misses={} token_denials={}",
-            st.groups.len(),
-            st.total_active_members(),
-            st.frames_on_time,
-            st.deadline_misses,
-            st.token_denials,
-        )
-    }
-
-    /// Alias for `format_sysctl_summary()` matching RXNU `sysctl` & phase hub conventions.
-    #[inline]
-    pub fn format_summary(&self) -> String {
-        self.format_sysctl_summary()
-    }
-
-    /// Alias for `format_sysctl_summary()` matching RXNU phase hub telemetry conventions.
-    #[inline]
-    pub fn telemetry_summary(&self) -> String {
-        self.format_sysctl_summary()
-    }
-
-    /// Scrubs all `(pid, tid)` thread memberships owned by `pid` across every `os_workgroup` and
-    /// reaps groups whose creator process has exited once they have zero surviving members.
-    pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
-            return;
-        }
-        let mut st = self.state.write();
-        for group in st.groups.values_mut() {
-            group.members.retain(|&(mpid, _)| mpid != pid);
-            if group.creator_pid == pid {
-                group.creator_exited = true;
-            }
-        }
-        st.groups
-            .retain(|_, group| !(group.creator_exited && group.members.is_empty()));
-    }
-
-    /// Atomically clears all `os_workgroup` arenas, resets `wg_id` allocation back to
-    /// `MWG_ID_BASE` (`0xD101`), and zeroes all frame/denial telemetry counters.
-    pub fn reset_for_test(&self) {
-        *self.state.write() = MachWorkgroupIntervalState::new();
-    }
-
-    /// Returns the number of currently active `os_workgroup` arenas.
-    #[inline]
-    pub fn active_groups_count(&self) -> usize {
-        self.state.read().groups.len()
-    }
-
-    /// Returns the total number of active member threads across all `os_workgroup` arenas.
-    #[inline]
-    pub fn active_members_count(&self) -> usize {
-        self.state.read().total_active_members()
-    }
-
-    /// Returns the cumulative count of on-time `work_interval` frames (`finish_ns <= deadline_ns`).
-    #[inline]
-    pub fn frames_on_time_count(&self) -> u64 {
-        self.state.read().frames_on_time
-    }
-
-    /// Returns the cumulative count of missed `work_interval` deadlines (`finish_ns > deadline_ns`).
-    #[inline]
-    pub fn deadline_misses_count(&self) -> u64 {
-        self.state.read().deadline_misses
-    }
-
-    /// Returns the cumulative count of `Eperm` token/privilege denials.
-    #[inline]
-    pub fn token_denials_count(&self) -> u64 {
-        self.state.read().token_denials
-    }
-
-    /// Returns `(wg_type, target_qos, last_frame_seq, last_elapsed_ns)` for `wg_id` when active.
-    #[inline]
-    pub fn group_metadata(&self, wg_id: u32) -> Option<(u32, u32, u32, u64)> {
-        let st = self.state.read();
-        st.groups.get(&wg_id).map(|g| {
-            (
-                g.wg_type,
-                g.target_qos,
-                g.last_frame_seq,
-                g.last_elapsed_ns,
-            )
-        })
-    }
-
-    #[inline]
-    const fn require_uptr(arg_va: u64) -> BsdResult<u64> {
-        if arg_va == 0 {
-            Err(Errno::Efault)
-        } else {
-            Ok(arg_va)
-        }
-    }
-
-    #[inline]
-    fn read_user(proc: &BsdProcess, uptr: u64, len: usize) -> BsdResult<Vec<u8>> {
-        proc.task
-            .vm
-            .lock()
-            .read_user_bytes(uptr, len)
-            .map_err(Errno::from_kern_return)
-    }
-
-    #[inline]
-    fn write_user(proc: &BsdProcess, uptr: u64, data: &[u8]) -> BsdResult<()> {
-        proc.task
-            .vm
-            .lock()
-            .write_user_bytes(uptr, data)
-            .map_err(Errno::from_kern_return)
     }
 }

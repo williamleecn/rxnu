@@ -279,6 +279,7 @@ static PROC_THREAD_MAP: IrqSpinLock<BTreeMap<usize, BTreeMap<u64, ProcThreadTele
     IrqSpinLock::new(BTreeMap::new());
 static PROC_EXIT_REASON_MAP: IrqSpinLock<BTreeMap<(usize, u32), ProcExitReasonEntry>> =
     IrqSpinLock::new(BTreeMap::new());
+static PROC_UDATA_MAP: IrqSpinLock<BTreeMap<usize, u64>> = IrqSpinLock::new(BTreeMap::new());
 
 pub(crate) fn store_proc_exit_reason(vfs_addr: usize, pid: u32, entry: ProcExitReasonEntry) {
     PROC_EXIT_REASON_MAP.lock().insert((vfs_addr, pid), entry);
@@ -313,10 +314,23 @@ impl RegisteredProcMeta {
         Arc::as_ptr(&self.comm) as usize
     }
 
+    #[inline]
+    pub fn load_udata_token(&self) -> u64 {
+        let key = self.proc_instance_key();
+        PROC_UDATA_MAP.lock().get(&key).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn store_udata_token(&self, token: u64) {
+        let key = self.proc_instance_key();
+        PROC_UDATA_MAP.lock().insert(key, token);
+    }
+
     pub fn register_thread_telemetry(&self, pid: u32, tid: u64) {
         let main_tid = ((pid as u64) << 16) | 1;
+        let key = self.proc_instance_key();
         let mut g = PROC_THREAD_MAP.lock();
-        let map = g.entry(self.proc_instance_key()).or_default();
+        let map = g.entry(key).or_default();
         map.entry(main_tid).or_insert_with(|| ProcThreadTelemetryEntry::new_default(main_tid, 0));
         if tid != 0 && tid != main_tid {
             let idx = (map.len() as u64).min(64);
@@ -327,7 +341,9 @@ impl RegisteredProcMeta {
     pub fn unregister_thread_telemetry(&self, pid: u32, tid: u64) {
         let main_tid = ((pid as u64) << 16) | 1;
         if tid != main_tid {
-            if let Some(map) = PROC_THREAD_MAP.lock().get_mut(&self.proc_instance_key()) {
+            let key = self.proc_instance_key();
+            let mut g = PROC_THREAD_MAP.lock();
+            if let Some(map) = g.get_mut(&key) {
                 map.remove(&tid);
             }
         }
@@ -336,7 +352,9 @@ impl RegisteredProcMeta {
     pub fn set_thread_name_bytes(&self, pid: u32, tid: u64, raw_name: &[u8]) {
         let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
         self.register_thread_telemetry(pid, eff_tid);
-        if let Some(map) = PROC_THREAD_MAP.lock().get_mut(&self.proc_instance_key()) {
+        let key = self.proc_instance_key();
+        let mut g = PROC_THREAD_MAP.lock();
+        if let Some(map) = g.get_mut(&key) {
             if let Some(ent) = map.get_mut(&eff_tid) {
                 ent.name = [0u8; 64];
                 let nul_end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
@@ -351,7 +369,9 @@ impl RegisteredProcMeta {
     pub fn add_thread_cpu_time_ns(&self, pid: u32, tid: u64, user_ns: u64, sys_ns: u64) {
         let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
         self.register_thread_telemetry(pid, eff_tid);
-        if let Some(map) = PROC_THREAD_MAP.lock().get_mut(&self.proc_instance_key()) {
+        let key = self.proc_instance_key();
+        let mut g = PROC_THREAD_MAP.lock();
+        if let Some(map) = g.get_mut(&key) {
             if let Some(ent) = map.get_mut(&eff_tid) {
                 ent.user_time_ns = ent.user_time_ns.saturating_add(user_ns);
                 ent.system_time_ns = ent.system_time_ns.saturating_add(sys_ns);
@@ -362,7 +382,9 @@ impl RegisteredProcMeta {
     pub fn set_thread_qos_priority(&self, pid: u32, tid: u64, qos: u8, base_pri: i32, cur_pri: i32) {
         let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
         self.register_thread_telemetry(pid, eff_tid);
-        if let Some(map) = PROC_THREAD_MAP.lock().get_mut(&self.proc_instance_key()) {
+        let key = self.proc_instance_key();
+        let mut g = PROC_THREAD_MAP.lock();
+        if let Some(map) = g.get_mut(&key) {
             if let Some(ent) = map.get_mut(&eff_tid) {
                 ent.qos_tier = qos;
                 ent.base_priority = base_pri.clamp(1, 63);
@@ -374,9 +396,10 @@ impl RegisteredProcMeta {
     pub fn live_thread_ids(&self, pid: u32) -> Vec<u64> {
         let main_tid = ((pid as u64) << 16) | 1;
         self.register_thread_telemetry(pid, main_tid);
+        let key = self.proc_instance_key();
         let g = PROC_THREAD_MAP.lock();
         let mut out = vec![main_tid];
-        if let Some(map) = g.get(&self.proc_instance_key()) {
+        if let Some(map) = g.get(&key) {
             for &t in map.keys() {
                 if t != main_tid { out.push(t); }
             }
@@ -388,7 +411,8 @@ impl RegisteredProcMeta {
         let main_tid = ((pid as u64) << 16) | 1;
         self.register_thread_telemetry(pid, main_tid);
         let target = if tid == 0 { main_tid } else { tid };
-        PROC_THREAD_MAP.lock().get(&self.proc_instance_key()).and_then(|m| m.get(&target).copied())
+        let key = self.proc_instance_key();
+        PROC_THREAD_MAP.lock().get(&key).and_then(|m| m.get(&target).copied())
     }
 
     pub fn clone_snapshot(&self) -> Self {

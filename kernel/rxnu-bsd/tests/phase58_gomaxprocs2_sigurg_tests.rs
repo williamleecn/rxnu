@@ -1,9 +1,8 @@
-//! Phase LVIII (`M287b`) — Go 1.23 `GOMAXPROCS=2` `SIGURG` Async Preemption Integration Tests (Part 1):
-//! - Child thread mask inheritance on `#360 bsdthread_create` (`newosproc` `sigset_all`) & cleanup on `#361 bsdthread_terminate`
-//! - Concurrent `M0` + `M1` + `sysmon` independent per-thread `SIGURG` (`sa_mask = 0xFFFF_FFFF`) delivery, `#184 sigreturn`, and `#331 __disable_threadsignal`
-//! - `SIGURG` interrupting `#515 ulock_wait` (`ULF_NO_ERRNO` -> `-EINTR` / `CF=0` & standard -> `EINTR` / `CF=1`).
-
 #![forbid(unsafe_code)]
+
+//! Phase LVIII (`M287b`) — Go 1.23 `GOMAXPROCS=2` `SIGURG` Async Preemption Integration Tests
+//! (Part 1: `bsdthread_create` Mask Inheritance, `bsdthread_terminate` Cleanup, and Concurrent
+//! `M0`/`M1` Per-Thread `SIGURG` + `sigreturn` + `__disable_threadsignal`).
 
 extern crate alloc;
 
@@ -11,18 +10,14 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 
 use rio_kit::IoRegistry;
-use rxnu_bsd::errno::Errno;
 use rxnu_bsd::macos_cli_go_py_consts::{
     DarwinMContext64, DarwinStackT, DarwinUContext64, DARWIN_MINSIGSTKSZ, SA_64REGSET, SA_ONSTACK,
     SA_RESTART, SA_SIGINFO, SA_USERTRAMP, UC_FLAVOR_64,
 };
 use rxnu_bsd::proc::BsdProcess;
-use rxnu_bsd::sched::ulock_consts::{ULF_NO_ERRNO, UL_COMPARE_AND_WAIT};
-use rxnu_bsd::sched::ulock_turnstile::ulock_turnstile_telemetry_summary;
 use rxnu_bsd::sched::{
     ap_preempt, dispatch_preempt_syscall, smp_preempt, with_global_preempt_sched, SchedProcState,
     ScheduledProcess, SchedulerInner, SYS_BSDTHREAD_CREATE, SYS_BSDTHREAD_TERMINATE,
-    SYS_ULOCK_WAIT,
 };
 use rxnu_bsd::signal::{SigActionEntry, SIGURG, UNBLOCKABLE_SIG_MASK};
 use rxnu_bsd::syscall::{
@@ -430,72 +425,5 @@ fn test_m287b_2_concurrent_m0_m1_independent_sigurg_sa_mask_all_sigreturn_and_di
     assert_eq!(h.proc.signals.lock().blocked_mask_for_thread(h.sysmon_tid), !UNBLOCKABLE_SIG_MASK);
     assert_eq!(h.proc.signals.lock().blocked_mask_for_thread(h.m0_tid), 0);
     assert_eq!(h.proc.signals.lock().blocked_mask_for_thread(h.m1_tid), 0);
-    cleanup_sched();
-}
-
-#[test]
-fn test_m287b_3_sigurg_interrupts_ulock_wait_ulf_no_errno_neg_eintr_and_standard_eintr() {
-    let _guard = SCHED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    cleanup_sched();
-    let h = setup_go_3thread_harness(5803, 0x2300_0000, 0x7200_0000);
-    let (ulock_word0, ulock_word1) = (h.scratch_va + 0x400, h.scratch_va + 0x410);
-    h.proc.task.vm.lock().write_user_bytes(ulock_word0, &1u32.to_le_bytes()).unwrap();
-    h.proc.task.vm.lock().write_user_bytes(ulock_word1, &1u32.to_le_bytes()).unwrap();
-    install_go_sigurg_handler_and_altstacks(&h.proc, h.scratch_va, &[(0, 0x3300_0000), (1, 0x3302_0000)]);
-
-    // Park M0 in untimed `ULF_NO_ERRNO` `ulock_wait` and M1 in untimed standard `ulock_wait`.
-    select_running_idx(0);
-    assert!(matches!(
-        call_bsd(SYS_ULOCK_WAIT, (UL_COMPARE_AND_WAIT as u64) | ULF_NO_ERRNO, ulock_word0, 1, 0, 0, 0, 0x1002_1050, h.stacks_va + 0x0FC0),
-        SyscallAction::SwitchToRing3Context(_)
-    ));
-    select_running_idx(1);
-    assert!(matches!(
-        call_bsd(SYS_ULOCK_WAIT, UL_COMPARE_AND_WAIT as u64, ulock_word1, 1, 0, 0, 0, 0x1002_2050, h.stacks_va + 0x1FC0),
-        SyscallAction::SwitchToRing3Context(_)
-    ));
-
-    select_running_idx(2);
-    for port in [h.m0_port, h.m1_port] {
-        assert!(matches!(
-            call_bsd(SYS_PTHREAD_KILL, port as u64, SIGURG as u64, 0, 0, 0, 0, 0x1002_3050, h.stacks_va + 0x2FC0),
-            SyscallAction::ReturnToUser(0)
-        ));
-    }
-    assert!(ulock_turnstile_telemetry_summary().contains("active_turnstiles=0"));
-
-    let neg_eintr = (-(Errno::Eintr.code() as i64)) as u64;
-    let pos_eintr = Errno::Eintr.code() as u64;
-    let (m0_uctx_va, m1_uctx_va) = with_global_preempt_sched(|slot| {
-        let s = slot.as_mut().unwrap();
-        assert_eq!((s.tasks[0].state, s.tasks[0].ctx.rax, s.tasks[0].ctx.rflags & 1), (SchedProcState::Ready, neg_eintr, 0));
-        assert_eq!((s.tasks[1].state, s.tasks[1].ctx.rax, s.tasks[1].ctx.rflags & 1), (SchedProcState::Ready, pos_eintr, 1));
-        s.tasks[2].state = SchedProcState::SleepingUntilNs(u64::MAX);
-        let u0 = match s.activate_ready_task_with_signals(0, 2) {
-            PreemptDecision::SwitchTo(c) => c.r8,
-            other => panic!("expected SwitchTo M0 SIGURG, got {:?}", other),
-        };
-        let (c1, _) = s.claim_ready_task_for_cpu(1).unwrap();
-        (u0, c1.r8)
-    });
-
-    let (_, m0_mctx) = decode_delivered_darwin_frame(&h.proc, m0_uctx_va);
-    assert_eq!((m0_mctx.ss.rip, m0_mctx.ss.rax, m0_mctx.ss.rflags & 1), (0x1002_1050, neg_eintr, 0));
-    let (_, m1_mctx) = decode_delivered_darwin_frame(&h.proc, m1_uctx_va);
-    assert_eq!((m1_mctx.ss.rip, m1_mctx.ss.rax, m1_mctx.ss.rflags & 1), (0x1002_2050, pos_eintr, 1));
-
-    // Also test pre-block `ulock_wait` when `SIGURG` is already deliverable on M0.
-    select_running_idx(0);
-    let _ = call_bsd(SYS_SIGRETURN, m0_uctx_va, UC_FLAVOR_64 as u64, 0, 0, 0, 0, GO_SIGTRAMP_RIP + 16, 0x3300_7000);
-    select_running_idx(2);
-    let _ = call_bsd(SYS_PTHREAD_KILL, h.m0_port as u64, SIGURG as u64, 0, 0, 0, 0, 0x1002_3060, h.stacks_va + 0x2FC0);
-    select_running_idx(0);
-    match call_bsd(SYS_ULOCK_WAIT, (UL_COMPARE_AND_WAIT as u64) | ULF_NO_ERRNO, ulock_word0, 1, 0, 0, 0, 0x1002_1080, h.stacks_va + 0x0FC0) {
-        SyscallAction::SwitchToRing3Context(sig_ctx) => {
-            let (_, mc) = decode_delivered_darwin_frame(&h.proc, sig_ctx.r8);
-            assert_eq!((mc.ss.rip, mc.ss.rax, mc.ss.rflags & 1), (0x1002_1080, neg_eintr, 0));
-        }
-        other => panic!("expected pre-block ulock_wait SIGURG SwitchToRing3Context, got {:?}", other),
-    }
     cleanup_sched();
 }

@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Stage M43 (`v7.3.0`), Phase LVI (`M279`, `v55.0.0`), Phase LXI (`M302`, `v60.0.0`), & Phase LXII (`M307`, `v61.0.0`) —
-//! `#336 proc_info` Process, Thread, Exit-Reason, Region-Path, Identity/Coalition, & FD Introspection Engine.
+//! Stage M43 (`v7.3.0`), Phase LVI (`M279`), Phase LXI (`M302`), Phase LXII (`M307`), & Phase LXIII (`M312`) —
+//! `#336 proc_info` Process, Thread, Exit-Reason, IPC, Dyld, Coalition, FG-HW, UDATA, & FD Introspection Engine.
 
 use super::*;
 pub use crate::syscall::proc_info_consts::PROC_INFO_CALL_SET_DYLD_ALL_IMAGE_INFO;
 use crate::syscall::proc_info_consts::*;
 
+mod ipc_dyld_coal_udata;
 mod region_path_info;
 mod socket_coalition_info;
 mod thread_exitreason_info;
@@ -125,6 +126,9 @@ impl RamFs {
             }
             PROC_PIDUNIQIDENTIFIERINFO | PROC_PIDCOALITIONINFO | PROC_PIDORIGINATORINFO => {
                 self.query_proc_identity_or_coalition_info(pid, meta, flavor, buffersize)
+            }
+            PROC_PIDIPCTABLEINFO | PROC_PIDDYLDINFO => {
+                self.query_proc_ipc_or_dyld_info(meta, flavor, buffersize)
             }
             PROC_PIDLISTTHREADS
             | PROC_PIDLISTTHREADIDS
@@ -331,7 +335,8 @@ impl RamFs {
         let Some(meta) = g.get(&target_pid) else {
             drop(g);
             if flavor == PROC_DIRTYCONTROL_GET {
-                if let Some((d, _, _)) = self.exited_dirty.lock().get(&target_pid).cloned() { return Ok(d as i64); }
+                let exited_opt = self.exited_dirty.lock().get(&target_pid).cloned();
+                if let Some((d, _, _)) = exited_opt { return Ok(d as i64); }
             }
             return Err(Errno::Esrch);
         };
@@ -377,15 +382,20 @@ impl RamFs {
         if callnum == PROC_INFO_CALL_SETCONTROL {
             return self.handle_proc_setcontrol(proc, raw_pid, flavor, arg, buf_va, raw_bufsize);
         }
+        if let Some(res) = self.try_handle_proc_coal_fghw_udata(proc, callnum, raw_pid, flavor, arg, buf_va, raw_bufsize, frame.arg5_r9) {
+            return res;
+        }
         if let Some(res) = self.try_handle_proc_info_ctl(proc, callnum, raw_pid, flavor, arg, buf_va, raw_bufsize, frame.arg5_r9) {
             return res;
         }
         if buf_va == 0 && frame.arg5_r9 != 0 { return Err(Errno::Efault); }
         let allow_self_zero = matches!(
             flavor,
-            PROC_PIDUNIQIDENTIFIERINFO
+            PROC_PIDIPCTABLEINFO
+                | PROC_PIDUNIQIDENTIFIERINFO
                 | PROC_PIDCOALITIONINFO
                 | PROC_PIDORIGINATORINFO
+                | PROC_PIDDYLDINFO
                 | PROC_PIDLISTTHREADS
                 | PROC_PIDLISTTHREADIDS
                 | PROC_PIDTHREADINFO

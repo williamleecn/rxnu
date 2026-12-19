@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 66-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
+"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 72-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
 
-Extracted from `macos26_gui_stages.py` and expanded for Phase LXII (`M309`, `< 450` lines):
+Extracted from `macos26_gui_stages.py` and expanded for Phase LXIII (`M314`, `< 440` lines):
   - `read_guest_file_lossless_b64` & `_extract_cli_snippet_block`: Host-ACK'd `1536`-byte Base64 + `/sbin/sha256 -q` UART readout.
-  - `run_stage_terminal`: Launches `Terminal.app`, types `/bin/zsh GUEST_PROOF_SCRIPT`, verifies `66/60/54/48/42/35/25/20/14/8/0`
+  - `run_stage_terminal`: Launches `Terminal.app`, types `/bin/zsh GUEST_PROOF_SCRIPT`, verifies `72/66/60/54/48/42/35/25/20/14/8/0`
     Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` CLIs, IPv4 & IPv6 loopback HTTP, `GOMAXPROCS=2` preemption,
-    APFS RAM-disk `df`/mount, Phase LIX `#43..#48`, Phase LX `#49..#54`, Phase LXI `#55..#60`, and Phase LXII `#61..#66`
-    Darwin 25 workloads (`xattr`/`csops`/`AMFI`, `proc_pidinfo` thread telemetry, C++20 Mach-O disasm/demangle,
-    POSIX text + `libiconv`, `CommonCrypto` NIST vectors, `v61.0.0` audit), `kern.virtio_gpu_summary`, `--device both`, & `Cmd+Q` `0`.
+    APFS RAM-disk `df`/mount, Phases LIX..LXIII `#43..#72` Darwin 25 workloads (`fcntl` Data Protection & Attribution Tag,
+    `__proc_info` IPC/Dyld/Coalitions/UData, `Accelerate.framework` `vDSP`/`BLAS`, `libcompression.dylib` `LZFSE`/`LZ4`,
+    `Foundation` JSON/`bplist00`/`NSUUID`/`NSURLComponents`, `v62.0.0` audit), `kern.virtio_gpu_summary`, `--device both`, & `Cmd+Q` `0`.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from macos26_gui_p59_workloads import P59_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p60_workloads import P60_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p61_workloads import P61_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p62_workloads import P62_DARWIN25_CLI_SENTINELS  # noqa: E402
+from macos26_gui_p63_workloads import P63_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_workloads import (  # noqa: E402,F401
     DD_OD_AWK_B64_PROG, EXPECTED_PROOF_PREFIX, EXPECTED_ZSH_MAJOR_MINOR,
     GO_BUILD_MACHO_CMD, GUEST_GO_BUILD_BIN, GUEST_PROFILE_OUT, GUEST_PROFILE_SNIPPETS,
@@ -47,7 +48,7 @@ from macos26_gui_apps import (  # noqa: E402
 from verify_qemu_framebuffer import QmpSession as QmpClient  # noqa: E402
 
 B64_CHUNK_BYTES = 1536
-B64_MAX_SNIPPET_CHUNKS = 200
+B64_MAX_SNIPPET_CHUNKS = 220
 
 P58_DARWIN25_CLI_SENTINELS: tuple[tuple[str, str], ...] = (
     ("aa_archive_verified", "RXNU_TAHOE_AA_OK"),
@@ -60,20 +61,13 @@ P58_DARWIN25_CLI_SENTINELS: tuple[tuple[str, str], ...] = (
 )
 
 __all__ = [
-    "B64_CHUNK_BYTES",
-    "B64_MAX_SNIPPET_CHUNKS",
-    "P58_DARWIN25_CLI_SENTINELS",
-    "P59_DARWIN25_CLI_SENTINELS",
-    "P60_DARWIN25_CLI_SENTINELS",
-    "P61_DARWIN25_CLI_SENTINELS",
-    "P62_DARWIN25_CLI_SENTINELS",
-    "_extract_cli_snippet_block",
-    "_parse_terminal_proof",
-    "build_terminal_zsh_script_cmd",
-    "parse_hid_event_count",
-    "parse_vgpu_summary_counters",
-    "read_guest_file_lossless_b64",
-    "run_stage_terminal",
+    "B64_CHUNK_BYTES", "B64_MAX_SNIPPET_CHUNKS",
+    "P58_DARWIN25_CLI_SENTINELS", "P59_DARWIN25_CLI_SENTINELS",
+    "P60_DARWIN25_CLI_SENTINELS", "P61_DARWIN25_CLI_SENTINELS",
+    "P62_DARWIN25_CLI_SENTINELS", "P63_DARWIN25_CLI_SENTINELS",
+    "_extract_cli_snippet_block", "_parse_terminal_proof",
+    "build_terminal_zsh_script_cmd", "parse_hid_event_count",
+    "parse_vgpu_summary_counters", "read_guest_file_lossless_b64", "run_stage_terminal",
 ]
 
 
@@ -265,8 +259,8 @@ def run_stage_terminal(
         f'echo "__CLI__"; (/bin/cat {GUEST_PROFILE_OUT} 2>/dev/null || true); echo "__END__"; exit 0; fi; /bin/sleep 0.9; done; exit 1)'
     )
     max_proof_polls = (
-        360 if len(expected_keys) >= 66
-        else (320 if len(expected_keys) >= 60 else (280 if len(expected_keys) >= 54 else (240 if len(expected_keys) >= 48 else 200)))
+        400 if len(expected_keys) >= 72
+        else (360 if len(expected_keys) >= 66 else (320 if len(expected_keys) >= 60 else (280 if len(expected_keys) >= 54 else 240)))
     )
     for p_idx in range(1, max_proof_polls):
         ctx.check_alive(f"{slug}_proof_poll")
@@ -413,6 +407,7 @@ def run_stage_terminal(
             (54, "profiling_54_verified", 48, 54, P60_DARWIN25_CLI_SENTINELS, "p60_workloads"),
             (60, "profiling_60_verified", 54, 60, P61_DARWIN25_CLI_SENTINELS, "p61_workloads"),
             (66, "profiling_66_verified", 60, 66, P62_DARWIN25_CLI_SENTINELS, "p62_workloads"),
+            (72, "profiling_72_verified", 66, 72, P63_DARWIN25_CLI_SENTINELS, "p63_workloads"),
         ):
             if len(expected_keys) >= min_n:
                 rec[prof_flag] = True

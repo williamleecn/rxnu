@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Darwin `xnu/bsd/sys/proc_info.h` & `proc_info_private.h` Process, Thread, Exit-Reason & FD Introspection Constants.
+//! Darwin `xnu/bsd/sys/proc_info.h` & `proc_info_private.h` Process, Thread, IPC, Dyld, Coalition & FD Constants.
 
 pub const PROC_INFO_CALL_LISTPIDS: i32 = 1;
 pub const PROC_INFO_CALL_PIDINFO: i32 = 2;
@@ -11,8 +11,22 @@ pub const PROC_INFO_CALL_PIDFILEPORTINFO: i32 = 6;
 pub const PROC_INFO_CALL_TERMINATE: i32 = 7;
 pub const PROC_INFO_CALL_DIRTYCONTROL: i32 = 8;
 pub const PROC_INFO_CALL_PIDRUSAGE: i32 = 9;
+pub const PROC_INFO_CALL_LISTCOALITIONS: i32 = 10;
+pub const PROC_INFO_CALL_CANUSEFGHW: i32 = 11;
+pub const PROC_INFO_CALL_CANUSEFGHW_DARWIN: i32 = 12;
+pub const PROC_INFO_CALL_UDATA_INFO: i32 = 13;
+pub const PROC_INFO_CALL_UDATA_INFO_DARWIN: i32 = 14;
 pub const PROC_INFO_CALL_SET_DYLD_ALL_IMAGE_INFO: i32 = 15;
 pub const PROC_INFO_CALL_TERMINATE_RSR: i32 = 0x10;
+
+// `PROC_INFO_CALL_LISTCOALITIONS` (`callnum = 10`), `CANUSEFGHW` (`11`), & `UDATA_INFO` (`13`) constants
+pub const LISTCOALITIONS_ALL_COALS: i32 = 1;
+pub const LISTCOALITIONS_SINGLE_TYPE: i32 = 2;
+pub const SIZEOF_PROCINFO_COALINFO: usize = 40;
+pub const PROC_FGHW_OK_AQUA: u32 = 1;
+pub const PROC_UDATA_INFO_GET: i32 = 1;
+pub const PROC_UDATA_INFO_SET: i32 = 2;
+pub const SIZEOF_PROC_UDATA_INFO: usize = 8;
 
 // `PROC_INFO_CALL_SETCONTROL` (`callnum = 5`) flavors (`xnu/bsd/sys/proc_info.h`)
 pub const PROC_SELFSET_PCONTROL: i32 = 1;
@@ -64,6 +78,7 @@ pub const PROC_PIDWORKQUEUEINFO: i32 = 12;
 pub const PROC_PIDT_SHORTBSDINFO: i32 = 13;
 pub const PROC_PIDLISTFILEPORTS: i32 = 14;
 pub const PROC_PIDTHREADID64INFO: i32 = 15;
+pub const PROC_PIDIPCTABLEINFO: i32 = 16;
 pub const PROC_PIDUNIQIDENTIFIERINFO: i32 = 17;
 pub const PROC_PIDARCHINFO: i32 = 19;
 pub const PROC_PIDCOALITIONINFO: i32 = 20;
@@ -72,11 +87,18 @@ pub const PROC_PIDREGIONPATHINFO2: i32 = 22;
 pub const PROC_PIDREGIONPATHINFO3: i32 = 23;
 pub const PROC_PIDEXITREASONINFO: i32 = 24;
 pub const PROC_PIDEXITREASONBASICINFO: i32 = 25;
+pub const PROC_PIDDYLDINFO: i32 = 27;
 pub const PROC_PIDLISTTHREADIDS: i32 = 28;
 pub const PROC_PIDPLATFORMINFO: i32 = 30;
 pub const PROC_PIDTHREADCOUNTS: i32 = 33;
 pub const PROC_PIDTHREADCOUNTS_DARWIN: i32 = 34;
 pub const DARWIN_PLATFORM_MACOS: u32 = 1;
+
+// `PROC_PIDDYLDINFO` (`27`) format tags & fallback region defaults (`xnu/bsd/sys/proc_info_private.h`)
+pub const DYLD_ALL_IMAGE_INFO_32: i32 = 1;
+pub const DYLD_ALL_IMAGE_INFO_64: i32 = 2;
+pub const DYLD_ALL_IMAGE_INFO_FALLBACK_ADDR: u64 = 0x0001_0000_4000;
+pub const DYLD_ALL_IMAGE_INFO_FALLBACK_SIZE: u64 = 320;
 
 // `proc_threadinfo` run-state / flag constants (`xnu/bsd/sys/proc_info.h`)
 pub const PTH_FLAG_SWAPPED: i32 = 0x01;
@@ -161,9 +183,11 @@ pub const SIZEOF_SOCKET_FDINFO: usize = 792;
 pub const SIZEOF_PSHM_FDINFO: usize = 1192;
 pub const SIZEOF_PROC_REGIONINFO: usize = 96;
 pub const SIZEOF_PROC_REGIONWITHPATHINFO: usize = 1272;
+pub const SIZEOF_PROC_IPCTABLEINFO: usize = 8;
 pub const SIZEOF_PROC_UNIQIDENTIFIERINFO: usize = 56;
 pub const SIZEOF_PROC_PIDCOALITIONINFO: usize = 24;
 pub const SIZEOF_PROC_ORIGINATORINFO: usize = 36;
+pub const SIZEOF_PROC_DYLDINFO: usize = 24;
 pub const SIZEOF_PROC_THREADINFO_DARWIN: usize = 128;
 pub const SIZEOF_PROC_THREADINFO_C_ABI: usize = 112;
 pub const SIZEOF_PROC_THREADWITHPATHINFO: usize =

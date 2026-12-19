@@ -66,6 +66,7 @@ pub mod posix_shm;
 pub mod tty_sshd;
 pub mod attrlist;
 pub mod attrlist_consts;
+pub mod fcntl_dataprotect_attrtag;
 pub mod xattr_ext;
 pub mod xattr_firmlink;
 pub mod dir_link_nlink;
@@ -73,6 +74,15 @@ mod types;
 pub use apfs_rw_mount::MountedRwApfsDataVolume;
 pub use audio_dsp::AudioDspSubsystem;
 pub use display_ctl::DisplayControlSubsystem;
+pub use fcntl_dataprotect_attrtag::{
+    ATTRIBUTION_NAME_MAX, ATTRIBUTION_TAG_CREATE, ATTRIBUTION_TAG_DELETE,
+    ATTRIBUTION_TAG_NO_INHERIT, ATTRIBUTION_TAG_QUERY, FATTRIBUTIONTAG_WIRE_SIZE,
+    FAttributionTagWire, F_ATTRIBUTION_TAG, F_GETPROTECTIONCLASS, F_GETPROTECTIONLEVEL,
+    F_SETPROTECTIONCLASS, PROTECTION_CLASS_A, PROTECTION_CLASS_B, PROTECTION_CLASS_C,
+    PROTECTION_CLASS_CX, PROTECTION_CLASS_D, PROTECTION_CLASS_DEFAULT, PROTECTION_CLASS_E,
+    PROTECTION_CLASS_F, PROTECTION_LEVEL_TIER2, StoredAttributionTag, VfsDataProtectAttrTagEngine,
+    compute_attribution_tag_fnv1a64, handle_fcntl_dataprotect_or_attrtag,
+};
 pub use fsevents::{FsEventRecord, FsEventsSubsystem, FsEventsWatcher};
 pub use hdix_ramdisk::{
     attach_dynamic_ramdisk_iomedia_in_registry, eject_dynamic_ramdisk_in_vfs,
@@ -155,6 +165,7 @@ pub struct RamFs {
     pub vcrypto: crate::vcrypto::VirtioCryptoSubsystem,
     pub graft_pgo: crate::graft_pgo::GraftPgoSubsystem,
     pub volfs_sparse: crate::vfs_volfs_punchhole::VolfsSparseEngine,
+    pub dataprotect_attrtag: VfsDataProtectAttrTagEngine,
     pub phase20: crate::phase20_hub::Phase20Hub,
     pub phase21: crate::phase21_hub::Phase21Hub,
     pub phase22: crate::phase22_hub::Phase22Hub,
@@ -290,6 +301,7 @@ impl RamFs {
             vcrypto: crate::vcrypto::VirtioCryptoSubsystem::new(),
             graft_pgo: crate::graft_pgo::GraftPgoSubsystem::new(),
             volfs_sparse: crate::vfs_volfs_punchhole::VolfsSparseEngine::new(),
+            dataprotect_attrtag: VfsDataProtectAttrTagEngine::new(),
             phase20: crate::phase20_hub::Phase20Hub::new(),
             phase21: crate::phase21_hub::Phase21Hub::new(),
             phase22: crate::phase22_hub::Phase22Hub::new(),
@@ -449,26 +461,5 @@ impl RamFs {
             .get(&pid)
             .map(|m| m.ppid.load(Ordering::Acquire))
             .unwrap_or(1)
-    }
-
-    pub fn format_proc_table(&self) -> Vec<u8> {
-        let mut g = self.proc_signals.lock();
-        g.retain(|_, m| m.sigs.strong_count() > 0);
-        let mut out = String::from("PID\tPGID\tUID\tCMD\n");
-        for (&pid, m) in g.iter() {
-            let pgid = m.pgid.load(Ordering::Acquire);
-            let uid = m.uid.load(Ordering::Acquire);
-            let name = m.comm.lock().clone();
-            out.push_str(&format!("{}\t{}\t{}\t{}\n", pid, pgid, uid, name));
-        }
-        out.into_bytes()
-    }
-
-    pub fn encode_darwin_kinfo_procs(&self, what: i32, flag: i32) -> Vec<u8> {
-        crate::macos_cli_top_ps::encode_kern_proc_kinfo_list(self, what, flag)
-    }
-
-    pub fn encode_darwin_procargs2(&self, target_pid: u32) -> BsdResult<Vec<u8>> {
-        crate::macos_cli_top_ps::encode_kern_procargs2(self, target_pid)
     }
 }

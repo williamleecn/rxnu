@@ -6,12 +6,12 @@
 //! Engine + `/dev/corpse` Character Device `ioctl` Bridge +
 //! `sysctl kern.mach_corpse_kcdata_summary` (`[1, 212]`).
 
+#[path = "mach_corpse_kcdata_p63.rs"]
+mod mach_corpse_kcdata_p63;
+
 pub use crate::mach_corpse_kcdata_consts::*;
 
 use alloc::collections::BTreeMap;
-use alloc::format;
-use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,7 +19,6 @@ use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 
 use crate::errno::{BsdResult, Errno};
-use crate::proc::{BsdProcess, DEFAULT_PIE_SLIDE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExcActionSlot {
@@ -98,23 +97,17 @@ fn build_corpse_kcdata_blob(
     rip: u64,
     rsp: u64,
 ) -> Vec<u8> {
-    // 16 (BEGIN) + 20 (PID) + 32 (PROCNAME) + 184 (X86_THREAD_STATE64) + 20 (CRASH_SIG) + 16 (END) = 288B
     let mut blob = Vec::with_capacity(288);
 
-    // 1. 16-byte `KCDATA_BUFFER_BEGIN_CORPSE` (`0x59A2_5803`) root header.
     push_kcdata_item(&mut blob, KCDATA_BUFFER_BEGIN_CORPSE, 0, &[]);
-
-    // 2. `KCDATA_TYPE_PID` (`0x0000_07D1`, 4B little-endian `pid`).
     push_kcdata_item(&mut blob, KCDATA_TYPE_PID, 0, &pid.to_le_bytes());
 
-    // 3. `KCDATA_TYPE_PROCNAME` (`0x0000_07D4`, 16B NUL-padded `proc_name`).
     let mut padded_name = [0u8; KCDATA_PROCNAME_LEN];
     let name_bytes = proc_name.as_bytes();
     let copy_len = name_bytes.len().min(KCDATA_PROCNAME_LEN - 1);
     padded_name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
     push_kcdata_item(&mut blob, KCDATA_TYPE_PROCNAME, 0, &padded_name);
 
-    // 4. 168-byte `X86ThreadState64Wire` (`rip`, `rsp` in `gprs[7]`, `cs = 0x2B`, `rflags = 0x202`).
     let state64 = X86ThreadState64Wire::from_crash_rip_rsp(rip, rsp);
     push_kcdata_item(
         &mut blob,
@@ -123,41 +116,10 @@ fn build_corpse_kcdata_blob(
         &state64.encode(),
     );
 
-    // 5. `KCDATA_TYPE_CRASH_SIG` (`0x0000_07E4`, 4B little-endian `crash_sig`).
     push_kcdata_item(&mut blob, KCDATA_TYPE_CRASH_SIG, 0, &crash_sig.to_le_bytes());
-
-    // 6. 16-byte `KCDATA_TYPE_BUFFER_END` (`0xF191_58ED`) trailer.
     push_kcdata_item(&mut blob, KCDATA_TYPE_BUFFER_END, 0, &[]);
 
     blob
-}
-
-fn resolve_proc_name_for_corpse(proc: &BsdProcess, target_pid: u32) -> String {
-    if target_pid == proc.pid {
-        let own = proc.comm.lock().clone();
-        if !own.is_empty() {
-            return own;
-        }
-    } else {
-        let remote_comm = proc
-            .vfs
-            .proc_signals
-            .lock()
-            .get(&target_pid)
-            .map(|meta| Arc::clone(&meta.comm));
-        if let Some(comm_arc) = remote_comm {
-            let name = comm_arc.lock().clone();
-            if !name.is_empty() {
-                return name;
-            }
-        }
-    }
-    let fallback = proc.comm.lock().clone();
-    if fallback.is_empty() {
-        String::from("corpse_task")
-    } else {
-        fallback
-    }
 }
 
 /// Kernel-wide Darwin Mach 64-bit Exception State Delivery (`MIG 3413..3435`, `mach_exc 2405..2409`,
@@ -205,10 +167,7 @@ impl MachCorpseKcdataSubsystem {
             && msgh_id <= MIG_MACH_EXCEPTION_RAISE_STATE_IDENTITY_PROTECTED
     }
 
-    /// Registers a per-PID Mach exception handler (`MIG 3413 task_set_exception_ports`),
-    /// validating `exc_mask != 0 && (exc_mask & !EXC_MASK_VALID_ALL) == 0`,
-    /// `(behavior & !MACH_EXCEPTION_CODES)` in `1..=3`, and
-    /// `(flavor == 0 || flavor == X86_THREAD_STATE64_FLAVOR)`.
+    /// Registers a per-PID Mach exception handler (`MIG 3413 task_set_exception_ports`).
     pub fn set_exception_ports_raw(
         &self,
         pid: u32,
@@ -252,8 +211,7 @@ impl MachCorpseKcdataSubsystem {
         Ok(())
     }
 
-    /// Resolves `(port_name, behavior, flavor)` registered on `pid` for `exc_type` (`1..=13`),
-    /// incrementing `exc_deliveries` when matched.
+    /// Resolves `(port_name, behavior, flavor)` registered on `pid` for `exc_type` (`1..=13`).
     pub fn lookup_exception_port_for_type(
         &self,
         pid: u32,
@@ -275,10 +233,7 @@ impl MachCorpseKcdataSubsystem {
         matched
     }
 
-    /// Generates an `EXC_CORPSE_NOTIFY` forensic KCData (`0x59A2_5803`) snapshot for `pid`
-    /// (`MIG 3432 task_generate_corpse` / `MIG 3435 task_map_corpse_info_64`), rejecting
-    /// `PID 1` (`/sbin/launchd`, `Errno::Eperm`) and enforcing `MAX_ACTIVE_CORPSES` (`8`,
-    /// `Errno::Enomem`).
+    /// Generates an `EXC_CORPSE_NOTIFY` forensic KCData (`0x59A2_5803`) snapshot for `pid`.
     pub fn generate_corpse_kcdata_raw(
         &self,
         pid: u32,
@@ -325,8 +280,7 @@ impl MachCorpseKcdataSubsystem {
             .ok_or(Errno::Enoent)
     }
 
-    /// Reaps `corpse_id`, releasing its kernel KCData slot (`Errno::Enoent` if missing) and
-    /// incrementing `corpses_reaped`.
+    /// Reaps `corpse_id`, releasing its kernel KCData slot (`Errno::Enoent` if missing).
     pub fn reap_corpse_raw(&self, corpse_id: u32) -> BsdResult<()> {
         let existed = self.registry.write().corpses.remove(&corpse_id).is_some();
         if !existed {
@@ -334,175 +288,5 @@ impl MachCorpseKcdataSubsystem {
         }
         self.corpses_reaped.fetch_add(1, Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Character device `ioctl` entry point for `/dev/corpse`:
-    /// - `CORPSE_IOC_SET_EXC_PORT` (`0x8010_4301`, `16B` `CorpseExcPortWire`)
-    /// - `CORPSE_IOC_GEN_CORPSE` (`0xC010_4302`, `16B` `CorpseGenWire`)
-    /// - `CORPSE_IOC_READ_KCDATA` (`0xC010_4303`, `16B` `CorpseReadWire`)
-    /// - `CORPSE_IOC_REAP` (`0x8004_4304`, `4B` `corpse_id: u32`)
-    pub fn ioctl_dev_corpse(&self, cmd: u64, arg_va: u64, proc: &BsdProcess) -> BsdResult<i64> {
-        match cmd {
-            CORPSE_IOC_SET_EXC_PORT => {
-                if arg_va == 0 {
-                    return Err(Errno::Efault);
-                }
-                let raw = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(arg_va, CORPSE_EXC_PORT_WIRE_LEN)
-                    .map_err(Errno::from_kern_return)?;
-                let wire = CorpseExcPortWire::decode(&raw).ok_or(Errno::Einval)?;
-                self.set_exception_ports_raw(
-                    proc.pid,
-                    wire.exc_mask,
-                    wire.port_name,
-                    wire.behavior,
-                    wire.flavor,
-                )
-                .map_err(Errno::from_kern_return)?;
-                Ok(0)
-            }
-            CORPSE_IOC_GEN_CORPSE => {
-                if arg_va == 0 {
-                    return Err(Errno::Efault);
-                }
-                let raw = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(arg_va, CORPSE_GEN_WIRE_LEN)
-                    .map_err(Errno::from_kern_return)?;
-                let mut wire = CorpseGenWire::decode(&raw).ok_or(Errno::Einval)?;
-                let target_pid = if wire.target_pid == 0 {
-                    proc.pid
-                } else {
-                    wire.target_pid
-                };
-                let proc_name = resolve_proc_name_for_corpse(proc, target_pid);
-                let rsp = proc.user_stack_top.load(Ordering::Relaxed);
-                let rip = DEFAULT_PIE_SLIDE;
-                let (corpse_id, blob) = self.generate_corpse_kcdata_raw(
-                    target_pid,
-                    &proc_name,
-                    wire.crash_sig,
-                    rip,
-                    rsp,
-                )?;
-                if self
-                    .lookup_exception_port_for_type(target_pid, EXC_CORPSE_NOTIFY)
-                    .is_none()
-                    && target_pid != proc.pid
-                {
-                    let _ = self.lookup_exception_port_for_type(proc.pid, EXC_CORPSE_NOTIFY);
-                }
-                wire.out_corpse_id = corpse_id;
-                wire.out_kcdata_bytes = blob.len() as u32;
-                let out = wire.encode();
-                proc.task
-                    .vm
-                    .lock()
-                    .write_user_bytes(arg_va, &out)
-                    .map_err(Errno::from_kern_return)?;
-                Ok(0)
-            }
-            CORPSE_IOC_READ_KCDATA => {
-                if arg_va == 0 {
-                    return Err(Errno::Efault);
-                }
-                let raw = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(arg_va, CORPSE_READ_WIRE_LEN)
-                    .map_err(Errno::from_kern_return)?;
-                let wire = CorpseReadWire::decode(&raw).ok_or(Errno::Einval)?;
-                if wire.user_buf_va == 0 {
-                    return Err(Errno::Efault);
-                }
-                if wire.max_bytes == 0 {
-                    return Err(Errno::Einval);
-                }
-                let blob = self.read_corpse_kcdata_raw(wire.corpse_id)?;
-                let copy_len = blob.len().min(wire.max_bytes as usize);
-                proc.task
-                    .vm
-                    .lock()
-                    .write_user_bytes(wire.user_buf_va, &blob[..copy_len])
-                    .map_err(Errno::from_kern_return)?;
-                Ok(0)
-            }
-            CORPSE_IOC_REAP => {
-                if arg_va == 0 {
-                    return Err(Errno::Efault);
-                }
-                let raw = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(arg_va, CORPSE_REAP_WIRE_LEN)
-                    .map_err(Errno::from_kern_return)?;
-                let corpse_id = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                self.reap_corpse_raw(corpse_id)?;
-                Ok(0)
-            }
-            _ => Err(Errno::Enotty),
-        }
-    }
-
-    /// Releases per-PID Mach exception handler registrations when `pid` exits while preserving
-    /// any active post-mortem KCData corpse snapshots until explicitly reaped.
-    pub fn on_process_exit(&self, pid: u32) {
-        self.registry.write().exc_ports_by_pid.remove(&pid);
-    }
-
-    #[inline]
-    pub fn active_corpses_count(&self) -> usize {
-        self.registry.read().corpses.len()
-    }
-
-    #[inline]
-    pub fn exc_port_sets_count(&self) -> u64 {
-        self.exc_port_sets.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub fn exc_deliveries_count(&self) -> u64 {
-        self.exc_deliveries.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub fn corpses_generated_count(&self) -> u64 {
-        self.corpses_generated.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub fn corpses_reaped_count(&self) -> u64 {
-        self.corpses_reaped.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub fn kcdata_bytes_total(&self) -> u64 {
-        self.kcdata_bytes_emitted.load(Ordering::Relaxed)
-    }
-
-    /// Formats the `sysctl kern.mach_corpse_kcdata_summary` (`[1, 212]`) telemetry summary string.
-    pub fn format_summary(&self) -> String {
-        format!(
-            "active_corpses={} exc_port_sets={} exc_deliveries={} corpses_gen={} corpses_reaped={} kcdata_bytes={}",
-            self.active_corpses_count(),
-            self.exc_port_sets_count(),
-            self.exc_deliveries_count(),
-            self.corpses_generated_count(),
-            self.corpses_reaped_count(),
-            self.kcdata_bytes_total(),
-        )
-    }
-
-    /// Alias for `format_summary()` matching RXNU `Phase20Hub..Phase27Hub` conventions.
-    #[inline]
-    pub fn telemetry_summary(&self) -> String {
-        self.format_summary()
     }
 }

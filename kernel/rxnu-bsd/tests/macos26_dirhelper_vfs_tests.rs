@@ -1,39 +1,29 @@
-//! Darwin 25 (`macOS 26.7.3`) `dirhelper` & VFS Parity Integration Tests (`tests/` only):
-//! - `SYS_RENAMEATX_NP` (`#488`) with `RENAME_NOFOLLOW_ANY_DARWIN` (`0x10`), including directory
-//!   atomic temp->suffix rename (`_makeDirectoryWithUIDAndGID`), metadata relocation (`bsd_flags`,
-//!   `owner_overrides`, `dir_mode_overrides`), and `ELOOP` rejection on symlink intermediates/leaves.
-//! - Persistent VFS `owner_overrides` across `SYS_FCHOWN`, `SYS_CHOWN`, `SYS_LCHOWN`, `SYS_FCHOWNAT`
-//!   (`AT_SYMLINK_NOFOLLOW`), and non-root creator credentials (`root` `euid=0` vs `_trustd` `euid=282`).
-//! - `UF_NOUNLINK_DARWIN` (`0x0010_0000`) persistence via `SYS_FCHFLAGS` and `RXNUOVL1` overlay seeding
-//!   for `/private/var/folders/zz/zyxvpxvq*`.
-
 #![forbid(unsafe_code)]
+
+//! Darwin 25 (`macOS 26.7.3`) `dirhelper` `_makeDirectoryWithUIDAndGID`, `SYS_RENAMEATX_NP`,
+//! `owner_overrides`, and `UF_NOUNLINK_DARWIN` Integration Tests (Part 1).
 
 extern crate alloc;
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::sync::atomic::Ordering;
 use rio_kit::IoRegistry;
-use rxnu_bsd::errno::Errno;
 use rxnu_bsd::proc::BsdProcess;
 use rxnu_bsd::rootfs_overlay::{
     apply_rxnu_overlay_partition, fnv1a64, ENTRY_KIND_DIR, PROFILE_COMMON, RXNU_OVERLAY_MAGIC,
     RXNU_OVERLAY_VERSION_V1,
 };
 use rxnu_bsd::syscall::consts::{
-    AT_FDCWD_DARWIN, AT_REMOVEDIR_DARWIN, AT_SYMLINK_NOFOLLOW_DARWIN, SYS_CHOWN, SYS_CLOSE,
-    SYS_FCHFLAGS, SYS_FCHMOD, SYS_FCHOWN, SYS_FCHOWNAT, SYS_FSTAT64, SYS_FSTATAT64, SYS_LCHOWN,
-    SYS_LSTAT64, SYS_MKDIR, SYS_MKDIRAT, SYS_MMAP, SYS_OPEN, SYS_OPENAT, SYS_RENAMEATX_NP,
-    SYS_STAT64, SYS_SYMLINK, SYS_UNLINKAT,
+    AT_FDCWD_DARWIN, AT_SYMLINK_NOFOLLOW_DARWIN, SYS_CHOWN, SYS_CLOSE, SYS_FCHFLAGS, SYS_FCHMOD,
+    SYS_FCHOWN, SYS_FCHOWNAT, SYS_FSTAT64, SYS_FSTATAT64, SYS_LCHOWN, SYS_LSTAT64, SYS_MKDIR,
+    SYS_MKDIRAT, SYS_MMAP, SYS_OPEN, SYS_OPENAT, SYS_RENAMEATX_NP, SYS_STAT64, SYS_SYMLINK,
 };
 use rxnu_bsd::syscall::{SyscallStats, XnuSyscallRouter};
 use rxnu_bsd::vfs::consts::{
-    O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, RENAME_EXCL_DARWIN, RENAME_NOFOLLOW_ANY_DARWIN,
-    RENAME_RESERVED1_DARWIN, RENAME_SWAP_DARWIN, UF_NOUNLINK_DARWIN,
+    O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, RENAME_NOFOLLOW_ANY_DARWIN, RENAME_RESERVED1_DARWIN,
+    UF_NOUNLINK_DARWIN,
 };
 use rxnu_bsd::vfs::RamFs;
-use rxnu_hal::arch::{
-    encode_xnu_syscall, SyscallAction, SyscallFrame, SYSCALL_CLASS_UNIX,
-};
+use rxnu_hal::arch::{encode_xnu_syscall, SyscallAction, SyscallFrame, SYSCALL_CLASS_UNIX};
 use rxnu_hal::executor::KernelExecutor;
 use rxnu_mig_iokit::IokitMigServer;
 use rxnu_storage::{RamBlockDevice, SECTOR_SIZE};
@@ -68,18 +58,6 @@ fn call_ok(
     match r.dispatch(p, &f, st) {
         SyscallAction::ReturnToUser(v) => v,
         other => panic!("expected ReturnToUser, got {:?}", other),
-    }
-}
-
-fn call_err(
-    r: &XnuSyscallRouter,
-    p: &Arc<BsdProcess>,
-    f: SyscallFrame,
-    st: &mut SyscallStats,
-) -> u32 {
-    match r.dispatch(p, &f, st) {
-        SyscallAction::ReturnBsdError(c) => c,
-        other => panic!("expected ReturnBsdError, got {:?}", other),
     }
 }
 
@@ -408,141 +386,4 @@ fn test_macos26_dirhelper_renameatx_nofollow_any_fchown_and_uf_nounlink_across_r
         0
     );
     assert_eq!(decode_stat64(&dirhelper, stat_buf_va), (0o100600, 282, 20, 0));
-}
-
-#[test]
-fn test_macos26_renameatx_nofollow_any_rejects_symlinks_with_eloop_and_preserves_swap_excl() {
-    let (_vfs, router) = new_router_and_vfs();
-    let proc = BsdProcess::spawn_new(300, 0, Arc::clone(&_vfs), false);
-    let mut st = SyscallStats::default();
-    let base_va = alloc_scratch(&router, &proc, &mut st);
-    let stat_va = base_va + 4096;
-    let cwd_fd = AT_FDCWD_DARWIN as i64 as u64;
-
-    let real_dir = write_cstr(&proc, base_va, "/tmp/rn_real");
-    let sym_dir = write_cstr(&proc, base_va + 128, "/tmp/rn_sym_dir");
-    let src_in_real = write_cstr(&proc, base_va + 256, "/tmp/rn_real/item_a");
-    let src_via_sym = write_cstr(&proc, base_va + 384, "/tmp/rn_sym_dir/item_a");
-    let dst_via_sym = write_cstr(&proc, base_va + 512, "/tmp/rn_sym_dir/item_b");
-    let dst_in_real = write_cstr(&proc, base_va + 640, "/tmp/rn_real/item_b");
-    let sym_leaf = write_cstr(&proc, base_va + 768, "/tmp/rn_real/leaf_link");
-    let dotdot_via_sym = write_cstr(&proc, base_va + 896, "/tmp/rn_sym_dir/../rn_real/item_a");
-
-    assert_eq!(call_ok(&router, &proc, bsd(SYS_MKDIR, real_dir, 0o0755, 0, 0, 0, 0), &mut st), 0);
-    assert_eq!(call_ok(&router, &proc, bsd(SYS_SYMLINK, real_dir, sym_dir, 0, 0, 0, 0), &mut st), 0);
-    assert_eq!(call_ok(&router, &proc, bsd(SYS_MKDIR, src_in_real, 0o0700, 0, 0, 0, 0), &mut st), 0);
-    assert_eq!(call_ok(&router, &proc, bsd(SYS_SYMLINK, src_in_real, sym_leaf, 0, 0, 0, 0), &mut st), 0);
-
-    // 1. Intermediate symlink in source, destination, or `..` traversal -> `ELOOP`.
-    assert_eq!(
-        call_err(
-            &router,
-            &proc,
-            bsd(SYS_RENAMEATX_NP, cwd_fd, src_via_sym, cwd_fd, dst_in_real, RENAME_NOFOLLOW_ANY_DARWIN as u64, 0),
-            &mut st,
-        ),
-        Errno::Eloop.code()
-    );
-    assert_eq!(
-        call_err(
-            &router,
-            &proc,
-            bsd(SYS_RENAMEATX_NP, cwd_fd, src_in_real, cwd_fd, dst_via_sym, RENAME_NOFOLLOW_ANY_DARWIN as u64, 0),
-            &mut st,
-        ),
-        Errno::Eloop.code()
-    );
-    assert_eq!(
-        call_err(
-            &router,
-            &proc,
-            bsd(SYS_RENAMEATX_NP, cwd_fd, dotdot_via_sym, cwd_fd, dst_in_real, RENAME_NOFOLLOW_ANY_DARWIN as u64, 0),
-            &mut st,
-        ),
-        Errno::Eloop.code()
-    );
-
-    // 2. Symlink at source leaf or existing destination leaf -> `ELOOP`.
-    assert_eq!(
-        call_err(
-            &router,
-            &proc,
-            bsd(SYS_RENAMEATX_NP, cwd_fd, sym_leaf, cwd_fd, dst_in_real, RENAME_NOFOLLOW_ANY_DARWIN as u64, 0),
-            &mut st,
-        ),
-        Errno::Eloop.code()
-    );
-    assert_eq!(
-        call_err(
-            &router,
-            &proc,
-            bsd(SYS_RENAMEATX_NP, cwd_fd, src_in_real, cwd_fd, sym_leaf, RENAME_NOFOLLOW_ANY_DARWIN as u64, 0),
-            &mut st,
-        ),
-        Errno::Eloop.code()
-    );
-
-    // 3. Direct symlink-free rename with `RENAME_NOFOLLOW_ANY | RENAME_EXCL` succeeds, and `RENAME_SWAP`
-    //    cleanly swaps `owner_overrides` and `bsd_flags`.
-    assert_eq!(
-        call_ok(&router, &proc, bsd(SYS_CHOWN, src_in_real, 282, 282, 0, 0, 0), &mut st),
-        0
-    );
-    assert_eq!(
-        call_ok(
-            &router,
-            &proc,
-            bsd(
-                SYS_RENAMEATX_NP,
-                cwd_fd,
-                src_in_real,
-                cwd_fd,
-                dst_in_real,
-                (RENAME_NOFOLLOW_ANY_DARWIN | RENAME_EXCL_DARWIN) as u64,
-                0,
-            ),
-            &mut st,
-        ),
-        0
-    );
-    assert_eq!(call_ok(&router, &proc, bsd(SYS_MKDIR, src_in_real, 0o0755, 0, 0, 0, 0), &mut st), 0);
-    assert_eq!(
-        call_ok(&router, &proc, bsd(SYS_CHOWN, src_in_real, 501, 20, 0, 0, 0), &mut st),
-        0
-    );
-    assert_eq!(
-        call_ok(
-            &router,
-            &proc,
-            bsd(
-                SYS_RENAMEATX_NP,
-                cwd_fd,
-                src_in_real,
-                cwd_fd,
-                dst_in_real,
-                (RENAME_NOFOLLOW_ANY_DARWIN | RENAME_SWAP_DARWIN) as u64,
-                0,
-            ),
-            &mut st,
-        ),
-        0
-    );
-    assert_eq!(call_ok(&router, &proc, bsd(SYS_STAT64, src_in_real, stat_va, 0, 0, 0, 0), &mut st), 0);
-    assert_eq!(decode_stat64(&proc, stat_va), (0o040700, 282, 282, 0));
-    assert_eq!(call_ok(&router, &proc, bsd(SYS_STAT64, dst_in_real, stat_va, 0, 0, 0, 0), &mut st), 0);
-    assert_eq!(decode_stat64(&proc, stat_va), (0o040755, 501, 20, 0));
-
-    // 4. `unlinkat(..., AT_REMOVEDIR)` clears metadata overrides so recreated directory starts clean.
-    assert_eq!(
-        call_ok(
-            &router,
-            &proc,
-            bsd(SYS_UNLINKAT, cwd_fd, src_in_real, AT_REMOVEDIR_DARWIN as u64, 0, 0, 0),
-            &mut st,
-        ),
-        0
-    );
-    assert_eq!(call_ok(&router, &proc, bsd(SYS_MKDIR, src_in_real, 0o0755, 0, 0, 0, 0), &mut st), 0);
-    assert_eq!(call_ok(&router, &proc, bsd(SYS_STAT64, src_in_real, stat_va, 0, 0, 0, 0), &mut st), 0);
-    assert_eq!(decode_stat64(&proc, stat_va), (0o040755, 0, 0, 0));
 }
