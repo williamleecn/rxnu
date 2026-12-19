@@ -1,4 +1,6 @@
-//! Stage M37 (`v6.2.0`) .. Phase XLIX (`v48.0.0`) —
+#![forbid(unsafe_code)]
+
+//! Stage M37 (`v6.2.0`) .. Phase LXIV (`v63.0.0` GA) —
 //! Darwin `CTL_SYSCTL` (`[0, 1..4]`) Tree Introspection (`sysctl -a`, `sysctl.name`, `sysctl.next`,
 //! `sysctl.name2oid`, `sysctl.oidfmt`) (`xnu/bsd/kern/kern_newsysctl.c`, `xnu/bsd/sys/sysctl.h`).
 
@@ -225,6 +227,7 @@ pub static SORTED_SYSCTL_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[1, 289], name: "kern.imgsrcinfo", kind: CTLFLAG_RD | CTLTYPE_OPAQUE, fmt: "S,imgsrcinfo" },
     SysctlOidMeta { mib: &[2, 2], name: "vm.loadavg", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,loadavg" },
     SysctlOidMeta { mib: &[2, 5], name: "vm.swapusage", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,xsw_usage" },
+    SysctlOidMeta { mib: &[3, 0, 5], name: "vfs.generic.vfsidlist", kind: CTLFLAG_RD | CTLTYPE_OPAQUE, fmt: "S,fsid" },
     SysctlOidMeta { mib: &[4, 2, 0, 1], name: "net.inet.ip.forwarding", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[4, 2, 0, 301], name: "net.inet.raw.pcblist_n", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,xinpcb_n" },
     SysctlOidMeta { mib: &[4, 2, 6, 301], name: "net.inet.tcp.pcblist_n", kind: CTLFLAG_RD | CTLTYPE_STRUCT, fmt: "S,xinpcb_n" },
@@ -372,9 +375,7 @@ pub(super) fn try_handle_ctl_sysctl_meta(
                 if let Some(top_name) = lookup_top_node_name(target[0]) {
                     let mut b = top_name.as_bytes().to_vec();
                     b.push(0);
-                    return Some(super::sysctl::write_sysctl_output(
-                        proc, oldp, oldlenp, &b, false,
-                    ));
+                    return Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, &b, false));
                 }
             }
             Some(Err(Errno::Enoent))
@@ -383,9 +384,7 @@ pub(super) fn try_handle_ctl_sysctl_meta(
             let next_opt = if target.is_empty() {
                 SORTED_SYSCTL_LEAF_OIDS.first()
             } else if target.len() == 1 {
-                SORTED_SYSCTL_LEAF_OIDS
-                    .iter()
-                    .find(|e| e.mib[0] >= target[0])
+                SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib[0] >= target[0])
             } else {
                 SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib > target)
             };
@@ -396,13 +395,7 @@ pub(super) fn try_handle_ctl_sysctl_meta(
             for &v in next_ent.mib {
                 oid_bytes.extend_from_slice(&v.to_le_bytes());
             }
-            Some(super::sysctl::write_sysctl_output(
-                proc,
-                oldp,
-                oldlenp,
-                &oid_bytes,
-                false,
-            ))
+            Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, &oid_bytes, false))
         }
         4 => {
             if let Some(ent) = SORTED_SYSCTL_LEAF_OIDS.iter().find(|e| e.mib == target) {
@@ -410,23 +403,17 @@ pub(super) fn try_handle_ctl_sysctl_meta(
                 out.extend_from_slice(&ent.kind.to_le_bytes());
                 out.extend_from_slice(ent.fmt.as_bytes());
                 out.push(0);
-                return Some(super::sysctl::write_sysctl_output(
-                    proc, oldp, oldlenp, &out, false,
-                ));
+                return Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, &out, false));
             }
             if is_interior_node_prefix(target) {
                 let mut out = Vec::with_capacity(6);
                 out.extend_from_slice(&(CTLFLAG_RD | CTLTYPE_NODE).to_le_bytes());
                 out.extend_from_slice(b"N\0");
-                return Some(super::sysctl::write_sysctl_output(
-                    proc, oldp, oldlenp, &out, false,
-                ));
+                return Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, &out, false));
             }
             Some(Err(Errno::Enoent))
         }
-        5 => Some(super::sysctl::write_sysctl_output(
-            proc, oldp, oldlenp, b"\0", false,
-        )),
+        5 => Some(super::sysctl::write_sysctl_output(proc, oldp, oldlenp, b"\0", false)),
         _ => None,
     }
 }

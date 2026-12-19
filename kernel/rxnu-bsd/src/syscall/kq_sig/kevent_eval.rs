@@ -1,7 +1,10 @@
+#![forbid(unsafe_code)]
+
 //! Single-Pass `kevent` & `kevent64` Evaluation Helpers for `XnuSyscallRouter`.
 
 use super::super::*;
 use super::KeventEvalOutcome;
+use crate::vfs::RamFs;
 
 impl XnuSyscallRouter {
     pub(crate) fn evaluate_kevent_once(
@@ -112,6 +115,17 @@ impl XnuSyscallRouter {
                 .write_user_bytes(ev_ptr, &out_bytes)
                 .map_err(Errno::from_kern_return)?;
         }
+        if !changes.is_empty() || !ready.is_empty() || kq.is_empty() {
+            let ch_t: Vec<(i16, u64, u16, u64)> = changes
+                .iter()
+                .map(|w| (w.filter, w.ident, w.flags, w.udata))
+                .collect();
+            let del_t: Vec<(i16, u64, u16, u64, i64)> = ready
+                .iter()
+                .map(|w| (w.filter, w.ident, w.flags, w.udata, w.data))
+                .collect();
+            RamFs::record_kqueue_uptr_tuples(&kq, &ch_t, &del_t, false);
+        }
         let wait_ns = if !ready.is_empty() || nevents == 0 {
             Some(0)
         } else {
@@ -182,7 +196,9 @@ impl XnuSyscallRouter {
             }
         };
         let kq = if kq_fd == -1 || (kevent64_flags & 0x0020) != 0 {
-            Arc::clone(&proc.workq_kqueue.lock())
+            let wk = Arc::clone(&proc.workq_kqueue.lock());
+            proc.vfs.bind_proc_egid_and_workq(proc.pid, &proc.egid, &wk);
+            wk
         } else {
             proc.fds.lock().get_kqueue(kq_fd)?
         };
@@ -244,6 +260,17 @@ impl XnuSyscallRouter {
                 .lock()
                 .write_user_bytes(ev_ptr, &out_bytes)
                 .map_err(Errno::from_kern_return)?;
+        }
+        if !changes.is_empty() || !ready.is_empty() || kq.is_empty() {
+            let ch_t: Vec<(i16, u64, u16, u64)> = changes
+                .iter()
+                .map(|w| (w.filter, w.ident, w.flags, w.udata))
+                .collect();
+            let del_t: Vec<(i16, u64, u16, u64, i64)> = ready
+                .iter()
+                .map(|w| (w.filter, w.ident, w.flags, w.udata, w.data))
+                .collect();
+            RamFs::record_kqueue_uptr_tuples(&kq, &ch_t, &del_t, false);
         }
         let wait_ns = if !ready.is_empty() || nevents == 0 || (kevent64_flags & 0x0003) != 0 {
             Some(0)

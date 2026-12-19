@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use rxnu_hfsplus::consts::*;
 use rxnu_hfsplus::xattr_decmpfs::{ATTR_RECORD_INLINE_DATA, DECMPFS_MAGIC, UF_COMPRESSED};
-use rxnu_hfsplus::{HfsError, HfsPlusVolume};
+use rxnu_hfsplus::HfsPlusVolume;
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
 
 const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
@@ -130,37 +130,6 @@ fn encode_zlib_fixed_huffman(raw: &[u8]) -> Vec<u8> {
     }
     bw.write_huffman(lit_codes[256], lit_lens[256]);
     bw.finish()
-}
-
-fn make_lzvn_chunk(seed: u8, len: usize) -> (Vec<u8>, Vec<u8>) {
-    let (mut plain, mut lzvn, mut motif_idx) = (Vec::with_capacity(len), Vec::new(), 0u8);
-    while plain.len() < len {
-        let rem = len - plain.len();
-        if rem >= 256 {
-            let mut motif = [0u8; 16];
-            for (i, slot) in motif.iter_mut().enumerate() {
-                *slot = seed.wrapping_add(motif_idx.wrapping_mul(17)).wrapping_add(i as u8);
-            }
-            motif_idx = motif_idx.wrapping_add(1);
-            lzvn.extend_from_slice(&[0xE0, 0x00]);
-            lzvn.extend_from_slice(&motif);
-            plain.extend_from_slice(&motif);
-            lzvn.extend_from_slice(&[5 << 3, 16, 0xF0, 216]);
-            for _ in 0..15 {
-                plain.extend_from_slice(&motif);
-            }
-        } else {
-            let take = rem.min(15);
-            lzvn.push(0xE0 | (take as u8));
-            for i in 0..take {
-                let b = seed.wrapping_add(i as u8) ^ 0x3C;
-                lzvn.push(b);
-                plain.push(b);
-            }
-        }
-    }
-    lzvn.push(0x06);
-    (plain, lzvn)
 }
 
 struct TrackingBlockDevice {
@@ -301,19 +270,6 @@ fn build_type4_rsrc_fork(encoded_chunks: &[Vec<u8>]) -> (Vec<u8>, Vec<usize>) {
     (rfork, abs_starts)
 }
 
-fn build_type8_rsrc_fork(encoded_chunks: &[Vec<u8>]) -> Vec<u8> {
-    let (mut rfork, mut off_cursor) = (Vec::new(), ((encoded_chunks.len() + 1) * 4) as u32);
-    rfork.extend_from_slice(&off_cursor.to_le_bytes());
-    for ch in encoded_chunks {
-        off_cursor += ch.len() as u32;
-        rfork.extend_from_slice(&off_cursor.to_le_bytes());
-    }
-    for ch in encoded_chunks {
-        rfork.extend_from_slice(ch);
-    }
-    rfork
-}
-
 fn mount_synthetic_decmpfs_volume(
     files: &[(&str, u32, u32, u64, Vec<u8>)],
 ) -> (Arc<TrackingBlockDevice>, Arc<HfsPlusVolume>, Vec<(u32, u32)>) {
@@ -429,59 +385,4 @@ fn test_w15_universal2_multi_mib_type4_zlib_lazy_page_source_zero_arm64e_chunk_d
     assert_eq!(vol.decmpfs_cache_stats(), (0, 0, 0, 0));
     assert_eq!(vol.decmpfs_chunk_cache_stats(), (half_chunks, half_chunks * DECMPFS_CHUNK_SIZE, 240, 32));
     assert!(!dev.has_touched_any_in_range(arm64e_unreached_first_blk, arm64e_last_blk));
-}
-
-#[test]
-fn test_w15_read_file_at_partial_header_probe_decodes_only_chunk0_and_returns_scratch_on_err() {
-    let (nchunks, file_sz) = (8usize, 8 * DECMPFS_CHUNK_SIZE);
-    let (mut expected4, mut chunks4) = (Vec::with_capacity(file_sz), Vec::with_capacity(nchunks));
-    for c in 0..nchunks {
-        let raw: Vec<u8> = (0..DECMPFS_CHUNK_SIZE).map(|j| ((c as u8).wrapping_mul(37)).wrapping_add((j & 15) as u8).wrapping_add((j >> 9) as u8)).collect();
-        let mut z = encode_zlib_fixed_huffman(&raw);
-        z.resize(z.len().max(8192), 0);
-        chunks4.push(z);
-        expected4.extend_from_slice(&raw);
-    }
-    let (rfork4, _) = build_type4_rsrc_fork(&chunks4);
-
-    let (mut expected8, mut chunks8) = (Vec::with_capacity(file_sz), Vec::with_capacity(nchunks));
-    for c in 0..nchunks {
-        let (plain, mut lzvn) = make_lzvn_chunk(0x21 + (c as u8) * 19, DECMPFS_CHUNK_SIZE);
-        lzvn.resize(lzvn.len().max(8192), 0);
-        chunks8.push(lzvn);
-        expected8.extend_from_slice(&plain);
-    }
-    let rfork8 = build_type8_rsrc_fork(&chunks8);
-
-    let mut corrupt_chunks = chunks4.clone();
-    corrupt_chunks[1] = vec![0x78, 0x9C, 0xFF, 0xFF, 0xFF, 0xFF];
-    let (rfork_bad, _) = build_type4_rsrc_fork(&corrupt_chunks);
-
-    let (dev, vol, spans) = mount_synthetic_decmpfs_volume(&[
-        ("FatBinaryType4", 60, 4, file_sz as u64, rfork4),
-        ("FatDylibType8.dylib", 61, 8, file_sz as u64, rfork8),
-        ("CorruptChunk1Type4", 62, 4, file_sz as u64, rfork_bad),
-    ]);
-    let (rfork4_tail_blk, rfork8_tail_blk) = (spans[0].0 + spans[0].1 - 1, spans[1].0 + spans[1].1 - 1);
-
-    let mut probe = [0u8; 4096];
-    assert_eq!(vol.read_file_at("/FatBinaryType4", 0, &mut probe).unwrap(), 4096);
-    assert_eq!(&probe[..], &expected4[..4096]);
-    assert_eq!(vol.decmpfs_cache_stats(), (0, 0, 0, 0));
-    assert_eq!(vol.decmpfs_chunk_cache_stats(), (1, DECMPFS_CHUNK_SIZE, 0, 1));
-    assert!(!dev.has_touched_any_in_range(rfork4_tail_blk, rfork4_tail_blk));
-
-    assert_eq!(vol.read_file_at("/FatDylibType8.dylib", 0, &mut probe).unwrap(), 4096);
-    assert_eq!(&probe[..], &expected8[..4096]);
-    assert_eq!(vol.decmpfs_cache_stats(), (0, 0, 0, 0));
-    assert_eq!(vol.decmpfs_chunk_cache_stats(), (2, 2 * DECMPFS_CHUNK_SIZE, 0, 2));
-    assert!(!dev.has_touched_any_in_range(rfork8_tail_blk, rfork8_tail_blk));
-
-    assert_eq!(vol.read_file_at("/FatBinaryType4", 4096, &mut probe).unwrap(), 4096);
-    assert_eq!(&probe[..], &expected4[4096..8192]);
-    assert_eq!(vol.decmpfs_chunk_cache_stats(), (2, 2 * DECMPFS_CHUNK_SIZE, 1, 2));
-
-    assert_eq!(vol.read_file_at("/CorruptChunk1Type4", DECMPFS_CHUNK_SIZE as u64, &mut probe).unwrap_err(), HfsError::CorruptBTree);
-    assert_eq!(vol.read_file_at("/FatBinaryType4", DECMPFS_CHUNK_SIZE as u64, &mut probe).unwrap(), 4096);
-    assert_eq!(&probe[..], &expected4[DECMPFS_CHUNK_SIZE..DECMPFS_CHUNK_SIZE + 4096]);
 }

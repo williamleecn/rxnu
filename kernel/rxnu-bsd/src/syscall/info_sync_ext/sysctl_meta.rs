@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Phase LV Darwin 25 `CTL_SYSCTL` Meta-OIDs & `vfs.generic.*` `lsvfs` Introspection.
 
 use super::super::super::sysctl_tree::{
@@ -206,8 +208,7 @@ fn encode_darwin_vfsconf_40b(name: &[u8], typenum: i32, refcount: i32, flags: i3
 /// Evaluates `CTL_VFS` `VFS_GENERIC` (`[3, 0, ...]`) OIDs for Darwin 25 `/usr/bin/lsvfs`:
 /// - `[3, 0, 1]` (`vfs.generic.maxtypenum`): `5i32`
 /// - `[3, 0, 2, idx]` (`vfs.generic.conf.<idx>`): `40`-byte `struct vfsconf` for `1..=4`
-///   (`apfs`, `hfs`, `devfs`, `autofs`), `Errno::Enotsup` (`45`) for empty slot `0`
-///   (required by `lsvfs` `@ 0x100000711`), and `Errno::Einval` for `< 0` or `>= 5`.
+/// - `[3, 0, 5]` (`vfs.generic.vfsidlist`): returns `None` to delegate to `evaluate_sysctl_mib`.
 pub(crate) fn try_evaluate_phase55_vfs_sysctl(mib: &[i32]) -> Option<BsdResult<(Vec<u8>, bool)>> {
     if mib.len() < 3 || mib[0] != 3 || mib[1] != 0 {
         return None;
@@ -226,6 +227,7 @@ pub(crate) fn try_evaluate_phase55_vfs_sysctl(mib: &[i32]) -> Option<BsdResult<(
             };
             Some(res)
         }
+        5 if mib.len() == 3 => None,
         _ => Some(Err(Errno::Enoent)),
     }
 }

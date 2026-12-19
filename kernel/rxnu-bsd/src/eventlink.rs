@@ -5,13 +5,13 @@
 //! `/dev/eventlink` Paired Mach Eventlink Real-Time Thread Handoff IPC +
 //! `sysctl kern.mach_eventlink_summary` (`[1, 167]`) Subsystem.
 
+#[path = "eventlink_p64.rs"]
+mod eventlink_p64;
+
 use alloc::collections::BTreeMap;
-use alloc::format;
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use rxnu_hal::arch::SyscallFrame;
 use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{IpcPort, KernelObject, PortName};
 
@@ -294,157 +294,5 @@ impl MachEventlinkSubsystem {
     #[inline]
     pub fn ioctl_dev_eventlink(&self, cmd: u64, arg_va: u64, proc: &BsdProcess) -> BsdResult<i64> {
         self.handle_ioctl(proc, cmd, arg_va)
-    }
-
-    /// Handles Darwin `#496 mach_eventlink_signal(eventlink_port, _signal_count)`.
-    pub fn handle_sys_mach_eventlink_signal(
-        &self,
-        proc: &BsdProcess,
-        frame: &SyscallFrame,
-    ) -> BsdResult<i64> {
-        let port_raw = frame.arg0_rdi as u32;
-        let _signal_count = frame.arg1_rsi;
-        if port_raw == 0 {
-            return Err(Errno::Ebadf);
-        }
-
-        let new_count = {
-            let mut tbl = self.table.write();
-            let &pair_id = tbl
-                .by_endpoint
-                .get(&(proc.pid, port_raw))
-                .ok_or(Errno::Ebadf)?;
-            let rec = tbl.pairs.get_mut(&pair_id).ok_or(Errno::Ebadf)?;
-            if rec.destroyed {
-                return Ok(encode_eventlink_retval(0, EVENTLINK_ERR_DESTROYED) as i64);
-            }
-            if port_raw == rec.side_a_port {
-                rec.a_to_b_count = rec.a_to_b_count.wrapping_add(1) & EVENTLINK_SIGNAL_COUNT_MASK;
-                rec.a_to_b_count
-            } else if port_raw == rec.side_b_port {
-                rec.b_to_a_count = rec.b_to_a_count.wrapping_add(1) & EVENTLINK_SIGNAL_COUNT_MASK;
-                rec.b_to_a_count
-            } else {
-                return Err(Errno::Ebadf);
-            }
-        };
-
-        self.signal_ops.fetch_add(1, Ordering::Relaxed);
-        Ok(encode_eventlink_retval(new_count, EVENTLINK_ERR_NONE) as i64)
-    }
-
-    /// Handles Darwin `#497 mach_eventlink_wait_until(port, wait_count, deadline, clock_id, option)`.
-    pub fn handle_sys_mach_eventlink_wait_until(
-        &self,
-        proc: &BsdProcess,
-        frame: &SyscallFrame,
-    ) -> BsdResult<i64> {
-        let port_raw = frame.arg0_rdi as u32;
-        let wait_count = frame.arg1_rsi;
-        let _deadline = frame.arg2_rdx;
-        let clock_id = frame.arg3_r10 as u32;
-        let option = frame.arg4_r8 as u32;
-
-        if clock_id != KERN_CLOCK_MACH_ABSOLUTE_TIME || (option & !MELSW_VALID_OPTIONS_MASK) != 0 {
-            return Err(Errno::Einval);
-        }
-        if port_raw == 0 {
-            return Err(Errno::Ebadf);
-        }
-
-        let inbound_count = {
-            let tbl = self.table.read();
-            let &pair_id = tbl
-                .by_endpoint
-                .get(&(proc.pid, port_raw))
-                .ok_or(Errno::Ebadf)?;
-            let rec = tbl.pairs.get(&pair_id).ok_or(Errno::Ebadf)?;
-            if rec.destroyed {
-                return Ok(encode_eventlink_retval(0, EVENTLINK_ERR_DESTROYED) as i64);
-            }
-            if port_raw == rec.side_a_port {
-                rec.b_to_a_count
-            } else if port_raw == rec.side_b_port {
-                rec.a_to_b_count
-            } else {
-                return Err(Errno::Ebadf);
-            }
-        };
-
-        self.wait_ops.fetch_add(1, Ordering::Relaxed);
-        if inbound_count > (wait_count & EVENTLINK_SIGNAL_COUNT_MASK) {
-            Ok(encode_eventlink_retval(inbound_count, EVENTLINK_ERR_NONE) as i64)
-        } else {
-            self.timeout_ops.fetch_add(1, Ordering::Relaxed);
-            Ok(encode_eventlink_retval(inbound_count, EVENTLINK_ERR_TIMED_OUT) as i64)
-        }
-    }
-
-    /// Handles Darwin `#498 mach_eventlink_signal_wait_until(port, wait_count, signal_count, deadline, clock_id, option)`.
-    pub fn handle_sys_mach_eventlink_signal_wait_until(
-        &self,
-        proc: &BsdProcess,
-        frame: &SyscallFrame,
-    ) -> BsdResult<i64> {
-        let port_raw = frame.arg0_rdi as u32;
-        let wait_count = frame.arg1_rsi;
-        let _signal_count = frame.arg2_rdx;
-        let _deadline = frame.arg3_r10;
-        let clock_id = frame.arg4_r8 as u32;
-        let option = frame.arg5_r9 as u32;
-
-        if clock_id != KERN_CLOCK_MACH_ABSOLUTE_TIME || (option & !MELSW_VALID_OPTIONS_MASK) != 0 {
-            return Err(Errno::Einval);
-        }
-        if port_raw == 0 {
-            return Err(Errno::Ebadf);
-        }
-
-        let inbound_count = {
-            let mut tbl = self.table.write();
-            let &pair_id = tbl
-                .by_endpoint
-                .get(&(proc.pid, port_raw))
-                .ok_or(Errno::Ebadf)?;
-            let rec = tbl.pairs.get_mut(&pair_id).ok_or(Errno::Ebadf)?;
-            if rec.destroyed {
-                return Ok(encode_eventlink_retval(0, EVENTLINK_ERR_DESTROYED) as i64);
-            }
-            if port_raw == rec.side_a_port {
-                rec.a_to_b_count = rec.a_to_b_count.wrapping_add(1) & EVENTLINK_SIGNAL_COUNT_MASK;
-                rec.b_to_a_count
-            } else if port_raw == rec.side_b_port {
-                rec.b_to_a_count = rec.b_to_a_count.wrapping_add(1) & EVENTLINK_SIGNAL_COUNT_MASK;
-                rec.a_to_b_count
-            } else {
-                return Err(Errno::Ebadf);
-            }
-        };
-
-        self.handoff_ops.fetch_add(1, Ordering::Relaxed);
-        self.signal_ops.fetch_add(1, Ordering::Relaxed);
-        self.wait_ops.fetch_add(1, Ordering::Relaxed);
-
-        if inbound_count > (wait_count & EVENTLINK_SIGNAL_COUNT_MASK) {
-            Ok(encode_eventlink_retval(inbound_count, EVENTLINK_ERR_NONE) as i64)
-        } else {
-            self.timeout_ops.fetch_add(1, Ordering::Relaxed);
-            Ok(encode_eventlink_retval(inbound_count, EVENTLINK_ERR_TIMED_OUT) as i64)
-        }
-    }
-
-    /// Formats `sysctl kern.mach_eventlink_summary` (`[1, 167]`).
-    pub fn telemetry_summary(&self) -> String {
-        let active = self.table.read().pairs.len();
-        format!(
-            "active_pairs={} created_pairs={} destroyed={} signals={} waits={} handoffs={} timeouts={}",
-            active,
-            self.created_pairs.load(Ordering::Acquire),
-            self.destroyed_pairs.load(Ordering::Acquire),
-            self.signal_ops.load(Ordering::Acquire),
-            self.wait_ops.load(Ordering::Acquire),
-            self.handoff_ops.load(Ordering::Acquire),
-            self.timeout_ops.load(Ordering::Acquire),
-        )
     }
 }

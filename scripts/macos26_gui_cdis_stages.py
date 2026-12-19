@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Phase LVIII-LXIII Authentic Unmodified macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Stages 20..23 & Shared Shim.
+"""Phase LVIII-LXIV Authentic Unmodified macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Stages 20..23 & Shared Shim.
 
 Implements Stages 20..23 against unmodified Apple Mach-O binaries on `BaseSystem_26.7.3_rxnu.img`
-and compiles/stages `libcdis20_23_shim.dylib` (`g_rxnu_mode` `1..13`, cached at `rx26_cdis20_33_shim.cache`) shared
-with Stages 24..33 (`webdav_cert_ui.app`, `DiskImages UI Agent.app`, `WiFiAgent.app`, `AccessibilityVisualsAgent.app`,
+and compiles/stages `libcdis20_23_shim.dylib` (`g_rxnu_mode` `1..15`, cached at `rx26_cdis20_35_shim.cache`) shared
+with Stages 24..35 (`webdav_cert_ui.app`, `DiskImages UI Agent.app`, `WiFiAgent.app`, `AccessibilityVisualsAgent.app`,
 `DiskImageMounter.app`, `TextInputSwitcher.app`, `FontRegistryUIAgent.app`, `NetAuthAgent.app`,
-`Installer Progress.app`, and `AppSSOAgent.app`).
+`Installer Progress.app`, `AppSSOAgent.app`, `FileSystemUIAgent.app`, and `Dwell Control.app`).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from macos26_harness_core import PipelineContext, _fail_gate, extract_marked_section, parse_tag_int  # noqa: E402
 from macos26_gui_workloads import (  # noqa: E402
     GUEST_USR_LIB, GUEST_VAR_TMP, SHUTDOWN_FENCE_ONLY_CMD, SHUTDOWN_UNFENCE_ONLY_CMD,
-    TAHOE_CLANG_COMMON_FLAGS, build_ensure_tahoe_sdk_cmd, sh_quote_lines, sh_quote_word,
+    TAHOE_CLANG_COMMON_FLAGS, b64_printf_stream_cmd, build_ensure_tahoe_sdk_cmd, sh_quote_lines, sh_quote_word,
 )
 from macos26_gui_apps import (  # noqa: E402
     BOOT_RECOVERY_ASSISTANT_MACHO, EAPTLSTRUST_MACHO, FINDMYMAC_MESSENGER_MACHO, LOCK_APP_MACHO,
@@ -39,7 +39,7 @@ from rxnu_sysmond_builder import resolve_host_darwin_cross_toolchain  # noqa: E4
 GUEST_CDIS20_23_SHIM_C = posixpath.join(GUEST_VAR_TMP, "rxnu_cdis20_23_shim.c")
 GUEST_CDIS20_23_SHIM_DYLIB = posixpath.join(GUEST_USR_LIB, "libcdis20_23_shim.dylib")
 GUEST_CDIS20_23_VAR_TMP_DYLIB = posixpath.join(GUEST_VAR_TMP, "libcdis20_23_shim.dylib")
-GUEST_CDIS20_23_SHIM_CACHE = posixpath.join(GUEST_VAR_TMP, "rx26_cdis20_33_shim.cache")
+GUEST_CDIS20_23_SHIM_CACHE = posixpath.join(GUEST_VAR_TMP, "rx26_cdis20_35_shim.cache")
 GUEST_EAPTLSTRUST_STDIN_PLIST = posixpath.join(GUEST_VAR_TMP, "rx26_eaptlstrust_stdin.plist")
 
 _CACHED_HOST_SHIM_TGZ_B64: str | None = None
@@ -102,7 +102,7 @@ def _build_host_fallback_shim_tgz_b64() -> str:
     if _CACHED_HOST_SHIM_TGZ_B64 is not None:
         return _CACHED_HOST_SHIM_TGZ_B64
     clang_bin, ld_cmd = resolve_host_darwin_cross_toolchain()
-    with tempfile.TemporaryDirectory(prefix="rxnu_cdis20_33_") as td:
+    with tempfile.TemporaryDirectory(prefix="rxnu_cdis20_35_") as td:
         td_p = Path(td)
         c_p, o_p, dylib_p = td_p / "shim.c", td_p / "shim.o", td_p / "libcdis20_23_shim.dylib"
         lib_dir = td_p / "usr" / "lib"
@@ -146,19 +146,20 @@ def build_cdis20_23_prep_cmd(ctx: PipelineContext, fence_shutdown: bool = False)
             f"/bin/cp -p {GUEST_CDIS20_23_SHIM_CACHE} {GUEST_CDIS20_23_VAR_TMP_DYLIB} && "
             f"/bin/chmod 0755 {GUEST_CDIS20_23_SHIM_DYLIB} {GUEST_CDIS20_23_VAR_TMP_DYLIB}"
         )
-    src_b64 = sh_quote_word(_build_shim_src_tgz_b64())
+    src_stream = b64_printf_stream_cmd(_build_shim_src_tgz_b64())
     else_branch = (
-        f"else printf '%s\\n' {sh_quote_word(_build_host_fallback_shim_tgz_b64())} | "
-        f"/usr/bin/bintrans base64 -D | /usr/bin/bsdtar -xzOf - > {GUEST_CDIS20_23_SHIM_DYLIB}; fi && "
-        if ctx.no_devtools_disk else "else exit 19; fi && "
+        f"else\n{b64_printf_stream_cmd(_build_host_fallback_shim_tgz_b64())} | "
+        f"/usr/bin/bintrans base64 -D | /usr/bin/bsdtar -xzOf - > {GUEST_CDIS20_23_SHIM_DYLIB}; fi &&\n"
+        if ctx.no_devtools_disk else "else exit 19; fi &&\n"
     )
     return (
-        f"{build_ensure_tahoe_sdk_cmd()}; /bin/rm -f {rm_targets} && {fence_part}"
-        f"if [ -s {GUEST_CDIS20_23_SHIM_CACHE} ]; then /bin/cp -p {GUEST_CDIS20_23_SHIM_CACHE} {GUEST_CDIS20_23_SHIM_DYLIB}; "
-        f"elif [ -x /usr/local/bin/clang ]; then "
-        f"printf '%s\\n' {src_b64} | /usr/bin/bintrans base64 -D | /usr/bin/bsdtar -xzOf - > {GUEST_CDIS20_23_SHIM_C} && "
-        f"/usr/local/bin/clang -dynamiclib -O1 {TAHOE_CLANG_COMMON_FLAGS} -lobjc -Wl,-adhoc_codesign,-no_warn_inits "
-        f"{GUEST_CDIS20_23_SHIM_C} -o {GUEST_CDIS20_23_SHIM_DYLIB}; "
+        f"{build_ensure_tahoe_sdk_cmd()}; /bin/rm -f {rm_targets} && {fence_part}\n"
+        f"if [ -s {GUEST_CDIS20_23_SHIM_CACHE} ]; then /bin/cp -p {GUEST_CDIS20_23_SHIM_CACHE} {GUEST_CDIS20_23_SHIM_DYLIB};\n"
+        f"elif [ -x /usr/local/bin/clang ]; then\n"
+        f"{src_stream} | /usr/bin/bintrans base64 -D | /usr/bin/bsdtar -xzOf - > {GUEST_CDIS20_23_SHIM_C} &&\n"
+        f"/usr/local/bin/clang -dynamiclib -O1 {TAHOE_CLANG_COMMON_FLAGS} -lobjc "
+        f"-Wl,-adhoc_codesign,-no_warn_inits,-not_for_dyld_shared_cache "
+        f"{GUEST_CDIS20_23_SHIM_C} -o {GUEST_CDIS20_23_SHIM_DYLIB};\n"
         f"{else_branch}"
         f"/bin/chmod 0755 {GUEST_CDIS20_23_SHIM_DYLIB} && "
         f"/bin/cp -p {GUEST_CDIS20_23_SHIM_DYLIB} {GUEST_CDIS20_23_VAR_TMP_DYLIB} && "
@@ -246,7 +247,7 @@ def run_stage23_eaptlstrust(
 ) -> tuple[dict[str, Any], Path, str]:
     plist_lines = sh_quote_lines(build_eaptlstrust_stdin_plist_xml().splitlines())
     prep = (
-        f"{build_cdis20_23_prep_cmd(ctx, fence_shutdown=False)} && "
+        f"{build_cdis20_23_prep_cmd(ctx, fence_shutdown=False)} &&\n"
         f"printf '%s\\n' {plist_lines} > {GUEST_EAPTLSTRUST_STDIN_PLIST} && "
         f"/bin/chmod 0644 {GUEST_EAPTLSTRUST_STDIN_PLIST}"
     )

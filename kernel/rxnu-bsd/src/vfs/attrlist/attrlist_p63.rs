@@ -1,17 +1,20 @@
 #![forbid(unsafe_code)]
 
-//! Extracted Darwin `getvolattrlist` (`pack_volume_attrlist`) Wire Packer (`Phase LXIII`).
+//! Extracted Darwin `getvolattrlist` (`pack_volume_attrlist`) Wire Packer (`Phase LXIII` & `Phase LXIV M317`).
 
 use super::*;
 
 impl RamFs {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn pack_volume_attrlist(
         &self,
+        resolved_path: &str,
         mnt: &VfsMountStatEntry,
         root_st: &VfsStatInfo,
         alp: &AttrListReq,
         user_cap: usize,
         options: u64,
+        caller_cred: (u32, u32),
     ) -> Vec<u8> {
         let return_valid = (alp.commonattr & ATTR_CMN_RETURNED_ATTRS) != 0;
         let pack_invalid = (options & FSOPT_PACK_INVAL_ATTRS) != 0;
@@ -22,6 +25,11 @@ impl RamFs {
         let vtag = fstype_to_vtag(mnt.fstype_id);
         let mtime = root_st.mtime_sec;
         let mtime_ns = root_st.mtime_nsec;
+        let (cr_sec, cr_nsec) = self.birthtime_for_vnode(&mnt.mnton, root_st);
+        let eff_mode = self.effective_vnode_mode(resolved_path, root_st.mode);
+        let (vnode_uid, vnode_gid) = self
+            .get_path_owner(resolved_path, false)
+            .unwrap_or((mnt.owner, 0));
 
         if (cmn & ATTR_CMN_NAME) != 0 {
             b.push_cstring(0, ATTR_CMN_NAME, vol_name);
@@ -45,7 +53,7 @@ impl RamFs {
             b.push_u32(0, ATTR_CMN_SCRIPT, 0x7E);
         }
         if (cmn & ATTR_CMN_CRTIME) != 0 {
-            b.push_timespec64(0, ATTR_CMN_CRTIME, mtime, mtime_ns);
+            b.push_timespec64(0, ATTR_CMN_CRTIME, cr_sec, cr_nsec);
         }
         if (cmn & ATTR_CMN_MODTIME) != 0 {
             b.push_timespec64(0, ATTR_CMN_MODTIME, mtime, mtime_ns);
@@ -63,28 +71,43 @@ impl RamFs {
             b.push_fixed_bytes(0, ATTR_CMN_FNDRINFO, &[0u8; 32]);
         }
         if (cmn & ATTR_CMN_OWNERID) != 0 {
-            b.push_u32(0, ATTR_CMN_OWNERID, mnt.owner);
+            b.push_u32(0, ATTR_CMN_OWNERID, vnode_uid);
         }
         if (cmn & ATTR_CMN_GRPID) != 0 {
-            b.push_u32(0, ATTR_CMN_GRPID, 0);
+            b.push_u32(0, ATTR_CMN_GRPID, vnode_gid);
         }
         if (cmn & ATTR_CMN_ACCESSMASK) != 0 {
-            b.push_u32(0, ATTR_CMN_ACCESSMASK, u32::from(root_st.mode));
+            b.push_u32(0, ATTR_CMN_ACCESSMASK, u32::from(eff_mode));
         }
         if (cmn & ATTR_CMN_FLAGS) != 0 {
             b.push_u32(0, ATTR_CMN_FLAGS, 0);
         }
         if (cmn & ATTR_CMN_USERACCESS) != 0 {
-            b.push_u32(0, ATTR_CMN_USERACCESS, 7);
+            let ua = compute_vnode_useraccess(
+                eff_mode,
+                vnode_uid,
+                vnode_gid,
+                caller_cred.0,
+                caller_cred.1,
+            );
+            b.push_u32(0, ATTR_CMN_USERACCESS, ua);
+        }
+        if (cmn & ATTR_CMN_ADDEDTIME) != 0 {
+            b.push_timespec64(0, ATTR_CMN_ADDEDTIME, cr_sec, cr_nsec);
+        }
+        if (cmn & ATTR_CMN_DATA_PROTECT_FLAGS) != 0 {
+            let canon_dp = self.fold_firmlink_path(resolved_path);
+            let dp = self.dataprotect_attrtag.get_protection_class_for_canon(&canon_dp) as u32;
+            b.push_u32(0, ATTR_CMN_DATA_PROTECT_FLAGS, dp);
         }
 
-        let bsz = (mnt.bsize as i64).max(512);
+        let bsz = (mnt.bsize as u64).max(512);
         let bfree_clamped = mnt.bfree.min(mnt.blocks);
         let bavail_clamped = mnt.bavail.min(bfree_clamped);
-        let total_bytes = (mnt.blocks as i64).saturating_mul(bsz);
-        let free_bytes = (bfree_clamped as i64).saturating_mul(bsz);
-        let avail_bytes = (bavail_clamped as i64).saturating_mul(bsz);
-        let used_bytes = total_bytes.saturating_sub(free_bytes);
+        let total_bytes = mnt.blocks.saturating_mul(bsz);
+        let free_bytes = bfree_clamped.saturating_mul(bsz);
+        let avail_bytes = bavail_clamped.saturating_mul(bsz);
+        let used_bytes = mnt.blocks.saturating_sub(bfree_clamped).saturating_mul(bsz);
 
         if (vol & ATTR_VOL_FSTYPE) != 0 {
             b.push_u32(1, ATTR_VOL_FSTYPE, mnt.fstype_id);
@@ -94,22 +117,22 @@ impl RamFs {
             b.push_u32(1, ATTR_VOL_SIGNATURE, sig);
         }
         if (vol & ATTR_VOL_SIZE) != 0 {
-            b.push_i64(1, ATTR_VOL_SIZE, total_bytes);
+            b.push_u64(1, ATTR_VOL_SIZE, total_bytes);
         }
         if (vol & ATTR_VOL_SPACEFREE) != 0 {
-            b.push_i64(1, ATTR_VOL_SPACEFREE, free_bytes);
+            b.push_u64(1, ATTR_VOL_SPACEFREE, free_bytes);
         }
         if (vol & ATTR_VOL_SPACEAVAIL) != 0 {
-            b.push_i64(1, ATTR_VOL_SPACEAVAIL, avail_bytes);
+            b.push_u64(1, ATTR_VOL_SPACEAVAIL, avail_bytes);
         }
         if (vol & ATTR_VOL_SPACEUSED) != 0 {
-            b.push_i64(1, ATTR_VOL_SPACEUSED, used_bytes);
+            b.push_u64(1, ATTR_VOL_SPACEUSED, used_bytes);
         }
         if (vol & ATTR_VOL_MINALLOCATION) != 0 {
-            b.push_i64(1, ATTR_VOL_MINALLOCATION, bsz);
+            b.push_u64(1, ATTR_VOL_MINALLOCATION, bsz);
         }
         if (vol & ATTR_VOL_ALLOCATIONCLUMP) != 0 {
-            b.push_i64(1, ATTR_VOL_ALLOCATIONCLUMP, bsz);
+            b.push_u64(1, ATTR_VOL_ALLOCATIONCLUMP, bsz);
         }
         if (vol & ATTR_VOL_IOBLOCKSIZE) != 0 {
             let iob = if mnt.iosize > 0 { mnt.iosize } else { 65_536 };

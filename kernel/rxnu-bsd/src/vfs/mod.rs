@@ -57,6 +57,7 @@ pub mod display_ctl_consts;
 pub mod pf_dev;
 pub mod fsevents;
 pub mod fsevents_consts;
+pub mod fsctl_apfs_vol_p64;
 pub mod oslog;
 pub mod oslog_consts;
 pub mod proc_info_fd;
@@ -82,6 +83,9 @@ pub use fcntl_dataprotect_attrtag::{
     PROTECTION_CLASS_CX, PROTECTION_CLASS_D, PROTECTION_CLASS_DEFAULT, PROTECTION_CLASS_E,
     PROTECTION_CLASS_F, PROTECTION_LEVEL_TIER2, StoredAttributionTag, VfsDataProtectAttrTagEngine,
     compute_attribution_tag_fnv1a64, handle_fcntl_dataprotect_or_attrtag,
+};
+pub use fsctl_apfs_vol_p64::{
+    ApfsCloneInfoWire, ApfsDirStatsExtWire, FsctlApfsVolEngine, FsctlApfsVolStatsSnapshot,
 };
 pub use fsevents::{FsEventRecord, FsEventsSubsystem, FsEventsWatcher};
 pub use hdix_ramdisk::{
@@ -166,6 +170,7 @@ pub struct RamFs {
     pub graft_pgo: crate::graft_pgo::GraftPgoSubsystem,
     pub volfs_sparse: crate::vfs_volfs_punchhole::VolfsSparseEngine,
     pub dataprotect_attrtag: VfsDataProtectAttrTagEngine,
+    pub fsctl_apfs_vol: FsctlApfsVolEngine,
     pub phase20: crate::phase20_hub::Phase20Hub,
     pub phase21: crate::phase21_hub::Phase21Hub,
     pub phase22: crate::phase22_hub::Phase22Hub,
@@ -302,6 +307,7 @@ impl RamFs {
             graft_pgo: crate::graft_pgo::GraftPgoSubsystem::new(),
             volfs_sparse: crate::vfs_volfs_punchhole::VolfsSparseEngine::new(),
             dataprotect_attrtag: VfsDataProtectAttrTagEngine::new(),
+            fsctl_apfs_vol: FsctlApfsVolEngine::new(),
             phase20: crate::phase20_hub::Phase20Hub::new(),
             phase21: crate::phase21_hub::Phase21Hub::new(),
             phase22: crate::phase22_hub::Phase22Hub::new(),
@@ -389,77 +395,5 @@ impl RamFs {
 
     pub fn alloc_child_pid(&self) -> u32 {
         self.next_spawn_pid.fetch_add(1, Ordering::Relaxed)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn register_process_meta(
-        &self,
-        pid: u32,
-        ppid: u32,
-        uid: Arc<AtomicU32>,
-        gid: Arc<AtomicU32>,
-        pgid: Arc<AtomicU32>,
-        sid: Arc<AtomicU32>,
-        code_sig: Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>,
-        comm: Arc<IrqSpinLock<String>>,
-        exec_path: Arc<IrqSpinLock<String>>,
-        argv: Arc<IrqSpinLock<Vec<String>>>,
-        sigs: &Arc<IrqSpinLock<SignalTable>>,
-    ) {
-        let now_ns = monotonic_ns();
-        let boot_epoch = rxnu_hal::time::boot_unix_epoch_sec() as i64;
-        let start_sec = boot_epoch + ((now_ns / 1_000_000_000) as i64);
-        let start_usec = ((now_ns % 1_000_000_000) / 1_000) as i32;
-        self.proc_signals.lock().insert(
-            pid,
-            RegisteredProcMeta {
-                ppid: AtomicU32::new(ppid),
-                dirty_state: AtomicU32::new(0),
-                pgid,
-                sid,
-                code_sig,
-                uid,
-                gid,
-                comm,
-                exec_path,
-                argv,
-                start_sec,
-                start_usec,
-                sigs: Arc::downgrade(sigs),
-                task: Weak::new(),
-                fds: Weak::new(),
-                cwd: Weak::new(),
-            },
-        );
-    }
-
-    pub fn set_registered_fds_and_cwd(
-        &self,
-        pid: u32,
-        fds: &Arc<IrqSpinLock<FdTable>>,
-        cwd: &Arc<IrqSpinLock<String>>,
-    ) {
-        if let Some(m) = self.proc_signals.lock().get_mut(&pid) {
-            m.fds = Arc::downgrade(fds);
-            m.cwd = Arc::downgrade(cwd);
-        }
-    }
-
-    pub fn set_registered_task(&self, pid: u32, task: &Arc<rxnu_mach::vm::MachTaskContext>) {
-        if let Some(m) = self.proc_signals.lock().get_mut(&pid) {
-            m.task = Arc::downgrade(task);
-        }
-    }
-
-    pub fn get_registered_task(&self, pid: u32) -> Option<Arc<rxnu_mach::vm::MachTaskContext>> {
-        self.proc_signals.lock().get(&pid).and_then(|m| m.task.upgrade())
-    }
-
-    pub fn get_registered_ppid(&self, pid: u32) -> u32 {
-        self.proc_signals
-            .lock()
-            .get(&pid)
-            .map(|m| m.ppid.load(Ordering::Acquire))
-            .unwrap_or(1)
     }
 }

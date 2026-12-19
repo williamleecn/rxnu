@@ -82,42 +82,19 @@ def _build_ensure_p61_sdk_cmd() -> str:
 
 
 FTS_PROC_IPV6_COALITION_C_LINES: tuple[str, ...] = (
-    "#include <arpa/inet.h>",
-    "#include <dirent.h>",
-    "#include <errno.h>",
-    "#include <fcntl.h>",
-    "#include <fts.h>",
-    "#include <libproc.h>",
-    "#include <netinet/in.h>",
-    "#include <stdint.h>",
-    "#include <stdio.h>",
-    "#include <string.h>",
-    "#include <sys/proc_info.h>",
-    "#include <sys/socket.h>",
-    "#include <sys/stat.h>",
-    "#include <unistd.h>",
-    "#ifndef INI_IPV6",
-    "#define INI_IPV6 2",
-    "#endif",
-    "#ifndef ENOTEMPTY",
-    "#define ENOTEMPTY 66",
-    "#endif",
-    "struct rxnu_p61_uniqid {",
-    "  uint8_t p_uuid[16];",
-    "  uint64_t p_uniqueid;",
-    "  uint64_t p_puniqueid;",
-    "  int32_t p_idversion;",
-    "  uint32_t p_reserve2;",
-    "  uint64_t p_reserve3;",
-    "  uint64_t p_reserve4;",
-    "};",
+    "#include <arpa/inet.h>", "#include <dirent.h>", "#include <errno.h>", "#include <fcntl.h>",
+    "#include <fts.h>", "#include <libproc.h>", "#include <netinet/in.h>", "#include <stdint.h>",
+    "#include <stdio.h>", "#include <string.h>", "#include <sys/proc_info.h>", "#include <sys/socket.h>",
+    "#include <sys/stat.h>", "#include <unistd.h>",
+    "#ifndef INI_IPV6", "#define INI_IPV6 2", "#endif",
+    "#ifndef ENOTEMPTY", "#define ENOTEMPTY 66", "#endif",
+    "struct rxnu_p61_uniqid { uint8_t p_uuid[16]; uint64_t p_uniqueid; uint64_t p_puniqueid; int32_t p_idversion; uint32_t p_reserve2; uint64_t p_reserve3; uint64_t p_reserve4; };",
     "struct rxnu_p61_coal { uint64_t coalition_id[3]; };",
     "static int rxnu_fts_walk(const char *root, int do_rm) {",
     "  char *paths[2] = { (char *)root, NULL };",
     "  FTS *ftsp = fts_open(paths, FTS_PHYSICAL, NULL);",
     "  if (!ftsp) return 28;",
-    "  int seen_d = 0, seen_dp = 0, seen_f = 0;",
-    "  FTSENT *ent;",
+    "  int seen_d = 0, seen_dp = 0, seen_f = 0; FTSENT *ent;",
     "  while ((ent = fts_read(ftsp)) != NULL) {",
     "    if (ent->fts_info == FTS_D) seen_d++;",
     "    else if (ent->fts_info == FTS_F) {",
@@ -137,24 +114,18 @@ FTS_PROC_IPV6_COALITION_C_LINES: tuple[str, ...] = (
     "int main(int argc, char **argv) {",
     f'  const char *root = "{GUEST_P61_FTS_DIR}";',
     '  if (argc > 1 && strcmp(argv[1], "--rmtree") == 0) return rxnu_fts_walk(root, 1);',
-    f'  const char *da   = "{GUEST_P61_FTS_DIR}/a";',
-    f'  const char *db   = "{GUEST_P61_FTS_DIR}/a/b";',
-    f'  const char *f1   = "{GUEST_P61_FTS_DIR}/a/orig.txt";',
-    f'  const char *f2   = "{GUEST_P61_FTS_DIR}/a/b/hard.txt";',
+    f'  const char *da = "{GUEST_P61_FTS_DIR}/a", *db = "{GUEST_P61_FTS_DIR}/a/b";',
+    f'  const char *f1 = "{GUEST_P61_FTS_DIR}/a/orig.txt", *f2 = "{GUEST_P61_FTS_DIR}/a/b/hard.txt";',
     "  if (mkdir(root, 0755) != 0 || mkdir(da, 0755) != 0 || mkdir(db, 0755) != 0) return 10;",
-    "  int fd = open(f1, O_CREAT | O_TRUNC | O_RDWR, 0644);",
-    "  if (fd < 0) return 11;",
+    "  int fd = open(f1, O_CREAT | O_TRUNC | O_RDWR, 0644); if (fd < 0) return 11;",
     '  if (write(fd, "TAHOE_P61_HARDLINK\\n", 19) != 19) return 12;',
-    "  close(fd);",
-    "  if (link(f1, f2) != 0) return 13;",
+    "  close(fd); if (link(f1, f2) != 0) return 13;",
     "  struct stat sta, stf1, stf2;",
     "  if (stat(da, &sta) != 0 || sta.st_nlink < 3) return 14;",
     "  if (stat(f1, &stf1) != 0 || stat(f2, &stf2) != 0) return 15;",
     "  if (stf1.st_nlink != 2 || stf2.st_nlink != 2 || stf1.st_size != 19 || stf2.st_size != 19) return 16;",
-    "  DIR *dirp = opendir(da);",
-    "  if (!dirp) return 17;",
-    "  int seen_dot = 0, seen_dotdot = 0, seen_orig = 0;",
-    "  struct dirent *dp;",
+    "  DIR *dirp = opendir(da); if (!dirp) return 17;",
+    "  int seen_dot = 0, seen_dotdot = 0, seen_orig = 0; struct dirent *dp;",
     "  while ((dp = readdir(dirp)) != NULL) {",
     '    if (strcmp(dp->d_name, ".") == 0 && dp->d_ino == sta.st_ino) seen_dot = 1;',
     '    else if (strcmp(dp->d_name, "..") == 0) seen_dotdot = 1;',
@@ -162,12 +133,9 @@ FTS_PROC_IPV6_COALITION_C_LINES: tuple[str, ...] = (
     "  }",
     "  closedir(dirp);",
     "  if (!seen_dot || !seen_dotdot || !seen_orig) return 18;",
-    "  errno = 0;",
-    "  if (rmdir(da) == 0 || errno != ENOTEMPTY) return 19;",
-    "  int fw = rxnu_fts_walk(root, 0);",
-    "  if (fw != 0) return fw;",
-    "  int lfd = socket(AF_INET6, SOCK_STREAM, 0);",
-    "  if (lfd < 0) return 20;",
+    "  errno = 0; if (rmdir(da) == 0 || errno != ENOTEMPTY) return 19;",
+    "  int fw = rxnu_fts_walk(root, 0); if (fw != 0) return fw;",
+    "  int lfd = socket(AF_INET6, SOCK_STREAM, 0); if (lfd < 0) return 20;",
     "  struct sockaddr_in6 sin6; memset(&sin6, 0, sizeof(sin6));",
     "  sin6.sin6_len = (uint8_t)sizeof(sin6); sin6.sin6_family = AF_INET6;",
     "  sin6.sin6_addr = in6addr_loopback; sin6.sin6_port = 0;",
@@ -176,8 +144,7 @@ FTS_PROC_IPV6_COALITION_C_LINES: tuple[str, ...] = (
     "  if (listen(lfd, 4) != 0) return 22;",
     "  int sfd = socket(AF_INET6, SOCK_STREAM, 0);",
     "  if (sfd < 0 || connect(sfd, (struct sockaddr *)&sin6, sizeof(sin6)) != 0) return 23;",
-    "  int afd = accept(lfd, NULL, NULL);",
-    "  if (afd < 0) return 24;",
+    "  int afd = accept(lfd, NULL, NULL); if (afd < 0) return 24;",
     "  struct socket_fdinfo si; memset(&si, 0, sizeof(si));",
     "  int sret = proc_pidfdinfo(getpid(), sfd, PROC_PIDFDSOCKETINFO, &si, (int)sizeof(si));",
     "  close(afd); close(sfd); close(lfd);",
@@ -204,13 +171,9 @@ def build_fts_rm_rf_proc_ipv6_coalition_cmd() -> str:
         f"{_P61_PY_RMTREE} {GUEST_P61_FTS_DIR} && /bin/rm -f {GUEST_P61_FTS_C} {GUEST_P61_FTS_BIN} && "
         f"printf '%s\\n' {_sh_quote_lines(FTS_PROC_IPV6_COALITION_C_LINES)} > {GUEST_P61_FTS_C} && "
         f"/usr/local/bin/clang -O1 {P61_CLANG_COMMON_FLAGS} -Wl,-adhoc_codesign {GUEST_P61_FTS_C} -o {GUEST_P61_FTS_BIN} && "
-        f"/usr/bin/codesign -v -v {GUEST_P61_FTS_BIN} && "
-        f"{GUEST_P61_FTS_BIN} && "
-        f"[ -d {GUEST_P61_FTS_DIR}/a/b ] && "
-        f"/bin/rm -rf {GUEST_P61_FTS_DIR} && "
-        f"[ ! -e {GUEST_P61_FTS_DIR} ] && "
-        f"/bin/rm -f {GUEST_P61_FTS_C} {GUEST_P61_FTS_BIN} && "
-        f"echo {FTS_RM_RF_IPV6_PROC_SENTINEL}"
+        f"/usr/bin/codesign -v -v {GUEST_P61_FTS_BIN} && {GUEST_P61_FTS_BIN} && "
+        f"[ -d {GUEST_P61_FTS_DIR}/a/b ] && /bin/rm -rf {GUEST_P61_FTS_DIR} && [ ! -e {GUEST_P61_FTS_DIR} ] && "
+        f"/bin/rm -f {GUEST_P61_FTS_C} {GUEST_P61_FTS_BIN} && echo {FTS_RM_RF_IPV6_PROC_SENTINEL}"
     )
 
 
@@ -225,28 +188,16 @@ _P61_MUL2_C_LINES: tuple[str, ...] = (
 _P61_MAKE_MAIN_C_LINES: tuple[str, ...] = (
     "#include <stdio.h>",
     "extern int tahoe_mul60(int);",
-    "int main(void) {",
-    "  int r = tahoe_mul60(42);",
-    '  printf("%d\\n", r);',
-    "  return (r == 2520) ? 0 : 1;",
-    "}",
+    'int main(void) { int r = tahoe_mul60(42); printf("%d\\n", r); return (r == 2520) ? 0 : 1; }',
 )
 _P61_MAKEFILE_ESCAPED_LINES: tuple[str, ...] = (
-    "CC := /usr/local/bin/clang",
-    "AR ?= /usr/local/bin/ar",
-    "RANLIB ?= /usr/local/bin/ranlib",
-    f"CFLAGS := -O1 {P61_CLANG_COMMON_FLAGS}",
-    f"LDFLAGS := {P61_CLANG_COMMON_FLAGS} -Wl,-adhoc_codesign",
+    "CC := /usr/local/bin/clang", "AR ?= /usr/local/bin/ar", "RANLIB ?= /usr/local/bin/ranlib",
+    f"CFLAGS := -O1 {P61_CLANG_COMMON_FLAGS}", f"LDFLAGS := {P61_CLANG_COMMON_FLAGS} -Wl,-adhoc_codesign",
     "all: make_app",
-    "mul1.o: mul1.c",
-    r"\t$(CC) $(CFLAGS) -c mul1.c -o mul1.o",
-    "mul2.o: mul2.c",
-    r"\t$(CC) $(CFLAGS) -c mul2.c -o mul2.o",
-    "libtahoe61.a: mul1.o mul2.o",
-    r"\t$(AR) cr libtahoe61.a mul1.o mul2.o",
-    r"\t$(RANLIB) libtahoe61.a",
-    "make_app: main.c libtahoe61.a",
-    r"\t$(CC) $(CFLAGS) main.c libtahoe61.a $(LDFLAGS) -o make_app",
+    "mul1.o: mul1.c", r"\t$(CC) $(CFLAGS) -c mul1.c -o mul1.o",
+    "mul2.o: mul2.c", r"\t$(CC) $(CFLAGS) -c mul2.c -o mul2.o",
+    "libtahoe61.a: mul1.o mul2.o", r"\t$(AR) cr libtahoe61.a mul1.o mul2.o", r"\t$(RANLIB) libtahoe61.a",
+    "make_app: main.c libtahoe61.a", r"\t$(CC) $(CFLAGS) main.c libtahoe61.a $(LDFLAGS) -o make_app",
 )
 
 
@@ -290,9 +241,7 @@ def build_tmux_headless_pty_session_cmd() -> str:
         '"$TMX" -L rxnu_p61 -f /dev/null '
         f'\'new-session\' -d -s tahoe61 "/bin/sh -c \'echo TMUX_TAHOE_26_7_3_DIAMOND; : > {rdy}; /bin/sleep 12\'" \\; '
         f'run-shell {_sh_quote_word(wait_sh)} \\; '
-        'capture-pane -p -t tahoe61 \\; '
-        'list-sessions \\; '
-        'kill-server) && '
+        'capture-pane -p -t tahoe61 \\; list-sessions \\; kill-server) && '
         'printf "%s\\n" "$TOUT" | /usr/bin/grep -q "TMUX_TAHOE_26_7_3_DIAMOND" && '
         'printf "%s\\n" "$TOUT" | /usr/bin/grep -q "tahoe61:" && '
         f'{_P61_PY_RMTREE} "$TD" && '
@@ -310,14 +259,10 @@ _P61_PY315_STDLIB_LINES: tuple[str, ...] = (
     "assert bz2.decompress(bz2.compress(raw, compresslevel=6)) == raw",
     "assert lzma.decompress(lzma.compress(raw)) == raw",
     'tgz = os.path.join(wd, "bundle.tar.gz")',
-    'with tarfile.open(tgz, "w:gz") as tf:',
-    '    ti = tarfile.TarInfo("meta.json"); ti.size = len(raw); tf.addfile(ti, io.BytesIO(raw))',
-    'with tarfile.open(tgz, "r:gz") as tf:',
-    '    ext = tf.extractfile("meta.json").read()',
+    'with tarfile.open(tgz, "w:gz") as tf:\n    ti = tarfile.TarInfo("meta.json"); ti.size = len(raw); tf.addfile(ti, io.BytesIO(raw))',
+    'with tarfile.open(tgz, "r:gz") as tf:\n    ext = tf.extractfile("meta.json").read()',
     "assert ext == raw",
-    "h256 = hashlib.sha256(raw).hexdigest()",
-    "hb2 = hashlib.blake2b(raw, digest_size=32).hexdigest()",
-    "h512 = hashlib.sha512(raw).hexdigest()",
+    "h256 = hashlib.sha256(raw).hexdigest(); hb2 = hashlib.blake2b(raw, digest_size=32).hexdigest(); h512 = hashlib.sha512(raw).hexdigest()",
     "assert len(h256) == 64 and len(hb2) == 64 and len(h512) == 128",
     'con = sqlite3.connect(os.path.join(wd, "p61.db"))',
     'con.execute("CREATE TABLE t (k TEXT, v INT)"); con.execute("INSERT INTO t VALUES (?, ?)", (h256[:16], 60)); con.commit()',
@@ -346,10 +291,10 @@ def build_radiff2_rafind2_shasum_bzip2_cmd() -> str:
     return (
         "( [ -f /private/etc/rxnu_env.sh ] && . /private/etc/rxnu_env.sh; "
         f'RD={GUEST_P61_R2D_DIR} && {_P61_PY_RMTREE} "$RD" && /bin/mkdir -p "$RD" && '
-        "RF=/usr/local/homebrew/bin/rafind2; [ -x \"$RF\" ] || RF=/usr/local/bin/rafind2; "
-        "RD2=/usr/local/homebrew/bin/radiff2; [ -x \"$RD2\" ] || RD2=/usr/local/bin/radiff2; "
-        "BZ=/usr/local/bin/bzip2; [ -x \"$BZ\" ] || BZ=/usr/bin/bzip2; "
-        "SHS=/usr/local/bin/shasum; [ -x \"$SHS\" ] || SHS=/usr/bin/shasum; "
+        'RF=/usr/local/homebrew/bin/rafind2; [ -x "$RF" ] || RF=/usr/local/bin/rafind2; '
+        'RD2=/usr/local/homebrew/bin/radiff2; [ -x "$RD2" ] || RD2=/usr/local/bin/radiff2; '
+        'BZ=/usr/local/bin/bzip2; [ -x "$BZ" ] || BZ=/usr/bin/bzip2; '
+        'SHS=/usr/local/bin/shasum; [ -x "$SHS" ] || SHS=/usr/bin/shasum; '
         f'/usr/local/bin/python3 -B -c {py_gen} "$RD" && '
         'F_OUT=$("$RF" -s "RXNU_DIAMOND_61" "$RD/a.bin") && printf "%s\\n" "$F_OUT" | /usr/bin/grep -qi "0x10" && '
         'D_OUT=$("$RD2" "$RD/a.bin" "$RD/b.bin" || true) && printf "%s\\n" "$D_OUT" | /usr/bin/grep -qi "0x00000020" && '
@@ -402,37 +347,14 @@ def build_p61_cli_specs() -> tuple[tuple[str, str], ...]:
 PROFILING_P61_6_SPECS: tuple[tuple[str, str], ...] = build_p61_cli_specs()
 
 __all__ = [
-    "DIAMOND_JUBILEE_60_SENTINEL",
-    "DIAMOND_JUBILEE_TAHOE_AUDIT_CMD",
-    "FTS_PROC_IPV6_COALITION_C_LINES",
-    "FTS_RM_RF_IPV6_PROC_SENTINEL",
-    "FTS_RM_RF_PROC_IPV6_COALITION_CMD",
-    "GNU_MAKE_AR_RANLIB_STRIP_NM_CMD",
-    "GUEST_P61_FTS_BIN",
-    "GUEST_P61_FTS_C",
-    "GUEST_P61_FTS_DIR",
-    "GUEST_P61_MAKE_DIR",
-    "GUEST_P61_PY315_DIR",
-    "GUEST_P61_R2D_DIR",
-    "GUEST_P61_TMUX_DIR",
-    "GUEST_PRIV_TMP",
-    "MAKE_AR_RANLIB_STRIP_SENTINEL",
-    "P61_CLANG_COMMON_FLAGS",
-    "P61_DARWIN25_CLI_SENTINELS",
-    "P61_VERIFIED_KEYS",
-    "PHASE61_CLI_SPECS",
-    "PROFILING_P61_6_SPECS",
-    "PY315_ARCHIVE_HASH_SENTINEL",
-    "PYTHON315_ARCHIVE_DIGEST_STDLIB_CMD",
-    "R2_DIFF_FIND_SHASUM_SENTINEL",
-    "RADIFF2_RAFIND2_SHASUM_BZIP2_CMD",
-    "TMUX_HEADLESS_PTY_SESSION_CMD",
-    "TMUX_PTY_MUX_SENTINEL",
-    "build_diamond_jubilee_tahoe_audit_cmd",
-    "build_fts_rm_rf_proc_ipv6_coalition_cmd",
-    "build_gnu_make_ar_ranlib_strip_nm_cmd",
-    "build_p61_cli_specs",
-    "build_python315_archive_digest_stdlib_cmd",
-    "build_radiff2_rafind2_shasum_bzip2_cmd",
-    "build_tmux_headless_pty_session_cmd",
+    "DIAMOND_JUBILEE_60_SENTINEL", "DIAMOND_JUBILEE_TAHOE_AUDIT_CMD", "FTS_PROC_IPV6_COALITION_C_LINES",
+    "FTS_RM_RF_IPV6_PROC_SENTINEL", "FTS_RM_RF_PROC_IPV6_COALITION_CMD", "GNU_MAKE_AR_RANLIB_STRIP_NM_CMD",
+    "GUEST_P61_FTS_BIN", "GUEST_P61_FTS_C", "GUEST_P61_FTS_DIR", "GUEST_P61_MAKE_DIR", "GUEST_P61_PY315_DIR",
+    "GUEST_P61_R2D_DIR", "GUEST_P61_TMUX_DIR", "GUEST_PRIV_TMP", "MAKE_AR_RANLIB_STRIP_SENTINEL",
+    "P61_CLANG_COMMON_FLAGS", "P61_DARWIN25_CLI_SENTINELS", "P61_VERIFIED_KEYS", "PHASE61_CLI_SPECS",
+    "PROFILING_P61_6_SPECS", "PY315_ARCHIVE_HASH_SENTINEL", "PYTHON315_ARCHIVE_DIGEST_STDLIB_CMD",
+    "R2_DIFF_FIND_SHASUM_SENTINEL", "RADIFF2_RAFIND2_SHASUM_BZIP2_CMD", "TMUX_HEADLESS_PTY_SESSION_CMD",
+    "TMUX_PTY_MUX_SENTINEL", "build_diamond_jubilee_tahoe_audit_cmd", "build_fts_rm_rf_proc_ipv6_coalition_cmd",
+    "build_gnu_make_ar_ranlib_strip_nm_cmd", "build_p61_cli_specs", "build_python315_archive_digest_stdlib_cmd",
+    "build_radiff2_rafind2_shasum_bzip2_cmd", "build_tmux_headless_pty_session_cmd",
 ]

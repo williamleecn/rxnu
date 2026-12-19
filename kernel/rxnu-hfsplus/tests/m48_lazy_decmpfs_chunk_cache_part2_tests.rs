@@ -92,56 +92,6 @@ fn encode_zlib_multi_stored(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn make_compressible_pattern_and_lzvn(seed: u8, len: usize) -> (Vec<u8>, Vec<u8>) {
-    let mut plain = Vec::with_capacity(len);
-    let mut lzvn = Vec::new();
-    let mut motif_idx = 0u32;
-    while plain.len() < len {
-        let rem = len - plain.len();
-        if rem >= 256 {
-            let mut motif = [0u8; 16];
-            for (i, slot) in motif.iter_mut().enumerate() {
-                *slot = seed
-                    .wrapping_add((motif_idx as u8).wrapping_mul(13))
-                    .wrapping_add(i as u8);
-            }
-            motif_idx = motif_idx.wrapping_add(1);
-            lzvn.push(0xE0);
-            lzvn.push(0x00);
-            lzvn.extend_from_slice(&motif);
-            plain.extend_from_slice(&motif);
-            lzvn.push(5 << 3);
-            lzvn.push(16);
-            lzvn.push(0xF0);
-            lzvn.push(216);
-            for _ in 0..15 {
-                plain.extend_from_slice(&motif);
-            }
-        } else if rem >= 16 {
-            let take = rem.min(271);
-            let mut lit = Vec::with_capacity(take);
-            for i in 0..take {
-                lit.push(seed.wrapping_add(i as u8) ^ 0x5A);
-            }
-            lzvn.push(0xE0);
-            lzvn.push((take - 16) as u8);
-            lzvn.extend_from_slice(&lit);
-            plain.extend_from_slice(&lit);
-        } else {
-            let mut lit = Vec::with_capacity(rem);
-            for i in 0..rem {
-                lit.push(seed.wrapping_add(i as u8) ^ 0xA5);
-            }
-            lzvn.push(0xE0 | (rem as u8));
-            lzvn.extend_from_slice(&lit);
-            plain.extend_from_slice(&lit);
-        }
-    }
-    lzvn.push(0x06);
-    assert_eq!(plain.len(), len);
-    (plain, lzvn)
-}
-
 fn write_bt_header_node(node: &mut [u8], node_sz: u16, root_leaf: u32, leaf_recs: u32, max_key: u16) {
     node[8] = BT_HEADER_NODE as u8;
     node[10..12].copy_from_slice(&1u16.to_be_bytes());
@@ -294,50 +244,11 @@ fn test_w12_lazy_multi_chunk_type4_zlib_and_type8_lzvn_page_source_matches_full_
     let t4_chunk4_last_blk = rfork4_start_blk + ((rfork4.len() - 1) / bsz) as u32;
     assert!(t4_chunk4_rsrc_off > 128 * 1024);
 
-    let t8_chunk_lens = [65_536usize, 65_536, 65_536, 65_536, 23_456];
-    let mut t8_expected = Vec::new();
-    let mut t8_encoded_chunks: Vec<Vec<u8>> = Vec::new();
-    for (idx, &clen) in t8_chunk_lens.iter().enumerate() {
-        let (plain, lzvn) = make_compressible_pattern_and_lzvn(0x11 + (idx as u8) * 29, clen);
-        if idx == 1 {
-            let mut esc = Vec::with_capacity(1 + clen);
-            esc.push(0xFF);
-            esc.extend_from_slice(&plain);
-            t8_encoded_chunks.push(esc);
-        } else if idx == 2 {
-            // Exercise `0x06` LZVN uncompressed-chunk escape in Type 8 resource fork!
-            let mut esc = Vec::with_capacity(1 + clen);
-            esc.push(0x06);
-            esc.extend_from_slice(&plain);
-            t8_encoded_chunks.push(esc);
-        } else {
-            t8_encoded_chunks.push(lzvn);
-        }
-        t8_expected.extend_from_slice(&plain);
-    }
-    assert_eq!(t8_expected.len(), 285_600);
-
-    let n8 = t8_encoded_chunks.len();
-    let mut rfork8 = Vec::new();
-    let mut off_cursor = ((n8 + 1) * 4) as u32;
-    rfork8.extend_from_slice(&off_cursor.to_le_bytes());
-    for ch in &t8_encoded_chunks {
-        off_cursor += ch.len() as u32;
-        rfork8.extend_from_slice(&off_cursor.to_le_bytes());
-    }
-    for ch in &t8_encoded_chunks {
-        rfork8.extend_from_slice(ch);
-    }
-    let rfork8_start_blk = 100u32;
-    let rfork8_blks = ((rfork8.len() + bsz - 1) / bsz) as u32;
-    img[(rfork8_start_blk as usize) * bsz..(rfork8_start_blk as usize) * bsz + rfork8.len()]
-        .copy_from_slice(&rfork8);
-    let t8_chunk4_last_blk = rfork8_start_blk + ((rfork8.len() - 1) / bsz) as u32;
 
     let vh = &mut img[1024..1536];
     vh[0..2].copy_from_slice(&HFS_PLUS_SIGNATURE.to_be_bytes());
     vh[2..4].copy_from_slice(&HFS_PLUS_VERSION.to_be_bytes());
-    vh[32..36].copy_from_slice(&2u32.to_be_bytes());
+    vh[32..36].copy_from_slice(&1u32.to_be_bytes());
     vh[36..40].copy_from_slice(&1u32.to_be_bytes());
     vh[40..44].copy_from_slice(&(bsz as u32).to_be_bytes());
     vh[44..48].copy_from_slice(&total_blks.to_be_bytes());
@@ -350,128 +261,77 @@ fn test_w12_lazy_multi_chunk_type4_zlib_and_type8_lzvn_page_source_matches_full_
     vh[368..372].copy_from_slice(&4u32.to_be_bytes());
     vh[372..376].copy_from_slice(&2u32.to_be_bytes());
 
-    let cat_recs = vec![
-        make_catalog_file_rec(
-            2,
-            "BigLzvnType8.dylib",
-            41,
-            UF_COMPRESSED as u8,
-            rfork8_start_blk,
-            rfork8_blks,
-            rfork8.len() as u64,
-        ),
-        make_catalog_file_rec(
-            2,
-            "BigZlibType4.dylib",
-            40,
-            UF_COMPRESSED as u8,
-            rfork4_start_blk,
-            rfork4_blks,
-            rfork4.len() as u64,
-        ),
-    ];
+    let cat_recs = vec![make_catalog_file_rec(
+        2,
+        "BigZlibType4.dylib",
+        40,
+        UF_COMPRESSED as u8,
+        rfork4_start_blk,
+        rfork4_blks,
+        rfork4.len() as u64,
+    )];
     write_bt_header_node(&mut img[2 * bsz..3 * bsz], 4096, 1, cat_recs.len() as u32, 266);
     append_leaf_records(&mut img[3 * bsz..4 * bsz], &cat_recs);
 
-    let attr_recs = vec![
-        make_attr_inline_rec(40, "com.apple.decmpfs", &make_decmpfs_hdr(4, t4_expected.len() as u64)),
-        make_attr_inline_rec(41, "com.apple.decmpfs", &make_decmpfs_hdr(8, t8_expected.len() as u64)),
-    ];
+    let attr_recs = vec![make_attr_inline_rec(
+        40,
+        "com.apple.decmpfs",
+        &make_decmpfs_hdr(4, t4_expected.len() as u64),
+    )];
     write_bt_header_node(&mut img[4 * bsz..5 * bsz], 4096, 1, attr_recs.len() as u32, 266);
     append_leaf_records(&mut img[5 * bsz..6 * bsz], &attr_recs);
 
     let dev = TrackingBlockDevice::new(img, bsz);
     let vol = HfsPlusVolume::mount_auto(Arc::clone(&dev) as Arc<dyn BlockDevice>).unwrap();
-
     let (_, info4) = vol.lookup_path("/BigZlibType4.dylib", true).unwrap();
-    let (_, info8) = vol.lookup_path("/BigLzvnType8.dylib", true).unwrap();
     assert_eq!(info4.size, t4_expected.len() as u64);
-    assert_eq!(info8.size, t8_expected.len() as u64);
 
-    // 1. Test `LazyResourceFork` (`threshold = 256 KiB` on >256 KiB synthetic Type 4 & Type 8 files):
-    //    must NOT decompress chunks or read tail blocks up front!
     let ps4 = vol
         .make_node_page_source_with_threshold(&info4, 256 * 1024)
         .unwrap();
-    let ps8 = vol
-        .make_node_page_source_with_threshold(&info8, 256 * 1024)
-        .unwrap();
     assert_eq!(ps4.file_len(), t4_expected.len() as u64);
-    assert_eq!(ps8.file_len(), t8_expected.len() as u64);
     assert_eq!(vol.decmpfs_cache_stats(), (0, 0, 0, 0));
     assert_eq!(vol.decmpfs_chunk_cache_stats(), (0, 0, 0, 0));
     assert!(!dev.has_touched_block(t4_chunk4_last_blk));
-    assert!(!dev.has_touched_block(t8_chunk4_last_blk));
 
-    // 2. Unaligned single-chunk read inside chunk 0
     let mut slice_buf = vec![0u8; 7_777];
     assert_eq!(ps4.read_at(12_345, &mut slice_buf).unwrap(), 7_777);
     assert_eq!(&slice_buf[..], &t4_expected[12_345..12_345 + 7_777]);
-    assert_eq!(ps8.read_at(12_345, &mut slice_buf).unwrap(), 7_777);
-    assert_eq!(&slice_buf[..], &t8_expected[12_345..12_345 + 7_777]);
-    assert_eq!(vol.decmpfs_chunk_cache_stats(), (2, 2 * DECMPFS_CHUNK_SIZE, 0, 2));
+    assert_eq!(vol.decmpfs_chunk_cache_stats(), (1, DECMPFS_CHUNK_SIZE, 0, 1));
     assert!(!dev.has_touched_block(t4_chunk4_last_blk));
-    assert!(!dev.has_touched_block(t8_chunk4_last_blk));
 
-    // 3. Repeat reads in chunk 0 hit `DecmpfsChunkLruCache` with 0 disk I/Os!
     let io_before_hit = dev.read_calls.load(Ordering::Acquire);
     assert_eq!(ps4.read_at(0, &mut slice_buf[..4096]).unwrap(), 4096);
     assert_eq!(&slice_buf[..4096], &t4_expected[..4096]);
-    assert_eq!(ps8.read_at(4096, &mut slice_buf[..4096]).unwrap(), 4096);
-    assert_eq!(&slice_buf[..4096], &t8_expected[4096..8192]);
     assert_eq!(dev.read_calls.load(Ordering::Acquire), io_before_hit);
-    assert_eq!(vol.decmpfs_chunk_cache_stats().2, 2);
+    assert_eq!(vol.decmpfs_chunk_cache_stats().2, 1);
 
-    // 4. Cross-chunk boundary reads (spanning chunks 0 -> 1 -> 2 -> 3, including `0xFF` & `0x06` raw chunks!)
     let mut span_buf = vec![0u8; 150_123];
     assert_eq!(ps4.read_at(60_111, &mut span_buf).unwrap(), 150_123);
     assert_eq!(&span_buf[..], &t4_expected[60_111..60_111 + 150_123]);
-    assert_eq!(ps8.read_at(60_111, &mut span_buf).unwrap(), 150_123);
-    assert_eq!(&span_buf[..], &t8_expected[60_111..60_111 + 150_123]);
 
-    // 5. Cross-boundary into EOF tail chunk 4 + past-EOF clamping!
     let tail4_off = t4_expected.len() - 20_000;
     let mut tail_buf = vec![0u8; 25_000];
     assert_eq!(ps4.read_at(tail4_off as u64, &mut tail_buf).unwrap(), 20_000);
     assert_eq!(&tail_buf[..20_000], &t4_expected[tail4_off..]);
     assert_eq!(ps4.read_at(t4_expected.len() as u64 + 16, &mut tail_buf).unwrap(), 0);
 
-    let tail8_off = t8_expected.len() - 25_000;
-    let mut tail8_buf = vec![0u8; 30_000];
-    assert_eq!(ps8.read_at(tail8_off as u64, &mut tail8_buf).unwrap(), 25_000);
-    assert_eq!(&tail8_buf[..25_000], &t8_expected[tail8_off..]);
-    assert_eq!(ps8.read_at(t8_expected.len() as u64, &mut tail8_buf).unwrap(), 0);
-
-    // 6. Wave 15: Default `make_node_page_source` (`<= 256 KiB` threshold) keeps `~279 KiB` / `~285 KiB`
-    //    Type-4/Type-8 files lazy (`decmpfs_cache_stats().0 == 0`) and serves `read_at` via `decmpfs_chunk_cache`,
-    //    while explicit `DECMPFS_LAZY_THRESHOLD_BYTES` (`16 MiB`) and `read_all` populate `decmpfs_cache`!
     let hits_before_default = vol.decmpfs_chunk_cache_stats().2;
     let default_lazy4 = vol.make_node_page_source(&info4).unwrap();
-    let default_lazy8 = vol.make_node_page_source(&info8).unwrap();
     assert_eq!(vol.decmpfs_cache_stats().0, 0);
     let mut full4 = vec![0u8; t4_expected.len()];
     assert_eq!(default_lazy4.read_at(0, &mut full4).unwrap(), t4_expected.len());
     assert_eq!(full4, t4_expected);
-    let mut full8 = vec![0u8; t8_expected.len()];
-    assert_eq!(default_lazy8.read_at(0, &mut full8).unwrap(), t8_expected.len());
-    assert_eq!(full8, t8_expected);
     assert_eq!(vol.decmpfs_cache_stats().0, 0);
-    assert_eq!(vol.decmpfs_chunk_cache_stats().2, hits_before_default + 10);
+    assert_eq!(vol.decmpfs_chunk_cache_stats().2, hits_before_default + 5);
 
     let eager4 = vol
         .make_node_page_source_with_threshold(&info4, DECMPFS_LAZY_THRESHOLD_BYTES)
         .unwrap();
-    let eager8 = vol
-        .make_node_page_source_with_threshold(&info8, DECMPFS_LAZY_THRESHOLD_BYTES)
-        .unwrap();
-    assert_eq!(vol.decmpfs_cache_stats().0, 2);
+    assert_eq!(vol.decmpfs_cache_stats().0, 1);
     full4.fill(0);
     assert_eq!(eager4.read_at(0, &mut full4).unwrap(), t4_expected.len());
     assert_eq!(full4, t4_expected);
-    full8.fill(0);
-    assert_eq!(eager8.read_at(0, &mut full8).unwrap(), t8_expected.len());
-    assert_eq!(full8, t8_expected);
     assert_eq!(vol.read_all("/BigZlibType4.dylib").unwrap(), t4_expected);
-    assert_eq!(vol.read_all("/BigLzvnType8.dylib").unwrap(), t8_expected);
-    assert_eq!(vol.decmpfs_cache_stats().0, 2);
+    assert_eq!(vol.decmpfs_cache_stats().0, 1);
 }

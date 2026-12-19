@@ -17,25 +17,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from macos26_harness_qmp import (  # noqa: E402,F401
-    ALERT_QUIT_BUTTON_DEFAULT,
-    ASCII_TO_QCODE,
-    SCREEN_H,
-    SCREEN_W,
-    TABLET_ABS_MAX,
-    TAHOE_SHEET_QUIT_DEFAULT,
-    TERMINAL_TTVIEW_CENTER,
-    _pill_quit_xy,
-    compare_png_frames,
-    compute_window_diff_bbox,
-    has_rendered_alert_sheet,
-    locate_alert_quit_button,
-    locate_window_close_traffic_light,
-    measure_alert_sheet_interior_diff,
-    qmp_key_event,
-    qmp_move_and_click,
-    qmp_send_ascii_string,
-    qmp_send_key_chord,
-    run_fb_verifier,
+    ALERT_QUIT_BUTTON_DEFAULT, ASCII_TO_QCODE, SCREEN_H, SCREEN_W, TABLET_ABS_MAX, TAHOE_SHEET_QUIT_DEFAULT,
+    TERMINAL_TTVIEW_CENTER, _pill_quit_xy, compare_png_frames, compute_window_diff_bbox, has_rendered_alert_sheet,
+    locate_alert_quit_button, locate_window_close_traffic_light, measure_alert_sheet_interior_diff,
+    qmp_key_event, qmp_move_and_click, qmp_send_ascii_string, qmp_send_key_chord, run_fb_verifier,
 )
 from verify_qemu_framebuffer import QmpSession, compute_cursor_frame_diff  # noqa: E402,F401
 
@@ -241,12 +226,14 @@ class SerialConsoleClient:
         self.audit_crashes()
         return next((sub for sub in substrings if sub in self.text(start_offset)), None)
 
-    def send_paced(self, line: str, chunk_size: int = 24, delay_s: float = 0.015) -> None:
+    def send_paced(self, line: str, chunk_size: int = 32, delay_s: float = 0.012) -> None:
         if self.sock is None:
             raise HarnessRuntimeError("Serial socket is not connected")
-        payload = (line + "\n").encode("utf-8")
-        for idx in range(0, len(payload), chunk_size):
-            self.sock.sendall(payload[idx : idx + chunk_size])
+        for sub in line.split("\n"):
+            raw = (sub + "\n").encode("utf-8")
+            for idx in range(0, len(raw), chunk_size):
+                self.sock.sendall(raw[idx : idx + chunk_size])
+                time.sleep(delay_s)
             time.sleep(delay_s)
 
     def run_cmd(self, cmd: str, label: str, proc: subprocess.Popen[str], timeout_s: float = 35.0) -> tuple[int, str]:

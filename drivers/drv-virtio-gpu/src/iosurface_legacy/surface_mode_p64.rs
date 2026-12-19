@@ -1,0 +1,164 @@
+#![forbid(unsafe_code)]
+
+//! `IoSurfaceRootService` VESA EDID Mode Switching & Physical Frame Surface Allocation
+//! (extracted from `iosurface_legacy/mod.rs`).
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+use rxnu_hal::mm::{alloc_frame, PAGE_SIZE};
+use rxnu_mach::KernReturn;
+
+use super::{IoSurfaceEntry, IoSurfaceRootService};
+use crate::consts::*;
+use crate::edid;
+
+impl IoSurfaceRootService {
+    pub fn active_display_mode(&self) -> (u32, u32) {
+        let gpu_opt = self.inner.bound_gpu.lock().clone();
+        if let Some(gpu) = gpu_opt {
+            let t = gpu.telemetry();
+            return (t.display_width, t.display_height);
+        }
+        *self.inner.active_mode.lock()
+    }
+
+    /// Commits a display mode change directly onto an already-allocated primary scanout surface
+    /// without creating extra scratch surfaces or overwriting the scanout with test patterns.
+    pub fn commit_primary_scanout_mode(
+        &self,
+        surface_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), KernReturn> {
+        let (_, parsed) = self.edid_info();
+        if !parsed.supports_mode(width, height) {
+            return Err(KernReturn::IoBadArgument);
+        }
+        let gpu_opt = self.inner.bound_gpu.lock().clone();
+        if let Some(gpu) = gpu_opt {
+            let _ = self.present_surface_to_scanout(surface_id)?;
+            let switches = gpu.commit_display_mode(width, height)?;
+            *self.inner.active_mode.lock() = (width, height);
+            self.inner.mode_switches.store(switches, Ordering::Release);
+            return Ok(());
+        }
+        *self.inner.active_mode.lock() = (width, height);
+        self.inner.mode_switches.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub fn edid_info(&self) -> (Vec<u8>, edid::ParsedVesaEdid) {
+        let gpu_opt = self.inner.bound_gpu.lock().clone();
+        if let Some(gpu) = gpu_opt {
+            return (gpu.edid_blob(), gpu.parsed_edid());
+        }
+        let raw = edid::synthesize_vesa_edid_128(1280, 800).to_vec();
+        let parsed = edid::parse_vesa_edid(&raw).unwrap();
+        (raw, parsed)
+    }
+
+    /// Dynamically reallocates a double-buffered `(front, back)` `IOSurface` scanout pair at
+    /// `(width, height)`, commits the new VirtIO-GPU 2D scanout & page-flip, clamps the hardware
+    /// cursor, and safely unrefs/frees any superseded mode's scanout surfaces!
+    pub fn switch_display_mode(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, u64, u64), KernReturn> {
+        let (_, parsed) = self.edid_info();
+        if !parsed.supports_mode(width, height) {
+            return Err(KernReturn::IoBadArgument);
+        }
+        let gpu_opt = self.inner.bound_gpu.lock().clone();
+        if let Some(gpu) = gpu_opt {
+            let (front_id, _, _, _) =
+                self.create_surface(width, height, 4, IOSURFACE_PIXEL_FORMAT_BGRA)?;
+            let (back_id, _, _, _) =
+                self.create_surface(width, height, 4, IOSURFACE_PIXEL_FORMAT_BGRA)?;
+            let dmg_w = width.min(64);
+            let dmg_h = height.min(64);
+            let _ = self.fill_surface_rect_bgra(front_id, 0, 0, dmg_w, dmg_h, 0xFF10_2848);
+            let _ = self.present_surface_damage_rect(front_id, 0, 0, dmg_w, dmg_h)?;
+            let _ = self.fill_surface_rect_bgra(back_id, 0, 0, dmg_w, dmg_h, 0xFF18_345C);
+            let _ = self.present_surface_damage_rect(back_id, 0, 0, dmg_w, dmg_h)?;
+            let switches = gpu.commit_display_mode(width, height)?;
+            let prev_pair = self
+                .inner
+                .mode_surface_pair
+                .lock()
+                .replace((front_id, back_id));
+            if let Some((old_f, old_b)) = prev_pair {
+                gpu.unref_resource(old_f);
+                gpu.unref_resource(old_b);
+                let mut sg = self.inner.surfaces.lock();
+                sg.remove(&old_f);
+                sg.remove(&old_b);
+            }
+            *self.inner.active_mode.lock() = (width, height);
+            self.inner.mode_switches.store(switches, Ordering::Release);
+            let flips = gpu.telemetry().page_flips;
+            return Ok((width, height, switches, flips));
+        }
+        *self.inner.active_mode.lock() = (width, height);
+        let sw = self.inner.mode_switches.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok((width, height, sw, sw))
+    }
+
+    pub fn create_surface(
+        &self,
+        width: u32,
+        height: u32,
+        bytes_per_elem: u32,
+        pixel_format: u32,
+    ) -> Result<(u32, usize, u32, usize), KernReturn> {
+        if width == 0
+            || height == 0
+            || width > IOSURFACE_MAX_DIMENSION
+            || height > IOSURFACE_MAX_DIMENSION
+            || !(1..=16).contains(&bytes_per_elem)
+        {
+            return Err(KernReturn::IoBadArgument);
+        }
+        let raw_row = width
+            .checked_mul(bytes_per_elem)
+            .ok_or(KernReturn::IoBadArgument)?;
+        let stride = (raw_row + 63) & !63u32;
+        let total_bytes = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or(KernReturn::IoBadArgument)?;
+        let page_cnt = total_bytes.div_ceil(PAGE_SIZE).max(1);
+        if page_cnt > 4096 || self.inner.surfaces.lock().len() >= IOSURFACE_MAX_SURFACES {
+            return Err(KernReturn::ResourceShortage);
+        }
+
+        let mut owned_frames = Vec::new();
+        let mut phys_addrs = Vec::with_capacity(page_cnt);
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut has_live = true;
+        for idx in 0..page_cnt {
+            if let Ok(frame) = alloc_frame() {
+                phys_addrs.push(frame.phys_addr());
+                owned_frames.push(frame);
+            } else {
+                has_live = false;
+                phys_addrs.push(0x9000_0000u64 + ((id as u64) << 20) + ((idx * PAGE_SIZE) as u64));
+            }
+        }
+
+        let alloc_bytes = page_cnt * PAGE_SIZE;
+        let entry = Arc::new(IoSurfaceEntry {
+            width,
+            height,
+            stride,
+            pixel_format,
+            alloc_bytes,
+            seed: AtomicU32::new(1),
+            phys_addrs,
+            has_live_frames: has_live,
+            _owned_frames: owned_frames,
+        });
+        self.inner.surfaces.lock().insert(id, entry);
+        Ok((id, alloc_bytes, stride, page_cnt))
+    }
+}

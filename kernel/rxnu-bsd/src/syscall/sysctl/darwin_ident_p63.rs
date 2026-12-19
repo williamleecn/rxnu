@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Extracted `sysctlbyname` / `sysctlnametomib` Name-to-MIB Lookup Table (`Phase LXIII`).
+//! Extracted `sysctlbyname` / `sysctlnametomib` Name-to-MIB Lookup Table (`Phase LXIII` & `Phase LXIV`).
 
 pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]> {
     match name {
@@ -65,6 +65,7 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         | "vm.shared_region_pivot" => Some(&[1, 104]),
         "kern.willshutdown" => Some(&[1, 299]),
         "kern.memorystatus_vm_pressure_level" => Some(&[1, 296]),
+        "vfs.generic.vfsidlist" => Some(&[3, 0, 5]),
         "net.inet.ip.forwarding" => Some(&[4, 2, 0, 1]),
         "net.inet.raw.pcblist_n" | "net.inet.raw.pcblist64" | "net.inet.raw.pcblist" => {
             Some(&[4, 2, 0, 301])

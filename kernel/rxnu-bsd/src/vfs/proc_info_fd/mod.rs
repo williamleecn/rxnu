@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Stage M43 (`v7.3.0`), Phase LVI (`M279`), Phase LXI (`M302`), Phase LXII (`M307`), & Phase LXIII (`M312`) —
-//! `#336 proc_info` Process, Thread, Exit-Reason, IPC, Dyld, Coalition, FG-HW, UDATA, & FD Introspection Engine.
+//! Stage M43 (`v7.3.0`), Phase LVI (`M279`), Phase LXI (`M302`), Phase LXII (`M307`),
+//! Phase LXIII (`M312`), & Phase LXIV (`M317`) — `#336 proc_info` Process, Thread, Exit-Reason,
+//! IPC, Dyld, Coalition, FG-HW, UDATA, `PROC_PIDLISTUPTRS(26)`, & FD Introspection Engine.
 
 use super::*;
 pub use crate::syscall::proc_info_consts::PROC_INFO_CALL_SET_DYLD_ALL_IMAGE_INFO;
@@ -11,6 +12,7 @@ mod ipc_dyld_coal_udata;
 mod region_path_info;
 mod socket_coalition_info;
 mod thread_exitreason_info;
+mod uptrs_arch_p64;
 
 const SIZEOF_PSEM_FDINFO: usize = 1184;
 
@@ -85,8 +87,6 @@ impl RamFs {
     pub(crate) fn query_proc_pidinfo_extended(
         &self, pid: u32, meta: &RegisteredProcMeta, flavor: i32, arg: u64, buffersize: usize,
     ) -> Option<BsdResult<(Vec<u8>, i64)>> {
-        let uid = meta.uid.load(Ordering::Acquire);
-        let gid = meta.gid.load(Ordering::Acquire);
         match flavor {
             PROC_PIDLISTFDS => {
                 let items: Vec<(i32, u32)> = if let Some(fds_arc) = meta.fds.upgrade() {
@@ -130,6 +130,9 @@ impl RamFs {
             PROC_PIDIPCTABLEINFO | PROC_PIDDYLDINFO => {
                 self.query_proc_ipc_or_dyld_info(meta, flavor, buffersize)
             }
+            PROC_PIDARCHINFO | PROC_PIDPLATFORMINFO | PROC_PIDLISTUPTRS => {
+                self.query_proc_arch_platform_or_uptrs(pid, meta, flavor, buffersize)
+            }
             PROC_PIDLISTTHREADS
             | PROC_PIDLISTTHREADIDS
             | PROC_PIDTHREADINFO
@@ -158,24 +161,7 @@ impl RamFs {
                     Some(Ok((Vec::new(), 0)))
                 }
             }
-            PROC_PIDARCHINFO => {
-                if buffersize == 0 { return Some(Ok((Vec::new(), 8))); }
-                let mut ai = [0u8; 8];
-                ai[0..4].copy_from_slice(&0x0100_0007u32.to_le_bytes());
-                ai[4..8].copy_from_slice(&3u32.to_le_bytes());
-                let take = ai.len().min(buffersize);
-                Some(Ok((ai[..take].to_vec(), take as i64)))
-            }
-            PROC_PIDPLATFORMINFO => {
-                if buffersize == 0 { return Some(Ok((Vec::new(), 4))); }
-                let bytes = DARWIN_PLATFORM_MACOS.to_le_bytes();
-                let take = bytes.len().min(buffersize);
-                Some(Ok((bytes[..take].to_vec(), take as i64)))
-            }
-            _ => {
-                let _ = (uid, gid);
-                None
-            }
+            _ => None,
         }
     }
 
@@ -328,52 +314,6 @@ impl RamFs {
         Ok(sig as i64)
     }
 
-    pub(super) fn handle_proc_dirtycontrol(&self, proc: &crate::proc::BsdProcess, pid: i32, flavor: i32, flags: u32) -> BsdResult<i64> {
-        if pid <= 0 { return Err(Errno::Einval); }
-        let target_pid = pid as u32;
-        let g = self.proc_signals.lock();
-        let Some(meta) = g.get(&target_pid) else {
-            drop(g);
-            if flavor == PROC_DIRTYCONTROL_GET {
-                let exited_opt = self.exited_dirty.lock().get(&target_pid).cloned();
-                if let Some((d, _, _)) = exited_opt { return Ok(d as i64); }
-            }
-            return Err(Errno::Esrch);
-        };
-        if meta.sigs.strong_count() == 0 { return Err(Errno::Esrch); }
-        let target_uid = meta.uid.load(Ordering::Acquire);
-        let caller_euid = proc.euid.load(Ordering::Acquire);
-        if flavor != PROC_DIRTYCONTROL_GET && caller_euid != 0 && target_pid != proc.pid && caller_euid != target_uid {
-            return Err(Errno::Eperm);
-        }
-        match flavor {
-            PROC_DIRTYCONTROL_TRACK => {
-                let mut mapped = 0u32;
-                if (flags & PROC_DIRTY_TRACK) != 0 { mapped |= PROC_DIRTY_TRACKED; }
-                if (flags & PROC_DIRTY_ALLOW_IDLE_EXIT) != 0 { mapped |= PROC_DIRTY_ALLOWS_IDLE_EXIT; }
-                if (flags & PROC_DIRTY_LAUNCH_IN_PROGRESS) != 0 { mapped |= PROC_DIRTY_LAUNCH_IS_IN_PROGRESS; }
-                let prev = meta.dirty_state.load(Ordering::Acquire) & PROC_DIRTY_IS_DIRTY;
-                meta.dirty_state.store(mapped | prev, Ordering::Release);
-                Ok(0)
-            }
-            PROC_DIRTYCONTROL_SET => {
-                if (flags & 1) != 0 {
-                    let cur = meta.dirty_state.load(Ordering::Acquire);
-                    meta.dirty_state.store((cur | PROC_DIRTY_IS_DIRTY) & !PROC_DIRTY_LAUNCH_IS_IN_PROGRESS, Ordering::Release);
-                } else {
-                    meta.dirty_state.fetch_and(!PROC_DIRTY_IS_DIRTY, Ordering::AcqRel);
-                }
-                Ok(0)
-            }
-            PROC_DIRTYCONTROL_GET => Ok(meta.dirty_state.load(Ordering::Acquire) as i64),
-            PROC_DIRTYCONTROL_CLEAR => {
-                meta.dirty_state.fetch_and(!flags, Ordering::AcqRel);
-                Ok(0)
-            }
-            _ => Err(Errno::Einval),
-        }
-    }
-
     pub fn handle_sys_proc_info(
         &self, proc: &crate::proc::BsdProcess, frame: &rxnu_hal::arch::SyscallFrame,
     ) -> BsdResult<i64> {
@@ -393,9 +333,12 @@ impl RamFs {
             flavor,
             PROC_PIDIPCTABLEINFO
                 | PROC_PIDUNIQIDENTIFIERINFO
+                | PROC_PIDARCHINFO
                 | PROC_PIDCOALITIONINFO
                 | PROC_PIDORIGINATORINFO
+                | PROC_PIDLISTUPTRS
                 | PROC_PIDDYLDINFO
+                | PROC_PIDPLATFORMINFO
                 | PROC_PIDLISTTHREADS
                 | PROC_PIDLISTTHREADIDS
                 | PROC_PIDTHREADINFO
@@ -411,6 +354,9 @@ impl RamFs {
         } else {
             raw_pid
         };
+        if callnum == PROC_INFO_CALL_PIDINFO && pid <= 0 {
+            return Err(Errno::Einval);
+        }
         if callnum == PROC_INFO_CALL_PIDINFO && pid == (proc.pid as i32) {
             self.sync_proc_threads_from_bsd(proc);
         }
@@ -419,6 +365,10 @@ impl RamFs {
         }
         if callnum == PROC_INFO_CALL_PIDINFO && flavor == PROC_PIDCOALITIONINFO && pid > 0 {
             self.maybe_sync_caller_coalition_cache(proc, pid as u32, buf_va, raw_bufsize);
+        }
+        if callnum == PROC_INFO_CALL_PIDINFO && flavor == PROC_PIDLISTUPTRS && buf_va != 0 && raw_bufsize < SIZEOF_PROC_UPTR {
+            let _ = self.query_proc_info_with_arg(callnum, pid, PROC_PIDPLATFORMINFO, 0, 0)?;
+            return Ok(0);
         }
         let bufsize = if buf_va == 0 { 0 } else if callnum == PROC_INFO_CALL_PIDRUSAGE { 512 } else { raw_bufsize.min(131072) };
         let (bytes, ret) = self.query_proc_info_with_arg(callnum, pid, flavor, arg, bufsize)?;

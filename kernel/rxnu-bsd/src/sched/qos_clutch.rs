@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Stage M64 (`v11.4.0`), Wave 13 (`M244`) & Wave 15 (`Phase LI`, `M254`, `v50.0.0`) — Darwin
 //! Clutch / QoS 6-Band Multi-Core Preemptive CPU Scheduler
 //! (`xnu/osfmk/kern/sched_clutch.c` & `xnu/osfmk/kern/thread_policy.c`).
@@ -14,23 +16,17 @@
 //! - Interactive Sleep / I/O / Lock Wakeup Boost (`+4` transient priority, `wakeup_boosts`).
 //! - Authoritative Mach `MIG 3616`/`3617`/`3618`/`3624` (`thread_policy_set` / `thread_policy_get`).
 
+#[path = "qos_clutch_p64.rs"]
+mod qos_clutch_p64;
+pub use self::qos_clutch_p64::*;
+
 use alloc::collections::BTreeMap;
-use alloc::format;
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
-use rxnu_mach::KernReturn;
-use rxnu_mig_iokit::{mig_thread_policy_ops_count, register_thread_policy_hooks};
 
 use crate::sched::qos_clutch_consts::*;
 use crate::sched::ulock_consts::*;
-use crate::sched::ulock_turnstile::{
-    qos_tier_to_base_priority, set_thread_qos_and_base_priority, set_thread_qos_override_priority,
-    thread_priority_snapshot,
-};
+use crate::sched::ulock_turnstile::thread_priority_snapshot;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ClutchThreadMeta {
@@ -87,8 +83,6 @@ static GLOBAL_CLUTCH_ENGINE: IrqRwLock<ClutchEngine> = IrqRwLock::new(ClutchEngi
     wakeup_boosts: 0,
     aging_promotions: 0,
 });
-
-static MIG_POLICY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 pub fn qos_tier_to_clutch_band(qos_tier: u8, effective_prio: u8) -> usize {
@@ -328,152 +322,4 @@ pub fn clutch_thread_snapshot(tid: u64) -> ClutchThreadMeta {
         .get(&tid)
         .copied()
         .unwrap_or_default()
-}
-
-fn hook_mig_thread_policy_set(tid: u64, flavor: u32, info: &[i32]) -> Result<(), KernReturn> {
-    match flavor {
-        THREAD_QOS_POLICY => {
-            if info.len() < 2 {
-                return Err(KernReturn::InvalidArgument);
-            }
-            let tier = info[0];
-            let importance = info[1];
-            if !(0..=6).contains(&tier)
-                || !(THREAD_QOS_MIN_TIER_IMPORTANCE..=0).contains(&importance)
-            {
-                return Err(KernReturn::InvalidArgument);
-            }
-            let qos = tier as u8;
-            let base = qos_tier_to_base_priority(qos, importance);
-            set_thread_qos_and_base_priority(tid, qos, base, 0);
-            let band = qos_tier_to_clutch_band(qos, base);
-            let mut eng = GLOBAL_CLUTCH_ENGINE.write();
-            let m = eng.threads.entry(tid).or_default();
-            m.tier_importance = importance as i8;
-            m.quantum_remaining = CLUTCH_BAND_QUANTUM_TICKS[band];
-            Ok(())
-        }
-        THREAD_AFFINITY_POLICY => {
-            let Some(&tag) = info.first() else {
-                return Err(KernReturn::InvalidArgument);
-            };
-            let mut eng = GLOBAL_CLUTCH_ENGINE.write();
-            eng.threads.entry(tid).or_default().affinity_tag = tag.max(0) as u32;
-            Ok(())
-        }
-        THREAD_BACKGROUND_POLICY => {
-            let Some(&prio) = info.first() else {
-                return Err(KernReturn::InvalidArgument);
-            };
-            if prio == THREAD_BACKGROUND_POLICY_DARWIN_BG {
-                set_thread_qos_and_base_priority(tid, THREAD_QOS_BACKGROUND, BASEPRI_BACKGROUND, 20);
-            } else {
-                set_thread_qos_and_base_priority(tid, THREAD_QOS_LEGACY, BASEPRI_DEFAULT, 0);
-            }
-            Ok(())
-        }
-        THREAD_PRECEDENCE_POLICY => {
-            let Some(&imp) = info.first() else {
-                return Err(KernReturn::InvalidArgument);
-            };
-            let mut eng = GLOBAL_CLUTCH_ENGINE.write();
-            eng.threads.entry(tid).or_default().precedence_offset = imp.clamp(-16, 16) as i8;
-            Ok(())
-        }
-        THREAD_TIME_CONSTRAINT_POLICY => {
-            if info.len() < 4 {
-                return Err(KernReturn::InvalidArgument);
-            }
-            set_thread_qos_override_priority(tid, MAXPRI_USER);
-            let mut eng = GLOBAL_CLUTCH_ENGINE.write();
-            let m = eng.threads.entry(tid).or_default();
-            m.realtime_constraint = true;
-            m.quantum_remaining = CLUTCH_BAND_QUANTUM_TICKS[CLUTCH_BAND_UI];
-            Ok(())
-        }
-        THREAD_EXTENDED_POLICY | THREAD_LATENCY_QOS_POLICY | THREAD_THROUGHPUT_QOS_POLICY => Ok(()),
-        _ => Err(KernReturn::InvalidArgument),
-    }
-}
-
-fn hook_mig_thread_policy_get(
-    tid: u64,
-    flavor: u32,
-    req_cnt: usize,
-    get_default: bool,
-) -> Result<Vec<i32>, KernReturn> {
-    let snap = thread_priority_snapshot(tid);
-    let meta = clutch_thread_snapshot(tid);
-    match flavor {
-        THREAD_QOS_POLICY => {
-            if req_cnt < 2 {
-                return Err(KernReturn::InvalidArgument);
-            }
-            if get_default {
-                Ok(vec![THREAD_QOS_UNSPECIFIED as i32, 0])
-            } else {
-                Ok(vec![snap.qos_tier as i32, meta.tier_importance as i32])
-            }
-        }
-        THREAD_AFFINITY_POLICY => Ok(vec![if get_default {
-            0
-        } else {
-            meta.affinity_tag as i32
-        }]),
-        THREAD_BACKGROUND_POLICY => Ok(vec![
-            if !get_default && snap.qos_tier == THREAD_QOS_BACKGROUND {
-                THREAD_BACKGROUND_POLICY_DARWIN_BG
-            } else {
-                0
-            },
-        ]),
-        THREAD_PRECEDENCE_POLICY => Ok(vec![if get_default {
-            0
-        } else {
-            meta.precedence_offset as i32
-        }]),
-        THREAD_TIME_CONSTRAINT_POLICY => {
-            if req_cnt < 4 {
-                return Err(KernReturn::InvalidArgument);
-            }
-            Ok(vec![0, 1_000, 2_000, 1])
-        }
-        _ => Ok(vec![0i32; req_cnt]),
-    }
-}
-
-fn hook_thread_voucher_qos(tid: u64, prio_opt: Option<u8>) {
-    set_thread_qos_override_priority(tid, prio_opt.unwrap_or(0));
-}
-
-pub fn ensure_mig_thread_policy_hooks_installed() {
-    if !MIG_POLICY_HOOKS_INSTALLED.swap(true, Ordering::AcqRel) {
-        register_thread_policy_hooks(
-            Some(hook_mig_thread_policy_set),
-            Some(hook_mig_thread_policy_get),
-        );
-        rxnu_mach::voucher::register_thread_voucher_qos_hook(Some(hook_thread_voucher_qos));
-    }
-}
-
-/// Formats `sysctl kern.sched_qos_summary` (`[1, 145]`).
-pub fn sched_qos_telemetry_summary() -> String {
-    ensure_mig_thread_policy_hooks_installed();
-    let eng = GLOBAL_CLUTCH_ENGINE.read();
-    format!(
-        "dispatches={} ui_disp={} uinit_disp={} leg_disp={} util_disp={} bg_disp={} maint_disp={} affinity_hits={} quantum_conts={} quantum_decays={} wakeup_boosts={} aging_promos={} mig_policy_ops={}",
-        eng.total_dispatches,
-        eng.band_dispatches[CLUTCH_BAND_UI],
-        eng.band_dispatches[CLUTCH_BAND_UINIT],
-        eng.band_dispatches[CLUTCH_BAND_LEGACY],
-        eng.band_dispatches[CLUTCH_BAND_UTIL],
-        eng.band_dispatches[CLUTCH_BAND_BG],
-        eng.band_dispatches[CLUTCH_BAND_MAINT],
-        eng.affinity_hits,
-        eng.quantum_continuations,
-        eng.quantum_decays,
-        eng.wakeup_boosts,
-        eng.aging_promotions,
-        mig_thread_policy_ops_count(),
-    )
 }

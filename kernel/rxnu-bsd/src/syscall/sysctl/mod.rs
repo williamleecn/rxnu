@@ -3,8 +3,8 @@
 //! Darwin 144-byte `stat64`, 648-byte `kinfo_proc` & `sysctl` MIB Evaluators
 //! (including macOS 26.7.3 Tahoe `25G342` / Darwin `25.6.0` `BaseSystem` `/sbin/launchd`,
 //! `logd` `bootsessionuuid`, `libsystem_darwin` `os_variant`, `Seatbelt` `kern.sandbox_summary`,
-//! `security.mac.amfi.{allow_any_signature,dyld_policy_allow_all}`, `CTL_USER`/`USER_CS_PATH`,
-//! & `net.inet.{tcp,udp,raw}.pcblist_n` MIBs).
+//! `vfs.generic.vfsidlist` `[3, 0, 5]`, `security.mac.amfi.{allow_any_signature,dyld_policy_allow_all}`,
+//! `CTL_USER`/`USER_CS_PATH`, & `net.inet.{tcp,udp,raw}.pcblist_n` MIBs).
 
 mod darwin_ident;
 mod net_hw_io;
@@ -401,6 +401,7 @@ pub(super) fn evaluate_sysctl_mib(
                 .to_vec(),
             true,
         )),
+        (3, 0) if mib == [3, 0, 5] => Ok((proc.vfs.encode_vfsidlist_bytes(), false)),
         _ => net_hw_io::evaluate_non_kern_sysctl_mib(proc, mib, is_native),
     }
 }

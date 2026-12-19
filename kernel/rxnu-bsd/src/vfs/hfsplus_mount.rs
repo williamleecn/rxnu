@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Lazy Zero-RAM-Preload `HfsPlusVolume` Root VFS Backend (`Stage M33..M51` & `Wave 13` — `BaseSystem_15.2_24C101.dmg`).
 //!
 //! Unlike RAM-preloaded archives, `mount_hfsplus_root` stores only `Arc<HfsPlusVolume>` (bounded LRU
@@ -5,6 +7,9 @@
 //! `12,466` directories, and `6,419` symlinks on demand while keeping `/dev`, `/private/tmp`,
 //! `/private/var`, and copy-up edits mutable in the `RamFs` writable overlay, plus Stage M51 & Wave 13
 //! `GLOBAL_HFS_SOURCE_CACHE`, `GLOBAL_HFS_STAT_CACHE`, and negative `ENOENT` short-circuiting!
+
+#[path = "hfsplus_mount_p64.rs"]
+mod hfsplus_mount_p64;
 
 use super::*;
 use rxnu_hal::sync::IrqSpinLock;
@@ -255,7 +260,9 @@ impl RamFs {
                 }
             }
         } else if let Some(ref apfs) = apfs_opt {
-            if !is_whiteout_path(&whiteouts, path) && is_overlay_free_canonical_hfs_candidate(map, path) {
+            if !is_whiteout_path(&whiteouts, path)
+                && is_overlay_free_canonical_hfs_candidate(map, path)
+            {
                 if let Some(res) =
                     Self::fast_resolve_apfs_root_with(apfs, map, &whiteouts, path, follow_leaf)
                 {
@@ -355,140 +362,5 @@ impl RamFs {
             }
         }
         Ok(folded)
-    }
-
-    pub(super) fn lookup_hfs_fallback(&self, norm_path: &str) -> Option<VfsEntry> {
-        if norm_path.starts_with("/dev/")
-            || is_whiteout_path(&self.hfs_whiteouts.lock(), norm_path)
-        {
-            return None;
-        }
-        let Some(hfs) = self.hfs_root.lock().clone() else {
-            return self.lookup_apfs_root_fallback(norm_path);
-        };
-        let vol_key = Arc::as_ptr(&hfs) as usize;
-        if let Some(cached) = crate::dylib_cache::lookup_cached_hfs_entry(vol_key, norm_path) {
-            return Some(cached);
-        }
-        if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, norm_path) {
-            return None;
-        }
-        let (canon, info) = match hfs.lookup_path(norm_path, false) {
-            Ok(v) => v,
-            Err(rxnu_hfsplus::HfsError::NotFound) => {
-                crate::dylib_cache::insert_cached_hfs_negative_path(vol_key, norm_path);
-                return None;
-            }
-            Err(_) => return None,
-        };
-        record_hfs_cnid_path(info.cnid, &canon);
-        crate::dylib_cache::insert_cached_hfs_stat(
-            vol_key,
-            norm_path,
-            VfsStatInfo {
-                mode: info.mode,
-                ino: info.cnid as u64,
-                size: info.size,
-                mtime_sec: info.mtime_unix,
-                mtime_nsec: 0,
-            },
-        );
-        let built = match info.kind {
-            HfsNodeKind::Directory { .. } => VfsEntry::Directory(canon),
-            HfsNodeKind::Symlink { target } => VfsEntry::Symlink {
-                path: canon,
-                target,
-            },
-            HfsNodeKind::RegularFile { .. } => {
-                let src: Arc<dyn FilePageSource> = hfs.make_node_page_source(&info).ok()?;
-                VfsEntry::StreamingApfsFile {
-                    path: canon,
-                    source: src,
-                    mode: info.mode,
-                }
-            }
-        };
-        crate::dylib_cache::insert_cached_hfs_entry(vol_key, norm_path, &built);
-        Some(built)
-    }
-
-    pub(super) fn stat_hfs_fallback(&self, norm_path: &str) -> Option<VfsStatInfo> {
-        if norm_path.starts_with("/dev/")
-            || is_whiteout_path(&self.hfs_whiteouts.lock(), norm_path)
-        {
-            return None;
-        }
-        let Some(hfs) = self.hfs_root.lock().clone() else {
-            return self.stat_apfs_root_fallback(norm_path);
-        };
-        let vol_key = Arc::as_ptr(&hfs) as usize;
-        if let Some(mut cached_stat) =
-            crate::dylib_cache::lookup_cached_hfs_stat(vol_key, norm_path)
-        {
-            let (s, ns) =
-                self.effective_mtime_ns(norm_path, cached_stat.mtime_sec, cached_stat.mtime_nsec);
-            cached_stat.mtime_sec = s;
-            cached_stat.mtime_nsec = ns;
-            return Some(cached_stat);
-        }
-        if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, norm_path) {
-            return None;
-        }
-        let (canon, info) = match hfs.lookup_path(norm_path, false) {
-            Ok(v) => v,
-            Err(rxnu_hfsplus::HfsError::NotFound) => {
-                crate::dylib_cache::insert_cached_hfs_negative_path(vol_key, norm_path);
-                return None;
-            }
-            Err(_) => return None,
-        };
-        record_hfs_cnid_path(info.cnid, &canon);
-        let raw_stat = VfsStatInfo {
-            mode: info.mode,
-            ino: info.cnid as u64,
-            size: info.size,
-            mtime_sec: info.mtime_unix,
-            mtime_nsec: 0,
-        };
-        crate::dylib_cache::insert_cached_hfs_stat(vol_key, norm_path, raw_stat);
-        let (mtime_sec, mtime_nsec) =
-            self.effective_mtime_ns(norm_path, raw_stat.mtime_sec, raw_stat.mtime_nsec);
-        Some(VfsStatInfo {
-            mtime_sec,
-            mtime_nsec,
-            ..raw_stat
-        })
-    }
-
-    pub(super) fn merge_hfs_readdir(
-        &self,
-        norm_dir: &str,
-        seen: &mut BTreeMap<String, (u8, u64)>,
-    ) {
-        if norm_dir == "/dev" || norm_dir.starts_with("/dev/") {
-            return;
-        }
-        let Some(hfs) = self.hfs_root.lock().clone() else {
-            self.merge_apfs_root_readdir(norm_dir, seen);
-            return;
-        };
-        let Ok(entries) = hfs.readdir_arc(norm_dir) else {
-            return;
-        };
-        let whiteouts = self.hfs_whiteouts.lock();
-        if is_whiteout_path(&whiteouts, norm_dir) {
-            return;
-        }
-        for ent in entries.iter() {
-            let child_full = if norm_dir == "/" {
-                format!("/{}", ent.name)
-            } else {
-                format!("{}/{}", norm_dir, ent.name)
-            };
-            if is_whiteout_path(&whiteouts, &child_full) {
-                continue;
-            }
-            seen.entry(ent.name.clone()).or_insert((ent.dtype, ent.size));
-        }
     }
 }

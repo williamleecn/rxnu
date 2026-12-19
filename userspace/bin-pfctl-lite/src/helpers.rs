@@ -157,3 +157,159 @@ pub(crate) fn encode_sockaddr_in6_loopback() -> [u8; 28] {
     sa6[23] = 1; // ::1
     sa6
 }
+
+pub(crate) unsafe fn setup_dual_stack_ruleset(pf_fd: i32) -> Result<(u64, u32), i32> {
+    // Full Stage M58 live dual-stack IPv4/IPv6 + `keep state` verification suite:
+    let _ = bsd_syscall6(SYS_IOCTL, pf_fd as u64, DIOCSTOP, 0, 0, 0, 0);
+    if bsd_syscall6(SYS_IOCTL, pf_fd as u64, DIOCSTART, 0, 0, 0, 0).is_err() {
+        bsd_write(2, b"pfctl_lite: DIOCSTART failed\n");
+        return Err(2);
+    }
+    let eexist_code = match bsd_syscall6(SYS_IOCTL, pf_fd as u64, DIOCSTART, 0, 0, 0, 0) {
+        Err(e) => e,
+        Ok(_) => 0,
+    };
+    if eexist_code != 17 {
+        bsd_write(2, b"pfctl_lite: expected EEXIST(17) on duplicate DIOCSTART\n");
+        return Err(3);
+    }
+
+    let mut ticket64: u64 = 0;
+    if bsd_syscall6(
+        SYS_IOCTL,
+        pf_fd as u64,
+        DIOCBEGINRULES_LITE,
+        (&mut ticket64 as *mut u64) as u64,
+        0,
+        0,
+        0,
+    )
+    .is_err()
+    {
+        return Err(4);
+    }
+    let ticket = ticket64 as u32;
+
+    let mut lo4 = [0u8; 16];
+    lo4[0..4].copy_from_slice(&[127, 0, 0, 1]);
+    let mut lo6 = [0u8; 16];
+    lo6[15] = 1;
+
+    // 4-rule dual-stack stateful ruleset:
+    // 0: block drop out quick inet proto udp to 127.0.0.1 port 19958
+    // 1: block drop out quick inet6 proto ipv6-icmp to ::1
+    // 2: block drop in all
+    // 3: pass out quick inet proto udp to 127.0.0.1 port 19959 keep state
+    let mut rules = [
+        build_rule_wire(
+            ticket,
+            PF_DROP,
+            PF_OUT,
+            AF_INET,
+            IPPROTO_UDP,
+            PF_STATE_NONE,
+            32,
+            PFRULE_QUICK,
+            19958,
+            lo4,
+        ),
+        build_rule_wire(
+            ticket,
+            PF_DROP,
+            PF_OUT,
+            AF_INET6,
+            IPPROTO_ICMPV6,
+            PF_STATE_NONE,
+            128,
+            PFRULE_QUICK,
+            0,
+            lo6,
+        ),
+        build_rule_wire(
+            ticket,
+            PF_DROP,
+            PF_IN,
+            0,
+            0,
+            PF_STATE_NONE,
+            0,
+            0,
+            0,
+            [0u8; 16],
+        ),
+        build_rule_wire(
+            ticket,
+            PF_PASS,
+            PF_OUT,
+            AF_INET,
+            IPPROTO_UDP,
+            PF_STATE_NORMAL,
+            32,
+            PFRULE_QUICK,
+            19959,
+            lo4,
+        ),
+    ];
+
+    for r in &mut rules {
+        if bsd_syscall6(
+            SYS_IOCTL,
+            pf_fd as u64,
+            DIOCADDRULE_LITE,
+            r.as_mut_ptr() as u64,
+            0,
+            0,
+            0,
+        )
+        .is_err()
+        {
+            return Err(5);
+        }
+    }
+    if bsd_syscall6(
+        SYS_IOCTL,
+        pf_fd as u64,
+        DIOCCOMMITRULES_LITE,
+        (&ticket64 as *const u64) as u64,
+        0,
+        0,
+        0,
+    )
+    .is_err()
+    {
+        return Err(6);
+    }
+
+    let mut qrule = [0u8; 96];
+    if bsd_syscall6(
+        SYS_IOCTL,
+        pf_fd as u64,
+        DIOCGETRULES_LITE,
+        qrule.as_mut_ptr() as u64,
+        0,
+        0,
+        0,
+    )
+    .is_err()
+    {
+        return Err(7);
+    }
+    let rule_cnt = u32::from_le_bytes([qrule[4], qrule[5], qrule[6], qrule[7]]);
+    qrule[4..8].copy_from_slice(&3u32.to_le_bytes());
+    if bsd_syscall6(
+        SYS_IOCTL,
+        pf_fd as u64,
+        DIOCGETRULE_LITE,
+        qrule.as_mut_ptr() as u64,
+        0,
+        0,
+        0,
+    )
+    .is_err()
+        || rule_cnt != 4
+        || qrule[12] != PF_STATE_NORMAL
+    {
+        return Err(8);
+    }
+    Ok((eexist_code, rule_cnt))
+}

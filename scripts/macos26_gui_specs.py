@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Declarative macOS 26.7.3 Tahoe (`25G342`) Stage Specs, Coordinates, Mach-O Paths & Viewport Metrics.
 
-Extracted from `macos26_gui_apps.py` for `< 500`-line modularity (`Phase LXIII`), providing:
+Extracted from `macos26_gui_apps.py` for `< 450`-line modularity (`Phase LXIV`), providing:
   - `Recovery Springboard` & Aqua menu bar coordinates + `detect_springboard_panel_dy` (`-93 px` recentering).
-  - Canonical unmodified Apple Mach-O paths across RecoveryOS, CDIS, CoreServices, ATS, and PrivateFrameworks.
+  - Canonical unmodified Apple Mach-O paths across RecoveryOS, CDIS, CoreServices, ATS, KernelEventAgent, and PrivateFrameworks.
   - `TahoeStageSpec` dataclass (including optional `mach_services`) and declarative specs for Stages 4..19.
   - `WebKit2` `ShareableBitmap` HTML5 viewport ink/color metrics (`measure_webview_viewport_metrics`).
 """
@@ -77,6 +77,11 @@ INSTALLER_PROGRESS_MACHO = "/System/Library/CoreServices/Installer Progress.app/
 APPSSO_AGENT_MACHO = (
     "/System/Library/PrivateFrameworks/AppSSO.framework/Support/AppSSOAgent.app/Contents/MacOS/AppSSOAgent"
 )
+FILESYSTEM_UI_AGENT_MACHO = (
+    "/System/Library/CoreServices/KernelEventAgent.bundle/Contents/Resources/"
+    "FileSystemUIAgent.app/Contents/MacOS/FileSystemUIAgent"
+)
+DWELL_CONTROL_MACHO = "/System/Library/CoreServices/Dwell Control.app/Contents/MacOS/Dwell Control"
 TERMINAL_MACHO = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
 RECOVERY_DIAGNOSE_NVRAM_CMD = "/usr/sbin/nvram __RD_DIAGNOSTIC_UI=1"
 
