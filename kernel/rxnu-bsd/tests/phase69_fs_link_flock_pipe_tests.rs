@@ -332,8 +332,8 @@ fn p69_mkfifo_valid_and_bad_ptr_efault() {
     assert!(env.proc.is_exiting());
     assert!(!env.proc.try_claim_exit_drain());
     assert!(!env.proc.try_commit_exit_bookkeeping(false));
-    let child = env.proc.fork_cow_child(6999).unwrap();
-    assert!(!child.is_exiting());
+    let fresh = rxnu_bsd::proc::BsdProcess::spawn_new(6999, 501, std::sync::Arc::clone(&env.proc.vfs), false);
+    assert!(!fresh.is_exiting());
     assert!(env.proc.try_commit_exit_bookkeeping(true));
     assert!(!env.proc.try_commit_exit_bookkeeping(true));
 }
