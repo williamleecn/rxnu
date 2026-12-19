@@ -39,6 +39,7 @@ from macos26_gui_p65_workloads import P65_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p66_workloads import P66_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p67_workloads import P67_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p68_workloads import P68_DARWIN25_CLI_SENTINELS  # noqa: E402
+from macos26_gui_p69_workloads import P69_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_terminal_io import (  # noqa: E402,F401
     B64_CHUNK_BYTES, B64_MAX_SNIPPET_CHUNKS, _extract_cli_snippet_block,
     _parse_terminal_proof, parse_vgpu_summary_counters, read_guest_file_lossless_b64,
@@ -71,7 +72,7 @@ __all__ = [
     "P58_DARWIN25_CLI_SENTINELS", "P59_DARWIN25_CLI_SENTINELS",
     "P60_DARWIN25_CLI_SENTINELS", "P61_DARWIN25_CLI_SENTINELS",
     "P62_DARWIN25_CLI_SENTINELS", "P63_DARWIN25_CLI_SENTINELS",
-    "P64_DARWIN25_CLI_SENTINELS", "P65_DARWIN25_CLI_SENTINELS", "P66_DARWIN25_CLI_SENTINELS", "P67_DARWIN25_CLI_SENTINELS", "P68_DARWIN25_CLI_SENTINELS",
+    "P64_DARWIN25_CLI_SENTINELS", "P65_DARWIN25_CLI_SENTINELS", "P66_DARWIN25_CLI_SENTINELS", "P67_DARWIN25_CLI_SENTINELS", "P68_DARWIN25_CLI_SENTINELS", "P69_DARWIN25_CLI_SENTINELS",
     "_extract_cli_snippet_block", "_parse_terminal_proof",
     "build_terminal_zsh_script_cmd", "parse_hid_event_count",
     "parse_vgpu_summary_counters", "read_guest_file_lossless_b64", "run_stage_terminal",
@@ -317,6 +318,7 @@ def run_stage_terminal(
             (90, "profiling_90_verified", 84, 90, P66_DARWIN25_CLI_SENTINELS, "p66_workloads"),
             (96, "profiling_96_verified", 90, 96, P67_DARWIN25_CLI_SENTINELS, "p67_workloads"),
             (102, "profiling_102_verified", 96, 102, P68_DARWIN25_CLI_SENTINELS, "p68_workloads"),
+            (108, "profiling_108_verified", 102, 108, P69_DARWIN25_CLI_SENTINELS, "p69_workloads"),
         ):
             if len(expected_keys) >= min_n:
                 rec[prof_flag] = True

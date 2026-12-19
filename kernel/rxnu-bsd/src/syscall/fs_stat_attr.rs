@@ -264,8 +264,8 @@ impl XnuSyscallRouter {
             SYS_FSCTL | SYS_FFSCTL => {
                 super::super::fsctl::handle_fsctl_or_ffsctl(proc, frame, num == SYS_FFSCTL)
             }
-            SYS_DUP => Ok(proc.fds.lock().dup_from(frame.arg0_rdi as i32, 0)? as i64),
-            SYS_DUP2 => Ok(proc.fds.lock().dup2(frame.arg0_rdi as i32, frame.arg1_rsi as i32)? as i64),
+            SYS_DUP => super::super::fs_link_flock_pipe_p69::handle_sys_dup_p69(proc, frame),
+            SYS_DUP2 => super::super::fs_link_flock_pipe_p69::handle_sys_dup2_p69(proc, frame),
             SYS_FCNTL | SYS_FCNTL_NOCANCEL => {
                 let (fd, cmd, arg) = (frame.arg0_rdi as i32, frame.arg1_rsi as i32, frame.arg2_rdx);
                 match cmd {

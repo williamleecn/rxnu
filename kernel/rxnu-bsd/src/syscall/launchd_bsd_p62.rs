@@ -223,7 +223,7 @@ impl XnuSyscallRouter {
             SYS_SHMSYS => proc.vfs.phase23.mount_privexec.handle_sys_shmsys(proc, frame),
             // Phase XXIV (`M116..M120`, `v22.1.0..v23.0.0` GA — `455/455` XNU Non-`nosys` BSD Syscalls):
             SYS_MKNOD => proc.vfs.phase24.fileport_mknod.handle_sys_mknod(proc, frame),
-            SYS_MKFIFO => proc.vfs.phase24.fileport_mknod.handle_sys_mkfifo(proc, frame),
+            SYS_MKFIFO => super::fs_link_flock_pipe_p69::handle_sys_mkfifo_p69(proc, frame),
             SYS_MAC_EXECVE => {
                 match proc.vfs.phase24.mac_exec_v23.handle_sys_mac_execve(proc, frame) {
                     Ok(v) => Ok(v),

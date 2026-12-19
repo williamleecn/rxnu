@@ -217,18 +217,7 @@ impl XnuSyscallRouter {
                 Ok(fd as i64)
             }
 
-            SYS_SYMLINK => {
-                let (target, raw_link) = {
-                    let mut vm = proc.task.vm.lock();
-                    let t = vm.read_user_cstring(frame.arg0_rdi, 1024).map_err(Errno::from_kern_return)?;
-                    let l = vm.read_user_cstring(frame.arg1_rsi, 1024).map_err(Errno::from_kern_return)?;
-                    (t, l)
-                };
-                let link_path = resolve_cwd_path(&proc.cwd.lock().clone(), &raw_link)?;
-                proc.vfs.insert_symlink(&link_path, &target)?;
-                record_creator_owner_if_nonroot(proc, &link_path);
-                Ok(0)
-            }
+            SYS_SYMLINK => super::fs_link_flock_pipe_p69::handle_sys_symlink_p69(proc, frame),
             SYS_SYMLINKAT => {
                 let (target, raw_link) = {
                     let mut vm = proc.task.vm.lock();
@@ -242,20 +231,7 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
 
-            SYS_READLINK => {
-                let path = copyin_cwd_path(proc, frame.arg0_rdi)?;
-                let target = proc.vfs.readlink(&path)?;
-                let tb = target.as_bytes();
-                let copy_len = tb.len().min((frame.arg2_rdx as usize).min(4096));
-                if copy_len > 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(frame.arg1_rsi, &tb[..copy_len])
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(copy_len as i64)
-            }
+            SYS_READLINK => super::fs_link_flock_pipe_p69::handle_sys_readlink_p69(proc, frame),
             SYS_READLINKAT => {
                 let path = copyin_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?;
                 let target = proc.vfs.readlink(&path)?;
@@ -316,15 +292,7 @@ impl XnuSyscallRouter {
                 }
                 Ok(0)
             }
-            SYS_UNLINK => {
-                let path = copyin_cwd_path(proc, frame.arg0_rdi)?;
-                let resolved_opt = proc.vfs.resolve_path_with_symlinks(&path, false).ok();
-                proc.vfs.unlink(&path)?;
-                if let Some(ref rp) = resolved_opt {
-                    proc.vfs.remove_path_metadata_overrides(rp);
-                }
-                Ok(0)
-            }
+            SYS_UNLINK => super::fs_link_flock_pipe_p69::handle_sys_unlink_p69(proc, frame),
             SYS_UNLINKAT => {
                 let path = copyin_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?;
                 let resolved_opt = proc.vfs.resolve_path_with_symlinks(&path, false).ok();

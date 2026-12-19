@@ -178,17 +178,13 @@ impl XnuSyscallRouter {
                 }
                 Ok(0)
             }
-            SYS_FLOCK => {
-                proc.fds.lock().apply_flock_on_fd(frame.arg0_rdi as i32, frame.arg1_rsi as i32)?;
-                Ok(0)
-            }
+            SYS_FLOCK => super::fs_link_flock_pipe_p69::handle_sys_flock_p69(proc, frame),
             SYS_SYNC => {
                 proc.vfs.flush_mounted_volumes()?;
                 Ok(0)
             }
             SYS_FSYNC | SYS_FSYNC_NOCANCEL | SYS_FDATASYNC => {
-                proc.fds.lock().fsync_fd(frame.arg0_rdi as i32)?;
-                Ok(0)
+                super::fs_link_flock_pipe_p69::handle_sys_fsync_p69(proc, frame)
             }
             _ => {
                 delegated = Some(self.try_handle_fs_stat_attr_syscall(proc, num, frame, is_native));

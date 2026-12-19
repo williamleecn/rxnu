@@ -62,6 +62,7 @@ pub mod fsctl_consts;
 pub mod net_tcp_conn_info;
 pub mod proc_info_consts;
 mod dispatch_router;
+pub mod fs_link_flock_pipe_p69;
 mod fs_ops;
 mod fs_pathconf_p65;
 mod fs_rw_vm;

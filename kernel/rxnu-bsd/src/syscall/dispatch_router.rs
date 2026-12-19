@@ -140,7 +140,7 @@ impl XnuSyscallRouter {
             XnuSyscall::UnixBsd(SYS_EXECVE) => self.dispatch_execve(proc, frame, stats),
             XnuSyscall::UnixBsd(SYS_PIPE) => {
                 stats.bsd_syscalls += 1;
-                match proc.fds.lock().alloc_pipe_pair() {
+                match super::fs_link_flock_pipe_p69::alloc_pipe_pair_p69(proc) {
                     Ok((rfd, wfd)) => SyscallAction::ReturnDualToUser(rfd as i64, wfd as u64),
                     Err(e) => SyscallAction::ReturnBsdError(e.code()),
                 }

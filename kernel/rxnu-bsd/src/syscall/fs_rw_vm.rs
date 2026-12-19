@@ -116,23 +116,7 @@ impl XnuSyscallRouter {
                 Ok(ready)
             }
 
-            SYS_LINK => {
-                let (src_raw, dst_raw) = {
-                    let mut vm = proc.task.vm.lock();
-                    let s = vm
-                        .read_user_cstring(frame.arg0_rdi, 1024)
-                        .map_err(Errno::from_kern_return)?;
-                    let d = vm
-                        .read_user_cstring(frame.arg1_rsi, 1024)
-                        .map_err(Errno::from_kern_return)?;
-                    (s, d)
-                };
-                let cwd = proc.cwd.lock().clone();
-                let src_p = resolve_cwd_path(&cwd, &src_raw)?;
-                let dst_p = resolve_cwd_path(&cwd, &dst_raw)?;
-                proc.vfs.hard_link(&src_p, &dst_p)?;
-                Ok(0)
-            }
+            SYS_LINK => super::fs_link_flock_pipe_p69::handle_sys_link_p69(proc, frame),
             SYS_LINKAT => {
                 let (src_raw, dst_raw) = {
                     let mut vm = proc.task.vm.lock();
