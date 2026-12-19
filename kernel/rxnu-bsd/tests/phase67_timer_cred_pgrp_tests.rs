@@ -109,12 +109,12 @@ impl TestEnv {
         }
     }
 
-    fn write_itimer(&self, off: u64, isec: i64, iusec: i64, vsec: i64, vusec: i64) -> u64 {
+    fn write_itimer(&self, off: u64, isec: i64, iusec: i32, vsec: i64, vusec: i32) -> u64 {
         let mut buf = [0u8; DARWIN_ITIMERVAL_SIZE];
         buf[IT_OFF_INTERVAL_SEC..IT_OFF_INTERVAL_SEC + 8].copy_from_slice(&isec.to_le_bytes());
-        buf[IT_OFF_INTERVAL_USEC..IT_OFF_INTERVAL_USEC + 8].copy_from_slice(&iusec.to_le_bytes());
+        buf[IT_OFF_INTERVAL_USEC..IT_OFF_INTERVAL_USEC + 4].copy_from_slice(&iusec.to_le_bytes());
         buf[IT_OFF_VALUE_SEC..IT_OFF_VALUE_SEC + 8].copy_from_slice(&vsec.to_le_bytes());
-        buf[IT_OFF_VALUE_USEC..IT_OFF_VALUE_USEC + 8].copy_from_slice(&vusec.to_le_bytes());
+        buf[IT_OFF_VALUE_USEC..IT_OFF_VALUE_USEC + 4].copy_from_slice(&vusec.to_le_bytes());
         self.write_bytes(off, &buf)
     }
 
@@ -122,9 +122,9 @@ impl TestEnv {
         let buf = self.read_bytes(off, DARWIN_ITIMERVAL_SIZE);
         [
             i64::from_le_bytes(buf[IT_OFF_INTERVAL_SEC..IT_OFF_INTERVAL_SEC + 8].try_into().unwrap()),
-            i64::from_le_bytes(buf[IT_OFF_INTERVAL_USEC..IT_OFF_INTERVAL_USEC + 8].try_into().unwrap()),
+            i32::from_le_bytes(buf[IT_OFF_INTERVAL_USEC..IT_OFF_INTERVAL_USEC + 4].try_into().unwrap()) as i64,
             i64::from_le_bytes(buf[IT_OFF_VALUE_SEC..IT_OFF_VALUE_SEC + 8].try_into().unwrap()),
-            i64::from_le_bytes(buf[IT_OFF_VALUE_USEC..IT_OFF_VALUE_USEC + 8].try_into().unwrap()),
+            i32::from_le_bytes(buf[IT_OFF_VALUE_USEC..IT_OFF_VALUE_USEC + 4].try_into().unwrap()) as i64,
         ]
     }
 }
@@ -302,4 +302,19 @@ fn p67_setgroups_roundtrip_taints_issetugid() {
     assert_eq!(root.ok(SYS_GETGROUPS, 4, out_va, 0), 3);
     let got = root.read_bytes(0x240, 12);
     assert_eq!(u32::from_le_bytes(got[8..12].try_into().unwrap()), 80);
+}
+
+#[test]
+fn p67_setitimer_ignores_darwin_suseconds_t_stack_padding() {
+    let e = TestEnv::new(6718, 0);
+    let mut buf = [0xDEu8; DARWIN_ITIMERVAL_SIZE];
+    buf[0..8].copy_from_slice(&0i64.to_le_bytes());
+    buf[8..12].copy_from_slice(&0i32.to_le_bytes());
+    buf[16..24].copy_from_slice(&120i64.to_le_bytes());
+    buf[24..28].copy_from_slice(&0i32.to_le_bytes());
+    let va = e.write_bytes(0x300, &buf);
+    assert_eq!(e.ok(SYS_SETITIMER, ITIMER_REAL as u64, va, 0), 0);
+    let out = e.write_bytes(0x340, &[0xFFu8; DARWIN_ITIMERVAL_SIZE]);
+    assert_eq!(e.ok(SYS_GETITIMER, ITIMER_REAL as u64, out, 0), 0);
+    assert_eq!(e.read_itimer(0x340), [0, 0, 120, 0]);
 }

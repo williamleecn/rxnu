@@ -49,15 +49,16 @@ pub fn validate_itimer_which(which: i32) -> BsdResult<()> {
     }
 }
 
-/// Decodes and validates a 32-byte Darwin `struct itimerval`.
+/// Decodes and validates a 32-byte Darwin `struct itimerval`
+/// (`tv_sec: __darwin_time_t` = `i64`, `tv_usec: __darwin_suseconds_t` = `i32` + 4B padding).
 pub fn decode_itimerval(raw: &[u8]) -> BsdResult<[i64; 4]> {
     if raw.len() != DARWIN_ITIMERVAL_SIZE {
         return Err(Errno::Einval);
     }
     let interval_sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
-    let interval_usec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let interval_usec = i32::from_le_bytes(raw[8..12].try_into().unwrap()) as i64;
     let value_sec = i64::from_le_bytes(raw[16..24].try_into().unwrap());
-    let value_usec = i64::from_le_bytes(raw[24..32].try_into().unwrap());
+    let value_usec = i32::from_le_bytes(raw[24..28].try_into().unwrap()) as i64;
     if interval_sec < 0
         || value_sec < 0
         || !(0..TIMEVAL_USEC_LIMIT).contains(&interval_usec)
@@ -68,14 +69,15 @@ pub fn decode_itimerval(raw: &[u8]) -> BsdResult<[i64; 4]> {
     Ok([interval_sec, interval_usec, value_sec, value_usec])
 }
 
-/// Encodes a validated `[i64; 4]` interval timer tuple into 32-byte wire format.
+/// Encodes a validated `[i64; 4]` interval timer tuple into 32-byte Darwin wire format
+/// (`i64` `tv_sec` + `i32` `tv_usec` + zeroed 4-byte padding).
 #[inline]
 pub fn encode_itimerval(vals: [i64; 4]) -> [u8; DARWIN_ITIMERVAL_SIZE] {
     let mut out = [0u8; DARWIN_ITIMERVAL_SIZE];
     out[0..8].copy_from_slice(&vals[0].to_le_bytes());
-    out[8..16].copy_from_slice(&vals[1].to_le_bytes());
+    out[8..12].copy_from_slice(&(vals[1] as i32).to_le_bytes());
     out[16..24].copy_from_slice(&vals[2].to_le_bytes());
-    out[24..32].copy_from_slice(&vals[3].to_le_bytes());
+    out[24..28].copy_from_slice(&(vals[3] as i32).to_le_bytes());
     out
 }
 
