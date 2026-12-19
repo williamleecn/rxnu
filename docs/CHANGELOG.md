@@ -4,6 +4,19 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LXVIII (`v67.0.0` GA, Milestones `M336–M340`) — 67th Major Release & Historic `102/102` Darwin 25 CLI Landmark: 44-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 102/102 Darwin 25 CLIs & `< 400`-Line Modularity
+
+- **`M336` — Darwin 25 BSD Memory Protection, File Truncation, Umask, Time & Socket Hardening (`mem_fs_sock_p68.rs`)**:
+  - Hardened `SYS_MPROTECT (74)`, `SYS_MADVISE (75)`, `SYS_MINCORE (78)`, `SYS_UMASK (60)`, `SYS_GETTIMEOFDAY (116)`, `SYS_TRUNCATE (200)`, `SYS_FTRUNCATE (201)`, `SYS_BIND (104)`, `SYS_LISTEN (106)`, `SYS_GETPEERNAME (31)`, and `SYS_SOCKETPAIR (135)` (`struct timeval` 16 B invariants, page alignment & negative-length `EINVAL` checks).
+- **`M337` — Darwin 25 `CTL_KERN` `[1, 319..=324]` Runtime/IPC/Scheduler Introspection Sysctl Expansion (`kern_introspect_p68.rs`)**:
+  - Added `kern.num_vnodes=4096`, `kern.num_files=256`, `kern.maxthreads=2048`, `kern.console_ring_size=65536`, `kern.tty.ptmx_max=511`, and `kern.timer.coalescing_enabled=1`.
+- **`M338` — Tahoe `44`-Stage Complete Aqua Desktop Suite (`Stage 42` `JapaneseIM-RomajiTyping.app`, `Stage 43` `KoreanIM.app`, `Stage 44` `Terminal.app`)**:
+  - Extended `verify_macos26_gui.py --stages 44` with `JapaneseIM-RomajiTyping.app` (mode `22`, `com.apple.JapaneseIM.RomajiTyping`) and `KoreanIM.app` (mode `23`, `com.apple.KIM-Container`), both direct `AppKit` with parent `/System/Library/Input Methods` whiteout unmasked via `/bin/mkdir -p`, driving `WindowServer` (`CompositorSW`, `gui/0`) through `Terminal.app`.
+- **`M339` — Universal `< 400`-Line (`<= 399` Lines) Modularity & Hygiene Gate**:
+  - Maintained `<= 399` lines across all workspace Rust source files and `scripts/**/*.py` (`1984` host tests; `0-ctl` `rxnu-kernel` `9,004,920` B, SHA-256 `7a19ab458ed3a02ec5630259577af7526633b418691067877b1027be7c415baf`).
+- **`M340` — Historic Darwin 25 `102/102` Native + Toolchain CLI Landmark (`#97..#102`, incl. `#100` Centennial CLI) & `v67.0.0` GA**:
+  - Added CLI workloads `#97..#102`: `mem_fs_sock_p68`, `sysctl_kern_p68`, `expand_unexpand_fmt_pr_p68`, `col_colrm_column_lam_rs_p68`, `im_inputmethod_dlopen_p68`, `phase68_v67_lt400_tahoe_102cli_audit`.
+
 ## Phase LXVII (`v66.0.0` GA, Milestones `M331–M335`) — 66th Major Release: 42-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 96/96 Darwin 25 CLIs & `< 400`-Line Modularity
 
 - **`M331` — Darwin 25 BSD Process-Group, Session, Interval Timer & Credential Integrity Hardening (`timer_cred_pgrp_p67.rs`)**:
