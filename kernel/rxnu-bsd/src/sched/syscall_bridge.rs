@@ -22,6 +22,28 @@ use super::{
 };
 
 pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
+    let act = preempt_syscall_bridge_inner(frame);
+    if matches!(act, SyscallAction::ReturnToUser(_) | SyscallAction::ReturnBsdError(_)) {
+        let mut g = GLOBAL_PREEMPT_SCHED.lock();
+        if let Some(sched) = g.as_mut() {
+            let cur = sched.active_idx();
+            if cur < sched.tasks.len()
+                && (matches!(sched.tasks[cur].state, SchedProcState::Exited(_))
+                    || sched.tasks[cur].proc.is_exiting())
+            {
+                sched.tasks[cur].io_wait_deadline_ns = None;
+                if !matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+                    sched.tasks[cur].state = SchedProcState::Exited(0);
+                    sched.note_has_exited_tasks();
+                }
+                return sched.switch_to_next_ready_or_park_cpu(cur);
+            }
+        }
+    }
+    act
+}
+
+fn preempt_syscall_bridge_inner(frame: &SyscallFrame) -> SyscallAction {
     rxnu_hal::smp_tlb::record_cpu_preempt_syscall(current_cpu_slot());
     let decoded = decode_xnu_syscall(frame.raw_rax);
     if matches!(decoded, XnuSyscall::IokitUserClientTrap) {
@@ -31,7 +53,14 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
                 return SyscallAction::ReturnToUser(rxnu_mach::KernReturn::Failure.code() as i64);
             };
             let cur = sched.active_idx();
-            if cur < sched.tasks.len() && matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+            if cur < sched.tasks.len()
+                && (matches!(sched.tasks[cur].state, SchedProcState::Exited(_))
+                    || sched.tasks[cur].proc.is_exiting())
+            {
+                if !matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+                    sched.tasks[cur].state = SchedProcState::Exited(0);
+                    sched.note_has_exited_tasks();
+                }
                 return sched.switch_to_next_ready_or_park_cpu(cur);
             }
             sched.stats.mach_traps += 1;
@@ -66,48 +95,90 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
         if let Some(sched) = g.as_mut() {
             let cur = sched.active_idx();
-            if cur < sched.tasks.len() && matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+            if cur < sched.tasks.len()
+                && (matches!(sched.tasks[cur].state, SchedProcState::Exited(_))
+                    || sched.tasks[cur].proc.is_exiting())
+            {
+                if !matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+                    sched.tasks[cur].state = SchedProcState::Exited(0);
+                    sched.note_has_exited_tasks();
+                }
                 return sched.switch_to_next_ready_or_park_cpu(cur);
             }
         }
     }
     match decoded {
         XnuSyscall::UnixBsd(SYS_EXIT) => {
+            let exit_code = (frame.arg0_rdi as i32) & 0xFF;
+            let pid = {
+                let mut g = GLOBAL_PREEMPT_SCHED.lock();
+                let Some(sched) = g.as_mut() else {
+                    return SyscallAction::ExitRing3Session(0);
+                };
+                sched.stats.bsd_syscalls += 1;
+                let cur = sched.active_idx();
+                sched.tasks[cur].syscalls_made += 1;
+                sched.tasks[cur].ctx.rip = frame.user_rip;
+                sched.tasks[cur].ctx.rsp = frame.user_rsp;
+                if !sched.tasks[cur].proc.try_claim_exit_drain() {
+                    sched.tasks[cur].io_wait_deadline_ns = None;
+                    sched.tasks[cur].state = SchedProcState::Exited(exit_code);
+                    sched.note_has_exited_tasks();
+                    return sched.switch_to_next_ready_or_park_cpu(cur);
+                }
+                sched.tasks[cur].proc.pid
+            };
+            ap_preempt::drain_sibling_threads_with_code(pid, exit_code);
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
             let Some(sched) = g.as_mut() else {
-                return SyscallAction::ExitRing3Session(0);
+                return SyscallAction::ExitRing3Session(exit_code as i64);
             };
-            sched.stats.bsd_syscalls += 1;
-            let cur = sched.active_idx();
-            sched.tasks[cur].syscalls_made += 1;
-            sched.tasks[cur].ctx.rip = frame.user_rip;
-            sched.tasks[cur].ctx.rsp = frame.user_rsp;
-            return sched.terminate_current_entry((frame.arg0_rdi as i32) & 0xFF, true);
+            return sched.terminate_current_entry_with_drain(exit_code, true, true);
         }
         XnuSyscall::UnixBsd(crate::syscall::SYS_REBOOT) => {
             let howto = frame.arg0_rdi as u32;
             if (howto & 0x0800) != 0 {
-                let mut g = GLOBAL_PREEMPT_SCHED.lock();
-                if let Some(sched) = g.as_mut() {
-                    let cur = sched.active_idx();
-                    if cur < sched.tasks.len()
-                        && sched.tasks[cur].proc.pid > 1
-                        && sched.tasks[cur].proc.euid.load(Ordering::Acquire) == 0
-                    {
-                        sched.stats.bsd_syscalls += 1;
-                        sched.tasks[cur].syscalls_made += 1;
-                        sched.tasks[cur].ctx.rip = frame.user_rip;
-                        sched.tasks[cur].ctx.rsp = frame.user_rsp;
-                        let pid = sched.tasks[cur].proc.pid;
-                        let comm_s = sched.tasks[cur].proc.comm.lock().clone();
-                        rxnu_hal::kprintln!(
-                            "[pid {}: {}] intercepted non-PID-1 daemon SYS_REBOOT(RB_PANIC howto=0x{:x}) -> terminating caller process",
-                            pid,
-                            comm_s,
-                            howto
-                        );
-                        return sched.terminate_current_entry(134, true);
+                let drain_pid_opt = {
+                    let mut g = GLOBAL_PREEMPT_SCHED.lock();
+                    if let Some(sched) = g.as_mut() {
+                        let cur = sched.active_idx();
+                        if cur < sched.tasks.len()
+                            && sched.tasks[cur].proc.pid > 1
+                            && sched.tasks[cur].proc.euid.load(Ordering::Acquire) == 0
+                        {
+                            sched.stats.bsd_syscalls += 1;
+                            sched.tasks[cur].syscalls_made += 1;
+                            sched.tasks[cur].ctx.rip = frame.user_rip;
+                            sched.tasks[cur].ctx.rsp = frame.user_rsp;
+                            if !sched.tasks[cur].proc.try_claim_exit_drain() {
+                                sched.tasks[cur].io_wait_deadline_ns = None;
+                                sched.tasks[cur].state = SchedProcState::Exited(134);
+                                sched.note_has_exited_tasks();
+                                return sched.switch_to_next_ready_or_park_cpu(cur);
+                            }
+                            let pid = sched.tasks[cur].proc.pid;
+                            let comm_s = sched.tasks[cur].proc.comm.lock().clone();
+                            rxnu_hal::kprintln!(
+                                "[pid {}: {}] intercepted non-PID-1 daemon SYS_REBOOT(RB_PANIC howto=0x{:x}) -> terminating caller process",
+                                pid,
+                                comm_s,
+                                howto
+                            );
+                            Some(pid)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                };
+                if let Some(pid) = drain_pid_opt {
+                    ap_preempt::drain_sibling_threads_with_code(pid, 134);
+                    let mut g = GLOBAL_PREEMPT_SCHED.lock();
+                    let Some(sched) = g.as_mut() else {
+                        return SyscallAction::ExitRing3Session(134);
+                    };
+                    return sched.terminate_current_entry_with_drain(134, true, true);
                 }
             }
         }

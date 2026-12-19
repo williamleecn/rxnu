@@ -128,6 +128,13 @@ pub(super) fn handle_preempt_wait_syscall(num: u32, frame: &SyscallFrame) -> Sys
             }
             if let Some(sched) = g.as_mut() {
                 let cur = sched.active_idx();
+                if matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) || sched.tasks[cur].proc.is_exiting() {
+                    if !matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+                        sched.tasks[cur].state = SchedProcState::Exited(0);
+                        sched.note_has_exited_tasks();
+                    }
+                    return sched.switch_to_next_ready_or_park_cpu(cur);
+                }
                 if ap_preempt::is_ap_preempt_session_active() || sched.has_other_active_or_timed_peers(cur) {
                     sched.tasks[cur].ctx = saved;
                     sched.tasks[cur].state = SchedProcState::BlockedWait4 {

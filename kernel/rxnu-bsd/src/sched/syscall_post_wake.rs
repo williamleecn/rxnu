@@ -291,6 +291,13 @@ pub(super) fn dispatch_and_post_process_syscall(
                         sched.stats.bsd_syscalls += local.bsd_syscalls;
                         let cur = sched.active_idx();
                         sched.tasks[cur].io_wait_deadline_ns = None;
+                        if matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) || sched.tasks[cur].proc.is_exiting() {
+                            if !matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+                                sched.tasks[cur].state = SchedProcState::Exited(0);
+                                sched.note_has_exited_tasks();
+                            }
+                            return sched.switch_to_next_ready_or_park_cpu(cur);
+                        }
                         sched.tasks[cur].ctx = saved;
                         let still_pend = proc.workloop_kqueues.lock().get(&wl_id)
                             .map_or(false, |kq| !kq.try_consume_workloop_sync_wake(waiter_ident));
@@ -340,6 +347,13 @@ pub(super) fn dispatch_and_post_process_syscall(
         sched.stats.spawned_children += local.spawned_children;
         let cur = sched.active_idx();
         sched.tasks[cur].io_wait_deadline_ns = None;
+        if matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) || sched.tasks[cur].proc.is_exiting() {
+            if !matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+                sched.tasks[cur].state = SchedProcState::Exited(0);
+                sched.note_has_exited_tasks();
+            }
+            return sched.switch_to_next_ready_or_park_cpu(cur);
+        }
         if let Some(saved_ctx) = self_suspended_ctx {
             if proc.task.is_task_or_thread_suspended(cur_tid) {
                 sched.tasks[cur].ctx = saved_ctx;

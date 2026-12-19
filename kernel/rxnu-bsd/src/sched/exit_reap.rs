@@ -176,6 +176,24 @@ impl SchedulerInner {
         raw_exit_or_neg_sig: i32,
         terminate_whole_proc: bool,
     ) {
+        self.record_task_exit_bookkeeping_with_drain(cur, raw_exit_or_neg_sig, terminate_whole_proc, false);
+    }
+
+    pub(crate) fn record_task_exit_bookkeeping_with_drain(
+        &mut self,
+        cur: usize,
+        raw_exit_or_neg_sig: i32,
+        terminate_whole_proc: bool,
+        owns_drain: bool,
+    ) {
+        if terminate_whole_proc && !self.tasks[cur].proc.try_commit_exit_bookkeeping(owns_drain) {
+            self.tasks[cur].io_wait_deadline_ns = None;
+            if !matches!(self.tasks[cur].state, SchedProcState::Exited(_)) {
+                self.tasks[cur].state = SchedProcState::Exited(raw_exit_or_neg_sig);
+            }
+            self.note_has_exited_tasks();
+            return;
+        }
         if self.tasks[cur].is_main_thread || terminate_whole_proc {
             ap_preempt::record_last_main_exit_code(raw_exit_or_neg_sig as i64);
         }
@@ -207,7 +225,7 @@ impl SchedulerInner {
         if terminate_whole_proc {
             smp_preempt::note_proc_classify_dirty();
             for t in &mut self.tasks {
-                if t.proc.pid == pid && !matches!(t.state, SchedProcState::Exited(_)) {
+                if t.proc.pid == pid {
                     if t.tid != cur_tid {
                         self.workq_pool.remove(&t.tid);
                         crate::psynch::global_psynch_detach_thread(t.tid, None, true);
@@ -299,8 +317,17 @@ impl SchedulerInner {
         raw_exit_or_neg_sig: i32,
         terminate_whole_proc: bool,
     ) -> SyscallAction {
+        self.terminate_current_entry_with_drain(raw_exit_or_neg_sig, terminate_whole_proc, false)
+    }
+
+    pub(crate) fn terminate_current_entry_with_drain(
+        &mut self,
+        raw_exit_or_neg_sig: i32,
+        terminate_whole_proc: bool,
+        owns_drain: bool,
+    ) -> SyscallAction {
         let cur = self.active_idx();
-        self.record_task_exit_bookkeeping(cur, raw_exit_or_neg_sig, terminate_whole_proc);
+        self.record_task_exit_bookkeeping_with_drain(cur, raw_exit_or_neg_sig, terminate_whole_proc, owns_drain);
         if ap_preempt::is_ap_preempt_session_active() {
             return self.switch_to_next_ready_or_park_cpu(cur);
         }

@@ -159,6 +159,7 @@ impl BsdProcess {
             umask: AtomicU16::new(self.current_umask()),
             sandbox_active: AtomicBool::new(false),
             sandbox: IrqSpinLock::new(crate::sandbox::SandboxProcessState::default()),
+            exit_phase: AtomicU8::new(0),
         });
         crate::sandbox::inherit_sandbox_to_child(self, &child);
         Ok(child)

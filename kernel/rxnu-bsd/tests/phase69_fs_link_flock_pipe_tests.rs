@@ -327,4 +327,13 @@ fn p69_mkfifo_valid_and_bad_ptr_efault() {
     let st_mode = u16::from_le_bytes([st_buf[4], st_buf[5]]);
     assert_eq!(st_mode & 0o170000, 0o010000);
     assert_eq!(env.ok(SYS_UNLINK, path, 0, 0), 0);
+    assert!(!env.proc.is_exiting());
+    assert!(env.proc.try_claim_exit_drain());
+    assert!(env.proc.is_exiting());
+    assert!(!env.proc.try_claim_exit_drain());
+    assert!(!env.proc.try_commit_exit_bookkeeping(false));
+    let child = env.proc.fork_cow_child(6999).unwrap();
+    assert!(!child.is_exiting());
+    assert!(env.proc.try_commit_exit_bookkeeping(true));
+    assert!(!env.proc.try_commit_exit_bookkeeping(true));
 }

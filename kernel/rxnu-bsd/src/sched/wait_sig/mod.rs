@@ -261,7 +261,14 @@ pub(super) fn preempt_user_exception_bridge(
     if cur >= sched.tasks.len() {
         return UserExceptionAction::Unhandled;
     }
-    if matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+    if matches!(sched.tasks[cur].state, SchedProcState::Exited(_))
+        || sched.tasks[cur].proc.is_exiting()
+    {
+        sched.tasks[cur].io_wait_deadline_ns = None;
+        if !matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+            sched.tasks[cur].state = SchedProcState::Exited(0);
+            sched.note_has_exited_tasks();
+        }
         return match sched.switch_to_next_ready_or_park_cpu(cur) {
             SyscallAction::SwitchToRing3Context(next_ctx) => UserExceptionAction::SwitchTo(next_ctx),
             SyscallAction::ExitRing3Session(rc) => UserExceptionAction::ExitSession(rc),

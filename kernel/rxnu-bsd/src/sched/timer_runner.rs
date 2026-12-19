@@ -38,7 +38,14 @@ impl SchedulerInner {
         }
 
         let cur = self.active_idx();
-        if matches!(self.tasks[cur].state, SchedProcState::Exited(_)) {
+        if matches!(self.tasks[cur].state, SchedProcState::Exited(_))
+            || self.tasks[cur].proc.is_exiting()
+        {
+            self.tasks[cur].io_wait_deadline_ns = None;
+            if !matches!(self.tasks[cur].state, SchedProcState::Exited(_)) {
+                self.tasks[cur].state = SchedProcState::Exited(0);
+                self.note_has_exited_tasks();
+            }
             if let Some(next_idx) = self.next_ready_after(cur) {
                 let dec = self.activate_ready_task_with_signals(next_idx, cur);
                 self.notify_idle_aps_if_ready();

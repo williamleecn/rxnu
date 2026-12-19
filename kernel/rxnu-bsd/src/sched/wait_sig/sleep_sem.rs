@@ -63,6 +63,16 @@ pub(crate) fn handle_nanosleep_or_semwait_syscall(
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
         if let Some(sched) = g.as_mut() {
             let cur = sched.active_idx();
+            if matches!(sched.tasks[cur].state, SchedProcState::Exited(_))
+                || sched.tasks[cur].proc.is_exiting()
+            {
+                sched.tasks[cur].io_wait_deadline_ns = None;
+                if !matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+                    sched.tasks[cur].state = SchedProcState::Exited(0);
+                    sched.note_has_exited_tasks();
+                }
+                return sched.switch_to_next_ready_or_park_cpu(cur);
+            }
             if ap_preempt::is_ap_preempt_session_active() {
                 sched.tasks[cur].ctx = saved;
                 sched.tasks[cur].sleep_is_post_syscall = true;
@@ -115,6 +125,16 @@ pub(crate) fn suspend_or_short_spin_restart(
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
         if let Some(sched) = g.as_mut() {
             let cur = sched.active_idx();
+            if matches!(sched.tasks[cur].state, SchedProcState::Exited(_))
+                || sched.tasks[cur].proc.is_exiting()
+            {
+                sched.tasks[cur].io_wait_deadline_ns = None;
+                if !matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+                    sched.tasks[cur].state = SchedProcState::Exited(0);
+                    sched.note_has_exited_tasks();
+                }
+                return sched.switch_to_next_ready_or_park_cpu(cur);
+            }
             if ap_preempt::is_ap_preempt_session_active() {
                 sched.tasks[cur].ctx = restart_ctx;
                 sched.tasks[cur].sleep_is_post_syscall = false;
@@ -296,6 +316,16 @@ pub(crate) fn try_block_task_or_restore(
     blocked_state: SchedProcState,
     has_deadline: bool,
 ) -> Option<SyscallAction> {
+    if matches!(sched.tasks[cur].state, SchedProcState::Exited(_))
+        || sched.tasks[cur].proc.is_exiting()
+    {
+        sched.tasks[cur].io_wait_deadline_ns = None;
+        if !matches!(sched.tasks[cur].state, SchedProcState::Exited(_)) {
+            sched.tasks[cur].state = SchedProcState::Exited(0);
+            sched.note_has_exited_tasks();
+        }
+        return Some(sched.switch_to_next_ready_or_park_cpu(cur));
+    }
     if ap_preempt::is_ap_preempt_session_active()
         && (has_deadline || sched.has_other_active_or_timed_peers(cur))
     {

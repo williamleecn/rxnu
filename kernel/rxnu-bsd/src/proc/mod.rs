@@ -27,7 +27,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::{IpcPort, KernelObject, PortName};
@@ -108,6 +108,7 @@ pub struct BsdProcess {
     pub umask: AtomicU16,
     pub sandbox_active: AtomicBool,
     pub sandbox: IrqSpinLock<crate::sandbox::SandboxProcessState>,
+    pub exit_phase: AtomicU8,
 }
 
 impl BsdProcess {
@@ -218,6 +219,7 @@ impl BsdProcess {
             umask: AtomicU16::new(0o022),
             sandbox_active: AtomicBool::new(false),
             sandbox: IrqSpinLock::new(crate::sandbox::SandboxProcessState::default()),
+            exit_phase: AtomicU8::new(0),
         })
     }
 
@@ -239,6 +241,26 @@ impl BsdProcess {
     #[inline]
     pub fn set_sandboxed(&self, active: bool) {
         self.sandbox_active.store(active, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_exiting(&self) -> bool {
+        self.exit_phase.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub fn try_claim_exit_drain(&self) -> bool {
+        self.exit_phase
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    #[inline]
+    pub fn try_commit_exit_bookkeeping(&self, owns_drain: bool) -> bool {
+        let expected = if owns_drain { 1 } else { 0 };
+        self.exit_phase
+            .compare_exchange(expected, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     pub fn spawn_new(pid: u32, uid: u32, vfs: Arc<RamFs>, use_hardware_pmap: bool) -> Arc<Self> {

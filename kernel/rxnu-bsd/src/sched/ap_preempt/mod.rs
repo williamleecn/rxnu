@@ -158,6 +158,10 @@ pub fn any_other_cpu_running_pid(caller_cpu: usize, pid: u32) -> bool {
 /// Marks all sibling threads of `pid` (`i != cur`) as `Exited(0)` and waits briefly outside
 /// `GLOBAL_PREEMPT_SCHED` for any remote core executing a sibling thread to vacate `pid`'s `CR3`.
 pub fn drain_sibling_threads_before_exec(pid: u32) {
+    drain_sibling_threads_with_code(pid, 0);
+}
+
+pub fn drain_sibling_threads_with_code(pid: u32, exit_code: i32) {
     let caller_cpu = current_cpu_slot();
     {
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
@@ -168,7 +172,8 @@ pub fn drain_sibling_threads_before_exec(pid: u32) {
             let mut marked_any = false;
             for (i, t) in sched.tasks.iter_mut().enumerate() {
                 if i != cur && t.proc.pid == pid {
-                    t.state = SchedProcState::Exited(0);
+                    t.io_wait_deadline_ns = None;
+                    t.state = SchedProcState::Exited(exit_code);
                     marked_any = true;
                 }
             }
