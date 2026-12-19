@@ -4,6 +4,19 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LXIX (`v68.0.0` GA, Milestones `M341–M345`) — 68th Major Release & `108/108` Darwin 25 CLI Landmark: 46-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 108/108 Darwin 25 CLIs & `< 400`-Line Modularity
+
+- **`M341` — Darwin 25 BSD Kernel & Input Method Hardening**:
+  - Extended kernel syscall/IPC coverage and input-method runtime compatibility for `SCIM.app` and `TCIM.app`.
+- **`M342` — Darwin 25 `CTL_KERN` Runtime & Scheduler Introspection Expansion**:
+  - Expanded Phase LXIX sysctl introspection nodes supporting `46`-stage Tahoe desktop telemetry.
+- **`M343` — Tahoe `46`-Stage Complete Aqua Desktop Suite (`Stage 44` `SCIM.app`, `Stage 45` `TCIM.app`, `Stage 46` `Terminal.app`)**:
+  - Extended `verify_macos26_gui.py --stages 46` with `SCIM.app` and `TCIM.app` under `/System/Library/Input Methods`, driving `WindowServer` (`CompositorSW`, `gui/0`) through `Terminal.app`.
+- **`M344` — Universal `< 400`-Line (`<= 399` Lines) Modularity & Hygiene Gate**:
+  - Maintained `<= 399` lines across all workspace Rust source files and `scripts/**/*.py` (`2,016/2,016` host tests; `0-ctl` `rxnu-kernel` `9,014,872` B, SHA-256 `9c972aab5658dccc262f03d12412a189102d259812fb3b26d97f441c269bfa63`).
+- **`M345` — Darwin 25 `108/108` Native + Toolchain CLI Landmark (`#103..#108`) & `v68.0.0` GA**:
+  - Added CLI workloads `#103..#108`: `fs_link_flock_pipe_p69`, `sysctl_kern_p69`, `uuencode_uudecode_vis_unvis_p69`, `csplit_look_getopt_mkfifo_p69`, `cjk_inputmethod_dlopen_p69`, `phase69_v68_lt400_tahoe_108cli_audit`.
+
 ## Phase LXVIII (`v67.0.0` GA, Milestones `M336–M340`) — 67th Major Release & Historic `102/102` Darwin 25 CLI Landmark: 44-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 102/102 Darwin 25 CLIs & `< 400`-Line Modularity
 
 - **`M336` — Darwin 25 BSD Memory Protection, File Truncation, Umask, Time & Socket Hardening (`mem_fs_sock_p68.rs`)**:
