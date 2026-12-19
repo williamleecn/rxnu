@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 84-CLI Matrix & Terminal Proof Builders.
+"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 90-CLI Matrix & Terminal Proof Builders.
 
-Encapsulates the 84-tool Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` developer workload commands
-(`PROFILING_84_SPECS`, preserving `78/72/66/60/54/48/42/35/25/20/14/8/0` profiles), dual-stack IPv4 `127.0.0.1:18080` +
+Encapsulates the 90-tool Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` developer workload commands
+(`PROFILING_90_SPECS`, preserving `84/78/72/66/60/54/48/42/35/25/20/14/8/0` profiles), dual-stack IPv4 `127.0.0.1:18080` +
 IPv6 `[::1]:18086` loopback HTTP gates, Multi-Core `GOMAXPROCS=2` Go async `SIGURG` preemption workload,
 `1536`-byte Base64 helpers, and backward-compatible re-exports from `macos26_gui_shims.py`.
 """
@@ -73,6 +73,11 @@ from macos26_gui_p65_workloads import (  # noqa: E402,F401
     P65_DARWIN25_CLI_SENTINELS, P65_VERIFIED_KEYS, PATHCONF_SEEKHOLE_VFSCONF_P65_CMD,
     PHASE65_V64_LT400_TAHOE_84CLI_AUDIT_CMD, PROC_WQ_FDGUARD_KERN_COUNTS_P65_CMD,
     PROFILING_P65_6_SPECS,
+)
+from macos26_gui_p66_workloads import (  # noqa: E402,F401
+    CFNETWORK_SCNETWORK_FRAMEWORK_P66_CMD, CMP_UNIQ_TEE_HEAD_TAIL_P66_CMD, CUT_TR_WC_PIPELINE_P66_CMD,
+    P66_DARWIN25_CLI_SENTINELS, P66_VERIFIED_KEYS, PHASE66_V65_LT400_TAHOE_90CLI_AUDIT_CMD,
+    PROFILING_P66_6_SPECS, RLIMIT_RUSAGE_PRIO_P66_CMD, SYSCTL_VM_SWAP_LOADAVG_P66_CMD,
 )
 
 EXPECTED_PRODUCT_VERSION, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE = "26.7.3", "25G342", "25.6.0"
@@ -245,6 +250,7 @@ PROFILING_66_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_60_SPECS, *PROFILI
 PROFILING_72_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_66_SPECS, *PROFILING_P63_6_SPECS)
 PROFILING_78_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_72_SPECS, *PROFILING_P64_6_SPECS)
 PROFILING_84_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_78_SPECS, *PROFILING_P65_6_SPECS)
+PROFILING_90_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_84_SPECS, *PROFILING_P66_6_SPECS)
 PROFILING_14_SPECS, PROFILING_8_SPECS = PROFILING_20_SPECS[:14], PROFILING_20_SPECS[:8]
 
 
@@ -267,14 +273,14 @@ def b64_printf_stream_cmd(b64: str, width: int = 384) -> str:
 def resolve_cli_specs(cli_count: int) -> tuple[tuple[str, str], ...]:
     if cli_count <= 0:
         return ()
-    if cli_count >= 84:
-        return PROFILING_84_SPECS
+    if cli_count >= 90:
+        return PROFILING_90_SPECS
     return {
         8: PROFILING_8_SPECS, 14: PROFILING_14_SPECS, 20: PROFILING_20_SPECS,
         25: PROFILING_25_SPECS, 35: PROFILING_35_SPECS, 42: PROFILING_42_SPECS,
         48: PROFILING_48_SPECS, 54: PROFILING_54_SPECS, 60: PROFILING_60_SPECS,
-        66: PROFILING_66_SPECS, 72: PROFILING_72_SPECS, 78: PROFILING_78_SPECS,
-    }.get(cli_count, PROFILING_84_SPECS if cli_count > 78 else PROFILING_78_SPECS)
+        66: PROFILING_66_SPECS, 72: PROFILING_72_SPECS, 78: PROFILING_78_SPECS, 84: PROFILING_84_SPECS,
+    }.get(cli_count, PROFILING_90_SPECS if cli_count > 84 else PROFILING_84_SPECS)
 
 
 def build_terminal_zsh_script_cmd(cli_count: int) -> str:

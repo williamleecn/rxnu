@@ -7,6 +7,7 @@
 //! `CTL_USER`/`USER_CS_PATH`, `net.inet.{tcp,udp,raw}.pcblist_n`, & Phase LXV `kern.*` `[1, 300..=306]`).
 
 mod darwin_ident;
+mod hw_vm_introspect_p66;
 mod kern_introspect_p65;
 mod net_hw_io;
 
@@ -327,6 +328,7 @@ pub(super) fn evaluate_sysctl_mib(
             true,
         )),
         (1, leaf @ 300..=306) => kern_introspect_p65::try_evaluate_kern_p65(proc, leaf),
+        (1, leaf @ 307..=312) => hw_vm_introspect_p66::try_evaluate_kern_p66(proc, leaf),
         (3, 0) if mib == [3, 0, 5] => Ok((proc.vfs.encode_vfsidlist_bytes(), false)),
         _ => net_hw_io::evaluate_non_kern_sysctl_mib(proc, mib, is_native),
     }

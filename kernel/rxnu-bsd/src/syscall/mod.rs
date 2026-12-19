@@ -72,6 +72,7 @@ mod launchd_bsd;
 mod mach_traps;
 mod net_ioctl;
 mod net_kq;
+pub mod rlimit_rusage_p66;
 mod select_poll_p65;
 mod spawn;
 mod sysctl;

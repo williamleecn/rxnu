@@ -4,6 +4,19 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LXVI (`v65.0.0` GA, Milestones `M326–M330`) — 65th Major Release: 40-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 90/90 Darwin 25 CLIs & `< 400`-Line Modularity
+
+- **`M326` — Darwin 25 Resource Limit, Priority & Exited-Child Rusage Hardening (`rlimit_rusage_p66.rs`)**:
+  - Implemented dynamic `SYS_GETDTABLESIZE (89)` tracking `RLIMIT_NOFILE`, POSIX/Darwin `SYS_SETPRIORITY (96)` / `SYS_GETPRIORITY (100)` bounds & privilege enforcement, and 144-byte `SYS_GETRUSAGE (117)` `RUSAGE_CHILDREN` exited-child aggregation under `#![forbid(unsafe_code)]`.
+- **`M327` — Darwin 25 `CTL_KERN` `[1, 307..=312]` AIO/Buffer/Lock Sysctls & Shared `vm.loadavg`/`vm.swapusage` Encoders (`hw_vm_introspect_p66.rs`)**:
+  - Added `kern.aiomax=512`, `kern.aioprocmax=128`, `kern.aiothreads=4`, `kern.maxnbuf=16384`, `kern.nbuf=4096`, and `kern.maxlocksperuid=256`, plus unified 24-byte `vm.loadavg` and 32-byte `vm.swapusage` MIB/name encoders.
+- **`M328` — Tahoe `40`-Stage Complete Aqua Desktop Suite (`Stage 38` `KeyboardAccessAgent.app`, `Stage 39` `BackgroundTaskManagementAgent.app`, `Stage 40` `Terminal.app`)**:
+  - Extended `verify_macos26_gui.py --stages 40` (`3383.89s`, `crashes=0`, `pbs_exit1=0`, `4,098` dirty flushes, `16,328,591,344` B saved) with `KeyboardAccessAgent.app` (`com.apple.KeyboardAccessAgent`, mode `18`, `AppKit` `dlopen` + `atexit` run loop) and `BackgroundTaskManagementAgent.app` (`com.apple.backgroundtaskmanagement.agent`, mode `19`), driving `WindowServer` (`CompositorSW`, `gui/0`) through `Terminal.app` with `100.0%` dual-head GOP/VirtIO-GPU parity.
+- **`M329` — Universal `< 400`-Line (`<= 399` Lines) Modularity & Hygiene Gate**:
+  - Maintained `<= 399` lines across all `1,755` non-`userspace` Rust files, `253` `userspace/` Rust files, and `70` `scripts/**/*.py` modules (`1,919` host tests; `0-ctl` `rxnu-kernel` `8,981,080` B, SHA-256 `ae8858da5f0fb6d60254fdd27b1703cabeef1ac349d7334d27ab52fe7e3613df`).
+- **`M330` — Darwin 25 `90/90` Native + Toolchain CLI Matrix (`#85..#90`) & `v65.0.0` GA**:
+  - Added CLI workloads `#85..#90`: `rlimit_rusage_prio_p66`, `sysctl_vm_swap_loadavg_p66`, `cut_tr_wc_pipeline_p66`, `cmp_uniq_tee_head_tail_p66`, `cfnetwork_scnetwork_framework_p66`, `phase66_v65_lt400_tahoe_90cli_audit`.
+
 ## Phase LXV (`v64.0.0` GA, Milestones `M321–M325`) — 64th Major Release: 38-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 84/84 Darwin 25 CLIs & Universal `< 400`-Line Rust/Python Modularity
 
 - **`M321` — Darwin 25 `pathconf`/`fpathconf`, `FIOSEEKHOLE`/`FIOSEEKDATA` Sparse Hole Controls & `vfs.generic.maxtypenum`/`nspace` Sysctls**:

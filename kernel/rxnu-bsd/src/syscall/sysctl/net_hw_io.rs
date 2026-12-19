@@ -18,20 +18,8 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
     is_native: bool,
 ) -> BsdResult<(Vec<u8>, bool)> {
     match (mib[0], mib[1]) {
-        (2, 2) => {
-            let mut la = [0u8; 24];
-            la[0..4].copy_from_slice(&450u32.to_le_bytes());
-            la[4..8].copy_from_slice(&368u32.to_le_bytes());
-            la[8..12].copy_from_slice(&307u32.to_le_bytes());
-            la[16..24].copy_from_slice(&2048u64.to_le_bytes());
-            Ok((la.to_vec(), false))
-        }
-        (2, 5) => {
-            let mut sw = [0u8; 32];
-            sw[24..28].copy_from_slice(&4096u32.to_le_bytes());
-            sw[28..32].copy_from_slice(&1u32.to_le_bytes());
-            Ok((sw.to_vec(), false))
-        }
+        (2, 2) => Ok((super::hw_vm_introspect_p66::encode_vm_loadavg(), false)),
+        (2, 5) => Ok((super::hw_vm_introspect_p66::encode_vm_swapusage(), false)),
         (3, 1) => Ok((proc.vfs.format_df_table(), false)),
         (4, 2) => {
             let proto = mib.get(2).copied().unwrap_or(0);

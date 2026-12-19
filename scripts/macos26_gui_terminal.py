@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 84-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
+"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 90-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
 
-Extracted for Phase LXV (`M325`, `< 400` lines):
+Extracted for Phase LXVI (`M328`, `< 400` lines):
   - Re-exports `read_guest_file_lossless_b64`, `_extract_cli_snippet_block`, `parse_vgpu_summary_counters`,
     and `_parse_terminal_proof` from `macos26_gui_terminal_io.py`.
   - `run_stage_terminal`: Launches `Terminal.app`, types `/bin/zsh GUEST_PROOF_SCRIPT`, verifies
-    `84/78/72/66/60/54/48/42/35/25/20/14/8/0` Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` CLIs,
-    IPv4 & IPv6 loopback HTTP, `GOMAXPROCS=2` preemption, APFS RAM-disk `df`/mount, Phases LIX..LXV
-    `#43..#84` Darwin 25 workloads, `kern.virtio_gpu_summary`, `--device both`, & `Cmd+Q` `0`.
+    `90/84/78/72/66/60/54/48/42/35/25/20/14/8/0` Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` CLIs,
+    IPv4 & IPv6 loopback HTTP, `GOMAXPROCS=2` preemption, APFS RAM-disk `df`/mount, Phases LIX..LXVI
+    `#43..#90` Darwin 25 workloads, `kern.virtio_gpu_summary`, `--device both`, & `Cmd+Q` `0`.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from macos26_gui_p62_workloads import P62_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p63_workloads import P63_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p64_workloads import P64_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p65_workloads import P65_DARWIN25_CLI_SENTINELS  # noqa: E402
+from macos26_gui_p66_workloads import P66_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_terminal_io import (  # noqa: E402,F401
     B64_CHUNK_BYTES, B64_MAX_SNIPPET_CHUNKS, _extract_cli_snippet_block,
     _parse_terminal_proof, parse_vgpu_summary_counters, read_guest_file_lossless_b64,
@@ -68,7 +69,7 @@ __all__ = [
     "P58_DARWIN25_CLI_SENTINELS", "P59_DARWIN25_CLI_SENTINELS",
     "P60_DARWIN25_CLI_SENTINELS", "P61_DARWIN25_CLI_SENTINELS",
     "P62_DARWIN25_CLI_SENTINELS", "P63_DARWIN25_CLI_SENTINELS",
-    "P64_DARWIN25_CLI_SENTINELS", "P65_DARWIN25_CLI_SENTINELS",
+    "P64_DARWIN25_CLI_SENTINELS", "P65_DARWIN25_CLI_SENTINELS", "P66_DARWIN25_CLI_SENTINELS",
     "_extract_cli_snippet_block", "_parse_terminal_proof",
     "build_terminal_zsh_script_cmd", "parse_hid_event_count",
     "parse_vgpu_summary_counters", "read_guest_file_lossless_b64", "run_stage_terminal",
@@ -311,6 +312,7 @@ def run_stage_terminal(
             (72, "profiling_72_verified", 66, 72, P63_DARWIN25_CLI_SENTINELS, "p63_workloads"),
             (78, "profiling_78_verified", 72, 78, P64_DARWIN25_CLI_SENTINELS, "p64_workloads"),
             (84, "profiling_84_verified", 78, 84, P65_DARWIN25_CLI_SENTINELS, "p65_workloads"),
+            (90, "profiling_90_verified", 84, 90, P66_DARWIN25_CLI_SENTINELS, "p66_workloads"),
         ):
             if len(expected_keys) >= min_n:
                 rec[prof_flag] = True

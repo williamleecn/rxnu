@@ -276,6 +276,14 @@ def quit_app_and_verify_springboard(
                         qmp_send_key_chord(qmp, "ret", hold_ms=85, inter_delay_ms=80)
                 if wait_exit_batched(14 if ctx.is_tcg else 8, 0.7 if ctx.is_tcg else 0.35, f"{slug}_q2"):
                     exited, quit_method = True, "cmd_q_retry"
+            if not exited:
+                qmp_move_and_click(ctx.qmp_sock, 480, 320, click=True, move_lead_s=click_lead_s, hold_s=click_hold_s)
+                time.sleep(0.95 if ctx.is_tcg else 0.4)
+                with QmpClient(ctx.qmp_sock, timeout_sec=10.0) as qmp:
+                    qmp_key_event(qmp, "meta_l", False)
+                    qmp_send_key_chord(qmp, "q", modifiers=("meta_l",), hold_ms=105, inter_delay_ms=85)
+                if wait_exit_batched(16 if ctx.is_tcg else 8, 0.7 if ctx.is_tcg else 0.35, f"{slug}_q3_cmdq"):
+                    exited, quit_method = True, "cmd_q_retry"
 
     if not exited and not require_clean_cmd_q:
         ctx.allowed_sigterm_pids.add(app_pid)

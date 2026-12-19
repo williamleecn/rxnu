@@ -74,14 +74,14 @@ impl XnuSyscallRouter {
             SYS_UMASK_EXTENDED => {
                 proc.vfs.phase21.kauth_acl_ext.handle_sys_umask_extended(proc, frame)
             }
-            SYS_GETDTABLESIZE => Ok(1024),
+            SYS_GETDTABLESIZE => super::rlimit_rusage_p66::handle_sys_getdtablesize_p66(proc),
             SYS_SETPRIORITY => {
                 let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
-                crate::sched::ulock_turnstile::handle_sys_setpriority(proc, tid, frame)
+                super::rlimit_rusage_p66::handle_sys_setpriority_p66(proc, tid, frame)
             }
             SYS_GETPRIORITY => {
                 let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
-                crate::sched::ulock_turnstile::handle_sys_getpriority(proc, tid, frame)
+                super::rlimit_rusage_p66::handle_sys_getpriority_p66(proc, tid, frame)
             }
             SYS_GETPGRP => Ok(proc.pgid.load(Ordering::Acquire) as i64),
             SYS_GETPGID => {
@@ -135,10 +135,10 @@ impl XnuSyscallRouter {
             SYS_ISSETUGID => proc.vfs.phase24.thread_cred_ugid.handle_sys_issetugid(proc, frame),
 
             SYS_GETRLIMIT => {
-                crate::rlimit_ledger::evaluate_sys_getrlimit(proc, frame.arg0_rdi as u32, frame.arg1_rsi)
+                super::rlimit_rusage_p66::handle_sys_getrlimit_p66(proc, frame.arg0_rdi as u32, frame.arg1_rsi)
             }
             SYS_SETRLIMIT => {
-                crate::rlimit_ledger::evaluate_sys_setrlimit(proc, frame.arg0_rdi as u32, frame.arg1_rsi)
+                super::rlimit_rusage_p66::handle_sys_setrlimit_p66(proc, frame.arg0_rdi as u32, frame.arg1_rsi)
             }
             SYS_PROC_RLIMIT_CONTROL => {
                 proc.vfs.sys_override.handle_sys_proc_rlimit_control(proc, frame)
@@ -149,7 +149,7 @@ impl XnuSyscallRouter {
                 .pid_freeze_uexc
                 .handle_sys_register_uexc_handler(proc, frame),
             SYS_GETRUSAGE => {
-                crate::rlimit_ledger::evaluate_sys_getrusage(proc, frame.arg0_rdi as i32, frame.arg1_rsi)
+                super::rlimit_rusage_p66::handle_sys_getrusage_p66(proc, frame.arg0_rdi as i32, frame.arg1_rsi)
             }
 
             SYS_SETITIMER | SYS_GETITIMER => {
