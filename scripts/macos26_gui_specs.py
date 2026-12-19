@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Declarative macOS 26.7.3 Tahoe (`25G342`) Stage Specs, Coordinates, Mach-O Paths & Viewport Metrics.
 
-Extracted from `macos26_gui_apps.py` for `< 600`-line modularity (`Phase LXI`), providing:
+Extracted from `macos26_gui_apps.py` for `< 550`-line modularity (`Phase LXII`), providing:
   - `Recovery Springboard` & Aqua menu bar coordinates + `detect_springboard_panel_dy` (`-93 px` recentering).
-  - Canonical unmodified Apple Mach-O paths across RecoveryOS, CDIS, CoreServices, and PrivateFrameworks.
+  - Canonical unmodified Apple Mach-O paths across RecoveryOS, CDIS, CoreServices, ATS, and PrivateFrameworks.
   - `TahoeStageSpec` dataclass (including optional `mach_services`) and declarative specs for Stages 4..19.
   - `WebKit2` `ShareableBitmap` HTML5 viewport ink/color metrics (`measure_webview_viewport_metrics`).
 """
@@ -68,6 +68,11 @@ ACCESSIBILITY_VISUALS_AGENT_MACHO = (
 )
 DISKIMAGE_MOUNTER_MACHO = "/System/Library/CoreServices/DiskImageMounter.app/Contents/MacOS/DiskImageMounter"
 TEXT_INPUT_SWITCHER_MACHO = "/System/Library/CoreServices/TextInputSwitcher.app/Contents/MacOS/TextInputSwitcher"
+FONT_REGISTRY_UI_AGENT_MACHO = (
+    "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/"
+    "ATS.framework/Versions/A/Support/FontRegistryUIAgent.app/Contents/MacOS/FontRegistryUIAgent"
+)
+NETAUTH_AGENT_MACHO = "/System/Library/CoreServices/NetAuthAgent.app/Contents/MacOS/NetAuthAgent"
 TERMINAL_MACHO = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
 RECOVERY_DIAGNOSE_NVRAM_CMD = "/usr/sbin/nvram __RD_DIAGNOSTIC_UI=1"
 

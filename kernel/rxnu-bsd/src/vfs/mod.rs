@@ -66,6 +66,7 @@ pub mod posix_shm;
 pub mod tty_sshd;
 pub mod attrlist;
 pub mod attrlist_consts;
+pub mod xattr_ext;
 pub mod xattr_firmlink;
 pub mod dir_link_nlink;
 mod types;
@@ -79,6 +80,9 @@ pub use hdix_ramdisk::{
     DYNAMIC_RAMDISK_FIRST_UNIT, MAX_DYNAMIC_RAMDISK_SECTORS_512,
 };
 pub use posix_shm::PosixShmObject;
+pub use xattr_ext::{
+    XATTR_ALL_VALID_OPTIONS, XATTR_MAXNAMELEN, XATTR_NODEFAULT, XATTR_NOSECURITY,
+};
 
 pub use consts::*;
 pub use fd_ext::*;
@@ -360,78 +364,6 @@ impl RamFs {
         Self::seed_phase_dev_nodes(&mut g);
     }
 
-    pub fn allocate_ptmx_master(&self) -> BsdResult<VfsEntry> {
-        let idx = self.next_pty_index.fetch_add(1, Ordering::AcqRel);
-        if idx == 0 {
-            return Ok(VfsEntry::PtyMaster(Arc::clone(&self.default_pty)));
-        }
-        if idx < 64 {
-            let pair = PtyPair::new_with_index(idx);
-            let slave_path = pair.slave_dev_path();
-            self.pty_slots.lock().insert(idx, Arc::clone(&pair));
-            self.files
-                .lock()
-                .insert(slave_path, VfsEntry::PtySlave(Arc::clone(&pair)));
-            return Ok(VfsEntry::PtyMaster(pair));
-        }
-        let recycled = {
-            let mut pool = self.pty_slots.lock();
-            let mut found = None;
-            for slot in 1..64u32 {
-                if let Some(existing) = pool.get(&slot) {
-                    if existing.is_unused() {
-                        existing.reset_for_reuse();
-                        found = Some(Arc::clone(existing));
-                        break;
-                    }
-                } else {
-                    let created = PtyPair::new_with_index(slot);
-                    pool.insert(slot, Arc::clone(&created));
-                    found = Some(created);
-                    break;
-                }
-            }
-            found
-        };
-        if let Some(pair) = recycled {
-            let slave_path = pair.slave_dev_path();
-            self.files
-                .lock()
-                .insert(slave_path, VfsEntry::PtySlave(Arc::clone(&pair)));
-            return Ok(VfsEntry::PtyMaster(pair));
-        }
-        if self.default_pty.is_unused() {
-            self.default_pty.reset_for_reuse();
-            self.files.lock().insert(
-                String::from("/dev/ttys000"),
-                VfsEntry::PtySlave(Arc::clone(&self.default_pty)),
-            );
-            return Ok(VfsEntry::PtyMaster(Arc::clone(&self.default_pty)));
-        }
-        Err(Errno::Enospc)
-    }
-
-    pub fn register_kqueue_watcher(&self, kq: &Arc<KqueueInstance>) {
-        self.register_kqueue_watcher_for_pid(0, kq);
-    }
-
-    pub fn register_kqueue_watcher_for_pid(&self, owner_pid: u32, kq: &Arc<KqueueInstance>) {
-        let mut g = self.proc_kqueues.lock();
-        g.retain(|(_, w)| w.strong_count() > 0);
-        g.push((owner_pid, Arc::downgrade(kq)));
-    }
-
-    pub fn broadcast_proc_kevent(&self, pid: u32, event_fflag: u32, status_or_child_data: i64) {
-        let watchers: Vec<Arc<KqueueInstance>> = {
-            let mut g = self.proc_kqueues.lock();
-            g.retain(|(_, w)| w.strong_count() > 0);
-            g.iter().filter_map(|(_, w)| w.upgrade()).collect()
-        };
-        for kq in watchers {
-            kq.notify_proc_event(pid, event_fflag, status_or_child_data);
-        }
-    }
-
     pub fn fill_random_bytes(&self, dst: &mut [u8]) {
         let _ = &self.rng_state;
         let _ = monotonic_ns();
@@ -539,27 +471,4 @@ impl RamFs {
     pub fn encode_darwin_procargs2(&self, target_pid: u32) -> BsdResult<Vec<u8>> {
         crate::macos_cli_top_ps::encode_kern_procargs2(self, target_pid)
     }
-
-    pub(crate) fn commit_shared_mmap_writeback(
-        &self,
-        path: &str,
-        mode: u16,
-        cache_id: &AtomicU64,
-        buf: &IrqSpinLock<Vec<u8>>,
-    ) {
-        fd_table::rotate_regular_file_cache_id(cache_id);
-        self.ubc.invalidate_file(path);
-        let need_fat = self.match_fat32_mount(path).is_some();
-        let need_apfs = self.has_apfs_rw_target(path);
-        if need_fat || need_apfs {
-            let snap = buf.lock().clone();
-            if need_fat {
-                let _ = self.persist_fat32_file_if_mounted(path, &snap);
-            }
-            if need_apfs {
-                let _ = self.persist_apfs_rw_file_if_mounted(path, mode, &snap);
-            }
-        }
-    }
-
 }

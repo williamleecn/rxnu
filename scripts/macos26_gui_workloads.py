@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 60-CLI Matrix & Terminal Proof Builders.
+"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 66-CLI Matrix & Terminal Proof Builders.
 
-Encapsulates the 60-tool Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` developer workload commands
-(`PROFILING_60_SPECS`, preserving `54/48/42/35/25/20/14/8/0` profiles), dual-stack IPv4 `127.0.0.1:18080` +
+Encapsulates the 66-tool Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` developer workload commands
+(`PROFILING_66_SPECS`, preserving `60/54/48/42/35/25/20/14/8/0` profiles), dual-stack IPv4 `127.0.0.1:18080` +
 IPv6 `[::1]:18086` loopback HTTP gates, Multi-Core `GOMAXPROCS=2` Go async `SIGURG` preemption workload,
 `1536`-byte Base64 helpers, and backward-compatible re-exports from `macos26_gui_shims.py`.
 """
@@ -44,6 +44,12 @@ from macos26_gui_p61_workloads import (  # noqa: E402,F401
     DIAMOND_JUBILEE_TAHOE_AUDIT_CMD, FTS_RM_RF_PROC_IPV6_COALITION_CMD, GNU_MAKE_AR_RANLIB_STRIP_NM_CMD,
     P61_DARWIN25_CLI_SENTINELS, P61_VERIFIED_KEYS, PROFILING_P61_6_SPECS,
     PYTHON315_ARCHIVE_DIGEST_STDLIB_CMD, RADIFF2_RAFIND2_SHASUM_BZIP2_CMD, TMUX_HEADLESS_PTY_SESSION_CMD,
+)
+from macos26_gui_p62_workloads import (  # noqa: E402,F401
+    COMMONCRYPTO_AES_PBKDF2_HMAC_CMD, MACHO_OBJDUMP_SIZE_STRINGS_CXXFILT_CMD,
+    P62_DARWIN25_CLI_SENTINELS, P62_VERIFIED_KEYS, PHASE62_V61_TAHOE_66CLI_AUDIT_CMD,
+    POSIX_AWK_SED_GREP_ICONV_SORT_CMD, PROC_THREAD_TELEMETRY_PTHREADS_CMD,
+    PROFILING_P62_6_SPECS, XATTR_CSOPS_AMFI_DARWIN25_CMD,
 )
 
 EXPECTED_PRODUCT_VERSION, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE = "26.7.3", "25G342", "25.6.0"
@@ -281,6 +287,7 @@ PROFILING_42_SPECS: tuple[tuple[str, str], ...] = (
 PROFILING_48_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_42_SPECS, *PROFILING_P59_6_SPECS)
 PROFILING_54_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_48_SPECS, *PROFILING_P60_6_SPECS)
 PROFILING_60_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_54_SPECS, *PROFILING_P61_6_SPECS)
+PROFILING_66_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_60_SPECS, *PROFILING_P62_6_SPECS)
 PROFILING_14_SPECS, PROFILING_8_SPECS = PROFILING_20_SPECS[:14], PROFILING_20_SPECS[:8]
 
 
@@ -297,13 +304,13 @@ def _pack_script_tgz_b64(arcname: str, text: str) -> str:
 def resolve_cli_specs(cli_count: int) -> tuple[tuple[str, str], ...]:
     if cli_count <= 0:
         return ()
-    if cli_count >= 60:
-        return PROFILING_60_SPECS
+    if cli_count >= 66:
+        return PROFILING_66_SPECS
     return {
         8: PROFILING_8_SPECS, 14: PROFILING_14_SPECS, 20: PROFILING_20_SPECS,
         25: PROFILING_25_SPECS, 35: PROFILING_35_SPECS, 42: PROFILING_42_SPECS,
-        48: PROFILING_48_SPECS, 54: PROFILING_54_SPECS,
-    }.get(cli_count, PROFILING_60_SPECS if cli_count > 54 else PROFILING_54_SPECS)
+        48: PROFILING_48_SPECS, 54: PROFILING_54_SPECS, 60: PROFILING_60_SPECS,
+    }.get(cli_count, PROFILING_66_SPECS if cli_count > 60 else PROFILING_60_SPECS)
 
 
 def build_terminal_zsh_script_cmd(cli_count: int) -> str:

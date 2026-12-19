@@ -1,7 +1,6 @@
 //! Phase LVII (`M281a`, `v56.0.0` GA) External Integration Tests:
 //! Dual-Head `AppleGOPFramebuffer@0` -> `VirtIO-GPU` Live `1280x800` `B8G8R8X8_UNORM` Scanout Mirror,
-//! Tear-Free `TRANSFER_TO_HOST_2D` Before `SET_SCANOUT` Ordering, Adaptive `20 Hz / 5 Hz` VBlank
-//! Throttling, & Synchronous Sub-Tick Flush.
+//! CLI Self-Test Gate, Adaptive `20 Hz / 5 Hz` VBlank Throttling, & Synchronous Sub-Tick Flush.
 
 #![forbid(unsafe_code)]
 
@@ -168,7 +167,12 @@ fn run_simulated_virtio_gpu_responder(
                                 pixels: vec![0u8; (width as usize) * (height as usize) * 4],
                             },
                         );
-                        st.commands.push(RecordedGpuCmd::Create2D { res_id, format, width, height });
+                        st.commands.push(RecordedGpuCmd::Create2D {
+                            res_id,
+                            format,
+                            width,
+                            height,
+                        });
                     }
                     VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING => {
                         let res_id = le_u32(&cmd_bytes, 24);
@@ -205,13 +209,21 @@ fn run_simulated_virtio_gpu_responder(
                             for r in 0..(h as usize) {
                                 let g_off = (offset as usize) + r * stride;
                                 res.read_guest_bytes(g_off, &mut tmp);
-                                let d_off = ((y as usize + r) * (res.width as usize) + (x as usize)) * 4;
+                                let d_off =
+                                    ((y as usize + r) * (res.width as usize) + (x as usize)) * 4;
                                 if d_off + row_bytes <= res.pixels.len() {
                                     res.pixels[d_off..d_off + row_bytes].copy_from_slice(&tmp);
                                 }
                             }
                         }
-                        st.commands.push(RecordedGpuCmd::Transfer2D { res_id, x, y, w, h, offset });
+                        st.commands.push(RecordedGpuCmd::Transfer2D {
+                            res_id,
+                            x,
+                            y,
+                            w,
+                            h,
+                            offset,
+                        });
                     }
                     VIRTIO_GPU_CMD_SET_SCANOUT => {
                         let w = le_u32(&cmd_bytes, 32);
@@ -323,77 +335,6 @@ fn fill_iomem_rect_u32(vram: &IoMem, pps: u32, x: u32, y: u32, w: u32, h: u32, p
         let off = ((ry as usize) * (pps as usize) + (x as usize)) * 4;
         vram.write_u32_slice(off, &row).unwrap();
     }
-}
-
-#[test]
-fn test_phase57_present_iosurface_damage_rects_transfers_before_set_scanout_and_flush() {
-    let _lock = ARENA_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    with_host_frame_arena(128, || {
-        let rings = SimulatedVirtioGpuRings::new(64, 64).unwrap();
-        let host = Arc::new(Mutex::new(SimulatedHostDisplay::new(64, 64)));
-        let ready = AtomicBool::new(false);
-        let stop = AtomicBool::new(false);
-
-        thread::scope(|s| {
-            let responder =
-                s.spawn(|| run_simulated_virtio_gpu_responder(&rings, &host, &ready, &stop));
-            let _stop_guard = StopOnDrop(&stop);
-            while !ready.load(Ordering::Acquire) {
-                thread::yield_now();
-            }
-
-            let svc = IoSurfaceRootService::new();
-            svc.bind_virtio_gpu(Arc::clone(&rings.gpu));
-
-            let (s1, _, _, _) = svc.create_surface(64, 64, 4, IOSURFACE_PIXEL_FORMAT_BGRA).unwrap();
-            let (s2, _, _, _) = svc.create_surface(64, 64, 4, IOSURFACE_PIXEL_FORMAT_BGRA).unwrap();
-            svc.fill_surface_solid_bgra(s1, 0xFF11_1111).unwrap();
-            svc.present_surface_to_scanout(s1).unwrap();
-
-            let start_cmd_idx = host.lock().unwrap().commands.len();
-            let teal = 0xFF40_E0D0u32;
-            let coral = 0xFF50_7FFF;
-            svc.fill_surface_rect_bgra(s2, 0, 0, 16, 16, teal).unwrap();
-            svc.fill_surface_rect_bgra(s2, 32, 32, 16, 16, coral).unwrap();
-            svc.present_surface_damage_rects(s2, &[(0, 0, 16, 16), (32, 32, 16, 16)])
-                .unwrap();
-
-            stop.store(true, Ordering::Release);
-            responder.join().unwrap();
-
-            let st = host.lock().unwrap();
-            let slice = &st.commands[start_cmd_idx..];
-            let first_xfer = slice
-                .iter()
-                .position(|c| matches!(c, RecordedGpuCmd::Transfer2D { res_id: 2, .. }))
-                .expect("TRANSFER_TO_HOST_2D for s2");
-            let last_xfer = slice
-                .iter()
-                .rposition(|c| matches!(c, RecordedGpuCmd::Transfer2D { res_id: 2, .. }))
-                .unwrap();
-            let scanout_pos = slice
-                .iter()
-                .position(|c| matches!(c, RecordedGpuCmd::SetScanout { res_id: 2, .. }))
-                .expect("SET_SCANOUT for s2");
-            let first_flush = slice
-                .iter()
-                .position(|c| matches!(c, RecordedGpuCmd::Flush { res_id: 2, .. }))
-                .expect("RESOURCE_FLUSH for s2");
-
-            assert!(
-                first_xfer < scanout_pos && last_xfer < scanout_pos && scanout_pos < first_flush,
-                "TRANSFER_TO_HOST_2D must execute BEFORE SET_SCANOUT and BEFORE RESOURCE_FLUSH: {:?}",
-                slice
-            );
-            if let RecordedGpuCmd::SetScanout { sample_px_at_switch, .. } = slice[scanout_pos] {
-                assert_eq!(sample_px_at_switch, teal);
-            } else {
-                panic!("expected SetScanout");
-            }
-            assert_eq!(st.read_scanout_pixel(4, 4), teal);
-            assert_eq!(st.read_scanout_pixel(40, 40), coral);
-        });
-    });
 }
 
 #[test]

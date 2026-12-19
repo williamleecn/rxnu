@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Demand-paged `VerifiedCodePageSource`, synthetic `CS_SuperBlob` builders, and `#169/#170 csops`.
+//! Demand-paged `VerifiedCodePageSource`, `MachOCodeSignature` page-hash verifiers,
+//! synthetic `CS_SuperBlob` builders, and Darwin 25 `#169/#170 csops` (`CS_OPS_CLEAR_LV`,
+//! `CS_OPS_VALIDATION_CATEGORY`).
 
 use super::{
     are_all_cs_pages_verified, is_cs_crypto_verify_disabled, is_cs_page_already_verified,
-    mark_cs_page_verified, MachOCodeSignature, CS_VERIFIED_CACHE_ID_TAG,
+    lookup_fat_slice_parent, mark_cs_page_verified, unwrap_fat_source_reusing_caches,
+    MachOCodeSignature, CS_VERIFIED_CACHE_ID_TAG,
 };
 use crate::codesign_consts::*;
 use crate::dylib_cache::read_source_reusing_caches;
@@ -80,6 +83,88 @@ impl FilePageSource for VerifiedCodePageSource {
             p_idx += 1;
         }
         Ok(got)
+    }
+}
+
+impl MachOCodeSignature {
+    /// Verifies a single demand-paged code page (`page_idx`) against its `CS_CodeDirectory` SHA-256 slot!
+    pub fn verify_code_page_bytes(&self, page_idx: usize, page_bytes: &[u8]) -> bool {
+        if is_cs_crypto_verify_disabled() {
+            return true;
+        }
+        let Some(expected) = self.page_sha256_hashes.get(page_idx) else {
+            return true;
+        };
+        let page_start = (page_idx as u64).saturating_mul(self.page_size as u64);
+        if page_start >= self.code_limit {
+            return true;
+        }
+        let valid_len = ((self.code_limit - page_start) as usize).min(page_bytes.len());
+        &Sha256::digest(&page_bytes[..valid_len]) == expected
+    }
+
+    /// Verifies all `0..nCodeSlots` SHA-256 page hashes of `raw_source` up to `code_limit`!
+    pub fn verify_all_source_pages(
+        &self,
+        raw_source: &Arc<dyn FilePageSource>,
+    ) -> BsdResult<usize> {
+        if is_cs_crypto_verify_disabled()
+            || self.page_sha256_hashes.is_empty()
+            || self.page_size == 0
+            || self.page_size > 65536
+        {
+            return Ok(0);
+        }
+        let slice_src = unwrap_fat_source_reusing_caches(raw_source)?;
+        let slice_cid = slice_src.cache_id();
+        let parent = lookup_fat_slice_parent(slice_cid);
+        let mut buf = vec![0u8; self.page_size];
+        let mut verified = 0usize;
+        for idx in 0..self.page_sha256_hashes.len() {
+            let off = (idx * self.page_size) as u64;
+            if off >= self.code_limit {
+                break;
+            }
+            if !is_cs_page_already_verified(slice_cid, &self.cdhash, idx) {
+                let want = ((self.code_limit - off) as usize).min(self.page_size);
+                let got = read_source_reusing_caches(&slice_src, parent, off, &mut buf[..want])
+                    .map_err(Errno::from_kern_return)?;
+                if got != want || !self.verify_code_page_bytes(idx, &buf[..want]) {
+                    return Err(Errno::Ebadexec);
+                }
+                mark_cs_page_verified(slice_cid, &self.cdhash, idx);
+            }
+            verified += 1;
+        }
+        Ok(verified)
+    }
+
+    /// Alias for `verify_all_source_pages`: verifies all `0..nCodeSlots` SHA-256 code pages and records
+    /// them in `GLOBAL_VERIFIED_CS_PAGES` so `VerifiedCodePageSource::cache_id()` unifies with `base_id`.
+    #[inline]
+    pub fn verify_all_code_pages(&self, raw_source: &Arc<dyn FilePageSource>) -> BsdResult<usize> {
+        self.verify_all_source_pages(raw_source)
+    }
+
+    /// Wraps an unwrapped architecture-slice `FilePageSource` with demand-paged `#PF` SHA-256 verification
+    /// (`ubc_cs_page_validate`) whenever `CS_CodeDirectory` carries SHA-256 code-slot hashes!
+    pub fn wrap_verified_source(
+        slice_source: Arc<dyn FilePageSource>,
+        sig: &Self,
+    ) -> Arc<dyn FilePageSource> {
+        if is_cs_crypto_verify_disabled()
+            || sig.page_sha256_hashes.is_empty()
+            || sig.page_size == 0
+            || sig.page_size > 16384
+        {
+            return slice_source;
+        }
+        let outer_fat_parent = lookup_fat_slice_parent(slice_source.cache_id());
+        Arc::new(VerifiedCodePageSource {
+            inner: slice_source,
+            sig: Arc::new(sig.clone()),
+            outer_fat_parent,
+        })
     }
 }
 
@@ -178,7 +263,7 @@ pub fn build_macho_cs_superblob_execseg(
     sb
 }
 
-/// Evaluates BSD `#169 csops` & `#170 csops_audittoken` (`xnu/bsd/kern/kern_cs.c`)!
+/// Evaluates BSD `#169 csops` & `#170 csops_audittoken` (`xnu/bsd/kern/kern_cs.c`).
 pub fn evaluate_csops_syscall(
     caller: &BsdProcess,
     raw_pid: i32,
@@ -230,7 +315,8 @@ pub fn evaluate_csops_syscall(
             if user_addr != 0 && user_size >= 4 {
                 let raw = caller.task.vm.lock().read_user_bytes(user_addr, 4).map_err(Errno::from_kern_return)?;
                 let add = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                target_sig.lock().status_flags |= add & (CS_HARD | CS_KILL | CS_RESTRICT | CS_ENFORCEMENT);
+                target_sig.lock().status_flags |=
+                    add & (CS_HARD | CS_KILL | CS_RESTRICT | CS_ENFORCEMENT | CS_REQUIRE_LV);
             }
             Ok(0)
         }
@@ -277,10 +363,24 @@ pub fn evaluate_csops_syscall(
             }
             Ok(0)
         }
-        CS_OPS_CLEAR_LV => Ok(0),
+        CS_OPS_CLEAR_LV => {
+            target_sig.lock().status_flags &= !CS_REQUIRE_LV;
+            Ok(0)
+        }
         CS_OPS_VALIDATION_CATEGORY => {
-            if user_addr != 0 && user_size >= 4 {
-                write_user(&1u32.to_le_bytes())?;
+            if user_size < 4 {
+                return Err(Errno::Erange);
+            }
+            let st = target_sig.lock().status_flags;
+            let category: u32 = if (st & CS_PLATFORM_BINARY) != 0 {
+                CS_VALIDATION_CATEGORY_PLATFORM
+            } else if (st & CS_ADHOC) != 0 {
+                CS_VALIDATION_CATEGORY_NONE
+            } else {
+                CS_VALIDATION_CATEGORY_DEVELOPER_ID
+            };
+            if user_addr != 0 {
+                write_user(&category.to_le_bytes())?;
             }
             Ok(0)
         }

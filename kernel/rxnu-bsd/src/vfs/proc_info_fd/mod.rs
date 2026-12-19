@@ -1,11 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Stage M43 (`v7.3.0`), Phase LVI (`M279`, `v55.0.0`), & Phase LXI (`M302`, `v60.0.0`) —
-//! `#336 proc_info` Process, Region-Path, Identity/Coalition, & File Descriptor Introspection Engine
-//! (`PROC_PIDLISTFDS`, `PROC_PIDVNODEPATHINFO`, `PROC_PIDREGIONINFO`, `PROC_PIDREGIONPATHINFO*`,
-//! `PROC_PIDUNIQIDENTIFIERINFO`, `PROC_PIDCOALITIONINFO`, `PROC_PIDORIGINATORINFO`,
-//! `PROC_PIDFDVNODEINFO`, `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDFDSOCKETINFO`, `PROC_PIDFDPSEMINFO`,
-//! `PROC_PIDFDPSHMINFO`, `PROC_PIDFDPIPEINFO`, `PROC_PIDFDKQUEUEINFO`).
+//! Stage M43 (`v7.3.0`), Phase LVI (`M279`, `v55.0.0`), Phase LXI (`M302`, `v60.0.0`), & Phase LXII (`M307`, `v61.0.0`) —
+//! `#336 proc_info` Process, Thread, Exit-Reason, Region-Path, Identity/Coalition, & FD Introspection Engine.
 
 use super::*;
 pub use crate::syscall::proc_info_consts::PROC_INFO_CALL_SET_DYLD_ALL_IMAGE_INFO;
@@ -13,6 +9,7 @@ use crate::syscall::proc_info_consts::*;
 
 mod region_path_info;
 mod socket_coalition_info;
+mod thread_exitreason_info;
 
 const SIZEOF_PSEM_FDINFO: usize = 1184;
 
@@ -129,12 +126,16 @@ impl RamFs {
             PROC_PIDUNIQIDENTIFIERINFO | PROC_PIDCOALITIONINFO | PROC_PIDORIGINATORINFO => {
                 self.query_proc_identity_or_coalition_info(pid, meta, flavor, buffersize)
             }
-            PROC_PIDLISTTHREADS => {
-                let tid = ((pid as u64) << 16) | 1;
-                if buffersize == 0 { return Some(Ok((Vec::new(), 8))); }
-                let bytes = tid.to_le_bytes();
-                let take = bytes.len().min(buffersize);
-                Some(Ok((bytes[..take].to_vec(), take as i64)))
+            PROC_PIDLISTTHREADS
+            | PROC_PIDLISTTHREADIDS
+            | PROC_PIDTHREADINFO
+            | PROC_PIDTHREADID64INFO
+            | PROC_PIDTHREADPATHINFO
+            | PROC_PIDTHREADCOUNTS
+            | PROC_PIDTHREADCOUNTS_DARWIN
+            | PROC_PIDEXITREASONINFO
+            | PROC_PIDEXITREASONBASICINFO => {
+                self.query_proc_thread_or_exitreason_info(pid, meta, flavor, arg, buffersize)
             }
             PROC_PIDWORKQUEUEINFO => {
                 if buffersize == 0 { return Some(Ok((Vec::new(), 16))); }
@@ -146,7 +147,13 @@ impl RamFs {
                 let take = wq.len().min(buffersize);
                 Some(Ok((wq[..take].to_vec(), take as i64)))
             }
-            PROC_PIDLISTFILEPORTS => Some(Ok((Vec::new(), 0))),
+            PROC_PIDLISTFILEPORTS => {
+                if arg != 0 {
+                    self.query_proc_thread_or_exitreason_info(pid, meta, PROC_PIDTHREADID64INFO, arg, buffersize)
+                } else {
+                    Some(Ok((Vec::new(), 0)))
+                }
+            }
             PROC_PIDARCHINFO => {
                 if buffersize == 0 { return Some(Ok((Vec::new(), 8))); }
                 let mut ai = [0u8; 8];
@@ -367,18 +374,39 @@ impl RamFs {
     ) -> BsdResult<i64> {
         let (callnum, raw_pid, flavor) = (frame.arg0_rdi as i32, frame.arg1_rsi as i32, frame.arg2_rdx as i32);
         let (arg, buf_va, raw_bufsize) = (frame.arg3_r10, frame.arg4_r8, frame.arg5_r9 as usize);
+        if callnum == PROC_INFO_CALL_SETCONTROL {
+            return self.handle_proc_setcontrol(proc, raw_pid, flavor, arg, buf_va, raw_bufsize);
+        }
         if let Some(res) = self.try_handle_proc_info_ctl(proc, callnum, raw_pid, flavor, arg, buf_va, raw_bufsize, frame.arg5_r9) {
             return res;
         }
         if buf_va == 0 && frame.arg5_r9 != 0 { return Err(Errno::Efault); }
-        let pid = if callnum == PROC_INFO_CALL_PIDINFO
-            && raw_pid == 0
-            && matches!(flavor, PROC_PIDUNIQIDENTIFIERINFO | PROC_PIDCOALITIONINFO | PROC_PIDORIGINATORINFO)
-        {
+        let allow_self_zero = matches!(
+            flavor,
+            PROC_PIDUNIQIDENTIFIERINFO
+                | PROC_PIDCOALITIONINFO
+                | PROC_PIDORIGINATORINFO
+                | PROC_PIDLISTTHREADS
+                | PROC_PIDLISTTHREADIDS
+                | PROC_PIDTHREADINFO
+                | PROC_PIDTHREADID64INFO
+                | PROC_PIDTHREADPATHINFO
+                | PROC_PIDTHREADCOUNTS
+                | PROC_PIDTHREADCOUNTS_DARWIN
+                | PROC_PIDEXITREASONINFO
+                | PROC_PIDEXITREASONBASICINFO
+        ) || (flavor == PROC_PIDLISTFILEPORTS && arg != 0);
+        let pid = if callnum == PROC_INFO_CALL_PIDINFO && raw_pid == 0 && allow_self_zero {
             proc.pid as i32
         } else {
             raw_pid
         };
+        if callnum == PROC_INFO_CALL_PIDINFO && pid == (proc.pid as i32) {
+            self.sync_proc_threads_from_bsd(proc);
+        }
+        if callnum == PROC_INFO_CALL_PIDINFO && matches!(flavor, PROC_PIDEXITREASONINFO | PROC_PIDEXITREASONBASICINFO) {
+            return self.handle_sys_proc_exitreason(proc, pid, flavor, buf_va, raw_bufsize);
+        }
         if callnum == PROC_INFO_CALL_PIDINFO && flavor == PROC_PIDCOALITIONINFO && pid > 0 {
             self.maybe_sync_caller_coalition_cache(proc, pid as u32, buf_va, raw_bufsize);
         }

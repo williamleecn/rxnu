@@ -452,6 +452,7 @@ pub fn handle_sys_bsdthread_ctl(
             let rel_prio = arg3 as i32;
             let base = qos_tier_to_base_priority(qos, rel_prio);
             set_thread_qos_and_base_priority(target_tid, qos, base, 0);
+            proc.vfs.sync_bsdthread_qos_to_proc_info(proc, target_tid);
             Ok(0)
         }
         BSDTHREAD_CTL_SET_SELF => {
@@ -460,7 +461,11 @@ pub fn handle_sys_bsdthread_ctl(
                 let base = qos_tier_to_base_priority(qos, 0);
                 set_thread_qos_and_base_priority(caller_tid, qos, base, 0);
             }
+            proc.vfs.sync_bsdthread_qos_to_proc_info(proc, caller_tid);
             Ok(0)
+        }
+        BSDTHREAD_CTL_SET_SELF_THREADNAME => {
+            proc.vfs.set_self_threadname_from_user(proc, caller_tid, arg1, arg2 as usize)
         }
         BSDTHREAD_CTL_GET_QOS => {
             let target_tid = resolve_target_tid(arg1);
@@ -482,6 +487,7 @@ pub fn handle_sys_bsdthread_ctl(
                 raw.clamp(BASEPRI_DEFAULT, MAXPRI_USER)
             };
             set_thread_qos_override_priority(target_tid, ovr);
+            proc.vfs.sync_bsdthread_qos_to_proc_info(proc, target_tid);
             Ok(0)
         }
         BSDTHREAD_CTL_QOS_OVERRIDE_END
@@ -489,6 +495,7 @@ pub fn handle_sys_bsdthread_ctl(
         | BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_OVERRIDE_RESET => {
             let target_tid = resolve_target_tid(arg1);
             set_thread_qos_override_priority(target_tid, 0);
+            proc.vfs.sync_bsdthread_qos_to_proc_info(proc, target_tid);
             Ok(0)
         }
         _ => Ok(0),

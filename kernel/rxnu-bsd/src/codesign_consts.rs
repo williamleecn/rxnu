@@ -1,5 +1,7 @@
-//! Apple Darwin Mach-O `LC_CODE_SIGNATURE` (`0x1D`), `codesign_allocate`, & `#169 csops` ABI Constants
-//! (`Stage M40` — `v7.0.0` GA & `Stage M46` — `v8.1.0`).
+#![forbid(unsafe_code)]
+
+//! Apple Darwin 25 Mach-O `LC_CODE_SIGNATURE` (`0x1D`), `codesign_allocate`, & `#169/#170 csops` ABI Constants
+//! (`Stage M40` — `v7.0.0` GA, `Stage M46` — `v8.1.0` & `Phase LXII` — `M306` `v61.0.0` GA).
 //! Reference: `xnu/osfmk/kern/cs_blobs.h`, `xnu/bsd/sys/codesign.h`, & `Security/.../codesign_alloc.cpp`.
 
 pub const LC_CODE_SIGNATURE: u32 = 0x0000_001D;
@@ -66,7 +68,7 @@ pub const CS_OPS_CLEAR_LV: u32 = 15;
 pub const CS_OPS_DER_ENTITLEMENTS_BLOB: u32 = 16;
 pub const CS_OPS_VALIDATION_CATEGORY: u32 = 17;
 
-// `csops` status flags
+// `csops` status flags (`xnu/bsd/sys/codesign.h`)
 pub const CS_VALID: u32 = 0x0000_0001;
 pub const CS_ADHOC: u32 = 0x0000_0002;
 pub const CS_GET_TASK_ALLOW: u32 = 0x0000_0004;
@@ -74,7 +76,21 @@ pub const CS_HARD: u32 = 0x0000_0100;
 pub const CS_KILL: u32 = 0x0000_0200;
 pub const CS_RESTRICT: u32 = 0x0000_0800;
 pub const CS_ENFORCEMENT: u32 = 0x0000_1000;
+pub const CS_REQUIRE_LV: u32 = 0x0000_2000;
 pub const CS_RUNTIME: u32 = 0x0001_0000;
 pub const CS_LINKER_SIGNED: u32 = 0x0002_0000;
 pub const CS_PLATFORM_BINARY: u32 = 0x0400_0000;
 pub const CS_SIGNED: u32 = 0x2000_0000;
+
+// Darwin 25 `CS_OPS_VALIDATION_CATEGORY` (`17`) values (`xnu/bsd/sys/codesign.h`)
+pub const CS_VALIDATION_CATEGORY_INVALID: u32 = 0;
+pub const CS_VALIDATION_CATEGORY_PLATFORM: u32 = 1;
+pub const CS_VALIDATION_CATEGORY_TESTFLIGHT: u32 = 2;
+pub const CS_VALIDATION_CATEGORY_DEVELOPMENT: u32 = 3;
+pub const CS_VALIDATION_CATEGORY_APP_STORE: u32 = 4;
+pub const CS_VALIDATION_CATEGORY_ENTERPRISE: u32 = 5;
+pub const CS_VALIDATION_CATEGORY_DEVELOPER_ID: u32 = 6;
+pub const CS_VALIDATION_CATEGORY_LOCAL_SIGNING: u32 = 7;
+pub const CS_VALIDATION_CATEGORY_ROSETTA: u32 = 8;
+pub const CS_VALIDATION_CATEGORY_OOPJIT: u32 = 9;
+pub const CS_VALIDATION_CATEGORY_NONE: u32 = 10;

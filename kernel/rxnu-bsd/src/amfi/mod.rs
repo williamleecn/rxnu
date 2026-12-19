@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Stage M45 (`v8.0.0` GA), Stage M50 (`v9.0.0` GA) & Phase LIII (`M263`) — 100% `#![forbid(unsafe_code)]`
-//! `AppleMobileFileIntegrity` (`AMFI`) Kernel Trust Cache, `IORegistry` Service, Ad-Hoc Mach-O Signer,
-//! Compatibility `MH_DYLIB` Synthesizer (`SafeEjectGPU` + `RecapPerformanceTesting`),
-//! and BSD `#381 __mac_syscall` Policy Router (`"AMFI"` | `"Sandbox"` | `"ASP"`)!
+//! Stage M45 (`v8.0.0` GA), Stage M50 (`v9.0.0` GA), Phase LIII (`M263`) & Phase LXII (`M306`) —
+//! 100% `#![forbid(unsafe_code)]` `AppleMobileFileIntegrity` (`AMFI`) Kernel Trust Cache,
+//! `IORegistry` Service, Ad-Hoc Mach-O Signer, Compatibility `MH_DYLIB` Synthesizer,
+//! Darwin 25 Boot-Args / Sysctl Dyld Policy Engine, and BSD `#381 __mac_syscall` Policy Router.
 
-
+mod dyld_policy_bootargs;
 mod stub_mac_iokit;
+pub use self::dyld_policy_bootargs::*;
 pub use self::stub_mac_iokit::*;
 pub use crate::amfi_consts::*;
 
@@ -58,7 +59,10 @@ pub fn record_trusted_cdhash(cdhash: [u8; CS_CDHASH_LEN]) {
 
 /// Returns `true` if `cdhash` has been validated and cached in the kernel `AMFI` trust store.
 pub fn is_cdhash_in_trust_cache(cdhash: &[u8; CS_CDHASH_LEN]) -> bool {
-    if crate::codesign::is_cs_crypto_verify_disabled() {
+    if crate::codesign::is_cs_crypto_verify_disabled()
+        || is_amfi_allow_any_signature()
+        || live_bootargs_allow_amfi_dyld_override()
+    {
         return true;
     }
     global_amfi_inner().trusted_cdhashes.lock().contains(cdhash)

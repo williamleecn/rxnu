@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Stage M40 (`v7.0.0` GA) & Wave 14 (`M249`) — 100% `#![forbid(unsafe_code)]` Mach-O `LC_CODE_SIGNATURE`
-//! (`0x1D`) `CS_SuperBlob` (`0xFADE0CC0`) Parser, `CS_CodeDirectory` (`0xFADE0C02`) SHA-256 Demand-Paged
-//! Code-Page Hash Verifier with Unified Page-Cache Sharing (`GLOBAL_FILE_PAGE_CACHE` / `dylib_cache`),
-//! `CDHash` Calculator, and Embedded XML (`0xFADE7171`) / DER (`0xFADE7172`) Entitlements Extractor!
+//! Stage M40 (`v7.0.0` GA), Wave 14 (`M249`) & Phase LXII (`M306`) — 100% `#![forbid(unsafe_code)]`
+//! Mach-O `LC_CODE_SIGNATURE` (`0x1D`) `CS_SuperBlob` (`0xFADE0CC0`) Parser, `CS_CodeDirectory`
+//! (`0xFADE0C02`) SHA-256 Demand-Paged Code-Page Hash Verifier with Unified Page-Cache Sharing,
+//! `CDHash` Calculator, and Embedded XML (`0xFADE7171`) / DER (`0xFADE7172`) Entitlements Extractor.
 
 mod verified_csops;
 
@@ -24,10 +24,10 @@ use rxnu_mach::vm::FilePageSource;
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const MAX_SUPERBLOB_BYTES: usize = 2 * 1024 * 1024;
-/// Parsed `MachOCodeSignature` cache capacity covering 9 GUI apps + WebKit + system frameworks.
+/// Parsed `MachOCodeSignature` cache capacity covering Aqua GUI apps + WebKit + system frameworks.
 pub const MAX_CACHED_CODE_SIGNATURES: usize = 16_384;
 /// Verified `(cache_id, CDHash)` page-bitmap capacity (`32,768` images) so verified pages across
-/// 9 GUI apps + WebKit + system daemons never evict and re-hash `Sha256` under TCG.
+/// Aqua GUI apps + WebKit + system daemons never evict and re-hash `Sha256` under TCG.
 pub const MAX_VERIFIED_CS_PAGE_ENTRIES: usize = 32_768;
 pub(super) const CS_VERIFIED_CACHE_ID_TAG: u64 = 0x4353_5645_5249_4659;
 
@@ -73,13 +73,13 @@ fn record_fat_slice_parent(slice_cid: u64, raw_cid: u64, slice_off: u64, raw_fle
 }
 
 #[inline]
-fn lookup_fat_slice_parent(slice_cid: u64) -> Option<(u64, u64, u64)> {
+pub(super) fn lookup_fat_slice_parent(slice_cid: u64) -> Option<(u64, u64, u64)> {
     (slice_cid != 0).then(|| GLOBAL_FAT_SLICE_PARENTS.read().get(&slice_cid).copied()).flatten()
 }
 
 /// Unwraps Universal Fat (`0xCAFEBABE`/`0xCAFEBABF`) sources while probing Page 0 through
 /// `GLOBAL_FILE_PAGE_CACHE` / `GLOBAL_DYLIB_PREAD_CACHE` first so thin Mach-Os avoid uncached reads!
-fn unwrap_fat_source_reusing_caches(
+pub(super) fn unwrap_fat_source_reusing_caches(
     raw_source: &Arc<dyn FilePageSource>,
 ) -> BsdResult<Arc<dyn FilePageSource>> {
     let total = raw_source.file_len();
@@ -359,7 +359,15 @@ impl MachOCodeSignature {
 
         let mut status_flags = CS_VALID
             | CS_SIGNED
-            | (cd_flags & (CS_ADHOC | CS_HARD | CS_KILL | CS_RESTRICT | CS_RUNTIME | CS_LINKER_SIGNED));
+            | (cd_flags
+                & (CS_ADHOC
+                    | CS_HARD
+                    | CS_KILL
+                    | CS_RESTRICT
+                    | CS_ENFORCEMENT
+                    | CS_REQUIRE_LV
+                    | CS_RUNTIME
+                    | CS_LINKER_SIGNED));
         if is_apple_platform || identity.starts_with("com.apple.") || !has_cms_sig {
             status_flags |= CS_PLATFORM_BINARY;
         }
@@ -472,80 +480,5 @@ impl MachOCodeSignature {
             g.insert((raw_cid, is_apple_platform), parsed_opt.clone());
         }
         parsed_opt.map(|a| (*a).clone())
-    }
-
-    /// Verifies a single demand-paged code page (`page_idx`) against its `CS_CodeDirectory` SHA-256 slot!
-    pub fn verify_code_page_bytes(&self, page_idx: usize, page_bytes: &[u8]) -> bool {
-        if is_cs_crypto_verify_disabled() {
-            return true;
-        }
-        let Some(expected) = self.page_sha256_hashes.get(page_idx) else { return true };
-        let page_start = (page_idx as u64).saturating_mul(self.page_size as u64);
-        if page_start >= self.code_limit {
-            return true;
-        }
-        let valid_len = ((self.code_limit - page_start) as usize).min(page_bytes.len());
-        &Sha256::digest(&page_bytes[..valid_len]) == expected
-    }
-
-    /// Verifies all `0..nCodeSlots` SHA-256 page hashes of `raw_source` up to `code_limit`!
-    pub fn verify_all_source_pages(&self, raw_source: &Arc<dyn FilePageSource>) -> BsdResult<usize> {
-        if is_cs_crypto_verify_disabled()
-            || self.page_sha256_hashes.is_empty()
-            || self.page_size == 0
-            || self.page_size > 65536
-        {
-            return Ok(0);
-        }
-        let slice_src = unwrap_fat_source_reusing_caches(raw_source)?;
-        let slice_cid = slice_src.cache_id();
-        let parent = lookup_fat_slice_parent(slice_cid);
-        let mut buf = vec![0u8; self.page_size];
-        let mut verified = 0usize;
-        for idx in 0..self.page_sha256_hashes.len() {
-            let off = (idx * self.page_size) as u64;
-            if off >= self.code_limit {
-                break;
-            }
-            if !is_cs_page_already_verified(slice_cid, &self.cdhash, idx) {
-                let want = ((self.code_limit - off) as usize).min(self.page_size);
-                let got = read_source_reusing_caches(&slice_src, parent, off, &mut buf[..want])
-                    .map_err(Errno::from_kern_return)?;
-                if got != want || !self.verify_code_page_bytes(idx, &buf[..want]) {
-                    return Err(Errno::Ebadexec);
-                }
-                mark_cs_page_verified(slice_cid, &self.cdhash, idx);
-            }
-            verified += 1;
-        }
-        Ok(verified)
-    }
-
-    /// Alias for `verify_all_source_pages`: verifies all `0..nCodeSlots` SHA-256 code pages and records
-    /// them in `GLOBAL_VERIFIED_CS_PAGES` so `VerifiedCodePageSource::cache_id()` unifies with `base_id`.
-    #[inline]
-    pub fn verify_all_code_pages(&self, raw_source: &Arc<dyn FilePageSource>) -> BsdResult<usize> {
-        self.verify_all_source_pages(raw_source)
-    }
-
-    /// Wraps an unwrapped architecture-slice `FilePageSource` with demand-paged `#PF` SHA-256 verification
-    /// (`ubc_cs_page_validate`) whenever `CS_CodeDirectory` carries SHA-256 code-slot hashes!
-    pub fn wrap_verified_source(
-        slice_source: Arc<dyn FilePageSource>,
-        sig: &Self,
-    ) -> Arc<dyn FilePageSource> {
-        if is_cs_crypto_verify_disabled()
-            || sig.page_sha256_hashes.is_empty()
-            || sig.page_size == 0
-            || sig.page_size > 16384
-        {
-            return slice_source;
-        }
-        let outer_fat_parent = lookup_fat_slice_parent(slice_source.cache_id());
-        Arc::new(VerifiedCodePageSource {
-            inner: slice_source,
-            sig: Arc::new(sig.clone()),
-            outer_fat_parent,
-        })
     }
 }

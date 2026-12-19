@@ -97,7 +97,7 @@ pub struct BsdProcess {
     pub pthread_reg: IrqSpinLock<PthreadRegistration>,
     pub user_stack_top: AtomicU64,
     pub signals: Arc<IrqSpinLock<SignalTable>>,
-    next_tid: AtomicU64,
+    pub(crate) next_tid: AtomicU64,
     pub host_self_port: PortName,
     pub task_self_port: PortName,
     pub thread_self_port: PortName,

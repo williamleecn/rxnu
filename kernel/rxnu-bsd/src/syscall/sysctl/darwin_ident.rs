@@ -497,6 +497,8 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         "sysctl.proc_translated" => Some(&[0, 100]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
+        "security.mac.amfi.allow_any_signature" => Some(&[9, 1, 1, 8]),
+        "security.mac.amfi.dyld_policy_allow_all" => Some(&[9, 1, 1, 9]),
         _ => crate::syscall::sysctl_phase25::map_wave13_sysctl_name_to_mib(name),
     }
 }

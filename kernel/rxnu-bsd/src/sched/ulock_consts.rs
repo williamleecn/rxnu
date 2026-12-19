@@ -1,6 +1,8 @@
-//! Stage M63 (`v11.3.0`) — Authoritative Darwin XNU `ulock` (`xnu/bsd/sys/ulock.h`),
-//! `bsdthread_ctl` (`xnu/bsd/pthread/bsdthread_private.h`), `THREAD_QOS_*` (`xnu/osfmk/mach/qos.h`),
-//! and Turnstile Priority-Inheritance Constants.
+#![forbid(unsafe_code)]
+
+//! Stage M63 (`v11.3.0`) & Phase LXII (`M307`, `v61.0.0` GA) — Authoritative Darwin XNU `ulock`
+//! (`xnu/bsd/sys/ulock.h`), `bsdthread_ctl` (`xnu/bsd/pthread/bsdthread_private.h`),
+//! `THREAD_QOS_*` (`xnu/osfmk/mach/qos.h`), and Turnstile Priority-Inheritance Constants.
 
 // `ulock` operation codes (`UL_OPCODE_MASK = 0xFF`)
 pub const UL_COMPARE_AND_WAIT: u32 = 1;
@@ -59,6 +61,7 @@ pub const BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH: u64 = 0x400;
 pub const BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_OVERRIDE_ADD: u64 = 0x401;
 pub const BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_OVERRIDE_RESET: u64 = 0x402;
 pub const BSDTHREAD_CTL_QOS_MAX_PARALLELISM: u64 = 0x800;
+pub const BSDTHREAD_CTL_SET_SELF_THREADNAME: u64 = 0x1000;
 
 // Darwin `getpriority`/`setpriority` `which` selectors (`xnu/bsd/sys/resource.h`)
 pub const PRIO_PROCESS: i32 = 0;

@@ -3,7 +3,6 @@
 //! Compatibility `MH_DYLIB` Stub Synthesizer, BSD `#381 __mac_syscall` Router & `AMFI` IOKit Service.
 
 use super::*;
-use crate::codesign::{CS_RESTRICT, CS_RUNTIME};
 use crate::proc::BsdProcess;
 use rio_kit::{
     CountSpec, IoRegistry, MethodArgs, MethodSpec, RegistryEntry, ServiceInstance, SizeSpec,
@@ -340,12 +339,7 @@ pub fn evaluate_mac_syscall(
                         .map_err(Errno::from_kern_return)?;
                     let out_uptr = u64::from_le_bytes(raw[8..16].try_into().unwrap());
                     if out_uptr >= 0x1000 {
-                        let cs_flags = proc.code_sig.lock().status_flags;
-                        let mask = if (cs_flags & (CS_RESTRICT | CS_RUNTIME)) != 0 {
-                            AMFI_DYLD_OUTPUT_ALLOW_AT_PATH
-                        } else {
-                            AMFI_DYLD_DEFAULT_UNRESTRICTED_MASK
-                        };
+                        let mask = compute_amfi_dyld_policy_self_mask(proc);
                         proc.task
                             .vm
                             .lock()

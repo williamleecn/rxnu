@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Darwin `xnu/bsd/sys/proc_info.h` & `proc_info_private.h` Process & File Descriptor Introspection Constants.
+//! Darwin `xnu/bsd/sys/proc_info.h` & `proc_info_private.h` Process, Thread, Exit-Reason & FD Introspection Constants.
 
 pub const PROC_INFO_CALL_LISTPIDS: i32 = 1;
 pub const PROC_INFO_CALL_PIDINFO: i32 = 2;
@@ -13,6 +13,14 @@ pub const PROC_INFO_CALL_DIRTYCONTROL: i32 = 8;
 pub const PROC_INFO_CALL_PIDRUSAGE: i32 = 9;
 pub const PROC_INFO_CALL_SET_DYLD_ALL_IMAGE_INFO: i32 = 15;
 pub const PROC_INFO_CALL_TERMINATE_RSR: i32 = 0x10;
+
+// `PROC_INFO_CALL_SETCONTROL` (`callnum = 5`) flavors (`xnu/bsd/sys/proc_info.h`)
+pub const PROC_SELFSET_PCONTROL: i32 = 1;
+pub const PROC_SELFSET_THREADNAME: i32 = 2;
+pub const PROC_SELFSET_VMRSRCOWNER: i32 = 3;
+pub const PROC_SELFSET_DELAYIDLESLEEP: i32 = 4;
+pub const MAXTHREADNAMESIZE_DARWIN: usize = 64;
+pub const PROC_SELFSET_THREADNAME_SIZE: usize = MAXTHREADNAMESIZE_DARWIN - 1;
 
 // `PROC_INFO_CALL_SET_DYLD_ALL_IMAGE_INFO` (`callnum = 15`) user VA & byte-length bounds
 pub const PROC_DYLD_ALL_IMAGE_INFO_MIN_VA: u64 = 0x1000;
@@ -50,18 +58,29 @@ pub const PROC_PIDLISTTHREADS: i32 = 6;
 pub const PROC_PIDREGIONINFO: i32 = 7;
 pub const PROC_PIDREGIONPATHINFO: i32 = 8;
 pub const PROC_PIDVNODEPATHINFO: i32 = 9;
+pub const PROC_PIDTHREADPATHINFO: i32 = 10;
 pub const PROC_PIDPATHINFO: i32 = 11;
 pub const PROC_PIDWORKQUEUEINFO: i32 = 12;
 pub const PROC_PIDT_SHORTBSDINFO: i32 = 13;
 pub const PROC_PIDLISTFILEPORTS: i32 = 14;
+pub const PROC_PIDTHREADID64INFO: i32 = 15;
 pub const PROC_PIDUNIQIDENTIFIERINFO: i32 = 17;
 pub const PROC_PIDARCHINFO: i32 = 19;
 pub const PROC_PIDCOALITIONINFO: i32 = 20;
 pub const PROC_PIDORIGINATORINFO: i32 = 21;
 pub const PROC_PIDREGIONPATHINFO2: i32 = 22;
 pub const PROC_PIDREGIONPATHINFO3: i32 = 23;
+pub const PROC_PIDEXITREASONINFO: i32 = 24;
+pub const PROC_PIDEXITREASONBASICINFO: i32 = 25;
+pub const PROC_PIDLISTTHREADIDS: i32 = 28;
 pub const PROC_PIDPLATFORMINFO: i32 = 30;
+pub const PROC_PIDTHREADCOUNTS: i32 = 33;
+pub const PROC_PIDTHREADCOUNTS_DARWIN: i32 = 34;
 pub const DARWIN_PLATFORM_MACOS: u32 = 1;
+
+// `proc_threadinfo` run-state / flag constants (`xnu/bsd/sys/proc_info.h`)
+pub const PTH_FLAG_SWAPPED: i32 = 0x01;
+pub const PTH_FLAG_IDLE: i32 = 0x20;
 
 // `PROC_INFO_CALL_PIDFDINFO` flavors (`xnu/bsd/sys/proc_info.h`)
 pub const PROC_PIDFDVNODEINFO: i32 = 1;
@@ -127,7 +146,7 @@ pub const DARWIN_TCP_DEFAULT_MSS: i32 = 1_448;
 pub const SOCK_MAXADDRLEN_DARWIN: usize = 255;
 pub const UN_SOCKINFO_ADDR_UNION_SIZE: usize = 256;
 
-// Exact x86_64 struct byte sizes verified with `cc -m64` against `xnu/bsd/sys/proc_info.h`
+// Exact x86_64 struct byte sizes verified against `xnu/bsd/sys/proc_info.h` & `proc_info_private.h`
 pub const SIZEOF_PROC_FDINFO: usize = 8;
 pub const SIZEOF_PROC_FILEINFO: usize = 24;
 pub const SIZEOF_VINFO_STAT: usize = 136;
@@ -145,3 +164,17 @@ pub const SIZEOF_PROC_REGIONWITHPATHINFO: usize = 1272;
 pub const SIZEOF_PROC_UNIQIDENTIFIERINFO: usize = 56;
 pub const SIZEOF_PROC_PIDCOALITIONINFO: usize = 24;
 pub const SIZEOF_PROC_ORIGINATORINFO: usize = 36;
+pub const SIZEOF_PROC_THREADINFO_DARWIN: usize = 128;
+pub const SIZEOF_PROC_THREADINFO_C_ABI: usize = 112;
+pub const SIZEOF_PROC_THREADWITHPATHINFO: usize =
+    SIZEOF_PROC_THREADINFO_DARWIN + SIZEOF_VNODE_INFO_PATH;
+pub const SIZEOF_PROC_THREADWITHPATHINFO_C_ABI: usize =
+    SIZEOF_PROC_THREADINFO_C_ABI + SIZEOF_VNODE_INFO_PATH;
+pub const SIZEOF_PROC_THREADCOUNTS_HEADER: usize = 8;
+pub const SIZEOF_PROC_THREADCOUNTS_DATA: usize = 40;
+pub const SIZEOF_PROC_THREADCOUNTS: usize =
+    SIZEOF_PROC_THREADCOUNTS_HEADER + SIZEOF_PROC_THREADCOUNTS_DATA;
+pub const SIZEOF_PROC_EXITREASONINFO: usize = 24;
+pub const SIZEOF_PROC_EXITREASONINFO_WITH_KCDBUF: usize = 32;
+pub const SIZEOF_PROC_EXITREASONBASICINFO: usize = 32;
+pub const SIZEOF_PROC_EXITREASONBASICINFO_PACKED: usize = 24;

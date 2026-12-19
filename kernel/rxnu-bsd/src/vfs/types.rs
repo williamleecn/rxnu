@@ -1,37 +1,28 @@
+#![forbid(unsafe_code)]
+
 //! VFS Demand-Paged `FilePageSource` Adapters, Directory Entries, Stat Metadata & Process Tree Records.
 
 use super::*;
 
-/// `FilePageSource` backed by an in-memory `RamFs` regular file buffer, rotating `cache_id`
-/// and invalidating `GLOBAL_FILE_PAGE_CACHE` whenever the file is mutated.
 pub struct RamFsPageSource {
     pub(super) cache_id: Arc<AtomicU64>,
     pub(super) buf: Arc<IrqSpinLock<Vec<u8>>>,
 }
 
 impl FilePageSource for RamFsPageSource {
-    fn cache_id(&self) -> u64 {
-        self.cache_id.load(Ordering::Acquire)
-    }
-
-    fn file_len(&self) -> u64 {
-        self.buf.lock().len() as u64
-    }
+    fn cache_id(&self) -> u64 { self.cache_id.load(Ordering::Acquire) }
+    fn file_len(&self) -> u64 { self.buf.lock().len() as u64 }
 
     fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
         let g = self.buf.lock();
         let off = file_offset as usize;
-        if off >= g.len() || dst.is_empty() {
-            return Ok(0);
-        }
+        if off >= g.len() || dst.is_empty() { return Ok(0); }
         let take = (g.len() - off).min(dst.len());
         dst[..take].copy_from_slice(&g[off..off + take]);
         Ok(take)
     }
 }
 
-/// Zero-copy `FilePageSource` backed by a read-only `ApfsStreamingVolume` inode (`oid`),
-/// streaming 4 KiB chunks directly from SATA/NVMe into `GLOBAL_FILE_PAGE_CACHE` on `#PF`!
 pub struct StreamingApfsPageSource {
     pub(super) cache_id: u64,
     pub(super) vol: Arc<IrqSpinLock<ApfsStreamingVolume>>,
@@ -41,38 +32,20 @@ pub struct StreamingApfsPageSource {
 
 impl StreamingApfsPageSource {
     pub fn new(vol: Arc<IrqSpinLock<ApfsStreamingVolume>>, oid: u64, size_bytes: u64) -> Arc<Self> {
-        Arc::new(Self {
-            cache_id: alloc_file_page_cache_id(),
-            vol,
-            oid,
-            size_bytes,
-        })
+        Arc::new(Self { cache_id: alloc_file_page_cache_id(), vol, oid, size_bytes })
     }
-
-    pub const fn oid(&self) -> u64 {
-        self.oid
-    }
+    pub const fn oid(&self) -> u64 { self.oid }
 }
 
 impl FilePageSource for StreamingApfsPageSource {
-    fn cache_id(&self) -> u64 {
-        self.cache_id
-    }
-
-    fn file_len(&self) -> u64 {
-        self.size_bytes
-    }
+    fn cache_id(&self) -> u64 { self.cache_id }
+    fn file_len(&self) -> u64 { self.size_bytes }
 
     fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
-        self.vol
-            .lock()
-            .stream_read_oid_range(self.oid, file_offset as usize, dst)
-            .map_err(|_| KernReturn::Failure)
+        self.vol.lock().stream_read_oid_range(self.oid, file_offset as usize, dst).map_err(|_| KernReturn::Failure)
     }
 }
 
-/// Zero-copy `FilePageSource` backed by a spec-compliant Apple `NativeApfsVolume` inode (`oid`),
-/// streaming 4 KiB blocks directly from `BlockDevice` via bounded LRU cache on `#PF` / `read`.
 pub struct NativeApfsPageSource {
     pub(super) cache_id: u64,
     pub(super) vol: Arc<IrqSpinLock<NativeApfsVolume>>,
@@ -100,29 +73,15 @@ impl NativeApfsPageSource {
         size_bytes: u64,
         cache_id: u64,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            cache_id,
-            vol,
-            oid,
-            size_bytes,
-            immutable_root: true,
-            last_window: IrqSpinLock::new(None),
-        })
+        Arc::new(Self { cache_id, vol, oid, size_bytes, immutable_root: true, last_window: IrqSpinLock::new(None) })
     }
 
-    pub const fn oid(&self) -> u64 {
-        self.oid
-    }
+    pub const fn oid(&self) -> u64 { self.oid }
 }
 
 impl FilePageSource for NativeApfsPageSource {
-    fn cache_id(&self) -> u64 {
-        self.cache_id
-    }
-
-    fn file_len(&self) -> u64 {
-        self.size_bytes
-    }
+    fn cache_id(&self) -> u64 { self.cache_id }
+    fn file_len(&self) -> u64 { self.size_bytes }
 
     fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
         if dst.is_empty() || file_offset >= self.size_bytes {
@@ -145,13 +104,9 @@ impl FilePageSource for NativeApfsPageSource {
                 .read_compressed_window_by_oid(self.oid, file_offset)
                 .map_err(|_| KernReturn::Failure)?
             {
-                if win_bytes.is_empty() || file_offset < win_base {
-                    return Ok(0);
-                }
+                if win_bytes.is_empty() || file_offset < win_base { return Ok(0); }
                 let rel = (file_offset - win_base) as usize;
-                if rel >= win_bytes.len() {
-                    return Ok(0);
-                }
+                if rel >= win_bytes.len() { return Ok(0); }
                 let avail = win_bytes.len() - rel;
                 if avail >= want {
                     dst[..want].copy_from_slice(&win_bytes[rel..rel + want]);
@@ -161,44 +116,23 @@ impl FilePageSource for NativeApfsPageSource {
                 }
                 dst[..avail].copy_from_slice(&win_bytes[rel..rel + avail]);
                 let tail = vg
-                    .read_file_range_by_oid(
-                        self.oid,
-                        file_offset + avail as u64,
-                        &mut dst[avail..want],
-                    )
+                    .read_file_range_by_oid(self.oid, file_offset + avail as u64, &mut dst[avail..want])
                     .map_err(|_| KernReturn::Failure)?;
                 drop(vg);
                 *self.last_window.lock() = Some((win_base, win_bytes));
                 return Ok(avail + tail);
             }
-            return vg
-                .read_file_range_by_oid(self.oid, file_offset, dst)
-                .map_err(|_| KernReturn::Failure);
+            return vg.read_file_range_by_oid(self.oid, file_offset, dst).map_err(|_| KernReturn::Failure);
         }
-        self.vol
-            .lock()
-            .read_file_range_by_oid(self.oid, file_offset, dst)
-            .map_err(|_| KernReturn::Failure)
+        self.vol.lock().read_file_range_by_oid(self.oid, file_offset, dst).map_err(|_| KernReturn::Failure)
     }
 }
 
 #[derive(Clone)]
 pub enum VfsEntry {
-    RegularFile {
-        path: String,
-        buf: Arc<IrqSpinLock<Vec<u8>>>,
-        cache_id: Arc<AtomicU64>,
-        mode: u16,
-    },
-    StreamingApfsFile {
-        path: String,
-        source: Arc<dyn FilePageSource>,
-        mode: u16,
-    },
-    Symlink {
-        path: String,
-        target: String,
-    },
+    RegularFile { path: String, buf: Arc<IrqSpinLock<Vec<u8>>>, cache_id: Arc<AtomicU64>, mode: u16 },
+    StreamingApfsFile { path: String, source: Arc<dyn FilePageSource>, mode: u16 },
+    Symlink { path: String, target: String },
     Directory(String),
     CharConsole,
     VtConsole(Arc<PtyPair>),
@@ -218,100 +152,30 @@ pub enum VfsEntry {
     DiskDevice(Arc<super::disk_dev::VirtualDiskDevice>),
     FsEventsControl,
     FsEventsClone(Arc<super::fsevents::FsEventsWatcher>),
-    AudioDsp,
-    DisplayControl,
-    PacketFilter,
-    NecpHandle(u64),
-    SkywalkCtl(u64),
-    SkywalkChannel(u64),
-    Vsock(u32),
-    VsockDev,
-    VirtioConsole,
-    VirtioBalloon,
-    EndpointSec,
-    EventlinkDev,
-    VirtioScsi,
-    VirtioCrypto,
-    WatchdogDev,
-    PvPanicDev,
-    IvshmemDev,
-    SdhciMmcDev,
-    PciEduDev,
-    PciOhciDev,
-    IoSurfaceDev,
-    BpfDev(u8),
-    PciEhciDev,
-    CorpseDev,
-    DlilDev,
-    PciVmxnet3Dev,
-    HypervisorHvDev,
-    NstatDev,
-    PciRtl8139Dev,
-    DriverKitDextDev,
-    IpsecDev,
-    SmcDev,
-    PciTulipDev,
-    ContentFilterDev,
-    IohidDev,
-    PfRouteDev,
-    KperfDev,
-    PciEhci2Dev,
-    TrustCacheDev,
-    MachBootDev,
-    DummynetDev,
-    IoAccelDev,
-    PciMegasasDev,
-    TccDev,
-    MachReplyDev,
-    PktapDev,
-    VmCompDev,
-    PciLsi53cDev,
-    LaunchConsDev,
-    MachLabelDev,
-    L4sKevDev,
-    VmReclaimDev,
-    PciRockerDev,
-    RunningBoardDev,
-    MachNotifyDev,
-    Clat46Dev,
-    IoReportDev,
-    PciPvscsiDev,
-    SbxExtDev,
-    MachPortSetDev,
-    NetAgentDev,
-    VmLedgerDev,
-    PciCxlDev,
-    KrngGuardDev,
-    MachWgDev,
-    QuicPaceDev,
-    DarkWakeDev,
-    PciVmemDev,
-    CredGuardDev,
-    MachVoucherDev,
-    MptcpSchedDev,
-    ClpcDev,
-    PciVpmemDev,
-    ZoneGuardDev,
-    MachSyncLinkDev,
-    TcpRackDev,
-    IoMemPoolDev,
-    PciFxpDev,
-    ThStatePacDev,
-    MachKnoteDev,
-    BbrPaceDev,
-    IoCommandGateDev,
-    PciMptsasDev,
-    VmMapSealDev,
-    MachKmsgSigDev,
-    TcpAoDev,
-    IoMemMapDev,
-    PciEm82545Dev,
-    KtrrSealDev,
-    MachQlimDev,
-    TcpTfoDev,
-    IoDmaSgDev,
-    PciVirtio9pDev,
-    TxmGuardDev,
+    AudioDsp, DisplayControl, PacketFilter,
+    NecpHandle(u64), SkywalkCtl(u64), SkywalkChannel(u64),
+    Vsock(u32), VsockDev, VirtioConsole, VirtioBalloon,
+    EndpointSec, EventlinkDev, VirtioScsi, VirtioCrypto,
+    WatchdogDev, PvPanicDev, IvshmemDev, SdhciMmcDev,
+    PciEduDev, PciOhciDev, IoSurfaceDev, BpfDev(u8),
+    PciEhciDev, CorpseDev, DlilDev, PciVmxnet3Dev,
+    HypervisorHvDev, NstatDev, PciRtl8139Dev, DriverKitDextDev,
+    IpsecDev, SmcDev, PciTulipDev, ContentFilterDev,
+    IohidDev, PfRouteDev, KperfDev, PciEhci2Dev,
+    TrustCacheDev, MachBootDev, DummynetDev, IoAccelDev,
+    PciMegasasDev, TccDev, MachReplyDev, PktapDev,
+    VmCompDev, PciLsi53cDev, LaunchConsDev, MachLabelDev,
+    L4sKevDev, VmReclaimDev, PciRockerDev, RunningBoardDev,
+    MachNotifyDev, Clat46Dev, IoReportDev, PciPvscsiDev,
+    SbxExtDev, MachPortSetDev, NetAgentDev, VmLedgerDev,
+    PciCxlDev, KrngGuardDev, MachWgDev, QuicPaceDev,
+    DarkWakeDev, PciVmemDev, CredGuardDev, MachVoucherDev,
+    MptcpSchedDev, ClpcDev, PciVpmemDev, ZoneGuardDev,
+    MachSyncLinkDev, TcpRackDev, IoMemPoolDev, PciFxpDev,
+    ThStatePacDev, MachKnoteDev, BbrPaceDev, IoCommandGateDev,
+    PciMptsasDev, VmMapSealDev, MachKmsgSigDev, TcpAoDev,
+    IoMemMapDev, PciEm82545Dev, KtrrSealDev, MachQlimDev,
+    TcpTfoDev, IoDmaSgDev, PciVirtio9pDev, TxmGuardDev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,23 +188,18 @@ pub struct VfsStatInfo {
 }
 
 pub fn normalize_vfs_path(path: &str) -> BsdResult<String> {
-    if path.is_empty() || !path.starts_with('/') {
-        return Err(Errno::Einval);
-    }
+    if path.is_empty() || !path.starts_with('/') { return Err(Errno::Einval); }
     let mut parts = Vec::new();
     for seg in path.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
-        }
-        if seg == ".." {
+        } else if seg == ".." {
             let _ = parts.pop();
         } else {
             parts.push(seg);
         }
     }
-    if parts.is_empty() {
-        return Ok(String::from("/"));
-    }
+    if parts.is_empty() { return Ok(String::from("/")); }
     let mut out = String::new();
     for seg in parts {
         out.push('/');
@@ -350,9 +209,7 @@ pub fn normalize_vfs_path(path: &str) -> BsdResult<String> {
 }
 
 pub fn resolve_cwd_path(cwd: &str, path: &str) -> BsdResult<String> {
-    if path.is_empty() {
-        return Err(Errno::Enoent);
-    }
+    if path.is_empty() { return Err(Errno::Enoent); }
     if path.starts_with('/') {
         normalize_vfs_path(path)
     } else if cwd == "/" {
@@ -369,6 +226,66 @@ pub(super) fn fnv1a_ino(s: &str) -> u64 {
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProcThreadTelemetryEntry {
+    pub tid: u64,
+    pub name: [u8; 64],
+    pub has_explicit_name: bool,
+    pub user_time_ns: u64,
+    pub system_time_ns: u64,
+    pub qos_tier: u8,
+    pub base_priority: i32,
+    pub cur_priority: i32,
+    pub max_priority: i32,
+    pub cpu_usage: i32,
+    pub run_state: i32,
+    pub flags: i32,
+    pub sleep_time: i32,
+}
+
+impl ProcThreadTelemetryEntry {
+    pub(crate) const fn new_default(tid: u64, seq_offset: u64) -> Self {
+        Self {
+            tid,
+            name: [0u8; 64],
+            has_explicit_name: false,
+            user_time_ns: 1_250_000 + seq_offset * 350_000,
+            system_time_ns: 450_000 + seq_offset * 125_000,
+            qos_tier: 0,
+            base_priority: 31,
+            cur_priority: 31,
+            max_priority: 63,
+            cpu_usage: 12,
+            run_state: 1,
+            flags: 0,
+            sleep_time: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ProcExitReasonEntry {
+    pub namespace: u32,
+    pub code: u64,
+    pub flags: u64,
+    pub reason_buf_size: u32,
+    pub reason_text: String,
+}
+
+#[allow(clippy::type_complexity)]
+static PROC_THREAD_MAP: IrqSpinLock<BTreeMap<usize, BTreeMap<u64, ProcThreadTelemetryEntry>>> =
+    IrqSpinLock::new(BTreeMap::new());
+static PROC_EXIT_REASON_MAP: IrqSpinLock<BTreeMap<(usize, u32), ProcExitReasonEntry>> =
+    IrqSpinLock::new(BTreeMap::new());
+
+pub(crate) fn store_proc_exit_reason(vfs_addr: usize, pid: u32, entry: ProcExitReasonEntry) {
+    PROC_EXIT_REASON_MAP.lock().insert((vfs_addr, pid), entry);
+}
+
+pub(crate) fn load_proc_exit_reason(vfs_addr: usize, pid: u32) -> Option<ProcExitReasonEntry> {
+    PROC_EXIT_REASON_MAP.lock().get(&(vfs_addr, pid)).cloned()
 }
 
 pub struct RegisteredProcMeta {
@@ -391,6 +308,89 @@ pub struct RegisteredProcMeta {
 }
 
 impl RegisteredProcMeta {
+    #[inline]
+    pub fn proc_instance_key(&self) -> usize {
+        Arc::as_ptr(&self.comm) as usize
+    }
+
+    pub fn register_thread_telemetry(&self, pid: u32, tid: u64) {
+        let main_tid = ((pid as u64) << 16) | 1;
+        let mut g = PROC_THREAD_MAP.lock();
+        let map = g.entry(self.proc_instance_key()).or_default();
+        map.entry(main_tid).or_insert_with(|| ProcThreadTelemetryEntry::new_default(main_tid, 0));
+        if tid != 0 && tid != main_tid {
+            let idx = (map.len() as u64).min(64);
+            map.entry(tid).or_insert_with(|| ProcThreadTelemetryEntry::new_default(tid, idx));
+        }
+    }
+
+    pub fn unregister_thread_telemetry(&self, pid: u32, tid: u64) {
+        let main_tid = ((pid as u64) << 16) | 1;
+        if tid != main_tid {
+            if let Some(map) = PROC_THREAD_MAP.lock().get_mut(&self.proc_instance_key()) {
+                map.remove(&tid);
+            }
+        }
+    }
+
+    pub fn set_thread_name_bytes(&self, pid: u32, tid: u64, raw_name: &[u8]) {
+        let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
+        self.register_thread_telemetry(pid, eff_tid);
+        if let Some(map) = PROC_THREAD_MAP.lock().get_mut(&self.proc_instance_key()) {
+            if let Some(ent) = map.get_mut(&eff_tid) {
+                ent.name = [0u8; 64];
+                let nul_end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+                let take = nul_end.min(63);
+                ent.name[..take].copy_from_slice(&raw_name[..take]);
+                ent.has_explicit_name = true;
+                ent.system_time_ns = ent.system_time_ns.saturating_add(25_000);
+            }
+        }
+    }
+
+    pub fn add_thread_cpu_time_ns(&self, pid: u32, tid: u64, user_ns: u64, sys_ns: u64) {
+        let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
+        self.register_thread_telemetry(pid, eff_tid);
+        if let Some(map) = PROC_THREAD_MAP.lock().get_mut(&self.proc_instance_key()) {
+            if let Some(ent) = map.get_mut(&eff_tid) {
+                ent.user_time_ns = ent.user_time_ns.saturating_add(user_ns);
+                ent.system_time_ns = ent.system_time_ns.saturating_add(sys_ns);
+            }
+        }
+    }
+
+    pub fn set_thread_qos_priority(&self, pid: u32, tid: u64, qos: u8, base_pri: i32, cur_pri: i32) {
+        let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
+        self.register_thread_telemetry(pid, eff_tid);
+        if let Some(map) = PROC_THREAD_MAP.lock().get_mut(&self.proc_instance_key()) {
+            if let Some(ent) = map.get_mut(&eff_tid) {
+                ent.qos_tier = qos;
+                ent.base_priority = base_pri.clamp(1, 63);
+                ent.cur_priority = cur_pri.clamp(1, 63);
+            }
+        }
+    }
+
+    pub fn live_thread_ids(&self, pid: u32) -> Vec<u64> {
+        let main_tid = ((pid as u64) << 16) | 1;
+        self.register_thread_telemetry(pid, main_tid);
+        let g = PROC_THREAD_MAP.lock();
+        let mut out = vec![main_tid];
+        if let Some(map) = g.get(&self.proc_instance_key()) {
+            for &t in map.keys() {
+                if t != main_tid { out.push(t); }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn thread_telemetry_snapshot(&self, pid: u32, tid: u64) -> Option<ProcThreadTelemetryEntry> {
+        let main_tid = ((pid as u64) << 16) | 1;
+        self.register_thread_telemetry(pid, main_tid);
+        let target = if tid == 0 { main_tid } else { tid };
+        PROC_THREAD_MAP.lock().get(&self.proc_instance_key()).and_then(|m| m.get(&target).copied())
+    }
+
     pub fn clone_snapshot(&self) -> Self {
         Self {
             ppid: AtomicU32::new(self.ppid.load(Ordering::Acquire)),
