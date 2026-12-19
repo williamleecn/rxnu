@@ -32,7 +32,11 @@ impl RamFs {
         let new_len = contents.len();
         Self::ensure_parent_dirs_pub(&mut g, &norm);
         self.hfs_whiteouts.lock().remove(&norm);
-        let reg_mode = 0o100000 | (mode & 0o7777);
+        let reg_mode = if (mode & 0o170000) != 0 {
+            (mode & 0o170000) | (mode & 0o7777)
+        } else {
+            0o100000 | (mode & 0o7777)
+        };
         let buf_arc = Arc::new(IrqSpinLock::new(contents));
         g.insert(
             norm.clone(),

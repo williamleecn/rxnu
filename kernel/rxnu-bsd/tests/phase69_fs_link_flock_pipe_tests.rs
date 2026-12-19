@@ -10,7 +10,7 @@ use rxnu_bsd::errno::Errno;
 use rxnu_bsd::proc::BsdProcess;
 use rxnu_bsd::syscall::consts::{
     SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_FLOCK, SYS_FSYNC, SYS_LINK, SYS_MKFIFO, SYS_OPEN, SYS_PIPE,
-    SYS_READLINK, SYS_SYMLINK, SYS_UNLINK,
+    SYS_READLINK, SYS_STAT64, SYS_SYMLINK, SYS_UNLINK,
 };
 use rxnu_bsd::syscall::fs_link_flock_pipe_p69::{
     clamp_readlink_bufsize, validate_fd_bounds, validate_flock_operation, validate_user_ptr,
@@ -320,4 +320,11 @@ fn p69_mkfifo_valid_and_bad_ptr_efault() {
     assert_eq!(env.err(SYS_MKFIFO, KERN_VA, 0o644, 0), Errno::Efault.code());
     assert_eq!(env.ok(SYS_MKFIFO, path, 0o644, 0), 0);
     assert_eq!(env.err(SYS_MKFIFO, path, 0o644, 0), Errno::Eexist.code());
+    let st_va = env.va + 0x400;
+    assert_eq!(env.ok(SYS_STAT64, path, st_va, 0), 0);
+    let mut st_buf = [0u8; 144];
+    env.proc.task.vm.lock().read_user_into(st_va, &mut st_buf).unwrap();
+    let st_mode = u16::from_le_bytes([st_buf[4], st_buf[5]]);
+    assert_eq!(st_mode & 0o170000, 0o010000);
+    assert_eq!(env.ok(SYS_UNLINK, path, 0, 0), 0);
 }
