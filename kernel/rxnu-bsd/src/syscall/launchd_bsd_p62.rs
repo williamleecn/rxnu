@@ -201,12 +201,8 @@ impl XnuSyscallRouter {
             SYS_SIGSUSPEND_NOCANCEL => {
                 proc.vfs.phase23.adjtime_sigsuspend.handle_sys_sigsuspend_nocancel(proc, frame)
             }
-            SYS_SETTIMEOFDAY => {
-                proc.vfs.phase23.adjtime_sigsuspend.handle_sys_settimeofday(proc, frame)
-            }
-            SYS_ADJTIME => {
-                proc.vfs.phase23.adjtime_sigsuspend.handle_sys_adjtime(proc, frame)
-            }
+            SYS_SETTIMEOFDAY => super::time_access_p71::handle_sys_settimeofday_p71(proc, frame),
+            SYS_ADJTIME => super::time_access_p71::handle_sys_adjtime_p71(proc, frame),
             SYS_QUOTACTL => proc.vfs.phase23.vfs_quota.handle_sys_quotactl(proc, frame),
             SYS_GETDIRENTRIES => {
                 proc.vfs.phase23.vfs_quota.handle_sys_getdirentries(proc, frame)

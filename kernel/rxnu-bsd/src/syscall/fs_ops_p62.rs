@@ -94,34 +94,8 @@ impl XnuSyscallRouter {
                 }
                 Ok(0)
             }
-            SYS_UTIMES => {
-                let norm = copyin_cwd_path(proc, frame.arg0_rdi)?;
-                let (mtime_sec, mtime_nsec) = if frame.arg1_rsi != 0 {
-                    let mut b = [0u8; 32];
-                    proc.task.vm.lock().read_user_into(frame.arg1_rsi, &mut b).map_err(Errno::from_kern_return)?;
-                    let sec = i64::from_le_bytes(b[16..24].try_into().unwrap());
-                    let usec = i32::from_le_bytes(b[24..28].try_into().unwrap());
-                    (sec, (usec.clamp(0, 999_999) as i64) * 1_000)
-                } else {
-                    proc.vfs.current_vfs_mtime_ns()
-                };
-                proc.vfs.set_path_mtime_ns(&norm, mtime_sec, mtime_nsec, true)?;
-                Ok(0)
-            }
-            SYS_FUTIMES => {
-                let p = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?;
-                let (mtime_sec, mtime_nsec) = if frame.arg1_rsi != 0 {
-                    let mut b = [0u8; 32];
-                    proc.task.vm.lock().read_user_into(frame.arg1_rsi, &mut b).map_err(Errno::from_kern_return)?;
-                    let sec = i64::from_le_bytes(b[16..24].try_into().unwrap());
-                    let usec = i32::from_le_bytes(b[24..28].try_into().unwrap());
-                    (sec, (usec.clamp(0, 999_999) as i64) * 1_000)
-                } else {
-                    proc.vfs.current_vfs_mtime_ns()
-                };
-                let _ = proc.vfs.set_path_mtime_ns(&p, mtime_sec, mtime_nsec, false);
-                Ok(0)
-            }
+            SYS_UTIMES => super::time_access_p71::handle_sys_utimes_p71(proc, frame),
+            SYS_FUTIMES => super::time_access_p71::handle_sys_futimes_p71(proc, frame),
             SYS_FACCESSAT | SYS_FCHMODAT | SYS_FCHOWNAT => {
                 let norm = copyin_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?;
                 let flag = if num == SYS_FCHOWNAT { frame.arg4_r8 as i32 } else { frame.arg3_r10 as i32 };

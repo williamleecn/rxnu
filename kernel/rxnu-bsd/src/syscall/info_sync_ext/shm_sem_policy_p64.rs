@@ -46,18 +46,7 @@ impl XnuSyscallRouter {
             SYS_TASK_READ_FOR_PID => {
                 proc.vfs.endpoint_sec.handle_sys_task_read_for_pid(proc, frame)
             }
-            SYS_GETHOSTUUID => {
-                let uuid: [u8; 16] = [
-                    0x52, 0x58, 0x4E, 0x55, 0x15, 0x02, 0x40, 0x00, 0x80, 0x00, 0x00, 0x11, 0x22,
-                    0x33, 0x44, 0x55,
-                ];
-                proc.task
-                    .vm
-                    .lock()
-                    .write_user_bytes(frame.arg0_rdi, &uuid)
-                    .map_err(Errno::from_kern_return)?;
-                Ok(0)
-            }
+            SYS_GETHOSTUUID => crate::syscall::time_access_p71::handle_sys_gethostuuid_p71(proc, frame),
             SYS_KDEBUG_TYPEFILTER => {
                 crate::kdebug::handle_sys_kdebug_typefilter(proc, frame.arg0_rdi, frame.arg1_rsi)
             }

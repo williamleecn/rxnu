@@ -113,7 +113,7 @@ impl XnuSyscallRouter {
             SYS_SETITIMER => super::timer_cred_pgrp_p67::handle_sys_setitimer_p67(proc, frame),
             SYS_GETITIMER => super::timer_cred_pgrp_p67::handle_sys_getitimer_p67(proc, frame),
 
-            SYS_GETTIMEOFDAY => super::mem_fs_sock_p68::handle_sys_gettimeofday_p68(proc, frame),
+            SYS_GETTIMEOFDAY => super::time_access_p71::handle_sys_gettimeofday_p71(proc, frame),
             SYS_NTP_GETTIME => {
                 if frame.arg0_rdi != 0 {
                     let _ = proc.task.vm.lock().write_user_bytes(frame.arg0_rdi, &[0u8; 72]);
