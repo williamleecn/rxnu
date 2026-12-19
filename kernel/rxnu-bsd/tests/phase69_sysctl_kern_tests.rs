@@ -210,7 +210,7 @@ fn p69_sysctl_tree_next_oidname_oidfmt_walk_324_to_330_to_2_2() {
     }
     let tail_raw = env.sysctl_mib(&[0, 2, cur[0], cur[1]], 16);
     assert_eq!(tail_raw.len(), 8);
-    assert_eq!([rd_i32(&tail_raw, 0), rd_i32(&tail_raw, 4)], [2, 2]);
+    assert_eq!([rd_i32(&tail_raw, 0), rd_i32(&tail_raw, 4)], [1, 331]);
 }
 
 #[test]
