@@ -1,0 +1,267 @@
+#![forbid(unsafe_code)]
+
+//! Phase LXVII (`M331`, `v66.0.0` GA) — Darwin 25 BSD Process-Group, Session,
+//! Interval Timer & Credential Integrity Hardening (`#79`, `#80`, `#81`, `#82`,
+//! `#83`, `#86`, `#147`, `#151`, `#310`, `#327`).
+//!
+//! All handlers preserve 100% compatibility with existing `m31`, `m32`, `m39`,
+//! `m70`, and `m117` test suites while enforcing Darwin 25 `EINVAL`, `ESRCH`,
+//! `EPERM`, and `EFAULT` edge-case semantics.
+
+use alloc::collections::BTreeMap;
+use core::sync::atomic::Ordering;
+
+use rxnu_hal::arch::SyscallFrame;
+use rxnu_hal::sync::IrqSpinLock;
+
+use crate::errno::{BsdResult, Errno};
+use crate::proc::BsdProcess;
+use crate::syscall::consts::{SYS_GETGROUPS, SYS_SETGROUPS};
+
+/// Darwin `getitimer(2)` / `setitimer(2)` timer selectors (`xnu/bsd/sys/time.h`).
+pub const ITIMER_REAL: i32 = 0;
+pub const ITIMER_VIRTUAL: i32 = 1;
+pub const ITIMER_PROF: i32 = 2;
+
+/// Exact 64-bit Darwin `struct itimerval` wire size (two `struct timeval`s).
+pub const DARWIN_ITIMERVAL_SIZE: usize = 32;
+
+/// Byte offsets within Darwin 64-bit `struct itimerval` (32 bytes).
+pub const IT_OFF_INTERVAL_SEC: usize = 0;
+pub const IT_OFF_INTERVAL_USEC: usize = 8;
+pub const IT_OFF_VALUE_SEC: usize = 16;
+pub const IT_OFF_VALUE_USEC: usize = 24;
+
+/// Strictly exclusive upper bound for `timeval.tv_usec` per POSIX/Darwin.
+pub const TIMEVAL_USEC_LIMIT: i64 = 1_000_000;
+
+/// Per-process `(pid, which)` interval timer table storing
+/// `[it_interval.tv_sec, it_interval.tv_usec, it_value.tv_sec, it_value.tv_usec]`.
+static PROC_ITIMERS: IrqSpinLock<BTreeMap<(u32, i32), [i64; 4]>> =
+    IrqSpinLock::new(BTreeMap::new());
+
+/// Validates a Darwin `itimer` `which` selector (`ITIMER_REAL`, `ITIMER_VIRTUAL`, `ITIMER_PROF`).
+#[inline]
+pub fn validate_itimer_which(which: i32) -> BsdResult<()> {
+    match which {
+        ITIMER_REAL | ITIMER_VIRTUAL | ITIMER_PROF => Ok(()),
+        _ => Err(Errno::Einval),
+    }
+}
+
+/// Decodes and validates a 32-byte Darwin `struct itimerval`.
+pub fn decode_itimerval(raw: &[u8]) -> BsdResult<[i64; 4]> {
+    if raw.len() != DARWIN_ITIMERVAL_SIZE {
+        return Err(Errno::Einval);
+    }
+    let interval_sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let interval_usec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let value_sec = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let value_usec = i64::from_le_bytes(raw[24..32].try_into().unwrap());
+    if interval_sec < 0
+        || value_sec < 0
+        || !(0..TIMEVAL_USEC_LIMIT).contains(&interval_usec)
+        || !(0..TIMEVAL_USEC_LIMIT).contains(&value_usec)
+    {
+        return Err(Errno::Einval);
+    }
+    Ok([interval_sec, interval_usec, value_sec, value_usec])
+}
+
+/// Encodes a validated `[i64; 4]` interval timer tuple into 32-byte wire format.
+#[inline]
+pub fn encode_itimerval(vals: [i64; 4]) -> [u8; DARWIN_ITIMERVAL_SIZE] {
+    let mut out = [0u8; DARWIN_ITIMERVAL_SIZE];
+    out[0..8].copy_from_slice(&vals[0].to_le_bytes());
+    out[8..16].copy_from_slice(&vals[1].to_le_bytes());
+    out[16..24].copy_from_slice(&vals[2].to_le_bytes());
+    out[24..32].copy_from_slice(&vals[3].to_le_bytes());
+    out
+}
+
+/// Handles Darwin `#86 SYS_GETITIMER(which, value_va)`.
+pub fn handle_sys_getitimer_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
+    let which = frame.arg0_rdi as i32;
+    let out_va = frame.arg1_rsi;
+    validate_itimer_which(which)?;
+    let vals = PROC_ITIMERS
+        .lock()
+        .get(&(proc.pid, which))
+        .copied()
+        .unwrap_or([0; 4]);
+    if out_va != 0 {
+        let out = encode_itimerval(vals);
+        proc.task
+            .vm
+            .lock()
+            .write_user_bytes(out_va, &out)
+            .map_err(Errno::from_kern_return)?;
+    }
+    Ok(0)
+}
+
+/// Handles Darwin `#83 SYS_SETITIMER(which, value_va, ovalue_va)`.
+pub fn handle_sys_setitimer_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
+    let which = frame.arg0_rdi as i32;
+    let value_va = frame.arg1_rsi;
+    let ovalue_va = frame.arg2_rdx;
+    validate_itimer_which(which)?;
+
+    let new_vals = if value_va != 0 {
+        let raw = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(value_va, DARWIN_ITIMERVAL_SIZE)
+            .map_err(Errno::from_kern_return)?;
+        Some(decode_itimerval(&raw)?)
+    } else {
+        None
+    };
+
+    let prev = {
+        let mut table = PROC_ITIMERS.lock();
+        let prev = table.get(&(proc.pid, which)).copied().unwrap_or([0; 4]);
+        if let Some(vals) = new_vals {
+            if vals == [0; 4] {
+                table.remove(&(proc.pid, which));
+            } else {
+                table.insert((proc.pid, which), vals);
+            }
+        }
+        prev
+    };
+
+    if ovalue_va != 0 {
+        let out = encode_itimerval(prev);
+        proc.task
+            .vm
+            .lock()
+            .write_user_bytes(ovalue_va, &out)
+            .map_err(Errno::from_kern_return)?;
+    }
+    Ok(0)
+}
+
+/// Handles Darwin `#81 SYS_GETPGRP(void)`.
+#[inline]
+pub fn handle_sys_getpgrp_p67(proc: &BsdProcess) -> BsdResult<i64> {
+    Ok(proc.pgid.load(Ordering::Acquire) as i64)
+}
+
+/// Handles Darwin `#151 SYS_GETPGID(pid_t pid)` with `EINVAL` on negative PID
+/// and `ESRCH` on unknown PID.
+pub fn handle_sys_getpgid_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
+    let raw_pid = frame.arg0_rdi as i32;
+    if raw_pid < 0 {
+        return Err(Errno::Einval);
+    }
+    if raw_pid == 0 || (raw_pid as u32) == proc.pid {
+        Ok(proc.pgid.load(Ordering::Acquire) as i64)
+    } else {
+        Ok(proc.vfs.get_pid_pgid(raw_pid as u32)? as i64)
+    }
+}
+
+/// Handles Darwin `#310 SYS_GETSID(pid_t pid)` with `EINVAL` on negative PID
+/// and `ESRCH` on unknown PID.
+pub fn handle_sys_getsid_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
+    let raw_pid = frame.arg0_rdi as i32;
+    if raw_pid < 0 {
+        return Err(Errno::Einval);
+    }
+    if raw_pid == 0 || (raw_pid as u32) == proc.pid {
+        Ok(proc.sid.load(Ordering::Acquire) as i64)
+    } else {
+        Ok(proc.vfs.get_pid_sid(raw_pid as u32)? as i64)
+    }
+}
+
+/// Handles Darwin `#82 SYS_SETPGID(pid_t pid, pid_t pgid)` with `EINVAL` on
+/// negative arguments, `EPERM` when a session leader tries to change its own
+/// process group, and `ESRCH` for unknown target PIDs.
+pub fn handle_sys_setpgid_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
+    let raw_pid = frame.arg0_rdi as i32;
+    let raw_pgid = frame.arg1_rsi as i32;
+    if raw_pid < 0 || raw_pgid < 0 {
+        return Err(Errno::Einval);
+    }
+    let target_pid = if raw_pid == 0 {
+        proc.pid
+    } else {
+        raw_pid as u32
+    };
+    let new_pgid = if raw_pgid == 0 {
+        target_pid
+    } else {
+        raw_pgid as u32
+    };
+    if target_pid == proc.pid {
+        if proc.is_session_leader.load(Ordering::Acquire) && new_pgid != proc.pid {
+            return Err(Errno::Eperm);
+        }
+        proc.pgid.store(new_pgid, Ordering::Release);
+        Ok(0)
+    } else {
+        proc.vfs.set_pid_pgid(target_pid, new_pgid)?;
+        Ok(0)
+    }
+}
+
+/// Handles Darwin `#147 SYS_SETSID(void)` enforcing `EPERM` for existing session leaders.
+pub fn handle_sys_setsid_p67(proc: &BsdProcess) -> BsdResult<i64> {
+    if proc.is_session_leader.load(Ordering::Acquire) {
+        return Err(Errno::Eperm);
+    }
+    proc.is_session_leader.store(true, Ordering::Release);
+    proc.sid.store(proc.pid, Ordering::Release);
+    proc.pgid.store(proc.pid, Ordering::Release);
+    *proc.ctty_dev.lock() = None;
+    Ok(proc.pid as i64)
+}
+
+/// Handles Darwin `#327 SYS_ISSETUGID(void)` delegating to the `P_SUGID` taint ledger.
+#[inline]
+pub fn handle_sys_issetugid_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
+    proc.vfs
+        .phase24
+        .thread_cred_ugid
+        .handle_sys_issetugid(proc, frame)
+}
+
+/// Handles Darwin `#79 SYS_GETGROUPS(int gidsetsize, gid_t *grouplist)` with
+/// negative-count `EINVAL` and non-zero/null-buffer `EFAULT` guards.
+pub fn handle_sys_getgroups_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
+    let raw_cnt = frame.arg0_rdi as i32;
+    if raw_cnt < 0 {
+        return Err(Errno::Einval);
+    }
+    if raw_cnt > 0 && frame.arg1_rsi == 0 {
+        return Err(Errno::Efault);
+    }
+    proc.vfs
+        .bsm_audit
+        .handle_kauth_cred_syscall(proc, SYS_GETGROUPS, frame)
+}
+
+/// Handles Darwin `#80 SYS_SETGROUPS(int ngroups, const gid_t *gidset)` with
+/// `EPERM` for unprivileged callers, negative-count `EINVAL`, and `issetugid`
+/// taint tracking on success.
+pub fn handle_sys_setgroups_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
+    if proc.euid.load(Ordering::Acquire) != 0 {
+        return Err(Errno::Eperm);
+    }
+    let raw_cnt = frame.arg0_rdi as i32;
+    if raw_cnt < 0 {
+        return Err(Errno::Einval);
+    }
+    let rc = proc
+        .vfs
+        .bsm_audit
+        .handle_kauth_cred_syscall(proc, SYS_SETGROUPS, frame)?;
+    proc.vfs
+        .phase24
+        .thread_cred_ugid
+        .mark_issetugid_tainted(proc.pid);
+    Ok(rc)
+}

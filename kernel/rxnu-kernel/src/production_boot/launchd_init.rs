@@ -3,6 +3,9 @@
 //! Production `PID 0 kernel_task -> PID 1 /sbin/launchd` Hardware, Root Volume, and
 //! Preemptive Ring 3 `launchd` Launch Sequence.
 
+#[path = "launchd_init_p69.rs"]
+mod launchd_init_p69;
+
 use super::*;
 use bus_pcie::enumerate_pcie_ecam;
 use rio_kit::{TaskCredentials, UserClientKObject};
@@ -97,7 +100,8 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     crate::devtools_gui_boot::register_tahoe_hdix_and_dirhelper_hooks(&registry, &root_vfs);
     let vtd_guard = init_vtd_and_e1000e(ctx, &registry, &pci_mgr, &root_vfs);
     if let Some(ref vtd) = vtd_guard {
-        crate::gpu_hid_boot::init_virtio_gpu_and_hid_subsystem(
+        launchd_init_p69::init_vtd_pci_subsystems(
+            ctx,
             vtd,
             &registry,
             &pci_mgr,
@@ -105,64 +109,6 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             &iosurface_svc,
             &gfx_core,
         );
-        if drv_iographics::active_framebuffer_count() == 0
-            && ctx.boot_info().framebuffer.is_present()
-        {
-            let fb_info = ctx.boot_info().framebuffer;
-            if drv_gop_fb::register_gop_iographics_framebuffer(
-                &registry,
-                fb_info,
-                Some(&gfx_core.wrangler),
-            )
-            .is_ok()
-            {
-                root_vfs
-                    .default_hid
-                    .configure_screen_bounds(fb_info.width, fb_info.height);
-                gfx_core.hid_system.set_cursor_bounds(drv_iographics::IoGBounds {
-                    minx: 0,
-                    maxx: fb_info.width.min(i16::MAX as u32) as i16,
-                    miny: 0,
-                    maxy: fb_info.height.min(i16::MAX as u32) as i16,
-                });
-                kprintln!(
-                    "[pid 0: kernel_task] VirtIO-GPU absent; fell back to UEFI GOP AppleGOPFramebuffer@0 {}x{}",
-                    fb_info.width,
-                    fb_info.height
-                );
-            }
-        }
-        crate::audio_boot::init_intel_hda_audio_subsystem(vtd, &registry, &pci_mgr);
-        crate::vblk_boot::init_virtio_blk_storage_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::vnet_boot::init_virtio_net_subsystem(vtd, &registry, &pci_mgr);
-        crate::vsock_boot::init_virtio_vsock_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::vcon_boot::init_virtio_console_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::vballoon_boot::init_virtio_balloon_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::vscsi_boot::init_virtio_scsi_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::vcrypto_boot::init_virtio_crypto_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::wdog_boot::init_hw_watchdog_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::pvpanic_boot::init_pvpanic_pci_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::ivshmem_boot::init_ivshmem_pci_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::sdhci_boot::init_sdhci_pci_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::edu_boot::init_pci_edu_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::ohci_boot::init_pci_ohci_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::ehci_boot::init_pci_ehci_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::vmxnet3_boot::init_pci_vmxnet3_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::rtl8139_boot::init_pci_rtl8139_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::tulip_boot::init_pci_tulip_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::ehci2_boot::init_pci_ehci2_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::megasas_boot::init_pci_megasas_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::lsi53c895a_boot::init_pci_lsi53c895a_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::rocker_boot::init_pci_rocker_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::pvscsi_boot::init_pci_pvscsi_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::cxl_type3_boot::init_pci_cxl_type3_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::virtio_mem_boot::init_pci_virtio_mem_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::virtio_pmem_boot::init_pci_virtio_pmem_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::i82559c_boot::init_pci_i82559c_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::mptsas_boot::init_pci_mptsas_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::e1000_82545em_boot::init_pci_e1000_82545em_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        crate::virtio_9p_boot::init_pci_virtio_9p_subsystem(vtd, &registry, &pci_mgr, &root_vfs);
-        let _ = root_vfs.phase25.darwin24_parity.calibrate_continuous_time_raw(0, rxnu_hal::time::monotonic_ns());
     }
 
     let mut mounted_root = false;
@@ -288,75 +234,15 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     }
 
     if mounted_root {
-        rxnu_mach::vm::set_global_eager_mmap_cached_prefault(true);
-        root_vfs.enable_data_volume_firmlinks();
-        let (data_dev_for_nodes, data_lbas) = match rw_apfs_data_probe.as_ref() {
-            Some(p) => {
-                let (d, l) = p.dev_and_lbas();
-                (Some(d), l)
-            }
-            None => (None, 4_194_304),
-        };
-        let is_apfs_root = root_vfs.mounted_apfs_root().is_some();
-        let (root_part_dev_opt, root_part_lbas) = match mounted_root_part.take() {
-            Some((d, l)) => (Some(d), l),
-            None => (None, 4_194_304),
-        };
-        rxnu_bsd::vfs::disk_dev::register_iostorage_hierarchy_for_root(
+        launchd_init_p69::finalize_mounted_root(
+            ctx,
             &registry,
-            root_part_lbas * 512,
-            data_lbas * 512,
-            is_apfs_root,
-        );
-        let root_disk_for_overlay = mounted_root_outer_disk.take();
-        root_vfs.provision_disk_devices_for_root(
-            root_part_dev_opt,
-            root_part_lbas,
-            data_dev_for_nodes,
-            data_lbas,
-            is_apfs_root,
-        );
-
-        if crate::devtools_gui_boot::bootstrap_external_disks_and_launchd(
             &root_vfs,
-            root_disk_for_overlay,
+            mounted_root_part.take(),
+            mounted_root_outer_disk.take(),
+            rw_apfs_data_probe.take(),
             ahci_test_tools_uc.take(),
-        ) {
-            *PROD_GOP_VT0.lock() = None;
-            clear_gop_framebuffer_black(ctx.boot_info().framebuffer);
-        } else {
-            init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
-        }
-        let prewarmed = rxnu_bsd::dylib_cache::prewarm_core_system_dylibs(&root_vfs, true);
-        let (pc_pages, _, _) = rxnu_mach::vm::global_page_cache_stats();
-        kprintln!(
-            "[pid 0: kernel_task] SharedDylibAccelerator pre-warmed {} core Darwin dylibs ({} shared 4KiB pages resident)",
-            prewarmed,
-            pc_pages
         );
-        if !rxnu_bsd::codesign::is_cs_crypto_verify_disabled() {
-            crate::staged_tools_boot::prewarm_amfi_core_and_staged_binaries(&root_vfs);
-            let _ = rxnu_bsd::amfi::provision_adhoc_signed_macho_copy(
-                &root_vfs,
-                "/bin/ls",
-                "/usr/local/bin/ls_amfi_signed",
-                "com.apple.ls",
-            );
-        }
-        let mut ssh_seed = [0u8; 32];
-        rxnu_hal::csprng::fill_csprng_bytes(&mut ssh_seed);
-        root_vfs.provision_ephemeral_ssh_keys_if_missing(ssh_seed);
-
-        match rw_apfs_data_probe.take() {
-            Some(ProbedRwApfsData::Native(nvol, _, _)) => {
-                let _ = root_vfs.mount_rw_native_apfs_data_volume(nvol, "disk3s1");
-            }
-            Some(ProbedRwApfsData::Legacy(apfs_vol, apfs_dev, _)) => {
-                let _ = root_vfs.mount_rw_apfs_data_volume(apfs_vol, Some(apfs_dev), "disk3s1");
-            }
-            None => {}
-        }
-        root_vfs.set_interactive_serial_input(true);
     } else {
         init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
         let _ = populate_standard_system_ramfs(&root_vfs);

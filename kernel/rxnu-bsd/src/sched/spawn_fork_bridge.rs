@@ -109,8 +109,10 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
         return SyscallAction::ReturnBsdError(e.code());
     }
     let cur_euid = proc.euid.load(Ordering::Acquire);
-    if let Err(e) = proc.vfs.rlimit_ledger.check_nproc_limit(&proc.vfs, proc.pid, cur_euid) {
-        return SyscallAction::ReturnBsdError(e.code());
+    if cur_euid != 0 {
+        if let Err(e) = proc.vfs.rlimit_ledger.check_nproc_limit(&proc.vfs, proc.pid, cur_euid) {
+            return SyscallAction::ReturnBsdError(e.code());
+        }
     }
     let child_pid = proc.vfs.alloc_child_pid();
     proc.vfs.rlimit_ledger.inherit_on_fork(proc.pid, child_pid);
@@ -196,8 +198,10 @@ pub(super) fn handle_preempt_fork(fk_num: u32, frame: &SyscallFrame) -> SyscallA
         (Arc::clone(&sched.router), Arc::clone(&sched.tasks[cur].proc))
     };
     let fk_euid = proc.euid.load(Ordering::Acquire);
-    if let Err(e) = proc.vfs.rlimit_ledger.check_nproc_limit(&proc.vfs, proc.pid, fk_euid) {
-        return SyscallAction::ReturnBsdError(e.code());
+    if fk_euid != 0 {
+        if let Err(e) = proc.vfs.rlimit_ledger.check_nproc_limit(&proc.vfs, proc.pid, fk_euid) {
+            return SyscallAction::ReturnBsdError(e.code());
+        }
     }
     let child_pid = proc.vfs.alloc_child_pid();
     if fk_num == SYS_VFORK {

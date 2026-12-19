@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 90-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
+"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 96-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
 
 Extracted for Phase LXVI (`M328`, `< 400` lines):
   - Re-exports `read_guest_file_lossless_b64`, `_extract_cli_snippet_block`, `parse_vgpu_summary_counters`,
@@ -37,6 +37,7 @@ from macos26_gui_p63_workloads import P63_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p64_workloads import P64_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p65_workloads import P65_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p66_workloads import P66_DARWIN25_CLI_SENTINELS  # noqa: E402
+from macos26_gui_p67_workloads import P67_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_terminal_io import (  # noqa: E402,F401
     B64_CHUNK_BYTES, B64_MAX_SNIPPET_CHUNKS, _extract_cli_snippet_block,
     _parse_terminal_proof, parse_vgpu_summary_counters, read_guest_file_lossless_b64,
@@ -69,7 +70,7 @@ __all__ = [
     "P58_DARWIN25_CLI_SENTINELS", "P59_DARWIN25_CLI_SENTINELS",
     "P60_DARWIN25_CLI_SENTINELS", "P61_DARWIN25_CLI_SENTINELS",
     "P62_DARWIN25_CLI_SENTINELS", "P63_DARWIN25_CLI_SENTINELS",
-    "P64_DARWIN25_CLI_SENTINELS", "P65_DARWIN25_CLI_SENTINELS", "P66_DARWIN25_CLI_SENTINELS",
+    "P64_DARWIN25_CLI_SENTINELS", "P65_DARWIN25_CLI_SENTINELS", "P66_DARWIN25_CLI_SENTINELS", "P67_DARWIN25_CLI_SENTINELS",
     "_extract_cli_snippet_block", "_parse_terminal_proof",
     "build_terminal_zsh_script_cmd", "parse_hid_event_count",
     "parse_vgpu_summary_counters", "read_guest_file_lossless_b64", "run_stage_terminal",
@@ -313,6 +314,7 @@ def run_stage_terminal(
             (78, "profiling_78_verified", 72, 78, P64_DARWIN25_CLI_SENTINELS, "p64_workloads"),
             (84, "profiling_84_verified", 78, 84, P65_DARWIN25_CLI_SENTINELS, "p65_workloads"),
             (90, "profiling_90_verified", 84, 90, P66_DARWIN25_CLI_SENTINELS, "p66_workloads"),
+            (96, "profiling_96_verified", 90, 96, P67_DARWIN25_CLI_SENTINELS, "p67_workloads"),
         ):
             if len(expected_keys) >= min_n:
                 rec[prof_flag] = True

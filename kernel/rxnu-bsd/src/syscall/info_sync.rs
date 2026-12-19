@@ -28,8 +28,10 @@ impl XnuSyscallRouter {
             SYS_GETEUID => Ok(proc.euid.load(Ordering::Acquire) as i64),
             SYS_GETGID => Ok(proc.gid.load(Ordering::Acquire) as i64),
             SYS_GETEGID => Ok(proc.egid.load(Ordering::Acquire) as i64),
+            SYS_GETGROUPS => super::timer_cred_pgrp_p67::handle_sys_getgroups_p67(proc, frame),
+            SYS_SETGROUPS => super::timer_cred_pgrp_p67::handle_sys_setgroups_p67(proc, frame),
             SYS_SETUID | SYS_SETEUID | SYS_SETREUID | SYS_SETGID | SYS_SETEGID | SYS_SETREGID
-            | SYS_GETGROUPS | SYS_SETGROUPS | SYS_INITGROUPS => {
+            | SYS_INITGROUPS => {
                 let prev_euid = proc.euid.load(Ordering::Acquire);
                 let prev_egid = proc.egid.load(Ordering::Acquire);
                 let prev_ruid = proc.ruid.load(Ordering::Acquire);
@@ -83,56 +85,12 @@ impl XnuSyscallRouter {
                 let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
                 super::rlimit_rusage_p66::handle_sys_getpriority_p66(proc, tid, frame)
             }
-            SYS_GETPGRP => Ok(proc.pgid.load(Ordering::Acquire) as i64),
-            SYS_GETPGID => {
-                let raw_pid = frame.arg0_rdi as i32;
-                if raw_pid < 0 {
-                    return Err(Errno::Einval);
-                }
-                if raw_pid == 0 || (raw_pid as u32) == proc.pid {
-                    Ok(proc.pgid.load(Ordering::Acquire) as i64)
-                } else {
-                    Ok(proc.vfs.get_pid_pgid(raw_pid as u32)? as i64)
-                }
-            }
-            SYS_GETSID => {
-                let raw_pid = frame.arg0_rdi as i32;
-                if raw_pid < 0 {
-                    return Err(Errno::Einval);
-                }
-                if raw_pid == 0 || (raw_pid as u32) == proc.pid {
-                    Ok(proc.sid.load(Ordering::Acquire) as i64)
-                } else {
-                    Ok(proc.vfs.get_pid_sid(raw_pid as u32)? as i64)
-                }
-            }
-            SYS_SETPGID => {
-                let raw_pid = frame.arg0_rdi as i32;
-                let raw_pgid = frame.arg1_rsi as i32;
-                if raw_pid < 0 || raw_pgid < 0 {
-                    return Err(Errno::Einval);
-                }
-                let target_pid = if raw_pid == 0 { proc.pid } else { raw_pid as u32 };
-                let new_pgid = if raw_pgid == 0 { target_pid } else { raw_pgid as u32 };
-                if target_pid == proc.pid {
-                    proc.pgid.store(new_pgid, Ordering::Release);
-                    Ok(0)
-                } else {
-                    proc.vfs.set_pid_pgid(target_pid, new_pgid)?;
-                    Ok(0)
-                }
-            }
-            SYS_SETSID => {
-                if proc.is_session_leader.load(Ordering::Acquire) {
-                    return Err(Errno::Eperm);
-                }
-                proc.is_session_leader.store(true, Ordering::Release);
-                proc.sid.store(proc.pid, Ordering::Release);
-                proc.pgid.store(proc.pid, Ordering::Release);
-                *proc.ctty_dev.lock() = None;
-                Ok(proc.pid as i64)
-            }
-            SYS_ISSETUGID => proc.vfs.phase24.thread_cred_ugid.handle_sys_issetugid(proc, frame),
+            SYS_GETPGRP => super::timer_cred_pgrp_p67::handle_sys_getpgrp_p67(proc),
+            SYS_GETPGID => super::timer_cred_pgrp_p67::handle_sys_getpgid_p67(proc, frame),
+            SYS_GETSID => super::timer_cred_pgrp_p67::handle_sys_getsid_p67(proc, frame),
+            SYS_SETPGID => super::timer_cred_pgrp_p67::handle_sys_setpgid_p67(proc, frame),
+            SYS_SETSID => super::timer_cred_pgrp_p67::handle_sys_setsid_p67(proc),
+            SYS_ISSETUGID => super::timer_cred_pgrp_p67::handle_sys_issetugid_p67(proc, frame),
 
             SYS_GETRLIMIT => {
                 super::rlimit_rusage_p66::handle_sys_getrlimit_p66(proc, frame.arg0_rdi as u32, frame.arg1_rsi)
@@ -152,17 +110,8 @@ impl XnuSyscallRouter {
                 super::rlimit_rusage_p66::handle_sys_getrusage_p66(proc, frame.arg0_rdi as i32, frame.arg1_rsi)
             }
 
-            SYS_SETITIMER | SYS_GETITIMER => {
-                let out_va = if num == SYS_SETITIMER { frame.arg2_rdx } else { frame.arg1_rsi };
-                if out_va != 0 {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(out_va, &[0u8; 32])
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(0)
-            }
+            SYS_SETITIMER => super::timer_cred_pgrp_p67::handle_sys_setitimer_p67(proc, frame),
+            SYS_GETITIMER => super::timer_cred_pgrp_p67::handle_sys_getitimer_p67(proc, frame),
 
             SYS_GETTIMEOFDAY => {
                 let tv_va = frame.arg0_rdi;

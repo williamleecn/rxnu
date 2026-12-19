@@ -78,6 +78,7 @@ mod spawn;
 mod sysctl;
 mod sysctl_phase25;
 mod sysctl_tree;
+pub mod timer_cred_pgrp_p67;
 mod tty_dev_ioctl;
 
 pub use consts::*;
