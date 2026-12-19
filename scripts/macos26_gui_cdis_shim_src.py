@@ -240,6 +240,10 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==27&&(!g_vim_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_viet_im(app,(id)0);"
     "else if(g_rxnu_mode==28&&(!g_cafp_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_check_afp(app,(id)0);"
     "else if(g_rxnu_mode==29&&(!g_py3a_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_python3_app(app,(id)0);"
+    'if(g_rxnu_mode>=28){SEL sir=sel_registerName("isRunning");'
+    'if(class_respondsToSelector(object_getClass(app),sir)&&!((signed char(*)(id,SEL))objc_msgSend)(app,sir)){'
+    'g_rxnu_loop_entered=1;rxnu_promote_foreground_psn();rxnu_activate_app(app);'
+    '((void(*)(id,SEL))objc_msgSend)(app,sel_registerName("run"));_exit(0);}}'
     'rxnu_activate_app(app);if(tick<=20){id mw=(id)0;SEL smw=sel_registerName("modalWindow");'
     "if(class_respondsToSelector(object_getClass(app),smw))mw=((id(*)(id,SEL))objc_msgSend)(app,smw);"
     "if(!mw&&g_rxnu_mode==6&&g_wifi_win)mw=g_wifi_win;"

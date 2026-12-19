@@ -41,7 +41,7 @@ P71_SHIM_HELPERS_C_LINES: tuple[str, ...] = (
     "static void rxnu_swizzle_check_afp(void) { rxnu_swizzle_p71_common(); g_cafp_swizzled = 1; }",
     "static void rxnu_swizzle_python3_app(void) { rxnu_swizzle_p71_common(); g_py3a_swizzled = 1; }",
     "static void rxnu_present_check_afp(id app, id del) { (void)del; if (!app) return;"
-    "g_cafp_entered = 1; g_rxnu_loop_entered = 1; if (!g_cafp_swizzled) rxnu_swizzle_check_afp();"
+    "if (!g_cafp_swizzled) rxnu_swizzle_check_afp();"
     "rxnu_promote_foreground_psn(); rxnu_activate_app(app);"
     'id ttl = rxnu_nsstr("check_afp — macOS Tahoe 26.7.3");'
     "if (!g_cafp_win || rxnu_vis_titled_area(app) < 120000.0) {"
@@ -68,7 +68,7 @@ P71_SHIM_HELPERS_C_LINES: tuple[str, ...] = (
     "static void rxnu_cafp_atexit_hook(void) {"
     "if (g_rxnu_mode == 28 && g_init_done && !g_rxnu_loop_entered && !g_cafp_entered && pthread_main_np() == 1) rxnu_cafp_enter_app_loop();}",
     "static void rxnu_present_python3_app(id app, id del) { (void)del; if (!app) return;"
-    "g_py3a_entered = 1; g_rxnu_loop_entered = 1; if (!g_py3a_swizzled) rxnu_swizzle_python3_app();"
+    "if (!g_py3a_swizzled) rxnu_swizzle_python3_app();"
     "rxnu_promote_foreground_psn(); rxnu_activate_app(app);"
     'id ttl = rxnu_nsstr("Python.app — macOS Tahoe 26.7.3");'
     "if (!g_py3a_win || rxnu_vis_titled_area(app) < 120000.0) {"

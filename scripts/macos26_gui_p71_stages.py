@@ -95,7 +95,8 @@ PYTHON3_APP_STAGE_SPEC = TahoeStageSpec(
     app_name="Python.app",
     pid_key="python3_app_pid",
     agent_label=PYTHON3_APP_LABEL,
-    program_args=(PYTHON3_APP_MACHO,),
+    program_args=(PYTHON3_APP_MACHO, "-c", "pass"),
+    stdin_path="/dev/null",
     pgrep_expr='/usr/bin/pgrep -f "[P]ython.app/Contents/MacOS/Python"',
     min_changed_px=18000,
     quit_strategy="cmd_q",
@@ -106,7 +107,12 @@ PYTHON3_APP_STAGE_SPEC = TahoeStageSpec(
 
 
 def build_p71_check_afp_prep_cmd(ctx: PipelineContext) -> str:
-    return f"[ -x {sh_quote_word(CHECK_AFP_MACHO)} ] && {build_p62_stage_prep_cmd(ctx)}"
+    cafp_alias = "/System/Library/Filesystems/AppleShare/check_afp.app/Contents/MacOS/check-afp"
+    return (
+        f"[ -x {sh_quote_word(CHECK_AFP_MACHO)} ] && "
+        f"(/bin/ln -sf check_afp {sh_quote_word(cafp_alias)} 2>/dev/null || true) && "
+        f"{build_p62_stage_prep_cmd(ctx)}"
+    )
 
 
 def build_p71_python3_app_prep_cmd(ctx: PipelineContext) -> str:
