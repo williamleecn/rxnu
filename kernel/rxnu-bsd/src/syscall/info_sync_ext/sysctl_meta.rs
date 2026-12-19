@@ -1,12 +1,20 @@
 #![forbid(unsafe_code)]
 
-//! Phase LV Darwin 25 `CTL_SYSCTL` Meta-OIDs & `vfs.generic.*` `lsvfs` Introspection.
+//! Phase LV & Phase LXV (`M321`, `v64.0.0` GA) Darwin 25 `CTL_SYSCTL` Meta-OIDs,
+//! `vfs.generic.*` `lsvfs` Introspection (`msdos` index 5 + live `refcount`),
+//! & `vfs.generic.nspace` (`[3, 0, 10]`).
 
 use super::super::super::sysctl_tree::{
     SysctlOidMeta, CTLFLAG_RD, CTLTYPE_INT, CTLTYPE_NODE, CTLTYPE_OPAQUE, CTLTYPE_QUAD,
     CTLTYPE_STRING, CTLTYPE_STRUCT, SORTED_SYSCTL_LEAF_OIDS,
 };
 use super::super::super::*;
+use crate::vfs::pathconf_vfsnspace_p65::{
+    encode_vfsconf_40b, VFSCONF_TYPENUM_APFS, VFSCONF_TYPENUM_AUTOFS, VFSCONF_TYPENUM_DEVFS,
+    VFSCONF_TYPENUM_HFS, VFSCONF_TYPENUM_MSDOS, VFS_GENERIC_NSPACE_DEFAULT,
+    VFS_GENERIC_NSPACE_MIB,
+};
+use crate::vfs::RamFs;
 
 /// Supplemental lexicographically sorted leaf OIDs complementing `SORTED_SYSCTL_LEAF_OIDS`
 /// so Darwin 25 `/usr/sbin/sysctl` (`-a`, `OID_NAME` `[0, 1]`, `OID_NEXT` `[0, 2]`, `OID_OIDFMT` `[0, 4]`)
@@ -26,6 +34,7 @@ static PHASE55_EXTRA_SORTED_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[1, 297], name: "kern.tty_nin", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
     SysctlOidMeta { mib: &[1, 298], name: "kern.tty_nout", kind: CTLFLAG_RD | CTLTYPE_QUAD, fmt: "QU" },
     SysctlOidMeta { mib: &[3, 0, 1], name: "vfs.generic.maxtypenum", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[3, 0, 10], name: "vfs.generic.nspace", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[6, 109], name: "hw.optional.bmi2", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[6, 110], name: "hw.cpubrand", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 113], name: "hw.use_kernelmanagerd", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
@@ -65,6 +74,7 @@ pub(crate) fn resolve_phase55_sysctl_name_to_mib(name: &str) -> Option<&'static 
     match name {
         "vfs.generic.maxtypenum" => Some(&[3, 0, 1]),
         "vfs.generic.conf" => Some(&[3, 0, 2]),
+        "vfs.generic.nspace" => Some(VFS_GENERIC_NSPACE_MIB),
         "vfs.generic" => Some(&[3, 0]),
         "hw.cpubrand" => Some(&[6, 110]),
         "sysctl" => Some(&[0]),
@@ -195,39 +205,63 @@ pub(crate) fn try_handle_phase55_ctl_sysctl_meta(
     }
 }
 
-fn encode_darwin_vfsconf_40b(name: &[u8], typenum: i32, refcount: i32, flags: i32) -> Vec<u8> {
-    let mut b = vec![0u8; 40];
-    let n = name.len().min(15);
-    b[4..4 + n].copy_from_slice(&name[..n]);
-    b[20..24].copy_from_slice(&typenum.to_le_bytes());
-    b[24..28].copy_from_slice(&refcount.to_le_bytes());
-    b[28..32].copy_from_slice(&flags.to_le_bytes());
-    b
-}
-
-/// Evaluates `CTL_VFS` `VFS_GENERIC` (`[3, 0, ...]`) OIDs for Darwin 25 `/usr/bin/lsvfs`:
-/// - `[3, 0, 1]` (`vfs.generic.maxtypenum`): `5i32`
-/// - `[3, 0, 2, idx]` (`vfs.generic.conf.<idx>`): `40`-byte `struct vfsconf` for `1..=4`
-/// - `[3, 0, 5]` (`vfs.generic.vfsidlist`): returns `None` to delegate to `evaluate_sysctl_mib`.
-pub(crate) fn try_evaluate_phase55_vfs_sysctl(mib: &[i32]) -> Option<BsdResult<(Vec<u8>, bool)>> {
+fn eval_vfs_generic_sysctl(vfs_opt: Option<&RamFs>, mib: &[i32]) -> Option<BsdResult<(Vec<u8>, bool)>> {
     if mib.len() < 3 || mib[0] != 3 || mib[1] != 0 {
         return None;
     }
+    let live_rc = |name: &[u8], fallback: i32| -> i32 {
+        vfs_opt.map_or(fallback, |v| v.live_vfsconf_refcount(name))
+    };
     match mib[2] {
         1 if mib.len() == 3 => Some(Ok((5i32.to_le_bytes().to_vec(), true))),
         2 if mib.len() == 4 => {
-            let idx = mib[3];
-            let res = match idx {
+            let res = match mib[3] {
                 0 => Err(Errno::Enotsup),
-                1 => Ok((encode_darwin_vfsconf_40b(b"apfs", 1, 1, 0x0000_9000), false)),
-                2 => Ok((encode_darwin_vfsconf_40b(b"hfs", 2, 0, 0x0000_9000), false)),
-                3 => Ok((encode_darwin_vfsconf_40b(b"devfs", 3, 1, 0x0000_8000), false)),
-                4 => Ok((encode_darwin_vfsconf_40b(b"autofs", 4, 0, 0), false)),
+                VFSCONF_TYPENUM_APFS => Ok((
+                    encode_vfsconf_40b(b"apfs", VFSCONF_TYPENUM_APFS, live_rc(b"apfs", 1), 0x0000_9000).to_vec(),
+                    false,
+                )),
+                VFSCONF_TYPENUM_HFS => Ok((
+                    encode_vfsconf_40b(b"hfs", VFSCONF_TYPENUM_HFS, live_rc(b"hfs", 0), 0x0000_9000).to_vec(),
+                    false,
+                )),
+                VFSCONF_TYPENUM_DEVFS => Ok((
+                    encode_vfsconf_40b(b"devfs", VFSCONF_TYPENUM_DEVFS, live_rc(b"devfs", 1), 0x0000_8000).to_vec(),
+                    false,
+                )),
+                VFSCONF_TYPENUM_AUTOFS => Ok((
+                    encode_vfsconf_40b(b"autofs", VFSCONF_TYPENUM_AUTOFS, live_rc(b"autofs", 0), 0).to_vec(),
+                    false,
+                )),
+                VFSCONF_TYPENUM_MSDOS => Ok((
+                    encode_vfsconf_40b(b"msdos", VFSCONF_TYPENUM_MSDOS, live_rc(b"msdos", 0), 0).to_vec(),
+                    false,
+                )),
                 _ => Err(Errno::Einval),
             };
             Some(res)
         }
         5 if mib.len() == 3 => None,
+        10 if mib.len() == 3 => Some(Ok((VFS_GENERIC_NSPACE_DEFAULT.to_le_bytes().to_vec(), true))),
         _ => Some(Err(Errno::Enoent)),
     }
+}
+
+/// Evaluates `CTL_VFS` `VFS_GENERIC` (`[3, 0, ...]`) OIDs with backward-compatible static refcounts:
+/// - `[3, 0, 1]` (`vfs.generic.maxtypenum`): `5i32`
+/// - `[3, 0, 2, idx]` (`vfs.generic.conf.<idx>`): `40`-byte `struct vfsconf` for `1..=5`
+/// - `[3, 0, 5]` (`vfs.generic.vfsidlist`): returns `None` to delegate to `evaluate_sysctl_mib`
+/// - `[3, 0, 10]` (`vfs.generic.nspace`): `1i32`
+#[allow(dead_code)]
+pub(crate) fn try_evaluate_phase55_vfs_sysctl(mib: &[i32]) -> Option<BsdResult<(Vec<u8>, bool)>> {
+    eval_vfs_generic_sysctl(None, mib)
+}
+
+/// Live-refcount variant using `vfs.live_vfsconf_refcount(...)` for Phase LXV (`M321`).
+#[allow(dead_code)]
+pub(crate) fn try_evaluate_phase65_vfs_sysctl(
+    vfs: &RamFs,
+    mib: &[i32],
+) -> Option<BsdResult<(Vec<u8>, bool)>> {
+    eval_vfs_generic_sysctl(Some(vfs), mib)
 }

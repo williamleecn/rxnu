@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 78-CLI Matrix & Terminal Proof Builders.
+"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 84-CLI Matrix & Terminal Proof Builders.
 
-Encapsulates the 78-tool Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` developer workload commands
-(`PROFILING_78_SPECS`, preserving `72/66/60/54/48/42/35/25/20/14/8/0` profiles), dual-stack IPv4 `127.0.0.1:18080` +
+Encapsulates the 84-tool Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` developer workload commands
+(`PROFILING_84_SPECS`, preserving `78/72/66/60/54/48/42/35/25/20/14/8/0` profiles), dual-stack IPv4 `127.0.0.1:18080` +
 IPv6 `[::1]:18086` loopback HTTP gates, Multi-Core `GOMAXPROCS=2` Go async `SIGURG` preemption workload,
 `1536`-byte Base64 helpers, and backward-compatible re-exports from `macos26_gui_shims.py`.
 """
@@ -29,6 +29,11 @@ from macos26_gui_shims import (  # noqa: E402,F401
     build_ensure_tahoe_sdk_cmd, build_instlog_cleanup_cmd, build_instlog_shim_cmd, build_instlog_udp_syslog_cmd,
     build_kra_restore_cmd, build_kra_unmask_cmd, build_restore_cs_runtime_cmd, build_stage5_http_start_cmd,
     build_stage5_http_stop_cmd, seq_tokens, sh_quote_lines, sh_quote_word,
+)
+from macos26_gui_p58_workloads import (  # noqa: E402,F401
+    AA_ARCHIVE_CMD, DF_MOUNT_PS_CMD, DITTO_BOM_PKZIP_CMD, GUEST_AA_DIR, GUEST_DITTO_DIR,
+    GUEST_MH_OUT, GUEST_PB_PLIST, GUEST_XB_DIR, MALLOC_HISTORY_CMD, SANDBOX_EXEC_UPTIME_CMD,
+    SECURITY_HDIUTIL_PLIST_CMD, XAR_BSDTAR_CMD,
 )
 from macos26_gui_p59_workloads import (  # noqa: E402,F401
     BINTRANS_MD5_SHA512_CKSUM_CMD, CHFLAGS_TRUNCATE_LOCKF_STAT_CMD, CLONEFILE_EVFILT_PROC_CMD,
@@ -63,6 +68,12 @@ from macos26_gui_p64_workloads import (  # noqa: E402,F401
     P64_DARWIN25_CLI_SENTINELS, P64_VERIFIED_KEYS, PHASE64_V63_LT450_TAHOE_78CLI_AUDIT_CMD,
     PROFILING_P64_6_SPECS, SECURITY_SECRANDOM_X509_DER_TRUST_CMD,
 )
+from macos26_gui_p65_workloads import (  # noqa: E402,F401
+    CORETEXT_CFURL_FRAMEWORK_P65_CMD, FIND_XARGS_PIPELINE_P65_CMD, HEXDUMP_OD_FORMAT_P65_CMD,
+    P65_DARWIN25_CLI_SENTINELS, P65_VERIFIED_KEYS, PATHCONF_SEEKHOLE_VFSCONF_P65_CMD,
+    PHASE65_V64_LT400_TAHOE_84CLI_AUDIT_CMD, PROC_WQ_FDGUARD_KERN_COUNTS_P65_CMD,
+    PROFILING_P65_6_SPECS,
+)
 
 EXPECTED_PRODUCT_VERSION, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE = "26.7.3", "25G342", "25.6.0"
 EXPECTED_ZSH_MAJOR_MINOR, LOOPBACK_HTTP_TOKEN, TAHOE_PROOF_TOKEN = "5.9", "RXNU_LOOPBACK_HTTP_200_OK", "RXNU_TAHOE_AQUA_OK"
@@ -87,10 +98,6 @@ GUEST_APFS_PROOF_FILE = posixpath.join(GUEST_APFS_MNT_DIR, "proof.txt")
 GUEST_LEAKS_OUT, GUEST_SAMPLE_OUT, GUEST_LCTL_OUT = (
     posixpath.join(GUEST_VAR_TMP, "rx26_leaks.txt"), posixpath.join(GUEST_VAR_TMP, "rx26_sample.txt"), posixpath.join(GUEST_VAR_TMP, "rx26_lctl.txt"),
 )
-GUEST_AA_DIR, GUEST_DITTO_DIR, GUEST_XB_DIR = (
-    posixpath.join(GUEST_VAR_TMP, "rx26_aa"), posixpath.join(GUEST_VAR_TMP, "rx26_dt"), posixpath.join(GUEST_VAR_TMP, "rx26_xb"),
-)
-GUEST_MH_OUT, GUEST_PB_PLIST = posixpath.join(GUEST_VAR_TMP, "rx26_mhist.txt"), posixpath.join(GUEST_VAR_TMP, "rx26_pb.plist")
 
 DD_OD_AWK_B64_PROG = (
     'BEGIN{c="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";n=0}{for(i=1;i<=NF;i++)b[n++]=$i}'
@@ -202,56 +209,6 @@ LAUNCHCTL_PRINT_CMD = f"/bin/launchctl managername && /bin/launchctl print syste
 PMSET_CMD = "/usr/bin/pmset -g | /usr/bin/head -n 10"
 JQ_CSRUTIL_CMD = "printf '{\"rxnu\":\"tahoe-56\"}\\n' | /usr/bin/jq -r .rxnu && (/usr/bin/csrutil status || true)"
 
-AA_ARCHIVE_CMD = (
-    f"/bin/rm -rf {GUEST_AA_DIR} && /bin/mkdir -p {GUEST_AA_DIR}/src {GUEST_AA_DIR}/out && "
-    f"printf 'TAHOE_AA_58_OK\\n' > {GUEST_AA_DIR}/src/msg.txt && "
-    f"/usr/bin/aa archive -d {GUEST_AA_DIR}/src -o {GUEST_AA_DIR}/p58.aar && "
-    f"/usr/bin/aa list -i {GUEST_AA_DIR}/p58.aar && /usr/bin/aa extract -i {GUEST_AA_DIR}/p58.aar -d {GUEST_AA_DIR}/out && "
-    f'[ "$(/bin/cat {GUEST_AA_DIR}/out/msg.txt)" = "TAHOE_AA_58_OK" ] && /bin/rm -rf {GUEST_AA_DIR} && echo RXNU_TAHOE_AA_OK'
-)
-DITTO_BOM_PKZIP_CMD = (
-    f"/bin/rm -rf {GUEST_DITTO_DIR} && /bin/mkdir -p {GUEST_DITTO_DIR}/src {GUEST_DITTO_DIR}/out && "
-    f"printf 'RXNU_TAHOE_DITTO_PKZIP_OK\\n' > {GUEST_DITTO_DIR}/src/payload.txt && "
-    f"/usr/bin/ditto -c -k --norsrc {GUEST_DITTO_DIR}/src {GUEST_DITTO_DIR}/arc.zip && "
-    f"/usr/bin/ditto -x -k {GUEST_DITTO_DIR}/arc.zip {GUEST_DITTO_DIR}/out && "
-    f'[ "$(/bin/cat {GUEST_DITTO_DIR}/out/payload.txt)" = "RXNU_TAHOE_DITTO_PKZIP_OK" ] && '
-    f"/bin/cat {GUEST_DITTO_DIR}/out/payload.txt && /bin/rm -rf {GUEST_DITTO_DIR}"
-)
-MALLOC_HISTORY_CMD = (
-    f"/bin/rm -f {GUEST_MH_OUT} {GUEST_PRIV_TMP}/stack-logs.* {GUEST_VAR_TMP}/stack-logs.* 2>/dev/null; "
-    f"MallocStackLogging=lite MallocStackLoggingDirectory={GUEST_VAR_TMP} /bin/sleep 4 & SPID=$!; /bin/sleep 0.5 && "
-    f"/usr/bin/malloc_history $SPID -allBySize > {GUEST_MH_OUT} 2>&1; MRC=$?; "
-    "kill $SPID 2>/dev/null || true; wait $SPID 2>/dev/null || true; "
-    f"/usr/bin/head -n 16 {GUEST_MH_OUT}; [ \"$MRC\" -eq 0 ] && [ -s {GUEST_MH_OUT} ] && "
-    f'! /usr/bin/grep -qi "no stack logs found" {GUEST_MH_OUT} && echo RXNU_TAHOE_MALLOC_HISTORY_OK'
-)
-DF_MOUNT_PS_CMD = (
-    '/bin/df -h / && /sbin/mount | /usr/bin/head -n 8 && PS_OUT=$(/bin/ps -ax -o pid=,comm=) && [ -n "$PS_OUT" ] && '
-    'printf "%s\\n" "$PS_OUT" | /usr/bin/head -n 16 && printf "%s\\n" "$PS_OUT" | /usr/bin/grep -Eq "launchd|WindowServer" && echo RXNU_TAHOE_DF_MOUNT_PS_OK'
-)
-XAR_BSDTAR_CMD = (
-    f"/bin/rm -rf {GUEST_XB_DIR} && /bin/mkdir -p {GUEST_XB_DIR}/src {GUEST_XB_DIR}/xo {GUEST_XB_DIR}/to && "
-    f"printf 'XAR_BSDTAR_58_OK\\n' > {GUEST_XB_DIR}/src/item.txt && "
-    f"(cd {GUEST_XB_DIR}/src && /usr/bin/xar -cf {GUEST_XB_DIR}/p58.xar item.txt && /usr/bin/bsdtar -czf {GUEST_XB_DIR}/p58.tgz item.txt) && "
-    f"(cd {GUEST_XB_DIR}/xo && /usr/bin/xar -xf {GUEST_XB_DIR}/p58.xar) && /usr/bin/bsdtar -xzf {GUEST_XB_DIR}/p58.tgz -C {GUEST_XB_DIR}/to && "
-    f'[ "$(/bin/cat {GUEST_XB_DIR}/xo/item.txt)" = "XAR_BSDTAR_58_OK" ] && '
-    f'[ "$(/bin/cat {GUEST_XB_DIR}/to/item.txt)" = "XAR_BSDTAR_58_OK" ] && /bin/rm -rf {GUEST_XB_DIR} && echo RXNU_TAHOE_XAR_BSDTAR_OK'
-)
-SECURITY_HDIUTIL_PLIST_CMD = (
-    f"/bin/rm -f {GUEST_PB_PLIST} && SEC_OUT=$(/usr/bin/security error -25300 2>&1 || true) && "
-    'printf "%s\\n" "$SEC_OUT" | /usr/bin/grep -q -- "-25300" && printf "%s\\n" "$SEC_OUT" && '
-    'HP_OUT=$(/usr/bin/hdiutil plugins 2>&1 | /usr/bin/head -n 10) && [ -n "$HP_OUT" ] && printf "%s\\n" "$HP_OUT" && '
-    f"printf '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\\n<plist version=\"1.0\"><dict/></plist>\\n' > {GUEST_PB_PLIST} && "
-    f'/usr/libexec/PlistBuddy -c "Add :Phase string LVIII" -c "Add :Tools integer 42" {GUEST_PB_PLIST} && '
-    f'/usr/libexec/PlistBuddy -x -c "Print" {GUEST_PB_PLIST} && /usr/bin/plutil -lint {GUEST_PB_PLIST} >/dev/null && '
-    f'PH=$(/usr/libexec/PlistBuddy -c "Print :Phase" {GUEST_PB_PLIST}) && TL=$(/usr/libexec/PlistBuddy -c "Print :Tools" {GUEST_PB_PLIST}) && '
-    f'[ "$PH" = "LVIII" ] && [ "$TL" = "42" ] && /bin/rm -f {GUEST_PB_PLIST} && printf "RXNU_TAHOE_SEC_HDI_PB_OK:%s:%s\\n" "$PH" "$TL"'
-)
-SANDBOX_EXEC_UPTIME_CMD = (
-    '/usr/bin/sandbox-exec -p "(version 1)(allow default)" /bin/echo RXNU_TAHOE_SBX_OK && '
-    '(/usr/bin/uptime 2>/dev/null || /usr/sbin/sysctl vm.loadavg) && echo RXNU_TAHOE_SBX_UPTIME_OK'
-)
-
 PROFILING_20_SPECS: tuple[tuple[str, str], ...] = (
     ("vm_stat", "/usr/bin/vm_stat"), ("lsmp", "/usr/bin/lsmp -p 1"), ("vmmap", "/usr/bin/vmmap -summary 1"),
     ("top", "/usr/bin/top -l 1 -n 5 -s 0"), ("otool", "/usr/bin/otool -hv /bin/zsh"),
@@ -287,6 +244,7 @@ PROFILING_60_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_54_SPECS, *PROFILI
 PROFILING_66_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_60_SPECS, *PROFILING_P62_6_SPECS)
 PROFILING_72_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_66_SPECS, *PROFILING_P63_6_SPECS)
 PROFILING_78_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_72_SPECS, *PROFILING_P64_6_SPECS)
+PROFILING_84_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_78_SPECS, *PROFILING_P65_6_SPECS)
 PROFILING_14_SPECS, PROFILING_8_SPECS = PROFILING_20_SPECS[:14], PROFILING_20_SPECS[:8]
 
 
@@ -309,14 +267,14 @@ def b64_printf_stream_cmd(b64: str, width: int = 384) -> str:
 def resolve_cli_specs(cli_count: int) -> tuple[tuple[str, str], ...]:
     if cli_count <= 0:
         return ()
-    if cli_count >= 78:
-        return PROFILING_78_SPECS
+    if cli_count >= 84:
+        return PROFILING_84_SPECS
     return {
         8: PROFILING_8_SPECS, 14: PROFILING_14_SPECS, 20: PROFILING_20_SPECS,
         25: PROFILING_25_SPECS, 35: PROFILING_35_SPECS, 42: PROFILING_42_SPECS,
         48: PROFILING_48_SPECS, 54: PROFILING_54_SPECS, 60: PROFILING_60_SPECS,
-        66: PROFILING_66_SPECS, 72: PROFILING_72_SPECS,
-    }.get(cli_count, PROFILING_78_SPECS if cli_count > 72 else PROFILING_72_SPECS)
+        66: PROFILING_66_SPECS, 72: PROFILING_72_SPECS, 78: PROFILING_78_SPECS,
+    }.get(cli_count, PROFILING_84_SPECS if cli_count > 78 else PROFILING_78_SPECS)
 
 
 def build_terminal_zsh_script_cmd(cli_count: int) -> str:

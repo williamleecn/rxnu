@@ -2,6 +2,12 @@
 //! (`MIG 222` `host_create_mach_voucher`, `MIG 5400..5404` `mach_voucher_*`, and
 //! `MIG 3625..3627` `thread_{get,set,swap}_mach_voucher`).
 
+#![forbid(unsafe_code)]
+
+
+#[path = "voucher_mig_p65.rs"]
+mod voucher_mig_p65;
+use self::voucher_mig_p65::{srv_3625_thread_get_mach_voucher, srv_3626_thread_set_mach_voucher, srv_3627_thread_swap_mach_voucher};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rxnu_mach::kmsg::copyin_port_right;
@@ -9,8 +15,8 @@ use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::voucher::{
     create_voucher_send_right_from_raw_recipes, execute_voucher_attr_command,
     extract_voucher_all_attr_recipes, extract_voucher_attr_content, extract_voucher_attr_recipe,
-    get_thread_voucher, insert_voucher_send_right, lookup_voucher_port_in_task,
-    set_thread_voucher, swap_thread_voucher, voucher_from_ipc_port, IpcVoucherObject,
+    lookup_voucher_port_in_task,
+    voucher_from_ipc_port, IpcVoucherObject,
 };
 use rxnu_mach::voucher_consts::*;
 use rxnu_mach::wire::{
@@ -320,55 +326,6 @@ pub(crate) fn srv_5404_mach_voucher_debug_info(
     Ok(encode_byte_array_reply(req_hdr, &recipes))
 }
 
-fn srv_3625_thread_get_mach_voucher(
-    task: &MachTaskContext,
-    req_hdr: &MachMsgHeaderWire,
-    body: &[u8],
-) -> Result<Vec<u8>, KernReturn> {
-    let tid = resolve_target_thread_tid(task, req_hdr.msgh_remote_port)?;
-    if body.len() >= MachMsgHeaderWire::SIZE + 12 {
-        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-        r.skip_ndr()?;
-        let selector = r.read_u32()?;
-        if selector > MACH_VOUCHER_SELECTOR_EFFECTIVE {
-            return Err(KernReturn::InvalidArgument);
-        }
-    }
-    let pname = match get_thread_voucher(tid) {
-        Some(v) => insert_voucher_send_right(task, &v)?,
-        None => PortName::NULL,
-    };
-    Ok(encode_single_port_reply(req_hdr, pname))
-}
-
-fn srv_3626_thread_set_mach_voucher(
-    task: &MachTaskContext,
-    req_hdr: &MachMsgHeaderWire,
-    body: &[u8],
-) -> Result<Vec<u8>, KernReturn> {
-    let tid = resolve_target_thread_tid(task, req_hdr.msgh_remote_port)?;
-    let voucher_opt = extract_voucher_arg_from_thread_req(task, req_hdr, body)?;
-    set_thread_voucher(tid, voucher_opt);
-    Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
-}
-
-fn srv_3627_thread_swap_mach_voucher(
-    task: &MachTaskContext,
-    req_hdr: &MachMsgHeaderWire,
-    body: &[u8],
-) -> Result<Vec<u8>, KernReturn> {
-    let tid = resolve_target_thread_tid(task, req_hdr.msgh_remote_port)?;
-    let new_voucher_opt = extract_voucher_arg_from_thread_req(task, req_hdr, body)?;
-    let prev_opt = swap_thread_voucher(tid, new_voucher_opt);
-    let prev_pname = match prev_opt {
-        Some(prev_v) => insert_voucher_send_right(task, &prev_v)?,
-        None => PortName::NULL,
-    };
-    Ok(encode_single_port_reply(req_hdr, prev_pname))
-}
-
-/// Dispatches Stage M73 / M264 Mach Voucher & Thread Voucher MIG routines (`222`, `3625..3627`, `5400..5404`),
-/// returning `Some(reply_packet)` when `req_hdr.msgh_id` matches and `None` otherwise.
 pub fn try_handle_voucher_mig(
     task: &Arc<MachTaskContext>,
     req_hdr: &MachMsgHeaderWire,

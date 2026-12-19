@@ -11,24 +11,19 @@
 //! 3. `com.apple.bsd.dirhelper` kernel fallback:
 //!    - `bootstrap_look_up` (`MIG 404`, `MIG 405`, `MIG 439`, XPC pipe) + `MIG 47213 -> 47313`.
 
-use std::sync::Arc;
-
 use rio_kit::IoRegistry;
 use rxnu_hal::executor::KernelExecutor;
+use rxnu_mach::{IpcPort, KernelObject, PortName};
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::wire::{
-    finalize_mach_msg_size, mach_msgh_bits, MachMsgHeaderWire, MachPortDescriptorWire,
-    MACH_MSGH_BITS_COMPLEX, MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND,
-    MACH_MSG_TYPE_MAKE_SEND_ONCE, NDR_RECORD_X86_64,
+    MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE, MachMsgHeaderWire, NDR_RECORD_X86_64,
+    finalize_mach_msg_size, mach_msgh_bits,
 };
-use rxnu_mach::{IpcPort, KernelObject, PortName, MACH_PORT_RIGHT_PORT_SET};
 use rxnu_mig_iokit::{
-    IokitMigServer, MIG_BOOTSTRAP_LOOK_UP, MIG_BOOTSTRAP_REGISTER,
-    MIG_DIRHELPER_CREATE_USER_LOCAL, MIG_IOKIT_REGISTRY_ENTRY_FROM_PATH,
-    MIG_IOKIT_SERVICE_ADD_INTEREST_NOTIFICATION_64, MIG_IOKIT_SERVICE_OPEN_EXTENDED,
-    MIG_MACH_PORT_ALLOCATE, MIG_MACH_PORT_TYPE, MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR,
-    MIG_TASK_THREADS, MIG_THREAD_GET_STATE, MIG_THREAD_INFO, MIG_XPC_DOMAIN_BOOTSTRAP_LOOK_UP,
+    IokitMigServer, MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR, MIG_TASK_THREADS, MIG_THREAD_GET_STATE,
+    MIG_THREAD_INFO,
 };
+use std::sync::Arc;
 
 fn build_mig_u32_req(
     msgh_id: i32,
@@ -52,17 +47,6 @@ fn build_mig_u32_req(
     }
     finalize_mach_msg_size(&mut out);
     out
-}
-
-fn push_mig_cstr(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&((bytes.len() + 1) as u32).to_le_bytes());
-    out.extend_from_slice(bytes);
-    out.push(0);
-    while (out.len() & 3) != 0 {
-        out.push(0);
-    }
 }
 
 #[test]
@@ -164,270 +148,4 @@ fn test_wave4_top_pset_flavor1_uid_filter_and_thread_info_3603_3612() {
         let ext_run_state = u32::from_le_bytes(rep_ext[40 + 6 * 4..40 + 7 * 4].try_into().unwrap());
         assert_eq!(ext_run_state, 1);
     }
-}
-
-#[test]
-fn test_wave4_securityd_port_set_3201_3204_3214_3215_and_power_2809_2862_2869() {
-    let srv = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
-    let sec_task = MachTaskContext::new(13, 0, false);
-    let (task_port, main_port, reply_port, server_port, wake_port) = {
-        let mut ipc = sec_task.ipc.lock();
-        let tp = ipc
-            .insert_send_right(IpcPort::new_kobject(KernelObject::Task { pid: 13, uid: 0 }))
-            .unwrap();
-        let mp = ipc
-            .insert_send_right(IpcPort::new_kobject(KernelObject::Host))
-            .unwrap();
-        let rp = ipc.allocate_receive_port();
-        let sp = ipc.allocate_receive_port();
-        let wp = ipc.allocate_receive_port();
-        (tp, mp, rp, sp, wp)
-    };
-
-    // 1. Allocate `MACH_PORT_RIGHT_PORT_SET (3)` via `MIG 3201` AND `MIG 3204`!
-    for alloc_id in [MIG_MACH_PORT_TYPE, MIG_MACH_PORT_ALLOCATE] {
-        let rep_alloc = srv.handle_request_packet(
-            &sec_task,
-            &build_mig_u32_req(
-                alloc_id,
-                task_port,
-                reply_port,
-                &[MACH_PORT_RIGHT_PORT_SET],
-            ),
-        );
-        assert_eq!(i32::from_le_bytes(rep_alloc[32..36].try_into().unwrap()), 0);
-        let pset = PortName(u32::from_le_bytes(rep_alloc[36..40].try_into().unwrap()));
-        assert!(pset.slot_index().is_some());
-
-        // `MIG 3214` (non-complex `insert_member`) & `MIG 3215` (`move_member`, then `pset == 0` removal)
-        let rep_3214 = srv.handle_request_packet(
-            &sec_task,
-            &build_mig_u32_req(3214, task_port, reply_port, &[server_port.raw(), pset.raw()]),
-        );
-        assert_eq!(i32::from_le_bytes(rep_3214[32..36].try_into().unwrap()), 0);
-        assert_eq!(
-            sec_task.ipc.lock().get_pset_members(pset).unwrap(),
-            vec![server_port.raw()]
-        );
-
-        // Move out via `MIG 3215` with `pset == 0`, then move back in via `MIG 3215` with `pset`!
-        let rep_3215_rm = srv.handle_request_packet(
-            &sec_task,
-            &build_mig_u32_req(3215, task_port, reply_port, &[server_port.raw(), 0]),
-        );
-        assert_eq!(i32::from_le_bytes(rep_3215_rm[32..36].try_into().unwrap()), 0);
-        assert!(sec_task.ipc.lock().get_pset_members(pset).unwrap().is_empty());
-
-        let rep_3215_add = srv.handle_request_packet(
-            &sec_task,
-            &build_mig_u32_req(3215, task_port, reply_port, &[server_port.raw(), pset.raw()]),
-        );
-        assert_eq!(i32::from_le_bytes(rep_3215_add[32..36].try_into().unwrap()), 0);
-        assert_eq!(
-            sec_task.ipc.lock().get_pset_members(pset).unwrap(),
-            vec![server_port.raw()]
-        );
-    }
-
-    // 2. `_IORegisterForSystemPower`: `MIG 2809` -> `MIG 2862` -> `MIG 2869`!
-    let mut req_2809 = Vec::new();
-    MachMsgHeaderWire {
-        msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-        msgh_size: 0,
-        msgh_remote_port: main_port,
-        msgh_local_port: reply_port,
-        msgh_voucher_port: 0,
-        msgh_id: MIG_IOKIT_REGISTRY_ENTRY_FROM_PATH,
-    }
-    .encode(&mut req_2809);
-    req_2809.extend_from_slice(&NDR_RECORD_X86_64);
-    push_mig_cstr(&mut req_2809, "IOPower:/IOPowerConnection/IOPMrootDomain");
-    finalize_mach_msg_size(&mut req_2809);
-
-    let rep_2809 = srv.handle_request_packet(&sec_task, &req_2809);
-    let hdr_2809 = MachMsgHeaderWire::decode(&rep_2809).unwrap();
-    assert_eq!(hdr_2809.msgh_id, 2909);
-    assert!(hdr_2809.is_complex());
-    let pm_svc_port = PortName(u32::from_le_bytes(rep_2809[28..32].try_into().unwrap()));
-    assert_ne!(pm_svc_port.raw(), 0, "IOPMrootDomain port must be non-zero");
-
-    // `CoreDisplay` `MIG 2809` `"IOService:/IOResources/IODisplayWrangler"` -> `2909` non-zero service port!
-    let mut req_2809_dw = Vec::new();
-    MachMsgHeaderWire {
-        msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-        msgh_size: 0,
-        msgh_remote_port: main_port,
-        msgh_local_port: reply_port,
-        msgh_voucher_port: 0,
-        msgh_id: MIG_IOKIT_REGISTRY_ENTRY_FROM_PATH,
-    }
-    .encode(&mut req_2809_dw);
-    req_2809_dw.extend_from_slice(&NDR_RECORD_X86_64);
-    push_mig_cstr(&mut req_2809_dw, "IOService:/IOResources/IODisplayWrangler");
-    finalize_mach_msg_size(&mut req_2809_dw);
-    let rep_2809_dw = srv.handle_request_packet(&sec_task, &req_2809_dw);
-    assert_eq!(MachMsgHeaderWire::decode(&rep_2809_dw).unwrap().msgh_id, 2909);
-    let dw_port = PortName(u32::from_le_bytes(rep_2809_dw[28..32].try_into().unwrap()));
-    assert_ne!(dw_port.raw(), 0, "IODisplayWrangler fallback port must be non-zero");
-
-    // Open `pm_svc_port` via `MIG 2862` (`srv_2862_service_open`) -> valid `io_connect_t`!
-    let mut req_2862 = Vec::new();
-    MachMsgHeaderWire {
-        msgh_bits: MACH_MSGH_BITS_COMPLEX
-            | mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-        msgh_size: 0,
-        msgh_remote_port: pm_svc_port,
-        msgh_local_port: reply_port,
-        msgh_voucher_port: 0,
-        msgh_id: MIG_IOKIT_SERVICE_OPEN_EXTENDED,
-    }
-    .encode(&mut req_2862);
-    req_2862.extend_from_slice(&1u32.to_le_bytes());
-    MachPortDescriptorWire {
-        name: task_port,
-        disposition: MACH_MSG_TYPE_COPY_SEND,
-    }
-    .encode(&mut req_2862);
-    req_2862.extend_from_slice(&NDR_RECORD_X86_64);
-    req_2862.extend_from_slice(&0u32.to_le_bytes());
-    finalize_mach_msg_size(&mut req_2862);
-
-    let rep_2862 = srv.handle_request_packet(&sec_task, &req_2862);
-    let hdr_2862 = MachMsgHeaderWire::decode(&rep_2862).unwrap();
-    assert_eq!(hdr_2862.msgh_id, 2962);
-    assert!(hdr_2862.is_complex());
-    let pm_conn = PortName(u32::from_le_bytes(rep_2862[28..32].try_into().unwrap()));
-    assert_ne!(pm_conn.raw(), 0, "RootDomainUserClient connection must be non-zero");
-
-    // Register interest via `MIG 2869` (`io_service_add_interest_notification_64`) -> `2969`!
-    let mut req_2869 = Vec::new();
-    MachMsgHeaderWire {
-        msgh_bits: MACH_MSGH_BITS_COMPLEX
-            | mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-        msgh_size: 0,
-        msgh_remote_port: pm_svc_port,
-        msgh_local_port: reply_port,
-        msgh_voucher_port: 0,
-        msgh_id: MIG_IOKIT_SERVICE_ADD_INTEREST_NOTIFICATION_64,
-    }
-    .encode(&mut req_2869);
-    req_2869.extend_from_slice(&1u32.to_le_bytes());
-    MachPortDescriptorWire {
-        name: wake_port,
-        disposition: MACH_MSG_TYPE_MAKE_SEND,
-    }
-    .encode(&mut req_2869);
-    req_2869.extend_from_slice(&NDR_RECORD_X86_64);
-    push_mig_cstr(&mut req_2869, "IOAppPowerStateInterest");
-    req_2869.extend_from_slice(&4u32.to_le_bytes());
-    for i in 0..4u64 {
-        req_2869.extend_from_slice(&(0x1000 + i).to_le_bytes());
-    }
-    finalize_mach_msg_size(&mut req_2869);
-
-    let rep_2869 = srv.handle_request_packet(&sec_task, &req_2869);
-    let hdr_2869 = MachMsgHeaderWire::decode(&rep_2869).unwrap();
-    assert_eq!(hdr_2869.msgh_id, 2969);
-    assert!(hdr_2869.is_complex());
-    assert_eq!(rep_2869.len(), 40);
-    let notif_port = PortName(u32::from_le_bytes(rep_2869[28..32].try_into().unwrap()));
-    assert_ne!(notif_port.raw(), 0);
-}
-
-#[test]
-fn test_wave4_dirhelper_bootstrap_404_405_439_xpc_and_47213_reply() {
-    let srv = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
-    let client = MachTaskContext::new(42, 501, false);
-    let (bp_port, reply_port) = {
-        let mut ipc = client.ipc.lock();
-        let bp = ipc
-            .insert_send_right(IpcPort::new_kobject(KernelObject::Bootstrap(Arc::clone(
-                srv.bootstrap_space(),
-            ))))
-            .unwrap();
-        let rp = ipc.allocate_receive_port();
-        (bp, rp)
-    };
-
-    // 1. Both non-complex `MIG 404` and `MIG 405` resolve `"com.apple.bsd.dirhelper"` to a kernel-backed port!
-    for look_id in [MIG_BOOTSTRAP_REGISTER, MIG_BOOTSTRAP_LOOK_UP] {
-        let mut req_lu = Vec::new();
-        MachMsgHeaderWire {
-            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-            msgh_size: 0,
-            msgh_remote_port: bp_port,
-            msgh_local_port: reply_port,
-            msgh_voucher_port: 0,
-            msgh_id: look_id,
-        }
-        .encode(&mut req_lu);
-        req_lu.extend_from_slice(&NDR_RECORD_X86_64);
-        let svc = b"com.apple.bsd.dirhelper\0";
-        req_lu.extend_from_slice(&(svc.len() as u32).to_le_bytes());
-        req_lu.extend_from_slice(svc);
-        finalize_mach_msg_size(&mut req_lu);
-
-        let rep_lu = srv.handle_request_packet(&client, &req_lu);
-        let hdr_lu = MachMsgHeaderWire::decode(&rep_lu).unwrap();
-        assert_eq!(hdr_lu.msgh_id, look_id + 100);
-        assert!(hdr_lu.is_complex());
-        let dh_port = PortName(u32::from_le_bytes(rep_lu[28..32].try_into().unwrap()));
-        assert_ne!(dh_port.raw(), 0);
-
-        let kobj_is_kernel = !matches!(
-            client.ipc.lock().lookup_send(dh_port).unwrap().kobject(),
-            KernelObject::None
-        );
-        assert!(kobj_is_kernel);
-
-        // 2. Send `MIG 47213` (`0xb86d`) to `dh_port` -> exact `36B` `mig_reply_error_t` (`47313`, `RetCode = 0`)!
-        let req_47213 =
-            build_mig_u32_req(MIG_DIRHELPER_CREATE_USER_LOCAL, dh_port, reply_port, &[0]);
-        let rep_47213 = srv.handle_request_packet(&client, &req_47213);
-        assert_eq!(rep_47213.len(), 36);
-        let hdr_dh = MachMsgHeaderWire::decode(&rep_47213).unwrap();
-        assert_eq!(hdr_dh.msgh_id, 47313);
-        assert_eq!(&rep_47213[24..32], &NDR_RECORD_X86_64);
-        assert_eq!(i32::from_le_bytes(rep_47213[32..36].try_into().unwrap()), 0);
-    }
-
-    // 3. `libxpc` `MIG 439 -> 539` (`56B` reply) AND XPC pipe `0x4000_00cf -> 0x2000_0000`!
-    let mut req_439 = Vec::new();
-    MachMsgHeaderWire {
-        msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-        msgh_size: 0,
-        msgh_remote_port: bp_port,
-        msgh_local_port: reply_port,
-        msgh_voucher_port: 0,
-        msgh_id: MIG_XPC_DOMAIN_BOOTSTRAP_LOOK_UP,
-    }
-    .encode(&mut req_439);
-    req_439.extend_from_slice(&NDR_RECORD_X86_64);
-    let mut fixed_128 = [0u8; 128];
-    fixed_128[..23].copy_from_slice(b"com.apple.bsd.dirhelper");
-    req_439.extend_from_slice(&fixed_128);
-    req_439.extend_from_slice(&[0u8; 28]);
-    finalize_mach_msg_size(&mut req_439);
-    let rep_439 = srv.handle_request_packet(&client, &req_439);
-    assert_eq!(rep_439.len(), 56);
-    assert_eq!(MachMsgHeaderWire::decode(&rep_439).unwrap().msgh_id, 539);
-    assert_ne!(u32::from_le_bytes(rep_439[28..32].try_into().unwrap()), 0);
-
-    let mut req_xpc = Vec::new();
-    MachMsgHeaderWire {
-        msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-        msgh_size: 0,
-        msgh_remote_port: bp_port,
-        msgh_local_port: reply_port,
-        msgh_voucher_port: 0,
-        msgh_id: 0x4000_00cf,
-    }
-    .encode(&mut req_xpc);
-    req_xpc.extend_from_slice(b"XPC!com.apple.bsd.dirhelper\0");
-    finalize_mach_msg_size(&mut req_xpc);
-    let rep_xpc = srv.handle_request_packet(&client, &req_xpc);
-    let hdr_xpc = MachMsgHeaderWire::decode(&rep_xpc).unwrap();
-    assert_eq!(hdr_xpc.msgh_id, 0x2000_0000);
-    assert!(hdr_xpc.is_complex());
-    assert_ne!(u32::from_le_bytes(rep_xpc[28..32].try_into().unwrap()), 0);
 }

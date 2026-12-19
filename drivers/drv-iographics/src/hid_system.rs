@@ -27,7 +27,7 @@ use crate::consts::*;
 pub use crate::hid_keymap::*;
 use crate::wire::IoGBounds;
 
-struct HidCore {
+pub(crate) struct HidCore {
     self_entry: IrqSpinLock<Weak<RegistryEntry>>,
     next_client_id: AtomicU64,
     state: IrqSpinLock<HidState>,

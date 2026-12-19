@@ -4,9 +4,10 @@
 //! (including macOS 26.7.3 Tahoe `25G342` / Darwin `25.6.0` `BaseSystem` `/sbin/launchd`,
 //! `logd` `bootsessionuuid`, `libsystem_darwin` `os_variant`, `Seatbelt` `kern.sandbox_summary`,
 //! `vfs.generic.vfsidlist` `[3, 0, 5]`, `security.mac.amfi.{allow_any_signature,dyld_policy_allow_all}`,
-//! `CTL_USER`/`USER_CS_PATH`, & `net.inet.{tcp,udp,raw}.pcblist_n` MIBs).
+//! `CTL_USER`/`USER_CS_PATH`, `net.inet.{tcp,udp,raw}.pcblist_n`, & Phase LXV `kern.*` `[1, 300..=306]`).
 
 mod darwin_ident;
+mod kern_introspect_p65;
 mod net_hw_io;
 
 pub(super) use self::darwin_ident::{
@@ -73,83 +74,7 @@ pub(super) fn apply_sysctl_write_if_any(
     if newlen < 4 {
         return;
     }
-    if (mib[0], mib[1]) == (1, 209)
-        && newlen >= crate::thread_rt_workgroup::THREAD_RT_CTL_WIRE_LEN
-    {
-        if let Ok(raw24) = proc
-            .task
-            .vm
-            .lock()
-            .read_user_bytes(newp, crate::thread_rt_workgroup::THREAD_RT_CTL_WIRE_LEN)
-        {
-            let _ = proc
-                .vfs
-                .phase26
-                .thread_rt_workgroup
-                .apply_sysctl_ctl_wire(proc.pid, &raw24);
-        }
-        return;
-    }
-    if (mib[0], mib[1]) == (1, 214) && newlen >= crate::atm_bank_voucher::ATM_BANK_CTL_WIRE_LEN {
-        if let Ok(raw24) = proc
-            .task
-            .vm
-            .lock()
-            .read_user_bytes(newp, crate::atm_bank_voucher::ATM_BANK_CTL_WIRE_LEN)
-        {
-            let _ = proc
-                .vfs
-                .phase27
-                .atm_bank_voucher
-                .apply_sysctl_ctl_wire(proc.pid, &raw24);
-        }
-        return;
-    }
-    if (mib[0], mib[1]) == (1, 217) && newlen >= crate::mk_timer_sem::MK_TIMER_SEM_CTL_WIRE_LEN {
-        if let Ok(raw24) = proc
-            .task
-            .vm
-            .lock()
-            .read_user_bytes(newp, crate::mk_timer_sem::MK_TIMER_SEM_CTL_WIRE_LEN)
-        {
-            let _ = proc
-                .vfs
-                .phase28
-                .mk_timer_sem
-                .apply_sysctl_ctl_wire(proc.pid, &raw24);
-        }
-        return;
-    }
-    if (mib[0], mib[1]) == (1, 219)
-        && newlen >= crate::dyld_named_entry::DYLD_NAMED_CTL_WIRE_LEN
-    {
-        if let Ok(raw24) = proc
-            .task
-            .vm
-            .lock()
-            .read_user_bytes(newp, crate::dyld_named_entry::DYLD_NAMED_CTL_WIRE_LEN)
-        {
-            let _ = proc
-                .vfs
-                .phase28
-                .dyld_named_entry
-                .apply_sysctl_ctl_wire(proc.pid, &raw24);
-        }
-        return;
-    }
-    if (mib[0], mib[1]) == (1, 222) && newlen >= crate::mach_clock_rpc::MACH_CLOCK_CTL_WIRE_LEN {
-        if let Ok(raw24) = proc
-            .task
-            .vm
-            .lock()
-            .read_user_bytes(newp, crate::mach_clock_rpc::MACH_CLOCK_CTL_WIRE_LEN)
-        {
-            let _ = proc
-                .vfs
-                .phase29
-                .mach_clock_rpc
-                .apply_sysctl_ctl_wire(proc.pid, &raw24);
-        }
+    if kern_introspect_p65::try_apply_phase_ctl_wire(proc, mib, newp, newlen) {
         return;
     }
     if (mib[0], mib[1]) == (1, 108) && newlen >= 8 && proc.pid == 1 {
@@ -401,6 +326,7 @@ pub(super) fn evaluate_sysctl_mib(
                 .to_vec(),
             true,
         )),
+        (1, leaf @ 300..=306) => kern_introspect_p65::try_evaluate_kern_p65(proc, leaf),
         (3, 0) if mib == [3, 0, 5] => Ok((proc.vfs.encode_vfsidlist_bytes(), false)),
         _ => net_hw_io::evaluate_non_kern_sysctl_mib(proc, mib, is_native),
     }

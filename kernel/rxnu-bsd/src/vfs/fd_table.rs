@@ -364,86 +364,9 @@ impl FdTable {
         );
         Ok(fd)
     }
-
-    pub fn clone_fd_entry(&self, fd: i32) -> BsdResult<OpenFileDesc> {
-        let desc = self.table.get(&fd).cloned().ok_or(Errno::Ebadf)?;
-        Self::record_entry_holder_pid(&desc.file.entry, self.owner_pid);
-        Ok(desc)
-    }
-
-    pub fn install_any_free_fd(&mut self, mut desc: OpenFileDesc) -> BsdResult<i32> {
-        let fd = self.alloc_free_fd_from(0)?;
-        desc.fd_flags &= !FD_CLOEXEC;
-        desc.guard_id = 0;
-        desc.guard_flags = 0;
-        Self::record_entry_holder_pid(&desc.file.entry, self.owner_pid);
-        self.table.insert(fd, desc);
-        Ok(fd)
-    }
-
-    pub fn install_inherited_fd(&mut self, dst_fd: i32, mut desc: OpenFileDesc) -> BsdResult<()> {
-        if !(0..1024).contains(&dst_fd) {
-            return Err(Errno::Ebadf);
-        }
-        desc.fd_flags &= !FD_CLOEXEC;
-        desc.guard_id = 0;
-        desc.guard_flags = 0;
-        Self::record_entry_holder_pid(&desc.file.entry, self.owner_pid);
-        self.table.insert(dst_fd, desc);
-        Ok(())
-    }
-
-    pub fn close_unlisted_fds(&mut self, keep: &alloc::collections::BTreeSet<i32>) {
-        self.table.retain(|fd, _| keep.contains(fd));
-    }
-
-    pub fn close_all(&mut self) {
-        self.table.clear();
-    }
-
-    pub fn close(&mut self, fd: i32) -> BsdResult<()> {
-        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        self.vfs.guarded_fd.check_unguarded_close(self.owner_pid, fd, entry)?;
-        crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.clear_fd_nosigpipe(self.owner_pid, fd);
-        if let Some(rem) = self.table.remove(&fd) {
-            match rem.file.entry {
-                VfsEntry::Socket(sid) => {
-                    let _ = self.vfs.phase25.kctl_utun.disconnect_session_by_key(self.owner_pid, sid as u64);
-                }
-                VfsEntry::BpfDev(slot) => self.vfs.phase26.bpf_filter.close_slot_raw(slot as usize),
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    pub fn guarded_close(&mut self, fd: i32, guard_id: u64) -> BsdResult<()> {
-        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        self.vfs.guarded_fd.check_guarded_close(self.owner_pid, fd, entry, guard_id)?;
-        crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.clear_fd_nosigpipe(self.owner_pid, fd);
-        let _ = self.table.remove(&fd);
-        Ok(())
-    }
-
-    pub fn change_fdguard(
-        &mut self,
-        fd: i32,
-        old_guard: u64,
-        new_guard: u64,
-        new_guard_flags: u32,
-    ) -> BsdResult<u32> {
-        let entry = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
-        if entry.guard_id != old_guard {
-            return Err(Errno::Eperm);
-        }
-        let prev_flags = entry.guard_flags;
-        entry.guard_id = new_guard;
-        entry.guard_flags = new_guard_flags;
-        Ok(prev_flags)
-    }
 }
 
+#[path = "fd_table_close_p65.rs"]
+mod fd_table_close_p65;
 #[path = "fd_table_rw.rs"]
 mod fd_table_rw;
-#[path = "fd_poll_dup_tty.rs"]
-mod fd_poll_dup_tty;

@@ -118,7 +118,7 @@ impl ProcFdInfoExtSubsystem {
         out
     }
 
-    fn encode_guard_info_from_entry(ent: &FdEntry) -> [u8; SIZEOF_PROC_FDGUARDINFO] {
+    pub(crate) fn encode_guard_info_from_entry(ent: &FdEntry) -> [u8; SIZEOF_PROC_FDGUARDINFO] {
         let is_guarded = u32::from(ent.guard_id != 0);
         let guard_tag_hash = if ent.guard_id != 0 {
             hash_guard_id_fnv1a(ent.guard_id)
@@ -165,6 +165,46 @@ impl ProcFdInfoExtSubsystem {
             _ => return Err(Errno::Einval),
         };
 
+        Ok(ProcFdChannelInfoWire {
+            open_flags: bsd_to_darwin_open_flags(ent.file.flags()),
+            fd_flags: ent.fd_flags,
+            channel_handle,
+            ring_slots,
+            is_nexus,
+        }
+        .encode())
+    }
+
+    pub(crate) fn encode_channel_info_from_vfs(
+        vfs: &crate::vfs::RamFs,
+        owner_task: Option<&MachTaskContext>,
+        ent: &FdEntry,
+    ) -> BsdResult<[u8; SIZEOF_PROC_FDCHANNELINFO]> {
+        let (channel_handle, ring_slots, is_nexus) = match ent.file.entry {
+            VfsEntry::SkywalkChannel(chan_handle) => {
+                let mut slots = SKYWALK_RING_SLOTS;
+                if let (Some(arena_va), Some(task_ref)) =
+                    (vfs.skywalk.channel_arena_vaddr(chan_handle), owner_task)
+                {
+                    if let Some(hdr_va) = arena_va.checked_add(SKYWALK_TX_RING_HDR_OFF as u64) {
+                        if let Ok(raw) = task_ref
+                            .vm
+                            .lock()
+                            .read_user_bytes(hdr_va, SKYWALK_RING_HDR_WIRE_BYTES)
+                        {
+                            if let Some(hdr) = TxRingHeaderWire::decode(&raw) {
+                                if hdr.slot_count != 0 {
+                                    slots = hdr.slot_count;
+                                }
+                            }
+                        }
+                    }
+                }
+                (chan_handle, slots, 0u32)
+            }
+            VfsEntry::SkywalkCtl(ctl_handle) => (ctl_handle, 0u32, 1u32),
+            _ => return Err(Errno::Einval),
+        };
         Ok(ProcFdChannelInfoWire {
             open_flags: bsd_to_darwin_open_flags(ent.file.flags()),
             fd_flags: ent.fd_flags,

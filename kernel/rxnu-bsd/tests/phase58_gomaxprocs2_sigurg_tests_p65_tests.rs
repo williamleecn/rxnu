@@ -1,0 +1,334 @@
+#![forbid(unsafe_code)]
+
+//! Phase LVIII (`M287b`) — Go 1.23 `GOMAXPROCS=2` `SIGURG` Async Preemption Integration Tests
+//! (Part 1: `bsdthread_create` Mask Inheritance, `bsdthread_terminate` Cleanup, and Concurrent
+//! `M0`/`M1` Per-Thread `SIGURG` + `sigreturn` + `__disable_threadsignal`).
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use rio_kit::IoRegistry;
+use rxnu_bsd::macos_cli_go_py_consts::{
+    DARWIN_MINSIGSTKSZ, DarwinMContext64, DarwinStackT, DarwinUContext64, SA_64REGSET,
+    SA_ONSTACK, SA_RESTART, SA_SIGINFO, SA_USERTRAMP, UC_FLAVOR_64,
+};
+use rxnu_bsd::proc::BsdProcess;
+use rxnu_bsd::sched::{
+    SchedProcState, ScheduledProcess, SchedulerInner, ap_preempt, dispatch_preempt_syscall,
+    smp_preempt, with_global_preempt_sched,
+};
+use rxnu_bsd::signal::{SIGURG, SigActionEntry, UNBLOCKABLE_SIG_MASK};
+use rxnu_bsd::syscall::{
+    SYS_DISABLE_THREADSIGNAL, SYS_PTHREAD_KILL, SYS_SIGALTSTACK, SYS_SIGRETURN, SyscallStats,
+    XnuSyscallRouter,
+};
+use rxnu_bsd::vfs::RamFs;
+use rxnu_hal::arch::{
+    PreemptDecision, SYSCALL_CLASS_UNIX, SavedRing3Context, SyscallAction, SyscallFrame,
+    encode_xnu_syscall, set_active_syscall_user_gs_base,
+};
+use rxnu_hal::executor::KernelExecutor;
+use rxnu_mach::{IpcPort, KernelObject};
+use rxnu_mach::vm::VmProt;
+use rxnu_mig_iokit::IokitMigServer;
+
+const GO_SIGTRAMP_RIP: u64 = 0x0000_0001_0008_1000;
+
+const GO_SIGHANDLER_RIP: u64 = 0x0000_0001_0008_2000;
+
+static SCHED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[allow(clippy::too_many_arguments)]
+fn bsd_frame6(
+    num: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    user_rip: u64,
+    user_rsp: u64,
+) -> SyscallFrame {
+    SyscallFrame {
+        raw_rax: encode_xnu_syscall(SYSCALL_CLASS_UNIX, num),
+        arg0_rdi: a0,
+        arg1_rsi: a1,
+        arg2_rdx: a2,
+        arg3_r10: a3,
+        arg4_r8: a4,
+        arg5_r9: a5,
+        user_rip,
+        user_rsp,
+        user_rflags: 0x202,
+        rbx: 0,
+        rbp: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_bsd(
+    num: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    rip: u64,
+    rsp: u64,
+) -> SyscallAction {
+    dispatch_preempt_syscall(&bsd_frame6(num, a0, a1, a2, a3, a4, a5, rip, rsp))
+}
+
+fn make_router() -> Arc<XnuSyscallRouter> {
+    XnuSyscallRouter::new(IokitMigServer::new(
+        IoRegistry::new(),
+        Arc::new(KernelExecutor::new()),
+    ))
+}
+
+fn make_go_thread_task(
+    proc: &Arc<BsdProcess>,
+    tid: u64,
+    is_main_thread: bool,
+    rip: u64,
+    rsp: u64,
+    gs_base: u64,
+    state: SchedProcState,
+) -> (ScheduledProcess, u32) {
+    proc.register_thread(tid, gs_base);
+    let port = proc
+        .task
+        .ipc
+        .lock()
+        .insert_send_right(IpcPort::new_kobject(KernelObject::Thread { tid, pid: proc.pid }))
+        .unwrap()
+        .raw();
+    let mut ctx = SavedRing3Context::new_entry(rip, rsp, 0, proc.cr3_phys());
+    ctx.user_gs_base = gs_base;
+    let task = ScheduledProcess {
+        proc: Arc::clone(proc),
+        tid,
+        is_main_thread,
+        ctx,
+        state,
+        preemptions_taken: 0,
+        syscalls_made: 0,
+        io_wait_deadline_ns: None,
+        sleep_is_post_syscall: false,
+    };
+    (task, port)
+}
+
+struct Go3ThreadHarness {
+    proc: Arc<BsdProcess>,
+    scratch_va: u64,
+    stacks_va: u64,
+    m0_tid: u64,
+    m1_tid: u64,
+    sysmon_tid: u64,
+    m0_port: u32,
+    m1_port: u32,
+}
+
+fn setup_go_3thread_harness(pid: u32, scratch_hint: u64, stacks_hint: u64) -> Go3ThreadHarness {
+    let vfs = RamFs::new(false);
+    let proc = BsdProcess::spawn_new(pid, 501, Arc::clone(&vfs), false);
+    let scratch_va = proc
+        .task
+        .vm
+        .lock()
+        .map_anonymous_or_file(scratch_hint, 0x4000, &[], VmProt::RW)
+        .unwrap();
+    let stacks_va = proc
+        .task
+        .vm
+        .lock()
+        .map_anonymous_or_file(stacks_hint, 0x4_0000, &[], VmProt::RW)
+        .unwrap();
+    let m0_tid = proc.main_tid();
+    let m1_tid = proc.alloc_tid();
+    let sysmon_tid = proc.alloc_tid();
+    let (m0_task, m0_port) = make_go_thread_task(
+        &proc, m0_tid, true, 0x1001_1110, stacks_va + 0x0FC0, 0x6100_1000, SchedProcState::Running,
+    );
+    let (m1_task, m1_port) = make_go_thread_task(
+        &proc, m1_tid, false, 0x1001_2220, stacks_va + 0x1FC0, 0x6100_2000, SchedProcState::Ready,
+    );
+    let (sysmon_task, _) = make_go_thread_task(
+        &proc, sysmon_tid, false, 0x1001_3330, stacks_va + 0x2FC0, 0x6100_3000, SchedProcState::Ready,
+    );
+    with_global_preempt_sched(|slot| {
+        *slot = Some(SchedulerInner {
+            router: make_router(),
+            tasks: alloc::vec![m0_task, m1_task, sysmon_task],
+            current_idx: 0,
+            context_switches: 0,
+            timer_ticks: 0,
+            stats: SyscallStats::default(),
+            prune_exited: false,
+            workq_pool: BTreeMap::new(),
+            workq_pending_plain: BTreeMap::new(),
+            smp_balancer: smp_preempt::SmpPreemptBalancer::with_online_cpus(2),
+        });
+    });
+    Go3ThreadHarness { proc, scratch_va, stacks_va, m0_tid, m1_tid, sysmon_tid, m0_port, m1_port }
+}
+
+fn select_running_idx(idx: usize) {
+    ap_preempt::set_cpu_active_task_idx(0, idx);
+    ap_preempt::set_cpu_active_task_idx(1, usize::MAX);
+    with_global_preempt_sched(|slot| {
+        let s = slot.as_mut().unwrap();
+        for (i, t) in s.tasks.iter_mut().enumerate() {
+            if i != idx && t.state == SchedProcState::Running {
+                t.state = SchedProcState::Ready;
+            }
+        }
+        s.tasks[idx].state = SchedProcState::Running;
+        s.current_idx = idx;
+        let _ = set_active_syscall_user_gs_base(s.tasks[idx].ctx.user_gs_base);
+    });
+}
+
+fn cleanup_sched() {
+    ap_preempt::set_cpu_active_task_idx(0, usize::MAX);
+    ap_preempt::set_cpu_active_task_idx(1, usize::MAX);
+    with_global_preempt_sched(|s| *s = None);
+    let _ = set_active_syscall_user_gs_base(0);
+}
+
+fn install_go_sigurg_handler_and_altstacks(
+    proc: &Arc<BsdProcess>,
+    scratch_va: u64,
+    thread_slots: &[(usize, u64)],
+) {
+    proc.signals
+        .lock()
+        .set_action(
+            SIGURG,
+            SigActionEntry {
+                handler_rip: GO_SIGHANDLER_RIP,
+                tramp_rip: GO_SIGTRAMP_RIP,
+                sa_mask: 0xFFFF_FFFF,
+                sa_flags: SA_ONSTACK | SA_RESTART | SA_SIGINFO | SA_USERTRAMP | SA_64REGSET,
+            },
+        )
+        .unwrap();
+
+    for &(task_idx, alt_sp) in thread_slots {
+        let _ = proc
+            .task
+            .vm
+            .lock()
+            .map_anonymous_or_file(alt_sp, DARWIN_MINSIGSTKSZ as usize, &[], VmProt::RW)
+            .unwrap();
+        let st = DarwinStackT::new(alt_sp, DARWIN_MINSIGSTKSZ, 0);
+        proc.task.vm.lock().write_user_bytes(scratch_va, &st.encode()).unwrap();
+        select_running_idx(task_idx);
+        let rsp = with_global_preempt_sched(|s| s.as_ref().unwrap().tasks[task_idx].ctx.rsp);
+        assert!(matches!(
+            call_bsd(SYS_SIGALTSTACK, scratch_va, 0, 0, 0, 0, 0, 0x1000_0100, rsp),
+            SyscallAction::ReturnToUser(0)
+        ));
+    }
+}
+
+fn decode_delivered_darwin_frame(proc: &BsdProcess, uctx_va: u64) -> (DarwinUContext64, DarwinMContext64) {
+    let mut vm = proc.task.vm.lock();
+    let u56 = vm.read_user_bytes(uctx_va, DarwinUContext64::SIZE).unwrap();
+    let uctx = DarwinUContext64::decode(&u56).unwrap();
+    let mraw = vm.read_user_bytes(uctx.uc_mcontext, DarwinMContext64::SIZE).unwrap();
+    let mctx = DarwinMContext64::decode(&mraw).unwrap();
+    (uctx, mctx)
+}
+
+#[test]
+fn test_m287b_2_concurrent_m0_m1_independent_sigurg_sa_mask_all_sigreturn_and_disable_threadsignal() {
+    let _guard = SCHED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cleanup_sched();
+    let h = setup_go_3thread_harness(5802, 0x2200_0000, 0x7100_0000);
+    h.proc.signals.lock().set_blocked_mask_for_thread(h.m0_tid, true, 0);
+    h.proc.signals.lock().set_blocked_mask_for_thread(h.m1_tid, false, 0);
+    h.proc.signals.lock().set_blocked_mask_for_thread(h.sysmon_tid, false, 0);
+    install_go_sigurg_handler_and_altstacks(&h.proc, h.scratch_va, &[(0, 0x3200_0000), (1, 0x3202_0000)]);
+
+    // 1. `sysmon` sends `SIGURG` (`sa_mask = 0xFFFF_FFFF`) to M0: M0 masks all signals, M1 stays unmasked (`0`)!
+    select_running_idx(2);
+    assert!(matches!(
+        call_bsd(SYS_PTHREAD_KILL, h.m0_port as u64, SIGURG as u64, 0, 0, 0, 0, 0x1001_3340, h.stacks_va + 0x2FC0),
+        SyscallAction::ReturnToUser(0)
+    ));
+    let m0_uctx_va = with_global_preempt_sched(|slot| {
+        let s = slot.as_mut().unwrap();
+        s.tasks[2].state = SchedProcState::Ready;
+        match s.activate_ready_task_with_signals(0, 2) {
+            PreemptDecision::SwitchTo(sig_ctx) => {
+                assert_eq!(sig_ctx.rip, GO_SIGTRAMP_RIP);
+                assert_eq!(sig_ctx.rdi, GO_SIGHANDLER_RIP);
+                sig_ctx.r8
+            }
+            other => panic!("expected SwitchTo M0 SIGURG handler, got {:?}", other),
+        }
+    });
+    assert_eq!(h.proc.signals.lock().blocked_mask_for_thread(h.m0_tid), !UNBLOCKABLE_SIG_MASK);
+    assert_eq!(h.proc.signals.lock().blocked_mask_for_thread(h.m1_tid), 0);
+
+    // 2. While M0 is inside its handler, `sysmon` sends `SIGURG` to M1 -> AP#1 claims M1 with `uc_sigmask == 0`!
+    select_running_idx(2);
+    assert!(matches!(
+        call_bsd(SYS_PTHREAD_KILL, h.m1_port as u64, SIGURG as u64, 0, 0, 0, 0, 0x1001_3350, h.stacks_va + 0x2FC0),
+        SyscallAction::ReturnToUser(0)
+    ));
+    assert!(h.proc.signals.lock().has_deliverable_for_thread(h.proc.pid, h.m1_tid));
+
+    let m1_uctx_va = with_global_preempt_sched(|slot| {
+        let s = slot.as_mut().unwrap();
+        s.tasks[0].state = SchedProcState::Running;
+        s.tasks[2].state = SchedProcState::SleepingUntilNs(u64::MAX);
+        s.tasks[1].state = SchedProcState::Ready;
+        let (sig_ctx, _) = s.claim_ready_task_for_cpu(1).expect("AP#1 must claim M1");
+        assert_eq!(sig_ctx.rip, GO_SIGTRAMP_RIP);
+        sig_ctx.r8
+    });
+    let (m1_uctx, m1_mctx) = decode_delivered_darwin_frame(&h.proc, m1_uctx_va);
+    assert_eq!(m1_uctx.uc_sigmask, 0);
+    assert_eq!(m1_mctx.ss.rip, 0x1001_2220);
+
+    // 3. M0 calls `#184 sigreturn`: M0 unmasks to `0` and syncs `tasks[0].ctx`, while M1 remains masked!
+    select_running_idx(0);
+    match call_bsd(SYS_SIGRETURN, m0_uctx_va, UC_FLAVOR_64 as u64, 0, 0, 0, 0, GO_SIGTRAMP_RIP + 16, 0x3200_7000) {
+        SyscallAction::SwitchToRing3Context(ctx) => assert_eq!(ctx.rip, 0x1001_1110),
+        other => panic!("expected SwitchToRing3Context on M0 sigreturn, got {:?}", other),
+    }
+    with_global_preempt_sched(|s| assert_eq!(s.as_ref().unwrap().tasks[0].ctx.rip, 0x1001_1110));
+    assert_eq!(h.proc.signals.lock().blocked_mask_for_thread(h.m0_tid), 0);
+    assert_eq!(h.proc.signals.lock().blocked_mask_for_thread(h.m1_tid), !UNBLOCKABLE_SIG_MASK);
+
+    // 4. M1 calls `#184 sigreturn`: M1 unmasks to `0`.
+    select_running_idx(1);
+    match call_bsd(SYS_SIGRETURN, m1_uctx_va, UC_FLAVOR_64 as u64, 0, 0, 0, 0, GO_SIGTRAMP_RIP + 16, 0x3202_7000) {
+        SyscallAction::SwitchToRing3Context(ctx) => assert_eq!(ctx.rip, 0x1001_2220),
+        other => panic!("expected SwitchToRing3Context on M1 sigreturn, got {:?}", other),
+    }
+    assert_eq!(h.proc.signals.lock().blocked_mask_for_thread(h.m1_tid), 0);
+
+    // 5. `#331 __disable_threadsignal(1)` on `sysmon` isolates signal suppression strictly to `sysmon`.
+    select_running_idx(2);
+    assert!(matches!(
+        call_bsd(SYS_DISABLE_THREADSIGNAL, 1, 0, 0, 0, 0, 0, 0x1001_3360, h.stacks_va + 0x2FC0),
+        SyscallAction::ReturnToUser(0)
+    ));
+    assert!(h.proc.vfs.phase24.pthread_cwd_cancel.is_threadsignal_disabled(h.proc.pid, h.sysmon_tid));
+    assert!(!h.proc.vfs.phase24.pthread_cwd_cancel.is_threadsignal_disabled(h.proc.pid, h.m0_tid));
+    assert_eq!(h.proc.signals.lock().blocked_mask_for_thread(h.sysmon_tid), !UNBLOCKABLE_SIG_MASK);
+    assert_eq!(h.proc.signals.lock().blocked_mask_for_thread(h.m0_tid), 0);
+    assert_eq!(h.proc.signals.lock().blocked_mask_for_thread(h.m1_tid), 0);
+    cleanup_sched();
+}

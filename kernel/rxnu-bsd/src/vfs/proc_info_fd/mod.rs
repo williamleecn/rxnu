@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! Stage M43 (`v7.3.0`), Phase LVI (`M279`), Phase LXI (`M302`), Phase LXII (`M307`),
-//! Phase LXIII (`M312`), & Phase LXIV (`M317`) — `#336 proc_info` Process, Thread, Exit-Reason,
-//! IPC, Dyld, Coalition, FG-HW, UDATA, `PROC_PIDLISTUPTRS(26)`, & FD Introspection Engine.
+//! Phase LXIII (`M312`), Phase LXIV (`M317`), & Phase LXV (`M322`) — `#336 proc_info`
+//! Process, Thread, Exit-Reason, IPC, Dyld, Coalition, FG-HW, UDATA, Workqueue,
+//! `PROC_PIDLISTUPTRS(26)`, & FD Introspection Engine.
 
 use super::*;
 pub use crate::syscall::proc_info_consts::PROC_INFO_CALL_SET_DYLD_ALL_IMAGE_INFO;
@@ -13,6 +14,10 @@ mod region_path_info;
 mod socket_coalition_info;
 mod thread_exitreason_info;
 mod uptrs_arch_p64;
+mod uptrs_dirty_p65;
+mod wq_fdext_p65;
+
+pub use self::wq_fdext_p65::count_live_tasks_and_threads;
 
 const SIZEOF_PSEM_FDINFO: usize = 1184;
 
@@ -145,14 +150,7 @@ impl RamFs {
                 self.query_proc_thread_or_exitreason_info(pid, meta, flavor, arg, buffersize)
             }
             PROC_PIDWORKQUEUEINFO => {
-                if buffersize == 0 { return Some(Ok((Vec::new(), 16))); }
-                let mut wq = [0u8; 16];
-                wq[0..4].copy_from_slice(&2u32.to_le_bytes());
-                wq[4..8].copy_from_slice(&1u32.to_le_bytes());
-                wq[8..12].copy_from_slice(&1u32.to_le_bytes());
-                wq[12..16].copy_from_slice(&4u32.to_le_bytes());
-                let take = wq.len().min(buffersize);
-                Some(Ok((wq[..take].to_vec(), take as i64)))
+                Some(Ok(wq_fdext_p65::query_proc_workqueue_info(self, pid, meta, buffersize)))
             }
             PROC_PIDLISTFILEPORTS => {
                 if arg != 0 {
@@ -168,6 +166,9 @@ impl RamFs {
     pub(crate) fn query_proc_pidfdinfo(
         &self, meta: &RegisteredProcMeta, fd: i32, flavor: i32, buffersize: usize,
     ) -> BsdResult<(Vec<u8>, i64)> {
+        if matches!(flavor, PROC_PIDFDCHANNELINFO | PROC_PIDFDGUARDINFO) {
+            return wq_fdext_p65::query_proc_pidfd_guard_or_channel_info(self, meta, fd, flavor, buffersize);
+        }
         let uid = meta.uid.load(Ordering::Acquire);
         let gid = meta.gid.load(Ordering::Acquire);
         let fds_arc = meta.fds.upgrade().ok_or(Errno::Ebadf)?;
@@ -331,23 +332,12 @@ impl RamFs {
         if buf_va == 0 && frame.arg5_r9 != 0 { return Err(Errno::Efault); }
         let allow_self_zero = matches!(
             flavor,
-            PROC_PIDIPCTABLEINFO
-                | PROC_PIDUNIQIDENTIFIERINFO
-                | PROC_PIDARCHINFO
-                | PROC_PIDCOALITIONINFO
-                | PROC_PIDORIGINATORINFO
-                | PROC_PIDLISTUPTRS
-                | PROC_PIDDYLDINFO
-                | PROC_PIDPLATFORMINFO
-                | PROC_PIDLISTTHREADS
-                | PROC_PIDLISTTHREADIDS
-                | PROC_PIDTHREADINFO
-                | PROC_PIDTHREADID64INFO
-                | PROC_PIDTHREADPATHINFO
-                | PROC_PIDTHREADCOUNTS
-                | PROC_PIDTHREADCOUNTS_DARWIN
-                | PROC_PIDEXITREASONINFO
-                | PROC_PIDEXITREASONBASICINFO
+            PROC_PIDIPCTABLEINFO | PROC_PIDUNIQIDENTIFIERINFO | PROC_PIDARCHINFO
+                | PROC_PIDCOALITIONINFO | PROC_PIDORIGINATORINFO | PROC_PIDLISTUPTRS
+                | PROC_PIDDYLDINFO | PROC_PIDPLATFORMINFO | PROC_PIDWORKQUEUEINFO
+                | PROC_PIDLISTTHREADS | PROC_PIDLISTTHREADIDS | PROC_PIDTHREADINFO
+                | PROC_PIDTHREADID64INFO | PROC_PIDTHREADPATHINFO | PROC_PIDTHREADCOUNTS
+                | PROC_PIDTHREADCOUNTS_DARWIN | PROC_PIDEXITREASONINFO | PROC_PIDEXITREASONBASICINFO
         ) || (flavor == PROC_PIDLISTFILEPORTS && arg != 0);
         let pid = if callnum == PROC_INFO_CALL_PIDINFO && raw_pid == 0 && allow_self_zero {
             proc.pid as i32

@@ -1,22 +1,12 @@
 #!/usr/bin/env python3
-"""Freestanding ObjC Runtime Shim (`libcdis20_23_shim.dylib`, `g_rxnu_mode` `1..15`) & X.509 DER Fixtures.
+"""Freestanding ObjC Runtime Shim (`libcdis20_23_shim.dylib`, `g_rxnu_mode` `1..17`) & X.509 DER Fixtures.
 
-Modularized under `< 450` lines (`Phase LXIV` / `M318`), supporting:
-  - `g_rxnu_mode = 1`: `Boot Recovery Assistant.app` (Stage 20)
-  - `g_rxnu_mode = 2`: `Lock.app` (`-RecoveryLock`, Stage 21)
-  - `g_rxnu_mode = 3`: `FindMyMacMessenger.app` (Stage 22)
-  - `g_rxnu_mode = 4`: `eaptlstrust.app` & `webdav_cert_ui.app` (Stages 23..24)
-  - `g_rxnu_mode = 5`: `DiskImages UI Agent.app` (`SLAController` / `SLAPane.nib`, Stage 25)
-  - `g_rxnu_mode = 6`: `WiFiAgent.app` (`-BaseSystem`, `CWManualJoinDialog_SL` + `540x320` Aqua dialog, Stage 26)
-  - `g_rxnu_mode = 7`: `AccessibilityVisualsAgent.app` (`AXVisualsAgent` Speech/Braille + `560x300` Aqua HUD, Stage 27)
-  - `g_rxnu_mode = 8`: `DiskImageMounter.app` (`DiskImageMounterDelegate` + `540x320` Aqua window, Stage 28)
-  - `g_rxnu_mode = 9`: `TextInputSwitcher.app` (`IMSwitcherApplication` + `540x300` Aqua HUD, Stage 29)
-  - `g_rxnu_mode = 10`: `FontRegistryUIAgent.app` (`XTUIController` + `FontDownloadWindowController`, Stage 30)
-  - `g_rxnu_mode = 11`: `NetAuthAgent.app` (`NAAppController` + `AuthDialogController`, Stage 31)
-  - `g_rxnu_mode = 12`: `Installer Progress.app` (`--showProgress`, `IPAppDelegate` + `560x320` Aqua window, Stage 32)
-  - `g_rxnu_mode = 13`: `AppSSOAgent.app` (`POBaseSystemSupport` + `560x324` Aqua Enterprise SSO window, Stage 33)
+Modularized under `< 400` lines (`Phase LXV` / `M323`), supporting:
+  - `g_rxnu_mode = 1..13`: Stages 20..33 (`Boot Recovery Assistant.app` .. `AppSSOAgent.app`)
   - `g_rxnu_mode = 14`: `FileSystemUIAgent.app` (`dlopen` `AppKit` + `560x320` Aqua APFS/VFS Health window, Stage 34)
   - `g_rxnu_mode = 15`: `Dwell Control.app` (`DCWorkspace` + `560x324` Aqua Dwell Control HUD & Action Palette, Stage 35)
+  - `g_rxnu_mode = 16`: `PowerChime.app` (`PowerChimeController` + `560x320` Aqua Power & SMC Health Monitor, Stage 36)
+  - `g_rxnu_mode = 17`: `loginwindowLite.app` (`LWLPreFinishLaunch` + `560x324` Aqua Preboot Recovery Session, Stage 37)
 """
 
 from __future__ import annotations
@@ -45,6 +35,11 @@ from macos26_gui_p64_shim_src import (  # noqa: E402
     P64_SHIM_GLOBALS_C_LINES,
     P64_SHIM_HELPERS_C_LINES,
     P64_SHIM_INIT_C_LINES,
+)
+from macos26_gui_p65_shim_src import (  # noqa: E402
+    P65_SHIM_GLOBALS_C_LINES,
+    P65_SHIM_HELPERS_C_LINES,
+    P65_SHIM_INIT_C_LINES,
 )
 
 EAPTLSTRUST_SERVER_CN = "rxnu-tahoe-radius.local"
@@ -103,6 +98,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     *P62_SHIM_GLOBALS_C_LINES,
     *P63_SHIM_GLOBALS_C_LINES,
     *P64_SHIM_GLOBALS_C_LINES,
+    *P65_SHIM_GLOBALS_C_LINES,
     'static id rxnu_nsstr(const char *s){Class c=objc_getClass("NSString");'
     'return (c&&s)?((id(*)(id,SEL,const char*))objc_msgSend)((id)c,sel_registerName("stringWithUTF8String:"),s):(id)0;}',
     'static id rxnu_new_dict(void){Class c=objc_getClass("NSMutableDictionary");'
@@ -120,7 +116,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "struct objc_super sup={s,sup_cls};return ((id(*)(struct objc_super*,SEL))objc_msgSendSuper)(&sup,c);}",
     "static void rxnu_exit0_action(id s, SEL c){(void)s;(void)c;_exit(0);}",
     "static void rxnu_quit_clean(id app) __attribute__((noreturn));",
-    "static void rxnu_quit_clean(id app){if(app&&g_rxnu_mode>=4&&g_rxnu_mode<=15){"
+    "static void rxnu_quit_clean(id app){if(app&&g_rxnu_mode>=4&&g_rxnu_mode<=17){"
     'SEL st=sel_registerName("terminate:");'
     "if(class_respondsToSelector(object_getClass(app),st))((void(*)(id,SEL,id))objc_msgSend)(app,st,(id)0);}_exit(0);}",
     "static void rxnu_app_send_event(id self, SEL _cmd, id ev){if(ev){"
@@ -194,6 +190,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     *P62_SHIM_HELPERS_C_LINES,
     *P63_SHIM_HELPERS_C_LINES,
     *P64_SHIM_HELPERS_C_LINES,
+    *P65_SHIM_HELPERS_C_LINES,
     "static void rxnu_present_for_mode(id app){"
     "if(g_rxnu_mode==5)rxnu_present_diskimages_sla(app);"
     "else if(g_rxnu_mode==6)rxnu_present_wifi_agent(app);"
@@ -205,7 +202,9 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==12)rxnu_present_installer_progress(app,(id)0);"
     "else if(g_rxnu_mode==13)rxnu_present_appsso_agent(app,(id)0);"
     "else if(g_rxnu_mode==14)rxnu_present_filesystem_ui_agent(app,(id)0);"
-    "else if(g_rxnu_mode==15)rxnu_present_dwell_control(app,(id)0);}",
+    "else if(g_rxnu_mode==15)rxnu_present_dwell_control(app,(id)0);"
+    "else if(g_rxnu_mode==16)rxnu_present_power_chime(app,(id)0);"
+    "else if(g_rxnu_mode==17)rxnu_present_loginwindow_lite(app,(id)0);}",
     "static void rxnu_on_did_finish(id self, SEL _cmd, id note){(void)_cmd;(void)note;rxnu_present_for_mode(self);}",
     "static void rxnu_app_finish_launching(id self, SEL _cmd){rxnu_activate_app(self);"
     'if(g_rxnu_mode>=5){Class nc_c=objc_getClass("NSNotificationCenter");if(nc_c){'
@@ -235,6 +234,8 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==13&&(!g_sso_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_appsso_agent(app,(id)0);"
     "else if(g_rxnu_mode==14&&(!g_fsu_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_filesystem_ui_agent(app,(id)0);"
     "else if(g_rxnu_mode==15&&(!g_dc_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_dwell_control(app,(id)0);"
+    "else if(g_rxnu_mode==16&&(!g_pc_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_power_chime(app,(id)0);"
+    "else if(g_rxnu_mode==17&&(!g_lwl_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_loginwindow_lite(app,(id)0);"
     'rxnu_activate_app(app);if(tick<=20){id mw=(id)0;SEL smw=sel_registerName("modalWindow");'
     "if(class_respondsToSelector(object_getClass(app),smw))mw=((id(*)(id,SEL))objc_msgSend)(app,smw);"
     "if(!mw&&g_rxnu_mode==6&&g_wifi_win)mw=g_wifi_win;"
@@ -247,6 +248,8 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(!mw&&g_rxnu_mode==13&&g_sso_win)mw=g_sso_win;"
     "else if(!mw&&g_rxnu_mode==14&&g_fsu_win)mw=g_fsu_win;"
     "else if(!mw&&g_rxnu_mode==15&&g_dc_win)mw=g_dc_win;"
+    "else if(!mw&&g_rxnu_mode==16&&g_pc_win)mw=g_pc_win;"
+    "else if(!mw&&g_rxnu_mode==17&&g_lwl_win)mw=g_lwl_win;"
     'if(!mw){id ws=((id(*)(id,SEL))objc_msgSend)(app,sel_registerName("windows"));'
     'if(ws&&((unsigned long(*)(id,SEL))objc_msgSend)(ws,sel_registerName("count"))>0)'
     'mw=((id(*)(id,SEL,unsigned long))objc_msgSend)(ws,sel_registerName("objectAtIndex:"),0UL);}'
@@ -268,7 +271,9 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     'else if(strcmp(pn,"Installer Progress")==0)g_rxnu_mode=12;'
     'else if(strcmp(pn,"AppSSOAgent")==0)g_rxnu_mode=13;'
     'else if(strcmp(pn,"FileSystemUIAgent")==0){g_rxnu_mode=14;(void)dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",1);}'
-    'else if(strcmp(pn,"Dwell Control")==0)g_rxnu_mode=15;else return;'
+    'else if(strcmp(pn,"Dwell Control")==0)g_rxnu_mode=15;'
+    'else if(strcmp(pn,"PowerChime")==0)g_rxnu_mode=16;'
+    'else if(strcmp(pn,"loginwindowLite")==0)g_rxnu_mode=17;else return;'
     'Class ac=objc_getClass("NSApplication"),ims=(g_rxnu_mode==9)?objc_getClass("IMSwitcherApplication"):(Class)0;'
     'Class ec=ims?ims:ac;if(ec){'
     'Method ms=class_getInstanceMethod(ec,sel_registerName("sendEvent:"));if(ms)g_orig_send_event=method_setImplementation(ms,(IMP)rxnu_app_send_event);}'
@@ -303,6 +308,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     *P62_SHIM_INIT_C_LINES,
     *P63_SHIM_INIT_C_LINES,
     *P64_SHIM_INIT_C_LINES,
+    *P65_SHIM_INIT_C_LINES,
     "g_init_done=1;"
     "pthread_t th;if(pthread_create(&th,(const void*)0,rxnu_focus_thr,(void*)0)==0)pthread_detach(th);}",
 )

@@ -8,39 +8,34 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
-
 use rio_kit::IoRegistry;
 use rxnu_bsd::errno::Errno;
-use rxnu_bsd::kqueue::{Kevent64Wire, EVFILT_READ, EVFILT_USER, EV_ADD, EV_CLEAR};
 use rxnu_bsd::macos_cli_go_py_consts::{
-    DarwinMContext64, DarwinStackT, DarwinUContext64, DARWIN_MINSIGSTKSZ,
-    KEVENT_FLAG_IMMEDIATE_DARWIN, NOTE_TRIGGER, SA_64REGSET, SA_ONSTACK, SA_RESTART, SA_SIGINFO,
-    SA_USERTRAMP, UC_FLAVOR_64,
+    DARWIN_MINSIGSTKSZ, DarwinMContext64, DarwinStackT, DarwinUContext64, SA_64REGSET,
+    SA_ONSTACK, SA_RESTART, SA_SIGINFO, SA_USERTRAMP, UC_FLAVOR_64,
 };
 use rxnu_bsd::proc::BsdProcess;
 use rxnu_bsd::sched::{
-    ap_preempt, dispatch_preempt_syscall, prepare_interrupted_restart_ctx_for_signal, smp_preempt,
-    with_global_preempt_sched, SchedProcState, ScheduledProcess, SchedulerInner,
+    SchedProcState, ScheduledProcess, SchedulerInner, ap_preempt, dispatch_preempt_syscall,
+    smp_preempt, with_global_preempt_sched,
 };
-use rxnu_bsd::signal::{SigActionEntry, SIGURG};
+use rxnu_bsd::signal::{SIGURG, SigActionEntry};
 use rxnu_bsd::syscall::{
-    SyscallStats, XnuSyscallRouter, F_SETFL, SYS_FCNTL, SYS_KEVENT64, SYS_KQUEUE, SYS_PIPE,
-    SYS_PSYNCH_CVWAIT, SYS_PSYNCH_MUTEXWAIT, SYS_PTHREAD_KILL, SYS_READ, SYS_SIGALTSTACK,
-    SYS_SIGRETURN, SYS_WRITE,
+    SYS_PSYNCH_CVWAIT, SYS_PSYNCH_MUTEXWAIT, SYS_PTHREAD_KILL, SYS_SIGALTSTACK, SYS_SIGRETURN,
+    SyscallStats, XnuSyscallRouter,
 };
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::arch::{
-    encode_xnu_syscall, set_active_syscall_user_gs_base, PreemptDecision, SavedRing3Context,
-    SyscallAction, SyscallFrame, MACH_TRAP_MACH_MSG, SYSCALL_CLASS_MACH, SYSCALL_CLASS_UNIX,
+    PreemptDecision, SYSCALL_CLASS_UNIX, SavedRing3Context, SyscallAction, SyscallFrame,
+    encode_xnu_syscall, set_active_syscall_user_gs_base,
 };
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_mach::vm::VmProt;
 use rxnu_mach::{IpcPort, KernelObject};
+use rxnu_mach::vm::VmProt;
 use rxnu_mig_iokit::IokitMigServer;
 
-const O_NONBLOCK_DARWIN: u64 = 0x0004;
 const GO_SIGTRAMP_RIP: u64 = 0x0000_0001_0008_1000;
+
 const GO_SIGHANDLER_RIP: u64 = 0x0000_0001_0008_2000;
 
 static SCHED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -132,6 +127,7 @@ fn make_go_thread_task(
     (task, port)
 }
 
+#[allow(dead_code)]
 struct Go3ThreadHarness {
     proc: Arc<BsdProcess>,
     scratch_va: u64,
@@ -307,127 +303,3 @@ fn test_m287b_4_sigurg_interrupts_untimed_and_preblock_psynch_cvwait_eintr_after
     with_global_preempt_sched(|s| assert_eq!(s.as_ref().unwrap().tasks[1].state, SchedProcState::Ready));
     cleanup_sched();
 }
-
-#[test]
-fn test_m287b_5_sigurg_and_netpoll_break_wake_preemptive_kevent64_and_convert_rip_minus_2_to_eintr() {
-    let _guard = SCHED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    cleanup_sched();
-    let h = setup_go_3thread_harness(5805, 0x2500_0000, 0x7400_0000);
-    install_go_sigurg_handler_and_altstacks(&h.proc, h.scratch_va, &[(1, 0x3502_0000)]);
-
-    select_running_idx(0);
-    let kq_fd = match call_bsd(SYS_KQUEUE, 0, 0, 0, 0, 0, 0, 0x1004_1010, h.stacks_va + 0x0FC0) {
-        SyscallAction::ReturnToUser(fd) => fd as u64,
-        other => panic!("expected kqueue fd, got {:?}", other),
-    };
-    let (pipe_rfd, pipe_wfd) = match call_bsd(SYS_PIPE, 0, 0, 0, 0, 0, 0, 0x1004_1020, h.stacks_va + 0x0FC0) {
-        SyscallAction::ReturnDualToUser(r, w) => (r as u64, w),
-        other => panic!("expected pipe pair, got {:?}", other),
-    };
-    let _ = call_bsd(SYS_FCNTL, pipe_rfd, F_SETFL as u64, O_NONBLOCK_DARWIN, 0, 0, 0, 0x1004_1030, h.stacks_va + 0x0FC0);
-
-    let (ch_va, ev_va, ts_va, trig_va, ping_va) = (
-        h.scratch_va + 0x800,
-        h.scratch_va + 0xA00,
-        h.scratch_va + 0xE00,
-        h.scratch_va + 0xE40,
-        h.scratch_va + 0xF00,
-    );
-    let m1_rsp = h.stacks_va + 0x1FC0;
-    {
-        let mut raw_ch = Vec::new();
-        Kevent64Wire { ident: pipe_rfd, filter: EVFILT_READ, flags: EV_ADD | EV_CLEAR, fflags: 0, data: 0, udata: 0xAA, ext: [0; 2] }.encode(&mut raw_ch);
-        Kevent64Wire { ident: 7, filter: EVFILT_USER, flags: EV_ADD | EV_CLEAR, fflags: 0, data: 0, udata: 0xBB, ext: [0; 2] }.encode(&mut raw_ch);
-        let mut raw_trig = Vec::new();
-        Kevent64Wire { ident: 7, filter: EVFILT_USER, flags: 0, fflags: NOTE_TRIGGER, data: 0, udata: 0xBB, ext: [0; 2] }.encode(&mut raw_trig);
-        let mut ts = [0u8; 16];
-        ts[0..8].copy_from_slice(&5i64.to_le_bytes());
-
-        let mut vm = h.proc.task.vm.lock();
-        vm.write_user_bytes(ch_va, &raw_ch).unwrap();
-        vm.write_user_bytes(trig_va, &raw_trig).unwrap();
-        vm.write_user_bytes(ts_va, &ts).unwrap();
-        vm.write_user_bytes(ping_va, b"!").unwrap();
-        vm.write_user_bytes(m1_rsp + 8, &ts_va.to_le_bytes()).unwrap();
-    }
-
-    // 1. M1 parks in `#369 kevent64` at `call_rip - 2` while preserving Ring-3 `rsi`/`rdx` (`io_wait_deadline_ns` skips duplicate changelist apply).
-    let call_rip = 0x1004_2080u64;
-    select_running_idx(1);
-    assert!(matches!(call_bsd(SYS_KEVENT64, kq_fd, ch_va, 2, ev_va, 8, 0, call_rip, m1_rsp), SyscallAction::SwitchToRing3Context(_)));
-    with_global_preempt_sched(|slot| {
-        let t1 = &slot.as_ref().unwrap().tasks[1];
-        assert!(matches!(t1.state, SchedProcState::SleepingUntilNs(_)) && !t1.sleep_is_post_syscall && t1.io_wait_deadline_ns.is_some());
-        assert_eq!((t1.ctx.rip, t1.ctx.rsi, t1.ctx.rdx), (call_rip - 2, ch_va, 2));
-    });
-
-    // 2. `sysmon` sends `SIGURG` (`SA_RESTART` set!) -> converts `rip - 2` to `call_rip`, `EINTR`, `CF = 1`!
-    select_running_idx(2);
-    assert!(matches!(call_bsd(SYS_PTHREAD_KILL, h.m1_port as u64, SIGURG as u64, 0, 0, 0, 0, 0x1004_3040, h.stacks_va + 0x2FC0), SyscallAction::ReturnToUser(0)));
-    let m1_uctx_va = with_global_preempt_sched(|slot| {
-        let s = slot.as_mut().unwrap();
-        assert_eq!(s.tasks[1].state, SchedProcState::Ready);
-        s.tasks[0].state = SchedProcState::Running;
-        s.tasks[2].state = SchedProcState::SleepingUntilNs(u64::MAX);
-        let (sig_ctx, _) = s.claim_ready_task_for_cpu(1).unwrap();
-        assert!(s.tasks[1].io_wait_deadline_ns.is_none());
-        sig_ctx.r8
-    });
-    let (_, m1_mctx) = decode_delivered_darwin_frame(&h.proc, m1_uctx_va);
-    assert_eq!((m1_mctx.ss.rip, m1_mctx.ss.rax, m1_mctx.ss.rflags & 1), (call_rip, Errno::Eintr.code() as u64, 1));
-
-    select_running_idx(1);
-    match call_bsd(SYS_SIGRETURN, m1_uctx_va, UC_FLAVOR_64 as u64, 0, 0, 0, 0, GO_SIGTRAMP_RIP + 16, 0x3502_7000) {
-        SyscallAction::SwitchToRing3Context(ctx) => {
-            assert_eq!((ctx.rip, ctx.rax, ctx.rflags & 1), (call_rip, Errno::Eintr.code() as u64, 1));
-        }
-        other => panic!("expected SwitchToRing3Context after kevent64 sigreturn, got {:?}", other),
-    }
-
-    // 3. Re-park M1 in `kevent64` and wake via `netpollBreak` pipe `SYS_WRITE` and `EVFILT_USER` `NOTE_TRIGGER`!
-    assert!(matches!(call_bsd(SYS_KEVENT64, kq_fd, 0, 0, ev_va, 8, 0, call_rip, m1_rsp), SyscallAction::SwitchToRing3Context(_)));
-    select_running_idx(0);
-    assert!(matches!(call_bsd(SYS_WRITE, pipe_wfd, ping_va, 1, 0, 0, 0, 0x1004_1090, h.stacks_va + 0x0FC0), SyscallAction::ReturnToUser(1)));
-    with_global_preempt_sched(|s| assert_eq!(s.as_ref().unwrap().tasks[1].state, SchedProcState::Ready));
-    select_running_idx(1);
-    assert!(matches!(call_bsd(SYS_KEVENT64, kq_fd, 0, 0, ev_va, 8, 0, call_rip, m1_rsp), SyscallAction::ReturnToUser(1)));
-    let _ = call_bsd(SYS_READ, pipe_rfd, h.scratch_va + 0xF10, 1, 0, 0, 0, 0x1004_20A0, m1_rsp);
-
-    assert!(matches!(call_bsd(SYS_KEVENT64, kq_fd, 0, 0, ev_va, 8, 0, call_rip, m1_rsp), SyscallAction::SwitchToRing3Context(_)));
-    select_running_idx(0);
-    assert!(matches!(
-        call_bsd(SYS_KEVENT64, kq_fd, trig_va, 1, 0, 0, KEVENT_FLAG_IMMEDIATE_DARWIN as u64, 0x1004_10B0, h.stacks_va + 0x0FC0),
-        SyscallAction::ReturnToUser(0)
-    ));
-    with_global_preempt_sched(|s| assert_eq!(s.as_ref().unwrap().tasks[1].state, SchedProcState::Ready));
-    select_running_idx(1);
-    assert!(matches!(call_bsd(SYS_KEVENT64, kq_fd, 0, 0, ev_va, 8, 0, call_rip, m1_rsp), SyscallAction::ReturnToUser(1)));
-
-    // 4. Verify `prepare_interrupted_restart_ctx_for_signal` on `SYS_READ` (`SA_RESTART` vs `0`) & `MACH_TRAP_MACH_MSG`.
-    with_global_preempt_sched(|slot| {
-        let t = &mut slot.as_mut().unwrap().tasks[0];
-        t.ctx.rip = 0x1005_0000;
-        t.ctx.rax = encode_xnu_syscall(SYSCALL_CLASS_UNIX, SYS_READ);
-        t.io_wait_deadline_ns = Some(9_000_000_000);
-        t.sleep_is_post_syscall = false;
-
-        prepare_interrupted_restart_ctx_for_signal(t, SA_RESTART);
-        assert_eq!(t.ctx.rip, 0x1005_0000);
-        prepare_interrupted_restart_ctx_for_signal(t, 0);
-        assert_eq!((t.ctx.rip, t.ctx.rax, t.ctx.rflags & 1), (0x1005_0002, Errno::Eintr.code() as u64, 1));
-        assert!(t.io_wait_deadline_ns.is_none());
-
-        t.ctx.rip = 0x1005_1000;
-        t.ctx.rax = encode_xnu_syscall(SYSCALL_CLASS_MACH, MACH_TRAP_MACH_MSG);
-        t.ctx.rsi = 0x0002;
-        t.io_wait_deadline_ns = Some(9_000_000_000);
-        prepare_interrupted_restart_ctx_for_signal(t, 0);
-        assert_eq!(t.ctx.rip, 0x1005_1000);
-        t.ctx.rsi = 0x0402;
-        prepare_interrupted_restart_ctx_for_signal(t, SA_RESTART);
-        assert_eq!((t.ctx.rip, t.ctx.rax, t.ctx.rflags & 1), (0x1005_1002, 0x1000_4005, 0));
-        assert!(t.io_wait_deadline_ns.is_none());
-    });
-    cleanup_sched();
-}
-

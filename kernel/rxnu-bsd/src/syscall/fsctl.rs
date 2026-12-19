@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Stage M48 (`v8.3.0`), Phase LIII (`M261`), & Phase LXIV (`M316`, `v63.0.0` GA) —
-//! Darwin 25 `fsctl` (`#242`) & `ffsctl` (`#245`) Multiplexer for macOS 26.7.3 Tahoe
-//! (`25G342` / Darwin `25.6.0`: `APFSIOC_GET_DEV_BY_ROLE`, `APFSIOC_GET_VOLUME_INFO`,
-//! `APFSIOC_GET_CLONE_INFO`, `APFSIOC_IS_SPARSE`, `APFSIOC_GET_NEAR_LOW_DISK`,
-//! `APFSIOC_SET_NEAR_LOW_DISK`, `APFSIOC_GET_DIR_STATS_EXT`, `HFSIOC_VOLUME_STATUS`,
-//! `FSIOC_SYNC_VOLUME`, `APFSIOC_GET_PURGEABLE_FILE_FLAGS`, `FSIOC_GET_GRAFT_INFO`,
-//! `FSIOC_CAS_BSDFLAGS`, `SPOTLIGHT_IOC_GET_MOUNT_TIME`).
+//! Stage M48 (`v8.3.0`), Phase LIII (`M261`), Phase LXIV (`M316`, `v63.0.0` GA), &
+//! Phase LXV (`M321`, `v64.0.0` GA) — Darwin 25 `fsctl` (`#242`) & `ffsctl` (`#245`) Multiplexer
+//! for macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`: `APFSIOC_GET_DEV_BY_ROLE`,
+//! `APFSIOC_GET_VOLUME_INFO`, `APFSIOC_GET_CLONE_INFO`, `APFSIOC_IS_SPARSE`,
+//! `APFSIOC_GET_NEAR_LOW_DISK`, `APFSIOC_SET_NEAR_LOW_DISK`, `APFSIOC_GET_DIR_STATS_EXT`,
+//! `HFSIOC_VOLUME_STATUS`, `FSIOC_SYNC_VOLUME`, `FSIOC_FIOSEEKHOLE`, `FSIOC_FIOSEEKDATA`,
+//! `APFSIOC_GET_PURGEABLE_FILE_FLAGS`, `FSIOC_GET_GRAFT_INFO`, `FSIOC_CAS_BSDFLAGS`,
+//! `SPOTLIGHT_IOC_GET_MOUNT_TIME`).
 
 use super::fsctl_consts::*;
 use super::*;
@@ -23,6 +24,29 @@ fn try_handle_p64_fsctl(
 ) -> Option<BsdResult<i64>> {
     let vfs = &proc.vfs;
     match cmd {
+        FSIOC_FIOSEEKHOLE | FSIOC_FIOSEEKDATA => Some((|| {
+            if data_va == 0 {
+                return Err(Errno::Efault);
+            }
+            let mut raw = [0u8; 8];
+            proc.task
+                .vm
+                .lock()
+                .read_user_into(data_va, &mut raw)
+                .map_err(Errno::from_kern_return)?;
+            let start_off = i64::from_le_bytes(raw);
+            let next_off = vfs.eval_fio_seek_hole_data(
+                target_path,
+                start_off,
+                cmd == FSIOC_FIOSEEKHOLE,
+            )?;
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(data_va, &next_off.to_le_bytes())
+                .map_err(Errno::from_kern_return)?;
+            Ok(0)
+        })()),
         APFSIOC_GET_CLONE_INFO => Some((|| {
             if data_va == 0 {
                 return Err(Errno::Efault);

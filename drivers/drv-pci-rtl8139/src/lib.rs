@@ -1,5 +1,5 @@
-#![no_std]
 #![forbid(unsafe_code)]
+#![no_std]
 
 //! `drv-pci-rtl8139` — Realtek `RTL8139C+` (`rtl8139`) PCIe Fast Ethernet Controller
 //! (`10ec:8139`, Class `0x0200`, BAR1 `256B` 32-bit MMIO + `C+` 64-bit / Classic 4-Slot
@@ -373,62 +373,5 @@ impl PciRtl8139Controller {
     }
 }
 
-impl ServiceInstance for PciRtl8139Controller {
-    fn class_name(&self) -> &'static str {
-        IOREG_RTL8139_CLASS
-    }
-
-    fn export_properties(&self, out: &mut PropMap) {
-        let t = self.telemetry_snapshot();
-        out.insert("CFBundleIdentifier", OsValue::string(IOREG_RTL8139_BUNDLE_ID));
-        out.insert("IOClass", OsValue::string(IOREG_RTL8139_CLASS));
-        out.insert("Transport", OsValue::string(IOREG_RTL8139_TRANSPORT));
-        out.insert("Online", OsValue::Bool(t.online));
-        out.insert("VtdDomainId", OsValue::u64(t.vtd_domain_id as u64));
-        out.insert("VtdIovaActive", OsValue::Bool(self.vtd_iova_active));
-        out.insert("VtdIovaBase", OsValue::u64(t.iova_base));
-        out.insert("Rtl8139HwRevision", OsValue::u64(t.hw_rev as u64));
-        out.insert("LinkUp", OsValue::Bool(t.link_up));
-        out.insert("LinkSpeedMbps", OsValue::u64(t.speed_mbps as u64));
-        out.insert("IOMACAddress", OsValue::Data(t.mac_addr.to_vec()));
-        out.insert("TxPackets", OsValue::u64(t.tx_packets));
-        out.insert("TxBytes", OsValue::u64(t.tx_bytes));
-    }
-}
-
-/// `rio-kit` PCIe `Driver<PciBus>` wrapper binding Realtek `RTL8139C+` (`10ec:8139`).
-pub struct PciRtl8139Driver {
-    vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<PciRtl8139Controller>>>,
-}
-
-impl PciRtl8139Driver {
-    pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
-        Arc::new(Self {
-            vtd,
-            bound_ctrl: IrqSpinLock::new(None),
-        })
-    }
-
-    pub fn controller(&self) -> Option<Arc<PciRtl8139Controller>> {
-        self.bound_ctrl.lock().clone()
-    }
-}
-
-impl Driver<PciBus> for PciRtl8139Driver {
-    fn driver_name(&self) -> &'static str {
-        IOREG_RTL8139_DRIVER_NAME
-    }
-    fn bundle_id(&self) -> &'static str {
-        IOREG_RTL8139_BUNDLE_ID
-    }
-    fn match_rules(&self) -> &[PciMatchRule] {
-        &RTL8139_PCI_MATCH_RULES
-    }
-
-    fn probe(&self, dev: &Arc<PciDevice>) -> Result<Arc<dyn ServiceInstance>, KernReturn> {
-        let ctrl = PciRtl8139Controller::probe_pci_device(dev, &self.vtd)?;
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
-        Ok(ctrl)
-    }
-}
+mod lib_p65;
+pub use self::lib_p65::*;

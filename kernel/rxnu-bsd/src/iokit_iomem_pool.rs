@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Stage M188 (`v36.3.0`) of Phase XXXVIII — Darwin 24.2 IOKit `IOBufferMemoryDescriptor` /
 //! `IOSubMemoryDescriptor` Zero-Copy Shared DMA Pool, Read-Only Sub-Slice Guard &
 //! `IODMACommand` 64-Bit Segment Auditor (`/dev/iomempool`):
@@ -10,17 +12,21 @@
 //!   `IODMACommand` 64-bit alignment & segment auditor, crash-safe `on_process_exit(pid)`
 //!   subslice-before-root teardown, and `sysctl [1, 269]` (`kern.iokit_iomem_pool_summary`).
 
+#[path = "iokit_iomem_pool_p65.rs"]
+mod iokit_iomem_pool_p65;
+
+pub use crate::iokit_iomem_pool_consts::*;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use rxnu_hal::sync::IrqRwLock;
+use crate::errno::{BsdResult, Errno};
+
 #[path = "iokit_iomem_pool_ext.rs"]
 mod iokit_iomem_pool_ext;
 
-pub use crate::iokit_iomem_pool_consts::*;
 
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
 
-use crate::errno::{BsdResult, Errno};
 
 /// Global static `/dev/iomempool` IOKit shared DMA memory pool instance for kernel, VFS, and sysctl callers.
 pub static GLOBAL_IOKIT_IOMEM_POOL: IoKitIoMemPoolSubsystem = IoKitIoMemPoolSubsystem::new();
@@ -337,109 +343,6 @@ impl IoKitIoMemPoolSubsystem {
         req.out_desc_id = desc_id;
         req.out_active_descs = st.descs.len() as u32;
         req.out_iova_base = iova_base;
-        Ok(())
-    }
-
-    fn handle_release_desc(
-        &self,
-        caller_pid: u32,
-        caller_euid: u32,
-        req: &mut IoBufferPoolAllocSliceWire,
-    ) -> BsdResult<()> {
-        if req.desc_id_in == 0 {
-            return Err(Errno::Enoent);
-        }
-
-        let mut st = self.state.write();
-        let idx = st
-            .descs
-            .iter()
-            .position(|d| d.desc_id == req.desc_id_in)
-            .ok_or(Errno::Enoent)?;
-
-        if st.descs[idx].owner_pid != caller_pid && caller_euid != 0 {
-            self.unpriv_denials.fetch_add(1, Ordering::Relaxed);
-            return Err(Errno::Eperm);
-        }
-
-        if st.descs[idx].pinned || st.descs[idx].child_count > 0 {
-            st.guard_denials = st.guard_denials.saturating_add(1);
-            return Err(Errno::Ebusy);
-        }
-
-        let removed = st.descs.remove(idx);
-        if removed.parent_desc_id != 0 {
-            if let Some(parent) = st
-                .descs
-                .iter_mut()
-                .find(|d| d.desc_id == removed.parent_desc_id)
-            {
-                parent.child_count = parent.child_count.saturating_sub(1);
-            }
-        }
-
-        req.out_desc_id = removed.desc_id;
-        req.out_active_descs = st.descs.len() as u32;
-        req.out_iova_base = removed.iova_base;
-        Ok(())
-    }
-
-    fn handle_dma_prepare_pin(&self, req: &mut IoDmaCommandSegmentWire) -> BsdResult<()> {
-        if req.desc_id == 0 {
-            return Err(Errno::Enoent);
-        }
-
-        let mut st = self.state.write();
-        let idx = st
-            .descs
-            .iter()
-            .position(|d| d.desc_id == req.desc_id)
-            .ok_or(Errno::Enoent)?;
-
-        if !is_valid_dma_align_mask(req.align_mask) || req.max_seg_len < IOMPOOL_MIN_DMA_SEG_LEN {
-            return Err(Errno::Einval);
-        }
-
-        let desc_iova = st.descs[idx].iova_base;
-        let desc_len = st.descs[idx].length_bytes;
-        if !is_iova_aligned(desc_iova, req.align_mask) {
-            return Err(Errno::Einval);
-        }
-
-        st.descs[idx].pinned = true;
-        st.dma_prepares = st.dma_prepares.saturating_add(1);
-        let (seg0_len, seg_count) = compute_dma_segments(desc_len, req.max_seg_len);
-
-        req.out_seg0_iova = desc_iova;
-        req.out_seg0_len = seg0_len;
-        req.out_segment_count = seg_count;
-        req.out_pinned_descs = st.pinned_count() as u32;
-        Ok(())
-    }
-
-    fn handle_dma_complete_unpin(&self, req: &mut IoDmaCommandSegmentWire) -> BsdResult<()> {
-        if req.desc_id == 0 {
-            return Err(Errno::Enoent);
-        }
-
-        let mut st = self.state.write();
-        let idx = st
-            .descs
-            .iter()
-            .position(|d| d.desc_id == req.desc_id)
-            .ok_or(Errno::Enoent)?;
-
-        if !st.descs[idx].pinned {
-            return Err(Errno::Einval);
-        }
-
-        st.descs[idx].pinned = false;
-        let desc_iova = st.descs[idx].iova_base;
-
-        req.out_seg0_iova = desc_iova;
-        req.out_seg0_len = 0;
-        req.out_segment_count = 0;
-        req.out_pinned_descs = st.pinned_count() as u32;
         Ok(())
     }
 }

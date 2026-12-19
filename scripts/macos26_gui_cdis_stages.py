@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Phase LVIII-LXIV Authentic Unmodified macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Stages 20..23 & Shared Shim.
+"""Phase LVIII-LXV Authentic Unmodified macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Stages 20..23 & Shared Shim.
 
 Implements Stages 20..23 against unmodified Apple Mach-O binaries on `BaseSystem_26.7.3_rxnu.img`
-and compiles/stages `libcdis20_23_shim.dylib` (`g_rxnu_mode` `1..15`, cached at `rx26_cdis20_35_shim.cache`) shared
-with Stages 24..35 (`webdav_cert_ui.app`, `DiskImages UI Agent.app`, `WiFiAgent.app`, `AccessibilityVisualsAgent.app`,
-`DiskImageMounter.app`, `TextInputSwitcher.app`, `FontRegistryUIAgent.app`, `NetAuthAgent.app`,
-`Installer Progress.app`, `AppSSOAgent.app`, `FileSystemUIAgent.app`, and `Dwell Control.app`).
+and compiles/stages `libcdis20_23_shim.dylib` (`g_rxnu_mode` `1..17`, cached at `rx26_cdis20_37_shim.cache`) shared
+with Stages 24..37 (`webdav_cert_ui.app` .. `Dwell Control.app`, `PowerChime.app`, and `loginwindowLite.app`).
 """
 
 from __future__ import annotations
@@ -39,7 +37,7 @@ from rxnu_sysmond_builder import resolve_host_darwin_cross_toolchain  # noqa: E4
 GUEST_CDIS20_23_SHIM_C = posixpath.join(GUEST_VAR_TMP, "rxnu_cdis20_23_shim.c")
 GUEST_CDIS20_23_SHIM_DYLIB = posixpath.join(GUEST_USR_LIB, "libcdis20_23_shim.dylib")
 GUEST_CDIS20_23_VAR_TMP_DYLIB = posixpath.join(GUEST_VAR_TMP, "libcdis20_23_shim.dylib")
-GUEST_CDIS20_23_SHIM_CACHE = posixpath.join(GUEST_VAR_TMP, "rx26_cdis20_35_shim.cache")
+GUEST_CDIS20_23_SHIM_CACHE = posixpath.join(GUEST_VAR_TMP, "rx26_cdis20_37_shim.cache")
 GUEST_EAPTLSTRUST_STDIN_PLIST = posixpath.join(GUEST_VAR_TMP, "rx26_eaptlstrust_stdin.plist")
 
 _CACHED_HOST_SHIM_TGZ_B64: str | None = None

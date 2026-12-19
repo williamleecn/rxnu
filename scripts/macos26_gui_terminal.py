@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 78-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
+"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 84-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
 
-Extracted from `macos26_gui_stages.py` and expanded for Phase LXIV (`M319`, `< 430` lines):
-  - `read_guest_file_lossless_b64` & `_extract_cli_snippet_block`: Host-ACK'd `1536`-byte Base64 + `/sbin/sha256 -q` UART readout.
-  - `run_stage_terminal`: Launches `Terminal.app`, types `/bin/zsh GUEST_PROOF_SCRIPT`, verifies `78/72/66/60/54/48/42/35/25/20/14/8/0`
-    Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` CLIs, IPv4 & IPv6 loopback HTTP, `GOMAXPROCS=2` preemption,
-    APFS RAM-disk `df`/mount, Phases LIX..LXIV `#43..#78` Darwin 25 workloads (`fsctl` APFS clone/sparse/lowdisk/`vfsidlist`,
-    `getattrlist`/`setattrlist` Data Protection & `PROC_PIDLISTUPTRS`, `CoreGraphics` Bitmap+PDF, `Security` X.509/Trust,
-    `libdispatch` GCD, `v63.0.0` audit), `kern.virtio_gpu_summary`, `--device both`, & `Cmd+Q` `0`.
+Extracted for Phase LXV (`M325`, `< 400` lines):
+  - Re-exports `read_guest_file_lossless_b64`, `_extract_cli_snippet_block`, `parse_vgpu_summary_counters`,
+    and `_parse_terminal_proof` from `macos26_gui_terminal_io.py`.
+  - `run_stage_terminal`: Launches `Terminal.app`, types `/bin/zsh GUEST_PROOF_SCRIPT`, verifies
+    `84/78/72/66/60/54/48/42/35/25/20/14/8/0` Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` CLIs,
+    IPv4 & IPv6 loopback HTTP, `GOMAXPROCS=2` preemption, APFS RAM-disk `df`/mount, Phases LIX..LXV
+    `#43..#84` Darwin 25 workloads, `kern.virtio_gpu_summary`, `--device both`, & `Cmd+Q` `0`.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
-import base64, hashlib, re, shutil, time  # noqa: E401,E402
+import re, shutil, time  # noqa: E401,E402
 from pathlib import Path  # noqa: E402
 from typing import Any  # noqa: E402
 
@@ -26,7 +26,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import macos26_gui_workloads as _workloads  # noqa: E402
 from macos26_harness_core import (  # noqa: E402
     TERMINAL_TTVIEW_CENTER, PipelineContext, _fail_gate, compare_png_frames,
-    extract_marked_section, parse_hid_event_count, parse_tag_int,
+    extract_marked_section, parse_hid_event_count,
     qmp_key_event, qmp_move_and_click, qmp_send_ascii_string, qmp_send_key_chord, run_fb_verifier,
 )
 from macos26_gui_p59_workloads import P59_DARWIN25_CLI_SENTINELS  # noqa: E402
@@ -35,6 +35,11 @@ from macos26_gui_p61_workloads import P61_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p62_workloads import P62_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p63_workloads import P63_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p64_workloads import P64_DARWIN25_CLI_SENTINELS  # noqa: E402
+from macos26_gui_p65_workloads import P65_DARWIN25_CLI_SENTINELS  # noqa: E402
+from macos26_gui_terminal_io import (  # noqa: E402,F401
+    B64_CHUNK_BYTES, B64_MAX_SNIPPET_CHUNKS, _extract_cli_snippet_block,
+    _parse_terminal_proof, parse_vgpu_summary_counters, read_guest_file_lossless_b64,
+)
 from macos26_gui_workloads import (  # noqa: E402,F401
     DD_OD_AWK_B64_PROG, EXPECTED_PROOF_PREFIX, EXPECTED_ZSH_MAJOR_MINOR,
     GO_BUILD_MACHO_CMD, GUEST_GO_BUILD_BIN, GUEST_PROFILE_OUT, GUEST_PROFILE_SNIPPETS,
@@ -47,9 +52,6 @@ from macos26_gui_apps import (  # noqa: E402
     parse_top_idle_pct, pick_window_focus_xy, quit_app_and_verify_springboard, wait_pid_in_guest,
 )
 from verify_qemu_framebuffer import QmpSession as QmpClient  # noqa: E402
-
-B64_CHUNK_BYTES = 1536
-B64_MAX_SNIPPET_CHUNKS = 240
 
 P58_DARWIN25_CLI_SENTINELS: tuple[tuple[str, str], ...] = (
     ("aa_archive_verified", "RXNU_TAHOE_AA_OK"),
@@ -65,111 +67,12 @@ __all__ = [
     "B64_CHUNK_BYTES", "B64_MAX_SNIPPET_CHUNKS",
     "P58_DARWIN25_CLI_SENTINELS", "P59_DARWIN25_CLI_SENTINELS",
     "P60_DARWIN25_CLI_SENTINELS", "P61_DARWIN25_CLI_SENTINELS",
-    "P62_DARWIN25_CLI_SENTINELS", "P63_DARWIN25_CLI_SENTINELS", "P64_DARWIN25_CLI_SENTINELS",
+    "P62_DARWIN25_CLI_SENTINELS", "P63_DARWIN25_CLI_SENTINELS",
+    "P64_DARWIN25_CLI_SENTINELS", "P65_DARWIN25_CLI_SENTINELS",
     "_extract_cli_snippet_block", "_parse_terminal_proof",
     "build_terminal_zsh_script_cmd", "parse_hid_event_count",
     "parse_vgpu_summary_counters", "read_guest_file_lossless_b64", "run_stage_terminal",
 ]
-
-
-def _extract_cli_snippet_block(snippets: str, key: str) -> str:
-    prefix, collecting, out_lines = f"=== {key} (", False, []
-    for raw_ln in snippets.splitlines():
-        if raw_ln.startswith("=== "):
-            if collecting:
-                break
-            collecting = raw_ln.startswith(prefix)
-            continue
-        if collecting:
-            out_lines.append(raw_ln)
-    return "\n".join(out_lines)
-
-
-def parse_vgpu_summary_counters(vgpu_line: str) -> tuple[int, int]:
-    m_df = re.search(r"\bdirty_flushes=(\d+)", vgpu_line)
-    m_sb = re.search(r"\bsaved_bytes=(\d+)", vgpu_line)
-    return (int(m_df.group(1)) if m_df else 0), (int(m_sb.group(1)) if m_sb else 0)
-
-
-def read_guest_file_lossless_b64(
-    ctx: PipelineContext, guest_path: str, label: str,
-    chunk_bytes: int = B64_CHUNK_BYTES, max_chunks: int = B64_MAX_SNIPPET_CHUNKS,
-) -> tuple[str, str, int, int]:
-    """Host-ACK'd `1536`-byte Base64 chunked + `/sbin/sha256 -q` verified UART readout (scales losslessly without truncation)."""
-    q_path = sh_quote_word(guest_path)
-    meta_cmd = (
-        f"[ -f {q_path} ] && SZ=$(/usr/bin/wc -c < {q_path} | /usr/bin/tr -d ' \\t\\r\\n') && "
-        f'SH=$(/sbin/sha256 -q {q_path} | /usr/bin/tr -d " \\t\\r\\n") && echo "B64_TOTAL_BYTES=$SZ" && echo "B64_EXPECTED_SHA256=$SH"'
-    )
-    rc_m, out_m = ctx.serial.run_cmd(meta_cmd, f"{label}_meta", ctx.proc, timeout_s=30.0)
-    total_bytes = parse_tag_int(out_m, "B64_TOTAL_BYTES")
-    m_sha = re.search(r"B64_EXPECTED_SHA256=([0-9a-fA-F]{64})", out_m)
-    if rc_m != 0 or total_bytes is None or not m_sha:
-        _fail_gate(ctx, f"{label}_meta", f"Failed to query byte size / SHA-256 for {guest_path}:\n{out_m[-600:]}")
-    expected_sha = m_sha.group(1).lower()
-    if total_bytes == 0:
-        return "", expected_sha, 0, 0
-    eff_chunk = chunk_bytes
-    if max_chunks > 0 and (total_bytes + eff_chunk - 1) // eff_chunk > max_chunks:
-        eff_chunk = max(eff_chunk, ((total_bytes + max_chunks - 1) // max_chunks + 2) // 3 * 3)
-    num_chunks, assembled = (total_bytes + eff_chunk - 1) // eff_chunk, bytearray()
-    for idx in range(num_chunks):
-        ctx.check_alive(f"{label}_chunk_{idx}")
-        offset, exp_len = idx * eff_chunk, min(eff_chunk, total_bytes - idx * eff_chunk)
-        py_expr = (
-            "import base64,sys; f=open(sys.argv[1],'rb'); f.seek(int(sys.argv[2])); d=f.read(int(sys.argv[3])); f.close(); "
-            f"print('B64_DATA_{idx}=' + base64.b64encode(d).decode('ascii') + ':B64_END_{idx}')"
-        )
-        chunk_cmd = (
-            f"if [ -x /usr/local/bin/python3 ]; then /usr/local/bin/python3 -B -c {sh_quote_word(py_expr)} {q_path} {offset} {eff_chunk}; "
-            f"else printf 'B64_DATA_{idx}=' && /bin/dd if={q_path} bs={eff_chunk} skip={idx} count=1 2>/dev/null | "
-            f"/usr/bin/od -An -v -tu1 | /usr/bin/awk {sh_quote_word(DD_OD_AWK_B64_PROG)} && printf ':B64_END_{idx}\\n'; fi"
-        )
-        decoded_chunk: bytes | None = None
-        for attempt in range(1, 4):
-            rc_c, out_c = ctx.serial.run_cmd(chunk_cmd, f"{label}_c{idx}a{attempt}", ctx.proc, timeout_s=35.0)
-            if rc_c == 0 and (m_b64 := re.search(rf"B64_DATA_{idx}=([A-Za-z0-9+/=]*):B64_END_{idx}", out_c)):
-                try:
-                    cand = base64.b64decode(m_b64.group(1), validate=True)
-                    if len(cand) == exp_len:
-                        decoded_chunk = cand
-                        break
-                except ValueError:
-                    pass
-        if decoded_chunk is None:
-            _fail_gate(ctx, f"{label}_chunk_{idx}", f"Base64 chunk {idx}/{num_chunks} readout failed for {guest_path}")
-        assembled.extend(decoded_chunk)
-    actual_sha = hashlib.sha256(assembled).hexdigest().lower()
-    if len(assembled) != total_bytes or actual_sha != expected_sha:
-        _fail_gate(
-            ctx, f"{label}_sha256",
-            f"SHA-256 mismatch on {guest_path}: got {actual_sha} ({len(assembled)}B), expected {expected_sha} ({total_bytes}B)",
-        )
-    return assembled.decode("utf-8", errors="replace"), actual_sha, total_bytes, num_chunks
-
-
-def _parse_terminal_proof(output: str, cli_count: int) -> tuple[str, str] | None:
-    if cli_count <= 0:
-        suffixes: tuple[str, ...] = (f":{TAHOE_PROOF_TOKEN}",)
-    else:
-        eff_n = len(resolve_cli_specs(cli_count))
-        ipv6_tok = str(getattr(_workloads, "LOOPBACK_IPV6_TOKEN", "RXNU_TAHOE_IPV6_HTTP_OK"))
-        prof_tok = f"PROFILING_{eff_n}_OF_{eff_n}_OK"
-        suffixes = (
-            f":{LOOPBACK_HTTP_TOKEN}:{prof_tok}:{TAHOE_PROOF_TOKEN}",
-            f":{LOOPBACK_HTTP_TOKEN}:{ipv6_tok}:{prof_tok}:{TAHOE_PROOF_TOKEN}",
-            f":{LOOPBACK_HTTP_TOKEN}:{prof_tok}:{ipv6_tok}:{TAHOE_PROOF_TOKEN}",
-        )
-    for raw_ln in output.splitlines():
-        ln = raw_ln.strip()
-        if not ln.startswith(EXPECTED_PROOF_PREFIX):
-            continue
-        for req_suffix in suffixes:
-            if ln.endswith(req_suffix):
-                zsh_ver = ln[len(EXPECTED_PROOF_PREFIX) : -len(req_suffix)]
-                if zsh_ver.startswith(EXPECTED_ZSH_MAJOR_MINOR):
-                    return ln, zsh_ver
-    return None
 
 
 def run_stage_terminal(
@@ -407,6 +310,7 @@ def run_stage_terminal(
             (66, "profiling_66_verified", 60, 66, P62_DARWIN25_CLI_SENTINELS, "p62_workloads"),
             (72, "profiling_72_verified", 66, 72, P63_DARWIN25_CLI_SENTINELS, "p63_workloads"),
             (78, "profiling_78_verified", 72, 78, P64_DARWIN25_CLI_SENTINELS, "p64_workloads"),
+            (84, "profiling_84_verified", 78, 84, P65_DARWIN25_CLI_SENTINELS, "p65_workloads"),
         ):
             if len(expected_keys) >= min_n:
                 rec[prof_flag] = True

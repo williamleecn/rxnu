@@ -1,0 +1,366 @@
+//! Shared test helpers for `wave15_x86_64_lazy_decmpfs_part2_tests`.
+
+use rxnu_hfsplus::consts::*;
+use alloc::vec;
+use alloc::collections::BTreeSet;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use rxnu_hfsplus::HfsPlusVolume;
+use rxnu_hfsplus::xattr_decmpfs::{ATTR_RECORD_INLINE_DATA, DECMPFS_MAGIC, UF_COMPRESSED};
+use rxnu_storage::{BlockDevice, SECTOR_SIZE, StorageError};
+use std::sync::Mutex;
+
+pub(crate) const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+
+pub(crate) const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+
+pub(crate) const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+
+pub(crate) const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+pub(crate) struct BitWriter {
+    out: Vec<u8>,
+    acc: u64,
+    bits: u8,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self { out: Vec::new(), acc: 0, bits: 0 }
+    }
+    fn write_bits_lsb(&mut self, val: u32, n: u8) {
+        if n == 0 {
+            return;
+        }
+        self.acc |= ((val as u64) & ((1u64 << n) - 1)) << self.bits;
+        self.bits += n;
+        while self.bits >= 8 {
+            self.out.push((self.acc & 0xFF) as u8);
+            self.acc >>= 8;
+            self.bits -= 8;
+        }
+    }
+    fn write_huffman(&mut self, canonical_code: u16, len: u8) {
+        for shift in (0..len).rev() {
+            self.write_bits_lsb(((canonical_code >> shift) & 1) as u32, 1);
+        }
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.out.push((self.acc & 0xFF) as u8);
+        }
+        self.out
+    }
+}
+
+pub(crate) fn canonical_codes(lengths: &[u8]) -> Vec<u16> {
+    let (mut bl_count, mut next_code, mut code) = ([0u16; 16], [0u16; 16], 0u32);
+    for &l in lengths {
+        if l > 0 {
+            bl_count[l as usize] += 1;
+        }
+    }
+    for bits in 1..=15 {
+        code = (code + bl_count[bits - 1] as u32) << 1;
+        next_code[bits] = code as u16;
+    }
+    let mut out = vec![0u16; lengths.len()];
+    for (sym, &l) in lengths.iter().enumerate() {
+        if l > 0 {
+            out[sym] = next_code[l as usize];
+            next_code[l as usize] = next_code[l as usize].wrapping_add(1);
+        }
+    }
+    out
+}
+
+pub(crate) fn encode_zlib_fixed_huffman(raw: &[u8]) -> Vec<u8> {
+    let mut lit_lens = [0u8; 288];
+    lit_lens[0..144].fill(8);
+    lit_lens[144..256].fill(9);
+    lit_lens[256..280].fill(7);
+    lit_lens[280..288].fill(8);
+    let dist_lens = [5u8; 32];
+    let (lit_codes, dist_codes) = (canonical_codes(&lit_lens), canonical_codes(&dist_lens));
+
+    let mut bw = BitWriter::new();
+    bw.out.extend_from_slice(&[0x78, 0x9C]);
+    bw.write_bits_lsb(1, 1);
+    bw.write_bits_lsb(0b01, 2);
+
+    let (mut head, mut pos) = ([-1i32; 4096], 0usize);
+    let hash4 = |s: &[u8], p: usize| -> usize {
+        (((s[p] as usize) * 251) ^ ((s[p + 1] as usize) << 4) ^ ((s[p + 2] as usize) << 7) ^ (s[p + 3] as usize)) & 4095
+    };
+    while pos < raw.len() {
+        let mut best: Option<(usize, usize)> = None;
+        if pos + 4 <= raw.len() {
+            let h = hash4(raw, pos);
+            let prev = head[h];
+            head[h] = pos as i32;
+            if prev >= 0 && (1..=32_768).contains(&(pos - prev as usize)) {
+                let (p, max_l, mut mlen) = (prev as usize, (raw.len() - pos).min(258), 0usize);
+                while mlen < max_l && raw[p + mlen] == raw[pos + mlen] {
+                    mlen += 1;
+                }
+                if mlen >= 4 {
+                    best = Some((mlen, pos - p));
+                }
+            }
+        }
+        if let Some((len, dist)) = best {
+            let li = (0..29).rev().find(|&i| len >= LENGTH_BASE[i] as usize && len - LENGTH_BASE[i] as usize <= ((1usize << LENGTH_EXTRA[i]) - 1)).unwrap();
+            bw.write_huffman(lit_codes[257 + li], lit_lens[257 + li]);
+            bw.write_bits_lsb((len - LENGTH_BASE[li] as usize) as u32, LENGTH_EXTRA[li]);
+            let di = (0..30).rev().find(|&i| dist >= DIST_BASE[i] as usize).unwrap();
+            bw.write_huffman(dist_codes[di], dist_lens[di]);
+            bw.write_bits_lsb((dist - DIST_BASE[di] as usize) as u32, DIST_EXTRA[di]);
+            for step in 1..len {
+                if pos + step + 4 <= raw.len() {
+                    head[hash4(raw, pos + step)] = (pos + step) as i32;
+                }
+            }
+            pos += len;
+        } else {
+            let b = raw[pos] as usize;
+            bw.write_huffman(lit_codes[b], lit_lens[b]);
+            pos += 1;
+        }
+    }
+    bw.write_huffman(lit_codes[256], lit_lens[256]);
+    bw.finish()
+}
+
+pub(crate) fn make_lzvn_chunk(seed: u8, len: usize) -> (Vec<u8>, Vec<u8>) {
+    let (mut plain, mut lzvn, mut motif_idx) = (Vec::with_capacity(len), Vec::new(), 0u8);
+    while plain.len() < len {
+        let rem = len - plain.len();
+        if rem >= 256 {
+            let mut motif = [0u8; 16];
+            for (i, slot) in motif.iter_mut().enumerate() {
+                *slot = seed.wrapping_add(motif_idx.wrapping_mul(17)).wrapping_add(i as u8);
+            }
+            motif_idx = motif_idx.wrapping_add(1);
+            lzvn.extend_from_slice(&[0xE0, 0x00]);
+            lzvn.extend_from_slice(&motif);
+            plain.extend_from_slice(&motif);
+            lzvn.extend_from_slice(&[5 << 3, 16, 0xF0, 216]);
+            for _ in 0..15 {
+                plain.extend_from_slice(&motif);
+            }
+        } else {
+            let take = rem.min(15);
+            lzvn.push(0xE0 | (take as u8));
+            for i in 0..take {
+                let b = seed.wrapping_add(i as u8) ^ 0x3C;
+                lzvn.push(b);
+                plain.push(b);
+            }
+        }
+    }
+    lzvn.push(0x06);
+    (plain, lzvn)
+}
+
+pub(crate) struct TrackingBlockDevice {
+    data: Vec<u8>,
+    block_size: usize,
+    read_calls: AtomicU64,
+    touched_alloc_blocks: Mutex<BTreeSet<u32>>,
+}
+
+impl TrackingBlockDevice {
+    fn new(data: Vec<u8>, block_size: usize) -> Arc<Self> {
+        Arc::new(Self { data, block_size, read_calls: AtomicU64::new(0), touched_alloc_blocks: Mutex::new(BTreeSet::new()) })
+    }
+    pub(crate) fn has_touched_any_in_range(&self, start_blk: u32, end_blk_inclusive: u32) -> bool {
+        let set = self.touched_alloc_blocks.lock().unwrap();
+        (start_blk..=end_blk_inclusive).any(|b| set.contains(&b))
+    }
+}
+
+impl BlockDevice for TrackingBlockDevice {
+    fn total_sectors(&self) -> u64 {
+        (self.data.len() / SECTOR_SIZE) as u64
+    }
+    fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), StorageError> {
+        let start = (lba as usize).checked_mul(SECTOR_SIZE).ok_or(StorageError::OutOfBounds)?;
+        let end = start.checked_add(dst.len()).ok_or(StorageError::OutOfBounds)?;
+        if end > self.data.len() {
+            return Err(StorageError::OutOfBounds);
+        }
+        dst.copy_from_slice(&self.data[start..end]);
+        self.read_calls.fetch_add(1, Ordering::AcqRel);
+        let mut set = self.touched_alloc_blocks.lock().unwrap();
+        for b in ((start / self.block_size) as u32)..=((end.saturating_sub(1) / self.block_size) as u32) {
+            set.insert(b);
+        }
+        Ok(())
+    }
+    fn write_sectors(&self, _lba: u64, _src: &[u8]) -> Result<(), StorageError> {
+        Err(StorageError::ReadOnly)
+    }
+}
+
+pub(crate) fn write_bt_header_node(node: &mut [u8], node_sz: u16, root_leaf: u32, leaf_recs: u32, max_key: u16) {
+    node[8] = BT_HEADER_NODE as u8;
+    node[10..12].copy_from_slice(&1u16.to_be_bytes());
+    let r = &mut node[14..56];
+    r[0..2].copy_from_slice(&(if leaf_recs > 0 { 1u16 } else { 0u16 }).to_be_bytes());
+    r[2..6].copy_from_slice(&root_leaf.to_be_bytes());
+    r[6..10].copy_from_slice(&leaf_recs.to_be_bytes());
+    r[10..14].copy_from_slice(&root_leaf.to_be_bytes());
+    r[14..18].copy_from_slice(&root_leaf.to_be_bytes());
+    r[18..20].copy_from_slice(&node_sz.to_be_bytes());
+    r[20..22].copy_from_slice(&max_key.to_be_bytes());
+    r[22..26].copy_from_slice(&2u32.to_be_bytes());
+    r[37] = KEY_COMPARE_BINARY;
+    r[38..42].copy_from_slice(&BT_BIG_KEYS_MASK.to_be_bytes());
+    let nsz = node.len();
+    node[nsz - 2..nsz].copy_from_slice(&14u16.to_be_bytes());
+    node[nsz - 4..nsz - 2].copy_from_slice(&56u16.to_be_bytes());
+}
+
+pub(crate) fn append_leaf_records(node: &mut [u8], records: &[Vec<u8>]) {
+    node[8] = BT_LEAF_NODE as u8;
+    node[9] = 1;
+    node[10..12].copy_from_slice(&(records.len() as u16).to_be_bytes());
+    let (nsz, mut cur) = (node.len(), 14usize);
+    node[nsz - 2..nsz].copy_from_slice(&(cur as u16).to_be_bytes());
+    for (i, rec) in records.iter().enumerate() {
+        node[cur..cur + rec.len()].copy_from_slice(rec);
+        cur += rec.len();
+        let fpos = nsz - 2 * (i + 2);
+        node[fpos..fpos + 2].copy_from_slice(&(cur as u16).to_be_bytes());
+    }
+}
+
+pub(crate) fn make_catalog_file_rec(parent: u32, name: &str, cnid: u32, rsrc_start: u32, rsrc_blks: u32, rsrc_sz: u64) -> Vec<u8> {
+    let u16s: Vec<u16> = name.encode_utf16().collect();
+    let mut rec = Vec::with_capacity(8 + u16s.len() * 2 + 248);
+    rec.extend_from_slice(&((6 + u16s.len() * 2) as u16).to_be_bytes());
+    rec.extend_from_slice(&parent.to_be_bytes());
+    rec.extend_from_slice(&(u16s.len() as u16).to_be_bytes());
+    for u in u16s {
+        rec.extend_from_slice(&u.to_be_bytes());
+    }
+    if (rec.len() & 1) != 0 {
+        rec.push(0);
+    }
+    let mut val = vec![0u8; 248];
+    val[0..2].copy_from_slice(&RECORD_FILE.to_be_bytes());
+    val[8..12].copy_from_slice(&cnid.to_be_bytes());
+    val[41] = UF_COMPRESSED as u8;
+    val[42..44].copy_from_slice(&(S_IFREG | 0o755).to_be_bytes());
+    val[168..176].copy_from_slice(&rsrc_sz.to_be_bytes());
+    val[180..184].copy_from_slice(&rsrc_blks.to_be_bytes());
+    val[184..188].copy_from_slice(&rsrc_start.to_be_bytes());
+    val[188..192].copy_from_slice(&rsrc_blks.to_be_bytes());
+    rec.extend_from_slice(&val);
+    rec
+}
+
+pub(crate) fn make_decmpfs_attr_rec(cnid: u32, comp_type: u32, uncomp_sz: u64) -> Vec<u8> {
+    let u16s: Vec<u16> = "com.apple.decmpfs".encode_utf16().collect();
+    let mut rec = Vec::new();
+    rec.extend_from_slice(&((12 + u16s.len() * 2) as u16).to_be_bytes());
+    rec.extend_from_slice(&0u16.to_be_bytes());
+    rec.extend_from_slice(&cnid.to_be_bytes());
+    rec.extend_from_slice(&0u32.to_be_bytes());
+    rec.extend_from_slice(&(u16s.len() as u16).to_be_bytes());
+    for u in u16s {
+        rec.extend_from_slice(&u.to_be_bytes());
+    }
+    if (rec.len() & 1) != 0 {
+        rec.push(0);
+    }
+    rec.extend_from_slice(&ATTR_RECORD_INLINE_DATA.to_be_bytes());
+    rec.extend_from_slice(&0u64.to_be_bytes());
+    rec.extend_from_slice(&16u32.to_be_bytes());
+    rec.extend_from_slice(&DECMPFS_MAGIC.to_le_bytes());
+    rec.extend_from_slice(&comp_type.to_le_bytes());
+    rec.extend_from_slice(&uncomp_sz.to_le_bytes());
+    rec
+}
+
+pub(crate) fn build_type4_rsrc_fork(encoded_chunks: &[Vec<u8>]) -> (Vec<u8>, Vec<usize>) {
+    let (mut rfork, n) = (vec![0u8; 260], encoded_chunks.len());
+    rfork[0..4].copy_from_slice(&256u32.to_be_bytes());
+    rfork.extend_from_slice(&(n as u32).to_le_bytes());
+    let (mut rel_cursor, mut abs_starts) = ((4 + n * 8) as u32, Vec::with_capacity(n));
+    for ch in encoded_chunks {
+        abs_starts.push(260 + (rel_cursor as usize));
+        rfork.extend_from_slice(&rel_cursor.to_le_bytes());
+        rfork.extend_from_slice(&(ch.len() as u32).to_le_bytes());
+        rel_cursor += ch.len() as u32;
+    }
+    for ch in encoded_chunks {
+        rfork.extend_from_slice(ch);
+    }
+    (rfork, abs_starts)
+}
+
+pub(crate) fn build_type8_rsrc_fork(encoded_chunks: &[Vec<u8>]) -> Vec<u8> {
+    let (mut rfork, mut off_cursor) = (Vec::new(), ((encoded_chunks.len() + 1) * 4) as u32);
+    rfork.extend_from_slice(&off_cursor.to_le_bytes());
+    for ch in encoded_chunks {
+        off_cursor += ch.len() as u32;
+        rfork.extend_from_slice(&off_cursor.to_le_bytes());
+    }
+    for ch in encoded_chunks {
+        rfork.extend_from_slice(ch);
+    }
+    rfork
+}
+
+pub(crate) fn mount_synthetic_decmpfs_volume(
+    files: &[(&str, u32, u32, u64, Vec<u8>)],
+) -> (Arc<TrackingBlockDevice>, Arc<HfsPlusVolume>, Vec<(u32, u32)>) {
+    let (bsz, mut cur_blk, mut spans) = (4096usize, 16u32, Vec::with_capacity(files.len()));
+    for (_, _, _, _, rfork) in files {
+        let blks = ((rfork.len() + bsz - 1) / bsz).max(1) as u32;
+        spans.push((cur_blk, blks));
+        cur_blk += blks + 8;
+    }
+    let total_blks = cur_blk + 8;
+    let mut img = vec![0u8; (total_blks as usize) * bsz];
+    for ((_, _, _, _, rfork), &(start_blk, _)) in files.iter().zip(spans.iter()) {
+        img[(start_blk as usize) * bsz..(start_blk as usize) * bsz + rfork.len()].copy_from_slice(rfork);
+    }
+
+    let vh = &mut img[1024..1536];
+    vh[0..2].copy_from_slice(&HFS_PLUS_SIGNATURE.to_be_bytes());
+    vh[2..4].copy_from_slice(&HFS_PLUS_VERSION.to_be_bytes());
+    vh[32..36].copy_from_slice(&(files.len() as u32).to_be_bytes());
+    vh[36..40].copy_from_slice(&1u32.to_be_bytes());
+    vh[40..44].copy_from_slice(&(bsz as u32).to_be_bytes());
+    vh[44..48].copy_from_slice(&total_blks.to_be_bytes());
+    vh[272..280].copy_from_slice(&8192u64.to_be_bytes());
+    vh[284..296].copy_from_slice(&[0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 2]);
+    vh[352..360].copy_from_slice(&8192u64.to_be_bytes());
+    vh[364..376].copy_from_slice(&[0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 2]);
+
+    let mut cat_entries: Vec<(&str, Vec<u8>)> = files
+        .iter()
+        .zip(spans.iter())
+        .map(|(&(name, cnid, _, _, ref rfork), &(sblk, nblks))| (name, make_catalog_file_rec(2, name, cnid, sblk, nblks, rfork.len() as u64)))
+        .collect();
+    cat_entries.sort_by_key(|&(name, _)| name);
+    let cat_recs: Vec<Vec<u8>> = cat_entries.into_iter().map(|(_, r)| r).collect();
+    write_bt_header_node(&mut img[2 * bsz..3 * bsz], 4096, 1, cat_recs.len() as u32, 266);
+    append_leaf_records(&mut img[3 * bsz..4 * bsz], &cat_recs);
+
+    let mut attr_entries: Vec<(u32, Vec<u8>)> = files
+        .iter()
+        .map(|&(_, cnid, ctype, usz, _)| (cnid, make_decmpfs_attr_rec(cnid, ctype, usz)))
+        .collect();
+    attr_entries.sort_by_key(|&(cnid, _)| cnid);
+    let attr_recs: Vec<Vec<u8>> = attr_entries.into_iter().map(|(_, r)| r).collect();
+    write_bt_header_node(&mut img[4 * bsz..5 * bsz], 4096, 1, attr_recs.len() as u32, 266);
+    append_leaf_records(&mut img[5 * bsz..6 * bsz], &attr_recs);
+
+    let dev = TrackingBlockDevice::new(img, bsz);
+    let vol = HfsPlusVolume::mount_auto(Arc::clone(&dev) as Arc<dyn BlockDevice>).unwrap();
+    (dev, vol, spans)
+}

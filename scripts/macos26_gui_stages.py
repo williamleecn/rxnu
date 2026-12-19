@@ -350,60 +350,7 @@ def run_stage7_install_tahoe(ctx: PipelineContext, sb_pid: int, s2_png: Path, ba
     return run_tahoe_utility_stage(ctx, INSTALL_TAHOE_STAGE_SPEC, sb_pid, s2_png, base_png, base_sha, launch_mode=launch_mode, mid_hook=ia_hook)
 
 
-def run_stage_startup_disk(ctx: PipelineContext, slug: str, sb_pid: int, s2_png: Path, base_png: Path, base_sha: str, launch_mode: str = "auto") -> tuple[dict[str, Any], Path, str]:
-    def sd_hook(sd_pid: int, _settled_png: Path) -> dict[str, Any]:
-        cmd = f'for _i in 1 2 3 4 5; do /usr/bin/pgrep -x bless >/dev/null 2>&1 || break; /bin/sleep 0.45; done; kill -0 {sd_pid} 2>/dev/null; echo "SD_RC=$?"'
-        _, out = ctx.serial.run_cmd(cmd, f"{slug}_bless_settle", ctx.proc, timeout_s=35.0)
-        if parse_tag_int(out, "SD_RC") != 0:
-            _fail_gate(ctx, f"{slug}_sd_dead", f"Startup Disk.app (pid={sd_pid}) exited before GOP gate")
-        return {}
 
-    return run_tahoe_utility_stage(ctx, make_startup_disk_spec(slug), sb_pid, s2_png, base_png, base_sha, launch_mode=launch_mode, mid_hook=sd_hook)
-
-
-def run_stage_startup_security(ctx: PipelineContext, slug: str, sb_pid: int, s2_png: Path, base_png: Path, base_sha: str, launch_mode: str = "auto") -> tuple[dict[str, Any], Path, str]:
-    return run_tahoe_utility_stage(ctx, make_startup_security_spec(slug), sb_pid, s2_png, base_png, base_sha, launch_mode=launch_mode)
-
-
-def run_stage_textedit(ctx: PipelineContext, slug: str, sb_pid: int, s2_png: Path, base_png: Path, base_sha: str) -> tuple[dict[str, Any], Path, str]:
-    spec = TahoeStageSpec(
-        slug, "TextEdit.app", "textedit_pid", "org.rxnu.tahoe.textedit",
-        (TEXTEDIT_MACHO, "-ApplePersistenceIgnoreState", "YES", "-NSShowAppCentricOpenPanelInsteadOfUntitledFile", "NO", "-RichText", "NO", GUEST_TEXTEDIT_DOC),
-        '/usr/bin/pgrep -f "[C]ontents/MacOS/TextEdit"', 12000, compare_against_s2=(slug == "stage3_textedit"),
-    )
-    return run_tahoe_utility_stage(ctx, spec, sb_pid, s2_png, base_png, base_sha, mid_hook=lambda _p, _png: {"document_path": GUEST_TEXTEDIT_DOC})
-
-
-def run_stage_activity_monitor(ctx: PipelineContext, slug: str, sb_pid: int, s2_png: Path, base_png: Path, base_sha: str) -> tuple[dict[str, Any], Path, str]:
-    def dwell_hook(am_pid: int, _settled_png: Path) -> dict[str, Any]:
-        _, out_sm = ctx.serial.run_cmd(
-            f'echo "__AM__"; kill -0 {am_pid} 2>/dev/null; echo "AM_RC=$?"; echo "__SM__"; /usr/bin/pgrep -x sysmond; echo "SM_RC=$?"; echo "__END__"',
-            f"{slug}_pre_dwell", ctx.proc, timeout_s=30.0,
-        )
-        am_s, sm_s = extract_marked_section(out_sm, "__AM__", "__SM__"), extract_marked_section(out_sm, "__SM__", "__END__")
-        sysmond_pid = parse_first_pid(sm_s)
-        if parse_tag_int(am_s, "AM_RC") != 0 or parse_tag_int(sm_s, "SM_RC") != 0 or sysmond_pid is None:
-            _fail_gate(ctx, f"{slug}_sysmond", f"{slug} Activity Monitor ({am_pid}) or sysmond ({sysmond_pid}) not alive")
-        dwell_t0 = time.monotonic()
-        while (rem := 5.0 - (time.monotonic() - dwell_t0)) > 0:
-            ctx.check_alive(f"{slug}_dwell")
-            time.sleep(min(1.0, rem))
-        post_cmd = (
-            f'echo "__ALIVE__"; kill -0 {am_pid} 2>/dev/null && kill -0 {sysmond_pid} 2>/dev/null; echo "POST_RC=$?"; '
-            'echo "__TOP__"; (/usr/bin/top -l 1 -n 3 -s 0 2>/dev/null | /usr/bin/head -n 12 || true); echo "__END__"'
-        )
-        _, post_out = ctx.serial.run_cmd(post_cmd, f"{slug}_post_dwell", ctx.proc, timeout_s=40.0)
-        if parse_tag_int(extract_marked_section(post_out, "__ALIVE__", "__TOP__"), "POST_RC") != 0:
-            _fail_gate(ctx, f"{slug}_post_dwell_dead", f"Activity Monitor ({am_pid}) or sysmond ({sysmond_pid}) died during 5.0s dwell")
-        top_snap = extract_marked_section(post_out, "__TOP__", "__END__").strip()
-        return {
-            "sysmond_pid": sysmond_pid, "dwell_sec": round(time.monotonic() - dwell_t0, 2),
-            "cpu_idle_pct": parse_top_idle_pct(top_snap), "top_cpu_snapshot": top_snap,
-        }
-
-    spec = TahoeStageSpec(
-        slug, "Activity Monitor.app", "activity_monitor_pid", "org.rxnu.tahoe.activitymonitor",
-        (ACTIVITY_MONITOR_MACHO, "-ApplePersistenceIgnoreState", "YES"),
-        '/usr/bin/pgrep -f "[C]ontents/MacOS/Activity Monitor"', 16000, nudge_hotkey=("1", ("meta_l",)),
-    )
-    return run_tahoe_utility_stage(ctx, spec, sb_pid, s2_png, base_png, base_sha, mid_hook=dwell_hook)
+from macos26_gui_core_stages import (  # noqa: E402,F401
+    run_stage_activity_monitor, run_stage_startup_disk, run_stage_startup_security, run_stage_textedit,
+)

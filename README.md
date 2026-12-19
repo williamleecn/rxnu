@@ -14,8 +14,8 @@ demand-pages the split `dyld` shared cache, runs POSIX/BSD/Mach command-line uti
 | :-- | :-- |
 | **RootFS & Overlay** | Native `Apple_APFS` (`decmpfs` 64 KiB chunked LZVN, CoW `clonefileat`/`fclonefileat`, `volfs`/`F_PUNCHHOLE`, `fs_snapshot`, and `AppleAPFSUserClient`) on GPT Partition 1 + declarative `RXNUOVL1` overlay (`rootfs_26/`) on GPT Partition 2 |
 | **Shared Cache & Crypto** | Zero-copy demand-paged split `dyld_shared_cache_x86_64` + `.01` (`dyld-1387.2` Slide v2), AMFI `CDHash` TrustCache, and `corecrypto` post-quantum FIPS POST (`ML-KEM`/`ML-DSA`) |
-| **CLI & Developer Toolchains** | `78/78` verified Darwin 25 CLIs (`zsh 5.9`, `diskutil apfs list`, `vm_stat`, `lsmp`, `vmmap`, `heap`, `leaks`, `sample`, `top`, `zprint`, `atos`, `symbols`, `otool`, `nm`, `dyld_info`, `lipo`, `aa`, `ditto`, `xar`, `cpio`, `pax`, `derq`, `notifyutil`, `defaults`, `chflags`, `lockf`, `security`, `hdiutil`, `sandbox-exec`, `lsof`, `ioreg`, `vim`, `brew`, `sshd`, `codesign`/`xattr`, `volfs`/`F_PUNCHHOLE`, `TCP_CONNECTION_INFO`), `RXNUDEV1` (`clang`/`clang++` C++20, `ld64.lld`, `cmake`/`ninja`/`ctest`, `r2`, `python3`, `git`, `GOMAXPROCS=2` SMP `go build`), and IPv4/IPv6 (`[::1]`) HTTP `200 OK` |
-| **Aqua Graphical Desktop** | 36-stage Darwin 25 `WindowServer` (`CompositorSW`, `gui/0`) pipeline on `AppleGOPFramebuffer@0` (`1280x800x32bpp`) and dirty-rect `VirtIO-GPU` (`4,142` dirty flushes, `16,551,432,536` B saved): `Language Chooser`, `Recovery Springboard`, `Recovery Log`, `Disk Utility`, `Web Browser` (`WebKit2` `ShareableBitmap` HTML5 DOM), `Time Machine`, `Install macOS Tahoe`, `Startup Disk`, `Startup Security Utility`, `TextEdit`, `Activity Monitor`, `Device Recovery Assistant`, `Share Disk`, `macOS Update Assistant`, `Recovery Diagnose`, `Installation Log`, `Boot Picker`, `macEACS`, `KeyRecoveryAssistant`, `Boot Recovery Assistant`, `Lock`, `FindMyMacMessenger`, `eaptlstrust`, `webdav_cert_ui`, `DiskImages UI Agent`, `WiFiAgent`, `AccessibilityVisualsAgent`, `DiskImageMounter`, `TextInputSwitcher`, `FontRegistryUIAgent`, `NetAuthAgent`, `Installer Progress`, `AppSSOAgent`, `FileSystemUIAgent`, `Dwell Control`, and `Terminal` |
+| **CLI & Developer Toolchains** | `84/84` verified Darwin 25 CLIs (`zsh 5.9`, `diskutil apfs list`, `vm_stat`, `lsmp`, `vmmap`, `heap`, `leaks`, `top`, `zprint`, `atos`, `otool`, `nm`, `lipo`, `ditto`, `xar`, `notifyutil`, `defaults`, `security`, `hdiutil`, `sandbox-exec`, `lsof`, `ioreg`, `vim`, `brew`, `sshd`, `codesign`/`xattr`, `volfs`/`F_PUNCHHOLE`, `TCP_CONNECTION_INFO`), `RXNUDEV1` (`clang`/`clang++` C++20, `ld64.lld`, `cmake`/`ninja`/`ctest`, `r2`, `python3`, `git`, `GOMAXPROCS=2` SMP `go build`), and IPv4/IPv6 (`[::1]`) HTTP `200 OK` |
+| **Aqua Graphical Desktop** | 38-stage Darwin 25 `WindowServer` (`CompositorSW`, `gui/0`) pipeline on `AppleGOPFramebuffer@0` (`1280x800x32bpp`) and dirty-rect `VirtIO-GPU` (`4,410` dirty flushes, `17,618,882,736` B saved): `Language Chooser`, `Recovery Springboard`, `Disk Utility`, `Web Browser` (`WebKit2` HTML5), `Activity Monitor`, Stages 6..35 (recovery, security & system UI agents — see architecture doc), `PowerChime`, `loginwindowLite`, and `Terminal` |
 
 RXNU's dual-partition GPT disk layout keeps **Partition 1** as the untouched official Apple
 `BaseSystem` `Apple_APFS` container while **Partition 2 (`RXNUOVL1`)** supplies declarative
@@ -43,7 +43,7 @@ userland policy inside `kernel/`.
   (`00:1e.0..00:1e.7` -> `Bus 1..=8`, `bus-pcie` ECAM `Bus 0..=15`).
 - **Zero-Bloat `0-ctl` Slim Kernel**: Produces a self-contained `KERNEL.ELF` with `0` embedded
   `*ctl.macho` helper binaries, demand-paged `FilePageSource` VFS/shared-region execution,
-  `< 450` lines per Rust source file and `scripts/*.py` module workspace-wide,
+  `< 400` lines per Rust source file and `scripts/*.py` module workspace-wide,
   and externalized `tests/*.rs` suites (`0` inline `#[test]` blocks).
 
 ### Repository Layout
@@ -62,8 +62,8 @@ userland policy inside `kernel/`.
 - `rootfs_26/` — Declarative `RXNUOVL1` overlay manifest (`overlay.json`, `common/`,
   `profiles/cli/`, `profiles/gui/`) for **macOS 26.7.3 Tahoe**.
 - `scripts/` — Pure-Python image builders (`build_rxnu_rootfs_img.py`, `build_macos_devtools_disk.py`)
-  and modular `< 450`-line Tahoe QMP verifiers (`verify_macos26_gui.py`,
-  `macos26_gui_stages.py`, `macos26_gui_p64_stages.py`, `macos26_gui_p64_workloads.py`, `macos26_gui_terminal.py`, `verify_qemu_framebuffer.py`).
+  and modular `< 400`-line Tahoe QMP verifiers (`verify_macos26_gui.py`,
+  `macos26_gui_stages.py`, `macos26_gui_p65_stages.py`, `macos26_gui_p65_workloads.py`, `macos26_gui_terminal.py`, `verify_qemu_framebuffer.py`).
 - `docs/` — Architectural blueprints, long-term engineering roadmap, and release changelog.
 
 ## Quick Start
@@ -88,11 +88,11 @@ python3 scripts/build_macos_devtools_disk.py \
     --out ../macos26_base/rxnu_macos_devtools_v1.img
 ```
 
-### 2. Live QEMU Q35 Tahoe Interactive Console & 36-Stage Aqua Desktop Suite
+### 2. Live QEMU Q35 Tahoe Interactive Console & 38-Stage Aqua Desktop Suite
 
 ```bash
-# Automated 36-stage macOS 26.7.3 Tahoe Aqua desktop, IPv4/IPv6 HTTP & 78/78-CLI verification suite:
-python3 scripts/verify_macos26_gui.py --stages 36
+# Automated 38-stage macOS 26.7.3 Tahoe Aqua desktop, IPv4/IPv6 HTTP & 84/84-CLI verification suite:
+python3 scripts/verify_macos26_gui.py --stages 38
 ```
 
 ### 3. Workspace Host Test Suite
@@ -104,8 +104,8 @@ RUSTFLAGS="-D warnings" cargo test --workspace --tests \
 
 ## Documentation
 
-- [`docs/MACOS_26_7_3_TAHOE_STANDALONE_GUI_ARCHITECTURE.md`](docs/MACOS_26_7_3_TAHOE_STANDALONE_GUI_ARCHITECTURE.md) — Standalone 36-stage Tahoe Aqua
-  desktop pipeline, dual-head scanout parity, and 78-CLI verification architecture.
+- [`docs/MACOS_26_7_3_TAHOE_STANDALONE_GUI_ARCHITECTURE.md`](docs/MACOS_26_7_3_TAHOE_STANDALONE_GUI_ARCHITECTURE.md) — Standalone 38-stage Tahoe Aqua
+  desktop pipeline, dual-head scanout parity, and 84-CLI verification architecture.
 - [`docs/ARCHITECTURE_AND_ROADMAP.md`](docs/ARCHITECTURE_AND_ROADMAP.md) — Core Framekernel TCB
   boundaries, memory model, and subsystem design.
 - [`docs/RXNU_LONG_TERM_ROADMAP.md`](docs/RXNU_LONG_TERM_ROADMAP.md) — Detailed multi-phase

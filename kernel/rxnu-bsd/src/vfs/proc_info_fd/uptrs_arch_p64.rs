@@ -13,22 +13,21 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use rxnu_hal::sync::IrqSpinLock;
 
-use crate::errno::{BsdResult, Errno};
+use crate::errno::BsdResult;
 use crate::kqueue::{EV_ADD, EV_DELETE, EV_ENABLE, EV_ERROR, EV_ONESHOT, EV_UDATA_SPECIFIC, KqueueInstance};
-use crate::proc::BsdProcess;
 use crate::syscall::proc_info_consts::*;
 use crate::vfs::types::{PROC_THREAD_MAP, ProcThreadTelemetryEntry};
 use crate::vfs::{RamFs, RegisteredProcMeta, VfsEntry};
 
 #[derive(Default)]
-struct ProcExtraKqueues {
-    workq: Option<Weak<KqueueInstance>>,
-    workloops: BTreeMap<u64, Weak<KqueueInstance>>,
+pub(in crate::vfs::proc_info_fd) struct ProcExtraKqueues {
+    pub(in crate::vfs::proc_info_fd) workq: Option<Weak<KqueueInstance>>,
+    pub(in crate::vfs::proc_info_fd) workloops: BTreeMap<u64, Weak<KqueueInstance>>,
 }
 
 static PROC_EGID_ARC_MAP: IrqSpinLock<BTreeMap<usize, Arc<AtomicU32>>> =
     IrqSpinLock::new(BTreeMap::new());
-static PROC_EXTRA_KQUEUES_MAP: IrqSpinLock<BTreeMap<usize, ProcExtraKqueues>> =
+pub(in crate::vfs::proc_info_fd) static PROC_EXTRA_KQUEUES_MAP: IrqSpinLock<BTreeMap<usize, ProcExtraKqueues>> =
     IrqSpinLock::new(BTreeMap::new());
 static NEXT_UPTR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -352,71 +351,6 @@ impl RamFs {
                 Some(Ok((out, ret)))
             }
             _ => None,
-        }
-    }
-
-    pub(super) fn handle_proc_dirtycontrol(
-        &self,
-        proc: &BsdProcess,
-        pid: i32,
-        flavor: i32,
-        flags: u32,
-    ) -> BsdResult<i64> {
-        if pid <= 0 {
-            return Err(Errno::Einval);
-        }
-        let target_pid = pid as u32;
-        let g = self.proc_signals.lock();
-        let Some(meta) = g.get(&target_pid) else {
-            drop(g);
-            if flavor == PROC_DIRTYCONTROL_GET {
-                let exited_opt = self.exited_dirty.lock().get(&target_pid).cloned();
-                if let Some((d, _, _)) = exited_opt {
-                    return Ok(d as i64);
-                }
-            }
-            return Err(Errno::Esrch);
-        };
-        if meta.sigs.strong_count() == 0 {
-            return Err(Errno::Esrch);
-        }
-        let target_uid = meta.uid.load(Ordering::Acquire);
-        let caller_euid = proc.euid.load(Ordering::Acquire);
-        if flavor != PROC_DIRTYCONTROL_GET
-            && caller_euid != 0
-            && target_pid != proc.pid
-            && caller_euid != target_uid
-        {
-            return Err(Errno::Eperm);
-        }
-        match flavor {
-            PROC_DIRTYCONTROL_TRACK => {
-                let mut mapped = 0u32;
-                if (flags & PROC_DIRTY_TRACK) != 0 { mapped |= PROC_DIRTY_TRACKED; }
-                if (flags & PROC_DIRTY_ALLOW_IDLE_EXIT) != 0 { mapped |= PROC_DIRTY_ALLOWS_IDLE_EXIT; }
-                if (flags & PROC_DIRTY_LAUNCH_IN_PROGRESS) != 0 { mapped |= PROC_DIRTY_LAUNCH_IS_IN_PROGRESS; }
-                let prev = meta.dirty_state.load(Ordering::Acquire) & PROC_DIRTY_IS_DIRTY;
-                meta.dirty_state.store(mapped | prev, Ordering::Release);
-                Ok(0)
-            }
-            PROC_DIRTYCONTROL_SET => {
-                if (flags & 1) != 0 {
-                    let cur = meta.dirty_state.load(Ordering::Acquire);
-                    meta.dirty_state.store(
-                        (cur | PROC_DIRTY_IS_DIRTY) & !PROC_DIRTY_LAUNCH_IS_IN_PROGRESS,
-                        Ordering::Release,
-                    );
-                } else {
-                    meta.dirty_state.fetch_and(!PROC_DIRTY_IS_DIRTY, Ordering::AcqRel);
-                }
-                Ok(0)
-            }
-            PROC_DIRTYCONTROL_GET => Ok(meta.dirty_state.load(Ordering::Acquire) as i64),
-            PROC_DIRTYCONTROL_CLEAR => {
-                meta.dirty_state.fetch_and(!flags, Ordering::AcqRel);
-                Ok(0)
-            }
-            _ => Err(Errno::Einval),
         }
     }
 }

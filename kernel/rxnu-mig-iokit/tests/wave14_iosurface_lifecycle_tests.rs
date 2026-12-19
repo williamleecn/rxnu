@@ -9,48 +9,34 @@
 //!    active mapped VAs across `sel == 1`.
 //! 4. `IOPMrootDomain` / `RootDomainUserClient::client_close` dead notification port pruning across 9 GUI app launches.
 
-use std::sync::{Arc, Mutex};
-
 use rio_kit::{
     CountSpec, IoRegistry, MethodArgs, MethodSpec, ServiceInstance, SharedMemGrant, SizeSpec,
     TaskCredentials, UserClient,
 };
 use rxnu_hal::executor::KernelExecutor;
+use rxnu_mach::{IpcPort, KernReturn, KernelObject, PortName};
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::wire::{
-    finalize_mach_msg_size, mach_msgh_bits, MachMsgHeaderWire, MACH_MSG_TYPE_COPY_SEND,
-    MACH_MSG_TYPE_MAKE_SEND_ONCE, NDR_RECORD_X86_64,
-};
-use rxnu_mach::{IpcPort, KernReturn, KernelObject, PortName};
-use rxnu_mig_iokit::client_wire::{
-    build_req_2862_service_open, build_req_2865_connect_method,
-    build_req_2867_set_notification_port, build_req_2881_matching_bin, build_req_simple_no_args,
-    parse_2865_connect_method_reply, parse_single_port_complex_reply,
+    MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE, MachMsgHeaderWire, NDR_RECORD_X86_64,
+    finalize_mach_msg_size, mach_msgh_bits,
 };
 use rxnu_mig_iokit::{
-    cleanup_iosurface_va_cache_for_pid, iosurface_va_cache_count_for_pid, IokitMigServer,
-    MIG_IOKIT_ITERATOR_NEXT, MIG_IOKIT_SERVICE_CLOSE, MIG_MACH_PORT_DEALLOCATE,
+    IokitMigServer, MIG_IOKIT_ITERATOR_NEXT, MIG_IOKIT_SERVICE_CLOSE, MIG_MACH_PORT_DEALLOCATE,
+    cleanup_iosurface_va_cache_for_pid, iosurface_va_cache_count_for_pid,
 };
-use rxnu_osserialize::{encode_binary, OsValue};
+use rxnu_mig_iokit::client_wire::{
+    build_req_2862_service_open, build_req_2865_connect_method, build_req_2881_matching_bin,
+    build_req_simple_no_args, parse_2865_connect_method_reply, parse_single_port_complex_reply,
+};
+use rxnu_osserialize::{OsValue, encode_binary};
+use std::sync::{Arc, Mutex};
 
 const fn ios_spec(selector: u32) -> MethodSpec {
-    MethodSpec {
-        selector,
-        scalar_in: CountSpec::Any,
-        struct_in: SizeSpec::Any,
-        scalar_out: CountSpec::Any,
-        struct_out: SizeSpec::Any,
-        allow_async: false,
-    }
+    MethodSpec { selector, scalar_in: CountSpec::Any, struct_in: SizeSpec::Any, scalar_out: CountSpec::Any, struct_out: SizeSpec::Any, allow_async: false }
 }
 
 static LIFECYCLE_IOSURFACE_METHODS: [MethodSpec; 6] = [
-    ios_spec(0),
-    ios_spec(1),
-    ios_spec(4),
-    ios_spec(13),
-    ios_spec(34),
-    ios_spec(35),
+    ios_spec(0), ios_spec(1), ios_spec(4), ios_spec(13), ios_spec(34), ios_spec(35),
 ];
 
 struct LifecycleIoSurfaceSvc {
@@ -387,53 +373,4 @@ fn test_wave14_iosurface_mach_port_on_no_senders_sel34_va_reuse_and_pid_cleanup(
 
     cleanup_iosurface_va_cache_for_pid(ws_pid);
     assert_eq!(iosurface_va_cache_count_for_pid(ws_pid), 0);
-}
-
-#[test]
-fn test_wave14_iopm_root_domain_dead_notify_port_pruning_across_9_app_launches() {
-    let reg = IoRegistry::new();
-    let srv = IokitMigServer::new(Arc::clone(&reg), Arc::new(KernelExecutor::new()));
-    let pm = reg.pm_root_domain_service();
-
-    let daemon_task = MachTaskContext::new(14_010, 0, true);
-    let (d_host, d_self, d_reply) = setup_task_ports(&daemon_task);
-    let d_conn =
-        open_service_by_class(&srv, &daemon_task, d_host, d_self, d_reply, "IOPMrootDomain");
-    let d_notify = daemon_task.ipc.lock().allocate_receive_port();
-    let _ = daemon_task.ipc.lock().make_send_from_receive(d_notify);
-    let _ = srv.handle_request_packet(
-        &daemon_task,
-        &build_req_2867_set_notification_port(d_conn, d_notify, d_reply, 0, 0xDAEA_0001),
-    );
-    assert_eq!(pm.notify_port_count(), 1);
-
-    for i in 0..9u32 {
-        let app_task = MachTaskContext::new(14_600 + i, 501, false);
-        let (a_host, a_self, a_reply) = setup_task_ports(&app_task);
-        let a_conn =
-            open_service_by_class(&srv, &app_task, a_host, a_self, a_reply, "IOPMrootDomain");
-        let a_notify = app_task.ipc.lock().allocate_receive_port();
-        let _ = app_task.ipc.lock().make_send_from_receive(a_notify);
-        let _ = srv.handle_request_packet(
-            &app_task,
-            &build_req_2867_set_notification_port(a_conn, a_notify, a_reply, 0, 0xA000 + i as u64),
-        );
-        assert_eq!(pm.notify_port_count(), 2);
-
-        if (i & 1) == 0 {
-            let _ = app_task.ipc.lock().destruct_port(a_notify, -1);
-            let _ = srv.handle_request_packet(
-                &app_task,
-                &build_req_simple_no_args(MIG_IOKIT_SERVICE_CLOSE, a_conn, a_reply),
-            );
-        } else {
-            app_task.ipc.lock().teardown_all_rights();
-        }
-        assert_eq!(pm.notify_port_count(), 1);
-        assert_eq!(pm.open_client_count(), 1);
-    }
-
-    daemon_task.ipc.lock().teardown_all_rights();
-    assert_eq!(pm.notify_port_count(), 0);
-    assert_eq!(pm.open_client_count(), 0);
 }

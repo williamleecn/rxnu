@@ -152,7 +152,7 @@ impl XnuSyscallRouter {
                     return write_sysctl_output(proc, oldp, oldlenp, &oid_bytes, false);
                 }
                 apply_sysctl_write_if_any(proc, &mib, newp, newlen);
-                let (val_bytes, is_num) = match try_evaluate_phase55_vfs_sysctl(&mib) {
+                let (val_bytes, is_num) = match try_evaluate_phase65_vfs_sysctl(&proc.vfs, &mib) {
                     Some(r) => r?,
                     None => evaluate_sysctl_mib(proc, &mib, is_native)?,
                 };
@@ -177,7 +177,7 @@ impl XnuSyscallRouter {
                 let s = core::str::from_utf8(&raw_str[..clean_end]).map_err(|_| Errno::Einval)?;
                 let oid = resolve_phase55_sysctl_name_to_mib(s).ok_or(Errno::Enoent)?;
                 apply_sysctl_write_if_any(proc, oid, frame.arg4_r8, frame.arg5_r9 as usize);
-                let (val_bytes, is_num) = match try_evaluate_phase55_vfs_sysctl(oid) {
+                let (val_bytes, is_num) = match try_evaluate_phase65_vfs_sysctl(&proc.vfs, oid) {
                     Some(r) => r?,
                     None => evaluate_sysctl_mib(proc, oid, is_native)?,
                 };

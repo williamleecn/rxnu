@@ -8,8 +8,8 @@ mod mmap_sysctl_p64;
 mod shm_sem_policy_p64;
 mod sysctl_meta;
 pub(crate) use sysctl_meta::{
-    resolve_phase55_sysctl_name_to_mib, try_evaluate_phase55_vfs_sysctl,
-    try_handle_phase55_ctl_sysctl_meta,
+    resolve_phase55_sysctl_name_to_mib,
+    try_evaluate_phase65_vfs_sysctl, try_handle_phase55_ctl_sysctl_meta,
 };
 
 use super::*;

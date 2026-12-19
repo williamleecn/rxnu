@@ -1,0 +1,213 @@
+#![forbid(unsafe_code)]
+
+//! APFS Root VFS Positive `stat`/`open` + Negative `ENOENT` Fast-Path Cache Tests (Part 1).
+// Phase LXV (< 400L modularity split — part 2).
+
+use std::sync::{Arc, Mutex};
+use rxnu_apfs::{NativeApfsVolume, APFS_VOL_ROLE_SYSTEM};
+use rxnu_bsd::proc::BsdProcess;
+use rxnu_bsd::vfs::consts::O_RDONLY;
+use rxnu_bsd::vfs::RamFs;
+use rxnu_hal::sync::IrqSpinLock;
+use rxnu_storage::{
+    BlockDevice,
+    StorageError,
+    SECTOR_SIZE,
+};
+
+struct RwMemBlockDevice {
+    data: Mutex<Vec<u8>>,
+}
+
+impl RwMemBlockDevice {
+    fn new(sectors: u64) -> Arc<Self> {
+        Arc::new(Self {
+            data: Mutex::new(vec![0u8; (sectors as usize) * SECTOR_SIZE]),
+        })
+    }
+}
+
+impl BlockDevice for RwMemBlockDevice {
+    fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        let g = self.data.lock().unwrap();
+        let start = (lba as usize) * SECTOR_SIZE;
+        let end = start + buf.len();
+        if end > g.len() {
+            return Err(StorageError::OutOfBounds);
+        }
+        buf.copy_from_slice(&g[start..end]);
+        Ok(())
+    }
+
+    fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), StorageError> {
+        let mut g = self.data.lock().unwrap();
+        let start = (lba as usize) * SECTOR_SIZE;
+        let end = start + buf.len();
+        if end > g.len() {
+            return Err(StorageError::OutOfBounds);
+        }
+        g[start..end].copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn total_sectors(&self) -> u64 {
+        (self.data.lock().unwrap().len() / SECTOR_SIZE) as u64
+    }
+}
+
+struct ToggleCountingBlockDevice {
+    inner: Arc<RwMemBlockDevice>,
+    fail_reads: std::sync::atomic::AtomicBool,
+    read_calls: std::sync::atomic::AtomicU64,
+}
+
+impl ToggleCountingBlockDevice {
+    fn new(sectors: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: RwMemBlockDevice::new(sectors),
+            fail_reads: std::sync::atomic::AtomicBool::new(false),
+            read_calls: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn set_fail_reads(&self, fail: bool) {
+        self.fail_reads
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn read_count(&self) -> u64 {
+        self.read_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl BlockDevice for ToggleCountingBlockDevice {
+    fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.read_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StorageError::IoError);
+        }
+        self.inner.read_sectors(lba, buf)
+    }
+
+    fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), StorageError> {
+        self.inner.write_sectors(lba, buf)
+    }
+
+    fn total_sectors(&self) -> u64 {
+        self.inner.total_sectors()
+    }
+}
+
+#[test]
+fn test_apfs_root_negative_enoent_cache_and_ramfs_overlay_write_shadowing() {
+    use rxnu_bsd::dylib_cache::{dylib_cache_stats, is_cached_hfs_negative_path};
+    use rxnu_bsd::errno::Errno;
+    use rxnu_bsd::vfs::consts::{O_CREAT, O_RDWR};
+
+    let toggle_dev = ToggleCountingBlockDevice::new(4096);
+    let dev_dyn: Arc<dyn BlockDevice> = Arc::clone(&toggle_dev) as Arc<dyn BlockDevice>;
+    let mut vol = NativeApfsVolume::format_on_device(
+        dev_dyn,
+        0,
+        512,
+        "RXNU APFS NegCache",
+        APFS_VOL_ROLE_SYSTEM,
+        false,
+    )
+    .expect("format native APFS root");
+
+    vol.mkdir_all_cow("/System/Library", 0o755).unwrap();
+    vol.mkdir_all_cow("/usr/lib", 0o755).unwrap();
+    vol.mkdir_all_cow("/usr/local/lib", 0o755).unwrap();
+    vol.symlink_cow("/System/Library/LoopA", "/System/Library/LoopB")
+        .unwrap();
+    vol.symlink_cow("/System/Library/LoopB", "/System/Library/LoopA")
+        .unwrap();
+
+    let vfs = RamFs::new(false);
+    vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol)))
+        .expect("mount native APFS root");
+    let apfs = vfs.mounted_apfs_root().unwrap();
+    let vol_key = apfs.dylib_cache_vol_key();
+    let proc = BsdProcess::spawn_new(9102, 0, Arc::clone(&vfs), false);
+
+    let missing_fw = "/System/Library/NonExistentFramework.framework/Foo";
+    let missing_dylib = "/usr/lib/libMissing.dylib";
+
+    // 1. Cold probes return ENOENT and populate negative cache
+    assert_eq!(vfs.stat_path_ex(missing_fw, true), Err(Errno::Enoent));
+    assert_eq!(
+        proc.fds.lock().open(missing_dylib, O_RDONLY),
+        Err(Errno::Enoent)
+    );
+    assert!(is_cached_hfs_negative_path(vol_key, missing_fw));
+    assert!(is_cached_hfs_negative_path(vol_key, missing_dylib));
+
+    // Symlink loop (`InvalidPath` -> `ELOOP`) must NOT be recorded as negative `ENOENT`
+    assert_eq!(
+        vfs.stat_path_ex("/System/Library/LoopA", true),
+        Err(Errno::Eloop)
+    );
+    assert!(!is_cached_hfs_negative_path(vol_key, "/System/Library/LoopA"));
+
+    // 2. Repeated `stat` and `open` hit O(1) negative cache with zero B-Tree / block device reads
+    *apfs.vol.lock() =
+        NativeApfsVolume::open(Arc::clone(&toggle_dev) as Arc<dyn BlockDevice>, 0, 0).unwrap();
+    toggle_dev.set_fail_reads(true);
+    let reads_before = toggle_dev.read_count();
+    let neg_before = dylib_cache_stats().hfs_negative_hits;
+
+    for _ in 0..4 {
+        assert_eq!(vfs.stat_path_ex(missing_fw, true), Err(Errno::Enoent));
+        assert_eq!(vfs.stat_path_ex(missing_dylib, true), Err(Errno::Enoent));
+        assert_eq!(
+            proc.fds.lock().open(missing_fw, O_RDONLY),
+            Err(Errno::Enoent)
+        );
+        assert_eq!(
+            proc.fds.lock().open(missing_dylib, O_RDONLY),
+            Err(Errno::Enoent)
+        );
+    }
+    assert_eq!(
+        toggle_dev.read_count(),
+        reads_before,
+        "negative ENOENT cache hits must short-circuit without touching APFS B-Tree"
+    );
+    assert!(dylib_cache_stats().hfs_negative_hits > neg_before);
+    toggle_dev.set_fail_reads(false);
+
+    // 3. Subsequent `RamFs` overlay writes (`insert_file` & `open(O_CREAT|O_RDWR)` + `write`)
+    // cleanly invalidate and shadow the negative cache!
+    vfs.insert_file(missing_dylib, b"shadowed-dylib-bytes".to_vec())
+        .expect("overlay write at previously negative-cached dylib path");
+    assert!(!is_cached_hfs_negative_path(vol_key, missing_dylib));
+    let st_dylib = vfs.stat_path_ex(missing_dylib, true).unwrap();
+    assert_eq!(st_dylib.size, 20);
+    assert_eq!(
+        vfs.read_file_bytes(missing_dylib).unwrap().as_slice(),
+        b"shadowed-dylib-bytes"
+    );
+
+    vfs.mkdir("/System/Library/NonExistentFramework.framework")
+        .unwrap();
+    let fd_creat = proc
+        .fds
+        .lock()
+        .open_with_mode(missing_fw, O_CREAT | O_RDWR, 0o755, 0)
+        .expect("O_CREAT over previously negative-cached framework path");
+    proc.fds
+        .lock()
+        .write(fd_creat, b"created-via-fd-overlay")
+        .unwrap();
+    proc.fds.lock().close(fd_creat).unwrap();
+
+    assert!(!is_cached_hfs_negative_path(vol_key, missing_fw));
+    let st_fw = vfs.stat_path_ex(missing_fw, true).unwrap();
+    assert_eq!(st_fw.size, 22);
+    assert_eq!(
+        vfs.read_file_bytes(missing_fw).unwrap().as_slice(),
+        b"created-via-fd-overlay"
+    );
+}
