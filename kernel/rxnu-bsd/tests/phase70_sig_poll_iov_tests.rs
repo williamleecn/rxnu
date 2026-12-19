@@ -32,7 +32,7 @@ const USER_RSP_VA: u64 = 0x7FFF_5FBF_F000;
 const KERNEL_PTR_VA: u64 = 0xFFFF_8000_0000_1000;
 
 struct P70Env {
-    vfs: Arc<RamFs>,
+    _vfs: Arc<RamFs>,
     router: Arc<XnuSyscallRouter>,
     proc: Arc<BsdProcess>,
     va: u64,
@@ -57,7 +57,7 @@ impl P70Env {
             .lock()
             .map_mach_vm_anonymous_lazy(USER_STACK_VA, false, true, 8192, 0, VmProt::RW)
             .unwrap();
-        Self { vfs, router, proc, va, stats: SyscallStats::default() }
+        Self { _vfs: vfs, router, proc, va, stats: SyscallStats::default() }
     }
 
     fn dispatch(&mut self, num: u32, a0: u64, a1: u64, a2: u64, a3: u64) -> SyscallAction {
