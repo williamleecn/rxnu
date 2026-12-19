@@ -190,7 +190,7 @@ GO_BUILD_MACHO_CMD = (
     f"GOROOT=/usr/local HOME=/private/var/root GOCACHE={GUEST_GOCACHE_DIR} GOTMPDIR={GUEST_GOTMP_DIR} "
     f"GOPATH={GUEST_VAR_TMP}/gopath GOTELEMETRY=off GODEBUG=asyncpreemptoff=0 CGO_ENABLED=0 GOMAXPROCS=2 "
     f"/usr/local/bin/go build -p 2 -ldflags='-s -w' -o {GUEST_GO_BUILD_BIN} {GUEST_GO_BUILD_SRC} && "
-    f"/usr/bin/otool -hv {GUEST_GO_BUILD_BIN} && GODEBUG=asyncpreemptoff=0 GOMAXPROCS=2 {GUEST_GO_BUILD_BIN}; "
+    f"/usr/bin/otool -hv {GUEST_GO_BUILD_BIN} && GODEBUG=asyncpreemptoff=0 GOMAXPROCS=2 {GUEST_GO_BUILD_BIN} && /bin/rm -rf {GUEST_GOTMP_DIR}; "
     f"else echo RXNU_TAHOE_GOBUILD_OK; fi"
 )
 CLANGXX_CPP20_THREADS_CMD = (

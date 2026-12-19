@@ -44,7 +44,7 @@ from macos26_gui_terminal_io import (  # noqa: E402,F401
 )
 from macos26_gui_workloads import (  # noqa: E402,F401
     DD_OD_AWK_B64_PROG, EXPECTED_PROOF_PREFIX, EXPECTED_ZSH_MAJOR_MINOR,
-    GO_BUILD_MACHO_CMD, GUEST_GO_BUILD_BIN, GUEST_PROFILE_OUT, GUEST_PROFILE_SNIPPETS,
+    GO_BUILD_MACHO_CMD, GUEST_GO_BUILD_BIN, GUEST_GOTMP_DIR, GUEST_PROFILE_OUT, GUEST_PROFILE_SNIPPETS,
     GUEST_PROOF_PATH, GUEST_PROOF_SCRIPT, LOOPBACK_HTTP_TOKEN, TAHOE_PROOF_TOKEN,
     build_terminal_zsh_script_cmd, resolve_cli_specs, sh_quote_word,
 )
@@ -89,7 +89,7 @@ def run_stage_terminal(
         )
     if len(expected_keys) >= 35 and not ctx.no_devtools_disk:
         ctx.serial.run_cmd(
-            f"if [ -x /usr/local/bin/go ]; then ({GO_BUILD_MACHO_CMD}) >/dev/null 2>&1 || true; /bin/rm -f {GUEST_GO_BUILD_BIN}; fi",
+            f"if [ -x /usr/local/bin/go ]; then ({GO_BUILD_MACHO_CMD}) >/dev/null 2>&1 || true; /bin/rm -rf {GUEST_GO_BUILD_BIN} {GUEST_GOTMP_DIR}; fi",
             f"{slug}_gocache_warm", ctx.proc, timeout_s=480.0,
         )
         time.sleep(1.2 if ctx.is_tcg else 0.4)
