@@ -145,7 +145,7 @@ def build_banner_ul_tabs_what_whereis_p70_cmd() -> str:
         'TB=$(/usr/bin/tabs -T dumb 8 >/dev/null 2>&1; echo 1) && [ "$TB" = "1" ] && '
         'printf "@(#)RXNU_P70_M350\\n" > "$BD/w.txt" && '
         'WT=$(/usr/bin/what "$BD/w.txt" | /usr/bin/grep -c "RXNU_P70_M350" | /usr/bin/tr -d " \\n") && [ "$WT" = "1" ] && '
-        'WI=$(/usr/bin/whereis ls | /usr/bin/grep -c "ls" | /usr/bin/tr -d " \\n") && [ "$WI" -ge 1 ] && '
+        'WI=$(/usr/bin/whereis -b ls | /usr/bin/grep -c "ls" | /usr/bin/tr -d " \\n") && [ "$WI" -ge 1 ] && '
         'WH=$(/usr/bin/which tar) && [ "$WH" = "/usr/bin/tar" ] && '
         f'{_P70_PY_RMTREE} "$BD" && '
         f'printf "{BANNER_UL_WHAT_SENTINEL} bn=%s ul=%s wt=%s wi=%s wh=%s\\n" "$BN" "$UL" "$WT" "$WI" "$WH"'
