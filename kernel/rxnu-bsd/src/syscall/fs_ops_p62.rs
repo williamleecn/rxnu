@@ -27,6 +27,7 @@ impl XnuSyscallRouter {
             SYS_PTHREAD_CHDIR => proc.vfs.phase24.pthread_cwd_cancel.handle_sys_pthread_chdir(proc, frame),
             SYS_PTHREAD_FCHDIR => proc.vfs.phase24.pthread_cwd_cancel.handle_sys_pthread_fchdir(proc, frame),
             SYS_CHDIR => {
+                sig_poll_iov_p70::precheck_chdir(frame.arg0_rdi)?;
                 let norm = copyin_cwd_path(proc, frame.arg0_rdi)?;
                 let resolved = proc.vfs.resolve_path_with_symlinks(&norm, true)?;
                 match proc.vfs.lookup_ex(&resolved, false)? {
@@ -38,6 +39,7 @@ impl XnuSyscallRouter {
                 }
             }
             SYS_FCHDIR => {
+                sig_poll_iov_p70::precheck_fchdir(proc, frame.arg0_rdi as i32)?;
                 let p = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?;
                 let resolved = proc.vfs.resolve_path_with_symlinks(&p, true)?;
                 match proc.vfs.lookup_ex(&resolved, false)? {

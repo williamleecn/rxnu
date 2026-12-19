@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freestanding ObjC Runtime Shim (`libcdis20_23_shim.dylib`, `g_rxnu_mode` `1..25`) & X.509 DER Fixtures.
+"""Freestanding ObjC Runtime Shim (`libcdis20_23_shim.dylib`, `g_rxnu_mode` `1..27`) & X.509 DER Fixtures.
 
 Modularized under `< 400` lines (`Phase LXV` / `M323`), supporting:
   - `g_rxnu_mode = 1..13`: Stages 20..33 (`Boot Recovery Assistant.app` .. `AppSSOAgent.app`)
@@ -25,6 +25,7 @@ from macos26_gui_p66_shim_src import P66_SHIM_DECLS_C_LINES, P66_SHIM_GLOBALS_C_
 from macos26_gui_p67_shim_src import P67_SHIM_GLOBALS_C_LINES, P67_SHIM_HELPERS_C_LINES, P67_SHIM_INIT_C_LINES  # noqa: E402
 from macos26_gui_p68_shim_src import P68_SHIM_GLOBALS_C_LINES, P68_SHIM_HELPERS_C_LINES, P68_SHIM_INIT_C_LINES  # noqa: E402
 from macos26_gui_p69_shim_src import P69_SHIM_GLOBALS_C_LINES, P69_SHIM_HELPERS_C_LINES, P69_SHIM_INIT_C_LINES  # noqa: E402
+from macos26_gui_p70_shim_src import P70_SHIM_GLOBALS_C_LINES, P70_SHIM_HELPERS_C_LINES, P70_SHIM_INIT_C_LINES  # noqa: E402
 
 EAPTLSTRUST_SERVER_CN = "rxnu-tahoe-radius.local"
 EAPTLSTRUST_CALLER_LABEL = "Verify Certificate — RXNU Tahoe 802.1X Enterprise TLS (en0)"
@@ -79,7 +80,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "static IMP g_orig_send_event = (IMP)0, g_orig_finish_launching = (IMP)0, g_orig_axva_did_finish = (IMP)0;",
     "static int g_rxnu_mode = 0; static volatile int g_fmm_shown = 0, g_sla_shown = 0, g_ax_methods_called = 0;",
     "static id g_sla_ctl = (id)0, g_sla_win = (id)0, g_wifi_dlg = (id)0, g_wifi_win = (id)0, g_ax_agent = (id)0, g_ax_win = (id)0;",
-    *P61_SHIM_GLOBALS_C_LINES, *P62_SHIM_GLOBALS_C_LINES, *P63_SHIM_GLOBALS_C_LINES, *P64_SHIM_GLOBALS_C_LINES, *P65_SHIM_GLOBALS_C_LINES, *P66_SHIM_GLOBALS_C_LINES, *P67_SHIM_GLOBALS_C_LINES, *P68_SHIM_GLOBALS_C_LINES, *P69_SHIM_GLOBALS_C_LINES,
+    *P61_SHIM_GLOBALS_C_LINES, *P62_SHIM_GLOBALS_C_LINES, *P63_SHIM_GLOBALS_C_LINES, *P64_SHIM_GLOBALS_C_LINES, *P65_SHIM_GLOBALS_C_LINES, *P66_SHIM_GLOBALS_C_LINES, *P67_SHIM_GLOBALS_C_LINES, *P68_SHIM_GLOBALS_C_LINES, *P69_SHIM_GLOBALS_C_LINES, *P70_SHIM_GLOBALS_C_LINES,
     'static id rxnu_nsstr(const char *s){Class c=objc_getClass("NSString");'
     'return (c&&s)?((id(*)(id,SEL,const char*))objc_msgSend)((id)c,sel_registerName("stringWithUTF8String:"),s):(id)0;}',
     'static id rxnu_new_dict(void){Class c=objc_getClass("NSMutableDictionary");'
@@ -97,7 +98,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "struct objc_super sup={s,sup_cls};return ((id(*)(struct objc_super*,SEL))objc_msgSendSuper)(&sup,c);}",
     "static void rxnu_exit0_action(id s, SEL c){(void)s;(void)c;_exit(0);}",
     "static void rxnu_quit_clean(id app) __attribute__((noreturn));",
-    "static void rxnu_quit_clean(id app){if(app&&g_rxnu_mode>=4&&g_rxnu_mode<=25){"
+    "static void rxnu_quit_clean(id app){if(app&&g_rxnu_mode>=4&&g_rxnu_mode<=27){"
     'SEL st=sel_registerName("terminate:");'
     "if(class_respondsToSelector(object_getClass(app),st))((void(*)(id,SEL,id))objc_msgSend)(app,st,(id)0);}_exit(0);}",
     "static void rxnu_app_send_event(id self, SEL _cmd, id ev){if(ev){"
@@ -166,7 +167,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     '(wa,sel_registerName("initWithContentRect:styleMask:backing:defer:"),wr,15UL,2UL,(signed char)0);'
     'if(win)((void(*)(id,SEL,signed char))objc_msgSend)(win,sel_registerName("setReleasedWhenClosed:"),(signed char)0);'
     "return win;}",
-    *P59_P60_SHIM_HELPERS_C_LINES, *P61_SHIM_HELPERS_C_LINES, *P62_SHIM_HELPERS_C_LINES, *P63_SHIM_HELPERS_C_LINES, *P64_SHIM_HELPERS_C_LINES, *P65_SHIM_HELPERS_C_LINES, *P66_SHIM_HELPERS_C_LINES, *P67_SHIM_HELPERS_C_LINES, *P68_SHIM_HELPERS_C_LINES, *P69_SHIM_HELPERS_C_LINES,
+    *P59_P60_SHIM_HELPERS_C_LINES, *P61_SHIM_HELPERS_C_LINES, *P62_SHIM_HELPERS_C_LINES, *P63_SHIM_HELPERS_C_LINES, *P64_SHIM_HELPERS_C_LINES, *P65_SHIM_HELPERS_C_LINES, *P66_SHIM_HELPERS_C_LINES, *P67_SHIM_HELPERS_C_LINES, *P68_SHIM_HELPERS_C_LINES, *P69_SHIM_HELPERS_C_LINES, *P70_SHIM_HELPERS_C_LINES,
     "static void rxnu_present_for_mode(id app){"
     "if(g_rxnu_mode==5)rxnu_present_diskimages_sla(app);"
     "else if(g_rxnu_mode==6)rxnu_present_wifi_agent(app);"
@@ -188,7 +189,9 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==22)rxnu_present_japanese_im(app,(id)0);"
     "else if(g_rxnu_mode==23)rxnu_present_korean_im(app,(id)0);"
     "else if(g_rxnu_mode==24)rxnu_present_scim(app,(id)0);"
-    "else if(g_rxnu_mode==25)rxnu_present_tcim(app,(id)0);}",
+    "else if(g_rxnu_mode==25)rxnu_present_tcim(app,(id)0);"
+    "else if(g_rxnu_mode==26)rxnu_present_jp_kana_im(app,(id)0);"
+    "else if(g_rxnu_mode==27)rxnu_present_viet_im(app,(id)0);}",
     "static void rxnu_on_did_finish(id self, SEL _cmd, id note){(void)_cmd;(void)note;rxnu_present_for_mode(self);}",
     "static void rxnu_app_finish_launching(id self, SEL _cmd){rxnu_activate_app(self);"
     'if(g_rxnu_mode>=5){Class nc_c=objc_getClass("NSNotificationCenter");if(nc_c){'
@@ -228,6 +231,8 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==23&&(!g_kr_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_korean_im(app,(id)0);"
     "else if(g_rxnu_mode==24&&(!g_scim_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_scim(app,(id)0);"
     "else if(g_rxnu_mode==25&&(!g_tcim_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_tcim(app,(id)0);"
+    "else if(g_rxnu_mode==26&&(!g_jpk_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_jp_kana_im(app,(id)0);"
+    "else if(g_rxnu_mode==27&&(!g_vim_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_viet_im(app,(id)0);"
     'rxnu_activate_app(app);if(tick<=20){id mw=(id)0;SEL smw=sel_registerName("modalWindow");'
     "if(class_respondsToSelector(object_getClass(app),smw))mw=((id(*)(id,SEL))objc_msgSend)(app,smw);"
     "if(!mw&&g_rxnu_mode==6&&g_wifi_win)mw=g_wifi_win;"
@@ -250,6 +255,8 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(!mw&&g_rxnu_mode==23&&g_kr_win)mw=g_kr_win;"
     "else if(!mw&&g_rxnu_mode==24&&g_scim_win)mw=g_scim_win;"
     "else if(!mw&&g_rxnu_mode==25&&g_tcim_win)mw=g_tcim_win;"
+    "else if(!mw&&g_rxnu_mode==26&&g_jpk_win)mw=g_jpk_win;"
+    "else if(!mw&&g_rxnu_mode==27&&g_vim_win)mw=g_vim_win;"
     'if(!mw){id ws=((id(*)(id,SEL))objc_msgSend)(app,sel_registerName("windows"));'
     'if(ws&&((unsigned long(*)(id,SEL))objc_msgSend)(ws,sel_registerName("count"))>0)'
     'mw=((id(*)(id,SEL,unsigned long))objc_msgSend)(ws,sel_registerName("objectAtIndex:"),0UL);}'
@@ -281,7 +288,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     'else if(strcmp(pn,"JapaneseIM-RomajiTyping")==0)g_rxnu_mode=22;'
     'else if(strcmp(pn,"KoreanIM")==0)g_rxnu_mode=23;'
     'else if(strcmp(pn,"SCIM")==0)g_rxnu_mode=24;'
-    'else if(strcmp(pn,"TCIM")==0)g_rxnu_mode=25;else return;'
+    'else if(strcmp(pn,"TCIM")==0)g_rxnu_mode=25;else if(strcmp(pn,"JapaneseIM-KanaTyping")==0)g_rxnu_mode=26;else if(strcmp(pn,"VietnameseIM")==0)g_rxnu_mode=27;else return;'
     'Class ac=objc_getClass("NSApplication"),ims=(g_rxnu_mode==9)?objc_getClass("IMSwitcherApplication"):(Class)0;'
     'Class ec=ims?ims:ac;if(ec){'
     'Method ms=class_getInstanceMethod(ec,sel_registerName("sendEvent:"));if(ms)g_orig_send_event=method_setImplementation(ms,(IMP)rxnu_app_send_event);}'
@@ -312,7 +319,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     'if(md)g_orig_axva_did_finish=method_setImplementation(md,(IMP)rxnu_axva_did_finish);'
     'else class_replaceMethod(ad,sel_registerName("applicationDidFinishLaunching:"),(IMP)rxnu_axva_did_finish,"v@:@");'
     'class_replaceMethod(ad,sel_registerName("applicationShouldTerminate:"),(IMP)rxnu_should_term,"Q@:@");}}',
-    *P61_SHIM_INIT_C_LINES, *P62_SHIM_INIT_C_LINES, *P63_SHIM_INIT_C_LINES, *P64_SHIM_INIT_C_LINES, *P65_SHIM_INIT_C_LINES, *P66_SHIM_INIT_C_LINES, *P67_SHIM_INIT_C_LINES, *P68_SHIM_INIT_C_LINES, *P69_SHIM_INIT_C_LINES,
+    *P61_SHIM_INIT_C_LINES, *P62_SHIM_INIT_C_LINES, *P63_SHIM_INIT_C_LINES, *P64_SHIM_INIT_C_LINES, *P65_SHIM_INIT_C_LINES, *P66_SHIM_INIT_C_LINES, *P67_SHIM_INIT_C_LINES, *P68_SHIM_INIT_C_LINES, *P69_SHIM_INIT_C_LINES, *P70_SHIM_INIT_C_LINES,
     "g_init_done=1;"
     "pthread_t th;if(pthread_create(&th,(const void*)0,rxnu_focus_thr,(void*)0)==0)pthread_detach(th);}",
 )

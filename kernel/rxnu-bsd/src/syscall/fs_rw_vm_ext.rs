@@ -111,10 +111,7 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 let ubuf = frame.arg1_rsi;
                 let len = (frame.arg2_rdx as usize).min(MAX_RW_TOTAL_BYTES);
-                if (frame.arg3_r10 as i64) < 0 {
-                    return Err(Errno::Einval);
-                }
-                let off = frame.arg3_r10 as usize;
+                let off = sig_poll_iov_p70::precheck_pread_pwrite(proc, fd, ubuf, len, frame.arg3_r10 as i64)?;
                 if len == 0 {
                     let _ = { proc.fds.lock().pread(fd, &mut [], off) }?;
                     return Ok(0);
@@ -174,6 +171,7 @@ impl XnuSyscallRouter {
                         frame.arg3_r10 as usize,
                     )
                 };
+                let off = sig_poll_iov_p70::precheck_pread_pwrite(proc, fd, ubuf, total_len, off as i64)?;
                 proc.fds.lock().check_write_syscall_guard(fd, guard_opt)?;
                 if total_len == 0 {
                     let n = { proc.fds.lock().pwrite(fd, &[], off) }?;

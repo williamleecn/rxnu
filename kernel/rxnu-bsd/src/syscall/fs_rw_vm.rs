@@ -208,7 +208,7 @@ impl XnuSyscallRouter {
                 pump_hw_network_io();
                 let fd = frame.arg0_rdi as i32;
                 let iov_va = frame.arg1_rsi;
-                let iovcnt = (frame.arg2_rdx as usize).min(64);
+                let iovcnt = sig_poll_iov_p70::precheck_readv_writev(proc, fd, iov_va, frame.arg2_rdx as i32)?.min(64);
                 let raw_iov = proc
                     .task
                     .vm
@@ -319,7 +319,7 @@ impl XnuSyscallRouter {
                         (frame.arg3_r10 as usize).min(64),
                     )
                 } else {
-                    (None, frame.arg1_rsi, (frame.arg2_rdx as usize).min(64))
+                    (None, frame.arg1_rsi, sig_poll_iov_p70::precheck_readv_writev(proc, fd, frame.arg1_rsi, frame.arg2_rdx as i32)?.min(64))
                 };
                 proc.fds.lock().check_write_syscall_guard(fd, guard_opt)?;
                 let raw_iov = proc

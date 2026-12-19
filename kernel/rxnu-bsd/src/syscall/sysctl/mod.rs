@@ -12,6 +12,7 @@ mod kern_introspect_p65;
 mod kern_introspect_p67;
 mod kern_introspect_p68;
 mod kern_introspect_p69;
+mod kern_introspect_p70;
 mod net_hw_io;
 
 pub(super) use self::darwin_ident::{
@@ -335,6 +336,7 @@ pub(super) fn evaluate_sysctl_mib(
         (1, leaf @ 313..=318) => kern_introspect_p67::try_evaluate_kern_p67(proc, leaf),
         (1, leaf @ 319..=324) => kern_introspect_p68::try_evaluate_kern_p68(proc, leaf),
         (1, leaf @ 325..=330) => kern_introspect_p69::try_evaluate_kern_p69(proc, leaf),
+        (1, leaf @ 331..=336) => kern_introspect_p70::try_evaluate_kern_p70(proc, leaf),
         (3, 0) if mib == [3, 0, 5] => Ok((proc.vfs.encode_vfsidlist_bytes(), false)),
         _ => net_hw_io::evaluate_non_kern_sysctl_mib(proc, mib, is_native),
     }

@@ -77,6 +77,7 @@ impl XnuSyscallRouter {
                     let how = frame.arg0_rdi as i32;
                     let set_uptr = frame.arg1_rsi;
                     let oset_uptr = frame.arg2_rdx;
+                    sig_poll_iov_p70::precheck_sigprocmask(how, set_uptr, oset_uptr)?;
                     let main_tid = proc.main_tid();
                     let tid = self.current_active_tid().unwrap_or(main_tid);
                     let prev = proc.signals.lock().blocked_mask_for_thread(tid);

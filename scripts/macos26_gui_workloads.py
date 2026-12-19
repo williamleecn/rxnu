@@ -94,6 +94,9 @@ from macos26_gui_p69_workloads import (  # noqa: E402,F401
     P69_DARWIN25_CLI_SENTINELS, P69_VERIFIED_KEYS, PHASE69_V68_LT400_TAHOE_108CLI_AUDIT_CMD,
     PROFILING_P69_6_SPECS, SYSCTL_KERN_P69_CMD, UUENCODE_UUDECODE_VIS_UNVIS_P69_CMD,
 )
+from macos26_gui_p70_workloads import (  # noqa: E402,F401
+    P70_DARWIN25_CLI_SENTINELS, P70_VERIFIED_KEYS, PROFILING_P70_6_SPECS,
+)
 
 EXPECTED_PRODUCT_VERSION, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE = "26.7.3", "25G342", "25.6.0"
 EXPECTED_ZSH_MAJOR_MINOR, LOOPBACK_HTTP_TOKEN, TAHOE_PROOF_TOKEN = "5.9", "RXNU_LOOPBACK_HTTP_200_OK", "RXNU_TAHOE_AQUA_OK"
@@ -269,6 +272,7 @@ PROFILING_90_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_84_SPECS, *PROFILI
 PROFILING_96_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_90_SPECS, *PROFILING_P67_6_SPECS)
 PROFILING_102_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_96_SPECS, *PROFILING_P68_6_SPECS)
 PROFILING_108_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_102_SPECS, *PROFILING_P69_6_SPECS)
+PROFILING_114_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_108_SPECS, *PROFILING_P70_6_SPECS)
 PROFILING_14_SPECS, PROFILING_8_SPECS = PROFILING_20_SPECS[:14], PROFILING_20_SPECS[:8]
 
 
@@ -291,6 +295,8 @@ def b64_printf_stream_cmd(b64: str, width: int = 384) -> str:
 def resolve_cli_specs(cli_count: int) -> tuple[tuple[str, str], ...]:
     if cli_count <= 0:
         return ()
+    if cli_count >= 114:
+        return PROFILING_114_SPECS
     if cli_count >= 108:
         return PROFILING_108_SPECS
     return {
@@ -300,7 +306,7 @@ def resolve_cli_specs(cli_count: int) -> tuple[tuple[str, str], ...]:
         66: PROFILING_66_SPECS, 72: PROFILING_72_SPECS, 78: PROFILING_78_SPECS,
         84: PROFILING_84_SPECS, 90: PROFILING_90_SPECS, 96: PROFILING_96_SPECS,
         102: PROFILING_102_SPECS,
-    }.get(cli_count, PROFILING_108_SPECS if cli_count > 102 else PROFILING_102_SPECS)
+    }.get(cli_count, PROFILING_114_SPECS if cli_count > 108 else PROFILING_108_SPECS)
 
 
 def build_terminal_zsh_script_cmd(cli_count: int) -> str:

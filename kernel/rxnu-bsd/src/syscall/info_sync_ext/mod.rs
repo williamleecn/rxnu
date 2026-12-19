@@ -260,21 +260,7 @@ impl XnuSyscallRouter {
             }
             SYS_SIGALTSTACK => {
                 let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
-                let new_ss = if frame.arg0_rdi != 0 {
-                    let sz = crate::macos_cli_go_py_consts::DarwinStackT::SIZE;
-                    let raw = proc
-                        .task
-                        .vm
-                        .lock()
-                        .read_user_bytes(frame.arg0_rdi, sz)
-                        .map_err(Errno::from_kern_return)?;
-                    Some(
-                        crate::macos_cli_go_py_consts::DarwinStackT::decode(&raw)
-                            .ok_or(Errno::Efault)?,
-                    )
-                } else {
-                    None
-                };
+                let new_ss = sig_poll_iov_p70::precheck_sigaltstack(proc, frame.arg0_rdi, frame.arg1_rsi)?;
                 let prev = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.sys_sigaltstack(
                     proc.pid,
                     tid,
@@ -291,6 +277,7 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_SIGPENDING => {
+                sig_poll_iov_p70::precheck_sigpending(frame.arg0_rdi)?;
                 if frame.arg0_rdi != 0 {
                     let p = proc.signals.lock().pending_mask;
                     proc.task
