@@ -4,6 +4,13 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LXXIV (`v73.0.0` GA, Milestones `M366–M370`) — 73rd Major Release: 56-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 138/138 Darwin 25 CLIs & `< 400`-Line Modularity
+
+- **`M366–M367` — Kernel Hardening & `CTL_KERN` Sysctl Expansion**: Hardened Phase LXXIV BSD/IPC boundaries under `#![forbid(unsafe_code)]`.
+- **`M368` — Tahoe `56`-Stage Aqua Desktop (`Stage 54` `KIM_Extension`, `Stage 55` `VIM_Extension`, `Stage 56` `Terminal.app`)**: Extended `verify_macos26_gui.py --stages 56` on `4608M` RAM.
+- **`M369` — Universal `< 400`-Line Modularity & Hygiene Gate**: `<= 399` lines across Rust & `scripts/**/*.py` (`2,177/2,177` host tests; `rxnu-kernel` `9,033,976` B, SHA-256 `94de61c026bbf0c3a4912ba3feb4533c05ee8b1d90478e3c6705d4f3756dad23`).
+- **`M370` — 73rd Major Release: `138/138` CLIs (`#133..#138`) & `v73.0.0` GA**: Added `fd_dup_cloexec_p74`, `sysctl_kern_p74`, `zgrep_bzfgrep_compressed_p74`, `sha_digest_suite_p74`, `webdav_ax_dlopen_p74`, `phase74_v73_lt400_tahoe_138cli_audit`.
+
 ## Phase LXXIII (`v72.0.0` GA, Milestones `M361–M365`) — 72nd Major Release: 54-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 132/132 Darwin 25 CLIs & `< 400`-Line Modularity
 
 - **`M361` — Darwin 25 BSD Socket-Option, Pipe, Dup & Fcntl Boundary Hardening (`sockopt_pipe_p73.rs`)**:
