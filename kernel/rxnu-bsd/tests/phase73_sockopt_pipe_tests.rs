@@ -50,7 +50,7 @@ fn frame5(num: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> SyscallFrame
 
 struct TestEnv {
     _vfs: Arc<RamFs>,
-    _router: Arc<XnuSyscallRouter>,
+    router: Arc<XnuSyscallRouter>,
     proc: Arc<BsdProcess>,
     va: u64,
 }
