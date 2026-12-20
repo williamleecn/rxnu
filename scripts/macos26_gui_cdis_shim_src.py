@@ -55,9 +55,9 @@ _TBD_HDR = ("-" * 3) + " !tapi-tbd\n"
 SHIM_LIBSYSTEM_TBD = (
     _TBD_HDR + "tbd-version: 4\ntargets: [ x86_64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n"
     "exports:\n  - targets: [ x86_64-macos ]\n    symbols: [ __dispatch_main_q, __dyld_get_image_header,"
-    " __exit, __tlv_bootstrap, _atexit, _dispatch_async_f, _dlopen, _dlsym, _getattrlist, _getprogname,"
-    " _launch_data_new_string, _os_log_type_enabled, _pthread_create, _pthread_detach, _pthread_main_np,"
-    " _snprintf, _strcmp, _sysctlbyname, _usleep, dyld_stub_binder ]\n...\n"
+    " __exit, __tlv_bootstrap, _atexit, _dispatch_async_f, _dispatch_main, _dlopen, _dlsym, _execv, _execve, _execvp,"
+    " _getattrlist, _getprogname, _launch_data_new_string, _os_log_type_enabled, _posix_spawn, _posix_spawnp,"
+    " _pthread_create, _pthread_detach, _pthread_main_np, _snprintf, _strcmp, _sysctlbyname, _usleep, _xpc_main, dyld_stub_binder ]\n...\n"
 )
 SHIM_LIBOBJC_TBD = (
     _TBD_HDR + "tbd-version: 4\ntargets: [ x86_64-macos ]\ninstall-name: '/usr/lib/libobjc.A.dylib'\n"
@@ -202,7 +202,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==30)rxnu_present_install_assistant(app,(id)0);"
     "else if(g_rxnu_mode==31)rxnu_present_install_assistant_sb(app,(id)0);}",
     "static void rxnu_on_did_finish(id self, SEL _cmd, id note){(void)_cmd;(void)note;rxnu_present_for_mode(self);}",
-    "static void rxnu_app_finish_launching(id self, SEL _cmd){rxnu_activate_app(self);"
+    "static void rxnu_app_finish_launching(id self, SEL _cmd){if(g_rxnu_mode>=30){g_rxnu_loop_entered=1;rxnu_p72_scrub_app_instance(self);}rxnu_activate_app(self);"
     'if(g_rxnu_mode>=5){Class nc_c=objc_getClass("NSNotificationCenter");if(nc_c){'
     'id nc=((id(*)(id,SEL))objc_msgSend)((id)nc_c,sel_registerName("defaultCenter"));'
     'SEL ao=sel_registerName("addObserver:selector:name:object:");'
@@ -246,7 +246,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==29&&(!g_py3a_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_python3_app(app,(id)0);"
     "else if(g_rxnu_mode==30&&(!g_ia50_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_install_assistant(app,(id)0);"
     "else if(g_rxnu_mode==31&&(!g_iasb_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_install_assistant_sb(app,(id)0);"
-    'if(g_rxnu_mode>=28){SEL sir=sel_registerName("isRunning");'
+    'if(g_rxnu_mode>=28)rxnu_set_arrow_cursor();if(g_rxnu_mode>=28&&(g_rxnu_mode<30||tick>=2)&&!g_rxnu_loop_entered){SEL sir=sel_registerName("isRunning");'
     'if(class_respondsToSelector(object_getClass(app),sir)&&!((signed char(*)(id,SEL))objc_msgSend)(app,sir)){'
     'g_rxnu_loop_entered=1;rxnu_promote_foreground_psn();rxnu_activate_app(app);'
     '((void(*)(id,SEL))objc_msgSend)(app,sel_registerName("run"));_exit(0);}}'
@@ -320,7 +320,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     'Class ec=ims?ims:ac;if(ec){'
     'Method ms=class_getInstanceMethod(ec,sel_registerName("sendEvent:"));if(ms)g_orig_send_event=method_setImplementation(ms,(IMP)rxnu_app_send_event);}'
     'if(ac){Method mf=class_getInstanceMethod(ac,sel_registerName("finishLaunching"));if(mf)g_orig_finish_launching=method_setImplementation(mf,(IMP)rxnu_app_finish_launching);'
-    'class_replaceMethod(ac,sel_registerName("rxnuDidFinishLaunching:"),(IMP)rxnu_on_did_finish,"v@:@");}'
+    'class_replaceMethod(ac,sel_registerName("rxnuDidFinishLaunching:"),(IMP)rxnu_on_did_finish,"v@:@");if(g_rxnu_mode>=30)rxnu_p72_plus_guard_appkit(ac);}'
     'if(g_rxnu_mode==1){Class d=objc_getClass("AppDelegate");if(d)class_replaceMethod(d,sel_registerName("applicationShouldTerminate:"),(IMP)rxnu_should_term,"Q@:@");'
     'Class u=objc_getClass("SBRUtilities");if(u)class_replaceMethod(object_getClass((id)u),sel_registerName("restart"),(IMP)rxnu_exit0_action,"v@:");}'
     'else if(g_rxnu_mode==2){Class ros=objc_getClass("ROSLockoutController");if(ros){'
