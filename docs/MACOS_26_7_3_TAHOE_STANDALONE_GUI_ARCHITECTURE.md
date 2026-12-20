@@ -1,24 +1,24 @@
-# RXNU macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Standalone Aqua Desktop Architecture (Phase LXXII `M356 → M360`, `v71.0.0` GA)
+# RXNU macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) Standalone Aqua Desktop Architecture (Phase LXXIII `M361 → M365`, `v72.0.0` GA)
 
 RXNU executes unmodified official Apple **macOS 26.7.3 Tahoe** (`25G342` / Darwin `25.6.0`) graphical and command-line userland directly on 4-core QEMU Q35 hardware (`41` Intel VT-d IOMMU domains) under a strict pure-Rust **Framekernel** boundary (`#![forbid(unsafe_code)]` across upper `kernel/*` and `drivers/*` crates; `100%` of hardware `unsafe` isolated to `tcb/rxnu-hal/` and `boot/`).
 
-## 1. Phase LXXII (`M356 → M360`, `v71.0.0` GA) Verification Baseline
+## 1. Phase LXXIII (`M361 → M365`, `v72.0.0` GA) Verification Baseline
 
-| Architectural Dimension | Live-Verified Phase LXXII (`v71.0.0` GA) Baseline |
+| Architectural Dimension | Live-Verified Phase LXXIII (`v72.0.0` GA) Baseline |
 | :-- | :-- |
-| **Release & Milestone Range** | **Phase LXXII (`M356 → M360`, `v71.0.0` GA — 71st Major Release)** |
+| **Release & Milestone Range** | **Phase LXXIII (`M361 → M365`, `v72.0.0` GA — 72nd Major Release)** |
 | **Target Userland** | Official unmodified **macOS 26.7.3 Tahoe** (`25G342` / Darwin `25.6.0`) on GPT Partition 1 `Apple_APFS` |
 | **Declarative Overlay (`rootfs_26/`)** | GPT Partition 2 `RXNUOVL1` (`4,147` declarative entries, `0` kernel-hardcoded plists) |
-| **`0-ctl` Slim Kernel Binary** | `9,028,624` B (`SHA-256 87f5a3c3d24d0b02b7e04d3bdcc126635e8768242257e2579e6752d24213d8d3`) |
-| **Sequential Aqua Pipeline** | **`52`-Stage** `WindowServer` (`CompositorSW`, `gui/0`) suite (`--stages 52`) adding Stage 50 `InstallAssistant`, Stage 51 `InstallAssistant_springboard`, Stage 52 `Terminal.app` |
-| **Darwin 25 CLI & Toolchain Matrix** | **`126/126`** verified CLIs (`RC=0`), adding `#121..#126`: `sync_sig_p72`, `sysctl_kern_p72`, `core_posix_bin_p72`, `link_unlink_text_p72`, `hash_fs_diag_p72`, `phase72_v71_52stage_126cli_audit` |
+| **`0-ctl` Slim Kernel Binary** | `9,029,176` B (`SHA-256 082a50a08ebf62302bb1e51262f957ea3733d3e963c9ae03fd1d108e2a7bc4f0`) |
+| **Sequential Aqua Pipeline** | **`54`-Stage** `WindowServer` (`CompositorSW`, `gui/0`) suite (`--stages 54`) adding Stage 52 `NetAuthSysAgent`, Stage 53 `VoiceOver`, Stage 54 `Terminal.app` |
+| **Darwin 25 CLI & Toolchain Matrix** | **`132/132`** verified CLIs (`RC=0`), adding `#127..#132`: `sockopt_pipe_p73`, `sysctl_kern_p73`, `shells_ed_kill_stty_p73`, `session_user_log_p73`, `fs_mount_admin_p73`, `phase73_v72_54stage_132cli_audit` |
 | **Universal `< 400`-Line Modularity** | **`<= 399` lines (`< 400` lines)** across every Rust `.rs` file and `scripts/**/*.py` module |
-| **Externalized Host Test Suite** | **`2,113/2,113`** host unit & integration tests in `tests/*.rs` (`0` inline `#[test]` blocks) |
+| **Externalized Host Test Suite** | **`2,145/2,145`** host unit & integration tests in `tests/*.rs` (`0` inline `#[test]` blocks) |
 
-## 2. Phase LXXII Stages (`50–52`)
+## 2. Phase LXXIII Stages (`52–54`)
 
 | Stage | Bundle / Role | Notes |
 | :-- | :-- | :-- |
-| 50 | `InstallAssistant` | `50,096` B, mode `30`, `/Install macOS Tahoe.app/Contents/MacOS/InstallAssistant`, `atexit_fallback`, non-whiteout |
-| 51 | `InstallAssistant_springboard` | `37,616` B, mode `31`, `/Install macOS Tahoe.app/Contents/MacOS/InstallAssistant_springboard`, `atexit_fallback`, non-whiteout |
-| 52 | `Terminal.app` | `/bin/zsh 5.9` executing `126/126` Darwin 25 CLIs + dual-head VirtIO-GPU parity gate |
+| 52 | `NetAuthSysAgent` | `225,920` B, mode `32`, `/System/Library/CoreServices/NetAuthAgent.app/Contents/MacOS/NetAuthSysAgent`, `atexit_fallback`, non-whiteout |
+| 53 | `VoiceOver` | `40,768` B, mode `33`, `/System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOver`, `atexit_fallback`, RXNUOVL1 whiteout-unmasked |
+| 54 | `Terminal.app` | `/bin/zsh 5.9` executing `132/132` Darwin 25 CLIs + dual-head VirtIO-GPU parity gate |

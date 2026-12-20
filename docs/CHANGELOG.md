@@ -4,6 +4,19 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LXXIII (`v72.0.0` GA, Milestones `M361–M365`) — 72nd Major Release: 54-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 132/132 Darwin 25 CLIs & `< 400`-Line Modularity
+
+- **`M361` — Darwin 25 BSD Socket-Option, Pipe, Dup & Fcntl Boundary Hardening (`sockopt_pipe_p73.rs`)**:
+  - Hardened `SYS_SETSOCKOPT`, `SYS_GETSOCKOPT`, `SYS_PIPE`, `SYS_DUP`, `SYS_DUP2`, and `SYS_FCNTL` under `#![forbid(unsafe_code)]`.
+- **`M362` — Darwin 25 `CTL_KERN` `[1, 349..=354]` SysV/IPC/Memory Introspection Sysctl Expansion (`kern_introspect_p73.rs`)**:
+  - Added `kern.sysv.semaem=16384`, `kern.sysv.semusz=100`, `kern.ipc.soqlimitcompat=1`, `kern.ipc.njcl=16384`, `kern.ipc.njclbytes=4096`, and `kern.ipc.maxextbkidleperproc=1`.
+- **`M363` — Tahoe `54`-Stage Complete Aqua Desktop Suite (`Stage 52` `NetAuthSysAgent`, `Stage 53` `VoiceOver`, `Stage 54` `Terminal.app`)**:
+  - Extended `verify_macos26_gui.py --stages 54` with `NetAuthSysAgent` (mode `32`, `225,920` B, `/System/Library/CoreServices/NetAuthAgent.app`) and `VoiceOver` (mode `33`, `40,768` B, `/System/Library/CoreServices/VoiceOver.app`, RXNUOVL1 whiteout-unmasked), driving `WindowServer` (`CompositorSW`, `gui/0`) through Stage 54 `Terminal.app`.
+- **`M364` — Universal `< 400`-Line (`<= 399` Lines) Modularity & Hygiene Gate**:
+  - Maintained `<= 399` lines across all workspace Rust source files and `scripts/**/*.py` (`2,145/2,145` host tests; `0-ctl` `rxnu-kernel` `9,029,176` B, SHA-256 `082a50a08ebf62302bb1e51262f957ea3733d3e963c9ae03fd1d108e2a7bc4f0`).
+- **`M365` — 72nd Major Release: Darwin 25 `132/132` CLIs (`#127..#132`) & `v72.0.0` GA**:
+  - Added CLI workloads `#127..#132`: `sockopt_pipe_p73`, `sysctl_kern_p73`, `shells_ed_kill_stty_p73`, `session_user_log_p73`, `fs_mount_admin_p73`, `phase73_v72_54stage_132cli_audit`.
+
 ## Phase LXXII (`v71.0.0` GA, Milestones `M356–M360`) — 71st Major Release: 52-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 126/126 Darwin 25 CLIs & `< 400`-Line Modularity
 
 - **`M356` — Darwin 25 BSD Extended Signal/Sync/Sysctl & Socket Boundary Hardening (`sync_sig_p72.rs`)**:
