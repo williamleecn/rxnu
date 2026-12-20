@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 126-CLI Matrix & Terminal Proof Builders.
+"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 132-CLI Matrix & Terminal Proof Builders.
 
 Encapsulates the 90-tool Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` developer workload commands
 (`PROFILING_90_SPECS`, preserving `84/78/72/66/60/54/48/42/35/25/20/14/8/0` profiles), dual-stack IPv4 `127.0.0.1:18080` +
@@ -90,6 +90,7 @@ from macos26_gui_workloads_p72_ext import (  # noqa: E402,F401
     P70_DARWIN25_CLI_SENTINELS, P70_VERIFIED_KEYS, PROFILING_P70_6_SPECS,
     P71_DARWIN25_CLI_SENTINELS, P71_VERIFIED_KEYS, PROFILING_P71_6_SPECS,
     P72_DARWIN25_CLI_SENTINELS, P72_VERIFIED_KEYS, PROFILING_P72_6_SPECS,
+    P73_DARWIN25_CLI_SENTINELS, P73_VERIFIED_KEYS, PROFILING_P73_6_SPECS,
 )
 
 EXPECTED_PRODUCT_VERSION, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE = "26.7.3", "25G342", "25.6.0"
@@ -269,6 +270,7 @@ PROFILING_108_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_102_SPECS, *PROFI
 PROFILING_114_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_108_SPECS, *PROFILING_P70_6_SPECS)
 PROFILING_120_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_114_SPECS, *PROFILING_P71_6_SPECS)
 PROFILING_126_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_120_SPECS, *PROFILING_P72_6_SPECS)
+PROFILING_132_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_126_SPECS, *PROFILING_P73_6_SPECS)
 PROFILING_14_SPECS, PROFILING_8_SPECS = PROFILING_20_SPECS[:14], PROFILING_20_SPECS[:8]
 
 
@@ -291,22 +293,17 @@ def b64_printf_stream_cmd(b64: str, width: int = 384) -> str:
 def resolve_cli_specs(cli_count: int) -> tuple[tuple[str, str], ...]:
     if cli_count <= 0:
         return ()
-    if cli_count >= 126:
-        return PROFILING_126_SPECS
-    if cli_count >= 120:
-        return PROFILING_120_SPECS
-    if cli_count >= 114:
-        return PROFILING_114_SPECS
-    if cli_count >= 108:
-        return PROFILING_108_SPECS
+    for thresh, tbl in ((132, PROFILING_132_SPECS), (126, PROFILING_126_SPECS), (120, PROFILING_120_SPECS), (114, PROFILING_114_SPECS), (108, PROFILING_108_SPECS)):
+        if cli_count >= thresh:
+            return tbl
     return {
         8: PROFILING_8_SPECS, 14: PROFILING_14_SPECS, 20: PROFILING_20_SPECS,
         25: PROFILING_25_SPECS, 35: PROFILING_35_SPECS, 42: PROFILING_42_SPECS,
         48: PROFILING_48_SPECS, 54: PROFILING_54_SPECS, 60: PROFILING_60_SPECS,
         66: PROFILING_66_SPECS, 72: PROFILING_72_SPECS, 78: PROFILING_78_SPECS,
         84: PROFILING_84_SPECS, 90: PROFILING_90_SPECS, 96: PROFILING_96_SPECS,
-        102: PROFILING_102_SPECS, 108: PROFILING_108_SPECS, 114: PROFILING_114_SPECS, 120: PROFILING_120_SPECS,
-    }.get(cli_count, PROFILING_126_SPECS if cli_count > 120 else PROFILING_120_SPECS)
+        102: PROFILING_102_SPECS, 108: PROFILING_108_SPECS, 114: PROFILING_114_SPECS, 120: PROFILING_120_SPECS, 126: PROFILING_126_SPECS,
+    }.get(cli_count, PROFILING_132_SPECS if cli_count > 126 else PROFILING_126_SPECS)
 
 
 def build_terminal_zsh_script_cmd(cli_count: int) -> str:

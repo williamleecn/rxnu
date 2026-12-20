@@ -56,10 +56,10 @@ impl XnuSyscallRouter {
                 SYS_SOCKET => net_shutdown::handle_sys_socket(proc, frame),
                 SYS_SOCKETPAIR => net_shutdown::handle_sys_socketpair(proc, frame),
                 SYS_BIND => net_shutdown::handle_sys_bind(proc, frame),
-                SYS_SETSOCKOPT => net_shutdown::handle_sys_setsockopt(proc, frame),
-                SYS_GETSOCKOPT => net_shutdown::handle_sys_getsockopt(proc, frame),
+                SYS_SETSOCKOPT => super::sockopt_pipe_p73::handle_sys_setsockopt_p73(proc, frame),
+                SYS_GETSOCKOPT => super::sockopt_pipe_p73::handle_sys_getsockopt_p73(proc, frame),
                 SYS_GETSOCKNAME => {
-                    net_shutdown::handle_sys_getsock_or_peer_name(proc, num, frame)
+                    super::sockopt_pipe_p73::handle_sys_getsockname_p73(proc, frame)
                 }
                 SYS_GETPEERNAME => {
                     super::mem_fs_sock_p68::handle_sys_getpeername_p68(proc, frame)
@@ -296,7 +296,7 @@ impl XnuSyscallRouter {
                     }
                 }
 
-                SYS_SHUTDOWN => net_shutdown::handle_sys_shutdown(proc, frame),
+                SYS_SHUTDOWN => super::sockopt_pipe_p73::handle_sys_shutdown_p73(proc, frame),
 
                 SYS_IOCTL => super::tty_dev_ioctl::handle_sys_ioctl(
                     proc,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase LXXII re-export bundle for P68..P72 Darwin 25 CLI workloads (keeps `macos26_gui_workloads.py` < 380 L)."""
+"""Phase LXXIII re-export bundle for P68..P73 Darwin 25 CLI workloads (keeps `macos26_gui_workloads.py` < 380 L)."""
 
 from __future__ import annotations
 import sys
@@ -24,4 +24,7 @@ from macos26_gui_p71_workloads import (  # noqa: E402,F401
 )
 from macos26_gui_p72_workloads import (  # noqa: E402,F401
     P72_DARWIN25_CLI_SENTINELS, P72_VERIFIED_KEYS, PROFILING_P72_6_SPECS,
+)
+from macos26_gui_p73_workloads import (  # noqa: E402,F401
+    P73_DARWIN25_CLI_SENTINELS, P73_VERIFIED_KEYS, PROFILING_P73_6_SPECS,
 )

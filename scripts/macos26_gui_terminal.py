@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 126-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
+"""Modular Terminal.app, Lossless Base64 Readout, Dual-Head VirtIO-GPU & 132-CLI Verifier for macOS 26.7.3 Tahoe (`25G342`).
 
 Extracted for Phase LXVI (`M328`, `< 400` lines):
   - Re-exports `read_guest_file_lossless_b64`, `_extract_cli_snippet_block`, `parse_vgpu_summary_counters`,
@@ -43,6 +43,7 @@ from macos26_gui_p69_workloads import P69_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p70_workloads import P70_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p71_workloads import P71_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_p72_workloads import P72_DARWIN25_CLI_SENTINELS  # noqa: E402
+from macos26_gui_p73_workloads import P73_DARWIN25_CLI_SENTINELS  # noqa: E402
 from macos26_gui_terminal_io import (  # noqa: E402,F401
     B64_CHUNK_BYTES, B64_MAX_SNIPPET_CHUNKS, _extract_cli_snippet_block,
     _parse_terminal_proof, parse_vgpu_summary_counters, read_guest_file_lossless_b64,
@@ -75,7 +76,7 @@ __all__ = [
     "P58_DARWIN25_CLI_SENTINELS", "P59_DARWIN25_CLI_SENTINELS",
     "P60_DARWIN25_CLI_SENTINELS", "P61_DARWIN25_CLI_SENTINELS",
     "P62_DARWIN25_CLI_SENTINELS", "P63_DARWIN25_CLI_SENTINELS",
-    "P64_DARWIN25_CLI_SENTINELS", "P65_DARWIN25_CLI_SENTINELS", "P66_DARWIN25_CLI_SENTINELS", "P67_DARWIN25_CLI_SENTINELS", "P68_DARWIN25_CLI_SENTINELS", "P69_DARWIN25_CLI_SENTINELS", "P70_DARWIN25_CLI_SENTINELS", "P71_DARWIN25_CLI_SENTINELS", "P72_DARWIN25_CLI_SENTINELS",
+    "P64_DARWIN25_CLI_SENTINELS", "P65_DARWIN25_CLI_SENTINELS", "P66_DARWIN25_CLI_SENTINELS", "P67_DARWIN25_CLI_SENTINELS", "P68_DARWIN25_CLI_SENTINELS", "P69_DARWIN25_CLI_SENTINELS", "P70_DARWIN25_CLI_SENTINELS", "P71_DARWIN25_CLI_SENTINELS", "P72_DARWIN25_CLI_SENTINELS", "P73_DARWIN25_CLI_SENTINELS",
     "_extract_cli_snippet_block", "_parse_terminal_proof",
     "build_terminal_zsh_script_cmd", "parse_hid_event_count",
     "parse_vgpu_summary_counters", "read_guest_file_lossless_b64", "run_stage_terminal",
@@ -325,6 +326,7 @@ def run_stage_terminal(
             (114, "profiling_114_verified", 108, 114, P70_DARWIN25_CLI_SENTINELS, "p70_workloads"),
             (120, "profiling_120_verified", 114, 120, P71_DARWIN25_CLI_SENTINELS, "p71_workloads"),
             (126, "profiling_126_verified", 120, 126, P72_DARWIN25_CLI_SENTINELS, "p72_workloads"),
+            (132, "profiling_132_verified", 126, 132, P73_DARWIN25_CLI_SENTINELS, "p73_workloads"),
         ):
             if len(expected_keys) >= min_n:
                 rec[prof_flag] = True
