@@ -96,6 +96,7 @@ fn open_user_client_for_task(
 
 impl IokitMigServer {
     /// `2815`: `io_service_open(service, owningTask, connect_type, out connection)`.
+    #[allow(dead_code)]
     pub(crate) fn srv_2815_service_open(
         &self,
         task: &MachTaskContext,
@@ -159,6 +160,7 @@ impl IokitMigServer {
     }
 
     /// `2840`: `io_registry_entry_get_parent_entry(registry_entry, in plane, out parent)`.
+    #[allow(dead_code)]
     pub(crate) fn srv_2840_get_parent_entry(
         &self,
         task: &MachTaskContext,

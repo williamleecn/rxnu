@@ -163,24 +163,35 @@ impl KauthAclExtSubsystem {
         if raw_buf.len() > ACCESSX_MAX_TABLESIZE {
             return Err(Errno::Enomem);
         }
-        if raw_buf.len() < ACCESSX_DESCRIPTOR_SIZE {
+        if raw_buf.len() < ACCESSX_DESCRIPTOR_SIZE + 2 {
             return Err(Errno::Einval);
         }
         let first_off = read_u32_le(raw_buf, 0) as usize;
-        if first_off < ACCESSX_DESCRIPTOR_SIZE || first_off > raw_buf.len() {
+        if first_off < ACCESSX_DESCRIPTOR_SIZE || first_off >= raw_buf.len() {
             return Err(Errno::Einval);
         }
 
         let (mut nent, mut cursor, mut min_str_off) = (0usize, 0usize, first_off);
-        while cursor + ACCESSX_DESCRIPTOR_SIZE <= min_str_off && cursor + ACCESSX_DESCRIPTOR_SIZE <= raw_buf.len() {
+        while nent < ACCESSX_MAX_DESCRIPTORS
+            && cursor + ACCESSX_DESCRIPTOR_SIZE <= min_str_off
+            && cursor + ACCESSX_DESCRIPTOR_SIZE <= raw_buf.len()
+        {
             let off = read_u32_le(raw_buf, cursor) as usize;
             let after_this = cursor + ACCESSX_DESCRIPTOR_SIZE;
-            if off >= after_this && off < min_str_off { min_str_off = off; }
+            if off != 0 {
+                if off < after_this || off >= raw_buf.len() {
+                    break;
+                }
+                if off < min_str_off {
+                    min_str_off = off;
+                }
+            }
             nent += 1;
             cursor = after_this;
-            if nent > ACCESSX_MAX_DESCRIPTORS { return Err(Errno::Enomem); }
         }
-        if nent == 0 || min_str_off != cursor { return Err(Errno::Einval); }
+        if nent == 0 || cursor > min_str_off {
+            return Err(Errno::Einval);
+        }
 
         self.accessx_calls.fetch_add(1, Ordering::Relaxed);
         let string_table_start = cursor;

@@ -101,11 +101,16 @@ impl XnuSyscallRouter {
             SYS_PROC_RLIMIT_CONTROL => {
                 proc.vfs.sys_override.handle_sys_proc_rlimit_control(proc, frame)
             }
-            SYS_REGISTER_UEXC_HANDLER => proc
-                .vfs
-                .phase21
-                .pid_freeze_uexc
-                .handle_sys_register_uexc_handler(proc, frame),
+            SYS_REGISTER_UEXC_HANDLER => {
+                if proc.task.is_single_user_null_bootstrap() {
+                    Err(Errno::Enosys)
+                } else {
+                    proc.vfs
+                        .phase21
+                        .pid_freeze_uexc
+                        .handle_sys_register_uexc_handler(proc, frame)
+                }
+            }
             SYS_GETRUSAGE => {
                 super::rlimit_rusage_p66::handle_sys_getrusage_p66(proc, frame.arg0_rdi as i32, frame.arg1_rsi)
             }

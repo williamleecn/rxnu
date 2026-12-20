@@ -314,6 +314,17 @@ impl FdTable {
             self.vfs.phase26.bpf_filter.open_slot_for_pid_raw(0, self.owner_pid, slot as usize)?;
         }
 
+        if !freshly_created && ((flags & 0x3) != O_RDONLY || (flags & O_TRUNC) != 0) {
+            let bflags = self.vfs.get_path_bsd_flags(&resolved, false);
+            if (bflags & (UF_IMMUTABLE_DARWIN | SF_IMMUTABLE_DARWIN)) != 0 {
+                return Err(Errno::Eperm);
+            }
+            if (bflags & (UF_APPEND_DARWIN | SF_APPEND_DARWIN)) != 0
+                && ((flags & O_TRUNC) != 0 || (flags & O_APPEND) == 0)
+            {
+                return Err(Errno::Eperm);
+            }
+        }
         if (flags & 0x3) != O_RDONLY {
             if let VfsEntry::StreamingApfsFile { ref path, .. } = entry {
                 let p = path.clone();

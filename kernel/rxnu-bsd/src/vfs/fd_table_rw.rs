@@ -138,6 +138,12 @@ impl FdTable {
                 cache_id,
                 mode,
             } => {
+                let bflags = self.vfs.get_path_bsd_flags(path, false);
+                if (bflags & (UF_IMMUTABLE_DARWIN | SF_IMMUTABLE_DARWIN)) != 0
+                    || ((bflags & (UF_APPEND_DARWIN | SF_APPEND_DARWIN)) != 0 && (file.flags() & O_APPEND) == 0)
+                {
+                    return Err(Errno::Eperm);
+                }
                 let mut g = buf.lock();
                 let prev_len = g.len();
                 let start_off = if (file.flags() & O_APPEND) != 0 {

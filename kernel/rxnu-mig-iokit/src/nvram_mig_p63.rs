@@ -151,6 +151,7 @@ impl IokitMigServer {
     }
 
     /// `2841`: `io_registry_entry_get_child_entry(registry_entry, in plane: io_name_t, out child: io_object_t)`
+    #[allow(dead_code)]
     pub(crate) fn srv_2841_get_child_entry(
         &self,
         task: &MachTaskContext,

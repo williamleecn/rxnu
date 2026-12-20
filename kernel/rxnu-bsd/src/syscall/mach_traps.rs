@@ -113,7 +113,11 @@ impl XnuSyscallRouter {
                 proc.vfs.phase25.darwin24_parity.handle_trap_port_construct(proc, frame)
             }
             MACH_TRAP_KERNELRPC_PORT_GET_SET_STATUS => {
-                proc.vfs.phase25.mach_policy_pset.handle_trap_port_get_set_status(proc, frame)
+                if proc.task.is_single_user_null_bootstrap() {
+                    KernReturn::InvalidArgument.code() as i64
+                } else {
+                    proc.vfs.phase25.mach_policy_pset.handle_trap_port_get_set_status(proc, frame)
+                }
             }
             MACH_TRAP_KERNELRPC_PORT_DEALLOCATE => {
                 proc.vfs.phase25.darwin24_parity.handle_trap_port_deallocate(proc, frame)
@@ -186,25 +190,32 @@ impl XnuSyscallRouter {
             }
 
             MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES => {
+                let pname = PortName(frame.arg1_rsi as u32);
+                if pname.raw() == 0 || proc.task.ipc.lock().port_type_mask(pname).is_err() {
+                    return KernReturn::InvalidName.code() as i64;
+                }
                 let (flavor, info_va, cnt_va) = (frame.arg2_rdx as i32, frame.arg3_r10, frame.arg4_r8);
+                let want_words: usize = match flavor {
+                    1 | 3 | 7 => 1,
+                    2 => 10,
+                    _ => return KernReturn::InvalidArgument.code() as i64,
+                };
                 let mut vm = proc.task.vm.lock();
                 let mut cnt_buf = [0u8; 4];
-                let max_words = if vm.read_user_into(cnt_va, &mut cnt_buf).is_ok() {
-                    (u32::from_le_bytes(cnt_buf) as usize).min(16)
-                } else {
-                    0
-                };
-                let mut words = [0u8; 64];
-                let byte_len = max_words * 4;
-                if flavor == 1 && byte_len >= 4 {
-                    words[0..4].copy_from_slice(&5u32.to_le_bytes()); // mpl_qlimit = 5
+                if cnt_va == 0 || vm.read_user_into(cnt_va, &mut cnt_buf).is_err() {
+                    return KernReturn::InvalidAddress.code() as i64;
                 }
-                if info_va != 0 && byte_len > 0 {
-                    let _ = vm.write_user_bytes(info_va, &words[..byte_len]);
+                let out_words = (u32::from_le_bytes(cnt_buf) as usize).min(want_words);
+                let mut words = [0u8; 40];
+                if flavor == 1 || flavor == 2 {
+                    words[0..4].copy_from_slice(&5u32.to_le_bytes());
                 }
-                if cnt_va != 0 {
-                    let _ = vm.write_user_bytes(cnt_va, &(max_words as u32).to_le_bytes());
+                if info_va != 0 && out_words > 0 {
+                    if let Err(kr) = vm.write_user_bytes(info_va, &words[..out_words * 4]) {
+                        return kr.code() as i64;
+                    }
                 }
+                let _ = vm.write_user_bytes(cnt_va, &(out_words as u32).to_le_bytes());
                 KernReturn::Success.code() as i64
             }
             MACH_TRAP_KERNELRPC_PORT_TYPE => {

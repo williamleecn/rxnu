@@ -112,13 +112,33 @@ impl RamFs {
                 let take = ring.len().min(buffersize);
                 Ok((ring[..take].to_vec(), take as i64))
             }
-            8 => Ok((Vec::new(), 0)),
+            8 | 11 | 13 | 14 => Ok((Vec::new(), 0)),
+            12 => Ok((Vec::new(), 1)),
+            10 => {
+                drop(g);
+                let want = match flavor {
+                    1 => 16usize,
+                    2 => 4usize,
+                    3 => 24usize,
+                    _ => return Err(Errno::Einval),
+                };
+                if buffersize == 0 {
+                    return Ok((Vec::new(), want as i64));
+                }
+                let mut out = vec![0u8; want];
+                if flavor == 3 {
+                    out[16..20].copy_from_slice(&(pid.max(1) as i32).to_le_bytes());
+                }
+                let take = want.min(buffersize);
+                out.truncate(take);
+                Ok((out, take as i64))
+            }
             9 => {
                 drop(g);
                 self.rlimit_ledger
                     .encode_proc_pid_rusage(self, pid as u32, flavor, buffersize)
             }
-            _ => Ok((Vec::new(), 0)),
+            _ => Err(Errno::Einval),
         }
     }
 

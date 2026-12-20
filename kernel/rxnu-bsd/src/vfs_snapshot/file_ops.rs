@@ -173,7 +173,20 @@ impl VfsSnapshotSubsystem {
         needle: &[u8],
         max_matches: usize,
     ) -> BsdResult<Vec<SearchfsMatchWire>> {
-        if needle.is_empty() || max_matches == 0 {
+        if needle.is_empty() {
+            return Err(Errno::Einval);
+        }
+        self.searchfs_raw_with_wildcard(vfs, root_path, needle, max_matches)
+    }
+
+    fn searchfs_raw_with_wildcard(
+        &self,
+        vfs: &RamFs,
+        root_path: &str,
+        needle: &[u8],
+        max_matches: usize,
+    ) -> BsdResult<Vec<SearchfsMatchWire>> {
+        if max_matches == 0 {
             return Err(Errno::Einval);
         }
         let norm_root = normalize_vfs_path(root_path)?;
@@ -205,7 +218,7 @@ impl VfsSnapshotSubsystem {
                 let child_disp = join_vfs_child(&cur_disp_dir, &child_name);
                 let is_dir = matches!(vfs.lookup_ex(&child_abs, false), Ok(VfsEntry::Directory(_)));
 
-                if contains_subslice(child_name.as_bytes(), needle) {
+                if needle.is_empty() || contains_subslice(child_name.as_bytes(), needle) {
                     let (ino, size, mode) = match vfs.stat_path_ex(&child_abs, false) {
                         Ok(st) => (st.ino, st.size, st.mode as u32),
                         Err(_) => (1, fallback_sz, if is_dir { 0o040755 } else { 0o100644 }),
@@ -241,37 +254,60 @@ impl VfsSnapshotSubsystem {
 
     /// Handles Darwin BSD syscall `#225 searchfs(user_addr_t path, user_addr_t needle, size_t needle_len, user_addr_t out_matches, size_t max_matches, user_addr_t out_count)`.
     pub fn handle_sys_searchfs(&self, proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
-        if frame.arg2_rdx >= 0x1000 {
+        if proc.task.is_single_user_null_bootstrap() || frame.arg2_rdx >= 0x1000 {
             let (path_va, sb_va, numm_va, state_va) = (frame.arg0_rdi, frame.arg1_rsi, frame.arg2_rdx, frame.arg5_r9);
-            if sb_va == 0 {
+            if sb_va == 0 || numm_va == 0 {
                 return Err(Errno::Efault);
             }
             let root_path = read_resolved_user_path(proc, path_va)?;
             let sb = proc.task.vm.lock().read_user_bytes(sb_va, 104).map_err(Errno::from_kern_return)?;
+            let ret_attrs_va = u64::from_le_bytes(sb[0..8].try_into().unwrap());
             let ret_buf = u64::from_le_bytes(sb[8..16].try_into().unwrap());
             let ret_sz = u64::from_le_bytes(sb[16..24].try_into().unwrap()) as usize;
             let max_m = (u64::from_le_bytes(sb[24..32].try_into().unwrap()) as usize).max(1).min(256);
             let sp1_va = u64::from_le_bytes(sb[48..56].try_into().unwrap());
             let sp1_sz = (u64::from_le_bytes(sb[56..64].try_into().unwrap()) as usize).min(VFS_SNAP_PATH_MAX);
+            let ret_alp = if ret_attrs_va != 0 {
+                let ab = proc.task.vm.lock().read_user_bytes(ret_attrs_va, 24).map_err(Errno::from_kern_return)?;
+                Some(crate::vfs::attrlist::AttrListReq::decode(&ab)?)
+            } else {
+                None
+            };
             let needle = if sp1_va != 0 && sp1_sz > 0 {
                 let raw_sp = proc.task.vm.lock().read_user_bytes(sp1_va, sp1_sz).map_err(Errno::from_kern_return)?;
                 let end = raw_sp.iter().position(|&b| b == 0).unwrap_or(raw_sp.len());
-                if end == 0 { alloc::vec![b'/'] } else { raw_sp[..end].to_vec() }
+                raw_sp[..end].to_vec()
             } else {
-                alloc::vec![b'/']
+                Vec::new()
             };
-            let matches = self.searchfs_raw(&proc.vfs, &root_path, &needle, max_m)?;
+            let matches = self.searchfs_raw_with_wildcard(&proc.vfs, &root_path, &needle, max_m)?;
+            let mut emitted_cnt = 0u32;
             if ret_buf != 0 && ret_sz > 0 && !matches.is_empty() {
-                let mut wire_buf = Vec::with_capacity(matches.len() * SEARCHFS_MATCH_WIRE_LEN);
+                let mut wire_buf = Vec::new();
+                let (euid, egid) = (proc.euid.load(Ordering::Acquire), proc.egid.load(Ordering::Acquire));
                 for item in &matches {
-                    wire_buf.extend_from_slice(&item.encode());
+                    let rec = if let Some(ref alp) = ret_alp {
+                        let p_end = (item.path_len as usize).min(item.path_preview.len());
+                        let p_str = core::str::from_utf8(&item.path_preview[..p_end]).unwrap_or("/");
+                        proc.vfs.pack_getattrlist_for_path_with_cred(p_str, alp, 4096, 0, euid, egid).unwrap_or_default()
+                    } else {
+                        item.encode().to_vec()
+                    };
+                    if rec.is_empty() || wire_buf.len() + rec.len() > ret_sz {
+                        break;
+                    }
+                    wire_buf.extend_from_slice(&rec);
+                    emitted_cnt += 1;
                 }
-                let take = wire_buf.len().min(ret_sz);
-                proc.task.vm.lock().write_user_bytes(ret_buf, &wire_buf[..take]).map_err(Errno::from_kern_return)?;
+                if !wire_buf.is_empty() {
+                    proc.task.vm.lock().write_user_bytes(ret_buf, &wire_buf).map_err(Errno::from_kern_return)?;
+                }
+            } else {
+                emitted_cnt = matches.len() as u32;
             }
-            proc.task.vm.lock().write_user_bytes(numm_va, &(matches.len() as u32).to_le_bytes()).map_err(Errno::from_kern_return)?;
+            proc.task.vm.lock().write_user_bytes(numm_va, &emitted_cnt.to_le_bytes()).map_err(Errno::from_kern_return)?;
             if state_va != 0 {
-                let _ = proc.task.vm.lock().write_user_bytes(state_va, &[0u8; 32]);
+                proc.task.vm.lock().write_user_bytes(state_va, &[0u8; 556]).map_err(Errno::from_kern_return)?;
             }
             return Ok(0);
         }

@@ -222,7 +222,7 @@ impl KauthAclExtSubsystem {
         let (entries_va, size, results_va, req_uid) = (frame.arg0_rdi, frame.arg1_rsi as usize, frame.arg2_rdx, frame.arg3_r10 as u32);
         if entries_va == 0 || results_va == 0 { return Err(Errno::Efault); }
         if size > ACCESSX_MAX_TABLESIZE { return Err(Errno::Enomem); }
-        if size < ACCESSX_DESCRIPTOR_SIZE { return Err(Errno::Einval); }
+        if size < ACCESSX_DESCRIPTOR_SIZE + 2 { return Err(Errno::Einval); }
 
         const KAUTH_UID_NONE_DARWIN: u32 = !0u32 - 100;
         let is_self_uid = req_uid == 0 || req_uid == KAUTH_ID_UNCHANGED || req_uid == KAUTH_UID_NONE_DARWIN;

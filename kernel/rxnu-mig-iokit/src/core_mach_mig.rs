@@ -232,7 +232,7 @@ impl IokitMigServer {
                 words[3] = 2_000;
                 words.truncate(4);
             }
-            4 | 5 if cnt >= 10 => {
+            4 | 5 | 18 if cnt >= 10 => {
                 words[0] = susp;
                 words[1] = virt_bytes as u32;
                 words[2] = (virt_bytes >> 32) as u32;
@@ -306,10 +306,11 @@ impl IokitMigServer {
                 words[11] = susp;
                 words.truncate(12);
             }
-            18 | 21 => {
-                // `TASK_POWER_INFO` (`18`) / `TASK_POWER_INFO_V2` (`21`, `12` `u32` words = `48` B).
-                let out_cnt = cnt.min(12);
-                let mut pw = [0u32; 12];
+            21 | 26 => {
+                // `TASK_POWER_INFO` (`21`, `12` words = `48` B) & `TASK_POWER_INFO_V2` (`26`, `18` words = `72` B).
+                let max_w = if flavor == 26 { 18 } else { 12 };
+                let out_cnt = cnt.min(max_w);
+                let mut pw = [0u32; 18];
                 pw[0] = 5_000_000; // total_user
                 pw[2] = 2_000_000; // total_system
                 pw[4] = 4; // task_interrupt_wakeups
@@ -318,7 +319,7 @@ impl IokitMigServer {
                 words.extend_from_slice(&pw[..out_cnt]);
             }
             22 | 23 => {
-                // `#pragma pack(4)` `struct task_vm_info` (`93` `u32` words = `372` B on macOS 26.7.3 `top`):
+                // `#pragma pack(4)` `struct task_vm_info` (`95` `u32` words = `380` B `TASK_VM_INFO_REV7_COUNT`):
                 // - `+48`  (`w[12..13]`): `internal`, `+56` (`w[14..15]`): `internal_peak`
                 // - `+64`  (`w[16..17]`): `external`, `+72` (`w[18..19]`): `external_peak`
                 // - `+104` (`w[26..27]`): `purgeable_volatile_resident` (`PURG` = `0`)

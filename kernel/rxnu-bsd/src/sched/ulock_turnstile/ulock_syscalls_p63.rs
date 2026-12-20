@@ -75,7 +75,12 @@ pub fn handle_sys_bsdthread_ctl(
     };
 
     match cmd {
-        BSDTHREAD_CTL_QOS_MAX_PARALLELISM => Ok(online_cpu_count().max(1) as i64),
+        BSDTHREAD_CTL_QOS_MAX_PARALLELISM => {
+            if (arg1 != !0u64 && arg1 > (THREAD_QOS_USER_INTERACTIVE as u64)) || (arg2 & !0x7) != 0 {
+                return Err(Errno::Einval);
+            }
+            Ok(online_cpu_count().max(1) as i64)
+        }
         BSDTHREAD_CTL_SET_QOS => {
             let target_tid = resolve_target_tid(arg1);
             let raw_prio = if arg2 >= 0x1000 {
@@ -106,29 +111,25 @@ pub fn handle_sys_bsdthread_ctl(
             proc.vfs.sync_bsdthread_qos_to_proc_info(proc, caller_tid);
             Ok(0)
         }
-        BSDTHREAD_CTL_SET_SELF_THREADNAME => {
-            if arg1 < 0x1000 {
-                Ok(0)
-            } else {
-                proc.vfs.set_self_threadname_from_user(proc, caller_tid, arg1, arg2 as usize)
-            }
-        }
-        BSDTHREAD_CTL_DISPATCH_APPLY_ATTR => {
-            let _ = (arg1, arg2, arg3);
+        BSDTHREAD_CTL_WORKQ_ALLOW_KILL => {
+            let _allow_kill = (arg1 as i32) != 0;
             Ok(0)
         }
-        BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK => {
+        BSDTHREAD_CTL_DISPATCH_APPLY_ATTR | BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK => {
             let _ = (arg1, arg2, arg3);
             Ok(0)
         }
         BSDTHREAD_CTL_GET_QOS => {
             let target_tid = resolve_target_tid(arg1);
             let snap = thread_priority_snapshot(target_tid);
-            let packed = ((snap.effective_prio() as i64) << 24)
-                | ((snap.turnstile_boost_prio as i64) << 16)
-                | ((snap.base_prio as i64) << 8)
-                | (snap.qos_tier as i64);
-            Ok(packed)
+            if proc.task.is_single_user_null_bootstrap() {
+                Ok(((snap.qos_tier as i64) << 8) | ((snap.effective_prio() as i64) & 0xFF))
+            } else {
+                Ok(((snap.effective_prio() as i64) << 24)
+                    | ((snap.turnstile_boost_prio as i64) << 16)
+                    | ((snap.base_prio as i64) << 8)
+                    | (snap.qos_tier as i64))
+            }
         }
         BSDTHREAD_CTL_QOS_OVERRIDE_START
         | BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH
@@ -152,7 +153,7 @@ pub fn handle_sys_bsdthread_ctl(
             proc.vfs.sync_bsdthread_qos_to_proc_info(proc, target_tid);
             Ok(0)
         }
-        _ => Ok(0),
+        _ => Err(Errno::Einval),
     }
 }
 

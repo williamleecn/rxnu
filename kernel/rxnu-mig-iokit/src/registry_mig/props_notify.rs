@@ -69,8 +69,8 @@ impl IokitMigServer {
                 Ok(encode_mig_cstring_reply(req_hdr, &bid, 128))
             }
 
-            // `2868`: `io_service_add_notification_64` (inband XML), `2870`: OOL, `2884`: binary inband
-            2868 | 2870 | 2884 => (|| {
+            // `2868`: `io_service_add_notification_64` (inband XML), `2870`: OOL, `2883`/`2884`: binary inband
+            2868 | 2870 | 2883 | 2884 => (|| {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 let mut is_ool_2870 = false;
                 let mut ool_desc_opt = None;
@@ -95,7 +95,7 @@ impl IokitMigServer {
                 }
                 r.skip_ndr()?;
                 let notif_type = read_mig_cstring(&mut r, 128)?;
-                let dict_opt = if req_hdr.msgh_id == 2884 {
+                let dict_opt = if req_hdr.msgh_id == 2883 || req_hdr.msgh_id == 2884 {
                     let blen = r.read_u32()? as usize;
                     if blen > IO_STRUCT_INBAND_MAX {
                         return Err(KernReturn::IoBadArgument);

@@ -317,9 +317,10 @@ fn test_m242_mig_2841_get_child_entry_and_2861_bundle_identifier() {
     let (reg, mig, _vfs, _router, proc) = new_test_env(1305);
 
     let efi_pn = mig_2809_entry_from_path(&reg, &mig, &proc.task, "IODeviceTree:/efi");
-    let mut arg_2841 = Vec::new();
-    push_mig_cstring(&mut arg_2841, "IODeviceTree");
-    let child_pn = decode_single_port_reply(&mig_call(&mig, &proc.task, efi_pn, 2841, &arg_2841), 2941);
+    let mut arg_2813 = Vec::new();
+    push_mig_cstring(&mut arg_2813, "IODeviceTree");
+    let iter_pn = decode_single_port_reply(&mig_call(&mig, &proc.task, efi_pn, 2813, &arg_2813), 2913);
+    let child_pn = decode_single_port_reply(&mig_call(&mig, &proc.task, iter_pn, 2802, &[]), 2902);
     assert_eq!(entry_from_port(&proc.task, child_pn).name(), "platform");
 
     let custom_entry = reg.platform_expert_entry().publish_named_child(

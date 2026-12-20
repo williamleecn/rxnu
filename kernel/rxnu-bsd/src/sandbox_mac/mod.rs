@@ -47,7 +47,7 @@ fn resolve_dirfd_user_path_for_mac(
     if raw.starts_with('/') {
         return Some(canonicalize_seatbelt_path(&raw));
     }
-    let base = if dirfd == -2 || dirfd == -100 {
+    let base = if dirfd == -2 {
         proc.cwd.lock().clone()
     } else {
         proc.fds.lock().get_fd_path(dirfd).ok()?

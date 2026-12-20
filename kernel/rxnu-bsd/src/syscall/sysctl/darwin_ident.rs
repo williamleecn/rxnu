@@ -204,7 +204,7 @@ pub(in crate::syscall) fn resolve_dirfd_path(
     if raw_path.starts_with('/') {
         return resolve_cwd_path("/", raw_path);
     }
-    if dirfd == AT_FDCWD_DARWIN || dirfd == -100 {
+    if dirfd == AT_FDCWD_DARWIN {
         let cwd = proc.cwd.lock().clone();
         return resolve_cwd_path(&cwd, raw_path);
     }

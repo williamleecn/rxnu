@@ -52,7 +52,7 @@ impl IoRegistry {
         let _ = platform_expert_entry.publish_named_child(
             "AppleSMC",
             "com.apple.driver.AppleSMC",
-            Arc::new(AppleSmcDefaultService) as Arc<dyn ServiceInstance>,
+            crate::AppleSmcService::new() as Arc<dyn ServiceInstance>,
         );
         Self {
             root,
@@ -134,14 +134,4 @@ impl Default for IoRegistry {
     }
 }
 
-struct AppleSmcDefaultService;
 
-impl ServiceInstance for AppleSmcDefaultService {
-    fn class_name(&self) -> &'static str {
-        "AppleSMC"
-    }
-
-    fn export_properties(&self, out: &mut PropMap) {
-        out.insert("IOUserClientClass", OsValue::string("AppleSMCClient"));
-    }
-}

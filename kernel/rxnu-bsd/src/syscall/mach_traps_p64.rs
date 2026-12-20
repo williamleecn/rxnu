@@ -80,7 +80,7 @@ impl XnuSyscallRouter {
                 proc.vfs.phase25.darwin24_parity.clear_port_guard_raw(proc.pid, p.raw());
                 p.raw() as i64
             }
-            MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT => {
+            MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT if !proc.task.is_single_user_null_bootstrap() => {
                 let rc = proc
                     .vfs
                     .phase25
@@ -145,10 +145,8 @@ impl XnuSyscallRouter {
                 let pname = PortName(frame.arg0_rdi as u32);
                 if let Ok(port) = proc.task.ipc.lock().lookup_receive_or_send(pname) {
                     if let KernelObject::Semaphore(ref sem) = *port.kobject() {
-                        if num != MACH_TRAP_SEMAPHORE_SIGNAL_ALL {
-                            if let Err(kr) = sem.increment() {
-                                return kr.code() as i64;
-                            }
+                        if let Err(kr) = sem.increment() {
+                            return kr.code() as i64;
                         }
                     }
                 }
@@ -187,7 +185,16 @@ impl XnuSyscallRouter {
                             {
                                 KernReturn::OperationTimedOut.code() as i64
                             }
-                            Ok(false) => KernReturn::Success.code() as i64,
+                            Ok(false) => {
+                                for _ in 0..64 {
+                                    pump_hw_network_io();
+                                    if matches!(sem.try_acquire(), Ok(true)) {
+                                        break;
+                                    }
+                                    core::hint::spin_loop();
+                                }
+                                KernReturn::Success.code() as i64
+                            }
                             Err(kr) => kr.code() as i64,
                         };
                     }
@@ -269,14 +276,15 @@ impl XnuSyscallRouter {
                     .and_then(|p| match *p.kobject() {
                         KernelObject::Task { pid, .. } => Some(pid),
                         _ => None,
-                    })
-                    .unwrap_or(proc.pid);
+                    });
+                let Some(pid_val) = resolved_pid else {
+                    if frame.arg1_rsi != 0 {
+                        let _ = proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &(-1i32).to_le_bytes());
+                    }
+                    return KernReturn::Failure.code() as i64;
+                };
                 if frame.arg1_rsi != 0 {
-                    let _ = proc
-                        .task
-                        .vm
-                        .lock()
-                        .write_user_bytes(frame.arg1_rsi, &(resolved_pid as i32).to_le_bytes());
+                    let _ = proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &(pid_val as i32).to_le_bytes());
                 }
                 KernReturn::Success.code() as i64
             }
@@ -339,6 +347,29 @@ impl XnuSyscallRouter {
                         }
                         KernReturn::Success.code() as i64
                     }
+                    Err(kr) => kr.code() as i64,
+                }
+            }
+            100 => {
+                let (p5, p6) = {
+                    let mut vm = proc.task.vm.lock();
+                    (
+                        vm.read_user_u64(frame.user_rsp.wrapping_add(8)).unwrap_or(0),
+                        vm.read_user_u64(frame.user_rsp.wrapping_add(16)).unwrap_or(0),
+                    )
+                };
+                match self.mig_server.handle_fast_trap_100(
+                    &proc.task,
+                    PortName(frame.arg0_rdi as u32),
+                    frame.arg1_rsi as u32,
+                    frame.arg2_rdx,
+                    frame.arg3_r10,
+                    frame.arg4_r8,
+                    frame.arg5_r9,
+                    p5,
+                    p6,
+                ) {
+                    Ok(v) => v as i64,
                     Err(kr) => kr.code() as i64,
                 }
             }

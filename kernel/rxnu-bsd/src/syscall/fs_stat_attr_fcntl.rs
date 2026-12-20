@@ -70,14 +70,95 @@ pub(super) fn handle_extended_fcntl_cmd(
             proc.task.vm.lock().write_user_bytes(arg, &buf).map_err(Errno::from_kern_return)?;
             Ok(0)
         }
-        F_GETSIGSINFO => Ok(0),
+        F_GETSIGSINFO => {
+            if arg == 0 {
+                return Err(Errno::Efault);
+            }
+            let mut fg = [0u8; 16];
+            proc.task.vm.lock().read_user_into(arg, &mut fg).map_err(Errno::from_kern_return)?;
+            let is_plat = proc.fds.lock().get_fd_path(fd).map_or(false, |p| {
+                p.starts_with("/System/")
+                    || p.starts_with("/usr/")
+                    || p.starts_with("/bin/")
+                    || p.starts_with("/sbin/")
+                    || p.starts_with("/Library/Apple/")
+            });
+            fg[12..16].copy_from_slice(&(i32::from(is_plat)).to_le_bytes());
+            proc.task.vm.lock().write_user_bytes(arg, &fg).map_err(Errno::from_kern_return)?;
+            Ok(0)
+        }
         F_SETLEASE => {
             FD_LEASE_MAP.lock().insert((proc.pid, fd), arg as i32);
             Ok(0)
         }
         F_GETLEASE => Ok(*FD_LEASE_MAP.lock().get(&(proc.pid, fd)).unwrap_or(&0) as i64),
-        45 | 52..=54 | 62 | 70 | 72 | 75 | 95 | 96 | 104
-        | F_TRANSFEREXTENTS | F_NOCACHE_EXT | F_ADDSIGS_MAIN_BINARY | F_DIRLSEEK => Ok(0),
+        53 | 54 => {
+            if proc.euid.load(core::sync::atomic::Ordering::Acquire) != 0 {
+                return Err(Errno::Eperm);
+            }
+            Ok(0)
+        }
+        72 | 75 | F_DIRLSEEK => Err(Errno::Enotsup),
+        45 | 52 | 62 | 70 | 95 | 96 | 104
+        | F_TRANSFEREXTENTS | F_NOCACHE_EXT | F_ADDSIGS_MAIN_BINARY => Ok(0),
         _ => Err(Errno::Einval),
     }
+}
+
+pub(super) fn handle_fcntl_addfilesigs(
+    proc: &Arc<BsdProcess>,
+    fd: i32,
+    cmd: i32,
+    arg: u64,
+) -> BsdResult<i64> {
+    if arg == 0 {
+        return Err(Errno::Efault);
+    }
+    let info = proc.fds.lock().stat_fd_ex(fd)?;
+    let _ = proc.task.vm.lock().read_user_bytes(arg, 24).map_err(Errno::from_kern_return)?;
+    let fd_path = proc.fds.lock().get_fd_path(fd).unwrap_or_default();
+    let extracted = if !fd_path.is_empty() {
+        proc.vfs
+            .open_file_page_source(&fd_path)
+            .ok()
+            .and_then(|src| crate::codesign::MachOCodeSignature::extract_from_source(&src, true))
+    } else {
+        None
+    };
+    let covered_end = extracted
+        .as_ref()
+        .map(|s| s.code_limit.max(info.size))
+        .unwrap_or(info.size);
+    if cmd == crate::syscall::consts::F_ADDFILESIGS_RETURN || cmd == crate::syscall::consts::F_ADDFILESIGS_INFO {
+        proc.task
+            .vm
+            .lock()
+            .write_user_bytes(arg, &covered_end.to_le_bytes())
+            .map_err(Errno::from_kern_return)?;
+    }
+    if cmd == crate::syscall::consts::F_ADDFILESIGS_INFO {
+        let in_ext_res = proc.task.vm.lock().read_user_bytes(arg + 24, 8);
+        if let Ok(in_ext) = in_ext_res {
+            let struct_sz = u64::from_le_bytes(in_ext.try_into().unwrap()) as usize;
+            if struct_sz >= 56 {
+                let mut cdhash = [0u8; 20];
+                if let Some(ref sig) = extracted {
+                    cdhash.copy_from_slice(&sig.cdhash);
+                } else {
+                    for (i, b) in fd_path.as_bytes().iter().enumerate() {
+                        cdhash[i % 20] ^= b.wrapping_add((i as u8).wrapping_mul(17));
+                    }
+                }
+                let mut tail = [0u8; 24];
+                tail[0..20].copy_from_slice(&cdhash);
+                tail[20..24].copy_from_slice(&2i32.to_le_bytes()); // CS_HASHTYPE_SHA256 = 2
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(arg + 32, &tail)
+                    .map_err(Errno::from_kern_return)?;
+            }
+        }
+    }
+    Ok(0)
 }

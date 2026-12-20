@@ -67,11 +67,11 @@ impl RamFs {
 
     /// Validates an extended attribute name against Darwin 25 `XATTR_MAXNAMELEN` (`1..=128`, non-NUL).
     pub fn validate_xattr_name(attr_name: &str) -> BsdResult<()> {
-        if attr_name.is_empty()
-            || attr_name.len() > XATTR_MAXNAMELEN + 1
-            || attr_name.as_bytes().contains(&0)
-        {
+        if attr_name.is_empty() || attr_name.as_bytes().contains(&0) {
             return Err(Errno::Einval);
+        }
+        if attr_name.len() > XATTR_MAXNAMELEN {
+            return Err(Errno::Enametoolong);
         }
         Ok(())
     }

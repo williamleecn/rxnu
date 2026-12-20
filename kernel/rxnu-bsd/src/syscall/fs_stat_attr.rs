@@ -270,7 +270,10 @@ impl XnuSyscallRouter {
                 let (fd, cmd, arg) = (frame.arg0_rdi as i32, frame.arg1_rsi as i32, frame.arg2_rdx);
                 match cmd {
                     F_DUPFD | F_DUPFD_CLOEXEC => {
-                        Ok(proc.fds.lock().dup_from_ex(fd, (arg as i32).max(0), cmd == F_DUPFD_CLOEXEC)? as i64)
+                        if (arg as i32) < 0 {
+                            return Err(Errno::Einval);
+                        }
+                        Ok(proc.fds.lock().dup_from_ex(fd, arg as i32, cmd == F_DUPFD_CLOEXEC)? as i64)
                     }
                     crate::fd_dup_close_range_p74::F_DUP2FD | crate::fd_dup_close_range_p74::F_DUP2FD_CLOEXEC => {
                         crate::fd_dup_close_range_p74::bsd_fcntl_dup2fd_p74(proc, fd, cmd, arg)
@@ -326,12 +329,7 @@ impl XnuSyscallRouter {
                     | F_ADDFILESIGS_FOR_DYLD_SIM
                     | F_ADDFILESIGS_RETURN
                     | F_ADDFILESIGS_INFO => {
-                        let info = proc.fds.lock().stat_fd_ex(fd)?;
-                        if (cmd == F_ADDFILESIGS_RETURN || cmd == F_ADDFILESIGS_INFO) && arg != 0 {
-                            let covered_end: u64 = info.size.max(0x4000_0000);
-                            proc.task.vm.lock().write_user_bytes(arg, &covered_end.to_le_bytes()).map_err(Errno::from_kern_return)?;
-                        }
-                        Ok(0)
+                        super::fs_stat_attr_fcntl::handle_fcntl_addfilesigs(proc, fd, cmd, arg)
                     }
                     F_CHECK_LV
                     | F_SPECULATIVE_READ

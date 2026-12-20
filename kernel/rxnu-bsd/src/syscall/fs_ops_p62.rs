@@ -97,12 +97,12 @@ impl XnuSyscallRouter {
                 } else if num == SYS_CHFLAGS {
                     let flags = frame.arg1_rsi as u32;
                     let euid = proc.euid.load(Ordering::Acquire);
-                    if (flags & crate::vfs::consts::SF_SETTABLE_DARWIN) != 0 && euid != 0 {
-                        return Err(Errno::Eperm);
-                    }
                     let cur_flags = proc.vfs.get_path_bsd_flags(&norm, true);
-                    if (cur_flags & crate::vfs::consts::SF_IMMUTABLE_DARWIN) != 0 && euid != 0 {
-                        return Err(Errno::Eperm);
+                    if euid != 0 {
+                        let (cur_u, _) = proc.vfs.get_path_owner(&norm, true).unwrap_or((0, 0));
+                        if cur_u != euid || ((cur_flags ^ flags) & crate::vfs::consts::SF_SETTABLE_DARWIN) != 0 {
+                            return Err(Errno::Eperm);
+                        }
                     }
                     proc.vfs.set_path_bsd_flags(&norm, flags, true)?;
                 }
@@ -188,12 +188,12 @@ impl XnuSyscallRouter {
                     let euid = proc.euid.load(Ordering::Acquire);
                     if num == SYS_FCHFLAGS {
                         let flags = frame.arg1_rsi as u32;
-                        if (flags & crate::vfs::consts::SF_SETTABLE_DARWIN) != 0 && euid != 0 {
-                            return Err(Errno::Eperm);
-                        }
                         let cur_flags = proc.vfs.get_path_bsd_flags(&p, false);
-                        if (cur_flags & crate::vfs::consts::SF_IMMUTABLE_DARWIN) != 0 && euid != 0 {
-                            return Err(Errno::Eperm);
+                        if euid != 0 {
+                            let (cur_u, _) = proc.vfs.get_path_owner(&p, false).unwrap_or((0, 0));
+                            if cur_u != euid || ((cur_flags ^ flags) & crate::vfs::consts::SF_SETTABLE_DARWIN) != 0 {
+                                return Err(Errno::Eperm);
+                            }
                         }
                         proc.vfs.set_path_bsd_flags(&p, flags, false)?;
                     } else {

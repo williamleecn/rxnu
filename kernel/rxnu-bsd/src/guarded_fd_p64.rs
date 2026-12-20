@@ -65,8 +65,9 @@ impl GuardedFdSubsystem {
             self.record_violation(pid, fd, KGUARD_EXC_MISMATCH, entry.guard_id, cur_guard);
             return Err(Errno::Eperm);
         }
-        if entry.guard_id != 0 && cur_flags != 0 && cur_flags != entry.guard_flags {
-            return Err(Errno::Einval);
+        if entry.guard_flags != cur_flags {
+            self.record_violation(pid, fd, KGUARD_EXC_MISMATCH, entry.guard_flags as u64, cur_flags as u64);
+            return Err(Errno::Eperm);
         }
 
         let _ = (pid, fd);

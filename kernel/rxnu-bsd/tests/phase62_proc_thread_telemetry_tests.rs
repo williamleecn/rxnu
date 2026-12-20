@@ -17,7 +17,7 @@ use rxnu_bsd::os_reason_consts::{
 };
 use rxnu_bsd::proc::BsdProcess;
 use rxnu_bsd::sched::ulock_consts::{
-    BASEPRI_USER_INTERACTIVE, BSDTHREAD_CTL_SET_QOS, BSDTHREAD_CTL_SET_SELF_THREADNAME,
+    BASEPRI_USER_INTERACTIVE, BSDTHREAD_CTL_SET_QOS, BSDTHREAD_CTL_WORKQ_ALLOW_KILL,
     THREAD_QOS_USER_INTERACTIVE,
 };
 use rxnu_bsd::sched::ulock_turnstile::{
@@ -104,10 +104,10 @@ fn test_p62_01_m307_darwin25_proc_thread_and_exitreason_constants_and_wire_sizes
     assert_eq!((PROC_PIDTHREADID64INFO, PROC_PIDLISTTHREADIDS), (15, 28));
     assert_eq!((PROC_PIDTHREADCOUNTS, PROC_PIDTHREADCOUNTS_DARWIN), (34, 34));
     assert_eq!((PROC_PIDEXITREASONINFO, PROC_PIDEXITREASONBASICINFO), (24, 25));
-    assert_eq!((SIZEOF_PROC_PIDTHREADINFO, SIZEOF_PROC_THREADINFO_DARWIN, SIZEOF_PROC_THREADINFO_C_ABI), (128, 128, 112));
-    assert_eq!((SIZEOF_PROC_THREADWITHPATHINFO, SIZEOF_PROC_THREADWITHPATHINFO_C_ABI), (1304, 1288));
-    assert_eq!((SIZEOF_PROC_THREADCOUNTS, SIZEOF_PROC_EXITREASONINFO, SIZEOF_PROC_EXITREASONBASICINFO), (48, 24, 32));
-    assert_eq!(BSDTHREAD_CTL_SET_SELF_THREADNAME, 0x1000);
+    assert_eq!((SIZEOF_PROC_PIDTHREADINFO, SIZEOF_PROC_THREADINFO_DARWIN, SIZEOF_PROC_THREADINFO_C_ABI), (112, 112, 112));
+    assert_eq!((SIZEOF_PROC_THREADWITHPATHINFO, SIZEOF_PROC_THREADWITHPATHINFO_C_ABI), (1288, 1288));
+    assert_eq!((SIZEOF_PROC_THREADCOUNTS, SIZEOF_PROC_EXITREASONINFO, SIZEOF_PROC_EXITREASONBASICINFO), (48, 32, 24));
+    assert_eq!(BSDTHREAD_CTL_WORKQ_ALLOW_KILL, 0x1000);
 }
 
 #[test]
@@ -158,15 +158,15 @@ fn test_p62_04_pthread_setname_np_proc_selfset_threadname_main_and_worker_thread
     assert_eq!(e.ok(SYS_PROC_INFO, 5, 0, PROC_SELFSET_THREADNAME as u64, 0, e.va + 128, 64), 0);
     e.vfs.set_proc_active_tid_hint(&e.proc, None);
 
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6204, PROC_PIDTHREADINFO as u64, main_tid, e.va + 256, 128), 128);
-    let mb = e.read_vm(e.va + 256, 128);
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6204, PROC_PIDTHREADINFO as u64, main_tid, e.va + 256, 112), 112);
+    let mb = e.read_vm(e.va + 256, 112);
     assert_eq!(cstr_from(&mb[48..112]), "com.apple.main-thread");
     assert!(rd_u64(&mb, 0) > 0 && rd_u64(&mb, 8) > 0);
     assert_eq!((rd_i32(&mb, 20), rd_i32(&mb, 24)), (POLICY_TIMESHARE_DARWIN, TH_STATE_RUNNING as i32));
     assert_eq!((rd_i32(&mb, 36), rd_i32(&mb, 40), rd_i32(&mb, 44)), (31, 31, 63));
 
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 0, PROC_PIDTHREADID64INFO as u64, w_tid, e.va + 512, 128), 128);
-    assert_eq!(cstr_from(&e.read_vm(e.va + 512, 128)[48..112]), "com.apple.CFNetwork.Loader");
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 0, PROC_PIDTHREADID64INFO as u64, w_tid, e.va + 512, 112), 112);
+    assert_eq!(cstr_from(&e.read_vm(e.va + 512, 112)[48..112]), "com.apple.CFNetwork.Loader");
 }
 
 #[test]
@@ -174,20 +174,19 @@ fn test_p62_05_pthread_setname_np_63byte_truncation_empty_clear_and_comm_fallbac
     let mut e = TestEnv::new(6205, 1);
     *e.proc.comm.lock() = String::from("/System/Library/CoreServices/TahoeAgent");
 
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6205, PROC_PIDTHREADINFO as u64, 0, e.va + 256, 128), 128);
-    assert_eq!(cstr_from(&e.read_vm(e.va + 256, 128)[48..112]), "TahoeAgent");
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6205, PROC_PIDTHREADINFO as u64, 0, e.va + 256, 128), 112);
+    assert_eq!(cstr_from(&e.read_vm(e.va + 256, 112)[48..112]), "TahoeAgent");
 
     e.write_vm(e.va, &[b'X'; 80]);
     assert_eq!(e.ok(SYS_PROC_INFO, 5, 6205, PROC_SELFSET_THREADNAME as u64, 0, e.va, 80), 0);
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6205, PROC_PIDTHREADID64INFO as u64, 0, e.va + 256, 128), 128);
-    let b = e.read_vm(e.va + 256, 128);
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6205, PROC_PIDTHREADID64INFO as u64, 0, e.va + 256, 128), 112);
+    let b = e.read_vm(e.va + 256, 112);
     assert_eq!((cstr_from(&b[48..112]).len(), b[48 + 63]), (63, 0));
-    assert!(b[112..128].iter().all(|&x| x == 0));
 
     e.write_vm(e.va, b"\0");
     assert_eq!(e.ok(SYS_PROC_INFO, 5, 6205, PROC_SELFSET_THREADNAME as u64, 0, e.va, 0), 0);
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6205, PROC_PIDTHREADINFO as u64, 0, e.va + 256, 128), 128);
-    assert_eq!(cstr_from(&e.read_vm(e.va + 256, 128)[48..112]), "");
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6205, PROC_PIDTHREADINFO as u64, 0, e.va + 256, 128), 112);
+    assert_eq!(cstr_from(&e.read_vm(e.va + 256, 112)[48..112]), "");
 }
 
 #[test]
@@ -211,14 +210,18 @@ fn test_p62_07_bsdthread_ctl_set_self_threadname_and_qos_priority_reflection() {
     e.proc.register_thread(w_tid, 0x7000_5000);
     e.write_vm(e.va, b"RenderCompositor\0");
 
+    e.vfs.set_proc_active_tid_hint(&e.proc, Some(w_tid));
+    assert_eq!(e.ok(SYS_PROC_INFO, 5, 0, PROC_SELFSET_THREADNAME as u64, 0, e.va, 64), 0);
+    e.vfs.set_proc_active_tid_hint(&e.proc, None);
+
     e.router.push_active_thread_on_cpu(0, Arc::clone(&e.proc), w_tid);
-    assert_eq!(e.ok(SYS_BSDTHREAD_CTL, BSDTHREAD_CTL_SET_SELF_THREADNAME, e.va, 64, 0, 0, 0), 0);
+    assert_eq!(e.ok(SYS_BSDTHREAD_CTL, BSDTHREAD_CTL_WORKQ_ALLOW_KILL, 1, 0, 0, 0, 0), 0);
     assert_eq!(e.ok(SYS_BSDTHREAD_CTL, BSDTHREAD_CTL_SET_QOS, 0, THREAD_QOS_USER_INTERACTIVE as u64, 0, 0, 0), 0);
     let _ = e.router.pop_active_thread_on_cpu(0);
 
     for flv in [PROC_PIDTHREADID64INFO as u64, 14u64] {
-        assert_eq!(e.ok(SYS_PROC_INFO, 2, 6207, flv, w_tid, e.va + 256, 128), 128);
-        let b = e.read_vm(e.va + 256, 128);
+        assert_eq!(e.ok(SYS_PROC_INFO, 2, 6207, flv, w_tid, e.va + 256, 112), 112);
+        let b = e.read_vm(e.va + 256, 112);
         assert_eq!(cstr_from(&b[48..112]), "RenderCompositor");
         assert_eq!((rd_i32(&b, 36), rd_i32(&b, 40), rd_i32(&b, 44)), (BASEPRI_USER_INTERACTIVE as i32, BASEPRI_USER_INTERACTIVE as i32, 63));
     }
@@ -227,9 +230,9 @@ fn test_p62_07_bsdthread_ctl_set_self_threadname_and_qos_priority_reflection() {
 #[test]
 fn test_p62_08_proc_pidthreadinfo_128b_and_112b_c_abi_clamping_and_unknown_tid_esrch() {
     let mut e = TestEnv::new(6208, 1);
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 0, PROC_PIDTHREADINFO as u64, 0, 0, 0), 128);
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 0, PROC_PIDTHREADINFO as u64, 0, 0, 0), 112);
     assert_eq!(e.ok(SYS_PROC_INFO, 2, 0, PROC_PIDTHREADID64INFO as u64, 0, e.va, 112), 112);
-    assert_eq!(e.err(SYS_PROC_INFO, 2, 6208, PROC_PIDTHREADINFO as u64, 0x9999_9999, e.va, 128), Errno::Esrch.code());
+    assert_eq!(e.err(SYS_PROC_INFO, 2, 6208, PROC_PIDTHREADINFO as u64, 0x9999_9999, e.va, 112), Errno::Esrch.code());
 }
 
 #[test]
@@ -241,11 +244,11 @@ fn test_p62_09_proc_pidthreadpathinfo_10_cwd_and_per_thread_pthread_chdir_vnode(
 
     let main_tid = e.proc.main_tid();
     e.vfs.set_proc_thread_name(6209, main_tid, "MainDirThread").unwrap();
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6209, PROC_PIDTHREADPATHINFO as u64, 0, 0, 0), 1304);
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6209, PROC_PIDTHREADPATHINFO as u64, main_tid, e.va + 0x400, 1304), 1304);
-    let out = e.read_vm(e.va + 0x400, 1304);
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6209, PROC_PIDTHREADPATHINFO as u64, 0, 0, 0), 1288);
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6209, PROC_PIDTHREADPATHINFO as u64, main_tid, e.va + 0x400, 1288), 1288);
+    let out = e.read_vm(e.va + 0x400, 1288);
     assert_eq!(cstr_from(&out[48..112]), "MainDirThread");
-    assert_eq!((rd_i32(&out, 128 + 136), cstr_from(&out[128 + 152..128 + 200])), (VDIR_DARWIN, "/var/tmp"));
+    assert_eq!((rd_i32(&out, 112 + 136), cstr_from(&out[112 + 152..112 + 200])), (VDIR_DARWIN, "/var/tmp"));
 
     e.write_vm(e.va + 64, b"/usr/libexec\0");
     assert_eq!(e.ok(SYS_PTHREAD_CHDIR, e.va + 64, 0, 0, 0, 0, 0), 0);
@@ -276,10 +279,10 @@ fn test_p62_10_proc_pidthreadcounts_33_and_34_perf_level_telemetry_and_monotonic
 #[test]
 fn test_p62_11_proc_pidexitreason_enoent_when_unset_and_esrch_for_unknown_pid() {
     let mut e = TestEnv::new(6211, 1);
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6211, PROC_PIDEXITREASONBASICINFO as u64, 0, 0, 0), 32);
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6211, PROC_PIDEXITREASONINFO as u64, 0, 0, 0), 24);
-    assert_eq!(e.err(SYS_PROC_INFO, 2, 6211, PROC_PIDEXITREASONBASICINFO as u64, 0, e.va, 32), Errno::Enoent.code());
-    assert_eq!(e.err(SYS_PROC_INFO, 2, 999_999, PROC_PIDEXITREASONBASICINFO as u64, 0, e.va, 32), Errno::Esrch.code());
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6211, PROC_PIDEXITREASONBASICINFO as u64, 0, 0, 0), 24);
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6211, PROC_PIDEXITREASONINFO as u64, 0, 0, 0), 32);
+    assert_eq!(e.err(SYS_PROC_INFO, 2, 6211, PROC_PIDEXITREASONBASICINFO as u64, 0, e.va, 24), Errno::Enoent.code());
+    assert_eq!(e.err(SYS_PROC_INFO, 2, 999_999, PROC_PIDEXITREASONBASICINFO as u64, 0, e.va, 24), Errno::Esrch.code());
 
     let _z = BsdProcess::spawn_new_with_ppid(6299, 6211, 0, Arc::clone(&e.vfs), false);
     e.vfs.record_child_exit_for_proc(6299, 6211, 6299, 0, 0);
@@ -300,14 +303,10 @@ fn test_p62_12_terminate_with_payload_520_zombie_exitreasonbasicinfo_32b_and_pac
     drop(victim);
     e.vfs.record_child_exit_for_proc(6250, 6212, 6250, 0, 9);
 
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6250, PROC_PIDEXITREASONBASICINFO as u64, 0, e.va + 256, 32), 32);
-    let b32 = e.read_vm(e.va + 256, 32);
-    assert_eq!((rd_u32(&b32, 0), rd_u64(&b32, 8), rd_u32(&b32, 24)), (OS_REASON_JETSAM, 0xBADC_0FFE, 20));
-    assert_eq!(rd_u64(&b32, 16), OS_REASON_FLAG_FROM_USERSPACE | OS_REASON_FLAG_GENERATE_CRASH_REPORT);
-
     assert_eq!(e.ok(SYS_PROC_INFO, 2, 6250, PROC_PIDEXITREASONBASICINFO as u64, 0, e.va + 320, 24), 24);
     let b24 = e.read_vm(e.va + 320, 24);
     assert_eq!((rd_u32(&b24, 0), rd_u64(&b24, 4), rd_u32(&b24, 20)), (OS_REASON_JETSAM, 0xBADC_0FFE, 20));
+    assert_eq!(rd_u64(&b24, 12), OS_REASON_FLAG_FROM_USERSPACE | OS_REASON_FLAG_GENERATE_CRASH_REPORT);
 }
 
 #[test]
@@ -318,9 +317,10 @@ fn test_p62_13_os_fault_with_payload_529_self_pid_zero_exitreasoninfo_24_and_kcd
 
     let (eri_va, kcd_out_va) = (e.va + 256, e.va + 512);
     e.write_vm(eri_va + 24, &kcd_out_va.to_le_bytes());
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 0, PROC_PIDEXITREASONINFO as u64, 0, eri_va, 32), 24);
-    let hdr = e.read_vm(eri_va, 24);
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 0, PROC_PIDEXITREASONINFO as u64, 0, eri_va, 32), 32);
+    let hdr = e.read_vm(eri_va, 32);
     assert_eq!((rd_u32(&hdr, 0), rd_u64(&hdr, 4), rd_u32(&hdr, 20)), (OS_REASON_DYLD, 4, 41));
+    assert_eq!(rd_u64(&hdr, 24), kcd_out_va);
     assert_eq!(cstr_from(&e.read_vm(kcd_out_va, 48)), "missing symbol _OBJC_CLASS_$_TahoeWidget");
 }
 
@@ -334,15 +334,15 @@ fn test_p62_14_turnstile_blocked_thread_reports_th_state_waiting_and_boosted_cur
     let lock_key = ((6214u64) << 48) | 0x4000;
     register_turnstile_waiter(lock_key, waiter_tid, Some(owner_tid));
 
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6214, PROC_PIDTHREADINFO as u64, waiter_tid, e.va, 128), 128);
-    assert_eq!(rd_i32(&e.read_vm(e.va, 128), 24), TH_STATE_WAITING as i32);
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6214, PROC_PIDTHREADINFO as u64, waiter_tid, e.va, 112), 112);
+    assert_eq!(rd_i32(&e.read_vm(e.va, 112), 24), TH_STATE_WAITING as i32);
 
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6214, PROC_PIDTHREADINFO as u64, owner_tid, e.va + 128, 128), 128);
-    assert_eq!(rd_i32(&e.read_vm(e.va + 128, 128), 36), BASEPRI_USER_INTERACTIVE as i32);
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6214, PROC_PIDTHREADINFO as u64, owner_tid, e.va + 128, 112), 112);
+    assert_eq!(rd_i32(&e.read_vm(e.va + 128, 112), 36), BASEPRI_USER_INTERACTIVE as i32);
 
     let _ = pop_turnstile_waiters_priority_ordered(lock_key, true, None);
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6214, PROC_PIDTHREADINFO as u64, waiter_tid, e.va, 128), 128);
-    assert_eq!(rd_i32(&e.read_vm(e.va, 128), 24), TH_STATE_RUNNING as i32);
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6214, PROC_PIDTHREADINFO as u64, waiter_tid, e.va, 112), 112);
+    assert_eq!(rd_i32(&e.read_vm(e.va, 112), 24), TH_STATE_RUNNING as i32);
 }
 
 #[test]
@@ -359,9 +359,9 @@ fn test_p62_15_proc_info_extended_id_545_multi_thread_list_and_named_threadinfo_
     e.write_vm(USER_RSP_VA + 8, &out_va.to_le_bytes());
     e.write_vm(USER_RSP_VA + 16, &64u64.to_le_bytes());
     assert_eq!(e.ok(SYS_PROC_INFO_EXTENDED_ID, 2, 6215, PROC_PIDLISTTHREADS as u64, PIF_COMPARE_UNIQUEID as u64, uniq, 0), 16);
-    e.write_vm(USER_RSP_VA + 16, &128u64.to_le_bytes());
-    assert_eq!(e.ok(SYS_PROC_INFO_EXTENDED_ID, 2, 6215, PROC_PIDTHREADINFO as u64, PIF_COMPARE_UNIQUEID as u64, uniq, w_tid), 128);
-    assert_eq!(cstr_from(&e.read_vm(out_va, 128)[48..112]), "ExtIdWorker");
+    e.write_vm(USER_RSP_VA + 16, &112u64.to_le_bytes());
+    assert_eq!(e.ok(SYS_PROC_INFO_EXTENDED_ID, 2, 6215, PROC_PIDTHREADINFO as u64, PIF_COMPARE_UNIQUEID as u64, uniq, w_tid), 112);
+    assert_eq!(cstr_from(&e.read_vm(out_va, 112)[48..112]), "ExtIdWorker");
 }
 
 #[test]
@@ -371,6 +371,6 @@ fn test_p62_16_page_boundary_pthread_setname_np_does_not_fault_into_unmapped_nex
     let edge_va = single_page + 4096 - 9;
     e.write_vm(edge_va, b"edge-thr\0");
     assert_eq!(e.ok(SYS_PROC_INFO, 5, 6216, PROC_SELFSET_THREADNAME as u64, 0, edge_va, 64), 0);
-    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6216, PROC_PIDTHREADINFO as u64, 0, e.va, 128), 128);
-    assert_eq!(cstr_from(&e.read_vm(e.va, 128)[48..112]), "edge-thr");
+    assert_eq!(e.ok(SYS_PROC_INFO, 2, 6216, PROC_PIDTHREADINFO as u64, 0, e.va, 112), 112);
+    assert_eq!(cstr_from(&e.read_vm(e.va, 112)[48..112]), "edge-thr");
 }

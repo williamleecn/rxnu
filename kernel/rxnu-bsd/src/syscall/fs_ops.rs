@@ -43,7 +43,7 @@ fn uncollapsed_dirfd_path(proc: &BsdProcess, dirfd: i32, raw: &str) -> BsdResult
     if raw.starts_with('/') {
         return Ok(String::from(raw));
     }
-    let base = if dirfd == AT_FDCWD_DARWIN || dirfd == -100 {
+    let base = if dirfd == AT_FDCWD_DARWIN {
         proc.cwd.lock().clone()
     } else {
         proc.fds.lock().get_fd_path(dirfd)?
@@ -127,7 +127,16 @@ impl XnuSyscallRouter {
                 let cwd = proc.cwd.lock().clone();
                 let path = resolve_ctty_alias(proc, resolve_cwd_path(&cwd, &raw_path)?);
                 let oflags = (frame.arg3_r10 as i32) | crate::vfs::consts::O_CLOEXEC;
-                let (mode, dp_class) = parse_dprotected_mode_and_class(num == SYS_GUARDED_OPEN_DPROTECTED_NP, frame.arg4_r8, 0o644)?;
+                let is_gdp = num == SYS_GUARDED_OPEN_DPROTECTED_NP;
+                if is_gdp && (frame.arg5_r9 & !0x3) != 0 {
+                    return Err(Errno::Einval);
+                }
+                let stack_mode = if is_gdp {
+                    proc.task.vm.lock().read_user_u64(frame.user_rsp.wrapping_add(8)).unwrap_or(0o644)
+                } else {
+                    0o644
+                };
+                let (mode, dp_class) = parse_dprotected_mode_and_class(is_gdp, frame.arg4_r8, stack_mode)?;
                 let existed = (oflags & O_CREAT) == 0
                     || proc.vfs.stat_path_ex(&path, (oflags & (O_NOFOLLOW | O_SYMLINK)) == 0).is_ok();
                 let fd = proc.fds.lock().open_guarded_with_mode(&path, oflags, mode, proc.current_umask(), guard_id, frame.arg2_rdx as u32)?;

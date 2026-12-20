@@ -208,6 +208,7 @@ impl IokitMigServer {
     }
 
     /// `MIG 4006`: `processor_set_threads(pset, out thread_list)` (root-only)
+    #[allow(dead_code)]
     pub(crate) fn srv_4006_processor_set_threads(
         &self,
         caller: &MachTaskContext,

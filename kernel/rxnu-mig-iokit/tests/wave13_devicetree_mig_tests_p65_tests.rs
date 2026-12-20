@@ -140,7 +140,7 @@ fn test_wave13_mig_2841_child_entry_2842_2883_match_table_and_2854_partition_id_
         2909,
     )
     .unwrap();
-    let efi_child_port = parse_single_port_complex_reply(
+    let efi_child_iter = parse_single_port_complex_reply(
         &srv.handle_request_packet(
             &task,
             &build_cstr_req(
@@ -150,7 +150,12 @@ fn test_wave13_mig_2841_child_entry_2842_2883_match_table_and_2854_partition_id_
                 "IODeviceTree",
             ),
         ),
-        2941,
+        2913,
+    )
+    .unwrap();
+    let efi_child_port = parse_single_port_complex_reply(
+        &srv.handle_request_packet(&task, &build_req_simple_no_args(2802, efi_child_iter, reply_port)),
+        2902,
     )
     .unwrap();
     let efi_child_name = parse_mig_cstr_reply(
@@ -159,8 +164,8 @@ fn test_wave13_mig_2841_child_entry_2842_2883_match_table_and_2854_partition_id_
     );
     assert_eq!(efi_child_name, "platform");
 
-    // `MIG 2841` on `platform_expert_entry` in `"IODeviceTree"` returns first child, and leaf returns `IoNotFound`
-    let pe_child = parse_single_port_complex_reply(
+    // `MIG 2813` + `2802` on `platform_expert_entry` returns first child, and leaf iterator yields NULL
+    let pe_child_iter = parse_single_port_complex_reply(
         &srv.handle_request_packet(
             &task,
             &build_cstr_req(
@@ -170,26 +175,37 @@ fn test_wave13_mig_2841_child_entry_2842_2883_match_table_and_2854_partition_id_
                 "IODeviceTree",
             ),
         ),
-        2941,
+        2913,
+    )
+    .unwrap();
+    let pe_child = parse_single_port_complex_reply(
+        &srv.handle_request_packet(&task, &build_req_simple_no_args(2802, pe_child_iter, reply_port)),
+        2902,
     )
     .unwrap();
     assert_ne!(pe_child, PortName::NULL);
 
-    let leaf_child_rep = srv.handle_request_packet(
-        &task,
-        &build_cstr_req(
-            MIG_IOKIT_REGISTRY_ENTRY_GET_CHILD_ENTRY,
-            efi_child_port,
-            reply_port,
-            "IODeviceTree",
+    let leaf_iter = parse_single_port_complex_reply(
+        &srv.handle_request_packet(
+            &task,
+            &build_cstr_req(
+                MIG_IOKIT_REGISTRY_ENTRY_GET_CHILD_ENTRY,
+                efi_child_port,
+                reply_port,
+                "IODeviceTree",
+            ),
         ),
-    );
-    assert_eq!(
-        i32::from_le_bytes(leaf_child_rep[32..36].try_into().unwrap()),
-        KernReturn::IoNotFound.code()
-    );
+        2913,
+    )
+    .unwrap();
+    let leaf_next = parse_single_port_complex_reply(
+        &srv.handle_request_packet(&task, &build_req_simple_no_args(2802, leaf_iter, reply_port)),
+        2902,
+    )
+    .unwrap();
+    assert_eq!(leaf_next, PortName::NULL);
 
-    // 3. `MIG 2842` (`io_service_match_property_table` XML) & `MIG 2883` (`_ool`)
+    // 3. `MIG 2844` (`io_service_match_property_table` XML) & `MIG 2858` (`_ool`)
     let xml_yes = "<dict><key>IOProviderClass</key><string>IOMedia</string><key>BSD Name</key><string>disk3s1</string></dict>";
     let xml_no = "<dict><key>IOProviderClass</key><string>IOFramebuffer</string></dict>";
     assert_eq!(
@@ -198,7 +214,7 @@ fn test_wave13_mig_2841_child_entry_2842_2883_match_table_and_2854_partition_id_
                 &task,
                 &build_cstr_req(MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE, vol_port, reply_port, xml_yes)
             ),
-            2942
+            2944
         ),
         1
     );
@@ -208,7 +224,7 @@ fn test_wave13_mig_2841_child_entry_2842_2883_match_table_and_2854_partition_id_
                 &task,
                 &build_cstr_req(MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE, vol_port, reply_port, xml_no)
             ),
-            2942
+            2944
         ),
         0
     );
@@ -247,7 +263,7 @@ fn test_wave13_mig_2841_child_entry_2842_2883_match_table_and_2854_partition_id_
     finalize_mach_msg_size(&mut req_2883);
 
     let rep_2883 = srv.handle_request_packet(&task, &req_2883);
-    assert_eq!(MachMsgHeaderWire::decode(&rep_2883).unwrap().msgh_id, 2983);
+    assert_eq!(MachMsgHeaderWire::decode(&rep_2883).unwrap().msgh_id, 2958);
     assert_eq!(i32::from_le_bytes(rep_2883[32..36].try_into().unwrap()), 0);
     assert_eq!(i32::from_le_bytes(rep_2883[36..40].try_into().unwrap()), 0);
     assert_eq!(u32::from_le_bytes(rep_2883[40..44].try_into().unwrap()), 1);

@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_mach::{IpcPort, KernReturn, KernelObject};
+use rxnu_mach::{IpcPort, KernelObject, PortName};
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_osserialize::{OsValue, PropMap, encode_binary};
 
@@ -57,11 +57,11 @@ fn test_mig_2815_2817_2820_2840_2821_2828_and_pack4_2863_2864_2867_2871() {
         (tp, rp, np, fp, ap, dp, rtp)
     };
 
-    // 1. MIG 2815 (`io_service_open` legacy open) -> 40B complex reply
+    // 1. MIG 2862 (`io_service_open_extended`) -> 44B complex reply
     let req_2815 = build_req_2815_service_open(fb_svc_port, task_port, reply_port, 0);
     let rep_2815 = srv.handle_request_packet(&task, &req_2815);
-    assert_eq!(rep_2815.len(), 40);
-    let fb_conn = parse_single_port_complex_reply(&rep_2815, 2915).unwrap();
+    assert_eq!(rep_2815.len(), 52);
+    let fb_conn = parse_single_port_complex_reply(&rep_2815, 2962).unwrap();
 
     // Open Accelerator UserClient via MIG 2862
     let req_2862 = build_req_2862_service_open(accel_svc_port, task_port, reply_port, 0);
@@ -93,10 +93,13 @@ fn test_mig_2815_2817_2820_2840_2821_2828_and_pack4_2863_2864_2867_2871() {
         &[String::from("IGAccelSharedUserClient")]
     );
 
-    // 4. MIG 2840 (`io_registry_entry_get_parent_entry`) walks `AppleDisplay -> IODisplayConnect -> FB`
-    let req_2840_a = build_req_2840_get_parent_entry(disp_port, reply_port, "IOService");
-    let rep_2840_a = srv.handle_request_packet(&task, &req_2840_a);
-    let parent1 = parse_single_port_complex_reply(&rep_2840_a, 2940).unwrap();
+    // 4. MIG 2814 (`io_registry_entry_get_parent_iterator`) + 2802 (`io_iterator_next`) walks `AppleDisplay -> IODisplayConnect -> FB`
+    let req_2814_a = build_req_2840_get_parent_entry(disp_port, reply_port, "IOService");
+    let p1_iter = parse_single_port_complex_reply(&srv.handle_request_packet(&task, &req_2814_a), 2914).unwrap();
+    let parent1 = parse_single_port_complex_reply(
+        &srv.handle_request_packet(&task, &build_req_simple_no_args(2802, p1_iter, reply_port)),
+        2902,
+    ).unwrap();
     let p1_id = parse_2871_entry_id_reply(&srv.handle_request_packet(
         &task,
         &build_req_simple_no_args(MIG_IOKIT_REGISTRY_ENTRY_GET_ID, parent1, reply_port),
@@ -104,10 +107,12 @@ fn test_mig_2815_2817_2820_2840_2821_2828_and_pack4_2863_2864_2867_2871() {
     .unwrap();
     assert_eq!(p1_id, conn_node.entry_id());
 
-    let req_2840_b = build_req_2840_get_parent_entry(parent1, reply_port, "IOService");
-    let parent2 =
-        parse_single_port_complex_reply(&srv.handle_request_packet(&task, &req_2840_b), 2940)
-            .unwrap();
+    let req_2814_b = build_req_2840_get_parent_entry(parent1, reply_port, "IOService");
+    let p2_iter = parse_single_port_complex_reply(&srv.handle_request_packet(&task, &req_2814_b), 2914).unwrap();
+    let parent2 = parse_single_port_complex_reply(
+        &srv.handle_request_packet(&task, &build_req_simple_no_args(2802, p2_iter, reply_port)),
+        2902,
+    ).unwrap();
     let p2_id = parse_2871_entry_id_reply(&srv.handle_request_packet(
         &task,
         &build_req_simple_no_args(MIG_IOKIT_REGISTRY_ENTRY_GET_ID, parent2, reply_port),
@@ -115,13 +120,16 @@ fn test_mig_2815_2817_2820_2840_2821_2828_and_pack4_2863_2864_2867_2871() {
     .unwrap();
     assert_eq!(p2_id, fb.entry_id());
 
-    // Root has no parent -> MIG 2840 returns `KernReturn::IoNotFound`
-    let req_2840_root = build_req_2840_get_parent_entry(root_port, reply_port, "IOService");
-    let rep_2840_root = srv.handle_request_packet(&task, &req_2840_root);
-    assert_eq!(
-        i32::from_le_bytes(rep_2840_root[32..36].try_into().unwrap()),
-        KernReturn::IoNotFound.code()
-    );
+    // Root has no parent -> MIG 2814 + 2802 returns NULL port
+    let root_iter = parse_single_port_complex_reply(
+        &srv.handle_request_packet(&task, &build_req_2840_get_parent_entry(root_port, reply_port, "IOService")),
+        2914,
+    ).unwrap();
+    let root_parent = parse_single_port_complex_reply(
+        &srv.handle_request_packet(&task, &build_req_simple_no_args(2802, root_iter, reply_port)),
+        2902,
+    ).unwrap();
+    assert_eq!(root_parent, PortName::NULL);
 
     // 5. MIG 2821 (`io_connect_set_properties`) & MIG 2828 (`io_registry_entry_set_properties`) on UserClient
     let mut props1 = PropMap::new();

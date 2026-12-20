@@ -22,20 +22,21 @@ impl RamFs {
         let er = self.resolve_exit_reason_for_pid(target_pid).ok_or(Errno::Enoent)?;
         let eff_bufsize = raw_bufsize.min(131_072);
         if eff_bufsize == 0 { return Ok(0); }
+        let mut saved_kcd_va = 0u64;
         if flavor == PROC_PIDEXITREASONINFO && eff_bufsize >= SIZEOF_PROC_EXITREASONINFO_WITH_KCDBUF {
             let kcd_res = proc.task.vm.lock().read_user_bytes(buf_va + 24, 8);
-        if let Ok(kcd_ptr_bytes) = kcd_res {
-                let kcd_va = u64::from_le_bytes(kcd_ptr_bytes.try_into().unwrap());
-                if kcd_va != 0 && !er.reason_text.is_empty() && er.reason_buf_size > 0 {
+            if let Ok(kcd_ptr_bytes) = kcd_res {
+                saved_kcd_va = u64::from_le_bytes(kcd_ptr_bytes.try_into().unwrap());
+                if saved_kcd_va != 0 && !er.reason_text.is_empty() && er.reason_buf_size > 0 {
                     let mut kbuf = vec![0u8; (er.reason_buf_size as usize).min(1024)];
                     let tb = er.reason_text.as_bytes();
                     let n = tb.len().min(kbuf.len().saturating_sub(1));
                     kbuf[..n].copy_from_slice(&tb[..n]);
-                    let _ = proc.task.vm.lock().write_user_bytes(kcd_va, &kbuf);
+                    let _ = proc.task.vm.lock().write_user_bytes(saved_kcd_va, &kbuf);
                 }
             }
         }
-        let (bytes, ret) = Self::encode_exitreason_bytes(flavor, &er, eff_bufsize);
+        let (bytes, ret) = Self::encode_exitreason_bytes(flavor, &er, eff_bufsize, saved_kcd_va);
         if !bytes.is_empty() {
             proc.task.vm.lock().write_user_bytes(buf_va, &bytes).map_err(Errno::from_kern_return)?;
         }
@@ -111,10 +112,15 @@ impl RamFs {
             }
             PROC_PIDTHREADSCHEDINFO => {
                 if buffersize == 0 {
-                    return Some(Ok((Vec::new(), 8)));
+                    return Some(Ok((Vec::new(), 64)));
                 }
-                let out = 0u64.to_le_bytes();
-                let take = 8.min(buffersize);
+                let rec = meta.thread_telemetry_snapshot(pid, arg)?;
+                let snap = thread_priority_snapshot(rec.tid);
+                let mut out = [0u8; 64];
+                out[0..4].copy_from_slice(&(snap.base_prio as i32).to_le_bytes());
+                out[4..8].copy_from_slice(&(snap.effective_prio() as i32).to_le_bytes());
+                out[8..12].copy_from_slice(&rec.max_priority.to_le_bytes());
+                let take = 64.min(buffersize);
                 Some(Ok((out[..take].to_vec(), take as i64)))
             }
             PROC_PIDTHREADCOUNTS => {
@@ -152,7 +158,7 @@ impl RamFs {
                 let Some(er) = self.resolve_exit_reason_for_pid(pid) else {
                     return Some(Err(Errno::Enoent));
                 };
-                Some(Ok(Self::encode_exitreason_bytes(flavor, &er, buffersize)))
+                Some(Ok(Self::encode_exitreason_bytes(flavor, &er, buffersize, 0)))
             }
             _ => None,
         }

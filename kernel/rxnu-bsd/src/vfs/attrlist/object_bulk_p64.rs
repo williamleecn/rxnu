@@ -147,13 +147,23 @@ impl RamFs {
                         }
                         off = off.saturating_add(4);
                     }
+                    let euid = proc.euid.load(Ordering::Acquire);
+                    let cur_flags = self.get_path_bsd_flags(norm_path, follow);
+                    let is_imm = (cur_flags & (crate::vfs::consts::UF_IMMUTABLE_DARWIN | crate::vfs::consts::SF_IMMUTABLE_DARWIN)) != 0;
+                    let (cur_u, _) = self.get_path_owner(norm_path, follow).unwrap_or((0, 0));
                     if set_uid.is_some() || set_gid.is_some() {
-                        let _ = self.set_path_owner(norm_path, set_uid, set_gid, follow);
+                        if is_imm || (euid != 0 && (cur_u != euid || set_uid.map_or(false, |u| u != euid))) {
+                            return Err(Errno::Eperm);
+                        }
+                        self.set_path_owner(norm_path, set_uid, set_gid, follow)?;
                     }
                     if (cmn & ATTR_CMN_ACCESSMASK) != 0 {
                         if off + 4 <= buf.len() {
+                            if is_imm || (euid != 0 && cur_u != euid) {
+                                return Err(Errno::Eperm);
+                            }
                             let m = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as u16;
-                            let _ = self.chmod_path(norm_path, m, follow);
+                            self.chmod_path(norm_path, m, follow)?;
                             if (st_before.mode & 0o170000) == 0o040000 {
                                 let _ = self.set_dir_mode_override(norm_path, m, follow);
                             }
@@ -163,6 +173,9 @@ impl RamFs {
                     if (cmn & ATTR_CMN_FLAGS) != 0 {
                         if off + 4 <= buf.len() {
                             let fl = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+                            if euid != 0 && (cur_u != euid || ((cur_flags ^ fl) & crate::vfs::consts::SF_SETTABLE_DARWIN) != 0) {
+                                return Err(Errno::Eperm);
+                            }
                             self.set_path_bsd_flags(norm_path, fl, follow)?;
                         }
                         off = off.saturating_add(4);

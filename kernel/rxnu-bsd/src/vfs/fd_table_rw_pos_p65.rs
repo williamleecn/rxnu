@@ -45,6 +45,12 @@ impl FdTable {
                 cache_id,
                 mode,
             } => {
+                let bflags = self.vfs.get_path_bsd_flags(path, false);
+                if (bflags & (UF_IMMUTABLE_DARWIN | SF_IMMUTABLE_DARWIN)) != 0
+                    || ((bflags & (UF_APPEND_DARWIN | SF_APPEND_DARWIN)) != 0 && (entry.file.flags() & O_APPEND) == 0)
+                {
+                    return Err(Errno::Eperm);
+                }
                 let end = offset.saturating_add(src.len());
                 if end > MAX_RAMFS_FILE_BYTES {
                     return Err(Errno::Efbig);

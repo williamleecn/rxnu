@@ -263,31 +263,29 @@ impl RamFs {
         })
     }
 
-    fn encode_exitreason_bytes(flavor: i32, er: &ProcExitReasonEntry, buffersize: usize) -> (Vec<u8>, i64) {
+    fn encode_exitreason_bytes(
+        flavor: i32,
+        er: &ProcExitReasonEntry,
+        buffersize: usize,
+        saved_kcd_va: u64,
+    ) -> (Vec<u8>, i64) {
         if flavor == PROC_PIDEXITREASONINFO {
             let mut hdr = [0u8; SIZEOF_PROC_EXITREASONINFO];
             hdr[0..4].copy_from_slice(&er.namespace.to_le_bytes());
             hdr[4..12].copy_from_slice(&er.code.to_le_bytes());
             hdr[12..20].copy_from_slice(&er.flags.to_le_bytes());
             hdr[20..24].copy_from_slice(&er.reason_buf_size.to_le_bytes());
+            hdr[24..32].copy_from_slice(&saved_kcd_va.to_le_bytes());
             let take = hdr.len().min(buffersize);
             return (hdr[..take].to_vec(), take as i64);
         }
-        if buffersize == SIZEOF_PROC_EXITREASONBASICINFO_PACKED {
-            let mut packed = [0u8; SIZEOF_PROC_EXITREASONBASICINFO_PACKED];
-            packed[0..4].copy_from_slice(&er.namespace.to_le_bytes());
-            packed[4..12].copy_from_slice(&er.code.to_le_bytes());
-            packed[12..20].copy_from_slice(&er.flags.to_le_bytes());
-            packed[20..24].copy_from_slice(&er.reason_buf_size.to_le_bytes());
-            return (packed.to_vec(), SIZEOF_PROC_EXITREASONBASICINFO_PACKED as i64);
-        }
-        let mut out = [0u8; SIZEOF_PROC_EXITREASONBASICINFO];
-        out[0..4].copy_from_slice(&er.namespace.to_le_bytes());
-        out[8..16].copy_from_slice(&er.code.to_le_bytes());
-        out[16..24].copy_from_slice(&er.flags.to_le_bytes());
-        out[24..28].copy_from_slice(&er.reason_buf_size.to_le_bytes());
-        let take = out.len().min(buffersize);
-        (out[..take].to_vec(), take as i64)
+        let mut packed = [0u8; SIZEOF_PROC_EXITREASONBASICINFO];
+        packed[0..4].copy_from_slice(&er.namespace.to_le_bytes());
+        packed[4..12].copy_from_slice(&er.code.to_le_bytes());
+        packed[12..20].copy_from_slice(&er.flags.to_le_bytes());
+        packed[20..24].copy_from_slice(&er.reason_buf_size.to_le_bytes());
+        let take = packed.len().min(buffersize);
+        (packed[..take].to_vec(), take as i64)
     }
 
 }

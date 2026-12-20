@@ -129,7 +129,9 @@ impl IokitMigServer {
             MIG_IOKIT_ITERATOR_NEXT => self.srv_2802_iterator_next(task, &req_hdr),
             MIG_IOKIT_ITERATOR_RESET => self.srv_2803_iterator_reset(task, &req_hdr),
             MIG_IOKIT_GET_MATCHING_SERVICES => self.srv_2804_matching_xml(task, &req_hdr, body),
-            MIG_IOKIT_SERVICE_OPEN => self.srv_2815_service_open(task, &req_hdr, body),
+            MIG_IOKIT_CONNECT_MAP_SHARED_MEMORY => {
+                self.srv_2863_map_memory_into_task(task, &req_hdr, body)
+            }
             MIG_IOKIT_REGISTRY_ENTRY_GET_CHILD_ITERATOR => (|| {
                 let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
                 let KernelObject::IoService(ref k_svc) = *port.kobject() else {
@@ -160,17 +162,24 @@ impl IokitMigServer {
             MIG_IOKIT_SERVICE_CLOSE => self.srv_2816_service_close(task, &req_hdr),
             MIG_IOKIT_CONNECT_GET_SERVICE => self.srv_2817_connect_get_service(task, &req_hdr),
             MIG_IOKIT_CONNECT_ADD_CLIENT => self.srv_2820_connect_add_client(task, &req_hdr, body),
-            MIG_IOKIT_REGISTRY_ENTRY_GET_PARENT_ENTRY => {
-                self.srv_2840_get_parent_entry(task, &req_hdr, body)
+            MIG_IOKIT_CATALOG_MODULE_LOADED | MIG_IOKIT_CATALOG_RESET => {
+                Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success))
             }
-            MIG_IOKIT_REGISTRY_ENTRY_GET_CHILD_ENTRY => {
-                self.srv_2841_get_child_entry(task, &req_hdr, body)
-            }
-            MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE
-            | MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_XNU25 => {
+            MIG_IOKIT_SERVICE_REQUEST_PROBE => (|| {
+                let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                if !matches!(*port.kobject(), KernelObject::IoService(_)) {
+                    Err(KernReturn::InvalidRight)
+                } else {
+                    Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success))
+                }
+            })(),
+            MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE => {
                 self.srv_2842_match_property_table(task, &req_hdr, body)
             }
             MIG_IOKIT_GET_MATCHING_SERVICES_OOL => self.srv_2857_matching_ool(task, &req_hdr, body),
+            MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_OOL => {
+                self.srv_2883_match_property_table_ool(task, &req_hdr, body)
+            }
             MIG_IOKIT_SERVICE_OPEN_EXTENDED => self.srv_2862_service_open(task, &req_hdr, body),
             MIG_IOKIT_CONNECT_MAP_MEMORY_INTO_TASK => {
                 self.srv_2863_map_memory_into_task(task, &req_hdr, body)
@@ -192,13 +201,8 @@ impl IokitMigServer {
             MIG_IOKIT_REGISTRY_ENTRY_GET_PROPERTIES_BIN => {
                 self.srv_2878_get_properties_bin(task, &req_hdr)
             }
-            MIG_IOKIT_GET_MATCHING_SERVICES_BIN
-            | MIG_IOKIT_GET_MATCHING_SERVICES_BIN_XNU25 => {
+            MIG_IOKIT_GET_MATCHING_SERVICES_BIN => {
                 self.srv_2881_matching_bin(task, &req_hdr, body)
-            }
-            MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_OOL
-            | MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_OOL_XNU25 => {
-                self.srv_2883_match_property_table_ool(task, &req_hdr, body)
             }
             _ => {
                 if let Some(reg_res) = self.try_handle_registry_mig(task, &req_hdr, body) {
