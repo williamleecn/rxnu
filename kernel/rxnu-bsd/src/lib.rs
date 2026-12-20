@@ -35,6 +35,7 @@ pub mod errno;
 pub mod eventlink;
 pub mod eventlink_consts;
 pub mod evfilt_proc_lifecycle;
+pub mod fd_dup_close_range_p74;
 pub mod fdinfo_ext;
 pub mod fdinfo_ext_consts;
 pub mod fh_mac_mount;

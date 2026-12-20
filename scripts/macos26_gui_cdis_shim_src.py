@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freestanding ObjC Runtime Shim (`libcdis20_23_shim.dylib`, `g_rxnu_mode` `1..33`) & X.509 DER Fixtures.
+"""Freestanding ObjC Runtime Shim (`libcdis20_23_shim.dylib`, `g_rxnu_mode` `1..35`) & X.509 DER Fixtures.
 
 Modularized under `< 400` lines (`Phase LXV` / `M323`), supporting:
   - `g_rxnu_mode = 1..13`: Stages 20..33 (`Boot Recovery Assistant.app` .. `AppSSOAgent.app`)
@@ -12,6 +12,7 @@ Modularized under `< 400` lines (`Phase LXV` / `M323`), supporting:
   - `g_rxnu_mode = 28..29`: `check_afp.app` / `Python.app` (`dlopen` AppKit + `atexit`, Stages 48..49)
   - `g_rxnu_mode = 30..31`: `InstallAssistant` / `InstallAssistant_springboard` (Stages 50..51)
   - `g_rxnu_mode = 32..33`: `NetAuthSysAgent` / `VoiceOver` (`dlopen` AppKit + `atexit`, Stages 52..53)
+  - `g_rxnu_mode = 34..35`: `KIM_Extension` / `VIM_Extension` (`dlopen` AppKit + `atexit`, Stages 54..55)
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from macos26_gui_p70_shim_src import P70_SHIM_GLOBALS_C_LINES, P70_SHIM_HELPERS_
 from macos26_gui_p71_shim_src import P71_SHIM_GLOBALS_C_LINES, P71_SHIM_HELPERS_C_LINES, P71_SHIM_INIT_C_LINES  # noqa: E402
 from macos26_gui_p72_shim_src import P72_SHIM_GLOBALS_C_LINES, P72_SHIM_HELPERS_C_LINES, P72_SHIM_INIT_C_LINES  # noqa: E402
 from macos26_gui_p73_shim_src import P73_SHIM_GLOBALS_C_LINES, P73_SHIM_HELPERS_C_LINES, P73_SHIM_INIT_C_LINES  # noqa: E402
+from macos26_gui_p74_shim_src import P74_SHIM_GLOBALS_C_LINES, P74_SHIM_HELPERS_C_LINES, P74_SHIM_INIT_C_LINES  # noqa: E402
 
 EAPTLSTRUST_SERVER_CN = "rxnu-tahoe-radius.local"
 EAPTLSTRUST_CALLER_LABEL = "Verify Certificate — RXNU Tahoe 802.1X Enterprise TLS (en0)"
@@ -87,7 +89,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "static IMP g_orig_send_event = (IMP)0, g_orig_finish_launching = (IMP)0, g_orig_axva_did_finish = (IMP)0;",
     "static int g_rxnu_mode = 0; static volatile int g_fmm_shown = 0, g_sla_shown = 0, g_ax_methods_called = 0;",
     "static id g_sla_ctl = (id)0, g_sla_win = (id)0, g_wifi_dlg = (id)0, g_wifi_win = (id)0, g_ax_agent = (id)0, g_ax_win = (id)0;",
-    *P61_SHIM_GLOBALS_C_LINES, *P62_SHIM_GLOBALS_C_LINES, *P63_SHIM_GLOBALS_C_LINES, *P64_SHIM_GLOBALS_C_LINES, *P65_SHIM_GLOBALS_C_LINES, *P66_SHIM_GLOBALS_C_LINES, *P67_SHIM_GLOBALS_C_LINES, *P68_SHIM_GLOBALS_C_LINES, *P69_SHIM_GLOBALS_C_LINES, *P70_SHIM_GLOBALS_C_LINES, *P71_SHIM_GLOBALS_C_LINES, *P72_SHIM_GLOBALS_C_LINES, *P73_SHIM_GLOBALS_C_LINES,
+    *P61_SHIM_GLOBALS_C_LINES, *P62_SHIM_GLOBALS_C_LINES, *P63_SHIM_GLOBALS_C_LINES, *P64_SHIM_GLOBALS_C_LINES, *P65_SHIM_GLOBALS_C_LINES, *P66_SHIM_GLOBALS_C_LINES, *P67_SHIM_GLOBALS_C_LINES, *P68_SHIM_GLOBALS_C_LINES, *P69_SHIM_GLOBALS_C_LINES, *P70_SHIM_GLOBALS_C_LINES, *P71_SHIM_GLOBALS_C_LINES, *P72_SHIM_GLOBALS_C_LINES, *P73_SHIM_GLOBALS_C_LINES, *P74_SHIM_GLOBALS_C_LINES,
     'static id rxnu_nsstr(const char *s){Class c=objc_getClass("NSString");'
     'return (c&&s)?((id(*)(id,SEL,const char*))objc_msgSend)((id)c,sel_registerName("stringWithUTF8String:"),s):(id)0;}',
     'static id rxnu_new_dict(void){Class c=objc_getClass("NSMutableDictionary");'
@@ -105,7 +107,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "struct objc_super sup={s,sup_cls};return ((id(*)(struct objc_super*,SEL))objc_msgSendSuper)(&sup,c);}",
     "static void rxnu_exit0_action(id s, SEL c){(void)s;(void)c;_exit(0);}",
     "static void rxnu_quit_clean(id app) __attribute__((noreturn));",
-    "static void rxnu_quit_clean(id app){if(app&&g_rxnu_mode>=4&&g_rxnu_mode<=33){"
+    "static void rxnu_quit_clean(id app){if(app&&g_rxnu_mode>=4&&g_rxnu_mode<=35){"
     'SEL st=sel_registerName("terminate:");'
     "if(class_respondsToSelector(object_getClass(app),st))((void(*)(id,SEL,id))objc_msgSend)(app,st,(id)0);}_exit(0);}",
     "static void rxnu_app_send_event(id self, SEL _cmd, id ev){if(ev){"
@@ -174,7 +176,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     '(wa,sel_registerName("initWithContentRect:styleMask:backing:defer:"),wr,15UL,2UL,(signed char)0);'
     'if(win)((void(*)(id,SEL,signed char))objc_msgSend)(win,sel_registerName("setReleasedWhenClosed:"),(signed char)0);'
     "return win;}",
-    *P59_P60_SHIM_HELPERS_C_LINES, *P61_SHIM_HELPERS_C_LINES, *P62_SHIM_HELPERS_C_LINES, *P63_SHIM_HELPERS_C_LINES, *P64_SHIM_HELPERS_C_LINES, *P65_SHIM_HELPERS_C_LINES, *P66_SHIM_HELPERS_C_LINES, *P67_SHIM_HELPERS_C_LINES, *P68_SHIM_HELPERS_C_LINES, *P69_SHIM_HELPERS_C_LINES, *P70_SHIM_HELPERS_C_LINES, *P71_SHIM_HELPERS_C_LINES, *P72_SHIM_HELPERS_C_LINES, *P73_SHIM_HELPERS_C_LINES,
+    *P59_P60_SHIM_HELPERS_C_LINES, *P61_SHIM_HELPERS_C_LINES, *P62_SHIM_HELPERS_C_LINES, *P63_SHIM_HELPERS_C_LINES, *P64_SHIM_HELPERS_C_LINES, *P65_SHIM_HELPERS_C_LINES, *P66_SHIM_HELPERS_C_LINES, *P67_SHIM_HELPERS_C_LINES, *P68_SHIM_HELPERS_C_LINES, *P69_SHIM_HELPERS_C_LINES, *P70_SHIM_HELPERS_C_LINES, *P71_SHIM_HELPERS_C_LINES, *P72_SHIM_HELPERS_C_LINES, *P73_SHIM_HELPERS_C_LINES, *P74_SHIM_HELPERS_C_LINES,
     "static void rxnu_present_for_mode(id app){"
     "if(g_rxnu_mode==5)rxnu_present_diskimages_sla(app);"
     "else if(g_rxnu_mode==6)rxnu_present_wifi_agent(app);"
@@ -202,7 +204,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==28)rxnu_present_check_afp(app,(id)0);"
     "else if(g_rxnu_mode==29)rxnu_present_python3_app(app,(id)0);"
     "else if(g_rxnu_mode==30)rxnu_present_install_assistant(app,(id)0);"
-    "else if(g_rxnu_mode==31)rxnu_present_install_assistant_sb(app,(id)0);else if(g_rxnu_mode==32)rxnu_present_netauth_sys_agent(app,(id)0);else if(g_rxnu_mode==33)rxnu_present_voiceover_main(app,(id)0);}",
+    "else if(g_rxnu_mode==31)rxnu_present_install_assistant_sb(app,(id)0);else if(g_rxnu_mode==32)rxnu_present_netauth_sys_agent(app,(id)0);else if(g_rxnu_mode==33)rxnu_present_voiceover_main(app,(id)0);else if(g_rxnu_mode==34)rxnu_present_kim_extension(app,(id)0);else if(g_rxnu_mode==35)rxnu_present_vim_extension(app,(id)0);}",
     "static void rxnu_on_did_finish(id self, SEL _cmd, id note){(void)_cmd;(void)note;rxnu_present_for_mode(self);}",
     "static void rxnu_app_finish_launching(id self, SEL _cmd){if(g_rxnu_mode>=30){g_rxnu_loop_entered=1;rxnu_p72_scrub_app_instance(self);}rxnu_activate_app(self);"
     'if(g_rxnu_mode>=5){Class nc_c=objc_getClass("NSNotificationCenter");if(nc_c){'
@@ -250,6 +252,8 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(g_rxnu_mode==31&&(!g_iasb_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_install_assistant_sb(app,(id)0);"
     "else if(g_rxnu_mode==32&&(!g_nasa_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_netauth_sys_agent(app,(id)0);"
     "else if(g_rxnu_mode==33&&(!g_vom_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_voiceover_main(app,(id)0);"
+    "else if(g_rxnu_mode==34&&(!g_kim54_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_kim_extension(app,(id)0);"
+    "else if(g_rxnu_mode==35&&(!g_vim55_win||rxnu_vis_titled_area(app)<120000.0))rxnu_present_vim_extension(app,(id)0);"
     'if(g_rxnu_mode>=28)rxnu_set_arrow_cursor();if(g_rxnu_mode>=28&&(g_rxnu_mode<30||tick>=2)&&!g_rxnu_loop_entered){SEL sir=sel_registerName("isRunning");'
     'if(class_respondsToSelector(object_getClass(app),sir)&&!((signed char(*)(id,SEL))objc_msgSend)(app,sir)){'
     'g_rxnu_loop_entered=1;rxnu_promote_foreground_psn();rxnu_activate_app(app);'
@@ -284,6 +288,8 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     "else if(!mw&&g_rxnu_mode==31&&g_iasb_win)mw=g_iasb_win;"
     "else if(!mw&&g_rxnu_mode==32&&g_nasa_win)mw=g_nasa_win;"
     "else if(!mw&&g_rxnu_mode==33&&g_vom_win)mw=g_vom_win;"
+    "else if(!mw&&g_rxnu_mode==34&&g_kim54_win)mw=g_kim54_win;"
+    "else if(!mw&&g_rxnu_mode==35&&g_vim55_win)mw=g_vim55_win;"
     'if(!mw){id ws=((id(*)(id,SEL))objc_msgSend)(app,sel_registerName("windows"));'
     'if(ws&&((unsigned long(*)(id,SEL))objc_msgSend)(ws,sel_registerName("count"))>0)'
     'mw=((id(*)(id,SEL,unsigned long))objc_msgSend)(ws,sel_registerName("objectAtIndex:"),0UL);}'
@@ -323,7 +329,9 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     'else if(strcmp(pn,"InstallAssistant")==0){g_rxnu_mode=30;(void)dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",1);}'
     'else if(strcmp(pn,"InstallAssistant_springboard")==0){g_rxnu_mode=31;(void)dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",1);}'
     'else if(strcmp(pn,"NetAuthSysAgent")==0){g_rxnu_mode=32;(void)dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",1);}'
-    'else if(strcmp(pn,"VoiceOver")==0){g_rxnu_mode=33;(void)dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",1);}else return;'
+    'else if(strcmp(pn,"VoiceOver")==0){g_rxnu_mode=33;(void)dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",1);}'
+    'else if(strcmp(pn,"KIM_Extension")==0){g_rxnu_mode=34;(void)dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",1);}'
+    'else if(strcmp(pn,"VIM_Extension")==0){g_rxnu_mode=35;(void)dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",1);}else return;'
     'Class ac=objc_getClass("NSApplication"),ims=(g_rxnu_mode==9)?objc_getClass("IMSwitcherApplication"):(Class)0;'
     'Class ec=ims?ims:ac;if(ec){'
     'Method ms=class_getInstanceMethod(ec,sel_registerName("sendEvent:"));if(ms)g_orig_send_event=method_setImplementation(ms,(IMP)rxnu_app_send_event);}'
@@ -354,7 +362,7 @@ CDIS20_23_SHIM_C_LINES: tuple[str, ...] = (
     'if(md)g_orig_axva_did_finish=method_setImplementation(md,(IMP)rxnu_axva_did_finish);'
     'else class_replaceMethod(ad,sel_registerName("applicationDidFinishLaunching:"),(IMP)rxnu_axva_did_finish,"v@:@");'
     'class_replaceMethod(ad,sel_registerName("applicationShouldTerminate:"),(IMP)rxnu_should_term,"Q@:@");}}',
-    *P61_SHIM_INIT_C_LINES, *P62_SHIM_INIT_C_LINES, *P63_SHIM_INIT_C_LINES, *P64_SHIM_INIT_C_LINES, *P65_SHIM_INIT_C_LINES, *P66_SHIM_INIT_C_LINES, *P67_SHIM_INIT_C_LINES, *P68_SHIM_INIT_C_LINES, *P69_SHIM_INIT_C_LINES, *P70_SHIM_INIT_C_LINES, *P71_SHIM_INIT_C_LINES, *P72_SHIM_INIT_C_LINES, *P73_SHIM_INIT_C_LINES,
+    *P61_SHIM_INIT_C_LINES, *P62_SHIM_INIT_C_LINES, *P63_SHIM_INIT_C_LINES, *P64_SHIM_INIT_C_LINES, *P65_SHIM_INIT_C_LINES, *P66_SHIM_INIT_C_LINES, *P67_SHIM_INIT_C_LINES, *P68_SHIM_INIT_C_LINES, *P69_SHIM_INIT_C_LINES, *P70_SHIM_INIT_C_LINES, *P71_SHIM_INIT_C_LINES, *P72_SHIM_INIT_C_LINES, *P73_SHIM_INIT_C_LINES, *P74_SHIM_INIT_C_LINES,
     "g_init_done=1;"
     "pthread_t th;if(pthread_create(&th,(const void*)0,rxnu_focus_thr,(void*)0)==0)pthread_detach(th);}",
 )

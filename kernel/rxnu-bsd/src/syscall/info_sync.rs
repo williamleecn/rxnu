@@ -76,7 +76,7 @@ impl XnuSyscallRouter {
             SYS_UMASK_EXTENDED => {
                 proc.vfs.phase21.kauth_acl_ext.handle_sys_umask_extended(proc, frame)
             }
-            SYS_GETDTABLESIZE => super::rlimit_rusage_p66::handle_sys_getdtablesize_p66(proc),
+            SYS_GETDTABLESIZE => crate::fd_dup_close_range_p74::bsd_getdtablesize_p74(proc),
             SYS_SETPRIORITY => {
                 let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
                 super::rlimit_rusage_p66::handle_sys_setpriority_p66(proc, tid, frame)

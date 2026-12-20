@@ -272,6 +272,9 @@ impl XnuSyscallRouter {
                     F_DUPFD | F_DUPFD_CLOEXEC => {
                         Ok(proc.fds.lock().dup_from_ex(fd, (arg as i32).max(0), cmd == F_DUPFD_CLOEXEC)? as i64)
                     }
+                    crate::fd_dup_close_range_p74::F_DUP2FD | crate::fd_dup_close_range_p74::F_DUP2FD_CLOEXEC => {
+                        crate::fd_dup_close_range_p74::bsd_fcntl_dup2fd_p74(proc, fd, cmd, arg)
+                    }
                     F_GETFD => Ok(proc.fds.lock().get_cloexec_flags(fd)? as i64),
                     F_SETFD => {
                         proc.fds.lock().set_cloexec_flags(fd, arg as u32)?;
