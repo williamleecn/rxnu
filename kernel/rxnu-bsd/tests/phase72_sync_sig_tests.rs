@@ -11,7 +11,6 @@ use rxnu_bsd::proc::BsdProcess;
 use rxnu_bsd::signal::{sig_bit, SIGUSR1};
 use rxnu_bsd::syscall::consts::{
     SYS_CHMOD, SYS_FCHMOD, SYS_FDATASYNC, SYS_KILL, SYS_OPEN, SYS_SIGSUSPEND, SYS_SIGWAIT,
-    SYS_SYNC,
 };
 use rxnu_bsd::syscall::sync_sig_p72::{
     handle_sys_chmod_p72, handle_sys_fchmod_p72, handle_sys_fdatasync_p72, handle_sys_kill_p72,
