@@ -4,6 +4,19 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LXXII (`v71.0.0` GA, Milestones `M356–M360`) — 71st Major Release: 52-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 126/126 Darwin 25 CLIs & `< 400`-Line Modularity
+
+- **`M356` — Darwin 25 BSD Extended Signal/Sync/Sysctl & Socket Boundary Hardening (`sync_sig_p72.rs`)**:
+  - Hardened Phase LXXII signal/sync/socket syscalls under `#![forbid(unsafe_code)]`.
+- **`M357` — Darwin 25 `CTL_KERN` `[1, 343..=348]` SysV Semaphore/Shared-Memory Introspection Sysctl Expansion (`kern_introspect_p72.rs`)**:
+  - Added `kern.sysv.shmmax=4194304`, `kern.sysv.shmall=1024`, `kern.sysv.semmsl=87381`, `kern.sysv.semopm=5`, `kern.sysv.semume=10`, and `kern.sysv.semvmx=32767`.
+- **`M358` — Tahoe `52`-Stage Complete Aqua Desktop Suite (`Stage 50` `InstallAssistant`, `Stage 51` `InstallAssistant_springboard`, `Stage 52` `Terminal.app`)**:
+  - Extended `verify_macos26_gui.py --stages 52` with `InstallAssistant` (mode `30`, `50,096` B, `/Install macOS Tahoe.app`) and `InstallAssistant_springboard` (mode `31`, `37,616` B, `/Install macOS Tahoe.app`), driving `WindowServer` (`CompositorSW`, `gui/0`) through Stage 52 `Terminal.app`.
+- **`M359` — Universal `< 400`-Line (`<= 399` Lines) Modularity & Hygiene Gate**:
+  - Maintained `<= 399` lines across all workspace Rust source files and `scripts/**/*.py` (`2,113/2,113` host tests; `0-ctl` `rxnu-kernel` `9,028,624` B, SHA-256 `87f5a3c3d24d0b02b7e04d3bdcc126635e8768242257e2579e6752d24213d8d3`).
+- **`M360` — 71st Major Release: Darwin 25 `126/126` CLIs (`#121..#126`) & `v71.0.0` GA**:
+  - Added CLI workloads `#121..#126`: `sync_sig_p72`, `sysctl_kern_p72`, `core_posix_bin_p72`, `link_unlink_text_p72`, `hash_fs_diag_p72`, `phase72_v71_52stage_126cli_audit`.
+
 ## Phase LXXI (`v70.0.0` GA, Milestones `M351–M355`) — Historic 70th Major Septuagesimal Release: 50-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 120/120 Darwin 25 CLIs & `< 400`-Line Modularity
 
 - **`M351` — Darwin 25 BSD Extended File-Time, Access & Credential Boundary Hardening (`time_access_p71.rs`)**:
