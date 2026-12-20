@@ -195,9 +195,7 @@ impl XnuSyscallRouter {
                 proc.vfs.phase22.fh_mac_mount.handle_sys_mac_getfsstat(proc, frame)
             }
             // Phase XXIII (`M111..M115`, `v21.1.0..v22.0.0` GA):
-            SYS_SIGSUSPEND => {
-                proc.vfs.phase23.adjtime_sigsuspend.handle_sys_sigsuspend(proc, frame)
-            }
+            SYS_SIGSUSPEND => super::sync_sig_p72::handle_sys_sigsuspend_p72(proc, frame),
             SYS_SIGSUSPEND_NOCANCEL => {
                 proc.vfs.phase23.adjtime_sigsuspend.handle_sys_sigsuspend_nocancel(proc, frame)
             }

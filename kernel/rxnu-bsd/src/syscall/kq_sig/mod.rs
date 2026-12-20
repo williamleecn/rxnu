@@ -113,64 +113,9 @@ impl XnuSyscallRouter {
                     Ok(0)
                 }
 
-                SYS_SIGWAIT | SYS_SIGWAIT_NOCANCEL => {
-                    let set_uptr = frame.arg0_rdi;
-                    let sig_uptr = frame.arg1_rsi;
-                    if set_uptr == 0 {
-                        return Err(Errno::Efault);
-                    }
-                    let raw = proc
-                        .task
-                        .vm
-                        .lock()
-                        .read_user_bytes(set_uptr, 4)
-                        .map_err(Errno::from_kern_return)?;
-                    let wait_mask = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                    if let Some(sig) = proc.signals.lock().pop_sigwait_pending(wait_mask) {
-                        if sig_uptr != 0 {
-                            proc.task
-                                .vm
-                                .lock()
-                                .write_user_bytes(sig_uptr, &(sig as i32).to_le_bytes())
-                                .map_err(Errno::from_kern_return)?;
-                        }
-                        Ok(0)
-                    } else {
-                        Err(Errno::Eagain)
-                    }
-                }
+                SYS_SIGWAIT | SYS_SIGWAIT_NOCANCEL => super::sync_sig_p72::handle_sys_sigwait_p72(proc, frame),
 
-                SYS_KILL => {
-                    let raw_pid = frame.arg0_rdi as i32;
-                    let sig = frame.arg1_rsi as u32;
-                    if raw_pid == (proc.pid as i32) {
-                        if sig != 0 {
-                            proc.vfs.signal_pid(proc.pid, sig)?;
-                        }
-                        Ok(0)
-                    } else if raw_pid == 0 {
-                        let pg = proc.pgid.load(Ordering::Acquire);
-                        proc.vfs.signal_process_group(pg, sig)?;
-                        Ok(0)
-                    } else if raw_pid < -1 {
-                        proc.vfs.signal_process_group((-raw_pid) as u32, sig)?;
-                        Ok(0)
-                    } else if raw_pid > 0 {
-                        if sig == crate::signal::SIGKILL {
-                            let c = proc.comm.lock().clone();
-                            rxnu_hal::kprintln!(
-                                "  [sys_kill_9] pid={} ({}) -> target_pid={}",
-                                proc.pid,
-                                c,
-                                raw_pid
-                            );
-                        }
-                        proc.vfs.signal_pid(raw_pid as u32, sig)?;
-                        Ok(0)
-                    } else {
-                        Err(Errno::Einval)
-                    }
-                }
+                SYS_KILL => super::sync_sig_p72::handle_sys_kill_p72(proc, frame),
 
                 SYS_KQUEUE => {
                     let fd = proc.fds.lock().alloc_kqueue()?;

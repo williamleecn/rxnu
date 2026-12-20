@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Automated 50-Stage macOS 26.7.3 Tahoe (`25G342`, Darwin `25.6.0`) Aqua Desktop & 120-CLI Verifier.
+"""Automated 52-Stage macOS 26.7.3 Tahoe (`25G342`, Darwin `25.6.0`) Aqua Desktop & 126-CLI Verifier.
 
-Supports `--stages {50,48,46,44,42,40,38,36,34,32,30,28,26,24,22,20,16,14,12,10,5}` (default `50`: Stages 1..49 Aqua apps + Stage 50
-`Terminal.app` running `120/120` Darwin 25 CLIs, IPv4/IPv6 HTTP, Base64 SHA-256 readout & `--device both`).
+Supports `--stages {52,50,48,46,44,42,40,38,36,34,32,30,28,26,24,22,20,16,14,12,10,5}` (default `52`: Stages 1..51 Aqua apps + Stage 52
+`Terminal.app` running `126/126` Darwin 25 CLIs, IPv4/IPv6 HTTP, Base64 SHA-256 readout & `--device both`).
 """
 
 from __future__ import annotations
@@ -30,8 +30,8 @@ from macos26_gui_pipeline import (  # noqa: E402,F401
 )
 from verify_qemu_framebuffer import EXIT_ASSERTION_FAILED, EXIT_OK, EXIT_RUNTIME_ERROR, QmpError, QmpSession as QmpClient  # noqa: E402
 
-DEFAULT_TAHOE_STAGES = "50"
-VALID_STAGE_CHOICES = ("50", "48", "46", "44", "42", "40", "38", "36", "34", "32", "30", "28", "26", "24", "22", "20", "16", "14", "12", "10", "5")
+DEFAULT_TAHOE_STAGES = "52"
+VALID_STAGE_CHOICES = ("52", "50", "48", "46", "44", "42", "40", "38", "36", "34", "32", "30", "28", "26", "24", "22", "20", "16", "14", "12", "10", "5")
 DEVTOOLS_IMG_NAME = "rxnu_macos_devtools_v1.img"
 UNIFIED_BASESYSTEM_MIN_BYTES = 2_500_000_000
 PBS_EXIT1_SUBSTR = "('/System/Library/CoreServices/pbs') code=1"
@@ -88,9 +88,9 @@ def pack_rxnv_nvram_blob(boot_args: str) -> bytes:
 
 def _default_timeout_for_stages(stages_n: int, is_tcg: bool) -> int:
     if is_tcg:
-        floor = 7400 if stages_n >= 50 else (7000 if stages_n >= 48 else (6600 if stages_n >= 46 else (6200 if stages_n >= 44 else (5800 if stages_n >= 42 else (5400 if stages_n >= 40 else (5000 if stages_n >= 38 else (4600 if stages_n >= 36 else (4200 if stages_n >= 34 else (3800 if stages_n >= 32 else (3400 if stages_n >= 30 else 1600))))))))))
+        floor = 7800 if stages_n >= 52 else (7400 if stages_n >= 50 else (7000 if stages_n >= 48 else (6600 if stages_n >= 46 else (6200 if stages_n >= 44 else (5800 if stages_n >= 42 else (5400 if stages_n >= 40 else (5000 if stages_n >= 38 else (4600 if stages_n >= 36 else (4200 if stages_n >= 34 else (3800 if stages_n >= 32 else (3400 if stages_n >= 30 else 1600)))))))))))
         return max(floor, 800 + 220 * stages_n)
-    floor = 3800 if stages_n >= 50 else (3600 if stages_n >= 48 else (3400 if stages_n >= 46 else (3200 if stages_n >= 44 else (3000 if stages_n >= 42 else (2800 if stages_n >= 40 else (2600 if stages_n >= 38 else (2400 if stages_n >= 36 else (2200 if stages_n >= 34 else (2000 if stages_n >= 32 else (1800 if stages_n >= 30 else 400))))))))))
+    floor = 4000 if stages_n >= 52 else (3800 if stages_n >= 50 else (3600 if stages_n >= 48 else (3400 if stages_n >= 46 else (3200 if stages_n >= 44 else (3000 if stages_n >= 42 else (2800 if stages_n >= 40 else (2600 if stages_n >= 38 else (2400 if stages_n >= 36 else (2200 if stages_n >= 34 else (2000 if stages_n >= 32 else (1800 if stages_n >= 30 else 400)))))))))))
     return max(floor, 240 + 80 * stages_n)
 
 
@@ -133,14 +133,14 @@ def ensure_kernel_and_gui_esp(
 def build_arg_parser() -> argparse.ArgumentParser:
     env_rep = os.environ.get("RXNU_GUI_REPORT_DIR") or os.environ.get("RXNU_GUI_ARTIFACT_DIR")
     env_ovmf, env_smp, env_to = os.environ.get("OVMF_CODE"), os.environ.get("RXNU_GUI_SMP"), os.environ.get("QEMU_TIMEOUT")
-    p = argparse.ArgumentParser(description="Automated 50-Stage macOS 26.7.3 Tahoe (25G342 / Darwin 25.6.0) Aqua Desktop & 120-CLI Verifier.")
+    p = argparse.ArgumentParser(description="Automated 52-Stage macOS 26.7.3 Tahoe (25G342 / Darwin 25.6.0) Aqua Desktop & 126-CLI Verifier.")
     p.add_argument("--basesystem", "--basesystem-img", dest="basesystem", type=Path, default=resolve_default_basesystem(), help="Path to BaseSystem_26.7.3_rxnu.img")
     p.add_argument("--devtools-img", type=Path, default=None, help="Optional RXNUDEV1 FAT32 disk image override (skipped automatically on unified >= 2.5 GB BaseSystem_26.7.3_rxnu.img)")
     p.add_argument("--no-devtools-disk", action="store_true", default=os.environ.get("RXNU_NO_DEVTOOLS_DISK") == "1", help="Disable auto-attaching RXNUDEV1 devtools disk on SATA bus=ide.5")
     p.add_argument("--kernel", type=Path, default=None, help="Explicit rxnu-kernel ELF path override")
     p.add_argument("--report-dir", "--artifact-dir", dest="report_dir", type=Path, default=Path(env_rep) if env_rep else None, help="Directory to export stage PNGs, JSON reports, sched_dump.txt, logs & summary.json")
     p.add_argument("--skip-build", action="store_true", default=os.environ.get("RXNU_SKIP_BUILD") == "1", help="Skip cargo build and reuse existing UEFI/rkext/kernel artifacts")
-    p.add_argument("--stages", choices=VALID_STAGE_CHOICES, default=DEFAULT_TAHOE_STAGES, help="Tahoe GUI stages to execute ({50,48,46,44,42,40,38,36,34,32,30,28,26,24,22,20,16,14,12,10,5}, default: 50; 50 runs 50 stages + 120 CLIs; 48..5 preserve Phases LXX..LII)")
+    p.add_argument("--stages", choices=VALID_STAGE_CHOICES, default=DEFAULT_TAHOE_STAGES, help="Tahoe GUI stages to execute ({52,50,48,46,44,42,40,38,36,34,32,30,28,26,24,22,20,16,14,12,10,5}, default: 52; 52 runs 52 stages + 126 CLIs; 50..5 preserve Phases LXXI..LII)")
     p.add_argument("--utility-launch-mode", choices=("auto", "springboard-ui", "aqua-bootstrap"), default="auto", help="Launch mode for RecoveryOS Springboard/Menu utilities (default: auto)")
     p.add_argument("--memory", default=os.environ.get("RXNU_GUI_MEM", "4608M"), help="Guest RAM size (default: 4608M)")
     p.add_argument("--smp", type=int, default=int(env_smp) if env_smp else None, help="Guest vCPU count (default: 4 on kvm/hvf, 2 on tcg)")
@@ -149,7 +149,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--qemu-bin", default=os.environ.get("QEMU_SYSTEM_X86_64", "qemu-system-x86_64"), help="qemu-system-x86_64 binary")
     p.add_argument("--no-cs-verify", action="store_true", default=os.environ.get("RXNU_NO_CS_VERIFY") == "1", help="Enable fast-dev code-signature SHA-256 bypass sentinel")
     p.add_argument("--keep-workdir", action="store_true", help="Retain temporary rx26_ host workspace directory after exit")
-    p.add_argument("--timeout-sec", "--timeout", dest="timeout_sec", type=int, default=int(env_to) if env_to else None, help="Outer wall-clock timeout in seconds (default on tcg: >= 7400s for 50 stages)")
+    p.add_argument("--timeout-sec", "--timeout", dest="timeout_sec", type=int, default=int(env_to) if env_to else None, help="Outer wall-clock timeout in seconds (default on tcg: >= 7800s for 52 stages)")
     p.add_argument("--cursor-settle-ms", type=int, default=None, help="Pointer settle window in ms for --cursor-diff (default: 1000 on tcg, 750 on kvm/hvf)")
     p.add_argument("--key-delay-ms", type=int, default=None, help="Inter-keystroke delay in ms for VirtIO-Keyboard typing (default: 55 on tcg, 25 on kvm/hvf)")
     return p

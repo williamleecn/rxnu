@@ -77,6 +77,7 @@ mod net_kq;
 pub mod rlimit_rusage_p66;
 mod select_poll_p65;
 pub mod sig_poll_iov_p70;
+pub mod sync_sig_p72;
 mod spawn;
 mod sysctl;
 mod sysctl_phase25;

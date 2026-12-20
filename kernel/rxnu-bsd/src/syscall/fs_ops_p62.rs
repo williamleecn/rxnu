@@ -66,7 +66,8 @@ impl XnuSyscallRouter {
                 Ok(buf_va as i64)
             }
 
-            SYS_ACCESS | SYS_CHMOD | SYS_CHOWN | SYS_LCHOWN | SYS_CHFLAGS => {
+            SYS_CHMOD => super::sync_sig_p72::handle_sys_chmod_p72(proc, frame),
+            SYS_ACCESS | SYS_CHOWN | SYS_LCHOWN | SYS_CHFLAGS => {
                 let norm = copyin_cwd_path(proc, frame.arg0_rdi)?;
                 let follow = num != SYS_LCHOWN;
                 let st = proc.vfs.stat_path_ex(&norm, follow)?;
@@ -123,20 +124,7 @@ impl XnuSyscallRouter {
                 }
                 Ok(0)
             }
-            SYS_FCHMOD => {
-                let fd = frame.arg0_rdi as i32;
-                let st_opt = proc.fds.lock().stat_fd_ex(fd).ok();
-                if let Ok(p) = proc.fds.lock().get_fd_path(fd) {
-                    let m = frame.arg1_rsi as i32;
-                    if m != -1 {
-                        let _ = proc.vfs.chmod_path(&p, m as u16, false);
-                        if st_opt.map_or(false, |s| (s.mode & 0o170000) == 0o040000) {
-                            let _ = proc.vfs.set_dir_mode_override(&p, m as u16, false);
-                        }
-                    }
-                }
-                Ok(0)
-            }
+            SYS_FCHMOD => super::sync_sig_p72::handle_sys_fchmod_p72(proc, frame),
             SYS_FCHOWN | SYS_FCHFLAGS => {
                 let fd = frame.arg0_rdi as i32;
                 let _ = proc.fds.lock().stat_fd_ex(fd)?;
@@ -155,11 +143,9 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_FLOCK => super::fs_link_flock_pipe_p69::handle_sys_flock_p69(proc, frame),
-            SYS_SYNC => {
-                proc.vfs.flush_mounted_volumes()?;
-                Ok(0)
-            }
-            SYS_FSYNC | SYS_FSYNC_NOCANCEL | SYS_FDATASYNC => {
+            SYS_SYNC => super::sync_sig_p72::handle_sys_sync_p72(proc),
+            SYS_FDATASYNC => super::sync_sig_p72::handle_sys_fdatasync_p72(proc, frame),
+            SYS_FSYNC | SYS_FSYNC_NOCANCEL => {
                 super::fs_link_flock_pipe_p69::handle_sys_fsync_p69(proc, frame)
             }
             _ => {

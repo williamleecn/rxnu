@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 120-CLI Matrix & Terminal Proof Builders.
+"""macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`) 126-CLI Matrix & Terminal Proof Builders.
 
 Encapsulates the 90-tool Darwin 25 + unified `BaseSystem_26.7.3_rxnu.img` developer workload commands
 (`PROFILING_90_SPECS`, preserving `84/78/72/66/60/54/48/42/35/25/20/14/8/0` profiles), dual-stack IPv4 `127.0.0.1:18080` +
@@ -84,21 +84,12 @@ from macos26_gui_p67_workloads import (  # noqa: E402,F401
     PHASE67_V66_LT400_TAHOE_96CLI_AUDIT_CMD, PROFILING_P67_6_SPECS, SCREENREADER_AX_DLOPEN_P67_CMD,
     SORT_COMM_PASTE_JOIN_P67_CMD, SYSCTL_KERN_P67_CMD, TIMER_CRED_PGRP_P67_CMD,
 )
-from macos26_gui_p68_workloads import (  # noqa: E402,F401
-    COL_COLRM_COLUMN_LAM_RS_P68_CMD, EXPAND_UNEXPAND_FMT_PR_P68_CMD, IM_INPUTMETHOD_DLOPEN_P68_CMD,
-    MEM_FS_SOCK_P68_CMD, P68_DARWIN25_CLI_SENTINELS, P68_VERIFIED_KEYS,
-    PHASE68_V67_LT400_TAHOE_102CLI_AUDIT_CMD, PROFILING_P68_6_SPECS, SYSCTL_KERN_P68_CMD,
-)
-from macos26_gui_p69_workloads import (  # noqa: E402,F401
-    CJK_INPUTMETHOD_DLOPEN_P69_CMD, CSPLIT_LOOK_GETOPT_MKFIFO_P69_CMD, FS_LINK_FLOCK_PIPE_P69_CMD,
-    P69_DARWIN25_CLI_SENTINELS, P69_VERIFIED_KEYS, PHASE69_V68_LT400_TAHOE_108CLI_AUDIT_CMD,
-    PROFILING_P69_6_SPECS, SYSCTL_KERN_P69_CMD, UUENCODE_UUDECODE_VIS_UNVIS_P69_CMD,
-)
-from macos26_gui_p70_workloads import (  # noqa: E402,F401
+from macos26_gui_workloads_p72_ext import (  # noqa: E402,F401
+    P68_DARWIN25_CLI_SENTINELS, P68_VERIFIED_KEYS, PROFILING_P68_6_SPECS,
+    P69_DARWIN25_CLI_SENTINELS, P69_VERIFIED_KEYS, PROFILING_P69_6_SPECS,
     P70_DARWIN25_CLI_SENTINELS, P70_VERIFIED_KEYS, PROFILING_P70_6_SPECS,
-)
-from macos26_gui_p71_workloads import (  # noqa: E402,F401
     P71_DARWIN25_CLI_SENTINELS, P71_VERIFIED_KEYS, PROFILING_P71_6_SPECS,
+    P72_DARWIN25_CLI_SENTINELS, P72_VERIFIED_KEYS, PROFILING_P72_6_SPECS,
 )
 
 EXPECTED_PRODUCT_VERSION, EXPECTED_BUILD_VERSION, EXPECTED_DARWIN_RELEASE = "26.7.3", "25G342", "25.6.0"
@@ -277,6 +268,7 @@ PROFILING_102_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_96_SPECS, *PROFIL
 PROFILING_108_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_102_SPECS, *PROFILING_P69_6_SPECS)
 PROFILING_114_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_108_SPECS, *PROFILING_P70_6_SPECS)
 PROFILING_120_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_114_SPECS, *PROFILING_P71_6_SPECS)
+PROFILING_126_SPECS: tuple[tuple[str, str], ...] = (*PROFILING_120_SPECS, *PROFILING_P72_6_SPECS)
 PROFILING_14_SPECS, PROFILING_8_SPECS = PROFILING_20_SPECS[:14], PROFILING_20_SPECS[:8]
 
 
@@ -299,6 +291,8 @@ def b64_printf_stream_cmd(b64: str, width: int = 384) -> str:
 def resolve_cli_specs(cli_count: int) -> tuple[tuple[str, str], ...]:
     if cli_count <= 0:
         return ()
+    if cli_count >= 126:
+        return PROFILING_126_SPECS
     if cli_count >= 120:
         return PROFILING_120_SPECS
     if cli_count >= 114:
@@ -311,8 +305,8 @@ def resolve_cli_specs(cli_count: int) -> tuple[tuple[str, str], ...]:
         48: PROFILING_48_SPECS, 54: PROFILING_54_SPECS, 60: PROFILING_60_SPECS,
         66: PROFILING_66_SPECS, 72: PROFILING_72_SPECS, 78: PROFILING_78_SPECS,
         84: PROFILING_84_SPECS, 90: PROFILING_90_SPECS, 96: PROFILING_96_SPECS,
-        102: PROFILING_102_SPECS, 108: PROFILING_108_SPECS, 114: PROFILING_114_SPECS,
-    }.get(cli_count, PROFILING_120_SPECS if cli_count > 114 else PROFILING_114_SPECS)
+        102: PROFILING_102_SPECS, 108: PROFILING_108_SPECS, 114: PROFILING_114_SPECS, 120: PROFILING_120_SPECS,
+    }.get(cli_count, PROFILING_126_SPECS if cli_count > 120 else PROFILING_120_SPECS)
 
 
 def build_terminal_zsh_script_cmd(cli_count: int) -> str:
