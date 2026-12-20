@@ -3,6 +3,8 @@
 //! Mounted APFS `SystemVersion.plist` Darwin OS Identity Resolver, 144-byte `stat64`
 //! Wire Encoder, `dirfd` Path Resolver, and Re-exported `sysctlbyname` Name-to-MIB Lookup Table.
 
+#[allow(unused_imports)]
+use super::*;
 #[path = "darwin_ident_p63.rs"]
 mod darwin_ident_p63;
 pub(in crate::syscall) use self::darwin_ident_p63::map_sysctl_name_to_mib;

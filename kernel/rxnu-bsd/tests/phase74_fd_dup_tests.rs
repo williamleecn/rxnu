@@ -23,8 +23,8 @@ fn spawn_env(pid: u32) -> Arc<BsdProcess> {
 
 #[test]
 fn p74_01_constants_match_darwin_xnu() {
-    assert_eq!(F_DUP2FD, 51);
-    assert_eq!(F_DUP2FD_CLOEXEC, 68);
+    assert_eq!(F_DUP2FD, 135);
+    assert_eq!(F_DUP2FD_CLOEXEC, 136);
     assert_eq!(DARWIN_MAXFILESPERPROC_P74, 1024);
     assert_eq!(DARWIN_DTABLESIZE_MIN_I32, 1);
     assert_eq!(DARWIN_DTABLESIZE_MAX_I32, i32::MAX);

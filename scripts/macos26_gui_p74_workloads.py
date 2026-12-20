@@ -56,9 +56,9 @@ FD_DUP_CLOEXEC_P74_C_LINES: tuple[str, ...] = (
     "  int dtsz = getdtablesize(); if (dtsz < 64) return 10;",
     "  int pfd[2] = {-1, -1}; if (pipe(pfd) != 0) return 11;",
     "  int t1 = pfd[1] + 5; int t2 = pfd[1] + 6;",
-    "  int r1 = fcntl(pfd[1], 51 /* F_DUP2FD */, t1); if (r1 != t1) return 12;",
+    "  int r1 = fcntl(pfd[1], 135 /* F_DUP2FD */, t1); if (r1 != t1) return 12;",
     "  int f1 = fcntl(t1, F_GETFD); if (f1 < 0) return 13;",
-    "  int r2 = fcntl(pfd[0], 68 /* F_DUP2FD_CLOEXEC */, t2); if (r2 != t2) return 14;",
+    "  int r2 = fcntl(pfd[0], 136 /* F_DUP2FD_CLOEXEC */, t2); if (r2 != t2) return 14;",
     "  int f2 = fcntl(t2, F_GETFD); if (f2 < 0 || (f2 & FD_CLOEXEC) == 0) return 15;",
     '  if (write(t1, "OK74", 4) != 4) return 16;',
     '  char rb[5] = {0}; if (read(t2, rb, 4) != 4 || strcmp(rb, "OK74") != 0) return 17;',
@@ -70,7 +70,7 @@ FD_DUP_CLOEXEC_P74_C_LINES: tuple[str, ...] = (
 
 
 def build_fd_dup_cloexec_p74_cmd() -> str:
-    """CLI #133: C probe testing F_DUP2FD (51), F_DUP2FD_CLOEXEC (68) + F_GETFD, and getdtablesize()."""
+    """CLI #133: C probe testing F_DUP2FD (135), F_DUP2FD_CLOEXEC (136) + F_GETFD, and getdtablesize()."""
     return (
         f"{_build_ensure_p74_sdk_cmd()}; "
         f'SD={GUEST_P74_FD_DIR} && {_P74_PY_RMTREE} "$SD" && /bin/mkdir -p "$SD" && '

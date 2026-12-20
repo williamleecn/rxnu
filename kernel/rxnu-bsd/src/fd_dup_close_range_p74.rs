@@ -14,10 +14,10 @@ use crate::proc::BsdProcess;
 use crate::vfs::consts::FD_CLOEXEC;
 
 /// Darwin `fcntl(2)` command: duplicate `fd` onto `arg`, clearing `FD_CLOEXEC`.
-pub const F_DUP2FD: i32 = 51;
+pub const F_DUP2FD: i32 = 135;
 
 /// Darwin `fcntl(2)` command: duplicate `fd` onto `arg`, setting `FD_CLOEXEC`.
-pub const F_DUP2FD_CLOEXEC: i32 = 68;
+pub const F_DUP2FD_CLOEXEC: i32 = 136;
 
 /// Darwin `SYS_GETDTABLESIZE` syscall number (`#89`).
 pub const SYS_GETDTABLESIZE_P74: u32 = 89;
@@ -140,8 +140,8 @@ pub fn bsd_dup_p74(proc: &BsdProcess, old_fd: i32) -> BsdResult<i64> {
     Ok(proc.fds.lock().dup_from(old_fd, 0)? as i64)
 }
 
-/// Handles Darwin `fcntl(fd, cmd, arg)` for `F_DUP2FD` (`51`) and
-/// `F_DUP2FD_CLOEXEC` (`68`). Returns `Err(Errno::Einval)` for other commands.
+/// Handles Darwin `fcntl(fd, cmd, arg)` for `F_DUP2FD` (`135`) and
+/// `F_DUP2FD_CLOEXEC` (`136`). Returns `Err(Errno::Einval)` for other commands.
 #[inline]
 pub fn bsd_fcntl_dup2fd_p74(
     proc: &BsdProcess,
