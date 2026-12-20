@@ -211,3 +211,13 @@ fn p72_sigsuspend_returns_eintr_and_restores_mask() {
     assert_eq!(handle_sys_sigsuspend_p72(&e.proc, &frame3(SYS_SIGSUSPEND, 0, 0, 0)), Err(Errno::Eintr));
     assert_eq!(e.proc.signals.lock().blocked_mask, sig_bit(SIGUSR1));
 }
+
+#[test]
+fn p72_anonymous_pipe_fstat_reports_s_ififo() {
+    let e = TestEnv::new(7217, 501);
+    let (rfd, wfd) = e.proc.fds.lock().alloc_pipe_pair().unwrap();
+    let rst = e.proc.fds.lock().stat_fd_ex(rfd).unwrap();
+    let wst = e.proc.fds.lock().stat_fd_ex(wfd).unwrap();
+    assert_eq!(rst.mode & 0o170000, 0o010000);
+    assert_eq!(wst.mode & 0o170000, 0o010000);
+}

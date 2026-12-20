@@ -258,6 +258,13 @@ impl FdTable {
                 mtime_sec: default_mtime,
                 mtime_nsec: 0,
             },
+            VfsEntry::PipeRead(p) | VfsEntry::PipeWrite(p) => VfsStatInfo {
+                mode: 0o010600,
+                ino: (Arc::as_ptr(p) as usize as u64) | 0x2000,
+                size: p.readable_bytes() as u64,
+                mtime_sec: default_mtime,
+                mtime_nsec: 0,
+            },
             _ => VfsStatInfo {
                 mode: 0o020666,
                 ino: 0x1000 + (fd as u64),
