@@ -12,7 +12,7 @@ mod net_kq_p64;
 #[path = "net_msg_io.rs"]
 mod net_msg_io;
 #[path = "net_shutdown.rs"]
-mod net_shutdown;
+pub(crate) mod net_shutdown;
 
 #[inline]
 fn is_stream_send_broken_pipe(proc: &BsdProcess, sid: u32) -> bool {

@@ -188,7 +188,7 @@ pub(super) fn handle_sys_accept(
     Ok(new_fd as i64)
 }
 
-pub(super) fn handle_sys_setsockopt(
+pub(crate) fn handle_sys_setsockopt(
     proc: &Arc<BsdProcess>,
     frame: &SyscallFrame,
 ) -> BsdResult<i64> {

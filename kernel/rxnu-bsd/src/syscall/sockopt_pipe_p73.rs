@@ -16,7 +16,7 @@ use rxnu_hal::arch::SyscallFrame;
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
 use crate::syscall::consts::SYS_GETSOCKNAME;
-use crate::syscall::net_shutdown::{
+use crate::syscall::net_kq::net_shutdown::{
     handle_sys_getsock_or_peer_name, handle_sys_getsockopt, handle_sys_setsockopt,
     handle_sys_shutdown,
 };
