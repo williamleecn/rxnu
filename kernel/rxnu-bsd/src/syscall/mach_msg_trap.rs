@@ -137,6 +137,11 @@ impl XnuSyscallRouter {
                                     if !is_native_ipc {
                                         return kr.code() as i64;
                                     }
+                                    return match kr {
+                                        KernReturn::NoSpace if (options & 0x10) != 0 => 0x1000_0004i64,
+                                        KernReturn::NoSpace => 0x1000_0008i64,
+                                        _ => 0x1000_0003i64,
+                                    };
                                 }
                             }
                             Err(send_err) => {

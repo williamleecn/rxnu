@@ -71,7 +71,7 @@ fn test_m75_guarded_fd_eperm_traps_guarded_writes_fork_drop_rotation_and_sysctl(
     let guard2: u64 = 0x5258_4E55_4752_4432;
     let bad_guard: u64 = 0xBAD0_4755_4152_4400;
     let gflags_all: u32 = GUARD_CLOSE | GUARD_DUP | GUARD_FILEPORT | GUARD_WRITE;
-    let open_flags = (O_CREAT | O_RDWR | O_TRUNC) as u64;
+    let open_flags = (O_CREAT | O_RDWR | O_TRUNC | rxnu_bsd::vfs::O_CLOEXEC) as u64;
 
     {
         let mut vm = proc.task.vm.lock();

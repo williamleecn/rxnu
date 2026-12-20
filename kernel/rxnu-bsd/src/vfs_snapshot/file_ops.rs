@@ -241,6 +241,40 @@ impl VfsSnapshotSubsystem {
 
     /// Handles Darwin BSD syscall `#225 searchfs(user_addr_t path, user_addr_t needle, size_t needle_len, user_addr_t out_matches, size_t max_matches, user_addr_t out_count)`.
     pub fn handle_sys_searchfs(&self, proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
+        if frame.arg2_rdx >= 0x1000 {
+            let (path_va, sb_va, numm_va, state_va) = (frame.arg0_rdi, frame.arg1_rsi, frame.arg2_rdx, frame.arg5_r9);
+            if sb_va == 0 {
+                return Err(Errno::Efault);
+            }
+            let root_path = read_resolved_user_path(proc, path_va)?;
+            let sb = proc.task.vm.lock().read_user_bytes(sb_va, 104).map_err(Errno::from_kern_return)?;
+            let ret_buf = u64::from_le_bytes(sb[8..16].try_into().unwrap());
+            let ret_sz = u64::from_le_bytes(sb[16..24].try_into().unwrap()) as usize;
+            let max_m = (u64::from_le_bytes(sb[24..32].try_into().unwrap()) as usize).max(1).min(256);
+            let sp1_va = u64::from_le_bytes(sb[48..56].try_into().unwrap());
+            let sp1_sz = (u64::from_le_bytes(sb[56..64].try_into().unwrap()) as usize).min(VFS_SNAP_PATH_MAX);
+            let needle = if sp1_va != 0 && sp1_sz > 0 {
+                let raw_sp = proc.task.vm.lock().read_user_bytes(sp1_va, sp1_sz).map_err(Errno::from_kern_return)?;
+                let end = raw_sp.iter().position(|&b| b == 0).unwrap_or(raw_sp.len());
+                if end == 0 { alloc::vec![b'/'] } else { raw_sp[..end].to_vec() }
+            } else {
+                alloc::vec![b'/']
+            };
+            let matches = self.searchfs_raw(&proc.vfs, &root_path, &needle, max_m)?;
+            if ret_buf != 0 && ret_sz > 0 && !matches.is_empty() {
+                let mut wire_buf = Vec::with_capacity(matches.len() * SEARCHFS_MATCH_WIRE_LEN);
+                for item in &matches {
+                    wire_buf.extend_from_slice(&item.encode());
+                }
+                let take = wire_buf.len().min(ret_sz);
+                proc.task.vm.lock().write_user_bytes(ret_buf, &wire_buf[..take]).map_err(Errno::from_kern_return)?;
+            }
+            proc.task.vm.lock().write_user_bytes(numm_va, &(matches.len() as u32).to_le_bytes()).map_err(Errno::from_kern_return)?;
+            if state_va != 0 {
+                let _ = proc.task.vm.lock().write_user_bytes(state_va, &[0u8; 32]);
+            }
+            return Ok(0);
+        }
         let (path_va, needle_va, needle_len, out_matches_va, max_matches, out_count_va) = (
             frame.arg0_rdi,
             frame.arg1_rsi,

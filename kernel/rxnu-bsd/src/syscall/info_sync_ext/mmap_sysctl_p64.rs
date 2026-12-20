@@ -34,6 +34,23 @@ impl XnuSyscallRouter {
                 let prot = VmProt::from_mach_prot_for_jit(prot_raw & 0x07, is_jit)
                     .map_err(Errno::from_kern_return)?;
                 let is_fixed = (flags & MAP_FIXED) != 0;
+                const DARWIN_MAP_32BIT: i32 = 0x8000;
+                const DARWIN_MAP_UNIX03: i32 = 0x4_0000;
+                const DARWIN_MAP_TPRO: i32 = 0x8_0000;
+                let is_32bit = (flags & DARWIN_MAP_32BIT) != 0;
+                let _ = flags & (DARWIN_MAP_UNIX03 | DARWIN_MAP_TPRO);
+                if is_fixed && addr != 0 {
+                    let end = addr.saturating_add((len.saturating_add(0xFFF) & !0xFFF) as u64);
+                    for s in crate::vm_map_seal_v38::GLOBAL_VM_MAP_SEAL_V38.snapshot_sealed_regions() {
+                        if s.owner_pid == proc.pid
+                            && (s.seal_flags & crate::vm_map_seal_v38_consts::VMSEAL_FLAG_PERMANENT_MAPPING) != 0
+                            && addr < s.vma_base.saturating_add(s.vma_len)
+                            && end > s.vma_base
+                        {
+                            return Err(Errno::Eperm);
+                        }
+                    }
+                }
 
                 let posix_shm_opt = if (flags & MAP_ANON) == 0 {
                     proc.fds.lock().get_posix_shm(fd)
@@ -44,6 +61,8 @@ impl XnuSyscallRouter {
                     let mut vm = proc.task.vm.lock();
                     let res = if is_jit {
                         vm.map_mmap_anonymous_jit_lazy(addr, is_fixed, len, prot)
+                    } else if is_32bit {
+                        vm.map_mmap_anonymous_lazy_32bit(addr, is_fixed, len, prot)
                     } else {
                         vm.map_mmap_anonymous_lazy(addr, is_fixed, len, prot)
                     };
@@ -89,7 +108,7 @@ impl XnuSyscallRouter {
                         .lock()
                         .map_mmap_file_lazy(addr, is_fixed, len, prot, source, file_off, valid_bytes)
                         .map_err(Errno::from_kern_return)?;
-                    if prot.writable && (flags & MAP_SHARED) != 0 {
+                    if (flags & MAP_SHARED) != 0 {
                         if let Some((_, r_path, r_buf, r_cid, r_mode)) = reg_backing_opt {
                             crate::macos_cli_clang_git::register_shared_file_mmap(
                                 proc.pid, va, len, file_off, r_path, r_buf, r_cid, r_mode,

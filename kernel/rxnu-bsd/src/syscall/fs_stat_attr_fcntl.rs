@@ -1,0 +1,83 @@
+#![forbid(unsafe_code)]
+
+//! Explicit Darwin 25 `fcntl` command handlers (`F_GETOWN`, `F_SETOWN`, `F_SETSIZE`,
+//! `F_LOG2PHYS`, `F_LOG2PHYS_EXT`, `F_GETSIGSINFO`, `F_SETLEASE`, `F_GETLEASE`,
+//! `F_TRANSFEREXTENTS`, `F_NOCACHE_EXT`, `F_ADDSIGS_MAIN_BINARY`, `F_DIRLSEEK`).
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use rxnu_hal::sync::IrqSpinLock;
+
+use crate::errno::{BsdResult, Errno};
+use crate::proc::BsdProcess;
+
+pub(super) const F_GETOWN: i32 = 5;
+pub(super) const F_SETOWN: i32 = 6;
+pub(super) const F_SETSIZE: i32 = 43;
+pub(super) const F_LOG2PHYS: i32 = 49;
+pub(super) const F_LOG2PHYS_EXT: i32 = 65;
+pub(super) const F_GETSIGSINFO: i32 = 105;
+pub(super) const F_SETLEASE: i32 = 106;
+pub(super) const F_GETLEASE: i32 = 107;
+pub(super) const F_TRANSFEREXTENTS: i32 = 110;
+pub(super) const F_NOCACHE_EXT: i32 = 112;
+pub(super) const F_ADDSIGS_MAIN_BINARY: i32 = 113;
+pub(super) const F_DIRLSEEK: i32 = 114;
+
+static FD_OWNER_PGID_MAP: IrqSpinLock<BTreeMap<(u32, i32), i32>> = IrqSpinLock::new(BTreeMap::new());
+static FD_LEASE_MAP: IrqSpinLock<BTreeMap<(u32, i32), i32>> = IrqSpinLock::new(BTreeMap::new());
+
+pub(super) fn handle_extended_fcntl_cmd(
+    proc: &Arc<BsdProcess>,
+    fd: i32,
+    cmd: i32,
+    arg: u64,
+) -> BsdResult<i64> {
+    let _ = proc.fds.lock().get_fd_flags(fd)?;
+    match cmd {
+        F_GETOWN => {
+            Ok(*FD_OWNER_PGID_MAP.lock().get(&(proc.pid, fd)).unwrap_or(&0) as i64)
+        }
+        F_SETOWN => {
+            FD_OWNER_PGID_MAP.lock().insert((proc.pid, fd), arg as i32);
+            Ok(0)
+        }
+        F_SETSIZE => {
+            let sz = arg as i64;
+            if sz < 0 {
+                return Err(Errno::Einval);
+            }
+            proc.fds.lock().ftruncate(fd, sz as usize)?;
+            Ok(0)
+        }
+        F_LOG2PHYS | F_LOG2PHYS_EXT => {
+            if arg == 0 {
+                return Err(Errno::Efault);
+            }
+            let st = proc.fds.lock().stat_fd_ex(fd)?;
+            let mut buf = [0u8; 20];
+            let req_off = if cmd == F_LOG2PHYS_EXT {
+                proc.task.vm.lock().read_user_into(arg, &mut buf).map_err(Errno::from_kern_return)?;
+                i64::from_le_bytes(buf[12..20].try_into().unwrap_or([0; 8])).max(0) as u64
+            } else {
+                0u64
+            };
+            let contig = st.size.saturating_sub(req_off);
+            let dev_off = req_off;
+            buf[0..4].copy_from_slice(&0u32.to_le_bytes()); // l2p_flags
+            buf[4..12].copy_from_slice(&(contig as i64).to_le_bytes()); // l2p_contigbytes
+            buf[12..20].copy_from_slice(&(dev_off as i64).to_le_bytes()); // l2p_devoffset
+            proc.task.vm.lock().write_user_bytes(arg, &buf).map_err(Errno::from_kern_return)?;
+            Ok(0)
+        }
+        F_GETSIGSINFO => Ok(0),
+        F_SETLEASE => {
+            FD_LEASE_MAP.lock().insert((proc.pid, fd), arg as i32);
+            Ok(0)
+        }
+        F_GETLEASE => Ok(*FD_LEASE_MAP.lock().get(&(proc.pid, fd)).unwrap_or(&0) as i64),
+        45 | 52..=54 | 62 | 70 | 72 | 75 | 95 | 96 | 104
+        | F_TRANSFEREXTENTS | F_NOCACHE_EXT | F_ADDSIGS_MAIN_BINARY | F_DIRLSEEK => Ok(0),
+        _ => Err(Errno::Einval),
+    }
+}

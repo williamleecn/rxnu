@@ -249,12 +249,58 @@ impl IoPolicySysSubsystem {
                 buf
             }
             THSC_ENERGY => {
+                let user_mach = mono_ns / 2;
+                let sys_mach = mono_ns / 4;
+                let mut buf = Vec::with_capacity(THSC_TIME_CPI_WIRE_LEN);
+                buf.extend_from_slice(&instructions.to_le_bytes());
+                buf.extend_from_slice(&cycles.to_le_bytes());
+                buf.extend_from_slice(&user_mach.to_le_bytes());
+                buf.extend_from_slice(&sys_mach.to_le_bytes());
+                buf
+            }
+            THSC_TIME_CPI_PER_PERF_LEVEL => {
+                let user_mach = mono_ns / 2;
+                let sys_mach = mono_ns / 4;
+                let mut buf = Vec::with_capacity(THSC_TIME_CPI_PER_PERF_LEVEL_WIRE_LEN);
+                for div in [1u64, 2u64] {
+                    buf.extend_from_slice(&(instructions / div).to_le_bytes());
+                    buf.extend_from_slice(&(cycles / div).to_le_bytes());
+                    buf.extend_from_slice(&(user_mach / div).to_le_bytes());
+                    buf.extend_from_slice(&(sys_mach / div).to_le_bytes());
+                }
+                buf
+            }
+            THSC_TIME_ENERGY_CPI => {
+                let user_mach = mono_ns / 2;
+                let sys_mach = mono_ns / 4;
                 let energy_nj = (mono_ns / 4)
                     .saturating_add(syscalls_hint.saturating_mul(250))
                     .max(1000);
-                energy_nj.to_le_bytes().to_vec()
+                let mut buf = Vec::with_capacity(THSC_TIME_ENERGY_CPI_WIRE_LEN);
+                buf.extend_from_slice(&instructions.to_le_bytes());
+                buf.extend_from_slice(&cycles.to_le_bytes());
+                buf.extend_from_slice(&user_mach.to_le_bytes());
+                buf.extend_from_slice(&sys_mach.to_le_bytes());
+                buf.extend_from_slice(&energy_nj.to_le_bytes());
+                buf
             }
-            _ => return Err(Errno::Einval),
+            THSC_TIME_ENERGY_CPI_PER_PERF_LEVEL => {
+                let user_mach = mono_ns / 2;
+                let sys_mach = mono_ns / 4;
+                let energy_nj = (mono_ns / 4)
+                    .saturating_add(syscalls_hint.saturating_mul(250))
+                    .max(1000);
+                let mut buf = Vec::with_capacity(THSC_TIME_ENERGY_CPI_PER_PERF_LEVEL_WIRE_LEN);
+                for div in [1u64, 2u64] {
+                    buf.extend_from_slice(&(instructions / div).to_le_bytes());
+                    buf.extend_from_slice(&(cycles / div).to_le_bytes());
+                    buf.extend_from_slice(&(user_mach / div).to_le_bytes());
+                    buf.extend_from_slice(&(sys_mach / div).to_le_bytes());
+                    buf.extend_from_slice(&(energy_nj / div).to_le_bytes());
+                }
+                buf
+            }
+            _ => return Err(Errno::Enotsup),
         };
 
         self.selfcounts_calls.fetch_add(1, Ordering::Relaxed);

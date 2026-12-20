@@ -94,6 +94,10 @@ impl XnuSyscallRouter {
             SYS_MSYNC | SYS_MSYNC_NOCANCEL => {
                 let addr = frame.arg0_rdi;
                 let len = frame.arg1_rsi as usize;
+                let ms_flags = frame.arg2_rdx as i32;
+                if (addr & 0xFFF) != 0 || (ms_flags & !0x1F) != 0 || (ms_flags & 0x11) == 0x11 {
+                    return Err(Errno::Einval);
+                }
                 let range_opt = if len > 0 { Some((addr, len)) } else { None };
                 crate::macos_cli_clang_git::flush_shared_file_mmaps_range(proc, range_opt);
                 proc.vfs.flush_mounted_volumes()?;
@@ -246,8 +250,16 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 proc.fds.lock().check_write_syscall_guard(fd, None)?;
                 let iov_va = frame.arg1_rsi;
-                let iovcnt = (frame.arg2_rdx as usize).min(64);
-                let mut off = frame.arg3_r10 as usize;
+                let raw_iovcnt = frame.arg2_rdx as i32;
+                if !(1..=1024).contains(&raw_iovcnt) {
+                    return Err(Errno::Einval);
+                }
+                let raw_off = frame.arg3_r10 as i64;
+                if raw_off < 0 {
+                    return Err(Errno::Einval);
+                }
+                let iovcnt = (raw_iovcnt as usize).min(64);
+                let mut off = raw_off as usize;
                 let raw_iov = proc
                     .task
                     .vm

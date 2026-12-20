@@ -29,6 +29,18 @@ pub(super) fn handle_media_or_in6_socket_ioctl(
     local_mac: [u8; 6],
 ) -> BsdResult<i64> {
     match cmd {
+        rxnu_net::SIOCGIFEFLAGS_DARWIN => {
+            let name = read_ifreq_name(proc, arg_uptr)?;
+            if !is_lo0(&name) && !is_en0(&name) {
+                return Err(Errno::Enxio);
+            }
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(arg_uptr + 16, &0u64.to_le_bytes())
+                .map_err(Errno::from_kern_return)?;
+            Ok(0)
+        }
         // `SIOCGIFMEDIA` / `SIOCGIFXMEDIA` (`struct ifmediareq` on LP64 = 44 bytes)
         SIOCGIFMEDIA64_DARWIN | SIOCGIFMEDIA32_DARWIN | SIOCGIFXMEDIA_DARWIN => {
             let name = read_ifreq_name(proc, arg_uptr)?;

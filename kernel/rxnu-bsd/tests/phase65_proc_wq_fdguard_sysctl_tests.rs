@@ -100,7 +100,7 @@ impl TestEnv {
         cstr.push(0);
         self.wr(0x1100, &cstr);
         self.wr(0x1200, &guard_id.to_le_bytes());
-        self.ok(SYS_GUARDED_OPEN_NP, self.va + 0x1100, self.va + 0x1200, guard_flags as u64, (O_CREAT | O_RDWR) as u64, 0o644, 0) as i32
+        self.ok(SYS_GUARDED_OPEN_NP, self.va + 0x1100, self.va + 0x1200, guard_flags as u64, (O_CREAT | O_RDWR | rxnu_bsd::vfs::consts::O_CLOEXEC) as u64, 0o644, 0) as i32
     }
 }
 
@@ -246,7 +246,8 @@ fn p65_pidfdinfo_guardinfo_probe_and_unguarded_fd() {
 fn p65_pidfdinfo_guardinfo_guarded_fd_nonzero_hash() {
     let mut env = TestEnv::new(508, 1);
     let secret_guard: u64 = 0xDEAD_BEEF_CAFE_BABE;
-    let fd = env.open_guarded_file("/tmp/p65_guarded.txt", secret_guard, GUARD_CLOSE);
+    let gflags = GUARD_CLOSE | rxnu_bsd::vfs::consts::GUARD_DUP;
+    let fd = env.open_guarded_file("/tmp/p65_guarded.txt", secret_guard, gflags);
     let ret = env.ok(
         SYS_PROC_INFO,
         PROC_INFO_CALL_PIDFDINFO as u64, 508, PROC_PIDFDGUARDINFO as u64,
@@ -254,7 +255,7 @@ fn p65_pidfdinfo_guardinfo_guarded_fd_nonzero_hash() {
     );
     assert_eq!(ret, 24);
     let b = env.rd(0x2000, 24);
-    assert_ne!(rd_u32(&b, 8), 0);
+    assert_eq!(rd_u32(&b, 8), gflags);
     assert_eq!(rd_u32(&b, 12), 1);
     let hash = rd_u64(&b, 16);
     assert_ne!(hash, 0);

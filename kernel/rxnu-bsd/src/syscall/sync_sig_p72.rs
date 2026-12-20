@@ -102,7 +102,7 @@ pub fn handle_sys_chmod_p72(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResul
     let norm = resolve_cwd_path(&cwd, &raw_path)?;
     let st = proc.vfs.stat_path_ex(&norm, true)?;
     let mode = (frame.arg1_rsi as u16) & DARWIN_MODE_MASK;
-    let _ = proc.vfs.chmod_path(&norm, mode, true);
+    proc.vfs.chmod_path(&norm, mode, true)?;
     if (st.mode & DARWIN_S_IFMT) == DARWIN_S_IFDIR {
         let _ = proc.vfs.set_dir_mode_override(&norm, mode, true);
     }
@@ -120,7 +120,7 @@ pub fn handle_sys_fchmod_p72(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResu
     }
     if let Ok(path) = proc.fds.lock().get_fd_path(fd) {
         let mode = (raw_mode as u16) & DARWIN_MODE_MASK;
-        let _ = proc.vfs.chmod_path(&path, mode, false);
+        proc.vfs.chmod_path(&path, mode, false)?;
         if st_opt.map_or(false, |s| (s.mode & DARWIN_S_IFMT) == DARWIN_S_IFDIR) {
             let _ = proc.vfs.set_dir_mode_override(&path, mode, false);
         }

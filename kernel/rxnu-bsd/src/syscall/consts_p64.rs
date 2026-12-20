@@ -186,7 +186,6 @@ pub const SYS_MKNODAT: u32 = 554;
 pub const SYS_UNGRAFTDMG: u32 = 555;
 pub const SYS_COALITION_POLICY_SET: u32 = 556;
 pub const SYS_COALITION_POLICY_GET: u32 = 557;
-pub const SYS_NANOSLEEP: u32 = 240;
 
 pub const MAP_SHARED: i32 = 0x0001;
 pub const MAP_PRIVATE: i32 = 0x0002;

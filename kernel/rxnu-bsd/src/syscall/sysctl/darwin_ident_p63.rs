@@ -88,7 +88,8 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         "hw.byteorder" => Some(&[6, 4]),
         "hw.physmem" => Some(&[6, 5]),
         "hw.usermem" => Some(&[6, 6]),
-        "hw.pagesize" | "hw.pagesize_compat" | "vm.pagesize" => Some(&[6, 7]),
+        "hw.pagesize_compat" => Some(&[6, 7]),
+        "hw.pagesize" | "hw.pagesize32" | "vm.pagesize" => Some(&[6, 115]),
         "hw.tbfrequency" | "hw.tbfrequency_compat" | "machdep.tsc.frequency" => Some(&[6, 112]),
         "hw.cpufrequency" | "hw.cpufrequency_max" | "hw.cpufrequency_min" | "hw.busfrequency" => {
             Some(&[6, 112])
@@ -111,9 +112,19 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         | "hw.optional.sse4_2"
         | "hw.optional.x86_64"
         | "hw.optional.floatingpoint"
-        | "hw.optional.mmx" => Some(&[6, 103]),
-        "hw.optional.avx1_0" | "hw.optional.avx2_0" | "hw.optional.avx512f" | "hw.optional.aes"
-        | "hw.optional.rdrand" | "hw.optional.bmi1" | "hw.optional.bmi2" => Some(&[6, 109]),
+        | "hw.optional.mmx"
+        | "hw.optional.aes"
+        | "hw.optional.rdrand" => Some(&[6, 120]),
+        "hw.optional.avx1_0"
+        | "hw.optional.avx2_0"
+        | "hw.optional.avx512f"
+        | "hw.optional.bmi1"
+        | "hw.optional.bmi2" => Some(&[6, 121]),
+        "hw.cpusubfamily" => Some(&[6, 122]),
+        "hw.cputhreadtype" => Some(&[6, 123]),
+        "hw.cacheconfig" => Some(&[6, 124]),
+        "hw.cachesize" => Some(&[6, 125]),
+        "hw.perflevel0.physicalcpu" | "hw.perflevel0.logicalcpu" => Some(&[6, 126]),
         "hw.targettype" => Some(&[6, 111]),
         "hw.osenvironment" => Some(&[1, 107]),
         "hw.ephemeral_storage" => Some(&[1, 106]),
@@ -349,6 +360,8 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         "sysctl.proc_translated" => Some(&[0, 100]),
         "vm.loadavg" => Some(&[2, 2]),
         "vm.swapusage" => Some(&[2, 5]),
+        "vm.page_free_count" => Some(&[2, 10]),
+        "vm.compressor_size" => Some(&[2, 11]),
         "security.mac.amfi.allow_any_signature" => Some(&[9, 1, 1, 8]),
         "security.mac.amfi.dyld_policy_allow_all" => Some(&[9, 1, 1, 9]),
         _ => super::kern_introspect_p74::map_p74_sysctl_name_to_mib(name)

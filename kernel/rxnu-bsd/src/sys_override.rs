@@ -41,7 +41,7 @@ impl SysOverrideSubsystem {
     /// Creates a new `SysOverrideSubsystem` with all overrides disabled and empty tables.
     pub const fn new() -> Self {
         Self {
-            active_mask: AtomicU64::new(SYS_OVERRIDE_DISABLE),
+            active_mask: AtomicU64::new(0),
             deadline_ns: AtomicU64::new(0),
             rlimit_monitors: IrqRwLock::new(BTreeMap::new()),
             delegated_sockets: IrqRwLock::new(BTreeMap::new()),
@@ -130,10 +130,19 @@ impl SysOverrideSubsystem {
             return Err(Errno::Einval);
         }
 
-        if flags == SYS_OVERRIDE_DISABLE || timeout_ns == 0 {
-            self.active_mask
-                .store(SYS_OVERRIDE_DISABLE, Ordering::Release);
-            self.deadline_ns.store(0, Ordering::Release);
+        if flags == 0 || (flags & SYS_OVERRIDE_DISABLE) != 0 || timeout_ns == 0 {
+            let disable_bits = flags & !SYS_OVERRIDE_DISABLE;
+            if flags == 0 || timeout_ns == 0 || disable_bits == 0 {
+                self.active_mask.store(0, Ordering::Release);
+                self.deadline_ns.store(0, Ordering::Release);
+            } else {
+                let prev = self.active_mask.load(Ordering::Acquire);
+                let next = prev & !disable_bits;
+                self.active_mask.store(next, Ordering::Release);
+                if next == 0 {
+                    self.deadline_ns.store(0, Ordering::Release);
+                }
+            }
         } else {
             let clamped_ns = timeout_ns.min(SYS_OVERRIDE_MAX_TIMEOUT_NS);
             let deadline = rxnu_hal::time::monotonic_ns().saturating_add(clamped_ns);

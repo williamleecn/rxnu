@@ -88,8 +88,10 @@ impl RamFs {
                     }
                     return Err(Errno::Esrch);
                 };
+                let meta_snap = m.clone_snapshot();
+                drop(g);
                 if let Some(ext_res) =
-                    self.query_proc_pidinfo_extended(pid as u32, m, flavor, arg, buffersize)
+                    self.query_proc_pidinfo_extended(pid as u32, &meta_snap, flavor, arg, buffersize)
                 {
                     return ext_res;
                 }
@@ -97,10 +99,9 @@ impl RamFs {
                 Ok((vec![0u8; n], n as i64))
             }
             3 => {
-                let m = g.get(&(pid as u32)).ok_or(Errno::Esrch)?;
-                let res = self.query_proc_pidfdinfo(m, arg as i32, flavor, buffersize);
+                let meta_snap = g.get(&(pid as u32)).ok_or(Errno::Esrch)?.clone_snapshot();
                 drop(g);
-                res
+                self.query_proc_pidfdinfo(&meta_snap, arg as i32, flavor, buffersize)
             }
             4 => {
                 drop(g);

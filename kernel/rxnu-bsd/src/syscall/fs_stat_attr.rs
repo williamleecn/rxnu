@@ -347,10 +347,7 @@ impl XnuSyscallRouter {
                         proc.fds.lock().fsync_fd(fd)?;
                         Ok(0)
                     }
-                    _ => {
-                        let _ = proc.fds.lock().get_fd_flags(fd)?;
-                        if cmd >= 40 { Ok(0) } else { Err(Errno::Einval) }
-                    }
+                    _ => super::fs_stat_attr_fcntl::handle_extended_fcntl_cmd(proc, fd, cmd, arg),
                 }
             }
             _ => {

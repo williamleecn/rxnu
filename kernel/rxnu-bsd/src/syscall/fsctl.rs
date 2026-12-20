@@ -258,8 +258,14 @@ pub(super) fn handle_fsctl_or_ffsctl(
             return Err(Errno::Efault);
         }
         let mut raw = proc.task.vm.lock().read_user_bytes(data_va, 12).map_err(Errno::from_kern_return)?;
-        let expected = [raw[0], raw[1], raw[2], raw[3]];
-        raw[8..12].copy_from_slice(&expected);
+        let expected = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let next = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let _ = proc.vfs.stat_path_ex(&target_path, true)?;
+        let cur = proc.vfs.get_path_bsd_flags(&target_path, true);
+        if cur == expected {
+            proc.vfs.set_path_bsd_flags(&target_path, next, true)?;
+        }
+        raw[8..12].copy_from_slice(&cur.to_le_bytes());
         proc.task.vm.lock().write_user_bytes(data_va, &raw).map_err(Errno::from_kern_return)?;
         return Ok(0);
     }
@@ -281,6 +287,9 @@ pub(super) fn handle_fsctl_or_ffsctl(
     }
 
     if cmd == APFSIOC_FIRMLINK_CTL {
+        if proc.euid.load(Ordering::Acquire) != 0 {
+            return Err(Errno::Eperm);
+        }
         return Ok(0);
     }
 

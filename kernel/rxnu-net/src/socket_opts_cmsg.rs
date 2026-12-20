@@ -94,6 +94,10 @@ impl NetStack {
                 b.to_vec()
             }
             (SOL_SOCKET_DARWIN, SO_LINGER) => vec![0u8; 8],
+            (
+                SOL_SOCKET_DARWIN,
+                SO_DELEGATED_UUID | SO_NECP_CLIENTUUID | SO_NECP_LISTENUUID,
+            ) => vec![0u8; 16],
             (6, 0x01) => i32::from(s.tcp_nodelay).to_le_bytes().to_vec(),
             (6, 0x02) => (TCP_DEFAULT_MSS as i32).to_le_bytes().to_vec(),
             (6, 0x10) => (s.tcp_keepalive as i32).to_le_bytes().to_vec(),

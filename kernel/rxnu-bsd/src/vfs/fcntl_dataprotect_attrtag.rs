@@ -12,7 +12,10 @@ use crate::proc::BsdProcess;
 pub const F_GETPROTECTIONCLASS: i32 = 63;
 pub const F_SETPROTECTIONCLASS: i32 = 64;
 pub const F_GETPROTECTIONLEVEL: i32 = 77;
-pub const F_ATTRIBUTION_TAG: i32 = 107;
+pub const F_ATTRIBUTION_TAG: i32 = 111;
+pub const F_NOCACHE_EXT: i32 = 112;
+pub const F_ADDSIGS_MAIN_BINARY: i32 = 113;
+pub const F_DIRLSEEK: i32 = 114;
 
 /// Darwin / APFS Data Protection classes (`<sys/fcntl.h>` / `<sys/cprotect.h>`).
 pub const PROTECTION_CLASS_DEFAULT: i32 = 0;

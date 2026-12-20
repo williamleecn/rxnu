@@ -145,7 +145,7 @@ PROC_THREAD_TELEMETRY_C_LINES: tuple[str, ...] = (
     "#include <sys/wait.h>", "#include <unistd.h>",
     "#define RXNU_PROC_PIDEXITREASONBASICINFO 25",
     "#define RXNU_PROC_PIDLISTTHREADIDS 28",
-    "#define RXNU_PROC_PIDTHREADCOUNTS 33",
+    "#define RXNU_PROC_PIDTHREADCOUNTS 34",
     "typedef int (*fn_os_fault_t)(uint32_t, uint64_t, void *, uint32_t, const char *, uint64_t);",
     "struct rxnu_exitreason_basic { uint32_t beri_namespace; uint64_t beri_code; uint64_t beri_flags; uint32_t beri_reason_buf_size; };",
     "static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;",

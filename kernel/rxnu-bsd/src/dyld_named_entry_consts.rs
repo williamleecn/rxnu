@@ -19,11 +19,11 @@ pub const MIG_TASK_REGISTER_DYLD_IMAGE_INFOS: u32 = 3434;
 /// `osfmk/mach/mach_vm.defs`: MIG routine `4811` (`mach_vm_map_kernel` / `mach_vm_map`).
 pub const MIG_MACH_VM_MAP_KERNEL: u32 = 4811;
 
-/// `osfmk/mach/mach_vm.defs`: MIG routine `4813` (`mach_vm_region_recurse`).
-pub const MIG_MACH_VM_REGION_RECURSE: u32 = 4813;
+/// `osfmk/mach/mach_vm.defs`: MIG routine `4815` (`mach_vm_region_recurse`).
+pub const MIG_MACH_VM_REGION_RECURSE: u32 = 4815;
 
-/// `osfmk/mach/mach_vm.defs`: MIG routine `4815` (`mach_make_memory_entry_64`).
-pub const MIG_MACH_MAKE_MEMORY_ENTRY_64: u32 = 4815;
+/// `osfmk/mach/mach_vm.defs`: MIG routine `4817` (`mach_make_memory_entry_64`).
+pub const MIG_MACH_MAKE_MEMORY_ENTRY_64: u32 = 4817;
 
 /// `osfmk/kern/syscall_sw.c`: Mach trap `#90` (`dyld_process_info_notify_get`).
 pub const TRAP_DYLD_PROCESS_INFO_NOTIFY_GET: u32 = 90;

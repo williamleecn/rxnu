@@ -358,30 +358,26 @@ pub fn evaluate_csops_syscall(
             if b.is_empty() { Err(Errno::Einval) } else { copy_cs_blob(&b) }
         }
         CS_OPS_PIDOFFSET => {
-            if user_addr != 0 && user_size >= 8 {
-                write_user(&0u64.to_le_bytes())?;
-            }
+            if user_size < 8 { return Err(Errno::Erange); }
+            if user_addr != 0 { write_user(&0u64.to_le_bytes())?; }
             Ok(0)
         }
-        CS_OPS_CLEAR_LV => {
-            target_sig.lock().status_flags &= !CS_REQUIRE_LV;
-            Ok(0)
-        }
+        CS_OPS_CLEARINSTALLER => Ok(0),
+        CS_OPS_CLEARPLATFORM => { target_sig.lock().status_flags &= !CS_PLATFORM_BINARY; Ok(0) }
+        CS_OPS_CLEAR_LV => { target_sig.lock().status_flags &= !CS_REQUIRE_LV; Ok(0) }
         CS_OPS_VALIDATION_CATEGORY => {
-            if user_size < 4 {
-                return Err(Errno::Erange);
-            }
+            if user_size < 4 { return Err(Errno::Erange); }
             let st = target_sig.lock().status_flags;
-            let category: u32 = if (st & CS_PLATFORM_BINARY) != 0 {
-                CS_VALIDATION_CATEGORY_PLATFORM
-            } else if (st & CS_ADHOC) != 0 {
-                CS_VALIDATION_CATEGORY_NONE
-            } else {
-                CS_VALIDATION_CATEGORY_DEVELOPER_ID
-            };
-            if user_addr != 0 {
-                write_user(&category.to_le_bytes())?;
-            }
+            let cat: u32 = if (st & CS_PLATFORM_BINARY) != 0 { CS_VALIDATION_CATEGORY_PLATFORM } else if (st & CS_ADHOC) != 0 { CS_VALIDATION_CATEGORY_NONE } else { CS_VALIDATION_CATEGORY_DEVELOPER_ID };
+            if user_addr != 0 { write_user(&cat.to_le_bytes())?; }
+            Ok(0)
+        }
+        CS_OPS_CDHASH_WITH_INFO => {
+            if user_size < CS_CDHASH_LEN + 4 { return Err(Errno::Erange); }
+            let mut out = [0u8; CS_CDHASH_LEN + 4];
+            out[..CS_CDHASH_LEN].copy_from_slice(&target_sig.lock().cdhash);
+            out[CS_CDHASH_LEN..].copy_from_slice(&(CS_HASHTYPE_SHA256 as u32).to_le_bytes());
+            if user_addr != 0 { write_user(&out)?; }
             Ok(0)
         }
         _ => Ok(0),

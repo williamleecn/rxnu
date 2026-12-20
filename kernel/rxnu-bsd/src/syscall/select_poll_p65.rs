@@ -14,10 +14,10 @@ impl XnuSyscallRouter {
     ) -> BsdResult<(i64, Option<u64>)> {
         pump_hw_network_io();
         let raw_nfds = frame.arg0_rdi as i32;
-        if raw_nfds < 0 {
+        if !(0..=1024).contains(&raw_nfds) {
             return Err(Errno::Einval);
         }
-        let nfds = (raw_nfds as usize).min(1024);
+        let nfds = raw_nfds as usize;
         let rfds_va = frame.arg1_rsi;
         let wfds_va = frame.arg2_rdx;
         let efds_va = frame.arg3_r10;
@@ -32,12 +32,23 @@ impl XnuSyscallRouter {
                 .lock()
                 .read_user_bytes(timeout_va, 16)
                 .map_err(Errno::from_kern_return)?;
-            let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap()).max(0) as u64;
+            let sec_i64 = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+            if sec_i64 < 0 {
+                return Err(Errno::Einval);
+            }
+            let sec = sec_i64 as u64;
             let sub_ns = if is_pselect {
-                i64::from_le_bytes(raw[8..16].try_into().unwrap()).max(0) as u64
+                let nsec_i64 = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                if !(0..1_000_000_000).contains(&nsec_i64) {
+                    return Err(Errno::Einval);
+                }
+                nsec_i64 as u64
             } else {
-                (i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]).max(0) as u64)
-                    .saturating_mul(1_000)
+                let usec_i32 = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                if !(0..1_000_000).contains(&usec_i32) {
+                    return Err(Errno::Einval);
+                }
+                (usec_i32 as u64).saturating_mul(1_000)
             };
             Some(sec.saturating_mul(1_000_000_000).saturating_add(sub_ns))
         };

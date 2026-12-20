@@ -64,10 +64,12 @@ pub(super) fn encode_vinfo_stat(
 
 pub(super) fn vtype_from_mode(mode: u16) -> i32 {
     match mode & 0o170000 {
+        0o010000 => VFIFO_DARWIN,
         0o040000 => VDIR_DARWIN,
         0o060000 => VBLK_DARWIN,
         0o020000 => VCHR_DARWIN,
         0o120000 => VLNK_DARWIN,
+        0o140000 => VSOCK_DARWIN,
         _ => VREG_DARWIN,
     }
 }
@@ -129,9 +131,21 @@ impl RamFs {
             PROC_PIDREGIONINFO | PROC_PIDREGIONPATHINFO | PROC_PIDREGIONPATHINFO2 | PROC_PIDREGIONPATHINFO3 => {
                 self.query_proc_region_or_path_info(meta, flavor, arg, buffersize)
             }
-            PROC_PIDUNIQIDENTIFIERINFO | PROC_PIDCOALITIONINFO | PROC_PIDORIGINATORINFO => {
+            PROC_PIDUNIQIDENTIFIERINFO | PROC_PIDCOALITIONINFO | PROC_PIDNOTEEXIT | PROC_PIDORIGINATORINFO => {
                 self.query_proc_identity_or_coalition_info(pid, meta, flavor, buffersize)
             }
+            PROC_PIDT_BSDINFOWITHUNIQID => {
+                if buffersize == 0 { return Some(Ok((Vec::new(), 192))); }
+                let (bsd, _) = self.query_proc_info_with_arg(PROC_INFO_CALL_PIDINFO, pid as i32, PROC_PIDTBSDINFO, 0, 136).ok()?;
+                let (uid_b, _) = self.query_proc_identity_or_coalition_info(pid, meta, PROC_PIDUNIQIDENTIFIERINFO, 56)?.ok()?;
+                let mut out = vec![0u8; 192];
+                out[..bsd.len().min(136)].copy_from_slice(&bsd[..bsd.len().min(136)]);
+                out[136..136 + uid_b.len().min(56)].copy_from_slice(&uid_b[..uid_b.len().min(56)]);
+                let take = 192.min(buffersize);
+                out.truncate(take);
+                Some(Ok((out, take as i64)))
+            }
+            PROC_PIDLISTDYNKQUEUES => Some(Ok((Vec::new(), 0))),
             PROC_PIDIPCTABLEINFO | PROC_PIDDYLDINFO => {
                 self.query_proc_ipc_or_dyld_info(meta, flavor, buffersize)
             }
@@ -143,8 +157,8 @@ impl RamFs {
             | PROC_PIDTHREADINFO
             | PROC_PIDTHREADID64INFO
             | PROC_PIDTHREADPATHINFO
+            | PROC_PIDTHREADSCHEDINFO
             | PROC_PIDTHREADCOUNTS
-            | PROC_PIDTHREADCOUNTS_DARWIN
             | PROC_PIDEXITREASONINFO
             | PROC_PIDEXITREASONBASICINFO => {
                 self.query_proc_thread_or_exitreason_info(pid, meta, flavor, arg, buffersize)
@@ -332,12 +346,12 @@ impl RamFs {
         if buf_va == 0 && frame.arg5_r9 != 0 { return Err(Errno::Efault); }
         let allow_self_zero = matches!(
             flavor,
-            PROC_PIDIPCTABLEINFO | PROC_PIDUNIQIDENTIFIERINFO | PROC_PIDARCHINFO
-                | PROC_PIDCOALITIONINFO | PROC_PIDORIGINATORINFO | PROC_PIDLISTUPTRS
-                | PROC_PIDDYLDINFO | PROC_PIDPLATFORMINFO | PROC_PIDWORKQUEUEINFO
+            PROC_PIDIPCTABLEINFO | PROC_PIDUNIQIDENTIFIERINFO | PROC_PIDT_BSDINFOWITHUNIQID | PROC_PIDARCHINFO
+                | PROC_PIDCOALITIONINFO | PROC_PIDNOTEEXIT | PROC_PIDORIGINATORINFO | PROC_PIDLISTUPTRS
+                | PROC_PIDLISTDYNKQUEUES | PROC_PIDDYLDINFO | PROC_PIDPLATFORMINFO | PROC_PIDWORKQUEUEINFO
                 | PROC_PIDLISTTHREADS | PROC_PIDLISTTHREADIDS | PROC_PIDTHREADINFO
-                | PROC_PIDTHREADID64INFO | PROC_PIDTHREADPATHINFO | PROC_PIDTHREADCOUNTS
-                | PROC_PIDTHREADCOUNTS_DARWIN | PROC_PIDEXITREASONINFO | PROC_PIDEXITREASONBASICINFO
+                | PROC_PIDTHREADID64INFO | PROC_PIDTHREADPATHINFO | PROC_PIDTHREADSCHEDINFO | PROC_PIDTHREADCOUNTS
+                | PROC_PIDEXITREASONINFO | PROC_PIDEXITREASONBASICINFO
         ) || (flavor == PROC_PIDLISTFILEPORTS && arg != 0);
         let pid = if callnum == PROC_INFO_CALL_PIDINFO && raw_pid == 0 && allow_self_zero {
             proc.pid as i32

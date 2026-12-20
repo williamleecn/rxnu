@@ -1,0 +1,74 @@
+//! XNU `xnu-12377.121.6` (macOS 26.5 Tahoe / Darwin 25) Batch C Parity Tests:
+//! VM flags/32-bit range, `mach_vm` (`4800..4829`) & `vm_map` (`3800..3833`) MIG IDs,
+//! IOKit `2813`/`2814`/`2842`/`2844`/`2858`/`2882`/`2888`/`2889` MIG IDs, and `AppleSMC`.
+
+#![forbid(unsafe_code)]
+
+use rio_kit::IoRegistry;
+use rxnu_bsd::dyld_named_entry::{
+    MIG_MACH_MAKE_MEMORY_ENTRY_64, MIG_MACH_VM_MAP_KERNEL, MIG_MACH_VM_REGION_RECURSE,
+};
+use rxnu_bsd::mach_vm_purgable_consts::{
+    MIG_MACH_VM_COPY, MIG_MACH_VM_MACHINE_ATTRIBUTE, MIG_MACH_VM_MAKE_MEMORY_ENTRY,
+    MIG_MACH_VM_MSYNC, MIG_MACH_VM_PAGE_RANGE_QUERY, MIG_MACH_VM_PURGABLE_CONTROL,
+    MIG_MACH_VM_REALLOCATE, MIG_MACH_VM_REMAP, MIG_MACH_VM_REMAP_NEW,
+};
+use rxnu_mach::vm::{
+    USER_TASK_VM_32BIT_BASE, USER_TASK_VM_32BIT_LIMIT, VM_FLAGS_ALIAS_MASK, VM_FLAGS_ANYWHERE,
+    VM_FLAGS_MTE, VM_FLAGS_PERMANENT, VM_FLAGS_PURGABLE, VM_FLAGS_TPRO,
+};
+use rxnu_mig_iokit::consts::{
+    MIG_IOKIT_GET_MATCHING_SERVICES_BIN_XNU25, MIG_IOKIT_REGISTRY_ENTRY_GET_CHILD_ITERATOR,
+    MIG_IOKIT_REGISTRY_ENTRY_GET_PARENT_ITERATOR,
+    MIG_IOKIT_REGISTRY_ENTRY_GET_PROPERTIES_BIN_BUF,
+    MIG_IOKIT_REGISTRY_ENTRY_GET_PROPERTY_BIN_BUF, MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_OOL_XNU25,
+    MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_XNU25, MIG_IOKIT_SERVICE_REQUEST_PROBE,
+    MIG_MACH_VM_REALLOCATE as MIG_IOKIT_MACH_VM_REALLOCATE,
+    MIG_MACH_VM_REMAP_NEW as MIG_IOKIT_MACH_VM_REMAP_NEW,
+};
+
+#[test]
+fn test_xnu25_batch_c_vm_flags_and_32bit_range() {
+    assert_eq!(USER_TASK_VM_32BIT_BASE, 0x1000_0000);
+    assert_eq!(USER_TASK_VM_32BIT_LIMIT, 0x1_0000_0000);
+    assert_eq!(VM_FLAGS_ANYWHERE, 0x0000_0001);
+    assert_eq!(VM_FLAGS_PURGABLE, 0x0000_0002);
+    assert_eq!(VM_FLAGS_PERMANENT, 0x0000_0080);
+    assert_eq!(VM_FLAGS_TPRO, 0x0000_1000);
+    assert_eq!(VM_FLAGS_MTE, 0x0000_2000);
+    assert_eq!(VM_FLAGS_ALIAS_MASK, 0xFF00_0000);
+}
+
+#[test]
+fn test_xnu25_batch_c_mach_vm_mig_ids() {
+    assert_eq!(MIG_MACH_VM_COPY, 4807);
+    assert_eq!(MIG_MACH_VM_MSYNC, 4809);
+    assert_eq!(MIG_MACH_VM_MAP_KERNEL, 4811);
+    assert_eq!(MIG_MACH_VM_MACHINE_ATTRIBUTE, 4812);
+    assert_eq!(MIG_MACH_VM_REMAP, 4813);
+    assert_eq!(MIG_MACH_VM_REGION_RECURSE, 4815);
+    assert_eq!(MIG_MACH_VM_MAKE_MEMORY_ENTRY, 4817);
+    assert_eq!(MIG_MACH_MAKE_MEMORY_ENTRY_64, 4817);
+    assert_eq!(MIG_MACH_VM_PURGABLE_CONTROL, 4818);
+    assert_eq!(MIG_MACH_VM_PAGE_RANGE_QUERY, 4820);
+    assert_eq!(MIG_MACH_VM_REMAP_NEW, 4821);
+    assert_eq!(MIG_IOKIT_MACH_VM_REMAP_NEW, 4821);
+    assert_eq!(MIG_MACH_VM_REALLOCATE, 4829);
+    assert_eq!(MIG_IOKIT_MACH_VM_REALLOCATE, 4829);
+}
+
+#[test]
+fn test_xnu25_batch_c_iokit_mig_ids_and_applesmc() {
+    assert_eq!(MIG_IOKIT_REGISTRY_ENTRY_GET_CHILD_ITERATOR, 2813);
+    assert_eq!(MIG_IOKIT_REGISTRY_ENTRY_GET_PARENT_ITERATOR, 2814);
+    assert_eq!(MIG_IOKIT_SERVICE_REQUEST_PROBE, 2842);
+    assert_eq!(MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_XNU25, 2844);
+    assert_eq!(MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_OOL_XNU25, 2858);
+    assert_eq!(MIG_IOKIT_GET_MATCHING_SERVICES_BIN_XNU25, 2882);
+    assert_eq!(MIG_IOKIT_REGISTRY_ENTRY_GET_PROPERTIES_BIN_BUF, 2888);
+    assert_eq!(MIG_IOKIT_REGISTRY_ENTRY_GET_PROPERTY_BIN_BUF, 2889);
+
+    let reg = IoRegistry::new();
+    let pe = reg.platform_expert_entry();
+    assert!(pe.children().iter().any(|c| c.name() == "AppleSMC"));
+}

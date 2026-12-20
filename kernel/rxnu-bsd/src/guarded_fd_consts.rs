@@ -36,7 +36,8 @@ pub const GUARD_FILEPORT: u32 = 1 << 3;
 pub const GUARD_WRITE: u32 = 1 << 4;
 
 /// Bitmask of all valid Darwin `GUARD_*` descriptor protection flags (`0x1F`).
-pub const GUARD_ALL_VALID_MASK: u32 = 0xFFFF;
+pub const GUARD_ALL_VALID_MASK: u32 =
+    GUARD_CLOSE | GUARD_DUP | GUARD_SOCKET_IPC | GUARD_FILEPORT | GUARD_WRITE;
 
 /// `enum guard_fd_exception_codes` (`xnu/bsd/sys/guarded.h`) — `EXC_GUARD` (`GUARD_TYPE_FD`) flavors:
 /// Attempted `close(2)` or `dup2` target overwrite of a guarded descriptor.

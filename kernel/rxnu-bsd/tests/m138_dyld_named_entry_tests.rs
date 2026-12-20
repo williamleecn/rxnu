@@ -16,8 +16,8 @@ fn test_m138_01_dyld_named_entry_constants_and_mig_identifiers() {
     assert_eq!(CTL_KERN_DYLD_NAMED_ENTRY_SUMMARY, 219);
     assert_eq!(MIG_TASK_REGISTER_DYLD_IMAGE_INFOS, 3434);
     assert_eq!(MIG_MACH_VM_MAP_KERNEL, 4811);
-    assert_eq!(MIG_MACH_VM_REGION_RECURSE, 4813);
-    assert_eq!(MIG_MACH_MAKE_MEMORY_ENTRY_64, 4815);
+    assert_eq!(MIG_MACH_VM_REGION_RECURSE, 4815);
+    assert_eq!(MIG_MACH_MAKE_MEMORY_ENTRY_64, 4817);
     assert_eq!(TRAP_DYLD_PROCESS_INFO_NOTIFY_GET, 90);
     assert_eq!(IKOT_NAMED_ENTRY, 25);
     assert_eq!(MAP_MEM_NAMED_CREATE, 0x0200_0000);

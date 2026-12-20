@@ -221,14 +221,17 @@ impl KauthAclExtSubsystem {
     pub fn handle_sys_access_extended(&self, proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
         let (entries_va, size, results_va, req_uid) = (frame.arg0_rdi, frame.arg1_rsi as usize, frame.arg2_rdx, frame.arg3_r10 as u32);
         if entries_va == 0 || results_va == 0 { return Err(Errno::Efault); }
-        if size < ACCESSX_DESCRIPTOR_SIZE || size > ACCESSX_MAX_TABLESIZE { return Err(Errno::Einval); }
+        if size > ACCESSX_MAX_TABLESIZE { return Err(Errno::Enomem); }
+        if size < ACCESSX_DESCRIPTOR_SIZE { return Err(Errno::Einval); }
 
+        const KAUTH_UID_NONE_DARWIN: u32 = !0u32 - 100;
+        let is_self_uid = req_uid == 0 || req_uid == KAUTH_ID_UNCHANGED || req_uid == KAUTH_UID_NONE_DARWIN;
         let (caller_euid, caller_ruid, caller_egid) = (
             proc.euid.load(Ordering::Acquire), proc.ruid.load(Ordering::Acquire), proc.egid.load(Ordering::Acquire),
         );
         let (check_uid, check_gid) = if caller_euid == 0 {
-            if req_uid == 0 || req_uid == KAUTH_ID_UNCHANGED { (0, caller_egid) } else { (req_uid, KAUTH_DEFAULT_NONROOT_GID) }
-        } else if req_uid == 0 || req_uid == KAUTH_ID_UNCHANGED || req_uid == caller_euid {
+            if is_self_uid { (0, caller_egid) } else { (req_uid, KAUTH_DEFAULT_NONROOT_GID) }
+        } else if is_self_uid || req_uid == caller_euid {
             (caller_euid, caller_egid)
         } else if req_uid == caller_ruid {
             (caller_ruid, proc.gid.load(Ordering::Acquire))

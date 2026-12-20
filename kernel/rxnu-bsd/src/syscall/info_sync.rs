@@ -121,49 +121,33 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
 
-            SYS_NANOSLEEP => {
-                if is_native {
-                    let rp = proc
-                        .task
-                        .vm
-                        .lock()
-                        .read_user_cstring(frame.arg0_rdi, 1024)
-                        .map_err(Errno::from_kern_return)?;
-                    let cwd = proc.cwd.lock().clone();
-                    let path = resolve_cwd_path(&cwd, &rp)?;
-                    let buf_va = frame.arg1_rsi;
-                    let cap = frame.arg2_rdx as usize;
-                    let opts = frame.arg3_r10 as i32;
-                    let blob = proc.vfs.list_xattrs_nul_blob(&path, opts)?;
-                    if buf_va == 0 {
-                        return Ok(blob.len() as i64);
-                    }
-                    if cap < blob.len() {
-                        return Err(Errno::Erange);
-                    }
-                    if !blob.is_empty() {
-                        proc.task
-                            .vm
-                            .lock()
-                            .write_user_bytes(buf_va, &blob)
-                            .map_err(Errno::from_kern_return)?;
-                    }
-                    return Ok(blob.len() as i64);
-                }
-                let raw = proc
+            SYS_LISTXATTR => {
+                let rp = proc
                     .task
                     .vm
                     .lock()
-                    .read_user_bytes(frame.arg0_rdi, 16)
+                    .read_user_cstring(frame.arg0_rdi, 1024)
                     .map_err(Errno::from_kern_return)?;
-                let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap()).max(0) as u64;
-                let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap()).max(0) as u64;
-                let wait_ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
-                let deadline = monotonic_ns().saturating_add(wait_ns);
-                if crate::sched::sleep_until_deadline_or_signal(deadline, proc) {
-                    return Err(Errno::Eintr);
+                let cwd = proc.cwd.lock().clone();
+                let path = resolve_cwd_path(&cwd, &rp)?;
+                let buf_va = frame.arg1_rsi;
+                let cap = frame.arg2_rdx as usize;
+                let opts = frame.arg3_r10 as i32;
+                let blob = proc.vfs.list_xattrs_nul_blob(&path, opts)?;
+                if buf_va == 0 {
+                    return Ok(blob.len() as i64);
                 }
-                Ok(0)
+                if cap < blob.len() {
+                    return Err(Errno::Erange);
+                }
+                if !blob.is_empty() {
+                    proc.task
+                        .vm
+                        .lock()
+                        .write_user_bytes(buf_va, &blob)
+                        .map_err(Errno::from_kern_return)?;
+                }
+                Ok(blob.len() as i64)
             }
 
             SYS_SEMWAIT_SIGNAL | SYS_SEMWAIT_SIGNAL_NOCANCEL => {

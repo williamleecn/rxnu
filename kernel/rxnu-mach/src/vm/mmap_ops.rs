@@ -312,4 +312,44 @@ impl TaskVmSpace {
         self.map_mmap_anonymous_lazy_inner(addr_hint, fixed_overwrite, size_bytes, prot, true)
     }
 
+    /// Maps an anonymous lazy region strictly below 4 GiB (`MAP_32BIT = 0x8000`).
+    pub fn map_mmap_anonymous_lazy_32bit(
+        &mut self,
+        addr_hint: u64,
+        fixed_overwrite: bool,
+        size_bytes: usize,
+        prot: VmProt,
+    ) -> Result<u64, KernReturn> {
+        if size_bytes == 0 {
+            return Err(KernReturn::InvalidArgument);
+        }
+        let _ = prot.to_page_perms()?;
+        let aligned_size = align_up_page(size_bytes);
+        let target_va = if fixed_overwrite {
+            let end = addr_hint
+                .checked_add(aligned_size as u64)
+                .ok_or(KernReturn::InvalidAddress)?;
+            if addr_hint == 0 || (addr_hint & 0xFFF) != 0 || end > USER_TASK_VM_32BIT_LIMIT {
+                return Err(KernReturn::InvalidArgument);
+            }
+            self.unmap_range(addr_hint, aligned_size)?;
+            addr_hint
+        } else {
+            self.reserve_va_range_32bit(aligned_size)?
+        };
+        self.vmas.insert(
+            target_va,
+            VmaArea {
+                start_vaddr: target_va,
+                size_bytes: aligned_size,
+                unaligned_len: size_bytes,
+                prot,
+                is_jit: false,
+                user_tag: 0,
+                source: VmaSource::AnonymousZero,
+            },
+        );
+        Ok(target_va)
+    }
+
 }

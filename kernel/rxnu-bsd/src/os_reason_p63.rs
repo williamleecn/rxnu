@@ -195,8 +195,6 @@ impl OsReasonSubsystem {
             return Err(Errno::Eperm);
         }
 
-        proc.vfs.signal_pid(target_pid, SIGKILL)?;
-
         let payload_va = frame.arg3_r10;
         let payload_sz = frame.arg4_r8 as u32;
         let reason_str_va = frame.arg5_r9;
@@ -215,6 +213,8 @@ impl OsReasonSubsystem {
             user_flags,
             0,
         );
+
+        proc.vfs.signal_pid(target_pid, SIGKILL)?;
         self.terminate_records.fetch_add(1, Ordering::Relaxed);
         Ok(0)
     }

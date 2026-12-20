@@ -67,6 +67,7 @@ pub const CS_OPS_TEAMID: u32 = 14;
 pub const CS_OPS_CLEAR_LV: u32 = 15;
 pub const CS_OPS_DER_ENTITLEMENTS_BLOB: u32 = 16;
 pub const CS_OPS_VALIDATION_CATEGORY: u32 = 17;
+pub const CS_OPS_CDHASH_WITH_INFO: u32 = 18;
 
 // `csops` status flags (`xnu/bsd/sys/codesign.h`)
 pub const CS_VALID: u32 = 0x0000_0001;

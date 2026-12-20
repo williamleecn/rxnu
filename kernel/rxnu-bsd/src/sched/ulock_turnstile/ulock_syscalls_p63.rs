@@ -78,7 +78,19 @@ pub fn handle_sys_bsdthread_ctl(
         BSDTHREAD_CTL_QOS_MAX_PARALLELISM => Ok(online_cpu_count().max(1) as i64),
         BSDTHREAD_CTL_SET_QOS => {
             let target_tid = resolve_target_tid(arg1);
-            let qos = ((arg2 & 0xFF) as u8).min(THREAD_QOS_USER_INTERACTIVE);
+            let raw_prio = if arg2 >= 0x1000 {
+                // XNU `bsdthread_ctl(SET_QOS, kport, tsd_slot_va, rel_prio)` reads a `pthread_priority_t`
+                // from the user TSD pointer when `arg2` is a user VA.
+                let mut vm = proc.task.vm.lock();
+                if let Ok(b) = vm.read_user_bytes(arg2, 8) {
+                    u64::from_le_bytes(b[0..8].try_into().unwrap())
+                } else {
+                    arg2
+                }
+            } else {
+                arg2
+            };
+            let qos = ((raw_prio & 0xFF) as u8).min(THREAD_QOS_USER_INTERACTIVE);
             let rel_prio = arg3 as i32;
             let base = qos_tier_to_base_priority(qos, rel_prio);
             set_thread_qos_and_base_priority(target_tid, qos, base, 0);
@@ -95,7 +107,19 @@ pub fn handle_sys_bsdthread_ctl(
             Ok(0)
         }
         BSDTHREAD_CTL_SET_SELF_THREADNAME => {
-            proc.vfs.set_self_threadname_from_user(proc, caller_tid, arg1, arg2 as usize)
+            if arg1 < 0x1000 {
+                Ok(0)
+            } else {
+                proc.vfs.set_self_threadname_from_user(proc, caller_tid, arg1, arg2 as usize)
+            }
+        }
+        BSDTHREAD_CTL_DISPATCH_APPLY_ATTR => {
+            let _ = (arg1, arg2, arg3);
+            Ok(0)
+        }
+        BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK => {
+            let _ = (arg1, arg2, arg3);
+            Ok(0)
         }
         BSDTHREAD_CTL_GET_QOS => {
             let target_tid = resolve_target_tid(arg1);

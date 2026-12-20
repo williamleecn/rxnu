@@ -80,11 +80,11 @@ fn rd_u64(b: &[u8], o: usize) -> u64 { u64::from_le_bytes(b[o..o + 8].try_into()
 
 #[test]
 fn test_p63_01_m312_darwin25_proc_info_constants_and_wire_sizes() {
-    assert_eq!((PROC_INFO_CALL_LISTCOALITIONS, PROC_INFO_CALL_CANUSEFGHW, PROC_INFO_CALL_UDATA_INFO), (10, 11, 13));
+    assert_eq!((PROC_INFO_CALL_LISTCOALITIONS, PROC_INFO_CALL_CANUSEFGHW, PROC_INFO_CALL_UDATA_INFO), (11, 12, 14));
     assert_eq!((LISTCOALITIONS_ALL_COALS, LISTCOALITIONS_SINGLE_TYPE, SIZEOF_PROCINFO_COALINFO), (1, 2, 40));
     assert_eq!((PROC_UDATA_INFO_GET, PROC_UDATA_INFO_SET, SIZEOF_PROC_UDATA_INFO), (1, 2, 8));
-    assert_eq!((PROC_PIDIPCTABLEINFO, SIZEOF_PROC_IPCTABLEINFO), (16, 8));
-    assert_eq!((PROC_PIDDYLDINFO, SIZEOF_PROC_DYLDINFO, DYLD_ALL_IMAGE_INFO_64), (27, 24, 2));
+    assert_eq!((PROC_PIDIPCTABLEINFO, SIZEOF_PROC_IPCTABLEINFO), (32, 8));
+    assert_eq!((PROC_PIDDYLDINFO, SIZEOF_PROC_DYLDINFO, DYLD_ALL_IMAGE_INFO_64), (1027, 24, 2));
 }
 
 #[test]
@@ -179,26 +179,26 @@ fn test_p63_07_listcoalitions_single_type_filter_and_live_sys_coalition_create()
     assert!(new_cid >= 2);
 
     // `ALL_COALS` now has 2 coalitions x 2 types = 4 records (`160` bytes)
-    assert_eq!(e.ok(SYS_PROC_INFO, 10, LISTCOALITIONS_ALL_COALS as u64, 0, 0, 0, 0), 160);
-    assert_eq!(e.ok(SYS_PROC_INFO, 10, LISTCOALITIONS_ALL_COALS as u64, 0, 0, e.va + 64, 256), 160);
+    assert_eq!(e.ok(SYS_PROC_INFO, PROC_INFO_CALL_LISTCOALITIONS as u64, LISTCOALITIONS_ALL_COALS as u64, 0, 0, 0, 0), 160);
+    assert_eq!(e.ok(SYS_PROC_INFO, PROC_INFO_CALL_LISTCOALITIONS as u64, LISTCOALITIONS_ALL_COALS as u64, 0, 0, e.va + 64, 256), 160);
 
     // `SINGLE_TYPE` for `COALITION_TYPE_JETSAM (1)` returns 2 records (`80` bytes), both via libproc and slot conventions
-    assert_eq!(e.ok(SYS_PROC_INFO, 10, LISTCOALITIONS_SINGLE_TYPE as u64, COALITION_TYPE_JETSAM as u64, 0, e.va + 256, 160), 80);
+    assert_eq!(e.ok(SYS_PROC_INFO, PROC_INFO_CALL_LISTCOALITIONS as u64, LISTCOALITIONS_SINGLE_TYPE as u64, COALITION_TYPE_JETSAM as u64, 0, e.va + 256, 160), 80);
     let jraw = e.read_vm(e.va + 256, 80);
     assert_eq!((rd_u64(&jraw, 0), rd_u32(&jraw, 8), rd_u64(&jraw, 16)), (COALITION_ID_KERNEL, COALITION_TYPE_JETSAM, 1));
     assert_eq!((rd_u64(&jraw, 40), rd_u32(&jraw, 48), rd_u64(&jraw, 56)), (new_cid, COALITION_TYPE_JETSAM, 1));
 
-    assert_eq!(e.ok(SYS_PROC_INFO, 10, 0, LISTCOALITIONS_SINGLE_TYPE as u64, COALITION_TYPE_RESOURCE as u64, e.va + 512, 160), 80);
+    assert_eq!(e.ok(SYS_PROC_INFO, PROC_INFO_CALL_LISTCOALITIONS as u64, 0, LISTCOALITIONS_SINGLE_TYPE as u64, COALITION_TYPE_RESOURCE as u64, e.va + 512, 160), 80);
     assert_eq!(rd_u32(&e.read_vm(e.va + 512, 80), 8), COALITION_TYPE_RESOURCE);
 }
 
 #[test]
 fn test_p63_08_listcoalitions_validation_einval_efault_and_buffer_clamping() {
     let mut e = TestEnv::new(6310, 1);
-    assert_eq!(e.err(SYS_PROC_INFO, 10, 99, 0, 0, e.va, 80), Errno::Einval.code());
-    assert_eq!(e.err(SYS_PROC_INFO, 10, LISTCOALITIONS_SINGLE_TYPE as u64, 7, 0, e.va, 80), Errno::Einval.code());
-    assert_eq!(e.err(SYS_PROC_INFO, 10, LISTCOALITIONS_ALL_COALS as u64, 0, 0, 0, 80), Errno::Efault.code());
-    assert_eq!(e.ok(SYS_PROC_INFO, 10, LISTCOALITIONS_ALL_COALS as u64, 0, 0, e.va, 50), 40);
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_LISTCOALITIONS as u64, 99, 0, 0, e.va, 80), Errno::Einval.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_LISTCOALITIONS as u64, LISTCOALITIONS_SINGLE_TYPE as u64, 7, 0, e.va, 80), Errno::Einval.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_LISTCOALITIONS as u64, LISTCOALITIONS_ALL_COALS as u64, 0, 0, 0, 80), Errno::Efault.code());
+    assert_eq!(e.ok(SYS_PROC_INFO, PROC_INFO_CALL_LISTCOALITIONS as u64, LISTCOALITIONS_ALL_COALS as u64, 0, 0, e.va, 50), 40);
 }
 
 #[test]
@@ -213,10 +213,10 @@ fn test_p63_09_canusefghw_callnum11_live_pid_reason_write_and_null_buffer_ok() {
 #[test]
 fn test_p63_10_canusefghw_callnum11_einval_esrch_and_efault_guards() {
     let mut e = TestEnv::new(6312, 1);
-    assert_eq!(e.err(SYS_PROC_INFO, 11, 0, 0, 0, e.va, 4), Errno::Einval.code());
-    assert_eq!(e.err(SYS_PROC_INFO, 11, (-5i32) as u32 as u64, 0, 0, e.va, 4), Errno::Einval.code());
-    assert_eq!(e.err(SYS_PROC_INFO, 11, 888_888, 0, 0, e.va, 4), Errno::Esrch.code());
-    assert_eq!(e.err(SYS_PROC_INFO, 11, 6312, 0, 0, 0, 4), Errno::Efault.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_CANUSEFGHW as u64, 0, 0, 0, e.va, 4), Errno::Einval.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_CANUSEFGHW as u64, (-5i32) as u32 as u64, 0, 0, e.va, 4), Errno::Einval.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_CANUSEFGHW as u64, 888_888, 0, 0, e.va, 4), Errno::Esrch.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_CANUSEFGHW as u64, 6312, 0, 0, 0, 4), Errno::Efault.code());
 }
 
 #[test]
@@ -228,10 +228,10 @@ fn test_p63_11_udata_info_callnum13_default_zero_set_and_get_roundtrip_with_pid_
 
     let magic_tok = 0x5258_4E55_2607_6200u64;
     e.write_vm(e.va + 16, &magic_tok.to_le_bytes());
-    assert_eq!(e.ok(SYS_PROC_INFO, 13, 0, PROC_UDATA_INFO_SET as u64, 0, e.va + 16, 8), 0);
-    assert_eq!(e.ok(SYS_PROC_INFO, 13, 6313, PROC_UDATA_INFO_GET as u64, 0, e.va + 32, 8), 0);
+    assert_eq!(e.ok(SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, 0, PROC_UDATA_INFO_SET as u64, 0, e.va + 16, 8), 0);
+    assert_eq!(e.ok(SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, 6313, PROC_UDATA_INFO_GET as u64, 0, e.va + 32, 8), 0);
     assert_eq!(rd_u64(&e.read_vm(e.va + 32, 8), 0), magic_tok);
-    assert_eq!(e.ok(SYS_PROC_INFO, 13, 0, PROC_UDATA_INFO_GET as u64, 0, e.va + 48, 8), 0);
+    assert_eq!(e.ok(SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, 0, PROC_UDATA_INFO_GET as u64, 0, e.va + 48, 8), 0);
     assert_eq!(rd_u64(&e.read_vm(e.va + 48, 8), 0), magic_tok);
 }
 
@@ -240,28 +240,28 @@ fn test_p63_12_udata_info_callnum13_non_self_set_eperm_and_cross_proc_get() {
     let mut e = TestEnv::new(6314, 1);
     let peer = BsdProcess::spawn_new_with_ppid(6394, 6314, 0, Arc::clone(&e.vfs), false);
     e.write_vm(e.va, &0x1122_3344_5566_7788u64.to_le_bytes());
-    assert_eq!(e.err(SYS_PROC_INFO, 13, 6394, PROC_UDATA_INFO_SET as u64, 0, e.va, 8), Errno::Eperm.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, 6394, PROC_UDATA_INFO_SET as u64, 0, e.va, 8), Errno::Eperm.code());
 
     // Peer sets its own UDATA token, then caller reads peer's UDATA token via `GET`
     let p_va = peer.task.vm.lock().map_mach_vm_anonymous_lazy(0, true, false, 4096, 0, VmProt::RW).unwrap();
     peer.task.vm.lock().write_user_bytes(p_va, &0xCAFE_BABE_1234_5678u64.to_le_bytes()).unwrap();
     assert!(matches!(
-        e.dispatch_for(&peer, SYS_PROC_INFO, 13, 6394, PROC_UDATA_INFO_SET as u64, 0, p_va, 8),
+        e.dispatch_for(&peer, SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, 6394, PROC_UDATA_INFO_SET as u64, 0, p_va, 8),
         SyscallAction::ReturnToUser(0)
     ));
-    assert_eq!(e.ok(SYS_PROC_INFO, 13, 6394, PROC_UDATA_INFO_GET as u64, 0, e.va + 16, 8), 0);
+    assert_eq!(e.ok(SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, 6394, PROC_UDATA_INFO_GET as u64, 0, e.va + 16, 8), 0);
     assert_eq!(rd_u64(&e.read_vm(e.va + 16, 8), 0), 0xCAFE_BABE_1234_5678);
 }
 
 #[test]
 fn test_p63_13_udata_info_callnum13_einval_efault_and_esrch_guards() {
     let mut e = TestEnv::new(6315, 1);
-    assert_eq!(e.err(SYS_PROC_INFO, 13, 6315, PROC_UDATA_INFO_GET as u64, 0, 0, 8), Errno::Efault.code());
-    assert_eq!(e.err(SYS_PROC_INFO, 13, 6315, PROC_UDATA_INFO_GET as u64, 0, e.va, 4), Errno::Einval.code());
-    assert_eq!(e.err(SYS_PROC_INFO, 13, 6315, PROC_UDATA_INFO_SET as u64, 0, e.va, 16), Errno::Einval.code());
-    assert_eq!(e.err(SYS_PROC_INFO, 13, 6315, 99, 0, e.va, 8), Errno::Einval.code());
-    assert_eq!(e.err(SYS_PROC_INFO, 13, (-1i32) as u32 as u64, 1, 0, e.va, 8), Errno::Einval.code());
-    assert_eq!(e.err(SYS_PROC_INFO, 13, 777_777, PROC_UDATA_INFO_GET as u64, 0, e.va, 8), Errno::Esrch.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, 6315, PROC_UDATA_INFO_GET as u64, 0, 0, 8), Errno::Efault.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, 6315, PROC_UDATA_INFO_GET as u64, 0, e.va, 4), Errno::Einval.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, 6315, PROC_UDATA_INFO_SET as u64, 0, e.va, 16), Errno::Einval.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, 6315, 99, 0, e.va, 8), Errno::Einval.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, (-1i32) as u32 as u64, 1, 0, e.va, 8), Errno::Einval.code());
+    assert_eq!(e.err(SYS_PROC_INFO, PROC_INFO_CALL_UDATA_INFO as u64, 777_777, PROC_UDATA_INFO_GET as u64, 0, e.va, 8), Errno::Esrch.code());
 }
 
 #[test]

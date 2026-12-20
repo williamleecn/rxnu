@@ -33,6 +33,14 @@ pub(crate) fn handle_sys_getsockopt(
                 xu
             }
             (0, 2 | 3) => (proc.pid as i32).to_le_bytes().to_vec(),
+            (0, 4 | 5) => vec![0u8; 16],
+            (0, 6) => {
+                let mut tok = vec![0u8; 32];
+                tok[4..8].copy_from_slice(&proc.euid.load(core::sync::atomic::Ordering::Acquire).to_le_bytes());
+                tok[8..12].copy_from_slice(&proc.egid.load(core::sync::atomic::Ordering::Acquire).to_le_bytes());
+                tok[20..24].copy_from_slice(&proc.pid.to_le_bytes());
+                tok
+            }
             _ => 0i32.to_le_bytes().to_vec(),
         };
         ConnectxSubsystem::write_clamped_sockopt(proc, optval_va, optlen_va, &payload)?;
@@ -75,16 +83,44 @@ pub(crate) fn handle_sys_getsockopt(
             _ => {}
         }
     }
-    if level == 0 && optname == 1 && proc.vfs.net_stack.socket_domain(sid) != Ok(1) {
-        let _ = ConnectxSubsystem::read_getsockopt_cap(proc, optlen_va, 0)?;
-        if optlen_va != 0 {
-            proc.task
-                .vm
-                .lock()
-                .write_user_bytes(optlen_va, &0u32.to_le_bytes())
-                .map_err(Errno::from_kern_return)?;
+    if level == rxnu_net::SOL_LOCAL {
+        if proc.vfs.net_stack.socket_domain(sid) == Ok(1) {
+            let euid = proc.euid.load(core::sync::atomic::Ordering::Acquire);
+            let egid = proc.egid.load(core::sync::atomic::Ordering::Acquire);
+            let payload: Vec<u8> = match optname {
+                rxnu_net::LOCAL_PEERCRED => {
+                    let mut xu = vec![0u8; 76];
+                    xu[4..8].copy_from_slice(&euid.to_le_bytes());
+                    xu[8..10].copy_from_slice(&1i16.to_le_bytes());
+                    xu[12..16].copy_from_slice(&egid.to_le_bytes());
+                    xu
+                }
+                rxnu_net::LOCAL_PEERPID | rxnu_net::LOCAL_PEEREPID => {
+                    (proc.pid as i32).to_le_bytes().to_vec()
+                }
+                rxnu_net::LOCAL_PEERUUID | rxnu_net::LOCAL_PEEREUUID => vec![0u8; 16],
+                rxnu_net::LOCAL_PEERTOKEN => {
+                    let mut tok = vec![0u8; 32];
+                    tok[4..8].copy_from_slice(&euid.to_le_bytes());
+                    tok[8..12].copy_from_slice(&egid.to_le_bytes());
+                    tok[20..24].copy_from_slice(&proc.pid.to_le_bytes());
+                    tok
+                }
+                _ => return Err(Errno::Enoprotoopt),
+            };
+            ConnectxSubsystem::write_clamped_sockopt(proc, optval_va, optlen_va, &payload)?;
+            return Ok(0);
+        } else if optname == rxnu_net::LOCAL_PEERCRED {
+            let _ = ConnectxSubsystem::read_getsockopt_cap(proc, optlen_va, 0)?;
+            if optlen_va != 0 {
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(optlen_va, &0u32.to_le_bytes())
+                    .map_err(Errno::from_kern_return)?;
+            }
+            return Ok(0);
         }
-        return Ok(0);
     }
     if let Some(res) = try_handle_getsockopt(proc, sid, level, optname, optval_va, optlen_va) {
         return res;

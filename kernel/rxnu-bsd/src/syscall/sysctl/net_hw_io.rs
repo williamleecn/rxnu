@@ -20,6 +20,8 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
     match (mib[0], mib[1]) {
         (2, 2) => Ok((super::hw_vm_introspect_p66::encode_vm_loadavg(), false)),
         (2, 5) => Ok((super::hw_vm_introspect_p66::encode_vm_swapusage(), false)),
+        (2, 10) => Ok((65536u32.to_le_bytes().to_vec(), true)),
+        (2, 11) => Ok((0u32.to_le_bytes().to_vec(), true)),
         (3, 1) => Ok((proc.vfs.format_df_table(), false)),
         (4, 2) => {
             let proto = mib.get(2).copied().unwrap_or(0);
@@ -86,7 +88,7 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
         }
         (6, 4) => Ok((1234i32.to_le_bytes().to_vec(), true)),
         (6, 5) | (6, 6) => Ok(((2048u64 * 1024 * 1024).to_le_bytes().to_vec(), true)),
-        (6, 7) => Ok((4096u64.to_le_bytes().to_vec(), true)),
+        (6, 7) => Ok((4096i32.to_le_bytes().to_vec(), true)),
         (6, 24) | (6, 240) => Ok((
             crate::macos_cli_top_ps::live_hw_memsize_bytes()
                 .to_le_bytes()
@@ -114,6 +116,14 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
                 Ok((g.clone(), false))
             }
         }
+        (6, 115) => Ok((4096u64.to_le_bytes().to_vec(), true)),
+        (6, 120) => Ok((1i32.to_le_bytes().to_vec(), true)),
+        (6, 121) => Ok((0i32.to_le_bytes().to_vec(), true)),
+        (6, 122) => Ok((2u32.to_le_bytes().to_vec(), true)),
+        (6, 123) => Ok((0u32.to_le_bytes().to_vec(), true)),
+        (6, 124) => Ok((1u64.to_le_bytes().to_vec(), true)),
+        (6, 125) => Ok((262144u64.to_le_bytes().to_vec(), true)),
+        (6, 126) => Ok(((online_cpu_count().max(1) as i32).to_le_bytes().to_vec(), true)),
         (9, 1) if mib == [9, 1, 1, 8] => Ok((
             i32::from(crate::amfi::is_amfi_allow_any_signature())
                 .to_le_bytes()

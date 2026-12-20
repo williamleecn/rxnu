@@ -144,6 +144,10 @@ impl RamFs {
     pub fn unlink(&self, path: &str) -> BsdResult<()> {
         let mut g = self.files.lock();
         let norm = self.resolve_with_mounts(&g, path, false)?;
+        let folded_bflags = self.bsd_flags.lock().get(&self.fold_firmlink_path(&norm)).copied().unwrap_or(0);
+        if (folded_bflags & (UF_IMMUTABLE_DARWIN | SF_IMMUTABLE_DARWIN | SF_NOUNLINK_DARWIN)) != 0 {
+            return Err(Errno::Eperm);
+        }
         match g.get(&norm) {
             Some(VfsEntry::RegularFile { cache_id, .. }) => {
                 let cid = cache_id.load(Ordering::Acquire);

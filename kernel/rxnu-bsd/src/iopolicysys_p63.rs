@@ -124,7 +124,10 @@ impl IoPolicySysSubsystem {
             THSC_CPI => THSC_CPI_WIRE_LEN,
             THSC_THC_CPI_PER_PERF_LEVEL => THSC_THC_CPI_PER_PERF_LEVEL_WIRE_LEN,
             THSC_ENERGY => THSC_ENERGY_WIRE_LEN,
-            _ => return Err(Errno::Einval),
+            THSC_TIME_CPI_PER_PERF_LEVEL => THSC_TIME_CPI_PER_PERF_LEVEL_WIRE_LEN,
+            THSC_TIME_ENERGY_CPI => THSC_TIME_ENERGY_CPI_WIRE_LEN,
+            THSC_TIME_ENERGY_CPI_PER_PERF_LEVEL => THSC_TIME_ENERGY_CPI_PER_PERF_LEVEL_WIRE_LEN,
+            _ => return Err(Errno::Enotsup),
         };
         if buf_va == 0 {
             return Err(Errno::Efault);

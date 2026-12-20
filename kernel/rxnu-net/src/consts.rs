@@ -29,7 +29,34 @@ pub const SO_TYPE: i32 = 0x1008;
 pub const SO_NREAD: i32 = 0x1020;
 pub const SO_NOSIGPIPE: i32 = 0x1022;
 pub const SO_NWRITE: i32 = 0x1024;
+pub const SO_REUSESHAREUID: i32 = 0x1025;
+pub const SO_RANDOMPORT: i32 = 0x1082;
 pub const SO_NP_EXTENSIONS: i32 = 0x1083;
+pub const SO_TRAFFIC_CLASS: i32 = 0x1086;
+pub const SO_DELEGATED: i32 = 0x1107;
+pub const SO_DELEGATED_UUID: i32 = 0x1108;
+pub const SO_NECP_ATTRIBUTES: i32 = 0x1109;
+pub const SO_NECP_CLIENTUUID: i32 = 0x1111;
+pub const SO_NET_SERVICE_TYPE: i32 = 0x1116;
+pub const SO_NECP_LISTENUUID: i32 = 0x1120;
+
+// Darwin `AF_UNIX` `SOL_LOCAL` (`0`) options (`xnu-12377.121.6/bsd/sys/un.h`)
+pub const SOL_LOCAL: i32 = 0;
+pub const LOCAL_PEERCRED: i32 = 0x001;
+pub const LOCAL_PEERPID: i32 = 0x002;
+pub const LOCAL_PEEREPID: i32 = 0x003;
+pub const LOCAL_PEERUUID: i32 = 0x004;
+pub const LOCAL_PEEREUUID: i32 = 0x005;
+pub const LOCAL_PEERTOKEN: i32 = 0x006;
+
+// Darwin `MSG_*` & `SCM_*` constants (`xnu-12377.121.6/bsd/sys/socket.h`)
+pub const MSG_TRUNC: i32 = 0x0010;
+pub const SCM_TIMESTAMP: i32 = 0x0002;
+pub const SCM_CREDS: i32 = 0x0003;
+pub const SCM_TIMESTAMP_MONOTONIC: i32 = 0x0004;
+
+// Darwin `SIOCGIFEFLAGS` (`xnu-12377.121.6/bsd/sys/sockio_private.h`)
+pub const SIOCGIFEFLAGS_DARWIN: u64 = 0xC020_698E;
 
 // IANA / Darwin ephemeral client port range (`49152..=65535`)
 pub const EPHEMERAL_PORT_MIN: u16 = 49_152;

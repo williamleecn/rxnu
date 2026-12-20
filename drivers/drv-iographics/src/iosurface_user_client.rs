@@ -295,7 +295,25 @@ impl UserClient for IoSurfaceSharedUserClient {
                 args.scalars_out.push(surf.use_count() as u64);
                 Ok(())
             }
-            8 | 21..=23 | 25 | 26 | 28..=32 | 36..=44 | 46..=55 => Ok(()),
+            8 | 21..=23 | 25 | 26 | 28..=32 | 36..=44 | 46..=55 => {
+                if let Some(sid) = args
+                    .scalars_in
+                    .first()
+                    .copied()
+                    .map(|v| v as u32)
+                    .or_else(|| read_le_u32(args.struct_in, 0))
+                    .filter(|&id| id != 0)
+                {
+                    if let Some(surf) = self.get_surface_cached(sid) {
+                        let m = surf.meta.lock();
+                        args.scalars_out.push(m.purgeable_state as u64);
+                        args.struct_out.extend_from_slice(&m.value_gen.to_le_bytes());
+                        return Ok(());
+                    }
+                }
+                args.scalars_out.push(0);
+                Ok(())
+            }
             _ => Err(KernReturn::IoUnsupported),
         }
     }

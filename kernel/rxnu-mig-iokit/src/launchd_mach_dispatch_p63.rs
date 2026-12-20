@@ -294,7 +294,20 @@ impl IokitMigServer {
             }
             MIG_MACH_VM_PURGABLE_CONTROL => Ok(Self::encode_single_u32_reply(req_hdr, 0)),
             4820 => self.srv_4820_mach_vm_page_range_query(&target, caller, req_hdr, body),
-            4822..=4825 => Err(KernReturn::NotSupported),
+            4822..=4829 => Err(KernReturn::NotSupported),
+            3800 | 3824 => self.srv_4816_mach_vm_region(&target, req_hdr, body),
+            3804 | 3810 | 3811 | 3813 | 3831 => {
+                Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+            }
+            3805 => self.srv_4804_mach_vm_read(&target, caller, req_hdr, body),
+            3808 => self.srv_4807_mach_vm_copy(&target, req_hdr, body),
+            3809 => self.srv_4808_mach_vm_read_overwrite(&target, caller, req_hdr, body),
+            3812 | 3826 => self.srv_4811_mach_vm_map(&target, caller, req_hdr, body),
+            3814 | 3832 => self.srv_4813_mach_vm_remap(&target, caller, req_hdr, body),
+            3821 | 3822 => self.srv_4815_mach_vm_region_recurse(&target, req_hdr, body),
+            3825 => self.srv_4817_mach_make_memory_entry(&target, caller, req_hdr, body),
+            3830 => Ok(Self::encode_single_u32_reply(req_hdr, 0)),
+            3807 | 3833 => Err(KernReturn::NotSupported),
             4900 => self.srv_4900_memory_entry_purgable_control(caller, req_hdr, body),
             4901 => self.srv_4901_memory_entry_access_tracking(caller, req_hdr, body),
             4902 => self.srv_4902_memory_entry_ownership(caller, req_hdr, body),

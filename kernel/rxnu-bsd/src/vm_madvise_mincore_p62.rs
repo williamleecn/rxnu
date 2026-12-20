@@ -138,12 +138,11 @@ impl VmMadviseMincoreSubsystem {
         let advice = frame.arg2_rdx as i32;
         let pages = self.madvise_raw(proc.pid, addr, len, advice)?;
         if advice == MADV_ZERO && pages > 0 {
-            let zero_page = [0u8; VM_ADV_PAGE_BYTES];
             let mut vm = proc.task.vm.lock();
             let mut i = 0u64;
             while i < pages {
                 let va = addr + i * VM_ADV_PAGE_SIZE;
-                let _ = vm.write_user_bytes(va, &zero_page);
+                let _ = vm.zero_resident_page_if_present(va);
                 i += 1;
             }
         }
@@ -181,15 +180,28 @@ impl VmMadviseMincoreSubsystem {
             return Err(Errno::Efault);
         }
 
-        let vec_bytes = self.mincore_raw(proc.pid, addr, len, |page_va| {
-            let is_res = proc
-                .task
-                .vm
-                .lock()
-                .read_user_bytes(page_va, VM_ADV_PROBE_BYTES)
-                .is_ok();
-            (is_res, is_res)
-        })?;
+        let vec_bytes = {
+            let mut out = Vec::new();
+            let (end_va, _pages) = Self::validate_aligned_range(addr, len, true)?;
+            out.reserve(((end_va - addr) / VM_ADV_PAGE_SIZE) as usize);
+            let vm = proc.task.vm.lock();
+            let mut va = addr;
+            while va < end_va {
+                let mut flags = vm.probe_page_residency(va).unwrap_or(0);
+                if let Some(st) = self.lookup_page_state(proc.pid, va) {
+                    if st.locked && (flags & MINCORE_INCORE) == 0 {
+                        flags |= MINCORE_INCORE | MINCORE_REFERENCED | MINCORE_MODIFIED;
+                    }
+                    if st.paged_out && !st.locked {
+                        flags |= MINCORE_PAGED_OUT;
+                    }
+                }
+                out.push(flags);
+                va += VM_ADV_PAGE_SIZE;
+            }
+            self.mincore_calls.fetch_add(1, Ordering::Relaxed);
+            out
+        };
 
         if vec_va
             .checked_add(vec_bytes.len() as u64)

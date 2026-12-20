@@ -33,10 +33,10 @@ pub const KAUTH_FILESEC_HDR_SIZE: usize = 44;
 /// - `[20..24]` `ace_rights: u32`
 pub const KAUTH_ACE_SIZE: usize = 24;
 
-/// Maximum ACE entries permitted per `kauth_acl` in Stage M102 (`16`).
-pub const KAUTH_ACL_MAX_ENTRIES: usize = 16;
+/// Maximum ACE entries permitted per `kauth_acl` (`KAUTH_ACL_MAX_ENTRIES = 128`).
+pub const KAUTH_ACL_MAX_ENTRIES: usize = 128;
 
-/// Maximum serialized `kauth_filesec` wire payload size (`44 + 16 * 24 = 428` bytes).
+/// Maximum serialized `kauth_filesec` wire payload size (`44 + 128 * 24 = 3116` bytes).
 pub const KAUTH_FILESEC_MAX_WIRE_SIZE: usize =
     KAUTH_FILESEC_HDR_SIZE + (KAUTH_ACL_MAX_ENTRIES * KAUTH_ACE_SIZE);
 
@@ -69,6 +69,20 @@ pub const KAUTH_ACE_LIMIT_INHERIT: u32 = 1 << 7;
 
 /// ACE inheritance flag: entry applies only to inherited children, not this container (`1 << 8`).
 pub const KAUTH_ACE_ONLY_INHERIT: u32 = 1 << 8;
+
+/// ACE audit flag: record matching successful access (`1 << 9`).
+pub const KAUTH_ACE_SUCCESS: u32 = 1 << 9;
+
+/// ACE audit flag: record matching failed access (`1 << 10`).
+pub const KAUTH_ACE_FAILURE: u32 = 1 << 10;
+
+/// ACL flag: defer ACE inheritance (`KAUTH_ACL_DEFER_INHERIT = 1 << 16`).
+pub const KAUTH_ACL_DEFER_INHERIT: u32 = 1 << 16;
+
+/// Well-known Darwin `everyone` group GUID (`ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C`).
+pub const KAUTH_WKG_EVERYBODY_GUID: [u8; KAUTH_GUID_SIZE] = [
+    0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0x00, 0x00, 0x00, 0x0C,
+];
 
 /// Kauth vnode right: read file data / list directory contents (`1 << 1`).
 pub const KAUTH_VNODE_READ_DATA: u32 = 1 << 1;
@@ -145,11 +159,11 @@ pub const KAUTH_VNODE_GENERIC_EXECUTE_BITS: u32 = KAUTH_VNODE_EXECUTE;
 /// Wire size of a single `struct accessx_descriptor` (`16` bytes: `ad_name_offset`, `ad_flags`, `ad_pad[2]`).
 pub const ACCESSX_DESCRIPTOR_SIZE: usize = 16;
 
-/// Maximum batch entries accepted by `#284 access_extended` (`ACCESSX_MAX_DESCRIPTORS = 32`).
-pub const ACCESSX_MAX_DESCRIPTORS: usize = 32;
+/// Maximum batch entries accepted by `#284 access_extended` (`ACCESSX_MAX_DESCRIPTORS = 100`).
+pub const ACCESSX_MAX_DESCRIPTORS: usize = 100;
 
-/// Maximum combined descriptor + string table size for `#284 access_extended` (`4096` bytes).
-pub const ACCESSX_MAX_TABLESIZE: usize = 4096;
+/// Maximum combined descriptor + string table size for `#284 access_extended` (`16384` bytes).
+pub const ACCESSX_MAX_TABLESIZE: usize = 16 * 1024;
 
 /// `accessx_descriptor.ad_flags`: check path existence only (`F_OK = 0`).
 pub const AD_F_OK: i32 = 0;
@@ -163,8 +177,26 @@ pub const AD_W_OK: i32 = 2;
 /// `accessx_descriptor.ad_flags`: check read permission (`R_OK = 4`).
 pub const AD_R_OK: i32 = 4;
 
-/// Bitmask of valid `AD_*` permission flags in `accessx_descriptor.ad_flags` (`0x07`).
-pub const AD_ALL_OK_MASK: i32 = AD_X_OK | AD_W_OK | AD_R_OK;
+/// XNU `<sys/unistd.h>` extended accessx permission bits (`1 << 9 ..= 1 << 21`).
+pub const AD_READ_OK: i32 = 1 << 9;
+pub const AD_WRITE_OK: i32 = 1 << 10;
+pub const AD_EXECUTE_OK: i32 = 1 << 11;
+pub const AD_DELETE_OK: i32 = 1 << 12;
+pub const AD_APPEND_OK: i32 = 1 << 13;
+pub const AD_RMFILE_OK: i32 = 1 << 14;
+pub const AD_RATTR_OK: i32 = 1 << 15;
+pub const AD_WATTR_OK: i32 = 1 << 16;
+pub const AD_REXT_OK: i32 = 1 << 17;
+pub const AD_WEXT_OK: i32 = 1 << 18;
+pub const AD_RPERM_OK: i32 = 1 << 19;
+pub const AD_WPERM_OK: i32 = 1 << 20;
+pub const AD_CHOWN_OK: i32 = 1 << 21;
+
+/// Bitmask of the 13 XNU extended accessx permission bits (`0x003F_FE00`).
+pub const ACCESS_EXTENDED_MASK: i32 = 0x003F_FE00;
+
+/// Bitmask of valid `AD_*` permission flags in `accessx_descriptor.ad_flags`.
+pub const AD_ALL_OK_MASK: i32 = AD_X_OK | AD_W_OK | AD_R_OK | ACCESS_EXTENDED_MASK;
 
 /// Darwin BSD syscall `#277 open_extended`.
 pub const SYS_OPEN_EXTENDED: u32 = 277;

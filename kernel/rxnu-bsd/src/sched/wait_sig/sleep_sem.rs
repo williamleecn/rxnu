@@ -6,7 +6,7 @@ use super::{deliver_pending_signal_or_eintr, sleep_until_deadline_or_signal};
 use crate::sched::*;
 
 pub(crate) fn handle_nanosleep_or_semwait_syscall(
-    decoded: XnuSyscall,
+    _decoded: XnuSyscall,
     frame: &SyscallFrame,
 ) -> SyscallAction {
     let (proc, cur_tid) = {
@@ -17,25 +17,8 @@ pub(crate) fn handle_nanosleep_or_semwait_syscall(
         sched.tasks[cur].syscalls_made += 1;
         (Arc::clone(&sched.tasks[cur].proc), sched.tasks[cur].tid)
     };
-    let is_nanosleep = matches!(decoded, XnuSyscall::UnixBsd(SYS_NANOSLEEP));
-    if is_nanosleep && proc.task.is_single_user_null_bootstrap() {
-        let router = Arc::clone(&GLOBAL_PREEMPT_SCHED.lock().as_ref().unwrap().router);
-        let disp_cpu = current_cpu_slot();
-        router.push_active_thread_on_cpu(disp_cpu, Arc::clone(&proc), cur_tid);
-        let mut local_stats = SyscallStats::default();
-        let act = router.dispatch(&proc, frame, &mut local_stats);
-        let _ = router.pop_active_thread_on_cpu(disp_cpu);
-        return act;
-    }
-    let is_timed_semwait = !is_nanosleep && (frame.arg2_rdx as i32) != 0;
-    let wait_ns = if is_nanosleep {
-        let Ok(raw) = proc.task.vm.lock().read_user_bytes(frame.arg0_rdi, 16) else {
-            return SyscallAction::ReturnBsdError(Errno::Efault.code());
-        };
-        let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap()).max(0) as u64;
-        let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap()).max(0) as u64;
-        sec.saturating_mul(1_000_000_000).saturating_add(nsec)
-    } else if is_timed_semwait {
+    let is_timed_semwait = (frame.arg2_rdx as i32) != 0;
+    let wait_ns = if is_timed_semwait {
         let sec = (frame.arg4_r8 as i64).max(0) as u64;
         let nsec = (frame.arg5_r9 as i32).max(0) as u64;
         sec.saturating_mul(1_000_000_000).saturating_add(nsec)

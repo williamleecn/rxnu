@@ -51,7 +51,7 @@ impl IokitMigServer {
         .encode(&mut out);
         out.extend_from_slice(&NDR_RECORD_X86_64);
         out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
-        let ver = b"Darwin Kernel Version 24.2.0: RXNU Pure-Rust x86_64 Framekernel\0";
+        let ver = b"Darwin Kernel Version 25.6.0: RXNU Pure-Rust x86_64 Framekernel\0";
         out.extend_from_slice(&0u32.to_le_bytes()); // mig string offset
         out.extend_from_slice(&(ver.len() as u32).to_le_bytes());
         out.extend_from_slice(ver);
@@ -188,7 +188,7 @@ impl IokitMigServer {
         let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
         r.skip_ndr()?;
         let flavor = r.read_u32()?;
-        let cnt = (r.read_u32()? as usize).min(94);
+        let cnt = (r.read_u32()? as usize).min(95);
         let mut words = alloc::vec![0u32; cnt];
         let (vmas, res_pages, fallback_pages, dfaults, cfaults, ffaults) = {
             let vm = task.vm.lock();
@@ -264,9 +264,21 @@ impl IokitMigServer {
                 words.clear();
                 words.extend_from_slice(&km[..out_cnt]);
             }
+            13 if cnt >= 2 => {
+                let tok = task.current_audit_token().vals;
+                words[0] = tok[1];
+                words[1] = tok[2];
+                words.truncate(2);
+            }
             15 if cnt >= 8 => {
                 words[..8].copy_from_slice(&task.current_audit_token().vals);
                 words.truncate(8);
+            }
+            16 if cnt >= 4 => {
+                words.truncate(4);
+            }
+            19 if cnt >= 12 => {
+                words.truncate(12);
             }
             17 if cnt >= 5 => {
                 let (addr, sz) = if caller.pid != task.pid && caller.suppress_remote_dyld_walk() {
@@ -312,13 +324,13 @@ impl IokitMigServer {
                 // - `+104` (`w[26..27]`): `purgeable_volatile_resident` (`PURG` = `0`)
                 // - `+120` (`w[30..31]`): `phys_footprint` (`MEM` in `top`!)
                 // - `+144` (`w[36..37]`): `compressed` (`CMPRS` = `0`)
-                let out_cnt = cnt.min(94);
+                let out_cnt = cnt.min(95);
                 let ext_bytes = ((ffaults as u64).max(1) * 4096).min((res_bytes / 4).max(4096));
                 let int_bytes = res_bytes.saturating_sub(ext_bytes).max(4096);
                 let eff_res = res_bytes.max(int_bytes + ext_bytes);
                 let eff_virt = virt_bytes.max(eff_res);
                 let footprint = int_bytes;
-                let mut w = [0u32; 94];
+                let mut w = [0u32; 95];
                 w[0] = eff_virt as u32;
                 w[1] = (eff_virt >> 32) as u32;
                 w[2] = vmas.max(1) as u32;

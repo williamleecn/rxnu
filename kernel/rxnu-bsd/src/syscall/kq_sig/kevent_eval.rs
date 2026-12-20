@@ -159,7 +159,8 @@ impl XnuSyscallRouter {
         } else {
             0
         };
-        let nevents = if ev_ptr == 0 || raw_nevents <= 0 || (kevent64_flags & 0x0002) != 0 {
+        let err_only = (kevent64_flags & 0x0002) != 0;
+        let nevents = if ev_ptr == 0 || raw_nevents <= 0 {
             0
         } else {
             (raw_nevents as usize).min(64)
@@ -249,6 +250,9 @@ impl XnuSyscallRouter {
                 &[],
                 nevents - ready.len(),
             ));
+        }
+        if err_only {
+            ready.retain(|ev| (ev.flags & crate::kqueue::EV_ERROR) != 0 && ev.data != 0);
         }
         if ev_ptr != 0 && !ready.is_empty() {
             let mut out_bytes = Vec::with_capacity(ready.len() * Kevent64Wire::SIZE);

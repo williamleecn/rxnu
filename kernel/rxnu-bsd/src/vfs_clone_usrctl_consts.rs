@@ -40,9 +40,12 @@ pub const CLONE_ACL: u32 = 0x0004;
 /// `clonefileat` / `fclonefileat` flag (`xnu/bsd/sys/clonefile.h`): do not traverse any symbolic link (`0x0008`).
 pub const CLONE_NOFOLLOW_ANY: u32 = 0x0008;
 
-/// Bitmask of all valid Darwin `clonefileat` / `fclonefileat` flags (`0x000F`).
+/// `clonefileat` / `fclonefileat` flag (`xnu/bsd/sys/clonefile.h`): resolve strictly beneath dirfd (`0x0010`).
+pub const CLONE_RESOLVE_BENEATH: u32 = 0x0010;
+
+/// Bitmask of all valid Darwin `clonefileat` / `fclonefileat` flags (`0x001F`).
 pub const CLONE_VALID_FLAGS_MASK: u32 =
-    CLONE_NOFOLLOW | CLONE_NOOWNERCOPY | CLONE_ACL | CLONE_NOFOLLOW_ANY;
+    CLONE_NOFOLLOW | CLONE_NOOWNERCOPY | CLONE_ACL | CLONE_NOFOLLOW_ANY | CLONE_RESOLVE_BENEATH;
 
 /// Maximum user C-string pathname length accepted by `clonefileat` and `fclonefileat` (`1024`).
 pub const CLONE_PATH_MAX_LEN: usize = 1024;

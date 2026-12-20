@@ -166,30 +166,34 @@ pub const MIG_MACH_VM_WRITE: u32 = 4806;
 pub const MIG_MACH_VM_COPY: u32 = 4807;
 /// `MIG 4808`: `mach_vm_read_overwrite`.
 pub const MIG_MACH_VM_READ_OVERWRITE: u32 = 4808;
-/// `MIG 4809`: `mach_vm_wire`.
-pub const MIG_MACH_VM_WIRE: u32 = 4809;
+/// `MIG 4809`: `mach_vm_msync`.
+pub const MIG_MACH_VM_MSYNC: u32 = 4809;
 /// `MIG 4810`: `mach_vm_behavior_set`.
 pub const MIG_MACH_VM_BEHAVIOR_SET: u32 = 4810;
 /// `MIG 4811`: `mach_vm_map`.
 pub const MIG_MACH_VM_MAP: u32 = 4811;
-/// `MIG 4812`: `mach_vm_msync`.
-pub const MIG_MACH_VM_MSYNC: u32 = 4812;
-/// `MIG 4813`: `mach_vm_make_memory_entry_64`.
-pub const MIG_MACH_VM_MAKE_MEMORY_ENTRY: u32 = 4813;
+/// `MIG 4812`: `mach_vm_machine_attribute`.
+pub const MIG_MACH_VM_MACHINE_ATTRIBUTE: u32 = 4812;
+/// `MIG 4813`: `mach_vm_remap`.
+pub const MIG_MACH_VM_REMAP: u32 = 4813;
 /// `MIG 4814`: `mach_vm_page_query`.
 pub const MIG_MACH_VM_PAGE_QUERY: u32 = 4814;
 /// `MIG 4815`: `mach_vm_region_recurse`.
 pub const MIG_MACH_VM_REGION_RECURSE: u32 = 4815;
 /// `MIG 4816`: `mach_vm_region`.
 pub const MIG_MACH_VM_REGION: u32 = 4816;
-/// `MIG 4817`: `mach_vm_machine_attribute`.
-pub const MIG_MACH_VM_MACHINE_ATTRIBUTE: u32 = 4817;
+/// `MIG 4817`: `_mach_make_memory_entry` / `mach_make_memory_entry_64`.
+pub const MIG_MACH_VM_MAKE_MEMORY_ENTRY: u32 = 4817;
 /// `MIG 4818`: `mach_vm_purgable_control`.
 pub const MIG_MACH_VM_PURGABLE_CONTROL: u32 = 4818;
 /// `MIG 4819`: `mach_vm_page_info`.
 pub const MIG_MACH_VM_PAGE_INFO: u32 = 4819;
 /// `MIG 4820`: `mach_vm_page_range_query`.
 pub const MIG_MACH_VM_PAGE_RANGE_QUERY: u32 = 4820;
+/// `MIG 4821`: `mach_vm_remap_new`.
+pub const MIG_MACH_VM_REMAP_NEW: u32 = 4821;
+/// `MIG 4829`: `mach_vm_reallocate`.
+pub const MIG_MACH_VM_REALLOCATE: u32 = 4829;
 
 // --- Authentic XNU `osfmk/mach/vm_statistics.h` Page Query Dispositions ---
 

@@ -86,7 +86,7 @@ fn expect_err(act: SyscallAction, want: Errno) {
 
 #[test]
 fn test_p63_01_dataprotect_and_attrtag_constants_and_wire_size_272() {
-    assert_eq!([F_GETPROTECTIONCLASS, F_SETPROTECTIONCLASS, F_GETPROTECTIONLEVEL, F_ATTRIBUTION_TAG], [63, 64, 77, 107]);
+    assert_eq!([F_GETPROTECTIONCLASS, F_SETPROTECTIONCLASS, F_GETPROTECTIONLEVEL, F_ATTRIBUTION_TAG], [63, 64, 77, 111]);
     assert_eq!(
         [
             PROTECTION_CLASS_DEFAULT, PROTECTION_CLASS_A, PROTECTION_CLASS_B, PROTECTION_CLASS_C,

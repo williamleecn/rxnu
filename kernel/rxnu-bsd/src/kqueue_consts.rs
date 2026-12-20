@@ -11,12 +11,18 @@ use alloc::vec::Vec;
 
 pub const EVFILT_READ: i16 = -1;
 pub const EVFILT_WRITE: i16 = -2;
+pub const EVFILT_AIO: i16 = -3;
 pub const EVFILT_VNODE: i16 = -4;
 pub const EVFILT_PROC: i16 = -5;
 pub const EVFILT_SIGNAL: i16 = -6;
 pub const EVFILT_TIMER: i16 = -7;
 pub const EVFILT_MACHPORT: i16 = -8;
+pub const EVFILT_FS: i16 = -9;
 pub const EVFILT_USER: i16 = -10;
+pub const EVFILT_VM: i16 = -12;
+pub const EVFILT_SOCK: i16 = -13;
+pub const EVFILT_MEMORYSTATUS: i16 = -14;
+pub const EVFILT_EXCEPT: i16 = -15;
 pub const EVFILT_WORKLOOP: i16 = -17;
 
 pub const NOTE_WL_THREAD_REQUEST: u32 = 0x0000_0001;
@@ -31,6 +37,11 @@ pub const EV_EXTIDX_WL_ADDR: usize = 1;
 pub const EV_EXTIDX_WL_MASK: usize = 2;
 pub const EV_EXTIDX_WL_VALUE: usize = 3;
 pub const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x0000_0002;
+pub const KEVENT_FLAG_STACK_DATA: u32 = 0x0000_0008;
+pub const KEVENT_FLAG_PARKING: u32 = 0x0000_0800;
+pub const KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST: u32 = 0x0002_0000;
+pub const KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST: u32 = 0x0004_0000;
+pub const WQ_FLAG_THREAD_COOPERATIVE: u32 = 0x0100_0000;
 pub const ESTALE_ERRNO: i64 = 70;
 pub const MACH_RCV_MSG_FFLAG: u32 = 0x0000_0002;
 

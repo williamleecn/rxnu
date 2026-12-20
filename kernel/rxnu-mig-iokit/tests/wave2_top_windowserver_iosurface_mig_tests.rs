@@ -190,7 +190,7 @@ fn test_wave2_top_libtop_host_stats64_pset_flavor_and_task_vm_info_22_23() {
         let rep_3405 = srv.handle_request_packet(&user_task, &req_3405);
         assert_eq!(i32::from_le_bytes(rep_3405[32..36].try_into().unwrap()), 0);
         let out_cnt = u32::from_le_bytes(rep_3405[36..40].try_into().unwrap()) as usize;
-        assert_eq!(out_cnt, 94, "must truncate to req_cnt.min(94)");
+        assert_eq!(out_cnt, 95, "must match TASK_VM_INFO_REV7_COUNT (95)");
         let word = |idx: usize| -> u32 {
             let off = 40 + idx * 4;
             u32::from_le_bytes(rep_3405[off..off + 4].try_into().unwrap())

@@ -108,6 +108,13 @@ impl RamFs {
             let next_u = uid.unwrap_or(cur_u);
             let next_g = gid.unwrap_or(cur_g);
             g.insert(folded.clone(), (next_u, next_g));
+            drop(g);
+            let mut files = self.files.lock();
+            if let Some(VfsEntry::RegularFile { mode, .. }) = files.get_mut(&folded) {
+                if (*mode & 0o6000) != 0 {
+                    *mode &= !0o6000;
+                }
+            }
         }
         self.emit_vfs_mutation_event(
             &folded,

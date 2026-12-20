@@ -239,12 +239,12 @@ impl BsmAuditKauthSubsystem {
                     self.alloc_positive_asid()
                 } else if let Ok(port) = proc.task.ipc.lock().lookup_receive_or_send(pname) {
                     if let KernelObject::IoService(ref kobj) = *port.kobject() {
-                        kobj.as_any()
-                            .downcast_ref::<AuditSessionKObject>()
-                            .map(|s| if s.asid > 0 { s.asid } else { self.alloc_positive_asid() })
-                            .unwrap_or_else(|| self.alloc_positive_asid())
+                        match kobj.as_any().downcast_ref::<AuditSessionKObject>() {
+                            Some(s) if s.asid > 0 => s.asid,
+                            _ => return Err(Errno::Einval),
+                        }
                     } else {
-                        self.alloc_positive_asid()
+                        return Err(Errno::Einval);
                     }
                 } else {
                     let cand_asid = raw_arg as i32;

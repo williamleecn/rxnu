@@ -9,7 +9,8 @@ impl RamFs {
         let known = RENAME_SECLUDE_DARWIN
             | RENAME_SWAP_DARWIN
             | RENAME_EXCL_DARWIN
-            | RENAME_NOFOLLOW_ANY_DARWIN;
+            | RENAME_NOFOLLOW_ANY_DARWIN
+            | RENAME_RESOLVE_BENEATH_DARWIN;
         if (flags & !known) != 0
             || (flags & (RENAME_SWAP_DARWIN | RENAME_EXCL_DARWIN))
                 == (RENAME_SWAP_DARWIN | RENAME_EXCL_DARWIN)
@@ -30,8 +31,16 @@ impl RamFs {
         if old_folded == "/" || new_folded == "/" {
             return Err(Errno::Einval);
         }
+        let imm_flags = UF_IMMUTABLE_DARWIN | SF_IMMUTABLE_DARWIN;
+        if (self.get_path_bsd_flags(&old_folded, false) & imm_flags) != 0 {
+            return Err(Errno::Eperm);
+        }
         let old_st = self.stat_path_ex(&old_folded, false)?;
         let dst_st_opt = self.stat_path_ex(&new_folded, false).ok();
+        let dst_block_flags = imm_flags | SF_NOUNLINK_DARWIN;
+        if dst_st_opt.is_some() && (self.get_path_bsd_flags(&new_folded, false) & dst_block_flags) != 0 {
+            return Err(Errno::Eperm);
+        }
         if (flags & RENAME_EXCL_DARWIN) != 0 && dst_st_opt.is_some() {
             return Err(Errno::Eexist);
         }

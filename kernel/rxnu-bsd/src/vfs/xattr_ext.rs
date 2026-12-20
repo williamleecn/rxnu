@@ -20,17 +20,23 @@ pub const XATTR_NOSECURITY: i32 = 0x0008;
 pub const XATTR_NODEFAULT: i32 = 0x0010;
 /// Expose HFS+/APFS transparent compression xattrs (`com.apple.decmpfs` / `com.apple.ResourceFork`).
 pub const XATTR_SHOWCOMPRESSION: i32 = 0x0020;
+/// Do not follow any symbolic link component during path resolution (`XATTR_NOFOLLOW_ANY = 0x0040`).
+pub const XATTR_NOFOLLOW_ANY: i32 = 0x0040;
+/// Resolve path strictly beneath directory root (`XATTR_RESOLVE_BENEATH = 0x0080`).
+pub const XATTR_RESOLVE_BENEATH: i32 = 0x0080;
 
 /// Maximum UTF-8 byte length of a Darwin extended attribute name (`XATTR_MAXNAMELEN = 127`).
 pub const XATTR_MAXNAMELEN: usize = 127;
 
-/// Bitmask of all defined Darwin 25 `<sys/xattr.h>` user option flags (`0x003F`).
+/// Bitmask of all defined Darwin 25 `<sys/xattr.h>` user option flags (`0x00FF`).
 pub const XATTR_ALL_VALID_OPTIONS: i32 = XATTR_NOFOLLOW
     | XATTR_CREATE
     | XATTR_REPLACE
     | XATTR_NOSECURITY
     | XATTR_NODEFAULT
-    | XATTR_SHOWCOMPRESSION;
+    | XATTR_SHOWCOMPRESSION
+    | XATTR_NOFOLLOW_ANY
+    | XATTR_RESOLVE_BENEATH;
 
 impl RamFs {
     /// Validates `options` for Darwin 25 `setxattr(2)` (`xnu/bsd/vfs/vfs_xattr.c`):

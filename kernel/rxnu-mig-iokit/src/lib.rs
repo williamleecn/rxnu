@@ -130,6 +130,33 @@ impl IokitMigServer {
             MIG_IOKIT_ITERATOR_RESET => self.srv_2803_iterator_reset(task, &req_hdr),
             MIG_IOKIT_GET_MATCHING_SERVICES => self.srv_2804_matching_xml(task, &req_hdr, body),
             MIG_IOKIT_SERVICE_OPEN => self.srv_2815_service_open(task, &req_hdr, body),
+            MIG_IOKIT_REGISTRY_ENTRY_GET_CHILD_ITERATOR => (|| {
+                let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                let KernelObject::IoService(ref k_svc) = *port.kobject() else {
+                    return Err(KernReturn::InvalidRight);
+                };
+                let ent = k_svc
+                    .as_any()
+                    .downcast_ref::<RegistryEntry>()
+                    .ok_or(KernReturn::InvalidRight)?;
+                let iter = RegistryIterator::new(ent.children());
+                let name = task.ipc.lock().insert_send_right(iter.into_iterator_port())?;
+                Ok(Self::encode_single_port_complex_reply(&req_hdr, name, None))
+            })(),
+            MIG_IOKIT_REGISTRY_ENTRY_GET_PARENT_ITERATOR => (|| {
+                let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                let KernelObject::IoService(ref k_svc) = *port.kobject() else {
+                    return Err(KernReturn::InvalidRight);
+                };
+                let ent = k_svc
+                    .as_any()
+                    .downcast_ref::<RegistryEntry>()
+                    .ok_or(KernReturn::InvalidRight)?;
+                let parents = ent.parent().into_iter().collect();
+                let iter = RegistryIterator::new(parents);
+                let name = task.ipc.lock().insert_send_right(iter.into_iterator_port())?;
+                Ok(Self::encode_single_port_complex_reply(&req_hdr, name, None))
+            })(),
             MIG_IOKIT_SERVICE_CLOSE => self.srv_2816_service_close(task, &req_hdr),
             MIG_IOKIT_CONNECT_GET_SERVICE => self.srv_2817_connect_get_service(task, &req_hdr),
             MIG_IOKIT_CONNECT_ADD_CLIENT => self.srv_2820_connect_add_client(task, &req_hdr, body),
@@ -139,7 +166,8 @@ impl IokitMigServer {
             MIG_IOKIT_REGISTRY_ENTRY_GET_CHILD_ENTRY => {
                 self.srv_2841_get_child_entry(task, &req_hdr, body)
             }
-            MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE => {
+            MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE
+            | MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_XNU25 => {
                 self.srv_2842_match_property_table(task, &req_hdr, body)
             }
             MIG_IOKIT_GET_MATCHING_SERVICES_OOL => self.srv_2857_matching_ool(task, &req_hdr, body),
@@ -164,10 +192,12 @@ impl IokitMigServer {
             MIG_IOKIT_REGISTRY_ENTRY_GET_PROPERTIES_BIN => {
                 self.srv_2878_get_properties_bin(task, &req_hdr)
             }
-            MIG_IOKIT_GET_MATCHING_SERVICES_BIN => {
+            MIG_IOKIT_GET_MATCHING_SERVICES_BIN
+            | MIG_IOKIT_GET_MATCHING_SERVICES_BIN_XNU25 => {
                 self.srv_2881_matching_bin(task, &req_hdr, body)
             }
-            MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_OOL => {
+            MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_OOL
+            | MIG_IOKIT_SERVICE_MATCH_PROPERTY_TABLE_OOL_XNU25 => {
                 self.srv_2883_match_property_table_ool(task, &req_hdr, body)
             }
             _ => {

@@ -22,11 +22,11 @@ pub const KERN_SYS_OVERRIDE_SUMMARY_OID: i32 = 174;
 pub const CTL_KERN_SYS_OVERRIDE_SUMMARY: i32 = KERN_SYS_OVERRIDE_SUMMARY_OID;
 
 /// `system_override` flags (`xnu/bsd/sys/system_override.h`).
-pub const SYS_OVERRIDE_DISABLE: u64 = 0;
+pub const SYS_OVERRIDE_DISABLE: u64 = 0x8000_0000_0000_0000;
 pub const SYS_OVERRIDE_IO_THROTTLE: u64 = 0x1;
 pub const SYS_OVERRIDE_CPU_THROTTLE: u64 = 0x2;
 pub const SYS_OVERRIDE_FAST_JETSAM: u64 = 0x4;
-pub const SYS_OVERRIDE_VALID_MASK: u64 = 0x7;
+pub const SYS_OVERRIDE_VALID_MASK: u64 = SYS_OVERRIDE_DISABLE | 0x7;
 
 /// Maximum `timeout` cap accepted by `#454 system_override` (`60s` in nanoseconds per XNU).
 pub const SYS_OVERRIDE_MAX_TIMEOUT_NS: u64 = 60_000_000_000;

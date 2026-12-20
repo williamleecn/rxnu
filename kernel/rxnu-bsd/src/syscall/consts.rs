@@ -226,7 +226,6 @@ pub const SYS_PSYNCH_MUTEXWAIT: u32 = 301;
 pub const SYS_PSYNCH_MUTEXDROP: u32 = 302;
 pub const SYS_PSYNCH_CVBROAD: u32 = 303;
 pub const SYS_PSYNCH_CVSIGNAL: u32 = 304;
-pub const SYS_GETCWD: u32 = 304;
 pub const SYS_PSYNCH_CVWAIT: u32 = 305;
 pub const SYS_PSYNCH_RW_RDLOCK: u32 = 306;
 pub const SYS_PSYNCH_RW_WRLOCK: u32 = 307;

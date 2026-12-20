@@ -15,7 +15,7 @@ use rxnu_bsd::iopolicysys::{
     PROC_POLICY_ACTION_GET, PROC_POLICY_ACTION_SET, PROC_POLICY_BACKGROUND, PROC_POLICY_BOOST,
     PROC_POLICY_SCOPE_PROCESS, PROC_POLICY_SCOPE_THREAD, PROC_TRACE_RING_CAPACITY,
     SYS_IOPOLICYSYS, SYS_PROCESS_POLICY, SYS_PROC_TRACE_LOG, SYS_TELEMETRY,
-    SYS_THREAD_SELFCOUNTS, THSC_CPI, THSC_CPI_WIRE_LEN, THSC_ENERGY, THSC_ENERGY_WIRE_LEN,
+    SYS_THREAD_SELFCOUNTS, THSC_CPI, THSC_CPI_WIRE_LEN, THSC_ENERGY,
     THSC_THC_CPI_PER_PERF_LEVEL, THSC_THC_CPI_PER_PERF_LEVEL_WIRE_LEN,
 };
 
@@ -158,11 +158,11 @@ fn test_m113_06_sample_thread_selfcounts_raw_thsc_cpi_and_invalid_flavor() {
     );
     assert_eq!(
         sub.sample_thread_selfcounts_raw(THSC_ENERGY, 500_000, 12).unwrap().len(),
-        THSC_ENERGY_WIRE_LEN
+        32
     );
 
-    for bad_flavor in [0, 4, -1, 99] {
-        assert_eq!(sub.sample_thread_selfcounts_raw(bad_flavor, 100, 1), Err(Errno::Einval));
+    for bad_flavor in [0, 7, -1, 99] {
+        assert_eq!(sub.sample_thread_selfcounts_raw(bad_flavor, 100, 1), Err(Errno::Enotsup));
     }
     assert_eq!(sub.selfcounts_calls_count(), 3);
 }

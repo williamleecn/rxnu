@@ -256,6 +256,10 @@ impl RamFs {
             if norm == "/" {
                 return Err(Errno::Eperm);
             }
+            let folded_bflags = self.bsd_flags.lock().get(&self.fold_firmlink_path(&norm)).copied().unwrap_or(0);
+            if (folded_bflags & (UF_IMMUTABLE_DARWIN | SF_IMMUTABLE_DARWIN | SF_NOUNLINK_DARWIN)) != 0 {
+                return Err(Errno::Eperm);
+            }
             let ram_is_dir = match g.get(&norm) {
                 Some(VfsEntry::Directory(_)) => true,
                 Some(_) => return Err(Errno::Enotdir),

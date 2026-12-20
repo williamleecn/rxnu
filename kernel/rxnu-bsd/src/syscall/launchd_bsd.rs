@@ -142,13 +142,13 @@ impl XnuSyscallRouter {
                 let flavor = frame.arg1_rsi as i32;
                 let buf_va = frame.arg2_rdx;
                 let sz: usize = match flavor {
-                    0 => 72,  // RUSAGE_INFO_V0
-                    1 => 104, // RUSAGE_INFO_V1
-                    2 => 232, // RUSAGE_INFO_V2
-                    3 => 264, // RUSAGE_INFO_V3
+                    0 => 96,  // RUSAGE_INFO_V0
+                    1 => 144, // RUSAGE_INFO_V1
+                    2 => 160, // RUSAGE_INFO_V2
+                    3 => 232, // RUSAGE_INFO_V3
                     4 => 296, // RUSAGE_INFO_V4
                     5 => 304, // RUSAGE_INFO_V5
-                    6 => 416, // RUSAGE_INFO_V6
+                    6 => 464, // RUSAGE_INFO_V6
                     _ => return Err(Errno::Einval),
                 };
                 if buf_va != 0 {

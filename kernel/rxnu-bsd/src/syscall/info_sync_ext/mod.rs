@@ -133,8 +133,8 @@ impl XnuSyscallRouter {
             }
             SYS_PSYNCH_CVWAIT => {
                 let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
-                let _ = proc.psynch.cv_wait(frame.arg0_rdi, tid);
-                Ok(0)
+                let ret = proc.psynch.cv_wait(frame.arg0_rdi, tid);
+                Ok(ret as i64)
             }
             SYS_PSYNCH_CVCLRPREPOST => Ok(proc.psynch.cv_clear_prepost(frame.arg0_rdi) as i64),
             SYS_PSYNCH_RW_RDLOCK => {
@@ -168,8 +168,64 @@ impl XnuSyscallRouter {
                     .rw_lock(frame.arg0_rdi, frame.arg1_rsi as u32, true, tid)
                     as i64)
             }
-            SYS_PSYNCH_RW_YIELDWRLOCK | SYS_PSYNCH_RW_DOWNGRADE => Ok(0),
-            SYS_ULOCK_WAIT_BSD | SYS_ULOCK_WAKE_BSD | SYS_ULOCK_WAIT2_BSD => Ok(0),
+            SYS_PSYNCH_RW_YIELDWRLOCK => {
+                Ok(proc.psynch.rw_unlock(frame.arg0_rdi, frame.arg1_rsi as u32) as i64)
+            }
+            SYS_PSYNCH_RW_DOWNGRADE => {
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                let _ = proc.psynch.rw_unlock(frame.arg0_rdi, frame.arg1_rsi as u32);
+                Ok(proc
+                    .psynch
+                    .rw_lock(frame.arg0_rdi, frame.arg1_rsi as u32, false, tid)
+                    as i64)
+            }
+            SYS_ULOCK_WAIT_BSD | SYS_ULOCK_WAIT2_BSD => {
+                let op_flags = frame.arg0_rdi;
+                let uaddr = frame.arg1_rsi;
+                let value = frame.arg2_rdx;
+                if uaddr == 0 {
+                    return Err(Errno::Einval);
+                }
+                let op = (op_flags & crate::sched::ulock_consts::UL_OPCODE_MASK) as u32;
+                let is_u64 = op == crate::sched::ulock_consts::UL_COMPARE_AND_WAIT64
+                    || op == crate::sched::ulock_consts::UL_COMPARE_AND_WAIT64_SHARED
+                    || op == crate::sched::ulock_consts::UL_UNFAIR_LOCK64_SHARED;
+                let cur = {
+                    let mut vm = proc.task.vm.lock();
+                    if is_u64 {
+                        let b = vm.read_user_bytes(uaddr, 8).map_err(Errno::from_kern_return)?;
+                        u64::from_le_bytes(b[0..8].try_into().unwrap())
+                    } else {
+                        let b = vm.read_user_bytes(uaddr, 4).map_err(Errno::from_kern_return)?;
+                        u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64
+                    }
+                };
+                if (is_u64 && cur != value) || (!is_u64 && (cur as u32) != (value as u32)) {
+                    return Ok(0);
+                }
+                let key = crate::sched::ulock_turnstile::resolve_ulock_key(proc, op_flags, uaddr);
+                let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
+                crate::sched::ulock_turnstile::register_turnstile_waiter(key, tid, None);
+                Ok(0)
+            }
+            SYS_ULOCK_WAKE_BSD => {
+                let op_flags = frame.arg0_rdi;
+                let uaddr = frame.arg1_rsi;
+                let wake_all = (op_flags & crate::sched::ulock_consts::ULF_WAKE_ALL) != 0;
+                if uaddr == 0 {
+                    return Err(Errno::Einval);
+                }
+                let key = crate::sched::ulock_turnstile::resolve_ulock_key(proc, op_flags, uaddr);
+                let woken = crate::sched::ulock_turnstile::pop_turnstile_waiters_priority_ordered(
+                    key,
+                    wake_all,
+                    None,
+                );
+                if woken.is_empty() && (op_flags & crate::sched::ulock_consts::ULF_NO_ERRNO) == 0 {
+                    return Err(Errno::Enoent);
+                }
+                Ok(woken.len() as i64)
+            }
 
             SYS_PTHREAD_KILL => {
                 let sig = frame.arg1_rsi as u32;

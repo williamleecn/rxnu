@@ -79,15 +79,24 @@ pub const PROC_POLICY_APP_LIFECYCLE: i32 = 5;
 pub const PROC_POLICY_APPTYPE: i32 = 6;
 pub const PROC_POLICY_BOOST: i32 = 7;
 
-/// `#186 thread_selfcounts` flavors (`xnu/bsd/sys/resource.h`).
+/// `#186 thread_selfcounts` flavors (`xnu/bsd/sys/resource_private.h`).
 pub const THSC_CPI: i32 = 1;
 pub const THSC_THC_CPI_PER_PERF_LEVEL: i32 = 2;
+pub const THSC_CPI_PER_PERF_LEVEL: i32 = 2;
 pub const THSC_ENERGY: i32 = 3;
+pub const THSC_TIME_CPI: i32 = 3;
+pub const THSC_TIME_CPI_PER_PERF_LEVEL: i32 = 4;
+pub const THSC_TIME_ENERGY_CPI: i32 = 5;
+pub const THSC_TIME_ENERGY_CPI_PER_PERF_LEVEL: i32 = 6;
 
-/// Wire byte lengths for `#186 thread_selfcounts` flavors.
+/// Wire byte lengths for `#186 thread_selfcounts` flavors (`xnu/bsd/sys/resource_private.h`).
 pub const THSC_CPI_WIRE_LEN: usize = 16;
 pub const THSC_THC_CPI_PER_PERF_LEVEL_WIRE_LEN: usize = 32;
 pub const THSC_ENERGY_WIRE_LEN: usize = 8;
+pub const THSC_TIME_CPI_WIRE_LEN: usize = 32;
+pub const THSC_TIME_CPI_PER_PERF_LEVEL_WIRE_LEN: usize = 64;
+pub const THSC_TIME_ENERGY_CPI_WIRE_LEN: usize = 40;
+pub const THSC_TIME_ENERGY_CPI_PER_PERF_LEVEL_WIRE_LEN: usize = 80;
 
 /// `#451 telemetry` command selectors.
 pub const TELEMETRY_CMD_TIMER_EVENT: u32 = 0;

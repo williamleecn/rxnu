@@ -317,4 +317,54 @@ impl TaskVmSpace {
             },
         );
     }
+
+    /// Non-faulting residency probe for `#78 mincore(2)`.
+    /// Returns `Some(flags)` when the page belongs to a mapped VMA (`0` if lazy/unfaulted),
+    /// or `None` if `page_va` is unmapped. Never demand-faults lazy pages.
+    pub fn probe_page_residency(&self, page_va: u64) -> Option<u8> {
+        let aligned = page_va & !0xFFFu64;
+        let vma = self.find_vma_containing(aligned)?;
+        let is_anon = matches!(vma.source, VmaSource::AnonymousZero);
+        if let Some(page) = self.resident.get(&aligned) {
+            let mut flags = VM_MINCORE_INCORE | VM_MINCORE_REFERENCED;
+            if is_anon { flags |= VM_MINCORE_ANONYMOUS; }
+            if vma.prot.writable && matches!(page, ResidentPage::ExclusiveHw(_) | ResidentPage::SimulatedPrivate(_) | ResidentPage::SimulatedSharedRw(_)) {
+                flags |= VM_MINCORE_MODIFIED;
+            }
+            return Some(flags);
+        }
+        if self.pmap_mode.translate_borrowed_ro_4k(aligned).is_some() {
+            return Some(VM_MINCORE_INCORE | VM_MINCORE_REFERENCED);
+        }
+        Some(0)
+    }
+
+    /// Non-faulting zero-fill for `#75 madvise(MADV_ZERO)`.
+    pub fn zero_resident_page_if_present(&mut self, page_va: u64) -> bool {
+        let aligned = page_va & !0xFFFu64;
+        if !self.find_vma_containing(aligned).is_some_and(|v| v.prot.writable) { return false; }
+        match self.resident.get_mut(&aligned) {
+            Some(ResidentPage::SimulatedPrivate(buf)) => { buf.fill(0); true }
+            Some(ResidentPage::SimulatedSharedRw(arc)) => { arc.lock().fill(0); true }
+            Some(ResidentPage::ExclusiveHw(_)) => self.write_user_bytes(aligned, &[0u8; PAGE_SIZE]).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Reserves a page-aligned VA range strictly below 4 GiB for `MAP_32BIT` (`0x8000`).
+    pub fn reserve_va_range_32bit(&mut self, size_bytes: usize) -> Result<u64, KernReturn> {
+        let aligned = align_up_page(size_bytes.max(PAGE_SIZE));
+        let mut cand = USER_TASK_VM_32BIT_BASE;
+        loop {
+            let end = cand.checked_add(aligned as u64).ok_or(KernReturn::NoSpace)?;
+            if end > USER_TASK_VM_32BIT_LIMIT { return Err(KernReturn::NoSpace); }
+            if let Some((_, vma)) = self.vmas.range(..end).next_back() {
+                if vma.end_vaddr() > cand {
+                    cand = vma.end_vaddr().saturating_add(PAGE_SIZE as u64).checked_add(0xFFF).ok_or(KernReturn::NoSpace)? & !0xFFFu64;
+                    continue;
+                }
+            }
+            return Ok(cand);
+        }
+    }
 }

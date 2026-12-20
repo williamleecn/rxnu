@@ -109,7 +109,15 @@ impl RamFs {
                 out.truncate(take);
                 Some(Ok((out, take as i64)))
             }
-            PROC_PIDTHREADCOUNTS | PROC_PIDTHREADCOUNTS_DARWIN => {
+            PROC_PIDTHREADSCHEDINFO => {
+                if buffersize == 0 {
+                    return Some(Ok((Vec::new(), 8)));
+                }
+                let out = 0u64.to_le_bytes();
+                let take = 8.min(buffersize);
+                Some(Ok((out[..take].to_vec(), take as i64)))
+            }
+            PROC_PIDTHREADCOUNTS => {
                 if buffersize == 0 {
                     return Some(Ok((Vec::new(), SIZEOF_PROC_THREADCOUNTS as i64)));
                 }

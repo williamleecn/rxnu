@@ -130,6 +130,16 @@ pub fn handle_sys_mprotect_p68(proc: &BsdProcess, frame: &SyscallFrame) -> BsdRe
     if len == 0 {
         return Ok(0);
     }
+    let req_prot_u32 = (prot & VM_PROT_MASK) as u32;
+    for s in crate::vm_map_seal_v38::GLOBAL_VM_MAP_SEAL_V38.snapshot_sealed_regions() {
+        if s.owner_pid == proc.pid
+            && start < s.vma_base.saturating_add(s.vma_len)
+            && end > s.vma_base
+            && (req_prot_u32 & !s.cur_max_prot) != 0
+        {
+            return Err(Errno::Eperm);
+        }
+    }
     proc.task
         .vm
         .lock()

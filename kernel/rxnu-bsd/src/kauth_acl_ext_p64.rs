@@ -75,7 +75,12 @@ impl KauthAclExtSubsystem {
             if fsec.acl_entrycount != KAUTH_FILESEC_NOACL {
                 for ace in &fsec.acl_entries {
                     if (ace.ace_flags & KAUTH_ACE_ONLY_INHERIT) != 0 { continue; }
-                    if ace.ace_applicable != caller_uid_guid && ace.ace_applicable != caller_gid_guid { continue; }
+                    if ace.ace_applicable != caller_uid_guid
+                        && ace.ace_applicable != caller_gid_guid
+                        && ace.ace_applicable != KAUTH_WKG_EVERYBODY_GUID
+                    {
+                        continue;
+                    }
                     match ace.kind() {
                         KAUTH_ACE_DENY if (ace.ace_rights & undecided) != 0 => {
                             self.ace_denies.fetch_add(1, Ordering::Relaxed);
@@ -116,6 +121,36 @@ impl KauthAclExtSubsystem {
         if (undecided & !posix_granted) == 0 { Ok(()) } else { Err(Errno::Eacces) }
     }
 
+    /// Computes inherited child `KauthFileSec` from parent directory `FILE_INHERIT`/`DIRECTORY_INHERIT` ACEs.
+    pub fn inherit_parent_acl_for_child(&self, parent_path: &str, is_dir: bool) -> Option<KauthFileSec> {
+        let parent_fsec = self.entries.read().get(&canonical_sec_key(parent_path))?.filesec.clone()?;
+        if parent_fsec.acl_entrycount == KAUTH_FILESEC_NOACL || (parent_fsec.acl_flags & KAUTH_ACL_DEFER_INHERIT) != 0 {
+            return None;
+        }
+        let mut child_aces = Vec::new();
+        for ace in &parent_fsec.acl_entries {
+            let want = if is_dir { KAUTH_ACE_DIRECTORY_INHERIT } else { KAUTH_ACE_FILE_INHERIT };
+            if (ace.ace_flags & want) == 0 { continue; }
+            let mut flags = (ace.ace_flags | KAUTH_ACE_INHERITED) & !KAUTH_ACE_ONLY_INHERIT;
+            if !is_dir || (ace.ace_flags & KAUTH_ACE_LIMIT_INHERIT) != 0 {
+                flags &= !(KAUTH_ACE_FILE_INHERIT | KAUTH_ACE_DIRECTORY_INHERIT | KAUTH_ACE_LIMIT_INHERIT);
+            }
+            let mut inherited = *ace;
+            inherited.ace_flags = flags;
+            child_aces.push(inherited);
+            if child_aces.len() >= KAUTH_ACL_MAX_ENTRIES { break; }
+        }
+        if child_aces.is_empty() { return None; }
+        Some(KauthFileSec {
+            fsec_magic: KAUTH_FILESEC_MAGIC,
+            fsec_owner: parent_fsec.fsec_owner,
+            fsec_group: parent_fsec.fsec_group,
+            acl_entrycount: child_aces.len() as u32,
+            acl_flags: 0,
+            acl_entries: child_aces,
+        })
+    }
+
     /// Evaluates an `#284 access_extended` `accessx_descriptor` array + trailing string table.
     pub fn evaluate_accessx_batch(
         &self,
@@ -125,7 +160,10 @@ impl KauthAclExtSubsystem {
         caller_gid: u32,
         path_exists_fn: impl Fn(&str) -> Option<(u32, u32, u16)>,
     ) -> Result<Vec<i32>, Errno> {
-        if raw_buf.len() < ACCESSX_DESCRIPTOR_SIZE || raw_buf.len() > ACCESSX_MAX_TABLESIZE {
+        if raw_buf.len() > ACCESSX_MAX_TABLESIZE {
+            return Err(Errno::Enomem);
+        }
+        if raw_buf.len() < ACCESSX_DESCRIPTOR_SIZE {
             return Err(Errno::Einval);
         }
         let first_off = read_u32_le(raw_buf, 0) as usize;
@@ -140,20 +178,26 @@ impl KauthAclExtSubsystem {
             if off >= after_this && off < min_str_off { min_str_off = off; }
             nent += 1;
             cursor = after_this;
-            if nent > ACCESSX_MAX_DESCRIPTORS { return Err(Errno::Einval); }
+            if nent > ACCESSX_MAX_DESCRIPTORS { return Err(Errno::Enomem); }
         }
         if nent == 0 || min_str_off != cursor { return Err(Errno::Einval); }
 
         self.accessx_calls.fetch_add(1, Ordering::Relaxed);
         let string_table_start = cursor;
+        let mut descs = Vec::with_capacity(nent);
+        for idx in 0..nent {
+            let base = idx * ACCESSX_DESCRIPTOR_SIZE;
+            descs.push(AccessxDescriptor::decode(&raw_buf[base..base + ACCESSX_DESCRIPTOR_SIZE]));
+        }
+
         let mut results = Vec::with_capacity(nent);
         let mut prev_raw_path: Option<&str> = None;
         let einval = Errno::Einval.code() as i32;
         let enoent = Errno::Enoent.code() as i32;
+        let eacces = Errno::Eacces.code() as i32;
 
         for idx in 0..nent {
-            let base = idx * ACCESSX_DESCRIPTOR_SIZE;
-            let Some(desc) = AccessxDescriptor::decode(&raw_buf[base..base + ACCESSX_DESCRIPTOR_SIZE]) else {
+            let Some(desc) = descs[idx] else {
                 results.push(einval); continue;
             };
             let raw_name = if desc.ad_name_offset == 0 {
@@ -175,10 +219,43 @@ impl KauthAclExtSubsystem {
             };
             let Some(fb) = path_exists_fn(&norm_path) else { results.push(enoent); continue; };
 
+            let mut want_parent_delete = (desc.ad_flags & AD_DELETE_OK) != 0;
+            if !want_parent_delete && desc.ad_name_offset != 0 {
+                for next in &descs[idx + 1..] {
+                    if let Some(nd) = next {
+                        if nd.ad_name_offset != 0 { break; }
+                        if (nd.ad_flags & AD_DELETE_OK) != 0 { want_parent_delete = true; break; }
+                    }
+                }
+            }
+
             let mut rights = 0u32;
-            if (desc.ad_flags & AD_R_OK) != 0 { rights |= KAUTH_VNODE_READ_DATA; }
-            if (desc.ad_flags & AD_W_OK) != 0 { rights |= KAUTH_VNODE_WRITE_DATA; }
-            if (desc.ad_flags & AD_X_OK) != 0 { rights |= KAUTH_VNODE_EXECUTE; }
+            if (desc.ad_flags & ACCESS_EXTENDED_MASK) != 0 {
+                rights |= ((desc.ad_flags & ACCESS_EXTENDED_MASK) as u32) >> 8;
+            } else {
+                if (desc.ad_flags & AD_R_OK) != 0 { rights |= KAUTH_VNODE_READ_DATA; }
+                if (desc.ad_flags & AD_W_OK) != 0 { rights |= KAUTH_VNODE_WRITE_DATA; }
+                if (desc.ad_flags & AD_X_OK) != 0 { rights |= KAUTH_VNODE_EXECUTE; }
+            }
+
+            if (desc.ad_flags & AD_CHOWN_OK) != 0 && caller_uid != 0 && caller_uid != fb.0 {
+                results.push(eacces); continue;
+            }
+            if want_parent_delete && (desc.ad_flags & AD_DELETE_OK) != 0 {
+                let parent = match norm_path.rfind('/') {
+                    Some(0) | None => "/",
+                    Some(pos) => &norm_path[..pos],
+                };
+                if let Some(pfb) = path_exists_fn(parent) {
+                    let sticky_blocked = (pfb.2 & 0o1000) != 0 && caller_uid != 0 && caller_uid != pfb.0 && caller_uid != fb.0;
+                    if sticky_blocked {
+                        results.push(eacces); continue;
+                    }
+                    if let Err(e) = self.evaluate_access(parent, caller_uid, caller_gid, KAUTH_VNODE_DELETE_CHILD, Some(pfb)) {
+                        results.push(e.code() as i32); continue;
+                    }
+                }
+            }
 
             match self.evaluate_access(&norm_path, caller_uid, caller_gid, rights, Some(fb)) {
                 Ok(()) => results.push(0),

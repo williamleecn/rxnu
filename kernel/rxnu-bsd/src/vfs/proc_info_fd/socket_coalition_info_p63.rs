@@ -57,7 +57,7 @@ fn parse_latest_created_cid(summary: &str) -> u64 {
 }
 
 impl RamFs {
-    fn resolve_proc_executable_uuid(&self, pid: u32, meta: &RegisteredProcMeta) -> [u8; 16] {
+    pub(in crate::vfs::proc_info_fd) fn resolve_proc_executable_uuid(&self, pid: u32, meta: &RegisteredProcMeta) -> [u8; 16] {
         let exec_path = meta.exec_path.lock().clone();
         if !exec_path.is_empty() {
             let entry_opt = self.lookup_ex(&exec_path, true).ok();
@@ -224,6 +224,14 @@ impl RamFs {
                 out[8..16].copy_from_slice(&cids[1].to_le_bytes());
                 out[16..24].copy_from_slice(&cids[2].to_le_bytes());
                 let take = out.len().min(buffersize);
+                Some(Ok((out[..take].to_vec(), take as i64)))
+            }
+            PROC_PIDNOTEEXIT => {
+                if buffersize == 0 {
+                    return Some(Ok((Vec::new(), 4)));
+                }
+                let out = 0u32.to_le_bytes();
+                let take = 4.min(buffersize);
                 Some(Ok((out[..take].to_vec(), take as i64)))
             }
             PROC_PIDORIGINATORINFO => {

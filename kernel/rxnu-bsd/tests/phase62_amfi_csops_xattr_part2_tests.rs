@@ -69,7 +69,7 @@ fn expect_err(act: SyscallAction, want: Errno) {
 fn test_p62_09_xattr_option_constants_and_create_plus_replace_einval() {
     assert_eq!(
         [XATTR_NOFOLLOW, XATTR_CREATE, XATTR_REPLACE, XATTR_NOSECURITY, XATTR_NODEFAULT, XATTR_SHOWCOMPRESSION, XATTR_ALL_VALID_OPTIONS],
-        [0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x003F]
+        [0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x00FF]
     );
     let vfs = RamFs::new(false);
     vfs.insert_file_with_mode("/tmp/p62_einval.txt", 0o100644, b"tahoe".to_vec()).unwrap();
@@ -93,15 +93,17 @@ fn test_p62_10_xattr_create_eexist_and_replace_enoattr_semantics() {
     let (p_va, n_va, v_va) = (base + 0x700, base + 0x780, base + 0x800);
     write_cstr(&proc, p_va, "/tmp/p62_cr.txt");
     write_cstr(&proc, n_va, "com.apple.FinderInfo");
-    proc.task.vm.lock().write_user_bytes(v_va, b"FIRST").unwrap();
+    let fi_first = b"FIRST_FINDER_INFO_32B_PAYLOAD_01";
+    let fi_second = b"SECOND_FINDER_INFO_32B_PAYLOAD02";
+    proc.task.vm.lock().write_user_bytes(v_va, fi_first).unwrap();
 
-    expect_err(router.dispatch(&proc, &frame6(SYS_SETXATTR, p_va, n_va, v_va, 5, 0, XATTR_REPLACE as u64), &mut st), Errno::Enoattr);
-    expect_ok(router.dispatch(&proc, &frame6(SYS_SETXATTR, p_va, n_va, v_va, 5, 0, XATTR_CREATE as u64), &mut st));
-    expect_err(router.dispatch(&proc, &frame6(SYS_SETXATTR, p_va, n_va, v_va, 5, 0, XATTR_CREATE as u64), &mut st), Errno::Eexist);
+    expect_err(router.dispatch(&proc, &frame6(SYS_SETXATTR, p_va, n_va, v_va, 32, 0, XATTR_REPLACE as u64), &mut st), Errno::Enoattr);
+    expect_ok(router.dispatch(&proc, &frame6(SYS_SETXATTR, p_va, n_va, v_va, 32, 0, XATTR_CREATE as u64), &mut st));
+    expect_err(router.dispatch(&proc, &frame6(SYS_SETXATTR, p_va, n_va, v_va, 32, 0, XATTR_CREATE as u64), &mut st), Errno::Eexist);
 
-    proc.task.vm.lock().write_user_bytes(v_va, b"SECOND").unwrap();
-    expect_ok(router.dispatch(&proc, &frame6(SYS_SETXATTR, p_va, n_va, v_va, 6, 0, XATTR_REPLACE as u64), &mut st));
-    assert_eq!(vfs.get_xattr_checked("/tmp/p62_cr.txt", "com.apple.FinderInfo", 0).unwrap(), b"SECOND");
+    proc.task.vm.lock().write_user_bytes(v_va, fi_second).unwrap();
+    expect_ok(router.dispatch(&proc, &frame6(SYS_SETXATTR, p_va, n_va, v_va, 32, 0, XATTR_REPLACE as u64), &mut st));
+    assert_eq!(vfs.get_xattr_checked("/tmp/p62_cr.txt", "com.apple.FinderInfo", 0).unwrap(), fi_second);
 }
 
 #[test]

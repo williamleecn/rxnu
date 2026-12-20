@@ -342,7 +342,8 @@ impl XnuSyscallRouter {
                     Err(kr) => kr.code() as i64,
                 }
             }
-            63 => KernReturn::Success.code() as i64,
+            58 | 63 => KernReturn::Success.code() as i64,
+            48 | 49 | 51..=53 | 96 => KernReturn::Failure.code() as i64,
             _ => {
                 if proc.task.is_single_user_null_bootstrap() {
                     let c = ENOSYS_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);

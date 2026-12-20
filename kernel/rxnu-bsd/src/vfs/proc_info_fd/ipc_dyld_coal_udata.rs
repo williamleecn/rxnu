@@ -249,13 +249,35 @@ impl RamFs {
         raw_r9: u64,
     ) -> Option<BsdResult<i64>> {
         match callnum {
+            PROC_INFO_CALL_PIDORIGINATORINFO => Some((|| {
+                if buf_va == 0 && raw_r9 != 0 { return Err(Errno::Efault); }
+                let tpid = if raw_pid == 0 { proc.pid } else if raw_pid > 0 { raw_pid as u32 } else { return Err(Errno::Einval); };
+                let meta = self.proc_signals.lock().get(&tpid).filter(|m| m.sigs.strong_count() > 0).map(|m| m.clone_snapshot()).ok_or(Errno::Esrch)?;
+                let uuid = self.resolve_proc_executable_uuid(tpid, &meta);
+                let (bytes, want): (Vec<u8>, usize) = match flavor {
+                    PROC_PIDORIGINATOR_UUID => (uuid.to_vec(), 16),
+                    PROC_PIDORIGINATOR_BGSTATE => (0u32.to_le_bytes().to_vec(), 4),
+                    PROC_PIDORIGINATOR_PID_UUID | 0 => {
+                        let mut out = [0u8; SIZEOF_PROC_ORIGINATORINFO];
+                        out[0..16].copy_from_slice(&uuid);
+                        out[16..20].copy_from_slice(&(tpid as i32).to_le_bytes());
+                        (out.to_vec(), SIZEOF_PROC_ORIGINATORINFO)
+                    }
+                    _ => return Err(Errno::Einval),
+                };
+                if buf_va == 0 { return Ok(want as i64); }
+                let take = want.min(raw_bufsize);
+                if take > 0 { proc.task.vm.lock().write_user_bytes(buf_va, &bytes[..take]).map_err(Errno::from_kern_return)?; }
+                Ok(take as i64)
+            })()),
             PROC_INFO_CALL_LISTCOALITIONS => Some(self.handle_proc_listcoalitions(
                 proc, raw_pid, flavor, arg, buf_va, raw_bufsize, raw_r9,
             )),
-            PROC_INFO_CALL_CANUSEFGHW | PROC_INFO_CALL_CANUSEFGHW_DARWIN => {
+            PROC_INFO_CALL_CANUSEFGHW => {
                 Some(self.handle_proc_canusefghw(proc, raw_pid, buf_va, raw_bufsize, raw_r9))
             }
-            PROC_INFO_CALL_UDATA_INFO | PROC_INFO_CALL_UDATA_INFO_DARWIN => {
+            PROC_INFO_CALL_PIDDYNKQUEUEINFO => Some(Ok(0)),
+            PROC_INFO_CALL_UDATA_INFO => {
                 Some(self.handle_proc_udata_info(proc, raw_pid, flavor, buf_va, raw_bufsize))
             }
             _ => None,

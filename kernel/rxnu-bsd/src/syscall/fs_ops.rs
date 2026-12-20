@@ -7,6 +7,8 @@ use crate::vfs::consts::{O_CREAT, O_NOFOLLOW, O_SYMLINK, RENAME_NOFOLLOW_ANY_DAR
 
 #[path = "fs_stat_attr.rs"]
 mod fs_stat_attr;
+#[path = "fs_stat_attr_fcntl.rs"]
+mod fs_stat_attr_fcntl;
 #[path = "fs_ops_p62.rs"]
 mod fs_ops_p62;
 
@@ -69,6 +71,21 @@ fn record_creator_owner_if_nonroot(proc: &BsdProcess, path: &str) {
     }
 }
 
+fn parse_dprotected_mode_and_class(is_dp: bool, raw_cls_or_mode: u64, dp_mode: u64) -> BsdResult<(u16, Option<i32>)> {
+    if !is_dp { return Ok((raw_cls_or_mode as u16, None)); }
+    let cls = raw_cls_or_mode as i32;
+    if !(1..=7).contains(&cls) { return Err(Errno::Einval); }
+    Ok((dp_mode as u16, Some(cls)))
+}
+
+fn apply_dp_class_if_set(proc: &BsdProcess, fd: i32, dp_class: Option<i32>) {
+    if let Some(cls) = dp_class {
+        if let Ok(fd_p) = proc.fds.lock().get_fd_path(fd) {
+            let _ = proc.vfs.dataprotect_attrtag.set_protection_class_for_canon(&fd_p, cls);
+        }
+    }
+}
+
 impl XnuSyscallRouter {
     pub(super) fn try_handle_fs_syscall(
         &self,
@@ -83,28 +100,17 @@ impl XnuSyscallRouter {
             SYS_OPEN | SYS_OPEN_NOCANCEL | SYS_OPEN_EXTENDED | SYS_OPEN_DPROTECTED_NP => {
                 let path = resolve_ctty_alias(proc, copyin_cwd_path(proc, frame.arg0_rdi)?);
                 let oflags = frame.arg1_rsi as i32;
+                let (mode, dp_class) = parse_dprotected_mode_and_class(num == SYS_OPEN_DPROTECTED_NP, frame.arg2_rdx, frame.arg4_r8)?;
                 let existed = (oflags & O_CREAT) == 0
-                    || proc
-                        .vfs
-                        .stat_path_ex(&path, (oflags & (O_NOFOLLOW | O_SYMLINK)) == 0)
-                        .is_ok();
+                    || proc.vfs.stat_path_ex(&path, (oflags & (O_NOFOLLOW | O_SYMLINK)) == 0).is_ok();
                 proc.vfs.endpoint_sec.evaluate_auth_event(
                     crate::endpoint_sec_consts::ES_EVENT_TYPE_AUTH_OPEN,
-                    proc.pid,
-                    proc.ppid,
-                    proc.euid.load(Ordering::Acquire),
-                    &path,
+                    proc.pid, proc.ppid, proc.euid.load(Ordering::Acquire), &path,
                 )?;
-                let fd = proc.fds.lock().open_with_mode(
-                    &path,
-                    oflags,
-                    frame.arg2_rdx as u16,
-                    proc.current_umask(),
-                )?;
+                let fd = proc.fds.lock().open_with_mode(&path, oflags, mode, proc.current_umask())?;
+                apply_dp_class_if_set(proc, fd, dp_class);
                 if !existed {
-                    if let Ok(fd_p) = proc.fds.lock().get_fd_path(fd) {
-                        record_creator_owner_if_nonroot(proc, &fd_p);
-                    }
+                    if let Ok(fd_p) = proc.fds.lock().get_fd_path(fd) { record_creator_owner_if_nonroot(proc, &fd_p); }
                 }
                 if num == SYS_OPEN_EXTENDED {
                     proc.vfs.phase21.kauth_acl_ext.handle_sys_open_extended_xsec(proc, &path, frame)?;
@@ -115,33 +121,19 @@ impl XnuSyscallRouter {
                 let (raw_path, guard_id) = {
                     let mut vm = proc.task.vm.lock();
                     let p = vm.read_user_cstring(frame.arg0_rdi, 1024).map_err(Errno::from_kern_return)?;
-                    let gid = if frame.arg1_rsi != 0 {
-                        vm.read_user_u64(frame.arg1_rsi).map_err(Errno::from_kern_return)?
-                    } else {
-                        0
-                    };
+                    let gid = if frame.arg1_rsi != 0 { vm.read_user_u64(frame.arg1_rsi).map_err(Errno::from_kern_return)? } else { 0 };
                     (p, gid)
                 };
                 let cwd = proc.cwd.lock().clone();
                 let path = resolve_ctty_alias(proc, resolve_cwd_path(&cwd, &raw_path)?);
-                let oflags = frame.arg3_r10 as i32;
+                let oflags = (frame.arg3_r10 as i32) | crate::vfs::consts::O_CLOEXEC;
+                let (mode, dp_class) = parse_dprotected_mode_and_class(num == SYS_GUARDED_OPEN_DPROTECTED_NP, frame.arg4_r8, 0o644)?;
                 let existed = (oflags & O_CREAT) == 0
-                    || proc
-                        .vfs
-                        .stat_path_ex(&path, (oflags & (O_NOFOLLOW | O_SYMLINK)) == 0)
-                        .is_ok();
-                let fd = proc.fds.lock().open_guarded_with_mode(
-                    &path,
-                    oflags,
-                    frame.arg4_r8 as u16,
-                    proc.current_umask(),
-                    guard_id,
-                    frame.arg2_rdx as u32,
-                )?;
+                    || proc.vfs.stat_path_ex(&path, (oflags & (O_NOFOLLOW | O_SYMLINK)) == 0).is_ok();
+                let fd = proc.fds.lock().open_guarded_with_mode(&path, oflags, mode, proc.current_umask(), guard_id, frame.arg2_rdx as u32)?;
+                apply_dp_class_if_set(proc, fd, dp_class);
                 if !existed {
-                    if let Ok(fd_p) = proc.fds.lock().get_fd_path(fd) {
-                        record_creator_owner_if_nonroot(proc, &fd_p);
-                    }
+                    if let Ok(fd_p) = proc.fds.lock().get_fd_path(fd) { record_creator_owner_if_nonroot(proc, &fd_p); }
                 }
                 Ok(fd as i64)
             }
@@ -149,66 +141,33 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 let (old_g, new_g, mut fdf_opt) = {
                     let mut vm = proc.task.vm.lock();
-                    let og = if frame.arg1_rsi != 0 {
-                        vm.read_user_u64(frame.arg1_rsi).map_err(Errno::from_kern_return)?
-                    } else {
-                        0
-                    };
-                    let ng = if frame.arg3_r10 != 0 {
-                        vm.read_user_u64(frame.arg3_r10).map_err(Errno::from_kern_return)?
-                    } else {
-                        0
-                    };
+                    let og = if frame.arg1_rsi != 0 { vm.read_user_u64(frame.arg1_rsi).map_err(Errno::from_kern_return)? } else { 0 };
+                    let ng = if frame.arg3_r10 != 0 { vm.read_user_u64(frame.arg3_r10).map_err(Errno::from_kern_return)? } else { 0 };
                     let fdf = if frame.arg5_r9 != 0 {
                         let mut b = [0u8; 4];
                         vm.read_user_into(frame.arg5_r9, &mut b).map_err(Errno::from_kern_return)?;
                         Some(i32::from_le_bytes(b))
-                    } else {
-                        None
-                    };
+                    } else { None };
                     (og, ng, fdf)
                 };
-                proc.fds.lock().apply_change_fdguard_entry(
-                    fd,
-                    old_g,
-                    frame.arg2_rdx as u32,
-                    new_g,
-                    frame.arg4_r8 as u32,
-                    fdf_opt.as_mut(),
-                )?;
+                proc.fds.lock().apply_change_fdguard_entry(fd, old_g, frame.arg2_rdx as u32, new_g, frame.arg4_r8 as u32, fdf_opt.as_mut())?;
                 if let Some(prev_fdf) = fdf_opt {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(frame.arg5_r9, &prev_fdf.to_le_bytes())
-                        .map_err(Errno::from_kern_return)?;
+                    proc.task.vm.lock().write_user_bytes(frame.arg5_r9, &prev_fdf.to_le_bytes()).map_err(Errno::from_kern_return)?;
                 }
                 Ok(0)
             }
             SYS_OPENAT | SYS_OPENAT_NOCANCEL | SYS_OPENAT_DPROTECTED_NP => {
-                let path = resolve_ctty_alias(
-                    proc,
-                    copyin_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?,
-                );
+                let path = resolve_ctty_alias(proc, copyin_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?);
                 let oflags = frame.arg2_rdx as i32;
+                let (mode, dp_class) = parse_dprotected_mode_and_class(num == SYS_OPENAT_DPROTECTED_NP, frame.arg3_r10, frame.arg5_r9)?;
                 let existed = (oflags & O_CREAT) == 0
-                    || proc
-                        .vfs
-                        .stat_path_ex(&path, (oflags & (O_NOFOLLOW | O_SYMLINK)) == 0)
-                        .is_ok();
+                    || proc.vfs.stat_path_ex(&path, (oflags & (O_NOFOLLOW | O_SYMLINK)) == 0).is_ok();
                 proc.vfs.endpoint_sec.evaluate_auth_event(
                     crate::endpoint_sec_consts::ES_EVENT_TYPE_AUTH_OPEN,
-                    proc.pid,
-                    proc.ppid,
-                    proc.euid.load(Ordering::Acquire),
-                    &path,
+                    proc.pid, proc.ppid, proc.euid.load(Ordering::Acquire), &path,
                 )?;
-                let fd = proc.fds.lock().open_with_mode(
-                    &path,
-                    oflags,
-                    frame.arg3_r10 as u16,
-                    proc.current_umask(),
-                )?;
+                let fd = proc.fds.lock().open_with_mode(&path, oflags, mode, proc.current_umask())?;
+                apply_dp_class_if_set(proc, fd, dp_class);
                 if !existed {
                     if let Ok(fd_p) = proc.fds.lock().get_fd_path(fd) {
                         record_creator_owner_if_nonroot(proc, &fd_p);

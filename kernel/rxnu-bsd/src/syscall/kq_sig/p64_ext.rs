@@ -40,12 +40,23 @@ impl XnuSyscallRouter {
         };
 
         let kq = if num == SYS_KEVENT_ID {
+            let must_ex = (kevent_flags & crate::kqueue::KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST) != 0;
+            let must_not = (kevent_flags & crate::kqueue::KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST) != 0;
+            if must_ex && must_not {
+                return Err(Errno::Einval);
+            }
             let wl_id = frame.arg0_rdi;
             let resolved = {
                 let mut wl_map = proc.workloop_kqueues.lock();
                 if let Some(existing) = wl_map.get(&wl_id) {
+                    if must_not {
+                        return Err(Errno::Eexist);
+                    }
                     Arc::clone(existing)
                 } else {
+                    if must_ex {
+                        return Err(Errno::Enoent);
+                    }
                     let created = KqueueInstance::new();
                     proc.vfs.register_kqueue_watcher_for_pid(proc.pid, &created);
                     wl_map.insert(wl_id, Arc::clone(&created));

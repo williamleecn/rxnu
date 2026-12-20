@@ -260,7 +260,7 @@ fn preempt_syscall_bridge_inner(frame: &SyscallFrame) -> SyscallAction {
         ) => {
             return syscall_bridge_p63::handle_preempt_wait_syscall(num, frame);
         }
-        XnuSyscall::UnixBsd(SYS_NANOSLEEP | SYS_SEMWAIT_SIGNAL | SYS_SEMWAIT_SIGNAL_NOCANCEL) => {
+        XnuSyscall::UnixBsd(SYS_SEMWAIT_SIGNAL | SYS_SEMWAIT_SIGNAL_NOCANCEL) => {
             return wait_sig::handle_nanosleep_or_semwait_syscall(decoded, frame);
         }
         XnuSyscall::UnixBsd(
