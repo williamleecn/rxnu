@@ -4,6 +4,19 @@ This document archives RXNU's major release milestones and architectural progres
 Darwin 24 (`macOS 15.2 Sequoia`) and Darwin 25 (`macOS 26.7.3 Tahoe`). For deep per-stage
 specifications, see [`RXNU_LONG_TERM_ROADMAP.md`](RXNU_LONG_TERM_ROADMAP.md).
 
+## Phase LXXI (`v70.0.0` GA, Milestones `M351–M355`) — Historic 70th Major Septuagesimal Release: 50-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 120/120 Darwin 25 CLIs & `< 400`-Line Modularity
+
+- **`M351` — Darwin 25 BSD Extended File-Time, Access & Credential Boundary Hardening (`time_access_p71.rs`)**:
+  - Hardened `SYS_UTIMES`/`SYS_FUTIMES` `tv_usec` range validation, `SYS_GETTIMEOFDAY`/`SYS_SETTIMEOFDAY` null/`EPERM` handling, and `SYS_ADJTIME`/`SYS_GETHOSTUUID` buffer checks under `#![forbid(unsafe_code)]`.
+- **`M352` — Darwin 25 `CTL_KERN` `[1, 337..=342]` SysV IPC Introspection Sysctl Expansion (`kern_introspect_p71.rs`)**:
+  - Added `kern.sysv.semmni=87381`, `kern.sysv.semmns=87381`, `kern.sysv.semmnu=87381`, `kern.sysv.shmmin=1`, `kern.sysv.shmmni=32`, and `kern.sysv.shmseg=8`.
+- **`M353` — Tahoe `50`-Stage Complete Aqua Desktop Suite (`Stage 48` `check_afp.app`, `Stage 49` `Python.app`, `Stage 50` `Terminal.app`)**:
+  - Extended `verify_macos26_gui.py --stages 50` with `check_afp.app` (mode `28`, `48,624` B, explicit `ProgramArguments` bypassing `CFBundleExecutable='check-afp'` mismatch) and `Python.app` (mode `29`, `31,488` B, `AppKit` `dlopen` + `atexit` hook), driving `WindowServer` (`CompositorSW`, `gui/0`) through Stage 50 `Terminal.app`.
+- **`M354` — Universal `< 400`-Line (`<= 399` Lines) Modularity & Hygiene Gate**:
+  - Maintained `<= 399` lines across all workspace Rust source files and `scripts/**/*.py` (`2,080/2,080` host tests; `0-ctl` `rxnu-kernel` `9,024,144` B, SHA-256 `6a9f81b014415999ab4ebf17bef8155cfe898fdead4109586fe860177bb44dd7`).
+- **`M355` — Historic 70th Major Septuagesimal Release: Darwin 25 `120/120` CLIs (`#115..#120`) & `v70.0.0` GA**:
+  - Added CLI workloads `#115..#120`: `time_access_p71`, `sysctl_kern_p71`, `identity_session_cli_p71`, `utility_pipeline_p71`, `net_diag_dlopen_p71`, `phase71_v70_septuagesimal_50stage_120cli_audit`.
+
 ## Phase LXX (`v69.0.0` GA, Milestones `M346–M350`) — 70th Phase & 350th Milestone Platinum Release: 48-Stage macOS 26.7.3 Tahoe Standalone Aqua Suite, 114/114 Darwin 25 CLIs & `< 400`-Line Modularity
 
 - **`M346` — Darwin 25 BSD Memory, Filesystem & Socket Hardening (`mem_fs_sock_p70.rs`)**:
