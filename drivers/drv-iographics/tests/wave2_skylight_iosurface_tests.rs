@@ -389,3 +389,141 @@ fn test_iohid_connect_types_0_1_3_evoffsets_and_selectors_0_to_7() {
     );
     call_uc(s_uc.as_ref(), K_IOHID_UC_EXT_CLOSE, &[], &[]).unwrap();
 }
+
+#[test]
+fn test_iosurface_honors_explicit_non64_bpr_and_nonplanar_plane_count() {
+    let reg = IoRegistry::new();
+    let (_shared_reg, root_entry, _) = register_shared_iosurface_roots(&reg);
+    let uc = root_entry
+        .service_instance()
+        .unwrap()
+        .new_user_client(&TaskCredentials::KERNEL_SELF, 0, None)
+        .unwrap();
+
+    // 1. Single-plane BGRA with explicit 16-byte-aligned bpr=2416 (SkyLight WSPaddedRowbytes for 603px wide window)
+    let single_dict = OsValue::Dict(vec![
+        ("IOSurfaceWidth".to_string(), OsValue::u32(603)),
+        ("IOSurfaceHeight".to_string(), OsValue::u32(505)),
+        ("IOSurfaceBytesPerElement".to_string(), OsValue::u32(4)),
+        ("IOSurfaceBytesPerRow".to_string(), OsValue::u32(2416)),
+        ("IOSurfacePixelFormat".to_string(), OsValue::u32(K_IOSURFACE_PIXEL_FORMAT_BGRA)),
+    ]);
+    let (sc1, st1) = call_uc(uc.as_ref(), K_IOSURFACE_SEL_CREATE, &[], &encode_binary(&single_dict).unwrap()).unwrap();
+    assert_eq!(sc1[2], 2416, "explicit IOSurfaceBytesPerRow must not be rounded up past caller stride");
+    let wire_bpr = u64::from_le_bytes(st1[0x38..0x40].try_into().unwrap());
+    let wire_planes = u32::from_le_bytes(st1[0x58..0x5C].try_into().unwrap());
+    assert_eq!(wire_bpr, 2416);
+    assert_eq!(wire_planes, 0, "non-planar BGRA surface must report plane_count=0 on wire");
+
+    // 2. Two-plane 420v video surface with explicit non-64-aligned plane bpr=540
+    let p0 = OsValue::Dict(vec![
+        ("IOSurfacePlaneWidth".to_string(), OsValue::u32(540)),
+        ("IOSurfacePlaneHeight".to_string(), OsValue::u32(300)),
+        ("IOSurfacePlaneBytesPerElement".to_string(), OsValue::u32(1)),
+        ("IOSurfacePlaneBytesPerRow".to_string(), OsValue::u32(540)),
+        ("IOSurfacePlaneOffset".to_string(), OsValue::u32(0)),
+        ("IOSurfacePlaneSize".to_string(), OsValue::u32(540 * 300)),
+    ]);
+    let p1 = OsValue::Dict(vec![
+        ("IOSurfacePlaneWidth".to_string(), OsValue::u32(270)),
+        ("IOSurfacePlaneHeight".to_string(), OsValue::u32(150)),
+        ("IOSurfacePlaneBytesPerElement".to_string(), OsValue::u32(2)),
+        ("IOSurfacePlaneBytesPerRow".to_string(), OsValue::u32(540)),
+        ("IOSurfacePlaneOffset".to_string(), OsValue::u32(540 * 300)),
+        ("IOSurfacePlaneSize".to_string(), OsValue::u32(540 * 150)),
+    ]);
+    let planar_dict = OsValue::Dict(vec![
+        ("IOSurfaceWidth".to_string(), OsValue::u32(540)),
+        ("IOSurfaceHeight".to_string(), OsValue::u32(300)),
+        ("IOSurfacePixelFormat".to_string(), OsValue::u32(0x34323076)),
+        ("IOSurfacePlaneInfo".to_string(), OsValue::Array(vec![p0, p1])),
+    ]);
+    let (_sc2, st2) = call_uc(uc.as_ref(), K_IOSURFACE_SEL_CREATE, &[], &encode_binary(&planar_dict).unwrap()).unwrap();
+    let p_cnt = u32::from_le_bytes(st2[0x58..0x5C].try_into().unwrap());
+    let p0_bpr = u64::from_le_bytes(st2[K_IOSURFACE_CLIENT_HEADER_SIZE + 0x20..K_IOSURFACE_CLIENT_HEADER_SIZE + 0x28].try_into().unwrap());
+    let p1_off = u64::from_le_bytes(st2[K_IOSURFACE_CLIENT_HEADER_SIZE + K_IOSURFACE_PLANE_CLIENT_SIZE + 0x18..K_IOSURFACE_CLIENT_HEADER_SIZE + K_IOSURFACE_PLANE_CLIENT_SIZE + 0x20].try_into().unwrap());
+    let p1_bpr = u64::from_le_bytes(st2[K_IOSURFACE_CLIENT_HEADER_SIZE + K_IOSURFACE_PLANE_CLIENT_SIZE + 0x20..K_IOSURFACE_CLIENT_HEADER_SIZE + K_IOSURFACE_PLANE_CLIENT_SIZE + 0x28].try_into().unwrap());
+    assert_eq!((p_cnt, p0_bpr, p1_bpr, p1_off), (2, 540, 540, 540 * 300));
+}
+
+#[test]
+fn test_iosurface_darwin25_bulk_attachments_and_cv_bridged_keys() {
+    let shared_reg = Arc::new(IoSurfaceSharedRegistry::new());
+    let root_svc = IoSurfaceSharedRootService::new(Arc::clone(&shared_reg));
+    let uc = root_svc
+        .new_user_client(&TaskCredentials::KERNEL_SELF, 0, None)
+        .unwrap();
+
+    // 1. Selector 57 (`IOSurfaceClientSetCoreVideoBridgedKeys`): 12-byte header + serialized key array
+    let keys_bin = encode_binary(&OsValue::Array(vec![
+        OsValue::string("CVImageBufferYCbCrMatrix"),
+        OsValue::string("CVPixelBufferExtendedPixelsBottom"),
+    ]))
+    .unwrap();
+    let mut bridged_in = vec![0u8; 12 + keys_bin.len()];
+    bridged_in[12..].copy_from_slice(&keys_bin);
+    call_uc(uc.as_ref(), K_IOSURFACE_SEL_SET_COREVIDEO_BRIDGED_KEYS, &[], &bridged_in).unwrap();
+    assert_eq!(shared_reg.cv_bridged_keys().len(), 2);
+
+    // 2. Create surface and push 160-byte Darwin 25 bulk attachments (`sid @ 0x98`, `size @ 0x88` = 132 -> `state_page + 0x34`)
+    let (sc, _) = call_uc(uc.as_ref(), K_IOSURFACE_SEL_CREATE, &[808, 340, 4], &[]).unwrap();
+    let sid = sc[0] as u32;
+    let mut bulk1 = vec![0u8; K_IOSURFACE_BULK_WIRE_SIZE_D25];
+    // Bit 1 (offset 32..48): ExtendedPixels = [0, 0, 0, 4]
+    bulk1[44..48].copy_from_slice(&4u32.to_le_bytes());
+    bulk1[0x88..0x90].copy_from_slice(&(K_IOSURFACE_BULK_PAYLOAD_SIZE_D25 as u64).to_le_bytes());
+    bulk1[0x90..0x98].copy_from_slice(&(1u64 << 1).to_le_bytes());
+    bulk1[0x98..0x9C].copy_from_slice(&sid.to_le_bytes());
+    call_uc(uc.as_ref(), K_IOSURFACE_SEL_SET_BULK_ATTACHMENTS, &[], &bulk1).unwrap();
+
+    // Second partial update touching ONLY bit 3 (offset 56, YCbCrMatrix=1) with zeroed bytes 32..48
+    // MUST NOT clobber ExtendedPixels written in call 1!
+    let mut bulk2 = vec![0u8; K_IOSURFACE_BULK_WIRE_SIZE_D25];
+    bulk2[56] = 1;
+    bulk2[0x88..0x90].copy_from_slice(&(K_IOSURFACE_BULK_PAYLOAD_SIZE_D25 as u64).to_le_bytes());
+    bulk2[0x90..0x98].copy_from_slice(&(1u64 << 3).to_le_bytes());
+    bulk2[0x98..0x9C].copy_from_slice(&sid.to_le_bytes());
+    call_uc(uc.as_ref(), K_IOSURFACE_SEL_SET_BULK_ATTACHMENTS, &[], &bulk2).unwrap();
+
+    // Verify traps 9 (`RemoveBulkAttachments`) and 8 (`RemoveCoreVideoBridgedValues`) succeed cleanly
+    assert_eq!(uc.call_trap(9, sid as u64, 1 << 3, 0, 0, 0, 0).unwrap(), 0);
+    assert_eq!(uc.call_trap(8, sid as u64, 0, 0, 0, 0, 0).unwrap(), 0);
+
+    // 3. Verify planar 420v ExtendedPixels + PlaneBase/PlaneSize/Component info + Subsampling wire layout
+    let p0 = OsValue::Dict(vec![
+        ("IOSurfacePlaneWidth".to_string(), OsValue::u32(808)),
+        ("IOSurfacePlaneHeight".to_string(), OsValue::u32(340)),
+        ("IOSurfacePlaneBytesPerElement".to_string(), OsValue::u32(1)),
+        ("IOSurfacePlaneBytesPerRow".to_string(), OsValue::u32(832)),
+        ("IOSurfacePlaneBase".to_string(), OsValue::u32(32)),
+        ("IOSurfacePlaneOffset".to_string(), OsValue::u32(2560)),
+        ("IOSurfacePlaneSize".to_string(), OsValue::u32(289568)),
+        ("IOSurfacePlaneExtendedPixelsOnRight".to_string(), OsValue::u32(2)),
+        ("IOSurfacePlaneExtendedPixelsOnBottom".to_string(), OsValue::u32(4)),
+        ("IOSurfacePlaneExtendedPixelsOnLeft".to_string(), OsValue::u32(1)),
+        ("IOSurfacePlaneExtendedPixelsOnTop".to_string(), OsValue::u32(3)),
+        ("IOSurfacePlaneComponentBitDepths".to_string(), OsValue::Array(vec![OsValue::u32(8)])),
+        ("IOSurfacePlaneComponentNames".to_string(), OsValue::Array(vec![OsValue::u32(5)])),
+        ("IOSurfacePlaneComponentRanges".to_string(), OsValue::Array(vec![OsValue::u32(2)])),
+    ]);
+    let dict = OsValue::Dict(vec![
+        ("IOSurfaceWidth".to_string(), OsValue::u32(808)),
+        ("IOSurfaceHeight".to_string(), OsValue::u32(340)),
+        ("IOSurfacePixelFormat".to_string(), OsValue::u32(0x34323076)),
+        ("IOSurfaceSubsampling".to_string(), OsValue::u32(3)),
+        ("IOSurfacePlaneInfo".to_string(), OsValue::Array(vec![p0])),
+    ]);
+    let (_sc3, st3) = call_uc(uc.as_ref(), K_IOSURFACE_SEL_CREATE, &[], &encode_binary(&dict).unwrap()).unwrap();
+    let subsampling = u32::from_le_bytes(st3[0x6C..0x70].try_into().unwrap());
+    let b = K_IOSURFACE_CLIENT_HEADER_SIZE;
+    let base = u64::from_le_bytes(st3[b + 0x10..b + 0x18].try_into().unwrap());
+    let off = u64::from_le_bytes(st3[b + 0x18..b + 0x20].try_into().unwrap());
+    let sz = u64::from_le_bytes(st3[b + 0x28..b + 0x30].try_into().unwrap());
+    let er = u32::from_le_bytes(st3[b + 0x88..b + 0x8C].try_into().unwrap());
+    let eb = u32::from_le_bytes(st3[b + 0x8C..b + 0x90].try_into().unwrap());
+    let el = u32::from_le_bytes(st3[b + 0x90..b + 0x94].try_into().unwrap());
+    let et = u32::from_le_bytes(st3[b + 0x94..b + 0x98].try_into().unwrap());
+    assert_eq!((subsampling, base, off, sz), (3, 32, 2560, 289568));
+    assert_eq!((st3[b + 0x38], st3[b + 0x40], st3[b + 0x48]), (8, 5, 2));
+    assert_eq!((er, eb, el, et), (2, 4, 1, 3));
+}

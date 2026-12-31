@@ -200,10 +200,46 @@ fn test_wave10_cmd_shift_t_shifted_underscore_gt_and_96b_nxeqelement_wire_offset
     assert_eq!((u16_at(s7, 48), u16_at(s7, 54), u16_at(s7, 56), u16_at(s7, 58), u16_at(s7, 80)),
                (1, b'>' as u16, 0x2F, b'.' as u16, b'>' as u16));
 
-    // 4. Verify non-key events (e.g. negative scroll wheel) do NOT clobber slot[48..50]
+    // 4. Verify scroll wheel events encode symmetric `IOLLEvent.h` `scrollWheel` fields with zero
+    //    sign-extension into `deltaAxis2`/`deltaAxis3`/`reserved1` and respond to `HIDMouseScrollAcceleration`.
     hid.post_evdev_event(EV_REL, REL_WHEEL, -5, 7_000); // slot 9
     let s9 = hid.read_ring_event(9).unwrap();
-    assert_eq!((s9.ev_type, s9.data0 as i64), (NX_SCROLLWHEEL, -5));
+    assert_eq!(s9.ev_type, NX_SCROLLWHEEL);
+    assert_eq!(s9.data0 >> 16, 0, "negative wheel must keep deltaAxis2/deltaAxis3/reserved1 == 0");
+    let down_d1 = (s9.data0 & 0xFFFF) as u16 as i16;
+    let down_f1 = (s9.data1 & 0xFFFF_FFFF) as u32 as i32;
+    let down_p1 = s9.scroll_point_delta1;
+    assert!(down_d1 < 0 && down_f1 < 0 && down_p1 < 0);
+
+    // Opposite-direction tick with same magnitude must be 100% symmetric!
+    hid.post_evdev_event(EV_REL, REL_WHEEL, 5, 1_000_000_000); // slot 10
+    let s10 = hid.read_ring_event(10).unwrap();
+    assert_eq!(s10.data0 >> 16, 0);
+    assert_eq!((s10.data0 & 0xFFFF) as u16 as i16, -down_d1);
+    assert_eq!((s10.data1 & 0xFFFF_FFFF) as u32 as i32, -down_f1);
+    assert_eq!(s10.scroll_point_delta1, -down_p1);
+
+    // Fastest scroll setting (`HIDMouseScrollAcceleration = 1.0 = 0x10000`) must scale cleanly > default
+    let param_uc = hid
+        .new_user_client(&TaskCredentials::KERNEL_SELF, K_IOHID_PARAM_CONNECT_TYPE, None)
+        .unwrap();
+    call_uc(
+        param_uc.as_ref(),
+        K_IOHID_PARAM_SET,
+        &[0x0001_0000],
+        b"HIDMouseScrollAcceleration",
+    )
+    .unwrap();
+    hid.post_evdev_event(EV_REL, REL_WHEEL, 1, 2_000_000_000); // slot 11
+    let s11 = hid.read_ring_event(11).unwrap();
+    hid.post_evdev_event(EV_REL, REL_WHEEL, -1, 3_000_000_000); // slot 12
+    let s12 = hid.read_ring_event(12).unwrap();
+    let fast_up = (s11.data0 & 0xFFFF) as u16 as i16;
+    let fast_dn = (s12.data0 & 0xFFFF) as u16 as i16;
+    assert_eq!(fast_up, 7);
+    assert_eq!(fast_dn, -7);
+    assert_eq!(s11.scroll_point_delta1, 70);
+    assert_eq!(s12.scroll_point_delta1, -70);
 
     // 5. Verify 72-byte _IOHIDPostEvent with K_IOHID_SET_GLOBAL_EVENT_FLAGS persists sticky modifiers
     let mut post72 = [0u8; 72];
@@ -211,9 +247,9 @@ fn test_wave10_cmd_shift_t_shifted_underscore_gt_and_96b_nxeqelement_wire_offset
     post72[60..64].copy_from_slice(&K_IOHID_SET_GLOBAL_EVENT_FLAGS.to_le_bytes());
     let injected_shift = NX_SHIFTMASK | NX_DEVICERSHIFTKEYMASK;
     post72[64..68].copy_from_slice(&injected_shift.to_le_bytes());
-    call_uc(uc.as_ref(), K_IOHID_UC_EXT_POST_EVENT, &[], &post72).unwrap(); // slot 10
+    call_uc(uc.as_ref(), K_IOHID_UC_EXT_POST_EVENT, &[], &post72).unwrap(); // slot 13
 
-    hid.post_evdev_event(EV_KEY, 30, 1, 8_000); // slot 11: 'A' inherits injected global Shift!
-    let e11 = hid.read_ring_event(11).unwrap();
-    assert_eq!((e11.flags, e11.uni_char_count, e11.uni_chars[0]), (injected_shift, 1, b'A' as u16));
+    hid.post_evdev_event(EV_KEY, 30, 1, 3_100_000_000); // slot 14: 'A' inherits injected global Shift!
+    let e14 = hid.read_ring_event(14).unwrap();
+    assert_eq!((e14.flags, e14.uni_char_count, e14.uni_chars[0]), (injected_shift, 1, b'A' as u16));
 }

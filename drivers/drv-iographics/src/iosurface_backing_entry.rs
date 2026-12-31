@@ -14,7 +14,7 @@ use rxnu_mach::IpcPort;
 use rxnu_osserialize::{OsValue, PropMap};
 
 use super::{
-    IoSurfaceCreateSpec, IoSurfaceSnapshot, K_IOSURFACE_BULK_PAYLOAD_SIZE,
+    IoSurfaceCreateSpec, IoSurfaceSnapshot, K_IOSURFACE_BULK_PAYLOAD_SIZE_D25,
     K_IOSURFACE_CLIENT_HEADER_SIZE, K_IOSURFACE_LOCK_READ_ONLY, K_IOSURFACE_PLANE_CLIENT_SIZE,
     K_IOSURFACE_PURGEABLE_NONVOLATILE,
 };
@@ -66,7 +66,7 @@ pub(crate) struct SurfaceMutableMeta {
     pub(crate) value_gen: u32,
     pub(crate) approx_ser_len: usize,
     pub(crate) values: PropMap,
-    pub(crate) bulk_attachments: [u8; K_IOSURFACE_BULK_PAYLOAD_SIZE],
+    pub(crate) bulk_attachments: [u8; K_IOSURFACE_BULK_PAYLOAD_SIZE_D25],
     pub(crate) timestamps: [u64; 4],
     pub(crate) zero_use_notify: Option<(Arc<IpcPort>, u64)>,
 }
@@ -120,6 +120,24 @@ impl SharedIoSurfaceBacking {
         st.write_u8(0x2D, 1);
         let mut per_task_refs = BTreeMap::new();
         per_task_refs.insert(creator_pid, 1);
+        let mut meta = SurfaceMutableMeta {
+            per_task_refs,
+            per_task_use: BTreeMap::new(),
+            mach_port_refs: 0,
+            purgeable_state: K_IOSURFACE_PURGEABLE_NONVOLATILE,
+            ycbcr_matrix: 0,
+            bound_accel_id: 0,
+            value_gen: 1,
+            approx_ser_len: 8,
+            values: PropMap::new(),
+            bulk_attachments: [0u8; K_IOSURFACE_BULK_PAYLOAD_SIZE_D25],
+            timestamps: [0u64; 4],
+            zero_use_notify: None,
+        };
+        if let Some(ref cp) = spec.creation_properties {
+            meta.upsert_value("CreationProperties", cp.clone());
+            st.write_u32(0x28, (meta.approx_ser_len.saturating_add(32) as u32).max(1));
+        }
         Self {
             surface_id,
             creator_pid,
@@ -133,20 +151,7 @@ impl SharedIoSurfaceBacking {
             pixel_backing: IrqSpinLock::new(pixel_buf),
             state_page: IrqSpinLock::new(st),
             timestamp_page: IrqSpinLock::new(SharedPageBuffer::new(1)),
-            meta: IrqSpinLock::new(SurfaceMutableMeta {
-                per_task_refs,
-                per_task_use: BTreeMap::new(),
-                mach_port_refs: 0,
-                purgeable_state: K_IOSURFACE_PURGEABLE_NONVOLATILE,
-                ycbcr_matrix: 0,
-                bound_accel_id: 0,
-                value_gen: 1,
-                approx_ser_len: 8,
-                values: PropMap::new(),
-                bulk_attachments: [0u8; K_IOSURFACE_BULK_PAYLOAD_SIZE],
-                timestamps: [0u64; 4],
-                zero_use_notify: None,
-            }),
+            meta: IrqSpinLock::new(meta),
         }
     }
 
@@ -264,6 +269,11 @@ impl SharedIoSurfaceBacking {
         min_out_size: usize,
     ) -> Vec<u8> {
         let planes_len = self.spec.planes.len().max(1);
+        let wire_plane_count = if self.spec.is_planar {
+            self.spec.planes.len() as u32
+        } else {
+            0u32
+        };
         let base_len = K_IOSURFACE_CLIENT_HEADER_SIZE + planes_len * K_IOSURFACE_PLANE_CLIENT_SIZE;
         let mut out = vec![0u8; base_len.max(min_out_size).max(0x120)];
         put_u64(&mut out, 0x00, user_addr);
@@ -278,23 +288,32 @@ impl SharedIoSurfaceBacking {
         put_u32(&mut out, 0x48, self.spec.pixel_format);
         put_u32(&mut out, 0x4C, self.spec.cache_mode);
         put_u32(&mut out, 0x50, self.spec.parent_id);
-        put_u32(&mut out, 0x58, planes_len as u32);
+        put_u32(&mut out, 0x58, wire_plane_count);
         out[0x60..0x62].copy_from_slice(&self.spec.bytes_per_element.to_le_bytes());
         out[0x62] = self.spec.element_width;
         out[0x63] = self.spec.element_height;
         put_u32(&mut out, 0x68, self.seed());
+        put_u32(&mut out, 0x6C, self.spec.subsampling);
         put_u64(&mut out, 0x70, self.trace_id);
         for (idx, p) in self.spec.planes.iter().enumerate() {
             let b = K_IOSURFACE_CLIENT_HEADER_SIZE + idx * K_IOSURFACE_PLANE_CLIENT_SIZE;
             put_u64(&mut out, b, p.width as u64);
             put_u64(&mut out, b + 0x08, p.height as u64);
-            put_u64(&mut out, b + 0x10, p.size as u64);
+            put_u64(&mut out, b + 0x10, p.base as u64);
             put_u64(&mut out, b + 0x18, p.offset as u64);
             put_u64(&mut out, b + 0x20, p.bytes_per_row as u64);
+            put_u64(&mut out, b + 0x28, p.size as u64);
             out[b + 0x30..b + 0x32].copy_from_slice(&p.bytes_per_element.to_le_bytes());
             out[b + 0x32] = p.element_width;
             out[b + 0x33] = p.element_height;
             out[b + 0x34] = p.component_count;
+            out[b + 0x38..b + 0x40].copy_from_slice(&p.component_bit_depths);
+            out[b + 0x40..b + 0x48].copy_from_slice(&p.component_names);
+            out[b + 0x48..b + 0x50].copy_from_slice(&p.component_ranges);
+            put_u32(&mut out, b + 0x88, p.ext_right);
+            put_u32(&mut out, b + 0x8C, p.ext_bottom);
+            put_u32(&mut out, b + 0x90, p.ext_left);
+            put_u32(&mut out, b + 0x94, p.ext_top);
         }
         out
     }

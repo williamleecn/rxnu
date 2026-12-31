@@ -278,7 +278,9 @@ fn test_iohid_system_evglobals_mig_2863_evdev_translation_and_mig_2867() {
     let e4 = hid_svc.read_ring_event(4).unwrap();
     assert_eq!((e4.ev_type, e4.x), (NX_LMOUSEDRAGGED, e2.x + 15));
     let e5 = hid_svc.read_ring_event(5).unwrap();
-    assert_eq!((e5.ev_type, e5.data0 as i64), (NX_SCROLLWHEEL, -3));
+    assert_eq!(e5.ev_type, NX_SCROLLWHEEL);
+    assert_eq!(e5.data0 >> 16, 0, "negative scroll must not bleed sign bits into deltaAxis2/3/reserved1");
+    assert!((e5.data0 as u16 as i16) < 0 && (e5.data1 as u32 as i32) < 0 && e5.scroll_point_delta1 < 0);
 
     for _ in 0..6 {
         let m = task.ipc.lock().try_recv_message(notify_port).unwrap().expect("HID wakeup");

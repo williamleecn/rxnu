@@ -213,22 +213,41 @@ impl AhciHwState {
             .write_u32(pbase + PX_CI, 1)
             .map_err(|_| KernReturn::Failure)?;
 
+        // Poll `PX_CI` first (1 MMIO VMEXIT instead of 2) with progressive pause backoff so
+        // QEMU's host AIO/I/O thread is never starved of the BQL while completing the DMA transfer.
         let mut completed = false;
-        for _ in 0..5_000_000 {
-            let is = abar_io
-                .read_u32(pbase + PX_IS)
-                .map_err(|_| KernReturn::Failure)?;
-            if (is & PX_IS_TFES) != 0 {
-                return Err(KernReturn::Failure);
-            }
+        for poll_iter in 0..5_000_000u32 {
             let ci = abar_io
                 .read_u32(pbase + PX_CI)
                 .map_err(|_| KernReturn::Failure)?;
             if (ci & 1) == 0 {
+                let is = abar_io
+                    .read_u32(pbase + PX_IS)
+                    .map_err(|_| KernReturn::Failure)?;
+                if (is & PX_IS_TFES) != 0 {
+                    return Err(KernReturn::Failure);
+                }
                 completed = true;
                 break;
             }
-            core::hint::spin_loop();
+            if (poll_iter & 15) == 15 {
+                let is = abar_io
+                    .read_u32(pbase + PX_IS)
+                    .map_err(|_| KernReturn::Failure)?;
+                if (is & PX_IS_TFES) != 0 {
+                    return Err(KernReturn::Failure);
+                }
+            }
+            let pauses = if poll_iter < 4 {
+                16
+            } else if poll_iter < 16 {
+                64
+            } else {
+                160
+            };
+            for _ in 0..pauses {
+                core::hint::spin_loop();
+            }
         }
         if !completed {
             return Err(KernReturn::Failure);

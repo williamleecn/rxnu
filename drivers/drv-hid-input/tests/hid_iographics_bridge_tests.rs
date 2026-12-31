@@ -253,3 +253,62 @@ fn test_hid_queue_attach_syncs_bounds_and_delivers_dual_hid0_and_evglobals_with_
     let m2 = task.ipc.lock().try_recv_message(notify_port).unwrap();
     assert!(m2.is_some(), "deferred resting coordinate must flush once 22ms window elapses");
 }
+
+#[test]
+fn test_iohid_event_service_user_client_open_map_memory_and_properties() {
+    use drv_hid_input::{
+        HidEventQueue, IoHidEventServiceUserClient, HID_EVENT_SERVICE_QUEUE_PAGES,
+        K_IOHID_ESUC_CLOSE, K_IOHID_ESUC_OPEN, K_IOHID_EVENT_SERVICE_USER_CLIENT_TYPE,
+    };
+    use rio_kit::{MethodArgs, TaskCredentials, UserClient};
+    use rxnu_hal::sync::IrqSpinLock;
+    use rxnu_osserialize::{OsValue, PropMap};
+
+    assert_eq!(K_IOHID_EVENT_SERVICE_USER_CLIENT_TYPE, 0x6573_7563);
+
+    let reg = IoRegistry::new();
+    let (hid_svc, _hid_entry) = publish_hid_system(&reg);
+    let q = HidEventQueue::new();
+    q.attach_hid_system(Arc::clone(&hid_svc));
+
+    let extra_props = Arc::new(IrqSpinLock::new(PropMap::new()));
+    let uc = IoHidEventServiceUserClient::new(Arc::clone(&q), Arc::clone(&extra_props));
+    assert_eq!(uc.client_class_name(), "IOHIDEventServiceUserClient");
+
+    let mut scalars_out = Vec::new();
+    let mut struct_out = Vec::new();
+    let mut open_args = MethodArgs {
+        scalars_in: &[0],
+        struct_in: &[],
+        scalars_out: &mut scalars_out,
+        struct_out: &mut struct_out,
+    };
+    uc.call_sync(K_IOHID_ESUC_OPEN, &mut open_args).unwrap();
+
+    let grant = uc.client_memory_for_type(0, 0).unwrap();
+    assert_eq!(grant.phys_frames.len(), HID_EVENT_SERVICE_QUEUE_PAGES);
+    assert!(grant.writable);
+    assert!(uc.client_memory_for_type(9, 0).is_err());
+
+    let creds = TaskCredentials::KERNEL_SELF;
+    let update = OsValue::Dict(vec![
+        ("HIDPointerButtonMode".to_string(), OsValue::u64(1)),
+        ("HIDMouseAcceleration".to_string(), OsValue::u64(98_304)),
+    ]);
+    uc.set_properties(&creds, &update).unwrap();
+    assert_eq!(
+        extra_props
+            .lock()
+            .get("HIDPointerButtonMode")
+            .and_then(|v| v.as_u64()),
+        Some(1)
+    );
+
+    let mut close_args = MethodArgs {
+        scalars_in: &[0],
+        struct_in: &[],
+        scalars_out: &mut scalars_out,
+        struct_out: &mut struct_out,
+    };
+    uc.call_sync(K_IOHID_ESUC_CLOSE, &mut close_args).unwrap();
+}

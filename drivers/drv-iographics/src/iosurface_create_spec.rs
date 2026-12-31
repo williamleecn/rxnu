@@ -38,6 +38,7 @@ pub const K_IOSURFACE_SEL_SET_INDEXED_TIMESTAMP: u32 = 33;
 pub const K_IOSURFACE_SEL_LOOKUP_FROM_MACH_PORT: u32 = 34;
 pub const K_IOSURFACE_SEL_CREATE_MACH_PORT_EXT: u32 = 35;
 pub const K_IOSURFACE_SEL_CREATE_OR_ACCEL_EXT: u32 = 45;
+pub const K_IOSURFACE_SEL_SET_COREVIDEO_BRIDGED_KEYS: u32 = 57;
 
 pub const K_IOSURFACE_LOCK_READ_ONLY: u32 = 0x0000_0001;
 pub const K_IOSURFACE_LOCK_AVOID_SYNC: u32 = 0x0000_0002;
@@ -64,6 +65,10 @@ pub const K_IOSURFACE_STD_LOCK_RESULT_SIZE: usize = 0xC68;
 pub const K_IOSURFACE_FAST_CREATE_WIRE_SIZE: usize = 32;
 pub const K_IOSURFACE_BULK_PAYLOAD_SIZE: usize = 0x74;
 pub const K_IOSURFACE_BULK_WIRE_SIZE: usize = 0x90;
+pub const K_IOSURFACE_BULK_PAYLOAD_SIZE_D25: usize = 0x84;
+pub const K_IOSURFACE_BULK_WIRE_SIZE_D25: usize = 0xA0;
+pub const K_IOSURFACE_STATE_BULK_OFF_D24: usize = 0x30;
+pub const K_IOSURFACE_STATE_BULK_OFF_D25: usize = 0x34;
 pub const K_IOSURFACE_MEMTYPE_STATE_PAGE_BIT: u32 = 0x8000_0000;
 pub const K_IOSURFACE_MEMTYPE_TIMESTAMP_PAGE_BIT: u32 = 0x4000_0000;
 pub const K_IOSURFACE_MEMTYPE_ID_MASK: u32 = 0x3FFF_FFFF;
@@ -77,9 +82,17 @@ pub struct IoSurfacePlaneSpec {
     pub element_width: u8,
     pub element_height: u8,
     pub component_count: u8,
+    pub component_bit_depths: [u8; 8],
+    pub component_names: [u8; 8],
+    pub component_ranges: [u8; 8],
     pub bytes_per_row: u32,
+    pub base: u32,
     pub offset: u32,
     pub size: u32,
+    pub ext_right: u32,
+    pub ext_bottom: u32,
+    pub ext_left: u32,
+    pub ext_top: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,9 +107,12 @@ pub struct IoSurfaceCreateSpec {
     pub buffer_offset: u32,
     pub pixel_format: u32,
     pub cache_mode: u32,
+    pub subsampling: u32,
     pub parent_id: u32,
     pub is_global: bool,
+    pub is_planar: bool,
     pub planes: Vec<IoSurfacePlaneSpec>,
+    pub creation_properties: Option<OsValue>,
 }
 
 fn align_up_u32(val: u32, align: u32) -> Option<u32> {
@@ -111,6 +127,18 @@ fn dict_u32(dict: &OsValue, key: &str) -> Option<u32> {
     dict.dict_get(key)?
         .as_u64()
         .and_then(|v| u32::try_from(v).ok())
+}
+
+fn dict_u8_array8(dict: &OsValue, key: &str) -> ([u8; 8], usize) {
+    let mut out = [0u8; 8];
+    let Some(OsValue::Array(arr)) = dict.dict_get(key) else {
+        return (out, 0);
+    };
+    let n = arr.len().min(8);
+    for (i, item) in arr.iter().take(n).enumerate() {
+        out[i] = item.as_u64().unwrap_or(0) as u8;
+    }
+    (out, n)
 }
 
 impl IoSurfaceCreateSpec {
@@ -131,8 +159,15 @@ impl IoSurfaceCreateSpec {
             return Err(KernReturn::IoBadArgument);
         }
         let min_row = width.checked_mul(bpe).ok_or(KernReturn::IoBadArgument)?;
-        let stride = align_up_u32(bytes_per_row_hint.max(min_row), K_IOSURFACE_ROW_ALIGN_BYTES)
-            .ok_or(KernReturn::IoBadArgument)?;
+        // Match real macOS `IOSurface`: honor an explicit caller-provided `IOSurfaceBytesPerRow`
+        // (`>= width * bpe`) verbatim — e.g. SkyLight `captureWindowList` (`WSPaddedRowbytes`)
+        // aborts pixel copy if `IOSurfaceGetBytesPerRow` exceeds its `vm_allocate` target stride!
+        // Only round up to `K_IOSURFACE_ROW_ALIGN_BYTES` (64B) when the caller omits `bytesPerRow`.
+        let stride = if bytes_per_row_hint >= min_row {
+            bytes_per_row_hint
+        } else {
+            align_up_u32(min_row, K_IOSURFACE_ROW_ALIGN_BYTES).ok_or(KernReturn::IoBadArgument)?
+        };
         let plane_bytes = (stride as usize)
             .checked_mul(height as usize)
             .ok_or(KernReturn::IoBadArgument)?;
@@ -151,9 +186,17 @@ impl IoSurfaceCreateSpec {
             element_width: 1,
             element_height: 1,
             component_count: comp,
+            component_bit_depths: [0; 8],
+            component_names: [0; 8],
+            component_ranges: [0; 8],
             bytes_per_row: stride,
+            base: 0,
             offset: 0,
             size,
+            ext_right: 0,
+            ext_bottom: 0,
+            ext_left: 0,
+            ext_top: 0,
         };
         Ok(Self {
             width,
@@ -166,9 +209,12 @@ impl IoSurfaceCreateSpec {
             buffer_offset: 0,
             pixel_format: fmt,
             cache_mode,
+            subsampling: 0,
             parent_id: 0,
             is_global: true,
+            is_planar: false,
             planes: vec![p0],
+            creation_properties: None,
         })
     }
 
@@ -237,7 +283,9 @@ impl IoSurfaceCreateSpec {
             dict_u32(dict, "IOSurfaceCacheMode").unwrap_or(0),
         )?;
         spec.buffer_offset = dict_u32(dict, "IOSurfaceOffset").unwrap_or(0);
+        spec.subsampling = dict_u32(dict, "IOSurfaceSubsampling").unwrap_or(0);
         spec.parent_id = parent_id;
+        spec.creation_properties = Some(dict.clone());
         if let Some(OsValue::Bool(b)) = dict.dict_get("IOSurfaceIsGlobal") {
             spec.is_global = *b;
         }
@@ -254,23 +302,53 @@ impl IoSurfaceCreateSpec {
                         return Err(KernReturn::IoBadArgument);
                     }
                     let min_pr = pw.checked_mul(pbpe).ok_or(KernReturn::IoBadArgument)?;
-                    let pbpr = align_up_u32(
-                        dict_u32(item, "IOSurfacePlaneBytesPerRow")
-                            .unwrap_or(min_pr)
-                            .max(min_pr),
-                        K_IOSURFACE_ROW_ALIGN_BYTES,
-                    )
-                    .ok_or(KernReturn::IoBadArgument)?;
+                    let explicit_pbpr = dict_u32(item, "IOSurfacePlaneBytesPerRow").unwrap_or(0);
+                    // Honor explicit caller `IOSurfacePlaneBytesPerRow` (`>= pw * pbpe`) so
+                    // planar `420v` video frames match caller plane offsets without skew/overlap.
+                    let pbpr = if explicit_pbpr >= min_pr {
+                        explicit_pbpr
+                    } else {
+                        align_up_u32(min_pr, K_IOSURFACE_ROW_ALIGN_BYTES)
+                            .ok_or(KernReturn::IoBadArgument)?
+                    };
                     let poff =
                         dict_u32(item, "IOSurfacePlaneOffset").unwrap_or(total_needed as u32);
+                    let pbase = dict_u32(item, "IOSurfacePlaneBase").unwrap_or(poff);
+                    let ext_right =
+                        dict_u32(item, "IOSurfacePlaneExtendedPixelsOnRight").unwrap_or(0);
+                    let ext_bottom =
+                        dict_u32(item, "IOSurfacePlaneExtendedPixelsOnBottom").unwrap_or(0);
+                    let ext_left =
+                        dict_u32(item, "IOSurfacePlaneExtendedPixelsOnLeft").unwrap_or(0);
+                    let ext_top =
+                        dict_u32(item, "IOSurfacePlaneExtendedPixelsOnTop").unwrap_or(0);
+                    let ext_h = (ph as usize)
+                        .saturating_add(ext_top as usize)
+                        .saturating_add(ext_bottom as usize);
                     let def_psz = (pbpr as usize)
-                        .checked_mul(ph as usize)
+                        .checked_mul(ext_h)
                         .ok_or(KernReturn::IoBadArgument)?;
                     let psz = dict_u32(item, "IOSurfacePlaneSize")
                         .map(|v| v as usize)
                         .unwrap_or(def_psz)
                         .max(def_psz);
-                    total_needed = total_needed.max((poff as usize).saturating_add(psz));
+                    total_needed = total_needed
+                        .max((pbase as usize).saturating_add(psz))
+                        .max((poff as usize).saturating_add(psz));
+                    let (bit_depths, bd_cnt) =
+                        dict_u8_array8(item, "IOSurfacePlaneComponentBitDepths");
+                    let (comp_names, cn_cnt) =
+                        dict_u8_array8(item, "IOSurfacePlaneComponentNames");
+                    let (comp_ranges, cr_cnt) =
+                        dict_u8_array8(item, "IOSurfacePlaneComponentRanges");
+                    let explicit_comp = bd_cnt.max(cn_cnt).max(cr_cnt);
+                    let comp_cnt = if explicit_comp > 0 {
+                        explicit_comp as u8
+                    } else if pbpe >= 4 {
+                        4
+                    } else {
+                        pbpe as u8
+                    };
                     planes.push(IoSurfacePlaneSpec {
                         width: pw,
                         height: ph,
@@ -279,10 +357,18 @@ impl IoSurfaceCreateSpec {
                             as u8,
                         element_height: dict_u32(item, "IOSurfacePlaneElementHeight").unwrap_or(1)
                             as u8,
-                        component_count: if pbpe >= 4 { 4 } else { pbpe as u8 },
+                        component_count: comp_cnt,
+                        component_bit_depths: bit_depths,
+                        component_names: comp_names,
+                        component_ranges: comp_ranges,
                         bytes_per_row: pbpr,
+                        base: pbase,
                         offset: poff,
                         size: u32::try_from(psz).map_err(|_| KernReturn::IoBadArgument)?,
+                        ext_right,
+                        ext_bottom,
+                        ext_left,
+                        ext_top,
                     });
                 }
                 let final_alloc = align_up_usize(spec.alloc_size.max(total_needed), PAGE_SIZE)
@@ -291,6 +377,7 @@ impl IoSurfaceCreateSpec {
                     return Err(KernReturn::ResourceShortage);
                 }
                 spec.alloc_size = final_alloc;
+                spec.is_planar = true;
                 spec.planes = planes;
             }
         }

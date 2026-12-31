@@ -147,6 +147,9 @@ pub const NX_EQ_OFF_EXT_PID: usize = 44;
 pub const NX_EQ_OFF_DATA0: usize = 48;
 pub const NX_EQ_OFF_DATA1: usize = 56;
 pub const NX_EQ_OFF_KEYBOARD_TYPE: usize = 64;
+pub const NX_EQ_OFF_SCROLL_FIXED_DELTA3: usize = 64;
+pub const NX_EQ_OFF_SCROLL_POINT_DELTA1: usize = 68;
+pub const NX_EQ_OFF_SCROLL_POINT_DELTA2: usize = 72;
 pub const NX_EQ_OFF_UNI_CHAR: usize = 80;
 pub const NX_EQ_MAX_UNI_CHARS: usize = 8;
 
@@ -194,6 +197,7 @@ pub const EV_ABS: u16 = 0x03;
 
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
+pub const REL_HWHEEL: u16 = 0x06;
 pub const REL_WHEEL: u16 = 0x08;
 
 pub const ABS_X: u16 = 0x00;

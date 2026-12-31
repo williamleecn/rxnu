@@ -1,9 +1,13 @@
-//! `drv-nvme` constants, register offsets, opcodes, and Admin / I/O Submission & Completion
-//! Queue + Multi-Page `PRP1`/`PRP2` / `PRP List` scatter-gather DMA engine (`NvmeQueueState`).
+//! `drv-nvme` constants, register offsets, opcodes, and Multi-Queue Admin / Per-CPU I/O
+//! Submission & Completion Queue + Multi-Page `PRP1`/`PRP2` / `PRP List` scatter-gather DMA engine.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{fence, Ordering};
+use rxnu_hal::arch::current_cpu_slot;
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::VtdDomain;
+use rxnu_hal::smp_tlb::{any_tlb_shootdown_pending, service_local_tlb_shootdown_if_pending};
 use rxnu_hal::sync::Revocable;
 use rxnu_mach::KernReturn;
 use rxnu_storage::StorageError;
@@ -14,12 +18,16 @@ pub const NVME_MSIX_VECTOR: u8 = 0x32;
 /// Maximum scatter-gather pages transferred in a single NVMe command (`16 * 4 KiB = 64 KiB`).
 pub const NVME_MAX_SG_PAGES: usize = 16;
 pub const NVME_MAX_IO_BYTES: usize = NVME_MAX_SG_PAGES * 4096;
+/// Maximum hardware I/O Submission/Completion Queue pairs created (1 per vCPU up to 8).
+pub const NVME_MAX_IO_QUEUES: usize = 8;
 
-const NVME_PRP_LIST_IOVA: u64 = NVME_IOVA_BASE + 0x5000;
-pub(crate) const NVME_DATA_IOVA_START: u64 = NVME_IOVA_BASE + 0x6000;
+/// IOVA stride per I/O queue (`SQ` + `CQ` + `PRP List` + `16` data pages = `19` pages, padded to `32` = `128 KiB`).
+pub(crate) const NVME_IOQ_IOVA_STRIDE: u64 = 32 * 0x1000;
+pub(crate) const NVME_IOQ0_IOVA_BASE: u64 = NVME_IOVA_BASE + 0x4000;
 
 pub(crate) const NVME_REG_CAP: usize = 0x0000;
 pub(crate) const NVME_REG_VS: usize = 0x0008;
+pub(crate) const NVME_REG_INTMS: usize = 0x000C;
 pub(crate) const NVME_REG_CC: usize = 0x0014;
 pub(crate) const NVME_REG_CSTS: usize = 0x001C;
 pub(crate) const NVME_REG_AQA: usize = 0x0024;
@@ -29,59 +37,76 @@ pub(crate) const NVME_REG_ACQ: usize = 0x0030;
 pub(crate) const ADMIN_OPC_CREATE_IO_SQ: u8 = 0x01;
 pub(crate) const ADMIN_OPC_CREATE_IO_CQ: u8 = 0x05;
 pub(crate) const ADMIN_OPC_IDENTIFY: u8 = 0x06;
+pub(crate) const ADMIN_OPC_SET_FEATURES: u8 = 0x09;
 
 pub(crate) const NVM_OPC_FLUSH: u8 = 0x00;
 pub(crate) const NVM_OPC_WRITE: u8 = 0x01;
 pub(crate) const NVM_OPC_READ: u8 = 0x02;
 
-pub(crate) const Q_DEPTH: u16 = 16;
+pub(crate) const Q_DEPTH: u16 = 32;
 
-pub(crate) struct NvmeQueueState {
-    pub(crate) bar0: Revocable<IoMem>,
+/// Controller-wide Admin Queue + VT-d Domain owner (kept alive for the lifetime of `NvmeController`).
+pub(crate) struct NvmeAdminState {
+    pub(crate) bar0: Arc<Revocable<IoMem>>,
     pub(crate) db_stride: usize,
     pub(crate) _asq_dma: DmaCoherent<[u8; 4096]>,
     pub(crate) asq_io: IoMem,
     pub(crate) _acq_dma: DmaCoherent<[u8; 4096]>,
     pub(crate) acq_io: IoMem,
-    pub(crate) _iosq_dma: DmaCoherent<[u8; 4096]>,
-    pub(crate) iosq_io: IoMem,
-    pub(crate) _iocq_dma: DmaCoherent<[u8; 4096]>,
-    pub(crate) iocq_io: IoMem,
     pub(crate) _ident_dma: DmaCoherent<[u8; 4096]>,
-    pub(crate) _prp_list_dma: DmaCoherent<[u8; 4096]>,
-    pub(crate) prp_list_io: IoMem,
-    pub(crate) _data_dmas: Vec<DmaCoherent<[u8; 4096]>>,
-    pub(crate) data_ios: Vec<IoMem>,
     pub(crate) _vtd_domain: VtdDomain,
     pub(crate) admin_sq_tail: u16,
     pub(crate) admin_cq_head: u16,
     pub(crate) admin_cq_phase: u16,
+    pub(crate) next_cid: u16,
+}
+
+/// Independent hardware NVMe I/O Submission + Completion Queue pair (`QID = 1..=NVME_MAX_IO_QUEUES`)
+/// with its own `IrqSpinLock`, `PRP List`, and `64 KiB` scatter-gather DMA pages so all vCPUs submit
+/// concurrent NVMe reads/writes with ZERO cross-CPU lock contention!
+pub(crate) struct NvmeIoQueue {
+    pub(crate) bar0: Arc<Revocable<IoMem>>,
+    pub(crate) sq_db: usize,
+    pub(crate) cq_db: usize,
+    pub(crate) _iosq_dma: DmaCoherent<[u8; 4096]>,
+    pub(crate) iosq_io: IoMem,
+    pub(crate) _iocq_dma: DmaCoherent<[u8; 4096]>,
+    pub(crate) iocq_io: IoMem,
+    pub(crate) _prp_list_dma: DmaCoherent<[u8; 4096]>,
+    pub(crate) prp_list_io: IoMem,
+    pub(crate) prp_list_dev_addr: u64,
+    pub(crate) _data_dmas: Vec<DmaCoherent<[u8; 4096]>>,
+    pub(crate) data_ios: Vec<IoMem>,
+    pub(crate) data_dev_addrs: Vec<u64>,
     pub(crate) io_sq_tail: u16,
     pub(crate) io_cq_head: u16,
     pub(crate) io_cq_phase: u16,
     pub(crate) next_cid: u16,
 }
 
-impl NvmeQueueState {
-    /// Builds `PRP1` and `PRP2` (direct second-page IOVA or `PRP List` IOVA) for `chunk_bytes`.
-    pub(crate) fn build_prp_pointers(&mut self, chunk_bytes: usize) -> Result<(u64, u64, u8), StorageError> {
+impl NvmeIoQueue {
+    /// Builds `PRP1` and `PRP2` (direct second-page address or `PRP List` address) for `chunk_bytes`.
+    pub(crate) fn build_prp_pointers(
+        &mut self,
+        chunk_bytes: usize,
+    ) -> Result<(u64, u64, u8), StorageError> {
         let num_pages = (chunk_bytes + 4095) / 4096;
         if num_pages == 0 || num_pages > NVME_MAX_SG_PAGES {
             return Err(StorageError::UnalignedBuffer);
         }
-        let prp1 = NVME_DATA_IOVA_START;
+        let prp1 = self.data_dev_addrs[0];
         if num_pages == 1 {
             Ok((prp1, 0, 0))
         } else if num_pages == 2 {
-            Ok((prp1, NVME_DATA_IOVA_START + 0x1000, 1))
+            Ok((prp1, self.data_dev_addrs[1], 1))
         } else {
             for idx in 1..num_pages {
-                let page_iova = NVME_DATA_IOVA_START + (idx as u64) * 0x1000;
+                let page_addr = self.data_dev_addrs[idx];
                 self.prp_list_io
-                    .write_u64((idx - 1) * 8, page_iova)
+                    .write_u64((idx - 1) * 8, page_addr)
                     .map_err(|_| StorageError::IoError)?;
             }
-            Ok((prp1, NVME_PRP_LIST_IOVA, 2))
+            Ok((prp1, self.prp_list_dev_addr, 2))
         }
     }
 
@@ -100,69 +125,76 @@ impl NvmeQueueState {
         self.next_cid = self.next_cid.wrapping_add(1).max(1);
         let sq_off = (self.io_sq_tail as usize) * 64;
 
-        for z in (0..64).step_by(8) {
-            self.iosq_io
-                .write_u64(sq_off + z, 0)
-                .map_err(|_| StorageError::IoError)?;
-        }
+        let mut sqe = [0u8; 64];
         let cdw0: u32 = ((cid as u32) << 16) | (opcode as u32);
+        sqe[0..4].copy_from_slice(&cdw0.to_le_bytes());
+        sqe[4..8].copy_from_slice(&nsid.to_le_bytes());
+        sqe[24..32].copy_from_slice(&prp1.to_le_bytes());
+        sqe[32..40].copy_from_slice(&prp2.to_le_bytes());
+        sqe[40..44].copy_from_slice(&cdw10.to_le_bytes());
+        sqe[44..48].copy_from_slice(&cdw11.to_le_bytes());
+        sqe[48..52].copy_from_slice(&cdw12.to_le_bytes());
         self.iosq_io
-            .write_u32(sq_off, cdw0)
-            .map_err(|_| StorageError::IoError)?;
-        self.iosq_io
-            .write_u32(sq_off + 4, nsid)
-            .map_err(|_| StorageError::IoError)?;
-        self.iosq_io
-            .write_u64(sq_off + 24, prp1)
-            .map_err(|_| StorageError::IoError)?;
-        self.iosq_io
-            .write_u64(sq_off + 32, prp2)
-            .map_err(|_| StorageError::IoError)?;
-        self.iosq_io
-            .write_u32(sq_off + 40, cdw10)
-            .map_err(|_| StorageError::IoError)?;
-        self.iosq_io
-            .write_u32(sq_off + 44, cdw11)
-            .map_err(|_| StorageError::IoError)?;
-        self.iosq_io
-            .write_u32(sq_off + 48, cdw12)
+            .write_bytes(sq_off, &sqe)
             .map_err(|_| StorageError::IoError)?;
 
         self.io_sq_tail = (self.io_sq_tail + 1) % Q_DEPTH;
-        let sq1_db = 0x1000 + 2 * self.db_stride; // QID=1 SQ Tail Doorbell
-        let cq1_db = 0x1000 + 3 * self.db_stride; // QID=1 CQ Head Doorbell
         {
             let mmio = self.bar0.try_access().ok_or(StorageError::IoError)?;
-            mmio.write_u32(sq1_db, self.io_sq_tail as u32)
+            mmio.write_u32(self.sq_db, self.io_sq_tail as u32)
                 .map_err(|_| StorageError::IoError)?;
         }
 
+        // Poll guest RAM Completion Queue (ZERO MMIO VMEXITs while waiting!) and service peer
+        // TLB shootdowns periodically so multi-vCPU page faults never stall on an I/O-waiting core.
+        // Use a real 5-second wall-clock deadline (with a high spin cap fallback before timer init)
+        // so fast host CPUs never spuriously time out during a momentary qcow2 host I/O stall.
         let cq_off = (self.io_cq_head as usize) * 16;
-        for _ in 0..500_000 {
+        let t0_ns = rxnu_hal::time::monotonic_ns();
+        const IO_TIMEOUT_NS: u64 = 5_000_000_000;
+        let mut poll_iter: u32 = 0;
+        loop {
             let status_cid = self
                 .iocq_io
                 .read_u32(cq_off + 12)
                 .map_err(|_| StorageError::IoError)?;
             let status = (status_cid >> 16) as u16;
             if (status & 1) == self.io_cq_phase {
+                fence(Ordering::Acquire);
                 self.io_cq_head += 1;
                 if self.io_cq_head >= Q_DEPTH {
                     self.io_cq_head = 0;
                     self.io_cq_phase ^= 1;
                 }
                 let mmio = self.bar0.try_access().ok_or(StorageError::IoError)?;
-                mmio.write_u32(cq1_db, self.io_cq_head as u32)
+                mmio.write_u32(self.cq_db, self.io_cq_head as u32)
                     .map_err(|_| StorageError::IoError)?;
                 if (status >> 1) != 0 {
                     return Err(StorageError::IoError);
                 }
                 return Ok(());
             }
+            if (poll_iter & 63) == 63 && any_tlb_shootdown_pending() {
+                let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
+            }
+            if (poll_iter & 1023) == 1023 {
+                let now_ns = rxnu_hal::time::monotonic_ns();
+                if now_ns > t0_ns {
+                    if now_ns.saturating_sub(t0_ns) >= IO_TIMEOUT_NS {
+                        return Err(StorageError::IoError);
+                    }
+                } else if poll_iter >= 200_000_000 {
+                    return Err(StorageError::IoError);
+                }
+            }
+            poll_iter = poll_iter.wrapping_add(1);
             core::hint::spin_loop();
         }
-        Err(StorageError::IoError)
     }
+}
 
+impl NvmeAdminState {
+    /// Submits an Admin command and returns CQE `DW0` on success.
     pub(crate) fn submit_and_poll_admin(
         &mut self,
         opcode: u8,
@@ -170,31 +202,20 @@ impl NvmeQueueState {
         prp1: u64,
         cdw10: u32,
         cdw11: u32,
-    ) -> Result<(), KernReturn> {
+    ) -> Result<u32, KernReturn> {
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1).max(1);
         let sq_off = (self.admin_sq_tail as usize) * 64;
 
-        for z in (0..64).step_by(8) {
-            self.asq_io
-                .write_u64(sq_off + z, 0)
-                .map_err(|_| KernReturn::Failure)?;
-        }
+        let mut sqe = [0u8; 64];
         let cdw0: u32 = ((cid as u32) << 16) | (opcode as u32);
+        sqe[0..4].copy_from_slice(&cdw0.to_le_bytes());
+        sqe[4..8].copy_from_slice(&nsid.to_le_bytes());
+        sqe[24..32].copy_from_slice(&prp1.to_le_bytes());
+        sqe[40..44].copy_from_slice(&cdw10.to_le_bytes());
+        sqe[44..48].copy_from_slice(&cdw11.to_le_bytes());
         self.asq_io
-            .write_u32(sq_off, cdw0)
-            .map_err(|_| KernReturn::Failure)?;
-        self.asq_io
-            .write_u32(sq_off + 4, nsid)
-            .map_err(|_| KernReturn::Failure)?;
-        self.asq_io
-            .write_u64(sq_off + 24, prp1)
-            .map_err(|_| KernReturn::Failure)?;
-        self.asq_io
-            .write_u32(sq_off + 40, cdw10)
-            .map_err(|_| KernReturn::Failure)?;
-        self.asq_io
-            .write_u32(sq_off + 44, cdw11)
+            .write_bytes(sq_off, &sqe)
             .map_err(|_| KernReturn::Failure)?;
 
         self.admin_sq_tail = (self.admin_sq_tail + 1) % Q_DEPTH;
@@ -207,13 +228,18 @@ impl NvmeQueueState {
         }
 
         let cq_off = (self.admin_cq_head as usize) * 16;
-        for _ in 0..500_000 {
+        for _ in 0..2_000_000u32 {
             let status_cid = self
                 .acq_io
                 .read_u32(cq_off + 12)
                 .map_err(|_| KernReturn::Failure)?;
             let status = (status_cid >> 16) as u16;
             if (status & 1) == self.admin_cq_phase {
+                fence(Ordering::Acquire);
+                let cqe_dw0 = self
+                    .acq_io
+                    .read_u32(cq_off)
+                    .map_err(|_| KernReturn::Failure)?;
                 self.admin_cq_head += 1;
                 if self.admin_cq_head >= Q_DEPTH {
                     self.admin_cq_head = 0;
@@ -225,7 +251,7 @@ impl NvmeQueueState {
                 if (status >> 1) != 0 {
                     return Err(KernReturn::Failure);
                 }
-                return Ok(());
+                return Ok(cqe_dw0);
             }
             core::hint::spin_loop();
         }

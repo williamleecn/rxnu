@@ -31,13 +31,56 @@ struct E1000eHwState {
     rx_ring_io: IoMem,
     tx_ring_io: IoMem,
     rx_buf_ios: Vec<IoMem>,
-    tx_buf_io: IoMem,
-    tx_buf_dma_addr: u64,
+    tx_buf_ios: Vec<IoMem>,
+    tx_buf_dma_addrs: Vec<u64>,
     _vtd_domain: VtdDomain,
     rx_cur: usize,
     tx_tail: usize,
     tx_packets: u64,
     rx_packets: u64,
+}
+
+#[inline]
+fn copy_to_iomem_fast(io: &IoMem, base_off: usize, src: &[u8]) -> Result<(), KernReturn> {
+    let mut i = 0usize;
+    let n = src.len();
+    while i + 8 <= n {
+        let word = u64::from_le_bytes([
+            src[i],
+            src[i + 1],
+            src[i + 2],
+            src[i + 3],
+            src[i + 4],
+            src[i + 5],
+            src[i + 6],
+            src[i + 7],
+        ]);
+        io.write_u64(base_off + i, word)
+            .map_err(|_| KernReturn::Failure)?;
+        i += 8;
+    }
+    while i < n {
+        io.write_u8(base_off + i, src[i])
+            .map_err(|_| KernReturn::Failure)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+#[inline]
+fn copy_from_iomem_fast(io: &IoMem, base_off: usize, dst: &mut [u8]) -> Option<()> {
+    let mut i = 0usize;
+    let n = dst.len();
+    while i + 8 <= n {
+        let word = io.read_u64(base_off + i).ok()?;
+        dst[i..i + 8].copy_from_slice(&word.to_le_bytes());
+        i += 8;
+    }
+    while i < n {
+        dst[i] = io.read_u8(base_off + i).ok()?;
+        i += 1;
+    }
+    Some(())
 }
 
 pub struct E1000eController {
@@ -75,14 +118,13 @@ impl E1000eController {
             return Err(KernReturn::InvalidArgument);
         }
         let mut st = self.state.lock();
-        for (i, &b) in frame.iter().enumerate() {
-            st.tx_buf_io
-                .write_u8(i, b)
-                .map_err(|_| KernReturn::Failure)?;
-        }
         let slot = st.tx_tail;
+        let buf_slot = slot % TX_BUF_SLOTS;
+        let page_idx = buf_slot / 2;
+        let page_off = (buf_slot % 2) * 2048;
+        copy_to_iomem_fast(&st.tx_buf_ios[page_idx], page_off, frame)?;
         let d_off = slot * 16;
-        let tx_dma = st.tx_buf_dma_addr;
+        let tx_dma = st.tx_buf_dma_addrs[buf_slot];
         st.tx_ring_io
             .write_u64(d_off, tx_dma)
             .map_err(|_| KernReturn::Failure)?;
@@ -120,6 +162,62 @@ impl E1000eController {
         Err(KernReturn::Failure)
     }
 
+    /// Pipelined batch TX: copies up to `TX_BUF_SLOTS - 1` frames into separate DMA slots and
+    /// issues ONE `REG_TDT` doorbell write per batch, amortizing MMIO VMEXITs across bursts.
+    pub fn transmit_ethernet_frames_batch(&self, frames: &[Vec<u8>]) -> usize {
+        if frames.is_empty() {
+            return 0;
+        }
+        let mut sent = 0usize;
+        let max_batch = TX_BUF_SLOTS.saturating_sub(1).max(1);
+        for chunk in frames.chunks(max_batch) {
+            let mut st = self.state.lock();
+            let mut last_d_off: Option<usize> = None;
+            let mut queued = 0usize;
+            for frame in chunk {
+                if frame.is_empty() || frame.len() > 2048 {
+                    continue;
+                }
+                let slot = st.tx_tail;
+                let buf_slot = slot % TX_BUF_SLOTS;
+                let page_idx = buf_slot / 2;
+                let page_off = (buf_slot % 2) * 2048;
+                if copy_to_iomem_fast(&st.tx_buf_ios[page_idx], page_off, frame).is_err() {
+                    break;
+                }
+                let d_off = slot * 16;
+                let tx_dma = st.tx_buf_dma_addrs[buf_slot];
+                if st.tx_ring_io.write_u64(d_off, tx_dma).is_err()
+                    || st.tx_ring_io.write_u16(d_off + 8, frame.len() as u16).is_err()
+                    || st.tx_ring_io.write_u8(d_off + 10, 0).is_err()
+                    || st.tx_ring_io.write_u8(d_off + 11, TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS).is_err()
+                    || st.tx_ring_io.write_u32(d_off + 12, 0).is_err()
+                {
+                    break;
+                }
+                st.tx_tail = (slot + 1) % RING_LEN;
+                last_d_off = Some(d_off);
+                queued += 1;
+            }
+            if let Some(d_off) = last_d_off {
+                if let Some(mmio) = st.bar0.try_access() {
+                    let _ = mmio.write_u32(REG_TDT, st.tx_tail as u32);
+                }
+                for _ in 0..300_000 {
+                    if let Ok(sta) = st.tx_ring_io.read_u8(d_off + 12) {
+                        if (sta & 1) != 0 {
+                            break;
+                        }
+                    }
+                    core::hint::spin_loop();
+                }
+                st.tx_packets += queued as u64;
+                sent += queued;
+            }
+        }
+        sent
+    }
+
     pub fn poll_receive_frame(&self) -> Option<Vec<u8>> {
         let mut st = self.state.lock();
         let slot = st.rx_cur;
@@ -132,9 +230,7 @@ impl E1000eController {
         let page_idx = slot / 2;
         let page_off = (slot % 2) * 2048;
         let mut out = vec![0u8; pkt_len];
-        for (i, b) in out.iter_mut().enumerate() {
-            *b = st.rx_buf_ios[page_idx].read_u8(page_off + i).ok()?;
-        }
+        copy_from_iomem_fast(&st.rx_buf_ios[page_idx], page_off, &mut out)?;
 
         let _ = st.rx_ring_io.write_u8(d_off + 12, 0);
         st.rx_cur = (slot + 1) % RING_LEN;
@@ -144,6 +240,49 @@ impl E1000eController {
         }
         st.rx_packets += 1;
         Some(out)
+    }
+
+    /// Drains up to `max_frames` ready RX descriptors under one lock acquisition using 64-bit DMA
+    /// copies and a SINGLE trailing `REG_RDT` MMIO update (eliminating 2 VMEXITs per packet).
+    pub fn poll_receive_frames_batch(&self, max_frames: usize) -> Vec<Vec<u8>> {
+        let mut out_frames = Vec::new();
+        if max_frames == 0 {
+            return out_frames;
+        }
+        let mut st = self.state.lock();
+        let mut last_slot: Option<usize> = None;
+        for _ in 0..max_frames.min(RING_LEN) {
+            let slot = st.rx_cur;
+            let d_off = slot * 16;
+            let Ok(status) = st.rx_ring_io.read_u8(d_off + 12) else {
+                break;
+            };
+            if (status & 1) == 0 {
+                break;
+            }
+            let Ok(raw_len) = st.rx_ring_io.read_u16(d_off + 8) else {
+                break;
+            };
+            let pkt_len = (raw_len as usize).min(2048);
+            let page_idx = slot / 2;
+            let page_off = (slot % 2) * 2048;
+            let mut pkt = vec![0u8; pkt_len];
+            if copy_from_iomem_fast(&st.rx_buf_ios[page_idx], page_off, &mut pkt).is_none() {
+                break;
+            }
+            let _ = st.rx_ring_io.write_u8(d_off + 12, 0);
+            st.rx_cur = (slot + 1) % RING_LEN;
+            last_slot = Some(slot);
+            st.rx_packets += 1;
+            out_frames.push(pkt);
+        }
+        if let Some(slot) = last_slot {
+            if let Some(mmio) = st.bar0.try_access() {
+                let _ = mmio.write_u32(REG_RDT, slot as u32);
+                let _ = mmio.read_u32(REG_ICR);
+            }
+        }
+        out_frames
     }
 }
 

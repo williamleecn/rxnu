@@ -63,8 +63,7 @@ impl UserClient for IoHidParamUserClient {
                 self.core
                     .state
                     .lock()
-                    .params
-                    .insert(key.to_string(), OsValue::u64(val));
+                    .set_param(key.to_string(), OsValue::u64(val));
                 Ok(())
             }
             _ => Err(KernReturn::IoUnsupported),
@@ -77,7 +76,7 @@ impl UserClient for IoHidParamUserClient {
         };
         let mut st = self.core.state.lock();
         for (k, v) in entries {
-            st.params.insert(k.clone(), v.clone());
+            st.set_param(k.clone(), v.clone());
         }
         Ok(())
     }

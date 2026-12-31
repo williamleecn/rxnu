@@ -50,6 +50,10 @@ pub(super) struct HidState {
     pub(super) last_push_coalesced: bool,
     pub(super) last_move_notify_ns: u64,
     pub(super) pending_move_notify: bool,
+    pub(super) last_scroll_ns: u64,
+    pub(super) last_scroll_dir: i8,
+    pub(super) scroll_burst_level: u32,
+    pub(super) active_scroll_accel_q16: u32,
     pub(super) notify_ports: Vec<HidNotifyEntry>,
     pub(super) params: BTreeMap<String, OsValue>,
 }
@@ -74,6 +78,7 @@ impl HidState {
         params.insert("HIDMouseAcceleration".to_string(), OsValue::u32(0x0001_0000));
         params.insert("HIDPointerAcceleration".to_string(), OsValue::u32(0x0000_b000));
         params.insert("HIDScrollAcceleration".to_string(), OsValue::u32(0x0000_5000));
+        params.insert("HIDMouseScrollAcceleration".to_string(), OsValue::u32(0x0000_5000));
         params.insert("HIDTrackpadAcceleration".to_string(), OsValue::u32(0x0000_b000));
         params.insert("HIDPointerButtonMode".to_string(), OsValue::u32(2));
         params.insert("HIDF12EjectDelay".to_string(), OsValue::u32(250));
@@ -104,6 +109,10 @@ impl HidState {
             last_push_coalesced: false,
             last_move_notify_ns: 0,
             pending_move_notify: false,
+            last_scroll_ns: 0,
+            last_scroll_dir: 0,
+            scroll_burst_level: 0,
+            active_scroll_accel_q16: 0x0000_5000,
             notify_ports: Vec::new(),
             params,
         };
@@ -161,6 +170,63 @@ impl HidState {
         self.ev_globals.write_i16(EV_GLOBALS_OFF_BOUNDS_MINY, self.bounds.miny);
         self.ev_globals.write_i16(EV_GLOBALS_OFF_BOUNDS_MAXY, self.bounds.maxy);
         self.ev_globals.write_u64(EV_GLOBALS_OFF_TOTAL_ENQUEUED, self.total_enqueued);
+    }
+
+    pub(super) fn set_param(&mut self, key: String, val: OsValue) {
+        if key == "HIDMouseScrollAcceleration" || key == "HIDScrollAcceleration" {
+            if let Some(raw) = val.as_u64() {
+                self.active_scroll_accel_q16 = (raw as u32).min(0x0003_0000);
+            }
+        }
+        self.params.insert(key, val);
+    }
+
+    /// Computes 100%-symmetric `(delta_axis, fixed_delta_q16, point_delta)` for mouse wheel ticks
+    /// using the active `HIDMouseScrollAcceleration` / `HIDScrollAcceleration` (16.16 fixed point)
+    /// plus velocity acceleration on rapid consecutive ticks in the same direction.
+    ///
+    /// Magnitude is computed purely in unsigned integer arithmetic before applying `sign`, so
+    /// upward (`+`) and downward (`-`) scrolling are mathematically guaranteed to have identical
+    /// speed at every slider stop and flick rate.
+    pub(super) fn compute_symmetric_scroll_deltas(
+        &mut self,
+        raw_value: i32,
+        timestamp_ns: u64,
+    ) -> (i16, i32, i32) {
+        if raw_value == 0 {
+            return (0, 0, 0);
+        }
+        let sign: i32 = if raw_value < 0 { -1 } else { 1 };
+        let dir: i8 = sign as i8;
+        let dt_ns = timestamp_ns.saturating_sub(self.last_scroll_ns);
+        if self.last_scroll_ns != 0 && dir == self.last_scroll_dir && dt_ns > 0 && dt_ns < 140_000_000
+        {
+            let boost = if dt_ns < 45_000_000 { 2 } else { 1 };
+            self.scroll_burst_level = (self.scroll_burst_level + boost).min(8);
+        } else if self.last_scroll_ns == 0 || dir != self.last_scroll_dir || dt_ns >= 220_000_000 {
+            self.scroll_burst_level = 0;
+        }
+        self.last_scroll_ns = timestamp_ns;
+        self.last_scroll_dir = dir;
+
+        // `accel_q16` is in `[0.0 ..= 3.0]` (`0x0000 ..= 0x3_0000`; macOS System Settings slider
+        // sweeps `0x0000 ..= 0x1_0000`, default `0x5000` = 0.3125):
+        // - slowest (`0.0`):  1.0 lines/tick (10 px), up to 3.0 lines/tick on rapid spin
+        // - default (`0.3125`): ~2.9 lines/tick (29 px), up to ~8.6 lines/tick on rapid spin
+        // - fastest (`1.0`):  7.0 lines/tick (70 px), up to 21.0 lines/tick (210 px) on rapid spin
+        let accel_q16 = (self.active_scroll_accel_q16 as u64).min(0x0003_0000);
+        let base_q16: u64 = 0x0001_0000 + accel_q16 * 6;
+        let vel_quarters: u64 = 4 + (self.scroll_burst_level as u64); // 1.0x .. 3.0x
+        let mag: u64 = (raw_value as i64).unsigned_abs().clamp(1, 32);
+        let fixed_mag: u64 = ((mag * base_q16 * vel_quarters) / 4).min(64 * 0x0001_0000);
+        let lines_mag: u64 = ((fixed_mag + 0x8000) >> 16).max(1).min(i16::MAX as u64);
+        let points_mag: u64 = ((fixed_mag * 10 + 0x8000) >> 16).max(10).min(i32::MAX as u64);
+
+        (
+            (sign * (lines_mag as i32)) as i16,
+            sign * (fixed_mag as i32),
+            sign * (points_mag as i32),
+        )
     }
 
     pub(super) fn clamp_cursor(&mut self) {

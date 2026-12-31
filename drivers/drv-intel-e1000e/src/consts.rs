@@ -28,10 +28,16 @@ pub const E1000E_MSIX_VECTOR: u8 = 0x34;
 
 pub const IOVA_RX_RING: u64 = E1000E_IOVA_BASE;
 pub const IOVA_TX_RING: u64 = E1000E_IOVA_BASE + 0x1000;
-pub const IOVA_RX_BUFS_BASE: u64 = E1000E_IOVA_BASE + 0x2000; // 8 pages = 16 * 2048B RX buffers
-pub const IOVA_TX_BUF_PAGE: u64 = E1000E_IOVA_BASE + 0xA000;
+/// 64 pages = 128 * 2048B RX buffers (`0xD040_2000..0xD044_2000`).
+pub const IOVA_RX_BUFS_BASE: u64 = E1000E_IOVA_BASE + 0x2000;
+/// 16 pages = 32 * 2048B pipelined TX buffers (`0xD044_2000..0xD045_2000`).
+pub const IOVA_TX_BUFS_BASE: u64 = E1000E_IOVA_BASE + 0x42000;
+pub const IOVA_TX_BUF_PAGE: u64 = IOVA_TX_BUFS_BASE;
 
-pub const RING_LEN: usize = 16;
+pub const RING_LEN: usize = 128;
+pub const RX_BUF_PAGES: usize = RING_LEN / 2;
+pub const TX_BUF_SLOTS: usize = 32;
+pub const TX_BUF_PAGES: usize = TX_BUF_SLOTS / 2;
 
 // Intel e1000e MMIO CSR offsets
 pub const REG_CTRL: usize = 0x0000;

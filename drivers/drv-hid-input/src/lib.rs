@@ -11,13 +11,16 @@ extern crate alloc;
 pub mod consts;
 mod driver_p64;
 pub mod event_queue;
+pub mod event_service_uc;
 
 pub use consts::*;
 pub use driver_p64::VirtioHidDriver;
 pub use event_queue::*;
+pub use event_service_uc::*;
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
+use alloc::vec;
 use bus_pcie::PciBdf;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rio_kit::{ServiceInstance, TaskCredentials, UserClient};
@@ -71,6 +74,7 @@ pub struct VirtioHidDevice {
     pub(crate) use_vtd_iova: bool,
     pub(crate) events_delivered: AtomicU64,
     pub(crate) queue: Arc<HidEventQueue>,
+    pub(crate) extra_props: Arc<IrqSpinLock<PropMap>>,
     pub(crate) hw: IrqSpinLock<VirtioHidHw>,
 }
 
@@ -155,13 +159,63 @@ impl VirtioHidDevice {
 
 impl ServiceInstance for VirtioHidDevice {
     fn class_name(&self) -> &'static str {
-        "IOHIDSystem"
+        "IOHIDEventDriver"
     }
 
     fn export_properties(&self, out: &mut PropMap) {
+        out.insert("HIDServiceSupport", OsValue::Bool(true));
+        out.insert("Built-In", OsValue::Bool(false));
+        out.insert("VendorID", OsValue::u64(VIRTIO_VENDOR_ID as u64));
+        out.insert(
+            "ProductID",
+            OsValue::u64(VIRTIO_KEYBOARD_MODERN_DEV_ID as u64),
+        );
         out.insert("Product", OsValue::string(&self.device_name));
         out.insert("HIDKind", OsValue::string(self.kind.as_str()));
         out.insert("Transport", OsValue::string("PCIe-VirtIO"));
+        out.insert("QueueSize", OsValue::u64(HID_EVENT_SERVICE_QUEUE_BYTES as u64));
+        match self.kind {
+            VirtioHidKind::Tablet | VirtioHidKind::Mouse => {
+                out.insert("PrimaryUsagePage", OsValue::u64(1));
+                out.insert("PrimaryUsage", OsValue::u64(2));
+                out.insert(
+                    "DeviceUsagePairs",
+                    OsValue::Array(vec![
+                        OsValue::Dict(vec![
+                            ("DeviceUsagePage".to_string(), OsValue::u64(1)),
+                            ("DeviceUsage".to_string(), OsValue::u64(2)),
+                        ]),
+                        OsValue::Dict(vec![
+                            ("DeviceUsagePage".to_string(), OsValue::u64(1)),
+                            ("DeviceUsage".to_string(), OsValue::u64(1)),
+                        ]),
+                    ]),
+                );
+                out.insert(
+                    "HIDPointerAccelerationType",
+                    OsValue::string("HIDMouseAcceleration"),
+                );
+                out.insert(
+                    "HIDScrollAccelerationType",
+                    OsValue::string("HIDMouseScrollAcceleration"),
+                );
+                out.insert("HIDPointerButtonCount", OsValue::u64(5));
+                out.insert("HIDPointerButtonMode", OsValue::u64(2));
+                out.insert("HIDPointerResolution", OsValue::u64(26_214_400));
+                out.insert("HIDScrollResolution", OsValue::u64(65_536));
+            }
+            VirtioHidKind::Keyboard => {
+                out.insert("PrimaryUsagePage", OsValue::u64(1));
+                out.insert("PrimaryUsage", OsValue::u64(6));
+                out.insert(
+                    "DeviceUsagePairs",
+                    OsValue::Array(vec![OsValue::Dict(vec![
+                        ("DeviceUsagePage".to_string(), OsValue::u64(1)),
+                        ("DeviceUsage".to_string(), OsValue::u64(6)),
+                    ])]),
+                );
+            }
+        }
         out.insert("SupportsEvKey", OsValue::Bool(self.supports_ev_key));
         out.insert("SupportsEvRel", OsValue::Bool(self.supports_ev_rel));
         out.insert("SupportsEvAbs", OsValue::Bool(self.supports_ev_abs));
@@ -176,13 +230,13 @@ impl ServiceInstance for VirtioHidDevice {
             "EventsDelivered",
             OsValue::u64(self.events_delivered.load(Ordering::Acquire)),
         );
+        for (k, v) in self.extra_props.lock().entries() {
+            out.insert(k.as_str(), v.clone());
+        }
     }
 
     fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        let Some(svc) = self.queue.attached_hid_system() else {
-            return Err(KernReturn::IoUnsupported);
-        };
-        svc.set_properties(creds, props)
+        apply_hid_service_properties(&self.extra_props, &self.queue, creds, props)
     }
 
     fn new_user_client(
@@ -191,6 +245,12 @@ impl ServiceInstance for VirtioHidDevice {
         connect_type: u32,
         init_props: Option<&OsValue>,
     ) -> Result<Arc<dyn UserClient>, KernReturn> {
+        if connect_type == K_IOHID_EVENT_SERVICE_USER_CLIENT_TYPE {
+            return Ok(Arc::new(IoHidEventServiceUserClient::new(
+                Arc::clone(&self.queue),
+                Arc::clone(&self.extra_props),
+            )));
+        }
         let Some(svc) = self.queue.attached_hid_system() else {
             return Err(KernReturn::IoUnsupported);
         };

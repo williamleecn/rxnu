@@ -38,9 +38,10 @@ impl Driver<PciBus> for E1000eDriver {
             .map_err(|_| KernReturn::Failure)?;
         let bar0 = dev.map_bar_mmio(0).map_err(|_| KernReturn::Failure)?;
 
-        let mut dma_pages = Vec::with_capacity(11);
-        let mut ios = Vec::with_capacity(11);
-        for _ in 0..11 {
+        let total_pages = 2 + RX_BUF_PAGES + TX_BUF_PAGES;
+        let mut dma_pages = Vec::with_capacity(total_pages);
+        let mut ios = Vec::with_capacity(total_pages);
+        for _ in 0..total_pages {
             let p = DmaCoherent::<[u8; 4096]>::alloc_zeroed().map_err(|_| KernReturn::NoSpace)?;
             let io = IoMem::from_phys_range(p.iova(), 4096).map_err(|_| KernReturn::Failure)?;
             dma_pages.push(p);
@@ -67,16 +68,27 @@ impl Driver<PciBus> for E1000eDriver {
         let mut ios_iter = ios.into_iter();
         let rx_ring_io = ios_iter.next().unwrap();
         let tx_ring_io = ios_iter.next().unwrap();
-        let mut rx_buf_ios = Vec::with_capacity(8);
-        for _ in 0..8 {
+        let mut rx_buf_ios = Vec::with_capacity(RX_BUF_PAGES);
+        for _ in 0..RX_BUF_PAGES {
             rx_buf_ios.push(ios_iter.next().unwrap());
         }
-        let tx_buf_io = ios_iter.next().unwrap();
+        let mut tx_buf_ios = Vec::with_capacity(TX_BUF_PAGES);
+        for _ in 0..TX_BUF_PAGES {
+            tx_buf_ios.push(ios_iter.next().unwrap());
+        }
 
         let passthrough = self.vtd.is_passthrough();
         let rx_ring_dma_addr = if passthrough { dma_pages[0].iova() } else { IOVA_RX_RING };
         let tx_ring_dma_addr = if passthrough { dma_pages[1].iova() } else { IOVA_TX_RING };
-        let tx_buf_dma_addr = if passthrough { dma_pages[10].iova() } else { IOVA_TX_BUF_PAGE };
+        let mut tx_buf_dma_addrs = Vec::with_capacity(TX_BUF_SLOTS);
+        for bslot in 0..TX_BUF_SLOTS {
+            let addr = if passthrough {
+                dma_pages[2 + RX_BUF_PAGES + (bslot / 2)].iova() + ((bslot % 2) as u64) * 2048
+            } else {
+                IOVA_TX_BUFS_BASE + (bslot as u64) * 2048
+            };
+            tx_buf_dma_addrs.push(addr);
+        }
 
         for slot in 0..RING_LEN {
             let d_off = slot * 16;
@@ -201,8 +213,8 @@ impl Driver<PciBus> for E1000eDriver {
                 rx_ring_io,
                 tx_ring_io,
                 rx_buf_ios,
-                tx_buf_io,
-                tx_buf_dma_addr,
+                tx_buf_ios,
+                tx_buf_dma_addrs,
                 _vtd_domain: domain,
                 rx_cur: 0,
                 tx_tail: 0,

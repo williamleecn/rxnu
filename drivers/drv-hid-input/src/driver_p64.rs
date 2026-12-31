@@ -16,6 +16,7 @@ use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::KernReturn;
+use rxnu_osserialize::PropMap;
 
 use crate::{
     consts::*, HidEventQueue, VirtioHidDevice, VirtioHidHw, VirtioHidKind,
@@ -293,6 +294,7 @@ impl Driver<PciBus> for VirtioHidDriver {
             use_vtd_iova,
             events_delivered: AtomicU64::new(0),
             queue: Arc::clone(&self.hid_queue),
+            extra_props: Arc::new(IrqSpinLock::new(PropMap::new())),
             hw: IrqSpinLock::new(VirtioHidHw {
                 notify_bar_mmio,
                 notify_off_bytes: q_notify_off,

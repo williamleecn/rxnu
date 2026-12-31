@@ -347,7 +347,7 @@ impl UserClient for IoHidUserClient {
         };
         let mut st = self.core.state.lock();
         for (k, v) in entries {
-            st.params.insert(k.clone(), v.clone());
+            st.set_param(k.clone(), v.clone());
         }
         Ok(())
     }

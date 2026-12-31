@@ -23,6 +23,8 @@ pub struct NxEventRecord {
     pub keyboard_type: u32,
     pub uni_char_count: u16,
     pub uni_chars: [u16; NX_EQ_MAX_UNI_CHARS],
+    pub scroll_point_delta1: i32,
+    pub scroll_point_delta2: i32,
 }
 
 impl NxEventRecord {
@@ -55,6 +57,11 @@ impl NxEventRecord {
                 let off = NX_EQ_OFF_UNI_CHAR + i * 2;
                 out[off..off + 2].copy_from_slice(&uch.to_le_bytes());
             }
+        } else if self.ev_type == NX_SCROLLWHEEL {
+            out[NX_EQ_OFF_SCROLL_POINT_DELTA1..NX_EQ_OFF_SCROLL_POINT_DELTA1 + 4]
+                .copy_from_slice(&self.scroll_point_delta1.to_le_bytes());
+            out[NX_EQ_OFF_SCROLL_POINT_DELTA2..NX_EQ_OFF_SCROLL_POINT_DELTA2 + 4]
+                .copy_from_slice(&self.scroll_point_delta2.to_le_bytes());
         }
     }
 
@@ -98,6 +105,14 @@ impl NxEventRecord {
             } else {
                 (0, 0, [0u16; NX_EQ_MAX_UNI_CHARS])
             };
+        let (scroll_point_delta1, scroll_point_delta2) = if ev_type == NX_SCROLLWHEEL {
+            (
+                i32_at(NX_EQ_OFF_SCROLL_POINT_DELTA1),
+                i32_at(NX_EQ_OFF_SCROLL_POINT_DELTA2),
+            )
+        } else {
+            (0, 0)
+        };
         Some(Self {
             ev_type,
             x: i32_at(NX_EQ_OFF_X),
@@ -110,6 +125,8 @@ impl NxEventRecord {
             keyboard_type,
             uni_char_count,
             uni_chars,
+            scroll_point_delta1,
+            scroll_point_delta2,
         })
     }
 }
@@ -281,6 +298,22 @@ pub const fn mac_keycode_extra_flags(mac_key: u16) -> u32 {
         0x60..=0x65 | 0x67 | 0x6D | 0x6F | 0x73..=0x7A => NX_SECONDARYFNMASK,
         _ => 0,
     }
+}
+
+/// Encodes `NXEventData.scrollWheel` (`IOLLEvent.h`) without sign-extending negative deltas into
+/// `deltaAxis2`/`deltaAxis3`/`reserved1` (which would falsely flip `isContinuous`/`precise=True`
+/// and inject bogus horizontal scroll on downward wheel ticks!):
+/// - `data0`: `deltaAxis1(i16)` in bits `0..16`, `deltaAxis2(i16)` in bits `16..32`, `deltaAxis3=0`, `reserved1=0`
+/// - `data1`: `fixedDeltaAxis1(i32, 16.16)` in bits `0..32`, `fixedDeltaAxis2(i32, 16.16)` in bits `32..64`
+pub const fn encode_nx_scroll_wheel_data(
+    delta_axis1: i16,
+    delta_axis2: i16,
+    fixed_delta_axis1: i32,
+    fixed_delta_axis2: i32,
+) -> (u64, u64) {
+    let d0 = ((delta_axis1 as u16) as u64) | (((delta_axis2 as u16) as u64) << 16);
+    let d1 = ((fixed_delta_axis1 as u32) as u64) | (((fixed_delta_axis2 as u32) as u64) << 32);
+    (d0, d1)
 }
 
 /// Encodes `NXEventData.mouse` (`data0`, `data1`) for `NX_LMOUSEDOWN`/`UP` and `NX_RMOUSEDOWN`/`UP`:

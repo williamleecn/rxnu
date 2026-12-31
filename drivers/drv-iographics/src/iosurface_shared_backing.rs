@@ -5,6 +5,7 @@
 //! `Recovery Springboard.app` (`AppKit` / `CoreGraphics` / `CABackingStore`).
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -43,6 +44,7 @@ const MACH_PORT_TOKEN_MAGIC: u64 = 0x494F_5350_0000_0000;
 struct RegistryInner {
     surfaces: BTreeMap<u32, Arc<SharedIoSurfaceBacking>>,
     port_tokens: BTreeMap<u64, u32>,
+    cv_bridged_keys: Vec<String>,
 }
 
 pub struct IoSurfaceSharedRegistry {
@@ -65,10 +67,17 @@ impl IoSurfaceSharedRegistry {
             inner: IrqSpinLock::new(RegistryInner {
                 surfaces: BTreeMap::new(),
                 port_tokens: BTreeMap::new(),
+                cv_bridged_keys: Vec::new(),
             }),
         }
     }
 
+    pub fn set_cv_bridged_keys(&self, keys: Vec<String>) {
+        self.inner.lock().cv_bridged_keys = keys;
+    }
+    pub fn cv_bridged_keys(&self) -> Vec<String> {
+        self.inner.lock().cv_bridged_keys.clone()
+    }
     pub fn active_surface_count(&self) -> usize {
         self.inner.lock().surfaces.len()
     }

@@ -95,6 +95,7 @@ impl IoHidSystemService {
                                 keyboard_type: K_KEYBOARD_ANSI,
                                 uni_char_count: 0,
                                 uni_chars: [0; NX_EQ_MAX_UNI_CHARS],
+                                ..NxEventRecord::default()
                             })
                         } else {
                             let repeat = u64::from(value == 2);
@@ -126,6 +127,7 @@ impl IoHidSystemService {
                                 keyboard_type: K_KEYBOARD_ANSI,
                                 uni_char_count: uni_cnt,
                                 uni_chars,
+                                ..NxEventRecord::default()
                             })
                         }
                     }
@@ -165,17 +167,40 @@ impl IoHidSystemService {
                             ..NxEventRecord::default()
                         })
                     }
-                    REL_WHEEL => Some(NxEventRecord {
-                        ev_type: NX_SCROLLWHEEL,
-                        x: st.cursor_x,
-                        y: st.cursor_y,
-                        timestamp_ns,
-                        flags: st.modifiers,
-                        window: 0,
-                        data0: (value as i64) as u64,
-                        data1: 0,
-                        ..NxEventRecord::default()
-                    }),
+                    REL_WHEEL => {
+                        let (delta1, fixed1, point1) =
+                            st.compute_symmetric_scroll_deltas(value, timestamp_ns);
+                        let (data0, data1) = encode_nx_scroll_wheel_data(delta1, 0, fixed1, 0);
+                        Some(NxEventRecord {
+                            ev_type: NX_SCROLLWHEEL,
+                            x: st.cursor_x,
+                            y: st.cursor_y,
+                            timestamp_ns,
+                            flags: st.modifiers,
+                            window: 0,
+                            data0,
+                            data1,
+                            scroll_point_delta1: point1,
+                            ..NxEventRecord::default()
+                        })
+                    }
+                    REL_HWHEEL => {
+                        let (delta2, fixed2, point2) =
+                            st.compute_symmetric_scroll_deltas(value, timestamp_ns);
+                        let (data0, data1) = encode_nx_scroll_wheel_data(0, delta2, 0, fixed2);
+                        Some(NxEventRecord {
+                            ev_type: NX_SCROLLWHEEL,
+                            x: st.cursor_x,
+                            y: st.cursor_y,
+                            timestamp_ns,
+                            flags: st.modifiers,
+                            window: 0,
+                            data0,
+                            data1,
+                            scroll_point_delta2: point2,
+                            ..NxEventRecord::default()
+                        })
+                    }
                     _ => None,
                 },
                 EV_ABS => match code {

@@ -9,11 +9,19 @@ use rxnu_osserialize::{decode_auto, encode_binary, OsValue, PropMap};
 
 use super::*;
 
+/// Exact 22-bit field layout of macOS 26 (Darwin 25) `IOSurfaceBulkAttachments` (`132` bytes at
+/// `state_page + 0x34`), matching `IOSurfaceClientSetBulkAttachments::getDirtyMask`.
+const BULK_ATTACHMENT_FIELDS: [(usize, usize); 22] = [
+    (0, 32), (32, 16), (48, 8), (56, 1), (57, 1), (58, 1), (59, 1), (60, 1),
+    (61, 1), (62, 1), (63, 1), (64, 24), (88, 4), (92, 8), (100, 1), (104, 8),
+    (112, 4), (101, 1), (102, 1), (116, 12), (128, 2), (130, 2),
+];
+
 const fn ms(selector: u32, allow_async: bool) -> MethodSpec {
     MethodSpec { selector, scalar_in: CountSpec::Any, struct_in: SizeSpec::Any, scalar_out: CountSpec::Any, struct_out: SizeSpec::Any, allow_async }
 }
 
-static IOSURFACE_EXT_METHODS: [MethodSpec; 56] = [
+static IOSURFACE_EXT_METHODS: [MethodSpec; 64] = [
     ms(0, false), ms(1, false), ms(2, false), ms(3, false), ms(4, false), ms(5, false), ms(6, false), ms(7, false),
     ms(8, false), ms(9, false), ms(10, false), ms(11, false), ms(12, false), ms(13, false), ms(14, false), ms(15, false),
     ms(16, false), ms(17, true), ms(18, false), ms(19, false), ms(20, false), ms(21, false), ms(22, false), ms(23, false),
@@ -21,6 +29,7 @@ static IOSURFACE_EXT_METHODS: [MethodSpec; 56] = [
     ms(32, false), ms(33, false), ms(34, false), ms(35, false), ms(36, false), ms(37, false), ms(38, false), ms(39, false),
     ms(40, false), ms(41, false), ms(42, false), ms(43, false), ms(44, false), ms(45, false), ms(46, false), ms(47, false),
     ms(48, false), ms(49, false), ms(50, false), ms(51, false), ms(52, false), ms(53, false), ms(54, false), ms(55, false),
+    ms(56, false), ms(57, false), ms(58, false), ms(59, false), ms(60, false), ms(61, false), ms(62, false), ms(63, false),
 ];
 
 
@@ -273,14 +282,71 @@ impl UserClient for IoSurfaceSharedUserClient {
             }
             K_IOSURFACE_SEL_SET_BULK_ATTACHMENTS => {
                 if args.struct_in.len() < 0x88 { return Err(KernReturn::IoBadArgument); }
-                let (sid, valid_sz) = if args.struct_in.len() >= K_IOSURFACE_BULK_WIRE_SIZE {
-                    (read_le_u32(args.struct_in, 0x88).ok_or(KernReturn::IoBadArgument)?, (read_le_u64(args.struct_in, 0x78).unwrap_or(0) as usize).min(K_IOSURFACE_BULK_PAYLOAD_SIZE))
+                let (sid, valid_sz, dirty_mask, state_off) = if args.struct_in.len() >= K_IOSURFACE_BULK_WIRE_SIZE_D25 {
+                    // macOS 26 (Darwin 25) `IOSurfaceClientSetBulkAttachments`: 160B wire struct
+                    // (`[0..0x84]` 132B payload, `0x88` size, `0x90` dirty_mask, `0x98` surface_id)
+                    // mirrored into `state_page + 0x34` (`52`), read by `GetBulkAttachments`/`CopyValue`!
+                    (
+                        read_le_u32(args.struct_in, 0x98).ok_or(KernReturn::IoBadArgument)?,
+                        (read_le_u64(args.struct_in, 0x88).unwrap_or(0) as usize)
+                            .min(K_IOSURFACE_BULK_PAYLOAD_SIZE_D25),
+                        read_le_u64(args.struct_in, 0x90).unwrap_or(0),
+                        K_IOSURFACE_STATE_BULK_OFF_D25,
+                    )
+                } else if args.struct_in.len() >= K_IOSURFACE_BULK_WIRE_SIZE {
+                    (
+                        read_le_u32(args.struct_in, 0x88).ok_or(KernReturn::IoBadArgument)?,
+                        (read_le_u64(args.struct_in, 0x78).unwrap_or(0) as usize)
+                            .min(K_IOSURFACE_BULK_PAYLOAD_SIZE),
+                        read_le_u64(args.struct_in, 0x80).unwrap_or(0),
+                        K_IOSURFACE_STATE_BULK_OFF_D24,
+                    )
                 } else {
-                    (read_le_u32(args.struct_in, 0x80).ok_or(KernReturn::IoBadArgument)?, (read_le_u64(args.struct_in, 0x70).unwrap_or(0) as usize).min(0x70))
+                    (
+                        read_le_u32(args.struct_in, 0x80).ok_or(KernReturn::IoBadArgument)?,
+                        (read_le_u64(args.struct_in, 0x70).unwrap_or(0) as usize).min(0x70),
+                        0u64,
+                        K_IOSURFACE_STATE_BULK_OFF_D24,
+                    )
                 };
                 let surf = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?;
-                surf.meta.lock().bulk_attachments[..valid_sz].copy_from_slice(&args.struct_in[..valid_sz]);
-                surf.state_page.lock().write_bytes(0x30, &args.struct_in[..valid_sz]);
+                let mut merged = [0u8; K_IOSURFACE_BULK_PAYLOAD_SIZE_D25];
+                {
+                    let mut m = surf.meta.lock();
+                    if dirty_mask == 0 || (dirty_mask & 0x3F_FFFF) == 0x3F_FFFF {
+                        m.bulk_attachments[..valid_sz].copy_from_slice(&args.struct_in[..valid_sz]);
+                    } else {
+                        for (bit, &(off, len)) in BULK_ATTACHMENT_FIELDS.iter().enumerate() {
+                            if (dirty_mask & (1u64 << bit)) != 0 && off + len <= valid_sz {
+                                m.bulk_attachments[off..off + len]
+                                    .copy_from_slice(&args.struct_in[off..off + len]);
+                            }
+                        }
+                    }
+                    merged.copy_from_slice(&m.bulk_attachments);
+                }
+                surf.state_page.lock().write_bytes(state_off, &merged[..valid_sz]);
+                Ok(())
+            }
+            K_IOSURFACE_SEL_SET_COREVIDEO_BRIDGED_KEYS => {
+                // macOS 26 (Darwin 25) `IOSurfaceClientSetCoreVideoBridgedKeys`:
+                // `struct_in = [12-byte header] + IOCFSerialize(CFArray<CFString>)`
+                let parsed = if args.struct_in.len() > 12 {
+                    decode_auto(&args.struct_in[12..])
+                        .or_else(|_| decode_auto(args.struct_in))
+                        .ok()
+                } else if !args.struct_in.is_empty() {
+                    decode_auto(args.struct_in).ok()
+                } else {
+                    None
+                };
+                if let Some(OsValue::Array(items)) = parsed {
+                    let keys: Vec<alloc::string::String> = items
+                        .into_iter()
+                        .filter_map(|v| v.as_str().map(alloc::string::String::from))
+                        .collect();
+                    self.registry.set_cv_bridged_keys(keys);
+                }
                 Ok(())
             }
             K_IOSURFACE_SEL_CREATE_MACH_PORT_EXT => { args.scalars_out.push(self.registry.create_mach_port_token(Self::read_sid(args)?)?); Ok(()) }
@@ -295,7 +361,7 @@ impl UserClient for IoSurfaceSharedUserClient {
                 args.scalars_out.push(surf.use_count() as u64);
                 Ok(())
             }
-            8 | 21..=23 | 25 | 26 | 28..=32 | 36..=44 | 46..=55 => {
+            8 | 21..=23 | 25 | 26 | 28..=32 | 36..=44 | 46..=56 | 58..=63 => {
                 if let Some(sid) = args
                     .scalars_in
                     .first()
@@ -332,6 +398,57 @@ impl UserClient for IoSurfaceSharedUserClient {
             3 => Ok(self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?.unlock_fast(p2 as u32) as u64),
             4 => { let _ = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?; Ok(0) }
             5 => { self.cache_invalidate(sid); let _ = self.registry.release_surface_for_task(self.owner_pid, sid)?; Ok(0) }
+            8 => {
+                // `IOSurfaceClientRemoveCoreVideoBridgedValues(sid, &out_gen)`
+                let surf = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?;
+                let keys = self.registry.cv_bridged_keys();
+                let (gen, ser_len) = {
+                    let mut m = surf.meta.lock();
+                    for k in &keys {
+                        if let Some(removed) = m.values.remove(k.as_str()) {
+                            let cost = 4 + ((k.len() + 4) & !3) + approx_osvalue_wire_bytes(&removed);
+                            m.approx_ser_len = m.approx_ser_len.saturating_sub(cost).max(8);
+                        }
+                    }
+                    m.bulk_attachments = [0u8; K_IOSURFACE_BULK_PAYLOAD_SIZE_D25];
+                    m.value_gen = (m.value_gen.wrapping_add(2)) | 1;
+                    (m.value_gen, (m.approx_ser_len.saturating_add(32) as u32).max(1))
+                };
+                {
+                    let mut st = surf.state_page.lock();
+                    st.write_u32(0x20, gen);
+                    st.write_u32(0x28, ser_len);
+                    st.write_bytes(
+                        K_IOSURFACE_STATE_BULK_OFF_D25,
+                        &[0u8; K_IOSURFACE_BULK_PAYLOAD_SIZE_D25],
+                    );
+                }
+                Ok(0)
+            }
+            9 => {
+                // `IOSurfaceClientRemoveBulkAttachments(sid, mask)`
+                let surf = self.get_surface_cached(sid).ok_or(KernReturn::IoNotFound)?;
+                if p2 != 0 {
+                    let mut merged = [0u8; K_IOSURFACE_BULK_PAYLOAD_SIZE_D25];
+                    {
+                        let mut m = surf.meta.lock();
+                        if (p2 & 0x3F_FFFF) == 0x3F_FFFF {
+                            m.bulk_attachments = [0u8; K_IOSURFACE_BULK_PAYLOAD_SIZE_D25];
+                        } else {
+                            for (bit, &(off, len)) in BULK_ATTACHMENT_FIELDS.iter().enumerate() {
+                                if (p2 & (1u64 << bit)) != 0 {
+                                    m.bulk_attachments[off..off + len].fill(0);
+                                }
+                            }
+                        }
+                        merged.copy_from_slice(&m.bulk_attachments);
+                    }
+                    surf.state_page
+                        .lock()
+                        .write_bytes(K_IOSURFACE_STATE_BULK_OFF_D25, &merged);
+                }
+                Ok(0)
+            }
             _ => Err(KernReturn::IoUnsupported),
         }
     }
