@@ -322,7 +322,7 @@ fn try_mount_root_from_disk(
                                 root_vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(nvol)))
                             {
                                 kprintln!(
-                                    "[pid 0: kernel_task] Mounted Native Apple APFS root '/' ('{}', role=0x{:x}, xid={}) on {} ({} files, {} folders, lazy zero-preload, 32KiB meta-RA)",
+                                    "[pid 0: kernel_task] Mounted Native Apple APFS root '/' ('{}', role=0x{:x}, xid={}) on {} ({} files, {} folders, lazy zero-preload, 64KiB meta-RA)",
                                     vname,
                                     role,
                                     xid,
@@ -342,7 +342,7 @@ fn try_mount_root_from_disk(
                                             Arc::new(IrqSpinLock::new(dvol)),
                                         ) {
                                             kprintln!(
-                                                "[pid 0: kernel_task] Mounted Sibling Native Apple APFS Data '/System/Volumes/Data' ('{}', role=0x{:x}, xid={}) from same container on {} ({} files, {} folders, lazy zero-preload, 32KiB meta-RA)",
+                                                "[pid 0: kernel_task] Mounted Sibling Native Apple APFS Data '/System/Volumes/Data' ('{}', role=0x{:x}, xid={}) from same container on {} ({} files, {} folders, lazy zero-preload, 64KiB meta-RA)",
                                                 dvname, drole, dxid, source_label, df, dd
                                             );
                                         }

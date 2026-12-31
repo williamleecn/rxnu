@@ -22,9 +22,15 @@ pub(crate) fn is_protected_gui_daemon_comm(comm: &str) -> bool {
 }
 
 #[inline]
-fn resolve_effective_daemon_signal(comm: &str, signo: u32) -> Option<u32> {
+fn resolve_effective_daemon_signal(comm: &str, signo: u32, shutting_down: bool) -> Option<u32> {
     if signo == 0 {
         return None;
+    }
+    // Once PID 1 `/sbin/launchd` enters shutdown/reboot quiesce (`Fast logout`),
+    // deliver all termination signals cleanly so core GUI daemons exit promptly
+    // instead of stalling `launchd` for ~18s and triggering `spindump`.
+    if shutting_down {
+        return Some(signo);
     }
     if crate::rootfs_overlay::is_gui_overlay_active() {
         if is_protected_gui_daemon_comm(comm)
@@ -180,7 +186,8 @@ impl RamFs {
             )
         };
         let comm_s = comm_arc.lock().clone();
-        let Some(eff_sig) = resolve_effective_daemon_signal(&comm_s, signo) else {
+        let shutting_down = self.os_reason.is_system_shutdown_initiated();
+        let Some(eff_sig) = resolve_effective_daemon_signal(&comm_s, signo, shutting_down) else {
             return Ok(());
         };
         if let Some(ref t) = task_opt {
@@ -279,9 +286,10 @@ impl RamFs {
         }
         if signo != 0 {
             let mut delivered: Vec<(u32, u32)> = Vec::with_capacity(targets.len());
+            let shutting_down = self.os_reason.is_system_shutdown_initiated();
             for (tpid, sigs, task_opt, comm_arc) in &targets {
                 let comm_s = comm_arc.lock().clone();
-                let Some(eff_sig) = resolve_effective_daemon_signal(&comm_s, signo) else {
+                let Some(eff_sig) = resolve_effective_daemon_signal(&comm_s, signo, shutting_down) else {
                     continue;
                 };
                 if eff_sig == crate::signal::SIGCONT || eff_sig == crate::signal::SIGKILL {

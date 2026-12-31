@@ -174,7 +174,9 @@ impl XnuSyscallRouter {
                 .map(|(p, _)| Arc::clone(p))
         };
         if let Some(p) = local_match {
-            return p.task.vm.lock().handle_page_fault(cr2, err_code);
+            return rxnu_mach::vm::TaskVmSpace::handle_page_fault_unlocked(
+                &p.task.vm, cr2, err_code,
+            );
         }
         for slot in 0..MAX_SMP_CPUS {
             if slot == cur_slot {
@@ -189,7 +191,9 @@ impl XnuSyscallRouter {
                     .map(|(p, _)| Arc::clone(p))
             };
             if let Some(p) = found {
-                return p.task.vm.lock().handle_page_fault(cr2, err_code);
+                return rxnu_mach::vm::TaskVmSpace::handle_page_fault_unlocked(
+                    &p.task.vm, cr2, err_code,
+                );
             }
         }
         false

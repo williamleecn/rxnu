@@ -19,8 +19,8 @@ use super::*;
 use rxnu_apfs::{ApfsError, ApfsNodeKind};
 use rxnu_hal::sync::IrqSpinLock;
 
-const APFS_DATA_METADATA_CACHE_BLOCKS: usize = 4_096;
-const APFS_DATA_METADATA_READAHEAD_BLOCKS: usize = 8;
+const APFS_DATA_METADATA_CACHE_BLOCKS: usize = 8_192;
+const APFS_DATA_METADATA_READAHEAD_BLOCKS: usize = 16;
 
 /// Maps a canonical VFS path to `(data_volume_rel_path, is_explicit_data_mount)`.
 ///

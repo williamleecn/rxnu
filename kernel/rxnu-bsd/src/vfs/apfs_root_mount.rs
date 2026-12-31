@@ -17,8 +17,8 @@ use super::*;
 use rxnu_apfs::{ApfsError, ApfsNodeKind};
 use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 
-const APFS_ROOT_METADATA_CACHE_BLOCKS: usize = 8_192;
-const APFS_ROOT_METADATA_READAHEAD_BLOCKS: usize = 8;
+const APFS_ROOT_METADATA_CACHE_BLOCKS: usize = 16_384;
+const APFS_ROOT_METADATA_READAHEAD_BLOCKS: usize = 16;
 
 static GLOBAL_APFS_OID_PATH_MAP: IrqRwLock<BTreeMap<(u64, u64), String>> =
     IrqRwLock::new(BTreeMap::new());

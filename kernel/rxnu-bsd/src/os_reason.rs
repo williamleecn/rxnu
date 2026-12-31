@@ -64,6 +64,7 @@ pub struct OsReasonSubsystem {
     truncated_payloads: AtomicU64,
     last_exc_code: AtomicU64,
     launchd_fast_logout: AtomicBool,
+    system_shutdown_initiated: AtomicBool,
     ring: IrqSpinLock<VecDeque<OsReasonRecord>>,
 }
 
@@ -116,6 +117,7 @@ impl OsReasonSubsystem {
             truncated_payloads: AtomicU64::new(0),
             last_exc_code: AtomicU64::new(0),
             launchd_fast_logout: AtomicBool::new(false),
+            system_shutdown_initiated: AtomicBool::new(false),
             ring: IrqSpinLock::new(VecDeque::new()),
         }
     }
@@ -152,12 +154,23 @@ impl OsReasonSubsystem {
 
     #[inline]
     pub fn mark_launchd_fast_logout(&self) {
+        self.system_shutdown_initiated.store(true, Ordering::Release);
         self.launchd_fast_logout.store(true, Ordering::Release);
     }
 
     #[inline]
     pub fn is_launchd_fast_logout(&self) -> bool {
         self.launchd_fast_logout.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn mark_system_shutdown_initiated(&self) {
+        self.system_shutdown_initiated.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_system_shutdown_initiated(&self) -> bool {
+        self.system_shutdown_initiated.load(Ordering::Acquire)
     }
 
     #[inline]

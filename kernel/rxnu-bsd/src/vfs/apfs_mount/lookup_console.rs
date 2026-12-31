@@ -408,7 +408,13 @@ impl RamFs {
                 end -= 1;
             }
             if end > 0 {
-                let _ = self.oslog.append_log_data(1, "launchd", 0, 0x00, &data[..end]);
+                let msg = &data[..end];
+                if msg.windows(25).any(|w| w == b"System shutdown initiated")
+                    || msg.windows(14).any(|w| w == b"BEGIN_SHUTDOWN")
+                {
+                    self.os_reason.mark_system_shutdown_initiated();
+                }
+                let _ = self.oslog.append_log_data(1, "launchd", 0, 0x00, msg);
             }
             if !self.is_interactive_serial_input() {
                 self.console_capture.lock().extend_from_slice(data);

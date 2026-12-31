@@ -16,23 +16,169 @@ mod pread_prewarm;
 pub use pread_prewarm::*;
 
 use crate::vfs::{VfsEntry, VfsStatInfo};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::sync::IrqRwLock;
 
-static GLOBAL_HFS_SOURCE_CACHE: IrqRwLock<BTreeMap<usize, BTreeMap<String, VfsEntry>>> =
-    IrqRwLock::new(BTreeMap::new());
-static GLOBAL_HFS_STAT_CACHE: IrqRwLock<BTreeMap<usize, BTreeMap<String, VfsStatInfo>>> =
-    IrqRwLock::new(BTreeMap::new());
-static GLOBAL_HFS_NEGATIVE_CACHE: IrqRwLock<BTreeMap<usize, BTreeSet<String>>> =
-    IrqRwLock::new(BTreeMap::new());
-static GLOBAL_HFS_RESOLVE_HIT_CACHE: IrqRwLock<BTreeMap<(usize, bool), BTreeMap<String, String>>> =
-    IrqRwLock::new(BTreeMap::new());
-static GLOBAL_HFS_RESOLVE_MISS_CACHE: IrqRwLock<BTreeMap<(usize, bool), BTreeMap<String, String>>> =
-    IrqRwLock::new(BTreeMap::new());
+const PATH_CACHE_SHARDS: usize = 16;
+
+#[inline]
+fn fnv1a_path_hash(vol_key: usize, flag: bool, path: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= (vol_key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (flag as u64);
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in path.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+enum PathBucket<V> {
+    One(usize, bool, String, V),
+    Many(Vec<(usize, bool, String, V)>),
+}
+
+struct ShardedPathCache<V> {
+    shards: [IrqRwLock<BTreeMap<u64, PathBucket<V>>>; PATH_CACHE_SHARDS],
+}
+
+impl<V> ShardedPathCache<V> {
+    const fn new() -> Self {
+        Self {
+            shards: [
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+                IrqRwLock::new(BTreeMap::new()),
+            ],
+        }
+    }
+
+    #[inline]
+    fn get_with<R>(&self, vol_key: usize, flag: bool, path: &str, f: impl FnOnce(&V) -> R) -> Option<R> {
+        let h = fnv1a_path_hash(vol_key, flag, path);
+        let shard = &self.shards[(h as usize) & (PATH_CACHE_SHARDS - 1)];
+        let g = shard.read();
+        match g.get(&h)? {
+            PathBucket::One(vk, fl, k, v) => {
+                if *vk == vol_key && *fl == flag && k.as_str() == path {
+                    Some(f(v))
+                } else {
+                    None
+                }
+            }
+            PathBucket::Many(vec_items) => vec_items
+                .iter()
+                .find(|(vk, fl, k, _)| *vk == vol_key && *fl == flag && k.as_str() == path)
+                .map(|(_, _, _, v)| f(v)),
+        }
+    }
+
+    fn insert(&self, vol_key: usize, flag: bool, path: &str, val: V, max_total: usize) {
+        let h = fnv1a_path_hash(vol_key, flag, path);
+        let shard = &self.shards[(h as usize) & (PATH_CACHE_SHARDS - 1)];
+        let per_shard_cap = (max_total / PATH_CACHE_SHARDS).max(64);
+        let mut g = shard.write();
+        if let Some(bucket) = g.get_mut(&h) {
+            match bucket {
+                PathBucket::One(vk, fl, k, _) => {
+                    if *vk == vol_key && *fl == flag && k.as_str() == path {
+                        return;
+                    }
+                }
+                PathBucket::Many(items) => {
+                    if items
+                        .iter()
+                        .any(|(vk, fl, k, _)| *vk == vol_key && *fl == flag && k.as_str() == path)
+                    {
+                        return;
+                    }
+                    items.push((vol_key, flag, String::from(path), val));
+                    return;
+                }
+            }
+            // Hash collision on an existing `One` bucket -> promote to `Many`.
+            let old = g.remove(&h).unwrap();
+            if let PathBucket::One(ovk, ofl, ok, ov) = old {
+                g.insert(
+                    h,
+                    PathBucket::Many(vec![(ovk, ofl, ok, ov), (vol_key, flag, String::from(path), val)]),
+                );
+            }
+            return;
+        }
+        if g.len() >= per_shard_cap {
+            if let Some(&first_k) = g.keys().next() {
+                g.remove(&first_k);
+            }
+        }
+        g.insert(h, PathBucket::One(vol_key, flag, String::from(path), val));
+    }
+
+    fn clear_all(&self) {
+        for shard in &self.shards {
+            shard.write().clear();
+        }
+    }
+
+    fn retain_all(&self, mut keep: impl FnMut(&str, &V) -> bool) {
+        for shard in &self.shards {
+            let dirty = {
+                let g = shard.read();
+                g.values().any(|b| match b {
+                    PathBucket::One(_, _, k, v) => !keep(k.as_str(), v),
+                    PathBucket::Many(items) => items.iter().any(|(_, _, k, v)| !keep(k.as_str(), v)),
+                })
+            };
+            if !dirty {
+                continue;
+            }
+            let mut g = shard.write();
+            let mut empty_hashes: Vec<u64> = Vec::new();
+            for (&h, bucket) in g.iter_mut() {
+                match bucket {
+                    PathBucket::One(_, _, k, v) => {
+                        if !keep(k.as_str(), v) {
+                            empty_hashes.push(h);
+                        }
+                    }
+                    PathBucket::Many(items) => {
+                        items.retain(|(_, _, k, v)| keep(k.as_str(), v));
+                        if items.is_empty() {
+                            empty_hashes.push(h);
+                        }
+                    }
+                }
+            }
+            for h in empty_hashes {
+                g.remove(&h);
+            }
+        }
+    }
+}
+
+static GLOBAL_HFS_SOURCE_CACHE: ShardedPathCache<VfsEntry> = ShardedPathCache::new();
+static GLOBAL_HFS_STAT_CACHE: ShardedPathCache<VfsStatInfo> = ShardedPathCache::new();
+static GLOBAL_HFS_NEGATIVE_CACHE: ShardedPathCache<()> = ShardedPathCache::new();
+static GLOBAL_HFS_RESOLVE_HIT_CACHE: ShardedPathCache<String> = ShardedPathCache::new();
+static GLOBAL_HFS_RESOLVE_MISS_CACHE: ShardedPathCache<String> = ShardedPathCache::new();
 static GLOBAL_DYLIB_PREAD_CACHE: IrqRwLock<BTreeMap<(u64, u64), Arc<Vec<u8>>>> =
     IrqRwLock::new(BTreeMap::new());
 
@@ -101,11 +247,7 @@ pub fn lookup_cached_hfs_entry(hfs_vol_key: usize, norm_path: &str) -> Option<Vf
     if hfs_vol_key == 0 || !is_cacheable_immutable_hfs_path(norm_path) {
         return None;
     }
-    let hit = GLOBAL_HFS_SOURCE_CACHE
-        .read()
-        .get(&hfs_vol_key)
-        .and_then(|m| m.get(norm_path))
-        .cloned();
+    let hit = GLOBAL_HFS_SOURCE_CACHE.get_with(hfs_vol_key, false, norm_path, Clone::clone);
     if hit.is_some() {
         HFS_SOURCE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
     }
@@ -122,34 +264,20 @@ pub fn insert_cached_hfs_entry(hfs_vol_key: usize, norm_path: &str, entry: &VfsE
     ) {
         return;
     }
-    let mut g = GLOBAL_HFS_SOURCE_CACHE.write();
-    if g.get(&hfs_vol_key)
-        .is_some_and(|m| m.contains_key(norm_path))
-    {
-        return;
-    }
-    let total: usize = g.values().map(|m| m.len()).sum();
-    if total >= MAX_CACHED_HFS_SOURCES {
-        if let Some(sub) = g.values_mut().find(|m| !m.is_empty()) {
-            if let Some(first_k) = sub.keys().next().cloned() {
-                sub.remove(first_k.as_str());
-            }
-        }
-    }
-    g.entry(hfs_vol_key)
-        .or_default()
-        .insert(String::from(norm_path), entry.clone());
+    GLOBAL_HFS_SOURCE_CACHE.insert(
+        hfs_vol_key,
+        false,
+        norm_path,
+        entry.clone(),
+        MAX_CACHED_HFS_SOURCES,
+    );
 }
 
 pub fn lookup_cached_hfs_stat(hfs_vol_key: usize, norm_path: &str) -> Option<VfsStatInfo> {
     if hfs_vol_key == 0 || !is_cacheable_immutable_hfs_path(norm_path) {
         return None;
     }
-    let hit = GLOBAL_HFS_STAT_CACHE
-        .read()
-        .get(&hfs_vol_key)
-        .and_then(|m| m.get(norm_path))
-        .copied();
+    let hit = GLOBAL_HFS_STAT_CACHE.get_with(hfs_vol_key, false, norm_path, |s| *s);
     if hit.is_some() {
         HFS_STAT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
     }
@@ -160,23 +288,7 @@ pub fn insert_cached_hfs_stat(hfs_vol_key: usize, norm_path: &str, stat: VfsStat
     if hfs_vol_key == 0 || !is_cacheable_immutable_hfs_path(norm_path) {
         return;
     }
-    let mut g = GLOBAL_HFS_STAT_CACHE.write();
-    if g.get(&hfs_vol_key)
-        .is_some_and(|m| m.contains_key(norm_path))
-    {
-        return;
-    }
-    let total: usize = g.values().map(|m| m.len()).sum();
-    if total >= MAX_CACHED_HFS_STATS {
-        if let Some(sub) = g.values_mut().find(|m| !m.is_empty()) {
-            if let Some(first_k) = sub.keys().next().cloned() {
-                sub.remove(first_k.as_str());
-            }
-        }
-    }
-    g.entry(hfs_vol_key)
-        .or_default()
-        .insert(String::from(norm_path), stat);
+    GLOBAL_HFS_STAT_CACHE.insert(hfs_vol_key, false, norm_path, stat, MAX_CACHED_HFS_STATS);
 }
 
 pub fn is_cached_hfs_negative_path(hfs_vol_key: usize, norm_path: &str) -> bool {
@@ -184,9 +296,8 @@ pub fn is_cached_hfs_negative_path(hfs_vol_key: usize, norm_path: &str) -> bool 
         return false;
     }
     let hit = GLOBAL_HFS_NEGATIVE_CACHE
-        .read()
-        .get(&hfs_vol_key)
-        .is_some_and(|s| s.contains(norm_path));
+        .get_with(hfs_vol_key, false, norm_path, |_| ())
+        .is_some();
     if hit {
         HFS_NEGATIVE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
     }
@@ -202,21 +313,13 @@ pub fn insert_cached_hfs_negative_path(hfs_vol_key: usize, norm_path: &str) {
     if hfs_vol_key == 0 || !is_cacheable_immutable_hfs_path(norm_path) {
         return;
     }
-    let mut g = GLOBAL_HFS_NEGATIVE_CACHE.write();
-    if g.get(&hfs_vol_key).is_some_and(|s| s.contains(norm_path)) {
-        return;
-    }
-    let total: usize = g.values().map(|s| s.len()).sum();
-    if total >= MAX_CACHED_HFS_NEGATIVE_PATHS {
-        if let Some(sub) = g.values_mut().find(|s| !s.is_empty()) {
-            if let Some(first_k) = sub.iter().next().cloned() {
-                sub.remove(first_k.as_str());
-            }
-        }
-    }
-    g.entry(hfs_vol_key)
-        .or_default()
-        .insert(String::from(norm_path));
+    GLOBAL_HFS_NEGATIVE_CACHE.insert(
+        hfs_vol_key,
+        false,
+        norm_path,
+        (),
+        MAX_CACHED_HFS_NEGATIVE_PATHS,
+    );
 }
 
 #[inline]
@@ -232,11 +335,7 @@ pub fn lookup_cached_hfs_resolved_hit(
     if hfs_vol_key == 0 || !is_cacheable_immutable_hfs_path(path) {
         return None;
     }
-    let hit = GLOBAL_HFS_RESOLVE_HIT_CACHE
-        .read()
-        .get(&(hfs_vol_key, follow_leaf))
-        .and_then(|m| m.get(path))
-        .cloned();
+    let hit = GLOBAL_HFS_RESOLVE_HIT_CACHE.get_with(hfs_vol_key, follow_leaf, path, Clone::clone);
     if hit.is_some() {
         HFS_STAT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
     }
@@ -255,23 +354,13 @@ pub fn insert_cached_hfs_resolved_hit(
     {
         return;
     }
-    let mut g = GLOBAL_HFS_RESOLVE_HIT_CACHE.write();
-    if g.get(&(hfs_vol_key, follow_leaf))
-        .is_some_and(|m| m.contains_key(path))
-    {
-        return;
-    }
-    let total: usize = g.values().map(|m| m.len()).sum();
-    if total >= MAX_CACHED_HFS_STATS {
-        if let Some(sub) = g.values_mut().find(|m| !m.is_empty()) {
-            if let Some(first_k) = sub.keys().next().cloned() {
-                sub.remove(first_k.as_str());
-            }
-        }
-    }
-    g.entry((hfs_vol_key, follow_leaf))
-        .or_default()
-        .insert(String::from(path), String::from(resolved_canon));
+    GLOBAL_HFS_RESOLVE_HIT_CACHE.insert(
+        hfs_vol_key,
+        follow_leaf,
+        path,
+        String::from(resolved_canon),
+        MAX_CACHED_HFS_STATS,
+    );
 }
 
 pub fn lookup_cached_hfs_resolved_miss(
@@ -282,11 +371,7 @@ pub fn lookup_cached_hfs_resolved_miss(
     if hfs_vol_key == 0 || !is_cacheable_immutable_hfs_path(path) {
         return None;
     }
-    let hit = GLOBAL_HFS_RESOLVE_MISS_CACHE
-        .read()
-        .get(&(hfs_vol_key, follow_leaf))
-        .and_then(|m| m.get(path))
-        .cloned();
+    let hit = GLOBAL_HFS_RESOLVE_MISS_CACHE.get_with(hfs_vol_key, follow_leaf, path, Clone::clone);
     if hit.is_some() {
         HFS_NEGATIVE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
     }
@@ -305,23 +390,13 @@ pub fn insert_cached_hfs_resolved_miss(
     {
         return;
     }
-    let mut g = GLOBAL_HFS_RESOLVE_MISS_CACHE.write();
-    if g.get(&(hfs_vol_key, follow_leaf))
-        .is_some_and(|m| m.contains_key(path))
-    {
-        return;
-    }
-    let total: usize = g.values().map(|m| m.len()).sum();
-    if total >= MAX_CACHED_HFS_RESOLVE_MISSES {
-        if let Some(sub) = g.values_mut().find(|m| !m.is_empty()) {
-            if let Some(first_k) = sub.keys().next().cloned() {
-                sub.remove(first_k.as_str());
-            }
-        }
-    }
-    g.entry((hfs_vol_key, follow_leaf))
-        .or_default()
-        .insert(String::from(path), String::from(resolved_norm));
+    GLOBAL_HFS_RESOLVE_MISS_CACHE.insert(
+        hfs_vol_key,
+        follow_leaf,
+        path,
+        String::from(resolved_norm),
+        MAX_CACHED_HFS_RESOLVE_MISSES,
+    );
 }
 
 #[inline]
@@ -332,131 +407,25 @@ fn path_equals_or_is_under(candidate: &str, base: &str) -> bool {
             && candidate.as_bytes().get(base.len()) == Some(&b'/'))
 }
 
-#[inline]
-fn btreemap_has_path_or_prefix<V>(map: &BTreeMap<String, V>, norm_path: &str, prefix: &str) -> bool {
-    if map.contains_key(norm_path) {
-        return true;
-    }
-    map.range::<str, _>((
-        core::ops::Bound::Included(prefix),
-        core::ops::Bound::Unbounded,
-    ))
-    .next()
-    .is_some_and(|(k, _)| k.starts_with(prefix))
-}
-
-#[inline]
-fn btreemap_remove_path_or_prefix<V>(map: &mut BTreeMap<String, V>, norm_path: &str, prefix: &str) {
-    map.remove(norm_path);
-    let to_del: Vec<String> = map
-        .range::<str, _>((
-            core::ops::Bound::Included(prefix),
-            core::ops::Bound::Unbounded,
-        ))
-        .take_while(|(k, _)| k.starts_with(prefix))
-        .map(|(k, _)| k.clone())
-        .collect();
-    for k in to_del {
-        map.remove(&k);
-    }
-}
-
-#[inline]
-fn btreeset_has_path_or_prefix(set: &BTreeSet<String>, norm_path: &str, prefix: &str) -> bool {
-    if set.contains(norm_path) {
-        return true;
-    }
-    set.range::<str, _>((
-        core::ops::Bound::Included(prefix),
-        core::ops::Bound::Unbounded,
-    ))
-    .next()
-    .is_some_and(|k| k.starts_with(prefix))
-}
-
-#[inline]
-fn btreeset_remove_path_or_prefix(set: &mut BTreeSet<String>, norm_path: &str, prefix: &str) {
-    set.remove(norm_path);
-    let to_del: Vec<String> = set
-        .range::<str, _>((
-            core::ops::Bound::Included(prefix),
-            core::ops::Bound::Unbounded,
-        ))
-        .take_while(|k| k.starts_with(prefix))
-        .cloned()
-        .collect();
-    for k in to_del {
-        set.remove(&k);
-    }
-}
-
 pub fn invalidate_cached_hfs_path(norm_path: &str) {
     if norm_path != "/" && !is_cacheable_immutable_hfs_path(norm_path) {
         return;
     }
     if norm_path == "/" {
-        GLOBAL_HFS_SOURCE_CACHE.write().clear();
-        GLOBAL_HFS_STAT_CACHE.write().clear();
-        GLOBAL_HFS_NEGATIVE_CACHE.write().clear();
-        GLOBAL_HFS_RESOLVE_HIT_CACHE.write().clear();
-        GLOBAL_HFS_RESOLVE_MISS_CACHE.write().clear();
+        GLOBAL_HFS_SOURCE_CACHE.clear_all();
+        GLOBAL_HFS_STAT_CACHE.clear_all();
+        GLOBAL_HFS_NEGATIVE_CACHE.clear_all();
+        GLOBAL_HFS_RESOLVE_HIT_CACHE.clear_all();
+        GLOBAL_HFS_RESOLVE_MISS_CACHE.clear_all();
         return;
     }
-    let prefix = alloc::format!("{}/", norm_path);
-    if GLOBAL_HFS_SOURCE_CACHE
-        .read()
-        .values()
-        .any(|sub| btreemap_has_path_or_prefix(sub, norm_path, &prefix))
-    {
-        let mut g = GLOBAL_HFS_SOURCE_CACHE.write();
-        for sub in g.values_mut() {
-            btreemap_remove_path_or_prefix(sub, norm_path, &prefix);
-        }
-    }
-    if GLOBAL_HFS_STAT_CACHE
-        .read()
-        .values()
-        .any(|sub| btreemap_has_path_or_prefix(sub, norm_path, &prefix))
-    {
-        let mut g = GLOBAL_HFS_STAT_CACHE.write();
-        for sub in g.values_mut() {
-            btreemap_remove_path_or_prefix(sub, norm_path, &prefix);
-        }
-    }
-    if GLOBAL_HFS_NEGATIVE_CACHE
-        .read()
-        .values()
-        .any(|sub| btreeset_has_path_or_prefix(sub, norm_path, &prefix))
-    {
-        let mut g = GLOBAL_HFS_NEGATIVE_CACHE.write();
-        for sub in g.values_mut() {
-            btreeset_remove_path_or_prefix(sub, norm_path, &prefix);
-        }
-    }
-    let hit_dirty = GLOBAL_HFS_RESOLVE_HIT_CACHE.read().values().any(|sub| {
-        btreemap_has_path_or_prefix(sub, norm_path, &prefix)
-            || sub.values().any(|v| path_equals_or_is_under(v.as_str(), norm_path))
+    GLOBAL_HFS_SOURCE_CACHE.retain_all(|k, _| !path_equals_or_is_under(k, norm_path));
+    GLOBAL_HFS_STAT_CACHE.retain_all(|k, _| !path_equals_or_is_under(k, norm_path));
+    GLOBAL_HFS_NEGATIVE_CACHE.retain_all(|k, _| !path_equals_or_is_under(k, norm_path));
+    GLOBAL_HFS_RESOLVE_HIT_CACHE.retain_all(|k, v| {
+        !path_equals_or_is_under(k, norm_path) && !path_equals_or_is_under(v.as_str(), norm_path)
     });
-    if hit_dirty {
-        let mut g = GLOBAL_HFS_RESOLVE_HIT_CACHE.write();
-        for sub in g.values_mut() {
-            sub.retain(|k, v| {
-                !path_equals_or_is_under(k.as_str(), norm_path)
-                    && !path_equals_or_is_under(v.as_str(), norm_path)
-            });
-        }
-    }
-    let miss_dirty = GLOBAL_HFS_RESOLVE_MISS_CACHE.read().values().any(|sub| {
-        btreemap_has_path_or_prefix(sub, norm_path, &prefix)
-            || sub.values().any(|v| path_equals_or_is_under(v.as_str(), norm_path))
+    GLOBAL_HFS_RESOLVE_MISS_CACHE.retain_all(|k, v| {
+        !path_equals_or_is_under(k, norm_path) && !path_equals_or_is_under(v.as_str(), norm_path)
     });
-    if miss_dirty {
-        let mut g = GLOBAL_HFS_RESOLVE_MISS_CACHE.write();
-        for sub in g.values_mut() {
-            sub.retain(|k, v| {
-                !path_equals_or_is_under(k.as_str(), norm_path)
-                    && !path_equals_or_is_under(v.as_str(), norm_path)
-            });
-        }
-    }
 }

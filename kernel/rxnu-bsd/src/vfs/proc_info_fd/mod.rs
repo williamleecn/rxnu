@@ -320,6 +320,12 @@ impl RamFs {
         if target_pid == 0 { return Err(Errno::Einval); }
         if target_pid == caller.pid || target_pid == 1 { return Err(Errno::Eperm); }
         let dirty = self.check_cansignal_target(caller, target_pid)?;
+        // XNU `memorystatus_on_terminate`: mark `P_DIRTY_TERMINATED` before signaling so a
+        // currently-dirty daemon is immediately `SIGKILL`ed as soon as it transitions to clean.
+        if let Some(meta) = self.proc_signals.lock().get(&target_pid) {
+            meta.dirty_state
+                .fetch_or(uptrs_dirty_p65::P_DIRTY_TERMINATED_BIT, Ordering::AcqRel);
+        }
         let sig = if (dirty & PROC_DIRTY_TRACKED) != 0 && (dirty & PROC_DIRTY_IS_DIRTY) == 0 {
             crate::signal::SIGKILL
         } else {

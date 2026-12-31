@@ -125,7 +125,10 @@ pub(super) fn dispatch_and_post_process_syscall(
     let is_local_wq = matches!(decoded, XnuSyscall::UnixBsd(SYS_KEVENT_QOS | SYS_KEVENT_ID | SYS_WORKQ_OPEN));
     let is_sig_or_kill = match decoded {
         XnuSyscall::UnixBsd(SYS_KILL | SYS_PTHREAD_KILL | SYS_PTRACE | SYS_TERMINATE_WITH_PAYLOAD) => true,
-        XnuSyscall::UnixBsd(SYS_PROC_INFO) => (frame.arg0_rdi as u32) == 8,
+        XnuSyscall::UnixBsd(SYS_PROC_INFO) => matches!(
+            frame.arg0_rdi as u32,
+            7 | 8 | 0x11 | 0x12 | 0x13 | 0x14
+        ),
         _ => false,
     };
     let is_stream_io = is_fd_write
@@ -370,8 +373,14 @@ pub(super) fn dispatch_and_post_process_syscall(
                         }
                     } else if is_stream_or_sig && is_sig_wait_only {
                         let sig_ready = wait_sig::task_has_sigsuspend_wake(&t.proc, t.tid, raw_num, t.ctx.rdi);
+                        let raw_kill_pid = frame.arg0_rdi as i32;
+                        let pgid_match = raw_kill_pid < -1
+                            && ((-raw_kill_pid) as u32)
+                                == t.proc.pgid.load(Ordering::Acquire);
                         let targeted_non_null_kill = is_sig_or_kill
-                            && (t.proc.pid == (frame.arg0_rdi as u32) || t.proc.pid == (frame.arg1_rsi as u32))
+                            && (t.proc.pid == (frame.arg0_rdi as u32)
+                                || t.proc.pid == (frame.arg1_rsi as u32)
+                                || pgid_match)
                             && !matches!(decoded, XnuSyscall::UnixBsd(SYS_KILL) if frame.arg1_rsi == 0);
                         if t.io_wait_deadline_ns.is_some() && (sig_ready || targeted_non_null_kill) {
                             t.state = SchedProcState::Ready;

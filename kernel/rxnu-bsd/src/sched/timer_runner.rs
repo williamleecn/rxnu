@@ -272,7 +272,11 @@ fn preempt_page_fault_bridge(fault_va: u64, error_code: u64, cr3_phys: u64) -> b
     let Some(proc) = proc_opt else {
         return false;
     };
-    let ok = proc.task.vm.lock().handle_page_fault(fault_va, error_code);
+    let ok = rxnu_mach::vm::TaskVmSpace::handle_page_fault_unlocked(
+        &proc.task.vm,
+        fault_va,
+        error_code,
+    );
     ok
 }
 
