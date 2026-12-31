@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use rxnu_hal::io::ScanlineDiffDigest;
 
 pub const DIRTY_BAND_SHIFT: u32 = 6; // 64 scanlines per band
-pub const DIRTY_BAND_COUNT: usize = 32; // covers up to 2048px vertical resolution
+pub const DIRTY_BAND_COUNT: usize = 40; // covers up to 2560px vertical resolution (incl. 2880x1800 & 4K UHD 2160p)
 
 pub const DIRTY_TILE_WIDTH_PX: u32 = 64;
 pub const DIRTY_TILES_PER_ROW: usize = 32;

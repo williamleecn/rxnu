@@ -42,7 +42,11 @@ impl VirtioFramebufferBackend {
         let dirty_rects = if !has_live_frames {
             vec![(0u32, 0u32, eff_w, eff_h)]
         } else {
-            let page_cnt = phys_addrs.len();
+            let stride_usize = stride as usize;
+            let active_bytes = (eff_h as usize).saturating_mul(stride_usize);
+            // Scan only the active resolution's pages (skipping unused tail pages of a larger
+            // reusable primary VRAM pool when running at a lower mode).
+            let page_cnt = active_bytes.div_ceil(PAGE_SIZE).min(phys_addrs.len());
             let mut shadow = match taken_shadow {
                 Some(s)
                     if s.surface_id == scanout_sid
@@ -58,12 +62,12 @@ impl VirtioFramebufferBackend {
                 },
             };
 
-            let rects = if shadow.words.len() != page_cnt {
+            let mut rects = if shadow.words.len() != page_cnt {
                 shadow.page_ios.clear();
                 shadow.page_ios.reserve(page_cnt);
                 shadow.words.clear();
                 shadow.words.resize(page_cnt, [0u64; 512]);
-                for (p_idx, &pa) in phys_addrs.iter().enumerate() {
+                for (p_idx, &pa) in phys_addrs[..page_cnt].iter().enumerate() {
                     let io =
                         IoMem::from_phys_range(pa, PAGE_SIZE).map_err(|_| KernReturn::Failure)?;
                     io.copy_ram_page_u64(&mut shadow.words[p_idx])
@@ -72,8 +76,6 @@ impl VirtioFramebufferBackend {
                 }
                 vec![(0u32, 0u32, eff_w, eff_h)]
             } else {
-                let stride_usize = stride as usize;
-                let active_bytes = (eff_h as usize).saturating_mul(stride_usize);
                 let mut acc = DirtyBandAccumulator::new();
                 for (p_idx, io) in shadow.page_ios.iter().enumerate() {
                     let page_base = p_idx * PAGE_SIZE;
@@ -91,6 +93,9 @@ impl VirtioFramebufferBackend {
                 }
                 acc.into_merged_rects()
             };
+            if rects.len() > 4 {
+                crate::coalesce_damage_rects_cap(&mut rects, 4);
+            }
 
             let mut g = self.inner.lock();
             if g.scanout_surface_id == scanout_sid {
@@ -100,8 +105,14 @@ impl VirtioFramebufferBackend {
         };
 
         if dirty_rects.is_empty() {
+            let _ = self.consecutive_clean_ticks.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |c| Some(c.saturating_add(1)),
+            );
             return Ok(false);
         }
+        self.consecutive_clean_ticks.store(0, Ordering::Release);
         {
             let mut g = self.inner.lock();
             g.damage_presents = g.damage_presents.saturating_add(1);

@@ -75,4 +75,21 @@ pub(super) fn probe_display_and_edid(hw_state: &mut VirtioGpuHwState, edid_negot
                 }
             }
         }
+        if !hw_state
+            .parsed_edid
+            .supports_mode(hw_state.display_width, hw_state.display_height)
+            && (640..=4096).contains(&hw_state.display_width)
+            && (400..=2400).contains(&hw_state.display_height)
+        {
+            hw_state.parsed_edid.modes.push(crate::edid::DisplayMode {
+                width: hw_state.display_width,
+                height: hw_state.display_height,
+                refresh_hz: 60,
+                preferred: true,
+            });
+            hw_state
+                .parsed_edid
+                .modes
+                .sort_by_key(|m| (m.width, m.height));
+        }
 }

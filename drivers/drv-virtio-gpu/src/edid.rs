@@ -230,8 +230,19 @@ pub fn parse_vesa_edid(raw: &[u8]) -> Result<ParsedVesaEdid, KernReturn> {
         }
     }
 
-    // Ensure standard VirtIO-GPU 2D arbitrary-scanout VESA modes are always present in the catalog
-    for &(w, h) in &[(1024, 768), (1280, 720), (1280, 800), (1440, 900), (1920, 1080)] {
+    // Ensure standard VirtIO-GPU 2D arbitrary-scanout VESA & Retina 2x modes are always present
+    for &(w, h) in &[
+        (1024, 768),
+        (1280, 720),
+        (1280, 800),
+        (1440, 900),
+        (1680, 1050),
+        (1920, 1080),
+        (1920, 1200),
+        (2560, 1440),
+        (2560, 1600),
+        (2880, 1800),
+    ] {
         push_unique_mode(&mut modes, w, h, 60, false);
     }
 
@@ -318,6 +329,133 @@ pub fn synthesize_vesa_edid_128(pref_width: u32, pref_height: u32) -> [u8; VESA_
     let name = b"RXNU Display\n";
     b[77..77 + name.len()].copy_from_slice(name);
 
+    let sum127 = b[0..127].iter().fold(0u8, |acc, &x| acc.wrapping_add(x));
+    b[127] = 0u8.wrapping_sub(sum127);
+    b
+}
+
+fn encode_dtd_18_exact(dst: &mut [u8], width: u32, height: u32, w_mm: u16, h_mm: u16) {
+    let w = width.clamp(640, 4095);
+    let h = height.clamp(400, 4095);
+    let h_blank = 160u32;
+    let v_blank = 45u32;
+    let h_sync_off = 48u32;
+    let h_sync_pw = 32u32;
+    let v_sync_off = 3u32;
+    let v_sync_pw = 6u32;
+    let pclk_10khz =
+        (((w as u64 + h_blank as u64) * (h as u64 + v_blank as u64) * 60) / 10_000)
+            .clamp(2500, 65535) as u16;
+    dst.fill(0);
+    dst[0..2].copy_from_slice(&pclk_10khz.to_le_bytes());
+    dst[2] = (w & 0xFF) as u8;
+    dst[3] = (h_blank & 0xFF) as u8;
+    dst[4] = ((((w >> 8) & 0x0F) as u8) << 4) | (((h_blank >> 8) & 0x0F) as u8);
+    dst[5] = (h & 0xFF) as u8;
+    dst[6] = (v_blank & 0xFF) as u8;
+    dst[7] = ((((h >> 8) & 0x0F) as u8) << 4) | (((v_blank >> 8) & 0x0F) as u8);
+    dst[8] = (h_sync_off & 0xFF) as u8;
+    dst[9] = (h_sync_pw & 0xFF) as u8;
+    dst[10] = (((v_sync_off & 0x0F) as u8) << 4) | ((v_sync_pw & 0x0F) as u8);
+    dst[11] = ((((h_sync_off >> 8) & 0x03) as u8) << 6)
+        | ((((h_sync_pw >> 8) & 0x03) as u8) << 4)
+        | ((((v_sync_off >> 4) & 0x03) as u8) << 2)
+        | (((v_sync_pw >> 4) & 0x03) as u8);
+    dst[12] = (w_mm & 0xFF) as u8;
+    dst[13] = (h_mm & 0xFF) as u8;
+    dst[14] = ((((w_mm >> 8) & 0x0F) as u8) << 4) | (((h_mm >> 8) & 0x0F) as u8);
+    dst[17] = 0x1E; // Digital separate +H/+V sync, non-interlaced
+}
+
+/// Builds a clean 128-byte computer-monitor VESA EDID 1.4 block (`extension_count = 0`, stripping
+/// QEMU's CEA-861 TV extension block that causes macOS `CoreDisplay` to set `IOFBtv = Yes`) while
+/// preserving vendor/product/monitor name and advertising standard VESA + Retina 2x timings.
+pub fn build_clean_monitor_edid_128(
+    base_edid: &[u8],
+    pref_width: u32,
+    pref_height: u32,
+) -> [u8; VESA_EDID_BASE_BLOCK_LEN] {
+    let mut b = synthesize_vesa_edid_128(pref_width, pref_height);
+    let mut monitor_name = alloc::string::String::from("QEMU Monitor");
+    if base_edid.len() >= VESA_EDID_BASE_BLOCK_LEN && base_edid[0..8] == VESA_EDID_MAGIC {
+        // Preserve manufacturer, product, serial, year/week, and chromaticity coordinates
+        b[8..18].copy_from_slice(&base_edid[8..18]);
+        b[25..35].copy_from_slice(&base_edid[25..35]);
+        if let Ok(parsed) = parse_vesa_edid(base_edid) {
+            if !parsed.monitor_name.is_empty() {
+                monitor_name = parsed.monitor_name;
+            }
+        }
+    }
+    b[18] = 1;
+    b[19] = 4; // EDID 1.4
+    b[20] = 0xA5; // Digital 8-bit DisplayPort
+    let w_cm: u8 = 34;
+    let h_cm: u8 = 21;
+    b[21] = w_cm;
+    b[22] = h_cm;
+    b[23] = 120; // gamma 2.20
+    b[24] = 0x06; // sRGB + Preferred Timing Mode (no non-continuous TV flags)
+    b[35] = (1 << 5) | (1 << 0); // 640x480@60, 800x600@60
+    b[36] = (1 << 3) | (1 << 0); // 1024x768@60, 1280x1024@75
+    b[37] = 0x00;
+
+    // 8 VESA Standard Timings covering 16:10, 16:9, and 4:3 desktop modes @ 60 Hz
+    let std_timings: [(u8, u8); 8] = [
+        (129, 0x00), // 1280x800@60 (16:10)
+        (149, 0x00), // 1440x900@60 (16:10)
+        (179, 0x00), // 1680x1050@60 (16:10)
+        (209, 0xC0), // 1920x1080@60 (16:9)
+        (209, 0x00), // 1920x1200@60 (16:10)
+        (129, 0xC0), // 1280x720@60 (16:9)
+        (169, 0x40), // 1600x1200@60 (4:3)
+        (129, 0x80), // 1280x1024@60 (5:4)
+    ];
+    for (idx, &(t0, t1)) in std_timings.iter().enumerate() {
+        b[38 + idx * 2] = t0;
+        b[38 + idx * 2 + 1] = t1;
+    }
+
+    let w_mm = (w_cm as u16) * 10;
+    let h_mm = (h_cm as u16) * 10;
+    // Descriptor 0 ([54..72]): Preferred Detailed Timing (exact match for DisplayModeDesc)
+    encode_dtd_18_exact(&mut b[54..72], pref_width, pref_height, w_mm, h_mm);
+    // Descriptor 1 ([72..90]): Secondary high-res Retina/16:10 Detailed Timing
+    let (sec_w, sec_h) = if pref_width == 2560 && pref_height == 1600 {
+        (1920, 1200)
+    } else {
+        (2560, 1600)
+    };
+    encode_dtd_18_exact(&mut b[72..90], sec_w, sec_h, w_mm, h_mm);
+
+    // Descriptor 2 ([90..108]): Monitor Range Limits (0xFD: 50-125 Hz, 30-160 kHz, 2550 MHz)
+    b[90..108].fill(0);
+    b[93] = 0xFD;
+    b[95] = 50;
+    b[96] = 125;
+    b[97] = 30;
+    b[98] = 160;
+    b[99] = 255; // 255 * 10 MHz = 2550 MHz max pixel clock
+    b[101] = 0x0A;
+    b[102..108].fill(0x20);
+
+    // Descriptor 3 ([108..126]): Monitor Name (0xFC)
+    b[108..126].fill(0);
+    b[111] = VESA_DESC_TAG_MONITOR_NAME;
+    let name_bytes = monitor_name.as_bytes();
+    let copy_len = name_bytes.len().min(12);
+    for i in 0..13 {
+        b[113 + i] = if i < copy_len {
+            let ch = name_bytes[i];
+            if (0x20..=0x7E).contains(&ch) { ch } else { b' ' }
+        } else if i == copy_len {
+            b'\n'
+        } else {
+            b' '
+        };
+    }
+
+    b[126] = 0; // Zero extension blocks (no CEA-861 TV block)
     let sum127 = b[0..127].iter().fold(0u8, |acc, &x| acc.wrapping_add(x));
     b[127] = 0u8.wrapping_sub(sum127);
     b

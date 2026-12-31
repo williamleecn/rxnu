@@ -241,7 +241,7 @@ impl SimulatedVirtioGpuRings {
             vtd_domain: VtdDomain::new(VIRTIO_GPU_VTD_DOMAIN_ID, 4)
                 .map_err(|_| KernReturn::Failure)?,
             use_vtd_iova: false,
-            queue_size: 16,
+            queue_size: 64,
             avail_idx: 0,
             last_used_idx: 0,
             controlq_commands: 0,

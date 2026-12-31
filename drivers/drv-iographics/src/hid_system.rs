@@ -66,9 +66,13 @@ impl IoHidSystemService {
     pub fn set_cursor_bounds(&self, bounds: IoGBounds) {
         let mut st = self.core.state.lock();
         st.adopt_ring3_head();
-        st.bounds = bounds;
+        st.apply_bounds(bounds);
         st.clamp_cursor();
         st.sync_header();
+    }
+
+    pub fn cursor_bounds(&self) -> IoGBounds {
+        self.core.state.lock().bounds
     }
 
     pub fn set_abs_range(&self, max_x: i32, max_y: i32) {

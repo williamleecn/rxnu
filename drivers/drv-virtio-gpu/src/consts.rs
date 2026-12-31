@@ -8,17 +8,18 @@ pub const VIRTIO_GPU_DEVICE_ID: u16 = 0x1050;
 // Intel VT-d IOMMU Domain & Non-Identity IOVA Windows for `virtio-gpu-pci`
 pub const VIRTIO_GPU_VTD_DOMAIN_ID: u16 = 7;
 pub const VIRTIO_GPU_IOVA_BASE: u64 = 0x0000_0000_D070_0000;
-pub const VIRTIO_GPU_CURSOR_IOVA_BASE: u64 = 0x0000_0000_D071_0000;
+pub const VIRTIO_GPU_CURSOR_IOVA_BASE: u64 = 0x0000_0000_D078_0000;
 pub const VIRTIO_GPU_SURFACE_IOVA_BASE: u64 = 0x0000_0000_D080_0000;
 
 pub const VIRTIO_GPU_CONTROLQ_INDEX: u16 = 0;
 pub const VIRTIO_GPU_CURSORQ_INDEX: u16 = 1;
 pub const VIRTIO_GPU_CONTROLQ_SIZE: u16 = 8;
 pub const VIRTIO_GPU_CURSORQ_SIZE: u16 = 8;
-/// Additional 4 KiB command buffer pages chained after the primary `controlq` page (`1 + 11 = 12`
-/// pages = `48 KiB`, fitting in `VIRTIO_GPU_IOVA_BASE + 0x3000..0xE000` and carrying up to `3,070`
-/// fragmented SG backing entries for full-HD scanout surfaces when `iommu_platform=off`).
-pub const VIRTIO_GPU_EXTRA_CMD_PAGES: usize = 11;
+/// Additional 4 KiB command buffer pages chained after the primary `controlq` page (`1 + 31 = 32`
+/// pages = `128 KiB`, fitting in `VIRTIO_GPU_IOVA_BASE + 0x3000..0x22000` well below
+/// `VIRTIO_GPU_CURSOR_IOVA_BASE` and carrying up to `8,190` fragmented SG backing entries for
+/// 2.5K/Retina/4K UHD (`3840x2160x32bpp = 32 MiB`) scanout surfaces when `iommu_platform=off`).
+pub const VIRTIO_GPU_EXTRA_CMD_PAGES: usize = 31;
 
 // VirtIO 1.0 Modern Device Status & Feature Bits
 pub const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;

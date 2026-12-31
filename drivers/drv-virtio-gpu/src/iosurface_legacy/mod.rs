@@ -29,11 +29,12 @@ pub(super) struct IoSurfaceEntry {
     pub(super) seed: AtomicU32,
     pub(super) phys_addrs: Vec<u64>,
     pub(super) has_live_frames: bool,
-    pub(super) _owned_frames: Vec<PhysFrame>,
+    pub(super) _owned_frames: Arc<Vec<PhysFrame>>,
 }
 
 pub(super) struct IoSurfaceRootInner {
     next_id: AtomicU32,
+    pub(super) primary_scanout_id: AtomicU32,
     pub(super) surfaces: IrqSpinLock<BTreeMap<u32, Arc<IoSurfaceEntry>>>,
     pub(super) bound_gpu: IrqSpinLock<Option<Arc<VirtioGpuController>>>,
     active_mode: IrqSpinLock<(u32, u32)>,
@@ -58,6 +59,7 @@ impl IoSurfaceRootService {
         Self {
             inner: Arc::new(IoSurfaceRootInner {
                 next_id: AtomicU32::new(1),
+                primary_scanout_id: AtomicU32::new(0),
                 surfaces: IrqSpinLock::new(BTreeMap::new()),
                 bound_gpu: IrqSpinLock::new(None),
                 active_mode: IrqSpinLock::new((1280, 800)),
@@ -65,6 +67,12 @@ impl IoSurfaceRootService {
                 mode_surface_pair: IrqSpinLock::new(None),
             }),
         }
+    }
+
+    pub fn primary_scanout_surface_id(&self) -> u32 {
+        self.inner
+            .primary_scanout_id
+            .load(core::sync::atomic::Ordering::Acquire)
     }
 
     pub fn bind_virtio_gpu(&self, gpu: Arc<VirtioGpuController>) {
@@ -161,6 +169,73 @@ impl IoSurfaceRootService {
                         .map_err(|_| KernReturn::Failure)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Renders the centered anti-aliased Apple boot logo and rounded progress bar directly
+    /// onto `surface_id`'s Write-Back RAM pages and flushes it to VirtIO-GPU scanout `0`.
+    pub fn render_boot_splash_on_surface(
+        &self,
+        surface_id: u32,
+        progress_pct: u8,
+        clear_screen: bool,
+    ) -> Result<(), KernReturn> {
+        let ent = self
+            .inner
+            .surfaces
+            .lock()
+            .get(&surface_id)
+            .cloned()
+            .ok_or(KernReturn::IoNotFound)?;
+        if !ent.has_live_frames || ent.width == 0 || ent.height == 0 {
+            return Ok(());
+        }
+        let active_bytes = (ent.stride as usize).saturating_mul(ent.height as usize);
+        let active_pages = active_bytes
+            .div_ceil(PAGE_SIZE)
+            .min(ent.phys_addrs.len());
+        if clear_screen {
+            for &pa in &ent.phys_addrs[..active_pages] {
+                let io = IoMem::from_phys_range(pa, PAGE_SIZE).map_err(|_| KernReturn::Failure)?;
+                for off in (0..PAGE_SIZE).step_by(8) {
+                    io.write_u64(off, 0).map_err(|_| KernReturn::Failure)?;
+                }
+            }
+        }
+        let fb_info = rxnu_hal::boot_proto::FramebufferInfo {
+            phys_addr: ent.phys_addrs.first().copied().unwrap_or(0),
+            size_bytes: active_bytes as u64,
+            width: ent.width,
+            height: ent.height,
+            pixels_per_scanline: ent.stride / 4,
+            format: rxnu_hal::boot_proto::PixelFormat::Bgrx8888,
+        };
+        let stride_bytes = ent.stride as usize;
+        let mut cached_page: Option<(usize, IoMem)> = None;
+        let mut put = |x: usize, y: usize, px: u32| {
+            let byte_off = y * stride_bytes + x * 4;
+            let page_idx = byte_off / PAGE_SIZE;
+            let in_page = byte_off % PAGE_SIZE;
+            if cached_page.as_ref().map(|(idx, _)| *idx) != Some(page_idx) {
+                if let Some(&pa) = ent.phys_addrs.get(page_idx) {
+                    if let Ok(io) = IoMem::from_phys_range(pa, PAGE_SIZE) {
+                        cached_page = Some((page_idx, io));
+                    } else {
+                        cached_page = None;
+                    }
+                } else {
+                    cached_page = None;
+                }
+            }
+            if let Some((_, ref io)) = cached_page {
+                let _ = io.write_u32(in_page, px);
+            }
+        };
+        rxnu_hal::boot_proto::draw_boot_logo(&fb_info, &mut put);
+        rxnu_hal::boot_proto::draw_boot_progress_bar(&fb_info, progress_pct, &mut put);
+        if self.inner.bound_gpu.lock().is_some() {
+            let _ = self.present_surface_to_scanout(surface_id)?;
         }
         Ok(())
     }

@@ -28,10 +28,13 @@ use rxnu_hal::sync::{IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
 
 const VIRTIO_RING_POLL_SPINS: usize = if cfg!(all(target_arch = "x86_64", target_os = "none")) {
-    400_000
+    20_000_000
 } else {
     50_000_000
 };
+
+static CTRL_ERR_LOG_COUNT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 
 pub(crate) struct VirtioGpuHwState {
     pub(crate) notify_bar_mmio: Revocable<IoMem>,
@@ -253,6 +256,11 @@ impl VirtioGpuController {
             .write_u16(resp_desc_off + 14, 0)
             .map_err(|_| KernReturn::Failure)?;
 
+        // Resync `last_used_idx` with the hardware ring before ringing the doorbell so any prior
+        // timed-out completion cannot desynchronize subsequent responses.
+        if let Ok(cur_used) = st.ctrl_ring_io.read_u16(0x802) {
+            st.last_used_idx = cur_used;
+        }
         let slot = (st.avail_idx % qsz) as usize;
         st.ctrl_ring_io
             .write_u16(0x404 + slot * 2, 0)
@@ -298,9 +306,38 @@ impl VirtioGpuController {
         st: &mut VirtioGpuHwState,
         cmd_bytes: &[u8],
     ) -> Result<(), KernReturn> {
-        let resp = Self::submit_controlq_locked(st, cmd_bytes, VirtioGpuCtrlHdr::SIZE)?;
+        let cmd_type = if cmd_bytes.len() >= 4 {
+            u32::from_le_bytes([cmd_bytes[0], cmd_bytes[1], cmd_bytes[2], cmd_bytes[3]])
+        } else {
+            0
+        };
+        let resp = match Self::submit_controlq_locked(st, cmd_bytes, VirtioGpuCtrlHdr::SIZE) {
+            Ok(r) => r,
+            Err(err) => {
+                if CTRL_ERR_LOG_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    rxnu_hal::kprintln!(
+                        "[virtio-gpu] controlq submit err={:?} cmd=0x{:x} len={} qsz={} avail={} used={}",
+                        err,
+                        cmd_type,
+                        cmd_bytes.len(),
+                        st.queue_size,
+                        st.avail_idx,
+                        st.last_used_idx
+                    );
+                }
+                return Err(err);
+            }
+        };
         let hdr = VirtioGpuCtrlHdr::decode(&resp)?;
         if hdr.cmd_type != VIRTIO_GPU_RESP_OK_NODATA {
+            if CTRL_ERR_LOG_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                rxnu_hal::kprintln!(
+                    "[virtio-gpu] controlq non-OK resp=0x{:x} for cmd=0x{:x} len={}",
+                    hdr.cmd_type,
+                    cmd_type,
+                    cmd_bytes.len()
+                );
+            }
             return Err(KernReturn::Failure);
         }
         Ok(())
@@ -322,10 +359,16 @@ impl VirtioGpuController {
             st.registered_resources.remove(&resource_id);
         }
 
-        let slot_window = ((resource_id as u64 - 1) & 0x1F) * 0x0100_0000;
+        let active_bytes = (pitch_pixels as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        let active_pages = active_bytes.div_ceil(PAGE_SIZE).max(1).min(phys_pages.len());
+        let backing_pages = &phys_pages[..active_pages];
+
+        let slot_window = ((resource_id as u64 - 1) & 0x1F) * 0x0200_0000;
         let base_iova = VIRTIO_GPU_SURFACE_IOVA_BASE + slot_window;
         if cfg!(all(target_arch = "x86_64", target_os = "none")) || st.use_vtd_iova {
-            for (idx, &pa) in phys_pages.iter().enumerate() {
+            for (idx, &pa) in backing_pages.iter().enumerate() {
                 let page_iova = base_iova + (idx as u64) * (PAGE_SIZE as u64);
                 st.vtd_domain
                     .map_iova_4k(page_iova, pa & !0xFFFu64, true, false)
@@ -334,17 +377,17 @@ impl VirtioGpuController {
         }
 
         let sg_entries: Vec<(u64, u32)> = if st.use_vtd_iova {
-            if phys_pages.len() <= 240 {
-                phys_pages
+            if backing_pages.len() <= 240 {
+                backing_pages
                     .iter()
                     .enumerate()
                     .map(|(i, _)| (base_iova + (i as u64) * (PAGE_SIZE as u64), PAGE_SIZE as u32))
                     .collect()
             } else {
-                vec![(base_iova, (phys_pages.len() * PAGE_SIZE) as u32)]
+                vec![(base_iova, (backing_pages.len() * PAGE_SIZE) as u32)]
             }
         } else {
-            coalesce_sg_page_runs(phys_pages, PAGE_SIZE as u32)
+            coalesce_sg_page_runs(backing_pages, PAGE_SIZE as u32)
         };
 
         let create_cmd = encode_resource_create_2d(
@@ -356,7 +399,13 @@ impl VirtioGpuController {
         Self::submit_expect_ok_nodata_locked(st, &create_cmd)?;
 
         let attach_cmd = encode_resource_attach_backing(resource_id, &sg_entries);
-        Self::submit_expect_ok_nodata_locked(st, &attach_cmd)?;
+        if let Err(err) = Self::submit_expect_ok_nodata_locked(st, &attach_cmd) {
+            // Never leave an unattached resource_id alive in QEMU or every subsequent retry fails
+            // with VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID.
+            let unref_cmd = encode_resource_unref(resource_id);
+            let _ = Self::submit_expect_ok_nodata_locked(st, &unref_cmd);
+            return Err(err);
+        }
         st.registered_resources
             .insert(resource_id, (pitch_pixels, height));
         Ok(())

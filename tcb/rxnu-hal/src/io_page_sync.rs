@@ -173,19 +173,27 @@ impl IoMem {
             return Err(HalError::InvalidArgument);
         }
         let src = unsafe { core::slice::from_raw_parts(self.base_vaddr as *const u64, 512) };
-        let mut any_diff = 0u64;
+        let mut first_dirty: usize = 512;
         let mut i = 0usize;
         while i < 512 {
-            any_diff |= (src[i] ^ shadow[i])
+            let diff = (src[i] ^ shadow[i])
                 | (src[i + 1] ^ shadow[i + 1])
                 | (src[i + 2] ^ shadow[i + 2])
-                | (src[i + 3] ^ shadow[i + 3]);
-            i += 4;
+                | (src[i + 3] ^ shadow[i + 3])
+                | (src[i + 4] ^ shadow[i + 4])
+                | (src[i + 5] ^ shadow[i + 5])
+                | (src[i + 6] ^ shadow[i + 6])
+                | (src[i + 7] ^ shadow[i + 7]);
+            if diff != 0 {
+                first_dirty = i;
+                break;
+            }
+            i += 8;
         }
-        if any_diff == 0 {
+        if first_dirty == 512 {
             return Ok(false);
         }
-        for idx in 0..512 {
+        for idx in first_dirty..512 {
             let cur = src[idx];
             if cur != shadow[idx] {
                 shadow[idx] = cur;

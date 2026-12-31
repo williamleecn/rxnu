@@ -70,15 +70,27 @@ impl FramebufferBackend for VirtioFramebufferBackend {
             )
         };
         let next_sid = if need_new_surface {
-            let (id, _, _, _) = self.iosurface_svc.create_surface(
-                target.width,
-                target.height,
-                4,
-                IOSURFACE_PIXEL_FORMAT_BGRA,
-            )?;
-            self.iosurface_svc
-                .commit_primary_scanout_mode(id, target.width, target.height)?;
-            Some(id)
+            if self.software_compositor_only
+                && cur_sid != 0
+                && self
+                    .iosurface_svc
+                    .reconfigure_surface_geometry(cur_sid, target.width, target.height)
+                    .is_ok()
+            {
+                self.iosurface_svc
+                    .commit_primary_scanout_mode(cur_sid, target.width, target.height)?;
+                Some(cur_sid)
+            } else {
+                let (id, _, _, _) = self.iosurface_svc.create_surface(
+                    target.width,
+                    target.height,
+                    4,
+                    IOSURFACE_PIXEL_FORMAT_BGRA,
+                )?;
+                self.iosurface_svc
+                    .commit_primary_scanout_mode(id, target.width, target.height)?;
+                Some(id)
+            }
         } else {
             // Mode matches current scanout dimensions: preserve mapped VRAM surface without
             // allocating throwaway surfaces or overwriting scanout 0 with scratch pixels.
@@ -98,6 +110,7 @@ impl FramebufferBackend for VirtioFramebufferBackend {
             g.shadow_vram = None;
             g.last_dirty_rect = None;
         }
+        self.consecutive_clean_ticks.store(0, Ordering::Release);
         let max_x = target.width.saturating_sub(1) as i32;
         let max_y = target.height.saturating_sub(1) as i32;
         g.cursor_x = g.cursor_x.clamp(0, max_x);
@@ -129,11 +142,12 @@ impl FramebufferBackend for VirtioFramebufferBackend {
     }
 
     fn edid_bytes(&self) -> Option<Vec<u8>> {
-        let mut raw = self.iosurface_svc.edid_info().0;
-        if self.software_compositor_only && raw.len() >= 128 {
-            let blocks = (1 + raw[126] as usize).clamp(1, 2);
-            let trimmed_len = (blocks * 128).min(raw.len());
-            raw.truncate(trimmed_len);
+        let raw = self.iosurface_svc.edid_info().0;
+        if self.software_compositor_only {
+            let (w, h) = self.inner.lock().scanout_dims;
+            return Some(
+                crate::edid::build_clean_monitor_edid_128(&raw, w.max(640), h.max(400)).to_vec(),
+            );
         }
         Some(raw)
     }
@@ -273,9 +287,25 @@ impl FramebufferBackend for VirtioFramebufferBackend {
     }
 
     fn on_vblank_tick(&self) {
-        let _ = self.vbl_tick_seq.fetch_add(1, Ordering::Relaxed);
-        // Full 60 Hz (`16.67 ms`) multi-band dirty-rect scanout flush: 64-bit u64 diff skips
-        // static frames in ~0.3ms with 0 VMExits and flushes disjoint cursor rects in ~0.1ms.
+        let tick = self.vbl_tick_seq.fetch_add(1, Ordering::Relaxed);
+        let act_seq = drv_iographics::display_activity_seq();
+        if act_seq != self.last_seen_activity_seq.swap(act_seq, Ordering::AcqRel) {
+            self.consecutive_clean_ticks.store(0, Ordering::Release);
+        }
+        let clean = self.consecutive_clean_ticks.load(Ordering::Acquire);
+        // Idle-adaptive scan stride: full 60 Hz during active animation/input (< 0.5s clean),
+        // dropping to 20 Hz (0.5s..2s static) and 10 Hz (> 2s static) to keep 2.5K/Retina idle
+        // CPU near zero while waking immediately on the next HID/cursor/damage activity.
+        let stride = if clean < 30 {
+            1u64
+        } else if clean < 120 {
+            3u64
+        } else {
+            6u64
+        };
+        if stride > 1 && (tick % stride) != 0 {
+            return;
+        }
         let _ = self.flush_software_vram_to_scanout();
     }
 

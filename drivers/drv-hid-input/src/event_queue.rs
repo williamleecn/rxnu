@@ -112,12 +112,26 @@ impl HidEventQueue {
         self.hid_system.lock().clone()
     }
 
-    pub fn configure_screen_bounds(&self, width: u32, height: u32) {
+    pub fn set_screen_bounds_only(&self, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
         self.screen_w.store(w, Ordering::Release);
         self.screen_h.store(h, Ordering::Release);
-        if let Some(svc) = self.hid_system.lock().clone() {
+    }
+
+    pub fn screen_bounds(&self) -> (u32, u32) {
+        (
+            self.screen_w.load(Ordering::Acquire),
+            self.screen_h.load(Ordering::Acquire),
+        )
+    }
+
+    pub fn configure_screen_bounds(&self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.set_screen_bounds_only(w, h);
+        let svc = self.hid_system.lock().clone();
+        if let Some(svc) = svc {
             svc.set_cursor_bounds(IoGBounds {
                 minx: 0,
                 maxx: w.min(i16::MAX as u32) as i16,
@@ -134,7 +148,8 @@ impl HidEventQueue {
         if max_y > 0 {
             self.abs_max_y.store(max_y, Ordering::Release);
         }
-        if let Some(svc) = self.hid_system.lock().clone() {
+        let svc = self.hid_system.lock().clone();
+        if let Some(svc) = svc {
             let cur_x = self.abs_max_x.load(Ordering::Acquire).min(i32::MAX as u32) as i32;
             let cur_y = self.abs_max_y.load(Ordering::Acquire).min(i32::MAX as u32) as i32;
             svc.set_abs_range(cur_x, cur_y);
@@ -206,7 +221,8 @@ impl HidEventQueue {
             }
         }
 
-        if let Some(svc) = self.hid_system.lock().clone() {
+        let svc = self.hid_system.lock().clone();
+        if let Some(svc) = svc {
             svc.post_evdev_event(ev_type, code, value, ts);
         }
 
@@ -262,7 +278,8 @@ impl HidEventQueue {
                 }
             }
         }
-        if let Some(svc) = self.hid_system.lock().clone() {
+        let svc = self.hid_system.lock().clone();
+        if let Some(svc) = svc {
             svc.post_evdev_abs_xy(abs_x, abs_y, ts);
         }
         let (px, py) = self.pointer_position();
@@ -274,7 +291,8 @@ impl HidEventQueue {
     /// Flushes any deferred coalesced pointer-motion wakeup in `IOHIDSystem` once its pacing
     /// window elapses so resting pointer coordinates at the end of a sweep are never stuck.
     pub fn flush_deferred_hid_notify(&self) -> bool {
-        if let Some(svc) = self.hid_system.lock().clone() {
+        let svc = self.hid_system.lock().clone();
+        if let Some(svc) = svc {
             return svc.flush_deferred_move_notify(monotonic_ns());
         }
         false

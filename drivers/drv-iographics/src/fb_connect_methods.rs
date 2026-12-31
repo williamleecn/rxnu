@@ -101,6 +101,11 @@ impl IoFramebufferUserClient {
         if let Some(ref mut buf) = st.shmem {
             StdFbShmemLayout::set_screen_bounds(buf, new_bounds);
         }
+        drop(st);
+        // Do NOT overwrite `IOHIDSystem` logical bounds with physical framebuffer pixels here:
+        // in Retina HiDPI 2x mode (`2560x1600` physical / `1280x800` logical), WindowServer
+        // updates logical screen bounds via `extSetBounds` and `IOHIDUserClient`.
+        crate::framebuffer::notify_display_activity();
         Ok(())
     }
 
@@ -120,6 +125,27 @@ impl IoFramebufferUserClient {
         if let Some(ref mut buf) = st.shmem {
             StdFbShmemLayout::set_screen_bounds(buf, primary);
         }
+        drop(st);
+        let pw = primary.maxx.saturating_sub(primary.minx);
+        let ph = primary.maxy.saturating_sub(primary.miny);
+        // When macOS WindowServer passes two IOGBounds rects (`[physical, logical]` in Retina
+        // HiDPI 2.0x mode), sync `IOHIDSystem` to the logical rect so pointer events land in
+        // logical point space (`1280x800`) rather than raw physical pixels (`2560x1600`).
+        let (eff_w, eff_h) = if let Some(sec) = secondary {
+            let sw = sec.maxx.saturating_sub(sec.minx);
+            let sh = sec.maxy.saturating_sub(sec.miny);
+            if sw > 0 && sh > 0 && (sw < pw || sh < ph) {
+                (sw, sh)
+            } else {
+                (pw, ph)
+            }
+        } else {
+            (pw, ph)
+        };
+        if eff_w > 0 && eff_h > 0 {
+            crate::framebuffer::notify_display_bounds_changed(eff_w as u32, eff_h as u32);
+        }
+        crate::framebuffer::notify_display_activity();
         Ok(())
     }
 
@@ -308,6 +334,7 @@ impl IoFramebufferUserClient {
         if visible && need_sync {
             let _ = self.sync_cursor_frame_from_shmem(frame, !hw && !explicit_new);
         }
+        crate::framebuffer::notify_display_activity();
         self.core.backend.set_cursor_state(x, y, visible, frame)
     }
 }

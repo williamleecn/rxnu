@@ -44,6 +44,7 @@ pub(super) struct HidState {
     pub(super) cursor_x: i32,
     pub(super) cursor_y: i32,
     pub(super) bounds: IoGBounds,
+    pub(super) last_ring3_work_bounds: Option<IoGBounds>,
     pub(super) abs_max_x: i32,
     pub(super) abs_max_y: i32,
     pub(super) total_enqueued: u64,
@@ -103,6 +104,7 @@ impl HidState {
             cursor_x: 0,
             cursor_y: 0,
             bounds,
+            last_ring3_work_bounds: None,
             abs_max_x: HID_DEFAULT_ABS_MAX,
             abs_max_y: HID_DEFAULT_ABS_MAX,
             total_enqueued: 0,
@@ -151,6 +153,43 @@ impl HidState {
         }
     }
 
+    /// Commits authoritative logical cursor bounds (from `IOFramebuffer::extSetBounds` or
+    /// `IOHIDUserClient`) into both internal state and `EvGlobals.workBounds`, and records
+    /// `last_ring3_work_bounds` so stale boot-time `EvGlobals.workBounds` never clobbers a
+    /// live HiDPI / resolution switch while still adopting genuinely new Ring 3 writes.
+    pub(super) fn apply_bounds(&mut self, bounds: IoGBounds) {
+        self.bounds = bounds;
+        self.last_ring3_work_bounds = Some(bounds);
+        self.ev_globals
+            .write_bytes(EV_GLOBALS_OFF_WORK_BOUNDS, &bounds.encode());
+    }
+
+    /// Adopts Ring 3 `WindowServer` updates to `EvGlobals.workBounds` (`evg + 0x1c..0x24`,
+    /// logical desktop bounds in points — e.g. `1280x800` in Retina 2.0x on `2560x1600`).
+    pub(super) fn adopt_ring3_work_bounds(&mut self) -> Option<(u32, u32)> {
+        if !self.server_opened {
+            return None;
+        }
+        let raw = self
+            .ev_globals
+            .read_bytes_vec(EV_GLOBALS_OFF_WORK_BOUNDS, IO_GBOUNDS_SIZE)?;
+        let shared = IoGBounds::decode(&raw)?;
+        if shared.maxx > shared.minx
+            && shared.maxy > shared.miny
+            && self.last_ring3_work_bounds != Some(shared)
+        {
+            self.last_ring3_work_bounds = Some(shared);
+            if shared != self.bounds {
+                self.bounds = shared;
+                return Some((
+                    (shared.maxx - shared.minx) as u32,
+                    (shared.maxy - shared.miny) as u32,
+                ));
+            }
+        }
+        None
+    }
+
     pub(super) fn sync_header(&mut self) {
         self.ev_globals.write_u32(EV_GLOBALS_OFF_ENUM, self.e_num);
         self.ev_globals.write_u32(EV_GLOBALS_OFF_VERSION, self.shmem_version);
@@ -164,7 +203,10 @@ impl HidState {
         self.ev_globals.write_i16(EV_GLOBALS_OFF_CURSOR_LOC + 2, cy16);
         self.ev_globals.write_i32(EV_GLOBALS_OFF_CURSOR_X, self.cursor_x);
         self.ev_globals.write_i32(EV_GLOBALS_OFF_CURSOR_Y, self.cursor_y);
-        self.ev_globals.write_bytes(EV_GLOBALS_OFF_WORK_BOUNDS, &self.bounds.encode());
+        if !self.server_opened {
+            self.ev_globals
+                .write_bytes(EV_GLOBALS_OFF_WORK_BOUNDS, &self.bounds.encode());
+        }
         self.ev_globals.write_i16(EV_GLOBALS_OFF_BOUNDS_MINX, self.bounds.minx);
         self.ev_globals.write_i16(EV_GLOBALS_OFF_BOUNDS_MAXX, self.bounds.maxx);
         self.ev_globals.write_i16(EV_GLOBALS_OFF_BOUNDS_MINY, self.bounds.miny);

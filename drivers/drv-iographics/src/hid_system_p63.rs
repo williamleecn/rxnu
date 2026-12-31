@@ -255,6 +255,7 @@ impl IoHidSystemService {
                 if matches!(ev_type, EV_KEY) {
                     st.last_move_notify_ns = 0;
                 }
+                crate::framebuffer::notify_display_activity();
                 st.notify_snapshot()
             } else {
                 Vec::new()
@@ -276,11 +277,13 @@ impl IoHidSystemService {
         if abs_x.is_none() && abs_y.is_none() {
             return;
         }
-        let ports_to_notify: Vec<(Arc<IpcPort>, u32, u64)> = {
+        let (ports_to_notify, adopted_bounds): (Vec<(Arc<IpcPort>, u32, u64)>, Option<(u32, u32)>) =
+        {
             let mut st = self.core.state.lock();
             if !st.events_enabled {
                 return;
             }
+            let adopted = st.adopt_ring3_work_bounds();
             let prev_x = st.cursor_x;
             let prev_y = st.cursor_y;
             if let Some(vx) = abs_x {
@@ -308,21 +311,26 @@ impl IoHidSystemService {
                 ..NxEventRecord::default()
             };
             st.push_nx_move_coalesced(rec);
+            crate::framebuffer::notify_display_activity();
             let due = st.last_move_notify_ns == 0
                 || timestamp_ns < st.last_move_notify_ns
                 || timestamp_ns
                     >= st
                         .last_move_notify_ns
                         .saturating_add(HID_MOVE_NOTIFY_MIN_INTERVAL_NS);
-            if due {
+            let ports = if due {
                 st.last_move_notify_ns = timestamp_ns.max(1);
                 st.pending_move_notify = false;
                 st.notify_snapshot()
             } else {
                 st.pending_move_notify = true;
                 Vec::new()
-            }
+            };
+            (ports, adopted)
         };
+        if let Some((bw, bh)) = adopted_bounds {
+            crate::framebuffer::notify_hid_queue_bounds_changed(bw, bh);
+        }
         if !ports_to_notify.is_empty() {
             dispatch_hid_move_wakeups_coalesced(ports_to_notify);
         }

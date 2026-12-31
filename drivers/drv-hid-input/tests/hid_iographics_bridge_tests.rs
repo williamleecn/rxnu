@@ -312,3 +312,90 @@ fn test_iohid_event_service_user_client_open_map_memory_and_properties() {
     };
     uc.call_sync(K_IOHID_ESUC_CLOSE, &mut close_args).unwrap();
 }
+
+#[test]
+fn test_hid_retina_bounds_sync_and_reentrant_hook_no_deadlock() {
+    use drv_hid_input::HidEventQueue;
+    use drv_iographics::{
+        IoGBounds, K_IOHID_SERVER_CONNECT_TYPE, K_IOHID_UC_EXT_OPEN,
+        K_IOHID_UC_EXT_SET_ONSCREEN_CURSOR_BOUNDS,
+    };
+    use rio_kit::{MethodArgs, ServiceInstance, TaskCredentials};
+
+    let reg = IoRegistry::new();
+    let (hid_svc, _hid_entry) = publish_hid_system(&reg);
+    let q = HidEventQueue::new();
+    q.attach_hid_system(Arc::clone(&hid_svc));
+
+    // Boot at 2560x1600 physical, then open IOHIDUserClient as WindowServer (`server_opened = true`).
+    q.configure_screen_bounds(2560, 1600);
+    let uc = hid_svc
+        .new_user_client(
+            &TaskCredentials::KERNEL_SELF,
+            K_IOHID_SERVER_CONNECT_TYPE,
+            None,
+        )
+        .unwrap();
+    let mut sc_out = Vec::new();
+    let mut st_out = Vec::new();
+    uc.call_sync(
+        K_IOHID_UC_EXT_OPEN,
+        &mut MethodArgs {
+            scalars_in: &[],
+            struct_in: &[],
+            scalars_out: &mut sc_out,
+            struct_out: &mut st_out,
+        },
+    )
+    .unwrap();
+
+    // Live switch to Retina 2.0x (`1280x800` logical on `2560x1600` physical via extSetBounds).
+    q.set_screen_bounds_only(1280, 800);
+    hid_svc.set_cursor_bounds(IoGBounds {
+        minx: 0,
+        maxx: 1280,
+        miny: 0,
+        maxy: 800,
+    });
+
+    // Coalesced tablet midpoint move must land at logical `(640, 400)` without reverting to 2560x1600.
+    q.push_coalesced_abs_move(Some(16384), Some(16384));
+    let ev = hid_svc.pop_event().expect("expected coalesced move event");
+    assert_eq!(ev.ev_type, NX_MOUSEMOVED);
+    assert!((ev.x - 640).abs() <= 1, "expected logical x~640, got {}", ev.x);
+    assert!((ev.y - 400).abs() <= 1, "expected logical y~400, got {}", ev.y);
+    assert_eq!(
+        hid_svc.cursor_bounds(),
+        IoGBounds {
+            minx: 0,
+            maxx: 1280,
+            miny: 0,
+            maxy: 800
+        }
+    );
+    assert_eq!(q.screen_bounds(), (1280, 800));
+
+    // Verify IOHIDUserClient `SET_ONSCREEN_CURSOR_BOUNDS` decodes Apple `IOGBounds`
+    // (`minx, maxx, miny, maxy`) accurately without swapping `maxx`/`miny`.
+    let rect = IoGBounds {
+        minx: 0,
+        maxx: 1920,
+        miny: 0,
+        maxy: 1200,
+    };
+    let mut payload = Vec::with_capacity(12);
+    payload.extend_from_slice(&100i16.to_le_bytes());
+    payload.extend_from_slice(&200i16.to_le_bytes());
+    payload.extend_from_slice(&rect.encode());
+    uc.call_sync(
+        K_IOHID_UC_EXT_SET_ONSCREEN_CURSOR_BOUNDS,
+        &mut MethodArgs {
+            scalars_in: &[],
+            struct_in: &payload,
+            scalars_out: &mut sc_out,
+            struct_out: &mut st_out,
+        },
+    )
+    .unwrap();
+    assert_eq!(hid_svc.cursor_bounds(), rect);
+}

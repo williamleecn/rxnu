@@ -12,11 +12,13 @@ pub use self::iographics_bridge_p63::*;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use drv_iographics::{
     publish_framebuffer_tree, DisplayModeDesc, IoDisplayWranglerService, PublishedFramebufferTree,
-    K_IO_DISPLAY_MODE_DEFAULT_FLAG, K_IO_DISPLAY_MODE_SAFE_FLAG, K_IO_DISPLAY_MODE_VALID_FLAG,
+    K_IO_DISPLAY_MODE_ALWAYS_SHOW_FLAG, K_IO_DISPLAY_MODE_DEFAULT_FLAG,
+    K_IO_DISPLAY_MODE_NATIVE_FLAG, K_IO_DISPLAY_MODE_SAFE_FLAG,
+    K_IO_DISPLAY_MODE_VALID_FLAG, K_IO_DISPLAY_MODE_VALID_FOR_HIRES_FLAG,
 };
 use rio_kit::{IoRegistry, RegistryEntry};
 use rxnu_hal::io::IoMem;
@@ -79,6 +81,8 @@ pub struct VirtioFramebufferBackend {
     software_vram_mapped: AtomicBool,
     software_vram_flushes: AtomicU64,
     vbl_tick_seq: AtomicU64,
+    consecutive_clean_ticks: AtomicU32,
+    last_seen_activity_seq: AtomicU64,
     vbl_flush_busy: AtomicBool,
     inner: IrqSpinLock<VirtioFbInner>,
 }
@@ -117,25 +121,62 @@ impl VirtioFramebufferBackend {
         let img_h_mm = (parsed.height_cm as u16).saturating_mul(10);
 
         let (active_w, active_h) = iosurface_svc.active_display_mode();
+        let active_w = active_w.max(640);
+        let active_h = active_h.max(400);
+        let primary_vram_budget: usize = {
+            let active_stride = (active_w.saturating_mul(4) + 63) & !63u32;
+            let active_bytes = (active_stride as usize).saturating_mul(active_h as usize);
+            // Default 16 MiB reusable VRAM budget covers up to 2560x1600@32bpp Retina 2x;
+            // automatically expands up to 32 MiB when booted at 2880x1800 or 4K.
+            active_bytes
+                .max(2560 * 1600 * 4)
+                .min(32 * 1024 * 1024)
+        };
         let mut modes: Vec<DisplayModeDesc> = if software_compositor_only {
-            let mut desc = DisplayModeDesc::simple_32bpp(
-                1,
-                active_w.max(640),
-                active_h.max(400),
-                VIRTIO_FB_DEFAULT_REFRESH_HZ,
-            );
-            desc.bits_per_pixel = VIRTIO_FB_DEFAULT_BPP;
-            desc.bytes_per_row = (desc.width.saturating_mul(4) + 63) & !63u32;
-            desc.flags = K_IO_DISPLAY_MODE_VALID_FLAG
-                | K_IO_DISPLAY_MODE_SAFE_FLAG
-                | K_IO_DISPLAY_MODE_DEFAULT_FLAG;
-            if img_w_mm > 0 {
-                desc.image_width_mm = img_w_mm;
+            let mut curated: Vec<(u32, u32, u32)> = Vec::new();
+            let push_unique = |list: &mut Vec<(u32, u32, u32)>, w: u32, h: u32, hz: u32| {
+                let stride = (w.saturating_mul(4) + 63) & !63u32;
+                let need = (stride as usize).saturating_mul(h as usize);
+                if need == 0 || need > primary_vram_budget {
+                    return;
+                }
+                if !list.iter().any(|&(ew, eh, _)| ew == w && eh == h) {
+                    list.push((w, h, hz.max(30)));
+                }
+            };
+            push_unique(&mut curated, active_w, active_h, VIRTIO_FB_DEFAULT_REFRESH_HZ);
+            for m in &parsed.modes {
+                if m.width >= 1024 && m.height >= 720 {
+                    push_unique(&mut curated, m.width, m.height, m.refresh_hz);
+                }
             }
-            if img_h_mm > 0 {
-                desc.image_height_mm = img_h_mm;
-            }
-            vec![desc]
+            curated.sort_by_key(|&(w, h, _)| (w, h));
+            curated
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (w, h, hz))| {
+                    let is_default = w == active_w && h == active_h;
+                    let mut desc = DisplayModeDesc::simple_32bpp((idx as i32) + 1, w, h, hz);
+                    desc.bits_per_pixel = VIRTIO_FB_DEFAULT_BPP;
+                    desc.bytes_per_row = (w.saturating_mul(4) + 63) & !63u32;
+                    desc.flags = K_IO_DISPLAY_MODE_VALID_FLAG
+                        | K_IO_DISPLAY_MODE_SAFE_FLAG
+                        | K_IO_DISPLAY_MODE_ALWAYS_SHOW_FLAG
+                        | K_IO_DISPLAY_MODE_VALID_FOR_HIRES_FLAG
+                        | if is_default {
+                            K_IO_DISPLAY_MODE_DEFAULT_FLAG | K_IO_DISPLAY_MODE_NATIVE_FLAG
+                        } else {
+                            0
+                        };
+                    if img_w_mm > 0 {
+                        desc.image_width_mm = img_w_mm;
+                    }
+                    if img_h_mm > 0 {
+                        desc.image_height_mm = img_h_mm;
+                    }
+                    desc
+                })
+                .collect()
         } else {
             parsed
                 .modes
@@ -189,18 +230,39 @@ impl VirtioFramebufferBackend {
             .copied()
             .unwrap();
 
-        let scanout_surface_id = iosurface_svc
-            .create_surface(
-                initial_mode.width,
-                initial_mode.height,
-                4,
-                IOSURFACE_PIXEL_FORMAT_BGRA,
-            )
-            .map(|(id, _, _, _)| id)
+        let max_mode_bytes = modes
+            .iter()
+            .map(|m| (m.bytes_per_row as usize).saturating_mul(m.height as usize))
+            .max()
             .unwrap_or(0);
 
+        let scanout_surface_id = if software_compositor_only {
+            iosurface_svc
+                .create_reconfigurable_scanout_surface(
+                    initial_mode.width,
+                    initial_mode.height,
+                    max_mode_bytes,
+                )
+                .map(|(id, _, _, _)| id)
+                .unwrap_or(0)
+        } else {
+            iosurface_svc
+                .create_surface(
+                    initial_mode.width,
+                    initial_mode.height,
+                    4,
+                    IOSURFACE_PIXEL_FORMAT_BGRA,
+                )
+                .map(|(id, _, _, _)| id)
+                .unwrap_or(0)
+        };
+
         if gpu.is_some() && scanout_surface_id != 0 {
-            let _ = iosurface_svc.present_surface_to_scanout(scanout_surface_id);
+            if software_compositor_only {
+                let _ = iosurface_svc.render_boot_splash_on_surface(scanout_surface_id, 60, true);
+            } else {
+                let _ = iosurface_svc.present_surface_to_scanout(scanout_surface_id);
+            }
         }
 
         Arc::new(Self {
@@ -210,6 +272,8 @@ impl VirtioFramebufferBackend {
             software_vram_mapped: AtomicBool::new(false),
             software_vram_flushes: AtomicU64::new(0),
             vbl_tick_seq: AtomicU64::new(0),
+            consecutive_clean_ticks: AtomicU32::new(0),
+            last_seen_activity_seq: AtomicU64::new(0),
             vbl_flush_busy: AtomicBool::new(false),
             inner: IrqSpinLock::new(VirtioFbInner {
                 scanout_surface_id,

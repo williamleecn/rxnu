@@ -144,6 +144,7 @@ impl UserClient for IoHidUserClient {
 
     fn call_sync(&self, selector: u32, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
         let mut ports_to_wake = Vec::new();
+        let mut updated_hid_bounds: Option<(u32, u32)> = None;
         {
             let mut st = self.core.state.lock();
             match selector {
@@ -183,7 +184,11 @@ impl UserClient for IoHidUserClient {
                     if args.struct_in.len() >= IO_GBOUNDS_SIZE {
                         let b = IoGBounds::decode(args.struct_in).ok_or(KernReturn::IoBadArgument)?;
                         if b.maxx > b.minx && b.maxy > b.miny {
-                            st.bounds = b;
+                            st.apply_bounds(b);
+                            updated_hid_bounds = Some((
+                                (b.maxx - b.minx) as u32,
+                                (b.maxy - b.miny) as u32,
+                            ));
                         }
                     } else if args.scalars_in.len() >= 4 {
                         let b = IoGBounds {
@@ -193,7 +198,11 @@ impl UserClient for IoHidUserClient {
                             maxy: args.scalars_in[3] as i16,
                         };
                         if b.maxx > b.minx && b.maxy > b.miny {
-                            st.bounds = b;
+                            st.apply_bounds(b);
+                            updated_hid_bounds = Some((
+                                (b.maxx - b.minx) as u32,
+                                (b.maxy - b.miny) as u32,
+                            ));
                         }
                     } else if args.struct_in.len() == 4 {
                         st.cursor_x =
@@ -262,29 +271,57 @@ impl UserClient for IoHidUserClient {
                 K_IOHID_UC_EXT_REGISTER_VIRTUAL_DISPLAY | K_IOHID_UC_EXT_GET_ACTIVITY_STATE => {
                     args.scalars_out.push(1);
                 }
-                K_IOHID_UC_EXT_UNREGISTER_VIRTUAL_DISPLAY
-                | K_IOHID_UC_EXT_SET_VIRTUAL_DISPLAY_BOUNDS => {}
+                K_IOHID_UC_EXT_UNREGISTER_VIRTUAL_DISPLAY => {}
+                K_IOHID_UC_EXT_SET_VIRTUAL_DISPLAY_BOUNDS => {
+                    let parsed = if args.struct_in.len() >= IO_GBOUNDS_SIZE {
+                        IoGBounds::decode(args.struct_in)
+                    } else if args.scalars_in.len() >= 5 {
+                        Some(IoGBounds {
+                            minx: args.scalars_in[1] as i16,
+                            maxx: args.scalars_in[2] as i16,
+                            miny: args.scalars_in[3] as i16,
+                            maxy: args.scalars_in[4] as i16,
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(b) = parsed {
+                        if b.maxx > b.minx && b.maxy > b.miny {
+                            st.apply_bounds(b);
+                            st.clamp_cursor();
+                            st.sync_header();
+                            updated_hid_bounds = Some((
+                                (b.maxx - b.minx) as u32,
+                                (b.maxy - b.miny) as u32,
+                            ));
+                        }
+                    }
+                }
                 K_IOHID_UC_EXT_SET_ONSCREEN_CURSOR_BOUNDS => {
                     if args.struct_in.len() >= 12 {
                         st.cursor_x =
                             i16::from_le_bytes([args.struct_in[0], args.struct_in[1]]) as i32;
                         st.cursor_y =
                             i16::from_le_bytes([args.struct_in[2], args.struct_in[3]]) as i32;
-                        let b = IoGBounds {
-                            minx: i16::from_le_bytes([args.struct_in[4], args.struct_in[5]]),
-                            miny: i16::from_le_bytes([args.struct_in[6], args.struct_in[7]]),
-                            maxx: i16::from_le_bytes([args.struct_in[8], args.struct_in[9]]),
-                            maxy: i16::from_le_bytes([args.struct_in[10], args.struct_in[11]]),
-                        };
-                        if b.maxx > b.minx && b.maxy > b.miny {
-                            st.bounds = b;
+                        if let Some(b) = IoGBounds::decode(&args.struct_in[4..12]) {
+                            if b.maxx > b.minx && b.maxy > b.miny {
+                                st.apply_bounds(b);
+                                updated_hid_bounds = Some((
+                                    (b.maxx - b.minx) as u32,
+                                    (b.maxy - b.miny) as u32,
+                                ));
+                            }
                         }
                         st.clamp_cursor();
                         st.sync_header();
                     } else if args.struct_in.len() >= IO_GBOUNDS_SIZE {
                         if let Some(b) = IoGBounds::decode(args.struct_in) {
                             if b.maxx > b.minx && b.maxy > b.miny {
-                                st.bounds = b;
+                                st.apply_bounds(b);
+                                updated_hid_bounds = Some((
+                                    (b.maxx - b.minx) as u32,
+                                    (b.maxy - b.miny) as u32,
+                                ));
                             }
                             st.clamp_cursor();
                             st.sync_header();
@@ -301,6 +338,9 @@ impl UserClient for IoHidUserClient {
                 }
                 _ => return Err(KernReturn::IoUnsupported),
             }
+        }
+        if let Some((bw, bh)) = updated_hid_bounds {
+            crate::framebuffer::notify_hid_queue_bounds_changed(bw, bh);
         }
         if !ports_to_wake.is_empty() {
             dispatch_hid_wakeups(ports_to_wake);
