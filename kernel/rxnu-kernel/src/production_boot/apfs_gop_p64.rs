@@ -58,6 +58,10 @@ pub(super) fn render_gop_boot_splash(
     progress_pct: u8,
     clear_screen: bool,
 ) {
+    if gop_backend.is_none() && crate::gpu_hid_boot::update_primary_virtio_boot_splash(progress_pct)
+    {
+        return;
+    }
     if !fb_info.is_present() {
         return;
     }

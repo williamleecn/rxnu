@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use bus_pcie::PciBus;
 use drv_gop_fb::GopFramebufferBackend;
 use drv_hid_input::{HidEventQueue, VirtioHidDriver};
-use drv_iographics::IoGBounds;
+use drv_iographics::{IoGBounds, IoHidSystemService};
 use drv_virtio_gpu::iographics_bridge::register_virtio_framebuffer_primary;
 use drv_virtio_gpu::{
     IoSurfaceRootService, VirtioGopScanoutMirror, VirtioGpuController, VirtioGpuDriver,
@@ -27,8 +27,55 @@ use rxnu_hal::sync::IrqSpinLock;
 
 static PROD_HID_STATE: IrqSpinLock<Option<(Arc<VirtioHidDriver>, Arc<HidEventQueue>)>> =
     IrqSpinLock::new(None);
+static PROD_HID_QUEUE_STATE: IrqSpinLock<Option<Arc<HidEventQueue>>> = IrqSpinLock::new(None);
+static PROD_HID_SYSTEM_STATE: IrqSpinLock<Option<Arc<IoHidSystemService>>> =
+    IrqSpinLock::new(None);
 static PROD_GPU_STATE: IrqSpinLock<Option<Arc<VirtioGpuController>>> = IrqSpinLock::new(None);
 static PROD_IOSURFACE_STATE: IrqSpinLock<Option<IoSurfaceRootService>> = IrqSpinLock::new(None);
+
+fn prod_display_bounds_changed_hook(width: u32, height: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let q = PROD_HID_QUEUE_STATE.lock().clone();
+    if let Some(q) = q {
+        q.set_screen_bounds_only(width, height);
+    }
+    let hid_sys = PROD_HID_SYSTEM_STATE.lock().clone();
+    if let Some(hid_sys) = hid_sys {
+        hid_sys.set_cursor_bounds(IoGBounds {
+            minx: 0,
+            maxx: width.min(i16::MAX as u32) as i16,
+            miny: 0,
+            maxy: height.min(i16::MAX as u32) as i16,
+        });
+    }
+}
+
+fn prod_hid_queue_bounds_changed_hook(width: u32, height: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let q = PROD_HID_QUEUE_STATE.lock().clone();
+    if let Some(q) = q {
+        q.set_screen_bounds_only(width, height);
+    }
+}
+
+/// Updates the centered Apple boot logo progress bar on the primary VirtIO-GPU 2D scanout
+/// surface once `AppleVirtIOFramebuffer@0` has taken ownership of scanout `0`.
+pub(crate) fn update_primary_virtio_boot_splash(progress_pct: u8) -> bool {
+    let svc_opt = PROD_IOSURFACE_STATE.lock().clone();
+    if let Some(svc) = svc_opt {
+        let sid = svc.primary_scanout_surface_id();
+        if sid != 0 {
+            return svc
+                .render_boot_splash_on_surface(sid, progress_pct, false)
+                .is_ok();
+        }
+    }
+    false
+}
 static PROD_GOP_MIRROR_STATE: IrqSpinLock<
     Option<(Arc<GopFramebufferBackend>, Arc<VirtioGopScanoutMirror>)>,
 > = IrqSpinLock::new(None);
@@ -124,8 +171,11 @@ fn prod_hw_display_modes_hook() -> Vec<(u32, u32)> {
 
 fn prod_hw_display_switch_hook(width: u32, height: u32) -> Result<(u32, u32, u64, u64), Errno> {
     let svc = PROD_IOSURFACE_STATE.lock().clone().ok_or(Errno::Enodev)?;
-    svc.switch_display_mode(width, height)
-        .map_err(|_| Errno::Einval)
+    let res = svc
+        .switch_display_mode(width, height)
+        .map_err(|_| Errno::Einval)?;
+    drv_iographics::notify_display_bounds_changed(res.0, res.1);
+    Ok(res)
 }
 
 fn prod_hw_display_edid_summary_hook() -> String {
@@ -194,6 +244,10 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
     root_vfs
         .default_hid
         .attach_hid_system(Arc::clone(&gfx.hid_system));
+    *PROD_HID_QUEUE_STATE.lock() = Some(Arc::clone(&root_vfs.default_hid));
+    *PROD_HID_SYSTEM_STATE.lock() = Some(Arc::clone(&gfx.hid_system));
+    drv_iographics::register_display_bounds_change_hook(Some(prod_display_bounds_changed_hook));
+    drv_iographics::register_hid_queue_bounds_change_hook(Some(prod_hid_queue_bounds_changed_hook));
     if let Some((gw, gh)) = gfx.gop_dims {
         root_vfs.default_hid.configure_screen_bounds(gw, gh);
     }
@@ -203,19 +257,35 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
     if pci_mgr.register_driver(gpu_drv.clone()) > 0 {
         if let Some(gpu) = gpu_drv.controller() {
             iosurface_svc.bind_virtio_gpu(Arc::clone(&gpu));
-            if let (Ok((front_id, _, _, _)), Ok((back_id, _, _, _))) = (
-                iosurface_svc.create_surface(64, 64, 4, drv_virtio_gpu::IOSURFACE_PIXEL_FORMAT_BGRA),
-                iosurface_svc.create_surface(64, 64, 4, drv_virtio_gpu::IOSURFACE_PIXEL_FORMAT_BGRA),
-            ) {
-                let _ = iosurface_svc.fill_surface_solid_bgra(front_id, 0xFF00_D4AA);
-                let _ = iosurface_svc.present_surface_to_scanout(front_id);
+            // Only run the 64x64 dual-head scanout self-test when UEFI GOP owns the primary head;
+            // in VirtIO-GPU primary mode (`gop_tree.is_none()`), preserve a clean UEFI->VirtIO
+            // Apple boot logo transition with zero cyan test-box flash.
+            if gfx.gop_tree.is_some() {
+                if let (Ok((front_id, _, _, _)), Ok((back_id, _, _, _))) = (
+                    iosurface_svc.create_surface(
+                        64,
+                        64,
+                        4,
+                        drv_virtio_gpu::IOSURFACE_PIXEL_FORMAT_BGRA,
+                    ),
+                    iosurface_svc.create_surface(
+                        64,
+                        64,
+                        4,
+                        drv_virtio_gpu::IOSURFACE_PIXEL_FORMAT_BGRA,
+                    ),
+                ) {
+                    let _ = iosurface_svc.fill_surface_solid_bgra(front_id, 0xFF00_D4AA);
+                    let _ = iosurface_svc.present_surface_to_scanout(front_id);
 
-                let _ = iosurface_svc.fill_surface_solid_bgra(back_id, 0xFF14_2038);
-                let _ = iosurface_svc.fill_surface_rect_bgra(back_id, 16, 16, 32, 32, 0xFF40_E0D0);
-                let _ = iosurface_svc.present_surface_damage_rect(back_id, 16, 16, 32, 32);
+                    let _ = iosurface_svc.fill_surface_solid_bgra(back_id, 0xFF14_2038);
+                    let _ =
+                        iosurface_svc.fill_surface_rect_bgra(back_id, 16, 16, 32, 32, 0xFF40_E0D0);
+                    let _ = iosurface_svc.present_surface_damage_rect(back_id, 16, 16, 32, 32);
 
-                let _ = iosurface_svc.install_hardware_cursor(640, 400, 1, 1);
-                let _ = iosurface_svc.move_hardware_cursor(720, 460);
+                    let _ = iosurface_svc.install_hardware_cursor(640, 400, 1, 1);
+                    let _ = iosurface_svc.move_hardware_cursor(720, 460);
+                }
             }
 
             let tel = gpu.telemetry();
@@ -223,10 +293,6 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                 root_vfs
                     .default_hid
                     .configure_screen_bounds(tel.display_width, tel.display_height);
-                let gpu_for_cursor = Arc::clone(&gpu);
-                root_vfs.default_hid.set_cursor_move_hook(move |cx, cy| {
-                    let _ = gpu_for_cursor.move_cursor(cx, cy);
-                });
             }
             *PROD_GPU_STATE.lock() = Some(Arc::clone(&gpu));
             *PROD_IOSURFACE_STATE.lock() = Some(iosurface_svc.clone());
@@ -253,11 +319,13 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                     Some(&gfx.wrangler),
                 );
                 let vram_kib = virtio_fb.fb_service.backend().vram_size_bytes() / 1024;
+                let mode_cnt = virtio_fb.fb_service.backend().display_modes().len();
                 kprintln!(
-                    "[pid 0: kernel_task] IOGraphics VirtIO-GPU 2D primary online: AppleVirtIOFramebuffer@0 {}x{}x32bpp VRAM={} KiB (hw-cursor + dirty-rect VBL ready)",
+                    "[pid 0: kernel_task] IOGraphics VirtIO-GPU 2D primary online: AppleVirtIOFramebuffer@0 {}x{}x32bpp VRAM={} KiB modes={} (seamless splash + multi-res HiDPI + adaptive dirty-rect VBL)",
                     tel.display_width,
                     tel.display_height,
-                    vram_kib
+                    vram_kib,
+                    mode_cnt
                 );
             } else if let Some(ref gop_fb) = gfx.gop_backend {
                 // Keep the VirtIO-GPU scanout mirror available for explicit `/dev/gpu` on-demand
@@ -274,6 +342,7 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                 );
             }
             let parsed_edid = gpu.parsed_edid();
+            let tel = gpu.telemetry();
             let fsts = vtd.fault_status().unwrap_or(0);
             kprintln!(
                 "[pid 0: kernel_task] VirtIO-GPU 2D 1af4:1050 online: {}x{} scanouts={}, double_buf={} flips={} dmg_flushes={} flushes={} ctrl_cmds={} cursorq_cmds={} cursor=({},{}) VT-d FSTS=0x{:x}",

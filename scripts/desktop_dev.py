@@ -38,6 +38,7 @@ TOOLS_IMG = RUN_DIR / "rxnu_gui_tools.img"
 QMP_SOCK = RUN_DIR / "qmp.sock"
 SERIAL_LOG = RUN_DIR / "serial.log"
 PID_FILE = RUN_DIR / "qemu.pid"
+DISPLAY_META_FILE = RUN_DIR / "display_res.json"
 OVMF_CODE = Path("/usr/local/share/qemu/edk2-x86_64-code.fd")
 
 SCREEN_W, SCREEN_H, ABS_MAX = 1280, 800, 32767
@@ -219,12 +220,32 @@ def cmd_boot(args: argparse.Namespace) -> int:
 
     QMP_SOCK.unlink(missing_ok=True)
     SERIAL_LOG.write_bytes(b"")
+    vga_mode = getattr(args, "vga", "virtio")
+    res_arg = getattr(args, "res", None)
+    hidpi = getattr(args, "hidpi", False)
+    if res_arg:
+        try:
+            rw_s, rh_s = res_arg.lower().split("x", 1)
+            res_w, res_h = int(rw_s), int(rh_s)
+        except ValueError:
+            print(f"ERROR: invalid --res '{res_arg}' (expected WxH, e.g. 1440x900 or 2560x1600)", file=sys.stderr)
+            return 1
+    elif hidpi:
+        res_w, res_h = 2560, 1600
+    else:
+        res_w, res_h = 1440, 900
+
     boot_args = STRICT_BOOT_ARGS if args.strict else DEV_BOOT_ARGS
+    if vga_mode in ("virtio", "none") and "rxnu_gpu=" not in (args.boot_args or ""):
+        boot_args += " rxnu_gpu=virtio"
     if getattr(args, "boot_audit", False):
         boot_args += " rxnu_boot_audit=1"
     if args.boot_args:
         boot_args += " " + args.boot_args
     write_nvram_boot_args(boot_args)
+    DISPLAY_META_FILE.write_text(
+        json.dumps({"width": res_w, "height": res_h, "logical_width": res_w, "logical_height": res_h, "hidpi": hidpi, "vga": vga_mode})
+    )
 
     mem_mb = args.mem
     maxmem_mb = mem_mb + 512
@@ -247,14 +268,28 @@ def cmd_boot(args: argparse.Namespace) -> int:
             "-drive", f"id=sata_basesystem,if=none,format=qcow2,file={OVERLAY_IMG}",
             "-device", "ide-hd,drive=sata_basesystem,bus=ide.3",
         ]
+    if vga_mode == "virtio":
+        gpu_args = [
+            "-vga", "none",
+            "-device", f"virtio-vga,id=vgpu0,edid=on,xres={res_w},yres={res_h},disable-legacy=on,iommu_platform=off",
+        ]
+    elif vga_mode == "none":
+        gpu_args = [
+            "-vga", "none",
+            "-device", f"virtio-gpu-pci,id=vgpu0,edid=on,xres={res_w},yres={res_h},disable-legacy=on,iommu_platform=off",
+        ]
+    else:
+        gpu_args = [
+            "-vga", "std",
+            "-device", f"virtio-gpu-pci,id=vgpu0,edid=on,xres={res_w},yres={res_h},disable-legacy=on,iommu_platform=off",
+        ]
     cmd = [
         "qemu-system-x86_64",
         "-machine", "q35",
         "-accel", "hvf", "-cpu", "host",
         "-smp", str(getattr(args, "smp", 8)),
         "-m", f"{mem_mb}M,maxmem={maxmem_mb}M",
-        "-vga", getattr(args, "vga", "std"),
-        "-device", "virtio-gpu-pci,id=vgpu0,disable-legacy=on,iommu_platform=off",
+        *gpu_args,
         "-device", "virtio-tablet-pci,id=vtab0,disable-legacy=on,iommu_platform=off",
         "-device", "qemu-xhci,id=xhci0",
         "-device", "usb-tablet,bus=xhci0.0,id=usbtab0",
@@ -284,7 +319,7 @@ def cmd_boot(args: argparse.Namespace) -> int:
         start_new_session=True,
     )
     PID_FILE.write_text(f"{proc.pid}\n")
-    print(f"Started QEMU pid={proc.pid} display={display} storage={storage} ram={mem_mb}MiB ssh=127.0.0.1:{SSH_PORT}")
+    print(f"Started QEMU pid={proc.pid} display={display} vga={vga_mode} res={res_w}x{res_h} storage={storage} ram={mem_mb}MiB ssh=127.0.0.1:{SSH_PORT}")
 
     if args.wait_ready:
         wait_for_desktop_ready(timeout_s=args.timeout)
@@ -383,9 +418,23 @@ def cmd_shot(args: argparse.Namespace) -> int:
     return 0
 
 
-def do_click(x: int, y: int, clicks: int = 1, move_only: bool = False) -> None:
-    sx = int(round(max(0, min(SCREEN_W - 1, x)) * ABS_MAX / (SCREEN_W - 1)))
-    sy = int(round(max(0, min(SCREEN_H - 1, y)) * ABS_MAX / (SCREEN_H - 1)))
+def active_logical_screen_dims() -> tuple[int, int]:
+    try:
+        if DISPLAY_META_FILE.exists():
+            meta = json.loads(DISPLAY_META_FILE.read_text())
+            lw = int(meta.get("logical_width") or meta.get("width") or SCREEN_W)
+            lh = int(meta.get("logical_height") or meta.get("height") or SCREEN_H)
+            if lw > 0 and lh > 0:
+                return (lw, lh)
+    except Exception:
+        pass
+    return (SCREEN_W, SCREEN_H)
+
+
+def do_click(x: int, y: int, clicks: int = 1, move_only: bool = False, dims: tuple[int, int] | None = None) -> None:
+    sw, sh = dims if dims else active_logical_screen_dims()
+    sx = int(round(max(0, min(sw - 1, x)) * ABS_MAX / (sw - 1)))
+    sy = int(round(max(0, min(sh - 1, y)) * ABS_MAX / (sh - 1)))
     qmp_call([("input-send-event", {"events": [
         {"type": "abs", "data": {"axis": "x", "value": sx}},
         {"type": "abs", "data": {"axis": "y", "value": sy}},
@@ -402,7 +451,11 @@ def do_click(x: int, y: int, clicks: int = 1, move_only: bool = False) -> None:
 
 
 def cmd_click(args: argparse.Namespace) -> int:
-    do_click(args.x, args.y, clicks=args.clicks, move_only=args.move_only)
+    dims = None
+    if getattr(args, "screen", None):
+        sw_s, sh_s = args.screen.lower().split("x", 1)
+        dims = (int(sw_s), int(sh_s))
+    do_click(args.x, args.y, clicks=args.clicks, move_only=args.move_only, dims=dims)
     print(f"{'Moved' if args.move_only else 'Clicked'} ({args.x}, {args.y})")
     return 0
 
@@ -513,8 +566,12 @@ def main() -> int:
     pb.add_argument("--headless", action="store_true", help="Headless (-display none)")
     pb.add_argument("--mem", type=int, default=8192, help="Guest RAM in MiB (default: 8192)")
     pb.add_argument("--smp", type=int, default=8, help="Guest vCPU count (default: 8, max 8)")
-    pb.add_argument("--vga", choices=("std", "none"), default="std",
-                    help="QEMU VGA mode: std (Bochs VGA GOP) or none (VirtIO-GPU primary)")
+    pb.add_argument("--vga", choices=("virtio", "std", "none"), default="virtio",
+                    help="QEMU display mode: virtio (virtio-vga GOP splash + VirtIO-GPU primary, default), std (Bochs VGA GOP), or none (virtio-gpu-pci primary)")
+    pb.add_argument("--res", default=None,
+                    help="Initial VirtIO-GPU display resolution WxH (default: 1440x900, or 2560x1600 with --hidpi)")
+    pb.add_argument("--hidpi", action="store_true",
+                    help="Configure 2x Retina HiDPI canvas (default 2560x1600 -> 1280x800@2x logical)")
     pb.add_argument("--storage", choices=("nvme", "sata"), default="nvme",
                     help="Root disk controller: nvme (multi-queue PCIe NVMe, default) or sata (AHCI)")
     pb.add_argument("--keep-overlay", action="store_true", help="Reuse existing qcow2 overlay")
@@ -567,6 +624,7 @@ def main() -> int:
     pcl.add_argument("y", type=int)
     pcl.add_argument("--clicks", type=int, default=1)
     pcl.add_argument("--move-only", action="store_true")
+    pcl.add_argument("--screen", default=None, help="Override logical screen bounds WxH for abs scaling")
     pcl.set_defaults(func=cmd_click)
 
     pk = sub.add_parser("key", help="Send QMP key chord")
