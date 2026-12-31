@@ -94,13 +94,13 @@ unsafe fn run_oneshot_watch(path_cptr: *const u8, path_bytes: &[u8]) -> i32 {
             }
         }
         let _ = bsd_syscall6(
-            SYS_NANOSLEEP,
-            (&nap as *const Timespec) as u64,
+            SYS_SEMWAIT_SIGNAL,
             0,
             0,
-            0,
-            0,
-            0,
+            1,
+            1,
+            nap.tv_sec.max(0) as u64,
+            nap.tv_nsec.clamp(0, 999_999_999) as u64,
         );
     }
     let _ = bsd_syscall6(SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0);

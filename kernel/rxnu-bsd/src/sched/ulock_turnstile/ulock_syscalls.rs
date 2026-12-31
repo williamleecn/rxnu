@@ -312,6 +312,8 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
     let gs_now = current_syscall_user_gs_base();
     let _in_flight_guard = UlockWaitInFlightGuard::enter();
 
+    // Read user memory BEFORE acquiring `GLOBAL_PREEMPT_SCHED` to prevent `SCHED -> VM` lock inversion.
+    let matches_now = check_ulock_memory_matches(&proc, op, uaddr, expected).unwrap_or(false);
     let mut g = GLOBAL_PREEMPT_SCHED.lock();
     let Some(sched) = g.as_mut() else {
         return SyscallAction::ReturnToUser(0);
@@ -324,7 +326,7 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
         sched.tasks[cur].syscalls_made += 1;
     }
     let waiter_tid = sched.tasks[cur].tid;
-    if !check_ulock_memory_matches(&proc, op, uaddr, expected).unwrap_or(false) {
+    if !matches_now {
         return SyscallAction::ReturnToUser(turnstile_waiter_count(key) as i64);
     }
     if interruptible

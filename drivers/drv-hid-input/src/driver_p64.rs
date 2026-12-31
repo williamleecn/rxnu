@@ -166,6 +166,7 @@ impl Driver<PciBus> for VirtioHidDriver {
         ) = {
             let mmio = common_bar_mmio.try_access().ok_or(KernReturn::Failure)?;
             mmio.write_u8(c_off + 0x14, 0).map_err(|_| KernReturn::Failure)?;
+            mmio.write_u8(c_off + 0x14, 1).map_err(|_| KernReturn::Failure)?;
             mmio.write_u8(c_off + 0x14, 3).map_err(|_| KernReturn::Failure)?;
 
             mmio.write_u32(c_off, 1).map_err(|_| KernReturn::Failure)?;
@@ -180,6 +181,9 @@ impl Driver<PciBus> for VirtioHidDriver {
             mmio.write_u32(c_off + 0x0C, neg_hi)
                 .map_err(|_| KernReturn::Failure)?;
             mmio.write_u8(c_off + 0x14, 11).map_err(|_| KernReturn::Failure)?;
+            if (mmio.read_u8(c_off + 0x14).map_err(|_| KernReturn::Failure)? & 0x08) == 0 {
+                return Err(KernReturn::Failure);
+            }
 
             let d_mmio = dev_bar_mmio.try_access().ok_or(KernReturn::Failure)?;
             let name_len =
@@ -213,8 +217,11 @@ impl Driver<PciBus> for VirtioHidDriver {
             let _ = d_mmio.write_u8(d_off, VIRTIO_INPUT_CFG_UNSET);
 
             mmio.write_u16(c_off + 0x16, 0).map_err(|_| KernReturn::Failure)?;
-            let max_qsz = mmio.read_u16(c_off + 0x18).unwrap_or(64);
-            let qsz = if max_qsz == 0 { 64 } else { max_qsz.clamp(8, 64) };
+            let max_qsz = mmio.read_u16(c_off + 0x18).map_err(|_| KernReturn::Failure)?;
+            if max_qsz == 0 {
+                return Err(KernReturn::NotSupported);
+            }
+            let qsz = max_qsz.clamp(8, 64);
             mmio.write_u16(c_off + 0x18, qsz).map_err(|_| KernReturn::Failure)?;
             let noff = mmio.read_u16(c_off + 0x1E).map_err(|_| KernReturn::Failure)?;
             let ring_addr = if iova_active {

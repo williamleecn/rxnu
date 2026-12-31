@@ -30,16 +30,19 @@ impl XnuSyscallRouter {
             XnuSyscall::UnixBsd(SYS_SYSCALL) => {
                 let target_num = (frame.arg0_rdi as u32) & 0x00FF_FFFF;
                 if target_num == SYS_SYSCALL {
-                    return SyscallAction::ReturnBsdError(Errno::Einval.code());
+                    return SyscallAction::ReturnBsdError(Errno::Enosys.code());
                 }
-                let stack_arg6 = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(frame.user_rsp.wrapping_add(8), 8)
-                    .ok()
-                    .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-                    .unwrap_or(0);
+                let (stack_arg6, next_rsp) = if frame.user_rsp != 0 {
+                    let Some(sp) = frame.user_rsp.checked_add(8) else {
+                        return SyscallAction::ReturnBsdError(Errno::Efault.code());
+                    };
+                    let Ok(b) = proc.task.vm.lock().read_user_bytes(sp, 8) else {
+                        return SyscallAction::ReturnBsdError(Errno::Efault.code());
+                    };
+                    (u64::from_le_bytes(b.try_into().unwrap()), sp)
+                } else {
+                    (0, 0)
+                };
                 let shifted = SyscallFrame {
                     raw_rax: ((SYSCALL_CLASS_UNIX as u64) << SYSCALL_CLASS_SHIFT)
                         | (target_num as u64),
@@ -49,6 +52,7 @@ impl XnuSyscallRouter {
                     arg3_r10: frame.arg4_r8,
                     arg4_r8: frame.arg5_r9,
                     arg5_r9: stack_arg6,
+                    user_rsp: next_rsp,
                     ..*frame
                 };
                 self.dispatch(proc, &shifted, stats)
@@ -138,6 +142,11 @@ impl XnuSyscallRouter {
                 self.dispatch_fork_or_vfork(proc, fk_num, frame, stats)
             }
             XnuSyscall::UnixBsd(SYS_EXECVE) => self.dispatch_execve(proc, frame, stats),
+            XnuSyscall::UnixBsd(SYS_POSIX_SPAWN)
+                if self.is_posix_spawn_setexec(proc, frame) =>
+            {
+                self.dispatch_posix_spawn_setexec(proc, frame, stats)
+            }
             XnuSyscall::UnixBsd(SYS_PIPE) => {
                 stats.bsd_syscalls += 1;
                 match super::sockopt_pipe_p73::handle_sys_pipe_p73(proc) {

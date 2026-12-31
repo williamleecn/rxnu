@@ -144,10 +144,7 @@ impl IokitMigServer {
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
         let is_root = caller.uid == 0 || caller.effective_uid() == 0;
-        let is_with_flavor = matches!(
-            req_hdr.msgh_id,
-            4008 | MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR
-        );
+        let is_with_flavor = req_hdr.msgh_id == MIG_PROCESSOR_SET_TASKS_WITH_FLAVOR;
         let mut filter_caller_uid_only = false;
 
         if is_with_flavor {

@@ -48,6 +48,7 @@ pub const FORK_TYPE_RSRC: u8 = 0xFF;
 pub const HARD_LINK_FILE_TYPE: u32 = 0x686C_6E6B;
 pub const HARD_LINK_CREATOR: u32 = 0x6866_732B;
 pub const HFS_PRIVATE_METADATA_DIR_NAME: &str = ".HFS+ Private Directory Data\r";
+pub const HFS_PRIVATE_FILE_DATA_DIR_NAME: &str = "\0\0\0\0HFS+ Private Data";
 
 /// POSIX / BSD `fileMode` (`st_mode`) file type masks inside `HFSPlusBSDInfo`.
 pub const S_IFMT: u16 = 0o170000;

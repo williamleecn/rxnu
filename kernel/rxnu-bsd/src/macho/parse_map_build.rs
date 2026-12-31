@@ -50,7 +50,7 @@ pub fn parse_macho64(raw_bytes: &[u8]) -> BsdResult<ParsedMachO64> {
         }
         let cmd = read_u32_le(bytes, pos)?;
         let cmdsize = read_u32_le(bytes, pos + 4)? as usize;
-        if cmdsize < 8 || pos + cmdsize > cmds_end {
+        if cmdsize < 8 || pos.checked_add(cmdsize).map_or(true, |e| e > cmds_end) {
             return Err(Errno::Enoexec);
         }
         let lc_slice = &bytes[pos..pos + cmdsize];
@@ -83,6 +83,17 @@ pub fn parse_macho64(raw_bytes: &[u8]) -> BsdResult<ParsedMachO64> {
                                 break;
                             }
                         }
+                    }
+                }
+                if vmsize > 0 && segname != "__PAGEZERO" {
+                    let seg_end = vmaddr.checked_add(vmsize).ok_or(Errno::Enoexec)?;
+                    if segments.iter().any(|s: &MachSegment64| {
+                        s.vmsize > 0
+                            && s.segname != "__PAGEZERO"
+                            && vmaddr < s.vmaddr.saturating_add(s.vmsize)
+                            && seg_end > s.vmaddr
+                    }) {
+                        return Err(Errno::Enoexec);
                     }
                 }
                 segments.push(MachSegment64 {
@@ -225,6 +236,15 @@ pub fn parse_macho64_from_source(source: &Arc<dyn FilePageSource>) -> BsdResult<
         }
     }
     hdr_buf.truncate(got);
+    if hdr_buf.len() >= 24 {
+        let sizeofcmds = u32::from_le_bytes([hdr_buf[20], hdr_buf[21], hdr_buf[22], hdr_buf[23]]) as usize;
+        let needed = 32usize.saturating_add(sizeofcmds);
+        if needed > hdr_buf.len() && needed <= 512 * 1024 && file_len >= needed {
+            hdr_buf.resize(needed, 0);
+            let got2 = source.read_at(0, &mut hdr_buf).map_err(Errno::from_kern_return)?;
+            hdr_buf.truncate(got2);
+        }
+    }
     parse_macho64(&hdr_buf)
 }
 
@@ -251,15 +271,23 @@ pub fn map_macho64_lazy_from_source(
 
     let file_len = source.file_len();
     let mut mh_header_vaddr = None;
+    let mut mapped_ranges: Vec<(u64, u64)> = Vec::with_capacity(parsed.segments.len());
 
     for seg in &parsed.segments {
         if seg.segname == "__PAGEZERO" || seg.vmsize == 0 {
             continue;
         }
-        if seg.fileoff.saturating_add(seg.filesize) > file_len || seg.filesize > seg.vmsize {
+        if seg.fileoff.checked_add(seg.filesize).map_or(true, |e| e > file_len) || seg.filesize > seg.vmsize {
             return Err(Errno::Enoexec);
         }
         let target_va = seg.vmaddr.checked_add(slide).ok_or(Errno::Enoexec)?;
+        let seg_end = target_va.checked_add(seg.vmsize).ok_or(Errno::Enoexec)?;
+        if seg_end > 0x0000_8000_0000_0000
+            || mapped_ranges.iter().any(|&(s, e)| target_va < e && seg_end > s)
+        {
+            return Err(Errno::Enoexec);
+        }
+        mapped_ranges.push((target_va, seg_end));
         let prot = VmProt::from_mach_prot(seg.initprot & 0x07).map_err(Errno::from_kern_return)?;
 
         if seg.fileoff == 0 && seg.filesize >= 32 {

@@ -38,7 +38,8 @@ pub fn copyin_mach_message_from_task(
         (dest, d_hold, rep)
     };
 
-    let complex_res: Result<Option<(Vec<KmsgDescriptor>, Vec<u8>)>, u32> = (|| {
+    let mut descs: Vec<KmsgDescriptor> = Vec::new();
+    let complex_res: Result<Option<Vec<u8>>, u32> = (|| {
         if !hdr.is_complex() {
             return Ok(None);
         }
@@ -51,7 +52,7 @@ pub fn copyin_mach_message_from_task(
             return Err(MACH_SEND_INVALID_HEADER);
         }
         let mut cursor = MachMsgHeaderWire::SIZE + 4;
-        let mut descs = Vec::with_capacity(desc_count);
+        descs.reserve(desc_count);
 
         for _ in 0..desc_count {
             if cursor + 12 > packet.len() {
@@ -175,11 +176,21 @@ pub fn copyin_mach_message_from_task(
                         let mut ipc = sender.ipc.lock();
                         for ch in raw_names.chunks_exact(4) {
                             let pn = PortName(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
-                            let r = copyin_port_right(&mut ipc, pn, disp)?;
-                            if let Some(ref rf) = r {
-                                out_disp = rf.kind.wire_disposition();
+                            match copyin_port_right(&mut ipc, pn, disp) {
+                                Ok(r) => {
+                                    if let Some(ref rf) = r {
+                                        out_disp = rf.kind.wire_disposition();
+                                    }
+                                    rights.push(r);
+                                }
+                                Err(e) => {
+                                    drop(ipc);
+                                    for prev in rights.into_iter().flatten() {
+                                        prev.abort_without_notify();
+                                    }
+                                    return Err(e);
+                                }
                             }
-                            rights.push(r);
                         }
                     }
                     descs.push(KmsgDescriptor::OolPorts {
@@ -194,11 +205,26 @@ pub fn copyin_mach_message_from_task(
             }
         }
         let trailing = packet[cursor..].to_vec();
-        Ok(Some((descs, trailing)))
+        Ok(Some(trailing))
     })();
     let complex_descriptors = match complex_res {
-        Ok(cd) => cd,
+        Ok(Some(trailing)) => Some((descs, trailing)),
+        Ok(None) => None,
         Err(send_err) => {
+            for d in descs {
+                match d {
+                    KmsgDescriptor::Port(Some(r), _)
+                    | KmsgDescriptor::GuardedPort { right: Some(r), .. } => {
+                        r.abort_without_notify();
+                    }
+                    KmsgDescriptor::OolPorts { rights, .. } => {
+                        for r in rights.into_iter().flatten() {
+                            r.abort_without_notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if let Some(rr) = reply_right {
                 rr.abort_without_notify();
             }

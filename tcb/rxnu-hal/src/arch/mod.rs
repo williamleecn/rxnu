@@ -389,7 +389,7 @@ mod hw {
         let star_val: u64 = ((USER_CS32_COMPAT as u64 | 3) << 48) | ((KERNEL_CS as u64) << 32);
         wrmsr(0xC000_0081, star_val);
         wrmsr(0xC000_0082, syscall_entry_stub as *const () as usize as u64);
-        wrmsr(0xC000_0084, (1 << 8) | (1 << 9) | (1 << 10));
+        wrmsr(0xC000_0084, (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18));
     }
 
     pub unsafe fn load_gdt_and_idt_on_secondary_cpu(cpu_slot: u16) {
@@ -400,28 +400,7 @@ mod hw {
     pub unsafe fn init_cpu_tables_and_syscalls() {
         enable_cpu_simd_and_fpu();
 
-        IDT[0] = IdtEntry::new_gate(isr_divide_error as *const () as usize as u64, 0);
-        IDT[3] = IdtEntry::new_user_gate(isr_breakpoint as *const () as usize as u64, 0);
-        IDT[6] = IdtEntry::new_gate(isr_invalid_opcode as *const () as usize as u64, 0);
-        IDT[7] = IdtEntry::new_gate(isr_device_not_available as *const () as usize as u64, 0);
-        IDT[8] = IdtEntry::new_gate(isr_double_fault as *const () as usize as u64, 1);
-        IDT[13] = IdtEntry::new_gate(isr_general_protection as *const () as usize as u64, 0);
-        IDT[14] = IdtEntry::new_gate(isr_page_fault as *const () as usize as u64, 0);
-        IDT[16] = IdtEntry::new_gate(isr_x87_fpu_error as *const () as usize as u64, 0);
-        IDT[19] = IdtEntry::new_gate(isr_simd_fp_exception as *const () as usize as u64, 0);
-        IDT[32] = IdtEntry::new_gate(isr_lapic_timer as *const () as usize as u64, 0);
-        IDT[48] = IdtEntry::new_gate(isr_pcie_msi_30 as *const () as usize as u64, 0);
-        IDT[49] = IdtEntry::new_gate(isr_pcie_msi_31 as *const () as usize as u64, 0);
-        IDT[50] = IdtEntry::new_gate(isr_pcie_msi_32 as *const () as usize as u64, 0);
-        IDT[51] = IdtEntry::new_gate(isr_pcie_msi_33 as *const () as usize as u64, 0);
-        IDT[52] = IdtEntry::new_gate(isr_pcie_msi_34 as *const () as usize as u64, 0);
-        IDT[53] = IdtEntry::new_gate(isr_pcie_msi_35 as *const () as usize as u64, 0);
-        IDT[54] = IdtEntry::new_gate(isr_pcie_msi_36 as *const () as usize as u64, 0);
-        IDT[65] = IdtEntry::new_gate(isr_smp_ipi_41 as *const () as usize as u64, 0);
-        IDT[66] = IdtEntry::new_gate(isr_smp_work_42 as *const () as usize as u64, 0);
-        IDT[67] = IdtEntry::new_gate(isr_tlb_shootdown_43 as *const () as usize as u64, 0);
-        IDT[68] = IdtEntry::new_gate(isr_smp_ring3_wake_44 as *const () as usize as u64, 0);
-        IDT[255] = IdtEntry::new_gate(isr_lapic_spurious as *const () as usize as u64, 0);
+        install_idt_gates(&mut *core::ptr::addr_of_mut!(IDT));
 
         init_per_cpu_gdt_tss_and_syscall_msrs(0);
     }

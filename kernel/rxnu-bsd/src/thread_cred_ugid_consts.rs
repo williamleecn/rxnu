@@ -33,11 +33,11 @@ pub const SYS_ISSETUGID: u32 = 327;
 pub const KERN_THREAD_CRED_UGID_SUMMARY_OID: i32 = 198;
 pub const CTL_KERN_THREAD_CRED_UGID_SUMMARY: i32 = KERN_THREAD_CRED_UGID_SUMMARY_OID;
 
-/// XNU `bsd/sys/kauth.h` `KAUTH_UID_NONE` (`(uid_t)-2` / `!0u32` `0xFFFF_FFFF` revert sentinel).
-pub const KAUTH_UID_NONE: u32 = !0u32;
+/// XNU `bsd/sys/kauth.h` `KAUTH_UID_NONE` (`~(uid_t)0 - 100` = `0xFFFF_FF9B` revert sentinel).
+pub const KAUTH_UID_NONE: u32 = (!0u32) - 100;
 
-/// XNU `bsd/sys/kauth.h` `KAUTH_GID_NONE` (`0xFFFF_FFFF` revert sentinel).
-pub const KAUTH_GID_NONE: u32 = !0u32;
+/// XNU `bsd/sys/kauth.h` `KAUTH_GID_NONE` (`~(gid_t)0 - 100` = `0xFFFF_FF9B` revert sentinel).
+pub const KAUTH_GID_NONE: u32 = (!0u32) - 100;
 
 /// Wire byte length of a single 128-bit Darwin `guid_t` entry (`16` bytes).
 pub const GUID_WIRE_BYTES: usize = 16;

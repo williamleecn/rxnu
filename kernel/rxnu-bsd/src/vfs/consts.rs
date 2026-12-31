@@ -32,7 +32,7 @@ pub const SEEK_END: i32 = 2;
 pub const SEEK_HOLE: i32 = 3;
 pub const SEEK_DATA: i32 = 4;
 
-pub const MAX_SYMLINK_HOPS: usize = 16;
+pub const MAX_SYMLINK_HOPS: usize = 32;
 pub const MAX_RAMFS_FILE_BYTES: usize = 1024 * 1024 * 1024;
 
 // Darwin `sys/stdio.h` (`renameatx_np`) & `sys/stat.h` (`chflags`):

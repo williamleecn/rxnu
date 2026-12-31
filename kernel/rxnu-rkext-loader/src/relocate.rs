@@ -116,7 +116,11 @@ pub fn load_rkext_elf(
     }
     let got_start_in_ro = ro_buf.len();
     let max_got_slots = needed_got_syms.len();
-    ro_buf.resize(got_start_in_ro + max_got_slots * 8, 0);
+    let got_end = max_got_slots.checked_mul(8).and_then(|b| got_start_in_ro.checked_add(b)).ok_or(RkextLoadError::OutOfBoundsOffset)?;
+    if got_end > 64 * 1024 * 1024 {
+        return Err(RkextLoadError::OutOfBoundsOffset);
+    }
+    ro_buf.resize(got_end, 0);
 
     let ro_pages = (ro_buf.len() + PAGE_SIZE - 1) / PAGE_SIZE;
     let rw_base_byte = (rx_pages + ro_pages) * PAGE_SIZE;
@@ -136,7 +140,7 @@ pub fn load_rkext_elf(
     } else {
         (rw_buf.len() + PAGE_SIZE - 1) / PAGE_SIZE
     };
-    let total_pages = rx_pages + ro_pages + rw_pages;
+    let total_pages = rx_pages.checked_add(ro_pages).and_then(|p| p.checked_add(rw_pages)).ok_or(RkextLoadError::OutOfBoundsOffset)?;
 
     // Locate `.symtab` and its linked `.strtab`.
     let symtab_sh = shdrs
@@ -174,7 +178,8 @@ pub fn load_rkext_elf(
                         .get(sym.st_shndx as usize)
                         .and_then(|x| *x)
                     {
-                        entry_offset_opt = Some(sec_base + (sym.st_value as usize));
+                        let val_usz = usize::try_from(sym.st_value).map_err(|_| RkextLoadError::OutOfBoundsOffset)?;
+                        entry_offset_opt = Some(sec_base.checked_add(val_usz).ok_or(RkextLoadError::OutOfBoundsOffset)?);
                     }
                 }
             }
@@ -236,7 +241,14 @@ pub fn load_rkext_elf(
                     addend: r_addend,
                     kind: RelocKind::Rel32,
                 }),
-                R_X86_64_32 | R_X86_64_32S => relocs.push(VerifiedRelocPatch {
+                R_X86_64_32 => relocs.push(VerifiedRelocPatch {
+                    patch_offset,
+                    target_addr: sym_addr,
+                    is_module_relative_target: is_mod_rel,
+                    addend: r_addend,
+                    kind: RelocKind::Unsigned32,
+                }),
+                R_X86_64_32S => relocs.push(VerifiedRelocPatch {
                     patch_offset,
                     target_addr: sym_addr,
                     is_module_relative_target: is_mod_rel,
@@ -312,18 +324,29 @@ fn append_section_aligned(
     sh: &Shdr64,
     bucket: &mut Vec<u8>,
 ) -> Result<usize, RkextLoadError> {
+    const MAX_BUCKET_BYTES: usize = 64 * 1024 * 1024;
     let align = sh.sh_addralign.max(1);
+    if !align.is_power_of_two() || align > PAGE_SIZE {
+        return Err(RkextLoadError::InvalidElfHeader);
+    }
     let rem = bucket.len() % align;
     if rem != 0 {
-        bucket.resize(bucket.len() + (align - rem), 0);
+        let padded = bucket.len().checked_add(align - rem).ok_or(RkextLoadError::OutOfBoundsOffset)?;
+        if padded > MAX_BUCKET_BYTES {
+            return Err(RkextLoadError::OutOfBoundsOffset);
+        }
+        bucket.resize(padded, 0);
     }
     let start_off = bucket.len();
+    let end_off = start_off.checked_add(sh.sh_size).ok_or(RkextLoadError::OutOfBoundsOffset)?;
+    if end_off > MAX_BUCKET_BYTES {
+        return Err(RkextLoadError::OutOfBoundsOffset);
+    }
     if sh.sh_type == SHT_NOBITS {
-        bucket.resize(start_off + sh.sh_size, 0);
+        bucket.resize(end_off, 0);
     } else if sh.sh_type == SHT_PROGBITS || sh.sh_size > 0 {
-        let bytes = elf
-            .get(sh.sh_offset..sh.sh_offset.saturating_add(sh.sh_size))
-            .ok_or(RkextLoadError::TruncatedElf)?;
+        let file_end = sh.sh_offset.checked_add(sh.sh_size).ok_or(RkextLoadError::TruncatedElf)?;
+        let bytes = elf.get(sh.sh_offset..file_end).ok_or(RkextLoadError::TruncatedElf)?;
         bucket.extend_from_slice(bytes);
     }
     Ok(start_off)
@@ -349,5 +372,6 @@ fn resolve_symbol(
         .get(sym.st_shndx as usize)
         .and_then(|x| *x)
         .ok_or(RkextLoadError::OutOfBoundsOffset)?;
-    Ok(((sec_base as u64) + sym.st_value, true))
+    let addr = (sec_base as u64).checked_add(sym.st_value).ok_or(RkextLoadError::OutOfBoundsOffset)?;
+    Ok((addr, true))
 }

@@ -212,7 +212,16 @@ impl RamFs {
     }
 
     pub fn resolve_path_with_symlinks(&self, path: &str, follow_leaf: bool) -> BsdResult<String> {
-        self.resolve_path_unlocked(path, follow_leaf)
+        let trailing_slash = path.ends_with('/') && !path.bytes().all(|b| b == b'/');
+        let resolved = self.resolve_path_unlocked(path, follow_leaf || trailing_slash)?;
+        if trailing_slash {
+            if let Ok(st) = self.stat_path_ex(&resolved, false) {
+                if (st.mode & 0o170000) != 0o040000 {
+                    return Err(Errno::Enotdir);
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     pub fn insert_symlink(&self, path: &str, target: &str) -> BsdResult<()> {

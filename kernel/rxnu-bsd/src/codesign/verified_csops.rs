@@ -278,12 +278,19 @@ pub fn evaluate_csops_syscall(
     };
 
     let write_user = |bytes: &[u8]| -> BsdResult<()> {
+        if user_addr == 0 {
+            return Err(Errno::Efault);
+        }
         caller.task.vm.lock().write_user_bytes(user_addr, bytes).map_err(Errno::from_kern_return)
     };
 
+    let is_self_or_root = raw_pid == 0
+        || (raw_pid as u32) == caller.pid
+        || caller.euid.load(core::sync::atomic::Ordering::Acquire) == 0;
+
     let copy_cs_blob = |blob: &[u8]| -> BsdResult<i64> {
         if user_addr == 0 {
-            return Err(Errno::Erange);
+            return Err(if user_size >= blob.len() { Errno::Efault } else { Errno::Erange });
         }
         if user_size < blob.len() {
             let hdr_take = user_size.min(8).min(blob.len());
@@ -302,16 +309,15 @@ pub fn evaluate_csops_syscall(
                 return Err(Errno::Erange);
             }
             let st = target_sig.lock().status_flags;
-            if user_addr != 0 {
-                write_user(&st.to_le_bytes())?;
-            }
+            write_user(&st.to_le_bytes())?;
             Ok(0)
         }
-        CS_OPS_MARKINVALID => { target_sig.lock().status_flags &= !CS_VALID; Ok(0) }
-        CS_OPS_MARKHARD => { target_sig.lock().status_flags |= CS_HARD; Ok(0) }
-        CS_OPS_MARKKILL => { target_sig.lock().status_flags |= CS_KILL; Ok(0) }
-        CS_OPS_MARKRESTRICT => { target_sig.lock().status_flags |= CS_RESTRICT; Ok(0) }
+        CS_OPS_MARKINVALID => { if !is_self_or_root { return Err(Errno::Eperm); } target_sig.lock().status_flags &= !CS_VALID; Ok(0) }
+        CS_OPS_MARKHARD => { if !is_self_or_root { return Err(Errno::Eperm); } target_sig.lock().status_flags |= CS_HARD; Ok(0) }
+        CS_OPS_MARKKILL => { if !is_self_or_root { return Err(Errno::Eperm); } target_sig.lock().status_flags |= CS_KILL; Ok(0) }
+        CS_OPS_MARKRESTRICT => { if !is_self_or_root { return Err(Errno::Eperm); } target_sig.lock().status_flags |= CS_RESTRICT; Ok(0) }
         CS_OPS_SET_STATUS => {
+            if !is_self_or_root { return Err(Errno::Eperm); }
             if user_addr != 0 && user_size >= 4 {
                 let raw = caller.task.vm.lock().read_user_bytes(user_addr, 4).map_err(Errno::from_kern_return)?;
                 let add = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
@@ -325,9 +331,7 @@ pub fn evaluate_csops_syscall(
                 return Err(Errno::Erange);
             }
             let cdh = target_sig.lock().cdhash;
-            if user_addr != 0 {
-                write_user(&cdh)?;
-            }
+            write_user(&cdh)?;
             Ok(0)
         }
         CS_OPS_IDENTITY | CS_OPS_TEAMID => {
@@ -359,17 +363,17 @@ pub fn evaluate_csops_syscall(
         }
         CS_OPS_PIDOFFSET => {
             if user_size < 8 { return Err(Errno::Erange); }
-            if user_addr != 0 { write_user(&0u64.to_le_bytes())?; }
+            write_user(&0u64.to_le_bytes())?;
             Ok(0)
         }
-        CS_OPS_CLEARINSTALLER => Ok(0),
-        CS_OPS_CLEARPLATFORM => { target_sig.lock().status_flags &= !CS_PLATFORM_BINARY; Ok(0) }
-        CS_OPS_CLEAR_LV => { target_sig.lock().status_flags &= !CS_REQUIRE_LV; Ok(0) }
+        CS_OPS_CLEARINSTALLER => { if !is_self_or_root { return Err(Errno::Eperm); } Ok(0) }
+        CS_OPS_CLEARPLATFORM => { if !is_self_or_root { return Err(Errno::Eperm); } target_sig.lock().status_flags &= !CS_PLATFORM_BINARY; Ok(0) }
+        CS_OPS_CLEAR_LV => { if !is_self_or_root { return Err(Errno::Eperm); } target_sig.lock().status_flags &= !CS_REQUIRE_LV; Ok(0) }
         CS_OPS_VALIDATION_CATEGORY => {
             if user_size < 4 { return Err(Errno::Erange); }
             let st = target_sig.lock().status_flags;
             let cat: u32 = if (st & CS_PLATFORM_BINARY) != 0 { CS_VALIDATION_CATEGORY_PLATFORM } else if (st & CS_ADHOC) != 0 { CS_VALIDATION_CATEGORY_NONE } else { CS_VALIDATION_CATEGORY_DEVELOPER_ID };
-            if user_addr != 0 { write_user(&cat.to_le_bytes())?; }
+            write_user(&cat.to_le_bytes())?;
             Ok(0)
         }
         CS_OPS_CDHASH_WITH_INFO => {
@@ -377,9 +381,9 @@ pub fn evaluate_csops_syscall(
             let mut out = [0u8; CS_CDHASH_LEN + 4];
             out[..CS_CDHASH_LEN].copy_from_slice(&target_sig.lock().cdhash);
             out[CS_CDHASH_LEN..].copy_from_slice(&(CS_HASHTYPE_SHA256 as u32).to_le_bytes());
-            if user_addr != 0 { write_user(&out)?; }
+            write_user(&out)?;
             Ok(0)
         }
-        _ => Ok(0),
+        _ => Err(Errno::Einval),
     }
 }

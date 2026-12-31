@@ -17,7 +17,7 @@ impl PagePerms {
     pub const KERNEL_RW: Self = Self { writable: true, executable: false, user: false, uncacheable: false };
     pub const KERNEL_RX: Self = Self { writable: false, executable: true, user: false, uncacheable: false };
     pub const KERNEL_MMIO_UC: Self = Self { writable: true, executable: false, user: false, uncacheable: true };
-    pub const USER_RO_COMMPAGE: Self = Self { writable: false, executable: true, user: true, uncacheable: false };
+    pub const USER_RO_COMMPAGE: Self = Self { writable: false, executable: false, user: true, uncacheable: false };
     pub const USER_RX: Self = Self { writable: false, executable: true, user: true, uncacheable: false };
     pub const USER_RO: Self = Self { writable: false, executable: false, user: true, uncacheable: false };
     pub const USER_RW: Self = Self { writable: true, executable: false, user: true, uncacheable: false };
@@ -189,7 +189,7 @@ pub(super) unsafe fn raw_unmap_4k_in_pml4(
     Ok(old & PTE_ADDR_MASK)
 }
 
-pub(super) unsafe fn raw_translate_in_pml4(pml4_pa: u64, vaddr: u64) -> Option<u64> {
+pub(crate) unsafe fn raw_translate_in_pml4(pml4_pa: u64, vaddr: u64) -> Option<u64> {
     if pml4_pa == 0 {
         return None;
     }

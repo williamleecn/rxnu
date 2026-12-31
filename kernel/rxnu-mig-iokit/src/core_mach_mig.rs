@@ -319,19 +319,20 @@ impl IokitMigServer {
                 words.extend_from_slice(&pw[..out_cnt]);
             }
             22 | 23 => {
-                // `#pragma pack(4)` `struct task_vm_info` (`95` `u32` words = `380` B `TASK_VM_INFO_REV7_COUNT`):
+                // `#pragma pack(4)` `struct task_vm_info` (`93` `u32` words = `372` B `TASK_VM_INFO_COUNT`):
                 // - `+48`  (`w[12..13]`): `internal`, `+56` (`w[14..15]`): `internal_peak`
                 // - `+64`  (`w[16..17]`): `external`, `+72` (`w[18..19]`): `external_peak`
                 // - `+104` (`w[26..27]`): `purgeable_volatile_resident` (`PURG` = `0`)
-                // - `+120` (`w[30..31]`): `phys_footprint` (`MEM` in `top`!)
-                // - `+144` (`w[36..37]`): `compressed` (`CMPRS` = `0`)
-                let out_cnt = cnt.min(95);
+                // - `+120` (`w[30..31]`): `compressed` (`CMPRS` = `0`)
+                // - `+144` (`w[36..37]`): `phys_footprint` (`MEM` in `top`!)
+                // - `+168` (`w[42..43]`): `ledger_phys_footprint_peak`
+                let out_cnt = cnt.min(93);
                 let ext_bytes = ((ffaults as u64).max(1) * 4096).min((res_bytes / 4).max(4096));
                 let int_bytes = res_bytes.saturating_sub(ext_bytes).max(4096);
                 let eff_res = res_bytes.max(int_bytes + ext_bytes);
                 let eff_virt = virt_bytes.max(eff_res);
                 let footprint = int_bytes;
-                let mut w = [0u32; 95];
+                let mut w = [0u32; 93];
                 w[0] = eff_virt as u32;
                 w[1] = (eff_virt >> 32) as u32;
                 w[2] = vmas.max(1) as u32;
@@ -348,12 +349,10 @@ impl IokitMigServer {
                 w[17] = (ext_bytes >> 32) as u32;
                 w[18] = ext_bytes as u32;
                 w[19] = (ext_bytes >> 32) as u32;
-                w[30] = footprint as u32;
-                w[31] = (footprint >> 32) as u32;
-                w[46] = footprint as u32;
-                w[47] = (footprint >> 32) as u32;
-                w[70] = footprint as u32;
-                w[71] = (footprint >> 32) as u32;
+                w[36] = footprint as u32;
+                w[37] = (footprint >> 32) as u32;
+                w[42] = footprint as u32;
+                w[43] = (footprint >> 32) as u32;
                 words.clear();
                 words.extend_from_slice(&w[..out_cnt]);
             }

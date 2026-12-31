@@ -154,22 +154,6 @@ fn drop_and_wake_psynch_mutex_key_locked(
     (dec.ret_bits, woke_any)
 }
 
-fn drop_and_wake_psynch_mutex_locked(
-    sched: &mut SchedulerInner,
-    proc: &BsdProcess,
-    caller_tid: u64,
-    uaddr: u64,
-    mgen: u32,
-    ugen: u32,
-    flags: u32,
-) -> u32 {
-    let (key, is_pshared) = resolve_psynch_key(proc, uaddr, flags);
-    drop_and_wake_psynch_mutex_key_locked(
-        sched, proc, caller_tid, key, is_pshared, mgen, ugen, true,
-    )
-    .0
-}
-
 pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallAction {
     let (proc, tid) = {
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
@@ -236,13 +220,15 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
             let mgen = frame.arg1_rsi as u32;
             let ugen = frame.arg2_rdx as u32;
             let flags = frame.arg4_r8 as u32;
+            let (key, is_pshared) = resolve_psynch_key(&proc, uaddr, flags);
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
             let Some(sched) = g.as_mut() else {
                 let (bits, _) = proc.psynch.mutex_drop(uaddr, mgen, ugen);
                 return SyscallAction::ReturnToUser(bits as i64);
             };
-            let bits =
-                drop_and_wake_psynch_mutex_locked(sched, &proc, tid, uaddr, mgen, ugen, flags);
+            let (bits, _) = drop_and_wake_psynch_mutex_key_locked(
+                sched, &proc, tid, key, is_pshared, mgen, ugen, true,
+            );
             SyscallAction::ReturnToUser(bits as i64)
         }
         SYS_PSYNCH_CVSIGNAL | SYS_PSYNCH_CVBROAD => {

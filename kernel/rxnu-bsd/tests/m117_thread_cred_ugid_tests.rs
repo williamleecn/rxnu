@@ -50,8 +50,8 @@ fn test_m117_01_constants_and_kauth_revert_sentinels() {
     assert_eq!(SYS_SETTID_WITH_PID, 311);
     assert_eq!(SYS_ISSETUGID, 327);
     assert_eq!(KERN_THREAD_CRED_UGID_SUMMARY_OID, 198);
-    assert_eq!(KAUTH_UID_NONE, !0u32);
-    assert_eq!(KAUTH_GID_NONE, !0u32);
+    assert_eq!(KAUTH_UID_NONE, 0xFFFF_FF9B);
+    assert_eq!(KAUTH_GID_NONE, 0xFFFF_FF9B);
     assert_eq!((GUID_WIRE_BYTES, MAX_GUID_GROUP_ENTRIES, MAX_GUID_GROUPS_BUF_BYTES), (16, 16, 256));
 }
 

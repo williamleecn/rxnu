@@ -318,9 +318,15 @@ impl ConnectxSubsystem {
     ) -> BsdResult<()> {
         let (_, dst_sa, abs_p) = Self::resolve_unix_target(proc, dst_raw)?;
         proc.vfs.net_stack.set_unix_socket_path(sid, &abs_p);
+        proc.vfs.net_stack.set_socket_owner_cred(
+            sid,
+            crate::syscall::net_kq::net_shutdown::snapshot_proc_socket_cred(proc),
+        );
         proc.vfs
             .net_stack
             .connect(sid, dst_sa)
-            .map_err(Errno::from_net_error)
+            .map_err(Errno::from_net_error)?;
+        proc.vfs.net_stack.latch_connected_peer_creds(sid);
+        Ok(())
     }
 }

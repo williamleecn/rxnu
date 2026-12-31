@@ -128,8 +128,8 @@ impl IpcSpace {
             if let Some(slot) = self.slots.get_mut(idx) {
                 if slot.generation == target_name.generation() {
                     if let Some(ref mut e) = slot.entry {
-                        if e.port.kuid() != port.kuid() {
-                            return Err(KernReturn::InvalidName);
+                        if e.port.kuid() != port.kuid() || e.is_port_set {
+                            return Err(KernReturn::NameExists);
                         }
                         match kind {
                             kmsg::InFlightRightKind::Send => {
@@ -166,7 +166,7 @@ impl IpcSpace {
                 self.free_slots.retain(|&f| f != idx);
                 let slot = &mut self.slots[idx];
                 if slot.entry.is_some() {
-                    return Err(KernReturn::InvalidName);
+                    return Err(KernReturn::NameExists);
                 }
                 slot.generation = target_name.generation().max(1);
                 let (su, sou, hr) = match kind {
@@ -316,5 +316,64 @@ impl IpcSpace {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Pre-validates `target_name` for `mach_port_insert_right` before consuming source right.
+    pub fn check_insert_right_target(
+        &self,
+        target_name: PortName,
+        source_name: PortName,
+    ) -> Result<(), KernReturn> {
+        if target_name.raw() == 0 || target_name == PortName::DEAD {
+            return Err(KernReturn::InvalidName);
+        }
+        let idx = target_name.slot_index().ok_or(KernReturn::InvalidName)?;
+        if idx >= 4096 {
+            return Err(KernReturn::InvalidName);
+        }
+        let src_kuid = self.lookup_any_port(source_name).map(|p| p.kuid()).ok();
+        if let Some(slot) = self.slots.get(idx) {
+            if let Some(ref e) = slot.entry {
+                if slot.generation != target_name.generation()
+                    || e.is_port_set
+                    || src_kuid != Some(e.port.kuid())
+                {
+                    return Err(KernReturn::NameExists);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Queries user reference count for `(name, right)` (`MIG 3207 mach_port_get_refs`).
+    pub fn get_port_urefs(&self, name: PortName, right: u32) -> Result<u32, KernReturn> {
+        if name.raw() == 0 || name == PortName::DEAD {
+            return Err(KernReturn::InvalidName);
+        }
+        let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
+        let slot = self.slots.get(idx).ok_or(KernReturn::InvalidName)?;
+        if slot.generation != name.generation() {
+            return Err(KernReturn::InvalidName);
+        }
+        let e = slot.entry.as_ref().ok_or(KernReturn::InvalidName)?;
+        let dead = !e.is_port_set && !e.port.is_active();
+        let cnt = match right {
+            0 => if !dead { e.send_urefs } else { 0 }, // MACH_PORT_RIGHT_SEND
+            1 => u32::from(e.has_receive && !dead),    // MACH_PORT_RIGHT_RECEIVE
+            2 => if !dead { e.send_once_urefs } else { 0 }, // MACH_PORT_RIGHT_SEND_ONCE
+            3 => u32::from(e.is_port_set),             // MACH_PORT_RIGHT_PORT_SET
+            4 => {
+                if dead {
+                    e.send_urefs
+                        .saturating_add(e.send_once_urefs)
+                        .saturating_add(u32::from(e.dead_name_uref_granted))
+                        .max(1)
+                } else {
+                    0
+                }
+            }
+            _ => return Err(KernReturn::InvalidValue),
+        };
+        Ok(cnt)
     }
 }

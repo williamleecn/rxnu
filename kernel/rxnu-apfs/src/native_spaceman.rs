@@ -90,6 +90,9 @@ impl NativeSpaceman {
         let blocks_per_chunk = rd_u32(&blk, 0x24)?;
         let chunks_per_cib = rd_u32(&blk, 0x28)?;
         let cibs_per_cab = rd_u32(&blk, 0x2C)?;
+        if blocks_per_chunk == 0 || chunks_per_cib == 0 {
+            return Err(ApfsError::InvalidImageSize);
+        }
 
         // SD_MAIN at +0x30 (48 bytes)
         let main_block_count = rd_u64(&blk, 0x30)?;
@@ -290,9 +293,12 @@ impl NativeSpaceman {
         pbn: u64,
         count: u64,
     ) -> Result<(), ApfsError> {
-        let min_allocatable = self.ip_base + self.ip_block_count;
+        if self.blocks_per_chunk == 0 {
+            return Err(ApfsError::InvalidImageSize);
+        }
+        let min_allocatable = self.ip_base.saturating_add(self.ip_block_count);
         for off in 0..count {
-            let blk_pbn = pbn + off;
+            let Some(blk_pbn) = pbn.checked_add(off) else { break };
             if blk_pbn < min_allocatable || blk_pbn >= self.main_block_count {
                 continue;
             }
@@ -302,11 +308,17 @@ impl NativeSpaceman {
             }
             self.ensure_chunk_bitmap(cache, c_idx)?;
             let ch = &mut self.chunks[c_idx];
-            let bit = (blk_pbn - ch.ci_addr) as usize;
+            let Some(bit_u64) = blk_pbn.checked_sub(ch.ci_addr) else {
+                continue;
+            };
+            let bit = bit_u64 as usize;
             if bit >= ch.ci_block_count as usize {
                 continue;
             }
             let bm = ch.bitmap.as_mut().ok_or(ApfsError::InvalidImageSize)?;
+            if bit / 8 >= bm.len() {
+                continue;
+            }
             let mask = 1u8 << (bit % 8);
             if (bm[bit / 8] & mask) != 0 {
                 bm[bit / 8] &= !mask;
@@ -320,7 +332,7 @@ impl NativeSpaceman {
 
     /// Allocate 1 free block inside the Spaceman Internal Pool (`ip_base .. +ip_block_count`).
     pub(super) fn alloc_ip_block(&mut self) -> Result<u64, ApfsError> {
-        let limit = self.ip_block_count as usize;
+        let limit = (self.ip_block_count as usize).min(self.ip_bitmap.len().saturating_mul(8));
         for bit in 0..limit {
             let mask = 1u8 << (bit % 8);
             if (self.ip_bitmap[bit / 8] & mask) == 0 {
@@ -333,10 +345,12 @@ impl NativeSpaceman {
 
     /// Free 1 block inside the Spaceman Internal Pool.
     pub(super) fn free_ip_block(&mut self, pbn: u64) {
-        if pbn < self.ip_base || pbn >= self.ip_base + self.ip_block_count {
+        if pbn < self.ip_base || pbn >= self.ip_base.saturating_add(self.ip_block_count) {
             return;
         }
         let bit = (pbn - self.ip_base) as usize;
-        self.ip_bitmap[bit / 8] &= !(1u8 << (bit % 8));
+        if bit / 8 < self.ip_bitmap.len() {
+            self.ip_bitmap[bit / 8] &= !(1u8 << (bit % 8));
+        }
     }
 }

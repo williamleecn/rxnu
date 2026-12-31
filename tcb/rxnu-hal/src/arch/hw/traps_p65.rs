@@ -257,13 +257,23 @@ pub(crate) extern "sysv64" fn dispatch_exception_or_irq(
                 frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rdi, frame.rsi, frame.r12, frame.r13, frame.r14, frame.r15
             );
             if (frame.cs & 3) == 3 {
+                let cr3 = active_cr3();
+                let dm_limit = crate::mm::direct_map_limit();
+                let read_user_u64 = |va: u64| -> Option<u64> {
+                    let pa = unsafe { crate::mm::raw_translate_in_pml4(cr3, va)? };
+                    if pa.checked_add(8)? > dm_limit {
+                        return None;
+                    }
+                    let ptr = crate::mm::phys_to_virt_ptr(pa) as *const u64;
+                    Some(unsafe { core::ptr::read_unaligned(ptr) })
+                };
                 let mut bp = frame.rbp;
                 for depth in 0..10 {
                     if !(0x1_0000_0000..0x7FFF_FFFF_F000).contains(&bp) || (bp & 7) != 0 {
                         break;
                     }
-                    let next_bp = unsafe { *(bp as *const u64) };
-                    let ret_rip = unsafe { *((bp + 8) as *const u64) };
+                    let Some(next_bp) = read_user_u64(bp) else { break };
+                    let Some(ret_rip) = read_user_u64(bp + 8) else { break };
                     kprintln!("  bt[{}]: rbp=0x{:x} -> ret_rip=0x{:x}", depth, bp, ret_rip);
                     if next_bp <= bp {
                         break;

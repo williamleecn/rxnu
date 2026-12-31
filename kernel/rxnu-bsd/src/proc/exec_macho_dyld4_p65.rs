@@ -67,6 +67,7 @@ impl BsdProcess {
             format!("malloc_entropy=0x{:016x},0x{:016x}", ent0, ent1),
             format!("ptr_munge=0x{:016x}", munge),
             format!("th_port=0x{:x}", self.thread_self_port.raw()),
+            String::from("pfz=0x7fffffe01000"),
         ];
         let apple_refs: Vec<&str> = apple_owned.iter().map(|s| s.as_str()).collect();
 

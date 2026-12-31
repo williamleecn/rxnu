@@ -87,7 +87,7 @@ impl XnuSyscallRouter {
             | SYS_LSTAT_EXTENDED => {
                 let follow_leaf =
                     matches!(num, SYS_STAT64 | SYS_STAT64_EXTENDED | SYS_STAT | SYS_STAT_EXTENDED);
-                let norm = copyin_cwd_path(proc, frame.arg0_rdi)?;
+                let norm = copyin_uncollapsed_cwd_path(proc, frame.arg0_rdi)?;
                 let canon = proc.vfs.resolve_path_with_symlinks(&norm, follow_leaf)?;
                 let info = if let Some(target_fd) = crate::vfs::parse_dev_fd_path(&canon) {
                     proc.fds.lock().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?
@@ -95,7 +95,13 @@ impl XnuSyscallRouter {
                     proc.vfs.stat_path_ex(&canon, false)?
                 };
                 let wire = encode_stat64_with_overrides(proc, info, &canon, false);
-                proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
+                let is_leg = matches!(num, SYS_STAT | SYS_LSTAT | SYS_STAT_EXTENDED | SYS_LSTAT_EXTENDED);
+                if is_leg {
+                    let leg = super::super::fs_stat_legacy::encode_stat_legacy_120(&wire);
+                    proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &leg).map_err(Errno::from_kern_return)?;
+                } else {
+                    proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
+                }
                 if matches!(
                     num,
                     SYS_STAT64_EXTENDED | SYS_LSTAT64_EXTENDED | SYS_STAT_EXTENDED | SYS_LSTAT_EXTENDED
@@ -110,8 +116,11 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_FSTATAT64 | SYS_FSTATAT => {
-                let norm = copyin_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?;
+                let norm = copyin_uncollapsed_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?;
                 let flag = frame.arg3_r10 as i32;
+                if (flag & AT_SYMLINK_NOFOLLOW_ANY_DARWIN) != 0 {
+                    proc.vfs.check_nofollow_any_path(&norm)?;
+                }
                 let follow_leaf =
                     (flag & (AT_SYMLINK_NOFOLLOW_DARWIN | AT_SYMLINK_NOFOLLOW_ANY_DARWIN)) == 0;
                 let canon = proc.vfs.resolve_path_with_symlinks(&norm, follow_leaf)?;
@@ -121,7 +130,12 @@ impl XnuSyscallRouter {
                     proc.vfs.stat_path_ex(&canon, false)?
                 };
                 let wire = encode_stat64_with_overrides(proc, info, &canon, false);
-                proc.task.vm.lock().write_user_bytes(frame.arg2_rdx, &wire).map_err(Errno::from_kern_return)?;
+                if num == SYS_FSTATAT {
+                    let leg = super::super::fs_stat_legacy::encode_stat_legacy_120(&wire);
+                    proc.task.vm.lock().write_user_bytes(frame.arg2_rdx, &leg).map_err(Errno::from_kern_return)?;
+                } else {
+                    proc.task.vm.lock().write_user_bytes(frame.arg2_rdx, &wire).map_err(Errno::from_kern_return)?;
+                }
                 Ok(0)
             }
             SYS_FSTAT64 | SYS_FSTAT64_EXTENDED | SYS_FSTAT | SYS_FSTAT_EXTENDED => {
@@ -145,7 +159,12 @@ impl XnuSyscallRouter {
                 }
                 let p_ref = canon_opt.as_deref().unwrap_or("/");
                 let wire = encode_stat64_with_overrides(proc, info, p_ref, false);
-                proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
+                if matches!(num, SYS_FSTAT | SYS_FSTAT_EXTENDED) {
+                    let leg = super::super::fs_stat_legacy::encode_stat_legacy_120(&wire);
+                    proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &leg).map_err(Errno::from_kern_return)?;
+                } else {
+                    proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
+                }
                 if matches!(num, SYS_FSTAT64_EXTENDED | SYS_FSTAT_EXTENDED) {
                     proc.vfs.phase21.kauth_acl_ext.handle_sys_xsecurity_readout(
                         proc,
@@ -160,7 +179,12 @@ impl XnuSyscallRouter {
                 let norm = copyin_cwd_path(proc, frame.arg0_rdi)?;
                 let _ = proc.vfs.stat_path_ex(&norm, true)?;
                 let wire = proc.vfs.statfs_for_path(&norm).encode_statfs64();
-                proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
+                if num == SYS_STATFS {
+                    let leg = super::super::fs_stat_legacy::encode_statfs_legacy_336(&wire);
+                    proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &leg).map_err(Errno::from_kern_return)?;
+                } else {
+                    proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
+                }
                 Ok(0)
             }
             SYS_FSTATFS64 | SYS_FSTATFS => {
@@ -171,7 +195,12 @@ impl XnuSyscallRouter {
                     fds.get_fd_path(fd).unwrap_or_else(|_| String::from("/"))
                 };
                 let wire = proc.vfs.statfs_for_path(&p).encode_statfs64();
-                proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
+                if num == SYS_FSTATFS {
+                    let leg = super::super::fs_stat_legacy::encode_statfs_legacy_336(&wire);
+                    proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &leg).map_err(Errno::from_kern_return)?;
+                } else {
+                    proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
+                }
                 Ok(0)
             }
             SYS_GETFSSTAT64 | SYS_GETFSSTAT => {
@@ -184,11 +213,17 @@ impl XnuSyscallRouter {
                 if buf_va == 0 {
                     return Ok(mounts.len() as i64);
                 }
-                let max_items = (bufsize / 2168).min(mounts.len());
+                let stride = if num == SYS_GETFSSTAT { 336usize } else { 2168usize };
+                let max_items = (bufsize / stride).min(mounts.len());
                 let mut vm = proc.task.vm.lock();
                 for (i, m) in mounts.iter().take(max_items).enumerate() {
-                    vm.write_user_bytes(buf_va + (i * 2168) as u64, &m.encode_statfs64())
-                        .map_err(Errno::from_kern_return)?;
+                    let s64 = m.encode_statfs64();
+                    if num == SYS_GETFSSTAT {
+                        let leg = super::super::fs_stat_legacy::encode_statfs_legacy_336(&s64);
+                        vm.write_user_bytes(buf_va + (i * stride) as u64, &leg).map_err(Errno::from_kern_return)?;
+                    } else {
+                        vm.write_user_bytes(buf_va + (i * stride) as u64, &s64).map_err(Errno::from_kern_return)?;
+                    }
                 }
                 Ok(max_items as i64)
             }

@@ -89,8 +89,16 @@ impl RamBlockDevice {
         })
     }
 
+    pub fn try_new_zeroed(sectors: u64) -> Result<Arc<Self>, StorageError> {
+        let total = sectors
+            .checked_mul(SECTOR_SIZE as u64)
+            .ok_or(StorageError::OutOfBounds)?;
+        let len = usize::try_from(total).map_err(|_| StorageError::OutOfBounds)?;
+        Ok(Self::from_bytes(vec![0u8; len]))
+    }
+
     pub fn new_zeroed(sectors: u64) -> Arc<Self> {
-        Self::from_bytes(vec![0u8; (sectors as usize) * SECTOR_SIZE])
+        Self::try_new_zeroed(sectors).expect("RamBlockDevice::new_zeroed size overflow")
     }
 
     pub fn snapshot_bytes(&self) -> Vec<u8> {

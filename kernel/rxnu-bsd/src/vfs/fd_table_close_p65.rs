@@ -21,9 +21,19 @@ impl FdTable {
         Ok(fd)
     }
 
+    pub fn is_fd_dup_guarded(&self, fd: i32) -> bool {
+        self.table.get(&fd).is_some_and(|e| {
+            e.guard_id != 0 && (e.guard_flags & crate::vfs::consts::GUARD_DUP) != 0
+        })
+    }
+
     pub fn install_inherited_fd(&mut self, dst_fd: i32, mut desc: OpenFileDesc) -> BsdResult<()> {
-        if !(0..1024).contains(&dst_fd) {
+        let limit = self.vfs.rlimit_ledger.effective_nofile_limit(self.owner_pid);
+        if dst_fd < 0 || (dst_fd as usize) >= limit {
             return Err(Errno::Ebadf);
+        }
+        if let Some(existing) = self.table.get(&dst_fd) {
+            self.vfs.guarded_fd.check_unguarded_close(self.owner_pid, dst_fd, existing)?;
         }
         desc.fd_flags &= !FD_CLOEXEC;
         desc.guard_id = 0;
@@ -34,7 +44,10 @@ impl FdTable {
     }
 
     pub fn close_unlisted_fds(&mut self, keep: &alloc::collections::BTreeSet<i32>) {
-        self.table.retain(|fd, _| keep.contains(fd));
+        self.table.retain(|fd, ent| {
+            keep.contains(fd)
+                || (ent.guard_id != 0 && (ent.guard_flags & crate::vfs::consts::GUARD_CLOSE) != 0)
+        });
     }
 
     pub fn close_all(&mut self) {

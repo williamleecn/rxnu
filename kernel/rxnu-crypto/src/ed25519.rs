@@ -191,15 +191,35 @@ impl EdwardsPoint {
         self.add(self)
     }
 
+    #[inline]
+    fn ct_select(a: Self, b: Self, choice: u8) -> Self {
+        let mask = ((choice & 1) as u64).wrapping_neg();
+        let sel_fe = |fa: Fe25519, fb: Fe25519| -> Fe25519 {
+            let mut limbs = [0u64; 5];
+            let mut k = 0;
+            while k < 5 {
+                limbs[k] = fa.0[k] ^ (mask & (fa.0[k] ^ fb.0[k]));
+                k += 1;
+            }
+            Fe25519(limbs)
+        };
+        Self {
+            x: sel_fe(a.x, b.x),
+            y: sel_fe(a.y, b.y),
+            z: sel_fe(a.z, b.z),
+            t: sel_fe(a.t, b.t),
+        }
+    }
+
     fn scalar_mul(self, scalar: &[u8; 32]) -> Self {
         let mut res = Self::IDENTITY;
         let mut i = 256usize;
         while i > 0 {
             i -= 1;
             res = res.double();
-            if ((scalar[i >> 3] >> (i & 7)) & 1) != 0 {
-                res = res.add(self);
-            }
+            let cand = res.add(self);
+            let bit = (scalar[i >> 3] >> (i & 7)) & 1;
+            res = Self::ct_select(res, cand, bit);
         }
         res
     }

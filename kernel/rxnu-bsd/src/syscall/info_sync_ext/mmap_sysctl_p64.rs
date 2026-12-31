@@ -24,23 +24,54 @@ impl XnuSyscallRouter {
                 if len == 0 {
                     return Err(Errno::Einval);
                 }
-                proc.vfs
-                    .rlimit_ledger
-                    .check_as_limit(proc.pid, &proc.task, len)?;
-                let is_jit = (flags & crate::macos_cli_clang_git_consts::DARWIN_MAP_JIT) != 0;
-                if is_jit && ((flags & MAP_ANON) == 0 || (flags & MAP_FIXED) != 0) {
-                    return Err(Errno::Einval);
-                }
-                let allow_rwx =
-                    is_jit || (proc.task.is_single_user_null_bootstrap() && (flags & MAP_ANON) != 0);
-                let prot = VmProt::from_mach_prot_for_jit(prot_raw & 0x07, allow_rwx)
-                    .map_err(Errno::from_kern_return)?;
-                let is_fixed = (flags & MAP_FIXED) != 0;
+                const DARWIN_MAP_RESILIENT_CODESIGN: i32 = 0x2000;
+                const DARWIN_MAP_RESILIENT_MEDIA: i32 = 0x4000;
                 const DARWIN_MAP_32BIT: i32 = 0x8000;
                 const DARWIN_MAP_UNIX03: i32 = 0x4_0000;
                 const DARWIN_MAP_TPRO: i32 = 0x8_0000;
+                const VM_FLAGS_MMAP_ANON_ALLOWED: u32 = 0xFF07_0006;
+
+                let is_anon = (flags & MAP_ANON) != 0;
+                let is_fixed = (flags & MAP_FIXED) != 0;
+                let is_jit = (flags & crate::macos_cli_clang_git_consts::DARWIN_MAP_JIT) != 0;
+                let is_resilient = (flags & (DARWIN_MAP_RESILIENT_CODESIGN | DARWIN_MAP_RESILIENT_MEDIA)) != 0;
+
+                let share_bits = flags & (MAP_PRIVATE | MAP_SHARED);
+                if share_bits == (MAP_PRIVATE | MAP_SHARED)
+                    || ((flags & DARWIN_MAP_UNIX03) != 0 && share_bits == 0)
+                    || (is_fixed && (addr & 0xFFF) != 0)
+                {
+                    return Err(Errno::Einval);
+                }
+                if (file_off as i64) < 0 || (!is_anon && (file_off & 0xFFF) != 0) {
+                    return Err(Errno::Einval);
+                }
+                if is_jit && (!is_anon || is_fixed || (flags & MAP_SHARED) != 0 || is_resilient || (flags & DARWIN_MAP_TPRO) != 0) {
+                    return Err(Errno::Einval);
+                }
+                if is_resilient && (is_anon || is_jit || (flags & DARWIN_MAP_TPRO) != 0) {
+                    return Err(Errno::Einval);
+                }
+                if (flags & DARWIN_MAP_RESILIENT_CODESIGN) != 0 {
+                    let bad_prot = if (flags & MAP_PRIVATE) != 0 { 0x04 } else { 0x06 };
+                    if (frame.arg2_rdx as i32 & bad_prot) != 0 {
+                        return Err(Errno::Eperm);
+                    }
+                }
+                if (flags & DARWIN_MAP_TPRO) != 0 && ((prot_raw & 0x04) != 0 || (prot_raw & 0x02) == 0) {
+                    return Err(Errno::Eperm);
+                }
+                if is_anon && fd != -1 && (fd <= 0 || ((fd as u32) & !VM_FLAGS_MMAP_ANON_ALLOWED) != 0) {
+                    return Err(Errno::Einval);
+                }
+                proc.vfs
+                    .rlimit_ledger
+                    .check_as_limit(proc.pid, &proc.task, len)?;
+                let allow_rwx =
+                    is_jit || (proc.task.is_single_user_null_bootstrap() && is_anon);
+                let prot = VmProt::from_mach_prot_for_jit(prot_raw & 0x07, allow_rwx)
+                    .map_err(Errno::from_kern_return)?;
                 let is_32bit = (flags & DARWIN_MAP_32BIT) != 0;
-                let _ = flags & (DARWIN_MAP_UNIX03 | DARWIN_MAP_TPRO);
                 if is_fixed && addr != 0 {
                     let end = addr.saturating_add((len.saturating_add(0xFFF) & !0xFFF) as u64);
                     for s in crate::vm_map_seal_v38::GLOBAL_VM_MAP_SEAL_V38.snapshot_sealed_regions() {
@@ -282,7 +313,7 @@ impl XnuSyscallRouter {
                     }
                     return write_sysctl_output(proc, oldp, oldlenp, &oid_bytes, false);
                 }
-                apply_sysctl_write_if_any(proc, &mib, newp, newlen);
+                apply_sysctl_write_if_any(proc, &mib, newp, newlen)?;
                 let (val_bytes, is_num) = match try_evaluate_phase65_vfs_sysctl(&proc.vfs, &mib) {
                     Some(r) => r?,
                     None => evaluate_sysctl_mib(proc, &mib, is_native)?,
@@ -307,7 +338,7 @@ impl XnuSyscallRouter {
                 let clean_end = raw_str.iter().position(|&b| b == 0).unwrap_or(raw_str.len());
                 let s = core::str::from_utf8(&raw_str[..clean_end]).map_err(|_| Errno::Einval)?;
                 let oid = resolve_phase55_sysctl_name_to_mib(s).ok_or(Errno::Enoent)?;
-                apply_sysctl_write_if_any(proc, oid, frame.arg4_r8, frame.arg5_r9 as usize);
+                apply_sysctl_write_if_any(proc, oid, frame.arg4_r8, frame.arg5_r9 as usize)?;
                 let (val_bytes, is_num) = match try_evaluate_phase65_vfs_sysctl(&proc.vfs, oid) {
                     Some(r) => r?,
                     None => evaluate_sysctl_mib(proc, oid, is_native)?,

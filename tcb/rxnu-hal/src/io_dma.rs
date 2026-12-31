@@ -108,6 +108,9 @@ pub(super) fn map_aperture_with_perms(
             .map_4k(vaddr_page + off, phys_page + off, perms)
             .is_err()
         {
+            for prev in 0..i {
+                let _ = KERNEL_PMAP.unmap_4k(vaddr_page + (prev as u64) * (PAGE_SIZE as u64));
+            }
             return -1;
         }
     }

@@ -16,8 +16,9 @@ use crate::{
     K_OS_SERIALIZE_SYMBOL, K_OS_SERIALIZE_TYPE_MASK, OS_SERIALIZE_BINARY_SIGNATURE,
 };
 
-/// Maximum recursion depth allowed by `decode_xml_subset` to prevent untrusted XML stack exhaustion.
+/// Maximum recursion depth allowed by `decode_xml_subset` and `decode_binary`.
 pub const MAX_XML_DEPTH: usize = 32;
+pub const MAX_BIN_DEPTH: usize = 32;
 
 /// Encodes `bytes` into standard RFC 4648 Base64 for Apple `<data>` XML plists.
 pub fn encode_base64(bytes: &[u8]) -> String {
@@ -86,36 +87,55 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, SerializeError> {
 
 enum OpenFrame {
     Dict {
+        obj_slot: usize,
         entries: Vec<(String, OsValue)>,
         pending_key: Option<String>,
         closes_ancestor: bool,
     },
     Array {
+        obj_slot: usize,
         items: Vec<OsValue>,
         closes_ancestor: bool,
     },
     Set {
+        obj_slot: usize,
         items: Vec<OsValue>,
         closes_ancestor: bool,
     },
 }
 
 impl OpenFrame {
-    fn into_value_and_close_flag(self) -> (OsValue, bool) {
+    fn obj_slot(&self) -> usize {
+        match self {
+            OpenFrame::Dict { obj_slot, .. }
+            | OpenFrame::Array { obj_slot, .. }
+            | OpenFrame::Set { obj_slot, .. } => *obj_slot,
+        }
+    }
+
+    fn into_value_and_close_flag(self) -> Result<(usize, OsValue, bool), SerializeError> {
         match self {
             OpenFrame::Dict {
+                obj_slot,
                 entries,
+                pending_key,
                 closes_ancestor,
-                ..
-            } => (OsValue::Dict(entries), closes_ancestor),
+            } => {
+                if pending_key.is_some() {
+                    return Err(SerializeError::MalformedDictKey);
+                }
+                Ok((obj_slot, OsValue::Dict(entries), closes_ancestor))
+            }
             OpenFrame::Array {
+                obj_slot,
                 items,
                 closes_ancestor,
-            } => (OsValue::Array(items), closes_ancestor),
+            } => Ok((obj_slot, OsValue::Array(items), closes_ancestor)),
             OpenFrame::Set {
+                obj_slot,
                 items,
                 closes_ancestor,
-            } => (OsValue::Set(items), closes_ancestor),
+            } => Ok((obj_slot, OsValue::Set(items), closes_ancestor)),
         }
     }
 }
@@ -167,23 +187,29 @@ pub fn decode_binary(buf: &[u8]) -> Result<OsValue, SerializeError> {
                         _ => OsValue::Set(Vec::new()),
                     };
                     objs.push(empty_val.clone());
-                    if let Some(done) = attach_completed_value(&mut stack, empty_val, end)? {
+                    if let Some(done) = attach_completed_value(&mut stack, &mut objs, empty_val, end)? {
                         return Ok(done);
                     }
                 } else {
-                    // Reserve pre-order object slot (`objsArray[objsIdx]`) just like XNU.
+                    if stack.len() >= MAX_BIN_DEPTH {
+                        return Err(SerializeError::NestingTooDeep);
+                    }
+                    let obj_slot = objs.len();
                     objs.push(OsValue::Bool(false));
                     let frame = match ty {
                         K_OS_SERIALIZE_DICTIONARY => OpenFrame::Dict {
+                            obj_slot,
                             entries: Vec::with_capacity(len.min(64)),
                             pending_key: None,
                             closes_ancestor: end,
                         },
                         K_OS_SERIALIZE_ARRAY => OpenFrame::Array {
+                            obj_slot,
                             items: Vec::with_capacity(len.min(64)),
                             closes_ancestor: end,
                         },
                         _ => OpenFrame::Set {
+                            obj_slot,
                             items: Vec::with_capacity(len.min(64)),
                             closes_ancestor: end,
                         },
@@ -192,11 +218,14 @@ pub fn decode_binary(buf: &[u8]) -> Result<OsValue, SerializeError> {
                 }
             }
             K_OS_SERIALIZE_OBJECT => {
+                if stack.iter().any(|f| f.obj_slot() == len) {
+                    return Err(SerializeError::InvalidObjectRef);
+                }
                 let referenced = objs
                     .get(len)
                     .cloned()
                     .ok_or(SerializeError::InvalidObjectRef)?;
-                if let Some(done) = attach_completed_value(&mut stack, referenced, end)? {
+                if let Some(done) = attach_completed_value(&mut stack, &mut objs, referenced, end)? {
                     return Ok(done);
                 }
             }
@@ -214,14 +243,14 @@ pub fn decode_binary(buf: &[u8]) -> Result<OsValue, SerializeError> {
                 };
                 let node = OsValue::Number { value, bit_width };
                 objs.push(node.clone());
-                if let Some(done) = attach_completed_value(&mut stack, node, end)? {
+                if let Some(done) = attach_completed_value(&mut stack, &mut objs, node, end)? {
                     return Ok(done);
                 }
             }
             K_OS_SERIALIZE_BOOLEAN => {
                 let node = OsValue::Bool(len != 0);
                 objs.push(node.clone());
-                if let Some(done) = attach_completed_value(&mut stack, node, end)? {
+                if let Some(done) = attach_completed_value(&mut stack, &mut objs, node, end)? {
                     return Ok(done);
                 }
             }
@@ -242,7 +271,7 @@ pub fn decode_binary(buf: &[u8]) -> Result<OsValue, SerializeError> {
                 pos += aligned_bytes;
                 let node = OsValue::Symbol(s);
                 objs.push(node.clone());
-                if let Some(done) = attach_completed_value(&mut stack, node, end)? {
+                if let Some(done) = attach_completed_value(&mut stack, &mut objs, node, end)? {
                     return Ok(done);
                 }
             }
@@ -263,7 +292,7 @@ pub fn decode_binary(buf: &[u8]) -> Result<OsValue, SerializeError> {
                 pos += aligned_bytes;
                 let node = OsValue::Str(s);
                 objs.push(node.clone());
-                if let Some(done) = attach_completed_value(&mut stack, node, end)? {
+                if let Some(done) = attach_completed_value(&mut stack, &mut objs, node, end)? {
                     return Ok(done);
                 }
             }
@@ -276,7 +305,7 @@ pub fn decode_binary(buf: &[u8]) -> Result<OsValue, SerializeError> {
                 pos += aligned_bytes;
                 let node = OsValue::Data(data);
                 objs.push(node.clone());
-                if let Some(done) = attach_completed_value(&mut stack, node, end)? {
+                if let Some(done) = attach_completed_value(&mut stack, &mut objs, node, end)? {
                     return Ok(done);
                 }
             }
@@ -289,6 +318,7 @@ pub fn decode_binary(buf: &[u8]) -> Result<OsValue, SerializeError> {
 
 fn attach_completed_value(
     stack: &mut Vec<OpenFrame>,
+    objs: &mut [OsValue],
     mut val: OsValue,
     mut close_now: bool,
 ) -> Result<Option<OsValue>, SerializeError> {
@@ -306,6 +336,9 @@ fn attach_completed_value(
                 if let Some(k) = pending_key.take() {
                     entries.push((k, val));
                 } else {
+                    if close_now {
+                        return Err(SerializeError::MalformedDictKey);
+                    }
                     match val {
                         OsValue::Symbol(s) | OsValue::Str(s) => {
                             *pending_key = Some(s);
@@ -323,8 +356,11 @@ fn attach_completed_value(
             return Ok(None);
         }
 
-        let finished = stack.pop().unwrap();
-        let (completed_col, closes_parent) = finished.into_value_and_close_flag();
+        let finished = stack.pop().ok_or(SerializeError::UnexpectedEof)?;
+        let (obj_slot, completed_col, closes_parent) = finished.into_value_and_close_flag()?;
+        if let Some(slot) = objs.get_mut(obj_slot) {
+            *slot = completed_col.clone();
+        }
         val = completed_col;
         close_now = closes_parent;
     }

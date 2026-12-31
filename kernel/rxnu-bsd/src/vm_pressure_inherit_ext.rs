@@ -136,6 +136,9 @@ impl VmPressureInheritSubsystem {
     /// Handles Darwin BSD syscall `#324 mlockall(int flags)` against `proc`'s resident VM pages
     /// and `RLIMIT_MEMLOCK` ceiling (`DEFAULT_RLIMIT_MEMLOCK_PAGES` when infinite).
     pub fn handle_sys_mlockall(&self, proc: &BsdProcess, frame: &TrapFrame) -> BsdResult<i64> {
+        if proc.task.is_single_user_null_bootstrap() {
+            return Err(Errno::Enosys);
+        }
         let flags = frame.arg0_rdi as i32;
         let resident_pages = (proc.task.vm.lock().resident_page_count() as u64)
             .max(VM_MIN_MLOCKALL_RESIDENT_PAGES);
@@ -153,6 +156,9 @@ impl VmPressureInheritSubsystem {
 
     /// Handles Darwin BSD syscall `#325 munlockall(void)`.
     pub fn handle_sys_munlockall(&self, proc: &BsdProcess, _frame: &TrapFrame) -> BsdResult<i64> {
+        if proc.task.is_single_user_null_bootstrap() {
+            return Err(Errno::Enosys);
+        }
         let _ = self.munlockall_raw(proc.pid)?;
         Ok(0)
     }

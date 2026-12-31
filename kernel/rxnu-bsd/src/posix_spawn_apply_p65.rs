@@ -10,7 +10,9 @@ pub fn apply_posix_spawn_desc_to_child(
     desc: &DecodedPosixSpawnDesc,
 ) -> BsdResult<()> {
     // Inherit parent task special/exception/registered Mach ports first, then apply explicit overrides!
-    child.task.inherit_ports_from(&parent.task);
+    if !core::ptr::eq(parent, child) {
+        child.task.inherit_ports_from(&parent.task);
+    }
     let mut reg_override: Vec<Option<Arc<IpcPort>>> = Vec::new();
     let mut has_reg_override = false;
     for pact in &desc.port_actions {
@@ -68,8 +70,19 @@ pub fn apply_posix_spawn_desc_to_child(
         child.pgid.store(new_pg, Ordering::Release);
     }
     child.signals.lock().reset_for_exec();
+    if (desc.flags & POSIX_SPAWN_SETSIGDEF) != 0 {
+        let mut sigs = child.signals.lock();
+        for sig in 1..=31u32 {
+            if (desc.sigdefault & crate::signal::sig_bit(sig)) != 0 {
+                let _ = sigs.set_action(sig, crate::signal::SigActionEntry::default());
+            }
+        }
+    }
     if (desc.flags & POSIX_SPAWN_SETSIGMASK) != 0 {
         child.signals.lock().set_blocked_mask(desc.sigmask);
+    }
+    if (desc.flags & crate::macos_cli_clang_git_consts::POSIX_SPAWN_START_SUSPENDED) != 0 {
+        child.task.set_suspended(true);
     }
 
     let mut inherited_keep = BTreeSet::new();

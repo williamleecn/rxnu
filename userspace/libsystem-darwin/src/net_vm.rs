@@ -6,7 +6,7 @@ use core::arch::asm;
 use crate::{
     bsd_syscall4, bsd_syscall6, _write, SYS_ACCEPT, SYS_BIND, SYS_CONNECT, SYS_EXECVE,
     SYS_FTRUNCATE, SYS_GETENTROPY, SYS_GETTIMEOFDAY, SYS_IOCTL, SYS_KEVENT64, SYS_KQUEUE,
-    SYS_LISTEN, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_PIPE, SYS_POSIX_SPAWN,
+    SYS_LISTEN, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,  SYS_PIPE, SYS_POSIX_SPAWN,
     SYS_PREAD, SYS_PWRITE, SYS_RECVFROM, SYS_SENDTO, SYS_SHUTDOWN, SYS_SOCKET, SYS_SYSCTL,
     SYS_WAIT4,
 };
@@ -372,11 +372,8 @@ pub unsafe extern "sysv64" fn _pwrite(
 }
 
 #[no_mangle]
-pub unsafe extern "sysv64" fn _nanosleep(req: *const u8, rem: *mut u8) -> i32 {
-    match bsd_syscall4(SYS_NANOSLEEP, req as u64, rem as u64, 0, 0) {
-        Ok(_) => 0,
-        Err(e) => -e,
-    }
+pub unsafe extern "sysv64" fn _nanosleep(req: *const u8, _rem: *mut u8) -> i32 {
+    crate::darwin_nanosleep(req)
 }
 
 #[no_mangle]

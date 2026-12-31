@@ -181,8 +181,15 @@ impl ApfsVolume {
         let max_dev_blocks = total_secs / SECTORS_PER_APFS_BLOCK;
         let cap_blocks = max_dev_blocks.max(nx_block_count);
 
-        let read_blocks = nx_block_count.min(max_dev_blocks).max(1) as usize;
-        let mut image = vec![0u8; read_blocks * APFS_BLOCK_SIZE];
+        let read_blocks_u64 = nx_block_count.min(max_dev_blocks).max(1);
+        let total_bytes = read_blocks_u64
+            .checked_mul(APFS_BLOCK_SIZE as u64)
+            .ok_or(ApfsError::InvalidImageSize)?;
+        if total_bytes > 512 * 1024 * 1024 {
+            return Err(ApfsError::InvalidImageSize);
+        }
+        let read_blocks = read_blocks_u64 as usize;
+        let mut image = vec![0u8; total_bytes as usize];
         image[..APFS_BLOCK_SIZE].copy_from_slice(&blk0);
         for b in 1..read_blocks {
             let off = b * APFS_BLOCK_SIZE;

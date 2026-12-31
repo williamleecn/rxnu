@@ -17,7 +17,7 @@ impl NetStack {
     /// Allocates an ephemeral client port in `EPHEMERAL_PORT_MIN..=EPHEMERAL_PORT_MAX` (`49152..=65535`),
     /// skipping any port currently bound by an active local socket (`s.tcp_state != TcpState::Closed`
     /// or `SOCK_DGRAM`) so client ephemeral ports never collide with `18080` or active listeners.
-    pub(crate) fn alloc_ephemeral_port_locked(g: &mut NetStackInner) -> u16 {
+    pub(crate) fn alloc_ephemeral_port_locked(g: &mut NetStackInner) -> Result<u16, NetError> {
         let mut cand = if g.ephemeral_port < EPHEMERAL_PORT_MIN {
             EPHEMERAL_PORT_MIN
         } else {
@@ -38,11 +38,11 @@ impl NetStack {
             });
             g.ephemeral_port = next;
             if !in_use {
-                return cand;
+                return Ok(cand);
             }
             cand = next;
         }
-        cand
+        Err(NetError::AddrNotAvail)
     }
 
     #[inline]
@@ -69,11 +69,16 @@ impl NetStack {
             SOCK_STREAM
         };
         let mut g = self.inner.lock();
+        let port_a = Self::alloc_ephemeral_port_locked(&mut g)?;
+        let port_b = loop {
+            let p = Self::alloc_ephemeral_port_locked(&mut g)?;
+            if p != port_a {
+                break p;
+            }
+        };
         let id_a = g.next_sock_id;
         let id_b = id_a + 1;
         g.next_sock_id += 2;
-        let port_a = Self::alloc_ephemeral_port_locked(&mut g);
-        let port_b = Self::alloc_ephemeral_port_locked(&mut g);
 
         let addr_a = SockAddrIn {
             ip: [127, 0, 0, 1],
@@ -182,7 +187,7 @@ impl NetStack {
             }
         }
         if addr.port == 0 {
-            addr.port = Self::alloc_ephemeral_port_locked(&mut g);
+            addr.port = Self::alloc_ephemeral_port_locked(&mut g)?;
         }
         let sock = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
         sock.local = Some(addr);
@@ -235,7 +240,7 @@ impl NetStack {
             sock.local.is_none_or(|la| la.port == 0)
         };
         let allocated_eph = if needs_ephemeral {
-            Some(Self::alloc_ephemeral_port_locked(&mut g))
+            Some(Self::alloc_ephemeral_port_locked(&mut g)?)
         } else {
             None
         };

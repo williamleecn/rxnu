@@ -37,7 +37,7 @@ pub use wire_proto::*;
 mod rx_engine;
 mod socket_entry;
 mod socket_opts_cmsg;
-pub use socket_entry::{SockEventState, TcpState, TcpTransportMetrics};
+pub use socket_entry::{SockEventState, SocketPeerCred, TcpState, TcpTransportMetrics};
 pub use socket_opts_cmsg::SocketInspectSnapshot;
 
 pub type SocketId = u32;
@@ -48,8 +48,6 @@ impl NetError {
     pub const InvalidArgument: Self = Self::NotBound;
     /// Write direction shut down via `SHUT_WR` / `SHUT_RDWR` (`EPIPE` / `ENOTCONN`).
     pub const BrokenPipe: Self = Self::NotConnected;
-    /// Non-local IPv6 bind address (`EADDRNOTAVAIL`).
-    pub const AddrNotAvail: Self = Self::NotListening;
     /// Non-local or unreachable IPv6 destination (`ENETUNREACH`).
     pub const Unreachable: Self = Self::BadSockType;
 }

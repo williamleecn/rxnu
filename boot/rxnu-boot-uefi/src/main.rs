@@ -217,18 +217,19 @@ pub unsafe extern "efiapi" fn efi_main(
     let stack_phys = alloc_pages_checked(bs, EFI_OS_MEM_KERNEL, KERNEL_STACK_PAGES).unwrap();
     core::ptr::write_bytes(stack_phys as *mut u8, 0, KERNEL_STACK_PAGES * 4096);
 
-    let mmap_buf_pages = 8usize;
-    let mmap_buf_phys =
+    let mut mmap_buf_pages = 8usize;
+    let mut mmap_buf_phys =
         alloc_pages_checked(bs, EfiMemoryType::EfiLoaderData as u32, mmap_buf_pages).unwrap();
 
     // Advance boot splash progress bar cleanly right before exiting UEFI Boot Services.
     render_uefi_boot_splash(&framebuffer, 30, false);
 
-    // 5. GetMemoryMap + ExitBootServices loop.
+    // 5. GetMemoryMap + ExitBootServices loop (dynamically growing on EFI_BUFFER_TOO_SMALL = 5).
     let mut mmap_size: usize;
     let mut map_key = 0usize;
     let mut desc_size = 0usize;
     let mut desc_ver = 0u32;
+    let mut grow_tries = 0usize;
 
     loop {
         mmap_size = mmap_buf_pages * 4096;
@@ -239,8 +240,15 @@ pub unsafe extern "efiapi" fn efi_main(
             &mut desc_size,
             &mut desc_ver,
         );
-        if st != EFI_SUCCESS {
-            boot_log!("[rxnu-boot] FATAL: GetMemoryMap failed (0x{:x})", st);
+        if st == (0x8000_0000_0000_0005usize) && grow_tries < 8 {
+            grow_tries += 1;
+            let _ = ((*bs).free_pages)(mmap_buf_phys, mmap_buf_pages);
+            mmap_buf_pages = (mmap_size / 4096).saturating_add(3);
+            mmap_buf_phys = alloc_pages_checked(bs, EfiMemoryType::EfiLoaderData as u32, mmap_buf_pages).unwrap();
+            continue;
+        }
+        if st != EFI_SUCCESS || desc_size < core::mem::size_of::<EfiMemoryDescriptor>() {
+            boot_log!("[rxnu-boot] FATAL: GetMemoryMap failed (0x{:x}, desc={})", st, desc_size);
             loop {
                 asm!("hlt");
             }

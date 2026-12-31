@@ -77,18 +77,31 @@ impl XnuSyscallRouter {
 
             MACH_TRAP_MACH_MSG | MACH_TRAP_MACH_MSG_OVERWRITE | MACH_TRAP_MACH_MSG2 => {
                 let is_native_ipc = proc.task.is_native_ipc();
-                if num == MACH_TRAP_MACH_MSG2 {
+                let (msg_va, options, send_size, rcv_limit, rcv_port) = if num == MACH_TRAP_MACH_MSG2 {
                     if let Err(e) = proc.vfs.syscall_reject.validate_mach_msg2_options(frame.arg1_rsi) {
                         return -(e.code() as i64);
                     }
                     if is_native_ipc {
                         return 0x0100_002Fi64; // triggers libsystem_kernel fallback to #31/#32
                     }
-                }
-
-                let (msg_va, options) = (frame.arg0_rdi, frame.arg1_rsi);
-                let (send_size, rcv_limit) = (frame.arg2_rdx as usize, frame.arg3_r10 as usize);
-                let rcv_port = PortName(frame.arg4_r8 as u32);
+                    // Unpack XNU `mach_msg2_trap(data, option64, msgh_bits_and_send_ ports, send_rcv_addr_or_sizes, ...)`
+                    // supporting both packed `send_size | (rcv_size << 32)` in `arg3_r10` and direct `(arg2_rdx, arg3_r10)`.
+                    let packed_hi = (frame.arg3_r10 >> 32) as usize;
+                    let (ssz, rsz) = if packed_hi != 0 {
+                        ((frame.arg3_r10 & 0xFFFF_FFFF) as usize, packed_hi)
+                    } else {
+                        (frame.arg2_rdx as usize, frame.arg3_r10 as usize)
+                    };
+                    (frame.arg0_rdi, frame.arg1_rsi, ssz, rsz, PortName(frame.arg4_r8 as u32))
+                } else {
+                    (
+                        frame.arg0_rdi,
+                        frame.arg1_rsi,
+                        frame.arg2_rdx as usize,
+                        frame.arg3_r10 as usize,
+                        PortName(frame.arg4_r8 as u32),
+                    )
+                };
                 let dst_msg_va = if num == MACH_TRAP_MACH_MSG_OVERWRITE {
                     let ov = proc.task.vm.lock().read_user_u64(frame.user_rsp.wrapping_add(16)).unwrap_or(0);
                     if ov != 0 { ov } else { msg_va }
@@ -97,7 +110,10 @@ impl XnuSyscallRouter {
                 };
 
                 if (options & 0x1) != 0 {
-                    if send_size < MachMsgHeaderWire::SIZE || send_size > 65536 {
+                    if send_size < MachMsgHeaderWire::SIZE
+                        || send_size > 4 * 1024 * 1024
+                        || (send_size & 3) != 0
+                    {
                         return if is_native_ipc { 0x1000_0010i64 } else { KernReturn::InvalidArgument.code() as i64 };
                     }
                     let mut stack_req = [0u8; 512];
@@ -160,7 +176,7 @@ impl XnuSyscallRouter {
                             reply[8..12].copy_from_slice(&0u32.to_le_bytes());
                             reply[12..16].copy_from_slice(&hdr.msgh_local_port.raw().to_le_bytes());
                         }
-                        let req_tr = if is_native_ipc { rxnu_mach::kmsg::rcv_trailer_len_for_options(options) } else { 0 };
+                        let req_tr = if is_native_ipc || (options & 0x0F00_0000) != 0 { rxnu_mach::kmsg::rcv_trailer_len_for_options(options) } else { 0 };
                         let reply_rounded = (reply.len() + 3) & !3;
                         if (options & 0x2) != 0 {
                             let min_needed = if is_native_ipc { reply_rounded + req_tr } else { reply.len() };
@@ -224,7 +240,7 @@ impl XnuSyscallRouter {
                     let Some((qmsg, actual_member_port, member_ctx)) = qmsg_opt else {
                         return 0x1000_4003i64; // MACH_RCV_TIMED_OUT
                     };
-                    let req_tr = if is_native_ipc { rxnu_mach::kmsg::rcv_trailer_len_for_options(options) } else { 0 };
+                    let req_tr = if is_native_ipc || (options & 0x0F00_0000) != 0 { rxnu_mach::kmsg::rcv_trailer_len_for_options(options) } else { 0 };
                     let wire = match rxnu_mach::kmsg::copyout_mach_message_with_trailer(
                         &proc.task,
                         qmsg,

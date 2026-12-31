@@ -24,6 +24,7 @@ pub fn map_macho64_into_vm(
     };
 
     let mut mh_header_vaddr = None;
+    let mut mapped_ranges: Vec<(u64, u64)> = Vec::with_capacity(parsed.segments.len());
 
     for seg in &parsed.segments {
         if seg.segname == "__PAGEZERO" || seg.initprot == 0 || seg.vmsize == 0 {
@@ -31,10 +32,17 @@ pub fn map_macho64_into_vm(
         }
         let f_off = seg.fileoff as usize;
         let f_sz = seg.filesize as usize;
-        if f_off.saturating_add(f_sz) > bytes.len() || seg.filesize > seg.vmsize {
+        if f_off.checked_add(f_sz).map_or(true, |e| e > bytes.len()) || seg.filesize > seg.vmsize {
             return Err(Errno::Enoexec);
         }
         let target_va = seg.vmaddr.checked_add(slide).ok_or(Errno::Enoexec)?;
+        let seg_end = target_va.checked_add(seg.vmsize).ok_or(Errno::Enoexec)?;
+        if seg_end > 0x0000_8000_0000_0000
+            || mapped_ranges.iter().any(|&(s, e)| target_va < e && seg_end > s)
+        {
+            return Err(Errno::Enoexec);
+        }
+        mapped_ranges.push((target_va, seg_end));
         let prot = VmProt::from_mach_prot(seg.initprot).map_err(Errno::from_kern_return)?;
 
         if seg.fileoff == 0 && seg.filesize >= 32 {

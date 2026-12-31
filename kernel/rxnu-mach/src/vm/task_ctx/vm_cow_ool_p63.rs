@@ -138,19 +138,26 @@ impl TaskVmSpace {
 
         if self.uses_hardware_pmap() {
             for i in 0..pages {
-                let frame = cache::alloc_frame_with_reclaim()?;
+                let Ok(frame) = cache::alloc_frame_with_reclaim() else {
+                    self.rollback_partial_hw_pages(vaddr, i);
+                    return Err(KernReturn::ResourceShortage);
+                };
                 let pa = frame.phys_addr();
                 let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
                 if self.pmap_mode.map_4k(va, pa, PagePerms::USER_RO).is_err() {
                     dealloc_frame(frame);
+                    self.rollback_partial_hw_pages(vaddr, i);
                     return Err(KernReturn::ResourceShortage);
                 }
                 let chunk_start = i * PAGE_SIZE;
                 let slice = &data[chunk_start..(chunk_start + PAGE_SIZE).min(size)];
-                if rxnu_hal::mm::copy_to_phys(pa, slice).is_err() {
-                    self.pmap_mode
-                        .copy_to_mapped_vaddr(va, slice)
-                        .map_err(|_| KernReturn::Failure)?;
+                if rxnu_hal::mm::copy_to_phys(pa, slice).is_err()
+                    && self.pmap_mode.copy_to_mapped_vaddr(va, slice).is_err()
+                {
+                    let _ = self.pmap_mode.unmap_range_4k_no_shootdown(va, 1);
+                    dealloc_frame(frame);
+                    self.rollback_partial_hw_pages(vaddr, i);
+                    return Err(KernReturn::Failure);
                 }
                 self.resident.insert(va, ResidentPage::ExclusiveHw(frame));
             }
@@ -198,11 +205,15 @@ impl TaskVmSpace {
 
         if self.uses_hardware_pmap() {
             for i in 0..pages {
-                let frame = cache::alloc_frame_with_reclaim()?;
+                let Ok(frame) = cache::alloc_frame_with_reclaim() else {
+                    self.rollback_partial_hw_pages(vaddr, i);
+                    return Err(KernReturn::ResourceShortage);
+                };
                 let pa = frame.phys_addr();
                 let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
                 if self.pmap_mode.map_4k(va, pa, PagePerms::USER_RW).is_err() {
                     dealloc_frame(frame);
+                    self.rollback_partial_hw_pages(vaddr, i);
                     return Err(KernReturn::ResourceShortage);
                 }
                 let mut page_buf = [0u8; PAGE_SIZE];
@@ -211,10 +222,13 @@ impl TaskVmSpace {
                     let take = (size - chunk_start).min(PAGE_SIZE);
                     page_buf[..take].copy_from_slice(&data[chunk_start..chunk_start + take]);
                 }
-                if rxnu_hal::mm::copy_to_phys(pa, &page_buf).is_err() {
-                    self.pmap_mode
-                        .copy_to_mapped_vaddr(va, &page_buf)
-                        .map_err(|_| KernReturn::Failure)?;
+                if rxnu_hal::mm::copy_to_phys(pa, &page_buf).is_err()
+                    && self.pmap_mode.copy_to_mapped_vaddr(va, &page_buf).is_err()
+                {
+                    let _ = self.pmap_mode.unmap_range_4k_no_shootdown(va, 1);
+                    dealloc_frame(frame);
+                    self.rollback_partial_hw_pages(vaddr, i);
+                    return Err(KernReturn::Failure);
                 }
                 self.resident.insert(va, ResidentPage::ExclusiveHw(frame));
             }
@@ -257,14 +271,14 @@ impl TaskVmSpace {
 
         if self.uses_hardware_pmap() {
             for i in 0..pages {
-                let frame = cache::alloc_frame_with_reclaim()?;
+                let Ok(frame) = cache::alloc_frame_with_reclaim() else {
+                    self.rollback_partial_hw_pages(vaddr, i);
+                    return Err(KernReturn::ResourceShortage);
+                };
                 let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-                if self
-                    .pmap_mode
-                    .map_4k(va, frame.phys_addr(), PagePerms::USER_RW)
-                    .is_err()
-                {
+                if self.pmap_mode.map_4k(va, frame.phys_addr(), PagePerms::USER_RW).is_err() {
                     dealloc_frame(frame);
+                    self.rollback_partial_hw_pages(vaddr, i);
                     return Err(KernReturn::ResourceShortage);
                 }
                 self.resident.insert(va, ResidentPage::ExclusiveHw(frame));
@@ -290,6 +304,16 @@ impl TaskVmSpace {
             },
         );
         Ok(vaddr)
+    }
+
+    pub(crate) fn rollback_partial_hw_pages(&mut self, base: u64, count: usize) {
+        for j in 0..count {
+            let rva = base + (j as u64) * (PAGE_SIZE as u64);
+            let _ = self.pmap_mode.unmap_range_4k_no_shootdown(rva, 1);
+            if let Some(ResidentPage::ExclusiveHw(f)) = self.resident.remove(&rva) {
+                dealloc_frame(f);
+            }
+        }
     }
 
     pub const MAX_OOL_INPUT_BYTES: usize = 16 * 1024 * 1024;

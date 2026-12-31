@@ -67,9 +67,9 @@ fn test_phase57_mig_3405_task_vm_info_phys_footprint_120_kernelmemory_and_power_
     assert_eq!(TVMI_WORD_EXTERNAL_LO * 4, 64);
     assert_eq!(TVMI_WORD_EXTERNAL_PEAK_LO * 4, 72);
     assert_eq!(TVMI_WORD_PURGEABLE_VOLATILE_RESIDENT_LO * 4, 104);
-    assert_eq!(TVMI_WORD_PHYS_FOOTPRINT_LO, 30);
-    assert_eq!(TVMI_WORD_PHYS_FOOTPRINT_LO * 4, 120);
-    assert_eq!(TVMI_WORD_COMPRESSED_LO * 4, 144);
+    assert_eq!(TVMI_WORD_COMPRESSED_LO, 30);
+    assert_eq!(TVMI_WORD_COMPRESSED_LO * 4, 120);
+    assert_eq!(TVMI_WORD_PHYS_FOOTPRINT_LO * 4, 144);
     assert_eq!(SIZEOF_TASK_KERNELMEMORY_INFO, 32);
     assert_eq!(SIZEOF_TASK_POWER_INFO_V2, 48);
 
@@ -151,8 +151,8 @@ fn test_phase57_mig_3405_task_vm_info_phys_footprint_120_kernelmemory_and_power_
             assert!(internal >= 4096 && internal_peak == internal);
             assert!(external >= 4096 && external_peak == external);
             assert_eq!(purg, 0, "PURG (+104) must be 0 for non-purgeable tasks");
-            assert_eq!(cmprs, 0, "CMPRS (+144) must be 0 when uncompressed");
-            assert_eq!(mem_footprint, internal, "MEM (+120) must equal internal footprint");
+            assert_eq!(cmprs, 0, "CMPRS (+120) must be 0 when uncompressed");
+            assert_eq!(mem_footprint, internal, "MEM (+144) must equal internal footprint");
             assert_eq!(fp_peak, mem_footprint);
             if is_populated {
                 assert_eq!(internal + external, 12 * 4096);

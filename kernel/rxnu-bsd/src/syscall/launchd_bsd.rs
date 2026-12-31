@@ -128,6 +128,9 @@ impl XnuSyscallRouter {
                 Ok(rc)
             }
             SYS_PID_HIBERNATE => {
+                if is_native {
+                    return Err(Errno::Enosys);
+                }
                 proc.vfs.phase21.pid_freeze_uexc.handle_sys_pid_hibernate(proc, frame)
             }
             SYS_PID_SHUTDOWN_SOCKETS => {

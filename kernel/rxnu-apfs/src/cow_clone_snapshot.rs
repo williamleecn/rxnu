@@ -53,7 +53,9 @@ pub struct PhysExtent {
 }
 
 impl PhysExtent {
-    pub const fn logical_end(&self) -> u64 { self.logical_offset + self.block_count * BLOCK_BYTES }
+    pub const fn logical_end(&self) -> u64 {
+        self.logical_offset.saturating_add(self.block_count.saturating_mul(BLOCK_BYTES))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

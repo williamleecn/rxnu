@@ -41,8 +41,7 @@ use rxnu_bsd::vfs::consts::{
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::arch::{
     encode_xnu_syscall, SyscallAction, SyscallFrame, MACH_TRAP_KERNELRPC_PORT_CONSTRUCT,
-    MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES, MACH_TRAP_KERNELRPC_PORT_GET_SET_STATUS,
-    MACH_TRAP_PID_FOR_TASK, MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT, SYSCALL_CLASS_MACH,
+    MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES, MACH_TRAP_PID_FOR_TASK, SYSCALL_CLASS_MACH,
     SYSCALL_CLASS_UNIX,
 };
 use rxnu_hal::executor::KernelExecutor;
@@ -172,13 +171,13 @@ fn test_batch_e2_mach_traps_bsdthread_ctl_proc_info_and_native_519() {
     let (_vfs, _reg, _mig, router, proc, base) = new_env(7502, 501);
     proc.task.set_single_user_null_bootstrap(true);
 
-    assert_eq!(ok_val(&router, &proc, &mach_frame(MACH_TRAP_KERNELRPC_PORT_GET_SET_STATUS, 0, 0, 0, 0, 0)), KernReturn::InvalidArgument.code() as i64);
-    assert_eq!(ok_val(&router, &proc, &mach_frame(MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT, 0, 0, 0, 0, 0)), KernReturn::Failure.code() as i64);
-    assert_eq!(ok_val(&router, &proc, &mach_frame(MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT, 0, 0, 0x20, 0, 0)), KernReturn::Failure.code() as i64);
+    assert_eq!(ok_val(&router, &proc, &mach_frame(17u32, 0, 0, 0, 0, 0)), KernReturn::InvalidArgument.code() as i64);
+    assert_eq!(ok_val(&router, &proc, &mach_frame(51u32, 0, 0, 0, 0, 0)), KernReturn::Failure.code() as i64);
+    assert_eq!(ok_val(&router, &proc, &mach_frame(51u32, 0, 0, 0x20, 0, 0)), KernReturn::Failure.code() as i64);
     let (_v0, _r0, _m0, router_root, proc_root, _b0) = new_env(1, 0);
     proc_root.task.set_single_user_null_bootstrap(true);
-    assert_eq!(ok_val(&router_root, &proc_root, &mach_frame(MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT, 0, 0, 0x20, 0, 0)), KernReturn::Success.code() as i64);
-    assert_eq!(ok_val(&router_root, &proc_root, &mach_frame(MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT, 0, 0, 0x10, 0, 0)), KernReturn::Success.code() as i64);
+    assert_eq!(ok_val(&router_root, &proc_root, &mach_frame(51u32, 0, 0, 0x20, 0, 0)), KernReturn::Success.code() as i64);
+    assert_eq!(ok_val(&router_root, &proc_root, &mach_frame(51u32, 0, 0, 0x10, 0, 0)), KernReturn::Success.code() as i64);
     assert_eq!(err_val(&router, &proc, &unix_frame(SYS_REGISTER_UEXC_HANDLER, 0, 0, 0, 0, 0, 0)), Errno::Enosys.code());
 
     assert_eq!(ok_val(&router, &proc, &mach_frame(MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES, 0, 0xDEAD, 1, base, base + 64)), KernReturn::InvalidName.code() as i64);

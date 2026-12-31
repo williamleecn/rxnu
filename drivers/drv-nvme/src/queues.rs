@@ -159,6 +159,7 @@ impl NvmeIoQueue {
                 .read_u32(cq_off + 12)
                 .map_err(|_| StorageError::IoError)?;
             let status = (status_cid >> 16) as u16;
+            let cqe_cid = (status_cid & 0xFFFF) as u16;
             if (status & 1) == self.io_cq_phase {
                 fence(Ordering::Acquire);
                 self.io_cq_head += 1;
@@ -169,7 +170,7 @@ impl NvmeIoQueue {
                 let mmio = self.bar0.try_access().ok_or(StorageError::IoError)?;
                 mmio.write_u32(self.cq_db, self.io_cq_head as u32)
                     .map_err(|_| StorageError::IoError)?;
-                if (status >> 1) != 0 {
+                if (status >> 1) != 0 || cqe_cid != cid {
                     return Err(StorageError::IoError);
                 }
                 return Ok(());
@@ -234,6 +235,7 @@ impl NvmeAdminState {
                 .read_u32(cq_off + 12)
                 .map_err(|_| KernReturn::Failure)?;
             let status = (status_cid >> 16) as u16;
+            let cqe_cid = (status_cid & 0xFFFF) as u16;
             if (status & 1) == self.admin_cq_phase {
                 fence(Ordering::Acquire);
                 let cqe_dw0 = self
@@ -248,7 +250,7 @@ impl NvmeAdminState {
                 let mmio = self.bar0.try_access().ok_or(KernReturn::Failure)?;
                 mmio.write_u32(cq0_db, self.admin_cq_head as u32)
                     .map_err(|_| KernReturn::Failure)?;
-                if (status >> 1) != 0 {
+                if (status >> 1) != 0 || cqe_cid != cid {
                     return Err(KernReturn::Failure);
                 }
                 return Ok(cqe_dw0);

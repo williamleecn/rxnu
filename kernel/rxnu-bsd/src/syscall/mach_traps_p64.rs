@@ -80,20 +80,6 @@ impl XnuSyscallRouter {
                 proc.vfs.phase25.darwin24_parity.clear_port_guard_raw(proc.pid, p.raw());
                 p.raw() as i64
             }
-            MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT if !proc.task.is_single_user_null_bootstrap() => {
-                let rc = proc
-                    .vfs
-                    .phase25
-                    .mach_policy_pset
-                    .handle_trap_destruct_special_reply_port(proc, frame);
-                if rc == 0 {
-                    proc.vfs
-                        .phase25
-                        .darwin24_parity
-                        .clear_port_guard_raw(proc.pid, frame.arg0_rdi as u32);
-                }
-                rc
-            }
             MACH_TRAP_THREAD_SELF => {
                 let gs = current_syscall_user_gs_base();
                 let mut p = if gs >= 0x1000 {
@@ -143,63 +129,70 @@ impl XnuSyscallRouter {
             | MACH_TRAP_SEMAPHORE_SIGNAL_ALL
             | MACH_TRAP_SEMAPHORE_SIGNAL_THREAD => {
                 let pname = PortName(frame.arg0_rdi as u32);
-                if let Ok(port) = proc.task.ipc.lock().lookup_receive_or_send(pname) {
-                    if let KernelObject::Semaphore(ref sem) = *port.kobject() {
-                        if let Err(kr) = sem.increment() {
-                            return kr.code() as i64;
-                        }
-                    }
+                let Ok(port) = proc.task.ipc.lock().lookup_receive_or_send(pname) else {
+                    return KernReturn::InvalidName.code() as i64;
+                };
+                let KernelObject::Semaphore(ref sem) = *port.kobject() else {
+                    return KernReturn::InvalidArgument.code() as i64;
+                };
+                match sem.increment() {
+                    Ok(()) => KernReturn::Success.code() as i64,
+                    Err(kr) => kr.code() as i64,
                 }
-                KernReturn::Success.code() as i64
             }
             MACH_TRAP_SEMAPHORE_WAIT
             | MACH_TRAP_SEMAPHORE_WAIT_SIGNAL
             | MACH_TRAP_SEMAPHORE_TIMEDWAIT
             | MACH_TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL => {
-                if num == MACH_TRAP_SEMAPHORE_WAIT_SIGNAL
-                    || num == MACH_TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL
-                {
-                    if let Ok(sport) = proc
-                        .task
-                        .ipc
-                        .lock()
-                        .lookup_receive_or_send(PortName(frame.arg1_rsi as u32))
-                    {
-                        if let KernelObject::Semaphore(ref ssem) = *sport.kobject() {
-                            let _ = ssem.increment();
-                        }
-                    }
-                }
-                if let Ok(port) = proc
+                let Ok(port) = proc
                     .task
                     .ipc
                     .lock()
                     .lookup_receive_or_send(PortName(frame.arg0_rdi as u32))
+                else {
+                    return KernReturn::InvalidName.code() as i64;
+                };
+                let KernelObject::Semaphore(ref sem) = *port.kobject() else {
+                    return KernReturn::InvalidArgument.code() as i64;
+                };
+                if num == MACH_TRAP_SEMAPHORE_WAIT_SIGNAL
+                    || num == MACH_TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL
                 {
-                    if let KernelObject::Semaphore(ref sem) = *port.kobject() {
-                        return match sem.try_acquire() {
-                            Ok(true) => KernReturn::Success.code() as i64,
-                            Ok(false)
-                                if num == MACH_TRAP_SEMAPHORE_TIMEDWAIT
-                                    || num == MACH_TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL =>
-                            {
-                                KernReturn::OperationTimedOut.code() as i64
-                            }
-                            Ok(false) => {
-                                for _ in 0..64 {
-                                    pump_hw_network_io();
-                                    if matches!(sem.try_acquire(), Ok(true)) {
-                                        break;
-                                    }
-                                    core::hint::spin_loop();
-                                }
-                                KernReturn::Success.code() as i64
-                            }
-                            Err(kr) => kr.code() as i64,
-                        };
+                    let Ok(sport) = proc
+                        .task
+                        .ipc
+                        .lock()
+                        .lookup_receive_or_send(PortName(frame.arg1_rsi as u32))
+                    else {
+                        return KernReturn::InvalidName.code() as i64;
+                    };
+                    let KernelObject::Semaphore(ref ssem) = *sport.kobject() else {
+                        return KernReturn::InvalidArgument.code() as i64;
+                    };
+                    if let Err(kr) = ssem.increment() {
+                        return kr.code() as i64;
                     }
                 }
-                KernReturn::Success.code() as i64
+                match sem.try_acquire() {
+                    Ok(true) => KernReturn::Success.code() as i64,
+                    Ok(false)
+                        if num == MACH_TRAP_SEMAPHORE_TIMEDWAIT
+                            || num == MACH_TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL =>
+                    {
+                        KernReturn::OperationTimedOut.code() as i64
+                    }
+                    Ok(false) => {
+                        for _ in 0..64 {
+                            pump_hw_network_io();
+                            if matches!(sem.try_acquire(), Ok(true)) {
+                                break;
+                            }
+                            core::hint::spin_loop();
+                        }
+                        KernReturn::Success.code() as i64
+                    }
+                    Err(kr) => kr.code() as i64,
+                }
             }
             MACH_TRAP_SWTCH_PRI | MACH_TRAP_SWTCH | MACH_TRAP_THREAD_SWITCH => {
                 KernReturn::Success.code() as i64
@@ -374,9 +367,6 @@ impl XnuSyscallRouter {
                 }
             }
             51 => {
-                // XNU `bsd/vm/dp_backing_file.c:macx_triggers(hi_water, low_water, flags, alert_port)`:
-                // `SWAP_COMPACT_DISABLE (0x10)` / `SWAP_COMPACT_ENABLE (0x20)` succeed for root
-                // (`euid == 0`), matching `/sbin/launchd` early-boot `macx_triggers(0, 0, 0x20, 0)`.
                 const SWAP_COMPACT_MASK: u32 = 0x10 | 0x20;
                 let flags = frame.arg2_rdx as u32;
                 if (flags & SWAP_COMPACT_MASK) != 0 && proc.euid.load(Ordering::Acquire) == 0 {
@@ -385,7 +375,14 @@ impl XnuSyscallRouter {
                     KernReturn::Failure.code() as i64
                 }
             }
-            58 | 63 => KernReturn::Success.code() as i64,
+            58 => KernReturn::Success.code() as i64,
+            63 => {
+                let tp = PortName(frame.arg0_rdi as u32);
+                if tp.raw() != 0 && proc.task.ipc.lock().lookup_send(tp).is_err() {
+                    return KernReturn::InvalidName.code() as i64;
+                }
+                KernReturn::Success.code() as i64
+            }
             48 | 49 | 52 | 53 | 96 => KernReturn::Failure.code() as i64,
             _ => {
                 if proc.task.is_single_user_null_bootstrap() {
@@ -397,7 +394,7 @@ impl XnuSyscallRouter {
                         );
                     }
                 }
-                KernReturn::NotSupported.code() as i64
+                KernReturn::InvalidArgument.code() as i64
             }
         }
     }

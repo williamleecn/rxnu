@@ -178,8 +178,7 @@ pub fn compute_icmpv6_checksum(src: [u8; 16], dst: [u8; 16], icmp6_pkt: &[u8]) -
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
-    let res = !(sum as u16);
-    if res == 0 { 0xFFFF } else { res }
+    !(sum as u16)
 }
 
 /// Builds Darwin 4-byte-aligned ancillary control data (`__DARWIN_ALIGN32(sizeof(cmsghdr)) == 12`)

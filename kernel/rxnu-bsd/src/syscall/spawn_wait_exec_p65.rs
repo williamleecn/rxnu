@@ -52,6 +52,9 @@ impl XnuSyscallRouter {
                 let id = frame.arg1_rsi;
                 let infop_va = frame.arg2_rdx;
                 let options = frame.arg3_r10 as i32;
+                if (options & (0x04 | 0x08 | 0x10)) == 0 {
+                    return Err(Errno::Einval);
+                }
                 let req_pid = translate_waitid_target(idtype, id)?;
                 let peek_only = (options & 0x20) != 0; // WNOWAIT
                 let caller_pgid = proc.pgid.load(Ordering::Acquire);
@@ -137,6 +140,10 @@ impl XnuSyscallRouter {
             }
 
             SYS_SHARED_REGION_CHECK_NP => {
+                if frame.arg0_rdi == u64::MAX {
+                    proc.shared_region.lock().disallow_map_with_linking = true;
+                    return Ok(0);
+                }
                 proc.vfs.shared_region_telemetry.record_check();
                 if proc.shared_region.lock().mapped_start_address.is_some() {
                     let mut vm = proc.task.vm.lock();
@@ -149,7 +156,7 @@ impl XnuSyscallRouter {
                 {
                     return Err(Errno::Einval);
                 }
-                let global_sr = proc.vfs.shared_region_state.lock().clone();
+                let mut global_sr = proc.vfs.shared_region_state.lock().clone();
                 if global_sr.mapped_start_address.is_none() {
                     return Err(Errno::Einval);
                 }
@@ -162,6 +169,8 @@ impl XnuSyscallRouter {
                         .map_err(Errno::from_kern_return)?;
                 }
                 global_sr.check_np(&mut vm, frame.arg0_rdi)?;
+                global_sr.disallow_map_with_linking =
+                    proc.shared_region.lock().disallow_map_with_linking;
                 *proc.shared_region.lock() = global_sr;
                 Ok(0)
             }

@@ -190,7 +190,8 @@ impl NativeApfsVolume {
             for (l_blk, orig_pbn) in orig_entries {
                 let byte_start = l_blk * bs_u64;
                 let byte_end = byte_start + bs_u64;
-                if offset <= byte_start && offset + (data.len() as u64) >= byte_end {
+                let write_end = offset.checked_add(data.len() as u64).ok_or(ApfsError::InvalidImageSize)?;
+                if offset <= byte_start && write_end >= byte_end {
                     blk_map.remove(&l_blk);
                     continue;
                 }
@@ -229,7 +230,8 @@ impl NativeApfsVolume {
             src_pos += take;
         }
 
-        let new_size = old_size.max(offset + data.len() as u64);
+        let end_off = offset.checked_add(data.len() as u64).ok_or(ApfsError::InvalidImageSize)?;
+        let new_size = old_size.max(end_off);
         if !is_shared {
             tx.remove_all_of(old_priv, APFS_TYPE_FILE_EXTENT);
         }

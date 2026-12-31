@@ -143,7 +143,7 @@ impl HfsPlusVolume {
             7 => decode_decmpfs_chunk_lzvn(&xattr[16..], uncomp_sz)?,
             4 => {
                 let rlen = rsrc_fork.logical_size as usize;
-                if rlen < 12 || rlen > DECMPFS_MAX_UNCOMPRESSED.saturating_mul(2) {
+                if rlen < 12 || rlen > DECMPFS_MAX_UNCOMPRESSED {
                     return Err(HfsError::CorruptBTree);
                 }
                 let mut rbuf = vec![0u8; rlen];
@@ -175,17 +175,23 @@ impl HfsPlusVolume {
                         return Err(HfsError::CorruptBTree);
                     }
                     let want = (uncomp_sz - pos).min(DECMPFS_CHUNK_SIZE);
-                    pos += decode_decmpfs_chunk_zlib_into(
+                    let dec_len = decode_decmpfs_chunk_zlib_into(
                         &rbuf[cstart..cstart + clen],
                         &mut full[pos..pos + want],
                     )?;
+                    if dec_len != want {
+                        return Err(HfsError::CorruptBTree);
+                    }
+                    pos += dec_len;
                 }
-                full.truncate(pos);
+                if pos != uncomp_sz {
+                    return Err(HfsError::CorruptBTree);
+                }
                 full
             }
             8 => {
                 let rlen = rsrc_fork.logical_size as usize;
-                if rlen < 8 || rlen > DECMPFS_MAX_UNCOMPRESSED.saturating_mul(2) {
+                if rlen < 8 || rlen > DECMPFS_MAX_UNCOMPRESSED {
                     return Err(HfsError::CorruptBTree);
                 }
                 let mut rbuf = vec![0u8; rlen];
@@ -213,12 +219,18 @@ impl HfsPlusVolume {
                         return Err(HfsError::CorruptBTree);
                     }
                     let want = (uncomp_sz - pos).min(DECMPFS_CHUNK_SIZE);
-                    pos += decode_decmpfs_chunk_lzvn_into(
+                    let dec_len = decode_decmpfs_chunk_lzvn_into(
                         &rbuf[s_off..e_off],
                         &mut full[pos..pos + want],
                     )?;
+                    if dec_len != want {
+                        return Err(HfsError::CorruptBTree);
+                    }
+                    pos += dec_len;
                 }
-                full.truncate(pos);
+                if pos != uncomp_sz {
+                    return Err(HfsError::CorruptBTree);
+                }
                 full
             }
             _ => return Err(HfsError::CorruptBTree),

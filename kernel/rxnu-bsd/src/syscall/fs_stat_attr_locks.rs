@@ -182,6 +182,19 @@ pub(super) fn handle_fcntl_advisory_lock(
     let is_getlkpid = matches!(cmd, F_GETLKPID_DARWIN | F_OFD_GETLKPID_DARWIN);
     let is_getlk = matches!(cmd, F_GETLK_DARWIN | F_OFD_GETLK_DARWIN) || is_getlkpid;
     let is_timeout = matches!(cmd, F_SETLKWTIMEOUT_DARWIN | F_OFD_SETLKWTIMEOUT_DARWIN);
+    if is_timeout {
+        let ts = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(arg.saturating_add(24), 16)
+            .map_err(|_| Errno::Efault)?;
+        let tv_sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+        let tv_nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+        if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+            return Err(Errno::Einval);
+        }
+    }
     let owner = if is_ofd {
         LockOwner::Ofd(Arc::as_ptr(&desc.file) as usize)
     } else {

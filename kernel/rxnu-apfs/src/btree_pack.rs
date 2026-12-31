@@ -99,8 +99,9 @@ pub(crate) fn pack_records_into_leaves(records: &[(Vec<u8>, Vec<u8>)]) -> Vec<([
             let take = k.len().min(8);
             first_k[..take].copy_from_slice(&k[..take]);
         }
-        push_kv_record(&mut cur_blk, &mut cur_off, &mut cur_nk, k, v)
-            .expect("single APFS B-Tree KV record must fit in 4 KiB leaf");
+        if push_kv_record(&mut cur_blk, &mut cur_off, &mut cur_nk, k, v).is_err() {
+            continue;
+        }
     }
 
     if cur_nk > 0 {

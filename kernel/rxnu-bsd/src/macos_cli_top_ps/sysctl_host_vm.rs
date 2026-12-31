@@ -245,6 +245,8 @@ pub fn encode_task_vm_info_words(task: &MachTaskContext, req_cnt: usize) -> Vec<
     w[TVMI_WORD_EXTERNAL_LO + 1] = (ext_bytes >> 32) as u32;
     w[TVMI_WORD_PHYS_FOOTPRINT_LO] = footprint as u32;
     w[TVMI_WORD_PHYS_FOOTPRINT_LO + 1] = (footprint >> 32) as u32;
+    w[TVMI_WORD_PHYS_FOOTPRINT_PEAK_LO] = footprint as u32;
+    w[TVMI_WORD_PHYS_FOOTPRINT_PEAK_LO + 1] = (footprint >> 32) as u32;
     w[..out_cnt].to_vec()
 }
 pub fn darwin_rdev_for_dev_path(norm_path: &str, stat_ino: u64, stat_mode: u16) -> u32 {

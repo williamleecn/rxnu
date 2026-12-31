@@ -228,7 +228,26 @@ impl IokitMigServer {
                 }
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
-            3435 => Ok(Self::encode_single_u32_reply(req_hdr, 0)),
+            3422..=3432 | 3454 => Err(KernReturn::MigBadId),
+            3435 | 3452 => Ok(Self::encode_single_u32_reply(req_hdr, 0)),
+            3438 => Ok(Self::encode_single_u64_reply(req_hdr, 0)),
+            3449 => {
+                let mut out = Vec::with_capacity(100);
+                MachMsgHeaderWire {
+                    msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+                    msgh_size: 0,
+                    msgh_remote_port: req_hdr.msgh_local_port,
+                    msgh_local_port: PortName::NULL,
+                    msgh_voucher_port: 0,
+                    msgh_id: req_hdr.msgh_id.wrapping_add(100),
+                }
+                .encode(&mut out);
+                out.extend_from_slice(&NDR_RECORD_X86_64);
+                out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+                out.extend_from_slice(&[0u8; 64]); // 64B dyld_kernel_process_info_t
+                finalize_mach_msg_size(&mut out);
+                Ok(out)
+            }
             MIG_TASK_IS_SELF => Ok(Self::encode_single_u32_reply(
                 req_hdr,
                 u32::from(target.pid == caller.pid),
@@ -246,11 +265,9 @@ impl IokitMigServer {
             | MIG_HOST_REQUEST_NOTIFICATION
             | MIG_TASK_SET_INFO
             | MIG_TASK_POLICY_SET
-            | 3423
-            | 3432
             | MIG_TASK_SET_MACH_VOUCHER
             | 3445
-            | 3447..=3449
+            | 3447..=3448
             | 3453
             | 3459
             | 8000
@@ -298,7 +315,8 @@ impl IokitMigServer {
             MIG_MACH_VM_PURGABLE_CONTROL => Ok(Self::encode_single_u32_reply(req_hdr, 0)),
             MIG_MACH_VM_PAGE_INFO => self.srv_4819_mach_vm_page_info(&target, req_hdr, body),
             4820 => self.srv_4820_mach_vm_page_range_query(&target, caller, req_hdr, body),
-            4822..=4829 => Err(KernReturn::NotSupported),
+            4824 => Err(KernReturn::MigBadId),
+            4822..=4823 | 4825..=4829 => Err(KernReturn::NotSupported),
             3800 | 3824 => self.srv_4816_mach_vm_region(&target, req_hdr, body),
             3804 | 3810 | 3811 | 3813 | 3831 => {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
@@ -316,8 +334,18 @@ impl IokitMigServer {
             4901 => self.srv_4901_memory_entry_access_tracking(caller, req_hdr, body),
             4902 => self.srv_4902_memory_entry_ownership(caller, req_hdr, body),
             4903 => self.srv_4903_memory_entry_get_page_counts(caller, req_hdr, body),
-            MIG_BOOTSTRAP_REGISTER => self.srv_404_bootstrap_register(caller, req_hdr, body),
+            MIG_BOOTSTRAP_REGISTER => {
+                let p = caller.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                if !matches!(*p.kobject(), KernelObject::Bootstrap(_)) {
+                    return Err(KernReturn::InvalidRight);
+                }
+                self.srv_404_bootstrap_register(caller, req_hdr, body)
+            }
             MIG_BOOTSTRAP_LOOK_UP | MIG_XPC_DOMAIN_BOOTSTRAP_LOOK_UP => {
+                let p = caller.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                if !matches!(*p.kobject(), KernelObject::Bootstrap(_)) {
+                    return Err(KernReturn::InvalidRight);
+                }
                 self.srv_bootstrap_look_up_with_fallback(caller, req_hdr, body)
             }
             _ => Err(KernReturn::MigBadId),

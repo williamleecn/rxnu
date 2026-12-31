@@ -126,7 +126,7 @@ impl FdTable {
 
     /// Allocates the lowest unused file descriptor (`0..RLIMIT_NOFILE`) per POSIX.1 & XNU `fdalloc`.
     pub(super) fn alloc_free_fd_from(&self, min_fd: i32) -> BsdResult<i32> {
-        if !(0..1024).contains(&min_fd) {
+        if min_fd < 0 {
             return Err(Errno::Einval);
         }
         let limit = self.vfs.rlimit_ledger.effective_nofile_limit(self.owner_pid);
@@ -272,6 +272,12 @@ impl FdTable {
         guard_flags: u32,
     ) -> BsdResult<i32> {
         self.vfs.guarded_fd.validate_new_guard(guard_id, guard_flags)?;
+        if (flags & crate::vfs::consts::O_NOFOLLOW_ANY) != 0 {
+            self.vfs.check_nofollow_any_path(path)?;
+        }
+        if (flags & O_CREAT) != 0 && path.ends_with('/') && !path.bytes().all(|b| b == b'/') {
+            return Err(Errno::Eisdir);
+        }
         let is_creat_excl = (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
         let follow_leaf = !is_creat_excl && (flags & (O_NOFOLLOW | O_SYMLINK)) == 0;
         let resolved = self.vfs.resolve_path_with_symlinks(path, follow_leaf)?;

@@ -246,6 +246,7 @@ pub struct SharedRegionState {
     pub segment_count: u32,
     pub rebased_pointers: u64,
     pub bundle: Option<Arc<LazySharedRegionBundle>>,
+    pub disallow_map_with_linking: bool,
 }
 
 impl core::fmt::Debug for SharedRegionState {
@@ -257,6 +258,7 @@ impl core::fmt::Debug for SharedRegionState {
             .field("segment_count", &self.segment_count)
             .field("rebased_pointers", &self.rebased_pointers)
             .field("has_bundle", &self.bundle.is_some())
+            .field("disallow_map_with_linking", &self.disallow_map_with_linking)
             .finish()
     }
 }

@@ -25,21 +25,33 @@ pub(crate) fn handle_sys_getsockopt(
             (0xFFFF, 0x1022) => (nosig as i32).to_le_bytes().to_vec(),
             (0xFFFF, 0x1001 | 0x1002) => 65536i32.to_le_bytes().to_vec(),
             (0xFFFF, 0x1083) => vec![0u8; 8],
-            (0, 1) => {
-                let mut xu = vec![0u8; 76];
-                xu[4..8].copy_from_slice(&proc.euid.load(core::sync::atomic::Ordering::Acquire).to_le_bytes());
-                xu[8..10].copy_from_slice(&1i16.to_le_bytes());
-                xu[12..16].copy_from_slice(&proc.egid.load(core::sync::atomic::Ordering::Acquire).to_le_bytes());
-                xu
-            }
-            (0, 2 | 3) => (proc.pid as i32).to_le_bytes().to_vec(),
-            (0, 4 | 5) => vec![0u8; 16],
-            (0, 6) => {
-                let mut tok = vec![0u8; 32];
-                tok[4..8].copy_from_slice(&proc.euid.load(core::sync::atomic::Ordering::Acquire).to_le_bytes());
-                tok[8..12].copy_from_slice(&proc.egid.load(core::sync::atomic::Ordering::Acquire).to_le_bytes());
-                tok[20..24].copy_from_slice(&proc.pid.to_le_bytes());
-                tok
+            (0, 1..=6) => {
+                let peer_pid = proc.vfs.vsock.connected_peer_pid(vid)?;
+                let (p_uid, p_gid) = proc
+                    .vfs
+                    .proc_signals
+                    .lock()
+                    .get(&peer_pid)
+                    .map(|m| (m.uid.load(core::sync::atomic::Ordering::Acquire), m.gid.load(core::sync::atomic::Ordering::Acquire)))
+                    .unwrap_or((0, 0));
+                match optname {
+                    1 => {
+                        let mut xu = vec![0u8; 76];
+                        xu[4..8].copy_from_slice(&p_uid.to_le_bytes());
+                        xu[8..10].copy_from_slice(&1i16.to_le_bytes());
+                        xu[12..16].copy_from_slice(&p_gid.to_le_bytes());
+                        xu
+                    }
+                    2 | 3 => (peer_pid as i32).to_le_bytes().to_vec(),
+                    4 | 5 => vec![0u8; 16],
+                    _ => {
+                        let mut tok = vec![0u8; 32];
+                        tok[4..8].copy_from_slice(&p_uid.to_le_bytes());
+                        tok[8..12].copy_from_slice(&p_gid.to_le_bytes());
+                        tok[20..24].copy_from_slice(&peer_pid.to_le_bytes());
+                        tok
+                    }
+                }
             }
             _ => 0i32.to_le_bytes().to_vec(),
         };
@@ -85,28 +97,45 @@ pub(crate) fn handle_sys_getsockopt(
     }
     if level == rxnu_net::SOL_LOCAL {
         if proc.vfs.net_stack.socket_domain(sid) == Ok(1) {
-            let euid = proc.euid.load(core::sync::atomic::Ordering::Acquire);
-            let egid = proc.egid.load(core::sync::atomic::Ordering::Acquire);
+            if !matches!(
+                optname,
+                rxnu_net::LOCAL_PEERCRED
+                    | rxnu_net::LOCAL_PEERPID
+                    | rxnu_net::LOCAL_PEEREPID
+                    | rxnu_net::LOCAL_PEERUUID
+                    | rxnu_net::LOCAL_PEEREUUID
+                    | rxnu_net::LOCAL_PEERTOKEN
+            ) {
+                return Err(Errno::Enoprotoopt);
+            }
+            let pc = proc
+                .vfs
+                .net_stack
+                .get_socket_peer_cred(sid)
+                .ok_or(Errno::Enotconn)?;
             let payload: Vec<u8> = match optname {
                 rxnu_net::LOCAL_PEERCRED => {
                     let mut xu = vec![0u8; 76];
-                    xu[4..8].copy_from_slice(&euid.to_le_bytes());
-                    xu[8..10].copy_from_slice(&1i16.to_le_bytes());
-                    xu[12..16].copy_from_slice(&egid.to_le_bytes());
+                    let ng = (pc.ngroups as usize).clamp(1, 16);
+                    xu[4..8].copy_from_slice(&pc.euid.to_le_bytes());
+                    xu[8..10].copy_from_slice(&(ng as i16).to_le_bytes());
+                    for i in 0..ng {
+                        let off = 12 + i * 4;
+                        xu[off..off + 4].copy_from_slice(&pc.groups[i].to_le_bytes());
+                    }
                     xu
                 }
                 rxnu_net::LOCAL_PEERPID | rxnu_net::LOCAL_PEEREPID => {
-                    (proc.pid as i32).to_le_bytes().to_vec()
+                    (pc.pid as i32).to_le_bytes().to_vec()
                 }
                 rxnu_net::LOCAL_PEERUUID | rxnu_net::LOCAL_PEEREUUID => vec![0u8; 16],
-                rxnu_net::LOCAL_PEERTOKEN => {
+                _ => {
                     let mut tok = vec![0u8; 32];
-                    tok[4..8].copy_from_slice(&euid.to_le_bytes());
-                    tok[8..12].copy_from_slice(&egid.to_le_bytes());
-                    tok[20..24].copy_from_slice(&proc.pid.to_le_bytes());
+                    tok[4..8].copy_from_slice(&pc.euid.to_le_bytes());
+                    tok[8..12].copy_from_slice(&pc.egid.to_le_bytes());
+                    tok[20..24].copy_from_slice(&pc.pid.to_le_bytes());
                     tok
                 }
-                _ => return Err(Errno::Enoprotoopt),
             };
             ConnectxSubsystem::write_clamped_sockopt(proc, optval_va, optlen_va, &payload)?;
             return Ok(0);

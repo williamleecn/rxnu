@@ -29,6 +29,9 @@ impl NativeSpaceman {
         // 1. CoW-write every dirty main chunk bitmap to a fresh IP block, freeing the previous IP block.
         let mut dirty_cibs = vec![false; self.cib_addrs.len()];
         let cpc = self.chunks_per_cib as usize;
+        if cpc == 0 {
+            return Err(ApfsError::InvalidImageSize);
+        }
         let mut old_ip_blocks: Vec<u64> = Vec::new();
 
         for c_idx in 0..self.chunks.len() {
@@ -79,7 +82,9 @@ impl NativeSpaceman {
         if self.ip_bm_block_count > 1 && !self.ip_bm_free_next.is_empty() {
             let old_slot = self.ip_bm_cur_slot;
             let new_slot = self.ip_bm_free_head;
-            if (new_slot as usize) < self.ip_bm_free_next.len() {
+            if (new_slot as usize) < self.ip_bm_free_next.len()
+                && (old_slot as usize) < self.ip_bm_free_next.len()
+            {
                 let next_head = self.ip_bm_free_next[new_slot as usize];
                 self.ip_bm_free_next[new_slot as usize] = SM_IP_BM_FREE_SENTINEL;
                 if (self.ip_bm_free_tail as usize) < self.ip_bm_free_next.len() {
@@ -96,6 +101,9 @@ impl NativeSpaceman {
         // 4. Write 4 ephemeral checkpoint-data blocks into `xp_data` ring:
         //    [Spaceman, Reaper, SFQ_IP (empty), SFQ_MAIN (empty)].
         let xp_data_cap = (nxsb.xp_data_blocks & !NX_XP_DESC_IS_BTREE_FLAG) as usize;
+        if xp_data_cap < 4 {
+            return Err(ApfsError::InvalidImageSize);
+        }
         let xp_data_idx = (nxsb.xp_data_next as usize) % xp_data_cap;
         let sm_pbn = nxsb.xp_data_base + ((xp_data_idx) % xp_data_cap) as u64;
         let reap_pbn = nxsb.xp_data_base + ((xp_data_idx + 1) % xp_data_cap) as u64;
@@ -114,6 +122,9 @@ impl NativeSpaceman {
 
         // 5. Advance `xp_desc` ring (2 blocks: `checkpoint_map_phys_t` + `nx_superblock_t`).
         let xp_desc_cap = (nxsb.xp_desc_blocks & !NX_XP_DESC_IS_BTREE_FLAG) as usize;
+        if xp_desc_cap < 2 {
+            return Err(ApfsError::InvalidImageSize);
+        }
         let xp_desc_idx = (nxsb.xp_desc_next as usize) % xp_desc_cap;
         let cpm_pbn = nxsb.xp_desc_base + ((xp_desc_idx) % xp_desc_cap) as u64;
         let sb_pbn = nxsb.xp_desc_base + ((xp_desc_idx + 1) % xp_desc_cap) as u64;
@@ -229,13 +240,21 @@ impl NativeSpaceman {
         wr_u32(&mut blk, 0x154, SM_STRUCT_SIZE);
 
         // Dynamic tail after sm_datazone (0x9D8..)
-        wr_u64(&mut blk, ip_xid_off, xid);
-        wr_u16(&mut blk, ip_bm_off, self.ip_bm_cur_slot);
+        if ip_xid_off + 8 <= bs {
+            wr_u64(&mut blk, ip_xid_off, xid);
+        }
+        if ip_bm_off + 2 <= bs {
+            wr_u16(&mut blk, ip_bm_off, self.ip_bm_cur_slot);
+        }
         for (i, &nxt) in self.ip_bm_free_next.iter().enumerate() {
-            wr_u16(&mut blk, ip_free_next_off + i * 2, nxt);
+            if ip_free_next_off + i * 2 + 2 <= bs {
+                wr_u16(&mut blk, ip_free_next_off + i * 2, nxt);
+            }
         }
         for (i, &cib_pbn) in self.cib_addrs.iter().enumerate() {
-            wr_u64(&mut blk, main_addr_off + i * 8, cib_pbn);
+            if main_addr_off + i * 8 + 8 <= bs {
+                wr_u64(&mut blk, main_addr_off + i * 8, cib_pbn);
+            }
         }
 
         sign_obj_block(&mut blk, self.sm_oid, xid, OBJECT_TYPE_SPACEMAN, 0);

@@ -111,6 +111,9 @@ pub fn read_uleb128(buf: &[u8], pos: &mut usize) -> BsdResult<u64> {
         }
         let byte = buf[*pos];
         *pos += 1;
+        if shift == 63 && (byte & 0x7F) > 1 {
+            return Err(Errno::Enoexec);
+        }
         result |= ((byte & 0x7F) as u64) << shift;
         if (byte & 0x80) == 0 {
             return Ok(result);
@@ -278,6 +281,10 @@ pub fn apply_chained_fixups_in_vm(
     }
 
     // Parse `imports` table (`[u32; imports_count]`: bits 0..8 = lib_ordinal, bit 8 = weak, bits 9..32 = name_offset)
+    let imp_bytes = imports_count.checked_mul(4).ok_or(Errno::Enoexec)?;
+    if imports_offset.checked_add(imp_bytes).map_or(true, |e| e > cf.len()) {
+        return Err(Errno::Enoexec);
+    }
     let mut resolved_imports = Vec::with_capacity(imports_count);
     for idx in 0..imports_count {
         let raw_imp = read_u32_le(cf, imports_offset + idx * 4)?;

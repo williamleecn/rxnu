@@ -156,6 +156,9 @@ impl IoAccelVblankSubsystem {
         let seq = {
             let mut tbl = self.table.write();
             let entry = tbl.events.get_mut(&event_id).ok_or(Errno::Enoent)?;
+            if entry.owner_pid != 0 && entry.owner_pid != pid {
+                return Err(Errno::Eperm);
+            }
             entry.value = entry.value.saturating_add(1);
             self.vblank_seq
                 .fetch_add(1, Ordering::Relaxed)

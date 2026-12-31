@@ -141,6 +141,26 @@ pub fn handle_sys_kill_p72(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult
         let pg = proc.pgid.load(Ordering::Acquire);
         proc.vfs.signal_process_group(pg, sig)?;
         Ok(0)
+    } else if raw_pid == i32::MIN {
+        Err(Errno::Esrch)
+    } else if raw_pid == -1 {
+        let all_pids: alloc::vec::Vec<u32> = proc
+            .vfs
+            .proc_signals
+            .lock()
+            .keys()
+            .copied()
+            .filter(|&p| p > 1 && p != proc.pid)
+            .collect();
+        if all_pids.is_empty() {
+            return Err(Errno::Esrch);
+        }
+        if sig != 0 {
+            for tpid in all_pids {
+                let _ = proc.vfs.signal_pid(tpid, sig);
+            }
+        }
+        Ok(0)
     } else if raw_pid < -1 {
         proc.vfs.signal_process_group((-raw_pid) as u32, sig)?;
         Ok(0)

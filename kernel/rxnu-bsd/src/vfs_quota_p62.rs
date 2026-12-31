@@ -144,7 +144,8 @@ impl VfsQuotaSubsystem {
         if nbytes > 0 && buf_va == 0 {
             return Err(Errno::Efault);
         }
-        let (bytes, base_off) = proc.fds.lock().read_direntries64(fd, nbytes)?;
+        let (d64, base_off) = proc.fds.lock().read_direntries64(fd, nbytes)?;
+        let bytes = crate::syscall::fs_stat_legacy::transcode_direntries64_to_legacy(&d64);
         if !bytes.is_empty() {
             proc.task
                 .vm
@@ -183,14 +184,30 @@ impl VfsQuotaSubsystem {
             return Err(Errno::Einval);
         }
 
-        let count_raw = proc
+        let (is_hw_pmap, stack_st) = {
+            let mut vm = proc.task.vm.lock();
+            let hw = vm.uses_hardware_pmap();
+            let st = if frame.user_rsp != 0 {
+                let sp = frame.user_rsp.checked_add(8).ok_or(Errno::Efault)?;
+                match vm.read_user_bytes(sp, 16) {
+                    Ok(b) => Some(b),
+                    Err(_) if hw => return Err(Errno::Efault),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            (hw, st)
+        };
+        let is_lp64_stack = is_hw_pmap || (proc.task.is_single_user_null_bootstrap() && stack_st.is_some());
+        let newstate_va = stack_st.map_or(0, |st| u64::from_le_bytes(st[0..8].try_into().unwrap()));
+        let count_width = if is_lp64_stack { 8 } else { 4 };
+        let _count_raw = proc
             .task
             .vm
             .lock()
-            .read_user_bytes(count_va, 4)
+            .read_user_bytes(count_va, count_width)
             .map_err(Errno::from_kern_return)?;
-        let _req_count =
-            u32::from_le_bytes([count_raw[0], count_raw[1], count_raw[2], count_raw[3]]);
 
         let alist_raw = proc
             .task
@@ -213,18 +230,21 @@ impl VfsQuotaSubsystem {
                 .write_user_bytes(attrbuf_va, &packed)
                 .map_err(Errno::from_kern_return)?;
         }
-        let actual_u32 = actual_count as u32;
-        proc.task
-            .vm
-            .lock()
-            .write_user_bytes(count_va, &actual_u32.to_le_bytes())
-            .map_err(Errno::from_kern_return)?;
-        if basep_va != 0 {
-            proc.task
-                .vm
-                .lock()
-                .write_user_bytes(basep_va, &0u32.to_le_bytes())
-                .map_err(Errno::from_kern_return)?;
+        if is_lp64_stack {
+            let actual_u64 = actual_count as u64;
+            proc.task.vm.lock().write_user_bytes(count_va, &actual_u64.to_le_bytes()).map_err(Errno::from_kern_return)?;
+            if basep_va != 0 {
+                proc.task.vm.lock().write_user_bytes(basep_va, &0u64.to_le_bytes()).map_err(Errno::from_kern_return)?;
+            }
+            if newstate_va != 0 {
+                proc.task.vm.lock().write_user_bytes(newstate_va, &0u64.to_le_bytes()).map_err(Errno::from_kern_return)?;
+            }
+        } else {
+            let actual_u32 = actual_count as u32;
+            proc.task.vm.lock().write_user_bytes(count_va, &actual_u32.to_le_bytes()).map_err(Errno::from_kern_return)?;
+            if basep_va != 0 {
+                proc.task.vm.lock().write_user_bytes(basep_va, &0u32.to_le_bytes()).map_err(Errno::from_kern_return)?;
+            }
         }
 
         self.direntries_calls.fetch_add(1, Ordering::Relaxed);

@@ -389,7 +389,10 @@ unsafe impl GlobalAlloc for LockedKernelHeap {
                 return ptr;
             }
         }
-        let min_pages = ((layout.size() + layout.align() + PAGE_SIZE - 1) / PAGE_SIZE).max(512);
+        let Some(total) = layout.size().checked_add(layout.align()).and_then(|v| v.checked_add(PAGE_SIZE - 1)) else {
+            return core::ptr::null_mut();
+        };
+        let min_pages = (total / PAGE_SIZE).max(512);
         if let Ok(phys) = crate::mm::alloc_contiguous_phys(min_pages) {
             let va = (rxnu_boot_proto::PHYS_DIRECT_MAP_BASE + phys) as usize;
             let mut g = self.0.lock();

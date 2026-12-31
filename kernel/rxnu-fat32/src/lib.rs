@@ -178,6 +178,7 @@ impl Fat32Volume {
             || root_ent_cnt_16 != 0
             || sectors_per_fat == 0
             || root_cluster < FAT32_CLUSTER_MIN_VALID
+            || (total_sectors as u64) > dev.total_sectors()
         {
             return Err(Fat32Error::InvalidBpb);
         }
@@ -244,6 +245,10 @@ impl Fat32Volume {
 
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, Fat32Error> {
         let g = self.inner.lock();
+        Self::read_file_locked(&g, path)
+    }
+
+    pub(crate) fn read_file_locked(g: &Fat32Inner, path: &str) -> Result<Vec<u8>, Fat32Error> {
         let parts = split_rel_path(path)?;
         if parts.is_empty() {
             return Err(Fat32Error::IsADirectory);
@@ -280,10 +285,18 @@ impl Fat32Volume {
     }
 
     pub fn write_file(&self, path: &str, data: &[u8]) -> Result<(), Fat32Error> {
+        let mut g = self.inner.lock();
+        Self::write_file_locked(&mut g, path, data)
+    }
+
+    pub(crate) fn write_file_locked(
+        g: &mut Fat32Inner,
+        path: &str,
+        data: &[u8],
+    ) -> Result<(), Fat32Error> {
         if data.len() > u32::MAX as usize {
             return Err(Fat32Error::NoSpace);
         }
-        let mut g = self.inner.lock();
         let parts = split_rel_path(path)?;
         if parts.is_empty() {
             return Err(Fat32Error::IsADirectory);
@@ -295,20 +308,26 @@ impl Fat32Volume {
             if existing.stat.is_dir {
                 return Err(Fat32Error::IsADirectory);
             }
-            if existing.stat.first_cluster >= FAT32_CLUSTER_MIN_VALID {
-                g.free_cluster_chain(existing.stat.first_cluster)?;
-            }
             let new_first = if data.is_empty() {
                 0
             } else {
                 g.alloc_and_write_chain(data)?
             };
+            let old_first = existing.stat.first_cluster;
             write_short_entry_cluster_and_size(
                 &mut dir_bytes[existing.short_entry_offset..existing.short_entry_offset + 32],
                 new_first,
                 data.len() as u32,
             );
-            g.overwrite_cluster_chain(parent_clus, &dir_bytes)?;
+            if let Err(e) = g.overwrite_cluster_chain(parent_clus, &dir_bytes) {
+                if new_first >= FAT32_CLUSTER_MIN_VALID {
+                    let _ = g.free_cluster_chain(new_first);
+                }
+                return Err(e);
+            }
+            if old_first >= FAT32_CLUSTER_MIN_VALID {
+                let _ = g.free_cluster_chain(old_first);
+            }
             return Ok(());
         }
 
@@ -317,30 +336,46 @@ impl Fat32Volume {
         } else {
             g.alloc_and_write_chain(data)?
         };
-        g.insert_new_dir_record(parent_clus, &mut dir_bytes, &recs, leaf, ATTR_ARCHIVE, new_first, data.len() as u32)
+        if let Err(e) = g.insert_new_dir_record(
+            parent_clus,
+            &mut dir_bytes,
+            &recs,
+            leaf,
+            ATTR_ARCHIVE,
+            new_first,
+            data.len() as u32,
+        ) {
+            if new_first >= FAT32_CLUSTER_MIN_VALID {
+                let _ = g.free_cluster_chain(new_first);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn write_range(&self, path: &str, offset: u64, src: &[u8]) -> Result<usize, Fat32Error> {
-        let mut cur = match self.read_file(path) {
+        let mut g = self.inner.lock();
+        let mut cur = match Self::read_file_locked(&g, path) {
             Ok(b) => b,
             Err(Fat32Error::NotFound) => Vec::new(),
             Err(e) => return Err(e),
         };
-        let off = offset as usize;
+        let off = usize::try_from(offset).map_err(|_| Fat32Error::NoSpace)?;
         let end = off.checked_add(src.len()).ok_or(Fat32Error::NoSpace)?;
         if cur.len() < end {
             cur.resize(end, 0);
         }
         cur[off..end].copy_from_slice(src);
-        self.write_file(path, &cur)?;
+        Self::write_file_locked(&mut g, path, &cur)?;
         Ok(src.len())
     }
 
     pub fn truncate_file(&self, path: &str, new_len: u64) -> Result<(), Fat32Error> {
-        let mut cur = self.read_file(path)?;
+        let mut g = self.inner.lock();
+        let mut cur = Self::read_file_locked(&g, path)?;
         let target = (new_len as usize).min(u32::MAX as usize);
         cur.resize(target, 0);
-        self.write_file(path, &cur)
+        Self::write_file_locked(&mut g, path, &cur)
     }
 
 }

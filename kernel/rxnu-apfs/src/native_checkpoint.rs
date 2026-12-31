@@ -247,15 +247,18 @@ fn collect_xp_desc_pbns(
     cache: &mut StreamingBlockCache,
     sb0: &NxSuperblock,
 ) -> Result<Vec<u64>, ApfsError> {
+    const MAX_XP_DESC_PBNS: usize = 4096;
     let count = (sb0.xp_desc_blocks & !NX_XP_DESC_IS_BTREE_FLAG) as u64;
     if (sb0.xp_desc_blocks & NX_XP_DESC_IS_BTREE_FLAG) == 0 {
+        if count as usize > MAX_XP_DESC_PBNS {
+            return Err(ApfsError::InvalidImageSize);
+        }
         let mut pbns = Vec::with_capacity(count as usize);
         for i in 0..count {
-            pbns.push(sb0.xp_desc_base + i);
+            pbns.push(sb0.xp_desc_base.checked_add(i).ok_or(ApfsError::InvalidImageSize)?);
         }
         return Ok(pbns);
     }
-    // Fragmented checkpoint descriptor area: B-Tree of (key=offset, val=prange_t)
     let mut node_pbns = Vec::new();
     let mut entries = Vec::new();
     crate::native_btree::btree_collect_all(
@@ -270,8 +273,11 @@ fn collect_xp_desc_pbns(
         if v.len() >= 16 {
             let start = rd_u64(&v, 0)?;
             let len = rd_u64(&v, 8)?;
+            if pbns.len().saturating_add(len as usize) > MAX_XP_DESC_PBNS {
+                return Err(ApfsError::InvalidImageSize);
+            }
             for i in 0..len {
-                pbns.push(start + i);
+                pbns.push(start.checked_add(i).ok_or(ApfsError::InvalidImageSize)?);
             }
         }
     }

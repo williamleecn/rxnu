@@ -77,7 +77,8 @@ pub fn decode_xpc_dictionary(buf: &[u8]) -> Option<XpcDict> {
     if magic != XPC_SERIALIZER_MAGIC
         || version != XPC_SERIALIZER_VERSION
         || root_type != XPC_TYPE_DICTIONARY
-        || 16 + body_len > buf.len()
+        || body_len < 4
+        || 16usize.checked_add(body_len).map_or(true, |e| e > buf.len())
     {
         return None;
     }
@@ -114,12 +115,12 @@ pub fn decode_xpc_dictionary(buf: &[u8]) -> Option<XpcDict> {
             XPC_TYPE_STRING => {
                 let slen = u32::from_le_bytes(body.get(pos..pos + 4)?.try_into().ok()?) as usize;
                 pos += 4;
-                if slen == 0 || pos + slen > body.len() {
+                let end = pos.checked_add(slen)?;
+                if slen < 1 || end > body.len() || body[end - 1] != 0 {
                     return None;
                 }
-                let s = String::from(core::str::from_utf8(&body[pos..pos + slen - 1]).ok()?);
-                pos += slen;
-                pos = (pos + 3) & !3;
+                let s = String::from(core::str::from_utf8(&body[pos..end - 1]).ok()?);
+                pos = end.checked_add(3)? & !3;
                 XpcValue::String(s)
             }
             _ => return None,

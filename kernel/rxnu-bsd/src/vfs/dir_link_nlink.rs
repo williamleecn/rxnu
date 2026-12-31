@@ -213,7 +213,7 @@ impl RamFs {
                     (n.as_str(), dt)
                 }
             };
-            let namlen = name_str.len().min(255);
+            let namlen = name_str.len().min(1023);
             let reclen = (21 + namlen + 1 + 7) & !7usize;
             if out.len() + reclen > max_bytes {
                 break;

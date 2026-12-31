@@ -259,11 +259,33 @@ impl NativeApfsVolume {
             .find_drec(src_parent, &src_name)
             .ok_or(ApfsError::NotFound)?;
         let oid = src_drec.file_id;
+        let src_is_dir = tx.get_inode(oid)?.is_dir();
+        if src_is_dir {
+            let mut anc = dst_parent;
+            let mut hops = 0usize;
+            while anc >= 2 && hops < 256 {
+                if anc == oid {
+                    return Err(ApfsError::InvalidPath);
+                }
+                let Ok(anc_ino) = tx.get_inode(anc) else { break };
+                if anc_ino.parent_id == anc || anc_ino.parent_id < 2 {
+                    break;
+                }
+                anc = anc_ino.parent_id;
+                hops += 1;
+            }
+        }
         let bs_u64 = self.block_size() as u64;
 
         if let Some((dst_idx, dst_drec)) = tx.find_drec(dst_parent, &dst_name) {
             if dst_drec.file_id != oid {
                 let dst_ino = tx.get_inode(dst_drec.file_id)?;
+                if src_is_dir && !dst_ino.is_dir() {
+                    return Err(ApfsError::NotADirectory);
+                }
+                if !src_is_dir && dst_ino.is_dir() {
+                    return Err(ApfsError::IsADirectory);
+                }
                 if dst_ino.is_dir() && tx.count_children(dst_drec.file_id) > 0 {
                     return Err(ApfsError::DirectoryNotEmpty);
                 }

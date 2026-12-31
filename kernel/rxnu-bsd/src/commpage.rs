@@ -13,6 +13,7 @@ pub const COMM_PAGE_VERSION_OFFSET: usize = 0x01E;
 pub const COMM_PAGE_CPU_CAPABILITIES_OFFSET: usize = 0x020;
 pub const COMM_PAGE_NCPUS_OFFSET: usize = 0x022;
 pub const COMM_PAGE_CACHE_LINESIZE_OFFSET: usize = 0x026;
+pub const COMM_PAGE_MEMORY_PRESSURE_OFFSET: usize = 0x02C;
 pub const COMM_PAGE_ACTIVE_CPUS_OFFSET: usize = 0x034;
 pub const COMM_PAGE_PHYSICAL_CPUS_OFFSET: usize = 0x035;
 pub const COMM_PAGE_LOGICAL_CPUS_OFFSET: usize = 0x036;
@@ -24,19 +25,23 @@ pub const COMM_PAGE_ATM_DIAGNOSTIC_CONFIG_OFFSET: usize = 0x048;
 pub const COMM_PAGE_DTRACE_DOF_ENABLED_OFFSET: usize = 0x04C;
 pub const COMM_PAGE_KERNEL_PAGE_SHIFT_OFFSET: usize = 0x04D;
 pub const COMM_PAGE_USER_PAGE_SHIFT_64_OFFSET: usize = 0x04E;
+pub const COMM_PAGE_TIME_DATA_START_OFFSET: usize = 0x050;
 pub const COMM_PAGE_NT_TSC_BASE_OFFSET: usize = 0x050;
 pub const COMM_PAGE_NT_SCALE_OFFSET: usize = 0x058;
 pub const COMM_PAGE_NT_SHIFT_OFFSET: usize = 0x05C;
 pub const COMM_PAGE_NT_NS_BASE_OFFSET: usize = 0x060;
 pub const COMM_PAGE_NT_GENERATION_OFFSET: usize = 0x068;
+pub const COMM_PAGE_GTOD_GENERATION_OFFSET: usize = 0x06C;
+pub const COMM_PAGE_GTOD_NS_BASE_OFFSET: usize = 0x070;
+pub const COMM_PAGE_GTOD_SEC_BASE_OFFSET: usize = 0x078;
 pub const COMM_PAGE_APPROX_TIME_OFFSET: usize = 0x080;
 pub const COMM_PAGE_APPROX_TIME_SUPPORTED_OFFSET: usize = 0x088;
 pub const COMM_PAGE_CONT_TIMEBASE_OFFSET: usize = 0x0C0;
 pub const COMM_PAGE_BOOTTIME_USEC_OFFSET: usize = 0x0C8;
 pub const COMM_PAGE_NEWTIMEOFDAY_DATA_OFFSET: usize = 0x0D0;
-pub const COMM_PAGE_PREEMPT_TICKS_OFFSET: usize = 0x180;
 pub const COMM_PAGE_DYLD_FLAGS_OFFSET: usize = 0x100;
 pub const COMM_PAGE_CPU_TO_CLUSTER_OFFSET: usize = 0x108;
+pub const COMM_PAGE_PREEMPT_TICKS_OFFSET: usize = 0x280;
 
 pub const COMM_PAGE_THIS_VERSION: u16 = 14;
 pub const COMM_PAGE64_SIGNATURE_BYTES: &[u8; 16] = b"commpage 64-bit\0";
@@ -232,7 +237,7 @@ pub fn build_commpage64_bytes(
     page
 }
 
-/// Updates the global `Commpage` preemption epoch (`+0x0E0`) via direct-mapped physical memory
+/// Updates the global `Commpage` preemption epoch (`+0x280`) via direct-mapped physical memory
 /// so every Ring 3 process across all `UserPmap` `CR3`s observes hardware preemption ticks live!
 pub fn update_global_commpage_preempt_ticks(ticks: u64) {
     let _ = KERNEL_PMAP.write_u64_checked(
@@ -242,7 +247,7 @@ pub fn update_global_commpage_preempt_ticks(ticks: u64) {
 }
 
 /// Updates the logical CPU count and `CPU_CAPABILITIES` (`kUP`/`kNumCPUs`) in the global `Commpage`
-/// (`+0x010`, `+0x020`, `+0x024`, `+0x034..+0x036`) after SMP `AP` bringup.
+/// (`+0x010`, `+0x020`, `+0x022`, `+0x034..+0x036`) after SMP `AP` bringup.
 pub fn update_global_commpage_cpus(logical_cpus: u8) {
     let c = logical_cpus.max(1);
     let caps64 = compute_cpu_capabilities64(c);

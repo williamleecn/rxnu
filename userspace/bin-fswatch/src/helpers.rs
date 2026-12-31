@@ -14,7 +14,7 @@ pub(crate) const SYS_FCNTL: u32 = 92;
 pub(crate) const SYS_RENAME: u32 = 128;
 pub(crate) const SYS_FLOCK: u32 = 131;
 pub(crate) const SYS_SETXATTR: u32 = 236;
-pub(crate) const SYS_NANOSLEEP: u32 = 240;
+pub(crate) const SYS_SEMWAIT_SIGNAL: u32 = 334;
 pub(crate) const SYS_KQUEUE: u32 = 362;
 pub(crate) const SYS_KEVENT: u32 = 363;
 

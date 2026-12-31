@@ -72,7 +72,7 @@ impl NetStack {
             .local
             .is_none();
         let alloc_eph = if needs_eph {
-            Some(Self::alloc_ephemeral_port_locked(&mut g))
+            Some(Self::alloc_ephemeral_port_locked(&mut g)?)
         } else {
             None
         };

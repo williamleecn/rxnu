@@ -173,8 +173,8 @@ pub const MTBI_OFF_SUSPEND_COUNT: usize = 44;
 /// - `+64`  (`w[16..17]`): `external` (`peak` at `+72` / `w[18..19]`)
 /// - `+80`  (`w[20..21]`): `reusable` (`peak` at `+88` / `w[22..23]`)
 /// - `+104` (`w[26..27]`): `purgeable_volatile_resident` (`PURG` column in `top`)
-/// - `+120` (`w[30..31]`): `phys_footprint` (`MEM` column in macOS 26.7.3 `/usr/bin/top`!)
-/// - `+144` (`w[36..37]`): `compressed` (`CMPRS` column in `top`)
+/// - `+120` (`w[30..31]`): `compressed` (`CMPRS` column in `top`, `0` when uncompressed)
+/// - `+144` (`w[36..37]`): `phys_footprint` (`MEM` column in macOS 26.7.3 `/usr/bin/top`!)
 pub const TVMI_WORD_VIRTUAL_SIZE_LO: usize = 0;
 pub const TVMI_WORD_REGION_COUNT: usize = 2;
 pub const TVMI_WORD_PAGE_SIZE: usize = 3;
@@ -189,10 +189,10 @@ pub const TVMI_WORD_EXTERNAL_PEAK_LO: usize = 18;
 pub const TVMI_WORD_REUSABLE_LO: usize = 20;
 pub const TVMI_WORD_REUSABLE_PEAK_LO: usize = 22;
 pub const TVMI_WORD_PURGEABLE_VOLATILE_RESIDENT_LO: usize = 26;
-/// `phys_footprint` sits at byte offset `+120` (`u32` word index `30..31`) — primary `MEM` column in `top`!
-pub const TVMI_WORD_PHYS_FOOTPRINT_LO: usize = 30;
-pub const TVMI_WORD_COMPRESSED_LO: usize = 36;
-pub const TVMI_WORD_PHYS_FOOTPRINT_PEAK_LO: usize = 70;
+/// `compressed` sits at `+120` (`w[30..31]`), `phys_footprint` at `+144` (`w[36..37]`), `peak` at `+168` (`w[42..43]`).
+pub const TVMI_WORD_COMPRESSED_LO: usize = 30;
+pub const TVMI_WORD_PHYS_FOOTPRINT_LO: usize = 36;
+pub const TVMI_WORD_PHYS_FOOTPRINT_PEAK_LO: usize = 42;
 
 /// `thread_info` flavors (`xnu/osfmk/mach/thread_info.h`).
 pub const THREAD_BASIC_INFO: u32 = 3;

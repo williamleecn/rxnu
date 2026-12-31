@@ -210,6 +210,9 @@ pub unsafe fn enter_ring3_reentrant(
     cr3_phys: u64,
     enable_interrupts: bool,
 ) -> Result<i64, crate::HalError> {
+    if !crate::arch::is_safe_sysret_rip_rsp(user_rip, user_rsp) {
+        return Err(crate::HalError::InvalidArgument);
+    }
     let prev_rflags: u64;
     asm!("pushfq; pop {}; cli", out(reg) prev_rflags, options(nomem));
     let cpu = current_cpu_slot();

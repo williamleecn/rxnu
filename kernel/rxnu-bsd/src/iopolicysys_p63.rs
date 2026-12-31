@@ -85,6 +85,13 @@ impl IoPolicySysSubsystem {
         if target_pid_i32 < 0 {
             return Err(Errno::Einval);
         }
+        if frame.user_rsp != 0 {
+            let sp = frame.user_rsp.checked_add(8).ok_or(Errno::Efault)?;
+            let mut vm = proc.task.vm.lock();
+            if vm.read_user_bytes(sp, 8).is_err() && vm.uses_hardware_pmap() {
+                return Err(Errno::Efault);
+            }
+        }
 
         let caller_euid = proc.euid.load(Ordering::Acquire);
         let val = self.process_policy_raw(

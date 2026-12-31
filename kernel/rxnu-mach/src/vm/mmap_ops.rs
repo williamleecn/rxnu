@@ -309,27 +309,55 @@ impl TaskVmSpace {
             {
                 return Err(KernReturn::InvalidAddress);
             }
-            self.unmap_range(vaddr, aligned_size)?;
         } else {
             self.check_no_overlap(vaddr, aligned_size)?;
         }
         self.flush_deferred_tlb_if_overlaps(vaddr, aligned_size);
 
         let is_hw = self.uses_hardware_pmap();
-        for i in 0..pages {
-            let page_va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-            let src_start = i * PAGE_SIZE;
-            if is_hw {
+        let mut pre_frames = Vec::new();
+        if is_hw {
+            pre_frames.reserve(pages);
+            for i in 0..pages {
+                let src_start = i * PAGE_SIZE;
                 let slice = if src_start < init_data.len() {
                     let take = (init_data.len() - src_start).min(PAGE_SIZE);
                     &init_data[src_start..src_start + take]
                 } else {
                     &[]
                 };
-                let frame = cache::alloc_populated_phys_frame(slice)?;
+                match cache::alloc_populated_phys_frame(slice) {
+                    Ok(f) => pre_frames.push(f),
+                    Err(e) => {
+                        for prev in pre_frames {
+                            dealloc_frame(prev);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if allow_overwrite {
+            if let Err(e) = self.unmap_range(vaddr, aligned_size) {
+                for prev in pre_frames {
+                    dealloc_frame(prev);
+                }
+                return Err(e);
+            }
+        }
+        let mut frame_iter = pre_frames.into_iter();
+        for i in 0..pages {
+            let page_va = vaddr + (i as u64) * (PAGE_SIZE as u64);
+            let src_start = i * PAGE_SIZE;
+            if is_hw {
+                let frame = frame_iter.next().unwrap();
                 let pa = frame.phys_addr();
                 if !prot.is_none() && self.pmap_mode.map_4k(page_va, pa, perms).is_err() {
                     dealloc_frame(frame);
+                    for rem in frame_iter {
+                        dealloc_frame(rem);
+                    }
+                    self.rollback_partial_hw_pages(vaddr, i);
                     return Err(KernReturn::ResourceShortage);
                 }
                 self.resident.insert(page_va, ResidentPage::ExclusiveHw(frame));

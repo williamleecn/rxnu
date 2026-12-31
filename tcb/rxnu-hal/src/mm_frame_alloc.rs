@@ -212,6 +212,10 @@ impl FrameAllocInner {
         if phys == 0 || (phys & 0xFFF) != 0 {
             return;
         }
+        let end = phys.saturating_add(PAGE_SIZE as u64);
+        if self.direct_map_limit != 0 && (self.overlaps_protected(phys, end) || !self.overlaps_usable_ram(phys, end)) {
+            return;
+        }
         let node_ptr = phys_to_virt_ptr(phys) as *mut RecycledNode;
         unsafe { node_ptr.write(RecycledNode { next: self.recycled_head }) };
         self.recycled_head = Some(phys);

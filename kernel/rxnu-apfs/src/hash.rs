@@ -16,7 +16,7 @@ use crate::ApfsError;
 
 #[inline]
 pub fn rd_u16(buf: &[u8], off: usize) -> Result<u16, ApfsError> {
-    if off + 2 > buf.len() {
+    if off.checked_add(2).map_or(true, |e| e > buf.len()) {
         return Err(ApfsError::InvalidImageSize);
     }
     Ok(u16::from_le_bytes([buf[off], buf[off + 1]]))
@@ -24,7 +24,7 @@ pub fn rd_u16(buf: &[u8], off: usize) -> Result<u16, ApfsError> {
 
 #[inline]
 pub fn rd_u32(buf: &[u8], off: usize) -> Result<u32, ApfsError> {
-    if off + 4 > buf.len() {
+    if off.checked_add(4).map_or(true, |e| e > buf.len()) {
         return Err(ApfsError::InvalidImageSize);
     }
     Ok(u32::from_le_bytes([
@@ -37,7 +37,7 @@ pub fn rd_u32(buf: &[u8], off: usize) -> Result<u32, ApfsError> {
 
 #[inline]
 pub fn rd_u64(buf: &[u8], off: usize) -> Result<u64, ApfsError> {
-    if off + 8 > buf.len() {
+    if off.checked_add(8).map_or(true, |e| e > buf.len()) {
         return Err(ApfsError::InvalidImageSize);
     }
     Ok(u64::from_le_bytes([

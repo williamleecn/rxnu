@@ -55,12 +55,15 @@ impl XnuSyscallRouter {
             SYS_MUNMAP => {
                 let addr = frame.arg0_rdi;
                 let len = frame.arg1_rsi as usize;
-                if len == 0 || (addr & 0xFFFu64) != 0 {
+                if (addr & 0xFFF) != 0 || len == 0 {
+                    return Err(Errno::Einval);
+                }
+                let unmap_len = len.checked_add(0xFFF).ok_or(Errno::Einval)? & !0xFFF;
+                let end = addr.checked_add(unmap_len as u64).ok_or(Errno::Einval)?;
+                if end > 0x0000_8000_0000_0000 {
                     return Err(Errno::Einval);
                 }
                 let start = addr;
-                let end = (addr.saturating_add(len as u64).saturating_add(0xFFF)) & !0xFFFu64;
-                let unmap_len = (end - start) as usize;
                 crate::macos_cli_clang_git::unmap_and_flush_shared_file_mmaps(
                     proc, start, unmap_len,
                 );
@@ -99,11 +102,19 @@ impl XnuSyscallRouter {
                 let addr = frame.arg0_rdi;
                 let len = frame.arg1_rsi as usize;
                 let ms_flags = frame.arg2_rdx as i32;
-                if (addr & 0xFFF) != 0 || (ms_flags & !0x1F) != 0 || (ms_flags & 0x11) == 0x11 {
+                if len == 0 || (addr & 0xFFF) != 0 || (ms_flags & !0x1F) != 0 || (ms_flags & 0x11) == 0x11 {
                     return Err(Errno::Einval);
                 }
-                let range_opt = if len > 0 { Some((addr, len)) } else { None };
-                crate::macos_cli_clang_git::flush_shared_file_mmaps_range(proc, range_opt);
+                let aligned = len.checked_add(0xFFF).ok_or(Errno::Einval)? & !0xFFF;
+                let end = addr.checked_add(aligned as u64).ok_or(Errno::Einval)?;
+                {
+                    let vm = proc.task.vm.lock();
+                    let mut p = addr;
+                    while p < end {
+                        p = vm.mapped_step_at(p).ok_or(Errno::Enomem)?;
+                    }
+                }
+                crate::macos_cli_clang_git::flush_shared_file_mmaps_range(proc, Some((addr, len)));
                 proc.vfs.flush_mounted_volumes()?;
                 Ok(0)
             }
@@ -193,10 +204,10 @@ impl XnuSyscallRouter {
                 let fd = frame.arg0_rdi as i32;
                 let iov_va = frame.arg1_rsi;
                 let raw_iovcnt = frame.arg2_rdx as i32;
-                if raw_iovcnt <= 0 || (frame.arg3_r10 as i64) < 0 {
+                if (frame.arg3_r10 as i64) < 0 {
                     return Err(Errno::Einval);
                 }
-                let iovcnt = (raw_iovcnt as usize).min(64);
+                let iovcnt = sig_poll_iov_p70::precheck_readv_writev(proc, fd, iov_va, raw_iovcnt)?.min(64);
                 let mut off = frame.arg3_r10 as usize;
                 let raw_iov = proc
                     .task
@@ -255,14 +266,11 @@ impl XnuSyscallRouter {
                 proc.fds.lock().check_write_syscall_guard(fd, None)?;
                 let iov_va = frame.arg1_rsi;
                 let raw_iovcnt = frame.arg2_rdx as i32;
-                if !(1..=1024).contains(&raw_iovcnt) {
-                    return Err(Errno::Einval);
-                }
                 let raw_off = frame.arg3_r10 as i64;
                 if raw_off < 0 {
                     return Err(Errno::Einval);
                 }
-                let iovcnt = (raw_iovcnt as usize).min(64);
+                let iovcnt = sig_poll_iov_p70::precheck_readv_writev(proc, fd, iov_va, raw_iovcnt)?.min(64);
                 let mut off = raw_off as usize;
                 let raw_iov = proc
                     .task

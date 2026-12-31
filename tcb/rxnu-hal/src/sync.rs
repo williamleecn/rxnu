@@ -150,7 +150,7 @@ pub(crate) fn save_and_disable_irq() -> bool {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     unsafe {
         let rflags: u64;
-        core::arch::asm!("pushfq; pop {}; cli", out(reg) rflags, options(nomem, preserves_flags));
+        core::arch::asm!("pushfq; pop {}; cli", out(reg) rflags, options(nomem));
         (rflags & (1 << 9)) != 0
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -164,7 +164,7 @@ pub(crate) fn restore_irq(was_enabled: bool) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     if was_enabled {
         unsafe {
-            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+            core::arch::asm!("sti", options(nomem, nostack));
         }
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]

@@ -102,6 +102,28 @@ impl VsockSubsystem {
         self.inner.lock().sockets.get(&vsock_id).map(|ep| ep.owner_pid)
     }
 
+    pub fn connected_peer_pid(&self, vsock_id: u32) -> BsdResult<u32> {
+        let g = self.inner.lock();
+        let ep = g.sockets.get(&vsock_id).ok_or(Errno::Enotsock)?;
+        if ep.state != VsockState::Connected {
+            return Err(Errno::Enotconn);
+        }
+        let (Some(la), Some(pa)) = (ep.bound_addr, ep.peer_addr) else {
+            return Ok(0);
+        };
+        let peer_pid = g
+            .sockets
+            .iter()
+            .find(|(&oid, other)| {
+                oid != vsock_id
+                    && other.bound_addr == Some(pa)
+                    && other.peer_addr == Some(la)
+            })
+            .map(|(_, other)| other.owner_pid)
+            .unwrap_or(0);
+        Ok(peer_pid)
+    }
+
     pub fn bind(&self, vsock_id: u32, addr_bytes: &[u8]) -> BsdResult<()> {
         let mut sa = SockAddrVm::decode(addr_bytes)?;
         let local_cid = self.guest_cid();

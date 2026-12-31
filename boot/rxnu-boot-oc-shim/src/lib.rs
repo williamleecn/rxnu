@@ -54,6 +54,7 @@ pub struct EfiMemoryDescriptor {
 /// Exact `x86_64` `boot_args` header prefix from `xnu/pexpert/pexpert/i386/boot.h`.
 #[repr(C)]
 #[derive(Clone, Copy)]
+/// Prefix of XNU `boot_args` (`pexpert/i386/boot.h`, 4096B page-allocated by OpenCore; read by reference).
 pub struct XnuBootArgs {
     pub revision: u16,
     pub version: u16,

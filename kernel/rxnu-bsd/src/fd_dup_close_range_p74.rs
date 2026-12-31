@@ -110,8 +110,10 @@ pub fn bsd_dup2_cloexec_bridge(
 
     let mut fds = proc.fds.lock();
     if old_fd == new_fd {
-        // Ensure descriptor is open before returning `new_fd`.
         let cur_flags = fds.get_cloexec_flags(old_fd)?;
+        if fds.is_fd_dup_guarded(old_fd) {
+            return Err(Errno::Eperm);
+        }
         if cloexec && (cur_flags & FD_CLOEXEC) == 0 {
             fds.set_cloexec_flags(new_fd, cur_flags | FD_CLOEXEC)?;
         }

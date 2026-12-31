@@ -83,7 +83,9 @@ pub fn apply_darwin24_posix_spawn_to_child(
     desc: &ParsedPosixSpawnArgsDesc,
     umask_bits: u16,
 ) -> BsdResult<()> {
-    child.task.inherit_ports_from(&parent.task);
+    if !core::ptr::eq(parent, child) {
+        child.task.inherit_ports_from(&parent.task);
+    }
     let mut reg_override: Vec<Option<Arc<IpcPort>>> = Vec::new();
     let mut has_reg_override = false;
     for pa in &desc.port_actions {
@@ -141,6 +143,9 @@ pub fn apply_darwin24_posix_spawn_to_child(
         if desc.attr.has_setsigmask() {
             sigs.set_blocked_mask(desc.attr.sigmask);
         }
+    }
+    if desc.attr.is_start_suspended() {
+        child.task.set_suspended(true);
     }
 
     let mut inherited_keep = BTreeSet::new();

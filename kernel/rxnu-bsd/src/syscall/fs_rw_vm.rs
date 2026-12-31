@@ -324,7 +324,13 @@ impl XnuSyscallRouter {
                     (
                         Some(u64::from_le_bytes(gb.try_into().unwrap())),
                         frame.arg2_rdx,
-                        (frame.arg3_r10 as usize).min(64),
+                        sig_poll_iov_p70::precheck_readv_writev(
+                            proc,
+                            fd,
+                            frame.arg2_rdx,
+                            frame.arg3_r10 as i32,
+                        )?
+                        .min(64),
                     )
                 } else {
                     (None, frame.arg1_rsi, sig_poll_iov_p70::precheck_readv_writev(proc, fd, frame.arg1_rsi, frame.arg2_rdx as i32)?.min(64))

@@ -19,6 +19,19 @@ use alloc::vec::Vec;
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_net::{SockAddrIn, SockAddrIn6, AF_INET6};
 
+pub(crate) fn snapshot_proc_socket_cred(proc: &BsdProcess) -> rxnu_net::SocketPeerCred {
+    let egid = proc.egid.load(core::sync::atomic::Ordering::Acquire);
+    let mut groups = [0u32; 16];
+    groups[0] = egid;
+    rxnu_net::SocketPeerCred {
+        pid: proc.pid,
+        euid: proc.euid.load(core::sync::atomic::Ordering::Acquire),
+        egid,
+        groups,
+        ngroups: 1,
+    }
+}
+
 pub(super) fn handle_sys_socket(
     proc: &Arc<BsdProcess>,
     frame: &SyscallFrame,
@@ -38,6 +51,7 @@ pub(super) fn handle_sys_socket(
         .socket_with_proto(domain, sock_type, protocol)
         .map_err(Errno::from_net_error)?;
     proc.vfs.net_stack.set_socket_owner_pid(sid, proc.pid);
+    proc.vfs.net_stack.set_socket_owner_cred(sid, snapshot_proc_socket_cred(proc));
     note_socket_opened(&proc.vfs.net_stack, sid, TcpSocketOrigin::ClientOrListener);
     let fd = proc.fds.lock().alloc_socket_fd(sid)?;
     Ok(fd as i64)
@@ -60,8 +74,13 @@ pub(super) fn handle_sys_socketpair(
         proc.vfs.net_stack.set_unix_socket_path(sid_a, "");
         proc.vfs.net_stack.set_unix_socket_path(sid_b, "");
     }
+    let cred = snapshot_proc_socket_cred(proc);
     proc.vfs.net_stack.set_socket_owner_pid(sid_a, proc.pid);
     proc.vfs.net_stack.set_socket_owner_pid(sid_b, proc.pid);
+    proc.vfs.net_stack.set_socket_owner_cred(sid_a, cred);
+    proc.vfs.net_stack.set_socket_owner_cred(sid_b, cred);
+    proc.vfs.net_stack.set_socket_peer_cred(sid_a, cred);
+    proc.vfs.net_stack.set_socket_peer_cred(sid_b, cred);
     note_socket_opened(&proc.vfs.net_stack, sid_a, TcpSocketOrigin::Socketpair);
     note_socket_opened(&proc.vfs.net_stack, sid_b, TcpSocketOrigin::Socketpair);
     let (fd_a, fd_b) = {
@@ -183,6 +202,8 @@ pub(super) fn handle_sys_accept(
         .accept_with_wire_addr(listen_sid)
         .map_err(Errno::from_net_error)?;
     proc.vfs.net_stack.set_socket_owner_pid(peer_sid, proc.pid);
+    proc.vfs.net_stack.set_socket_owner_cred(peer_sid, snapshot_proc_socket_cred(proc));
+    proc.vfs.net_stack.latch_connected_peer_creds(peer_sid);
     note_socket_opened(&proc.vfs.net_stack, peer_sid, TcpSocketOrigin::AcceptedServer);
     let new_fd = proc.fds.lock().alloc_socket_fd(peer_sid)?;
     if addr_va != 0 {

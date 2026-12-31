@@ -31,24 +31,22 @@ impl ConnectxSubsystem {
         let iov_va = frame.arg4_r8;
         let iovcnt = frame.arg5_r9 as usize;
 
-        let (len_out_va, connid_out_va) = if frame.user_rsp >= CONNECTX_MIN_USER_STACK_VA {
-            if let Some(stack_va) = frame.user_rsp.checked_add(CONNECTX_STACK_ARGS_RSP_OFFSET) {
-                match proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_bytes(stack_va, CONNECTX_STACK_ARGS_WIRE_BYTES)
-                {
+        let is_native = proc.task.vm.lock().uses_hardware_pmap();
+        let (len_out_va, connid_out_va) = if frame.user_rsp != 0 {
+            if frame.user_rsp < CONNECTX_MIN_USER_STACK_VA {
+                if is_native { return Err(Errno::Efault); }
+                (0, 0)
+            } else if let Some(stack_va) = frame.user_rsp.checked_add(CONNECTX_STACK_ARGS_RSP_OFFSET) {
+                match proc.task.vm.lock().read_user_bytes(stack_va, CONNECTX_STACK_ARGS_WIRE_BYTES) {
                     Ok(sb) => (
-                        u64::from_le_bytes([
-                            sb[0], sb[1], sb[2], sb[3], sb[4], sb[5], sb[6], sb[7],
-                        ]),
-                        u64::from_le_bytes([
-                            sb[8], sb[9], sb[10], sb[11], sb[12], sb[13], sb[14], sb[15],
-                        ]),
+                        u64::from_le_bytes([sb[0], sb[1], sb[2], sb[3], sb[4], sb[5], sb[6], sb[7]]),
+                        u64::from_le_bytes([sb[8], sb[9], sb[10], sb[11], sb[12], sb[13], sb[14], sb[15]]),
                     ),
+                    Err(_) if is_native => return Err(Errno::Efault),
                     Err(_) => (0, 0),
                 }
+            } else if is_native {
+                return Err(Errno::Efault);
             } else {
                 (0, 0)
             }

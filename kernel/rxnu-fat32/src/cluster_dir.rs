@@ -50,6 +50,9 @@ impl Fat32Inner {
     }
 
     fn read_fat_entry(&self, cluster: u32) -> Result<u32, Fat32Error> {
+        if cluster < FAT32_CLUSTER_MIN_VALID || cluster >= self.total_clusters.saturating_add(2) {
+            return Err(Fat32Error::CorruptFatChain);
+        }
         let byte_off = (cluster as u64) * 4;
         let sec_lba = (self.reserved_sectors as u64) + (byte_off / (FAT32_SECTOR_SIZE as u64));
         let in_sec = (byte_off % (FAT32_SECTOR_SIZE as u64)) as usize;
@@ -101,9 +104,10 @@ impl Fat32Inner {
     pub(super) fn free_cluster_chain(&mut self, start_cluster: u32) -> Result<(), Fat32Error> {
         let mut cur = start_cluster;
         let mut hops = 0usize;
+        let max_hops = (self.total_clusters as usize).min(MAX_FAT_CHAIN_CLUSTERS);
         while cur >= FAT32_CLUSTER_MIN_VALID && cur < FAT32_CLUSTER_EOC_MIN {
             hops += 1;
-            if hops > MAX_FAT_CHAIN_CLUSTERS {
+            if hops > max_hops {
                 return Err(Fat32Error::CorruptFatChain);
             }
             let next = self.read_fat_entry(cur)?;
@@ -116,8 +120,9 @@ impl Fat32Inner {
     fn follow_chain(&self, start_cluster: u32) -> Result<Vec<u32>, Fat32Error> {
         let mut out = Vec::new();
         let mut cur = start_cluster;
+        let max_hops = (self.total_clusters as usize).min(MAX_FAT_CHAIN_CLUSTERS);
         while cur >= FAT32_CLUSTER_MIN_VALID && cur < FAT32_CLUSTER_EOC_MIN {
-            if out.len() >= MAX_FAT_CHAIN_CLUSTERS {
+            if out.len() >= max_hops {
                 return Err(Fat32Error::CorruptFatChain);
             }
             out.push(cur);
@@ -147,10 +152,11 @@ impl Fat32Inner {
         let needed = data.len().div_ceil(cb).max(1);
         let mut chain = Vec::with_capacity(needed);
         for _ in 0..needed {
-            let c = self.alloc_free_cluster()?;
-            if let Some(&prev) = chain.last() {
-                self.write_fat_entry(prev, c)?;
-            }
+            let Ok(c) = self.alloc_free_cluster() else {
+                if let Some(&first) = chain.first() { let _ = self.free_cluster_chain(first); }
+                return Err(Fat32Error::NoSpace);
+            };
+            if let Some(&prev) = chain.last() { self.write_fat_entry(prev, c)?; }
             chain.push(c);
         }
         let mut block = vec![0u8; cb];
@@ -187,6 +193,10 @@ impl Fat32Inner {
             }
             self.write_cluster_bytes(c, &block)?;
         }
+        if chain.len() > needed {
+            self.write_fat_entry(chain[needed - 1], FAT32_CLUSTER_EOC)?;
+            for &extra in &chain[needed..] { self.write_fat_entry(extra, FAT32_CLUSTER_FREE)?; }
+        }
         Ok(())
     }
 
@@ -212,13 +222,17 @@ impl Fat32Inner {
             }
             let attr = ent[11];
             if (attr & ATTR_LONG_NAME_MASK) == ATTR_LONG_NAME {
-                let ord = ent[0] & 0x3F;
-                if (ent[0] & LFN_LAST_LONG_ENTRY) != 0 {
+                let (ord, valid) = (ent[0] & 0x3F, ent[12] == 0 && ent[26] == 0 && ent[27] == 0);
+                if valid && ord >= 1 && (ent[0] & LFN_LAST_LONG_ENTRY) != 0 {
                     lfn_parts.clear();
-                    lfn_checksum = Some(ent[13]);
-                    lfn_span_start = Some(off);
+                    (lfn_checksum, lfn_span_start) = (Some(ent[13]), Some(off));
+                    lfn_parts.push((ord, decode_lfn_entry_utf16(ent)));
+                } else if valid && lfn_checksum == Some(ent[13]) && lfn_parts.last().is_some_and(|&(p, _)| p == ord + 1) {
+                    lfn_parts.push((ord, decode_lfn_entry_utf16(ent)));
+                } else {
+                    lfn_parts.clear();
+                    (lfn_checksum, lfn_span_start) = (None, None);
                 }
-                lfn_parts.push((ord, decode_lfn_entry_utf16(ent)));
                 off += DIR_ENTRY_SIZE;
                 continue;
             }
@@ -232,7 +246,9 @@ impl Fat32Inner {
 
             let short_name: [u8; 11] = ent[0..11].try_into().unwrap();
             let expected_sum = vfat_short_name_checksum(&short_name);
-            let name = if lfn_checksum == Some(expected_sum) && !lfn_parts.is_empty() {
+            let has_valid_lfn = lfn_checksum == Some(expected_sum)
+                && lfn_parts.last().is_some_and(|&(ord, _)| ord == 1);
+            let name = if has_valid_lfn {
                 lfn_parts.sort_by_key(|(ord, _)| *ord);
                 let mut units = Vec::new();
                 for (_, part) in &lfn_parts {
@@ -242,7 +258,7 @@ impl Fat32Inner {
             } else {
                 decode_short_name_8_3(&short_name, ent[12])
             };
-            let span_start_offset = if lfn_checksum == Some(expected_sum) {
+            let span_start_offset = if has_valid_lfn {
                 lfn_span_start.unwrap_or(off)
             } else {
                 off

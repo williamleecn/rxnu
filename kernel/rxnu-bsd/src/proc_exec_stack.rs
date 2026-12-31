@@ -201,7 +201,7 @@ pub fn build_xnu_execve_stack_at(
         stack_buf[off..off + 8].copy_from_slice(&w.to_le_bytes());
     }
 
-    vm.map_fixed_range(stack_base, USER_STACK_SIZE_BYTES, &stack_buf, VmProt::RW)
+    vm.map_fixed_range(stack_base, eff_stack_bytes, &stack_buf, VmProt::RW)
         .map_err(Errno::from_kern_return)?;
 
     Ok(stack_base + (raw_sp_off as u64))

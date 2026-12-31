@@ -316,7 +316,7 @@ impl IokitMigServer {
         }
         .encode(&mut out);
         out.extend_from_slice(&NDR_RECORD_X86_64);
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // inband_outputCnt = 0 (complex MIG reply omits RetCode)
         out.extend_from_slice(&(scalars_out.len() as u32).to_le_bytes());
         for &val in &scalars_out {
             out.extend_from_slice(&val.to_le_bytes());

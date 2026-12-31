@@ -108,6 +108,11 @@ impl IpcPort {
         })
     }
 
+    #[inline]
+    pub fn next_seqno(&self) -> u32 {
+        self.seqno.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn new_message_queue() -> Arc<Self> {
         Self::new_kobject(KernelObject::None)
     }

@@ -10,7 +10,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 /// `.rkext` dynamic load window starts at `0xFFFF_FF7F_C000_0000` (`KERNEL_VM_BASE - 1 GiB`),
 /// keeping all symbols within `±1 GiB` of `0xFFFF_FF80_0020_0000` (`R_X86_64_PC32`/`PLT32` safe).
-pub const RKEXT_DYNAMIC_WINDOW_START: u64 = 0xFFFF_FF7F_C000_0000;
+/// Upper 1 GiB dynamic `.rkext` window (`RKEXT_LOAD_BASE + 1 GiB`) keeping `PC32`/`PLT32` within `+-1 GiB` of kernel text.
+pub const RKEXT_DYNAMIC_WINDOW_START: u64 = rxnu_boot_proto::RKEXT_LOAD_BASE + 0x4000_0000;
 const RKEXT_LOAD_LIMIT: u64 = 0xFFFF_FF80_0000_0000;
 static NEXT_RKEXT_VADDR: AtomicU64 = AtomicU64::new(RKEXT_DYNAMIC_WINDOW_START);
 
@@ -83,6 +84,7 @@ pub enum RelocKind {
     Abs64,
     Rel32,
     Signed32,
+    Unsigned32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -184,10 +186,20 @@ pub fn materialize_kmod_image(
         frames.push(frame);
     }
 
+    let rollback_unmap = |frames: &mut Vec<PhysFrame>| {
+        for p in 0..total_pages {
+            let _ = KERNEL_PMAP.unmap_4k(base_vaddr + (p as u64) * (PAGE_SIZE as u64));
+        }
+        while let Some(f) = frames.pop() {
+            dealloc_frame(f);
+        }
+    };
+
     for sec in sections {
         let start_byte = sec.page_offset * PAGE_SIZE;
         let max_sec_bytes = sec.num_pages * PAGE_SIZE;
         if start_byte.saturating_add(max_sec_bytes) > total_bytes || sec.data.len() > max_sec_bytes {
+            rollback_unmap(&mut frames);
             return Err(HalError::OutOfBounds);
         }
         if !sec.data.is_empty() {
@@ -204,9 +216,10 @@ pub fn materialize_kmod_image(
     for rel in relocs {
         let width = match rel.kind {
             RelocKind::Abs64 => 8usize,
-            RelocKind::Rel32 | RelocKind::Signed32 => 4usize,
+            RelocKind::Rel32 | RelocKind::Signed32 | RelocKind::Unsigned32 => 4usize,
         };
         if rel.patch_offset.saturating_add(width) > total_bytes {
+            rollback_unmap(&mut frames);
             return Err(HalError::OutOfBounds);
         }
         let place_va = base_vaddr + (rel.patch_offset as u64);
@@ -227,6 +240,7 @@ pub fn materialize_kmod_image(
             RelocKind::Rel32 => {
                 let delta = sym_plus_addend - (place_va as i128);
                 if delta < (i32::MIN as i128) || delta > (i32::MAX as i128) {
+                    rollback_unmap(&mut frames);
                     return Err(HalError::OutOfBounds);
                 }
                 unsafe {
@@ -235,10 +249,20 @@ pub fn materialize_kmod_image(
             }
             RelocKind::Signed32 => {
                 if sym_plus_addend < (i32::MIN as i128) || sym_plus_addend > (i32::MAX as i128) {
+                    rollback_unmap(&mut frames);
                     return Err(HalError::OutOfBounds);
                 }
                 unsafe {
                     core::ptr::write_unaligned(place_va as *mut i32, sym_plus_addend as i32);
+                }
+            }
+            RelocKind::Unsigned32 => {
+                if sym_plus_addend < 0 || sym_plus_addend > (u32::MAX as i128) {
+                    rollback_unmap(&mut frames);
+                    return Err(HalError::OutOfBounds);
+                }
+                unsafe {
+                    core::ptr::write_unaligned(place_va as *mut u32, sym_plus_addend as u32);
                 }
             }
         }
@@ -252,7 +276,10 @@ pub fn materialize_kmod_image(
         };
         for p in 0..sec.num_pages {
             let page_va = base_vaddr + ((sec.page_offset + p) as u64) * (PAGE_SIZE as u64);
-            KERNEL_PMAP.set_perms_4k(page_va, perms)?;
+            if let Err(e) = KERNEL_PMAP.set_perms_4k(page_va, perms) {
+                rollback_unmap(&mut frames);
+                return Err(e);
+            }
         }
     }
 

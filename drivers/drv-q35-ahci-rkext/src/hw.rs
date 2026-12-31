@@ -137,14 +137,19 @@ impl AhciHwState {
         self.ensure_port_rebased(&abar_io, &mut ring, port)?;
 
         let pbase = 0x100 + port * 0x80;
+        let mut ready = false;
         for _ in 0..500_000 {
             let tfd = abar_io
                 .read_u32(pbase + PX_TFD)
                 .map_err(|_| KernReturn::Failure)?;
             if (tfd & 0x88) == 0 {
+                ready = true;
                 break;
             }
             core::hint::spin_loop();
+        }
+        if !ready {
+            return Err(KernReturn::OperationTimedOut);
         }
 
         let num_prdt = if byte_len == 0 {

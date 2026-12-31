@@ -137,14 +137,14 @@ impl VmMadviseMincoreSubsystem {
         let addr = frame.arg0_rdi;
         let len = frame.arg1_rsi;
         let advice = frame.arg2_rdx as i32;
+        if advice == MADV_PAGEOUT && proc.task.is_single_user_null_bootstrap() {
+            return Err(Errno::Enotsup);
+        }
         let pages = match self.madvise_raw(proc.pid, addr, len, advice) {
             Ok(p) => p,
             Err(Errno::Enomem)
                 if matches!(advice, MADV_FREE | MADV_FREE_REUSABLE | MADV_ZERO) =>
             {
-                // Long-lived processes (e.g. `iconservicesagent`, `Finder`) can advise more than
-                // `VM_ADV_MAX_TRACKED_PAGES_PER_PROC` pages over their lifetime; still validate
-                // bounds and reclaim physical anonymous frames rather than leaking RAM.
                 let (_, p) = Self::validate_aligned_range(addr, len, true)?;
                 p
             }
@@ -270,11 +270,21 @@ impl VmMadviseMincoreSubsystem {
             let mut out = Vec::new();
             let (end_va, _pages) = Self::validate_aligned_range(addr, len, true)?;
             out.reserve(((end_va - addr) / VM_ADV_PAGE_SIZE) as usize);
+            let tracked: Vec<(u64, VmPageAdvState)> = {
+                let table = self.pages.read();
+                match table.get(&proc.pid) {
+                    Some(pmap) => pmap.range(addr..end_va).map(|(&k, &v)| (k, v)).collect(),
+                    None => Vec::new(),
+                }
+            };
+            let mut idx = 0usize;
             let vm = proc.task.vm.lock();
             let mut va = addr;
             while va < end_va {
                 let mut flags = vm.probe_page_residency(va).unwrap_or(0);
-                if let Some(st) = self.lookup_page_state(proc.pid, va) {
+                if idx < tracked.len() && tracked[idx].0 == va {
+                    let st = tracked[idx].1;
+                    idx += 1;
                     if st.locked && (flags & MINCORE_INCORE) == 0 {
                         flags |= MINCORE_INCORE | MINCORE_REFERENCED | MINCORE_MODIFIED;
                     }

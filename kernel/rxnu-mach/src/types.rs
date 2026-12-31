@@ -18,6 +18,7 @@ pub enum KernReturn {
     Failure = 5,
     ResourceShortage = 6,
     NoAccess = 8,
+    NameExists = 13,
     InvalidName = 15,
     InvalidTask = 16,
     InvalidRight = 17,

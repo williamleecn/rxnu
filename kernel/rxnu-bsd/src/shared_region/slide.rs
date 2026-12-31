@@ -349,7 +349,7 @@ fn rebase_v2_chain(
             count += 1;
             page_off = page_off.checked_add(delta).ok_or(Errno::Einval)?;
         }
-        if page_off > last_off {
+        if delta != 0 || page_off > last_off {
             return Err(Errno::Einval);
         }
     }

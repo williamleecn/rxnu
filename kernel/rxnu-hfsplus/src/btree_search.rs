@@ -117,6 +117,7 @@ where
     let big_keys = hdr.uses_big_keys();
     let case_sens = hdr.is_case_sensitive();
     let mut cur_node_num = hdr.root_node;
+    let mut reached_leaf = false;
 
     for _depth in 0..MAX_BTREE_DEPTH {
         let node_ref = read_node(cur_node_num)?;
@@ -153,10 +154,14 @@ where
             }
             cur_node_num = u32::from_be_bytes(val[0..4].try_into().unwrap());
         } else if desc.kind == BT_LEAF_NODE {
+            reached_leaf = true;
             break;
         } else {
             return Err(HfsError::CorruptBTree);
         }
+    }
+    if !reached_leaf {
+        return Err(HfsError::CorruptBTree);
     }
 
     let mut out = Vec::new();

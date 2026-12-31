@@ -167,7 +167,7 @@ fn p72_fchmod_minus_one_is_noop_and_valid_mode_succeeds() {
 fn p72_kill_rejects_invalid_signal_and_minus_one_pid() {
     let e = TestEnv::new(7211, 501);
     assert_eq!(handle_sys_kill_p72(&e.proc, &frame3(SYS_KILL, e.proc.pid as u64, 32, 0)), Err(Errno::Einval));
-    assert_eq!(handle_sys_kill_p72(&e.proc, &frame3(SYS_KILL, (-1i32) as u64, SIGUSR1 as u64, 0)), Err(Errno::Einval));
+    assert_eq!(handle_sys_kill_p72(&e.proc, &frame3(SYS_KILL, (-1i32) as u64, SIGUSR1 as u64, 0)), Err(Errno::Esrch));
 }
 
 #[test]

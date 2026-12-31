@@ -108,7 +108,10 @@ pub fn evaluate_sys_ledger(
                 write_fixed_cstr(&mut out[base + 32..base + 64], group);
                 write_fixed_cstr(&mut out[base + 64..base + 96], units);
             }
-            if take > 0 && arg1 != 0 {
+            if take > 0 {
+                if arg1 == 0 {
+                    return Err(Errno::Efault);
+                }
                 proc.task
                     .vm
                     .lock()
@@ -193,7 +196,10 @@ pub fn evaluate_sys_ledger(
                 out[b + 24..b + 32].copy_from_slice(&lims[i].to_le_bytes());
                 out[b + 32..b + 40].copy_from_slice(&refills[i].to_le_bytes());
             }
-            if take > 0 && arg2 != 0 {
+            if take > 0 {
+                if arg2 == 0 {
+                    return Err(Errno::Efault);
+                }
                 proc.task
                     .vm
                     .lock()
@@ -305,6 +311,9 @@ pub fn evaluate_sys_memorystatus_control(
         }
         MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES => {
             let target_pid = if pid <= 0 { proc.pid } else { pid as u32 };
+            if proc.euid.load(Ordering::Acquire) != 0 && target_pid != proc.pid {
+                return Err(Errno::Eperm);
+            }
             if buffer_va == 0 || buffersize < SIZEOF_MEMORYSTATUS_PRIORITY_PROPERTIES {
                 return Err(Errno::Einval);
             }
@@ -324,6 +333,9 @@ pub fn evaluate_sys_memorystatus_control(
         }
         MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK | MEMORYSTATUS_CMD_SET_JETSAM_MEMORY_LIMIT => {
             let target_pid = if pid <= 0 { proc.pid } else { pid as u32 };
+            if proc.euid.load(Ordering::Acquire) != 0 && target_pid != proc.pid {
+                return Err(Errno::Eperm);
+            }
             let mut g = proc.vfs.rlimit_ledger.procs.lock();
             g.entry(target_pid).or_default().jetsam_memlimit_mb = buffer_va as i32;
             Ok(0)
@@ -342,7 +354,11 @@ pub fn evaluate_sys_memorystatus_control(
                 let mut lim = [0u8; 16];
                 lim[0..4].copy_from_slice(&lim_mb.to_le_bytes());
                 lim[8..12].copy_from_slice(&lim_mb.to_le_bytes());
-                let _ = proc.task.vm.lock().write_user_bytes(buffer_va, &lim);
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(buffer_va, &lim)
+                    .map_err(Errno::from_kern_return)?;
             }
             Ok(0)
         }

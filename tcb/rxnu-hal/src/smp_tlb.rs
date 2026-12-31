@@ -262,6 +262,7 @@ pub fn shootdown_tlb_on_cpu_mask(
         return 0;
     }
 
+    let irq_was_enabled = crate::sync::save_and_disable_irq();
     while TLB_SHOOTDOWN_SEND_LOCK
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -316,6 +317,7 @@ pub fn shootdown_tlb_on_cpu_mask(
     }
     let _ = expected_acks;
     TLB_SHOOTDOWN_SEND_LOCK.store(false, Ordering::Release);
+    crate::sync::restore_irq(irq_was_enabled);
     completed
 }
 

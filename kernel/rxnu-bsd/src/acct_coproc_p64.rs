@@ -84,6 +84,21 @@ impl AcctCoprocSubsystem {
         proc: &BsdProcess,
         frame: &SyscallFrame,
     ) -> BsdResult<i64> {
+        if proc.task.is_single_user_null_bootstrap() {
+            let (buff_va, buff_len) = (frame.arg0_rdi, frame.arg1_rsi as usize);
+            if frame.user_rsp != 0 {
+                let sp = frame.user_rsp.checked_add(8).ok_or(Errno::Efault)?;
+                { let mut vm = proc.task.vm.lock(); if vm.read_user_bytes(sp, 8).is_err() && vm.uses_hardware_pmap() { return Err(Errno::Efault); } }
+            }
+            if buff_va == 0 {
+                return Err(Errno::Efault);
+            }
+            if buff_len == 0 || buff_len > COPROC_MAX_PAYLOAD_LEN {
+                return Err(Errno::Einval);
+            }
+            let _payload = proc.task.vm.lock().read_user_bytes(buff_va, buff_len).map_err(Errno::from_kern_return)?;
+            return Ok(0);
+        }
         let handle_id = frame.arg0_rdi as u32;
         let op = frame.arg1_rsi as u32;
         let level = frame.arg2_rdx as u8;

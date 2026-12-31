@@ -2,6 +2,9 @@
 
 //! Phase LXV (`M325`, `v64.0.0` GA) modular split of `csr_maplink.rs`.
 
+#[path = "csr_maplink_dyld_v7.rs"]
+mod csr_maplink_dyld_v7;
+
 use super::*;
 use alloc::format;
 use alloc::string::String;
@@ -15,6 +18,9 @@ impl CsrMaplinkSubsystem {
         proc: &BsdProcess,
         frame: &SyscallFrame,
     ) -> BsdResult<i64> {
+        if proc.shared_region.lock().disallow_map_with_linking {
+            return Err(Errno::Einval);
+        }
         let regions_va = frame.arg0_rdi;
         let region_count = frame.arg1_rsi as usize;
         let link_info_va = frame.arg2_rdx;
@@ -23,15 +29,11 @@ impl CsrMaplinkSubsystem {
         if regions_va == 0
             || region_count == 0
             || region_count > MAPLINK_MAX_REGIONS
-            || (link_info_size % MAPLINK_FIXUP_WIRE_LEN) != 0
+            || link_info_size >= 64 * 1024 * 1024
+            || (link_info_size > 0 && link_info_va == 0)
         {
             return Err(Errno::Einval);
         }
-        let fixup_count = link_info_size / MAPLINK_FIXUP_WIRE_LEN;
-        if fixup_count > MAPLINK_MAX_FIXUPS || (link_info_size > 0 && link_info_va == 0) {
-            return Err(Errno::Einval);
-        }
-
         let (raw_regions, raw_fixups) = {
             let mut vm = proc.task.vm.lock();
             let rr = vm
@@ -45,6 +47,23 @@ impl CsrMaplinkSubsystem {
             };
             (rr, rf)
         };
+
+        // Authentic Darwin `struct mwl_info_hdr` (`version == 7`, `page_size == 0x1000`, `sizeof == 40`)
+        // + `struct mwl_region` (`sizeof == 32`: `fd@0`, `prot@4`, `file_offset@8`, `addr@16`, `size@24`).
+        if raw_fixups.len() >= 40
+            && u32::from_le_bytes(raw_fixups[0..4].try_into().unwrap()) == 7
+            && u16::from_le_bytes([raw_fixups[4], raw_fixups[5]]) == 0x1000
+        {
+            return csr_maplink_dyld_v7::handle_mwl_v7(self, proc, &raw_regions, raw_fixups);
+        }
+
+        if (link_info_size % MAPLINK_FIXUP_WIRE_LEN) != 0 {
+            return Err(Errno::Einval);
+        }
+        let fixup_count = link_info_size / MAPLINK_FIXUP_WIRE_LEN;
+        if fixup_count > MAPLINK_MAX_FIXUPS {
+            return Err(Errno::Einval);
+        }
 
         let mut regions: Vec<(MapLinkRegionWire, VmProt)> = Vec::with_capacity(region_count);
         for chunk in raw_regions.chunks_exact(MAPLINK_REGION_WIRE_LEN) {

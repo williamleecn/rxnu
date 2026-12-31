@@ -44,12 +44,16 @@ impl GptPartitionInfo {
 
     #[inline]
     pub const fn sector_count(&self) -> u64 {
-        (self.last_lba - self.first_lba) + 1
+        if self.last_lba < self.first_lba {
+            0
+        } else {
+            self.last_lba.saturating_sub(self.first_lba).saturating_add(1)
+        }
     }
 
     #[inline]
     pub const fn size_bytes(&self) -> u64 {
-        self.sector_count() * (SECTOR_SIZE as u64)
+        self.sector_count().saturating_mul(SECTOR_SIZE as u64)
     }
 }
 
@@ -70,28 +74,40 @@ pub fn parse_gpt_from_device(dev: &dyn BlockDevice) -> Result<GptDiskLayout, Sto
 
     let mut mbr = [0u8; SECTOR_SIZE];
     dev.read_sectors(0, &mut mbr)?;
-    if mbr[510] != 0x55 || mbr[511] != 0xAA || mbr[446 + 4] != 0xEE {
+    let has_pmbr = (0..4).any(|slot| mbr[446 + slot * 16 + 4] == 0xEE);
+    if mbr[510] != 0x55 || mbr[511] != 0xAA || !has_pmbr {
         return Err(StorageError::InvalidProtectiveMbr);
     }
 
-    let mut hdr = [0u8; SECTOR_SIZE];
-    dev.read_sectors(1, &mut hdr)?;
-    if &hdr[0..8] != GPT_HEADER_SIGNATURE {
-        return Err(StorageError::InvalidGptSignature);
-    }
-    let header_size = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-    if !(92..=SECTOR_SIZE).contains(&header_size) {
-        return Err(StorageError::InvalidGptSignature);
-    }
-    let stored_hdr_crc = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
-    let mut hdr_for_crc = hdr;
-    hdr_for_crc[16..20].copy_from_slice(&0u32.to_le_bytes());
-    if crc32_ieee(&hdr_for_crc[..header_size]) != stored_hdr_crc {
-        return Err(StorageError::HeaderCrcMismatch);
-    }
+    let verify_gpt_hdr = |expected_lba: u64| -> Result<[u8; SECTOR_SIZE], StorageError> {
+        let mut h = [0u8; SECTOR_SIZE];
+        dev.read_sectors(expected_lba, &mut h)?;
+        if &h[0..8] != GPT_HEADER_SIGNATURE {
+            return Err(StorageError::InvalidGptSignature);
+        }
+        let hsz = u32::from_le_bytes([h[12], h[13], h[14], h[15]]) as usize;
+        let my_lba = u64::from_le_bytes(h[24..32].try_into().unwrap());
+        if !(92..=SECTOR_SIZE).contains(&hsz) || my_lba != expected_lba {
+            return Err(StorageError::InvalidGptSignature);
+        }
+        let stored_crc = u32::from_le_bytes([h[16], h[17], h[18], h[19]]);
+        let mut h_crc = h;
+        h_crc[16..20].copy_from_slice(&0u32.to_le_bytes());
+        if crc32_ieee(&h_crc[..hsz]) != stored_crc {
+            return Err(StorageError::HeaderCrcMismatch);
+        }
+        Ok(h)
+    };
+    let hdr = match verify_gpt_hdr(1) {
+        Ok(h) => h,
+        Err(primary_err) => verify_gpt_hdr(dev.total_sectors() - 1).map_err(|_| primary_err)?,
+    };
 
     let first_usable_lba = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
     let last_usable_lba = u64::from_le_bytes(hdr[48..56].try_into().unwrap());
+    if first_usable_lba > last_usable_lba || last_usable_lba >= dev.total_sectors() {
+        return Err(StorageError::InvalidGptSignature);
+    }
     let mut disk_guid = [0u8; 16];
     disk_guid.copy_from_slice(&hdr[56..72]);
 
@@ -100,12 +116,21 @@ pub fn parse_gpt_from_device(dev: &dyn BlockDevice) -> Result<GptDiskLayout, Sto
     let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
     let stored_entries_crc = u32::from_le_bytes(hdr[88..92].try_into().unwrap());
 
-    if entry_size < 128 || num_entries == 0 || num_entries > 256 {
+    if !(128..=4096).contains(&entry_size)
+        || !entry_size.is_power_of_two()
+        || num_entries == 0
+        || num_entries > 4096
+    {
         return Err(StorageError::InvalidGptSignature);
     }
 
-    let array_bytes_len = num_entries * entry_size;
-    let array_sectors = (array_bytes_len + SECTOR_SIZE - 1) / SECTOR_SIZE;
+    let array_bytes_len = num_entries
+        .checked_mul(entry_size)
+        .ok_or(StorageError::InvalidGptSignature)?;
+    if array_bytes_len > 1024 * 1024 {
+        return Err(StorageError::InvalidGptSignature);
+    }
+    let array_sectors = array_bytes_len.div_ceil(SECTOR_SIZE);
     let mut raw_entries = vec![0u8; array_sectors * SECTOR_SIZE];
     dev.read_sectors(entries_lba, &mut raw_entries)?;
 
@@ -126,6 +151,9 @@ pub fn parse_gpt_from_device(dev: &dyn BlockDevice) -> Result<GptDiskLayout, Sto
         unique_guid.copy_from_slice(&ent[16..32]);
         let first_lba = u64::from_le_bytes(ent[32..40].try_into().unwrap());
         let last_lba = u64::from_le_bytes(ent[40..48].try_into().unwrap());
+        if first_lba < first_usable_lba || last_lba > last_usable_lba || first_lba > last_lba {
+            return Err(StorageError::OutOfBounds);
+        }
         let attributes = u64::from_le_bytes(ent[48..56].try_into().unwrap());
 
         let mut utf16_units = Vec::with_capacity(36);
@@ -172,9 +200,13 @@ pub fn build_multi_partition_gpt_disk(specs: &[GptPartitionBuildSpec<'_>]) -> Ve
     let mut spans: Vec<(u64, u64)> = Vec::with_capacity(specs.len());
 
     for sp in specs.iter().take(128) {
-        let aligned_bytes = ((sp.payload.len() + 4095) / 4096 + sp.extra_blocks_4k)
+        let aligned_bytes = sp
+            .payload
+            .len()
+            .div_ceil(4096)
+            .saturating_add(sp.extra_blocks_4k)
             .max(1)
-            * 4096;
+            .saturating_mul(4096);
         let secs = (aligned_bytes / SECTOR_SIZE) as u64;
         let last = cur_lba + secs - 1;
         spans.push((cur_lba, last));

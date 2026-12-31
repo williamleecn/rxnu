@@ -109,7 +109,8 @@ impl VirtioHidDevice {
         let mut pending_abs_x: Option<i32> = None;
         let mut pending_abs_y: Option<i32> = None;
         let qsz = hw.queue_size.max(8) as usize;
-        while let Ok(used_idx) = hw.ring_io.read_u16(0x802) {
+        for _ in 0..qsz {
+            let Ok(used_idx) = hw.ring_io.read_u16(0x802) else { break };
             if used_idx == hw.last_used_idx {
                 break;
             }

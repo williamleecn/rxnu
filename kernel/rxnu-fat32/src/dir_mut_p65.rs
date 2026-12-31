@@ -79,21 +79,113 @@ impl Fat32Volume {
     }
 
     pub fn rename(&self, src_path: &str, dst_path: &str) -> Result<(), Fat32Error> {
-        let st = self.stat_path(src_path)?;
-        if st.is_dir {
-            let children = self.list_dir(src_path)?;
-            if !children.is_empty() {
-                return Err(Fat32Error::DirectoryNotEmpty);
-            }
-            if self.stat_path(dst_path).is_ok() {
-                let _ = self.rmdir(dst_path);
-            }
-            self.mkdir(dst_path)?;
-            return self.rmdir(src_path);
+        let mut g = self.inner.lock();
+        let src_parts = split_rel_path(src_path)?;
+        let dst_parts = split_rel_path(dst_path)?;
+        if src_parts.is_empty() || dst_parts.is_empty() {
+            return Err(Fat32Error::InvalidPath);
         }
-        let payload = self.read_file(src_path)?;
-        self.write_file(dst_path, &payload)?;
-        self.unlink(src_path)
+        let (src_parent, src_leaf) = g.resolve_parent_dir(&src_parts)?;
+        let (dst_parent, dst_leaf) = g.resolve_parent_dir(&dst_parts)?;
+        let (mut src_dir_bytes, src_recs) = g.read_dir_records(src_parent)?;
+        let src_rec = src_recs
+            .iter()
+            .find(|r| r.stat.name.eq_ignore_ascii_case(src_leaf))
+            .cloned()
+            .ok_or(Fat32Error::NotFound)?;
+
+        if src_parent == dst_parent && src_leaf.eq_ignore_ascii_case(dst_leaf) {
+            return Ok(());
+        }
+        if src_rec.stat.is_dir
+            && dst_parts.len() > src_parts.len()
+            && dst_parts[..src_parts.len()]
+                .iter()
+                .zip(src_parts.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return Err(Fat32Error::InvalidPath);
+        }
+
+        let (mut dst_dir_bytes, mut dst_recs) = if dst_parent == src_parent {
+            (src_dir_bytes.clone(), src_recs.clone())
+        } else {
+            g.read_dir_records(dst_parent)?
+        };
+
+        if let Some(pos) = dst_recs
+            .iter()
+            .position(|r| r.stat.name.eq_ignore_ascii_case(dst_leaf))
+        {
+            let dst_rec = dst_recs.remove(pos);
+            if src_rec.stat.is_dir != dst_rec.stat.is_dir {
+                return Err(if dst_rec.stat.is_dir {
+                    Fat32Error::IsADirectory
+                } else {
+                    Fat32Error::NotADirectory
+                });
+            }
+            if dst_rec.stat.is_dir {
+                let (_, ch) = g.read_dir_records(dst_rec.stat.first_cluster)?;
+                if ch.iter().any(|c| c.stat.name != "." && c.stat.name != "..") {
+                    return Err(Fat32Error::DirectoryNotEmpty);
+                }
+            }
+            if dst_rec.stat.first_cluster >= FAT32_CLUSTER_MIN_VALID {
+                g.free_cluster_chain(dst_rec.stat.first_cluster)?;
+            }
+            mark_dir_span_deleted(
+                &mut dst_dir_bytes,
+                dst_rec.span_start_offset,
+                dst_rec.short_entry_offset,
+            );
+            if dst_parent == src_parent {
+                src_dir_bytes.clone_from(&dst_dir_bytes);
+            }
+        }
+
+        if dst_parent == src_parent {
+            mark_dir_span_deleted(
+                &mut dst_dir_bytes,
+                src_rec.span_start_offset,
+                src_rec.short_entry_offset,
+            );
+            dst_recs.retain(|r| r.short_entry_offset != src_rec.short_entry_offset);
+            g.insert_new_dir_record(
+                dst_parent,
+                &mut dst_dir_bytes,
+                &dst_recs,
+                dst_leaf,
+                src_rec.stat.attr,
+                src_rec.stat.first_cluster,
+                src_rec.stat.size_bytes,
+            )?;
+        } else {
+            g.insert_new_dir_record(
+                dst_parent,
+                &mut dst_dir_bytes,
+                &dst_recs,
+                dst_leaf,
+                src_rec.stat.attr,
+                src_rec.stat.first_cluster,
+                src_rec.stat.size_bytes,
+            )?;
+            mark_dir_span_deleted(
+                &mut src_dir_bytes,
+                src_rec.span_start_offset,
+                src_rec.short_entry_offset,
+            );
+            g.overwrite_cluster_chain(src_parent, &src_dir_bytes)?;
+            if src_rec.stat.is_dir && src_rec.stat.first_cluster >= FAT32_CLUSTER_MIN_VALID {
+                let (mut ch_bytes, _) = g.read_dir_records(src_rec.stat.first_cluster)?;
+                if ch_bytes.len() >= 64 && &ch_bytes[32..43] == b"..         " {
+                    let dotdot = if dst_parent == g.root_cluster { 0 } else { dst_parent };
+                    write_short_entry_cluster_and_size(&mut ch_bytes[32..64], dotdot, 0);
+                    g.overwrite_cluster_chain(src_rec.stat.first_cluster, &ch_bytes)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn flush(&self) -> Result<(), Fat32Error> {

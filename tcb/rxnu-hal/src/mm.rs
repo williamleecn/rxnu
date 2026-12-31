@@ -69,9 +69,10 @@ use mm_frame_alloc::FRAME_ALLOCATOR;
 #[path = "mm_raw_pml4.rs"]
 mod mm_raw_pml4;
 pub use mm_raw_pml4::{copy_from_phys, copy_to_phys, PagePerms};
+pub(crate) use mm_raw_pml4::raw_translate_in_pml4;
 use mm_raw_pml4::{
     raw_copy_from_pml4, raw_copy_to_pml4, raw_map_4k_in_pml4, raw_map_4k_in_pml4_opts,
-    raw_translate_in_pml4, raw_unmap_4k_in_pml4, walk_4k_leaf_ptr,
+    raw_unmap_4k_in_pml4, walk_4k_leaf_ptr,
 };
 
 /// Safe 4-level kernel page table manager (`Pmap`).

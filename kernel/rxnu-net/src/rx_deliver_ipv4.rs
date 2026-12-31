@@ -235,25 +235,30 @@ impl NetStack {
                                 }
                                 if !data.is_empty() {
                                     let seq_delta = seq.wrapping_sub(sock.rcv_nxt) as i32;
-                                    let in_order_fresh =
-                                        seq_delta <= 0 && ((-seq_delta) as usize) < data.len();
+                                    let in_order_fresh = seq_delta <= 0 && (seq_delta.unsigned_abs() as usize) < data.len();
                                     if in_order_fresh {
-                                        let trim = (-seq_delta) as usize;
+                                        let trim = seq_delta.unsigned_abs() as usize;
                                         let fresh = &data[trim..];
                                         if !hc_meta.shut_rd {
                                             sock.rx_stream.extend(fresh.iter().copied());
                                         }
                                         sock.rcv_nxt =
                                             sock.rcv_nxt.wrapping_add(fresh.len() as u32);
-                                        while let Some(contig) =
-                                            sock.ooo_segments.remove(&sock.rcv_nxt)
-                                        {
-                                            sock.rcv_nxt =
-                                                sock.rcv_nxt.wrapping_add(contig.len() as u32);
-                                            if !hc_meta.shut_rd {
-                                                sock.rx_stream.extend(contig);
+                                        loop {
+                                            let next_key = sock.ooo_segments.keys().copied().find(|&k| {
+                                                (k.wrapping_sub(sock.rcv_nxt) as i32) <= 0
+                                            });
+                                            let Some(k) = next_key else { break };
+                                            let seg_bytes = sock.ooo_segments.remove(&k).unwrap();
+                                            let ov = (k.wrapping_sub(sock.rcv_nxt) as i32).unsigned_abs() as usize;
+                                            if ov < seg_bytes.len() {
+                                                let tail = &seg_bytes[ov..];
+                                                sock.rcv_nxt = sock.rcv_nxt.wrapping_add(tail.len() as u32);
+                                                if !hc_meta.shut_rd {
+                                                    sock.rx_stream.extend(tail.iter().copied());
+                                                }
+                                                ooo_reasm_inc += 1;
                                             }
-                                            ooo_reasm_inc += 1;
                                         }
                                         sock.update_rcv_wnd();
                                     } else if seq_delta > 0
@@ -298,7 +303,11 @@ impl NetStack {
                                         ));
                                     }
                                 }
-                                if (flags & TCP_FIN) != 0 && sock.tcp_state != TcpState::Closed {
+                                let fin_seq = seq.wrapping_add(data.len() as u32);
+                                if (flags & TCP_FIN) != 0
+                                    && sock.tcp_state != TcpState::Closed
+                                    && fin_seq == sock.rcv_nxt
+                                {
                                     sock.eof = true;
                                     sock.rcv_nxt = sock.rcv_nxt.wrapping_add(1);
                                     if sock.tcp_state == TcpState::Established {

@@ -243,7 +243,14 @@ pub(in crate::syscall) fn write_sysctl_output(
 
     if is_numeric {
         let cap = caller_cap.unwrap_or(val_bytes.len());
-        if cap == 4 && val_bytes.len() >= 4 {
+        if val_bytes.len() == 8 && cap < 8 {
+            if oldlenp != 0 {
+                vm.write_user_bytes(oldlenp, &8u64.to_le_bytes())
+                    .map_err(Errno::from_kern_return)?;
+            }
+            return Err(Errno::Enomem);
+        }
+        if cap == 4 && val_bytes.len() == 4 {
             vm.write_user_bytes(oldp, &val_bytes[0..4])
                 .map_err(Errno::from_kern_return)?;
             if oldlenp != 0 {

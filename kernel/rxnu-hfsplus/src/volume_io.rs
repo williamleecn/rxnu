@@ -48,11 +48,13 @@ impl HfsPlusVolume {
             if ext.block_count == 0 {
                 break;
             }
-            if file_block_idx < cursor + ext.block_count {
+            let end_cur = cursor.checked_add(ext.block_count).ok_or(HfsError::CorruptBTree)?;
+            if file_block_idx < end_cur {
                 let off = file_block_idx - cursor;
-                return Ok((ext.start_block + off, ext.block_count - off));
+                let phys = ext.start_block.checked_add(off).ok_or(HfsError::CorruptBTree)?;
+                return Ok((phys, ext.block_count - off));
             }
-            cursor += ext.block_count;
+            cursor = end_cur;
         }
         let Some(ref ext_hdr) = self.extents_bt else {
             return Err(HfsError::CorruptBTree);
@@ -79,11 +81,13 @@ impl HfsPlusVolume {
                     break;
                 }
                 progressed = true;
-                if file_block_idx < cursor + ext.block_count {
+                let end_cur = cursor.checked_add(ext.block_count).ok_or(HfsError::CorruptBTree)?;
+                if file_block_idx < end_cur {
                     let off = file_block_idx - cursor;
-                    return Ok((ext.start_block + off, ext.block_count - off));
+                    let phys = ext.start_block.checked_add(off).ok_or(HfsError::CorruptBTree)?;
+                    return Ok((phys, ext.block_count - off));
                 }
-                cursor += ext.block_count;
+                cursor = end_cur;
             }
             if !progressed {
                 break;
@@ -143,6 +147,9 @@ impl HfsPlusVolume {
         hdr: &BtHeader,
         node_num: u32,
     ) -> HfsResult<Arc<[u8]>> {
+        if hdr.total_nodes > 0 && node_num >= hdr.total_nodes {
+            return Err(HfsError::CorruptBTree);
+        }
         if let Some(hit) = self.btree_cache.lock().get((cnid, node_num)) {
             return Ok(hit);
         }
@@ -209,12 +216,29 @@ impl HfsPlusVolume {
                 && finder_creator == HARD_LINK_CREATOR
                 && inode_or_special != 0
             {
-                if let Some(meta_dir) = self.private_meta_dir_cnid {
-                    let target_name = format!("iNode{}", inode_or_special);
-                    let u16_name = utf8_component_to_hfs_utf16(&target_name);
-                    if let Some((_, resolved_rec)) = self.lookup_catalog_raw(meta_dir, &u16_name)? {
-                        rec = resolved_rec;
+                let target_name = format!("iNode{}", inode_or_special);
+                let u16_name = utf8_component_to_hfs_utf16(&target_name);
+                let mut found = None;
+                for dir_opt in [self.private_file_dir_cnid, self.private_meta_dir_cnid] {
+                    if let Some(pdir) = dir_opt {
+                        if let Some((_, resolved_rec)) = self.lookup_catalog_raw(pdir, &u16_name)? {
+                            found = Some(resolved_rec);
+                            break;
+                        }
                     }
+                }
+                if let Some(resolved_rec) = found {
+                    if matches!(
+                        resolved_rec,
+                        HfsCatalogRecord::File {
+                            finder_type: HARD_LINK_FILE_TYPE,
+                            finder_creator: HARD_LINK_CREATOR,
+                            ..
+                        }
+                    ) {
+                        return Err(HfsError::CorruptBTree);
+                    }
+                    rec = resolved_rec;
                 }
             }
         }

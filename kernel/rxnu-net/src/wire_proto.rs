@@ -190,6 +190,7 @@ pub enum NetError {
     BadSockType,
     BadDescriptor,
     AddrInUse,
+    AddrNotAvail,
     NotBound,
     NotConnected,
     NotListening,

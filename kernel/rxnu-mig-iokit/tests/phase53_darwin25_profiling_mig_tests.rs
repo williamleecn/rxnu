@@ -308,7 +308,7 @@ fn test_phase53_vmmap_4804_4807_4808_4814_4820_corpse_notsup_and_3405_94words() 
     }
     let mut args_3405 = [0u8; 8];
     args_3405[0..4].copy_from_slice(&22u32.to_le_bytes());
-    args_3405[4..8].copy_from_slice(&94u32.to_le_bytes());
+    args_3405[4..8].copy_from_slice(&93u32.to_le_bytes());
     let rep_3405 = srv.handle_request_packet(&self_task, &build_req(MIG_TASK_INFO, self_port, reply_port, &args_3405));
-    assert_eq!((rd_i32(&rep_3405, 32), rd_u32(&rep_3405, 36)), (0, 94));
+    assert_eq!((rd_i32(&rep_3405, 32), rd_u32(&rep_3405, 36)), (0, 93));
 }

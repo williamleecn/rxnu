@@ -83,7 +83,8 @@ impl WorkIntervalSubsystem {
     }
 
     fn apply_join_membership(&self, tid: u64, wi_id: u64, create_flags: u32) {
-        if let Some(prev_wi) = self.thread_membership.lock().insert(tid, wi_id) {
+        let prev_opt = self.thread_membership.lock().insert(tid, wi_id);
+        if let Some(prev_wi) = prev_opt {
             if prev_wi != wi_id {
                 if let Some(old) = self.intervals.lock().get_mut(&prev_wi) {
                     old.joined_tids.remove(&tid);
@@ -98,7 +99,8 @@ impl WorkIntervalSubsystem {
     }
 
     fn leave_thread(&self, tid: u64) {
-        if let Some(prev_wi) = self.thread_membership.lock().remove(&tid) {
+        let prev_opt = self.thread_membership.lock().remove(&tid);
+        if let Some(prev_wi) = prev_opt {
             if let Some(wi) = self.intervals.lock().get_mut(&prev_wi) {
                 wi.joined_tids.remove(&tid);
             }

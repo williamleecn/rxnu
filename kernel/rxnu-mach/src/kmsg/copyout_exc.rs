@@ -27,7 +27,14 @@ pub fn copyout_mach_message_to_task(
         0,
         max_tr,
     )
-    .map_err(|(_unconsumed, needed)| (MACH_RCV_TOO_LARGE, needed))
+    .map_err(|(_unconsumed, needed)| {
+        let code = if needed == 0 && rcv_limit >= MachMsgHeaderWire::SIZE {
+            0x1000_400Cu32 // MACH_RCV_BODY_ERROR
+        } else {
+            MACH_RCV_TOO_LARGE
+        };
+        (code, needed)
+    })
 }
 
 /// Non-destructive `ipc_kmsg_copyout` supporting `MACH_RCV_LARGE` (`0x4`) + exact `REQUESTED_TRAILER_SIZE(options)`:
@@ -75,7 +82,8 @@ pub fn copyout_mach_message_with_trailer(
 
         if let Some((descs, trailing)) = ext_inner.complex_descriptors {
             wire.extend_from_slice(&(descs.len() as u32).to_le_bytes());
-            for desc in descs {
+            let mut desc_iter = descs.into_iter();
+            while let Some(desc) = desc_iter.next() {
                 match desc {
                     KmsgDescriptor::Port(r_opt, out_disp) => {
                         let new_name = copyout_port_right(&mut receiver.ipc.lock(), r_opt);
@@ -118,19 +126,19 @@ pub fn copyout_mach_message_with_trailer(
                             0
                         } else {
                             let mut vm = receiver.vm.lock();
-                            let va = vm
-                                .map_mach_vm_anonymous_lazy(
-                                    0,
-                                    true,
-                                    false,
-                                    data.len().max(4096),
-                                    0xFFF,
-                                    VmProt::RW,
-                                )
-                                .unwrap_or(0);
-                            if va != 0 {
-                                let _ = vm.write_user_bytes(va, &data);
-                            }
+                            let Ok(va) = vm.map_mach_vm_anonymous_lazy(
+                                0,
+                                true,
+                                false,
+                                data.len().max(4096),
+                                0xFFF,
+                                VmProt::RW,
+                            ) else {
+                                drop(vm);
+                                abort_remaining_descriptors(desc_iter);
+                                return Err((QueuedKmsg { msg, ext: None }, 0));
+                            };
+                            let _ = vm.write_user_bytes(va, &data);
                             va
                         };
                         wire.extend_from_slice(&mapped_va.to_le_bytes());
@@ -159,19 +167,19 @@ pub fn copyout_mach_message_with_trailer(
                             0
                         } else {
                             let mut vm = receiver.vm.lock();
-                            let va = vm
-                                .map_mach_vm_anonymous_lazy(
-                                    0,
-                                    true,
-                                    false,
-                                    raw_ports.len().max(4096),
-                                    0xFFF,
-                                    VmProt::RW,
-                                )
-                                .unwrap_or(0);
-                            if va != 0 {
-                                let _ = vm.write_user_bytes(va, &raw_ports);
-                            }
+                            let Ok(va) = vm.map_mach_vm_anonymous_lazy(
+                                0,
+                                true,
+                                false,
+                                raw_ports.len().max(4096),
+                                0xFFF,
+                                VmProt::RW,
+                            ) else {
+                                drop(vm);
+                                abort_remaining_descriptors(desc_iter);
+                                return Err((QueuedKmsg { msg, ext: None }, 0));
+                            };
+                            let _ = vm.write_user_bytes(va, &raw_ports);
                             va
                         };
                         wire.extend_from_slice(&mapped_va.to_le_bytes());
@@ -221,12 +229,26 @@ pub fn copyout_mach_message_with_trailer(
         wire.push(0);
     }
 
+    let msg_seqno = if max_trailer_len >= 12 && local_member_port != PortName::NULL {
+        receiver
+            .ipc
+            .lock()
+            .lookup_receive_only(local_member_port)
+            .map(|p| p.seqno().saturating_sub(1))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
     if max_trailer_len > 0 && rcv_limit > wire.len() {
         let trailer_cap = (rcv_limit - wire.len()).min(max_trailer_len);
         if trailer_cap <= 68 {
             let mut trailer = [0u8; 68];
             if trailer_cap >= 8 {
                 trailer[4..8].copy_from_slice(&(trailer_cap as u32).to_le_bytes());
+            }
+            if trailer_cap >= 12 {
+                trailer[8..12].copy_from_slice(&msg_seqno.to_le_bytes());
             }
             if trailer_cap >= 52 {
                 trailer[20..52].copy_from_slice(&sender_audit.to_le_bytes());
@@ -238,6 +260,7 @@ pub fn copyout_mach_message_with_trailer(
         } else {
             let mut trailer = vec![0u8; trailer_cap];
             trailer[4..8].copy_from_slice(&(trailer_cap as u32).to_le_bytes());
+            trailer[8..12].copy_from_slice(&msg_seqno.to_le_bytes());
             trailer[20..52].copy_from_slice(&sender_audit.to_le_bytes());
             trailer[52..60].copy_from_slice(&port_context.to_le_bytes());
             wire.extend_from_slice(&trailer);
@@ -245,6 +268,21 @@ pub fn copyout_mach_message_with_trailer(
     }
 
     Ok(wire)
+}
+
+fn abort_remaining_descriptors(iter: alloc::vec::IntoIter<KmsgDescriptor>) {
+    for d in iter {
+        match d {
+            KmsgDescriptor::Port(Some(r), _)
+            | KmsgDescriptor::GuardedPort { right: Some(r), .. } => r.abort_without_notify(),
+            KmsgDescriptor::OolPorts { rights, .. } => {
+                for r in rights.into_iter().flatten() {
+                    r.abort_without_notify();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Enqueues a genuine Mach `exception_raise` (`2401`) or `mach_exception_raise` (`2405`) complex

@@ -18,12 +18,13 @@ pub fn scale_tablet_abs_to_screen(
     abs_max: i32,
     screen_extent: u32,
 ) -> u32 {
-    if screen_extent <= 1 || abs_max <= abs_min {
+    let (min_i64, max_i64) = (abs_min as i64, abs_max as i64);
+    if screen_extent <= 1 || max_i64 <= min_i64 {
         return 0;
     }
-    let clamped = abs_val.clamp(abs_min, abs_max);
-    let num = ((clamped - abs_min) as u64) * ((screen_extent - 1) as u64);
-    let den = (abs_max - abs_min) as u64;
+    let clamped = (abs_val as i64).clamp(min_i64, max_i64);
+    let num = ((clamped - min_i64) as u64) * ((screen_extent - 1) as u64);
+    let den = (max_i64 - min_i64) as u64;
     ((num + den / 2) / den) as u32
 }
 

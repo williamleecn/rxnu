@@ -156,6 +156,51 @@ impl NetStack {
         self.connected_peer_socket_id(sid)
     }
 
+    pub fn set_socket_owner_cred(&self, sid: SocketId, cred: crate::SocketPeerCred) {
+        let mut g = self.inner.lock();
+        if let Some(s) = g.sockets.get_mut(&sid) {
+            s.owner_pid = cred.pid;
+            s.owner_cred = Some(cred);
+        }
+    }
+
+    pub fn set_socket_peer_cred(&self, sid: SocketId, cred: crate::SocketPeerCred) {
+        if let Some(s) = self.inner.lock().sockets.get_mut(&sid) {
+            s.peer_cred = Some(cred);
+        }
+    }
+
+    /// Latches connected peer credentials symmetrically across `sid` and its connected loopback/Unix peer.
+    pub fn latch_connected_peer_creds(&self, sid: SocketId) {
+        let peer_opt = self.connected_peer_socket_id(sid);
+        let mut g = self.inner.lock();
+        let Some(peer_sid) = peer_opt else { return };
+        let a_owner = g.sockets.get(&sid).and_then(|s| s.owner_cred);
+        let b_owner = g.sockets.get(&peer_sid).and_then(|s| s.owner_cred);
+        if let (Some( b_c), Some(sa)) = (b_owner, g.sockets.get_mut(&sid)) {
+            sa.peer_cred = Some(b_c);
+        }
+        if let (Some(a_c), Some(sb)) = (a_owner, g.sockets.get_mut(&peer_sid)) {
+            sb.peer_cred = Some(a_c);
+        }
+    }
+
+    /// Returns the connected peer's credentials (`Some(cred)`) or `None` if unconnected.
+    pub fn get_socket_peer_cred(&self, sid: SocketId) -> Option<crate::SocketPeerCred> {
+        let peer_opt = self.connected_peer_socket_id(sid);
+        let g = self.inner.lock();
+        let sock = g.sockets.get(&sid)?;
+        if let Some(pc) = sock.peer_cred {
+            return Some(pc);
+        }
+        if let Some(peer_sid) = peer_opt {
+            if let Some(oc) = g.sockets.get(&peer_sid).and_then(|p| p.owner_cred) {
+                return Some(oc);
+            }
+        }
+        None
+    }
+
     /// Resolves target `peer_sid` for either an explicit `SOCK_DGRAM` destination or a connected peer.
     pub fn resolve_peer_socket_id_for_dst(
         &self,

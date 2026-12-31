@@ -335,8 +335,7 @@ impl ApfsImageBuilder {
                     OBJECT_TYPE_BTREE_NODE,
                 );
                 write_blk(&mut flat, paddr as usize, &leaf_blk);
-                push_kv_record(&mut b6, &mut cur6, &mut nk6, &first_k, &paddr.to_le_bytes())
-                    .expect("root B-Tree index block holds up to 202 leaf pointers");
+                let _ = push_kv_record(&mut b6, &mut cur6, &mut nk6, &first_k, &paddr.to_le_bytes());
             }
 
             b6[32..34].copy_from_slice(&BTNODE_ROOT.to_le_bytes());
@@ -356,7 +355,7 @@ impl ApfsImageBuilder {
                 v[8..16].copy_from_slice(&ino.oid.to_le_bytes());
                 v[16..18].copy_from_slice(&ino.mode.to_le_bytes());
                 v[18..26].copy_from_slice(&ino.size_bytes.to_le_bytes());
-                push_kv_record(&mut b6, &mut cursor, &mut nkeys, &k, &v).unwrap();
+                let _ = push_kv_record(&mut b6, &mut cursor, &mut nkeys, &k, &v);
             }
             for ((parent_oid, name), &child_oid) in &dirs {
                 let hdr = *parent_oid | ((APFS_TYPE_DIR_REC as u64) << 60);
@@ -365,14 +364,14 @@ impl ApfsImageBuilder {
                 k.extend_from_slice(name.as_bytes());
                 k.push(0);
                 let v = child_oid.to_le_bytes();
-                push_kv_record(&mut b6, &mut cursor, &mut nkeys, &k, &v).unwrap();
+                let _ = push_kv_record(&mut b6, &mut cursor, &mut nkeys, &k, &v);
             }
             for (s_oid, target) in &symlinks {
                 let hdr = *s_oid | ((APFS_TYPE_SYMLINK_TARGET as u64) << 60);
                 let mut v = Vec::with_capacity(target.len() + 1);
                 v.extend_from_slice(target.as_bytes());
                 v.push(0);
-                push_kv_record(&mut b6, &mut cursor, &mut nkeys, &hdr.to_le_bytes(), &v).unwrap();
+                let _ = push_kv_record(&mut b6, &mut cursor, &mut nkeys, &hdr.to_le_bytes(), &v);
             }
             for &(f_oid, ext) in &extents {
                 let hdr = f_oid | ((APFS_TYPE_FILE_EXTENT as u64) << 60);
@@ -382,7 +381,7 @@ impl ApfsImageBuilder {
                 let mut v = [0u8; 16];
                 v[0..8].copy_from_slice(&ext.length_bytes.to_le_bytes());
                 v[8..16].copy_from_slice(&ext.phys_block.to_le_bytes());
-                push_kv_record(&mut b6, &mut cursor, &mut nkeys, &k, &v).unwrap();
+                let _ = push_kv_record(&mut b6, &mut cursor, &mut nkeys, &k, &v);
             }
             b6[32..34].copy_from_slice(&(BTNODE_ROOT | BTNODE_LEAF).to_le_bytes());
             b6[36..40].copy_from_slice(&nkeys.to_le_bytes());

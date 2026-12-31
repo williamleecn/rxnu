@@ -35,7 +35,6 @@ impl XnuSyscallRouter {
                 | MACH_TRAP_KERNELRPC_VM_MAP
                 | MACH_TRAP_KERNELRPC_PORT_ALLOCATE
                 | MACH_TRAP_KERNELRPC_PORT_CONSTRUCT
-                | MACH_TRAP_KERNELRPC_PORT_GET_SET_STATUS
                 | MACH_TRAP_KERNELRPC_PORT_DEALLOCATE
                 | MACH_TRAP_KERNELRPC_PORT_DESTRUCT
                 | MACH_TRAP_KERNELRPC_PORT_MOD_REFS
@@ -157,13 +156,6 @@ impl XnuSyscallRouter {
             MACH_TRAP_KERNELRPC_PORT_CONSTRUCT => {
                 proc.vfs.phase25.darwin24_parity.handle_trap_port_construct(proc, frame)
             }
-            MACH_TRAP_KERNELRPC_PORT_GET_SET_STATUS => {
-                if proc.task.is_single_user_null_bootstrap() {
-                    KernReturn::InvalidArgument.code() as i64
-                } else {
-                    proc.vfs.phase25.mach_policy_pset.handle_trap_port_get_set_status(proc, frame)
-                }
-            }
             MACH_TRAP_KERNELRPC_PORT_DEALLOCATE => {
                 proc.vfs.phase25.darwin24_parity.handle_trap_port_deallocate(proc, frame)
             }
@@ -177,7 +169,9 @@ impl XnuSyscallRouter {
                     && name != proc.thread_self_port
                     && name != proc.host_self_port
                 {
-                    let _ = proc.task.ipc.lock().mod_refs(name, right, delta);
+                    if let Err(kr) = proc.task.ipc.lock().mod_refs(name, right, delta) {
+                        return kr.code() as i64;
+                    }
                     if right == 1 && delta < 0 {
                         proc.vfs.phase25.darwin24_parity.clear_port_guard_raw(proc.pid, name.raw());
                     }
@@ -217,6 +211,9 @@ impl XnuSyscallRouter {
                 let poly_disp = frame.arg3_r10 as u8;
                 if desired_name.raw() == 0 || poly_name.raw() == 0 {
                     return KernReturn::InvalidName.code() as i64;
+                }
+                if let Err(kr) = proc.task.ipc.lock().check_insert_right_target(desired_name, poly_name) {
+                    return kr.code() as i64;
                 }
                 let Ok(inflight) = rxnu_mach::kmsg::copyin_port_right(
                     &mut proc.task.ipc.lock(),

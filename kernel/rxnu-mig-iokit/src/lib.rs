@@ -132,7 +132,7 @@ impl IokitMigServer {
             MIG_IOKIT_ITERATOR_RESET => self.srv_2803_iterator_reset(task, &req_hdr),
             MIG_IOKIT_GET_MATCHING_SERVICES => self.srv_2804_matching_xml(task, &req_hdr, body),
             MIG_IOKIT_CONNECT_MAP_SHARED_MEMORY => {
-                self.srv_2863_map_memory_into_task(task, &req_hdr, body)
+                self.srv_2815_map_shared_memory(task, &req_hdr, body)
             }
             MIG_IOKIT_REGISTRY_ENTRY_GET_CHILD_ITERATOR => (|| {
                 let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;

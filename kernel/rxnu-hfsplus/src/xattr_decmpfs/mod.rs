@@ -198,20 +198,37 @@ impl HfsPlusVolume {
                 let Some(c) = chosen else { return Ok(None) };
                 cur_node = c;
             } else if desc.kind == BT_LEAF_NODE {
-                for idx in 0..nrecs {
-                    let rec_slice = get_node_record_slice(&node, idx)?;
-                    let (key, val) = split_attr_kv(rec_slice, hdr.uses_big_keys())?;
-                    let pk = parse_attr_key(key)?;
-                    match cmp_attr_key(&pk, cnid, &target_u16, 0) {
-                        Ordering::Less => continue,
-                        Ordering::Greater => return Ok(None),
-                        Ordering::Equal => return self.decode_attr_record_value(cnid, val).map(Some),
+                let mut leaf_id = cur_node;
+                let mut seen = alloc::collections::BTreeSet::new();
+                while leaf_id != 0 {
+                    if !seen.insert(leaf_id) || seen.len() > (hdr.total_nodes as usize + 1) {
+                        return Err(HfsError::CorruptBTree);
                     }
+                    let lnode = self.read_btree_node(
+                        CNID_ATTRIBUTES_FILE,
+                        &self.attributes_fork,
+                        hdr,
+                        leaf_id,
+                    )?;
+                    let ldesc = BtNodeDescriptor::parse_be(&lnode)?;
+                    if ldesc.kind != BT_LEAF_NODE {
+                        return Err(HfsError::CorruptBTree);
+                    }
+                    for idx in 0..(ldesc.num_records as usize) {
+                        let rec_slice = get_node_record_slice(&lnode, idx)?;
+                        let (key, val) = split_attr_kv(rec_slice, hdr.uses_big_keys())?;
+                        let pk = parse_attr_key(key)?;
+                        match cmp_attr_key(&pk, cnid, &target_u16, 0) {
+                            Ordering::Less => continue,
+                            Ordering::Greater => return Ok(None),
+                            Ordering::Equal => {
+                                return self.decode_attr_record_value(cnid, val).map(Some);
+                            }
+                        }
+                    }
+                    leaf_id = ldesc.flink;
                 }
-                if desc.flink == 0 {
-                    return Ok(None);
-                }
-                cur_node = desc.flink;
+                return Ok(None);
             } else {
                 return Err(HfsError::CorruptBTree);
             }
@@ -270,6 +287,9 @@ impl HfsPlusVolume {
                 for idx in 0..nrecs {
                     let rec_slice = get_node_record_slice(&node, idx)?;
                     let (key, val) = split_attr_kv(rec_slice, hdr.uses_big_keys())?;
+                    if val.len() < 4 {
+                        return Err(HfsError::CorruptBTree);
+                    }
                     let child = u32::from_be_bytes(val[0..4].try_into().unwrap());
                     let pk = parse_attr_key(key)?;
                     if idx == 0 || pk.file_id < cnid {
@@ -283,9 +303,11 @@ impl HfsPlusVolume {
             } else if desc.kind == BT_LEAF_NODE {
                 let mut names = Vec::new();
                 let mut leaf_id = cur_node;
-                let mut visited = 0usize;
-                while leaf_id != 0 && visited < (hdr.total_nodes as usize + 1) {
-                    visited += 1;
+                let mut seen = alloc::collections::BTreeSet::new();
+                while leaf_id != 0 {
+                    if !seen.insert(leaf_id) || seen.len() > (hdr.total_nodes as usize + 1) {
+                        return Err(HfsError::CorruptBTree);
+                    }
                     let lnode = self.read_btree_node(
                         CNID_ATTRIBUTES_FILE,
                         &self.attributes_fork,
@@ -293,6 +315,9 @@ impl HfsPlusVolume {
                         leaf_id,
                     )?;
                     let ldesc = BtNodeDescriptor::parse_be(&lnode)?;
+                    if ldesc.kind != BT_LEAF_NODE {
+                        return Err(HfsError::CorruptBTree);
+                    }
                     for idx in 0..(ldesc.num_records as usize) {
                         let rec_slice = get_node_record_slice(&lnode, idx)?;
                         let (key, _) = split_attr_kv(rec_slice, hdr.uses_big_keys())?;

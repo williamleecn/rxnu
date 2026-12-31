@@ -302,8 +302,6 @@ impl VfsSnapshotSubsystem {
                 if !wire_buf.is_empty() {
                     proc.task.vm.lock().write_user_bytes(ret_buf, &wire_buf).map_err(Errno::from_kern_return)?;
                 }
-            } else {
-                emitted_cnt = matches.len() as u32;
             }
             proc.task.vm.lock().write_user_bytes(numm_va, &emitted_cnt.to_le_bytes()).map_err(Errno::from_kern_return)?;
             if state_va != 0 {

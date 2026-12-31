@@ -36,6 +36,22 @@ fn copyin_dirfd_path(proc: &BsdProcess, dirfd: i32, va: u64) -> BsdResult<String
 }
 
 #[inline]
+fn copyin_uncollapsed_cwd_path(proc: &BsdProcess, va: u64) -> BsdResult<String> {
+    let raw = proc.task.vm.lock().read_user_cstring(va, 1024).map_err(Errno::from_kern_return)?;
+    if raw.is_empty() { return Err(Errno::Enoent); }
+    if raw.starts_with("/.vol/") { return resolve_cwd_path(&proc.cwd.lock(), &raw); }
+    uncollapsed_dirfd_path(proc, AT_FDCWD_DARWIN, &raw)
+}
+
+#[inline]
+fn copyin_uncollapsed_dirfd_path(proc: &BsdProcess, dirfd: i32, va: u64) -> BsdResult<String> {
+    let raw = proc.task.vm.lock().read_user_cstring(va, 1024).map_err(Errno::from_kern_return)?;
+    if raw.is_empty() { return Err(Errno::Enoent); }
+    if raw.starts_with("/.vol/") { return resolve_dirfd_path(proc, dirfd, &raw); }
+    uncollapsed_dirfd_path(proc, dirfd, &raw)
+}
+
+#[inline]
 fn uncollapsed_dirfd_path(proc: &BsdProcess, dirfd: i32, raw: &str) -> BsdResult<String> {
     if raw.is_empty() {
         return Err(Errno::Einval);
@@ -119,7 +135,7 @@ impl XnuSyscallRouter {
         let mut delegated: Option<Option<BsdResult<i64>>> = None;
         let res: BsdResult<i64> = (|| match num {
             SYS_OPEN | SYS_OPEN_NOCANCEL | SYS_OPEN_EXTENDED | SYS_OPEN_DPROTECTED_NP => {
-                let path = resolve_ctty_alias(proc, copyin_cwd_path(proc, frame.arg0_rdi)?);
+                let path = resolve_ctty_alias(proc, copyin_uncollapsed_cwd_path(proc, frame.arg0_rdi)?);
                 let oflags = frame.arg1_rsi as i32;
                 let (mode, dp_class) = if num == SYS_OPEN_EXTENDED {
                     (frame.arg4_r8 as u16, None)
@@ -152,8 +168,13 @@ impl XnuSyscallRouter {
                     let gid = if frame.arg1_rsi != 0 { vm.read_user_u64(frame.arg1_rsi).map_err(Errno::from_kern_return)? } else { 0 };
                     (p, gid)
                 };
-                let cwd = proc.cwd.lock().clone();
-                let path = resolve_ctty_alias(proc, resolve_cwd_path(&cwd, &raw_path)?);
+                if raw_path.is_empty() { return Err(Errno::Enoent); }
+                let uncol = if raw_path.starts_with("/.vol/") {
+                    resolve_cwd_path(&proc.cwd.lock(), &raw_path)?
+                } else {
+                    uncollapsed_dirfd_path(proc, AT_FDCWD_DARWIN, &raw_path)?
+                };
+                let path = resolve_ctty_alias(proc, uncol);
                 let oflags = (frame.arg3_r10 as i32) | crate::vfs::consts::O_CLOEXEC;
                 let is_gdp = num == SYS_GUARDED_OPEN_DPROTECTED_NP;
                 if is_gdp && (frame.arg5_r9 & !0x3) != 0 {
@@ -197,7 +218,24 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_OPENAT | SYS_OPENAT_NOCANCEL | SYS_OPENAT_DPROTECTED_NP => {
-                let path = resolve_ctty_alias(proc, copyin_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?);
+                if num == SYS_OPENAT_DPROTECTED_NP && frame.user_rsp != 0 {
+                    let sp = frame.user_rsp.checked_add(8).ok_or(Errno::Efault)?;
+                    let (auth_res, hw_pmap) = {
+                        let mut vm = proc.task.vm.lock();
+                        (vm.read_user_bytes(sp, 8), vm.uses_hardware_pmap())
+                    };
+                    match auth_res {
+                        Ok(raw_auth) => {
+                            let authfd = i32::from_le_bytes([raw_auth[0], raw_auth[1], raw_auth[2], raw_auth[3]]);
+                            if authfd != -1 && authfd != 0 {
+                                let _ = proc.fds.lock().get_cloexec_flags(authfd)?;
+                            }
+                        }
+                        Err(_) if hw_pmap => return Err(Errno::Efault),
+                        Err(_) => {}
+                    }
+                }
+                let path = resolve_ctty_alias(proc, copyin_uncollapsed_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?);
                 let oflags = frame.arg2_rdx as i32;
                 let (mode, dp_class) = parse_dprotected_mode_and_class(num == SYS_OPENAT_DPROTECTED_NP, oflags, frame.arg3_r10, frame.arg5_r9)?;
                 let is_dev_fd = matches!(path.as_str(), "/dev/stdin" | "/dev/stdout" | "/dev/stderr")

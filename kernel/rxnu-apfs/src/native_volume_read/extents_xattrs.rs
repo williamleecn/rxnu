@@ -244,7 +244,11 @@ impl NativeApfsVolume {
         if ino.is_dir() {
             return Err(ApfsError::IsADirectory);
         }
-        let size = self.effective_file_size(oid, &ino) as usize;
+        let raw_size = self.effective_file_size(oid, &ino);
+        if raw_size > 256 * 1024 * 1024 {
+            return Err(ApfsError::InvalidImageSize);
+        }
+        let size = raw_size as usize;
         let mut buf = vec![0u8; size];
         if size > 0 {
             let got = self.read_file_range_by_oid(oid, 0, &mut buf)?;

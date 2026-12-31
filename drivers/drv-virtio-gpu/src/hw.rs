@@ -359,6 +359,9 @@ impl VirtioGpuController {
             st.registered_resources.remove(&resource_id);
         }
 
+        if resource_id == 0 {
+            return Err(KernReturn::IoBadArgument);
+        }
         let active_bytes = (pitch_pixels as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);

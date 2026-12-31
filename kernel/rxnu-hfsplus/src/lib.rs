@@ -108,6 +108,7 @@ pub struct HfsPlusVolume {
     extents_bt: Option<BtHeader>,
     attributes_bt: Option<BtHeader>,
     private_meta_dir_cnid: Option<u32>,
+    private_file_dir_cnid: Option<u32>,
     block_cache: IrqSpinLock<BlockLruCache>,
     btree_cache: IrqSpinLock<BTreeNodeLruCache>,
     dentry_cache: IrqSpinLock<DentryLruCache>,
@@ -199,6 +200,7 @@ impl HfsPlusVolume {
             extents_bt: None,
             attributes_bt: None,
             private_meta_dir_cnid: None,
+            private_file_dir_cnid: None,
             block_cache: IrqSpinLock::new(BlockLruCache::new()),
             btree_cache: IrqSpinLock::new(BTreeNodeLruCache::new()),
             dentry_cache: IrqSpinLock::new(DentryLruCache::new()),
@@ -247,6 +249,12 @@ impl HfsPlusVolume {
             tmp_vol.lookup_catalog_raw(CNID_ROOT_FOLDER, &meta_u16)
         {
             tmp_vol.private_meta_dir_cnid = Some(cnid);
+        }
+        let file_meta_u16 = utf8_component_to_hfs_utf16(HFS_PRIVATE_FILE_DATA_DIR_NAME);
+        if let Ok(Some((_, HfsCatalogRecord::Folder { cnid, .. }))) =
+            tmp_vol.lookup_catalog_raw(CNID_ROOT_FOLDER, &file_meta_u16)
+        {
+            tmp_vol.private_file_dir_cnid = Some(cnid);
         }
 
         Ok(Arc::new(tmp_vol))

@@ -36,10 +36,10 @@ impl PciDevice {
         }
         let mut ptr = (self.fn_cfg.read_u8(PCI_CFG_CAP_PTR)? & !0x03u8) as usize;
         let mut hops = 0usize;
-        while ptr >= 0x40 && ptr <= 0xEC && hops < 48 {
+        while ptr >= 0x40 && ptr <= 0xFC && hops < 48 {
             let cap_id = self.fn_cfg.read_u8(ptr)?;
             let next = (self.fn_cfg.read_u8(ptr + 1)? & !0x03u8) as usize;
-            let cap_len = self.fn_cfg.read_u8(ptr + 2)? as usize;
+            let cap_len = if ptr + 2 < 256 { self.fn_cfg.read_u8(ptr + 2)? as usize } else { 0 };
             if cap_id == PCI_CAP_ID_VENDOR_VIRTIO && cap_len >= 16 && ptr + cap_len <= 256 {
                 let ctype = self.fn_cfg.read_u8(ptr + 3)?;
                 if ctype == target_cfg_type {

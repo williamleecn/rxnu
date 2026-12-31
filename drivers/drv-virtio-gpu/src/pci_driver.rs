@@ -234,6 +234,9 @@ impl Driver<PciBus> for VirtioGpuDriver {
             mmio.write_u16(c_off + 0x16, VIRTIO_GPU_CONTROLQ_INDEX)
                 .map_err(|_| KernReturn::Failure)?;
             let hw_max_q0 = mmio.read_u16(c_off + 0x18).map_err(|_| KernReturn::Failure)?;
+            if hw_max_q0 == 0 {
+                return Err(KernReturn::NotSupported);
+            }
             let req_q0 = hw_max_q0.clamp(2, 64);
             mmio.write_u16(c_off + 0x18, req_q0)
                 .map_err(|_| KernReturn::Failure)?;

@@ -3,6 +3,15 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketPeerCred {
+    pub pid: u32,
+    pub euid: u32,
+    pub egid: u32,
+    pub groups: [u32; 16],
+    pub ngroups: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpState {
     Closed,
     Listen,
@@ -49,6 +58,8 @@ pub(crate) struct SocketEntry {
     pub(crate) unix_path: alloc::string::String,
     pub(crate) proto_kind: SocketProtoKind,
     pub(crate) owner_pid: u32,
+    pub(crate) owner_cred: Option<SocketPeerCred>,
+    pub(crate) peer_cred: Option<SocketPeerCred>,
     pub(crate) local: Option<SockAddrIn>,
     pub(crate) bound_wildcard: bool,
     pub(crate) remote: Option<SockAddrIn>,
@@ -105,6 +116,8 @@ impl SocketEntry {
             unix_path: alloc::string::String::new(),
             proto_kind: SocketProtoKind::TcpOrUdp,
             owner_pid: 0,
+            owner_cred: None,
+            peer_cred: None,
             local: None,
             bound_wildcard: false,
             remote: None,

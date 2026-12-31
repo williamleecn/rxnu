@@ -179,7 +179,7 @@ impl IokitMigServer {
         let ool_input_size = r.read_u64()? as usize;
 
         let struct_in_arc = if ool_input_addr != 0 && ool_input_size > 0 {
-            if ool_input_size <= IO_STRUCT_INBAND_MAX {
+            if inband_in_len != 0 {
                 return Err(KernReturn::IoBadArgument);
             }
             task.vm.lock().acquire_ool_input(ool_input_addr, ool_input_size)?
@@ -187,7 +187,12 @@ impl IokitMigServer {
             Arc::new(inband_in_slice.to_vec())
         };
 
-        let conn_port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+        let (conn_port, wake_port_obj) = {
+            let ipc = task.ipc.lock();
+            let cp = ipc.lookup_send(req_hdr.msgh_remote_port)?;
+            let wp = ipc.lookup_receive_or_send(wake_port)?;
+            (cp, wp)
+        };
         let KernelObject::IoUserClient(ref k_uc) = *conn_port.kobject() else {
             return Err(KernReturn::InvalidRight);
         };
@@ -206,7 +211,6 @@ impl IokitMigServer {
             true,
         )?;
 
-        let task_clone = Arc::clone(task);
         let owned_args = OwnedMethodArgs {
             scalars_in,
             struct_in: struct_in_arc,
@@ -222,19 +226,46 @@ impl IokitMigServer {
             };
             let notify_payload =
                 encode_io_async_completion_payload(&async_ref, kr, &out_scalars);
-            let _ = task_clone.ipc.lock().post_message(
-                wake_port,
-                MachMessage {
-                    msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
-                    msgh_id: K_OS_NOTIFICATION_MESSAGE_ID,
-                    remote_port: wake_port,
-                    local_port: PortName::NULL,
-                    payload: notify_payload,
-                },
-            );
+            let _ = wake_port_obj.enqueue_message(MachMessage {
+                msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
+                msgh_id: K_OS_NOTIFICATION_MESSAGE_ID,
+                remote_port: wake_port,
+                local_port: PortName::NULL,
+                payload: notify_payload,
+            });
         });
 
-        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+        let mut out = Vec::with_capacity(52);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // inband_outputCnt = 0
+        out.extend_from_slice(&0u32.to_le_bytes()); // scalar_outputCnt = 0
+        out.extend_from_slice(&0u64.to_le_bytes()); // ool_output_size = 0
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
+    }
+
+    /// `2815`: `io_connect_map_shared_memory(connection, memory_type, into_task, inout address, inout size, flags, property_name, out inband_output)`.
+    pub(crate) fn srv_2815_map_shared_memory(
+        &self,
+        task: &Arc<MachTaskContext>,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut rep = self.srv_2863_map_memory_into_task(task, req_hdr, body)?;
+        // Append trailing `inband_outputCnt = 0u32` per `device.defs` `io_connect_map_shared_memory`.
+        rep.extend_from_slice(&0u32.to_le_bytes());
+        finalize_mach_msg_size(&mut rep);
+        Ok(rep)
     }
 
     pub(crate) fn srv_2878_get_properties_bin(

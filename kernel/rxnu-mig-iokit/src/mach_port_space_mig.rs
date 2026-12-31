@@ -105,7 +105,21 @@ impl IokitMigServer {
                 }
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
-            MIG_MACH_PORT_GET_REFS => Ok(Self::encode_single_u32_reply(req_hdr, 1)),
+            MIG_MACH_PORT_GET_REFS => {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                if r.skip_ndr().is_ok() {
+                    if let (Ok(raw_p), Ok(right)) = (r.read_u32(), r.read_u32()) {
+                        return Some(
+                            target
+                                .ipc
+                                .lock()
+                                .get_port_urefs(PortName(raw_p), right)
+                                .map(|cnt| Self::encode_single_u32_reply(req_hdr, cnt)),
+                        );
+                    }
+                }
+                Err(KernReturn::MigBadArguments)
+            }
             MIG_MACH_PORT_MOD_REFS => {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 if r.skip_ndr().is_ok() {
@@ -272,6 +286,7 @@ impl IokitMigServer {
                     let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE + 16);
                     r.skip_ndr()?;
                     let desired_name = PortName(r.read_u32()?);
+                    target.ipc.lock().check_insert_right_target(desired_name, pd.name)?;
                     let inflight = copyin_port_right(&mut caller.ipc.lock(), pd.name, pd.disposition)
                         .map_err(|_| KernReturn::InvalidRight)?;
                     if let Some(ir) = inflight {
@@ -511,8 +526,8 @@ impl IokitMigServer {
             }
             3236 => Ok(Self::encode_single_u32_reply(req_hdr, 1)),
             3240 => Ok(Self::encode_single_u64_reply(req_hdr, 0)),
+            3202 => Err(KernReturn::MigBadId),
             3241 => Err(KernReturn::NotSupported),
-            // `mach_port_set_attributes` (`MIG 3218`)
             MIG_MACH_PORT_SET_ATTRIBUTES => {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 let kr = if r.skip_ndr().is_ok() {
@@ -540,7 +555,7 @@ impl IokitMigServer {
                 };
                 Ok(encode_mig_error_reply(req_hdr, kr))
             }
-            3202 | 3203 | 3221 | 3222 | 3242 => {
+            3203 | 3221 | 3222 | 3242 => {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
             _ => return None,

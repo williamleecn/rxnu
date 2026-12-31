@@ -102,6 +102,17 @@ impl TaskVmSpace {
         Ok(())
     }
 
+    pub fn mapped_step_at(&self, page_va: u64) -> Option<u64> {
+        let aligned = page_va & !0xFFFu64;
+        if let Some(vma) = self.find_vma_containing(aligned) {
+            Some(vma.end_vaddr())
+        } else if self.resident.contains_key(&aligned) {
+            Some(aligned.saturating_add(0x1000))
+        } else {
+            None
+        }
+    }
+
     pub(in crate::vm) fn find_vma_containing(&self, vaddr: u64) -> Option<&VmaArea> {
         let (_, vma) = self.vmas.range(..=vaddr).next_back()?;
         if vaddr < vma.end_vaddr() {

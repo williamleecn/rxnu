@@ -10,6 +10,9 @@ mod driver_fault_p63;
 impl TaskVmSpace {
     pub fn write_user_bytes(&mut self, vaddr: u64, data: &[u8]) -> Result<(), KernReturn> {
         if data.is_empty() {
+            if vaddr >= USER_CANONICAL_LIMIT {
+                return Err(KernReturn::InvalidAddress);
+            }
             let Some(vma) = self.find_vma_containing(vaddr & !0xFFFu64) else {
                 return Err(KernReturn::InvalidAddress);
             };
@@ -163,6 +166,9 @@ impl TaskVmSpace {
 
     fn validate_user_read_range(&self, vaddr: u64, len: usize) -> Result<(), KernReturn> {
         if len == 0 {
+            if vaddr >= USER_CANONICAL_LIMIT {
+                return Err(KernReturn::InvalidAddress);
+            }
             return self.find_vma_containing(vaddr & !0xFFFu64).map(|_| ()).ok_or(KernReturn::InvalidAddress);
         }
         let end_va = vaddr.checked_add(len as u64).ok_or(KernReturn::InvalidAddress)?;
