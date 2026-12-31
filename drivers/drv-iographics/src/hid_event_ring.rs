@@ -37,6 +37,17 @@ pub(super) struct HidState {
     pub(super) cursor_enabled: bool,
     pub(super) e_num: u32,
     pub(super) mouse_event_num: u16,
+    pub(super) left_button_event_num: u16,
+    pub(super) right_button_event_num: u16,
+    pub(super) last_click_button: u16,
+    pub(super) last_click_time_ns: u64,
+    pub(super) last_click_x: i32,
+    pub(super) last_click_y: i32,
+    pub(super) last_click_modifiers: u32,
+    pub(super) click_count: u32,
+    pub(super) active_click_time_ns: u64,
+    pub(super) active_click_space_x: i32,
+    pub(super) active_click_space_y: i32,
     pub(super) head: u32,
     pub(super) tail: u32,
     pub(super) modifiers: u32,
@@ -97,6 +108,17 @@ impl HidState {
             cursor_enabled: true,
             e_num: 1,
             mouse_event_num: 0,
+            left_button_event_num: 0,
+            right_button_event_num: 0,
+            last_click_button: 0,
+            last_click_time_ns: 0,
+            last_click_x: 0,
+            last_click_y: 0,
+            last_click_modifiers: 0,
+            click_count: 0,
+            active_click_time_ns: 500_000_000,
+            active_click_space_x: 5,
+            active_click_space_y: 5,
             head: 0,
             tail: 0,
             modifiers: 0,
@@ -219,8 +241,122 @@ impl HidState {
             if let Some(raw) = val.as_u64() {
                 self.active_scroll_accel_q16 = (raw as u32).min(0x0003_0000);
             }
+        } else if key == "HIDClickTime" {
+            if let Some(raw) = val.as_u64() {
+                self.active_click_time_ns = if raw == 0 {
+                    500_000_000
+                } else {
+                    raw.clamp(50_000_000, 5_000_000_000)
+                };
+            }
+        } else if key == "HIDClickSpace" {
+            match &val {
+                OsValue::Array(items) if items.len() >= 2 => {
+                    if let (Some(dx), Some(dy)) = (items[0].as_u64(), items[1].as_u64()) {
+                        self.active_click_space_x = (dx as i32).clamp(1, 64);
+                        self.active_click_space_y = (dy as i32).clamp(1, 64);
+                    }
+                }
+                OsValue::Data(bytes) if bytes.len() >= 8 => {
+                    let dx = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).abs();
+                    let dy = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]).abs();
+                    if dx > 0 || dy > 0 {
+                        self.active_click_space_x = dx.clamp(1, 64);
+                        self.active_click_space_y = dy.clamp(1, 64);
+                    }
+                }
+                OsValue::Data(bytes) if bytes.len() >= 4 => {
+                    let dx = (i16::from_le_bytes([bytes[0], bytes[1]]) as i32).abs();
+                    let dy = (i16::from_le_bytes([bytes[2], bytes[3]]) as i32).abs();
+                    if dx > 0 || dy > 0 {
+                        self.active_click_space_x = dx.clamp(1, 64);
+                        self.active_click_space_y = dy.clamp(1, 64);
+                    }
+                }
+                OsValue::Number { value, .. } => {
+                    let d = (*value as i32).clamp(1, 64);
+                    self.active_click_space_x = d;
+                    self.active_click_space_y = d;
+                }
+                _ => {}
+            }
         }
         self.params.insert(key, val);
+    }
+
+    /// Cancels an active multi-click chain once the cursor moves outside `HIDClickSpace`
+    /// (`IOHIDSystem` / `SkyLight` `__IOHIDPointerEventTranslator` semantics).
+    pub(super) fn cancel_click_if_moved_out_of_space(&mut self) {
+        if self.click_count != 0 {
+            let dx = self.cursor_x.saturating_sub(self.last_click_x).abs();
+            let dy = self.cursor_y.saturating_sub(self.last_click_y).abs();
+            if dx > self.active_click_space_x || dy > self.active_click_space_y {
+                self.click_count = 0;
+            }
+        }
+    }
+
+    /// Advances the Darwin multi-click state machine (`click = 1, 2, 3, ...`) for a left/right
+    /// mouse button transition and returns `(event_num, click_count)`.
+    pub(super) fn record_mouse_button_click(
+        &mut self,
+        code: u16,
+        is_right: bool,
+        down: bool,
+        was_down: bool,
+        timestamp_ns: u64,
+    ) -> (u16, u32) {
+        if down {
+            if !was_down {
+                self.mouse_event_num = (self.mouse_event_num % 32767) + 1;
+                if is_right {
+                    self.right_button_event_num = self.mouse_event_num;
+                } else {
+                    self.left_button_event_num = self.mouse_event_num;
+                }
+                let dt = timestamp_ns.saturating_sub(self.last_click_time_ns);
+                let dx = self.cursor_x.saturating_sub(self.last_click_x).abs();
+                let dy = self.cursor_y.saturating_sub(self.last_click_y).abs();
+                let continues_chain = self.click_count > 0
+                    && self.last_click_time_ns != 0
+                    && timestamp_ns >= self.last_click_time_ns
+                    && dt <= self.active_click_time_ns
+                    && dx <= self.active_click_space_x
+                    && dy <= self.active_click_space_y
+                    && self.last_click_button == code
+                    && self.last_click_modifiers == self.modifiers;
+                self.click_count = if continues_chain {
+                    self.click_count.saturating_add(1)
+                } else {
+                    1
+                };
+                self.last_click_button = code;
+                self.last_click_time_ns = timestamp_ns;
+                self.last_click_x = self.cursor_x;
+                self.last_click_y = self.cursor_y;
+                self.last_click_modifiers = self.modifiers;
+            }
+            let ev_num = if is_right {
+                self.right_button_event_num
+            } else {
+                self.left_button_event_num
+            }
+            .max(self.mouse_event_num.max(1));
+            (ev_num, self.click_count.max(1))
+        } else {
+            self.cancel_click_if_moved_out_of_space();
+            let ev_num = if is_right {
+                let n = self.right_button_event_num;
+                self.right_button_event_num = 0;
+                n
+            } else {
+                let n = self.left_button_event_num;
+                self.left_button_event_num = 0;
+                n
+            }
+            .max(self.mouse_event_num.max(1));
+            (ev_num, self.click_count)
+        }
     }
 
     /// Computes 100%-symmetric `(delta_axis, fixed_delta_q16, point_delta)` for mouse wheel ticks

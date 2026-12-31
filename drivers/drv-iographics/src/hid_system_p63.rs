@@ -29,15 +29,25 @@ impl IoHidSystemService {
                         let is_right = code == BTN_RIGHT;
                         let bit = if is_right { 2u32 } else { 1u32 };
                         let down = value != 0;
+                        let was_down = (st.buttons & bit) != 0;
                         if down {
                             st.buttons |= bit;
-                            st.mouse_event_num = (st.mouse_event_num % 32767) + 1;
                         } else {
                             st.buttons &= !bit;
                         }
-                        let ev_num = st.mouse_event_num.max(1);
-                        let (data0, data1) =
-                            encode_nx_mouse_button_data(ev_num, 1, down, u8::from(is_right));
+                        let (ev_num, click_count) = st.record_mouse_button_click(
+                            code,
+                            is_right,
+                            down,
+                            was_down,
+                            timestamp_ns,
+                        );
+                        let (data0, data1) = encode_nx_mouse_button_data(
+                            ev_num,
+                            click_count,
+                            down,
+                            u8::from(is_right),
+                        );
                         let ev_type = match (is_right, down) {
                             (false, true) => NX_LMOUSEDOWN,
                             (false, false) => NX_LMOUSEUP,
@@ -82,6 +92,9 @@ impl IoHidSystemService {
                         } else if let Some(next_mods) =
                             update_modifiers_for_evdev(st.modifiers, code, mod_down)
                         {
+                            if next_mods != st.modifiers {
+                                st.click_count = 0;
+                            }
                             st.modifiers = next_mods;
                             Some(NxEventRecord {
                                 ev_type: NX_FLAGSCHANGED,
@@ -137,6 +150,7 @@ impl IoHidSystemService {
                         let prev_x = st.cursor_x;
                         st.cursor_x = st.cursor_x.saturating_add(value);
                         st.clamp_cursor();
+                        st.cancel_click_if_moved_out_of_space();
                         let dx = st.cursor_x.saturating_sub(prev_x);
                         Some(NxEventRecord {
                             ev_type: st.move_event_type(),
@@ -154,6 +168,7 @@ impl IoHidSystemService {
                         let prev_y = st.cursor_y;
                         st.cursor_y = st.cursor_y.saturating_add(value);
                         st.clamp_cursor();
+                        st.cancel_click_if_moved_out_of_space();
                         let dy = st.cursor_y.saturating_sub(prev_y);
                         Some(NxEventRecord {
                             ev_type: st.move_event_type(),
@@ -211,6 +226,7 @@ impl IoHidSystemService {
                             ((value.clamp(0, st.abs_max_x) as i64) * span) / (st.abs_max_x as i64);
                         st.cursor_x = (st.bounds.minx as i32).saturating_add(scaled as i32);
                         st.clamp_cursor();
+                        st.cancel_click_if_moved_out_of_space();
                         let dx = st.cursor_x.saturating_sub(prev_x);
                         Some(NxEventRecord {
                             ev_type: st.move_event_type(),
@@ -231,6 +247,7 @@ impl IoHidSystemService {
                             ((value.clamp(0, st.abs_max_y) as i64) * span) / (st.abs_max_y as i64);
                         st.cursor_y = (st.bounds.miny as i32).saturating_add(scaled as i32);
                         st.clamp_cursor();
+                        st.cancel_click_if_moved_out_of_space();
                         let dy = st.cursor_y.saturating_sub(prev_y);
                         Some(NxEventRecord {
                             ev_type: st.move_event_type(),
@@ -297,6 +314,7 @@ impl IoHidSystemService {
                 st.cursor_y = (st.bounds.miny as i32).saturating_add(scaled as i32);
             }
             st.clamp_cursor();
+            st.cancel_click_if_moved_out_of_space();
             let dx = st.cursor_x.saturating_sub(prev_x);
             let dy = st.cursor_y.saturating_sub(prev_y);
             let rec = NxEventRecord {

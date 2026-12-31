@@ -322,3 +322,111 @@ fn test_ioaccel_kbl_tgl_all_extensions_and_surface_context_pipe() {
     call_uc(pipe.as_ref(), K_IOACCEL_PIPE_SET_VBL_ENABLE, &[1], &[]).unwrap();
     assert_eq!(call_uc(pipe.as_ref(), K_IOACCEL_PIPE_GET_CAPABILITY, &[], &[]).unwrap().0, vec![0, 1, 1]);
 }
+
+#[test]
+fn test_iohid_mouse_double_and_triple_click_state_machine() {
+    let hid_svc = IoHidSystemService::new();
+    hid_svc.set_cursor_bounds(IoGBounds {
+        minx: 0,
+        maxx: 1440,
+        miny: 0,
+        maxy: 900,
+    });
+    let click_of = |rec: NxEventRecord| -> u32 { (rec.data0 >> 32) as u32 };
+    let evnum_of = |rec: NxEventRecord| -> u16 { ((rec.data0 >> 16) & 0xFFFF) as u16 };
+
+    // Position cursor at (400, 300)
+    hid_svc.post_evdev_event(EV_REL, REL_X, 400, 1_000_000_000);
+    hid_svc.post_evdev_event(EV_REL, REL_Y, 300, 1_000_000_000);
+    while hid_svc.pop_event().is_some() {}
+
+    // 1. Single click (t = 2.00s) -> click=1 on down and matching up with identical eventNum
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 1, 2_000_000_000);
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 0, 2_040_000_000);
+    let d1 = hid_svc.pop_event().unwrap();
+    let u1 = hid_svc.pop_event().unwrap();
+    assert_eq!((d1.ev_type, click_of(d1)), (NX_LMOUSEDOWN, 1));
+    assert_eq!((u1.ev_type, click_of(u1), evnum_of(u1)), (NX_LMOUSEUP, 1, evnum_of(d1)));
+
+    // 2. Slight jitter (+2, -1 px, within default 5px HIDClickSpace) + 2nd click at +180ms -> click=2
+    hid_svc.post_evdev_event(EV_REL, REL_X, 2, 2_120_000_000);
+    hid_svc.post_evdev_event(EV_REL, REL_Y, -1, 2_120_000_000);
+    while hid_svc.pop_event().is_some() {}
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 1, 2_180_000_000);
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 0, 2_210_000_000);
+    let d2 = hid_svc.pop_event().unwrap();
+    let u2 = hid_svc.pop_event().unwrap();
+    assert_eq!((d2.ev_type, click_of(d2)), (NX_LMOUSEDOWN, 2));
+    assert_eq!((u2.ev_type, click_of(u2), evnum_of(u2)), (NX_LMOUSEUP, 2, evnum_of(d2)));
+    assert_ne!(evnum_of(d2), evnum_of(d1));
+
+    // 3. 3rd click at +150ms -> triple-click (click=3)
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 1, 2_330_000_000);
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 0, 2_360_000_000);
+    let d3 = hid_svc.pop_event().unwrap();
+    let u3 = hid_svc.pop_event().unwrap();
+    assert_eq!((d3.ev_type, click_of(d3)), (NX_LMOUSEDOWN, 3));
+    assert_eq!((u3.ev_type, click_of(u3)), (NX_LMOUSEUP, 3));
+
+    // 4. Waiting past default 500ms HIDClickTime resets back to click=1
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 1, 3_000_000_000);
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 0, 3_030_000_000);
+    let d4 = hid_svc.pop_event().unwrap();
+    let _u4 = hid_svc.pop_event().unwrap();
+    assert_eq!(click_of(d4), 1);
+
+    // 5. Moving away (>5px) and returning within 100ms cancels the click chain -> click=1
+    hid_svc.post_evdev_event(EV_REL, REL_X, 30, 3_050_000_000);
+    hid_svc.post_evdev_event(EV_REL, REL_X, -30, 3_070_000_000);
+    while hid_svc.pop_event().is_some() {}
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 1, 3_100_000_000);
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 0, 3_120_000_000);
+    let d5 = hid_svc.pop_event().unwrap();
+    let _u5 = hid_svc.pop_event().unwrap();
+    assert_eq!(click_of(d5), 1);
+
+    // 6. Dragging while button is down cancels clickCount on mouseUp (click=0)
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 1, 4_000_000_000);
+    let _d6 = hid_svc.pop_event().unwrap();
+    hid_svc.post_evdev_event(EV_REL, REL_X, 50, 4_040_000_000);
+    let drag = hid_svc.pop_event().unwrap();
+    assert_eq!(drag.ev_type, NX_LMOUSEDRAGGED);
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 0, 4_080_000_000);
+    let u6 = hid_svc.pop_event().unwrap();
+    assert_eq!((u6.ev_type, click_of(u6)), (NX_LMOUSEUP, 0));
+
+    // 7. Right click after left click within 100ms starts fresh at click=1
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 1, 5_000_000_000);
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 0, 5_020_000_000);
+    let _ = (hid_svc.pop_event(), hid_svc.pop_event());
+    hid_svc.post_evdev_event(EV_KEY, BTN_RIGHT, 1, 5_100_000_000);
+    hid_svc.post_evdev_event(EV_KEY, BTN_RIGHT, 0, 5_120_000_000);
+    let rd = hid_svc.pop_event().unwrap();
+    let ru = hid_svc.pop_event().unwrap();
+    assert_eq!((rd.ev_type, click_of(rd)), (NX_RMOUSEDOWN, 1));
+    assert_eq!((ru.ev_type, click_of(ru)), (NX_RMOUSEUP, 1));
+
+    // 8. Dynamic HIDClickSpace=[14, 14] & HIDClickTime=800ms honored live via set_properties
+    let param_uc = hid_svc
+        .new_user_client(&TaskCredentials::KERNEL_SELF, K_IOHID_PARAM_CONNECT_TYPE, None)
+        .unwrap();
+    call_uc(param_uc.as_ref(), K_IOHID_PARAM_SET, &[800_000_000], b"HIDClickTime").unwrap();
+    let props = OsValue::Dict(vec![(
+        "HIDClickSpace".into(),
+        OsValue::Array(vec![OsValue::u32(14), OsValue::u32(14)]),
+    )]);
+    param_uc
+        .set_properties(&TaskCredentials::KERNEL_SELF, &props)
+        .unwrap();
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 1, 6_000_000_000);
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 0, 6_030_000_000);
+    let _ = (hid_svc.pop_event(), hid_svc.pop_event());
+    hid_svc.post_evdev_event(EV_REL, REL_X, 10, 6_200_000_000);
+    let _ = hid_svc.pop_event();
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 1, 6_650_000_000);
+    hid_svc.post_evdev_event(EV_KEY, BTN_LEFT, 0, 6_680_000_000);
+    let d8 = hid_svc.pop_event().unwrap();
+    let u8 = hid_svc.pop_event().unwrap();
+    assert_eq!(click_of(d8), 2);
+    assert_eq!(click_of(u8), 2);
+}
