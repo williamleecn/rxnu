@@ -136,23 +136,42 @@ impl Bus for PciBus {
     }
 
     fn populate_bus_properties(&self, dev: &Self::Device, props: &mut PropMap) {
-        props.insert("vendor-id", OsValue::u32(dev.vendor_id as u32));
-        props.insert("device-id", OsValue::u32(dev.device_id as u32));
+        // Authentic Apple IOPCIFamily ABI encodes PCI IDs and class-code as 4-byte little-endian
+        // `OSData` (`NSData`). `SPDisplaysReporter` and `SPPCIReporter` invoke `-bytes` on these
+        // properties and crash with `NSInvalidArgumentException` if published as `OSNumber`.
+        props.insert(
+            "vendor-id",
+            OsValue::Data((dev.vendor_id as u32).to_le_bytes().to_vec()),
+        );
+        props.insert(
+            "device-id",
+            OsValue::Data((dev.device_id as u32).to_le_bytes().to_vec()),
+        );
         props.insert(
             "subsystem-vendor-id",
-            OsValue::u32(dev.subsystem_vendor_id as u32),
+            OsValue::Data((dev.subsystem_vendor_id as u32).to_le_bytes().to_vec()),
         );
-        props.insert("subsystem-id", OsValue::u32(dev.subsystem_id as u32));
-        props.insert("revision-id", OsValue::u32(dev.revision_id as u32));
-        props.insert("class-code", OsValue::u32(dev.class_triplet_u32()));
+        props.insert(
+            "subsystem-id",
+            OsValue::Data((dev.subsystem_id as u32).to_le_bytes().to_vec()),
+        );
+        props.insert(
+            "revision-id",
+            OsValue::Data((dev.revision_id as u32).to_le_bytes().to_vec()),
+        );
+        props.insert(
+            "class-code",
+            OsValue::Data(dev.class_triplet_u32().to_le_bytes().to_vec()),
+        );
         props.insert(
             "assigned-addresses",
             OsValue::Data(dev.apple_pci_assigned_addresses()),
         );
-        props.insert(
-            "IOName",
-            OsValue::string(&format!("pci{:04x},{:04x}", dev.vendor_id, dev.device_id)),
-        );
+        let ioname = format!("pci{:04x},{:04x}", dev.vendor_id, dev.device_id);
+        let mut name_cstr = ioname.as_bytes().to_vec();
+        name_cstr.push(0);
+        props.insert("IOName", OsValue::string(&ioname));
+        props.insert("name", OsValue::Data(name_cstr));
         props.insert(
             "pcidebug",
             OsValue::string(&format!(
@@ -160,6 +179,16 @@ impl Bus for PciBus {
                 dev.bdf.bus, dev.bdf.device, dev.bdf.function
             )),
         );
+        if dev.class_code == 0x03 {
+            // Note: Omit `device_type = "display"` on `IOPCIDevice` (matching real Apple Intel
+            // Macs like AMD GFX0) because `SPDisplaysReporter` checks BOTH `device_type` AND
+            // `class-code == 0x03xxxx` sequentially without short-circuiting, duplicating the GPU.
+            props.insert(
+                "AAPL,slot-name",
+                OsValue::Data(format!("Slot-{}@{},{}\0", dev.bdf.device, dev.bdf.bus, dev.bdf.device).into_bytes()),
+            );
+            props.insert("built-in", OsValue::Data(alloc::vec![0x00]));
+        }
     }
 }
 

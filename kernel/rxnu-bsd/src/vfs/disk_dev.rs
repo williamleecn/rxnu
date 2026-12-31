@@ -16,7 +16,8 @@ use rxnu_storage::BlockDevice;
 
 pub use super::disk_dev_apfs::{
     register_iostorage_hierarchy, register_iostorage_hierarchy_for_root,
-    register_iostorage_hierarchy_with_data, register_virtio_blk_iostorage_hierarchy,
+    register_iostorage_hierarchy_for_root_ex, register_iostorage_hierarchy_with_data,
+    register_virtio_blk_iostorage_hierarchy, BootApfsDualDataSpec,
 };
 
 fn ieee_crc32(bytes: &[u8]) -> u32 {

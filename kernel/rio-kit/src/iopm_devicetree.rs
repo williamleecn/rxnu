@@ -20,6 +20,57 @@ const NVRAM_EFI_BOOT_ORDER_KEY: &str = "8BE4DF61-93CA-11D2-AA0D-00E098032B8C:Boo
 const NVRAM_EFI_BOOT_CURRENT_KEY: &str = "8BE4DF61-93CA-11D2-AA0D-00E098032B8C:BootCurrent";
 const NVRAM_EFI_BOOT0080_KEY: &str = "8BE4DF61-93CA-11D2-AA0D-00E098032B8C:Boot0080";
 
+pub const DEFAULT_PLATFORM_SERIAL: &str = "C02RXNU0P7QM";
+pub const DEFAULT_PLATFORM_UUID: &str = "00000000-0000-1000-8000-52584E553031";
+
+/// 43-byte Apple EFI `serial-number` `OSData` (`[4-byte suffix, 9x NUL, 12-byte serial, 18x NUL]`).
+pub fn default_platform_serial_data() -> Vec<u8> {
+    let mut serial_data = [0u8; 43];
+    serial_data[0..4].copy_from_slice(&DEFAULT_PLATFORM_SERIAL.as_bytes()[8..12]);
+    serial_data[13..25].copy_from_slice(DEFAULT_PLATFORM_SERIAL.as_bytes());
+    serial_data.to_vec()
+}
+
+struct CpuDeviceTreeNode;
+
+impl ServiceInstance for CpuDeviceTreeNode {
+    fn class_name(&self) -> &'static str {
+        "IOACPIPlatformDevice"
+    }
+
+    fn superclasses(&self) -> &'static [&'static str] {
+        &["IOPlatformDevice", "IOService"]
+    }
+
+    fn export_properties(&self, out: &mut PropMap) {
+        // Apple `AppleSystemInfo::CopyCPUKind` reads 2-byte `[minor, major]` `cpu-type`
+        // under `IODeviceTree:/cpus` and pairs it with `machdep.cpu.core_count`:
+        // - `[0x02, 0x0F]` -> `8/12/16/18/24-Core Intel Xeon W` (MacPro7,1)
+        // - `[0x01, 0x05]` -> `1/2/4/6-Core Intel Xeon`
+        let cpus = rxnu_hal::apic::online_cpu_count();
+        let cpu_type: [u8; 2] = if cpus >= 8 { [0x02, 0x0F] } else { [0x01, 0x05] };
+        let hz = rxnu_hal::time::tsc_freq_hz();
+        let clk_hz = if hz >= 100_000_000 {
+            hz.min(u32::MAX as u64) as u32
+        } else {
+            3_500_000_000u32
+        };
+        out.insert("name", OsValue::Data(b"CP00\0".to_vec()));
+        out.insert("device_type", OsValue::Data(b"processor\0".to_vec()));
+        out.insert("cpu-type", OsValue::Data(cpu_type.to_vec()));
+        out.insert("clock-frequency", OsValue::Data(clk_hz.to_le_bytes().to_vec()));
+        out.insert("bus-frequency", OsValue::Data(100_000_000u32.to_le_bytes().to_vec()));
+        out.insert(
+            "timebase-frequency",
+            OsValue::Data(1_000_000_000u32.to_le_bytes().to_vec()),
+        );
+        out.insert("processor-id", OsValue::u32(0));
+        out.insert("processor-index", OsValue::u32(0));
+        out.insert("processor-number", OsValue::u32(0));
+        out.insert("processor-lapic", OsValue::u32(0));
+    }
+}
+
 /// Normalizes `<GUID>:<Name>` NVRAM keys on `IODeviceTree:/options` (`IODTNVRAM` convention):
 /// strips `7C436110-AB2A-4BBB-A880-FE41995C9F82:` and uppercases any other 36-char EFI GUID prefix.
 pub fn normalize_dt_nvram_key(raw: &str) -> String {
@@ -245,6 +296,17 @@ pub(crate) fn seed_platform_devicetree_nodes(platform_expert_entry: &Arc<Registr
 
     let fs_entry = RegistryEntry::new("filesystems", "IORegistryEntry", PropMap::new());
     RegistryEntry::attach_child(platform_expert_entry, fs_entry);
+
+    let mut cpus_props = PropMap::new();
+    cpus_props.insert("name", OsValue::Data(b"cpus\0".to_vec()));
+    let cpus_entry = RegistryEntry::new("cpus", "IOPlatformDevice", cpus_props);
+    let cpu0_entry = RegistryEntry::with_service(
+        "CP00@0",
+        "com.apple.driver.AppleACPIPlatform",
+        Arc::new(CpuDeviceTreeNode) as Arc<dyn ServiceInstance>,
+    );
+    RegistryEntry::attach_child(&cpus_entry, cpu0_entry);
+    RegistryEntry::attach_child(platform_expert_entry, cpus_entry);
 }
 
 /// Root platform node (`AppleACPIPlatformExpert` / `IOPlatformExpertDevice`) parenting `IOPMrootDomain`
@@ -271,8 +333,11 @@ impl ServiceInstance for IoPlatformExpertService {
 
     fn export_properties(&self, out: &mut PropMap) {
         out.insert("IOName", OsValue::string("IOPlatformExpertDevice"));
-        out.insert("IOPlatformUUID", OsValue::string("00000000-0000-1000-8000-52584E553031"));
-        out.insert("IOPlatformSerialNumber", OsValue::string("RXNU1520X86"));
+        out.insert("IOPlatformUUID", OsValue::string(DEFAULT_PLATFORM_UUID));
+        out.insert("IOPlatformSerialNumber", OsValue::string(DEFAULT_PLATFORM_SERIAL));
+        out.insert("serial-number", OsValue::Data(default_platform_serial_data()));
+        out.insert("clock-frequency", OsValue::Data(100_000_000u32.to_le_bytes().to_vec()));
+        out.insert("version", OsValue::Data(b"1.0\0".to_vec()));
         out.insert("manufacturer", OsValue::Data(b"Apple Inc.\0".to_vec()));
         out.insert("model", OsValue::Data(b"MacBookPro16,1\0".to_vec()));
         out.insert("board-id", OsValue::Data(b"Mac-E1008331FDC96864\0".to_vec()));

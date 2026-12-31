@@ -99,12 +99,19 @@ fn encode_xml_body(v: &OsValue, out: &mut String) {
     }
 }
 
+#[derive(Clone)]
+pub struct ApfsVolumeSpec {
+    pub bsd_name: &'static str,
+    pub uuid: &'static str,
+    pub role_value: u16,
+    pub used_bytes: u64,
+}
+
 /// `AppleAPFSContainer` IOKit service providing `IOServiceOpen` (`AppleAPFSUserClient`).
 pub struct AppleApfsContainerService {
     container_bsd: &'static str,
-    volume_bsd: &'static str,
-    volume_uuid: &'static str,
-    role_value: u16,
+    volumes: Vec<ApfsVolumeSpec>,
+    volgroup_slices: Vec<u64>,
     total_bytes: u64,
     used_bytes: u64,
 }
@@ -122,10 +129,68 @@ impl AppleApfsContainerService {
         let used_bytes = (used_blocks * bs).min(total_bytes);
         Arc::new(Self {
             container_bsd,
-            volume_bsd,
-            volume_uuid,
-            role_value: APFS_ROLE_VALUE_SYSTEM,
+            volumes: vec![ApfsVolumeSpec {
+                bsd_name: volume_bsd,
+                uuid: volume_uuid,
+                role_value: APFS_ROLE_VALUE_SYSTEM,
+                used_bytes,
+            }],
+            volgroup_slices: Vec::new(),
             total_bytes,
+            used_bytes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_boot_system_dual_group(
+        total_bytes: u64,
+        container_used_bytes: u64,
+        container_bsd: &'static str,
+        sys_volume_bsd: &'static str,
+        sys_volume_uuid: &'static str,
+        data_volume_bsd: &'static str,
+        data_volume_uuid: &'static str,
+    ) -> Arc<Self> {
+        let bs = APFS_CONTAINER_BLOCK_SIZE as u64;
+        let total_aligned = (total_bytes / bs) * bs;
+        let raw_used = container_used_bytes.min(total_aligned);
+        // Reserve authentic container-level checkpoint/metadata headroom so `DiskManagement`
+        // volume/container accounting is distinct from `Volume.defaultUserVolumePlaceholder`
+        // (`statfs("/")`) while staying well inside `StorageUI`'s gauge delta threshold.
+        let container_delta = if raw_used >= 16 * 1024 * 1024 {
+            2 * 1024 * 1024
+        } else {
+            0
+        };
+        let used_bytes = raw_used.saturating_sub(container_delta);
+        let vol_meta_delta = if used_bytes >= 16 * 1024 * 1024 {
+            2 * 1024 * 1024
+        } else {
+            0
+        };
+        let vol_used_total = used_bytes.saturating_sub(vol_meta_delta);
+        let used_blocks = vol_used_total / bs;
+        let sys_blocks = ((used_blocks * 4) / 5).max(1.min(used_blocks));
+        let sys_used = (sys_blocks * bs).min(vol_used_total);
+        let data_used = vol_used_total.saturating_sub(sys_used);
+        Arc::new(Self {
+            container_bsd,
+            volumes: vec![
+                ApfsVolumeSpec {
+                    bsd_name: sys_volume_bsd,
+                    uuid: sys_volume_uuid,
+                    role_value: APFS_ROLE_VALUE_SYSTEM,
+                    used_bytes: sys_used,
+                },
+                ApfsVolumeSpec {
+                    bsd_name: data_volume_bsd,
+                    uuid: data_volume_uuid,
+                    role_value: APFS_ROLE_VALUE_DATA,
+                    used_bytes: data_used,
+                },
+            ],
+            volgroup_slices: vec![1, 2],
+            total_bytes: total_aligned,
             used_bytes,
         })
     }
@@ -142,9 +207,13 @@ impl AppleApfsContainerService {
         let used_bytes = (used_blocks * bs).min(total_bytes);
         Arc::new(Self {
             container_bsd,
-            volume_bsd,
-            volume_uuid,
-            role_value: APFS_ROLE_VALUE_DATA,
+            volumes: vec![ApfsVolumeSpec {
+                bsd_name: volume_bsd,
+                uuid: volume_uuid,
+                role_value: APFS_ROLE_VALUE_DATA,
+                used_bytes,
+            }],
+            volgroup_slices: Vec::new(),
             total_bytes,
             used_bytes,
         })
@@ -162,9 +231,8 @@ impl ServiceInstance for AppleApfsContainerService {
     ) -> Result<Arc<dyn UserClient>, KernReturn> {
         Ok(Arc::new(AppleApfsUserClient {
             container_bsd: self.container_bsd,
-            volume_bsd: self.volume_bsd,
-            volume_uuid: self.volume_uuid,
-            role_value: self.role_value,
+            volumes: self.volumes.clone(),
+            volgroup_slices: self.volgroup_slices.clone(),
             total_bytes: self.total_bytes,
             used_bytes: self.used_bytes,
         }))
@@ -175,9 +243,8 @@ impl ServiceInstance for AppleApfsContainerService {
 /// `DiskManagement.framework` (`DMAPFS`), and `/usr/libexec/storagekitd`.
 pub struct AppleApfsUserClient {
     container_bsd: &'static str,
-    volume_bsd: &'static str,
-    volume_uuid: &'static str,
-    role_value: u16,
+    volumes: Vec<ApfsVolumeSpec>,
+    volgroup_slices: Vec<u64>,
     total_bytes: u64,
     used_bytes: u64,
 }
@@ -188,7 +255,7 @@ impl AppleApfsUserClient {
         self.total_bytes.saturating_sub(self.used_bytes)
     }
 
-    fn parse_vol_fs_index(args: &MethodArgs<'_>) -> Result<u32, KernReturn> {
+    fn parse_vol_fs_index(&self, args: &MethodArgs<'_>) -> Result<usize, KernReturn> {
         let idx = if args.struct_in.len() >= 4 {
             u32::from_le_bytes([args.struct_in[0], args.struct_in[1], args.struct_in[2], args.struct_in[3]])
         } else if !args.scalars_in.is_empty() {
@@ -196,13 +263,16 @@ impl AppleApfsUserClient {
         } else {
             return Err(KernReturn::IoBadArgument);
         };
-        if idx != 0 { return Err(KernReturn::IoNotFound); }
+        let idx = idx as usize;
+        if idx >= self.volumes.len() {
+            return Err(KernReturn::IoNotFound);
+        }
         Ok(idx)
     }
 
-    fn validate_optional_vol_fs_index(args: &MethodArgs<'_>) -> Result<(), KernReturn> {
+    fn validate_optional_vol_fs_index(&self, args: &MethodArgs<'_>) -> Result<(), KernReturn> {
         if args.struct_in.len() >= 4 || !args.scalars_in.is_empty() {
-            let _ = Self::parse_vol_fs_index(args)?;
+            let _ = self.parse_vol_fs_index(args)?;
         }
         Ok(())
     }
@@ -216,17 +286,17 @@ impl AppleApfsUserClient {
         bytes
     }
 
-    fn build_volume_space_dict(&self) -> PropMap {
+    fn build_volume_space_dict(&self, vol_spec: &ApfsVolumeSpec) -> PropMap {
         let mut vol = PropMap::new();
-        vol.insert("fs_used", OsValue::u64(self.used_bytes));
+        vol.insert("fs_used", OsValue::u64(vol_spec.used_bytes));
         vol.insert("fs_reserve", OsValue::u64(0));
         vol.insert("fs_quota", OsValue::u64(0));
         vol.insert("size", OsValue::u64(self.total_bytes));
-        vol.insert("used", OsValue::u64(self.used_bytes));
+        vol.insert("used", OsValue::u64(vol_spec.used_bytes));
         vol.insert("free", OsValue::u64(self.free_bytes()));
         vol.insert("reserve", OsValue::u64(0));
         vol.insert("quota", OsValue::u64(0));
-        vol.insert("UUID", OsValue::string(self.volume_uuid));
+        vol.insert("UUID", OsValue::string(vol_spec.uuid));
         vol
     }
 
@@ -239,16 +309,19 @@ impl AppleApfsUserClient {
         cont.insert("free", OsValue::u64(self.free_bytes()));
         cont.insert("reserve", OsValue::u64(0));
         cont.insert("Max volume count", OsValue::u64(100));
-        cont.insert("Number of volumes", OsValue::u64(1));
+        cont.insert("Number of volumes", OsValue::u64(self.volumes.len() as u64));
         let mut top = PropMap::new();
         top.insert(self.container_bsd, cont.into_os_value());
-        top.insert(self.volume_bsd, self.build_volume_space_dict().into_os_value());
+        for vol in &self.volumes {
+            top.insert(vol.bsd_name, self.build_volume_space_dict(vol).into_os_value());
+        }
         Self::encode_iocf_xml_nul(&top.into_os_value())
     }
 
-    fn build_volume_extended_space_xml(&self) -> Vec<u8> {
+    fn build_volume_extended_space_xml(&self, idx: usize) -> Vec<u8> {
+        let vol = &self.volumes[idx];
         let mut top = PropMap::new();
-        top.insert(self.volume_bsd, self.build_volume_space_dict().into_os_value());
+        top.insert(vol.bsd_name, self.build_volume_space_dict(vol).into_os_value());
         Self::encode_iocf_xml_nul(&top.into_os_value())
     }
 }
@@ -270,9 +343,9 @@ impl UserClient for AppleApfsUserClient {
                 Ok(())
             }
             APFS_UC_SEL_VOLUME_GET_SPACE_INFO => {
-                let _ = Self::parse_vol_fs_index(args)?;
+                let idx = self.parse_vol_fs_index(args)?;
                 let mut out = Vec::with_capacity(APFS_VOL_SPACE_INFO_STRUCT_BYTES);
-                out.extend_from_slice(&self.used_bytes.to_le_bytes());
+                out.extend_from_slice(&self.volumes[idx].used_bytes.to_le_bytes());
                 out.extend_from_slice(&self.free_bytes().to_le_bytes());
                 *args.struct_out = out;
                 Ok(())
@@ -282,13 +355,13 @@ impl UserClient for AppleApfsUserClient {
                 Ok(())
             }
             APFS_UC_SEL_EXTENDED_SPACE_INFO_VOLUME => {
-                let _ = Self::parse_vol_fs_index(args)?;
-                *args.struct_out = self.build_volume_extended_space_xml();
+                let idx = self.parse_vol_fs_index(args)?;
+                *args.struct_out = self.build_volume_extended_space_xml(idx);
                 Ok(())
             }
             APFS_UC_SEL_VOLUME_ROLE => {
-                let _ = Self::parse_vol_fs_index(args)?;
-                *args.struct_out = self.role_value.to_le_bytes().to_vec();
+                let idx = self.parse_vol_fs_index(args)?;
+                *args.struct_out = self.volumes[idx].role_value.to_le_bytes().to_vec();
                 Ok(())
             }
             APFS_UC_SEL_CONTAINER_GET_MINIMAL_SIZE => {
@@ -296,7 +369,13 @@ impl UserClient for AppleApfsUserClient {
                 Ok(())
             }
             APFS_UC_SEL_VOLGROUP_GET_VOLUMES => {
-                *args.struct_out = Self::encode_iocf_xml_nul(&OsValue::Array(Vec::new()));
+                let items: Vec<OsValue> = self
+                    .volgroup_slices
+                    .iter()
+                    .copied()
+                    .map(OsValue::u64)
+                    .collect();
+                *args.struct_out = Self::encode_iocf_xml_nul(&OsValue::Array(items));
                 Ok(())
             }
             APFS_UC_SEL_VOLGROUP_GET_FIRMLINKS => {
@@ -304,7 +383,7 @@ impl UserClient for AppleApfsUserClient {
                 Ok(())
             }
             APFS_UC_SEL_VOLUME_QUERY_CRYPTO_PROGRESS => {
-                Self::validate_optional_vol_fs_index(args)?;
+                self.validate_optional_vol_fs_index(args)?;
                 *args.struct_out = vec![0u8; APFS_CRYPTO_PROGRESS_STRUCT_BYTES];
                 Ok(())
             }
@@ -313,12 +392,12 @@ impl UserClient for AppleApfsUserClient {
                 Ok(())
             }
             APFS_UC_SEL_VOLUME_GET_DEFRAG => {
-                Self::validate_optional_vol_fs_index(args)?;
+                self.validate_optional_vol_fs_index(args)?;
                 *args.struct_out = 0u32.to_le_bytes().to_vec();
                 Ok(())
             }
             APFS_UC_SEL_VOLUME_GET_VEK_STATE => {
-                Self::validate_optional_vol_fs_index(args)?;
+                self.validate_optional_vol_fs_index(args)?;
                 *args.struct_out = vec![0u8; 2];
                 Ok(())
             }
@@ -327,12 +406,12 @@ impl UserClient for AppleApfsUserClient {
                 Ok(())
             }
             APFS_UC_SEL_VOLUME_LIST_UNLOCK_RECORD_UUIDS | APFS_UC_SEL_VOLUME_GET_PURGEABLE_SPACE => {
-                Self::validate_optional_vol_fs_index(args)?;
+                self.validate_optional_vol_fs_index(args)?;
                 *args.struct_out = 0u64.to_le_bytes().to_vec();
                 Ok(())
             }
             APFS_UC_SEL_VOLUME_GET_SIDP_STATE | APFS_UC_SEL_VOLUME_NEEDS_CRYPTO_MIGRATION => {
-                Self::validate_optional_vol_fs_index(args)?;
+                self.validate_optional_vol_fs_index(args)?;
                 *args.struct_out = vec![0u8];
                 Ok(())
             }

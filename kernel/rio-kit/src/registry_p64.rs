@@ -27,7 +27,20 @@ pub struct IoRegistry {
 
 impl IoRegistry {
     fn build_inner() -> Self {
-        let root = RegistryEntry::new("Root", "IORegistryEntry", PropMap::new());
+        let mut root_props = PropMap::new();
+        root_props.insert(
+            "IOPlatformSerialNumber",
+            OsValue::string(iopm_root_domain::DEFAULT_PLATFORM_SERIAL),
+        );
+        root_props.insert(
+            "serial-number",
+            OsValue::Data(iopm_root_domain::default_platform_serial_data()),
+        );
+        root_props.insert(
+            "IOPlatformUUID",
+            OsValue::string(iopm_root_domain::DEFAULT_PLATFORM_UUID),
+        );
+        let root = RegistryEntry::new("Root", "IORegistryEntry", root_props);
         let resources = Arc::new(IrqSpinLock::new(BTreeSet::new()));
         let io_resources_svc = IoResourcesService::new(Arc::clone(&resources));
         let io_resources_entry = root.publish_named_child(

@@ -264,3 +264,145 @@ fn test_phase68_partition_slice_above_4gib_lba48() {
     slice.read_sectors(0, &mut sb).unwrap();
     assert_eq!(&sb[0..8], b"RXNUOVL1");
 }
+
+#[test]
+fn test_phase68_dual_volume_disk4s2_devfs_ioregistry_and_apfs_userclient() {
+    use rio_kit::{IoRegistry, MethodArgs, TaskCredentials};
+    use rxnu_bsd::vfs::disk_consts::{
+        UUID_STR_RXNU_BOOT_APFS_DATA_VOL, UUID_STR_RXNU_BOOT_APFS_VOL,
+    };
+    use rxnu_bsd::vfs::disk_dev::{
+        register_iostorage_hierarchy_for_root_ex, BootApfsDualDataSpec,
+    };
+    use rxnu_bsd::vfs::disk_dev_apfs::apfs_user_client::{
+        APFS_ROLE_VALUE_DATA, APFS_ROLE_VALUE_SYSTEM, APFS_UC_SEL_EXTENDED_SPACE_INFO_CONTAINER,
+        APFS_UC_SEL_EXTENDED_SPACE_INFO_VOLUME, APFS_UC_SEL_VOLGROUP_GET_VOLUMES,
+        APFS_UC_SEL_VOLUME_GET_SPACE_INFO, APFS_UC_SEL_VOLUME_ROLE,
+    };
+    use rxnu_mach::KernReturn;
+    use rxnu_osserialize::{decode_auto, OsValue, PropMap};
+
+    let vfs = RamFs::new(false);
+    let container_bytes = 6_501_130_240u64;
+    let used_bytes = 5_469_786_112u64;
+    vfs.provision_disk_devices_for_root_ex(
+        None,
+        container_bytes / 512,
+        None,
+        4_194_304,
+        true,
+        true,
+    );
+    for dev in ["/dev/disk4", "/dev/rdisk4", "/dev/disk4s1", "/dev/rdisk4s1", "/dev/disk4s2", "/dev/rdisk4s2"] {
+        assert!(vfs.lookup(dev).is_ok(), "missing provisioned {dev}");
+    }
+
+    let reg = IoRegistry::new();
+    let spec = BootApfsDualDataSpec {
+        sys_vol_name: String::from("Macintosh HD"),
+        data_vol_name: String::from("Macintosh HD - Data"),
+        container_used_bytes: used_bytes,
+    };
+    register_iostorage_hierarchy_for_root_ex(
+        &reg,
+        container_bytes,
+        2_147_483_648,
+        true,
+        Some(&spec),
+    );
+
+    let mut mm = PropMap::new();
+    mm.insert("IOProviderClass", OsValue::sym("IOMedia"));
+    let it = reg.find_matching_services(&mm.into_os_value());
+    let mut disk4_media = None;
+    let mut disk4s1_media = None;
+    let mut disk4s2_media = None;
+    while let Some(ent) = it.next() {
+        match ent.snapshot_properties().get("BSD Name").and_then(|v| v.as_str()) {
+            Some("disk4") => disk4_media = Some(ent),
+            Some("disk4s1") => disk4s1_media = Some(ent),
+            Some("disk4s2") => disk4s2_media = Some(ent),
+            _ => {}
+        }
+    }
+    let disk4 = disk4_media.expect("missing disk4");
+    let s1 = disk4s1_media.expect("missing disk4s1");
+    let s2 = disk4s2_media.expect("missing disk4s2");
+    assert_eq!(s1.snapshot_properties().get("UUID").and_then(|v| v.as_str()), Some(UUID_STR_RXNU_BOOT_APFS_VOL));
+    assert_eq!(s2.snapshot_properties().get("UUID").and_then(|v| v.as_str()), Some(UUID_STR_RXNU_BOOT_APFS_DATA_VOL));
+    assert_eq!(s1.snapshot_properties().get("VolGroupUUID").and_then(|v| v.as_str()), Some(UUID_STR_RXNU_BOOT_APFS_DATA_VOL));
+    assert_eq!(s2.snapshot_properties().get("VolGroupUUID").and_then(|v| v.as_str()), Some(UUID_STR_RXNU_BOOT_APFS_DATA_VOL));
+    assert_eq!(s2.snapshot_properties().get("RoleValue").and_then(|v| v.as_u64()), Some(0x40));
+    assert_eq!(s2.snapshot_properties().get("Writable"), Some(&OsValue::Bool(true)));
+
+    let cont = &disk4.children()[0];
+    assert_eq!(cont.children().len(), 2);
+    let _uc_port = cont
+        .open_user_client(&TaskCredentials::KERNEL_SELF, 0, None)
+        .expect("AppleAPFSUserClient port on dual-volume disk4");
+    use rio_kit::ServiceInstance;
+    let svc = rxnu_bsd::vfs::disk_dev_apfs::AppleApfsContainerService::new_boot_system_dual_group(
+        container_bytes,
+        used_bytes,
+        "disk4",
+        "disk4s1",
+        UUID_STR_RXNU_BOOT_APFS_VOL,
+        "disk4s2",
+        UUID_STR_RXNU_BOOT_APFS_DATA_VOL,
+    );
+    let uc = svc
+        .new_user_client(&TaskCredentials::KERNEL_SELF, 0, None)
+        .expect("AppleAPFSUserClient");
+
+    let call = |sel: u32, struct_in: &[u8]| -> Result<Vec<u8>, KernReturn> {
+        let mut s_out = Vec::new();
+        let mut b_out = Vec::new();
+        let mut args = MethodArgs {
+            scalars_in: &[],
+            struct_in,
+            scalars_out: &mut s_out,
+            struct_out: &mut b_out,
+        };
+        uc.call_sync(sel, &mut args)?;
+        Ok(b_out)
+    };
+
+    assert_eq!(
+        u16::from_le_bytes(call(APFS_UC_SEL_VOLUME_ROLE, &0u32.to_le_bytes()).unwrap()[..2].try_into().unwrap()),
+        APFS_ROLE_VALUE_SYSTEM
+    );
+    assert_eq!(
+        u16::from_le_bytes(call(APFS_UC_SEL_VOLUME_ROLE, &1u32.to_le_bytes()).unwrap()[..2].try_into().unwrap()),
+        APFS_ROLE_VALUE_DATA
+    );
+    assert_eq!(
+        call(APFS_UC_SEL_VOLUME_ROLE, &2u32.to_le_bytes()),
+        Err(KernReturn::IoNotFound)
+    );
+
+    let sp0 = call(APFS_UC_SEL_VOLUME_GET_SPACE_INFO, &0u32.to_le_bytes()).unwrap();
+    let sp1 = call(APFS_UC_SEL_VOLUME_GET_SPACE_INFO, &1u32.to_le_bytes()).unwrap();
+    let u0 = u64::from_le_bytes(sp0[0..8].try_into().unwrap());
+    let u1 = u64::from_le_bytes(sp1[0..8].try_into().unwrap());
+    let f1 = u64::from_le_bytes(sp1[8..16].try_into().unwrap());
+    assert!(u0 + u1 < used_bytes && used_bytes - (u0 + u1) == 4 * 1024 * 1024);
+    assert_eq!(f1, container_bytes - (used_bytes - 2 * 1024 * 1024));
+
+    let ext_cont = decode_auto(&call(APFS_UC_SEL_EXTENDED_SPACE_INFO_CONTAINER, &[]).unwrap()).unwrap();
+    assert!(ext_cont.dict_get("disk4").is_some());
+    assert!(ext_cont.dict_get("disk4s1").is_some());
+    assert!(ext_cont.dict_get("disk4s2").is_some());
+    assert_eq!(
+        ext_cont
+            .dict_get("disk4")
+            .and_then(|d| d.dict_get("Number of volumes"))
+            .and_then(|v| v.as_u64()),
+        Some(2)
+    );
+
+    let ext_s2 = decode_auto(&call(APFS_UC_SEL_EXTENDED_SPACE_INFO_VOLUME, &1u32.to_le_bytes()).unwrap()).unwrap();
+    assert!(ext_s2.dict_get("disk4s2").is_some());
+
+    let vg = decode_auto(&call(APFS_UC_SEL_VOLGROUP_GET_VOLUMES, &[0u8; 16]).unwrap()).unwrap();
+    assert_eq!(vg, OsValue::Array(vec![OsValue::u64(1), OsValue::u64(2)]));
+}

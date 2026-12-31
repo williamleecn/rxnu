@@ -22,6 +22,20 @@ pub fn is_xsave_avx_active() -> bool {
     }
 }
 
+pub fn query_cpu_brand_string() -> ([u8; 48], usize) {
+    const FALLBACK: &[u8] = b"Intel(R) Xeon(R) W-3223 CPU @ 3.50GHz";
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    unsafe {
+        let (buf, len) = hw::probe_cpu_brand_string();
+        if len > 0 {
+            return (buf, len);
+        }
+    }
+    let mut out = [0u8; 48];
+    out[..FALLBACK.len()].copy_from_slice(FALLBACK);
+    (out, FALLBACK.len())
+}
+
 pub fn query_cpu_simd_capabilities() -> CpuSimdCapabilities {
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     unsafe {

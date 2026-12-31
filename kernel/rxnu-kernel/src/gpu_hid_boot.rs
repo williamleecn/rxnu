@@ -310,15 +310,55 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                     miny: 0,
                     maxy: tel.display_height.min(i16::MAX as u32) as i16,
                 });
+                let gpu_pci_parent = registry
+                    .root()
+                    .children()
+                    .into_iter()
+                    .find(|c| c.name() == "PCI0")
+                    .and_then(|pci0| {
+                        pci0.children()
+                            .into_iter()
+                            .find(|c| c.name().starts_with("pci1af4,1050@"))
+                    });
+                // Attach `AppleVirtIOFramebuffer@0` under `AppleVirtIOGPUDriver` (not directly
+                // under `pci1af4,1050@1,0`) so `SPDisplaysReporter` walks up 1 level to
+                // `AppleVirtIOGPUDriver` (avoiding duplicate PCI GPU cards) and finds
+                // `AppleVirtIOFramebuffer@0` as its sole child matching `CGDisplayIOServicePort`.
+                let fb_parent = gpu_pci_parent
+                    .as_ref()
+                    .and_then(|pci| {
+                        pci.children()
+                            .into_iter()
+                            .find(|c| c.name() == "AppleVirtIOGPUDriver")
+                    })
+                    .or_else(|| gpu_pci_parent.clone())
+                    .unwrap_or_else(|| Arc::clone(registry.root()));
                 let virtio_fb = register_virtio_framebuffer_primary(
                     registry,
-                    registry.root(),
+                    &fb_parent,
                     iosurface_svc.clone(),
                     Some(Arc::clone(&gpu)),
                     0,
                     Some(&gfx.wrangler),
                 );
-                let vram_kib = virtio_fb.fb_service.backend().vram_size_bytes() / 1024;
+                let vram_bytes = virtio_fb.fb_service.backend().vram_size_bytes();
+                let vram_kib = vram_bytes / 1024;
+                if let Some(ref pci_node) = gpu_pci_parent {
+                    let vram_mb = (vram_bytes / (1024 * 1024)).max(16) as u32;
+                    let vram_total = (vram_mb as u64) * 1024 * 1024;
+                    pci_node.set_property(
+                        "model",
+                        rxnu_osserialize::OsValue::Data(b"RXNU VirtIO-GPU 2D\0".to_vec()),
+                    );
+                    pci_node.set_property(
+                        "VRAM,totalMB",
+                        rxnu_osserialize::OsValue::u32(vram_mb),
+                    );
+                    pci_node.set_property(
+                        "VRAM,totalsize",
+                        rxnu_osserialize::OsValue::Data((vram_total as u32).to_le_bytes().to_vec()),
+                    );
+                }
                 let mode_cnt = virtio_fb.fb_service.backend().display_modes().len();
                 kprintln!(
                     "[pid 0: kernel_task] IOGraphics VirtIO-GPU 2D primary online: AppleVirtIOFramebuffer@0 {}x{}x32bpp VRAM={} KiB modes={} (seamless splash + multi-res HiDPI + adaptive dirty-rect VBL)",

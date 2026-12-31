@@ -102,23 +102,45 @@ pub(crate) fn finalize_mounted_root(
         }
         None => (None, 4_194_304),
     };
-    let is_apfs_root = root_vfs.mounted_apfs_root().is_some();
+    let mounted_sys = root_vfs.mounted_apfs_root();
+    let mounted_data = root_vfs.mounted_apfs_data_lazy();
+    let is_apfs_root = mounted_sys.is_some();
     let (root_part_dev_opt, root_part_lbas) = match mounted_root_part {
         Some((d, l)) => (Some(d), l),
         None => (None, 4_194_304),
     };
-    rxnu_bsd::vfs::disk_dev::register_iostorage_hierarchy_for_root(
+    let dual_data_spec = mounted_data.as_ref().map(|d| {
+        let bsz = d.block_size.max(4096) as u64;
+        let used_blocks = d.total_blocks.saturating_sub(d.free_blocks);
+        rxnu_bsd::vfs::disk_dev::BootApfsDualDataSpec {
+            sys_vol_name: mounted_sys
+                .as_ref()
+                .map(|s| s.vol_name.clone())
+                .unwrap_or_else(|| alloc::string::String::from("Macintosh HD")),
+            data_vol_name: d.vol_name.clone(),
+            container_used_bytes: used_blocks.saturating_mul(bsz),
+        }
+    });
+    let root_container_bytes = mounted_data
+        .as_ref()
+        .or(mounted_sys.as_ref())
+        .map(|v| v.total_blocks.saturating_mul(v.block_size.max(4096) as u64))
+        .filter(|&b| b > 0)
+        .unwrap_or(root_part_lbas * 512);
+    rxnu_bsd::vfs::disk_dev::register_iostorage_hierarchy_for_root_ex(
         registry,
-        root_part_lbas * 512,
+        root_container_bytes,
         data_lbas * 512,
         is_apfs_root,
+        dual_data_spec.as_ref(),
     );
-    root_vfs.provision_disk_devices_for_root(
+    root_vfs.provision_disk_devices_for_root_ex(
         root_part_dev_opt,
         root_part_lbas,
         data_dev_for_nodes,
         data_lbas,
         is_apfs_root,
+        dual_data_spec.is_some(),
     );
 
     if crate::devtools_gui_boot::bootstrap_external_disks_and_launchd(

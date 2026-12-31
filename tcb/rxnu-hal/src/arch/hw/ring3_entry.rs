@@ -156,6 +156,37 @@ unsafe fn raw_cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     (eax, ebx, ecx, edx)
 }
 
+pub unsafe fn probe_cpu_brand_string() -> ([u8; 48], usize) {
+    let mut raw = [0u8; 48];
+    let (max_ext, _, _, _) = raw_cpuid(0x8000_0000, 0);
+    if max_ext < 0x8000_0004 {
+        return (raw, 0);
+    }
+    for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].iter().enumerate() {
+        let (a, b, c, d) = raw_cpuid(*leaf, 0);
+        let base = i * 16;
+        raw[base..base + 4].copy_from_slice(&a.to_le_bytes());
+        raw[base + 4..base + 8].copy_from_slice(&b.to_le_bytes());
+        raw[base + 8..base + 12].copy_from_slice(&c.to_le_bytes());
+        raw[base + 12..base + 16].copy_from_slice(&d.to_le_bytes());
+    }
+    let nul_end = raw.iter().position(|&b| b == 0).unwrap_or(48);
+    let mut start = 0usize;
+    while start < nul_end && raw[start] == b' ' {
+        start += 1;
+    }
+    let mut end = nul_end;
+    while end > start && raw[end - 1] == b' ' {
+        end -= 1;
+    }
+    let len = end.saturating_sub(start);
+    let mut trimmed = [0u8; 48];
+    if len > 0 {
+        trimmed[..len].copy_from_slice(&raw[start..end]);
+    }
+    (trimmed, len)
+}
+
 pub unsafe fn probe_cpu_simd_capabilities() -> CpuSimdCapabilities {
     let (max_leaf, _, _, _) = raw_cpuid(0, 0);
     let (_eax, _ebx, ecx, edx) = raw_cpuid(1, 0);

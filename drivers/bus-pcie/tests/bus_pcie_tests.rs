@@ -171,11 +171,12 @@ fn test_apple_pci_assigned_addresses_and_ioregistry_publication() {
     assert_eq!(entry.class_name(), "IOPCIDevice");
 
     let props = entry.snapshot_properties();
-    assert_eq!(props.get("vendor-id"), Some(&OsValue::u32(0x8086)));
-    assert_eq!(props.get("device-id"), Some(&OsValue::u32(0x5912)));
-    assert_eq!(props.get("subsystem-vendor-id"), Some(&OsValue::u32(0x106B)));
-    assert_eq!(props.get("subsystem-id"), Some(&OsValue::u32(0x0179)));
-    assert_eq!(props.get("class-code"), Some(&OsValue::u32(0x0003_0000)));
-    assert_eq!(props.get("revision-id"), Some(&OsValue::u32(0x04)));
+    assert_eq!(props.get("vendor-id"), Some(&OsValue::Data(0x8086u32.to_le_bytes().to_vec())));
+    assert_eq!(props.get("device-id"), Some(&OsValue::Data(0x5912u32.to_le_bytes().to_vec())));
+    assert_eq!(props.get("subsystem-vendor-id"), Some(&OsValue::Data(0x106Bu32.to_le_bytes().to_vec())));
+    assert_eq!(props.get("subsystem-id"), Some(&OsValue::Data(0x0179u32.to_le_bytes().to_vec())));
+    assert_eq!(props.get("class-code"), Some(&OsValue::Data(0x0003_0000u32.to_le_bytes().to_vec())));
+    assert_eq!(props.get("revision-id"), Some(&OsValue::Data(0x04u32.to_le_bytes().to_vec())));
+    assert_eq!(props.get("device_type"), None);
     assert_eq!(props.get("assigned-addresses"), Some(&OsValue::Data(raw)));
 }

@@ -59,7 +59,7 @@ impl RamFs {
                 fsid0: 0x0100_0001,
                 owner: 0,
                 flags: DARWIN_MNT_LOCAL | DARWIN_MNT_ROOTFS | DARWIN_MNT_JOURNALED,
-                vol_name: None,
+                vol_name: Some(apfs.vol_name.clone()),
                 vol_uuid: None,
             });
         } else {

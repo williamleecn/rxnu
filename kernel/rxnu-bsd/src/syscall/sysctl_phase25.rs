@@ -92,7 +92,13 @@ pub(super) fn map_wave13_sysctl_name_to_mib(name: &str) -> Option<&'static [i32]
 pub(super) fn try_evaluate_wave13_sysctl_mib(mib: &[i32]) -> Option<BsdResult<(Vec<u8>, bool)>> {
     let ncpus = (rxnu_hal::apic::online_cpu_count().max(1)) as i32;
     let res = match mib {
-        [7, 1, 0] => (b"RXNU Virtual x86_64 CPU\0".to_vec(), false),
+        [7, 1, 0] => {
+            let (brand, len) = rxnu_hal::arch::query_cpu_brand_string();
+            let mut out = Vec::with_capacity(len + 1);
+            out.extend_from_slice(&brand[..len]);
+            out.push(0);
+            (out, false)
+        }
         [7, 1, 1] => (b"GenuineIntel\0".to_vec(), false),
         [7, 1, 2] => (6i32.to_le_bytes().to_vec(), true),
         [7, 1, 3] => (158i32.to_le_bytes().to_vec(), true),

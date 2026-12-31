@@ -43,6 +43,27 @@ impl RamFs {
         disk1s1_lbas: u64,
         is_apfs_root: bool,
     ) {
+        self.provision_disk_devices_for_root_ex(
+            disk0s2_dev,
+            disk0s2_lbas,
+            disk1s1_dev,
+            disk1s1_lbas,
+            is_apfs_root,
+            false,
+        );
+    }
+
+    /// Extended root storage provisioner supporting dual-volume macOS Desktop APFS containers
+    /// (`/dev/[r]disk4`, System `/dev/[r]disk4s1`, and writable sibling Data `/dev/[r]disk4s2`).
+    pub fn provision_disk_devices_for_root_ex(
+        &self,
+        disk0s2_dev: Option<Arc<dyn BlockDevice>>,
+        disk0s2_lbas: u64,
+        disk1s1_dev: Option<Arc<dyn BlockDevice>>,
+        disk1s1_lbas: u64,
+        is_apfs_root: bool,
+        has_dual_apfs_data: bool,
+    ) {
         let part0_lbas = if is_apfs_root && disk0s2_lbas > 0 {
             disk0s2_lbas
         } else {
@@ -57,7 +78,11 @@ impl RamFs {
             0,
             part0_lbas,
             part0_type_guid,
-            "macOS Base System",
+            if has_dual_apfs_data {
+                "Macintosh HD"
+            } else {
+                "macOS Base System"
+            },
             disk0s2_dev.clone(),
             true,
         );
@@ -92,19 +117,23 @@ impl RamFs {
         });
         let apfs_4k_blocks = (part1_lbas / 8).max(1);
         let gpt_base = GPT_PAYLOAD_START_LBA * 512;
+        let boot_container_writable = is_apfs_root && has_dual_apfs_data;
 
-        let mut specs = Vec::with_capacity(9);
-        specs.push(DiskNodeSpec { bsd: "disk0", unit: 0, minor: 0, writable: false, is_virtual: false, block_size: GPT_SECTOR_SIZE, block_count: disk0_lbas, base_bytes: 0, backing: disk0_whole });
+        let mut specs = Vec::with_capacity(10);
+        specs.push(DiskNodeSpec { bsd: "disk0", unit: 0, minor: 0, writable: boot_container_writable, is_virtual: false, block_size: GPT_SECTOR_SIZE, block_count: disk0_lbas, base_bytes: 0, backing: disk0_whole });
         specs.push(DiskNodeSpec { bsd: "disk0s1", unit: 0, minor: 1, writable: false, is_virtual: false, block_size: GPT_SECTOR_SIZE, block_count: 30, base_bytes: 34 * 512, backing: disk0s1_back });
-        specs.push(DiskNodeSpec { bsd: "disk0s2", unit: 0, minor: 2, writable: false, is_virtual: false, block_size: GPT_SECTOR_SIZE, block_count: part0_lbas, base_bytes: gpt_base, backing: Arc::clone(&disk0s2_back) });
+        specs.push(DiskNodeSpec { bsd: "disk0s2", unit: 0, minor: 2, writable: boot_container_writable, is_virtual: false, block_size: GPT_SECTOR_SIZE, block_count: part0_lbas, base_bytes: gpt_base, backing: Arc::clone(&disk0s2_back) });
         specs.push(DiskNodeSpec { bsd: "disk1", unit: 1, minor: 16, writable: true, is_virtual: false, block_size: GPT_SECTOR_SIZE, block_count: disk1_lbas, base_bytes: 0, backing: disk1_whole });
         specs.push(DiskNodeSpec { bsd: "disk1s1", unit: 1, minor: 17, writable: true, is_virtual: false, block_size: GPT_SECTOR_SIZE, block_count: part1_lbas, base_bytes: gpt_base, backing: Arc::clone(&disk1s1_back) });
         specs.push(DiskNodeSpec { bsd: "disk3", unit: 3, minor: 48, writable: true, is_virtual: true, block_size: APFS_CONTAINER_BLOCK_SIZE, block_count: apfs_4k_blocks, base_bytes: 0, backing: Arc::clone(&disk1s1_back) });
         specs.push(DiskNodeSpec { bsd: "disk3s1", unit: 3, minor: 49, writable: true, is_virtual: true, block_size: APFS_CONTAINER_BLOCK_SIZE, block_count: apfs_4k_blocks, base_bytes: 0, backing: disk1s1_back });
         if is_apfs_root {
             let boot_apfs_4k_blocks = (part0_lbas / 8).max(1);
-            specs.push(DiskNodeSpec { bsd: "disk4", unit: 4, minor: 64, writable: false, is_virtual: true, block_size: APFS_CONTAINER_BLOCK_SIZE, block_count: boot_apfs_4k_blocks, base_bytes: 0, backing: Arc::clone(&disk0s2_back) });
-            specs.push(DiskNodeSpec { bsd: "disk4s1", unit: 4, minor: 65, writable: false, is_virtual: true, block_size: APFS_CONTAINER_BLOCK_SIZE, block_count: boot_apfs_4k_blocks, base_bytes: 0, backing: disk0s2_back });
+            specs.push(DiskNodeSpec { bsd: "disk4", unit: 4, minor: 64, writable: boot_container_writable, is_virtual: true, block_size: APFS_CONTAINER_BLOCK_SIZE, block_count: boot_apfs_4k_blocks, base_bytes: 0, backing: Arc::clone(&disk0s2_back) });
+            specs.push(DiskNodeSpec { bsd: "disk4s1", unit: 4, minor: 65, writable: false, is_virtual: true, block_size: APFS_CONTAINER_BLOCK_SIZE, block_count: boot_apfs_4k_blocks, base_bytes: 0, backing: Arc::clone(&disk0s2_back) });
+            if has_dual_apfs_data {
+                specs.push(DiskNodeSpec { bsd: "disk4s2", unit: 4, minor: 66, writable: true, is_virtual: true, block_size: APFS_CONTAINER_BLOCK_SIZE, block_count: boot_apfs_4k_blocks, base_bytes: 0, backing: disk0s2_back });
+            }
         }
         self.insert_disk_node_specs(&specs);
     }

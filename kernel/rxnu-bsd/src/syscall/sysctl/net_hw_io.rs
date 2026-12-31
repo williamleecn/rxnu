@@ -110,7 +110,13 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
             let v = i32::from(rxnu_hal::arch::query_cpu_simd_capabilities().has_bmi2);
             Ok((v.to_le_bytes().to_vec(), true))
         }
-        (6, 110) => Ok((b"RXNU Virtual x86_64 CPU\0".to_vec(), false)),
+        (6, 110) => {
+            let (brand, len) = rxnu_hal::arch::query_cpu_brand_string();
+            let mut out = Vec::with_capacity(len + 1);
+            out.extend_from_slice(&brand[..len]);
+            out.push(0);
+            Ok((out, false))
+        }
         (6, 111) => Ok((b"Mac\0".to_vec(), false)),
         (6, 112) => Ok((1_000_000_000u64.to_le_bytes().to_vec(), true)),
         (6, 113) => Ok((0u32.to_le_bytes().to_vec(), true)),
@@ -166,6 +172,13 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
             let v = i32::from(rxnu_hal::arch::query_cpu_simd_capabilities().has_erms);
             Ok((v.to_le_bytes().to_vec(), true))
         }
+        (6, 133) => {
+            let hz = rxnu_hal::time::tsc_freq_hz();
+            let eff_hz = if hz >= 100_000_000 { hz } else { 3_500_000_000 };
+            Ok((eff_hz.to_le_bytes().to_vec(), true))
+        }
+        (6, 134) => Ok((100_000_000u64.to_le_bytes().to_vec(), true)),
+        (6, 135) => Ok(((16u64 * 1024 * 1024).to_le_bytes().to_vec(), true)),
         (9, 1) if mib == [9, 1, 1, 8] => Ok((
             i32::from(crate::amfi::is_amfi_allow_any_signature())
                 .to_le_bytes()
@@ -221,19 +234,7 @@ pub(in crate::syscall) fn write_sysctl_output(
     };
 
     if oldp == 0 {
-        let reported = if is_numeric {
-            if let Some(cap) = caller_cap {
-                if cap == 4 || cap == 8 {
-                    cap
-                } else {
-                    val_bytes.len()
-                }
-            } else {
-                val_bytes.len()
-            }
-        } else {
-            val_bytes.len()
-        };
+        let reported = val_bytes.len();
         if oldlenp != 0 {
             vm.write_user_bytes(oldlenp, &(reported as u64).to_le_bytes())
                 .map_err(Errno::from_kern_return)?;
@@ -264,7 +265,7 @@ pub(in crate::syscall) fn write_sysctl_output(
             vm.write_user_bytes(oldp, &ext)
                 .map_err(Errno::from_kern_return)?;
             if oldlenp != 0 {
-                vm.write_user_bytes(oldlenp, &8u64.to_le_bytes())
+                vm.write_user_bytes(oldlenp, &4u64.to_le_bytes())
                     .map_err(Errno::from_kern_return)?;
             }
             return Ok(0);

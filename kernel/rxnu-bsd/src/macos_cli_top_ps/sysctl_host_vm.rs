@@ -135,7 +135,13 @@ pub fn encode_vm_swapusage_x86_64() -> [u8; SIZEOF_DARWIN_XSW_USAGE] {
 }
 #[inline]
 pub fn live_hw_memsize_bytes() -> u64 {
-    (rxnu_hal::mm::total_managed_frame_count() as u64).max(524_288) * 4096
+    let raw = (rxnu_hal::mm::total_managed_frame_count() as u64).max(524_288) * 4096;
+    const DIMM_STEP: u64 = 256 * 1024 * 1024;
+    if raw >= 2 * 1024 * 1024 * 1024 {
+        raw.div_ceil(DIMM_STEP) * DIMM_STEP
+    } else {
+        raw
+    }
 }
 pub fn encode_live_vm_statistics64_bytes() -> [u8; SIZEOF_VM_STATISTICS64] {
     let total_pages = (rxnu_hal::mm::total_managed_frame_count() as u64).max(524_288);

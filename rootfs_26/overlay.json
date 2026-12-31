@@ -263,6 +263,8 @@
         "com.apple.installd.plist",
         "com.apple.SCHelper.plist",
         "com.apple.bootinstalld.plist",
+        "com.apple.deleted_helper.plist",
+        "com.apple.preferences.timezone.admintool.plist",
         "ssh.plist"
       ],
       "/System/Library/LaunchAgents": [
@@ -288,7 +290,13 @@
         "com.apple.secinitd.plist",
         "com.apple.containermanagerd.plist",
         "com.apple.ContainerMigrationService.plist",
-        "com.apple.installd.user.plist"
+        "com.apple.installd.user.plist",
+        "com.apple.StorageManagement.Service.plist",
+        "com.apple.StorageManagementUIHelper.plist",
+        "com.apple.cache_delete.plist",
+        "com.apple.diskspaced.plist",
+        "com.apple.DiskArbitrationAgent.plist",
+        "com.apple.systemprofiler.plist"
       ]
     }
   },

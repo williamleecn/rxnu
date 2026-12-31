@@ -7,8 +7,9 @@
 #[path = "iopm_devicetree.rs"]
 mod iopm_devicetree;
 pub use iopm_devicetree::{
-    default_devicetree_options_props, lookup_devicetree_options_entry, normalize_dt_nvram_key,
-    prune_seeded_devicetree_options, IoPlatformExpertService,
+    default_devicetree_options_props, default_platform_serial_data,
+    lookup_devicetree_options_entry, normalize_dt_nvram_key, prune_seeded_devicetree_options,
+    IoPlatformExpertService, DEFAULT_PLATFORM_SERIAL, DEFAULT_PLATFORM_UUID,
 };
 pub(crate) use iopm_devicetree::seed_platform_devicetree_nodes;
 

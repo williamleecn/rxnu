@@ -486,6 +486,13 @@ impl rio_kit::ServiceInstance for crate::VirtioGpuController {
         "AppleVirtIOGPU"
     }
 
+    fn superclasses(&self) -> &'static [&'static str] {
+        // Conform to `IONDRVDevice` so macOS `SPDisplaysReporter` links `CGDisplayIOServicePort`
+        // (`AppleVirtIOFramebuffer@0`) via its parent (`AppleVirtIOGPUDriver`) into `spdisplays_ndrvs`
+        // and `About → Graphics` displays `RXNU VirtIO-GPU 2D 16 MB`.
+        &["IONDRVDevice", "IOService"]
+    }
+
     fn export_properties(&self, out: &mut rxnu_osserialize::PropMap) {
         use rxnu_osserialize::OsValue;
         let tel = self.telemetry();

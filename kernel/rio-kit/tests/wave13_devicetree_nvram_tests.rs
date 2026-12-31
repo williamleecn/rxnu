@@ -75,6 +75,16 @@ fn test_wave13_platform_expert_and_seeded_iodevicetree_nodes() {
         pe_props.get("board-id"),
         Some(&OsValue::Data(b"Mac-E1008331FDC96864\0".to_vec()))
     );
+    assert_eq!(
+        pe_props.get("IOPlatformSerialNumber"),
+        Some(&OsValue::string("C02RXNU0P7QM"))
+    );
+    let Some(OsValue::Data(sn_bytes)) = pe_props.get("serial-number") else {
+        panic!("expected 43-byte OSData serial-number property");
+    };
+    assert_eq!(sn_bytes.len(), 43);
+    assert_eq!(&sn_bytes[0..4], b"P7QM");
+    assert_eq!(&sn_bytes[13..25], b"C02RXNU0P7QM");
 
     let children = pe.children();
     let find_child = |name: &str| {
@@ -173,4 +183,29 @@ fn test_wave13_platform_expert_and_seeded_iodevicetree_nodes() {
     // 4. `/filesystems`
     let fs_node = find_child("filesystems");
     assert_eq!(fs_node.class_name(), "IORegistryEntry");
+
+    // 5. `/cpus/CP00@0` (`AppleSystemInfo::CopyCPUKind` reads 2-byte `cpu-type`)
+    let cpus_node = find_child("cpus");
+    let cpu0 = cpus_node
+        .children()
+        .into_iter()
+        .find(|c| c.name() == "CP00@0")
+        .expect("missing IODeviceTree:/cpus/CP00@0");
+    let cpu0_props = cpu0.snapshot_properties();
+    let Some(OsValue::Data(cpu_type)) = cpu0_props.get("cpu-type") else {
+        panic!("expected 2-byte OSData cpu-type on IODeviceTree:/cpus/CP00@0");
+    };
+    assert_eq!(cpu_type.len(), 2);
+    assert!(cpu_type.as_slice() == [0x02, 0x0F] || cpu_type.as_slice() == [0x01, 0x05]);
+
+    // 6. `IOService:/` root mirrors `IOPlatformSerialNumber` (`ASI_CopyIOPlatformSerialNumberString`)
+    let root_props = reg.root().snapshot_properties();
+    assert_eq!(
+        root_props.get("IOPlatformSerialNumber"),
+        Some(&OsValue::string("C02RXNU0P7QM"))
+    );
+    assert_eq!(
+        root_props.get("IOPlatformUUID"),
+        Some(&OsValue::string("00000000-0000-1000-8000-52584E553031"))
+    );
 }

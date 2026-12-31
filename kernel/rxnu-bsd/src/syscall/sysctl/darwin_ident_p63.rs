@@ -91,9 +91,9 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         "hw.pagesize_compat" => Some(&[6, 7]),
         "hw.pagesize" | "hw.pagesize32" | "vm.pagesize" => Some(&[6, 115]),
         "hw.tbfrequency" | "hw.tbfrequency_compat" | "machdep.tsc.frequency" => Some(&[6, 112]),
-        "hw.cpufrequency" | "hw.cpufrequency_max" | "hw.cpufrequency_min" | "hw.busfrequency" => {
-            Some(&[6, 112])
-        }
+        "hw.cpufrequency" | "hw.cpufrequency_max" | "hw.cpufrequency_min" => Some(&[6, 133]),
+        "hw.busfrequency" | "hw.busfrequency_max" | "hw.busfrequency_min" => Some(&[6, 134]),
+        "hw.l3cachesize" => Some(&[6, 135]),
         "hw.memsize" => Some(&[6, 24]),
         "hw.activecpu" | "hw.logicalcpu" | "hw.logicalcpu_max" | "hw.physicalcpu"
         | "hw.physicalcpu_max" => Some(&[6, 25]),

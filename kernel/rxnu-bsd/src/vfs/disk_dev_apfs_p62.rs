@@ -4,7 +4,7 @@
 
 use super::{
     attach_synthesized_apfs_container, attach_synthesized_boot_apfs_container, make_iomedia_entry,
-    new_storage_class_entry,
+    new_storage_class_entry, BootApfsDualDataSpec,
 };
 use crate::vfs::disk_consts::*;
 use alloc::{sync::Arc, vec::Vec};
@@ -133,6 +133,22 @@ pub fn register_iostorage_hierarchy_for_root(
     disk1s1_bytes: u64,
     is_apfs_root: bool,
 ) {
+    register_iostorage_hierarchy_for_root_ex(
+        registry,
+        disk0s2_bytes,
+        disk1s1_bytes,
+        is_apfs_root,
+        None,
+    );
+}
+
+pub fn register_iostorage_hierarchy_for_root_ex(
+    registry: &Arc<IoRegistry>,
+    disk0s2_bytes: u64,
+    disk1s1_bytes: u64,
+    is_apfs_root: bool,
+    dual_data: Option<&BootApfsDualDataSpec>,
+) {
     let mut mm = PropMap::new();
     mm.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
     let parent = registry
@@ -147,6 +163,7 @@ pub fn register_iostorage_hierarchy_for_root(
     };
     let p1_bytes = disk1s1_bytes.max(524_288);
     let p0_content = if is_apfs_root { UUID_STR_APFS } else { UUID_STR_HFS_PLUS };
+    let disk0_writable = is_apfs_root && dual_data.is_some();
 
     let disk0_parts = attach_single_disk_chain_with_bus(
         &parent,
@@ -158,7 +175,7 @@ pub fn register_iostorage_hierarchy_for_root(
         "disk0",
         0,
         0,
-        false,
+        disk0_writable,
         p0_bytes,
         "52584E55-D150-4000-8000-000000000000",
         &[
@@ -188,7 +205,7 @@ pub fn register_iostorage_hierarchy_for_root(
     );
     if is_apfs_root {
         if let Some(disk0s2_media) = disk0_parts.get(1) {
-            attach_synthesized_boot_apfs_container(disk0s2_media, p0_bytes);
+            attach_synthesized_boot_apfs_container(disk0s2_media, p0_bytes, dual_data);
         }
     }
 
