@@ -44,9 +44,27 @@ pub(crate) fn alloc_populated_phys_frame(init_bytes: &[u8]) -> Result<PhysFrame,
     Ok(frame)
 }
 
+/// Scales `IMMUTABLE_RO_HW_POOL` with physical RAM so the full macOS 26 split
+/// `dyld_shared_cache` + WebKit/AppKit/SwiftUI working set stays zero-`BTreeMap` `PTE_BORROWED_RO`
+/// on desktop RAM sizes (>= 2 GiB -> up to 1/4 of RAM, capped at 1.5 GiB / 393,216 frames)
+/// while preserving the 384 MiB cap on compact VMs / unit tests.
+#[inline]
+pub(crate) fn effective_immutable_ro_frame_limit() -> usize {
+    let managed = rxnu_hal::mm::total_managed_frame_count();
+    if managed >= 524_288 {
+        (managed / 4).max(MAX_IMMUTABLE_RO_CACHE_FRAMES).min(393_216)
+    } else {
+        MAX_IMMUTABLE_RO_CACHE_FRAMES
+    }
+}
+
 pub(crate) fn try_promote_hw_frame_to_immutable_pool(frame: PhysFrame) -> Result<u64, PhysFrame> {
+    let limit = effective_immutable_ro_frame_limit();
+    if (IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Relaxed) as usize) >= limit {
+        return Err(frame);
+    }
     let mut pool = IMMUTABLE_RO_HW_POOL.lock();
-    if (IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Relaxed) as usize) >= MAX_IMMUTABLE_RO_CACHE_FRAMES {
+    if (IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Relaxed) as usize) >= limit {
         return Err(frame);
     }
     let pa = frame.phys_addr();
@@ -55,9 +73,40 @@ pub(crate) fn try_promote_hw_frame_to_immutable_pool(frame: PhysFrame) -> Result
     Ok(pa)
 }
 
+/// Promotes a batch of immutable physical frames into `IMMUTABLE_RO_HW_POOL` under a single
+/// lock acquisition. Any frames that could not be promoted (pool full) remain `Some(frame)` in
+/// `frames` and have `0` written to `out_pas`.
+pub(crate) fn try_promote_hw_frames_batch(frames: &mut [Option<PhysFrame>], out_pas: &mut [u64]) {
+    let limit = effective_immutable_ro_frame_limit();
+    if (IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Relaxed) as usize) >= limit {
+        return;
+    }
+    let mut pool = IMMUTABLE_RO_HW_POOL.lock();
+    let mut cur = IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Relaxed) as usize;
+    let mut added = 0u64;
+    for (slot, pa_out) in frames.iter_mut().zip(out_pas.iter_mut()) {
+        if cur >= limit {
+            break;
+        }
+        if let Some(frame) = slot.take() {
+            *pa_out = frame.phys_addr();
+            pool.push(frame);
+            cur += 1;
+            added += 1;
+        }
+    }
+    if added > 0 {
+        IMMUTABLE_RO_TOTAL_FRAMES.fetch_add(added, Ordering::Release);
+    }
+}
+
 pub(crate) fn try_promote_sim_bytes_to_immutable_pool(bytes: &Arc<[u8; PAGE_SIZE]>) -> Option<u64> {
+    let limit = effective_immutable_ro_frame_limit();
+    if (IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Relaxed) as usize) >= limit {
+        return None;
+    }
     let mut pool = IMMUTABLE_RO_SIM_POOL.lock();
-    if (IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Relaxed) as usize) >= MAX_IMMUTABLE_RO_CACHE_FRAMES {
+    if (IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Relaxed) as usize) >= limit {
         return None;
     }
     let sim_pa = NEXT_IMMUTABLE_SIM_PA.fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);

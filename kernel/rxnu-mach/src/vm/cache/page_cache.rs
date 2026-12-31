@@ -28,18 +28,28 @@ pub(in crate::vm) struct CachedPageEntry {
     pub(in crate::vm) sim_ro_phys: u64,
     pub(in crate::vm) hw_frame: Option<Arc<SharedCowFrame>>,
     pub(in crate::vm) sim_bytes: Option<Arc<[u8; PAGE_SIZE]>>,
-    pub(in crate::vm) referenced: bool,
+    pub(in crate::vm) referenced: AtomicBool,
     pub(in crate::vm) pinned: bool,
     pub(in crate::vm) is_eof_page: bool,
+}
+
+impl CachedPageEntry {
+    #[inline]
+    pub(in crate::vm) fn mark_referenced(&self) {
+        if !self.referenced.load(Ordering::Relaxed) {
+            self.referenced.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 pub(in crate::vm) struct SharedFilePageCache {
     pub(in crate::vm) entries: BTreeMap<PageCacheKey, CachedPageEntry>,
     clock_ring: Vec<PageCacheKey>,
     clock_hand: usize,
-    hits: u64,
-    misses: u64,
 }
+
+static GLOBAL_PAGE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_PAGE_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
 impl SharedFilePageCache {
     const fn new() -> Self {
@@ -47,8 +57,6 @@ impl SharedFilePageCache {
             entries: BTreeMap::new(),
             clock_ring: Vec::new(),
             clock_hand: 0,
-            hits: 0,
-            misses: 0,
         }
     }
 
@@ -64,7 +72,10 @@ impl SharedFilePageCache {
             }
             let cand_key = self.clock_ring[self.clock_hand];
             let Some(ent) = self.entries.get_mut(&cand_key) else {
-                self.clock_ring.remove(self.clock_hand);
+                self.clock_ring.swap_remove(self.clock_hand);
+                if self.clock_hand >= self.clock_ring.len() {
+                    self.clock_hand = 0;
+                }
                 continue;
             };
             if ent.pinned || ent.cached_ro_phys != 0 || ent.sim_ro_phys != 0 {
@@ -82,13 +93,12 @@ impl SharedFilePageCache {
                     continue;
                 }
             }
-            if ent.referenced {
-                ent.referenced = false;
+            if ent.referenced.swap(false, Ordering::Relaxed) {
                 self.clock_hand = (self.clock_hand + 1) % self.clock_ring.len();
                 continue;
             }
             self.entries.remove(&cand_key);
-            self.clock_ring.remove(self.clock_hand);
+            self.clock_ring.swap_remove(self.clock_hand);
             if self.clock_hand >= self.clock_ring.len() {
                 self.clock_hand = 0;
             }
@@ -110,6 +120,30 @@ impl SharedFilePageCache {
         true
     }
 
+    pub(in crate::vm) fn lookup_hw_slot_ro(&self, key: &PageCacheKey) -> Option<CachedClusterSlot> {
+        let ent = self.entries.get(key)?;
+        let slot = if ent.cached_ro_phys != 0 {
+            CachedClusterSlot::BorrowedRo(ent.cached_ro_phys)
+        } else {
+            CachedClusterSlot::SharedHw(Arc::clone(ent.hw_frame.as_ref()?))
+        };
+        ent.mark_referenced();
+        GLOBAL_PAGE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        Some(slot)
+    }
+
+    pub(in crate::vm) fn lookup_sim_slot_ro(&self, key: &PageCacheKey) -> Option<CachedClusterSlot> {
+        let ent = self.entries.get(key)?;
+        let slot = if ent.sim_ro_phys != 0 {
+            CachedClusterSlot::BorrowedRo(ent.sim_ro_phys)
+        } else {
+            CachedClusterSlot::SharedSim(Arc::clone(ent.sim_bytes.as_ref()?))
+        };
+        ent.mark_referenced();
+        GLOBAL_PAGE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        Some(slot)
+    }
+
     pub(in crate::vm) fn lookup_hw_slot(&mut self, key: &PageCacheKey, pin: bool) -> Option<CachedClusterSlot> {
         let ent = self.entries.get_mut(key)?;
         let slot = if ent.cached_ro_phys != 0 {
@@ -117,9 +151,9 @@ impl SharedFilePageCache {
         } else {
             CachedClusterSlot::SharedHw(Arc::clone(ent.hw_frame.as_ref()?))
         };
-        ent.referenced = true;
+        ent.mark_referenced();
         ent.pinned |= pin;
-        self.hits += 1;
+        GLOBAL_PAGE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         Some(slot)
     }
 
@@ -130,9 +164,9 @@ impl SharedFilePageCache {
         } else {
             CachedClusterSlot::SharedSim(Arc::clone(ent.sim_bytes.as_ref()?))
         };
-        ent.referenced = true;
+        ent.mark_referenced();
         ent.pinned |= pin;
-        self.hits += 1;
+        GLOBAL_PAGE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         Some(slot)
     }
 
@@ -148,7 +182,7 @@ impl SharedFilePageCache {
             dealloc_frame(frame);
             return ex;
         }
-        self.misses += 1;
+        GLOBAL_PAGE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
         if !self.ensure_room_for_new_key(&key) {
             return CachedClusterSlot::SharedHw(SharedCowFrame::from_owned_frame(frame));
         }
@@ -158,11 +192,11 @@ impl SharedFilePageCache {
             sim_ro_phys: 0,
             hw_frame: None,
             sim_bytes: None,
-            referenced: true,
+            referenced: AtomicBool::new(true),
             pinned: pin,
             is_eof_page: is_eof,
         });
-        ent.referenced = true;
+        ent.mark_referenced();
         ent.pinned |= pin;
         ent.is_eof_page |= is_eof;
         if is_new {
@@ -186,6 +220,66 @@ impl SharedFilePageCache {
         CachedClusterSlot::SharedHw(scf)
     }
 
+    pub(in crate::vm) fn insert_hw_cluster_batch(
+        &mut self,
+        is_immut: bool,
+        items: Vec<(PageCacheKey, PhysFrame, bool, usize)>,
+        slots: &mut [Option<CachedClusterSlot>; FAULT_READAHEAD_CLUSTER_PAGES],
+    ) {
+        let mut to_insert: Vec<(PageCacheKey, bool, usize)> = Vec::with_capacity(items.len());
+        let mut frames: Vec<Option<PhysFrame>> = Vec::with_capacity(items.len());
+        for (key, frame, is_eof, slot_idx) in items {
+            if let Some(ex) = self.lookup_hw_slot(&key, false) {
+                dealloc_frame(frame);
+                slots[slot_idx] = Some(ex);
+                continue;
+            }
+            GLOBAL_PAGE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+            if !self.ensure_room_for_new_key(&key) {
+                slots[slot_idx] =
+                    Some(CachedClusterSlot::SharedHw(SharedCowFrame::from_owned_frame(frame)));
+                continue;
+            }
+            to_insert.push((key, is_eof, slot_idx));
+            frames.push(Some(frame));
+        }
+        if to_insert.is_empty() {
+            return;
+        }
+        let mut promoted_pas = vec![0u64; frames.len()];
+        if is_immut {
+            try_promote_hw_frames_batch(&mut frames, &mut promoted_pas);
+        }
+        for ((key, is_eof, slot_idx), (frame_opt, pa)) in to_insert
+            .into_iter()
+            .zip(frames.into_iter().zip(promoted_pas.into_iter()))
+        {
+            let is_new = !self.entries.contains_key(&key);
+            let ent = self.entries.entry(key).or_insert(CachedPageEntry {
+                cached_ro_phys: 0,
+                sim_ro_phys: 0,
+                hw_frame: None,
+                sim_bytes: None,
+                referenced: AtomicBool::new(true),
+                pinned: false,
+                is_eof_page: is_eof,
+            });
+            ent.mark_referenced();
+            ent.is_eof_page |= is_eof;
+            if is_new {
+                self.clock_ring.push(key);
+            }
+            if pa != 0 {
+                ent.cached_ro_phys = pa;
+                slots[slot_idx] = Some(CachedClusterSlot::BorrowedRo(pa));
+            } else if let Some(frame) = frame_opt {
+                let scf = SharedCowFrame::from_owned_frame(frame);
+                ent.hw_frame = Some(Arc::clone(&scf));
+                slots[slot_idx] = Some(CachedClusterSlot::SharedHw(scf));
+            }
+        }
+    }
+
     pub(in crate::vm) fn insert_or_get_sim_slot(
         &mut self,
         key: PageCacheKey,
@@ -197,7 +291,7 @@ impl SharedFilePageCache {
         if let Some(ex) = self.lookup_sim_slot(&key, pin) {
             return ex;
         }
-        self.misses += 1;
+        GLOBAL_PAGE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
         if !self.ensure_room_for_new_key(&key) {
             return CachedClusterSlot::SharedSim(Arc::clone(new_bytes));
         }
@@ -207,12 +301,12 @@ impl SharedFilePageCache {
             sim_ro_phys: 0,
             hw_frame: None,
             sim_bytes: None,
-            referenced: true,
+            referenced: AtomicBool::new(true),
             pinned: pin,
             is_eof_page: is_eof,
         });
         ent.sim_bytes = Some(Arc::clone(new_bytes));
-        ent.referenced = true;
+        ent.mark_referenced();
         ent.pinned |= pin;
         ent.is_eof_page |= is_eof;
         if is_new {
@@ -228,8 +322,8 @@ impl SharedFilePageCache {
     }
 }
 
-pub(in crate::vm) static GLOBAL_FILE_PAGE_CACHE: IrqSpinLock<SharedFilePageCache> =
-    IrqSpinLock::new(SharedFilePageCache::new());
+pub(in crate::vm) static GLOBAL_FILE_PAGE_CACHE: IrqRwLock<SharedFilePageCache> =
+    IrqRwLock::new(SharedFilePageCache::new());
 
 static GLOBAL_VM_DEMAND_FAULTS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_VM_COW_FAULTS: AtomicU64 = AtomicU64::new(0);
@@ -259,15 +353,19 @@ pub fn global_vm_fault_stats() -> (u64, u64, u64) {
 }
 
 pub fn global_page_cache_stats() -> (usize, u64, u64) {
-    let g = GLOBAL_FILE_PAGE_CACHE.lock();
-    (g.entries.len(), g.hits, g.misses)
+    let len = GLOBAL_FILE_PAGE_CACHE.read().entries.len();
+    (
+        len,
+        GLOBAL_PAGE_CACHE_HITS.load(Ordering::Relaxed),
+        GLOBAL_PAGE_CACHE_MISSES.load(Ordering::Relaxed),
+    )
 }
 
 pub fn invalidate_global_page_cache_file(cache_id: u64) {
     if cache_id == 0 {
         return;
     }
-    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
+    let mut g = GLOBAL_FILE_PAGE_CACHE.write();
     let keys: Vec<PageCacheKey> = g
         .entries
         .range((cache_id, 0, 0)..=(cache_id, u64::MAX, u16::MAX))
@@ -305,7 +403,7 @@ pub(crate) fn reclaim_idle_page_cache_frames(max_reclaim: usize) -> usize {
     if max_reclaim == 0 {
         return 0;
     }
-    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
+    let mut g = GLOBAL_FILE_PAGE_CACHE.write();
     let mut reclaimed = 0usize;
     while reclaimed < max_reclaim {
         if !g.evict_one_clock_lru(true) {
@@ -317,7 +415,7 @@ pub(crate) fn reclaim_idle_page_cache_frames(max_reclaim: usize) -> usize {
 }
 
 pub fn trim_global_page_cache_to(target_max: usize) -> usize {
-    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
+    let mut g = GLOBAL_FILE_PAGE_CACHE.write();
     let mut evicted = 0usize;
     while g.entries.len() > target_max {
         if !g.evict_one_clock_lru(true) && !g.evict_one_clock_lru(false) {
@@ -332,7 +430,7 @@ pub fn is_global_page_cached(cache_id: u64, file_page_offset: u64) -> (bool, boo
     if cache_id == 0 || (file_page_offset & 0xFFF) != 0 {
         return (false, false);
     }
-    let g = GLOBAL_FILE_PAGE_CACHE.lock();
+    let g = GLOBAL_FILE_PAGE_CACHE.read();
     if let Some((_, ent)) = g
         .entries
         .range((cache_id, file_page_offset, 0)..=(cache_id, file_page_offset, PAGE_SIZE as u16))
@@ -354,10 +452,10 @@ pub fn read_cached_hw_page_slice(
         return None;
     }
     let (pa_opt, sim_opt, valid_len, is_eof) = {
-        let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
+        let g = GLOBAL_FILE_PAGE_CACHE.read();
         let (&(_, _, valid_u16), ent) = g
             .entries
-            .range_mut((cache_id, file_page_offset, 0)..=(cache_id, file_page_offset, PAGE_SIZE as u16))
+            .range((cache_id, file_page_offset, 0)..=(cache_id, file_page_offset, PAGE_SIZE as u16))
             .next_back()?;
         let pa = if ent.cached_ro_phys != 0 {
             Some(ent.cached_ro_phys)
@@ -369,7 +467,7 @@ pub fn read_cached_hw_page_slice(
             return None;
         }
         let eof = ent.is_eof_page;
-        ent.referenced = true;
+        ent.mark_referenced();
         (pa, sim, valid_u16 as usize, eof)
     };
     if valid_len < PAGE_SIZE && !is_eof && in_page_off.saturating_add(dst.len()) > valid_len {

@@ -139,11 +139,20 @@ impl TaskVmSpace {
         file_offset: u64,
         clamped_valid: u64,
     ) {
+        // On desktop RAM (>= 2 GiB), cap non-executable data/asset eager prefaults at 64 pages
+        // (256 KiB) so large `.car` / RO data mappings avoid installing millions of untouched PTEs,
+        // while keeping full 256-page (1 MiB) eager prefaulting for executable code segments.
+        let max_eager = if rxnu_hal::mm::total_managed_frame_count() >= 524_288 && !prot.executable
+        {
+            64
+        } else {
+            MAX_EAGER_PREFAULT_CACHED_PAGES
+        };
         let cached = collect_cached_slots_for_mmap(
             cid,
             file_offset,
             clamped_valid,
-            MAX_EAGER_PREFAULT_CACHED_PAGES,
+            max_eager,
             self.uses_hardware_pmap(),
         );
         if cached.is_empty() {
@@ -158,9 +167,180 @@ impl TaskVmSpace {
             cache::record_eager_mmap_prefault(installed);
         }
     }
+}
 
+/// Cold `LazyFile` cluster-read work item prepared under `TaskVmSpace` lock so NVMe/APFS disk I/O,
+/// `decmpfs` decompression, batch physical frame allocation, and page-cache commits can all execute
+/// completely OUTSIDE `task.vm.lock()` (matching XNU `osfmk/vm/vm_fault.c` unlock-for-I/O).
+pub(in crate::vm) struct PreparedLazyFileCluster {
+    pub(in crate::vm) fault_page_va: u64,
+    pub(in crate::vm) vma_start: u64,
+    pub(in crate::vm) vma_prot: VmProt,
+    pub(in crate::vm) source: Arc<dyn FilePageSource>,
+    pub(in crate::vm) file_offset: u64,
+    pub(in crate::vm) base_rel: u64,
+    pub(in crate::vm) valid_bytes: u64,
+    pub(in crate::vm) cluster_count: usize,
+    pub(in crate::vm) is_hw: bool,
+    pub(in crate::vm) slots: [Option<CachedClusterSlot>; FAULT_READAHEAD_CLUSTER_PAGES],
+    pub(in crate::vm) first_miss: usize,
+    pub(in crate::vm) last_miss: usize,
+}
+
+fn copy_slice_to_hw_frame(frame: &PhysFrame, slice: &[u8]) -> Result<(), KernReturn> {
+    if slice.is_empty() {
+        return Ok(());
+    }
+    let pa = frame.phys_addr();
+    if rxnu_hal::mm::copy_to_phys(pa, slice).is_err()
+        && KERNEL_PMAP
+            .copy_to_mapped_vaddr(rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE + pa, slice)
+            .is_err()
+    {
+        return Err(KernReturn::Failure);
+    }
+    Ok(())
+}
+
+/// Populates all cache-miss slots of a prepared `LazyFile` cluster completely outside `task.vm.lock()`,
+/// using one `alloc_frames_batch` acquisition and one batched `GLOBAL_FILE_PAGE_CACHE` + `IMMUTABLE_RO_HW_POOL` commit.
+pub(in crate::vm) fn populate_lazy_file_cluster_unlocked(
+    prep: &mut PreparedLazyFileCluster,
+) -> Result<(), KernReturn> {
+    let f_miss = prep.first_miss;
+    let mut last_miss = prep.last_miss;
+    let base_file_off = prep.file_offset + prep.base_rel;
+    let rem_valid = prep.valid_bytes - prep.base_rel;
+    let file_len = prep.source.file_len();
+    let cid = prep.source.cache_id();
+    let is_immut = prep.source.is_immutable_backing();
+
+    let read_start_off = base_file_off + (f_miss as u64) * (PAGE_SIZE as u64);
+    let last_rel = prep.base_rel + (last_miss as u64) * (PAGE_SIZE as u64);
+    let last_valid = ((prep.valid_bytes - last_rel) as usize).min(PAGE_SIZE);
+    let total_read_len = (last_miss - f_miss) * PAGE_SIZE + last_valid;
+
+    let mut cluster_buf = vec![0u8; total_read_len];
+    let bytes_read = match prep.source.read_at(read_start_off, &mut cluster_buf) {
+        Ok(n) => n,
+        Err(_) if f_miss == 0 && last_miss > 0 => {
+            let p0_valid = (rem_valid as usize).min(PAGE_SIZE);
+            let n0 = prep.source.read_at(base_file_off, &mut cluster_buf[..p0_valid])?;
+            prep.cluster_count = 1;
+            last_miss = 0;
+            n0
+        }
+        Err(_) if f_miss > 0 => {
+            prep.cluster_count = f_miss;
+            0
+        }
+        Err(e) => return Err(e),
+    };
+
+    if f_miss >= prep.cluster_count {
+        return Ok(());
+    }
+    let end_i = last_miss.min(prep.cluster_count - 1);
+    let miss_count = (f_miss..=end_i)
+        .filter(|&i| prep.slots[i].is_none())
+        .count();
+
+    let mut prealloc_frames: Vec<PhysFrame> = Vec::new();
+    if prep.is_hw && miss_count > 0 {
+        prealloc_frames.reserve(miss_count);
+        if alloc_frames_batch(miss_count, &mut prealloc_frames).is_err() {
+            prealloc_frames.clear();
+        }
+    }
+    let mut newly_populated: Vec<(PageCacheKey, PopulatedClusterInput, bool, usize)> =
+        Vec::with_capacity(miss_count);
+
+    for i in f_miss..=end_i {
+        if prep.slots[i].is_some() {
+            continue;
+        }
+        let page_rel = prep.base_rel + (i as u64) * (PAGE_SIZE as u64);
+        let valid_in_page = ((prep.valid_bytes - page_rel) as usize).min(PAGE_SIZE);
+        let page_file_off = base_file_off + (i as u64) * (PAGE_SIZE as u64);
+        let buf_off = (i - f_miss) * PAGE_SIZE;
+        let avail = bytes_read.saturating_sub(buf_off).min(valid_in_page);
+        if avail < valid_in_page && page_file_off.saturating_add(avail as u64) < file_len {
+            if i == 0 {
+                dealloc_frames_batch(&mut prealloc_frames);
+                return Err(KernReturn::Failure);
+            }
+            prep.cluster_count = i;
+            break;
+        }
+        let slice = &cluster_buf[buf_off..buf_off + avail];
+        let is_eof = page_file_off.saturating_add(valid_in_page as u64) >= file_len;
+
+        if prep.is_hw {
+            let frame = match prealloc_frames.pop() {
+                Some(f) => {
+                    if let Err(e) = copy_slice_to_hw_frame(&f, slice) {
+                        dealloc_frame(f);
+                        if i == 0 {
+                            dealloc_frames_batch(&mut prealloc_frames);
+                            return Err(e);
+                        }
+                        prep.cluster_count = i;
+                        break;
+                    }
+                    f
+                }
+                None => match alloc_populated_phys_frame(slice) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        if i == 0 {
+                            dealloc_frames_batch(&mut prealloc_frames);
+                            return Err(e);
+                        }
+                        prep.cluster_count = i;
+                        break;
+                    }
+                },
+            };
+            if cid != 0 {
+                newly_populated.push((
+                    (cid, page_file_off, valid_in_page as u16),
+                    PopulatedClusterInput::Hw(frame),
+                    is_eof,
+                    i,
+                ));
+            } else {
+                prep.slots[i] = Some(CachedClusterSlot::SharedHw(
+                    SharedCowFrame::from_owned_frame(frame),
+                ));
+            }
+        } else {
+            let mut page_buf = [0u8; PAGE_SIZE];
+            page_buf[..avail].copy_from_slice(slice);
+            let arc_bytes = Arc::new(page_buf);
+            if cid != 0 {
+                newly_populated.push((
+                    (cid, page_file_off, valid_in_page as u16),
+                    PopulatedClusterInput::Sim(arc_bytes),
+                    is_eof,
+                    i,
+                ));
+            } else {
+                prep.slots[i] = Some(CachedClusterSlot::SharedSim(arc_bytes));
+            }
+        }
+    }
+    if !prealloc_frames.is_empty() {
+        dealloc_frames_batch(&mut prealloc_frames);
+    }
+    if !newly_populated.is_empty() {
+        insert_populated_cluster(is_immut, newly_populated, &mut prep.slots);
+    }
+    Ok(())
+}
+
+impl TaskVmSpace {
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::vm) fn fault_lazy_file_read_cluster(
+    pub(in crate::vm) fn prepare_or_finish_lazy_file_read_cluster(
         &mut self,
         fault_page_va: u64,
         vma_start: u64,
@@ -170,12 +350,12 @@ impl TaskVmSpace {
         source: Arc<dyn FilePageSource>,
         file_offset: u64,
         valid_bytes: u64,
-    ) -> Result<(), KernReturn> {
+    ) -> Result<Option<PreparedLazyFileCluster>, KernReturn> {
         let base_rel = fault_page_va - vma_start;
         if base_rel >= valid_bytes {
             let _ =
                 self.ensure_page_resident_with_prot(fault_page_va, vma_prot, vma_is_jit, false)?;
-            return Ok(());
+            return Ok(None);
         }
 
         let max_window = if self.eager_cached_prefault {
@@ -196,7 +376,7 @@ impl TaskVmSpace {
         let max_cand = max_window.min(vma_rem_pages).min(valid_rem_pages);
         let mut prefix_pages = self.pmap_mode.unmapped_prefix_len(fault_page_va, max_cand);
         if prefix_pages == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if prefix_pages > 1 {
             let next_va = fault_page_va + (PAGE_SIZE as u64);
@@ -205,12 +385,10 @@ impl TaskVmSpace {
                 prefix_pages = ((first_res_va - fault_page_va) / (PAGE_SIZE as u64)) as usize;
             }
         }
-        let mut cluster_count = prefix_pages;
+        let cluster_count = prefix_pages;
 
         let is_hw = self.uses_hardware_pmap();
-        let is_immut = source.is_immutable_backing();
         let cid = source.cache_id();
-        let file_len = source.file_len();
         let base_file_off = file_offset + base_rel;
         let rem_valid = valid_bytes - base_rel;
 
@@ -228,96 +406,33 @@ impl TaskVmSpace {
         }
 
         if let Some(f_miss) = first_miss {
-            let read_start_off = base_file_off + (f_miss as u64) * (PAGE_SIZE as u64);
-            let last_rel = base_rel + (last_miss as u64) * (PAGE_SIZE as u64);
-            let last_valid = ((valid_bytes - last_rel) as usize).min(PAGE_SIZE);
-            let total_read_len = (last_miss - f_miss) * PAGE_SIZE + last_valid;
-
-            let mut cluster_buf = vec![0u8; total_read_len];
-            let bytes_read = match source.read_at(read_start_off, &mut cluster_buf) {
-                Ok(n) => n,
-                Err(_) if f_miss == 0 && last_miss > 0 => {
-                    let p0_valid = (rem_valid as usize).min(PAGE_SIZE);
-                    let n0 = source.read_at(base_file_off, &mut cluster_buf[..p0_valid])?;
-                    cluster_count = 1;
-                    last_miss = 0;
-                    n0
-                }
-                Err(_) if f_miss > 0 => {
-                    cluster_count = f_miss;
-                    0
-                }
-                Err(e) => return Err(e),
-            };
-
-            if f_miss < cluster_count {
-                let mut newly_populated: Vec<(PageCacheKey, PopulatedClusterInput, bool, usize)> =
-                    Vec::new();
-                for i in f_miss..=last_miss.min(cluster_count - 1) {
-                    if slots[i].is_some() {
-                        continue;
-                    }
-                    let page_rel = base_rel + (i as u64) * (PAGE_SIZE as u64);
-                    let valid_in_page = ((valid_bytes - page_rel) as usize).min(PAGE_SIZE);
-                    let page_file_off = base_file_off + (i as u64) * (PAGE_SIZE as u64);
-                    let buf_off = (i - f_miss) * PAGE_SIZE;
-                    let avail = bytes_read.saturating_sub(buf_off).min(valid_in_page);
-                    if avail < valid_in_page && page_file_off.saturating_add(avail as u64) < file_len
-                    {
-                        if i == 0 {
-                            return Err(KernReturn::Failure);
-                        }
-                        cluster_count = i;
-                        break;
-                    }
-                    let slice = &cluster_buf[buf_off..buf_off + avail];
-                    let is_eof = page_file_off.saturating_add(valid_in_page as u64) >= file_len;
-
-                    if is_hw {
-                        let frame = match alloc_populated_phys_frame(slice) {
-                            Ok(f) => f,
-                            Err(e) => {
-                                if i == 0 {
-                                    return Err(e);
-                                }
-                                cluster_count = i;
-                                break;
-                            }
-                        };
-                        if cid != 0 {
-                            newly_populated.push((
-                                (cid, page_file_off, valid_in_page as u16),
-                                PopulatedClusterInput::Hw(frame),
-                                is_eof,
-                                i,
-                            ));
-                        } else {
-                            slots[i] = Some(CachedClusterSlot::SharedHw(
-                                SharedCowFrame::from_owned_frame(frame),
-                            ));
-                        }
-                    } else {
-                        let mut page_buf = [0u8; PAGE_SIZE];
-                        page_buf[..avail].copy_from_slice(slice);
-                        let arc_bytes = Arc::new(page_buf);
-                        if cid != 0 {
-                            newly_populated.push((
-                                (cid, page_file_off, valid_in_page as u16),
-                                PopulatedClusterInput::Sim(arc_bytes),
-                                is_eof,
-                                i,
-                            ));
-                        } else {
-                            slots[i] = Some(CachedClusterSlot::SharedSim(arc_bytes));
-                        }
-                    }
-                }
-                if !newly_populated.is_empty() {
-                    insert_populated_cluster(is_immut, newly_populated, &mut slots);
-                }
-            }
+            return Ok(Some(PreparedLazyFileCluster {
+                fault_page_va,
+                vma_start,
+                vma_prot,
+                source,
+                file_offset,
+                base_rel,
+                valid_bytes,
+                cluster_count,
+                is_hw,
+                slots,
+                first_miss: f_miss,
+                last_miss,
+            }));
         }
 
+        self.commit_prepared_lazy_file_cluster(fault_page_va, vma_prot, cluster_count, &mut slots)?;
+        Ok(None)
+    }
+
+    pub(in crate::vm) fn commit_prepared_lazy_file_cluster(
+        &mut self,
+        fault_page_va: u64,
+        vma_prot: VmProt,
+        cluster_count: usize,
+        slots: &mut [Option<CachedClusterSlot>; FAULT_READAHEAD_CLUSTER_PAGES],
+    ) -> Result<(), KernReturn> {
         let mut ready_vas = [0u64; FAULT_READAHEAD_CLUSTER_PAGES];
         let mut ready_len = 0usize;
         for i in 0..cluster_count {
@@ -339,6 +454,39 @@ impl TaskVmSpace {
         )?;
         self.inc_file_fault();
         self.inc_demand_fault();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::vm) fn fault_lazy_file_read_cluster(
+        &mut self,
+        fault_page_va: u64,
+        vma_start: u64,
+        vma_size: usize,
+        vma_prot: VmProt,
+        vma_is_jit: bool,
+        source: Arc<dyn FilePageSource>,
+        file_offset: u64,
+        valid_bytes: u64,
+    ) -> Result<(), KernReturn> {
+        if let Some(mut prep) = self.prepare_or_finish_lazy_file_read_cluster(
+            fault_page_va,
+            vma_start,
+            vma_size,
+            vma_prot,
+            vma_is_jit,
+            source,
+            file_offset,
+            valid_bytes,
+        )? {
+            populate_lazy_file_cluster_unlocked(&mut prep)?;
+            self.commit_prepared_lazy_file_cluster(
+                prep.fault_page_va,
+                prep.vma_prot,
+                prep.cluster_count,
+                &mut prep.slots,
+            )?;
+        }
         Ok(())
     }
 }

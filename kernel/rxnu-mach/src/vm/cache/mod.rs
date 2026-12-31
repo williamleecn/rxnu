@@ -12,7 +12,7 @@ mod page_cache;
 
 mod shared_frame_p65;
 pub use self::shared_frame_p65::SharedCowFrame;
-pub(crate) use self::shared_frame_p65::{alloc_frame_with_reclaim, alloc_populated_phys_frame, clone_immutable_sim_frame_box, copy_from_immutable_sim_frame, try_promote_hw_frame_to_immutable_pool, try_promote_sim_bytes_to_immutable_pool};
+pub(crate) use self::shared_frame_p65::{alloc_frame_with_reclaim, alloc_populated_phys_frame, clone_immutable_sim_frame_box, copy_from_immutable_sim_frame, try_promote_hw_frame_to_immutable_pool, try_promote_hw_frames_batch, try_promote_sim_bytes_to_immutable_pool};
 pub(in crate::vm) use self::page_cache::{
     CachedClusterSlot, CachedPageEntry, PageCacheKey, PopulatedClusterInput,
     GLOBAL_FILE_PAGE_CACHE,

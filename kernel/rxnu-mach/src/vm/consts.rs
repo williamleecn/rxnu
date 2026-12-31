@@ -10,7 +10,8 @@ pub const MAX_GLOBAL_PAGE_CACHE_FRAMES: usize = 114_688;
 /// (`98,304` pages = `384 MiB`) for zero-`BTreeMap` cross-process `PTE_BORROWED_RO` sharing.
 pub const MAX_IMMUTABLE_RO_CACHE_FRAMES: usize = 98_304;
 
-/// Maximum already-cached 4 KiB pages installed eagerly into `TaskVmSpace` during a single `mmap` (`1 MiB`).
+/// Base maximum already-cached 4 KiB pages installed eagerly into `TaskVmSpace` during a single
+/// `mmap` (`1 MiB`); desktop RAM configurations (>= 2 GiB) dynamically scale up to `1_024` (`4 MiB`).
 pub const MAX_EAGER_PREFAULT_CACHED_PAGES: usize = 256;
 
 /// Clustered `#PF` demand-paging read-ahead window (`32` pages = `128 KiB`) for `VmaSource::LazyFile`.

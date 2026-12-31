@@ -12,6 +12,7 @@ use super::*;
 mod shared_entry;
 pub use shared_entry::*;
 mod fault_runs;
+pub(in crate::vm) use fault_runs::populate_lazy_file_cluster_unlocked;
 
 /// Return tuple for `TaskVmSpace::export_or_pin_shared_range`.
 pub type PinnedSharedRange = (
@@ -22,7 +23,7 @@ pub type PinnedSharedRange = (
 );
 
 #[inline]
-fn extract_entry_slot(ent: &mut CachedPageEntry, use_hw: bool) -> Option<CachedClusterSlot> {
+fn extract_entry_slot(ent: &CachedPageEntry, use_hw: bool) -> Option<CachedClusterSlot> {
     let slot = if use_hw {
         if ent.cached_ro_phys != 0 {
             Some(CachedClusterSlot::BorrowedRo(ent.cached_ro_phys))
@@ -34,7 +35,7 @@ fn extract_entry_slot(ent: &mut CachedPageEntry, use_hw: bool) -> Option<CachedC
     } else {
         ent.sim_bytes.as_ref().map(|b| CachedClusterSlot::SharedSim(Arc::clone(b)))
     }?;
-    ent.referenced = true;
+    ent.mark_referenced();
     Some(slot)
 }
 
@@ -55,13 +56,13 @@ fn visit_cached_page_range<F>(
     if span_pages == 0 {
         return;
     }
-    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
+    let g = GLOBAL_FILE_PAGE_CACHE.read();
     if span_pages == 1 {
         let key = (cid, start_off, (rem_valid as usize).min(PAGE_SIZE) as u16);
         let slot = if use_hw {
-            g.lookup_hw_slot(&key, false)
+            g.lookup_hw_slot_ro(&key)
         } else {
-            g.lookup_sim_slot(&key, false)
+            g.lookup_sim_slot_ro(&key)
         };
         if let Some(s) = slot {
             on_hit(0, 0, s);
@@ -73,7 +74,7 @@ fn visit_cached_page_range<F>(
     };
     for (&(_, k_off, k_valid), ent) in g
         .entries
-        .range_mut((cid, start_off, 0)..=(cid, end_off, PAGE_SIZE as u16))
+        .range((cid, start_off, 0)..=(cid, end_off, PAGE_SIZE as u16))
     {
         let rel = k_off - start_off;
         if (rel & 0xFFF) != 0 || rel >= rem_valid {
@@ -160,17 +161,20 @@ pub(in crate::vm) fn insert_populated_cluster(
     newly_populated: Vec<(PageCacheKey, PopulatedClusterInput, bool, usize)>,
     slots: &mut [Option<CachedClusterSlot>; FAULT_READAHEAD_CLUSTER_PAGES],
 ) {
-    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
+    let mut hw_batch: Vec<(PageCacheKey, PhysFrame, bool, usize)> = Vec::new();
+    let mut sim_batch: Vec<(PageCacheKey, Arc<[u8; PAGE_SIZE]>, bool, usize)> = Vec::new();
     for (key, input, is_eof, slot_idx) in newly_populated {
-        let resolved = match input {
-            PopulatedClusterInput::Hw(frame) => {
-                g.insert_or_get_hw_slot(key, frame, false, is_eof, is_immut)
-            }
-            PopulatedClusterInput::Sim(ref bytes) => {
-                g.insert_or_get_sim_slot(key, bytes, false, is_eof, is_immut)
-            }
-        };
-        slots[slot_idx] = Some(resolved);
+        match input {
+            PopulatedClusterInput::Hw(frame) => hw_batch.push((key, frame, is_eof, slot_idx)),
+            PopulatedClusterInput::Sim(bytes) => sim_batch.push((key, bytes, is_eof, slot_idx)),
+        }
+    }
+    let mut g = GLOBAL_FILE_PAGE_CACHE.write();
+    if !hw_batch.is_empty() {
+        g.insert_hw_cluster_batch(is_immut, hw_batch, slots);
+    }
+    for (key, bytes, is_eof, slot_idx) in sim_batch {
+        slots[slot_idx] = Some(g.insert_or_get_sim_slot(key, &bytes, false, is_eof, is_immut));
     }
 }
 
@@ -195,7 +199,11 @@ fn fetch_or_populate_hw_slot_inner(
     let cid = source.cache_id();
     let key = (cid, file_page_offset, valid_bytes as u16);
     if cid != 0 {
-        if let Some(s) = GLOBAL_FILE_PAGE_CACHE.lock().lookup_hw_slot(&key, pin) {
+        if !pin {
+            if let Some(s) = GLOBAL_FILE_PAGE_CACHE.read().lookup_hw_slot_ro(&key) {
+                return Ok(s);
+            }
+        } else if let Some(s) = GLOBAL_FILE_PAGE_CACHE.write().lookup_hw_slot(&key, true) {
             return Ok(s);
         }
     }
@@ -211,7 +219,7 @@ fn fetch_or_populate_hw_slot_inner(
     if cid != 0 {
         let is_immut = source.is_immutable_backing();
         return Ok(GLOBAL_FILE_PAGE_CACHE
-            .lock()
+            .write()
             .insert_or_get_hw_slot(key, frame, pin, is_eof, is_immut));
     }
     Ok(CachedClusterSlot::SharedHw(SharedCowFrame::from_owned_frame(frame)))
@@ -226,7 +234,7 @@ pub(crate) fn fetch_or_populate_sim_page_cache(
     let cid = source.cache_id();
     let key = (cid, file_page_offset, valid_bytes as u16);
     if cid != 0 {
-        if let Some(ent) = GLOBAL_FILE_PAGE_CACHE.lock().entries.get(&key) {
+        if let Some(ent) = GLOBAL_FILE_PAGE_CACHE.read().entries.get(&key) {
             if let Some(ref b) = ent.sim_bytes {
                 return Ok(Arc::clone(b));
             }
@@ -248,7 +256,11 @@ fn fetch_or_populate_sim_slot_inner(
     let cid = source.cache_id();
     let key = (cid, file_page_offset, valid_bytes as u16);
     if cid != 0 {
-        if let Some(s) = GLOBAL_FILE_PAGE_CACHE.lock().lookup_sim_slot(&key, pin) {
+        if !pin {
+            if let Some(s) = GLOBAL_FILE_PAGE_CACHE.read().lookup_sim_slot_ro(&key) {
+                return Ok(s);
+            }
+        } else if let Some(s) = GLOBAL_FILE_PAGE_CACHE.write().lookup_sim_slot(&key, true) {
             return Ok(s);
         }
     }
@@ -261,7 +273,7 @@ fn fetch_or_populate_sim_slot_inner(
     if cid != 0 {
         let is_immut = source.is_immutable_backing();
         return Ok(GLOBAL_FILE_PAGE_CACHE
-            .lock()
+            .write()
             .insert_or_get_sim_slot(key, &arc_bytes, pin, is_eof, is_immut));
     }
     Ok(CachedClusterSlot::SharedSim(arc_bytes))

@@ -160,6 +160,114 @@ impl TaskVmSpace {
         Ok(aligned_size)
     }
 
+    /// XNU-style two-phase `#PF` handler (`osfmk/vm/vm_fault.c`): executes fast paths and warm
+    /// page-cache cluster hits under `vm_lock`, but releases `vm_lock` across cold `LazyFile`
+    /// NVMe/APFS disk I/O, `decmpfs` decompression, and batch frame allocation so sibling threads
+    /// of the same process (e.g. WebKit / WindowServer) never stall on `task.vm.lock()` during I/O.
+    pub fn handle_page_fault_unlocked(
+        vm_lock: &IrqSpinLock<TaskVmSpace>,
+        fault_va: u64,
+        error_code: u64,
+    ) -> bool {
+        let mut vm = vm_lock.lock();
+        if !vm.uses_hardware_pmap() {
+            return false;
+        }
+        let page_va = fault_va & !0xFFFu64;
+        let is_write = (error_code & 0x2) != 0;
+        let is_ifetch = (error_code & 0x10) != 0;
+        let was_borrowed = vm.borrowed_ro_pages > 0
+            && vm.pmap_mode.translate_borrowed_ro_4k(page_va).is_some();
+        let was_resident = vm.resident.contains_key(&page_va);
+        if !is_write && !was_resident && !was_borrowed {
+            let lazy_opt = vm.find_vma_containing(page_va).and_then(|vma| {
+                if vma.prot.is_none() || (is_ifetch && !vma.prot.executable) {
+                    return None;
+                }
+                if let VmaSource::LazyFile { ref source, file_offset, valid_bytes } = vma.source {
+                    Some((
+                        vma.start_vaddr,
+                        vma.size_bytes,
+                        vma.prot,
+                        vma.is_jit,
+                        Arc::clone(source),
+                        file_offset,
+                        valid_bytes,
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some((vma_start, vma_size, vma_prot, vma_jit, source, file_offset, valid_bytes)) =
+                lazy_opt
+            {
+                return match vm.prepare_or_finish_lazy_file_read_cluster(
+                    page_va,
+                    vma_start,
+                    vma_size,
+                    vma_prot,
+                    vma_jit,
+                    source,
+                    file_offset,
+                    valid_bytes,
+                ) {
+                    Ok(None) => true,
+                    Err(_) => false,
+                    Ok(Some(mut prep)) => {
+                        drop(vm);
+                        if populate_lazy_file_cluster_unlocked(&mut prep).is_err() {
+                            return false;
+                        }
+                        let mut vm2 = vm_lock.lock();
+                        let still_matches = match vm2.find_vma_containing(page_va) {
+                            Some(vma) => {
+                                vma.start_vaddr == prep.vma_start
+                                    && vma.prot == prep.vma_prot
+                                    && matches!(
+                                        &vma.source,
+                                        VmaSource::LazyFile { source, file_offset, .. }
+                                            if source.cache_id() == prep.source.cache_id()
+                                                && *file_offset == prep.file_offset
+                                    )
+                            }
+                            None => false,
+                        };
+                        if !still_matches {
+                            return vm2.handle_page_fault(fault_va, error_code);
+                        }
+                        let mut install_cnt = vm2
+                            .pmap_mode
+                            .unmapped_prefix_len(page_va, prep.cluster_count);
+                        if install_cnt == 0 {
+                            return true;
+                        }
+                        if install_cnt > 1 {
+                            let next_va = page_va + (PAGE_SIZE as u64);
+                            let end_va = page_va + (install_cnt as u64) * (PAGE_SIZE as u64);
+                            if let Some((&first_res_va, _)) =
+                                vm2.resident.range(next_va..end_va).next()
+                            {
+                                install_cnt =
+                                    ((first_res_va - page_va) / (PAGE_SIZE as u64)) as usize;
+                            }
+                        }
+                        if install_cnt == 0 {
+                            return true;
+                        }
+                        vm2.commit_prepared_lazy_file_cluster(
+                            page_va,
+                            prep.vma_prot,
+                            install_cnt,
+                            &mut prep.slots,
+                        )
+                        .is_ok()
+                    }
+                };
+            }
+        }
+        vm.handle_page_fault(fault_va, error_code)
+    }
+
     /// Resolves live `#PF` (`Vector 14`) hardware page faults for `AnonymousZero` (`MAP_JIT` aware),
     /// `LazyFile` (`32`-page `128 KiB` `PTE_BORROWED_RO` clustered read-ahead), and `CoW` VMAs!
     pub fn handle_page_fault(&mut self, fault_va: u64, error_code: u64) -> bool {
