@@ -261,8 +261,17 @@ impl IokitMigServer {
                 self.srv_3456_dyld_notify_register(caller, req_hdr, body)
             }
             47212..=47220 => self.srv_dirhelper_create_mig(caller, req_hdr, body),
-            225
-            | MIG_HOST_REQUEST_NOTIFICATION
+            MIG_HOST_SET_ATM_DIAGNOSTIC_FLAG => {
+                if caller.uid != 0 {
+                    return Err(KernReturn::NoAccess);
+                }
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                r.skip_ndr()?;
+                let diagnostic_flag = r.read_u32()?;
+                rxnu_hal::mm::set_atm_diagnostic_config(diagnostic_flag);
+                Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+            }
+            MIG_HOST_REQUEST_NOTIFICATION
             | MIG_TASK_SET_INFO
             | MIG_TASK_POLICY_SET
             | MIG_TASK_SET_MACH_VOUCHER

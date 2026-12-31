@@ -191,7 +191,7 @@ pub fn build_commpage64_bytes(
     page[COMM_PAGE_KDEBUG_ENABLE_OFFSET..COMM_PAGE_KDEBUG_ENABLE_OFFSET + 4]
         .copy_from_slice(&0u32.to_le_bytes());
     page[COMM_PAGE_ATM_DIAGNOSTIC_CONFIG_OFFSET..COMM_PAGE_ATM_DIAGNOSTIC_CONFIG_OFFSET + 4]
-        .copy_from_slice(&0u32.to_le_bytes());
+        .copy_from_slice(&rxnu_hal::mm::atm_diagnostic_config().to_le_bytes());
     page[COMM_PAGE_DTRACE_DOF_ENABLED_OFFSET] = 0;
     page[COMM_PAGE_KERNEL_PAGE_SHIFT_OFFSET] = 12;
     page[COMM_PAGE_USER_PAGE_SHIFT_64_OFFSET] = 12;
@@ -244,6 +244,11 @@ pub fn update_global_commpage_preempt_ticks(ticks: u64) {
         COMM_PAGE64_BASE_ADDR + (COMM_PAGE_PREEMPT_TICKS_OFFSET as u64),
         ticks,
     );
+}
+
+/// Updates `_COMM_PAGE_ATM_DIAGNOSTIC_CONFIG` (`+0x048`) live across all Ring 3 processes.
+pub fn update_global_commpage_atm_diagnostic_config(flag: u32) {
+    rxnu_hal::mm::set_atm_diagnostic_config(flag);
 }
 
 /// Updates the logical CPU count and `CPU_CAPABILITIES` (`kUP`/`kNumCPUs`) in the global `Commpage`

@@ -8,13 +8,28 @@
     <key>StandardOutPath</key><string>/dev/null</string>
     <key>StandardErrorPath</key><string>/dev/null</string>
     <key>POSIXSpawnType</key><string>Interactive</string>
-    <key>EnvironmentVariables</key><dict><key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string></dict>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>__CF_USER_TEXT_ENCODING</key><string>0x0:0:0</string>
+        <key>__CFPREFERENCES_AVOID_DAEMON</key><string>1</string>
+    </dict>
     <key>MachServices</key>
     <dict>
         <key>com.apple.logd</key><true/>
         <key>com.apple.logd.events</key><true/>
         <key>com.apple.logd.admin</key><true/>
         <key>com.apple.logd.cachedelete</key><true/>
+        <key>com.apple.logd.realtime</key><true/>
+        <key>com.apple.logd.watchdog</key><true/>
+    </dict>
+    <key>Sockets</key>
+    <dict>
+        <key>BSDSystemLogger</key>
+        <dict>
+            <key>SockPathName</key><string>/var/run/syslog</string>
+            <key>SockPathMode</key><integer>438</integer>
+            <key>SockType</key><string>dgram</string>
+        </dict>
     </dict>
 </dict>
 </plist>

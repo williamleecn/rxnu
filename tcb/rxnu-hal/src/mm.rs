@@ -5,7 +5,7 @@
 use crate::sync::IrqSpinLock;
 use crate::HalError;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rxnu_boot_proto::{RustBootInfo, COMM_PAGE64_BASE_ADDR, PHYS_DIRECT_MAP_BASE};
 
 pub type VirtAddr = u64;
@@ -29,8 +29,24 @@ pub const PTE_BORROWED_RO: u64 = 1 << 9;
 const PTE_NO_EXECUTE: u64 = 1 << 63;
 
 static GLOBAL_COMMPAGE_PHYS: AtomicU64 = AtomicU64::new(0);
+static ATM_DIAGNOSTIC_CONFIG: AtomicU32 = AtomicU32::new(0);
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 static HOST_DIRECT_MAP_BASE: AtomicU64 = AtomicU64::new(PHYS_DIRECT_MAP_BASE);
+
+/// Returns the current global XNU `atm_diagnostic_config` value mirrored at CommPage `+0x48`.
+#[inline]
+pub fn atm_diagnostic_config() -> u32 {
+    ATM_DIAGNOSTIC_CONFIG.load(Ordering::Acquire)
+}
+
+/// Updates the global XNU `atm_diagnostic_config` value (`host_set_atm_diagnostic_flag`, MIG 225)
+/// and mirrors it live into `_COMM_PAGE_ATM_DIAGNOSTIC_CONFIG` (`COMM_PAGE64_BASE_ADDR + 0x48`).
+pub fn set_atm_diagnostic_config(flag: u32) {
+    ATM_DIAGNOSTIC_CONFIG.store(flag, Ordering::Release);
+    if GLOBAL_COMMPAGE_PHYS.load(Ordering::Acquire) != 0 {
+        let _ = KERNEL_PMAP.copy_to_mapped_vaddr(COMM_PAGE64_BASE_ADDR + 0x48, &flag.to_le_bytes());
+    }
+}
 
 #[inline(always)]
 pub(crate) fn phys_to_virt_ptr(phys_addr: u64) -> *mut u8 {

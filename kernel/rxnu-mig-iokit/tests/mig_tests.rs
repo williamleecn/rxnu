@@ -313,3 +313,72 @@ fn test_vm_map_readonly_named_entry_write_request_returns_kern_invalid_right() {
         KernReturn::InvalidRight.code()
     );
 }
+
+#[test]
+fn test_mig_225_host_set_atm_diagnostic_flag_updates_config_and_enforces_root() {
+    let reg = IoRegistry::new();
+    let exec = Arc::new(KernelExecutor::new());
+    let srv = IokitMigServer::new(reg, exec);
+
+    let build_req_225 = |host_port: PortName, reply_port: PortName, flag: u32| -> Vec<u8> {
+        let mut req = Vec::with_capacity(36);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+            msgh_size: 0,
+            msgh_remote_port: host_port,
+            msgh_local_port: reply_port,
+            msgh_voucher_port: 0,
+            msgh_id: MIG_HOST_SET_ATM_DIAGNOSTIC_FLAG,
+        }
+        .encode(&mut req);
+        req.extend_from_slice(&NDR_RECORD_X86_64);
+        req.extend_from_slice(&flag.to_le_bytes());
+        finalize_mach_msg_size(&mut req);
+        req
+    };
+
+    // Unprivileged caller (uid=501) receives KERN_NO_ACCESS without mutating atm_diagnostic_config.
+    rxnu_hal::mm::set_atm_diagnostic_config(0);
+    let user_task = MachTaskContext::new(501, 501, false);
+    let (u_host, u_reply) = {
+        let mut ipc = user_task.ipc.lock();
+        let hp = ipc
+            .insert_send_right(IpcPort::new_kobject(KernelObject::Host))
+            .unwrap();
+        let rp = ipc.allocate_receive_port();
+        (hp, rp)
+    };
+    let rep_user = srv.handle_request_packet(&user_task, &build_req_225(u_host, u_reply, 0x0200_0001));
+    assert_eq!(i32::from_le_bytes(rep_user[20..24].try_into().unwrap()), 325);
+    assert_eq!(
+        i32::from_le_bytes(rep_user[32..36].try_into().unwrap()),
+        KernReturn::NoAccess.code()
+    );
+    assert_eq!(rxnu_hal::mm::atm_diagnostic_config(), 0);
+
+    // Root caller (uid=0, e.g. diagnosticd) updates global atm_diagnostic_config cleanly.
+    let root_task = MachTaskContext::new(100, 0, true);
+    let (r_host, r_reply) = {
+        let mut ipc = root_task.ipc.lock();
+        let hp = ipc
+            .insert_send_right(IpcPort::new_kobject(KernelObject::Host))
+            .unwrap();
+        let rp = ipc.allocate_receive_port();
+        (hp, rp)
+    };
+    let rep_root = srv.handle_request_packet(&root_task, &build_req_225(r_host, r_reply, 0x0200_0001));
+    assert_eq!(i32::from_le_bytes(rep_root[20..24].try_into().unwrap()), 325);
+    assert_eq!(
+        i32::from_le_bytes(rep_root[32..36].try_into().unwrap()),
+        KernReturn::Success.code()
+    );
+    assert_eq!(rxnu_hal::mm::atm_diagnostic_config(), 0x0200_0001);
+
+    // Reset back to 0 so other tests see a clean default state.
+    let rep_clear = srv.handle_request_packet(&root_task, &build_req_225(r_host, r_reply, 0));
+    assert_eq!(
+        i32::from_le_bytes(rep_clear[32..36].try_into().unwrap()),
+        KernReturn::Success.code()
+    );
+    assert_eq!(rxnu_hal::mm::atm_diagnostic_config(), 0);
+}
