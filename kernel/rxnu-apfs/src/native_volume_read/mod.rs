@@ -4,6 +4,7 @@
 //! 100% of `NativeApfsVolume`'s public & crate-internal inherent API.
 
 mod extents_xattrs;
+pub use extents_xattrs::DirectImmutableExtents;
 
 use alloc::string::String;
 use alloc::sync::Arc;

@@ -87,6 +87,7 @@ impl SchedulerInner {
             if ready {
                 t.state = SchedProcState::Ready;
                 qos_clutch::note_thread_interactive_wakeup(t.tid);
+                self.smp_balancer.invalidate_ready_bitmap();
             } else if let Some(mk_dl) = next_mk_dl {
                 let slice = mk_dl.saturating_sub(now_ns).clamp(
                     qos_clutch_consts::MK_TIMER_SLEEP_SLICE_MIN_NS,
@@ -118,6 +119,7 @@ impl SchedulerInner {
         }
         for proc in targets {
             notify_proc_all_kqueues_exit(&proc, exited_pid, enc_status);
+            proc.invalidate_wq_clean_cache();
         }
         let _ = self.pump_all_workqueues();
         self.notify_idle_aps_if_ready();
@@ -245,6 +247,7 @@ impl SchedulerInner {
             crate::sandbox::clear_sandbox_pid_entry(pid);
             rxnu_mig_iokit::cleanup_iosurface_va_cache_for_pid(pid);
             self.tasks[cur].proc.fds.lock().close_all();
+            note_fd_io_wake();
             self.tasks[cur].proc.task.ipc.lock().teardown_all_rights();
             self.tasks[cur]
                 .proc
@@ -253,7 +256,7 @@ impl SchedulerInner {
             note_cross_proc_signal_posted();
             self.broadcast_proc_exit_to_kqueues(pid, enc_status);
 
-            for t in &mut self.tasks {
+            for (idx, t) in self.tasks.iter_mut().enumerate() {
                 if t.proc.pid != ppid {
                     continue;
                 }
@@ -290,19 +293,21 @@ impl SchedulerInner {
                         }
                         t.ctx.rflags &= !1u64;
                         t.state = SchedProcState::Ready;
+                        self.smp_balancer.note_ready_idx(idx);
                         if !peek_only {
                             break;
                         }
                     }
                 }
             }
-            for t in &mut self.tasks {
+            for (idx, t) in self.tasks.iter_mut().enumerate() {
                 if t.io_wait_deadline_ns.is_some()
                     && !t.sleep_is_post_syscall
                     && matches!(t.state, SchedProcState::SleepingUntilNs(_))
                     && !matches!(t.ctx.rax & 0xFFFF_FFFF, 0x0100_001F | 0x0100_0020)
                 {
                     t.state = SchedProcState::Ready;
+                    self.smp_balancer.note_ready_idx(idx);
                 }
             }
             let _ = self.pump_all_workqueues();

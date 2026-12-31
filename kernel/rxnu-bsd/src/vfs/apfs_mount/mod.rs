@@ -39,7 +39,7 @@ impl RamFs {
         let mut reg_cnt = 0usize;
         let mut sym_cnt = 0usize;
         let mut dir_cnt = 0usize;
-        let mut g = self.files.lock();
+        let mut g = self.files.write();
 
         for item in catalog {
             match item {
@@ -121,7 +121,7 @@ impl RamFs {
         let mut reg_cnt = 0usize;
         let mut sym_cnt = 0usize;
         let mut dir_cnt = 0usize;
-        let mut g = self.files.lock();
+        let mut g = self.files.write();
 
         for item in catalog {
             match item {
@@ -212,23 +212,23 @@ impl RamFs {
     }
 
     pub fn resolve_path_with_symlinks(&self, path: &str, follow_leaf: bool) -> BsdResult<String> {
-        let g = self.files.lock();
-        self.resolve_with_mounts(&g, path, follow_leaf)
+        self.resolve_path_unlocked(path, follow_leaf)
     }
 
     pub fn insert_symlink(&self, path: &str, target: &str) -> BsdResult<()> {
-        let mut g = self.files.lock();
-        let norm = self.resolve_with_mounts(&g, path, false)?;
-        Self::ensure_parent_dirs_pub(&mut g, &norm);
-        self.hfs_whiteouts.lock().remove(&norm);
-        g.insert(
-            norm.clone(),
-            VfsEntry::Symlink {
-                path: norm.clone(),
-                target: String::from(target),
-            },
-        );
-        drop(g);
+        let norm = self.resolve_path_unlocked(path, false)?;
+        {
+            let mut g = self.files.write();
+            Self::ensure_parent_dirs_pub(&mut g, &norm);
+            g.insert(
+                norm.clone(),
+                VfsEntry::Symlink {
+                    path: norm.clone(),
+                    target: String::from(target),
+                },
+            );
+        }
+        self.remove_whiteout(&norm);
         self.touch_mtime_now(&norm);
         self.touch_parent_mtime_now(&norm);
         crate::dylib_cache::invalidate_cached_hfs_path(&norm);
@@ -238,51 +238,49 @@ impl RamFs {
     }
 
     pub fn hard_link(&self, src_path: &str, dst_path: &str) -> BsdResult<()> {
-        let need_copy_up = {
-            let g_pre = self.files.lock();
-            let src_norm = self.resolve_with_mounts(&g_pre, src_path, true)?;
-            matches!(
-                g_pre.get(&src_norm),
-                None | Some(VfsEntry::StreamingApfsFile { .. })
-            )
-            .then_some(src_norm)
-        };
-        if let Some(ref sn) = need_copy_up {
-            let _ = self.copy_up_streaming_file_for_write(sn);
-        }
-        let mut g = self.files.lock();
-        let src_norm = self.resolve_with_mounts(&g, src_path, true)?;
-        let dst_norm = self.resolve_with_mounts(&g, dst_path, false)?;
-        if g.contains_key(&dst_norm) {
-            return Err(Errno::Eexist);
-        }
-        let (buf, cache_id, mode) = match g.get(&src_norm) {
-            Some(VfsEntry::RegularFile { buf, cache_id, mode, .. }) => {
-                (Arc::clone(buf), Arc::clone(cache_id), *mode)
-            }
-            Some(VfsEntry::Directory(_)) => return Err(Errno::Eperm),
-            Some(_) => return Err(Errno::Einval),
-            None => return Err(Errno::Enoent),
-        };
-        Self::ensure_parent_dirs_pub(&mut g, &dst_norm);
-        self.hfs_whiteouts.lock().remove(&dst_norm);
-        g.insert(
-            dst_norm.clone(),
-            VfsEntry::RegularFile {
-                path: dst_norm.clone(),
-                buf: Arc::clone(&buf),
-                cache_id,
-                mode,
-            },
+        let src_pre = self.resolve_path_unlocked(src_path, true)?;
+        let need_copy_up = matches!(
+            self.files.read().get(&src_pre),
+            None | Some(VfsEntry::StreamingApfsFile { .. })
         );
-        let snap = if self.has_apfs_rw_target(&dst_norm) {
-            Some(buf.lock().clone())
-        } else {
-            None
+        if need_copy_up {
+            let _ = self.copy_up_streaming_file_for_write(&src_pre);
+        }
+        let src_norm = self.resolve_path_unlocked(src_path, true)?;
+        let dst_norm = self.resolve_path_unlocked(dst_path, false)?;
+        let (mode, snap) = {
+            let mut g = self.files.write();
+            if g.contains_key(&dst_norm) {
+                return Err(Errno::Eexist);
+            }
+            let (buf, cache_id, mode) = match g.get(&src_norm) {
+                Some(VfsEntry::RegularFile { buf, cache_id, mode, .. }) => {
+                    (Arc::clone(buf), Arc::clone(cache_id), *mode)
+                }
+                Some(VfsEntry::Directory(_)) => return Err(Errno::Eperm),
+                Some(_) => return Err(Errno::Einval),
+                None => return Err(Errno::Enoent),
+            };
+            Self::ensure_parent_dirs_pub(&mut g, &dst_norm);
+            g.insert(
+                dst_norm.clone(),
+                VfsEntry::RegularFile {
+                    path: dst_norm.clone(),
+                    buf: Arc::clone(&buf),
+                    cache_id,
+                    mode,
+                },
+            );
+            let snap = if self.has_apfs_rw_target(&dst_norm) {
+                Some(buf.lock().clone())
+            } else {
+                None
+            };
+            (mode, snap)
         };
-        drop(g);
+        self.remove_whiteout(&dst_norm);
         {
-            let mut m = self.mtime_overrides.lock();
+            let mut m = self.mtime_overrides.write();
             let src_ts = m.get(&src_norm).copied();
             if let Some(ts) = src_ts {
                 m.insert(dst_norm.clone(), ts);

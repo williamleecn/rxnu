@@ -96,14 +96,20 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
             true,
         )),
         (6, 101) => Ok((0x0100_0007u32.to_le_bytes().to_vec(), true)),
-        (6, 102) => Ok((3u32.to_le_bytes().to_vec(), true)),
+        (6, 102) => {
+            let sub: u32 = if rxnu_hal::arch::is_xsave_avx_active() { 8 } else { 3 };
+            Ok((sub.to_le_bytes().to_vec(), true))
+        }
         (6, 103) => Ok((1u32.to_le_bytes().to_vec(), true)),
-        (6, 104) => Ok((0x6B5A_4CD2u32.to_le_bytes().to_vec(), true)),
+        (6, 104) => Ok((crate::commpage::compute_cpufamily().to_le_bytes().to_vec(), true)),
         (6, 105) => Ok((64u64.to_le_bytes().to_vec(), true)),
         (6, 106) => Ok((32768u64.to_le_bytes().to_vec(), true)),
         (6, 107) => Ok((262144u64.to_le_bytes().to_vec(), true)),
         (6, 108) => Ok((1u32.to_le_bytes().to_vec(), true)),
-        (6, 109) => Ok((0u32.to_le_bytes().to_vec(), true)),
+        (6, 109) => {
+            let v = i32::from(rxnu_hal::arch::query_cpu_simd_capabilities().has_bmi2);
+            Ok((v.to_le_bytes().to_vec(), true))
+        }
         (6, 110) => Ok((b"RXNU Virtual x86_64 CPU\0".to_vec(), false)),
         (6, 111) => Ok((b"Mac\0".to_vec(), false)),
         (6, 112) => Ok((1_000_000_000u64.to_le_bytes().to_vec(), true)),
@@ -124,6 +130,42 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
         (6, 124) => Ok((1u64.to_le_bytes().to_vec(), true)),
         (6, 125) => Ok((262144u64.to_le_bytes().to_vec(), true)),
         (6, 126) => Ok(((online_cpu_count().max(1) as i32).to_le_bytes().to_vec(), true)),
+        (6, 127) => {
+            let v = i32::from(
+                rxnu_hal::arch::is_xsave_avx_active()
+                    && rxnu_hal::arch::query_cpu_simd_capabilities().has_avx,
+            );
+            Ok((v.to_le_bytes().to_vec(), true))
+        }
+        (6, 128) => {
+            let v = i32::from(
+                rxnu_hal::arch::is_xsave_avx_active()
+                    && rxnu_hal::arch::query_cpu_simd_capabilities().has_avx2,
+            );
+            Ok((v.to_le_bytes().to_vec(), true))
+        }
+        (6, 129) => {
+            let v = i32::from(
+                rxnu_hal::arch::is_xsave_avx_active()
+                    && rxnu_hal::arch::query_cpu_simd_capabilities().has_fma,
+            );
+            Ok((v.to_le_bytes().to_vec(), true))
+        }
+        (6, 130) => {
+            let v = i32::from(
+                rxnu_hal::arch::is_xsave_avx_active()
+                    && rxnu_hal::arch::query_cpu_simd_capabilities().has_f16c,
+            );
+            Ok((v.to_le_bytes().to_vec(), true))
+        }
+        (6, 131) => {
+            let v = i32::from(rxnu_hal::arch::query_cpu_simd_capabilities().has_bmi1);
+            Ok((v.to_le_bytes().to_vec(), true))
+        }
+        (6, 132) => {
+            let v = i32::from(rxnu_hal::arch::query_cpu_simd_capabilities().has_erms);
+            Ok((v.to_le_bytes().to_vec(), true))
+        }
         (9, 1) if mib == [9, 1, 1, 8] => Ok((
             i32::from(crate::amfi::is_amfi_allow_any_signature())
                 .to_le_bytes()

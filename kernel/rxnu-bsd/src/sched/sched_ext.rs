@@ -12,17 +12,30 @@ impl SchedulerInner {
     }
 
     pub(crate) fn wake_expired_sleepers_without_reap(&mut self, now_ns: u64) {
+        let cur_async_gen = SCHED_ASYNC_WAKE_GEN.load(Ordering::Acquire);
+        let async_changed = cur_async_gen != self.smp_balancer.last_wake_async_gen;
+        let poll_unexpired_ipc = async_changed
+            || self.smp_balancer.last_ipc_poll_sweep_ns == 0
+            || now_ns.saturating_sub(self.smp_balancer.last_ipc_poll_sweep_ns) >= 25_000_000;
         self.smp_balancer.last_full_wake_sweep_ns = now_ns.max(1);
-        self.smp_balancer.last_wake_async_gen = SCHED_ASYNC_WAKE_GEN.load(Ordering::Acquire);
+        self.smp_balancer.last_wake_async_gen = cur_async_gen;
+        if poll_unexpired_ipc {
+            self.smp_balancer.last_ipc_poll_sweep_ns = now_ns.max(1);
+        }
         let mut next_min_dl = u64::MAX;
-        for t in &mut self.tasks {
+        let any_sig_globally = crate::signal::has_any_pending_signal_globally();
+        for (idx, t) in self.tasks.iter_mut().enumerate() {
             match t.state {
                 SchedProcState::SleepingUntilNs(deadline) => {
                     let expired = now_ns >= deadline;
                     let raw_rax = t.ctx.rax & 0xFFFF_FFFF;
                     let is_mach_rcv = !t.sleep_is_post_syscall && wait_sig::is_mach_rcv_restart_num(raw_rax);
                     let is_sigwait = !t.sleep_is_post_syscall && wait_sig::is_sig_wait_restart_num(raw_rax);
-                    let sig_ready = if expired && !is_mach_rcv && !is_sigwait {
+                    if !expired && !poll_unexpired_ipc && (is_mach_rcv || is_sigwait) {
+                        next_min_dl = next_min_dl.min(deadline);
+                        continue;
+                    }
+                    let sig_ready = if !any_sig_globally || (expired && !is_mach_rcv && !is_sigwait) {
                         false
                     } else if is_sigwait {
                         wait_sig::task_has_sigsuspend_wake(&t.proc, t.tid, raw_rax, t.ctx.rdi)
@@ -33,7 +46,7 @@ impl SchedulerInner {
                         let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
                         let ipc = t.proc.task.ipc.lock();
                         let ready = !ipc.is_active_receive_or_pset(rp)
-                            || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0;
+                            || ipc.has_pending_messages_on_port_or_pset(rp);
                         let mk_dl = if !ready && expired { ipc.next_mk_timer_deadline_ns() } else { None };
                         (ready, mk_dl)
                     } else {
@@ -65,6 +78,7 @@ impl SchedulerInner {
                         }
                         t.sleep_is_post_syscall = false;
                         t.state = SchedProcState::Ready;
+                        self.smp_balancer.note_ready_idx(idx);
                         if boost_interactive {
                             qos_clutch::note_thread_interactive_wakeup(t.tid);
                         }
@@ -77,23 +91,28 @@ impl SchedulerInner {
                         t.ctx.rax = rxnu_mach::KernReturn::Terminated.code() as u64;
                         t.ctx.rflags &= !1u64;
                         t.state = SchedProcState::Ready;
+                        self.smp_balancer.note_ready_idx(idx);
                     } else if let Some(deadline) = deadline_ns {
                         if now_ns >= deadline {
                             t.ctx.rax = rxnu_mach::KernReturn::OperationTimedOut.code() as u64;
                             t.ctx.rflags &= !1u64;
                             t.state = SchedProcState::Ready;
+                            self.smp_balancer.note_ready_idx(idx);
                         } else {
                             next_min_dl = next_min_dl.min(deadline);
                         }
                     }
                 }
                 SchedProcState::BlockedPsynch { is_cv: true, uaddr, deadline_ns } => {
-                    if t.proc.signals.lock().has_thread_targeted_deliverable(t.proc.pid, t.tid) {
+                    if any_sig_globally
+                        && t.proc.signals.lock().has_thread_targeted_deliverable(t.proc.pid, t.tid)
+                    {
                         crate::psynch::global_psynch_detach_thread(t.tid, Some(uaddr), false);
                         t.proc.psynch.remove_waiter(uaddr, t.tid);
                         t.ctx.rax = Errno::Eintr.code() as u64;
                         t.ctx.rflags |= 1u64;
                         t.state = SchedProcState::Ready;
+                        self.smp_balancer.note_ready_idx(idx);
                         qos_clutch::note_thread_interactive_wakeup(t.tid);
                     } else if let Some(deadline) = deadline_ns {
                         if now_ns >= deadline {
@@ -102,6 +121,7 @@ impl SchedulerInner {
                             t.ctx.rax = Errno::Etimedout.code() as u64;
                             t.ctx.rflags |= 1u64;
                             t.state = SchedProcState::Ready;
+                            self.smp_balancer.note_ready_idx(idx);
                         } else {
                             next_min_dl = next_min_dl.min(deadline);
                         }
@@ -114,10 +134,14 @@ impl SchedulerInner {
                         t.ctx.rax = 0;
                         t.ctx.rflags &= !1u64;
                         t.state = SchedProcState::Ready;
+                        self.smp_balancer.note_ready_idx(idx);
                     }
                 }
                 SchedProcState::BlockedUlock { deadline_ns, no_errno, interruptible, .. } => {
-                    if interruptible && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid) {
+                    if interruptible
+                        && any_sig_globally
+                        && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid)
+                    {
                         ulock_turnstile::detach_turnstile_thread(t.tid, false);
                         if no_errno {
                             t.ctx.rax = (-(Errno::Eintr.code() as i64)) as u64;
@@ -127,6 +151,7 @@ impl SchedulerInner {
                             t.ctx.rflags |= 1u64;
                         }
                         t.state = SchedProcState::Ready;
+                        self.smp_balancer.note_ready_idx(idx);
                         qos_clutch::note_thread_interactive_wakeup(t.tid);
                     } else if let Some(deadline) = deadline_ns {
                         if now_ns >= deadline {
@@ -139,6 +164,7 @@ impl SchedulerInner {
                                 t.ctx.rflags |= 1u64;
                             }
                             t.state = SchedProcState::Ready;
+                            self.smp_balancer.note_ready_idx(idx);
                         } else {
                             next_min_dl = next_min_dl.min(deadline);
                         }
@@ -152,14 +178,20 @@ impl SchedulerInner {
 
     pub fn activate_ready_task_with_signals(&mut self, next_idx: usize, prev_idx: usize) -> PreemptDecision {
         self.tasks[next_idx].state = SchedProcState::Running;
+        self.smp_balancer.clear_ready_idx(next_idx);
         self.set_active_idx(next_idx);
         if next_idx != prev_idx {
             self.context_switches += 1;
         }
         let next_tid = self.tasks[next_idx].tid;
-        let proc = Arc::clone(&self.tasks[next_idx].proc);
-        let disp_opt = proc.signals.lock().take_next_disposition_for_thread(proc.pid, next_tid);
-        if let Some(disp) = disp_opt {
+        let disp_opt = if crate::signal::has_any_pending_signal_globally() {
+            let proc = Arc::clone(&self.tasks[next_idx].proc);
+            let d = proc.signals.lock().take_next_disposition_for_thread(proc.pid, next_tid);
+            d.map(|disp| (proc, disp))
+        } else {
+            None
+        };
+        if let Some((proc, disp)) = disp_opt {
             match disp {
                 SignalDisposition::InvokeHandler { sig, action } => {
                     if self.tasks[next_idx].io_wait_deadline_ns.is_some()
@@ -176,6 +208,17 @@ impl SchedulerInner {
                     ) {
                         sig_ctx.rflags |= 0x200;
                         self.tasks[next_idx].ctx = sig_ctx;
+                        let cpu = current_cpu_slot();
+                        ap_preempt::set_cpu_active_exec_deferred(
+                            cpu,
+                            sig_ctx.cr3_phys,
+                            next_tid,
+                            self.tasks[next_idx].io_wait_deadline_ns.is_some(),
+                            &proc,
+                        );
+                        if !proc.is_exiting() {
+                            record_cpu_syscall_exit_gen(cpu, task_exit_gen());
+                        }
                         return PreemptDecision::SwitchTo(sig_ctx);
                     }
                 }
@@ -187,6 +230,17 @@ impl SchedulerInner {
                     };
                 }
             }
+        }
+        let cpu = current_cpu_slot();
+        ap_preempt::set_cpu_active_exec_deferred(
+            cpu,
+            self.tasks[next_idx].ctx.cr3_phys,
+            next_tid,
+            self.tasks[next_idx].io_wait_deadline_ns.is_some(),
+            &self.tasks[next_idx].proc,
+        );
+        if !self.tasks[next_idx].proc.is_exiting() {
+            record_cpu_syscall_exit_gen(cpu, task_exit_gen());
         }
         if next_idx != prev_idx {
             PreemptDecision::SwitchTo(self.tasks[next_idx].ctx)
@@ -254,6 +308,7 @@ impl SchedulerInner {
                 && !self.tasks[sleep_idx].proc.task.is_task_or_thread_suspended(self.tasks[sleep_idx].tid)
             {
                 self.tasks[sleep_idx].state = SchedProcState::Ready;
+                self.smp_balancer.note_ready_idx(sleep_idx);
                 return Some(sleep_idx);
             }
         }

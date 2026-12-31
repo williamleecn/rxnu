@@ -131,20 +131,106 @@ impl VmMadviseMincoreSubsystem {
     }
 
     /// Handles Darwin BSD syscall `#75 madvise(void *addr, size_t len, int advice)`,
-    /// additionally zero-filling mapped writable pages when `advice == MADV_ZERO`.
+    /// reclaiming physical frames of `AnonymousZero` pages on `MADV_FREE` / `MADV_FREE_REUSABLE`
+    /// / `MADV_ZERO` and zero-filling any non-anonymous writable pages on `MADV_ZERO`.
     pub fn handle_sys_madvise(&self, proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
         let addr = frame.arg0_rdi;
         let len = frame.arg1_rsi;
         let advice = frame.arg2_rdx as i32;
-        let pages = self.madvise_raw(proc.pid, addr, len, advice)?;
-        if advice == MADV_ZERO && pages > 0 {
-            let mut vm = proc.task.vm.lock();
-            let mut i = 0u64;
-            while i < pages {
-                let va = addr + i * VM_ADV_PAGE_SIZE;
-                let _ = vm.zero_resident_page_if_present(va);
-                i += 1;
+        let pages = match self.madvise_raw(proc.pid, addr, len, advice) {
+            Ok(p) => p,
+            Err(Errno::Enomem)
+                if matches!(advice, MADV_FREE | MADV_FREE_REUSABLE | MADV_ZERO) =>
+            {
+                // Long-lived processes (e.g. `iconservicesagent`, `Finder`) can advise more than
+                // `VM_ADV_MAX_TRACKED_PAGES_PER_PROC` pages over their lifetime; still validate
+                // bounds and reclaim physical anonymous frames rather than leaking RAM.
+                let (_, p) = Self::validate_aligned_range(addr, len, true)?;
+                p
             }
+            Err(e) => return Err(e),
+        };
+        if pages == 0 {
+            return Ok(0);
+        }
+        // Only discard FULL 4 KiB pages strictly contained within `[addr, addr + len)`.
+        // Rounding `len` up on `MADV_FREE`/`MADV_FREE_REUSABLE` would discard live heap data
+        // sitting in a partial tail page (matching XNU `vm_map_behavior_set` truncation!).
+        let full_pages = len / VM_ADV_PAGE_SIZE;
+        let full_bytes = (full_pages as usize).saturating_mul(VM_ADV_PAGE_BYTES);
+        match advice {
+            MADV_FREE | MADV_FREE_REUSABLE => {
+                if full_pages == 0 {
+                    return Ok(0);
+                }
+                if self.range_locked_pages_count() == 0 {
+                    let mut vm = proc.task.vm.lock();
+                    if vm.uses_hardware_pmap() {
+                        let _ = vm.reclaim_anonymous_range(addr, full_bytes);
+                    }
+                } else {
+                    // Only reclaim unlocked pages when any `mlock` range is active.
+                    let mut unlocked_run_start: Option<u64> = None;
+                    let mut unlocked_run_pages = 0usize;
+                    let mut vm = proc.task.vm.lock();
+                    if vm.uses_hardware_pmap() {
+                        for i in 0..full_pages {
+                            let page_va = addr + i * VM_ADV_PAGE_SIZE;
+                            let is_locked = self
+                                .lookup_page_state(proc.pid, page_va)
+                                .map_or(false, |st| st.locked);
+                            if !is_locked {
+                                if unlocked_run_start.is_none() {
+                                    unlocked_run_start = Some(page_va);
+                                }
+                                unlocked_run_pages += 1;
+                            } else if let Some(run_va) = unlocked_run_start.take() {
+                                let _ = vm.reclaim_anonymous_range(
+                                    run_va,
+                                    unlocked_run_pages * VM_ADV_PAGE_BYTES,
+                                );
+                                unlocked_run_pages = 0;
+                            }
+                        }
+                        if let Some(run_va) = unlocked_run_start {
+                            let _ = vm.reclaim_anonymous_range(
+                                run_va,
+                                unlocked_run_pages * VM_ADV_PAGE_BYTES,
+                            );
+                        }
+                    }
+                }
+            }
+            MADV_ZERO => {
+                let mut vm = proc.task.vm.lock();
+                if vm.uses_hardware_pmap() {
+                    if full_pages > 0 {
+                        let _ = vm.reclaim_anonymous_range(addr, full_bytes);
+                        if vm.has_non_anonymous_vma_in_range(addr, full_bytes) {
+                            for i in 0..full_pages {
+                                let va = addr + i * VM_ADV_PAGE_SIZE;
+                                if vm.has_non_anonymous_vma_in_range(va, VM_ADV_PAGE_BYTES) {
+                                    let _ = vm.zero_resident_page_if_present(va);
+                                }
+                            }
+                        }
+                    }
+                    let tail_rem = (len % VM_ADV_PAGE_SIZE) as usize;
+                    if tail_rem > 0 {
+                        let tail_va = addr + full_pages * VM_ADV_PAGE_SIZE;
+                        let zero_page = [0u8; VM_ADV_PAGE_BYTES];
+                        if vm.probe_page_residency(tail_va).map_or(false, |f| (f & MINCORE_INCORE) != 0) {
+                            let _ = vm.write_user_bytes(tail_va, &zero_page[..tail_rem]);
+                        }
+                    }
+                } else {
+                    for i in 0..pages {
+                        let va = addr + i * VM_ADV_PAGE_SIZE;
+                        let _ = vm.zero_resident_page_if_present(va);
+                    }
+                }
+            }
+            _ => {}
         }
         Ok(0)
     }

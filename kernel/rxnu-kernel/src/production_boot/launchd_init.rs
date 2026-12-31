@@ -8,6 +8,7 @@ mod launchd_init_p69;
 
 use super::*;
 use bus_pcie::enumerate_pcie_ecam;
+use drv_nvme::NvmeDriver;
 use rio_kit::{TaskCredentials, UserClientKObject};
 use rxnu_apfs::APFS_VOL_ROLE_SYSTEM;
 use rxnu_bsd::commpage::{update_global_commpage_cpus, MappedCommpage};
@@ -47,6 +48,12 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     {
         rxnu_bsd::codesign::set_cs_crypto_verify_disabled(true);
     }
+    if boot_args.contains("rxnu_boot_audit=1") {
+        rxnu_bsd::sched::boot_audit::set_enabled(true);
+        kprintln!(
+            "[pid 0: kernel_task] Boot audit tracer ARMED from PID 1 (programs, files & dyld_shared_cache 4 KiB page bitmap)"
+        );
+    }
     if rxnu_bsd::codesign::is_cs_crypto_verify_disabled() {
         kprintln!(
             "[pid 0: kernel_task] Fast-dev switch active: cryptographic code-signature SHA-256 verification disabled (entitlements preserved)"
@@ -62,6 +69,12 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     let gfx_core = crate::intel_gpu_boot::init_iographics_core_and_gop(
         &registry,
         effective_gop_fb,
+    );
+    render_gop_boot_splash(
+        gfx_core.gop_backend.as_deref(),
+        ctx.boot_info().framebuffer,
+        45,
+        false,
     );
     crate::intel_gpu_boot::init_experimental_intel_gpu_subsystem(
         &registry,
@@ -110,6 +123,12 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             &gfx_core,
         );
     }
+    render_gop_boot_splash(
+        gfx_core.gop_backend.as_deref(),
+        ctx.boot_info().framebuffer,
+        60,
+        false,
+    );
 
     let mut mounted_root = false;
     let mut root_port_idx: Option<u64> = None;
@@ -117,6 +136,38 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     let mut mounted_root_part: Option<(Arc<dyn BlockDevice>, u64)> = None;
     let mut rw_apfs_data_probe: Option<ProbedRwApfsData> = None;
     let mut ahci_test_tools_uc: Option<Arc<dyn rio_kit::UserClient>> = None;
+
+    // Prefer true multi-queue PCIe NVMe (`drv-nvme`, 1 hardware I/O SQ/CQ pair per vCPU)
+    // over single-queue SATA AHCI when an NVMe root drive is attached.
+    if let Some(ref vtd) = vtd_guard {
+        let nvme_drv = NvmeDriver::new(Arc::clone(vtd));
+        if pci_mgr.register_driver(nvme_drv.clone()) > 0 {
+            if let Some(nvme_ctrl) = nvme_drv.controller() {
+                let mib = (nvme_ctrl.total_sectors().saturating_mul(SECTOR_SIZE as u64))
+                    / (1024 * 1024);
+                kprintln!(
+                    "[pid 0: kernel_task] PCIe NVMe '{}' (sn='{}', bdf={:02x}:{:02x}.{}) online: {} I/O queue pair(s), {} MiB (vtd_passthrough={})",
+                    nvme_ctrl.model(),
+                    nvme_ctrl.serial(),
+                    nvme_ctrl.bdf().bus,
+                    nvme_ctrl.bdf().device,
+                    nvme_ctrl.bdf().function,
+                    nvme_ctrl.io_queue_count(),
+                    mib,
+                    vtd.is_passthrough()
+                );
+                let disk: Arc<dyn BlockDevice> = nvme_ctrl;
+                if let Some((outer_disk, part_info)) =
+                    try_mount_root_from_disk(&root_vfs, &disk, "PCIe NVMe")
+                {
+                    mounted_root = true;
+                    mounted_root_outer_disk = Some(outer_disk);
+                    mounted_root_part = Some(part_info);
+                }
+            }
+        }
+    }
+
     let mut match_map = PropMap::new();
     match_map.insert("IOProviderClass", OsValue::sym("Q35AhciController"));
     if let Some(ahci_entry) = registry
@@ -131,102 +182,28 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
                         .unwrap()
                         .client(),
                 );
-                for port_idx in [3u64, 1, 2] {
-                    let disk: Arc<dyn BlockDevice> = Arc::new(ProdSataBlockDevice {
-                        uc: Arc::clone(&uc),
-                        port_idx,
-                        total_sectors: 8_388_608,
-                        dma_reads: AtomicU64::new(0),
-                    });
-                    if let Ok(hfs_vol) = HfsPlusVolume::mount_auto(Arc::clone(&disk)) {
-                        if let Ok((files, folders)) = root_vfs.mount_hfsplus_root(hfs_vol) {
-                            kprintln!(
-                                "[pid 0: kernel_task] Mounted Apple HFS+ v4 root '/' on SATA port {} ({} files, {} folders)",
-                                port_idx,
-                                files,
-                                folders
-                            );
-                            let part_slice_and_lbas = parse_gpt_from_device(disk.as_ref())
-                                .ok()
-                                .and_then(|gpt| {
-                                    let p = gpt.partitions.iter().find(|pt| pt.is_apple_hfsplus())?;
-                                    let slice = PartitionSlice::new(Arc::clone(&disk), p.first_lba, p.last_lba).ok()?;
-                                    let lbas = slice.total_sectors();
-                                    Some((slice as Arc<dyn BlockDevice>, lbas))
-                                })
-                                .unwrap_or_else(|| (Arc::clone(&disk), 4_194_304));
+                if !mounted_root {
+                    for port_idx in [3u64, 1, 2] {
+                        let disk: Arc<dyn BlockDevice> = Arc::new(ProdSataBlockDevice {
+                            uc: Arc::clone(&uc),
+                            port_idx,
+                            total_sectors: PROD_SATA_DEFAULT_MAX_SECTORS,
+                            dma_reads: AtomicU64::new(0),
+                        });
+                        let label = alloc::format!("SATA port {}", port_idx);
+                        if let Some((outer_disk, part_info)) =
+                            try_mount_root_from_disk(&root_vfs, &disk, &label)
+                        {
                             mounted_root = true;
                             root_port_idx = Some(port_idx);
-                            mounted_root_outer_disk = Some(Arc::clone(&disk));
-                            mounted_root_part = Some(part_slice_and_lbas);
+                            mounted_root_outer_disk = Some(outer_disk);
+                            mounted_root_part = Some(part_info);
                             break;
-                        }
-                    }
-                    if let Ok(gpt) = parse_gpt_from_device(disk.as_ref()) {
-                        let apfs_p = gpt
-                            .partitions
-                            .iter()
-                            .find(|pt| pt.is_apple_apfs())
-                            .or_else(|| gpt.partitions.first());
-                        if let Some(p0) = apfs_p {
-                            if let Ok(part) =
-                                PartitionSlice::new(Arc::clone(&disk), p0.first_lba, p0.last_lba)
-                            {
-                                let part_lbas = part.total_sectors();
-                                let part_dev: Arc<dyn BlockDevice> = part;
-                                if NativeApfsContainer::probe(&part_dev, 0) {
-                                    if let Ok(mut nvol) =
-                                        NativeApfsContainer::open(Arc::clone(&part_dev), 0)
-                                            .and_then(|c| {
-                                                c.open_volume_by_role_or_first(APFS_VOL_ROLE_SYSTEM)
-                                            })
-                                    {
-                                        let is_boot_root = nvol.volume_role()
-                                            == APFS_VOL_ROLE_SYSTEM
-                                            || nvol.lookup_path("/sbin/launchd", true).is_ok();
-                                        if is_boot_root {
-                                            let xid = nvol.xid();
-                                            let role = nvol.volume_role();
-                                            let vname =
-                                                alloc::string::String::from(nvol.volume_name());
-                                            if let Ok((files, folders)) = root_vfs
-                                                .mount_native_apfs_root(Arc::new(
-                                                    IrqSpinLock::new(nvol),
-                                                ))
-                                            {
-                                                kprintln!(
-                                                    "[pid 0: kernel_task] Mounted Native Apple APFS root '/' ('{}', role=0x{:x}, xid={}) on SATA port {} ({} files, {} folders, lazy zero-preload)",
-                                                    vname,
-                                                    role,
-                                                    xid,
-                                                    port_idx,
-                                                    files,
-                                                    folders
-                                                );
-                                                mounted_root = true;
-                                                root_port_idx = Some(port_idx);
-                                                mounted_root_outer_disk = Some(Arc::clone(&disk));
-                                                mounted_root_part = Some((part_dev, part_lbas));
-                                                break;
-                                            }
-                                        } else {
-                                            let _ = root_vfs.mount_native_apfs_streaming_volume(
-                                                Arc::new(IrqSpinLock::new(nvol)),
-                                                true,
-                                            );
-                                        }
-                                    }
-                                } else if let Ok(vol) =
-                                    ApfsVolume::mount_from_block_device(part_dev.as_ref())
-                                {
-                                    let _ = root_vfs.mount_apfs_volume(&vol, true);
-                                }
-                            }
                         }
                     }
                 }
                 ahci_test_tools_uc = Some(Arc::clone(&uc));
-                if mounted_root {
+                if mounted_root && root_vfs.mounted_apfs_data_lazy().is_none() {
                     rw_apfs_data_probe = probe_sata_rw_apfs_data_volume(&uc, root_port_idx);
                 }
             }
@@ -238,6 +215,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
             ctx,
             &registry,
             &root_vfs,
+            gfx_core.gop_backend.as_deref(),
             mounted_root_part.take(),
             mounted_root_outer_disk.take(),
             rw_apfs_data_probe.take(),
@@ -246,6 +224,15 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
     } else {
         init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
         let _ = populate_standard_system_ramfs(&root_vfs);
+    }
+
+    if mounted_root && PROD_GOP_VT0.lock().is_none() {
+        render_gop_boot_splash(
+            gfx_core.gop_backend.as_deref(),
+            ctx.boot_info().framebuffer,
+            90,
+            false,
+        );
     }
 
     let pid1_path = if root_vfs.open_file_page_source("/sbin/launchd").is_ok() {
@@ -282,4 +269,99 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         report.is_ok()
     );
     halt_or_qemu_exit(QemuExitCode::Success)
+}
+
+fn try_mount_root_from_disk(
+    root_vfs: &Arc<RamFs>,
+    disk: &Arc<dyn BlockDevice>,
+    source_label: &str,
+) -> Option<(Arc<dyn BlockDevice>, (Arc<dyn BlockDevice>, u64))> {
+    if let Ok(hfs_vol) = HfsPlusVolume::mount_auto(Arc::clone(disk)) {
+        if let Ok((files, folders)) = root_vfs.mount_hfsplus_root(hfs_vol) {
+            kprintln!(
+                "[pid 0: kernel_task] Mounted Apple HFS+ v4 root '/' on {} ({} files, {} folders)",
+                source_label,
+                files,
+                folders
+            );
+            let part_slice_and_lbas = parse_gpt_from_device(disk.as_ref())
+                .ok()
+                .and_then(|gpt| {
+                    let p = gpt.partitions.iter().find(|pt| pt.is_apple_hfsplus())?;
+                    let slice = PartitionSlice::new(Arc::clone(disk), p.first_lba, p.last_lba).ok()?;
+                    let lbas = slice.total_sectors();
+                    Some((slice as Arc<dyn BlockDevice>, lbas))
+                })
+                .unwrap_or_else(|| (Arc::clone(disk), 4_194_304));
+            return Some((Arc::clone(disk), part_slice_and_lbas));
+        }
+    }
+
+    if let Ok(gpt) = parse_gpt_from_device(disk.as_ref()) {
+        let apfs_p = gpt
+            .partitions
+            .iter()
+            .find(|pt| pt.is_apple_apfs())
+            .or_else(|| gpt.partitions.first());
+        if let Some(p0) = apfs_p {
+            if let Ok(part) = PartitionSlice::new(Arc::clone(disk), p0.first_lba, p0.last_lba) {
+                let part_lbas = part.total_sectors();
+                let part_dev: Arc<dyn BlockDevice> = part;
+                if NativeApfsContainer::probe(&part_dev, 0) {
+                    if let Ok(mut nvol) = NativeApfsContainer::open(Arc::clone(&part_dev), 0)
+                        .and_then(|c| c.open_volume_by_role_or_first(APFS_VOL_ROLE_SYSTEM))
+                    {
+                        let is_boot_root = nvol.volume_role() == APFS_VOL_ROLE_SYSTEM
+                            || nvol.lookup_path("/sbin/launchd", true).is_ok();
+                        if is_boot_root {
+                            let sys_oid = nvol.apsb().oid;
+                            let xid = nvol.xid();
+                            let role = nvol.volume_role();
+                            let vname = alloc::string::String::from(nvol.volume_name());
+                            if let Ok((files, folders)) =
+                                root_vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(nvol)))
+                            {
+                                kprintln!(
+                                    "[pid 0: kernel_task] Mounted Native Apple APFS root '/' ('{}', role=0x{:x}, xid={}) on {} ({} files, {} folders, lazy zero-preload, 32KiB meta-RA)",
+                                    vname,
+                                    role,
+                                    xid,
+                                    source_label,
+                                    files,
+                                    folders
+                                );
+                                if let Ok(dvol) =
+                                    NativeApfsContainer::open(Arc::clone(&part_dev), 0)
+                                        .and_then(|c| c.open_volume_by_role(APFS_VOL_ROLE_DATA))
+                                {
+                                    if dvol.apsb().oid != sys_oid {
+                                        let (dxid, drole) = (dvol.xid(), dvol.volume_role());
+                                        let dvname =
+                                            alloc::string::String::from(dvol.volume_name());
+                                        if let Ok((df, dd)) = root_vfs.mount_native_apfs_data_lazy(
+                                            Arc::new(IrqSpinLock::new(dvol)),
+                                        ) {
+                                            kprintln!(
+                                                "[pid 0: kernel_task] Mounted Sibling Native Apple APFS Data '/System/Volumes/Data' ('{}', role=0x{:x}, xid={}) from same container on {} ({} files, {} folders, lazy zero-preload, 32KiB meta-RA)",
+                                                dvname, drole, dxid, source_label, df, dd
+                                            );
+                                        }
+                                    }
+                                }
+                                return Some((Arc::clone(disk), (part_dev, part_lbas)));
+                            }
+                        } else {
+                            let _ = root_vfs.mount_native_apfs_streaming_volume(
+                                Arc::new(IrqSpinLock::new(nvol)),
+                                true,
+                            );
+                        }
+                    }
+                } else if let Ok(vol) = ApfsVolume::mount_from_block_device(part_dev.as_ref()) {
+                    let _ = root_vfs.mount_apfs_volume(&vol, true);
+                }
+            }
+        }
+    }
+    None
 }

@@ -137,7 +137,7 @@ impl RamFs {
     }
 
     fn insert_disk_node_specs(&self, specs: &[DiskNodeSpec<'_>]) {
-        let mut g = self.files.lock();
+        let mut g = self.files.write();
         for sp in specs {
             for is_raw in [false, true] {
                 let path = if is_raw {

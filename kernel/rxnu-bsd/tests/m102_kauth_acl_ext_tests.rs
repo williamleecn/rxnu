@@ -311,3 +311,57 @@ fn test_m102_extended_syscall_handlers_mkdir_readout_and_chmod_removeacl() {
     assert_eq!(subsys.handle_sys_chmod_extended(&proc, &chmod_frame), Ok(0));
     assert_eq!(subsys.acl_nodes_count(), 0);
 }
+
+#[test]
+fn test_m102_accessx_extended_rights_delete_write_append_chown() {
+    let subsys = KauthAclExtSubsystem::new();
+    let batch = build_accessx_batch_wire(&[
+        (Some("/tmp/target.csstore"), ACCESSX_DELETE_OK | ACCESSX_WRITE_OK),
+        (None, ACCESSX_APPEND_OK | ACCESSX_WATTR_OK),
+        (Some("/tmp/target.csstore"), ACCESSX_CHOWN_OK),
+        (Some("/tmp/ro_dir/locked"), ACCESSX_DELETE_OK),
+    ]);
+    let lookup = |p: &str| match p {
+        "/tmp" => Some((0, 0, 0o1777)),
+        "/tmp/target.csstore" => Some((OWNER_UID, STAFF_GID, 0o600)),
+        "/tmp/ro_dir" => Some((0, 0, 0o555)),
+        "/tmp/ro_dir/locked" => Some((OWNER_UID, STAFF_GID, 0o666)),
+        _ => None,
+    };
+    let res_owner = subsys.evaluate_accessx_batch("/", &batch, OWNER_UID, STAFF_GID, lookup).unwrap();
+    assert_eq!(
+        res_owner,
+        vec![0, 0, Errno::Eacces.code() as i32, Errno::Eacces.code() as i32]
+    );
+    let res_root = subsys.evaluate_accessx_batch("/", &batch, 0, 0, lookup).unwrap();
+    assert_eq!(res_root, vec![0, 0, 0, 0]);
+}
+
+#[test]
+fn test_m102_access_extended_var_folders_owner_and_dir_mode_override() {
+    let subsys = KauthAclExtSubsystem::new();
+    let vfs = RamFs::new(true);
+    let dir = "/private/var/folders/24/8j249248sl6j24_n_n_n85040000gn/0/com.apple.LaunchServices.dv";
+    let file = "/private/var/folders/24/8j249248sl6j24_n_n_n85040000gn/0/com.apple.LaunchServices.dv/store.csstore";
+    vfs.mkdir("/private").unwrap();
+    vfs.mkdir("/private/var").unwrap();
+    vfs.mkdir("/private/var/folders").unwrap();
+    vfs.mkdir("/private/var/folders/24").unwrap();
+    vfs.mkdir("/private/var/folders/24/8j249248sl6j24_n_n_n85040000gn").unwrap();
+    vfs.mkdir("/private/var/folders/24/8j249248sl6j24_n_n_n85040000gn/0").unwrap();
+    vfs.mkdir(dir).unwrap();
+    vfs.set_dir_mode_override(dir, 0o700, false).unwrap();
+    vfs.insert_file_with_mode(file, 0o100600, b"csstore".to_vec()).unwrap();
+
+    let batch = build_accessx_batch_wire(&[(Some(file), ACCESSX_WRITE_OK | ACCESSX_DELETE_OK)]);
+    for (uid, expect) in [(OWNER_UID, 0i32), (PEER_UID, Errno::Eacces.code() as i32)] {
+        let proc = BsdProcess::spawn_new(10210 + uid, uid, std::sync::Arc::clone(&vfs), false);
+        let va = proc.task.vm.lock()
+            .map_mach_vm_anonymous_lazy(0x4B00_0000, false, true, 4096, 0, VmProt::RW).unwrap();
+        proc.task.vm.lock().write_user_bytes(va, &batch).unwrap();
+        let frame = bsd_frame(SYS_ACCESS_EXTENDED, va, batch.len() as u64, va + 0x400, KAUTH_ID_UNCHANGED as u64, 0, 0);
+        assert_eq!(subsys.handle_sys_access_extended(&proc, &frame), Ok(0));
+        let out = proc.task.vm.lock().read_user_bytes(va + 0x400, 4).unwrap();
+        assert_eq!(i32::from_le_bytes([out[0], out[1], out[2], out[3]]), expect);
+    }
+}

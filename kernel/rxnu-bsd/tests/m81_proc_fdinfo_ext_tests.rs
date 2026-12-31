@@ -253,6 +253,51 @@ fn test_m81_proc_info_extended_id_fdguardinfo_uniqueid_fileports_and_sysctl() {
         "expected PROC_PIDLISTFILEPORTS entry with proc_fdtype == 6 (PROX_FDTYPE_PIPE)"
     );
 
+    // 4b. Regression test for Darwin `proc_pidpath_audittoken` (`tccd` / `WindowServer` / `Dock`):
+    //     `#545 proc_info_extended_id` with `PIF_COMPARE_IDVERSION (0x01)` and live
+    //     `audit_token.vals[7]` (`pidversion`, both zero-extended and sign-extended `int32_t`)
+    //     must succeed, while a mismatched `pidversion` still fails with `ESRCH`.
+    let live_pv = proc.task.current_audit_token().vals[7];
+    assert_ne!(live_pv, 0);
+    let path_va = va + 0x500;
+    proc.task.vm.lock().write_user_bytes(path_va, &[0u8; 256]).unwrap();
+    write_ext_proc_info_stack_args(&proc, path_va, 256);
+    let path_len = match router.dispatch(
+        &proc,
+        &bsd_frame(
+            SYS_PROC_INFO_EXTENDED_ID,
+            PROC_INFO_CALL_PIDINFO as u64,
+            proc.pid as u64,
+            11, // PROC_PIDPATHINFO
+            PIF_COMPARE_IDVERSION,
+            (live_pv as i32 as i64) as u64,
+            0,
+        ),
+        &mut stats,
+    ) {
+        SyscallAction::ReturnToUser(n) if n > 0 => n as usize,
+        other => panic!("PROC_PIDPATHINFO (#545) with live audit_token pidversion failed: {:?}", other),
+    };
+    let path_raw = proc.task.vm.lock().read_user_bytes(path_va, path_len).unwrap();
+    assert!(!path_raw.is_empty());
+
+    assert!(matches!(
+        router.dispatch(
+            &proc,
+            &bsd_frame(
+                SYS_PROC_INFO_EXTENDED_ID,
+                PROC_INFO_CALL_PIDINFO as u64,
+                proc.pid as u64,
+                11,
+                PIF_COMPARE_IDVERSION,
+                0xBAD0_DEAD,
+                0,
+            ),
+            &mut stats,
+        ),
+        SyscallAction::ReturnBsdError(c) if c == esrch_code
+    ));
+
     // 5. Query `sysctl [1, 162]` (`kern.proc_fdinfo_summary`)
     let (mib_va, len_va, sum_va) = (va + 0x300, va + 0x310, va + 0x340);
     proc.task
@@ -273,11 +318,213 @@ fn test_m81_proc_info_extended_id_fdguardinfo_uniqueid_fileports_and_sysctl() {
     ) as usize;
     let sraw = proc.task.vm.lock().read_user_bytes(sum_va, slen.saturating_sub(1)).unwrap();
     let summary = core::str::from_utf8(&sraw).unwrap();
-    for needle in ["ext_calls=", "id_mismatches=1", "fileport_lists=1", "guard_queries=1"] {
+    for needle in ["ext_calls=5", "id_mismatches=2", "fileport_lists=1", "guard_queries=1"] {
         assert!(summary.contains(needle), "missing {} in {}", needle, summary);
     }
 
     let _ = router.dispatch(&proc, &bsd_frame(SYS_GUARDED_CLOSE_NP, kq_fd, guard_va, 0, 0, 0, 0), &mut stats);
     let _ = router.dispatch(&proc, &bsd_frame(SYS_CLOSE, pipe_rfd, 0, 0, 0, 0, 0), &mut stats);
     let _ = router.dispatch(&proc, &bsd_frame(SYS_CLOSE, pipe_wfd, 0, 0, 0, 0, 0), &mut stats);
+}
+
+#[test]
+fn test_quarantine_responsibility_attribution_0xb4_0xb5_0xb6() {
+    let vfs = RamFs::new(false);
+    let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let router = XnuSyscallRouter::new(mig);
+    let proc = BsdProcess::spawn_new(510, 501, Arc::clone(&vfs), false);
+    let parent = BsdProcess::spawn_new(509, 501, Arc::clone(&vfs), false);
+    let mut stats = SyscallStats::default();
+
+    *proc.exec_path.lock() = String::from("/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock");
+    *parent.exec_path.lock() = String::from("/sbin/launchd");
+    {
+        let mut cs = proc.code_sig.lock();
+        cs.identity = String::from("com.apple.dock");
+        cs.team_id = String::new();
+        cs.status_flags = rxnu_bsd::codesign::CS_VALID | rxnu_bsd::codesign::CS_PLATFORM_BINARY;
+        cs.cdhash = [0xA5u8; 20];
+        let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>com.apple.private.tcc.allow</key><array><string>kTCCServiceScreenCapture</string></array></dict></plist>";
+        let mut blob = Vec::with_capacity(8 + xml.len());
+        blob.extend_from_slice(&[0xFA, 0xDE, 0x71, 0x71]);
+        blob.extend_from_slice(&((8 + xml.len()) as u32).to_be_bytes());
+        blob.extend_from_slice(xml);
+        cs.xml_entitlements_blob = Some(blob);
+    }
+
+    let base_va = proc
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0x2000_0000, false, true, 0x4000, 0, VmProt::RW)
+        .unwrap();
+    let pol_va = base_va;
+    let arg_va = base_va + 0x100;
+    let tok_va = base_va + 0x300;
+    let path_len_va = base_va + 0x340;
+    let path_buf_va = base_va + 0x380;
+    let sign_len_va = base_va + 0x500;
+    let sign_buf_va = base_va + 0x520;
+    let is_plat_va = base_va + 0x600;
+    let ent_len_va = base_va + 0x620;
+    let ent_buf_va = base_va + 0x700;
+    let cdhash_va = base_va + 0x1000;
+    let plat_va = base_va + 0x1040;
+    let sdk_va = base_va + 0x1050;
+    let csflags_va = base_va + 0x1060;
+    let has_fileid_va = base_va + 0x1070;
+
+    {
+        let mut vm = proc.task.vm.lock();
+        vm.write_user_bytes(pol_va, b"Quarantine\0").unwrap();
+        vm.write_user_bytes(path_len_va, &256u64.to_le_bytes()).unwrap();
+        vm.write_user_bytes(sign_len_va, &128u64.to_le_bytes()).unwrap();
+        vm.write_user_bytes(ent_len_va, &1024u64.to_le_bytes()).unwrap();
+        vm.write_user_bytes(has_fileid_va, &[1u8]).unwrap();
+    }
+
+    let live_pv = proc.task.current_audit_token().vals[7] as u64;
+    let mut q = [0u64; 25];
+    q[0] = proc.pid as u64;
+    q[1] = live_pv;
+    q[2] = tok_va;
+    q[3] = path_len_va;
+    q[4] = path_buf_va;
+    q[8] = sign_len_va;
+    q[9] = sign_buf_va;
+    q[11] = is_plat_va;
+    q[12] = ent_len_va;
+    q[13] = ent_buf_va;
+    q[16] = cdhash_va;
+    q[17] = plat_va;
+    q[18] = sdk_va;
+    q[19] = csflags_va;
+    q[24] = has_fileid_va;
+
+    let mut q_bytes = [0u8; 25 * 8];
+    for (i, &w) in q.iter().enumerate() {
+        q_bytes[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+    }
+    proc.task.vm.lock().write_user_bytes(arg_va, &q_bytes).unwrap();
+
+    // 1. Selector 0xb6 (`responsibility_get_attribution_for_audittoken`)
+    assert!(matches!(
+        router.dispatch(
+            &proc,
+            &bsd_frame(rxnu_bsd::syscall::SYS_MAC_SYSCALL, pol_va, 0xb6, arg_va, 0, 0, 0),
+            &mut stats,
+        ),
+        SyscallAction::ReturnToUser(0)
+    ));
+
+    let (tok_raw, path_len, sign_len, is_plat, ent_len, cdhash, plat, sdk, csflags, has_fid) = {
+        let mut vm = proc.task.vm.lock();
+        let tok_raw = vm.read_user_bytes(tok_va, 32).unwrap();
+        let path_len = u64::from_le_bytes(vm.read_user_bytes(path_len_va, 8).unwrap().try_into().unwrap()) as usize;
+        let sign_len = u64::from_le_bytes(vm.read_user_bytes(sign_len_va, 8).unwrap().try_into().unwrap()) as usize;
+        let is_plat = u64::from_le_bytes(vm.read_user_bytes(is_plat_va, 8).unwrap().try_into().unwrap());
+        let ent_len = u64::from_le_bytes(vm.read_user_bytes(ent_len_va, 8).unwrap().try_into().unwrap()) as usize;
+        let cdhash = vm.read_user_bytes(cdhash_va, 32).unwrap();
+        let plat = u32::from_le_bytes(vm.read_user_bytes(plat_va, 4).unwrap().try_into().unwrap());
+        let sdk = u32::from_le_bytes(vm.read_user_bytes(sdk_va, 4).unwrap().try_into().unwrap());
+        let csflags = u64::from_le_bytes(vm.read_user_bytes(csflags_va, 8).unwrap().try_into().unwrap());
+        let has_fid = vm.read_user_bytes(has_fileid_va, 1).unwrap()[0];
+        (tok_raw, path_len, sign_len, is_plat, ent_len, cdhash, plat, sdk, csflags, has_fid)
+    };
+    let tok_pid = u32::from_le_bytes(tok_raw[20..24].try_into().unwrap());
+    let tok_pv = u32::from_le_bytes(tok_raw[28..32].try_into().unwrap());
+    assert_eq!(tok_pid, proc.pid);
+    assert_eq!(tok_pv as u64, live_pv);
+    assert_eq!(is_plat, 1);
+    assert_eq!(plat, 1);
+    assert_eq!(sdk, 0x001A_0700);
+    assert_ne!(csflags & (rxnu_bsd::codesign::CS_PLATFORM_BINARY as u64), 0);
+    assert_eq!(has_fid, 0);
+    assert_eq!(&cdhash[..20], &[0xA5u8; 20]);
+
+    let path_str = proc.task.vm.lock().read_user_bytes(path_buf_va, path_len).unwrap();
+    assert_eq!(path_str, b"/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock\0");
+    let sign_str = proc.task.vm.lock().read_user_bytes(sign_buf_va, sign_len).unwrap();
+    assert_eq!(sign_str, b"com.apple.dock\0");
+
+    // Verify OSSerializeBinary-encoded entitlements contain the binary header + TCC screen capture key
+    assert!(ent_len > 16);
+    let ent_raw = proc.task.vm.lock().read_user_bytes(ent_buf_va, ent_len).unwrap();
+    assert_eq!(&ent_raw[..4], &[0xD3, 0x00, 0x00, 0x00]);
+    assert!(
+        ent_raw.windows(b"kTCCServiceScreenCapture".len()).any(|w| w == b"kTCCServiceScreenCapture"),
+        "expected kTCCServiceScreenCapture inside OSSerializeBinary entitlement_data"
+    );
+
+    // 2. Mismatched pidversion -> ESRCH
+    q[1] = 0xBAD0_DEAD;
+    q_bytes[8..16].copy_from_slice(&q[1].to_le_bytes());
+    proc.task.vm.lock().write_user_bytes(arg_va, &q_bytes).unwrap();
+    let esrch = Errno::Esrch.code();
+    assert!(matches!(
+        router.dispatch(
+            &proc,
+            &bsd_frame(rxnu_bsd::syscall::SYS_MAC_SYSCALL, pol_va, 0xb6, arg_va, 0, 0, 0),
+            &mut stats,
+        ),
+        SyscallAction::ReturnBsdError(c) if c == esrch
+    ));
+
+    // 3. Selector 0xb5 (set override to parent PID 509) + 0xb4 (get responsible PID & path)
+    let set_va = base_va + 0x1200;
+    let get_va = base_va + 0x1240;
+    let out_rpid_va = base_va + 0x1280;
+    let out_up_va = base_va + 0x1288;
+    let out_plen_va = base_va + 0x1290;
+    let out_pbuf_va = base_va + 0x12A0;
+    {
+        let mut vm = proc.task.vm.lock();
+        let mut set_buf = [0u8; 16];
+        set_buf[0..8].copy_from_slice(&(proc.pid as u64).to_le_bytes());
+        set_buf[8..16].copy_from_slice(&(parent.pid as u64).to_le_bytes());
+        vm.write_user_bytes(set_va, &set_buf).unwrap();
+        vm.write_user_bytes(out_plen_va, &128u64.to_le_bytes()).unwrap();
+        let mut get_buf = [0u8; 40];
+        get_buf[0..8].copy_from_slice(&(proc.pid as u64).to_le_bytes());
+        get_buf[8..16].copy_from_slice(&out_rpid_va.to_le_bytes());
+        get_buf[16..24].copy_from_slice(&out_up_va.to_le_bytes());
+        get_buf[24..32].copy_from_slice(&out_plen_va.to_le_bytes());
+        get_buf[32..40].copy_from_slice(&out_pbuf_va.to_le_bytes());
+        vm.write_user_bytes(get_va, &get_buf).unwrap();
+    }
+    assert!(matches!(
+        router.dispatch(
+            &proc,
+            &bsd_frame(rxnu_bsd::syscall::SYS_MAC_SYSCALL, pol_va, 0xb5, set_va, 0, 0, 0),
+            &mut stats,
+        ),
+        SyscallAction::ReturnToUser(0)
+    ));
+    assert!(matches!(
+        router.dispatch(
+            &proc,
+            &bsd_frame(rxnu_bsd::syscall::SYS_MAC_SYSCALL, pol_va, 0xb4, get_va, 0, 0, 0),
+            &mut stats,
+        ),
+        SyscallAction::ReturnToUser(0)
+    ));
+    let (rpid, plen) = {
+        let mut vm = proc.task.vm.lock();
+        let rpid = u64::from_le_bytes(vm.read_user_bytes(out_rpid_va, 8).unwrap().try_into().unwrap());
+        let plen = u64::from_le_bytes(vm.read_user_bytes(out_plen_va, 8).unwrap().try_into().unwrap()) as usize;
+        (rpid, plen)
+    };
+    assert_eq!(rpid, parent.pid as u64);
+    let rpath = proc.task.vm.lock().read_user_bytes(out_pbuf_va, plen).unwrap();
+    assert_eq!(rpath, b"/sbin/launchd\0");
+
+    // Clean up static override
+    let mut clr_buf = [0u8; 16];
+    clr_buf[0..8].copy_from_slice(&(proc.pid as u64).to_le_bytes());
+    proc.task.vm.lock().write_user_bytes(set_va, &clr_buf).unwrap();
+    let _ = router.dispatch(
+        &proc,
+        &bsd_frame(rxnu_bsd::syscall::SYS_MAC_SYSCALL, pol_va, 0xb5, set_va, 0, 0, 0),
+        &mut stats,
+    );
 }

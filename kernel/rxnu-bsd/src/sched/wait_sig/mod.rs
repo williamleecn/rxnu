@@ -51,7 +51,7 @@ pub(crate) const fn is_mach_rcv_restart_num(raw_num: u64) -> bool {
 pub(crate) fn mach_rcv_port_ready(proc: &BsdProcess, port_raw: u32) -> bool {
     let rp = rxnu_mach::PortName(port_raw);
     let ipc = proc.task.ipc.lock();
-    !ipc.is_active_receive_or_pset(rp) || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
+    !ipc.is_active_receive_or_pset(rp) || ipc.has_pending_messages_on_port_or_pset(rp)
 }
 
 /// Converts a `rip - 2` in-flight syscall-restart context to an post-`syscall` `EINTR` (or
@@ -279,30 +279,6 @@ pub(super) fn preempt_user_exception_bridge(
     let proc = Arc::clone(&sched.tasks[cur].proc);
     let _ = proc.signals.lock().post_signal(signo);
     let disp = proc.signals.lock().take_next_disposition_for_thread(proc.pid, cur_tid);
-    if vector == 6 || vector == 3 {
-        let mut bt = alloc::string::String::new();
-        {
-            let mut vm = proc.task.vm.lock();
-            let mut fp = interrupted_ctx.rbp;
-            for depth in 0..10 {
-                if fp < 0x1000 || (fp & 0x7) != 0 {
-                    break;
-                }
-                let Ok(fb) = vm.read_user_bytes(fp, 16) else { break };
-                let next_fp = u64::from_le_bytes(fb[0..8].try_into().unwrap_or([0; 8]));
-                let ret_ip = u64::from_le_bytes(fb[8..16].try_into().unwrap_or([0; 8]));
-                bt.push_str(&alloc::format!(" f{}=0x{:x}", depth, ret_ip));
-                if next_fp <= fp || next_fp.saturating_sub(fp) > 0x10_0000 {
-                    break;
-                }
-                fp = next_fp;
-            }
-        }
-        rxnu_hal::kprintln!(
-            "[rxnu-bsd] #UD trace pid={} tid={} rip=0x{:x} rsp=0x{:x} rbp=0x{:x} rdi=0x{:x}{}",
-            proc.pid, cur_tid, interrupted_ctx.rip, interrupted_ctx.rsp, interrupted_ctx.rbp, interrupted_ctx.rdi, bt
-        );
-    }
     if let Some(SignalDisposition::InvokeHandler { sig, action }) = disp {
         if let Some(mut sig_ctx) = build_ring3_signal_handler_context_for_thread(
             &proc, cur_tid, sig, &action, vector as u16, error_code as u32, fault_addr, 1, *interrupted_ctx,
@@ -312,47 +288,14 @@ pub(super) fn preempt_user_exception_bridge(
             return UserExceptionAction::SwitchTo(sig_ctx);
         }
     }
-    let mut reg_strs =
-        alloc::format!(" rax=0x{:x} rdi=0x{:x}", interrupted_ctx.rax, interrupted_ctx.rdi);
-    {
-        let mut vm = proc.task.vm.lock();
-        if interrupted_ctx.rip >= 0x1000 {
-            if let Ok(ib) = vm.read_user_bytes(interrupted_ctx.rip, 8) {
-                reg_strs.push_str(&alloc::format!(
-                    " op={:02x}{:02x}{:02x}{:02x}_{:02x}{:02x}{:02x}{:02x}",
-                    ib[0], ib[1], ib[2], ib[3], ib[4], ib[5], ib[6], ib[7]
-                ));
-            }
-        }
-        if interrupted_ctx.rsp >= 0x1000 {
-            if let Ok(sb) = vm.read_user_bytes(interrupted_ctx.rsp, 16) {
-                let r0 = u64::from_le_bytes(sb[0..8].try_into().unwrap_or([0; 8]));
-                let r1 = u64::from_le_bytes(sb[8..16].try_into().unwrap_or([0; 8]));
-                reg_strs.push_str(&alloc::format!(" ret0=0x{:x} ret1=0x{:x}", r0, r1));
-            }
-        }
-        for (rn, rv) in [
-            ("rax", interrupted_ctx.rax), ("rcx", interrupted_ctx.rcx), ("rdi", interrupted_ctx.rdi),
-            ("rsi", interrupted_ctx.rsi), ("rdx", interrupted_ctx.rdx), ("rbx", interrupted_ctx.rbx),
-            ("r12", interrupted_ctx.r12), ("r13", interrupted_ctx.r13), ("r14", interrupted_ctx.r14),
-            ("r15", interrupted_ctx.r15),
-        ] {
-            if rv >= 0x1000 {
-                if let Ok(s) = vm.read_user_cstring(rv, 160) {
-                    if s.len() >= 3
-                        && s.bytes().all(|b| {
-                            (0x20..=0x7E).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t')
-                        })
-                    {
-                        reg_strs.push_str(&alloc::format!(" {}='{}'", rn, s));
-                    }
-                }
-            }
-        }
-    }
-    rxnu_hal::kprintln!(
-        "[rxnu-bsd] User exception vec={} (err=0x{:x}, addr=0x{:x}, rip=0x{:x}) in pid={} ('{}') -> fatal signal {}{}",
-        vector, error_code, fault_addr, interrupted_ctx.rip, proc.pid, proc.comm.lock().as_str(), signo, reg_strs
+    debug_hooks::log_fatal_user_crash(
+        &proc,
+        cur_tid,
+        vector,
+        error_code,
+        fault_addr,
+        signo,
+        interrupted_ctx,
     );
     match sched.terminate_current_entry(-(signo as i32), true) {
         SyscallAction::SwitchToRing3Context(next_ctx) => UserExceptionAction::SwitchTo(next_ctx),

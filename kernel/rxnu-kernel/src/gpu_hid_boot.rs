@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use bus_pcie::PciBus;
-use drv_gop_fb::{GopFramebufferBackend, GopScanoutMirror};
+use drv_gop_fb::GopFramebufferBackend;
 use drv_hid_input::{HidEventQueue, VirtioHidDriver};
 use drv_iographics::IoGBounds;
 use drv_virtio_gpu::iographics_bridge::register_virtio_framebuffer_primary;
@@ -21,29 +21,9 @@ use rio_kit::{BusManager, IoRegistry};
 use rxnu_bsd::errno::Errno;
 use rxnu_bsd::vfs::display_ctl::register_hw_display_edid_hooks;
 use rxnu_bsd::vfs::{register_hw_hid_and_display_hooks, register_hw_rng_hooks, RamFs};
-use rxnu_hal::boot_proto::FramebufferInfo;
-use rxnu_hal::io::IoMem;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
 use rxnu_hal::sync::IrqSpinLock;
-
-struct KernelGopVirtioScanoutMirror {
-    mirror: Arc<VirtioGopScanoutMirror>,
-}
-
-impl GopScanoutMirror for KernelGopVirtioScanoutMirror {
-    fn on_gop_vblank(
-        &self,
-        gop_vram: &IoMem,
-        fb_info: FramebufferInfo,
-        dims_and_pps: (u32, u32, u32),
-        vbl_seq: u64,
-        cursor_dirty_seq: u64,
-    ) {
-        self.mirror
-            .on_gop_vblank(gop_vram, fb_info, dims_and_pps, vbl_seq, cursor_dirty_seq);
-    }
-}
 
 static PROD_HID_STATE: IrqSpinLock<Option<(Arc<VirtioHidDriver>, Arc<HidEventQueue>)>> =
     IrqSpinLock::new(None);
@@ -280,15 +260,15 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                     vram_kib
                 );
             } else if let Some(ref gop_fb) = gfx.gop_backend {
+                // Keep the VirtIO-GPU scanout mirror available for explicit `/dev/gpu` on-demand
+                // `sync_now()` queries, without scanning all 4 MiB of Bochs VGA BAR0 on every
+                // 20 Hz VBlank tick when `AppleGOPFramebuffer@0` is the active display head.
                 let mirror =
                     VirtioGopScanoutMirror::new(iosurface_svc.clone(), Some(Arc::clone(&gpu)));
-                gop_fb.attach_scanout_mirror(Arc::new(KernelGopVirtioScanoutMirror {
-                    mirror: Arc::clone(&mirror),
-                }));
                 *PROD_GOP_MIRROR_STATE.lock() = Some((Arc::clone(gop_fb), mirror));
                 let (mw, mh, _) = gop_fb.effective_dimensions();
                 kprintln!(
-                    "[pid 0: kernel_task] Dual-Head GOP->VirtIO-GPU live scanout mirror armed: AppleGOPFramebuffer@0 ({}x{}) -> VirtIO-GPU scanout 0 (lazy activation on WindowServer VRAM map)",
+                    "[pid 0: kernel_task] Dual-Head GOP->VirtIO-GPU on-demand mirror registered: AppleGOPFramebuffer@0 ({}x{}) primary (zero-VBlank-overhead mode)",
                     mw,
                     mh
                 );

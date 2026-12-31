@@ -50,7 +50,6 @@ use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, StorageEr
 static PROD_E1000E_PUMP: IrqSpinLock<Option<(Arc<E1000eController>, Arc<NetStack>, u64)>> =
     IrqSpinLock::new(None);
 static LAST_VBL_PUMP_NS: AtomicU64 = AtomicU64::new(0);
-static LAST_NET_PUMP_NS: AtomicU64 = AtomicU64::new(0);
 
 fn prod_hw_e1000e_socket_pump() {
     let now_ns = monotonic_ns();
@@ -62,27 +61,19 @@ fn prod_hw_e1000e_socket_pump() {
     {
         let _ = drv_iographics::tick_all_framebuffers_vblank(now_ns);
     }
-    let prev_net = LAST_NET_PUMP_NS.load(Ordering::Relaxed);
-    if now_ns < prev_net.saturating_add(250_000)
-        || LAST_NET_PUMP_NS
-            .compare_exchange(prev_net, now_ns, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
-        return;
-    }
     let Some((nic, stack, last_rto_us)) = PROD_E1000E_PUMP.lock().clone() else {
         return;
     };
     let now_us = now_ns / 1_000;
     stack.sync_clock_us(now_us);
-    for tx in stack.drain_nic_tx_frames() {
-        let _ = nic.transmit_ethernet_frame(&tx);
+    let tx_pre = stack.drain_nic_tx_frames();
+    if !tx_pre.is_empty() {
+        let _ = nic.transmit_ethernet_frames_batch(&tx_pre);
     }
-    for _ in 0..32 {
-        let Some(rx) = nic.poll_receive_frame() else {
-            break;
-        };
-        let _ = stack.ingest_ethernet_frame(&rx);
+    let rx_frames = nic.poll_receive_frames_batch(128);
+    if !rx_frames.is_empty() {
+        let _ = stack.ingest_ethernet_frames_batch(&rx_frames);
+        rxnu_bsd::sched::note_hw_net_rx_activity();
     }
     if now_us >= last_rto_us.saturating_add(25_000) {
         let _ = stack.poll_retransmit_timers(now_us);
@@ -90,10 +81,15 @@ fn prod_hw_e1000e_socket_pump() {
             slot.2 = now_us;
         }
     }
-    for tx in stack.drain_nic_tx_frames() {
-        let _ = nic.transmit_ethernet_frame(&tx);
+    let tx_post = stack.drain_nic_tx_frames();
+    if !tx_post.is_empty() {
+        let _ = nic.transmit_ethernet_frames_batch(&tx_post);
     }
 }
+
+/// Default LBA48 SATA probing window (`128 GiB`) so multi-volume desktop GPT+APFS images
+/// (`>= 20 GiB`) and trailing `RXNUOVL1` overlay partitions are fully addressable.
+pub(crate) const PROD_SATA_DEFAULT_MAX_SECTORS: u64 = 268_435_456;
 
 pub(crate) struct ProdSataBlockDevice {
     pub(crate) uc: Arc<dyn rio_kit::UserClient>,

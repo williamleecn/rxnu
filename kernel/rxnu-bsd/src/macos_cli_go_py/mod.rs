@@ -21,6 +21,7 @@ mod p64_ext;
 pub use crate::macos_cli_go_py_consts::*;
 
 use alloc::collections::BTreeMap;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rxnu_hal::arch::{AvxYmmHiArea, SavedRing3Context};
 use rxnu_hal::sync::IrqRwLock;
@@ -138,6 +139,13 @@ impl MacOsCliGoPyState {
 /// Kernel parity engine closing Darwin `x86_64` `sigaltstack`/`ucontext64_t`, `bsdthread_register` /
 /// `bsdthread_create`, thread-targeted `__pthread_kill`, and `EVFILT_USER` `NOTE_TRIGGER` gaps for
 /// unmodified macOS `go1.23.x` and `cpython-3.12`.
+static THREAD_PENDING_SIGS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn has_any_thread_pending_signal_globally() -> bool {
+    THREAD_PENDING_SIGS_ACTIVE.load(Ordering::Acquire) != 0
+}
+
 pub struct MacOsCliGoPyParitySubsystem {
     state: IrqRwLock<MacOsCliGoPyState>,
 }
@@ -221,13 +229,19 @@ impl MacOsCliGoPyParitySubsystem {
         }
         if sig != 0 {
             let mut st = self.state.write();
-            *st.thread_pending_sigs.entry((pid, target_tid)).or_insert(0) |= sig_bit(sig);
+            let entry = st.thread_pending_sigs.entry((pid, target_tid)).or_insert(0);
+            *entry |= sig_bit(sig);
+            THREAD_PENDING_SIGS_ACTIVE.store(st.thread_pending_sigs.len(), Ordering::Release);
         }
         Ok(())
     }
 
     /// Checks whether `(pid, tid)` has any unmasked thread-targeted signal queued via `queue_pthread_kill`.
+    #[inline]
     pub fn has_thread_pending_signal(&self, pid: u32, tid: u64, blocked_mask: u32) -> bool {
+        if THREAD_PENDING_SIGS_ACTIVE.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let st = self.state.read();
         let Some(&pending) = st.thread_pending_sigs.get(&(pid, tid)) else {
             return false;
@@ -242,6 +256,9 @@ impl MacOsCliGoPyParitySubsystem {
         tid: u64,
         blocked_mask: u32,
     ) -> Option<u32> {
+        if THREAD_PENDING_SIGS_ACTIVE.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let unblocked = !(blocked_mask & !UNBLOCKABLE_SIG_MASK);
         {
             let st_r = self.state.read();
@@ -250,13 +267,20 @@ impl MacOsCliGoPyParitySubsystem {
             }
         }
         let mut st = self.state.write();
-        let pending = st.thread_pending_sigs.get_mut(&(pid, tid))?;
-        let deliverable = *pending & !(blocked_mask & !UNBLOCKABLE_SIG_MASK);
-        if deliverable == 0 {
-            return None;
+        let (sig, now_zero) = {
+            let pending = st.thread_pending_sigs.get_mut(&(pid, tid))?;
+            let deliverable = *pending & !(blocked_mask & !UNBLOCKABLE_SIG_MASK);
+            if deliverable == 0 {
+                return None;
+            }
+            let sig = deliverable.trailing_zeros() + 1;
+            *pending &= !sig_bit(sig);
+            (sig, *pending == 0)
+        };
+        if now_zero {
+            st.thread_pending_sigs.remove(&(pid, tid));
+            THREAD_PENDING_SIGS_ACTIVE.store(st.thread_pending_sigs.len(), Ordering::Release);
         }
-        let sig = deliverable.trailing_zeros() + 1;
-        *pending &= !sig_bit(sig);
         Some(sig)
     }
 }

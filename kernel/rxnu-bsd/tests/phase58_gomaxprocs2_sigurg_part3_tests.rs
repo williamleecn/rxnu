@@ -289,7 +289,7 @@ fn test_m287b_3_sigurg_interrupts_ulock_wait_ulf_no_errno_neg_eintr_and_standard
             PreemptDecision::SwitchTo(c) => c.r8,
             other => panic!("expected SwitchTo M0 SIGURG, got {:?}", other),
         };
-        let (c1, _) = s.claim_ready_task_for_cpu(1).unwrap();
+        let (c1, _, _, _, _) = s.claim_ready_task_for_cpu(1).unwrap();
         (u0, c1.r8)
     });
 

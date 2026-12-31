@@ -373,8 +373,20 @@ impl XnuSyscallRouter {
                     Err(kr) => kr.code() as i64,
                 }
             }
+            51 => {
+                // XNU `bsd/vm/dp_backing_file.c:macx_triggers(hi_water, low_water, flags, alert_port)`:
+                // `SWAP_COMPACT_DISABLE (0x10)` / `SWAP_COMPACT_ENABLE (0x20)` succeed for root
+                // (`euid == 0`), matching `/sbin/launchd` early-boot `macx_triggers(0, 0, 0x20, 0)`.
+                const SWAP_COMPACT_MASK: u32 = 0x10 | 0x20;
+                let flags = frame.arg2_rdx as u32;
+                if (flags & SWAP_COMPACT_MASK) != 0 && proc.euid.load(Ordering::Acquire) == 0 {
+                    KernReturn::Success.code() as i64
+                } else {
+                    KernReturn::Failure.code() as i64
+                }
+            }
             58 | 63 => KernReturn::Success.code() as i64,
-            48 | 49 | 51..=53 | 96 => KernReturn::Failure.code() as i64,
+            48 | 49 | 52 | 53 | 96 => KernReturn::Failure.code() as i64,
             _ => {
                 if proc.task.is_single_user_null_bootstrap() {
                     let c = ENOSYS_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);

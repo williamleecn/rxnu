@@ -216,3 +216,105 @@ fn test_m67_work_interval_create2_join_coreaudio_qos_boost_deadline_notify_and_k
         summary
     );
 }
+
+#[test]
+fn test_m67_work_interval_instance_start_update_finish() {
+    let vfs = RamFs::new(true);
+    let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let router = XnuSyscallRouter::new(mig);
+    let proc = BsdProcess::spawn_new(6702, 0, Arc::clone(&vfs), false);
+    let mut stats = SyscallStats::default();
+
+    let va = proc
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0x3200_0000, false, true, 4096, 0, VmProt::RW)
+        .unwrap();
+
+    // Create joinable CA_CLIENT interval (flags = 0x3000_0001, matching AppKit VBL monitor).
+    let mut create_params = [0u8; 16];
+    create_params[12..16].copy_from_slice(&0x3000_0001u32.to_le_bytes());
+    proc.task.vm.lock().write_user_bytes(va, &create_params).unwrap();
+    assert!(matches!(
+        router.dispatch(
+            &proc,
+            &bsd_frame(SYS_WORK_INTERVAL_CTL, WORK_INTERVAL_OPERATION_CREATE2 as u64, 0, va, 16, 0, 0),
+            &mut stats,
+        ),
+        SyscallAction::ReturnToUser(0)
+    ));
+    let out_cp = proc.task.vm.lock().read_user_bytes(va, 16).unwrap();
+    let wi_id = u64::from_le_bytes(out_cp[0..8].try_into().unwrap());
+
+    // Prepare 96-byte work_interval_instance_data at va + 128.
+    let inst_va = va + 128;
+    let mut inst = [0u8; WORK_INTERVAL_INSTANCE_DATA_SIZE];
+    inst[0..8].copy_from_slice(&wi_id.to_le_bytes());
+    inst[16..24].copy_from_slice(&1_000_000u64.to_le_bytes());
+    inst[24..32].copy_from_slice(&1_500_000u64.to_le_bytes());
+    inst[32..40].copy_from_slice(&2_000_000u64.to_le_bytes());
+    proc.task.vm.lock().write_user_bytes(inst_va, &inst).unwrap();
+
+    // START (op=6) writes a non-zero instance_id at offset +8.
+    assert!(matches!(
+        router.dispatch(
+            &proc,
+            &bsd_frame(
+                SYS_WORK_INTERVAL_CTL,
+                WORK_INTERVAL_OPERATION_START as u64,
+                wi_id,
+                inst_va,
+                WORK_INTERVAL_INSTANCE_DATA_SIZE as u64,
+                0,
+                0,
+            ),
+            &mut stats,
+        ),
+        SyscallAction::ReturnToUser(0)
+    ));
+    let id_after_start = u64::from_le_bytes(
+        proc.task.vm.lock().read_user_bytes(inst_va + 8, 8).unwrap().try_into().unwrap(),
+    );
+    assert!(id_after_start != 0);
+
+    // UPDATE (op=7) succeeds cleanly.
+    assert!(matches!(
+        router.dispatch(
+            &proc,
+            &bsd_frame(
+                SYS_WORK_INTERVAL_CTL,
+                WORK_INTERVAL_OPERATION_UPDATE as u64,
+                wi_id,
+                inst_va,
+                WORK_INTERVAL_INSTANCE_DATA_SIZE as u64,
+                0,
+                0,
+            ),
+            &mut stats,
+        ),
+        SyscallAction::ReturnToUser(0)
+    ));
+
+    // FINISH (op=8) succeeds and clears instance_id at offset +8.
+    assert!(matches!(
+        router.dispatch(
+            &proc,
+            &bsd_frame(
+                SYS_WORK_INTERVAL_CTL,
+                WORK_INTERVAL_OPERATION_FINISH as u64,
+                wi_id,
+                inst_va,
+                WORK_INTERVAL_INSTANCE_DATA_SIZE as u64,
+                0,
+                0,
+            ),
+            &mut stats,
+        ),
+        SyscallAction::ReturnToUser(0)
+    ));
+    let id_after_finish = u64::from_le_bytes(
+        proc.task.vm.lock().read_user_bytes(inst_va + 8, 8).unwrap().try_into().unwrap(),
+    );
+    assert_eq!(id_after_finish, 0);
+}

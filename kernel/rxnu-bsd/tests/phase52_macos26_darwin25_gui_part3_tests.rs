@@ -14,8 +14,12 @@ use rxnu_bsd::sandbox_consts::{
     SANDBOX_FILTER_PATH, SANDBOX_SYSCALL_APPLY, SANDBOX_SYSCALL_CHECK,
 };
 use rxnu_bsd::syscall::consts::{
-    SYS_CSOPS, SYS_MAC_SYSCALL, SYS_MEMORYSTATUS_GET_LEVEL, SYS_PROC_INFO,
+    MAP_ANON, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, SYS_CLOSE, SYS_CSOPS, SYS_FTRUNCATE,
+    SYS_GUARDED_OPEN_DPROTECTED_NP, SYS_MAC_SYSCALL, SYS_MEMORYSTATUS_GET_LEVEL, SYS_MMAP,
+    SYS_MUNMAP, SYS_OPENAT_DPROTECTED_NP, SYS_OPEN_DPROTECTED_NP, SYS_OPEN_EXTENDED, SYS_PREAD,
+    SYS_PROC_INFO, SYS_PWRITE, SYS_RENAME,
 };
+use rxnu_bsd::vfs::{O_CREAT, O_RDONLY, O_RDWR, O_TRUNC};
 use rxnu_bsd::syscall::proc_info_consts::{
     PROC_DIRTYCONTROL_CLEAR, PROC_DIRTYCONTROL_GET, PROC_DIRTYCONTROL_SET, PROC_DIRTYCONTROL_TRACK,
     PROC_DIRTY_ALLOWS_IDLE_EXIT, PROC_DIRTY_ALLOW_IDLE_EXIT, PROC_DIRTY_IS_DIRTY, PROC_DIRTY_TRACK,
@@ -238,4 +242,185 @@ fn test_p52_02_activity_monitor_and_sysmond_proc_info_memorystatus_csops_and_san
         1
     );
     assert_eq!(call_ok(&router, &proc, bsd(SYS_MAC_SYSCALL, pol_va, 22, arg_va, 0, 0, 0), &mut st), 0);
+
+    // 4. Real Darwin 24/25 `sandbox_check(pid, NULL, 0)` wire layout (`[out_ptr, pid, op_ptr]`)
+    //    must report `*out_ptr == 1` even after permissive `AppSandbox` bytecode apply!
+    let bc_va = sc + 0x600;
+    let out_va = sc + 0x680;
+    let d24_chk_va = sc + 0x700;
+    vm_write(&proc, bc_va, &[0x00, 0x01, 0x02, 0x03]);
+    let mut bc_arg = [0u8; 32];
+    bc_arg[0..8].copy_from_slice(&bc_va.to_le_bytes());
+    bc_arg[8..16].copy_from_slice(&4u64.to_le_bytes());
+    vm_write(&proc, sc + 0x640, &bc_arg);
+    assert_eq!(
+        call_ok(&router, &proc, bsd(SYS_MAC_SYSCALL, pol_va, SANDBOX_SYSCALL_APPLY as u64, sc + 0x640, 0, 0, 0), &mut st),
+        0
+    );
+    vm_write(&proc, out_va, &0u64.to_le_bytes());
+    let mut d24_chk = [0u8; 40];
+    d24_chk[0..8].copy_from_slice(&out_va.to_le_bytes());
+    d24_chk[8..16].copy_from_slice(&5202i64.to_le_bytes());
+    vm_write(&proc, d24_chk_va, &d24_chk);
+    assert_eq!(
+        call_ok(&router, &proc, bsd(SYS_MAC_SYSCALL, pol_va, SANDBOX_SYSCALL_CHECK as u64, d24_chk_va, 0, 0, 0), &mut st),
+        0
+    );
+    assert_eq!(u64::from_le_bytes(vm_read(&proc, out_va, 8).try_into().unwrap()), 1);
+    d24_chk[16..24].copy_from_slice(&op_va.to_le_bytes());
+    vm_write(&proc, d24_chk_va, &d24_chk);
+    assert_eq!(
+        call_ok(&router, &proc, bsd(SYS_MAC_SYSCALL, pol_va, SANDBOX_SYSCALL_CHECK as u64, d24_chk_va, 0, 0, 0), &mut st),
+        0
+    );
+    assert_eq!(u64::from_le_bytes(vm_read(&proc, out_va, 8).try_into().unwrap()), 0);
+}
+
+#[test]
+fn test_phase52_open_dprotected_mode_and_map_shared_regular_file_coherency() {
+    let vfs = RamFs::new(true);
+    let (router, writer, sc) = new_router_and_proc(Arc::clone(&vfs), 5210);
+    let reader = BsdProcess::spawn_new_with_ppid(5211, 1, 501, Arc::clone(&vfs), false);
+    let rsc = reader
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0, true, false, 0x4000, 0, VmProt::RW)
+        .unwrap();
+    let mut st = SyscallStats::default();
+
+    // 1. `#216 open_dprotected_np(path, O_RDWR|O_CREAT|O_TRUNC, class=4, dpflags=0, mode=0600)`
+    //    must honor arg4_r8 (0600), NOT arg2_rdx (class=4 -> 0004).
+    let tmp_path = "/tmp/store.index.tmp";
+    let final_path = "/tmp/store.index";
+    write_cstr(&writer, sc, tmp_path);
+    write_cstr(&writer, sc + 0x100, final_path);
+    let fd = call_ok(
+        &router,
+        &writer,
+        bsd(SYS_OPEN_DPROTECTED_NP, sc, (O_RDWR | O_CREAT | O_TRUNC) as u64, 4, 0, 0o600, 0),
+        &mut st,
+    );
+    assert!(fd >= 0);
+    let stat_tmp = vfs.stat_path_ex(tmp_path, true).unwrap();
+    assert_eq!(stat_tmp.mode & 0o777, 0o600, "open_dprotected_np must use arg4 mode, not class=4");
+
+    // 1b. `#277 open_extended`, `#218 openat_dprotected_np`, `#484 guarded_open_dprotected_np` modes.
+    let ext_path = "/tmp/ext_mode.bin";
+    write_cstr(&writer, sc + 0x200, ext_path);
+    let fd_ext = call_ok(
+        &router,
+        &writer,
+        bsd(SYS_OPEN_EXTENDED, sc + 0x200, (O_RDWR | O_CREAT | O_TRUNC) as u64, u32::MAX as u64, u32::MAX as u64, 0o640, 0),
+        &mut st,
+    );
+    assert_eq!(vfs.stat_path_ex(ext_path, true).unwrap().mode & 0o777, 0o640);
+    assert_eq!(call_ok(&router, &writer, bsd(SYS_CLOSE, fd_ext as u64, 0, 0, 0, 0, 0), &mut st), 0);
+
+    let at_path = "/tmp/at_dprot.bin";
+    write_cstr(&writer, sc + 0x240, at_path);
+    let fd_at = call_ok(
+        &router,
+        &writer,
+        bsd(SYS_OPENAT_DPROTECTED_NP, (-2i32) as u64, sc + 0x240, (O_RDWR | O_CREAT | O_TRUNC) as u64, 4, 0, 0o640),
+        &mut st,
+    );
+    assert_eq!(vfs.stat_path_ex(at_path, true).unwrap().mode & 0o777, 0o640);
+    assert_eq!(call_ok(&router, &writer, bsd(SYS_CLOSE, fd_at as u64, 0, 0, 0, 0, 0), &mut st), 0);
+
+    let gd_path = "/tmp/guarded_dprot.bin";
+    write_cstr(&writer, sc + 0x280, gd_path);
+    vm_write(&writer, sc + 0x2C0, &0x1122_3344_5566_7788u64.to_le_bytes());
+    let stack_va = writer
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0, true, false, 0x2000, 0, VmProt::RW)
+        .unwrap();
+    vm_write(&writer, stack_va + 8, &(0o644u64).to_le_bytes());
+    let mut gd_frame = bsd(
+        SYS_GUARDED_OPEN_DPROTECTED_NP,
+        sc + 0x280,
+        sc + 0x2C0,
+        0x1,
+        (O_RDWR | O_CREAT | O_TRUNC) as u64,
+        4,
+        0,
+    );
+    gd_frame.user_rsp = stack_va;
+    let fd_gd = call_ok(&router, &writer, gd_frame, &mut st);
+    assert!(fd_gd >= 0);
+    assert_eq!(vfs.stat_path_ex(gd_path, true).unwrap().mode & 0o777, 0o644);
+
+    // 2. Exact IconServices `_ISMutableStoreIndex_makeBackedByFileAtURL:` sequence:
+    //    - extend file to 8192 zero bytes
+    //    - `old_bytes = mmap(ANON, 8192)` with header `(11, 1, 0, 4000)`
+    //    - `mapped_addr = mmap(NULL, 8192, RW, MAP_SHARED, fd, 0)`
+    //    - copy `old_bytes -> mapped_addr` (simulating `vm_copy`)
+    //    - `mmap(old_bytes, 8192, RW, MAP_SHARED|MAP_FIXED, fd, 0)`
+    //    - `munmap(mapped_addr, 8192)`
+    //    - `rename(tmp_path, final_path)`
+    assert_eq!(call_ok(&router, &writer, bsd(SYS_FTRUNCATE, fd as u64, 8192, 0, 0, 0, 0), &mut st), 0);
+    let old_bytes = call_ok(
+        &router,
+        &writer,
+        bsd(SYS_MMAP, 0, 8192, 3, (MAP_PRIVATE | MAP_ANON) as u64, (-1i32) as u64, 0),
+        &mut st,
+    ) as u64;
+    let mut hdr = [0u8; 16];
+    hdr[0..4].copy_from_slice(&11u32.to_le_bytes());
+    hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+    hdr[8..12].copy_from_slice(&0u32.to_le_bytes());
+    hdr[12..16].copy_from_slice(&4000u32.to_le_bytes());
+    vm_write(&writer, old_bytes, &hdr);
+
+    let mapped_addr = call_ok(
+        &router,
+        &writer,
+        bsd(SYS_MMAP, 0, 8192, 3, MAP_SHARED as u64, fd as u64, 0),
+        &mut st,
+    ) as u64;
+    let snap = vm_read(&writer, old_bytes, 8192);
+    vm_write(&writer, mapped_addr, &snap);
+
+    let fixed_ret = call_ok(
+        &router,
+        &writer,
+        bsd(SYS_MMAP, old_bytes, 8192, 3, (MAP_SHARED | MAP_FIXED) as u64, fd as u64, 0),
+        &mut st,
+    ) as u64;
+    assert_eq!(fixed_ret, old_bytes);
+    assert_eq!(call_ok(&router, &writer, bsd(SYS_MUNMAP, mapped_addr, 8192, 0, 0, 0, 0), &mut st), 0);
+
+    // `old_bytes` MUST still contain `(11, 1, 0, 4000)` (NOT overwritten by zeros!).
+    let got_hdr = vm_read(&writer, old_bytes, 16);
+    assert_eq!(got_hdr, hdr, "MAP_SHARED|MAP_FIXED must see live writes from prior MAP_SHARED");
+
+    // Rename temp file -> final store.index, then open & MAP_SHARED read-only in a second process.
+    assert_eq!(call_ok(&router, &writer, bsd(SYS_RENAME, sc, sc + 0x100, 0, 0, 0, 0), &mut st), 0);
+    write_cstr(&reader, rsc, final_path);
+    let rfd = call_ok(
+        &router,
+        &reader,
+        bsd(rxnu_bsd::syscall::consts::SYS_OPEN, rsc, O_RDONLY as u64, 0, 0, 0, 0),
+        &mut st,
+    );
+    let rmap = call_ok(
+        &router,
+        &reader,
+        bsd(SYS_MMAP, 0, 8192, 1, MAP_SHARED as u64, rfd as u64, 0),
+        &mut st,
+    ) as u64;
+    assert_eq!(vm_read(&reader, rmap, 16), hdr);
+
+    // Live write in writer (`count = 42`) MUST appear immediately in reader's MAP_SHARED and pread!
+    vm_write(&writer, old_bytes + 8, &42u32.to_le_bytes());
+    assert_eq!(u32::from_le_bytes(vm_read(&reader, rmap + 8, 4).try_into().unwrap()), 42);
+    assert_eq!(call_ok(&router, &reader, bsd(SYS_PREAD, rfd as u64, rsc + 0x200, 16, 0, 0, 0), &mut st), 16);
+    assert_eq!(u32::from_le_bytes(vm_read(&reader, rsc + 0x208, 4).try_into().unwrap()), 42);
+
+    // `pwrite` through fd must also propagate immediately into the live MAP_SHARED mapping.
+    vm_write(&writer, sc + 0x300, &99u32.to_le_bytes());
+    assert_eq!(call_ok(&router, &writer, bsd(SYS_PWRITE, fd as u64, sc + 0x300, 4, 8, 0, 0), &mut st), 4);
+    assert_eq!(u32::from_le_bytes(vm_read(&reader, rmap + 8, 4).try_into().unwrap()), 99);
 }

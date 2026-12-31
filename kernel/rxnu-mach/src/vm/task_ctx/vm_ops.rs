@@ -17,6 +17,10 @@ impl TaskVmSpace {
             vmas: BTreeMap::new(),
             resident: BTreeMap::new(),
             borrowed_ro_pages: 0,
+            deferred_tlb_frames: Vec::new(),
+            deferred_tlb_unmaps: 0,
+            deferred_tlb_min_va: u64::MAX,
+            deferred_tlb_max_va: 0,
             demand_faults_resolved: 0,
             cow_faults_resolved: 0,
             file_faults_resolved: 0,
@@ -27,6 +31,10 @@ impl TaskVmSpace {
         if is_final_drop
             && matches!(&self.pmap_mode, VmPmapMode::IsolatedCr3(up) if Arc::strong_count(up) == 1)
         {
+            dealloc_frames_batch(&mut self.deferred_tlb_frames);
+            self.deferred_tlb_unmaps = 0;
+            self.deferred_tlb_min_va = u64::MAX;
+            self.deferred_tlb_max_va = 0;
             let _ = core::mem::take(&mut self.resident);
             self.vmas.clear();
             self.borrowed_ro_pages = 0;
@@ -34,8 +42,10 @@ impl TaskVmSpace {
             return;
         }
 
-        let mut min_va: Option<u64> = None;
-        let mut max_va: u64 = 0;
+        let mut min_va: Option<u64> = (self.deferred_tlb_unmaps > 0
+            && self.deferred_tlb_min_va <= self.deferred_tlb_max_va)
+            .then_some(self.deferred_tlb_min_va);
+        let mut max_va: u64 = if min_va.is_some() { self.deferred_tlb_max_va } else { 0 };
         for vma in self.vmas.values() {
             let (_, span) = self
                 .pmap_mode
@@ -52,6 +62,10 @@ impl TaskVmSpace {
             let page_count = (((max_va - lo) / (PAGE_SIZE as u64)) + 1) as usize;
             self.pmap_mode.shootdown_tlb_range(lo, page_count);
         }
+        dealloc_frames_batch(&mut self.deferred_tlb_frames);
+        self.deferred_tlb_unmaps = 0;
+        self.deferred_tlb_min_va = u64::MAX;
+        self.deferred_tlb_max_va = 0;
     }
 
     /// Clears all user-space VMAs and PTE mappings (including `PTE_BORROWED_RO`) in place for `execve` (`#59`).
@@ -105,6 +119,7 @@ impl TaskVmSpace {
         size_bytes: usize,
         prot: VmProt,
         allow_jit_rwx: bool,
+        promote_non_jit_rwx: bool,
     ) -> Result<(), KernReturn> {
         if (vaddr & 0xFFF) != 0 || size_bytes == 0 {
             return Err(KernReturn::InvalidArgument);
@@ -115,8 +130,9 @@ impl TaskVmSpace {
         if end_va > USER_CANONICAL_LIMIT || self.find_vma_containing(vaddr).is_none() {
             return Err(KernReturn::InvalidAddress);
         }
+        self.flush_deferred_tlb_if_overlaps(vaddr, aligned_size);
 
-        if allow_jit_rwx && prot.writable && prot.executable {
+        if allow_jit_rwx && prot.writable && prot.executable && !promote_non_jit_rwx {
             let mut cur = vaddr;
             while cur < end_va {
                 let vma = self.find_vma_containing(cur).ok_or(KernReturn::InvalidAddress)?;
@@ -137,6 +153,9 @@ impl TaskVmSpace {
         for k in vma_keys {
             if let Some(vma) = self.vmas.get_mut(&k) {
                 vma.prot = prot;
+                if promote_non_jit_rwx && prot.writable && prot.executable {
+                    vma.is_jit = true;
+                }
             }
         }
 
@@ -212,15 +231,31 @@ impl TaskVmSpace {
     }
 
     pub fn mprotect_region(&mut self, vaddr: u64, size_bytes: usize, prot: VmProt) -> Result<(), KernReturn> {
-        self.mprotect_region_inner(vaddr, size_bytes, prot, false)
+        self.mprotect_region_inner(vaddr, size_bytes, prot, false, false)
     }
 
     pub fn mprotect_region_raw(&mut self, vaddr: u64, size_bytes: usize, raw_prot: i32) -> Result<(), KernReturn> {
+        self.mprotect_region_raw_allow_rwx(vaddr, size_bytes, raw_prot, false)
+    }
+
+    pub fn mprotect_region_raw_allow_rwx(
+        &mut self,
+        vaddr: u64,
+        size_bytes: usize,
+        raw_prot: i32,
+        promote_non_jit_rwx: bool,
+    ) -> Result<(), KernReturn> {
         let masked = raw_prot & 0x07;
         if (masked & 0x06) != 0x06 {
             self.mprotect_region(vaddr, size_bytes, VmProt::from_mach_prot(masked)?)
         } else {
-            self.mprotect_region_inner(vaddr, size_bytes, VmProt::from_mach_prot_for_jit(masked, true)?, true)
+            self.mprotect_region_inner(
+                vaddr,
+                size_bytes,
+                VmProt::from_mach_prot_for_jit(masked, true)?,
+                true,
+                promote_non_jit_rwx,
+            )
         }
     }
 

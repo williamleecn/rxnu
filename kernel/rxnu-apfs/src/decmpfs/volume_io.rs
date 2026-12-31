@@ -5,6 +5,9 @@
 
 #[path = "volume_io_p63.rs"]
 mod volume_io_p63;
+pub use self::volume_io_p63::{
+    decode_prepared_window, DecodedCompressedWindow, PreparedCompressedWindow,
+};
 
 use alloc::sync::Arc;
 use alloc::vec;

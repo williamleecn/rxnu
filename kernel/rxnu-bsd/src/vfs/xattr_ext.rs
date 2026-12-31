@@ -209,7 +209,7 @@ impl RamFs {
             let slave_path = pair.slave_dev_path();
             self.pty_slots.lock().insert(idx, Arc::clone(&pair));
             self.files
-                .lock()
+                .write()
                 .insert(slave_path, VfsEntry::PtySlave(Arc::clone(&pair)));
             return Ok(VfsEntry::PtyMaster(pair));
         }
@@ -235,13 +235,13 @@ impl RamFs {
         if let Some(pair) = recycled {
             let slave_path = pair.slave_dev_path();
             self.files
-                .lock()
+                .write()
                 .insert(slave_path, VfsEntry::PtySlave(Arc::clone(&pair)));
             return Ok(VfsEntry::PtyMaster(pair));
         }
         if self.default_pty.is_unused() {
             self.default_pty.reset_for_reuse();
-            self.files.lock().insert(
+            self.files.write().insert(
                 String::from("/dev/ttys000"),
                 VfsEntry::PtySlave(Arc::clone(&self.default_pty)),
             );
@@ -255,6 +255,7 @@ impl RamFs {
     }
 
     pub fn register_kqueue_watcher_for_pid(&self, owner_pid: u32, kq: &Arc<KqueueInstance>) {
+        kq.set_owner_pid(owner_pid);
         let mut g = self.proc_kqueues.lock();
         g.retain(|(_, w)| w.strong_count() > 0);
         g.push((owner_pid, Arc::downgrade(kq)));

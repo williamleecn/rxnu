@@ -49,8 +49,8 @@ pub fn validate_itimer_which(which: i32) -> BsdResult<()> {
     }
 }
 
-/// Decodes and validates a 32-byte Darwin `struct itimerval`
-/// (`tv_sec: __darwin_time_t` = `i64`, `tv_usec: __darwin_suseconds_t` = `i32` + 4B padding).
+/// Decodes and validates a 32-byte Darwin LP64 `struct itimerval`
+/// (`tv_sec: __darwin_time_t` = `i64`, `tv_usec: __darwin_suseconds_t` = `i32` + 4B stack padding).
 pub fn decode_itimerval(raw: &[u8]) -> BsdResult<[i64; 4]> {
     if raw.len() != DARWIN_ITIMERVAL_SIZE {
         return Err(Errno::Einval);
@@ -69,7 +69,7 @@ pub fn decode_itimerval(raw: &[u8]) -> BsdResult<[i64; 4]> {
     Ok([interval_sec, interval_usec, value_sec, value_usec])
 }
 
-/// Encodes a validated `[i64; 4]` interval timer tuple into 32-byte Darwin wire format
+/// Encodes a validated `[i64; 4]` interval timer tuple into 32-byte Darwin LP64 wire format
 /// (`i64` `tv_sec` + `i32` `tv_usec` + zeroed 4-byte padding).
 #[inline]
 pub fn encode_itimerval(vals: [i64; 4]) -> [u8; DARWIN_ITIMERVAL_SIZE] {
@@ -219,6 +219,7 @@ pub fn handle_sys_setsid_p67(proc: &BsdProcess) -> BsdResult<i64> {
     proc.sid.store(proc.pid, Ordering::Release);
     proc.pgid.store(proc.pid, Ordering::Release);
     *proc.ctty_dev.lock() = None;
+    crate::sched::smp_preempt::note_proc_classify_dirty();
     Ok(proc.pid as i64)
 }
 

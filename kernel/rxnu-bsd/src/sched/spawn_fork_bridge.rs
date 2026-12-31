@@ -96,6 +96,7 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
                     if (spawn_flags & crate::macos_cli_clang_git_consts::POSIX_SPAWN_START_SUSPENDED) != 0 {
                         proc.task.set_suspended(true);
                         sched.tasks[cur].state = SchedProcState::Ready;
+                        sched.smp_balancer.note_ready_idx(cur);
                         return sched.switch_to_next_ready_or_park_cpu(cur);
                     }
                 }
@@ -169,7 +170,7 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
     let child_tid = ((child_pid as u64) << 16) | 1;
     if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
         sched.stats.spawned_children += 1;
-        sched.tasks.push(ScheduledProcess {
+        let idx = sched.push_task(ScheduledProcess {
             proc: child_proc,
             tid: child_tid,
             is_main_thread: true,
@@ -180,6 +181,7 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
             io_wait_deadline_ns: None,
             sleep_is_post_syscall: false,
         });
+        sched.smp_balancer.note_ready_idx(idx);
         sched.notify_idle_aps_if_ready();
     }
     SyscallAction::ReturnToUser(0)
@@ -218,7 +220,7 @@ pub(super) fn handle_preempt_fork(fk_num: u32, frame: &SyscallFrame) -> SyscallA
     child_ctx.rflags |= 0x200;
     let child_tid = ((child_pid as u64) << 16) | 1;
     if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
-        sched.tasks.push(ScheduledProcess {
+        let idx = sched.push_task(ScheduledProcess {
             proc: child,
             tid: child_tid,
             is_main_thread: true,
@@ -229,6 +231,7 @@ pub(super) fn handle_preempt_fork(fk_num: u32, frame: &SyscallFrame) -> SyscallA
             io_wait_deadline_ns: None,
             sleep_is_post_syscall: false,
         });
+        sched.smp_balancer.note_ready_idx(idx);
         sched.notify_idle_aps_if_ready();
     }
     SyscallAction::ReturnDualToUser(child_pid as i64, 0)
@@ -327,7 +330,7 @@ pub(super) fn handle_preempt_bsdthread_create(frame: &SyscallFrame) -> SyscallAc
         proc.signals.lock().remove_thread_mask(tid);
         return SyscallAction::ReturnBsdError(Errno::Esrch.code());
     };
-    sched.tasks.push(ScheduledProcess {
+    let idx = sched.push_task(ScheduledProcess {
         proc,
         tid,
         is_main_thread: false,
@@ -338,6 +341,7 @@ pub(super) fn handle_preempt_bsdthread_create(frame: &SyscallFrame) -> SyscallAc
         io_wait_deadline_ns: None,
         sleep_is_post_syscall: false,
     });
+    sched.smp_balancer.note_ready_idx(idx);
     sched.notify_idle_aps_if_ready();
     SyscallAction::ReturnToUser(ret_val)
 }

@@ -12,14 +12,14 @@ mod page_cache;
 
 mod shared_frame_p65;
 pub use self::shared_frame_p65::SharedCowFrame;
-pub(crate) use self::shared_frame_p65::{alloc_populated_phys_frame, clone_immutable_sim_frame_box, copy_from_immutable_sim_frame, try_promote_hw_frame_to_immutable_pool, try_promote_sim_bytes_to_immutable_pool};
+pub(crate) use self::shared_frame_p65::{alloc_frame_with_reclaim, alloc_populated_phys_frame, clone_immutable_sim_frame_box, copy_from_immutable_sim_frame, try_promote_hw_frame_to_immutable_pool, try_promote_sim_bytes_to_immutable_pool};
 pub(in crate::vm) use self::page_cache::{
     CachedClusterSlot, CachedPageEntry, PageCacheKey, PopulatedClusterInput,
     GLOBAL_FILE_PAGE_CACHE,
 };
 pub(crate) use self::page_cache::{
-    align_up_page, record_global_cow_fault, record_global_demand_fault,
-    record_global_file_fault, ResidentPage, VmaArea, VmaSource,
+    align_up_page, reclaim_idle_page_cache_frames, record_global_cow_fault,
+    record_global_demand_fault, record_global_file_fault, ResidentPage, VmaArea, VmaSource,
 };
 pub use self::page_cache::{
     global_page_cache_stats, global_vm_fault_stats, invalidate_global_page_cache_file,
@@ -311,6 +311,20 @@ impl VmPmapMode {
             Self::HostSimulated(_) => {}
             Self::SharedKernelPmap => KERNEL_PMAP.shootdown_tlb_range(start_vaddr, page_count),
             Self::IsolatedCr3(up) => up.shootdown_tlb_range(start_vaddr, page_count),
+        }
+    }
+
+    pub(super) fn flush_local_tlb_range(&self, start_vaddr: u64, page_count: usize) {
+        if page_count == 0 {
+            return;
+        }
+        let cr3 = match self {
+            Self::HostSimulated(_) => return,
+            Self::SharedKernelPmap => KERNEL_PMAP.pml4_phys(),
+            Self::IsolatedCr3(up) => up.cr3_phys(),
+        };
+        if cr3 != 0 {
+            rxnu_hal::smp_tlb::flush_local_tlb_range(cr3, start_vaddr, page_count);
         }
     }
 

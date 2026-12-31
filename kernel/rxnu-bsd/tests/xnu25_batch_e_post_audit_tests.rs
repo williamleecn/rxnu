@@ -40,17 +40,19 @@ use rxnu_bsd::vfs::consts::{
 };
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::arch::{
-    encode_xnu_syscall, SyscallAction, SyscallFrame, MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES,
-    MACH_TRAP_KERNELRPC_PORT_GET_SET_STATUS, MACH_TRAP_PID_FOR_TASK,
-    MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT, SYSCALL_CLASS_MACH, SYSCALL_CLASS_UNIX,
+    encode_xnu_syscall, SyscallAction, SyscallFrame, MACH_TRAP_KERNELRPC_PORT_CONSTRUCT,
+    MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES, MACH_TRAP_KERNELRPC_PORT_GET_SET_STATUS,
+    MACH_TRAP_PID_FOR_TASK, MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT, SYSCALL_CLASS_MACH,
+    SYSCALL_CLASS_UNIX,
 };
 use rxnu_hal::executor::KernelExecutor;
+use rxnu_mach::kmsg::{copyin_port_right, copyout_port_right};
 use rxnu_mach::vm::VmProt;
 use rxnu_mach::wire::{
     finalize_mach_msg_size, mach_msgh_bits, MachMsgHeaderWire, MACH_MSG_TYPE_COPY_SEND,
-    MACH_MSG_TYPE_MAKE_SEND_ONCE, NDR_RECORD_X86_64,
+    MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_MSG_TYPE_MOVE_SEND, NDR_RECORD_X86_64,
 };
-use rxnu_mach::{IpcPort, KernReturn, KernelObject, PortName};
+use rxnu_mach::{IpcPort, KernReturn, KernelObject, PortName, MACH_NOTIFY_NO_SENDERS};
 use rxnu_mig_iokit::client_wire::{build_req_2862_service_open, build_req_2865_connect_method};
 use rxnu_mig_iokit::IokitMigServer;
 
@@ -172,6 +174,11 @@ fn test_batch_e2_mach_traps_bsdthread_ctl_proc_info_and_native_519() {
 
     assert_eq!(ok_val(&router, &proc, &mach_frame(MACH_TRAP_KERNELRPC_PORT_GET_SET_STATUS, 0, 0, 0, 0, 0)), KernReturn::InvalidArgument.code() as i64);
     assert_eq!(ok_val(&router, &proc, &mach_frame(MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT, 0, 0, 0, 0, 0)), KernReturn::Failure.code() as i64);
+    assert_eq!(ok_val(&router, &proc, &mach_frame(MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT, 0, 0, 0x20, 0, 0)), KernReturn::Failure.code() as i64);
+    let (_v0, _r0, _m0, router_root, proc_root, _b0) = new_env(1, 0);
+    proc_root.task.set_single_user_null_bootstrap(true);
+    assert_eq!(ok_val(&router_root, &proc_root, &mach_frame(MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT, 0, 0, 0x20, 0, 0)), KernReturn::Success.code() as i64);
+    assert_eq!(ok_val(&router_root, &proc_root, &mach_frame(MACH_TRAP_THREAD_DESTRUCT_SPECIAL_REPLY_PORT, 0, 0, 0x10, 0, 0)), KernReturn::Success.code() as i64);
     assert_eq!(err_val(&router, &proc, &unix_frame(SYS_REGISTER_UEXC_HANDLER, 0, 0, 0, 0, 0, 0)), Errno::Enosys.code());
 
     assert_eq!(ok_val(&router, &proc, &mach_frame(MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES, 0, 0xDEAD, 1, base, base + 64)), KernReturn::InvalidName.code() as i64);
@@ -292,4 +299,104 @@ fn test_batch_e3_vfs_immutable_append_guarded_searchfs_fcntl_xattr_and_atfdcwd()
     };
     assert!(found_cnt >= 1);
     assert!(state_out.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn test_batch_e4_mach_port_get_attributes_receive_status_and_fence_lifecycle() {
+    let (_vfs, _reg, _mig, router, ws_proc, base) = new_env(7504, 0);
+    let (_vfs2, _reg2, _mig2, _router2, client_proc, _base2) = new_env(7505, 501);
+
+    // Emulate WindowServer `CA::Render::Fence::_create_fence()`:
+    // `mach_port_construct(self, { flags = 0xb1 (GUARD | INSERT_SEND_RIGHT | STRICT | IMMOVABLE_RECEIVE) }, fence_id, &port)`
+    let opts_va = base + 0x100;
+    let out_port_va = base + 0x120;
+    let info_va = base + 0x140;
+    let cnt_va = base + 0x1A0;
+    let mut opts = [0u8; 24];
+    opts[0..4].copy_from_slice(&0x0000_00B1u32.to_le_bytes());
+    ws_proc.task.vm.lock().write_user_bytes(opts_va, &opts).unwrap();
+    assert_eq!(
+        ok_val(
+            &router,
+            &ws_proc,
+            &mach_frame(MACH_TRAP_KERNELRPC_PORT_CONSTRUCT, ws_proc.task_self_port.raw() as u64, opts_va, 0x69_0000_0101, out_port_va, 0)
+        ),
+        KernReturn::Success.code() as i64
+    );
+    let fence_port = PortName(u32::from_le_bytes(
+        ws_proc.task.vm.lock().read_user_bytes(out_port_va, 4).unwrap().try_into().unwrap(),
+    ));
+
+    // Arm `MACH_NOTIFY_NO_SENDERS` (`70`, `sync = 0`) on `fence_port` pointing at `notify_port`.
+    let notify_port = ws_proc.task.ipc.lock().allocate_receive_port();
+    ws_proc
+        .task
+        .ipc
+        .lock()
+        .request_port_notification(fence_port, MACH_NOTIFY_NO_SENDERS, 0, notify_port)
+        .unwrap();
+
+    let read_recv_status = |proc: &Arc<BsdProcess>, pname: PortName| -> [u32; 10] {
+        proc.task.vm.lock().write_user_bytes(cnt_va, &10u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            ok_val(
+                &router,
+                proc,
+                &mach_frame(MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES, proc.task_self_port.raw() as u64, pname.raw() as u64, 2, info_va, cnt_va)
+            ),
+            KernReturn::Success.code() as i64
+        );
+        let mut vm = proc.task.vm.lock();
+        let out_cnt = u32::from_le_bytes(vm.read_user_bytes(cnt_va, 4).unwrap().try_into().unwrap());
+        assert_eq!(out_cnt, 10);
+        let raw = vm.read_user_bytes(info_va, 40).unwrap();
+        let mut words = [0u32; 10];
+        for i in 0..10 {
+            words[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        words
+    };
+
+    // 1) Immediately after construct + arm: `mps_srights == 1`, `mps_nsrequest == 1`, `mps_mscount == 1`, `mps_qlimit == 5`, `mps_flags == 0x46`.
+    let st1 = read_recv_status(&ws_proc, fence_port);
+    assert_eq!(st1[2], 1, "mps_mscount");
+    assert_eq!(st1[3], 5, "mps_qlimit");
+    assert_eq!(st1[6], 1, "mps_srights must be 1 while send right exists");
+    assert_eq!(st1[8], 1, "mps_nsrequest must be 1 while armed");
+    assert_eq!(st1[9], 0x46, "mps_flags must reflect GUARDED|STRICT|IMMOVABLE_RECEIVE");
+
+    // 2) Move the sole send right into flight (`MACH_MSG_TYPE_MOVE_SEND`, as `_XCreateFencePort` does):
+    //    `mps_srights` MUST STILL BE 1 while in-flight so `WindowServer` does NOT prematurely destroy the fence!
+    let inflight = copyin_port_right(&mut ws_proc.task.ipc.lock(), fence_port, MACH_MSG_TYPE_MOVE_SEND).unwrap();
+    let st2 = read_recv_status(&ws_proc, fence_port);
+    assert_eq!(st2[6], 1, "mps_srights must remain 1 while send right is in-flight");
+    assert_eq!(st2[8], 1, "mps_nsrequest must remain 1 while send right is in-flight");
+
+    // 3) Client receives the send right via `copyout_port_right`: must be active (not `DEAD`), and `mps_srights` stays 1.
+    let client_fence = copyout_port_right(&mut client_proc.task.ipc.lock(), inflight);
+    assert_ne!(client_fence, PortName::NULL);
+    assert_ne!(client_fence, PortName::DEAD);
+    let st3 = read_recv_status(&ws_proc, fence_port);
+    assert_eq!(st3[6], 1, "mps_srights must remain 1 while client holds send right");
+
+    // 4) Client deallocates the fence send right: `NO_SENDERS` fires, and `mps_srights` & `mps_nsrequest` both drop to 0!
+    client_proc.task.ipc.lock().deallocate_port(client_fence).unwrap();
+    let st4 = read_recv_status(&ws_proc, fence_port);
+    assert_eq!(st4[6], 0, "mps_srights must drop to 0 after last sender deallocates");
+    assert_eq!(st4[8], 0, "mps_nsrequest must drop to 0 after NO_SENDERS fires");
+    let no_snd = ws_proc.task.ipc.lock().try_recv_message(notify_port).unwrap().expect("NO_SENDERS notification");
+    assert_eq!(no_snd.msgh_id, MACH_NOTIFY_NO_SENDERS);
+
+    // 5) `MACH_PORT_INFO_EXT` (`flavor = 7`) must write all 17 words with `mpie_status` matching `MACH_PORT_RECEIVE_STATUS`.
+    ws_proc.task.vm.lock().write_user_bytes(cnt_va, &17u32.to_le_bytes()).unwrap();
+    assert_eq!(
+        ok_val(
+            &router,
+            &ws_proc,
+            &mach_frame(MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES, ws_proc.task_self_port.raw() as u64, fence_port.raw() as u64, 7, info_va, cnt_va)
+        ),
+        KernReturn::Success.code() as i64
+    );
+    let ext_cnt = u32::from_le_bytes(ws_proc.task.vm.lock().read_user_bytes(cnt_va, 4).unwrap().try_into().unwrap());
+    assert_eq!(ext_cnt, 17);
 }

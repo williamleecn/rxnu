@@ -37,7 +37,7 @@ impl RamFs {
 
         // Ensure mount point directory exists in RamFs without re-entering write-through
         {
-            let mut g = self.files.lock();
+            let mut g = self.files.write();
             Self::ensure_parent_dirs_pub(&mut g, &norm_mp);
             g.insert(norm_mp.clone(), VfsEntry::Directory(norm_mp.clone()));
         }
@@ -54,7 +54,7 @@ impl RamFs {
                 };
                 let full_vfs_path = format!("{}{}", norm_mp, child_rel);
                 if ent.is_dir {
-                    let mut g = self.files.lock();
+                    let mut g = self.files.write();
                     Self::ensure_parent_dirs_pub(&mut g, &full_vfs_path);
                     g.insert(
                         full_vfs_path.clone(),
@@ -64,7 +64,7 @@ impl RamFs {
                     dir_stack.push(child_rel);
                 } else {
                     let bytes = vol.read_file(&child_rel).map_err(map_fat32_err)?;
-                    let mut g = self.files.lock();
+                    let mut g = self.files.write();
                     Self::ensure_parent_dirs_pub(&mut g, &full_vfs_path);
                     g.insert(
                         full_vfs_path.clone(),

@@ -275,6 +275,18 @@ impl FdTable {
         let is_creat_excl = (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
         let follow_leaf = !is_creat_excl && (flags & (O_NOFOLLOW | O_SYMLINK)) == 0;
         let resolved = self.vfs.resolve_path_with_symlinks(path, follow_leaf)?;
+        if let Some(target_fd) = super::parse_dev_fd_path(&resolved) {
+            let src = self.table.get(&target_fd).ok_or(Errno::Ebadf)?;
+            self.vfs.guarded_fd.check_dup_source(self.owner_pid, target_fd, src)?;
+            let file = Arc::clone(&src.file);
+            let fd = self.alloc_free_fd_from(0)?;
+            let cloexec = (flags & O_CLOEXEC) != 0 || guard_id != 0;
+            self.table.insert(
+                fd,
+                FdEntry::new_guarded(file, cloexec, guard_id, guard_flags),
+            );
+            return Ok(fd);
+        }
 
         let mut freshly_created = false;
         let mut entry = match self.vfs.lookup_ex(&resolved, false) {
@@ -357,6 +369,41 @@ impl FdTable {
                 }
             } else if (flags & O_APPEND) != 0 {
                 init_offset = buf.lock().len();
+            }
+        }
+
+        if crate::sched::boot_audit::is_enabled() {
+            let mut acc = crate::sched::boot_audit::ACC_OPEN;
+            if (flags & 0x3) != O_RDONLY {
+                acc |= crate::sched::boot_audit::ACC_WRITE;
+            }
+            let (vol_hint, sz) = match &entry {
+                VfsEntry::RegularFile { buf, .. } => (
+                    crate::sched::boot_audit::VOL_BIT_OVL,
+                    buf.lock().len() as u64,
+                ),
+                VfsEntry::StreamingApfsFile { source, .. } => (0, source.file_len()),
+                VfsEntry::Directory(_) => {
+                    acc |= crate::sched::boot_audit::ACC_READDIR;
+                    (0, 0)
+                }
+                VfsEntry::Symlink { .. } => {
+                    acc |= crate::sched::boot_audit::ACC_SYMLINK;
+                    (0, 0)
+                }
+                _ => (0, 0),
+            };
+            crate::sched::boot_audit::record_file_access(&resolved, vol_hint, acc, sz);
+            if let Ok(raw_norm) = normalize_vfs_path(path) {
+                if raw_norm != resolved {
+                    crate::sched::boot_audit::record_file_access(
+                        &raw_norm,
+                        0,
+                        crate::sched::boot_audit::ACC_OPEN
+                            | crate::sched::boot_audit::ACC_SYMLINK,
+                        0,
+                    );
+                }
             }
         }
 

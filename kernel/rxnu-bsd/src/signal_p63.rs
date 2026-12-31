@@ -21,17 +21,18 @@ impl SignalTable {
                 return Ok(());
             }
         }
-        self.pending_mask |= sig_bit(sig);
+        self.set_pending_mask_tracked(self.pending_mask | sig_bit(sig));
         Ok(())
     }
 
     pub fn pop_sigwait_pending(&mut self, wait_mask: u32) -> Option<u32> {
         let matched = self.pending_mask & wait_mask;
         if matched == 0 {
+            self.sync_pending_global_counter();
             return None;
         }
         let sig = matched.trailing_zeros() + 1;
-        self.pending_mask &= !sig_bit(sig);
+        self.set_pending_mask_tracked(self.pending_mask & !sig_bit(sig));
         Some(sig)
     }
 
@@ -91,10 +92,11 @@ impl SignalTable {
         let clean_blocked = eff_blocked & !UNBLOCKABLE_SIG_MASK;
         let mut deliverable = self.pending_mask & !clean_blocked;
         if deliverable == 0 {
+            self.sync_pending_global_counter();
             return None;
         }
         if (deliverable & sig_bit(SIGKILL)) != 0 {
-            self.pending_mask &= !sig_bit(SIGKILL);
+            self.set_pending_mask_tracked(self.pending_mask & !sig_bit(SIGKILL));
             return Some(SignalDisposition::TerminateDefault { sig: SIGKILL });
         }
         for sig in 1..=NSIG_MAX {
@@ -102,7 +104,7 @@ impl SignalTable {
             if (deliverable & bit) == 0 {
                 continue;
             }
-            self.pending_mask &= !bit;
+            self.set_pending_mask_tracked(self.pending_mask & !bit);
             deliverable &= !bit;
             if let Some(disp) = self.resolve_disposition_for_sig(sig) {
                 return Some(disp);
@@ -146,10 +148,11 @@ impl SignalTable {
             & !UNBLOCKABLE_SIG_MASK;
         let deliverable = self.pending_mask & !eff_blocked;
         if deliverable == 0 {
+            self.sync_pending_global_counter();
             return None;
         }
         if (deliverable & sig_bit(SIGKILL)) != 0 {
-            self.pending_mask &= !sig_bit(SIGKILL);
+            self.set_pending_mask_tracked(self.pending_mask & !sig_bit(SIGKILL));
             return Some(SIGKILL);
         }
         for sig in 1..=NSIG_MAX {
@@ -162,7 +165,7 @@ impl SignalTable {
                 && !is_default_ignore_signal(sig)
                 && !is_default_stop_signal(sig)
             {
-                self.pending_mask &= !bit;
+                self.set_pending_mask_tracked(self.pending_mask & !bit);
                 return Some(sig);
             }
         }

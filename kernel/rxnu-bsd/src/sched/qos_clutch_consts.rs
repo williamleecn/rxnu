@@ -70,7 +70,7 @@ pub const CLUTCH_REMOTE_STEAL_PRIO_MARGIN: u8 = 8;
 
 /// Maximum interval (`2 ms`) during which redundant `O(N)` speculative wake/workq sweeps are
 /// skipped on context switches when `now_ns < min_sleep_deadline_ns` and `SCHED_ASYNC_WAKE_GEN` is unchanged.
-pub const SCHED_FAST_WAKE_SWEEP_INTERVAL_NS: u64 = 2_000_000;
+pub const SCHED_FAST_WAKE_SWEEP_INTERVAL_NS: u64 = 10_000_000;
 
 /// Wave 15 `mk_timer` & `BlockedMachMsgRecv` Ring-0 sleep slice bounds (`2 ms .. 1 s`, default `2 s`
 /// when no `mk_timer` is armed in the task's `IpcSpace`).

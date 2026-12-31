@@ -222,8 +222,8 @@ fn test_phase58_named_memory_entry_4817_4811_and_inline_src_task_4821_remap() {
     map_req.extend_from_slice(&1u32.to_le_bytes()); // VM_FLAGS_ANYWHERE
     map_req.extend_from_slice(&0u64.to_le_bytes());
     map_req.extend_from_slice(&0u32.to_le_bytes()); // copy = FALSE
-    map_req.extend_from_slice(&3u32.to_le_bytes());
-    map_req.extend_from_slice(&7u32.to_le_bytes());
+    map_req.extend_from_slice(&3u32.to_le_bytes()); // cur_prot = VM_PROT_DEFAULT (RW)
+    map_req.extend_from_slice(&3u32.to_le_bytes()); // max_prot = VM_PROT_DEFAULT (matches named_entry RW)
     finalize_mach_msg_size(&mut map_req);
     let rep_map = srv.handle_request_packet(&target, &map_req);
     assert_eq!(rd_i32(&rep_map, 32), 0);

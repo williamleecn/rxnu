@@ -277,8 +277,8 @@ fn m42_task_audit_token_unification_and_named_memory_entry_4817_4811() {
     req4811.extend_from_slice(&1u32.to_le_bytes());
     req4811.extend_from_slice(&0u64.to_le_bytes());
     req4811.extend_from_slice(&0u32.to_le_bytes());
-    req4811.extend_from_slice(&3u32.to_le_bytes());
-    req4811.extend_from_slice(&7u32.to_le_bytes());
+    req4811.extend_from_slice(&3u32.to_le_bytes()); // cur_prot = RW
+    req4811.extend_from_slice(&3u32.to_le_bytes()); // max_prot = RW (matches named_entry RW)
     req4811.extend_from_slice(&1u32.to_le_bytes());
     finalize_mach_msg_size(&mut req4811);
 

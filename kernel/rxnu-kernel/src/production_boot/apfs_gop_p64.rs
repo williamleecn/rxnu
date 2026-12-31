@@ -21,14 +21,13 @@ pub(super) fn init_gop_vt0_console_sink(fb_info: rxnu_hal::boot_proto::Framebuff
     }
 }
 
-pub(super) fn clear_gop_framebuffer_black(fb_info: rxnu_hal::boot_proto::FramebufferInfo) {
-    if !fb_info.is_present() {
-        return;
-    }
-    let map_sz = (fb_info.size_bytes as usize).max(rxnu_hal::mm::PAGE_SIZE);
-    let io_res = rxnu_hal::io::IoMem::map_framebuffer_wb(fb_info.phys_addr, map_sz)
-        .or_else(|_| rxnu_hal::io::IoMem::map_mmio(fb_info.phys_addr, map_sz));
-    if let Ok(io) = io_res {
+fn draw_boot_splash_on_io(
+    io: &rxnu_hal::io::IoMem,
+    fb_info: rxnu_hal::boot_proto::FramebufferInfo,
+    progress_pct: u8,
+    clear_screen: bool,
+) {
+    if clear_screen {
         let limit8 = io.len() & !7usize;
         let mut off = 0usize;
         while off < limit8 {
@@ -40,6 +39,43 @@ pub(super) fn clear_gop_framebuffer_black(fb_info: rxnu_hal::boot_proto::Framebu
             let _ = io.write_u32(off, 0);
             off += 4;
         }
+    }
+    let stride_px = fb_info.pixels_per_scanline.max(fb_info.width) as usize;
+    let mut put = |x: usize, y: usize, px: u32| {
+        let byte_off = (y * stride_px + x) * 4;
+        let _ = io.write_u32(byte_off, px);
+    };
+    rxnu_hal::boot_proto::draw_boot_logo(&fb_info, &mut put);
+    rxnu_hal::boot_proto::draw_boot_progress_bar(&fb_info, progress_pct, &mut put);
+}
+
+/// Clears UEFI GOP VRAM (when `clear_screen == true`) and draws/updates the centered anti-aliased
+/// boot logo and rounded progress bar (`progress_pct` in `0..=100`), reusing the already-mapped
+/// Write-Back `GopFramebufferBackend` aperture when available to avoid redundant MMIO remaps.
+pub(super) fn render_gop_boot_splash(
+    gop_backend: Option<&drv_gop_fb::GopFramebufferBackend>,
+    fb_info: rxnu_hal::boot_proto::FramebufferInfo,
+    progress_pct: u8,
+    clear_screen: bool,
+) {
+    if !fb_info.is_present() {
+        return;
+    }
+    if let Some(backend) = gop_backend {
+        if backend
+            .with_live_vram(|io, live_fb, _| {
+                draw_boot_splash_on_io(io, live_fb, progress_pct, clear_screen);
+            })
+            .is_some()
+        {
+            return;
+        }
+    }
+    let map_sz = (fb_info.size_bytes as usize).max(rxnu_hal::mm::PAGE_SIZE);
+    let io_res = rxnu_hal::io::IoMem::map_framebuffer_wb(fb_info.phys_addr, map_sz)
+        .or_else(|_| rxnu_hal::io::IoMem::map_mmio(fb_info.phys_addr, map_sz));
+    if let Ok(io) = io_res {
+        draw_boot_splash_on_io(&io, fb_info, progress_pct, clear_screen);
     }
 }
 
@@ -67,7 +103,7 @@ pub(super) fn probe_sata_rw_apfs_data_volume(
         let raw_disk: Arc<dyn BlockDevice> = Arc::new(ProdSataBlockDevice {
             uc: Arc::clone(uc),
             port_idx,
-            total_sectors: 8_388_608,
+            total_sectors: PROD_SATA_DEFAULT_MAX_SECTORS,
             dma_reads: AtomicU64::new(0),
         });
         let mut sec0 = [0u8; SECTOR_SIZE];

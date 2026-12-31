@@ -264,9 +264,31 @@ impl ProcFdInfoExtSubsystem {
             self.id_mismatch_esrch.fetch_add(1, Ordering::Relaxed);
             return Err(Errno::Esrch);
         }
-        if (flags & PIF_COMPARE_IDVERSION) != 0 && ext_id != self.pid_idversion(target_pid) {
-            self.id_mismatch_esrch.fetch_add(1, Ordering::Relaxed);
-            return Err(Errno::Esrch);
+        if (flags & PIF_COMPARE_IDVERSION) != 0 {
+            // Darwin's `proc_pidpath_audittoken` passes `audit_token.val[7]` (`pidversion`,
+            // sign-extended from `int32_t` by `libsystem_kernel`), while `PROC_PIDUNIQIDENTIFIERINFO`
+            // also exports `task.current_audit_token().vals[7]`. Validate against the target task's
+            // live `audit_token.vals[7]` (accepting both zero-extended `u32` and sign-extended `i32`),
+            // while retaining fallback parity with deterministic `pid_idversion(target_pid)` tests.
+            let live_idver = if target_pid == proc.pid {
+                Some(proc.task.current_audit_token().vals[7])
+            } else {
+                proc.vfs
+                    .proc_signals
+                    .lock()
+                    .get(&target_pid)
+                    .and_then(|m| m.task.upgrade())
+                    .map(|t| t.current_audit_token().vals[7])
+            }
+            .filter(|&v| v != 0);
+            let matches_live = live_idver.is_some_and(|v| {
+                ext_id == (v as u64) || ext_id == ((v as i32 as i64) as u64)
+            });
+            let matches_fallback = ext_id == self.pid_idversion(target_pid);
+            if !matches_live && !matches_fallback {
+                self.id_mismatch_esrch.fetch_add(1, Ordering::Relaxed);
+                return Err(Errno::Esrch);
+            }
         }
         Ok(())
     }

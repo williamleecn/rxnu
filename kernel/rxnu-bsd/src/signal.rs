@@ -207,12 +207,47 @@ pub enum SignalDisposition {
     TerminateDefault { sig: u32 },
 }
 
-#[derive(Clone)]
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+static GLOBAL_PENDING_SIGNAL_TABLES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn has_any_pending_signal_globally() -> bool {
+    GLOBAL_PENDING_SIGNAL_TABLES.load(Ordering::Acquire) != 0
+        || crate::macos_cli_go_py::has_any_thread_pending_signal_globally()
+}
+
 pub struct SignalTable {
     actions: [SigActionEntry; (NSIG_MAX as usize) + 1],
     pub pending_mask: u32,
     pub blocked_mask: u32,
     thread_blocked_masks: BTreeMap<u64, u32>,
+    counted_pending: bool,
+}
+
+impl Drop for SignalTable {
+    fn drop(&mut self) {
+        if self.counted_pending {
+            self.counted_pending = false;
+            GLOBAL_PENDING_SIGNAL_TABLES.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Clone for SignalTable {
+    fn clone(&self) -> Self {
+        let counted = self.pending_mask != 0;
+        if counted {
+            GLOBAL_PENDING_SIGNAL_TABLES.fetch_add(1, Ordering::AcqRel);
+        }
+        Self {
+            actions: self.actions,
+            pending_mask: self.pending_mask,
+            blocked_mask: self.blocked_mask,
+            thread_blocked_masks: self.thread_blocked_masks.clone(),
+            counted_pending: counted,
+        }
+    }
 }
 
 impl Default for SignalTable {
@@ -233,7 +268,26 @@ impl SignalTable {
             pending_mask: 0,
             blocked_mask: 0,
             thread_blocked_masks: BTreeMap::new(),
+            counted_pending: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn sync_pending_global_counter(&mut self) {
+        let has = self.pending_mask != 0;
+        if has && !self.counted_pending {
+            self.counted_pending = true;
+            GLOBAL_PENDING_SIGNAL_TABLES.fetch_add(1, Ordering::AcqRel);
+        } else if !has && self.counted_pending {
+            self.counted_pending = false;
+            GLOBAL_PENDING_SIGNAL_TABLES.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_pending_mask_tracked(&mut self, new_mask: u32) {
+        self.pending_mask = new_mask;
+        self.sync_pending_global_counter();
     }
 
     pub fn get_action(&self, sig: u32) -> BsdResult<SigActionEntry> {
@@ -255,7 +309,7 @@ impl SignalTable {
         if entry.handler_rip == SIG_IGN
             || (entry.handler_rip == SIG_DFL && is_default_ignore_signal(sig) && no_thread_blocks)
         {
-            self.pending_mask &= !bit;
+            self.set_pending_mask_tracked(self.pending_mask & !bit);
         }
         Ok(prev)
     }
@@ -264,15 +318,17 @@ impl SignalTable {
     /// and non-main worker thread masks are cleared while preserving `SIG_IGN` and `blocked_mask`.
     pub fn reset_for_exec(&mut self) {
         self.thread_blocked_masks.clear();
+        let mut next_pending = self.pending_mask;
         for sig in 1..=NSIG_MAX {
             let act = &mut self.actions[sig as usize];
             if act.handler_rip > SIG_IGN {
                 *act = SigActionEntry::default();
                 if is_default_ignore_signal(sig) {
-                    self.pending_mask &= !sig_bit(sig);
+                    next_pending &= !sig_bit(sig);
                 }
             }
         }
+        self.set_pending_mask_tracked(next_pending);
     }
 
     /// Resets `thread_blocked_masks` for a `fork()` child so it inherits only the calling

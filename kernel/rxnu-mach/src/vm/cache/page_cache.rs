@@ -52,7 +52,7 @@ impl SharedFilePageCache {
         }
     }
 
-    fn evict_one_clock_lru(&mut self) -> bool {
+    fn evict_one_clock_lru(&mut self, idle_only: bool) -> bool {
         let max_scans = self.clock_ring.len().saturating_mul(2).saturating_add(1);
         for _ in 0..max_scans {
             if self.clock_ring.is_empty() {
@@ -70,6 +70,17 @@ impl SharedFilePageCache {
             if ent.pinned || ent.cached_ro_phys != 0 || ent.sim_ro_phys != 0 {
                 self.clock_hand = (self.clock_hand + 1) % self.clock_ring.len();
                 continue;
+            }
+            if idle_only {
+                let is_idle = match (&ent.hw_frame, &ent.sim_bytes) {
+                    (Some(f), _) => Arc::strong_count(f) <= 1,
+                    (None, Some(b)) => Arc::strong_count(b) <= 1,
+                    (None, None) => true,
+                };
+                if !is_idle {
+                    self.clock_hand = (self.clock_hand + 1) % self.clock_ring.len();
+                    continue;
+                }
             }
             if ent.referenced {
                 ent.referenced = false;
@@ -90,8 +101,9 @@ impl SharedFilePageCache {
         if self.entries.contains_key(key) {
             return true;
         }
-        while self.entries.len() >= MAX_GLOBAL_PAGE_CACHE_FRAMES {
-            if !self.evict_one_clock_lru() {
+        let max_entries = effective_global_page_cache_limit();
+        while self.entries.len() >= max_entries {
+            if !self.evict_one_clock_lru(true) && !self.evict_one_clock_lru(false) {
                 return false;
             }
         }
@@ -273,11 +285,42 @@ pub fn invalidate_global_page_cache_file(cache_id: u64) {
     }
 }
 
+#[inline]
+fn effective_global_page_cache_limit() -> usize {
+    let managed = rxnu_hal::mm::total_managed_frame_count();
+    if managed >= 524_288 {
+        // On desktop systems (>= 2 GiB RAM), scale global file page cache capacity up to 1/3 of
+        // physical RAM (capped at 2 GiB / 524,288 pages) so the full macOS split `dyld_shared_cache`
+        // + framework working set remains shared across all processes without eviction thrashing.
+        (managed / 3).max(MAX_GLOBAL_PAGE_CACHE_FRAMES).min(524_288)
+    } else {
+        MAX_GLOBAL_PAGE_CACHE_FRAMES
+    }
+}
+
+/// Evicts up to `max_reclaim` unpinned, non-immutable file-cache entries whose backing frame is no
+/// longer mapped by any live task (`Arc::strong_count <= 1`), immediately returning physical 4 KiB
+/// frames to `FRAME_ALLOCATOR` without breaking active cross-process `dyld_shared_cache` sharing.
+pub(crate) fn reclaim_idle_page_cache_frames(max_reclaim: usize) -> usize {
+    if max_reclaim == 0 {
+        return 0;
+    }
+    let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
+    let mut reclaimed = 0usize;
+    while reclaimed < max_reclaim {
+        if !g.evict_one_clock_lru(true) {
+            break;
+        }
+        reclaimed += 1;
+    }
+    reclaimed
+}
+
 pub fn trim_global_page_cache_to(target_max: usize) -> usize {
     let mut g = GLOBAL_FILE_PAGE_CACHE.lock();
     let mut evicted = 0usize;
     while g.entries.len() > target_max {
-        if !g.evict_one_clock_lru() {
+        if !g.evict_one_clock_lru(true) && !g.evict_one_clock_lru(false) {
             break;
         }
         evicted += 1;

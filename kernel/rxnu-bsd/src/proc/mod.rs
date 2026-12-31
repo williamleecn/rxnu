@@ -21,7 +21,7 @@ use crate::psynch::PsynchTable;
 use crate::shared_region::SharedRegionState;
 use crate::signal::SignalTable;
 use crate::vfs::{FdTable, RamFs};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -69,6 +69,41 @@ pub struct ExecLaunchState {
     pub chained_rebases: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastWqSlotState {
+    Running,
+    Parked,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FastWqSlot {
+    pub task_idx: usize,
+    pub tid: u64,
+    pub kport: u32,
+    pub stacklow_va: u64,
+    pub initial_rsp: u64,
+    pub self_va: u64,
+    pub sigmask_epoch: u64,
+    pub state: FastWqSlotState,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FastPlainReq {
+    pub prio: i32,
+    pub cooperative: bool,
+}
+
+/// Per-process XNU `workqueue` fast-path state protected by its own `workq_fast` ticket spinlock
+/// (`xnu/bsd/pthread/pthread_workqueue.c` `workq_lock_spin(wq)`), decoupling steady-state
+/// `WQOPS_QUEUE_REQTHREADS` / `WQOPS_THREAD_RETURN` from `GLOBAL_PREEMPT_SCHED`.
+#[derive(Debug, Default)]
+pub struct ProcFastWorkq {
+    pub compact_gen: u64,
+    pub slots: Vec<FastWqSlot>,
+    pub pending_plain: VecDeque<FastPlainReq>,
+}
+
 pub struct BsdProcess {
     pub pid: u32,
     pub ppid: u32,
@@ -95,6 +130,9 @@ pub struct BsdProcess {
     pub code_sig: Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>,
     pub cthread_tls_base: IrqSpinLock<u64>,
     pub pthread_reg: IrqSpinLock<PthreadRegistration>,
+    pub wqthread_rip_cached: AtomicU64,
+    pub cr3_phys_cached: AtomicU64,
+    pub nonmain_sigmask_epoch: AtomicU64,
     pub user_stack_top: AtomicU64,
     pub signals: Arc<IrqSpinLock<SignalTable>>,
     pub(crate) next_tid: AtomicU64,
@@ -103,6 +141,12 @@ pub struct BsdProcess {
     pub thread_self_port: PortName,
     pub workq_kqueue: IrqSpinLock<Arc<KqueueInstance>>,
     pub workloop_kqueues: IrqSpinLock<BTreeMap<u64, Arc<KqueueInstance>>>,
+    pub wq_clean_pid_gen: AtomicU64,
+    pub wq_clean_anon_gen: AtomicU64,
+    pub wq_clean_fd_gen: AtomicU64,
+    pub wq_clean_timer_dl_ns: AtomicU64,
+    pub workq_fast_active: AtomicBool,
+    pub workq_fast: IrqSpinLock<ProcFastWorkq>,
     pub threads: IrqSpinLock<Vec<BsdThreadMeta>>,
     pub psynch: PsynchTable,
     pub umask: AtomicU16,
@@ -171,6 +215,7 @@ impl BsdProcess {
         let init_fds = Arc::new(IrqSpinLock::new(fdt));
         let init_cwd = Arc::new(IrqSpinLock::new(String::from("/")));
         vfs.set_registered_fds_and_cwd(pid, &init_fds, &init_cwd);
+        let init_cr3 = task.vm.lock().cr3_phys();
         let init_wkq = KqueueInstance::new();
         vfs.register_kqueue_watcher_for_pid(pid, &init_wkq);
         vfs.bind_proc_egid_and_workq(pid, &egid, &init_wkq);
@@ -200,6 +245,9 @@ impl BsdProcess {
             code_sig,
             cthread_tls_base: IrqSpinLock::new(0),
             pthread_reg: IrqSpinLock::new(PthreadRegistration::default()),
+            wqthread_rip_cached: AtomicU64::new(0),
+            cr3_phys_cached: AtomicU64::new(init_cr3),
+            nonmain_sigmask_epoch: AtomicU64::new(0),
             user_stack_top: AtomicU64::new(USER_STACK_TOP_X86_64),
             signals,
             next_tid: AtomicU64::new(((pid as u64) << 16) | 2),
@@ -208,6 +256,12 @@ impl BsdProcess {
             thread_self_port,
             workq_kqueue: IrqSpinLock::new(init_wkq),
             workloop_kqueues: IrqSpinLock::new(BTreeMap::new()),
+            wq_clean_pid_gen: AtomicU64::new(0),
+            wq_clean_anon_gen: AtomicU64::new(0),
+            wq_clean_fd_gen: AtomicU64::new(u64::MAX),
+            wq_clean_timer_dl_ns: AtomicU64::new(u64::MAX),
+            workq_fast_active: AtomicBool::new(false),
+            workq_fast: IrqSpinLock::new(ProcFastWorkq::default()),
             threads: IrqSpinLock::new(vec![BsdThreadMeta {
                 tid: ((pid as u64) << 16) | 1,
                 is_main: true,
@@ -221,6 +275,11 @@ impl BsdProcess {
             sandbox: IrqSpinLock::new(crate::sandbox::SandboxProcessState::default()),
             exit_phase: AtomicU8::new(0),
         })
+    }
+
+    #[inline]
+    pub fn invalidate_wq_clean_cache(&self) {
+        self.wq_clean_pid_gen.store(0, Ordering::Release);
     }
 
     #[inline]
@@ -250,9 +309,14 @@ impl BsdProcess {
 
     #[inline]
     pub fn try_claim_exit_drain(&self) -> bool {
-        self.exit_phase
+        let claimed = self
+            .exit_phase
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .is_ok();
+        if claimed {
+            crate::sched::note_task_marked_exited();
+        }
+        claimed
     }
 
     #[inline]

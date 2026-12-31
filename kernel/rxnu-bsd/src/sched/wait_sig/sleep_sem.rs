@@ -84,7 +84,7 @@ pub(crate) fn handle_nanosleep_or_semwait_syscall(
     }
 }
 
-fn build_syscall_restart_context(
+pub(crate) fn build_syscall_restart_context(
     frame: &SyscallFrame,
     cr3_phys: u64,
     gs_base: u64,
@@ -101,6 +101,15 @@ pub(crate) fn suspend_or_short_spin_restart(
     proc: &BsdProcess,
     slice_ns: u64,
 ) -> SyscallAction {
+    suspend_or_short_spin_restart_with_dl(frame, proc, slice_ns, None)
+}
+
+pub(crate) fn suspend_or_short_spin_restart_with_dl(
+    frame: &SyscallFrame,
+    proc: &BsdProcess,
+    slice_ns: u64,
+    io_wait_dl: Option<u64>,
+) -> SyscallAction {
     let gs_now = current_syscall_user_gs_base();
     let restart_ctx = build_syscall_restart_context(frame, proc.cr3_phys(), gs_now);
     let wake_at = monotonic_ns().saturating_add(slice_ns);
@@ -108,6 +117,9 @@ pub(crate) fn suspend_or_short_spin_restart(
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
         if let Some(sched) = g.as_mut() {
             let cur = sched.active_idx();
+            if let Some(dl) = io_wait_dl {
+                sched.tasks[cur].io_wait_deadline_ns = Some(dl);
+            }
             if matches!(sched.tasks[cur].state, SchedProcState::Exited(_))
                 || sched.tasks[cur].proc.is_exiting()
             {
@@ -163,8 +175,13 @@ pub(crate) fn try_park_post_syscall_retry(
         }
         if matches!(*act, SyscallAction::ReturnToUser(0x1000_4003)) {
             let rcv_port = rxnu_mach::PortName(frame.arg4_r8 as u32);
-            let active_rcv = proc.task.ipc.lock().is_active_receive_or_pset(rcv_port);
-            let fatal_sig = if active_rcv {
+            let (active_rcv, next_mk_dl) = {
+                let ipc = proc.task.ipc.lock();
+                let active = ipc.is_active_receive_or_pset(rcv_port);
+                let mk_dl = if active { ipc.next_mk_timer_deadline_ns() } else { None };
+                (active, mk_dl)
+            };
+            let fatal_sig = if active_rcv && crate::signal::has_any_pending_signal_globally() {
                 proc.signals.lock().take_pending_default_terminate()
             } else {
                 None
@@ -193,17 +210,13 @@ pub(crate) fn try_park_post_syscall_retry(
                         now.saturating_add(3_600_000_000_000)
                     };
                     if now < eff_dl {
-                        if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
-                            sched.stats.mach_traps += local.mach_traps;
-                            let cur = sched.active_idx();
-                            sched.tasks[cur].io_wait_deadline_ns = Some(eff_dl);
-                        }
+                        record_fast_path_syscalls(local.mach_traps);
                         let mut rcv_only = *frame;
                         if (rcv_only.arg1_rsi & 0x1) != 0 {
                             rcv_only.arg1_rsi &= !1u64;
                             rcv_only.arg2_rdx = 0;
                         }
-                        let max_idle = proc.task.ipc.lock().next_mk_timer_deadline_ns().map_or(
+                        let max_idle = next_mk_dl.map_or(
                             qos_clutch_consts::MACH_RCV_DEFAULT_IDLE_SLICE_NS,
                             |dl| {
                                 dl.saturating_sub(now).clamp(
@@ -212,10 +225,11 @@ pub(crate) fn try_park_post_syscall_retry(
                                 )
                             },
                         );
-                        return Some(suspend_or_short_spin_restart(
+                        return Some(suspend_or_short_spin_restart_with_dl(
                             &rcv_only,
                             proc,
                             (eff_dl - now).min(max_idle),
+                            Some(eff_dl),
                         ));
                     }
                 }
@@ -238,10 +252,25 @@ pub(crate) fn try_park_post_syscall_retry(
             return Some(suspend_or_short_spin_restart(
                 frame,
                 proc,
-                (eff_dl - now).min(1_000_000_000),
+                (eff_dl - now).min(30_000_000_000),
             ));
         }
     }
+    let msg_dontwait = match decoded {
+        XnuSyscall::UnixBsd(
+            SYS_RECVFROM
+                | SYS_RECVFROM_NOCANCEL
+                | crate::syscall::SYS_SENDTO
+                | crate::syscall::SYS_SENDTO_NOCANCEL,
+        ) => (frame.arg3_r10 as i32 & crate::sock_batch_consts::MSG_DONTWAIT_DARWIN) != 0,
+        XnuSyscall::UnixBsd(
+            SYS_RECVMSG
+                | SYS_RECVMSG_NOCANCEL
+                | crate::syscall::SYS_SENDMSG
+                | crate::syscall::SYS_SENDMSG_NOCANCEL,
+        ) => (frame.arg2_rdx as i32 & crate::sock_batch_consts::MSG_DONTWAIT_DARWIN) != 0,
+        _ => false,
+    };
     if matches!(
         decoded,
         XnuSyscall::UnixBsd(
@@ -265,6 +294,7 @@ pub(crate) fn try_park_post_syscall_retry(
                 | crate::syscall::SYS_SENDMSG_NOCANCEL
         )
     ) && matches!(*act, SyscallAction::ReturnBsdError(code) if code == Errno::Eagain.code())
+        && !msg_dontwait
         && proc.fds.lock().is_blocking_stream_fd(frame.arg0_rdi as i32)
     {
         if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {

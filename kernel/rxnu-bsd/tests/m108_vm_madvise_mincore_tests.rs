@@ -294,3 +294,39 @@ fn test_m108_08_trapframe_madv_zero_mincore_and_format_summary_six_counters() {
         "madvise_calls=2 reusable_pages=1 mincore_calls=1 mlock_calls=1 munlock_calls=1 range_locked_pages=0"
     );
 }
+
+#[test]
+fn test_madvise_free_reusable_and_zero_actually_reclaim_anonymous_pages() {
+    let sub = VmMadviseMincoreSubsystem::new();
+    let vfs = RamFs::new(false);
+    let proc = BsdProcess::spawn_new(10809, 0, Arc::clone(&vfs), false);
+    let va = proc
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0x4C00_0000, false, true, 3 * 4096, 0, VmProt::RW)
+        .unwrap();
+    {
+        let mut vm = proc.task.vm.lock();
+        vm.write_user_bytes(va, &[0xAAu8; 64]).unwrap();
+        vm.write_user_bytes(va + 4096, &[0xBBu8; 64]).unwrap();
+        vm.write_user_bytes(va + 8192, &[0xCCu8; 64]).unwrap();
+        assert_eq!(vm.resident_page_count(), 3);
+    }
+
+    // Directly verify `TaskVmSpace::reclaim_anonymous_range` drops resident anonymous pages
+    // while preserving the VMA so subsequent reads transparently demand-zero.
+    assert_eq!(proc.task.vm.lock().reclaim_anonymous_range(va + 4096, 4096), 1);
+    assert_eq!(proc.task.vm.lock().resident_page_count(), 2);
+    assert_eq!(proc.task.vm.lock().read_user_bytes(va, 4).unwrap(), vec![0xAAu8; 4]);
+    assert_eq!(proc.task.vm.lock().read_user_bytes(va + 4096, 4).unwrap(), vec![0u8; 4]);
+
+    // `MADV_ZERO` on page 2 zeroes it without faulting untouched pages.
+    assert_eq!(
+        sub.handle_sys_madvise(&proc, &bsd_frame(SYS_MADVISE, va + 8192, 4096, MADV_ZERO as u64)),
+        Ok(0)
+    );
+    assert_eq!(proc.task.vm.lock().read_user_bytes(va + 8192, 4).unwrap(), vec![0u8; 4]);
+    assert_eq!(proc.task.vm.lock().reclaim_anonymous_range(va + 8192, 4096), 1);
+    assert_eq!(proc.task.vm.lock().resident_page_count(), 1);
+}

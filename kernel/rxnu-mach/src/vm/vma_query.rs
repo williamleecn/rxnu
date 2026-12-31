@@ -236,7 +236,7 @@ impl TaskVmSpace {
         fixed_overwrite: bool,
         aligned_size: usize,
     ) -> Result<u64, KernReturn> {
-        if fixed_overwrite {
+        let va = if fixed_overwrite {
             if addr_hint == 0 || (addr_hint & 0xFFF) != 0 {
                 return Err(KernReturn::InvalidArgument);
             }
@@ -247,15 +247,17 @@ impl TaskVmSpace {
                 return Err(KernReturn::InvalidAddress);
             }
             self.unmap_range(addr_hint, aligned_size)?;
-            Ok(addr_hint)
+            addr_hint
         } else if addr_hint != 0
             && (addr_hint & 0xFFF) == 0
             && self.check_no_overlap(addr_hint, aligned_size).is_ok()
         {
-            Ok(addr_hint)
+            addr_hint
         } else {
-            self.reserve_va_range(aligned_size)
-        }
+            self.reserve_va_range(aligned_size)?
+        };
+        self.flush_deferred_tlb_if_overlaps(va, aligned_size);
+        Ok(va)
     }
 
     pub(in crate::vm) fn check_no_overlap(&self, vaddr: u64, aligned_size: usize) -> Result<(), KernReturn> {

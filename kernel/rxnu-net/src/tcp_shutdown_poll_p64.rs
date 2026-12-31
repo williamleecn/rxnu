@@ -194,4 +194,34 @@ impl NetStack {
             (r, w)
         }
     }
+
+    /// Returns XNU `EVFILT_SOCK (-13)` lifecycle/error state (`filt_sockev_common`) for `sid`.
+    pub fn poll_sock_event_state(&self, sid: u32) -> Option<SockEventState> {
+        let g = self.inner.lock();
+        let sock = g.sockets.get(&sid)?;
+        let hc = g.half_close.get(&sid).copied().unwrap_or_default();
+        let is_dgram = sock.sock_type == SOCK_DGRAM;
+        let connected = if is_dgram {
+            sock.remote.is_some() || sock.remote_v6.is_some()
+        } else {
+            matches!(
+                sock.tcp_state,
+                TcpState::Established | TcpState::CloseWait | TcpState::FinWait1
+            )
+        };
+        let disconnected = !is_dgram
+            && sock.tcp_state == TcpState::Closed
+            && (sock.eof || sock.last_error != 0 || hc.shut_rd || hc.shut_wr);
+        let read_closed = hc.shut_rd || (sock.eof && sock.rx_stream.is_empty());
+        let write_closed = hc.shut_wr || sock.tcp_state == TcpState::FinWait1;
+        let conn_reset = sock.last_error == 54;
+        Some(SockEventState {
+            connected,
+            disconnected,
+            read_closed,
+            write_closed,
+            conn_reset,
+            last_error: sock.last_error,
+        })
+    }
 }

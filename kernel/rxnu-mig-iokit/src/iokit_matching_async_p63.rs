@@ -57,7 +57,13 @@ impl IokitMigServer {
         let xml_bytes = r.read_bytes(str_len)?;
         let dict = decode_auto(xml_bytes).map_err(|_| KernReturn::IoBadArgument)?;
         let iter = self.registry.find_matching_services(&dict);
-        let iter_name = task.ipc.lock().insert_send_right(iter.into_iterator_port())?;
+        // Match real XNU `IOService::getMatchingServices` + macOS `MouseExtension` expectation:
+        // when zero services match, return `MACH_PORT_NULL` (`0`) with `KERN_SUCCESS`.
+        let iter_name = if iter.is_empty() {
+            PortName::NULL
+        } else {
+            task.ipc.lock().insert_send_right(iter.into_iterator_port())?
+        };
         Ok(Self::encode_single_port_complex_reply(req_hdr, iter_name, None))
     }
 
@@ -76,7 +82,13 @@ impl IokitMigServer {
         let bin_bytes = r.read_bytes(byte_len)?;
         let dict = decode_auto(bin_bytes).map_err(|_| KernReturn::IoBadArgument)?;
         let iter = self.registry.find_matching_services(&dict);
-        let iter_name = task.ipc.lock().insert_send_right(iter.into_iterator_port())?;
+        // Match real XNU `IOService::getMatchingServices` + macOS `MouseExtension` expectation:
+        // when zero services match, return `MACH_PORT_NULL` (`0`) with `KERN_SUCCESS`.
+        let iter_name = if iter.is_empty() {
+            PortName::NULL
+        } else {
+            task.ipc.lock().insert_send_right(iter.into_iterator_port())?
+        };
         Ok(Self::encode_single_port_complex_reply(req_hdr, iter_name, None))
     }
 
@@ -98,7 +110,11 @@ impl IokitMigServer {
         let data = task.vm.lock().acquire_ool_input(ool.address, ool.size as usize)?;
         let dict = decode_auto(&data).map_err(|_| KernReturn::IoBadArgument)?;
         let iter = self.registry.find_matching_services(&dict);
-        let iter_name = task.ipc.lock().insert_send_right(iter.into_iterator_port())?;
+        let iter_name = if iter.is_empty() {
+            PortName::NULL
+        } else {
+            task.ipc.lock().insert_send_right(iter.into_iterator_port())?
+        };
         Ok(Self::encode_single_port_complex_reply(
             req_hdr,
             iter_name,

@@ -31,11 +31,14 @@ use rxnu_hal::time::monotonic_ns;
 use rxnu_hal::HalError;
 
 pub mod ap_preempt;
+pub mod boot_audit;
+pub mod debug_hooks;
 #[path = "exit_reap.rs"]
 mod exit_reap;
 pub mod psynch_sched;
 pub mod qos_clutch;
 pub mod qos_clutch_consts;
+pub mod rxnu_trace;
 mod sched_ext;
 pub mod smp_preempt;
 mod timer_runner;
@@ -59,10 +62,96 @@ pub const SYS_ULOCK_WAIT: u32 = 515;
 pub const SYS_ULOCK_WAKE: u32 = 516;
 
 pub(crate) static SCHED_ASYNC_WAKE_GEN: AtomicU64 = AtomicU64::new(1);
+static TASK_EXIT_GEN: AtomicU64 = AtomicU64::new(1);
+static PER_CPU_SYSCALL_EXIT_GEN: [AtomicU64; rxnu_hal::smp_tlb::MAX_SMP_CPUS] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static HW_NET_RX_GEN: AtomicU64 = AtomicU64::new(1);
+static FD_IO_WAKE_GEN: AtomicU64 = AtomicU64::new(1);
+static FAST_PATH_SYSCALLS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_fd_io_wake() {
+    FD_IO_WAKE_GEN.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn fd_io_wake_gen() -> u64 {
+    FD_IO_WAKE_GEN.load(Ordering::Acquire)
+}
 
 #[inline]
 pub(crate) fn note_sched_async_wake() {
     SCHED_ASYNC_WAKE_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Called by hardware NIC RX pumps (e.g. `e1000e`) when one or more inbound Ethernet frames
+/// were ingested so `select`/`pselect`/`poll`/`accept`/`read` waiters wake immediately (< 1ms).
+#[inline]
+pub fn note_hw_net_rx_activity() {
+    HW_NET_RX_GEN.fetch_add(1, Ordering::Release);
+    FD_IO_WAKE_GEN.fetch_add(1, Ordering::Release);
+    SCHED_ASYNC_WAKE_GEN.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn hw_net_rx_gen() -> u64 {
+    HW_NET_RX_GEN.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn note_task_marked_exited() {
+    TASK_EXIT_GEN.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn task_exit_gen() -> u64 {
+    TASK_EXIT_GEN.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn cpu_syscall_exit_gen_clean(cpu_slot: usize) -> bool {
+    cpu_slot < rxnu_hal::smp_tlb::MAX_SMP_CPUS
+        && PER_CPU_SYSCALL_EXIT_GEN[cpu_slot].load(Ordering::Acquire)
+            == TASK_EXIT_GEN.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn record_cpu_syscall_exit_gen(cpu_slot: usize, gen: u64) {
+    if cpu_slot < rxnu_hal::smp_tlb::MAX_SMP_CPUS {
+        PER_CPU_SYSCALL_EXIT_GEN[cpu_slot].store(gen, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn invalidate_cpu_syscall_exit_gen(cpu_slot: usize) {
+    if cpu_slot < rxnu_hal::smp_tlb::MAX_SMP_CPUS {
+        PER_CPU_SYSCALL_EXIT_GEN[cpu_slot].store(0, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn reset_fast_path_syscalls() {
+    FAST_PATH_SYSCALLS.store(0, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn record_fast_path_syscalls(count: u64) {
+    if count != 0 {
+        FAST_PATH_SYSCALLS.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn take_fast_path_syscalls() -> u64 {
+    FAST_PATH_SYSCALLS.swap(0, Ordering::AcqRel)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +225,7 @@ impl SchedulerInner {
     #[inline]
     pub(crate) fn set_active_idx(&mut self, next_idx: usize) {
         let cpu = current_cpu_slot();
+        invalidate_cpu_syscall_exit_gen(cpu);
         if ap_preempt::is_ap_preempt_session_active() {
             ap_preempt::set_cpu_active_task_idx(cpu, next_idx);
             if cpu == 0 {
@@ -148,37 +238,105 @@ impl SchedulerInner {
 
     #[inline]
     pub(crate) fn clear_active_idx_on_current_cpu(&mut self) {
+        let cpu = current_cpu_slot();
+        invalidate_cpu_syscall_exit_gen(cpu);
         if ap_preempt::is_ap_preempt_session_active() {
-            ap_preempt::set_cpu_active_task_idx(current_cpu_slot(), usize::MAX);
+            ap_preempt::set_cpu_active_task_idx(cpu, usize::MAX);
         }
     }
 
     #[inline]
-    pub(crate) fn ready_runnable_count(&self) -> usize {
-        self.tasks
-            .iter()
-            .filter(|t| t.state == SchedProcState::Ready && !t.proc.task.is_task_or_thread_suspended(t.tid))
-            .count()
+    pub(crate) fn push_task(&mut self, task: ScheduledProcess) -> usize {
+        let pid = task.proc.pid;
+        let idx = self.tasks.len();
+        self.tasks.push(task);
+        self.smp_balancer
+            .tasks_by_pid
+            .entry(pid)
+            .or_default()
+            .push(idx);
+        idx
+    }
+
+    #[inline]
+    pub(crate) fn ready_runnable_count_capped(&self, cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        let mut cnt = 0usize;
+        let n = self.tasks.len();
+        if self.smp_balancer.ready_bitmap_enabled
+            && self.smp_balancer.ready_bitmap_synced
+            && n <= smp_preempt::READY_BITMAP_CAP
+        {
+            let words = (n + 63) >> 6;
+            for w in 0..words {
+                let mut bits = self.smp_balancer.ready_bitmap[w];
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let idx = (w << 6) | bit;
+                    if idx < n {
+                        let t = &self.tasks[idx];
+                        if t.state == SchedProcState::Ready
+                            && !t.proc.task.is_task_or_thread_suspended(t.tid)
+                        {
+                            cnt += 1;
+                            if cnt >= cap {
+                                return cnt;
+                            }
+                        }
+                    }
+                }
+            }
+            return cnt;
+        }
+        for t in &self.tasks {
+            if t.state == SchedProcState::Ready
+                && !t.proc.task.is_task_or_thread_suspended(t.tid)
+            {
+                cnt += 1;
+                if cnt >= cap {
+                    break;
+                }
+            }
+        }
+        cnt
     }
 
     #[inline]
     pub(crate) fn notify_idle_aps_if_ready(&self) {
         if ap_preempt::is_ap_preempt_session_active() {
-            ap_preempt::wake_idle_aps_for_ready_count(self.ready_runnable_count());
+            let idle = ap_preempt::idle_other_cpu_count();
+            if idle > 0 {
+                let ready = self.ready_runnable_count_capped(idle);
+                if ready > 0 {
+                    ap_preempt::queue_deferred_ap_wake_on_current_cpu(ready);
+                }
+            }
         }
     }
 
-    fn activate_selected_task_for_switch(&mut self, next_idx: usize) -> Option<SavedRing3Context> {
+    pub(crate) fn activate_selected_task_for_switch(
+        &mut self,
+        next_idx: usize,
+    ) -> Option<SavedRing3Context> {
         self.set_active_idx(next_idx);
         self.tasks[next_idx].state = SchedProcState::Running;
+        self.smp_balancer.clear_ready_idx(next_idx);
         self.context_switches += 1;
         let next_tid = self.tasks[next_idx].tid;
-        let proc = Arc::clone(&self.tasks[next_idx].proc);
-        let disp_opt = proc
-            .signals
-            .lock()
-            .take_next_disposition_for_thread(proc.pid, next_tid);
-        if let Some(disp) = disp_opt {
+        let disp_opt = if crate::signal::has_any_pending_signal_globally() {
+            let proc = Arc::clone(&self.tasks[next_idx].proc);
+            let d = proc
+                .signals
+                .lock()
+                .take_next_disposition_for_thread(proc.pid, next_tid);
+            d.map(|disp| (proc, disp))
+        } else {
+            None
+        };
+        if let Some((proc, disp)) = disp_opt {
             match disp {
                 SignalDisposition::InvokeHandler { sig, action } => {
                     if self.tasks[next_idx].io_wait_deadline_ns.is_some()
@@ -205,60 +363,126 @@ impl SchedulerInner {
             }
         }
         self.notify_idle_aps_if_ready();
+        let cpu = current_cpu_slot();
+        ap_preempt::set_cpu_active_exec_deferred(
+            cpu,
+            self.tasks[next_idx].ctx.cr3_phys,
+            next_tid,
+            self.tasks[next_idx].io_wait_deadline_ns.is_some(),
+            &self.tasks[next_idx].proc,
+        );
+        if !self.tasks[next_idx].proc.is_exiting() {
+            record_cpu_syscall_exit_gen(cpu, task_exit_gen());
+        }
         Some(self.tasks[next_idx].ctx)
     }
 
     pub(crate) fn switch_to_next_ready_or_park_cpu(&mut self, from_idx: usize) -> SyscallAction {
-        if let Some(t) = self.tasks.get(from_idx) {
-            self.note_blocked_state(t.state);
+        let mut defer_fast_park: Option<(Arc<BsdProcess>, u64, usize)> = None;
+        let from_info = self.tasks.get(from_idx).map(|t| {
+            let state = t.state;
+            let non_runnable = !matches!(state, SchedProcState::Running | SchedProcState::Ready);
+            let mut need_pump = non_runnable
+                && self
+                    .workq_pending_plain
+                    .get(&t.proc.pid)
+                    .is_some_and(|q| !q.is_empty());
+            if non_runnable && t.proc.workq_fast_active.load(Ordering::Acquire) {
+                if state == SchedProcState::ParkedWorkq {
+                    let fq = t.proc.workq_fast.lock();
+                    if fq.slots.iter().any(|s| s.tid == t.tid) {
+                        // Defer publishing `FastWqSlotState::Parked` until AFTER this CPU detaches
+                        // from `from_idx` so no remote CPU in `fast_wq` can concurrently claim and
+                        // execute `from_idx` while this CPU is still switching away from it!
+                        defer_fast_park = Some((Arc::clone(&t.proc), t.tid, from_idx));
+                    }
+                    if !fq.pending_plain.is_empty() {
+                        need_pump = true;
+                    }
+                } else {
+                    let mut fq = t.proc.workq_fast.lock();
+                    if let Some(s) = fq.slots.iter_mut().find(|s| s.tid == t.tid) {
+                        s.state = crate::proc::FastWqSlotState::Blocked;
+                    }
+                    if !fq.pending_plain.is_empty() {
+                        need_pump = true;
+                    }
+                }
+            }
+            let pump_proc = need_pump.then(|| Arc::clone(&t.proc));
+            (state, pump_proc)
+        });
+        if let Some((state, pump_proc)) = from_info {
+            self.note_blocked_state(state);
+            if let Some(proc) = pump_proc {
+                let _ = self.pump_process_plain_workqueues_fast(&proc);
+            }
         }
+        let publish_deferred_fast_park =
+            |tasks: &[ScheduledProcess], slot_info: Option<(Arc<BsdProcess>, u64, usize)>| {
+                if let Some((proc, tid, tidx)) = slot_info {
+                    if tasks
+                        .get(tidx)
+                        .is_some_and(|t| t.tid == tid && t.state == SchedProcState::ParkedWorkq)
+                        && proc.workq_fast_active.load(Ordering::Acquire)
+                    {
+                        let mut fq = proc.workq_fast.lock();
+                        if let Some(s) = fq.slots.iter_mut().find(|s| s.tid == tid) {
+                            s.task_idx = tidx;
+                            s.state = crate::proc::FastWqSlotState::Parked;
+                        }
+                    }
+                }
+            };
         let limit = self.tasks.len().saturating_add(1);
         if ap_preempt::is_ap_preempt_session_active() {
-            let now_ns = monotonic_ns();
-            let async_gen = SCHED_ASYNC_WAKE_GEN.load(Ordering::Acquire);
-            let mut swept = false;
-            if self.should_run_wake_sweep(now_ns, async_gen) {
-                self.wake_expired_sleepers(now_ns);
-                swept = true;
-            }
-            let mut pumped = false;
-            if async_gen != self.smp_balancer.last_workq_async_gen
-                || now_ns.saturating_sub(self.smp_balancer.last_workq_pump_ns)
-                    >= qos_clutch_consts::SCHED_FAST_WAKE_SWEEP_INTERVAL_NS
-            {
-                let _ = self.pump_all_workqueues();
-                pumped = true;
-            }
+            // Fast path: dispatch an already-ready task immediately without scanning 488 sleepers
+            // or 60 workqueues under `GLOBAL_PREEMPT_SCHED.lock()`.
             for _ in 0..limit {
                 let Some(next_idx) = self.next_ready_after(from_idx) else { break };
                 if let Some(ctx) = self.activate_selected_task_for_switch(next_idx) {
+                    publish_deferred_fast_park(&self.tasks, defer_fast_park);
                     return SyscallAction::SwitchToRing3Context(ctx);
                 }
             }
-            if !swept || !pumped {
-                let now_fallback = monotonic_ns();
-                if !swept {
-                    self.wake_expired_sleepers(now_fallback);
-                }
-                if !pumped {
-                    let _ = self.pump_all_workqueues();
-                }
+            let now_ns = monotonic_ns();
+            let async_gen = SCHED_ASYNC_WAKE_GEN.load(Ordering::Acquire);
+            let mut did_extra = false;
+            if now_ns >= self.smp_balancer.min_sleep_deadline_ns
+                || async_gen != self.smp_balancer.last_wake_async_gen
+                || now_ns.saturating_sub(self.smp_balancer.last_full_wake_sweep_ns) >= 10_000_000
+            {
+                self.wake_expired_sleepers(now_ns);
+                did_extra = true;
+            }
+            if async_gen != self.smp_balancer.last_workq_async_gen
+                || now_ns >= self.smp_balancer.min_workq_timer_deadline_ns
+                || now_ns.saturating_sub(self.smp_balancer.last_workq_pump_ns) >= 10_000_000
+            {
+                let _ = self.pump_all_workqueues();
+                did_extra = true;
+            }
+            if did_extra {
                 for _ in 0..limit {
                     let Some(next_idx) = self.next_ready_after(from_idx) else { break };
                     if let Some(ctx) = self.activate_selected_task_for_switch(next_idx) {
+                        publish_deferred_fast_park(&self.tasks, defer_fast_park);
                         return SyscallAction::SwitchToRing3Context(ctx);
                     }
                 }
             }
             self.clear_active_idx_on_current_cpu();
+            publish_deferred_fast_park(&self.tasks, defer_fast_park);
             return SyscallAction::ExitRing3Session(0);
         }
         for _ in 0..limit {
             let Some(next_idx) = self.next_ready_or_wake_sleeper_after(from_idx) else { break };
             if let Some(ctx) = self.activate_selected_task_for_switch(next_idx) {
+                publish_deferred_fast_park(&self.tasks, defer_fast_park);
                 return SyscallAction::SwitchToRing3Context(ctx);
             }
         }
+        publish_deferred_fast_park(&self.tasks, defer_fast_park);
         SyscallAction::ExitRing3Session(0)
     }
 

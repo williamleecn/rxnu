@@ -165,6 +165,8 @@ impl NetStack {
                             };
                             sock.eof = true;
                             sock.tcp_state = TcpState::Closed;
+                            sock.pending_ack = false;
+                            sock.unacked_rx_segs = 0;
                             hc_meta.close_sub = TcpCloseSubstate::None;
                             sock.unacked_queue.clear();
                             g.half_close.insert(cid, hc_meta);
@@ -181,6 +183,7 @@ impl NetStack {
                             {
                                 sock.rcv_nxt = seq.wrapping_add(1);
                                 sock.tcp_state = TcpState::Established;
+                                sock.reset_rcv_adv();
                                 reply_seg = Some(build_tcp_segment(
                                     dst_ip,
                                     src_ip,
@@ -204,6 +207,7 @@ impl NetStack {
                                     }
                                     sock.rcv_nxt = sock.rcv_nxt.wrapping_add(data.len() as u32);
                                     sock.update_rcv_wnd();
+                                    sock.note_sent_ack();
                                     reply_seg = Some(build_tcp_segment(
                                         dst_ip,
                                         src_ip,
@@ -231,7 +235,9 @@ impl NetStack {
                                 }
                                 if !data.is_empty() {
                                     let seq_delta = seq.wrapping_sub(sock.rcv_nxt) as i32;
-                                    if seq_delta <= 0 && ((-seq_delta) as usize) < data.len() {
+                                    let in_order_fresh =
+                                        seq_delta <= 0 && ((-seq_delta) as usize) < data.len();
+                                    if in_order_fresh {
                                         let trim = (-seq_delta) as usize;
                                         let fresh = &data[trim..];
                                         if !hc_meta.shut_rd {
@@ -258,17 +264,39 @@ impl NetStack {
                                             data.to_vec()
                                         });
                                     }
-                                    reply_seg = Some(build_tcp_segment(
-                                        dst_ip,
-                                        src_ip,
-                                        dport,
-                                        sport,
-                                        sock.snd_nxt,
-                                        sock.rcv_nxt,
-                                        TCP_ACK,
-                                        sock.rcv_wnd,
-                                        &[],
-                                    ));
+                                    if in_order_fresh && g.defer_data_ack && (flags & TCP_FIN) == 0
+                                    {
+                                        sock.unacked_rx_segs =
+                                            sock.unacked_rx_segs.saturating_add(1);
+                                        sock.pending_ack = true;
+                                        if sock.unacked_rx_segs >= 16 || sock.rcv_wnd < 16_384 {
+                                            sock.note_sent_ack();
+                                            reply_seg = Some(build_tcp_segment(
+                                                dst_ip,
+                                                src_ip,
+                                                dport,
+                                                sport,
+                                                sock.snd_nxt,
+                                                sock.rcv_nxt,
+                                                TCP_ACK,
+                                                sock.rcv_wnd,
+                                                &[],
+                                            ));
+                                        }
+                                    } else {
+                                        sock.note_sent_ack();
+                                        reply_seg = Some(build_tcp_segment(
+                                            dst_ip,
+                                            src_ip,
+                                            dport,
+                                            sport,
+                                            sock.snd_nxt,
+                                            sock.rcv_nxt,
+                                            TCP_ACK,
+                                            sock.rcv_wnd,
+                                            &[],
+                                        ));
+                                    }
                                 }
                                 if (flags & TCP_FIN) != 0 && sock.tcp_state != TcpState::Closed {
                                     sock.eof = true;
@@ -284,6 +312,7 @@ impl NetStack {
                                     } else {
                                         hc_meta.close_sub = TcpCloseSubstate::LastAck;
                                     }
+                                    sock.note_sent_ack();
                                     reply_seg = Some(build_tcp_segment(
                                         dst_ip,
                                         src_ip,

@@ -89,7 +89,11 @@ impl XnuSyscallRouter {
                     matches!(num, SYS_STAT64 | SYS_STAT64_EXTENDED | SYS_STAT | SYS_STAT_EXTENDED);
                 let norm = copyin_cwd_path(proc, frame.arg0_rdi)?;
                 let canon = proc.vfs.resolve_path_with_symlinks(&norm, follow_leaf)?;
-                let info = proc.vfs.stat_path_ex(&canon, false)?;
+                let info = if let Some(target_fd) = crate::vfs::parse_dev_fd_path(&canon) {
+                    proc.fds.lock().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?
+                } else {
+                    proc.vfs.stat_path_ex(&canon, false)?
+                };
                 let wire = encode_stat64_with_overrides(proc, info, &canon, false);
                 proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &wire).map_err(Errno::from_kern_return)?;
                 if matches!(
@@ -111,7 +115,11 @@ impl XnuSyscallRouter {
                 let follow_leaf =
                     (flag & (AT_SYMLINK_NOFOLLOW_DARWIN | AT_SYMLINK_NOFOLLOW_ANY_DARWIN)) == 0;
                 let canon = proc.vfs.resolve_path_with_symlinks(&norm, follow_leaf)?;
-                let info = proc.vfs.stat_path_ex(&canon, false)?;
+                let info = if let Some(target_fd) = crate::vfs::parse_dev_fd_path(&canon) {
+                    proc.fds.lock().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?
+                } else {
+                    proc.vfs.stat_path_ex(&canon, false)?
+                };
                 let wire = encode_stat64_with_overrides(proc, info, &canon, false);
                 proc.task.vm.lock().write_user_bytes(frame.arg2_rdx, &wire).map_err(Errno::from_kern_return)?;
                 Ok(0)

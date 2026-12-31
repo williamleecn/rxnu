@@ -37,77 +37,84 @@ pub fn record_pid_fd2_tail(pid: u32, bytes: &[u8]) {
 }
 
 pub fn wake_hid_mach_port(port: &Arc<rxnu_mach::IpcPort>) {
-    let Some(mut g) = GLOBAL_PREEMPT_SCHED.try_lock() else {
-        return;
-    };
-    let Some(sched) = g.as_mut() else {
-        return;
-    };
-    let dst_pid = port.receiver_pid();
-    if dst_pid > 0 {
-        let dst_proc_opt = sched
-            .tasks
-            .iter()
-            .find(|t| t.proc.pid == dst_pid && !matches!(t.state, SchedProcState::Exited(_)))
-            .map(|t| Arc::clone(&t.proc));
-        if let Some(dst_proc) = dst_proc_opt {
-            let dst_kuid = port.kuid();
-            let _ = sched.pump_process_workqueues(&dst_proc);
-            for t in &mut sched.tasks {
-                if t.proc.pid != dst_pid
-                    || !matches!(t.state, SchedProcState::SleepingUntilNs(_))
-                    || t.sleep_is_post_syscall
-                {
-                    continue;
-                }
-                if matches!(t.ctx.rax & 0xFFFF_FFFF, 0x0100_001F | 0x0100_0020) {
-                    let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
-                    let (direct_match, ready) = {
-                        let ipc = t.proc.task.ipc.lock();
-                        let direct = match ipc.lookup_receive_only(rp) {
-                            Ok(p) => p.kuid() == dst_kuid,
-                            Err(_) => false,
+    {
+        let Some(mut g) = GLOBAL_PREEMPT_SCHED.try_lock() else {
+            return;
+        };
+        let Some(sched) = g.as_mut() else {
+            return;
+        };
+        let dst_pid = port.receiver_pid();
+        if dst_pid > 0 {
+            let dst_proc_opt = sched
+                .tasks
+                .iter()
+                .find(|t| t.proc.pid == dst_pid && !matches!(t.state, SchedProcState::Exited(_)))
+                .map(|t| Arc::clone(&t.proc));
+            if let Some(dst_proc) = dst_proc_opt {
+                let dst_kuid = port.kuid();
+                let _ = sched.pump_process_workqueues(&dst_proc);
+                for t in &mut sched.tasks {
+                    if t.proc.pid != dst_pid
+                        || !matches!(t.state, SchedProcState::SleepingUntilNs(_))
+                        || t.sleep_is_post_syscall
+                    {
+                        continue;
+                    }
+                    if matches!(t.ctx.rax & 0xFFFF_FFFF, 0x0100_001F | 0x0100_0020) {
+                        let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
+                        let (direct_match, ready) = {
+                            let ipc = t.proc.task.ipc.lock();
+                            let direct = match ipc.lookup_receive_only(rp) {
+                                Ok(p) => p.kuid() == dst_kuid,
+                                Err(_) => false,
+                            };
+                            let is_ready = if direct {
+                                !port.is_active() || port.pending_messages() > 0
+                            } else {
+                                !ipc.is_active_receive_or_pset(rp)
+                                    || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
+                            };
+                            (direct, is_ready)
                         };
-                        let is_ready = if direct {
-                            !port.is_active() || port.pending_messages() > 0
-                        } else {
-                            !ipc.is_active_receive_or_pset(rp)
-                                || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
-                        };
-                        (direct, is_ready)
-                    };
-                    if ready {
-                        t.state = SchedProcState::Ready;
-                        qos_clutch::note_thread_interactive_wakeup(t.tid);
-                        if direct_match {
-                            break;
+                        if ready {
+                            t.state = SchedProcState::Ready;
+                            sched.smp_balancer.invalidate_ready_bitmap();
+                            qos_clutch::note_thread_interactive_wakeup(t.tid);
+                            if direct_match {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            sched.notify_idle_aps_if_ready();
-            return;
-        }
-    }
-    let _ = sched.pump_all_workqueues();
-    for t in &mut sched.tasks {
-        if !matches!(t.state, SchedProcState::SleepingUntilNs(_)) || t.sleep_is_post_syscall {
-            continue;
-        }
-        if matches!(t.ctx.rax & 0xFFFF_FFFF, 0x0100_001F | 0x0100_0020) {
-            let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
-            let ready = {
-                let ipc = t.proc.task.ipc.lock();
-                !ipc.is_active_receive_or_pset(rp)
-                    || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
-            };
-            if ready {
-                t.state = SchedProcState::Ready;
-                qos_clutch::note_thread_interactive_wakeup(t.tid);
+                sched.notify_idle_aps_if_ready();
+                drop(g);
+                super::flush_deferred_ap_wake_on_current_cpu();
+                return;
             }
         }
+        let _ = sched.pump_all_workqueues();
+        for (idx, t) in sched.tasks.iter_mut().enumerate() {
+            if !matches!(t.state, SchedProcState::SleepingUntilNs(_)) || t.sleep_is_post_syscall {
+                continue;
+            }
+            if matches!(t.ctx.rax & 0xFFFF_FFFF, 0x0100_001F | 0x0100_0020) {
+                let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
+                let ready = {
+                    let ipc = t.proc.task.ipc.lock();
+                    !ipc.is_active_receive_or_pset(rp)
+                        || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
+                };
+                if ready {
+                    t.state = SchedProcState::Ready;
+                    sched.smp_balancer.note_ready_idx(idx);
+                    qos_clutch::note_thread_interactive_wakeup(t.tid);
+                }
+            }
+        }
+        sched.notify_idle_aps_if_ready();
     }
-    sched.notify_idle_aps_if_ready();
+    super::flush_deferred_ap_wake_on_current_cpu();
 }
 
 pub fn record_last_exited_proc(pid: u32, tid: u64, code_or_sig: i32, rip: u64, comm: &str) {

@@ -28,7 +28,7 @@ pub fn parse_macho64(raw_bytes: &[u8]) -> BsdResult<ParsedMachO64> {
     if magic != MH_MAGIC_64 || cputype != CPU_TYPE_X86_64 {
         return Err(Errno::Enoexec);
     }
-    if 32usize.saturating_add(sizeofcmds) > bytes.len() || ncmds > 256 {
+    if 32usize.saturating_add(sizeofcmds) > bytes.len() || ncmds > 1024 {
         return Err(Errno::Enoexec);
     }
 
@@ -192,7 +192,8 @@ pub struct LoadedMachImage {
     pub dylinker_path: Option<String>,
 }
 
-/// Parses a 64-bit `x86_64` `Mach-O` header & load commands by reading only up to the first `32 KiB`
+/// Parses a 64-bit `x86_64` `Mach-O` header & load commands by reading the header prefix
+/// (32 KiB fast path, dynamically extending up to 128 KiB when `sizeofcmds` exceeds 32 KiB)
 /// from `source` (`0` full-file heap allocation!).
 pub fn parse_macho64_from_source(source: &Arc<dyn FilePageSource>) -> BsdResult<ParsedMachO64> {
     let file_len = source.file_len() as usize;
@@ -201,9 +202,28 @@ pub fn parse_macho64_from_source(source: &Arc<dyn FilePageSource>) -> BsdResult<
     }
     let probe_len = file_len.min(32 * 1024);
     let mut hdr_buf = vec![0u8; probe_len];
-    let got = source
+    let mut got = source
         .read_at(0, &mut hdr_buf)
         .map_err(Errno::from_kern_return)?;
+    if got >= 24 && read_u32_le(&hdr_buf, 0).ok() == Some(MH_MAGIC_64) {
+        let sizeofcmds = read_u32_le(&hdr_buf, 20).unwrap_or(0) as usize;
+        let needed = 32usize
+            .saturating_add(sizeofcmds)
+            .min(file_len)
+            .min(128 * 1024);
+        if needed > got {
+            hdr_buf.resize(needed, 0);
+            while got < needed {
+                let extra = source
+                    .read_at(got as u64, &mut hdr_buf[got..needed])
+                    .map_err(Errno::from_kern_return)?;
+                if extra == 0 {
+                    break;
+                }
+                got += extra;
+            }
+        }
+    }
     hdr_buf.truncate(got);
     parse_macho64(&hdr_buf)
 }

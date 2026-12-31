@@ -67,6 +67,7 @@ impl XnuSyscallRouter {
                     targetconc_ptr: frame.arg3_r10,
                     dispatchqueue_offset: cfg.dispatchqueue_offset,
                 };
+                proc.wqthread_rip_cached.store(cfg.wqthread, Ordering::Release);
                 if cfg.init_data_writeback.is_some() && frame.arg3_r10 != 0 && init_sz >= min_w {
                     let mut vm = proc.task.vm.lock();
                     vm.write_user_bytes(
@@ -302,6 +303,8 @@ impl XnuSyscallRouter {
                     if tid != main_tid {
                         let m = sigs.blocked_mask_for_thread(main_tid);
                         sigs.set_blocked_mask_for_thread(main_tid, true, m);
+                        proc.nonmain_sigmask_epoch
+                            .fetch_add(1, core::sync::atomic::Ordering::Release);
                     }
                     sigs.set_blocked_mask_for_thread(tid, tid == main_tid, next);
                 }

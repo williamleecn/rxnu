@@ -360,3 +360,125 @@ fn test_wave12_necp_macos15_sockaddr_in_tlv_and_copy_client_update_enoent() {
     assert_eq!(call_err(&router, &proc, bsd(SYS_NECP_CLIENT_ACTION, obs_fd, NECP_CLIENT_ACTION_REQUEST_NEXUS_INSTANCE as u64, va + 0x300, 16, va + 0x440, 64), &mut st), Errno::Enoent.code());
     assert_eq!(call_err(&router, &proc, bsd(SYS_NECP_CLIENT_ACTION, cli_fd, NECP_CLIENT_ACTION_REQUEST_NEXUS_INSTANCE as u64, va + 0x300, 16, va + 0x440, 64), &mut st), Errno::Enoent.code());
 }
+
+#[test]
+fn test_wave12_evfilt_sock_connected_level_dedup_and_close_cleanup() {
+    use rxnu_bsd::kqueue::{
+        EVFILT_SOCK, EV_ADD, EV_CLEAR, EV_DISPATCH, EV_ENABLE, EV_UDATA_SPECIFIC, KeventQosWire,
+        KqueueInstance, NOTE_CONNECTED, NOTE_CONNRESET, NOTE_DISCONNECTED, NOTE_READCLOSED,
+        SOCKEV_CONNECTED,
+    };
+
+    let (vfs, router) = new_router_and_vfs();
+    let mut st = SyscallStats::default();
+    let proc = BsdProcess::spawn_new(1260, 0, Arc::clone(&vfs), false);
+    let va = proc
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0, true, false, 8192, 0, VmProt::RW)
+        .unwrap();
+    let srv = call_ok(&router, &proc, bsd(SYS_SOCKET, 2, 1, 0, 0, 0, 0), &mut st) as u64;
+    let cli = call_ok(&router, &proc, bsd(SYS_SOCKET, 2, 1, 0, 0, 0, 0), &mut st) as u64;
+    proc.task
+        .vm
+        .lock()
+        .write_user_bytes(va, &SockAddrIn { ip: [127, 0, 0, 1], port: 18099 }.encode_darwin())
+        .unwrap();
+    assert_eq!(call_ok(&router, &proc, bsd(SYS_BIND, srv, va, 16, 0, 0, 0), &mut st), 0);
+    assert_eq!(call_ok(&router, &proc, bsd(SYS_LISTEN, srv, 4, 0, 0, 0, 0), &mut st), 0);
+
+    // Register EVFILT_SOCK before connect() — unconnected TCP socket must NOT fire NOTE_CONNECTED.
+    let kq = KqueueInstance::new();
+    let watch_mask = NOTE_CONNECTED | NOTE_CONNRESET | NOTE_READCLOSED | NOTE_DISCONNECTED;
+    let reg = KeventQosWire {
+        ident: cli,
+        filter: EVFILT_SOCK,
+        flags: EV_ADD | EV_ENABLE | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC,
+        qos: 0,
+        udata: 0xDEAD_BEEF,
+        fflags: watch_mask,
+        xflags: 0,
+        data: 0,
+        ext: [0; 4],
+    };
+    let ev0 = {
+        let fds = proc.fds.lock();
+        let poll_cb = |fd: i32| fds.poll_fd_readiness(fd);
+        let sock_cb = |fd: i32| fds.poll_fd_sock_state(fd);
+        kq.process_qos_with_vnode_sock(
+            &proc.task.ipc.lock(),
+            Some(&poll_cb),
+            Some(&sock_cb),
+            None,
+            None,
+            &[reg],
+            4,
+            false,
+        )
+    };
+    assert!(ev0.is_empty(), "unconnected socket must not fire NOTE_CONNECTED: {:?}", ev0);
+    assert!(kq.may_have_ready_events(&proc.task.ipc.lock(), 0));
+
+    // Connect TCP socket -> EVFILT_SOCK must fire NOTE_CONNECTED once with SOCKEV_CONNECTED.
+    assert_eq!(call_ok(&router, &proc, bsd(SYS_CONNECT, cli, va, 16, 0, 0, 0), &mut st), 0);
+    let acc = call_ok(&router, &proc, bsd(SYS_ACCEPT, srv, 0, 0, 0, 0, 0), &mut st) as u64;
+    let ev1 = {
+        let fds = proc.fds.lock();
+        let poll_cb = |fd: i32| fds.poll_fd_readiness(fd);
+        let sock_cb = |fd: i32| fds.poll_fd_sock_state(fd);
+        kq.process_workloop_qos_for_workq_with_sock(
+            &proc.task.ipc.lock(),
+            Some(&poll_cb),
+            Some(&sock_cb),
+            None,
+            4,
+        )
+    };
+    assert_eq!(ev1.len(), 1);
+    assert_eq!(ev1[0].filter, EVFILT_SOCK);
+    assert_eq!(ev1[0].ident, cli);
+    assert_eq!(ev1[0].fflags, NOTE_CONNECTED);
+    assert_eq!(ev1[0].data, SOCKEV_CONNECTED as i64);
+
+    // Re-arming EV_DISPATCH with the same watch_mask must NOT re-fire NOTE_CONNECTED!
+    let ev2 = {
+        let fds = proc.fds.lock();
+        let poll_cb = |fd: i32| fds.poll_fd_readiness(fd);
+        let sock_cb = |fd: i32| fds.poll_fd_sock_state(fd);
+        kq.process_qos_with_vnode_sock(
+            &proc.task.ipc.lock(),
+            Some(&poll_cb),
+            Some(&sock_cb),
+            None,
+            None,
+            &[reg],
+            4,
+            false,
+        )
+    };
+    assert!(ev2.is_empty(), "NOTE_CONNECTED must be level-deduped on re-arm: {:?}", ev2);
+
+    // Peer closes accepted socket -> cli receives FIN -> NOTE_READCLOSED fires once!
+    assert_eq!(call_ok(&router, &proc, bsd(SYS_CLOSE, acc, 0, 0, 0, 0, 0), &mut st), 0);
+    let ev3 = {
+        let fds = proc.fds.lock();
+        let poll_cb = |fd: i32| fds.poll_fd_readiness(fd);
+        let sock_cb = |fd: i32| fds.poll_fd_sock_state(fd);
+        kq.process_workloop_qos_for_workq_with_sock(
+            &proc.task.ipc.lock(),
+            Some(&poll_cb),
+            Some(&sock_cb),
+            None,
+            4,
+        )
+    };
+    assert_eq!(ev3.len(), 1);
+    assert_eq!(ev3[0].filter, EVFILT_SOCK);
+    assert_ne!(ev3[0].fflags & NOTE_READCLOSED, 0);
+
+    // Closing fd purges EVFILT_SOCK knotes from workloop kqueues (`knote_fdclose`).
+    proc.workloop_kqueues.lock().insert(0x6000_1234, Arc::clone(&kq));
+    assert_eq!(call_ok(&router, &proc, bsd(SYS_CLOSE, cli, 0, 0, 0, 0, 0), &mut st), 0);
+    assert!(kq.is_empty(), "close(fd) must purge EVFILT_SOCK knotes");
+}

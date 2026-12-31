@@ -11,6 +11,7 @@ impl TaskVmSpace {
         if !self.uses_hardware_pmap() {
             return Err(KernReturn::NotSupported);
         }
+        self.flush_deferred_tlb_shootdown();
         let mut child = Self::new_isolated_cr3()?;
         child.next_vaddr = self.next_vaddr;
         child.vmas = self.vmas.clone();
@@ -137,12 +138,13 @@ impl TaskVmSpace {
 
         if self.uses_hardware_pmap() {
             for i in 0..pages {
-                let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                let frame = cache::alloc_frame_with_reclaim()?;
                 let pa = frame.phys_addr();
                 let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-                self.pmap_mode
-                    .map_4k(va, pa, PagePerms::USER_RO)
-                    .map_err(|_| KernReturn::ResourceShortage)?;
+                if self.pmap_mode.map_4k(va, pa, PagePerms::USER_RO).is_err() {
+                    dealloc_frame(frame);
+                    return Err(KernReturn::ResourceShortage);
+                }
                 let chunk_start = i * PAGE_SIZE;
                 let slice = &data[chunk_start..(chunk_start + PAGE_SIZE).min(size)];
                 if rxnu_hal::mm::copy_to_phys(pa, slice).is_err() {
@@ -196,7 +198,7 @@ impl TaskVmSpace {
 
         if self.uses_hardware_pmap() {
             for i in 0..pages {
-                let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                let frame = cache::alloc_frame_with_reclaim()?;
                 let pa = frame.phys_addr();
                 let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
                 if self.pmap_mode.map_4k(va, pa, PagePerms::USER_RW).is_err() {
@@ -255,11 +257,16 @@ impl TaskVmSpace {
 
         if self.uses_hardware_pmap() {
             for i in 0..pages {
-                let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                let frame = cache::alloc_frame_with_reclaim()?;
                 let va = vaddr + (i as u64) * (PAGE_SIZE as u64);
-                self.pmap_mode
+                if self
+                    .pmap_mode
                     .map_4k(va, frame.phys_addr(), PagePerms::USER_RW)
-                    .map_err(|_| KernReturn::ResourceShortage)?;
+                    .is_err()
+                {
+                    dealloc_frame(frame);
+                    return Err(KernReturn::ResourceShortage);
+                }
                 self.resident.insert(va, ResidentPage::ExclusiveHw(frame));
             }
         } else {

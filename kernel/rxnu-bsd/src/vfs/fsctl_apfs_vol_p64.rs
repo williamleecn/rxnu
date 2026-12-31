@@ -314,9 +314,10 @@ impl RamFs {
         let boot_epoch = rxnu_hal::time::boot_unix_epoch_sec() as i64;
         let start_sec = boot_epoch + ((now_ns / 1_000_000_000) as i64);
         let start_usec = ((now_ns % 1_000_000_000) / 1_000) as i32;
-        self.proc_signals.lock().insert(
+        let old = self.proc_signals.lock().insert(
             pid,
             RegisteredProcMeta {
+                instance_id: crate::vfs::types::alloc_proc_instance_id(),
                 ppid: AtomicU32::new(ppid),
                 dirty_state: AtomicU32::new(0),
                 pgid,
@@ -335,6 +336,9 @@ impl RamFs {
                 cwd: Weak::new(),
             },
         );
+        if let Some(prev) = old {
+            crate::vfs::types::purge_proc_instance_maps(prev.instance_id);
+        }
     }
 
     pub fn set_registered_fds_and_cwd(

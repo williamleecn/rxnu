@@ -29,7 +29,12 @@ impl RamFs {
         let mtime = st.mtime_sec;
         let mtime_ns = st.mtime_nsec;
         let (cr_sec, cr_nsec) = self.birthtime_for_vnode(full_path, st);
-        let (vnode_uid, vnode_gid) = self.get_path_owner(full_path, false).unwrap_or((0, 0));
+        let (vnode_uid, vnode_gid) = self
+            .get_path_owner(full_path, false)
+            .or_else(|| {
+                crate::syscall::darwin_var_folder_owner_uid(full_path).map(|u| (u, u))
+            })
+            .unwrap_or((0, 0));
         let base_name = explicit_name.unwrap_or_else(|| {
             if full_path == "/" {
                 "/"

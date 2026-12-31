@@ -4,66 +4,61 @@ use super::*;
 
 impl RamFs {
     pub fn rename(&self, old_path: &str, new_path: &str) -> BsdResult<()> {
-        {
-            let g_pre = self.files.lock();
-            let old_pre = self.resolve_with_mounts(&g_pre, old_path, false)?;
-            if !g_pre.contains_key(&old_pre) {
-                drop(g_pre);
-                let _ = self.copy_up_streaming_file_for_write(&old_pre);
-            }
+        let old_pre = self.resolve_path_unlocked(old_path, false)?;
+        if !self.files.read().contains_key(&old_pre) {
+            let _ = self.copy_up_streaming_file_for_write(&old_pre);
         }
-        let mut g = self.files.lock();
-        let old_norm = self.resolve_with_mounts(&g, old_path, false)?;
-        let new_norm = self.resolve_with_mounts(&g, new_path, false)?;
+        let old_norm = self.resolve_path_unlocked(old_path, false)?;
+        let new_norm = self.resolve_path_unlocked(new_path, false)?;
         if old_norm == new_norm {
             return Ok(());
         }
-        let overwrote = g.contains_key(&new_norm);
-        let removed = g.remove(&old_norm).ok_or(Errno::Enoent)?;
         let has_disk_root = self.has_mounted_disk_root();
-        {
-            let mut wo = self.hfs_whiteouts.lock();
-            if has_disk_root {
-                wo.insert(old_norm.clone());
-            }
-            wo.remove(&new_norm);
+        let (overwrote, new_file_payload, new_symlink_target) = {
+            let mut g = self.files.write();
+            let overwrote = g.contains_key(&new_norm);
+            let removed = g.remove(&old_norm).ok_or(Errno::Enoent)?;
+            Self::ensure_parent_dirs_pub(&mut g, &new_norm);
+            let updated = match removed {
+                VfsEntry::RegularFile {
+                    buf,
+                    cache_id,
+                    mode,
+                    ..
+                } => VfsEntry::RegularFile {
+                    path: new_norm.clone(),
+                    buf,
+                    cache_id,
+                    mode,
+                },
+                VfsEntry::StreamingApfsFile { source, mode, .. } => VfsEntry::StreamingApfsFile {
+                    path: new_norm.clone(),
+                    source,
+                    mode,
+                },
+                VfsEntry::Symlink { target, .. } => VfsEntry::Symlink {
+                    path: new_norm.clone(),
+                    target,
+                },
+                VfsEntry::Directory(_) => VfsEntry::Directory(new_norm.clone()),
+                other => other,
+            };
+            g.insert(new_norm.clone(), updated);
+            let (new_file_payload, new_symlink_target) = match g.get(&new_norm) {
+                Some(VfsEntry::RegularFile { buf, mode, .. }) => {
+                    (Some((*mode, buf.lock().clone())), None)
+                }
+                Some(VfsEntry::Symlink { target, .. }) => (None, Some(target.clone())),
+                _ => (None, None),
+            };
+            (overwrote, new_file_payload, new_symlink_target)
+        };
+        if has_disk_root {
+            self.insert_whiteout(old_norm.clone());
         }
-        Self::ensure_parent_dirs_pub(&mut g, &new_norm);
-        let updated = match removed {
-            VfsEntry::RegularFile {
-                buf,
-                cache_id,
-                mode,
-                ..
-            } => VfsEntry::RegularFile {
-                path: new_norm.clone(),
-                buf,
-                cache_id,
-                mode,
-            },
-            VfsEntry::StreamingApfsFile { source, mode, .. } => VfsEntry::StreamingApfsFile {
-                path: new_norm.clone(),
-                source,
-                mode,
-            },
-            VfsEntry::Symlink { target, .. } => VfsEntry::Symlink {
-                path: new_norm.clone(),
-                target,
-            },
-            VfsEntry::Directory(_) => VfsEntry::Directory(new_norm.clone()),
-            other => other,
-        };
-        g.insert(new_norm.clone(), updated);
-        let (new_file_payload, new_symlink_target) = match g.get(&new_norm) {
-            Some(VfsEntry::RegularFile { buf, mode, .. }) => {
-                (Some((*mode, buf.lock().clone())), None)
-            }
-            Some(VfsEntry::Symlink { target, .. }) => (None, Some(target.clone())),
-            _ => (None, None),
-        };
-        drop(g);
+        self.remove_whiteout(&new_norm);
         {
-            let mut m = self.mtime_overrides.lock();
+            let mut m = self.mtime_overrides.write();
             let old_prefix = format!("{}/", old_norm);
             let moved_keys: Vec<String> = m
                 .keys()
@@ -105,15 +100,16 @@ impl RamFs {
     }
 
     pub fn readlink(&self, path: &str) -> BsdResult<String> {
-        let g = self.files.lock();
-        let norm = self.resolve_with_mounts(&g, path, false)?;
-        if let Some(entry) = g.get(&norm) {
-            return match entry {
-                VfsEntry::Symlink { target, .. } => Ok(target.clone()),
-                _ => Err(Errno::Einval),
-            };
+        let norm = self.resolve_path_unlocked(path, false)?;
+        {
+            let g = self.files.read();
+            if let Some(entry) = g.get(&norm) {
+                return match entry {
+                    VfsEntry::Symlink { target, .. } => Ok(target.clone()),
+                    _ => Err(Errno::Einval),
+                };
+            }
         }
-        drop(g);
         match self.lookup_hfs_fallback(&norm) {
             Some(VfsEntry::Symlink { target, .. }) => Ok(target),
             Some(_) => Err(Errno::Einval),
@@ -122,10 +118,10 @@ impl RamFs {
     }
 
     pub fn list_dir_entries_typed(&self, dir_path: &str) -> BsdResult<Vec<(String, u8, u64)>> {
-        let g = self.files.lock();
-        let norm = self.resolve_with_mounts(&g, dir_path, true)?;
-        let ram_is_dir = matches!(g.get(&norm), Some(VfsEntry::Directory(_)));
-        let hfs_is_dir = matches!(self.lookup_hfs_fallback(&norm), Some(VfsEntry::Directory(_)));
+        let norm = self.resolve_path_unlocked(dir_path, true)?;
+        let ram_is_dir = matches!(self.files.read().get(&norm), Some(VfsEntry::Directory(_)));
+        let hfs_is_dir = !ram_is_dir
+            && matches!(self.lookup_hfs_fallback(&norm), Some(VfsEntry::Directory(_)));
         if !ram_is_dir && !hfs_is_dir {
             return Err(Errno::Enoent);
         }
@@ -135,30 +131,54 @@ impl RamFs {
             format!("{}/", norm)
         };
         let mut seen: BTreeMap<String, (u8, u64)> = BTreeMap::new();
-        for (k, entry) in g.iter() {
-            if k == &norm || !k.starts_with(&prefix) {
-                continue;
-            }
-            let rest = &k[prefix.len()..];
-            if rest.is_empty() {
-                continue;
-            }
-            if let Some(slash_idx) = rest.find('/') {
-                let child_dir = String::from(&rest[..slash_idx]);
-                seen.entry(child_dir).or_insert((4, 0));
+        {
+            let g = self.files.read();
+            let iter = if norm == "/" {
+                g.range::<str, _>((core::ops::Bound::Unbounded, core::ops::Bound::Unbounded))
             } else {
-                let (dtype, sz) = match entry {
-                    VfsEntry::Directory(_) => (4, 0),
-                    VfsEntry::RegularFile { buf, .. } => (8, buf.lock().len() as u64),
-                    VfsEntry::StreamingApfsFile { source, .. } => (8, source.file_len()),
-                    VfsEntry::Symlink { target, .. } => (10, target.len() as u64),
-                    _ => (2, 0),
-                };
-                seen.insert(String::from(rest), (dtype, sz));
+                g.range::<str, _>((
+                    core::ops::Bound::Included(prefix.as_str()),
+                    core::ops::Bound::Unbounded,
+                ))
+            };
+            for (k, entry) in iter {
+                if k == &norm {
+                    continue;
+                }
+                if !k.starts_with(&prefix) {
+                    if norm != "/" {
+                        break;
+                    }
+                    continue;
+                }
+                let rest = &k[prefix.len()..];
+                if rest.is_empty() {
+                    continue;
+                }
+                if let Some(slash_idx) = rest.find('/') {
+                    let child_dir = String::from(&rest[..slash_idx]);
+                    seen.entry(child_dir).or_insert((4, 0));
+                } else {
+                    let (dtype, sz) = match entry {
+                        VfsEntry::Directory(_) => (4, 0),
+                        VfsEntry::RegularFile { buf, .. } => (8, buf.lock().len() as u64),
+                        VfsEntry::StreamingApfsFile { source, .. } => (8, source.file_len()),
+                        VfsEntry::Symlink { target, .. } => (10, target.len() as u64),
+                        _ => (2, 0),
+                    };
+                    seen.insert(String::from(rest), (dtype, sz));
+                }
             }
         }
-        drop(g);
         self.merge_hfs_readdir(&norm, &mut seen);
+        if crate::sched::boot_audit::is_enabled() {
+            crate::sched::boot_audit::record_file_access(
+                &norm,
+                0,
+                crate::sched::boot_audit::ACC_READDIR,
+                0,
+            );
+        }
         Ok(seen
             .into_iter()
             .map(|(n, (dt, sz))| (n, dt, sz))
@@ -174,16 +194,11 @@ impl RamFs {
     }
 
     pub fn stat_path_ex(&self, path: &str, follow_leaf: bool) -> BsdResult<VfsStatInfo> {
-        let g = self.files.lock();
-        let norm = self.resolve_with_mounts(&g, path, follow_leaf)?;
-        let entry_owned = match g.get(&norm).cloned() {
+        let norm = self.resolve_path_unlocked(path, follow_leaf)?;
+        let entry_owned = match self.files.read().get(&norm).cloned() {
             Some(e) => e,
-            None => {
-                drop(g);
-                return self.stat_hfs_fallback(&norm).ok_or(Errno::Enoent);
-            }
+            None => return self.stat_hfs_fallback(&norm).ok_or(Errno::Enoent),
         };
-        drop(g);
         let entry = &entry_owned;
         if matches!(entry, VfsEntry::Directory(_)) {
             if let Some(hi) = self.stat_hfs_fallback(&norm) {
@@ -252,6 +267,30 @@ impl RamFs {
                 mtime_nsec,
             },
         };
+        if crate::sched::boot_audit::is_enabled() {
+            let vol = if matches!(entry, VfsEntry::RegularFile { .. } | VfsEntry::Symlink { .. } | VfsEntry::Directory(_)) {
+                crate::sched::boot_audit::VOL_BIT_OVL
+            } else {
+                0
+            };
+            crate::sched::boot_audit::record_file_access(
+                &norm,
+                vol,
+                crate::sched::boot_audit::ACC_STAT,
+                info.size,
+            );
+            if let Ok(raw_norm) = normalize_vfs_path(path) {
+                if raw_norm != norm {
+                    crate::sched::boot_audit::record_file_access(
+                        &raw_norm,
+                        0,
+                        crate::sched::boot_audit::ACC_STAT
+                            | crate::sched::boot_audit::ACC_SYMLINK,
+                        0,
+                    );
+                }
+            }
+        }
         Ok(info)
     }
 
@@ -262,13 +301,43 @@ impl RamFs {
     }
 
     pub fn lookup_ex(&self, path: &str, follow_leaf: bool) -> BsdResult<VfsEntry> {
-        let g = self.files.lock();
-        let norm = self.resolve_with_mounts(&g, path, follow_leaf)?;
-        if let Some(e) = g.get(&norm).cloned() {
+        let norm = self.resolve_path_unlocked(path, follow_leaf)?;
+        if let Some(e) = self.files.read().get(&norm).cloned() {
+            if crate::sched::boot_audit::is_enabled() {
+                let sz = match &e {
+                    VfsEntry::RegularFile { buf, .. } => buf.lock().len() as u64,
+                    VfsEntry::StreamingApfsFile { source, .. } => source.file_len(),
+                    _ => 0,
+                };
+                let vol = if matches!(e, VfsEntry::RegularFile { .. } | VfsEntry::Symlink { .. } | VfsEntry::Directory(_)) {
+                    crate::sched::boot_audit::VOL_BIT_OVL
+                } else {
+                    0
+                };
+                crate::sched::boot_audit::record_file_access(
+                    &norm,
+                    vol,
+                    crate::sched::boot_audit::ACC_OPEN,
+                    sz,
+                );
+            }
             return Ok(e);
         }
-        drop(g);
-        self.lookup_hfs_fallback(&norm).ok_or(Errno::Enoent)
+        let res = self.lookup_hfs_fallback(&norm).ok_or(Errno::Enoent)?;
+        if crate::sched::boot_audit::is_enabled() {
+            if let Ok(raw_norm) = normalize_vfs_path(path) {
+                if raw_norm != norm {
+                    crate::sched::boot_audit::record_file_access(
+                        &raw_norm,
+                        0,
+                        crate::sched::boot_audit::ACC_OPEN
+                            | crate::sched::boot_audit::ACC_SYMLINK,
+                        0,
+                    );
+                }
+            }
+        }
+        Ok(res)
     }
 
     pub fn lookup(&self, path: &str) -> BsdResult<VfsEntry> {
@@ -277,11 +346,29 @@ impl RamFs {
 
     pub fn open_file_page_source(&self, path: &str) -> BsdResult<Arc<dyn FilePageSource>> {
         match self.lookup_ex(path, true)? {
-            VfsEntry::RegularFile { buf, cache_id, .. } => Ok(Arc::new(RamFsPageSource {
-                cache_id,
-                buf,
-            })),
-            VfsEntry::StreamingApfsFile { source, .. } => Ok(source),
+            VfsEntry::RegularFile { path: p, buf, cache_id, .. } => {
+                let len = buf.lock().len() as u64;
+                if crate::sched::boot_audit::is_enabled() {
+                    crate::sched::boot_audit::record_file_access(
+                        &p,
+                        crate::sched::boot_audit::VOL_BIT_OVL,
+                        crate::sched::boot_audit::ACC_READ,
+                        len,
+                    );
+                }
+                Ok(Arc::new(RamFsPageSource { cache_id, buf }))
+            }
+            VfsEntry::StreamingApfsFile { path: p, source, .. } => {
+                if crate::sched::boot_audit::is_enabled() {
+                    crate::sched::boot_audit::record_file_access(
+                        &p,
+                        0,
+                        crate::sched::boot_audit::ACC_READ,
+                        source.file_len(),
+                    );
+                }
+                Ok(source)
+            }
             _ => Err(Errno::Einval),
         }
     }

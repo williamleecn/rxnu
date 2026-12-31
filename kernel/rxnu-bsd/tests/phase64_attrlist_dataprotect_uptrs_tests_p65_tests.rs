@@ -247,3 +247,62 @@ fn test_p64_16_proc_pidlistuptrs_26_workloop_kevent_id_and_cross_pid_isolation()
     assert_eq!(e.ok_as(&peer, SYS_PROC_INFO, 2, 6416, PROC_PIDLISTUPTRS as u64, 0, peer_va, 32), 8);
     assert_eq!(rd_u64(&peer.task.vm.lock().read_user_bytes(peer_va, 8).unwrap(), 0), 0x7FFF_1234_5678);
 }
+
+#[test]
+fn test_p64_17_kevent64_evfilt_machport_mach_rcv_msg_dequeues_inline() {
+    use rxnu_bsd::kqueue::{EVFILT_MACHPORT, MACH_RCV_MSG_FFLAG};
+    let mut e = TestEnv::new(6417, 501);
+    let kq = e.ok(SYS_KQUEUE, 0, 0, 0, 0, 0, 0) as u64;
+    let wakeup_port = e.proc.task.ipc.lock().allocate_receive_port();
+    let msg_buf_va = e.va + 1024;
+    e.write_vm(msg_buf_va, &[0u8; 64]);
+
+    // Register Chromium MessagePumpKqueue-style wakeup port: EV_ADD + MACH_RCV_MSG + ext=[&buf, 32].
+    let mut ch = Vec::new();
+    (Kevent64Wire {
+        ident: wakeup_port.raw() as u64,
+        filter: EVFILT_MACHPORT,
+        flags: EV_ADD,
+        fflags: MACH_RCV_MSG_FFLAG,
+        data: 0,
+        udata: 0,
+        ext: [msg_buf_va, 32],
+    })
+    .encode(&mut ch);
+    e.write_vm(e.va, &ch);
+    assert_eq!(e.ok(SYS_KEVENT64, kq, e.va, 1, 0, 0, 0), 0);
+
+    // Enqueue one 24-byte wakeup message (total wire size with null trailer = 32 bytes).
+    let port_obj = e
+        .proc
+        .task
+        .ipc
+        .lock()
+        .lookup_receive_only(wakeup_port)
+        .unwrap();
+    port_obj
+        .enqueue_message(rxnu_mach::MachMessage {
+            msgh_bits: 0x0013,
+            msgh_id: 0x4242,
+            remote_port: rxnu_mach::PortName::NULL,
+            local_port: rxnu_mach::PortName::NULL,
+            payload: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(port_obj.pending_messages(), 1);
+
+    // First immediate kevent64 MUST deliver the event AND dequeue + copy the message into msg_buf_va!
+    let ev_out_va = e.va + 256;
+    assert_eq!(e.ok(SYS_KEVENT64, kq, 0, 0, ev_out_va, 4, 1), 1);
+    assert_eq!(port_obj.pending_messages(), 0);
+    let ev_out = Kevent64Wire::decode(&e.read_vm(ev_out_va, Kevent64Wire::SIZE)).unwrap();
+    assert_eq!(ev_out.filter, EVFILT_MACHPORT);
+    assert_eq!(ev_out.fflags, 0);
+    assert_eq!(ev_out.data, wakeup_port.raw() as i64);
+    assert_eq!(ev_out.ext, [msg_buf_va, 32]);
+    let rcv_hdr = e.read_vm(msg_buf_va, 32);
+    assert_eq!(i32::from_le_bytes(rcv_hdr[20..24].try_into().unwrap()), 0x4242);
+
+    // Second immediate kevent64 MUST return 0 (no livelock / stale pending message)!
+    assert_eq!(e.ok(SYS_KEVENT64, kq, 0, 0, ev_out_va, 4, 1), 0);
+}

@@ -118,6 +118,7 @@ impl TaskVmSpace {
         } else {
             self.reserve_va_range_aligned(aligned_size, eff_mask)?
         };
+        self.flush_deferred_tlb_if_overlaps(target_va, aligned_size);
 
         self.install_shared_pages_vma(
             target_va,

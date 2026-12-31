@@ -315,7 +315,7 @@ fn test_m287b_5_sigurg_and_netpoll_break_wake_preemptive_kevent64_and_convert_ri
         assert_eq!(s.tasks[1].state, SchedProcState::Ready);
         s.tasks[0].state = SchedProcState::Running;
         s.tasks[2].state = SchedProcState::SleepingUntilNs(u64::MAX);
-        let (sig_ctx, _) = s.claim_ready_task_for_cpu(1).unwrap();
+        let (sig_ctx, _, _, _, _) = s.claim_ready_task_for_cpu(1).unwrap();
         assert!(s.tasks[1].io_wait_deadline_ns.is_none());
         sig_ctx.r8
     });

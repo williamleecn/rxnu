@@ -16,7 +16,7 @@ use rxnu_mach::{KernelObject, PortName};
 use crate::errno::Errno;
 use crate::proc::BsdProcess;
 use crate::psynch::{
-    global_psynch_cv_clear_prepost, global_psynch_cv_wait, global_psynch_cv_wake,
+    global_psynch_cv_clear_prepost_seq, global_psynch_cv_wait_seq, global_psynch_cv_wake_seq,
     global_psynch_detach_thread, global_psynch_mutex_drop, global_psynch_mutex_wait,
     MutexWaitDecision,
 };
@@ -84,7 +84,7 @@ fn wake_blocked_psynch_tid(
     want_key: u64,
     ret_rax: u64,
 ) -> bool {
-    if let Some(t) = sched.tasks.iter_mut().find(|t| {
+    if let Some((idx, t)) = sched.tasks.iter_mut().enumerate().find(|(_, t)| {
         t.tid == want_tid
             && matches!(
                 t.state,
@@ -98,6 +98,7 @@ fn wake_blocked_psynch_tid(
         t.ctx.rax = ret_rax;
         t.ctx.rflags &= !1u64;
         t.state = SchedProcState::Ready;
+        sched.smp_balancer.note_ready_idx(idx);
         note_thread_interactive_wakeup(want_tid);
         true
     } else {
@@ -118,17 +119,17 @@ fn read_user_stack_u32(proc: &BsdProcess, user_rsp: u64, offset: u64) -> u32 {
         .unwrap_or(0)
 }
 
-fn drop_and_wake_psynch_mutex_locked(
+fn drop_and_wake_psynch_mutex_key_locked(
     sched: &mut SchedulerInner,
     proc: &BsdProcess,
     caller_tid: u64,
-    uaddr: u64,
+    key: u64,
+    is_pshared: bool,
     mgen: u32,
     ugen: u32,
-    flags: u32,
-) -> u32 {
+    notify_aps: bool,
+) -> (u32, bool) {
     proc.psynch.note_global_mtx_drop();
-    let (key, is_pshared) = resolve_psynch_key(proc, uaddr, flags);
     let dec = global_psynch_mutex_drop(
         key,
         mgen,
@@ -138,15 +139,35 @@ fn drop_and_wake_psynch_mutex_locked(
         |wtid| is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key),
         thread_effective_priority,
     );
+    let mut woke_any = false;
     if let Some((w_tid, wake_bits)) = dec.woken {
         let _ = pop_turnstile_waiters_priority_ordered(key, false, Some(w_tid));
         if wake_blocked_psynch_tid(sched, w_tid, false, key, wake_bits as u64) {
-            sched.notify_idle_aps_if_ready();
+            woke_any = true;
+            if notify_aps {
+                sched.notify_idle_aps_if_ready();
+            }
         }
     } else {
         let _ = pop_turnstile_waiters_priority_ordered(key, true, None);
     }
-    dec.ret_bits
+    (dec.ret_bits, woke_any)
+}
+
+fn drop_and_wake_psynch_mutex_locked(
+    sched: &mut SchedulerInner,
+    proc: &BsdProcess,
+    caller_tid: u64,
+    uaddr: u64,
+    mgen: u32,
+    ugen: u32,
+    flags: u32,
+) -> u32 {
+    let (key, is_pshared) = resolve_psynch_key(proc, uaddr, flags);
+    drop_and_wake_psynch_mutex_key_locked(
+        sched, proc, caller_tid, key, is_pshared, mgen, ugen, true,
+    )
+    .0
 }
 
 pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallAction {
@@ -229,14 +250,12 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
             let broadcast = num == SYS_PSYNCH_CVBROAD;
             let flags = if broadcast {
                 frame.arg3_r10 as u32
+            } else if frame.user_rsp >= 0x1000 {
+                // `#304 psynch_cvsignal` 8th arg (`flags`) is at `[rsp + 16]`; NEVER fall back to
+                // `arg5_r9` (`mugen`!), whose bits can match `PTHRW_KERN_PROCESS_SHARED` (`0x10`).
+                read_user_stack_u32(&proc, frame.user_rsp, 16)
             } else {
-                // `#304 psynch_cvsignal` 8th arg (`flags`) is at `rsp + 16`; also accept `r9` fallback if non-zero.
-                let st_flags = read_user_stack_u32(&proc, frame.user_rsp, 16);
-                if st_flags != 0 {
-                    st_flags
-                } else {
-                    frame.arg5_r9 as u32
-                }
+                frame.arg5_r9 as u32
             };
             let target_tid = if !broadcast && (frame.arg3_r10 as u32) != 0 {
                 let pname = PortName((frame.arg3_r10 as u32) | 0x3);
@@ -260,10 +279,12 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
                 let (ret, _) = proc.psynch.cv_wake(cv_uaddr, broadcast);
                 return SyscallAction::ReturnToUser(ret as i64);
             };
-            let (ret_val, woken_tids) = global_psynch_cv_wake(
+            let (ret_val, woken_tids) = global_psynch_cv_wake_seq(
                 cv_key,
                 broadcast,
                 target_tid,
+                frame.arg1_rsi,
+                frame.arg2_rdx,
                 is_pshared,
                 |wtid| is_tid_blocked_on_psynch(&sched.tasks, wtid, true, cv_key),
                 thread_effective_priority,
@@ -283,27 +304,15 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
         }
         SYS_PSYNCH_CVWAIT => {
             let cv_uaddr = frame.arg0_rdi;
+            let waiter_l_seq = (frame.arg1_rsi as u32) & PTHRW_COUNT_MASK;
             let npmtx = frame.arg3_r10;
             let mugen = frame.arg4_r8;
             let flags = frame.arg5_r9 as u32;
             proc.psynch.note_global_cv_wait();
 
-            if npmtx != 0 {
-                let mgen = (mugen & 0xFFFF_FFFF) as u32;
-                let ugen = (mugen >> 32) as u32;
-                if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
-                    let _ = drop_and_wake_psynch_mutex_locked(
-                        sched, &proc, tid, npmtx, mgen, ugen, flags,
-                    );
-                } else {
-                    let _ = proc.psynch.mutex_drop(npmtx, mgen, ugen);
-                }
-            }
-
-            if proc.signals.lock().has_thread_targeted_deliverable(proc.pid, tid) {
-                return deliver_ulock_signal_or_eintr(&proc, tid, frame, false);
-            }
-
+            // Read timeout and resolve both keys BEFORE acquiring `GLOBAL_PREEMPT_SCHED.lock()`
+            // so `npmtx` drop and CV waiter enqueue happen atomically in one scheduler critical
+            // section (no SMP lost-wakeup window for concurrent `psynch_cvbroad`/`cvsignal`).
             let (sec, nsec_masked) = if frame.user_rsp >= 0x1000 {
                 proc.task
                     .vm
@@ -328,17 +337,51 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
                 None
             };
             let (cv_key, is_pshared) = resolve_psynch_key(&proc, cv_uaddr, flags);
+            let mtx_resolved = if npmtx != 0 {
+                Some(resolve_psynch_key(&proc, npmtx, flags))
+            } else {
+                None
+            };
             let gs_now = current_syscall_user_gs_base();
             let saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), gs_now);
 
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
-            if global_psynch_cv_wait(cv_key, tid, is_pshared) {
-                return SyscallAction::ReturnToUser(PTHRW_INC as i64);
+            let mut woke_mtx_waiter = false;
+            if let Some((mtx_key, mtx_pshared)) = mtx_resolved {
+                let mgen = (mugen & 0xFFFF_FFFF) as u32;
+                let ugen = (mugen >> 32) as u32;
+                if let Some(sched) = g.as_mut() {
+                    let (_, woke) = drop_and_wake_psynch_mutex_key_locked(
+                        sched,
+                        &proc,
+                        tid,
+                        mtx_key,
+                        mtx_pshared,
+                        mgen,
+                        ugen,
+                        false,
+                    );
+                    woke_mtx_waiter = woke;
+                } else {
+                    let _ = proc.psynch.mutex_drop(npmtx, mgen, ugen);
+                }
             }
             if proc.signals.lock().has_thread_targeted_deliverable(proc.pid, tid) {
-                global_psynch_detach_thread(tid, Some(cv_key), false);
+                if woke_mtx_waiter {
+                    if let Some(sched) = g.as_ref() {
+                        sched.notify_idle_aps_if_ready();
+                    }
+                }
                 drop(g);
                 return deliver_ulock_signal_or_eintr(&proc, tid, frame, false);
+            }
+            if global_psynch_cv_wait_seq(cv_key, tid, waiter_l_seq, is_pshared) {
+                if woke_mtx_waiter {
+                    if let Some(sched) = g.as_ref() {
+                        sched.notify_idle_aps_if_ready();
+                    }
+                }
+                return SyscallAction::ReturnToUser(PTHRW_INC as i64);
             }
             let Some(sched) = g.as_mut() else {
                 global_psynch_detach_thread(tid, Some(cv_key), false);
@@ -355,6 +398,9 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
             {
                 return act;
             }
+            if woke_mtx_waiter {
+                sched.notify_idle_aps_if_ready();
+            }
             global_psynch_detach_thread(tid, Some(cv_key), false);
             if let Some(dl) = deadline_ns {
                 drop(g);
@@ -368,10 +414,14 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
         }
         SYS_PSYNCH_CVCLRPREPOST => {
             let cv_uaddr = frame.arg0_rdi;
+            let prepocnt = frame.arg4_r8 as u32;
+            let preposeq = frame.arg5_r9 as u32;
             let flags = read_user_stack_u32(&proc, frame.user_rsp, 8);
             let (cv_key, is_pshared) = resolve_psynch_key(&proc, cv_uaddr, flags);
             let _ = proc.psynch.cv_clear_prepost(cv_uaddr);
-            SyscallAction::ReturnToUser(global_psynch_cv_clear_prepost(cv_key, is_pshared) as i64)
+            SyscallAction::ReturnToUser(global_psynch_cv_clear_prepost_seq(
+                cv_key, prepocnt, preposeq, is_pshared,
+            ) as i64)
         }
         _ => psynch_sched_ext::handle_psynch_rw_trap(num, &proc, tid, frame),
     }

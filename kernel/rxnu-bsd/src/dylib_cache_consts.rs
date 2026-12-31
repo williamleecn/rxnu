@@ -12,17 +12,17 @@ pub const MAX_CACHED_DYLIB_PREAD_PAGES: usize = 16_384;
 /// Maximum single `pread`/`read` request size served through `GLOBAL_DYLIB_PREAD_CACHE` (`64 KiB`).
 pub const MAX_DYLIB_PREAD_CACHE_REQ_BYTES: usize = 64 * 1024;
 
-/// Maximum canonical HFS+ `VfsEntry` file-source descriptors retained in `GLOBAL_HFS_SOURCE_CACHE`.
-pub const MAX_CACHED_HFS_SOURCES: usize = 8192;
+/// Maximum canonical HFS+/APFS `VfsEntry` file-source descriptors retained in `GLOBAL_HFS_SOURCE_CACHE`.
+pub const MAX_CACHED_HFS_SOURCES: usize = 32_768;
 
-/// Maximum immutable HFS+ `VfsStatInfo` records retained in `GLOBAL_HFS_STAT_CACHE`.
-pub const MAX_CACHED_HFS_STATS: usize = 4096;
+/// Maximum immutable HFS+/APFS `VfsStatInfo` records retained in `GLOBAL_HFS_STAT_CACHE`.
+pub const MAX_CACHED_HFS_STATS: usize = 65_536;
 
-/// Maximum immutable HFS+ negative (`ENOENT`) canonical paths retained in `GLOBAL_HFS_NEGATIVE_CACHE`.
-pub const MAX_CACHED_HFS_NEGATIVE_PATHS: usize = 16_384;
+/// Maximum immutable HFS+/APFS negative (`ENOENT`) canonical paths retained in `GLOBAL_HFS_NEGATIVE_CACHE`.
+pub const MAX_CACHED_HFS_NEGATIVE_PATHS: usize = 65_536;
 
-/// Maximum immutable HFS+ `(follow_leaf, raw_path) -> resolved_norm_path` miss entries retained in `GLOBAL_HFS_RESOLVE_MISS_CACHE`.
-pub const MAX_CACHED_HFS_RESOLVE_MISSES: usize = 8192;
+/// Maximum immutable HFS+/APFS `(follow_leaf, raw_path) -> resolved_norm_path` miss entries retained in `GLOBAL_HFS_RESOLVE_MISS_CACHE`.
+pub const MAX_CACHED_HFS_RESOLVE_MISSES: usize = 32_768;
 
 /// Number of initial 4 KiB pages pre-warmed into `GLOBAL_FILE_PAGE_CACHE` per core system dylib (`32` pages = `128 KiB`).
 pub const PREWARM_PAGES_PER_CORE_DYLIB: usize = 32;

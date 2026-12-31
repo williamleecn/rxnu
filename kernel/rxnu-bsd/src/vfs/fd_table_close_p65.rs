@@ -41,10 +41,19 @@ impl FdTable {
         self.table.clear();
     }
 
+    pub(super) fn purge_fd_knotes_in_table(&self, fd: i32) {
+        for entry in self.table.values() {
+            if let VfsEntry::Kqueue(ref kq) = entry.file.entry {
+                kq.remove_fd_knotes(fd);
+            }
+        }
+    }
+
     pub fn close(&mut self, fd: i32) -> BsdResult<()> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         self.vfs.guarded_fd.check_unguarded_close(self.owner_pid, fd, entry)?;
         crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.clear_fd_nosigpipe(self.owner_pid, fd);
+        self.purge_fd_knotes_in_table(fd);
         if let Some(rem) = self.table.remove(&fd) {
             match rem.file.entry {
                 VfsEntry::Socket(sid) => {
@@ -61,6 +70,7 @@ impl FdTable {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         self.vfs.guarded_fd.check_guarded_close(self.owner_pid, fd, entry, guard_id)?;
         crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.clear_fd_nosigpipe(self.owner_pid, fd);
+        self.purge_fd_knotes_in_table(fd);
         let _ = self.table.remove(&fd);
         Ok(())
     }

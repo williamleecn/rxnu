@@ -109,7 +109,8 @@ impl AdjtimeSigsuspendSubsystem {
             self.evaluate_sigsuspend_raw(proc.pid, saved_mask, mask_val, pending_bits);
         sigs.set_blocked_mask(effective_temp);
         if let Some(signo) = woke_sig {
-            sigs.pending_mask &= !sig_bit(signo);
+            let next_mask = sigs.pending_mask & !sig_bit(signo);
+            sigs.set_pending_mask_tracked(next_mask);
         }
         sigs.set_blocked_mask(saved_mask);
         drop(sigs);

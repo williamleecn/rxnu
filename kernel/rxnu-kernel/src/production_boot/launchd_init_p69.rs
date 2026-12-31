@@ -87,6 +87,7 @@ pub(crate) fn finalize_mounted_root(
     ctx: &HalContext,
     registry: &Arc<IoRegistry>,
     root_vfs: &Arc<RamFs>,
+    gop_backend: Option<&drv_gop_fb::GopFramebufferBackend>,
     mounted_root_part: Option<(Arc<dyn BlockDevice>, u64)>,
     mounted_root_outer_disk: Option<Arc<dyn BlockDevice>>,
     rw_apfs_data_probe: Option<ProbedRwApfsData>,
@@ -126,7 +127,7 @@ pub(crate) fn finalize_mounted_root(
         ahci_test_tools_uc,
     ) {
         *PROD_GOP_VT0.lock() = None;
-        clear_gop_framebuffer_black(ctx.boot_info().framebuffer);
+        render_gop_boot_splash(gop_backend, ctx.boot_info().framebuffer, 75, false);
     } else {
         init_gop_vt0_console_sink(ctx.boot_info().framebuffer);
     }

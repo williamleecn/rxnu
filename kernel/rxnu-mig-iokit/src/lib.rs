@@ -62,6 +62,7 @@ mod launchd_mach_mig;
 mod mach_port_space_mig;
 mod nvram_mig;
 mod registry_mig;
+pub mod thread_debug_hooks;
 pub mod thread_policy_mig;
 pub mod vm_memory_entry_mig;
 pub mod vm_mig;
@@ -75,6 +76,7 @@ pub use host_pset_mig::encode_live_per_cpu_load_words;
 pub use iosurface_connect_mig::{
     cleanup_iosurface_va_cache_for_pid, iosurface_va_cache_count_for_pid,
 };
+pub use thread_debug_hooks::LiveThreadState64;
 pub use thread_policy_mig::{mig_thread_policy_ops_count, register_thread_policy_hooks};
 
 /// Stateless wire reader over a MIG request body.

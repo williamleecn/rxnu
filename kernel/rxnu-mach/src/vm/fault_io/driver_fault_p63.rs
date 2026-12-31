@@ -37,6 +37,7 @@ impl TaskVmSpace {
         } else {
             self.reserve_va_range(size_bytes)?
         };
+        self.flush_deferred_tlb_if_overlaps(vaddr, size_bytes);
 
         let perms = if writable { PagePerms::USER_RW } else { PagePerms::USER_RO };
         let is_hw = self.uses_hardware_pmap();
@@ -106,6 +107,7 @@ impl TaskVmSpace {
         let _ = prot.to_page_perms()?;
         let aligned_size = align_up_page(size_bytes);
         self.check_no_overlap(vaddr, aligned_size)?;
+        self.flush_deferred_tlb_if_overlaps(vaddr, aligned_size);
         self.vmas.insert(
             vaddr,
             VmaArea {
@@ -131,6 +133,7 @@ impl TaskVmSpace {
         }
         let aligned_size = template_pages.len() * PAGE_SIZE;
         self.check_no_overlap(vaddr, aligned_size)?;
+        self.flush_deferred_tlb_if_overlaps(vaddr, aligned_size);
         if self.uses_hardware_pmap() {
             let pas: Vec<u64> = template_pages.iter().map(|sh| sh.phys_addr()).collect();
             self.pmap_mode
@@ -166,12 +169,13 @@ impl TaskVmSpace {
         let page_va = fault_va & !0xFFFu64;
         let is_write = (error_code & 0x2) != 0;
         let is_ifetch = (error_code & 0x10) != 0;
-        let was_borrowed = self.pmap_mode.translate_borrowed_ro_4k(page_va).is_some();
+        let was_borrowed = self.borrowed_ro_pages > 0
+            && self.pmap_mode.translate_borrowed_ro_4k(page_va).is_some();
         let was_resident = self.resident.contains_key(&page_va);
         let was_shared_cow =
             was_borrowed || matches!(self.resident.get(&page_va), Some(ResidentPage::SharedHw { .. }));
 
-        let (vma_prot, vma_jit, lazy_cluster_opt) = {
+        let (vma_prot, vma_jit, lazy_cluster_opt, anon_cluster_end) = {
             let Some(vma) = self.find_vma_containing(page_va) else {
                 return false;
             };
@@ -190,7 +194,18 @@ impl TaskVmSpace {
             } else {
                 None
             };
-            (vma.prot, vma.is_jit, cluster)
+            let is_malloc_zone = matches!(vma.user_tag, 1..=12);
+            let anon_end = if !was_resident
+                && !was_borrowed
+                && !vma.is_jit
+                && !is_malloc_zone
+                && matches!(vma.source, VmaSource::AnonymousZero)
+            {
+                Some(vma.end_vaddr())
+            } else {
+                None
+            };
+            (vma.prot, vma.is_jit, cluster, anon_end)
         };
 
         if let Some((vma_start, vma_size, source, file_offset, valid_bytes)) = lazy_cluster_opt {
@@ -206,6 +221,54 @@ impl TaskVmSpace {
                     valid_bytes,
                 )
                 .is_ok();
+        }
+
+        // Bounded AnonymousZero `#PF` pre-faulting for non-malloc anonymous VMAs (e.g.
+        // `CA::OGL::SWContext` scratch surfaces): up to 4 contiguous pages (`16 KiB`) under one
+        // `vm.lock()` / `FRAME_ALLOCATOR` / `user_pmap` lock, while `libmalloc` zones (`tag 1..=12`)
+        // use exact 4 KiB XNU demand-zero faulting to prevent sparse magazine bloat.
+        if let Some(vma_end) = anon_cluster_end {
+            const ANON_PF_CLUSTER_MAX: usize = 4;
+            let max_pages = (((vma_end - page_va) / (PAGE_SIZE as u64)) as usize).min(ANON_PF_CLUSTER_MAX);
+            if max_pages >= 2 {
+                let probe_end = page_va + (max_pages as u64) * (PAGE_SIZE as u64);
+                let run_pages = match self.resident.range(page_va..probe_end).next() {
+                    Some((&first_res_va, _)) => ((first_res_va - page_va) / (PAGE_SIZE as u64)) as usize,
+                    None => max_pages,
+                };
+                if run_pages >= 2 {
+                    if let Ok(perms) = vma_prot.to_page_perms_allow_jit(false) {
+                        let mut frames = Vec::with_capacity(run_pages);
+                        let mut alloc_ok = alloc_frames_batch(run_pages, &mut frames).is_ok();
+                        if !alloc_ok && !self.deferred_tlb_frames.is_empty() {
+                            self.flush_deferred_tlb_shootdown();
+                            alloc_ok = alloc_frames_batch(run_pages, &mut frames).is_ok();
+                        }
+                        if !alloc_ok && cache::reclaim_idle_page_cache_frames(run_pages.max(64)) > 0 {
+                            alloc_ok = alloc_frames_batch(run_pages, &mut frames).is_ok();
+                        }
+                        if alloc_ok {
+                            let mut pas = [0u64; ANON_PF_CLUSTER_MAX];
+                            for (i, f) in frames.iter().enumerate() {
+                                pas[i] = f.phys_addr();
+                            }
+                            if self
+                                .pmap_mode
+                                .map_4k_slice(page_va, &pas[..run_pages], perms)
+                                .is_ok()
+                            {
+                                for (i, frame) in frames.into_iter().enumerate() {
+                                    let va = page_va + (i as u64) * (PAGE_SIZE as u64);
+                                    self.resident.insert(va, ResidentPage::ExclusiveHw(frame));
+                                }
+                                self.inc_demand_fault();
+                                return true;
+                            }
+                            dealloc_frames_batch(&mut frames);
+                        }
+                    }
+                }
+            }
         }
 
         match self.ensure_page_resident_with_prot(page_va, vma_prot, vma_jit, is_write) {

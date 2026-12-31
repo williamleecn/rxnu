@@ -21,13 +21,10 @@ impl RamFs {
             self.check_nofollow_any_path(old_path)?;
             self.check_nofollow_any_path(new_path)?;
         }
-        let (old_folded, new_folded) = {
-            let g = self.files.lock();
-            (
-                self.resolve_with_mounts(&g, old_path, false)?,
-                self.resolve_with_mounts(&g, new_path, false)?,
-            )
-        };
+        let (old_folded, new_folded) = (
+            self.resolve_path_unlocked(old_path, false)?,
+            self.resolve_path_unlocked(new_path, false)?,
+        );
         if old_folded == "/" || new_folded == "/" {
             return Err(Errno::Einval);
         }

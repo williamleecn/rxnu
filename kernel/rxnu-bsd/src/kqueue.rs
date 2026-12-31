@@ -21,9 +21,13 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::{IpcSpace, PortName};
+
+const KQ_WATCH_TRIGGERED: u32 = 1 << 0;
+const KQ_WATCH_MACHPORT: u32 = 1 << 1;
+const KQ_WATCH_FD_RW: u32 = 1 << 2;
 
 #[derive(Debug, Clone)]
 struct Knote {
@@ -39,6 +43,8 @@ struct Knote {
     vnode_path: Option<String>,
     timer_period_ns: u64,
     timer_deadline_ns: u64,
+    sock_delivered_level: u32,
+    sock_eof: bool,
     pty_eof: bool,
     triggered: bool,
     enabled: bool,
@@ -100,6 +106,15 @@ pub struct KqueueInstance {
     notes: IrqSpinLock<BTreeMap<(i16, u64, u64), Knote>>,
     in_flight_oneshots: IrqSpinLock<Vec<(u64, i16, u64, u64)>>,
     wl_state_va: AtomicU64,
+    owner_pid: AtomicU32,
+    note_count: AtomicU32,
+    vnode_count: AtomicU32,
+    watch_flags: AtomicU32,
+    machport_count: AtomicU32,
+    machport_fast_ident: AtomicU32,
+    earliest_timer_ns: AtomicU64,
+    earliest_mgr_timer_ns: AtomicU64,
+    earliest_non_mgr_timer_ns: AtomicU64,
 }
 
 impl KqueueInstance {
@@ -108,7 +123,112 @@ impl KqueueInstance {
             notes: IrqSpinLock::new(BTreeMap::new()),
             in_flight_oneshots: IrqSpinLock::new(Vec::new()),
             wl_state_va: AtomicU64::new(0),
+            owner_pid: AtomicU32::new(0),
+            note_count: AtomicU32::new(0),
+            vnode_count: AtomicU32::new(0),
+            watch_flags: AtomicU32::new(0),
+            machport_count: AtomicU32::new(0),
+            machport_fast_ident: AtomicU32::new(0),
+            earliest_timer_ns: AtomicU64::new(u64::MAX),
+            earliest_mgr_timer_ns: AtomicU64::new(u64::MAX),
+            earliest_non_mgr_timer_ns: AtomicU64::new(u64::MAX),
         })
+    }
+
+    #[inline]
+    pub fn set_owner_pid(&self, pid: u32) {
+        self.owner_pid.store(pid, Ordering::Release);
+    }
+
+    /// Recomputes O(1) lock-free atomic summaries while holding `self.notes.lock()`.
+    fn refresh_summary(&self, g: &BTreeMap<(i16, u64, u64), Knote>) {
+        let mut vnodes = 0u32;
+        let mut flags = 0u32;
+        let mut mp_cnt = 0u32;
+        let mut mp_ident = 0u32;
+        let mut min_all = u64::MAX;
+        let mut min_mgr = u64::MAX;
+        let mut min_non_mgr = u64::MAX;
+        for kn in g.values() {
+            if kn.filter == EVFILT_VNODE {
+                vnodes = vnodes.saturating_add(1);
+            }
+            if !kn.enabled {
+                continue;
+            }
+            if kn.triggered || kn.defer_delete {
+                flags |= KQ_WATCH_TRIGGERED;
+            }
+            match kn.filter {
+                EVFILT_TIMER => {
+                    if kn.timer_deadline_ns < u64::MAX {
+                        min_all = min_all.min(kn.timer_deadline_ns);
+                        let is_mgr = ((kn.qos as u32)
+                            & crate::psynch_consts::PTHREAD_PRIORITY_EVENT_MANAGER_FLAG)
+                            != 0;
+                        if is_mgr {
+                            min_mgr = min_mgr.min(kn.timer_deadline_ns);
+                        } else {
+                            min_non_mgr = min_non_mgr.min(kn.timer_deadline_ns);
+                        }
+                    }
+                }
+                EVFILT_MACHPORT => {
+                    flags |= KQ_WATCH_MACHPORT;
+                    mp_cnt = mp_cnt.saturating_add(1);
+                    mp_ident = kn.ident as u32;
+                }
+                EVFILT_READ | EVFILT_WRITE | EVFILT_SOCK => flags |= KQ_WATCH_FD_RW,
+                _ => {}
+            }
+        }
+        self.note_count.store(g.len().min(u32::MAX as usize) as u32, Ordering::Release);
+        self.vnode_count.store(vnodes, Ordering::Release);
+        self.machport_fast_ident.store(mp_ident, Ordering::Release);
+        self.machport_count.store(mp_cnt, Ordering::Release);
+        self.watch_flags.store(flags, Ordering::Release);
+        if (flags & KQ_WATCH_TRIGGERED) != 0 {
+            rxnu_mach::bump_pid_ipc_gen(self.owner_pid.load(Ordering::Relaxed));
+        }
+        self.earliest_timer_ns.store(min_all, Ordering::Release);
+        self.earliest_mgr_timer_ns.store(min_mgr, Ordering::Release);
+        self.earliest_non_mgr_timer_ns.store(min_non_mgr, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn has_triggered(&self) -> bool {
+        (self.watch_flags.load(Ordering::Acquire) & KQ_WATCH_TRIGGERED) != 0
+    }
+
+    #[inline]
+    pub fn has_fd_rw(&self) -> bool {
+        (self.watch_flags.load(Ordering::Acquire) & KQ_WATCH_FD_RW) != 0
+    }
+
+    #[inline]
+    pub fn has_vnode_watches(&self) -> bool {
+        self.vnode_count.load(Ordering::Acquire) != 0
+    }
+
+    /// Lock-free readiness pre-check that avoids locking `self.notes` and `IpcSpace`
+    /// unless an enabled `EVFILT_MACHPORT` knote is registered.
+    #[inline]
+    pub fn may_have_ready_events_lockfree(&self, now_ns: u64) -> Option<bool> {
+        if self.note_count.load(Ordering::Acquire) == 0 {
+            return Some(false);
+        }
+        let wf = self.watch_flags.load(Ordering::Acquire);
+        if (wf & (KQ_WATCH_TRIGGERED | KQ_WATCH_FD_RW)) != 0 {
+            return Some(true);
+        }
+        let et = self.earliest_timer_ns.load(Ordering::Acquire);
+        if et < u64::MAX && now_ns >= et {
+            return Some(true);
+        }
+        if (wf & KQ_WATCH_MACHPORT) == 0 {
+            return Some(false);
+        }
+        None
     }
 
     pub fn record_in_flight_oneshots_for_tid(&self, tid: u64, events: &[KeventQosWire]) {
@@ -118,9 +238,45 @@ impl KqueueInstance {
             if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2
                 && (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0
             {
+                if let Some(slot) = g.iter_mut().find(|e| {
+                    e.0 == 0 && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata
+                }) {
+                    slot.0 = tid;
+                    continue;
+                }
                 let item = (tid, ev.filter, ev.ident, ev.udata);
                 if !g.contains(&item) {
                     g.push(item);
+                }
+            }
+        }
+    }
+
+    pub fn discard_in_flight_oneshot(&self, owner_tid: u64, filter: i16, ident: u64, udata: u64) {
+        let mut g = self.in_flight_oneshots.lock();
+        if let Some(pos) = g
+            .iter()
+            .position(|&e| e == (owner_tid, filter, ident, udata))
+        {
+            g.swap_remove(pos);
+        }
+    }
+
+    pub fn discard_in_flight_oneshots_for_tid(&self, owner_tid: u64, events: &[KeventQosWire]) {
+        const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+        let mut g = self.in_flight_oneshots.lock();
+        if g.is_empty() {
+            return;
+        }
+        for ev in events {
+            if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2
+                && (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0
+            {
+                if let Some(pos) = g
+                    .iter()
+                    .position(|&e| e == (owner_tid, ev.filter, ev.ident, ev.udata))
+                {
+                    g.swap_remove(pos);
                 }
             }
         }
@@ -135,11 +291,21 @@ impl KqueueInstance {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.notes.lock().is_empty()
+        self.note_count.load(Ordering::Acquire) == 0
     }
 
-    /// Fast lock-minimal readiness pre-check that avoids `vm.lock()` and `fds.lock()` when idle.
+    /// Fast lock-minimal readiness pre-check that avoids `vm.lock()`, `fds.lock()`, and
+    /// (for single-Mach-port workloops — 99% of `libdispatch` queues) even `self.notes.lock()`!
     pub fn may_have_ready_events(&self, ipc: &IpcSpace, now_ns: u64) -> bool {
+        if let Some(fast) = self.may_have_ready_events_lockfree(now_ns) {
+            return fast;
+        }
+        if self.machport_count.load(Ordering::Acquire) == 1 {
+            let ident = self.machport_fast_ident.load(Ordering::Acquire);
+            if ident != 0 {
+                return ipc.has_pending_messages_on_port_or_pset(PortName(ident));
+            }
+        }
         let g = self.notes.lock();
         g.values().any(|kn| {
             if !kn.enabled {
@@ -152,10 +318,9 @@ impl KqueueInstance {
                 EVFILT_TIMER => kn.timer_deadline_ns < u64::MAX && now_ns >= kn.timer_deadline_ns,
                 EVFILT_MACHPORT => {
                     let pname = PortName(kn.ident as u32);
-                    !ipc.is_active_receive_or_pset(pname)
-                        || ipc.first_ready_member_on_port_or_pset(pname).is_some()
+                    ipc.has_pending_messages_on_port_or_pset(pname)
                 }
-                EVFILT_READ | EVFILT_WRITE => true,
+                EVFILT_READ | EVFILT_WRITE | EVFILT_SOCK => true,
                 _ => false,
             }
         })
@@ -189,14 +354,44 @@ impl KqueueInstance {
                 if enabled && kn.defer_delete {
                     kn.triggered = true;
                 }
+                self.refresh_summary(&g);
             }
             return;
         }
+        let mut changed = false;
         for (_, kn) in g.range_mut((filter, ident, 0)..=(filter, ident, u64::MAX)) {
             kn.enabled = enabled;
             if enabled && kn.defer_delete {
                 kn.triggered = true;
             }
+            changed = true;
         }
+        if changed {
+            self.refresh_summary(&g);
+        }
+    }
+
+    /// Removes all file-descriptor knotes (`EVFILT_READ`, `EVFILT_WRITE`, `EVFILT_VNODE`) registered
+    /// for `fd` when that descriptor is closed (`xnu/bsd/kern/kern_event.c` `knote_fdclose`).
+    /// Prevents UAF crashes in daemons like `mDNSResponder` when a closed `fd` number is reused.
+    pub fn remove_fd_knotes(&self, fd: i32) {
+        if fd < 0 {
+            return;
+        }
+        let target_ident = fd as u64;
+        let mut g = self.notes.lock();
+        let before = g.len();
+        g.retain(|&(filter, ident, _), _| {
+            !(ident == target_ident
+                && matches!(filter, EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_SOCK))
+        });
+        if g.len() != before {
+            self.refresh_summary(&g);
+        }
+        drop(g);
+        self.in_flight_oneshots.lock().retain(|&(_, filter, ident, _)| {
+            !(ident == target_ident
+                && matches!(filter, EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_SOCK))
+        });
     }
 }

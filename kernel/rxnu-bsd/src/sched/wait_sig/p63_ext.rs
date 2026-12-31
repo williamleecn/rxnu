@@ -194,5 +194,5 @@ pub(crate) fn handle_preempt_sigsuspend_syscall(frame: &SyscallFrame) -> Syscall
                 Some(monotonic_ns().saturating_add(3_600_000_000_000));
         }
     }
-    suspend_or_short_spin_restart(frame, &proc, 1_000_000_000)
+    suspend_or_short_spin_restart(frame, &proc, 30_000_000_000)
 }

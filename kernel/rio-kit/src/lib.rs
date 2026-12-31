@@ -15,6 +15,7 @@ use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::{IpcPort, KObjectOps, KernReturn, KernelObject};
 use rxnu_osserialize::{encode_binary, OsValue, PropMap};
 
+pub mod apple_keystore;
 pub mod apple_smc;
 pub mod bus;
 pub mod consts;
@@ -27,6 +28,7 @@ pub mod resources_iter;
 pub mod user_client;
 
 pub use self::registry_p64::*;
+pub use apple_keystore::*;
 pub use apple_smc::*;
 pub use bus::*;
 pub use consts::RIO_KIT_ABI_FINGERPRINT;

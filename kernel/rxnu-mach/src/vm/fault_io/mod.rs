@@ -151,7 +151,7 @@ impl TaskVmSpace {
                     }
                     let src_pa = frame.phys_addr();
                     let perms = vma_prot.to_page_perms_allow_jit(vma_is_jit)?;
-                    let priv_frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                    let priv_frame = cache::alloc_frame_with_reclaim()?;
                     let dst_pa = priv_frame.phys_addr();
                     if let Err(e) = copy_phys_page(src_pa, dst_pa) {
                         dealloc_frame(priv_frame);
@@ -191,7 +191,7 @@ impl TaskVmSpace {
             }
             let perms = vma_prot.to_page_perms_allow_jit(vma_is_jit)?;
             if self.uses_hardware_pmap() {
-                let priv_frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                let priv_frame = cache::alloc_frame_with_reclaim()?;
                 let dst_pa = priv_frame.phys_addr();
                 if let Err(e) = copy_phys_page(borrowed_pa, dst_pa) {
                     dealloc_frame(priv_frame);
@@ -225,7 +225,7 @@ impl TaskVmSpace {
         match vma.source {
             VmaSource::AnonymousZero => {
                 if is_hw {
-                    let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                    let frame = cache::alloc_frame_with_reclaim()?;
                     let pa = frame.phys_addr();
                     if self.pmap_mode.map_4k_for_vma(page_va, pa, perms, vma.is_jit).is_err() {
                         dealloc_frame(frame);
@@ -274,7 +274,7 @@ impl TaskVmSpace {
             VmaSource::LazyFile { source, file_offset, valid_bytes } => {
                 if rel_off >= valid_bytes {
                     if is_hw {
-                        let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                        let frame = cache::alloc_frame_with_reclaim()?;
                         let pa = frame.phys_addr();
                         if self.pmap_mode.map_4k_for_vma(page_va, pa, perms, vma.is_jit).is_err() {
                             dealloc_frame(frame);
@@ -319,7 +319,7 @@ impl TaskVmSpace {
                 if is_hw {
                     let src_pa =
                         super::fetch_or_populate_hw_page_source_pa(&source, file_page_off, valid_in_page)?;
-                    let priv_frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+                    let priv_frame = cache::alloc_frame_with_reclaim()?;
                     let dst_pa = priv_frame.phys_addr();
                     if let Err(e) = copy_phys_page(src_pa, dst_pa) {
                         dealloc_frame(priv_frame);

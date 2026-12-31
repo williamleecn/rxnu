@@ -78,12 +78,14 @@ impl KqueueInstance {
         &self,
         ipc: &IpcSpace,
         fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_sock_poll: Option<&dyn Fn(i32) -> Option<rxnu_net::SockEventState>>,
         fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
         vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
         changes: &[KeventQosWire],
         max_events: usize,
         error_events_only: bool,
         event_mgr_filter: Option<bool>,
+        in_flight_owner_tid: Option<u64>,
     ) -> Vec<KeventQosWire> {
         let mut g = self.notes.lock();
         let mut ready = Vec::new();
@@ -226,6 +228,8 @@ impl KqueueInstance {
                         vnode_path: None,
                         timer_period_ns: period_ns,
                         timer_deadline_ns: deadline_ns,
+                        sock_delivered_level: 0,
+                        sock_eof: false,
                         pty_eof: false,
                         triggered: timer_immediate,
                         enabled: (ch.flags & EV_DISABLE) == 0,
@@ -254,6 +258,10 @@ impl KqueueInstance {
                     if ch.filter == EVFILT_VNODE && (ch.flags & EV_CLEAR) != 0 {
                         entry.pending_fflags = 0;
                         entry.triggered = false;
+                    }
+                    if ch.filter == EVFILT_SOCK {
+                        entry.sock_delivered_level &=
+                            (entry.watch_fflags & EVFILT_SOCK_LEVEL_TRIGGER_MASK) | (1 << 31);
                     }
                     if ch.filter == EVFILT_USER {
                         entry.pending_fflags =
@@ -289,6 +297,11 @@ impl KqueueInstance {
                             }
                             if ch.fflags != 0 {
                                 kn.watch_fflags = ch.fflags & !NOTE_TRIGGER;
+                                if ch.filter == EVFILT_SOCK {
+                                    kn.sock_delivered_level &=
+                                        (kn.watch_fflags & EVFILT_SOCK_LEVEL_TRIGGER_MASK)
+                                            | (1 << 31);
+                                }
                             }
                             if ch.ext != [0; 4] {
                                 kn.ext = ch.ext;
@@ -336,6 +349,9 @@ impl KqueueInstance {
         }
 
         if max_events == 0 || error_events_only || ready.len() >= max_events {
+            if !changes.is_empty() {
+                self.refresh_summary(&g);
+            }
             return ready;
         }
         let poll_now_ns = if changes.is_empty() { now_ns } else { monotonic_ns() };
@@ -343,12 +359,17 @@ impl KqueueInstance {
             &mut g,
             ipc,
             fd_poll,
+            fd_sock_poll,
             fd_vnode_path,
             vm_read_u64,
             max_events - ready.len(),
             event_mgr_filter,
             poll_now_ns,
+            in_flight_owner_tid,
         );
+        if !changes.is_empty() || !polled.is_empty() {
+            self.refresh_summary(&g);
+        }
         if ready.is_empty() {
             polled
         } else {

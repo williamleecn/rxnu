@@ -12,12 +12,55 @@ impl FdTable {
         }
         match &entry.file.entry {
             VfsEntry::RegularFile { path, buf, .. } => {
+                if let Some(shm) = crate::macos_cli_clang_git::lookup_shared_regular_file_shm(buf) {
+                    let logical_len = buf.lock().len();
+                    if offset >= logical_len || dst.is_empty() {
+                        return Ok(0);
+                    }
+                    let total = (logical_len - offset).min(dst.len());
+                    let shm_sz = shm.size_bytes() as usize;
+                    let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                    let shm_part = shm_sz.saturating_sub(offset).min(total);
+                    if shm_part > 0 {
+                        let _ = shm.read_bytes_at(offset, &mut dst[..shm_part], use_hw)?;
+                    }
+                    if shm_part < total {
+                        let g = buf.lock();
+                        let tail_off = offset + shm_part;
+                        let avail = g.len().saturating_sub(tail_off);
+                        let tail_len = (total - shm_part).min(avail);
+                        if tail_len > 0 {
+                            dst[shm_part..shm_part + tail_len]
+                                .copy_from_slice(&g[tail_off..tail_off + tail_len]);
+                        }
+                        return Ok(shm_part + tail_len);
+                    }
+                    return Ok(total);
+                }
                 let g = buf.lock();
                 Ok(self.vfs.ubc.cached_read(path, &g, offset, dst))
             }
-            VfsEntry::StreamingApfsFile { source, .. } => {
-                crate::dylib_cache::cached_streaming_read_at(source, offset as u64, dst)
-                    .map_err(Errno::from_kern_return)
+            VfsEntry::StreamingApfsFile { path, source, .. } => {
+                let n = crate::dylib_cache::cached_streaming_read_at(source, offset as u64, dst)
+                    .map_err(Errno::from_kern_return)?;
+                if n > 0 && crate::sched::boot_audit::is_enabled() {
+                    if crate::sched::boot_audit::is_dyld_cache_path(path) {
+                        crate::sched::boot_audit::record_dsc_direct_read(
+                            path,
+                            source.file_len(),
+                            offset as u64,
+                            n as u64,
+                        );
+                    } else {
+                        crate::sched::boot_audit::record_file_access(
+                            path,
+                            0,
+                            crate::sched::boot_audit::ACC_READ,
+                            source.file_len(),
+                        );
+                    }
+                }
+                Ok(n)
             }
             VfsEntry::DiskDevice(disk) => disk.read_bytes_at(offset as u64, dst),
             VfsEntry::IvshmemDev => self.vfs.phase22.ivshmem.read_at(offset, dst),
@@ -64,6 +107,16 @@ impl FdTable {
                 let mut g = buf.lock();
                 let extended = end > g.len();
                 if extended {
+                    if end > g.capacity() && end > 64 * 1024 * 1024 {
+                        const STEP: usize = 64 * 1024 * 1024;
+                        let target_cap = ((end + STEP - 1) / STEP)
+                            .saturating_mul(STEP)
+                            .min(MAX_RAMFS_FILE_BYTES);
+                        if target_cap > g.capacity() {
+                            let cur_len = g.len();
+                            g.reserve_exact(target_cap - cur_len);
+                        }
+                    }
                     g.resize(end, 0);
                 }
                 g[offset..end].copy_from_slice(src);
@@ -75,6 +128,10 @@ impl FdTable {
                     None
                 };
                 drop(g);
+                if let Some(shm) = crate::macos_cli_clang_git::lookup_shared_regular_file_shm(buf) {
+                    let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                    shm.write_existing_bytes_at(offset, src, use_hw);
+                }
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
                 self.vfs.touch_mtime_now(path);

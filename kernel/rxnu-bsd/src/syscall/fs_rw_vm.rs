@@ -147,11 +147,17 @@ impl XnuSyscallRouter {
             }
 
             SYS_CLOSE | SYS_CLOSE_NOCANCEL => {
-                proc.fds.lock().close(frame.arg0_rdi as i32)?;
+                let fd = frame.arg0_rdi as i32;
+                proc.fds.lock().close(fd)?;
+                proc.workq_kqueue.lock().remove_fd_knotes(fd);
+                for wlq in proc.workloop_kqueues.lock().values() {
+                    wlq.remove_fd_knotes(fd);
+                }
                 pump_hw_network_io();
                 Ok(0)
             }
             SYS_GUARDED_CLOSE_NP => {
+                let fd = frame.arg0_rdi as i32;
                 let guard_id = if frame.arg1_rsi != 0 {
                     let gb = proc
                         .task
@@ -163,9 +169,11 @@ impl XnuSyscallRouter {
                 } else {
                     0
                 };
-                proc.fds
-                    .lock()
-                    .guarded_close(frame.arg0_rdi as i32, guard_id)?;
+                proc.fds.lock().guarded_close(fd, guard_id)?;
+                proc.workq_kqueue.lock().remove_fd_knotes(fd);
+                for wlq in proc.workloop_kqueues.lock().values() {
+                    wlq.remove_fd_knotes(fd);
+                }
                 pump_hw_network_io();
                 Ok(0)
             }

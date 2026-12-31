@@ -16,8 +16,9 @@ use crate::consts::MIG_THREAD_GET_STATE;
 use crate::wire_helpers::WireReader;
 use crate::IokitMigServer;
 
-const X86_THREAD_STATE: u32 = 1;
+const X86_THREAD_STATE_COMPAT: u32 = 1;
 const X86_THREAD_STATE64: u32 = 4;
+const X86_THREAD_STATE: u32 = 7;
 const X86_THREAD_STATE64_COUNT: usize = 42;
 const X86_THREAD_STATE_COUNT: usize = 44;
 const USER_CANONICAL_TOP: u64 = 0x0000_7FFF_FFFF_F000;
@@ -207,29 +208,9 @@ impl IokitMigServer {
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
         let (th_task, tid) = self.resolve_target_thread_context(caller, req_hdr.msgh_remote_port);
-        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-        if r.skip_ndr().is_ok() {
-            let flavor = r.read_u32().unwrap_or(0);
-            let cnt = r.read_u32().unwrap_or(0) as usize;
-            let base_words = if flavor == X86_THREAD_STATE64 && cnt >= X86_THREAD_STATE64_COUNT {
-                Some(0usize)
-            } else if flavor == X86_THREAD_STATE && cnt >= X86_THREAD_STATE_COUNT {
-                Some(2usize)
-            } else {
-                None
-            };
-            if let Some(skip) = base_words {
-                let needed = (skip + X86_THREAD_STATE64_COUNT) * 4;
-                if r.remaining() >= needed {
-                    if let Ok(raw) = r.read_bytes(needed) {
-                        let b = &raw[skip * 4..];
-                        let rbp = u64::from_le_bytes(b[12 * 4..14 * 4].try_into().unwrap());
-                        let rsp = u64::from_le_bytes(b[14 * 4..16 * 4].try_into().unwrap());
-                        let rip = u64::from_le_bytes(b[32 * 4..34 * 4].try_into().unwrap());
-                        Self::record_live_thread_rip_rsp_rbp(th_task.pid, tid, rip, rsp, rbp);
-                    }
-                }
-            }
+        if let Some(st) = crate::thread_debug_hooks::decode_state64_from_mig_body(body) {
+            let _ = crate::thread_debug_hooks::apply_live_full_thread_state(th_task.pid, tid, &st);
+            Self::record_live_thread_rip_rsp_rbp(th_task.pid, tid, st.rip, st.rsp, st.rbp);
         }
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
@@ -253,15 +234,31 @@ impl IokitMigServer {
 
         let mut words = alloc::vec![0u32; cnt];
         if is_x86_state {
+            let full_opt = crate::thread_debug_hooks::query_live_full_thread_state(th_task.pid, tid);
             if flavor == X86_THREAD_STATE64 && cnt >= X86_THREAD_STATE64_COUNT {
-                let (rip, rsp, rbp) = resolve_target_thread_rip_rsp_rbp(&th_task, tid);
                 words.truncate(X86_THREAD_STATE64_COUNT);
-                fill_x86_thread_state64_words(&mut words, rip, rsp, rbp);
-            } else if flavor == X86_THREAD_STATE && cnt >= X86_THREAD_STATE_COUNT {
-                let (rip, rsp, rbp) = resolve_target_thread_rip_rsp_rbp(&th_task, tid);
+                if let Some(st) = full_opt {
+                    words.copy_from_slice(&st.to_words42());
+                } else {
+                    let (rip, rsp, rbp) = resolve_target_thread_rip_rsp_rbp(&th_task, tid);
+                    fill_x86_thread_state64_words(&mut words, rip, rsp, rbp);
+                }
+            } else if (flavor == X86_THREAD_STATE || flavor == X86_THREAD_STATE_COMPAT)
+                && cnt >= X86_THREAD_STATE_COUNT
+            {
                 words.truncate(X86_THREAD_STATE_COUNT);
                 (words[0], words[1]) = (X86_THREAD_STATE64, X86_THREAD_STATE64_COUNT as u32);
-                fill_x86_thread_state64_words(&mut words[2..X86_THREAD_STATE_COUNT], rip, rsp, rbp);
+                if let Some(st) = full_opt {
+                    words[2..X86_THREAD_STATE_COUNT].copy_from_slice(&st.to_words42());
+                } else {
+                    let (rip, rsp, rbp) = resolve_target_thread_rip_rsp_rbp(&th_task, tid);
+                    fill_x86_thread_state64_words(
+                        &mut words[2..X86_THREAD_STATE_COUNT],
+                        rip,
+                        rsp,
+                        rbp,
+                    );
+                }
             }
             return Ok(Self::encode_simple_word_array_reply(req_hdr, &words));
         }

@@ -16,7 +16,7 @@ use crate::vfs::RamFs;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rxnu_hal::mm::{allocated_frame_count, PAGE_SIZE};
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::MachTaskContext;
@@ -106,6 +106,7 @@ pub fn current_memory_pressure_percent() -> u32 {
 
 pub struct RlimitLedgerSubsystem {
     procs: IrqSpinLock<BTreeMap<u32, ProcessResourceState>>,
+    has_finite_as_limit: AtomicBool,
     getrlimit_calls: AtomicU64,
     setrlimit_calls: AtomicU64,
     rlimit_denials: AtomicU64,
@@ -124,6 +125,7 @@ impl RlimitLedgerSubsystem {
     pub const fn new() -> Self {
         Self {
             procs: IrqSpinLock::new(BTreeMap::new()),
+            has_finite_as_limit: AtomicBool::new(false),
             getrlimit_calls: AtomicU64::new(0),
             setrlimit_calls: AtomicU64::new(0),
             rlimit_denials: AtomicU64::new(0),
@@ -193,6 +195,9 @@ impl RlimitLedgerSubsystem {
         };
         if res_idx == RLIMIT_NPROC {
             st.nproc_explicitly_set = true;
+        }
+        if res_idx == RLIMIT_AS && new_cur != RLIM_INFINITY {
+            self.has_finite_as_limit.store(true, Ordering::Release);
         }
         drop(g);
         self.setrlimit_calls.fetch_add(1, Ordering::Relaxed);
@@ -265,6 +270,9 @@ impl RlimitLedgerSubsystem {
         task: &MachTaskContext,
         requested_len: usize,
     ) -> BsdResult<()> {
+        if !self.has_finite_as_limit.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let as_cur = {
             let g = self.procs.lock();
             g.get(&pid)

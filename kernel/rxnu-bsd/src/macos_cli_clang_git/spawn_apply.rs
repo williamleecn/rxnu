@@ -122,6 +122,7 @@ pub fn apply_darwin24_posix_spawn_to_child(
         child.sid.store(child.pid, Ordering::Release);
         child.pgid.store(child.pid, Ordering::Release);
         *child.ctty_dev.lock() = None;
+        crate::sched::smp_preempt::note_proc_classify_dirty();
     } else if desc.attr.has_setpgroup() {
         let new_pg = if desc.attr.pgroup == 0 { child.pid } else { desc.attr.pgroup as u32 };
         child.pgid.store(new_pg, Ordering::Release);
@@ -163,7 +164,10 @@ pub fn apply_darwin24_posix_spawn_to_child(
                 }
                 let follow_leaf = !is_excl && (*oflag & (DARWIN_O_NOFOLLOW | DARWIN_O_SYMLINK)) == 0;
                 let resolved = child.vfs.resolve_path_with_symlinks(&abs, follow_leaf)?;
-                if (*oflag & DARWIN_O_CREAT) != 0 && child.vfs.lookup_ex(&resolved, false).is_err() {
+                if crate::vfs::parse_dev_fd_path(&resolved).is_none()
+                    && (*oflag & DARWIN_O_CREAT) != 0
+                    && child.vfs.lookup_ex(&resolved, false).is_err()
+                {
                     let eff_mode = DARWIN_S_IFREG
                         | ((*mode & DARWIN_PERM_BITS_MASK) & !(umask_bits & DARWIN_PERM_BITS_MASK));
                     child.vfs.insert_file_with_mode(&resolved, eff_mode, Vec::new())?;

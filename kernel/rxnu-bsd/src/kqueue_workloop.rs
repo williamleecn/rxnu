@@ -145,6 +145,7 @@ impl KqueueInstance {
         }
         if !still_waiting {
             clear_workloop_sync_wake_for_ident(&mut g, waiter_ident);
+            self.refresh_summary(&g);
         }
         !still_waiting
     }
@@ -227,6 +228,8 @@ impl KqueueInstance {
                             vnode_path: None,
                             timer_period_ns: 0,
                             timer_deadline_ns: 0,
+                            sock_delivered_level: 0,
+                            sock_eof: false,
                             pty_eof: false,
                             triggered: false,
                             enabled: false,

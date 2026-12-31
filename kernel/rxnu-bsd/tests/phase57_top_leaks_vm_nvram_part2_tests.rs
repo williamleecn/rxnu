@@ -281,8 +281,8 @@ fn test_phase57_mig_4800_4811_user_tag_sparse_resident_pages_and_4815_4816_share
     sh_map_req.extend_from_slice(&((240u32 << 24) | 1u32).to_le_bytes()); // VM_FLAGS_ANYWHERE | VM_MAKE_TAG(240)
     sh_map_req.extend_from_slice(&0u64.to_le_bytes());
     sh_map_req.extend_from_slice(&0u32.to_le_bytes()); // copy = FALSE
-    sh_map_req.extend_from_slice(&3u32.to_le_bytes());
-    sh_map_req.extend_from_slice(&7u32.to_le_bytes());
+    sh_map_req.extend_from_slice(&3u32.to_le_bytes()); // cur_prot = RW
+    sh_map_req.extend_from_slice(&3u32.to_le_bytes()); // max_prot = RW (matches named_entry RW)
     finalize_mach_msg_size(&mut sh_map_req);
 
     let rep_sh_map = srv.handle_request_packet(&target.task, &sh_map_req);

@@ -377,15 +377,25 @@ pub fn build_tcp_segment(
     window: u16,
     payload: &[u8],
 ) -> Vec<u8> {
-    let mut seg = vec![0u8; 20 + payload.len()];
+    let add_mss_opt = (flags & TCP_SYN) != 0 && payload.is_empty();
+    let hdr_len = if add_mss_opt { 24 } else { 20 };
+    let mut seg = vec![0u8; hdr_len + payload.len()];
     seg[0..2].copy_from_slice(&src_port.to_be_bytes());
     seg[2..4].copy_from_slice(&dst_port.to_be_bytes());
     seg[4..8].copy_from_slice(&seq.to_be_bytes());
     seg[8..12].copy_from_slice(&ack.to_be_bytes());
-    seg[12] = 5 << 4;
+    seg[12] = ((hdr_len / 4) as u8) << 4;
     seg[13] = flags;
     seg[14..16].copy_from_slice(&window.to_be_bytes());
-    seg[20..].copy_from_slice(payload);
+    if add_mss_opt {
+        // RFC 793 Kind=2 (MSS), Len=4, MSS=1460 (0x05B4) so peers never fall back to 536B MSS.
+        let mss = (TCP_DEFAULT_MSS as u16).to_be_bytes();
+        seg[20] = 2;
+        seg[21] = 4;
+        seg[22] = mss[0];
+        seg[23] = mss[1];
+    }
+    seg[hdr_len..].copy_from_slice(payload);
     let csum = transport_checksum(src_ip, dst_ip, IPPROTO_TCP, &seg);
     seg[16..18].copy_from_slice(&csum.to_be_bytes());
     seg

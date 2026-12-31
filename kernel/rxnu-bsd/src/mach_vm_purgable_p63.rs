@@ -154,7 +154,7 @@ impl MachVmPurgableSubsystem {
             return KernReturn::InvalidArgument.code() as i64;
         }
 
-        let (in_state, region_pages) = {
+        let (in_state, region_pages, exact_anon_size, uses_hw) = {
             let mut vm = proc.task.vm.lock();
             let raw = match vm.read_user_bytes(state_uptr, MACH_VM_STATE_WORD_BYTES) {
                 Ok(b) => b,
@@ -162,6 +162,11 @@ impl MachVmPurgableSubsystem {
             };
             let st = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
             let page_va = address & !MACH_VM_PAGE_MASK;
+            let exact_anon = if page_va != 0 {
+                vm.query_anonymous_vma_exact(page_va)
+            } else {
+                None
+            };
             let pages = if page_va != 0 {
                 match vm.query_vm_region(page_va) {
                     Some((vma_start, vma_size, _))
@@ -175,7 +180,7 @@ impl MachVmPurgableSubsystem {
             } else {
                 1
             };
-            (st, pages)
+            (st, pages, exact_anon, vm.uses_hardware_pmap())
         };
 
         let caller_euid = proc.euid.load(Ordering::Acquire);
@@ -191,6 +196,71 @@ impl MachVmPurgableSubsystem {
             Err(kr) => return kr.code() as i64,
         };
 
+        let page_va = address & !MACH_VM_PAGE_MASK;
+        if control == VM_PURGABLE_SET_STATE || control == VM_PURGABLE_SET_STATE_FROM_KERNEL {
+            if let Some(anon_bytes) = exact_anon_size {
+                let target_base = in_state & VM_PURGABLE_STATE_MASK;
+                if target_base == VM_PURGABLE_EMPTY {
+                    let reclaimed = proc
+                        .task
+                        .vm
+                        .lock()
+                        .reclaim_anonymous_range(page_va, anon_bytes as usize);
+                    if reclaimed > 0 {
+                        self.purged_pages_total
+                            .fetch_add(reclaimed as u64, Ordering::Relaxed);
+                    }
+                } else if target_base == VM_PURGABLE_VOLATILE && uses_hw {
+                    // Only reclaim newly-volatile buffers when physical free RAM is genuinely
+                    // low so QuartzCore / CoreImage / IconServices caches stay hot under normal
+                    // headroom instead of thrashing MRU surfaces on every frame.
+                    const CRITICAL_FREE_FRAMES_WATERMARK: usize = 65_536; // 256 MiB
+                    const LOW_FREE_FRAMES_WATERMARK: usize = 131_072; // 512 MiB
+                    const LARGE_VOLATILE_REGION_PAGES: u64 = 16; // 64 KiB
+                    let free_frames = rxnu_hal::mm::total_managed_frame_count()
+                        .saturating_sub(rxnu_hal::mm::allocated_frame_count());
+                    let should_purge = free_frames < CRITICAL_FREE_FRAMES_WATERMARK
+                        || (region_pages >= LARGE_VOLATILE_REGION_PAGES
+                            && free_frames < LOW_FREE_FRAMES_WATERMARK);
+                    if should_purge {
+                        let reclaimed = proc
+                            .task
+                            .vm
+                            .lock()
+                            .reclaim_anonymous_range(page_va, anon_bytes as usize);
+                        let mut table = self.regions.write();
+                        if let Some(ent) = table.get_mut(&(proc.pid, page_va)) {
+                            if ent.base_state() == VM_PURGABLE_VOLATILE {
+                                ent.state = VM_PURGABLE_EMPTY;
+                            }
+                        }
+                        drop(table);
+                        if reclaimed > 0 {
+                            self.purged_pages_total
+                                .fetch_add(reclaimed as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        } else if control == VM_PURGABLE_PURGE_ALL {
+            let empty_vas: Vec<u64> = {
+                let table = self.regions.read();
+                table
+                    .range((proc.pid, 0)..=(proc.pid, u64::MAX))
+                    .filter(|(_, e)| e.base_state() == VM_PURGABLE_EMPTY)
+                    .map(|(&(_, va), _)| va)
+                    .collect()
+            };
+            if !empty_vas.is_empty() {
+                let mut vm = proc.task.vm.lock();
+                for va in empty_vas {
+                    if let Some(anon_bytes) = vm.query_anonymous_vma_exact(va) {
+                        let _ = vm.reclaim_anonymous_range(va, anon_bytes as usize);
+                    }
+                }
+            }
+        }
+
         if let Err(kr) = proc
             .task
             .vm
@@ -201,6 +271,30 @@ impl MachVmPurgableSubsystem {
         }
 
         KernReturn::Success.code() as i64
+    }
+
+    /// Removes tracked purgeable entries overlapping `[start_va, end_va)` when unmapped/deallocated.
+    pub fn on_range_unmapped(&self, pid: u32, start_va: u64, end_va: u64) {
+        if end_va <= start_va {
+            return;
+        }
+        // Fast read-only check: 99%+ of `munmap` calls target anonymous non-purgeable surfaces
+        // (e.g. `CA::Render::aligned_free` in `WindowServer`); avoid taking the global write lock
+        // and heap-allocating `keys` when no purgeable region overlaps `[start_va, end_va)`.
+        {
+            let table = self.regions.read();
+            if table.range((pid, start_va)..(pid, end_va)).next().is_none() {
+                return;
+            }
+        }
+        let mut table = self.regions.write();
+        let keys: Vec<(u32, u64)> = table
+            .range((pid, start_va)..(pid, end_va))
+            .map(|(&k, _)| k)
+            .collect();
+        for key in keys {
+            table.remove(&key);
+        }
     }
 
     /// Releases all tracked purgeable memory regions belonging to exiting process `pid`.

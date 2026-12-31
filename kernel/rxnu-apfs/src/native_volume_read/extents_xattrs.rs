@@ -2,8 +2,11 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+
+use rxnu_storage::BlockDevice;
 
 use crate::consts::*;
 use crate::hash::{rd_u32, rd_u64};
@@ -15,7 +18,114 @@ use crate::native_fs_records::{
 use crate::native_volume::NativeApfsVolume;
 use crate::{ApfsCatalogEntry, ApfsError};
 
+/// Immutable uncompressed APFS file extent snapshot allowing lock-free parallel `BlockDevice`
+/// reads (`dyld_shared_cache`, `Assets.car`, frameworks, Mach-O binaries) without ever holding
+/// `NativeApfsVolume`'s metadata spinlock during SATA/NVMe DMA!
+#[derive(Clone)]
+pub struct DirectImmutableExtents {
+    device: Arc<dyn BlockDevice>,
+    partition_start_lba: u64,
+    block_size: usize,
+    logical_size: u64,
+    extents: Arc<[FsFileExtent]>,
+}
+
+impl DirectImmutableExtents {
+    #[inline]
+    fn pbn_to_lba(&self, pbn: u64) -> Result<u64, ApfsError> {
+        let sectors_per_blk = (self.block_size / 512) as u64;
+        let step = if sectors_per_blk == 0 {
+            SECTORS_PER_APFS_BLOCK
+        } else {
+            sectors_per_blk
+        };
+        pbn.checked_mul(step)
+            .and_then(|off| self.partition_start_lba.checked_add(off))
+            .ok_or(ApfsError::InvalidImageSize)
+    }
+
+    pub fn read_range(&self, offset: u64, out: &mut [u8]) -> Result<usize, ApfsError> {
+        if offset >= self.logical_size || out.is_empty() {
+            return Ok(0);
+        }
+        let to_read = ((self.logical_size - offset) as usize).min(out.len());
+        out[..to_read].fill(0);
+        let block_sz = self.block_size;
+        let bs = block_sz as u64;
+        let end_off = offset + to_read as u64;
+        let first_idx = self
+            .extents
+            .partition_point(|ext| ext.logical_addr.saturating_add(ext.length) <= offset);
+        let mut blk_buf: Option<Vec<u8>> = None;
+        const MAX_BATCH_BLOCKS: usize = 16; // 64 KiB DMA batch
+
+        for ext in &self.extents[first_idx..] {
+            let ext_start = ext.logical_addr;
+            if ext_start >= end_off {
+                break;
+            }
+            let ext_end = ext.logical_addr.saturating_add(ext.length);
+            if ext_end <= offset || ext.phys_block_num == 0 {
+                continue;
+            }
+            let ov_start = offset.max(ext_start);
+            let ov_end = end_off.min(ext_end);
+            let mut cur = ov_start;
+            while cur < ov_end {
+                let rel_in_ext = cur - ext_start;
+                let blk_idx = rel_in_ext / bs;
+                let blk_off = (rel_in_ext % bs) as usize;
+                let rem = (ov_end - cur) as usize;
+                let dst_off = (cur - offset) as usize;
+                if blk_off == 0 && rem >= block_sz {
+                    let full_blocks = (rem / block_sz).min(MAX_BATCH_BLOCKS);
+                    let batch_bytes = full_blocks * block_sz;
+                    let lba = self.pbn_to_lba(ext.phys_block_num + blk_idx)?;
+                    self.device
+                        .read_sectors(lba, &mut out[dst_off..dst_off + batch_bytes])
+                        .map_err(|_| ApfsError::IoError)?;
+                    cur += batch_bytes as u64;
+                } else {
+                    let take = rem.min(block_sz - blk_off);
+                    let scratch = blk_buf.get_or_insert_with(|| vec![0u8; block_sz]);
+                    let lba = self.pbn_to_lba(ext.phys_block_num + blk_idx)?;
+                    self.device
+                        .read_sectors(lba, scratch)
+                        .map_err(|_| ApfsError::IoError)?;
+                    out[dst_off..dst_off + take]
+                        .copy_from_slice(&scratch[blk_off..blk_off + take]);
+                    cur += take as u64;
+                }
+            }
+        }
+        Ok(to_read)
+    }
+}
+
 impl NativeApfsVolume {
+    /// Returns a lock-free [`DirectImmutableExtents`] descriptor for an uncompressed regular
+    /// file on a sealed/read-only volume, or `Ok(None)` if the inode is `UF_COMPRESSED`.
+    pub fn snapshot_immutable_uncompressed_extents(
+        &mut self,
+        oid: u64,
+    ) -> Result<Option<DirectImmutableExtents>, ApfsError> {
+        let ino = self.stat_oid(oid)?;
+        if ino.is_dir() {
+            return Err(ApfsError::IsADirectory);
+        }
+        if ino.is_compressed() {
+            return Ok(None);
+        }
+        let logical_size = ino.file_size();
+        let extents = self.read_extents_cached(ino.private_id)?;
+        Ok(Some(DirectImmutableExtents {
+            device: Arc::clone(self.cache.device()),
+            partition_start_lba: self.cache.partition_start_lba(),
+            block_size: self.block_size(),
+            logical_size,
+            extents,
+        }))
+    }
     /// List all `APFS_TYPE_FILE_EXTENT` extents belonging to `private_id` (or `xattr_obj_id`).
     pub fn read_extents(&mut self, data_oid: u64) -> Result<Vec<FsFileExtent>, ApfsError> {
         let rows = self.scan_fs_type(data_oid, APFS_TYPE_FILE_EXTENT)?;

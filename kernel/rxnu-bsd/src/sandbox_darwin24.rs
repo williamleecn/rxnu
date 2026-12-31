@@ -284,3 +284,81 @@ pub fn evaluate_darwin24_sandbox_selector(
         _ => sandbox_darwin24_p63::evaluate_darwin24_container_selector(proc, call, arg_uptr),
     }
 }
+
+/// Handles real Darwin 24/25 `libsystem_sandbox.dylib` `sandbox_check_common` (`call = 2`),
+/// whose `arg` struct begins with `[0..8] out_result_ptr`, `[8..16] target_pid: i64`,
+/// `[16..24] op_ptr: u64`, `[24..32] filter_type: u64`, `[32..40] item_ptr: u64`.
+/// Returns `Some(Ok(0))` after writing `0` (not sandboxed / allowed) or `1` (sandboxed / denied)
+/// to `*out_result_ptr`, or `None` when `raw24` uses the legacy 24-byte synthetic test layout.
+pub fn try_evaluate_darwin24_sandbox_check(
+    proc: &BsdProcess,
+    arg_uptr: u64,
+    raw24: &[u8],
+) -> Option<BsdResult<i64>> {
+    if raw24.len() < 24 {
+        return None;
+    }
+    let out_ptr = u64::from_le_bytes(raw24[0..8].try_into().unwrap());
+    let target_pid = i64::from_le_bytes(raw24[8..16].try_into().unwrap());
+    if out_ptr < 0x1000_0000
+        || !(0..=0x00FF_FFFF).contains(&target_pid)
+        || proc.task.vm.lock().read_user_bytes(out_ptr, 8).is_err()
+    {
+        return None;
+    }
+    let op_ptr = u64::from_le_bytes(raw24[16..24].try_into().unwrap());
+    let eff_pid = if target_pid <= 0 {
+        proc.pid
+    } else {
+        target_pid as u32
+    };
+    let sb_opt = if eff_pid == proc.pid {
+        if proc.is_sandboxed() {
+            Some(proc.sandbox.lock().clone())
+        } else {
+            None
+        }
+    } else {
+        global_sandbox().pid_table.lock().get(&eff_pid).cloned()
+    };
+    let out_val: u64 = match sb_opt {
+        None => 0,
+        Some(sb) if !sb.active => 0,
+        Some(_) if op_ptr == 0 => 1,
+        Some(sb) if sb.permissive_daemon => 0,
+        Some(sb) if op_ptr >= 0x1000 => {
+            let op_str = proc.task.vm.lock().read_user_cstring(op_ptr, 128).ok();
+            let item_str = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr.saturating_add(24), 16)
+                .ok()
+                .and_then(|ext| {
+                    let ftype = u64::from_le_bytes(ext[0..8].try_into().unwrap());
+                    let item_ptr = u64::from_le_bytes(ext[8..16].try_into().unwrap());
+                    if ftype != 0 && item_ptr >= 0x1000 {
+                        proc.task.vm.lock().read_user_cstring(item_ptr, 1024).ok()
+                    } else {
+                        None
+                    }
+                });
+            match op_str.as_deref().and_then(crate::sandbox::parse_op_token) {
+                Some(op_kind) => {
+                    global_sandbox().policy_checks.fetch_add(1, Ordering::Relaxed);
+                    u64::from(!sb.evaluate(op_kind, item_str.as_deref(), false))
+                }
+                None => 0,
+            }
+        }
+        Some(_) => 0,
+    };
+    let res = proc
+        .task
+        .vm
+        .lock()
+        .write_user_bytes(out_ptr, &out_val.to_le_bytes())
+        .map(|()| 0)
+        .map_err(Errno::from_kern_return);
+    Some(res)
+}

@@ -63,7 +63,7 @@ impl RamFs {
                 vol_uuid: None,
             });
         } else {
-            let file_cnt = self.files.lock().len() as u64;
+            let file_cnt = self.files.read().len() as u64;
             list.push(VfsMountStatEntry {
                 fstype_id: 0x1A,
                 fssubtype: 1, // Case-insensitive APFS
@@ -134,8 +134,32 @@ impl RamFs {
                     vol_name: None,
                     vol_uuid: None,
                 });
+            } else if let Some(data_apfs) = self.mounted_apfs_data_lazy() {
+                let bsize = data_apfs.block_size.max(4096);
+                let blocks = data_apfs.total_blocks.max(16);
+                let bfree = data_apfs.free_blocks.min(blocks);
+                let files = data_apfs.num_files.saturating_add(data_apfs.num_directories).max(1024);
+                list.push(VfsMountStatEntry {
+                    fstype_id: 0x1A,
+                    fssubtype: 1, // Case-insensitive APFS
+                    fstype_name: b"apfs",
+                    mnton: String::from(DATA_VOLUME_MOUNT_POINT),
+                    mntfrom: String::from("/dev/disk4s2"),
+                    bsize,
+                    iosize: bsize.max(APFS_DEFAULT_IOSIZE),
+                    blocks,
+                    bfree,
+                    bavail: bfree,
+                    files,
+                    ffree: bfree.saturating_mul((bsize / 1024).max(1) as u64),
+                    fsid0: 0x0100_0010,
+                    owner: 0,
+                    flags: DARWIN_MNT_LOCAL | DARWIN_MNT_JOURNALED,
+                    vol_name: Some(data_apfs.vol_name.clone()),
+                    vol_uuid: None,
+                });
             } else {
-                let data_files = self.files.lock().len() as u64;
+                let data_files = self.files.read().len() as u64;
                 list.push(VfsMountStatEntry {
                     fstype_id: 0x1A,
                     fssubtype: 1, // Case-insensitive APFS

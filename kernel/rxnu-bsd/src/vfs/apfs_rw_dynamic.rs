@@ -269,7 +269,7 @@ impl RamFs {
         };
 
         {
-            let mut g = self.files.lock();
+            let mut g = self.files.write();
             Self::ensure_parent_dirs_pub(&mut g, &mount_key);
             g.insert(mount_key.clone(), VfsEntry::Directory(mount_key.clone()));
         }
@@ -283,17 +283,17 @@ impl RamFs {
                     } else {
                         format!("{}{}", mount_key, path)
                     };
-                    let mut g = self.files.lock();
+                    let mut g = self.files.write();
                     Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
-                    self.hfs_whiteouts.lock().remove(&vfs_key);
+                    self.remove_whiteout(&vfs_key);
                     g.insert(vfs_key.clone(), VfsEntry::Directory(vfs_key));
                     imported += 1;
                 }
                 ApfsCatalogEntry::Symlink { path, target, .. } => {
                     let vfs_key = format!("{}{}", mount_key, path);
-                    let mut g = self.files.lock();
+                    let mut g = self.files.write();
                     Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
-                    self.hfs_whiteouts.lock().remove(&vfs_key);
+                    self.remove_whiteout(&vfs_key);
                     g.insert(
                         vfs_key.clone(),
                         VfsEntry::Symlink {
@@ -312,9 +312,9 @@ impl RamFs {
                     let src: Arc<dyn FilePageSource> =
                         NativeApfsPageSource::new(Arc::clone(&shared_vol), oid, size_bytes);
                     let vfs_key = format!("{}{}", mount_key, path);
-                    let mut g = self.files.lock();
+                    let mut g = self.files.write();
                     Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
-                    self.hfs_whiteouts.lock().remove(&vfs_key);
+                    self.remove_whiteout(&vfs_key);
                     g.insert(
                         vfs_key.clone(),
                         VfsEntry::StreamingApfsFile {

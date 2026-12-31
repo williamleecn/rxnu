@@ -188,6 +188,7 @@ pub(in crate::shared_region) fn read_slide_info_bytes(
     region_slide: u64,
     slide_start: u64,
     slide_sz: usize,
+    dsc_tracker: Option<&crate::sched::boot_audit::DscSubcacheTracker>,
 ) -> BsdResult<Vec<u8>> {
     for other in file_maps {
         if (other.sms_max_prot & VM_PROT_ZF) != 0 || other.sms_size == 0 {
@@ -216,6 +217,9 @@ pub(in crate::shared_region) fn read_slide_info_bytes(
                         .map_err(Errno::from_kern_return)?;
                     if got != slide_sz {
                         return Err(Errno::Einval);
+                    }
+                    if let Some(tr) = dsc_tracker {
+                        tr.mark_direct_read_range(backing_off, slide_sz as u64);
                     }
                     return Ok(buf);
                 }

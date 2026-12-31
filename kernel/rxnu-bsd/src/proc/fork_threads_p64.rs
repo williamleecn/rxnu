@@ -140,6 +140,9 @@ impl BsdProcess {
             code_sig: child_cs,
             cthread_tls_base: IrqSpinLock::new(cloned_tls),
             pthread_reg: IrqSpinLock::new(cloned_pth),
+            wqthread_rip_cached: AtomicU64::new(cloned_pth.wqthread),
+            cr3_phys_cached: AtomicU64::new(0),
+            nonmain_sigmask_epoch: AtomicU64::new(0),
             user_stack_top: AtomicU64::new(cloned_ustack),
             signals: cloned_sigs,
             next_tid: AtomicU64::new(((child_pid as u64) << 16) | 2),
@@ -148,6 +151,12 @@ impl BsdProcess {
             thread_self_port: thp,
             workq_kqueue: IrqSpinLock::new(wkq),
             workloop_kqueues: IrqSpinLock::new(BTreeMap::new()),
+            wq_clean_pid_gen: AtomicU64::new(0),
+            wq_clean_anon_gen: AtomicU64::new(0),
+            wq_clean_fd_gen: AtomicU64::new(u64::MAX),
+            wq_clean_timer_dl_ns: AtomicU64::new(u64::MAX),
+            workq_fast_active: AtomicBool::new(false),
+            workq_fast: IrqSpinLock::new(ProcFastWorkq::default()),
             threads: IrqSpinLock::new(vec![BsdThreadMeta {
                 tid: ((child_pid as u64) << 16) | 1,
                 is_main: true,
@@ -167,7 +176,30 @@ impl BsdProcess {
 
     #[inline]
     pub fn cr3_phys(&self) -> u64 {
-        self.task.vm.lock().cr3_phys()
+        let cached = self.cr3_phys_cached.load(Ordering::Acquire);
+        if cached != 0 {
+            cached
+        } else {
+            let v = self.task.vm.lock().cr3_phys();
+            if v != 0 {
+                self.cr3_phys_cached.store(v, Ordering::Release);
+            }
+            v
+        }
+    }
+
+    #[inline]
+    pub fn wqthread_rip_fast(&self) -> u64 {
+        let cached = self.wqthread_rip_cached.load(Ordering::Acquire);
+        if cached != 0 {
+            cached
+        } else {
+            let v = self.pthread_reg.lock().wqthread;
+            if v != 0 {
+                self.wqthread_rip_cached.store(v, Ordering::Release);
+            }
+            v
+        }
     }
 
     pub fn register_thread(&self, tid: u64, user_gs_base: u64) {

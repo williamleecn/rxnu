@@ -20,6 +20,7 @@
 //!   byte-budgeted true-LRU `chunks` cache (`64 MiB`) — zero full-file allocation!
 
 mod volume_io;
+pub use volume_io::{decode_prepared_window, DecodedCompressedWindow, PreparedCompressedWindow};
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;

@@ -192,7 +192,7 @@ impl FdTable {
                 }
             }
             VfsEntry::Symlink { path, target } => {
-                let in_ramfs = self.vfs.files.lock().contains_key(path);
+                let in_ramfs = self.vfs.files.read().contains_key(path);
                 if !in_ramfs {
                     if let Some(hi) = self.vfs.stat_hfs_fallback(path) {
                         return Ok(hi);

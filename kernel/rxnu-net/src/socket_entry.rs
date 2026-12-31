@@ -13,6 +13,17 @@ pub enum TcpState {
     FinWait1,
 }
 
+/// Socket lifecycle & error state snapshot for XNU `EVFILT_SOCK (-13)` (`filt_sockev_common`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SockEventState {
+    pub connected: bool,
+    pub disconnected: bool,
+    pub read_closed: bool,
+    pub write_closed: bool,
+    pub conn_reset: bool,
+    pub last_error: i32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SocketProtoKind {
     TcpOrUdp,
@@ -51,6 +62,9 @@ pub(crate) struct SocketEntry {
     pub(crate) ssthresh: u32,
     pub(crate) rcv_nxt: u32,
     pub(crate) rcv_wnd: u16,
+    pub(crate) rcv_adv: u32,
+    pub(crate) pending_ack: bool,
+    pub(crate) unacked_rx_segs: u16,
     pub(crate) srtt_us: u64,
     pub(crate) rttvar_us: u64,
     pub(crate) rto_us: u64,
@@ -104,6 +118,9 @@ impl SocketEntry {
             ssthresh: DEFAULT_TCP_WINDOW as u32,
             rcv_nxt: 0,
             rcv_wnd: DEFAULT_TCP_WINDOW as u16,
+            rcv_adv: 0,
+            pending_ack: false,
+            unacked_rx_segs: 0,
             srtt_us: 0,
             rttvar_us: 0,
             rto_us: INITIAL_RTO_US,
@@ -138,6 +155,34 @@ impl SocketEntry {
 
     pub(crate) fn update_rcv_wnd(&mut self) {
         self.rcv_wnd = DEFAULT_TCP_WINDOW.saturating_sub(self.rx_stream.len()) as u16;
+    }
+
+    pub(crate) fn reset_rcv_adv(&mut self) {
+        self.rcv_adv = self.rcv_nxt.wrapping_add(self.rcv_wnd as u32);
+        self.pending_ack = false;
+        self.unacked_rx_segs = 0;
+    }
+
+    pub(crate) fn note_sent_ack(&mut self) {
+        let adv = self.rcv_nxt.wrapping_add(self.rcv_wnd as u32);
+        if (adv.wrapping_sub(self.rcv_adv) as i32) > 0 {
+            self.rcv_adv = adv;
+        }
+        self.pending_ack = false;
+        self.unacked_rx_segs = 0;
+    }
+
+    /// RFC 1122 Section 4.2.3.3 receiver-side window-update check using `rcv_adv`
+    /// (the right edge last advertised to the peer) so TLS `<= 16 KiB` reads never
+    /// fall into a dead zone and trigger the peer's 5-second zero-window persist timer.
+    pub(crate) fn should_send_window_update(&self, remote_ip: [u8; 4], prev_wnd: u16) -> bool {
+        let new_edge = self.rcv_nxt.wrapping_add(self.rcv_wnd as u32);
+        let adv_delta = new_edge.wrapping_sub(self.rcv_adv) as i32;
+        let peer_rem = self.rcv_adv.wrapping_sub(self.rcv_nxt) as i32;
+        adv_delta >= 16_384
+            || (peer_rem < (2 * TCP_DEFAULT_MSS as i32) && adv_delta >= (TCP_DEFAULT_MSS as i32))
+            || (prev_wnd == 0 && self.rcv_wnd > 0)
+            || (remote_ip[0] == 127 && self.rcv_wnd > prev_wnd)
     }
 
     /// Encodes a Darwin `<sys/un.h>` `struct sockaddr_un` (`sun_len`, `AF_UNIX = 1`, NUL-padded `sun_path`).

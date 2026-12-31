@@ -92,6 +92,7 @@ pub(super) fn handle_sys_ioctl(
                 );
             }
             *proc.ctty_dev.lock() = dev_path;
+            crate::sched::smp_preempt::note_proc_classify_dirty();
             return Ok(0);
         }
         TIOCNOTTY => {
@@ -100,6 +101,7 @@ pub(super) fn handle_sys_ioctl(
                 pty.clear_controlling_session(proc.sid.load(Ordering::Acquire));
             }
             *proc.ctty_dev.lock() = None;
+            crate::sched::smp_preempt::note_proc_classify_dirty();
             return Ok(0);
         }
         TIOCFLUSH => {

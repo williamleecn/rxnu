@@ -80,16 +80,20 @@ impl MachOCodeSignature {
         let mut hdr = vec![0u8; p0_cap];
         let mut n = read_source_reusing_caches(&slice_src, parent, 0, &mut hdr).ok()?;
         if n >= 24 && le_u32(&hdr, 0) == Some(MH_MAGIC_64) {
+            // macOS 26 system binaries (e.g. ControlCenter: 168 cmds, sizeofcmds=18264) routinely
+            // exceed 16 KiB of load commands with LC_CODE_SIGNATURE at the very end; allow up to
+            // 128 KiB so entitlements are never truncated.
             let needed = 32usize
                 .saturating_add(le_u32(&hdr, 20).unwrap_or(0) as usize)
                 .min(flen)
-                .min(16384);
+                .min(128 * 1024);
             if needed > n {
                 hdr.resize(needed, 0);
-                if let Ok(extra) =
-                    read_source_reusing_caches(&slice_src, parent, n as u64, &mut hdr[n..needed])
-                {
-                    n += extra;
+                while n < needed {
+                    match read_source_reusing_caches(&slice_src, parent, n as u64, &mut hdr[n..needed]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(extra) => n += extra,
+                    }
                 }
             }
         }

@@ -30,10 +30,13 @@ impl SchedulerInner {
             }
             self.reap_cross_proc_fatal_signals();
             self.wake_expired_sleepers_without_reap(now_ns);
-        } else if self.should_run_wake_sweep(now_ns, SCHED_ASYNC_WAKE_GEN.load(Ordering::Acquire)) {
+        } else if now_ns >= self.smp_balancer.min_sleep_deadline_ns {
             self.wake_expired_sleepers_without_reap(now_ns);
         }
-        if cpu == 0 && (self.timer_ticks & 3) == 0 {
+        if cpu == 0
+            && (now_ns >= self.smp_balancer.min_workq_timer_deadline_ns
+                || now_ns.saturating_sub(self.smp_balancer.last_workq_pump_ns) >= 25_000_000)
+        {
             let _ = self.pump_all_workqueues();
         }
 
@@ -54,14 +57,22 @@ impl SchedulerInner {
             self.clear_active_idx_on_current_cpu();
             return PreemptDecision::FinishSchedulerLoop(0);
         }
-        if self.tasks[cur].state == SchedProcState::Running {
+        if matches!(
+            self.tasks[cur].state,
+            SchedProcState::Running | SchedProcState::ParkedWorkq
+        ) {
             let cur_tid = self.tasks[cur].tid;
-            let proc = Arc::clone(&self.tasks[cur].proc);
-            let disp_opt = proc
-                .signals
-                .lock()
-                .take_next_disposition_for_thread(proc.pid, cur_tid);
-            if let Some(disp) = disp_opt {
+            let disp_opt = if crate::signal::has_any_pending_signal_globally() {
+                let proc = Arc::clone(&self.tasks[cur].proc);
+                let d = proc
+                    .signals
+                    .lock()
+                    .take_next_disposition_for_thread(proc.pid, cur_tid);
+                d.map(|disp| (proc, disp))
+            } else {
+                None
+            };
+            if let Some((proc, disp)) = disp_opt {
                 match disp {
                     SignalDisposition::InvokeHandler { sig, action } => {
                         if let Some(mut sig_ctx) =
@@ -88,21 +99,61 @@ impl SchedulerInner {
             self.smp_balancer.refresh_pid_classifications(&self.tasks);
             let online_cpus = self.smp_balancer.online_cpus();
             let cur_bias = self.smp_balancer.task_clutch_prio_bias(&self.tasks[cur]);
-            let max_peer_prio = self
-                .tasks
-                .iter()
-                .enumerate()
-                .filter(|&(i, t)| {
-                    i != cur
-                        && t.state == SchedProcState::Ready
-                        && !t.proc.task.is_task_or_thread_suspended(t.tid)
-                })
-                .map(|(_, t)| {
-                    let bias = self.smp_balancer.task_clutch_prio_bias(t);
-                    qos_clutch::evaluate_thread_clutch_score_with_bias(t.tid, cpu, online_cpus, bias)
+            let max_peer_prio = if self.smp_balancer.ready_bitmap_enabled
+                && self.smp_balancer.ready_bitmap_synced
+                && self.tasks.len() <= smp_preempt::READY_BITMAP_CAP
+            {
+                let n = self.tasks.len();
+                let words = (n + 63) >> 6;
+                let mut best: Option<u8> = None;
+                for w in 0..words {
+                    let mut bits = self.smp_balancer.ready_bitmap[w];
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let idx = (w << 6) | bit;
+                        if idx == cur || idx >= n {
+                            continue;
+                        }
+                        let t = &self.tasks[idx];
+                        if t.state != SchedProcState::Ready
+                            || t.proc.task.is_task_or_thread_suspended(t.tid)
+                        {
+                            continue;
+                        }
+                        let bias = self.smp_balancer.task_clutch_prio_bias(t);
+                        let p = qos_clutch::evaluate_thread_clutch_score_with_bias(
+                            t.tid,
+                            cpu,
+                            online_cpus,
+                            bias,
+                        )
+                        .0;
+                        best = Some(best.map_or(p, |b| b.max(p)));
+                    }
+                }
+                best
+            } else {
+                self.tasks
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, t)| {
+                        i != cur
+                            && t.state == SchedProcState::Ready
+                            && !t.proc.task.is_task_or_thread_suspended(t.tid)
+                    })
+                    .map(|(_, t)| {
+                        let bias = self.smp_balancer.task_clutch_prio_bias(t);
+                        qos_clutch::evaluate_thread_clutch_score_with_bias(
+                            t.tid,
+                            cpu,
+                            online_cpus,
+                            bias,
+                        )
                         .0
-                })
-                .max();
+                    })
+                    .max()
+            };
             if !self.tasks[cur]
                 .proc
                 .task
@@ -119,6 +170,7 @@ impl SchedulerInner {
             self.tasks[cur].ctx = *interrupted_ctx;
             self.tasks[cur].preemptions_taken += 1;
             self.tasks[cur].state = SchedProcState::Ready;
+            self.smp_balancer.note_ready_idx(cur);
         }
 
         if let Some(next_idx) = self.next_ready_after(cur) {
@@ -193,25 +245,30 @@ impl SchedulerInner {
 }
 
 fn preempt_page_fault_bridge(fault_va: u64, error_code: u64, cr3_phys: u64) -> bool {
-    let proc_opt = {
-        let g = GLOBAL_PREEMPT_SCHED.lock();
-        let Some(sched) = g.as_ref() else {
-            return false;
+    let cpu = current_cpu_slot();
+    let proc_opt = ap_preempt::lookup_cpu_active_proc_for_cr3(cpu, cr3_phys).or_else(|| {
+        let found = {
+            let g = GLOBAL_PREEMPT_SCHED.lock();
+            let sched = g.as_ref()?;
+            let cur = sched.active_idx();
+            sched
+                .tasks
+                .get(cur)
+                .filter(|t| t.ctx.cr3_phys == cr3_phys)
+                .map(|t| Arc::clone(&t.proc))
+                .or_else(|| {
+                    sched
+                        .tasks
+                        .iter()
+                        .find(|t| t.ctx.cr3_phys == cr3_phys)
+                        .map(|t| Arc::clone(&t.proc))
+                })
         };
-        let cur = sched.active_idx();
-        sched
-            .tasks
-            .get(cur)
-            .filter(|t| t.ctx.cr3_phys == cr3_phys)
-            .map(|t| Arc::clone(&t.proc))
-            .or_else(|| {
-                sched
-                    .tasks
-                    .iter()
-                    .find(|t| t.ctx.cr3_phys == cr3_phys)
-                    .map(|t| Arc::clone(&t.proc))
-            })
-    };
+        if let Some(ref p) = found {
+            ap_preempt::set_cpu_active_proc(cpu, cr3_phys, p);
+        }
+        found
+    });
     let Some(proc) = proc_opt else {
         return false;
     };
@@ -229,11 +286,15 @@ fn preempt_timer_bridge(ctx: &SavedRing3Context) -> PreemptDecision {
             }
         }
     }
-    let mut g = GLOBAL_PREEMPT_SCHED.lock();
-    let Some(sched) = g.as_mut() else {
-        return PreemptDecision::ContinueCurrent;
+    let dec = {
+        let mut g = GLOBAL_PREEMPT_SCHED.lock();
+        let Some(sched) = g.as_mut() else {
+            return PreemptDecision::ContinueCurrent;
+        };
+        sched.on_timer_tick(ctx)
     };
-    sched.on_timer_tick(ctx)
+    ap_preempt::flush_deferred_ap_wake_on_current_cpu();
+    dec
 }
 
 pub fn run_concurrent_preemptive_processes(
@@ -294,8 +355,15 @@ fn run_preemptive_processes_inner(
     }
 
     update_global_commpage_preempt_ticks(0);
+    reset_fast_path_syscalls();
     *CACHED_PREEMPT_ROOT_VFS.lock() = tasks.first().map(|t| Arc::clone(&t.proc.vfs));
+    ap_preempt::set_all_cpu_syscall_routers(&router);
 
+    let mut bal = smp_preempt::SmpPreemptBalancer::new_detected();
+    bal.enable_ready_bitmap();
+    for (idx, t) in tasks.iter().enumerate() {
+        bal.tasks_by_pid.entry(t.proc.pid).or_default().push(idx);
+    }
     *GLOBAL_PREEMPT_SCHED.lock() = Some(SchedulerInner {
         router,
         tasks,
@@ -306,13 +374,14 @@ fn run_preemptive_processes_inner(
         prune_exited,
         workq_pool: BTreeMap::new(),
         workq_pending_plain: BTreeMap::new(),
-        smp_balancer: smp_preempt::SmpPreemptBalancer::new_detected(),
+        smp_balancer: bal,
     });
 
     register_page_fault_handler(Some(preempt_page_fault_bridge));
     register_user_exception_handler(Some(wait_sig::preempt_user_exception_bridge));
     register_syscall_handler(super::preempt_syscall_bridge);
     register_preempt_timer_handler(Some(preempt_timer_bridge));
+    debug_hooks::register_all_debug_mig_hooks();
 
     let run_res = ap_preempt::bsp_preempt_supervisor_loop(lapic_initial_count);
 
@@ -320,6 +389,7 @@ fn run_preemptive_processes_inner(
     register_preempt_timer_handler(None);
     register_user_exception_handler(None);
     register_page_fault_handler(None);
+    ap_preempt::clear_all_cpu_syscall_routers();
     *CACHED_PREEMPT_ROOT_VFS.lock() = None;
 
     let finished = GLOBAL_PREEMPT_SCHED
@@ -335,7 +405,8 @@ fn run_preemptive_processes_inner(
         timer_ticks: finished.timer_ticks,
         total_syscalls: finished.stats.mach_traps
             + finished.stats.bsd_syscalls
-            + finished.stats.mdep_traps,
+            + finished.stats.mdep_traps
+            + take_fast_path_syscalls(),
         online_cpus: finished.smp_balancer.online_cpus(),
         smp_work_steals: finished.smp_balancer.work_steals(),
     };

@@ -126,7 +126,7 @@ pub(super) fn resolve_mounted_apfs_os_identity(vfs: &crate::vfs::RamFs) -> Optio
     parsed
 }
 
-fn darwin_var_folder_owner_uid(norm_path: &str) -> Option<u32> {
+pub(crate) fn darwin_var_folder_owner_uid(norm_path: &str) -> Option<u32> {
     const B32: &[u8; 32] = b"0123456789_bcdfghjklmnpqrstvwxyz";
     let rest = norm_path
         .strip_prefix("/private/var/folders/")

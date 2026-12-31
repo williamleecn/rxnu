@@ -56,7 +56,7 @@ fn copyin_thread_name_bytes(proc: &BsdProcess, buf_va: u64, raw_bufsize: usize) 
 }
 
 impl RamFs {
-    fn clone_live_meta(&self, pid: u32) -> BsdResult<RegisteredProcMeta> {
+    pub(crate) fn clone_live_meta(&self, pid: u32) -> BsdResult<RegisteredProcMeta> {
         self.proc_signals
             .lock()
             .get(&pid)

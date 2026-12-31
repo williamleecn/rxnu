@@ -21,10 +21,8 @@ pub const XATTR_SHOWCOMPRESSION: i32 = 0x0020;
 
 /// Canonical macOS 15/26 (`/usr/share/firmlinks`) bidirectional root-to-Data Firmlink prefixes!
 pub const MACOS_FIRMLINK_PREFIXES: &[&str] = &[
-    "/Users",
-    "/Library",
-    "/private",
-    "/usr/local",
+    "/Users", "/Library", "/private", "/usr/local",
+    "/Applications", "/Volumes", "/opt", "/System/Library/Caches",
 ];
 
 pub const DATA_VOLUME_MOUNT_POINT: &str = "/System/Volumes/Data";
@@ -114,16 +112,20 @@ pub fn map_canonical_to_nofirmlink_data_path(norm_path: &str) -> Option<String> 
 impl RamFs {
     pub fn enable_data_volume_firmlinks(&self) {
         self.data_firmlinks_active.store(true, Ordering::Release);
-        let _ = self.mkdir("/System");
-        let _ = self.mkdir("/System/Volumes");
-        let _ = self.mkdir(DATA_VOLUME_MOUNT_POINT);
-        let _ = self.mkdir("/Users");
-        let _ = self.mkdir("/Library");
-        let _ = self.mkdir("/private");
-        let _ = self.mkdir("/private/tmp");
-        let _ = self.mkdir("/private/var");
-        let _ = self.mkdir("/usr");
-        let _ = self.mkdir("/usr/local");
+        for d in [
+            "/System",
+            "/System/Volumes",
+            DATA_VOLUME_MOUNT_POINT,
+            "/Users",
+            "/Library",
+            "/private",
+            "/private/tmp",
+            "/private/var",
+            "/usr",
+            "/usr/local",
+        ] {
+            let _ = self.mkdir(d);
+        }
     }
 
     #[inline]
@@ -188,7 +190,7 @@ impl RamFs {
     pub(super) fn touch_mtime_now(&self, norm_path: &str) {
         let ts = self.current_vfs_mtime_ns();
         self.mtime_overrides
-            .lock()
+            .write()
             .insert(String::from(norm_path), ts);
     }
 
@@ -203,7 +205,7 @@ impl RamFs {
 
     #[inline]
     pub(super) fn remove_mtime_override(&self, norm_path: &str) {
-        self.mtime_overrides.lock().remove(norm_path);
+        self.mtime_overrides.write().remove(norm_path);
     }
 
     pub fn set_path_mtime(
@@ -227,7 +229,7 @@ impl RamFs {
         let _ = self.stat_path_ex(&folded, false)?;
         let clamped_ns = mtime_nsec.clamp(0, 999_999_999);
         self.mtime_overrides
-            .lock()
+            .write()
             .insert(folded.clone(), (mtime_sec, clamped_ns));
         self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
         Ok(())
@@ -240,7 +242,7 @@ impl RamFs {
         default_nsec: i64,
     ) -> (i64, i64) {
         self.mtime_overrides
-            .lock()
+            .read()
             .get(folded_path)
             .copied()
             .unwrap_or((default_sec, default_nsec))
@@ -265,6 +267,9 @@ impl RamFs {
                     None => Err(Errno::Enoattr),
                 };
             }
+        }
+        if let Some(res) = self.get_apfs_data_xattr(&folded, attr_name, options) {
+            return res;
         }
         if let Some(hfs) = self.mounted_hfsplus_root() {
             if let Ok(Some(val)) = hfs.get_xattr(&folded, attr_name, false) {
@@ -344,6 +349,7 @@ impl RamFs {
         let _ = self.stat_path_ex(&folded, false)?;
 
         let mut names = BTreeSet::new();
+        self.list_apfs_data_xattrs(&folded, show_comp, &mut names);
         if let Some(hfs) = self.mounted_hfsplus_root() {
             if let Ok(hfs_list) = hfs.list_xattrs(&folded, false) {
                 for n in hfs_list {

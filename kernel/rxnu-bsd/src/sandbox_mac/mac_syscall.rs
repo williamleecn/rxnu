@@ -10,6 +10,7 @@ use crate::sandbox::{
 use crate::sandbox_consts::*;
 use crate::sandbox_darwin24::{
     apply_darwin24_compiled_bytecode, evaluate_darwin24_sandbox_selector,
+    try_evaluate_darwin24_sandbox_check,
 };
 use alloc::string::String;
 use core::sync::atomic::Ordering;
@@ -85,14 +86,18 @@ pub fn evaluate_sandbox_mac_syscall(
             Ok(0)
         }
         SANDBOX_SYSCALL_CHECK => {
-            if (!proc.is_sandboxed() && is_basesystem_unrestricted_daemon(proc))
-                || arg_uptr < 0x1000
-            {
+            if arg_uptr < 0x1000 {
                 return Ok(0);
             }
             let Ok(raw) = proc.task.vm.lock().read_user_bytes(arg_uptr, 24) else {
                 return Ok(0);
             };
+            if let Some(res) = try_evaluate_darwin24_sandbox_check(proc, arg_uptr, &raw) {
+                return res;
+            }
+            if !proc.is_sandboxed() && is_basesystem_unrestricted_daemon(proc) {
+                return Ok(0);
+            }
             let target_pid = i32::from_le_bytes(raw[0..4].try_into().unwrap());
             let filter_raw = u32::from_le_bytes(raw[4..8].try_into().unwrap());
             let op_ptr = u64::from_le_bytes(raw[8..16].try_into().unwrap());
@@ -115,11 +120,14 @@ pub fn evaluate_sandbox_mac_syscall(
             let Some(sb) = sb_opt else {
                 return Ok(0);
             };
-            if !sb.active || sb.permissive_daemon {
+            if !sb.active {
                 return Ok(0);
             }
             if op_ptr == 0 {
                 return Ok(1);
+            }
+            if sb.permissive_daemon {
+                return Ok(0);
             }
             if op_ptr < 0x1000 {
                 return Ok(0);

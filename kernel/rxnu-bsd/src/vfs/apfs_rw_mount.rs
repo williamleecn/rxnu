@@ -154,7 +154,7 @@ impl RamFs {
             return 0;
         }
         let vfs_key = data_rel_to_canonical_vfs_key(path);
-        let mut g = self.files.lock();
+        let mut g = self.files.write();
         Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
         g.insert(vfs_key.clone(), VfsEntry::Directory(vfs_key));
         1
@@ -165,9 +165,9 @@ impl RamFs {
             return 0;
         }
         let vfs_key = data_rel_to_canonical_vfs_key(path);
-        let mut g = self.files.lock();
+        let mut g = self.files.write();
         Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
-        self.hfs_whiteouts.lock().remove(&vfs_key);
+        self.remove_whiteout(&vfs_key);
         g.insert(
             vfs_key.clone(),
             VfsEntry::Symlink {
@@ -221,9 +221,9 @@ impl RamFs {
                     }
                     let bytes = vol.read_file(&path).map_err(map_apfs_err)?;
                     let vfs_key = data_rel_to_canonical_vfs_key(&path);
-                    let mut g = self.files.lock();
+                    let mut g = self.files.write();
                     Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
-                    self.hfs_whiteouts.lock().remove(&vfs_key);
+                    self.remove_whiteout(&vfs_key);
                     g.insert(
                         vfs_key.clone(),
                         VfsEntry::RegularFile {
@@ -293,9 +293,9 @@ impl RamFs {
                     let src: Arc<dyn FilePageSource> =
                         NativeApfsPageSource::new(Arc::clone(&shared_vol), oid, size_bytes);
                     let vfs_key = data_rel_to_canonical_vfs_key(&path);
-                    let mut g = self.files.lock();
+                    let mut g = self.files.write();
                     Self::ensure_parent_dirs_pub(&mut g, &vfs_key);
-                    self.hfs_whiteouts.lock().remove(&vfs_key);
+                    self.remove_whiteout(&vfs_key);
                     g.insert(
                         vfs_key.clone(),
                         VfsEntry::StreamingApfsFile {
@@ -332,6 +332,11 @@ impl RamFs {
     ) -> Option<(Arc<MountedRwApfsDataVolume>, String)> {
         if let Some(dyn_hit) = self.match_dynamic_apfs_rw_mount(norm_path) {
             return Some(dyn_hit);
+        }
+        if self.fat32_mounts.lock().iter().any(|(mp, _)| {
+            norm_path == mp || (norm_path.starts_with(mp.as_str()) && norm_path.as_bytes().get(mp.len()) == Some(&b'/'))
+        }) {
+            return None;
         }
         let mnt = self.apfs_data_rw.lock().clone()?;
         let rel = if norm_path == DATA_VOLUME_MOUNT_POINT {

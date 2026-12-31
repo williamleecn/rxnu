@@ -263,3 +263,92 @@ fn test_real_macos_26_7_3_apfs_decmpfs_and_lazy_ops() {
         .expect("ResourceFork xattr");
     assert!(rsrc_xa.payload.byte_len() > 0);
 }
+
+#[test]
+fn test_streaming_block_cache_metadata_readahead() {
+    use rxnu_apfs::StreamingBlockCache;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingMemDisk {
+        data: Vec<u8>,
+        read_calls: AtomicUsize,
+        last_read_bytes: AtomicUsize,
+    }
+
+    impl BlockDevice for CountingMemDisk {
+        fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), StorageError> {
+            let start = (lba as usize) * SECTOR_SIZE;
+            let end = start + dst.len();
+            if end > self.data.len() {
+                return Err(StorageError::OutOfBounds);
+            }
+            dst.copy_from_slice(&self.data[start..end]);
+            self.read_calls.fetch_add(1, Ordering::Relaxed);
+            self.last_read_bytes.store(dst.len(), Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn write_sectors(&self, _lba: u64, _src: &[u8]) -> Result<(), StorageError> {
+            Err(StorageError::ReadOnly)
+        }
+
+        fn total_sectors(&self) -> u64 {
+            (self.data.len() / SECTOR_SIZE) as u64
+        }
+    }
+
+    // 20 APFS 4 KiB blocks tagged with their PBN in byte 0..8
+    let num_blocks = 20usize;
+    let mut raw = vec![0u8; num_blocks * 4096];
+    for blk in 0..num_blocks {
+        raw[blk * 4096..blk * 4096 + 8].copy_from_slice(&(blk as u64).to_le_bytes());
+    }
+    let disk = Arc::new(CountingMemDisk {
+        data: raw,
+        read_calls: AtomicUsize::new(0),
+        last_read_bytes: AtomicUsize::new(0),
+    });
+
+    let mut cache = StreamingBlockCache::new(disk.clone(), 0, 4096, 64);
+    cache.set_readahead_blocks(8);
+    assert_eq!(cache.readahead_blocks(), 8);
+
+    // 1. Cold read of PBN 0 should fetch PBN 0..8 (32 KiB) in ONE storage call
+    let (b0, ver0) = cache.read_block_arc(0).unwrap();
+    assert!(!ver0);
+    assert_eq!(u64::from_le_bytes(b0[0..8].try_into().unwrap()), 0);
+    assert_eq!(disk.read_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(disk.last_read_bytes.load(Ordering::Relaxed), 8 * 4096);
+    assert_eq!(cache.readahead_prefetched_blocks(), 7);
+
+    // Subsequent reads of PBN 1..8 must all be pure cache hits (zero extra disk reads!)
+    for pbn in 1..8u64 {
+        let (b, _) = cache.read_block_arc(pbn).unwrap();
+        assert_eq!(u64::from_le_bytes(b[0..8].try_into().unwrap()), pbn);
+    }
+    assert_eq!(disk.read_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.cache_hits(), 7);
+
+    // 2. Pre-cache & mark PBN 10 verified; cold read of PBN 8 must stop before PBN 10 (only 8 KiB)
+    // and preserve PBN 10's verified flag!
+    let _ = cache.read_block_arc(10).unwrap();
+    cache.mark_verified(10);
+    let calls_before = disk.read_calls.load(Ordering::Relaxed);
+    let (b8, _) = cache.read_block_arc(8).unwrap();
+    assert_eq!(u64::from_le_bytes(b8[0..8].try_into().unwrap()), 8);
+    assert_eq!(disk.read_calls.load(Ordering::Relaxed), calls_before + 1);
+    assert_eq!(disk.last_read_bytes.load(Ordering::Relaxed), 2 * 4096);
+    let (b10, ver10) = cache.read_block_arc(10).unwrap();
+    assert!(ver10, "readahead must never clobber verified resident blocks");
+    assert_eq!(u64::from_le_bytes(b10[0..8].try_into().unwrap()), 10);
+
+    // 3. End-of-device clamping: PBN 18..20 only has 2 blocks left -> must clamp to 8 KiB cleanly
+    let calls_eod = disk.read_calls.load(Ordering::Relaxed);
+    let (b18, _) = cache.read_block_arc(18).unwrap();
+    assert_eq!(u64::from_le_bytes(b18[0..8].try_into().unwrap()), 18);
+    assert_eq!(disk.read_calls.load(Ordering::Relaxed), calls_eod + 1);
+    assert_eq!(disk.last_read_bytes.load(Ordering::Relaxed), 2 * 4096);
+    let (b19, _) = cache.read_block_arc(19).unwrap();
+    assert_eq!(u64::from_le_bytes(b19[0..8].try_into().unwrap()), 19);
+    assert_eq!(disk.read_calls.load(Ordering::Relaxed), calls_eod + 1);
+}

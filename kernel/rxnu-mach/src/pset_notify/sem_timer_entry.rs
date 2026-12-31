@@ -179,36 +179,54 @@ impl IpcPort {
             .is_ok()
             && self.is_active()
         {
-            let mut q = self.mqueue.lock();
-            if q.is_empty() {
-                q.push_back(kmsg::QueuedKmsg {
-                    msg: MachMessage {
-                        msgh_bits: 17u32 << 8, // MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND)
-                        msgh_id: 0,
-                        remote_port: PortName::NULL,
-                        local_port: PortName::NULL,
-                        payload: vec![0u8; 24],
-                    },
-                    ext: None,
-                });
+            let pushed = {
+                let mut q = self.mqueue.lock();
+                if q.is_empty() {
+                    q.push_back(kmsg::QueuedKmsg {
+                        msg: MachMessage {
+                            msgh_bits: 17u32 << 8, // MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND)
+                            msgh_id: 0,
+                            remote_port: PortName::NULL,
+                            local_port: PortName::NULL,
+                            payload: vec![0u8; 24],
+                        },
+                        ext: None,
+                    });
+                    self.msg_count.store(q.len(), Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            };
+            if pushed {
+                crate::bump_pid_ipc_gen(self.receiver_pid.load(Ordering::Acquire));
             }
         }
     }
 
     fn enqueue_mk_timer_expire_msg(&self) {
         if self.is_active() {
-            let mut q = self.mqueue.lock();
-            if q.is_empty() {
-                q.push_back(kmsg::QueuedKmsg {
-                    msg: MachMessage {
-                        msgh_bits: 17u32 << 8, // MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND)
-                        msgh_id: 0,
-                        remote_port: PortName::NULL,
-                        local_port: PortName::NULL,
-                        payload: vec![0u8; 24],
-                    },
-                    ext: None,
-                });
+            let pushed = {
+                let mut q = self.mqueue.lock();
+                if q.is_empty() {
+                    q.push_back(kmsg::QueuedKmsg {
+                        msg: MachMessage {
+                            msgh_bits: 17u32 << 8, // MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND)
+                            msgh_id: 0,
+                            remote_port: PortName::NULL,
+                            local_port: PortName::NULL,
+                            payload: vec![0u8; 24],
+                        },
+                        ext: None,
+                    });
+                    self.msg_count.store(q.len(), Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            };
+            if pushed {
+                crate::bump_pid_ipc_gen(self.receiver_pid.load(Ordering::Acquire));
             }
         }
     }
@@ -241,6 +259,7 @@ impl IpcSpace {
         let name = self.allocate_receive_port();
         if let Ok(port) = self.lookup_receive_only(name) {
             port.is_mk_timer.store(true, Ordering::Release);
+            self.mk_timer_ports.push(name);
         }
         name
     }
@@ -251,15 +270,32 @@ impl IpcSpace {
             return Err(KernReturn::InvalidArgument);
         }
         port.mk_timer_deadline_ns.store(0, Ordering::Release);
+        self.mk_timer_ports.retain(|&p| p != name);
         self.destruct_port(name, 0)
     }
 
+    #[inline]
+    pub fn has_mk_timers(&self) -> bool {
+        !self.mk_timer_ports.is_empty()
+    }
+
     pub fn next_mk_timer_deadline_ns(&self) -> Option<u64> {
+        if self.mk_timer_ports.is_empty() {
+            return None;
+        }
         let mut earliest: Option<u64> = None;
-        for entry in self.slots.iter().filter_map(|s| s.entry.as_deref()) {
-            let dl = entry.port.mk_timer_deadline_ns.load(Ordering::Acquire);
-            if dl > 0 && entry.port.is_active() {
-                earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
+        for &name in &self.mk_timer_ports {
+            if let Some(idx) = name.slot_index() {
+                if let Some(slot) = self.slots.get(idx) {
+                    if slot.generation == name.generation() {
+                        if let Some(ref entry) = slot.entry {
+                            let dl = entry.port.mk_timer_deadline_ns.load(Ordering::Acquire);
+                            if dl > 0 && entry.port.is_active() {
+                                earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
+                            }
+                        }
+                    }
+                }
             }
         }
         earliest

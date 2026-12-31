@@ -222,7 +222,7 @@ impl KauthAclExtSubsystem {
                 prev_raw_path = Some(s);
                 s
             };
-            if desc.ad_flags < 0 || (desc.ad_flags & !AD_ALL_OK_MASK) != 0 { results.push(einval); continue; }
+            if desc.ad_flags < 0 || (desc.ad_flags & !ACCESSX_VALID_MASK) != 0 { results.push(einval); continue; }
             if raw_name.is_empty() { results.push(enoent); continue; }
             let norm_path = match resolve_cwd_path(base_cwd, raw_name) {
                 Ok(p) => p,

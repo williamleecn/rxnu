@@ -167,6 +167,26 @@ impl VfsCloneUsrctlSubsystem {
     ) -> BsdResult<i64> {
         let (opcode, msg_va) = (frame.arg0_rdi as i32, frame.arg1_rsi);
 
+        if proc.task.is_single_user_null_bootstrap() {
+            match opcode {
+                0 | 4 | 0x10 | 0x20 => {
+                    self.identity_ops.fetch_add(1, Ordering::Relaxed);
+                    return Ok(0);
+                }
+                0x08 => {
+                    if msg_va != 0 {
+                        let mut sizes = [0u8; 8];
+                        sizes[0..4].copy_from_slice(&500u32.to_le_bytes());
+                        sizes[4..8].copy_from_slice(&250u32.to_le_bytes());
+                        let _ = proc.task.vm.lock().write_user_bytes(msg_va, &sizes);
+                    }
+                    self.identity_ops.fetch_add(1, Ordering::Relaxed);
+                    return Ok(0);
+                }
+                _ => {}
+            }
+        }
+
         if msg_va == 0 {
             return Err(Errno::Einval);
         }

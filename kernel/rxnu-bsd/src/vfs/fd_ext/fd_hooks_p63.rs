@@ -107,12 +107,30 @@ pub fn query_hw_rng_summary() -> String {
 
 #[inline]
 pub fn pump_hw_network_io() {
-    rxnu_hal::console::poll_serial_rx_fifo();
-    let cb_opt = *GLOBAL_HW_NET_PUMP_HOOK.lock();
-    if let Some(cb) = cb_opt {
-        cb();
-    }
+    static LAST_SERIAL_POLL_NS: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static LAST_NET_POLL_NS: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
     let now_ns = rxnu_hal::time::monotonic_ns();
+    let prev_ser = LAST_SERIAL_POLL_NS.load(Ordering::Relaxed);
+    if now_ns >= prev_ser.saturating_add(4_000_000)
+        && LAST_SERIAL_POLL_NS
+            .compare_exchange(prev_ser, now_ns, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        rxnu_hal::console::poll_serial_rx_fifo();
+    }
+    let prev_net = LAST_NET_POLL_NS.load(Ordering::Relaxed);
+    if now_ns >= prev_net.saturating_add(100_000)
+        && LAST_NET_POLL_NS
+            .compare_exchange(prev_net, now_ns, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let cb_opt = *GLOBAL_HW_NET_PUMP_HOOK.lock();
+        if let Some(cb) = cb_opt {
+            cb();
+        }
+    }
     let prev_ns = LAST_HID_POLL_NS.load(Ordering::Relaxed);
     if now_ns >= prev_ns.saturating_add(2_000_000)
         && LAST_HID_POLL_NS

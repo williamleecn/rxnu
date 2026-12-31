@@ -227,4 +227,94 @@ impl IpcSpace {
         }
         entry.has_receive && entry.port.total_senders() > 0
     }
+
+    /// Returns `true` if `member` is currently a member of any port set in this `IpcSpace`.
+    pub fn is_member_of_any_pset(&self, member: PortName) -> bool {
+        self.slots.iter().any(|slot| {
+            slot.entry
+                .as_ref()
+                .is_some_and(|e| e.is_port_set && e.pset_members.contains(&member))
+        })
+    }
+
+    /// Implements XNU `mach_port_get_attributes` (`osfmk/ipc/mach_port.c:1785`) for
+    /// `MACH_PORT_LIMITS_INFO` (`1`), `MACH_PORT_RECEIVE_STATUS` (`2`),
+    /// `MACH_PORT_DNREQUESTS_SIZE` (`3`), and `MACH_PORT_INFO_EXT` (`7`).
+    pub fn get_port_attributes(
+        &self,
+        name: PortName,
+        flavor: i32,
+        max_words: usize,
+    ) -> Result<Vec<u32>, KernReturn> {
+        let req_words = match flavor {
+            1 | 3 => 1usize, // MACH_PORT_LIMITS_INFO / MACH_PORT_DNREQUESTS_SIZE
+            2 => 10usize,    // MACH_PORT_RECEIVE_STATUS (`mach_port_status_t`)
+            7 => 17usize,    // MACH_PORT_INFO_EXT (`mach_port_info_ext_t`)
+            _ => return Err(KernReturn::InvalidArgument),
+        };
+        if name.raw() == 0 || name == PortName::DEAD {
+            return Err(match flavor {
+                2 | 7 => KernReturn::InvalidRight,
+                _ => KernReturn::InvalidName,
+            });
+        }
+        let port = self.lookup_receive_only(name)?;
+        if max_words < req_words {
+            return Err(KernReturn::Failure);
+        }
+        match flavor {
+            1 => Ok(alloc::vec![port.qlimit()]),
+            3 => Ok(alloc::vec![port.dead_name_watcher_count() as u32]),
+            2 | 7 => {
+                let mut words = alloc::vec![0u32; req_words];
+                words[0] = u32::from(self.is_member_of_any_pset(name));
+                words[1] = port.seqno();
+                words[2] = port.make_send_count();
+                words[3] = port.qlimit();
+                words[4] = port.pending_messages() as u32;
+                words[5] = port.send_once_holders();
+                words[6] = u32::from(port.send_right_holders() > 0);
+                words[7] = u32::from(port.has_port_destroyed_notify());
+                words[8] = u32::from(
+                    matches!(*port.kobject(), crate::KernelObject::None)
+                        && port.has_no_senders_notify(),
+                );
+                words[9] = port.status_flags();
+                Ok(words)
+            }
+            _ => Err(KernReturn::InvalidArgument),
+        }
+    }
+
+    /// Implements XNU `mach_port_set_attributes` (`osfmk/ipc/mach_port.c:1915`) for queue limits
+    /// and status flags (`MACH_PORT_LIMITS_INFO`, `TEMPOWNER`, `IMPORTANCE_RECEIVER`).
+    pub fn set_port_attributes(
+        &self,
+        name: PortName,
+        flavor: i32,
+        words: &[u32],
+    ) -> Result<(), KernReturn> {
+        let port = self.lookup_receive_only(name)?;
+        match flavor {
+            1 => {
+                let ql = *words.first().ok_or(KernReturn::Failure)?;
+                if ql > 1024 {
+                    return Err(KernReturn::InvalidValue);
+                }
+                port.set_qlimit(ql);
+                Ok(())
+            }
+            4 => {
+                // MACH_PORT_TEMPOWNER (`MACH_PORT_STATUS_FLAG_TEMPOWNER = 0x01`)
+                port.or_status_flags(0x01);
+                Ok(())
+            }
+            5 => {
+                // MACH_PORT_IMPORTANCE_RECEIVER (`MACH_PORT_STATUS_FLAG_IMP_DONATION = 0x08`)
+                port.or_status_flags(0x08);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
 }

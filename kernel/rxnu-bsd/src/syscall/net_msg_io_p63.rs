@@ -21,8 +21,9 @@ fn recvfrom_cmsg_blocking_aware(
     sid: u32,
     kbuf: &mut [u8],
     is_native: bool,
+    dontwait: bool,
 ) -> BsdResult<(usize, Option<SockAddrIn>, usize, bool)> {
-    let is_nb = proc.fds.lock().is_fd_nonblocking(fd);
+    let is_nb = dontwait || proc.fds.lock().is_fd_nonblocking(fd);
     match proc.vfs.net_stack.recvfrom_cmsg_aware(sid, kbuf) {
         Ok(res) => return Ok(res),
         Err(rxnu_net::NetError::WouldBlock)
@@ -138,8 +139,9 @@ pub(in crate::syscall) fn handle_sys_recvmsg(
         return Ok(n as i64);
     }
 
+    let dontwait = (frame.arg2_rdx as i32 & crate::sock_batch_consts::MSG_DONTWAIT_DARWIN) != 0;
     let (n, peer_opt, stale_drops, has_cmsg) =
-        recvfrom_cmsg_blocking_aware(proc, fd, sid, &mut kbuf, is_native)?;
+        recvfrom_cmsg_blocking_aware(proc, fd, sid, &mut kbuf, is_native, dontwait)?;
     for _ in 0..stale_drops {
         let _ = proc.vfs.pop_scm_rights(sid);
     }

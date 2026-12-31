@@ -6,6 +6,7 @@
 //! Darwin 25 Boot-Args / Sysctl Dyld Policy Engine, and BSD `#381 __mac_syscall` Policy Router.
 
 mod dyld_policy_bootargs;
+mod quarantine_resp;
 mod stub_mac_iokit;
 pub use self::dyld_policy_bootargs::*;
 pub use self::stub_mac_iokit::*;

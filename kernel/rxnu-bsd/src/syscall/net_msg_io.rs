@@ -25,8 +25,9 @@ fn recvfrom_blocking_aware(
     sid: u32,
     kbuf: &mut [u8],
     is_native: bool,
+    dontwait: bool,
 ) -> BsdResult<(usize, Option<SockAddrIn>)> {
-    let is_nb = proc.fds.lock().is_fd_nonblocking(fd);
+    let is_nb = dontwait || proc.fds.lock().is_fd_nonblocking(fd);
     match proc.vfs.net_stack.recvfrom(sid, kbuf) {
         Ok(res) => return Ok(res),
         Err(rxnu_net::NetError::WouldBlock)
@@ -261,7 +262,8 @@ pub(super) fn handle_sys_recvfrom(
         }
         return Ok(n as i64);
     }
-    let (n, peer_opt) = recvfrom_blocking_aware(proc, fd, sid, &mut kbuf, is_native)?;
+    let dontwait = (frame.arg3_r10 as i32 & crate::sock_batch_consts::MSG_DONTWAIT_DARWIN) != 0;
+    let (n, peer_opt) = recvfrom_blocking_aware(proc, fd, sid, &mut kbuf, is_native, dontwait)?;
     if n > 0 {
         proc.task
             .vm

@@ -20,7 +20,7 @@ impl TaskVmSpace {
         vma_jit: bool,
         was_borrowed: bool,
     ) -> Result<(u64, Arc<SharedCowFrame>), KernReturn> {
-        let priv_frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+        let priv_frame = cache::alloc_frame_with_reclaim()?;
         let pa = priv_frame.phys_addr();
         if let Err(e) = fault_io::copy_phys_page(src_pa, pa) {
             dealloc_frame(priv_frame);

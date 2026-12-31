@@ -37,6 +37,10 @@ impl FdTable {
                 let (extended, snap) = {
                     let mut g = buf.lock();
                     let ext = new_len > g.len();
+                    if new_len > g.capacity() {
+                        let cur_len = g.len();
+                        g.reserve_exact(new_len - cur_len);
+                    }
                     g.resize(new_len, 0);
                     let s = if need_fat || need_apfs {
                         Some(g.clone())
@@ -45,6 +49,14 @@ impl FdTable {
                     };
                     (ext, s)
                 };
+                if !extended {
+                    if let Some(shm) =
+                        crate::macos_cli_clang_git::lookup_shared_regular_file_shm(buf)
+                    {
+                        let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                        shm.zero_existing_tail_from(new_len, use_hw);
+                    }
+                }
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
                 self.vfs.touch_mtime_now(path);

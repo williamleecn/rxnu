@@ -122,9 +122,12 @@ impl IokitMigServer {
         if size > 0 {
             let start_page = addr & !0xFFFu64;
             let aligned_len = size.saturating_add((addr & 0xFFF) as usize);
-            task.vm
-                .lock()
-                .mprotect_region_raw(start_page, aligned_len, new_prot_raw)?;
+            task.vm.lock().mprotect_region_raw_allow_rwx(
+                start_page,
+                aligned_len,
+                new_prot_raw,
+                task.is_single_user_null_bootstrap(),
+            )?;
         }
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
@@ -179,10 +182,19 @@ impl IokitMigServer {
 
         let out_va = if let Some(entry) = named_entry {
             let avail_prot = if copy != 0 { 0x07 } else { entry.protection & 0x07 };
+            // XNU `osfmk/vm/vm_map.c:4455-4470`: exceeding a `named_entry`'s protection without
+            // `VM_PROT_IS_MASK` returns `KERN_INVALID_RIGHT` (17), which Chromium's
+            // `CheckPlatformHandlePermissionsCorrespondToMode` specifically checks.
+            if (max_prot_raw & VM_PROT_IS_MASK_FLAG) == 0
+                && (max_prot_raw & 0x07) != 0
+                && ((max_prot_raw & 0x07) & !avail_prot) != 0
+            {
+                return Err(KernReturn::InvalidRight);
+            }
             if (cur_prot_raw & VM_PROT_IS_MASK_FLAG) == 0
                 && ((cur_prot_raw & 0x07) & !avail_prot) != 0
             {
-                return Err(KernReturn::ProtectionFailure);
+                return Err(KernReturn::InvalidRight);
             }
             let max_req = if (max_prot_raw & 0x07) == 0 {
                 0x07

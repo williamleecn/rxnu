@@ -8,12 +8,10 @@ use rxnu_hfsplus::HfsNodeKind;
 
 impl RamFs {
     pub(in crate::vfs) fn lookup_hfs_fallback(&self, norm_path: &str) -> Option<VfsEntry> {
-        if norm_path.starts_with("/dev/")
-            || is_whiteout_path(&self.hfs_whiteouts.lock(), norm_path)
-        {
+        if norm_path.starts_with("/dev/") || self.is_whiteout_unlocked(norm_path) {
             return None;
         }
-        let Some(hfs) = self.hfs_root.lock().clone() else {
+        let Some(hfs) = self.hfs_root.read().clone() else {
             return self.lookup_apfs_root_fallback(norm_path);
         };
         let vol_key = Arc::as_ptr(&hfs) as usize;
@@ -63,12 +61,10 @@ impl RamFs {
     }
 
     pub(in crate::vfs) fn stat_hfs_fallback(&self, norm_path: &str) -> Option<VfsStatInfo> {
-        if norm_path.starts_with("/dev/")
-            || is_whiteout_path(&self.hfs_whiteouts.lock(), norm_path)
-        {
+        if norm_path.starts_with("/dev/") || self.is_whiteout_unlocked(norm_path) {
             return None;
         }
-        let Some(hfs) = self.hfs_root.lock().clone() else {
+        let Some(hfs) = self.hfs_root.read().clone() else {
             return self.stat_apfs_root_fallback(norm_path);
         };
         let vol_key = Arc::as_ptr(&hfs) as usize;
@@ -118,14 +114,20 @@ impl RamFs {
         if norm_dir == "/dev" || norm_dir.starts_with("/dev/") {
             return;
         }
-        let Some(hfs) = self.hfs_root.lock().clone() else {
+        let Some(hfs) = self.hfs_root.read().clone() else {
             self.merge_apfs_root_readdir(norm_dir, seen);
             return;
         };
         let Ok(entries) = hfs.readdir_arc(norm_dir) else {
             return;
         };
-        let whiteouts = self.hfs_whiteouts.lock();
+        if !self.has_hfs_whiteouts.load(Ordering::Acquire) {
+            for ent in entries.iter() {
+                seen.entry(ent.name.clone()).or_insert((ent.dtype, ent.size));
+            }
+            return;
+        }
+        let whiteouts = self.hfs_whiteouts.read();
         if is_whiteout_path(&whiteouts, norm_dir) {
             return;
         }

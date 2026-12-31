@@ -8,8 +8,8 @@ use rxnu_hal::arch::{current_syscall_user_gs_base, SyscallAction, SyscallFrame};
 use super::{is_tid_blocked_on_psynch, resolve_psynch_key, wake_blocked_psynch_tid};
 use crate::proc::BsdProcess;
 use crate::psynch::{
-    global_psynch_detach_thread, global_psynch_rw_downgrade, global_psynch_rw_rdlock,
-    global_psynch_rw_unlock, global_psynch_rw_upgrade, global_psynch_rw_wrlock,
+    global_psynch_detach_thread, global_psynch_rw_downgrade, global_psynch_rw_rdlock_seq,
+    global_psynch_rw_unlock_seq, global_psynch_rw_upgrade, global_psynch_rw_wrlock_seq,
     global_psynch_rw_yieldwrlock, RwLockDecision, RwUnlockDecision,
 };
 use crate::psynch_consts::{PTHRW_COUNT_MASK, PTH_RWL_KBIT};
@@ -92,6 +92,8 @@ pub(super) fn handle_psynch_rw_trap(
         SYS_PSYNCH_RW_RDLOCK | SYS_PSYNCH_RW_LONGRDLOCK => {
             let rw_uaddr = frame.arg0_rdi;
             let lgenval = frame.arg1_rsi as u32;
+            let ugenval = frame.arg2_rdx as u32;
+            let rw_wc = frame.arg3_r10 as u32;
             let flags = frame.arg4_r8 as u32;
             proc.psynch.note_global_rw_acquire();
             let (key, is_pshared) = resolve_psynch_key(proc, rw_uaddr, flags);
@@ -102,14 +104,22 @@ pub(super) fn handle_psynch_rw_trap(
                     proc.psynch.rw_lock(rw_uaddr, lgenval, false, tid) as i64,
                 );
             };
-            let dec = global_psynch_rw_rdlock(key, lgenval, tid, is_pshared, |wtid| {
-                is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key)
-            });
+            let dec = global_psynch_rw_rdlock_seq(
+                key,
+                lgenval,
+                ugenval,
+                rw_wc,
+                tid,
+                is_pshared,
+                |wtid| is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key),
+            );
             block_or_grant_rw_decision_locked(sched, proc, frame, gs_now, tid, key, dec)
         }
         SYS_PSYNCH_RW_WRLOCK => {
             let rw_uaddr = frame.arg0_rdi;
             let lgenval = frame.arg1_rsi as u32;
+            let ugenval = frame.arg2_rdx as u32;
+            let rw_wc = frame.arg3_r10 as u32;
             let flags = frame.arg4_r8 as u32;
             proc.psynch.note_global_rw_acquire();
             let (key, is_pshared) = resolve_psynch_key(proc, rw_uaddr, flags);
@@ -120,14 +130,22 @@ pub(super) fn handle_psynch_rw_trap(
                     proc.psynch.rw_lock(rw_uaddr, lgenval, true, tid) as i64,
                 );
             };
-            let dec = global_psynch_rw_wrlock(key, lgenval, tid, is_pshared, |wtid| {
-                is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key)
-            });
+            let dec = global_psynch_rw_wrlock_seq(
+                key,
+                lgenval,
+                ugenval,
+                rw_wc,
+                tid,
+                is_pshared,
+                |wtid| is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key),
+            );
             block_or_grant_rw_decision_locked(sched, proc, frame, gs_now, tid, key, dec)
         }
         SYS_PSYNCH_RW_UNLOCK | SYS_PSYNCH_RW_UNLOCK2 => {
             let rw_uaddr = frame.arg0_rdi;
             let lgenval = frame.arg1_rsi as u32;
+            let ugenval = frame.arg2_rdx as u32;
+            let rw_wc = frame.arg3_r10 as u32;
             let flags = frame.arg4_r8 as u32;
             let (key, is_pshared) = resolve_psynch_key(proc, rw_uaddr, flags);
             let mut g = GLOBAL_PREEMPT_SCHED.lock();
@@ -136,9 +154,11 @@ pub(super) fn handle_psynch_rw_trap(
                     proc.psynch.rw_unlock(rw_uaddr, lgenval) as i64,
                 );
             };
-            let dec = global_psynch_rw_unlock(
+            let dec = global_psynch_rw_unlock_seq(
                 key,
                 lgenval,
+                ugenval,
+                rw_wc,
                 tid,
                 is_pshared,
                 |wtid| is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key),

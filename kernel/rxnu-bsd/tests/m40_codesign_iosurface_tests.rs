@@ -375,3 +375,68 @@ fn test_wave8p_csops_der_16_zombie_introspection_and_mig_3616_3624_1001() {
     let rep_1001 = mig.handle_request_packet(&launchd.task, &req_1001);
     assert_eq!(i32::from_le_bytes(rep_1001[32..36].try_into().unwrap()), 0);
 }
+
+#[test]
+fn test_m40_large_load_commands_over_16k_extracts_codesign_and_entitlements() {
+    // Regression test for macOS 26 binaries (e.g. ControlCenter: 168 load cmds, sizeofcmds=18264)
+    // whose trailing LC_CODE_SIGNATURE sits past 16 KiB.
+    let xml = b"<?xml version=\"1.0\"?><plist><dict><key>com.apple.private.skylight.statusbar</key><true/></dict></plist>";
+    let n_pad_cmds: usize = 260; // 260 * 72 = 18,720 bytes of LC_UUID/padding cmds (> 16 KiB!)
+    let pad_cmd_size: usize = 72;
+    let sizeofcmds: usize = n_pad_cmds * pad_cmd_size + 16; // +16 for LC_CODE_SIGNATURE
+    let sig_off: usize = 32768;
+
+    let mut img = vec![0u8; sig_off];
+    img[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes()); // MH_MAGIC_64
+    img[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes()); // CPU_TYPE_X86_64
+    img[8..12].copy_from_slice(&3u32.to_le_bytes());
+    img[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+    img[16..20].copy_from_slice(&((n_pad_cmds + 1) as u32).to_le_bytes());
+    img[20..24].copy_from_slice(&(sizeofcmds as u32).to_le_bytes());
+
+    let mut off = 32usize;
+    for _ in 0..n_pad_cmds {
+        // LC_ID_DYLIB-style benign dummy command (0x1B LC_UUID or 0x18 padded to 72B)
+        img[off..off + 4].copy_from_slice(&0x1Bu32.to_le_bytes());
+        img[off + 4..off + 8].copy_from_slice(&(pad_cmd_size as u32).to_le_bytes());
+        off += pad_cmd_size;
+    }
+    assert!(off > 16384, "LC_CODE_SIGNATURE must lie beyond 16 KiB");
+
+    let sb = build_macho_cs_superblob(
+        &img[..sig_off],
+        "com.apple.controlcenter",
+        12,
+        CS_ADHOC,
+        Some(xml),
+        None,
+    );
+    img[off..off + 4].copy_from_slice(&LC_CODE_SIGNATURE.to_le_bytes());
+    img[off + 4..off + 8].copy_from_slice(&16u32.to_le_bytes());
+    img[off + 8..off + 12].copy_from_slice(&(sig_off as u32).to_le_bytes());
+    img[off + 12..off + 16].copy_from_slice(&(sb.len() as u32).to_le_bytes());
+    // Re-hash after writing LC_CODE_SIGNATURE into header
+    let sb = build_macho_cs_superblob(
+        &img[..sig_off],
+        "com.apple.controlcenter",
+        12,
+        CS_ADHOC,
+        Some(xml),
+        None,
+    );
+    img[off + 12..off + 16].copy_from_slice(&(sb.len() as u32).to_le_bytes());
+    img.extend_from_slice(&sb);
+
+    let vfs = RamFs::new(false);
+    vfs.insert_file_with_mode("/bin/m40_large_cmds", 0o100755, img)
+        .unwrap();
+    let src = vfs.open_file_page_source("/bin/m40_large_cmds").unwrap();
+    let cs = MachOCodeSignature::extract_from_source(&src, true)
+        .expect("LC_CODE_SIGNATURE past 16 KiB must be extracted");
+    assert_eq!(cs.identity, "com.apple.controlcenter");
+    let got_xml = cs
+        .xml_entitlements_blob
+        .as_ref()
+        .expect("XML entitlements must be present");
+    assert!(got_xml.windows(b"com.apple.private.skylight.statusbar".len()).any(|w| w == b"com.apple.private.skylight.statusbar"));
+}

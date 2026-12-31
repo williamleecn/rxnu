@@ -93,11 +93,8 @@ impl NetStack {
         let remote = sock.remote;
         let win_update = if sock.tcp_state == TcpState::Established {
             match (sock.local, sock.remote) {
-                (Some(la), Some(ra))
-                    if (prev_wnd < 16384 && new_wnd >= 32768)
-                        || (prev_wnd == 0 && new_wnd > 0)
-                        || (ra.ip[0] == 127 && new_wnd > prev_wnd) =>
-                {
+                (Some(la), Some(ra)) if sock.should_send_window_update(ra.ip, prev_wnd) => {
+                    sock.note_sent_ack();
                     Some((la, ra, sock.snd_nxt, sock.rcv_nxt, new_wnd))
                 }
                 _ => None,

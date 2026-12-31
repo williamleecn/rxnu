@@ -61,7 +61,14 @@ impl IokitMigServer {
     ) -> Result<Vec<u8>, KernReturn> {
         let (task, tid) = self.resolve_remote_thread_target(caller, req_hdr.msgh_remote_port)?;
         match req_hdr.msgh_id {
-            MIG_THREAD_TERMINATE | MIG_THREAD_SUSPEND => {
+            MIG_THREAD_TERMINATE => {
+                if task.pid > 1 {
+                    task.suspend_thread(tid);
+                    let _ = crate::thread_debug_hooks::notify_remote_thread_terminate(task.pid, tid);
+                }
+                Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+            }
+            MIG_THREAD_SUSPEND => {
                 if task.pid > 1 {
                     task.suspend_thread(tid);
                 }
@@ -69,6 +76,7 @@ impl IokitMigServer {
             }
             MIG_THREAD_RESUME => {
                 task.resume_thread(tid);
+                crate::thread_debug_hooks::notify_remote_thread_resume(task.pid, tid);
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
             MIG_THREAD_ABORT | MIG_THREAD_ABORT_SAFELY => {

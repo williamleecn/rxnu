@@ -115,11 +115,14 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         | "hw.optional.mmx"
         | "hw.optional.aes"
         | "hw.optional.rdrand" => Some(&[6, 120]),
-        "hw.optional.avx1_0"
-        | "hw.optional.avx2_0"
-        | "hw.optional.avx512f"
-        | "hw.optional.bmi1"
-        | "hw.optional.bmi2" => Some(&[6, 121]),
+        "hw.optional.avx1_0" => Some(&[6, 127]),
+        "hw.optional.avx2_0" => Some(&[6, 128]),
+        "hw.optional.fma" => Some(&[6, 129]),
+        "hw.optional.f16c" => Some(&[6, 130]),
+        "hw.optional.bmi1" => Some(&[6, 131]),
+        "hw.optional.bmi2" => Some(&[6, 109]),
+        "hw.optional.erms" => Some(&[6, 132]),
+        "hw.optional.avx512f" => Some(&[6, 121]),
         "hw.cpusubfamily" => Some(&[6, 122]),
         "hw.cputhreadtype" => Some(&[6, 123]),
         "hw.cacheconfig" => Some(&[6, 124]),
@@ -298,6 +301,16 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         "kern.rxnu_sched_dump" => Some(&[1, 287]),
         "kern.rxnu_sched_exit_summary" => Some(&[1, 288]),
         "kern.imgsrcinfo" => Some(&[1, 289]),
+        "kern.rxnu_trace_pid" => Some(&[1, 290]),
+        "kern.rxnu_trace_dump" => Some(&[1, 291]),
+        "kern.rxnu_trace_flags" => Some(&[1, 292]),
+        "kern.rxnu_trace_comm" => Some(&[1, 293]),
+        "kern.rxnu_boot_audit" => Some(&[1, 361]),
+        "kern.rxnu_boot_audit_summary" => Some(&[1, 362]),
+        "kern.rxnu_boot_audit_execs" => Some(&[1, 363]),
+        "kern.rxnu_boot_audit_files" => Some(&[1, 364]),
+        "kern.rxnu_boot_audit_dsc_map" => Some(&[1, 365]),
+        "kern.rxnu_boot_audit_dsc_ranges" => Some(&[1, 366]),
         "kern.wq_nthreads_max" => Some(&[1, 300]),
         "kern.wq_constrained_threads" => Some(&[1, 301]),
         "kern.maxthreadgroups" => Some(&[1, 302]),

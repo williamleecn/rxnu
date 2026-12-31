@@ -100,6 +100,8 @@ impl XnuSyscallRouter {
                         if tid != main_tid {
                             let m = sigs.blocked_mask_for_thread(main_tid);
                             sigs.set_blocked_mask_for_thread(main_tid, true, m);
+                            proc.nonmain_sigmask_epoch
+                                .fetch_add(1, core::sync::atomic::Ordering::Release);
                         }
                         sigs.set_blocked_mask_for_thread(tid, tid == main_tid, next);
                     }

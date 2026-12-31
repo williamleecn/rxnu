@@ -163,19 +163,19 @@ impl IokitMigServer {
 
     pub(super) fn srv_3218_mach_port_get_attributes(
         &self,
+        target: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
         let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
         r.skip_ndr()?;
-        let _name = r.read_u32()?;
-        let _flavor = r.read_u32()?;
+        let name = PortName(r.read_u32()?);
+        let flavor = r.read_u32()? as i32;
         let cnt = (r.read_u32()? as usize).min(17);
-        let mut words = alloc::vec![0u32; cnt];
-        if !words.is_empty() {
-            words[0] = 5; // qlimit = MACH_PORT_QLIMIT_DEFAULT
+        match target.ipc.lock().get_port_attributes(name, flavor, cnt) {
+            Ok(words) => Ok(Self::encode_simple_word_array_reply(req_hdr, &words)),
+            Err(kr) => Ok(encode_mig_error_reply(req_hdr, kr)),
         }
-        Ok(Self::encode_simple_word_array_reply(req_hdr, &words))
     }
 
     pub(super) fn srv_3405_task_info(

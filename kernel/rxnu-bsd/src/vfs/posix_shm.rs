@@ -273,6 +273,95 @@ impl PosixShmObject {
         }
         Ok(src.len())
     }
+
+    /// Writes `src` at `offset` into already-backed pages only without allocating frames.
+    /// Safe to invoke while holding an `IrqSpinLock` (e.g., `FdTable::pwrite` coherency with
+    /// active `MAP_SHARED` regular-file mappings).
+    pub fn write_existing_bytes_at(&self, offset: usize, src: &[u8], use_hw: bool) {
+        if src.is_empty() {
+            return;
+        }
+        let backed_bytes = if use_hw {
+            self.hw_frames.lock().len().saturating_mul(PAGE_SIZE)
+        } else {
+            self.sim_pages.lock().len().saturating_mul(PAGE_SIZE)
+        };
+        if offset >= backed_bytes {
+            return;
+        }
+        let take = (backed_bytes - offset).min(src.len());
+        let mut done = 0usize;
+        while done < take {
+            let pos = offset + done;
+            let pidx = pos / PAGE_SIZE;
+            let poff = pos % PAGE_SIZE;
+            let chunk = (take - done).min(PAGE_SIZE - poff);
+            if use_hw {
+                let frame_opt = self.hw_frames.lock().get(pidx).cloned();
+                if let Some(frame) = frame_opt {
+                    let _ = rxnu_hal::mm::KERNEL_PMAP.copy_to_mapped_vaddr(
+                        rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE
+                            + frame.phys_addr()
+                            + (poff as u64),
+                        &src[done..done + chunk],
+                    );
+                }
+            } else {
+                let pg_opt = self.sim_pages.lock().get(pidx).cloned();
+                if let Some(pg) = pg_opt {
+                    pg.lock()[poff..poff + chunk].copy_from_slice(&src[done..done + chunk]);
+                }
+            }
+            done += chunk;
+        }
+        let new_end = offset.saturating_add(take);
+        let cur = self.size_bytes() as usize;
+        if new_end > cur {
+            self.size_bytes.store(new_end as u64, Ordering::Release);
+        }
+    }
+
+    /// Zeroes already-backed bytes from `new_len` up to the previous logical size without
+    /// allocating or dropping frames (safe under `IrqSpinLock`, e.g. `FdTable::ftruncate`).
+    pub fn zero_existing_tail_from(&self, new_len: usize, use_hw: bool) {
+        let cur_sz = self.size_bytes() as usize;
+        if new_len >= cur_sz {
+            return;
+        }
+        let backed_bytes = if use_hw {
+            self.hw_frames.lock().len().saturating_mul(PAGE_SIZE)
+        } else {
+            self.sim_pages.lock().len().saturating_mul(PAGE_SIZE)
+        };
+        let end = cur_sz.min(backed_bytes);
+        if new_len < end {
+            let zeros = [0u8; PAGE_SIZE];
+            let mut pos = new_len;
+            while pos < end {
+                let pidx = pos / PAGE_SIZE;
+                let poff = pos % PAGE_SIZE;
+                let chunk = (end - pos).min(PAGE_SIZE - poff);
+                if use_hw {
+                    let frame_opt = self.hw_frames.lock().get(pidx).cloned();
+                    if let Some(frame) = frame_opt {
+                        let _ = rxnu_hal::mm::KERNEL_PMAP.copy_to_mapped_vaddr(
+                            rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE
+                                + frame.phys_addr()
+                                + (poff as u64),
+                            &zeros[..chunk],
+                        );
+                    }
+                } else {
+                    let pg_opt = self.sim_pages.lock().get(pidx).cloned();
+                    if let Some(pg) = pg_opt {
+                        pg.lock()[poff..poff + chunk].fill(0);
+                    }
+                }
+                pos += chunk;
+            }
+        }
+        self.size_bytes.store(new_len as u64, Ordering::Release);
+    }
 }
 
 pub fn normalize_posix_shm_name(raw: &str) -> BsdResult<String> {

@@ -19,6 +19,7 @@ mod kern_introspect_p73;
 mod kern_introspect_p74;
 mod net_hw_io;
 
+pub(crate) use self::darwin_ident::darwin_var_folder_owner_uid;
 pub(super) use self::darwin_ident::{
     encode_darwin_stat64_info, map_sysctl_name_to_mib, resolve_dirfd_path,
 };
@@ -70,6 +71,15 @@ pub(super) fn apply_sysctl_write_if_any(
         }
         return;
     }
+    if (mib[0], mib[1]) == (1, 293) && proc.euid.load(Ordering::Acquire) == 0 {
+        let take = newlen.min(256);
+        if let Ok(raw) = proc.task.vm.lock().read_user_bytes(newp, take) {
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let pat = core::str::from_utf8(&raw[..end]).unwrap_or("").trim();
+            crate::sched::rxnu_trace::set_trace_comm(pat);
+        }
+        return;
+    }
     if (mib[0], mib[1]) == (6, 114) {
         let take = newlen.min(1024);
         if let Ok(mut raw) = proc.task.vm.lock().read_user_bytes(newp, take) {
@@ -101,6 +111,15 @@ pub(super) fn apply_sysctl_write_if_any(
         (1, 105) if proc.pid == 1 => SYSCTL_SINGLE_USER_MODE.store(val, Ordering::Release),
         (1, 109) if proc.pid == 1 => SYSCTL_MINIMAL_BOOT.store(val, Ordering::Release),
         (1, 110) if proc.pid == 1 => SYSCTL_INITPROC_SPAWNED.store(val, Ordering::Release),
+        (1, 290) if proc.euid.load(Ordering::Acquire) == 0 => {
+            crate::sched::rxnu_trace::set_trace_pid(val);
+        }
+        (1, 292) if proc.euid.load(Ordering::Acquire) == 0 => {
+            crate::sched::rxnu_trace::set_trace_flags(val as u32);
+        }
+        (1, 361) if proc.euid.load(Ordering::Acquire) == 0 => {
+            crate::sched::boot_audit::control_from_sysctl(val);
+        }
         (1, 299) if proc.pid == 1 && val != 0 => proc.vfs.os_reason.mark_launchd_fast_logout(),
         (1, 143) if val == 1 => {
             let _ = rxnu_hal::sync::run_kernel_lock_selftest();
@@ -319,6 +338,24 @@ pub(super) fn evaluate_sysctl_mib(
                 .unwrap_or(Err(Errno::Enoent))
         }
         (1, 289) => Ok((Vec::new(), false)),
+        (1, 290) => Ok((
+            crate::sched::rxnu_trace::get_trace_pid().to_le_bytes().to_vec(),
+            true,
+        )),
+        (1, 291) => {
+            let mut b = crate::sched::rxnu_trace::format_trace_dump().into_bytes();
+            b.push(0);
+            Ok((b, false))
+        }
+        (1, 292) => Ok((
+            crate::sched::rxnu_trace::get_trace_flags().to_le_bytes().to_vec(),
+            true,
+        )),
+        (1, 293) => {
+            let mut b = crate::sched::rxnu_trace::get_trace_comm().into_bytes();
+            b.push(0);
+            Ok((b, false))
+        }
         (1, 295) => {
             if let Some(&target_pid) = mib.get(2) {
                 if target_pid < 0 {
@@ -345,6 +382,37 @@ pub(super) fn evaluate_sysctl_mib(
         (1, leaf @ 343..=348) => kern_introspect_p72::try_evaluate_kern_p72(proc, leaf),
         (1, leaf @ 349..=354) => kern_introspect_p73::try_evaluate_kern_p73(proc, leaf),
         (1, leaf @ 355..=360) => kern_introspect_p74::try_evaluate_kern_p74(proc, leaf),
+        (1, 361) => Ok((
+            crate::sched::boot_audit::get_enabled_i32()
+                .to_le_bytes()
+                .to_vec(),
+            true,
+        )),
+        (1, 362) => {
+            let mut b = crate::sched::boot_audit::format_summary().into_bytes();
+            b.push(0);
+            Ok((b, false))
+        }
+        (1, 363) => {
+            let mut b = crate::sched::boot_audit::format_execs().into_bytes();
+            b.push(0);
+            Ok((b, false))
+        }
+        (1, 364) => {
+            let mut b = crate::sched::boot_audit::format_files().into_bytes();
+            b.push(0);
+            Ok((b, false))
+        }
+        (1, 365) => {
+            let mut b = crate::sched::boot_audit::format_dsc_map().into_bytes();
+            b.push(0);
+            Ok((b, false))
+        }
+        (1, 366) => {
+            let mut b = crate::sched::boot_audit::format_dsc_ranges().into_bytes();
+            b.push(0);
+            Ok((b, false))
+        }
         (3, 0) if mib == [3, 0, 5] => Ok((proc.vfs.encode_vfsidlist_bytes(), false)),
         _ => net_hw_io::evaluate_non_kern_sysctl_mib(proc, mib, is_native),
     }

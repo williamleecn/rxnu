@@ -131,12 +131,12 @@ impl IokitMigServer {
             MIG_CLOCK_GET_TIME => self.srv_1000_clock_get_time(req_hdr),
             MIG_CLOCK_GET_ATTRIBUTES => self.srv_1001_clock_get_attributes(req_hdr),
 
-            MIG_TASK_THREADS => {
-                let th_port = IpcPort::new_kobject(KernelObject::Thread {
-                    tid: ((target.pid as u64) << 16) | 1,
-                    pid: target.pid,
-                });
-                Self::encode_ool_ports_reply(caller, req_hdr, &[Some(th_port)])
+            MIG_TASK_THREADS => self.srv_3402_task_threads(&target, caller, req_hdr),
+            MIG_THREAD_CREATE => {
+                self.srv_3411_3412_thread_create(&target, caller, req_hdr, body, false)
+            }
+            MIG_THREAD_CREATE_RUNNING => {
+                self.srv_3411_3412_thread_create(&target, caller, req_hdr, body, true)
             }
             3403 => self.srv_3403_mach_ports_register(&target, caller, req_hdr, body),
             3404 => self.srv_3404_mach_ports_lookup(&target, caller, req_hdr),
@@ -149,6 +149,7 @@ impl IokitMigServer {
             3408 => {
                 task_suspend_mig::mark_all_tokens_resumed_for_pid(target.pid);
                 target.set_suspended(false);
+                crate::thread_debug_hooks::notify_remote_thread_resume(target.pid, 0);
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
             3436 => Ok(self.srv_3436_task_suspend2(&target, caller, req_hdr)),
@@ -260,7 +261,10 @@ impl IokitMigServer {
             MIG_THREAD_GET_STATE | MIG_THREAD_INFO => {
                 self.srv_target_thread_info_or_state(caller, req_hdr, body)
             }
-            3604 => self.srv_3604_thread_set_state(caller, req_hdr, body),
+            MIG_THREAD_SET_STATE => self.srv_3604_thread_set_state(caller, req_hdr, body),
+            MIG_THREAD_CONVERT_THREAD_STATE => {
+                self.srv_3628_thread_convert_thread_state(req_hdr, body)
+            }
             MIG_THREAD_POLICY_GET => self.srv_3618_thread_policy_get(caller, req_hdr, body),
             MIG_THREAD_POLICY => self.srv_3616_thread_policy(caller, req_hdr, body),
             MIG_THREAD_POLICY_SET => self.srv_3617_thread_policy_set(caller, req_hdr, body),
@@ -277,6 +281,7 @@ impl IokitMigServer {
             MIG_MACH_VM_DEALLOCATE => self.srv_4801_mach_vm_deallocate(&target, req_hdr, body),
             MIG_MACH_VM_PROTECT => self.srv_4802_mach_vm_protect(&target, req_hdr, body),
             4804 => self.srv_4804_mach_vm_read(&target, caller, req_hdr, body),
+            MIG_MACH_VM_WRITE => self.srv_4806_mach_vm_write(&target, caller, req_hdr, body),
             4807 => self.srv_4807_mach_vm_copy(&target, req_hdr, body),
             4808 => self.srv_4808_mach_vm_read_overwrite(&target, caller, req_hdr, body),
             4803 | 4809 | 4810 | 4812 => Ok(encode_mig_error_reply(req_hdr, KernReturn::Success)),
@@ -291,6 +296,7 @@ impl IokitMigServer {
                 self.srv_4817_mach_make_memory_entry(&target, caller, req_hdr, body)
             }
             MIG_MACH_VM_PURGABLE_CONTROL => Ok(Self::encode_single_u32_reply(req_hdr, 0)),
+            MIG_MACH_VM_PAGE_INFO => self.srv_4819_mach_vm_page_info(&target, req_hdr, body),
             4820 => self.srv_4820_mach_vm_page_range_query(&target, caller, req_hdr, body),
             4822..=4829 => Err(KernReturn::NotSupported),
             3800 | 3824 => self.srv_4816_mach_vm_region(&target, req_hdr, body),

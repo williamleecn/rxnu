@@ -205,6 +205,16 @@ impl NativeApfsVolume {
         self.cache.set_capacity(capacity);
     }
 
+    /// Enable contiguous metadata readahead on cold B-Tree misses (e.g. `8` blocks = `32 KiB`).
+    pub fn set_readahead_blocks(&mut self, blocks: usize) {
+        self.cache.set_readahead_blocks(blocks);
+    }
+
+    #[inline]
+    pub fn readahead_prefetched_blocks(&self) -> u64 {
+        self.cache.readahead_prefetched_blocks()
+    }
+
     /// Invalidates all derived read/metadata/decompression caches after a CoW tree mutation.
     pub fn invalidate_read_caches(&mut self) {
         self.decmpfs_cache.clear();

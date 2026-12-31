@@ -87,7 +87,7 @@ pub fn provision_dynamic_ramdisk_in_vfs(
     );
 
     {
-        let mut g = vfs.files.lock();
+        let mut g = vfs.files.write();
         RamFs::ensure_parent_dirs_pub(&mut g, &blk_path);
         g.insert(blk_path, VfsEntry::DiskDevice(Arc::clone(&blk_dev)));
         g.insert(raw_path, VfsEntry::DiskDevice(raw_dev));
@@ -108,7 +108,7 @@ pub fn eject_dynamic_ramdisk_in_vfs(vfs: &RamFs, unit: u32) -> Result<(), Errno>
     }
     let blk_path = format!("/dev/disk{}", unit);
     let raw_path = format!("/dev/rdisk{}", unit);
-    let mut g = vfs.files.lock();
+    let mut g = vfs.files.write();
     g.remove(&blk_path);
     g.remove(&raw_path);
     Ok(())

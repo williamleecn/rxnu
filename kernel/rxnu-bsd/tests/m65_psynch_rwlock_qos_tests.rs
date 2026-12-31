@@ -229,6 +229,34 @@ fn test_m65_psynch_mutex_turnstile_priority_inheritance_cv_priority_wake_and_psh
     assert_eq!(cv_ret2, KWQ_CV_WOKE_THREAD);
     assert_eq!(cv_w2, vec![t_util]);
 
+    // 3b. Sequence-aware `psynch_cvbroad` with an in-flight waiter (`__cxa_guard_acquire` race):
+    // T1 (`l_seq=0x100`) is already parked; T2 (`l_seq=0x200`) unlocked in userspace and has not
+    // entered `SYS_PSYNCH_CVWAIT` yet when `cvbroad(cvlsgen=0x200, cvudgen=0x200)` fires (`diff=2`).
+    // Broadcast wakes T1 and records 1 remaining broadcast wakeup up to `0x200`; T2 wakes immediately
+    // while a post-broadcast waiter T3 (`l_seq=0x300`) still blocks cleanly.
+    let cv_seq_key = 0x5000_0000_0065_9900u64;
+    assert!(!rxnu_bsd::psynch::global_psynch_cv_wait_seq(
+        cv_seq_key, t_util, 0x0100, false
+    ));
+    let (b_ret, b_woken) = rxnu_bsd::psynch::global_psynch_cv_wake_seq(
+        cv_seq_key,
+        true,
+        None,
+        0x0000_0000_0000_0200,
+        0x0000_0000_0000_0200,
+        false,
+        |_| true,
+        thread_effective_priority,
+    );
+    assert_eq!(b_ret, KWQ_CV_WOKE_THREAD);
+    assert_eq!(b_woken, vec![t_util]);
+    assert!(rxnu_bsd::psynch::global_psynch_cv_wait_seq(
+        cv_seq_key, t_ui, 0x0200, false
+    ));
+    assert!(!rxnu_bsd::psynch::global_psynch_cv_wait_seq(
+        cv_seq_key, t_ui, 0x0300, false
+    ));
+
     // 4. Cross-process `PTHREAD_PROCESS_SHARED` (`0x10`) SysV SHM physical-key identity & `sysctl kern.psynch_summary` (`[1, 146]`)!
     let vfs = RamFs::new(true);
     let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
@@ -296,4 +324,166 @@ fn test_m65_psynch_mutex_turnstile_priority_inheritance_cv_priority_wake_and_psh
     assert!(summary.contains("mtx_pi_boosts=2"), "summary={}", summary);
     assert!(summary.contains("prio_wakes="), "summary={}", summary);
     assert!(summary.contains("pshared_ops="), "summary={}", summary);
+}
+
+#[test]
+fn test_m65_psynch_rwlock_seq_darwin_libpthread_protocol_increments_and_fastpath_eviction() {
+    reset_global_psynch_for_tests();
+    let key = PSYNCH_KEY_PRIVATE_TAG | (142u64 << 48) | 0x0000_6000_0100;
+    let r1 = 70_001u64;
+    let r2 = 70_002u64;
+    let w1 = 70_003u64;
+
+    // 1. Writer holds lock on userspace fast path (L=0x102, S=0x100, U=0x000):
+    //    Reader 1 & Reader 2 contend -> MUST block (even though kernel never saw writer's acquire!).
+    assert!(matches!(
+        global_psynch_rw_rdlock_seq(key, 0x0203, 0x0000, 0x0100, r1, false, |_| true),
+        RwLockDecision::Block { .. }
+    ));
+    assert!(matches!(
+        global_psynch_rw_rdlock_seq(key, 0x0303, 0x0000, 0x0100, r2, false, |_| true),
+        RwLockDecision::Block { .. }
+    ));
+
+    // 2. Writer unlocks via `__psynch_rw_unlock(L=0x301, U=0x100, S=0x102)`:
+    //    Leader reader gets full `2 * 0x100` (`MBIT=0`, atomically advances `S` by `0x200`
+    //    and clears `S & 0x02`); follower gets `0 | MBIT | KBIT` so neither can clear `S & 0x02`
+    //    early or trigger a premature `new_U == S` unlock regardless of wake order!
+    let u = global_psynch_rw_unlock_seq(
+        key,
+        0x0301,
+        0x0100,
+        0x0102,
+        w1,
+        false,
+        |_| true,
+        thread_effective_priority,
+    );
+    assert_eq!(u.woken_threads.len(), 2);
+    assert_eq!(u.woken_threads[0].1 & PTHRW_COUNT_MASK, 2 * PTHRW_INC);
+    assert_eq!(u.woken_threads[0].1 & PTH_RWL_MBIT, 0);
+    assert_eq!(u.woken_threads[1].1 & PTHRW_COUNT_MASK, 0);
+    assert_ne!(u.woken_threads[1].1 & PTH_RWL_MBIT, 0);
+
+    // 2b. Simulate Darwin `_pthread_rwlock_lock_wait` CAS when an overlapping slow reader `r3`
+    //     fast-grants while `S & 0x02` is still set (Finder's exact `0x0e05/0x0b00/0x0c00` race!):
+    let apply_lock_wait_s = |old_s: u32, ret: u32| -> u32 {
+        let mbit = ret & PTH_RWL_MBIT;
+        if ((old_s & 0x02) | mbit) == 0 {
+            old_s
+        } else {
+            let mask = if mbit == 0 { 0xFFFF_FF00 } else { 0xFFFF_FFFB };
+            old_s.wrapping_add(ret & PTHRW_COUNT_MASK) & mask
+        }
+    };
+    let r3 = 70_004u64;
+    let dec_r3 = global_psynch_rw_rdlock_seq(key, 0x0401, 0x0100, 0x0102, r3, false, |_| true);
+    let r3_bits = match dec_r3 {
+        RwLockDecision::GrantedImmediate(b) => b,
+        other => panic!("expected fast-grant for overlapping reader r3, got {:?}", other),
+    };
+    assert_ne!(r3_bits & PTH_RWL_MBIT, 0, "non-prepost fast-grant MUST carry MBIT");
+    // Worst-case interleaving: follower r2 -> overlapping r3 -> leader r1!
+    let mut s_word = 0x0102u32;
+    s_word = apply_lock_wait_s(s_word, u.woken_threads[1].1); // follower: S stays 0x0102
+    assert_eq!(s_word, 0x0102);
+    s_word = apply_lock_wait_s(s_word, r3_bits); // r3: S -> 0x0202 (keeps 0x02!)
+    assert_eq!(s_word, 0x0202);
+    // Premature unlock by r3 at u=0x0200 while r1/r2 still active (`holder_s_seq == 0x0400`):
+    // MUST NOT wake a waiting writer `w1`!
+    assert!(matches!(
+        global_psynch_rw_wrlock_seq(key, 0x0505, 0x0200, 0x0202, w1, false, |_| true),
+        RwLockDecision::Block { .. }
+    ));
+    let u_premature = global_psynch_rw_unlock_seq(
+        key,
+        0x0505,
+        0x0200,
+        0x0202,
+        r3,
+        false,
+        |wtid| wtid == w1,
+        thread_effective_priority,
+    );
+    assert!(u_premature.woken_threads.is_empty(), "premature unlock must not wake writer");
+    // Now leader r1 runs its CAS: S jumps 0x0202 -> 0x0400 (clears 0x02)!
+    s_word = apply_lock_wait_s(s_word, u.woken_threads[0].1);
+    assert_eq!(s_word, 0x0400);
+    // Final reader unlocks at u=0x0400 == holder_s_seq -> wakes writer w1!
+    let u_final = global_psynch_rw_unlock_seq(
+        key,
+        0x0505,
+        0x0400,
+        0x0402,
+        r1,
+        false,
+        |wtid| wtid == w1,
+        thread_effective_priority,
+    );
+    assert_eq!(u_final.woken_threads.len(), 1);
+    assert_eq!(u_final.woken_threads[0].0, w1);
+    assert_eq!(u_final.woken_threads[0].1 & PTHRW_COUNT_MASK, PTHRW_INC);
+    assert_eq!(u_final.woken_threads[0].1 & PTH_RWL_MBIT, 0);
+
+    // 3. Writer w1 unlocks on pure userspace fast path (`U` advances to `0x500` without syscall!).
+    //    Next writer arriving at `L=0x605, U=0x500, S=0x500` MUST evict stale `active_writer`
+    //    and grant immediately with increment `0x100 | EBIT | MBIT`!
+    let w2 = 70_005u64;
+    let dec_w = global_psynch_rw_wrlock_seq(key, 0x0605, 0x0500, 0x0500, w2, false, |_| true);
+    assert!(
+        matches!(dec_w, RwLockDecision::GrantedImmediate(bits) if (bits & PTHRW_COUNT_MASK) == PTHRW_INC && (bits & PTH_RWL_EBIT) != 0 && (bits & PTH_RWL_MBIT) != 0),
+        "expected immediate writer grant with +0x100|EBIT|MBIT after fast-path unlock eviction, got {:?}",
+        dec_w
+    );
+
+    // 4. Early-unlock prepost race: Writer unlocks via kernel (`U=0x600, L=0x701, S=0x602`)
+    //    BEFORE contending Reader 1 enters `__psynch_rw_rdlock(L=0x703, U=0x500, S=0x600)`!
+    let u_early = global_psynch_rw_unlock_seq(
+        key,
+        0x0701,
+        0x0600,
+        0x0602,
+        w2,
+        false,
+        |_| true,
+        thread_effective_priority,
+    );
+    assert!(u_early.woken_threads.is_empty());
+    let dec_r = global_psynch_rw_rdlock_seq(key, 0x0703, 0x0500, 0x0600, r1, false, |_| true);
+    assert!(
+        matches!(dec_r, RwLockDecision::GrantedImmediate(bits) if (bits & PTHRW_COUNT_MASK) == PTHRW_INC && (bits & PTH_RWL_MBIT) == 0),
+        "expected immediate prepost reader grant clearing S&0x02, got {:?}",
+        dec_r
+    );
+}
+
+#[test]
+fn test_m65_psynch_cv_clear_prepost_preserves_waiters_and_subtracts_only_prepocnt() {
+    reset_global_psynch_for_tests();
+    let cv_key = PSYNCH_KEY_PRIVATE_TAG | (239u64 << 48) | 0x0002_6e01_5a98;
+    let t_waiter = 0x00ef_0001u64;
+
+    // 1. Two signals prepost before waiter arrives; clearing 1 stale prepost (`prepocnt = 0x100`)
+    //    must leave 1 prepost intact so the next waiter wakes immediately.
+    let _ = global_psynch_cv_wake(cv_key, false, None, false, |_| true, thread_effective_priority);
+    let _ = global_psynch_cv_wake(cv_key, false, None, false, |_| true, thread_effective_priority);
+    assert_eq!(global_psynch_cv_clear_prepost_seq(cv_key, 0x0100, 0x0100, false), 0);
+    assert!(
+        global_psynch_cv_wait_seq(cv_key, t_waiter, 0x0200, false),
+        "remaining prepost must survive clearing 1 stale prepost"
+    );
+
+    // 2. Waiter parks on cv_key; a concurrent `psynch_cvclrprepost` MUST NOT drop parked waiters!
+    assert!(!global_psynch_cv_wait_seq(cv_key, t_waiter, 0x0300, false));
+    assert_eq!(global_psynch_cv_clear_prepost_seq(cv_key, 0, 0, false), 0);
+    let (ret, woken) = global_psynch_cv_wake(
+        cv_key,
+        false,
+        None,
+        false,
+        |wtid| wtid == t_waiter,
+        thread_effective_priority,
+    );
+    assert_eq!(ret, KWQ_CV_WOKE_THREAD);
+    assert_eq!(woken, vec![t_waiter], "parked waiter must still be woken after cvclrprepost");
 }

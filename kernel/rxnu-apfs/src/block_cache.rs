@@ -28,12 +28,14 @@ pub struct StreamingBlockCache {
     partition_start_lba: u64,
     block_size: usize,
     capacity: usize,
+    readahead_blocks: usize,
     tick: u64,
     entries: BTreeMap<u64, CachedBlock>,
     lru: BTreeMap<u64, u64>,
     hits: u64,
     misses: u64,
     writes: u64,
+    readahead_prefetched: u64,
 }
 
 impl StreamingBlockCache {
@@ -53,12 +55,14 @@ impl StreamingBlockCache {
                 block_size
             },
             capacity: capacity.max(16),
+            readahead_blocks: 1,
             tick: 0,
             entries: BTreeMap::new(),
             lru: BTreeMap::new(),
             hits: 0,
             misses: 0,
             writes: 0,
+            readahead_prefetched: 0,
         }
     }
 
@@ -94,6 +98,23 @@ impl StreamingBlockCache {
                 break;
             }
         }
+    }
+
+    /// Configure contiguous metadata readahead depth on cold cache misses (`1` = disabled,
+    /// `8` = `32 KiB` single-command prefetch; clamped to `1..=16`).
+    #[inline]
+    pub fn set_readahead_blocks(&mut self, blocks: usize) {
+        self.readahead_blocks = blocks.clamp(1, 16);
+    }
+
+    #[inline]
+    pub fn readahead_blocks(&self) -> usize {
+        self.readahead_blocks
+    }
+
+    #[inline]
+    pub fn readahead_prefetched_blocks(&self) -> u64 {
+        self.readahead_prefetched
     }
 
     #[inline]
@@ -156,8 +177,8 @@ impl StreamingBlockCache {
     /// Avoids `4 KiB` heap copies and allows callers to skip repeated Fletcher-64 verification
     /// once `mark_verified(pbn)` has recorded a valid checksum for the resident block.
     pub fn read_block_arc(&mut self, pbn: u64) -> Result<(Arc<[u8]>, bool), ApfsError> {
-        let now = self.next_stamp();
         if let Some(old_stamp) = self.entries.get(&pbn).map(|e| e.stamp) {
+            let now = self.next_stamp();
             self.hits += 1;
             self.lru.remove(&old_stamp);
             self.lru.insert(now, pbn);
@@ -168,11 +189,79 @@ impl StreamingBlockCache {
 
         self.misses += 1;
         let lba = self.pbn_to_lba(pbn)?;
+
+        // Optional contiguous metadata readahead: fetch `2..=readahead_blocks` adjacent uncached
+        // blocks in ONE storage command (`<= 64 KiB` scatter-gather DMA) and populate the LRU
+        // without clobbering any already-resident (potentially Fletcher-64 verified) blocks.
+        let ra_limit = self.readahead_blocks.min(self.capacity / 2);
+        if ra_limit > 1 {
+            let sectors_per_blk = ((self.block_size / 512) as u64).max(1);
+            let total_sectors = self.device.total_sectors();
+            let max_by_dev = if total_sectors > lba {
+                ((total_sectors - lba) / sectors_per_blk) as usize
+            } else {
+                1
+            };
+            let max_want = ra_limit.min(max_by_dev);
+            let mut want = 1usize;
+            while want < max_want {
+                let next_pbn = match pbn.checked_add(want as u64) {
+                    Some(v) => v,
+                    None => break,
+                };
+                if self.entries.contains_key(&next_pbn) {
+                    break;
+                }
+                want += 1;
+            }
+            if want > 1 {
+                let bs = self.block_size;
+                let mut batch = vec![0u8; want * bs];
+                if self.device.read_sectors(lba, &mut batch).is_ok() {
+                    // Insert speculative tail blocks first with older stamps so the requested
+                    // block `pbn` receives the freshest LRU stamp and can never be evicted by
+                    // its own readahead window.
+                    for k in 1..want {
+                        let tail_pbn = pbn + k as u64;
+                        let off = k * bs;
+                        let tail_arc: Arc<[u8]> = Arc::from(&batch[off..off + bs]);
+                        self.evict_if_full();
+                        let tail_stamp = self.next_stamp();
+                        self.lru.insert(tail_stamp, tail_pbn);
+                        self.entries.insert(
+                            tail_pbn,
+                            CachedBlock {
+                                stamp: tail_stamp,
+                                verified: false,
+                                data: tail_arc,
+                            },
+                        );
+                    }
+                    self.readahead_prefetched += (want - 1) as u64;
+
+                    let req_arc: Arc<[u8]> = Arc::from(&batch[0..bs]);
+                    self.evict_if_full();
+                    let req_stamp = self.next_stamp();
+                    self.lru.insert(req_stamp, pbn);
+                    self.entries.insert(
+                        pbn,
+                        CachedBlock {
+                            stamp: req_stamp,
+                            verified: false,
+                            data: Arc::clone(&req_arc),
+                        },
+                    );
+                    return Ok((req_arc, false));
+                }
+            }
+        }
+
         let mut buf = vec![0u8; self.block_size];
         self.device
             .read_sectors(lba, &mut buf)
             .map_err(|_| ApfsError::IoError)?;
         self.evict_if_full();
+        let now = self.next_stamp();
         let arc_data: Arc<[u8]> = Arc::from(buf);
         self.lru.insert(now, pbn);
         self.entries.insert(

@@ -2,11 +2,35 @@
 
 use super::*;
 
+/// Allocates a single physical 4 KiB frame, first reclaiming idle unmapped file-cache frames
+/// (`Arc::strong_count == 1`, immediately returning physical frames without breaking cross-process
+/// `dyld_shared_cache` sharing) and falling back to trimming 25% of `GLOBAL_FILE_PAGE_CACHE` on OOM.
+pub(crate) fn alloc_frame_with_reclaim() -> Result<PhysFrame, KernReturn> {
+    if let Ok(frame) = alloc_frame() {
+        return Ok(frame);
+    }
+    if reclaim_idle_page_cache_frames(2048) > 0 {
+        if let Ok(frame) = alloc_frame() {
+            return Ok(frame);
+        }
+    }
+    let (cached, _, _) = global_page_cache_stats();
+    if cached > 0 {
+        let drop_cnt = (cached / 4).max(256);
+        let target = cached.saturating_sub(drop_cnt);
+        let _ = trim_global_page_cache_to(target);
+        if let Ok(frame) = alloc_frame() {
+            return Ok(frame);
+        }
+    }
+    Err(KernReturn::ResourceShortage)
+}
+
 pub(crate) fn alloc_populated_phys_frame(init_bytes: &[u8]) -> Result<PhysFrame, KernReturn> {
     if init_bytes.len() > PAGE_SIZE {
         return Err(KernReturn::InvalidArgument);
     }
-    let frame = alloc_frame().map_err(|_| KernReturn::ResourceShortage)?;
+    let frame = alloc_frame_with_reclaim()?;
     let pa = frame.phys_addr();
     if !init_bytes.is_empty()
         && rxnu_hal::mm::copy_to_phys(pa, init_bytes).is_err()

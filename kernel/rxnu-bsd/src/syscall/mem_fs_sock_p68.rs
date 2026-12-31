@@ -143,7 +143,12 @@ pub fn handle_sys_mprotect_p68(proc: &BsdProcess, frame: &SyscallFrame) -> BsdRe
     proc.task
         .vm
         .lock()
-        .mprotect_region_raw(start, (end - start) as usize, prot)
+        .mprotect_region_raw_allow_rwx(
+            start,
+            (end - start) as usize,
+            prot,
+            proc.task.is_single_user_null_bootstrap(),
+        )
         .map_err(Errno::from_kern_return)?;
     Ok(0)
 }

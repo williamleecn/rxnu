@@ -120,6 +120,108 @@ impl IokitMigServer {
                 }
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
+            // `mach_port_peek` (`MIG 3209`, `osfmk/ipc/mach_port.c:966`)
+            MIG_MACH_PORT_PEEK => {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                if r.skip_ndr().is_err() {
+                    return Some(Ok(encode_mig_error_reply(
+                        req_hdr,
+                        KernReturn::MigBadArguments,
+                    )));
+                }
+                let (Ok(raw_p), Ok(trailer_type), Ok(req_seqno), Ok(in_trailer_cnt)) =
+                    (r.read_u32(), r.read_u32(), r.read_u32(), r.read_u32())
+                else {
+                    return Some(Ok(encode_mig_error_reply(
+                        req_hdr,
+                        KernReturn::MigBadArguments,
+                    )));
+                };
+                let name = PortName(raw_p);
+                if name.raw() == 0 || name == PortName::DEAD {
+                    return Some(Ok(encode_mig_error_reply(
+                        req_hdr,
+                        KernReturn::InvalidRight,
+                    )));
+                }
+                let elems = (trailer_type >> 24) & 0xF;
+                let req_trailer_size =
+                    rxnu_mach::kmsg::rcv_trailer_len_for_options(trailer_type as u64) as u32;
+                let max_cnt = in_trailer_cnt.min(68);
+                if elems > 3 || req_trailer_size > max_cnt {
+                    return Some(Ok(encode_mig_error_reply(
+                        req_hdr,
+                        KernReturn::InvalidValue,
+                    )));
+                }
+                let port = match target.ipc.lock().lookup_receive_only(name) {
+                    Ok(p) => p,
+                    Err(kr) => return Some(Ok(encode_mig_error_reply(req_hdr, kr))),
+                };
+                let Some((out_seqno, msg_size, msg_id, sender_audit)) =
+                    port.peek_message(req_seqno)
+                else {
+                    return Some(Ok(encode_mig_error_reply(req_hdr, KernReturn::Failure)));
+                };
+                let tlen = req_trailer_size as usize;
+                let mut trailer = [0u8; 52];
+                trailer[4..8].copy_from_slice(&req_trailer_size.to_le_bytes());
+                if tlen >= 12 {
+                    trailer[8..12].copy_from_slice(&out_seqno.to_le_bytes());
+                }
+                if tlen >= 20 {
+                    trailer[12..16].copy_from_slice(&sender_audit.vals[1].to_le_bytes());
+                    trailer[16..20].copy_from_slice(&sender_audit.vals[2].to_le_bytes());
+                }
+                if tlen >= 52 {
+                    trailer[20..52].copy_from_slice(&sender_audit.to_le_bytes());
+                }
+                let mut out = Vec::with_capacity(52 + tlen);
+                MachMsgHeaderWire {
+                    msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+                    msgh_size: 0,
+                    msgh_remote_port: req_hdr.msgh_local_port,
+                    msgh_local_port: PortName::NULL,
+                    msgh_voucher_port: 0,
+                    msgh_id: req_hdr.msgh_id.wrapping_add(100),
+                }
+                .encode(&mut out);
+                out.extend_from_slice(&NDR_RECORD_X86_64);
+                out.extend_from_slice(&0i32.to_le_bytes());
+                out.extend_from_slice(&out_seqno.to_le_bytes());
+                out.extend_from_slice(&msg_size.to_le_bytes());
+                out.extend_from_slice(&msg_id.to_le_bytes());
+                out.extend_from_slice(&req_trailer_size.to_le_bytes());
+                out.extend_from_slice(&trailer[..tlen]);
+                while (out.len() & 3) != 0 {
+                    out.push(0);
+                }
+                finalize_mach_msg_size(&mut out);
+                Ok(out)
+            }
+            // `mach_port_set_mscount` (`MIG 3210`)
+            MIG_MACH_PORT_SET_MSCOUNT => {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                if r.skip_ndr().is_err() {
+                    return Some(Ok(encode_mig_error_reply(
+                        req_hdr,
+                        KernReturn::MigBadArguments,
+                    )));
+                }
+                let (Ok(raw_p), Ok(mscount)) = (r.read_u32(), r.read_u32()) else {
+                    return Some(Ok(encode_mig_error_reply(
+                        req_hdr,
+                        KernReturn::MigBadArguments,
+                    )));
+                };
+                match target.ipc.lock().lookup_receive_only(PortName(raw_p)) {
+                    Ok(p) => {
+                        p.set_make_send_count(mscount);
+                        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+                    }
+                    Err(kr) => Ok(encode_mig_error_reply(req_hdr, kr)),
+                }
+            }
             // `mach_port_get_set_status` (`MIG 3211`)
             3211 => Some((|| -> Result<Vec<u8>, KernReturn> {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
@@ -206,10 +308,45 @@ impl IokitMigServer {
                 let msgt_name = arg1 as u8;
                 let inflight = copyin_port_right(&mut target.ipc.lock(), name, msgt_name)
                     .map_err(|_| KernReturn::InvalidRight)?;
+                let reply_disp = match msgt_name {
+                    16 => 16u8, // MACH_MSG_TYPE_PORT_RECEIVE
+                    18 | 21 => MACH_MSG_TYPE_MOVE_SEND_ONCE,
+                    _ => MACH_MSG_TYPE_MOVE_SEND,
+                };
                 let caller_pn = copyout_port_right(&mut caller.ipc.lock(), inflight);
-                Ok(Self::encode_single_port_complex_reply(req_hdr, caller_pn, None))
+                Ok(Self::encode_single_port_complex_reply_with_disp(
+                    req_hdr,
+                    caller_pn,
+                    reply_disp,
+                    None,
+                ))
             })())?,
-            MIG_MACH_PORT_GET_ATTRIBUTES => self.srv_3218_mach_port_get_attributes(req_hdr, body),
+            // `mach_port_set_seqno` (`MIG 3216`)
+            MIG_MACH_PORT_SET_SEQNO => {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                if r.skip_ndr().is_err() {
+                    return Some(Ok(encode_mig_error_reply(
+                        req_hdr,
+                        KernReturn::MigBadArguments,
+                    )));
+                }
+                let (Ok(raw_p), Ok(seqno)) = (r.read_u32(), r.read_u32()) else {
+                    return Some(Ok(encode_mig_error_reply(
+                        req_hdr,
+                        KernReturn::MigBadArguments,
+                    )));
+                };
+                match target.ipc.lock().lookup_receive_only(PortName(raw_p)) {
+                    Ok(p) => {
+                        p.set_seqno(seqno);
+                        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+                    }
+                    Err(kr) => Ok(encode_mig_error_reply(req_hdr, kr)),
+                }
+            }
+            MIG_MACH_PORT_GET_ATTRIBUTES => {
+                self.srv_3218_mach_port_get_attributes(target, req_hdr, body)
+            }
             // `mach_port_space_info_from_user` / `mach_port_space_info` (`MIG 3223`)
             3223 => Some(Self::srv_3223_mach_port_space_info(caller, target, req_hdr))?,
             // `mach_port_dnrequest_info` (`MIG 3224`)
@@ -293,15 +430,15 @@ impl IokitMigServer {
             // `mach_port_construct` (`MIG 3231`)
             3231 => {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
-                let (flags, ctx_opt) = if r.skip_ndr().is_ok() {
+                let (flags, qlimit, ctx_opt) = if r.skip_ndr().is_ok() {
                     let fl = r.read_u32().unwrap_or(0);
-                    let _ = r.read_u32();
+                    let ql = r.read_u32().unwrap_or(5);
                     let _ = r.read_u64();
                     let _ = r.read_u64();
                     let ctx = r.read_u64().unwrap_or(0);
-                    (fl, ctx)
+                    (fl, ql, ctx)
                 } else {
-                    (0, 0)
+                    (0, 5, 0)
                 };
                 let p = {
                     let mut ipc = target.ipc.lock();
@@ -309,8 +446,30 @@ impl IokitMigServer {
                     if (flags & 0x10) != 0 {
                         let _ = ipc.make_send_from_receive(pname);
                     }
-                    if ctx_opt != 0 {
-                        if let Ok(pobj) = ipc.lookup_receive_or_send(pname) {
+                    if let Ok(pobj) = ipc.lookup_receive_or_send(pname) {
+                        if (flags & 0x02) != 0 {
+                            pobj.set_qlimit(qlimit);
+                        }
+                        let mut sf = 0u32;
+                        if (flags & 0x04) != 0 {
+                            sf |= 0x01; // TEMPOWNER
+                        }
+                        if (flags & 0x08) != 0 {
+                            sf |= 0x08; // IMP_DONATION
+                        }
+                        if (flags & 0x01) != 0 && ctx_opt != 0 {
+                            sf |= 0x02; // GUARDED
+                            if (flags & 0x20) != 0 {
+                                sf |= 0x04; // STRICT_GUARD
+                            }
+                            if (flags & 0x80) != 0 {
+                                sf |= 0x40; // GUARD_IMMOVABLE_RECEIVE
+                            }
+                        }
+                        if sf != 0 {
+                            pobj.or_status_flags(sf);
+                        }
+                        if ctx_opt != 0 {
                             pobj.set_context(ctx_opt);
                         }
                     }
@@ -353,7 +512,35 @@ impl IokitMigServer {
             3236 => Ok(Self::encode_single_u32_reply(req_hdr, 1)),
             3240 => Ok(Self::encode_single_u64_reply(req_hdr, 0)),
             3241 => Err(KernReturn::NotSupported),
-            3202 | 3203 | 3210 | 3216 | MIG_MACH_PORT_SET_ATTRIBUTES | 3221 | 3222 | 3242 => {
+            // `mach_port_set_attributes` (`MIG 3218`)
+            MIG_MACH_PORT_SET_ATTRIBUTES => {
+                let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+                let kr = if r.skip_ndr().is_ok() {
+                    if let (Ok(raw_p), Ok(flavor), Ok(cnt)) =
+                        (r.read_u32(), r.read_u32(), r.read_u32())
+                    {
+                        let n = (cnt as usize).min(17);
+                        let mut words = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            if let Ok(w) = r.read_u32() {
+                                words.push(w);
+                            }
+                        }
+                        target
+                            .ipc
+                            .lock()
+                            .set_port_attributes(PortName(raw_p), flavor as i32, &words)
+                            .err()
+                            .unwrap_or(KernReturn::Success)
+                    } else {
+                        KernReturn::Success
+                    }
+                } else {
+                    KernReturn::Success
+                };
+                Ok(encode_mig_error_reply(req_hdr, kr))
+            }
+            3202 | 3203 | 3221 | 3222 | 3242 => {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
             _ => return None,

@@ -103,21 +103,30 @@ impl XnuSyscallRouter {
             return Ok(rc);
         }
 
+        let cur_tid = self.current_active_tid();
+        if nevents > 0 && !error_events_only {
+            if let Some(tid) = cur_tid {
+                kq.clear_in_flight_oneshots_for_tid(tid);
+            }
+        }
         let vm_read_cb = |uaddr: u64| -> Option<u64> {
             proc.task.vm.lock().read_user_u64(uaddr).ok()
         };
         let mut ready = {
             let fds_guard = proc.fds.lock();
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            kq.process_qos_with_vnode(
+            kq.process_qos_with_vnode_for_tid(
                 &proc.task.ipc.lock(),
                 Some(&poll_cb),
+                Some(&sock_cb),
                 Some(&vnode_cb),
                 Some(&vm_read_cb),
                 &changes,
                 nevents,
                 error_events_only,
+                cur_tid,
             )
         };
         let mut late_proc = false;
@@ -135,15 +144,18 @@ impl XnuSyscallRouter {
         if late_proc && ready.len() < nevents && !error_events_only {
             let fds_guard = proc.fds.lock();
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            ready.extend(kq.process_qos_with_vnode(
+            ready.extend(kq.process_qos_with_vnode_for_tid(
                 &proc.task.ipc.lock(),
                 Some(&poll_cb),
+                Some(&sock_cb),
                 Some(&vnode_cb),
                 Some(&vm_read_cb),
                 &[],
                 nevents - ready.len(),
                 false,
+                cur_tid,
             ));
         }
         let mut data_cursor = data_out_va;
@@ -224,6 +236,14 @@ impl XnuSyscallRouter {
                                 true,
                             );
                         }
+                        if let Some(tid) = cur_tid {
+                            kq.discard_in_flight_oneshot(
+                                tid,
+                                crate::kqueue::EVFILT_MACHPORT,
+                                ev.ident,
+                                ev.udata,
+                            );
+                        }
                         ev.filter = 0;
                     }
                 } else {
@@ -234,6 +254,14 @@ impl XnuSyscallRouter {
                             ev.udata,
                             (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0,
                             true,
+                        );
+                    }
+                    if let Some(tid) = cur_tid {
+                        kq.discard_in_flight_oneshot(
+                            tid,
+                            crate::kqueue::EVFILT_MACHPORT,
+                            ev.ident,
+                            ev.udata,
                         );
                     }
                     ev.filter = 0;

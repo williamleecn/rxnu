@@ -113,7 +113,7 @@ impl RamFs {
         let mut removed_paths = Vec::new();
         let mut removed_cache_ids = Vec::new();
         {
-            let mut g = self.files.lock();
+            let mut g = self.files.write();
             let keys: Vec<String> = g
                 .keys()
                 .filter(|k| k.starts_with(&prefix))
@@ -141,20 +141,23 @@ impl RamFs {
             .lock()
             .retain(|k, _| k != &mount_key && !k.starts_with(&prefix));
         self.mtime_overrides
-            .lock()
+            .write()
             .retain(|k, _| !k.starts_with(&prefix));
         self.bsd_flags
-            .lock()
+            .write()
             .retain(|k, _| !k.starts_with(&prefix));
         self.owner_overrides
-            .lock()
+            .write()
             .retain(|k, _| !k.starts_with(&prefix));
         self.dir_mode_overrides
-            .lock()
+            .write()
             .retain(|k, _| !k.starts_with(&prefix));
-        self.hfs_whiteouts
-            .lock()
-            .retain(|k| !k.starts_with(&prefix));
+        {
+            let mut wo = self.hfs_whiteouts.write();
+            wo.retain(|k| !k.starts_with(&prefix));
+            self.has_hfs_whiteouts
+                .store(!wo.is_empty(), Ordering::Release);
+        }
 
         Ok(true)
     }

@@ -197,6 +197,23 @@ fn p67_setitimer_rejects_negative_and_usec_overflow() {
 }
 
 #[test]
+fn p67_setitimer_ignores_darwin_timeval_padding_garbage() {
+    let e = TestEnv::new(6715, 0);
+    let mut raw = [0u8; DARWIN_ITIMERVAL_SIZE];
+    raw[0..8].copy_from_slice(&0i64.to_le_bytes());
+    raw[8..12].copy_from_slice(&0i32.to_le_bytes());
+    raw[12..16].copy_from_slice(&0x7FFF_DEADu32.to_le_bytes());
+    raw[16..24].copy_from_slice(&120i64.to_le_bytes());
+    raw[24..28].copy_from_slice(&250_000i32.to_le_bytes());
+    raw[28..32].copy_from_slice(&0xBEEF_CAFEu32.to_le_bytes());
+    let iv = e.write_bytes(0x100, &raw);
+    let out = e.write_bytes(0x140, &[0xFFu8; DARWIN_ITIMERVAL_SIZE]);
+    assert_eq!(e.ok(SYS_SETITIMER, ITIMER_REAL as u64, iv, 0), 0);
+    assert_eq!(e.ok(SYS_GETITIMER, ITIMER_REAL as u64, out, 0), 0);
+    assert_eq!(e.read_itimer(0x140), [0, 0, 120, 250_000]);
+}
+
+#[test]
 fn p67_itimer_unmapped_user_ptr_efault() {
     let e = TestEnv::new(6706, 501);
     let unmapped = 0xDEAD_BEE0u64;

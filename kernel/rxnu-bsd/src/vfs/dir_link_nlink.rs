@@ -30,7 +30,7 @@ impl RamFs {
     /// `O(log N + K_ram)` `BTreeMap::range` scan over `self.files` returning `(entry_cnt, subdir_cnt)`
     /// for immediate RAM-overlay children of `norm_dir` without touching HFS+/APFS B-tree disk I/O.
     pub(super) fn ram_overlay_dir_counts(&self, norm_dir: &str) -> (u32, u32) {
-        let g = self.files.lock();
+        let g = self.files.read();
         let mut seen: BTreeMap<&str, bool> = BTreeMap::new();
         if norm_dir == "/" || norm_dir.is_empty() {
             for (k, entry) in g.iter() {
@@ -125,7 +125,7 @@ impl RamFs {
                 let canon = self
                     .resolve_path_with_symlinks(path, true)
                     .unwrap_or_else(|_| String::from(path));
-                let g = self.files.lock();
+                let g = self.files.read();
                 if let Some(VfsEntry::RegularFile { buf, cache_id, .. }) = g.get(&canon) {
                     if Arc::strong_count(buf) <= 1 && Arc::strong_count(cache_id) <= 1 {
                         return 1;
@@ -250,43 +250,48 @@ impl RamFs {
     /// and HFS+/APFS fallback children, `Errno::Enotdir` (`20`) on non-directory leaves, and
     /// whiteout recording when removing empty fallback directories.
     pub(super) fn rmdir_checked(&self, path: &str) -> BsdResult<()> {
-        let (norm, hfs_is_dir) = {
-            let g = self.files.lock();
-            let norm = self.resolve_with_mounts(&g, path, false)?;
-            if norm == "/" {
-                return Err(Errno::Eperm);
-            }
-            let folded_bflags = self.bsd_flags.lock().get(&self.fold_firmlink_path(&norm)).copied().unwrap_or(0);
-            if (folded_bflags & (UF_IMMUTABLE_DARWIN | SF_IMMUTABLE_DARWIN | SF_NOUNLINK_DARWIN)) != 0 {
-                return Err(Errno::Eperm);
-            }
+        let norm = self.resolve_path_unlocked(path, false)?;
+        if norm == "/" {
+            return Err(Errno::Eperm);
+        }
+        let folded_bflags = self
+            .bsd_flags
+            .read()
+            .get(&self.fold_firmlink_path(&norm))
+            .copied()
+            .unwrap_or(0);
+        if (folded_bflags & (UF_IMMUTABLE_DARWIN | SF_IMMUTABLE_DARWIN | SF_NOUNLINK_DARWIN)) != 0 {
+            return Err(Errno::Eperm);
+        }
+        let ram_is_dir = {
+            let g = self.files.read();
             let ram_is_dir = match g.get(&norm) {
                 Some(VfsEntry::Directory(_)) => true,
                 Some(_) => return Err(Errno::Enotdir),
                 None => false,
             };
-            let hfs_entry = self.lookup_hfs_fallback(&norm);
-            let hfs_is_dir = matches!(hfs_entry, Some(VfsEntry::Directory(_)));
-            if !ram_is_dir {
-                match hfs_entry {
-                    Some(VfsEntry::Directory(_)) => {}
-                    Some(_) => return Err(Errno::Enotdir),
-                    None => return Err(Errno::Enoent),
-                }
-            }
             let prefix = format!("{}/", norm);
             if g.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)) {
                 return Err(Errno::Enotempty);
             }
-            (norm, hfs_is_dir)
+            ram_is_dir
         };
+        let hfs_entry = self.lookup_hfs_fallback(&norm);
+        let hfs_is_dir = matches!(hfs_entry, Some(VfsEntry::Directory(_)));
+        if !ram_is_dir {
+            match hfs_entry {
+                Some(VfsEntry::Directory(_)) => {}
+                Some(_) => return Err(Errno::Enotdir),
+                None => return Err(Errno::Enoent),
+            }
+        }
 
         if !self.list_dir_entries_typed(&norm)?.is_empty() {
             return Err(Errno::Enotempty);
         }
 
         {
-            let mut g = self.files.lock();
+            let mut g = self.files.write();
             let prefix = format!("{}/", norm);
             if g.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)) {
                 return Err(Errno::Enotempty);
@@ -294,13 +299,13 @@ impl RamFs {
             g.remove(&norm);
         }
         if hfs_is_dir {
-            self.hfs_whiteouts.lock().insert(norm.clone());
+            self.insert_whiteout(norm.clone());
             crate::dylib_cache::invalidate_cached_hfs_path(&norm);
         }
         self.remove_mtime_override(&norm);
-        self.dir_mode_overrides.lock().remove(&norm);
-        self.owner_overrides.lock().remove(&norm);
-        self.bsd_flags.lock().remove(&norm);
+        self.dir_mode_overrides.write().remove(&norm);
+        self.owner_overrides.write().remove(&norm);
+        self.bsd_flags.write().remove(&norm);
         self.xattr_overlay.lock().remove(&norm);
         self.touch_parent_mtime_now(&norm);
         let _ = self.persist_fat32_rmdir_if_mounted(&norm);
@@ -327,7 +332,7 @@ impl RamFs {
     }
 
     pub(crate) fn find_special_entry_ino_path(&self, target_ino: u64) -> Option<String> {
-        let g = self.files.lock();
+        let g = self.files.read();
         for (k, entry) in g.iter() {
             let special_ino = match entry {
                 VfsEntry::DiskDevice(disk) => (0xD150_0000u64) | (disk.rdev() as u64),

@@ -11,12 +11,13 @@ mod p63_ext;
 use crate::kqueue::{KeventQosWire, KqueueInstance, EVFILT_MACHPORT, EV_DISPATCH, MACH_RCV_MSG_FFLAG};
 use crate::proc::BsdProcess;
 use crate::psynch_consts::{WQ_FLAG_THREAD_OVERCOMMIT, WQ_KEVENT_DATA_SIZE, WQ_THREAD_QOS_DEFAULT};
-use crate::sched::qos_clutch_consts::CLUTCH_ROLE_CACHE_PIDS;
-use crate::sched::{SchedProcState, ScheduledProcess};
-use alloc::collections::VecDeque;
+use crate::sched::qos_clutch_consts::{CLUTCH_BAND_LEGACY, CLUTCH_BAND_QUANTUM_TICKS, CLUTCH_ROLE_CACHE_PIDS};
+use crate::sched::ulock_consts::{BASEPRI_DEFAULT, THREAD_QOS_LEGACY};
+use crate::sched::{qos_clutch, ulock_turnstile, SchedProcState, ScheduledProcess};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::apic::online_cpu_count;
 use rxnu_hal::smp_tlb::MAX_SMP_CPUS;
 use rxnu_mach::PortName;
@@ -24,18 +25,52 @@ use rxnu_mach::PortName;
 pub(in crate::sched) static DEFERRED_REAPED_TASKS: rxnu_hal::sync::IrqSpinLock<
     Vec<ScheduledProcess>,
 > = rxnu_hal::sync::IrqSpinLock::new(Vec::new());
+static DEFERRED_REAPED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PROC_CLASSIFY_GEN: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_READY_HINT: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn has_global_ready_hint() -> bool {
+    GLOBAL_READY_HINT.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(in crate::sched) fn set_global_ready_hint(ready: bool) {
+    if GLOBAL_READY_HINT.load(Ordering::Relaxed) != ready {
+        GLOBAL_READY_HINT.store(ready, Ordering::Release);
+    }
+}
 
 #[inline]
 pub(crate) fn note_proc_classify_dirty() {
     PROC_CLASSIFY_GEN.fetch_add(1, Ordering::Release);
 }
 
+#[inline]
+pub(in crate::sched) fn push_deferred_reaped_tasks(mut reaped: Vec<ScheduledProcess>) {
+    if reaped.is_empty() {
+        return;
+    }
+    let mut g = DEFERRED_REAPED_TASKS.lock();
+    g.append(&mut reaped);
+    DEFERRED_REAPED_COUNT.store(g.len(), Ordering::Release);
+}
+
 /// Drains exited `ScheduledProcess` entries queued during `GLOBAL_PREEMPT_SCHED`-locked fast paths
 /// so their `TaskVmSpace` allocations drop completely outside `GLOBAL_PREEMPT_SCHED`.
+#[inline]
 pub(crate) fn take_deferred_reaped_tasks() -> Vec<ScheduledProcess> {
+    if DEFERRED_REAPED_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let mut g = DEFERRED_REAPED_TASKS.lock();
-    if g.is_empty() { Vec::new() } else { core::mem::take(&mut *g) }
+    let out = if g.is_empty() {
+        Vec::new()
+    } else {
+        core::mem::take(&mut *g)
+    };
+    DEFERRED_REAPED_COUNT.store(0, Ordering::Release);
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +202,7 @@ pub(in crate::sched) fn materialize_worker_machport_kevents(
             if (ev.flags & EV_DISPATCH) != 0 {
                 kq.set_knote_enabled_for_udata(EVFILT_MACHPORT, ev.ident, ev.udata, (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0, true);
             }
+            kq.discard_in_flight_oneshot(0, EVFILT_MACHPORT, ev.ident, ev.udata);
             ev.filter = 0;
             continue;
         }
@@ -210,6 +246,7 @@ pub(in crate::sched) fn materialize_worker_machport_kevents(
             if (ev.flags & EV_DISPATCH) != 0 {
                 kq.set_knote_enabled_for_udata(EVFILT_MACHPORT, ev.ident, ev.udata, (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0, true);
             }
+            kq.discard_in_flight_oneshot(0, EVFILT_MACHPORT, ev.ident, ev.udata);
             ev.filter = 0;
         }
     }
@@ -227,6 +264,52 @@ fn resolve_ready_task_idx(tasks: &[ScheduledProcess], tid: u64, hint_idx: usize)
     })
 }
 
+/// Compact inline per-task Clutch & Turnstile priority cache owned directly by
+/// `SmpPreemptBalancer` (already protected by `GLOBAL_PREEMPT_SCHED.lock()`), eliminating
+/// `GLOBAL_CLUTCH_ENGINE.write()`/`read()`, `GLOBAL_TURNSTILE_ENGINE.read()`, and redundant
+/// `proc.threads.lock()` acquisitions on every task dispatch.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct InlineClutchSlot {
+    pub tid: u64,
+    pub last_cpu: u8,
+    pub quantum_rem: u8,
+    pub cpu_decay: u8,
+    pub wakeup_boost: u8,
+    pub aging_boost: u8,
+    pub wait_skips: u16,
+    pub cached_qos: u8,
+    pub cached_eff_prio: u8,
+    pub prec_offset: i8,
+    pub realtime: bool,
+    pub affinity_tag: u32,
+    pub ts_gen: u64,
+    pub pol_gen: u64,
+}
+
+impl Default for InlineClutchSlot {
+    fn default() -> Self {
+        Self {
+            tid: 0,
+            last_cpu: u8::MAX,
+            quantum_rem: CLUTCH_BAND_QUANTUM_TICKS[CLUTCH_BAND_LEGACY],
+            cpu_decay: 0,
+            wakeup_boost: 0,
+            aging_boost: 0,
+            wait_skips: 0,
+            cached_qos: THREAD_QOS_LEGACY,
+            cached_eff_prio: BASEPRI_DEFAULT,
+            prec_offset: 0,
+            realtime: false,
+            affinity_tag: 0,
+            ts_gen: 0,
+            pol_gen: 0,
+        }
+    }
+}
+
+pub(in crate::sched) const READY_BITMAP_WORDS: usize = 64;
+pub(in crate::sched) const READY_BITMAP_CAP: usize = READY_BITMAP_WORDS * 64;
+
 /// Per-CPU RunQueue, Wake-Gate State & Work-Stealing Telemetry integrated into `SchedulerInner`.
 #[derive(Debug, Clone)]
 pub struct SmpPreemptBalancer {
@@ -234,17 +317,25 @@ pub struct SmpPreemptBalancer {
     pub(super) virtual_cpu_cursor: usize,
     spawn_cpu_rr: usize,
     pub(super) ready_deques: [VecDeque<(u64, usize)>; MAX_SMP_CPUS],
+    pub(super) task_clutch_slots: Vec<InlineClutchSlot>,
+    pub(in crate::sched) ready_bitmap_enabled: bool,
+    pub(in crate::sched) ready_bitmap_synced: bool,
+    pub(in crate::sched) ready_bitmap: [u64; READY_BITMAP_WORDS],
     pub(super) work_steals: u64,
     pub(super) per_cpu_dispatches: [u64; MAX_SMP_CPUS],
     pub(crate) min_sleep_deadline_ns: u64,
+    pub(crate) min_workq_timer_deadline_ns: u64,
+    pub(crate) workq_parked_by_pid: BTreeMap<u32, Vec<(u64, usize)>>,
+    pub(crate) workq_tasks_by_pid: BTreeMap<u32, Vec<(u64, usize)>>,
+    pub(crate) tasks_by_pid: BTreeMap<u32, Vec<usize>>,
     pub(crate) last_reaped_sig_gen: u64,
     pub(crate) has_exited_tasks: bool,
     pub(crate) last_full_wake_sweep_ns: u64,
+    pub(crate) last_ipc_poll_sweep_ns: u64,
     pub(crate) last_wake_async_gen: u64,
     pub(crate) last_workq_pump_ns: u64,
     pub(crate) last_workq_async_gen: u64,
     last_classify_key: (usize, u64, u64),
-    classify_call_counter: u32,
     pub(super) pending_exec_pid: u32,
     pid_roles: [ClutchProcRole; CLUTCH_ROLE_CACHE_PIDS],
     overflow_roles: Vec<(u32, ClutchProcRole)>,
@@ -265,17 +356,25 @@ impl SmpPreemptBalancer {
             virtual_cpu_cursor: 0,
             spawn_cpu_rr: 0,
             ready_deques: core::array::from_fn(|_| VecDeque::new()),
+            task_clutch_slots: Vec::new(),
+            ready_bitmap_enabled: false,
+            ready_bitmap_synced: false,
+            ready_bitmap: [0u64; READY_BITMAP_WORDS],
             work_steals: 0,
             per_cpu_dispatches: [0; MAX_SMP_CPUS],
             min_sleep_deadline_ns: u64::MAX,
+            min_workq_timer_deadline_ns: u64::MAX,
+            workq_parked_by_pid: BTreeMap::new(),
+            workq_tasks_by_pid: BTreeMap::new(),
+            tasks_by_pid: BTreeMap::new(),
             last_reaped_sig_gen: 0,
             has_exited_tasks: true,
             last_full_wake_sweep_ns: 0,
+            last_ipc_poll_sweep_ns: 0,
             last_wake_async_gen: 0,
             last_workq_pump_ns: 0,
             last_workq_async_gen: 0,
             last_classify_key: (0, 0, 0),
-            classify_call_counter: 0,
             pending_exec_pid: 0,
             pid_roles: [ClutchProcRole::Unclassified; CLUTCH_ROLE_CACHE_PIDS],
             overflow_roles: Vec::new(),
@@ -326,6 +425,41 @@ impl SmpPreemptBalancer {
         } else {
             self.overflow_roles.push((pid, role));
         }
+    }
+
+    #[inline]
+    pub(super) fn ensure_inline_clutch_slot(
+        &mut self,
+        idx: usize,
+        tid: u64,
+    ) -> &mut InlineClutchSlot {
+        if self.task_clutch_slots.len() <= idx {
+            self.task_clutch_slots
+                .resize(idx + 1, InlineClutchSlot::default());
+        }
+        let slot = &mut self.task_clutch_slots[idx];
+        if slot.tid != tid {
+            *slot = InlineClutchSlot {
+                tid,
+                ..InlineClutchSlot::default()
+            };
+        }
+        let ts_gen = ulock_turnstile::turnstile_prio_gen();
+        if slot.ts_gen != ts_gen {
+            let snap = ulock_turnstile::thread_priority_snapshot(tid);
+            slot.cached_qos = snap.qos_tier;
+            slot.cached_eff_prio = snap.effective_prio();
+            slot.ts_gen = ts_gen;
+        }
+        let pol_gen = qos_clutch::clutch_policy_gen();
+        if slot.pol_gen != pol_gen {
+            let meta = qos_clutch::clutch_thread_snapshot(tid);
+            slot.affinity_tag = meta.affinity_tag;
+            slot.prec_offset = meta.precedence_offset;
+            slot.realtime = meta.realtime_constraint;
+            slot.pol_gen = pol_gen;
+        }
+        slot
     }
 
     #[inline]

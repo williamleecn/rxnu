@@ -230,18 +230,8 @@ impl FdTable {
             VfsEntry::Directory(p) => (p.clone(), file.offset()),
             _ => return Err(Errno::Enotdir),
         };
-        if dir_path.starts_with("/System/Library/")
-            && dir_path.ends_with("/XPCServices")
-            && !dir_path.contains("/Security.framework/")
-            && !dir_path.contains("/WebKit")
-            && !dir_path.contains("/Safari")
-            && !dir_path.contains("/ViewBridge")
-            && !dir_path.contains("/HIServices")
-            && !dir_path.contains("/CFNetwork")
-            && !dir_path.contains("/CoreServices")
-        {
-            return Ok((Vec::new(), 0));
-        }
+        // XPC service visibility is image policy: unwanted bundles are hidden through
+        // `overlay.json` whiteouts, never by special-casing directory names here.
         let entries = self.vfs.list_dir_entries_typed(&dir_path)?;
         if cur_idx >= entries.len() {
             return Ok((Vec::new(), 0));

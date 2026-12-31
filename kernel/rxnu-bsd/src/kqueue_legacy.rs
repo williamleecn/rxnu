@@ -33,6 +33,18 @@ impl KqueueInstance {
         changes: &[Kevent64Wire],
         max_events: usize,
     ) -> Vec<Kevent64Wire> {
+        self.process_kevent64_with_vnode_sock(ipc, fd_poll, None, fd_vnode_path, changes, max_events)
+    }
+
+    pub fn process_kevent64_with_vnode_sock(
+        &self,
+        ipc: &IpcSpace,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_sock_poll: Option<&dyn Fn(i32) -> Option<rxnu_net::SockEventState>>,
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
+        changes: &[Kevent64Wire],
+        max_events: usize,
+    ) -> Vec<Kevent64Wire> {
         let qos_changes: Vec<KeventQosWire> = changes
             .iter()
             .map(|c| KeventQosWire {
@@ -47,9 +59,10 @@ impl KqueueInstance {
                 ext: [c.ext[0], c.ext[1], 0, 0],
             })
             .collect();
-        self.process_qos_with_vnode(
+        self.process_qos_with_vnode_sock(
             ipc,
             fd_poll,
+            fd_sock_poll,
             fd_vnode_path,
             None,
             &qos_changes,
@@ -87,6 +100,18 @@ impl KqueueInstance {
         changes: &[KeventWire],
         max_events: usize,
     ) -> Vec<KeventWire> {
+        self.process_kevent_with_vnode_sock(ipc, fd_poll, None, fd_vnode_path, changes, max_events)
+    }
+
+    pub fn process_kevent_with_vnode_sock(
+        &self,
+        ipc: &IpcSpace,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_sock_poll: Option<&dyn Fn(i32) -> Option<rxnu_net::SockEventState>>,
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
+        changes: &[KeventWire],
+        max_events: usize,
+    ) -> Vec<KeventWire> {
         let qos_changes: Vec<KeventQosWire> = changes
             .iter()
             .map(|c| KeventQosWire {
@@ -101,9 +126,10 @@ impl KqueueInstance {
                 ext: [0; 4],
             })
             .collect();
-        self.process_qos_with_vnode(
+        self.process_qos_with_vnode_sock(
             ipc,
             fd_poll,
+            fd_sock_poll,
             fd_vnode_path,
             None,
             &qos_changes,

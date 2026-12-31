@@ -19,10 +19,27 @@ impl FdTable {
                 file.advance_offset(avail);
                 Ok(avail)
             }
-            VfsEntry::StreamingApfsFile { source, .. } => {
+            VfsEntry::StreamingApfsFile { path, source, .. } => {
                 let off = file.offset();
                 let n = crate::dylib_cache::cached_streaming_read_at(source, off as u64, dst)
                     .map_err(Errno::from_kern_return)?;
+                if n > 0 && crate::sched::boot_audit::is_enabled() {
+                    if crate::sched::boot_audit::is_dyld_cache_path(path) {
+                        crate::sched::boot_audit::record_dsc_direct_read(
+                            path,
+                            source.file_len(),
+                            off as u64,
+                            n as u64,
+                        );
+                    } else {
+                        crate::sched::boot_audit::record_file_access(
+                            path,
+                            0,
+                            crate::sched::boot_audit::ACC_READ,
+                            source.file_len(),
+                        );
+                    }
+                }
                 file.advance_offset(n);
                 Ok(n)
             }
@@ -163,6 +180,16 @@ impl FdTable {
                 )?;
                 let extended = end > prev_len;
                 if extended {
+                    if end > g.capacity() && end > 64 * 1024 * 1024 {
+                        const STEP: usize = 64 * 1024 * 1024;
+                        let target_cap = ((end + STEP - 1) / STEP)
+                            .saturating_mul(STEP)
+                            .min(MAX_RAMFS_FILE_BYTES);
+                        if target_cap > g.capacity() {
+                            let cur_len = g.len();
+                            g.reserve_exact(target_cap - cur_len);
+                        }
+                    }
                     g.resize(end, 0);
                 }
                 g[start_off..end].copy_from_slice(src);

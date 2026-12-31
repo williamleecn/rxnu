@@ -162,12 +162,30 @@ impl SharedRegionState {
                 continue;
             }
 
-            let file_src = fds.get_file_page_source(sf.sf_fd)?;
-            let file_len = file_src.file_len();
+            let raw_file_src = fds.get_file_page_source(sf.sf_fd)?;
+            let file_len = raw_file_src.file_len();
+            let dsc_tracker = if crate::sched::boot_audit::is_enabled() {
+                fds.get_fd_path(sf.sf_fd)
+                    .ok()
+                    .and_then(|p| crate::sched::boot_audit::register_dsc_subcache(&p, file_len))
+            } else {
+                None
+            };
+            let file_src: Arc<dyn FilePageSource> = if let Some(ref tr) = dsc_tracker {
+                crate::sched::boot_audit::DscTrackedPageSource::new(
+                    Arc::clone(&raw_file_src),
+                    Arc::clone(tr),
+                )
+            } else {
+                Arc::clone(&raw_file_src)
+            };
             let mut hdr_probe = [0u8; DYLD_CACHE_HEADER_MIN_SIZE];
-            let hdr_n = file_src
+            let hdr_n = raw_file_src
                 .read_at(0, &mut hdr_probe)
                 .map_err(Errno::from_kern_return)?;
+            if let Some(ref tr) = dsc_tracker {
+                tr.mark_direct_read_range(0, hdr_n as u64);
+            }
             if let Some(hdr) = inspect_dyld_cache_header(&hdr_probe[..hdr_n])? {
                 if f_idx == 0 {
                     cache_uuid = hdr.uuid;
@@ -216,21 +234,35 @@ impl SharedRegionState {
                         return Err(Errno::Einval);
                     }
 
-                    if (m.sms_max_prot & VM_PROT_SLIDE) != 0
+                    let is_slid_seg = (m.sms_max_prot & VM_PROT_SLIDE) != 0
                         && m.sms_slide_start != 0
-                        && m.sms_slide_size >= 8
-                    {
+                        && m.sms_slide_size >= 8;
+                    if let Some(ref tr) = dsc_tracker {
+                        crate::sched::boot_audit::record_dsc_segment(
+                            tr.index,
+                            m.sms_address,
+                            target_va,
+                            region_slide,
+                            m.sms_size,
+                            m.sms_file_offset,
+                            m.sms_init_prot,
+                            m.sms_max_prot,
+                            is_slid_seg,
+                        );
+                    }
+                    if is_slid_seg {
                         let slide_sz = m.sms_slide_size as usize;
                         if slide_sz > MAX_SLIDE_INFO_BYTES {
                             return Err(Errno::Einval);
                         }
                         let slide_raw = read_slide_info_bytes(
                             caller_vm,
-                            &file_src,
+                            &raw_file_src,
                             file_maps,
                             region_slide,
                             m.sms_slide_start,
                             slide_sz,
+                            dsc_tracker.as_deref(),
                         )?;
                         let maybe_ver = u32::from_le_bytes(slide_raw[0..4].try_into().unwrap());
                         let maybe_pgsz = if slide_raw.len() >= 8 {

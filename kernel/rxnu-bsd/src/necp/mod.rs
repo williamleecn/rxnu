@@ -27,6 +27,7 @@ struct NecpClientRecord {
     raw_parameters: Vec<u8>,
     query: NecpMatchQuery,
     cached_result: NecpAggregateResult,
+    result_dirty: bool,
     flows: BTreeSet<[u8; NECP_UUID_BYTES]>,
     rx_packets: u64,
     rx_bytes: u64,

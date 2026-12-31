@@ -244,6 +244,28 @@ impl ConnectxSubsystem {
         Ok(payload)
     }
 
+    /// Resolves parent symlinks (e.g. `/var -> /private/var`, `/tmp -> /private/tmp`) on an
+    /// `AF_UNIX` socket path so `bind("/var/run/...")` and `connect("/private/var/run/...")` match.
+    pub(crate) fn canonicalize_unix_socket_path(proc: &BsdProcess, abs_p: &str) -> String {
+        if let Ok(resolved) = proc.vfs.resolve_path_with_symlinks(abs_p, true) {
+            return resolved;
+        }
+        if let Some(slash) = abs_p.rfind('/') {
+            let parent = if slash == 0 { "/" } else { &abs_p[..slash] };
+            let leaf = &abs_p[slash + 1..];
+            if !leaf.is_empty() {
+                if let Ok(res_parent) = proc.vfs.resolve_path_with_symlinks(parent, true) {
+                    return if res_parent == "/" {
+                        alloc::format!("/{}", leaf)
+                    } else {
+                        alloc::format!("{}/{}", res_parent, leaf)
+                    };
+                }
+            }
+        }
+        String::from(abs_p)
+    }
+
     /// Resolves a `sockaddr_un` (`AF_UNIX = 1`) destination buffer to `(peer_sid, loopback_addr, abs_path)`.
     pub(crate) fn resolve_unix_target(
         proc: &BsdProcess,
@@ -263,8 +285,16 @@ impl ConnectxSubsystem {
         }
         let cwd = proc.cwd.lock().clone();
         let abs_p = resolve_cwd_path(&cwd, sun_p)?;
-        let Some((peer_sid, port)) = proc.vfs.net_stack.resolve_unix_socket_by_path(&abs_p) else {
-            return if proc.vfs.lookup_ex(&abs_p, true).is_ok() {
+        let canon_p = Self::canonicalize_unix_socket_path(proc, &abs_p);
+        let found = proc
+            .vfs
+            .net_stack
+            .resolve_unix_socket_by_path(&canon_p)
+            .or_else(|| proc.vfs.net_stack.resolve_unix_socket_by_path(&abs_p));
+        let Some((peer_sid, port)) = found else {
+            return if proc.vfs.lookup_ex(&canon_p, true).is_ok()
+                || proc.vfs.lookup_ex(&abs_p, true).is_ok()
+            {
                 Err(Errno::Econnrefused)
             } else {
                 Err(Errno::Enoent)
@@ -276,7 +306,7 @@ impl ConnectxSubsystem {
                 ip: [127, 0, 0, 1],
                 port,
             },
-            abs_p,
+            canon_p,
         ))
     }
 

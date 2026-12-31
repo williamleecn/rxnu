@@ -5,13 +5,15 @@
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::WorkIntervalSubsystem;
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
 use crate::sched::qos_clutch::note_thread_interactive_wakeup;
 use crate::work_interval_consts::*;
+
+static NEXT_WORK_INTERVAL_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct WorkIntervalEntry {
@@ -230,6 +232,105 @@ impl WorkIntervalSubsystem {
             .vm
             .lock()
             .write_user_bytes(arg_va, &out)
+            .map_err(Errno::from_kern_return)?;
+        Ok(0)
+    }
+
+    pub(super) fn wi_ctl_instance_start(
+        &self,
+        proc: &BsdProcess,
+        caller_tid: u64,
+        wi_id_arg: u64,
+        arg_va: u64,
+        arg_len: usize,
+    ) -> BsdResult<i64> {
+        if arg_va == 0 || arg_len < WORK_INTERVAL_INSTANCE_DATA_SIZE {
+            return Err(Errno::Einval);
+        }
+        {
+            let g = self.intervals.lock();
+            let ent = g.get(&wi_id_arg).ok_or(Errno::Einval)?;
+            if ent.creator_pid != proc.pid && !ent.joined_tids.contains(&caller_tid) {
+                return Err(Errno::Eperm);
+            }
+        }
+        let inst_id = NEXT_WORK_INTERVAL_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        proc.task
+            .vm
+            .lock()
+            .write_user_bytes(arg_va + 8, &inst_id.to_le_bytes())
+            .map_err(Errno::from_kern_return)?;
+        note_thread_interactive_wakeup(caller_tid);
+        Ok(0)
+    }
+
+    pub(super) fn wi_ctl_instance_update(
+        &self,
+        proc: &BsdProcess,
+        caller_tid: u64,
+        wi_id_arg: u64,
+        arg_va: u64,
+        arg_len: usize,
+    ) -> BsdResult<i64> {
+        if arg_va == 0 || arg_len < WORK_INTERVAL_INSTANCE_DATA_SIZE {
+            return Err(Errno::Einval);
+        }
+        let g = self.intervals.lock();
+        let ent = g.get(&wi_id_arg).ok_or(Errno::Einval)?;
+        if ent.creator_pid != proc.pid && !ent.joined_tids.contains(&caller_tid) {
+            return Err(Errno::Eperm);
+        }
+        Ok(0)
+    }
+
+    pub(super) fn wi_ctl_instance_finish(
+        &self,
+        proc: &BsdProcess,
+        caller_tid: u64,
+        wi_id_arg: u64,
+        arg_va: u64,
+        arg_len: usize,
+    ) -> BsdResult<i64> {
+        if arg_va == 0 || arg_len < WORK_INTERVAL_INSTANCE_DATA_SIZE {
+            return Err(Errno::Einval);
+        }
+        let raw = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(arg_va, 40)
+            .map_err(Errno::from_kern_return)?;
+        let start = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let finish = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+        let deadline = u64::from_le_bytes(raw[32..40].try_into().unwrap());
+        let missed = {
+            let mut g = self.intervals.lock();
+            let ent = g.get_mut(&wi_id_arg).ok_or(Errno::Einval)?;
+            if ent.creator_pid != proc.pid && !ent.joined_tids.contains(&caller_tid) {
+                return Err(Errno::Eperm);
+            }
+            ent.frames_notified += 1;
+            ent.total_active_ns = ent
+                .total_active_ns
+                .saturating_add(finish.saturating_sub(start));
+            let is_miss = deadline > 0 && finish > deadline;
+            if is_miss {
+                ent.deadline_misses += 1;
+            } else {
+                ent.frames_on_time += 1;
+            }
+            is_miss
+        };
+        self.notifications_total.fetch_add(1, Ordering::Relaxed);
+        if missed {
+            self.deadline_misses_total.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.on_time_total.fetch_add(1, Ordering::Relaxed);
+        }
+        proc.task
+            .vm
+            .lock()
+            .write_user_bytes(arg_va + 8, &0u64.to_le_bytes())
             .map_err(Errno::from_kern_return)?;
         Ok(0)
     }

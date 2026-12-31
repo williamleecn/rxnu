@@ -187,6 +187,24 @@ fn test_batch_a_dprotected_fcntl_and_xattr_syscalls() {
         SyscallAction::ReturnBsdError(c) if c == Errno::Einval.code()
     ));
 
+    // PROTECTION_CLASS_DEFAULT (-1 / 0xffff_ffff) & PROTECTION_CLASS_DIR_NONE (0) succeed like open(2)
+    // (required by containermanagerd for sandboxed macOS 26.7.3 .appex containers).
+    let p_default_va = va + 0x40;
+    proc.task.vm.lock().write_user_bytes(p_default_va, b"/tmp/dp_default\0").unwrap();
+    let dp_default_fd = match router.dispatch(
+        &proc,
+        &bsd(SYS_OPEN_DPROTECTED_NP, p_default_va, (O_CREAT | O_RDWR) as u64, u32::MAX as u64, 0, 0o600, 0),
+        &mut st,
+    ) {
+        SyscallAction::ReturnToUser(v) if v >= 0 => v as u64,
+        other => panic!("open_dprotected_np(PROTECTION_CLASS_DEFAULT) must succeed: {:?}", other),
+    };
+    let _ = dp_default_fd;
+    assert!(matches!(
+        router.dispatch(&proc, &bsd(SYS_OPEN_DPROTECTED_NP, p_default_va, (O_CREAT | O_RDWR) as u64, 0, 0, 0o600, 0), &mut st),
+        SyscallAction::ReturnToUser(v) if v >= 0
+    ));
+
     // Valid dpclass=3 + mode=0o600.
     let fd = match router.dispatch(
         &proc,

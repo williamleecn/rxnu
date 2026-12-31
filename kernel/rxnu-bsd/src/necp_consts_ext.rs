@@ -29,10 +29,155 @@ fn extract_necp_addr_bytes(val: &[u8]) -> BsdResult<Vec<u8>> {
             }
         }
         17 if val[2] == 2 => Ok(val[5..9].to_vec()),
-        28 if val[1] == 30 || val[0] == 28 || val[0] == 30 => Ok(val[8..24].to_vec()),
+        len if len >= 8 && val[1] == 2 => Ok(val[4..8].to_vec()),
+        len if len >= 24 && (val[1] == 30 || val[0] == 28 || val[0] == 30) => Ok(val[8..24].to_vec()),
         29 if val[2] == 30 => Ok(val[9..25].to_vec()),
         _ => Err(Errno::Einval),
     }
+}
+
+pub(crate) fn extract_necp_addr_bytes_pub(val: &[u8]) -> BsdResult<Vec<u8>> {
+    extract_necp_addr_bytes(val)
+}
+
+/// Encodes a genuine macOS 26 XNU `NECP_CLIENT_ACTION_COPY_RESULT` TLV stream matching
+/// `xnu/bsd/net/necp_client.c` so `libnetwork.dylib` (`nw_path_evaluator` / `SCNetworkReachability` /
+/// `mDNSResponder` / `NSURLSession`) evaluates paths as `nw_path_status_satisfied`.
+pub fn encode_necp_client_result_tlvs(
+    client_id: &[u8; NECP_UUID_BYTES],
+    res: &NecpAggregateResult,
+    remote_addr: Option<&[u8]>,
+    has_active_flow: bool,
+) -> Vec<u8> {
+    use super::*;
+    let ifidx = if res.routed_ifindex == NECP_IFINDEX_NONE {
+        NECP_IFINDEX_EN0
+    } else {
+        res.routed_ifindex
+    };
+    let is_drop = res.policy_result == NECP_KERNEL_POLICY_RESULT_DROP;
+    let is_local = ifidx == NECP_IFINDEX_LO0;
+    let is_direct_lan = remote_addr.is_some_and(|a| a.len() == 4 && a[0] == 10 && a[1] == 0 && a[2] == 3);
+
+    let mut flags = 0u32;
+    if !is_drop {
+        flags |= NECP_CLIENT_RESULT_FLAG_HAS_IPV4 | NECP_CLIENT_RESULT_FLAG_SATISFIED;
+        if is_local {
+            flags |= NECP_CLIENT_RESULT_FLAG_IS_LOCAL | NECP_CLIENT_RESULT_FLAG_IS_DIRECT;
+        } else {
+            flags |= NECP_CLIENT_RESULT_FLAG_IS_GLOBAL_INTERNET;
+            if is_direct_lan {
+                flags |= NECP_CLIENT_RESULT_FLAG_IS_DIRECT;
+            }
+        }
+        if has_active_flow {
+            flags |= NECP_CLIENT_RESULT_FLAG_FLOW_ASSIGNED | NECP_CLIENT_RESULT_FLAG_FLOW_VIABLE;
+        }
+    }
+
+    let mut out = Vec::with_capacity(144);
+    append_necp_tlv(&mut out, NECP_CLIENT_RESULT_FLAGS, &flags.to_le_bytes());
+    append_necp_tlv(&mut out, NECP_CLIENT_RESULT_CLIENT_ID, client_id);
+    let wire_pol = if res.matched_policy_id == 0 && res.policy_result == NECP_KERNEL_POLICY_RESULT_PASS {
+        NECP_KERNEL_POLICY_RESULT_NONE
+    } else {
+        res.policy_result
+    };
+    append_necp_tlv(&mut out, NECP_CLIENT_RESULT_POLICY_RESULT, &wire_pol.to_le_bytes());
+    if res.policy_result_parameter != 0 {
+        append_necp_tlv(
+            &mut out,
+            NECP_CLIENT_RESULT_POLICY_RESULT_PARAMETER,
+            &res.policy_result_parameter.to_le_bytes(),
+        );
+    }
+    if res.filter_control_unit != 0 {
+        append_necp_tlv(
+            &mut out,
+            NECP_CLIENT_RESULT_FILTER_CONTROL_UNIT,
+            &res.filter_control_unit.to_le_bytes(),
+        );
+    }
+    if !is_drop {
+        append_necp_tlv(&mut out, NECP_CLIENT_RESULT_INTERFACE_INDEX, &ifidx.to_le_bytes());
+        let mtu = if is_local { NECP_DEFAULT_MTU_LO0 } else { NECP_DEFAULT_MTU_ETHER };
+        append_necp_tlv(&mut out, NECP_CLIENT_RESULT_EFFECTIVE_MTU, &mtu.to_le_bytes());
+        append_necp_tlv(&mut out, NECP_CLIENT_RESULT_LINK_QUALITY, &[100u8]);
+        if !is_local {
+            // Gateway endpoint (28-byte `union necp_client_endpoint`: `sockaddr_in` for 10.0.3.2)
+            let mut gw = [0u8; 28];
+            gw[0] = 16; // sin_len
+            gw[1] = 2;  // AF_INET
+            gw[4..8].copy_from_slice(&[10, 0, 3, 2]);
+            append_necp_tlv(&mut out, NECP_CLIENT_RESULT_GATEWAY, &gw);
+        }
+        // `struct necp_client_result_interface { u32 generation; u32 index; }`
+        let mut iface = [0u8; 8];
+        iface[0..4].copy_from_slice(&1u32.to_le_bytes());
+        iface[4..8].copy_from_slice(&ifidx.to_le_bytes());
+        append_necp_tlv(&mut out, NECP_CLIENT_RESULT_INTERFACE, &iface);
+        append_necp_tlv(&mut out, NECP_CLIENT_RESULT_INTERFACE_TIME_DELTA, &60u32.to_le_bytes());
+    }
+    out
+}
+
+/// Encodes macOS 26 XNU `struct necp_interface_details` (`116` bytes) for `COPY_INTERFACE`.
+pub fn encode_necp_interface_details(ifindex: u32) -> Option<[u8; super::NECP_INTERFACE_DETAILS_BYTES]> {
+    use super::*;
+    let (name, ftype, flags, mtu, mask, bcast, has_sig): (&[u8], u32, u32, u32, [u8; 4], [u8; 4], bool) = match ifindex {
+        NECP_IFINDEX_LO0 => (
+            b"lo0",
+            1, // IFRTYPE_FUNCTIONAL_LOOPBACK
+            NECP_INTERFACE_FLAG_HAS_NETMASK | NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST | NECP_INTERFACE_FLAG_IPV4_ROUTABLE,
+            NECP_DEFAULT_MTU_LO0,
+            [255, 0, 0, 0],
+            [0, 0, 0, 0],
+            false,
+        ),
+        NECP_IFINDEX_EN0 => (
+            b"en0",
+            3, // IFRTYPE_FUNCTIONAL_WIRED
+            NECP_INTERFACE_FLAG_TXSTART
+                | NECP_INTERFACE_FLAG_HAS_NETMASK
+                | NECP_INTERFACE_FLAG_HAS_BROADCAST
+                | NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST
+                | NECP_INTERFACE_FLAG_HAS_DNS
+                | NECP_INTERFACE_FLAG_IPV4_ROUTABLE,
+            NECP_DEFAULT_MTU_ETHER,
+            [255, 255, 255, 0],
+            [10, 0, 3, 255],
+            true,
+        ),
+        NECP_IFINDEX_EN1 => (
+            b"en1",
+            3,
+            NECP_INTERFACE_FLAG_TXSTART
+                | NECP_INTERFACE_FLAG_HAS_NETMASK
+                | NECP_INTERFACE_FLAG_HAS_BROADCAST
+                | NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST
+                | NECP_INTERFACE_FLAG_IPV4_ROUTABLE,
+            NECP_DEFAULT_MTU_ETHER,
+            [255, 255, 255, 0],
+            [10, 0, 4, 255],
+            true,
+        ),
+        _ => return None,
+    };
+    let mut out = [0u8; NECP_INTERFACE_DETAILS_BYTES];
+    out[..name.len()].copy_from_slice(name);
+    out[24..28].copy_from_slice(&ifindex.to_le_bytes());
+    out[28..32].copy_from_slice(&1u32.to_le_bytes()); // generation
+    out[32..36].copy_from_slice(&ftype.to_le_bytes());
+    out[36..40].copy_from_slice(&0u32.to_le_bytes()); // delegate_index
+    out[40..44].copy_from_slice(&flags.to_le_bytes());
+    out[44..48].copy_from_slice(&mtu.to_le_bytes());
+    if has_sig {
+        out[48..68].copy_from_slice(b"RXNU-EN0-IPV4-SIG001");
+        out[68] = 20;
+    }
+    out[92..96].copy_from_slice(&mask);
+    out[96..100].copy_from_slice(&bcast);
+    Some(out)
 }
 
 /// 24-byte `necp_aggregate_result` wire payload returned by `#460 necp_match_policy` and

@@ -55,6 +55,18 @@ impl XnuSyscallRouter {
             SYS_ACCESS | SYS_CHOWN | SYS_LCHOWN | SYS_CHFLAGS => {
                 let norm = copyin_cwd_path(proc, frame.arg0_rdi)?;
                 let follow = num != SYS_LCHOWN;
+                if num == SYS_ACCESS {
+                    if let Ok(canon) = proc.vfs.resolve_path_with_symlinks(&norm, true) {
+                        if let Some(target_fd) = crate::vfs::parse_dev_fd_path(&canon) {
+                            let amode = frame.arg1_rsi as i32;
+                            if amode < 0 || (amode & !0x07) != 0 {
+                                return Err(Errno::Einval);
+                            }
+                            proc.fds.lock().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?;
+                            return Ok(0);
+                        }
+                    }
+                }
                 let st = proc.vfs.stat_path_ex(&norm, follow)?;
                 if num == SYS_ACCESS {
                     let amode = frame.arg1_rsi as i32;
@@ -125,6 +137,18 @@ impl XnuSyscallRouter {
                     return Err(Errno::Einval);
                 }
                 let follow = (flag & (AT_SYMLINK_NOFOLLOW_DARWIN | AT_SYMLINK_NOFOLLOW_ANY_DARWIN)) == 0;
+                if num == SYS_FACCESSAT {
+                    if let Ok(canon) = proc.vfs.resolve_path_with_symlinks(&norm, follow) {
+                        if let Some(target_fd) = crate::vfs::parse_dev_fd_path(&canon) {
+                            let amode = frame.arg2_rdx as i32;
+                            if amode < 0 || (amode & !0x07) != 0 {
+                                return Err(Errno::Einval);
+                            }
+                            proc.fds.lock().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?;
+                            return Ok(0);
+                        }
+                    }
+                }
                 let st = proc.vfs.stat_path_ex(&norm, follow)?;
                 if num == SYS_FACCESSAT {
                     let amode = frame.arg2_rdx as i32;

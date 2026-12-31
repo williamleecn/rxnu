@@ -11,22 +11,27 @@
 
 #[path = "apfs_root_mount_p62.rs"]
 mod apfs_root_mount_p62;
+pub(super) use self::apfs_root_mount_p62::build_apfs_vfs_entry;
 
 use super::*;
 use rxnu_apfs::{ApfsError, ApfsNodeKind};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 
-const APFS_ROOT_METADATA_CACHE_BLOCKS: usize = 2_048;
+const APFS_ROOT_METADATA_CACHE_BLOCKS: usize = 8_192;
+const APFS_ROOT_METADATA_READAHEAD_BLOCKS: usize = 8;
 
-static GLOBAL_APFS_OID_PATH_MAP: IrqSpinLock<BTreeMap<(u64, u64), String>> =
-    IrqSpinLock::new(BTreeMap::new());
+static GLOBAL_APFS_OID_PATH_MAP: IrqRwLock<BTreeMap<(u64, u64), String>> =
+    IrqRwLock::new(BTreeMap::new());
 
-fn record_apfs_oid_path(volume_cache_ns: u64, oid: u64, path: &str) {
+pub(super) fn record_apfs_oid_path(volume_cache_ns: u64, oid: u64, path: &str) {
     if oid >= 2 && path.starts_with('/') && !path.contains('\0') {
-        let owned_path = String::from(path);
         let key = (volume_cache_ns, oid);
-        let mut g = GLOBAL_APFS_OID_PATH_MAP.lock();
-        if g.len() >= 16_384 && !g.contains_key(&key) {
+        if GLOBAL_APFS_OID_PATH_MAP.read().contains_key(&key) {
+            return;
+        }
+        let owned_path = String::from(path);
+        let mut g = GLOBAL_APFS_OID_PATH_MAP.write();
+        if g.len() >= 32_768 && !g.contains_key(&key) {
             if let Some(&first_k) = g.keys().next() {
                 g.remove(&first_k);
             }
@@ -35,7 +40,7 @@ fn record_apfs_oid_path(volume_cache_ns: u64, oid: u64, path: &str) {
     }
 }
 
-fn is_whiteout_path_apfs(whiteouts: &alloc::collections::BTreeSet<String>, path: &str) -> bool {
+pub(super) fn is_whiteout_path_apfs(whiteouts: &alloc::collections::BTreeSet<String>, path: &str) -> bool {
     if whiteouts.contains(path) {
         return true;
     }
@@ -99,6 +104,7 @@ impl RamFs {
         let (vol_name, block_size, total_blocks, free_blocks, num_files, num_directories, has_tmp_symlink) = {
             let mut vg = vol.lock();
             vg.set_cache_capacity(APFS_ROOT_METADATA_CACHE_BLOCKS);
+            vg.set_readahead_blocks(APFS_ROOT_METADATA_READAHEAD_BLOCKS);
             let apsb = vg.apsb().clone();
             let has_tmp = vg
                 .lookup_path("/tmp", false)
@@ -115,7 +121,7 @@ impl RamFs {
         };
 
         {
-            let mut g = self.files.lock();
+            let mut g = self.files.write();
             if has_tmp_symlink {
                 let tmp_has_children = g.keys().any(|k| k.starts_with("/tmp/"));
                 if !tmp_has_children && matches!(g.get("/tmp"), Some(VfsEntry::Directory(_))) {
@@ -135,7 +141,7 @@ impl RamFs {
         // Bit 63 = 1 guarantees zero overlap with low-32-bit RamFs IDs and HFS+ `(id << 32)` namespaces.
         let ns_slot = (alloc_file_page_cache_id() & 0x7FFF) << 48;
         let volume_cache_ns = 0x8000_0000_0000_0000u64 | ns_slot;
-        *self.apfs_root.lock() = Some(Arc::new(MountedApfsRoot {
+        *self.apfs_root.write() = Some(Arc::new(MountedApfsRoot {
             vol,
             volume_cache_ns,
             vol_name,
@@ -149,40 +155,66 @@ impl RamFs {
     }
 
     pub fn mounted_apfs_root(&self) -> Option<Arc<MountedApfsRoot>> {
-        self.apfs_root.lock().clone()
+        self.apfs_root.read().clone()
     }
 
     /// Returns `true` when either a lazy HFS+ root or a lazy native APFS root volume is mounted.
     #[inline]
     pub fn has_mounted_disk_root(&self) -> bool {
-        let has_hfs = self.hfs_root.lock().is_some();
-        has_hfs || self.apfs_root.lock().is_some()
+        let has_hfs = self.hfs_root.read().is_some();
+        has_hfs || self.apfs_root.read().is_some()
+    }
+
+    /// O(log N) shared-read lookup against `GLOBAL_APFS_OID_PATH_MAP` for System & Data APFS
+    /// volumes before falling back to `self.files` scan or full B-Tree OID resolution.
+    pub(super) fn lookup_cached_apfs_oid_for_fsgetpath(&self, objid: u64) -> Option<String> {
+        let sys_ns = self.apfs_root.read().as_ref().map(|a| a.volume_cache_ns);
+        let data_ns = self.apfs_data_lazy.read().as_ref().map(|d| d.volume_cache_ns);
+        let g = GLOBAL_APFS_OID_PATH_MAP.read();
+        if let Some(ns) = sys_ns {
+            if let Some(cp) = g.get(&(ns, objid)) {
+                let cp = cp.clone();
+                drop(g);
+                if !self.is_whiteout_unlocked(&cp) {
+                    return Some(cp);
+                }
+                return None;
+            }
+        }
+        if let Some(ns) = data_ns {
+            if let Some(cp) = g.get(&(ns, objid)) {
+                let cp = cp.clone();
+                drop(g);
+                if !self.is_whiteout_unlocked(&cp) {
+                    return Some(cp);
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn resolve_apfs_oid_for_fsgetpath(&self, objid: u64) -> Option<String> {
-        let apfs = self.apfs_root.lock().clone()?;
-        // Bind outside `if let` so `GLOBAL_APFS_OID_PATH_MAP` drops BEFORE `self.hfs_whiteouts.lock()`!
-        let cached_oid_path = {
-            let g = GLOBAL_APFS_OID_PATH_MAP.lock();
-            g.get(&(apfs.volume_cache_ns, objid)).cloned()
-        };
+        let apfs = self.apfs_root.read().clone()?;
+        let cached_oid_path = GLOBAL_APFS_OID_PATH_MAP
+            .read()
+            .get(&(apfs.volume_cache_ns, objid))
+            .cloned();
         if let Some(cp) = cached_oid_path {
-            let whiteout = is_whiteout_path_apfs(&self.hfs_whiteouts.lock(), &cp);
-            if !whiteout {
+            if !self.is_whiteout_unlocked(&cp) {
                 return Some(cp);
             }
         }
         let path_opt = {
             let mut vg = apfs.vol.lock();
-            vg.resolve_oid_to_path(objid).ok()?
+            vg.resolve_oid_to_path(objid).ok().flatten()
         };
-        let p = path_opt?;
-        let whiteout = is_whiteout_path_apfs(&self.hfs_whiteouts.lock(), &p);
-        if whiteout {
-            return None;
+        if let Some(p) = path_opt {
+            if !self.is_whiteout_unlocked(&p) {
+                record_apfs_oid_path(apfs.volume_cache_ns, objid, &p);
+                return Some(p);
+            }
         }
-        record_apfs_oid_path(apfs.volume_cache_ns, objid, &p);
-        Some(p)
+        self.resolve_apfs_data_oid_for_fsgetpath(objid)
     }
 
     pub(super) fn readlink_apfs_root_component_with(

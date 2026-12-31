@@ -34,7 +34,7 @@ pub fn evaluate_mac_syscall(
     match policy.as_str() {
         "Sandbox" => return crate::sandbox::evaluate_sandbox_mac_syscall(proc, call, arg_uptr),
         "ASP" => return crate::sandbox::evaluate_syspolicy_mac_syscall(proc, call, arg_uptr),
-        "Quarantine" => return Ok(0),
+        "Quarantine" => return super::quarantine_resp::evaluate_quarantine_mac_syscall(proc, call, arg_uptr),
         "AMFI" => match call {
             AMFI_SYSCALL_CHECK_DYLD_POLICY_SELF => {
                 if arg_uptr >= 0x1000 {

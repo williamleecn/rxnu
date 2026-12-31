@@ -35,6 +35,9 @@ impl IoRegistry {
             "com.apple.kernel.iokit",
             Arc::clone(&io_resources_svc) as Arc<dyn ServiceInstance>,
         );
+        let _ = crate::apple_keystore::publish_apple_key_store_under_io_resources(
+            &io_resources_entry,
+        );
         let platform_expert_svc = IoPlatformExpertService::new();
         let platform_expert_entry = root.publish_named_child(
             "AppleACPIPlatformExpert",

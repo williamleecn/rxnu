@@ -17,8 +17,7 @@ impl SmpPreemptBalancer {
         let last_tid = tasks.last().map_or(0, |t| t.tid);
         let gen = PROC_CLASSIFY_GEN.load(Ordering::Acquire);
         let key = (tasks.len(), last_tid, gen);
-        self.classify_call_counter = self.classify_call_counter.wrapping_add(1);
-        if key == self.last_classify_key && (self.classify_call_counter & 63) != 0 {
+        if key == self.last_classify_key {
             return;
         }
         self.last_classify_key = key;
@@ -151,10 +150,12 @@ impl SmpPreemptBalancer {
         }
     }
 
-    /// Finds the highest Clutch-scored runnable task inside `ready_deques[cand_cpu]`.
+    /// Finds the highest Clutch-scored runnable task inside `ready_deques[cand_cpu]` using the
+    /// lock-free inline `task_clutch_slots` cache (zero `GLOBAL_CLUTCH_ENGINE` / `GLOBAL_TURNSTILE_ENGINE`
+    /// locks in steady state).
     /// When `tie_break_tail` is `true` (remote work-stealing), equal-priority ties prefer the tail!
     pub(in crate::sched) fn find_best_in_deque(
-        &self,
+        &mut self,
         cand_cpu: usize,
         eval_cpu: usize,
         tasks: &[ScheduledProcess],
@@ -163,20 +164,43 @@ impl SmpPreemptBalancer {
         tie_break_tail: bool,
     ) -> Option<(usize, usize, u64, u8, i8, bool)> {
         let n = tasks.len();
+        let cpus = self.online_cpus.max(1);
+        let q_len = self.ready_deques[cand_cpu].len();
         let mut best: Option<(usize, usize, u64, u8, i8, bool)> = None;
-        for (q_idx, &(tid, hint_idx)) in self.ready_deques[cand_cpu].iter().enumerate() {
-            let Some(pos) = resolve_ready_task_idx(tasks, tid, hint_idx) else { continue };
+        for q_idx in 0..q_len {
+            let (tid, hint_idx) = self.ready_deques[cand_cpu][q_idx];
+            let Some(pos) = resolve_ready_task_idx(tasks, tid, hint_idx) else {
+                continue;
+            };
             if has_from && pos == from_idx && n > 1 {
                 continue;
             }
             let bias = self.task_clutch_prio_bias(&tasks[pos]);
-            let (dyn_prio, _band, aff) = crate::sched::qos_clutch::evaluate_thread_clutch_score_with_bias(
-                tid, eval_cpu, self.online_cpus, bias,
+            let slot = *self.ensure_inline_clutch_slot(pos, tid);
+            let (dyn_prio, _band) = qos_clutch::compute_dynamic_priority_from_cached(
+                slot.cached_qos,
+                slot.cached_eff_prio,
+                slot.realtime,
+                slot.prec_offset,
+                slot.cpu_decay,
+                slot.wakeup_boost,
+                slot.aging_boost,
+                bias,
             );
+            let tag_match =
+                slot.affinity_tag != 0 && ((slot.affinity_tag as usize) % cpus) == eval_cpu;
+            let last_match = slot.last_cpu == (eval_cpu as u8);
+            let aff = tag_match || last_match;
             let better = match best {
                 None => true,
                 Some((_, _, _, bp, _, baff)) => {
-                    if dyn_prio != bp { dyn_prio > bp } else if tie_break_tail { true } else { aff && !baff }
+                    if dyn_prio != bp {
+                        dyn_prio > bp
+                    } else if tie_break_tail {
+                        true
+                    } else {
+                        aff && !baff
+                    }
                 }
             };
             if better {

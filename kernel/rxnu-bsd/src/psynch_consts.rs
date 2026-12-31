@@ -57,6 +57,7 @@ pub const WQ_FLAG_THREAD_EVENT_MANAGER: u64 = 0x0010_0000;
 pub const WQ_FLAG_THREAD_TSD_BASE_SET: u64 = 0x0020_0000;
 pub const WQ_FLAG_THREAD_WORKLOOP: u64 = 0x0040_0000;
 pub const WQ_FLAG_THREAD_OUTSIDEQOS: u64 = 0x0080_0000;
+pub const WQ_FLAG_THREAD_COOPERATIVE: u64 = 0x0100_0000;
 
 /// Darwin `thread_qos_t` class numbers (`osfmk/mach/thread_policy.h`).
 pub const WQ_THREAD_QOS_DEFAULT: u64 = 4;
@@ -77,3 +78,5 @@ pub const DISPATCH_QUEUE_ENQUEUED_ON_MGR: u64 = 0x0000_0040_0000_0000;
 
 /// Apple `libpthread` `_PTHREAD_PRIORITY_EVENT_MANAGER_FLAG` (`1 << 25` in `kevent_qos_s.qos`).
 pub const PTHREAD_PRIORITY_EVENT_MANAGER_FLAG: u32 = 0x0200_0000;
+/// Apple `libpthread` `_PTHREAD_PRIORITY_COOPERATIVE_FLAG` (`1 << 27` in `pthread_priority_t`).
+pub const PTHREAD_PRIORITY_COOPERATIVE_FLAG: u32 = 0x0800_0000;

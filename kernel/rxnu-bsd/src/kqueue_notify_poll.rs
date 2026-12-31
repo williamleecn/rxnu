@@ -4,9 +4,11 @@
 use super::{
     EV_ADD, EV_CLEAR, EV_DELETE, EV_DISABLE, EV_DISPATCH, EV_ENABLE, EV_EOF, EV_ONESHOT,
     EV_RECEIPT, EV_UDATA_SPECIFIC, EV_VANISHED, EVFILT_MACHPORT, EVFILT_PROC, EVFILT_READ,
-    EVFILT_SIGNAL, EVFILT_TIMER, EVFILT_USER, EVFILT_VNODE, EVFILT_WORKLOOP, EVFILT_WRITE,
-    KeventQosWire, Knote, KqueueInstance, MACH_RCV_MSG_FFLAG, NOTE_CHILD, NOTE_EXIT,
-    NOTE_EXITSTATUS, NOTE_FORK, NOTE_RENAME, NOTE_TRACK, NOTE_WL_THREAD_REQUEST,
+    EVFILT_SIGNAL, EVFILT_SOCK, EVFILT_SOCK_ALL_MASK, EVFILT_SOCK_LEVEL_TRIGGER_MASK, EVFILT_TIMER,
+    EVFILT_USER, EVFILT_VNODE, EVFILT_WORKLOOP, EVFILT_WRITE, KeventQosWire, Knote, KqueueInstance,
+    MACH_RCV_MSG_FFLAG, NOTE_CHILD, NOTE_CONNECTED, NOTE_CONNRESET, NOTE_DISCONNECTED, NOTE_EXIT,
+    NOTE_EXITSTATUS, NOTE_FORK, NOTE_READCLOSED, NOTE_RENAME, NOTE_RESUME, NOTE_TRACK,
+    NOTE_WL_THREAD_REQUEST, NOTE_WRITECLOSED, SOCKEV_CONNECTED, SOCKEV_DISCONNECTED,
 };
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -64,8 +66,12 @@ impl KqueueInstance {
                 kn.triggered = true;
             }
         }
+        let changed = !tracked_children.is_empty();
         for (ckey, ckn) in tracked_children {
             g.entry(ckey).or_insert(ckn);
+        }
+        if changed || g.range((EVFILT_PROC, pid as u64, 0)..=(EVFILT_PROC, pid as u64, u64::MAX)).next().is_some() {
+            self.refresh_summary(&g);
         }
     }
 
@@ -75,73 +81,92 @@ impl KqueueInstance {
 
     /// Delivers an `EVFILT_SIGNAL` knote notification when `signo` is posted to the process.
     pub fn notify_signal(&self, signo: u32) {
+        if self.is_empty() {
+            return;
+        }
         let mut g = self.notes.lock();
+        let mut changed = false;
         for (_, kn) in
             g.range_mut((EVFILT_SIGNAL, signo as u64, 0)..=(EVFILT_SIGNAL, signo as u64, u64::MAX))
         {
             kn.data = kn.data.saturating_add(1).max(1);
             kn.triggered = true;
+            changed = true;
+        }
+        if changed {
+            self.refresh_summary(&g);
         }
     }
 
     /// Delivers an `EVFILT_VNODE` notification (`NOTE_DELETE`/`NOTE_WRITE`/`NOTE_EXTEND`/`NOTE_ATTRIB`/
     /// `NOTE_LINK`/`NOTE_RENAME`/`NOTE_REVOKE`/`NOTE_FUNLOCK`) to all knotes watching `canonical_path`.
-    pub fn notify_vnode_event(&self, canonical_path: &str, vnode_fflags: u32) {
+    /// Returns `true` if at least one knote was triggered.
+    pub fn notify_vnode_event(&self, canonical_path: &str, vnode_fflags: u32) -> bool {
+        if !self.has_vnode_watches() {
+            return false;
+        }
         let mut g = self.notes.lock();
+        let mut matched_any = false;
         for (&(filt, _, _), kn) in g.iter_mut() {
             if filt == EVFILT_VNODE && kn.vnode_path.as_deref() == Some(canonical_path) {
                 let matched = kn.watch_fflags & vnode_fflags;
                 if matched != 0 {
                     kn.pending_fflags |= matched;
                     kn.triggered = true;
+                    matched_any = true;
                 }
             }
         }
+        if matched_any {
+            self.refresh_summary(&g);
+        }
+        matched_any
     }
 
     /// Fires `NOTE_RENAME` on all `EVFILT_VNODE` knotes attached to `old_canonical` and updates
     /// their bound vnode path to `new_canonical` so subsequent writes/unlinks continue tracking the open vnode!
-    pub fn notify_vnode_rename(&self, old_canonical: &str, new_canonical: &str) {
+    /// Returns `true` if at least one knote was triggered.
+    pub fn notify_vnode_rename(&self, old_canonical: &str, new_canonical: &str) -> bool {
+        if !self.has_vnode_watches() {
+            return false;
+        }
         let mut g = self.notes.lock();
+        let mut matched_any = false;
         for (&(filt, _, _), kn) in g.iter_mut() {
             if filt == EVFILT_VNODE && kn.vnode_path.as_deref() == Some(old_canonical) {
                 kn.vnode_path = Some(String::from(new_canonical));
                 if (kn.watch_fflags & NOTE_RENAME) != 0 {
                     kn.pending_fflags |= NOTE_RENAME;
                     kn.triggered = true;
+                    matched_any = true;
                 }
             }
         }
+        if matched_any {
+            self.refresh_summary(&g);
+        }
+        matched_any
     }
 
     /// Returns the earliest `monotonic_ns()` deadline among enabled `EVFILT_TIMER` knotes, if any.
+    #[inline]
     pub fn earliest_timer_deadline_ns(&self) -> Option<u64> {
-        self.earliest_timer_deadline_ns_for_bucket(None)
+        let v = self.earliest_timer_ns.load(core::sync::atomic::Ordering::Acquire);
+        (v < u64::MAX).then_some(v)
     }
 
     /// Returns the earliest armed (`< u64::MAX`) `EVFILT_TIMER` deadline, optionally filtered by `EventManager` QoS bucket.
+    #[inline]
     pub fn earliest_timer_deadline_ns_for_bucket(
         &self,
         event_mgr_bucket: Option<bool>,
     ) -> Option<u64> {
-        let g = self.notes.lock();
-        g.values()
-            .filter(|kn| {
-                if !kn.enabled || kn.filter != EVFILT_TIMER || kn.timer_deadline_ns == u64::MAX {
-                    return false;
-                }
-                if let Some(want_mgr) = event_mgr_bucket {
-                    let is_mgr = ((kn.qos as u32)
-                        & crate::psynch_consts::PTHREAD_PRIORITY_EVENT_MANAGER_FLAG)
-                        != 0;
-                    if is_mgr != want_mgr {
-                        return false;
-                    }
-                }
-                true
-            })
-            .map(|kn| kn.timer_deadline_ns)
-            .min()
+        let v = match event_mgr_bucket {
+            None => self.earliest_timer_ns.load(core::sync::atomic::Ordering::Acquire),
+            Some(true) => self.earliest_mgr_timer_ns.load(core::sync::atomic::Ordering::Acquire),
+            Some(false) => self.earliest_non_mgr_timer_ns.load(core::sync::atomic::Ordering::Acquire),
+        };
+        (v < u64::MAX).then_some(v)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -150,11 +175,13 @@ impl KqueueInstance {
         g: &mut BTreeMap<(i16, u64, u64), Knote>,
         ipc: &IpcSpace,
         fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_sock_poll: Option<&dyn Fn(i32) -> Option<rxnu_net::SockEventState>>,
         fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
         vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
         max_events: usize,
         event_mgr_filter: Option<bool>,
         poll_now_ns: u64,
+        in_flight_owner_tid: Option<u64>,
     ) -> Vec<KeventQosWire> {
         let mut ready = Vec::with_capacity(max_events.min(16));
         let mut oneshot_inline = [(0i16, 0u64, 0u64); 8];
@@ -237,6 +264,70 @@ impl KqueueInstance {
                 }
             }
 
+            if kn.filter == EVFILT_SOCK {
+                if let Some(st) = fd_sock_poll.and_then(|sock_fn| sock_fn(kn.ident as i32)) {
+                    let mut fflags = kn.pending_fflags;
+                    let mut level_trigger = 0u32;
+                    if st.conn_reset {
+                        fflags |= NOTE_CONNRESET;
+                    }
+                    if st.connected {
+                        fflags |= NOTE_CONNECTED;
+                        level_trigger |= NOTE_CONNECTED;
+                    }
+                    if st.disconnected {
+                        fflags |= NOTE_DISCONNECTED;
+                        level_trigger |= NOTE_DISCONNECTED;
+                    }
+                    if st.read_closed {
+                        fflags |= NOTE_READCLOSED;
+                        level_trigger |= NOTE_READCLOSED;
+                    }
+                    if st.write_closed {
+                        fflags |= NOTE_WRITECLOSED;
+                        level_trigger |= NOTE_WRITECLOSED;
+                    }
+                    fflags |= NOTE_RESUME;
+                    level_trigger |= NOTE_RESUME;
+
+                    let mask = kn.watch_fflags & EVFILT_SOCK_ALL_MASK;
+                    fflags &= mask;
+                    level_trigger &= mask;
+
+                    let already_delivered =
+                        level_trigger & kn.sock_delivered_level & EVFILT_SOCK_LEVEL_TRIGGER_MASK;
+                    let undelivered = fflags & !already_delivered;
+
+                    if st.last_error != 0 && (kn.sock_delivered_level & (1 << 31)) == 0 {
+                        kn.pending_fflags = undelivered;
+                        kn.data = st.last_error as i64;
+                        kn.sock_eof = true;
+                        kn.triggered = true;
+                        kn.sock_delivered_level |=
+                            (undelivered & EVFILT_SOCK_LEVEL_TRIGGER_MASK) | (1 << 31);
+                    } else if undelivered != 0 {
+                        let mut sockev_state = 0u32;
+                        if st.connected {
+                            sockev_state |= SOCKEV_CONNECTED;
+                        }
+                        if st.disconnected {
+                            sockev_state |= SOCKEV_DISCONNECTED;
+                        }
+                        kn.pending_fflags = undelivered;
+                        kn.data = sockev_state as i64;
+                        kn.sock_eof = false;
+                        kn.triggered = true;
+                        kn.sock_delivered_level |= undelivered & EVFILT_SOCK_LEVEL_TRIGGER_MASK;
+                    } else {
+                        kn.sock_eof = false;
+                        kn.triggered = false;
+                    }
+                } else {
+                    kn.sock_eof = false;
+                    kn.triggered = false;
+                }
+            }
+
             if kn.filter == EVFILT_MACHPORT {
                 let pname = PortName(kn.ident as u32);
                 if (kn.watch_fflags & MACH_RCV_MSG_FFLAG) == 0 {
@@ -296,6 +387,8 @@ impl KqueueInstance {
                 0
             } else if kn.filter == EVFILT_USER {
                 kn.pending_fflags & 0x00FF_FFFF
+            } else if kn.filter == EVFILT_SOCK {
+                kn.pending_fflags
             } else if kn.pending_fflags != 0 {
                 kn.pending_fflags
             } else {
@@ -310,7 +403,9 @@ impl KqueueInstance {
                     } else {
                         0
                     }
-            } else if kn.filter == EVFILT_READ && kn.pty_eof {
+            } else if (kn.filter == EVFILT_READ && kn.pty_eof)
+                || (kn.filter == EVFILT_SOCK && kn.sock_eof)
+            {
                 EV_EOF
             } else {
                 0
@@ -340,7 +435,12 @@ impl KqueueInstance {
             } else if (kn.flags & EV_CLEAR) != 0
                 || matches!(
                     kn.filter,
-                    EVFILT_MACHPORT | EVFILT_WORKLOOP | EVFILT_TIMER | EVFILT_SIGNAL | EVFILT_PROC
+                    EVFILT_MACHPORT
+                        | EVFILT_WORKLOOP
+                        | EVFILT_TIMER
+                        | EVFILT_SIGNAL
+                        | EVFILT_PROC
+                        | EVFILT_SOCK
                 )
             {
                 kn.triggered = false;
@@ -364,6 +464,21 @@ impl KqueueInstance {
             }
         }
 
+        if let Some(owner_tid) = in_flight_owner_tid {
+            const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+            let mut infl = None;
+            for ev in &ready {
+                if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2
+                    && (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0
+                {
+                    let list = infl.get_or_insert_with(|| self.in_flight_oneshots.lock());
+                    let item = (owner_tid, ev.filter, ev.ident, ev.udata);
+                    if !list.contains(&item) {
+                        list.push(item);
+                    }
+                }
+            }
+        }
         for key in &oneshot_inline[..oneshot_inline_len] {
             g.remove(key);
         }

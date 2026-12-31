@@ -31,7 +31,9 @@ impl XnuSyscallRouter {
                 if is_jit && ((flags & MAP_ANON) == 0 || (flags & MAP_FIXED) != 0) {
                     return Err(Errno::Einval);
                 }
-                let prot = VmProt::from_mach_prot_for_jit(prot_raw & 0x07, is_jit)
+                let allow_rwx =
+                    is_jit || (proc.task.is_single_user_null_bootstrap() && (flags & MAP_ANON) != 0);
+                let prot = VmProt::from_mach_prot_for_jit(prot_raw & 0x07, allow_rwx)
                     .map_err(Errno::from_kern_return)?;
                 let is_fixed = (flags & MAP_FIXED) != 0;
                 const DARWIN_MAP_32BIT: i32 = 0x8000;
@@ -58,8 +60,13 @@ impl XnuSyscallRouter {
                     None
                 };
                 let mapped_va = if (flags & MAP_ANON) != 0 {
+                    if is_fixed && (addr & !0xFFFu64) != 0 {
+                        crate::macos_cli_clang_git::unmap_and_flush_shared_file_mmaps(
+                            proc, addr, len,
+                        );
+                    }
                     let mut vm = proc.task.vm.lock();
-                    let res = if is_jit {
+                    let res = if is_jit || (allow_rwx && prot.writable && prot.executable) {
                         vm.map_mmap_anonymous_jit_lazy(addr, is_fixed, len, prot)
                     } else if is_32bit {
                         vm.map_mmap_anonymous_lazy_32bit(addr, is_fixed, len, prot)
@@ -77,6 +84,11 @@ impl XnuSyscallRouter {
                     let use_hw = proc.task.vm.lock().uses_hardware_pmap();
                     let min_total = (file_off as usize).saturating_add(len);
                     let (phys, keep_hw, sim_rw) = shm.prepare_shared_mapping(min_total, use_hw)?;
+                    if is_fixed && (addr & !0xFFFu64) != 0 {
+                        crate::macos_cli_clang_git::unmap_and_flush_shared_file_mmaps(
+                            proc, addr, len,
+                        );
+                    }
                     proc.task
                         .vm
                         .lock()
@@ -85,12 +97,40 @@ impl XnuSyscallRouter {
                         )
                         .map_err(Errno::from_kern_return)?
                 } else {
-                    let (source, reg_backing_opt, fd_open_flags) = {
+                    let (source, reg_backing_opt, fd_open_flags, fd_path_opt) = {
                         let fds_g = proc.fds.lock();
                         let fl = fds_g.get_fd_flags(fd)?;
                         let rb = fds_g.get_regular_file_backing(fd);
                         let src = fds_g.get_file_page_source(fd)?;
-                        (src, rb, fl)
+                        let fp = if crate::sched::boot_audit::is_enabled() {
+                            fds_g.get_fd_path(fd).ok()
+                        } else {
+                            None
+                        };
+                        (src, rb, fl, fp)
+                    };
+                    let source = if let Some(ref p) = fd_path_opt {
+                        crate::sched::boot_audit::record_file_access(
+                            p,
+                            0,
+                            crate::sched::boot_audit::ACC_MMAP,
+                            source.file_len(),
+                        );
+                        if crate::sched::boot_audit::is_dyld_cache_path(p) {
+                            if let Some(tr) = crate::sched::boot_audit::register_dsc_subcache(
+                                p,
+                                source.file_len(),
+                            ) {
+                                crate::sched::boot_audit::DscTrackedPageSource::new(source, tr)
+                                    as alloc::sync::Arc<dyn rxnu_mach::vm::FilePageSource>
+                            } else {
+                                source
+                            }
+                        } else {
+                            source
+                        }
+                    } else {
+                        source
                     };
                     if prot.writable
                         && (flags & MAP_SHARED) != 0
@@ -98,24 +138,96 @@ impl XnuSyscallRouter {
                     {
                         return Err(Errno::Eacces);
                     }
-                    let valid_bytes = source
-                        .file_len()
-                        .saturating_sub(file_off)
-                        .min(len as u64);
-                    let va = proc
-                        .task
-                        .vm
-                        .lock()
-                        .map_mmap_file_lazy(addr, is_fixed, len, prot, source, file_off, valid_bytes)
-                        .map_err(Errno::from_kern_return)?;
-                    if (flags & MAP_SHARED) != 0 {
-                        if let Some((_, r_path, r_buf, r_cid, r_mode)) = reg_backing_opt {
-                            crate::macos_cli_clang_git::register_shared_file_mmap(
-                                proc.pid, va, len, file_off, r_path, r_buf, r_cid, r_mode,
+                    let is_shared = (flags & MAP_SHARED) != 0;
+                    let use_hw = proc.task.vm.lock().uses_hardware_pmap();
+                    let min_total_opt = (file_off as usize).checked_add(len);
+
+                    // True zero-copy shared frames for writable MAP_SHARED regular files (and
+                    // read-only MAP_SHARED readers of already-active shared files), preserving
+                    // instant coherency across same-process MAP_FIXED remaps (IconServices
+                    // `_ISMutableStoreIndex_makeBackedByFileAtURL:`) and cross-process readers.
+                    let shared_reg_shm = if is_shared {
+                        if let (Some((_, ref r_path, ref r_buf, _, r_mode)), Some(min_total)) =
+                            (&reg_backing_opt, min_total_opt)
+                        {
+                            if min_total <= crate::vfs::posix_shm::MAX_POSIX_SHM_BYTES {
+                                if prot.writable {
+                                    Some((
+                                        crate::macos_cli_clang_git::get_or_create_shared_regular_file_shm(
+                                            r_path, r_buf, *r_mode, min_total, use_hw,
+                                        )?,
+                                        min_total,
+                                    ))
+                                } else {
+                                    crate::macos_cli_clang_git::lookup_shared_regular_file_shm(r_buf)
+                                        .map(|s| (s, min_total))
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        if let Some((_, _, ref r_buf, ref r_cid, _)) = reg_backing_opt {
+                            crate::macos_cli_clang_git::sync_shared_regular_file_shm_to_buf(
+                                r_buf, r_cid, use_hw,
                             );
                         }
+                        None
+                    };
+
+                    if let Some((shm, min_total)) = shared_reg_shm {
+                        let (phys, keep_hw, sim_rw) =
+                            shm.prepare_shared_mapping(min_total, use_hw)?;
+                        if is_fixed && (addr & !0xFFFu64) != 0 {
+                            crate::macos_cli_clang_git::unmap_and_flush_shared_file_mmaps(
+                                proc, addr, len,
+                            );
+                        }
+                        let va = proc
+                            .task
+                            .vm
+                            .lock()
+                            .map_mmap_shared_shm(
+                                addr, is_fixed, len, prot, file_off, phys, keep_hw, sim_rw,
+                            )
+                            .map_err(Errno::from_kern_return)?;
+                        if is_shared {
+                            if let Some((_, r_path, r_buf, r_cid, r_mode)) = reg_backing_opt {
+                                crate::macos_cli_clang_git::register_shared_file_mmap(
+                                    proc.pid, va, len, file_off, r_path, r_buf, r_cid, r_mode,
+                                );
+                            }
+                        }
+                        va
+                    } else {
+                        let valid_bytes = source
+                            .file_len()
+                            .saturating_sub(file_off)
+                            .min(len as u64);
+                        if is_fixed && (addr & !0xFFFu64) != 0 {
+                            crate::macos_cli_clang_git::unmap_and_flush_shared_file_mmaps(
+                                proc, addr, len,
+                            );
+                        }
+                        let va = proc
+                            .task
+                            .vm
+                            .lock()
+                            .map_mmap_file_lazy(
+                                addr, is_fixed, len, prot, source, file_off, valid_bytes,
+                            )
+                            .map_err(Errno::from_kern_return)?;
+                        if is_shared {
+                            if let Some((_, r_path, r_buf, r_cid, r_mode)) = reg_backing_opt {
+                                crate::macos_cli_clang_git::register_shared_file_mmap(
+                                    proc.pid, va, len, file_off, r_path, r_buf, r_cid, r_mode,
+                                );
+                            }
+                        }
+                        va
                     }
-                    va
                 };
                 Ok(mapped_va as i64)
             }

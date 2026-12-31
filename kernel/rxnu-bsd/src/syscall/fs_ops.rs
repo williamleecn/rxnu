@@ -71,10 +71,31 @@ fn record_creator_owner_if_nonroot(proc: &BsdProcess, path: &str) {
     }
 }
 
-fn parse_dprotected_mode_and_class(is_dp: bool, raw_cls_or_mode: u64, dp_mode: u64) -> BsdResult<(u16, Option<i32>)> {
-    if !is_dp { return Ok((raw_cls_or_mode as u16, None)); }
+/// XNU `bsd/sys/content_protection.h`: `PROTECTION_CLASS_DIR_NONE` (`0`) and
+/// `PROTECTION_CLASS_DEFAULT` (`-1`, i.e., `0xffff_ffff` on wire — traditional `open(2)` semantics,
+/// used by `containermanagerd` when creating sandboxed `.appex` container metadata files).
+const PROTECTION_CLASS_DIR_NONE: i32 = 0;
+const PROTECTION_CLASS_DEFAULT: i32 = -1;
+
+fn parse_dprotected_mode_and_class(
+    is_dp: bool,
+    oflags: i32,
+    raw_cls_or_mode: u64,
+    dp_mode: u64,
+) -> BsdResult<(u16, Option<i32>)> {
+    if !is_dp {
+        return Ok((raw_cls_or_mode as u16, None));
+    }
+    if (oflags & O_CREAT) == 0 {
+        return Ok((dp_mode as u16, None));
+    }
     let cls = raw_cls_or_mode as i32;
-    if !(1..=7).contains(&cls) { return Err(Errno::Einval); }
+    if cls == PROTECTION_CLASS_DEFAULT || cls == PROTECTION_CLASS_DIR_NONE {
+        return Ok((dp_mode as u16, None));
+    }
+    if !(1..=7).contains(&cls) {
+        return Err(Errno::Einval);
+    }
     Ok((dp_mode as u16, Some(cls)))
 }
 
@@ -100,8 +121,15 @@ impl XnuSyscallRouter {
             SYS_OPEN | SYS_OPEN_NOCANCEL | SYS_OPEN_EXTENDED | SYS_OPEN_DPROTECTED_NP => {
                 let path = resolve_ctty_alias(proc, copyin_cwd_path(proc, frame.arg0_rdi)?);
                 let oflags = frame.arg1_rsi as i32;
-                let (mode, dp_class) = parse_dprotected_mode_and_class(num == SYS_OPEN_DPROTECTED_NP, frame.arg2_rdx, frame.arg4_r8)?;
-                let existed = (oflags & O_CREAT) == 0
+                let (mode, dp_class) = if num == SYS_OPEN_EXTENDED {
+                    (frame.arg4_r8 as u16, None)
+                } else {
+                    parse_dprotected_mode_and_class(num == SYS_OPEN_DPROTECTED_NP, oflags, frame.arg2_rdx, frame.arg4_r8)?
+                };
+                let is_dev_fd = matches!(path.as_str(), "/dev/stdin" | "/dev/stdout" | "/dev/stderr")
+                    || crate::vfs::parse_dev_fd_path(&path).is_some();
+                let existed = is_dev_fd
+                    || (oflags & O_CREAT) == 0
                     || proc.vfs.stat_path_ex(&path, (oflags & (O_NOFOLLOW | O_SYMLINK)) == 0).is_ok();
                 proc.vfs.endpoint_sec.evaluate_auth_event(
                     crate::endpoint_sec_consts::ES_EVENT_TYPE_AUTH_OPEN,
@@ -131,13 +159,16 @@ impl XnuSyscallRouter {
                 if is_gdp && (frame.arg5_r9 & !0x3) != 0 {
                     return Err(Errno::Einval);
                 }
-                let stack_mode = if is_gdp {
+                let stack_mode = if is_gdp && frame.user_rsp != 0 {
                     proc.task.vm.lock().read_user_u64(frame.user_rsp.wrapping_add(8)).unwrap_or(0o644)
                 } else {
                     0o644
                 };
-                let (mode, dp_class) = parse_dprotected_mode_and_class(is_gdp, frame.arg4_r8, stack_mode)?;
-                let existed = (oflags & O_CREAT) == 0
+                let (mode, dp_class) = parse_dprotected_mode_and_class(is_gdp, oflags, frame.arg4_r8, stack_mode)?;
+                let is_dev_fd = matches!(path.as_str(), "/dev/stdin" | "/dev/stdout" | "/dev/stderr")
+                    || crate::vfs::parse_dev_fd_path(&path).is_some();
+                let existed = is_dev_fd
+                    || (oflags & O_CREAT) == 0
                     || proc.vfs.stat_path_ex(&path, (oflags & (O_NOFOLLOW | O_SYMLINK)) == 0).is_ok();
                 let fd = proc.fds.lock().open_guarded_with_mode(&path, oflags, mode, proc.current_umask(), guard_id, frame.arg2_rdx as u32)?;
                 apply_dp_class_if_set(proc, fd, dp_class);
@@ -168,8 +199,11 @@ impl XnuSyscallRouter {
             SYS_OPENAT | SYS_OPENAT_NOCANCEL | SYS_OPENAT_DPROTECTED_NP => {
                 let path = resolve_ctty_alias(proc, copyin_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?);
                 let oflags = frame.arg2_rdx as i32;
-                let (mode, dp_class) = parse_dprotected_mode_and_class(num == SYS_OPENAT_DPROTECTED_NP, frame.arg3_r10, frame.arg5_r9)?;
-                let existed = (oflags & O_CREAT) == 0
+                let (mode, dp_class) = parse_dprotected_mode_and_class(num == SYS_OPENAT_DPROTECTED_NP, oflags, frame.arg3_r10, frame.arg5_r9)?;
+                let is_dev_fd = matches!(path.as_str(), "/dev/stdin" | "/dev/stdout" | "/dev/stderr")
+                    || crate::vfs::parse_dev_fd_path(&path).is_some();
+                let existed = is_dev_fd
+                    || (oflags & O_CREAT) == 0
                     || proc.vfs.stat_path_ex(&path, (oflags & (O_NOFOLLOW | O_SYMLINK)) == 0).is_ok();
                 proc.vfs.endpoint_sec.evaluate_auth_event(
                     crate::endpoint_sec_consts::ES_EVENT_TYPE_AUTH_OPEN,

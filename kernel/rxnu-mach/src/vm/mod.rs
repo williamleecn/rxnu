@@ -21,7 +21,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::arch::USER_CANONICAL_LIMIT;
 use rxnu_hal::mm::{
-    alloc_frame, dealloc_frame, PagePerms, PhysFrame, SimPmap, UserPmap, KERNEL_PMAP, PAGE_SIZE,
+    alloc_frame, alloc_frames_batch, dealloc_frame, dealloc_frames_batch, PagePerms, PhysFrame,
+    SimPmap, UserPmap, KERNEL_PMAP, PAGE_SIZE,
 };
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_hal::HalError;
@@ -60,6 +61,10 @@ pub struct TaskVmSpace {
     pub(in crate::vm) vmas: BTreeMap<u64, VmaArea>,
     pub(in crate::vm) resident: BTreeMap<u64, ResidentPage>,
     pub(in crate::vm) borrowed_ro_pages: usize,
+    pub(in crate::vm) deferred_tlb_frames: Vec<PhysFrame>,
+    pub(in crate::vm) deferred_tlb_unmaps: u32,
+    pub(in crate::vm) deferred_tlb_min_va: u64,
+    pub(in crate::vm) deferred_tlb_max_va: u64,
     pub demand_faults_resolved: u64,
     pub cow_faults_resolved: u64,
     pub file_faults_resolved: u64,
@@ -82,6 +87,10 @@ impl TaskVmSpace {
             vmas: BTreeMap::new(),
             resident: BTreeMap::new(),
             borrowed_ro_pages: 0,
+            deferred_tlb_frames: Vec::new(),
+            deferred_tlb_unmaps: 0,
+            deferred_tlb_min_va: u64::MAX,
+            deferred_tlb_max_va: 0,
             demand_faults_resolved: 0,
             cow_faults_resolved: 0,
             file_faults_resolved: 0,
@@ -98,10 +107,45 @@ impl TaskVmSpace {
             vmas: BTreeMap::new(),
             resident: BTreeMap::new(),
             borrowed_ro_pages: 0,
+            deferred_tlb_frames: Vec::new(),
+            deferred_tlb_unmaps: 0,
+            deferred_tlb_min_va: u64::MAX,
+            deferred_tlb_max_va: 0,
             demand_faults_resolved: 0,
             cow_faults_resolved: 0,
             file_faults_resolved: 0,
         })
+    }
+
+    /// Issues one batched remote TLB shootdown covering all quarantined private unmaps and returns
+    /// their physical frames to `FRAME_ALLOCATOR` under a single lock acquisition.
+    pub fn flush_deferred_tlb_shootdown(&mut self) {
+        if self.deferred_tlb_unmaps == 0 && self.deferred_tlb_frames.is_empty() {
+            return;
+        }
+        if self.deferred_tlb_min_va <= self.deferred_tlb_max_va {
+            let pages = (((self.deferred_tlb_max_va - self.deferred_tlb_min_va)
+                / (PAGE_SIZE as u64))
+                + 1) as usize;
+            self.pmap_mode
+                .shootdown_tlb_range(self.deferred_tlb_min_va, pages);
+        }
+        dealloc_frames_batch(&mut self.deferred_tlb_frames);
+        self.deferred_tlb_unmaps = 0;
+        self.deferred_tlb_min_va = u64::MAX;
+        self.deferred_tlb_max_va = 0;
+    }
+
+    #[inline]
+    pub(in crate::vm) fn flush_deferred_tlb_if_overlaps(&mut self, start_va: u64, size_bytes: usize) {
+        if self.deferred_tlb_unmaps == 0 || size_bytes == 0 {
+            return;
+        }
+        let end_va = start_va.saturating_add(size_bytes as u64);
+        let q_end = self.deferred_tlb_max_va.saturating_add(PAGE_SIZE as u64);
+        if start_va < q_end && end_va > self.deferred_tlb_min_va {
+            self.flush_deferred_tlb_shootdown();
+        }
     }
 
     #[inline]

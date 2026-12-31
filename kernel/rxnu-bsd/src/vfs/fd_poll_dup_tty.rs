@@ -58,6 +58,19 @@ impl FdTable {
         }
     }
 
+    /// Returns XNU `EVFILT_SOCK (-13)` socket lifecycle state for `fd`, or `None` if `fd` is not a socket.
+    pub fn poll_fd_sock_state(&self, fd: i32) -> Option<rxnu_net::SockEventState> {
+        let entry = self.table.get(&fd)?;
+        match &entry.file.entry {
+            VfsEntry::Socket(sid) => self.vfs.net_stack.poll_sock_event_state(*sid),
+            VfsEntry::Vsock(vid) => Some(rxnu_net::SockEventState {
+                connected: self.vfs.vsock.getpeername(*vid).is_ok(),
+                ..Default::default()
+            }),
+            _ => None,
+        }
+    }
+
     /// POSIX `<sys/select.h>` & `<poll.h>` readiness for `fd`: regular files (`RegularFile` and
     /// `StreamingApfsFile`) always report `(true, true)` even when `off >= len` so `read(2)` can
     /// immediately return `0` EOF, while `poll_fd_readiness` preserves `(len - off, true)` for `kqueue`.
@@ -175,6 +188,9 @@ impl FdTable {
             self.vfs.guarded_fd.check_dup2_target(self.owner_pid, new_fd, existing)?;
         }
         let file = Arc::clone(&src.file);
+        if self.table.contains_key(&new_fd) {
+            self.purge_fd_knotes_in_table(new_fd);
+        }
         self.table.insert(new_fd, FdEntry::new(file, false));
         Ok(new_fd)
     }

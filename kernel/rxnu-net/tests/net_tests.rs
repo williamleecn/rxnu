@@ -396,3 +396,153 @@ fn test_wildcard_bind_external_inbound_tcp_handshake() {
     let (n, _) = stack.recvfrom(accepted, &mut rx).unwrap();
     assert_eq!(&rx[..n], b"SSH-2.0-Test\r\n");
 }
+
+#[test]
+fn test_tcp_tls_16k_reads_window_update_and_batch_ack_coalescing() {
+    let mac = [0x52, 0x54, 0x00, 0xE1, 0x00, 0x0E];
+    let gw_mac = [0x52, 0x55, 0x0A, 0x00, 0x03, 0x02];
+    let stack = NetStack::new(mac, [10, 0, 3, 15]);
+    stack.configure_dhcp_lease(&DhcpLease {
+        yiaddr: [10, 0, 3, 15],
+        server_ip: [10, 0, 3, 2],
+        subnet_mask: [255, 255, 255, 0],
+        router_ip: [10, 0, 3, 2],
+        dns_ip: [10, 0, 3, 3],
+        lease_secs: 3600,
+    });
+    stack.insert_arp_entry([10, 0, 3, 2], gw_mac);
+
+    let cli = stack.socket(AF_INET, SOCK_STREAM).unwrap();
+    let peer = SockAddrIn {
+        ip: [104, 16, 132, 229],
+        port: 443,
+    };
+    stack.connect(cli, peer).unwrap();
+    let syn_frames = stack.drain_nic_tx_frames();
+    assert_eq!(syn_frames.len(), 1);
+    // Verify SYN carries 24-byte TCP header (doff=6) with MSS=1460 option `[2, 4, 0x05, 0xB4]`.
+    let syn_tcp = &syn_frames[0][34..];
+    assert_eq!(syn_tcp.len(), 24);
+    assert_eq!(syn_tcp[12] >> 4, 6);
+    assert_eq!(&syn_tcp[20..24], &[2, 4, 0x05, 0xB4]);
+
+    let local_port = stack.getsockname(cli).unwrap().port;
+    let peer_iss = 0x7000_0000u32;
+    let syn_ack = build_ethernet_ipv4_frame(
+        gw_mac,
+        mac,
+        peer.ip,
+        [10, 0, 3, 15],
+        IPPROTO_TCP,
+        1,
+        &build_tcp_segment(
+            peer.ip,
+            [10, 0, 3, 15],
+            443,
+            local_port,
+            peer_iss,
+            0x1001_0001,
+            TCP_SYN | TCP_ACK,
+            65535,
+            &[],
+        ),
+    );
+    stack.ingest_ethernet_frame(&syn_ack).unwrap();
+    let _ = stack.drain_nic_tx_frames();
+
+    // 1. Batch-ingest 10 consecutive 1400B in-order segments -> MUST coalesce into 1 cumulative ACK!
+    let mut peer_seq = peer_iss.wrapping_add(1);
+    let mut batch1 = Vec::new();
+    for i in 0..10u16 {
+        let seg = build_tcp_segment(
+            peer.ip,
+            [10, 0, 3, 15],
+            443,
+            local_port,
+            peer_seq,
+            0x1001_0001,
+            TCP_ACK,
+            65535,
+            &[0x5A; 1400],
+        );
+        batch1.push(build_ethernet_ipv4_frame(
+            gw_mac,
+            mac,
+            peer.ip,
+            [10, 0, 3, 15],
+            IPPROTO_TCP,
+            10 + i,
+            &seg,
+        ));
+        peer_seq = peer_seq.wrapping_add(1400);
+    }
+    assert_eq!(stack.ingest_ethernet_frames_batch(&batch1), 10);
+    let coalesced_acks = stack.drain_nic_tx_frames();
+    assert_eq!(
+        coalesced_acks.len(),
+        1,
+        "10 in-order segments in one batch should coalesce into 1 cumulative ACK"
+    );
+
+    // 2. Fill rx_stream until residual rcv_wnd = 500 (< MSS), simulating SLIRP persist stall state!
+    let target_fill = DEFAULT_TCP_WINDOW - 500;
+    let remaining = target_fill - 14_000;
+    let mut rem = remaining;
+    let mut ip_id = 100u16;
+    while rem > 0 {
+        let take = rem.min(1460);
+        let seg = build_tcp_segment(
+            peer.ip,
+            [10, 0, 3, 15],
+            443,
+            local_port,
+            peer_seq,
+            0x1001_0001,
+            TCP_ACK,
+            65535,
+            &vec![0x77; take],
+        );
+        let frame = build_ethernet_ipv4_frame(
+            gw_mac,
+            mac,
+            peer.ip,
+            [10, 0, 3, 15],
+            IPPROTO_TCP,
+            ip_id,
+            &seg,
+        );
+        stack.ingest_ethernet_frame(&frame).unwrap();
+        peer_seq = peer_seq.wrapping_add(take as u32);
+        rem -= take;
+        ip_id += 1;
+    }
+    let _ = stack.drain_nic_tx_frames();
+    let (_, wnd_before, _, _, _) = stack.socket_tcp_info(cli).unwrap();
+    assert_eq!(wnd_before, 500);
+
+    // 3. Perform a 16 KiB TLS-sized read: previously this left wnd=16884 in the 16384..32768 dead
+    //    zone and emitted ZERO window-update ACKs (causing 5-second SLIRP persist stalls)!
+    let mut tls_buf = vec![0u8; 16_384];
+    let (n1, _) = stack.recvfrom(cli, &mut tls_buf).unwrap();
+    assert_eq!(n1, 16_384);
+    let win_acks_1 = stack.drain_nic_tx_frames();
+    assert_eq!(
+        win_acks_1.len(),
+        1,
+        "first 16 KiB TLS read from rcv_wnd=500 must immediately emit a Window Update ACK"
+    );
+    let adv_wnd_1 = u16::from_be_bytes([win_acks_1[0][48], win_acks_1[0][49]]);
+    assert_eq!(adv_wnd_1, 16_884);
+
+    // Second 16 KiB TLS read advances right edge by another 16,384 -> also emits Window Update ACK!
+    let (n2, _) = stack.recvfrom(cli, &mut tls_buf).unwrap();
+    assert_eq!(n2, 16_384);
+    let win_acks_2 = stack.drain_nic_tx_frames();
+    assert_eq!(
+        win_acks_2.len(),
+        1,
+        "second 16 KiB TLS read advancing rcv_adv by 16 KiB must emit a Window Update ACK"
+    );
+    let adv_wnd_2 = u16::from_be_bytes([win_acks_2[0][48], win_acks_2[0][49]]);
+    assert_eq!(adv_wnd_2, 33_268);
+}

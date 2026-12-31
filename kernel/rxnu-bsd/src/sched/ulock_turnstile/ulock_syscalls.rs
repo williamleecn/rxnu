@@ -113,12 +113,26 @@ fn resolve_unfair_lock_owner_tid(
     None
 }
 
-fn count_ulock_waiters(sched: &SchedulerInner, key: u64) -> usize {
+fn is_tid_running_on_any_cpu(sched: &SchedulerInner, otid: u64) -> bool {
+    if crate::sched::ap_preempt::is_ap_preempt_session_active() {
+        let online = rxnu_hal::smp_tlb::online_cpu_mask();
+        for slot in 0..rxnu_hal::smp_tlb::MAX_SMP_CPUS {
+            if (online & (1u64 << slot)) == 0 {
+                continue;
+            }
+            let idx = crate::sched::ap_preempt::cpu_active_task_idx(slot);
+            if let Some(t) = sched.tasks.get(idx) {
+                if t.tid == otid && !matches!(t.state, SchedProcState::Exited(_)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     sched
         .tasks
         .iter()
-        .filter(|t| matches!(t.state, SchedProcState::BlockedUlock { key: k, .. } if k == key))
-        .count()
+        .any(|t| t.tid == otid && t.state == SchedProcState::Running)
 }
 
 fn check_ulock_memory_matches(
@@ -133,11 +147,33 @@ fn check_ulock_memory_matches(
     }
     let mut vm = proc.task.vm.lock();
     if is_64bit_ulock_opcode(op) {
-        let b = vm.read_user_bytes(uaddr, 8).map_err(|_| Errno::Efault)?;
-        Ok(u64::from_le_bytes(b.try_into().unwrap()) == expected)
+        let mut b = [0u8; 8];
+        vm.read_user_into(uaddr, &mut b).map_err(|_| Errno::Efault)?;
+        Ok(u64::from_le_bytes(b) == expected)
     } else {
-        let b = vm.read_user_bytes(uaddr, 4).map_err(|_| Errno::Efault)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == (expected as u32))
+        let mut b = [0u8; 4];
+        vm.read_user_into(uaddr, &mut b).map_err(|_| Errno::Efault)?;
+        Ok(u32::from_le_bytes(b) == (expected as u32))
+    }
+}
+
+static ULOCK_WAIT_IN_FLIGHT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+struct UlockWaitInFlightGuard;
+
+impl UlockWaitInFlightGuard {
+    #[inline]
+    fn enter() -> Self {
+        ULOCK_WAIT_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for UlockWaitInFlightGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ULOCK_WAIT_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -150,7 +186,14 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
         return ulock_err_action(Errno::Einval, no_errno);
     }
 
-    let (proc, cur_tid) = {
+    // Fast path: resolve the caller's `BsdProcess` from the per-CPU cache without locking
+    // `GLOBAL_PREEMPT_SCHED` so uncontended / already-released `ulock_wait` calls never contend
+    // on the global scheduler spinlock, and blocking calls lock it once instead of twice.
+    let (proc, pre_tid_opt) = if let Some(p) =
+        crate::sched::ap_preempt::lookup_current_cpu_active_proc()
+    {
+        (p, None)
+    } else {
         let mut g = GLOBAL_PREEMPT_SCHED.lock();
         let Some(sched) = g.as_mut() else {
             return ulock_err_action(Errno::Esrch, no_errno);
@@ -158,7 +201,7 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
         sched.stats.bsd_syscalls += 1;
         let cur = sched.active_idx();
         sched.tasks[cur].syscalls_made += 1;
-        (Arc::clone(&sched.tasks[cur].proc), sched.tasks[cur].tid)
+        (Arc::clone(&sched.tasks[cur].proc), Some(sched.tasks[cur].tid))
     };
 
     let uaddr = frame.arg1_rsi;
@@ -170,25 +213,59 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
     let key = resolve_ulock_key(&proc, op_flags, uaddr);
 
     if !matched {
-        let rem = GLOBAL_PREEMPT_SCHED
-            .lock()
-            .as_ref()
-            .map_or(0, |s| count_ulock_waiters(s, key));
-        return SyscallAction::ReturnToUser(rem as i64);
+        if pre_tid_opt.is_none() {
+            crate::sched::record_fast_path_syscalls(1);
+        }
+        return SyscallAction::ReturnToUser(turnstile_waiter_count(key) as i64);
     }
 
-    // Bounded adaptive spin (`ULF_WAIT_ADAPTIVE_SPIN`) when lock owner is currently running on another core!
-    if (op_flags & ULF_WAIT_ADAPTIVE_SPIN) != 0 {
+    // Lock-free XNU adaptive spin (`xnu/bsd/kern/sys_ulock.c` `ulock_wait_continue`): when a
+    // sibling thread of the same process (`CR3`) is actively executing on another hardware core
+    // (e.g. `WindowServer` `CA::OGL::SW` `dispatch_apply` workers completing in 2–15 us), spin
+    // briefly (~20 us) BEFORE locking `GLOBAL_PREEMPT_SCHED` and context-switching!
+    let eligible_spin_op = matches!(
+        op,
+        UL_UNFAIR_LOCK | UL_UNFAIR_LOCK64_SHARED | UL_COMPARE_AND_WAIT | UL_COMPARE_AND_WAIT64
+    );
+    if eligible_spin_op && crate::sched::ap_preempt::is_ap_preempt_session_active() {
+        let cr3 = proc.cr3_phys();
+        let cur_cpu = rxnu_hal::arch::current_cpu_slot();
+        let peer_mask = rxnu_hal::smp_tlb::cpus_matching_cr3_mask(cr3) & !(1u64 << cur_cpu);
+        if peer_mask != 0 {
+            ULOCK_ADAPTIVE_SPINS.fetch_add(1, Ordering::Relaxed);
+            let spin_budget_ns = if (op_flags & ULF_WAIT_ADAPTIVE_SPIN) != 0 {
+                35_000u64
+            } else {
+                20_000u64
+            };
+            let spin_deadline = monotonic_ns().saturating_add(spin_budget_ns);
+            for _ in 0..32 {
+                for _ in 0..48 {
+                    core::hint::spin_loop();
+                }
+                if let Ok(false) = check_ulock_memory_matches(&proc, op, uaddr, expected) {
+                    ULOCK_ADAPTIVE_HITS.fetch_add(1, Ordering::Relaxed);
+                    if pre_tid_opt.is_none() {
+                        crate::sched::record_fast_path_syscalls(1);
+                    }
+                    return SyscallAction::ReturnToUser(turnstile_waiter_count(key) as i64);
+                }
+                if monotonic_ns() >= spin_deadline
+                    || (rxnu_hal::smp_tlb::cpus_matching_cr3_mask(cr3) & !(1u64 << cur_cpu)) == 0
+                {
+                    break;
+                }
+            }
+        }
+    } else if (op_flags & ULF_WAIT_ADAPTIVE_SPIN) != 0
+        && (op == UL_UNFAIR_LOCK || op == UL_UNFAIR_LOCK64_SHARED)
+    {
         let owner_on_core = {
             let g = GLOBAL_PREEMPT_SCHED.lock();
             if let Some(sched) = g.as_ref() {
-                resolve_unfair_lock_owner_tid(&proc, cur_tid, Some(sched), op, expected).is_some_and(|otid| {
-                    otid != cur_tid
-                        && sched
-                            .tasks
-                            .iter()
-                            .any(|t| t.tid == otid && t.state == SchedProcState::Running)
-                })
+                let caller_tid = pre_tid_opt.unwrap_or_else(|| sched.tasks[sched.active_idx()].tid);
+                resolve_unfair_lock_owner_tid(&proc, caller_tid, Some(sched), op, expected)
+                    .is_some_and(|otid| otid != caller_tid && is_tid_running_on_any_cpu(sched, otid))
             } else {
                 false
             }
@@ -199,19 +276,19 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
                 core::hint::spin_loop();
                 if let Ok(false) = check_ulock_memory_matches(&proc, op, uaddr, expected) {
                     ULOCK_ADAPTIVE_HITS.fetch_add(1, Ordering::Relaxed);
-                    let rem = GLOBAL_PREEMPT_SCHED
-                        .lock()
-                        .as_ref()
-                        .map_or(0, |s| count_ulock_waiters(s, key));
-                    return SyscallAction::ReturnToUser(rem as i64);
+                    return SyscallAction::ReturnToUser(turnstile_waiter_count(key) as i64);
                 }
             }
         }
     }
 
     let interruptible = op != UL_UNFAIR_LOCK && op != UL_UNFAIR_LOCK64_SHARED;
-    if interruptible && proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
-        return deliver_ulock_signal_or_eintr(&proc, cur_tid, frame, no_errno);
+    if interruptible && crate::signal::has_any_pending_signal_globally() {
+        if let Some(cur_tid) = pre_tid_opt {
+            if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+                return deliver_ulock_signal_or_eintr(&proc, cur_tid, frame, no_errno);
+            }
+        }
     }
 
     let deadline_ns = if is_wait2 {
@@ -233,25 +310,34 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
     };
 
     let gs_now = current_syscall_user_gs_base();
-    let cr3 = proc.cr3_phys();
-    let saved = frame.to_saved_ring3_context(0, cr3, gs_now);
+    let _in_flight_guard = UlockWaitInFlightGuard::enter();
 
     let mut g = GLOBAL_PREEMPT_SCHED.lock();
     let Some(sched) = g.as_mut() else {
         return SyscallAction::ReturnToUser(0);
     };
-    if !check_ulock_memory_matches(&proc, op, uaddr, expected).unwrap_or(false) {
-        return SyscallAction::ReturnToUser(count_ulock_waiters(sched, key) as i64);
+    let cur = sched.active_idx();
+    let cr3 = sched.tasks[cur].proc.cr3_phys();
+    let saved = frame.to_saved_ring3_context(0, cr3, gs_now);
+    if pre_tid_opt.is_none() {
+        sched.stats.bsd_syscalls += 1;
+        sched.tasks[cur].syscalls_made += 1;
     }
-    if interruptible && proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+    let waiter_tid = sched.tasks[cur].tid;
+    if !check_ulock_memory_matches(&proc, op, uaddr, expected).unwrap_or(false) {
+        return SyscallAction::ReturnToUser(turnstile_waiter_count(key) as i64);
+    }
+    if interruptible
+        && crate::signal::has_any_pending_signal_globally()
+        && proc.signals.lock().has_deliverable_for_thread(proc.pid, waiter_tid)
+    {
         drop(g);
-        return deliver_ulock_signal_or_eintr(&proc, cur_tid, frame, no_errno);
+        return deliver_ulock_signal_or_eintr(&proc, waiter_tid, frame, no_errno);
     }
 
-    let cur = sched.active_idx();
-    let waiter_tid = sched.tasks[cur].tid;
     let owner_tid = resolve_unfair_lock_owner_tid(&proc, waiter_tid, Some(sched), op, expected);
-    register_turnstile_waiter(key, waiter_tid, owner_tid);
+    register_turnstile_waiter_with_hint(key, waiter_tid, owner_tid, cur);
+    drop(_in_flight_guard);
 
     let st = SchedProcState::BlockedUlock {
         key,
@@ -263,8 +349,7 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
         return act;
     }
     detach_turnstile_thread(waiter_tid, false);
-    let rem = count_ulock_waiters(sched, key);
-    SyscallAction::ReturnToUser(rem as i64)
+    SyscallAction::ReturnToUser(turnstile_waiter_count(key) as i64)
 }
 
 pub(crate) fn handle_ulock_wake(frame: &SyscallFrame) -> SyscallAction {
@@ -276,17 +361,6 @@ pub(crate) fn handle_ulock_wake(frame: &SyscallFrame) -> SyscallAction {
         return ulock_err_action(Errno::Einval, no_errno);
     }
 
-    let proc = {
-        let mut g = GLOBAL_PREEMPT_SCHED.lock();
-        let Some(sched) = g.as_mut() else {
-            return ulock_err_action(Errno::Esrch, no_errno);
-        };
-        sched.stats.bsd_syscalls += 1;
-        let cur = sched.active_idx();
-        sched.tasks[cur].syscalls_made += 1;
-        Arc::clone(&sched.tasks[cur].proc)
-    };
-
     let uaddr = frame.arg1_rsi;
     let wake_all = (op_flags & ULF_WAKE_ALL) != 0;
     let wake_thread_flag = (op_flags & ULF_WAKE_THREAD) != 0;
@@ -294,92 +368,158 @@ pub(crate) fn handle_ulock_wake(frame: &SyscallFrame) -> SyscallAction {
         return ulock_err_action(Errno::Einval, no_errno);
     }
 
-    let target_tid = if wake_thread_flag {
-        let pname = PortName(frame.arg2_rdx as u32);
-        let resolved = proc
-            .task
-            .ipc
-            .lock()
-            .lookup_receive_or_send(pname)
-            .ok()
-            .and_then(|p| match p.kobject() {
-                KernelObject::Thread { tid, .. } => Some(*tid),
-                _ => None,
-            });
-        match resolved {
-            Some(tid) => Some(tid),
-            None => return ulock_err_action(Errno::Esrch, no_errno),
+    let needs_proc_prelookup = is_shared_ulock_opcode(op) || wake_thread_flag;
+    // Dekker SeqCst lock-free fast path for process-local `ulock_wake`: only bypass
+    // `GLOBAL_PREEMPT_SCHED.lock()` when BOTH `ULOCK_WAIT_IN_FLIGHT == 0` AND
+    // `ACTIVE_TURNSTILE_COUNT == 0` (or `turnstile_waiter_count(fast_key) == 0` while no
+    // `ulock_wait` is mid-registration), making lost wakeups impossible.
+    if !needs_proc_prelookup {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if ULOCK_WAIT_IN_FLIGHT.load(Ordering::SeqCst) == 0 {
+            if ACTIVE_TURNSTILE_COUNT.load(Ordering::SeqCst) == 0 {
+                return ulock_err_action(Errno::Enoent, no_errno);
+            }
+            let fast_pid = crate::sched::ap_preempt::current_cpu_active_pid();
+            if fast_pid != 0 {
+                let fast_key = ((fast_pid as u64) << 48) | (uaddr & 0x0000_FFFF_FFFF_FFFF);
+                if turnstile_waiter_count(fast_key) == 0
+                    && ULOCK_WAIT_IN_FLIGHT.load(Ordering::SeqCst) == 0
+                {
+                    return ulock_err_action(Errno::Enoent, no_errno);
+                }
+            }
         }
-    } else {
-        None
-    };
-
-    let key = resolve_ulock_key(&proc, op_flags, uaddr);
-    let mut g = GLOBAL_PREEMPT_SCHED.lock();
-    let Some(sched) = g.as_mut() else {
-        return SyscallAction::ReturnToUser(0);
-    };
-
-    let total_waiters = count_ulock_waiters(sched, key);
-    if total_waiters == 0 {
-        let _ = pop_turnstile_waiters_priority_ordered(key, true, None);
-        return ulock_err_action(Errno::Enoent, no_errno);
     }
+    let (pre_key_opt, target_tid) = if needs_proc_prelookup {
+        let proc = {
+            let mut g = GLOBAL_PREEMPT_SCHED.lock();
+            let Some(sched) = g.as_mut() else {
+                return ulock_err_action(Errno::Esrch, no_errno);
+            };
+            sched.stats.bsd_syscalls += 1;
+            let cur = sched.active_idx();
+            sched.tasks[cur].syscalls_made += 1;
+            Arc::clone(&sched.tasks[cur].proc)
+        };
+        let target_tid = if wake_thread_flag {
+            let pname = PortName(frame.arg2_rdx as u32);
+            let resolved = proc
+                .task
+                .ipc
+                .lock()
+                .lookup_receive_or_send(pname)
+                .ok()
+                .and_then(|p| match p.kobject() {
+                    KernelObject::Thread { tid, .. } => Some(*tid),
+                    _ => None,
+                });
+            match resolved {
+                Some(tid) => Some(tid),
+                None => return ulock_err_action(Errno::Esrch, no_errno),
+            }
+        } else {
+            None
+        };
+        (Some(resolve_ulock_key(&proc, op_flags, uaddr)), target_tid)
+    } else {
+        (None, None)
+    };
 
-    let ordered_tids = pop_turnstile_waiters_priority_ordered(key, wake_all, target_tid);
-    let mut woken = 0usize;
-    let rem_after_one = total_waiters.saturating_sub(1) as u64;
+    let woken_for_ap_notify = {
+        let mut g = GLOBAL_PREEMPT_SCHED.lock();
+        let Some(sched) = g.as_mut() else {
+            return if needs_proc_prelookup {
+                SyscallAction::ReturnToUser(0)
+            } else {
+                ulock_err_action(Errno::Esrch, no_errno)
+            };
+        };
+        let key = if let Some(k) = pre_key_opt {
+            k
+        } else {
+            sched.stats.bsd_syscalls += 1;
+            let cur = sched.active_idx();
+            sched.tasks[cur].syscalls_made += 1;
+            let pid = sched.tasks[cur].proc.pid;
+            ((pid as u64) << 48) | (uaddr & 0x0000_FFFF_FFFF_FFFF)
+        };
 
-    if !ordered_tids.is_empty() {
-        for want_tid in ordered_tids {
-            if let Some(t) = sched.tasks.iter_mut().find(|t| {
-                t.tid == want_tid
-                    && matches!(t.state, SchedProcState::BlockedUlock { key: k, .. } if k == key)
-            }) {
+        let total_waiters = turnstile_waiter_count(key);
+        if total_waiters == 0 {
+            return ulock_err_action(Errno::Enoent, no_errno);
+        }
+
+        let ordered_waiters = pop_turnstile_waiters_with_hints(key, wake_all, target_tid);
+        let cur_cpu = rxnu_hal::arch::current_cpu_slot();
+        let can_handoff = crate::sched::ap_preempt::is_ap_preempt_session_active()
+            && !crate::signal::has_any_pending_signal_globally();
+        let mut woken = 0usize;
+        let mut fallback_ready = 0usize;
+        let rem_after_one = total_waiters.saturating_sub(1) as u64;
+
+        for (want_tid, hint_idx) in ordered_waiters {
+            let target_pos = sched
+                .tasks
+                .get(hint_idx)
+                .filter(|t| {
+                    t.tid == want_tid
+                        && matches!(t.state, SchedProcState::BlockedUlock { key: k, .. } if k == key)
+                })
+                .map(|_| hint_idx)
+                .or_else(|| {
+                    sched.tasks.iter().position(|t| {
+                        t.tid == want_tid
+                            && matches!(t.state, SchedProcState::BlockedUlock { key: k, .. } if k == key)
+                    })
+                });
+            if let Some(pos) = target_pos {
+                let t = &mut sched.tasks[pos];
                 t.ctx.rax = if wake_all { 0 } else { rem_after_one };
                 t.ctx.rflags &= !1u64;
-                t.state = SchedProcState::Ready;
+                let mut handed = false;
+                if can_handoff && !t.proc.task.is_task_or_thread_suspended(t.tid) {
+                    if let Some((target_cpu, needs_ipi)) =
+                        crate::sched::ap_preempt::try_claim_idle_ap_and_handoff(
+                            cur_cpu,
+                            pos,
+                            t.tid,
+                            t.ctx,
+                            Arc::clone(&t.proc),
+                        )
+                    {
+                        t.state = SchedProcState::Running;
+                        sched.smp_balancer.clear_ready_idx(pos);
+                        if needs_ipi {
+                            crate::sched::ap_preempt::queue_deferred_ap_wake_mask_on_current_cpu(
+                                1u64 << target_cpu,
+                            );
+                        }
+                        handed = true;
+                    }
+                }
+                if !handed {
+                    t.state = SchedProcState::Ready;
+                    sched.smp_balancer.note_ready_idx(pos);
+                    fallback_ready += 1;
+                }
                 woken += 1;
                 if !wake_all {
                     break;
                 }
             }
         }
-    } else if target_tid.is_none() {
-        // Fallback scan if a waiter was placed directly in `BlockedUlock` without Turnstile registration
-        let mut best_pos: Option<(usize, u8)> = None;
-        for (idx, t) in sched.tasks.iter().enumerate() {
-            if matches!(t.state, SchedProcState::BlockedUlock { key: k, .. } if k == key) {
-                let p = thread_effective_priority(t.tid);
-                if wake_all {
-                    best_pos = Some((idx, p));
-                    break;
-                }
-                if best_pos.map_or(true, |(_, bp)| p > bp) {
-                    best_pos = Some((idx, p));
-                }
-            }
-        }
-        if wake_all {
-            for t in &mut sched.tasks {
-                if matches!(t.state, SchedProcState::BlockedUlock { key: k, .. } if k == key) {
-                    t.ctx.rax = 0;
-                    t.ctx.rflags &= !1u64;
-                    t.state = SchedProcState::Ready;
-                    woken += 1;
-                }
-            }
-        } else if let Some((pos, _)) = best_pos {
-            sched.tasks[pos].ctx.rax = rem_after_one;
-            sched.tasks[pos].ctx.rflags &= !1u64;
-            sched.tasks[pos].state = SchedProcState::Ready;
-            woken = 1;
-        }
-    }
 
-    if woken == 0 {
-        return ulock_err_action(Errno::Enoent, no_errno);
+        if woken == 0 {
+            return ulock_err_action(Errno::Enoent, no_errno);
+        }
+        fallback_ready
+    };
+
+    // Wake idle CPUs AFTER releasing `GLOBAL_PREEMPT_SCHED.lock()` so no core spins on the
+    // scheduler lock across a LAPIC ICR IPI VMEXIT!
+    crate::sched::ap_preempt::flush_deferred_ap_wake_on_current_cpu();
+    if woken_for_ap_notify > 0 {
+        crate::sched::ap_preempt::wake_idle_aps_for_ready_count(woken_for_ap_notify);
     }
-    sched.notify_idle_aps_if_ready();
     SyscallAction::ReturnToUser(0)
 }

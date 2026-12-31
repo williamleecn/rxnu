@@ -71,10 +71,12 @@ impl XnuSyscallRouter {
         let mut ready = {
             let fds_guard = proc.fds.lock();
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            kq.process_kevent_with_vnode(
+            kq.process_kevent_with_vnode_sock(
                 &proc.task.ipc.lock(),
                 Some(&poll_cb),
+                Some(&sock_cb),
                 Some(&vnode_cb),
                 &changes,
                 nevents,
@@ -95,10 +97,12 @@ impl XnuSyscallRouter {
         if late_proc && ready.len() < nevents {
             let fds_guard = proc.fds.lock();
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            ready.extend(kq.process_kevent_with_vnode(
+            ready.extend(kq.process_kevent_with_vnode_sock(
                 &proc.task.ipc.lock(),
                 Some(&poll_cb),
+                Some(&sock_cb),
                 Some(&vnode_cb),
                 &[],
                 nevents - ready.len(),
@@ -218,10 +222,12 @@ impl XnuSyscallRouter {
         let mut ready = {
             let fds_guard = proc.fds.lock();
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            kq.process_kevent64_with_vnode(
+            kq.process_kevent64_with_vnode_sock(
                 &proc.task.ipc.lock(),
                 Some(&poll_cb),
+                Some(&sock_cb),
                 Some(&vnode_cb),
                 &changes,
                 nevents,
@@ -242,10 +248,12 @@ impl XnuSyscallRouter {
         if late_proc && ready.len() < nevents {
             let fds_guard = proc.fds.lock();
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            ready.extend(kq.process_kevent64_with_vnode(
+            ready.extend(kq.process_kevent64_with_vnode_sock(
                 &proc.task.ipc.lock(),
                 Some(&poll_cb),
+                Some(&sock_cb),
                 Some(&vnode_cb),
                 &[],
                 nevents - ready.len(),
@@ -253,6 +261,91 @@ impl XnuSyscallRouter {
         }
         if err_only {
             ready.retain(|ev| (ev.flags & crate::kqueue::EV_ERROR) != 0 && ev.data != 0);
+        } else {
+            for ev in &mut ready {
+                if ev.filter == crate::kqueue::EVFILT_MACHPORT
+                    && (ev.flags & crate::kqueue::EV_ERROR) == 0
+                    && (ev.fflags & crate::kqueue::MACH_RCV_MSG_FFLAG) != 0
+                {
+                    let (rcv_va, rcv_cap) = if ev.ext[0] >= 0x1000
+                        && ev.ext[1] >= (MachMsgHeaderWire::SIZE as u64)
+                    {
+                        (ev.ext[0], ev.ext[1] as usize)
+                    } else {
+                        (0, 0)
+                    };
+                    if rcv_va != 0 {
+                        let popped = proc
+                            .task
+                            .ipc
+                            .lock()
+                            .try_recv_kmsg_from_port_or_pset(PortName(ev.ident as u32))
+                            .ok()
+                            .flatten();
+                        if let Some((qmsg, member_port, member_ctx)) = popped {
+                            let rcv_opts = ev.fflags as u64;
+                            let req_tr = rxnu_mach::kmsg::rcv_trailer_len_for_options(rcv_opts);
+                            match rxnu_mach::kmsg::copyout_mach_message_with_trailer(
+                                &proc.task,
+                                qmsg,
+                                member_port,
+                                member_ctx,
+                                rcv_cap,
+                                req_tr,
+                                req_tr,
+                            ) {
+                                Ok(wire) => {
+                                    if proc.task.vm.lock().write_user_bytes(rcv_va, &wire).is_ok() {
+                                        ev.ext[0] = rcv_va;
+                                        ev.ext[1] = wire.len() as u64;
+                                        ev.data = member_port.raw() as i64;
+                                        ev.fflags = 0;
+                                    }
+                                }
+                                Err((unconsumed_qmsg, needed_len)) => {
+                                    if (rcv_opts & rxnu_mach::kmsg::MACH_RCV_LARGE) != 0 {
+                                        if let Ok(port) = proc
+                                            .task
+                                            .ipc
+                                            .lock()
+                                            .lookup_receive_or_send(member_port)
+                                        {
+                                            port.requeue_kmsg_front(unconsumed_qmsg);
+                                        }
+                                    }
+                                    ev.ext[0] = 0;
+                                    ev.ext[1] = needed_len as u64;
+                                    ev.data = member_port.raw() as i64;
+                                    ev.fflags = rxnu_mach::kmsg::MACH_RCV_TOO_LARGE;
+                                }
+                            }
+                        } else {
+                            if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {
+                                kq.set_knote_enabled_for_udata(
+                                    crate::kqueue::EVFILT_MACHPORT,
+                                    ev.ident,
+                                    ev.udata,
+                                    (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0,
+                                    true,
+                                );
+                            }
+                            ev.filter = 0;
+                        }
+                    } else {
+                        if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {
+                            kq.set_knote_enabled_for_udata(
+                                crate::kqueue::EVFILT_MACHPORT,
+                                ev.ident,
+                                ev.udata,
+                                (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0,
+                                true,
+                            );
+                        }
+                        ev.filter = 0;
+                    }
+                }
+            }
+            ready.retain(|ev| ev.filter != 0);
         }
         if ev_ptr != 0 && !ready.is_empty() {
             let mut out_bytes = Vec::with_capacity(ready.len() * Kevent64Wire::SIZE);

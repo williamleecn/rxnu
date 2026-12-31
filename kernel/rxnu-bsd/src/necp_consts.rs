@@ -50,6 +50,45 @@ pub const NECP_CLIENT_ACTION_ADD_FLOW: u32 = 17;
 pub const NECP_CLIENT_ACTION_REMOVE_FLOW: u32 = 18;
 pub const NECP_CLIENT_ACTION_CLAIM: u32 = 20;
 pub const NECP_CLIENT_ACTION_SIGN: u32 = 21;
+/// Real XNU `necp.h` action opcodes `19..=26` used by macOS 26 `libnetwork.dylib`.
+pub const NECP_CLIENT_ACTION_XNU_CLAIM: u32 = 19;
+pub const NECP_CLIENT_ACTION_GET_INTERFACE_ADDRESS: u32 = 21;
+pub const NECP_CLIENT_ACTION_ACQUIRE_AGENT_TOKEN: u32 = 22;
+pub const NECP_CLIENT_ACTION_VALIDATE: u32 = 23;
+pub const NECP_CLIENT_ACTION_GET_SIGNED_CLIENT_ID: u32 = 24;
+pub const NECP_CLIENT_ACTION_SET_SIGNED_CLIENT_ID: u32 = 25;
+pub const NECP_CLIENT_ACTION_COPY_UPDATED_RESULT_FINAL: u32 = 26;
+
+/// XNU `NECP_CLIENT_RESULT_*` TLV types returned by `NECP_CLIENT_ACTION_COPY_RESULT`.
+pub const NECP_CLIENT_RESULT_CLIENT_ID: u8 = 1;
+pub const NECP_CLIENT_RESULT_POLICY_RESULT: u8 = 2;
+pub const NECP_CLIENT_RESULT_POLICY_RESULT_PARAMETER: u8 = 3;
+pub const NECP_CLIENT_RESULT_FILTER_CONTROL_UNIT: u8 = 4;
+pub const NECP_CLIENT_RESULT_INTERFACE_INDEX: u8 = 5;
+pub const NECP_CLIENT_RESULT_FLAGS: u8 = 7;
+pub const NECP_CLIENT_RESULT_INTERFACE: u8 = 8;
+pub const NECP_CLIENT_RESULT_EFFECTIVE_MTU: u8 = 10;
+pub const NECP_CLIENT_RESULT_INTERFACE_TIME_DELTA: u8 = 17;
+pub const NECP_CLIENT_RESULT_GATEWAY: u8 = 212;
+pub const NECP_CLIENT_RESULT_LINK_QUALITY: u8 = 218;
+
+/// XNU `NECP_CLIENT_RESULT_FLAG_*` bitmask (`xnu/bsd/net/necp.h`).
+pub const NECP_CLIENT_RESULT_FLAG_IS_LOCAL: u32 = 0x0001;
+pub const NECP_CLIENT_RESULT_FLAG_IS_DIRECT: u32 = 0x0002;
+pub const NECP_CLIENT_RESULT_FLAG_HAS_IPV4: u32 = 0x0004;
+pub const NECP_CLIENT_RESULT_FLAG_SATISFIED: u32 = 0x0020;
+pub const NECP_CLIENT_RESULT_FLAG_FLOW_ASSIGNED: u32 = 0x0040;
+pub const NECP_CLIENT_RESULT_FLAG_FLOW_VIABLE: u32 = 0x0080;
+pub const NECP_CLIENT_RESULT_FLAG_IS_GLOBAL_INTERNET: u32 = 0x0010_0000;
+
+/// XNU `struct necp_interface_details` wire length (`116` bytes on macOS 26 x86_64).
+pub const NECP_INTERFACE_DETAILS_BYTES: usize = 116;
+pub const NECP_INTERFACE_FLAG_TXSTART: u32 = 0x0002;
+pub const NECP_INTERFACE_FLAG_HAS_NETMASK: u32 = 0x0080;
+pub const NECP_INTERFACE_FLAG_HAS_BROADCAST: u32 = 0x0100;
+pub const NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST: u32 = 0x0200;
+pub const NECP_INTERFACE_FLAG_HAS_DNS: u32 = 0x0400;
+pub const NECP_INTERFACE_FLAG_IPV4_ROUTABLE: u32 = 0x1000;
 
 /// `necp_session_action` (`#523`) action opcodes (`xnu/bsd/net/necp.h`).
 pub const NECP_SESSION_ACTION_POLICY_ADD: u32 = 1;
@@ -119,6 +158,9 @@ pub const NECP_KERNEL_POLICY_RESULT_SOCKET_SCOPED: u32 = 6;
 /// Wire sizes & subsystem bounds (`xnu/bsd/net/necp.h`).
 pub const NECP_TLV_HEADER_BYTES: usize = 5;
 pub const NECP_UUID_BYTES: usize = 16;
+/// XNU `struct necp_client_add_flow` header (`16B agent_uuid + 16B registration_id + 2B flags + 2B stats_request_count`).
+pub const NECP_ADD_FLOW_HEADER_BYTES: usize = 36;
+pub const NECP_ADD_FLOW_REG_ID_OFFSET: usize = 16;
 pub const NECP_IPV4_BYTES: usize = 4;
 pub const NECP_IPV6_BYTES: usize = 16;
 pub const NECP_POLICY_ID_BYTES: usize = 4;
@@ -127,8 +169,8 @@ pub const NECP_INTERFACE_INFO_BYTES: usize = 24;
 pub const NECP_ROUTE_STATS_BYTES: usize = 32;
 pub const NECP_MAX_BUFFER_SIZE: usize = 65_536;
 pub const NECP_MAX_POLICIES_PER_SESSION: usize = 1_024;
-pub const NECP_MAX_CLIENTS_PER_FD: usize = 1_024;
-pub const NECP_MAX_FLOWS_PER_CLIENT: usize = 256;
+pub const NECP_MAX_CLIENTS_PER_FD: usize = 4_096;
+pub const NECP_MAX_FLOWS_PER_CLIENT: usize = 1_024;
 
 /// Active or staged Darwin NECP kernel policy entry.
 #[derive(Debug, Clone)]
@@ -208,6 +250,82 @@ impl NecpMatchQuery {
                 NecpPolicyCondition::IpProtocol(p) => q.ip_protocol = Some(p),
                 NecpPolicyCondition::LocalAddr(a) => q.local_addr = Some(a),
                 NecpPolicyCondition::RemoteAddr(a) => q.remote_addr = Some(a),
+            }
+        }
+        Ok(q)
+    }
+
+    /// Forgiving TLV parser for `#502 necp_client_action(NECP_CLIENT_ACTION_ADD)`: extracts
+    /// standard query parameters while cleanly ignoring macOS 26 extended `NECP_CLIENT_PARAMETER_*`
+    /// TLVs (`100+` prohibit/require/prefer/flags/parent_id/extended_flags).
+    pub fn from_client_param_tlvs(default_pid: u32, default_uid: u32, buf: &[u8]) -> BsdResult<Self> {
+        let tlvs = parse_necp_tlvs(buf)?;
+        let mut q = Self { pid: default_pid, uid: default_uid, ..Self::default() };
+        for (t, val) in tlvs {
+            match t {
+                NECP_TLV_NIL | NECP_POLICY_CONDITION_ALL_INTERFACES => {}
+                NECP_POLICY_CONDITION_APPLICATION if val.len() == NECP_UUID_BYTES => {
+                    let mut u = [0u8; NECP_UUID_BYTES];
+                    u.copy_from_slice(val);
+                    q.app_uuid = Some(u);
+                }
+                NECP_POLICY_CONDITION_DOMAIN => {
+                    if let Ok(s) = core::str::from_utf8(val) {
+                        let clean = s.trim_end_matches('\0');
+                        if !clean.is_empty() {
+                            q.domain = Some(String::from(clean));
+                        }
+                    }
+                }
+                NECP_POLICY_CONDITION_ACCOUNT => {
+                    if let Ok(s) = core::str::from_utf8(val) {
+                        q.account = Some(String::from(s.trim_end_matches('\0')));
+                    }
+                }
+                NECP_POLICY_CONDITION_PID if val.len() == 4 => {
+                    q.pid = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+                }
+                NECP_POLICY_CONDITION_UID if val.len() == 4 => {
+                    q.uid = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+                }
+                NECP_POLICY_CONDITION_BOUND_INTERFACE => {
+                    if val.len() == 4 {
+                        let idx = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+                        if idx != 0 {
+                            q.bound_interface = Some(String::from(ifindex_to_ifname(idx)));
+                        }
+                    } else if let Ok(s) = core::str::from_utf8(val) {
+                        let clean = s.trim_end_matches('\0');
+                        if !clean.is_empty() {
+                            q.bound_interface = Some(String::from(clean));
+                        }
+                    }
+                }
+                NECP_POLICY_CONDITION_TRAFFIC_CLASS if val.len() == 4 => {
+                    q.traffic_class = Some(u32::from_le_bytes([val[0], val[1], val[2], val[3]]));
+                }
+                NECP_POLICY_CONDITION_IP_PROTOCOL => {
+                    let proto = match val.len() {
+                        1 => Some(val[0] as u16),
+                        2 => Some(u16::from_le_bytes([val[0], val[1]])),
+                        4 => Some(u32::from_le_bytes([val[0], val[1], val[2], val[3]]) as u16),
+                        _ => None,
+                    };
+                    if let Some(p) = proto {
+                        q.ip_protocol = Some(p);
+                    }
+                }
+                NECP_POLICY_CONDITION_LOCAL_ADDR => {
+                    if let Ok(addr) = extract_necp_addr_bytes_pub(val) {
+                        q.local_addr = Some(addr);
+                    }
+                }
+                NECP_POLICY_CONDITION_REMOTE_ADDR => {
+                    if let Ok(addr) = extract_necp_addr_bytes_pub(val) {
+                        q.remote_addr = Some(addr);
+                    }
+                }
+                _ => {}
             }
         }
         Ok(q)

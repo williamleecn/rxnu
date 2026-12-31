@@ -40,6 +40,11 @@ impl Darwin24ParitySubsystem {
             .write()
             .insert((proc.pid, name), port_obj.kuid());
         port_obj.set_context(guard);
+        let mut gf = 0x02u32; // MACH_PORT_STATUS_FLAG_GUARDED
+        if strict {
+            gf |= 0x04 | 0x40; // STRICT_GUARD | GUARD_IMMOVABLE_RECEIVE
+        }
+        port_obj.or_status_flags(gf);
         KernReturn::Success.code() as i64
     }
 
@@ -50,16 +55,21 @@ impl Darwin24ParitySubsystem {
         let opts_va = frame.arg1_rsi;
         let ctx_val = frame.arg2_rdx;
         let out_va = frame.arg3_r10;
-        let opts_flags = if opts_va != 0 {
+        let (opts_flags, opts_qlimit) = if opts_va != 0 {
             proc.task
                 .vm
                 .lock()
-                .read_user_bytes(opts_va, 4)
+                .read_user_bytes(opts_va, 8)
                 .ok()
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .unwrap_or(0)
+                .map(|b| {
+                    (
+                        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                        u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    )
+                })
+                .unwrap_or((0, 5))
         } else {
-            0
+            (0, 5)
         };
         let (pname, port_kuid) = {
             let mut ipc = proc.task.ipc.lock();
@@ -69,6 +79,28 @@ impl Darwin24ParitySubsystem {
                 let _ = ipc.make_send_from_receive(p);
             }
             let kuid = if let Ok(port_obj) = ipc.lookup_receive_or_send(p) {
+                if (opts_flags & 0x02) != 0 {
+                    port_obj.set_qlimit(opts_qlimit);
+                }
+                let mut sf = 0u32;
+                if (opts_flags & 0x04) != 0 {
+                    sf |= 0x01; // TEMPOWNER
+                }
+                if (opts_flags & 0x08) != 0 {
+                    sf |= 0x08; // IMP_DONATION
+                }
+                if (opts_flags & 0x01) != 0 && ctx_val != 0 {
+                    sf |= 0x02; // GUARDED
+                    if (opts_flags & 0x20) != 0 {
+                        sf |= 0x04; // STRICT_GUARD
+                    }
+                    if (opts_flags & 0x80) != 0 {
+                        sf |= 0x40; // GUARD_IMMOVABLE_RECEIVE
+                    }
+                }
+                if sf != 0 {
+                    port_obj.or_status_flags(sf);
+                }
                 if ctx_val != 0 {
                     port_obj.set_context(ctx_val);
                 }
@@ -179,6 +211,7 @@ impl Darwin24ParitySubsystem {
             Ok(()) => {
                 if let Ok(port_obj) = proc.task.ipc.lock().lookup_receive_or_send(PortName(name)) {
                     port_obj.set_context(0);
+                    port_obj.clear_status_flags(0x02 | 0x04 | 0x40);
                 }
                 KernReturn::Success.code() as i64
             }

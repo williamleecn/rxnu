@@ -81,10 +81,23 @@ impl KauthAclExtSubsystem {
         if let Some(attr) = self.get_path_security(norm_path) {
             return Ok((attr.uid, attr.gid, attr.mode));
         }
-        let is_dir_or_root = (st.mode & KAUTH_S_IFMT) == KAUTH_S_IFDIR || st.mode == KAUTH_SYS_ROOT_FILE_MODE;
+        let mut perm = st.mode & KAUTH_POSIX_PERMS_MASK;
+        let is_dir = (st.mode & KAUTH_S_IFMT) == KAUTH_S_IFDIR;
+        if is_dir && !matches!(norm_path, "/private/var/db/mds" | "/var/db/mds") {
+            if let Some(dir_perm) = proc.vfs.get_dir_mode_override(norm_path, follow_leaf) {
+                perm = dir_perm & KAUTH_POSIX_PERMS_MASK;
+            }
+        }
+        if let Some((ov_uid, ov_gid)) = proc.vfs.get_path_owner(norm_path, follow_leaf) {
+            return Ok((ov_uid, ov_gid, perm));
+        }
+        if let Some(vf_uid) = crate::syscall::darwin_var_folder_owner_uid(norm_path) {
+            return Ok((vf_uid, vf_uid, perm));
+        }
+        let is_dir_or_root = is_dir || st.mode == KAUTH_SYS_ROOT_FILE_MODE;
         let def_uid = if is_dir_or_root { 0 } else { proc.euid.load(Ordering::Acquire) };
         let def_gid = if is_dir_or_root { 0 } else { proc.egid.load(Ordering::Acquire) };
-        Ok((def_uid, def_gid, st.mode & KAUTH_POSIX_PERMS_MASK))
+        Ok((def_uid, def_gid, perm))
     }
 
     /// Handles `#278 umask_extended(int newmask, user_addr_t xsecurity)`.

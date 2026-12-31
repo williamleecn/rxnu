@@ -20,34 +20,36 @@ impl RamFs {
         mode: u16,
         contents: Vec<u8>,
     ) -> BsdResult<()> {
-        let mut g = self.files.lock();
-        let norm = self.resolve_with_mounts(&g, path, true)?;
-        let mut existed = false;
-        let mut prev_len = 0usize;
-        if let Some(VfsEntry::RegularFile { cache_id, buf, .. }) = g.get(&norm) {
-            existed = true;
-            prev_len = buf.lock().len();
-            invalidate_global_page_cache_file(cache_id.load(Ordering::Acquire));
-        }
+        let norm = self.resolve_path_unlocked(path, true)?;
         let new_len = contents.len();
-        Self::ensure_parent_dirs_pub(&mut g, &norm);
-        self.hfs_whiteouts.lock().remove(&norm);
         let reg_mode = if (mode & 0o170000) != 0 {
             (mode & 0o170000) | (mode & 0o7777)
         } else {
             0o100000 | (mode & 0o7777)
         };
         let buf_arc = Arc::new(IrqSpinLock::new(contents));
-        g.insert(
-            norm.clone(),
-            VfsEntry::RegularFile {
-                path: norm.clone(),
-                buf: Arc::clone(&buf_arc),
-                cache_id: Arc::new(AtomicU64::new(alloc_file_page_cache_id())),
-                mode: reg_mode,
-            },
-        );
-        drop(g);
+        let (existed, prev_len) = {
+            let mut g = self.files.write();
+            let mut existed = false;
+            let mut prev_len = 0usize;
+            if let Some(VfsEntry::RegularFile { cache_id, buf, .. }) = g.get(&norm) {
+                existed = true;
+                prev_len = buf.lock().len();
+                invalidate_global_page_cache_file(cache_id.load(Ordering::Acquire));
+            }
+            Self::ensure_parent_dirs_pub(&mut g, &norm);
+            g.insert(
+                norm.clone(),
+                VfsEntry::RegularFile {
+                    path: norm.clone(),
+                    buf: Arc::clone(&buf_arc),
+                    cache_id: Arc::new(AtomicU64::new(alloc_file_page_cache_id())),
+                    mode: reg_mode,
+                },
+            );
+            (existed, prev_len)
+        };
+        self.remove_whiteout(&norm);
         let need_fat = self.match_fat32_mount(&norm).is_some();
         let need_apfs = self.has_apfs_rw_target(&norm);
         let snapshot = if need_fat || need_apfs {
@@ -89,12 +91,19 @@ impl RamFs {
 
     pub fn copy_up_streaming_file_for_write(&self, resolved_path: &str) -> BsdResult<VfsEntry> {
         let src_opt = {
-            let g = self.files.lock();
-            match g.get(resolved_path) {
-                Some(VfsEntry::StreamingApfsFile { source, mode, .. }) => {
-                    Some((Arc::clone(source), *mode))
+            let ram_hit = {
+                let g = self.files.read();
+                match g.get(resolved_path) {
+                    Some(VfsEntry::StreamingApfsFile { source, mode, .. }) => {
+                        Some(Ok((Arc::clone(source), *mode)))
+                    }
+                    Some(other) => Some(Err(other.clone())),
+                    None => None,
                 }
-                Some(other) => return Ok(other.clone()),
+            };
+            match ram_hit {
+                Some(Ok(v)) => Some(v),
+                Some(Err(existing)) => return Ok(existing),
                 None => match self.lookup_hfs_fallback(resolved_path) {
                     Some(VfsEntry::StreamingApfsFile { source, mode, .. }) => Some((source, mode)),
                     _ => None,
@@ -112,7 +121,7 @@ impl RamFs {
                 .map_err(Errno::from_kern_return)?;
         }
         crate::dylib_cache::invalidate_cached_hfs_path(resolved_path);
-        let mut g = self.files.lock();
+        let mut g = self.files.write();
         let entry = VfsEntry::RegularFile {
             path: String::from(resolved_path),
             buf: Arc::new(IrqSpinLock::new(bytes)),
@@ -124,15 +133,19 @@ impl RamFs {
     }
 
     pub fn mkdir(&self, path: &str) -> BsdResult<()> {
-        let mut g = self.files.lock();
-        let norm = self.resolve_with_mounts(&g, path, false)?;
-        if g.contains_key(&norm) || self.lookup_hfs_fallback(&norm).is_some() {
+        let norm = self.resolve_path_unlocked(path, false)?;
+        if self.files.read().contains_key(&norm) || self.lookup_hfs_fallback(&norm).is_some() {
             return Err(Errno::Eexist);
         }
-        Self::ensure_parent_dirs_pub(&mut g, &norm);
-        self.hfs_whiteouts.lock().remove(&norm);
-        g.insert(norm.clone(), VfsEntry::Directory(norm.clone()));
-        drop(g);
+        {
+            let mut g = self.files.write();
+            if g.contains_key(&norm) {
+                return Err(Errno::Eexist);
+            }
+            Self::ensure_parent_dirs_pub(&mut g, &norm);
+            g.insert(norm.clone(), VfsEntry::Directory(norm.clone()));
+        }
+        self.remove_whiteout(&norm);
         self.touch_mtime_now(&norm);
         self.touch_parent_mtime_now(&norm);
         self.persist_fat32_mkdir_if_mounted(&norm)?;
@@ -142,12 +155,17 @@ impl RamFs {
     }
 
     pub fn unlink(&self, path: &str) -> BsdResult<()> {
-        let mut g = self.files.lock();
-        let norm = self.resolve_with_mounts(&g, path, false)?;
-        let folded_bflags = self.bsd_flags.lock().get(&self.fold_firmlink_path(&norm)).copied().unwrap_or(0);
+        let norm = self.resolve_path_unlocked(path, false)?;
+        let folded_bflags = self
+            .bsd_flags
+            .read()
+            .get(&self.fold_firmlink_path(&norm))
+            .copied()
+            .unwrap_or(0);
         if (folded_bflags & (UF_IMMUTABLE_DARWIN | SF_IMMUTABLE_DARWIN | SF_NOUNLINK_DARWIN)) != 0 {
             return Err(Errno::Eperm);
         }
+        let mut g = self.files.write();
         match g.get(&norm) {
             Some(VfsEntry::RegularFile { cache_id, .. }) => {
                 let cid = cache_id.load(Ordering::Acquire);
@@ -189,7 +207,7 @@ impl RamFs {
             None => {
                 drop(g);
                 if self.lookup_hfs_fallback(&norm).is_some() {
-                    self.hfs_whiteouts.lock().insert(norm.clone());
+                    self.insert_whiteout(norm.clone());
                     self.remove_mtime_override(&norm);
                     self.touch_parent_mtime_now(&norm);
                     crate::dylib_cache::invalidate_cached_hfs_path(&norm);
@@ -216,7 +234,7 @@ impl RamFs {
         let resolved = self.resolve_path_with_symlinks(path, follow_leaf)?;
         let folded = self.fold_firmlink_path(&resolved);
         let need_copy_up = {
-            let g_pre = self.files.lock();
+            let g_pre = self.files.read();
             matches!(
                 g_pre.get(&folded),
                 None | Some(VfsEntry::StreamingApfsFile { .. })
@@ -225,25 +243,26 @@ impl RamFs {
         if need_copy_up {
             let _ = self.copy_up_streaming_file_for_write(&folded);
         }
-        let mut g = self.files.lock();
-        if let Some(VfsEntry::RegularFile { mode, buf, .. }) = g.get_mut(&folded) {
-            *mode = (*mode & 0o170000) | (new_perm & 0o7777);
-            let updated_mode = *mode;
-            let snap = if self.has_apfs_rw_target(&folded) {
-                Some(buf.lock().clone())
-            } else {
-                None
-            };
-            drop(g);
-            if let Some(ref b) = snap {
-                let _ = self.persist_apfs_rw_file_if_mounted(&folded, updated_mode, b);
+        let in_ram = {
+            let mut g = self.files.write();
+            if let Some(VfsEntry::RegularFile { mode, buf, .. }) = g.get_mut(&folded) {
+                *mode = (*mode & 0o170000) | (new_perm & 0o7777);
+                let updated_mode = *mode;
+                let snap = if self.has_apfs_rw_target(&folded) {
+                    Some(buf.lock().clone())
+                } else {
+                    None
+                };
+                drop(g);
+                if let Some(ref b) = snap {
+                    let _ = self.persist_apfs_rw_file_if_mounted(&folded, updated_mode, b);
+                }
+                self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
+                return Ok(());
             }
-            self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
-            return Ok(());
-        }
-        let exists = g.contains_key(&folded) || self.lookup_hfs_fallback(&folded).is_some();
-        drop(g);
-        if exists {
+            g.contains_key(&folded)
+        };
+        if in_ram || self.lookup_hfs_fallback(&folded).is_some() {
             self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
             return Ok(());
         }

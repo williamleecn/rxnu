@@ -26,7 +26,7 @@ use rxnu_apfs::{ApfsCatalogEntry, ApfsStreamingVolume, ApfsVolume, NativeApfsVol
 use rxnu_fat32::Fat32Volume;
 use rxnu_hfsplus::HfsPlusVolume;
 use rxnu_hal::kprint;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::vm::{
     alloc_file_page_cache_id, invalidate_global_page_cache_file, FilePageSource, TaskVmSpace,
@@ -34,6 +34,7 @@ use rxnu_mach::vm::{
 use rxnu_mach::KernReturn;
 use rxnu_net::NetStack;
 
+mod apfs_data_lazy;
 mod apfs_mount;
 mod apfs_root_mount;
 mod apfs_rw_mount;
@@ -99,7 +100,7 @@ pub fn resolve_cwd_path(cwd: &str, path: &str) -> BsdResult<String> {
 }
 
 pub struct RamFs {
-    files: IrqSpinLock<BTreeMap<String, VfsEntry>>,
+    files: IrqRwLock<BTreeMap<String, VfsEntry>>,
     console_capture: IrqSpinLock<Vec<u8>>,
     pub(super) console_rx_fifo: IrqSpinLock<alloc::collections::VecDeque<u8>>,
     pub(super) echo_to_serial: bool,
@@ -188,24 +189,35 @@ pub struct RamFs {
     proc_kqueues: IrqSpinLock<Vec<(u32, Weak<KqueueInstance>)>>,
     fat32_mounts: IrqSpinLock<Vec<(String, Arc<Fat32Volume>)>>,
     apfs_data_rw: IrqSpinLock<Option<Arc<MountedRwApfsDataVolume>>>,
+    apfs_data_lazy: IrqRwLock<Option<Arc<MountedApfsRoot>>>,
     #[allow(clippy::type_complexity)]
     pub(super) apfs_dynamic_mounts: IrqSpinLock<Vec<(String, Arc<MountedRwApfsDataVolume>)>>,
     pub(super) next_dynamic_disk_unit: AtomicU32,
     pub(super) dynamic_ramdisk_units: IrqSpinLock<BTreeSet<u32>>,
-    hfs_root: IrqSpinLock<Option<Arc<HfsPlusVolume>>>,
-    apfs_root: IrqSpinLock<Option<Arc<MountedApfsRoot>>>,
-    hfs_whiteouts: IrqSpinLock<BTreeSet<String>>,
+    hfs_root: IrqRwLock<Option<Arc<HfsPlusVolume>>>,
+    apfs_root: IrqRwLock<Option<Arc<MountedApfsRoot>>>,
+    hfs_whiteouts: IrqRwLock<BTreeSet<String>>,
+    has_hfs_whiteouts: AtomicBool,
     posix_shm: IrqSpinLock<BTreeMap<String, Arc<PosixShmObject>>>,
     #[allow(clippy::type_complexity)]
     xattr_overlay: IrqSpinLock<BTreeMap<String, BTreeMap<String, Option<Vec<u8>>>>>,
-    mtime_overrides: IrqSpinLock<BTreeMap<String, (i64, i64)>>,
+    mtime_overrides: IrqRwLock<BTreeMap<String, (i64, i64)>>,
     last_mtime_ns: AtomicU64,
-    pub(super) bsd_flags: IrqSpinLock<BTreeMap<String, u32>>,
-    pub(super) owner_overrides: IrqSpinLock<BTreeMap<String, (u32, u32)>>,
-    pub(super) dir_mode_overrides: IrqSpinLock<BTreeMap<String, u16>>,
+    pub(super) bsd_flags: IrqRwLock<BTreeMap<String, u32>>,
+    pub(super) owner_overrides: IrqRwLock<BTreeMap<String, (u32, u32)>>,
+    pub(super) dir_mode_overrides: IrqRwLock<BTreeMap<String, u16>>,
     #[allow(clippy::type_complexity)]
     scm_rights_queues: IrqSpinLock<BTreeMap<u32, alloc::collections::VecDeque<Vec<Arc<OpenFile>>>>>,
     data_firmlinks_active: AtomicBool,
+}
+
+/// Recognizes XNU `devfs`/`fdescfs` per-process descriptor paths `/dev/fd/<N>`.
+pub fn parse_dev_fd_path(path: &str) -> Option<i32> {
+    let rest = path.strip_prefix("/dev/fd/")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<i32>().ok().filter(|&n| n >= 0)
 }
 
 impl RamFs {
@@ -229,6 +241,28 @@ impl RamFs {
         init.insert(String::from("/dev/zero"), VfsEntry::CharZero);
         init.insert(String::from("/dev/urandom"), VfsEntry::CharRandom);
         init.insert(String::from("/dev/random"), VfsEntry::CharRandom);
+        init.insert(String::from("/dev/fd"), VfsEntry::Directory(String::from("/dev/fd")));
+        init.insert(
+            String::from("/dev/stdin"),
+            VfsEntry::Symlink {
+                path: String::from("/dev/stdin"),
+                target: String::from("fd/0"),
+            },
+        );
+        init.insert(
+            String::from("/dev/stdout"),
+            VfsEntry::Symlink {
+                path: String::from("/dev/stdout"),
+                target: String::from("fd/1"),
+            },
+        );
+        init.insert(
+            String::from("/dev/stderr"),
+            VfsEntry::Symlink {
+                path: String::from("/dev/stderr"),
+                target: String::from("fd/2"),
+            },
+        );
         Self::seed_phase_dev_nodes(&mut init);
         init.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         init.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
@@ -236,7 +270,7 @@ impl RamFs {
         init.insert(String::from("/dev/ttys000"), VfsEntry::PtySlave(Arc::clone(&pty0)));
         init.insert(String::from("/dev/hid0"), VfsEntry::HidDevice(Arc::clone(&hid)));
         let vfs = Arc::new(Self {
-            files: IrqSpinLock::new(init),
+            files: IrqRwLock::new(init),
             console_capture: IrqSpinLock::new(Vec::new()),
             console_rx_fifo: IrqSpinLock::new(alloc::collections::VecDeque::with_capacity(256)),
             echo_to_serial,
@@ -325,19 +359,21 @@ impl RamFs {
             proc_kqueues: IrqSpinLock::new(Vec::new()),
             fat32_mounts: IrqSpinLock::new(Vec::new()),
             apfs_data_rw: IrqSpinLock::new(None),
+            apfs_data_lazy: IrqRwLock::new(None),
             apfs_dynamic_mounts: IrqSpinLock::new(Vec::new()),
             next_dynamic_disk_unit: AtomicU32::new(hdix_ramdisk::DYNAMIC_RAMDISK_FIRST_UNIT),
             dynamic_ramdisk_units: IrqSpinLock::new(BTreeSet::new()),
-            hfs_root: IrqSpinLock::new(None),
-            apfs_root: IrqSpinLock::new(None),
-            hfs_whiteouts: IrqSpinLock::new(BTreeSet::new()),
+            hfs_root: IrqRwLock::new(None),
+            apfs_root: IrqRwLock::new(None),
+            hfs_whiteouts: IrqRwLock::new(BTreeSet::new()),
+            has_hfs_whiteouts: AtomicBool::new(false),
             posix_shm: IrqSpinLock::new(BTreeMap::new()),
             xattr_overlay: IrqSpinLock::new(BTreeMap::new()),
-            mtime_overrides: IrqSpinLock::new(BTreeMap::new()),
+            mtime_overrides: IrqRwLock::new(BTreeMap::new()),
             last_mtime_ns: AtomicU64::new(0),
-            bsd_flags: IrqSpinLock::new(BTreeMap::new()),
-            owner_overrides: IrqSpinLock::new(BTreeMap::new()),
-            dir_mode_overrides: IrqSpinLock::new(BTreeMap::new()),
+            bsd_flags: IrqRwLock::new(BTreeMap::new()),
+            owner_overrides: IrqRwLock::new(BTreeMap::new()),
+            dir_mode_overrides: IrqRwLock::new(BTreeMap::new()),
             scm_rights_queues: IrqSpinLock::new(BTreeMap::new()),
             data_firmlinks_active: AtomicBool::new(false),
         });
@@ -350,11 +386,51 @@ impl RamFs {
     }
 
     pub fn enable_oslog_device(&self) {
-        let mut g = self.files.lock();
+        let mut g = self.files.write();
         g.insert(String::from("/dev/oslog"), VfsEntry::OsLog { stream: false });
         g.insert(String::from("/dev/oslog_stream"), VfsEntry::OsLog { stream: true });
         g.insert(String::from("/dev/klog"), VfsEntry::OsLog { stream: true });
         Self::seed_phase_dev_nodes(&mut g);
+    }
+
+    #[inline]
+    pub(super) fn is_whiteout_unlocked(&self, path: &str) -> bool {
+        if !self.has_hfs_whiteouts.load(Ordering::Acquire) {
+            return false;
+        }
+        let wo = self.hfs_whiteouts.read();
+        apfs_root_mount::is_whiteout_path_apfs(&wo, path)
+    }
+
+    #[inline]
+    pub(super) fn insert_whiteout(&self, path: String) {
+        self.hfs_whiteouts.write().insert(path);
+        self.has_hfs_whiteouts.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn remove_whiteout(&self, path: &str) {
+        if self.has_hfs_whiteouts.load(Ordering::Acquire) {
+            let mut wo = self.hfs_whiteouts.write();
+            wo.remove(path);
+            if wo.is_empty() {
+                self.has_hfs_whiteouts.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_ramfs_overlay_or_symlink_prefix_unlocked(&self, path: &str) -> bool {
+        let map = self.files.read();
+        if map.contains_key(path) {
+            return true;
+        }
+        for (idx, b) in path.bytes().enumerate().skip(1) {
+            if b == b'/' && matches!(map.get(&path[..idx]), Some(VfsEntry::Symlink { .. })) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn fill_random_bytes(&self, dst: &mut [u8]) {

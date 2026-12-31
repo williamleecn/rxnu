@@ -283,12 +283,13 @@ impl IokitMigServer {
         match req_hdr.msgh_id {
             MIG_HOST_INFO => match flavor {
                 1 => {
+                    let cpu_subtype = if rxnu_hal::arch::is_xsave_avx_active() { 8 } else { 3 };
                     let vals: [u32; 12] = [
                         ncpus,
                         ncpus,
                         0x8000_0000,
                         0x0100_0007,
-                        3,
+                        cpu_subtype,
                         1,
                         ncpus,
                         ncpus,

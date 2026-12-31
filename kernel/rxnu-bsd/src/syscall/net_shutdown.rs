@@ -122,8 +122,11 @@ pub(super) fn handle_sys_bind(
         if let Ok(sun_p) = core::str::from_utf8(&path_slice[..end]) {
             let cwd = proc.cwd.lock().clone();
             if let Ok(abs_p) = crate::vfs::resolve_cwd_path(&cwd, sun_p) {
-                let _ = proc.vfs.insert_file_with_mode(&abs_p, 0o140755, vec![]);
-                proc.vfs.net_stack.set_unix_socket_path(sid, &abs_p);
+                let canon_p = crate::connectx::ConnectxSubsystem::canonicalize_unix_socket_path(
+                    proc, &abs_p,
+                );
+                let _ = proc.vfs.insert_file_with_mode(&canon_p, 0o140755, vec![]);
+                proc.vfs.net_stack.set_unix_socket_path(sid, &canon_p);
             }
         }
         let sa = SockAddrIn {

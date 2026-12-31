@@ -40,7 +40,7 @@ impl NecpSubsystem {
                 } else {
                     Vec::new()
                 };
-                let query = NecpMatchQuery::from_tlvs(proc.pid, proc.euid.load(Ordering::Relaxed), &raw_params)?;
+                let query = NecpMatchQuery::from_client_param_tlvs(proc.pid, proc.euid.load(Ordering::Relaxed), &raw_params)?;
                 let cached_result = self.evaluate_query(&query);
                 let client_id = self.mint_uuid(hid, proc.pid);
                 {
@@ -56,6 +56,7 @@ impl NecpSubsystem {
                             raw_parameters: raw_params,
                             query,
                             cached_result,
+                            result_dirty: true,
                             flows: BTreeSet::new(),
                             rx_packets: 1,
                             rx_bytes: 64,
@@ -98,32 +99,64 @@ impl NecpSubsystem {
                 }
                 Ok(raw.len() as i64)
             }
-            NECP_CLIENT_ACTION_COPY_RESULT | NECP_CLIENT_ACTION_COPY_UPDATED_RESULT => {
+            NECP_CLIENT_ACTION_COPY_RESULT
+            | NECP_CLIENT_ACTION_COPY_UPDATED_RESULT
+            | NECP_CLIENT_ACTION_COPY_UPDATED_RESULT_FINAL => {
                 if buf_uptr == 0 || buf_size < NECP_AGGREGATE_RESULT_BYTES {
                     return Err(Errno::Einval);
                 }
-                let res = if cid_uptr == 0 && cid_len == 0 {
-                    NecpAggregateResult {
-                        policy_result: NECP_KERNEL_POLICY_RESULT_PASS,
-                        policy_result_parameter: 0,
-                        routed_ifindex: NECP_IFINDEX_EN0,
-                        matched_policy_id: 0,
-                        filter_control_unit: 0,
-                        flow_divert_unit: 0,
-                    }
+                let updated_only = action == NECP_CLIENT_ACTION_COPY_UPDATED_RESULT
+                    || action == NECP_CLIENT_ACTION_COPY_UPDATED_RESULT_FINAL;
+                let (cid, res, remote_addr, has_flow) = if cid_uptr == 0 && cid_len == 0 {
+                    (
+                        [0u8; NECP_UUID_BYTES],
+                        NecpAggregateResult {
+                            policy_result: NECP_KERNEL_POLICY_RESULT_PASS,
+                            policy_result_parameter: 0,
+                            routed_ifindex: NECP_IFINDEX_EN0,
+                            matched_policy_id: 0,
+                            filter_control_unit: 0,
+                            flow_divert_unit: 0,
+                        },
+                        None,
+                        false,
+                    )
                 } else {
                     let cid = Self::read_uuid(proc, cid_uptr, cid_len)?;
-                    self.client_handles
-                        .lock()
-                        .get(&hid)
+                    let mut guards = self.client_handles.lock();
+                    let rec = guards
+                        .get_mut(&hid)
                         .ok_or(Errno::Ebadf)?
                         .clients
-                        .get(&cid)
-                        .map(|c| c.cached_result)
-                        .ok_or(Errno::Enoent)?
+                        .get_mut(&cid)
+                        .ok_or(Errno::Enoent)?;
+                    if updated_only && buf_size > NECP_AGGREGATE_RESULT_BYTES && !rec.result_dirty {
+                        return Err(Errno::Enoent);
+                    }
+                    rec.result_dirty = false;
+                    (
+                        cid,
+                        rec.cached_result,
+                        rec.query.remote_addr.clone(),
+                        !rec.flows.is_empty(),
+                    )
                 };
-                Self::write_user(proc, buf_uptr, &res.to_bytes())?;
-                Ok(NECP_AGGREGATE_RESULT_BYTES as i64)
+                if buf_size == NECP_AGGREGATE_RESULT_BYTES {
+                    Self::write_user(proc, buf_uptr, &res.to_bytes())?;
+                    Ok(NECP_AGGREGATE_RESULT_BYTES as i64)
+                } else {
+                    let tlvs = encode_necp_client_result_tlvs(
+                        &cid,
+                        &res,
+                        remote_addr.as_deref(),
+                        has_flow,
+                    );
+                    if buf_size < tlvs.len() {
+                        return Err(Errno::Enomem);
+                    }
+                    Self::write_user(proc, buf_uptr, &tlvs)?;
+                    Ok(tlvs.len() as i64)
+                }
             }
             NECP_CLIENT_ACTION_COPY_LIST => {
                 if buf_uptr == 0 || buf_size < 4 {
@@ -148,8 +181,21 @@ impl NecpSubsystem {
                 Ok(out.len() as i64)
             }
             NECP_CLIENT_ACTION_COPY_INTERFACE => {
+                if buf_uptr == 0 {
+                    return Err(Errno::Einval);
+                }
+                if cid_len == 4 {
+                    if cid_uptr == 0 || buf_size < NECP_INTERFACE_DETAILS_BYTES {
+                        return Err(Errno::Einval);
+                    }
+                    let raw_idx = Self::read_user(proc, cid_uptr, 4)?;
+                    let ifidx = u32::from_le_bytes([raw_idx[0], raw_idx[1], raw_idx[2], raw_idx[3]]);
+                    let details = encode_necp_interface_details(ifidx).ok_or(Errno::Enoent)?;
+                    Self::write_user(proc, buf_uptr, &details)?;
+                    return Ok(0);
+                }
                 let cid = Self::read_uuid(proc, cid_uptr, cid_len)?;
-                if buf_uptr == 0 || buf_size < NECP_INTERFACE_INFO_BYTES {
+                if buf_size < NECP_INTERFACE_INFO_BYTES {
                     return Err(Errno::Einval);
                 }
                 let ifindex = self.client_handles.lock().get(&hid).ok_or(Errno::Ebadf)?.clients.get(&cid).map(|c| c.cached_result.routed_ifindex).ok_or(Errno::Enoent)?;
@@ -203,6 +249,7 @@ impl NecpSubsystem {
                         for (cid, agg) in refreshed {
                             if let Some(c) = cfd.clients.get_mut(&cid) {
                                 c.cached_result = agg;
+                                c.result_dirty = true;
                             }
                         }
                     }
@@ -211,7 +258,28 @@ impl NecpSubsystem {
             }
             NECP_CLIENT_ACTION_ADD_FLOW => {
                 let cid = Self::read_uuid(proc, cid_uptr, cid_len)?;
+                if buf_uptr != 0 {
+                    if buf_size != NECP_UUID_BYTES && buf_size < NECP_ADD_FLOW_HEADER_BYTES {
+                        return Err(Errno::Einval);
+                    }
+                    if buf_size > NECP_MAX_BUFFER_SIZE {
+                        return Err(Errno::Einval);
+                    }
+                }
                 let flow_id = self.mint_uuid(hid, proc.pid);
+                if buf_uptr != 0 {
+                    if buf_size >= NECP_ADD_FLOW_HEADER_BYTES {
+                        // XNU `struct necp_client_add_flow`:
+                        //   [0..16]  agent_uuid (input, preserved)
+                        //   [16..32] registration_id (output, minted unique UUID)
+                        //   [32..34] flags, [34..36] stats_request_count (preserved)
+                        let _ = Self::read_user(proc, buf_uptr, NECP_ADD_FLOW_HEADER_BYTES)?;
+                        Self::write_user(proc, buf_uptr + NECP_ADD_FLOW_REG_ID_OFFSET as u64, &flow_id)?;
+                    } else {
+                        // Legacy 16-byte direct UUID output buffer.
+                        Self::write_user(proc, buf_uptr, &flow_id)?;
+                    }
+                }
                 {
                     let mut guards = self.client_handles.lock();
                     let c = guards.get_mut(&hid).ok_or(Errno::Ebadf)?.clients.get_mut(&cid).ok_or(Errno::Enoent)?;
@@ -224,42 +292,34 @@ impl NecpSubsystem {
                     c.rx_packets = c.rx_packets.saturating_add(1);
                     c.rx_bytes = c.rx_bytes.saturating_add(128);
                 }
-                if buf_uptr != 0 {
-                    if buf_size < NECP_UUID_BYTES {
-                        return Err(Errno::Einval);
-                    }
-                    Self::write_user(proc, buf_uptr, &flow_id)?;
-                }
                 self.active_flows.fetch_add(1, Ordering::Relaxed);
                 Ok(0)
             }
             NECP_CLIENT_ACTION_REMOVE_FLOW => {
+                // XNU `necp_client_remove_flow`: `client_id` carries `flow_id` (`registration_id`),
+                // and optional `buffer` carries `struct ifnet_stats_per_flow` (NOT a second flow UUID).
                 let id = Self::read_uuid(proc, cid_uptr, cid_len)?;
-                let explicit_flow = if buf_uptr != 0 && buf_size >= NECP_UUID_BYTES {
-                    Some(Self::read_uuid(proc, buf_uptr, NECP_UUID_BYTES)?)
-                } else {
-                    None
-                };
                 let mut removed_one = false;
                 {
                     let mut guards = self.client_handles.lock();
                     let cfd = guards.get_mut(&hid).ok_or(Errno::Ebadf)?;
-                    if let Some(fid) = explicit_flow {
-                        if let Some(c) = cfd.clients.get_mut(&id) {
-                            removed_one = c.flows.remove(&fid);
+                    for c in cfd.clients.values_mut() {
+                        if c.flows.remove(&id) {
+                            removed_one = true;
+                            break;
                         }
-                    } else {
-                        for c in cfd.clients.values_mut() {
-                            if c.flows.remove(&id) {
-                                removed_one = true;
-                                break;
+                    }
+                    if !removed_one && buf_uptr != 0 && buf_size == NECP_UUID_BYTES {
+                        if let Ok(explicit_flow) = Self::read_uuid(proc, buf_uptr, NECP_UUID_BYTES) {
+                            if let Some(c) = cfd.clients.get_mut(&id) {
+                                removed_one = c.flows.remove(&explicit_flow);
                             }
                         }
-                        if !removed_one {
-                            if let Some(c) = cfd.clients.get_mut(&id) {
-                                if let Some(first_fid) = c.flows.iter().next().copied() {
-                                    removed_one = c.flows.remove(&first_fid);
-                                }
+                    }
+                    if !removed_one {
+                        if let Some(c) = cfd.clients.get_mut(&id) {
+                            if let Some(first_fid) = c.flows.iter().next().copied() {
+                                removed_one = c.flows.remove(&first_fid);
                             }
                         }
                     }
@@ -272,11 +332,43 @@ impl NecpSubsystem {
             }
             NECP_CLIENT_ACTION_COPY_CLIENT_UPDATE
             | NECP_CLIENT_ACTION_COPY_AGENT
-            | NECP_CLIENT_ACTION_REQUEST_NEXUS_INSTANCE => Err(Errno::Enoent),
+            | NECP_CLIENT_ACTION_REQUEST_NEXUS_INSTANCE
+            | NECP_CLIENT_ACTION_MAP_SYSCTLS
+            | NECP_CLIENT_ACTION_ACQUIRE_AGENT_TOKEN => Err(Errno::Enoent),
+            NECP_CLIENT_ACTION_GET_INTERFACE_ADDRESS => {
+                if cid_len == 4 && cid_uptr != 0 && buf_uptr != 0 && buf_size >= 16 {
+                    let raw_idx = Self::read_user(proc, cid_uptr, 4)?;
+                    let ifidx = u32::from_le_bytes([raw_idx[0], raw_idx[1], raw_idx[2], raw_idx[3]]);
+                    let req = Self::read_user(proc, buf_uptr, buf_size.min(128))?;
+                    if req.len() >= 2 && req[1] == 2 {
+                        let mut sin = [0u8; 16];
+                        sin[0] = 16; // sin_len
+                        sin[1] = 2;  // AF_INET
+                        let ip: [u8; 4] = match ifidx {
+                            NECP_IFINDEX_LO0 => [127, 0, 0, 1],
+                            NECP_IFINDEX_EN0 => [10, 0, 3, 15],
+                            NECP_IFINDEX_EN1 => [10, 0, 4, 15],
+                            _ => return Err(Errno::Enoent),
+                        };
+                        sin[4..8].copy_from_slice(&ip);
+                        Self::write_user(proc, buf_uptr, &sin)?;
+                        return Ok(0);
+                    }
+                    return Err(Errno::Enoent);
+                }
+                if buf_uptr != 0 && buf_size > 0 {
+                    let zlen = buf_size.min(NECP_MAX_BUFFER_SIZE);
+                    Self::write_user(proc, buf_uptr, &vec![0u8; zlen])?;
+                }
+                Ok(0)
+            }
             NECP_CLIENT_ACTION_AGENT
             | NECP_CLIENT_ACTION_AGENT_USE
+            | NECP_CLIENT_ACTION_XNU_CLAIM
             | NECP_CLIENT_ACTION_CLAIM
-            | NECP_CLIENT_ACTION_SIGN => {
+            | NECP_CLIENT_ACTION_VALIDATE
+            | NECP_CLIENT_ACTION_GET_SIGNED_CLIENT_ID
+            | NECP_CLIENT_ACTION_SET_SIGNED_CLIENT_ID => {
                 if buf_uptr != 0 && buf_size > 0 {
                     let zlen = buf_size.min(NECP_MAX_BUFFER_SIZE);
                     Self::write_user(proc, buf_uptr, &vec![0u8; zlen])?;

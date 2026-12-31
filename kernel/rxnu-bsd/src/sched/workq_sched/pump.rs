@@ -10,17 +10,207 @@ use super::{ActiveWorkqOwners, SchedulerInner, WorkqOwner};
 use crate::kqueue::KqueueInstance;
 use crate::proc::BsdProcess;
 use crate::psynch_consts::*;
+use crate::sched::SchedProcState;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 impl SchedulerInner {
+    /// Fast path for `WQOPS_QUEUE_REQTHREADS` / `WQOPS_QUEUE_REQTHREADS2`: drains ONLY pending
+    /// plain worker requests for `proc.pid` without scanning `workq_kqueue` / `workloop_kqueues`
+    /// or locking `proc.task.ipc`.
+    pub(crate) fn pump_process_plain_workqueues_fast(&mut self, proc: &Arc<BsdProcess>) -> usize {
+        if !proc.task.is_single_user_null_bootstrap() || !proc.psynch.is_workq_opened() {
+            return 0;
+        }
+        let wqthread_rip = proc.wqthread_rip_fast();
+        if wqthread_rip == 0 {
+            return 0;
+        }
+        // Drain any pending plain requests queued under per-process `proc.workq_fast`.
+        if proc
+            .workq_fast_active
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            let mut fq = proc.workq_fast.lock();
+            if !fq.pending_plain.is_empty() {
+                let dst = self.workq_pending_plain.entry(proc.pid).or_default();
+                while let Some(r) = fq.pending_plain.pop_front() {
+                    if dst.len() < super::MAX_ACTIVE_WORKQ_SLOTS_PER_PROC {
+                        dst.push_back(super::PlainWorkqRequest {
+                            prio: r.prio,
+                            cooperative: r.cooperative,
+                        });
+                    }
+                }
+            }
+        }
+        let cap_cpus = self.smp_balancer.online_cpus().max(1);
+        let mut active_plain_opt: Option<usize> = None;
+        let mut woken = 0usize;
+        loop {
+            let next_idx = {
+                let Some(q) = self.workq_pending_plain.get(&proc.pid) else {
+                    break;
+                };
+                if q.is_empty() {
+                    break;
+                }
+                let mut chosen = None;
+                for (q_i, req) in q.iter().enumerate() {
+                    let is_overcommit = ((req.prio as u32) & 0x8000_0000) != 0;
+                    if is_overcommit {
+                        chosen = Some(q_i);
+                        break;
+                    }
+                    let active_plain = if let Some(v) = active_plain_opt {
+                        v
+                    } else {
+                        let mut cnt = 0usize;
+                        if let Some(slots) = self.smp_balancer.workq_tasks_by_pid.get_mut(&proc.pid)
+                        {
+                            let mut i = 0usize;
+                            while i < slots.len() {
+                                let (tid, hint) = slots[i];
+                                let Some(b) = self.workq_pool.get(&tid) else {
+                                    slots.swap_remove(i);
+                                    continue;
+                                };
+                                let pos_opt = if self
+                                    .tasks
+                                    .get(hint)
+                                    .is_some_and(|t| t.tid == tid && t.proc.pid == proc.pid)
+                                {
+                                    Some(hint)
+                                } else {
+                                    self.tasks
+                                        .iter()
+                                        .position(|t| t.tid == tid && t.proc.pid == proc.pid)
+                                };
+                                let Some(pos) = pos_opt else {
+                                    slots.swap_remove(i);
+                                    continue;
+                                };
+                                slots[i].1 = pos;
+                                let fast_state_opt = if proc
+                                    .workq_fast_active
+                                    .load(core::sync::atomic::Ordering::Acquire)
+                                {
+                                    proc.workq_fast
+                                        .lock()
+                                        .slots
+                                        .iter()
+                                        .find(|s| s.tid == tid)
+                                        .map(|s| s.state)
+                                } else {
+                                    None
+                                };
+                                let is_active = match fast_state_opt {
+                                    Some(crate::proc::FastWqSlotState::Running) => true,
+                                    Some(_) => false,
+                                    None => {
+                                        b.owner == WorkqOwner::PlainWorker
+                                            && matches!(
+                                                self.tasks[pos].state,
+                                                SchedProcState::Running | SchedProcState::Ready
+                                            )
+                                    }
+                                };
+                                if is_active {
+                                    cnt += 1;
+                                }
+                                i += 1;
+                            }
+                        }
+                        active_plain_opt = Some(cnt);
+                        cnt
+                    };
+                    if active_plain < cap_cpus {
+                        chosen = Some(q_i);
+                        break;
+                    }
+                }
+                chosen
+            };
+            let Some(idx) = next_idx else {
+                break;
+            };
+            let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
+                break;
+            };
+            let Some(req) = self
+                .workq_pending_plain
+                .get_mut(&proc.pid)
+                .and_then(|q| q.remove(idx))
+            else {
+                break;
+            };
+            let is_overcommit = ((req.prio as u32) & 0x8000_0000) != 0;
+            let (qos, overcommit) = decode_wq_qos_and_overcommit(req.prio);
+            let mode_flags = if req.cooperative {
+                WQ_FLAG_THREAD_COOPERATIVE | qos
+            } else {
+                overcommit | qos
+            };
+            if self.arm_workq_upcall(
+                worker_idx,
+                wqthread_rip,
+                WorkqOwner::PlainWorker,
+                0,
+                None,
+                mode_flags,
+            ) {
+                let mut handed_off = false;
+                if worker_idx != self.active_idx()
+                    && super::super::ap_preempt::is_ap_preempt_session_active()
+                    && !crate::signal::has_any_pending_signal_globally()
+                    && !proc
+                        .task
+                        .is_task_or_thread_suspended(self.tasks[worker_idx].tid)
+                {
+                    let cur_cpu = rxnu_hal::arch::current_cpu_slot();
+                    if let Some((target_cpu, needs_ipi)) =
+                        super::super::ap_preempt::try_claim_idle_ap_and_handoff(
+                            cur_cpu,
+                            worker_idx,
+                            self.tasks[worker_idx].tid,
+                            self.tasks[worker_idx].ctx,
+                            Arc::clone(proc),
+                        )
+                    {
+                        self.tasks[worker_idx].state = SchedProcState::Running;
+                        self.smp_balancer.clear_ready_idx(worker_idx);
+                        if needs_ipi {
+                            super::super::ap_preempt::queue_deferred_ap_wake_mask_on_current_cpu(
+                                1u64 << target_cpu,
+                            );
+                        }
+                        handed_off = true;
+                    }
+                }
+                if !handed_off {
+                    woken += 1;
+                }
+                if !is_overcommit {
+                    if let Some(a) = active_plain_opt.as_mut() {
+                        *a += 1;
+                    }
+                }
+            }
+        }
+        woken
+    }
+
     /// Evaluates pending `workloop_kqueues`, `workq_kqueue`, and plain `REQTHREADS` requests for `proc`,
     /// arming `wqthread` workers into `SchedProcState::Ready`. Returns number of workers woken.
     pub fn pump_process_workqueues(&mut self, proc: &Arc<BsdProcess>) -> usize {
         if !proc.task.is_single_user_null_bootstrap() || !proc.psynch.is_workq_opened() {
             return 0;
         }
-        let mut owners = ActiveWorkqOwners::for_pid(&self.tasks, &self.workq_pool, proc.pid);
+        let mut owners = if let Some(idxs) = self.smp_balancer.tasks_by_pid.get(&proc.pid) {
+            ActiveWorkqOwners::for_pid_indices(&self.tasks, idxs, &self.workq_pool)
+        } else {
+            ActiveWorkqOwners::for_pid(&self.tasks, &self.workq_pool, proc.pid)
+        };
         self.pump_process_workqueues_with_owners(proc, super::super::monotonic_ns(), &mut owners)
     }
 
@@ -30,7 +220,7 @@ impl SchedulerInner {
         now_ns: u64,
         owners: &mut ActiveWorkqOwners,
     ) -> usize {
-        let wqthread_rip = proc.pthread_reg.lock().wqthread;
+        let wqthread_rip = proc.wqthread_rip_fast();
         if wqthread_rip == 0 {
             return 0;
         }
@@ -46,9 +236,11 @@ impl SchedulerInner {
                 let mut ready = {
                     let fds_guard = proc.fds.lock();
                     let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                    wq_kq.process_workq_qos_bucket(
+                    let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
+                    wq_kq.process_workq_qos_bucket_with_sock(
                         &proc.task.ipc.lock(),
                         Some(&poll_cb),
+                        Some(&sock_cb),
                         true,
                         WQ_KEVENT_LIST_LEN,
                     )
@@ -79,7 +271,11 @@ impl SchedulerInner {
                             );
                             owners.mark_event_mgr(proc.pid);
                             woken += 1;
+                        } else {
+                            wq_kq.discard_in_flight_oneshots_for_tid(0, &ready);
                         }
+                    } else {
+                        wq_kq.discard_in_flight_oneshots_for_tid(0, &ready);
                     }
                 }
             }
@@ -90,9 +286,11 @@ impl SchedulerInner {
                 let mut ready = {
                     let fds_guard = proc.fds.lock();
                     let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-                    wq_kq.process_workq_qos_bucket(
+                    let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
+                    wq_kq.process_workq_qos_bucket_with_sock(
                         &proc.task.ipc.lock(),
                         Some(&poll_cb),
+                        Some(&sock_cb),
                         false,
                         WQ_KEVENT_LIST_LEN,
                     )
@@ -120,7 +318,11 @@ impl SchedulerInner {
                             );
                             owners.mark_workq_kevent(proc.pid);
                             woken += 1;
+                        } else {
+                            wq_kq.discard_in_flight_oneshots_for_tid(0, &ready);
                         }
+                    } else {
+                        wq_kq.discard_in_flight_oneshots_for_tid(0, &ready);
                     }
                 }
             }
@@ -142,9 +344,10 @@ impl SchedulerInner {
             }
         }
 
+        let multi_wl = workloops.len() > 1;
         for (kqid, kq) in workloops {
             if owners.has_workloop(proc.pid, kqid)
-                || !kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns)
+                || (multi_wl && !kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns))
             {
                 continue;
             }
@@ -163,22 +366,23 @@ impl SchedulerInner {
             let mut ready = {
                 let fds_guard = proc.fds.lock();
                 let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
                 let vm_read_cb = |uaddr: u64| -> Option<u64> {
                     proc.task.vm.lock().read_user_u64(uaddr).ok()
                 };
-                kq.process_qos_full(
+                kq.process_workloop_qos_for_workq_with_sock(
                     &proc.task.ipc.lock(),
                     Some(&poll_cb),
+                    Some(&sock_cb),
                     Some(&vm_read_cb),
-                    &[],
                     WQ_KEVENT_LIST_LEN,
-                    false,
                 )
             };
             if ready.is_empty() {
                 continue;
             }
             let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
+                kq.discard_in_flight_oneshots_for_tid(0, &ready);
                 break;
             };
             let msg_data_va = self
@@ -204,34 +408,13 @@ impl SchedulerInner {
                 kq.record_in_flight_oneshots_for_tid(self.tasks[worker_idx].tid, &ready);
                 owners.mark_workloop(proc.pid, kqid);
                 woken += 1;
+            } else {
+                kq.discard_in_flight_oneshots_for_tid(0, &ready);
             }
         }
 
         // 3. Drain explicit plain worker requests (`WQOPS_QUEUE_REQTHREADS` / `WQOPS_QUEUE_REQTHREADS2`)
-        while let Some(req) = self
-            .workq_pending_plain
-            .get_mut(&proc.pid)
-            .and_then(|q| q.pop_front())
-        {
-            let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
-                self.workq_pending_plain
-                    .entry(proc.pid)
-                    .or_default()
-                    .push_front(req);
-                break;
-            };
-            let (qos, overcommit) = decode_wq_qos_and_overcommit(req.prio);
-            if self.arm_workq_upcall(
-                worker_idx,
-                wqthread_rip,
-                WorkqOwner::PlainWorker,
-                0,
-                None,
-                overcommit | qos,
-            ) {
-                woken += 1;
-            }
-        }
+        woken += self.pump_process_plain_workqueues_fast(proc);
 
         woken
     }

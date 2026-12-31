@@ -16,12 +16,18 @@ impl SchedulerInner {
         now_ns: u64,
         owners: &ActiveWorkqOwners,
     ) -> bool {
-        if pending_plain.get(&proc.pid).map_or(false, |q| !q.is_empty()) {
+        if pending_plain.get(&proc.pid).map_or(false, |q| !q.is_empty())
+            || (proc.workq_fast_active.load(Ordering::Acquire)
+                && !proc.workq_fast.lock().pending_plain.is_empty())
+        {
             return true;
         }
         let wq_ready = if !owners.has_event_mgr(proc.pid) || !owners.has_workq_kevent(proc.pid) {
             let wq_kq = proc.workq_kqueue.lock();
-            !wq_kq.is_empty() && wq_kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns)
+            match wq_kq.may_have_ready_events_lockfree(now_ns) {
+                Some(v) => v,
+                None => wq_kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns),
+            }
         } else {
             false
         };
@@ -30,6 +36,20 @@ impl SchedulerInner {
         }
         let wl = proc.workloop_kqueues.lock();
         if wl.is_empty() {
+            return false;
+        }
+        let mut need_ipc = false;
+        for (&kqid, kq) in wl.iter() {
+            if owners.has_workloop(proc.pid, kqid) {
+                continue;
+            }
+            match kq.may_have_ready_events_lockfree(now_ns) {
+                Some(true) => return true,
+                Some(false) => {}
+                None => need_ipc = true,
+            }
+        }
+        if !need_ipc {
             return false;
         }
         let ipc = proc.task.ipc.lock();
@@ -56,13 +76,60 @@ impl SchedulerInner {
         let mut candidates: Vec<Arc<BsdProcess>> = Vec::new();
         let mut total = 0usize;
 
-        for t in &mut self.tasks {
-            let pid = t.proc.pid;
-            if let Some(allowed) = filter_pids {
-                if !pid_matches_slice(pid, allowed) {
+        if let Some(allowed) = filter_pids {
+            // O(threads_of_target_pids) fast path via `tasks_by_pid` instead of scanning all 1,100+ tasks!
+            let mut visited_pids = PidSeenSet::new();
+            for &pid in allowed {
+                if pid == 0 || !visited_pids.insert(pid) {
                     continue;
                 }
+                let Some(idxs) = self.smp_balancer.tasks_by_pid.get(&pid).cloned() else {
+                    continue;
+                };
+                for idx in idxs {
+                    let Some(t) = self.tasks.get_mut(idx) else {
+                        continue;
+                    };
+                    if t.proc.pid != pid || matches!(t.state, SchedProcState::Exited(_)) {
+                        continue;
+                    }
+                    owners.observe_task(t, &self.workq_pool);
+                    if let SchedProcState::BlockedWorkloopSync {
+                        wl_id,
+                        waiter_ident,
+                    } = t.state
+                    {
+                        let woke = t
+                            .proc
+                            .workloop_kqueues
+                            .lock()
+                            .get(&wl_id)
+                            .map_or(true, |kq| kq.try_consume_workloop_sync_wake(waiter_ident));
+                        if woke {
+                            t.ctx.rax = 0;
+                            t.ctx.rflags &= !1u64;
+                            t.state = SchedProcState::Ready;
+                            self.smp_balancer.note_ready_idx(idx);
+                            total += 1;
+                        }
+                    }
+                    if seen.insert(pid)
+                        && t.proc.task.is_single_user_null_bootstrap()
+                        && t.proc.psynch.is_workq_opened()
+                        && t.proc.wqthread_rip_fast() != 0
+                    {
+                        candidates.push(Arc::clone(&t.proc));
+                    }
+                }
             }
+            for p in candidates {
+                total += self.pump_process_workqueues_with_owners(&p, now_ns, &mut owners);
+            }
+            return total;
+        }
+
+        for (idx, t) in self.tasks.iter_mut().enumerate() {
+            let pid = t.proc.pid;
             if matches!(t.state, SchedProcState::Exited(_)) {
                 continue;
             }
@@ -82,23 +149,114 @@ impl SchedulerInner {
                     t.ctx.rax = 0;
                     t.ctx.rflags &= !1u64;
                     t.state = SchedProcState::Ready;
+                    self.smp_balancer.note_ready_idx(idx);
                     total += 1;
                 }
             }
             if seen.insert(pid)
                 && t.proc.task.is_single_user_null_bootstrap()
                 && t.proc.psynch.is_workq_opened()
-                && t.proc.pthread_reg.lock().wqthread != 0
+                && t.proc.wqthread_rip_fast() != 0
             {
                 candidates.push(Arc::clone(&t.proc));
             }
         }
 
+        let mut min_wq_dl = u64::MAX;
+        let cur_fd_gen = super::super::fd_io_wake_gen();
         for p in candidates {
-            if Self::proc_has_ready_workqueue_fast(&self.workq_pending_plain, &p, now_ns, &owners) {
-                total += self.pump_process_workqueues_with_owners(&p, now_ns, &mut owners);
+            let (cur_pgen, cur_agen) = rxnu_mach::pid_ipc_gen(p.pid);
+            if !self.workq_pending_plain.get(&p.pid).map_or(false, |q| !q.is_empty())
+                && !owners.has_any_owner(p.pid)
+            {
+                let cp = p.wq_clean_pid_gen.load(Ordering::Acquire);
+                if cp != 0
+                    && cp == cur_pgen
+                    && p.wq_clean_anon_gen.load(Ordering::Acquire) == cur_agen
+                {
+                    let cfd = p.wq_clean_fd_gen.load(Ordering::Acquire);
+                    if cfd == u64::MAX || cfd == cur_fd_gen {
+                        let fast_pending = p.workq_fast_active.load(Ordering::Acquire)
+                            && !p.workq_fast.lock().pending_plain.is_empty();
+                        if !fast_pending {
+                            let cdl = p.wq_clean_timer_dl_ns.load(Ordering::Acquire);
+                            if now_ns < cdl {
+                                min_wq_dl = min_wq_dl.min(cdl);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let pumped = if Self::proc_has_ready_workqueue_fast(
+                &self.workq_pending_plain,
+                &p,
+                now_ns,
+                &owners,
+            ) {
+                self.pump_process_workqueues_with_owners(&p, now_ns, &mut owners)
+            } else {
+                0
+            };
+            total += pumped;
+
+            let mut p_min_dl = u64::MAX;
+            let mut has_triggered = false;
+            let mut has_fd_rw = false;
+            {
+                let wq_kq = p.workq_kqueue.lock();
+                if wq_kq.has_triggered() {
+                    has_triggered = true;
+                }
+                if wq_kq.has_fd_rw() {
+                    has_fd_rw = true;
+                }
+                if !owners.has_event_mgr(p.pid) {
+                    if let Some(d) = wq_kq.earliest_timer_deadline_ns_for_bucket(Some(true)) {
+                        p_min_dl = p_min_dl.min(d);
+                    }
+                }
+                if !owners.has_workq_kevent(p.pid) {
+                    if let Some(d) = wq_kq.earliest_timer_deadline_ns_for_bucket(Some(false)) {
+                        p_min_dl = p_min_dl.min(d);
+                    }
+                }
+            }
+            {
+                let wl = p.workloop_kqueues.lock();
+                for (&kqid, kq) in wl.iter() {
+                    if kq.has_triggered() {
+                        has_triggered = true;
+                    }
+                    if kq.has_fd_rw() {
+                        has_fd_rw = true;
+                    }
+                    if !owners.has_workloop(p.pid, kqid) {
+                        if let Some(d) = kq.earliest_timer_deadline_ns() {
+                            p_min_dl = p_min_dl.min(d);
+                        }
+                    }
+                }
+            }
+            min_wq_dl = min_wq_dl.min(p_min_dl);
+            if pumped == 0 && !has_triggered && !owners.has_any_owner(p.pid) {
+                if let Some(mk_dl) = p.task.ipc.lock().next_mk_timer_deadline_ns() {
+                    p_min_dl = p_min_dl.min(mk_dl);
+                    min_wq_dl = min_wq_dl.min(mk_dl);
+                }
+                p.wq_clean_timer_dl_ns.store(p_min_dl, Ordering::Release);
+                p.wq_clean_fd_gen.store(
+                    if has_fd_rw { cur_fd_gen } else { u64::MAX },
+                    Ordering::Release,
+                );
+                p.wq_clean_anon_gen.store(cur_agen, Ordering::Release);
+                p.wq_clean_pid_gen.store(cur_pgen, Ordering::Release);
+            } else {
+                p.invalidate_wq_clean_cache();
             }
         }
+        self.smp_balancer.min_workq_timer_deadline_ns = min_wq_dl;
         total
     }
 
@@ -123,30 +281,66 @@ impl SchedulerInner {
         proc: &Arc<BsdProcess>,
         frame: &SyscallFrame,
     ) -> SyscallAction {
+        let (act, wake_hint) = self.handle_native_workq_kernreturn_deferred(proc, frame);
+        if wake_hint > 0 {
+            crate::sched::ap_preempt::wake_idle_aps_for_ready_count(wake_hint);
+        }
+        act
+    }
+
+    /// Deferred-wakeup variant for `preempt_syscall_bridge` so idle CPUs are woken AFTER
+    /// releasing `GLOBAL_PREEMPT_SCHED.lock()`.
+    pub(crate) fn handle_native_workq_kernreturn_deferred(
+        &mut self,
+        proc: &Arc<BsdProcess>,
+        frame: &SyscallFrame,
+    ) -> (SyscallAction, usize) {
         let op = frame.arg0_rdi as i32;
         let item_uptr = frame.arg1_rsi;
         let arg2 = frame.arg2_rdx as i32;
         let arg3 = frame.arg3_r10 as i32;
 
         if let Err(e) = proc.psynch.workq_kernreturn(op, item_uptr, arg2, arg3) {
-            return SyscallAction::ReturnBsdError(e.code());
+            return (SyscallAction::ReturnBsdError(e.code()), 0);
         }
+        proc.invalidate_wq_clean_cache();
 
         match op {
             WQOPS_QUEUE_REQTHREADS | WQOPS_QUEUE_REQTHREADS2 => {
-                let count = (arg2.max(1) as usize).min(8);
-                let q = self
-                    .workq_pending_plain
-                    .entry(proc.pid)
-                    .or_insert_with(VecDeque::new);
-                for _ in 0..count {
-                    if q.len() < MAX_ACTIVE_WORKQ_SLOTS_PER_PROC {
-                        q.push_back(PlainWorkqRequest { prio: arg3 });
+                let is_overcommit = ((arg3 as u32) & 0x8000_0000) != 0;
+                let cooperative = op == WQOPS_QUEUE_REQTHREADS2
+                    || ((arg3 as u32) & PTHREAD_PRIORITY_COOPERATIVE_FLAG) != 0;
+                let cap_cpus = self.smp_balancer.online_cpus().max(1);
+                let count = if !is_overcommit {
+                    let req_n = (arg2.max(1) as usize).min(cap_cpus);
+                    let same_bucket_pending = self
+                        .workq_pending_plain
+                        .get(&proc.pid)
+                        .map_or(0, |q| {
+                            q.iter()
+                                .filter(|r| r.prio == arg3 && r.cooperative == cooperative)
+                                .count()
+                        });
+                    req_n.saturating_sub(same_bucket_pending)
+                } else {
+                    (arg2.max(1) as usize).min(8)
+                };
+                if count > 0 {
+                    let q = self
+                        .workq_pending_plain
+                        .entry(proc.pid)
+                        .or_insert_with(VecDeque::new);
+                    for _ in 0..count {
+                        if q.len() < MAX_ACTIVE_WORKQ_SLOTS_PER_PROC {
+                            q.push_back(PlainWorkqRequest {
+                                prio: arg3,
+                                cooperative,
+                            });
+                        }
                     }
                 }
-                let _ = self.pump_process_workqueues(proc);
-                self.notify_idle_aps_if_ready();
-                SyscallAction::ReturnToUser(0)
+                let woken = self.pump_process_plain_workqueues_fast(proc);
+                (SyscallAction::ReturnToUser(0), woken)
             }
             WQOPS_THREAD_RETURN | WQOPS_THREAD_KEVENT_RETURN | WQOPS_THREAD_WORKLOOP_RETURN => {
                 let cur = self.active_idx();
@@ -203,14 +397,16 @@ impl SchedulerInner {
                             let err_ready = {
                                 let fds_guard = proc.fds.lock();
                                 let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+                                let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
                                 let vpath_cb =
                                     |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
                                 let vm_read_cb = |uaddr: u64| -> Option<u64> {
                                     proc.task.vm.lock().read_user_u64(uaddr).ok()
                                 };
-                                kq.process_qos_with_vnode(
+                                kq.process_qos_with_vnode_sock(
                                     &proc.task.ipc.lock(),
                                     Some(&poll_cb),
+                                    Some(&sock_cb),
                                     Some(&vpath_cb),
                                     Some(&vm_read_cb),
                                     &changes,
@@ -232,7 +428,7 @@ impl SchedulerInner {
                                 }
                             }
                             if !err_ready.is_empty() {
-                                let wqthread_rip = proc.pthread_reg.lock().wqthread;
+                                let wqthread_rip = proc.wqthread_rip_fast();
                                 let (re_owner, re_kqid, re_flags) = match prev_owner {
                                     WorkqOwner::Workloop(kqid) => (
                                         WorkqOwner::Workloop(kqid),
@@ -267,43 +463,117 @@ impl SchedulerInner {
                                     )
                                 {
                                     self.tasks[cur].state = SchedProcState::Running;
+                                    self.smp_balancer.clear_ready_idx(cur);
                                     self.context_switches += 1;
-                                    return SyscallAction::SwitchToRing3Context(self.tasks[cur].ctx);
+                                    return (SyscallAction::SwitchToRing3Context(self.tasks[cur].ctx), 0);
                                 }
                             }
                         }
                     }
                 }
 
-                let mut woke_wl_sync = false;
-                for t in &mut self.tasks {
-                    if t.proc.pid == proc.pid {
-                        if let SchedProcState::BlockedWorkloopSync {
-                            wl_id,
-                            waiter_ident,
-                        } = t.state
+                let is_fast_plain = proc.workq_fast_active.load(Ordering::Acquire)
+                    && proc.workq_fast.lock().slots.iter().any(|s| s.tid == cur_tid);
+                if op == WQOPS_THREAD_RETURN
+                    && (prev_owner == WorkqOwner::PlainWorker || is_fast_plain)
+                {
+                    // Hot-reuse fast path for `dispatch_apply` plain workers: if another plain
+                    // request is already queued for this process, re-arm `cur` directly in `O(1)`
+                    // without parking, scanning `self.tasks`, or touching any kqueues!
+                    let next_req = self
+                        .workq_pending_plain
+                        .get_mut(&proc.pid)
+                        .and_then(|q| q.pop_front())
+                        .or_else(|| {
+                            if proc.workq_fast_active.load(Ordering::Acquire) {
+                                proc.workq_fast.lock().pending_plain.pop_front().map(|r| {
+                                    PlainWorkqRequest {
+                                        prio: r.prio,
+                                        cooperative: r.cooperative,
+                                    }
+                                })
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(req) = next_req {
+                        let wqthread_rip = proc.wqthread_rip_fast();
+                        let (qos, overcommit) =
+                            super::super::smp_preempt::decode_wq_qos_and_overcommit(req.prio);
+                        let mode_flags = if req.cooperative {
+                            WQ_FLAG_THREAD_COOPERATIVE | qos
+                        } else {
+                            overcommit | qos
+                        };
+                        if wqthread_rip != 0
+                            && self.arm_workq_upcall(
+                                cur,
+                                wqthread_rip,
+                                WorkqOwner::PlainWorker,
+                                0,
+                                None,
+                                mode_flags,
+                            )
                         {
-                            let woke = t
-                                .proc
-                                .workloop_kqueues
-                                .lock()
-                                .get(&wl_id)
-                                .map_or(true, |kq| kq.try_consume_workloop_sync_wake(waiter_ident));
-                            if woke {
-                                t.ctx.rax = 0;
-                                t.ctx.rflags &= !1u64;
-                                t.state = SchedProcState::Ready;
-                                woke_wl_sync = true;
+                            self.tasks[cur].state = SchedProcState::Running;
+                            self.smp_balancer.clear_ready_idx(cur);
+                            self.context_switches += 1;
+                            return (SyscallAction::SwitchToRing3Context(self.tasks[cur].ctx), 0);
+                        }
+                    }
+                    self.tasks[cur].state = SchedProcState::ParkedWorkq;
+                    self.tasks[cur].io_wait_deadline_ns = None;
+                    self.note_workq_slot_parked(proc.pid, cur_tid, cur);
+                    if crate::sched::ap_preempt::is_ap_preempt_session_active() {
+                        // Do NOT publish `FastWqSlotState::Parked` before `switch_to_next_ready_or_park_cpu`
+                        // detaches `cur` from this CPU; otherwise a peer CPU in `fast_wq` could wake
+                        // `cur` while this CPU is still switching away from `cur`!
+                        return (self.switch_to_next_ready_or_park_cpu(cur), 0);
+                    }
+                    if proc.workq_fast_active.load(Ordering::Acquire) {
+                        let mut fq = proc.workq_fast.lock();
+                        if let Some(s) = fq.slots.iter_mut().find(|s| s.tid == cur_tid) {
+                            s.task_idx = cur;
+                            s.state = crate::proc::FastWqSlotState::Parked;
+                        }
+                    }
+                }
+
+                if prev_owner != WorkqOwner::PlainWorker {
+                    if let Some(idxs) = self.smp_balancer.tasks_by_pid.get(&proc.pid).cloned() {
+                        for idx in idxs {
+                            let Some(t) = self.tasks.get_mut(idx) else {
+                                continue;
+                            };
+                            if t.proc.pid == proc.pid {
+                                if let SchedProcState::BlockedWorkloopSync {
+                                    wl_id,
+                                    waiter_ident,
+                                } = t.state
+                                {
+                                    let woke = t
+                                        .proc
+                                        .workloop_kqueues
+                                        .lock()
+                                        .get(&wl_id)
+                                        .map_or(true, |kq| {
+                                            kq.try_consume_workloop_sync_wake(waiter_ident)
+                                        });
+                                    if woke {
+                                        t.ctx.rax = 0;
+                                        t.ctx.rflags &= !1u64;
+                                        t.state = SchedProcState::Ready;
+                                        self.smp_balancer.note_ready_idx(idx);
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                if woke_wl_sync {
-                    super::super::note_sched_async_wake();
-                }
 
                 self.tasks[cur].state = SchedProcState::ParkedWorkq;
                 self.tasks[cur].io_wait_deadline_ns = None;
+                self.note_workq_slot_parked(proc.pid, cur_tid, cur);
                 let _ = self.pump_process_workqueues(proc);
                 if matches!(self.tasks[cur].state, SchedProcState::Ready)
                     && !self.tasks[cur]
@@ -312,19 +582,32 @@ impl SchedulerInner {
                         .is_task_or_thread_suspended(self.tasks[cur].tid)
                 {
                     self.tasks[cur].state = SchedProcState::Running;
+                    self.smp_balancer.clear_ready_idx(cur);
                     self.context_switches += 1;
-                    self.notify_idle_aps_if_ready();
-                    return SyscallAction::SwitchToRing3Context(self.tasks[cur].ctx);
+                    let idle = crate::sched::ap_preempt::idle_other_cpu_count();
+                    let rem = if idle > 0 {
+                        self.ready_runnable_count_capped(idle)
+                    } else {
+                        0
+                    };
+                    return (SyscallAction::SwitchToRing3Context(self.tasks[cur].ctx), rem);
                 }
 
                 if crate::sched::ap_preempt::is_ap_preempt_session_active() {
-                    return self.switch_to_next_ready_or_park_cpu(cur);
+                    return (self.switch_to_next_ready_or_park_cpu(cur), 0);
+                }
+                if proc.workq_fast_active.load(Ordering::Acquire) {
+                    let mut fq = proc.workq_fast.lock();
+                    if let Some(s) = fq.slots.iter_mut().find(|s| s.tid == cur_tid) {
+                        s.task_idx = cur;
+                        s.state = crate::proc::FastWqSlotState::Parked;
+                    }
                 }
                 if let Some(next_idx) = self.next_ready_or_wake_sleeper_after(cur) {
                     self.set_active_idx(next_idx);
                     self.tasks[next_idx].state = SchedProcState::Running;
                     self.context_switches += 1;
-                    return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
+                    return (SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx), 0);
                 }
 
                 while let Some(dl) = self.earliest_workq_timer_deadline_ns() {
@@ -343,19 +626,18 @@ impl SchedulerInner {
                         self.set_active_idx(next_idx);
                         self.tasks[next_idx].state = SchedProcState::Running;
                         self.context_switches += 1;
-                        return SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx);
+                        return (SyscallAction::SwitchToRing3Context(self.tasks[next_idx].ctx), 0);
                     }
                     if entered_past {
                         break;
                     }
                 }
 
-                SyscallAction::ExitRing3Session(0)
+                (SyscallAction::ExitRing3Session(0), 0)
             }
             _ => {
-                let _ = self.pump_process_workqueues(proc);
-                self.notify_idle_aps_if_ready();
-                SyscallAction::ReturnToUser(0)
+                let woken = self.pump_process_plain_workqueues_fast(proc);
+                (SyscallAction::ReturnToUser(0), woken)
             }
         }
     }

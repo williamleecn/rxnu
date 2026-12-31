@@ -52,7 +52,12 @@ impl BsdProcess {
         self.vfs.sysv_shm.cleanup_on_exec_or_exit(self.pid);
         self.vfs.posix_sem.close_all_for_pid(self.pid);
         *self.shared_region.lock() = SharedRegionState::default();
-        self.task.vm.lock().reset_for_execve();
+        let new_cr3 = {
+            let mut vm = self.task.vm.lock();
+            vm.reset_for_execve();
+            vm.cr3_phys()
+        };
+        self.cr3_phys_cached.store(new_cr3, Ordering::Release);
         self.task.set_dyld_all_image_info(0, 0);
         let base_comm = exec_path.rsplit('/').next().unwrap_or(exec_path);
         self.task.set_suppress_remote_dyld_walk(matches!(
@@ -60,11 +65,19 @@ impl BsdProcess {
         ));
         *self.cthread_tls_base.lock() = 0;
         *self.pthread_reg.lock() = PthreadRegistration::default();
+        self.wqthread_rip_cached.store(0, Ordering::Release);
+        self.nonmain_sigmask_epoch.store(0, Ordering::Release);
         self.psynch.reset_for_exec();
         let new_wkq = KqueueInstance::new();
         self.vfs.register_kqueue_watcher_for_pid(self.pid, &new_wkq);
         *self.workq_kqueue.lock() = new_wkq;
         self.workloop_kqueues.lock().clear();
+        self.workq_fast_active.store(false, Ordering::Release);
+        {
+            let mut fq = self.workq_fast.lock();
+            fq.slots.clear();
+            fq.pending_plain.clear();
+        }
         let launch = self.execve_from_vfs(exec_path, argv, envp)?;
         self.vfs
             .broadcast_proc_kevent(self.pid, crate::kqueue::NOTE_EXEC, 0);
@@ -84,6 +97,18 @@ impl BsdProcess {
             .read_at(0, &mut sb_probe)
             .map_err(Errno::from_kern_return)?;
         if sb_n >= 2 && &sb_probe[0..2] == b"#!" {
+            if crate::sched::boot_audit::is_enabled() {
+                let resolved_script = self
+                    .vfs
+                    .resolve_path_with_symlinks(exec_path, true)
+                    .unwrap_or_else(|_| String::from(exec_path));
+                crate::sched::boot_audit::record_exec(
+                    self.pid,
+                    self.ppid,
+                    exec_path,
+                    &resolved_script,
+                );
+            }
             let (interp, opt_arg) = parse_shebang_line(&sb_probe[..sb_n])?;
             let mut new_argv_owned: Vec<String> = Vec::with_capacity(argv.len() + 2);
             new_argv_owned.push(interp.clone());
@@ -124,12 +149,27 @@ impl BsdProcess {
         crate::sandbox::register_sandbox_pid_signing_id(self.pid, &exec_signing_id);
         self.task.clear_suspended_threads();
         self.vfs.phase24.thread_cred_ugid.clear_issetugid_on_exec(self.pid);
-        if self.vfs.stat_path_ex(&resolved_exec, true).map_or(false, |st| (st.mode & 0o6000) != 0) {
-            self.vfs.phase24.thread_cred_ugid.mark_issetugid_tainted(self.pid);
+        if let Ok(st) = self.vfs.stat_path_ex(&resolved_exec, true) {
+            if (st.mode & 0o6000) != 0 {
+                let (owner_uid, owner_gid) =
+                    self.vfs.get_path_owner(&resolved_exec, true).unwrap_or((0, 0));
+                let new_euid = ((st.mode & 0o4000) != 0).then_some(owner_uid);
+                let new_egid = ((st.mode & 0o2000) != 0).then_some(owner_gid);
+                self.vfs.bsm_audit.kauth.apply_exec_setugid(self, new_euid, new_egid);
+                self.vfs.phase24.thread_cred_ugid.mark_issetugid_tainted(self.pid);
+            }
         }
 
         *self.comm.lock() = String::from(argv.first().copied().unwrap_or(exec_path));
         *self.exec_path.lock() = resolved_exec.clone();
+        if crate::sched::boot_audit::is_enabled() {
+            crate::sched::boot_audit::record_exec(
+                self.pid,
+                self.ppid,
+                exec_path,
+                &resolved_exec,
+            );
+        }
         *self.cmdline_args.lock() = if argv.is_empty() {
             vec![String::from(exec_path)]
         } else {
@@ -151,19 +191,31 @@ impl BsdProcess {
         };
 
         if let Some(ref dyld_path) = parsed_exe.dylinker_path {
-            if let Ok(dyld_source) = self.vfs.open_file_page_source(dyld_path) {
-                if let Ok(parsed_dyld) = parse_macho64_from_source(&dyld_source) {
-                    if parsed_dyld.filetype == MH_DYLINKER && parsed_dyld.chained_fixups.is_some() {
-                        return self.execve_native_dyld4(
-                            &resolved_exec,
-                            &exe_source,
-                            &parsed_exe,
-                            dyld_path,
-                            &dyld_source,
-                            &parsed_dyld,
-                            argv,
-                            eff_envp,
-                        );
+            if let Ok(raw_dyld_source) = self.vfs.open_file_page_source(dyld_path) {
+                if crate::sched::boot_audit::is_enabled() {
+                    crate::sched::boot_audit::record_file_access(
+                        dyld_path,
+                        0,
+                        crate::sched::boot_audit::ACC_EXEC | crate::sched::boot_audit::ACC_READ,
+                        raw_dyld_source.file_len(),
+                    );
+                }
+                if let Ok(dyld_source) = unwrap_fat_macho_source(raw_dyld_source) {
+                    if let Ok(parsed_dyld) = parse_macho64_from_source(&dyld_source) {
+                        if parsed_dyld.filetype == MH_DYLINKER
+                            && parsed_dyld.chained_fixups.is_some()
+                        {
+                            return self.execve_native_dyld4(
+                                &resolved_exec,
+                                &exe_source,
+                                &parsed_exe,
+                                dyld_path,
+                                &dyld_source,
+                                &parsed_dyld,
+                                argv,
+                                eff_envp,
+                            );
+                        }
                     }
                 }
             }

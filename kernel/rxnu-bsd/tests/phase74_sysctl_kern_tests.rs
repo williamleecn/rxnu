@@ -223,15 +223,20 @@ fn p74_sysctl_tree_oidfmt_kind_is_rd_string() {
 #[test]
 fn p74_sysctl_tree_transition_from_360_to_vm_2_2() {
     let mut env = TestEnv::new(1412);
-    let next_raw = env.sysctl_mib(&[0, 2, 1, 360], 16);
-    assert_eq!(next_raw.len(), 8);
-    assert_eq!([rd_i32(&next_raw, 0), rd_i32(&next_raw, 4)], [2, 2]);
+    // Leaves 361..=366 are kern.rxnu_boot_audit*; 366 transitions to vm.loadavg [2, 2].
+    let next_from_360 = env.sysctl_mib(&[0, 2, 1, 360], 16);
+    assert_eq!(next_from_360.len(), 8);
+    assert_eq!([rd_i32(&next_from_360, 0), rd_i32(&next_from_360, 4)], [1, 361]);
+    let next_from_366 = env.sysctl_mib(&[0, 2, 1, 366], 16);
+    assert_eq!(next_from_366.len(), 8);
+    assert_eq!([rd_i32(&next_from_366, 0), rd_i32(&next_from_366, 4)], [2, 2]);
 }
 
 #[test]
 fn p74_sysctl_unknown_kern_361_returns_enoent() {
     let mut env = TestEnv::new(1413);
-    let mib_bytes: Vec<u8> = [1i32, 361].iter().flat_map(|v| v.to_le_bytes()).collect();
+    // Leaf 367 is immediately past the kern.rxnu_boot_audit* leaves (361..=366).
+    let mib_bytes: Vec<u8> = [1i32, 367].iter().flat_map(|v| v.to_le_bytes()).collect();
     env.wr(0x400, &mib_bytes);
     env.wr(0x500, &64usize.to_le_bytes());
     assert_eq!(env.err(SYS_SYSCTL, env.va + 0x400, 2, env.va + 0x600, env.va + 0x500, 0, 0), Errno::Enoent as u32);

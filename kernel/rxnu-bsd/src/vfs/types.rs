@@ -52,7 +52,10 @@ pub struct NativeApfsPageSource {
     pub(super) oid: u64,
     size_bytes: u64,
     immutable_root: bool,
-    last_window: IrqSpinLock<Option<(u64, Arc<[u8]>)>>,
+    last_window: IrqRwLock<Option<(u64, Arc<[u8]>)>>,
+    /// Lazily snapshotted extent table for immutable uncompressed System files (`dyld_shared_cache`,
+    /// `Assets.car`, frameworks): `None` = unprobed, `Some(None)` = compressed, `Some(Some(ext))` = lock-free!
+    direct_extents: IrqRwLock<Option<Option<rxnu_apfs::DirectImmutableExtents>>>,
 }
 
 impl NativeApfsPageSource {
@@ -63,7 +66,8 @@ impl NativeApfsPageSource {
             oid,
             size_bytes,
             immutable_root: false,
-            last_window: IrqSpinLock::new(None),
+            last_window: IrqRwLock::new(None),
+            direct_extents: IrqRwLock::new(None),
         })
     }
 
@@ -73,7 +77,15 @@ impl NativeApfsPageSource {
         size_bytes: u64,
         cache_id: u64,
     ) -> Arc<Self> {
-        Arc::new(Self { cache_id, vol, oid, size_bytes, immutable_root: true, last_window: IrqSpinLock::new(None) })
+        Arc::new(Self {
+            cache_id,
+            vol,
+            oid,
+            size_bytes,
+            immutable_root: true,
+            last_window: IrqRwLock::new(None),
+            direct_extents: IrqRwLock::new(None),
+        })
     }
 
     pub const fn oid(&self) -> u64 { self.oid }
@@ -88,8 +100,33 @@ impl FilePageSource for NativeApfsPageSource {
             return Ok(0);
         }
         if self.immutable_root {
+            // Fast path 1: immutable uncompressed file direct extent read — ZERO `self.vol.lock()`!
+            let probed = self.direct_extents.read().clone();
+            match probed {
+                Some(Some(ext)) => {
+                    return ext
+                        .read_range(file_offset, dst)
+                        .map_err(|_| KernReturn::Failure);
+                }
+                None => {
+                    let snap = self
+                        .vol
+                        .lock()
+                        .snapshot_immutable_uncompressed_extents(self.oid)
+                        .map_err(|_| KernReturn::Failure)?;
+                    *self.direct_extents.write() = Some(snap.clone());
+                    if let Some(ext) = snap {
+                        return ext
+                            .read_range(file_offset, dst)
+                            .map_err(|_| KernReturn::Failure);
+                    }
+                }
+                Some(None) => {}
+            }
+
+            // Fast path 2: compressed immutable file cached window hit under shared read lock.
             let want = dst.len().min((self.size_bytes - file_offset) as usize);
-            let cached_win = self.last_window.lock().clone();
+            let cached_win = self.last_window.read().clone();
             if let Some((win_base, win_bytes)) = cached_win {
                 if file_offset >= win_base {
                     let rel = (file_offset - win_base) as usize;
@@ -99,32 +136,58 @@ impl FilePageSource for NativeApfsPageSource {
                     }
                 }
             }
-            let mut vg = self.vol.lock();
-            if let Some((win_base, win_bytes)) = vg
-                .read_compressed_window_by_oid(self.oid, file_offset)
-                .map_err(|_| KernReturn::Failure)?
-            {
-                if win_bytes.is_empty() || file_offset < win_base { return Ok(0); }
-                let rel = (file_offset - win_base) as usize;
-                if rel >= win_bytes.len() { return Ok(0); }
-                let avail = win_bytes.len() - rel;
-                if avail >= want {
-                    dst[..want].copy_from_slice(&win_bytes[rel..rel + want]);
-                    drop(vg);
-                    *self.last_window.lock() = Some((win_base, win_bytes));
-                    return Ok(want);
+            // Phase 1 (locked): fetch metadata / raw compressed bytes ONLY (or read uncompressed).
+            let prep = {
+                let mut vg = self.vol.lock();
+                match vg
+                    .prepare_compressed_window_by_oid(self.oid, file_offset)
+                    .map_err(|_| KernReturn::Failure)?
+                {
+                    rxnu_apfs::PreparedCompressedWindow::Uncompressed => {
+                        return vg
+                            .read_file_range_by_oid(self.oid, file_offset, dst)
+                            .map_err(|_| KernReturn::Failure);
+                    }
+                    other => other,
                 }
-                dst[..avail].copy_from_slice(&win_bytes[rel..rel + avail]);
-                let tail = vg
-                    .read_file_range_by_oid(self.oid, file_offset + avail as u64, &mut dst[avail..want])
-                    .map_err(|_| KernReturn::Failure)?;
-                drop(vg);
-                *self.last_window.lock() = Some((win_base, win_bytes));
-                return Ok(avail + tail);
+            };
+            // Phase 2 (100% LOCK-FREE PARALLEL across all CPUs): run zlib/lzvn decompression!
+            let Some(decoded) = rxnu_apfs::decode_prepared_window(prep)
+                .map_err(|_| KernReturn::Failure)?
+            else {
+                return self
+                    .vol
+                    .lock()
+                    .read_file_range_by_oid(self.oid, file_offset, dst)
+                    .map_err(|_| KernReturn::Failure);
+            };
+            if decoded.freshly_decoded {
+                self.vol.lock().commit_decoded_window(&decoded);
             }
-            return vg.read_file_range_by_oid(self.oid, file_offset, dst).map_err(|_| KernReturn::Failure);
+            let win_base = decoded.win_base;
+            let win_bytes = decoded.win_bytes;
+            if win_bytes.is_empty() || file_offset < win_base {
+                return Ok(0);
+            }
+            let rel = (file_offset - win_base) as usize;
+            if rel >= win_bytes.len() {
+                return Ok(0);
+            }
+            let avail = win_bytes.len() - rel;
+            if avail >= want {
+                dst[..want].copy_from_slice(&win_bytes[rel..rel + want]);
+                *self.last_window.write() = Some((win_base, win_bytes));
+                return Ok(want);
+            }
+            dst[..avail].copy_from_slice(&win_bytes[rel..rel + avail]);
+            *self.last_window.write() = Some((win_base, win_bytes));
+            let tail = self.read_at(file_offset + avail as u64, &mut dst[avail..want])?;
+            return Ok(avail + tail);
         }
-        self.vol.lock().read_file_range_by_oid(self.oid, file_offset, dst).map_err(|_| KernReturn::Failure)
+        self.vol
+            .lock()
+            .read_file_range_by_oid(self.oid, file_offset, dst)
+            .map_err(|_| KernReturn::Failure)
     }
 }
 
@@ -281,6 +344,17 @@ pub(in crate::vfs) static PROC_THREAD_MAP: IrqSpinLock<
 static PROC_EXIT_REASON_MAP: IrqSpinLock<BTreeMap<(usize, u32), ProcExitReasonEntry>> =
     IrqSpinLock::new(BTreeMap::new());
 static PROC_UDATA_MAP: IrqSpinLock<BTreeMap<usize, u64>> = IrqSpinLock::new(BTreeMap::new());
+static NEXT_PROC_INSTANCE_ID: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(1);
+
+pub(crate) fn alloc_proc_instance_id() -> usize {
+    NEXT_PROC_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn purge_proc_instance_maps(key: usize) {
+    PROC_THREAD_MAP.lock().remove(&key);
+    PROC_UDATA_MAP.lock().remove(&key);
+}
 
 pub(crate) fn store_proc_exit_reason(vfs_addr: usize, pid: u32, entry: ProcExitReasonEntry) {
     PROC_EXIT_REASON_MAP.lock().insert((vfs_addr, pid), entry);
@@ -291,6 +365,7 @@ pub(crate) fn load_proc_exit_reason(vfs_addr: usize, pid: u32) -> Option<ProcExi
 }
 
 pub struct RegisteredProcMeta {
+    pub instance_id: usize,
     pub ppid: AtomicU32,
     pub dirty_state: AtomicU32,
     pub pgid: Arc<AtomicU32>,
@@ -312,7 +387,7 @@ pub struct RegisteredProcMeta {
 impl RegisteredProcMeta {
     #[inline]
     pub fn proc_instance_key(&self) -> usize {
-        Arc::as_ptr(&self.comm) as usize
+        self.instance_id
     }
 
     #[inline]
@@ -354,6 +429,7 @@ impl RegisteredProcMeta {
 
     pub fn clone_snapshot(&self) -> Self {
         Self {
+            instance_id: self.instance_id,
             ppid: AtomicU32::new(self.ppid.load(Ordering::Acquire)),
             dirty_state: AtomicU32::new(self.dirty_state.load(Ordering::Acquire)),
             pgid: Arc::clone(&self.pgid),

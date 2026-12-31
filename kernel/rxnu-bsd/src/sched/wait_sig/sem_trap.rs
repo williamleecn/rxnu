@@ -33,11 +33,12 @@ fn signal_one_or_all_semaphore_locked(
     }
     let want = sem.kuid();
     let mut woken = 0usize;
-    for t in &mut sched.tasks {
+    for (idx, t) in sched.tasks.iter_mut().enumerate() {
         if matches!(t.state, SchedProcState::BlockedSemaphore { sem_kuid, .. } if sem_kuid == want) {
             t.ctx.rax = 0;
             t.ctx.rflags &= !1u64;
             t.state = SchedProcState::Ready;
+            sched.smp_balancer.note_ready_idx(idx);
             woken += 1;
             if !wake_all {
                 break;

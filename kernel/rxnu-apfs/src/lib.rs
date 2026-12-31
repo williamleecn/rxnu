@@ -60,6 +60,8 @@ pub use native_fs_records::{
 pub use native_spaceman::{
     format_native_apfs_container, is_native_apfs_block0, NativeSpaceman, NxSuperblock,
 };
+pub use decmpfs::{decode_prepared_window, DecodedCompressedWindow, PreparedCompressedWindow};
+pub use native_volume_read::DirectImmutableExtents;
 pub use native_volume::{
     ApfsDirEntry, ApfsNodeInfo, ApfsNodeKind, NativeApfsContainer, NativeApfsVolume,
     NativeApfsVolumeInfo, NativeApsb,

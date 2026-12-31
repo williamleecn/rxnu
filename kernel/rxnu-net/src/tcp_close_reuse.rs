@@ -95,7 +95,9 @@ impl NetStack {
             sa.tcp_state = TcpState::Established;
             sb.tcp_state = TcpState::Established;
             sa.rcv_nxt = sb.snd_nxt;
+            sa.reset_rcv_adv();
             sb.rcv_nxt = sa.snd_nxt;
+            sb.reset_rcv_adv();
         }
         g.sockets.insert(id_a, sa);
         g.sockets.insert(id_b, sb);

@@ -337,5 +337,6 @@ impl FsEventsSubsystem {
 
 #[path = "fsevents_ext.rs"]
 mod fsevents_ext;
+pub(crate) use fsevents_ext::vfs_vnode_wake_gen;
 #[path = "fsevents_p64.rs"]
 mod fsevents_p64;

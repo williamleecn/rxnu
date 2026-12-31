@@ -21,6 +21,7 @@ mod qos_clutch_p64;
 pub use self::qos_clutch_p64::*;
 
 use alloc::collections::BTreeMap;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
@@ -71,6 +72,83 @@ struct ClutchEngine {
     quantum_decays: u64,
     wakeup_boosts: u64,
     aging_promotions: u64,
+}
+
+pub(crate) static CLUTCH_ANY_AFFINITY_TAG: AtomicBool = AtomicBool::new(false);
+pub(crate) static CLUTCH_POLICY_GEN: AtomicU64 = AtomicU64::new(1);
+pub(crate) static CLUTCH_TOTAL_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CLUTCH_BAND_DISPATCHES: [AtomicU64; CLUTCH_BAND_COUNT] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+pub(crate) static CLUTCH_AFFINITY_HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CLUTCH_QUANTUM_CONTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CLUTCH_QUANTUM_DECAYS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CLUTCH_WAKEUP_BOOSTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CLUTCH_AGING_PROMOS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn clutch_policy_gen() -> u64 {
+    CLUTCH_POLICY_GEN.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn record_inline_clutch_dispatch(band: usize, affinity_hit: bool) {
+    CLUTCH_TOTAL_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+    if band < CLUTCH_BAND_COUNT {
+        CLUTCH_BAND_DISPATCHES[band].fetch_add(1, Ordering::Relaxed);
+    }
+    if affinity_hit {
+        CLUTCH_AFFINITY_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn record_inline_aging_promotion() {
+    CLUTCH_AGING_PROMOS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn compute_dynamic_priority_from_cached(
+    qos_tier: u8,
+    eff_prio: u8,
+    realtime_constraint: bool,
+    precedence_offset: i8,
+    cpu_decay: u8,
+    wakeup_boost: u8,
+    aging_boost: u8,
+    prio_bias: i8,
+) -> (u8, usize) {
+    let raw_base = if realtime_constraint {
+        MAXPRI_USER as i32
+    } else if prio_bias > 0 {
+        let cap = if prio_bias >= CLUTCH_WINDOWSERVER_COMPOSITOR_BOOST {
+            CLUTCH_GUI_SERVER_MAX_BASE_PRIO
+        } else {
+            CLUTCH_CONSOLE_MAX_BASE_PRIO
+        };
+        let boosted = (eff_prio as i32) + (prio_bias as i32);
+        boosted.min(cap).max(eff_prio as i32)
+    } else {
+        ((eff_prio as i32) + (prio_bias as i32)).clamp(1, MAXPRI_USER as i32)
+    };
+    let base_eff = raw_base.clamp(1, MAXPRI_USER as i32) as u8;
+    let band = qos_tier_to_clutch_band(qos_tier, base_eff);
+    let eff_aging = if prio_bias <= CLUTCH_OCCLUDED_SPRINGBOARD_PENALTY {
+        (aging_boost as i32).min(CLUTCH_BG_AGING_CAP)
+    } else {
+        aging_boost as i32
+    };
+    let raw = (base_eff as i32)
+        + (precedence_offset as i32)
+        - (cpu_decay as i32)
+        + (wakeup_boost as i32)
+        + eff_aging;
+    (raw.clamp(1, MAXPRI_USER as i32) as u8, band)
 }
 
 static GLOBAL_CLUTCH_ENGINE: IrqRwLock<ClutchEngine> = IrqRwLock::new(ClutchEngine {
@@ -171,6 +249,9 @@ pub fn evaluate_thread_clutch_score(
 /// Preferred home CPU for `tid`, honoring `THREAD_AFFINITY_POLICY` tag or `last_cpu` cache warmth!
 pub fn preferred_cpu_for_thread(tid: u64, fallback_cpu: usize, online_cpus: usize) -> usize {
     let cpus = online_cpus.max(1);
+    if !CLUTCH_ANY_AFFINITY_TAG.load(Ordering::Acquire) {
+        return fallback_cpu % cpus;
+    }
     let eng = GLOBAL_CLUTCH_ENGINE.read();
     if let Some(meta) = eng.threads.get(&tid) {
         if meta.affinity_tag != 0 {
@@ -206,11 +287,14 @@ pub fn commit_clutch_dispatch_with_bias(
         m.aging_boost = 0;
         m.dispatches += 1;
         eng.band_dispatches[band] += 1;
+        CLUTCH_BAND_DISPATCHES[band].fetch_add(1, Ordering::Relaxed);
         hit
     };
     eng.total_dispatches += 1;
+    CLUTCH_TOTAL_DISPATCHES.fetch_add(1, Ordering::Relaxed);
     if affiliate_hit {
         eng.affinity_hits += 1;
+        CLUTCH_AFFINITY_HITS.fetch_add(1, Ordering::Relaxed);
     }
 
     for &skip_tid in skipped_ready_tids {
@@ -232,6 +316,7 @@ pub fn commit_clutch_dispatch_with_bias(
         }
         if promoted {
             eng.aging_promotions += 1;
+            CLUTCH_AGING_PROMOS.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -283,10 +368,12 @@ pub fn on_running_thread_quantum_tick_with_bias(
 
     if continued {
         eng.quantum_continuations += 1;
+        CLUTCH_QUANTUM_CONTS.fetch_add(1, Ordering::Relaxed);
         return true;
     }
     if decayed {
         eng.quantum_decays += 1;
+        CLUTCH_QUANTUM_DECAYS.fetch_add(1, Ordering::Relaxed);
     }
     false
 }
@@ -308,6 +395,7 @@ pub fn note_thread_interactive_wakeup(tid: u64) {
     if m.wakeup_boost < CLUTCH_WAKEUP_INTERACTIVE_BOOST {
         m.wakeup_boost = CLUTCH_WAKEUP_INTERACTIVE_BOOST;
         eng.wakeup_boosts += 1;
+        CLUTCH_WAKEUP_BOOSTS.fetch_add(1, Ordering::Relaxed);
     }
 }
 

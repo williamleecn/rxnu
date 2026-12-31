@@ -98,17 +98,19 @@ pub fn handle_sys_bsdthread_ctl(
             let qos = ((raw_prio & 0xFF) as u8).min(THREAD_QOS_USER_INTERACTIVE);
             let rel_prio = arg3 as i32;
             let base = qos_tier_to_base_priority(qos, rel_prio);
-            set_thread_qos_and_base_priority(target_tid, qos, base, 0);
-            proc.vfs.sync_bsdthread_qos_to_proc_info(proc, target_tid);
+            if set_thread_qos_and_base_priority_if_changed(target_tid, qos, base, 0) {
+                proc.vfs.sync_bsdthread_qos_to_proc_info(proc, target_tid);
+            }
             Ok(0)
         }
         BSDTHREAD_CTL_SET_SELF => {
             let qos = ((arg1 & 0xFF) as u8).min(THREAD_QOS_USER_INTERACTIVE);
             if qos > 0 {
                 let base = qos_tier_to_base_priority(qos, 0);
-                set_thread_qos_and_base_priority(caller_tid, qos, base, 0);
+                if set_thread_qos_and_base_priority_if_changed(caller_tid, qos, base, 0) {
+                    proc.vfs.sync_bsdthread_qos_to_proc_info(proc, caller_tid);
+                }
             }
-            proc.vfs.sync_bsdthread_qos_to_proc_info(proc, caller_tid);
             Ok(0)
         }
         BSDTHREAD_CTL_WORKQ_ALLOW_KILL => {
@@ -141,16 +143,18 @@ pub fn handle_sys_bsdthread_ctl(
             } else {
                 raw.clamp(BASEPRI_DEFAULT, MAXPRI_USER)
             };
-            set_thread_qos_override_priority(target_tid, ovr);
-            proc.vfs.sync_bsdthread_qos_to_proc_info(proc, target_tid);
+            if set_thread_qos_override_priority_if_changed(target_tid, ovr) {
+                proc.vfs.sync_bsdthread_qos_to_proc_info(proc, target_tid);
+            }
             Ok(0)
         }
         BSDTHREAD_CTL_QOS_OVERRIDE_END
         | BSDTHREAD_CTL_QOS_OVERRIDE_RESET
         | BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_OVERRIDE_RESET => {
             let target_tid = resolve_target_tid(arg1);
-            set_thread_qos_override_priority(target_tid, 0);
-            proc.vfs.sync_bsdthread_qos_to_proc_info(proc, target_tid);
+            if set_thread_qos_override_priority_if_changed(target_tid, 0) {
+                proc.vfs.sync_bsdthread_qos_to_proc_info(proc, target_tid);
+            }
             Ok(0)
         }
         _ => Err(Errno::Einval),

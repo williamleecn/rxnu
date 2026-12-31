@@ -90,6 +90,7 @@ mod tty_dev_ioctl;
 pub use consts::*;
 pub(crate) use launchd_bsd::FileportKObject;
 pub(crate) use spawn::{encode_waitid_siginfo, translate_waitid_target, DARWIN_SIGINFO_SIZE};
+pub(crate) use sysctl::darwin_var_folder_owner_uid;
 pub use sysctl::set_launchd_single_user_mode;
 use sysctl::*;
 
@@ -225,7 +226,7 @@ impl XnuSyscallRouter {
         };
         let mut vm = proc.task.vm.lock();
         let msg = if str_va != 0 {
-            vm.read_user_cstring(str_va, 256)
+            vm.read_user_cstring(str_va, 1024)
                 .unwrap_or_else(|_| String::from("<unreadable>"))
         } else {
             String::new()
@@ -242,16 +243,41 @@ impl XnuSyscallRouter {
                 }
             }
         }
+        let mut bt = Vec::new();
+        let mut cur_rbp = frame.rbp;
+        for _ in 0..8 {
+            if cur_rbp == 0 || (cur_rbp & 0x7) != 0 || cur_rbp >= 0x0000_8000_0000_0000 {
+                break;
+            }
+            let Ok(pair) = vm.read_user_bytes(cur_rbp, 16) else { break; };
+            let next_rbp = u64::from_le_bytes(pair[0..8].try_into().unwrap());
+            let ret_ip = u64::from_le_bytes(pair[8..16].try_into().unwrap());
+            bt.push(ret_ip);
+            if next_rbp <= cur_rbp {
+                break;
+            }
+            cur_rbp = next_rbp;
+        }
         drop(vm);
         let comm = proc.comm.lock().clone();
+        if is_520 && proc.pid == 1 && ns == 7 && code == 7 {
+            kprintln!(
+                "[pid 1: {}] terminate_with_payload(ns=7, code=0x7, str=\"{}\") -> clean shutdown quiesce",
+                comm,
+                msg
+            );
+            return;
+        }
         kprintln!(
-            "  [abort_with_payload] pid={} ({}) ns={} code=0x{:x} str=\"{}\" payload=\"{}\"",
+            "[RXNU-CRASH] abort_with_payload pid={} comm='{}' ns={} code=0x{:x} str=\"{}\" payload=\"{}\" rip=0x{:x} frames={:x?}",
             proc.pid,
             comm,
             ns,
             code,
             msg,
-            payload_ascii.trim()
+            payload_ascii.trim(),
+            frame.user_rip,
+            bt
         );
     }
 }

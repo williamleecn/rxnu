@@ -83,6 +83,33 @@ pub const NOTE_BACKGROUND: u32 = 0x0000_0040;
 pub const NOTE_MACH_CONTINUOUS_TIME: u32 = 0x0000_0080;
 pub const NOTE_MACHTIME: u32 = 0x0000_0100;
 
+// `EVFILT_SOCK` (`-13`) fflags (`xnu/bsd/sys/event_private.h:346-371`)
+pub const NOTE_CONNRESET: u32 = 0x0000_0001;
+pub const NOTE_READCLOSED: u32 = 0x0000_0002;
+pub const NOTE_WRITECLOSED: u32 = 0x0000_0004;
+pub const NOTE_TIMEOUT: u32 = 0x0000_0008;
+pub const NOTE_NOSRCADDR: u32 = 0x0000_0010;
+pub const NOTE_IFDENIED: u32 = 0x0000_0020;
+pub const NOTE_SUSPEND: u32 = 0x0000_0040;
+pub const NOTE_RESUME: u32 = 0x0000_0080;
+pub const NOTE_KEEPALIVE: u32 = 0x0000_0100;
+pub const NOTE_ADAPTIVE_WTIMO: u32 = 0x0000_0200;
+pub const NOTE_ADAPTIVE_RTIMO: u32 = 0x0000_0400;
+pub const NOTE_CONNECTED: u32 = 0x0000_0800;
+pub const NOTE_DISCONNECTED: u32 = 0x0000_1000;
+pub const NOTE_CONNINFO_UPDATED: u32 = 0x0000_2000;
+pub const NOTE_NOTIFY_ACK: u32 = 0x0000_4000;
+pub const NOTE_WAKE_PKT: u32 = 0x0000_8000;
+pub const EVFILT_SOCK_LEVEL_TRIGGER_MASK: u32 = NOTE_READCLOSED
+    | NOTE_WRITECLOSED
+    | NOTE_SUSPEND
+    | NOTE_RESUME
+    | NOTE_CONNECTED
+    | NOTE_DISCONNECTED;
+pub const EVFILT_SOCK_ALL_MASK: u32 = 0x0000_FFFF;
+pub const SOCKEV_CONNECTED: u32 = 0x0000_0001;
+pub const SOCKEV_DISCONNECTED: u32 = 0x0000_0002;
+
 /// 32-byte Darwin x86_64 `struct kevent` (`#363 kevent`, `#pragma pack(4)`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeventWire {

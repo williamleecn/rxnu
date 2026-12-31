@@ -35,6 +35,7 @@ impl IpcSpace {
         if !m_ent.has_receive || m_ent.is_port_set {
             return Err(KernReturn::InvalidRight);
         }
+        let has_pending = m_ent.port.pending_messages() > 0;
 
         let p_idx = pset.slot_index().ok_or(KernReturn::InvalidName)?;
         let p_slot = self.slots.get_mut(p_idx).ok_or(KernReturn::InvalidName)?;
@@ -47,6 +48,9 @@ impl IpcSpace {
         }
         if !p_ent.pset_members.contains(&member) {
             p_ent.pset_members.push(member);
+        }
+        if has_pending {
+            crate::bump_pid_ipc_gen(self.task_pid);
         }
         Ok(())
     }
@@ -96,6 +100,23 @@ impl IpcSpace {
         Ok(())
     }
 
+    #[inline]
+    fn active_member_port_ref(&self, name: PortName) -> Option<&IpcPort> {
+        let idx = name.slot_index()?;
+        let slot = self.slots.get(idx)?;
+        if slot.generation != name.generation() {
+            return None;
+        }
+        let entry = slot.entry.as_ref()?;
+        if !entry.has_receive && entry.send_urefs == 0 && entry.send_once_urefs == 0 {
+            return None;
+        }
+        if !entry.port.is_active() {
+            return None;
+        }
+        Some(&entry.port)
+    }
+
     /// Peeks without dequeuing and returns the `PortName` of `name` (or the first active member of a
     /// Port Set starting from `pset_rr_cursor`) that currently has `>= 1` queued Mach message,
     /// matching XNU `filt_machportprocess` `kev->data` (`mach_port_name_t`) semantics!
@@ -113,7 +134,7 @@ impl IpcSpace {
             }
             for step in 0..n {
                 let m = entry.pset_members[(entry.pset_rr_cursor + step) % n];
-                if let Ok(p) = self.lookup_receive_or_send(m) {
+                if let Some(p) = self.active_member_port_ref(m) {
                     if p.pending_messages() > 0 {
                         return Some(m);
                     }
@@ -127,6 +148,13 @@ impl IpcSpace {
         }
     }
 
+    /// Early-exit lock-free readiness probe for a receive port or Port Set (zero `Arc::clone` and
+    /// zero per-port `mqueue.lock()`).
+    #[inline]
+    pub fn has_pending_messages_on_port_or_pset(&self, name: PortName) -> bool {
+        self.first_ready_member_on_port_or_pset(name).is_some()
+    }
+
     /// Returns total queued Mach messages across either a single receive port OR all active members of a Port Set!
     pub fn pending_messages_on_port_or_pset(&self, name: PortName) -> Result<usize, KernReturn> {
         let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
@@ -138,7 +166,7 @@ impl IpcSpace {
         if entry.is_port_set {
             let mut sum = 0usize;
             for &m in &entry.pset_members {
-                if let Ok(p) = self.lookup_receive_or_send(m) {
+                if let Some(p) = self.active_member_port_ref(m) {
                     sum += p.pending_messages();
                 }
             }

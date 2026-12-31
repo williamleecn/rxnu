@@ -272,6 +272,15 @@ impl WorkIntervalSubsystem {
             WORK_INTERVAL_OPERATION_JOIN => {
                 self.wi_ctl_join(proc, caller_tid, wi_id_arg, arg_va, arg_len)
             }
+            WORK_INTERVAL_OPERATION_START => {
+                self.wi_ctl_instance_start(proc, caller_tid, wi_id_arg, arg_va, arg_len)
+            }
+            WORK_INTERVAL_OPERATION_UPDATE => {
+                self.wi_ctl_instance_update(proc, caller_tid, wi_id_arg, arg_va, arg_len)
+            }
+            WORK_INTERVAL_OPERATION_FINISH => {
+                self.wi_ctl_instance_finish(proc, caller_tid, wi_id_arg, arg_va, arg_len)
+            }
             WORK_INTERVAL_OPERATION_GET_FLAGS => {
                 self.wi_ctl_get_flags(proc, wi_id_arg, arg_va, arg_len)
             }

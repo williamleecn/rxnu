@@ -39,6 +39,12 @@ static PHASE55_EXTRA_SORTED_LEAF_OIDS: &[SysctlOidMeta] = &[
     SysctlOidMeta { mib: &[6, 110], name: "hw.cpubrand", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
     SysctlOidMeta { mib: &[6, 113], name: "hw.use_kernelmanagerd", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
     SysctlOidMeta { mib: &[6, 114], name: "hw.mempath", kind: CTLFLAG_RD | CTLTYPE_STRING, fmt: "A" },
+    SysctlOidMeta { mib: &[6, 127], name: "hw.optional.avx1_0", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 128], name: "hw.optional.avx2_0", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 129], name: "hw.optional.fma", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 130], name: "hw.optional.f16c", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 131], name: "hw.optional.bmi1", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
+    SysctlOidMeta { mib: &[6, 132], name: "hw.optional.erms", kind: CTLFLAG_RD | CTLTYPE_INT, fmt: "I" },
 ];
 
 const fn mib_less(a: &[i32], b: &[i32]) -> bool {

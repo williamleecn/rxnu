@@ -210,4 +210,49 @@ fn test_p52_04_adhoc_signed_nil_safeejectgpu_dylib_cs_verify_exports_trie_and_gu
     assert_eq!(sig.identity, "com.apple.SafeEjectGPU");
     assert_ne!(sig.status_flags & CS_ADHOC, 0);
     assert!(pages >= 2);
+
+    // Full Desktop APFS image (`FinderKit.framework` present): GUI mode MUST preserve
+    // `openAndSavePanelService.xpc` so NSOpenPanel / NSSavePanel work in Aqua apps!
+    let mut vol_desktop = NativeApfsVolume::open(
+        PartitionSlice::new(Arc::clone(&disk), p0.first_lba, p0.last_lba).unwrap(),
+        0,
+        0,
+    )
+    .unwrap();
+    vol_desktop
+        .mkdir_all_cow("/System/Library/PrivateFrameworks/FinderKit.framework", 0o755)
+        .unwrap();
+    let vfs_desktop = RamFs::new(false);
+    vfs_desktop.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol_desktop))).unwrap();
+    mount_gpt_rootfs_overlay(&vfs_desktop, &disk, true).unwrap();
+    assert_eq!(vfs_desktop.read_file_bytes(panel_xpc_bin).unwrap().as_slice(), b"finderkit-remote-panel");
+    assert_eq!(vfs_desktop.read_file_bytes(panel_xpc_sym).unwrap().as_slice(), b"finderkit-remote-panel");
+}
+
+#[test]
+fn dev_stdout_and_dev_fd_duplicate_live_pipe_descriptors() {
+    use rxnu_bsd::vfs::consts::{O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
+    use rxnu_bsd::vfs::FdTable;
+
+    let vfs = RamFs::new(false);
+    let mut fds = FdTable::new_with_stdio(Arc::clone(&vfs));
+    let (rfd, wfd) = fds.alloc_pipe_pair().expect("pipe");
+    // Redirect fd 1 (stdout) to pipe write end, matching `sample -file /dev/stdout` under a pipe.
+    fds.dup2(wfd, 1).expect("dup2 pipe->stdout");
+
+    // `fopen("/dev/stdout", "w")` passes O_WRONLY | O_CREAT | O_TRUNC; must duplicate fd 1,
+    // NOT create a regular file at `/dev/stdout` in RamFs!
+    let dup_out = fds.open("/dev/stdout", O_WRONLY | O_CREAT | O_TRUNC).expect("open /dev/stdout");
+    assert_eq!(fds.write(dup_out, b"SAMPLE_OK").expect("write /dev/stdout"), 9);
+    let mut buf = [0u8; 16];
+    let n = fds.read(rfd, &mut buf).expect("read pipe");
+    assert_eq!(&buf[..n], b"SAMPLE_OK");
+    assert_eq!(vfs.readlink("/dev/stdout").unwrap(), "fd/1");
+
+    // `/dev/fd/<N>` directly duplicates arbitrary live descriptors and rejects closed fds.
+    let dup_r = fds.open(&format!("/dev/fd/{}", rfd), O_RDONLY).expect("open /dev/fd/rfd");
+    assert_eq!(fds.write(wfd, b"FD_OK").expect("write pipe"), 5);
+    let n2 = fds.read(dup_r, &mut buf).expect("read dup_r");
+    assert_eq!(&buf[..n2], b"FD_OK");
+    assert_eq!(fds.open("/dev/fd/999", O_RDONLY), Err(Errno::Ebadf));
 }

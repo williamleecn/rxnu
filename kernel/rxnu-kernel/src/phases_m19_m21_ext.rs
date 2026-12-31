@@ -65,7 +65,7 @@ pub(crate) fn run_m21_verification_suite(
         COMM_PAGE_KERNEL_PAGE_SHIFT_OFFSET, COMM_PAGE_MEMORY_SIZE_OFFSET,
         COMM_PAGE_NCPUS_OFFSET, COMM_PAGE_NEWTIMEOFDAY_DATA_OFFSET,
         COMM_PAGE_NT_GENERATION_OFFSET, COMM_PAGE_USER_PAGE_SHIFT_64_OFFSET,
-        COMM_PAGE_VERSION_OFFSET, CPUFAMILY_INTEL_NEHALEM, K_64_BIT, K_CACHE_64,
+        COMM_PAGE_VERSION_OFFSET, compute_cpufamily, K_64_BIT, K_CACHE_64,
         K_FAST_THREAD_LOCAL_STORAGE, K_HAS_MMX, K_HAS_SSE, K_HAS_SSE2, K_HAS_SSE3,
         K_HAS_SSE4_1, K_HAS_SSE4_2, K_HAS_SUPPLEMENTAL_SSE3, K_IS_TRANSLATED, K_UP,
     };
@@ -164,13 +164,14 @@ pub(crate) fn run_m21_verification_suite(
             .unwrap(),
     );
     assert!(cp_mem >= 900 * 1024 * 1024);
+    let expected_cpufamily = compute_cpufamily();
     assert_eq!(
         u32::from_le_bytes(
             cp[COMM_PAGE_CPUFAMILY_OFFSET..COMM_PAGE_CPUFAMILY_OFFSET + 4]
                 .try_into()
                 .unwrap()
         ),
-        CPUFAMILY_INTEL_NEHALEM
+        expected_cpufamily
     );
     assert_eq!(cp[COMM_PAGE_DTRACE_DOF_ENABLED_OFFSET], 0);
     assert_eq!(cp[COMM_PAGE_KERNEL_PAGE_SHIFT_OFFSET], 12);
@@ -218,7 +219,7 @@ pub(crate) fn run_m21_verification_suite(
     kprintln!(
         "[M21 PASS 2/3] Live 64-bit Commpage v14 all 19 macOS 15.2 offsets verified (caps64=0x{:x}, CPUFAMILY=0x{:08x}, mem={} MiB)!",
         caps64,
-        CPUFAMILY_INTEL_NEHALEM,
+        expected_cpufamily,
         cp_mem / (1024 * 1024)
     );
 

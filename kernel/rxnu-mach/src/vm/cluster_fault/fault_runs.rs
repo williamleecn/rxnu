@@ -179,7 +179,14 @@ impl TaskVmSpace {
         }
 
         let max_window = if self.eager_cached_prefault {
-            FAULT_READAHEAD_CLUSTER_PAGES
+            if vma_prot.writable && vma_size >= 4 * 1024 * 1024 {
+                // Keep speculative read-ahead tight (`16 KiB`) on large writable CoW file segments
+                // (`dyld_shared_cache` `__DATA`/`__DATA_CONST`) so sparse library accesses do not
+                // fault in 128 KiB swaths of untouched adjacent library data pages.
+                4
+            } else {
+                FAULT_READAHEAD_CLUSTER_PAGES
+            }
         } else {
             1
         };

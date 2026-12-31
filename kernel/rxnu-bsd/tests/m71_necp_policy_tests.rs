@@ -225,3 +225,280 @@ fn test_m71_necp_session_policies_client_flows_match_policy_24b_and_sysctl_summa
     assert_eq!(call_ok(&router, &proc, bsd_frame(SYS_CLOSE, client_fd, 0, 0, 0, 0, 0), &mut stats), 0);
     assert_eq!(call_ok(&router, &proc, bsd_frame(SYS_CLOSE, sess_fd, 0, 0, 0, 0, 0), &mut stats), 0);
 }
+
+#[test]
+fn test_m71_native_xnu_necp_tlv_copy_result_interface_details_and_local_addr() {
+    let vfs = RamFs::new(false);
+    let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let router = XnuSyscallRouter::new(mig);
+    let mut stats = SyscallStats::default();
+    let proc = BsdProcess::spawn_new(719, 501, Arc::clone(&vfs), false);
+    let va = proc
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0, true, false, 8192, 0xFFF, VmProt::RW)
+        .unwrap();
+
+    // 1. Open NECP client handle (must work for native macOS 26 processes too!)
+    let client_fd = call_ok(&router, &proc, bsd_frame(SYS_NECP_OPEN, 0, 0, 0, 0, 0, 0), &mut stats) as u64;
+
+    // 2. ADD with real macOS 26 sockaddr_in remote endpoint (10.0.3.3:53) + extended TLV
+    let mut params = Vec::new();
+    let mut sin = [0u8; 16];
+    sin[0] = 16;
+    sin[1] = 2; // AF_INET
+    sin[4..8].copy_from_slice(&[10, 0, 3, 3]);
+    append_necp_tlv(&mut params, NECP_POLICY_CONDITION_REMOTE_ADDR, &sin);
+    append_necp_tlv(&mut params, 101, &[3u8]); // NECP_CLIENT_PARAMETER_PROHIBIT_IF_TYPE (must not fail!)
+
+    let (params_va, cid_va, res_va, ifidx_va, ifdet_va, addr_va) =
+        (va, va + 0x100, va + 0x200, va + 0x600, va + 0x640, va + 0x700);
+    proc.task.vm.lock().write_user_bytes(params_va, &params).unwrap();
+    assert_eq!(
+        call_ok(
+            &router,
+            &proc,
+            bsd_frame(SYS_NECP_CLIENT_ACTION, client_fd, NECP_CLIENT_ACTION_ADD as u64, cid_va, NECP_UUID_BYTES as u64, params_va, params.len() as u64),
+            &mut stats,
+        ),
+        0
+    );
+
+    // 3. COPY_RESULT with large buffer (>24B) returns real XNU TLV stream with SATISFIED | HAS_IPV4
+    let n = call_ok(
+        &router,
+        &proc,
+        bsd_frame(SYS_NECP_CLIENT_ACTION, client_fd, NECP_CLIENT_ACTION_COPY_RESULT as u64, cid_va, NECP_UUID_BYTES as u64, res_va, 512),
+        &mut stats,
+    ) as usize;
+    assert!(n > 60 && n <= 512, "expected XNU TLV result stream, got n={}", n);
+    let raw = proc.task.vm.lock().read_user_bytes(res_va, n).unwrap();
+    let tlvs = parse_necp_tlvs(&raw).expect("valid XNU TLV stream");
+    let flags = tlvs
+        .iter()
+        .find(|(t, _)| *t == NECP_CLIENT_RESULT_FLAGS)
+        .map(|(_, v)| u32::from_le_bytes(v[0..4].try_into().unwrap()))
+        .expect("NECP_CLIENT_RESULT_FLAGS TLV present");
+    assert_ne!(flags & NECP_CLIENT_RESULT_FLAG_SATISFIED, 0);
+    assert_ne!(flags & NECP_CLIENT_RESULT_FLAG_HAS_IPV4, 0);
+    let ifidx = tlvs
+        .iter()
+        .find(|(t, _)| *t == NECP_CLIENT_RESULT_INTERFACE_INDEX)
+        .map(|(_, v)| u32::from_le_bytes(v[0..4].try_into().unwrap()))
+        .expect("NECP_CLIENT_RESULT_INTERFACE_INDEX TLV present");
+    assert_eq!(ifidx, NECP_IFINDEX_EN0);
+
+    // 4. COPY_INTERFACE with 4-byte ifindex returns 116-byte struct necp_interface_details
+    proc.task.vm.lock().write_user_bytes(ifidx_va, &NECP_IFINDEX_EN0.to_le_bytes()).unwrap();
+    assert_eq!(
+        call_ok(
+            &router,
+            &proc,
+            bsd_frame(SYS_NECP_CLIENT_ACTION, client_fd, NECP_CLIENT_ACTION_COPY_INTERFACE as u64, ifidx_va, 4, ifdet_va, NECP_INTERFACE_DETAILS_BYTES as u64),
+            &mut stats,
+        ),
+        0
+    );
+    let det = proc.task.vm.lock().read_user_bytes(ifdet_va, NECP_INTERFACE_DETAILS_BYTES).unwrap();
+    assert_eq!(&det[0..4], b"en0\0");
+    assert_eq!(u32::from_le_bytes(det[24..28].try_into().unwrap()), NECP_IFINDEX_EN0);
+    assert_eq!(u32::from_le_bytes(det[44..48].try_into().unwrap()), NECP_DEFAULT_MTU_ETHER);
+
+    // 5. GET_INTERFACE_ADDRESS returns en0 IPv4 10.0.3.15
+    proc.task.vm.lock().write_user_bytes(addr_va, &sin).unwrap();
+    assert_eq!(
+        call_ok(
+            &router,
+            &proc,
+            bsd_frame(SYS_NECP_CLIENT_ACTION, client_fd, NECP_CLIENT_ACTION_GET_INTERFACE_ADDRESS as u64, ifidx_va, 4, addr_va, 16),
+            &mut stats,
+        ),
+        0
+    );
+    let local_sin = proc.task.vm.lock().read_user_bytes(addr_va, 16).unwrap();
+    assert_eq!(&local_sin[4..8], &[10, 0, 3, 15]);
+}
+
+#[test]
+fn test_m71_connect_nocancel_409_af_unix_symlink_and_close_purges_knotes() {
+    use rxnu_bsd::kqueue::{KeventQosWire, EVFILT_READ, EV_ADD};
+    use rxnu_bsd::syscall::{
+        SYS_BIND, SYS_CONNECT_NOCANCEL, SYS_KQUEUE, SYS_LISTEN, SYS_SOCKET, SYS_SOCKETPAIR,
+    };
+
+    let vfs = RamFs::new(false);
+    let _ = vfs.mkdir("/private");
+    let _ = vfs.mkdir("/private/var");
+    let _ = vfs.mkdir("/private/var/run");
+    vfs.insert_symlink("/var", "private/var").unwrap();
+
+    let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let router = XnuSyscallRouter::new(mig);
+    let mut stats = SyscallStats::default();
+    let proc = BsdProcess::spawn_new(720, 0, Arc::clone(&vfs), false);
+    let va = proc
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0, true, false, 8192, 0xFFF, VmProt::RW)
+        .unwrap();
+
+    // 1. Server binds `/var/run/test_mdns`, client connects via `/private/var/run/test_mdns`
+    //    using `#409 SYS_CONNECT_NOCANCEL` (previously shadowed by launchd_bsd stub!).
+    let srv_fd = call_ok(&router, &proc, bsd_frame(SYS_SOCKET, 1, 1, 0, 0, 0, 0), &mut stats) as u64;
+    let mut sun_var = [0u8; 106];
+    let p_var = b"/var/run/test_mdns";
+    sun_var[0] = (2 + p_var.len() + 1) as u8;
+    sun_var[1] = 1; // AF_UNIX
+    sun_var[2..2 + p_var.len()].copy_from_slice(p_var);
+    proc.task.vm.lock().write_user_bytes(va, &sun_var).unwrap();
+    assert_eq!(call_ok(&router, &proc, bsd_frame(SYS_BIND, srv_fd, va, sun_var[0] as u64, 0, 0, 0), &mut stats), 0);
+    assert_eq!(call_ok(&router, &proc, bsd_frame(SYS_LISTEN, srv_fd, 4, 0, 0, 0, 0), &mut stats), 0);
+
+    let cli_fd = call_ok(&router, &proc, bsd_frame(SYS_SOCKET, 1, 1, 0, 0, 0, 0), &mut stats) as u64;
+    let mut sun_priv = [0u8; 106];
+    let p_priv = b"/private/var/run/test_mdns";
+    sun_priv[0] = (2 + p_priv.len() + 1) as u8;
+    sun_priv[1] = 1;
+    sun_priv[2..2 + p_priv.len()].copy_from_slice(p_priv);
+    proc.task.vm.lock().write_user_bytes(va + 0x100, &sun_priv).unwrap();
+    assert_eq!(
+        call_ok(&router, &proc, bsd_frame(SYS_CONNECT_NOCANCEL, cli_fd, va + 0x100, sun_priv[0] as u64, 0, 0, 0), &mut stats),
+        0
+    );
+    // Verify socket actually connected (not silently swallowed by a no-op stub!)
+    let cli_sid = proc.fds.lock().get_socket_id(cli_fd as i32).unwrap();
+    assert!(proc.vfs.net_stack.sendto(cli_sid, b"hi", None).is_ok());
+
+    // 2. Closing an fd MUST automatically remove its EVFILT_READ knote from the process kqueue!
+    let kq_fd = call_ok(&router, &proc, bsd_frame(SYS_KQUEUE, 0, 0, 0, 0, 0, 0), &mut stats) as i32;
+    let kq = proc.fds.lock().get_kqueue(kq_fd).unwrap();
+    let sp_va = va + 0x200;
+    assert_eq!(call_ok(&router, &proc, bsd_frame(SYS_SOCKETPAIR, 1, 1, 0, sp_va, 0, 0), &mut stats), 0);
+    let sp_raw = proc.task.vm.lock().read_user_bytes(sp_va, 8).unwrap();
+    let fd_a = i32::from_le_bytes(sp_raw[0..4].try_into().unwrap());
+    let fd_b = i32::from_le_bytes(sp_raw[4..8].try_into().unwrap());
+    let add_ev = KeventQosWire {
+        ident: fd_a as u64,
+        filter: EVFILT_READ,
+        flags: EV_ADD,
+        qos: 0,
+        udata: 0xDEAD_BEEF,
+        fflags: 0,
+        xflags: 0,
+        data: 0,
+        ext: [0; 4],
+    };
+    let _ = kq.process_qos_changes_and_poll(&proc.task.ipc.lock(), &[add_ev], 0);
+    let before = kq.process_qos_with_fd_poll(
+        &proc.task.ipc.lock(),
+        Some(&|fd| if fd == fd_a { (4, false) } else { (0, false) }),
+        &[],
+        8,
+    );
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].udata, 0xDEAD_BEEF);
+    assert_eq!(call_ok(&router, &proc, bsd_frame(SYS_CLOSE, fd_a as u64, 0, 0, 0, 0, 0), &mut stats), 0);
+    let after = kq.process_qos_with_fd_poll(
+        &proc.task.ipc.lock(),
+        Some(&|fd| if fd == fd_a { (4, false) } else { (0, false) }),
+        &[],
+        8,
+    );
+    assert!(after.is_empty(), "close(fd) must purge EVFILT_READ knote from kqueue");
+    let _ = call_ok(&router, &proc, bsd_frame(SYS_CLOSE, fd_b as u64, 0, 0, 0, 0, 0), &mut stats);
+}
+
+#[test]
+fn test_m71_xnu_struct_add_flow_writes_registration_id_at_offset_16_and_removes_with_stats() {
+    let vfs = RamFs::new(false);
+    let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let router = XnuSyscallRouter::new(mig);
+    let mut stats = SyscallStats::default();
+    let proc = BsdProcess::spawn_new(721, 501, Arc::clone(&vfs), false);
+    let va = proc
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0, true, false, 8192, 0xFFF, VmProt::RW)
+        .unwrap();
+
+    let client_fd = call_ok(&router, &proc, bsd_frame(SYS_NECP_OPEN, 0, 0, 0, 0, 0, 0), &mut stats) as u64;
+    let cid_va = va;
+    assert_eq!(
+        call_ok(
+            &router,
+            &proc,
+            bsd_frame(SYS_NECP_CLIENT_ACTION, client_fd, NECP_CLIENT_ACTION_ADD as u64, cid_va, NECP_UUID_BYTES as u64, 0, 0),
+            &mut stats,
+        ),
+        0
+    );
+
+    // Real macOS 26 `struct necp_client_add_flow_default` (`36 + 24 = 60` bytes):
+    //   [0..16]  agent_uuid (input, must be preserved untouched)
+    //   [16..32] registration_id (output, must be non-zero & unique across flows)
+    //   [32..34] flags (preserved)
+    //   [34..36] stats_request_count (preserved)
+    let agent_uuid: [u8; 16] = [0xAA; 16];
+    let mut req1 = [0u8; 60];
+    req1[0..16].copy_from_slice(&agent_uuid);
+    req1[32..34].copy_from_slice(&0x0002u16.to_le_bytes());
+    req1[34..36].copy_from_slice(&1u16.to_le_bytes());
+
+    let (req1_va, req2_va, fid_va, stats_va) = (va + 0x100, va + 0x200, va + 0x300, va + 0x340);
+    proc.task.vm.lock().write_user_bytes(req1_va, &req1).unwrap();
+    proc.task.vm.lock().write_user_bytes(req2_va, &req1).unwrap();
+
+    assert_eq!(
+        call_ok(
+            &router,
+            &proc,
+            bsd_frame(SYS_NECP_CLIENT_ACTION, client_fd, NECP_CLIENT_ACTION_ADD_FLOW as u64, cid_va, NECP_UUID_BYTES as u64, req1_va, req1.len() as u64),
+            &mut stats,
+        ),
+        0
+    );
+    assert_eq!(
+        call_ok(
+            &router,
+            &proc,
+            bsd_frame(SYS_NECP_CLIENT_ACTION, client_fd, NECP_CLIENT_ACTION_ADD_FLOW as u64, cid_va, NECP_UUID_BYTES as u64, req2_va, req1.len() as u64),
+            &mut stats,
+        ),
+        0
+    );
+
+    let out1 = proc.task.vm.lock().read_user_bytes(req1_va, 60).unwrap();
+    let out2 = proc.task.vm.lock().read_user_bytes(req2_va, 60).unwrap();
+    assert_eq!(&out1[0..16], &agent_uuid, "agent_uuid must be preserved");
+    assert_eq!(&out1[32..36], &req1[32..36], "flags/stats_request_count must be preserved");
+    let reg1 = &out1[NECP_ADD_FLOW_REG_ID_OFFSET..NECP_ADD_FLOW_REG_ID_OFFSET + NECP_UUID_BYTES];
+    let reg2 = &out2[NECP_ADD_FLOW_REG_ID_OFFSET..NECP_ADD_FLOW_REG_ID_OFFSET + NECP_UUID_BYTES];
+    assert_ne!(reg1, &[0u8; 16], "registration_id must be non-zero");
+    assert_ne!(reg2, &[0u8; 16], "registration_id must be non-zero");
+    assert_ne!(reg1, reg2, "each ADD_FLOW must return a unique registration_id");
+
+    // XNU `NECP_CLIENT_ACTION_REMOVE_FLOW` passes `flow_id` in `client_id` and `struct ifnet_stats_per_flow` in `buffer`.
+    proc.task.vm.lock().write_user_bytes(fid_va, reg1).unwrap();
+    proc.task.vm.lock().write_user_bytes(stats_va, &[0x55u8; 64]).unwrap();
+    assert_eq!(
+        call_ok(
+            &router,
+            &proc,
+            bsd_frame(SYS_NECP_CLIENT_ACTION, client_fd, NECP_CLIENT_ACTION_REMOVE_FLOW as u64, fid_va, NECP_UUID_BYTES as u64, stats_va, 64),
+            &mut stats,
+        ),
+        0
+    );
+    // Removing the same flow_id a second time must return ENOENT.
+    assert!(matches!(
+        router.dispatch(
+            &proc,
+            &bsd_frame(SYS_NECP_CLIENT_ACTION, client_fd, NECP_CLIENT_ACTION_REMOVE_FLOW as u64, fid_va, NECP_UUID_BYTES as u64, stats_va, 64),
+            &mut stats,
+        ),
+        SyscallAction::ReturnBsdError(code) if code == Errno::Enoent.code()
+    ));
+}

@@ -315,3 +315,38 @@ fn test_phase57_iopm_root_domain_supported_features_and_nvram_lowercase_bootorde
         Some(OsValue::Data(vec![0x81, 0x00]))
     );
 }
+
+#[test]
+fn test_apple_key_store_under_io_resources_and_aks_get_configuration() {
+    let reg = IoRegistry::new();
+    let io_res = reg.io_resources_entry();
+    let aks = io_res
+        .children()
+        .into_iter()
+        .find(|c| c.class_name() == APPLE_KEY_STORE_CLASS_NAME)
+        .expect("AppleKeyStore must be published under /IOResources");
+    assert!(aks.conforms_to("AppleKeyStore") && aks.conforms_to("IOService"));
+    let uc = aks
+        .service_instance()
+        .unwrap()
+        .new_user_client(&TaskCredentials::KERNEL_SELF, 0, None)
+        .unwrap();
+    assert_eq!(uc.client_class_name(), APPLE_KEY_STORE_USER_CLIENT_CLASS_NAME);
+    let mut scalars_out = Vec::new();
+    let mut struct_out = Vec::new();
+    let mut open_args = MethodArgs {
+        scalars_in: &[],
+        struct_in: &[],
+        scalars_out: &mut scalars_out,
+        struct_out: &mut struct_out,
+    };
+    uc.call_sync(AKS_SELECTOR_OPEN, &mut open_args).unwrap();
+    let mut args = MethodArgs {
+        scalars_in: &[0xffff_fffdu64],
+        struct_in: &[],
+        scalars_out: &mut scalars_out,
+        struct_out: &mut struct_out,
+    };
+    uc.call_sync(AKS_SELECTOR_GET_CONFIGURATION, &mut args).unwrap();
+    assert_eq!(struct_out.as_slice(), &AKS_DEFAULT_CONFIG_DER);
+}

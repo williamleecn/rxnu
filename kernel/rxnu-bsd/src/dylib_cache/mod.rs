@@ -78,7 +78,11 @@ pub fn is_cacheable_immutable_hfs_path(norm_path: &str) -> bool {
         norm_path,
         "/System" | "/usr" | "/Library" | "/Applications" | "/bin" | "/sbin"
     ) || norm_path.starts_with("/usr/")
-        || norm_path.starts_with("/Library/")
+        || (norm_path.starts_with("/Library/")
+            && !norm_path.starts_with("/Library/Caches/")
+            && norm_path != "/Library/Caches"
+            && !norm_path.starts_with("/Library/Logs/")
+            && norm_path != "/Library/Logs")
         || norm_path.starts_with("/Install macOS ")
     {
         return true;
@@ -328,26 +332,112 @@ fn path_equals_or_is_under(candidate: &str, base: &str) -> bool {
             && candidate.as_bytes().get(base.len()) == Some(&b'/'))
 }
 
+#[inline]
+fn btreemap_has_path_or_prefix<V>(map: &BTreeMap<String, V>, norm_path: &str, prefix: &str) -> bool {
+    if map.contains_key(norm_path) {
+        return true;
+    }
+    map.range::<str, _>((
+        core::ops::Bound::Included(prefix),
+        core::ops::Bound::Unbounded,
+    ))
+    .next()
+    .is_some_and(|(k, _)| k.starts_with(prefix))
+}
+
+#[inline]
+fn btreemap_remove_path_or_prefix<V>(map: &mut BTreeMap<String, V>, norm_path: &str, prefix: &str) {
+    map.remove(norm_path);
+    let to_del: Vec<String> = map
+        .range::<str, _>((
+            core::ops::Bound::Included(prefix),
+            core::ops::Bound::Unbounded,
+        ))
+        .take_while(|(k, _)| k.starts_with(prefix))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in to_del {
+        map.remove(&k);
+    }
+}
+
+#[inline]
+fn btreeset_has_path_or_prefix(set: &BTreeSet<String>, norm_path: &str, prefix: &str) -> bool {
+    if set.contains(norm_path) {
+        return true;
+    }
+    set.range::<str, _>((
+        core::ops::Bound::Included(prefix),
+        core::ops::Bound::Unbounded,
+    ))
+    .next()
+    .is_some_and(|k| k.starts_with(prefix))
+}
+
+#[inline]
+fn btreeset_remove_path_or_prefix(set: &mut BTreeSet<String>, norm_path: &str, prefix: &str) {
+    set.remove(norm_path);
+    let to_del: Vec<String> = set
+        .range::<str, _>((
+            core::ops::Bound::Included(prefix),
+            core::ops::Bound::Unbounded,
+        ))
+        .take_while(|k| k.starts_with(prefix))
+        .cloned()
+        .collect();
+    for k in to_del {
+        set.remove(&k);
+    }
+}
+
 pub fn invalidate_cached_hfs_path(norm_path: &str) {
+    if norm_path != "/" && !is_cacheable_immutable_hfs_path(norm_path) {
+        return;
+    }
+    if norm_path == "/" {
+        GLOBAL_HFS_SOURCE_CACHE.write().clear();
+        GLOBAL_HFS_STAT_CACHE.write().clear();
+        GLOBAL_HFS_NEGATIVE_CACHE.write().clear();
+        GLOBAL_HFS_RESOLVE_HIT_CACHE.write().clear();
+        GLOBAL_HFS_RESOLVE_MISS_CACHE.write().clear();
+        return;
+    }
+    let prefix = alloc::format!("{}/", norm_path);
+    if GLOBAL_HFS_SOURCE_CACHE
+        .read()
+        .values()
+        .any(|sub| btreemap_has_path_or_prefix(sub, norm_path, &prefix))
     {
         let mut g = GLOBAL_HFS_SOURCE_CACHE.write();
         for sub in g.values_mut() {
-            sub.retain(|k, _| !path_equals_or_is_under(k.as_str(), norm_path));
+            btreemap_remove_path_or_prefix(sub, norm_path, &prefix);
         }
     }
+    if GLOBAL_HFS_STAT_CACHE
+        .read()
+        .values()
+        .any(|sub| btreemap_has_path_or_prefix(sub, norm_path, &prefix))
     {
         let mut g = GLOBAL_HFS_STAT_CACHE.write();
         for sub in g.values_mut() {
-            sub.retain(|k, _| !path_equals_or_is_under(k.as_str(), norm_path));
+            btreemap_remove_path_or_prefix(sub, norm_path, &prefix);
         }
     }
+    if GLOBAL_HFS_NEGATIVE_CACHE
+        .read()
+        .values()
+        .any(|sub| btreeset_has_path_or_prefix(sub, norm_path, &prefix))
     {
         let mut g = GLOBAL_HFS_NEGATIVE_CACHE.write();
         for sub in g.values_mut() {
-            sub.retain(|k| !path_equals_or_is_under(k.as_str(), norm_path));
+            btreeset_remove_path_or_prefix(sub, norm_path, &prefix);
         }
     }
-    {
+    let hit_dirty = GLOBAL_HFS_RESOLVE_HIT_CACHE.read().values().any(|sub| {
+        btreemap_has_path_or_prefix(sub, norm_path, &prefix)
+            || sub.values().any(|v| path_equals_or_is_under(v.as_str(), norm_path))
+    });
+    if hit_dirty {
         let mut g = GLOBAL_HFS_RESOLVE_HIT_CACHE.write();
         for sub in g.values_mut() {
             sub.retain(|k, v| {
@@ -356,7 +446,11 @@ pub fn invalidate_cached_hfs_path(norm_path: &str) {
             });
         }
     }
-    {
+    let miss_dirty = GLOBAL_HFS_RESOLVE_MISS_CACHE.read().values().any(|sub| {
+        btreemap_has_path_or_prefix(sub, norm_path, &prefix)
+            || sub.values().any(|v| path_equals_or_is_under(v.as_str(), norm_path))
+    });
+    if miss_dirty {
         let mut g = GLOBAL_HFS_RESOLVE_MISS_CACHE.write();
         for sub in g.values_mut() {
             sub.retain(|k, v| {

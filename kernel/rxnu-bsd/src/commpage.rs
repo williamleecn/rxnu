@@ -1,7 +1,7 @@
 //! Exact 64-bit XNU `Commpage` v14 builder & hardware `Pmap` mapper (`0x0000_7FFF_FFE0_0000`),
 //! verified against all 19+ field offsets referenced by macOS 15.2 (`24C101`) `dyld` & `libsystem_*`.
 
-use rxnu_hal::arch::query_cpu_simd_capabilities;
+use rxnu_hal::arch::{is_xsave_avx_active, query_cpu_simd_capabilities};
 use rxnu_hal::boot_proto::COMM_PAGE64_BASE_ADDR;
 use rxnu_hal::mm::{alloc_frame, PagePerms, PhysFrame, KERNEL_PMAP, PAGE_SIZE};
 use rxnu_hal::time::{boot_unix_epoch_sec, snapshot_commpage_time};
@@ -41,9 +41,13 @@ pub const COMM_PAGE_CPU_TO_CLUSTER_OFFSET: usize = 0x108;
 pub const COMM_PAGE_THIS_VERSION: u16 = 14;
 pub const COMM_PAGE64_SIGNATURE_BYTES: &[u8; 16] = b"commpage 64-bit\0";
 
-/// XNU `CPUFAMILY_INTEL_NEHALEM` (`0x6B5A4CD2`), selecting pure 128-bit SSE..SSE4.2 optimized
-/// routines in macOS 15.2 `libsystem_platform.dylib` (`__platform_memmove`, `__platform_bzero`, etc.).
+/// XNU `CPUFAMILY_INTEL_NEHALEM` (`0x6B5A4CD2`), fallback for 128-bit SSE..SSE4.2 CPUs.
 pub const CPUFAMILY_INTEL_NEHALEM: u32 = 0x6B5A_4CD2;
+
+/// XNU `CPUFAMILY_INTEL_HASWELL` (`0x10B282DC`), enabling 256-bit AVX2/FMA/ERMS fast paths in
+/// `libsystem_platform.dylib` (`_platform_bzero$VARIANT$Haswell`, `_platform_memmove$VARIANT$Haswell`),
+/// `QuartzCore` (`CA::OGL::SW`), `CoreGraphics`, `vImage`, and `CoreImage`.
+pub const CPUFAMILY_INTEL_HASWELL: u32 = 0x10B2_82DC;
 
 // XNU `osfmk/i386/cpu_capabilities.h` capability bit definitions:
 pub const K_HAS_MMX: u64 = 1 << 0;
@@ -60,13 +64,32 @@ pub const K_HAS_AES: u64 = 1 << 12;
 pub const K_SLOW: u64 = 1 << 14;
 pub const K_UP: u64 = 1 << 15;
 pub const K_NUM_CPUS_SHIFT: u32 = 16;
+pub const K_HAS_AVX1_0: u64 = 1 << 24;
 pub const K_HAS_RDRAND: u64 = 1 << 25;
+pub const K_HAS_F16C: u64 = 1 << 26;
+pub const K_HAS_ENFSTRG: u64 = 1 << 27;
+pub const K_HAS_FMA: u64 = 1 << 28;
+pub const K_HAS_AVX2_0: u64 = 1 << 29;
+pub const K_HAS_BMI1: u64 = 1 << 30;
+pub const K_HAS_BMI2: u64 = 1 << 31;
+pub const K_HAS_RDSEED: u64 = 1 << 35;
 pub const K_IS_TRANSLATED: u64 = 1 << 62;
+
+/// Selects the XNU `cpufamily` matching live CPUID + `XSAVE`/`AVX` activation state.
+pub fn compute_cpufamily() -> u32 {
+    let hw = query_cpu_simd_capabilities();
+    if is_xsave_avx_active() && hw.has_avx && hw.has_avx2 {
+        CPUFAMILY_INTEL_HASWELL
+    } else {
+        CPUFAMILY_INTEL_NEHALEM
+    }
+}
 
 /// Computes the 64-bit XNU `cpu_capabilities` bitmask from live CPUID + online logical CPU count.
 pub fn compute_cpu_capabilities64(logical_cpus: u8) -> u64 {
     let cpus = logical_cpus.max(1);
     let hw = query_cpu_simd_capabilities();
+    let avx_live = is_xsave_avx_active();
 
     let mut caps64: u64 = K_CACHE_64 | K_FAST_THREAD_LOCAL_STORAGE | K_64_BIT;
     if hw.has_mmx {
@@ -93,8 +116,32 @@ pub fn compute_cpu_capabilities64(logical_cpus: u8) -> u64 {
     if hw.has_aes && hw.has_pclmulqdq {
         caps64 |= K_HAS_AES;
     }
+    if avx_live && hw.has_avx {
+        caps64 |= K_HAS_AVX1_0;
+    }
     if hw.has_rdrand {
         caps64 |= K_HAS_RDRAND;
+    }
+    if avx_live && hw.has_f16c {
+        caps64 |= K_HAS_F16C;
+    }
+    if hw.has_erms {
+        caps64 |= K_HAS_ENFSTRG;
+    }
+    if avx_live && hw.has_fma {
+        caps64 |= K_HAS_FMA;
+    }
+    if avx_live && hw.has_avx2 {
+        caps64 |= K_HAS_AVX2_0;
+    }
+    if hw.has_bmi1 {
+        caps64 |= K_HAS_BMI1;
+    }
+    if hw.has_bmi2 {
+        caps64 |= K_HAS_BMI2;
+    }
+    if hw.has_rdseed {
+        caps64 |= K_HAS_RDSEED;
     }
     if cpus == 1 {
         caps64 |= K_SLOW | K_UP;
@@ -135,7 +182,7 @@ pub fn build_commpage64_bytes(
         .copy_from_slice(&total_ram_bytes.to_le_bytes());
 
     page[COMM_PAGE_CPUFAMILY_OFFSET..COMM_PAGE_CPUFAMILY_OFFSET + 4]
-        .copy_from_slice(&CPUFAMILY_INTEL_NEHALEM.to_le_bytes());
+        .copy_from_slice(&compute_cpufamily().to_le_bytes());
     page[COMM_PAGE_KDEBUG_ENABLE_OFFSET..COMM_PAGE_KDEBUG_ENABLE_OFFSET + 4]
         .copy_from_slice(&0u32.to_le_bytes());
     page[COMM_PAGE_ATM_DIAGNOSTIC_CONFIG_OFFSET..COMM_PAGE_ATM_DIAGNOSTIC_CONFIG_OFFSET + 4]
@@ -214,6 +261,10 @@ pub fn update_global_commpage_cpus(logical_cpus: u8) {
     let _ = KERNEL_PMAP.copy_to_mapped_vaddr(
         COMM_PAGE64_BASE_ADDR + (COMM_PAGE_ACTIVE_CPUS_OFFSET as u64),
         &[c, c, c],
+    );
+    let _ = KERNEL_PMAP.copy_to_mapped_vaddr(
+        COMM_PAGE64_BASE_ADDR + (COMM_PAGE_CPUFAMILY_OFFSET as u64),
+        &compute_cpufamily().to_le_bytes(),
     );
 }
 

@@ -143,7 +143,7 @@ impl RamFs {
     }
 
     pub fn format_df_table(&self) -> Vec<u8> {
-        let g = self.files.lock();
+        let g = self.files.read();
         let mut file_count = 0usize;
         let mut total_bytes = 0u64;
         for entry in g.values() {

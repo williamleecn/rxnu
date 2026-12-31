@@ -8,6 +8,7 @@ pub struct IpcSpace {
     pub(crate) task_pid: u32,
     pub(crate) slots: Vec<PortSlot>,
     pub(crate) free_slots: Vec<usize>,
+    pub(crate) mk_timer_ports: Vec<PortName>,
 }
 
 impl IpcSpace {
@@ -16,6 +17,7 @@ impl IpcSpace {
             task_pid,
             slots: Vec::with_capacity(32),
             free_slots: Vec::new(),
+            mk_timer_ports: Vec::new(),
         }
     }
 
@@ -283,6 +285,9 @@ impl IpcSpace {
         if entry.is_vacant() {
             slot.entry = None;
             self.free_slots.push(idx);
+            if !self.mk_timer_ports.is_empty() {
+                self.mk_timer_ports.retain(|&p| p != name);
+            }
         }
         Ok(())
     }
@@ -319,6 +324,9 @@ impl IpcSpace {
         if entry.is_vacant() {
             slot.entry = None;
             self.free_slots.push(idx);
+            if !self.mk_timer_ports.is_empty() {
+                self.mk_timer_ports.retain(|&p| p != name);
+            }
         }
         Ok(())
     }

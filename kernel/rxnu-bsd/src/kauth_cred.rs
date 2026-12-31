@@ -158,6 +158,33 @@ impl KauthCredCache {
         }
     }
 
+    /// Applies POSIX/Darwin `S_ISUID`/`S_ISGID` effective + saved credential elevation on `execve`.
+    pub fn apply_exec_setugid(
+        &self,
+        proc: &BsdProcess,
+        new_euid: Option<u32>,
+        new_egid: Option<u32>,
+    ) {
+        if new_euid.is_none() && new_egid.is_none() {
+            return;
+        }
+        let mut next = (*self.snapshot(proc)).clone();
+        if let Some(u) = new_euid {
+            proc.euid.store(u, Ordering::Release);
+            proc.suid.store(u, Ordering::Release);
+            proc.task.set_effective_uid(u);
+            next.euid = u;
+            next.svuid = u;
+        }
+        if let Some(g) = new_egid {
+            proc.egid.store(g, Ordering::Release);
+            proc.sgid.store(g, Ordering::Release);
+            next.egid = g;
+            next.svgid = g;
+        }
+        let _ = self.install_cow(proc.pid, next);
+    }
+
     pub fn stats(&self) -> (usize, usize, u64, u64) {
         (
             self.by_pid.read().len(),

@@ -293,7 +293,7 @@ fn test_m287b_2_concurrent_m0_m1_independent_sigurg_sa_mask_all_sigreturn_and_di
         s.tasks[0].state = SchedProcState::Running;
         s.tasks[2].state = SchedProcState::SleepingUntilNs(u64::MAX);
         s.tasks[1].state = SchedProcState::Ready;
-        let (sig_ctx, _) = s.claim_ready_task_for_cpu(1).expect("AP#1 must claim M1");
+        let (sig_ctx, _, _, _, _) = s.claim_ready_task_for_cpu(1).expect("AP#1 must claim M1");
         assert_eq!(sig_ctx.rip, GO_SIGTRAMP_RIP);
         sig_ctx.r8
     });

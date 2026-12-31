@@ -376,7 +376,11 @@ pub fn mount_gpt_rootfs_overlay(
             "/System/Library/PrivateFrameworks/RecapPerformanceTesting.framework/Versions/A/RecapPerformanceTesting";
         const OPEN_AND_SAVE_PANEL_XPC_PATH: &str =
             "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/com.apple.appkit.xpc.openAndSavePanelService.xpc";
-        let _ = vfs.unlink(OPEN_AND_SAVE_PANEL_XPC_PATH);
+        const FINDERKIT_FRAMEWORK_PATH: &str =
+            "/System/Library/PrivateFrameworks/FinderKit.framework";
+        if vfs.stat_path_ex(FINDERKIT_FRAMEWORK_PATH, true).is_err() {
+            let _ = vfs.unlink(OPEN_AND_SAVE_PANEL_XPC_PATH);
+        }
         let seg_dylib = crate::amfi::build_adhoc_signed_nil_safeejectgpu_dylib()
             .map_err(|_| "failed building ad-hoc signed SafeEjectGPU dylib")?;
         let recap_dylib = crate::amfi::build_adhoc_signed_nil_recap_dylib()

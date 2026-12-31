@@ -19,10 +19,12 @@ use rxnu_bsd::posix_spawn_abi::{
 };
 use rxnu_bsd::proc::BsdProcess;
 use rxnu_bsd::psynch_consts::{
-    WQOPS_QUEUE_REQTHREADS, WQOPS_SETUP_DISPATCH, WQOPS_THREAD_KEVENT_RETURN,
-    WQOPS_THREAD_WORKLOOP_RETURN, WQ_FLAG_THREAD_NEWSPI, WQ_FLAG_THREAD_TSD_BASE_SET,
-    WQ_FLAG_THREAD_WORKLOOP,
+    PTHREAD_PRIORITY_COOPERATIVE_FLAG, WQOPS_QUEUE_REQTHREADS, WQOPS_QUEUE_REQTHREADS2,
+    WQOPS_SETUP_DISPATCH, WQOPS_THREAD_KEVENT_RETURN, WQOPS_THREAD_WORKLOOP_RETURN,
+    WQ_FLAG_THREAD_COOPERATIVE, WQ_FLAG_THREAD_NEWSPI, WQ_FLAG_THREAD_OVERCOMMIT,
+    WQ_FLAG_THREAD_TSD_BASE_SET, WQ_FLAG_THREAD_WORKLOOP, WQ_THREAD_QOS_USER_INITIATED,
 };
+use rxnu_bsd::sched::{smp_preempt, SchedProcState, ScheduledProcess, SchedulerInner};
 use rxnu_bsd::syscall::{SyscallStats, XnuSyscallRouter};
 use rxnu_bsd::vfs::{RamFs, O_CREAT, O_RDONLY, O_RDWR};
 use rxnu_hal::arch::{SyscallAction, SyscallFrame};
@@ -275,4 +277,81 @@ fn test_m35_special_reply_port_and_destruct_trap_semantics() {
         SyscallAction::ReturnToUser(0)
     ));
     assert!(!proc.task.ipc.lock().is_active_receive_or_pset(srp));
+}
+
+#[test]
+fn test_m35_cooperative_workq_reqthreads2_sets_cooperative_flag_not_overcommit() {
+    assert_eq!(WQ_FLAG_THREAD_COOPERATIVE, 0x0100_0000);
+    assert_eq!(PTHREAD_PRIORITY_COOPERATIVE_FLAG, 0x0800_0000);
+    let vfs = RamFs::new(true);
+    let proc = BsdProcess::spawn_new(42, 501, vfs, false);
+    proc.task.set_single_user_null_bootstrap(true);
+    proc.psynch.workq_open();
+    proc.pthread_reg.lock().wqthread = 0x7FF8_1000_0000;
+    proc.pthread_reg.lock().pthsize = 0x2000;
+    let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let mut sched = SchedulerInner {
+        router: XnuSyscallRouter::new(mig),
+        tasks: vec![ScheduledProcess {
+            proc: Arc::clone(&proc),
+            tid: 1,
+            is_main_thread: true,
+            ctx: rxnu_hal::arch::SavedRing3Context::new_entry(0x1000_0000, 0x7FFF_0000, 0, proc.cr3_phys()),
+            state: SchedProcState::Running,
+            preemptions_taken: 0,
+            syscalls_made: 0,
+            io_wait_deadline_ns: None,
+            sleep_is_post_syscall: false,
+        }],
+        current_idx: 0,
+        context_switches: 0,
+        workq_pool: std::collections::BTreeMap::new(),
+        workq_pending_plain: std::collections::BTreeMap::new(),
+        timer_ticks: 0,
+        stats: SyscallStats::default(),
+        prune_exited: false,
+        smp_balancer: smp_preempt::SmpPreemptBalancer::with_online_cpus(2),
+    };
+
+    let frame = SyscallFrame {
+        raw_rax: 0x0200_0170,
+        arg0_rdi: WQOPS_QUEUE_REQTHREADS2 as u64,
+        arg1_rsi: 0,
+        arg2_rdx: 1,
+        arg3_r10: 0x0800_10ff, // COOPERATIVE | QOS_CLASS_USER_INITIATED | 0xff
+        arg4_r8: 0,
+        arg5_r9: 0,
+        user_rip: 0x1000_0000,
+        user_rsp: 0x7FFF_0000,
+        user_rflags: 0x202,
+        rbp: 0,
+        rbx: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+    };
+    assert!(matches!(
+        sched.handle_native_workq_kernreturn(&proc, &frame),
+        SyscallAction::ReturnToUser(0)
+    ));
+    assert_eq!(sched.tasks.len(), 2);
+    let r8 = sched.tasks[1].ctx.r8;
+    assert_ne!(r8 & WQ_FLAG_THREAD_COOPERATIVE, 0);
+    assert_eq!(r8 & WQ_FLAG_THREAD_OVERCOMMIT, 0);
+    assert_eq!(r8 & 0xF, WQ_THREAD_QOS_USER_INITIATED);
+
+    let plain_frame = SyscallFrame {
+        arg0_rdi: WQOPS_QUEUE_REQTHREADS as u64,
+        arg3_r10: 0x8000_08ff, // OVERCOMMIT | QOS_CLASS_DEFAULT
+        ..frame
+    };
+    assert!(matches!(
+        sched.handle_native_workq_kernreturn(&proc, &plain_frame),
+        SyscallAction::ReturnToUser(0)
+    ));
+    assert_eq!(sched.tasks.len(), 3);
+    let r8_plain = sched.tasks[2].ctx.r8;
+    assert_eq!(r8_plain & WQ_FLAG_THREAD_COOPERATIVE, 0);
+    assert_ne!(r8_plain & WQ_FLAG_THREAD_OVERCOMMIT, 0);
 }

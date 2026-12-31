@@ -88,7 +88,12 @@ impl IpcPort {
     /// Non-destructively restores an unconsumed `QueuedKmsg` to the head of `self.mqueue`
     /// when `MACH_RCV_LARGE` (`0x4`) probes a message larger than `rcv_limit` (`xnu/osfmk/ipc/ipc_mqueue.c`).
     pub fn requeue_kmsg_front(&self, qmsg: crate::kmsg::QueuedKmsg) {
-        self.mqueue.lock().push_front(qmsg);
+        {
+            let mut mq = self.mqueue.lock();
+            mq.push_front(qmsg);
+            self.msg_count.store(mq.len(), Ordering::Release);
+        }
+        crate::bump_pid_ipc_gen(self.receiver_pid.load(Ordering::Acquire));
     }
 
     /// Prunes inactive (`!watcher_port.is_active()`) entries from `dead_name_watchers` and
@@ -297,6 +302,12 @@ impl IpcPort {
     #[inline]
     pub(crate) fn set_receiver_pid(&self, pid: u32) {
         self.receiver_pid.store(pid, Ordering::Release);
+        if pid != 0
+            && (self.msg_count.load(Ordering::Acquire) > 0
+                || self.is_mk_timer.load(Ordering::Relaxed))
+        {
+            crate::bump_pid_ipc_gen(pid);
+        }
     }
 
     #[inline]
@@ -308,6 +319,7 @@ impl IpcPort {
     }
 
     pub(crate) fn mark_receive_dead_and_notify(self: &Arc<Self>) {
+        let old_rcv_pid = self.receiver_pid.load(Ordering::Acquire);
         self.set_receiver_pid(0);
         if self.is_active() {
             let pd_notify = self.port_destroyed_notify.lock().take();
@@ -346,7 +358,12 @@ impl IpcPort {
         }
         let was_active = self.active.swap(false, Ordering::AcqRel);
         if was_active {
-            let stale_msgs = core::mem::take(&mut *self.mqueue.lock());
+            let stale_msgs = {
+                let mut mq = self.mqueue.lock();
+                self.msg_count.store(0, Ordering::Release);
+                core::mem::take(&mut *mq)
+            };
+            crate::bump_pid_ipc_gen(old_rcv_pid);
             drop(stale_msgs);
             let mut watchers: Vec<(u32, Arc<IpcPort>, PortName)> =
                 core::mem::take(&mut *self.dead_name_watchers.lock());

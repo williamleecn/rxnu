@@ -88,3 +88,53 @@ fn test_xnu_mach_port_make_lock_owner_invariant_and_context() {
         assert_eq!(obj.context(), 0xDEAD_BEEF_0000_0000 | (slot_idx as u64));
     }
 }
+
+#[test]
+fn test_lockfree_msg_count_pid_ipc_gen_pset_and_mk_timer_o1() {
+    use rxnu_mach::{pid_ipc_gen, IpcSpace, MachMessage, PortName};
+
+    let mut space = IpcSpace::new(4242);
+    let pset = space.allocate_port_set();
+    let p1 = space.allocate_receive_port();
+    let p2 = space.allocate_receive_port();
+    space.insert_pset_member(p1, pset).unwrap();
+    space.insert_pset_member(p2, pset).unwrap();
+
+    assert!(!space.has_pending_messages_on_port_or_pset(pset));
+    assert!(!space.has_mk_timers());
+    assert_eq!(space.next_mk_timer_deadline_ns(), None);
+
+    let (gen0, _) = pid_ipc_gen(4242);
+    space
+        .post_message(
+            p2,
+            MachMessage {
+                msgh_bits: 0,
+                msgh_id: 77,
+                remote_port: PortName::NULL,
+                local_port: PortName::NULL,
+                payload: vec![1, 2, 3, 4],
+            },
+        )
+        .unwrap();
+    let (gen1, _) = pid_ipc_gen(4242);
+    assert!(gen1 > gen0, "enqueue must bump per-PID IPC generation");
+    assert!(space.has_pending_messages_on_port_or_pset(pset));
+    assert_eq!(space.pending_messages_on_port_or_pset(pset).unwrap(), 1);
+    assert_eq!(space.first_ready_member_on_port_or_pset(pset), Some(p2));
+
+    let msg = space.try_recv_message(pset).unwrap().unwrap();
+    assert_eq!(msg.msgh_id, 77);
+    assert!(!space.has_pending_messages_on_port_or_pset(pset));
+    assert_eq!(space.pending_messages_on_port_or_pset(pset).unwrap(), 0);
+
+    // O(1) mk_timer tracking
+    let tm = space.allocate_mk_timer_port();
+    assert!(space.has_mk_timers());
+    let tm_port = space.lookup_receive_or_send(tm).unwrap();
+    tm_port.arm_mk_timer(u64::MAX / 2).unwrap();
+    assert_eq!(space.next_mk_timer_deadline_ns(), Some(u64::MAX / 2));
+    space.destroy_mk_timer_port(tm).unwrap();
+    assert!(!space.has_mk_timers());
+    assert_eq!(space.next_mk_timer_deadline_ns(), None);
+}

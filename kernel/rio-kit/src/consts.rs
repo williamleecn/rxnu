@@ -195,6 +195,11 @@ pub(crate) const BUILTIN_CLASS_SUPERCLASSES: &[(&str, &[&str])] = &[
     ("IOCoreSurfaceRoot", &["IOSurfaceRoot", "IOService", "IORegistryEntry", "OSObject"]),
     ("IOSurfaceRoot", &["IOService", "IORegistryEntry", "OSObject"]),
     ("IOResources", &["IOService", "IORegistryEntry", "OSObject"]),
+    ("AppleKeyStore", &["IOService", "IORegistryEntry", "OSObject"]),
+    (
+        "AppleKeyStoreUserClient",
+        &["IOUserClient", "IOService", "IORegistryEntry", "OSObject"],
+    ),
     // HID hierarchy (`IOHIDFamily`)
     ("IOHIDSystem", &["IOService", "IORegistryEntry", "OSObject"]),
     ("IOHIDEventDriver", &["IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"]),

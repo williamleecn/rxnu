@@ -19,7 +19,11 @@ use crate::sched::ulock_turnstile::{
     thread_priority_snapshot,
 };
 
-use super::{clutch_thread_snapshot, qos_tier_to_clutch_band, GLOBAL_CLUTCH_ENGINE};
+use super::{
+    clutch_thread_snapshot, qos_tier_to_clutch_band, CLUTCH_AFFINITY_HITS, CLUTCH_AGING_PROMOS,
+    CLUTCH_ANY_AFFINITY_TAG, CLUTCH_BAND_DISPATCHES, CLUTCH_POLICY_GEN, CLUTCH_QUANTUM_CONTS,
+    CLUTCH_QUANTUM_DECAYS, CLUTCH_TOTAL_DISPATCHES, CLUTCH_WAKEUP_BOOSTS, GLOBAL_CLUTCH_ENGINE,
+};
 
 static MIG_POLICY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -44,14 +48,20 @@ fn hook_mig_thread_policy_set(tid: u64, flavor: u32, info: &[i32]) -> Result<(),
             let m = eng.threads.entry(tid).or_default();
             m.tier_importance = importance as i8;
             m.quantum_remaining = CLUTCH_BAND_QUANTUM_TICKS[band];
+            CLUTCH_POLICY_GEN.fetch_add(1, Ordering::Release);
             Ok(())
         }
         THREAD_AFFINITY_POLICY => {
             let Some(&tag) = info.first() else {
                 return Err(KernReturn::InvalidArgument);
             };
+            let clean_tag = tag.max(0) as u32;
+            if clean_tag != 0 {
+                CLUTCH_ANY_AFFINITY_TAG.store(true, Ordering::Release);
+            }
             let mut eng = GLOBAL_CLUTCH_ENGINE.write();
-            eng.threads.entry(tid).or_default().affinity_tag = tag.max(0) as u32;
+            eng.threads.entry(tid).or_default().affinity_tag = clean_tag;
+            CLUTCH_POLICY_GEN.fetch_add(1, Ordering::Release);
             Ok(())
         }
         THREAD_BACKGROUND_POLICY => {
@@ -71,6 +81,7 @@ fn hook_mig_thread_policy_set(tid: u64, flavor: u32, info: &[i32]) -> Result<(),
             };
             let mut eng = GLOBAL_CLUTCH_ENGINE.write();
             eng.threads.entry(tid).or_default().precedence_offset = imp.clamp(-16, 16) as i8;
+            CLUTCH_POLICY_GEN.fetch_add(1, Ordering::Release);
             Ok(())
         }
         THREAD_TIME_CONSTRAINT_POLICY => {
@@ -82,6 +93,7 @@ fn hook_mig_thread_policy_set(tid: u64, flavor: u32, info: &[i32]) -> Result<(),
             let m = eng.threads.entry(tid).or_default();
             m.realtime_constraint = true;
             m.quantum_remaining = CLUTCH_BAND_QUANTUM_TICKS[CLUTCH_BAND_UI];
+            CLUTCH_POLICY_GEN.fetch_add(1, Ordering::Release);
             Ok(())
         }
         THREAD_EXTENDED_POLICY | THREAD_LATENCY_QOS_POLICY | THREAD_THROUGHPUT_QOS_POLICY => Ok(()),
@@ -152,21 +164,20 @@ pub fn ensure_mig_thread_policy_hooks_installed() {
 /// Formats `sysctl kern.sched_qos_summary` (`[1, 145]`).
 pub fn sched_qos_telemetry_summary() -> String {
     ensure_mig_thread_policy_hooks_installed();
-    let eng = GLOBAL_CLUTCH_ENGINE.read();
     format!(
         "dispatches={} ui_disp={} uinit_disp={} leg_disp={} util_disp={} bg_disp={} maint_disp={} affinity_hits={} quantum_conts={} quantum_decays={} wakeup_boosts={} aging_promos={} mig_policy_ops={}",
-        eng.total_dispatches,
-        eng.band_dispatches[CLUTCH_BAND_UI],
-        eng.band_dispatches[CLUTCH_BAND_UINIT],
-        eng.band_dispatches[CLUTCH_BAND_LEGACY],
-        eng.band_dispatches[CLUTCH_BAND_UTIL],
-        eng.band_dispatches[CLUTCH_BAND_BG],
-        eng.band_dispatches[CLUTCH_BAND_MAINT],
-        eng.affinity_hits,
-        eng.quantum_continuations,
-        eng.quantum_decays,
-        eng.wakeup_boosts,
-        eng.aging_promotions,
+        CLUTCH_TOTAL_DISPATCHES.load(Ordering::Relaxed),
+        CLUTCH_BAND_DISPATCHES[CLUTCH_BAND_UI].load(Ordering::Relaxed),
+        CLUTCH_BAND_DISPATCHES[CLUTCH_BAND_UINIT].load(Ordering::Relaxed),
+        CLUTCH_BAND_DISPATCHES[CLUTCH_BAND_LEGACY].load(Ordering::Relaxed),
+        CLUTCH_BAND_DISPATCHES[CLUTCH_BAND_UTIL].load(Ordering::Relaxed),
+        CLUTCH_BAND_DISPATCHES[CLUTCH_BAND_BG].load(Ordering::Relaxed),
+        CLUTCH_BAND_DISPATCHES[CLUTCH_BAND_MAINT].load(Ordering::Relaxed),
+        CLUTCH_AFFINITY_HITS.load(Ordering::Relaxed),
+        CLUTCH_QUANTUM_CONTS.load(Ordering::Relaxed),
+        CLUTCH_QUANTUM_DECAYS.load(Ordering::Relaxed),
+        CLUTCH_WAKEUP_BOOSTS.load(Ordering::Relaxed),
+        CLUTCH_AGING_PROMOS.load(Ordering::Relaxed),
         mig_thread_policy_ops_count(),
     )
 }

@@ -55,15 +55,19 @@ impl XnuSyscallRouter {
             SYS_MUNMAP => {
                 let addr = frame.arg0_rdi;
                 let len = frame.arg1_rsi as usize;
-                if len == 0 {
+                if len == 0 || (addr & 0xFFFu64) != 0 {
                     return Err(Errno::Einval);
                 }
-                let start = addr & !0xFFFu64;
+                let start = addr;
                 let end = (addr.saturating_add(len as u64).saturating_add(0xFFF)) & !0xFFFu64;
                 let unmap_len = (end - start) as usize;
                 crate::macos_cli_clang_git::unmap_and_flush_shared_file_mmaps(
                     proc, start, unmap_len,
                 );
+                proc.vfs
+                    .phase25
+                    .mach_vm_purgable
+                    .on_range_unmapped(proc.pid, start, end);
                 proc.task
                     .vm
                     .lock()

@@ -25,10 +25,40 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::sync::IrqSpinLock;
 
 static NEXT_PORT_KUID: AtomicU64 = AtomicU64::new(1);
+
+const PID_IPC_GEN_BUCKETS: usize = 1024;
+static PID_IPC_GEN: [AtomicU64; PID_IPC_GEN_BUCKETS] = {
+    const INIT: AtomicU64 = AtomicU64::new(1);
+    [INIT; PID_IPC_GEN_BUCKETS]
+};
+static ANON_IPC_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Lock-free per-PID Mach IPC event generation counter (XNU `ipc_mqueue_post` / `KNOTE`
+/// equivalent): bumped whenever a Mach message or notification lands on a port owned by `pid`
+/// so idle processes with no new inbound messages skip workqueue/kqueue scans in `O(1)`.
+#[inline]
+pub fn bump_pid_ipc_gen(pid: u32) {
+    if pid == 0 {
+        ANON_IPC_GEN.fetch_add(1, Ordering::Release);
+    } else {
+        PID_IPC_GEN[(pid as usize) & (PID_IPC_GEN_BUCKETS - 1)].fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Reads the current `(pid_gen, anon_gen)` event generation for `pid` (100% lock-free).
+#[inline]
+pub fn pid_ipc_gen(pid: u32) -> (u64, u64) {
+    let pgen = if pid == 0 {
+        0
+    } else {
+        PID_IPC_GEN[(pid as usize) & (PID_IPC_GEN_BUCKETS - 1)].load(Ordering::Acquire)
+    };
+    (pgen, ANON_IPC_GEN.load(Ordering::Acquire))
+}
 
 /// Cross-task shared `ipc_port_t` with embedded thread-safe `ipc_mqueue`!
 pub struct IpcPort {
@@ -37,8 +67,12 @@ pub struct IpcPort {
     pub(crate) send_right_holders: AtomicU32,
     pub(crate) make_send_count: AtomicU32,
     pub(crate) send_once_holders: AtomicU32,
+    pub(crate) qlimit: AtomicU32,
+    pub(crate) seqno: AtomicU32,
+    pub(crate) status_flags: AtomicU32,
     pub(crate) context: AtomicU64,
     pub(crate) kobject: KernelObject,
+    pub(crate) msg_count: AtomicUsize,
     pub(crate) mqueue: IrqSpinLock<VecDeque<kmsg::QueuedKmsg>>,
     pub(crate) no_senders_notify: IrqSpinLock<Option<(Arc<IpcPort>, u32)>>,
     pub(crate) dead_name_watchers: IrqSpinLock<Vec<(u32, Arc<IpcPort>, PortName)>>,
@@ -57,8 +91,12 @@ impl IpcPort {
             send_right_holders: AtomicU32::new(0),
             make_send_count: AtomicU32::new(0),
             send_once_holders: AtomicU32::new(0),
+            qlimit: AtomicU32::new(5), // MACH_PORT_QLIMIT_DEFAULT
+            seqno: AtomicU32::new(0),
+            status_flags: AtomicU32::new(0),
             context: AtomicU64::new(0),
             kobject,
+            msg_count: AtomicUsize::new(0),
             mqueue: IrqSpinLock::new(VecDeque::new()),
             no_senders_notify: IrqSpinLock::new(None),
             dead_name_watchers: IrqSpinLock::new(Vec::new()),
@@ -112,20 +150,128 @@ impl IpcPort {
             }
             let dh = qmsg.ext.as_mut().and_then(|e| e.dest_hold.take());
             mq.push_back(qmsg);
+            self.msg_count.store(mq.len(), Ordering::Release);
             dh
         };
+        bump_pid_ipc_gen(self.receiver_pid.load(Ordering::Acquire));
         drop(dest_hold);
         Ok(())
     }
 
     pub fn dequeue_kmsg(&self) -> Option<kmsg::QueuedKmsg> {
         self.pump_mk_timer_if_due();
-        self.mqueue.lock().pop_front()
+        let out = {
+            let mut mq = self.mqueue.lock();
+            let item = mq.pop_front();
+            self.msg_count.store(mq.len(), Ordering::Release);
+            item
+        };
+        if out.is_some() {
+            self.seqno.fetch_add(1, Ordering::Relaxed);
+        }
+        out
     }
 
     pub fn dequeue_message(&self) -> Option<MachMessage> {
+        self.dequeue_kmsg().map(|q| q.msg)
+    }
+
+    /// Implements XNU `ipc_mqueue_peek_locked` (`osfmk/ipc/ipc_mqueue.c:1156`):
+    /// non-destructively inspects the queued message matching `req_seqno` (or the head
+    /// message when `req_seqno == 0`), returning `(seqno, rounded_wire_msg_len, msgh_id, sender_audit)`.
+    pub fn peek_message(&self, req_seqno: u32) -> Option<(u32, u32, i32, AuditToken)> {
         self.pump_mk_timer_if_due();
-        self.mqueue.lock().pop_front().map(|q| q.msg)
+        let mq = self.mqueue.lock();
+        let base_seqno = self.seqno.load(Ordering::Acquire);
+        let (seqno, msgoff) = if req_seqno == 0 {
+            (base_seqno, 0usize)
+        } else if req_seqno >= base_seqno && (req_seqno - base_seqno) < (mq.len() as u32) {
+            (req_seqno, (req_seqno - base_seqno) as usize)
+        } else {
+            return None;
+        };
+        let qmsg = mq.get(msgoff)?;
+        let audit = qmsg
+            .ext
+            .as_ref()
+            .map(|e| e.sender_audit)
+            .unwrap_or(AuditToken::KERNEL);
+        Some((
+            seqno,
+            qmsg.rounded_wire_msg_len() as u32,
+            qmsg.msg.msgh_id,
+            audit,
+        ))
+    }
+
+    #[inline]
+    pub fn set_make_send_count(&self, mscount: u32) {
+        self.make_send_count.store(mscount, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn send_right_holders(&self) -> u32 {
+        self.send_right_holders.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn make_send_count(&self) -> u32 {
+        self.make_send_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn send_once_holders(&self) -> u32 {
+        self.send_once_holders.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn qlimit(&self) -> u32 {
+        self.qlimit.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_qlimit(&self, qlimit: u32) {
+        self.qlimit.store(qlimit.min(1024), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn seqno(&self) -> u32 {
+        self.seqno.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_seqno(&self, seqno: u32) {
+        self.seqno.store(seqno, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn status_flags(&self) -> u32 {
+        self.status_flags.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_status_flags(&self, flags: u32) {
+        self.status_flags.store(flags, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn or_status_flags(&self, bits: u32) {
+        self.status_flags.fetch_or(bits, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub fn clear_status_flags(&self, bits: u32) {
+        self.status_flags.fetch_and(!bits, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub fn has_port_destroyed_notify(&self) -> bool {
+        self.port_destroyed_notify.lock().is_some()
+    }
+
+    #[inline]
+    pub fn has_no_senders_notify(&self) -> bool {
+        self.no_senders_notify.lock().is_some()
     }
 
     #[inline]
@@ -157,9 +303,10 @@ impl IpcPort {
         }
     }
 
+    #[inline]
     pub fn pending_messages(&self) -> usize {
         self.pump_mk_timer_if_due();
-        self.mqueue.lock().len()
+        self.msg_count.load(Ordering::Acquire)
     }
 
     pub(crate) fn inc_senders(&self) {

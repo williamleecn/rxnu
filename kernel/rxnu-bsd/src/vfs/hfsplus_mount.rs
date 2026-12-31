@@ -12,15 +12,18 @@
 mod hfsplus_mount_p64;
 
 use super::*;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hfsplus::HfsNodeKind;
 
-static GLOBAL_HFS_CNID_PATH_MAP: IrqSpinLock<BTreeMap<u64, String>> =
-    IrqSpinLock::new(BTreeMap::new());
+static GLOBAL_HFS_CNID_PATH_MAP: IrqRwLock<BTreeMap<u64, String>> =
+    IrqRwLock::new(BTreeMap::new());
 
 fn record_hfs_cnid_path(cnid: u32, path: &str) {
     if cnid >= 2 && path.starts_with('/') && !path.contains('\0') {
-        let mut g = GLOBAL_HFS_CNID_PATH_MAP.lock();
+        if GLOBAL_HFS_CNID_PATH_MAP.read().contains_key(&(cnid as u64)) {
+            return;
+        }
+        let mut g = GLOBAL_HFS_CNID_PATH_MAP.write();
         if g.len() < 16_384 {
             g.entry(cnid as u64).or_insert_with(|| String::from(path));
         }
@@ -28,10 +31,7 @@ fn record_hfs_cnid_path(cnid: u32, path: &str) {
 }
 
 #[inline]
-fn is_overlay_free_canonical_hfs_candidate(
-    map: &BTreeMap<String, VfsEntry>,
-    path: &str,
-) -> bool {
+fn is_immutable_canonical_path_shape(path: &str) -> bool {
     if path.len() <= 1
         || !path.starts_with('/')
         || path.ends_with('/')
@@ -54,6 +54,17 @@ fn is_overlay_free_canonical_hfs_candidate(
         return false;
     }
     if path == "/System/Volumes/Data" || path.starts_with("/System/Volumes/Data/") {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn is_overlay_free_canonical_hfs_candidate(
+    map: &BTreeMap<String, VfsEntry>,
+    path: &str,
+) -> bool {
+    if !is_immutable_canonical_path_shape(path) {
         return false;
     }
     for (idx, b) in path.bytes().enumerate().skip(1) {
@@ -90,7 +101,7 @@ impl RamFs {
         let folders = vol.folder_count();
         let has_tmp_symlink = vol.readlink("/tmp").is_ok();
         {
-            let mut g = self.files.lock();
+            let mut g = self.files.write();
             if has_tmp_symlink {
                 let tmp_has_children = g.keys().any(|k| k.starts_with("/tmp/"));
                 if !tmp_has_children && matches!(g.get("/tmp"), Some(VfsEntry::Directory(_))) {
@@ -106,12 +117,12 @@ impl RamFs {
                     .or_insert_with(|| VfsEntry::Directory(String::from("/private/var/run")));
             }
         }
-        *self.hfs_root.lock() = Some(vol);
+        *self.hfs_root.write() = Some(vol);
         Ok((files, folders))
     }
 
     pub fn mounted_hfsplus_root(&self) -> Option<Arc<HfsPlusVolume>> {
-        self.hfs_root.lock().clone()
+        self.hfs_root.read().clone()
     }
 
     /// Resolves a 64-bit `obj_id` (`ATTR_CMN_FILEID` / `ATTR_CMN_OBJID` / HFS+ `CNID`) to its POSIX path
@@ -120,8 +131,20 @@ impl RamFs {
         if objid == 2 {
             return Ok(String::from("/"));
         }
+        // Fast O(log N) shared-read lookup for APFS OIDs (which are small sequential integers)
+        // BEFORE ever scanning `self.files` (eliminates O(N) full-map hash scans!).
+        if objid < 0x1_0000_0000 {
+            if let Some(p) = self.lookup_cached_apfs_oid_for_fsgetpath(objid) {
+                return Ok(p);
+            }
+            if let Some(cp) = GLOBAL_HFS_CNID_PATH_MAP.read().get(&objid).cloned() {
+                if !self.is_whiteout_unlocked(&cp) {
+                    return Ok(cp);
+                }
+            }
+        }
         {
-            let map = self.files.lock();
+            let map = self.files.read();
             for k in map.keys() {
                 let ino = fnv1a_ino(k);
                 if ino == objid || (ino & 0xFFFF_FFFF) == objid {
@@ -129,19 +152,17 @@ impl RamFs {
                 }
             }
         }
-        let cached_cnid_path = GLOBAL_HFS_CNID_PATH_MAP.lock().get(&objid).cloned();
+        let cached_cnid_path = GLOBAL_HFS_CNID_PATH_MAP.read().get(&objid).cloned();
         if let Some(cp) = cached_cnid_path {
-            let whiteout = is_whiteout_path(&self.hfs_whiteouts.lock(), &cp);
-            if !whiteout {
+            if !self.is_whiteout_unlocked(&cp) {
                 return Ok(cp);
             }
         }
         if objid <= u32::MAX as u64 {
-            let hfs_opt = self.hfs_root.lock().clone();
+            let hfs_opt = self.hfs_root.read().clone();
             if let Some(hfs) = hfs_opt {
                 if let Ok(Some(p)) = hfs.resolve_cnid_to_path(objid as u32) {
-                    let whiteout = is_whiteout_path(&self.hfs_whiteouts.lock(), &p);
-                    if !whiteout {
+                    if !self.is_whiteout_unlocked(&p) {
                         return Ok(p);
                     }
                 }
@@ -153,10 +174,235 @@ impl RamFs {
         Err(Errno::Enoent)
     }
 
-    /// Unified symlink-aware path resolver checking `RamFs` overlay first, then mounted `HfsPlusVolume`.
-    /// Wave 13 adds zero-allocation `O(1)` positive, `VfsStatInfo`-seeding, and negative (`ENOENT`)
-    /// short-circuit fast-paths for overlay-free immutable `/System`, `/Applications`, `/Library`,
-    /// `/usr`, `/bin`, and `/sbin` paths while preserving `/var`, `/tmp`, `/etc` -> `RamFs` symlink crossings!
+    /// Lock-free-across-I/O symlink-aware path resolver: NEVER holds `self.files` or
+    /// `self.hfs_whiteouts` while invoking `HfsPlusVolume` or `NativeApfsVolume` B-Tree/disk I/O!
+    pub(super) fn resolve_path_unlocked(&self, path: &str, follow_leaf: bool) -> BsdResult<String> {
+        if path.is_empty() || !path.starts_with('/') {
+            return Err(Errno::Einval);
+        }
+        let hfs_opt = self.hfs_root.read().clone();
+        let apfs_opt = if hfs_opt.is_none() {
+            self.apfs_root.read().clone()
+        } else {
+            None
+        };
+        let apfs_data_opt = if hfs_opt.is_none() {
+            self.apfs_data_lazy.read().clone()
+        } else {
+            None
+        };
+        let mut hfs_not_found_vol_key: Option<usize> = None;
+
+        if let Some(ref hfs) = hfs_opt {
+            if is_immutable_canonical_path_shape(path)
+                && !self.is_whiteout_unlocked(path)
+                && !self.has_ramfs_overlay_or_symlink_prefix_unlocked(path)
+            {
+                let vol_key = Arc::as_ptr(hfs) as usize;
+                if let Some(cached_miss) = crate::dylib_cache::lookup_cached_hfs_resolved_miss(
+                    vol_key,
+                    follow_leaf,
+                    path,
+                ) {
+                    if !cached_miss.starts_with("/private/")
+                        && !cached_miss.starts_with("/dev/")
+                        && is_immutable_canonical_path_shape(&cached_miss)
+                        && !self.is_whiteout_unlocked(&cached_miss)
+                        && !self.has_ramfs_overlay_or_symlink_prefix_unlocked(&cached_miss)
+                    {
+                        return Ok(cached_miss);
+                    }
+                }
+                match hfs.lookup_path(path, follow_leaf) {
+                    Ok((canon, info)) => {
+                        if !canon.starts_with("/private/")
+                            && !canon.starts_with("/dev/")
+                            && !self.is_whiteout_unlocked(&canon)
+                            && !self.files.read().contains_key(&canon)
+                        {
+                            record_hfs_cnid_path(info.cnid, &canon);
+                            crate::dylib_cache::insert_cached_hfs_stat(
+                                vol_key,
+                                &canon,
+                                VfsStatInfo {
+                                    mode: info.mode,
+                                    ino: info.cnid as u64,
+                                    size: info.size,
+                                    mtime_sec: info.mtime_unix,
+                                    mtime_nsec: 0,
+                                },
+                            );
+                            return Ok(canon);
+                        }
+                    }
+                    Err(rxnu_hfsplus::HfsError::SymlinkLoop) => return Err(Errno::Eloop),
+                    Err(rxnu_hfsplus::HfsError::NotFound) => {
+                        hfs_not_found_vol_key = Some(vol_key);
+                        if crate::dylib_cache::is_cacheable_immutable_hfs_path(path) {
+                            let parent = match path.rfind('/') {
+                                Some(0) | None => "/",
+                                Some(idx) => &path[..idx],
+                            };
+                            let parent_is_direct_dir = parent == "/"
+                                || matches!(
+                                    hfs.lookup_path(parent, false),
+                                    Ok((ref cp, ref pi))
+                                        if cp == parent
+                                            && matches!(pi.kind, HfsNodeKind::Directory { .. })
+                                );
+                            let leaf_absent = !follow_leaf
+                                || matches!(
+                                    hfs.lookup_path(path, false),
+                                    Err(rxnu_hfsplus::HfsError::NotFound)
+                                );
+                            if parent_is_direct_dir && leaf_absent {
+                                let folded = self.fold_firmlink_path(path);
+                                if crate::dylib_cache::is_cacheable_immutable_hfs_path(&folded)
+                                    && is_immutable_canonical_path_shape(&folded)
+                                    && !self.is_whiteout_unlocked(&folded)
+                                    && !self.has_ramfs_overlay_or_symlink_prefix_unlocked(&folded)
+                                {
+                                    crate::dylib_cache::insert_cached_hfs_resolved_miss(
+                                        vol_key,
+                                        follow_leaf,
+                                        path,
+                                        &folded,
+                                    );
+                                    crate::dylib_cache::insert_cached_hfs_negative_path(
+                                        vol_key,
+                                        &folded,
+                                    );
+                                    return Ok(folded);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        } else if let Some(ref apfs) = apfs_opt {
+            let shadowed_by_data = apfs_data_opt.is_some()
+                && super::apfs_data_lazy::data_volume_rel_path(path).is_some();
+            if !shadowed_by_data
+                && is_immutable_canonical_path_shape(path)
+                && !self.is_whiteout_unlocked(path)
+                && !self.has_ramfs_overlay_or_symlink_prefix_unlocked(path)
+            {
+                if let Some(res) = self.fast_resolve_apfs_root_unlocked(apfs, path, follow_leaf) {
+                    return res;
+                }
+            }
+        }
+
+        let mut pending: Vec<String> = path
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .rev()
+            .map(String::from)
+            .collect();
+        let mut resolved: Vec<String> = Vec::new();
+        let mut hops = 0usize;
+
+        while let Some(seg) = pending.pop() {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                let _ = resolved.pop();
+                continue;
+            }
+
+            let is_last = pending.is_empty();
+            let mut cand = String::new();
+            for r in &resolved {
+                cand.push('/');
+                cand.push_str(r);
+            }
+            cand.push('/');
+            cand.push_str(&seg);
+
+            let (ram_found, ram_sym) = {
+                let map = self.files.read();
+                match map.get(&cand) {
+                    Some(VfsEntry::Symlink { target, .. }) => (true, Some(target.clone())),
+                    Some(_) => (true, None),
+                    None => (false, None),
+                }
+            };
+            let symlink_target = if ram_found {
+                ram_sym
+            } else if !cand.starts_with("/dev/") && !self.is_whiteout_unlocked(&cand) {
+                if let Some(ref hfs) = hfs_opt {
+                    hfs.readlink(&cand).ok()
+                } else {
+                    apfs_data_opt
+                        .as_ref()
+                        .and_then(|d| Self::readlink_apfs_data_component_with(d, &cand))
+                        .or_else(|| {
+                            apfs_opt
+                                .as_ref()
+                                .and_then(|a| Self::readlink_apfs_root_component_with(a, &cand))
+                        })
+                }
+            } else {
+                None
+            };
+
+            if (!is_last || follow_leaf) && symlink_target.is_some() {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(Errno::Eloop);
+                }
+                let target = symlink_target.unwrap();
+                if target.starts_with('/') {
+                    resolved.clear();
+                }
+                for t_seg in target
+                    .split('/')
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .rev()
+                {
+                    pending.push(String::from(t_seg));
+                }
+                continue;
+            }
+            resolved.push(seg);
+        }
+
+        let out = if resolved.is_empty() {
+            String::from("/")
+        } else {
+            let mut s = String::new();
+            for r in &resolved {
+                s.push('/');
+                s.push_str(r);
+            }
+            s
+        };
+        let folded = self.fold_firmlink_path(&out);
+        if let Some(vol_key) = hfs_not_found_vol_key {
+            if hops == 0
+                && is_immutable_canonical_path_shape(&folded)
+                && !self.is_whiteout_unlocked(&folded)
+                && !self.has_ramfs_overlay_or_symlink_prefix_unlocked(&folded)
+                && crate::dylib_cache::is_cacheable_immutable_hfs_path(path)
+                && crate::dylib_cache::is_cacheable_immutable_hfs_path(&folded)
+            {
+                crate::dylib_cache::insert_cached_hfs_resolved_miss(
+                    vol_key,
+                    follow_leaf,
+                    path,
+                    &folded,
+                );
+                crate::dylib_cache::insert_cached_hfs_negative_path(vol_key, &folded);
+            }
+        }
+        Ok(folded)
+    }
+
+    /// Legacy compatibility shim for callers that already hold a `files` read reference.
+    /// Prefer [`Self::resolve_path_unlocked`] so disk I/O never runs under `self.files`.
+    #[allow(dead_code)]
     pub(super) fn resolve_with_mounts(
         &self,
         map: &BTreeMap<String, VfsEntry>,
@@ -166,13 +412,18 @@ impl RamFs {
         if path.is_empty() || !path.starts_with('/') {
             return Err(Errno::Einval);
         }
-        let hfs_opt = self.hfs_root.lock().clone();
+        let hfs_opt = self.hfs_root.read().clone();
         let apfs_opt = if hfs_opt.is_none() {
-            self.apfs_root.lock().clone()
+            self.apfs_root.read().clone()
         } else {
             None
         };
-        let whiteouts = self.hfs_whiteouts.lock();
+        let apfs_data_opt = if hfs_opt.is_none() {
+            self.apfs_data_lazy.read().clone()
+        } else {
+            None
+        };
+        let whiteouts = self.hfs_whiteouts.read();
         let mut hfs_not_found_vol_key: Option<usize> = None;
 
         if let Some(ref hfs) = hfs_opt {
@@ -260,7 +511,10 @@ impl RamFs {
                 }
             }
         } else if let Some(ref apfs) = apfs_opt {
-            if !is_whiteout_path(&whiteouts, path)
+            let shadowed_by_data = apfs_data_opt.is_some()
+                && super::apfs_data_lazy::data_volume_rel_path(path).is_some();
+            if !shadowed_by_data
+                && !is_whiteout_path(&whiteouts, path)
                 && is_overlay_free_canonical_hfs_candidate(map, path)
             {
                 if let Some(res) =
@@ -306,10 +560,15 @@ impl RamFs {
             } else if !cand.starts_with("/dev/") && !is_whiteout_path(&whiteouts, &cand) {
                 if let Some(ref hfs) = hfs_opt {
                     hfs.readlink(&cand).ok()
-                } else if let Some(ref apfs) = apfs_opt {
-                    Self::readlink_apfs_root_component_with(apfs, &cand)
                 } else {
-                    None
+                    apfs_data_opt
+                        .as_ref()
+                        .and_then(|d| Self::readlink_apfs_data_component_with(d, &cand))
+                        .or_else(|| {
+                            apfs_opt
+                                .as_ref()
+                                .and_then(|a| Self::readlink_apfs_root_component_with(a, &cand))
+                        })
                 }
             } else {
                 None

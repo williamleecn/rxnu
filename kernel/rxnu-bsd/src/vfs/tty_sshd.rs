@@ -240,7 +240,23 @@ impl RamFs {
     /// foreground processes (`ping`, `sleep`, etc.) immediately even when no process calls `read(/dev/console)`!
     pub fn poll_console_serial_rx(&self) -> usize {
         static SERIAL_RX_DRAIN_LOCK: rxnu_hal::sync::IrqSpinLock<()> = rxnu_hal::sync::IrqSpinLock::new(());
+        static LAST_CONSOLE_RX_POLL_NS: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
         if !self.is_interactive_serial_input() {
+            return 0;
+        }
+        let now_ns = rxnu_hal::time::monotonic_ns();
+        let prev = LAST_CONSOLE_RX_POLL_NS.load(core::sync::atomic::Ordering::Relaxed);
+        if now_ns < prev.saturating_add(4_000_000)
+            || LAST_CONSOLE_RX_POLL_NS
+                .compare_exchange(
+                    prev,
+                    now_ns,
+                    core::sync::atomic::Ordering::Relaxed,
+                    core::sync::atomic::Ordering::Relaxed,
+                )
+                .is_err()
+        {
             return 0;
         }
         let Some(_g) = SERIAL_RX_DRAIN_LOCK.try_lock() else { return 0; };

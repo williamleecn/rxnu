@@ -37,7 +37,7 @@ pub use wire_proto::*;
 mod rx_engine;
 mod socket_entry;
 mod socket_opts_cmsg;
-pub use socket_entry::{TcpState, TcpTransportMetrics};
+pub use socket_entry::{SockEventState, TcpState, TcpTransportMetrics};
 pub use socket_opts_cmsg::SocketInspectSnapshot;
 
 pub type SocketId = u32;
@@ -80,6 +80,7 @@ pub(crate) struct NetStackInner {
     pub(crate) ip_ident: u16,
     pub(crate) clock_us: u64,
     pub(crate) drop_next_tx_once: bool,
+    pub(crate) defer_data_ack: bool,
     pub(crate) local_mac: [u8; 6],
     pub(crate) local_ip: [u8; 4],
     pub(crate) gateway_ip: [u8; 4],
@@ -180,6 +181,7 @@ impl NetStack {
                 ip_ident: 1,
                 clock_us: 1_000,
                 drop_next_tx_once: false,
+                defer_data_ack: false,
                 local_mac,
                 local_ip,
                 gateway_ip: [local_ip[0], local_ip[1], local_ip[2], 2],

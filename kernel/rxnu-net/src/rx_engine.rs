@@ -12,26 +12,28 @@ mod tcp_io_shutdown;
 mod rx_deliver_ipv4;
 
 impl NetStack {
-    pub fn ingest_ethernet_frame(&self, frame: &[u8]) -> Result<ParsedEthEvent, NetError> {
-        let ev = parse_ethernet_frame(frame)?;
-        let mut g = self.inner.lock();
+    fn ingest_parsed_event_locked(
+        &self,
+        g: &mut NetStackInner,
+        ev: &ParsedEthEvent,
+    ) -> Result<(), NetError> {
         g.clock_us += 250;
         match ev {
             ParsedEthEvent::ArpReply {
                 sender_mac,
                 sender_ip,
             } => {
-                g.arp_cache.insert(sender_ip, sender_mac);
+                g.arp_cache.insert(*sender_ip, *sender_mac);
             }
             ParsedEthEvent::ArpRequest {
                 sender_mac,
                 sender_ip,
                 target_ip,
             } => {
-                g.arp_cache.insert(sender_ip, sender_mac);
-                if target_ip == g.local_ip {
+                g.arp_cache.insert(*sender_ip, *sender_mac);
+                if *target_ip == g.local_ip {
                     let reply =
-                        build_ethernet_arp_reply(g.local_mac, g.local_ip, sender_mac, sender_ip);
+                        build_ethernet_arp_reply(g.local_mac, g.local_ip, *sender_mac, *sender_ip);
                     g.nic_tx_queue.push_back(reply);
                 }
             }
@@ -39,17 +41,17 @@ impl NetStack {
                 src_ip,
                 dst_ip,
                 proto,
-                ref l4_payload,
+                l4_payload,
             } => {
-                Self::deliver_ipv4_locked(&self.pf, &mut g, src_ip, dst_ip, proto, l4_payload)?;
+                Self::deliver_ipv4_locked(&self.pf, g, *src_ip, *dst_ip, *proto, l4_payload)?;
             }
             ParsedEthEvent::IcmpEchoReply {
                 src_ip,
                 id,
                 seq,
-                ref payload,
+                payload,
             } => {
-                let icmp_l4 = build_icmp_echo_reply(id, seq, payload);
+                let icmp_l4 = build_icmp_echo_reply(*id, *seq, payload);
                 let dst = g.local_ip;
                 if self.pf.is_running() {
                     let (sp, dp) = crate::pf::extract_pf_l4_ports(IPPROTO_ICMP, &icmp_l4);
@@ -57,7 +59,7 @@ impl NetStack {
                         PF_IN,
                         b"en0",
                         IPPROTO_ICMP,
-                        src_ip,
+                        *src_ip,
                         sp,
                         dst,
                         dp,
@@ -65,13 +67,68 @@ impl NetStack {
                         g.clock_us,
                     ) == PF_DROP
                     {
-                        return Ok(ev);
+                        return Ok(());
                     }
                 }
-                Self::deliver_icmp_to_raw_sockets_locked(&mut g, src_ip, dst, &icmp_l4);
+                Self::deliver_icmp_to_raw_sockets_locked(g, *src_ip, dst, &icmp_l4);
             }
         }
+        Ok(())
+    }
+
+    pub fn ingest_ethernet_frame(&self, frame: &[u8]) -> Result<ParsedEthEvent, NetError> {
+        let ev = parse_ethernet_frame(frame)?;
+        let mut g = self.inner.lock();
+        self.ingest_parsed_event_locked(&mut g, &ev)?;
         Ok(ev)
+    }
+
+    /// Batch-ingests Ethernet frames under a single lock acquisition with deferred TCP ACK
+    /// coalescing, emitting one cumulative ACK per socket at the end of the burst.
+    pub fn ingest_ethernet_frames_batch(&self, frames: &[Vec<u8>]) -> usize {
+        if frames.is_empty() {
+            return 0;
+        }
+        let mut parsed = Vec::with_capacity(frames.len());
+        for frame in frames {
+            if let Ok(ev) = parse_ethernet_frame(frame) {
+                parsed.push(ev);
+            }
+        }
+        if parsed.is_empty() {
+            return 0;
+        }
+        let mut g = self.inner.lock();
+        g.defer_data_ack = true;
+        let mut ingested = 0usize;
+        for ev in &parsed {
+            if self.ingest_parsed_event_locked(&mut g, ev).is_ok() {
+                ingested += 1;
+            }
+        }
+        g.defer_data_ack = false;
+
+        let mut pending_acks: Vec<(SockAddrIn, SockAddrIn, u32, u32, u16)> = Vec::new();
+        for sock in g.sockets.values_mut() {
+            if !sock.pending_ack {
+                continue;
+            }
+            if matches!(sock.tcp_state, TcpState::Established | TcpState::FinWait1) {
+                if let (Some(la), Some(ra)) = (sock.local, sock.remote) {
+                    sock.note_sent_ack();
+                    pending_acks.push((la, ra, sock.snd_nxt, sock.rcv_nxt, sock.rcv_wnd));
+                    continue;
+                }
+            }
+            sock.pending_ack = false;
+            sock.unacked_rx_segs = 0;
+        }
+        for (la, ra, sq, ak, wnd) in pending_acks {
+            let ack_seg =
+                build_tcp_segment(la.ip, ra.ip, la.port, ra.port, sq, ak, TCP_ACK, wnd, &[]);
+            let _ = Self::route_ipv4_locked(&self.pf, &mut g, la.ip, ra.ip, IPPROTO_TCP, &ack_seg);
+        }
+        ingested
     }
 
     /// Injects a raw TCP segment directly into the IPv4/TCP state machine (used for out-of-order segment tests!).

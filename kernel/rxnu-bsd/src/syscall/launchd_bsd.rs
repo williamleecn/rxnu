@@ -225,36 +225,28 @@ impl XnuSyscallRouter {
                 frame.arg1_rsi as i32,
                 frame.arg2_rdx,
             ),
-            391..=393 | 408 | 409 => Ok(0),
+            // Unused MAC slots (`391..=393`) and `fsync_nocancel` (`408`).
+            // Note: `#409` is `SYS_CONNECT_NOCANCEL` — MUST reach `net_kq::SYS_CONNECT_NOCANCEL`!
+            391..=393 | 408 => Ok(0),
 
             // Stage M71 (`v13.1.0`): Darwin `necp` (`#460`, `#501`, `#502`, `#522`, `#523`)
+            // Enabled for both native macOS 26 binaries (`libnetwork.dylib` / `mDNSResponder` /
+            // `SCNetworkReachability` / `App Store`) and internal tests using XNU-exact TLV results.
             SYS_NECP_MATCH_POLICY => {
-                if is_native {
-                    return Err(Errno::Enosys);
-                }
                 proc.vfs.necp.handle_match_policy(proc, frame)
             }
             SYS_NECP_OPEN => {
-                if is_native {
-                    return Err(Errno::Enosys);
-                }
                 let hid = proc.vfs.necp.open_client_handle(proc.pid, frame.arg0_rdi as i32)?;
                 let fd = proc.fds.lock().alloc_necp_fd(hid)?;
                 proc.vfs.necp.bind_pid_fd(proc.pid, fd, hid);
                 Ok(fd as i64)
             }
             SYS_NECP_CLIENT_ACTION => {
-                if is_native {
-                    return Err(Errno::Enosys);
-                }
                 let fd = frame.arg0_rdi as i32;
                 let hid = proc.fds.lock().get_necp_handle(fd)?;
                 proc.vfs.necp.handle_client_action(proc, hid, frame)
             }
             SYS_NECP_SESSION_OPEN => {
-                if is_native {
-                    return Err(Errno::Enosys);
-                }
                 let hid = proc.vfs.necp.open_session_handle(
                     proc.pid,
                     proc.euid.load(Ordering::Acquire),
@@ -265,9 +257,6 @@ impl XnuSyscallRouter {
                 Ok(fd as i64)
             }
             SYS_NECP_SESSION_ACTION => {
-                if is_native {
-                    return Err(Errno::Enosys);
-                }
                 let fd = frame.arg0_rdi as i32;
                 let hid = proc.fds.lock().get_necp_handle(fd)?;
                 proc.vfs.necp.handle_session_action(proc, hid, frame)

@@ -230,6 +230,7 @@ impl NetStack {
             srv_sock.snd_nxt = iss.wrapping_add(1);
             srv_sock.snd_wnd = peer_wnd;
             srv_sock.rcv_nxt = rcv_nxt;
+            srv_sock.reset_rcv_adv();
             g.sockets.insert(new_id, srv_sock);
 
             let syn_ack = build_tcp_segment(

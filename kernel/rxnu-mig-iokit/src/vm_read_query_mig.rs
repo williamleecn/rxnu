@@ -90,6 +90,49 @@ impl IokitMigServer {
         Ok(out)
     }
 
+    /// `MIG 4806` (`mach_vm_write` / `vm_write`):
+    /// Complex request carrying 1 OOL descriptor (`caller` source buffer) + NDR + `target_addr: u64`
+    /// + `data_cnt: u32`. Uses two-phase lock ordering (`caller.vm` -> `target.vm`) to avoid
+    /// self-deadlock when `caller == target`.
+    pub(crate) fn srv_4806_mach_vm_write(
+        &self,
+        target: &MachTaskContext,
+        caller: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        if !req_hdr.is_complex() || body.len() < MachMsgHeaderWire::SIZE + 40 {
+            return Err(KernReturn::MigBadArguments);
+        }
+        let desc_cnt = u32::from_le_bytes(body[24..28].try_into().unwrap_or([0; 4]));
+        if desc_cnt < 1 {
+            return Err(KernReturn::MigBadArguments);
+        }
+        let src_va = u64::from_le_bytes(body[28..36].try_into().unwrap_or([0; 8]));
+        let deallocate = body[36] != 0;
+        let ool_size = u32::from_le_bytes(body[40..44].try_into().unwrap_or([0; 4])) as u64;
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE + 20);
+        r.skip_ndr()?;
+        let target_addr = r.read_u64()?;
+        let data_cnt = r.read_u32()? as u64;
+        let copy_len_u64 = if data_cnt > 0 { data_cnt.min(ool_size) } else { ool_size };
+        if copy_len_u64 > MACH_VM_READ_MAX_BYTES {
+            return Err(KernReturn::InvalidArgument);
+        }
+        let copy_len = copy_len_u64 as usize;
+        if copy_len > 0 {
+            if src_va == 0 || target_addr == 0 {
+                return Err(KernReturn::InvalidAddress);
+            }
+            let data = caller.vm.lock().read_user_bytes(src_va, copy_len)?;
+            target.vm.lock().write_user_bytes(target_addr, &data)?;
+            if deallocate {
+                let _ = caller.vm.lock().unmap_range(src_va & !VM_PAGE_MASK, copy_len);
+            }
+        }
+        Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+    }
+
     /// `MIG 4807` (`mach_vm_copy`):
     /// Copies `size` bytes from `source_address` to `dest_address` within `target.vm`
     /// and returns a 36-byte (`0x24`) `KERN_SUCCESS` scalar reply.
@@ -244,5 +287,36 @@ impl IokitMigServer {
         }
 
         Ok(Self::encode_single_u64_reply(req_hdr, count))
+    }
+
+    /// `MIG 4819` (`mach_vm_page_info`): returns `VM_PAGE_INFO_BASIC` (8 `u32` words = 32B).
+    pub(crate) fn srv_4819_mach_vm_page_info(
+        &self,
+        target: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let address = r.read_u64()?;
+        let _flavor = r.read_u32()?;
+        let req_cnt = (r.read_u32().unwrap_or(8) as usize).min(32);
+        let page_va = address & !VM_PAGE_MASK;
+        let is_mapped = {
+            let vm = target.vm.lock();
+            vm.shared_backing_key(page_va).is_some()
+                || vm
+                    .query_vm_region(page_va)
+                    .is_some_and(|(s, sz, p)| page_va >= s && page_va < s.saturating_add(sz) && !p.is_none())
+        };
+        let mut words = [0u32; 8];
+        if is_mapped {
+            words[0] = (VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_REF) as u32;
+            words[1] = 1;
+            words[2] = (page_va >> 12) as u32;
+            words[3] = (page_va >> 44) as u32;
+        }
+        let out_cnt = req_cnt.min(words.len());
+        Ok(Self::encode_simple_word_array_reply(req_hdr, &words[..out_cnt]))
     }
 }

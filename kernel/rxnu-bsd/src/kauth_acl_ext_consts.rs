@@ -198,6 +198,46 @@ pub const ACCESS_EXTENDED_MASK: i32 = 0x003F_FE00;
 /// Bitmask of valid `AD_*` permission flags in `accessx_descriptor.ad_flags`.
 pub const AD_ALL_OK_MASK: i32 = AD_X_OK | AD_W_OK | AD_R_OK | ACCESS_EXTENDED_MASK;
 
+/// XNU `<sys/unistd.h>` extended `accessx_np` rights (`_READ_OK` .. `_CHOWN_OK`), as used by
+/// CoreServices `_URLReplaceObject` / Finder before atomic replace, delete and attribute writes.
+pub const ACCESSX_READ_OK: i32 = 1 << 9;
+pub const ACCESSX_WRITE_OK: i32 = 1 << 10;
+pub const ACCESSX_EXECUTE_OK: i32 = 1 << 11;
+pub const ACCESSX_DELETE_OK: i32 = 1 << 12;
+pub const ACCESSX_APPEND_OK: i32 = 1 << 13;
+pub const ACCESSX_RMFILE_OK: i32 = 1 << 14;
+pub const ACCESSX_RATTR_OK: i32 = 1 << 15;
+pub const ACCESSX_WATTR_OK: i32 = 1 << 16;
+pub const ACCESSX_REXT_OK: i32 = 1 << 17;
+pub const ACCESSX_WEXT_OK: i32 = 1 << 18;
+pub const ACCESSX_RPERM_OK: i32 = 1 << 19;
+pub const ACCESSX_WPERM_OK: i32 = 1 << 20;
+pub const ACCESSX_CHOWN_OK: i32 = 1 << 21;
+
+/// `(accessx flag, KAUTH_VNODE_* right)` mapping evaluated against the object itself.
+pub const ACCESSX_OBJECT_RIGHTS: [(i32, u32); 14] = [
+    (AD_R_OK, KAUTH_VNODE_READ_DATA),
+    (AD_W_OK, KAUTH_VNODE_WRITE_DATA),
+    (AD_X_OK, KAUTH_VNODE_EXECUTE),
+    (ACCESSX_READ_OK, KAUTH_VNODE_READ_DATA),
+    (ACCESSX_WRITE_OK, KAUTH_VNODE_WRITE_DATA),
+    (ACCESSX_EXECUTE_OK, KAUTH_VNODE_EXECUTE),
+    (ACCESSX_APPEND_OK, KAUTH_VNODE_APPEND_DATA),
+    (ACCESSX_RMFILE_OK, KAUTH_VNODE_DELETE_CHILD),
+    (ACCESSX_RATTR_OK, KAUTH_VNODE_READ_ATTRIBUTES),
+    (ACCESSX_WATTR_OK, KAUTH_VNODE_WRITE_ATTRIBUTES),
+    (ACCESSX_REXT_OK, KAUTH_VNODE_READ_EXTATTRIBUTES),
+    (ACCESSX_WEXT_OK, KAUTH_VNODE_WRITE_EXTATTRIBUTES),
+    (ACCESSX_RPERM_OK, KAUTH_VNODE_READ_SECURITY),
+    (ACCESSX_WPERM_OK, KAUTH_VNODE_WRITE_SECURITY),
+];
+
+/// Every flag accepted in `accessx_descriptor.ad_flags` (POSIX + XNU extended set).
+pub const ACCESSX_VALID_MASK: i32 = AD_ALL_OK_MASK
+    | ACCESSX_READ_OK | ACCESSX_WRITE_OK | ACCESSX_EXECUTE_OK | ACCESSX_DELETE_OK
+    | ACCESSX_APPEND_OK | ACCESSX_RMFILE_OK | ACCESSX_RATTR_OK | ACCESSX_WATTR_OK
+    | ACCESSX_REXT_OK | ACCESSX_WEXT_OK | ACCESSX_RPERM_OK | ACCESSX_WPERM_OK | ACCESSX_CHOWN_OK;
+
 /// Darwin BSD syscall `#277 open_extended`.
 pub const SYS_OPEN_EXTENDED: u32 = 277;
 
