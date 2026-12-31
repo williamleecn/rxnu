@@ -34,6 +34,8 @@ const LAPIC_REG_ID: usize = 0x020;
 const LAPIC_REG_TPR: usize = 0x080;
 const LAPIC_REG_EOI: usize = 0x0B0;
 const LAPIC_REG_SVR: usize = 0x0F0;
+const LAPIC_REG_ISR_VEC_32_63: usize = 0x110;
+const LAPIC_REG_ISR_VEC_64_95: usize = 0x120;
 const LAPIC_REG_ICR_LOW: usize = 0x300;
 const LAPIC_REG_ICR_HIGH: usize = 0x310;
 const LAPIC_REG_LVT_TIMER: usize = 0x320;
@@ -110,6 +112,29 @@ pub fn lapic_eoi() {
     unsafe {
         lapic_write(LAPIC_REG_EOI, 0);
     }
+}
+
+/// Clears any stale Local APIC `ISR` bit (vectors `32..95`: LAPIC timer, PCIe MSIs, SMP IPIs)
+/// left latched by a hypervisor (e.g. QEMU HVF `EXIT_REASON_HLT` race) when guaranteed to be
+/// outside any ISR (`IF == 0`, top of supervisor / AP idle loop).
+#[inline]
+pub fn clear_stale_lapic_isr() -> u32 {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    unsafe {
+        let mut cleared = 0u32;
+        for _ in 0..8 {
+            if lapic_read(LAPIC_REG_ISR_VEC_32_63) == 0
+                && lapic_read(LAPIC_REG_ISR_VEC_64_95) == 0
+            {
+                break;
+            }
+            lapic_eoi();
+            cleared += 1;
+        }
+        return cleared;
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
+    0
 }
 
 #[inline]

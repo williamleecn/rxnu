@@ -51,6 +51,8 @@ pub(super) struct FrameAllocInner {
     cur_region: usize,
     cur_offset: u64,
     recycled_head: Option<u64>,
+    heap_reserve_cur: u64,
+    heap_reserve_end: u64,
     direct_map_limit: u64,
     total_managed_frames: usize,
     allocated_frames: usize,
@@ -66,6 +68,8 @@ impl FrameAllocInner {
             cur_region: 0,
             cur_offset: 0,
             recycled_head: None,
+            heap_reserve_cur: 0,
+            heap_reserve_end: 0,
             direct_map_limit: 0,
             total_managed_frames: 0,
             allocated_frames: 0,
@@ -86,10 +90,37 @@ impl FrameAllocInner {
 
     pub(super) fn init(&mut self, boot_info: &RustBootInfo) {
         self.direct_map_limit = boot_info.phys_direct_map_limit;
-        let (norm_regs, cnt, total_frames) =
+        let (mut norm_regs, cnt, total_frames) =
             crate::sparse_mm::normalize_sparse_usable_regions(boot_info);
+        // Carve up to 64 MiB from the tail of the largest usable region exclusively for
+        // contiguous kernel-heap / stack allocations so single-page user allocations can
+        // never starve kernel heap expansion.
+        let mut reserve_cur = 0u64;
+        let mut reserve_end = 0u64;
+        if total_frames >= 131_072 {
+            let reserve_bytes: u64 = 16_384 * (PAGE_SIZE as u64);
+            let mut best_idx: Option<usize> = None;
+            let mut best_size: u64 = 0;
+            for i in 0..cnt {
+                if norm_regs[i].size_bytes >= reserve_bytes.saturating_mul(2)
+                    && norm_regs[i].size_bytes > best_size
+                {
+                    best_size = norm_regs[i].size_bytes;
+                    best_idx = Some(i);
+                }
+            }
+            if let Some(bi) = best_idx {
+                let end = norm_regs[bi].phys_start + norm_regs[bi].size_bytes;
+                let start = end - reserve_bytes;
+                norm_regs[bi].size_bytes -= reserve_bytes;
+                reserve_cur = start;
+                reserve_end = end;
+            }
+        }
         self.regions = norm_regs;
         self.region_count = cnt;
+        self.heap_reserve_cur = reserve_cur;
+        self.heap_reserve_end = reserve_end;
         self.total_managed_frames = total_frames;
         self.protected_count = 0;
         self.push_protected_range(0, MIN_ALLOC_PHYS_ADDR);
@@ -124,20 +155,19 @@ impl FrameAllocInner {
         false
     }
 
-    fn alloc_one(&mut self) -> Result<PhysFrame, HalError> {
+    fn alloc_one_unzeroed(&mut self) -> Result<u64, HalError> {
         if let Some(phys) = self.recycled_head {
             let vaddr = phys_to_virt_ptr(phys) as *const RecycledNode;
             self.recycled_head = unsafe { (*vaddr).next };
-            unsafe { core::ptr::write_bytes(phys_to_virt_ptr(phys), 0, PAGE_SIZE) };
             self.allocated_frames += 1;
-            return Ok(PhysFrame { phys_addr: phys });
+            return Ok(phys);
         }
-        let phys = self.alloc_contiguous_raw(1)?;
+        let phys = self.alloc_contiguous_raw_unzeroed(1)?;
         self.allocated_frames += 1;
-        Ok(PhysFrame { phys_addr: phys })
+        Ok(phys)
     }
 
-    fn alloc_contiguous_raw(&mut self, count: usize) -> Result<u64, HalError> {
+    fn alloc_contiguous_raw_unzeroed(&mut self, count: usize) -> Result<u64, HalError> {
         if count == 0 {
             return Err(HalError::InvalidArgument);
         }
@@ -148,13 +178,34 @@ impl FrameAllocInner {
             let avail_rem = reg.size_bytes.saturating_sub(self.cur_offset);
             if avail_rem >= needed_bytes {
                 self.cur_offset += needed_bytes;
-                unsafe { core::ptr::write_bytes(phys_to_virt_ptr(avail_start), 0, needed_bytes as usize) };
                 return Ok(avail_start);
+            }
+            // Recycle leftover single frames before advancing past a depleted region so they
+            // are not permanently lost to `alloc_one()`.
+            let mut rem_pa = avail_start;
+            let reg_end = reg.phys_start + reg.size_bytes;
+            while rem_pa + (PAGE_SIZE as u64) <= reg_end {
+                let node_ptr = phys_to_virt_ptr(rem_pa) as *mut RecycledNode;
+                unsafe { node_ptr.write(RecycledNode { next: self.recycled_head }) };
+                self.recycled_head = Some(rem_pa);
+                rem_pa += PAGE_SIZE as u64;
             }
             self.cur_region += 1;
             self.cur_offset = 0;
         }
+        if count > 1 && self.heap_reserve_end.saturating_sub(self.heap_reserve_cur) >= needed_bytes {
+            let start = self.heap_reserve_cur;
+            self.heap_reserve_cur += needed_bytes;
+            return Ok(start);
+        }
         Err(HalError::OutOfMemory)
+    }
+
+    fn alloc_contiguous_raw(&mut self, count: usize) -> Result<u64, HalError> {
+        let start = self.alloc_contiguous_raw_unzeroed(count)?;
+        let needed_bytes = count * PAGE_SIZE;
+        unsafe { core::ptr::write_bytes(phys_to_virt_ptr(start), 0, needed_bytes) };
+        Ok(start)
     }
 
     fn dealloc_raw_pa(&mut self, phys: u64) {
@@ -180,13 +231,15 @@ pub extern "sysv64" fn kmod_shared_alloc_frame(out_pa: *mut u64) -> i32 {
     if out_pa.is_null() {
         return -1;
     }
-    match FRAME_ALLOCATOR.lock().alloc_one() {
-        Ok(f) => {
-            unsafe { *out_pa = f.into_raw_phys() };
-            0
-        }
-        Err(_) => -1,
+    let pa = match FRAME_ALLOCATOR.lock().alloc_one_unzeroed() {
+        Ok(p) => p,
+        Err(_) => return -1,
+    };
+    unsafe {
+        core::ptr::write_bytes(phys_to_virt_ptr(pa), 0, PAGE_SIZE);
+        *out_pa = pa;
     }
+    0
 }
 
 pub extern "sysv64" fn kmod_shared_dealloc_frame(pa: u64) {
@@ -196,7 +249,9 @@ pub extern "sysv64" fn kmod_shared_dealloc_frame(pa: u64) {
 pub fn alloc_frame() -> Result<PhysFrame, HalError> {
     #[cfg(not(feature = "rkext-guest"))]
     {
-        FRAME_ALLOCATOR.lock().alloc_one()
+        let pa = FRAME_ALLOCATOR.lock().alloc_one_unzeroed()?;
+        unsafe { core::ptr::write_bytes(phys_to_virt_ptr(pa), 0, PAGE_SIZE) };
+        Ok(PhysFrame { phys_addr: pa })
     }
     #[cfg(feature = "rkext-guest")]
     {
@@ -206,6 +261,55 @@ pub fn alloc_frame() -> Result<PhysFrame, HalError> {
         } else {
             Err(HalError::OutOfMemory)
         }
+    }
+}
+
+/// Allocates `count` zeroed 4 KiB physical frames under a single `FRAME_ALLOCATOR` lock
+/// acquisition, performing all 4 KiB page zeroing lock-free after dropping the spinlock.
+pub fn alloc_frames_batch(count: usize, out: &mut Vec<PhysFrame>) -> Result<(), HalError> {
+    if count == 0 {
+        return Ok(());
+    }
+    out.reserve(count);
+    #[cfg(not(feature = "rkext-guest"))]
+    {
+        let base_len = out.len();
+        {
+            let mut g = FRAME_ALLOCATOR.lock();
+            for _ in 0..count {
+                match g.alloc_one_unzeroed() {
+                    Ok(pa) => out.push(PhysFrame { phys_addr: pa }),
+                    Err(e) => {
+                        for f in out.drain(base_len..) {
+                            let pa = f.into_raw_phys();
+                            if pa != 0 {
+                                g.dealloc_raw_pa(pa);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        for f in &out[base_len..] {
+            unsafe { core::ptr::write_bytes(phys_to_virt_ptr(f.phys_addr()), 0, PAGE_SIZE) };
+        }
+        Ok(())
+    }
+    #[cfg(feature = "rkext-guest")]
+    {
+        let base_len = out.len();
+        for _ in 0..count {
+            match alloc_frame() {
+                Ok(f) => out.push(f),
+                Err(e) => {
+                    let mut rollback: Vec<PhysFrame> = out.drain(base_len..).collect();
+                    dealloc_frames_batch(&mut rollback);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

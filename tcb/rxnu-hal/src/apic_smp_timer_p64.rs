@@ -23,12 +23,24 @@ extern "sysv64" fn ap_entry_rust(cpu_index: u64) -> ! {
     AP_BOOT_ACK.store(true, Ordering::Release);
 
     loop {
-        if crate::smp_tlb::ap_poll_and_run_ring3_worker(cpu_index as usize, hw_apic_u8) {
+        let slot = cpu_index as usize;
+        if crate::smp_tlb::ap_poll_and_run_ring3_worker(slot, hw_apic_u8) {
+            continue;
+        }
+        deliver_pending_irqs();
+        let _ = clear_stale_lapic_isr();
+        crate::smp_tlb::clear_cpu_ipi_sent(slot);
+        crate::smp_tlb::set_cpu_halted(slot, true);
+        if crate::smp_tlb::is_cpu_ring3_work_armed(slot) {
+            crate::smp_tlb::set_cpu_halted(slot, false);
             continue;
         }
         unsafe {
             core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
         }
+        let _ = clear_stale_lapic_isr();
+        crate::smp_tlb::set_cpu_halted(slot, false);
+        crate::smp_tlb::clear_cpu_ipi_sent(slot);
     }
 }
 
@@ -161,30 +173,77 @@ pub fn send_ipi_and_run_on_ap(target_apic_id: u8, payload: u64) -> Result<u64, H
     Err(HalError::NotInitialized)
 }
 
-/// Arms the BSP Local APIC periodic timer (`Vector 0x20`, divide-by-16).
+#[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+static PER_CPU_LAPIC_TIMER_CNT: [AtomicU32; crate::smp_tlb::MAX_SMP_CPUS] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+
+/// Returns the current CPU's last programmed Local APIC periodic timer count (`0` if stopped).
+#[inline]
+pub fn current_lapic_timer_cnt() -> u32 {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    {
+        let cpu = crate::smp_tlb::current_cpu_slot();
+        if cpu < crate::smp_tlb::MAX_SMP_CPUS {
+            return PER_CPU_LAPIC_TIMER_CNT[cpu].load(Ordering::Relaxed);
+        }
+    }
+    0
+}
+
+/// Arms the current CPU's Local APIC periodic timer (`Vector 0x20`, divide-by-16), skipping
+/// redundant LAPIC MMIO writes when already armed at the exact same `initial_count`.
 pub fn start_lapic_periodic_timer(initial_count: u32) {
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
-    unsafe {
-        lapic_write(LAPIC_REG_TIMER_DIV_CFG, 0x03); // Divide by 16
-        lapic_write(
-            LAPIC_REG_LVT_TIMER,
-            LVT_TIMER_PERIODIC | (IRQ_VECTOR_LAPIC_TIMER as u32),
-        );
-        lapic_write(LAPIC_REG_TIMER_INIT_CNT, initial_count.max(4096));
+    {
+        let cnt = initial_count.max(4096);
+        let cpu = crate::smp_tlb::current_cpu_slot();
+        if cpu < crate::smp_tlb::MAX_SMP_CPUS
+            && PER_CPU_LAPIC_TIMER_CNT[cpu].load(Ordering::Relaxed) == cnt
+        {
+            return;
+        }
+        unsafe {
+            lapic_write(LAPIC_REG_TIMER_DIV_CFG, 0x03); // Divide by 16
+            lapic_write(
+                LAPIC_REG_LVT_TIMER,
+                LVT_TIMER_PERIODIC | (IRQ_VECTOR_LAPIC_TIMER as u32),
+            );
+            lapic_write(LAPIC_REG_TIMER_INIT_CNT, cnt);
+        }
+        if cpu < crate::smp_tlb::MAX_SMP_CPUS {
+            PER_CPU_LAPIC_TIMER_CNT[cpu].store(cnt, Ordering::Relaxed);
+        }
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
     let _ = initial_count;
 }
 
-/// Masks and stops the BSP Local APIC periodic timer.
+/// Masks and stops the current CPU's Local APIC periodic timer, skipping redundant LAPIC MMIO
+/// writes when already stopped.
 pub fn stop_lapic_timer() {
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
-    unsafe {
-        lapic_write(
-            LAPIC_REG_LVT_TIMER,
-            LVT_TIMER_MASKED | (IRQ_VECTOR_LAPIC_TIMER as u32),
-        );
-        lapic_write(LAPIC_REG_TIMER_INIT_CNT, 0);
+    {
+        let cpu = crate::smp_tlb::current_cpu_slot();
+        if cpu < crate::smp_tlb::MAX_SMP_CPUS
+            && PER_CPU_LAPIC_TIMER_CNT[cpu].swap(0, Ordering::Relaxed) == 0
+        {
+            return;
+        }
+        unsafe {
+            lapic_write(
+                LAPIC_REG_LVT_TIMER,
+                LVT_TIMER_MASKED | (IRQ_VECTOR_LAPIC_TIMER as u32),
+            );
+            lapic_write(LAPIC_REG_TIMER_INIT_CNT, 0);
+        }
     }
 }
 

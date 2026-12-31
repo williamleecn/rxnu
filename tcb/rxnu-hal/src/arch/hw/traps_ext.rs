@@ -7,7 +7,7 @@ use super::super::*;
 unsafe fn write_sanitized_switch_iret_buf(raw_next: &SavedRing3Context) {
     let next = raw_next.sanitized_for_ring3();
     switch_cr3(next.cr3_phys);
-    wrmsr(0xC000_0102, next.user_gs_base);
+    set_swapped_user_gs_base(next.user_gs_base);
     hw_xrstor_simd(&next.fxsave, &next.ymm_hi);
     let cpu = current_cpu_slot();
     PER_CPU_GS_SCRATCH[cpu].switch_buf_ptr =
@@ -57,7 +57,7 @@ fn finalize_sysret_or_iret_fallback(frame: &mut SyscallFrame, rax_val: i64) -> R
     let fallback_ctx = frame.to_saved_ring3_context(
         rax_val as u64,
         active_cr3(),
-        unsafe { rdmsr(0xC000_0102) },
+        unsafe { get_swapped_user_gs_base() },
     );
     unsafe {
         write_sanitized_switch_iret_buf(&fallback_ctx);
@@ -75,7 +75,7 @@ pub(in super::super) extern "sysv64" fn rust_syscall_dispatch_bridge(
         save_current_cpu_syscall_fx();
     }
 
-    let handler_opt = *SYSCALL_HANDLER.lock();
+    let handler_opt = load_syscall_handler();
     let Some(handler) = handler_opt else {
         frame.user_rflags |= 1;
         return finalize_sysret_or_iret_fallback(frame, 78);

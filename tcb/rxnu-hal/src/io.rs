@@ -310,6 +310,56 @@ impl IoMem {
         }
         Ok(())
     }
+
+    /// Bulk bounds-checked byte read from a RAM-backed DMA window (`!is_uncacheable_mmio`) with
+    /// an acquire memory fence, falling back to volatile byte reads for uncacheable MMIO apertures.
+    pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), HalError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = offset.checked_add(dst.len()).ok_or(HalError::OutOfBounds)?;
+        if end > self.size_bytes {
+            return Err(HalError::OutOfBounds);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let src_ptr = (self.base_vaddr + offset) as *const u8;
+        if !self.is_uncacheable_mmio {
+            unsafe {
+                core::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), dst.len());
+            }
+        } else {
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = unsafe { core::ptr::read_volatile(src_ptr.add(i)) };
+            }
+        }
+        Ok(())
+    }
+
+    /// Bulk bounds-checked byte write into a RAM-backed DMA window (`!is_uncacheable_mmio`) with
+    /// a trailing release memory fence, falling back to volatile byte writes for MMIO apertures.
+    pub fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<(), HalError> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let end = offset.checked_add(src.len()).ok_or(HalError::OutOfBounds)?;
+        if end > self.size_bytes {
+            return Err(HalError::OutOfBounds);
+        }
+        let dst_ptr = (self.base_vaddr + offset) as *mut u8;
+        if !self.is_uncacheable_mmio {
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len());
+            }
+        } else {
+            for (i, &b) in src.iter().enumerate() {
+                unsafe {
+                    core::ptr::write_volatile(dst_ptr.add(i), b);
+                }
+            }
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        Ok(())
+    }
 }
 
 impl Drop for IoMem {

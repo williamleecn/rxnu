@@ -6,9 +6,11 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 #[cfg(not(feature = "rkext-guest"))]
 use core::sync::atomic::AtomicBool;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::smp_tlb::{current_cpu_slot, service_local_tlb_shootdown_if_pending};
+use crate::smp_tlb::{
+    any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending,
+};
 #[cfg(not(feature = "rkext-guest"))]
 use crate::smp_tlb::MAX_SMP_CPUS;
 use crate::sync_consts::*;
@@ -83,6 +85,21 @@ fn with_local_stats(_f: impl FnOnce(&PerCpuLockStats)) {
     }
 }
 
+/// Updates a per-CPU lock statistic while local CPU interrupts are already disabled (`CLI`).
+/// Avoids a second hardware `LOCK` bus/cache-line RMW on every uncontended `IrqSpinLock::lock()`.
+#[inline(always)]
+fn bump_local_stat_irq_disabled(counter: &AtomicU64, delta: u64) {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    {
+        let prev = counter.load(Ordering::Relaxed);
+        counter.store(prev.wrapping_add(delta), Ordering::Relaxed);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
+    {
+        counter.fetch_add(delta, Ordering::Relaxed);
+    }
+}
+
 #[cfg(not(feature = "rkext-guest"))]
 pub fn snapshot_lock_stats() -> LockStatSnapshot {
     let mut out = LockStatSnapshot {
@@ -129,7 +146,7 @@ pub fn snapshot_lock_stats() -> LockStatSnapshot {
 }
 
 #[inline]
-fn save_and_disable_irq() -> bool {
+pub(crate) fn save_and_disable_irq() -> bool {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     unsafe {
         let rflags: u64;
@@ -143,7 +160,7 @@ fn save_and_disable_irq() -> bool {
 }
 
 #[inline]
-fn restore_irq(was_enabled: bool) {
+pub(crate) fn restore_irq(was_enabled: bool) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     if was_enabled {
         unsafe {
@@ -154,19 +171,24 @@ fn restore_irq(was_enabled: bool) {
     let _ = was_enabled;
 }
 
-#[inline]
+#[inline(always)]
 fn spin_service_tlb() {
-    let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
+    if any_tlb_shootdown_pending() {
+        let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
+    }
     core::hint::spin_loop();
 }
 
-/// Strict FIFO Ticket Spinlock (`hw_lock_ticket_t`) that masks local CPU interrupts while held.
-///
-/// Packs `(next_ticket << 32) | now_serving` into a single 64-bit atomic word:
-/// - `lock()` atomically dispenses a unique ticket via `fetch_add(1 << 32)` (`O(1)` fast path).
-/// - `Drop` advances `now_serving` mod `2^32` without carrying into bit 32, waking the exact next FIFO waiter.
+/// XNU-authentic FIFO Ticket Spinlock (`xnu/osfmk/kern/lock_ticket.c` `hw_lck_ticket_t`)
+/// that masks local CPU interrupts while held:
+/// - `lock()` reserves a unique ticket via a single 32-bit `fetch_add(1)` on `next_ticket`
+///   (`hw_lck_ticket_reserve_orig`), branching out-of-line (`#[cold]`) on contention.
+/// - `Drop` advances `now_serving` with a plain `Release` store (`hw_lck_ticket_unlock_inner`),
+///   requiring **zero** `LOCK` prefix bus/cache-line RMW on unlock!
+#[repr(C)]
 pub struct IrqSpinLock<T> {
-    tickets: AtomicU64,
+    now_serving: AtomicU32,
+    next_ticket: AtomicU32,
     data: UnsafeCell<T>,
 }
 
@@ -177,98 +199,113 @@ unsafe impl<T: Send> Send for IrqSpinLock<T> {}
 impl<T> IrqSpinLock<T> {
     pub const fn new(val: T) -> Self {
         Self {
-            tickets: AtomicU64::new(0),
+            now_serving: AtomicU32::new(0),
+            next_ticket: AtomicU32::new(0),
             data: UnsafeCell::new(val),
         }
     }
 
-    /// Testing/selftest constructor seeded near `u32::MAX` to verify 32-bit ticket wraparound without carry.
+    /// Testing/selftest constructor seeded near `u32::MAX` to verify 32-bit ticket wraparound.
     pub const fn with_initial_ticket_for_test(val: T, seed: u32) -> Self {
-        let packed = ((seed as u64) << TICKET_NEXT_SHIFT) | (seed as u64);
         Self {
-            tickets: AtomicU64::new(packed),
+            now_serving: AtomicU32::new(seed),
+            next_ticket: AtomicU32::new(seed),
             data: UnsafeCell::new(val),
         }
     }
 
     #[inline]
     pub fn is_locked(&self) -> bool {
-        let cur = self.tickets.load(Ordering::Relaxed);
-        ((cur >> TICKET_NEXT_SHIFT) as u32) != (cur as u32)
+        self.next_ticket.load(Ordering::Relaxed) != self.now_serving.load(Ordering::Relaxed)
     }
 
     #[inline]
     pub fn queue_depth(&self) -> u32 {
-        let cur = self.tickets.load(Ordering::Relaxed);
-        let next = (cur >> TICKET_NEXT_SHIFT) as u32;
-        let serving = cur as u32;
-        next.wrapping_sub(serving)
+        self.next_ticket
+            .load(Ordering::Relaxed)
+            .wrapping_sub(self.now_serving.load(Ordering::Relaxed))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn wait_contended(&self, my_ticket: u32, mut serving: u32) {
+        let mut loops = 0u64;
+        while serving != my_ticket {
+            let dist = my_ticket.wrapping_sub(serving);
+            if dist > 1 {
+                let spins = (dist - 1).min(TICKET_MAX_BACKOFF_SPINS) * 4;
+                for _ in 0..spins {
+                    core::hint::spin_loop();
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+            loops += 1;
+            if (loops & 15) == 0 && any_tlb_shootdown_pending() {
+                let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
+            }
+            serving = self.now_serving.load(Ordering::Acquire);
+        }
+        with_local_stats(|s| {
+            bump_local_stat_irq_disabled(&s.spin_contended, 1);
+            bump_local_stat_irq_disabled(&s.spin_wait_loops, loops);
+        });
+    }
+
+    #[inline]
     pub fn lock(&self) -> IrqSpinGuard<'_, T> {
         let irq_was_enabled = save_and_disable_irq();
-        let prev = self.tickets.fetch_add(TICKET_NEXT_UNIT, Ordering::Acquire);
-        let my_ticket = (prev >> TICKET_NEXT_SHIFT) as u32;
-        let mut serving = (prev & TICKET_SERVING_MASK) as u32;
+        let my_ticket = self.next_ticket.fetch_add(1, Ordering::Acquire);
+        let serving = self.now_serving.load(Ordering::Acquire);
         if my_ticket == serving {
             with_local_stats(|s| {
-                s.spin_fast.fetch_add(1, Ordering::Relaxed);
+                bump_local_stat_irq_disabled(&s.spin_fast, 1);
             });
             return IrqSpinGuard {
                 lock: self,
                 irq_was_enabled,
             };
         }
-
-        let mut loops = 0u64;
-        while serving != my_ticket {
-            let dist = my_ticket.wrapping_sub(serving).min(TICKET_MAX_BACKOFF_SPINS);
-            for _ in 0..dist.max(1) {
-                spin_service_tlb();
-            }
-            loops += 1;
-            serving = (self.tickets.load(Ordering::Acquire) & TICKET_SERVING_MASK) as u32;
-        }
-        with_local_stats(|s| {
-            s.spin_contended.fetch_add(1, Ordering::Relaxed);
-            s.spin_wait_loops.fetch_add(loops, Ordering::Relaxed);
-        });
+        self.wait_contended(my_ticket, serving);
         IrqSpinGuard {
             lock: self,
             irq_was_enabled,
         }
     }
 
+    #[inline]
     pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
         let irq_was_enabled = save_and_disable_irq();
-        let cur = self.tickets.load(Ordering::Relaxed);
-        let next = (cur >> TICKET_NEXT_SHIFT) as u32;
-        let serving = (cur & TICKET_SERVING_MASK) as u32;
-        if next != serving {
-            restore_irq(irq_was_enabled);
+        let serving = self.now_serving.load(Ordering::Acquire);
+        if self.next_ticket.load(Ordering::Relaxed) != serving {
             with_local_stats(|s| {
-                s.spin_try_fails.fetch_add(1, Ordering::Relaxed);
+                bump_local_stat_irq_disabled(&s.spin_try_fails, 1);
             });
+            restore_irq(irq_was_enabled);
             return None;
         }
-        let desired = ((next.wrapping_add(1) as u64) << TICKET_NEXT_SHIFT) | (serving as u64);
         if self
-            .tickets
-            .compare_exchange(cur, desired, Ordering::Acquire, Ordering::Relaxed)
+            .next_ticket
+            .compare_exchange(
+                serving,
+                serving.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
             .is_ok()
         {
             with_local_stats(|s| {
-                s.spin_fast.fetch_add(1, Ordering::Relaxed);
+                bump_local_stat_irq_disabled(&s.spin_fast, 1);
             });
             Some(IrqSpinGuard {
                 lock: self,
                 irq_was_enabled,
             })
         } else {
-            restore_irq(irq_was_enabled);
             with_local_stats(|s| {
-                s.spin_try_fails.fetch_add(1, Ordering::Relaxed);
+                bump_local_stat_irq_disabled(&s.spin_try_fails, 1);
             });
+            restore_irq(irq_was_enabled);
             None
         }
     }
@@ -299,16 +336,10 @@ impl<T> DerefMut for IrqSpinGuard<'_, T> {
 impl<T> Drop for IrqSpinGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        // Only the active lock holder ever modifies the low 32 bits (`now_serving`).
-        // Wrap `0xFFFF_FFFF -> 0` via `fetch_sub(0xFFFF_FFFF)` so bit 32 (`next_ticket`) is never carried into!
-        let serving = (self.lock.tickets.load(Ordering::Relaxed) & TICKET_SERVING_MASK) as u32;
-        if serving == u32::MAX {
-            self.lock
-                .tickets
-                .fetch_sub(TICKET_SERVING_MASK, Ordering::Release);
-        } else {
-            self.lock.tickets.fetch_add(1, Ordering::Release);
-        }
+        // XNU `hw_lck_ticket_unlock_inner`: only the active lock holder ever modifies `now_serving`,
+        // so advancing it needs only a plain `Release` store (zero `LOCK` bus/cache-line RMW!).
+        let next = self.lock.now_serving.load(Ordering::Relaxed).wrapping_add(1);
+        self.lock.now_serving.store(next, Ordering::Release);
         restore_irq(self.irq_was_enabled);
     }
 }

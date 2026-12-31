@@ -101,6 +101,12 @@ static PER_CPU_TLB_ACK_COUNT: [AtomicU64; MAX_SMP_CPUS] = [
 static TOTAL_TLB_SHOOTDOWN_IPIS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_TLB_SHOOTDOWN_ACKS: AtomicU64 = AtomicU64::new(0);
 static TLB_SHOOTDOWN_SEND_LOCK: AtomicBool = AtomicBool::new(false);
+static TLB_SHOOTDOWN_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+pub fn any_tlb_shootdown_pending() -> bool {
+    TLB_SHOOTDOWN_PENDING_MASK.load(Ordering::Relaxed) != 0
+}
 
 /// Returns the current logical CPU index (`0..MAX_SMP_CPUS - 1`) via XNU's lock-free `SIDT` convention
 /// (`IDT.limit = 0x1000 | cpu_slot`), or `0` in host integration test environments.
@@ -190,7 +196,7 @@ pub fn cpus_matching_cr3_mask(target_cr3: u64) -> u64 {
 }
 
 #[inline]
-fn flush_local_tlb_range(target_cr3: u64, start_va: u64, page_count: usize) {
+pub fn flush_local_tlb_range(target_cr3: u64, start_va: u64, page_count: usize) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     unsafe {
         let cur_cr3 = crate::mm::active_cr3();
@@ -227,6 +233,7 @@ pub fn service_local_tlb_shootdown_if_pending(cpu_slot: usize) -> bool {
         PER_CPU_TLB_ACK_COUNT[cpu_slot].fetch_add(1, Ordering::AcqRel);
         TOTAL_TLB_SHOOTDOWN_ACKS.fetch_add(1, Ordering::AcqRel);
         PER_CPU_TLB_PENDING[cpu_slot].store(false, Ordering::Release);
+        TLB_SHOOTDOWN_PENDING_MASK.fetch_and(!(1u64 << cpu_slot), Ordering::Release);
         return true;
     }
     false
@@ -284,6 +291,7 @@ pub fn shootdown_tlb_on_cpu_mask(
         PER_CPU_TLB_CR3[slot].store(target_cr3, Ordering::Release);
         PER_CPU_TLB_START_VA[slot].store(start_va, Ordering::Release);
         PER_CPU_TLB_PAGES[slot].store(page_count as u64, Ordering::Release);
+        TLB_SHOOTDOWN_PENDING_MASK.fetch_or(1u64 << slot, Ordering::Release);
         PER_CPU_TLB_PENDING[slot].store(true, Ordering::SeqCst);
         TOTAL_TLB_SHOOTDOWN_IPIS.fetch_add(1, Ordering::Relaxed);
 

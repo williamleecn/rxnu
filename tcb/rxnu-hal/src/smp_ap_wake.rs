@@ -20,6 +20,79 @@ static PER_CPU_RING3_WORK_ARMED: [AtomicBool; MAX_SMP_CPUS] = [
     AtomicBool::new(false),
     AtomicBool::new(false),
 ];
+static PER_CPU_IDLE_POLLING: [AtomicBool; MAX_SMP_CPUS] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+static PER_CPU_HALTED: [AtomicBool; MAX_SMP_CPUS] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+static PER_CPU_IPI_SENT: [AtomicBool; MAX_SMP_CPUS] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+
+#[inline]
+pub fn set_cpu_idle_polling(cpu_slot: usize, polling: bool) {
+    if cpu_slot < MAX_SMP_CPUS {
+        PER_CPU_IDLE_POLLING[cpu_slot].store(polling, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+pub fn is_cpu_idle_polling(cpu_slot: usize) -> bool {
+    cpu_slot < MAX_SMP_CPUS && PER_CPU_IDLE_POLLING[cpu_slot].load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_cpu_halted(cpu_slot: usize, halted: bool) {
+    if cpu_slot < MAX_SMP_CPUS {
+        PER_CPU_HALTED[cpu_slot].store(halted, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+pub fn is_cpu_halted(cpu_slot: usize) -> bool {
+    cpu_slot < MAX_SMP_CPUS && PER_CPU_HALTED[cpu_slot].load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn clear_cpu_ipi_sent(cpu_slot: usize) {
+    if cpu_slot < MAX_SMP_CPUS {
+        PER_CPU_IPI_SENT[cpu_slot].store(false, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+pub fn clear_cpu_ring3_work_armed(cpu_slot: usize) {
+    if cpu_slot < MAX_SMP_CPUS {
+        PER_CPU_RING3_WORK_ARMED[cpu_slot].store(false, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+pub fn is_cpu_ring3_work_armed(cpu_slot: usize) -> bool {
+    cpu_slot < MAX_SMP_CPUS && PER_CPU_RING3_WORK_ARMED[cpu_slot].load(Ordering::SeqCst)
+}
 static PER_CPU_RING3_DISPATCHES: [AtomicU64; MAX_SMP_CPUS] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -126,7 +199,9 @@ pub fn cpu_preempt_tick_count(cpu_slot: usize) -> u64 {
     }
 }
 
-/// Arms and wakes the exact set of idle online AP slots in `cpu_mask` (`CPU 1..N-1`) via `Vector 0x44`.
+/// Arms and wakes the exact set of idle online CPU slots in `cpu_mask` via `Vector 0x44`,
+/// skipping the LAPIC ICR MMIO IPI VMEXIT whenever a target core is awake in Ring 0
+/// (`!PER_CPU_HALTED`) or already has an unconsumed IPI in flight (`PER_CPU_IPI_SENT`).
 pub fn wake_aps_on_mask(cpu_mask: u64) -> u32 {
     let caller = current_cpu_slot();
     let mask = cpu_mask & online_cpu_mask() & !(1u64 << caller);
@@ -138,12 +213,16 @@ pub fn wake_aps_on_mask(cpu_mask: u64) -> u32 {
         if (mask & (1u64 << slot)) == 0 {
             continue;
         }
-        if slot > 0 {
-            PER_CPU_RING3_WORK_ARMED[slot].store(true, Ordering::Release);
-        }
-        if let Some(apic_id) = apic_id_for_cpu_slot(slot) {
-            crate::apic::send_fixed_ipi(apic_id, IRQ_VECTOR_SMP_RING3_WAKE);
+        PER_CPU_RING3_WORK_ARMED[slot].store(true, Ordering::SeqCst);
+        if !PER_CPU_HALTED[slot].load(Ordering::SeqCst) {
             woken += 1;
+            continue;
+        }
+        if !PER_CPU_IPI_SENT[slot].swap(true, Ordering::SeqCst) {
+            if let Some(apic_id) = apic_id_for_cpu_slot(slot) {
+                crate::apic::send_fixed_ipi(apic_id, IRQ_VECTOR_SMP_RING3_WAKE);
+                woken += 1;
+            }
         }
     }
     woken

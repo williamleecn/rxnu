@@ -157,7 +157,9 @@ unsafe fn raw_cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
 }
 
 pub unsafe fn probe_cpu_simd_capabilities() -> CpuSimdCapabilities {
+    let (max_leaf, _, _, _) = raw_cpuid(0, 0);
     let (_eax, _ebx, ecx, edx) = raw_cpuid(1, 0);
+    let leaf7_ebx = if max_leaf >= 7 { raw_cpuid(7, 0).1 } else { 0 };
     let cr0: u64;
     let cr4: u64;
     asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
@@ -177,6 +179,14 @@ pub unsafe fn probe_cpu_simd_capabilities() -> CpuSimdCapabilities {
         has_aes: (ecx & (1 << 25)) != 0,
         has_pclmulqdq: (ecx & (1 << 1)) != 0,
         has_rdrand: (ecx & (1 << 30)) != 0,
+        has_avx: (ecx & (1 << 28)) != 0,
+        has_avx2: (leaf7_ebx & (1 << 5)) != 0,
+        has_fma: (ecx & (1 << 12)) != 0,
+        has_f16c: (ecx & (1 << 29)) != 0,
+        has_erms: (leaf7_ebx & (1 << 9)) != 0,
+        has_bmi1: (leaf7_ebx & (1 << 3)) != 0,
+        has_bmi2: (leaf7_ebx & (1 << 8)) != 0,
+        has_rdseed: (leaf7_ebx & (1 << 18)) != 0,
         cr0_mp_enabled: (cr0 & (1 << 1)) != 0,
         cr0_em_cleared: (cr0 & (1 << 2)) == 0,
         cr4_osfxsr_enabled: (cr4 & (1 << 9)) != 0,

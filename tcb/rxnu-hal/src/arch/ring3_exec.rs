@@ -9,6 +9,19 @@ use super::{
     AvxYmmHiArea, FxsaveArea, SavedRing3Context, USER_CANONICAL_LIMIT, USER_SYSRET_RIP_LIMIT,
 };
 
+/// Returns `true` when hardware `XSAVE`/`AVX` (`CR4.OSXSAVE` + `XCR0[2:0] == 0x7`) is active
+/// on a Haswell+ (`x86_64h`) CPU, allowing `dyld` to select `dyld_shared_cache_x86_64h`.
+pub fn is_xsave_avx_active() -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    {
+        return hw::XSAVE_AVX_ACTIVE.load(core::sync::atomic::Ordering::Acquire);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
+    {
+        false
+    }
+}
+
 pub fn query_cpu_simd_capabilities() -> CpuSimdCapabilities {
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     unsafe {
@@ -27,6 +40,14 @@ pub fn query_cpu_simd_capabilities() -> CpuSimdCapabilities {
             has_aes: false,
             has_pclmulqdq: false,
             has_rdrand: false,
+            has_avx: false,
+            has_avx2: false,
+            has_fma: false,
+            has_f16c: false,
+            has_erms: false,
+            has_bmi1: false,
+            has_bmi2: false,
+            has_rdseed: false,
             cr0_mp_enabled: true,
             cr0_em_cleared: true,
             cr4_osfxsr_enabled: true,
@@ -93,6 +114,31 @@ pub fn current_syscall_user_gs_base() -> u64 {
 
 #[cfg(not(feature = "rkext-guest"))]
 pub fn run_forked_ring3_context(ctx: &SavedRing3Context) -> Result<i64, crate::HalError> {
+    run_forked_ring3_context_inner(ctx, false)
+}
+
+#[cfg(not(feature = "rkext-guest"))]
+pub fn run_forked_ring3_context_keep_timer(
+    ctx: &SavedRing3Context,
+) -> Result<i64, crate::HalError> {
+    run_forked_ring3_context_inner(ctx, true)
+}
+
+/// Restores `kernel_cr3` and clears cached warm-Ring3 `GS` state on the current CPU before
+/// entering cold idle (`hlt`) or tearing down a supervisor loop.
+#[cfg(not(feature = "rkext-guest"))]
+pub fn finish_warm_ring3_burst() {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    unsafe {
+        hw::finish_warm_ring3_burst_hw();
+    }
+}
+
+#[cfg(not(feature = "rkext-guest"))]
+fn run_forked_ring3_context_inner(
+    ctx: &SavedRing3Context,
+    keep_timer: bool,
+) -> Result<i64, crate::HalError> {
     if ctx.rip == 0
         || ctx.rip >= USER_CANONICAL_LIMIT
         || ctx.rsp < 16
@@ -102,10 +148,11 @@ pub fn run_forked_ring3_context(ctx: &SavedRing3Context) -> Result<i64, crate::H
     }
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
-        unsafe { hw::enter_forked_ring3_reentrant(ctx) }
+        unsafe { hw::enter_forked_ring3_reentrant(ctx, keep_timer) }
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     {
+        let _ = keep_timer;
         Ok(0)
     }
 }

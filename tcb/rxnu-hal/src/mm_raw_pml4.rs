@@ -145,8 +145,13 @@ pub(super) unsafe fn raw_map_4k_in_pml4_opts(
     }
     let pt_pa = user_pmap::resolve_or_alloc_pt_table(pml4_pa, vaddr, perms.user, &mut owned_tables)?;
     let pte_ptr = phys_to_virt_ptr(pt_pa + (((vaddr >> 12) & 0x1FF) * 8)) as *mut u64;
-    let was_present = (*pte_ptr & PTE_PRESENT) != 0;
-    *pte_ptr = (phys_addr & PTE_ADDR_MASK) | leaf_bits;
+    let old_pte = *pte_ptr;
+    let new_pte = (phys_addr & PTE_ADDR_MASK) | leaf_bits;
+    if (old_pte & !PTE_ACCESSED_DIRTY_MASK) == new_pte {
+        return Ok(false);
+    }
+    let was_present = (old_pte & PTE_PRESENT) != 0;
+    *pte_ptr = new_pte;
     if was_present {
         flush_tlb_page(vaddr);
     }

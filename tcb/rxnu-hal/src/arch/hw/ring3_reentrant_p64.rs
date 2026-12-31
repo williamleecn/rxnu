@@ -71,8 +71,25 @@ unsafe extern "sysv64" fn enter_forked_ring3_raw() -> i64 {
     );
 }
 
+static mut PER_CPU_WARM_RING3: [bool; MAX_SMP_CPUS] = [false; MAX_SMP_CPUS];
+static mut PER_CPU_USER_GS_CACHED: [u64; MAX_SMP_CPUS] = [0; MAX_SMP_CPUS];
+static mut PER_CPU_USER_GS_VALID: [bool; MAX_SMP_CPUS] = [false; MAX_SMP_CPUS];
+
+/// Exits warm Ring 3 supervisor mode on the current CPU, restoring `kernel_cr3` and resetting
+/// `IA32_GS_BASE` to `0` before entering cold idle (`hlt`) or releasing `PER_CPU_ACTIVE_PROC`.
+pub unsafe fn finish_warm_ring3_burst_hw() {
+    let cpu = current_cpu_slot();
+    restore_kernel_cr3();
+    if cpu < MAX_SMP_CPUS && PER_CPU_WARM_RING3[cpu] {
+        PER_CPU_WARM_RING3[cpu] = false;
+        PER_CPU_USER_GS_VALID[cpu] = false;
+        wrmsr(0xC000_0101, 0);
+    }
+}
+
 pub unsafe fn enter_forked_ring3_reentrant(
     raw_ctx: &SavedRing3Context,
+    keep_timer: bool,
 ) -> Result<i64, crate::HalError> {
     let prev_rflags: u64;
     asm!("pushfq; pop {}; cli", out(reg) prev_rflags, options(nomem));
@@ -87,17 +104,24 @@ pub unsafe fn enter_forked_ring3_reentrant(
     }
     record_cpu_ring3_dispatch(cpu);
 
+    let warm_fast = keep_timer && depth == 0;
     let prev_krsp = PER_CPU_GS_SCRATCH[cpu].kernel_rsp;
     let prev_ursp = PER_CPU_GS_SCRATCH[cpu].user_rsp;
     let prev_saved_r0_rsp = PER_CPU_GS_SCRATCH[cpu].ring0_saved_rsp;
-    let prev_gs_base = rdmsr(0xC000_0101);
-    let prev_kernel_gs_base = rdmsr(0xC000_0102);
-    let prev_cr3 = active_cr3();
-    let prev_slot_fx = PER_CPU_FXSAVE_SLOTS[cpu][depth];
-    let prev_slot_ymm = PER_CPU_YMM_HI_SLOTS[cpu][depth];
-    let mut prev_live_fx = FxsaveArea::new_default();
-    let mut prev_live_ymm = AvxYmmHiArea::ZERO;
-    hw_xsave_simd(&mut prev_live_fx, &mut prev_live_ymm);
+    let (prev_gs_base, prev_kernel_gs_base, prev_cr3, prev_slot_fx, prev_slot_ymm, prev_live_fx, prev_live_ymm) =
+        if warm_fast {
+            (0u64, 0u64, 0u64, FxsaveArea::new_default(), AvxYmmHiArea::ZERO, FxsaveArea::new_default(), AvxYmmHiArea::ZERO)
+        } else {
+            let g0 = rdmsr(0xC000_0101);
+            let g1 = rdmsr(0xC000_0102);
+            let c3 = active_cr3();
+            let sfx = PER_CPU_FXSAVE_SLOTS[cpu][depth];
+            let symm = PER_CPU_YMM_HI_SLOTS[cpu][depth];
+            let mut lfx = FxsaveArea::new_default();
+            let mut lymm = AvxYmmHiArea::ZERO;
+            hw_xsave_simd(&mut lfx, &mut lymm);
+            (g0, g1, c3, sfx, symm, lfx, lymm)
+        };
 
     PER_CPU_NEST_DEPTH[cpu] = depth + 1;
     let child_krsp = ring0_stack_top(cpu, depth);
@@ -107,8 +131,23 @@ pub unsafe fn enter_forked_ring3_reentrant(
     PER_CPU_TSS[cpu].rsp[0] = child_krsp;
 
     let scratch_va = core::ptr::addr_of!(PER_CPU_GS_SCRATCH[cpu]) as u64;
-    wrmsr(0xC000_0101, scratch_va);
-    wrmsr(0xC000_0102, ctx.user_gs_base);
+    if warm_fast {
+        if PER_CPU_WARM_RING3[cpu] {
+            // Prior Ring 3 exit left `KERNEL_GS_BASE == scratch_va` and `GS_BASE == last_user_gs`.
+            // One 2 ns `swapgs` (0 VMEXITs!) restores `GS_BASE == scratch_va`!
+            asm!("swapgs", options(nomem, nostack));
+        } else {
+            wrmsr(0xC000_0101, scratch_va);
+            PER_CPU_WARM_RING3[cpu] = true;
+            PER_CPU_USER_GS_VALID[cpu] = false;
+        }
+        set_swapped_user_gs_base(ctx.user_gs_base);
+    } else {
+        PER_CPU_WARM_RING3[cpu] = false;
+        PER_CPU_USER_GS_VALID[cpu] = false;
+        wrmsr(0xC000_0101, scratch_va);
+        set_swapped_user_gs_base(ctx.user_gs_base);
+    }
     if ctx.cr3_phys != 0 {
         switch_cr3(ctx.cr3_phys);
     }
@@ -138,18 +177,23 @@ pub unsafe fn enter_forked_ring3_reentrant(
 
     let exit_code = enter_forked_ring3_raw();
 
-    stop_lapic_timer();
-    switch_cr3(prev_cr3);
     PER_CPU_NEST_DEPTH[cpu] = depth;
-    PER_CPU_FXSAVE_SLOTS[cpu][depth] = prev_slot_fx;
-    PER_CPU_YMM_HI_SLOTS[cpu][depth] = prev_slot_ymm;
-    hw_xrstor_simd(&prev_live_fx, &prev_live_ymm);
     PER_CPU_GS_SCRATCH[cpu].kernel_rsp = prev_krsp;
     PER_CPU_GS_SCRATCH[cpu].user_rsp = prev_ursp;
     PER_CPU_GS_SCRATCH[cpu].ring0_saved_rsp = prev_saved_r0_rsp;
     PER_CPU_TSS[cpu].rsp[0] = prev_krsp;
-    wrmsr(0xC000_0101, prev_gs_base);
-    wrmsr(0xC000_0102, prev_kernel_gs_base);
+    if !warm_fast {
+        if !keep_timer {
+            stop_lapic_timer();
+        }
+        switch_cr3(prev_cr3);
+        PER_CPU_FXSAVE_SLOTS[cpu][depth] = prev_slot_fx;
+        PER_CPU_YMM_HI_SLOTS[cpu][depth] = prev_slot_ymm;
+        hw_xrstor_simd(&prev_live_fx, &prev_live_ymm);
+        PER_CPU_USER_GS_VALID[cpu] = false;
+        wrmsr(0xC000_0101, prev_gs_base);
+        wrmsr(0xC000_0102, prev_kernel_gs_base);
+    }
     if (prev_rflags & (1 << 9)) != 0 {
         asm!("sti", options(nomem, nostack));
     }
@@ -198,8 +242,10 @@ pub unsafe fn enter_ring3_reentrant(
     PER_CPU_TSS[cpu].rsp[0] = child_krsp;
 
     let scratch_va = core::ptr::addr_of!(PER_CPU_GS_SCRATCH[cpu]) as u64;
+    PER_CPU_WARM_RING3[cpu] = false;
+    PER_CPU_USER_GS_VALID[cpu] = false;
     wrmsr(0xC000_0101, scratch_va);
-    wrmsr(0xC000_0102, 0);
+    set_swapped_user_gs_base(0);
     if cr3_phys != 0 {
         switch_cr3(cr3_phys);
     }
@@ -220,6 +266,7 @@ pub unsafe fn enter_ring3_reentrant(
     PER_CPU_GS_SCRATCH[cpu].user_rsp = prev_ursp;
     PER_CPU_GS_SCRATCH[cpu].ring0_saved_rsp = prev_saved_r0_rsp;
     PER_CPU_TSS[cpu].rsp[0] = prev_krsp;
+    PER_CPU_USER_GS_VALID[cpu] = false;
     wrmsr(0xC000_0101, prev_gs_base);
     wrmsr(0xC000_0102, prev_kernel_gs_base);
     if (prev_rflags & (1 << 9)) != 0 {
@@ -231,12 +278,29 @@ pub unsafe fn enter_ring3_reentrant(
 
 #[inline]
 pub unsafe fn set_swapped_user_gs_base(user_tls_vaddr: u64) {
+    let cpu = current_cpu_slot();
+    if cpu < MAX_SMP_CPUS && PER_CPU_USER_GS_VALID[cpu] && PER_CPU_USER_GS_CACHED[cpu] == user_tls_vaddr {
+        return;
+    }
     wrmsr(0xC000_0102, user_tls_vaddr);
+    if cpu < MAX_SMP_CPUS {
+        PER_CPU_USER_GS_CACHED[cpu] = user_tls_vaddr;
+        PER_CPU_USER_GS_VALID[cpu] = true;
+    }
 }
 
 #[inline]
 pub unsafe fn get_swapped_user_gs_base() -> u64 {
-    rdmsr(0xC000_0102)
+    let cpu = current_cpu_slot();
+    if cpu < MAX_SMP_CPUS && PER_CPU_USER_GS_VALID[cpu] {
+        return PER_CPU_USER_GS_CACHED[cpu];
+    }
+    let val = rdmsr(0xC000_0102);
+    if cpu < MAX_SMP_CPUS {
+        PER_CPU_USER_GS_CACHED[cpu] = val;
+        PER_CPU_USER_GS_VALID[cpu] = true;
+    }
+    val
 }
 
 #[inline]

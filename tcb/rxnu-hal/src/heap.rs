@@ -228,8 +228,160 @@ impl SlabBumpHeap {
 
 pub struct LockedKernelHeap(pub IrqSpinLock<SlabBumpHeap>);
 
+/// XNU `zalloc.c` Per-CPU lock-free Magazine Cache (`zalloc_cached_get_pcpu_cache`) for the
+/// 9 small size classes (`16 B ..= 4096 B`), eliminating cross-CPU global heap spinlock contention.
+#[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+mod pcpu_mag {
+    use super::{FreeBlock, LockedKernelHeap};
+    use crate::smp_tlb::{current_cpu_slot, MAX_SMP_CPUS};
+    use crate::sync::{restore_irq, save_and_disable_irq};
+    use core::alloc::Layout;
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    pub(super) const MAG_CLASSES: usize = 9; // 16 B ..= 4096 B
+    const MAG_REFILL_BATCH: [u16; MAG_CLASSES] = [16, 16, 16, 16, 16, 16, 16, 8, 8];
+    const MAG_HIGH_WATER: [u16; MAG_CLASSES] = [48, 48, 48, 48, 48, 48, 48, 24, 16];
+
+    #[repr(C, align(64))]
+    struct PerCpuMag {
+        heads: [*mut FreeBlock; MAG_CLASSES],
+        counts: [u16; MAG_CLASSES],
+    }
+
+    impl PerCpuMag {
+        const fn new() -> Self {
+            Self {
+                heads: [core::ptr::null_mut(); MAG_CLASSES],
+                counts: [0; MAG_CLASSES],
+            }
+        }
+    }
+
+    struct PerCpuMagCell(UnsafeCell<PerCpuMag>);
+    // SAFETY: Each `PerCpuMagCell` slot is exclusively accessed by its own logical CPU while local
+    // IRQs are masked (`save_and_disable_irq`), preventing both cross-CPU and re-entrant access.
+    unsafe impl Sync for PerCpuMagCell {}
+
+    static PER_CPU_MAGS: [PerCpuMagCell; MAX_SMP_CPUS] =
+        [const { PerCpuMagCell(UnsafeCell::new(PerCpuMag::new())) }; MAX_SMP_CPUS];
+    static MAG_ENABLED: AtomicBool = AtomicBool::new(false);
+
+    #[inline]
+    pub(super) fn enable() {
+        MAG_ENABLED.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) unsafe fn try_alloc_fast(
+        heap: &LockedKernelHeap,
+        cls: usize,
+        layout: Layout,
+    ) -> *mut u8 {
+        if cls >= MAG_CLASSES || !MAG_ENABLED.load(Ordering::Relaxed) {
+            return core::ptr::null_mut();
+        }
+        let irq_was = save_and_disable_irq();
+        let cpu = current_cpu_slot().min(MAX_SMP_CPUS - 1);
+        let mag = &mut *PER_CPU_MAGS[cpu].0.get();
+        let head = mag.heads[cls];
+        if !head.is_null() {
+            mag.heads[cls] = (*head).next;
+            mag.counts[cls] = mag.counts[cls].saturating_sub(1);
+            restore_irq(irq_was);
+            return head as *mut u8;
+        }
+        // Magazine empty: refill a batch of `MAG_REFILL_BATCH[cls]` blocks under ONE global lock!
+        let batch = MAG_REFILL_BATCH[cls] as usize;
+        let first;
+        let mut refill_head = core::ptr::null_mut::<FreeBlock>();
+        let mut refill_cnt = 0u16;
+        {
+            let mut g = heap.0.lock();
+            first = g.alloc(layout);
+            if !first.is_null() {
+                for _ in 1..batch {
+                    let p = g.alloc(layout);
+                    if p.is_null() {
+                        break;
+                    }
+                    let node = p as *mut FreeBlock;
+                    node.write(FreeBlock { next: refill_head });
+                    refill_head = node;
+                    refill_cnt += 1;
+                }
+            }
+        }
+        if refill_cnt > 0 {
+            mag.heads[cls] = refill_head;
+            mag.counts[cls] = refill_cnt;
+        }
+        restore_irq(irq_was);
+        first
+    }
+
+    #[inline]
+    pub(super) unsafe fn try_dealloc_fast(
+        heap: &LockedKernelHeap,
+        ptr: *mut u8,
+        cls: usize,
+        layout: Layout,
+    ) -> bool {
+        if cls >= MAG_CLASSES || !MAG_ENABLED.load(Ordering::Relaxed) {
+            return false;
+        }
+        let irq_was = save_and_disable_irq();
+        let cpu = current_cpu_slot().min(MAX_SMP_CPUS - 1);
+        let mag = &mut *PER_CPU_MAGS[cpu].0.get();
+        let node = ptr as *mut FreeBlock;
+        node.write(FreeBlock {
+            next: mag.heads[cls],
+        });
+        mag.heads[cls] = node;
+        mag.counts[cls] += 1;
+        if mag.counts[cls] <= MAG_HIGH_WATER[cls] {
+            restore_irq(irq_was);
+            return true;
+        }
+        // Magazine full: spill half back to the central slab under ONE global lock!
+        let spill = MAG_REFILL_BATCH[cls];
+        let mut spill_head = core::ptr::null_mut::<FreeBlock>();
+        let mut cur = mag.heads[cls];
+        let mut moved = 0u16;
+        while moved < spill && !cur.is_null() {
+            let next = (*cur).next;
+            (*cur).next = spill_head;
+            spill_head = cur;
+            cur = next;
+            moved += 1;
+        }
+        mag.heads[cls] = cur;
+        mag.counts[cls] = mag.counts[cls].saturating_sub(moved);
+        {
+            let mut g = heap.0.lock();
+            let mut p = spill_head;
+            while !p.is_null() {
+                let next = (*p).next;
+                g.dealloc(p as *mut u8, layout);
+                p = next;
+            }
+        }
+        restore_irq(irq_was);
+        true
+    }
+}
+
 unsafe impl GlobalAlloc for LockedKernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+        if let Some(cls) = SlabBumpHeap::size_class_index(layout) {
+            if cls < pcpu_mag::MAG_CLASSES {
+                let fast = pcpu_mag::try_alloc_fast(self, cls, layout);
+                if !fast.is_null() {
+                    return fast;
+                }
+            }
+        }
         {
             let mut g = self.0.lock();
             let ptr = g.alloc(layout);
@@ -248,6 +400,15 @@ unsafe impl GlobalAlloc for LockedKernelHeap {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if ptr.is_null() {
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+        if let Some(cls) = SlabBumpHeap::size_class_index(layout) {
+            if cls < pcpu_mag::MAG_CLASSES && pcpu_mag::try_dealloc_fast(self, ptr, cls, layout) {
+                return;
+            }
+        }
         self.0.lock().dealloc(ptr, layout);
     }
 }
@@ -260,6 +421,7 @@ pub static GLOBAL_KERNEL_HEAP: LockedKernelHeap =
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
 pub fn init_heap(heap_vaddr: usize, pages: usize) {
     GLOBAL_KERNEL_HEAP.0.lock().init(heap_vaddr, pages * PAGE_SIZE);
+    pcpu_mag::enable();
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]

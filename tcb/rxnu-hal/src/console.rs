@@ -171,27 +171,53 @@ pub fn write_serial_bytes(bytes: &[u8]) {
     }
 }
 
-pub(crate) fn paint_gop_banner(fb: &FramebufferInfo, direct_map_limit: u64) {
+pub(crate) fn paint_early_boot_splash(
+    fb: &FramebufferInfo,
+    direct_map_limit: u64,
+    clear_screen: bool,
+    progress_pct: u8,
+) {
     if !fb.is_present() || fb.phys_addr.saturating_add(fb.size_bytes) > direct_map_limit {
         return;
     }
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     {
-        use rxnu_boot_proto::{PixelFormat, PHYS_DIRECT_MAP_BASE};
-        let base_vaddr = (PHYS_DIRECT_MAP_BASE + fb.phys_addr) as *mut u32;
-        let bar_height = fb.height.min(12);
-        let pixel = match fb.format {
-            PixelFormat::Rgbx8888 => 0x00FF_8631,
-            PixelFormat::Bgrx8888 | PixelFormat::None => 0x0031_86FF,
-        };
-        for y in 0..bar_height {
-            for x in 0..fb.width {
-                let idx = (y * fb.pixels_per_scanline + x) as usize;
+        use rxnu_boot_proto::PHYS_DIRECT_MAP_BASE;
+        let base_u8 = (PHYS_DIRECT_MAP_BASE + fb.phys_addr) as *mut u8;
+        let total_bytes = fb.size_bytes as usize;
+        if clear_screen {
+            let qwords = total_bytes / 8;
+            let ptr64 = base_u8 as *mut u64;
+            for i in 0..qwords {
                 unsafe {
-                    core::ptr::write_volatile(base_vaddr.add(idx), pixel);
+                    core::ptr::write_volatile(ptr64.add(i), 0);
+                }
+            }
+            for b in (qwords * 8)..total_bytes {
+                unsafe {
+                    core::ptr::write_volatile(base_u8.add(b), 0);
                 }
             }
         }
+        let stride_px = fb.pixels_per_scanline.max(fb.width) as usize;
+        let base_u32 = base_u8 as *mut u32;
+        let max_px = total_bytes / 4;
+        let mut put = |x: usize, y: usize, px: u32| {
+            let idx = y * stride_px + x;
+            if idx < max_px {
+                unsafe {
+                    core::ptr::write_volatile(base_u32.add(idx), px);
+                }
+            }
+        };
+        if clear_screen {
+            rxnu_boot_proto::draw_boot_logo(fb, &mut put);
+        }
+        rxnu_boot_proto::draw_boot_progress_bar(fb, progress_pct, &mut put);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
+    {
+        let _ = (clear_screen, progress_pct);
     }
 }
 

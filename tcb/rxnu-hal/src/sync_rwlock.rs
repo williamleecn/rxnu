@@ -4,7 +4,10 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::{restore_irq, save_and_disable_irq, spin_service_tlb, with_local_stats};
+use super::{
+    bump_local_stat_irq_disabled, restore_irq, save_and_disable_irq, spin_service_tlb,
+    with_local_stats,
+};
 use crate::sync_consts::*;
 
 /// Writer-Preferring IRQ-safe Read-Write Spinlock (`lck_rw_t`).
@@ -61,7 +64,7 @@ impl<T> IrqRwLock<T> {
             ) {
                 Ok(_) => {
                     with_local_stats(|s| {
-                        s.rw_read_fast.fetch_add(1, Ordering::Relaxed);
+                        bump_local_stat_irq_disabled(&s.rw_read_fast, 1);
                     });
                     return Some(IrqRwReadGuard {
                         lock: self,
@@ -90,9 +93,9 @@ impl<T> IrqRwLock<T> {
                     Ok(_) => {
                         with_local_stats(|s| {
                             if contended {
-                                s.rw_read_contended.fetch_add(1, Ordering::Relaxed);
+                                bump_local_stat_irq_disabled(&s.rw_read_contended, 1);
                             } else {
-                                s.rw_read_fast.fetch_add(1, Ordering::Relaxed);
+                                bump_local_stat_irq_disabled(&s.rw_read_fast, 1);
                             }
                         });
                         return IrqRwReadGuard {
@@ -130,7 +133,7 @@ impl<T> IrqRwLock<T> {
             .is_ok()
         {
             with_local_stats(|s| {
-                s.rw_write_fast.fetch_add(1, Ordering::Relaxed);
+                bump_local_stat_irq_disabled(&s.rw_write_fast, 1);
             });
             Some(IrqRwWriteGuard {
                 lock: self,
@@ -150,7 +153,7 @@ impl<T> IrqRwLock<T> {
             .is_ok()
         {
             with_local_stats(|s| {
-                s.rw_write_fast.fetch_add(1, Ordering::Relaxed);
+                bump_local_stat_irq_disabled(&s.rw_write_fast, 1);
             });
             return IrqRwWriteGuard {
                 lock: self,
@@ -173,7 +176,7 @@ impl<T> IrqRwLock<T> {
                 ) {
                     Ok(_) => {
                         with_local_stats(|s| {
-                            s.rw_write_contended.fetch_add(1, Ordering::Relaxed);
+                            bump_local_stat_irq_disabled(&s.rw_write_contended, 1);
                         });
                         return IrqRwWriteGuard {
                             lock: self,

@@ -132,13 +132,16 @@ unsafe fn raw_map_4k_batch_in_pml4(
             let va = chunk_va + (k as u64) * (PAGE_SIZE as u64);
             let pte_ptr = pt_base.add(pt_slot + k);
             let old_pte = *pte_ptr;
+            let new_pte = (phys_addrs[idx + k] & PTE_ADDR_MASK) | leaf_bits;
+            if (old_pte & !PTE_ACCESSED_DIRTY_MASK) == new_pte {
+                continue;
+            }
             let was_present = (old_pte & PTE_PRESENT) != 0;
             if borrowed_ro && (old_pte & (PTE_PRESENT | PTE_BORROWED_RO)) != (PTE_PRESENT | PTE_BORROWED_RO) {
                 newly_borrowed += 1;
             }
-            let new_pte = (phys_addrs[idx + k] & PTE_ADDR_MASK) | leaf_bits;
             *pte_ptr = new_pte;
-            if was_present && (!borrowed_ro || old_pte != new_pte) {
+            if was_present {
                 flush_tlb_page(va);
                 any_replaced = true;
             }

@@ -51,6 +51,7 @@ struct UserPmapInner {
 
 /// Independent per-process 4-level `CR3` page table (`UserPmap`).
 pub struct UserPmap {
+    cr3_phys_cached: u64,
     inner: IrqSpinLock<UserPmapInner>,
 }
 
@@ -81,6 +82,7 @@ impl UserPmap {
             }
         }
         Ok(Self {
+            cr3_phys_cached: user_pml4_pa,
             inner: IrqSpinLock::new(UserPmapInner {
                 pml4_frame,
                 pt_frames,
@@ -93,6 +95,7 @@ impl UserPmap {
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     pub fn new_host_simulated() -> Self {
         Self {
+            cr3_phys_cached: 0,
             inner: IrqSpinLock::new(UserPmapInner {
                 pml4_frame: PhysFrame { phys_addr: 0 },
                 pt_frames: Vec::new(),
@@ -103,7 +106,7 @@ impl UserPmap {
 
     #[inline]
     pub fn cr3_phys(&self) -> u64 {
-        self.inner.lock().pml4_frame.phys_addr()
+        self.cr3_phys_cached
     }
 
     #[inline]
@@ -199,24 +202,36 @@ impl UserPmap {
         if vaddr >= USER_CANONICAL_END {
             return None;
         }
-        let g = self.inner.lock();
-        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-        if let Some(ref sim) = g.sim {
-            return sim.translate_borrowed_ro_4k(vaddr);
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            unsafe { raw_translate_borrowed_ro_4k_in_pml4(self.cr3_phys_cached, vaddr) }
         }
-        unsafe { raw_translate_borrowed_ro_4k_in_pml4(g.pml4_frame.phys_addr(), vaddr) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        {
+            let g = self.inner.lock();
+            if let Some(ref sim) = g.sim {
+                return sim.translate_borrowed_ro_4k(vaddr);
+            }
+            unsafe { raw_translate_borrowed_ro_4k_in_pml4(g.pml4_frame.phys_addr(), vaddr) }
+        }
     }
 
     pub fn unmapped_prefix_len(&self, start_vaddr: u64, max_pages: usize) -> usize {
         if start_vaddr >= USER_CANONICAL_END {
             return 0;
         }
-        let g = self.inner.lock();
-        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-        if let Some(ref sim) = g.sim {
-            return sim.unmapped_prefix_len(start_vaddr, max_pages);
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            unsafe { raw_unmapped_prefix_len_in_pml4(self.cr3_phys_cached, start_vaddr, max_pages) }
         }
-        unsafe { raw_unmapped_prefix_len_in_pml4(g.pml4_frame.phys_addr(), start_vaddr, max_pages) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        {
+            let g = self.inner.lock();
+            if let Some(ref sim) = g.sim {
+                return sim.unmapped_prefix_len(start_vaddr, max_pages);
+            }
+            unsafe { raw_unmapped_prefix_len_in_pml4(g.pml4_frame.phys_addr(), start_vaddr, max_pages) }
+        }
     }
 
     pub fn unmap_range_4k_no_shootdown(&self, start_vaddr: u64, page_count: usize) -> (usize, Option<(u64, u64)>) {
@@ -331,22 +346,42 @@ impl UserPmap {
     }
 
     pub fn translate(&self, vaddr: u64) -> Option<u64> {
-        let g = self.inner.lock();
-        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-        if let Some(ref sim) = g.sim {
-            return sim.translate(vaddr);
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            unsafe { raw_translate_in_pml4(self.cr3_phys_cached, vaddr) }
         }
-        unsafe { raw_translate_in_pml4(g.pml4_frame.phys_addr(), vaddr) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        {
+            let g = self.inner.lock();
+            if let Some(ref sim) = g.sim {
+                return sim.translate(vaddr);
+            }
+            unsafe { raw_translate_in_pml4(g.pml4_frame.phys_addr(), vaddr) }
+        }
     }
 
     pub fn copy_from_mapped_vaddr(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), HalError> {
-        let g = self.inner.lock();
-        unsafe { raw_copy_from_pml4(g.pml4_frame.phys_addr(), vaddr, dst) }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            unsafe { raw_copy_from_pml4(self.cr3_phys_cached, vaddr, dst) }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        {
+            let g = self.inner.lock();
+            unsafe { raw_copy_from_pml4(g.pml4_frame.phys_addr(), vaddr, dst) }
+        }
     }
 
     pub fn copy_to_mapped_vaddr(&self, vaddr: u64, src: &[u8]) -> Result<(), HalError> {
-        let g = self.inner.lock();
-        unsafe { raw_copy_to_pml4(g.pml4_frame.phys_addr(), vaddr, src) }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            unsafe { raw_copy_to_pml4(self.cr3_phys_cached, vaddr, src) }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        {
+            let g = self.inner.lock();
+            unsafe { raw_copy_to_pml4(g.pml4_frame.phys_addr(), vaddr, src) }
+        }
     }
 }
 

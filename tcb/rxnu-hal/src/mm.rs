@@ -57,7 +57,7 @@ const fn pml4_idxs(vaddr: u64) -> [usize; 4] {
 #[path = "mm_frame_alloc.rs"]
 mod mm_frame_alloc;
 pub use mm_frame_alloc::{
-    alloc_frame, allocated_frame_count, dealloc_frame, dealloc_frames_batch,
+    alloc_frame, alloc_frames_batch, allocated_frame_count, dealloc_frame, dealloc_frames_batch,
     is_protected_kernel_phys_range, is_usable_ram_or_protected_phys_range,
     kmod_shared_alloc_frame, kmod_shared_dealloc_frame, total_managed_frame_count, PhysFrame,
 };
@@ -76,25 +76,25 @@ use mm_raw_pml4::{
 
 /// Safe 4-level kernel page table manager (`Pmap`).
 pub struct Pmap {
-    pml4_phys: IrqSpinLock<u64>,
+    pml4_phys: AtomicU64,
 }
 
 impl Pmap {
     pub(crate) const fn new() -> Self {
-        Self { pml4_phys: IrqSpinLock::new(0) }
+        Self { pml4_phys: AtomicU64::new(0) }
     }
 
     pub(crate) fn init(&self, pml4_phys: u64) {
-        *self.pml4_phys.lock() = pml4_phys;
+        self.pml4_phys.store(pml4_phys, Ordering::Release);
     }
 
     #[inline]
     pub fn pml4_phys(&self) -> u64 {
-        *self.pml4_phys.lock()
+        self.pml4_phys.load(Ordering::Acquire)
     }
 
     pub fn map_4k(&self, vaddr: u64, phys_addr: u64, perms: PagePerms) -> Result<(), HalError> {
-        let pml4_pa = *self.pml4_phys.lock();
+        let pml4_pa = self.pml4_phys();
         let _ = unsafe { raw_map_4k_in_pml4(pml4_pa, vaddr, phys_addr, perms, None)? };
         if vaddr == COMM_PAGE64_BASE_ADDR && perms.user {
             GLOBAL_COMMPAGE_PHYS.store(phys_addr, Ordering::Release);
@@ -103,33 +103,33 @@ impl Pmap {
     }
 
     pub fn map_4k_user_jit(&self, vaddr: VirtAddr, paddr: PhysAddr, perms: PagePerms) -> Result<(), HalError> {
-        let pml4_pa = *self.pml4_phys.lock();
+        let pml4_pa = self.pml4_phys();
         let _ = unsafe { raw_map_4k_in_pml4_opts(pml4_pa, vaddr, paddr, perms, true, None)? };
         Ok(())
     }
 
     pub fn map_4k_slice(&self, start_vaddr: u64, phys_addrs: &[u64], perms: PagePerms) -> Result<(), HalError> {
-        let pml4_pa = *self.pml4_phys.lock();
+        let pml4_pa = self.pml4_phys();
         let _ = unsafe { user_pmap::raw_map_4k_slice_in_pml4(pml4_pa, start_vaddr, phys_addrs, perms, None)? };
         Ok(())
     }
 
     pub fn map_4k_borrowed_ro_slice(&self, start_vaddr: u64, phys_addrs: &[u64], perms: PagePerms) -> Result<usize, HalError> {
-        let pml4_pa = *self.pml4_phys.lock();
+        let pml4_pa = self.pml4_phys();
         let (newly, _) = unsafe { user_pmap::raw_map_4k_borrowed_ro_slice_in_pml4(pml4_pa, start_vaddr, phys_addrs, perms, None)? };
         Ok(newly)
     }
 
     pub fn translate_borrowed_ro_4k(&self, vaddr: u64) -> Option<u64> {
-        unsafe { user_pmap::raw_translate_borrowed_ro_4k_in_pml4(*self.pml4_phys.lock(), vaddr) }
+        unsafe { user_pmap::raw_translate_borrowed_ro_4k_in_pml4(self.pml4_phys(), vaddr) }
     }
 
     pub fn unmapped_prefix_len(&self, start_vaddr: u64, max_pages: usize) -> usize {
-        unsafe { user_pmap::raw_unmapped_prefix_len_in_pml4(*self.pml4_phys.lock(), start_vaddr, max_pages) }
+        unsafe { user_pmap::raw_unmapped_prefix_len_in_pml4(self.pml4_phys(), start_vaddr, max_pages) }
     }
 
     pub fn unmap_range_4k_no_flush(&self, start_vaddr: u64, page_count: usize) -> (usize, Option<(u64, u64)>) {
-        unsafe { user_pmap::raw_unmap_range_4k_in_pml4(*self.pml4_phys.lock(), start_vaddr, page_count, true) }
+        unsafe { user_pmap::raw_unmap_range_4k_in_pml4(self.pml4_phys(), start_vaddr, page_count, true) }
     }
 
     pub fn update_borrowed_ro_range_no_flush(
@@ -139,23 +139,23 @@ impl Pmap {
         unmap: bool,
         ro_perms: PagePerms,
     ) -> Result<(usize, Option<(u64, u64)>), HalError> {
-        unsafe { user_pmap::raw_update_borrowed_ro_range_in_pml4(*self.pml4_phys.lock(), start_vaddr, page_count, unmap, ro_perms) }
+        unsafe { user_pmap::raw_update_borrowed_ro_range_in_pml4(self.pml4_phys(), start_vaddr, page_count, unmap, ro_perms) }
     }
 
     pub fn set_perms_4k(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
-        unsafe { user_pmap::raw_set_perms_4k_in_pml4(*self.pml4_phys.lock(), vaddr, perms, true) }
+        unsafe { user_pmap::raw_set_perms_4k_in_pml4(self.pml4_phys(), vaddr, perms, true) }
     }
 
     pub fn set_perms_4k_no_flush(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
-        unsafe { user_pmap::raw_set_perms_4k_in_pml4(*self.pml4_phys.lock(), vaddr, perms, false) }
+        unsafe { user_pmap::raw_set_perms_4k_in_pml4(self.pml4_phys(), vaddr, perms, false) }
     }
 
     pub fn set_perms_4k_user_jit_no_shootdown(&self, vaddr: VirtAddr, perms: PagePerms) -> Result<bool, HalError> {
-        unsafe { user_pmap::raw_set_perms_4k_user_jit_no_flush_in_pml4(*self.pml4_phys.lock(), vaddr, perms) }
+        unsafe { user_pmap::raw_set_perms_4k_user_jit_no_flush_in_pml4(self.pml4_phys(), vaddr, perms) }
     }
 
     pub fn unmap_4k(&self, vaddr: u64) -> Result<u64, HalError> {
-        let pa = unsafe { raw_unmap_4k_in_pml4(*self.pml4_phys.lock(), vaddr, true)? };
+        let pa = unsafe { raw_unmap_4k_in_pml4(self.pml4_phys(), vaddr, true)? };
         if vaddr == COMM_PAGE64_BASE_ADDR {
             GLOBAL_COMMPAGE_PHYS.store(0, Ordering::Release);
         }
@@ -163,7 +163,7 @@ impl Pmap {
     }
 
     pub fn unmap_4k_no_flush(&self, vaddr: u64) -> Result<u64, HalError> {
-        let pa = unsafe { raw_unmap_4k_in_pml4(*self.pml4_phys.lock(), vaddr, false)? };
+        let pa = unsafe { raw_unmap_4k_in_pml4(self.pml4_phys(), vaddr, false)? };
         if vaddr == COMM_PAGE64_BASE_ADDR {
             GLOBAL_COMMPAGE_PHYS.store(0, Ordering::Release);
         }
@@ -177,7 +177,7 @@ impl Pmap {
     }
 
     pub fn translate(&self, vaddr: u64) -> Option<u64> {
-        unsafe { raw_translate_in_pml4(*self.pml4_phys.lock(), vaddr) }
+        unsafe { raw_translate_in_pml4(self.pml4_phys(), vaddr) }
     }
 
     pub fn write_u64_checked(&self, vaddr: u64, val: u64) -> Result<(), HalError> {
@@ -188,11 +188,11 @@ impl Pmap {
     }
 
     pub fn copy_from_mapped_vaddr(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), HalError> {
-        unsafe { raw_copy_from_pml4(*self.pml4_phys.lock(), vaddr, dst) }
+        unsafe { raw_copy_from_pml4(self.pml4_phys(), vaddr, dst) }
     }
 
     pub fn copy_to_mapped_vaddr(&self, vaddr: u64, src: &[u8]) -> Result<(), HalError> {
-        unsafe { raw_copy_to_pml4(*self.pml4_phys.lock(), vaddr, src) }
+        unsafe { raw_copy_to_pml4(self.pml4_phys(), vaddr, src) }
     }
 
     pub fn read_u64_checked(&self, vaddr: u64) -> Result<u64, HalError> {
@@ -225,7 +225,11 @@ pub fn active_cr3() -> u64 {
 pub fn switch_cr3(pml4_phys: u64) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     if pml4_phys != 0 {
-        crate::smp_tlb::record_cpu_active_cr3(crate::smp_tlb::current_cpu_slot(), pml4_phys);
+        let cpu = crate::smp_tlb::current_cpu_slot();
+        if crate::smp_tlb::cpu_active_cr3(cpu) == pml4_phys {
+            return;
+        }
+        crate::smp_tlb::record_cpu_active_cr3(cpu, pml4_phys);
         if active_cr3() != pml4_phys {
             unsafe {
                 core::arch::asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
@@ -321,13 +325,15 @@ pub(crate) fn init_mm(boot_info: &RustBootInfo) -> Result<(), HalError> {
             *p510_ptr = pdpt.into_raw_phys() | 0x3;
         }
     }
-    let heap_phys = alloc_contiguous_phys(INITIAL_KERNEL_HEAP_PAGES)?;
+    let total_frames = total_managed_frame_count();
+    let init_heap_pages = (total_frames / 16).clamp(INITIAL_KERNEL_HEAP_PAGES, 16_384);
+    let heap_phys = alloc_contiguous_phys(init_heap_pages)?;
     FRAME_ALLOCATOR
         .lock()
-        .push_protected_range(heap_phys, (INITIAL_KERNEL_HEAP_PAGES * PAGE_SIZE) as u64);
+        .push_protected_range(heap_phys, (init_heap_pages * PAGE_SIZE) as u64);
     let heap_vaddr = (PHYS_DIRECT_MAP_BASE + heap_phys) as usize;
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
-    crate::heap::init_heap(heap_vaddr, INITIAL_KERNEL_HEAP_PAGES);
+    crate::heap::init_heap(heap_vaddr, init_heap_pages);
     #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
     let _ = heap_vaddr;
     Ok(())

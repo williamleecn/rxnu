@@ -117,7 +117,13 @@ pub fn bootstrap_and_enter(
         halt_or_qemu_exit(QemuExitCode::Failed);
     }
 
-    console::paint_gop_banner(&boot_info.framebuffer, boot_info.phys_direct_map_limit);
+    let need_clear = boot_info.source != boot_proto::BootSource::NativeUefi;
+    console::paint_early_boot_splash(
+        &boot_info.framebuffer,
+        boot_info.phys_direct_map_limit,
+        need_clear,
+        35,
+    );
 
     arch::init_arch();
     kprintln!(

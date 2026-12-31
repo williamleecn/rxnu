@@ -2,7 +2,7 @@ use super::*;
 
 #[inline]
 fn capture_ring3_ctx_from_trap_frame(frame: &TrapFrame) -> SavedRing3Context {
-    let cur_gs = unsafe { rdmsr(0xC000_0102) };
+    let cur_gs = unsafe { get_swapped_user_gs_base() };
     let mut cur_fx = FxsaveArea::new_default();
     let mut cur_ymm = AvxYmmHiArea::ZERO;
     unsafe {
@@ -41,7 +41,7 @@ fn apply_sanitized_ring3_ctx_to_trap_frame(frame: &mut TrapFrame, raw_next: &Sav
     let next = raw_next.sanitized_for_ring3();
     switch_cr3(next.cr3_phys);
     unsafe {
-        wrmsr(0xC000_0102, next.user_gs_base);
+        set_swapped_user_gs_base(next.user_gs_base);
         hw_xrstor_simd(&next.fxsave, &next.ymm_hi);
     }
     frame.rax = next.rax;
@@ -73,7 +73,7 @@ pub(crate) extern "sysv64" fn dispatch_exception_or_irq(
     match vec_u8 {
         3 => {
             if (frame.cs & 3) == 3 {
-                let uexc_opt = *USER_EXCEPTION_HANDLER.lock();
+                let uexc_opt = load_user_exception_handler();
                 if let Some(uexc) = uexc_opt {
                     let cur_ctx = capture_ring3_ctx_from_trap_frame(frame);
                     match uexc(vec_u8, frame.error_code, frame.rip, &cur_ctx) {
@@ -85,7 +85,6 @@ pub(crate) extern "sysv64" fn dispatch_exception_or_irq(
                             };
                         }
                         UserExceptionAction::ExitSession(rc) => {
-                            stop_lapic_timer();
                             restore_kernel_cr3();
                             return IrqDispatchOutcome {
                                 rax_val: rc,
@@ -109,7 +108,7 @@ pub(crate) extern "sysv64" fn dispatch_exception_or_irq(
             let _ticks = record_lapic_timer_tick();
             lapic_eoi();
             if (frame.cs & 3) == 3 {
-                let hook_opt = *PREEMPT_TIMER_HANDLER.lock();
+                let hook_opt = load_preempt_timer_handler();
                 if let Some(hook) = hook_opt {
                     let cur_ctx = capture_ring3_ctx_from_trap_frame(frame);
                     match hook(&cur_ctx) {
@@ -118,7 +117,6 @@ pub(crate) extern "sysv64" fn dispatch_exception_or_irq(
                             apply_sanitized_ring3_ctx_to_trap_frame(frame, &next);
                         }
                         PreemptDecision::FinishSchedulerLoop(rc) => {
-                            stop_lapic_timer();
                             restore_kernel_cr3();
                             return IrqDispatchOutcome {
                                 rax_val: rc,
@@ -177,7 +175,7 @@ pub(crate) extern "sysv64" fn dispatch_exception_or_irq(
             unsafe {
                 asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
             }
-            let pf_hook = *PAGE_FAULT_HANDLER.lock();
+            let pf_hook = load_page_fault_handler();
             if let Some(handler) = pf_hook {
                 if handler(cr2, frame.error_code, active_cr3()) {
                     return IrqDispatchOutcome {
@@ -188,7 +186,7 @@ pub(crate) extern "sysv64" fn dispatch_exception_or_irq(
             }
             // User-mode unresolved `#PF` (`CS & 3 == 3`) -> deliver `SIGSEGV` / terminate process instead of kernel panic!
             if (frame.cs & 3) == 3 {
-                let uexc_opt = *USER_EXCEPTION_HANDLER.lock();
+                let uexc_opt = load_user_exception_handler();
                 if let Some(uexc) = uexc_opt {
                     let cur_ctx = capture_ring3_ctx_from_trap_frame(frame);
                     match uexc(14, frame.error_code, cr2, &cur_ctx) {
@@ -200,7 +198,6 @@ pub(crate) extern "sysv64" fn dispatch_exception_or_irq(
                             };
                         }
                         UserExceptionAction::ExitSession(rc) => {
-                            stop_lapic_timer();
                             restore_kernel_cr3();
                             return IrqDispatchOutcome {
                                 rax_val: rc,
@@ -224,7 +221,7 @@ pub(crate) extern "sysv64" fn dispatch_exception_or_irq(
         v => {
             // User-mode CPU faults (`#DE=0`, `#UD=6`, `#NM=7`, `#GP=13`, `#MF=16`, `#XM=19`) -> isolate to user process!
             if (frame.cs & 3) == 3 {
-                let uexc_opt = *USER_EXCEPTION_HANDLER.lock();
+                let uexc_opt = load_user_exception_handler();
                 if let Some(uexc) = uexc_opt {
                     let cur_ctx = capture_ring3_ctx_from_trap_frame(frame);
                     match uexc(v, frame.error_code, frame.rip, &cur_ctx) {
@@ -236,7 +233,6 @@ pub(crate) extern "sysv64" fn dispatch_exception_or_irq(
                             };
                         }
                         UserExceptionAction::ExitSession(rc) => {
-                            stop_lapic_timer();
                             restore_kernel_cr3();
                             return IrqDispatchOutcome {
                                 rax_val: rc,

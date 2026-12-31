@@ -6,7 +6,7 @@
 //! user-mode CPU exceptions (`#DE`/`#UD`/`#GP`/`#PF`/`#MF`/`#XM`), and BSD `RFLAGS.CF` error ABI.
 
 #[cfg(not(feature = "rkext-guest"))]
-use crate::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod consts;
 pub mod ring3_exec;
@@ -20,36 +20,83 @@ pub use ring3_types::*;
 pub type SyscallDispatchFn = fn(&SyscallFrame) -> SyscallAction;
 
 #[cfg(not(feature = "rkext-guest"))]
-static SYSCALL_HANDLER: IrqSpinLock<Option<SyscallDispatchFn>> = IrqSpinLock::new(None);
+static SYSCALL_HANDLER: AtomicUsize = AtomicUsize::new(0);
 #[cfg(not(feature = "rkext-guest"))]
-static PREEMPT_TIMER_HANDLER: IrqSpinLock<Option<PreemptTimerFn>> = IrqSpinLock::new(None);
+static PREEMPT_TIMER_HANDLER: AtomicUsize = AtomicUsize::new(0);
 #[cfg(not(feature = "rkext-guest"))]
-static PAGE_FAULT_HANDLER: IrqSpinLock<Option<PageFaultHandlerFn>> = IrqSpinLock::new(None);
+static PAGE_FAULT_HANDLER: AtomicUsize = AtomicUsize::new(0);
 #[cfg(not(feature = "rkext-guest"))]
-static USER_EXCEPTION_HANDLER: IrqSpinLock<Option<UserExceptionHandlerFn>> = IrqSpinLock::new(None);
+static USER_EXCEPTION_HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+#[inline]
+pub(crate) fn load_syscall_handler() -> Option<SyscallDispatchFn> {
+    let raw = SYSCALL_HANDLER.load(Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        Some(unsafe { core::mem::transmute::<usize, SyscallDispatchFn>(raw) })
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+#[inline]
+pub(crate) fn load_preempt_timer_handler() -> Option<PreemptTimerFn> {
+    let raw = PREEMPT_TIMER_HANDLER.load(Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        Some(unsafe { core::mem::transmute::<usize, PreemptTimerFn>(raw) })
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+#[inline]
+pub(crate) fn load_page_fault_handler() -> Option<PageFaultHandlerFn> {
+    let raw = PAGE_FAULT_HANDLER.load(Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        Some(unsafe { core::mem::transmute::<usize, PageFaultHandlerFn>(raw) })
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+#[inline]
+pub(crate) fn load_user_exception_handler() -> Option<UserExceptionHandlerFn> {
+    let raw = USER_EXCEPTION_HANDLER.load(Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        Some(unsafe { core::mem::transmute::<usize, UserExceptionHandlerFn>(raw) })
+    }
+}
 
 #[cfg(not(feature = "rkext-guest"))]
 pub fn register_syscall_handler(handler: SyscallDispatchFn) {
-    *SYSCALL_HANDLER.lock() = Some(handler);
+    SYSCALL_HANDLER.store(handler as usize, Ordering::Release);
 }
 
 #[cfg(not(feature = "rkext-guest"))]
 pub fn register_preempt_timer_handler(handler: Option<PreemptTimerFn>) {
-    *PREEMPT_TIMER_HANDLER.lock() = handler;
+    PREEMPT_TIMER_HANDLER.store(handler.map_or(0, |f| f as usize), Ordering::Release);
 }
 
 #[cfg(not(feature = "rkext-guest"))]
 pub fn register_page_fault_handler(handler: Option<PageFaultHandlerFn>) {
-    *PAGE_FAULT_HANDLER.lock() = handler;
+    PAGE_FAULT_HANDLER.store(handler.map_or(0, |f| f as usize), Ordering::Release);
 }
 
 #[cfg(not(feature = "rkext-guest"))]
 pub fn register_user_exception_handler(handler: Option<UserExceptionHandlerFn>) {
-    *USER_EXCEPTION_HANDLER.lock() = handler;
+    USER_EXCEPTION_HANDLER.store(handler.map_or(0, |f| f as usize), Ordering::Release);
 }
 
-/// Executes `sti; hlt; cli` (or `pause` on non-bare-metal) to yield the physical CPU until the next
-/// hardware interrupt (`LAPIC Timer 0x20`, `PCIe MSI 0x30..0x3F`, or `SMP IPI`) arrives!
+/// Executes `sti; nop; nop; hlt; cli` (or `pause` on non-bare-metal) to yield the physical CPU
+/// until the next hardware interrupt (`LAPIC Timer 0x20`, `PCIe MSI 0x30..0x3F`, or `SMP IPI`)
+/// arrives. Clearing the 1-instruction `sti` interrupt shadow with `nop; nop` before `hlt`
+/// avoids a QEMU HVF bug where `VMEXIT_HLT` with `STI_BLOCKING` + pending `IRR` latches the
+/// vector into `LAPIC.ISR` without injecting it, masking all lower/equal priority timers.
 #[inline]
 pub fn wait_for_interrupt_once() {
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
@@ -59,7 +106,7 @@ pub fn wait_for_interrupt_once() {
         if (rflags & (1 << 9)) != 0 {
             core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
         } else {
-            core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+            core::arch::asm!("sti", "nop", "nop", "hlt", "cli", options(nomem, nostack));
         }
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest"))))]
@@ -71,9 +118,10 @@ pub fn wait_for_interrupt_once() {
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
 mod hw {
     use super::{
-        is_safe_sysret_rip_rsp, AvxYmmHiArea, CpuSimdCapabilities, FxsaveArea, PreemptDecision,
-        SavedRing3Context, SyscallAction, SyscallFrame, UserExceptionAction, DEFAULT_SSE_MXCSR,
-        PAGE_FAULT_HANDLER, PREEMPT_TIMER_HANDLER, SYSCALL_HANDLER, USER_EXCEPTION_HANDLER,
+        is_safe_sysret_rip_rsp, load_page_fault_handler, load_preempt_timer_handler,
+        load_syscall_handler, load_user_exception_handler, AvxYmmHiArea, CpuSimdCapabilities,
+        FxsaveArea, PreemptDecision, SavedRing3Context, SyscallAction, SyscallFrame,
+        UserExceptionAction, DEFAULT_SSE_MXCSR,
     };
     use crate::apic::{
         handle_msi_interrupt, handle_smp_ipi_on_ap, handle_smp_work_steal_ipi, lapic_eoi,
@@ -171,7 +219,7 @@ mod hw {
         [FxsaveArea::new_default(); MAX_SMP_CPUS];
     static mut PER_CPU_ALIGNED_XSAVE_SCRATCH: [AlignedXsave64Scratch; MAX_SMP_CPUS] =
         [AlignedXsave64Scratch::ZERO; MAX_SMP_CPUS];
-    static XSAVE_AVX_ACTIVE: AtomicBool = AtomicBool::new(false);
+    pub(super) static XSAVE_AVX_ACTIVE: AtomicBool = AtomicBool::new(false);
     static mut PER_CPU_NEST_DEPTH: [usize; MAX_SMP_CPUS] = [0; MAX_SMP_CPUS];
     static mut PER_CPU_TSS: [Tss64; MAX_SMP_CPUS] = [Tss64::EMPTY; MAX_SMP_CPUS];
     static mut PER_CPU_GDT: [[u64; 8]; MAX_SMP_CPUS] = [BASE_GDT_TEMPLATE; MAX_SMP_CPUS];
