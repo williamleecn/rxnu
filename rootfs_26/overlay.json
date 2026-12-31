@@ -30,7 +30,8 @@
     "/usr/libexec/diagnosticd": "0755",
     "/System/Library/LaunchAgents/com.apple.secinitd.plist": "0644",
     "/System/Library/LaunchAgents/com.apple.containermanagerd.plist": "0644",
-    "/System/Library/LaunchAgents/com.apple.pbs.plist": "0644"
+    "/System/Library/LaunchAgents/com.apple.pbs.plist": "0644",
+    "/Library/Preferences/FeatureFlags/Domain/SwiftUI.plist": "0644"
   },
   "eager_prefixes": [
     "/private/",
@@ -158,6 +159,8 @@
       "/Library/Caches",
       "/Library/Caches/com.apple.iconservices.store",
       "/Library/Preferences",
+      "/Library/Preferences/FeatureFlags",
+      "/Library/Preferences/FeatureFlags/Domain",
       "/System",
       "/System/Installation",
       "/System/Installation/CDIS",
