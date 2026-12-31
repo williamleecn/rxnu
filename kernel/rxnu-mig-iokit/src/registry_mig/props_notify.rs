@@ -74,6 +74,7 @@ impl IokitMigServer {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 let mut is_ool_2870 = false;
                 let mut ool_desc_opt = None;
+                let mut wake_port_name = PortName::NULL;
                 if req_hdr.is_complex() {
                     let dcnt = r.read_u32()?;
                     let mut pos = MachMsgHeaderWire::SIZE + 4;
@@ -88,6 +89,11 @@ impl IokitMigServer {
                                 Some(MachOolDescriptor64Wire::decode(&body[pos..pos + 16])?);
                             pos += 16;
                         } else {
+                            if dtype == 0 && wake_port_name == PortName::NULL {
+                                if let Ok(pd) = MachPortDescriptorWire::decode(&body[pos..pos + 12]) {
+                                    wake_port_name = pd.name;
+                                }
+                            }
                             pos += 12;
                         }
                     }
@@ -101,9 +107,14 @@ impl IokitMigServer {
                         return Err(KernReturn::IoBadArgument);
                     }
                     let raw = r.read_bytes(blen)?;
+                    r.align4();
                     decode_auto(raw).ok()
                 } else if is_ool_2870 {
                     if let Some(ool) = ool_desc_opt {
+                        // Skip inline `matchingCnt: u32` if present before `referenceCnt`.
+                        if r.remaining() >= 4 {
+                            let _ool_cnt = r.read_u32()?;
+                        }
                         let raw = task
                             .vm
                             .lock()
@@ -116,14 +127,56 @@ impl IokitMigServer {
                     let s = read_mig_cstring(&mut r, 4096)?;
                     decode_auto(s.as_bytes()).ok()
                 };
-                let iter = if notif_type.contains("Terminate") {
-                    RegistryIterator::new(Vec::new())
+
+                // Parse trailing `io_async_ref64_t` (`referenceCnt: u32` + `reference[..referenceCnt]`).
+                let mut reference64 = [0u64; 8];
+                if r.remaining() >= 4 {
+                    if let Ok(ref_cnt_raw) = r.read_u32() {
+                        let ref_cnt = (ref_cnt_raw as usize).min(8);
+                        for slot in reference64.iter_mut().take(ref_cnt) {
+                            if r.remaining() >= 8 {
+                                if let Ok(v) = r.read_u64() {
+                                    *slot = v;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let initial_matches = if notif_type.contains("Terminate") {
+                    Vec::new()
                 } else if let Some(ref dict) = dict_opt {
-                    self.registry.find_matching_services(dict)
+                    let existing = self.registry.find_matching_services(dict);
+                    let mut items = Vec::new();
+                    while let Some(e) = existing.next() {
+                        items.push(e);
+                    }
+                    items
                 } else {
-                    RegistryIterator::new(Vec::new())
+                    Vec::new()
                 };
-                let pn = task.ipc.lock().insert_send_right(iter.into_iterator_port())?;
+                let iter = RegistryIterator::new_notification(initial_matches);
+                let iter_port = Arc::clone(&iter).into_iterator_port();
+                let pn = task
+                    .ipc
+                    .lock()
+                    .insert_send_right(Arc::clone(&iter_port))?;
+                if wake_port_name != PortName::NULL {
+                    if let (Ok(wake_port), Some(dict)) = (
+                        task.ipc.lock().lookup_receive_or_send(wake_port_name),
+                        dict_opt,
+                    ) {
+                        self.registry.register_matching_notification(
+                            &notif_type,
+                            dict,
+                            wake_port,
+                            iter_port,
+                            pn,
+                            reference64,
+                            iter,
+                        );
+                    }
+                }
                 let trail = if req_hdr.msgh_id == 2870 {
                     Some(KernReturn::Success)
                 } else {

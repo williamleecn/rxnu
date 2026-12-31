@@ -8,12 +8,32 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use rxnu_hal::sync::IrqSpinLock;
+use rxnu_mach::kmsg::{InFlightPortRight, QueuedKmsg, TranslatedKmsgExt};
+use rxnu_mach::wire::{
+    mach_msgh_bits, K_OS_NOTIFICATION_MESSAGE_ID, MACH_MSG_TYPE_MOVE_SEND,
+};
+use rxnu_mach::{AuditToken, IpcPort, MachMessage, PortName};
 use rxnu_osserialize::{OsValue, PropMap};
 
 use super::{
-    iopm_root_domain, matching, IoPlatformExpertService, IoPmRootDomainService,
+    iopm_root_domain, matching, wake_mach_port, IoPlatformExpertService, IoPmRootDomainService,
     IoResourcesService, RegistryEntry, RegistryIterator, ServiceInstance,
 };
+
+const K_IO_SERVICE_PUBLISH_NOTIFICATION_TYPE: u32 = 100;
+const K_IO_SERVICE_MATCHED_NOTIFICATION_TYPE: u32 = 101;
+const K_IO_SERVICE_TERMINATED_NOTIFICATION_TYPE: u32 = 102;
+
+struct MatchingNotificationSub {
+    is_terminate: bool,
+    msg_type: u32,
+    matching_dict: OsValue,
+    wake_port: Arc<IpcPort>,
+    iter_port: Arc<IpcPort>,
+    iter_port_name: PortName,
+    reference64: [u64; 8],
+    iter: Arc<RegistryIterator>,
+}
 
 pub struct IoRegistry {
     root: Arc<RegistryEntry>,
@@ -23,6 +43,7 @@ pub struct IoRegistry {
     platform_expert_entry: Arc<RegistryEntry>,
     pm_root_domain_svc: Arc<IoPmRootDomainService>,
     pm_root_domain_entry: Arc<RegistryEntry>,
+    matching_subs: IrqSpinLock<Vec<MatchingNotificationSub>>,
 }
 
 impl IoRegistry {
@@ -78,6 +99,7 @@ impl IoRegistry {
             platform_expert_entry,
             pm_root_domain_svc,
             pm_root_domain_entry,
+            matching_subs: IrqSpinLock::new(Vec::new()),
         }
     }
 
@@ -141,6 +163,104 @@ impl IoRegistry {
         let mut matches = Vec::new();
         matching::collect_matches_dfs(&self.root, matching_dict, &mut matches);
         RegistryIterator::new(matches)
+    }
+
+    /// Registers a live `IOServiceAddMatchingNotification` subscription (`MIG 2868/2870/2884`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_matching_notification(
+        &self,
+        notif_type: &str,
+        matching_dict: OsValue,
+        wake_port: Arc<IpcPort>,
+        iter_port: Arc<IpcPort>,
+        iter_port_name: PortName,
+        reference64: [u64; 8],
+        iter: Arc<RegistryIterator>,
+    ) {
+        let is_terminate = notif_type.contains("Terminate");
+        let msg_type = if is_terminate {
+            K_IO_SERVICE_TERMINATED_NOTIFICATION_TYPE
+        } else if notif_type.contains("Publish") {
+            K_IO_SERVICE_PUBLISH_NOTIFICATION_TYPE
+        } else {
+            K_IO_SERVICE_MATCHED_NOTIFICATION_TYPE
+        };
+        let mut subs = self.matching_subs.lock();
+        subs.retain(|s| s.wake_port.is_active());
+        if subs.len() >= 256 {
+            subs.remove(0);
+        }
+        subs.push(MatchingNotificationSub {
+            is_terminate,
+            msg_type,
+            matching_dict,
+            wake_port,
+            iter_port,
+            iter_port_name,
+            reference64,
+            iter,
+        });
+    }
+
+    fn dispatch_matching_notifications(&self, entry: &Arc<RegistryEntry>, is_terminate: bool) {
+        let mut to_ping: Vec<(Arc<IpcPort>, Arc<IpcPort>, PortName, u32, [u64; 8])> = Vec::new();
+        {
+            let mut subs = self.matching_subs.lock();
+            subs.retain(|s| s.wake_port.is_active());
+            for sub in subs.iter() {
+                if sub.is_terminate != is_terminate {
+                    continue;
+                }
+                if !matching::entry_matches_dict(entry, &sub.matching_dict) {
+                    continue;
+                }
+                if sub.iter.push_live(Arc::clone(entry)) {
+                    to_ping.push((
+                        Arc::clone(&sub.wake_port),
+                        Arc::clone(&sub.iter_port),
+                        sub.iter_port_name,
+                        sub.msg_type,
+                        sub.reference64,
+                    ));
+                }
+            }
+        }
+        for (wake_port, iter_port, iter_port_name, msg_type, reference64) in to_ping {
+            // XNU `OSNotificationHeader64`: size(4) + type(4) + reference[8](64) = 72 bytes.
+            let mut payload = Vec::with_capacity(72);
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&msg_type.to_le_bytes());
+            for r in &reference64 {
+                payload.extend_from_slice(&r.to_le_bytes());
+            }
+            let reply_right = InFlightPortRight::new_make_send(iter_port);
+            let _ = wake_port.enqueue_kmsg(QueuedKmsg {
+                msg: MachMessage {
+                    msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND),
+                    msgh_id: K_OS_NOTIFICATION_MESSAGE_ID,
+                    remote_port: PortName::NULL,
+                    local_port: iter_port_name,
+                    payload,
+                },
+                ext: Some(TranslatedKmsgExt {
+                    dest_hold: None,
+                    reply_right: Some(reply_right),
+                    sender_audit: AuditToken::KERNEL,
+                    complex_descriptors: None,
+                }),
+            });
+            wake_mach_port(&wake_port);
+        }
+    }
+
+    /// Delivers live `IOServiceMatched` / `IOServicePublish` notifications for a newly published entry.
+    pub fn notify_service_matched(&self, entry: &Arc<RegistryEntry>) {
+        self.dispatch_matching_notifications(entry, false);
+    }
+
+    /// Delivers live `IOServiceTerminate` notifications for a departing entry.
+    pub fn notify_service_terminated(&self, entry: &Arc<RegistryEntry>) {
+        self.dispatch_matching_notifications(entry, true);
     }
 }
 

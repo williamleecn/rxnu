@@ -385,7 +385,11 @@ impl XnuSyscallRouter {
                         Ok(0)
                     }
                     F_FULLFSYNC | F_BARRIERFSYNC => {
-                        proc.fds.lock().fsync_fd(fd)?;
+                        let disk_opt = proc.fds.lock().fsync_target(fd)?;
+                        match disk_opt {
+                            Some(disk) => disk.flush_backing()?,
+                            None => proc.vfs.flush_mounted_volumes()?,
+                        }
                         Ok(0)
                     }
                     _ => super::fs_stat_attr_fcntl::handle_extended_fcntl_cmd(proc, fd, cmd, arg),

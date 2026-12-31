@@ -286,12 +286,56 @@ fn prod_dirhelper_mkdir_hook(uid: u32, subdir: &str) {
     }
 }
 
+fn prod_di2_connect_hook(
+    req: rio_kit::DiskImages2ConnectRequest,
+) -> Result<rio_kit::DiskImages2AttachResult, rxnu_mach::KernReturn> {
+    let ctx_opt = PROD_TAHOE_HOOK_CTX.lock().clone();
+    let Some((_reg, vfs)) = ctx_opt else {
+        return Err(rxnu_mach::KernReturn::Failure);
+    };
+    rxnu_bsd::vfs::diskimages2_bridge::connect_diskimages2_device(&vfs, req)
+}
+
+fn prod_di2_probe_hook(
+    reg: &Arc<rio_kit::IoRegistry>,
+    dev_entry: &Arc<rio_kit::RegistryEntry>,
+    unit: u32,
+    session: &Arc<rio_kit::DiskImages2Session>,
+) -> Result<(), rxnu_mach::KernReturn> {
+    let ctx_opt = PROD_TAHOE_HOOK_CTX.lock().clone();
+    let Some((_r, vfs)) = ctx_opt else {
+        return Err(rxnu_mach::KernReturn::Failure);
+    };
+    rxnu_bsd::vfs::diskimages2_bridge::probe_diskimages2_partitions(
+        &vfs, reg, dev_entry, unit, session,
+    )
+}
+
+fn prod_di2_close_hook(
+    reg: &Arc<rio_kit::IoRegistry>,
+    dev_entry: &Arc<rio_kit::RegistryEntry>,
+    unit: u32,
+) {
+    let ctx_opt = PROD_TAHOE_HOOK_CTX.lock().clone();
+    let Some((_r, vfs)) = ctx_opt else {
+        return;
+    };
+    rxnu_bsd::vfs::diskimages2_bridge::close_diskimages2_device(&vfs, reg, dev_entry, unit);
+}
+
 pub(crate) fn register_tahoe_hdix_and_dirhelper_hooks(
     registry: &Arc<rio_kit::IoRegistry>,
     vfs: &Arc<RamFs>,
 ) {
     *PROD_TAHOE_HOOK_CTX.lock() = Some((Arc::clone(registry), Arc::clone(vfs)));
+    rio_kit::register_mach_port_wake_hook(rxnu_bsd::sched::ap_preempt::wake_hid_mach_port);
     let _ = rio_kit::publish_io_hdix_controller(registry);
     rio_kit::register_hdix_attach_hook(prod_hdix_attach_hook);
+    let _ = rio_kit::publish_apple_disk_images_controller(registry);
+    rio_kit::register_diskimages2_hooks(rio_kit::DiskImages2Hooks {
+        on_connect: prod_di2_connect_hook,
+        on_probe: prod_di2_probe_hook,
+        on_close: prod_di2_close_hook,
+    });
     rxnu_mig_iokit::IokitMigServer::register_dirhelper_mkdir_hook(prod_dirhelper_mkdir_hook);
 }

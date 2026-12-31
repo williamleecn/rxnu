@@ -54,7 +54,7 @@ fn entry_matches_dict_props(props: &PropMap, sub: &[(String, OsValue)]) -> bool 
         .all(|(sk, sv)| props.get(sk).is_some_and(|pv| os_value_matches(pv, sv)))
 }
 
-fn entry_matches_dict(node: &RegistryEntry, matching: &OsValue) -> bool {
+pub(crate) fn entry_matches_dict(node: &RegistryEntry, matching: &OsValue) -> bool {
     let OsValue::Dict(criteria) = matching else {
         return false;
     };

@@ -23,7 +23,7 @@ const APFS_DEFAULT_IOSIZE: u32 = 1_048_576;
 static NEXT_APFS_MOUNT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
-pub(super) fn alloc_apfs_mount_seq() -> u64 {
+pub(in crate::vfs) fn alloc_apfs_mount_seq() -> u64 {
     NEXT_APFS_MOUNT_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -144,6 +144,14 @@ impl RamFs {
             return true;
         }
         drop(dyn_g);
+        let hfs_dyn = self.hfs_dynamic_mounts.lock();
+        if hfs_dyn
+            .iter()
+            .any(|(_, m)| m.bsd_dev == exact || m.bsd_dev.starts_with(&slice_pfx))
+        {
+            return true;
+        }
+        drop(hfs_dyn);
         let data_dev = self.apfs_data_rw.lock().as_ref().map(|m| m.bsd_dev.clone());
         if let Some(d) = data_dev {
             if d == exact || d.starts_with(&slice_pfx) {
@@ -273,6 +281,9 @@ impl RamFs {
             Self::ensure_parent_dirs_pub(&mut g, &mount_key);
             g.insert(mount_key.clone(), VfsEntry::Directory(mount_key.clone()));
         }
+        // Clear any pre-mount stub directory permission override (e.g. `diskarbitrationd`'s
+        // `mkdir("/Volumes/<vol>", 0o111)`) so the mounted volume root exposes authentic `0o755`.
+        self.dir_mode_overrides.write().remove(&mount_key);
 
         let mut imported = 0usize;
         for item in catalog {

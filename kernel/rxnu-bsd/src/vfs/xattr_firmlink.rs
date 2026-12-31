@@ -268,6 +268,11 @@ impl RamFs {
                 };
             }
         }
+        if self.has_dynamic_hfs_mounts() {
+            if let Some(res) = self.get_dynamic_hfs_xattr(&folded, attr_name) {
+                return res;
+            }
+        }
         if let Some(res) = self.get_apfs_data_xattr(&folded, attr_name, options) {
             return res;
         }
@@ -349,26 +354,30 @@ impl RamFs {
         let _ = self.stat_path_ex(&folded, false)?;
 
         let mut names = BTreeSet::new();
-        self.list_apfs_data_xattrs(&folded, show_comp, &mut names);
-        if let Some(hfs) = self.mounted_hfsplus_root() {
-            if let Ok(hfs_list) = hfs.list_xattrs(&folded, false) {
-                for n in hfs_list {
-                    if n != DECMPFS_XATTR_NAME || show_comp {
-                        names.insert(n);
+        let handled_dyn_hfs = self.has_dynamic_hfs_mounts()
+            && self.list_dynamic_hfs_xattrs(&folded, show_comp, &mut names);
+        if !handled_dyn_hfs {
+            self.list_apfs_data_xattrs(&folded, show_comp, &mut names);
+            if let Some(hfs) = self.mounted_hfsplus_root() {
+                if let Ok(hfs_list) = hfs.list_xattrs(&folded, false) {
+                    for n in hfs_list {
+                        if n != DECMPFS_XATTR_NAME || show_comp {
+                            names.insert(n);
+                        }
                     }
                 }
-            }
-        } else if let Some(apfs) = self.mounted_apfs_root() {
-            let mut vg = apfs.vol.lock();
-            let is_comp = vg
-                .lookup_path(&folded, false)
-                .map_or(false, |(_, i)| (i.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0);
-            if let Ok(apfs_list) = vg.list_xattrs_nofollow(&folded) {
-                for n in apfs_list {
-                    let hide_rsrc =
-                        is_comp && n == rxnu_apfs::APFS_RSRC_FORK_XATTR_NAME && !show_comp;
-                    if (n != DECMPFS_XATTR_NAME || show_comp) && !hide_rsrc {
-                        names.insert(n);
+            } else if let Some(apfs) = self.mounted_apfs_root() {
+                let mut vg = apfs.vol.lock();
+                let is_comp = vg
+                    .lookup_path(&folded, false)
+                    .map_or(false, |(_, i)| (i.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0);
+                if let Ok(apfs_list) = vg.list_xattrs_nofollow(&folded) {
+                    for n in apfs_list {
+                        let hide_rsrc =
+                            is_comp && n == rxnu_apfs::APFS_RSRC_FORK_XATTR_NAME && !show_comp;
+                        if (n != DECMPFS_XATTR_NAME || show_comp) && !hide_rsrc {
+                            names.insert(n);
+                        }
                     }
                 }
             }

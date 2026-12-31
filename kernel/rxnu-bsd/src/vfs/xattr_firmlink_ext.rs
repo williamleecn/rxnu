@@ -211,6 +211,7 @@ impl RamFs {
         }
 
         self.append_dynamic_apfs_statfs_entries(&mut list);
+        self.append_dynamic_hfs_statfs_entries(&mut list);
         list
     }
 
@@ -237,7 +238,8 @@ impl RamFs {
     }
 
     pub fn fast_fsid0_for_path_ex(&self, raw_path: &str, follow_leaf: bool) -> i32 {
-        let has_dyn = !self.apfs_dynamic_mounts.lock().is_empty();
+        let has_dyn =
+            !self.apfs_dynamic_mounts.lock().is_empty() || self.has_dynamic_hfs_mounts();
         let resolved = if has_dyn {
             self.resolve_symlink_target_path(raw_path, follow_leaf)
         } else {
@@ -246,6 +248,9 @@ impl RamFs {
         };
         if resolved == "/dev" || resolved.starts_with("/dev/") {
             return 0x0200_0001;
+        }
+        if let Some(st) = self.match_dynamic_hfs_statfs_folded(&resolved) {
+            return st.fsid0;
         }
         if let Some(st) = self.match_dynamic_apfs_statfs_folded(&resolved) {
             return st.fsid0;
@@ -270,13 +275,17 @@ impl RamFs {
     }
 
     pub fn statfs_for_path(&self, raw_path: &str) -> VfsMountStatEntry {
-        let has_dyn = !self.apfs_dynamic_mounts.lock().is_empty();
+        let has_dyn =
+            !self.apfs_dynamic_mounts.lock().is_empty() || self.has_dynamic_hfs_mounts();
         let resolved = if has_dyn {
             self.resolve_symlink_target_path(raw_path, true)
         } else {
             let norm = normalize_vfs_path(raw_path).unwrap_or_else(|_| String::from(raw_path));
             Self::fold_root_alias_fast(&self.fold_firmlink_path(&norm))
         };
+        if let Some(st) = self.match_dynamic_hfs_statfs_folded(&resolved) {
+            return st;
+        }
         if let Some(st) = self.match_dynamic_apfs_statfs_folded(&resolved) {
             return st;
         }

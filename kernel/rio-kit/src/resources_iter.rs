@@ -108,11 +108,27 @@ struct RegistryIteratorState {
     recursive: bool,
     stack: Vec<(Vec<Arc<RegistryEntry>>, usize)>,
     last_yielded: Option<Arc<RegistryEntry>>,
+    is_notification: bool,
+    armed: bool,
 }
 
 impl RegistryIterator {
     pub fn new(items: Vec<Arc<RegistryEntry>>) -> Arc<Self> {
         Self::new_tree(items, false)
+    }
+
+    pub fn new_notification(items: Vec<Arc<RegistryEntry>>) -> Arc<Self> {
+        let initial = items.clone();
+        Arc::new(Self {
+            state: IrqSpinLock::new(RegistryIteratorState {
+                initial_items: initial,
+                recursive: false,
+                stack: alloc::vec![(items, 0)],
+                last_yielded: None,
+                is_notification: true,
+                armed: false,
+            }),
+        })
     }
 
     pub fn new_tree(items: Vec<Arc<RegistryEntry>>, recursive: bool) -> Arc<Self> {
@@ -123,8 +139,28 @@ impl RegistryIterator {
                 recursive,
                 stack: alloc::vec![(items, 0)],
                 last_yielded: None,
+                is_notification: false,
+                armed: false,
             }),
         })
+    }
+
+    /// Appends a live matched/terminated `RegistryEntry` to a notification iterator.
+    /// Returns `true` if the iterator was armed and empty (so caller must deliver a Mach ping).
+    pub fn push_live(&self, entry: Arc<RegistryEntry>) -> bool {
+        let mut st = self.state.lock();
+        if st.stack.is_empty() {
+            st.stack.push((Vec::new(), 0));
+        }
+        let top = &mut st.stack[0];
+        let had_unread = top.1 < top.0.len();
+        top.0.push(entry);
+        if st.is_notification && st.armed && !had_unread {
+            st.armed = false;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn next(&self) -> Option<Arc<RegistryEntry>> {
@@ -150,6 +186,9 @@ impl RegistryIterator {
             if st.recursive && st.stack.len() > 1 {
                 st.stack.pop();
             } else {
+                if st.is_notification {
+                    st.armed = true;
+                }
                 return None;
             }
         }

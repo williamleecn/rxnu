@@ -11,6 +11,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use rxnu_hal::sync::IrqSpinLock;
 
+const QTN_SYSCALL_GETINFO_PATH: i32 = 0x50;
+const QTN_SYSCALL_SETINFO_PATH: i32 = 0x51;
+const QTN_SYSCALL_GETINFO_FD: i32 = 0x52;
+const QTN_SYSCALL_SETINFO_FD: i32 = 0x53;
+const QTN_SYSCALL_GETINFO_MNT: i32 = 0x58;
 const QTN_SYSCALL_RESPONSIBILITY_GET: i32 = 0xb4;
 const QTN_SYSCALL_RESPONSIBILITY_SET: i32 = 0xb5;
 const QTN_SYSCALL_RESPONSIBILITY_GET3: i32 = 0xb6;
@@ -161,6 +166,37 @@ pub(crate) fn evaluate_quarantine_mac_syscall(
         return Ok(0);
     }
     match call {
+        QTN_SYSCALL_GETINFO_FD => {
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr, 24)
+                .map_err(Errno::from_kern_return)?;
+            let fd = i64::from_le_bytes(raw[0..8].try_into().unwrap()) as i32;
+            let _ = proc.fds.lock().get_fd_path(fd)?;
+            Err(Errno::Enoattr)
+        }
+        QTN_SYSCALL_GETINFO_PATH | QTN_SYSCALL_GETINFO_MNT => {
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr, 24)
+                .map_err(Errno::from_kern_return)?;
+            let path_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+            if path_ptr < 0x1000 {
+                return Err(Errno::Efault);
+            }
+            let _ = proc
+                .task
+                .vm
+                .lock()
+                .read_user_cstring(path_ptr, 1024)
+                .map_err(Errno::from_kern_return)?;
+            Err(Errno::Enoattr)
+        }
+        QTN_SYSCALL_SETINFO_PATH | QTN_SYSCALL_SETINFO_FD => Ok(0),
         QTN_SYSCALL_RESPONSIBILITY_SET => {
             let raw = proc
                 .task

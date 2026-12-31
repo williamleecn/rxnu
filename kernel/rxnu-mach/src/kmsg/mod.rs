@@ -77,6 +77,17 @@ impl InFlightPortRight {
         }
     }
 
+    /// Creates a new in-flight `Send` right while incrementing the underlying port's sender count
+    /// (`iokit_port_make_send_for_object` / `MACH_MSG_TYPE_MAKE_SEND`).
+    pub fn new_make_send(port: Arc<IpcPort>) -> Self {
+        port.inc_senders();
+        Self {
+            port,
+            kind: InFlightRightKind::Send,
+            consumed: false,
+        }
+    }
+
     pub fn consume(mut self) -> (Arc<IpcPort>, InFlightRightKind) {
         self.consumed = true;
         (Arc::clone(&self.port), self.kind)

@@ -85,7 +85,11 @@ pub fn handle_sys_sync_p72(proc: &BsdProcess) -> BsdResult<i64> {
 pub fn handle_sys_fdatasync_p72(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
     let fd = frame.arg0_rdi as i32;
     validate_open_fd(proc, fd)?;
-    proc.fds.lock().fsync_fd(fd)?;
+    let disk_opt = proc.fds.lock().fsync_target(fd)?;
+    match disk_opt {
+        Some(disk) => disk.flush_backing()?,
+        None => proc.vfs.flush_mounted_volumes()?,
+    }
     Ok(0)
 }
 

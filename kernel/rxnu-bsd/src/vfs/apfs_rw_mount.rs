@@ -16,7 +16,7 @@ mod apfs_rw_dynamic;
 mod apfs_rw_mount_ops;
 
 pub use apfs_rw_dynamic::ApfsVolumeStatSnapshot;
-use apfs_rw_dynamic::alloc_apfs_mount_seq;
+pub(super) use apfs_rw_dynamic::{alloc_apfs_mount_seq, normalize_apfs_fspec_device};
 
 use super::xattr_firmlink::{DATA_VOLUME_MOUNT_POINT, MACOS_FIRMLINK_PREFIXES};
 use super::*;
@@ -79,6 +79,9 @@ impl MountedRwApfsDataVolume {
     }
 
     pub(super) fn flush_backend(&self) -> BsdResult<()> {
+        if self.is_read_only() {
+            return Ok(());
+        }
         match &self.backend {
             RwApfsBackend::Legacy { dev, .. } => {
                 if let Some(ref d) = dev {
@@ -86,7 +89,9 @@ impl MountedRwApfsDataVolume {
                 }
             }
             RwApfsBackend::Native(vol) => {
-                vol.lock().flush().map_err(map_apfs_err)?;
+                if let Some(guard) = vol.try_lock() {
+                    guard.flush().map_err(map_apfs_err)?;
+                }
             }
         }
         Ok(())

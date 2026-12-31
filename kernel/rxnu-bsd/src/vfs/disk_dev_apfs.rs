@@ -42,7 +42,7 @@ impl ServiceInstance for IoStorageClassService {
     }
 }
 
-fn new_storage_class_entry(
+pub(in crate::vfs) fn new_storage_class_entry(
     node_name: &str,
     class_name: &'static str,
     supers: &'static [&'static str],
@@ -60,7 +60,7 @@ fn new_storage_class_entry(
     entry
 }
 
-fn new_apfs_container_entry(
+pub(in crate::vfs) fn new_apfs_container_entry(
     svc: Arc<AppleApfsContainerService>,
     props: PropMap,
 ) -> Arc<RegistryEntry> {

@@ -281,9 +281,12 @@ impl RamFs {
                 }
             }
         } else if let Some(ref apfs) = apfs_opt {
+            let shadowed_by_dyn_hfs = self.has_dynamic_hfs_mounts()
+                && self.match_dynamic_hfs_mount(path).is_some();
             let shadowed_by_data = apfs_data_opt.is_some()
                 && super::apfs_data_lazy::data_volume_rel_path(path).is_some();
-            if !shadowed_by_data
+            if !shadowed_by_dyn_hfs
+                && !shadowed_by_data
                 && is_immutable_canonical_path_shape(path)
                 && !self.is_whiteout_unlocked(path)
                 && !self.has_ramfs_overlay_or_symlink_prefix_unlocked(path)
@@ -332,7 +335,9 @@ impl RamFs {
             let symlink_target = if ram_found {
                 ram_sym
             } else if !cand.starts_with("/dev/") && !self.is_whiteout_unlocked(&cand) {
-                if let Some(ref hfs) = hfs_opt {
+                if self.has_dynamic_hfs_mounts() && self.match_dynamic_hfs_mount(&cand).is_some() {
+                    self.readlink_dynamic_hfs_component(&cand)
+                } else if let Some(ref hfs) = hfs_opt {
                     hfs.readlink(&cand).ok()
                 } else {
                     apfs_data_opt

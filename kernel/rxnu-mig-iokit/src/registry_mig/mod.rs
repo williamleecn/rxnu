@@ -274,7 +274,12 @@ impl IokitMigServer {
             // `2831`: `io_service_get_busy_state`
             2831 => Ok(encode_mig_u32_reply(req_hdr, 0)),
             // `2832` / `2890`: `io_service_wait_quiet`
-            2832 | 2890 => Ok(encode_mig_error_reply(req_hdr, KernReturn::Success)),
+            2832 | 2890 => {
+                if let Ok(entry) = lookup_registry_entry(task, req_hdr.msgh_remote_port) {
+                    let _ = entry.wait_quiet(task.pid);
+                }
+                Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
+            }
 
             // `2833`: `io_registry_entry_create_iterator(entry, plane, options)`
             2833 => (|| {

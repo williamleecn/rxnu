@@ -13,12 +13,14 @@ pub(super) fn try_handle_special_device_ioctl(
     cmd: u64,
     arg_uptr: u64,
 ) -> Option<BsdResult<i64>> {
-    if let Some(disk_dev) = proc.fds.lock().get_disk_device(fd) {
+    let disk_dev_opt = proc.fds.lock().get_disk_device(fd);
+    if let Some(disk_dev) = disk_dev_opt {
         if (cmd & 0xFF00) == 0x6400 {
             return Some(disk_dev.handle_ioctl(proc, cmd, arg_uptr));
         }
     }
-    if proc.fds.lock().get_oslog_kind(fd).is_some()
+    let is_oslog = proc.fds.lock().get_oslog_kind(fd).is_some();
+    if is_oslog
         && matches!(
             cmd,
             crate::vfs::oslog_consts::LOGBUFFERMAP_DARWIN
@@ -28,7 +30,8 @@ pub(super) fn try_handle_special_device_ioctl(
     {
         return Some(proc.vfs.oslog.handle_ioctl(proc, cmd, arg_uptr));
     }
-    if proc.fds.lock().is_vsock_dev_fd(fd) {
+    let is_vsock = proc.fds.lock().is_vsock_dev_fd(fd);
+    if is_vsock {
         return Some(proc.vfs.vsock.ioctl_dev_vsock(cmd, arg_uptr, proc));
     }
     if proc.fds.lock().is_vconsole_dev_fd(fd)

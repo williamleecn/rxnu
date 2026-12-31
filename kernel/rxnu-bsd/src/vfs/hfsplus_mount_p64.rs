@@ -11,6 +11,14 @@ impl RamFs {
         if norm_path.starts_with("/dev/") || self.is_whiteout_unlocked(norm_path) {
             return None;
         }
+        if self.has_dynamic_hfs_mounts() {
+            if let Some(entry) = self.lookup_dynamic_hfs(norm_path) {
+                return Some(entry);
+            }
+            if self.match_dynamic_hfs_mount(norm_path).is_some() {
+                return None;
+            }
+        }
         let Some(hfs) = self.hfs_root.read().clone() else {
             return self.lookup_apfs_root_fallback(norm_path);
         };
@@ -64,6 +72,14 @@ impl RamFs {
         if norm_path.starts_with("/dev/") || self.is_whiteout_unlocked(norm_path) {
             return None;
         }
+        if self.has_dynamic_hfs_mounts() {
+            if let Some(st) = self.stat_dynamic_hfs(norm_path) {
+                return Some(st);
+            }
+            if self.match_dynamic_hfs_mount(norm_path).is_some() {
+                return None;
+            }
+        }
         let Some(hfs) = self.hfs_root.read().clone() else {
             return self.stat_apfs_root_fallback(norm_path);
         };
@@ -112,6 +128,9 @@ impl RamFs {
         seen: &mut BTreeMap<String, (u8, u64)>,
     ) {
         if norm_dir == "/dev" || norm_dir.starts_with("/dev/") {
+            return;
+        }
+        if self.has_dynamic_hfs_mounts() && self.merge_dynamic_hfs_readdir(norm_dir, seen) {
             return;
         }
         let Some(hfs) = self.hfs_root.read().clone() else {

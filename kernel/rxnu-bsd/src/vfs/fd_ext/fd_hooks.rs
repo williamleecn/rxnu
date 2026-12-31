@@ -353,13 +353,25 @@ impl FdTable {
         Ok(((info.mode & 0o170000) == 0o040000, info.size))
     }
 
+    /// Validates `fd` and extracts its backing `VirtualDiskDevice` (if any) so callers can
+    /// release `proc.fds.lock()` before running potentially blocking storage flush I/O.
+    pub fn fsync_target(
+        &self,
+        fd: i32,
+    ) -> BsdResult<Option<Arc<crate::vfs::disk_dev::VirtualDiskDevice>>> {
+        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
+        match &entry.file.entry {
+            VfsEntry::DiskDevice(disk) => Ok(Some(Arc::clone(disk))),
+            _ => Ok(None),
+        }
+    }
+
     /// Flushes a specific file descriptor (`DiskDevice::flush_backing` for raw/block storage nodes,
     /// or `flush_mounted_volumes` for mounted filesystem descriptors).
     pub fn fsync_fd(&self, fd: i32) -> BsdResult<()> {
-        let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
-        match &entry.file.entry {
-            VfsEntry::DiskDevice(disk) => disk.flush_backing(),
-            _ => self.vfs.flush_mounted_volumes(),
+        match self.fsync_target(fd)? {
+            Some(disk) => disk.flush_backing(),
+            None => self.vfs.flush_mounted_volumes(),
         }
     }
 }

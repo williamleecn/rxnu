@@ -151,7 +151,7 @@ impl RamFs {
             .retain(|k, _| !k.starts_with(&prefix));
         self.dir_mode_overrides
             .write()
-            .retain(|k, _| !k.starts_with(&prefix));
+            .retain(|k, _| k != &mount_key && !k.starts_with(&prefix));
         {
             let mut wo = self.hfs_whiteouts.write();
             wo.retain(|k| !k.starts_with(&prefix));

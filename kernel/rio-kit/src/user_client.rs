@@ -252,6 +252,12 @@ pub trait UserClient: Send + Sync + 'static {
         None
     }
 
+    /// Optional hook receiving the owning user `MachTaskContext` when opened via `IOServiceOpen`.
+    fn bind_owner_task(&self, _task: Arc<rxnu_mach::vm::MachTaskContext>) {}
+
+    /// Optional hook invoked when closed via `IOServiceClose` (MIG `2816`).
+    fn on_client_close(&self) {}
+
     /// Fast-path Mach Trap `#100` (`iokit_user_client_trap`, up to 6 `u64` args).
     #[allow(clippy::too_many_arguments)]
     fn call_trap(

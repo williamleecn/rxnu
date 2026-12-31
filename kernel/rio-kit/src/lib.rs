@@ -19,6 +19,7 @@ pub mod apple_keystore;
 pub mod apple_smc;
 pub mod bus;
 pub mod consts;
+pub mod diskimages2;
 pub mod hdix_controller;
 pub mod iopm_root_domain;
 pub mod matching;
@@ -32,6 +33,7 @@ pub use apple_keystore::*;
 pub use apple_smc::*;
 pub use bus::*;
 pub use consts::RIO_KIT_ABI_FINGERPRINT;
+pub use diskimages2::*;
 pub use hdix_controller::*;
 pub use iopm_root_domain::*;
 pub use matching::os_value_matches;
@@ -102,7 +104,27 @@ pub trait ServiceInstance: Send + Sync + 'static {
         Err(KernReturn::IoUnsupported)
     }
 
+    /// Optional hook invoked by `IOServiceWaitQuiet` (MIG `2832` / `2890`).
+    fn wait_quiet(&self, _caller_pid: u32) -> Result<(), KernReturn> {
+        Ok(())
+    }
+
     fn on_unbind(&self) {}
+}
+
+pub type MachPortWakeHookFn = fn(&Arc<IpcPort>);
+
+static MACH_PORT_WAKE_HOOK: IrqSpinLock<Option<MachPortWakeHookFn>> = IrqSpinLock::new(None);
+
+pub fn register_mach_port_wake_hook(hook: MachPortWakeHookFn) {
+    *MACH_PORT_WAKE_HOOK.lock() = Some(hook);
+}
+
+pub fn wake_mach_port(port: &Arc<IpcPort>) {
+    let hook_opt = *MACH_PORT_WAKE_HOOK.lock();
+    if let Some(hook) = hook_opt {
+        hook(port);
+    }
 }
 
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(consts::INITIAL_REGISTRY_ENTRY_ID);
@@ -259,6 +281,26 @@ impl RegistryEntry {
     pub fn attach_child(parent: &Arc<Self>, child: Arc<Self>) {
         *child.parent.lock() = Some(Arc::downgrade(parent));
         parent.children.lock().push(child);
+    }
+
+    pub fn detach_child(&self, child: &Arc<Self>) -> bool {
+        let mut g = self.children.lock();
+        if let Some(pos) = g.iter().position(|c| c.entry_id() == child.entry_id()) {
+            let removed = g.remove(pos);
+            *removed.parent.lock() = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn wait_quiet(&self, caller_pid: u32) -> Result<(), KernReturn> {
+        let svc_opt = self.service.lock().clone();
+        if let Some(svc) = svc_opt {
+            svc.wait_quiet(caller_pid)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn upgrade_self(&self) -> Option<Arc<RegistryEntry>> {

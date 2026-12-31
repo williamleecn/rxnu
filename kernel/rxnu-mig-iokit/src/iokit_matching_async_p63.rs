@@ -127,6 +127,21 @@ impl IokitMigServer {
         task: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
     ) -> Result<Vec<u8>, KernReturn> {
+        let uc_opt = task
+            .ipc
+            .lock()
+            .lookup_send(req_hdr.msgh_remote_port)
+            .ok()
+            .and_then(|port| match *port.kobject() {
+                KernelObject::IoUserClient(ref k_uc) => k_uc
+                    .as_any()
+                    .downcast_ref::<UserClientKObject>()
+                    .map(|u| Arc::clone(u.client())),
+                _ => None,
+            });
+        if let Some(uc) = uc_opt {
+            uc.on_client_close();
+        }
         task.ipc.lock().deallocate_port(req_hdr.msgh_remote_port)?;
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }

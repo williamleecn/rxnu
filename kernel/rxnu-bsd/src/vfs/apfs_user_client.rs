@@ -101,15 +101,15 @@ fn encode_xml_body(v: &OsValue, out: &mut String) {
 
 #[derive(Clone)]
 pub struct ApfsVolumeSpec {
-    pub bsd_name: &'static str,
-    pub uuid: &'static str,
+    pub bsd_name: String,
+    pub uuid: String,
     pub role_value: u16,
     pub used_bytes: u64,
 }
 
 /// `AppleAPFSContainer` IOKit service providing `IOServiceOpen` (`AppleAPFSUserClient`).
 pub struct AppleApfsContainerService {
-    container_bsd: &'static str,
+    container_bsd: String,
     volumes: Vec<ApfsVolumeSpec>,
     volgroup_slices: Vec<u64>,
     total_bytes: u64,
@@ -128,10 +128,10 @@ impl AppleApfsContainerService {
         let used_blocks = ((total_blocks * 17) / 20).max(1.min(total_blocks));
         let used_bytes = (used_blocks * bs).min(total_bytes);
         Arc::new(Self {
-            container_bsd,
+            container_bsd: String::from(container_bsd),
             volumes: vec![ApfsVolumeSpec {
-                bsd_name: volume_bsd,
-                uuid: volume_uuid,
+                bsd_name: String::from(volume_bsd),
+                uuid: String::from(volume_uuid),
                 role_value: APFS_ROLE_VALUE_SYSTEM,
                 used_bytes,
             }],
@@ -174,17 +174,17 @@ impl AppleApfsContainerService {
         let sys_used = (sys_blocks * bs).min(vol_used_total);
         let data_used = vol_used_total.saturating_sub(sys_used);
         Arc::new(Self {
-            container_bsd,
+            container_bsd: String::from(container_bsd),
             volumes: vec![
                 ApfsVolumeSpec {
-                    bsd_name: sys_volume_bsd,
-                    uuid: sys_volume_uuid,
+                    bsd_name: String::from(sys_volume_bsd),
+                    uuid: String::from(sys_volume_uuid),
                     role_value: APFS_ROLE_VALUE_SYSTEM,
                     used_bytes: sys_used,
                 },
                 ApfsVolumeSpec {
-                    bsd_name: data_volume_bsd,
-                    uuid: data_volume_uuid,
+                    bsd_name: String::from(data_volume_bsd),
+                    uuid: String::from(data_volume_uuid),
                     role_value: APFS_ROLE_VALUE_DATA,
                     used_bytes: data_used,
                 },
@@ -206,16 +206,39 @@ impl AppleApfsContainerService {
         let used_blocks = (total_blocks / 16).max(64).min(total_blocks / 2).max(1.min(total_blocks));
         let used_bytes = (used_blocks * bs).min(total_bytes);
         Arc::new(Self {
-            container_bsd,
+            container_bsd: String::from(container_bsd),
             volumes: vec![ApfsVolumeSpec {
-                bsd_name: volume_bsd,
-                uuid: volume_uuid,
+                bsd_name: String::from(volume_bsd),
+                uuid: String::from(volume_uuid),
                 role_value: APFS_ROLE_VALUE_DATA,
                 used_bytes,
             }],
             volgroup_slices: Vec::new(),
             total_bytes,
             used_bytes,
+        })
+    }
+
+    pub fn new_dynamic_volume(
+        total_bytes: u64,
+        used_bytes: u64,
+        container_bsd: String,
+        volume_bsd: String,
+        volume_uuid: String,
+        role_value: u16,
+    ) -> Arc<Self> {
+        let clamped_used = used_bytes.min(total_bytes);
+        Arc::new(Self {
+            container_bsd,
+            volumes: vec![ApfsVolumeSpec {
+                bsd_name: volume_bsd,
+                uuid: volume_uuid,
+                role_value,
+                used_bytes: clamped_used,
+            }],
+            volgroup_slices: Vec::new(),
+            total_bytes,
+            used_bytes: clamped_used,
         })
     }
 }
@@ -230,7 +253,7 @@ impl ServiceInstance for AppleApfsContainerService {
         _init_props: Option<&OsValue>,
     ) -> Result<Arc<dyn UserClient>, KernReturn> {
         Ok(Arc::new(AppleApfsUserClient {
-            container_bsd: self.container_bsd,
+            container_bsd: self.container_bsd.clone(),
             volumes: self.volumes.clone(),
             volgroup_slices: self.volgroup_slices.clone(),
             total_bytes: self.total_bytes,
@@ -242,7 +265,7 @@ impl ServiceInstance for AppleApfsContainerService {
 /// Active `io_connect_t` `AppleAPFSUserClient` serving `APFS.framework` (`2811.160.7`),
 /// `DiskManagement.framework` (`DMAPFS`), and `/usr/libexec/storagekitd`.
 pub struct AppleApfsUserClient {
-    container_bsd: &'static str,
+    container_bsd: String,
     volumes: Vec<ApfsVolumeSpec>,
     volgroup_slices: Vec<u64>,
     total_bytes: u64,
@@ -296,7 +319,7 @@ impl AppleApfsUserClient {
         vol.insert("free", OsValue::u64(self.free_bytes()));
         vol.insert("reserve", OsValue::u64(0));
         vol.insert("quota", OsValue::u64(0));
-        vol.insert("UUID", OsValue::string(vol_spec.uuid));
+        vol.insert("UUID", OsValue::string(&vol_spec.uuid));
         vol
     }
 
@@ -311,9 +334,9 @@ impl AppleApfsUserClient {
         cont.insert("Max volume count", OsValue::u64(100));
         cont.insert("Number of volumes", OsValue::u64(self.volumes.len() as u64));
         let mut top = PropMap::new();
-        top.insert(self.container_bsd, cont.into_os_value());
+        top.insert(&self.container_bsd, cont.into_os_value());
         for vol in &self.volumes {
-            top.insert(vol.bsd_name, self.build_volume_space_dict(vol).into_os_value());
+            top.insert(&vol.bsd_name, self.build_volume_space_dict(vol).into_os_value());
         }
         Self::encode_iocf_xml_nul(&top.into_os_value())
     }
@@ -321,7 +344,7 @@ impl AppleApfsUserClient {
     fn build_volume_extended_space_xml(&self, idx: usize) -> Vec<u8> {
         let vol = &self.volumes[idx];
         let mut top = PropMap::new();
-        top.insert(vol.bsd_name, self.build_volume_space_dict(vol).into_os_value());
+        top.insert(&vol.bsd_name, self.build_volume_space_dict(vol).into_os_value());
         Self::encode_iocf_xml_nul(&top.into_os_value())
     }
 }

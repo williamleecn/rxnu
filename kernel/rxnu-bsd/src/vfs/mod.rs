@@ -41,13 +41,15 @@ mod apfs_rw_mount;
 pub use apfs_root_mount::MountedApfsRoot;
 pub mod consts;
 mod fat32_mount;
+mod hfs_dynamic;
 mod hfsplus_mount;
+pub use hfs_dynamic::MountedDynamicHfsVolume;
 mod fd_ext;
 mod dev_phase34;
 mod fd_phase15;
 mod fd_table;
 mod open_file;
-pub mod disk_consts; pub mod disk_dev; pub mod disk_dev_apfs; pub mod hdix_ramdisk;
+pub mod disk_consts; pub mod disk_dev; pub mod disk_dev_apfs; pub mod diskimages2_bridge; pub mod hdix_ramdisk;
 pub mod audio_dsp; pub mod audio_dsp_consts; pub mod display_ctl; pub mod display_ctl_consts;
 pub mod pf_dev; pub mod fsevents; pub mod fsevents_consts; pub mod fsctl_apfs_vol_p64;
 pub mod pathconf_vfsnspace_p65; pub mod oslog; pub mod oslog_consts; pub mod proc_info_fd;
@@ -192,6 +194,8 @@ pub struct RamFs {
     apfs_data_lazy: IrqRwLock<Option<Arc<MountedApfsRoot>>>,
     #[allow(clippy::type_complexity)]
     pub(super) apfs_dynamic_mounts: IrqSpinLock<Vec<(String, Arc<MountedRwApfsDataVolume>)>>,
+    #[allow(clippy::type_complexity)]
+    pub(super) hfs_dynamic_mounts: IrqSpinLock<Vec<(String, Arc<MountedDynamicHfsVolume>)>>,
     pub(super) next_dynamic_disk_unit: AtomicU32,
     pub(super) dynamic_ramdisk_units: IrqSpinLock<BTreeSet<u32>>,
     hfs_root: IrqRwLock<Option<Arc<HfsPlusVolume>>>,
@@ -361,6 +365,7 @@ impl RamFs {
             apfs_data_rw: IrqSpinLock::new(None),
             apfs_data_lazy: IrqRwLock::new(None),
             apfs_dynamic_mounts: IrqSpinLock::new(Vec::new()),
+            hfs_dynamic_mounts: IrqSpinLock::new(Vec::new()),
             next_dynamic_disk_unit: AtomicU32::new(hdix_ramdisk::DYNAMIC_RAMDISK_FIRST_UNIT),
             dynamic_ramdisk_units: IrqSpinLock::new(BTreeSet::new()),
             hfs_root: IrqRwLock::new(None),

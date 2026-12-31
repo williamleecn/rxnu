@@ -189,6 +189,9 @@ impl VirtualDiskDevice {
     }
 
     pub fn flush_backing(&self) -> BsdResult<()> {
+        if !self.writable {
+            return Ok(());
+        }
         let dev_opt = match self.backing.as_ref() {
             DiskBackingKind::WholeGptEnvelope { payload_dev, .. }
             | DiskBackingKind::PartitionView { payload_dev, .. } => payload_dev.as_ref(),
@@ -334,6 +337,13 @@ impl VirtualDiskDevice {
             }
             DKIOCUNMAP => self.handle_unmap_ioctl(proc, arg_uptr),
             DKIOCEJECT => {
+                if crate::vfs::diskimages2_bridge::try_eject_diskimages2_unit(
+                    &proc.vfs,
+                    None,
+                    self.unit,
+                )? {
+                    return Ok(0);
+                }
                 if proc.vfs.is_dynamic_ramdisk_unit(self.unit) {
                     crate::vfs::hdix_ramdisk::eject_dynamic_ramdisk_in_vfs(&proc.vfs, self.unit)?;
                 }

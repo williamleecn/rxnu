@@ -78,7 +78,7 @@ fn lookup_service_entry(
 }
 
 fn open_user_client_for_task(
-    task: &MachTaskContext,
+    task: &Arc<MachTaskContext>,
     service_port: PortName,
     connect_type: u32,
     init_props: Option<&OsValue>,
@@ -91,6 +91,11 @@ fn open_user_client_for_task(
         is_root: eff_uid == 0,
     };
     let client_port = entry.open_user_client(&creds, connect_type, init_props)?;
+    if let KernelObject::IoUserClient(ref k_uc) = *client_port.kobject() {
+        if let Some(uc_kobj) = k_uc.as_any().downcast_ref::<UserClientKObject>() {
+            uc_kobj.client().bind_owner_task(Arc::clone(task));
+        }
+    }
     task.ipc.lock().insert_send_right(client_port)
 }
 
@@ -99,7 +104,7 @@ impl IokitMigServer {
     #[allow(dead_code)]
     pub(crate) fn srv_2815_service_open(
         &self,
-        task: &MachTaskContext,
+        task: &Arc<MachTaskContext>,
         req_hdr: &MachMsgHeaderWire,
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
@@ -186,7 +191,7 @@ impl IokitMigServer {
     /// `2862`: `io_service_open_extended(service, owningTask, connect_type, ndr, properties, out result, out connection)`.
     pub(crate) fn srv_2862_service_open(
         &self,
-        task: &MachTaskContext,
+        task: &Arc<MachTaskContext>,
         req_hdr: &MachMsgHeaderWire,
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {

@@ -108,6 +108,34 @@ impl MountPrivexecSubsystem {
     ) -> BsdResult<i64> {
         let folded_dir = normalize_mount_table_dir(norm_dir)?;
 
+        if fstype == "hfs" && (flags & MNT_UPDATE) == 0 && data_va != 0 {
+            let fspec = {
+                let mut vm = proc.task.vm.lock();
+                let ptr_raw = vm
+                    .read_user_bytes(data_va, 8)
+                    .map_err(Errno::from_kern_return)?;
+                let fspec_va = u64::from_le_bytes(ptr_raw[0..8].try_into().unwrap());
+                if fspec_va == 0 {
+                    return Err(Errno::Efault);
+                }
+                vm.read_user_cstring(fspec_va, MAX_MOUNT_PATH_LEN)
+                    .map_err(Errno::from_kern_return)?
+            };
+            let eff_flags = flags | MNT_RDONLY;
+            let fsid0 = self.mount_raw(caller_euid, fstype, &folded_dir, eff_flags)?;
+            if let Err(err) = proc.vfs.mount_dynamic_hfs_from_fspec_with_owner(
+                &fspec,
+                &folded_dir,
+                eff_flags,
+                fsid0,
+                caller_euid,
+            ) {
+                self.rollback_mount_entry(&folded_dir);
+                return Err(err);
+            }
+            return Ok(0);
+        }
+
         if fstype == "apfs" && (flags & MNT_UPDATE) == 0 && data_va != 0 {
             let (args, fspec_opt) = Self::copyin_apfs_mount_args(proc, data_va, true)?;
             let fspec = fspec_opt.ok_or(Errno::Efault)?;
@@ -161,7 +189,9 @@ impl MountPrivexecSubsystem {
         if folded_dir == "/" {
             return Err(Errno::Ebusy);
         }
-        let dyn_unmounted = proc.vfs.unmount_dynamic_apfs_volume(&folded_dir)?;
+        let dyn_apfs_unmounted = proc.vfs.unmount_dynamic_apfs_volume(&folded_dir)?;
+        let dyn_hfs_unmounted = proc.vfs.unmount_dynamic_hfs_volume(&folded_dir)?;
+        let dyn_unmounted = dyn_apfs_unmounted || dyn_hfs_unmounted;
         match self.unmount_raw(caller_euid, &folded_dir, flags) {
             Ok(()) => Ok(0),
             Err(Errno::Einval) if dyn_unmounted => {

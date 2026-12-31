@@ -229,21 +229,27 @@ impl SchedulerInner {
         // 1. Drain global `workq_kqueue` (`KEVENT_FLAG_WORKQ`) FIRST: `EventManager` is serial (`<= 1` owner),
         //    while `WorkqKevent` (`want_mgr = false`, e.g. `launchd` `EVFILT_PROC`) is concurrent!
         let wq_kq = Arc::clone(&proc.workq_kqueue.lock());
-        let wq_may_ready =
-            !wq_kq.is_empty() && wq_kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns);
+        let wq_may_ready = if let Some(ipc_guard) = proc.task.ipc.try_lock() {
+            !wq_kq.is_empty() && wq_kq.may_have_ready_events(&ipc_guard, now_ns)
+        } else {
+            false
+        };
         if wq_may_ready {
             if !owners.has_event_mgr(proc.pid) && self.can_acquire_or_spawn_workq_slot(proc) {
-                let mut ready = {
-                    let fds_guard = proc.fds.lock();
+                let mut ready = if let (Some(fds_guard), Some(ipc_guard)) =
+                    (proc.fds.try_lock(), proc.task.ipc.try_lock())
+                {
                     let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                     let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
                     wq_kq.process_workq_qos_bucket_with_sock(
-                        &proc.task.ipc.lock(),
+                        &ipc_guard,
                         Some(&poll_cb),
                         Some(&sock_cb),
                         true,
                         WQ_KEVENT_LIST_LEN,
                     )
+                } else {
+                    Vec::new()
                 };
                 if !ready.is_empty() {
                     if let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) {
@@ -279,21 +285,29 @@ impl SchedulerInner {
                     }
                 }
             }
+            let still_ready = proc
+                .task
+                .ipc
+                .try_lock()
+                .is_some_and(|ipc| wq_kq.may_have_ready_events(&ipc, now_ns));
             if !owners.has_workq_kevent(proc.pid)
-                && wq_kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns)
+                && still_ready
                 && self.can_acquire_or_spawn_workq_slot(proc)
             {
-                let mut ready = {
-                    let fds_guard = proc.fds.lock();
+                let mut ready = if let (Some(fds_guard), Some(ipc_guard)) =
+                    (proc.fds.try_lock(), proc.task.ipc.try_lock())
+                {
                     let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                     let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
                     wq_kq.process_workq_qos_bucket_with_sock(
-                        &proc.task.ipc.lock(),
+                        &ipc_guard,
                         Some(&poll_cb),
                         Some(&sock_cb),
                         false,
                         WQ_KEVENT_LIST_LEN,
                     )
+                } else {
+                    Vec::new()
                 };
                 if !ready.is_empty() {
                     if let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) {
@@ -330,15 +344,15 @@ impl SchedulerInner {
 
         // 2. Drain serial `workloop_kqueues` (`<= 1` active worker per `kqid`) using `O(1)` `owners`
         let mut workloops: Vec<(u64, Arc<KqueueInstance>)> = Vec::new();
-        {
-            let wl_guard = proc.workloop_kqueues.lock();
+        if let Some(wl_guard) = proc.workloop_kqueues.try_lock() {
             if !wl_guard.is_empty() {
-                let ipc_guard = proc.task.ipc.lock();
-                for (&id, kq) in wl_guard.iter() {
-                    if !owners.has_workloop(proc.pid, id)
-                        && kq.may_have_ready_events(&ipc_guard, now_ns)
-                    {
-                        workloops.push((id, Arc::clone(kq)));
+                if let Some(ipc_guard) = proc.task.ipc.try_lock() {
+                    for (&id, kq) in wl_guard.iter() {
+                        if !owners.has_workloop(proc.pid, id)
+                            && kq.may_have_ready_events(&ipc_guard, now_ns)
+                        {
+                            workloops.push((id, Arc::clone(kq)));
+                        }
                     }
                 }
             }
@@ -346,14 +360,18 @@ impl SchedulerInner {
 
         let multi_wl = workloops.len() > 1;
         for (kqid, kq) in workloops {
-            if owners.has_workloop(proc.pid, kqid)
-                || (multi_wl && !kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns))
-            {
+            let wl_ready_now = !multi_wl
+                || proc
+                    .task
+                    .ipc
+                    .try_lock()
+                    .is_some_and(|ipc| kq.may_have_ready_events(&ipc, now_ns));
+            if owners.has_workloop(proc.pid, kqid) || !wl_ready_now {
                 continue;
             }
             let sync_owned = {
                 let vm_read_cb = |uaddr: u64| -> Option<u64> {
-                    proc.task.vm.lock().read_user_u64(uaddr).ok()
+                    proc.task.vm.try_lock()?.read_user_u64(uaddr).ok()
                 };
                 kq.has_active_workloop_sync_owner(kqid, Some(&vm_read_cb))
             };
@@ -363,20 +381,23 @@ impl SchedulerInner {
             if !self.can_acquire_or_spawn_workq_slot(proc) {
                 break;
             }
-            let mut ready = {
-                let fds_guard = proc.fds.lock();
+            let mut ready = if let (Some(fds_guard), Some(ipc_guard)) =
+                (proc.fds.try_lock(), proc.task.ipc.try_lock())
+            {
                 let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                 let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
                 let vm_read_cb = |uaddr: u64| -> Option<u64> {
-                    proc.task.vm.lock().read_user_u64(uaddr).ok()
+                    proc.task.vm.try_lock()?.read_user_u64(uaddr).ok()
                 };
                 kq.process_workloop_qos_for_workq_with_sock(
-                    &proc.task.ipc.lock(),
+                    &ipc_guard,
                     Some(&poll_cb),
                     Some(&sock_cb),
                     Some(&vm_read_cb),
                     WQ_KEVENT_LIST_LEN,
                 )
+            } else {
+                Vec::new()
             };
             if ready.is_empty() {
                 continue;
