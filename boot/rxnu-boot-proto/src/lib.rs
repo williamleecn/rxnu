@@ -4,6 +4,9 @@
 //! Unified `#[repr(C)]` boot handoff contract (`RustBootInfo`) between
 //! `rxnu-boot-uefi` / `rxnu-boot-oc-shim` and `rxnu-hal`.
 
+pub mod boot_splash;
+pub use boot_splash::*;
+
 /// `"RXNUBOOT"` in big-endian ASCII (`0x5258_4E55_424F_4F54`).
 pub const RXNU_BOOT_MAGIC: u64 = 0x5258_4E55_424F_4F54;
 pub const RXNU_BOOT_PROTO_VERSION: u32 = 1;

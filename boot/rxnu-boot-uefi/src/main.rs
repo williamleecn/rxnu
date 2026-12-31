@@ -16,7 +16,7 @@ use core::panic::PanicInfo;
 pub(crate) use boot_helpers::{alloc_pages_checked, read_esp_file};
 use boot_helpers::{
     classify_uefi_mem, discover_gop_framebuffer, discover_platform_tables,
-    enable_cpu_paging_features, EarlySerial,
+    enable_cpu_paging_features, render_uefi_boot_splash, EarlySerial,
 };
 use elf::{read_phdr, validate_elf64, LoadedSegment, MAX_KERNEL_SEGMENTS, PT_LOAD};
 use paging::{build_initial_pml4, BootPtPool};
@@ -26,7 +26,7 @@ use rxnu_boot_proto::{
 };
 use uefi_raw::*;
 
-const KERNEL_STACK_PAGES: usize = 16; // 64 KiB initial BSP high-half stack
+const KERNEL_STACK_PAGES: usize = 128; // 512 KiB initial BSP high-half stack (ample headroom for RamFs/VFS init)
 const PT_POOL_FRAMES: usize = 512; // 2 MiB pre-allocated page table pool
 
 pub(crate) const EFI_OS_MEM_KERNEL: u32 = 0x8000_0001;
@@ -52,6 +52,8 @@ pub unsafe extern "efiapi" fn efi_main(
     // 1. Discover ACPI RSDP, PCIe ECAM (MCFG), SMBIOS, and GOP Framebuffer.
     let mut platform_tables = discover_platform_tables(system_table);
     let framebuffer = discover_gop_framebuffer(bs);
+    // Immediately clear OVMF firmware text/splash to pure black and display the boot logo!
+    render_uefi_boot_splash(&framebuffer, 15, true);
     boot_log!(
         "[rxnu-boot] ACPI RSDP=0x{:x}, PCIe ECAM=0x{:x} (bus {}..={}), GOP={}x{}",
         platform_tables.acpi_rsdp_phys,
@@ -202,20 +204,25 @@ pub unsafe extern "efiapi" fn efi_main(
         seg_count += 1;
     }
 
-    // 4. Pre-allocate kernel stack, page-table pool, RustBootInfo page, and memory map scratch buffer.
-    let stack_phys = alloc_pages_checked(bs, EFI_OS_MEM_KERNEL, KERNEL_STACK_PAGES).unwrap();
-    core::ptr::write_bytes(stack_phys as *mut u8, 0, KERNEL_STACK_PAGES * 4096);
-
-    let pt_pool_phys = alloc_pages_checked(bs, EFI_OS_MEM_PAGETABLES, PT_POOL_FRAMES).unwrap();
-
+    // 4. Pre-allocate RustBootInfo, page-table pool, kernel stack, and memory map scratch buffer.
+    // Allocate `boot_info_phys` BEFORE `stack_phys` (UEFI AllocateMaxAddress grows top-down) so
+    // `RustBootInfo` sits strictly above `stack_top` and can never be touched by downward stack growth.
     let boot_info_pages = (core::mem::size_of::<RustBootInfo>() + 4095) / 4096;
     let boot_info_phys = alloc_pages_checked(bs, EFI_OS_MEM_KERNEL, boot_info_pages).unwrap();
     let boot_info_ptr = boot_info_phys as *mut RustBootInfo;
     boot_info_ptr.write(RustBootInfo::empty(BootSource::NativeUefi));
 
+    let pt_pool_phys = alloc_pages_checked(bs, EFI_OS_MEM_PAGETABLES, PT_POOL_FRAMES).unwrap();
+
+    let stack_phys = alloc_pages_checked(bs, EFI_OS_MEM_KERNEL, KERNEL_STACK_PAGES).unwrap();
+    core::ptr::write_bytes(stack_phys as *mut u8, 0, KERNEL_STACK_PAGES * 4096);
+
     let mmap_buf_pages = 8usize;
     let mmap_buf_phys =
         alloc_pages_checked(bs, EfiMemoryType::EfiLoaderData as u32, mmap_buf_pages).unwrap();
+
+    // Advance boot splash progress bar cleanly right before exiting UEFI Boot Services.
+    render_uefi_boot_splash(&framebuffer, 30, false);
 
     // 5. GetMemoryMap + ExitBootServices loop.
     let mut mmap_size: usize;

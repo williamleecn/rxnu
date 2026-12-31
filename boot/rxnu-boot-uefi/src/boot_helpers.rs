@@ -206,6 +206,42 @@ pub(crate) unsafe fn discover_gop_framebuffer(bs: *mut EfiBootServices) -> Frame
     }
 }
 
+/// Clears UEFI GOP VRAM to pure black (when `clear_screen == true`) and draws the centered
+/// anti-aliased boot logo plus rounded progress bar directly into the linear framebuffer.
+pub(crate) unsafe fn render_uefi_boot_splash(
+    fb: &FramebufferInfo,
+    progress_pct: u8,
+    clear_screen: bool,
+) {
+    if !fb.is_present() || fb.size_bytes < 4 {
+        return;
+    }
+    let base = fb.phys_addr as *mut u8;
+    let total_bytes = fb.size_bytes as usize;
+    if clear_screen {
+        // Fast 64-bit zero fill across the linear framebuffer to wipe OVMF splash/text cleanly.
+        let qwords = total_bytes / 8;
+        let ptr64 = base as *mut u64;
+        for i in 0..qwords {
+            core::ptr::write_volatile(ptr64.add(i), 0);
+        }
+        for b in (qwords * 8)..total_bytes {
+            core::ptr::write_volatile(base.add(b), 0);
+        }
+    }
+    let stride_px = (fb.pixels_per_scanline.max(fb.width)) as usize;
+    let mut put = |x: usize, y: usize, px: u32| {
+        let byte_off = (y * stride_px + x) * 4;
+        if byte_off + 4 <= total_bytes {
+            core::ptr::write_volatile(base.add(byte_off) as *mut u32, px);
+        }
+    };
+    if clear_screen {
+        rxnu_boot_proto::draw_boot_logo(fb, &mut put);
+    }
+    rxnu_boot_proto::draw_boot_progress_bar(fb, progress_pct, &mut put);
+}
+
 pub(crate) unsafe fn enable_cpu_paging_features() {
     // IA32_EFER MSR = 0xC000_0080, NXE = bit 11, SCE = bit 0
     let ecx = 0xC000_0080u32;
