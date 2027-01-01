@@ -207,6 +207,8 @@ impl Driver<PciBus> for E1000eDriver {
             device_id: dev.device_id,
             mac,
             link_speed_mbps,
+            tx_packets_atomic: AtomicU64::new(0),
+            rx_packets_atomic: AtomicU64::new(0),
             state: IrqSpinLock::new(E1000eHwState {
                 bar0,
                 _dma_pages: dma_pages,

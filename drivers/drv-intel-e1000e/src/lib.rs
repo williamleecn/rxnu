@@ -21,6 +21,8 @@ use consts::*;
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
+use core::sync::atomic::{AtomicU64, Ordering};
+use rxnu_hal::smp_tlb::{any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending};
 use rxnu_hal::sync::{IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
@@ -88,6 +90,8 @@ pub struct E1000eController {
     device_id: u16,
     mac: [u8; 6],
     link_speed_mbps: u32,
+    tx_packets_atomic: AtomicU64,
+    rx_packets_atomic: AtomicU64,
     state: IrqSpinLock<E1000eHwState>,
 }
 
@@ -108,9 +112,12 @@ impl E1000eController {
         self.link_speed_mbps
     }
 
+    #[inline]
     pub fn counters(&self) -> (u64, u64) {
-        let g = self.state.lock();
-        (g.tx_packets, g.rx_packets)
+        (
+            self.tx_packets_atomic.load(Ordering::Relaxed),
+            self.rx_packets_atomic.load(Ordering::Relaxed),
+        )
     }
 
     pub fn transmit_ethernet_frame(&self, frame: &[u8]) -> Result<(), KernReturn> {
@@ -148,14 +155,18 @@ impl E1000eController {
                 .map_err(|_| KernReturn::Failure)?;
         }
 
-        for _ in 0..300_000 {
+        for poll_iter in 0..300_000u32 {
             let sta = st
                 .tx_ring_io
                 .read_u8(d_off + 12)
                 .map_err(|_| KernReturn::Failure)?;
             if (sta & 1) != 0 {
                 st.tx_packets += 1;
+                self.tx_packets_atomic.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
+            }
+            if (poll_iter & 63) == 0 && any_tlb_shootdown_pending() {
+                let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
             }
             core::hint::spin_loop();
         }
@@ -203,15 +214,19 @@ impl E1000eController {
                 if let Some(mmio) = st.bar0.try_access() {
                     let _ = mmio.write_u32(REG_TDT, st.tx_tail as u32);
                 }
-                for _ in 0..300_000 {
+                for poll_iter in 0..300_000u32 {
                     if let Ok(sta) = st.tx_ring_io.read_u8(d_off + 12) {
                         if (sta & 1) != 0 {
                             break;
                         }
                     }
+                    if (poll_iter & 63) == 0 && any_tlb_shootdown_pending() {
+                        let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
+                    }
                     core::hint::spin_loop();
                 }
                 st.tx_packets += queued as u64;
+                self.tx_packets_atomic.fetch_add(queued as u64, Ordering::Relaxed);
                 sent += queued;
             }
         }
@@ -219,7 +234,7 @@ impl E1000eController {
     }
 
     pub fn poll_receive_frame(&self) -> Option<Vec<u8>> {
-        let mut st = self.state.lock();
+        let mut st = self.state.try_lock()?;
         let slot = st.rx_cur;
         let d_off = slot * 16;
         let status = st.rx_ring_io.read_u8(d_off + 12).ok()?;
@@ -239,6 +254,7 @@ impl E1000eController {
             let _ = mmio.read_u32(REG_ICR);
         }
         st.rx_packets += 1;
+        self.rx_packets_atomic.fetch_add(1, Ordering::Relaxed);
         Some(out)
     }
 
@@ -249,7 +265,9 @@ impl E1000eController {
         if max_frames == 0 {
             return out_frames;
         }
-        let mut st = self.state.lock();
+        let Some(mut st) = self.state.try_lock() else {
+            return out_frames;
+        };
         let mut last_slot: Option<usize> = None;
         for _ in 0..max_frames.min(RING_LEN) {
             let slot = st.rx_cur;
@@ -274,6 +292,7 @@ impl E1000eController {
             st.rx_cur = (slot + 1) % RING_LEN;
             last_slot = Some(slot);
             st.rx_packets += 1;
+            self.rx_packets_atomic.fetch_add(1, Ordering::Relaxed);
             out_frames.push(pkt);
         }
         if let Some(slot) = last_slot {

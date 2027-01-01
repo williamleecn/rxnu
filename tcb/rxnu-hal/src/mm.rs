@@ -45,9 +45,29 @@ pub fn atm_diagnostic_config() -> u32 {
 /// and mirrors it live into `_COMM_PAGE_ATM_DIAGNOSTIC_CONFIG` (`COMM_PAGE64_BASE_ADDR + 0x48`).
 pub fn set_atm_diagnostic_config(flag: u32) {
     ATM_DIAGNOSTIC_CONFIG.store(flag, Ordering::Release);
-    if GLOBAL_COMMPAGE_PHYS.load(Ordering::Acquire) != 0 {
-        let _ = KERNEL_PMAP.copy_to_mapped_vaddr(COMM_PAGE64_BASE_ADDR + 0x48, &flag.to_le_bytes());
+    let pa = GLOBAL_COMMPAGE_PHYS.load(Ordering::Acquire);
+    if pa != 0 {
+        unsafe {
+            core::ptr::write_volatile(phys_to_virt_ptr(pa + 0x48) as *mut u32, flag);
+        }
     }
+}
+
+/// Lock-free direct-map write of an 8-byte aligned word inside the global CommPage (`0x0000_7FFF_FFE0_0000`).
+/// Bypasses 4-level page-table walks and `FRAME_ALLOCATOR` locking on every syscall/tick.
+#[inline]
+pub fn write_global_commpage_u64(offset: usize, val: u64) -> bool {
+    if (offset & 0x7) != 0 || offset.saturating_add(8) > PAGE_SIZE {
+        return false;
+    }
+    let pa = GLOBAL_COMMPAGE_PHYS.load(Ordering::Acquire);
+    if pa == 0 {
+        return false;
+    }
+    unsafe {
+        core::ptr::write_volatile(phys_to_virt_ptr(pa + offset as u64) as *mut u64, val);
+    }
+    true
 }
 
 #[inline(always)]

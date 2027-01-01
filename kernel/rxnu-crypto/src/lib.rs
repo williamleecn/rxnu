@@ -22,7 +22,7 @@ pub use chacha20_poly1305::{
     chacha20_block, chacha20_poly1305_decrypt_in_place, chacha20_poly1305_encrypt_in_place,
     chacha20_xor, poly1305_mac,
 };
-use consts::{SHA256_IV, SHA256_K, SHA512_IV, SHA512_K};
+use consts::{SHA256_IV, SHA256_K, SHA384_IV, SHA512_IV, SHA512_K};
 pub use curve25519::{ed25519_public_key, ed25519_sign, ed25519_verify, x25519, x25519_basepoint};
 
 #[derive(Clone)]
@@ -389,4 +389,110 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
     let mut h = Sha512::new();
     h.update(data);
     h.finalize()
+}
+
+// ============================================================================
+// 3. FIPS 180-4 SHA-384 & RFC 2104 HMAC-SHA384 / HMAC-SHA512
+//    (Used by Darwin `CS_HASHTYPE_SHA384 = 4` CodeDirectory verification)
+// ============================================================================
+
+#[derive(Clone)]
+pub struct Sha384 {
+    inner: Sha512,
+}
+
+impl Default for Sha384 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha384 {
+    #[inline]
+    pub fn digest(data: &[u8]) -> [u8; 48] {
+        sha384(data)
+    }
+
+    pub const fn new() -> Self {
+        Self {
+            inner: Sha512 {
+                state: SHA384_IV,
+                buf: [0u8; 128],
+                buf_len: 0,
+                total_len: 0,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    pub fn finalize(self) -> [u8; 48] {
+        let full = self.inner.finalize();
+        let mut out = [0u8; 48];
+        out.copy_from_slice(&full[..48]);
+        out
+    }
+}
+
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let mut h = Sha384::new();
+    h.update(data);
+    h.finalize()
+}
+
+pub fn hmac_sha384(key: &[u8], msg: &[u8]) -> [u8; 48] {
+    let mut k_pad = [0u8; 128];
+    if key.len() > 128 {
+        let hk = sha384(key);
+        k_pad[..48].copy_from_slice(&hk);
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 128];
+    let mut opad = [0x5cu8; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        ipad[i] ^= k_pad[i];
+        opad[i] ^= k_pad[i];
+        i += 1;
+    }
+    let mut inner = Sha384::new();
+    inner.update(&ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha384::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    outer.finalize()
+}
+
+pub fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64] {
+    let mut k_pad = [0u8; 128];
+    if key.len() > 128 {
+        let hk = sha512(key);
+        k_pad[..64].copy_from_slice(&hk);
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 128];
+    let mut opad = [0x5cu8; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        ipad[i] ^= k_pad[i];
+        opad[i] ^= k_pad[i];
+        i += 1;
+    }
+    let mut inner = Sha512::new();
+    inner.update(&ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha512::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    outer.finalize()
 }

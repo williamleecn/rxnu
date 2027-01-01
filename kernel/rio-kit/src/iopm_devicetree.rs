@@ -231,7 +231,7 @@ impl ServiceInstance for SeededDtOptionsService {
 
 /// Removes the initial `options@0` placeholder from `root` when `IODTNVRAM` (`"options"`) attaches.
 pub fn prune_seeded_devicetree_options(root: &Arc<RegistryEntry>) {
-    root.children.lock().retain(|c| c.name() != SEEDED_DT_OPTIONS_NODE_NAME);
+    root.children.write().retain(|c| c.name() != SEEDED_DT_OPTIONS_NODE_NAME);
 }
 
 /// Resolves the active `IODeviceTree:/options` node under `root` (preferring `"options"` over `"options@0"`).

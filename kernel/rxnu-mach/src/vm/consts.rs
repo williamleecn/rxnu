@@ -40,3 +40,18 @@ pub const VM_MINCORE_PAGED_OUT: u8 = 0x20;
 pub const VM_MINCORE_COPIED: u8 = 0x40;
 pub const VM_MINCORE_ANONYMOUS: u8 = 0x80;
 
+/// Authentic `xnu-12377.121.6/osfmk/mach/vm_behavior.h` `vm_behavior_t` constants.
+pub const VM_BEHAVIOR_DEFAULT: i32 = 0;
+pub const VM_BEHAVIOR_RANDOM: i32 = 1;
+pub const VM_BEHAVIOR_SEQUENTIAL: i32 = 2;
+pub const VM_BEHAVIOR_RSEQNTL: i32 = 3;
+pub const VM_BEHAVIOR_WILLNEED: i32 = 4;
+pub const VM_BEHAVIOR_DONTNEED: i32 = 5;
+pub const VM_BEHAVIOR_FREE: i32 = 6;
+pub const VM_BEHAVIOR_ZERO_WIRED_PAGES: i32 = 7;
+pub const VM_BEHAVIOR_REUSABLE: i32 = 8;
+pub const VM_BEHAVIOR_REUSE: i32 = 9;
+pub const VM_BEHAVIOR_CAN_REUSE: i32 = 10;
+pub const VM_BEHAVIOR_PAGEOUT: i32 = 11;
+pub const VM_BEHAVIOR_ZERO: i32 = 12;
+pub const VM_BEHAVIOR_LAST_VALID: i32 = VM_BEHAVIOR_ZERO;

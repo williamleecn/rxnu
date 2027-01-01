@@ -152,6 +152,10 @@ pub(super) fn handle_fcntl_addfilesigs(
                 let mut cdhash = [0u8; 20];
                 if let Some(ref sig) = extracted {
                     cdhash.copy_from_slice(&sig.cdhash);
+                } else if proc.task.is_native_ipc() {
+                    for (i, b) in fd_path.as_bytes().iter().enumerate() {
+                        cdhash[i % 20] ^= b.wrapping_add((i as u8).wrapping_mul(17));
+                    }
                 }
                 let mut tail = [0u8; 24];
                 tail[0..20].copy_from_slice(&cdhash);

@@ -180,6 +180,7 @@ impl IpcSpace {
     }
 
     /// Looks up a port where this task holds either a Receive right or a Send right (e.g. for `bootstrap_register` or `EVFILT_MACHPORT`).
+    #[inline]
     pub fn lookup_receive_or_send(&self, name: PortName) -> Result<Arc<IpcPort>, KernReturn> {
         let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
         let slot = self.slots.get(idx).ok_or(KernReturn::InvalidName)?;
@@ -234,6 +235,21 @@ impl IpcSpace {
             }
         }
         res
+    }
+
+    /// Non-destructively inspects a queued message on a Receive right matching `req_seqno`
+    /// (`0` for head message), per `xnu-12377.121.6/osfmk/ipc/mach_port.c:966`.
+    /// Returns `(seqno, rounded_wire_msg_len, msgh_id, sender_audit)` without dequeuing.
+    pub fn mach_port_peek(
+        &self,
+        name: PortName,
+        req_seqno: u32,
+    ) -> Result<(u32, u32, i32, AuditToken), KernReturn> {
+        if name.raw() == MACH_PORT_NULL || name.raw() == MACH_PORT_DEAD {
+            return Err(KernReturn::InvalidRight);
+        }
+        let port = self.lookup_receive_only(name)?;
+        port.peek_message(req_seqno).ok_or(KernReturn::Failure)
     }
 
     pub fn try_recv_message(

@@ -100,13 +100,18 @@ static PER_CPU_TLB_ACK_COUNT: [AtomicU64; MAX_SMP_CPUS] = [
 
 static TOTAL_TLB_SHOOTDOWN_IPIS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_TLB_SHOOTDOWN_ACKS: AtomicU64 = AtomicU64::new(0);
-static TLB_SHOOTDOWN_NEXT_TICKET: AtomicU32 = AtomicU32::new(0);
-static TLB_SHOOTDOWN_NOW_SERVING: AtomicU32 = AtomicU32::new(0);
-static TLB_SHOOTDOWN_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
+#[repr(C, align(64))]
+struct PaddedU32(AtomicU32);
+#[repr(C, align(64))]
+struct PaddedU64(AtomicU64);
+
+static TLB_SHOOTDOWN_NEXT_TICKET: PaddedU32 = PaddedU32(AtomicU32::new(0));
+static TLB_SHOOTDOWN_NOW_SERVING: PaddedU32 = PaddedU32(AtomicU32::new(0));
+static TLB_SHOOTDOWN_PENDING_MASK: PaddedU64 = PaddedU64(AtomicU64::new(0));
 
 #[inline(always)]
 pub fn any_tlb_shootdown_pending() -> bool {
-    TLB_SHOOTDOWN_PENDING_MASK.load(Ordering::Relaxed) != 0
+    TLB_SHOOTDOWN_PENDING_MASK.0.load(Ordering::Relaxed) != 0
 }
 
 /// Returns the current logical CPU index (`0..MAX_SMP_CPUS - 1`) via XNU's lock-free `SIDT` convention
@@ -234,7 +239,7 @@ pub fn service_local_tlb_shootdown_if_pending(cpu_slot: usize) -> bool {
         PER_CPU_TLB_ACK_COUNT[cpu_slot].fetch_add(1, Ordering::AcqRel);
         TOTAL_TLB_SHOOTDOWN_ACKS.fetch_add(1, Ordering::AcqRel);
         PER_CPU_TLB_PENDING[cpu_slot].store(false, Ordering::Release);
-        TLB_SHOOTDOWN_PENDING_MASK.fetch_and(!(1u64 << cpu_slot), Ordering::Release);
+        TLB_SHOOTDOWN_PENDING_MASK.0.fetch_and(!(1u64 << cpu_slot), Ordering::Release);
         return true;
     }
     false
@@ -274,8 +279,8 @@ pub fn shootdown_tlb_on_cpu_mask(
     }
 
     let irq_was_enabled = crate::sync::save_and_disable_irq();
-    let my_ticket = TLB_SHOOTDOWN_NEXT_TICKET.fetch_add(1, Ordering::Acquire);
-    while TLB_SHOOTDOWN_NOW_SERVING.load(Ordering::Acquire) != my_ticket {
+    let my_ticket = TLB_SHOOTDOWN_NEXT_TICKET.0.fetch_add(1, Ordering::Acquire);
+    while TLB_SHOOTDOWN_NOW_SERVING.0.load(Ordering::Acquire) != my_ticket {
         let _ = service_local_tlb_shootdown_if_pending(caller);
         core::hint::spin_loop();
     }
@@ -301,7 +306,7 @@ pub fn shootdown_tlb_on_cpu_mask(
         PER_CPU_TLB_CR3[slot].store(target_cr3, Ordering::Release);
         PER_CPU_TLB_START_VA[slot].store(start_va, Ordering::Release);
         PER_CPU_TLB_PAGES[slot].store(page_count as u64, Ordering::Release);
-        TLB_SHOOTDOWN_PENDING_MASK.fetch_or(1u64 << slot, Ordering::Release);
+        TLB_SHOOTDOWN_PENDING_MASK.0.fetch_or(1u64 << slot, Ordering::Release);
         PER_CPU_TLB_PENDING[slot].store(true, Ordering::SeqCst);
         TOTAL_TLB_SHOOTDOWN_IPIS.fetch_add(1, Ordering::Relaxed);
 
@@ -325,7 +330,7 @@ pub fn shootdown_tlb_on_cpu_mask(
         }
     }
     let _ = expected_acks;
-    TLB_SHOOTDOWN_NOW_SERVING.store(my_ticket.wrapping_add(1), Ordering::Release);
+    TLB_SHOOTDOWN_NOW_SERVING.0.store(my_ticket.wrapping_add(1), Ordering::Release);
     crate::sync::restore_irq(irq_was_enabled);
     completed
 }

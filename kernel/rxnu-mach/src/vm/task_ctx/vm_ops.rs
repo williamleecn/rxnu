@@ -24,6 +24,8 @@ impl TaskVmSpace {
             demand_faults_resolved: 0,
             cow_faults_resolved: 0,
             file_faults_resolved: 0,
+            vma_behaviors: BTreeMap::new(),
+            last_vma_start: core::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -37,6 +39,8 @@ impl TaskVmSpace {
             self.deferred_tlb_max_va = 0;
             let _ = core::mem::take(&mut self.resident);
             self.vmas.clear();
+        self.vma_behaviors.clear();
+        self.last_vma_start.store(0, core::sync::atomic::Ordering::Relaxed);
             self.borrowed_ro_pages = 0;
             FAST_EXCLUSIVE_CR3_DROPS.fetch_add(1, Ordering::Relaxed);
             return;
@@ -56,6 +60,8 @@ impl TaskVmSpace {
             }
         }
         self.vmas.clear();
+        self.vma_behaviors.clear();
+        self.last_vma_start.store(0, core::sync::atomic::Ordering::Relaxed);
         let _ = core::mem::take(&mut self.resident);
         self.borrowed_ro_pages = 0;
         if let Some(lo) = min_va {

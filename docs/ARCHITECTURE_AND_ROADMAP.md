@@ -88,20 +88,21 @@ rxnu/
 
 ### 阶段 M5：`launchd` 完整用户态生态、原生 Rust APFS 与真机硬件扩展
 - **目标**：完善 `kqueue` / `kevent_qos` / Mach Voucher 支撑 `libdispatch` 与 PID 1 `launchd`，实现纯 Rust APFS 卷驱动、XHCI USB 及图形帧缓冲/加速驱动，适配物理 `x86_64` PC / Intel Mac 硬件。
+
 ## 5. 五层严格锁层级（`L1..L5`）、SMP 可扩展性与 Darwin 25 ABI 对齐
 
 为消除多核 Q35（4–8 核）上的锁序反转与全局缓存行抖动，RXNU 严格执行无环五层锁层级（`L1 -> L5` 单向获取，禁止逆序）：
 
 | 层级 | 锁域 | 核心机制与性能不变量 |
 | :--- | :--- | :--- |
-| **L1** | **进程与子系统协调** | 扁平化 `shared_region` -> `TaskVmSpace` 锁序；单锁 `KqProbeSnapshot` + `KnoteTable` 增量就绪集合；`launch_constraints_v31` 与 `trustcache_execpol` 读多写少策略守卫 |
-| **L2** | **地址空间与文件页缓存** | 进程级 `TaskVmSpace`；**64 分片 `IrqRwLock` `GLOBAL_FILE_PAGE_CACHE`**，支持单分片 `#PF`/`mmap` 并发读查找 |
-| **L3** | **调度器与同步原语** | `GLOBAL_PREEMPT_SCHED` 内置 **`O(log N)` `tid_to_idx` 索引**（带回退校验）；非 AP 抢占等待循环 `200 us` 上限；每 PID 实时 CPU 记账（`user_ns`/`sys_ns`/`nvcsw`/`nivcsw`） |
-| **L4** | **内核 PMAP 与 TLB Shootdown** | 在发起跨核 TLB shootdown 前提前释放 `KERNEL_PMAP_LOCK`；**公平 FIFO ticket `TLB_SHOOTDOWN_SEND_LOCK`**；`VirtIO-GPU`、`AHCI`、`VirtIO-Net`、`NVMe` MMIO 轮询循环内主动响应 shootdown |
-| **L5** | **内存分配与硬件边界** | **每核 12 级 SLUB（`<= 32 KiB`）**与 **32 帧 4 KiB 页弹匣**（无锁页清零）；`IA32_PAT` Write-Combining 帧缓冲与 `CR4.SMEP` 执行隔离 |
+| **L1** | **进程、IOKit 与子系统协调** | 扁平化 `shared_region` 与 `TaskVmSpace` 锁序；`vm` 地址无锁预读 + `fds -> ipc -> kq.notes` 规范原子轮询 + `KnoteTable` 增量就绪集合；`RegistryEntry` 属性/父子拓扑全面升级为 `IrqRwLock` 并发读 |
+| **L2** | **地址空间与文件页缓存** | 进程级 `TaskVmSpace`（内置 `last_vma_start` `AtomicU64` 热点 VMA 提示与 `VM_BEHAVIOR_*` 追踪）；**64 分片 `IrqRwLock` `GLOBAL_FILE_PAGE_CACHE`** 单分片 `#PF` 只读查询 |
+| **L3** | **调度器与无锁计费原语** | `GLOBAL_PREEMPT_SCHED` 内置 **`O(log N)` `tid_to_idx` 索引**；**256 槽 64B 缓存行隔离的无锁 `AtomicU64` `proc_rusage` CPU/上下文切换计费表**（16 分片溢出回退） |
+| **L4** | **内核 PMAP 与 TLB Shootdown** | 跨核 shootdown 前释放 `KERNEL_PMAP_LOCK`；**64B 缓存行隔离的 FIFO ticket `TLB_SHOOTDOWN_*` 原子状态机**；`VirtIO-GPU`、`AHCI`、`VirtIO-Net`、`e1000e`、`NVMe` 轮询内主动响应 shootdown，且网卡空 RX 环采用 `try_lock()` 无阻塞快返 |
+| **L5** | **内存分配与硬件直映边界** | **每核 12 级 SLUB（`<= 32 KiB`）**与 **32 帧 4 KiB 页弹匣**；无锁 `DIRECT_MAP_LIMIT_CACHE` 与 `250 us` 节流的直映 `Commpage` 纳秒近似时间更新；`IA32_PAT` WC 帧缓冲与 `CR4.SMEP` 隔离 |
 
 ### 存储、安全与 Darwin 25（`xnu-12377.121.6`）ABI 能力
 
-- **存储与文件系统**：无锁 Data 卷 APFS `decmpfs`（`Zlib` / `LZVN` / `LZFSE` Types `1..12`）、`AES-128/256-XTS`、原生 Apple UDIF `.dmg`（`koly` + `mish`）虚拟块读取器，以及动态 HFS+ `EROFS` 只读强约束。
+- **存储、文件系统与扩展 `fcntl`**：无锁 Data 卷 APFS `decmpfs`（`Zlib` / `LZVN` / `LZFSE` `bvx1`/`bvx2` Types `1..12`）、`AES-128/256-XTS`、`SHA-384/512` 与 `HMAC-SHA384/512`、原生 Apple UDIF `.dmg`（`koly` + `mish`）虚拟块读取器、动态 HFS+ `EROFS` 只读强约束，以及 `F_PUNCHHOLE` / `F_TRIM_ACTIVE_FILE` / `F_SPECULATIVE_READ` / `_PC_XATTR_SIZE_BITS` 完整校验。
 - **安全与代码签名**：加固版 `AMFI` trustcache、`Arc` 共享 `MachOCodeSignature`、实时 `launch_constraints_v31` 与 `trustcache_execpol` 执行策略。
-- **网络、IPC 与 CommPage**：`BBRv3` + `FQ-CoDel`、完整 Darwin 25 `SocketOptsExt` + `ENOPROTOOPT`、实时 `PROC_PID_RUSAGE`、原生 **`mach_msg2_trap (-47)`** 标量直解与 voucher 传播、原子 `SYS_PSYNCH_RW_DOWNGRADE`、CommPage **`+0x02C` / `+0x048` / `+0x088`**，以及 `MIG 408` / `3405` / `3421`。
+- **网络、IPC 与 CommPage**：`BBRv3` + `FQ-CoDel`、带边界归一化的 IPv4/IPv6/TCP `SocketOptsExt` + `ENOPROTOOPT`、`IpcSpace` 纯 `SEND_ONCE` 与接收/发送槽位严格隔离、非破坏性 `mach_port_peek`、原生 **`mach_msg2_trap (-47)`**、原子 `SYS_PSYNCH_RW_DOWNGRADE`、CommPage **`+0x02C` / `+0x048` / `+0x080` / `+0x088`**，以及 `MIG 408` / `3405` / `3421`。

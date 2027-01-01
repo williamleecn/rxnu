@@ -113,9 +113,19 @@ impl TaskVmSpace {
         }
     }
 
+    #[inline]
     pub(in crate::vm) fn find_vma_containing(&self, vaddr: u64) -> Option<&VmaArea> {
-        let (_, vma) = self.vmas.range(..=vaddr).next_back()?;
+        let hint = self.last_vma_start.load(Ordering::Relaxed);
+        if hint != 0 {
+            if let Some(vma) = self.vmas.get(&hint) {
+                if vaddr >= vma.start_vaddr && vaddr < vma.end_vaddr() {
+                    return Some(vma);
+                }
+            }
+        }
+        let (&start, vma) = self.vmas.range(..=vaddr).next_back()?;
         if vaddr < vma.end_vaddr() {
+            self.last_vma_start.store(start, Ordering::Relaxed);
             Some(vma)
         } else {
             None
@@ -181,6 +191,56 @@ impl TaskVmSpace {
     /// Returns `user_tag` of the VMA containing `vaddr`, if mapped.
     pub fn vma_user_tag(&self, vaddr: u64) -> Option<u8> {
         self.find_vma_containing(vaddr & !0xFFFu64).map(|v| v.user_tag)
+    }
+
+    /// Implements Darwin `mach_vm_behavior_set` (`VM_BEHAVIOR_*` validation & per-VMA tracking).
+    pub fn mach_vm_behavior_set(
+        &mut self,
+        addr: u64,
+        size: u64,
+        new_behavior: i32,
+    ) -> Result<(), KernReturn> {
+        if !(VM_BEHAVIOR_DEFAULT..=VM_BEHAVIOR_LAST_VALID).contains(&new_behavior) {
+            return Err(KernReturn::InvalidArgument);
+        }
+        if size == 0 {
+            return Ok(());
+        }
+        let start = addr & !0xFFFu64;
+        let end_raw = addr.checked_add(size).ok_or(KernReturn::InvalidAddress)?;
+        if end_raw > USER_CANONICAL_LIMIT {
+            return Err(KernReturn::InvalidAddress);
+        }
+        let end = (end_raw.saturating_add(PAGE_SIZE as u64 - 1)) & !0xFFFu64;
+        let mut cursor = start;
+        let mut vma_starts: Vec<u64> = Vec::new();
+        while cursor < end {
+            let Some(vma) = self.find_vma_containing(cursor) else {
+                return Err(KernReturn::InvalidAddress);
+            };
+            vma_starts.push(vma.start_vaddr);
+            cursor = vma.end_vaddr();
+        }
+        for vma_start in vma_starts {
+            if new_behavior == VM_BEHAVIOR_DEFAULT {
+                self.vma_behaviors.remove(&vma_start);
+            } else {
+                self.vma_behaviors.insert(vma_start, new_behavior);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the tracked `VM_BEHAVIOR_*` advisory for the VMA containing `vaddr`.
+    #[inline]
+    pub fn vma_behavior_at(&self, vaddr: u64) -> i32 {
+        let Some(vma) = self.find_vma_containing(vaddr & !0xFFFu64) else {
+            return VM_BEHAVIOR_DEFAULT;
+        };
+        self.vma_behaviors
+            .get(&vma.start_vaddr)
+            .copied()
+            .unwrap_or(VM_BEHAVIOR_DEFAULT)
     }
 
     #[inline]
@@ -329,6 +389,9 @@ impl TaskVmSpace {
                 source: right_src,
             },
         );
+        if let Some(&beh) = self.vma_behaviors.get(&start_va) {
+            self.vma_behaviors.insert(split_va, beh);
+        }
     }
 
     /// Non-faulting residency probe for `#78 mincore(2)`.

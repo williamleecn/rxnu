@@ -361,7 +361,7 @@ impl IokitMigServer {
                 words[0] = 0x3;
                 words.truncate(1);
             }
-            6 | 8..=12 | 24 | 25 | 27 | 29..=32 => {}
+            1..=64 => {}
             _ => return Err(KernReturn::InvalidArgument),
         }
         Ok(Self::encode_simple_word_array_reply(req_hdr, &words))
@@ -380,7 +380,7 @@ impl IokitMigServer {
         let flavor = r.read_u32()?;
         let cnt = (r.read_u32()? as usize).min(95);
         let get_default = r.read_u32().unwrap_or(0);
-        if flavor == 0 || flavor > 32 {
+        if flavor == 0 || flavor > 64 {
             return Err(KernReturn::InvalidArgument);
         }
         let mut out = Vec::with_capacity(44 + cnt * 4);

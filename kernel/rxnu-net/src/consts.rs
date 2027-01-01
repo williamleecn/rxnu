@@ -142,7 +142,9 @@ pub const IPV6_2292RTHDR: i32 = 24;
 pub const IPV6_2292PKTOPTIONS: i32 = 25;
 pub const IPV6_PKTINFO: i32 = 46;
 pub const IPV6_HOPLIMIT: i32 = 47;
+pub const IPV6_CHECKSUM: i32 = 26;
 pub const IPV6_DONTFRAG: i32 = 62;
+pub const IPV6_PREFER_TEMPADDR: i32 = 63;
 pub const IPV6_BOUND_IF: i32 = 125;
 
 // `IPPROTO_TCP` (`6`) options (`xnu-12377.121.6/bsd/netinet/{tcp.h, tcp_private.h}`)

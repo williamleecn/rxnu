@@ -90,6 +90,7 @@ impl FrameAllocInner {
 
     pub(super) fn init(&mut self, boot_info: &RustBootInfo) {
         self.direct_map_limit = boot_info.phys_direct_map_limit;
+        DIRECT_MAP_LIMIT_CACHE.store(boot_info.phys_direct_map_limit, Ordering::Release);
         let (mut norm_regs, cnt, total_frames) =
             crate::sparse_mm::normalize_sparse_usable_regions(boot_info);
         // Carve up to 64 MiB from the tail of the largest usable region exclusively for
@@ -216,6 +217,8 @@ impl FrameAllocInner {
     }
 }
 
+/// Lock-free cached copy of `FrameAllocInner::direct_map_limit` avoiding `IF=0` spinlocks on hot copies.
+static DIRECT_MAP_LIMIT_CACHE: AtomicU64 = AtomicU64::new(0);
 pub(super) static FRAME_ALLOCATOR: IrqSpinLock<FrameAllocInner> = IrqSpinLock::new(FrameAllocInner::new());
 
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
@@ -420,8 +423,9 @@ pub fn total_managed_frame_count() -> usize {
     FRAME_ALLOCATOR.lock().total_managed_frames
 }
 
+#[inline(always)]
 pub(crate) fn direct_map_limit() -> u64 {
-    FRAME_ALLOCATOR.lock().direct_map_limit
+    DIRECT_MAP_LIMIT_CACHE.load(Ordering::Acquire)
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -443,6 +447,7 @@ pub fn with_host_frame_arena<R>(usable_frames: usize, f: impl FnOnce() -> R) -> 
         fn drop(&mut self) {
             KERNEL_PMAP.init(0);
             GLOBAL_COMMPAGE_PHYS.store(0, Ordering::Release);
+            DIRECT_MAP_LIMIT_CACHE.store(0, Ordering::Release);
             *FRAME_ALLOCATOR.lock() = FrameAllocInner::new();
             HOST_DIRECT_MAP_BASE.store(PHYS_DIRECT_MAP_BASE, Ordering::Release);
             unsafe { alloc::alloc::dealloc(self.0, self.1) };
@@ -454,6 +459,7 @@ pub fn with_host_frame_arena<R>(usable_frames: usize, f: impl FnOnce() -> R) -> 
         let mut fa = FRAME_ALLOCATOR.lock();
         *fa = FrameAllocInner::new();
         fa.direct_map_limit = usable_start + usable_bytes;
+        DIRECT_MAP_LIMIT_CACHE.store(fa.direct_map_limit, Ordering::Release);
         if usable_frames > 0 {
             fa.regions[0] = PhysMemRegion {
                 phys_start: usable_start,

@@ -33,7 +33,18 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         None
     };
     let sys_t0 = monotonic_ns();
-    crate::commpage::update_global_commpage_approx_time(sys_t0);
+    {
+        static LAST_APPROX_TIME_NS: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        let last = LAST_APPROX_TIME_NS.load(Ordering::Relaxed);
+        if sys_t0.saturating_sub(last) >= 250_000
+            && LAST_APPROX_TIME_NS
+                .compare_exchange_weak(last, sys_t0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            crate::commpage::update_global_commpage_approx_time(sys_t0);
+        }
+    }
     let act = preempt_syscall_bridge_inner(frame);
     let active_pid = ap_preempt::current_cpu_active_pid();
     if active_pid != 0 { proc_rusage::record_proc_sys_slice(active_pid, monotonic_ns().saturating_sub(sys_t0)); }

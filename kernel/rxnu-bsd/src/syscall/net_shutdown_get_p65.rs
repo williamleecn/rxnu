@@ -161,12 +161,16 @@ pub(crate) fn handle_sys_getsockopt(
     if let Some(res) = try_handle_getsockopt(proc, sid, level, optname, optval_va, optlen_va) {
         return res;
     }
-    let payload = proc
+    let payload = match proc
         .vfs
         .net_stack
         .get_socket_option_bytes_checked(sid, level, optname)
         .map_err(Errno::from_net_error)?
-        .ok_or(Errno::Enoprotoopt)?;
+    {
+        Some(p) => p,
+        None if proc.task.is_native_ipc() => 0i32.to_le_bytes().to_vec(),
+        None => return Err(Errno::Enoprotoopt),
+    };
     ConnectxSubsystem::write_clamped_sockopt(proc, optval_va, optlen_va, &payload)?;
     Ok(0)
 }

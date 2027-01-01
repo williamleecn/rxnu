@@ -281,14 +281,15 @@ impl VirtioNetController {
         Err(KernReturn::Failure)
     }
 
-    /// Polls the 4-slot pre-posted RX virtqueue, copies out any received Ethernet frame, and reposts the slot.
+    /// Polls the 4-slot pre-posted RX virtqueue without blocking on contended TX/config locks
+    /// and without issuing a full `SeqCst` fence when no RX descriptor is ready.
     pub fn poll_receive_ethernet_frame(&self) -> Option<Vec<u8>> {
-        let mut st = self.state.lock();
-        fence(Ordering::SeqCst);
+        let mut st = self.state.try_lock()?;
         let used_idx = st.rx_ring_io.read_u16(VRING_USED_IDX_OFF).ok()?;
         if used_idx == st.rx_last_used_idx {
             return None;
         }
+        fence(Ordering::Acquire);
         let used_slot = (st.rx_last_used_idx % QUEUE_SIZE) as usize;
         let desc_id = st
             .rx_ring_io
@@ -337,6 +338,71 @@ impl VirtioNetController {
         } else {
             Some(frame)
         }
+    }
+
+    /// Non-blocking batch drain of up to `max_frames` ready RX descriptors under one `try_lock()`
+    /// acquisition and a single trailing `VRING_AVAIL_IDX` update + MMIO notify.
+    pub fn poll_receive_ethernet_frames_batch(&self, max_frames: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if max_frames == 0 {
+            return out;
+        }
+        let Some(mut st) = self.state.try_lock() else {
+            return out;
+        };
+        let used_idx = match st.rx_ring_io.read_u16(VRING_USED_IDX_OFF) {
+            Ok(v) => v,
+            Err(_) => return out,
+        };
+        if used_idx == st.rx_last_used_idx {
+            return out;
+        }
+        fence(Ordering::Acquire);
+        let mut reposted = 0u64;
+        for _ in 0..max_frames.min(RX_RING_SLOTS) {
+            if st.rx_last_used_idx == used_idx {
+                break;
+            }
+            let used_slot = (st.rx_last_used_idx % QUEUE_SIZE) as usize;
+            let Ok(desc_id) = st.rx_ring_io.read_u32(VRING_USED_RING_OFF + used_slot * 8) else {
+                break;
+            };
+            let Ok(total_written) = st.rx_ring_io.read_u32(VRING_USED_RING_OFF + used_slot * 8 + 4) else {
+                break;
+            };
+            st.rx_last_used_idx = st.rx_last_used_idx.wrapping_add(1);
+            let rx_slot = (desc_id as usize) % RX_RING_SLOTS;
+            let page_idx = rx_slot / 2;
+            let in_page_off = (rx_slot % 2) * SLOT_BUF_BYTES;
+            if total_written as usize > VIRTIO_NET_HDR_V1_LEN && total_written as usize <= SLOT_BUF_BYTES {
+                let eth_len = (total_written as usize) - VIRTIO_NET_HDR_V1_LEN;
+                let mut frame = alloc::vec![0u8; eth_len];
+                Self::read_bytes_from_iomem(
+                    &st.rx_pages[page_idx].io,
+                    in_page_off + VIRTIO_NET_HDR_V1_LEN,
+                    &mut frame,
+                );
+                st.snap.rx_packets += 1;
+                st.snap.rx_bytes += eth_len as u64;
+                out.push(frame);
+            }
+            let repost_slot = (st.rx_avail_idx % QUEUE_SIZE) as usize;
+            let _ = st.rx_ring_io.write_u16(VRING_AVAIL_RING_OFF + repost_slot * 2, rx_slot as u16);
+            st.rx_avail_idx = st.rx_avail_idx.wrapping_add(1);
+            reposted += 1;
+        }
+        if reposted > 0 {
+            fence(Ordering::SeqCst);
+            let new_avail = st.rx_avail_idx;
+            let _ = st.rx_ring_io.write_u16(VRING_AVAIL_IDX_OFF, new_avail);
+            st.snap.rx_reposted += reposted;
+            self.telemetry_seqlock.write(st.snap);
+            let notify_off = st.notify_base_off + (st.rx_notify_off as usize) * st.notify_mult;
+            if let Some(mmio) = st.notify_bar_mmio.try_access() {
+                let _ = mmio.write_u16(notify_off, 0);
+            }
+        }
+        out
     }
 
     /// Executes a 4-frame ARP probe burst across all 4 pipelined TX ring slots and drains any ARP reply.

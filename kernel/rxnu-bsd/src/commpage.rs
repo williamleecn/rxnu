@@ -242,18 +242,34 @@ pub fn build_commpage64_bytes(
 
 /// Updates the global `Commpage` preemption epoch (`+0x280`) via direct-mapped physical memory
 /// so every Ring 3 process across all `UserPmap` `CR3`s observes hardware preemption ticks live!
+/// Minimum interval (`250 us`) between CommPage `approx_time` updates, matching XNU
+/// `commpage_update_mach_approximate_time` tick granularity so syscalls avoid hot cache bounces.
+const COMMPAGE_APPROX_TIME_QUANTUM_NS: u64 = 250_000;
+static LAST_COMMPAGE_APPROX_NS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 pub fn update_global_commpage_approx_time(now_ns: u64) {
-    let _ = KERNEL_PMAP.write_u64_checked(
-        COMM_PAGE64_BASE_ADDR + (COMM_PAGE_APPROX_TIME_OFFSET as u64),
-        now_ns,
-    );
+    use core::sync::atomic::Ordering;
+    let prev = LAST_COMMPAGE_APPROX_NS.load(Ordering::Relaxed);
+    if now_ns.saturating_sub(prev) < COMMPAGE_APPROX_TIME_QUANTUM_NS {
+        return;
+    }
+    LAST_COMMPAGE_APPROX_NS.store(now_ns, Ordering::Relaxed);
+    if !rxnu_hal::mm::write_global_commpage_u64(COMM_PAGE_APPROX_TIME_OFFSET, now_ns) {
+        let _ = KERNEL_PMAP.write_u64_checked(
+            COMM_PAGE64_BASE_ADDR + (COMM_PAGE_APPROX_TIME_OFFSET as u64),
+            now_ns,
+        );
+    }
 }
 
 pub fn update_global_commpage_preempt_ticks(ticks: u64) {
-    let _ = KERNEL_PMAP.write_u64_checked(
-        COMM_PAGE64_BASE_ADDR + (COMM_PAGE_PREEMPT_TICKS_OFFSET as u64),
-        ticks,
-    );
+    if !rxnu_hal::mm::write_global_commpage_u64(COMM_PAGE_PREEMPT_TICKS_OFFSET, ticks) {
+        let _ = KERNEL_PMAP.write_u64_checked(
+            COMM_PAGE64_BASE_ADDR + (COMM_PAGE_PREEMPT_TICKS_OFFSET as u64),
+            ticks,
+        );
+    }
     update_global_commpage_approx_time(rxnu_hal::time::monotonic_ns());
 }
 

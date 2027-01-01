@@ -374,8 +374,33 @@ impl XnuSyscallRouter {
                     | F_ADDFILESIGS_INFO => {
                         super::fs_stat_attr_fcntl::handle_fcntl_addfilesigs(proc, fd, cmd, arg)
                     }
+                    F_SPECULATIVE_READ => {
+                        let _ = proc.fds.lock().get_fd_flags(fd)?;
+                        if arg == 0 {
+                            return Err(Errno::Efault);
+                        }
+                        let mut raw = [0u8; 24];
+                        proc.task
+                            .vm
+                            .lock()
+                            .read_user_into(arg, &mut raw)
+                            .map_err(Errno::from_kern_return)?;
+                        let fsr_offset = i64::from_le_bytes([
+                            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+                        ]);
+                        let fsr_length = i64::from_le_bytes([
+                            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+                        ]);
+                        if fsr_offset < 0 || fsr_length < 0 {
+                            return Err(Errno::Einval);
+                        }
+                        let foff = fsr_offset & !0x0FFF_i64;
+                        let foff_delta = fsr_offset - foff;
+                        let adj_len = fsr_length.checked_add(foff_delta).ok_or(Errno::Eoverflow)?;
+                        let _ = foff.checked_add(adj_len).ok_or(Errno::Eoverflow)?;
+                        Ok(0)
+                    }
                     F_CHECK_LV
-                    | F_SPECULATIVE_READ
                     | F_FINDSIGS
                     | F_RDADVISE
                     | F_NOCACHE

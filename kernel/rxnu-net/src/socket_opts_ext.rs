@@ -116,6 +116,7 @@ pub fn is_supported_sockopt(level: i32, optname: i32) -> bool {
                 | IPV6_2292DSTOPTS
                 | IPV6_2292RTHDR
                 | IPV6_2292PKTOPTIONS
+                | IPV6_CHECKSUM
                 | IPV6_V6ONLY
                 | IPV6_RECVTCLASS
                 | IPV6_TCLASS
@@ -124,6 +125,7 @@ pub fn is_supported_sockopt(level: i32, optname: i32) -> bool {
                 | IPV6_3542HOPLIMIT
                 | IPV6_RECVPKTINFO
                 | IPV6_DONTFRAG
+                | IPV6_PREFER_TEMPADDR
                 | IPV6_BOUND_IF
         ),
         6 => matches!(
@@ -188,6 +190,7 @@ pub(crate) fn default_sockopt_bytes(level: i32, optname: i32) -> Vec<u8> {
         (IPPROTO_IP, IP_MULTICAST_TTL | IP_MULTICAST_LOOP) => 1i32.to_le_bytes().to_vec(),
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => 64i32.to_le_bytes().to_vec(),
         (IPPROTO_IPV6, IPV6_MULTICAST_HOPS | IPV6_MULTICAST_LOOP) => 1i32.to_le_bytes().to_vec(),
+        (IPPROTO_IPV6, IPV6_CHECKSUM) => (-1i32).to_le_bytes().to_vec(),
         (6, TCP_KEEPINTVL) => 75i32.to_le_bytes().to_vec(),
         (6, TCP_KEEPCNT) => 8i32.to_le_bytes().to_vec(),
         (6, TCP_CONNECTIONTIMEOUT) => 75i32.to_le_bytes().to_vec(),
@@ -215,7 +218,8 @@ impl SocketOptsExt {
                 self.necp_listen_uuid.copy_from_slice(&val[..16]);
             }
             _ => {
-                self.opt_map.insert((level, optname), val.to_vec());
+                let normalized = normalize_sockopt_value(level, optname, val);
+                self.opt_map.insert((level, optname), normalized);
             }
         }
     }
@@ -303,4 +307,43 @@ pub(crate) fn lookup_loopback_peer_cached(
         g.loopback_peers.insert(peer_id, sid);
     }
     found
+}
+
+fn normalize_sockopt_value(level: i32, optname: i32, val: &[u8]) -> Vec<u8> {
+    let as_i32 = if val.len() >= 4 {
+        i32::from_le_bytes([val[0], val[1], val[2], val[3]])
+    } else if !val.is_empty() {
+        val[0] as i32
+    } else {
+        0
+    };
+    let clamped = match (level, optname) {
+        (IPPROTO_IP, IP_TTL) => as_i32.clamp(1, 255),
+        (IPPROTO_IP, IP_MULTICAST_TTL) => as_i32.clamp(0, 255),
+        (IPPROTO_IP, IP_TOS) | (IPPROTO_IPV6, IPV6_TCLASS) => as_i32 & 0xFF,
+        (IPPROTO_IP, IP_MULTICAST_LOOP | IP_RECVOPTS | IP_RECVDSTADDR | IP_PKTINFO | IP_RECVTOS | IP_DONTFRAG) => {
+            i32::from(as_i32 != 0)
+        }
+        (IPPROTO_IPV6, IPV6_UNICAST_HOPS | IPV6_MULTICAST_HOPS) => as_i32.clamp(-1, 255),
+        (
+            IPPROTO_IPV6,
+            IPV6_MULTICAST_LOOP
+                | IPV6_RECVTCLASS
+                | IPV6_RECVPKTINFO
+                | IPV6_PKTINFO
+                | IPV6_RECVHOPLIMIT
+                | IPV6_HOPLIMIT
+                | IPV6_DONTFRAG
+                | IPV6_PREFER_TEMPADDR,
+        ) => i32::from(as_i32 != 0),
+        (6, TCP_NOPUSH | TCP_NOOPT | TCP_SENDMOREACKS | TCP_ENABLE_ECN | TCP_FASTOPEN) => {
+            i32::from(as_i32 != 0)
+        }
+        (6, TCP_CONNECTIONTIMEOUT | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_NOTSENT_LOWAT) => {
+            as_i32.max(0)
+        }
+        (6, TCP_ADAPTIVE_READ_TIMEOUT | TCP_ADAPTIVE_WRITE_TIMEOUT) => as_i32.clamp(0, 10),
+        _ => return val.to_vec(),
+    };
+    clamped.to_le_bytes().to_vec()
 }

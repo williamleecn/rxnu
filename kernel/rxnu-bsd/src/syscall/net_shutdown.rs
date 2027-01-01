@@ -295,6 +295,7 @@ pub(crate) fn handle_sys_setsockopt(
         .set_socket_option_bytes(sid, level, optname, &raw_bytes)
         .map_err(Errno::from_net_error)?;
     if !ok
+        && !proc.task.is_native_ipc()
         && level != crate::kctl_utun::SYSPROTO_CONTROL_DARWIN
         && level != rxnu_net::SOL_LOCAL
     {

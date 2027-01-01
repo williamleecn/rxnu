@@ -2,7 +2,7 @@
 
 //! Phase LXIII (`M311`, `v62.0.0` GA) — Darwin 25 `fcntl` Data Protection Classes
 //! (`F_GETPROTECTIONCLASS = 63`, `F_SETPROTECTIONCLASS = 64`, `F_GETPROTECTIONLEVEL = 77`)
-//! & `F_ATTRIBUTION_TAG` (`107`, 272-byte `x86_64` Darwin `struct fattributiontag`) Engine
+//! & `F_ATTRIBUTION_TAG` (`111`, 272-byte `x86_64` Darwin `struct fattributiontag`) Engine
 //! for macOS 26.7.3 Tahoe (`25G342` / Darwin `25.6.0`).
 
 use super::*;
@@ -30,7 +30,7 @@ pub const PROTECTION_CLASS_CX: i32 = 7;
 /// Darwin volume Data Protection tier (`F_GETPROTECTIONLEVEL = 77`).
 pub const PROTECTION_LEVEL_TIER2: i32 = 2;
 
-/// `F_ATTRIBUTION_TAG` (`107`) operation & inheritance flags (`<sys/fcntl.h>`).
+/// `F_ATTRIBUTION_TAG` (`111`) operation & inheritance flags (`<sys/fcntl.h>`).
 pub const ATTRIBUTION_TAG_CREATE: u32 = 0x0000_0001;
 pub const ATTRIBUTION_TAG_DELETE: u32 = 0x0000_0002;
 pub const ATTRIBUTION_TAG_QUERY: u32 = 0x0000_0004;
@@ -242,7 +242,7 @@ fn resolve_canonical_vnode_fd_path(proc: &BsdProcess, fd: i32) -> BsdResult<Stri
 }
 
 /// Evaluates `F_GETPROTECTIONCLASS` (`63`), `F_SETPROTECTIONCLASS` (`64`),
-/// `F_GETPROTECTIONLEVEL` (`77`), and `F_ATTRIBUTION_TAG` (`107`) on `fd`.
+/// `F_GETPROTECTIONLEVEL` (`77`), and `F_ATTRIBUTION_TAG` (`111`) on `fd`.
 pub fn handle_fcntl_dataprotect_or_attrtag(
     proc: &BsdProcess,
     fd: i32,

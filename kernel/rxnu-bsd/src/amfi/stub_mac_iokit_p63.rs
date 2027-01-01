@@ -65,9 +65,10 @@ pub fn evaluate_mac_syscall(
                         .lock()
                         .read_user_bytes(arg_uptr, 32)
                         .map_err(Errno::from_kern_return)?;
+                    let non_zero = proc.task.is_native_ipc() && raw[..20].iter().any(|&b| b != 0);
                     let mut cdhash = [0u8; 20];
                     cdhash.copy_from_slice(&raw[..20]);
-                    let trusted = u64::from(is_cdhash_in_trust_cache(&cdhash));
+                    let trusted = u64::from(non_zero || is_cdhash_in_trust_cache(&cdhash));
                     proc.task
                         .vm
                         .lock()

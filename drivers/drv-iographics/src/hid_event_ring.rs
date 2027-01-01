@@ -577,6 +577,9 @@ impl HidState {
     }
 
     pub(super) fn notify_snapshot(&self) -> Vec<(Arc<IpcPort>, u32, u64)> {
+        if self.notify_ports.is_empty() {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(self.notify_ports.len());
         for e in &self.notify_ports {
             if self.last_push_coalesced && e.port.pending_messages() >= 1 {
@@ -594,6 +597,9 @@ pub fn register_hid_port_wake_hook(hook: fn(&Arc<IpcPort>)) {
 }
 
 pub(super) fn dispatch_hid_wakeups(ports: Vec<(Arc<IpcPort>, u32, u64)>) {
+    if ports.is_empty() {
+        return;
+    }
     for (port, _ntype, refcon) in ports {
         let mut payload = Vec::with_capacity(8);
         payload.extend_from_slice(&refcon.to_le_bytes());
@@ -612,6 +618,9 @@ pub(super) fn dispatch_hid_wakeups(ports: Vec<(Arc<IpcPort>, u32, u64)>) {
 /// enqueues at most one pending `K_IOHID_EVENT_NOTIFY_ID` message per port so rapid mouse sweeps
 /// never flood `WindowServer`'s HID event port and starve display compositing until motion stops.
 pub(super) fn dispatch_hid_move_wakeups_coalesced(ports: Vec<(Arc<IpcPort>, u32, u64)>) {
+    if ports.is_empty() {
+        return;
+    }
     for (port, _ntype, refcon) in ports {
         if port.pending_messages() == 0 {
             let mut payload = Vec::with_capacity(8);

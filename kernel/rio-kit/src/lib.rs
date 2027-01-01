@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::{IpcPort, KObjectOps, KernReturn, KernelObject};
 use rxnu_osserialize::{encode_binary, OsValue, PropMap};
 
@@ -133,12 +133,12 @@ pub struct RegistryEntry {
     entry_id: u64,
     name: String,
     class_name: String,
-    static_props: IrqSpinLock<PropMap>,
-    service: IrqSpinLock<Option<Arc<dyn ServiceInstance>>>,
+    static_props: IrqRwLock<PropMap>,
+    service: IrqRwLock<Option<Arc<dyn ServiceInstance>>>,
     self_weak: IrqSpinLock<Weak<RegistryEntry>>,
     kobject_port: IrqSpinLock<Weak<IpcPort>>,
-    parent: IrqSpinLock<Option<Weak<RegistryEntry>>>,
-    pub(crate) children: IrqSpinLock<Vec<Arc<RegistryEntry>>>,
+    parent: IrqRwLock<Option<Weak<RegistryEntry>>>,
+    pub(crate) children: IrqRwLock<Vec<Arc<RegistryEntry>>>,
 }
 
 impl RegistryEntry {
@@ -150,12 +150,12 @@ impl RegistryEntry {
             entry_id,
             name: name.to_string(),
             class_name: class_name.to_string(),
-            static_props: IrqSpinLock::new(props),
-            service: IrqSpinLock::new(None),
+            static_props: IrqRwLock::new(props),
+            service: IrqRwLock::new(None),
             self_weak: IrqSpinLock::new(Weak::new()),
             kobject_port: IrqSpinLock::new(Weak::new()),
-            parent: IrqSpinLock::new(None),
-            children: IrqSpinLock::new(Vec::new()),
+            parent: IrqRwLock::new(None),
+            children: IrqRwLock::new(Vec::new()),
         });
         *arc.self_weak.lock() = Arc::downgrade(&arc);
         arc
@@ -170,7 +170,7 @@ impl RegistryEntry {
         props.insert("CFBundleIdentifier", OsValue::string(bundle_id));
         let cls = service.class_name();
         let node = Self::new(name, cls, props);
-        *node.service.lock() = Some(service);
+        *node.service.write() = Some(service);
         node
     }
 
@@ -190,12 +190,12 @@ impl RegistryEntry {
     }
 
     pub fn service_instance(&self) -> Option<Arc<dyn ServiceInstance>> {
-        self.service.lock().clone()
+        self.service.read().clone()
     }
 
     /// Returns the ordered superclass chain for this `RegistryEntry` (immediate parent first).
     pub fn superclasses(&self) -> &'static [&'static str] {
-        if let Some(svc) = self.service.lock().as_ref() {
+        if let Some(svc) = self.service.read().as_ref() {
             let custom = svc.superclasses();
             if custom != ["IOService"] {
                 return custom;
@@ -253,7 +253,7 @@ impl RegistryEntry {
 
     /// Inserts or updates a single static property on this `RegistryEntry`.
     pub fn set_property(&self, key: &str, val: OsValue) {
-        self.static_props.lock().insert(key, val);
+        self.static_props.write().insert(key, val);
     }
 
     /// Creates a child `RegistryEntry` backed by `service` and attaches it to `self`.
@@ -273,21 +273,21 @@ impl RegistryEntry {
         if let Some(parent_arc) = self.upgrade_self() {
             Self::attach_child(&parent_arc, Arc::clone(&child));
         } else {
-            self.children.lock().push(Arc::clone(&child));
+            self.children.write().push(Arc::clone(&child));
         }
         child
     }
 
     pub fn attach_child(parent: &Arc<Self>, child: Arc<Self>) {
-        *child.parent.lock() = Some(Arc::downgrade(parent));
-        parent.children.lock().push(child);
+        *child.parent.write() = Some(Arc::downgrade(parent));
+        parent.children.write().push(child);
     }
 
     pub fn detach_child(&self, child: &Arc<Self>) -> bool {
-        let mut g = self.children.lock();
+        let mut g = self.children.write();
         if let Some(pos) = g.iter().position(|c| c.entry_id() == child.entry_id()) {
             let removed = g.remove(pos);
-            *removed.parent.lock() = None;
+            *removed.parent.write() = None;
             true
         } else {
             false
@@ -295,7 +295,7 @@ impl RegistryEntry {
     }
 
     pub fn wait_quiet(&self, caller_pid: u32) -> Result<(), KernReturn> {
-        let svc_opt = self.service.lock().clone();
+        let svc_opt = self.service.read().clone();
         if let Some(svc) = svc_opt {
             svc.wait_quiet(caller_pid)
         } else {
@@ -308,16 +308,16 @@ impl RegistryEntry {
     }
 
     pub fn parent(&self) -> Option<Arc<RegistryEntry>> {
-        self.parent.lock().as_ref().and_then(|w| w.upgrade())
+        self.parent.read().as_ref().and_then(|w| w.upgrade())
     }
 
     pub fn children(&self) -> Vec<Arc<RegistryEntry>> {
-        self.children.lock().clone()
+        self.children.read().clone()
     }
 
     pub fn snapshot_properties(&self) -> PropMap {
-        let mut map = self.static_props.lock().clone();
-        if let Some(ref svc) = *self.service.lock() {
+        let mut map = self.static_props.read().clone();
+        if let Some(ref svc) = *self.service.read() {
             svc.export_properties(&mut map);
         }
         map
@@ -325,7 +325,7 @@ impl RegistryEntry {
 
     /// Returns the user-facing serialized property dictionary (`IORegistryEntryCreateCFProperties`).
     pub fn snapshot_user_properties(&self) -> PropMap {
-        if let Some(ref svc) = *self.service.lock() {
+        if let Some(ref svc) = *self.service.read() {
             if let Some(custom) = svc.override_serialized_properties() {
                 return custom;
             }
@@ -336,7 +336,7 @@ impl RegistryEntry {
     /// Queries a single property by key, consulting any service-specific alias resolver first
     /// and normalizing `<GUID>:<Name>` NVRAM keys on `IODeviceTree:/options` (`IODTNVRAM`).
     pub fn lookup_service_property(&self, key: &str) -> Option<OsValue> {
-        if let Some(ref svc) = *self.service.lock() {
+        if let Some(ref svc) = *self.service.read() {
             if let Some(v) = svc.get_single_property(key) {
                 return Some(v);
             }
@@ -372,7 +372,7 @@ impl RegistryEntry {
 
     /// Invokes `ServiceInstance::set_properties` (`IORegistryEntrySetCFProperties`, MIG `2828`).
     pub fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        let guard = self.service.lock();
+        let guard = self.service.read();
         let svc = guard.as_ref().ok_or(KernReturn::IoUnsupported)?;
         svc.set_properties(creds, props)
     }
@@ -388,7 +388,7 @@ impl RegistryEntry {
         connect_type: u32,
         init_props: Option<&OsValue>,
     ) -> Result<Arc<IpcPort>, KernReturn> {
-        let svc = self.service.lock().clone().ok_or(KernReturn::IoUnsupported)?;
+        let svc = self.service.read().clone().ok_or(KernReturn::IoUnsupported)?;
         let client = svc.new_user_client(creds, connect_type, init_props)?;
         let owner = client.service_entry().or_else(|| self.upgrade_self());
         Ok(UserClientKObject::into_port_with_service(client, owner))
