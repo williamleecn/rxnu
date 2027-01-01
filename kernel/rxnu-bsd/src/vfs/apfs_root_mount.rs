@@ -39,7 +39,7 @@ impl OidPathFifoCache {
         if self.map.contains_key(&key) {
             return;
         }
-        while self.map.len() >= 32_768 {
+        while self.map.len() >= APFS_OID_PATH_SHARD_CAP {
             if let Some(evict) = self.order.pop_front() {
                 self.map.remove(&evict);
             } else {
@@ -51,17 +51,46 @@ impl OidPathFifoCache {
     }
 }
 
-static GLOBAL_APFS_OID_PATH_MAP: IrqRwLock<OidPathFifoCache> =
-    IrqRwLock::new(OidPathFifoCache::new());
+const APFS_OID_PATH_SHARDS: usize = 16;
+const APFS_OID_PATH_SHARD_CAP: usize = 2_048; // 16 * 2,048 = 32,768 total
+
+#[repr(align(64))]
+struct AlignedApfsOidShard(IrqRwLock<OidPathFifoCache>);
+
+impl AlignedApfsOidShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(OidPathFifoCache::new()))
+    }
+}
+
+#[inline]
+fn apfs_oid_shard(oid: u64) -> &'static IrqRwLock<OidPathFifoCache> {
+    let mut z = oid.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    &GLOBAL_APFS_OID_PATH_MAP[((z ^ (z >> 31)) as usize) & (APFS_OID_PATH_SHARDS - 1)].0
+}
+
+static GLOBAL_APFS_OID_PATH_MAP: [AlignedApfsOidShard; APFS_OID_PATH_SHARDS] = [
+    AlignedApfsOidShard::new(), AlignedApfsOidShard::new(),
+    AlignedApfsOidShard::new(), AlignedApfsOidShard::new(),
+    AlignedApfsOidShard::new(), AlignedApfsOidShard::new(),
+    AlignedApfsOidShard::new(), AlignedApfsOidShard::new(),
+    AlignedApfsOidShard::new(), AlignedApfsOidShard::new(),
+    AlignedApfsOidShard::new(), AlignedApfsOidShard::new(),
+    AlignedApfsOidShard::new(), AlignedApfsOidShard::new(),
+    AlignedApfsOidShard::new(), AlignedApfsOidShard::new(),
+];
 
 pub(super) fn record_apfs_oid_path(volume_cache_ns: u64, oid: u64, path: &str) {
     if oid >= 2 && path.starts_with('/') && !path.contains('\0') {
         let key = (volume_cache_ns, oid);
-        if GLOBAL_APFS_OID_PATH_MAP.read().contains_key(&key) {
+        let shard = apfs_oid_shard(oid);
+        if shard.read().contains_key(&key) {
             return;
         }
         let owned_path = String::from(path);
-        GLOBAL_APFS_OID_PATH_MAP.write().insert_fifo(key, owned_path);
+        shard.write().insert_fifo(key, owned_path);
     }
 }
 
@@ -195,7 +224,7 @@ impl RamFs {
     pub(super) fn lookup_cached_apfs_oid_for_fsgetpath(&self, objid: u64) -> Option<String> {
         let sys_ns = self.apfs_root.read().as_ref().map(|a| a.volume_cache_ns);
         let data_ns = self.apfs_data_lazy.read().as_ref().map(|d| d.volume_cache_ns);
-        let g = GLOBAL_APFS_OID_PATH_MAP.read();
+        let g = apfs_oid_shard(objid).read();
         if let Some(ns) = sys_ns {
             if let Some(cp) = g.get(&(ns, objid)) {
                 let cp = cp.clone();
@@ -220,7 +249,7 @@ impl RamFs {
 
     pub(super) fn resolve_apfs_oid_for_fsgetpath(&self, objid: u64) -> Option<String> {
         let apfs = self.apfs_root.read().clone()?;
-        let cached_oid_path = GLOBAL_APFS_OID_PATH_MAP
+        let cached_oid_path = apfs_oid_shard(objid)
             .read()
             .get(&(apfs.volume_cache_ns, objid))
             .cloned();

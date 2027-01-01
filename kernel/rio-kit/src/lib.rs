@@ -9,7 +9,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::{IpcPort, KObjectOps, KernReturn, KernelObject};
@@ -114,14 +114,20 @@ pub trait ServiceInstance: Send + Sync + 'static {
 
 pub type MachPortWakeHookFn = fn(&Arc<IpcPort>);
 
-static MACH_PORT_WAKE_HOOK: IrqSpinLock<Option<MachPortWakeHookFn>> = IrqSpinLock::new(None);
+static HAS_MACH_PORT_WAKE_HOOK: AtomicBool = AtomicBool::new(false);
+static MACH_PORT_WAKE_HOOK: IrqRwLock<Option<MachPortWakeHookFn>> = IrqRwLock::new(None);
 
 pub fn register_mach_port_wake_hook(hook: MachPortWakeHookFn) {
-    *MACH_PORT_WAKE_HOOK.lock() = Some(hook);
+    let mut guard = MACH_PORT_WAKE_HOOK.write();
+    *guard = Some(hook);
+    HAS_MACH_PORT_WAKE_HOOK.store(true, Ordering::Release);
 }
 
 pub fn wake_mach_port(port: &Arc<IpcPort>) {
-    let hook_opt = *MACH_PORT_WAKE_HOOK.lock();
+    if !HAS_MACH_PORT_WAKE_HOOK.load(Ordering::Acquire) {
+        return;
+    }
+    let hook_opt = *MACH_PORT_WAKE_HOOK.read();
     if let Some(hook) = hook_opt {
         hook(port);
     }

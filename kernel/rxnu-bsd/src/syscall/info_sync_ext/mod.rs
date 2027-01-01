@@ -180,24 +180,52 @@ impl XnuSyscallRouter {
                     as i64)
             }
             SYS_ULOCK_WAIT_BSD | SYS_ULOCK_WAIT2_BSD => {
+                use crate::sched::ulock_consts::*;
+                const UL_FLAGS_MASK: u64 = 0xFFFF_FF00;
+                const ULF_WAIT_MASK: u64 = ULF_NO_ERRNO
+                    | ULF_DEADLINE
+                    | ULF_WAIT_WORKQ_DATA_CONTENTION
+                    | ULF_WAIT_CANCEL_POINT
+                    | ULF_WAIT_ADAPTIVE_SPIN
+    | 0x0478_0000;
                 let op_flags = frame.arg0_rdi;
                 let uaddr = frame.arg1_rsi;
                 let value = frame.arg2_rdx;
-                if uaddr == 0 {
-                    return Err(Errno::Einval);
+                let op = (op_flags & UL_OPCODE_MASK) as u32;
+                let flags = op_flags & UL_FLAGS_MASK;
+                let no_errno = (flags & ULF_NO_ERRNO) != 0;
+                let ulock_err = |e: Errno| -> BsdResult<i64> {
+                    if no_errno { Ok(-(e.code() as i64)) } else { Err(e) }
+                };
+                let valid_op = matches!(
+                    op,
+                    UL_COMPARE_AND_WAIT
+                        | UL_UNFAIR_LOCK
+                        | UL_COMPARE_AND_WAIT_SHARED
+                        | UL_UNFAIR_LOCK64_SHARED
+                        | UL_COMPARE_AND_WAIT64
+                        | UL_COMPARE_AND_WAIT64_SHARED
+                );
+                let is_u64 = matches!(
+                    op,
+                    UL_COMPARE_AND_WAIT64 | UL_COMPARE_AND_WAIT64_SHARED | UL_UNFAIR_LOCK64_SHARED
+                );
+                let align_mask = if is_u64 { 7u64 } else { 3u64 };
+                if !valid_op || (flags & ULF_WAIT_MASK) != flags || uaddr == 0 || (uaddr & align_mask) != 0 {
+                    return ulock_err(Errno::Einval);
                 }
-                let op = (op_flags & crate::sched::ulock_consts::UL_OPCODE_MASK) as u32;
-                let is_u64 = op == crate::sched::ulock_consts::UL_COMPARE_AND_WAIT64
-                    || op == crate::sched::ulock_consts::UL_COMPARE_AND_WAIT64_SHARED
-                    || op == crate::sched::ulock_consts::UL_UNFAIR_LOCK64_SHARED;
                 let cur = {
                     let mut vm = proc.task.vm.lock();
                     if is_u64 {
-                        let b = vm.read_user_bytes(uaddr, 8).map_err(Errno::from_kern_return)?;
-                        u64::from_le_bytes(b[0..8].try_into().unwrap())
+                        match vm.read_user_bytes(uaddr, 8) {
+                            Ok(b) => u64::from_le_bytes(b[0..8].try_into().unwrap()),
+                            Err(kr) => return ulock_err(Errno::from_kern_return(kr)),
+                        }
                     } else {
-                        let b = vm.read_user_bytes(uaddr, 4).map_err(Errno::from_kern_return)?;
-                        u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64
+                        match vm.read_user_bytes(uaddr, 4) {
+                            Ok(b) => u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64,
+                            Err(kr) => return ulock_err(Errno::from_kern_return(kr)),
+                        }
                     }
                 };
                 if (is_u64 && cur != value) || (!is_u64 && (cur as u32) != (value as u32)) {
@@ -209,11 +237,44 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
             SYS_ULOCK_WAKE_BSD => {
+                use crate::sched::ulock_consts::*;
+                const UL_FLAGS_MASK: u64 = 0xFFFF_FF00;
+                const ULF_WAKE_MASK: u64 =
+                    ULF_NO_ERRNO | ULF_WAKE_ALL | ULF_WAKE_THREAD | ULF_WAKE_ALLOW_NON_OWNER | 0x0000_0800;
                 let op_flags = frame.arg0_rdi;
                 let uaddr = frame.arg1_rsi;
-                let wake_all = (op_flags & crate::sched::ulock_consts::ULF_WAKE_ALL) != 0;
-                if uaddr == 0 {
-                    return Err(Errno::Einval);
+                let op = (op_flags & UL_OPCODE_MASK) as u32;
+                let flags = op_flags & UL_FLAGS_MASK;
+                let no_errno = (flags & ULF_NO_ERRNO) != 0;
+                let ulock_err = |e: Errno| -> BsdResult<i64> {
+                    if no_errno { Ok(-(e.code() as i64)) } else { Err(e) }
+                };
+                let valid_op = matches!(
+                    op,
+                    UL_COMPARE_AND_WAIT
+                        | UL_UNFAIR_LOCK
+                        | UL_COMPARE_AND_WAIT_SHARED
+                        | UL_UNFAIR_LOCK64_SHARED
+                        | UL_COMPARE_AND_WAIT64
+                        | UL_COMPARE_AND_WAIT64_SHARED
+                );
+                let set_owner = op == UL_UNFAIR_LOCK || op == UL_UNFAIR_LOCK64_SHARED;
+                let is_u64 = matches!(
+                    op,
+                    UL_COMPARE_AND_WAIT64 | UL_COMPARE_AND_WAIT64_SHARED | UL_UNFAIR_LOCK64_SHARED
+                );
+                let align_mask = if is_u64 { 7u64 } else { 3u64 };
+                let wake_all = (flags & ULF_WAKE_ALL) != 0;
+                let wake_thread_flag = (flags & ULF_WAKE_THREAD) != 0;
+                let allow_non_owner = (flags & ULF_WAKE_ALLOW_NON_OWNER) != 0;
+                if !valid_op
+                    || (flags & ULF_WAKE_MASK) != flags
+                    || uaddr == 0
+                    || (uaddr & align_mask) != 0
+                    || (wake_thread_flag && (wake_all || set_owner))
+                    || (allow_non_owner && !set_owner)
+                {
+                    return ulock_err(Errno::Einval);
                 }
                 let key = crate::sched::ulock_turnstile::resolve_ulock_key(proc, op_flags, uaddr);
                 let woken = crate::sched::ulock_turnstile::pop_turnstile_waiters_priority_ordered(
@@ -221,7 +282,7 @@ impl XnuSyscallRouter {
                     wake_all,
                     None,
                 );
-                if woken.is_empty() && (op_flags & crate::sched::ulock_consts::ULF_NO_ERRNO) == 0 {
+                if woken.is_empty() && !no_errno {
                     return Err(Errno::Enoent);
                 }
                 Ok(woken.len() as i64)

@@ -15,17 +15,47 @@ use super::*;
 use rxnu_hal::sync::IrqRwLock;
 use rxnu_hfsplus::HfsNodeKind;
 
-static GLOBAL_HFS_CNID_PATH_MAP: IrqRwLock<BTreeMap<u64, String>> =
-    IrqRwLock::new(BTreeMap::new());
+const HFS_CNID_PATH_SHARDS: usize = 16;
+const HFS_CNID_PATH_SHARD_CAP: usize = 1_024; // 16 * 1,024 = 16,384 total
+
+#[repr(align(64))]
+struct AlignedHfsCnidShard(IrqRwLock<BTreeMap<u64, String>>);
+
+impl AlignedHfsCnidShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+fn hfs_cnid_shard(cnid: u64) -> &'static IrqRwLock<BTreeMap<u64, String>> {
+    let mut z = cnid.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    &GLOBAL_HFS_CNID_PATH_MAP[((z ^ (z >> 31)) as usize) & (HFS_CNID_PATH_SHARDS - 1)].0
+}
+
+static GLOBAL_HFS_CNID_PATH_MAP: [AlignedHfsCnidShard; HFS_CNID_PATH_SHARDS] = [
+    AlignedHfsCnidShard::new(), AlignedHfsCnidShard::new(),
+    AlignedHfsCnidShard::new(), AlignedHfsCnidShard::new(),
+    AlignedHfsCnidShard::new(), AlignedHfsCnidShard::new(),
+    AlignedHfsCnidShard::new(), AlignedHfsCnidShard::new(),
+    AlignedHfsCnidShard::new(), AlignedHfsCnidShard::new(),
+    AlignedHfsCnidShard::new(), AlignedHfsCnidShard::new(),
+    AlignedHfsCnidShard::new(), AlignedHfsCnidShard::new(),
+    AlignedHfsCnidShard::new(), AlignedHfsCnidShard::new(),
+];
 
 fn record_hfs_cnid_path(cnid: u32, path: &str) {
     if cnid >= 2 && path.starts_with('/') && !path.contains('\0') {
-        if GLOBAL_HFS_CNID_PATH_MAP.read().contains_key(&(cnid as u64)) {
+        let key = cnid as u64;
+        let shard = hfs_cnid_shard(key);
+        if shard.read().contains_key(&key) {
             return;
         }
-        let mut g = GLOBAL_HFS_CNID_PATH_MAP.write();
-        if g.len() < 16_384 {
-            g.entry(cnid as u64).or_insert_with(|| String::from(path));
+        let mut g = shard.write();
+        if g.len() < HFS_CNID_PATH_SHARD_CAP {
+            g.entry(key).or_insert_with(|| String::from(path));
         }
     }
 }
@@ -137,7 +167,7 @@ impl RamFs {
             if let Some(p) = self.lookup_cached_apfs_oid_for_fsgetpath(objid) {
                 return Ok(p);
             }
-            if let Some(cp) = GLOBAL_HFS_CNID_PATH_MAP.read().get(&objid).cloned() {
+            if let Some(cp) = hfs_cnid_shard(objid).read().get(&objid).cloned() {
                 if !self.is_whiteout_unlocked(&cp) {
                     return Ok(cp);
                 }
@@ -152,7 +182,7 @@ impl RamFs {
                 }
             }
         }
-        let cached_cnid_path = GLOBAL_HFS_CNID_PATH_MAP.read().get(&objid).cloned();
+        let cached_cnid_path = hfs_cnid_shard(objid).read().get(&objid).cloned();
         if let Some(cp) = cached_cnid_path {
             if !self.is_whiteout_unlocked(&cp) {
                 return Ok(cp);

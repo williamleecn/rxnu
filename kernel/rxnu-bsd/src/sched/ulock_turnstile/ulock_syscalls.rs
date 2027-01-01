@@ -153,12 +153,23 @@ impl Drop for UlockWaitInFlightGuard {
     #[inline] fn drop(&mut self) { ULOCK_WAIT_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst); }
 }
 
+const UL_FLAGS_MASK: u64 = 0xFFFF_FF00;
+const ULF_WAIT_MASK: u64 = ULF_NO_ERRNO
+    | ULF_DEADLINE
+    | ULF_WAIT_WORKQ_DATA_CONTENTION
+    | ULF_WAIT_CANCEL_POINT
+    | ULF_WAIT_ADAPTIVE_SPIN
+    | 0x0478_0000;
+const ULF_WAKE_MASK: u64 =
+    ULF_NO_ERRNO | ULF_WAKE_ALL | ULF_WAKE_THREAD | ULF_WAKE_ALLOW_NON_OWNER | 0x0000_0800;
+
 pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> SyscallAction {
     ULOCK_WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
     let op_flags = frame.arg0_rdi;
     let op = (op_flags & UL_OPCODE_MASK) as u32;
-    let no_errno = (op_flags & ULF_NO_ERRNO) != 0;
-    if !is_valid_ulock_opcode(op) {
+    let flags = op_flags & UL_FLAGS_MASK;
+    let no_errno = (flags & ULF_NO_ERRNO) != 0;
+    if !is_valid_ulock_opcode(op) || (flags & ULF_WAIT_MASK) != flags {
         return ulock_err_action(Errno::Einval, no_errno);
     }
 
@@ -322,15 +333,21 @@ pub(crate) fn handle_ulock_wake(frame: &SyscallFrame) -> SyscallAction {
     ULOCK_WAKE_CALLS.fetch_add(1, Ordering::Relaxed);
     let op_flags = frame.arg0_rdi;
     let op = (op_flags & UL_OPCODE_MASK) as u32;
-    let no_errno = (op_flags & ULF_NO_ERRNO) != 0;
-    if !is_valid_ulock_opcode(op) {
+    let flags = op_flags & UL_FLAGS_MASK;
+    let no_errno = (flags & ULF_NO_ERRNO) != 0;
+    let set_owner = op == UL_UNFAIR_LOCK || op == UL_UNFAIR_LOCK64_SHARED;
+    if !is_valid_ulock_opcode(op) || (flags & ULF_WAKE_MASK) != flags {
         return ulock_err_action(Errno::Einval, no_errno);
     }
 
     let uaddr = frame.arg1_rsi;
-    let wake_all = (op_flags & ULF_WAKE_ALL) != 0;
-    let wake_thread_flag = (op_flags & ULF_WAKE_THREAD) != 0;
-    if wake_all && wake_thread_flag {
+    let wake_all = (flags & ULF_WAKE_ALL) != 0;
+    let wake_thread_flag = (flags & ULF_WAKE_THREAD) != 0;
+    let allow_non_owner = (flags & ULF_WAKE_ALLOW_NON_OWNER) != 0;
+    if uaddr == 0
+        || (wake_thread_flag && (wake_all || set_owner))
+        || (allow_non_owner && !set_owner)
+    {
         return ulock_err_action(Errno::Einval, no_errno);
     }
 

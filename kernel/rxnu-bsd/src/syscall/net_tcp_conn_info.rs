@@ -9,7 +9,7 @@ mod net_tcp_conn_info_p63;
 pub use self::net_tcp_conn_info_p63::*;
 
 use alloc::collections::BTreeMap;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard};
 use rxnu_net::{NetStack, SocketInspectSnapshot, AF_INET, AF_INET6, SOCK_STREAM};
 
 use crate::errno::{BsdResult, Errno};
@@ -27,6 +27,9 @@ pub const TCP_RXT_CONNDROPTIME: i32 = 0x80;
 pub const TCP_RXT_FINDROP: i32 = 0x100;
 pub const TCP_KEEPINTVL: i32 = 0x101;
 pub const TCP_KEEPCNT: i32 = 0x102;
+pub const TCP_SENDMOREACKS: i32 = 0x103;
+pub const TCP_ENABLE_ECN: i32 = 0x104;
+pub const TCP_FASTOPEN: i32 = 0x105;
 pub const TCP_CONNECTION_INFO: i32 = 0x106;
 pub const TCP_NOTSENT_LOWAT: i32 = 0x201;
 
@@ -174,12 +177,12 @@ pub enum TcpSocketOrigin {
     Socketpair,
 }
 
-const TCP_OPT_IDS: [i32; 10] = [
+const TCP_OPT_IDS: [i32; 13] = [
     TCP_NODELAY_OPT, TCP_KEEPALIVE, TCP_CONNECTIONTIMEOUT, TCP_ADAPTIVE_READ_TIMEOUT,
     TCP_ADAPTIVE_WRITE_TIMEOUT, TCP_RXT_CONNDROPTIME, TCP_RXT_FINDROP, TCP_KEEPINTVL,
-    TCP_KEEPCNT, TCP_NOTSENT_LOWAT,
+    TCP_KEEPCNT, TCP_SENDMOREACKS, TCP_ENABLE_ECN, TCP_FASTOPEN, TCP_NOTSENT_LOWAT,
 ];
-const DEFAULT_TCP_OPTS: [u32; 10] = [0, 7_200, 75, 0, 0, 0, 0, 75, 8, 0];
+const DEFAULT_TCP_OPTS: [u32; 13] = [0, 7_200, 75, 0, 0, 0, 0, 75, 8, 0, 0, 0, 0];
 
 #[inline]
 fn tcp_opt_slot(optname: i32) -> Option<usize> {
@@ -189,7 +192,7 @@ fn tcp_opt_slot(optname: i32) -> Option<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpSocketOptMeta {
     pub origin: TcpSocketOrigin,
-    pub tcp_opts: [u32; 10],
+    pub tcp_opts: [u32; 13],
     pub np_extensions: SoNpExtensionsWire,
     pub tx_packets: u64,
     pub tx_bytes: u64,
@@ -216,8 +219,109 @@ impl TcpSocketOptMeta {
     }
 }
 
-static TCP_SOCKET_OPT_TABLE: IrqSpinLock<BTreeMap<usize, TcpSocketOptMeta>> =
-    IrqSpinLock::new(BTreeMap::new());
+pub const TCP_OPT_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct TcpOptShard(IrqRwLock<BTreeMap<usize, TcpSocketOptMeta>>);
+
+impl TcpOptShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+pub const fn splitmix64_mix(key: usize) -> usize {
+    let mut z = (key as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) as usize
+}
+
+#[inline]
+pub const fn tcp_opt_shard_index(key: usize) -> usize {
+    splitmix64_mix(key) & (TCP_OPT_SHARDS - 1)
+}
+
+#[inline]
+pub const fn tcp_opt_shard_count() -> usize {
+    TCP_OPT_SHARDS
+}
+
+#[inline]
+pub const fn tcp_opt_shard_align() -> usize {
+    core::mem::align_of::<TcpOptShard>()
+}
+
+struct ShardedTcpOptTable {
+    shards: [TcpOptShard; TCP_OPT_SHARDS],
+}
+
+impl ShardedTcpOptTable {
+    const fn new() -> Self {
+        Self {
+            shards: [
+                TcpOptShard::new(), TcpOptShard::new(), TcpOptShard::new(), TcpOptShard::new(),
+                TcpOptShard::new(), TcpOptShard::new(), TcpOptShard::new(), TcpOptShard::new(),
+                TcpOptShard::new(), TcpOptShard::new(), TcpOptShard::new(), TcpOptShard::new(),
+                TcpOptShard::new(), TcpOptShard::new(), TcpOptShard::new(), TcpOptShard::new(),
+            ],
+        }
+    }
+
+    #[inline]
+    fn shard_for_key(&self, key: usize) -> &IrqRwLock<BTreeMap<usize, TcpSocketOptMeta>> {
+        &self.shards[tcp_opt_shard_index(key)].0
+    }
+
+    #[inline]
+    fn read_key(&self, key: usize) -> Option<TcpSocketOptMeta> {
+        self.shard_for_key(key).read().get(&key).copied()
+    }
+
+    #[inline]
+    fn insert_key(&self, key: usize, meta: TcpSocketOptMeta) {
+        self.shard_for_key(key).write().insert(key, meta);
+    }
+
+    #[inline]
+    fn remove_key(&self, key: usize) -> Option<TcpSocketOptMeta> {
+        self.shard_for_key(key).write().remove(&key)
+    }
+
+    #[inline]
+    fn lock(&self) -> TcpOptTableLock<'_> {
+        TcpOptTableLock { table: self, guard: None }
+    }
+}
+
+struct TcpOptTableLock<'a> {
+    table: &'a ShardedTcpOptTable,
+    guard: Option<IrqRwWriteGuard<'a, BTreeMap<usize, TcpSocketOptMeta>>>,
+}
+
+impl<'a> TcpOptTableLock<'a> {
+    #[inline]
+    fn entry(&mut self, key: usize) -> TcpOptEntryHandle<'_, 'a> {
+        self.guard = None;
+        self.guard = Some(self.table.shard_for_key(key).write());
+        TcpOptEntryHandle { guard: self.guard.as_mut().unwrap(), key }
+    }
+}
+
+struct TcpOptEntryHandle<'g, 'a> {
+    guard: &'g mut IrqRwWriteGuard<'a, BTreeMap<usize, TcpSocketOptMeta>>,
+    key: usize,
+}
+
+impl<'g, 'a> TcpOptEntryHandle<'g, 'a> {
+    #[inline]
+    fn or_default(self) -> &'g mut TcpSocketOptMeta {
+        self.guard.entry(self.key).or_default()
+    }
+}
+
+static TCP_SOCKET_OPT_TABLE: ShardedTcpOptTable = ShardedTcpOptTable::new();
 
 #[inline]
 pub fn socket_opt_table_key(net_stack: &NetStack, sid: u32) -> usize {
@@ -225,9 +329,19 @@ pub fn socket_opt_table_key(net_stack: &NetStack, sid: u32) -> usize {
         ^ ((sid as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
+#[inline]
+pub fn read_socket_opt_meta(net_stack: &NetStack, sid: u32) -> Option<TcpSocketOptMeta> {
+    TCP_SOCKET_OPT_TABLE.read_key(socket_opt_table_key(net_stack, sid))
+}
+
+#[inline]
+pub fn remove_socket_opt_meta(net_stack: &NetStack, sid: u32) -> Option<TcpSocketOptMeta> {
+    TCP_SOCKET_OPT_TABLE.remove_key(socket_opt_table_key(net_stack, sid))
+}
+
 pub fn note_socket_opened(net_stack: &NetStack, sid: u32, origin: TcpSocketOrigin) {
     let key = socket_opt_table_key(net_stack, sid);
-    TCP_SOCKET_OPT_TABLE.lock().insert(key, TcpSocketOptMeta::with_origin(origin));
+    TCP_SOCKET_OPT_TABLE.insert_key(key, TcpSocketOptMeta::with_origin(origin));
     if origin == TcpSocketOrigin::AcceptedServer {
         let _ = sync_socket_opt_meta(net_stack, sid);
     }
@@ -265,7 +379,10 @@ pub fn sync_socket_opt_meta(net_stack: &NetStack, sid: u32) -> TcpSocketOptMeta 
     };
     let key = socket_opt_table_key(net_stack, sid);
     if snap.sock_type != SOCK_STREAM {
-        return *TCP_SOCKET_OPT_TABLE.lock().entry(key).or_default();
+        if let Some(meta) = TCP_SOCKET_OPT_TABLE.read_key(key) {
+            return meta;
+        }
+        return *TCP_SOCKET_OPT_TABLE.shard_for_key(key).write().entry(key).or_default();
     }
     let rcv_nxt_self = net_stack.socket_rcv_nxt(sid).unwrap_or(0);
     let eof_self = net_stack.socket_eof_and_error(sid).0;
@@ -275,27 +392,41 @@ pub fn sync_socket_opt_meta(net_stack: &NetStack, sid: u32) -> TcpSocketOptMeta 
         (psid, net_stack.socket_rcv_nxt(psid).unwrap_or(0), net_stack.socket_eof_and_error(psid).0, net_stack.is_socket_shut_wr(psid))
     });
 
-    let mut table = TCP_SOCKET_OPT_TABLE.lock();
     let peer_origin = peer_live
-        .and_then(|(psid, _, _, _)| table.get(&socket_opt_table_key(net_stack, psid)).map(|m| m.origin))
+        .and_then(|(psid, _, _, _)| {
+            TCP_SOCKET_OPT_TABLE.read_key(socket_opt_table_key(net_stack, psid)).map(|m| m.origin)
+        })
         .unwrap_or(TcpSocketOrigin::Unknown);
-    let meta = table.entry(key).or_default();
 
-    if let Some((psid, rcv_nxt_peer, eof_peer, _)) = peer_live {
-        if meta.peer_data_snd_base.is_none() {
-            meta.peer_data_snd_base = infer_data_snd_base(psid, peer_origin, rcv_nxt_self);
+    let update_meta = |meta: &mut TcpSocketOptMeta| {
+        if let Some((psid, rcv_nxt_peer, eof_peer, _)) = peer_live {
+            if meta.peer_data_snd_base.is_none() {
+                meta.peer_data_snd_base = infer_data_snd_base(psid, peer_origin, rcv_nxt_self);
+            }
+            if let Some(self_base) = infer_data_snd_base(sid, meta.origin, rcv_nxt_peer) {
+                let tx = (rcv_nxt_peer.wrapping_sub(self_base) as u64)
+                    .saturating_sub(u64::from(shut_wr_self && eof_peer));
+                bump_counters(&mut meta.tx_bytes, &mut meta.tx_packets, tx);
+            }
         }
-        if let Some(self_base) = infer_data_snd_base(sid, meta.origin, rcv_nxt_peer) {
-            let tx = (rcv_nxt_peer.wrapping_sub(self_base) as u64)
-                .saturating_sub(u64::from(shut_wr_self && eof_peer));
-            bump_counters(&mut meta.tx_bytes, &mut meta.tx_packets, tx);
+        let fin_in = peer_live.map_or(eof_self && !shut_rd_self, |(_, _, _, sw)| sw && eof_self);
+        if let Some(peer_base) = meta.peer_data_snd_base {
+            let rx = (rcv_nxt_self.wrapping_sub(peer_base) as u64).saturating_sub(u64::from(fin_in));
+            bump_counters(&mut meta.rx_bytes, &mut meta.rx_packets, rx);
+        }
+    };
+
+    if let Some(existing) = TCP_SOCKET_OPT_TABLE.read_key(key) {
+        let mut candidate = existing;
+        update_meta(&mut candidate);
+        if candidate == existing {
+            return existing;
         }
     }
-    let fin_in = peer_live.map_or(eof_self && !shut_rd_self, |(_, _, _, sw)| sw && eof_self);
-    if let Some(peer_base) = meta.peer_data_snd_base {
-        let rx = (rcv_nxt_self.wrapping_sub(peer_base) as u64).saturating_sub(u64::from(fin_in));
-        bump_counters(&mut meta.rx_bytes, &mut meta.rx_packets, rx);
-    }
+
+    let mut shard = TCP_SOCKET_OPT_TABLE.shard_for_key(key).write();
+    let meta = shard.entry(key).or_default();
+    update_meta(meta);
     *meta
 }
 

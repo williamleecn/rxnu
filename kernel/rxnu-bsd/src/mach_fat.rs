@@ -58,8 +58,44 @@ impl BoundedFatSliceCache {
     }
 }
 
-static GLOBAL_FAT_SLICE_CACHE: IrqRwLock<BoundedFatSliceCache> =
-    IrqRwLock::new(BoundedFatSliceCache::new(MAX_CACHED_FAT_HEADERS));
+const FAT_SLICE_CACHE_SHARDS: usize = 16;
+const FAT_SLICE_SHARD_CAP: usize = MAX_CACHED_FAT_HEADERS / FAT_SLICE_CACHE_SHARDS;
+
+#[inline]
+fn fat_cache_shard_index(key: u64) -> usize {
+    let mut x = key.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((x ^ (x >> 31)) as usize) & (FAT_SLICE_CACHE_SHARDS - 1)
+}
+
+#[repr(align(64))]
+struct AlignedFatSliceShard(IrqRwLock<BoundedFatSliceCache>);
+
+impl AlignedFatSliceShard {
+    const fn new(cap: usize) -> Self {
+        Self(IrqRwLock::new(BoundedFatSliceCache::new(cap)))
+    }
+}
+
+static GLOBAL_FAT_SLICE_CACHE: [AlignedFatSliceShard; FAT_SLICE_CACHE_SHARDS] = [
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+    AlignedFatSliceShard::new(FAT_SLICE_SHARD_CAP),
+];
 static FAT_SLICE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Returns total hits in the Universal Fat Mach-O `x86_64` slice descriptor cache.
@@ -189,7 +225,11 @@ pub fn select_x86_64_fat_slice(
 pub fn query_x86_64_slice_range(source: &Arc<dyn FilePageSource>) -> BsdResult<Option<FatArchSlice>> {
     let cid = source.cache_id();
     if cid != 0 {
-        if let Some(cached) = GLOBAL_FAT_SLICE_CACHE.read().get(&cid) {
+        if let Some(cached) = GLOBAL_FAT_SLICE_CACHE[fat_cache_shard_index(cid)]
+            .0
+            .read()
+            .get(&cid)
+        {
             FAT_SLICE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(cached);
         }
@@ -205,7 +245,10 @@ pub fn query_x86_64_slice_range(source: &Arc<dyn FilePageSource>) -> BsdResult<O
         .map_err(Errno::from_kern_return)?;
     let parsed = select_x86_64_fat_slice(&hdr[..n], total)?;
     if cid != 0 {
-        GLOBAL_FAT_SLICE_CACHE.write().insert(cid, parsed);
+        GLOBAL_FAT_SLICE_CACHE[fat_cache_shard_index(cid)]
+            .0
+            .write()
+            .insert(cid, parsed);
     }
     Ok(parsed)
 }

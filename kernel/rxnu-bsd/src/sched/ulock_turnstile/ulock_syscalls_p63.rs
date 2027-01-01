@@ -84,8 +84,6 @@ pub fn handle_sys_bsdthread_ctl(
         BSDTHREAD_CTL_SET_QOS => {
             let target_tid = resolve_target_tid(arg1);
             let raw_prio = if arg2 >= 0x1000 {
-                // XNU `bsdthread_ctl(SET_QOS, kport, tsd_slot_va, rel_prio)` reads a `pthread_priority_t`
-                // from the user TSD pointer when `arg2` is a user VA.
                 let mut vm = proc.task.vm.lock();
                 if let Ok(b) = vm.read_user_bytes(arg2, 8) {
                     u64::from_le_bytes(b[0..8].try_into().unwrap())
@@ -161,22 +159,24 @@ pub fn handle_sys_bsdthread_ctl(
     }
 }
 
-/// Formats `sysctl kern.ulock_turnstile_summary` (`[1, 144]`).
+/// Formats `sysctl kern.ulock_turnstile_summary` (`[1, 144]`), aggregating across all 64 shards
+/// one shard at a time.
 pub fn ulock_turnstile_telemetry_summary() -> String {
-    let eng = GLOBAL_TURNSTILE_ENGINE.read();
+    let (active_turnstiles, turnstiles_created, prio_wakes) = aggregate_turnstile_shard_telemetry();
     format!(
-        "waits={} wakes={} timeouts={} adaptive_spins={} adaptive_hits={} active_turnstiles={} turnstiles_created={} pi_promotions={} pi_transitive_hops={} pi_demotions={} prio_wakes={} max_boosted_prio={}",
+        "waits={} wakes={} timeouts={} adaptive_spins={} adaptive_hits={} active_turnstiles={} turnstiles_created={} pi_promotions={} pi_transitive_hops={} pi_demotions={} prio_wakes={} max_boosted_prio={} shards={}",
         ULOCK_WAIT_CALLS.load(Ordering::Relaxed),
         ULOCK_WAKE_CALLS.load(Ordering::Relaxed),
         ULOCK_TIMEOUTS.load(Ordering::Relaxed),
         ULOCK_ADAPTIVE_SPINS.load(Ordering::Relaxed),
         ULOCK_ADAPTIVE_HITS.load(Ordering::Relaxed),
-        eng.turnstiles.len(),
-        eng.turnstiles_created,
-        eng.pi_promotions,
-        eng.pi_transitive_hops,
-        eng.pi_demotions,
-        eng.prio_wakes,
-        eng.max_boosted_prio,
+        active_turnstiles,
+        turnstiles_created,
+        PI_PROMOTIONS.load(Ordering::Relaxed),
+        PI_TRANSITIVE_HOPS.load(Ordering::Relaxed),
+        PI_DEMOTIONS.load(Ordering::Relaxed),
+        prio_wakes,
+        MAX_BOOSTED_PRIO.load(Ordering::Relaxed),
+        ULOCK_SHARDS,
     )
 }

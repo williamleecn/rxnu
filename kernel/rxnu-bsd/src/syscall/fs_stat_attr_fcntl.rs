@@ -24,8 +24,39 @@ pub(super) const F_NOCACHE_EXT: i32 = 112;
 pub(super) const F_ADDSIGS_MAIN_BINARY: i32 = 113;
 pub(super) const F_DIRLSEEK: i32 = 114;
 
-static FD_OWNER_PGID_MAP: IrqSpinLock<BTreeMap<(u32, i32), i32>> = IrqSpinLock::new(BTreeMap::new());
-static FD_LEASE_MAP: IrqSpinLock<BTreeMap<(u32, i32), i32>> = IrqSpinLock::new(BTreeMap::new());
+const FD_META_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct FdMetaShard(IrqSpinLock<BTreeMap<(u32, i32), i32>>);
+
+impl FdMetaShard {
+    const fn new() -> Self {
+        Self(IrqSpinLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+fn fd_meta_shard_idx(pid: u32, fd: i32) -> usize {
+    let mut h = (pid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (fd as u32 as u64);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    (h as usize) & (FD_META_SHARDS - 1)
+}
+
+static FD_OWNER_PGID_MAP: [FdMetaShard; FD_META_SHARDS] = [
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+];
+
+static FD_LEASE_MAP: [FdMetaShard; FD_META_SHARDS] = [
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+];
 
 pub(super) fn handle_extended_fcntl_cmd(
     proc: &Arc<BsdProcess>,
@@ -36,10 +67,12 @@ pub(super) fn handle_extended_fcntl_cmd(
     let _ = proc.fds.lock().get_fd_flags(fd)?;
     match cmd {
         F_GETOWN => {
-            Ok(*FD_OWNER_PGID_MAP.lock().get(&(proc.pid, fd)).unwrap_or(&0) as i64)
+            let shard = fd_meta_shard_idx(proc.pid, fd);
+            Ok(*FD_OWNER_PGID_MAP[shard].0.lock().get(&(proc.pid, fd)).unwrap_or(&0) as i64)
         }
         F_SETOWN => {
-            FD_OWNER_PGID_MAP.lock().insert((proc.pid, fd), arg as i32);
+            let shard = fd_meta_shard_idx(proc.pid, fd);
+            FD_OWNER_PGID_MAP[shard].0.lock().insert((proc.pid, fd), arg as i32);
             Ok(0)
         }
         F_SETSIZE => {
@@ -96,10 +129,14 @@ pub(super) fn handle_extended_fcntl_cmd(
             Ok(0)
         }
         F_SETLEASE => {
-            FD_LEASE_MAP.lock().insert((proc.pid, fd), arg as i32);
+            let shard = fd_meta_shard_idx(proc.pid, fd);
+            FD_LEASE_MAP[shard].0.lock().insert((proc.pid, fd), arg as i32);
             Ok(0)
         }
-        F_GETLEASE => Ok(*FD_LEASE_MAP.lock().get(&(proc.pid, fd)).unwrap_or(&0) as i64),
+        F_GETLEASE => {
+            let shard = fd_meta_shard_idx(proc.pid, fd);
+            Ok(*FD_LEASE_MAP[shard].0.lock().get(&(proc.pid, fd)).unwrap_or(&0) as i64)
+        }
         53 | 54 => {
             if proc.euid.load(core::sync::atomic::Ordering::Acquire) != 0 {
                 return Err(Errno::Eperm);

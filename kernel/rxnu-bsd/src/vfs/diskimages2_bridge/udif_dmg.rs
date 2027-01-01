@@ -309,6 +309,11 @@ impl UdifDmgImage {
         Self::from_backing(UdifBacking::Bytes(bytes.to_vec()))
     }
 
+    /// Constructs a `UdifDmgImage` directly from owned bytes without an extra copy.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, UdifError> {
+        Self::from_backing(UdifBacking::Bytes(bytes))
+    }
+
     pub fn probe_from_device(dev: Arc<dyn BlockDevice>) -> Result<Self, UdifError> {
         Self::from_backing(UdifBacking::Device(dev))
     }

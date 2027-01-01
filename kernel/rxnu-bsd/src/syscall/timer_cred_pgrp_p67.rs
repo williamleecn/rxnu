@@ -35,10 +35,51 @@ pub const IT_OFF_VALUE_USEC: usize = 24;
 /// Strictly exclusive upper bound for `timeval.tv_usec` per POSIX/Darwin.
 pub const TIMEVAL_USEC_LIMIT: i64 = 1_000_000;
 
-/// Per-process `(pid, which)` interval timer table storing
+const PROC_ITIMER_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct ProcItimerShard(IrqSpinLock<BTreeMap<(u32, i32), [i64; 4]>>);
+
+impl ProcItimerShard {
+    const fn new() -> Self {
+        Self(IrqSpinLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn itimer_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn itimer_shard_idx(pid: u32, which: i32) -> usize {
+    let key = ((pid as u64) << 32) | ((which as u32) as u64);
+    (itimer_splitmix64(key) as usize) & (PROC_ITIMER_SHARDS - 1)
+}
+
+/// Sharded per-process `(pid, which)` interval timer table storing
 /// `[it_interval.tv_sec, it_interval.tv_usec, it_value.tv_sec, it_value.tv_usec]`.
-static PROC_ITIMERS: IrqSpinLock<BTreeMap<(u32, i32), [i64; 4]>> =
-    IrqSpinLock::new(BTreeMap::new());
+static PROC_ITIMERS: [ProcItimerShard; PROC_ITIMER_SHARDS] = [
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+    ProcItimerShard::new(),
+];
 
 /// Validates a Darwin `itimer` `which` selector (`ITIMER_REAL`, `ITIMER_VIRTUAL`, `ITIMER_PROF`).
 #[inline]
@@ -86,7 +127,9 @@ pub fn handle_sys_getitimer_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdR
     let which = frame.arg0_rdi as i32;
     let out_va = frame.arg1_rsi;
     validate_itimer_which(which)?;
-    let vals = PROC_ITIMERS
+    let shard = itimer_shard_idx(proc.pid, which);
+    let vals = PROC_ITIMERS[shard]
+        .0
         .lock()
         .get(&(proc.pid, which))
         .copied()
@@ -122,7 +165,8 @@ pub fn handle_sys_setitimer_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdR
     };
 
     let prev = {
-        let mut table = PROC_ITIMERS.lock();
+        let shard = itimer_shard_idx(proc.pid, which);
+        let mut table = PROC_ITIMERS[shard].0.lock();
         let prev = table.get(&(proc.pid, which)).copied().unwrap_or([0; 4]);
         if let Some(vals) = new_vals {
             if vals == [0; 4] {

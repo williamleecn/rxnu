@@ -104,29 +104,164 @@ impl<K: Ord + Copy, V> BoundedRwCache<K, V> {
     }
 }
 
+const CS_CACHE_SHARDS: usize = 16;
+const CS_SIG_SHARD_CAP: usize = MAX_CACHED_CODE_SIGNATURES / CS_CACHE_SHARDS;
+const CS_VERIFIED_SHARD_CAP: usize = MAX_VERIFIED_CS_PAGE_ENTRIES / CS_CACHE_SHARDS;
+const FAT_PARENT_SHARD_CAP: usize = MAX_VERIFIED_CS_PAGE_ENTRIES / CS_CACHE_SHARDS;
+
+#[inline]
+fn cs_shard_index(key: u64) -> usize {
+    let mut x = key.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((x ^ (x >> 31)) as usize) & (CS_CACHE_SHARDS - 1)
+}
+
+#[repr(align(64))]
+struct AlignedRwCacheShard<K, V>(IrqRwLock<BoundedRwCache<K, V>>);
+
+impl<K: Ord + Copy, V> AlignedRwCacheShard<K, V> {
+    const fn new(cap: usize) -> Self {
+        Self(IrqRwLock::new(BoundedRwCache::new(cap)))
+    }
+}
+
+pub(super) struct ShardedCsSigHit(Option<Option<Arc<MachOCodeSignature>>>);
+
+impl ShardedCsSigHit {
+    #[inline]
+    pub(super) fn cloned(self) -> Option<Option<Arc<MachOCodeSignature>>> {
+        self.0
+    }
+}
+
+pub(super) struct ShardedCsSigRead<'a>(&'a ShardedCsSigCache);
+
+impl ShardedCsSigRead<'_> {
+    #[inline]
+    pub(super) fn get(&self, key: &(u64, bool)) -> ShardedCsSigHit {
+        let shard = &self.0.shards[cs_shard_index(key.0)].0;
+        ShardedCsSigHit(shard.read().get(key).cloned())
+    }
+}
+
+pub(super) struct ShardedCsSigWrite<'a>(&'a ShardedCsSigCache);
+
+impl ShardedCsSigWrite<'_> {
+    #[inline]
+    pub(super) fn insert(&mut self, key: (u64, bool), val: Option<Arc<MachOCodeSignature>>) {
+        let shard = &self.0.shards[cs_shard_index(key.0)].0;
+        shard.write().insert(key, val);
+    }
+
+    pub(super) fn clear(&mut self) {
+        for shard in &self.0.shards {
+            shard.0.write().clear();
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)]
-static GLOBAL_CS_SIG_CACHE: IrqRwLock<BoundedRwCache<(u64, bool), Option<Arc<MachOCodeSignature>>>> =
-    IrqRwLock::new(BoundedRwCache::new(MAX_CACHED_CODE_SIGNATURES));
-static GLOBAL_VERIFIED_CS_PAGES: IrqRwLock<BoundedRwCache<(u64, [u8; CS_CDHASH_LEN]), Vec<u64>>> =
-    IrqRwLock::new(BoundedRwCache::new(MAX_VERIFIED_CS_PAGE_ENTRIES));
-static GLOBAL_FAT_SLICE_PARENTS: IrqRwLock<BoundedRwCache<u64, (u64, u64, u64)>> =
-    IrqRwLock::new(BoundedRwCache::new(MAX_VERIFIED_CS_PAGE_ENTRIES));
+struct ShardedCsSigCache {
+    shards: [AlignedRwCacheShard<(u64, bool), Option<Arc<MachOCodeSignature>>>; CS_CACHE_SHARDS],
+}
+
+impl ShardedCsSigCache {
+    const fn new() -> Self {
+        Self {
+            shards: [
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+                AlignedRwCacheShard::new(CS_SIG_SHARD_CAP),
+            ],
+        }
+    }
+
+    #[inline]
+    pub(super) fn read(&self) -> ShardedCsSigRead<'_> {
+        ShardedCsSigRead(self)
+    }
+
+    #[inline]
+    pub(super) fn write(&self) -> ShardedCsSigWrite<'_> {
+        ShardedCsSigWrite(self)
+    }
+}
+
+static GLOBAL_CS_SIG_CACHE: ShardedCsSigCache = ShardedCsSigCache::new();
+static GLOBAL_VERIFIED_CS_PAGES: [AlignedRwCacheShard<(u64, [u8; CS_CDHASH_LEN]), Vec<u64>>;
+    CS_CACHE_SHARDS] = [
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+    AlignedRwCacheShard::new(CS_VERIFIED_SHARD_CAP),
+];
+static GLOBAL_FAT_SLICE_PARENTS: [AlignedRwCacheShard<u64, (u64, u64, u64)>; CS_CACHE_SHARDS] = [
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+    AlignedRwCacheShard::new(FAT_PARENT_SHARD_CAP),
+];
 
 fn record_fat_slice_parent(slice_cid: u64, raw_cid: u64, slice_off: u64, raw_flen: u64) {
     if slice_cid == 0 || raw_cid == 0 || slice_cid == raw_cid {
         return;
     }
-    if GLOBAL_FAT_SLICE_PARENTS.read().get(&slice_cid).is_some() {
+    let shard = &GLOBAL_FAT_SLICE_PARENTS[cs_shard_index(slice_cid)].0;
+    if shard.read().get(&slice_cid).is_some() {
         return;
     }
-    GLOBAL_FAT_SLICE_PARENTS
-        .write()
-        .insert(slice_cid, (raw_cid, slice_off, raw_flen));
+    shard.write().insert(slice_cid, (raw_cid, slice_off, raw_flen));
 }
 
 #[inline]
 pub(super) fn lookup_fat_slice_parent(slice_cid: u64) -> Option<(u64, u64, u64)> {
-    (slice_cid != 0).then(|| GLOBAL_FAT_SLICE_PARENTS.read().get(&slice_cid).copied()).flatten()
+    (slice_cid != 0)
+        .then(|| {
+            GLOBAL_FAT_SLICE_PARENTS[cs_shard_index(slice_cid)]
+                .0
+                .read()
+                .get(&slice_cid)
+                .copied()
+        })
+        .flatten()
 }
 
 /// Unwraps Universal Fat (`0xCAFEBABE`/`0xCAFEBABF`) sources while probing Page 0 through
@@ -153,7 +288,8 @@ pub(super) fn is_cs_page_already_verified(cid: u64, cdhash: &[u8; CS_CDHASH_LEN]
         return false;
     }
     let (word, bit) = (page_idx / 64, 1u64 << (page_idx % 64));
-    GLOBAL_VERIFIED_CS_PAGES
+    GLOBAL_VERIFIED_CS_PAGES[cs_shard_index(cid)]
+        .0
         .read()
         .get(&(cid, *cdhash))
         .and_then(|v| v.get(word))
@@ -165,7 +301,7 @@ pub(super) fn mark_cs_page_verified(cid: u64, cdhash: &[u8; CS_CDHASH_LEN], page
         return;
     }
     let (word, bit) = (page_idx / 64, 1u64 << (page_idx % 64));
-    let mut g = GLOBAL_VERIFIED_CS_PAGES.write();
+    let mut g = GLOBAL_VERIFIED_CS_PAGES[cs_shard_index(cid)].0.write();
     let vec_bits = g.entry_or_default((cid, *cdhash));
     if vec_bits.len() <= word {
         vec_bits.resize(word + 1, 0);
@@ -185,7 +321,7 @@ pub(super) fn are_all_cs_pages_verified(cid: u64, sig: &MachOCodeSignature) -> b
     }
     let (full_words, rem_bits) = (limit_slots / 64, limit_slots % 64);
     let needed_words = full_words + usize::from(rem_bits > 0);
-    let g = GLOBAL_VERIFIED_CS_PAGES.read();
+    let g = GLOBAL_VERIFIED_CS_PAGES[cs_shard_index(cid)].0.read();
     let Some(vec_bits) = g.get(&(cid, sig.cdhash)) else { return false };
     if vec_bits.len() < needed_words || !vec_bits[..full_words].iter().all(|&w| w == u64::MAX) {
         return false;

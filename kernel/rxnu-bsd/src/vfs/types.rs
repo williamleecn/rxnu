@@ -347,9 +347,81 @@ pub(crate) struct ProcExitReasonEntry {
 pub(in crate::vfs) static PROC_THREAD_MAP: IrqRwLock<
     BTreeMap<usize, BTreeMap<u64, ProcThreadTelemetryEntry>>,
 > = IrqRwLock::new(BTreeMap::new());
-static PROC_EXIT_REASON_MAP: IrqRwLock<BTreeMap<(usize, u32), ProcExitReasonEntry>> =
-    IrqRwLock::new(BTreeMap::new());
-static PROC_UDATA_MAP: IrqRwLock<BTreeMap<usize, u64>> = IrqRwLock::new(BTreeMap::new());
+const VFS_PROC_MAP_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct ProcExitReasonShard(IrqRwLock<BTreeMap<(usize, u32), ProcExitReasonEntry>>);
+
+impl ProcExitReasonShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[repr(align(64))]
+struct ProcUdataShard(IrqRwLock<BTreeMap<usize, u64>>);
+
+impl ProcUdataShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn vfs_proc_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn exit_reason_shard_idx(vfs_addr: usize, pid: u32) -> usize {
+    let key = (vfs_addr as u64) ^ ((pid as u64).rotate_left(32));
+    (vfs_proc_splitmix64(key) as usize) & (VFS_PROC_MAP_SHARDS - 1)
+}
+
+#[inline]
+const fn udata_shard_idx(key: usize) -> usize {
+    (vfs_proc_splitmix64(key as u64) as usize) & (VFS_PROC_MAP_SHARDS - 1)
+}
+
+static PROC_EXIT_REASON_MAP: [ProcExitReasonShard; VFS_PROC_MAP_SHARDS] = [
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+    ProcExitReasonShard::new(),
+];
+static PROC_UDATA_MAP: [ProcUdataShard; VFS_PROC_MAP_SHARDS] = [
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+    ProcUdataShard::new(),
+];
 static NEXT_PROC_INSTANCE_ID: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(1);
 
@@ -359,15 +431,17 @@ pub(crate) fn alloc_proc_instance_id() -> usize {
 
 pub(crate) fn purge_proc_instance_maps(key: usize) {
     PROC_THREAD_MAP.write().remove(&key);
-    PROC_UDATA_MAP.write().remove(&key);
+    PROC_UDATA_MAP[udata_shard_idx(key)].0.write().remove(&key);
 }
 
 pub(crate) fn store_proc_exit_reason(vfs_addr: usize, pid: u32, entry: ProcExitReasonEntry) {
-    PROC_EXIT_REASON_MAP.write().insert((vfs_addr, pid), entry);
+    let idx = exit_reason_shard_idx(vfs_addr, pid);
+    PROC_EXIT_REASON_MAP[idx].0.write().insert((vfs_addr, pid), entry);
 }
 
 pub(crate) fn load_proc_exit_reason(vfs_addr: usize, pid: u32) -> Option<ProcExitReasonEntry> {
-    PROC_EXIT_REASON_MAP.read().get(&(vfs_addr, pid)).cloned()
+    let idx = exit_reason_shard_idx(vfs_addr, pid);
+    PROC_EXIT_REASON_MAP[idx].0.read().get(&(vfs_addr, pid)).cloned()
 }
 
 pub struct RegisteredProcMeta {
@@ -399,13 +473,21 @@ impl RegisteredProcMeta {
     #[inline]
     pub fn load_udata_token(&self) -> u64 {
         let key = self.proc_instance_key();
-        PROC_UDATA_MAP.read().get(&key).copied().unwrap_or(0)
+        PROC_UDATA_MAP[udata_shard_idx(key)]
+            .0
+            .read()
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
     }
 
     #[inline]
     pub fn store_udata_token(&self, token: u64) {
         let key = self.proc_instance_key();
-        PROC_UDATA_MAP.write().insert(key, token);
+        PROC_UDATA_MAP[udata_shard_idx(key)]
+            .0
+            .write()
+            .insert(key, token);
     }
 
     pub fn register_thread_telemetry(&self, pid: u32, tid: u64) {

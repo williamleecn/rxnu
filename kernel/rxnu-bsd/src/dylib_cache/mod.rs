@@ -25,6 +25,24 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use rxnu_hal::sync::IrqRwLock;
 
 const PATH_CACHE_SHARDS: usize = 16;
+const DYLIB_PREAD_CACHE_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct AlignedRwLock<T>(IrqRwLock<T>);
+
+impl<T> AlignedRwLock<T> {
+    #[inline]
+    const fn new(val: T) -> Self {
+        Self(IrqRwLock::new(val))
+    }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
 
 #[inline]
 fn fnv1a_path_hash(vol_key: usize, flag: bool, path: &str) -> u64 {
@@ -35,7 +53,13 @@ fn fnv1a_path_hash(vol_key: usize, flag: bool, path: &str) -> u64 {
         h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    h
+    splitmix64(h)
+}
+
+#[inline]
+fn pread_shard_index(cid: u64, page_off: u64) -> usize {
+    let mixed = splitmix64(cid ^ splitmix64(page_off.wrapping_add(0x9e37_79b9_7f4a_7c15)));
+    (mixed as usize) & (DYLIB_PREAD_CACHE_SHARDS - 1)
 }
 
 enum PathBucket<V> {
@@ -44,29 +68,29 @@ enum PathBucket<V> {
 }
 
 struct ShardedPathCache<V> {
-    shards: [IrqRwLock<BTreeMap<u64, PathBucket<V>>>; PATH_CACHE_SHARDS],
+    shards: [AlignedRwLock<BTreeMap<u64, PathBucket<V>>>; PATH_CACHE_SHARDS],
 }
 
 impl<V> ShardedPathCache<V> {
     const fn new() -> Self {
         Self {
             shards: [
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
-                IrqRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
             ],
         }
     }
@@ -75,7 +99,7 @@ impl<V> ShardedPathCache<V> {
     fn get_with<R>(&self, vol_key: usize, flag: bool, path: &str, f: impl FnOnce(&V) -> R) -> Option<R> {
         let h = fnv1a_path_hash(vol_key, flag, path);
         let shard = &self.shards[(h as usize) & (PATH_CACHE_SHARDS - 1)];
-        let g = shard.read();
+        let g = shard.0.read();
         match g.get(&h)? {
             PathBucket::One(vk, fl, k, v) => {
                 if *vk == vol_key && *fl == flag && k.as_str() == path {
@@ -94,8 +118,8 @@ impl<V> ShardedPathCache<V> {
     fn insert(&self, vol_key: usize, flag: bool, path: &str, val: V, max_total: usize) {
         let h = fnv1a_path_hash(vol_key, flag, path);
         let shard = &self.shards[(h as usize) & (PATH_CACHE_SHARDS - 1)];
-        let per_shard_cap = (max_total / PATH_CACHE_SHARDS).max(64);
-        let mut g = shard.write();
+        let per_shard_cap = max_total.div_ceil(PATH_CACHE_SHARDS).max(64);
+        let mut g = shard.0.write();
         if let Some(bucket) = g.get_mut(&h) {
             match bucket {
                 PathBucket::One(vk, fl, k, _) => {
@@ -134,14 +158,14 @@ impl<V> ShardedPathCache<V> {
 
     fn clear_all(&self) {
         for shard in &self.shards {
-            shard.write().clear();
+            shard.0.write().clear();
         }
     }
 
     fn retain_all(&self, mut keep: impl FnMut(&str, &V) -> bool) {
         for shard in &self.shards {
             let dirty = {
-                let g = shard.read();
+                let g = shard.0.read();
                 g.values().any(|b| match b {
                     PathBucket::One(_, _, k, v) => !keep(k.as_str(), v),
                     PathBucket::Many(items) => items.iter().any(|(_, _, k, v)| !keep(k.as_str(), v)),
@@ -150,7 +174,7 @@ impl<V> ShardedPathCache<V> {
             if !dirty {
                 continue;
             }
-            let mut g = shard.write();
+            let mut g = shard.0.write();
             let mut empty_hashes: Vec<u64> = Vec::new();
             for (&h, bucket) in g.iter_mut() {
                 match bucket {
@@ -179,8 +203,74 @@ static GLOBAL_HFS_STAT_CACHE: ShardedPathCache<VfsStatInfo> = ShardedPathCache::
 static GLOBAL_HFS_NEGATIVE_CACHE: ShardedPathCache<()> = ShardedPathCache::new();
 static GLOBAL_HFS_RESOLVE_HIT_CACHE: ShardedPathCache<String> = ShardedPathCache::new();
 static GLOBAL_HFS_RESOLVE_MISS_CACHE: ShardedPathCache<String> = ShardedPathCache::new();
-static GLOBAL_DYLIB_PREAD_CACHE: IrqRwLock<BTreeMap<(u64, u64), Arc<Vec<u8>>>> =
-    IrqRwLock::new(BTreeMap::new());
+struct ShardedPreadCache {
+    shards: [AlignedRwLock<BTreeMap<(u64, u64), Arc<Vec<u8>>>>; DYLIB_PREAD_CACHE_SHARDS],
+}
+
+impl ShardedPreadCache {
+    const fn new() -> Self {
+        Self {
+            shards: [
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+                AlignedRwLock::new(BTreeMap::new()),
+            ],
+        }
+    }
+
+    #[inline]
+    fn get_cloned(&self, cid: u64, page_off: u64) -> Option<Arc<Vec<u8>>> {
+        let idx = pread_shard_index(cid, page_off);
+        self.shards[idx].0.read().get(&(cid, page_off)).cloned()
+    }
+
+    #[inline]
+    fn copy_slice(
+        &self,
+        cid: u64,
+        page_off: u64,
+        in_page_off: usize,
+        dst: &mut [u8],
+    ) -> Option<usize> {
+        let idx = pread_shard_index(cid, page_off);
+        let g = self.shards[idx].0.read();
+        let hit = g.get(&(cid, page_off))?;
+        let end = in_page_off.checked_add(dst.len())?;
+        let slice = hit.get(in_page_off..end)?;
+        dst.copy_from_slice(slice);
+        Some(dst.len())
+    }
+
+    fn insert_bounded(&self, cid: u64, page_off: u64, page_arc: Arc<Vec<u8>>, max_total: usize) {
+        let idx = pread_shard_index(cid, page_off);
+        let per_shard_cap = max_total.div_ceil(DYLIB_PREAD_CACHE_SHARDS).max(1);
+        let mut g = self.shards[idx].0.write();
+        if g.contains_key(&(cid, page_off)) {
+            return;
+        }
+        if g.len() >= per_shard_cap {
+            if let Some(&first_k) = g.keys().next() {
+                g.remove(&first_k);
+            }
+        }
+        g.insert((cid, page_off), page_arc);
+    }
+}
+
+static GLOBAL_DYLIB_PREAD_CACHE: ShardedPreadCache = ShardedPreadCache::new();
 
 static PREWARMED_DYLIBS_COUNT: AtomicU64 = AtomicU64::new(0);
 static HFS_SOURCE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);

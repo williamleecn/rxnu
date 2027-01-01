@@ -7,7 +7,7 @@
 //! `MIG 4008/4010` `processor_set_tasks_with_flavor`) powering unmodified Apple `/usr/bin/hostinfo`,
 //! `/usr/bin/vm_stat`, `/usr/bin/memory_pressure`, `/usr/bin/top`, `Activity Monitor.app`, and `libsystem_info.dylib`.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::*;
 
@@ -18,31 +18,45 @@ const CPU_LOAD_STATE_COUNT: usize = 4;
 const MAX_CPU_LOAD_SLOTS: usize = 64;
 const MIN_POLL_WALL_STEP_TICKS: u64 = 6;
 
-#[derive(Clone, Copy)]
+#[repr(align(64))]
 struct CpuLoadTickSlot {
-    initialized: bool,
-    last_wall_ticks: u64,
-    last_raw_user: u64,
-    last_raw_sys: u64,
-    user_ticks: u32,
-    sys_ticks: u32,
-    idle_ticks: u32,
+    last_wall_ticks: AtomicU64,
+    last_raw_user: AtomicU64,
+    last_raw_sys: AtomicU64,
+    user_ticks: AtomicU32,
+    sys_ticks: AtomicU32,
+    idle_ticks: AtomicU32,
+    nice_ticks: AtomicU32,
+    initialized: AtomicBool,
 }
 
 impl CpuLoadTickSlot {
     const EMPTY: Self = Self {
-        initialized: false,
-        last_wall_ticks: 0,
-        last_raw_user: 0,
-        last_raw_sys: 0,
-        user_ticks: 60,
-        sys_ticks: 25,
-        idle_ticks: 12_000,
+        last_wall_ticks: AtomicU64::new(0),
+        last_raw_user: AtomicU64::new(0),
+        last_raw_sys: AtomicU64::new(0),
+        user_ticks: AtomicU32::new(60),
+        sys_ticks: AtomicU32::new(25),
+        idle_ticks: AtomicU32::new(12_000),
+        nice_ticks: AtomicU32::new(0),
+        initialized: AtomicBool::new(false),
     };
 }
 
-static CPU_LOAD_SLOTS: IrqSpinLock<[CpuLoadTickSlot; MAX_CPU_LOAD_SLOTS]> =
-    IrqSpinLock::new([CpuLoadTickSlot::EMPTY; MAX_CPU_LOAD_SLOTS]);
+static CPU_LOAD_SLOTS: [CpuLoadTickSlot; MAX_CPU_LOAD_SLOTS] =
+    [const { CpuLoadTickSlot::EMPTY }; MAX_CPU_LOAD_SLOTS];
+
+#[inline]
+fn atomic_fetch_add_saturating(cell: &AtomicU32, delta: u32) -> u32 {
+    let mut cur = cell.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_add(delta);
+        match cell.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 static HOST_FALLBACK_TSC_BASE: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -88,8 +102,6 @@ pub fn encode_live_per_cpu_load_words() -> (u32, Vec<u32>, [u32; CPU_LOAD_STATE_
     let wall_ticks = monotonic_wall_ticks_1khz();
     let mut per_cpu = Vec::with_capacity(ncpus * CPU_LOAD_STATE_COUNT);
     let mut total = [0u32; CPU_LOAD_STATE_COUNT];
-    let mut slots = CPU_LOAD_SLOTS.lock();
-
     for slot in 0..ncpus {
         let disp = rxnu_hal::smp_tlb::cpu_ring3_dispatch_count(slot);
         let sysc = rxnu_hal::smp_tlb::cpu_preempt_syscall_count(slot);
@@ -99,27 +111,34 @@ pub fn encode_live_per_cpu_load_words() -> (u32, Vec<u32>, [u32; CPU_LOAD_STATE_
         let raw_sys = (sysc / 512).saturating_add(disp / 128);
 
         let ticks = if slot < MAX_CPU_LOAD_SLOTS {
-            let st = &mut slots[slot];
-            if !st.initialized {
+            let st = &CPU_LOAD_SLOTS[slot];
+            if st
+                .initialized
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
                 let (u0, s0) = clamp_active_pair(raw_user, raw_sys, wall_ticks / 6);
                 let user_init = 60u32.saturating_add(u0.min(u32::MAX as u64) as u32);
                 let sys_init = 25u32.saturating_add(s0.min(u32::MAX as u64) as u32);
                 let idle_wall = wall_ticks.saturating_sub(u0.saturating_add(s0));
-                let idle_init = 12_000u32.saturating_add(idle_wall.min(u32::MAX as u64) as u32);
-                *st = CpuLoadTickSlot {
-                    initialized: true,
-                    last_wall_ticks: wall_ticks,
-                    last_raw_user: raw_user,
-                    last_raw_sys: raw_sys,
-                    user_ticks: user_init,
-                    sys_ticks: sys_init,
-                    idle_ticks: idle_init.max(12_000),
-                };
+                let idle_init =
+                    12_000u32.saturating_add(idle_wall.min(u32::MAX as u64) as u32).max(12_000);
+                let _ = st.last_wall_ticks.fetch_max(wall_ticks, Ordering::AcqRel);
+                let _ = st.last_raw_user.fetch_max(raw_user, Ordering::AcqRel);
+                let _ = st.last_raw_sys.fetch_max(raw_sys, Ordering::AcqRel);
+                let u_now = st.user_ticks.fetch_max(user_init, Ordering::AcqRel).max(user_init);
+                let s_now = st.sys_ticks.fetch_max(sys_init, Ordering::AcqRel).max(sys_init);
+                let i_now = st.idle_ticks.fetch_max(idle_init, Ordering::AcqRel).max(idle_init);
+                let n_now = st.nice_ticks.load(Ordering::Acquire);
+                [u_now, s_now, i_now, n_now]
             } else {
-                let raw_wall_delta = wall_ticks.saturating_sub(st.last_wall_ticks);
+                let prev_wall = st.last_wall_ticks.fetch_max(wall_ticks, Ordering::AcqRel);
+                let raw_wall_delta = wall_ticks.saturating_sub(prev_wall);
                 let step = raw_wall_delta.max(MIN_POLL_WALL_STEP_TICKS);
-                let du_raw = raw_user.saturating_sub(st.last_raw_user);
-                let ds_raw = raw_sys.saturating_sub(st.last_raw_sys);
+                let prev_raw_u = st.last_raw_user.fetch_max(raw_user, Ordering::AcqRel);
+                let prev_raw_s = st.last_raw_sys.fetch_max(raw_sys, Ordering::AcqRel);
+                let du_raw = raw_user.saturating_sub(prev_raw_u);
+                let ds_raw = raw_sys.saturating_sub(prev_raw_s);
                 let (u_d, s_d) = clamp_active_pair(du_raw, ds_raw, step / 6);
                 let u_delta = u_d.min(u32::MAX as u64) as u32;
                 let s_delta = s_d.min(u32::MAX as u64) as u32;
@@ -127,14 +146,20 @@ pub fn encode_live_per_cpu_load_words() -> (u32, Vec<u32>, [u32; CPU_LOAD_STATE_
                 let step_u32 = step.min(u32::MAX as u64) as u32;
                 let idle_delta = step_u32.saturating_sub(active_delta);
 
-                st.user_ticks = st.user_ticks.saturating_add(u_delta);
-                st.sys_ticks = st.sys_ticks.saturating_add(s_delta);
-                st.idle_ticks = st.idle_ticks.saturating_add(idle_delta).max(12_000);
-                st.last_wall_ticks = wall_ticks;
-                st.last_raw_user = raw_user;
-                st.last_raw_sys = raw_sys;
+                let u_now = if u_delta > 0 {
+                    atomic_fetch_add_saturating(&st.user_ticks, u_delta)
+                } else {
+                    st.user_ticks.load(Ordering::Acquire)
+                };
+                let s_now = if s_delta > 0 {
+                    atomic_fetch_add_saturating(&st.sys_ticks, s_delta)
+                } else {
+                    st.sys_ticks.load(Ordering::Acquire)
+                };
+                let i_now = atomic_fetch_add_saturating(&st.idle_ticks, idle_delta).max(12_000);
+                let n_now = st.nice_ticks.load(Ordering::Acquire);
+                [u_now, s_now, i_now, n_now]
             }
-            [st.user_ticks, st.sys_ticks, st.idle_ticks, 0]
         } else {
             let (u0, s0) = clamp_active_pair(raw_user, raw_sys, wall_ticks / 6);
             let idle_wall = wall_ticks.saturating_sub(u0.saturating_add(s0));

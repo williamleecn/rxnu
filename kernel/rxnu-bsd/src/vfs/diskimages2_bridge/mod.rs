@@ -195,9 +195,132 @@ pub(super) fn insert_disk_dev_pair(
     g.insert(raw_path, VfsEntry::DiskDevice(raw_dev));
 }
 
+/// Read-only in-memory `rxnu_storage::BlockDevice` for raw local VFS disk images.
+pub struct InMemoryReadOnlyBlockDevice {
+    data: Arc<[u8]>,
+}
+
+impl InMemoryReadOnlyBlockDevice {
+    pub fn new(data: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            data: Arc::from(data),
+        })
+    }
+}
+
+impl BlockDevice for InMemoryReadOnlyBlockDevice {
+    #[inline]
+    fn total_sectors(&self) -> u64 {
+        (self.data.len() / SECTOR_SIZE) as u64
+    }
+
+    fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), StorageError> {
+        if (dst.len() % SECTOR_SIZE) != 0 {
+            return Err(StorageError::UnalignedBuffer);
+        }
+        let secs = (dst.len() / SECTOR_SIZE) as u64;
+        if lba.checked_add(secs).ok_or(StorageError::OutOfBounds)? > self.total_sectors() {
+            return Err(StorageError::OutOfBounds);
+        }
+        let start = usize::try_from(lba.saturating_mul(SECTOR_SIZE as u64))
+            .map_err(|_| StorageError::OutOfBounds)?;
+        let end = start.checked_add(dst.len()).ok_or(StorageError::OutOfBounds)?;
+        dst.copy_from_slice(&self.data[start..end]);
+        Ok(())
+    }
+
+    fn write_sectors(&self, _lba: u64, _src: &[u8]) -> Result<(), StorageError> {
+        Err(StorageError::ReadOnly)
+    }
+
+    fn flush(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| String::from(input))
+}
+
+fn resolve_local_vfs_path(image_url: &str) -> Option<String> {
+    let raw = if let Some(rest) = image_url.strip_prefix("file://localhost/") {
+        let trimmed = rest.split(['?', '#']).next().unwrap_or(rest);
+        format!("/{}", trimmed)
+    } else if let Some(rest) = image_url.strip_prefix("file:///") {
+        let trimmed = rest.split(['?', '#']).next().unwrap_or(rest);
+        format!("/{}", trimmed)
+    } else if image_url.starts_with('/') {
+        String::from(image_url)
+    } else {
+        return None;
+    };
+    Some(decode_percent_utf8(&raw))
+}
+
+fn try_read_local_vfs_image_bytes(vfs: &Arc<RamFs>, image_url: &str) -> Option<Vec<u8>> {
+    let vfs_path = resolve_local_vfs_path(image_url)?;
+    let entry = vfs.lookup_ex(&vfs_path, true).ok()?;
+    match entry {
+        VfsEntry::RegularFile { buf, .. } => {
+            let g = buf.lock();
+            if g.is_empty() || g.len() > udif_dmg::UDIF_MAX_FLAT_IMAGE_BYTES {
+                return None;
+            }
+            Some(g.clone())
+        }
+        VfsEntry::StreamingApfsFile { source, .. } => {
+            let flen = source.file_len();
+            if flen == 0 || flen > udif_dmg::UDIF_MAX_FLAT_IMAGE_BYTES as u64 {
+                return None;
+            }
+            let total = usize::try_from(flen).ok()?;
+            let mut out = vec![0u8; total];
+            let mut off = 0usize;
+            while off < total {
+                let n = source.read_at(off as u64, &mut out[off..]).ok()?;
+                if n == 0 {
+                    break;
+                }
+                off += n;
+            }
+            if off == 0 {
+                return None;
+            }
+            out.truncate(off);
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 /// Called from `DIDeviceIOUserClient` selector `0` (`driverConnect`).
 /// Provisions whole-disk `/dev/[r]diskN` + `IOBlockStorageDriver -> IOMedia (Whole)` WITHOUT
-/// issuing any block reads yet (because `diskimagesiod` starts its `ExecutionEngine` right after).
+/// issuing any block reads against `diskimagesiod` yet. For read-only local VFS `.dmg`/raw
+/// images within `UDIF_MAX_FLAT_IMAGE_BYTES`, directly binds a native in-memory
+/// `UdifDmgBlockDevice` or `InMemoryReadOnlyBlockDevice` fast-path.
 pub fn connect_diskimages2_device(
     vfs: &Arc<RamFs>,
     req: DiskImages2ConnectRequest,
@@ -205,8 +328,58 @@ pub fn connect_diskimages2_device(
     let unit = vfs.next_dynamic_disk_unit.fetch_add(1, Ordering::AcqRel);
     let minor = unit.saturating_mul(16);
     let bsd_name = format!("disk{}", unit);
-    let total_bytes = req.block_count.saturating_mul(req.block_size as u64);
-    let blk_dev: Arc<dyn BlockDevice> = DiskImages2BlockDevice::new(Arc::clone(&req.session));
+    let req_total_bytes = req.block_count.saturating_mul(req.block_size as u64);
+
+    let (blk_dev, eff_block_size, eff_block_count, total_bytes): (
+        Arc<dyn BlockDevice>,
+        u32,
+        u64,
+        u64,
+    ) = if req.read_only {
+        if let Some(raw_bytes) = try_read_local_vfs_image_bytes(vfs, &req.image_url) {
+            if let Ok(udif) = udif_dmg::UdifDmgImage::from_bytes(raw_bytes.clone()) {
+                let virt_sectors = udif.total_sectors();
+                let virt_bytes = virt_sectors.saturating_mul(SECTOR_SIZE as u64);
+                (
+                    UdifDmgBlockDevice::new(udif) as Arc<dyn BlockDevice>,
+                    SECTOR_SIZE as u32,
+                    virt_sectors,
+                    virt_bytes,
+                )
+            } else if raw_bytes.len() >= SECTOR_SIZE
+                && (raw_bytes.len() % SECTOR_SIZE) == 0
+                && (raw_bytes.len() as u64) >= req_total_bytes
+            {
+                (
+                    InMemoryReadOnlyBlockDevice::new(raw_bytes) as Arc<dyn BlockDevice>,
+                    req.block_size,
+                    req.block_count,
+                    req_total_bytes,
+                )
+            } else {
+                (
+                    DiskImages2BlockDevice::new(Arc::clone(&req.session)),
+                    req.block_size,
+                    req.block_count,
+                    req_total_bytes,
+                )
+            }
+        } else {
+            (
+                DiskImages2BlockDevice::new(Arc::clone(&req.session)),
+                req.block_size,
+                req.block_count,
+                req_total_bytes,
+            )
+        }
+    } else {
+        (
+            DiskImages2BlockDevice::new(Arc::clone(&req.session)),
+            req.block_size,
+            req.block_count,
+            req_total_bytes,
+        )
+    };
 
     insert_disk_dev_pair(
         vfs,
@@ -214,8 +387,8 @@ pub fn connect_diskimages2_device(
         unit,
         minor,
         !req.read_only,
-        req.block_size,
-        req.block_count,
+        eff_block_size,
+        eff_block_count,
         0,
         Arc::clone(&blk_dev),
     );
@@ -246,7 +419,7 @@ pub fn connect_diskimages2_device(
     media_props.insert("BSD Unit", OsValue::u64(unit as u64));
     media_props.insert("Base", OsValue::u64(0));
     media_props.insert("Size", OsValue::u64(total_bytes));
-    media_props.insert("Preferred Block Size", OsValue::u64(req.block_size as u64));
+    media_props.insert("Preferred Block Size", OsValue::u64(eff_block_size as u64));
     media_props.insert("Content", OsValue::string(""));
     media_props.insert("Content Hint", OsValue::string(""));
     media_props.insert("Whole", OsValue::Bool(true));
@@ -274,7 +447,7 @@ pub fn connect_diskimages2_device(
             synth_iomedia: Vec::new(),
             blk_dev,
             session: req.session,
-            block_size: req.block_size,
+            block_size: eff_block_size,
             read_only: req.read_only,
             slice_count: 0,
         },

@@ -15,6 +15,7 @@ use alloc::format;
 use alloc::sync::Weak;
 use alloc::vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
 /// Summary of files and symlinks populated under `/usr/local/sdk` by `install_darwin_c_sdk_into_ramfs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +178,7 @@ pub fn install_darwin_c_sdk_into_ramfs(vfs: &RamFs) -> BsdResult<DarwinSdkInstal
 
 #[derive(Clone)]
 struct SharedRegularFileMmap {
-    pid: u32,
+    _pid: u32,
     base_va: u64,
     map_len: usize,
     file_off: u64,
@@ -187,8 +188,30 @@ struct SharedRegularFileMmap {
     mode: u16,
 }
 
-static GLOBAL_SHARED_FILE_MMAPS: rxnu_hal::sync::IrqSpinLock<Vec<SharedRegularFileMmap>> =
-    rxnu_hal::sync::IrqSpinLock::new(Vec::new());
+const SHARED_MMAP_SHARDS: usize = 16;
+
+#[inline]
+const fn pid_shard_index(pid: u32) -> usize {
+    let p = pid as usize;
+    (p ^ (p >> 4)) & (SHARED_MMAP_SHARDS - 1)
+}
+
+#[inline]
+const fn shm_shard_index(key: usize) -> usize {
+    ((key >> 4) ^ (key >> 12) ^ (key >> 20)) & (SHARED_MMAP_SHARDS - 1)
+}
+
+#[repr(align(64))]
+struct SharedFileMmapShard(IrqRwLock<BTreeMap<u32, Vec<SharedRegularFileMmap>>>);
+
+impl SharedFileMmapShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+static SHARED_FILE_MMAP_SHARDS: [SharedFileMmapShard; SHARED_MMAP_SHARDS] =
+    [const { SharedFileMmapShard::new() }; SHARED_MMAP_SHARDS];
 static SHARED_FILE_MMAP_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
@@ -207,9 +230,10 @@ pub fn register_shared_file_mmap(
         return;
     }
     let aligned_len = (map_len.saturating_add(0xFFF)) & !0xFFF;
-    let mut g = GLOBAL_SHARED_FILE_MMAPS.lock();
-    g.push(SharedRegularFileMmap {
-        pid,
+    let shard = &SHARED_FILE_MMAP_SHARDS[pid_shard_index(pid)];
+    let mut g = shard.0.write();
+    g.entry(pid).or_default().push(SharedRegularFileMmap {
+        _pid: pid,
         base_va,
         map_len: aligned_len,
         file_off,
@@ -218,7 +242,7 @@ pub fn register_shared_file_mmap(
         cache_id,
         mode,
     });
-    SHARED_FILE_MMAP_COUNT.store(g.len(), Ordering::Release);
+    SHARED_FILE_MMAP_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 
 const SHARED_MMAP_CHUNK_BYTES: usize = 65_536;
@@ -287,23 +311,23 @@ pub fn flush_shared_file_mmaps_range(proc: &BsdProcess, range_opt: Option<(u64, 
         }
         _ => (0, u64::MAX),
     };
+    let shard = &SHARED_FILE_MMAP_SHARDS[pid_shard_index(proc.pid)];
     let regs: Vec<SharedRegularFileMmap> = {
-        let g = GLOBAL_SHARED_FILE_MMAPS.lock();
-        if !g.iter().any(|r| {
-            r.pid == proc.pid
-                && q_end > r.base_va
-                && q_start < r.base_va.saturating_add(r.map_len as u64)
-        }) {
+        let g = shard.0.read();
+        let Some(entries) = g.get(&proc.pid) else {
             return;
-        }
-        g.iter()
+        };
+        let matched: Vec<SharedRegularFileMmap> = entries
+            .iter()
             .filter(|r| {
-                r.pid == proc.pid
-                    && q_end > r.base_va
-                    && q_start < r.base_va.saturating_add(r.map_len as u64)
+                q_end > r.base_va && q_start < r.base_va.saturating_add(r.map_len as u64)
             })
             .cloned()
-            .collect()
+            .collect();
+        if matched.is_empty() {
+            return;
+        }
+        matched
     };
     for r in &regs {
         flush_single_shared_region(proc, r, q_start, q_end);
@@ -316,47 +340,47 @@ pub fn unmap_and_flush_shared_file_mmaps(proc: &BsdProcess, unmap_start: u64, un
     }
     let u_start = unmap_start & !0xFFFu64;
     let u_end = (unmap_start.saturating_add(unmap_len as u64).saturating_add(0xFFF)) & !0xFFFu64;
-    // Fast-path check: skip flushing and Vec rebuild completely when no shared-file mmap
-    // belonging to `proc.pid` overlaps `[u_start, u_end)` (the 99.9% anonymous `munmap` case).
+    let shard = &SHARED_FILE_MMAP_SHARDS[pid_shard_index(proc.pid)];
+    // Fast-path shared-read check: skip flushing and write-lock acquisition when no
+    // shared-file mmap belonging to `proc.pid` overlaps `[u_start, u_end)`.
     let matching: Vec<SharedRegularFileMmap> = {
-        let g = GLOBAL_SHARED_FILE_MMAPS.lock();
-        if !g.iter().any(|r| {
-            r.pid == proc.pid
-                && u_end > r.base_va
-                && u_start < r.base_va.saturating_add(r.map_len as u64)
-        }) {
+        let g = shard.0.read();
+        let Some(entries) = g.get(&proc.pid) else {
             return;
-        }
-        g.iter()
+        };
+        let matched: Vec<SharedRegularFileMmap> = entries
+            .iter()
             .filter(|r| {
-                r.pid == proc.pid
-                    && u_end > r.base_va
-                    && u_start < r.base_va.saturating_add(r.map_len as u64)
+                u_end > r.base_va && u_start < r.base_va.saturating_add(r.map_len as u64)
             })
             .cloned()
-            .collect()
+            .collect();
+        if matched.is_empty() {
+            return;
+        }
+        matched
     };
     for r in &matching {
         flush_single_shared_region(proc, r, u_start, u_end);
     }
 
-    let mut g = GLOBAL_SHARED_FILE_MMAPS.lock();
-    let old = core::mem::take(&mut *g);
+    let mut g = shard.0.write();
+    let Some(entries) = g.get_mut(&proc.pid) else {
+        return;
+    };
+    let old_len = entries.len();
+    let old = core::mem::take(entries);
     for r in old {
-        if r.pid != proc.pid {
-            g.push(r);
-            continue;
-        }
         let r_start = r.base_va;
         let r_end = r.base_va.saturating_add(r.map_len as u64);
         if u_end <= r_start || u_start >= r_end {
-            g.push(r);
+            entries.push(r);
             continue;
         }
         if r_start < u_start {
             let mut left = r.clone();
             left.map_len = (u_start - r_start) as usize;
-            g.push(left);
+            entries.push(left);
         }
         if u_end < r_end {
             let delta = u_end - r_start;
@@ -364,17 +388,27 @@ pub fn unmap_and_flush_shared_file_mmaps(proc: &BsdProcess, unmap_start: u64, un
             right.base_va = u_end;
             right.map_len = (r_end - u_end) as usize;
             right.file_off = right.file_off.saturating_add(delta);
-            g.push(right);
+            entries.push(right);
         }
     }
-    SHARED_FILE_MMAP_COUNT.store(g.len(), Ordering::Release);
+    let new_len = entries.len();
+    if new_len == 0 {
+        g.remove(&proc.pid);
+    }
+    if new_len > old_len {
+        SHARED_FILE_MMAP_COUNT.fetch_add(new_len - old_len, Ordering::AcqRel);
+    } else if old_len > new_len {
+        SHARED_FILE_MMAP_COUNT.fetch_sub(old_len - new_len, Ordering::AcqRel);
+    }
 }
 
 pub fn drop_shared_file_mmaps_for_pid(pid: u32) {
     if pid != 0 && SHARED_FILE_MMAP_COUNT.load(Ordering::Acquire) > 0 {
-        let mut g = GLOBAL_SHARED_FILE_MMAPS.lock();
-        g.retain(|r| r.pid != pid);
-        SHARED_FILE_MMAP_COUNT.store(g.len(), Ordering::Release);
+        let shard = &SHARED_FILE_MMAP_SHARDS[pid_shard_index(pid)];
+        let mut g = shard.0.write();
+        if let Some(removed) = g.remove(&pid) {
+            SHARED_FILE_MMAP_COUNT.fetch_sub(removed.len(), Ordering::AcqRel);
+        }
     }
 }
 
@@ -383,9 +417,17 @@ struct SharedRegularFileShmEntry {
     shm: Arc<PosixShmObject>,
 }
 
-static GLOBAL_SHARED_REGULAR_FILE_SHM: rxnu_hal::sync::IrqSpinLock<
-    BTreeMap<usize, SharedRegularFileShmEntry>,
-> = rxnu_hal::sync::IrqSpinLock::new(BTreeMap::new());
+#[repr(align(64))]
+struct SharedRegularFileShmShard(IrqRwLock<BTreeMap<usize, SharedRegularFileShmEntry>>);
+
+impl SharedRegularFileShmShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+static SHARED_REGULAR_FILE_SHM_SHARDS: [SharedRegularFileShmShard; SHARED_MMAP_SHARDS] =
+    [const { SharedRegularFileShmShard::new() }; SHARED_MMAP_SHARDS];
 
 /// Looks up an active zero-copy `PosixShmObject` backing a `RegularFile` `buf`, verifying
 /// `Weak::ptr_eq` to prevent ABA reuse after an unlinked file's `Arc` is dropped.
@@ -394,7 +436,8 @@ pub fn lookup_shared_regular_file_shm(
 ) -> Option<Arc<PosixShmObject>> {
     let key = Arc::as_ptr(buf) as usize;
     let probe = Arc::downgrade(buf);
-    let g = GLOBAL_SHARED_REGULAR_FILE_SHM.lock();
+    let shard = &SHARED_REGULAR_FILE_SHM_SHARDS[shm_shard_index(key)];
+    let g = shard.0.read();
     let entry = g.get(&key)?;
     if entry.weak_buf.strong_count() > 0 && Weak::ptr_eq(&entry.weak_buf, &probe) {
         Some(Arc::clone(&entry.shm))
@@ -419,11 +462,11 @@ pub fn get_or_create_shared_regular_file_shm(
     }
     let key = Arc::as_ptr(buf) as usize;
     let probe = Arc::downgrade(buf);
+    let shard = &SHARED_REGULAR_FILE_SHM_SHARDS[shm_shard_index(key)];
     let existing = {
-        let mut g = GLOBAL_SHARED_REGULAR_FILE_SHM.lock();
-        g.retain(|_, v| v.weak_buf.strong_count() > 0);
+        let g = shard.0.read();
         g.get(&key)
-            .filter(|e| Weak::ptr_eq(&e.weak_buf, &probe))
+            .filter(|e| e.weak_buf.strong_count() > 0 && Weak::ptr_eq(&e.weak_buf, &probe))
             .map(|e| Arc::clone(&e.shm))
     };
     if let Some(shm) = existing {
@@ -485,7 +528,8 @@ pub fn get_or_create_shared_regular_file_shm(
     }
 
     let winner = {
-        let mut g = GLOBAL_SHARED_REGULAR_FILE_SHM.lock();
+        let mut g = shard.0.write();
+        g.retain(|_, v| v.weak_buf.strong_count() > 0);
         if let Some(e) = g.get(&key) {
             if e.weak_buf.strong_count() > 0 && Weak::ptr_eq(&e.weak_buf, &probe) {
                 Some(Arc::clone(&e.shm))

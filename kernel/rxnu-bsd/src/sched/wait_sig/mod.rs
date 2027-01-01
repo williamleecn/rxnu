@@ -19,22 +19,69 @@ use crate::signal::{
 };
 use rxnu_hal::arch::UserExceptionAction;
 
-static SIGSUSPEND_TEMP_MASKS: IrqSpinLock<BTreeMap<(u32, u64), u32>> =
-    IrqSpinLock::new(BTreeMap::new());
+const SIGSUSPEND_MASK_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct SigSuspendMaskShard(IrqSpinLock<BTreeMap<(u32, u64), u32>>);
+
+impl SigSuspendMaskShard {
+    const fn new() -> Self {
+        Self(IrqSpinLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn sigsuspend_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn sigsuspend_shard_idx(pid: u32, tid: u64) -> usize {
+    let key = (pid as u64) ^ tid.rotate_left(17);
+    (sigsuspend_splitmix64(key) as usize) & (SIGSUSPEND_MASK_SHARDS - 1)
+}
+
+static SIGSUSPEND_TEMP_MASKS: [SigSuspendMaskShard; SIGSUSPEND_MASK_SHARDS] = [
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+    SigSuspendMaskShard::new(),
+];
 
 #[inline]
 pub(crate) fn set_sigsuspend_temp_mask(pid: u32, tid: u64, eff_temp: u32) {
-    SIGSUSPEND_TEMP_MASKS.lock().insert((pid, tid), eff_temp & !UNBLOCKABLE_SIG_MASK);
+    let idx = sigsuspend_shard_idx(pid, tid);
+    SIGSUSPEND_TEMP_MASKS[idx]
+        .0
+        .lock()
+        .insert((pid, tid), eff_temp & !UNBLOCKABLE_SIG_MASK);
 }
 
 #[inline]
 pub(crate) fn clear_sigsuspend_temp_mask(pid: u32, tid: u64) {
-    SIGSUSPEND_TEMP_MASKS.lock().remove(&(pid, tid));
+    let idx = sigsuspend_shard_idx(pid, tid);
+    SIGSUSPEND_TEMP_MASKS[idx].0.lock().remove(&(pid, tid));
 }
 
 #[inline]
 pub fn sigsuspend_temp_mask_for_thread(pid: u32, tid: u64) -> Option<u32> {
-    SIGSUSPEND_TEMP_MASKS.lock().get(&(pid, tid)).copied()
+    let idx = sigsuspend_shard_idx(pid, tid);
+    SIGSUSPEND_TEMP_MASKS[idx].0.lock().get(&(pid, tid)).copied()
 }
 
 #[inline]

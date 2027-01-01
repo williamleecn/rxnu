@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
@@ -25,28 +25,34 @@ use crate::wire::{
 pub(crate) static NEXT_DEPENDENT_ID: AtomicU64 = AtomicU64::new(0x0000_0001_0000_0001);
 static ACTIVE_FRAMEBUFFERS: IrqSpinLock<Vec<Weak<IoFramebufferService>>> =
     IrqSpinLock::new(Vec::new());
-static DISPLAY_BOUNDS_CHANGE_HOOK: IrqSpinLock<Option<fn(u32, u32)>> = IrqSpinLock::new(None);
-static HID_QUEUE_BOUNDS_CHANGE_HOOK: IrqSpinLock<Option<fn(u32, u32)>> = IrqSpinLock::new(None);
+static HAS_DISPLAY_BOUNDS_CHANGE_HOOK: AtomicBool = AtomicBool::new(false);
+static DISPLAY_BOUNDS_CHANGE_HOOK: IrqRwLock<Option<fn(u32, u32)>> = IrqRwLock::new(None);
+static HAS_HID_QUEUE_BOUNDS_CHANGE_HOOK: AtomicBool = AtomicBool::new(false);
+static HID_QUEUE_BOUNDS_CHANGE_HOOK: IrqRwLock<Option<fn(u32, u32)>> = IrqRwLock::new(None);
 static DISPLAY_ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Registers a kernel hook invoked whenever `IOFramebuffer` commits a new logical screen size
 /// (via `extSetBounds`), keeping `IOHIDSystem` and tablet scaling in sync.
 pub fn register_display_bounds_change_hook(hook: Option<fn(u32, u32)>) {
-    *DISPLAY_BOUNDS_CHANGE_HOOK.lock() = hook;
+    let mut guard = DISPLAY_BOUNDS_CHANGE_HOOK.write();
+    *guard = hook;
+    HAS_DISPLAY_BOUNDS_CHANGE_HOOK.store(hook.is_some(), Ordering::Release);
 }
 
 /// Registers a kernel hook invoked whenever `IOHIDUserClient` updates `IOHIDSystem` logical cursor
 /// bounds directly, keeping the VirtIO-Tablet `HidEventQueue` in sync without re-locking `IOHIDSystem`.
 pub fn register_hid_queue_bounds_change_hook(hook: Option<fn(u32, u32)>) {
-    *HID_QUEUE_BOUNDS_CHANGE_HOOK.lock() = hook;
+    let mut guard = HID_QUEUE_BOUNDS_CHANGE_HOOK.write();
+    *guard = hook;
+    HAS_HID_QUEUE_BOUNDS_CHANGE_HOOK.store(hook.is_some(), Ordering::Release);
 }
 
 /// Notifies the registered display-bounds callback (if any) of updated logical screen dimensions.
 pub fn notify_display_bounds_changed(width: u32, height: u32) {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || !HAS_DISPLAY_BOUNDS_CHANGE_HOOK.load(Ordering::Acquire) {
         return;
     }
-    let hook = *DISPLAY_BOUNDS_CHANGE_HOOK.lock();
+    let hook = *DISPLAY_BOUNDS_CHANGE_HOOK.read();
     if let Some(f) = hook {
         f(width, height);
     }
@@ -54,10 +60,10 @@ pub fn notify_display_bounds_changed(width: u32, height: u32) {
 
 /// Notifies the VirtIO-Tablet `HidEventQueue` of updated logical cursor bounds from `IOHIDUserClient`.
 pub fn notify_hid_queue_bounds_changed(width: u32, height: u32) {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || !HAS_HID_QUEUE_BOUNDS_CHANGE_HOOK.load(Ordering::Acquire) {
         return;
     }
-    let hook = *HID_QUEUE_BOUNDS_CHANGE_HOOK.lock();
+    let hook = *HID_QUEUE_BOUNDS_CHANGE_HOOK.read();
     if let Some(f) = hook {
         f(width, height);
     }

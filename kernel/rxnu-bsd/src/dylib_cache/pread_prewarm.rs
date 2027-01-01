@@ -58,15 +58,12 @@ pub fn try_copy_cached_source_range(
                 continue;
             }
         }
-        let pread_hit = {
-            let g = GLOBAL_DYLIB_PREAD_CACHE.read();
-            g.get(&(cid, page_off)).and_then(|hit| {
-                let end = in_page_off.checked_add(want_in_page)?;
-                let slice = hit.get(in_page_off..end)?;
-                dst[copied..copied + want_in_page].copy_from_slice(slice);
-                Some(want_in_page)
-            })
-        };
+        let pread_hit = GLOBAL_DYLIB_PREAD_CACHE.copy_slice(
+            cid,
+            page_off,
+            in_page_off,
+            &mut dst[copied..copied + want_in_page],
+        );
         if let Some(got) = pread_hit {
             DYLIB_PREAD_PAGE_HITS.fetch_add(1, Ordering::Relaxed);
             copied += got;
@@ -180,7 +177,7 @@ pub fn cached_streaming_read_at(
         if want_in_page == 0 {
             break;
         }
-        if let Some(hit) = GLOBAL_DYLIB_PREAD_CACHE.read().get(&(cid, page_off)).cloned() {
+        if let Some(hit) = GLOBAL_DYLIB_PREAD_CACHE.get_cloned(cid, page_off) {
             DYLIB_PREAD_PAGE_HITS.fetch_add(1, Ordering::Relaxed);
             if in_page_off >= hit.len() {
                 break;
@@ -218,13 +215,12 @@ pub fn cached_streaming_read_at(
         tmp.truncate(got);
         let page_arc = Arc::new(tmp);
         if got > 0 {
-            let mut g = GLOBAL_DYLIB_PREAD_CACHE.write();
-            if !g.contains_key(&(cid, page_off)) && g.len() >= MAX_CACHED_DYLIB_PREAD_PAGES {
-                if let Some(&first_k) = g.keys().next() {
-                    g.remove(&first_k);
-                }
-            }
-            g.entry((cid, page_off)).or_insert_with(|| Arc::clone(&page_arc));
+            GLOBAL_DYLIB_PREAD_CACHE.insert_bounded(
+                cid,
+                page_off,
+                Arc::clone(&page_arc),
+                MAX_CACHED_DYLIB_PREAD_PAGES,
+            );
             DYLIB_PREAD_PAGE_MISSES.fetch_add(1, Ordering::Relaxed);
         }
 

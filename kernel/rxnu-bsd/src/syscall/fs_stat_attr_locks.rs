@@ -46,7 +46,45 @@ struct AdvisoryByteLock {
 
 type AdvisoryLockMap = BTreeMap<(usize, String), Vec<AdvisoryByteLock>>;
 
-static ADVISORY_BYTE_LOCKS: IrqSpinLock<AdvisoryLockMap> = IrqSpinLock::new(BTreeMap::new());
+const ADVISORY_LOCK_SHARDS: usize = 32;
+
+#[repr(align(64))]
+struct AdvisoryLockShard(IrqSpinLock<AdvisoryLockMap>);
+
+impl AdvisoryLockShard {
+    const fn new() -> Self {
+        Self(IrqSpinLock::new(BTreeMap::new()))
+    }
+}
+
+static ADVISORY_BYTE_LOCKS: [AdvisoryLockShard; ADVISORY_LOCK_SHARDS] = [
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+    AdvisoryLockShard::new(), AdvisoryLockShard::new(),
+];
+
+#[inline]
+fn fnv1a_64_path_shard(path: &str) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash as usize) & (ADVISORY_LOCK_SHARDS - 1)
+}
 
 #[inline]
 fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
@@ -252,11 +290,12 @@ pub(super) fn handle_fcntl_advisory_lock(
             None => alloc::format!("ino:{:#x}", stat_info.ino),
         },
     };
+    let shard_idx = fnv1a_64_path_shard(&target_key);
     let map_key = (vfs_id, target_key);
 
     if is_getlk {
         let conflict_opt = {
-            let mut table = ADVISORY_BYTE_LOCKS.lock();
+            let mut table = ADVISORY_BYTE_LOCKS[shard_idx].0.lock();
             let mut found = None;
             if let Some(entries) = table.get_mut(&map_key) {
                 entries.retain(|r| is_advisory_lock_live(&proc.vfs, r));
@@ -310,7 +349,7 @@ pub(super) fn handle_fcntl_advisory_lock(
         return Ok(0);
     }
 
-    let mut table = ADVISORY_BYTE_LOCKS.lock();
+    let mut table = ADVISORY_BYTE_LOCKS[shard_idx].0.lock();
     let mut entries = table.remove(&map_key).unwrap_or_default();
     entries.retain(|r| is_advisory_lock_live(&proc.vfs, r));
 

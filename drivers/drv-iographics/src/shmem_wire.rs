@@ -6,11 +6,11 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rxnu_hal::io::IoMem;
 use rxnu_hal::mm::{alloc_frame, copy_from_phys, copy_to_phys, PhysFrame, PAGE_SIZE};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::IpcPort;
 
 use crate::consts::SYNTHETIC_SHMEM_PA_BASE;
@@ -23,18 +23,25 @@ pub use shmem_wire_ext::{
 
 static NEXT_SYNTHETIC_PA: AtomicU64 = AtomicU64::new(SYNTHETIC_SHMEM_PA_BASE);
 
-static IOGRAPHICS_PORT_WAKE_HOOK: IrqSpinLock<Option<fn(&Arc<IpcPort>)>> = IrqSpinLock::new(None);
+static HAS_IOGRAPHICS_PORT_WAKE_HOOK: AtomicBool = AtomicBool::new(false);
+static IOGRAPHICS_PORT_WAKE_HOOK: IrqRwLock<Option<fn(&Arc<IpcPort>)>> = IrqRwLock::new(None);
 
 /// Registers the shared kernel thread-wakeup callback invoked whenever an `IOHIDSystem` or
 /// `IOFramebuffer` VBlank notification Mach message is enqueued onto a listener `IpcPort`.
 pub fn set_iographics_port_wake_hook(hook: fn(&Arc<IpcPort>)) {
-    *IOGRAPHICS_PORT_WAKE_HOOK.lock() = Some(hook);
+    let mut guard = IOGRAPHICS_PORT_WAKE_HOOK.write();
+    *guard = Some(hook);
+    HAS_IOGRAPHICS_PORT_WAKE_HOOK.store(true, Ordering::Release);
 }
 
 /// Wakes any threads sleeping on `port` via the registered IOGraphics/HID port-wake callback.
 #[inline]
 pub fn wake_iographics_notification_port(port: &Arc<IpcPort>) {
-    if let Some(cb) = *IOGRAPHICS_PORT_WAKE_HOOK.lock() {
+    if !HAS_IOGRAPHICS_PORT_WAKE_HOOK.load(Ordering::Acquire) {
+        return;
+    }
+    let hook_opt = *IOGRAPHICS_PORT_WAKE_HOOK.read();
+    if let Some(cb) = hook_opt {
         cb(port);
     }
 }
