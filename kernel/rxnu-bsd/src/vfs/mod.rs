@@ -20,7 +20,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use drv_hid_input::HidEventQueue;
 use rxnu_apfs::{ApfsCatalogEntry, ApfsStreamingVolume, ApfsVolume, NativeApfsVolume};
 use rxnu_fat32::Fat32Volume;
@@ -99,6 +99,31 @@ pub fn resolve_cwd_path(cwd: &str, path: &str) -> BsdResult<String> {
         return crate::vfs_volfs_punchhole::try_resolve_volfs_global(&norm).ok_or(Errno::Enoent);
     }
     Ok(norm)
+}
+
+/// Backwards-compatible `IrqRwLock<T>` wrapper exposing `.read()`, `.write()`, and legacy `.lock()`.
+pub(crate) struct RwLockCompat<T>(IrqRwLock<T>);
+
+impl<T> RwLockCompat<T> {
+    #[inline]
+    pub(crate) const fn new(val: T) -> Self {
+        Self(IrqRwLock::new(val))
+    }
+
+    #[inline]
+    pub(crate) fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.0.read()
+    }
+
+    #[inline]
+    pub(crate) fn write(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, T> {
+        self.0.write()
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, T> {
+        self.0.write()
+    }
 }
 
 pub struct RamFs {
@@ -184,11 +209,11 @@ pub struct RamFs {
     pub net_stack: Arc<NetStack>,
     next_proc_slot: AtomicU64,
     next_spawn_pid: AtomicU32,
-    pub(crate) exited_children: IrqSpinLock<BTreeMap<u32, ExitedChildInfo>>,
+    pub(crate) exited_children: RwLockCompat<BTreeMap<u32, ExitedChildInfo>>,
     #[allow(clippy::type_complexity)]
-    pub(crate) exited_dirty: IrqSpinLock<BTreeMap<u32, (u32, u32, String)>>,
-    pub(crate) proc_signals: IrqSpinLock<BTreeMap<u32, RegisteredProcMeta>>,
-    proc_kqueues: IrqSpinLock<Vec<(u32, Weak<KqueueInstance>)>>,
+    pub(crate) exited_dirty: RwLockCompat<BTreeMap<u32, (u32, u32, String)>>,
+    pub(crate) proc_signals: RwLockCompat<BTreeMap<u32, RegisteredProcMeta>>,
+    proc_kqueues: RwLockCompat<Vec<(u32, Weak<KqueueInstance>)>>,
     fat32_mounts: IrqSpinLock<Vec<(String, Arc<Fat32Volume>)>>,
     apfs_data_rw: IrqSpinLock<Option<Arc<MountedRwApfsDataVolume>>>,
     apfs_data_lazy: IrqRwLock<Option<Arc<MountedApfsRoot>>>,
@@ -202,9 +227,8 @@ pub struct RamFs {
     apfs_root: IrqRwLock<Option<Arc<MountedApfsRoot>>>,
     hfs_whiteouts: IrqRwLock<BTreeSet<String>>,
     has_hfs_whiteouts: AtomicBool,
-    posix_shm: IrqSpinLock<BTreeMap<String, Arc<PosixShmObject>>>,
-    #[allow(clippy::type_complexity)]
-    xattr_overlay: IrqSpinLock<BTreeMap<String, BTreeMap<String, Option<Vec<u8>>>>>,
+    posix_shm: posix_shm::ShardedPosixShm,
+    xattr_overlay: xattr_firmlink::ShardedXattrOverlay,
     mtime_overrides: IrqRwLock<BTreeMap<String, (i64, i64)>>,
     last_mtime_ns: AtomicU64,
     pub(super) bsd_flags: IrqRwLock<BTreeMap<String, u32>>,
@@ -356,11 +380,11 @@ impl RamFs {
             net_stack,
             next_proc_slot: AtomicU64::new(0),
             next_spawn_pid: AtomicU32::new(2),
-            exited_children: IrqSpinLock::new(BTreeMap::new()),
+            exited_children: RwLockCompat::new(BTreeMap::new()),
             #[allow(clippy::type_complexity)]
-            exited_dirty: IrqSpinLock::new(BTreeMap::new()),
-            proc_signals: IrqSpinLock::new(BTreeMap::new()),
-            proc_kqueues: IrqSpinLock::new(Vec::new()),
+            exited_dirty: RwLockCompat::new(BTreeMap::new()),
+            proc_signals: RwLockCompat::new(BTreeMap::new()),
+            proc_kqueues: RwLockCompat::new(Vec::new()),
             fat32_mounts: IrqSpinLock::new(Vec::new()),
             apfs_data_rw: IrqSpinLock::new(None),
             apfs_data_lazy: IrqRwLock::new(None),
@@ -372,8 +396,8 @@ impl RamFs {
             apfs_root: IrqRwLock::new(None),
             hfs_whiteouts: IrqRwLock::new(BTreeSet::new()),
             has_hfs_whiteouts: AtomicBool::new(false),
-            posix_shm: IrqSpinLock::new(BTreeMap::new()),
-            xattr_overlay: IrqSpinLock::new(BTreeMap::new()),
+            posix_shm: posix_shm::ShardedPosixShm::new(),
+            xattr_overlay: xattr_firmlink::ShardedXattrOverlay::new(),
             mtime_overrides: IrqRwLock::new(BTreeMap::new()),
             last_mtime_ns: AtomicU64::new(0),
             bsd_flags: IrqRwLock::new(BTreeMap::new()),

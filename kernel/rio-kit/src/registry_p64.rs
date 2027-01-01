@@ -7,7 +7,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::kmsg::{InFlightPortRight, QueuedKmsg, TranslatedKmsgExt};
 use rxnu_mach::wire::{
     mach_msgh_bits, K_OS_NOTIFICATION_MESSAGE_ID, MACH_MSG_TYPE_MOVE_SEND,
@@ -37,13 +39,14 @@ struct MatchingNotificationSub {
 
 pub struct IoRegistry {
     root: Arc<RegistryEntry>,
-    resources: Arc<IrqSpinLock<BTreeSet<String>>>,
+    resources: Arc<IrqRwLock<BTreeSet<String>>>,
     io_resources_svc: Arc<IoResourcesService>,
     io_resources_entry: Arc<RegistryEntry>,
     platform_expert_entry: Arc<RegistryEntry>,
     pm_root_domain_svc: Arc<IoPmRootDomainService>,
     pm_root_domain_entry: Arc<RegistryEntry>,
-    matching_subs: IrqSpinLock<Vec<MatchingNotificationSub>>,
+    matching_subs: IrqRwLock<Vec<MatchingNotificationSub>>,
+    active_matching_sub_count: AtomicUsize,
 }
 
 impl IoRegistry {
@@ -62,7 +65,7 @@ impl IoRegistry {
             OsValue::string(iopm_root_domain::DEFAULT_PLATFORM_UUID),
         );
         let root = RegistryEntry::new("Root", "IORegistryEntry", root_props);
-        let resources = Arc::new(IrqSpinLock::new(BTreeSet::new()));
+        let resources = Arc::new(IrqRwLock::new(BTreeSet::new()));
         let io_resources_svc = IoResourcesService::new(Arc::clone(&resources));
         let io_resources_entry = root.publish_named_child(
             "IOResources",
@@ -99,7 +102,8 @@ impl IoRegistry {
             platform_expert_entry,
             pm_root_domain_svc,
             pm_root_domain_entry,
-            matching_subs: IrqSpinLock::new(Vec::new()),
+            matching_subs: IrqRwLock::new(Vec::new()),
+            active_matching_sub_count: AtomicUsize::new(0),
         }
     }
 
@@ -156,7 +160,7 @@ impl IoRegistry {
 
     /// Returns `true` if `name` has been published on `/IOResources`.
     pub fn has_resource(&self, name: &str) -> bool {
-        self.resources.lock().contains(name)
+        self.resources.read().contains(name)
     }
 
     pub fn find_matching_services(&self, matching_dict: &OsValue) -> Arc<RegistryIterator> {
@@ -185,7 +189,7 @@ impl IoRegistry {
         } else {
             K_IO_SERVICE_MATCHED_NOTIFICATION_TYPE
         };
-        let mut subs = self.matching_subs.lock();
+        let mut subs = self.matching_subs.write();
         subs.retain(|s| s.wake_port.is_active());
         if subs.len() >= 256 {
             subs.remove(0);
@@ -200,14 +204,23 @@ impl IoRegistry {
             reference64,
             iter,
         });
+        self.active_matching_sub_count
+            .store(subs.len(), Ordering::Release);
     }
 
     fn dispatch_matching_notifications(&self, entry: &Arc<RegistryEntry>, is_terminate: bool) {
+        if self.active_matching_sub_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut needs_prune = false;
         let mut to_ping: Vec<(Arc<IpcPort>, Arc<IpcPort>, PortName, u32, [u64; 8])> = Vec::new();
         {
-            let mut subs = self.matching_subs.lock();
-            subs.retain(|s| s.wake_port.is_active());
+            let subs = self.matching_subs.read();
             for sub in subs.iter() {
+                if !sub.wake_port.is_active() {
+                    needs_prune = true;
+                    continue;
+                }
                 if sub.is_terminate != is_terminate {
                     continue;
                 }
@@ -224,6 +237,12 @@ impl IoRegistry {
                     ));
                 }
             }
+        }
+        if needs_prune {
+            let mut subs = self.matching_subs.write();
+            subs.retain(|s| s.wake_port.is_active());
+            self.active_matching_sub_count
+                .store(subs.len(), Ordering::Release);
         }
         for (wake_port, iter_port, iter_port_name, msg_type, reference64) in to_ping {
             // XNU `OSNotificationHeader64`: size(4) + type(4) + reference[8](64) = 72 bytes.

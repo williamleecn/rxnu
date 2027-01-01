@@ -273,7 +273,7 @@ pub fn apply_rxnu_overlay_partition(
                         }
                     }
                 } else if let Some(apfs) = vfs.mounted_apfs_root() {
-                    let entries_opt = apfs.vol.lock().readdir_entries(path).ok();
+                    let entries_opt = apfs.vol.with_shared(|vg| vg.readdir_entries_shared(path).ok());
                     if let Some(entries) = entries_opt {
                         for ent in entries.iter() {
                             if !keep.contains(ent.name.as_str()) {

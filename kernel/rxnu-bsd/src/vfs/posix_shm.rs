@@ -372,6 +372,85 @@ pub fn normalize_posix_shm_name(raw: &str) -> BsdResult<String> {
     Ok(String::from(trimmed))
 }
 
+/// Number of 64B cache-line-aligned `IrqRwLock` shards backing `RamFs.posix_shm`.
+pub const POSIX_SHM_SHARDS: usize = 16;
+
+#[inline]
+pub fn posix_shm_shard_index(shm_name: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in shm_name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (h as usize) & (POSIX_SHM_SHARDS - 1)
+}
+
+#[repr(align(64))]
+pub(super) struct AlignedPosixShmShard(IrqRwLock<BTreeMap<String, Arc<PosixShmObject>>>);
+
+impl AlignedPosixShmShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+/// Returns the alignment (in bytes) of a single `posix_shm` shard (guaranteed `>= 64`).
+pub const fn posix_shm_shard_align() -> usize {
+    core::mem::align_of::<AlignedPosixShmShard>()
+}
+
+/// 16-shard 64B-aligned `IrqRwLock` POSIX shared memory namespace table.
+pub(super) struct ShardedPosixShm {
+    shards: [AlignedPosixShmShard; POSIX_SHM_SHARDS],
+}
+
+impl ShardedPosixShm {
+    pub(super) const fn new() -> Self {
+        Self {
+            shards: [
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+                AlignedPosixShmShard::new(),
+            ],
+        }
+    }
+
+    #[inline]
+    fn shard_for(&self, key: &str) -> &IrqRwLock<BTreeMap<String, Arc<PosixShmObject>>> {
+        &self.shards[posix_shm_shard_index(key)].0
+    }
+
+    fn shard_counts(&self) -> [usize; POSIX_SHM_SHARDS] {
+        let mut out = [0usize; POSIX_SHM_SHARDS];
+        for (i, shard) in self.shards.iter().enumerate() {
+            out[i] = shard.0.read().len();
+        }
+        out
+    }
+
+    fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.0.read().len()).sum()
+    }
+}
+
 impl RamFs {
     pub fn shm_open(
         &self,
@@ -381,18 +460,30 @@ impl RamFs {
         use_hw: bool,
     ) -> BsdResult<Arc<PosixShmObject>> {
         let key = normalize_posix_shm_name(raw_name)?;
-        let (existing_opt, do_trunc) = {
-            let mut g = self.posix_shm.lock();
+        let shard = self.posix_shm.shard_for(&key);
+        let trunc = (oflags & O_TRUNC) != 0 && (oflags & 0x3) != O_RDONLY;
+        // Read-lock fast-path for existing shm segments (`notifyd`, `WindowServer`, `SecurityServer`).
+        if let Some(existing) = shard.read().get(&key).cloned() {
+            if (oflags & O_CREAT) != 0 && (oflags & O_EXCL) != 0 {
+                return Err(Errno::Eexist);
+            }
+            if trunc {
+                existing.resize(0, use_hw)?;
+            }
+            self.posix_sem.note_shm_open();
+            return Ok(existing);
+        }
+        if (oflags & O_CREAT) == 0 {
+            return Err(Errno::Enoent);
+        }
+        let existing_opt = {
+            let mut g = shard.write();
             if let Some(existing) = g.get(&key).cloned() {
-                if (oflags & O_CREAT) != 0 && (oflags & O_EXCL) != 0 {
+                if (oflags & O_EXCL) != 0 {
                     return Err(Errno::Eexist);
                 }
-                let trunc = (oflags & O_TRUNC) != 0 && (oflags & 0x3) != O_RDONLY;
-                (Some(existing), trunc)
+                Some(existing)
             } else {
-                if (oflags & O_CREAT) == 0 {
-                    return Err(Errno::Enoent);
-                }
                 let created = PosixShmObject::new(key.clone(), mode);
                 g.insert(key, Arc::clone(&created));
                 self.posix_sem.note_shm_open();
@@ -400,7 +491,7 @@ impl RamFs {
             }
         };
         let existing = existing_opt.unwrap();
-        if do_trunc {
+        if trunc {
             existing.resize(0, use_hw)?;
         }
         self.posix_sem.note_shm_open();
@@ -409,7 +500,7 @@ impl RamFs {
 
     pub fn shm_unlink(&self, raw_name: &str) -> BsdResult<()> {
         let key = normalize_posix_shm_name(raw_name)?;
-        let removed = self.posix_shm.lock().remove(&key);
+        let removed = self.posix_shm.shard_for(&key).write().remove(&key);
         if removed.is_some() {
             drop(removed);
             self.posix_sem.note_shm_unlink();
@@ -420,6 +511,10 @@ impl RamFs {
     }
 
     pub fn active_posix_shm_count(&self) -> usize {
-        self.posix_shm.lock().len()
+        self.posix_shm.len()
+    }
+
+    pub fn posix_shm_shard_counts(&self) -> [usize; POSIX_SHM_SHARDS] {
+        self.posix_shm.shard_counts()
     }
 }

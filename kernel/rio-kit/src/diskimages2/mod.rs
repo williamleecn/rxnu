@@ -13,7 +13,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::wire::{mach_msgh_bits, MACH_MSG_TYPE_COPY_SEND};
 use rxnu_mach::{IpcPort, KernReturn, MachMessage, PortName};
@@ -77,14 +77,54 @@ pub struct DiskImages2Hooks {
     pub on_close: DiskImages2CloseHookFn,
 }
 
-pub(super) static DI2_HOOKS: IrqSpinLock<Option<DiskImages2Hooks>> = IrqSpinLock::new(None);
+static HAS_DI2_HOOKS: AtomicBool = AtomicBool::new(false);
+static DI2_HOOKS_INNER: IrqRwLock<Option<DiskImages2Hooks>> = IrqRwLock::new(None);
+
+pub(super) struct Di2HooksGuard(Option<DiskImages2Hooks>);
+
+impl core::ops::Deref for Di2HooksGuard {
+    type Target = Option<DiskImages2Hooks>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub(super) struct Di2HooksSlot;
+
+impl Di2HooksSlot {
+    #[inline]
+    pub(super) fn get(&self) -> Option<DiskImages2Hooks> {
+        if !HAS_DI2_HOOKS.load(Ordering::Acquire) {
+            return None;
+        }
+        *DI2_HOOKS_INNER.read()
+    }
+
+    #[inline]
+    pub(super) fn lock(&self) -> Di2HooksGuard {
+        Di2HooksGuard(self.get())
+    }
+}
+
+pub(super) static DI2_HOOKS: Di2HooksSlot = Di2HooksSlot;
+
+pub fn has_diskimages2_hooks() -> bool {
+    HAS_DI2_HOOKS.load(Ordering::Acquire)
+}
+
+pub fn diskimages2_hooks() -> Option<DiskImages2Hooks> {
+    DI2_HOOKS.get()
+}
 
 pub fn register_diskimages2_hooks(hooks: DiskImages2Hooks) {
-    *DI2_HOOKS.lock() = Some(hooks);
+    *DI2_HOOKS_INNER.write() = Some(hooks);
+    HAS_DI2_HOOKS.store(true, Ordering::Release);
 }
 
 pub fn clear_diskimages2_hooks() {
-    *DI2_HOOKS.lock() = None;
+    HAS_DI2_HOOKS.store(false, Ordering::Release);
+    *DI2_HOOKS_INNER.write() = None;
 }
 
 struct CommandSlotState {

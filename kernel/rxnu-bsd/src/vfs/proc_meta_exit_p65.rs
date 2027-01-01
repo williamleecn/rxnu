@@ -14,7 +14,7 @@ impl RamFs {
         wstatus: i32,
     ) {
         let (ppid, pgid, uid, dirty_st, gid, comm_s) = {
-            let mut g = self.proc_signals.lock();
+            let mut g = self.proc_signals.write();
             let resolved = if let Some(m) = g.get(&pid) {
                 (
                     m.ppid.load(Ordering::Acquire),
@@ -39,7 +39,7 @@ impl RamFs {
         };
 
         {
-            let mut ex = self.exited_children.lock();
+            let mut ex = self.exited_children.write();
             if pid != 1 {
                 for rec in ex.values_mut() {
                     if rec.ppid == pid {
@@ -59,7 +59,7 @@ impl RamFs {
             );
         }
 
-        self.exited_dirty.lock().insert(pid, (dirty_st, gid, comm_s));
+        self.exited_dirty.write().insert(pid, (dirty_st, gid, comm_s));
         if ppid != 0 && ppid != pid {
             let _ = self.signal_pid(ppid, SIGCHLD);
         }

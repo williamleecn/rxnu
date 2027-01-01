@@ -13,9 +13,18 @@ use crate::proc::BsdProcess;
 
 pub(super) const F_GETOWN: i32 = 5;
 pub(super) const F_SETOWN: i32 = 6;
+pub(super) const F_FLUSH_DATA: i32 = 40;
+pub(super) const F_CHKCLEAN: i32 = 41;
 pub(super) const F_SETSIZE: i32 = 43;
 pub(super) const F_LOG2PHYS: i32 = 49;
 pub(super) const F_LOG2PHYS_EXT: i32 = 65;
+pub(super) const F_SETBACKINGSTORE: i32 = 70;
+pub(super) const F_GETPATH_MTMINFO: i32 = 71;
+pub(super) const F_SINGLE_WRITER: i32 = 76;
+pub(super) const F_FINDSIGS: i32 = 78;
+pub(super) const F_BARRIERFSYNC: i32 = 85;
+pub(super) const F_CHECK_LV: i32 = 98;
+pub(super) const F_GETPATH_NOFIRMLINK: i32 = 102;
 pub(super) const F_GETSIGSINFO: i32 = 105;
 pub(super) const F_SETLEASE: i32 = 106;
 pub(super) const F_GETLEASE: i32 = 107;
@@ -24,6 +33,7 @@ pub(super) const F_NOCACHE_EXT: i32 = 112;
 pub(super) const F_ADDSIGS_MAIN_BINARY: i32 = 113;
 pub(super) const F_DIRLSEEK: i32 = 114;
 
+const DARWIN_MAXPATHLEN: usize = 1024;
 const FD_META_SHARDS: usize = 16;
 
 #[repr(align(64))]
@@ -58,6 +68,20 @@ static FD_LEASE_MAP: [FdMetaShard; FD_META_SHARDS] = [
     FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
 ];
 
+static FD_SINGLE_WRITER_MAP: [FdMetaShard; FD_META_SHARDS] = [
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+];
+
+static FD_BACKINGSTORE_MAP: [FdMetaShard; FD_META_SHARDS] = [
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+    FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(), FdMetaShard::new(),
+];
+
 pub(super) fn handle_extended_fcntl_cmd(
     proc: &Arc<BsdProcess>,
     fd: i32,
@@ -75,12 +99,87 @@ pub(super) fn handle_extended_fcntl_cmd(
             FD_OWNER_PGID_MAP[shard].0.lock().insert((proc.pid, fd), arg as i32);
             Ok(0)
         }
+        F_FLUSH_DATA | F_BARRIERFSYNC => {
+            let disk_opt = proc.fds.lock().fsync_target(fd)?;
+            match disk_opt {
+                Some(disk) => disk.flush_backing()?,
+                None => proc.vfs.flush_mounted_volumes()?,
+            }
+            Ok(0)
+        }
+        F_CHKCLEAN => {
+            let st = proc.fds.lock().stat_fd_ex(fd)?;
+            // Per XNU kern_descrip.c, non-vnode descriptors (sockets/pipes) return EBADF.
+            let ft = st.mode & 0o170000;
+            if ft == 0o140000 || ft == 0o010000 {
+                return Err(Errno::Ebadf);
+            }
+            Ok(0)
+        }
         F_SETSIZE => {
             let sz = arg as i64;
             if sz < 0 {
                 return Err(Errno::Einval);
             }
             proc.fds.lock().ftruncate(fd, sz as usize)?;
+            Ok(0)
+        }
+        F_SETBACKINGSTORE => {
+            let st = proc.fds.lock().stat_fd_ex(fd)?;
+            let ft = st.mode & 0o170000;
+            if ft == 0o140000 || ft == 0o010000 {
+                return Err(Errno::Ebadf);
+            }
+            let shard = fd_meta_shard_idx(proc.pid, fd);
+            let flag = i32::from(arg != 0);
+            FD_BACKINGSTORE_MAP[shard].0.lock().insert((proc.pid, fd), flag);
+            Ok(0)
+        }
+        F_SINGLE_WRITER => {
+            if arg > 1 {
+                return Err(Errno::Einval);
+            }
+            let st = proc.fds.lock().stat_fd_ex(fd)?;
+            let ft = st.mode & 0o170000;
+            if ft == 0o140000 || ft == 0o010000 {
+                return Err(Errno::Ebadf);
+            }
+            let shard = fd_meta_shard_idx(proc.pid, fd);
+            FD_SINGLE_WRITER_MAP[shard].0.lock().insert((proc.pid, fd), arg as i32);
+            Ok(0)
+        }
+        F_GETPATH_MTMINFO | F_GETPATH_NOFIRMLINK => {
+            if arg == 0 {
+                return Err(Errno::Efault);
+            }
+            let raw_p = proc.fds.lock().get_fd_path(fd)?;
+            let p = if cmd == F_GETPATH_NOFIRMLINK {
+                proc.vfs.getpath_nofirmlink(&raw_p)
+            } else {
+                raw_p
+            };
+            let mut bytes = p.into_bytes();
+            if bytes.len() >= DARWIN_MAXPATHLEN {
+                bytes.truncate(DARWIN_MAXPATHLEN - 1);
+            }
+            bytes.push(0);
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(arg, &bytes)
+                .map_err(Errno::from_kern_return)?;
+            Ok(0)
+        }
+        F_CHECK_LV => {
+            if arg == 0 {
+                return Err(Errno::Efault);
+            }
+            let mut lv = [0u8; 24];
+            proc.task
+                .vm
+                .lock()
+                .read_user_into(arg, &mut lv)
+                .map_err(Errno::from_kern_return)?;
             Ok(0)
         }
         F_LOG2PHYS | F_LOG2PHYS_EXT => {
@@ -143,8 +242,8 @@ pub(super) fn handle_extended_fcntl_cmd(
             }
             Ok(0)
         }
-        72 | 75 | F_DIRLSEEK => Err(Errno::Enotsup),
-        45 | 52 | 62 | 70 | 95 | 96 | 104
+        72 | 75 | F_FINDSIGS | F_DIRLSEEK => Err(Errno::Enotsup),
+        45 | 52 | 62 | 95 | 96 | 104
         | F_TRANSFEREXTENTS | F_NOCACHE_EXT | F_ADDSIGS_MAIN_BINARY => Ok(0),
         _ => Err(Errno::Einval),
     }

@@ -10,6 +10,7 @@
 #[path = "native_volume_p63.rs"]
 mod native_volume_p63;
 pub use self::native_volume_p63::*;
+pub use crate::native_volume_cache::{ApfsShardedCacheStats, APFS_CACHE_SHARDS};
 
 use alloc::string::String;
 use alloc::sync::Arc;

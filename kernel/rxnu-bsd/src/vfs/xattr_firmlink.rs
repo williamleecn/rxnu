@@ -27,6 +27,183 @@ pub const MACOS_FIRMLINK_PREFIXES: &[&str] = &[
 
 pub const DATA_VOLUME_MOUNT_POINT: &str = "/System/Volumes/Data";
 
+/// Number of 64B cache-line-aligned `IrqRwLock` shards backing `RamFs.xattr_overlay`.
+pub const XATTR_OVERLAY_SHARDS: usize = 16;
+
+type XattrOverlayMap = BTreeMap<String, BTreeMap<String, Option<Vec<u8>>>>;
+
+#[inline]
+pub fn xattr_overlay_shard_index(canonical_path: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in canonical_path.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    // SplitMix64 avalanche for uniform 16-shard distribution across shared path prefixes.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (h as usize) & (XATTR_OVERLAY_SHARDS - 1)
+}
+
+#[repr(align(64))]
+pub(super) struct AlignedXattrShard(IrqRwLock<XattrOverlayMap>);
+
+impl AlignedXattrShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+/// Returns the alignment (in bytes) of a single `xattr_overlay` shard (guaranteed `>= 64`).
+pub const fn xattr_overlay_shard_align() -> usize {
+    core::mem::align_of::<AlignedXattrShard>()
+}
+
+/// 16-shard 64B-aligned `IrqRwLock` extended-attribute overlay with an `AtomicUsize`
+/// empty-table fast-path so unmodified APFS/HFS+ system files bypass locking completely.
+pub(super) struct ShardedXattrOverlay {
+    shards: [AlignedXattrShard; XATTR_OVERLAY_SHARDS],
+    count: AtomicUsize,
+}
+
+impl ShardedXattrOverlay {
+    pub(super) const fn new() -> Self {
+        Self {
+            shards: [
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+                AlignedXattrShard::new(),
+            ],
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.count.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
+    pub(super) fn get_attr(&self, folded_path: &str, attr_name: &str) -> Option<Option<Vec<u8>>> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let shard = &self.shards[xattr_overlay_shard_index(folded_path)];
+        shard
+            .0
+            .read()
+            .get(folded_path)
+            .and_then(|per_file| per_file.get(attr_name).cloned())
+    }
+
+    #[inline]
+    pub(super) fn visit_path_attrs<R>(
+        &self,
+        folded_path: &str,
+        f: impl FnOnce(&BTreeMap<String, Option<Vec<u8>>>) -> R,
+    ) -> Option<R> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let shard = &self.shards[xattr_overlay_shard_index(folded_path)];
+        let g = shard.0.read();
+        g.get(folded_path).map(f)
+    }
+
+    #[inline]
+    pub(super) fn insert_attr(&self, folded_path: String, attr_name: String, value: Option<Vec<u8>>) {
+        let shard = &self.shards[xattr_overlay_shard_index(&folded_path)];
+        let mut g = shard.0.write();
+        let inserted_new_path = !g.contains_key(&folded_path);
+        g.entry(folded_path).or_default().insert(attr_name, value);
+        if inserted_new_path {
+            self.count.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(super) fn shard_counts(&self) -> [usize; XATTR_OVERLAY_SHARDS] {
+        let mut out = [0usize; XATTR_OVERLAY_SHARDS];
+        for (i, shard) in self.shards.iter().enumerate() {
+            out[i] = shard.0.read().len();
+        }
+        out
+    }
+
+    /// Backwards-compatible exclusive view across all 16 shards in ascending lock order
+    /// for legacy cold-path callers (mount hydration, rename prefix relocation, unmount).
+    pub(super) fn lock(&self) -> XattrOverlayCompatGuard<'_> {
+        let mut guards = Vec::with_capacity(XATTR_OVERLAY_SHARDS);
+        let mut merged = XattrOverlayMap::new();
+        for shard in &self.shards {
+            let mut g = shard.0.write();
+            if !g.is_empty() {
+                for (k, v) in core::mem::take(&mut *g) {
+                    merged.insert(k, v);
+                }
+            }
+            guards.push(g);
+        }
+        XattrOverlayCompatGuard {
+            guards,
+            merged,
+            count: &self.count,
+        }
+    }
+}
+
+pub(super) struct XattrOverlayCompatGuard<'a> {
+    guards: Vec<rxnu_hal::sync::IrqRwWriteGuard<'a, XattrOverlayMap>>,
+    merged: XattrOverlayMap,
+    count: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for XattrOverlayCompatGuard<'_> {
+    type Target = XattrOverlayMap;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.merged
+    }
+}
+
+impl core::ops::DerefMut for XattrOverlayCompatGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.merged
+    }
+}
+
+impl Drop for XattrOverlayCompatGuard<'_> {
+    fn drop(&mut self) {
+        let total = self.merged.len();
+        for (k, v) in core::mem::take(&mut self.merged) {
+            let idx = xattr_overlay_shard_index(&k);
+            self.guards[idx].insert(k, v);
+        }
+        self.count.store(total, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VfsMountStatEntry {
     pub fstype_id: u32,
@@ -260,13 +437,11 @@ impl RamFs {
         let folded = self.fold_firmlink_path(&resolved);
         let _ = self.stat_path_ex(&folded, false)?;
 
-        if let Some(per_file) = self.xattr_overlay.lock().get(&folded) {
-            if let Some(opt_val) = per_file.get(attr_name) {
-                return match opt_val {
-                    Some(v) => Ok(v.clone()),
-                    None => Err(Errno::Enoattr),
-                };
-            }
+        if let Some(opt_val) = self.xattr_overlay.get_attr(&folded, attr_name) {
+            return match opt_val {
+                Some(v) => Ok(v),
+                None => Err(Errno::Enoattr),
+            };
         }
         if self.has_dynamic_hfs_mounts() {
             if let Some(res) = self.get_dynamic_hfs_xattr(&folded, attr_name) {
@@ -281,18 +456,20 @@ impl RamFs {
                 return Ok(val);
             }
         } else if let Some(apfs) = self.mounted_apfs_root() {
-            let mut vg = apfs.vol.lock();
-            if attr_name == rxnu_apfs::APFS_RSRC_FORK_XATTR_NAME
-                && (options & XATTR_SHOWCOMPRESSION) == 0
-            {
-                if let Ok((_, info)) = vg.lookup_path(&folded, false) {
-                    if (info.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0 {
-                        return Err(Errno::Enoattr);
+            let xres = apfs.vol.with_shared(|vg| {
+                if attr_name == rxnu_apfs::APFS_RSRC_FORK_XATTR_NAME
+                    && (options & XATTR_SHOWCOMPRESSION) == 0
+                {
+                    if let Ok((_, info)) = vg.lookup_path_shared(&folded, false) {
+                        if (info.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0 {
+                            return Some(Err(Errno::Enoattr));
+                        }
                     }
                 }
-            }
-            if let Ok(val) = vg.get_xattr_nofollow(&folded, attr_name) {
-                return Ok(val);
+                vg.get_xattr_nofollow(&folded, attr_name).ok().map(Ok)
+            });
+            if let Some(res) = xres {
+                return res;
             }
         }
         Err(Errno::Enoattr)
@@ -323,10 +500,7 @@ impl RamFs {
         let _ = self.stat_path_ex(&folded, false)?;
         self.persist_apfs_rw_set_xattr_if_mounted(&folded, attr_name, &value)?;
         self.xattr_overlay
-            .lock()
-            .entry(folded.clone())
-            .or_default()
-            .insert(String::from(attr_name), Some(value));
+            .insert_attr(folded.clone(), String::from(attr_name), Some(value));
         self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_XATTR_MODIFIED));
         Ok(())
     }
@@ -338,10 +512,7 @@ impl RamFs {
         let folded = self.fold_firmlink_path(&resolved);
         self.persist_apfs_rw_remove_xattr_if_mounted(&folded, attr_name)?;
         self.xattr_overlay
-            .lock()
-            .entry(folded.clone())
-            .or_default()
-            .insert(String::from(attr_name), None);
+            .insert_attr(folded.clone(), String::from(attr_name), None);
         self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_XATTR_REMOVED));
         Ok(())
     }
@@ -367,11 +538,13 @@ impl RamFs {
                     }
                 }
             } else if let Some(apfs) = self.mounted_apfs_root() {
-                let mut vg = apfs.vol.lock();
-                let is_comp = vg
-                    .lookup_path(&folded, false)
-                    .map_or(false, |(_, i)| (i.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0);
-                if let Ok(apfs_list) = vg.list_xattrs_nofollow(&folded) {
+                let (is_comp, list_res) = apfs.vol.with_shared(|vg| {
+                    let ic = vg
+                        .lookup_path_shared(&folded, false)
+                        .map_or(false, |(_, i)| (i.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0);
+                    (ic, vg.list_xattrs_nofollow(&folded))
+                });
+                if let Ok(apfs_list) = list_res {
                     for n in apfs_list {
                         let hide_rsrc =
                             is_comp && n == rxnu_apfs::APFS_RSRC_FORK_XATTR_NAME && !show_comp;
@@ -382,7 +555,7 @@ impl RamFs {
                 }
             }
         }
-        if let Some(per_file) = self.xattr_overlay.lock().get(&folded) {
+        self.xattr_overlay.visit_path_attrs(&folded, |per_file| {
             for (k, v_opt) in per_file {
                 match v_opt {
                     Some(_) => {
@@ -395,12 +568,26 @@ impl RamFs {
                     }
                 }
             }
-        }
+        });
         let mut blob = Vec::new();
         for n in names {
             blob.extend_from_slice(n.as_bytes());
             blob.push(0);
         }
         Ok(blob)
+    }
+
+    #[inline]
+    pub fn xattr_overlay_count(&self) -> usize {
+        self.xattr_overlay.count()
+    }
+
+    #[inline]
+    pub fn xattr_overlay_is_empty(&self) -> bool {
+        self.xattr_overlay.is_empty()
+    }
+
+    pub fn xattr_overlay_shard_counts(&self) -> [usize; XATTR_OVERLAY_SHARDS] {
+        self.xattr_overlay.shard_counts()
     }
 }

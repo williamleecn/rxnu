@@ -227,7 +227,8 @@ pub struct FsEventsSubsystem {
     pub(self) fsevents_generated: AtomicU64,
     pub(self) fsevents_delivered: AtomicU64,
     pub(self) clones_created: AtomicU64,
-    pub(self) watchers: IrqSpinLock<Vec<Weak<FsEventsWatcher>>>,
+    pub(self) active_watcher_hint: core::sync::atomic::AtomicUsize,
+    pub(self) watchers: IrqRwLock<Vec<Weak<FsEventsWatcher>>>,
 }
 
 impl Default for FsEventsSubsystem {
@@ -245,7 +246,8 @@ impl FsEventsSubsystem {
             fsevents_generated: AtomicU64::new(0),
             fsevents_delivered: AtomicU64::new(0),
             clones_created: AtomicU64::new(0),
-            watchers: IrqSpinLock::new(Vec::new()),
+            active_watcher_hint: core::sync::atomic::AtomicUsize::new(0),
+            watchers: IrqRwLock::new(Vec::new()),
         }
     }
 
@@ -267,6 +269,18 @@ impl FsEventsSubsystem {
     }
 
     #[inline]
+    pub fn has_active_watchers(&self) -> bool {
+        self.active_watcher_hint.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub(crate) fn record_unwatched_event(&self) -> u64 {
+        let eid = self.next_event_id.fetch_add(1, Ordering::AcqRel);
+        self.fsevents_generated.fetch_add(1, Ordering::Relaxed);
+        eid
+    }
+
+    #[inline]
     pub fn record_vnode_notification(&self) {
         self.vnode_notifications.fetch_add(1, Ordering::Relaxed);
     }
@@ -279,16 +293,38 @@ impl FsEventsSubsystem {
     }
 
     pub fn active_watcher_count(&self) -> usize {
-        let mut g = self.watchers.lock();
+        if self.active_watcher_hint.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let (live_count, saw_dead) = {
+            let g = self.watchers.read();
+            let mut live = 0usize;
+            let mut dead = false;
+            for w in g.iter() {
+                if w.strong_count() > 0 {
+                    live += 1;
+                } else {
+                    dead = true;
+                }
+            }
+            (live, dead)
+        };
+        if !saw_dead {
+            return live_count;
+        }
+        let mut g = self.watchers.write();
         g.retain(|w| w.strong_count() > 0);
-        g.len()
+        let len = g.len();
+        self.active_watcher_hint.store(len, Ordering::Release);
+        len
     }
 
     pub fn create_clone_watcher(&self, mask: &[i8], queue_depth: usize) -> Arc<FsEventsWatcher> {
         let watcher = FsEventsWatcher::new(mask, queue_depth);
-        let mut g = self.watchers.lock();
+        let mut g = self.watchers.write();
         g.retain(|w| w.strong_count() > 0);
         g.push(Arc::downgrade(&watcher));
+        self.active_watcher_hint.store(g.len(), Ordering::Release);
         self.clones_created.fetch_add(1, Ordering::Relaxed);
         watcher
     }
@@ -308,14 +344,33 @@ impl FsEventsSubsystem {
     ) -> u64 {
         let eid = self.next_event_id.fetch_add(1, Ordering::AcqRel);
         self.fsevents_generated.fetch_add(1, Ordering::Relaxed);
-        let live: Vec<Arc<FsEventsWatcher>> = {
-            let mut g = self.watchers.lock();
-            g.retain(|w| w.strong_count() > 0);
+        if self.active_watcher_hint.load(Ordering::Acquire) == 0 {
+            return eid;
+        }
+        let (live, saw_dead): (Vec<Arc<FsEventsWatcher>>, bool) = {
+            let g = self.watchers.read();
             if g.is_empty() {
                 return eid;
             }
-            g.iter().filter_map(|w| w.upgrade()).collect()
+            let mut out = Vec::with_capacity(g.len());
+            let mut dead = false;
+            for w in g.iter() {
+                if let Some(arc) = w.upgrade() {
+                    out.push(arc);
+                } else {
+                    dead = true;
+                }
+            }
+            (out, dead)
         };
+        if saw_dead {
+            let mut g = self.watchers.write();
+            g.retain(|w| w.strong_count() > 0);
+            self.active_watcher_hint.store(g.len(), Ordering::Release);
+        }
+        if live.is_empty() {
+            return eid;
+        }
         let rec = FsEventRecord {
             event_id: eid,
             event_type,

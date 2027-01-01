@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{IpcPort, KObjectOps, KernReturn, KernelObject};
 use rxnu_osserialize::{encode_binary, OsValue, PropMap};
 
@@ -141,8 +141,8 @@ pub struct RegistryEntry {
     class_name: String,
     static_props: IrqRwLock<PropMap>,
     service: IrqRwLock<Option<Arc<dyn ServiceInstance>>>,
-    self_weak: IrqSpinLock<Weak<RegistryEntry>>,
-    kobject_port: IrqSpinLock<Weak<IpcPort>>,
+    self_weak: IrqRwLock<Weak<RegistryEntry>>,
+    kobject_port: IrqRwLock<Weak<IpcPort>>,
     parent: IrqRwLock<Option<Weak<RegistryEntry>>>,
     pub(crate) children: IrqRwLock<Vec<Arc<RegistryEntry>>>,
 }
@@ -158,12 +158,12 @@ impl RegistryEntry {
             class_name: class_name.to_string(),
             static_props: IrqRwLock::new(props),
             service: IrqRwLock::new(None),
-            self_weak: IrqSpinLock::new(Weak::new()),
-            kobject_port: IrqSpinLock::new(Weak::new()),
+            self_weak: IrqRwLock::new(Weak::new()),
+            kobject_port: IrqRwLock::new(Weak::new()),
             parent: IrqRwLock::new(None),
             children: IrqRwLock::new(Vec::new()),
         });
-        *arc.self_weak.lock() = Arc::downgrade(&arc);
+        *arc.self_weak.write() = Arc::downgrade(&arc);
         arc
     }
 
@@ -310,7 +310,7 @@ impl RegistryEntry {
     }
 
     pub fn upgrade_self(&self) -> Option<Arc<RegistryEntry>> {
-        self.self_weak.lock().upgrade()
+        self.self_weak.read().upgrade()
     }
 
     pub fn parent(&self) -> Option<Arc<RegistryEntry>> {
@@ -401,7 +401,12 @@ impl RegistryEntry {
     }
 
     pub fn into_service_port(self: &Arc<Self>) -> Arc<IpcPort> {
-        let mut guard = self.kobject_port.lock();
+        if let Some(existing) = self.kobject_port.read().upgrade() {
+            if existing.is_active() {
+                return existing;
+            }
+        }
+        let mut guard = self.kobject_port.write();
         if let Some(existing) = guard.upgrade() {
             if existing.is_active() {
                 return existing;

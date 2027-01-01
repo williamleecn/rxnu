@@ -23,8 +23,8 @@ use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 
 struct AmfiTrustCacheInner {
     trusted_cdhashes: IrqSpinLock<BTreeSet<[u8; CS_CDHASH_LEN]>>,
@@ -32,10 +32,16 @@ struct AmfiTrustCacheInner {
     mac_policy_queries: AtomicU64,
 }
 
-static GLOBAL_AMFI_CACHE: IrqSpinLock<Option<Arc<AmfiTrustCacheInner>>> = IrqSpinLock::new(None);
+static HAS_GLOBAL_AMFI_CACHE: AtomicBool = AtomicBool::new(false);
+static GLOBAL_AMFI_CACHE: IrqRwLock<Option<Arc<AmfiTrustCacheInner>>> = IrqRwLock::new(None);
 
 fn global_amfi_inner() -> Arc<AmfiTrustCacheInner> {
-    let mut g = GLOBAL_AMFI_CACHE.lock();
+    if HAS_GLOBAL_AMFI_CACHE.load(Ordering::Acquire) {
+        if let Some(existing) = GLOBAL_AMFI_CACHE.read().as_ref() {
+            return Arc::clone(existing);
+        }
+    }
+    let mut g = GLOBAL_AMFI_CACHE.write();
     if let Some(existing) = g.as_ref() {
         return Arc::clone(existing);
     }
@@ -45,6 +51,7 @@ fn global_amfi_inner() -> Arc<AmfiTrustCacheInner> {
         mac_policy_queries: AtomicU64::new(0),
     });
     *g = Some(Arc::clone(&created));
+    HAS_GLOBAL_AMFI_CACHE.store(true, Ordering::Release);
     created
 }
 

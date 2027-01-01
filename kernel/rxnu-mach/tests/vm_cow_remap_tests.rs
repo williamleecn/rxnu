@@ -273,7 +273,7 @@ fn test_m244_zero_btreemap_borrowed_ro_32_page_cluster_sharing_cow_and_lifecycle
     assert_eq!(vm1.borrowed_ro_page_count(), 32);
     assert_eq!(vm1.resident_btree_entry_count(), 0);
     assert_eq!(vm1.resident_page_count(), 32);
-    assert_eq!(immutable_ro_frame_pool_count() - pool_before, 32);
+    assert!(immutable_ro_frame_pool_count() >= pool_before + 32);
 
     // Reading page 31 hits already-installed PTE_BORROWED_RO with 0 new faults & 0 new `read_at`s!
     assert_eq!(

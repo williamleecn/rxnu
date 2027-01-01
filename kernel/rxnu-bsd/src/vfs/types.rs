@@ -48,7 +48,7 @@ impl FilePageSource for StreamingApfsPageSource {
 
 pub struct NativeApfsPageSource {
     pub(super) cache_id: u64,
-    pub(super) vol: Arc<IrqSpinLock<NativeApfsVolume>>,
+    pub(super) vol: Arc<super::apfs_root_mount::SharedNativeApfsVol>,
     pub(super) oid: u64,
     size_bytes: u64,
     immutable_root: bool,
@@ -62,7 +62,7 @@ impl NativeApfsPageSource {
     pub fn new(vol: Arc<IrqSpinLock<NativeApfsVolume>>, oid: u64, size_bytes: u64) -> Arc<Self> {
         Arc::new(Self {
             cache_id: alloc_file_page_cache_id(),
-            vol,
+            vol: Arc::new(super::apfs_root_mount::SharedNativeApfsVol::Spin(vol)),
             oid,
             size_bytes,
             immutable_root: false,
@@ -73,6 +73,20 @@ impl NativeApfsPageSource {
 
     pub fn new_with_cache_id(
         vol: Arc<IrqSpinLock<NativeApfsVolume>>,
+        oid: u64,
+        size_bytes: u64,
+        cache_id: u64,
+    ) -> Arc<Self> {
+        Self::new_shared_with_cache_id(
+            super::apfs_root_mount::SharedNativeApfsVol::from_spin_arc(vol),
+            oid,
+            size_bytes,
+            cache_id,
+        )
+    }
+
+    pub fn new_shared_with_cache_id(
+        vol: Arc<super::apfs_root_mount::SharedNativeApfsVol>,
         oid: u64,
         size_bytes: u64,
         cache_id: u64,
@@ -111,8 +125,7 @@ impl FilePageSource for NativeApfsPageSource {
                 None => {
                     let snap = self
                         .vol
-                        .lock()
-                        .snapshot_immutable_uncompressed_extents(self.oid)
+                        .with_shared(|vg| vg.snapshot_immutable_uncompressed_extents_shared(self.oid))
                         .map_err(|_| KernReturn::Failure)?;
                     *self.direct_extents.write() = Some(snap.clone());
                     if let Some(ext) = snap {

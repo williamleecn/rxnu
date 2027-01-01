@@ -7,7 +7,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::{IpcPort, KObjectOps, KernReturn, KernelObject};
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -15,45 +15,45 @@ use crate::{hdix_controller, IoRegistry, RegistryEntry, ServiceInstance, TaskCre
 
 /// Singleton `/IOResources` service backing `IOService::getResources()` & `IOService::publishResource`.
 pub struct IoResourcesService {
-    props: IrqSpinLock<BTreeMap<String, OsValue>>,
-    resources: Arc<IrqSpinLock<BTreeSet<String>>>,
-    registry_weak: IrqSpinLock<Weak<IoRegistry>>,
+    props: IrqRwLock<BTreeMap<String, OsValue>>,
+    resources: Arc<IrqRwLock<BTreeSet<String>>>,
+    registry_weak: IrqRwLock<Weak<IoRegistry>>,
 }
 
 impl IoResourcesService {
-    pub(crate) fn new(resources: Arc<IrqSpinLock<BTreeSet<String>>>) -> Arc<Self> {
+    pub(crate) fn new(resources: Arc<IrqRwLock<BTreeSet<String>>>) -> Arc<Self> {
         let mut props = BTreeMap::new();
         props.insert("IOName".to_string(), OsValue::string("IOResources"));
         props.insert("IOBSD".to_string(), OsValue::Bool(true));
         props.insert("IOCatalogue".to_string(), OsValue::Bool(true));
         {
-            let mut r = resources.lock();
+            let mut r = resources.write();
             r.insert("IOBSD".to_string());
             r.insert("IOCatalogue".to_string());
         }
         Arc::new(Self {
-            props: IrqSpinLock::new(props),
+            props: IrqRwLock::new(props),
             resources,
-            registry_weak: IrqSpinLock::new(Weak::new()),
+            registry_weak: IrqRwLock::new(Weak::new()),
         })
     }
 
     pub(crate) fn bind_registry(&self, registry: &Arc<IoRegistry>) {
-        *self.registry_weak.lock() = Arc::downgrade(registry);
+        *self.registry_weak.write() = Arc::downgrade(registry);
     }
 
     pub fn set_resource(&self, key: &str, val: OsValue) {
-        self.resources.lock().insert(key.to_string());
-        self.props.lock().insert(key.to_string(), val);
+        self.resources.write().insert(key.to_string());
+        self.props.write().insert(key.to_string(), val);
         if key == hdix_controller::K_HDIX_LOAD_RESOURCE_KEY {
-            if let Some(reg) = self.registry_weak.lock().upgrade() {
+            if let Some(reg) = self.registry_weak.read().upgrade() {
                 let _ = hdix_controller::publish_io_hdix_controller(&reg);
             }
         }
     }
 
     pub fn get_resource(&self, key: &str) -> Option<OsValue> {
-        self.props.lock().get(key).cloned()
+        self.props.read().get(key).cloned()
     }
 }
 
@@ -67,7 +67,7 @@ impl ServiceInstance for IoResourcesService {
     }
 
     fn export_properties(&self, out: &mut PropMap) {
-        for (k, v) in self.props.lock().iter() {
+        for (k, v) in self.props.read().iter() {
             out.insert(k.as_str(), v.clone());
         }
     }
@@ -78,8 +78,8 @@ impl ServiceInstance for IoResourcesService {
         };
         let mut load_hdix = false;
         {
-            let mut r = self.resources.lock();
-            let mut p = self.props.lock();
+            let mut r = self.resources.write();
+            let mut p = self.props.write();
             for (k, v) in entries {
                 if k == hdix_controller::K_HDIX_LOAD_RESOURCE_KEY {
                     load_hdix = true;
@@ -89,7 +89,7 @@ impl ServiceInstance for IoResourcesService {
             }
         }
         if load_hdix {
-            if let Some(reg) = self.registry_weak.lock().upgrade() {
+            if let Some(reg) = self.registry_weak.read().upgrade() {
                 let _ = hdix_controller::publish_io_hdix_controller(&reg);
             }
         }

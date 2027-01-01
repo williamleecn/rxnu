@@ -9,7 +9,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -100,7 +100,7 @@ fn default_efi_boot0080_load_option() -> Vec<u8> {
 }
 
 fn apply_dt_options_set_properties(
-    vars: &IrqSpinLock<PropMap>,
+    vars: &IrqRwLock<PropMap>,
     creds: &TaskCredentials,
     props: &OsValue,
 ) -> Result<(), KernReturn> {
@@ -110,7 +110,7 @@ fn apply_dt_options_set_properties(
     let OsValue::Dict(entries) = props else {
         return Err(KernReturn::IoBadArgument);
     };
-    let mut g = vars.lock();
+    let mut g = vars.write();
     for (raw_k, val) in entries {
         let norm = normalize_dt_nvram_key(raw_k);
         match norm.as_str() {
@@ -178,12 +178,12 @@ pub fn default_devicetree_options_props() -> PropMap {
 }
 
 struct SeededDtOptionsService {
-    vars: Arc<IrqSpinLock<PropMap>>,
-    self_entry: IrqSpinLock<Weak<RegistryEntry>>,
+    vars: Arc<IrqRwLock<PropMap>>,
+    self_entry: IrqRwLock<Weak<RegistryEntry>>,
 }
 
 struct SeededDtOptionsUserClient {
-    vars: Arc<IrqSpinLock<PropMap>>,
+    vars: Arc<IrqRwLock<PropMap>>,
     entry: Weak<RegistryEntry>,
 }
 
@@ -201,10 +201,10 @@ impl UserClient for SeededDtOptionsUserClient {
 
 impl ServiceInstance for SeededDtOptionsService {
     fn class_name(&self) -> &'static str { "IORegistryEntry" }
-    fn override_serialized_properties(&self) -> Option<PropMap> { Some(self.vars.lock().clone()) }
+    fn override_serialized_properties(&self) -> Option<PropMap> { Some(self.vars.read().clone()) }
     fn get_single_property(&self, key: &str) -> Option<OsValue> {
         let norm = normalize_dt_nvram_key(key);
-        let g = self.vars.lock();
+        let g = self.vars.read();
         if let Some(v) = g.get(&norm) {
             return Some(v.clone());
         }
@@ -224,7 +224,7 @@ impl ServiceInstance for SeededDtOptionsService {
     ) -> Result<Arc<dyn UserClient>, KernReturn> {
         Ok(Arc::new(SeededDtOptionsUserClient {
             vars: Arc::clone(&self.vars),
-            entry: self.self_entry.lock().clone(),
+            entry: self.self_entry.read().clone(),
         }))
     }
 }
@@ -248,8 +248,8 @@ pub fn lookup_devicetree_options_entry(root: &Arc<RegistryEntry>) -> Option<Arc<
 /// `/chosen`, `/chosen/asmb`, `/chosen/memory-map`, `/filesystems`) under `platform_expert_entry`.
 pub(crate) fn seed_platform_devicetree_nodes(platform_expert_entry: &Arc<RegistryEntry>) {
     let opt_svc = Arc::new(SeededDtOptionsService {
-        vars: Arc::new(IrqSpinLock::new(default_devicetree_options_props())),
-        self_entry: IrqSpinLock::new(Weak::new()),
+        vars: Arc::new(IrqRwLock::new(default_devicetree_options_props())),
+        self_entry: IrqRwLock::new(Weak::new()),
     });
     let opt_entry = RegistryEntry::with_service(
         SEEDED_DT_OPTIONS_NODE_NAME,
@@ -257,7 +257,7 @@ pub(crate) fn seed_platform_devicetree_nodes(platform_expert_entry: &Arc<Registr
         Arc::clone(&opt_svc) as Arc<dyn ServiceInstance>,
     );
     opt_entry.set_property("IOName", OsValue::string(DT_OPTIONS_CANONICAL_NAME));
-    *opt_svc.self_entry.lock() = Arc::downgrade(&opt_entry);
+    *opt_svc.self_entry.write() = Arc::downgrade(&opt_entry);
     let opt_parent = platform_expert_entry.parent().unwrap_or_else(|| Arc::clone(platform_expert_entry));
     RegistryEntry::attach_child(&opt_parent, opt_entry);
 
@@ -312,18 +312,18 @@ pub(crate) fn seed_platform_devicetree_nodes(platform_expert_entry: &Arc<Registr
 /// Root platform node (`AppleACPIPlatformExpert` / `IOPlatformExpertDevice`) parenting `IOPMrootDomain`
 /// and the `IODeviceTree:/` hardware plane root.
 pub struct IoPlatformExpertService {
-    custom_props: IrqSpinLock<BTreeMap<String, OsValue>>,
+    custom_props: IrqRwLock<BTreeMap<String, OsValue>>,
 }
 
 impl IoPlatformExpertService {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { custom_props: IrqSpinLock::new(BTreeMap::new()) })
+        Arc::new(Self { custom_props: IrqRwLock::new(BTreeMap::new()) })
     }
 }
 
 impl Default for IoPlatformExpertService {
     fn default() -> Self {
-        Self { custom_props: IrqSpinLock::new(BTreeMap::new()) }
+        Self { custom_props: IrqRwLock::new(BTreeMap::new()) }
     }
 }
 
@@ -345,14 +345,14 @@ impl ServiceInstance for IoPlatformExpertService {
         out.insert("target-type", OsValue::Data(b"Mac\0".to_vec()));
         out.insert("product-name", OsValue::Data(b"MacBook Pro\0".to_vec()));
         out.insert("system-type", OsValue::Data(vec![0x02]));
-        for (k, v) in self.custom_props.lock().iter() {
+        for (k, v) in self.custom_props.read().iter() {
             out.insert(k, v.clone());
         }
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
         let OsValue::Dict(entries) = props else { return Err(KernReturn::IoBadArgument); };
-        let mut g = self.custom_props.lock();
+        let mut g = self.custom_props.write();
         for (k, v) in entries {
             g.insert(k.clone(), v.clone());
         }

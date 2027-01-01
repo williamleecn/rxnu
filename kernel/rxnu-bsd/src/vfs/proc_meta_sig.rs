@@ -78,16 +78,15 @@ impl RamFs {
         {
             return res;
         }
-        let mut g = self.proc_signals.lock();
-        g.retain(|_, m| m.sigs.strong_count() > 0);
+        let g = self.proc_signals.read();
         match callnum {
             2 => {
-                if matches!(flavor, 24 | 25) && self.exited_children.lock().contains_key(&(pid as u32)) {
+                if matches!(flavor, 24 | 25) && self.exited_children.read().contains_key(&(pid as u32)) {
                     return Err(Errno::Enoent);
                 }
-                let Some(m) = g.get(&(pid as u32)) else {
+                let Some(m) = g.get(&(pid as u32)).filter(|m| m.sigs.strong_count() > 0) else {
                     drop(g);
-                    if self.exited_children.lock().contains_key(&(pid as u32))
+                    if self.exited_children.read().contains_key(&(pid as u32))
                         && matches!(flavor, 24 | 25)
                     {
                         return Err(Errno::Enoent);
@@ -105,7 +104,11 @@ impl RamFs {
                 Ok((vec![0u8; n], n as i64))
             }
             3 => {
-                let meta_snap = g.get(&(pid as u32)).ok_or(Errno::Esrch)?.clone_snapshot();
+                let meta_snap = g
+                    .get(&(pid as u32))
+                    .filter(|m| m.sigs.strong_count() > 0)
+                    .ok_or(Errno::Esrch)?
+                    .clone_snapshot();
                 drop(g);
                 self.query_proc_pidfdinfo(&meta_snap, arg as i32, flavor, buffersize)
             }
@@ -174,7 +177,7 @@ impl RamFs {
 
     pub fn signal_pid(&self, target_pid: u32, signo: u32) -> BsdResult<()> {
         let (sigs, task_opt, uid_val, comm_arc) = {
-            let g = self.proc_signals.lock();
+            let g = self.proc_signals.read();
             let Some(m) = g.get(&target_pid) else {
                 return Err(Errno::Esrch);
             };
@@ -198,14 +201,19 @@ impl RamFs {
             }
         }
         sigs.lock().post_signal(eff_sig)?;
-        let watchers: Vec<Arc<KqueueInstance>> = {
-            let mut wk = self.proc_kqueues.lock();
-            wk.retain(|(_, w)| w.strong_count() > 0);
-            wk.iter()
+        let (watchers, need_prune): (Vec<Arc<KqueueInstance>>, bool) = {
+            let wk = self.proc_kqueues.read();
+            let dead = wk.iter().any(|(_, w)| w.strong_count() == 0);
+            let list = wk
+                .iter()
                 .filter(|(owner, _)| *owner == 0 || *owner == target_pid)
                 .filter_map(|(_, w)| w.upgrade())
-                .collect()
+                .collect();
+            (list, dead)
         };
+        if need_prune {
+            self.proc_kqueues.write().retain(|(_, w)| w.strong_count() > 0);
+        }
         for kq in watchers {
             kq.notify_signal(eff_sig);
         }
@@ -213,7 +221,7 @@ impl RamFs {
     }
 
     pub fn set_pid_pgid(&self, target_pid: u32, new_pgid: u32) -> BsdResult<()> {
-        let g = self.proc_signals.lock();
+        let g = self.proc_signals.read();
         let Some(m) = g.get(&target_pid) else {
             return Err(Errno::Esrch);
         };
@@ -225,7 +233,7 @@ impl RamFs {
     }
 
     pub fn get_pid_pgid(&self, target_pid: u32) -> BsdResult<u32> {
-        let g = self.proc_signals.lock();
+        let g = self.proc_signals.read();
         let m = g.get(&target_pid).ok_or(Errno::Esrch)?;
         if m.sigs.strong_count() == 0 {
             return Err(Errno::Esrch);
@@ -237,14 +245,14 @@ impl RamFs {
         if pgid <= 1 {
             return false;
         }
-        let g = self.proc_signals.lock();
+        let g = self.proc_signals.read();
         g.iter().any(|(&pid, m)| {
             pid > 1 && m.sigs.strong_count() > 0 && m.pgid.load(Ordering::Acquire) == pgid
         })
     }
 
     pub fn get_pid_sid(&self, target_pid: u32) -> BsdResult<u32> {
-        let g = self.proc_signals.lock();
+        let g = self.proc_signals.read();
         let m = g.get(&target_pid).ok_or(Errno::Esrch)?;
         if m.sigs.strong_count() == 0 {
             return Err(Errno::Esrch);
@@ -256,7 +264,7 @@ impl RamFs {
         &self,
         target_pid: u32,
     ) -> Option<Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>> {
-        let g = self.proc_signals.lock();
+        let g = self.proc_signals.read();
         let m = g.get(&target_pid)?;
         if m.sigs.strong_count() == 0 {
             return None;
@@ -271,7 +279,7 @@ impl RamFs {
             Option<Arc<rxnu_mach::vm::MachTaskContext>>,
             Arc<IrqSpinLock<String>>,
         )> = {
-            let g = self.proc_signals.lock();
+            let g = self.proc_signals.read();
             g.iter()
                 .filter(|(&pid, m)| pid != 1 && m.pgid.load(Ordering::Acquire) == target_pgid)
                 .filter_map(|(&pid, m)| {
@@ -301,13 +309,18 @@ impl RamFs {
                 delivered.push((*tpid, eff_sig));
             }
             if !delivered.is_empty() {
-                let mut wk = self.proc_kqueues.lock();
-                wk.retain(|(_, w)| w.strong_count() > 0);
-                let watchers: Vec<(u32, Arc<KqueueInstance>)> = wk
-                    .iter()
-                    .filter_map(|(owner, w)| w.upgrade().map(|kq| (*owner, kq)))
-                    .collect();
-                drop(wk);
+                let (watchers, need_prune): (Vec<(u32, Arc<KqueueInstance>)>, bool) = {
+                    let wk = self.proc_kqueues.read();
+                    let dead = wk.iter().any(|(_, w)| w.strong_count() == 0);
+                    let list = wk
+                        .iter()
+                        .filter_map(|(owner, w)| w.upgrade().map(|kq| (*owner, kq)))
+                        .collect();
+                    (list, dead)
+                };
+                if need_prune {
+                    self.proc_kqueues.write().retain(|(_, w)| w.strong_count() > 0);
+                }
                 for (owner, kq) in watchers {
                     if owner == 0 {
                         let mut last_sig = 0u32;

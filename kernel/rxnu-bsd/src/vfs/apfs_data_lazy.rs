@@ -10,7 +10,7 @@
 //! and zero cross-volume `nx_omap` desynchronization.
 
 use super::apfs_root_mount::{
-    build_apfs_vfs_entry, is_whiteout_path_apfs, record_apfs_oid_path, MountedApfsRoot,
+    build_apfs_vfs_entry, is_whiteout_path_apfs, record_apfs_oid_path, MountedApfsRoot, SharedNativeApfsVol,
 };
 use super::xattr_firmlink::{
     DATA_VOLUME_MOUNT_POINT, MACOS_FIRMLINK_PREFIXES, XATTR_SHOWCOMPRESSION,
@@ -74,6 +74,7 @@ impl RamFs {
         }
         let ns_slot = (alloc_file_page_cache_id() & 0x7FFF) << 48;
         let volume_cache_ns = 0x8000_0000_0000_0000u64 | ns_slot;
+        let vol = SharedNativeApfsVol::from_spin_arc(vol);
         *self.apfs_data_lazy.write() = Some(Arc::new(MountedApfsRoot {
             vol,
             volume_cache_ns,
@@ -111,10 +112,7 @@ impl RamFs {
         if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, rel) {
             return None;
         }
-        let lookup_res = {
-            let mut vg = data_apfs.vol.lock();
-            vg.lookup_path(rel, false)
-        };
+        let lookup_res = data_apfs.vol.with_shared(|vg| vg.lookup_path_shared(rel, false));
         let (canon, info) = match lookup_res {
             Ok(v) => v,
             Err(ApfsError::NotFound) => {
@@ -183,10 +181,7 @@ impl RamFs {
         if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, rel) {
             return if explicit_data { Some(None) } else { None };
         }
-        let lookup_res = {
-            let mut vg = data_apfs.vol.lock();
-            vg.lookup_path(rel, false)
-        };
+        let lookup_res = data_apfs.vol.with_shared(|vg| vg.lookup_path_shared(rel, false));
         let (canon, info) = match lookup_res {
             Ok(v) => v,
             Err(ApfsError::NotFound) => {
@@ -247,10 +242,7 @@ impl RamFs {
         if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, rel) {
             return if explicit_data { Some(None) } else { None };
         }
-        let lookup_res = {
-            let mut vg = data_apfs.vol.lock();
-            vg.lookup_path(rel, false)
-        };
+        let lookup_res = data_apfs.vol.with_shared(|vg| vg.lookup_path_shared(rel, false));
         let (canon, info) = match lookup_res {
             Ok(v) => v,
             Err(ApfsError::NotFound) => {
@@ -301,10 +293,7 @@ impl RamFs {
         let Some((rel, explicit_data)) = data_volume_rel_path(norm_dir) else {
             return false;
         };
-        let entries_opt = {
-            let mut vg = data_apfs.vol.lock();
-            vg.readdir_entries(rel).ok()
-        };
+        let entries_opt = data_apfs.vol.with_shared(|vg| vg.readdir_entries_shared(rel).ok());
         let Some(entries) = entries_opt else {
             return explicit_data;
         };
@@ -350,17 +339,18 @@ impl RamFs {
     ) -> Option<BsdResult<Vec<u8>>> {
         let data_apfs = self.apfs_data_lazy.read().clone()?;
         let (rel, _) = data_volume_rel_path(folded)?;
-        let mut vg = data_apfs.vol.lock();
-        if attr_name == rxnu_apfs::APFS_RSRC_FORK_XATTR_NAME
-            && (options & XATTR_SHOWCOMPRESSION) == 0
-        {
-            if let Ok((_, info)) = vg.lookup_path(rel, false) {
-                if (info.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0 {
-                    return Some(Err(Errno::Enoattr));
+        data_apfs.vol.with_shared(|vg| {
+            if attr_name == rxnu_apfs::APFS_RSRC_FORK_XATTR_NAME
+                && (options & XATTR_SHOWCOMPRESSION) == 0
+            {
+                if let Ok((_, info)) = vg.lookup_path_shared(rel, false) {
+                    if (info.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0 {
+                        return Some(Err(Errno::Enoattr));
+                    }
                 }
             }
-        }
-        vg.get_xattr_nofollow(rel, attr_name).ok().map(Ok)
+            vg.get_xattr_nofollow(rel, attr_name).ok().map(Ok)
+        })
     }
 
     pub(super) fn list_apfs_data_xattrs(
@@ -375,11 +365,13 @@ impl RamFs {
         let Some((rel, _)) = data_volume_rel_path(folded) else {
             return;
         };
-        let mut vg = data_apfs.vol.lock();
-        let is_comp = vg
-            .lookup_path(rel, false)
-            .map_or(false, |(_, i)| (i.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0);
-        if let Ok(apfs_list) = vg.list_xattrs_nofollow(rel) {
+        let (is_comp, list_res) = data_apfs.vol.with_shared(|vg| {
+            let ic = vg
+                .lookup_path_shared(rel, false)
+                .map_or(false, |(_, i)| (i.bsd_flags & rxnu_apfs::APFS_UF_COMPRESSED) != 0);
+            (ic, vg.list_xattrs_nofollow(rel))
+        });
+        if let Ok(apfs_list) = list_res {
             for n in apfs_list {
                 let hide_rsrc =
                     is_comp && n == rxnu_apfs::APFS_RSRC_FORK_XATTR_NAME && !show_comp;
@@ -394,10 +386,7 @@ impl RamFs {
 
     pub(super) fn resolve_apfs_data_oid_for_fsgetpath(&self, objid: u64) -> Option<String> {
         let data_apfs = self.apfs_data_lazy.read().clone()?;
-        let path_opt = {
-            let mut vg = data_apfs.vol.lock();
-            vg.resolve_oid_to_path(objid).ok()?
-        };
+        let path_opt = data_apfs.vol.with_shared(|vg| vg.resolve_oid_to_path_shared(objid).ok())?;
         let p = path_opt?;
         let display = if data_volume_rel_path(&p).is_some() {
             p

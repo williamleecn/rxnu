@@ -9,9 +9,9 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{decode_auto, OsValue, PropMap};
 
@@ -44,11 +44,30 @@ pub struct HdixRamDiskRequest {
 
 pub type HdixAttachHookFn = fn(HdixRamDiskRequest) -> Result<u32, KernReturn>;
 
-static HDIX_ATTACH_HOOK: IrqSpinLock<Option<HdixAttachHookFn>> = IrqSpinLock::new(None);
+static HAS_HDIX_ATTACH_HOOK: AtomicBool = AtomicBool::new(false);
+static HDIX_ATTACH_HOOK: IrqRwLock<Option<HdixAttachHookFn>> = IrqRwLock::new(None);
 static NEXT_SYNTHETIC_HDIX_UNIT: AtomicU32 = AtomicU32::new(4);
 
-pub fn register_hdix_attach_hook(hook: HdixAttachHookFn) { *HDIX_ATTACH_HOOK.lock() = Some(hook); }
-pub fn clear_hdix_attach_hook() { *HDIX_ATTACH_HOOK.lock() = None; }
+pub fn has_hdix_attach_hook() -> bool {
+    HAS_HDIX_ATTACH_HOOK.load(Ordering::Acquire)
+}
+
+pub fn hdix_attach_hook() -> Option<HdixAttachHookFn> {
+    if !HAS_HDIX_ATTACH_HOOK.load(Ordering::Acquire) {
+        return None;
+    }
+    *HDIX_ATTACH_HOOK.read()
+}
+
+pub fn register_hdix_attach_hook(hook: HdixAttachHookFn) {
+    *HDIX_ATTACH_HOOK.write() = Some(hook);
+    HAS_HDIX_ATTACH_HOOK.store(true, Ordering::Release);
+}
+
+pub fn clear_hdix_attach_hook() {
+    HAS_HDIX_ATTACH_HOOK.store(false, Ordering::Release);
+    *HDIX_ATTACH_HOOK.write() = None;
+}
 
 static HDIX_USER_CLIENT_METHODS: [MethodSpec; 1] = [MethodSpec {
     selector: 0,
@@ -226,7 +245,7 @@ impl UserClient for IoHdixControllerUserClient {
         let hdix_entry = self.entry.upgrade().unwrap_or_else(|| {
             RegistryEntry::new(HDIX_CONTROLLER_CLASS_NAME, HDIX_CONTROLLER_CLASS_NAME, PropMap::new())
         });
-        let hook_opt = *HDIX_ATTACH_HOOK.lock();
+        let hook_opt = hdix_attach_hook();
         let out_drive_id = if let Some(hook) = hook_opt {
             hook(HdixRamDiskRequest {
                 sectors_512, block_size, unique_id, image_path_bytes, autodiskmount, system_image, hdix_entry,

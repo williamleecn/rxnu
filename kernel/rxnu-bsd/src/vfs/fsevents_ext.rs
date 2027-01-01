@@ -91,6 +91,10 @@ impl RamFs {
             VFS_VNODE_WAKE_GEN.fetch_add(1, Ordering::Release);
         }
         if let Some(ft) = fse_type {
+            if !self.fsevents.has_active_watchers() {
+                let _ = self.fsevents.record_unwatched_event();
+                return;
+            }
             let dev = self.fast_fsid0_for_path(&canonical);
             let (ino, mode) = match self.stat_path_ex(&canonical, false) {
                 Ok(st) => (st.ino, st.mode as u32),
@@ -150,6 +154,10 @@ impl RamFs {
         }
         if woke_any {
             VFS_VNODE_WAKE_GEN.fetch_add(1, Ordering::Release);
+        }
+        if !self.fsevents.has_active_watchers() {
+            let _ = self.fsevents.record_unwatched_event();
+            return;
         }
         let dev = self.fast_fsid0_for_path(&new_canon);
         let (ino, mode) = self

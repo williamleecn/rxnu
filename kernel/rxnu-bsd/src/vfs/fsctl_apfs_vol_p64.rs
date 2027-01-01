@@ -88,9 +88,12 @@ pub struct FsctlApfsVolStatsSnapshot {
 }
 
 pub struct FsctlApfsVolEngine {
-    near_low_disk_by_mount: IrqSpinLock<BTreeMap<String, u64>>,
-    explicit_cloned_paths: IrqSpinLock<BTreeSet<String>>,
-    explicit_sparse_paths: IrqSpinLock<BTreeSet<String>>,
+    near_low_disk_by_mount: IrqRwLock<BTreeMap<String, u64>>,
+    near_low_disk_count: core::sync::atomic::AtomicUsize,
+    explicit_cloned_paths: IrqRwLock<BTreeSet<String>>,
+    explicit_cloned_count: core::sync::atomic::AtomicUsize,
+    explicit_sparse_paths: IrqRwLock<BTreeSet<String>>,
+    explicit_sparse_count: core::sync::atomic::AtomicUsize,
     pub(crate) clone_info_queries: AtomicU64,
     pub(crate) sparse_queries: AtomicU64,
     pub(crate) near_low_disk_gets: AtomicU64,
@@ -109,9 +112,12 @@ impl Default for FsctlApfsVolEngine {
 impl FsctlApfsVolEngine {
     pub const fn new() -> Self {
         Self {
-            near_low_disk_by_mount: IrqSpinLock::new(BTreeMap::new()),
-            explicit_cloned_paths: IrqSpinLock::new(BTreeSet::new()),
-            explicit_sparse_paths: IrqSpinLock::new(BTreeSet::new()),
+            near_low_disk_by_mount: IrqRwLock::new(BTreeMap::new()),
+            near_low_disk_count: core::sync::atomic::AtomicUsize::new(0),
+            explicit_cloned_paths: IrqRwLock::new(BTreeSet::new()),
+            explicit_cloned_count: core::sync::atomic::AtomicUsize::new(0),
+            explicit_sparse_paths: IrqRwLock::new(BTreeSet::new()),
+            explicit_sparse_count: core::sync::atomic::AtomicUsize::new(0),
             clone_info_queries: AtomicU64::new(0),
             sparse_queries: AtomicU64::new(0),
             near_low_disk_gets: AtomicU64::new(0),
@@ -135,19 +141,25 @@ impl FsctlApfsVolEngine {
     }
 
     pub fn mark_path_cloned(&self, canon_path: &str) {
-        self.explicit_cloned_paths.lock().insert(String::from(canon_path));
+        let mut g = self.explicit_cloned_paths.write();
+        if g.insert(String::from(canon_path)) {
+            self.explicit_cloned_count.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn mark_path_sparse(&self, canon_path: &str) {
-        self.explicit_sparse_paths.lock().insert(String::from(canon_path));
+        let mut g = self.explicit_sparse_paths.write();
+        if g.insert(String::from(canon_path)) {
+            self.explicit_sparse_count.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
 impl RamFs {
     pub fn is_path_cow_cloned(&self, target_path: &str, ino: u64) -> bool {
         let folded = self.fold_firmlink_path(target_path);
-        {
-            let g = self.fsctl_apfs_vol.explicit_cloned_paths.lock();
+        if self.fsctl_apfs_vol.explicit_cloned_count.load(Ordering::Acquire) != 0 {
+            let g = self.fsctl_apfs_vol.explicit_cloned_paths.read();
             if g.contains(target_path) || g.contains(&folded) {
                 return true;
             }
@@ -167,8 +179,8 @@ impl RamFs {
             return false;
         }
         let folded = self.fold_firmlink_path(target_path);
-        {
-            let g = self.fsctl_apfs_vol.explicit_sparse_paths.lock();
+        if self.fsctl_apfs_vol.explicit_sparse_count.load(Ordering::Acquire) != 0 {
+            let g = self.fsctl_apfs_vol.explicit_sparse_paths.read();
             if g.contains(target_path) || g.contains(&folded) {
                 return true;
             }
@@ -184,10 +196,13 @@ impl RamFs {
     }
 
     pub fn near_low_disk_watermark_for_path(&self, target_path: &str) -> u64 {
+        if self.fsctl_apfs_vol.near_low_disk_count.load(Ordering::Acquire) == 0 {
+            return DEFAULT_APFS_NEAR_LOW_DISK_BYTES;
+        }
         let mnt = self.statfs_for_path(target_path);
         self.fsctl_apfs_vol
             .near_low_disk_by_mount
-            .lock()
+            .read()
             .get(&mnt.mnton)
             .copied()
             .unwrap_or(DEFAULT_APFS_NEAR_LOW_DISK_BYTES)
@@ -195,21 +210,26 @@ impl RamFs {
 
     pub fn set_near_low_disk_watermark_for_path(&self, target_path: &str, watermark_bytes: u64) {
         let mnt = self.statfs_for_path(target_path);
-        self.fsctl_apfs_vol
-            .near_low_disk_by_mount
-            .lock()
-            .insert(mnt.mnton, watermark_bytes);
+        let mut g = self.fsctl_apfs_vol.near_low_disk_by_mount.write();
+        if g.insert(mnt.mnton, watermark_bytes).is_none() {
+            self.fsctl_apfs_vol
+                .near_low_disk_count
+                .fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn evaluate_hfsioc_volume_status_for_path(&self, target_path: &str) -> u32 {
         let mnt = self.statfs_for_path(target_path);
-        let watermark = self
-            .fsctl_apfs_vol
-            .near_low_disk_by_mount
-            .lock()
-            .get(&mnt.mnton)
-            .copied()
-            .unwrap_or(DEFAULT_APFS_NEAR_LOW_DISK_BYTES);
+        let watermark = if self.fsctl_apfs_vol.near_low_disk_count.load(Ordering::Acquire) == 0 {
+            DEFAULT_APFS_NEAR_LOW_DISK_BYTES
+        } else {
+            self.fsctl_apfs_vol
+                .near_low_disk_by_mount
+                .read()
+                .get(&mnt.mnton)
+                .copied()
+                .unwrap_or(DEFAULT_APFS_NEAR_LOW_DISK_BYTES)
+        };
         let avail_blocks = mnt.bavail.min(mnt.bfree).min(mnt.blocks);
         let free_bytes = avail_blocks.saturating_mul((mnt.bsize.max(512)) as u64);
         if free_bytes >= watermark {

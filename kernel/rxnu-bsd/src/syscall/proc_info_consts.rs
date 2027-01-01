@@ -231,3 +231,14 @@ pub const SIZEOF_PROC_FDCHANNELINFO: usize = 24;
 pub const WQ_EXCEEDED_CONSTRAINED_THREAD_LIMIT: u32 = 0x1;
 pub const WQ_EXCEEDED_TOTAL_THREAD_LIMIT: u32 = 0x2;
 pub const WQ_FLAGS_AVAILABLE: u32 = 0x4;
+
+// Darwin 25 (`xnu-12377.121.6`) Wave 7 Track 10 wire sizes & flavors
+pub const SIZEOF_PROC_BSDSHORTINFO: usize = 64;
+pub const SIZEOF_KQUEUE_ID: usize = 8;
+pub const SIZEOF_KQUEUE_INFO: usize = 144;
+pub const SIZEOF_KQUEUE_DYNINFO: usize = 208;
+pub const PROC_PIDDYNKQUEUE_INFO: i32 = 0;
+pub const PROC_PIDDYNKQUEUE_EXTINFO: i32 = 1;
+pub const BSD_SRUN_PROCINFO: u32 = 2;
+pub const PROC_FLAG_LP64_PROCINFO: u32 = 0x10;
+pub const PROC_FLAG_SLEADER_PROCINFO: u32 = 0x20;

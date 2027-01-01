@@ -31,8 +31,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxOpKind {
@@ -100,10 +100,17 @@ pub(crate) struct GlobalSandboxTelemetry {
     pub(crate) protected_app_containers: IrqSpinLock<BTreeSet<String>>,
 }
 
-static GLOBAL_SANDBOX: IrqSpinLock<Option<Arc<GlobalSandboxTelemetry>>> = IrqSpinLock::new(None);
+static HAS_GLOBAL_SANDBOX: AtomicBool = AtomicBool::new(false);
+static GLOBAL_SANDBOX: IrqRwLock<Option<Arc<GlobalSandboxTelemetry>>> = IrqRwLock::new(None);
 
 pub(crate) fn global_sandbox() -> Arc<GlobalSandboxTelemetry> {
-    if let Some(existing) = GLOBAL_SANDBOX.lock().as_ref() {
+    if HAS_GLOBAL_SANDBOX.load(Ordering::Acquire) {
+        if let Some(existing) = GLOBAL_SANDBOX.read().as_ref() {
+            return Arc::clone(existing);
+        }
+    }
+    let mut g = GLOBAL_SANDBOX.write();
+    if let Some(existing) = g.as_ref() {
         return Arc::clone(existing);
     }
     let created = Arc::new(GlobalSandboxTelemetry {
@@ -118,12 +125,16 @@ pub(crate) fn global_sandbox() -> Arc<GlobalSandboxTelemetry> {
         signing_id_containers: IrqSpinLock::new(BTreeMap::new()),
         protected_app_containers: IrqSpinLock::new(BTreeSet::new()),
     });
-    let mut g = GLOBAL_SANDBOX.lock();
-    Arc::clone(g.get_or_insert(created))
+    *g = Some(Arc::clone(&created));
+    HAS_GLOBAL_SANDBOX.store(true, Ordering::Release);
+    created
 }
 
 pub fn clear_sandbox_pid_entry(pid: u32) {
-    let existing_opt = { GLOBAL_SANDBOX.lock().as_ref().cloned() };
+    if !HAS_GLOBAL_SANDBOX.load(Ordering::Acquire) {
+        return;
+    }
+    let existing_opt = { GLOBAL_SANDBOX.read().as_ref().cloned() };
     if let Some(existing) = existing_opt {
         existing.pid_table.lock().remove(&pid);
         existing.pid_signing_ids.lock().remove(&pid);

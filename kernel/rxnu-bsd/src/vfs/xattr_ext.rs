@@ -256,17 +256,21 @@ impl RamFs {
 
     pub fn register_kqueue_watcher_for_pid(&self, owner_pid: u32, kq: &Arc<KqueueInstance>) {
         kq.set_owner_pid(owner_pid);
-        let mut g = self.proc_kqueues.lock();
+        let mut g = self.proc_kqueues.write();
         g.retain(|(_, w)| w.strong_count() > 0);
         g.push((owner_pid, Arc::downgrade(kq)));
     }
 
     pub fn broadcast_proc_kevent(&self, pid: u32, event_fflag: u32, status_or_child_data: i64) {
-        let watchers: Vec<Arc<KqueueInstance>> = {
-            let mut g = self.proc_kqueues.lock();
-            g.retain(|(_, w)| w.strong_count() > 0);
-            g.iter().filter_map(|(_, w)| w.upgrade()).collect()
+        let (watchers, need_prune): (Vec<Arc<KqueueInstance>>, bool) = {
+            let g = self.proc_kqueues.read();
+            let dead = g.iter().any(|(_, w)| w.strong_count() == 0);
+            let list = g.iter().filter_map(|(_, w)| w.upgrade()).collect();
+            (list, dead)
         };
+        if need_prune {
+            self.proc_kqueues.write().retain(|(_, w)| w.strong_count() > 0);
+        }
         for kq in watchers {
             kq.notify_proc_event(pid, event_fflag, status_or_child_data);
         }

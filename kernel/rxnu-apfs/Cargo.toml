@@ -6,4 +6,5 @@ license.workspace = true
 description = "100% Safe Rust (#![forbid(unsafe_code)]) APFS multi-level B-Tree & Copy-on-Write volume driver"
 
 [dependencies]
+rxnu-hal = { path = "../../tcb/rxnu-hal" }
 rxnu-storage = { path = "../rxnu-storage" }

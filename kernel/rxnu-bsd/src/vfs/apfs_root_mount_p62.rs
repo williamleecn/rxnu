@@ -18,7 +18,7 @@ pub(in crate::vfs) fn build_apfs_vfs_entry(
         },
         ApfsNodeKind::RegularFile { .. } => {
             let cid = apfs.cache_id_for_oid(info.oid);
-            let src: Arc<dyn FilePageSource> = NativeApfsPageSource::new_with_cache_id(
+            let src: Arc<dyn FilePageSource> = NativeApfsPageSource::new_shared_with_cache_id(
                 Arc::clone(&apfs.vol),
                 info.oid,
                 info.size,
@@ -95,15 +95,14 @@ impl RamFs {
         };
 
         // Acquire ONLY `apfs.vol.lock()` with ZERO `RamFs` locks held!
-        let (lookup_res, fresh_parent_info) = {
-            let mut vg = apfs.vol.lock();
-            match vg.lookup_path(path, follow_leaf) {
+        let (lookup_res, fresh_parent_info) = apfs.vol.with_shared(|vg| {
+            match vg.lookup_path_shared(path, follow_leaf) {
                 Ok(v) => (Ok(v), None),
                 Err(ApfsError::NotFound) => {
                     let mut seeded_parent: Option<ApfsNodeInfo> = None;
                     let parent_is_direct_dir = match cached_parent_dir {
                         Some(is_dir) => is_dir,
-                        None => match vg.lookup_path(parent_for_miss, false) {
+                        None => match vg.lookup_path_shared(parent_for_miss, false) {
                             Ok((cp, pi)) if cp == parent_for_miss => {
                                 let is_dir = matches!(pi.kind, ApfsNodeKind::Directory);
                                 seeded_parent = Some(pi);
@@ -114,7 +113,7 @@ impl RamFs {
                     };
                     let leaf_absent = !follow_leaf
                         || !parent_is_direct_dir
-                        || matches!(vg.lookup_path(path, false), Err(ApfsError::NotFound));
+                        || matches!(vg.lookup_path_shared(path, false), Err(ApfsError::NotFound));
                     (
                         Err((ApfsError::NotFound, parent_is_direct_dir && leaf_absent)),
                         seeded_parent,
@@ -122,7 +121,7 @@ impl RamFs {
                 }
                 Err(e) => (Err((e, false)), None),
             }
-        };
+        });
 
         if let Some(pinfo) = fresh_parent_info {
             if !parent_for_miss.starts_with("/private/")
@@ -237,15 +236,14 @@ impl RamFs {
                 .map(|pst| (pst.mode & 0o170000) == 0o040000)
         };
 
-        let (lookup_res, fresh_parent_info) = {
-            let mut vg = apfs.vol.lock();
-            match vg.lookup_path(path, follow_leaf) {
+        let (lookup_res, fresh_parent_info) = apfs.vol.with_shared(|vg| {
+            match vg.lookup_path_shared(path, follow_leaf) {
                 Ok(v) => (Ok(v), None),
                 Err(ApfsError::NotFound) => {
                     let mut seeded_parent: Option<ApfsNodeInfo> = None;
                     let parent_is_direct_dir = match cached_parent_dir {
                         Some(is_dir) => is_dir,
-                        None => match vg.lookup_path(parent_for_miss, false) {
+                        None => match vg.lookup_path_shared(parent_for_miss, false) {
                             Ok((cp, pi)) if cp == parent_for_miss => {
                                 let is_dir = matches!(pi.kind, ApfsNodeKind::Directory);
                                 seeded_parent = Some(pi);
@@ -256,7 +254,7 @@ impl RamFs {
                     };
                     let leaf_absent = !follow_leaf
                         || !parent_is_direct_dir
-                        || matches!(vg.lookup_path(path, false), Err(ApfsError::NotFound));
+                        || matches!(vg.lookup_path_shared(path, false), Err(ApfsError::NotFound));
                     (
                         Err((ApfsError::NotFound, parent_is_direct_dir && leaf_absent)),
                         seeded_parent,
@@ -264,7 +262,7 @@ impl RamFs {
                 }
                 Err(e) => (Err((e, false)), None),
             }
-        };
+        });
 
         if let Some(pinfo) = fresh_parent_info {
             if !parent_for_miss.starts_with("/private/")
@@ -363,10 +361,7 @@ impl RamFs {
         if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, norm_path) {
             return None;
         }
-        let lookup_res = {
-            let mut vg = apfs.vol.lock();
-            vg.lookup_path(norm_path, false)
-        };
+        let lookup_res = apfs.vol.with_shared(|vg| vg.lookup_path_shared(norm_path, false));
         let (canon, info) = match lookup_res {
             Ok(v) => v,
             Err(ApfsError::NotFound) => {
@@ -433,10 +428,7 @@ impl RamFs {
         if crate::dylib_cache::is_cached_hfs_negative_path(vol_key, norm_path) {
             return None;
         }
-        let lookup_res = {
-            let mut vg = apfs.vol.lock();
-            vg.lookup_path(norm_path, false)
-        };
+        let lookup_res = apfs.vol.with_shared(|vg| vg.lookup_path_shared(norm_path, false));
         let (canon, info) = match lookup_res {
             Ok(v) => v,
             Err(ApfsError::NotFound) => {
@@ -487,10 +479,7 @@ impl RamFs {
         let Some(apfs) = self.apfs_root.read().clone() else {
             return;
         };
-        let entries_opt = {
-            let mut vg = apfs.vol.lock();
-            vg.readdir_entries(norm_dir).ok()
-        };
+        let entries_opt = apfs.vol.with_shared(|vg| vg.readdir_entries_shared(norm_dir).ok());
         let Some(entries) = entries_opt else {
             return;
         };

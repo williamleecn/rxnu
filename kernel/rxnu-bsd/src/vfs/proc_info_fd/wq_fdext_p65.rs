@@ -135,3 +135,134 @@ pub fn count_live_tasks_and_threads(vfs: &RamFs) -> (i32, i32) {
     let threads_i32 = thread_count.max(task_count).min(i32::MAX as usize) as i32;
     (tasks_i32, threads_i32)
 }
+
+/// Encodes exact 64-byte Darwin `x86_64` `struct proc_bsdshortinfo` (`PROC_PIDT_SHORTBSDINFO = 13`).
+///
+/// Field offsets verified against `xnu-12377.121.6/bsd/sys/proc_info.h`:
+/// - `0x00..0x04`: `pbsi_pid`
+/// - `0x04..0x08`: `pbsi_ppid`
+/// - `0x08..0x0C`: `pbsi_pgid`
+/// - `0x0C..0x10`: `pbsi_status` (`SRUN = 2`)
+/// - `0x10..0x20`: `pbsi_comm[16]` (max 15 bytes + NUL)
+/// - `0x20..0x24`: `pbsi_flags` (`PROC_FLAG_LP64 = 0x10`, optional `PROC_FLAG_SLEADER = 0x20`)
+/// - `0x24..0x28`: `pbsi_uid`
+/// - `0x28..0x2C`: `pbsi_gid`
+/// - `0x2C..0x30`: `pbsi_ruid`
+/// - `0x30..0x34`: `pbsi_rgid`
+/// - `0x34..0x38`: `pbsi_svuid`
+/// - `0x38..0x3C`: `pbsi_svgid`
+/// - `0x3C..0x40`: `pbsi_rfu`
+pub(in crate::vfs::proc_info_fd) fn query_proc_bsdshortinfo(
+    pid: u32,
+    meta: &RegisteredProcMeta,
+    buffersize: usize,
+) -> (Vec<u8>, i64) {
+    if buffersize == 0 {
+        return (Vec::new(), SIZEOF_PROC_BSDSHORTINFO as i64);
+    }
+    let ppid = meta.ppid.load(Ordering::Acquire);
+    let pgid = meta.pgid.load(Ordering::Acquire);
+    let sid = meta.sid.load(Ordering::Acquire);
+    let uid = meta.uid.load(Ordering::Acquire);
+    let gid = meta.gid.load(Ordering::Acquire);
+    let comm = meta.comm.lock().clone();
+    let mut flags = PROC_FLAG_LP64_PROCINFO;
+    if sid == pid {
+        flags |= PROC_FLAG_SLEADER_PROCINFO;
+    }
+
+    let mut sb = [0u8; SIZEOF_PROC_BSDSHORTINFO];
+    sb[0x00..0x04].copy_from_slice(&pid.to_le_bytes());
+    sb[0x04..0x08].copy_from_slice(&ppid.to_le_bytes());
+    sb[0x08..0x0C].copy_from_slice(&pgid.to_le_bytes());
+    sb[0x0C..0x10].copy_from_slice(&BSD_SRUN_PROCINFO.to_le_bytes());
+    let cb = comm.as_bytes();
+    let cl = cb.len().min(15);
+    sb[0x10..0x10 + cl].copy_from_slice(&cb[..cl]);
+    sb[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+    sb[0x24..0x28].copy_from_slice(&uid.to_le_bytes());
+    sb[0x28..0x2C].copy_from_slice(&gid.to_le_bytes());
+    sb[0x2C..0x30].copy_from_slice(&uid.to_le_bytes());
+    sb[0x30..0x34].copy_from_slice(&gid.to_le_bytes());
+    sb[0x34..0x38].copy_from_slice(&uid.to_le_bytes());
+    sb[0x38..0x3C].copy_from_slice(&gid.to_le_bytes());
+
+    let take = sb.len().min(buffersize);
+    (sb[..take].to_vec(), take as i64)
+}
+
+fn collect_live_workloop_ids(vfs: &RamFs, pid: u32, meta: &RegisteredProcMeta) -> Vec<u64> {
+    let key = meta.proc_instance_key();
+    let wl_weaks: Vec<(u64, alloc::sync::Weak<crate::kqueue::KqueueInstance>)> =
+        super::uptrs_arch_p64::PROC_EXTRA_KQUEUES_MAP
+            .read()
+            .get(&key)
+            .map(|ex| ex.workloops.iter().map(|(&id, w)| (id, w.clone())).collect())
+            .unwrap_or_default();
+    let mut ids: Vec<u64> = wl_weaks
+        .into_iter()
+        .filter_map(|(wl_id, w)| {
+            if w.upgrade().is_some() || vfs.phase26.kqueue_gcd_v25.has_workloop(pid, wl_id) {
+                Some(wl_id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Enumerates live dynamic workloop kqueue IDs (`PROC_PIDLISTDYNKQUEUES = 27`).
+pub(in crate::vfs::proc_info_fd) fn query_proc_listdynkqueues(
+    vfs: &RamFs,
+    pid: u32,
+    meta: &RegisteredProcMeta,
+    buffersize: usize,
+) -> (Vec<u8>, i64) {
+    let ids = collect_live_workloop_ids(vfs, pid, meta);
+    if buffersize == 0 {
+        return (Vec::new(), (ids.len() * SIZEOF_KQUEUE_ID) as i64);
+    }
+    let max_items = buffersize / SIZEOF_KQUEUE_ID;
+    let take_items = ids.len().min(max_items);
+    let mut out = Vec::with_capacity(take_items * SIZEOF_KQUEUE_ID);
+    for id in ids.into_iter().take(take_items) {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    let ret = out.len() as i64;
+    (out, ret)
+}
+
+/// Handles `PROC_INFO_CALL_PIDDYNKQUEUEINFO (13)` returning exact 208-byte `struct kqueue_dyninfo`.
+pub(in crate::vfs::proc_info_fd) fn query_proc_dynkqueueinfo(
+    vfs: &RamFs,
+    pid: u32,
+    meta: &RegisteredProcMeta,
+    kq_id: u64,
+    flavor: i32,
+    buffersize: usize,
+) -> BsdResult<(Vec<u8>, i64)> {
+    let ids = collect_live_workloop_ids(vfs, pid, meta);
+    if !ids.contains(&kq_id) && !vfs.phase26.kqueue_gcd_v25.has_workloop(pid, kq_id) {
+        return Err(Errno::Esrch);
+    }
+    match flavor {
+        PROC_PIDDYNKQUEUE_INFO => {
+            if buffersize == 0 {
+                return Ok((Vec::new(), SIZEOF_KQUEUE_DYNINFO as i64));
+            }
+            let uid = meta.uid.load(Ordering::Acquire);
+            let gid = meta.gid.load(Ordering::Acquire);
+            let mut out = alloc::vec![0u8; SIZEOF_KQUEUE_DYNINFO];
+            let vst = super::encode_vinfo_stat(0, 0o020600, kq_id, uid, gid, 0, 0, 1_733_529_600);
+            out[0..SIZEOF_VINFO_STAT].copy_from_slice(&vst);
+            out[SIZEOF_VINFO_STAT..SIZEOF_VINFO_STAT + 4].copy_from_slice(&0x30u32.to_le_bytes());
+            let take = out.len().min(buffersize);
+            out.truncate(take);
+            Ok((out, take as i64))
+        }
+        PROC_PIDDYNKQUEUE_EXTINFO => Ok((Vec::new(), 0)),
+        _ => Err(Errno::Einval),
+    }
+}

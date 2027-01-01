@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! Native Apple APFS Streaming Volume (`NativeApfsVolume`, extracted from `native_volume.rs`).
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 
@@ -9,12 +8,17 @@ use rxnu_storage::BlockDevice;
 
 use super::{ApfsDirEntry, ApfsNodeInfo, NativeApfsContainer, NativeApsb};
 use crate::block_cache::StreamingBlockCache;
+use crate::consts::{
+    DENTRY_CACHE_CAPACITY, DIR_CACHE_CAPACITY, EXTENT_CACHE_CAPACITY, INODE_CACHE_CAPACITY,
+    OMAP_CACHE_CAPACITY, PATH_CACHE_CAPACITY,
+};
 use crate::hash::drec_mode_from_incompat;
 use crate::native_btree::{omap_lookup, parse_omap_header, ChildAddressing};
 use crate::native_fs_records::{FsFileExtent, FsInodeVal};
 use crate::native_spaceman::{
     format_native_apfs_container, CheckpointState, NativeSpaceman, NxSuperblock,
 };
+use crate::native_volume_cache::{CachedDentry, ShardedMetaCache};
 use crate::ApfsError;
 
 pub struct NativeApfsVolume {
@@ -30,12 +34,12 @@ pub struct NativeApfsVolume {
     pub(crate) cow_commits: u64,
     pub(crate) reclaimed_blocks: u64,
     pub(crate) decmpfs_cache: crate::decmpfs::ApfsDecmpfsCache,
-    pub(crate) extent_cache: BTreeMap<u64, Arc<[FsFileExtent]>>,
-    pub(crate) path_cache: BTreeMap<(bool, String), Option<(String, ApfsNodeInfo)>>,
-    pub(crate) dir_cache: BTreeMap<u64, Arc<[ApfsDirEntry]>>,
-    pub(crate) omap_cache: BTreeMap<u64, u64>,
-    pub(crate) dentry_cache: BTreeMap<(u64, String), crate::native_volume_cache::CachedDentry>,
-    pub(crate) inode_cache: BTreeMap<u64, FsInodeVal>,
+    pub(crate) extent_cache: ShardedMetaCache<u64, Arc<[FsFileExtent]>>,
+    pub(crate) path_cache: ShardedMetaCache<(bool, String), Option<(String, ApfsNodeInfo)>>,
+    pub(crate) dir_cache: ShardedMetaCache<u64, Arc<[ApfsDirEntry]>>,
+    pub(crate) omap_cache: ShardedMetaCache<u64, u64>,
+    pub(crate) dentry_cache: ShardedMetaCache<(u64, String), CachedDentry>,
+    pub(crate) inode_cache: ShardedMetaCache<u64, FsInodeVal>,
 }
 
 impl NativeApfsVolume {
@@ -120,12 +124,12 @@ impl NativeApfsVolume {
             cow_commits: 0,
             reclaimed_blocks: 0,
             decmpfs_cache: crate::decmpfs::ApfsDecmpfsCache::new(),
-            extent_cache: BTreeMap::new(),
-            path_cache: BTreeMap::new(),
-            dir_cache: BTreeMap::new(),
-            omap_cache: BTreeMap::new(),
-            dentry_cache: BTreeMap::new(),
-            inode_cache: BTreeMap::new(),
+            extent_cache: ShardedMetaCache::new(EXTENT_CACHE_CAPACITY),
+            path_cache: ShardedMetaCache::new(PATH_CACHE_CAPACITY),
+            dir_cache: ShardedMetaCache::new(DIR_CACHE_CAPACITY),
+            omap_cache: ShardedMetaCache::new(OMAP_CACHE_CAPACITY),
+            dentry_cache: ShardedMetaCache::new(DENTRY_CACHE_CAPACITY),
+            inode_cache: ShardedMetaCache::new(INODE_CACHE_CAPACITY),
         })
     }
 

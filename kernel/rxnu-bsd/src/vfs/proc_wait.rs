@@ -10,7 +10,23 @@ impl RamFs {
         req_pid: i32,
         peek_only: bool,
     ) -> Option<ExitedChildInfo> {
-        let mut g = self.exited_children.lock();
+        if peek_only {
+            let g = self.exited_children.read();
+            return g
+                .values()
+                .find(|rec| {
+                    Self::child_matches_wait_selector(
+                        rec.pid,
+                        rec.ppid,
+                        rec.pgid,
+                        caller_pid,
+                        caller_pgid,
+                        req_pid,
+                    )
+                })
+                .copied();
+        }
+        let mut g = self.exited_children.write();
         let matched_pid = g
             .values()
             .find(|rec| {
@@ -24,15 +40,11 @@ impl RamFs {
                 )
             })
             .map(|rec| rec.pid)?;
-        if peek_only {
-            g.get(&matched_pid).copied()
-        } else {
-            let res = g.remove(&matched_pid);
-            drop(g);
-            self.exited_dirty.lock().remove(&matched_pid);
-            self.rlimit_ledger.cleanup_on_exit(matched_pid);
-            res
-        }
+        let res = g.remove(&matched_pid);
+        drop(g);
+        self.exited_dirty.write().remove(&matched_pid);
+        self.rlimit_ledger.cleanup_on_exit(matched_pid);
+        res
     }
 
     pub fn reap_child_exit(&self, pid: i32) -> Option<(u32, i32)> {
@@ -46,10 +58,10 @@ impl RamFs {
         caller_pgid: u32,
         req_pid: i32,
     ) -> bool {
-        let mut g = self.proc_signals.lock();
-        g.retain(|_, m| m.sigs.strong_count() > 0);
+        let g = self.proc_signals.read();
         g.iter().any(|(&cpid, m)| {
             cpid != caller_pid
+                && m.sigs.strong_count() > 0
                 && Self::child_matches_wait_selector(
                     cpid,
                     m.ppid.load(Ordering::Acquire),
@@ -62,9 +74,9 @@ impl RamFs {
     }
 
     pub fn peek_exited_or_missing_proc_wstatus(&self, pid: u32) -> Option<i32> {
-        if let Some(info) = self.exited_children.lock().get(&pid) {
+        if let Some(info) = self.exited_children.read().get(&pid) {
             return Some(info.wstatus);
         }
-        (!self.proc_signals.lock().contains_key(&pid)).then_some(0)
+        (!self.proc_signals.read().contains_key(&pid)).then_some(0)
     }
 }

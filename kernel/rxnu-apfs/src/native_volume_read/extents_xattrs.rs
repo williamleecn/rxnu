@@ -8,9 +8,10 @@ use alloc::vec::Vec;
 
 use rxnu_storage::BlockDevice;
 
+use super::btree_scan_range_shared;
 use crate::consts::*;
 use crate::hash::{rd_u32, rd_u64};
-use crate::native_btree::{btree_collect_all, btree_scan_range_cached};
+use crate::native_btree::btree_collect_all;
 use crate::native_fs_records::{
     cmp_fs_key, decode_sibling_link, trim_nul_utf8, unpack_jkey_hdr, FsDirRec, FsFileExtent,
     FsInodeVal, FsXattr, FsXattrPayload,
@@ -57,7 +58,7 @@ impl DirectImmutableExtents {
             .extents
             .partition_point(|ext| ext.logical_addr.saturating_add(ext.length) <= offset);
         let mut blk_buf: Option<Vec<u8>> = None;
-        const MAX_BATCH_BLOCKS: usize = 16; // 64 KiB DMA batch
+        const MAX_BATCH_BLOCKS: usize = 16;
 
         for ext in &self.extents[first_idx..] {
             let ext_start = ext.logical_addr;
@@ -105,11 +106,11 @@ impl DirectImmutableExtents {
 impl NativeApfsVolume {
     /// Returns a lock-free [`DirectImmutableExtents`] descriptor for an uncompressed regular
     /// file on a sealed/read-only volume, or `Ok(None)` if the inode is `UF_COMPRESSED`.
-    pub fn snapshot_immutable_uncompressed_extents(
-        &mut self,
+    pub fn snapshot_immutable_uncompressed_extents_shared(
+        &self,
         oid: u64,
     ) -> Result<Option<DirectImmutableExtents>, ApfsError> {
-        let ino = self.stat_oid(oid)?;
+        let ino = self.stat_oid_shared(oid)?;
         if ino.is_dir() {
             return Err(ApfsError::IsADirectory);
         }
@@ -126,9 +127,17 @@ impl NativeApfsVolume {
             extents,
         }))
     }
-    /// List all `APFS_TYPE_FILE_EXTENT` extents belonging to `private_id` (or `xattr_obj_id`).
-    pub fn read_extents(&mut self, data_oid: u64) -> Result<Vec<FsFileExtent>, ApfsError> {
-        let rows = self.scan_fs_type(data_oid, APFS_TYPE_FILE_EXTENT)?;
+
+    pub fn snapshot_immutable_uncompressed_extents(
+        &mut self,
+        oid: u64,
+    ) -> Result<Option<DirectImmutableExtents>, ApfsError> {
+        self.snapshot_immutable_uncompressed_extents_shared(oid)
+    }
+
+    /// Concurrent (`&self`) list of all `APFS_TYPE_FILE_EXTENT` extents belonging to `data_oid`.
+    pub fn read_extents_shared(&self, data_oid: u64) -> Result<Vec<FsFileExtent>, ApfsError> {
+        let rows = self.scan_fs_type_shared(data_oid, APFS_TYPE_FILE_EXTENT)?;
         let mut exts = Vec::with_capacity(rows.len());
         for (k, v) in rows {
             exts.push(FsFileExtent::decode(&k, &v)?);
@@ -136,11 +145,13 @@ impl NativeApfsVolume {
         Ok(exts)
     }
 
-    /// Stream bytes `[offset .. offset + out.len())` directly from disk extents of `data_oid`
-    /// clamped to `logical_size`. Fills sparse holes (`phys_block_num == 0`) with zeros and
-    /// batches contiguous aligned 4 KiB blocks in `<= 64 KiB` DMA requests.
-    pub fn read_dstream_range(
-        &mut self,
+    pub fn read_extents(&mut self, data_oid: u64) -> Result<Vec<FsFileExtent>, ApfsError> {
+        self.read_extents_shared(data_oid)
+    }
+
+    /// Concurrent (`&self`) streaming byte range read from disk extents of `data_oid`.
+    pub fn read_dstream_range_shared(
+        &self,
         data_oid: u64,
         logical_size: u64,
         offset: u64,
@@ -150,7 +161,6 @@ impl NativeApfsVolume {
             return Ok(0);
         }
         let to_read = ((logical_size - offset) as usize).min(out.len());
-        // Pre-zero so sparse holes / unmapped regions automatically read as 0.
         out[..to_read].fill(0);
         let block_sz = self.block_size();
         let bs = block_sz as u64;
@@ -166,11 +176,7 @@ impl NativeApfsVolume {
                 break;
             }
             let ext_end = ext.logical_addr.saturating_add(ext.length);
-            if ext_end <= offset {
-                continue;
-            }
-            if ext.phys_block_num == 0 {
-                // Sparse hole: already zero-filled.
+            if ext_end <= offset || ext.phys_block_num == 0 {
                 continue;
             }
             let ov_start = offset.max(ext_start);
@@ -204,8 +210,50 @@ impl NativeApfsVolume {
         Ok(to_read)
     }
 
+    pub fn read_dstream_range(
+        &mut self,
+        data_oid: u64,
+        logical_size: u64,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ApfsError> {
+        self.read_dstream_range_shared(data_oid, logical_size, offset, out)
+    }
+
+    /// Concurrent (`&self`) streaming range read for an uncompressed regular file by OID.
+    pub fn read_file_range_by_oid_shared(
+        &self,
+        oid: u64,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ApfsError> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let ino = self.stat_oid_shared(oid)?;
+        if ino.is_dir() {
+            return Err(ApfsError::IsADirectory);
+        }
+        if ino.is_compressed() {
+            return Err(ApfsError::InvalidImageSize);
+        }
+        let size = ino.file_size();
+        self.read_dstream_range_shared(ino.private_id, size, offset, out)
+    }
+
+    /// Concurrent (`&self`) streaming range read for an uncompressed regular file by path.
+    pub fn read_file_range_shared(
+        &self,
+        path: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ApfsError> {
+        let oid = self.resolve_path_oid_shared(path, true)?;
+        self.read_file_range_by_oid_shared(oid, offset, out)
+    }
+
     /// Streaming range read for a regular file by OID (transparently decompressing `UF_COMPRESSED`
-    /// `com.apple.decmpfs` files across Types `1`/`3`/`4`/`7`/`8`/`9`!).
+    /// `com.apple.decmpfs` files across Types `1`/`3`/`4`/`7`/`8`/`9`).
     pub fn read_file_range_by_oid(
         &mut self,
         oid: u64,
@@ -227,7 +275,7 @@ impl NativeApfsVolume {
         if let Some(table) = self.decmpfs_cache.get_table(oid) {
             return self.read_compressed_file_range_with_table(oid, &table, offset, out);
         }
-        let ino = self.stat_oid(oid)?;
+        let ino = self.stat_oid_shared(oid)?;
         if ino.is_dir() {
             return Err(ApfsError::IsADirectory);
         }
@@ -235,7 +283,7 @@ impl NativeApfsVolume {
             return self.read_compressed_file_range(oid, &ino, offset, out);
         }
         let size = ino.file_size();
-        self.read_dstream_range(ino.private_id, size, offset, out)
+        self.read_dstream_range_shared(ino.private_id, size, offset, out)
     }
 
     /// Read an entire file by POSIX path (transparently decompressing `com.apple.decmpfs` files).
@@ -257,18 +305,20 @@ impl NativeApfsVolume {
         Ok(buf)
     }
 
-    /// Look up raw `FsXattr` metadata by OID without eagerly reading a `Dstream` payload.
-    pub fn lookup_xattr_raw_by_oid(&mut self, oid: u64, name: &str) -> Result<FsXattr, ApfsError> {
+    /// Concurrent (`&self`) raw `FsXattr` lookup by OID.
+    pub fn lookup_xattr_raw_by_oid_shared(
+        &self,
+        oid: u64,
+        name: &str,
+    ) -> Result<FsXattr, ApfsError> {
         let target_key = FsXattr::encode_key(oid, name);
         let mut matches = Vec::new();
-        let addr = self.fs_addr();
-        let root_pbn = self.root_tree_pbn;
         let hashed = self.hashed_drec;
-        btree_scan_range_cached(
-            &mut self.cache,
-            root_pbn,
-            addr,
-            Some(&mut self.omap_cache),
+        btree_scan_range_shared(
+            &self.cache,
+            self.root_tree_pbn,
+            self.fs_addr(),
+            &self.omap_cache,
             &|k| cmp_fs_key(k, &target_key, hashed),
             &mut matches,
         )?;
@@ -276,9 +326,12 @@ impl NativeApfsVolume {
         FsXattr::decode(k, v)
     }
 
-    /// Stream bytes `[offset .. offset + out.len())` from either an inline or dstream xattr payload.
-    pub fn read_xattr_payload_range(
-        &mut self,
+    pub fn lookup_xattr_raw_by_oid(&mut self, oid: u64, name: &str) -> Result<FsXattr, ApfsError> {
+        self.lookup_xattr_raw_by_oid_shared(oid, name)
+    }
+
+    pub fn read_xattr_payload_range_shared(
+        &self,
         payload: &FsXattrPayload,
         offset: u64,
         out: &mut [u8],
@@ -299,13 +352,22 @@ impl NativeApfsVolume {
             FsXattrPayload::Dstream {
                 xattr_obj_id,
                 dstream,
-            } => self.read_dstream_range(*xattr_obj_id, dstream.size, offset, out),
+            } => self.read_dstream_range_shared(*xattr_obj_id, dstream.size, offset, out),
         }
     }
 
-    /// Read an extended attribute by OID (transparently handling both inline and external dstream xattrs).
-    pub fn get_xattr_by_oid(&mut self, oid: u64, name: &str) -> Result<Vec<u8>, ApfsError> {
-        let xa = self.lookup_xattr_raw_by_oid(oid, name)?;
+    pub fn read_xattr_payload_range(
+        &mut self,
+        payload: &FsXattrPayload,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ApfsError> {
+        self.read_xattr_payload_range_shared(payload, offset, out)
+    }
+
+    /// Concurrent (`&self`) extended attribute read by OID (inline and dstream xattrs).
+    pub fn get_xattr_by_oid_shared(&self, oid: u64, name: &str) -> Result<Vec<u8>, ApfsError> {
+        let xa = self.lookup_xattr_raw_by_oid_shared(oid, name)?;
         match xa.payload {
             FsXattrPayload::Inline(data) => Ok(data),
             FsXattrPayload::Dstream {
@@ -318,26 +380,36 @@ impl NativeApfsVolume {
                 }
                 let mut buf = vec![0u8; dstream.size as usize];
                 if !buf.is_empty() {
-                    let _ = self.read_dstream_range(xattr_obj_id, dstream.size, 0, &mut buf)?;
+                    let _ =
+                        self.read_dstream_range_shared(xattr_obj_id, dstream.size, 0, &mut buf)?;
                 }
                 Ok(buf)
             }
         }
     }
 
+    pub fn get_xattr_by_oid(&mut self, oid: u64, name: &str) -> Result<Vec<u8>, ApfsError> {
+        self.get_xattr_by_oid_shared(oid, name)
+    }
+
+    /// Concurrent (`&self`) extended attribute read by path.
+    pub fn get_xattr_shared(&self, path: &str, name: &str) -> Result<Vec<u8>, ApfsError> {
+        let oid = self.resolve_path_oid_shared(path, true)?;
+        self.get_xattr_by_oid_shared(oid, name)
+    }
+
     pub fn get_xattr(&mut self, path: &str, name: &str) -> Result<Vec<u8>, ApfsError> {
-        let oid = self.resolve_path_oid(path, true)?;
-        self.get_xattr_by_oid(oid, name)
+        self.get_xattr_shared(path, name)
     }
 
-    pub fn get_xattr_nofollow(&mut self, path: &str, name: &str) -> Result<Vec<u8>, ApfsError> {
-        let oid = self.resolve_path_oid(path, false)?;
-        self.get_xattr_by_oid(oid, name)
+    pub fn get_xattr_nofollow(&self, path: &str, name: &str) -> Result<Vec<u8>, ApfsError> {
+        let oid = self.resolve_path_oid_shared(path, false)?;
+        self.get_xattr_by_oid_shared(oid, name)
     }
 
-    /// List all user extended attribute names on `oid` (omitting internal `com.apple.fs.symlink`).
-    pub fn list_xattrs_by_oid(&mut self, oid: u64) -> Result<Vec<String>, ApfsError> {
-        let rows = self.scan_fs_type(oid, APFS_TYPE_XATTR)?;
+    /// Concurrent (`&self`) list of user extended attribute names on `oid`.
+    pub fn list_xattrs_by_oid_shared(&self, oid: u64) -> Result<Vec<String>, ApfsError> {
+        let rows = self.scan_fs_type_shared(oid, APFS_TYPE_XATTR)?;
         let mut names = Vec::with_capacity(rows.len());
         for (k, v) in rows {
             let xa = FsXattr::decode(&k, &v)?;
@@ -348,18 +420,25 @@ impl NativeApfsVolume {
         Ok(names)
     }
 
+    pub fn list_xattrs_by_oid(&mut self, oid: u64) -> Result<Vec<String>, ApfsError> {
+        self.list_xattrs_by_oid_shared(oid)
+    }
+
+    /// Concurrent (`&self`) list of user extended attribute names by path.
+    pub fn list_xattrs_shared(&self, path: &str) -> Result<Vec<String>, ApfsError> {
+        let oid = self.resolve_path_oid_shared(path, true)?;
+        self.list_xattrs_by_oid_shared(oid)
+    }
+
     pub fn list_xattrs(&mut self, path: &str) -> Result<Vec<String>, ApfsError> {
-        let oid = self.resolve_path_oid(path, true)?;
-        self.list_xattrs_by_oid(oid)
+        self.list_xattrs_shared(path)
     }
 
-    pub fn list_xattrs_nofollow(&mut self, path: &str) -> Result<Vec<String>, ApfsError> {
-        let oid = self.resolve_path_oid(path, false)?;
-        self.list_xattrs_by_oid(oid)
+    pub fn list_xattrs_nofollow(&self, path: &str) -> Result<Vec<String>, ApfsError> {
+        let oid = self.resolve_path_oid_shared(path, false)?;
+        self.list_xattrs_by_oid_shared(oid)
     }
 
-    /// Export all user extended attributes `(rel_path, attr_name, value)` across the volume
-    /// (excluding internal `com.apple.fs.symlink`) for VFS hydration on cold mount.
     pub fn export_all_xattrs(&mut self) -> Result<Vec<(String, String, Vec<u8>)>, ApfsError> {
         let catalog = self.export_catalog_entries()?;
         let mut out = Vec::new();
@@ -369,9 +448,9 @@ impl NativeApfsVolume {
                 | ApfsCatalogEntry::Symlink { path, oid, .. }
                 | ApfsCatalogEntry::RegularFile { path, oid, .. } => (path, oid),
             };
-            let names = self.list_xattrs_by_oid(oid)?;
+            let names = self.list_xattrs_by_oid_shared(oid)?;
             for name in names {
-                if let Ok(val) = self.get_xattr_by_oid(oid, &name) {
+                if let Ok(val) = self.get_xattr_by_oid_shared(oid, &name) {
                     out.push((path.clone(), name, val));
                 }
             }
@@ -379,9 +458,8 @@ impl NativeApfsVolume {
         Ok(out)
     }
 
-    /// List hardlink sibling records `(sibling_id, parent_id, name)` for `oid`.
     pub fn list_hardlinks(&mut self, oid: u64) -> Result<Vec<(u64, u64, String)>, ApfsError> {
-        let rows = self.scan_fs_type(oid, APFS_TYPE_SIBLING_LINK)?;
+        let rows = self.scan_fs_type_shared(oid, APFS_TYPE_SIBLING_LINK)?;
         let mut out = Vec::with_capacity(rows.len());
         for (k, v) in rows {
             let (_, sid, par, name) = decode_sibling_link(&k, &v)?;
@@ -390,9 +468,8 @@ impl NativeApfsVolume {
         Ok(out)
     }
 
-    /// Look up `DSTREAM_ID` refcount for `private_id` (defaults to `1` if omitted).
     pub fn dstream_refcnt(&mut self, private_id: u64) -> Result<u32, ApfsError> {
-        let rows = self.scan_fs_type(private_id, APFS_TYPE_DSTREAM_ID)?;
+        let rows = self.scan_fs_type_shared(private_id, APFS_TYPE_DSTREAM_ID)?;
         if let Some((_, v)) = rows.first() {
             if v.len() >= 4 {
                 return rd_u32(v, 0);
@@ -401,8 +478,6 @@ impl NativeApfsVolume {
         Ok(1)
     }
 
-    /// Walk only the FS tree metadata (ZERO file data reads!) to export a flat catalog
-    /// compatible with RXNU's VFS lazy-backed directory tree hydration.
     pub fn export_catalog_entries(&mut self) -> Result<Vec<ApfsCatalogEntry>, ApfsError> {
         let mut node_pbns = Vec::new();
         let mut all_kvs = Vec::new();

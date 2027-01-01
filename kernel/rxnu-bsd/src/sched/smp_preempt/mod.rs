@@ -124,6 +124,23 @@ pub enum ClutchProcRole {
     ConsoleShell = 7,
 }
 
+impl ClutchProcRole {
+    #[inline]
+    pub const fn from_cached_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Unclassified),
+            1 => Some(Self::Normal),
+            2 => Some(Self::WindowServer),
+            3 => Some(Self::RecoverySpringboard),
+            4 => Some(Self::ForegroundAquaUtility),
+            5 => Some(Self::LanguageChooser),
+            6 => Some(Self::IdleDaemon),
+            7 => Some(Self::ConsoleShell),
+            _ => None,
+        }
+    }
+}
+
 #[inline]
 fn is_interactive_tty_path(s: &str) -> bool {
     s.contains("ttys") || s.contains("pts") || s.contains("console")
@@ -137,7 +154,10 @@ pub fn classify_exec_basename(base: &str) -> ClutchProcRole {
         "WindowServer" => ClutchProcRole::WindowServer,
         "Recovery Springboard" => ClutchProcRole::RecoverySpringboard,
         "Language Chooser" => ClutchProcRole::LanguageChooser,
-        "Disk Utility" | "Safari" | "Web Browser" | "TextEdit" | "Activity Monitor"
+        "Dock" | "Finder" | "ControlCenter" | "WindowManager" | "SystemUIServer"
+        | "loginwindow" | "WallpaperAgent" | "CoreServicesUIAgent" | "Spotlight"
+        | "Calculator" | "System Settings" | "Preview" | "Console"
+        | "Disk Utility" | "Safari" | "Web Browser" | "TextEdit" | "Activity Monitor"
         | "Time Machine" | "Time Machine System Restore" | "InstallAssistant"
         | "Startup Disk" | "Startup Security Utility" | "Terminal" => {
             ClutchProcRole::ForegroundAquaUtility
@@ -148,22 +168,36 @@ pub fn classify_exec_basename(base: &str) -> ClutchProcRole {
         "bash" | "-bash" | "sh" | "-sh" | "zsh" | "-zsh" | "rxsh" | "-rxsh" => {
             ClutchProcRole::ConsoleShell
         }
-        _ if base.starts_with("com.apple.WebKit") => ClutchProcRole::ForegroundAquaUtility,
+        _ if base.starts_with("com.apple.WebKit") || base.starts_with("com.apple.dock") => {
+            ClutchProcRole::ForegroundAquaUtility
+        }
         _ => ClutchProcRole::Normal,
     }
 }
 
-fn classify_bsd_process(proc: &BsdProcess) -> ClutchProcRole {
+pub fn classify_bsd_process(proc: &BsdProcess) -> ClutchProcRole {
+    let cached = proc.cached_clutch_role.load(Ordering::Acquire);
+    if let Some(role) = ClutchProcRole::from_cached_u8(cached) {
+        if role != ClutchProcRole::Unclassified {
+            return role;
+        }
+    }
     let ep = proc.exec_path.lock();
-    if !ep.is_empty() {
-        return classify_exec_basename(ep.rsplit('/').next().unwrap_or(ep.as_str()));
-    }
-    drop(ep);
-    let comm = proc.comm.lock();
-    if comm.is_empty() || (comm.starts_with("proc-") && comm[5..].bytes().all(|b| b.is_ascii_digit())) {
-        return ClutchProcRole::Unclassified;
-    }
-    classify_exec_basename(comm.rsplit('/').next().unwrap_or(comm.as_str()))
+    let computed = if !ep.is_empty() {
+        classify_exec_basename(ep.rsplit('/').next().unwrap_or(ep.as_str()))
+    } else {
+        drop(ep);
+        let comm = proc.comm.lock();
+        if comm.is_empty()
+            || (comm.starts_with("proc-") && comm[5..].bytes().all(|b| b.is_ascii_digit()))
+        {
+            ClutchProcRole::Unclassified
+        } else {
+            classify_exec_basename(comm.rsplit('/').next().unwrap_or(comm.as_str()))
+        }
+    };
+    proc.cached_clutch_role.store(computed as u8, Ordering::Release);
+    computed
 }
 
 pub(in crate::sched) fn decode_wq_qos_and_overcommit(raw_prio: i32) -> (u64, u64) {

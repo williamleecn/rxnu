@@ -507,6 +507,7 @@ dependencies = [
 name = "rxnu-apfs"
 version = "40.0.0"
 dependencies = [
+ "rxnu-hal",
  "rxnu-storage",
 ]
 

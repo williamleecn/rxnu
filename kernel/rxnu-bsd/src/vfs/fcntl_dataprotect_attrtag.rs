@@ -133,10 +133,46 @@ pub struct StoredAttributionTag {
     pub no_inherit: bool,
 }
 
-/// Safe-Rust per-vnode Data Protection class & `F_ATTRIBUTION_TAG` store attached to `RamFs`.
+const DATAPROTECT_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct ProtectionClassShard(IrqRwLock<BTreeMap<String, i32>>);
+
+impl ProtectionClassShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[repr(align(64))]
+struct AttributionTagShard(IrqRwLock<BTreeMap<String, StoredAttributionTag>>);
+
+impl AttributionTagShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+fn dataprotect_shard_index(canon_path: &str) -> usize {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in canon_path.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    let mut x = h.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x as usize) & (DATAPROTECT_SHARDS - 1)
+}
+
+/// Safe-Rust 16-shard 64B-aligned per-vnode Data Protection class & `F_ATTRIBUTION_TAG` store attached to `RamFs`.
 pub struct VfsDataProtectAttrTagEngine {
-    protection_classes: IrqSpinLock<BTreeMap<String, i32>>,
-    attribution_tags: IrqSpinLock<BTreeMap<String, StoredAttributionTag>>,
+    protection_class_count: core::sync::atomic::AtomicUsize,
+    attribution_tag_count: core::sync::atomic::AtomicUsize,
+    protection_classes: [ProtectionClassShard; DATAPROTECT_SHARDS],
+    attribution_tags: [AttributionTagShard; DATAPROTECT_SHARDS],
 }
 
 impl Default for VfsDataProtectAttrTagEngine {
@@ -148,14 +184,37 @@ impl Default for VfsDataProtectAttrTagEngine {
 impl VfsDataProtectAttrTagEngine {
     pub fn new() -> Self {
         Self {
-            protection_classes: IrqSpinLock::new(BTreeMap::new()),
-            attribution_tags: IrqSpinLock::new(BTreeMap::new()),
+            protection_class_count: core::sync::atomic::AtomicUsize::new(0),
+            attribution_tag_count: core::sync::atomic::AtomicUsize::new(0),
+            protection_classes: core::array::from_fn(|_| ProtectionClassShard::new()),
+            attribution_tags: core::array::from_fn(|_| AttributionTagShard::new()),
         }
     }
 
+    #[inline]
+    pub fn protection_class_entry_count(&self) -> usize {
+        self.protection_class_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn attribution_tag_entry_count(&self) -> usize {
+        self.attribution_tag_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn shard_alignment_bytes() -> usize {
+        core::mem::align_of::<ProtectionClassShard>()
+            .min(core::mem::align_of::<AttributionTagShard>())
+    }
+
     pub fn get_protection_class_for_canon(&self, canon_path: &str) -> i32 {
-        self.protection_classes
-            .lock()
+        if self.protection_class_count.load(Ordering::Acquire) == 0 {
+            return PROTECTION_CLASS_D;
+        }
+        let idx = dataprotect_shard_index(canon_path);
+        self.protection_classes[idx]
+            .0
+            .read()
             .get(canon_path)
             .copied()
             .unwrap_or(PROTECTION_CLASS_D)
@@ -170,9 +229,11 @@ impl VfsDataProtectAttrTagEngine {
         } else {
             raw_class
         };
-        self.protection_classes
-            .lock()
-            .insert(String::from(canon_path), effective);
+        let idx = dataprotect_shard_index(canon_path);
+        let mut g = self.protection_classes[idx].0.write();
+        if g.insert(String::from(canon_path), effective).is_none() {
+            self.protection_class_count.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -186,19 +247,29 @@ impl VfsDataProtectAttrTagEngine {
             return Err(Errno::Einval);
         }
         let hash = compute_attribution_tag_fnv1a64(name);
-        self.attribution_tags.lock().insert(
+        let idx = dataprotect_shard_index(canon_path);
+        let mut g = self.attribution_tags[idx].0.write();
+        if g.insert(
             String::from(canon_path),
             StoredAttributionTag {
                 name: String::from(name),
                 hash,
                 no_inherit,
             },
-        );
+        )
+        .is_none()
+        {
+            self.attribution_tag_count.fetch_add(1, Ordering::Release);
+        }
         Ok(hash)
     }
 
     pub fn query_attribution_tag_for_canon(&self, canon_path: &str) -> Option<StoredAttributionTag> {
-        self.attribution_tags.lock().get(canon_path).cloned()
+        if self.attribution_tag_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let idx = dataprotect_shard_index(canon_path);
+        self.attribution_tags[idx].0.read().get(canon_path).cloned()
     }
 
     pub fn delete_attribution_tag_for_canon(
@@ -206,13 +277,22 @@ impl VfsDataProtectAttrTagEngine {
         canon_path: &str,
         expected_name: &str,
     ) -> BsdResult<()> {
-        let mut g = self.attribution_tags.lock();
+        if self.attribution_tag_count.load(Ordering::Acquire) == 0 {
+            return if !expected_name.is_empty() {
+                Err(Errno::Enoattr)
+            } else {
+                Ok(())
+            };
+        }
+        let idx = dataprotect_shard_index(canon_path);
+        let mut g = self.attribution_tags[idx].0.write();
         match g.get(canon_path) {
             Some(existing) => {
                 if !expected_name.is_empty() && existing.name != expected_name {
                     return Err(Errno::Enoattr);
                 }
                 g.remove(canon_path);
+                self.attribution_tag_count.fetch_sub(1, Ordering::Release);
                 Ok(())
             }
             None => {

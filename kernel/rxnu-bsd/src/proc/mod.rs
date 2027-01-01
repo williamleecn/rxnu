@@ -27,8 +27,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use core::cell::OnceCell;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::{IpcPort, KernelObject, PortName};
 
@@ -104,6 +105,255 @@ pub struct ProcFastWorkq {
     pub pending_plain: VecDeque<FastPlainReq>,
 }
 
+pub const WORKLOOP_KQUEUE_SHARDS: usize = 8;
+pub const CLUTCH_ROLE_DIRTY: u8 = 0xFF;
+
+#[repr(align(64))]
+struct WorkloopKqueueShard(IrqRwLock<BTreeMap<u64, Arc<KqueueInstance>>>);
+
+impl WorkloopKqueueShard {
+    #[inline]
+    fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+/// 8-shard 64B-cache-aligned workloop kqueue table hashed by `wl_id`, eliminating
+/// per-process single-spinlock contention during concurrent `SYS_KEVENT_ID` dispatch.
+pub struct WorkloopKqueueTable {
+    shards: [WorkloopKqueueShard; WORKLOOP_KQUEUE_SHARDS],
+    len: AtomicUsize,
+}
+
+impl WorkloopKqueueTable {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            shards: core::array::from_fn(|_| WorkloopKqueueShard::new()),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub const fn shard_index(wl_id: u64) -> usize {
+        let mixed = wl_id ^ (wl_id >> 6) ^ (wl_id >> 16) ^ (wl_id >> 32);
+        (mixed as usize) & (WORKLOOP_KQUEUE_SHARDS - 1)
+    }
+
+    #[inline]
+    pub fn shard_addr(&self, idx: usize) -> usize {
+        (&self.shards[idx] as *const WorkloopKqueueShard) as usize
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get_workloop(&self, wl_id: u64) -> Option<Arc<KqueueInstance>> {
+        let idx = Self::shard_index(wl_id);
+        self.shards[idx].0.read().get(&wl_id).cloned()
+    }
+
+    #[inline]
+    pub fn contains_key(&self, wl_id: &u64) -> bool {
+        let idx = Self::shard_index(*wl_id);
+        self.shards[idx].0.read().contains_key(wl_id)
+    }
+
+    pub fn insert(&self, wl_id: u64, kq: Arc<KqueueInstance>) -> Option<Arc<KqueueInstance>> {
+        let idx = Self::shard_index(wl_id);
+        let prev = self.shards[idx].0.write().insert(wl_id, kq);
+        if prev.is_none() {
+            self.len.fetch_add(1, Ordering::AcqRel);
+        }
+        prev
+    }
+
+    pub fn get_or_insert_with<F: FnOnce() -> Arc<KqueueInstance>>(
+        &self,
+        wl_id: u64,
+        default: F,
+    ) -> Arc<KqueueInstance> {
+        let idx = Self::shard_index(wl_id);
+        if let Some(existing) = self.shards[idx].0.read().get(&wl_id) {
+            return Arc::clone(existing);
+        }
+        let mut w = self.shards[idx].0.write();
+        if let Some(existing) = w.get(&wl_id) {
+            return Arc::clone(existing);
+        }
+        let created = default();
+        w.insert(wl_id, Arc::clone(&created));
+        self.len.fetch_add(1, Ordering::AcqRel);
+        created
+    }
+
+    pub fn remove(&self, wl_id: &u64) -> Option<Arc<KqueueInstance>> {
+        let idx = Self::shard_index(*wl_id);
+        let prev = self.shards[idx].0.write().remove(wl_id);
+        if prev.is_some() {
+            self.len.fetch_sub(1, Ordering::AcqRel);
+        }
+        prev
+    }
+
+    pub fn clear(&self) {
+        let mut removed = 0usize;
+        for shard in &self.shards {
+            let mut w = shard.0.write();
+            removed += w.len();
+            w.clear();
+        }
+        if removed > 0 {
+            self.len.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<(u64, Arc<KqueueInstance>)> {
+        let mut out = Vec::with_capacity(self.len());
+        for shard in &self.shards {
+            let r = shard.0.read();
+            for (&k, v) in r.iter() {
+                out.push((k, Arc::clone(v)));
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn lock(&self) -> WorkloopKqueueGuard<'_> {
+        WorkloopKqueueGuard {
+            table: self,
+            single_cache: OnceCell::new(),
+            snapshot: OnceCell::new(),
+        }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<WorkloopKqueueGuard<'_>> {
+        Some(self.lock())
+    }
+}
+
+impl Default for WorkloopKqueueTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Lightweight zero-lock guard delegating single-key operations to the target shard
+/// while keeping full source compatibility with existing `BTreeMap` callers.
+pub struct WorkloopKqueueGuard<'a> {
+    table: &'a WorkloopKqueueTable,
+    single_cache: OnceCell<(u64, Option<Arc<KqueueInstance>>)>,
+    snapshot: OnceCell<Vec<(u64, Arc<KqueueInstance>)>>,
+}
+
+pub struct WorkloopKqueueEntry<'a> {
+    table: &'a WorkloopKqueueTable,
+    wl_id: u64,
+}
+
+impl<'a> WorkloopKqueueEntry<'a> {
+    #[inline]
+    pub fn or_insert_with<F: FnOnce() -> Arc<KqueueInstance>>(
+        self,
+        default: F,
+    ) -> Arc<KqueueInstance> {
+        self.table.get_or_insert_with(self.wl_id, default)
+    }
+}
+
+impl<'a> WorkloopKqueueGuard<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.table.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.table.is_empty()
+    }
+
+    #[inline]
+    pub fn contains_key(&self, wl_id: &u64) -> bool {
+        self.table.contains_key(wl_id)
+    }
+
+    #[inline]
+    pub fn get(&self, wl_id: &u64) -> Option<&Arc<KqueueInstance>> {
+        let entry = self
+            .single_cache
+            .get_or_init(|| (*wl_id, self.table.get_workloop(*wl_id)));
+        if entry.0 == *wl_id {
+            entry.1.as_ref()
+        } else {
+            let snap = self.snapshot.get_or_init(|| self.table.snapshot());
+            snap.iter().find(|(k, _)| k == wl_id).map(|(_, v)| v)
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, wl_id: u64, kq: Arc<KqueueInstance>) -> Option<Arc<KqueueInstance>> {
+        self.single_cache = OnceCell::new();
+        self.snapshot = OnceCell::new();
+        self.table.insert(wl_id, kq)
+    }
+
+    #[inline]
+    pub fn remove(&mut self, wl_id: &u64) -> Option<Arc<KqueueInstance>> {
+        self.single_cache = OnceCell::new();
+        self.snapshot = OnceCell::new();
+        self.table.remove(wl_id)
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.single_cache = OnceCell::new();
+        self.snapshot = OnceCell::new();
+        self.table.clear();
+    }
+
+    #[inline]
+    pub fn entry(&mut self, wl_id: u64) -> WorkloopKqueueEntry<'_> {
+        self.single_cache = OnceCell::new();
+        self.snapshot = OnceCell::new();
+        WorkloopKqueueEntry {
+            table: self.table,
+            wl_id,
+        }
+    }
+
+    #[inline]
+    pub fn iter(
+        &self,
+    ) -> core::iter::Map<
+        core::slice::Iter<'_, (u64, Arc<KqueueInstance>)>,
+        fn(&(u64, Arc<KqueueInstance>)) -> (&u64, &Arc<KqueueInstance>),
+    > {
+        let snap = self.snapshot.get_or_init(|| self.table.snapshot());
+        snap.iter().map(|entry| (&entry.0, &entry.1))
+    }
+
+    #[inline]
+    pub fn values(
+        &self,
+    ) -> core::iter::Map<
+        core::slice::Iter<'_, (u64, Arc<KqueueInstance>)>,
+        fn(&(u64, Arc<KqueueInstance>)) -> &Arc<KqueueInstance>,
+    > {
+        let snap = self.snapshot.get_or_init(|| self.table.snapshot());
+        snap.iter().map(|entry| &entry.1)
+    }
+}
+
 pub struct BsdProcess {
     pub pid: u32,
     pub ppid: u32,
@@ -140,7 +390,8 @@ pub struct BsdProcess {
     pub task_self_port: PortName,
     pub thread_self_port: PortName,
     pub workq_kqueue: IrqSpinLock<Arc<KqueueInstance>>,
-    pub workloop_kqueues: IrqSpinLock<BTreeMap<u64, Arc<KqueueInstance>>>,
+    pub workloop_kqueues: WorkloopKqueueTable,
+    pub cached_clutch_role: AtomicU8,
     pub wq_clean_pid_gen: AtomicU64,
     pub wq_clean_anon_gen: AtomicU64,
     pub wq_clean_fd_gen: AtomicU64,
@@ -255,7 +506,8 @@ impl BsdProcess {
             task_self_port,
             thread_self_port,
             workq_kqueue: IrqSpinLock::new(init_wkq),
-            workloop_kqueues: IrqSpinLock::new(BTreeMap::new()),
+            workloop_kqueues: WorkloopKqueueTable::new(),
+            cached_clutch_role: AtomicU8::new(CLUTCH_ROLE_DIRTY),
             wq_clean_pid_gen: AtomicU64::new(0),
             wq_clean_anon_gen: AtomicU64::new(0),
             wq_clean_fd_gen: AtomicU64::new(u64::MAX),
@@ -275,6 +527,12 @@ impl BsdProcess {
             sandbox: IrqSpinLock::new(crate::sandbox::SandboxProcessState::default()),
             exit_phase: AtomicU8::new(0),
         })
+    }
+
+    #[inline]
+    pub fn invalidate_cached_clutch_role(&self) {
+        self.cached_clutch_role
+            .store(CLUTCH_ROLE_DIRTY, Ordering::Release);
     }
 
     #[inline]

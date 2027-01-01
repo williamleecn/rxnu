@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE;
 use rxnu_hal::mm::{alloc_frame, PhysFrame, KERNEL_PMAP, PAGE_SIZE};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{IpcPort, KernReturn};
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -118,7 +118,7 @@ impl PmRootState {
 }
 
 struct PmRootCore {
-    self_entry: IrqSpinLock<Weak<RegistryEntry>>,
+    self_entry: IrqRwLock<Weak<RegistryEntry>>,
     sleep_type: AtomicU32,
     assertion_levels: AtomicU32,
     display_power_on: AtomicU32,
@@ -127,7 +127,7 @@ struct PmRootCore {
     activity_tickles: AtomicU64,
     last_power_change_ref: AtomicU64,
     open_clients: AtomicU64,
-    state: IrqSpinLock<PmRootState>,
+    state: IrqRwLock<PmRootState>,
 }
 
 /// Singleton Darwin `IOPMrootDomain` service backing `IORegisterForSystemPower`,
@@ -140,7 +140,7 @@ impl IoPmRootDomainService {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             core: Arc::new(PmRootCore {
-                self_entry: IrqSpinLock::new(Weak::new()),
+                self_entry: IrqRwLock::new(Weak::new()),
                 sleep_type: AtomicU32::new(K_IOPM_SLEEP_TYPE_NORMAL_SLEEP),
                 assertion_levels: AtomicU32::new(0),
                 display_power_on: AtomicU32::new(1),
@@ -149,17 +149,17 @@ impl IoPmRootDomainService {
                 activity_tickles: AtomicU64::new(0),
                 last_power_change_ref: AtomicU64::new(0),
                 open_clients: AtomicU64::new(0),
-                state: IrqSpinLock::new(PmRootState::new()),
+                state: IrqRwLock::new(PmRootState::new()),
             }),
         })
     }
 
     pub fn bind_entry(&self, entry: &Arc<RegistryEntry>) {
-        *self.core.self_entry.lock() = Arc::downgrade(entry);
+        *self.core.self_entry.write() = Arc::downgrade(entry);
     }
 
     pub fn service_entry(&self) -> Option<Arc<RegistryEntry>> {
-        self.core.self_entry.lock().upgrade()
+        self.core.self_entry.read().upgrade()
     }
 
     #[inline]
@@ -179,12 +179,12 @@ impl IoPmRootDomainService {
 
     /// Prunes dead (`!port.is_active()`) notification ports and returns how many were reclaimed.
     pub fn prune_inactive_notify_ports(&self) -> usize {
-        self.core.state.lock().prune_inactive_notify_ports()
+        self.core.state.write().prune_inactive_notify_ports()
     }
 
     /// Prunes inactive notification ports and returns the active notification port count.
     pub fn notify_port_count(&self) -> usize {
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.prune_inactive_notify_ports();
         st.notify_ports.len()
     }
@@ -222,14 +222,14 @@ impl ServiceInstance for IoPmRootDomainService {
                 ("DevicePowerState".to_string(), OsValue::u32(4)),
             ]),
         );
-        for (k, v) in self.core.state.lock().custom_props.iter() {
+        for (k, v) in self.core.state.read().custom_props.iter() {
             out.insert(k, v.clone());
         }
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
         let OsValue::Dict(entries) = props else { return Err(KernReturn::IoBadArgument); };
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         for (k, v) in entries {
             st.custom_props.insert(k.clone(), v.clone());
         }
@@ -244,7 +244,7 @@ impl ServiceInstance for IoPmRootDomainService {
         connect_type: u32,
         _init_props: Option<&OsValue>,
     ) -> Result<Arc<dyn UserClient>, KernReturn> {
-        self.core.state.lock().prune_inactive_notify_ports();
+        self.core.state.write().prune_inactive_notify_ports();
         self.core.open_clients.fetch_add(1, Ordering::AcqRel);
         Ok(Arc::new(IoPmRootDomainUserClient {
             core: Arc::clone(&self.core),
@@ -274,20 +274,20 @@ impl IoPmRootDomainUserClient {
 impl UserClient for IoPmRootDomainUserClient {
     fn client_class_name(&self) -> &'static str { "RootDomainUserClient" }
     fn method_table(&self) -> &'static [MethodSpec] { &IOPM_ROOT_DOMAIN_METHODS }
-    fn service_entry(&self) -> Option<Arc<RegistryEntry>> { self.core.self_entry.lock().upgrade() }
+    fn service_entry(&self) -> Option<Arc<RegistryEntry>> { self.core.self_entry.read().upgrade() }
 
     fn call_sync(&self, selector: u32, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
         match selector {
             K_PM_SET_AGGRESSIVENESS => {
                 let factor = args.scalars_in.first().copied().unwrap_or(0);
                 let level = args.scalars_in.get(1).copied().unwrap_or(0);
-                self.core.state.lock().aggressiveness.insert(factor, level);
+                self.core.state.write().aggressiveness.insert(factor, level);
                 args.scalars_out.push(0);
                 Ok(())
             }
             K_PM_GET_AGGRESSIVENESS => {
                 let factor = args.scalars_in.first().copied().unwrap_or(0);
-                let val = self.core.state.lock().aggressiveness.get(&factor).copied().unwrap_or(0);
+                let val = self.core.state.read().aggressiveness.get(&factor).copied().unwrap_or(0);
                 args.scalars_out.push(val);
                 Ok(())
             }
@@ -337,7 +337,7 @@ impl UserClient for IoPmRootDomainUserClient {
     }
 
     fn client_memory_for_type(&self, _memory_type: u32, _flags: u32) -> Result<SharedMemGrant, KernReturn> {
-        let pa = self.core.state.lock().ensure_shmem_pa();
+        let pa = self.core.state.write().ensure_shmem_pa();
         Ok(SharedMemGrant::new(vec![pa], true))
     }
 
@@ -346,7 +346,7 @@ impl UserClient for IoPmRootDomainUserClient {
     }
 
     fn register_notification_port_arc(&self, notify_type: u32, port: Arc<IpcPort>, refcon: u64) -> Result<(), KernReturn> {
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.prune_inactive_notify_ports();
         if port.is_active() {
             st.notify_ports.push((notify_type, port, refcon));
@@ -356,7 +356,7 @@ impl UserClient for IoPmRootDomainUserClient {
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
         let OsValue::Dict(entries) = props else { return Err(KernReturn::IoBadArgument); };
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         for (k, v) in entries {
             st.custom_props.insert(k.clone(), v.clone());
         }
@@ -373,6 +373,6 @@ impl UserClient for IoPmRootDomainUserClient {
                 }
             }
         }
-        self.core.state.lock().prune_inactive_notify_ports();
+        self.core.state.write().prune_inactive_notify_ports();
     }
 }

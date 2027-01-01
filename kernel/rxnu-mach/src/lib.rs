@@ -25,8 +25,198 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqSpinGuard, IrqSpinLock};
+
+/// Lock-free notification presence bitmask flags returned by [`IpcPort::notify_mask`].
+pub const NOTIFY_HAS_NO_SENDERS: u8 = 1 << 0;
+pub const NOTIFY_HAS_DEAD_NAME: u8 = 1 << 1;
+pub const NOTIFY_HAS_SEND_POSSIBLE: u8 = 1 << 2;
+pub const NOTIFY_HAS_PORT_DESTROYED: u8 = 1 << 3;
+
+/// `IrqSpinLock<VecDeque<kmsg::QueuedKmsg>>` paired with a `Drop`-synced `AtomicUsize` count.
+/// Any mutation performed through [`SyncedMsgQueue::lock`] (including direct sibling-module
+/// `push_front`/`push_back`/`pop_front`/`clear`/`mem::take`) automatically updates `count`
+/// with `Ordering::Release` before the spinlock is released, so lock-free queue-depth reads
+/// can never drift.
+pub(crate) struct SyncedMsgQueue {
+    inner: IrqSpinLock<VecDeque<kmsg::QueuedKmsg>>,
+    count: AtomicUsize,
+}
+
+impl SyncedMsgQueue {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: IrqSpinLock::new(VecDeque::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len_acquire(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty_acquire(&self) -> bool {
+        self.count.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> SyncedMsgQueueGuard<'_> {
+        SyncedMsgQueueGuard {
+            guard: self.inner.lock(),
+            count: &self.count,
+        }
+    }
+}
+
+pub(crate) struct SyncedMsgQueueGuard<'a> {
+    guard: IrqSpinGuard<'a, VecDeque<kmsg::QueuedKmsg>>,
+    count: &'a AtomicUsize,
+}
+
+impl Deref for SyncedMsgQueueGuard<'_> {
+    type Target = VecDeque<kmsg::QueuedKmsg>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SyncedMsgQueueGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedMsgQueueGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.count.store(self.guard.len(), Ordering::Release);
+    }
+}
+
+/// `IrqSpinLock<Option<T>>` with a `Drop`-synced `AtomicBool` presence flag for lock-free
+/// notification checks (`0` spinlock acquisitions when no notification port is armed).
+pub(crate) struct TrackedNotifyOption<T> {
+    inner: IrqSpinLock<Option<T>>,
+    present: AtomicBool,
+}
+
+impl<T> TrackedNotifyOption<T> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: IrqSpinLock::new(None),
+            present: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_some_fast(&self) -> bool {
+        self.present.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> TrackedNotifyOptionGuard<'_, T> {
+        TrackedNotifyOptionGuard {
+            guard: self.inner.lock(),
+            present: &self.present,
+        }
+    }
+}
+
+pub(crate) struct TrackedNotifyOptionGuard<'a, T> {
+    guard: IrqSpinGuard<'a, Option<T>>,
+    present: &'a AtomicBool,
+}
+
+impl<T> Deref for TrackedNotifyOptionGuard<'_, T> {
+    type Target = Option<T>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for TrackedNotifyOptionGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for TrackedNotifyOptionGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.present.store(self.guard.is_some(), Ordering::Release);
+    }
+}
+
+/// `IrqSpinLock<Vec<T>>` with a `Drop`-synced `AtomicBool` non-empty flag for lock-free
+/// watcher checks (`0` spinlock acquisitions when no watchers are registered).
+pub(crate) struct TrackedNotifyVec<T> {
+    inner: IrqSpinLock<Vec<T>>,
+    present: AtomicBool,
+}
+
+impl<T> TrackedNotifyVec<T> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: IrqSpinLock::new(Vec::new()),
+            present: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_non_empty_fast(&self) -> bool {
+        self.present.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> TrackedNotifyVecGuard<'_, T> {
+        TrackedNotifyVecGuard {
+            guard: self.inner.lock(),
+            present: &self.present,
+        }
+    }
+}
+
+pub(crate) struct TrackedNotifyVecGuard<'a, T> {
+    guard: IrqSpinGuard<'a, Vec<T>>,
+    present: &'a AtomicBool,
+}
+
+impl<T> Deref for TrackedNotifyVecGuard<'_, T> {
+    type Target = Vec<T>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for TrackedNotifyVecGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for TrackedNotifyVecGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.present
+            .store(!self.guard.is_empty(), Ordering::Release);
+    }
+}
 
 static NEXT_PORT_KUID: AtomicU64 = AtomicU64::new(1);
 
@@ -73,11 +263,11 @@ pub struct IpcPort {
     pub(crate) context: AtomicU64,
     pub(crate) kobject: KernelObject,
     pub(crate) msg_count: AtomicUsize,
-    pub(crate) mqueue: IrqSpinLock<VecDeque<kmsg::QueuedKmsg>>,
-    pub(crate) no_senders_notify: IrqSpinLock<Option<(Arc<IpcPort>, u32)>>,
-    pub(crate) dead_name_watchers: IrqSpinLock<Vec<(u32, Arc<IpcPort>, PortName)>>,
-    pub(crate) send_possible_watchers: IrqSpinLock<Vec<(u32, Arc<IpcPort>, PortName)>>,
-    pub(crate) port_destroyed_notify: IrqSpinLock<Option<Arc<IpcPort>>>,
+    pub(crate) mqueue: SyncedMsgQueue,
+    pub(crate) no_senders_notify: TrackedNotifyOption<(Arc<IpcPort>, u32)>,
+    pub(crate) dead_name_watchers: TrackedNotifyVec<(u32, Arc<IpcPort>, PortName)>,
+    pub(crate) send_possible_watchers: TrackedNotifyVec<(u32, Arc<IpcPort>, PortName)>,
+    pub(crate) port_destroyed_notify: TrackedNotifyOption<Arc<IpcPort>>,
     pub(crate) receiver_pid: AtomicU32,
     pub(crate) is_mk_timer: AtomicBool,
     pub(crate) mk_timer_deadline_ns: AtomicU64,
@@ -97,11 +287,11 @@ impl IpcPort {
             context: AtomicU64::new(0),
             kobject,
             msg_count: AtomicUsize::new(0),
-            mqueue: IrqSpinLock::new(VecDeque::new()),
-            no_senders_notify: IrqSpinLock::new(None),
-            dead_name_watchers: IrqSpinLock::new(Vec::new()),
-            send_possible_watchers: IrqSpinLock::new(Vec::new()),
-            port_destroyed_notify: IrqSpinLock::new(None),
+            mqueue: SyncedMsgQueue::new(),
+            no_senders_notify: TrackedNotifyOption::new(),
+            dead_name_watchers: TrackedNotifyVec::new(),
+            send_possible_watchers: TrackedNotifyVec::new(),
+            port_destroyed_notify: TrackedNotifyOption::new(),
             receiver_pid: AtomicU32::new(0),
             is_mk_timer: AtomicBool::new(false),
             mk_timer_deadline_ns: AtomicU64::new(0),
@@ -165,6 +355,9 @@ impl IpcPort {
 
     pub fn dequeue_kmsg(&self) -> Option<kmsg::QueuedKmsg> {
         self.pump_mk_timer_if_due();
+        if self.mqueue.is_empty_acquire() {
+            return None;
+        }
         let out = {
             let mut mq = self.mqueue.lock();
             let item = mq.pop_front();
@@ -186,6 +379,9 @@ impl IpcPort {
     /// message when `req_seqno == 0`), returning `(seqno, rounded_wire_msg_len, msgh_id, sender_audit)`.
     pub fn peek_message(&self, req_seqno: u32) -> Option<(u32, u32, i32, AuditToken)> {
         self.pump_mk_timer_if_due();
+        if self.mqueue.is_empty_acquire() {
+            return None;
+        }
         let mq = self.mqueue.lock();
         let base_seqno = self.seqno.load(Ordering::Acquire);
         let (seqno, msgoff) = if req_seqno == 0 {
@@ -271,12 +467,47 @@ impl IpcPort {
 
     #[inline]
     pub fn has_port_destroyed_notify(&self) -> bool {
-        self.port_destroyed_notify.lock().is_some()
+        self.port_destroyed_notify.is_some_fast()
     }
 
     #[inline]
     pub fn has_no_senders_notify(&self) -> bool {
-        self.no_senders_notify.lock().is_some()
+        self.no_senders_notify.is_some_fast()
+    }
+
+    #[inline]
+    pub fn has_dead_name_watchers(&self) -> bool {
+        self.dead_name_watchers.is_non_empty_fast()
+    }
+
+    #[inline]
+    pub fn has_send_possible_watchers(&self) -> bool {
+        self.send_possible_watchers.is_non_empty_fast()
+    }
+
+    /// Returns the lock-free `NOTIFY_HAS_*` presence bitmask for all registered notifications
+    /// and watchers on this port (`0` spinlock acquisitions).
+    #[inline]
+    pub fn notify_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        if self.no_senders_notify.is_some_fast() {
+            mask |= NOTIFY_HAS_NO_SENDERS;
+        }
+        if self.dead_name_watchers.is_non_empty_fast() {
+            mask |= NOTIFY_HAS_DEAD_NAME;
+        }
+        if self.send_possible_watchers.is_non_empty_fast() {
+            mask |= NOTIFY_HAS_SEND_POSSIBLE;
+        }
+        if self.port_destroyed_notify.is_some_fast() {
+            mask |= NOTIFY_HAS_PORT_DESTROYED;
+        }
+        mask
+    }
+
+    #[inline]
+    pub fn has_any_notify(&self) -> bool {
+        self.notify_mask() != 0
     }
 
     #[inline]
@@ -308,10 +539,22 @@ impl IpcPort {
         }
     }
 
+    /// Reads the exact `Drop`-synced queued message count completely lock-free without pumping
+    /// lazy `mk_timer` expirations.
+    #[inline]
+    pub fn queued_msg_count(&self) -> usize {
+        self.mqueue.len_acquire()
+    }
+
     #[inline]
     pub fn pending_messages(&self) -> usize {
         self.pump_mk_timer_if_due();
-        self.msg_count.load(Ordering::Acquire)
+        self.mqueue.len_acquire()
+    }
+
+    #[inline]
+    pub fn has_pending_messages(&self) -> bool {
+        self.pending_messages() > 0
     }
 
     pub(crate) fn inc_senders(&self) {
@@ -323,7 +566,9 @@ impl IpcPort {
         let prev = self.send_right_holders.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             self.kobject.notify_no_senders();
-            self.fire_no_senders_if_registered();
+            if self.has_no_senders_notify() {
+                self.fire_no_senders_if_registered();
+            }
         }
     }
 }

@@ -145,7 +145,12 @@ impl RamFs {
                 out.truncate(take);
                 Some(Ok((out, take as i64)))
             }
-            PROC_PIDLISTDYNKQUEUES => Some(Ok((Vec::new(), 0))),
+            PROC_PIDT_SHORTBSDINFO => {
+                Some(Ok(wq_fdext_p65::query_proc_bsdshortinfo(pid, meta, buffersize)))
+            }
+            PROC_PIDLISTDYNKQUEUES => {
+                Some(Ok(wq_fdext_p65::query_proc_listdynkqueues(self, pid, meta, buffersize)))
+            }
             PROC_PIDIPCTABLEINFO | PROC_PIDDYLDINFO => {
                 self.query_proc_ipc_or_dyld_info(meta, flavor, buffersize)
             }
@@ -346,6 +351,17 @@ impl RamFs {
         if callnum == PROC_INFO_CALL_SETCONTROL {
             return self.handle_proc_setcontrol(proc, raw_pid, flavor, arg, buf_va, raw_bufsize);
         }
+        if callnum == PROC_INFO_CALL_PIDDYNKQUEUEINFO {
+            if buf_va == 0 && frame.arg5_r9 != 0 { return Err(Errno::Efault); }
+            let pid = if raw_pid == 0 { proc.pid } else if raw_pid > 0 { raw_pid as u32 } else { return Err(Errno::Einval); };
+            let meta_snap = self.proc_signals.lock().get(&pid).ok_or(Errno::Esrch)?.clone_snapshot();
+            let bufsize = if buf_va == 0 { 0 } else { raw_bufsize.min(131072) };
+            let (bytes, ret) = wq_fdext_p65::query_proc_dynkqueueinfo(self, pid, &meta_snap, arg, flavor, bufsize)?;
+            if buf_va != 0 && !bytes.is_empty() {
+                proc.task.vm.lock().write_user_bytes(buf_va, &bytes).map_err(Errno::from_kern_return)?;
+            }
+            return Ok(ret);
+        }
         if let Some(res) = self.try_handle_proc_coal_fghw_udata(proc, callnum, raw_pid, flavor, arg, buf_va, raw_bufsize, frame.arg5_r9) {
             return res;
         }
@@ -358,7 +374,7 @@ impl RamFs {
             PROC_PIDIPCTABLEINFO | PROC_PIDUNIQIDENTIFIERINFO | PROC_PIDT_BSDINFOWITHUNIQID | PROC_PIDARCHINFO
                 | PROC_PIDCOALITIONINFO | PROC_PIDNOTEEXIT | PROC_PIDORIGINATORINFO | PROC_PIDLISTUPTRS
                 | PROC_PIDLISTDYNKQUEUES | PROC_PIDDYLDINFO | PROC_PIDPLATFORMINFO | PROC_PIDWORKQUEUEINFO
-                | PROC_PIDLISTTHREADS | PROC_PIDLISTTHREADIDS | PROC_PIDTHREADINFO
+                | PROC_PIDT_SHORTBSDINFO | PROC_PIDLISTTHREADS | PROC_PIDLISTTHREADIDS | PROC_PIDTHREADINFO
                 | PROC_PIDTHREADID64INFO | PROC_PIDTHREADPATHINFO | PROC_PIDTHREADSCHEDINFO | PROC_PIDTHREADCOUNTS
                 | PROC_PIDEXITREASONINFO | PROC_PIDEXITREASONBASICINFO | PROC_PID_RUSAGE
         ) || (flavor == PROC_PIDLISTFILEPORTS && arg != 0);

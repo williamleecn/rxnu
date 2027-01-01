@@ -197,6 +197,11 @@ unsafe impl<T: Send> Sync for IrqSpinLock<T> {}
 unsafe impl<T: Send> Send for IrqSpinLock<T> {}
 
 impl<T> IrqSpinLock<T> {
+    #[inline]
+    pub fn into_inner(self) -> T {
+        self.data.into_inner()
+    }
+
     pub const fn new(val: T) -> Self {
         Self {
             now_serving: AtomicU32::new(0),

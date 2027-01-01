@@ -90,7 +90,8 @@ impl BsdProcess {
         let new_wkq = KqueueInstance::new();
         self.vfs.register_kqueue_watcher_for_pid(self.pid, &new_wkq);
         *self.workq_kqueue.lock() = new_wkq;
-        self.workloop_kqueues.lock().clear();
+        self.workloop_kqueues.clear();
+        self.invalidate_cached_clutch_role();
         self.workq_fast_active.store(false, Ordering::Release);
         {
             let mut fq = self.workq_fast.lock();
@@ -201,6 +202,7 @@ impl BsdProcess {
 
         *self.comm.lock() = String::from(argv.first().copied().unwrap_or(exec_path));
         *self.exec_path.lock() = resolved_exec.clone();
+        self.invalidate_cached_clutch_role();
         if crate::sched::boot_audit::is_enabled() {
             crate::sched::boot_audit::record_exec(
                 self.pid,
