@@ -13,9 +13,10 @@ pub use crate::posix_aio_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -29,9 +30,75 @@ pub struct AioCompletionRecord {
     pub canceled: bool,
 }
 
+struct SyncedAioCompletionsWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, BTreeMap<(u32, u64), AioCompletionRecord>>,
+    active_count: &'a AtomicUsize,
+}
+
+impl Deref for SyncedAioCompletionsWriteGuard<'_> {
+    type Target = BTreeMap<(u32, u64), AioCompletionRecord>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SyncedAioCompletionsWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedAioCompletionsWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Store the exact post-mutation count strictly before `IrqRwWriteGuard` releases the lock.
+        self.active_count.store(self.guard.len(), Ordering::Release);
+    }
+}
+
+struct SyncedAioCompletions {
+    inner: IrqRwLock<BTreeMap<(u32, u64), AioCompletionRecord>>,
+    active_count: AtomicUsize,
+}
+
+impl SyncedAioCompletions {
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(BTreeMap::new()),
+            active_count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn has_active(&self) -> bool {
+        self.active_count.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    fn active_len(&self) -> usize {
+        self.active_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<(u32, u64), AioCompletionRecord>> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> SyncedAioCompletionsWriteGuard<'_> {
+        SyncedAioCompletionsWriteGuard {
+            guard: self.inner.write(),
+            active_count: &self.active_count,
+        }
+    }
+}
+
 /// Kernel-wide POSIX Asynchronous I/O Engine (`#313..#320`, `#421`) keyed by `(pid, aiocbp_va)`.
 pub struct PosixAioSubsystem {
-    completions: IrqSpinLock<BTreeMap<(u32, u64), AioCompletionRecord>>,
+    completions: SyncedAioCompletions,
     aio_reads: AtomicU64,
     aio_writes: AtomicU64,
     aio_fsyncs: AtomicU64,
@@ -51,7 +118,7 @@ impl PosixAioSubsystem {
     /// Creates an empty const-initialized `PosixAioSubsystem` with zeroed AIO telemetry counters.
     pub const fn new() -> Self {
         Self {
-            completions: IrqSpinLock::new(BTreeMap::new()),
+            completions: SyncedAioCompletions::new(),
             aio_reads: AtomicU64::new(0),
             aio_writes: AtomicU64::new(0),
             aio_fsyncs: AtomicU64::new(0),
@@ -81,7 +148,7 @@ impl PosixAioSubsystem {
 
     #[inline]
     pub fn active_slots_count(&self) -> usize {
-        self.completions.lock().len()
+        self.completions.active_len()
     }
 
     #[inline]
@@ -121,21 +188,33 @@ impl PosixAioSubsystem {
 
     /// Reclaims unconsumed AIO completion slots belonging to `pid` on process teardown or `execve`.
     pub fn remove_pid(&self, pid: u32) {
+        if !self.completions.has_active() {
+            return;
+        }
+        let has_pid = self
+            .completions
+            .read()
+            .range((pid, 0)..=(pid, u64::MAX))
+            .next()
+            .is_some();
+        if !has_pid {
+            return;
+        }
         self.completions
-            .lock()
+            .write()
             .retain(|&(entry_pid, _), _| entry_pid != pid);
     }
 
     /// Counts active unconsumed completion records for `pid` matching `fd` (and `aiocbp_va` if non-zero).
     pub fn completed_count_for_fd(&self, pid: u32, fd: i32, aiocbp_va: u64) -> usize {
+        if !self.completions.has_active() {
+            return 0;
+        }
         self.completions
-            .lock()
-            .iter()
+            .read()
+            .range((pid, 0)..=(pid, u64::MAX))
             .filter(|(key, rec)| {
-                key.0 == pid
-                    && !rec.canceled
-                    && rec.fd == fd
-                    && (aiocbp_va == 0 || key.1 == aiocbp_va)
+                !rec.canceled && rec.fd == fd && (aiocbp_va == 0 || key.1 == aiocbp_va)
             })
             .count()
     }
@@ -188,7 +267,7 @@ impl PosixAioSubsystem {
                         .write_user_bytes(cb.aio_buf, &buf[..n])
                         .map_err(Errno::from_kern_return)?;
                 }
-                self.completions.lock().insert(
+                self.completions.write().insert(
                     (proc.pid, aiocbp_va),
                     AioCompletionRecord {
                         fd: cb.aio_fildes,
@@ -204,7 +283,7 @@ impl PosixAioSubsystem {
             }
             Err(Errno::Ebadf) => Err(Errno::Ebadf),
             Err(err) => {
-                self.completions.lock().insert(
+                self.completions.write().insert(
                     (proc.pid, aiocbp_va),
                     AioCompletionRecord {
                         fd: cb.aio_fildes,
@@ -242,7 +321,7 @@ impl PosixAioSubsystem {
             .pwrite(cb.aio_fildes, &buf, cb.aio_offset as usize)
         {
             Ok(n) => {
-                self.completions.lock().insert(
+                self.completions.write().insert(
                     (proc.pid, aiocbp_va),
                     AioCompletionRecord {
                         fd: cb.aio_fildes,
@@ -258,7 +337,7 @@ impl PosixAioSubsystem {
             }
             Err(Errno::Ebadf) => Err(Errno::Ebadf),
             Err(err) => {
-                self.completions.lock().insert(
+                self.completions.write().insert(
                     (proc.pid, aiocbp_va),
                     AioCompletionRecord {
                         fd: cb.aio_fildes,

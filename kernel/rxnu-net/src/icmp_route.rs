@@ -175,7 +175,7 @@ impl NetStack {
 
     pub fn is_icmp_socket(&self, sid: u32) -> bool {
         self.inner
-            .lock()
+            .read()
             .sockets
             .get(&sid)
             .map(|s| s.proto_kind == SocketProtoKind::Icmp)
@@ -183,7 +183,7 @@ impl NetStack {
     }
 
     pub fn interface_snapshot(&self) -> NetIfSnapshot {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let ip = g.local_ip;
         NetIfSnapshot {
             local_mac: g.local_mac,

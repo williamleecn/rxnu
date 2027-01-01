@@ -50,7 +50,7 @@ impl PosixAioSubsystem {
             return Err(Errno::Ebadf);
         }
         let _ = proc.fds.lock().get_fd_flags(cb.aio_fildes)?;
-        self.completions.lock().insert(
+        self.completions.write().insert(
             (proc.pid, aiocbp_va),
             AioCompletionRecord {
                 fd: cb.aio_fildes,
@@ -69,7 +69,10 @@ impl PosixAioSubsystem {
         if aiocbp_va == 0 {
             return Err(Errno::Einval);
         }
-        let guard = self.completions.lock();
+        if !self.completions.has_active() {
+            return Err(Errno::Einval);
+        }
+        let guard = self.completions.read();
         let rec = guard.get(&(proc.pid, aiocbp_va)).ok_or(Errno::Einval)?;
         Ok(rec.error_code as i64)
     }
@@ -80,9 +83,15 @@ impl PosixAioSubsystem {
         if aiocbp_va == 0 {
             return Err(Errno::Einval);
         }
+        if !self.completions.has_active() {
+            return Err(Errno::Einval);
+        }
+        if !self.completions.read().contains_key(&(proc.pid, aiocbp_va)) {
+            return Err(Errno::Einval);
+        }
         let rec = self
             .completions
-            .lock()
+            .write()
             .remove(&(proc.pid, aiocbp_va))
             .ok_or(Errno::Einval)?;
         Ok(rec.result_bytes)
@@ -119,7 +128,10 @@ impl PosixAioSubsystem {
             .lock()
             .read_user_bytes(list_va, count * AIO_PTR64_WIRE_LEN)
             .map_err(Errno::from_kern_return)?;
-        let guard = self.completions.lock();
+        if !self.completions.has_active() {
+            return Err(Errno::Eagain);
+        }
+        let guard = self.completions.read();
         let mut any_tracked = false;
         for chunk in raw_ptrs.chunks_exact(AIO_PTR64_WIRE_LEN) {
             let ptr = u64::from_le_bytes([
@@ -226,7 +238,7 @@ impl PosixAioSubsystem {
 
     /// Formats `sysctl kern.posix_aio_summary` (`[1, 177]`) telemetry summary string.
     pub fn telemetry_summary(&self) -> String {
-        let active = self.completions.lock().len();
+        let active = self.completions.active_len();
         format!(
             "active_slots={} reads={} writes={} fsyncs={} lio_batches={} suspends={} cancels={} bytes={}",
             active,

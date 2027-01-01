@@ -129,7 +129,7 @@ impl NetStack {
             return Ok(Some(self.take_socket_error(sid)?.to_le_bytes().to_vec()));
         }
         let exact_nread = self.readable_bytes(sid);
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let s = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
         if !is_supported_sockopt(level, optname) {
             return Ok(None);
@@ -193,7 +193,7 @@ impl NetStack {
 
     /// Finds a bound `AF_UNIX` socket (`TcpState::Listen` or `SOCK_DGRAM`) by canonical VFS path.
     pub fn resolve_unix_socket_by_path(&self, abs_path: &str) -> Option<(u32, u16)> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let mut fallback = None;
         for (&cand_id, s) in &g.sockets {
             if s.unix_path == abs_path {
@@ -253,7 +253,7 @@ impl NetStack {
     /// Returns the connected peer's credentials (`Some(cred)`) or `None` if unconnected.
     pub fn get_socket_peer_cred(&self, sid: SocketId) -> Option<crate::SocketPeerCred> {
         let peer_opt = self.connected_peer_socket_id(sid);
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let sock = g.sockets.get(&sid)?;
         if let Some(pc) = sock.peer_cred {
             return Some(pc);
@@ -273,7 +273,7 @@ impl NetStack {
         dst_override: Option<SockAddrIn>,
     ) -> Option<u32> {
         if let Some(dst) = dst_override {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             let sender_dom = g.sockets.get(&sid).map(|s| s.domain);
             for pass_exact in [true, false] {
                 for (&other_id, other) in &g.sockets {

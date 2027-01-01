@@ -5,15 +5,19 @@
 //! `DmaPage` (`DmaCoherent<[u8; 4096]>`) & Synthetic PFN Page Pool (`MAX_BALLOON_PAGES = 16_384`),
 //! Darwin Jetsam `#534 memorystatus_available_memory` Pressure Bridge (`VBALLOON_IOC_JETSAM_RELIEF`),
 //! and Lock-Free `SeqLock` Telemetry (`sysctl [1, 165]`).
+//!
+//! Wave 11 Track 5: upgraded all `IrqSpinLock` instances to `IrqRwLock` with `Drop`-synced
+//! atomic fast-path counters (`inflated_pages_atomic`, `pending_events`, hook `present` flags).
 
 #[path = "vballoon_p64.rs"]
 mod vballoon_p64;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::io::DmaCoherent;
 use rxnu_hal::mm::total_managed_frame_count;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::vballoon_consts::*;
@@ -23,12 +27,57 @@ pub type HwVballoonInflateFn = fn(&[u32]) -> bool;
 pub type HwVballoonDeflateFn = fn(&[u32]) -> bool;
 pub type HwVballoonSetActualFn = fn(u32) -> bool;
 
-static GLOBAL_HW_VBALLOON_INFLATE_HOOK: IrqSpinLock<Option<HwVballoonInflateFn>> =
-    IrqSpinLock::new(None);
-static GLOBAL_HW_VBALLOON_DEFLATE_HOOK: IrqSpinLock<Option<HwVballoonDeflateFn>> =
-    IrqSpinLock::new(None);
-static GLOBAL_HW_VBALLOON_SET_ACTUAL_HOOK: IrqSpinLock<Option<HwVballoonSetActualFn>> =
-    IrqSpinLock::new(None);
+struct SyncedHookSlot<T: Copy> {
+    present: AtomicBool,
+    slot: IrqRwLock<Option<T>>,
+}
+
+struct SyncedHookWriteGuard<'a, T: Copy> {
+    present: &'a AtomicBool,
+    guard: IrqRwWriteGuard<'a, Option<T>>,
+}
+
+impl<T: Copy> Drop for SyncedHookWriteGuard<'_, T> {
+    fn drop(&mut self) {
+        self.present.store(self.guard.is_some(), Ordering::Release);
+    }
+}
+
+impl<T: Copy> SyncedHookSlot<T> {
+    const fn new() -> Self {
+        Self {
+            present: AtomicBool::new(false),
+            slot: IrqRwLock::new(None),
+        }
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        self.present.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn get(&self) -> Option<T> {
+        if !self.present.load(Ordering::Acquire) {
+            return None;
+        }
+        *self.slot.read()
+    }
+
+    #[inline]
+    fn set(&self, val: Option<T>) {
+        let mut g = SyncedHookWriteGuard {
+            present: &self.present,
+            guard: self.slot.write(),
+        };
+        *g.guard = val;
+    }
+}
+
+static GLOBAL_HW_VBALLOON_INFLATE_HOOK: SyncedHookSlot<HwVballoonInflateFn> = SyncedHookSlot::new();
+static GLOBAL_HW_VBALLOON_DEFLATE_HOOK: SyncedHookSlot<HwVballoonDeflateFn> = SyncedHookSlot::new();
+static GLOBAL_HW_VBALLOON_SET_ACTUAL_HOOK: SyncedHookSlot<HwVballoonSetActualFn> =
+    SyncedHookSlot::new();
 
 /// Aggregate active ballooned bytes across subsystems for global `#534` callers without a `RamFs` handle.
 static GLOBAL_INFLATED_BALLOON_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -42,15 +91,15 @@ pub fn register_hw_vballoon_hooks(
     deflate_fn: Option<HwVballoonDeflateFn>,
     set_actual_fn: Option<HwVballoonSetActualFn>,
 ) {
-    *GLOBAL_HW_VBALLOON_INFLATE_HOOK.lock() = inflate_fn;
-    *GLOBAL_HW_VBALLOON_DEFLATE_HOOK.lock() = deflate_fn;
-    *GLOBAL_HW_VBALLOON_SET_ACTUAL_HOOK.lock() = set_actual_fn;
+    GLOBAL_HW_VBALLOON_INFLATE_HOOK.set(inflate_fn);
+    GLOBAL_HW_VBALLOON_DEFLATE_HOOK.set(deflate_fn);
+    GLOBAL_HW_VBALLOON_SET_ACTUAL_HOOK.set(set_actual_fn);
 }
 
 /// Returns `true` when a live PCIe `VirtioBalloonController` inflate bridge hook is registered.
 #[inline]
 pub fn has_hw_vballoon_pci() -> bool {
-    GLOBAL_HW_VBALLOON_INFLATE_HOOK.lock().is_some()
+    GLOBAL_HW_VBALLOON_INFLATE_HOOK.is_some()
 }
 
 /// Global active ballooned bytes across live `VirtioBalloonSubsystem` instances.
@@ -150,9 +199,42 @@ impl Drop for VballoonInner {
     }
 }
 
+struct VballoonWriteGuard<'a> {
+    inflated_pages_atomic: &'a AtomicU64,
+    pending_events: &'a AtomicUsize,
+    guard: IrqRwWriteGuard<'a, VballoonInner>,
+}
+
+impl Deref for VballoonWriteGuard<'_> {
+    type Target = VballoonInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for VballoonWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for VballoonWriteGuard<'_> {
+    fn drop(&mut self) {
+        let pages = self.guard.held_pages.len();
+        self.inflated_pages_atomic
+            .store(pages as u64, Ordering::Release);
+        self.pending_events.store(pages, Ordering::Release);
+    }
+}
+
 pub struct VirtioBalloonSubsystem {
     telemetry_seqlock: SeqLock<VballoonTelemetrySnapshot>,
-    inner: IrqSpinLock<VballoonInner>,
+    inflated_pages_atomic: AtomicU64,
+    pending_events: AtomicUsize,
+    inner: IrqRwLock<VballoonInner>,
 }
 
 impl Default for VirtioBalloonSubsystem {
@@ -166,14 +248,25 @@ impl VirtioBalloonSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(VballoonTelemetrySnapshot::initial()),
-            inner: IrqSpinLock::new(VballoonInner::new()),
+            inflated_pages_atomic: AtomicU64::new(0),
+            pending_events: AtomicUsize::new(0),
+            inner: IrqRwLock::new(VballoonInner::new()),
+        }
+    }
+
+    #[inline]
+    fn write_inner(&self) -> VballoonWriteGuard<'_> {
+        VballoonWriteGuard {
+            inflated_pages_atomic: &self.inflated_pages_atomic,
+            pending_events: &self.pending_events,
+            guard: self.inner.write(),
         }
     }
 
     /// Marks PCIe `VirtioBalloonController` hardware attachment state and refreshes `SeqLock` telemetry.
     pub fn set_hw_attached(&self, attached: bool) {
         let hw_hook = has_hw_vballoon_pci();
-        let mut g = self.inner.lock();
+        let mut g = self.write_inner();
         g.hw_attached = attached;
         let snap = g.sync_snapshot(hw_hook);
         self.telemetry_seqlock.write(snap);
@@ -182,27 +275,33 @@ impl VirtioBalloonSubsystem {
     /// Returns `true` when PCIe `VirtioBalloonController` hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.inner.lock().hw_attached || has_hw_vballoon_pci()
+        self.inner.read().hw_attached || has_hw_vballoon_pci()
     }
 
-    /// Active ballooned memory in bytes (`cur_pages * 4096`) subtracted by `#534 memorystatus_available_memory`.
+    /// Active ballooned memory in bytes (`cur_pages * 4096`), zero-lock atomic fast-path.
     #[inline]
     pub fn current_inflated_bytes(&self) -> u64 {
-        self.telemetry_seqlock.read().balloon_bytes
+        self.inflated_pages_atomic
+            .load(Ordering::Acquire)
+            .saturating_mul(VBALLOON_PAGE_BYTES)
     }
 
-    /// Active ballooned bytes held in synthetic frames (excluding real `DmaPage` frames already counted in `allocated_frame_count()`).
+    /// Active ballooned bytes held in synthetic frames (excluding real `DmaPage` frames).
+    /// Zero-lock fast-path when empty; shared `.read()` otherwise.
     #[inline]
     pub fn current_synthetic_inflated_bytes(&self) -> u64 {
-        let g = self.inner.lock();
+        if self.inflated_pages_atomic.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let g = self.inner.read();
         let synth_pages = g.held_pages.iter().filter(|f| f.is_synthetic()).count() as u64;
         synth_pages.saturating_mul(VBALLOON_PAGE_BYTES)
     }
 
-    /// Current number of inflated 4 KiB pages held inside the VirtIO memory balloon.
+    /// Current number of inflated 4 KiB pages held inside the VirtIO memory balloon (zero-lock).
     #[inline]
     pub fn current_pages(&self) -> u32 {
-        self.telemetry_seqlock.read().cur_pages
+        self.inflated_pages_atomic.load(Ordering::Acquire) as u32
     }
 
     /// High-water mark of inflated 4 KiB pages observed on `/dev/vballoon0`.
@@ -211,30 +310,38 @@ impl VirtioBalloonSubsystem {
         self.telemetry_seqlock.read().peak_pages
     }
 
+    /// Pending reclaimable balloon page events count (zero-lock atomic fast-path).
+    #[inline]
+    pub fn pending_events(&self) -> usize {
+        self.pending_events.load(Ordering::Acquire)
+    }
+
     /// Snapshot of currently held `u32` 4 KiB PFNs inside `/dev/vballoon0`.
+    /// Zero-lock fast-path when empty; shared `.read()` otherwise.
     pub fn held_pfns(&self) -> Vec<u32> {
+        if self.inflated_pages_atomic.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
         self.inner
-            .lock()
+            .read()
             .held_pages
             .iter()
             .map(HeldBalloonFrame::pfn)
             .collect()
     }
 
-    /// Inflates the memory balloon by `count` (`1..=256`) 4 KiB pages up to `MAX_BALLOON_PAGES` (`16_384`),
-    /// allocating real `DmaPage` frames when `hw_online` (with physical RAM initialized) or synthetic PFNs
-    /// otherwise, submitting `u32` PFNs to the PCIe VirtIO-Balloon inflate hook, and updating `SeqLock` telemetry.
+    /// Inflates the memory balloon by `count` (`1..=256`) 4 KiB pages up to `MAX_BALLOON_PAGES` (`16_384`).
     pub fn inflate_pages(&self, count: u32) -> BsdResult<u32> {
         if count == 0 || count > MAX_BALLOON_INFLATE_BATCH {
             return Err(Errno::Einval);
         }
 
-        let inflate_hook = *GLOBAL_HW_VBALLOON_INFLATE_HOOK.lock();
-        let set_actual_hook = *GLOBAL_HW_VBALLOON_SET_ACTUAL_HOOK.lock();
+        let inflate_hook = GLOBAL_HW_VBALLOON_INFLATE_HOOK.get();
+        let set_actual_hook = GLOBAL_HW_VBALLOON_SET_ACTUAL_HOOK.get();
         let hw_hook_present = inflate_hook.is_some();
 
         let (use_real_dma, synth_start) = {
-            let mut g = self.inner.lock();
+            let mut g = self.write_inner();
             let cur = g.held_pages.len() as u32;
             if cur.saturating_add(count) > MAX_BALLOON_PAGES {
                 return Err(Errno::Enomem);
@@ -270,7 +377,7 @@ impl VirtioBalloonSubsystem {
         }
 
         let new_actual = {
-            let mut g = self.inner.lock();
+            let mut g = self.write_inner();
             let cur = g.held_pages.len() as u32;
             if cur.saturating_add(count) > MAX_BALLOON_PAGES {
                 return Err(Errno::Enomem);
@@ -289,12 +396,18 @@ impl VirtioBalloonSubsystem {
     }
 
     fn pop_and_release_pages(&self, max_to_pop: u32, is_jetsam_relief: bool) -> BsdResult<u32> {
-        let deflate_hook = *GLOBAL_HW_VBALLOON_DEFLATE_HOOK.lock();
-        let set_actual_hook = *GLOBAL_HW_VBALLOON_SET_ACTUAL_HOOK.lock();
+        if self.inflated_pages_atomic.load(Ordering::Acquire) == 0
+            && self.pending_events.load(Ordering::Acquire) == 0
+        {
+            return Ok(0);
+        }
+
+        let deflate_hook = GLOBAL_HW_VBALLOON_DEFLATE_HOOK.get();
+        let set_actual_hook = GLOBAL_HW_VBALLOON_SET_ACTUAL_HOOK.get();
         let hw_hook_present = has_hw_vballoon_pci();
 
         let (popped_frames, pfns, new_actual) = {
-            let mut g = self.inner.lock();
+            let mut g = self.write_inner();
             let cur_len = g.held_pages.len();
             let take = if is_jetsam_relief && max_to_pop == 0 {
                 cur_len

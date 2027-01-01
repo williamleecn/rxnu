@@ -5,7 +5,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::kmsg::{copyin_port_right, InFlightPortRight};
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::wire::{
@@ -39,16 +39,23 @@ impl SavedRegsShard {
     }
 }
 
-static DYLD_NOTIFY_KEEPALIVE_RING: IrqSpinLock<(
-    usize,
-    [Option<InFlightPortRight>; DYLD_NOTIFY_RING_CAP],
-)> = IrqSpinLock::new((
-    0,
-    [
-        None, None, None, None, None, None, None, None,
-        None, None, None, None, None, None, None, None,
-    ],
-));
+#[repr(align(64))]
+struct DyldNotifyShard(IrqRwLock<Option<InFlightPortRight>>);
+
+impl DyldNotifyShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(None))
+    }
+}
+
+static DYLD_NOTIFY_CURSOR: AtomicUsize = AtomicUsize::new(0);
+static DYLD_NOTIFY_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DYLD_NOTIFY_KEEPALIVE_SHARDS: [DyldNotifyShard; DYLD_NOTIFY_RING_CAP] = [
+    DyldNotifyShard::new(), DyldNotifyShard::new(), DyldNotifyShard::new(), DyldNotifyShard::new(),
+    DyldNotifyShard::new(), DyldNotifyShard::new(), DyldNotifyShard::new(), DyldNotifyShard::new(),
+    DyldNotifyShard::new(), DyldNotifyShard::new(), DyldNotifyShard::new(), DyldNotifyShard::new(),
+    DyldNotifyShard::new(), DyldNotifyShard::new(), DyldNotifyShard::new(), DyldNotifyShard::new(),
+];
 static LIVE_THREAD_REGS_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
 static LIVE_THREAD_REGS_HOOK: IrqRwLock<Option<LiveThreadRegsHookFn>> = IrqRwLock::new(None);
 static SAVED_REGS_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -75,14 +82,26 @@ fn load_live_thread_regs_hook() -> Option<LiveThreadRegsHookFn> {
 }
 
 fn retain_dyld_notify_right(right: InFlightPortRight) {
-    let mut ring = DYLD_NOTIFY_KEEPALIVE_RING.lock();
-    if let Some(empty_idx) = ring.1.iter().position(Option::is_none) {
-        ring.1[empty_idx] = Some(right);
-        return;
+    if DYLD_NOTIFY_ACTIVE_COUNT.load(Ordering::Acquire) < DYLD_NOTIFY_RING_CAP {
+        let start = DYLD_NOTIFY_CURSOR.load(Ordering::Relaxed) & (DYLD_NOTIFY_RING_CAP - 1);
+        for offset in 0..DYLD_NOTIFY_RING_CAP {
+            let idx = (start + offset) & (DYLD_NOTIFY_RING_CAP - 1);
+            if DYLD_NOTIFY_KEEPALIVE_SHARDS[idx].0.read().is_none() {
+                let mut slot = DYLD_NOTIFY_KEEPALIVE_SHARDS[idx].0.write();
+                if slot.is_none() {
+                    *slot = Some(right);
+                    DYLD_NOTIFY_ACTIVE_COUNT.fetch_add(1, Ordering::Release);
+                    DYLD_NOTIFY_CURSOR.store((idx + 1) & (DYLD_NOTIFY_RING_CAP - 1), Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
     }
-    let idx = ring.0 % DYLD_NOTIFY_RING_CAP;
-    ring.1[idx] = Some(right);
-    ring.0 = (idx + 1) % DYLD_NOTIFY_RING_CAP;
+    let idx = DYLD_NOTIFY_CURSOR.fetch_add(1, Ordering::AcqRel) & (DYLD_NOTIFY_RING_CAP - 1);
+    let mut slot = DYLD_NOTIFY_KEEPALIVE_SHARDS[idx].0.write();
+    if slot.replace(right).is_none() {
+        DYLD_NOTIFY_ACTIVE_COUNT.fetch_add(1, Ordering::Release);
+    }
 }
 
 fn copyin_dyld_notify_send_right(
@@ -217,6 +236,59 @@ impl IokitMigServer {
                 SAVED_REGS_COUNT.fetch_sub(removed, Ordering::AcqRel);
             }
         }
+    }
+
+    /// Returns whether a live Ring-3 register snapshot exists for `(pid, tid)` (0-lock when empty).
+    #[inline]
+    pub fn has_live_thread_rip_rsp_rbp(pid: u32, tid: u64) -> bool {
+        if SAVED_REGS_COUNT.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let idx = saved_regs_shard_idx(pid, tid);
+        SAVED_LIVE_THREAD_REGS[idx].0.read().contains_key(&(pid, tid))
+    }
+
+    /// Returns the number of active entries in the 16-shard `SAVED_LIVE_THREAD_REGS` table.
+    #[inline]
+    pub fn live_thread_regs_count() -> usize {
+        SAVED_REGS_COUNT.load(Ordering::Acquire)
+    }
+
+    /// Returns whether the optional live thread register hook is registered (0-lock).
+    #[inline]
+    pub fn live_thread_regs_hook_present() -> bool {
+        LIVE_THREAD_REGS_HOOK_PRESENT.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of retained `dyld` notification send rights in the 16-shard keepalive table.
+    #[inline]
+    pub fn dyld_notify_keepalive_count() -> usize {
+        DYLD_NOTIFY_ACTIVE_COUNT.load(Ordering::Acquire)
+    }
+
+    /// Evicts all retained `dyld` notification send rights (0-lock when already empty).
+    pub fn clear_dyld_notify_keepalive_ring() {
+        if DYLD_NOTIFY_ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        for shard in &DYLD_NOTIFY_KEEPALIVE_SHARDS {
+            if shard.0.read().is_none() {
+                continue;
+            }
+            if shard.0.write().take().is_some() {
+                DYLD_NOTIFY_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Returns the memory addresses of all 16 `SAVED_LIVE_THREAD_REGS` 64B-aligned shards.
+    pub fn live_thread_regs_shard_addrs() -> [usize; SAVED_REGS_SHARDS] {
+        core::array::from_fn(|i| &SAVED_LIVE_THREAD_REGS[i] as *const SavedRegsShard as usize)
+    }
+
+    /// Returns the memory addresses of all 16 `DYLD_NOTIFY_KEEPALIVE_SHARDS` 64B-aligned shards.
+    pub fn dyld_notify_shard_addrs() -> [usize; DYLD_NOTIFY_RING_CAP] {
+        core::array::from_fn(|i| &DYLD_NOTIFY_KEEPALIVE_SHARDS[i] as *const DyldNotifyShard as usize)
     }
 
     pub(super) fn srv_3456_dyld_notify_register(

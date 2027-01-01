@@ -27,15 +27,124 @@ struct OsLogMutableState {
     io_flushed_pos: u64,
 }
 
+struct SyncedOsLogState {
+    inner: rxnu_hal::sync::IrqRwLock<OsLogMutableState>,
+    ring_len_bytes: AtomicUsize,
+    stream_len_bytes: AtomicUsize,
+    entry_count: AtomicUsize,
+    msgbuf_limit: AtomicUsize,
+    mem_flushed_pos: AtomicU64,
+    io_flushed_pos: AtomicU64,
+}
+
+struct OsLogStateWriteGuard<'a> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, OsLogMutableState>,
+    owner: &'a SyncedOsLogState,
+}
+
+impl core::ops::Deref for OsLogStateWriteGuard<'_> {
+    type Target = OsLogMutableState;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for OsLogStateWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for OsLogStateWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.owner
+            .ring_len_bytes
+            .store(self.guard.msgbuf_text.len(), Ordering::Release);
+        self.owner
+            .stream_len_bytes
+            .store(self.guard.stream_queue.len(), Ordering::Release);
+        self.owner
+            .entry_count
+            .store(self.guard.records.len(), Ordering::Release);
+        self.owner
+            .msgbuf_limit
+            .store(self.guard.msgbuf_limit, Ordering::Release);
+        self.owner
+            .mem_flushed_pos
+            .store(self.guard.mem_flushed_pos, Ordering::Release);
+        self.owner
+            .io_flushed_pos
+            .store(self.guard.io_flushed_pos, Ordering::Release);
+    }
+}
+
+impl SyncedOsLogState {
+    fn new(msgbuf_limit: usize) -> Self {
+        Self {
+            inner: rxnu_hal::sync::IrqRwLock::new(OsLogMutableState {
+                records: VecDeque::new(),
+                stream_queue: VecDeque::new(),
+                msgbuf_text: Vec::new(),
+                msgbuf_limit,
+                mem_flushed_pos: 0,
+                io_flushed_pos: 0,
+            }),
+            ring_len_bytes: AtomicUsize::new(0),
+            stream_len_bytes: AtomicUsize::new(0),
+            entry_count: AtomicUsize::new(0),
+            msgbuf_limit: AtomicUsize::new(msgbuf_limit),
+            mem_flushed_pos: AtomicU64::new(0),
+            io_flushed_pos: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, OsLogMutableState> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> OsLogStateWriteGuard<'_> {
+        OsLogStateWriteGuard {
+            guard: self.inner.write(),
+            owner: self,
+        }
+    }
+}
+
 pub struct OsLogSubsystem {
     firehose_cache_id: Arc<AtomicU64>,
     firehose_buf: Arc<IrqSpinLock<Vec<u8>>>,
-    state: IrqSpinLock<OsLogMutableState>,
+    state: SyncedOsLogState,
 }
 
 impl OsLogSubsystem {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.state.entry_count.load(Ordering::Acquire) == 0
+            && self.state.ring_len_bytes.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
+    pub fn readable_bytes(&self) -> usize {
+        self.state.stream_len_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn entry_count(&self) -> usize {
+        self.state.entry_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn ring_len_bytes(&self) -> usize {
+        self.state.ring_len_bytes.load(Ordering::Acquire)
+    }
+
     pub fn snapshot_ring_text(&self) -> Vec<u8> {
-        self.state.lock().msgbuf_text.clone()
+        if self.state.ring_len_bytes.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.state.read().msgbuf_text.clone()
     }
 
     pub fn new() -> Self {
@@ -61,14 +170,7 @@ impl OsLogSubsystem {
         Self {
             firehose_cache_id: Arc::new(AtomicU64::new(alloc_file_page_cache_id())),
             firehose_buf: Arc::new(IrqSpinLock::new(fh)),
-            state: IrqSpinLock::new(OsLogMutableState {
-                records: VecDeque::new(),
-                stream_queue: VecDeque::new(),
-                msgbuf_text: Vec::new(),
-                msgbuf_limit: DEFAULT_KERN_MSGBUF_BYTES as usize,
-                mem_flushed_pos: 0,
-                io_flushed_pos: 0,
-            }),
+            state: SyncedOsLogState::new(DEFAULT_KERN_MSGBUF_BYTES as usize),
         }
     }
 
@@ -144,7 +246,7 @@ impl OsLogSubsystem {
             msg
         );
 
-        let mut g = self.state.lock();
+        let mut g = self.state.write();
         if g.records.len() >= MAX_OSLOG_RING_RECORDS {
             let _ = g.records.pop_front();
         }
@@ -164,27 +266,35 @@ impl OsLogSubsystem {
     }
 
     pub fn snapshot_records(&self) -> Vec<OsLogRecord> {
-        self.state.lock().records.iter().cloned().collect()
+        if self.state.entry_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.state.read().records.iter().cloned().collect()
     }
 
     pub fn snapshot_msgbuf_bytes(&self) -> Vec<u8> {
-        self.state.lock().msgbuf_text.clone()
+        if self.state.ring_len_bytes.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.state.read().msgbuf_text.clone()
     }
 
     pub fn msgbuf_limit_i32(&self) -> i32 {
-        self.state.lock().msgbuf_limit as i32
+        self.state.msgbuf_limit.load(Ordering::Acquire) as i32
     }
 
     pub fn flushed_positions(&self) -> (u64, u64) {
-        let g = self.state.lock();
-        (g.mem_flushed_pos, g.io_flushed_pos)
+        (
+            self.state.mem_flushed_pos.load(Ordering::Acquire),
+            self.state.io_flushed_pos.load(Ordering::Acquire),
+        )
     }
 
     pub fn poll_stream_readable(&self, is_stream: bool) -> usize {
         if !is_stream {
             return 0;
         }
-        self.state.lock().stream_queue.len()
+        self.state.stream_len_bytes.load(Ordering::Acquire)
     }
 
     pub fn read_stream(&self, is_stream: bool, dst: &mut [u8]) -> BsdResult<usize> {
@@ -194,7 +304,10 @@ impl OsLogSubsystem {
         if !is_stream {
             return Err(Errno::Eagain);
         }
-        let mut g = self.state.lock();
+        if self.state.stream_len_bytes.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Eagain);
+        }
+        let mut g = self.state.write();
         if g.stream_queue.is_empty() {
             return Err(Errno::Eagain);
         }
@@ -262,7 +375,7 @@ impl OsLogSubsystem {
                     .map_err(Errno::from_kern_return)?;
                 let mem_pos = u64::from_le_bytes(raw[0..8].try_into().unwrap());
                 let io_pos = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-                let mut g = self.state.lock();
+                let mut g = self.state.write();
                 g.mem_flushed_pos = mem_pos;
                 g.io_flushed_pos = io_pos;
                 Ok(0)

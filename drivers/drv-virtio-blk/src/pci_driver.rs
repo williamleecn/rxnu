@@ -7,11 +7,11 @@ use bus_pcie::{
     PciBus, PciDevice, PciMatchRule, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
     VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::KernReturn;
 
 use crate::consts::*;
@@ -19,19 +19,28 @@ use crate::{BouncePage, VirtioBlkDevice, VirtioBlkHw, VIRTIO_BLK_PCI_MATCH_RULES
 
 pub struct VirtioBlkDriver {
     vtd: Arc<IntelVtdEngine>,
-    controller: IrqSpinLock<Option<Arc<VirtioBlkDevice>>>,
+    bound_count: AtomicUsize,
+    controller: IrqRwLock<Option<Arc<VirtioBlkDevice>>>,
 }
 
 impl VirtioBlkDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            controller: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            controller: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<VirtioBlkDevice>> {
-        self.controller.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.controller.read().clone()
     }
 }
 
@@ -294,7 +303,8 @@ impl Driver<PciBus> for VirtioBlkDriver {
             }),
         });
         let _ = blk_dev.query_device_serial_id();
-        *self.controller.lock() = Some(Arc::clone(&blk_dev));
+        *self.controller.write() = Some(Arc::clone(&blk_dev));
+        self.bound_count.store(1, Ordering::Release);
         Ok(blk_dev)
     }
 }

@@ -78,9 +78,9 @@ impl RamFs {
         {
             return res;
         }
-        let g = self.proc_signals.read();
         match callnum {
             2 => {
+                let g = self.proc_signals.read();
                 if matches!(flavor, 24 | 25) && self.exited_children.read().contains_key(&(pid as u32)) {
                     return Err(Errno::Enoent);
                 }
@@ -104,6 +104,7 @@ impl RamFs {
                 Ok((vec![0u8; n], n as i64))
             }
             3 => {
+                let g = self.proc_signals.read();
                 let meta_snap = g
                     .get(&(pid as u32))
                     .filter(|m| m.sigs.strong_count() > 0)
@@ -113,7 +114,6 @@ impl RamFs {
                 self.query_proc_pidfdinfo(&meta_snap, arg as i32, flavor, buffersize)
             }
             4 => {
-                drop(g);
                 let ring = self.oslog.snapshot_ring_text();
                 if buffersize == 0 {
                     return Ok((Vec::new(), ring.len() as i64));
@@ -124,7 +124,6 @@ impl RamFs {
             8 | 11 | 13 | 14 => Ok((Vec::new(), 0)),
             12 => Ok((Vec::new(), 1)),
             10 => {
-                drop(g);
                 let want = match flavor {
                     1 => 16usize,
                     2 => 4usize,
@@ -142,11 +141,9 @@ impl RamFs {
                 out.truncate(take);
                 Ok((out, take as i64))
             }
-            9 => {
-                drop(g);
-                self.rlimit_ledger
-                    .encode_proc_pid_rusage(self, pid as u32, flavor, buffersize)
-            }
+            9 => self
+                .rlimit_ledger
+                .encode_proc_pid_rusage(self, pid as u32, flavor, buffersize),
             _ => Err(Errno::Einval),
         }
     }
@@ -201,21 +198,23 @@ impl RamFs {
             }
         }
         sigs.lock().post_signal(eff_sig)?;
-        let (watchers, need_prune): (Vec<Arc<KqueueInstance>>, bool) = {
-            let wk = self.proc_kqueues.read();
-            let dead = wk.iter().any(|(_, w)| w.strong_count() == 0);
-            let list = wk
-                .iter()
-                .filter(|(owner, _)| *owner == 0 || *owner == target_pid)
-                .filter_map(|(_, w)| w.upgrade())
-                .collect();
-            (list, dead)
-        };
-        if need_prune {
-            self.proc_kqueues.write().retain(|(_, w)| w.strong_count() > 0);
-        }
-        for kq in watchers {
-            kq.notify_signal(eff_sig);
+        if self.proc_kqueues.has_watchers() {
+            let (watchers, need_prune): (Vec<Arc<KqueueInstance>>, bool) = {
+                let wk = self.proc_kqueues.read();
+                let dead = wk.iter().any(|(_, w)| w.strong_count() == 0);
+                let list = wk
+                    .iter()
+                    .filter(|(owner, _)| *owner == 0 || *owner == target_pid)
+                    .filter_map(|(_, w)| w.upgrade())
+                    .collect();
+                (list, dead)
+            };
+            if need_prune {
+                self.proc_kqueues.write().retain(|(_, w)| w.strong_count() > 0);
+            }
+            for kq in watchers {
+                kq.notify_signal(eff_sig);
+            }
         }
         Ok(())
     }
@@ -308,7 +307,7 @@ impl RamFs {
                 sigs.lock().post_signal(eff_sig)?;
                 delivered.push((*tpid, eff_sig));
             }
-            if !delivered.is_empty() {
+            if !delivered.is_empty() && self.proc_kqueues.has_watchers() {
                 let (watchers, need_prune): (Vec<(u32, Arc<KqueueInstance>)>, bool) = {
                     let wk = self.proc_kqueues.read();
                     let dead = wk.iter().any(|(_, w)| w.strong_count() == 0);

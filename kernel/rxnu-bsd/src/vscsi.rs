@@ -1,23 +1,74 @@
 #![forbid(unsafe_code)]
 
 //! Stage M89 (`v16.4.0`) — 100% `#![forbid(unsafe_code)]` BSD `/dev/vscsi0` VirtIO-SCSI Subsystem,
-//! Hardware PCIe `VirtioScsiController` CDB Bridge Hook, Sparse `IrqSpinLock<BTreeMap<u32, [u8; 512]>>`
+//! Hardware PCIe `VirtioScsiController` CDB Bridge Hook, Sparse `IrqRwLock<BTreeMap<u32, [u8; 512]>>`
 //! 2048-Sector (`1 MiB`) Target 0 LUN 0 SPC-4 / SBC-3 Deterministic Emulator (`TEST_UNIT_READY`,
 //! `INQUIRY`, `READ_CAPACITY_10`, `READ_10`, `WRITE_10`), and Lock-Free `SeqLock` Telemetry
 //! (`sysctl [1, 170]`).
+//!
+//! Wave 11 Track 5: upgraded all `IrqSpinLock` instances to `IrqRwLock` with `Drop`-synced
+//! atomic fast-path counters (`active_targets`, `pending_events`, hook `present` flag).
 
 #[path = "vscsi_p64.rs"]
 mod vscsi_p64;
 pub use vscsi_p64::*;
 
 use alloc::collections::BTreeMap;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::vscsi_consts::*;
 
-pub(super) static GLOBAL_HW_VSCSI_HOOK: IrqSpinLock<Option<HwVscsiExecCdbFn>> =
-    IrqSpinLock::new(None);
+pub(super) struct SyncedVscsiHookSlot {
+    present: AtomicBool,
+    slot: IrqRwLock<Option<HwVscsiExecCdbFn>>,
+}
+
+struct SyncedVscsiHookWriteGuard<'a> {
+    present: &'a AtomicBool,
+    guard: IrqRwWriteGuard<'a, Option<HwVscsiExecCdbFn>>,
+}
+
+impl Drop for SyncedVscsiHookWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.present.store(self.guard.is_some(), Ordering::Release);
+    }
+}
+
+impl SyncedVscsiHookSlot {
+    const fn new() -> Self {
+        Self {
+            present: AtomicBool::new(false),
+            slot: IrqRwLock::new(None),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_some(&self) -> bool {
+        self.present.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn get(&self) -> Option<HwVscsiExecCdbFn> {
+        if !self.present.load(Ordering::Acquire) {
+            return None;
+        }
+        *self.slot.read()
+    }
+
+    #[inline]
+    pub(super) fn set(&self, val: Option<HwVscsiExecCdbFn>) {
+        let mut g = SyncedVscsiHookWriteGuard {
+            present: &self.present,
+            guard: self.slot.write(),
+        };
+        *g.guard = val;
+    }
+}
+
+pub(super) static GLOBAL_HW_VSCSI_HOOK: SyncedVscsiHookSlot = SyncedVscsiHookSlot::new();
 
 /// Global static `/dev/vscsi0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_VIRTIO_SCSI: VirtioScsiSubsystem = VirtioScsiSubsystem::new();
@@ -50,9 +101,42 @@ impl VscsiInner {
     }
 }
 
+pub(super) struct VscsiWriteGuard<'a> {
+    active_targets: &'a AtomicUsize,
+    pending_events: &'a AtomicUsize,
+    guard: IrqRwWriteGuard<'a, VscsiInner>,
+}
+
+impl Deref for VscsiWriteGuard<'_> {
+    type Target = VscsiInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for VscsiWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for VscsiWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.active_targets
+            .store(self.guard.max_target as usize, Ordering::Release);
+        self.pending_events
+            .store(self.guard.ramdisk.len(), Ordering::Release);
+    }
+}
+
 pub struct VirtioScsiSubsystem {
     pub(super) telemetry_seqlock: SeqLock<VscsiTelemetrySnapshot>,
-    pub(super) inner: IrqSpinLock<VscsiInner>,
+    active_targets: AtomicUsize,
+    pending_events: AtomicUsize,
+    pub(super) inner: IrqRwLock<VscsiInner>,
 }
 
 impl Default for VirtioScsiSubsystem {
@@ -66,14 +150,25 @@ impl VirtioScsiSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(VscsiTelemetrySnapshot::initial()),
-            inner: IrqSpinLock::new(VscsiInner::new()),
+            active_targets: AtomicUsize::new(DEFAULT_VSCSI_MAX_TARGET as usize),
+            pending_events: AtomicUsize::new(0),
+            inner: IrqRwLock::new(VscsiInner::new()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn write_inner(&self) -> VscsiWriteGuard<'_> {
+        VscsiWriteGuard {
+            active_targets: &self.active_targets,
+            pending_events: &self.pending_events,
+            guard: self.inner.write(),
         }
     }
 
     /// Marks PCIe `VirtioScsiController` attachment state and HBA `(max_target, max_lun)` limits.
     pub fn set_hw_attached(&self, attached: bool, max_target: u16, max_lun: u16) {
         let hw_hook = has_hw_vscsi_pci();
-        let mut g = self.inner.lock();
+        let mut g = self.write_inner();
         g.hw_attached = attached;
         g.max_target = if !attached && max_target == 0 {
             DEFAULT_VSCSI_MAX_TARGET
@@ -92,19 +187,26 @@ impl VirtioScsiSubsystem {
     /// Returns `true` when PCIe `VirtioScsiController` hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.inner.lock().hw_attached || has_hw_vscsi_pci()
+        self.inner.read().hw_attached || has_hw_vscsi_pci()
     }
 
-    /// Number of non-zero 512-byte sectors currently materialized in the sparse LUN 0 backing store.
+    /// Number of active SCSI targets configured on the HBA (zero-lock atomic fast-path).
+    #[inline]
+    pub fn active_targets(&self) -> usize {
+        self.active_targets.load(Ordering::Acquire)
+    }
+
+    /// Number of non-zero 512-byte sectors currently materialized in the sparse LUN 0 backing store
+    /// (zero-lock atomic fast-path).
     #[inline]
     pub fn allocated_ramdisk_sectors(&self) -> usize {
-        self.inner.lock().ramdisk.len()
+        self.pending_events.load(Ordering::Acquire)
     }
 
     /// Builds the 24-byte `VscsiInfoWire` descriptor for `VSCSI_IOC_GET_INFO` (`0x4018_5301`).
     pub fn info_wire(&self) -> VscsiInfoWire {
         let hw_hook = has_hw_vscsi_pci();
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let hw_online = u32::from(g.hw_attached || hw_hook);
         VscsiInfoWire::new(
             hw_online,
@@ -161,9 +263,9 @@ impl VirtioScsiSubsystem {
         req.response_code = VIRTIO_SCSI_S_OK;
         req.sense_prefix = [0u8; VSCSI_SENSE_PREFIX_LEN];
 
-        let hw_hook = *GLOBAL_HW_VSCSI_HOOK.lock();
+        let hw_hook = GLOBAL_HW_VSCSI_HOOK.get();
         let hw_hook_present = hw_hook.is_some();
-        let try_hw = req.lun == 0 && (self.inner.lock().hw_attached || hw_hook_present);
+        let try_hw = req.lun == 0 && hw_hook_present;
 
         if try_hw {
             if let Some(exec_fn) = hw_hook {
@@ -194,7 +296,7 @@ impl VirtioScsiSubsystem {
                         } else if req.direction == VSCSI_DIR_OUT {
                             xfer_bytes = data_len as u64;
                         }
-                        let mut g = self.inner.lock();
+                        let mut g = self.write_inner();
                         if opcode == SCSI_OP_READ_CAPACITY_10 && hw_data.len() >= 8 {
                             let last_lba = u32::from_be_bytes([
                                 hw_data[0], hw_data[1], hw_data[2], hw_data[3],

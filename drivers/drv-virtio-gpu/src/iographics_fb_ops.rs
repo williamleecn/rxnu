@@ -37,11 +37,11 @@ impl FramebufferBackend for VirtioFramebufferBackend {
     }
 
     fn display_modes(&self) -> Vec<DisplayModeDesc> {
-        self.inner.lock().modes.clone()
+        self.inner.read().modes.clone()
     }
 
     fn current_mode(&self) -> (i32, i32) {
-        (self.inner.lock().current_mode_id, 0)
+        (self.current_mode_mirror.load(Ordering::Acquire), 0)
     }
 
     fn set_display_mode(&self, mode_id: i32, depth: i32) -> Result<DisplayModeDesc, KernReturn> {
@@ -49,7 +49,7 @@ impl FramebufferBackend for VirtioFramebufferBackend {
             return Err(KernReturn::IoBadArgument);
         }
         let target = {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             let resolved_id = if mode_id == 0 {
                 g.current_mode_id
             } else {
@@ -63,7 +63,7 @@ impl FramebufferBackend for VirtioFramebufferBackend {
         };
 
         let (need_new_surface, cur_sid) = {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             (
                 g.scanout_surface_id == 0 || g.scanout_dims != (target.width, target.height),
                 g.scanout_surface_id,
@@ -102,13 +102,18 @@ impl FramebufferBackend for VirtioFramebufferBackend {
             None
         };
 
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         g.current_mode_id = target.mode_id;
+        self.current_mode_mirror
+            .store(target.mode_id, Ordering::Release);
         if let Some(sid) = next_sid {
             g.scanout_surface_id = sid;
             g.scanout_dims = (target.width, target.height);
             g.shadow_vram = None;
             g.last_dirty_rect = None;
+            self.scanout_sid_mirror.store(sid, Ordering::Release);
+            self.scanout_dims_mirror
+                .store(super::pack_dims(target.width, target.height), Ordering::Release);
         }
         self.consecutive_clean_ticks.store(0, Ordering::Release);
         let max_x = target.width.saturating_sub(1) as i32;
@@ -126,7 +131,10 @@ impl FramebufferBackend for VirtioFramebufferBackend {
             // double-cursor ghosting and eliminate redundant mouse-move `cursorq` VMExits.
             let _ = self.iosurface_svc.hide_hardware_cursor();
         }
-        let sid = self.inner.lock().scanout_surface_id;
+        let sid = self.scanout_sid_mirror.load(Ordering::Acquire);
+        if sid == 0 {
+            return Vec::new();
+        }
         self.iosurface_svc
             .surface_phys_frames(sid)
             .map(|(frames, _)| frames)
@@ -134,7 +142,10 @@ impl FramebufferBackend for VirtioFramebufferBackend {
     }
 
     fn vram_size_bytes(&self) -> u64 {
-        let sid = self.inner.lock().scanout_surface_id;
+        let sid = self.scanout_sid_mirror.load(Ordering::Acquire);
+        if sid == 0 {
+            return 0;
+        }
         self.iosurface_svc
             .surface_phys_frames(sid)
             .map(|(_, bytes)| bytes as u64)
@@ -144,7 +155,7 @@ impl FramebufferBackend for VirtioFramebufferBackend {
     fn edid_bytes(&self) -> Option<Vec<u8>> {
         let raw = self.iosurface_svc.edid_info().0;
         if self.software_compositor_only {
-            let (w, h) = self.inner.lock().scanout_dims;
+            let (w, h) = super::unpack_dims(self.scanout_dims_mirror.load(Ordering::Acquire));
             return Some(
                 crate::edid::build_clean_monitor_edid_128(&raw, w.max(640), h.max(400)).to_vec(),
             );
@@ -174,7 +185,7 @@ impl FramebufferBackend for VirtioFramebufferBackend {
         rgba_pixels: &[u8],
     ) -> Result<(), KernReturn> {
         let (cx, cy, visible) = {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             g.cursor_frame = frame;
             g.cursor_width = width;
             g.cursor_height = height;
@@ -214,7 +225,7 @@ impl FramebufferBackend for VirtioFramebufferBackend {
         frame: u32,
     ) -> Result<(), KernReturn> {
         let (cx, cy, hx, hy, prev_x, prev_y, prev_visible, cached_img) = {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             let prev_x = g.cursor_x;
             let prev_y = g.cursor_y;
             let prev_visible = g.cursor_visible;
@@ -258,7 +269,7 @@ impl FramebufferBackend for VirtioFramebufferBackend {
                     Ok(_) => {}
                     Err(KernReturn::InvalidArgument) => {
                         let (cw, ch, img) = {
-                            let g = self.inner.lock();
+                            let g = self.inner.read();
                             (g.cursor_width, g.cursor_height, g.cursor_image.clone())
                         };
                         let _ = self
@@ -273,11 +284,8 @@ impl FramebufferBackend for VirtioFramebufferBackend {
     }
 
     fn present_damage(&self, x: u32, y: u32, w: u32, h: u32) -> Result<(), KernReturn> {
-        let scanout_sid = {
-            let mut g = self.inner.lock();
-            g.damage_presents = g.damage_presents.saturating_add(1);
-            g.scanout_surface_id
-        };
+        self.damage_presents_mirror.fetch_add(1, Ordering::AcqRel);
+        let scanout_sid = self.scanout_sid_mirror.load(Ordering::Acquire);
         if self.gpu.is_some() && scanout_sid != 0 && w > 0 && h > 0 {
             let _ = self
                 .iosurface_svc
@@ -318,14 +326,15 @@ impl FramebufferBackend for VirtioFramebufferBackend {
     }
 
     fn extra_properties(&self, out: &mut PropMap) {
-        let g = self.inner.lock();
+        let sid = self.scanout_sid_mirror.load(Ordering::Acquire);
+        let (w, h) = super::unpack_dims(self.scanout_dims_mirror.load(Ordering::Acquire));
         out.insert("RXNU_VirtIO_GPU_Bound", OsValue::Bool(self.gpu.is_some()));
         out.insert(
             "RXNU_VirtIO_Primary2D",
             OsValue::Bool(self.software_compositor_only),
         );
-        out.insert("ScanoutSurfaceID", OsValue::u32(g.scanout_surface_id));
-        out.insert("ActiveDisplayWidth", OsValue::u32(g.scanout_dims.0));
-        out.insert("ActiveDisplayHeight", OsValue::u32(g.scanout_dims.1));
+        out.insert("ScanoutSurfaceID", OsValue::u32(sid));
+        out.insert("ActiveDisplayWidth", OsValue::u32(w));
+        out.insert("ActiveDisplayHeight", OsValue::u32(h));
     }
 }

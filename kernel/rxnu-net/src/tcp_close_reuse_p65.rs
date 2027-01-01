@@ -5,7 +5,7 @@ use super::*;
 impl NetStack {
     pub fn getsockname_wire(&self, sid: SocketId) -> Result<Vec<u8>, NetError> {
         {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             let s = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
             if s.domain == 1 {
                 return Ok(SocketEntry::encode_darwin_sockaddr_un(&s.unix_path));
@@ -20,7 +20,7 @@ impl NetStack {
 
     pub fn getpeername_wire(&self, sid: SocketId) -> Result<Vec<u8>, NetError> {
         {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             let s = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
             if s.domain == 1 {
                 let la = s.local.ok_or(NetError::NotConnected)?;
@@ -47,7 +47,7 @@ impl NetStack {
 
     pub fn accept_with_wire_addr(&self, listen_sid: SocketId) -> Result<(u32, Vec<u8>), NetError> {
         let (peer_sid, peer_sa4) = self.accept(listen_sid)?;
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let s = g.sockets.get(&peer_sid).ok_or(NetError::BadDescriptor)?;
         let wire = if s.domain == 1 {
             SocketEntry::encode_darwin_sockaddr_un(&s.unix_path)

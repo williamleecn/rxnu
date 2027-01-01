@@ -11,7 +11,7 @@ mod syscalls;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 use rxnu_net::SockAddrIn;
@@ -21,6 +21,59 @@ use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
 use crate::vfs::resolve_cwd_path;
 
+/// Number of cache-line-aligned `IrqRwLock` shards for `ConnectxSubsystem::assocs`.
+pub const CONNECTX_SHARDS: usize = 16;
+
+#[inline]
+const fn connectx_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+pub(super) const fn connectx_shard_index(target: ConnectxSocketTarget) -> usize {
+    let key = match target {
+        ConnectxSocketTarget::NetSocket(id) => id as u64,
+        ConnectxSocketTarget::Vsock(id) => (1u64 << 32) | (id as u64),
+    };
+    (connectx_splitmix64(key) as usize) & (CONNECTX_SHARDS - 1)
+}
+
+/// 64-byte cache-line-aligned `IrqRwLock` shard to eliminate false sharing across CPUs.
+#[repr(align(64))]
+pub(super) struct AlignedConnectxShard<T>(pub(super) IrqRwLock<T>);
+
+impl<K, V> AlignedConnectxShard<BTreeMap<K, V>> {
+    const fn new_map() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+macro_rules! connectx_shard_array {
+    () => {
+        [
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+            AlignedConnectxShard::new_map(),
+        ]
+    };
+}
+
 /// Underlying kernel socket backing a `connectx` / `disconnectx` / `peeloff` descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ConnectxSocketTarget {
@@ -28,7 +81,7 @@ pub enum ConnectxSocketTarget {
     Vsock(u32),
 }
 
-/// Per-socket association record tracked by `ConnectxSubsystem` under `IrqRwLock`.
+/// Per-socket association record tracked by `ConnectxSubsystem` under sharded `IrqRwLock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectxAssocRecord {
     pub pid: u32,
@@ -44,9 +97,12 @@ pub struct ConnectxAssocRecord {
 }
 
 /// Darwin Multi-Endpoint & Zero-RTT TCP Fast Open (`#447 connectx`, `#448 disconnectx`, `#449 peeloff`)
-/// engine (`xnu/bsd/kern/uipc_syscalls.c`).
+/// engine (`xnu/bsd/kern/uipc_syscalls.c`) backed by 16 64B-aligned `IrqRwLock` shards.
 pub struct ConnectxSubsystem {
-    pub(super) assocs: IrqRwLock<BTreeMap<ConnectxSocketTarget, ConnectxAssocRecord>>,
+    pub(super) assocs:
+        [AlignedConnectxShard<BTreeMap<ConnectxSocketTarget, ConnectxAssocRecord>>; CONNECTX_SHARDS],
+    pub(super) active_assocs: AtomicUsize,
+    pub(super) total_entries: AtomicUsize,
     pub(super) next_conn_id: AtomicU32,
     pub(super) next_assoc_id: AtomicU32,
     pub(super) connectx_calls: AtomicU64,
@@ -66,7 +122,9 @@ impl Default for ConnectxSubsystem {
 impl ConnectxSubsystem {
     pub const fn new() -> Self {
         Self {
-            assocs: IrqRwLock::new(BTreeMap::new()),
+            assocs: connectx_shard_array!(),
+            active_assocs: AtomicUsize::new(0),
+            total_entries: AtomicUsize::new(0),
             next_conn_id: AtomicU32::new(1),
             next_assoc_id: AtomicU32::new(1),
             connectx_calls: AtomicU64::new(0),
@@ -76,6 +134,15 @@ impl ConnectxSubsystem {
             peeloff_calls: AtomicU64::new(0),
             necp_scoped_conns: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the memory addresses of all 16 cache-line-aligned association shards.
+    pub fn shard_addrs(&self) -> [usize; CONNECTX_SHARDS] {
+        let mut addrs = [0usize; CONNECTX_SHARDS];
+        for (i, shard) in self.assocs.iter().enumerate() {
+            addrs[i] = core::ptr::addr_of!(*shard) as usize;
+        }
+        addrs
     }
 
     #[inline]

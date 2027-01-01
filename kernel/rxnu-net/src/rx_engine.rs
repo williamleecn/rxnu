@@ -151,7 +151,10 @@ impl NetStack {
     /// Advances the TCP retransmission clock to `now_us`, retransmitting any unacknowledged segments
     /// whose adaptive `RTO` deadline has expired with exponential backoff!
     pub fn poll_retransmit_timers(&self, now_us: u64) -> usize {
-        let mut g = self.inner.lock();
+        if self.inner.active_rtx_sid_count() == 0 {
+            return 0;
+        }
+        let mut g = self.inner.write();
         if now_us > g.clock_us {
             g.clock_us = now_us;
         }
@@ -202,7 +205,7 @@ impl NetStack {
 
     /// Returns `(cwnd, ssthresh)` congestion control state for socket `sid`.
     pub fn socket_congestion_info(&self, sid: u32) -> Option<(u32, u32)> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let s = g.sockets.get(&sid)?;
         Some((s.cwnd, s.ssthresh))
     }
@@ -224,11 +227,11 @@ impl NetStack {
     }
 
     pub fn local_ipv4(&self) -> [u8; 4] {
-        self.inner.lock().local_ip
+        self.inner.read().local_ip
     }
 
     pub fn socket_tcp_info(&self, sid: u32) -> Option<(u16, u16, u64, u64, usize)> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let s = g.sockets.get(&sid)?;
         Some((
             s.snd_wnd,
@@ -240,11 +243,11 @@ impl NetStack {
     }
 
     pub fn tcp_transport_metrics(&self) -> TcpTransportMetrics {
-        self.inner.lock().tcp_metrics
+        self.inner.read().tcp_metrics
     }
 
     pub fn stats(&self) -> (u64, u64) {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         (g.packets_routed, g.tcp_handshakes_completed)
     }
 

@@ -5,10 +5,11 @@ use bus_pcie::{
     PciBus, PciDevice, PciMatchRule, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
     VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
+use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
 use rxnu_mach::KernReturn;
 
 use crate::consts::*;
@@ -16,19 +17,28 @@ use crate::{NetDmaPage, VirtioNetController, VirtioNetHwState};
 
 pub struct VirtioNetDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_nic: IrqSpinLock<Option<Arc<VirtioNetController>>>,
+    bound_count: AtomicUsize,
+    bound_nic: IrqRwLock<Option<Arc<VirtioNetController>>>,
 }
 
 impl VirtioNetDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_nic: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_nic: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<VirtioNetController>> {
-        self.bound_nic.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_nic.read().clone()
     }
 }
 
@@ -388,7 +398,8 @@ impl Driver<PciBus> for VirtioNetDriver {
                 snap: snap_init,
             }),
         });
-        *self.bound_nic.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_nic.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

@@ -11,10 +11,14 @@ pub type HwAudioConfigFn = fn(u32, u8, u8) -> bool;
 pub type HwAudioPositionFn = fn() -> (u64, u32);
 pub type HwAudioSummaryFn = fn() -> String;
 
-static GLOBAL_HW_AUDIO_WRITE_HOOK: IrqSpinLock<Option<HwAudioWriteFn>> = IrqSpinLock::new(None);
-static GLOBAL_HW_AUDIO_CONFIG_HOOK: IrqSpinLock<Option<HwAudioConfigFn>> = IrqSpinLock::new(None);
-static GLOBAL_HW_AUDIO_POS_HOOK: IrqSpinLock<Option<HwAudioPositionFn>> = IrqSpinLock::new(None);
-static GLOBAL_HW_AUDIO_SUMMARY_HOOK: IrqSpinLock<Option<HwAudioSummaryFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_AUDIO_WRITE_HOOK: IrqRwLock<Option<HwAudioWriteFn>> = IrqRwLock::new(None);
+static GLOBAL_HW_AUDIO_CONFIG_HOOK: IrqRwLock<Option<HwAudioConfigFn>> = IrqRwLock::new(None);
+static GLOBAL_HW_AUDIO_POS_HOOK: IrqRwLock<Option<HwAudioPositionFn>> = IrqRwLock::new(None);
+static GLOBAL_HW_AUDIO_SUMMARY_HOOK: IrqRwLock<Option<HwAudioSummaryFn>> = IrqRwLock::new(None);
+static HAS_HW_AUDIO_WRITE_HOOK: AtomicBool = AtomicBool::new(false);
+static HAS_HW_AUDIO_CONFIG_HOOK: AtomicBool = AtomicBool::new(false);
+static HAS_HW_AUDIO_POS_HOOK: AtomicBool = AtomicBool::new(false);
+static HAS_HW_AUDIO_SUMMARY_HOOK: AtomicBool = AtomicBool::new(false);
 
 pub fn register_hw_audio_hooks(
     write_fn: Option<HwAudioWriteFn>,
@@ -22,10 +26,25 @@ pub fn register_hw_audio_hooks(
     pos_fn: Option<HwAudioPositionFn>,
     summary_fn: Option<HwAudioSummaryFn>,
 ) {
-    *GLOBAL_HW_AUDIO_WRITE_HOOK.lock() = write_fn;
-    *GLOBAL_HW_AUDIO_CONFIG_HOOK.lock() = config_fn;
-    *GLOBAL_HW_AUDIO_POS_HOOK.lock() = pos_fn;
-    *GLOBAL_HW_AUDIO_SUMMARY_HOOK.lock() = summary_fn;
+    let mut g_w = GLOBAL_HW_AUDIO_WRITE_HOOK.write();
+    *g_w = write_fn;
+    HAS_HW_AUDIO_WRITE_HOOK.store(write_fn.is_some(), Ordering::Release);
+    drop(g_w);
+
+    let mut g_c = GLOBAL_HW_AUDIO_CONFIG_HOOK.write();
+    *g_c = config_fn;
+    HAS_HW_AUDIO_CONFIG_HOOK.store(config_fn.is_some(), Ordering::Release);
+    drop(g_c);
+
+    let mut g_p = GLOBAL_HW_AUDIO_POS_HOOK.write();
+    *g_p = pos_fn;
+    HAS_HW_AUDIO_POS_HOOK.store(pos_fn.is_some(), Ordering::Release);
+    drop(g_p);
+
+    let mut g_s = GLOBAL_HW_AUDIO_SUMMARY_HOOK.write();
+    *g_s = summary_fn;
+    HAS_HW_AUDIO_SUMMARY_HOOK.store(summary_fn.is_some(), Ordering::Release);
+    drop(g_s);
 }
 
 fn snap_to_hda_sample_rate(requested_hz: u32) -> u32 {
@@ -102,10 +121,13 @@ impl AudioDspSubsystem {
     }
 
     fn sync_hw_format(&self) {
+        if !HAS_HW_AUDIO_CONFIG_HOOK.load(Ordering::Acquire) {
+            return;
+        }
         let rate = self.sample_rate_hz();
         let ch = (self.channels().clamp(1, 8)) as u8;
         let bits = afmt_to_bits(self.oss_format());
-        if let Some(cb) = *GLOBAL_HW_AUDIO_CONFIG_HOOK.lock() {
+        if let Some(cb) = *GLOBAL_HW_AUDIO_CONFIG_HOOK.read() {
             let _ = cb(rate, bits, ch);
         }
     }
@@ -114,9 +136,11 @@ impl AudioDspSubsystem {
         if src.is_empty() {
             return Ok(0);
         }
-        let cb_opt = *GLOBAL_HW_AUDIO_WRITE_HOOK.lock();
-        if let Some(cb) = cb_opt {
-            let _ = cb(src);
+        if HAS_HW_AUDIO_WRITE_HOOK.load(Ordering::Acquire) {
+            let cb_opt = *GLOBAL_HW_AUDIO_WRITE_HOOK.read();
+            if let Some(cb) = cb_opt {
+                let _ = cb(src);
+            }
         }
         self.bytes_written
             .fetch_add(src.len() as u64, Ordering::AcqRel);
@@ -130,15 +154,17 @@ impl AudioDspSubsystem {
     }
 
     pub fn format_summary(&self) -> String {
-        if let Some(cb) = *GLOBAL_HW_AUDIO_SUMMARY_HOOK.lock() {
-            let hw = cb();
-            return format!(
-                "{} dsp_writes={} dsp_bytes={} dsp_ioctls={}",
-                hw,
-                self.write_calls(),
-                self.bytes_written(),
-                self.ioctl_calls()
-            );
+        if HAS_HW_AUDIO_SUMMARY_HOOK.load(Ordering::Acquire) {
+            if let Some(cb) = *GLOBAL_HW_AUDIO_SUMMARY_HOOK.read() {
+                let hw = cb();
+                return format!(
+                    "{} dsp_writes={} dsp_bytes={} dsp_ioctls={}",
+                    hw,
+                    self.write_calls(),
+                    self.bytes_written(),
+                    self.ioctl_calls()
+                );
+            }
         }
         format!(
             "online=0 vtd_domain=0 rate_hz={} bits={} channels={} dsp_writes={} dsp_bytes={} dsp_ioctls={}",
@@ -269,10 +295,14 @@ impl AudioDspSubsystem {
                     return Err(Errno::Efault);
                 }
                 let dsp_b = self.bytes_written();
-                let (hw_b, hw_lpib) = GLOBAL_HW_AUDIO_POS_HOOK
-                    .lock()
-                    .map(|cb| cb())
-                    .unwrap_or((dsp_b, (dsp_b % (DSP_RING_TOTAL_BYTES as u64)) as u32));
+                let (hw_b, hw_lpib) = if HAS_HW_AUDIO_POS_HOOK.load(Ordering::Acquire) {
+                    GLOBAL_HW_AUDIO_POS_HOOK
+                        .read()
+                        .map(|cb| cb())
+                        .unwrap_or((dsp_b, (dsp_b % (DSP_RING_TOTAL_BYTES as u64)) as u32))
+                } else {
+                    (dsp_b, (dsp_b % (DSP_RING_TOTAL_BYTES as u64)) as u32)
+                };
                 let total_b = dsp_b.max(hw_b);
                 let blocks = total_b / (DSP_FRAGMENT_BYTES as u64);
                 let ptr = if hw_lpib != 0 {

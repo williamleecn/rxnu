@@ -157,10 +157,38 @@ fn apply_packed_selectors(mask: &mut PidRejectMask, selectors: &[u16]) {
     }
 }
 
+pub const SYSCALL_REJECT_SHARDS: usize = 16;
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x
+}
+
+#[inline]
+pub const fn syscall_reject_shard_index(pid: u32) -> usize {
+    (splitmix64(pid as u64) as usize) & (SYSCALL_REJECT_SHARDS - 1)
+}
+
+/// 64-byte cache-line-aligned per-shard `IrqRwLock` for `SyscallRejectSubsystem`.
+#[repr(align(64))]
+pub struct SyscallRejectShard(IrqRwLock<BTreeMap<u32, PidRejectMask>>);
+
+impl SyscallRejectShard {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
 /// Kernel-wide macOS 26.7.3 Tahoe per-PID BSD syscall rejection sandbox filter (`#547` / `#548`),
 /// `EXC_GUARD` (`GUARD_TYPE_REJECTED_SC = 0x6`) trap recorder, and `mach_msg2_trap` validator.
 pub struct SyscallRejectSubsystem {
-    pid_masks: IrqRwLock<BTreeMap<u32, PidRejectMask>>,
+    pid_masks: [SyscallRejectShard; SYSCALL_REJECT_SHARDS],
     config_calls: AtomicU64,
     active_polarized_pids: AtomicUsize,
     rejected_bsd_hits: AtomicU64,
@@ -179,7 +207,24 @@ impl SyscallRejectSubsystem {
     /// Creates an empty `SyscallRejectSubsystem` with zero active polarized PIDs (`0` fast-path overhead).
     pub const fn new() -> Self {
         Self {
-            pid_masks: IrqRwLock::new(BTreeMap::new()),
+            pid_masks: [
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+                SyscallRejectShard::new(),
+            ],
             config_calls: AtomicU64::new(0),
             active_polarized_pids: AtomicUsize::new(0),
             rejected_bsd_hits: AtomicU64::new(0),
@@ -197,12 +242,12 @@ impl SyscallRejectSubsystem {
         mask: PidRejectMask,
     ) {
         if mask.has_any_denied() || mask.locked {
-            table.insert(pid, mask);
-        } else {
-            table.remove(&pid);
+            if table.insert(pid, mask).is_none() {
+                self.active_polarized_pids.fetch_add(1, Ordering::AcqRel);
+            }
+        } else if table.remove(&pid).is_some() {
+            self.active_polarized_pids.fetch_sub(1, Ordering::AcqRel);
         }
-        self.active_polarized_pids
-            .store(table.len(), Ordering::Release);
     }
 
     /// Handles Darwin BSD syscall `#547 debug_syscall_reject(uint64_t packed_selectors)`:
@@ -218,7 +263,8 @@ impl SyscallRejectSubsystem {
         validate_packed_selectors(&selectors)?;
 
         {
-            let mut table = self.pid_masks.write();
+            let shard = &self.pid_masks[syscall_reject_shard_index(proc.pid)];
+            let mut table = shard.0.write();
             let mut mask = table.get(&proc.pid).copied().unwrap_or_default();
             if mask.locked {
                 return Err(Errno::Eperm);
@@ -260,7 +306,8 @@ impl SyscallRejectSubsystem {
         validate_packed_selectors(&all_selectors)?;
 
         {
-            let mut table = self.pid_masks.write();
+            let shard = &self.pid_masks[syscall_reject_shard_index(proc.pid)];
+            let mut table = shard.0.write();
             let mut mask = table.get(&proc.pid).copied().unwrap_or_default();
             if mask.locked {
                 return Err(Errno::Eperm);

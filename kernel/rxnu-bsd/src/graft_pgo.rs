@@ -11,7 +11,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_hal::sync::IrqRwLock;
@@ -64,6 +64,8 @@ pub struct GraftPgoSubsystem {
     grafts: IrqRwLock<BTreeMap<String, GraftMountRecord>>,
     special_nodes: IrqRwLock<BTreeMap<String, (u32, u32)>>,
     active_grafts: AtomicU64,
+    active_special_nodes: AtomicUsize,
+    active_pgo_sessions: AtomicUsize,
     graft_ops: AtomicU64,
     ungraft_ops: AtomicU64,
     fifo_nodes_created: AtomicU64,
@@ -84,6 +86,8 @@ impl GraftPgoSubsystem {
             grafts: IrqRwLock::new(BTreeMap::new()),
             special_nodes: IrqRwLock::new(BTreeMap::new()),
             active_grafts: AtomicU64::new(0),
+            active_special_nodes: AtomicUsize::new(0),
+            active_pgo_sessions: AtomicUsize::new(0),
             graft_ops: AtomicU64::new(0),
             ungraft_ops: AtomicU64::new(0),
             fifo_nodes_created: AtomicU64::new(0),
@@ -95,6 +99,16 @@ impl GraftPgoSubsystem {
     #[inline]
     pub fn active_grafts_count(&self) -> u64 {
         self.active_grafts.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_special_nodes_count(&self) -> usize {
+        self.active_special_nodes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_pgo_sessions_count(&self) -> usize {
+        self.active_pgo_sessions.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -125,12 +139,18 @@ impl GraftPgoSubsystem {
     /// Looks up an active `GraftMountRecord` keyed by canonical `mountdir`.
     #[inline]
     pub fn lookup_graft(&self, mountdir: &str) -> Option<GraftMountRecord> {
+        if self.active_grafts.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.grafts.read().get(mountdir).cloned()
     }
 
     /// Looks up recorded `(mode, dev)` metadata for a FIFO or character/block special node.
     #[inline]
     pub fn lookup_special_node(&self, path: &str) -> Option<(u32, u32)> {
+        if self.active_special_nodes.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.special_nodes.read().get(path).copied()
     }
 
@@ -271,7 +291,8 @@ impl GraftPgoSubsystem {
         let full_path = resolve_at_path(proc, dirfd, &raw_path)?;
 
         if proc.vfs.lookup_ex(&full_path, false).is_ok()
-            || self.special_nodes.read().contains_key(&full_path)
+            || (self.active_special_nodes.load(Ordering::Acquire) != 0
+                && self.special_nodes.read().contains_key(&full_path))
         {
             return Err(Errno::Eexist);
         }
@@ -279,7 +300,14 @@ impl GraftPgoSubsystem {
         proc.vfs
             .insert_file_with_mode(&full_path, (mode & S_PERMS_MASK) as u16, Vec::new())?;
         let fifo_mode = S_IFIFO_MODE | (mode & S_PERMS_MASK);
-        self.special_nodes.write().insert(full_path, (fifo_mode, 0));
+        if self
+            .special_nodes
+            .write()
+            .insert(full_path, (fifo_mode, 0))
+            .is_none()
+        {
+            self.active_special_nodes.fetch_add(1, Ordering::AcqRel);
+        }
         self.fifo_nodes_created.fetch_add(1, Ordering::Relaxed);
         Ok(0)
     }
@@ -312,14 +340,22 @@ impl GraftPgoSubsystem {
         let full_path = resolve_at_path(proc, dirfd, &raw_path)?;
 
         if proc.vfs.lookup_ex(&full_path, false).is_ok()
-            || self.special_nodes.read().contains_key(&full_path)
+            || (self.active_special_nodes.load(Ordering::Acquire) != 0
+                && self.special_nodes.read().contains_key(&full_path))
         {
             return Err(Errno::Eexist);
         }
 
         proc.vfs
             .insert_file_with_mode(&full_path, (mode & S_PERMS_MASK) as u16, Vec::new())?;
-        self.special_nodes.write().insert(full_path, (mode, dev));
+        if self
+            .special_nodes
+            .write()
+            .insert(full_path, (mode, dev))
+            .is_none()
+        {
+            self.active_special_nodes.fetch_add(1, Ordering::AcqRel);
+        }
         self.special_nodes_created.fetch_add(1, Ordering::Relaxed);
         Ok(0)
     }

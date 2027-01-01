@@ -41,7 +41,7 @@ impl NetStack {
     ) -> Result<(usize, Option<SocketId>), NetError> {
         const MAX_TCP_WIRE_CHUNK: usize = 1400;
         let (special_kind, is_shut_wr) = {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             let kind = g
                 .sockets
                 .get(&id)

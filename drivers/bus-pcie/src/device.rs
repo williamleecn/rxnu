@@ -4,9 +4,10 @@
 //! and MSI / MSI-X hardware interrupt programming (`PciDevice`, `PciBdf`, `PciBar`, `VirtioPciCap`).
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rxnu_hal::io::IoMem;
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, Revocable};
 use rxnu_hal::HalError;
 
 use crate::consts::*;
@@ -39,14 +40,19 @@ pub struct PciBar {
 
 enum CfgSpaceBacking {
     Mmio(Revocable<IoMem>),
-    Simulated(IrqSpinLock<Vec<u8>>),
+    Simulated(IrqRwLock<Vec<u8>>, AtomicUsize),
 }
 
 impl CfgSpaceBacking {
     fn read_u8(&self, offset: usize) -> Result<u8, HalError> {
         match self {
             Self::Mmio(r) => r.try_access().ok_or(HalError::Revoked)?.read_u8(offset),
-            Self::Simulated(buf) => buf.lock().get(offset).copied().ok_or(HalError::OutOfBounds),
+            Self::Simulated(buf, len) => {
+                if offset >= len.load(Ordering::Acquire) {
+                    return Err(HalError::OutOfBounds);
+                }
+                buf.read().get(offset).copied().ok_or(HalError::OutOfBounds)
+            }
         }
     }
 
@@ -56,8 +62,11 @@ impl CfgSpaceBacking {
                 .try_access()
                 .ok_or(HalError::Revoked)?
                 .write_u8(offset, val),
-            Self::Simulated(buf) => {
-                let mut g = buf.lock();
+            Self::Simulated(buf, len) => {
+                if offset >= len.load(Ordering::Acquire) {
+                    return Err(HalError::OutOfBounds);
+                }
+                let mut g = buf.write();
                 let slot = g.get_mut(offset).ok_or(HalError::OutOfBounds)?;
                 *slot = val;
                 Ok(())
@@ -68,14 +77,16 @@ impl CfgSpaceBacking {
     fn read_u16(&self, offset: usize) -> Result<u16, HalError> {
         match self {
             Self::Mmio(r) => r.try_access().ok_or(HalError::Revoked)?.read_u16(offset),
-            Self::Simulated(buf) => {
+            Self::Simulated(buf, len) => {
                 if (offset & 1) != 0 {
                     return Err(HalError::MisalignedAccess);
                 }
-                let g = buf.lock();
-                let s = g
-                    .get(offset..offset.checked_add(2).ok_or(HalError::OutOfBounds)?)
-                    .ok_or(HalError::OutOfBounds)?;
+                let end = offset.checked_add(2).ok_or(HalError::OutOfBounds)?;
+                if end > len.load(Ordering::Acquire) {
+                    return Err(HalError::OutOfBounds);
+                }
+                let g = buf.read();
+                let s = g.get(offset..end).ok_or(HalError::OutOfBounds)?;
                 Ok(u16::from_le_bytes([s[0], s[1]]))
             }
         }
@@ -87,14 +98,16 @@ impl CfgSpaceBacking {
                 .try_access()
                 .ok_or(HalError::Revoked)?
                 .write_u16(offset, val),
-            Self::Simulated(buf) => {
+            Self::Simulated(buf, len) => {
                 if (offset & 1) != 0 {
                     return Err(HalError::MisalignedAccess);
                 }
-                let mut g = buf.lock();
-                let s = g
-                    .get_mut(offset..offset.checked_add(2).ok_or(HalError::OutOfBounds)?)
-                    .ok_or(HalError::OutOfBounds)?;
+                let end = offset.checked_add(2).ok_or(HalError::OutOfBounds)?;
+                if end > len.load(Ordering::Acquire) {
+                    return Err(HalError::OutOfBounds);
+                }
+                let mut g = buf.write();
+                let s = g.get_mut(offset..end).ok_or(HalError::OutOfBounds)?;
                 s.copy_from_slice(&val.to_le_bytes());
                 Ok(())
             }
@@ -104,14 +117,16 @@ impl CfgSpaceBacking {
     fn read_u32(&self, offset: usize) -> Result<u32, HalError> {
         match self {
             Self::Mmio(r) => r.try_access().ok_or(HalError::Revoked)?.read_u32(offset),
-            Self::Simulated(buf) => {
+            Self::Simulated(buf, len) => {
                 if (offset & 3) != 0 {
                     return Err(HalError::MisalignedAccess);
                 }
-                let g = buf.lock();
-                let s = g
-                    .get(offset..offset.checked_add(4).ok_or(HalError::OutOfBounds)?)
-                    .ok_or(HalError::OutOfBounds)?;
+                let end = offset.checked_add(4).ok_or(HalError::OutOfBounds)?;
+                if end > len.load(Ordering::Acquire) {
+                    return Err(HalError::OutOfBounds);
+                }
+                let g = buf.read();
+                let s = g.get(offset..end).ok_or(HalError::OutOfBounds)?;
                 Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
             }
         }
@@ -123,14 +138,16 @@ impl CfgSpaceBacking {
                 .try_access()
                 .ok_or(HalError::Revoked)?
                 .write_u32(offset, val),
-            Self::Simulated(buf) => {
+            Self::Simulated(buf, len) => {
                 if (offset & 3) != 0 {
                     return Err(HalError::MisalignedAccess);
                 }
-                let mut g = buf.lock();
-                let s = g
-                    .get_mut(offset..offset.checked_add(4).ok_or(HalError::OutOfBounds)?)
-                    .ok_or(HalError::OutOfBounds)?;
+                let end = offset.checked_add(4).ok_or(HalError::OutOfBounds)?;
+                if end > len.load(Ordering::Acquire) {
+                    return Err(HalError::OutOfBounds);
+                }
+                let mut g = buf.write();
+                let s = g.get_mut(offset..end).ok_or(HalError::OutOfBounds)?;
                 s.copy_from_slice(&val.to_le_bytes());
                 Ok(())
             }
@@ -207,6 +224,7 @@ impl PciDevice {
         bars: [Option<PciBar>; 6],
         cfg_bytes: Vec<u8>,
     ) -> Self {
+        let cfg_len = cfg_bytes.len();
         Self {
             bdf,
             vendor_id,
@@ -220,7 +238,10 @@ impl PciDevice {
             interrupt_line,
             interrupt_pin,
             bars,
-            fn_cfg: CfgSpaceBacking::Simulated(IrqSpinLock::new(cfg_bytes)),
+            fn_cfg: CfgSpaceBacking::Simulated(
+                IrqRwLock::new(cfg_bytes),
+                AtomicUsize::new(cfg_len),
+            ),
         }
     }
 

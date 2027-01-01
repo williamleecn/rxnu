@@ -18,7 +18,7 @@ impl VirtioBalloonSubsystem {
     /// Builds the 24-byte `VballoonInfoWire` descriptor for `VBALLOON_IOC_GET_INFO` (`0x4018_4201`).
     pub fn info_wire(&self) -> VballoonInfoWire {
         let hw_hook = has_hw_vballoon_pci();
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let hw_online = u32::from(g.hw_attached || hw_hook);
         let cur_pages = g.held_pages.len() as u32;
         let reclaimed_bytes = (cur_pages as u64).saturating_mul(VBALLOON_PAGE_BYTES);

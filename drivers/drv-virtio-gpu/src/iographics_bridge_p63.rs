@@ -6,7 +6,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use drv_iographics::{
     global_shared_iosurface_registry, publish_framebuffer_tree, AccelCommandSubmission,
@@ -16,7 +16,7 @@ use drv_iographics::{
 };
 use rio_kit::{IoRegistry, RegistryEntry, ServiceInstance};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 
 use super::VirtioFramebufferBackend;
@@ -31,8 +31,6 @@ use crate::{
 #[derive(Default)]
 struct VirtioAccelState {
     buffers: BTreeMap<u32, SharedPageBuffer>,
-    submissions: u64,
-    last_flipped_surface: u32,
 }
 
 /// Concrete `drv_iographics::AcceleratorBackend` (`RXNUVirtIOAccelerator`) for VirtIO-GPU 2D.
@@ -42,7 +40,11 @@ pub struct VirtioAcceleratorBackend {
     accel_index: u32,
     fence_seq: AtomicU64,
     software_flips: AtomicU64,
-    state: IrqSpinLock<VirtioAccelState>,
+    /// Lock-free counter of submitted command buffers.
+    submissions: AtomicU64,
+    /// Lock-free mirror of the most recently flipped IOSurface ID (`0` if none).
+    last_flipped_surface: AtomicU32,
+    state: IrqRwLock<VirtioAccelState>,
 }
 
 impl VirtioAcceleratorBackend {
@@ -57,16 +59,18 @@ impl VirtioAcceleratorBackend {
             accel_index,
             fence_seq: AtomicU64::new(1),
             software_flips: AtomicU64::new(0),
-            state: IrqSpinLock::new(VirtioAccelState::default()),
+            submissions: AtomicU64::new(0),
+            last_flipped_surface: AtomicU32::new(0),
+            state: IrqRwLock::new(VirtioAccelState::default()),
         })
     }
 
     pub fn submitted_command_count(&self) -> u64 {
-        self.state.lock().submissions
+        self.submissions.load(Ordering::Acquire)
     }
 
     pub fn last_flipped_surface(&self) -> u32 {
-        self.state.lock().last_flipped_surface
+        self.last_flipped_surface.load(Ordering::Acquire)
     }
 
     pub fn software_flip_count(&self) -> u64 {
@@ -134,7 +138,7 @@ impl AcceleratorBackend for VirtioAcceleratorBackend {
                 let buf = SharedPageBuffer::new(pages);
                 let phys_frames = buf.phys_frames();
                 let actual_size = buf.len() as u64;
-                self.state.lock().buffers.insert(resource_id, buf);
+                self.state.write().buffers.insert(resource_id, buf);
                 Ok(AccelResourceDesc {
                     resource_id,
                     kind,
@@ -152,19 +156,19 @@ impl AcceleratorBackend for VirtioAcceleratorBackend {
     }
 
     fn free_resource(&self, resource_id: u32) -> Result<(), KernReturn> {
-        self.state.lock().buffers.remove(&resource_id);
+        self.state.write().buffers.remove(&resource_id);
         Ok(())
     }
 
     fn submit_command_buffer(&self, _sub: &AccelCommandSubmission) -> Result<u64, KernReturn> {
         let fence = self.fence_seq.fetch_add(1, Ordering::AcqRel);
-        let mut st = self.state.lock();
-        st.submissions = st.submissions.saturating_add(1);
+        self.submissions.fetch_add(1, Ordering::AcqRel);
         Ok(fence)
     }
 
     fn display_pipe_flip(&self, flip: &AccelDisplayPipeFlip) -> Result<u64, KernReturn> {
-        self.state.lock().last_flipped_surface = flip.surface_id;
+        self.last_flipped_surface
+            .store(flip.surface_id, Ordering::Release);
         if let Some(ref gpu) = self.gpu {
             if let Some(surf) = global_shared_iosurface_registry()
                 .and_then(|reg| reg.get_surface(flip.surface_id))

@@ -19,13 +19,7 @@ impl VirtioCryptoSubsystem {
         }
 
         let session_opt = if req.session_id != 0 {
-            Some(
-                *self
-                    .sessions
-                    .read()
-                    .get(&req.session_id)
-                    .ok_or(Errno::Enoent)?,
-            )
+            Some(self.lookup_session_read(req.session_id).ok_or(Errno::Enoent)?)
         } else {
             None
         };
@@ -84,7 +78,7 @@ impl VirtioCryptoSubsystem {
 
                 req.output.fill(0);
                 req.digest.fill(0);
-                let hw_hook = *GLOBAL_HW_VCRYPTO_HOOK.lock();
+                let hw_hook = GLOBAL_HW_VCRYPTO_HOOK.get();
                 let mut used_hw = false;
                 if let Some(hook_fn) = hw_hook {
                     if let Some(hw_out) = hook_fn(
@@ -115,9 +109,9 @@ impl VirtioCryptoSubsystem {
             _ => return Err(Errno::Einval),
         }
 
-        let active_sessions = self.sessions.read().len() as u64;
+        let active_sessions = self.active_sessions.load(Ordering::Acquire) as u64;
         let hw_hook_present = has_hw_vcrypto_pci();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if is_cipher {
             m.snap.cipher_ops = m.snap.cipher_ops.saturating_add(1);
         } else {

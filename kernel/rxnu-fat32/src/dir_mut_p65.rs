@@ -4,7 +4,7 @@ use super::*;
 
 impl Fat32Volume {
     pub fn mkdir(&self, path: &str) -> Result<(), Fat32Error> {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let parts = split_rel_path(path)?;
         if parts.is_empty() {
             return Err(Fat32Error::AlreadyExists);
@@ -31,7 +31,7 @@ impl Fat32Volume {
     }
 
     pub fn unlink(&self, path: &str) -> Result<(), Fat32Error> {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let parts = split_rel_path(path)?;
         if parts.is_empty() {
             return Err(Fat32Error::IsADirectory);
@@ -53,7 +53,7 @@ impl Fat32Volume {
     }
 
     pub fn rmdir(&self, path: &str) -> Result<(), Fat32Error> {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let parts = split_rel_path(path)?;
         if parts.is_empty() {
             return Err(Fat32Error::InvalidPath);
@@ -79,7 +79,7 @@ impl Fat32Volume {
     }
 
     pub fn rename(&self, src_path: &str, dst_path: &str) -> Result<(), Fat32Error> {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let src_parts = split_rel_path(src_path)?;
         let dst_parts = split_rel_path(dst_path)?;
         if src_parts.is_empty() || dst_parts.is_empty() {
@@ -189,6 +189,6 @@ impl Fat32Volume {
     }
 
     pub fn flush(&self) -> Result<(), Fat32Error> {
-        self.inner.lock().dev.flush().map_err(Fat32Error::from)
+        self.inner.read().dev.flush().map_err(Fat32Error::from)
     }
 }

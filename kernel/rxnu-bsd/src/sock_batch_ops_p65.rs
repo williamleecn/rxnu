@@ -6,7 +6,13 @@ use super::*;
 
 impl SockBatchNetagentSubsystem {
     pub(crate) fn pop_queued_packet(&self, key: u64) -> Option<Vec<u8>> {
-        let mut g = self.packet_queues.lock();
+        if self.active_queues.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        if !self.packet_queues.read().contains_key(&key) {
+            return None;
+        }
+        let mut g = self.write_packet_queues();
         let pkt = g.get_mut(&key).and_then(VecDeque::pop_front);
         if g.get(&key).is_some_and(VecDeque::is_empty) {
             g.remove(&key);

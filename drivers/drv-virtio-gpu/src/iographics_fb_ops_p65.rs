@@ -8,7 +8,9 @@ impl VirtioFramebufferBackend {
     /// `RESOURCE_FLUSH`. Scans RAM pages with IRQs enabled against a shadow buffer so static
     /// frames emit zero VirtIO-GPU VMExits and partial redraws transfer only the dirty rectangle.
     pub fn flush_software_vram_to_scanout(&self) -> Result<bool, KernReturn> {
-        if !self.software_vram_mapped.load(Ordering::Acquire) {
+        if !self.software_vram_mapped.load(Ordering::Acquire)
+            || self.scanout_sid_mirror.load(Ordering::Acquire) == 0
+        {
             return Ok(false);
         }
         if self
@@ -21,7 +23,7 @@ impl VirtioFramebufferBackend {
         let _busy_guard = VblFlushGuard(&self.vbl_flush_busy);
 
         let (scanout_sid, (w, h), taken_shadow) = {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             if g.scanout_surface_id == 0 || g.scanout_dims.0 == 0 || g.scanout_dims.1 == 0 {
                 return Ok(false);
             }
@@ -97,7 +99,7 @@ impl VirtioFramebufferBackend {
                 crate::coalesce_damage_rects_cap(&mut rects, 4);
             }
 
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             if g.scanout_surface_id == scanout_sid {
                 g.shadow_vram = Some(shadow);
             }
@@ -113,9 +115,9 @@ impl VirtioFramebufferBackend {
             return Ok(false);
         }
         self.consecutive_clean_ticks.store(0, Ordering::Release);
+        self.damage_presents_mirror.fetch_add(1, Ordering::AcqRel);
         {
-            let mut g = self.inner.lock();
-            g.damage_presents = g.damage_presents.saturating_add(1);
+            let mut g = self.inner.write();
             g.last_dirty_rect = dirty_rects.first().copied();
         }
         self.software_vram_flushes.fetch_add(1, Ordering::AcqRel);

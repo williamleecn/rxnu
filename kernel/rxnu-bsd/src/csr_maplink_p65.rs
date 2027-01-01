@@ -112,6 +112,7 @@ impl CsrMaplinkSubsystem {
         }
 
         self.maplink_calls.fetch_add(1, Ordering::Relaxed);
+        self.active_maplinks.fetch_add(1, Ordering::AcqRel);
         self.linked_regions
             .fetch_add(region_count as u64, Ordering::Relaxed);
         self.fixups_applied
@@ -139,7 +140,14 @@ impl CsrMaplinkSubsystem {
             return Err(Errno::Einval);
         }
 
-        self.coalition_policies.write().insert((cid, flavor), value);
+        if self
+            .coalition_policies
+            .write()
+            .insert((cid, flavor), value)
+            .is_none()
+        {
+            self.active_coalition_policies.fetch_add(1, Ordering::AcqRel);
+        }
         self.coal_pol_sets.fetch_add(1, Ordering::Relaxed);
         Ok(0)
     }
@@ -157,12 +165,15 @@ impl CsrMaplinkSubsystem {
             return Err(Errno::Einval);
         }
 
-        let val = self
-            .coalition_policies
-            .read()
-            .get(&(cid, flavor))
-            .copied()
-            .unwrap_or(COALITION_POLICY_SUPPRESS_NONE);
+        let val = if self.active_coalition_policies.load(Ordering::Acquire) == 0 {
+            COALITION_POLICY_SUPPRESS_NONE
+        } else {
+            self.coalition_policies
+                .read()
+                .get(&(cid, flavor))
+                .copied()
+                .unwrap_or(COALITION_POLICY_SUPPRESS_NONE)
+        };
         self.coal_pol_gets.fetch_add(1, Ordering::Relaxed);
         Ok(val as i64)
     }

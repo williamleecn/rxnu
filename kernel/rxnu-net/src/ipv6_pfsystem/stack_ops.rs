@@ -42,12 +42,12 @@ impl NetStack {
     }
 
     pub fn socket_domain(&self, sid: u32) -> Result<u8, NetError> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         Ok(g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?.domain)
     }
 
     pub fn is_ipv6_or_icmp6_socket(&self, sid: u32) -> bool {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         g.sockets
             .get(&sid)
             .map(|s| s.domain == AF_INET6)
@@ -76,7 +76,7 @@ impl NetStack {
     }
 
     pub fn getsockname_v6(&self, sid: u32) -> Result<SockAddrIn6, NetError> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let sock = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
         if let Some(v6) = sock.local_v6 {
             return Ok(v6);
@@ -96,7 +96,7 @@ impl NetStack {
     }
 
     pub fn getpeername_v6(&self, sid: u32) -> Result<SockAddrIn6, NetError> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let sock = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
         if let Some(v6) = sock.remote_v6 {
             return Ok(v6);
@@ -116,7 +116,7 @@ impl NetStack {
     }
 
     pub fn get_kev_filter(&self, sid: u32) -> Result<(u32, u32, u32), NetError> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let sock = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
         if sock.domain != AF_SYSTEM {
             return Err(NetError::BadFamily);
@@ -126,7 +126,7 @@ impl NetStack {
 
     pub fn bind_v6(&self, sid: u32, mut sa6: SockAddrIn6) -> Result<(), NetError> {
         let clean_sa6 = {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             let s = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
             if s.domain != AF_INET6 {
                 return Err(NetError::BadFamily);
@@ -240,7 +240,7 @@ impl NetStack {
         dst_override: Option<SockAddrIn6>,
     ) -> Result<usize, NetError> {
         let (is_icmp, sock_type, dst6, local_mac) = {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             let sock = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
             let d = dst_override
                 .or(sock.remote_v6)
@@ -291,7 +291,7 @@ impl NetStack {
         let pf_ifn: &[u8] = if if_idx == 2 { b"en0" } else { b"lo0" };
         if self.pf.is_running() {
             let (sp, dp) = crate::pf::extract_pf_l4_ports(IPPROTO_ICMPV6, payload);
-            let now_us = self.inner.lock().clock_us;
+            let now_us = self.inner.read().clock_us;
             if self.pf.evaluate_ipv6(PF_OUT, pf_ifn, IPPROTO_ICMPV6, dst6.addr, sp, dst6.addr, dp, 40 + payload.len(), now_us) == PF_DROP {
                 return Err(NetError::PacketFiltered);
             }
@@ -312,7 +312,7 @@ impl NetStack {
             }
             if self.pf.is_running() {
                 let (sp, dp) = crate::pf::extract_pf_l4_ports(IPPROTO_ICMPV6, &reply);
-                let now_us = self.inner.lock().clock_us;
+                let now_us = self.inner.read().clock_us;
                 if self.pf.evaluate_ipv6(PF_IN, pf_ifn, IPPROTO_ICMPV6, dst6.addr, sp, dst6.addr, dp, 40 + reply.len(), now_us) == PF_DROP {
                     return Ok(payload.len());
                 }

@@ -17,8 +17,8 @@ extern crate alloc;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqSpinGuard, IrqSpinLock};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 pub mod consts;
 pub mod consts_route;
@@ -98,40 +98,83 @@ pub(crate) struct NetStackInner {
     pub(crate) tcp_metrics: TcpTransportMetrics,
 }
 
-/// `IrqSpinLock<NetStackInner>` wrapper whose guard updates an `AtomicUsize` shadow count
-/// of `nic_tx_queue.len()` on drop (while the lock is still held) so idle NIC TX polls skip
-/// acquiring the spinlock completely without modifying any sibling module.
+/// `IrqRwLock<NetStackInner>` wrapper whose write guard updates atomic shadow counters
+/// on drop (strictly while the write lock is still held) so idle NIC TX drains, idle TCP
+/// retransmit ticks, `socket_nosigpipe` queries, and stale `sync_clock_us` calls skip
+/// acquiring the write lock completely, while read-only queries share `.read()`.
 pub(crate) struct SyncedTxQueueLock {
-    inner: IrqSpinLock<NetStackInner>,
+    inner: IrqRwLock<NetStackInner>,
     pending_tx_frames: AtomicUsize,
+    active_rtx_sids: AtomicUsize,
+    active_sockets: AtomicUsize,
+    active_so_nosigpipe: AtomicUsize,
+    clock_us_shadow: AtomicU64,
 }
 
 impl SyncedTxQueueLock {
     fn new(inner: NetStackInner) -> Self {
-        let initial = inner.nic_tx_queue.len();
+        let pending_tx = inner.nic_tx_queue.len();
+        let active_rtx = inner.rtx_active_sids.len();
+        let active_socks = inner.sockets.len();
+        let active_nosigpipe = inner.sockets.values().filter(|s| s.so_nosigpipe).count();
+        let clock_us = inner.clock_us;
         Self {
-            inner: IrqSpinLock::new(inner),
-            pending_tx_frames: AtomicUsize::new(initial),
+            inner: IrqRwLock::new(inner),
+            pending_tx_frames: AtomicUsize::new(pending_tx),
+            active_rtx_sids: AtomicUsize::new(active_rtx),
+            active_sockets: AtomicUsize::new(active_socks),
+            active_so_nosigpipe: AtomicUsize::new(active_nosigpipe),
+            clock_us_shadow: AtomicU64::new(clock_us),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read(&self) -> IrqRwReadGuard<'_, NetStackInner> {
+        self.inner.read()
+    }
+
+    #[inline]
+    pub(crate) fn write(&self) -> SyncedNetStackGuard<'_> {
+        SyncedNetStackGuard {
+            guard: self.inner.write(),
+            lock: self,
         }
     }
 
     #[inline]
     pub(crate) fn lock(&self) -> SyncedNetStackGuard<'_> {
-        SyncedNetStackGuard {
-            guard: self.inner.lock(),
-            pending_tx_frames: &self.pending_tx_frames,
-        }
+        self.write()
     }
 
     #[inline]
     pub(crate) fn pending_tx_frame_count(&self) -> usize {
         self.pending_tx_frames.load(Ordering::Acquire)
     }
+
+    #[inline]
+    pub(crate) fn active_rtx_sid_count(&self) -> usize {
+        self.active_rtx_sids.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn active_socket_count(&self) -> usize {
+        self.active_sockets.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn active_so_nosigpipe_count(&self) -> usize {
+        self.active_so_nosigpipe.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn clock_us_shadow(&self) -> u64 {
+        self.clock_us_shadow.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) struct SyncedNetStackGuard<'a> {
-    guard: IrqSpinGuard<'a, NetStackInner>,
-    pending_tx_frames: &'a AtomicUsize,
+    guard: IrqRwWriteGuard<'a, NetStackInner>,
+    lock: &'a SyncedTxQueueLock,
 }
 
 impl Deref for SyncedNetStackGuard<'_> {
@@ -153,8 +196,28 @@ impl DerefMut for SyncedNetStackGuard<'_> {
 impl Drop for SyncedNetStackGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.pending_tx_frames
+        // Strictly before `self.guard` releases the write lock.
+        self.lock
+            .pending_tx_frames
             .store(self.guard.nic_tx_queue.len(), Ordering::Release);
+        self.lock
+            .active_rtx_sids
+            .store(self.guard.rtx_active_sids.len(), Ordering::Release);
+        self.lock
+            .active_sockets
+            .store(self.guard.sockets.len(), Ordering::Release);
+        let nosigpipe_cnt = self
+            .guard
+            .sockets
+            .values()
+            .filter(|s| s.so_nosigpipe)
+            .count();
+        self.lock
+            .active_so_nosigpipe
+            .store(nosigpipe_cnt, Ordering::Release);
+        self.lock
+            .clock_us_shadow
+            .store(self.guard.clock_us, Ordering::Release);
     }
 }
 
@@ -166,7 +229,7 @@ pub struct NetStack {
 
 impl NetStack {
     pub fn socket_rcv_nxt(&self, sock_id: u32) -> Option<u32> {
-        self.inner.lock().sockets.get(&sock_id).map(|s| s.rcv_nxt)
+        self.inner.read().sockets.get(&sock_id).map(|s| s.rcv_nxt)
     }
 
     pub fn set_unix_socket_path(&self, sid: u32, path: &str) {
@@ -177,8 +240,11 @@ impl NetStack {
     }
 
     pub fn socket_nosigpipe(&self, sid: SocketId) -> bool {
+        if self.inner.active_so_nosigpipe_count() == 0 {
+            return false;
+        }
         self.inner
-            .lock()
+            .read()
             .sockets
             .get(&sid)
             .is_some_and(|s| s.so_nosigpipe)
@@ -251,7 +317,7 @@ impl NetStack {
     }
 
     pub fn lookup_arp(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
-        self.inner.lock().arp_cache.get(&ip).copied()
+        self.inner.read().arp_cache.get(&ip).copied()
     }
 
     pub fn insert_arp_entry(&self, ip: [u8; 4], mac: [u8; 6]) {
@@ -259,14 +325,17 @@ impl NetStack {
     }
 
     pub fn sync_clock_us(&self, now_us: u64) {
-        let mut g = self.inner.lock();
+        if self.inner.clock_us_shadow() >= now_us {
+            return;
+        }
+        let mut g = self.inner.write();
         if now_us > g.clock_us {
             g.clock_us = now_us;
         }
     }
 
     pub fn socket_type(&self, sid: u32) -> Result<i32, NetError> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         Ok(g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?.sock_type)
     }
 
@@ -279,7 +348,7 @@ impl NetStack {
     }
 
     pub fn getsockname(&self, sid: u32) -> Result<SockAddrIn, NetError> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let sock = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
         Ok(sock.local.unwrap_or(SockAddrIn {
             ip: g.local_ip,
@@ -288,9 +357,15 @@ impl NetStack {
     }
 
     pub fn getpeername(&self, sid: u32) -> Result<SockAddrIn, NetError> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let sock = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
         sock.remote.ok_or(NetError::NotConnected)
+    }
+
+    /// Lock-free snapshot of the number of open sockets in the socket table.
+    #[inline]
+    pub fn active_socket_count(&self) -> usize {
+        self.inner.active_socket_count()
     }
 
     pub fn queue_arp_request(&self, target_ip: [u8; 4]) {

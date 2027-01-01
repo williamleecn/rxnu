@@ -115,7 +115,7 @@ impl NetStack {
 
     pub fn is_socket_shut_wr(&self, sid: u32) -> bool {
         self.inner
-            .lock()
+            .read()
             .half_close
             .get(&sid)
             .is_some_and(|m| m.shut_wr)
@@ -123,7 +123,7 @@ impl NetStack {
 
     pub fn is_socket_shut_rd(&self, sid: u32) -> bool {
         self.inner
-            .lock()
+            .read()
             .half_close
             .get(&sid)
             .is_some_and(|m| m.shut_rd)
@@ -132,7 +132,7 @@ impl NetStack {
     /// Exact unread payload byte count for `getsockopt(SO_NREAD)` (`0x1020`) and `ioctl(FIONREAD)`
     /// (`0` at empty stream EOF, never `1`).
     pub fn readable_bytes(&self, sid: u32) -> usize {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let Some(sock) = g.sockets.get(&sid) else {
             return 0;
         };
@@ -147,7 +147,7 @@ impl NetStack {
 
     /// Returns `(eof, last_error)` for `kqueue` `EVFILT_READ` `EV_EOF` and BSD socket inspection.
     pub fn socket_eof_and_error(&self, sid: u32) -> (bool, i32) {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let Some(sock) = g.sockets.get(&sid) else {
             return (false, 0);
         };
@@ -156,7 +156,7 @@ impl NetStack {
 
     /// Returns `(readable_items_or_bytes, is_writable)` for `poll`/`select` and `kqueue` `EVFILT_READ` / `EVFILT_WRITE`!
     pub fn poll_readiness(&self, sid: u32) -> (usize, bool) {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let Some(sock) = g.sockets.get(&sid) else {
             return (0, false);
         };
@@ -197,7 +197,7 @@ impl NetStack {
 
     /// Returns XNU `EVFILT_SOCK (-13)` lifecycle/error state (`filt_sockev_common`) for `sid`.
     pub fn poll_sock_event_state(&self, sid: u32) -> Option<SockEventState> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let sock = g.sockets.get(&sid)?;
         let hc = g.half_close.get(&sid).copied().unwrap_or_default();
         let is_dgram = sock.sock_type == SOCK_DGRAM;

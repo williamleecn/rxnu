@@ -20,7 +20,8 @@ impl SyscallRejectSubsystem {
         }
 
         let denied = {
-            let table = self.pid_masks.read();
+            let shard = &self.pid_masks[syscall_reject_shard_index(proc.pid)];
+            let table = shard.0.read();
             match table.get(&proc.pid) {
                 Some(mask) => mask.is_denied(syscall_num),
                 None => false,
@@ -70,18 +71,29 @@ impl SyscallRejectSubsystem {
     }
 
     /// Propagates a parent process's `PidRejectMask` (including `locked` state) to `child_pid` on `fork`.
+    /// Never holds two shard locks simultaneously.
     pub fn inherit_on_fork(&self, parent_pid: u32, child_pid: u32) {
         if self.active_polarized_pids.load(Ordering::Acquire) == 0 || parent_pid == child_pid {
             return;
         }
-        let mut table = self.pid_masks.write();
-        if let Some(&parent_mask) = table.get(&parent_pid) {
-            table.insert(child_pid, parent_mask);
+        let parent_shard = &self.pid_masks[syscall_reject_shard_index(parent_pid)];
+        let parent_mask = parent_shard.0.read().get(&parent_pid).copied();
+
+        let child_shard = &self.pid_masks[syscall_reject_shard_index(child_pid)];
+        if let Some(mask) = parent_mask {
+            let mut child_table = child_shard.0.write();
+            if child_table.insert(child_pid, mask).is_none() {
+                self.active_polarized_pids.fetch_add(1, Ordering::AcqRel);
+            }
         } else {
-            table.remove(&child_pid);
+            if !child_shard.0.read().contains_key(&child_pid) {
+                return;
+            }
+            let mut child_table = child_shard.0.write();
+            if child_table.remove(&child_pid).is_some() {
+                self.active_polarized_pids.fetch_sub(1, Ordering::AcqRel);
+            }
         }
-        self.active_polarized_pids
-            .store(table.len(), Ordering::Release);
     }
 
     /// Removes `pid`'s syscall rejection entry upon process exit/reap.
@@ -89,16 +101,26 @@ impl SyscallRejectSubsystem {
         if self.active_polarized_pids.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut table = self.pid_masks.write();
+        let shard = &self.pid_masks[syscall_reject_shard_index(pid)];
+        if !shard.0.read().contains_key(&pid) {
+            return;
+        }
+        let mut table = shard.0.write();
         if table.remove(&pid).is_some() {
-            self.active_polarized_pids
-                .store(table.len(), Ordering::Release);
+            self.active_polarized_pids.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
     /// Returns a snapshot of `pid`'s active `PidRejectMask`, if any.
     pub fn pid_mask_snapshot(&self, pid: u32) -> Option<PidRejectMask> {
-        self.pid_masks.read().get(&pid).copied()
+        if self.active_polarized_pids.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.pid_masks[syscall_reject_shard_index(pid)]
+            .0
+            .read()
+            .get(&pid)
+            .copied()
     }
 
     #[inline]

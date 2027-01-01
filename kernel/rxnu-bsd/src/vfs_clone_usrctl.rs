@@ -13,15 +13,77 @@ mod vfs_clone_usrctl_p62;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::mac_label_consts::MAC_DEFAULT_VNODE_LABEL;
 use crate::proc::BsdProcess;
 use crate::vfs::xattr_firmlink::XATTR_NOFOLLOW;
 use crate::vfs::VfsEntry;
+
+struct SyncedBTreeMapWriteGuard<'a, K, V> {
+    guard: IrqRwWriteGuard<'a, BTreeMap<K, V>>,
+    active_count: &'a AtomicUsize,
+}
+
+impl<K, V> Deref for SyncedBTreeMapWriteGuard<'_, K, V> {
+    type Target = BTreeMap<K, V>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<K, V> DerefMut for SyncedBTreeMapWriteGuard<'_, K, V> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<K, V> Drop for SyncedBTreeMapWriteGuard<'_, K, V> {
+    #[inline]
+    fn drop(&mut self) {
+        // Store the exact post-mutation count strictly before `IrqRwWriteGuard` releases the lock.
+        self.active_count.store(self.guard.len(), Ordering::Release);
+    }
+}
+
+struct SyncedBTreeMap<K, V> {
+    inner: IrqRwLock<BTreeMap<K, V>>,
+    active_count: AtomicUsize,
+}
+
+impl<K, V> SyncedBTreeMap<K, V> {
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(BTreeMap::new()),
+            active_count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn has_active(&self) -> bool {
+        self.active_count.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<K, V>> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> SyncedBTreeMapWriteGuard<'_, K, V> {
+        SyncedBTreeMapWriteGuard {
+            guard: self.inner.write(),
+            active_count: &self.active_count,
+        }
+    }
+}
 
 /// Extracts the normalized parent directory path of `norm_path`.
 #[inline]
@@ -56,10 +118,10 @@ fn is_same_or_descendant_path(cand: &str, ancestor: &str) -> bool {
 
 /// Kernel-wide `RamFs` Copy-on-Write File/Tree Cloning (`#462` / `#517`), `objid` Direct-Open
 /// Index (`#479 openbyid_np`), Darwin `UID <-> UUID` Identity Mapper (`#293 identitysvc`), and
-/// `#445 usrctl` Controller backed by `IrqRwLock` and lock-free `AtomicU64` counters.
+/// `#445 usrctl` Controller backed by `Drop`-synced `IrqRwLock` and lock-free `AtomicU64` counters.
 pub struct VfsCloneUsrctlSubsystem {
-    objid_index: IrqRwLock<BTreeMap<u64, String>>,
-    cloned_mac_labels: IrqRwLock<BTreeMap<String, String>>,
+    objid_index: SyncedBTreeMap<u64, String>,
+    cloned_mac_labels: SyncedBTreeMap<String, String>,
     clone_ops: AtomicU64,
     fclone_ops: AtomicU64,
     cloned_bytes: AtomicU64,
@@ -79,8 +141,8 @@ impl VfsCloneUsrctlSubsystem {
     /// Creates an empty `VfsCloneUsrctlSubsystem` with zeroed VFS clone, `openbyid_np`, `identitysvc`, and `usrctl` state.
     pub const fn new() -> Self {
         Self {
-            objid_index: IrqRwLock::new(BTreeMap::new()),
-            cloned_mac_labels: IrqRwLock::new(BTreeMap::new()),
+            objid_index: SyncedBTreeMap::new(),
+            cloned_mac_labels: SyncedBTreeMap::new(),
             clone_ops: AtomicU64::new(0),
             fclone_ops: AtomicU64::new(0),
             cloned_bytes: AtomicU64::new(0),
@@ -129,12 +191,18 @@ impl VfsCloneUsrctlSubsystem {
     /// Looks up an indexed canonical `RamFs` path by 64-bit `objid` (`st_ino`).
     #[inline]
     pub fn lookup_indexed_path(&self, objid: u64) -> Option<String> {
+        if !self.objid_index.has_active() {
+            return None;
+        }
         self.objid_index.read().get(&objid).cloned()
     }
 
     /// Looks up a MAC label propagated onto `dst_path` during `clonefileat` / `fclonefileat`.
     #[inline]
     pub fn lookup_cloned_mac_label(&self, path: &str) -> Option<String> {
+        if !self.cloned_mac_labels.has_active() {
+            return None;
+        }
         self.cloned_mac_labels.read().get(path).cloned()
     }
 

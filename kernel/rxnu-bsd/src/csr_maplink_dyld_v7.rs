@@ -277,6 +277,7 @@ pub(super) fn handle_mwl_v7(
             .map_err(Errno::from_kern_return)?;
     }
     subsys.maplink_calls.fetch_add(1, Ordering::Relaxed);
+    subsys.active_maplinks.fetch_add(1, Ordering::AcqRel);
     subsys
         .linked_regions
         .fetch_add(region_count as u64, Ordering::Relaxed);

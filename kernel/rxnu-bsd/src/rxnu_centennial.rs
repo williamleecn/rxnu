@@ -10,15 +10,82 @@ pub use crate::rxnu_centennial_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use rxnu_mach::vm::VmProt;
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
 use crate::vfs::{normalize_vfs_path, resolve_cwd_path, VfsEntry};
+
+struct SyncedBTreeMapWriteGuard<'a, K, V> {
+    guard: IrqRwWriteGuard<'a, BTreeMap<K, V>>,
+    active_count: &'a AtomicUsize,
+}
+
+impl<K, V> Deref for SyncedBTreeMapWriteGuard<'_, K, V> {
+    type Target = BTreeMap<K, V>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<K, V> DerefMut for SyncedBTreeMapWriteGuard<'_, K, V> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<K, V> Drop for SyncedBTreeMapWriteGuard<'_, K, V> {
+    #[inline]
+    fn drop(&mut self) {
+        // Store the exact post-mutation count strictly before `IrqRwWriteGuard` releases the lock.
+        self.active_count.store(self.guard.len(), Ordering::Release);
+    }
+}
+
+struct SyncedBTreeMap<K, V> {
+    inner: IrqRwLock<BTreeMap<K, V>>,
+    active_count: AtomicUsize,
+}
+
+impl<K, V> SyncedBTreeMap<K, V> {
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(BTreeMap::new()),
+            active_count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn has_active(&self) -> bool {
+        self.active_count.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    fn active_len(&self) -> usize {
+        self.active_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<K, V>> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> SyncedBTreeMapWriteGuard<'_, K, V> {
+        SyncedBTreeMapWriteGuard {
+            guard: self.inner.write(),
+            active_count: &self.active_count,
+        }
+    }
+}
 
 /// Per-thread kernel tracking descriptor registered by `#360 bsdthread_create`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +124,8 @@ fn resolve_existing_directory(proc: &BsdProcess, raw_path: &str) -> BsdResult<St
 /// Kernel-wide Stage M100 Centennial subsystem managing Darwin `#360 bsdthread_create` /
 /// `#361 bsdthread_terminate` user thread allocations and `#537 pivot_root` container rootfs pivots.
 pub struct RxnuCentennialSubsystem {
-    threads: IrqRwLock<BTreeMap<(u32, u64), BsdThreadRecord>>,
-    pivots: IrqRwLock<BTreeMap<u32, PivotRootRecord>>,
+    threads: SyncedBTreeMap<(u32, u64), BsdThreadRecord>,
+    pivots: SyncedBTreeMap<u32, PivotRootRecord>,
     next_stack_slot: AtomicU64,
     threads_created: AtomicU64,
     threads_terminated: AtomicU64,
@@ -76,8 +143,8 @@ impl RxnuCentennialSubsystem {
     /// Creates an empty `RxnuCentennialSubsystem` with zeroed thread and container pivot counters.
     pub const fn new() -> Self {
         Self {
-            threads: IrqRwLock::new(BTreeMap::new()),
-            pivots: IrqRwLock::new(BTreeMap::new()),
+            threads: SyncedBTreeMap::new(),
+            pivots: SyncedBTreeMap::new(),
             next_stack_slot: AtomicU64::new(0),
             threads_created: AtomicU64::new(0),
             threads_terminated: AtomicU64::new(0),
@@ -88,7 +155,7 @@ impl RxnuCentennialSubsystem {
 
     #[inline]
     pub fn active_threads_count(&self) -> usize {
-        self.threads.read().len()
+        self.threads.active_len()
     }
 
     #[inline]
@@ -103,7 +170,7 @@ impl RxnuCentennialSubsystem {
 
     #[inline]
     pub fn active_pivots_count(&self) -> usize {
-        self.pivots.read().len()
+        self.pivots.active_len()
     }
 
     #[inline]
@@ -119,19 +186,39 @@ impl RxnuCentennialSubsystem {
     /// Looks up a live `BsdThreadRecord` for `(pid, pthread_va)`.
     #[inline]
     pub fn lookup_thread(&self, pid: u32, pthread_va: u64) -> Option<BsdThreadRecord> {
+        if !self.threads.has_active() {
+            return None;
+        }
         self.threads.read().get(&(pid, pthread_va)).copied()
     }
 
     /// Looks up the active `PivotRootRecord` for `pid`, if pivoted.
     #[inline]
     pub fn lookup_pivot(&self, pid: u32) -> Option<PivotRootRecord> {
+        if !self.pivots.has_active() {
+            return None;
+        }
         self.pivots.read().get(&pid).cloned()
     }
 
     /// Releases any residual BSD thread records and active container root pivot when `pid` exits.
     pub fn cleanup_on_exit(&self, pid: u32) {
-        self.threads.write().retain(|&(owner_pid, _), _| owner_pid != pid);
-        let _ = self.pivots.write().remove(&pid);
+        if self.threads.has_active() {
+            let has_thread = self
+                .threads
+                .read()
+                .range((pid, 0)..=(pid, u64::MAX))
+                .next()
+                .is_some();
+            if has_thread {
+                self.threads
+                    .write()
+                    .retain(|&(owner_pid, _), _| owner_pid != pid);
+            }
+        }
+        if self.pivots.has_active() && self.pivots.read().contains_key(&pid) {
+            let _ = self.pivots.write().remove(&pid);
+        }
     }
 
     /// Records a live 4-core SMP scheduler `#360 bsdthread_create` Ring-3 thread spawn.
@@ -232,7 +319,9 @@ impl RxnuCentennialSubsystem {
         let _kport = frame.arg2_rdx as u32;
         let _joinsem_or_ulock = frame.arg3_r10 as u32;
 
-        let removed = {
+        let removed = if !self.threads.has_active() {
+            None
+        } else {
             let mut threads = self.threads.write();
             if let Some(rec) = threads.remove(&(proc.pid, freeaddr)) {
                 Some(rec)
@@ -304,6 +393,9 @@ impl RxnuCentennialSubsystem {
         }
 
         if new_rootfs == PIVOT_ROOT_CANONICAL_ROOT {
+            if !self.pivots.has_active() {
+                return Err(Errno::Einval);
+            }
             let mut pivots = self.pivots.write();
             if pivots.remove(&proc.pid).is_none() {
                 return Err(Errno::Einval);
@@ -328,10 +420,10 @@ impl RxnuCentennialSubsystem {
         format!(
             "milestones={} active_threads={} threads_created={} threads_terminated={} active_pivots={} pivot_ops={} rollbacks={}",
             RXNU_CENTENNIAL_MILESTONE_COUNT,
-            self.threads.read().len(),
+            self.threads.active_len(),
             self.threads_created.load(Ordering::Relaxed),
             self.threads_terminated.load(Ordering::Relaxed),
-            self.pivots.read().len(),
+            self.pivots.active_len(),
             self.pivot_ops.load(Ordering::Relaxed),
             self.pivot_rollbacks.load(Ordering::Relaxed),
         )

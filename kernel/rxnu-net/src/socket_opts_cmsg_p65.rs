@@ -110,7 +110,7 @@ impl NetStack {
     }
 
     pub fn inspect_socket(&self, sid: u32) -> Option<SocketInspectSnapshot> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let s = g.sockets.get(&sid)?;
         let family = s.domain as i32;
         let protocol = match s.proto_kind {

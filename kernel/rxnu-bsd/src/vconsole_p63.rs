@@ -75,7 +75,7 @@ impl VirtioConsoleSubsystem {
                 if arg_va == 0 {
                     return Err(Errno::Efault);
                 }
-                let t = self.inner.lock().termios.unwrap_or_default();
+                let t = self.inner.read().termios.unwrap_or_default();
                 proc.task
                     .vm
                     .lock()
@@ -94,7 +94,7 @@ impl VirtioConsoleSubsystem {
                     .read_user_bytes(arg_va, DarwinTermios::SIZE)
                     .map_err(Errno::from_kern_return)?;
                 let decoded = DarwinTermios::decode(&raw)?;
-                let mut g = self.inner.lock();
+                let mut g = self.write_inner();
                 if cmd == TIOCSETAF {
                     g.rx_ring.clear();
                 }
@@ -119,7 +119,7 @@ impl VirtioConsoleSubsystem {
                 if arg_va == 0 {
                     return Err(Errno::Efault);
                 }
-                let pgid = self.inner.lock().fg_pgid as i32;
+                let pgid = self.inner.read().fg_pgid as i32;
                 proc.task
                     .vm
                     .lock()
@@ -141,7 +141,7 @@ impl VirtioConsoleSubsystem {
                 if pgid <= 0 {
                     return Err(Errno::Einval);
                 }
-                self.inner.lock().fg_pgid = pgid as u32;
+                self.write_inner().fg_pgid = pgid as u32;
                 Ok(0)
             }
             TIOCDRAIN | TIOCSCTTY | TIOCNOTTY | TIOCSBRK | TIOCCBRK | TIOCSETD => Ok(0),

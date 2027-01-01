@@ -11,11 +11,14 @@ pub type HwDisplayModesFn = fn() -> Vec<(u32, u32)>;
 pub type HwDisplaySwitchFn = fn(u32, u32) -> Result<(u32, u32, u64, u64), Errno>;
 pub type HwDisplaySummaryFn = fn() -> String;
 
-static GLOBAL_HW_DISPLAY_EDID_HOOK: IrqSpinLock<Option<HwDisplayEdidFn>> = IrqSpinLock::new(None);
-static GLOBAL_HW_DISPLAY_MODES_HOOK: IrqSpinLock<Option<HwDisplayModesFn>> = IrqSpinLock::new(None);
-static GLOBAL_HW_DISPLAY_SWITCH_HOOK: IrqSpinLock<Option<HwDisplaySwitchFn>> = IrqSpinLock::new(None);
-static GLOBAL_HW_DISPLAY_SUMMARY_HOOK: IrqSpinLock<Option<HwDisplaySummaryFn>> =
-    IrqSpinLock::new(None);
+static GLOBAL_HW_DISPLAY_EDID_HOOK: IrqRwLock<Option<HwDisplayEdidFn>> = IrqRwLock::new(None);
+static GLOBAL_HW_DISPLAY_MODES_HOOK: IrqRwLock<Option<HwDisplayModesFn>> = IrqRwLock::new(None);
+static GLOBAL_HW_DISPLAY_SWITCH_HOOK: IrqRwLock<Option<HwDisplaySwitchFn>> = IrqRwLock::new(None);
+static GLOBAL_HW_DISPLAY_SUMMARY_HOOK: IrqRwLock<Option<HwDisplaySummaryFn>> = IrqRwLock::new(None);
+static HAS_HW_DISPLAY_EDID_HOOK: AtomicBool = AtomicBool::new(false);
+static HAS_HW_DISPLAY_MODES_HOOK: AtomicBool = AtomicBool::new(false);
+static HAS_HW_DISPLAY_SWITCH_HOOK: AtomicBool = AtomicBool::new(false);
+static HAS_HW_DISPLAY_SUMMARY_HOOK: AtomicBool = AtomicBool::new(false);
 
 pub fn register_hw_display_edid_hooks(
     edid_fn: Option<HwDisplayEdidFn>,
@@ -23,10 +26,25 @@ pub fn register_hw_display_edid_hooks(
     switch_fn: Option<HwDisplaySwitchFn>,
     summary_fn: Option<HwDisplaySummaryFn>,
 ) {
-    *GLOBAL_HW_DISPLAY_EDID_HOOK.lock() = edid_fn;
-    *GLOBAL_HW_DISPLAY_MODES_HOOK.lock() = modes_fn;
-    *GLOBAL_HW_DISPLAY_SWITCH_HOOK.lock() = switch_fn;
-    *GLOBAL_HW_DISPLAY_SUMMARY_HOOK.lock() = summary_fn;
+    let mut g_e = GLOBAL_HW_DISPLAY_EDID_HOOK.write();
+    *g_e = edid_fn;
+    HAS_HW_DISPLAY_EDID_HOOK.store(edid_fn.is_some(), Ordering::Release);
+    drop(g_e);
+
+    let mut g_m = GLOBAL_HW_DISPLAY_MODES_HOOK.write();
+    *g_m = modes_fn;
+    HAS_HW_DISPLAY_MODES_HOOK.store(modes_fn.is_some(), Ordering::Release);
+    drop(g_m);
+
+    let mut g_sw = GLOBAL_HW_DISPLAY_SWITCH_HOOK.write();
+    *g_sw = switch_fn;
+    HAS_HW_DISPLAY_SWITCH_HOOK.store(switch_fn.is_some(), Ordering::Release);
+    drop(g_sw);
+
+    let mut g_sum = GLOBAL_HW_DISPLAY_SUMMARY_HOOK.write();
+    *g_sum = summary_fn;
+    HAS_HW_DISPLAY_SUMMARY_HOOK.store(summary_fn.is_some(), Ordering::Release);
+    drop(g_sum);
 }
 
 fn build_synthetic_edid_128(pref_w: u32, pref_h: u32) -> [u8; 128] {
@@ -95,11 +113,13 @@ impl DisplayControlSubsystem {
     }
 
     pub fn snapshot_edid_bytes(&self) -> Vec<u8> {
-        let edid_cb = *GLOBAL_HW_DISPLAY_EDID_HOOK.lock();
-        if let Some(cb) = edid_cb {
-            let hw = cb();
-            if hw.len() >= 128 {
-                return hw;
+        if HAS_HW_DISPLAY_EDID_HOOK.load(Ordering::Acquire) {
+            let edid_cb = *GLOBAL_HW_DISPLAY_EDID_HOOK.read();
+            if let Some(cb) = edid_cb {
+                let hw = cb();
+                if hw.len() >= 128 {
+                    return hw;
+                }
             }
         }
         build_synthetic_edid_128(
@@ -120,11 +140,13 @@ impl DisplayControlSubsystem {
     }
 
     fn supported_modes(&self) -> Vec<(u32, u32)> {
-        let modes_cb = *GLOBAL_HW_DISPLAY_MODES_HOOK.lock();
-        if let Some(cb) = modes_cb {
-            let m = cb();
-            if !m.is_empty() {
-                return m;
+        if HAS_HW_DISPLAY_MODES_HOOK.load(Ordering::Acquire) {
+            let modes_cb = *GLOBAL_HW_DISPLAY_MODES_HOOK.read();
+            if let Some(cb) = modes_cb {
+                let m = cb();
+                if !m.is_empty() {
+                    return m;
+                }
             }
         }
         vec![
@@ -139,9 +161,11 @@ impl DisplayControlSubsystem {
     }
 
     pub fn format_summary(&self) -> String {
-        let sum_cb = *GLOBAL_HW_DISPLAY_SUMMARY_HOOK.lock();
-        if let Some(cb) = sum_cb {
-            return cb();
+        if HAS_HW_DISPLAY_SUMMARY_HOOK.load(Ordering::Acquire) {
+            let sum_cb = *GLOBAL_HW_DISPLAY_SUMMARY_HOOK.read();
+            if let Some(cb) = sum_cb {
+                return cb();
+            }
         }
         let (aw, ah) = self.active_mode();
         let modes = self.supported_modes();
@@ -230,7 +254,11 @@ impl DisplayControlSubsystem {
                     return Err(Errno::Einval);
                 }
 
-                let sw_cb = *GLOBAL_HW_DISPLAY_SWITCH_HOOK.lock();
+                let sw_cb = if HAS_HW_DISPLAY_SWITCH_HOOK.load(Ordering::Acquire) {
+                    *GLOBAL_HW_DISPLAY_SWITCH_HOOK.read()
+                } else {
+                    None
+                };
                 let (act_w, act_h, sw, flips) = if let Some(cb) = sw_cb {
                     let res = cb(req_w, req_h)?;
                     self.active_width.store(res.0, Ordering::Release);

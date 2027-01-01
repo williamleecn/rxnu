@@ -12,8 +12,10 @@
 //! and `mach_memory_entry_*` (`4900..=4902`) live in `crate::vm_memory_entry_mig` and are re-exported here.
 
 use super::*;
+use alloc::collections::BTreeMap;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rxnu_hal::arch::USER_CANONICAL_LIMIT;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 
 pub use crate::vm_memory_entry_mig::*;
 
@@ -27,6 +29,80 @@ pub const VM_FLAGS_RETURN_4K_DATA_ADDR: i32 = 0x0080_0000;
 const VM_RETURN_DATA_ADDR_MASK: i32 = VM_FLAGS_RETURN_DATA_ADDR | VM_FLAGS_RETURN_4K_DATA_ADDR;
 /// `xnu/osfmk/mach/vm_prot.h`: `VM_PROT_IS_MASK = 0x40`.
 pub(crate) const VM_PROT_IS_MASK_FLAG: i32 = 0x40;
+const VM_MIG_TAG_SHARDS: usize = 16;
+const MAX_VM_MIG_TAGS_PER_SHARD: usize = 128;
+
+type VmMigEventHookFn = fn(u32, u32, u64, usize);
+
+#[repr(align(64))]
+struct VmMigTagShard(IrqRwLock<BTreeMap<(u32, u64), u8>>);
+
+impl VmMigTagShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+static VM_MIG_EVENT_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
+static VM_MIG_EVENT_HOOK: IrqRwLock<Option<VmMigEventHookFn>> = IrqRwLock::new(None);
+static VM_MIG_TAG_COUNT: AtomicUsize = AtomicUsize::new(0);
+static VM_MIG_TAG_SHARDS_TABLE: [VmMigTagShard; VM_MIG_TAG_SHARDS] = [
+    VmMigTagShard::new(), VmMigTagShard::new(), VmMigTagShard::new(), VmMigTagShard::new(),
+    VmMigTagShard::new(), VmMigTagShard::new(), VmMigTagShard::new(), VmMigTagShard::new(),
+    VmMigTagShard::new(), VmMigTagShard::new(), VmMigTagShard::new(), VmMigTagShard::new(),
+    VmMigTagShard::new(), VmMigTagShard::new(), VmMigTagShard::new(), VmMigTagShard::new(),
+];
+
+#[inline]
+fn vm_mig_tag_shard_idx(pid: u32, va: u64) -> usize {
+    let h = (pid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (va >> 12).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h ^ (h >> 32)) as usize) & (VM_MIG_TAG_SHARDS - 1)
+}
+
+#[inline]
+fn notify_vm_mig_event(mig_id: u32, pid: u32, va: u64, size: usize) {
+    if !VM_MIG_EVENT_HOOK_PRESENT.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(hook) = *VM_MIG_EVENT_HOOK.read() {
+        hook(mig_id, pid, va, size);
+    }
+}
+
+#[inline]
+fn record_vm_mig_user_tag(pid: u32, va: u64, tag: u8) {
+    if tag == 0 {
+        return;
+    }
+    let page_va = va & !0xFFFu64;
+    let idx = vm_mig_tag_shard_idx(pid, page_va);
+    let mut g = VM_MIG_TAG_SHARDS_TABLE[idx].0.write();
+    if let Some(slot) = g.get_mut(&(pid, page_va)) {
+        *slot = tag;
+        return;
+    }
+    if g.len() >= MAX_VM_MIG_TAGS_PER_SHARD && g.pop_first().is_some() {
+        VM_MIG_TAG_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+    if g.insert((pid, page_va), tag).is_none() {
+        VM_MIG_TAG_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn evict_vm_mig_user_tag(pid: u32, va: u64) {
+    if VM_MIG_TAG_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let page_va = va & !0xFFFu64;
+    let idx = vm_mig_tag_shard_idx(pid, page_va);
+    if VM_MIG_TAG_SHARDS_TABLE[idx].0.read().contains_key(&(pid, page_va)) {
+        if VM_MIG_TAG_SHARDS_TABLE[idx].0.write().remove(&(pid, page_va)).is_some() {
+            VM_MIG_TAG_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
 
 pub(self) fn validate_shared_overwrite_precheck(
     uses_hw: bool,
@@ -62,6 +138,60 @@ pub(self) fn validate_shared_overwrite_precheck(
 }
 
 impl IokitMigServer {
+    /// Registers an optional VM-MIG event hook `(mig_id, pid, va, size)`.
+    pub fn register_vm_mig_event_hook(hook: fn(u32, u32, u64, usize)) {
+        *VM_MIG_EVENT_HOOK.write() = Some(hook);
+        VM_MIG_EVENT_HOOK_PRESENT.store(true, Ordering::Release);
+    }
+
+    /// Returns whether the optional VM-MIG event hook is registered (0-lock).
+    #[inline]
+    pub fn vm_mig_event_hook_present() -> bool {
+        VM_MIG_EVENT_HOOK_PRESENT.load(Ordering::Acquire)
+    }
+
+    /// Returns the active entry count in the 16-shard VM-MIG user-tag table.
+    #[inline]
+    pub fn vm_mig_tracked_tag_count() -> usize {
+        VM_MIG_TAG_COUNT.load(Ordering::Acquire)
+    }
+
+    /// Looks up a tracked `VM_MAKE_TAG` user tag for `(pid, va)` (0-lock when table is empty).
+    #[inline]
+    pub fn lookup_vm_mig_user_tag(pid: u32, va: u64) -> Option<u8> {
+        if VM_MIG_TAG_COUNT.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let page_va = va & !0xFFFu64;
+        let idx = vm_mig_tag_shard_idx(pid, page_va);
+        VM_MIG_TAG_SHARDS_TABLE[idx].0.read().get(&(pid, page_va)).copied()
+    }
+
+    /// Clears all tracked VM-MIG user tags for `pid` (0-lock when table is empty).
+    pub fn clear_vm_mig_user_tags_for_pid(pid: u32) {
+        if VM_MIG_TAG_COUNT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        for shard in &VM_MIG_TAG_SHARDS_TABLE {
+            let has_pid = shard.0.read().range((pid, 0)..=(pid, u64::MAX)).next().is_some();
+            if !has_pid {
+                continue;
+            }
+            let mut g = shard.0.write();
+            let before = g.len();
+            g.retain(|&(p, _), _| p != pid);
+            let removed = before - g.len();
+            if removed > 0 {
+                VM_MIG_TAG_COUNT.fetch_sub(removed, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Returns the memory addresses of all 16 `VM_MIG_TAG_SHARDS_TABLE` 64B-aligned shards.
+    pub fn vm_mig_tag_shard_addrs() -> [usize; VM_MIG_TAG_SHARDS] {
+        core::array::from_fn(|i| &VM_MIG_TAG_SHARDS_TABLE[i] as *const VmMigTagShard as usize)
+    }
+
     pub(crate) fn srv_4800_mach_vm_allocate(
         &self,
         task: &MachTaskContext,
@@ -77,15 +207,18 @@ impl IokitMigServer {
         let user_tag = ((raw_flags >> 24) & 0xff) as u8;
         let anywhere = (flags & 0x0001) != 0;
         let overwrite = (flags & 0x4000) != 0;
+        let alloc_size = size.max(4096);
         let out_va = task.vm.lock().map_mach_vm_anonymous_lazy_tagged(
             addr_in,
             anywhere,
             overwrite,
-            size.max(4096),
+            alloc_size,
             0xFFF,
             rxnu_mach::vm::VmProt::RW,
             user_tag,
         )?;
+        record_vm_mig_user_tag(task.pid, out_va, user_tag);
+        notify_vm_mig_event(4800, task.pid, out_va, alloc_size);
         Ok(Self::encode_single_u64_reply(req_hdr, out_va))
     }
 
@@ -103,6 +236,8 @@ impl IokitMigServer {
             let page_va = addr & !0xFFFu64;
             let span = size.saturating_add((addr & 0xFFF) as usize);
             let _ = task.vm.lock().unmap_range(page_va, span);
+            evict_vm_mig_user_tag(task.pid, page_va);
+            notify_vm_mig_event(4801, task.pid, page_va, span);
         }
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
@@ -305,6 +440,8 @@ impl IokitMigServer {
                 user_tag,
             )?
         };
+        record_vm_mig_user_tag(task.pid, out_va, user_tag);
+        notify_vm_mig_event(4811, task.pid, out_va, size.max(4096));
         Ok(Self::encode_single_u64_reply(req_hdr, out_va))
     }
 }

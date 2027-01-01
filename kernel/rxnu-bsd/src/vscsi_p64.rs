@@ -19,13 +19,13 @@ pub type HwVscsiExecCdbFn = fn(u8, u16, &[u8], &[u8], usize) -> Option<(u8, u8, 
 
 /// Registers the live PCIe `1af4:1048` / `1af4:1004` `VirtioScsiController` CDB execution bridge hook.
 pub fn register_hw_vscsi_hook(hook: Option<HwVscsiExecCdbFn>) {
-    *GLOBAL_HW_VSCSI_HOOK.lock() = hook;
+    GLOBAL_HW_VSCSI_HOOK.set(hook);
 }
 
 /// Returns `true` when a live PCIe `VirtioScsiController` CDB bridge hook is registered.
 #[inline]
 pub fn has_hw_vscsi_pci() -> bool {
-    GLOBAL_HW_VSCSI_HOOK.lock().is_some()
+    GLOBAL_HW_VSCSI_HOOK.is_some()
 }
 
 impl VirtioScsiSubsystem {
@@ -41,7 +41,7 @@ impl VirtioScsiSubsystem {
             req.response_code = VIRTIO_SCSI_S_OK;
             req.scsi_status = SCSI_STATUS_CHECK_CONDITION;
             req.sense_prefix = build_illegal_request_sense(SCSI_ASC_LOGICAL_UNIT_NOT_SUPPORTED);
-            let mut g = self.inner.lock();
+            let mut g = self.write_inner();
             self.record_telemetry_locked(&mut g, hw_hook_present, opcode, 0);
             return Ok(());
         }
@@ -50,7 +50,7 @@ impl VirtioScsiSubsystem {
             SCSI_OP_TEST_UNIT_READY => {
                 req.response_code = VIRTIO_SCSI_S_OK;
                 req.scsi_status = SCSI_STATUS_GOOD;
-                let mut g = self.inner.lock();
+                let mut g = self.write_inner();
                 self.record_telemetry_locked(&mut g, hw_hook_present, opcode, 0);
                 Ok(())
             }
@@ -71,7 +71,7 @@ impl VirtioScsiSubsystem {
                 req.data[..copy_len].copy_from_slice(&std_inq[..copy_len]);
                 req.response_code = VIRTIO_SCSI_S_OK;
                 req.scsi_status = SCSI_STATUS_GOOD;
-                let mut g = self.inner.lock();
+                let mut g = self.write_inner();
                 self.record_telemetry_locked(&mut g, hw_hook_present, opcode, copy_len as u64);
                 Ok(())
             }
@@ -88,7 +88,7 @@ impl VirtioScsiSubsystem {
                 req.data[..copy_len].copy_from_slice(&cap[..copy_len]);
                 req.response_code = VIRTIO_SCSI_S_OK;
                 req.scsi_status = SCSI_STATUS_GOOD;
-                let mut g = self.inner.lock();
+                let mut g = self.write_inner();
                 self.record_telemetry_locked(&mut g, hw_hook_present, opcode, copy_len as u64);
                 Ok(())
             }
@@ -99,14 +99,14 @@ impl VirtioScsiSubsystem {
                     req.response_code = VIRTIO_SCSI_S_OK;
                     req.scsi_status = SCSI_STATUS_CHECK_CONDITION;
                     req.sense_prefix = build_illegal_request_sense(SCSI_ASC_LBA_OUT_OF_RANGE);
-                    let mut g = self.inner.lock();
+                    let mut g = self.write_inner();
                     self.record_telemetry_locked(&mut g, hw_hook_present, opcode, 0);
                     return Ok(());
                 }
                 if data_len < VSCSI_SECTOR_SIZE {
                     return Err(Errno::Einval);
                 }
-                let mut g = self.inner.lock();
+                let mut g = self.write_inner();
                 if req.data.iter().all(|&b| b == 0) {
                     g.ramdisk.remove(&lba);
                 } else {
@@ -129,14 +129,14 @@ impl VirtioScsiSubsystem {
                     req.response_code = VIRTIO_SCSI_S_OK;
                     req.scsi_status = SCSI_STATUS_CHECK_CONDITION;
                     req.sense_prefix = build_illegal_request_sense(SCSI_ASC_LBA_OUT_OF_RANGE);
-                    let mut g = self.inner.lock();
+                    let mut g = self.write_inner();
                     self.record_telemetry_locked(&mut g, hw_hook_present, opcode, 0);
                     return Ok(());
                 }
                 if data_len < VSCSI_SECTOR_SIZE {
                     return Err(Errno::Einval);
                 }
-                let mut g = self.inner.lock();
+                let mut g = self.write_inner();
                 if let Some(sector) = g.ramdisk.get(&lba) {
                     req.data = *sector;
                 } else {
@@ -156,7 +156,7 @@ impl VirtioScsiSubsystem {
                 req.response_code = VIRTIO_SCSI_S_OK;
                 req.scsi_status = SCSI_STATUS_CHECK_CONDITION;
                 req.sense_prefix = build_illegal_request_sense(SCSI_ASC_INVALID_COMMAND_OPCODE);
-                let mut g = self.inner.lock();
+                let mut g = self.write_inner();
                 self.record_telemetry_locked(&mut g, hw_hook_present, opcode, 0);
                 Ok(())
             }

@@ -17,7 +17,7 @@ impl VirtioGopScanoutMirror {
             return Ok(false);
         }
         let (prev_sid, prev_dims, prev_stride, mut page_ios, mut row_hashes, boot_cleaned) = {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             (
                 g.surface_id,
                 g.dims,
@@ -107,7 +107,7 @@ impl VirtioGopScanoutMirror {
                 }
             }
             let full_frame_bytes = (eff_w as u64) * (eff_h as u64) * 4;
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             g.surface_id = sid;
             g.dims = (eff_w, eff_h);
             g.stride_bytes = surf_stride;
@@ -116,6 +116,9 @@ impl VirtioGopScanoutMirror {
             g.boot_cleaned_up = true;
             g.active_cooldown = GOP_MIRROR_ACTIVE_COOLDOWN_SYNCS;
             g.full_syncs += 1;
+            self.surface_id_mirror.store(sid, Ordering::Release);
+            self.dims_mirror
+                .store(pack_dims(eff_w, eff_h), Ordering::Release);
             g.transferred_bytes = g.transferred_bytes.saturating_add(full_frame_bytes);
             g.dirty_pages_copied += copied_pages as u64;
             g.last_dirty_rects = vec![(0, 0, eff_w, eff_h)];
@@ -137,7 +140,7 @@ impl VirtioGopScanoutMirror {
         let (rects, dirty_pages) = match res {
             Ok(pair) => pair,
             Err(e) => {
-                let mut g = self.inner.lock();
+                let mut g = self.inner.write();
                 g.page_ios = page_ios;
                 g.row_hashes = row_hashes;
                 return Err(e);
@@ -145,7 +148,7 @@ impl VirtioGopScanoutMirror {
         };
 
         if rects.is_empty() {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             g.page_ios = page_ios;
             g.row_hashes = row_hashes;
             g.static_syncs += 1;
@@ -160,7 +163,7 @@ impl VirtioGopScanoutMirror {
         } else {
             Ok(())
         } {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             g.page_ios = page_ios;
             g.row_hashes = row_hashes;
             return Err(e);
@@ -171,7 +174,7 @@ impl VirtioGopScanoutMirror {
             .iter()
             .map(|&(_, _, rw, rh)| (rw as u64) * (rh as u64) * 4)
             .sum();
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         g.page_ios = page_ios;
         g.row_hashes = row_hashes;
         g.incremental_flushes += 1;

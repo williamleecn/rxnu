@@ -223,7 +223,7 @@ impl NetStack {
     /// Encodes `net.inet.{tcp,udp,raw}.pcblist_n` (`xnu/bsd/netinet/in_pcb.c` `get_pcblist_n`)
     /// in exact `#pragma pack(4)` + `ROUNDUP64` tagged `XSO_*` format for `/usr/sbin/netstat`!
     pub fn encode_pcblist_n(&self, target_proto: u8) -> Vec<u8> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let is_tcp = target_proto == IPPROTO_TCP;
         let matching: Vec<(&u32, &SocketEntry)> = g
             .sockets

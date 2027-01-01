@@ -10,7 +10,7 @@ use core::sync::atomic::Ordering;
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_net::{TcpState, SOCK_DGRAM};
 
-use super::{ConnectxAssocRecord, ConnectxSocketTarget, ConnectxSubsystem};
+use super::{connectx_shard_index, ConnectxAssocRecord, ConnectxSocketTarget, ConnectxSubsystem};
 use crate::connectx_consts::*;
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -154,7 +154,20 @@ impl ConnectxSubsystem {
             necp_checked,
             connected: true,
         };
-        self.assocs.write().insert(target, rec);
+        {
+            let shard_idx = connectx_shard_index(target);
+            let prev = self.assocs[shard_idx].0.write().insert(target, rec);
+            match prev {
+                None => {
+                    self.total_entries.fetch_add(1, Ordering::Release);
+                    self.active_assocs.fetch_add(1, Ordering::Release);
+                }
+                Some(old) if !old.connected => {
+                    self.active_assocs.fetch_add(1, Ordering::Release);
+                }
+                Some(_) => {}
+            }
+        }
         self.connectx_calls.fetch_add(1, Ordering::Relaxed);
         Ok(0)
     }
@@ -186,8 +199,22 @@ impl ConnectxSubsystem {
 
         let (target, _) = Self::resolve_socket_target(proc, fd)?;
 
+        let fast_empty = self.total_entries.load(Ordering::Acquire) == 0;
+        if fast_empty {
+            if cid != SAE_CONNID_ANY && cid != SAE_CONNID_ALL {
+                return Err(Errno::Einval);
+            }
+            if aid != SAE_ASSOCID_ANY && aid != SAE_ASSOCID_ALL {
+                return Err(Errno::Einval);
+            }
+            if !Self::is_transport_actively_connected(proc, target) {
+                return Err(Errno::Enotconn);
+            }
+        }
+
         {
-            let mut guard = self.assocs.write();
+            let shard_idx = connectx_shard_index(target);
+            let mut guard = self.assocs[shard_idx].0.write();
             if let Some(rec) = guard.get_mut(&target) {
                 if !rec.connected {
                     return Err(Errno::Enotconn);
@@ -199,6 +226,7 @@ impl ConnectxSubsystem {
                     return Err(Errno::Einval);
                 }
                 rec.connected = false;
+                self.active_assocs.fetch_sub(1, Ordering::Release);
             } else {
                 if cid != SAE_CONNID_ANY && cid != SAE_CONNID_ALL {
                     return Err(Errno::Einval);
@@ -224,6 +252,7 @@ impl ConnectxSubsystem {
                         connected: false,
                     },
                 );
+                self.total_entries.fetch_add(1, Ordering::Release);
             }
         }
 
@@ -257,12 +286,17 @@ impl ConnectxSubsystem {
         if aid == SAE_ASSOCID_ANY || aid == SAE_ASSOCID_ALL {
             return Err(Errno::Einval);
         }
+        if self.active_assocs.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Enoent);
+        }
 
         {
-            let guard = if let Some(g) = self.assocs.try_read() {
+            let shard_idx = connectx_shard_index(target);
+            let shard = &self.assocs[shard_idx].0;
+            let guard = if let Some(g) = shard.try_read() {
                 g
             } else {
-                self.assocs.read()
+                shard.read()
             };
             let Some(rec) = guard.get(&target).copied() else {
                 return Err(Errno::Enoent);
@@ -278,25 +312,53 @@ impl ConnectxSubsystem {
     }
 
     pub fn lookup_socket_assoc(&self, target: ConnectxSocketTarget) -> Option<ConnectxAssocRecord> {
-        let guard = if let Some(g) = self.assocs.try_read() {
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let shard_idx = connectx_shard_index(target);
+        let shard = &self.assocs[shard_idx].0;
+        let guard = if let Some(g) = shard.try_read() {
             g
         } else {
-            self.assocs.read()
+            shard.read()
         };
         guard.get(&target).copied()
     }
 
     pub fn active_assoc_count(&self) -> usize {
-        let guard = if let Some(g) = self.assocs.try_read() {
-            g
-        } else {
-            self.assocs.read()
-        };
-        guard.values().filter(|r| r.connected).count()
+        self.active_assocs.load(Ordering::Acquire)
     }
 
     pub fn cleanup_for_pid(&self, pid: u32) {
-        self.assocs.write().retain(|_, rec| rec.pid != pid);
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut removed_total = 0usize;
+        let mut removed_active = 0usize;
+        for shard in &self.assocs {
+            let mut guard = shard.0.write();
+            if guard.is_empty() {
+                continue;
+            }
+            guard.retain(|_, rec| {
+                if rec.pid == pid {
+                    removed_total += 1;
+                    if rec.connected {
+                        removed_active += 1;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if removed_total > 0 {
+            self.total_entries.fetch_sub(removed_total, Ordering::Release);
+        }
+        if removed_active > 0 {
+            self.active_assocs
+                .fetch_sub(removed_active, Ordering::Release);
+        }
     }
 
     #[inline]

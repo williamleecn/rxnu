@@ -18,6 +18,9 @@ impl SysvMsgSendfileSubsystem {
         let msgsz = msgsz_i64 as usize;
 
         let now = current_unix_sec();
+        if !self.inner.has_active() {
+            return Err(Errno::Einval);
+        }
         let (entry, copy_len) = {
             let mut g = self.inner.write();
             let q = g.queues.get_mut(&msqid).ok_or(Errno::Einval)?;
@@ -51,6 +54,9 @@ impl SysvMsgSendfileSubsystem {
 
         match cmd {
             IPC_RMID => {
+                if !self.inner.has_active() {
+                    return Err(Errno::Einval);
+                }
                 let mut g = self.inner.write();
                 let key = {
                     let q = g.queues.get(&msqid).ok_or(Errno::Einval)?;
@@ -69,6 +75,9 @@ impl SysvMsgSendfileSubsystem {
                 if buf_va == 0 {
                     return Err(Errno::Efault);
                 }
+                if !self.inner.has_active() {
+                    return Err(Errno::Einval);
+                }
                 let wire = {
                     let g = self.inner.read();
                     let q = g.queues.get(&msqid).ok_or(Errno::Einval)?;
@@ -85,6 +94,9 @@ impl SysvMsgSendfileSubsystem {
                 let upd = MsqidDs64Wire::decode(&raw).ok_or(Errno::Einval)?;
                 if upd.msg_qbytes > SYSV_MSQ_DEFAULT_QBYTES && euid != 0 {
                     return Err(Errno::Eperm);
+                }
+                if !self.inner.has_active() {
+                    return Err(Errno::Einval);
                 }
                 let now = current_unix_sec();
                 let mut g = self.inner.write();

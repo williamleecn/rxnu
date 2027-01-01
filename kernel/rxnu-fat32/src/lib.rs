@@ -20,7 +20,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use cluster_dir::{mark_dir_span_deleted, split_rel_path, write_short_entry_cluster_and_size};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_storage::{BlockDevice, StorageError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +77,7 @@ struct Fat32Inner {
 /// Thread-safe Read-Write FAT32 + VFAT volume mounted over a `BlockDevice`.
 pub struct Fat32Volume {
     label: String,
-    inner: IrqSpinLock<Fat32Inner>,
+    inner: IrqRwLock<Fat32Inner>,
 }
 
 /// Formats `dev` as a standards-compliant FAT32 filesystem with BPB, FSInfo, backup boot sector,
@@ -194,7 +194,7 @@ impl Fat32Volume {
 
         Ok(Arc::new(Self {
             label,
-            inner: IrqSpinLock::new(Fat32Inner {
+            inner: IrqRwLock::new(Fat32Inner {
                 dev,
                 sectors_per_cluster: spc,
                 reserved_sectors,
@@ -213,7 +213,7 @@ impl Fat32Volume {
     }
 
     pub fn stat_path(&self, path: &str) -> Result<Fat32NodeStat, Fat32Error> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let parts = split_rel_path(path)?;
         if parts.is_empty() {
             return Ok(Fat32NodeStat {
@@ -233,7 +233,7 @@ impl Fat32Volume {
     }
 
     pub fn list_dir(&self, path: &str) -> Result<Vec<Fat32NodeStat>, Fat32Error> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let dir_clus = g.resolve_dir_cluster(path)?;
         let (_, recs) = g.read_dir_records(dir_clus)?;
         Ok(recs
@@ -244,7 +244,7 @@ impl Fat32Volume {
     }
 
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, Fat32Error> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         Self::read_file_locked(&g, path)
     }
 
@@ -285,7 +285,7 @@ impl Fat32Volume {
     }
 
     pub fn write_file(&self, path: &str, data: &[u8]) -> Result<(), Fat32Error> {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         Self::write_file_locked(&mut g, path, data)
     }
 
@@ -354,7 +354,7 @@ impl Fat32Volume {
     }
 
     pub fn write_range(&self, path: &str, offset: u64, src: &[u8]) -> Result<usize, Fat32Error> {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let mut cur = match Self::read_file_locked(&g, path) {
             Ok(b) => b,
             Err(Fat32Error::NotFound) => Vec::new(),
@@ -371,7 +371,7 @@ impl Fat32Volume {
     }
 
     pub fn truncate_file(&self, path: &str, new_len: u64) -> Result<(), Fat32Error> {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let mut cur = Self::read_file_locked(&g, path)?;
         let target = (new_len as usize).min(u32::MAX as usize);
         cur.resize(target, 0);

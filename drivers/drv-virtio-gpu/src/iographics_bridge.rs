@@ -12,7 +12,7 @@ pub use self::iographics_bridge_p63::*;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use drv_iographics::{
     publish_framebuffer_tree, DisplayModeDesc, IoDisplayWranglerService, PublishedFramebufferTree,
@@ -22,7 +22,7 @@ use drv_iographics::{
 };
 use rio_kit::{IoRegistry, RegistryEntry};
 use rxnu_hal::io::IoMem;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
 pub use crate::dirty_rect::{
     diff_vram_words_dirty_rect, diff_vram_words_dirty_rects, DirtyBandAccumulator,
@@ -31,6 +31,16 @@ use crate::{
     IoSurfaceRootService, VirtioGpuController, IOSURFACE_PIXEL_FORMAT_BGRA, VIRTIO_FB_DEFAULT_BPP,
     VIRTIO_FB_DEFAULT_REFRESH_HZ,
 };
+
+#[inline]
+pub(super) fn pack_dims(w: u32, h: u32) -> u64 {
+    ((w as u64) << 32) | (h as u64)
+}
+
+#[inline]
+pub(super) fn unpack_dims(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+}
 
 /// Immutable snapshot of cursor state tracked by `VirtioFramebufferBackend`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +78,6 @@ struct VirtioFbInner {
     cursor_image: Vec<u8>,
     cursor_image_updates: u64,
     cursor_state_updates: u64,
-    damage_presents: u64,
     shadow_vram: Option<ShadowVramState>,
     last_dirty_rect: Option<(u32, u32, u32, u32)>,
 }
@@ -84,7 +93,15 @@ pub struct VirtioFramebufferBackend {
     consecutive_clean_ticks: AtomicU32,
     last_seen_activity_seq: AtomicU64,
     vbl_flush_busy: AtomicBool,
-    inner: IrqSpinLock<VirtioFbInner>,
+    /// Lock-free mirror of `inner.scanout_surface_id` (`0` when unbound).
+    scanout_sid_mirror: AtomicU32,
+    /// Lock-free packed `(width << 32) | height` mirror of `inner.scanout_dims`.
+    scanout_dims_mirror: AtomicU64,
+    /// Lock-free mirror of `inner.current_mode_id`.
+    current_mode_mirror: AtomicI32,
+    /// Lock-free counter of `present_damage` and VBL software VRAM flushes.
+    damage_presents_mirror: AtomicU64,
+    inner: IrqRwLock<VirtioFbInner>,
 }
 
 impl VirtioFramebufferBackend {
@@ -275,7 +292,11 @@ impl VirtioFramebufferBackend {
             consecutive_clean_ticks: AtomicU32::new(0),
             last_seen_activity_seq: AtomicU64::new(0),
             vbl_flush_busy: AtomicBool::new(false),
-            inner: IrqSpinLock::new(VirtioFbInner {
+            scanout_sid_mirror: AtomicU32::new(scanout_surface_id),
+            scanout_dims_mirror: AtomicU64::new(pack_dims(initial_mode.width, initial_mode.height)),
+            current_mode_mirror: AtomicI32::new(initial_mode.mode_id),
+            damage_presents_mirror: AtomicU64::new(0),
+            inner: IrqRwLock::new(VirtioFbInner {
                 scanout_surface_id,
                 scanout_dims: (initial_mode.width, initial_mode.height),
                 current_mode_id: initial_mode.mode_id,
@@ -291,7 +312,6 @@ impl VirtioFramebufferBackend {
                 cursor_image: Vec::new(),
                 cursor_image_updates: 0,
                 cursor_state_updates: 0,
-                damage_presents: 0,
                 shadow_vram: None,
                 last_dirty_rect: None,
             }),
@@ -299,11 +319,11 @@ impl VirtioFramebufferBackend {
     }
 
     pub fn scanout_surface_id(&self) -> u32 {
-        self.inner.lock().scanout_surface_id
+        self.scanout_sid_mirror.load(Ordering::Acquire)
     }
 
     pub fn cursor_snapshot(&self) -> VirtioCursorSnapshot {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         VirtioCursorSnapshot {
             x: g.cursor_x,
             y: g.cursor_y,
@@ -318,7 +338,7 @@ impl VirtioFramebufferBackend {
     }
 
     pub fn damage_present_count(&self) -> u64 {
-        self.inner.lock().damage_presents
+        self.damage_presents_mirror.load(Ordering::Acquire)
     }
 
     pub fn is_software_vram_mapped(&self) -> bool {
@@ -334,7 +354,10 @@ impl VirtioFramebufferBackend {
     }
 
     pub fn last_dirty_rect(&self) -> Option<(u32, u32, u32, u32)> {
-        self.inner.lock().last_dirty_rect
+        if self.scanout_sid_mirror.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.inner.read().last_dirty_rect
     }
 
     pub fn iosurface_service(&self) -> &IoSurfaceRootService {

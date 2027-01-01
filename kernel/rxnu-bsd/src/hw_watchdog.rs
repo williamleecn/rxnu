@@ -7,8 +7,9 @@
 //! Telemetry (`sysctl [1, 180]`).
 
 use alloc::string::String;
-use core::sync::atomic::Ordering;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::hw_watchdog_consts::*;
@@ -18,20 +19,31 @@ use crate::proc::BsdProcess;
 /// `cmd: 1 = set_timeout(secs), 2 = ping_keepalive() -> Some(vtd_fsts), 3 = set_armed(0/1)`.
 pub type HwWatchdogHookFn = fn(u32, u32) -> Option<u32>;
 
-static GLOBAL_HW_WATCHDOG_HOOK: IrqSpinLock<Option<HwWatchdogHookFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_WATCHDOG_HOOK: IrqRwLock<Option<HwWatchdogHookFn>> = IrqRwLock::new(None);
+static GLOBAL_HW_WATCHDOG_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
 
 /// Global static `/dev/watchdog0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_HW_WATCHDOG: HwWatchdogSubsystem = HwWatchdogSubsystem::new();
 
 /// Registers the live PCIe `8086:25ab` `I6300EsbWatchdogController` hardware execution bridge hook.
 pub fn register_hw_watchdog_hook(hook: Option<HwWatchdogHookFn>) {
-    *GLOBAL_HW_WATCHDOG_HOOK.lock() = hook;
+    let mut g = GLOBAL_HW_WATCHDOG_HOOK.write();
+    *g = hook;
+    GLOBAL_HW_WATCHDOG_HOOK_PRESENT.store(hook.is_some(), Ordering::Release);
 }
 
 /// Returns `true` when a live PCIe `I6300EsbWatchdogController` bridge hook is registered.
 #[inline]
 pub fn has_hw_watchdog_pci() -> bool {
-    GLOBAL_HW_WATCHDOG_HOOK.lock().is_some()
+    GLOBAL_HW_WATCHDOG_HOOK_PRESENT.load(Ordering::Acquire)
+}
+
+#[inline]
+fn load_hw_watchdog_hook() -> Option<HwWatchdogHookFn> {
+    if !GLOBAL_HW_WATCHDOG_HOOK_PRESENT.load(Ordering::Acquire) {
+        return None;
+    }
+    *GLOBAL_HW_WATCHDOG_HOOK.read()
 }
 
 struct HwWatchdogMeta {
@@ -54,11 +66,84 @@ impl HwWatchdogMeta {
     }
 }
 
-/// Kernel-wide `/dev/watchdog0` BSD character device subsystem backed by `IrqSpinLock` writer
-/// serialization and lock-free `SeqLock<HwWatchdogTelemetrySnapshot>` reader telemetry (`+2` per update).
+struct SyncedHwWatchdogMetaWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, HwWatchdogMeta>,
+    armed_flag: &'a AtomicBool,
+    hw_attached_flag: &'a AtomicBool,
+}
+
+impl Deref for SyncedHwWatchdogMetaWriteGuard<'_> {
+    type Target = HwWatchdogMeta;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SyncedHwWatchdogMetaWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedHwWatchdogMetaWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Store post-mutation state flags strictly before `IrqRwWriteGuard` releases the lock.
+        self.armed_flag
+            .store(self.guard.snap.armed, Ordering::Release);
+        self.hw_attached_flag
+            .store(self.guard.hw_attached, Ordering::Release);
+    }
+}
+
+struct SyncedHwWatchdogMeta {
+    inner: IrqRwLock<HwWatchdogMeta>,
+    armed: AtomicBool,
+    hw_attached: AtomicBool,
+}
+
+impl SyncedHwWatchdogMeta {
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(HwWatchdogMeta::new()),
+            armed: AtomicBool::new(false),
+            hw_attached: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_hw_attached(&self) -> bool {
+        self.hw_attached.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, HwWatchdogMeta> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> SyncedHwWatchdogMetaWriteGuard<'_> {
+        SyncedHwWatchdogMetaWriteGuard {
+            guard: self.inner.write(),
+            armed_flag: &self.armed,
+            hw_attached_flag: &self.hw_attached,
+        }
+    }
+}
+
+/// Kernel-wide `/dev/watchdog0` BSD character device subsystem backed by `Drop`-synced `IrqRwLock`
+/// writer serialization and lock-free `SeqLock<HwWatchdogTelemetrySnapshot>` reader telemetry (`+2` per update).
 pub struct HwWatchdogSubsystem {
     telemetry_seqlock: SeqLock<HwWatchdogTelemetrySnapshot>,
-    meta: IrqSpinLock<HwWatchdogMeta>,
+    meta: SyncedHwWatchdogMeta,
 }
 
 impl Default for HwWatchdogSubsystem {
@@ -72,14 +157,14 @@ impl HwWatchdogSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(HwWatchdogTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(HwWatchdogMeta::new()),
+            meta: SyncedHwWatchdogMeta::new(),
         }
     }
 
     /// Marks PCIe `I6300EsbWatchdogController` (`8086:25ab`) attachment state and initial VT-d `FSTS`.
     pub fn set_hw_attached(&self, online: bool, initial_fsts: u32) {
         let hw_hook_present = has_hw_watchdog_pci();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.last_vtd_fsts = initial_fsts;
         let snap = m.sync_snapshot(hw_hook_present);
@@ -89,13 +174,13 @@ impl HwWatchdogSubsystem {
     /// Returns `true` when PCIe `I6300EsbWatchdogController` hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_watchdog_pci()
+        self.meta.is_hw_attached() || has_hw_watchdog_pci()
     }
 
     /// Returns `true` when `/dev/watchdog0` countdown hardware is currently armed.
     #[inline]
     pub fn is_armed(&self) -> bool {
-        self.telemetry_seqlock.read().armed
+        self.meta.is_armed()
     }
 
     /// Returns the currently configured watchdog timeout in seconds (`1..=1024`).
@@ -125,7 +210,7 @@ impl HwWatchdogSubsystem {
     /// Builds the 32-byte `WatchdogInfoWire` descriptor for `WDIOC_GETINFO` (`0x4020_5701`).
     pub fn info_wire(&self) -> WatchdogInfoWire {
         let hw_hook_present = has_hw_watchdog_pci();
-        let m = self.meta.lock();
+        let m = self.meta.read();
         let hw_online = u32::from(m.hw_attached || hw_hook_present);
         WatchdogInfoWire::new(
             hw_online,
@@ -162,11 +247,11 @@ impl HwWatchdogSubsystem {
             return Ok(0);
         }
         if src.contains(&WDOG_MAGIC_CLOSE_BYTE) {
-            let hw_hook = *GLOBAL_HW_WATCHDOG_HOOK.lock();
+            let hw_hook = load_hw_watchdog_hook();
             if let Some(hook) = hw_hook {
                 let _ = hook(WDOG_HW_CMD_SET_ARMED, 0);
             }
-            let mut m = self.meta.lock();
+            let mut m = self.meta.write();
             m.snap.armed = false;
             m.snap.magic_disarms = m.snap.magic_disarms.saturating_add(1);
             m.snap.set_ops = m.snap.set_ops.saturating_add(1);
@@ -193,11 +278,11 @@ impl HwWatchdogSubsystem {
         if !(WDOG_MIN_TIMEOUT_SECS..=WDOG_MAX_TIMEOUT_SECS).contains(&secs) {
             return Err(Errno::Einval);
         }
-        let hw_hook = *GLOBAL_HW_WATCHDOG_HOOK.lock();
+        let hw_hook = load_hw_watchdog_hook();
         if let Some(hook) = hw_hook {
             let _ = hook(WDOG_HW_CMD_SET_TIMEOUT, secs);
         }
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.snap.timeout_secs = secs;
         m.snap.set_ops = m.snap.set_ops.saturating_add(1);
         let snap = m.sync_snapshot(hw_hook.is_some());
@@ -208,9 +293,9 @@ impl HwWatchdogSubsystem {
     /// Triggers a hardware BAR0 `0x80 -> 0x86 -> 0x0100` keepalive reload & Intel VT-d `FSTS` audit
     /// (`WDIOC_KEEPALIVE`, `0x8004_5704`).
     pub fn ping_keepalive(&self) -> BsdResult<u32> {
-        let hw_hook = *GLOBAL_HW_WATCHDOG_HOOK.lock();
+        let hw_hook = load_hw_watchdog_hook();
         let hw_fsts = hw_hook.and_then(|hook| hook(WDOG_HW_CMD_PING_KEEPALIVE, 0));
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.snap.keepalive_pings = m.snap.keepalive_pings.saturating_add(1);
         if let Some(fsts) = hw_fsts {
             m.snap.last_vtd_fsts = fsts;
@@ -237,12 +322,12 @@ impl HwWatchdogSubsystem {
 
         let new_armed = (options & WDIOS_ENABLECARD) != 0;
         let is_magic_close = (options & WDIOS_MAGICCLOSE) != 0;
-        let hw_hook = *GLOBAL_HW_WATCHDOG_HOOK.lock();
+        let hw_hook = load_hw_watchdog_hook();
         if let Some(hook) = hw_hook {
             let _ = hook(WDOG_HW_CMD_SET_ARMED, u32::from(new_armed));
         }
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.snap.armed = new_armed;
         m.snap.set_ops = m.snap.set_ops.saturating_add(1);
         if is_magic_close {

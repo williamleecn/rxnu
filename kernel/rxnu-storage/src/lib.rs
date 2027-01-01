@@ -13,7 +13,7 @@ pub use self::gpt_p63::*;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
 pub const SECTOR_SIZE: usize = 512;
 pub const GPT_HEADER_SIGNATURE: &[u8; 8] = b"EFI PART";
@@ -73,7 +73,7 @@ pub trait BlockDevice: Send + Sync {
 /// Thread-safe in-memory `BlockDevice` for unit tests, image builders, and RAM disk overlays.
 pub struct RamBlockDevice {
     sectors: u64,
-    data: IrqSpinLock<Vec<u8>>,
+    data: IrqRwLock<Vec<u8>>,
 }
 
 impl RamBlockDevice {
@@ -85,7 +85,7 @@ impl RamBlockDevice {
         let sectors = (raw.len() / SECTOR_SIZE) as u64;
         Arc::new(Self {
             sectors,
-            data: IrqSpinLock::new(raw),
+            data: IrqRwLock::new(raw),
         })
     }
 
@@ -102,7 +102,7 @@ impl RamBlockDevice {
     }
 
     pub fn snapshot_bytes(&self) -> Vec<u8> {
-        self.data.lock().clone()
+        self.data.read().clone()
     }
 }
 
@@ -121,7 +121,7 @@ impl BlockDevice for RamBlockDevice {
             return Err(StorageError::OutOfBounds);
         }
         let off = (lba as usize) * SECTOR_SIZE;
-        let g = self.data.lock();
+        let g = self.data.read();
         dst.copy_from_slice(&g[off..off + dst.len()]);
         Ok(())
     }
@@ -135,7 +135,7 @@ impl BlockDevice for RamBlockDevice {
             return Err(StorageError::OutOfBounds);
         }
         let off = (lba as usize) * SECTOR_SIZE;
-        let mut g = self.data.lock();
+        let mut g = self.data.write();
         g[off..off + src.len()].copy_from_slice(src);
         Ok(())
     }

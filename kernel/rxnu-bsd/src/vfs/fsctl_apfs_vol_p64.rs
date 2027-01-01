@@ -380,12 +380,12 @@ impl RamFs {
     }
 
     pub fn get_registered_task(&self, pid: u32) -> Option<Arc<rxnu_mach::vm::MachTaskContext>> {
-        self.proc_signals.lock().get(&pid).and_then(|m| m.task.upgrade())
+        self.proc_signals.read().get(&pid).and_then(|m| m.task.upgrade())
     }
 
     pub fn get_registered_ppid(&self, pid: u32) -> u32 {
         self.proc_signals
-            .lock()
+            .read()
             .get(&pid)
             .map(|m| m.ppid.load(Ordering::Acquire))
             .unwrap_or(1)

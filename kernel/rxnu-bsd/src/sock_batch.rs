@@ -12,9 +12,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicU64;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard};
 use rxnu_net::{NetError, SOCK_DGRAM};
 
 use crate::errno::{BsdResult, Errno};
@@ -24,6 +25,36 @@ pub use crate::sock_batch_consts::*;
 use crate::vfs::{pump_hw_network_io, VfsEntry, O_RDONLY, O_WRONLY};
 
 type PacketQueueMap = BTreeMap<u64, VecDeque<Vec<u8>>>;
+type AgentMap = BTreeMap<[u8; NETAGENT_UUID_LEN], NetAgentRecord>;
+
+pub(super) struct SyncedMapWriteGuard<'a, M> {
+    guard: IrqRwWriteGuard<'a, M>,
+    counter: &'a AtomicUsize,
+    len_fn: fn(&M) -> usize,
+}
+
+impl<M> Deref for SyncedMapWriteGuard<'_, M> {
+    type Target = M;
+    #[inline]
+    fn deref(&self) -> &M {
+        &self.guard
+    }
+}
+
+impl<M> DerefMut for SyncedMapWriteGuard<'_, M> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut M {
+        &mut self.guard
+    }
+}
+
+impl<M> Drop for SyncedMapWriteGuard<'_, M> {
+    #[inline]
+    fn drop(&mut self) {
+        self.counter
+            .store((self.len_fn)(&self.guard), Ordering::Release);
+    }
+}
 
 /// Registered NECP Network Agent UUID wake record tracked under `IrqRwLock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,8 +91,10 @@ struct PreparedRecvSlot {
 /// Kernel-wide Darwin `#480 recvmsg_x` / `#481 sendmsg_x` Batched Vectorized Socket/Pipe I/O
 /// & `#490 netagent_trigger` NECP Network Agent UUID Wake Subsystem (`xnu/bsd/kern/uipc_syscalls.c`).
 pub struct SockBatchNetagentSubsystem {
-    packet_queues: IrqSpinLock<PacketQueueMap>,
-    agents: IrqRwLock<BTreeMap<[u8; NETAGENT_UUID_LEN], NetAgentRecord>>,
+    packet_queues: IrqRwLock<PacketQueueMap>,
+    active_queues: AtomicUsize,
+    agents: IrqRwLock<AgentMap>,
+    active_agents: AtomicUsize,
     send_x_calls: AtomicU64,
     recv_x_calls: AtomicU64,
     tx_msgs: AtomicU64,
@@ -81,8 +114,10 @@ impl Default for SockBatchNetagentSubsystem {
 impl SockBatchNetagentSubsystem {
     pub const fn new() -> Self {
         Self {
-            packet_queues: IrqSpinLock::new(BTreeMap::new()),
+            packet_queues: IrqRwLock::new(BTreeMap::new()),
+            active_queues: AtomicUsize::new(0),
             agents: IrqRwLock::new(BTreeMap::new()),
+            active_agents: AtomicUsize::new(0),
             send_x_calls: AtomicU64::new(0),
             recv_x_calls: AtomicU64::new(0),
             tx_msgs: AtomicU64::new(0),
@@ -91,6 +126,24 @@ impl SockBatchNetagentSubsystem {
             rx_bytes: AtomicU64::new(0),
             trunc_msgs: AtomicU64::new(0),
             netagent_triggers: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn write_packet_queues(&self) -> SyncedMapWriteGuard<'_, PacketQueueMap> {
+        SyncedMapWriteGuard {
+            guard: self.packet_queues.write(),
+            counter: &self.active_queues,
+            len_fn: BTreeMap::len,
+        }
+    }
+
+    #[inline]
+    pub(super) fn write_agents(&self) -> SyncedMapWriteGuard<'_, AgentMap> {
+        SyncedMapWriteGuard {
+            guard: self.agents.write(),
+            counter: &self.active_agents,
+            len_fn: BTreeMap::len,
         }
     }
 
@@ -142,7 +195,7 @@ impl SockBatchNetagentSubsystem {
             return;
         }
         let dom = Self::sanitize_domain(domain);
-        let mut g = self.agents.write();
+        let mut g = self.write_agents();
         if let Some(existing) = g.get_mut(&uuid) {
             existing.domain = dom;
         } else if g.len() < MAX_NETAGENTS {
@@ -157,19 +210,42 @@ impl SockBatchNetagentSubsystem {
         }
     }
 
-    /// Returns the cumulative wake/trigger count recorded for `uuid`.
+    /// Returns the cumulative wake/trigger count recorded for `uuid` (0-lock when unpopulated).
     pub fn agent_trigger_count(&self, uuid: &[u8; NETAGENT_UUID_LEN]) -> u64 {
+        if self.active_agents.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         self.agents.read().get(uuid).map_or(0, |r| r.triggers)
     }
 
-    /// Clones a snapshot of the `NetAgentRecord` for `uuid`, if registered.
+    /// Clones a snapshot of the `NetAgentRecord` for `uuid`, if registered (0-lock when unpopulated).
     pub fn inspect_agent(&self, uuid: &[u8; NETAGENT_UUID_LEN]) -> Option<NetAgentRecord> {
+        if self.active_agents.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.agents.read().get(uuid).cloned()
     }
 
-    /// Returns the number of registered NECP Network Agent UUID records.
+    /// Returns the number of registered NECP Network Agent UUID records (0-lock).
     pub fn registered_agent_count(&self) -> usize {
-        self.agents.read().len()
+        self.active_agents.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of active packet queues currently buffered (0-lock).
+    pub fn active_packet_queue_count(&self) -> usize {
+        self.active_queues.load(Ordering::Acquire)
+    }
+
+    /// Removes any queued batch packets for socket `sid` (0-lock when no queues are active).
+    pub fn cleanup_socket_queue(&self, sid: u32) {
+        if self.active_queues.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let key = Self::socket_endpoint_key(sid);
+        if !self.packet_queues.read().contains_key(&key) {
+            return;
+        }
+        self.write_packet_queues().remove(&key);
     }
 
     fn resolve_send_endpoint(proc: &BsdProcess, fd: i32) -> BsdResult<SendEndpoint> {

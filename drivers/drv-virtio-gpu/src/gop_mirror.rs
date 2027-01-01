@@ -13,11 +13,11 @@ use gop_mirror_scanline::diff_or_copy_scanlines;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rxnu_hal::boot_proto::FramebufferInfo;
 use rxnu_hal::io::{IoMem, SCANLINE_FNV1A64_OFFSET_BASIS};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 
 use crate::hw::VirtioGpuController;
@@ -29,6 +29,16 @@ pub const GOP_MIRROR_MAX_DAMAGE_RECTS: usize = 16;
 
 const GOP_MIRROR_ACTIVE_COOLDOWN_SYNCS: u32 = 8;
 const BOOT_SELFTEST_RESOURCE_IDS: [u32; 2] = [1, 2];
+
+#[inline]
+pub(super) fn pack_dims(w: u32, h: u32) -> u64 {
+    ((w as u64) << 32) | (h as u64)
+}
+
+#[inline]
+fn unpack_dims(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+}
 
 struct SyncBusyGuard<'a>(&'a AtomicBool);
 impl Drop for SyncBusyGuard<'_> {
@@ -82,7 +92,11 @@ pub struct VirtioGopScanoutMirror {
     iosurface_svc: IoSurfaceRootService,
     gpu: Option<Arc<VirtioGpuController>>,
     sync_busy: AtomicBool,
-    inner: IrqSpinLock<GopMirrorInner>,
+    /// Lock-free mirror of `inner.surface_id` (`0` when unbound/inactive).
+    surface_id_mirror: AtomicU32,
+    /// Lock-free packed `(width << 32) | height` mirror of `inner.dims`.
+    dims_mirror: AtomicU64,
+    inner: IrqRwLock<GopMirrorInner>,
 }
 
 impl VirtioGopScanoutMirror {
@@ -97,21 +111,44 @@ impl VirtioGopScanoutMirror {
             iosurface_svc,
             gpu,
             sync_busy: AtomicBool::new(false),
-            inner: IrqSpinLock::new(GopMirrorInner::default()),
+            surface_id_mirror: AtomicU32::new(0),
+            dims_mirror: AtomicU64::new(0),
+            inner: IrqRwLock::new(GopMirrorInner::default()),
         })
     }
 
     pub fn mirror_surface_id(&self) -> u32 {
-        self.inner.lock().surface_id
+        self.surface_id_mirror.load(Ordering::Acquire)
     }
 
     /// Returns the most recent 64-bit FNV-1a scanline digest for row `y`.
     pub fn scanline_hash(&self, y: u32) -> Option<u64> {
-        self.inner.lock().row_hashes.get(y as usize).copied()
+        if self.surface_id_mirror.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.inner.read().row_hashes.get(y as usize).copied()
     }
 
     pub fn telemetry(&self) -> GopMirrorTelemetry {
-        let g = self.inner.lock();
+        if self.surface_id_mirror.load(Ordering::Acquire) == 0 {
+            return GopMirrorTelemetry {
+                surface_id: 0,
+                dims: (0, 0),
+                stride_bytes: 0,
+                page_count: 0,
+                full_syncs: 0,
+                incremental_flushes: 0,
+                dirty_flushes: 0,
+                transferred_bytes: 0,
+                saved_bytes: 0,
+                static_syncs: 0,
+                throttled_vblanks: 0,
+                dirty_pages_copied: 0,
+                current_vbl_stride: GOP_MIRROR_ACTIVE_VBL_STRIDE,
+                last_dirty_rects: Vec::new(),
+            };
+        }
+        let g = self.inner.read();
         let current_vbl_stride = if g.surface_id == 0 || g.active_cooldown > 0 {
             GOP_MIRROR_ACTIVE_VBL_STRIDE
         } else {
@@ -136,7 +173,14 @@ impl VirtioGopScanoutMirror {
     }
 
     pub fn read_mirrored_pixel_bgrx(&self, x: u32, y: u32) -> Option<u32> {
-        let g = self.inner.lock();
+        if self.surface_id_mirror.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let (mw, mh) = unpack_dims(self.dims_mirror.load(Ordering::Acquire));
+        if x >= mw || y >= mh {
+            return None;
+        }
+        let g = self.inner.read();
         if g.surface_id == 0 || x >= g.dims.0 || y >= g.dims.1 || g.stride_bytes == 0 {
             return None;
         }
@@ -157,8 +201,10 @@ impl VirtioGopScanoutMirror {
     ) {
         let eff_w = if dims_and_pps.0 > 0 { dims_and_pps.0 } else { fb_info.width };
         let eff_h = if dims_and_pps.1 > 0 { dims_and_pps.1 } else { fb_info.height };
+        if self.surface_id_mirror.load(Ordering::Acquire) != 0
+            && unpack_dims(self.dims_mirror.load(Ordering::Acquire)) == (eff_w, eff_h)
         {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             if g.surface_id != 0 && g.dims == (eff_w, eff_h) {
                 let cursor_moved = cursor_dirty_seq != g.last_cursor_dirty_seq;
                 if cursor_moved {
@@ -187,7 +233,7 @@ impl VirtioGopScanoutMirror {
         }
         let _guard = SyncBusyGuard(&self.sync_busy);
         {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             g.last_sync_vbl_seq = vbl_seq;
             g.last_cursor_dirty_seq = cursor_dirty_seq;
         }

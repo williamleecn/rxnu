@@ -52,7 +52,7 @@ impl SockBatchNetagentSubsystem {
                     return Err(Errno::Epipe);
                 }
                 let key = Self::pipe_endpoint_key(&pipe);
-                let mut g = self.packet_queues.lock();
+                let mut g = self.write_packet_queues();
                 let q = g.entry(key).or_default();
                 for pkt in packets {
                     q.push_back(pkt);
@@ -79,8 +79,7 @@ impl SockBatchNetagentSubsystem {
                             .map_err(Errno::from_net_error)?;
                     }
                     if let Some(peer_sid) = peer_opt {
-                        self.packet_queues
-                            .lock()
+                        self.write_packet_queues()
                             .entry(Self::socket_endpoint_key(peer_sid))
                             .or_default()
                             .push_back(pkt);
@@ -201,7 +200,7 @@ impl SockBatchNetagentSubsystem {
         }
 
         {
-            let mut g = self.agents.write();
+            let mut g = self.write_agents();
             if let Some(rec) = g.get_mut(&uuid) {
                 rec.triggers = rec.triggers.saturating_add(1);
             } else {

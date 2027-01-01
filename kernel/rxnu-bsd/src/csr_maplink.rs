@@ -11,7 +11,7 @@ mod csr_maplink_p65;
 
 pub use crate::csr_maplink_consts::*;
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_hal::sync::IrqRwLock;
 use crate::errno::{BsdResult, Errno};
@@ -19,10 +19,12 @@ use crate::proc::BsdProcess;
 
 /// Kernel-wide Darwin System Integrity Protection (`#483 csrctl`), Zero-Fault Batch Chained-Fixup
 /// Region Mapper (`#550 map_with_linking_np`), and Coalition QoS Suppression Policy Engine
-/// (`#556` / `#557`) backed by `AtomicU32` and writer-preferring `IrqRwLock`.
+/// (`#556` / `#557`) backed by `AtomicU32`, `AtomicUsize`, and writer-preferring `IrqRwLock`.
 pub struct CsrMaplinkSubsystem {
     active_csr_config: AtomicU32,
     coalition_policies: IrqRwLock<BTreeMap<(u64, u32), u32>>,
+    active_coalition_policies: AtomicUsize,
+    active_maplinks: AtomicUsize,
     csr_checks: AtomicU64,
     csr_denials: AtomicU64,
     maplink_calls: AtomicU64,
@@ -44,6 +46,8 @@ impl CsrMaplinkSubsystem {
         Self {
             active_csr_config: AtomicU32::new(CSR_DEFAULT_BASESYSTEM_CONFIG),
             coalition_policies: IrqRwLock::new(BTreeMap::new()),
+            active_coalition_policies: AtomicUsize::new(0),
+            active_maplinks: AtomicUsize::new(0),
             csr_checks: AtomicU64::new(0),
             csr_denials: AtomicU64::new(0),
             maplink_calls: AtomicU64::new(0),
@@ -52,6 +56,16 @@ impl CsrMaplinkSubsystem {
             coal_pol_sets: AtomicU64::new(0),
             coal_pol_gets: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn active_coalition_policies_count(&self) -> usize {
+        self.active_coalition_policies.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_maplinks_count(&self) -> usize {
+        self.active_maplinks.load(Ordering::Acquire)
     }
 
     /// Returns the currently active 32-bit SIP `CSR_ALLOW_*` bitmask.
@@ -119,6 +133,9 @@ impl CsrMaplinkSubsystem {
     /// Looks up the active policy value for `(cid, flavor)`, returning `0` when unset.
     #[inline]
     pub fn lookup_coalition_policy(&self, cid: u64, flavor: u32) -> u32 {
+        if self.active_coalition_policies.load(Ordering::Acquire) == 0 {
+            return COALITION_POLICY_SUPPRESS_NONE;
+        }
         self.coalition_policies
             .read()
             .get(&(cid, flavor))

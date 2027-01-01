@@ -12,10 +12,11 @@ pub use crate::sysv_msg_sendfile_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use rxnu_hal::time::monotonic_ns;
 
 use crate::errno::{BsdResult, Errno};
@@ -114,10 +115,82 @@ struct SysvMsgTable {
     key_to_msqid: BTreeMap<i32, i32>,
 }
 
+struct SyncedSysvMsgTableWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, SysvMsgTable>,
+    active_queues: &'a AtomicUsize,
+}
+
+impl Deref for SyncedSysvMsgTableWriteGuard<'_> {
+    type Target = SysvMsgTable;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SyncedSysvMsgTableWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedSysvMsgTableWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Store the exact post-mutation queue count strictly before `IrqRwWriteGuard` releases the lock.
+        self.active_queues
+            .store(self.guard.queues.len(), Ordering::Release);
+    }
+}
+
+struct SyncedSysvMsgTable {
+    inner: IrqRwLock<SysvMsgTable>,
+    active_queues: AtomicUsize,
+}
+
+impl SyncedSysvMsgTable {
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(SysvMsgTable {
+                next_msqid: SYSV_MSQID_BASE,
+                next_seq: 1,
+                queues: BTreeMap::new(),
+                key_to_msqid: BTreeMap::new(),
+            }),
+            active_queues: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn has_active(&self) -> bool {
+        self.active_queues.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    fn active_len(&self) -> usize {
+        self.active_queues.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, SysvMsgTable> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> SyncedSysvMsgTableWriteGuard<'_> {
+        SyncedSysvMsgTableWriteGuard {
+            guard: self.inner.write(),
+            active_queues: &self.active_queues,
+        }
+    }
+}
+
 /// Kernel-wide Darwin System V Message Queue (`#258..#261`, `#418..#419`) & Zero-Copy
 /// `#337 sendfile` (`sf_hdtr`) Subsystem (`xnu/bsd/kern/sysv_msg.c`, `xnu/bsd/kern/uipc_syscalls.c`).
 pub struct SysvMsgSendfileSubsystem {
-    inner: IrqRwLock<SysvMsgTable>,
+    inner: SyncedSysvMsgTable,
     queues_created: AtomicU64,
     msgs_sent: AtomicU64,
     msgs_rcvd: AtomicU64,
@@ -135,12 +208,7 @@ impl SysvMsgSendfileSubsystem {
     /// Creates an empty `SysvMsgSendfileSubsystem` with monotonic `msqid >= 100` and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            inner: IrqRwLock::new(SysvMsgTable {
-                next_msqid: SYSV_MSQID_BASE,
-                next_seq: 1,
-                queues: BTreeMap::new(),
-                key_to_msqid: BTreeMap::new(),
-            }),
+            inner: SyncedSysvMsgTable::new(),
             queues_created: AtomicU64::new(0),
             msgs_sent: AtomicU64::new(0),
             msgs_rcvd: AtomicU64::new(0),
@@ -151,7 +219,7 @@ impl SysvMsgSendfileSubsystem {
 
     #[inline]
     pub fn active_msqs_count(&self) -> usize {
-        self.inner.read().queues.len()
+        self.inner.active_len()
     }
 
     #[inline]

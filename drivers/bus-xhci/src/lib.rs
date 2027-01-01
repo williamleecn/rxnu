@@ -21,18 +21,23 @@ use consts::*;
 use ring_state::XhciRingState;
 
 use bus_pcie::{PciBdf, PciBus, PciDevice, PciMatchRule};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
-static GLOBAL_ACTIVE_XHCI: IrqSpinLock<Option<Arc<XhciController>>> = IrqSpinLock::new(None);
+static GLOBAL_ACTIVE_XHCI_COUNT: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_ACTIVE_XHCI: IrqRwLock<Option<Arc<XhciController>>> = IrqRwLock::new(None);
 
 /// Returns the active probed `XhciController` instance if one is bound on PCIe.
 pub fn active_xhci_controller() -> Option<Arc<XhciController>> {
-    GLOBAL_ACTIVE_XHCI.lock().clone()
+    if GLOBAL_ACTIVE_XHCI_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    GLOBAL_ACTIVE_XHCI.read().clone()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,19 +154,28 @@ impl ServiceInstance for XhciController {
 
 pub struct XhciDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<XhciController>>>,
+    bound_count: AtomicUsize,
+    bound_ctrl: IrqRwLock<Option<Arc<XhciController>>>,
 }
 
 impl XhciDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_ctrl: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_ctrl: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<XhciController>> {
-        self.bound_ctrl.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_ctrl.read().clone()
     }
 }
 
@@ -360,8 +374,10 @@ impl Driver<PciBus> for XhciDriver {
             enumerated_devices,
             rings: IrqSpinLock::new(rings),
         });
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
-        *GLOBAL_ACTIVE_XHCI.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_ctrl.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
+        *GLOBAL_ACTIVE_XHCI.write() = Some(Arc::clone(&ctrl));
+        GLOBAL_ACTIVE_XHCI_COUNT.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }
