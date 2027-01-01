@@ -6,13 +6,14 @@
 //! and configure RXNU VirtIO Mouse/Tablet and Keyboard HID services natively.
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use drv_iographics::shmem_wire::SharedPageBuffer;
 use rio_kit::{
     CountSpec, MemCacheMode, MethodArgs, MethodSpec, ServiceInstance, SharedMemGrant, SizeSpec,
     TaskCredentials, UserClient,
 };
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::{IpcPort, KernReturn};
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -83,7 +84,8 @@ pub struct IoHidEventServiceUserClient {
     hid_queue: Arc<HidEventQueue>,
     extra_props: Arc<IrqSpinLock<PropMap>>,
     queue_buf: IrqSpinLock<SharedPageBuffer>,
-    notify_port: IrqSpinLock<Option<Arc<IpcPort>>>,
+    has_notify_port: AtomicBool,
+    notify_port: IrqRwLock<Option<Arc<IpcPort>>>,
 }
 
 impl IoHidEventServiceUserClient {
@@ -98,8 +100,22 @@ impl IoHidEventServiceUserClient {
             hid_queue,
             extra_props,
             queue_buf: IrqSpinLock::new(buf),
-            notify_port: IrqSpinLock::new(None),
+            has_notify_port: AtomicBool::new(false),
+            notify_port: IrqRwLock::new(None),
         }
+    }
+
+    #[inline]
+    pub fn has_notification_port(&self) -> bool {
+        self.has_notify_port.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn notification_port(&self) -> Option<Arc<IpcPort>> {
+        if !self.has_notify_port.load(Ordering::Acquire) {
+            return None;
+        }
+        self.notify_port.read().clone()
     }
 }
 
@@ -146,7 +162,8 @@ impl UserClient for IoHidEventServiceUserClient {
         port: Arc<IpcPort>,
         _refcon: u64,
     ) -> Result<(), KernReturn> {
-        *self.notify_port.lock() = Some(port);
+        *self.notify_port.write() = Some(port);
+        self.has_notify_port.store(true, Ordering::Release);
         Ok(())
     }
 

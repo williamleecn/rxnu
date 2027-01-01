@@ -325,7 +325,10 @@ impl RamFs {
     }
 
     pub fn apfs_data_volume_telemetry(&self) -> Option<(String, u64, u64, u64, u64, u64, u16)> {
-        let mnt = self.apfs_data_rw.lock().clone()?;
+        if self.apfs_data_rw.is_empty_lockfree() {
+            return None;
+        }
+        let mnt = self.apfs_data_rw.read().clone()?;
         Some(mnt.telemetry_tuple())
     }
 
@@ -336,12 +339,19 @@ impl RamFs {
         if let Some(dyn_hit) = self.match_dynamic_apfs_rw_mount(norm_path) {
             return Some(dyn_hit);
         }
-        if self.fat32_mounts.lock().iter().any(|(mp, _)| {
-            norm_path == mp || (norm_path.starts_with(mp.as_str()) && norm_path.as_bytes().get(mp.len()) == Some(&b'/'))
-        }) {
+        if self.fat32_mounts.has_any_lockfree()
+            && self.fat32_mounts.read().iter().any(|(mp, _)| {
+                norm_path == mp
+                    || (norm_path.starts_with(mp.as_str())
+                        && norm_path.as_bytes().get(mp.len()) == Some(&b'/'))
+            })
+        {
             return None;
         }
-        let mnt = self.apfs_data_rw.lock().clone()?;
+        if self.apfs_data_rw.is_empty_lockfree() {
+            return None;
+        }
+        let mnt = self.apfs_data_rw.read().clone()?;
         let rel = if norm_path == DATA_VOLUME_MOUNT_POINT {
             return None;
         } else if let Some(rest) = norm_path.strip_prefix("/System/Volumes/Data/") {

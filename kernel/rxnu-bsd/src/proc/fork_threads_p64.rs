@@ -58,7 +58,7 @@ impl BsdProcess {
             .bsm_audit
             .inherit_on_fork_to_task(self.pid, child_pid, &child_task);
         let cloned_cwd = self.cwd.lock().clone();
-        let cloned_sr = self.shared_region.lock().clone();
+        let cloned_sr = self.shared_region.read().clone();
         let gs_cur = rxnu_hal::arch::current_syscall_user_gs_base();
         let caller_tid = if gs_cur != 0 {
             self.threads
@@ -75,7 +75,7 @@ impl BsdProcess {
         } else {
             self.thread_user_gs_base(caller_tid).unwrap_or(0)
         };
-        let cloned_pth = *self.pthread_reg.lock();
+        let cloned_pth = *self.pthread_reg.read();
         let cloned_ustack = self.user_stack_top.load(Ordering::Acquire);
         let mut cloned_sig_tbl = self.signals.lock().clone();
         cloned_sig_tbl.reset_for_fork(caller_tid);
@@ -89,7 +89,7 @@ impl BsdProcess {
         let child_argv = Arc::new(IrqSpinLock::new(self.cmdline_args.lock().clone()));
         let child_sid = Arc::new(AtomicU32::new(self.sid.load(Ordering::Acquire)));
         let child_cs = Arc::new(IrqSpinLock::new(self.code_sig.lock().clone()));
-        let cloned_ctty = self.ctty_dev.lock().clone();
+        let cloned_ctty = self.ctty_dev.read().clone();
         self.vfs.register_process_meta(
             child_pid,
             self.pid,
@@ -132,14 +132,14 @@ impl BsdProcess {
             comm: child_comm,
             exec_path: child_exec,
             cmdline_args: child_argv,
-            shared_region: IrqSpinLock::new(cloned_sr),
+            shared_region: ProcRwField::new(cloned_sr),
             pgid: child_pgid,
             sid: child_sid,
             is_session_leader: AtomicBool::new(false),
-            ctty_dev: IrqSpinLock::new(cloned_ctty),
+            ctty_dev: ProcRwField::new(cloned_ctty),
             code_sig: child_cs,
-            cthread_tls_base: IrqSpinLock::new(cloned_tls),
-            pthread_reg: IrqSpinLock::new(cloned_pth),
+            cthread_tls_base: AtomicTlsBase::new(cloned_tls),
+            pthread_reg: ProcPthreadReg::new(cloned_pth),
             wqthread_rip_cached: AtomicU64::new(cloned_pth.wqthread),
             cr3_phys_cached: AtomicU64::new(0),
             nonmain_sigmask_epoch: AtomicU64::new(0),
@@ -195,7 +195,7 @@ impl BsdProcess {
         if cached != 0 {
             cached
         } else {
-            let v = self.pthread_reg.lock().wqthread;
+            let v = self.pthread_reg.wqthread_lockfree();
             if v != 0 {
                 self.wqthread_rip_cached.store(v, Ordering::Release);
             }
@@ -233,7 +233,7 @@ impl BsdProcess {
         if let Some(gs) = found_gs {
             return Some(gs);
         }
-        let main_tls = *self.cthread_tls_base.lock();
+        let main_tls = self.cthread_tls_base.get();
         if tid == self.main_tid() && main_tls != 0 {
             Some(main_tls)
         } else {

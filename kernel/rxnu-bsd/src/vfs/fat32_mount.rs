@@ -90,7 +90,10 @@ impl RamFs {
 
     /// Resolves `(Arc<Fat32Volume>, rel_path_inside_volume)` if `norm_path` resides inside a mounted FAT32 volume.
     pub(super) fn match_fat32_mount(&self, norm_path: &str) -> Option<(Arc<Fat32Volume>, String)> {
-        let mounts = self.fat32_mounts.lock();
+        if self.fat32_mounts.is_empty_lockfree() {
+            return None;
+        }
+        let mounts = self.fat32_mounts.read();
         for (mp, vol) in mounts.iter() {
             if norm_path == mp {
                 return Some((Arc::clone(vol), String::from("/")));
@@ -176,14 +179,16 @@ impl RamFs {
 
     /// Flushes all mounted `Fat32Volume` and Read-Write APFS Data block devices (`#95 fsync`, `#36 sync`, `#65 msync`, `F_BARRIERFSYNC`, `FSIOC_SYNC_VOLUME`).
     pub fn flush_mounted_volumes(&self) -> BsdResult<()> {
-        let vols: Vec<Arc<Fat32Volume>> = self
-            .fat32_mounts
-            .lock()
-            .iter()
-            .map(|(_, v)| Arc::clone(v))
-            .collect();
-        for v in vols {
-            v.flush().map_err(map_fat32_err)?;
+        if self.fat32_mounts.has_any_lockfree() {
+            let vols: Vec<Arc<Fat32Volume>> = self
+                .fat32_mounts
+                .read()
+                .iter()
+                .map(|(_, v)| Arc::clone(v))
+                .collect();
+            for v in vols {
+                v.flush().map_err(map_fat32_err)?;
+            }
         }
         self.flush_apfs_rw_if_mounted()?;
         Ok(())

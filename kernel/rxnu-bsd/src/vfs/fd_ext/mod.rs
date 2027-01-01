@@ -5,7 +5,6 @@
 //! Stage M49 VirtIO-HID / VirtIO-GPU Hooks, Stage M51 VirtIO-RNG Hooks, & Stage M52 `EVFILT_VNODE` / `FSEvents` Helpers.
 
 use super::*;
-use alloc::collections::VecDeque;
 
 mod fd_hooks;
 pub use self::fd_hooks::*;
@@ -39,33 +38,15 @@ impl RamFs {
     }
 
     pub fn push_scm_rights(&self, peer_sid: rxnu_net::SocketId, files: Vec<Arc<OpenFile>>) {
-        if !files.is_empty() {
-            self.scm_rights_queues
-                .lock()
-                .entry(peer_sid)
-                .or_insert_with(VecDeque::new)
-                .push_back(files);
-        }
+        self.scm_rights_queues.push(peer_sid, files);
     }
 
     pub fn pop_back_scm_rights(&self, peer_sid: rxnu_net::SocketId) {
-        let mut g = self.scm_rights_queues.lock();
-        if let Some(q) = g.get_mut(&peer_sid) {
-            let _ = q.pop_back();
-            if q.is_empty() {
-                g.remove(&peer_sid);
-            }
-        }
+        self.scm_rights_queues.pop_back(peer_sid);
     }
 
     pub fn pop_scm_rights(&self, sid: rxnu_net::SocketId) -> Option<Vec<Arc<OpenFile>>> {
-        let mut g = self.scm_rights_queues.lock();
-        let q = g.get_mut(&sid)?;
-        let res = q.pop_front();
-        if q.is_empty() {
-            g.remove(&sid);
-        }
-        res
+        self.scm_rights_queues.pop_front(sid)
     }
 
     pub fn set_path_bsd_flags(&self, raw_path: &str, flags: u32, follow_leaf: bool) -> BsdResult<()> {
@@ -73,9 +54,9 @@ impl RamFs {
         let folded = self.fold_firmlink_path(&resolved);
         let _ = self.stat_path_ex(&folded, false)?;
         if flags == 0 {
-            self.bsd_flags.write().remove(&folded);
+            self.bsd_flags.remove(&folded);
         } else {
-            self.bsd_flags.write().insert(folded.clone(), flags);
+            self.bsd_flags.insert(folded.clone(), flags);
         }
         self.emit_vfs_mutation_event(
             &folded,
@@ -91,7 +72,7 @@ impl RamFs {
             .resolve_path_with_symlinks(raw_path, follow_leaf)
             .unwrap_or_else(|_| String::from(raw_path));
         let folded = self.fold_firmlink_path(&resolved);
-        if let Some(&flags) = self.bsd_flags.read().get(&folded) {
+        if let Some(flags) = self.bsd_flags.get(&folded) {
             return flags;
         }
         // Per XNU `bsd/miscfs/devfs/devfs_vnops.c` (`devfs_getattr`): hide `/dev` root so Finder
@@ -113,12 +94,10 @@ impl RamFs {
         let folded = self.fold_firmlink_path(&resolved);
         let _ = self.stat_path_ex(&folded, false)?;
         if uid.is_some() || gid.is_some() {
-            let mut g = self.owner_overrides.write();
-            let (cur_u, cur_g) = g.get(&folded).copied().unwrap_or((0, 0));
-            let next_u = uid.unwrap_or(cur_u);
-            let next_g = gid.unwrap_or(cur_g);
-            g.insert(folded.clone(), (next_u, next_g));
-            drop(g);
+            self.owner_overrides.update(folded.clone(), |cur| {
+                let (cur_u, cur_g) = cur.unwrap_or((0, 0));
+                Some((uid.unwrap_or(cur_u), gid.unwrap_or(cur_g)))
+            });
             let mut files = self.files.write();
             if let Some(VfsEntry::RegularFile { mode, .. }) = files.get_mut(&folded) {
                 if (*mode & 0o6000) != 0 {
@@ -140,7 +119,7 @@ impl RamFs {
             .resolve_path_with_symlinks(raw_path, follow_leaf)
             .unwrap_or_else(|_| String::from(raw_path));
         let folded = self.fold_firmlink_path(&resolved);
-        self.owner_overrides.read().get(&folded).copied()
+        self.owner_overrides.get(&folded)
     }
 
     pub fn set_dir_mode_override(
@@ -153,7 +132,7 @@ impl RamFs {
         let folded = self.fold_firmlink_path(&resolved);
         let st = self.stat_path_ex(&folded, false)?;
         if (st.mode & 0o170000) == 0o040000 {
-            self.dir_mode_overrides.write().insert(folded, perm & 0o7777);
+            self.dir_mode_overrides.insert(folded, perm & 0o7777);
         }
         Ok(())
     }
@@ -163,20 +142,17 @@ impl RamFs {
             .resolve_path_with_symlinks(raw_path, follow_leaf)
             .unwrap_or_else(|_| String::from(raw_path));
         let folded = self.fold_firmlink_path(&resolved);
-        self.dir_mode_overrides.read().get(&folded).copied()
+        self.dir_mode_overrides.get(&folded)
     }
 
     pub fn remove_path_metadata_overrides(&self, raw_path: &str) {
         let folded = self.fold_firmlink_path(raw_path);
         let prefix = format!("{}/", folded);
         self.bsd_flags
-            .write()
             .retain(|k, _| *k != folded && !k.starts_with(&prefix));
         self.owner_overrides
-            .write()
             .retain(|k, _| *k != folded && !k.starts_with(&prefix));
         self.dir_mode_overrides
-            .write()
             .retain(|k, _| *k != folded && !k.starts_with(&prefix));
     }
 
@@ -335,11 +311,11 @@ impl RamFs {
             self.has_hfs_whiteouts
                 .store(!wo.is_empty(), Ordering::Release);
         }
-        Self::relocate_prefix_btree(&mut self.bsd_flags.write(), old_norm, new_norm);
-        Self::relocate_prefix_btree(&mut self.owner_overrides.write(), old_norm, new_norm);
-        Self::relocate_prefix_btree(&mut self.dir_mode_overrides.write(), old_norm, new_norm);
+        self.bsd_flags.relocate_prefix(old_norm, new_norm);
+        self.owner_overrides.relocate_prefix(old_norm, new_norm);
+        self.dir_mode_overrides.relocate_prefix(old_norm, new_norm);
         Self::relocate_prefix_btree(&mut self.xattr_overlay.lock(), old_norm, new_norm);
-        Self::relocate_prefix_btree(&mut self.mtime_overrides.write(), old_norm, new_norm);
+        self.mtime_overrides.relocate_prefix(old_norm, new_norm);
         self.touch_parent_mtime_now(old_norm);
         self.touch_parent_mtime_now(new_norm);
         self.phase21.kauth_acl_ext.relocate_path_prefix(old_norm, new_norm);

@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use rio_kit::{IoRegistry, RegistryEntry};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::{IpcPort, KernReturn};
 use rxnu_osserialize::OsValue;
 
@@ -205,7 +205,7 @@ pub(crate) struct FbCore {
     pub(crate) fb_index: u32,
     pub(crate) dependent_id: u64,
     pub(crate) registry: Weak<IoRegistry>,
-    pub(crate) self_entry: IrqSpinLock<Weak<RegistryEntry>>,
+    pub(crate) self_entry: IrqRwLock<Weak<RegistryEntry>>,
     pub(crate) server_open: AtomicBool,
     pub(crate) open_clients: AtomicU32,
     pub(crate) ws_started: AtomicBool,
@@ -238,6 +238,6 @@ impl FbCore {
     }
 
     pub(crate) fn service_entry(&self) -> Option<Arc<RegistryEntry>> {
-        self.self_entry.lock().upgrade()
+        self.self_entry.read().upgrade()
     }
 }

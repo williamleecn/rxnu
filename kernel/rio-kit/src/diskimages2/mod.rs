@@ -13,7 +13,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::wire::{mach_msgh_bits, MACH_MSG_TYPE_COPY_SEND};
 use rxnu_mach::{IpcPort, KernReturn, MachMessage, PortName};

@@ -366,9 +366,7 @@ impl RamFs {
     #[inline]
     pub(super) fn touch_mtime_now(&self, norm_path: &str) {
         let ts = self.current_vfs_mtime_ns();
-        self.mtime_overrides
-            .write()
-            .insert(String::from(norm_path), ts);
+        self.mtime_overrides.insert(String::from(norm_path), ts);
     }
 
     #[inline]
@@ -382,7 +380,7 @@ impl RamFs {
 
     #[inline]
     pub(super) fn remove_mtime_override(&self, norm_path: &str) {
-        self.mtime_overrides.write().remove(norm_path);
+        self.mtime_overrides.remove(norm_path);
     }
 
     pub fn set_path_mtime(
@@ -406,7 +404,6 @@ impl RamFs {
         let _ = self.stat_path_ex(&folded, false)?;
         let clamped_ns = mtime_nsec.clamp(0, 999_999_999);
         self.mtime_overrides
-            .write()
             .insert(folded.clone(), (mtime_sec, clamped_ns));
         self.emit_vfs_mutation_event(&folded, NOTE_ATTRIB, 0, Some(FSE_STAT_CHANGED));
         Ok(())
@@ -419,9 +416,7 @@ impl RamFs {
         default_nsec: i64,
     ) -> (i64, i64) {
         self.mtime_overrides
-            .read()
             .get(folded_path)
-            .copied()
             .unwrap_or((default_sec, default_nsec))
     }
 

@@ -106,7 +106,11 @@ impl RamFs {
         });
 
         if self.has_data_volume_firmlinks() {
-            let data_mnt_opt = self.apfs_data_rw.lock().clone();
+            let data_mnt_opt = if self.apfs_data_rw.has_any_lockfree() {
+                self.apfs_data_rw.read().clone()
+            } else {
+                None
+            };
             if let Some(data_mnt) = data_mnt_opt {
                 let snap = data_mnt.statfs_snapshot();
                 let bsize = snap.block_size.max(512);
@@ -187,27 +191,29 @@ impl RamFs {
         } else {
             4
         };
-        for (idx, (mp, fat_vol)) in self.fat32_mounts.lock().iter().enumerate() {
-            let _ = fat_vol;
-            list.push(VfsMountStatEntry {
-                fstype_id: 0x10,
-                fssubtype: 0,
-                fstype_name: b"msdos",
-                mnton: mp.clone(),
-                mntfrom: format!("/dev/disk{}s1", idx + fat_disk_base),
-                bsize: 4096,
-                iosize: 4096,
-                blocks: 2048,
-                bfree: 1536,
-                bavail: 1536,
-                files: 512,
-                ffree: 480,
-                fsid0: 0x0300_0001 + (idx as i32),
-                owner: 0,
-                flags: DARWIN_MNT_LOCAL,
-                vol_name: None,
-                vol_uuid: None,
-            });
+        if self.fat32_mounts.has_any_lockfree() {
+            for (idx, (mp, fat_vol)) in self.fat32_mounts.read().iter().enumerate() {
+                let _ = fat_vol;
+                list.push(VfsMountStatEntry {
+                    fstype_id: 0x10,
+                    fssubtype: 0,
+                    fstype_name: b"msdos",
+                    mnton: mp.clone(),
+                    mntfrom: format!("/dev/disk{}s1", idx + fat_disk_base),
+                    bsize: 4096,
+                    iosize: 4096,
+                    blocks: 2048,
+                    bfree: 1536,
+                    bavail: 1536,
+                    files: 512,
+                    ffree: 480,
+                    fsid0: 0x0300_0001 + (idx as i32),
+                    owner: 0,
+                    flags: DARWIN_MNT_LOCAL,
+                    vol_name: None,
+                    vol_uuid: None,
+                });
+            }
         }
 
         self.append_dynamic_apfs_statfs_entries(&mut list);
@@ -247,32 +253,42 @@ impl RamFs {
         if self.has_data_volume_firmlinks() && norm == DATA_VOLUME_MOUNT_POINT {
             return true;
         }
+        if self.hfs_dynamic_mounts.is_empty_lockfree()
+            && self.apfs_dynamic_mounts.is_empty_lockfree()
+            && self.fat32_mounts.is_empty_lockfree()
+        {
+            return false;
+        }
         let folded = self.fold_firmlink_path(&norm);
-        if self
-            .hfs_dynamic_mounts
-            .lock()
-            .iter()
-            .any(|(mp, _)| mp == &folded || mp == &norm)
+        if self.hfs_dynamic_mounts.has_any_lockfree()
+            && self
+                .hfs_dynamic_mounts
+                .read()
+                .iter()
+                .any(|(mp, _)| mp == &folded || mp == &norm)
         {
             return true;
         }
-        if self
-            .apfs_dynamic_mounts
-            .lock()
-            .iter()
-            .any(|(mp, _)| mp == &folded || mp == &norm)
+        if self.apfs_dynamic_mounts.has_any_lockfree()
+            && self
+                .apfs_dynamic_mounts
+                .read()
+                .iter()
+                .any(|(mp, _)| mp == &folded || mp == &norm)
         {
             return true;
         }
-        self.fat32_mounts
-            .lock()
-            .iter()
-            .any(|(mp, _)| mp == &folded || mp == &norm)
+        self.fat32_mounts.has_any_lockfree()
+            && self
+                .fat32_mounts
+                .read()
+                .iter()
+                .any(|(mp, _)| mp == &folded || mp == &norm)
     }
 
     pub fn fast_fsid0_for_path_ex(&self, raw_path: &str, follow_leaf: bool) -> i32 {
         let has_dyn =
-            !self.apfs_dynamic_mounts.lock().is_empty() || self.has_dynamic_hfs_mounts();
+            self.apfs_dynamic_mounts.has_any_lockfree() || self.has_dynamic_hfs_mounts();
         let resolved = if has_dyn {
             self.resolve_symlink_target_path(raw_path, follow_leaf)
         } else {
@@ -282,11 +298,13 @@ impl RamFs {
         if resolved == "/dev" || resolved.starts_with("/dev/") {
             return 0x0200_0001;
         }
-        if let Some(st) = self.match_dynamic_hfs_statfs_folded(&resolved) {
-            return st.fsid0;
-        }
-        if let Some(st) = self.match_dynamic_apfs_statfs_folded(&resolved) {
-            return st.fsid0;
+        if has_dyn {
+            if let Some(st) = self.match_dynamic_hfs_statfs_folded(&resolved) {
+                return st.fsid0;
+            }
+            if let Some(st) = self.match_dynamic_apfs_statfs_folded(&resolved) {
+                return st.fsid0;
+            }
         }
         if self.has_data_volume_firmlinks()
             && (resolved == DATA_VOLUME_MOUNT_POINT
@@ -309,7 +327,7 @@ impl RamFs {
 
     pub fn statfs_for_path(&self, raw_path: &str) -> VfsMountStatEntry {
         let has_dyn =
-            !self.apfs_dynamic_mounts.lock().is_empty() || self.has_dynamic_hfs_mounts();
+            self.apfs_dynamic_mounts.has_any_lockfree() || self.has_dynamic_hfs_mounts();
         let resolved = if has_dyn {
             self.resolve_symlink_target_path(raw_path, true)
         } else {

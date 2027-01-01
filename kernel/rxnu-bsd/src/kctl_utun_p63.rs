@@ -35,6 +35,10 @@ impl KctlUtunSubsystem {
             return Err(Errno::Eafnosupport);
         }
 
+        if self.active_sessions.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Enotconn);
+        }
+
         let mut st = self.state.write();
         let Some(sess) = st.sessions.get_mut(&(pid, sock_key)) else {
             return Err(Errno::Enotconn);
@@ -64,6 +68,9 @@ impl KctlUtunSubsystem {
         sock_key: u64,
         dst: &mut [u8],
     ) -> BsdResult<usize> {
+        if self.active_sessions.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Enotconn);
+        }
         let mut st = self.state.write();
         let Some(sess) = st.sessions.get_mut(&(pid, sock_key)) else {
             return Err(Errno::Enotconn);
@@ -81,6 +88,18 @@ impl KctlUtunSubsystem {
 
     /// Tears down all `utun` sessions owned by `pid` upon process exit, emitting `KEV_DL_IF_DETACHED`.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.active_sessions.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if !self
+            .state
+            .read()
+            .sessions
+            .keys()
+            .any(|&(owner_pid, _)| owner_pid == pid)
+        {
+            return;
+        }
         let mut st = self.state.write();
         let keys: Vec<(u32, u64)> = st
             .sessions
@@ -88,8 +107,10 @@ impl KctlUtunSubsystem {
             .copied()
             .filter(|&(owner_pid, _)| owner_pid == pid)
             .collect();
+        let mut removed_any = false;
         for key in keys {
             if let Some(removed) = st.sessions.remove(&key) {
+                removed_any = true;
                 let ev_id = self.kev_events.fetch_add(1, Ordering::Relaxed) + 1;
                 st.push_kev_event(
                     ev_id,
@@ -99,6 +120,10 @@ impl KctlUtunSubsystem {
                 );
                 self.utun_disconnects.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if removed_any {
+            self.active_sessions
+                .store(st.sessions.len(), Ordering::Release);
         }
     }
 
@@ -119,7 +144,7 @@ impl KctlUtunSubsystem {
 
     #[inline]
     pub fn active_utuns_count(&self) -> usize {
-        self.state.read().sessions.len()
+        self.active_sessions.load(Ordering::Acquire)
     }
 
     #[inline]

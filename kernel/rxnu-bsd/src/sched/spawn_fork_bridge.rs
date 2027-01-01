@@ -255,7 +255,7 @@ pub(super) fn handle_preempt_bsdthread_create(frame: &SyscallFrame) -> SyscallAc
     let stack_top = frame.arg2_rdx & !0xFu64;
     let pthread_or_tls = frame.arg3_r10;
 
-    let has_pthread_reg = proc.pthread_reg.lock().threadstart != 0;
+    let has_pthread_reg = proc.pthread_reg.threadstart_lockfree() != 0;
     let (th_ctx, ret_val) = if proc.task.is_single_user_null_bootstrap() || has_pthread_reg {
         let kport = match proc.task.ipc.lock().insert_send_right(
             rxnu_mach::IpcPort::new_kobject(rxnu_mach::KernelObject::Thread { tid, pid: proc.pid }),
@@ -263,7 +263,7 @@ pub(super) fn handle_preempt_bsdthread_create(frame: &SyscallFrame) -> SyscallAc
             Ok(p) => p.raw(),
             Err(_) => return SyscallAction::ReturnBsdError(Errno::Enomem.code()),
         };
-        let reg = *proc.pthread_reg.lock();
+        let reg = *proc.pthread_reg.read();
         if crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
             .plan_bsdthread_create(proc.pid, func_rip, func_arg, frame.arg2_rdx, pthread_or_tls, frame.arg4_r8 as u32, kport, cr3)
             .is_err()

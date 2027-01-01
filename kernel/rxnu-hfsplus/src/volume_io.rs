@@ -10,7 +10,7 @@ use alloc::format;
 impl HfsPlusVolume {
     /// Reads `alloc_block` with opportunistic `run_blocks` (`1..=16`, up to `64 KiB`) contiguous SG-DMA cluster read-ahead!
     fn read_alloc_block_cluster(&self, alloc_block: u32, run_blocks: u32) -> HfsResult<Arc<[u8]>> {
-        if let Some(hit) = self.block_cache.lock().get(alloc_block) {
+        if let Some(hit) = self.block_cache.get(alloc_block) {
             return Ok(hit);
         }
         if alloc_block >= self.total_blocks {
@@ -24,13 +24,10 @@ impl HfsPlusVolume {
         self.dev.read_sectors(lba, &mut buf)?;
 
         let first_arc: Arc<[u8]> = Arc::from(&buf[0..bsz]);
-        {
-            let mut cache = self.block_cache.lock();
-            cache.insert(alloc_block, Arc::clone(&first_arc));
-            for idx in 1..cluster {
-                let slice_arc: Arc<[u8]> = Arc::from(&buf[idx * bsz..(idx + 1) * bsz]);
-                cache.insert(alloc_block + (idx as u32), slice_arc);
-            }
+        self.block_cache.insert(alloc_block, Arc::clone(&first_arc));
+        for idx in 1..cluster {
+            let slice_arc: Arc<[u8]> = Arc::from(&buf[idx * bsz..(idx + 1) * bsz]);
+            self.block_cache.insert(alloc_block + (idx as u32), slice_arc);
         }
         Ok(first_arc)
     }
@@ -150,7 +147,7 @@ impl HfsPlusVolume {
         if hdr.total_nodes > 0 && node_num >= hdr.total_nodes {
             return Err(HfsError::CorruptBTree);
         }
-        if let Some(hit) = self.btree_cache.lock().get((cnid, node_num)) {
+        if let Some(hit) = self.btree_cache.get((cnid, node_num)) {
             return Ok(hit);
         }
         let byte_off = (node_num as u64) * (hdr.node_size as u64);
@@ -160,7 +157,7 @@ impl HfsPlusVolume {
             return Err(HfsError::CorruptBTree);
         }
         let arc_node: Arc<[u8]> = Arc::from(buf);
-        self.btree_cache.lock().insert((cnid, node_num), Arc::clone(&arc_node));
+        self.btree_cache.insert((cnid, node_num), Arc::clone(&arc_node));
         Ok(arc_node)
     }
 
@@ -189,7 +186,7 @@ impl HfsPlusVolume {
         parent_cnid: u32,
         seg: &str,
     ) -> HfsResult<Option<(String, HfsNodeInfo)>> {
-        if let Some(cached) = self.dentry_cache.lock().get(parent_cnid, seg) {
+        if let Some(cached) = self.dentry_cache.get(parent_cnid, seg) {
             return Ok(cached);
         }
         let u16_seg = utf8_component_to_hfs_utf16(seg);
@@ -200,7 +197,7 @@ impl HfsPlusVolume {
             }
             None => None,
         };
-        self.dentry_cache.lock().insert(parent_cnid, String::from(seg), res.clone());
+        self.dentry_cache.insert(parent_cnid, String::from(seg), res.clone());
         Ok(res)
     }
 

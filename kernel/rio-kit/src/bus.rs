@@ -4,7 +4,8 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::PropMap;
 
@@ -38,8 +39,10 @@ struct BoundDeviceRecord<B: Bus> {
 pub struct BusManager<B: Bus> {
     bus: B,
     bus_root_entry: Arc<RegistryEntry>,
-    devices: IrqSpinLock<Vec<BoundDeviceRecord<B>>>,
-    drivers: IrqSpinLock<Vec<Arc<dyn Driver<B>>>>,
+    devices: IrqRwLock<Vec<BoundDeviceRecord<B>>>,
+    drivers: IrqRwLock<Vec<Arc<dyn Driver<B>>>>,
+    device_count: AtomicUsize,
+    driver_count: AtomicUsize,
 }
 
 impl<B: Bus> BusManager<B> {
@@ -49,8 +52,10 @@ impl<B: Bus> BusManager<B> {
         Arc::new(Self {
             bus,
             bus_root_entry: bus_entry,
-            devices: IrqSpinLock::new(Vec::new()),
-            drivers: IrqSpinLock::new(Vec::new()),
+            devices: IrqRwLock::new(Vec::new()),
+            drivers: IrqRwLock::new(Vec::new()),
+            device_count: AtomicUsize::new(0),
+            driver_count: AtomicUsize::new(0),
         })
     }
 
@@ -63,25 +68,26 @@ impl<B: Bus> BusManager<B> {
         RegistryEntry::attach_child(&self.bus_root_entry, Arc::clone(&entry));
 
         let mut bound_bundle = None;
-        for drv in self.drivers.lock().iter() {
+        for drv in self.drivers.read().iter() {
             if self.try_probe_pair(&dev_arc, &entry, drv) {
                 bound_bundle = Some(drv.bundle_id().to_string());
                 break;
             }
         }
 
-        self.devices.lock().push(BoundDeviceRecord {
+        self.devices.write().push(BoundDeviceRecord {
             device: dev_arc,
             bus_entry: Arc::clone(&entry),
             bound_driver_bundle: bound_bundle,
         });
+        self.device_count.fetch_add(1, Ordering::Release);
         entry
     }
 
     pub fn register_driver(&self, driver: Arc<dyn Driver<B>>) -> usize {
         let mut bound_count = 0usize;
         {
-            let mut devs = self.devices.lock();
+            let mut devs = self.devices.write();
             for rec in devs.iter_mut() {
                 if rec.bound_driver_bundle.is_none()
                     && self.try_probe_pair(&rec.device, &rec.bus_entry, &driver)
@@ -91,7 +97,8 @@ impl<B: Bus> BusManager<B> {
                 }
             }
         }
-        self.drivers.lock().push(driver);
+        self.drivers.write().push(driver);
+        self.driver_count.fetch_add(1, Ordering::Release);
         bound_count
     }
 
@@ -120,6 +127,10 @@ impl<B: Bus> BusManager<B> {
     }
 
     pub fn device_count(&self) -> usize {
-        self.devices.lock().len()
+        self.device_count.load(Ordering::Acquire)
+    }
+
+    pub fn driver_count(&self) -> usize {
+        self.driver_count.load(Ordering::Acquire)
     }
 }

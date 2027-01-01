@@ -101,15 +101,18 @@ impl RamFs {
 
     #[inline]
     pub(crate) fn has_dynamic_hfs_mounts(&self) -> bool {
-        !self.hfs_dynamic_mounts.lock().is_empty()
+        self.hfs_dynamic_mounts.has_any_lockfree()
     }
 
     pub(crate) fn match_dynamic_hfs_mount(
         &self,
         norm_path: &str,
     ) -> Option<(String, Arc<MountedDynamicHfsVolume>, String)> {
+        if self.hfs_dynamic_mounts.is_empty_lockfree() {
+            return None;
+        }
         let folded = fold_dynamic_hfs_path(&self.fold_firmlink_path(norm_path));
-        let dyn_g = self.hfs_dynamic_mounts.lock();
+        let dyn_g = self.hfs_dynamic_mounts.read();
         for (mp, mnt) in dyn_g.iter() {
             if folded == *mp {
                 return Some((mp.clone(), Arc::clone(mnt), String::from("/")));
@@ -172,7 +175,7 @@ impl RamFs {
         }
         // Clear any pre-mount stub directory permission override (e.g. `diskarbitrationd`'s
         // `mkdir("/Volumes/<vol>", 0o111)`) so the mounted volume root exposes authentic `0o755`.
-        self.dir_mode_overrides.write().remove(&mount_key);
+        self.dir_mode_overrides.remove(&mount_key);
 
         let stored_flags = (flags & !MNT_CMDFLAGS_MASK) | MNT_RDONLY;
         let mounted = Arc::new(MountedDynamicHfsVolume {
@@ -204,7 +207,7 @@ impl RamFs {
         let Some(_mnt) = detached else {
             return Ok(false);
         };
-        self.dir_mode_overrides.write().remove(&mount_key);
+        self.dir_mode_overrides.remove(&mount_key);
         let prefix = format!("{}/", mount_key);
         crate::dylib_cache::invalidate_cached_hfs_path(&mount_key);
         self.ubc.invalidate_file(&mount_key);
@@ -324,8 +327,11 @@ impl RamFs {
     }
 
     pub(crate) fn append_dynamic_hfs_statfs_entries(&self, out: &mut Vec<VfsMountStatEntry>) {
+        if self.hfs_dynamic_mounts.is_empty_lockfree() {
+            return;
+        }
         let mut snap: Vec<(String, Arc<MountedDynamicHfsVolume>)> =
-            self.hfs_dynamic_mounts.lock().clone();
+            self.hfs_dynamic_mounts.read().clone();
         snap.sort_by_key(|(_, mnt)| mnt.mount_seq);
         for (mp, mnt) in snap {
             out.push(build_dynamic_hfs_statfs_entry(&mp, &mnt));
@@ -336,9 +342,12 @@ impl RamFs {
         &self,
         resolved_path: &str,
     ) -> Option<VfsMountStatEntry> {
+        if self.hfs_dynamic_mounts.is_empty_lockfree() {
+            return None;
+        }
         let folded = fold_dynamic_hfs_path(resolved_path);
         let hit = {
-            let dyn_g = self.hfs_dynamic_mounts.lock();
+            let dyn_g = self.hfs_dynamic_mounts.read();
             dyn_g
                 .iter()
                 .find(|(mp, _)| {

@@ -48,9 +48,14 @@ impl RlimitLedgerSubsystem {
             (16, 4, 0, 4)
         };
         let (reads, writes) = {
-            let g = self.procs.lock();
+            let g = self.shard_for(target_pid).read();
             g.get(&target_pid)
-                .map(|s| (s.logical_reads_bytes, s.logical_writes_bytes))
+                .map(|s| {
+                    (
+                        s.logical_reads_bytes.load(Ordering::Acquire),
+                        s.logical_writes_bytes.load(Ordering::Acquire),
+                    )
+                })
                 .unwrap_or((0, 0))
         };
         let resident_bytes = res_pages.saturating_mul(PAGE_SIZE as u64);
@@ -98,8 +103,10 @@ impl RlimitLedgerSubsystem {
         }
 
         let reads_b = {
-            let g = self.procs.lock();
-            g.get(&target_pid).map(|s| s.logical_reads_bytes).unwrap_or(0)
+            let g = self.shard_for(target_pid).read();
+            g.get(&target_pid)
+                .map(|s| s.logical_reads_bytes.load(Ordering::Acquire))
+                .unwrap_or(0)
         };
         let mut ri = vec![0u8; sz];
         // `ri_uuid[16]`: deterministic RXNU Mach-O process UUID

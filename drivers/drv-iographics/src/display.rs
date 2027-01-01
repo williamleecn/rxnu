@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use rio_kit::{ServiceInstance, TaskCredentials};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -143,14 +143,14 @@ pub fn synthesize_default_edid_128(
 /// `IODisplayConnect` intermediate registry node bridging `IOFramebuffer` and `AppleDisplay`.
 pub struct IoDisplayConnectService {
     io_name: String,
-    custom_props: IrqSpinLock<BTreeMap<String, OsValue>>,
+    custom_props: IrqRwLock<BTreeMap<String, OsValue>>,
 }
 
 impl IoDisplayConnectService {
     pub fn new(io_name: &str) -> Arc<Self> {
         Arc::new(Self {
             io_name: io_name.to_string(),
-            custom_props: IrqSpinLock::new(BTreeMap::new()),
+            custom_props: IrqRwLock::new(BTreeMap::new()),
         })
     }
 
@@ -170,7 +170,7 @@ impl ServiceInstance for IoDisplayConnectService {
 
     fn export_properties(&self, out: &mut PropMap) {
         out.insert("IOName", OsValue::string(&self.io_name));
-        for (k, v) in self.custom_props.lock().iter() {
+        for (k, v) in self.custom_props.read().iter() {
             out.insert(k, v.clone());
         }
     }
@@ -179,7 +179,7 @@ impl ServiceInstance for IoDisplayConnectService {
         let OsValue::Dict(entries) = props else {
             return Err(KernReturn::IoBadArgument);
         };
-        let mut g = self.custom_props.lock();
+        let mut g = self.custom_props.write();
         for (k, v) in entries {
             g.insert(k.clone(), v.clone());
         }

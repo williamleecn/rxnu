@@ -92,3 +92,6 @@ pub const SIZEOF_MEMORYSTATUS_PRIORITY_ENTRY: usize = 24;
 pub const SIZEOF_MEMORYSTATUS_PRIORITY_PROPERTIES: usize = 16;
 pub const DEFAULT_SYSTEM_TOTAL_RAM_BYTES: u64 = 2048 * 1024 * 1024;
 pub const MIN_REPORTED_AVAILABLE_RAM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Number of 64-byte cache-line-aligned `IrqRwLock` shards backing `RlimitLedgerSubsystem`.
+pub const RLIMIT_LEDGER_SHARDS: usize = 16;

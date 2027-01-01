@@ -14,11 +14,11 @@ pub use table::{GlobalVoucherTable, VoucherTelemetrySnapshot, GLOBAL_VOUCHER_TAB
 use crate::voucher_consts::*;
 use crate::{IpcPort, KObjectOps, MACH_PORT_NULL};
 use alloc::collections::BTreeMap;
-use alloc::sync::Weak;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 
 /// Number of cache-line-aligned (`64B`) shards for voucher recipe banks, ID maps, and thread bindings.
 pub const VOUCHER_SHARDS: usize = 16;
@@ -119,6 +119,31 @@ pub(super) fn compute_canonical_attrs_hash(
     h
 }
 
+/// `IrqRwLock`-backed cached Mach port slot preserving `.lock()` compatibility for sibling modules.
+pub struct VoucherCachedPortLock(IrqRwLock<Option<Weak<IpcPort>>>);
+
+impl VoucherCachedPortLock {
+    #[inline]
+    pub const fn new(val: Option<Weak<IpcPort>>) -> Self {
+        Self(IrqRwLock::new(val))
+    }
+
+    #[inline]
+    pub fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, Option<Weak<IpcPort>>> {
+        self.0.read()
+    }
+
+    #[inline]
+    pub fn write(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, Option<Weak<IpcPort>>> {
+        self.0.write()
+    }
+
+    #[inline]
+    pub fn lock(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, Option<Weak<IpcPort>>> {
+        self.0.write()
+    }
+}
+
 /// Immutable, content-deduplicated Mach `ipc_voucher` kernel object (`KObjectOps::type_name() == "IpcVoucher"`).
 pub struct IpcVoucherObject {
     pub(super) attrs: BTreeMap<u32, Vec<u8>>,
@@ -126,7 +151,7 @@ pub struct IpcVoucherObject {
     content_hash: u64,
     pub importance_count: AtomicU32,
     pub(super) legacy_raw16: Option<[u8; 16]>,
-    pub(super) cached_port: IrqSpinLock<Option<Weak<IpcPort>>>,
+    pub(super) cached_port: VoucherCachedPortLock,
 }
 
 impl IpcVoucherObject {
@@ -147,7 +172,7 @@ impl IpcVoucherObject {
             content_hash,
             importance_count: AtomicU32::new(init_imp),
             legacy_raw16,
-            cached_port: IrqSpinLock::new(None),
+            cached_port: VoucherCachedPortLock::new(None),
         }
     }
 
@@ -268,6 +293,32 @@ impl IpcVoucherObject {
     pub fn user_data_u64(&self) -> Option<u64> {
         let b = self.attrs.get(&MACH_VOUCHER_ATTR_KEY_USER_DATA)?;
         (b.len() >= 8).then(|| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+
+    /// Shared-`.read()` fast-path lookup for a live cached voucher Mach port.
+    pub fn lookup_cached_port(&self) -> Option<Arc<IpcPort>> {
+        let rg = self.cached_port.read();
+        let weak = rg.as_ref()?;
+        let existing = weak.upgrade()?;
+        existing.is_active().then_some(existing)
+    }
+
+    /// Shared-`.read()` fast-path returning a live cached port, upgrading to `.write()` only on miss/expiry.
+    pub fn get_or_init_cached_port<F: FnOnce() -> Arc<IpcPort>>(&self, create: F) -> Arc<IpcPort> {
+        if let Some(existing) = self.lookup_cached_port() {
+            return existing;
+        }
+        let mut wg = self.cached_port.write();
+        if let Some(ref weak) = *wg {
+            if let Some(existing) = weak.upgrade() {
+                if existing.is_active() {
+                    return existing;
+                }
+            }
+        }
+        let port = create();
+        *wg = Some(Arc::downgrade(&port));
+        port
     }
 }
 

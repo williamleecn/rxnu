@@ -213,7 +213,7 @@ impl SchedulerInner {
             if seen.insert(t.proc.pid)
                 && t.proc.task.is_single_user_null_bootstrap()
                 && t.proc.psynch.is_workq_opened()
-                && t.proc.pthread_reg.lock().wqthread != 0
+                && t.proc.pthread_reg.wqthread_lockfree() != 0
             {
                 procs.push(&t.proc);
             }
@@ -356,7 +356,7 @@ impl SchedulerInner {
             return None;
         }
 
-        let reg = *proc.pthread_reg.lock();
+        let reg = *proc.pthread_reg.read();
         if reg.wqthread == 0 {
             return None;
         }

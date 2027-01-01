@@ -7,6 +7,10 @@
 //! 2. `#!` shebang script interpreter activation (`#!/bin/bash`, `#!/bin/sh`).
 //! 3. Legacy RXNU synthetic `MH_DYLINKER` / kernel `LC_DYLD_CHAINED_FIXUPS` pre-linking for M4–M22 regression suites.
 
+mod atomic_rw_fields;
+pub use atomic_rw_fields::{
+    AtomicTlsBase, AtomicTlsBaseGuard, ProcPthreadReg, ProcPthreadRegWriteGuard, ProcRwField,
+};
 mod exec_macho;
 mod fork_threads_p64;
 #[path = "../proc_exec_stack.rs"]
@@ -412,14 +416,14 @@ pub struct BsdProcess {
     pub comm: Arc<IrqSpinLock<String>>,
     pub exec_path: Arc<IrqSpinLock<String>>,
     pub cmdline_args: Arc<IrqSpinLock<Vec<String>>>,
-    pub shared_region: IrqSpinLock<SharedRegionState>,
+    pub shared_region: ProcRwField<SharedRegionState>,
     pub pgid: Arc<AtomicU32>,
     pub sid: Arc<AtomicU32>,
     pub is_session_leader: AtomicBool,
-    pub ctty_dev: IrqSpinLock<Option<String>>,
+    pub ctty_dev: ProcRwField<Option<String>>,
     pub code_sig: Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>,
-    pub cthread_tls_base: IrqSpinLock<u64>,
-    pub pthread_reg: IrqSpinLock<PthreadRegistration>,
+    pub cthread_tls_base: AtomicTlsBase,
+    pub pthread_reg: ProcPthreadReg,
     pub wqthread_rip_cached: AtomicU64,
     pub cr3_phys_cached: AtomicU64,
     pub nonmain_sigmask_epoch: AtomicU64,
@@ -528,14 +532,14 @@ impl BsdProcess {
             exec_path,
             cmdline_args,
             vfs,
-            shared_region: IrqSpinLock::new(SharedRegionState::default()),
+            shared_region: ProcRwField::new(SharedRegionState::default()),
             pgid,
             sid,
             is_session_leader: AtomicBool::new(false),
-            ctty_dev: IrqSpinLock::new(None),
+            ctty_dev: ProcRwField::new(None),
             code_sig,
-            cthread_tls_base: IrqSpinLock::new(0),
-            pthread_reg: IrqSpinLock::new(PthreadRegistration::default()),
+            cthread_tls_base: AtomicTlsBase::new(0),
+            pthread_reg: ProcPthreadReg::new(PthreadRegistration::default()),
             wqthread_rip_cached: AtomicU64::new(0),
             cr3_phys_cached: AtomicU64::new(init_cr3),
             nonmain_sigmask_epoch: AtomicU64::new(0),

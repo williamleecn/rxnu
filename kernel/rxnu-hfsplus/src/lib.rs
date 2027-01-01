@@ -17,6 +17,10 @@ mod path_io;
 pub mod unicode;
 mod volume_io;
 pub mod xattr_decmpfs;
+pub use self::cache::{
+    shard_idx_pair_u32, shard_idx_parent_name, shard_idx_str, shard_idx_u64,
+    HfsPlusCacheShardLayout, HFSPLUS_CACHE_SHARDS,
+};
 pub use self::path_io::HfsPlusPageSource;
 
 use alloc::string::String;
@@ -25,10 +29,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use btree::{BtHeader, HfsCatalogRecord, HfsForkData};
 use cache::{
-    BTreeNodeLruCache, BlockLruCache, DecmpfsLruCache, DentryLruCache, DirLruCache, PathLruCache,
+    ShardedBTreeNodeCache, ShardedBlockCache, ShardedDecmpfsCache, ShardedDecmpfsChunkCache,
+    ShardedDecmpfsRsrcIndex, ShardedDecmpfsScratchPool, ShardedDentryCache, ShardedDirCache,
+    ShardedPathCache,
 };
 use consts::*;
-use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::vm::alloc_file_page_cache_id;
 use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, StorageError, SECTOR_SIZE};
 use unicode::utf8_component_to_hfs_utf16;
@@ -109,17 +114,16 @@ pub struct HfsPlusVolume {
     attributes_bt: Option<BtHeader>,
     private_meta_dir_cnid: Option<u32>,
     private_file_dir_cnid: Option<u32>,
-    block_cache: IrqSpinLock<BlockLruCache>,
-    btree_cache: IrqSpinLock<BTreeNodeLruCache>,
-    dentry_cache: IrqSpinLock<DentryLruCache>,
-    path_cache: IrqSpinLock<PathLruCache>,
-    pub(crate) dir_cache: IrqSpinLock<DirLruCache>,
+    block_cache: ShardedBlockCache,
+    btree_cache: ShardedBTreeNodeCache,
+    dentry_cache: ShardedDentryCache,
+    path_cache: ShardedPathCache,
+    pub(crate) dir_cache: ShardedDirCache,
     pub(crate) decmpfs_has_eager: core::sync::atomic::AtomicBool,
-    pub(crate) decmpfs_cache: IrqSpinLock<DecmpfsLruCache>,
-    pub(crate) decmpfs_chunk_cache: IrqSpinLock<cache::DecmpfsChunkLruCache>,
-    pub(crate) decmpfs_scratch: IrqSpinLock<cache::DecmpfsScratchPool>,
-    pub(crate) decmpfs_rsrc_tables:
-        IrqSpinLock<alloc::collections::BTreeMap<u32, (xattr_decmpfs::DecmpfsCodec, usize, Arc<[(u64, u32)]>)>>,
+    pub(crate) decmpfs_cache: ShardedDecmpfsCache,
+    pub(crate) decmpfs_chunk_cache: ShardedDecmpfsChunkCache,
+    pub(crate) decmpfs_scratch: ShardedDecmpfsScratchPool,
+    pub(crate) decmpfs_rsrc_index: ShardedDecmpfsRsrcIndex,
 }
 
 impl HfsPlusVolume {
@@ -201,18 +205,18 @@ impl HfsPlusVolume {
             attributes_bt: None,
             private_meta_dir_cnid: None,
             private_file_dir_cnid: None,
-            block_cache: IrqSpinLock::new(BlockLruCache::new()),
-            btree_cache: IrqSpinLock::new(BTreeNodeLruCache::new()),
-            dentry_cache: IrqSpinLock::new(DentryLruCache::new()),
-            path_cache: IrqSpinLock::new(PathLruCache::new()),
-            dir_cache: IrqSpinLock::new(DirLruCache::new()),
+            block_cache: ShardedBlockCache::new(),
+            btree_cache: ShardedBTreeNodeCache::new(),
+            dentry_cache: ShardedDentryCache::new(),
+            path_cache: ShardedPathCache::new(),
+            dir_cache: ShardedDirCache::new(),
             decmpfs_has_eager: core::sync::atomic::AtomicBool::new(false),
-            decmpfs_cache: IrqSpinLock::new(DecmpfsLruCache::new()),
-            decmpfs_chunk_cache: IrqSpinLock::new(cache::DecmpfsChunkLruCache::with_max_bytes(
+            decmpfs_cache: ShardedDecmpfsCache::new(),
+            decmpfs_chunk_cache: ShardedDecmpfsChunkCache::new(
                 consts::DECMPFS_VOLUME_CHUNK_CACHE_MAX_BYTES,
-            )),
-            decmpfs_scratch: IrqSpinLock::new(cache::DecmpfsScratchPool::new()),
-            decmpfs_rsrc_tables: IrqSpinLock::new(alloc::collections::BTreeMap::new()),
+            ),
+            decmpfs_scratch: ShardedDecmpfsScratchPool::new(),
+            decmpfs_rsrc_index: ShardedDecmpfsRsrcIndex::new(),
         };
 
         let mut cat_n0 = vec![0u8; 512];
@@ -298,6 +302,22 @@ impl HfsPlusVolume {
     #[inline]
     pub const fn folder_count(&self) -> u32 {
         self.folder_count
+    }
+
+    /// Returns runtime shard alignment and per-shard base addresses for all 9 sharded caches.
+    pub fn cache_shard_layout(&self) -> HfsPlusCacheShardLayout {
+        HfsPlusCacheShardLayout {
+            align: core::mem::align_of::<cache::AlignedCacheShard<u8>>(),
+            block_cache: self.block_cache.shard_addrs(),
+            btree_cache: self.btree_cache.shard_addrs(),
+            dentry_cache: self.dentry_cache.shard_addrs(),
+            path_cache: self.path_cache.shard_addrs(),
+            dir_cache: self.dir_cache.shard_addrs(),
+            decmpfs_cache: self.decmpfs_cache.shard_addrs(),
+            decmpfs_chunk_cache: self.decmpfs_chunk_cache.shard_addrs(),
+            decmpfs_scratch: self.decmpfs_scratch.shard_addrs(),
+            decmpfs_rsrc_index: self.decmpfs_rsrc_index.shard_addrs(),
+        }
     }
 
     /// Resolves a Catalog Node ID (`CNID`) back to its canonical POSIX path in `O(depth * log N)`

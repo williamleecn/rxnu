@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rio_kit::{RegistryEntry, ServiceInstance, TaskCredentials, UserClient};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -139,26 +139,29 @@ pub trait AcceleratorBackend: Send + Sync + 'static {
 
 pub(crate) struct AccelCore {
     pub(crate) backend: Arc<dyn AcceleratorBackend>,
-    pub(crate) iosurface_registry: IrqSpinLock<Option<Arc<IoSurfaceSharedRegistry>>>,
-    pub(crate) self_entry: IrqSpinLock<Weak<RegistryEntry>>,
+    pub(crate) has_iosurface_registry: AtomicBool,
+    pub(crate) iosurface_registry: IrqRwLock<Option<Arc<IoSurfaceSharedRegistry>>>,
+    pub(crate) self_entry: IrqRwLock<Weak<RegistryEntry>>,
     pub(crate) next_queue_id: AtomicU32,
     pub(crate) next_resource_id: AtomicU32,
     pub(crate) next_shmem_id: AtomicU32,
     pub(crate) next_event_id: AtomicU32,
     pub(crate) next_fence: AtomicU64,
-    pub(crate) linked_pairs: IrqSpinLock<Vec<(String, String)>>,
+    pub(crate) linked_pairs: IrqRwLock<Vec<(String, String)>>,
 }
 
 impl AccelCore {
     pub(crate) fn service_entry(&self) -> Option<Arc<RegistryEntry>> {
-        self.self_entry.lock().upgrade()
+        self.self_entry.read().upgrade()
     }
 
     pub(crate) fn shared_iosurface_registry(&self) -> Option<Arc<IoSurfaceSharedRegistry>> {
-        self.iosurface_registry
-            .lock()
-            .clone()
-            .or_else(global_shared_iosurface_registry)
+        if self.has_iosurface_registry.load(Ordering::Acquire) {
+            if let Some(reg) = self.iosurface_registry.read().clone() {
+                return Some(reg);
+            }
+        }
+        global_shared_iosurface_registry()
     }
 }
 
@@ -172,14 +175,15 @@ impl IoAcceleratorService {
         Arc::new(Self {
             core: Arc::new(AccelCore {
                 backend,
-                iosurface_registry: IrqSpinLock::new(None),
-                self_entry: IrqSpinLock::new(Weak::new()),
+                has_iosurface_registry: AtomicBool::new(false),
+                iosurface_registry: IrqRwLock::new(None),
+                self_entry: IrqRwLock::new(Weak::new()),
                 next_queue_id: AtomicU32::new(1),
                 next_resource_id: AtomicU32::new(1),
                 next_shmem_id: AtomicU32::new(1),
                 next_event_id: AtomicU32::new(1),
                 next_fence: AtomicU64::new(1),
-                linked_pairs: IrqSpinLock::new(Vec::new()),
+                linked_pairs: IrqRwLock::new(Vec::new()),
             }),
         })
     }
@@ -194,11 +198,19 @@ impl IoAcceleratorService {
     }
 
     pub fn bind_iosurface_registry(&self, registry: Arc<IoSurfaceSharedRegistry>) {
-        *self.core.iosurface_registry.lock() = Some(registry);
+        *self.core.iosurface_registry.write() = Some(registry);
+        self.core
+            .has_iosurface_registry
+            .store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn has_iosurface_registry(&self) -> bool {
+        self.core.has_iosurface_registry.load(Ordering::Acquire)
     }
 
     pub fn bind_entry(&self, entry: &Arc<RegistryEntry>) {
-        *self.core.self_entry.lock() = Arc::downgrade(entry);
+        *self.core.self_entry.write() = Arc::downgrade(entry);
     }
 
     pub fn service_entry(&self) -> Option<Arc<RegistryEntry>> {
@@ -206,7 +218,7 @@ impl IoAcceleratorService {
     }
 
     pub fn linked_client_pairs(&self) -> Vec<(String, String)> {
-        self.core.linked_pairs.lock().clone()
+        self.core.linked_pairs.read().clone()
     }
 }
 
@@ -300,8 +312,9 @@ impl ServiceInstance for IoAcceleratorService {
                 queue_id: self.core.next_queue_id.fetch_add(1, Ordering::Relaxed),
                 priority: AtomicU32::new(1),
                 background: AtomicBool::new(false),
-                notify_port: IrqSpinLock::new(None),
-                linked_shared: IrqSpinLock::new(None),
+                has_notify_port: AtomicBool::new(false),
+                notify_port: IrqRwLock::new(None),
+                linked_shared: IrqRwLock::new(None),
                 last_fence: AtomicU64::new(0),
             })),
             _ => Err(KernReturn::IoBadArgument),

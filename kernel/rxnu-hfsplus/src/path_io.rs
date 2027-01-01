@@ -29,7 +29,7 @@ impl HfsPlusVolume {
             ));
         }
 
-        if let Some(cached_opt) = self.path_cache.lock().get(follow_leaf, path) {
+        if let Some(cached_opt) = self.path_cache.get(follow_leaf, path) {
             return cached_opt.ok_or(HfsError::NotFound);
         }
 
@@ -70,11 +70,8 @@ impl HfsPlusVolume {
             };
 
             let Some((disk_name, node)) = self.lookup_dentry_cached(parent_cnid, &seg)? else {
-                let mut pc = self.path_cache.lock();
-                pc.insert(follow_leaf, String::from(path), None);
-                if hops == 0 && !path.contains("/..") {
-                    pc.insert(!follow_leaf, String::from(path), None);
-                }
+                let also_other = hops == 0 && !path.contains("/..");
+                self.path_cache.insert_negative_both(path, follow_leaf, also_other);
                 return Err(HfsError::NotFound);
             };
             let is_last = pending.is_empty();
@@ -107,12 +104,9 @@ impl HfsPlusVolume {
             canonical.push_str(name);
         }
         let hit = (canonical.clone(), final_info.clone());
-        {
-            let mut pc = self.path_cache.lock();
-            pc.insert(follow_leaf, String::from(path), Some(hit.clone()));
-            if canonical != path {
-                pc.insert(follow_leaf, canonical.clone(), Some(hit));
-            }
+        self.path_cache.insert(follow_leaf, String::from(path), Some(hit.clone()));
+        if canonical != path {
+            self.path_cache.insert(follow_leaf, canonical.clone(), Some(hit));
         }
         Ok((canonical, final_info))
     }
@@ -128,38 +122,38 @@ impl HfsPlusVolume {
 
     /// Returns total `PathLruCache` hits (`positive_hits + negative_hits`).
     pub fn path_cache_hits(&self) -> u64 {
-        let (_, _, pos_hits, neg_hits, _) = self.path_cache.lock().stats();
+        let (_, _, pos_hits, neg_hits, _) = self.path_cache.stats();
         pos_hits + neg_hits
     }
 
     /// Returns positive `PathLruCache` hits (`Ok((canon, info))`).
     pub fn positive_path_cache_hits(&self) -> u64 {
-        self.path_cache.lock().stats().2
+        self.path_cache.stats().2
     }
 
     /// Returns negative (`ENOENT` / `HfsError::NotFound`) `PathLruCache` hits.
     pub fn negative_cache_hits(&self) -> u64 {
-        self.path_cache.lock().stats().3
+        self.path_cache.stats().3
     }
 
     /// Returns `PathLruCache` lookup misses.
     pub fn path_cache_misses(&self) -> u64 {
-        self.path_cache.lock().stats().4
+        self.path_cache.stats().4
     }
 
     /// Returns `(positive_entries, negative_entries, positive_hits, negative_hits, misses)` of `PathLruCache`.
     pub fn path_cache_stats(&self) -> (usize, usize, u64, u64, u64) {
-        self.path_cache.lock().stats()
+        self.path_cache.stats()
     }
 
     /// Returns `(cached_files, total_bytes, hits, misses)` of the `decmpfs` decompression cache.
     pub fn decmpfs_cache_stats(&self) -> (usize, usize, u64, u64) {
-        self.decmpfs_cache.lock().stats()
+        self.decmpfs_cache.stats()
     }
 
     /// Returns the number of decoded directories cached in `DirLruCache`.
     pub fn dir_cache_len(&self) -> usize {
-        self.dir_cache.lock().len()
+        self.dir_cache.len()
     }
 
     /// Lists all immediate entries inside directory `dir_path` (`follow_leaf = true`, `O(1)` cached via `DirLruCache`).
@@ -168,7 +162,7 @@ impl HfsPlusVolume {
         let HfsNodeKind::Directory { .. } = dir_info.kind else {
             return Err(HfsError::NotADirectory);
         };
-        if let Some(cached) = self.dir_cache.lock().get(dir_info.cnid) {
+        if let Some(cached) = self.dir_cache.get(dir_info.cnid) {
             return Ok(cached);
         }
         let raw_children = btree_list_children(
@@ -201,7 +195,7 @@ impl HfsPlusVolume {
             });
         }
         let arc_entries: Arc<[HfsDirEntry]> = Arc::from(entries);
-        self.dir_cache.lock().insert(dir_info.cnid, Arc::clone(&arc_entries));
+        self.dir_cache.insert(dir_info.cnid, Arc::clone(&arc_entries));
         Ok(arc_entries)
     }
 

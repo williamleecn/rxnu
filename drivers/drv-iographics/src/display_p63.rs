@@ -8,12 +8,12 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rio_kit::{
     CountSpec, MethodArgs, MethodSpec, ServiceInstance, SizeSpec, TaskCredentials, UserClient,
 };
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{IpcPort, KernReturn};
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -51,12 +51,13 @@ static WRANGLER_METHODS: [MethodSpec; 17] = [
 ];
 
 struct WranglerCore {
-    attached_framebuffers: IrqSpinLock<Vec<u64>>,
+    attached_framebuffers: IrqRwLock<Vec<u64>>,
     power_state: AtomicU32,
     activity_ticks: AtomicU64,
     graphics_flags: AtomicU32,
-    custom_props: IrqSpinLock<BTreeMap<String, OsValue>>,
-    notify_ports: IrqSpinLock<Vec<(u32, Arc<IpcPort>, u64)>>,
+    custom_props: IrqRwLock<BTreeMap<String, OsValue>>,
+    has_notify_ports: AtomicBool,
+    notify_ports: IrqRwLock<Vec<(u32, Arc<IpcPort>, u64)>>,
 }
 
 impl WranglerCore {
@@ -82,7 +83,7 @@ impl WranglerCore {
         if let Some(flags) = props.dict_get("IOGraphicsFlags").and_then(OsValue::as_u64) {
             self.graphics_flags.store(flags as u32, Ordering::Release);
         }
-        let mut g = self.custom_props.lock();
+        let mut g = self.custom_props.write();
         for (k, v) in entries {
             g.insert(k.clone(), v.clone());
         }
@@ -99,25 +100,31 @@ impl IoDisplayWranglerService {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             core: Arc::new(WranglerCore {
-                attached_framebuffers: IrqSpinLock::new(Vec::new()),
+                attached_framebuffers: IrqRwLock::new(Vec::new()),
                 power_state: AtomicU32::new(DISPLAY_WRANGLER_MAX_POWER_STATE),
                 activity_ticks: AtomicU64::new(0),
                 graphics_flags: AtomicU32::new(0),
-                custom_props: IrqSpinLock::new(BTreeMap::new()),
-                notify_ports: IrqSpinLock::new(Vec::new()),
+                custom_props: IrqRwLock::new(BTreeMap::new()),
+                has_notify_ports: AtomicBool::new(false),
+                notify_ports: IrqRwLock::new(Vec::new()),
             }),
         })
     }
 
     pub fn attach_framebuffer(&self, entry_id: u64) {
-        let mut g = self.core.attached_framebuffers.lock();
+        let mut g = self.core.attached_framebuffers.write();
         if !g.contains(&entry_id) {
             g.push(entry_id);
         }
     }
 
     pub fn attached_framebuffers(&self) -> Vec<u64> {
-        self.core.attached_framebuffers.lock().clone()
+        self.core.attached_framebuffers.read().clone()
+    }
+
+    #[inline]
+    pub fn has_notify_ports(&self) -> bool {
+        self.core.has_notify_ports.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -171,7 +178,7 @@ impl ServiceInstance for IoDisplayWranglerService {
             "IOGraphicsFlags",
             OsValue::u32(self.core.graphics_flags.load(Ordering::Acquire)),
         );
-        for (k, v) in self.core.custom_props.lock().iter() {
+        for (k, v) in self.core.custom_props.read().iter() {
             out.insert(k, v.clone());
         }
     }
@@ -220,8 +227,9 @@ impl UserClient for IoDisplayWranglerUserClient {
     ) -> Result<(), KernReturn> {
         self.core
             .notify_ports
-            .lock()
+            .write()
             .push((notify_type, port, refcon));
+        self.core.has_notify_ports.store(true, Ordering::Release);
         Ok(())
     }
 

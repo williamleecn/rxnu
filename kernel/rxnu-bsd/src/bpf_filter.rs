@@ -11,7 +11,7 @@ mod bpf_filter_p65;
 pub use crate::bpf_filter_consts::*;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::sync::IrqRwLock;
 use crate::errno::{BsdResult, Errno};
 
@@ -201,10 +201,27 @@ impl BpfSlotState {
     }
 }
 
+#[repr(align(64))]
+struct AlignedBpfSlot {
+    lock: IrqRwLock<BpfSlotState>,
+}
+
+impl AlignedBpfSlot {
+    const fn new() -> Self {
+        Self {
+            lock: IrqRwLock::new(BpfSlotState::new()),
+        }
+    }
+}
+
+/// Alignment in bytes of each per-slot `/dev/bpf0..bpf3` lock shard (`64` bytes).
+pub const BPF_SLOT_SHARD_ALIGN: usize = core::mem::align_of::<AlignedBpfSlot>();
+
 /// Kernel-wide Stage M127 (`v24.2.0`) Darwin `BPF` (`/dev/bpf0..bpf3`) Safe Single-Pass DAG
 /// Bytecode Verifier, Execution VM, & Store/Hold Double-Buffer Capture Ring Subsystem.
 pub struct BpfFilterSubsystem {
-    slots: IrqRwLock<[BpfSlotState; MAX_BPF_SLOTS]>,
+    slots: [AlignedBpfSlot; MAX_BPF_SLOTS],
+    active_open_slots: AtomicUsize,
     filters_installed: AtomicU64,
     packets_seen: AtomicU64,
     packets_matched: AtomicU64,
@@ -224,9 +241,13 @@ impl BpfFilterSubsystem {
     /// Const-constructible `/dev/bpf0..bpf3` subsystem with 4 closed Store/Hold capture slots.
     pub const fn new() -> Self {
         Self {
-            slots: IrqRwLock::new([
-                BpfSlotState::new(), BpfSlotState::new(), BpfSlotState::new(), BpfSlotState::new(),
-            ]),
+            slots: [
+                AlignedBpfSlot::new(),
+                AlignedBpfSlot::new(),
+                AlignedBpfSlot::new(),
+                AlignedBpfSlot::new(),
+            ],
+            active_open_slots: AtomicUsize::new(0),
             filters_installed: AtomicU64::new(0),
             packets_seen: AtomicU64::new(0),
             packets_matched: AtomicU64::new(0),
@@ -234,6 +255,17 @@ impl BpfFilterSubsystem {
             packets_buf_dropped: AtomicU64::new(0),
             captured_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the addresses of each 64-byte-aligned per-slot lock shard.
+    #[inline]
+    pub fn slot_shard_addrs(&self) -> [usize; MAX_BPF_SLOTS] {
+        [
+            (&self.slots[0] as *const AlignedBpfSlot) as usize,
+            (&self.slots[1] as *const AlignedBpfSlot) as usize,
+            (&self.slots[2] as *const AlignedBpfSlot) as usize,
+            (&self.slots[3] as *const AlignedBpfSlot) as usize,
+        ]
     }
 
     #[inline]
@@ -254,24 +286,32 @@ impl BpfFilterSubsystem {
         if slot_id >= MAX_BPF_SLOTS {
             return Err(Errno::Enxio);
         }
-        let mut slots = self.slots.write();
-        if slots[slot_id].is_open {
+        let mut slot = self.slots[slot_id].lock.write();
+        if slot.is_open {
             return Err(Errno::Ebusy);
         }
-        slots[slot_id].reset(true, pid);
+        slot.reset(true, pid);
+        self.active_open_slots.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
     /// Closes `/dev/bpf{slot_id}` and clears its Store/Hold buffers and installed filter.
     pub fn close_slot_raw(&self, slot_id: usize) {
-        if slot_id < MAX_BPF_SLOTS {
-            self.slots.write()[slot_id].reset(false, 0);
+        if slot_id >= MAX_BPF_SLOTS || self.active_open_slots.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut slot = self.slots[slot_id].lock.write();
+        if slot.is_open {
+            slot.reset(false, 0);
+            self.active_open_slots.fetch_sub(1, Ordering::Release);
         }
     }
 
     #[inline]
     pub fn is_slot_open(&self, slot_id: usize) -> bool {
-        slot_id < MAX_BPF_SLOTS && self.slots.read()[slot_id].is_open
+        slot_id < MAX_BPF_SLOTS
+            && self.active_open_slots.load(Ordering::Acquire) != 0
+            && self.slots[slot_id].lock.read().is_open
     }
 
     /// Binds open `slot_id` to `"lo0"`, `"en0"`, `"en1"`, or `"utun0".."utun7"` (`Enxio` otherwise).
@@ -280,8 +320,10 @@ impl BpfFilterSubsystem {
             return Err(Errno::Enxio);
         }
         let (canon_ifname, dlt) = resolve_rxnu_ifname_dlt(ifname).ok_or(Errno::Enxio)?;
-        let mut slots = self.slots.write();
-        let slot = &mut slots[slot_id];
+        if self.active_open_slots.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Ebadf);
+        }
+        let mut slot = self.slots[slot_id].lock.write();
         if !slot.is_open {
             return Err(Errno::Ebadf);
         }
@@ -298,8 +340,10 @@ impl BpfFilterSubsystem {
             return Err(Errno::Enxio);
         }
         Self::validate_bpf_program_raw(insns)?;
-        let mut slots = self.slots.write();
-        let slot = &mut slots[slot_id];
+        if self.active_open_slots.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Ebadf);
+        }
+        let mut slot = self.slots[slot_id].lock.write();
         if !slot.is_open {
             return Err(Errno::Ebadf);
         }
@@ -316,11 +360,14 @@ impl BpfFilterSubsystem {
         if slot_id >= MAX_BPF_SLOTS {
             return Err(Errno::Enxio);
         }
-        let mut slots = self.slots.write();
-        if !slots[slot_id].is_open {
+        if self.active_open_slots.load(Ordering::Acquire) == 0 {
             return Err(Errno::Ebadf);
         }
-        slots[slot_id].immediate = immediate;
+        let mut slot = self.slots[slot_id].lock.write();
+        if !slot.is_open {
+            return Err(Errno::Ebadf);
+        }
+        slot.immediate = immediate;
         Ok(())
     }
 
@@ -328,11 +375,14 @@ impl BpfFilterSubsystem {
         if slot_id >= MAX_BPF_SLOTS {
             return Err(Errno::Enxio);
         }
-        let mut slots = self.slots.write();
-        if !slots[slot_id].is_open {
+        if self.active_open_slots.load(Ordering::Acquire) == 0 {
             return Err(Errno::Ebadf);
         }
-        slots[slot_id].fildrop = fildrop;
+        let mut slot = self.slots[slot_id].lock.write();
+        if !slot.is_open {
+            return Err(Errno::Ebadf);
+        }
+        slot.fildrop = fildrop;
         Ok(())
     }
 }

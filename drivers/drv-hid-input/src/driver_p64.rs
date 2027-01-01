@@ -10,11 +10,11 @@ use bus_pcie::{
     PciBus, PciDevice, PciMatchRule, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
     VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::PropMap;
 
@@ -25,7 +25,8 @@ use crate::{
 pub struct VirtioHidDriver {
     vtd: Arc<IntelVtdEngine>,
     hid_queue: Arc<HidEventQueue>,
-    devices: IrqSpinLock<Vec<Arc<VirtioHidDevice>>>,
+    device_count: AtomicUsize,
+    devices: IrqRwLock<Vec<Arc<VirtioHidDevice>>>,
 }
 
 impl VirtioHidDriver {
@@ -33,23 +34,37 @@ impl VirtioHidDriver {
         Arc::new(Self {
             vtd,
             hid_queue,
-            devices: IrqSpinLock::new(Vec::new()),
+            device_count: AtomicUsize::new(0),
+            devices: IrqRwLock::new(Vec::new()),
         })
     }
 
+    #[inline]
+    pub fn device_count(&self) -> usize {
+        self.device_count.load(Ordering::Acquire)
+    }
+
     pub fn device(&self) -> Option<Arc<VirtioHidDevice>> {
-        self.devices.lock().first().cloned()
+        if self.device_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.devices.read().first().cloned()
     }
 
     pub fn devices(&self) -> Vec<Arc<VirtioHidDevice>> {
-        self.devices.lock().clone()
+        if self.device_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.devices.read().clone()
     }
 
     pub fn poll_all_devices(&self) -> usize {
-        let list = self.devices();
         let mut total = 0usize;
-        for dev in list {
-            total += dev.poll_hardware_events();
+        if self.device_count.load(Ordering::Acquire) != 0 {
+            let list = self.devices.read();
+            for dev in list.iter() {
+                total += dev.try_poll_hardware_events();
+            }
         }
         if self.hid_queue.flush_deferred_hid_notify() && total == 0 {
             total = 1;
@@ -122,7 +137,7 @@ impl Driver<PciBus> for VirtioHidDriver {
         let c_off = common_cap.offset as usize;
         let d_off = dev_cap.offset as usize;
 
-        let slot_idx = self.devices.lock().len();
+        let slot_idx = self.device_count.load(Ordering::Acquire);
         let domain_id = if slot_idx == 0 {
             VIRTIO_HID_VTD_DOMAIN_ID
         } else {
@@ -315,7 +330,11 @@ impl Driver<PciBus> for VirtioHidDriver {
                 avail_idx: configured_qsz,
             }),
         });
-        self.devices.lock().push(Arc::clone(&hid));
+        {
+            let mut list = self.devices.write();
+            list.push(Arc::clone(&hid));
+            self.device_count.store(list.len(), Ordering::Release);
+        }
         Ok(hid)
     }
 }

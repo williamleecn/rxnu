@@ -266,9 +266,7 @@ impl RamFs {
         }
         let folded_bflags = self
             .bsd_flags
-            .read()
             .get(&self.fold_firmlink_path(&norm))
-            .copied()
             .unwrap_or(0);
         if (folded_bflags & (UF_IMMUTABLE_DARWIN | SF_IMMUTABLE_DARWIN | SF_NOUNLINK_DARWIN)) != 0 {
             return Err(Errno::Eperm);
@@ -313,9 +311,9 @@ impl RamFs {
             crate::dylib_cache::invalidate_cached_hfs_path(&norm);
         }
         self.remove_mtime_override(&norm);
-        self.dir_mode_overrides.write().remove(&norm);
-        self.owner_overrides.write().remove(&norm);
-        self.bsd_flags.write().remove(&norm);
+        self.dir_mode_overrides.remove(&norm);
+        self.owner_overrides.remove(&norm);
+        self.bsd_flags.remove(&norm);
         self.xattr_overlay.lock().remove(&norm);
         self.touch_parent_mtime_now(&norm);
         let _ = self.persist_fat32_rmdir_if_mounted(&norm);

@@ -288,13 +288,7 @@ impl RamFs {
             (mode, snap)
         };
         self.remove_whiteout(&dst_norm);
-        {
-            let mut m = self.mtime_overrides.write();
-            let src_ts = m.get(&src_norm).copied();
-            if let Some(ts) = src_ts {
-                m.insert(dst_norm.clone(), ts);
-            }
-        }
+        self.mtime_overrides.copy_entry(&src_norm, dst_norm.clone());
         self.touch_parent_mtime_now(&dst_norm);
         crate::dylib_cache::invalidate_cached_hfs_path(&dst_norm);
         if let Some(ref b) = snap {

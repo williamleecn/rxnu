@@ -14,7 +14,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
@@ -92,6 +92,7 @@ impl KctlUtunState {
 /// (`CTLIOCGINFO`) & `com.apple.net.utun_control` (`utun0..utun7`) Dual-Stack L3 Virtual Tunnel Engine.
 pub struct KctlUtunSubsystem {
     state: IrqRwLock<KctlUtunState>,
+    active_sessions: AtomicUsize,
     ctliocginfo_calls: AtomicU64,
     utun_connects: AtomicU64,
     utun_disconnects: AtomicU64,
@@ -114,6 +115,7 @@ impl KctlUtunSubsystem {
     pub const fn new() -> Self {
         Self {
             state: IrqRwLock::new(KctlUtunState::new()),
+            active_sessions: AtomicUsize::new(0),
             ctliocginfo_calls: AtomicU64::new(0),
             utun_connects: AtomicU64::new(0),
             utun_disconnects: AtomicU64::new(0),
@@ -270,6 +272,8 @@ impl KctlUtunSubsystem {
             },
         );
 
+        self.active_sessions
+            .store(st.sessions.len(), Ordering::Release);
         let ev_id = self.kev_events.fetch_add(1, Ordering::Relaxed) + 1;
         st.push_kev_event(ev_id, KEV_DL_IF_ATTACHED, sc_unit, if_unit);
         self.utun_connects.fetch_add(1, Ordering::Relaxed);
@@ -278,10 +282,18 @@ impl KctlUtunSubsystem {
 
     /// Detaches an active `utun` session bound to `(pid, sock_key)`, emitting `KEV_DL_IF_DETACHED`.
     pub fn disconnect_session_by_key(&self, pid: u32, sock_key: u64) -> bool {
+        if self.active_sessions.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        if !self.state.read().sessions.contains_key(&(pid, sock_key)) {
+            return false;
+        }
         let mut st = self.state.write();
         let Some(removed) = st.sessions.remove(&(pid, sock_key)) else {
             return false;
         };
+        self.active_sessions
+            .store(st.sessions.len(), Ordering::Release);
         let ev_id = self.kev_events.fetch_add(1, Ordering::Relaxed) + 1;
         st.push_kev_event(
             ev_id,
@@ -296,12 +308,18 @@ impl KctlUtunSubsystem {
     /// Returns `true` when `(pid, sock_key)` is bound to an active `utun` virtual tunnel session.
     #[inline]
     pub fn has_utun_session(&self, pid: u32, sock_key: u64) -> bool {
+        if self.active_sessions.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         self.state.read().sessions.contains_key(&(pid, sock_key))
     }
 
     /// Updates `UTUN_OPT_FLAGS` (`UTUN_FLAGS_NO_OUTPUT = 0x1`, `UTUN_FLAGS_NO_INPUT = 0x2`) on `(pid, sock_key)`.
     pub fn set_utun_flags_raw(&self, pid: u32, sock_key: u64, flags: u32) -> BsdResult<()> {
         if (flags & !UTUN_VALID_FLAGS_MASK) != 0 {
+            return Err(Errno::Einval);
+        }
+        if self.active_sessions.load(Ordering::Acquire) == 0 {
             return Err(Errno::Einval);
         }
         let mut st = self.state.write();
@@ -314,6 +332,9 @@ impl KctlUtunSubsystem {
 
     /// Queries the current `UTUN_OPT_FLAGS` bitmask for `(pid, sock_key)`.
     pub fn get_utun_flags_raw(&self, pid: u32, sock_key: u64) -> BsdResult<u32> {
+        if self.active_sessions.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Einval);
+        }
         let st = self.state.read();
         let Some(sess) = st.sessions.get(&(pid, sock_key)) else {
             return Err(Errno::Einval);
@@ -323,6 +344,9 @@ impl KctlUtunSubsystem {
 
     /// Queries the interface name (`"utun0"`..`"utun7"`) bound to `(pid, sock_key)` (`Einval` if not connected).
     pub fn get_utun_ifname_raw(&self, pid: u32, sock_key: u64) -> BsdResult<String> {
+        if self.active_sessions.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Einval);
+        }
         let st = self.state.read();
         let Some(sess) = st.sessions.get(&(pid, sock_key)) else {
             return Err(Errno::Einval);
@@ -337,6 +361,9 @@ impl KctlUtunSubsystem {
         sock_key: u64,
         enabled: bool,
     ) -> BsdResult<()> {
+        if self.active_sessions.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Einval);
+        }
         let mut st = self.state.write();
         let Some(sess) = st.sessions.get_mut(&(pid, sock_key)) else {
             return Err(Errno::Einval);
@@ -351,6 +378,9 @@ impl KctlUtunSubsystem {
         pid: u32,
         sock_key: u64,
     ) -> BsdResult<(bool, u64, u64, u64, u64)> {
+        if self.active_sessions.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Einval);
+        }
         let st = self.state.read();
         let Some(sess) = st.sessions.get(&(pid, sock_key)) else {
             return Err(Errno::Einval);

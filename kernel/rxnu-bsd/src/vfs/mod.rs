@@ -62,6 +62,7 @@ pub mod attrlist_consts;
 pub mod fcntl_dataprotect_attrtag;
 pub mod xattr_ext;
 pub mod xattr_firmlink;
+pub mod sharded_overrides;
 pub mod dir_link_nlink;
 mod types;
 pub use apfs_rw_mount::MountedRwApfsDataVolume;
@@ -214,13 +215,15 @@ pub struct RamFs {
     pub(crate) exited_dirty: RwLockCompat<BTreeMap<u32, (u32, u32, String)>>,
     pub(crate) proc_signals: RwLockCompat<BTreeMap<u32, RegisteredProcMeta>>,
     proc_kqueues: RwLockCompat<Vec<(u32, Weak<KqueueInstance>)>>,
-    fat32_mounts: IrqSpinLock<Vec<(String, Arc<Fat32Volume>)>>,
-    apfs_data_rw: IrqSpinLock<Option<Arc<MountedRwApfsDataVolume>>>,
+    fat32_mounts: sharded_overrides::SyncedMountVec<(String, Arc<Fat32Volume>)>,
+    apfs_data_rw: sharded_overrides::SyncedMountOption<Arc<MountedRwApfsDataVolume>>,
     apfs_data_lazy: IrqRwLock<Option<Arc<MountedApfsRoot>>>,
     #[allow(clippy::type_complexity)]
-    pub(super) apfs_dynamic_mounts: IrqSpinLock<Vec<(String, Arc<MountedRwApfsDataVolume>)>>,
+    pub(super) apfs_dynamic_mounts:
+        sharded_overrides::SyncedMountVec<(String, Arc<MountedRwApfsDataVolume>)>,
     #[allow(clippy::type_complexity)]
-    pub(super) hfs_dynamic_mounts: IrqSpinLock<Vec<(String, Arc<MountedDynamicHfsVolume>)>>,
+    pub(super) hfs_dynamic_mounts:
+        sharded_overrides::SyncedMountVec<(String, Arc<MountedDynamicHfsVolume>)>,
     pub(super) next_dynamic_disk_unit: AtomicU32,
     pub(super) dynamic_ramdisk_units: IrqSpinLock<BTreeSet<u32>>,
     hfs_root: IrqRwLock<Option<Arc<HfsPlusVolume>>>,
@@ -229,13 +232,12 @@ pub struct RamFs {
     has_hfs_whiteouts: AtomicBool,
     posix_shm: posix_shm::ShardedPosixShm,
     xattr_overlay: xattr_firmlink::ShardedXattrOverlay,
-    mtime_overrides: IrqRwLock<BTreeMap<String, (i64, i64)>>,
+    mtime_overrides: sharded_overrides::ShardedPathOverrideMap<(i64, i64)>,
     last_mtime_ns: AtomicU64,
-    pub(super) bsd_flags: IrqRwLock<BTreeMap<String, u32>>,
-    pub(super) owner_overrides: IrqRwLock<BTreeMap<String, (u32, u32)>>,
-    pub(super) dir_mode_overrides: IrqRwLock<BTreeMap<String, u16>>,
-    #[allow(clippy::type_complexity)]
-    scm_rights_queues: IrqSpinLock<BTreeMap<u32, alloc::collections::VecDeque<Vec<Arc<OpenFile>>>>>,
+    pub(super) bsd_flags: sharded_overrides::ShardedPathOverrideMap<u32>,
+    pub(super) owner_overrides: sharded_overrides::ShardedPathOverrideMap<(u32, u32)>,
+    pub(super) dir_mode_overrides: sharded_overrides::ShardedPathOverrideMap<u16>,
+    scm_rights_queues: sharded_overrides::ShardedScmRightsTable,
     data_firmlinks_active: AtomicBool,
 }
 
@@ -385,11 +387,11 @@ impl RamFs {
             exited_dirty: RwLockCompat::new(BTreeMap::new()),
             proc_signals: RwLockCompat::new(BTreeMap::new()),
             proc_kqueues: RwLockCompat::new(Vec::new()),
-            fat32_mounts: IrqSpinLock::new(Vec::new()),
-            apfs_data_rw: IrqSpinLock::new(None),
+            fat32_mounts: sharded_overrides::SyncedMountVec::new(),
+            apfs_data_rw: sharded_overrides::SyncedMountOption::new_none(),
             apfs_data_lazy: IrqRwLock::new(None),
-            apfs_dynamic_mounts: IrqSpinLock::new(Vec::new()),
-            hfs_dynamic_mounts: IrqSpinLock::new(Vec::new()),
+            apfs_dynamic_mounts: sharded_overrides::SyncedMountVec::new(),
+            hfs_dynamic_mounts: sharded_overrides::SyncedMountVec::new(),
             next_dynamic_disk_unit: AtomicU32::new(hdix_ramdisk::DYNAMIC_RAMDISK_FIRST_UNIT),
             dynamic_ramdisk_units: IrqSpinLock::new(BTreeSet::new()),
             hfs_root: IrqRwLock::new(None),
@@ -398,12 +400,12 @@ impl RamFs {
             has_hfs_whiteouts: AtomicBool::new(false),
             posix_shm: posix_shm::ShardedPosixShm::new(),
             xattr_overlay: xattr_firmlink::ShardedXattrOverlay::new(),
-            mtime_overrides: IrqRwLock::new(BTreeMap::new()),
+            mtime_overrides: sharded_overrides::ShardedPathOverrideMap::new(),
             last_mtime_ns: AtomicU64::new(0),
-            bsd_flags: IrqRwLock::new(BTreeMap::new()),
-            owner_overrides: IrqRwLock::new(BTreeMap::new()),
-            dir_mode_overrides: IrqRwLock::new(BTreeMap::new()),
-            scm_rights_queues: IrqSpinLock::new(BTreeMap::new()),
+            bsd_flags: sharded_overrides::ShardedPathOverrideMap::new(),
+            owner_overrides: sharded_overrides::ShardedPathOverrideMap::new(),
+            dir_mode_overrides: sharded_overrides::ShardedPathOverrideMap::new(),
+            scm_rights_queues: sharded_overrides::ShardedScmRightsTable::new(),
             data_firmlinks_active: AtomicBool::new(false),
         });
         crate::vfs_volfs_punchhole::register_volfs_ramfs(&vfs);

@@ -18,7 +18,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rxnu_hal::mm::{allocated_frame_count, PAGE_SIZE};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::MachTaskContext;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,17 +27,37 @@ pub struct RlimitPair {
     pub max: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ProcessResourceState {
     pub limits: [RlimitPair; RLIM_NLIMITS],
     pub nproc_explicitly_set: bool,
-    pub logical_writes_bytes: u64,
-    pub logical_reads_bytes: u64,
+    pub logical_writes_bytes: AtomicU64,
+    pub logical_reads_bytes: AtomicU64,
     pub ledger_limits: [u64; RXNU_TASK_LEDGER_ENTRY_COUNT],
     pub ledger_refill_ns: [u64; RXNU_TASK_LEDGER_ENTRY_COUNT],
     pub jetsam_priority: i32,
     pub jetsam_user_data: u64,
     pub jetsam_memlimit_mb: i32,
+}
+
+impl Clone for ProcessResourceState {
+    fn clone(&self) -> Self {
+        Self {
+            limits: self.limits,
+            nproc_explicitly_set: self.nproc_explicitly_set,
+            logical_writes_bytes: AtomicU64::new(
+                self.logical_writes_bytes.load(Ordering::Acquire),
+            ),
+            logical_reads_bytes: AtomicU64::new(
+                self.logical_reads_bytes.load(Ordering::Acquire),
+            ),
+            ledger_limits: self.ledger_limits,
+            ledger_refill_ns: self.ledger_refill_ns,
+            jetsam_priority: self.jetsam_priority,
+            jetsam_user_data: self.jetsam_user_data,
+            jetsam_memlimit_mb: self.jetsam_memlimit_mb,
+        }
+    }
 }
 
 impl Default for ProcessResourceState {
@@ -66,8 +86,8 @@ impl Default for ProcessResourceState {
         Self {
             limits,
             nproc_explicitly_set: false,
-            logical_writes_bytes: 0,
-            logical_reads_bytes: 0,
+            logical_writes_bytes: AtomicU64::new(0),
+            logical_reads_bytes: AtomicU64::new(0),
             ledger_limits: [RLIM_INFINITY; RXNU_TASK_LEDGER_ENTRY_COUNT],
             ledger_refill_ns: [0; RXNU_TASK_LEDGER_ENTRY_COUNT],
             jetsam_priority: JETSAM_PRIORITY_DEFAULT,
@@ -75,6 +95,28 @@ impl Default for ProcessResourceState {
             jetsam_memlimit_mb: -1,
         }
     }
+}
+
+#[repr(align(64))]
+pub(super) struct AlignedRlimitShard(pub(super) IrqRwLock<BTreeMap<u32, ProcessResourceState>>);
+
+impl AlignedRlimitShard {
+    pub(super) const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn rlimit_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn rlimit_shard_idx(pid: u32) -> usize {
+    (rlimit_splitmix64(pid as u64) as usize) & (RLIMIT_LEDGER_SHARDS - 1)
 }
 
 const LEDGER_TEMPLATES: [(&str, &str, &str); RXNU_TASK_LEDGER_ENTRY_COUNT] = [
@@ -105,7 +147,9 @@ pub fn current_memory_pressure_percent() -> u32 {
 }
 
 pub struct RlimitLedgerSubsystem {
-    procs: IrqSpinLock<BTreeMap<u32, ProcessResourceState>>,
+    pub(super) procs: [AlignedRlimitShard; RLIMIT_LEDGER_SHARDS],
+    has_custom_nofile_limit: AtomicBool,
+    has_finite_fsize_limit: AtomicBool,
     has_finite_as_limit: AtomicBool,
     getrlimit_calls: AtomicU64,
     setrlimit_calls: AtomicU64,
@@ -124,7 +168,26 @@ impl Default for RlimitLedgerSubsystem {
 impl RlimitLedgerSubsystem {
     pub const fn new() -> Self {
         Self {
-            procs: IrqSpinLock::new(BTreeMap::new()),
+            procs: [
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+                AlignedRlimitShard::new(),
+            ],
+            has_custom_nofile_limit: AtomicBool::new(false),
+            has_finite_fsize_limit: AtomicBool::new(false),
             has_finite_as_limit: AtomicBool::new(false),
             getrlimit_calls: AtomicU64::new(0),
             setrlimit_calls: AtomicU64::new(0),
@@ -135,18 +198,38 @@ impl RlimitLedgerSubsystem {
         }
     }
 
+    #[inline]
+    pub(super) fn shard_for(&self, pid: u32) -> &IrqRwLock<BTreeMap<u32, ProcessResourceState>> {
+        &self.procs[rlimit_shard_idx(pid)].0
+    }
+
+    /// Returns the memory addresses of all 16 64-byte cache-line-aligned shards.
+    pub fn rlimit_shard_addrs(&self) -> [usize; RLIMIT_LEDGER_SHARDS] {
+        let mut addrs = [0usize; RLIMIT_LEDGER_SHARDS];
+        let mut i = 0;
+        while i < RLIMIT_LEDGER_SHARDS {
+            addrs[i] = core::ptr::addr_of!(self.procs[i]) as usize;
+            i += 1;
+        }
+        addrs
+    }
+
     pub fn record_denial(&self) {
         self.rlimit_denials.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inherit_on_fork(&self, parent_pid: u32, child_pid: u32) {
-        let mut g = self.procs.lock();
-        let inherited = g.get(&parent_pid).cloned().unwrap_or_default();
-        g.insert(child_pid, inherited);
+        let inherited = {
+            let g = self.shard_for(parent_pid).read();
+            g.get(&parent_pid).cloned().unwrap_or_default()
+        };
+        self.shard_for(child_pid)
+            .write()
+            .insert(child_pid, inherited);
     }
 
     pub fn cleanup_on_exit(&self, pid: u32) {
-        self.procs.lock().remove(&pid);
+        self.shard_for(pid).write().remove(&pid);
     }
 
     pub fn get_rlimit_pair(&self, pid: u32, raw_resource: u32) -> BsdResult<RlimitPair> {
@@ -155,7 +238,7 @@ impl RlimitLedgerSubsystem {
             return Err(Errno::Einval);
         }
         self.getrlimit_calls.fetch_add(1, Ordering::Relaxed);
-        let g = self.procs.lock();
+        let g = self.shard_for(pid).read();
         if let Some(st) = g.get(&pid) {
             Ok(st.limits[res_idx])
         } else {
@@ -184,7 +267,7 @@ impl RlimitLedgerSubsystem {
             new_max = new_max.min(OPEN_MAX_DARWIN);
             new_cur = new_cur.min(new_max);
         }
-        let mut g = self.procs.lock();
+        let mut g = self.shard_for(pid).write();
         let st = g.entry(pid).or_default();
         if caller_euid != 0 && new_max > st.limits[res_idx].max {
             return Err(Errno::Eperm);
@@ -196,6 +279,12 @@ impl RlimitLedgerSubsystem {
         if res_idx == RLIMIT_NPROC {
             st.nproc_explicitly_set = true;
         }
+        if res_idx == RLIMIT_NOFILE && new_cur < DEFAULT_RLIMIT_NOFILE_CUR.min(1024) {
+            self.has_custom_nofile_limit.store(true, Ordering::Release);
+        }
+        if res_idx == RLIMIT_FSIZE && new_cur != RLIM_INFINITY {
+            self.has_finite_fsize_limit.store(true, Ordering::Release);
+        }
         if res_idx == RLIMIT_AS && new_cur != RLIM_INFINITY {
             self.has_finite_as_limit.store(true, Ordering::Release);
         }
@@ -206,11 +295,11 @@ impl RlimitLedgerSubsystem {
 
     #[inline]
     pub fn effective_nofile_limit(&self, pid: u32) -> usize {
-        if pid == 0 {
-            return DEFAULT_RLIMIT_NOFILE_CUR as usize;
+        if pid == 0 || !self.has_custom_nofile_limit.load(Ordering::Acquire) {
+            return (DEFAULT_RLIMIT_NOFILE_CUR.min(1024)) as usize;
         }
         let cur = {
-            let g = self.procs.lock();
+            let g = self.shard_for(pid).read();
             g.get(&pid)
                 .map(|s| s.limits[RLIMIT_NOFILE].cur)
                 .unwrap_or(DEFAULT_RLIMIT_NOFILE_CUR)
@@ -222,12 +311,20 @@ impl RlimitLedgerSubsystem {
         if pid == 0 || bytes == 0 {
             return;
         }
-        let mut g = self.procs.lock();
-        g.entry(pid).or_default().logical_reads_bytes = g
-            .entry(pid)
+        let shard = self.shard_for(pid);
+        {
+            let g = shard.read();
+            if let Some(st) = g.get(&pid) {
+                st.logical_reads_bytes
+                    .fetch_add(bytes as u64, Ordering::Relaxed);
+                return;
+            }
+        }
+        let mut g = shard.write();
+        g.entry(pid)
             .or_default()
             .logical_reads_bytes
-            .saturating_add(bytes as u64);
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     /// Enforces `RLIMIT_FSIZE` on `write`, `pwrite`, and `ftruncate`: when `end_offset > rlim_cur`,
@@ -240,23 +337,40 @@ impl RlimitLedgerSubsystem {
         written_bytes: usize,
     ) -> BsdResult<()> {
         if pid != 0 {
-            let fsize_cur = {
-                let g = self.procs.lock();
-                g.get(&pid)
-                    .map(|s| s.limits[RLIMIT_FSIZE].cur)
-                    .unwrap_or(RLIM_INFINITY)
-            };
-            if (end_offset as u64) > fsize_cur {
-                self.record_denial();
-                let _ = vfs.signal_pid(pid, SIGXFSZ);
-                return Err(Errno::Efbig);
-            }
-            if written_bytes > 0 {
-                let mut g = self.procs.lock();
-                let st = g.entry(pid).or_default();
-                st.logical_writes_bytes = st
-                    .logical_writes_bytes
-                    .saturating_add(written_bytes as u64);
+            let check_fsize = self.has_finite_fsize_limit.load(Ordering::Acquire);
+            if check_fsize || written_bytes > 0 {
+                let shard = self.shard_for(pid);
+                let mut recorded = false;
+                let mut fsize_exceeded = false;
+                {
+                    let g = shard.read();
+                    if let Some(st) = g.get(&pid) {
+                        if check_fsize && (end_offset as u64) > st.limits[RLIMIT_FSIZE].cur {
+                            fsize_exceeded = true;
+                        } else if written_bytes > 0 {
+                            st.logical_writes_bytes
+                                .fetch_add(written_bytes as u64, Ordering::Relaxed);
+                            recorded = true;
+                        }
+                    }
+                }
+                if fsize_exceeded {
+                    self.record_denial();
+                    let _ = vfs.signal_pid(pid, SIGXFSZ);
+                    return Err(Errno::Efbig);
+                }
+                if written_bytes > 0 && !recorded {
+                    let mut g = shard.write();
+                    let st = g.entry(pid).or_default();
+                    if check_fsize && (end_offset as u64) > st.limits[RLIMIT_FSIZE].cur {
+                        drop(g);
+                        self.record_denial();
+                        let _ = vfs.signal_pid(pid, SIGXFSZ);
+                        return Err(Errno::Efbig);
+                    }
+                    st.logical_writes_bytes
+                        .fetch_add(written_bytes as u64, Ordering::Relaxed);
+                }
             }
         }
         Ok(())
@@ -274,7 +388,7 @@ impl RlimitLedgerSubsystem {
             return Ok(());
         }
         let as_cur = {
-            let g = self.procs.lock();
+            let g = self.shard_for(pid).read();
             g.get(&pid)
                 .map(|s| s.limits[RLIMIT_AS].cur)
                 .unwrap_or(RLIM_INFINITY)
@@ -294,7 +408,7 @@ impl RlimitLedgerSubsystem {
     /// Enforces `RLIMIT_NPROC` on `fork` (`#2`) & `posix_spawn` (`#244`): returns `Err(Errno::Eagain)` (`35`).
     pub fn check_nproc_limit(&self, vfs: &RamFs, caller_pid: u32, caller_euid: u32) -> BsdResult<()> {
         let (nproc_cur, explicit) = {
-            let g = self.procs.lock();
+            let g = self.shard_for(caller_pid).read();
             match g.get(&caller_pid) {
                 Some(s) => (s.limits[RLIMIT_NPROC].cur, s.nproc_explicitly_set),
                 None => (DEFAULT_RLIMIT_NPROC_CUR, false),

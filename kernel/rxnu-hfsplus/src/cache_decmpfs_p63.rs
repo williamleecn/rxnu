@@ -184,6 +184,7 @@ impl DecmpfsScratchPool {
 }
 
 pub(crate) struct DecmpfsLruCache {
+    max_bytes: usize,
     order: VecDeque<u32>,
     files: BTreeMap<u32, Arc<[u8]>>,
     total_bytes: usize,
@@ -192,8 +193,14 @@ pub(crate) struct DecmpfsLruCache {
 }
 
 impl DecmpfsLruCache {
+    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
+        Self::with_max_bytes(DECMPFS_CACHE_MAX_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
+            max_bytes: max_bytes.max(DECMPFS_CHUNK_SIZE),
             order: VecDeque::new(),
             files: BTreeMap::new(),
             total_bytes: 0,
@@ -229,10 +236,10 @@ impl DecmpfsLruCache {
         }
         self.misses += 1;
         let sz = data.len();
-        if sz > DECMPFS_CACHE_MAX_BYTES / 2 {
+        if sz > self.max_bytes / 2 {
             return !self.files.is_empty();
         }
-        while self.total_bytes.saturating_add(sz) > DECMPFS_CACHE_MAX_BYTES {
+        while self.total_bytes.saturating_add(sz) > self.max_bytes {
             let Some(evict) = self.order.pop_front() else {
                 self.total_bytes = 0;
                 break;

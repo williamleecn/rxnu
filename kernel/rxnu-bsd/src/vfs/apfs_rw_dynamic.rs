@@ -136,26 +136,29 @@ impl RamFs {
     pub fn is_bsd_disk_unit_mounted(&self, unit: u32) -> bool {
         let exact = format!("disk{}", unit);
         let slice_pfx = format!("disk{}s", unit);
-        let dyn_g = self.apfs_dynamic_mounts.lock();
-        if dyn_g
-            .iter()
-            .any(|(_, m)| m.bsd_dev == exact || m.bsd_dev.starts_with(&slice_pfx))
-        {
-            return true;
-        }
-        drop(dyn_g);
-        let hfs_dyn = self.hfs_dynamic_mounts.lock();
-        if hfs_dyn
-            .iter()
-            .any(|(_, m)| m.bsd_dev == exact || m.bsd_dev.starts_with(&slice_pfx))
-        {
-            return true;
-        }
-        drop(hfs_dyn);
-        let data_dev = self.apfs_data_rw.lock().as_ref().map(|m| m.bsd_dev.clone());
-        if let Some(d) = data_dev {
-            if d == exact || d.starts_with(&slice_pfx) {
+        if self.apfs_dynamic_mounts.has_any_lockfree() {
+            let dyn_g = self.apfs_dynamic_mounts.read();
+            if dyn_g
+                .iter()
+                .any(|(_, m)| m.bsd_dev == exact || m.bsd_dev.starts_with(&slice_pfx))
+            {
                 return true;
+            }
+        }
+        if self.hfs_dynamic_mounts.has_any_lockfree() {
+            let hfs_dyn = self.hfs_dynamic_mounts.read();
+            if hfs_dyn
+                .iter()
+                .any(|(_, m)| m.bsd_dev == exact || m.bsd_dev.starts_with(&slice_pfx))
+            {
+                return true;
+            }
+        }
+        if self.apfs_data_rw.has_any_lockfree() {
+            if let Some(m) = self.apfs_data_rw.read().as_ref() {
+                if m.bsd_dev == exact || m.bsd_dev.starts_with(&slice_pfx) {
+                    return true;
+                }
             }
         }
         false
@@ -171,8 +174,11 @@ impl RamFs {
         &self,
         norm_path: &str,
     ) -> Option<(Arc<MountedRwApfsDataVolume>, String)> {
+        if self.apfs_dynamic_mounts.is_empty_lockfree() {
+            return None;
+        }
         let folded = fold_dynamic_mount_path(&self.fold_firmlink_path(norm_path));
-        let dyn_g = self.apfs_dynamic_mounts.lock();
+        let dyn_g = self.apfs_dynamic_mounts.read();
         for (mp, mnt) in dyn_g.iter() {
             if folded == *mp {
                 return Some((Arc::clone(mnt), String::from("/")));
@@ -283,7 +289,7 @@ impl RamFs {
         }
         // Clear any pre-mount stub directory permission override (e.g. `diskarbitrationd`'s
         // `mkdir("/Volumes/<vol>", 0o111)`) so the mounted volume root exposes authentic `0o755`.
-        self.dir_mode_overrides.write().remove(&mount_key);
+        self.dir_mode_overrides.remove(&mount_key);
 
         let mut imported = 0usize;
         for item in catalog {

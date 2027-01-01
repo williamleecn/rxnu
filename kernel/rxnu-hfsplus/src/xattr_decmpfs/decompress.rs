@@ -271,7 +271,7 @@ impl HfsPlusVolume {
             }
             let copy_len = (expected_chunk_len - in_chunk_off).min(total_take - written);
 
-            let cached = self.decmpfs_chunk_cache.lock().get((cnid, chunk_idx as u32));
+            let cached = self.decmpfs_chunk_cache.get((cnid, chunk_idx as u32));
             let chunk_arc = match cached {
                 Some(hit) => hit,
                 None => {
@@ -308,7 +308,7 @@ impl HfsPlusVolume {
                         return Err(HfsError::CorruptBTree);
                     }
                     let arc: Arc<[u8]> = Arc::from(&guard.decomp[..dec_len]);
-                    self.decmpfs_chunk_cache.lock().insert((cnid, chunk_idx as u32), Arc::clone(&arc));
+                    self.decmpfs_chunk_cache.insert((cnid, chunk_idx as u32), Arc::clone(&arc));
                     arc
                 }
             };

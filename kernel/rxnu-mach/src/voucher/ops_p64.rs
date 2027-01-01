@@ -16,18 +16,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub fn voucher_to_ipc_port(voucher: &Arc<IpcVoucherObject>) -> Arc<IpcPort> {
-    let mut guard = voucher.cached_port.lock();
-    if let Some(ref weak) = *guard {
-        if let Some(existing) = weak.upgrade() {
-            if existing.is_active() {
-                return existing;
-            }
-        }
-    }
-    let kobj: Arc<dyn KObjectOps> = Arc::<IpcVoucherObject>::clone(voucher);
-    let port = IpcPort::new_kobject(KernelObject::IoService(kobj));
-    *guard = Some(Arc::downgrade(&port));
-    port
+    voucher.get_or_init_cached_port(|| {
+        let kobj: Arc<dyn KObjectOps> = Arc::<IpcVoucherObject>::clone(voucher);
+        IpcPort::new_kobject(KernelObject::IoService(kobj))
+    })
 }
 
 pub fn insert_voucher_send_right(

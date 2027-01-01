@@ -130,6 +130,7 @@ impl KqueueInstance {
                                 continue;
                             }
                         } else if (ch.flags & EV_UDATA_SPECIFIC) != 0
+                            && self.has_in_flight_oneshots()
                             && self.in_flight_oneshots.lock().iter().any(|&(_, f, id, ud)| {
                                 f == ch.filter && id == ch.ident && ud == ch.udata
                             })
@@ -144,7 +145,7 @@ impl KqueueInstance {
                             );
                             continue;
                         }
-                    } else if (ch.flags & EV_UDATA_SPECIFIC) != 0 {
+                    } else if (ch.flags & EV_UDATA_SPECIFIC) != 0 && self.has_in_flight_oneshots() {
                         let mut infl = self.in_flight_oneshots.lock();
                         if !infl.is_empty() {
                             infl.retain(|&(_, f, id, ud)| {
@@ -172,7 +173,7 @@ impl KqueueInstance {
                 }
 
                 if (ch.flags & EV_ADD) != 0 {
-                    if (ch.flags & EV_UDATA_SPECIFIC) != 0 {
+                    if (ch.flags & EV_UDATA_SPECIFIC) != 0 && self.has_in_flight_oneshots() {
                         let mut infl = self.in_flight_oneshots.lock();
                         if !infl.is_empty() {
                             infl.retain(|&(_, f, id, ud)| {

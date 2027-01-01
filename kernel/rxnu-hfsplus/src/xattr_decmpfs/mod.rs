@@ -13,7 +13,6 @@ pub use self::decompress::DecmpfsPageSource;
 use super::*;
 use crate::btree::{get_node_record_slice, BtNodeDescriptor};
 pub use crate::cache::{DecmpfsChunkLruCache, DecmpfsScratchPool};
-use crate::consts::DECMPFS_RSRC_TABLE_CACHE_MAX_ENTRIES;
 use crate::unicode::{decode_hfs_utf16be_to_posix, utf8_component_to_hfs_utf16};
 use core::cmp::Ordering;
 use core::sync::atomic::Ordering as AtomicOrdering;
@@ -27,6 +26,7 @@ pub const DECMPFS_MAX_UNCOMPRESSED: usize = crate::consts::DECMPFS_MAX_UNCOMPRES
 
 struct ScratchGuard<'a> {
     vol: &'a HfsPlusVolume,
+    shard_idx: usize,
     comp: Vec<u8>,
     decomp: Vec<u8>,
 }
@@ -34,8 +34,13 @@ struct ScratchGuard<'a> {
 impl<'a> ScratchGuard<'a> {
     #[inline]
     fn acquire(vol: &'a HfsPlusVolume) -> Self {
-        let (comp, decomp) = vol.decmpfs_scratch.lock().take();
-        Self { vol, comp, decomp }
+        let (shard_idx, comp, decomp) = vol.decmpfs_scratch.take();
+        Self {
+            vol,
+            shard_idx,
+            comp,
+            decomp,
+        }
     }
 }
 
@@ -44,7 +49,7 @@ impl Drop for ScratchGuard<'_> {
     fn drop(&mut self) {
         let comp = core::mem::take(&mut self.comp);
         let decomp = core::mem::take(&mut self.decomp);
-        self.vol.decmpfs_scratch.lock().put(comp, decomp);
+        self.vol.decmpfs_scratch.put(self.shard_idx, comp, decomp);
     }
 }
 
@@ -134,13 +139,12 @@ pub(crate) enum DecmpfsCodec {
 impl HfsPlusVolume {
     /// Returns `(cached_chunks, total_bytes, hits, misses)` of the volume's `512 MiB` `DecmpfsChunkLruCache`.
     pub fn decmpfs_chunk_cache_stats(&self) -> (usize, usize, u64, u64) {
-        self.decmpfs_chunk_cache.lock().stats()
+        self.decmpfs_chunk_cache.stats()
     }
 
     #[inline]
     fn cache_eager_decmpfs(&self, cnid: u32, bytes: Arc<[u8]>) {
-        let mut cache = self.decmpfs_cache.lock();
-        if cache.insert(cnid, bytes) {
+        if self.decmpfs_cache.insert(cnid, bytes) {
             self.decmpfs_has_eager.store(true, AtomicOrdering::Release);
         }
     }
@@ -153,13 +157,7 @@ impl HfsPlusVolume {
         uncomp_sz: usize,
         chunks: Arc<[(u64, u32)]>,
     ) {
-        let mut tables = self.decmpfs_rsrc_tables.lock();
-        if !tables.contains_key(&cnid) && tables.len() >= DECMPFS_RSRC_TABLE_CACHE_MAX_ENTRIES {
-            if let Some(&evict_cnid) = tables.keys().next() {
-                tables.remove(&evict_cnid);
-            }
-        }
-        tables.insert(cnid, (codec, uncomp_sz, chunks));
+        self.decmpfs_rsrc_index.insert(cnid, codec, uncomp_sz, chunks);
     }
 
     /// Looks up extended attribute `attr_name` for `cnid` inside `AttributesFile` B-Tree (`CNID = 8`).

@@ -5,11 +5,18 @@ use super::*;
 
 pub struct DiDeviceIoUserClient {
     pub(super) state: Arc<DiskImages2DeviceState>,
-    pub(super) owner_task: IrqSpinLock<Option<Arc<MachTaskContext>>>,
+    pub(super) owner_task: IrqRwLock<Option<Arc<MachTaskContext>>>,
     pub(super) queue_depth: AtomicU32,
-    pub(super) notify_ports: IrqSpinLock<Vec<Option<Arc<IpcPort>>>>,
-    pub(super) session: IrqSpinLock<Option<Arc<DiskImages2Session>>>,
-    pub(super) uc_entry: IrqSpinLock<Option<Arc<RegistryEntry>>>,
+    pub(super) notify_ports: IrqRwLock<Vec<Option<Arc<IpcPort>>>>,
+    pub(super) session: IrqRwLock<Option<Arc<DiskImages2Session>>>,
+    pub(super) has_session: AtomicBool,
+    pub(super) uc_entry: IrqRwLock<Option<Arc<RegistryEntry>>>,
+}
+
+impl DiDeviceIoUserClient {
+    pub fn has_session(&self) -> bool {
+        self.has_session.load(Ordering::Acquire)
+    }
 }
 
 impl UserClient for DiDeviceIoUserClient {
@@ -22,11 +29,11 @@ impl UserClient for DiDeviceIoUserClient {
     }
 
     fn service_entry(&self) -> Option<Arc<RegistryEntry>> {
-        self.state.entry.lock().upgrade()
+        self.state.entry.read().upgrade()
     }
 
     fn bind_owner_task(&self, task: Arc<MachTaskContext>) {
-        *self.owner_task.lock() = Some(task);
+        *self.owner_task.write() = Some(task);
     }
 
     fn register_notification_port_arc(
@@ -36,7 +43,7 @@ impl UserClient for DiDeviceIoUserClient {
         _refcon: u64,
     ) -> Result<(), KernReturn> {
         let idx = notify_type as usize;
-        let mut ports = self.notify_ports.lock();
+        let mut ports = self.notify_ports.write();
         if idx >= ports.len() {
             if idx >= DI2_MAX_QUEUE_DEPTH {
                 return Err(KernReturn::IoBadArgument);
@@ -53,7 +60,7 @@ impl UserClient for DiDeviceIoUserClient {
                 let req = args.scalars_in[0] as usize;
                 let depth = req.clamp(1, DI2_MAX_QUEUE_DEPTH);
                 self.queue_depth.store(depth as u32, Ordering::Release);
-                let mut ports = self.notify_ports.lock();
+                let mut ports = self.notify_ports.write();
                 ports.clear();
                 ports.resize(depth, None);
                 args.scalars_out.clear();
@@ -85,7 +92,7 @@ impl UserClient for DiDeviceIoUserClient {
 
                 let depth = (self.queue_depth.load(Ordering::Acquire) as usize).max(1);
                 let ports: Vec<Arc<IpcPort>> = {
-                    let g = self.notify_ports.lock();
+                    let g = self.notify_ports.read();
                     if g.len() < depth {
                         return Err(KernReturn::IoNotReady);
                     }
@@ -101,14 +108,14 @@ impl UserClient for DiDeviceIoUserClient {
 
                 let owner_task = self
                     .owner_task
-                    .lock()
+                    .read()
                     .clone()
                     .ok_or(KernReturn::IoNotReady)?;
                 let owner_pid = owner_task.pid;
 
                 let cache_url = read_cstr_slice(&s[0x40..0x440]);
                 if !cache_url.is_empty() {
-                    *self.state.cache_url.lock() = cache_url;
+                    *self.state.cache_url.write() = cache_url;
                 }
                 let image_url = self.state.disk_image_url.clone();
 
@@ -140,10 +147,12 @@ impl UserClient for DiDeviceIoUserClient {
                     closed: AtomicBool::new(false),
                 });
 
-                *self.session.lock() = Some(Arc::clone(&session));
-                *self.state.session.lock() = Some(Arc::clone(&session));
+                *self.session.write() = Some(Arc::clone(&session));
+                self.has_session.store(true, Ordering::Release);
+                *self.state.session.write() = Some(Arc::clone(&session));
+                self.state.has_session.store(true, Ordering::Release);
 
-                if let Some(dev_entry) = self.state.entry.lock().upgrade() {
+                if let Some(dev_entry) = self.state.entry.read().upgrade() {
                     let mut uc_props = PropMap::new();
                     uc_props.insert("CFBundleIdentifier", OsValue::string(DI2_BUNDLE_ID));
                     uc_props.insert("IOName", OsValue::string(DI2_DEVICE_USER_CLIENT_CLASS_NAME));
@@ -156,7 +165,7 @@ impl UserClient for DiDeviceIoUserClient {
                         DI2_DEVICE_USER_CLIENT_CLASS_NAME,
                         uc_props,
                     );
-                    if let Some(old_uc) = self.uc_entry.lock().replace(Arc::clone(&uc_node)) {
+                    if let Some(old_uc) = self.uc_entry.write().replace(Arc::clone(&uc_node)) {
                         dev_entry.detach_child(&old_uc);
                     }
                     RegistryEntry::attach_child(&dev_entry, uc_node);
@@ -166,7 +175,7 @@ impl UserClient for DiDeviceIoUserClient {
                 if let (Some(hooks), Some(reg), Some(dev_entry)) = (
                     hooks_opt,
                     self.state.registry.upgrade(),
-                    self.state.entry.lock().upgrade(),
+                    self.state.entry.read().upgrade(),
                 ) {
                     let attached = (hooks.on_connect)(DiskImages2ConnectRequest {
                         device_entry: dev_entry,
@@ -188,7 +197,10 @@ impl UserClient for DiDeviceIoUserClient {
             1 => {
                 let slot_idx = args.scalars_in[0] as usize;
                 let abs_errno = args.scalars_in[1];
-                let sess = self.session.lock().clone().ok_or(KernReturn::IoNotReady)?;
+                if !self.has_session.load(Ordering::Acquire) {
+                    return Err(KernReturn::IoNotReady);
+                }
+                let sess = self.session.read().clone().ok_or(KernReturn::IoNotReady)?;
                 sess.complete_slot(slot_idx, abs_errno)
             }
             3 => {
@@ -207,10 +219,12 @@ impl UserClient for DiDeviceIoUserClient {
     }
 
     fn on_client_close(&self) {
-        if let Some(sess) = self.session.lock().take() {
+        self.has_session.store(false, Ordering::Release);
+        if let Some(sess) = self.session.write().take() {
             sess.mark_closed();
         }
-        if let Some(sess) = self.state.session.lock().take() {
+        self.state.has_session.store(false, Ordering::Release);
+        if let Some(sess) = self.state.session.write().take() {
             sess.mark_closed();
         }
         let unit = self.state.attached_unit.swap(u32::MAX, Ordering::AcqRel);
@@ -219,13 +233,13 @@ impl UserClient for DiDeviceIoUserClient {
             if let (Some(hooks), Some(reg), Some(dev_entry)) = (
                 hooks_opt,
                 self.state.registry.upgrade(),
-                self.state.entry.lock().upgrade(),
+                self.state.entry.read().upgrade(),
             ) {
                 (hooks.on_close)(&reg, &dev_entry, unit);
             }
         }
-        if let Some(dev_entry) = self.state.entry.lock().upgrade() {
-            if let Some(uc_node) = self.uc_entry.lock().take() {
+        if let Some(dev_entry) = self.state.entry.read().upgrade() {
+            if let Some(uc_node) = self.uc_entry.write().take() {
                 dev_entry.detach_child(&uc_node);
             }
             if let Some(parent) = dev_entry.parent() {
@@ -260,15 +274,15 @@ static DI2_CONTROLLER_UC_METHODS: [MethodSpec; 2] = [
 ];
 
 pub struct AppleDiskImagesControllerService {
-    self_entry: IrqSpinLock<Weak<RegistryEntry>>,
-    registry: IrqSpinLock<Weak<IoRegistry>>,
+    self_entry: IrqRwLock<Weak<RegistryEntry>>,
+    registry: IrqRwLock<Weak<IoRegistry>>,
 }
 
 impl Default for AppleDiskImagesControllerService {
     fn default() -> Self {
         Self {
-            self_entry: IrqSpinLock::new(Weak::new()),
-            registry: IrqSpinLock::new(Weak::new()),
+            self_entry: IrqRwLock::new(Weak::new()),
+            registry: IrqRwLock::new(Weak::new()),
         }
     }
 }
@@ -278,10 +292,10 @@ impl AppleDiskImagesControllerService {
         Arc::new(Self::default())
     }
     pub fn bind_entry(&self, entry: &Arc<RegistryEntry>) {
-        *self.self_entry.lock() = Arc::downgrade(entry);
+        *self.self_entry.write() = Arc::downgrade(entry);
     }
     pub fn bind_registry(&self, registry: &Arc<IoRegistry>) {
-        *self.registry.lock() = Arc::downgrade(registry);
+        *self.registry.write() = Arc::downgrade(registry);
     }
 }
 
@@ -312,8 +326,8 @@ impl ServiceInstance for AppleDiskImagesControllerService {
             return Err(KernReturn::IoBadArgument);
         }
         Ok(Arc::new(AppleDiskImagesControllerUserClient {
-            entry: self.self_entry.lock().clone(),
-            registry: self.registry.lock().clone(),
+            entry: self.self_entry.read().clone(),
+            registry: self.registry.read().clone(),
         }))
     }
 }
@@ -362,7 +376,7 @@ impl UserClient for AppleDiskImagesControllerUserClient {
 
                 let ctrl_entry = self.entry.upgrade().ok_or(KernReturn::IoNotReady)?;
                 let state = Arc::new(DiskImages2DeviceState {
-                    entry: IrqSpinLock::new(Weak::new()),
+                    entry: IrqRwLock::new(Weak::new()),
                     registry: self.registry.clone(),
                     block_count,
                     block_size,
@@ -371,8 +385,9 @@ impl UserClient for AppleDiskImagesControllerUserClient {
                     instance_uuid,
                     disk_image_url,
                     shadow_url,
-                    cache_url: IrqSpinLock::new(String::new()),
-                    session: IrqSpinLock::new(None),
+                    cache_url: IrqRwLock::new(String::new()),
+                    session: IrqRwLock::new(None),
+                    has_session: AtomicBool::new(false),
                     probed: AtomicBool::new(false),
                     attached_unit: AtomicU32::new(u32::MAX),
                 });
@@ -384,7 +399,7 @@ impl UserClient for AppleDiskImagesControllerUserClient {
                     DI2_BUNDLE_ID,
                     dev_svc as Arc<dyn ServiceInstance>,
                 );
-                *state.entry.lock() = Arc::downgrade(&dev_entry);
+                *state.entry.write() = Arc::downgrade(&dev_entry);
 
                 args.struct_out.clear();
                 args.struct_out

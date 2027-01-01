@@ -21,28 +21,93 @@ use rio_kit::{BusManager, IoRegistry};
 use rxnu_bsd::errno::Errno;
 use rxnu_bsd::vfs::display_ctl::register_hw_display_edid_hooks;
 use rxnu_bsd::vfs::{register_hw_hid_and_display_hooks, register_hw_rng_hooks, RamFs};
+use core::sync::atomic::{AtomicBool, Ordering};
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_HID_STATE: IrqSpinLock<Option<(Arc<VirtioHidDriver>, Arc<HidEventQueue>)>> =
-    IrqSpinLock::new(None);
-static PROD_HID_QUEUE_STATE: IrqSpinLock<Option<Arc<HidEventQueue>>> = IrqSpinLock::new(None);
-static PROD_HID_SYSTEM_STATE: IrqSpinLock<Option<Arc<IoHidSystemService>>> =
-    IrqSpinLock::new(None);
-static PROD_GPU_STATE: IrqSpinLock<Option<Arc<VirtioGpuController>>> = IrqSpinLock::new(None);
-static PROD_IOSURFACE_STATE: IrqSpinLock<Option<IoSurfaceRootService>> = IrqSpinLock::new(None);
+static HAS_PROD_HID_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_HID_STATE: IrqRwLock<Option<(Arc<VirtioHidDriver>, Arc<HidEventQueue>)>> =
+    IrqRwLock::new(None);
+static HAS_PROD_HID_QUEUE_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_HID_QUEUE_STATE: IrqRwLock<Option<Arc<HidEventQueue>>> = IrqRwLock::new(None);
+static HAS_PROD_HID_SYSTEM_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_HID_SYSTEM_STATE: IrqRwLock<Option<Arc<IoHidSystemService>>> = IrqRwLock::new(None);
+static HAS_PROD_GPU_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_GPU_STATE: IrqRwLock<Option<Arc<VirtioGpuController>>> = IrqRwLock::new(None);
+static HAS_PROD_IOSURFACE_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_IOSURFACE_STATE: IrqRwLock<Option<IoSurfaceRootService>> = IrqRwLock::new(None);
+static HAS_PROD_GOP_MIRROR_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_GOP_MIRROR_STATE: IrqRwLock<
+    Option<(Arc<GopFramebufferBackend>, Arc<VirtioGopScanoutMirror>)>,
+> = IrqRwLock::new(None);
+static HAS_PROD_RNG_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_RNG_STATE: IrqRwLock<Option<Arc<VirtioRngDevice>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_hid_state() -> Option<(Arc<VirtioHidDriver>, Arc<HidEventQueue>)> {
+    if !HAS_PROD_HID_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_HID_STATE.read().clone()
+}
+
+#[inline]
+fn get_prod_hid_queue_state() -> Option<Arc<HidEventQueue>> {
+    if !HAS_PROD_HID_QUEUE_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_HID_QUEUE_STATE.read().clone()
+}
+
+#[inline]
+fn get_prod_hid_system_state() -> Option<Arc<IoHidSystemService>> {
+    if !HAS_PROD_HID_SYSTEM_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_HID_SYSTEM_STATE.read().clone()
+}
+
+#[inline]
+fn get_prod_gpu_state() -> Option<Arc<VirtioGpuController>> {
+    if !HAS_PROD_GPU_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_GPU_STATE.read().clone()
+}
+
+#[inline]
+fn get_prod_iosurface_state() -> Option<IoSurfaceRootService> {
+    if !HAS_PROD_IOSURFACE_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_IOSURFACE_STATE.read().clone()
+}
+
+#[inline]
+fn get_prod_gop_mirror_state() -> Option<(Arc<GopFramebufferBackend>, Arc<VirtioGopScanoutMirror>)> {
+    if !HAS_PROD_GOP_MIRROR_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_GOP_MIRROR_STATE.read().clone()
+}
+
+#[inline]
+fn get_prod_rng_state() -> Option<Arc<VirtioRngDevice>> {
+    if !HAS_PROD_RNG_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_RNG_STATE.read().clone()
+}
 
 fn prod_display_bounds_changed_hook(width: u32, height: u32) {
     if width == 0 || height == 0 {
         return;
     }
-    let q = PROD_HID_QUEUE_STATE.lock().clone();
-    if let Some(q) = q {
+    if let Some(q) = get_prod_hid_queue_state() {
         q.set_screen_bounds_only(width, height);
     }
-    let hid_sys = PROD_HID_SYSTEM_STATE.lock().clone();
-    if let Some(hid_sys) = hid_sys {
+    if let Some(hid_sys) = get_prod_hid_system_state() {
         hid_sys.set_cursor_bounds(IoGBounds {
             minx: 0,
             maxx: width.min(i16::MAX as u32) as i16,
@@ -56,8 +121,7 @@ fn prod_hid_queue_bounds_changed_hook(width: u32, height: u32) {
     if width == 0 || height == 0 {
         return;
     }
-    let q = PROD_HID_QUEUE_STATE.lock().clone();
-    if let Some(q) = q {
+    if let Some(q) = get_prod_hid_queue_state() {
         q.set_screen_bounds_only(width, height);
     }
 }
@@ -65,8 +129,7 @@ fn prod_hid_queue_bounds_changed_hook(width: u32, height: u32) {
 /// Updates the centered Apple boot logo progress bar on the primary VirtIO-GPU 2D scanout
 /// surface once `AppleVirtIOFramebuffer@0` has taken ownership of scanout `0`.
 pub(crate) fn update_primary_virtio_boot_splash(progress_pct: u8) -> bool {
-    let svc_opt = PROD_IOSURFACE_STATE.lock().clone();
-    if let Some(svc) = svc_opt {
+    if let Some(svc) = get_prod_iosurface_state() {
         let sid = svc.primary_scanout_surface_id();
         if sid != 0 {
             return svc
@@ -76,20 +139,15 @@ pub(crate) fn update_primary_virtio_boot_splash(progress_pct: u8) -> bool {
     }
     false
 }
-static PROD_GOP_MIRROR_STATE: IrqSpinLock<
-    Option<(Arc<GopFramebufferBackend>, Arc<VirtioGopScanoutMirror>)>,
-> = IrqSpinLock::new(None);
-static PROD_RNG_STATE: IrqSpinLock<Option<Arc<VirtioRngDevice>>> = IrqSpinLock::new(None);
 
 fn prod_hw_hid_poll_hook() {
-    let drv_opt = PROD_HID_STATE.lock().as_ref().map(|(d, _)| Arc::clone(d));
-    if let Some(drv) = drv_opt {
+    if let Some((drv, _)) = get_prod_hid_state() {
         let _ = drv.poll_all_devices();
     }
 }
 
 fn prod_hw_hid_summary_hook() -> String {
-    let Some((drv, q)) = PROD_HID_STATE.lock().clone() else {
+    let Some((drv, q)) = get_prod_hid_state() else {
         return String::from("devices=0 events=0 pointer=0,0");
     };
     let devs = drv.devices();
@@ -115,15 +173,14 @@ fn prod_hw_hid_summary_hook() -> String {
 }
 
 fn prod_hw_gpu_summary_hook() -> String {
-    let mirror_pair = PROD_GOP_MIRROR_STATE.lock().clone();
-    if let Some((gop_fb, mirror)) = mirror_pair {
+    if let Some((gop_fb, mirror)) = get_prod_gop_mirror_state() {
         if gop_fb.is_vram_mapped() {
             let _ = gop_fb.with_live_vram(|gop_vram, fb_info, dims_and_pps| {
                 mirror.sync_now(gop_vram, fb_info, dims_and_pps, false)
             });
         }
     }
-    let Some(gpu) = PROD_GPU_STATE.lock().clone() else {
+    let Some(gpu) = get_prod_gpu_state() else {
         return String::from(
             "scanouts=0 double_buffered=0 flips=0 damage_flushes=0 dirty_flushes=0 saved_bytes=0 cursorq_cmds=0",
         );
@@ -148,16 +205,14 @@ fn prod_hw_gpu_summary_hook() -> String {
 }
 
 fn prod_hw_display_edid_hook() -> Vec<u8> {
-    let svc_opt = PROD_IOSURFACE_STATE.lock().clone();
-    if let Some(svc) = svc_opt {
+    if let Some(svc) = get_prod_iosurface_state() {
         return svc.edid_info().0;
     }
     Vec::new()
 }
 
 fn prod_hw_display_modes_hook() -> Vec<(u32, u32)> {
-    let svc_opt = PROD_IOSURFACE_STATE.lock().clone();
-    if let Some(svc) = svc_opt {
+    if let Some(svc) = get_prod_iosurface_state() {
         return svc
             .edid_info()
             .1
@@ -170,7 +225,7 @@ fn prod_hw_display_modes_hook() -> Vec<(u32, u32)> {
 }
 
 fn prod_hw_display_switch_hook(width: u32, height: u32) -> Result<(u32, u32, u64, u64), Errno> {
-    let svc = PROD_IOSURFACE_STATE.lock().clone().ok_or(Errno::Enodev)?;
+    let svc = get_prod_iosurface_state().ok_or(Errno::Enodev)?;
     let res = svc
         .switch_display_mode(width, height)
         .map_err(|_| Errno::Einval)?;
@@ -179,14 +234,12 @@ fn prod_hw_display_switch_hook(width: u32, height: u32) -> Result<(u32, u32, u64
 }
 
 fn prod_hw_display_edid_summary_hook() -> String {
-    let Some(svc) = PROD_IOSURFACE_STATE.lock().clone() else {
+    let Some(svc) = get_prod_iosurface_state() else {
         return String::from("edid_ok=0");
     };
     let (raw, parsed) = svc.edid_info();
     let (aw, ah) = svc.active_display_mode();
-    let sw = PROD_GPU_STATE
-        .lock()
-        .as_ref()
+    let sw = get_prod_gpu_state()
         .map(|g| g.mode_switches())
         .unwrap_or(0);
     let mon = parsed.monitor_name.replace(' ', "_");
@@ -208,14 +261,13 @@ fn prod_hw_display_edid_summary_hook() -> String {
 }
 
 fn prod_hw_rng_reseed_hook() {
-    let rng_opt = PROD_RNG_STATE.lock().clone();
-    if let Some(rng) = rng_opt {
+    if let Some(rng) = get_prod_rng_state() {
         let _ = rng.harvest_and_reseed_csprng(VIRTIO_RNG_CHUNK_BYTES);
     }
 }
 
 fn prod_hw_rng_summary_hook() -> String {
-    let Some(rng) = PROD_RNG_STATE.lock().clone() else {
+    let Some(rng) = get_prod_rng_state() else {
         let (reseeds, bytes) = rxnu_hal::csprng::external_hw_entropy_stats();
         return format!(
             "online=0 vtd_domain=0 requests=0 entropy_bytes={} csprng_reseeds={}",
@@ -244,8 +296,10 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
     root_vfs
         .default_hid
         .attach_hid_system(Arc::clone(&gfx.hid_system));
-    *PROD_HID_QUEUE_STATE.lock() = Some(Arc::clone(&root_vfs.default_hid));
-    *PROD_HID_SYSTEM_STATE.lock() = Some(Arc::clone(&gfx.hid_system));
+    *PROD_HID_QUEUE_STATE.write() = Some(Arc::clone(&root_vfs.default_hid));
+    HAS_PROD_HID_QUEUE_STATE.store(true, Ordering::Release);
+    *PROD_HID_SYSTEM_STATE.write() = Some(Arc::clone(&gfx.hid_system));
+    HAS_PROD_HID_SYSTEM_STATE.store(true, Ordering::Release);
     drv_iographics::register_display_bounds_change_hook(Some(prod_display_bounds_changed_hook));
     drv_iographics::register_hid_queue_bounds_change_hook(Some(prod_hid_queue_bounds_changed_hook));
     if let Some((gw, gh)) = gfx.gop_dims {
@@ -294,8 +348,10 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                     .default_hid
                     .configure_screen_bounds(tel.display_width, tel.display_height);
             }
-            *PROD_GPU_STATE.lock() = Some(Arc::clone(&gpu));
-            *PROD_IOSURFACE_STATE.lock() = Some(iosurface_svc.clone());
+            *PROD_GPU_STATE.write() = Some(Arc::clone(&gpu));
+            HAS_PROD_GPU_STATE.store(true, Ordering::Release);
+            *PROD_IOSURFACE_STATE.write() = Some(iosurface_svc.clone());
+            HAS_PROD_IOSURFACE_STATE.store(true, Ordering::Release);
             register_hw_display_edid_hooks(
                 Some(prod_hw_display_edid_hook),
                 Some(prod_hw_display_modes_hook),
@@ -373,7 +429,8 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                 // 20 Hz VBlank tick when `AppleGOPFramebuffer@0` is the active display head.
                 let mirror =
                     VirtioGopScanoutMirror::new(iosurface_svc.clone(), Some(Arc::clone(&gpu)));
-                *PROD_GOP_MIRROR_STATE.lock() = Some((Arc::clone(gop_fb), mirror));
+                *PROD_GOP_MIRROR_STATE.write() = Some((Arc::clone(gop_fb), mirror));
+                HAS_PROD_GOP_MIRROR_STATE.store(true, Ordering::Release);
                 let (mw, mh, _) = gop_fb.effective_dimensions();
                 kprintln!(
                     "[pid 0: kernel_task] Dual-Head GOP->VirtIO-GPU on-demand mirror registered: AppleGOPFramebuffer@0 ({}x{}) primary (zero-VBlank-overhead mode)",
@@ -439,7 +496,8 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
             rxnu_bsd::nvram::set_kernel_nvram_data("lca_ignore_combo", b"1");
         }
     }
-    *PROD_HID_STATE.lock() = Some((hid_drv, Arc::clone(&root_vfs.default_hid)));
+    *PROD_HID_STATE.write() = Some((hid_drv, Arc::clone(&root_vfs.default_hid)));
+    HAS_PROD_HID_STATE.store(true, Ordering::Release);
     register_hw_hid_and_display_hooks(
         Some(prod_hw_hid_poll_hook),
         Some(prod_hw_hid_summary_hook),
@@ -461,7 +519,8 @@ pub(crate) fn init_virtio_gpu_and_hid_subsystem(
                 tel.csprng_reseeds,
                 fsts
             );
-            *PROD_RNG_STATE.lock() = Some(rng_dev);
+            *PROD_RNG_STATE.write() = Some(rng_dev);
+            HAS_PROD_RNG_STATE.store(true, Ordering::Release);
         }
     }
     register_hw_rng_hooks(Some(prod_hw_rng_reseed_hook), Some(prod_hw_rng_summary_hook));

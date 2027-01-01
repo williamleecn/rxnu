@@ -3,9 +3,11 @@
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use drv_iographics::{IoGBounds, IoHidSystemService};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinGuard, IrqSpinLock};
 use rxnu_hal::time::monotonic_ns;
 
 use crate::consts::*;
@@ -60,10 +62,73 @@ impl HidEventWire {
     }
 }
 
+struct HidEventRing {
+    pending_count: AtomicUsize,
+    inner: IrqSpinLock<VecDeque<HidEventWire>>,
+}
+
+struct HidEventRingGuard<'a> {
+    pending_count: &'a AtomicUsize,
+    guard: IrqSpinGuard<'a, VecDeque<HidEventWire>>,
+}
+
+impl Deref for HidEventRingGuard<'_> {
+    type Target = VecDeque<HidEventWire>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for HidEventRingGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for HidEventRingGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Synchronize `pending_count` strictly while `self.guard` still holds the spinlock.
+        self.pending_count
+            .store(self.guard.len(), Ordering::Release);
+    }
+}
+
+impl HidEventRing {
+    const fn new() -> Self {
+        Self {
+            pending_count: AtomicUsize::new(0),
+            inner: IrqSpinLock::new(VecDeque::new()),
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> HidEventRingGuard<'_> {
+        let guard = self.inner.lock();
+        HidEventRingGuard {
+            pending_count: &self.pending_count,
+            guard,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.pending_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 type CursorMoveCallback = Arc<dyn Fn(u32, u32) + Send + Sync>;
 
 pub struct HidEventQueue {
-    events: IrqSpinLock<VecDeque<HidEventWire>>,
+    events: HidEventRing,
     total_events: AtomicU64,
     screen_w: AtomicU32,
     screen_h: AtomicU32,
@@ -71,14 +136,16 @@ pub struct HidEventQueue {
     pointer_y: AtomicU32,
     abs_max_x: AtomicU32,
     abs_max_y: AtomicU32,
-    cursor_hook: IrqSpinLock<Option<CursorMoveCallback>>,
-    hid_system: IrqSpinLock<Option<Arc<IoHidSystemService>>>,
+    has_cursor_hook: AtomicBool,
+    cursor_hook: IrqRwLock<Option<CursorMoveCallback>>,
+    has_hid_system: AtomicBool,
+    hid_system: IrqRwLock<Option<Arc<IoHidSystemService>>>,
 }
 
 impl HidEventQueue {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            events: IrqSpinLock::new(VecDeque::new()),
+            events: HidEventRing::new(),
             total_events: AtomicU64::new(0),
             screen_w: AtomicU32::new(HID_DEFAULT_SCREEN_WIDTH),
             screen_h: AtomicU32::new(HID_DEFAULT_SCREEN_HEIGHT),
@@ -86,9 +153,52 @@ impl HidEventQueue {
             pointer_y: AtomicU32::new(HID_DEFAULT_SCREEN_HEIGHT / 2),
             abs_max_x: AtomicU32::new(VIRTIO_TABLET_DEFAULT_ABS_MAX as u32),
             abs_max_y: AtomicU32::new(VIRTIO_TABLET_DEFAULT_ABS_MAX as u32),
-            cursor_hook: IrqSpinLock::new(None),
-            hid_system: IrqSpinLock::new(None),
+            has_cursor_hook: AtomicBool::new(false),
+            cursor_hook: IrqRwLock::new(None),
+            has_hid_system: AtomicBool::new(false),
+            hid_system: IrqRwLock::new(None),
         })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    #[inline]
+    pub fn pop_event(&self) -> Option<HidEventWire> {
+        if self.events.is_empty() {
+            return None;
+        }
+        self.events.lock().pop_front()
+    }
+
+    pub fn drain_events(&self) -> Vec<HidEventWire> {
+        if self.events.is_empty() {
+            return Vec::new();
+        }
+        self.events.lock().drain(..).collect()
+    }
+
+    #[inline]
+    fn load_hid_system(&self) -> Option<Arc<IoHidSystemService>> {
+        if !self.has_hid_system.load(Ordering::Acquire) {
+            return None;
+        }
+        self.hid_system.read().clone()
+    }
+
+    #[inline]
+    fn load_cursor_hook(&self) -> Option<CursorMoveCallback> {
+        if !self.has_cursor_hook.load(Ordering::Acquire) {
+            return None;
+        }
+        self.cursor_hook.read().clone()
     }
 
     /// Attaches the canonical `drv_iographics::IoHidSystemService` so all VirtIO evdev events,
@@ -105,11 +215,12 @@ impl HidEventQueue {
             maxy: h,
         });
         svc.set_abs_range(abs_x, abs_y);
-        *self.hid_system.lock() = Some(svc);
+        *self.hid_system.write() = Some(svc);
+        self.has_hid_system.store(true, Ordering::Release);
     }
 
     pub fn attached_hid_system(&self) -> Option<Arc<IoHidSystemService>> {
-        self.hid_system.lock().clone()
+        self.load_hid_system()
     }
 
     pub fn set_screen_bounds_only(&self, width: u32, height: u32) {
@@ -130,8 +241,7 @@ impl HidEventQueue {
         let w = width.max(1);
         let h = height.max(1);
         self.set_screen_bounds_only(w, h);
-        let svc = self.hid_system.lock().clone();
-        if let Some(svc) = svc {
+        if let Some(svc) = self.load_hid_system() {
             svc.set_cursor_bounds(IoGBounds {
                 minx: 0,
                 maxx: w.min(i16::MAX as u32) as i16,
@@ -148,8 +258,7 @@ impl HidEventQueue {
         if max_y > 0 {
             self.abs_max_y.store(max_y, Ordering::Release);
         }
-        let svc = self.hid_system.lock().clone();
-        if let Some(svc) = svc {
+        if let Some(svc) = self.load_hid_system() {
             let cur_x = self.abs_max_x.load(Ordering::Acquire).min(i32::MAX as u32) as i32;
             let cur_y = self.abs_max_y.load(Ordering::Acquire).min(i32::MAX as u32) as i32;
             svc.set_abs_range(cur_x, cur_y);
@@ -160,7 +269,8 @@ impl HidEventQueue {
     where
         F: Fn(u32, u32) + Send + Sync + 'static,
     {
-        *self.cursor_hook.lock() = Some(Arc::new(hook));
+        *self.cursor_hook.write() = Some(Arc::new(hook));
+        self.has_cursor_hook.store(true, Ordering::Release);
     }
 
     pub fn pointer_position(&self) -> (u32, u32) {
@@ -221,15 +331,13 @@ impl HidEventQueue {
             }
         }
 
-        let svc = self.hid_system.lock().clone();
-        if let Some(svc) = svc {
+        if let Some(svc) = self.load_hid_system() {
             svc.post_evdev_event(ev_type, code, value, ts);
         }
 
         if moved || (ev_type == HID_EV_SYN && code == 0) {
-            let (px, py) = self.pointer_position();
-            let hook = self.cursor_hook.lock().clone();
-            if let Some(cb) = hook {
+            if let Some(cb) = self.load_cursor_hook() {
+                let (px, py) = self.pointer_position();
                 cb(px, py);
             }
         }
@@ -279,13 +387,11 @@ impl HidEventQueue {
                 }
             }
         }
-        let svc = self.hid_system.lock().clone();
-        if let Some(svc) = svc {
+        if let Some(svc) = self.load_hid_system() {
             svc.post_evdev_abs_xy(abs_x, abs_y, ts);
         }
-        let (px, py) = self.pointer_position();
-        let hook = self.cursor_hook.lock().clone();
-        if let Some(cb) = hook {
+        if let Some(cb) = self.load_cursor_hook() {
+            let (px, py) = self.pointer_position();
             cb(px, py);
         }
     }
@@ -293,18 +399,21 @@ impl HidEventQueue {
     /// Flushes any deferred coalesced pointer-motion wakeup in `IOHIDSystem` once its pacing
     /// window elapses so resting pointer coordinates at the end of a sweep are never stuck.
     pub fn flush_deferred_hid_notify(&self) -> bool {
-        let svc = self.hid_system.lock().clone();
-        if let Some(svc) = svc {
+        if let Some(svc) = self.load_hid_system() {
             return svc.flush_deferred_move_notify(monotonic_ns());
         }
         false
     }
 
+    #[inline]
     pub fn readable_bytes(&self) -> usize {
-        self.events.lock().len() * HidEventWire::SIZE
+        self.events.len() * HidEventWire::SIZE
     }
 
     pub fn read_wire_bytes(&self, dst: &mut [u8]) -> usize {
+        if dst.len() < HidEventWire::SIZE || self.events.is_empty() {
+            return 0;
+        }
         let mut g = self.events.lock();
         let mut written = 0usize;
         while written + HidEventWire::SIZE <= dst.len() {

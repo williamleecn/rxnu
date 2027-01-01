@@ -11,7 +11,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{decode_auto, OsValue, PropMap};
 
@@ -91,25 +91,25 @@ impl ServiceInstance for HdixDriveNubSvc {
 }
 
 pub struct IoHdixControllerService {
-    self_entry: IrqSpinLock<Weak<RegistryEntry>>,
-    registry: IrqSpinLock<Weak<IoRegistry>>,
-    custom_props: IrqSpinLock<BTreeMap<String, OsValue>>,
+    self_entry: IrqRwLock<Weak<RegistryEntry>>,
+    registry: IrqRwLock<Weak<IoRegistry>>,
+    custom_props: IrqRwLock<BTreeMap<String, OsValue>>,
 }
 
 impl Default for IoHdixControllerService {
     fn default() -> Self {
         Self {
-            self_entry: IrqSpinLock::new(Weak::new()),
-            registry: IrqSpinLock::new(Weak::new()),
-            custom_props: IrqSpinLock::new(BTreeMap::new()),
+            self_entry: IrqRwLock::new(Weak::new()),
+            registry: IrqRwLock::new(Weak::new()),
+            custom_props: IrqRwLock::new(BTreeMap::new()),
         }
     }
 }
 
 impl IoHdixControllerService {
     pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
-    pub fn bind_entry(&self, entry: &Arc<RegistryEntry>) { *self.self_entry.lock() = Arc::downgrade(entry); }
-    pub fn bind_registry(&self, registry: &Arc<IoRegistry>) { *self.registry.lock() = Arc::downgrade(registry); }
+    pub fn bind_entry(&self, entry: &Arc<RegistryEntry>) { *self.self_entry.write() = Arc::downgrade(entry); }
+    pub fn bind_registry(&self, registry: &Arc<IoRegistry>) { *self.registry.write() = Arc::downgrade(registry); }
 }
 
 impl ServiceInstance for IoHdixControllerService {
@@ -119,14 +119,14 @@ impl ServiceInstance for IoHdixControllerService {
     fn export_properties(&self, out: &mut PropMap) {
         out.insert("IOName", OsValue::string(HDIX_CONTROLLER_CLASS_NAME));
         out.insert("IOUserClientClass", OsValue::string(HDIX_USER_CLIENT_CLASS_NAME));
-        for (k, v) in self.custom_props.lock().iter() {
+        for (k, v) in self.custom_props.read().iter() {
             out.insert(k.as_str(), v.clone());
         }
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
         let OsValue::Dict(entries) = props else { return Err(KernReturn::IoBadArgument); };
-        let mut g = self.custom_props.lock();
+        let mut g = self.custom_props.write();
         for (k, v) in entries {
             g.insert(k.clone(), v.clone());
         }
@@ -143,8 +143,8 @@ impl ServiceInstance for IoHdixControllerService {
             return Err(KernReturn::IoBadArgument);
         }
         Ok(Arc::new(IoHdixControllerUserClient {
-            entry: self.self_entry.lock().clone(),
-            registry: self.registry.lock().clone(),
+            entry: self.self_entry.read().clone(),
+            registry: self.registry.read().clone(),
         }))
     }
 }

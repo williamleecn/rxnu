@@ -246,7 +246,7 @@ impl XnuSyscallRouter {
                         let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
                         proc.register_thread(tid, frame.arg0_rdi);
                         if tid == proc.main_tid() {
-                            *proc.cthread_tls_base.lock() = frame.arg0_rdi;
+                            proc.cthread_tls_base.set(frame.arg0_rdi);
                         }
                         SyscallAction::ReturnToUser(0)
                     }

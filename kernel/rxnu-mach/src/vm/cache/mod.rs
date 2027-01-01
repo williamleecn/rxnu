@@ -559,3 +559,111 @@ impl VmPmapMode {
     }
 }
 
+
+/// Number of 64B-cache-line-aligned shards backing [`ZeroPagePool`].
+pub const ZERO_PAGE_POOL_SHARDS: usize = 16;
+/// Default total pre-zeroed physical frame capacity across all [`ZERO_PAGE_POOL_SHARDS`] shards.
+pub const ZERO_PAGE_POOL_DEFAULT_CAPACITY: usize = 256;
+
+#[repr(align(64))]
+struct ZeroPagePoolShard {
+    frames: IrqSpinLock<Vec<PhysFrame>>,
+    count: AtomicUsize,
+}
+impl ZeroPagePoolShard {
+    const fn new() -> Self { Self { frames: IrqSpinLock::new(Vec::new()), count: AtomicUsize::new(0) } }
+}
+
+/// 16-shard 64B-cache-line-aligned pool of pre-zeroed physical frames.
+pub struct ZeroPagePool {
+    shards: [ZeroPagePoolShard; ZERO_PAGE_POOL_SHARDS],
+    per_shard_cap: usize,
+    total_cached: AtomicUsize,
+    next_hint: AtomicUsize,
+}
+impl Default for ZeroPagePool { fn default() -> Self { Self::new() } }
+impl ZeroPagePool {
+    pub const fn new() -> Self { Self::with_total_capacity(ZERO_PAGE_POOL_DEFAULT_CAPACITY) }
+    pub const fn with_total_capacity(total_capacity: usize) -> Self {
+        Self {
+            shards: [const { ZeroPagePoolShard::new() }; ZERO_PAGE_POOL_SHARDS],
+            per_shard_cap: total_capacity / ZERO_PAGE_POOL_SHARDS,
+            total_cached: AtomicUsize::new(0),
+            next_hint: AtomicUsize::new(0),
+        }
+    }
+    #[inline]
+    fn preferred_shard(&self) -> usize {
+        let cpu = rxnu_hal::smp_tlb::current_cpu_slot();
+        if cpu < ZERO_PAGE_POOL_SHARDS { cpu } else { self.next_hint.fetch_add(1, Ordering::Relaxed) & (ZERO_PAGE_POOL_SHARDS - 1) }
+    }
+    pub fn pop(&self) -> Option<PhysFrame> {
+        if self.total_cached.load(Ordering::Acquire) == 0 { return None; }
+        let start = self.preferred_shard();
+        for offset in 0..ZERO_PAGE_POOL_SHARDS {
+            let shard = &self.shards[(start + offset) & (ZERO_PAGE_POOL_SHARDS - 1)];
+            if shard.count.load(Ordering::Acquire) == 0 { continue; }
+            if let Some(mut g) = shard.frames.try_lock() {
+                if let Some(frame) = g.pop() {
+                    shard.count.fetch_sub(1, Ordering::Release);
+                    self.total_cached.fetch_sub(1, Ordering::Release);
+                    return Some(frame);
+                }
+            }
+        }
+        for offset in 0..ZERO_PAGE_POOL_SHARDS {
+            let shard = &self.shards[(start + offset) & (ZERO_PAGE_POOL_SHARDS - 1)];
+            if shard.count.load(Ordering::Acquire) == 0 { continue; }
+            let mut g = shard.frames.lock();
+            if let Some(frame) = g.pop() {
+                shard.count.fetch_sub(1, Ordering::Release);
+                self.total_cached.fetch_sub(1, Ordering::Release);
+                return Some(frame);
+            }
+        }
+        None
+    }
+    pub fn push(&self, frame: PhysFrame) -> bool {
+        if self.per_shard_cap == 0 { return false; }
+        let start = self.next_hint.fetch_add(1, Ordering::Relaxed) & (ZERO_PAGE_POOL_SHARDS - 1);
+        for offset in 0..ZERO_PAGE_POOL_SHARDS {
+            let shard = &self.shards[(start + offset) & (ZERO_PAGE_POOL_SHARDS - 1)];
+            if shard.count.load(Ordering::Acquire) >= self.per_shard_cap { continue; }
+            if let Some(mut g) = shard.frames.try_lock() {
+                if g.len() < self.per_shard_cap {
+                    g.push(frame);
+                    shard.count.fetch_add(1, Ordering::Release);
+                    self.total_cached.fetch_add(1, Ordering::Release);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    pub fn refill<F: FnMut() -> Option<PhysFrame>>(&self, target_total: usize, mut alloc_fn: F) -> usize {
+        let goal = target_total.min(self.capacity());
+        let mut added = 0usize;
+        while self.len() < goal {
+            let Some(frame) = alloc_fn() else { break; };
+            if self.push(frame) { added += 1; } else { break; }
+        }
+        added
+    }
+    #[inline] pub fn len(&self) -> usize { self.total_cached.load(Ordering::Acquire) }
+    #[inline] pub fn is_empty(&self) -> bool { self.len() == 0 }
+    #[inline] pub const fn capacity(&self) -> usize { self.per_shard_cap * ZERO_PAGE_POOL_SHARDS }
+    #[inline] pub const fn per_shard_capacity(&self) -> usize { self.per_shard_cap }
+    #[inline] pub const fn shard_align() -> usize { core::mem::align_of::<ZeroPagePoolShard>() }
+    #[inline] pub const fn shard_size() -> usize { core::mem::size_of::<ZeroPagePoolShard>() }
+    pub fn shard_lens(&self) -> [usize; ZERO_PAGE_POOL_SHARDS] {
+        let mut lens = [0usize; ZERO_PAGE_POOL_SHARDS];
+        for (slot, shard) in lens.iter_mut().zip(self.shards.iter()) { *slot = shard.count.load(Ordering::Acquire); }
+        lens
+    }
+    pub fn shard_addrs(&self) -> [usize; ZERO_PAGE_POOL_SHARDS] {
+        let mut addrs = [0usize; ZERO_PAGE_POOL_SHARDS];
+        for (slot, shard) in addrs.iter_mut().zip(self.shards.iter()) { *slot = core::ptr::addr_of!(*shard) as usize; }
+        addrs
+    }
+}
+pub static GLOBAL_ZERO_PAGE_POOL: ZeroPagePool = ZeroPagePool::new();

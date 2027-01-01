@@ -21,13 +21,19 @@ mod p64_ext;
 pub use crate::macos_cli_go_py_consts::*;
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::{AvxYmmHiArea, SavedRing3Context};
 use rxnu_hal::sync::IrqRwLock;
 
 use crate::errno::{BsdResult, Errno};
 use crate::signal::{sig_bit, UNBLOCKABLE_SIG_MASK};
+
+/// Number of 64-byte cache-line-aligned shards for PID-keyed and YMM-hi128 parity state.
+pub const CLI_PARITY_SHARDS: usize = 16;
+
+/// Per-shard eviction ceiling for saved AVX `YMM_Hi128` frames (`16 * 16 = 256` total).
+pub(crate) const YMM_HI_PER_SHARD_CAP: usize = 16;
 
 /// Global static Darwin `x86_64` Go & CPython runtime parity engine.
 pub static GLOBAL_MACOS_CLI_GO_PY_PARITY: MacOsCliGoPyParitySubsystem =
@@ -106,20 +112,15 @@ struct EvfiltUserKnote {
     triggered: bool,
 }
 
-struct MacOsCliGoPyState {
+struct PidParityState {
     altstacks: BTreeMap<(u32, u64), DarwinStackT>,
     thread_pending_sigs: BTreeMap<(u32, u64), u32>,
     pthread_layouts: BTreeMap<u32, ProcessPthreadLayout>,
     evfilt_user_knotes: BTreeMap<(u32, u64, u64), EvfiltUserKnote>,
     fd_nosigpipe: BTreeMap<(u32, i32), bool>,
-    saved_frame_ymm_hi: BTreeMap<(u64, u64), (u32, AvxYmmHiArea)>,
-    altstack_deliveries: u64,
-    sigreturns_restored: u64,
-    pthread_registrations: u64,
-    evfilt_user_triggers: u64,
 }
 
-impl MacOsCliGoPyState {
+impl PidParityState {
     const fn new() -> Self {
         Self {
             altstacks: BTreeMap::new(),
@@ -127,13 +128,44 @@ impl MacOsCliGoPyState {
             pthread_layouts: BTreeMap::new(),
             evfilt_user_knotes: BTreeMap::new(),
             fd_nosigpipe: BTreeMap::new(),
-            saved_frame_ymm_hi: BTreeMap::new(),
-            altstack_deliveries: 0,
-            sigreturns_restored: 0,
-            pthread_registrations: 0,
-            evfilt_user_triggers: 0,
         }
     }
+}
+
+#[repr(align(64))]
+struct PidParityShard(IrqRwLock<PidParityState>);
+
+impl PidParityShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(PidParityState::new()))
+    }
+}
+
+#[repr(align(64))]
+struct YmmHiShard(IrqRwLock<BTreeMap<(u64, u64), (u32, AvxYmmHiArea)>>);
+
+impl YmmHiShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn pid_shard(pid: u32) -> usize {
+    (splitmix64(pid as u64) as usize) & (CLI_PARITY_SHARDS - 1)
+}
+
+#[inline]
+const fn ymm_shard(user_rsp: u64, rip: u64) -> usize {
+    (splitmix64(user_rsp ^ rip.rotate_left(17)) as usize) & (CLI_PARITY_SHARDS - 1)
 }
 
 /// Kernel parity engine closing Darwin `x86_64` `sigaltstack`/`ucontext64_t`, `bsdthread_register` /
@@ -147,7 +179,18 @@ pub(crate) fn has_any_thread_pending_signal_globally() -> bool {
 }
 
 pub struct MacOsCliGoPyParitySubsystem {
-    state: IrqRwLock<MacOsCliGoPyState>,
+    pid_shards: [PidParityShard; CLI_PARITY_SHARDS],
+    ymm_shards: [YmmHiShard; CLI_PARITY_SHARDS],
+    active_altstacks: AtomicUsize,
+    active_thread_pending_sigs: AtomicUsize,
+    active_pthread_layouts: AtomicUsize,
+    active_evfilt_user_knotes: AtomicUsize,
+    active_nosigpipe_fds: AtomicUsize,
+    active_saved_ymm: AtomicUsize,
+    altstack_deliveries: AtomicU64,
+    sigreturns_restored: AtomicU64,
+    pthread_registrations: AtomicU64,
+    evfilt_user_triggers: AtomicU64,
 }
 
 impl Default for MacOsCliGoPyParitySubsystem {
@@ -159,9 +202,74 @@ impl Default for MacOsCliGoPyParitySubsystem {
 
 impl MacOsCliGoPyParitySubsystem {
     pub const fn new() -> Self {
+        const EMPTY_PID_SHARD: PidParityShard = PidParityShard::new();
+        const EMPTY_YMM_SHARD: YmmHiShard = YmmHiShard::new();
         Self {
-            state: IrqRwLock::new(MacOsCliGoPyState::new()),
+            pid_shards: [EMPTY_PID_SHARD; CLI_PARITY_SHARDS],
+            ymm_shards: [EMPTY_YMM_SHARD; CLI_PARITY_SHARDS],
+            active_altstacks: AtomicUsize::new(0),
+            active_thread_pending_sigs: AtomicUsize::new(0),
+            active_pthread_layouts: AtomicUsize::new(0),
+            active_evfilt_user_knotes: AtomicUsize::new(0),
+            active_nosigpipe_fds: AtomicUsize::new(0),
+            active_saved_ymm: AtomicUsize::new(0),
+            altstack_deliveries: AtomicU64::new(0),
+            sigreturns_restored: AtomicU64::new(0),
+            pthread_registrations: AtomicU64::new(0),
+            evfilt_user_triggers: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the memory addresses of all 16 64B-aligned PID parity shards.
+    pub fn shard_addrs(&self) -> [usize; CLI_PARITY_SHARDS] {
+        let mut addrs = [0usize; CLI_PARITY_SHARDS];
+        let mut i = 0;
+        while i < CLI_PARITY_SHARDS {
+            addrs[i] = (&self.pid_shards[i] as *const PidParityShard) as usize;
+            i += 1;
+        }
+        addrs
+    }
+
+    /// Returns the memory addresses of all 16 64B-aligned AVX `YMM_Hi128` shards.
+    pub fn ymm_shard_addrs(&self) -> [usize; CLI_PARITY_SHARDS] {
+        let mut addrs = [0usize; CLI_PARITY_SHARDS];
+        let mut i = 0;
+        while i < CLI_PARITY_SHARDS {
+            addrs[i] = (&self.ymm_shards[i] as *const YmmHiShard) as usize;
+            i += 1;
+        }
+        addrs
+    }
+
+    #[inline]
+    pub fn active_altstacks(&self) -> usize {
+        self.active_altstacks.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_thread_pending_sigs(&self) -> usize {
+        self.active_thread_pending_sigs.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_pthread_layouts(&self) -> usize {
+        self.active_pthread_layouts.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_evfilt_user_knotes(&self) -> usize {
+        self.active_evfilt_user_knotes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_nosigpipe_fds(&self) -> usize {
+        self.active_nosigpipe_fds.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_saved_ymm(&self) -> usize {
+        self.active_saved_ymm.load(Ordering::Acquire)
     }
 
     // ── 1. `#53 sigaltstack`, `#328 __pthread_kill`, `ucontext64_t` & `#184 sigreturn` ──
@@ -177,7 +285,7 @@ impl MacOsCliGoPyParitySubsystem {
         if pid == 0 {
             return Err(Errno::Einval);
         }
-        let mut st = self.state.write();
+        let mut st = self.pid_shards[pid_shard(pid)].0.write();
         let prev_raw = st
             .altstacks
             .get(&(pid, tid))
@@ -197,7 +305,9 @@ impl MacOsCliGoPyParitySubsystem {
                 return Err(Errno::Einval);
             }
             if (nss.ss_flags & SS_DISABLE) != 0 {
-                st.altstacks.insert((pid, tid), DarwinStackT::disabled());
+                if st.altstacks.insert((pid, tid), DarwinStackT::disabled()).is_none() {
+                    self.active_altstacks.fetch_add(1, Ordering::AcqRel);
+                }
             } else {
                 if nss.ss_sp == 0 || nss.ss_sp.checked_add(nss.ss_size).is_none() {
                     return Err(Errno::Einval);
@@ -205,8 +315,13 @@ impl MacOsCliGoPyParitySubsystem {
                 if nss.ss_size < DARWIN_MINSIGSTKSZ {
                     return Err(Errno::Enomem);
                 }
-                st.altstacks
-                    .insert((pid, tid), DarwinStackT::new(nss.ss_sp, nss.ss_size, 0));
+                if st
+                    .altstacks
+                    .insert((pid, tid), DarwinStackT::new(nss.ss_sp, nss.ss_size, 0))
+                    .is_none()
+                {
+                    self.active_altstacks.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
         Ok(reported_prev)
@@ -214,7 +329,11 @@ impl MacOsCliGoPyParitySubsystem {
 
     /// Queries `(pid, tid)`'s currently registered `DarwinStackT` (`SS_DISABLE` if none registered).
     pub fn get_thread_sigaltstack(&self, pid: u32, tid: u64) -> DarwinStackT {
-        self.state
+        if self.active_altstacks.load(Ordering::Acquire) == 0 {
+            return DarwinStackT::disabled();
+        }
+        self.pid_shards[pid_shard(pid)]
+            .0
             .read()
             .altstacks
             .get(&(pid, tid))
@@ -228,10 +347,13 @@ impl MacOsCliGoPyParitySubsystem {
             return Err(Errno::Einval);
         }
         if sig != 0 {
-            let mut st = self.state.write();
-            let entry = st.thread_pending_sigs.entry((pid, target_tid)).or_insert(0);
+            let mut st = self.pid_shards[pid_shard(pid)].0.write();
+            let entry = st.thread_pending_sigs.entry((pid, target_tid)).or_insert_with(|| {
+                self.active_thread_pending_sigs.fetch_add(1, Ordering::AcqRel);
+                THREAD_PENDING_SIGS_ACTIVE.fetch_add(1, Ordering::AcqRel);
+                0
+            });
             *entry |= sig_bit(sig);
-            THREAD_PENDING_SIGS_ACTIVE.store(st.thread_pending_sigs.len(), Ordering::Release);
         }
         Ok(())
     }
@@ -239,10 +361,10 @@ impl MacOsCliGoPyParitySubsystem {
     /// Checks whether `(pid, tid)` has any unmasked thread-targeted signal queued via `queue_pthread_kill`.
     #[inline]
     pub fn has_thread_pending_signal(&self, pid: u32, tid: u64, blocked_mask: u32) -> bool {
-        if THREAD_PENDING_SIGS_ACTIVE.load(Ordering::Acquire) == 0 {
+        if self.active_thread_pending_sigs.load(Ordering::Acquire) == 0 {
             return false;
         }
-        let st = self.state.read();
+        let st = self.pid_shards[pid_shard(pid)].0.read();
         let Some(&pending) = st.thread_pending_sigs.get(&(pid, tid)) else {
             return false;
         };
@@ -256,17 +378,18 @@ impl MacOsCliGoPyParitySubsystem {
         tid: u64,
         blocked_mask: u32,
     ) -> Option<u32> {
-        if THREAD_PENDING_SIGS_ACTIVE.load(Ordering::Acquire) == 0 {
+        if self.active_thread_pending_sigs.load(Ordering::Acquire) == 0 {
             return None;
         }
+        let shard = &self.pid_shards[pid_shard(pid)];
         let unblocked = !(blocked_mask & !UNBLOCKABLE_SIG_MASK);
         {
-            let st_r = self.state.read();
+            let st_r = shard.0.read();
             if st_r.thread_pending_sigs.get(&(pid, tid)).is_none_or(|&p| (p & unblocked) == 0) {
                 return None;
             }
         }
-        let mut st = self.state.write();
+        let mut st = shard.0.write();
         let (sig, now_zero) = {
             let pending = st.thread_pending_sigs.get_mut(&(pid, tid))?;
             let deliverable = *pending & !(blocked_mask & !UNBLOCKABLE_SIG_MASK);
@@ -277,9 +400,9 @@ impl MacOsCliGoPyParitySubsystem {
             *pending &= !sig_bit(sig);
             (sig, *pending == 0)
         };
-        if now_zero {
-            st.thread_pending_sigs.remove(&(pid, tid));
-            THREAD_PENDING_SIGS_ACTIVE.store(st.thread_pending_sigs.len(), Ordering::Release);
+        if now_zero && st.thread_pending_sigs.remove(&(pid, tid)).is_some() {
+            self.active_thread_pending_sigs.fetch_sub(1, Ordering::AcqRel);
+            THREAD_PENDING_SIGS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
         }
         Some(sig)
     }

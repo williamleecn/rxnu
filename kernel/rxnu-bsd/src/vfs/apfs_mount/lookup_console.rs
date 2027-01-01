@@ -57,27 +57,10 @@ impl RamFs {
             self.insert_whiteout(old_norm.clone());
         }
         self.remove_whiteout(&new_norm);
-        {
-            let mut m = self.mtime_overrides.write();
-            let old_prefix = format!("{}/", old_norm);
-            let moved_keys: Vec<String> = m
-                .keys()
-                .filter(|k| k.as_str() == old_norm || k.starts_with(&old_prefix))
-                .cloned()
-                .collect();
-            let dst_prefix = format!("{}/", new_norm);
-            m.retain(|k, _| k.as_str() != new_norm && !k.starts_with(&dst_prefix));
-            for k in moved_keys {
-                if let Some(ts) = m.remove(&k) {
-                    let dst_k = if k == old_norm {
-                        new_norm.clone()
-                    } else {
-                        format!("{}{}", new_norm, &k[old_norm.len()..])
-                    };
-                    m.insert(dst_k, ts);
-                }
-            }
-        }
+        self.bsd_flags.relocate_prefix(&old_norm, &new_norm);
+        self.owner_overrides.relocate_prefix(&old_norm, &new_norm);
+        self.dir_mode_overrides.relocate_prefix(&old_norm, &new_norm);
+        self.mtime_overrides.relocate_prefix(&old_norm, &new_norm);
         self.touch_parent_mtime_now(&old_norm);
         self.touch_parent_mtime_now(&new_norm);
         crate::dylib_cache::invalidate_cached_hfs_path(&old_norm);

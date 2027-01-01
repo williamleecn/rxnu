@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) struct DiskImages2DeviceState {
-    pub(super) entry: IrqSpinLock<Weak<RegistryEntry>>,
+    pub(super) entry: IrqRwLock<Weak<RegistryEntry>>,
     pub(super) registry: Weak<IoRegistry>,
     pub(super) block_count: u64,
     pub(super) block_size: u32,
@@ -12,15 +12,19 @@ pub(super) struct DiskImages2DeviceState {
     pub(super) instance_uuid: [u8; 16],
     pub(super) disk_image_url: String,
     pub(super) shadow_url: String,
-    pub(super) cache_url: IrqSpinLock<String>,
-    pub(super) session: IrqSpinLock<Option<Arc<DiskImages2Session>>>,
+    pub(super) cache_url: IrqRwLock<String>,
+    pub(super) session: IrqRwLock<Option<Arc<DiskImages2Session>>>,
+    pub(super) has_session: AtomicBool,
     pub(super) probed: AtomicBool,
     pub(super) attached_unit: AtomicU32,
 }
 
 impl DiskImages2DeviceState {
     fn maybe_probe_partitions(&self, _caller_pid: u32) -> Result<(), KernReturn> {
-        let session_opt = self.session.lock().clone();
+        if !self.has_session.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let session_opt = self.session.read().clone();
         let Some(session) = session_opt else {
             return Ok(());
         };
@@ -45,7 +49,7 @@ impl DiskImages2DeviceState {
         let Some(reg) = self.registry.upgrade() else {
             return Ok(());
         };
-        let Some(dev_entry) = self.entry.lock().upgrade() else {
+        let Some(dev_entry) = self.entry.read().upgrade() else {
             return Ok(());
         };
         if let Err(e) = (hooks.on_probe)(&reg, &dev_entry, unit, &session) {
@@ -123,7 +127,7 @@ impl ServiceInstance for AppleDiskImageDeviceService {
         if !self.state.shadow_url.is_empty() {
             out.insert("ShadowURL", OsValue::string(&self.state.shadow_url));
         }
-        let cache_url = self.state.cache_url.lock().clone();
+        let cache_url = self.state.cache_url.read().clone();
         if !cache_url.is_empty() {
             out.insert("CacheURL", OsValue::string(&cache_url));
         }
@@ -146,11 +150,12 @@ impl ServiceInstance for AppleDiskImageDeviceService {
         }
         Ok(Arc::new(DiDeviceIoUserClient {
             state: Arc::clone(&self.state),
-            owner_task: IrqSpinLock::new(None),
+            owner_task: IrqRwLock::new(None),
             queue_depth: AtomicU32::new(0),
-            notify_ports: IrqSpinLock::new(Vec::new()),
-            session: IrqSpinLock::new(None),
-            uc_entry: IrqSpinLock::new(None),
+            notify_ports: IrqRwLock::new(Vec::new()),
+            session: IrqRwLock::new(None),
+            has_session: AtomicBool::new(false),
+            uc_entry: IrqRwLock::new(None),
         }))
     }
 

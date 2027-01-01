@@ -59,7 +59,7 @@ impl XnuSyscallRouter {
                         arg7_off,
                         init_bytes_opt.as_deref(),
                     )?;
-                *proc.pthread_reg.lock() = PthreadRegistration {
+                *proc.pthread_reg.write() = PthreadRegistration {
                     threadstart: cfg.threadstart,
                     wqthread: cfg.wqthread,
                     pthsize: cfg.pthsize,

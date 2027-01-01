@@ -65,12 +65,14 @@ impl RamFs {
         stored_flags: i32,
     ) -> BsdResult<bool> {
         let mount_key = self.canonical_dynamic_mount_key(norm_dir)?;
-        let mnt_opt = {
-            let dyn_g = self.apfs_dynamic_mounts.lock();
+        let mnt_opt = if self.apfs_dynamic_mounts.has_any_lockfree() {
+            let dyn_g = self.apfs_dynamic_mounts.read();
             dyn_g
                 .iter()
                 .find(|(mp, _)| mp == &mount_key)
                 .map(|(_, mnt)| Arc::clone(mnt))
+        } else {
+            None
         };
         let Some(mnt) = mnt_opt else {
             return Ok(false);
@@ -140,17 +142,10 @@ impl RamFs {
         self.xattr_overlay
             .lock()
             .retain(|k, _| k != &mount_key && !k.starts_with(&prefix));
-        self.mtime_overrides
-            .write()
-            .retain(|k, _| !k.starts_with(&prefix));
-        self.bsd_flags
-            .write()
-            .retain(|k, _| !k.starts_with(&prefix));
-        self.owner_overrides
-            .write()
-            .retain(|k, _| !k.starts_with(&prefix));
+        self.mtime_overrides.retain(|k, _| !k.starts_with(&prefix));
+        self.bsd_flags.retain(|k, _| !k.starts_with(&prefix));
+        self.owner_overrides.retain(|k, _| !k.starts_with(&prefix));
         self.dir_mode_overrides
-            .write()
             .retain(|k, _| k != &mount_key && !k.starts_with(&prefix));
         {
             let mut wo = self.hfs_whiteouts.write();
@@ -163,9 +158,12 @@ impl RamFs {
     }
 
     pub(crate) fn flush_dynamic_apfs_rw_mounts(&self) -> BsdResult<()> {
+        if self.apfs_dynamic_mounts.is_empty_lockfree() {
+            return Ok(());
+        }
         let list: Vec<Arc<MountedRwApfsDataVolume>> = self
             .apfs_dynamic_mounts
-            .lock()
+            .read()
             .iter()
             .map(|(_, m)| Arc::clone(m))
             .collect();
@@ -176,8 +174,11 @@ impl RamFs {
     }
 
     pub(crate) fn append_dynamic_apfs_statfs_entries(&self, out: &mut Vec<VfsMountStatEntry>) {
+        if self.apfs_dynamic_mounts.is_empty_lockfree() {
+            return;
+        }
         let mut snap: Vec<(String, Arc<MountedRwApfsDataVolume>)> =
-            self.apfs_dynamic_mounts.lock().clone();
+            self.apfs_dynamic_mounts.read().clone();
         snap.sort_by_key(|(_, mnt)| mnt.mount_seq);
         for (mp, mnt) in snap {
             out.push(build_dynamic_apfs_statfs_entry(&mp, &mnt));
@@ -188,9 +189,12 @@ impl RamFs {
         &self,
         resolved_path: &str,
     ) -> Option<VfsMountStatEntry> {
+        if self.apfs_dynamic_mounts.is_empty_lockfree() {
+            return None;
+        }
         let folded = fold_dynamic_mount_path(resolved_path);
         let hit = {
-            let dyn_g = self.apfs_dynamic_mounts.lock();
+            let dyn_g = self.apfs_dynamic_mounts.read();
             dyn_g
                 .iter()
                 .find(|(mp, _)| {

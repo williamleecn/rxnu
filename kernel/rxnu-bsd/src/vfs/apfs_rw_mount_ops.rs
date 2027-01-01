@@ -361,7 +361,11 @@ impl RamFs {
     }
 
     pub(in crate::vfs) fn flush_apfs_rw_if_mounted(&self) -> BsdResult<()> {
-        let data_mnt = self.apfs_data_rw.lock().clone();
+        let data_mnt = if self.apfs_data_rw.has_any_lockfree() {
+            self.apfs_data_rw.read().clone()
+        } else {
+            None
+        };
         if let Some(mnt) = data_mnt {
             mnt.flush_backend()?;
         }

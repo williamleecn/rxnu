@@ -38,16 +38,14 @@ impl HfsPlusVolume {
                 }
                 let cache_id = self.volume_cache_ns | 0x4000_0000u64 | (info.cnid as u64);
                 if self.decmpfs_has_eager.load(AtomicOrdering::Acquire) {
-                    if let Some(bytes) = self.decmpfs_cache.lock().get(info.cnid) {
+                    if let Some(bytes) = self.decmpfs_cache.get(info.cnid) {
                         return Ok(Arc::new(DecmpfsPageSource {
                             cache_id,
                             backing: DecmpfsBacking::Eager(bytes),
                         }));
                     }
                 }
-                if let Some((codec, uncomp_sz, chunks)) =
-                    self.decmpfs_rsrc_tables.lock().get(&info.cnid).cloned()
-                {
+                if let Some((codec, uncomp_sz, chunks)) = self.decmpfs_rsrc_index.get(info.cnid) {
                     if (uncomp_sz as u64) > lazy_threshold_bytes {
                         return Ok(Arc::new(DecmpfsPageSource {
                             cache_id,
@@ -179,7 +177,7 @@ impl FilePageSource for DecmpfsPageSource {
                 let total_take = (*uncompressed_size - off).min(dst.len());
 
                 if vol.decmpfs_has_eager.load(AtomicOrdering::Acquire) {
-                    if let Some(full) = vol.decmpfs_cache.lock().get(*cnid) {
+                    if let Some(full) = vol.decmpfs_cache.get(*cnid) {
                         if off >= full.len() {
                             return Ok(0);
                         }

@@ -9,7 +9,7 @@ impl IoSurfaceSharedRegistry {
             let mut g = self.inner.lock();
             let (mut reaped, mut notifies) = (Vec::new(), Vec::new());
             for (&sid, surf) in g.surfaces.iter() {
-                let mut m = surf.meta.lock();
+                let mut m = surf.meta.write();
                 m.per_task_refs.remove(&pid);
                 if let Some(leaked) = m.per_task_use.remove(&pid).filter(|&n| n > 0) {
                     let prev = surf
@@ -19,7 +19,7 @@ impl IoSurfaceSharedRegistry {
                         })
                         .unwrap_or(0);
                     let rem = prev.saturating_sub(leaked);
-                    surf.state_page.lock().write_u64(0x18, rem as u64);
+                    surf.state_page.write().write_u64(0x18, rem as u64);
                     if rem == 0 {
                         if let Some((p, rc)) = m.zero_use_notify.clone() {
                             notifies.push((p, rc, sid));
@@ -94,7 +94,7 @@ impl IoSurfaceSharedRegistry {
             .cloned()
             .ok_or(KernReturn::IoNotFound)?;
         let (rem_use, notify_opt, destroy_now) = {
-            let mut m = surf.meta.lock();
+            let mut m = surf.meta.write();
             let key = [caller_pid, surf.creator_pid]
                 .into_iter()
                 .find(|k| m.per_task_use.contains_key(k))
@@ -115,7 +115,7 @@ impl IoSurfaceSharedRegistry {
                 })
                 .unwrap_or(0)
                 .saturating_sub(1);
-            surf.state_page.lock().write_u64(0x18, rem as u64);
+            surf.state_page.write().write_u64(0x18, rem as u64);
             let notify = if rem == 0 {
                 m.zero_use_notify.clone()
             } else {
@@ -160,7 +160,7 @@ impl IoSurfaceSharedRegistry {
             height.min(surf.spec.height - src_y) as usize,
         );
         let (row_bytes, src_stride) = (copy_w.saturating_mul(4), surf.spec.bytes_per_row as usize);
-        let src_guard = surf.pixel_backing.lock();
+        let src_guard = surf.pixel_backing.read();
         let mut row_buf = vec![0u8; row_bytes];
         let mut copied = 0usize;
         for row in 0..copy_h {

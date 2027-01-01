@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rio_kit::{MethodArgs, MethodSpec, RegistryEntry, UserClient};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::wire::{mach_msgh_bits, MACH_MSG_TYPE_COPY_SEND};
 use rxnu_mach::{IpcPort, KernReturn, MachMessage, PortName};
 
@@ -28,9 +28,17 @@ pub struct IoAccelCommandQueueClient {
     pub(crate) queue_id: u32,
     pub(crate) priority: AtomicU32,
     pub(crate) background: AtomicBool,
-    pub(crate) notify_port: IrqSpinLock<Option<(Arc<IpcPort>, u64)>>,
-    pub(crate) linked_shared: IrqSpinLock<Option<String>>,
+    pub(crate) has_notify_port: AtomicBool,
+    pub(crate) notify_port: IrqRwLock<Option<(Arc<IpcPort>, u64)>>,
+    pub(crate) linked_shared: IrqRwLock<Option<String>>,
     pub(crate) last_fence: AtomicU64,
+}
+
+impl IoAccelCommandQueueClient {
+    #[inline]
+    pub fn has_notify_port(&self) -> bool {
+        self.has_notify_port.load(Ordering::Acquire)
+    }
 }
 
 impl UserClient for IoAccelCommandQueueClient {
@@ -46,9 +54,11 @@ impl UserClient for IoAccelCommandQueueClient {
     fn call_sync(&self, selector: u32, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
         match selector {
             K_IOACCEL_CMDQ_SET_NOTIFICATION_PORT => {
-                if let Some(&refcon) = args.scalars_in.first() {
-                    if let Some((_, ref mut rc)) = *self.notify_port.lock() {
-                        *rc = refcon;
+                if self.has_notify_port.load(Ordering::Acquire) {
+                    if let Some(&refcon) = args.scalars_in.first() {
+                        if let Some((_, ref mut rc)) = *self.notify_port.write() {
+                            *rc = refcon;
+                        }
                     }
                 }
                 Ok(())
@@ -83,17 +93,19 @@ impl UserClient for IoAccelCommandQueueClient {
                 self.last_fence.store(completed_fence, Ordering::Release);
                 args.scalars_out.push(completed_fence);
 
-                if let Some((port, refcon)) = self.notify_port.lock().clone() {
-                    let mut payload = Vec::with_capacity(16);
-                    payload.extend_from_slice(&refcon.to_le_bytes());
-                    payload.extend_from_slice(&completed_fence.to_le_bytes());
-                    let _ = port.enqueue_message(MachMessage {
-                        msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
-                        msgh_id: K_IOACCEL_FENCE_NOTIFY_ID,
-                        remote_port: PortName::NULL,
-                        local_port: PortName::NULL,
-                        payload,
-                    });
+                if self.has_notify_port.load(Ordering::Acquire) {
+                    if let Some((port, refcon)) = self.notify_port.read().clone() {
+                        let mut payload = Vec::with_capacity(16);
+                        payload.extend_from_slice(&refcon.to_le_bytes());
+                        payload.extend_from_slice(&completed_fence.to_le_bytes());
+                        let _ = port.enqueue_message(MachMessage {
+                            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_COPY_SEND, 0),
+                            msgh_id: K_IOACCEL_FENCE_NOTIFY_ID,
+                            remote_port: PortName::NULL,
+                            local_port: PortName::NULL,
+                            payload,
+                        });
+                    }
                 }
                 Ok(())
             }
@@ -126,21 +138,23 @@ impl UserClient for IoAccelCommandQueueClient {
         port: Arc<IpcPort>,
         refcon: u64,
     ) -> Result<(), KernReturn> {
-        *self.notify_port.lock() = Some((port, refcon));
+        *self.notify_port.write() = Some((port, refcon));
+        self.has_notify_port.store(true, Ordering::Release);
         Ok(())
     }
 
     fn add_client(&self, other: &Arc<dyn UserClient>) -> Result<(), KernReturn> {
         let peer_cls = other.client_class_name().to_string();
-        *self.linked_shared.lock() = Some(peer_cls.clone());
+        *self.linked_shared.write() = Some(peer_cls.clone());
         self.core
             .linked_pairs
-            .lock()
+            .write()
             .push((self.client_class_name().to_string(), peer_cls));
         Ok(())
     }
 
     fn client_close(&self) {
-        *self.notify_port.lock() = None;
+        self.has_notify_port.store(false, Ordering::Release);
+        *self.notify_port.write() = None;
     }
 }

@@ -240,7 +240,7 @@ impl IoSurfaceSharedRegistry {
     ) -> Result<Arc<SharedIoSurfaceBacking>, KernReturn> {
         let surf = self.get_surface(surface_id).ok_or(KernReturn::IoNotFound)?;
         {
-            let mut m = surf.meta.lock();
+            let mut m = surf.meta.write();
             let slot = m.per_task_refs.entry(caller_pid).or_insert(0);
             *slot = slot.saturating_add(1);
         }
@@ -252,7 +252,7 @@ impl IoSurfaceSharedRegistry {
         let token = MACH_PORT_TOKEN_MAGIC | self.next_token_seq.fetch_add(1, Ordering::Relaxed);
         self.port_tokens.write().insert(token, surface_id);
         {
-            let mut m = surf.meta.lock();
+            let mut m = surf.meta.write();
             m.mach_port_refs = m.mach_port_refs.saturating_add(1);
         }
         Ok(token)
@@ -272,7 +272,7 @@ impl IoSurfaceSharedRegistry {
         .ok_or(KernReturn::IoNotFound)?;
         let surf = self.get_surface(sid).ok_or(KernReturn::IoNotFound)?;
         {
-            let mut m = surf.meta.lock();
+            let mut m = surf.meta.write();
             if consume_token && m.mach_port_refs > 0 {
                 m.mach_port_refs -= 1;
             }
@@ -291,7 +291,7 @@ impl IoSurfaceSharedRegistry {
             return;
         };
         let dead = {
-            let mut m = surf.meta.lock();
+            let mut m = surf.meta.write();
             m.mach_port_refs = m.mach_port_refs.saturating_sub(1);
             m.per_task_refs.is_empty() && m.mach_port_refs == 0 && surf.use_count() == 0
         };
@@ -314,7 +314,7 @@ impl IoSurfaceSharedRegistry {
             .cloned()
             .ok_or(KernReturn::IoNotFound)?;
         let dead = {
-            let mut m = surf.meta.lock();
+            let mut m = surf.meta.write();
             if let Some(cnt) = m.per_task_refs.get_mut(&caller_pid) {
                 if *cnt > 1 {
                     *cnt -= 1;

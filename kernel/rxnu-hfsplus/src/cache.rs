@@ -20,8 +20,19 @@
 
 #[path = "cache_decmpfs_p63.rs"]
 mod cache_decmpfs_p63;
+#[path = "cache_sharded.rs"]
+mod cache_sharded;
 pub use self::cache_decmpfs_p63::{DecmpfsChunkLruCache, DecmpfsScratchPool};
 pub(crate) use self::cache_decmpfs_p63::DecmpfsLruCache;
+pub use self::cache_sharded::{
+    shard_idx_pair_u32, shard_idx_parent_name, shard_idx_str, shard_idx_u64,
+    HfsPlusCacheShardLayout, HFSPLUS_CACHE_SHARDS,
+};
+pub(crate) use self::cache_sharded::{
+    AlignedCacheShard, ShardedBTreeNodeCache, ShardedBlockCache, ShardedDecmpfsCache,
+    ShardedDecmpfsChunkCache, ShardedDecmpfsRsrcIndex, ShardedDecmpfsScratchPool,
+    ShardedDentryCache, ShardedDirCache, ShardedPathCache,
+};
 
 use crate::consts::{
     BLOCK_CACHE_CAPACITY, BTREE_NODE_CACHE_CAPACITY, DENTRY_CACHE_CAPACITY, DIR_CACHE_CAPACITY,
@@ -33,13 +44,20 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 pub(crate) struct BlockLruCache {
+    cap: usize,
     order: VecDeque<u32>,
     blocks: BTreeMap<u32, Arc<[u8]>>,
 }
 
 impl BlockLruCache {
+    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
+        Self::with_capacity(BLOCK_CACHE_CAPACITY)
+    }
+
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
+            cap: cap.max(1),
             order: VecDeque::new(),
             blocks: BTreeMap::new(),
         }
@@ -54,7 +72,7 @@ impl BlockLruCache {
         if self.blocks.contains_key(&blk) {
             return;
         }
-        if self.order.len() >= BLOCK_CACHE_CAPACITY {
+        if self.order.len() >= self.cap {
             if let Some(evict) = self.order.pop_front() {
                 self.blocks.remove(&evict);
             }
@@ -65,13 +83,20 @@ impl BlockLruCache {
 }
 
 pub(crate) struct BTreeNodeLruCache {
+    cap: usize,
     order: VecDeque<(u32, u32)>,
     nodes: BTreeMap<(u32, u32), Arc<[u8]>>,
 }
 
 impl BTreeNodeLruCache {
+    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
+        Self::with_capacity(BTREE_NODE_CACHE_CAPACITY)
+    }
+
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
+            cap: cap.max(1),
             order: VecDeque::new(),
             nodes: BTreeMap::new(),
         }
@@ -86,7 +111,7 @@ impl BTreeNodeLruCache {
         if self.nodes.contains_key(&key) {
             return;
         }
-        if self.order.len() >= BTREE_NODE_CACHE_CAPACITY {
+        if self.order.len() >= self.cap {
             if let Some(evict) = self.order.pop_front() {
                 self.nodes.remove(&evict);
             }
@@ -97,13 +122,20 @@ impl BTreeNodeLruCache {
 }
 
 pub(crate) struct DentryLruCache {
+    cap: usize,
     order: VecDeque<(u32, String)>,
     entries: BTreeMap<u32, BTreeMap<String, Option<(String, HfsNodeInfo)>>>,
 }
 
 impl DentryLruCache {
+    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
+        Self::with_capacity(DENTRY_CACHE_CAPACITY)
+    }
+
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
+            cap: cap.max(1),
             order: VecDeque::new(),
             entries: BTreeMap::new(),
         }
@@ -130,7 +162,7 @@ impl DentryLruCache {
         {
             return;
         }
-        if self.order.len() >= DENTRY_CACHE_CAPACITY {
+        if self.order.len() >= self.cap {
             if let Some((ev_parent, ev_seg)) = self.order.pop_front() {
                 let remove_parent = if let Some(children) = self.entries.get_mut(&ev_parent) {
                     children.remove(ev_seg.as_str());
@@ -149,6 +181,8 @@ impl DentryLruCache {
 }
 
 pub(crate) struct PathLruCache {
+    pos_cap: usize,
+    neg_cap: usize,
     pos_order: VecDeque<(bool, String)>,
     pos_false: BTreeMap<String, (String, HfsNodeInfo)>,
     pos_true: BTreeMap<String, (String, HfsNodeInfo)>,
@@ -161,8 +195,15 @@ pub(crate) struct PathLruCache {
 }
 
 impl PathLruCache {
+    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
+        Self::with_capacity(PATH_CACHE_CAPACITY, NEGATIVE_PATH_CACHE_CAPACITY)
+    }
+
+    pub(crate) fn with_capacity(pos_cap: usize, neg_cap: usize) -> Self {
         Self {
+            pos_cap: pos_cap.max(1),
+            neg_cap: neg_cap.max(1),
             pos_order: VecDeque::new(),
             pos_false: BTreeMap::new(),
             pos_true: BTreeMap::new(),
@@ -230,7 +271,7 @@ impl PathLruCache {
                 if already_pos {
                     return;
                 }
-                if self.pos_order.len() >= PATH_CACHE_CAPACITY {
+                if self.pos_order.len() >= self.pos_cap {
                     if let Some((ev_follow, ev_path)) = self.pos_order.pop_front() {
                         if ev_follow {
                             self.pos_true.remove(ev_path.as_str());
@@ -257,7 +298,7 @@ impl PathLruCache {
                 if already_known {
                     return;
                 }
-                if self.neg_order.len() >= NEGATIVE_PATH_CACHE_CAPACITY {
+                if self.neg_order.len() >= self.neg_cap {
                     if let Some((ev_follow, ev_path)) = self.neg_order.pop_front() {
                         if ev_follow {
                             self.neg_true.remove(ev_path.as_str());
@@ -278,13 +319,20 @@ impl PathLruCache {
 }
 
 pub(crate) struct DirLruCache {
+    cap: usize,
     order: VecDeque<u32>,
     dirs: BTreeMap<u32, Arc<[HfsDirEntry]>>,
 }
 
 impl DirLruCache {
+    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
+        Self::with_capacity(DIR_CACHE_CAPACITY)
+    }
+
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
+            cap: cap.max(1),
             order: VecDeque::new(),
             dirs: BTreeMap::new(),
         }
@@ -304,7 +352,7 @@ impl DirLruCache {
         if self.dirs.contains_key(&dir_cnid) {
             return;
         }
-        if self.order.len() >= DIR_CACHE_CAPACITY {
+        if self.order.len() >= self.cap {
             if let Some(evict) = self.order.pop_front() {
                 self.dirs.remove(&evict);
             }

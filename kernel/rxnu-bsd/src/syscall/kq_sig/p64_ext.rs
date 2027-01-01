@@ -81,7 +81,7 @@ impl XnuSyscallRouter {
             }
         }
         if num == SYS_KEVENT_ID
-            && proc.pthread_reg.lock().wqthread == 0
+            && proc.pthread_reg.wqthread_lockfree() == 0
             && (proc.vfs.phase26.kqueue_gcd_v25.has_workloop(proc.pid, frame.arg0_rdi)
                 || changes.iter().any(|c| matches!(c.filter, -10 | -13)))
         {

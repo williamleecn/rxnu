@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use rio_kit::{ServiceInstance, TaskCredentials, UserClient};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::VtdDomain;
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqSpinGuard, IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -104,7 +104,19 @@ impl VirtioHidDevice {
     }
 
     pub fn poll_hardware_events(&self) -> usize {
-        let mut hw = self.hw.lock();
+        self.poll_hardware_events_locked(self.hw.lock())
+    }
+
+    /// Non-blocking VirtIO-Input IRQ poll: returns `0` immediately if another core already holds
+    /// this device's virtqueue lock so two cores never spin-wait on the same `eventq`.
+    pub fn try_poll_hardware_events(&self) -> usize {
+        let Some(hw) = self.hw.try_lock() else {
+            return 0;
+        };
+        self.poll_hardware_events_locked(hw)
+    }
+
+    fn poll_hardware_events_locked(&self, mut hw: IrqSpinGuard<'_, VirtioHidHw>) -> usize {
         let mut count = 0usize;
         let mut pending_abs_x: Option<i32> = None;
         let mut pending_abs_y: Option<i32> = None;

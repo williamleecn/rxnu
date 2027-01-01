@@ -9,7 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::IpcPort;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -98,10 +98,10 @@ pub struct SharedIoSurfaceBacking {
     atomic_readers: AtomicU32,
     atomic_write_locked: AtomicBool,
     pub(crate) atomic_use_count: AtomicU32,
-    pub(crate) pixel_backing: IrqSpinLock<SharedPageBuffer>,
-    pub(crate) state_page: IrqSpinLock<SharedPageBuffer>,
-    pub(crate) timestamp_page: IrqSpinLock<SharedPageBuffer>,
-    pub(crate) meta: IrqSpinLock<SurfaceMutableMeta>,
+    pub(crate) pixel_backing: IrqRwLock<SharedPageBuffer>,
+    pub(crate) state_page: IrqRwLock<SharedPageBuffer>,
+    pub(crate) timestamp_page: IrqRwLock<SharedPageBuffer>,
+    pub(crate) meta: IrqRwLock<SurfaceMutableMeta>,
 }
 
 impl SharedIoSurfaceBacking {
@@ -148,10 +148,10 @@ impl SharedIoSurfaceBacking {
             atomic_readers: AtomicU32::new(0),
             atomic_write_locked: AtomicBool::new(false),
             atomic_use_count: AtomicU32::new(0),
-            pixel_backing: IrqSpinLock::new(pixel_buf),
-            state_page: IrqSpinLock::new(st),
-            timestamp_page: IrqSpinLock::new(SharedPageBuffer::new(1)),
-            meta: IrqSpinLock::new(meta),
+            pixel_backing: IrqRwLock::new(pixel_buf),
+            state_page: IrqRwLock::new(st),
+            timestamp_page: IrqRwLock::new(SharedPageBuffer::new(1)),
+            meta: IrqRwLock::new(meta),
         }
     }
 
@@ -198,7 +198,7 @@ impl SharedIoSurfaceBacking {
         } else {
             self.atomic_write_locked.store(false, Ordering::Release);
             let next = self.atomic_seed.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            self.state_page.lock().write_u32(0x0C, next);
+            self.state_page.write().write_u32(0x0C, next);
             next
         }
     }
@@ -209,7 +209,7 @@ impl SharedIoSurfaceBacking {
     }
 
     pub fn increment_use_for_task(&self, pid: u32) -> u32 {
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         let slot = m.per_task_use.entry(pid).or_insert(0);
         *slot = slot.saturating_add(1);
         let next = self
@@ -219,31 +219,31 @@ impl SharedIoSurfaceBacking {
             })
             .unwrap_or(0)
             .saturating_add(1);
-        self.state_page.lock().write_u64(0x18, next as u64);
+        self.state_page.write().write_u64(0x18, next as u64);
         next
     }
 
     pub fn phys_frames(&self) -> Vec<u64> {
-        self.pixel_backing.lock().phys_frames()
+        self.pixel_backing.read().phys_frames()
     }
     pub fn state_page_phys_frames(&self) -> Vec<u64> {
-        self.state_page.lock().phys_frames()
+        self.state_page.read().phys_frames()
     }
     pub fn timestamp_page_phys_frames(&self) -> Vec<u64> {
-        self.timestamp_page.lock().phys_frames()
+        self.timestamp_page.read().phys_frames()
     }
     pub fn seed(&self) -> u32 {
         self.atomic_seed.load(Ordering::Acquire)
     }
     pub fn write_pixels(&self, offset: usize, data: &[u8]) {
-        self.pixel_backing.lock().write_bytes(offset, data);
+        self.pixel_backing.write().write_bytes(offset, data);
     }
     pub fn read_pixels(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
-        self.pixel_backing.lock().read_bytes_vec(offset, len)
+        self.pixel_backing.read().read_bytes_vec(offset, len)
     }
 
     pub fn snapshot(&self) -> IoSurfaceSnapshot {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         IoSurfaceSnapshot {
             surface_id: self.surface_id,
             creator_pid: self.creator_pid,

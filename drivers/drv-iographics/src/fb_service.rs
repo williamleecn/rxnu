@@ -32,7 +32,7 @@ impl IoFramebufferService {
                 fb_index,
                 dependent_id: NEXT_DEPENDENT_ID.fetch_add(1, Ordering::Relaxed),
                 registry: Arc::downgrade(registry),
-                self_entry: IrqSpinLock::new(Weak::new()),
+                self_entry: IrqRwLock::new(Weak::new()),
                 server_open: AtomicBool::new(false),
                 open_clients: AtomicU32::new(0),
                 ws_started: AtomicBool::new(false),
@@ -45,7 +45,7 @@ impl IoFramebufferService {
     }
 
     pub fn bind_entry(&self, entry: &Arc<RegistryEntry>) {
-        *self.core.self_entry.lock() = Arc::downgrade(entry);
+        *self.core.self_entry.write() = Arc::downgrade(entry);
     }
 
     pub fn service_entry(&self) -> Option<Arc<RegistryEntry>> {

@@ -24,8 +24,9 @@ pub use crate::kqueue_consts::*;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqSpinGuard, IrqSpinLock};
 use rxnu_mach::{IpcSpace, PortName};
 
 const KQ_WATCH_TRIGGERED: u32 = 1 << 0;
@@ -104,10 +105,71 @@ pub(self) fn push_error_if_room(
     }
 }
 
+struct SyncedInFlightOneshots {
+    inner: IrqSpinLock<Vec<(u64, i16, u64, u64)>>,
+    count: AtomicUsize,
+}
+
+struct SyncedInFlightOneshotsGuard<'a> {
+    guard: IrqSpinGuard<'a, Vec<(u64, i16, u64, u64)>>,
+    count: &'a AtomicUsize,
+}
+
+impl Deref for SyncedInFlightOneshotsGuard<'_> {
+    type Target = Vec<(u64, i16, u64, u64)>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SyncedInFlightOneshotsGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedInFlightOneshotsGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.count.store(self.guard.len(), Ordering::Release);
+    }
+}
+
+impl SyncedInFlightOneshots {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            inner: IrqSpinLock::new(Vec::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> SyncedInFlightOneshotsGuard<'_> {
+        SyncedInFlightOneshotsGuard {
+            guard: self.inner.lock(),
+            count: &self.count,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Kernel `kqueue` instance supporting `kevent` (`#363`), `kevent64` (`#369`) & `kevent_qos` (`#374`).
 pub struct KqueueInstance {
     notes: IrqSpinLock<KnoteTable>,
-    in_flight_oneshots: IrqSpinLock<Vec<(u64, i16, u64, u64)>>,
+    in_flight_oneshots: SyncedInFlightOneshots,
     wl_state_va: AtomicU64,
     owner_pid: AtomicU32,
     note_count: AtomicU32,
@@ -124,7 +186,7 @@ impl KqueueInstance {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             notes: IrqSpinLock::new(KnoteTable::new()),
-            in_flight_oneshots: IrqSpinLock::new(Vec::new()),
+            in_flight_oneshots: SyncedInFlightOneshots::new(),
             wl_state_va: AtomicU64::new(0),
             owner_pid: AtomicU32::new(0),
             note_count: AtomicU32::new(0),
@@ -235,8 +297,21 @@ impl KqueueInstance {
         None
     }
 
+    #[inline]
+    pub fn in_flight_oneshot_count(&self) -> usize {
+        self.in_flight_oneshots.len()
+    }
+
+    #[inline]
+    pub fn has_in_flight_oneshots(&self) -> bool {
+        !self.in_flight_oneshots.is_empty()
+    }
+
     pub fn record_in_flight_oneshots_for_tid(&self, tid: u64, events: &[KeventQosWire]) {
         const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+        if events.is_empty() {
+            return;
+        }
         let mut g = self.in_flight_oneshots.lock();
         for ev in events {
             if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2
@@ -257,6 +332,9 @@ impl KqueueInstance {
     }
 
     pub fn discard_in_flight_oneshot(&self, owner_tid: u64, filter: i16, ident: u64, udata: u64) {
+        if !self.has_in_flight_oneshots() {
+            return;
+        }
         let mut g = self.in_flight_oneshots.lock();
         if let Some(pos) = g
             .iter()
@@ -268,6 +346,9 @@ impl KqueueInstance {
 
     pub fn discard_in_flight_oneshots_for_tid(&self, owner_tid: u64, events: &[KeventQosWire]) {
         const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+        if !self.has_in_flight_oneshots() || events.is_empty() {
+            return;
+        }
         let mut g = self.in_flight_oneshots.lock();
         if g.is_empty() {
             return;
@@ -287,6 +368,9 @@ impl KqueueInstance {
     }
 
     pub fn clear_in_flight_oneshots_for_tid(&self, tid: u64) {
+        if !self.has_in_flight_oneshots() {
+            return;
+        }
         let mut g = self.in_flight_oneshots.lock();
         if !g.is_empty() {
             g.retain(|e| e.0 != tid);
@@ -393,9 +477,11 @@ impl KqueueInstance {
             self.refresh_summary(&mut g);
         }
         drop(g);
-        self.in_flight_oneshots.lock().retain(|&(_, filter, ident, _)| {
-            !(ident == target_ident
-                && matches!(filter, EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_SOCK))
-        });
+        if self.has_in_flight_oneshots() {
+            self.in_flight_oneshots.lock().retain(|&(_, filter, ident, _)| {
+                !(ident == target_ident
+                    && matches!(filter, EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_SOCK))
+            });
+        }
     }
 }

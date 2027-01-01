@@ -165,7 +165,7 @@ pub fn evaluate_sys_ledger(
                 .rlimit_ledger
                 .snapshot_live_task_metrics(&proc.vfs, target_pid)?;
             let (lims, refills) = {
-                let g = proc.vfs.rlimit_ledger.procs.lock();
+                let g = proc.vfs.rlimit_ledger.shard_for(target_pid).read();
                 match g.get(&target_pid) {
                     Some(s) => (s.ledger_limits, s.ledger_refill_ns),
                     None => (
@@ -240,7 +240,7 @@ pub fn evaluate_sys_ledger(
                 .iter()
                 .position(|&(n, _, _)| n == name)
                 .ok_or(Errno::Einval)?;
-            let mut g = proc.vfs.rlimit_ledger.procs.lock();
+            let mut g = proc.vfs.rlimit_ledger.shard_for(target_pid).write();
             let st = g.entry(target_pid).or_default();
             st.ledger_limits[idx] = limit;
             st.ledger_refill_ns[idx] = refill;
@@ -287,20 +287,19 @@ pub fn evaluate_sys_memorystatus_control(
             }
             let max_entries = (buffersize / SIZEOF_MEMORYSTATUS_PRIORITY_ENTRY).min(pids.len());
             let mut out = vec![0u8; max_entries * SIZEOF_MEMORYSTATUS_PRIORITY_ENTRY];
-            {
-                let g = proc.vfs.rlimit_ledger.procs.lock();
-                for (i, &p) in pids.iter().take(max_entries).enumerate() {
-                    let (prio, udata, lim_mb) = g
-                        .get(&p)
+            for (i, &p) in pids.iter().take(max_entries).enumerate() {
+                let (prio, udata, lim_mb) = {
+                    let g = proc.vfs.rlimit_ledger.shard_for(p).read();
+                    g.get(&p)
                         .map(|s| (s.jetsam_priority, s.jetsam_user_data, s.jetsam_memlimit_mb))
-                        .unwrap_or((JETSAM_PRIORITY_DEFAULT, 0, -1));
-                    let off = i * SIZEOF_MEMORYSTATUS_PRIORITY_ENTRY;
-                    out[off..off + 4].copy_from_slice(&(p as i32).to_le_bytes());
-                    out[off + 4..off + 8].copy_from_slice(&prio.to_le_bytes());
-                    out[off + 8..off + 16].copy_from_slice(&udata.to_le_bytes());
-                    out[off + 16..off + 20].copy_from_slice(&lim_mb.to_le_bytes());
-                    out[off + 20..off + 24].copy_from_slice(&1u32.to_le_bytes());
-                }
+                        .unwrap_or((JETSAM_PRIORITY_DEFAULT, 0, -1))
+                };
+                let off = i * SIZEOF_MEMORYSTATUS_PRIORITY_ENTRY;
+                out[off..off + 4].copy_from_slice(&(p as i32).to_le_bytes());
+                out[off + 4..off + 8].copy_from_slice(&prio.to_le_bytes());
+                out[off + 8..off + 16].copy_from_slice(&udata.to_le_bytes());
+                out[off + 16..off + 20].copy_from_slice(&lim_mb.to_le_bytes());
+                out[off + 20..off + 24].copy_from_slice(&1u32.to_le_bytes());
             }
             proc.task
                 .vm
@@ -325,7 +324,7 @@ pub fn evaluate_sys_memorystatus_control(
                 .map_err(Errno::from_kern_return)?;
             let prio = i32::from_le_bytes(raw[0..4].try_into().unwrap());
             let udata = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-            let mut g = proc.vfs.rlimit_ledger.procs.lock();
+            let mut g = proc.vfs.rlimit_ledger.shard_for(target_pid).write();
             let st = g.entry(target_pid).or_default();
             st.jetsam_priority = prio;
             st.jetsam_user_data = udata;
@@ -336,7 +335,7 @@ pub fn evaluate_sys_memorystatus_control(
             if proc.euid.load(Ordering::Acquire) != 0 && target_pid != proc.pid {
                 return Err(Errno::Eperm);
             }
-            let mut g = proc.vfs.rlimit_ledger.procs.lock();
+            let mut g = proc.vfs.rlimit_ledger.shard_for(target_pid).write();
             g.entry(target_pid).or_default().jetsam_memlimit_mb = buffer_va as i32;
             Ok(0)
         }
@@ -346,8 +345,8 @@ pub fn evaluate_sys_memorystatus_control(
                 let lim_mb = proc
                     .vfs
                     .rlimit_ledger
-                    .procs
-                    .lock()
+                    .shard_for(target_pid)
+                    .read()
                     .get(&target_pid)
                     .map(|s| s.jetsam_memlimit_mb)
                     .unwrap_or(-1);

@@ -137,17 +137,22 @@ impl MacOsCliGoPyParitySubsystem {
         };
 
         {
-            let mut st = self.state.write();
             if switch_to_alt {
-                st.altstack_deliveries = st.altstack_deliveries.saturating_add(1);
+                self.altstack_deliveries.fetch_add(1, Ordering::Relaxed);
             }
-            if st.saved_frame_ymm_hi.len() >= 256 {
-                if let Some(&evict_k) = st.saved_frame_ymm_hi.keys().next() {
-                    st.saved_frame_ymm_hi.remove(&evict_k);
+            let key = (interrupted_ctx.cr3_phys, mcontext_va);
+            let mut map = self.ymm_shards[ymm_shard(key.0, key.1)].0.write();
+            let mut evicted = false;
+            if map.len() >= YMM_HI_PER_SHARD_CAP && !map.contains_key(&key) {
+                if let Some(&evict_k) = map.keys().next() {
+                    map.remove(&evict_k);
+                    evicted = true;
                 }
             }
-            st.saved_frame_ymm_hi
-                .insert((interrupted_ctx.cr3_phys, mcontext_va), (pid, interrupted_ctx.ymm_hi));
+            let prev = map.insert(key, (pid, interrupted_ctx.ymm_hi));
+            if prev.is_none() && !evicted {
+                self.active_saved_ymm.fetch_add(1, Ordering::AcqRel);
+            }
         }
 
         Ok(BuiltDarwinSignalFrame {
@@ -188,12 +193,18 @@ impl MacOsCliGoPyParitySubsystem {
         let mctx = DarwinMContext64::decode(mcontext_raw).ok_or(Errno::Efault)?;
         let fxsave = FxsaveArea::from_untrusted_bytes(&mctx.fxsave64);
 
-        let mut st = self.state.write();
-        let ymm_hi = st
-            .saved_frame_ymm_hi
-            .remove(&(cr3_phys, uctx.uc_mcontext))
-            .map(|(_, y)| y)
-            .unwrap_or(AvxYmmHiArea::ZERO);
+        let ymm_hi = if self.active_saved_ymm.load(Ordering::Acquire) == 0 {
+            AvxYmmHiArea::ZERO
+        } else {
+            let key = (cr3_phys, uctx.uc_mcontext);
+            match self.ymm_shards[ymm_shard(key.0, key.1)].0.write().remove(&key) {
+                Some((_, y)) => {
+                    self.active_saved_ymm.fetch_sub(1, Ordering::AcqRel);
+                    y
+                }
+                None => AvxYmmHiArea::ZERO,
+            }
+        };
 
         let eff_user_gs_base = if user_gs_base == 0 && mctx.ss.gs < USER_CANONICAL_LIMIT {
             mctx.ss.gs
@@ -230,7 +241,7 @@ impl MacOsCliGoPyParitySubsystem {
         .sanitized_for_ring3();
 
         let restored_mask = uctx.uc_sigmask & !UNBLOCKABLE_SIG_MASK;
-        st.sigreturns_restored = st.sigreturns_restored.saturating_add(1);
+        self.sigreturns_restored.fetch_add(1, Ordering::Relaxed);
         Ok((restored, restored_mask))
     }
 }

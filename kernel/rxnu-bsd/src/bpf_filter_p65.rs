@@ -14,8 +14,10 @@ impl BpfFilterSubsystem {
         if packet.len() > BPF_MAX_PACKET_LEN {
             return Err(Errno::Emsgsize);
         }
-        let mut slots = self.slots.write();
-        let slot = &mut slots[slot_id];
+        if self.active_open_slots.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Ebadf);
+        }
+        let mut slot = self.slots[slot_id].lock.write();
         if !slot.is_open {
             return Err(Errno::Ebadf);
         }
@@ -42,7 +44,9 @@ impl BpfFilterSubsystem {
 
         if slot.store_buf.len().saturating_add(aligned_len) > buflen {
             if slot.hold_buf.is_empty() && !slot.store_buf.is_empty() && aligned_len <= buflen {
-                core::mem::swap(&mut slot.store_buf, &mut slot.hold_buf);
+                let mut tmp = core::mem::take(&mut slot.store_buf);
+                core::mem::swap(&mut tmp, &mut slot.hold_buf);
+                slot.store_buf = tmp;
             }
             if slot.store_buf.len().saturating_add(aligned_len) > buflen {
                 slot.bs_drop = slot.bs_drop.saturating_add(1);
@@ -70,8 +74,10 @@ impl BpfFilterSubsystem {
         if slot_id >= MAX_BPF_SLOTS {
             return Err(Errno::Enxio);
         }
-        let mut slots = self.slots.write();
-        let slot = &mut slots[slot_id];
+        if self.active_open_slots.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Ebadf);
+        }
+        let mut slot = self.slots[slot_id].lock.write();
         if !slot.is_open {
             return Err(Errno::Ebadf);
         }
@@ -82,7 +88,9 @@ impl BpfFilterSubsystem {
             if slot.store_buf.is_empty() {
                 return Err(Errno::Eagain);
             }
-            core::mem::swap(&mut slot.store_buf, &mut slot.hold_buf);
+            let mut tmp = core::mem::take(&mut slot.store_buf);
+            core::mem::swap(&mut tmp, &mut slot.hold_buf);
+            slot.store_buf = tmp;
         }
         let take = dst.len().min(slot.hold_buf.len());
         dst[..take].copy_from_slice(&slot.hold_buf[..take]);
@@ -98,8 +106,10 @@ impl BpfFilterSubsystem {
         if slot_id >= MAX_BPF_SLOTS {
             return Err(Errno::Enxio);
         }
-        let slots = self.slots.read();
-        let slot = &slots[slot_id];
+        if self.active_open_slots.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Ebadf);
+        }
+        let slot = self.slots[slot_id].lock.read();
         if !slot.is_open {
             return Err(Errno::Ebadf);
         }
@@ -107,11 +117,10 @@ impl BpfFilterSubsystem {
     }
 
     pub fn poll_readiness(&self, slot_id: usize) -> (usize, bool) {
-        if slot_id >= MAX_BPF_SLOTS {
+        if slot_id >= MAX_BPF_SLOTS || self.active_open_slots.load(Ordering::Acquire) == 0 {
             return (0, false);
         }
-        let slots = self.slots.read();
-        let slot = &slots[slot_id];
+        let slot = self.slots[slot_id].lock.read();
         if !slot.is_open {
             return (0, false);
         }

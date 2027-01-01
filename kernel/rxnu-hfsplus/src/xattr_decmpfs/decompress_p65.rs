@@ -14,7 +14,7 @@ impl HfsPlusVolume {
             return Ok(0);
         }
         if self.decmpfs_has_eager.load(AtomicOrdering::Acquire) {
-            if let Some(full) = self.decmpfs_cache.lock().get(cnid) {
+            if let Some(full) = self.decmpfs_cache.get(cnid) {
                 if offset >= (full.len() as u64) {
                     return Ok(0);
                 }
@@ -24,9 +24,7 @@ impl HfsPlusVolume {
                 return Ok(take);
             }
         }
-        if let Some((codec, uncomp_sz, chunks)) =
-            self.decmpfs_rsrc_tables.lock().get(&cnid).cloned()
-        {
+        if let Some((codec, uncomp_sz, chunks)) = self.decmpfs_rsrc_index.get(cnid) {
             if (uncomp_sz as u64) > DECMPFS_PAGE_SOURCE_LAZY_THRESHOLD_BYTES {
                 if offset >= (uncomp_sz as u64) {
                     return Ok(0);
@@ -83,7 +81,7 @@ impl HfsPlusVolume {
         rsrc_fork: &HfsForkData,
     ) -> HfsResult<Arc<[u8]>> {
         if self.decmpfs_has_eager.load(AtomicOrdering::Acquire) {
-            if let Some(hit) = self.decmpfs_cache.lock().get(cnid) {
+            if let Some(hit) = self.decmpfs_cache.get(cnid) {
                 return Ok(hit);
             }
         }

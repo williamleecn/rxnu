@@ -81,15 +81,21 @@ impl MacOsCliGoPyParitySubsystem {
             init_data_writeback: writeback,
         };
 
-        let mut st = self.state.write();
-        st.pthread_layouts.insert(
-            pid,
-            ProcessPthreadLayout {
-                cfg,
-                next_stack_cursor: DEFAULT_PTHREAD_STACK_ADDR_HINT_X86_64.saturating_add(0x0400_0000),
-            },
-        );
-        st.pthread_registrations = st.pthread_registrations.saturating_add(1);
+        let mut st = self.pid_shards[pid_shard(pid)].0.write();
+        if st
+            .pthread_layouts
+            .insert(
+                pid,
+                ProcessPthreadLayout {
+                    cfg,
+                    next_stack_cursor: DEFAULT_PTHREAD_STACK_ADDR_HINT_X86_64.saturating_add(0x0400_0000),
+                },
+            )
+            .is_none()
+        {
+            self.active_pthread_layouts.fetch_add(1, Ordering::AcqRel);
+        }
+        self.pthread_registrations.fetch_add(1, Ordering::Relaxed);
         Ok(cfg)
     }
 
@@ -112,8 +118,11 @@ impl MacOsCliGoPyParitySubsystem {
         if pid == 0 || func_rip == 0 || kport_name == 0 {
             return Err(Errno::Einval);
         }
+        if self.active_pthread_layouts.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Einval);
+        }
 
-        let mut st = self.state.write();
+        let mut st = self.pid_shards[pid_shard(pid)].0.write();
         let layout = st.pthread_layouts.get_mut(&pid).ok_or(Errno::Einval)?;
         let cfg = layout.cfg;
 
@@ -181,31 +190,31 @@ impl MacOsCliGoPyParitySubsystem {
             return Err(Errno::Einval);
         }
         let key = (pid, kq_id, ident);
-        let mut st = self.state.write();
+        let mut st = self.pid_shards[pid_shard(pid)].0.write();
 
         if (flags & EV_DELETE_DARWIN) != 0 {
             st.evfilt_user_knotes.remove(&key).ok_or(Errno::Enoent)?;
+            self.active_evfilt_user_knotes.fetch_sub(1, Ordering::AcqRel);
         } else if (flags & EV_ADD_DARWIN) != 0 {
-            let kn = st.evfilt_user_knotes.entry(key).or_insert(EvfiltUserKnote {
-                ident,
-                flags: flags & !EV_RECEIPT_DARWIN,
-                stored_fflags: 0,
-                udata,
-                enabled: (flags & EV_DISABLE_DARWIN) == 0,
-                triggered: false,
+            let kn = st.evfilt_user_knotes.entry(key).or_insert_with(|| {
+                self.active_evfilt_user_knotes.fetch_add(1, Ordering::AcqRel);
+                EvfiltUserKnote {
+                    ident,
+                    flags: flags & !EV_RECEIPT_DARWIN,
+                    stored_fflags: 0,
+                    udata,
+                    enabled: (flags & EV_DISABLE_DARWIN) == 0,
+                    triggered: false,
+                }
             });
             kn.flags = (kn.flags & (EV_CLEAR_DARWIN | EV_ONESHOT_DARWIN | EV_DISPATCH_DARWIN))
                 | (flags & (EV_CLEAR_DARWIN | EV_ONESHOT_DARWIN | EV_DISPATCH_DARWIN));
             kn.udata = udata;
             kn.stored_fflags = apply_evfilt_user_fflags(kn.stored_fflags, fflags);
-            if (flags & EV_DISABLE_DARWIN) != 0 {
-                kn.enabled = false;
-            } else {
-                kn.enabled = true;
-            }
+            kn.enabled = (flags & EV_DISABLE_DARWIN) == 0;
             if (fflags & NOTE_TRIGGER) != 0 {
                 kn.triggered = true;
-                st.evfilt_user_triggers = st.evfilt_user_triggers.saturating_add(1);
+                self.evfilt_user_triggers.fetch_add(1, Ordering::Relaxed);
             }
         } else {
             let kn = st.evfilt_user_knotes.get_mut(&key).ok_or(Errno::Enoent)?;
@@ -220,7 +229,7 @@ impl MacOsCliGoPyParitySubsystem {
             }
             if (fflags & NOTE_TRIGGER) != 0 {
                 kn.triggered = true;
-                st.evfilt_user_triggers = st.evfilt_user_triggers.saturating_add(1);
+                self.evfilt_user_triggers.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -246,10 +255,10 @@ impl MacOsCliGoPyParitySubsystem {
         kq_id: u64,
         max_events: usize,
     ) -> Vec<EvfiltUserEvent> {
-        if max_events == 0 {
+        if max_events == 0 || self.active_evfilt_user_knotes.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        let mut st = self.state.write();
+        let mut st = self.pid_shards[pid_shard(pid)].0.write();
         let mut out = Vec::new();
         let mut to_remove = Vec::new();
 
@@ -282,8 +291,16 @@ impl MacOsCliGoPyParitySubsystem {
                 to_remove.push(key);
             }
         }
-        for k in to_remove {
-            st.evfilt_user_knotes.remove(&k);
+        if !to_remove.is_empty() {
+            let mut removed = 0usize;
+            for k in to_remove {
+                if st.evfilt_user_knotes.remove(&k).is_some() {
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                self.active_evfilt_user_knotes.fetch_sub(removed, Ordering::AcqRel);
+            }
         }
         out
     }
@@ -291,18 +308,109 @@ impl MacOsCliGoPyParitySubsystem {
     // ── 4. Per-FD `F_SETNOSIGPIPE` / `F_GETNOSIGPIPE` & Lifecycle Reaping ───
 
     pub fn set_fd_nosigpipe(&self, pid: u32, fd: i32, enabled: bool) {
-        if pid != 0 && fd >= 0 {
-            self.state.write().fd_nosigpipe.insert((pid, fd), enabled);
+        if pid == 0 || fd < 0 {
+            return;
+        }
+        if !enabled && self.active_nosigpipe_fds.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut st = self.pid_shards[pid_shard(pid)].0.write();
+        if enabled {
+            if st.fd_nosigpipe.insert((pid, fd), true).is_none() {
+                self.active_nosigpipe_fds.fetch_add(1, Ordering::AcqRel);
+            }
+        } else if st.fd_nosigpipe.remove(&(pid, fd)).is_some() {
+            self.active_nosigpipe_fds.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
+    #[inline]
     pub fn get_fd_nosigpipe(&self, pid: u32, fd: i32) -> i32 {
-        i32::from(self.state.read().fd_nosigpipe.get(&(pid, fd)).copied().unwrap_or(false))
+        if pid == 0 || fd < 0 || self.active_nosigpipe_fds.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        i32::from(
+            self.pid_shards[pid_shard(pid)]
+                .0
+                .read()
+                .fd_nosigpipe
+                .get(&(pid, fd))
+                .copied()
+                .unwrap_or(false),
+        )
     }
 
+    #[inline]
     pub fn clear_fd_nosigpipe(&self, pid: u32, fd: i32) {
-        if pid != 0 && fd >= 0 {
-            self.state.write().fd_nosigpipe.remove(&(pid, fd));
+        if pid == 0 || fd < 0 || self.active_nosigpipe_fds.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if self.pid_shards[pid_shard(pid)]
+            .0
+            .write()
+            .fd_nosigpipe
+            .remove(&(pid, fd))
+            .is_some()
+        {
+            self.active_nosigpipe_fds.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn reap_process_state(&self, pid: u32, include_nosigpipe: bool) {
+        let has_pid_state = self.active_altstacks.load(Ordering::Acquire) != 0
+            || self.active_thread_pending_sigs.load(Ordering::Acquire) != 0
+            || self.active_pthread_layouts.load(Ordering::Acquire) != 0
+            || self.active_evfilt_user_knotes.load(Ordering::Acquire) != 0
+            || (include_nosigpipe && self.active_nosigpipe_fds.load(Ordering::Acquire) != 0);
+
+        if has_pid_state {
+            let mut st = self.pid_shards[pid_shard(pid)].0.write();
+            let a_before = st.altstacks.len();
+            st.altstacks.retain(|&(p, _), _| p != pid);
+            let a_removed = a_before - st.altstacks.len();
+            if a_removed > 0 {
+                self.active_altstacks.fetch_sub(a_removed, Ordering::AcqRel);
+            }
+            let t_before = st.thread_pending_sigs.len();
+            st.thread_pending_sigs.retain(|&(p, _), _| p != pid);
+            let t_removed = t_before - st.thread_pending_sigs.len();
+            if t_removed > 0 {
+                self.active_thread_pending_sigs.fetch_sub(t_removed, Ordering::AcqRel);
+                THREAD_PENDING_SIGS_ACTIVE.fetch_sub(t_removed, Ordering::AcqRel);
+            }
+            if st.pthread_layouts.remove(&pid).is_some() {
+                self.active_pthread_layouts.fetch_sub(1, Ordering::AcqRel);
+            }
+            let k_before = st.evfilt_user_knotes.len();
+            st.evfilt_user_knotes.retain(|&(p, _, _), _| p != pid);
+            let k_removed = k_before - st.evfilt_user_knotes.len();
+            if k_removed > 0 {
+                self.active_evfilt_user_knotes.fetch_sub(k_removed, Ordering::AcqRel);
+            }
+            if include_nosigpipe {
+                let f_before = st.fd_nosigpipe.len();
+                st.fd_nosigpipe.retain(|&(p, _), _| p != pid);
+                let f_removed = f_before - st.fd_nosigpipe.len();
+                if f_removed > 0 {
+                    self.active_nosigpipe_fds.fetch_sub(f_removed, Ordering::AcqRel);
+                }
+            }
+        }
+
+        if self.active_saved_ymm.load(Ordering::Acquire) != 0 {
+            let mut y_removed = 0usize;
+            for shard in &self.ymm_shards {
+                let mut map = shard.0.write();
+                if map.is_empty() {
+                    continue;
+                }
+                let before = map.len();
+                map.retain(|_, &mut (p, _)| p != pid);
+                y_removed += before - map.len();
+            }
+            if y_removed > 0 {
+                self.active_saved_ymm.fetch_sub(y_removed, Ordering::AcqRel);
+            }
         }
     }
 
@@ -310,47 +418,66 @@ impl MacOsCliGoPyParitySubsystem {
         if pid == 0 {
             return;
         }
-        let mut st = self.state.write();
-        st.altstacks.retain(|&(p, _), _| p != pid);
-        st.thread_pending_sigs.retain(|&(p, _), _| p != pid);
-        st.pthread_layouts.remove(&pid);
-        st.evfilt_user_knotes.retain(|&(p, _, _), _| p != pid);
-        st.saved_frame_ymm_hi.retain(|_, &mut (p, _)| p != pid);
+        self.reap_process_state(pid, false);
     }
 
     pub fn on_thread_exit(&self, pid: u32, tid: u64) {
-        let mut st = self.state.write();
-        st.altstacks.remove(&(pid, tid));
-        st.thread_pending_sigs.remove(&(pid, tid));
+        if self.active_altstacks.load(Ordering::Acquire) == 0
+            && self.active_thread_pending_sigs.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        let mut st = self.pid_shards[pid_shard(pid)].0.write();
+        if st.altstacks.remove(&(pid, tid)).is_some() {
+            self.active_altstacks.fetch_sub(1, Ordering::AcqRel);
+        }
+        if st.thread_pending_sigs.remove(&(pid, tid)).is_some() {
+            self.active_thread_pending_sigs.fetch_sub(1, Ordering::AcqRel);
+            THREAD_PENDING_SIGS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     pub fn on_process_exit(&self, pid: u32) {
         if pid == 0 {
             return;
         }
-        let mut st = self.state.write();
-        st.altstacks.retain(|&(p, _), _| p != pid);
-        st.thread_pending_sigs.retain(|&(p, _), _| p != pid);
-        st.pthread_layouts.remove(&pid);
-        st.evfilt_user_knotes.retain(|&(p, _, _), _| p != pid);
-        st.fd_nosigpipe.retain(|&(p, _), _| p != pid);
-        st.saved_frame_ymm_hi.retain(|_, &mut (p, _)| p != pid);
+        self.reap_process_state(pid, true);
     }
 
     pub fn format_summary(&self) -> String {
-        let st = self.state.read();
         format!(
             "active_altstacks={} altstack_deliveries={} sigreturns_restored={} pthread_registrations={} evfilt_user_knotes={} evfilt_user_triggers={}",
-            st.altstacks.len(),
-            st.altstack_deliveries,
-            st.sigreturns_restored,
-            st.pthread_registrations,
-            st.evfilt_user_knotes.len(),
-            st.evfilt_user_triggers,
+            self.active_altstacks.load(Ordering::Acquire),
+            self.altstack_deliveries.load(Ordering::Relaxed),
+            self.sigreturns_restored.load(Ordering::Relaxed),
+            self.pthread_registrations.load(Ordering::Relaxed),
+            self.active_evfilt_user_knotes.load(Ordering::Acquire),
+            self.evfilt_user_triggers.load(Ordering::Relaxed),
         )
     }
 
     pub fn reset_for_test(&self) {
-        *self.state.write() = MacOsCliGoPyState::new();
+        let mut t_removed = 0usize;
+        for shard in &self.pid_shards {
+            let mut st = shard.0.write();
+            t_removed += st.thread_pending_sigs.len();
+            *st = PidParityState::new();
+        }
+        for shard in &self.ymm_shards {
+            shard.0.write().clear();
+        }
+        if t_removed > 0 {
+            THREAD_PENDING_SIGS_ACTIVE.fetch_sub(t_removed, Ordering::AcqRel);
+        }
+        self.active_altstacks.store(0, Ordering::Release);
+        self.active_thread_pending_sigs.store(0, Ordering::Release);
+        self.active_pthread_layouts.store(0, Ordering::Release);
+        self.active_evfilt_user_knotes.store(0, Ordering::Release);
+        self.active_nosigpipe_fds.store(0, Ordering::Release);
+        self.active_saved_ymm.store(0, Ordering::Release);
+        self.altstack_deliveries.store(0, Ordering::Relaxed);
+        self.sigreturns_restored.store(0, Ordering::Relaxed);
+        self.pthread_registrations.store(0, Ordering::Relaxed);
+        self.evfilt_user_triggers.store(0, Ordering::Relaxed);
     }
 }

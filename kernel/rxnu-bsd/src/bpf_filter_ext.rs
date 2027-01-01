@@ -28,11 +28,11 @@ impl BpfFilterSubsystem {
             BIOCGBLEN_CMD => {
                 let ptr = Self::require_uptr(arg_va)?;
                 let buflen = {
-                    let slots = self.slots.read();
-                    if !slots[slot_id].is_open {
+                    let slot = self.slots[slot_id].lock.read();
+                    if !slot.is_open {
                         return Err(Errno::Ebadf);
                     }
-                    slots[slot_id].buflen
+                    slot.buflen
                 };
                 Self::write_user(proc, ptr, &buflen.to_le_bytes())?;
                 Ok(0)
@@ -41,8 +41,7 @@ impl BpfFilterSubsystem {
                 let ptr = Self::require_uptr(arg_va)?;
                 let applied = Self::read_user_u32(proc, ptr)?.clamp(BPF_MIN_BUFLEN, BPF_MAX_BUFLEN);
                 {
-                    let mut slots = self.slots.write();
-                    let slot = &mut slots[slot_id];
+                    let mut slot = self.slots[slot_id].lock.write();
                     if !slot.is_open {
                         return Err(Errno::Ebadf);
                     }
@@ -71,8 +70,7 @@ impl BpfFilterSubsystem {
                 Ok(0)
             }
             BIOCPROMISC_CMD => {
-                let mut slots = self.slots.write();
-                let slot = &mut slots[slot_id];
+                let mut slot = self.slots[slot_id].lock.write();
                 if !slot.is_open {
                     return Err(Errno::Ebadf);
                 }
@@ -85,11 +83,11 @@ impl BpfFilterSubsystem {
             BIOCGDLT_CMD => {
                 let ptr = Self::require_uptr(arg_va)?;
                 let dlt = {
-                    let slots = self.slots.read();
-                    if !slots[slot_id].is_open {
+                    let slot = self.slots[slot_id].lock.read();
+                    if !slot.is_open {
                         return Err(Errno::Ebadf);
                     }
-                    slots[slot_id].dlt
+                    slot.dlt
                 };
                 Self::write_user(proc, ptr, &dlt.to_le_bytes())?;
                 Ok(0)
@@ -98,8 +96,7 @@ impl BpfFilterSubsystem {
                 let ptr = Self::require_uptr(arg_va)?;
                 let mut ifreq = [0u8; BPF_IFREQ_WIRE_LEN];
                 {
-                    let slots = self.slots.read();
-                    let slot = &slots[slot_id];
+                    let slot = self.slots[slot_id].lock.read();
                     if !slot.is_open {
                         return Err(Errno::Ebadf);
                     }
@@ -140,16 +137,27 @@ impl BpfFilterSubsystem {
     }
 
     pub fn on_process_exit(&self, pid: u32) {
-        let mut slots = self.slots.write();
-        for slot in slots.iter_mut() {
-            if slot.is_open && slot.owner_pid == pid {
-                slot.reset(false, 0);
+        if self.active_open_slots.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        for shard in &self.slots {
+            let matches_pid = {
+                let slot = shard.lock.read();
+                slot.is_open && slot.owner_pid == pid
+            };
+            if matches_pid {
+                let mut slot = shard.lock.write();
+                if slot.is_open && slot.owner_pid == pid {
+                    slot.reset(false, 0);
+                    self.active_open_slots.fetch_sub(1, Ordering::Release);
+                }
             }
         }
     }
 
+    #[inline]
     pub fn open_slots_count(&self) -> usize {
-        self.slots.read().iter().filter(|s| s.is_open).count()
+        self.active_open_slots.load(Ordering::Acquire)
     }
 
     #[inline]

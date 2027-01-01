@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use rio_kit::{IoRegistry, RegistryEntry, ServiceInstance, TaskCredentials, UserClient};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -28,14 +28,14 @@ pub use crate::hid_keymap::*;
 use crate::wire::IoGBounds;
 
 pub(crate) struct HidCore {
-    self_entry: IrqSpinLock<Weak<RegistryEntry>>,
+    self_entry: IrqRwLock<Weak<RegistryEntry>>,
     next_client_id: AtomicU64,
     state: IrqSpinLock<HidState>,
 }
 
 impl HidCore {
     fn service_entry(&self) -> Option<Arc<RegistryEntry>> {
-        self.self_entry.lock().upgrade()
+        self.self_entry.read().upgrade()
     }
 }
 
@@ -48,7 +48,7 @@ impl IoHidSystemService {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             core: Arc::new(HidCore {
-                self_entry: IrqSpinLock::new(Weak::new()),
+                self_entry: IrqRwLock::new(Weak::new()),
                 next_client_id: AtomicU64::new(1),
                 state: IrqSpinLock::new(HidState::new()),
             }),
@@ -56,7 +56,7 @@ impl IoHidSystemService {
     }
 
     pub fn bind_entry(&self, entry: &Arc<RegistryEntry>) {
-        *self.core.self_entry.lock() = Arc::downgrade(entry);
+        *self.core.self_entry.write() = Arc::downgrade(entry);
     }
 
     pub fn service_entry(&self) -> Option<Arc<RegistryEntry>> {

@@ -82,8 +82,8 @@ impl BsdProcess {
         self.task.set_suppress_remote_dyld_walk(matches!(
             base_comm, "logd" | "logd_helper" | "diagnosticd" | "spindump" | "ReportCrash"
         ));
-        *self.cthread_tls_base.lock() = 0;
-        *self.pthread_reg.lock() = PthreadRegistration::default();
+        self.cthread_tls_base.set(0);
+        *self.pthread_reg.write() = PthreadRegistration::default();
         self.wqthread_rip_cached.store(0, Ordering::Release);
         self.nonmain_sigmask_epoch.store(0, Ordering::Release);
         self.psynch.reset_for_exec();
