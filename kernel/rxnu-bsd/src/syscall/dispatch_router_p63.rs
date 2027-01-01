@@ -127,6 +127,9 @@ impl XnuSyscallRouter {
         ) {
             return SyscallAction::ReturnBsdError(e.code());
         }
+        if let Err(e) = crate::syscall::spawn::spawn_wait_exec_p65::evaluate_exec_security_islands(proc, &exec_path) {
+            return SyscallAction::ReturnBsdError(e.code());
+        }
         match proc.execve_replace_image(&exec_path, &argv_refs, &envp_refs) {
             Ok(launch) => {
                 let _ = set_active_syscall_user_gs_base(0);
@@ -197,6 +200,7 @@ impl XnuSyscallRouter {
                 proc.euid.load(Ordering::Acquire),
                 &exec_path,
             )?;
+            crate::syscall::spawn::spawn_wait_exec_p65::evaluate_exec_security_islands(proc, &exec_path)?;
             let _ = proc.vfs.stat_path_ex(&exec_path, true)?;
             crate::macos_cli_clang_git::apply_darwin24_posix_spawn_to_child(
                 proc,

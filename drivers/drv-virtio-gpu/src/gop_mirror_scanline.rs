@@ -88,6 +88,8 @@ pub(super) fn diff_or_copy_scanlines(
         let mut mask = 0u32;
         let mut t_min = [u16::MAX; DIRTY_TILES_PER_ROW];
         let mut t_max = [0u16; DIRTY_TILES_PER_ROW];
+        let mut cached_page_idx = usize::MAX;
+        let mut cached_dst_page: Option<&IoMem> = None;
         for w_idx in 0..words_per_row {
             let (s_off, d_off) = (src_row_off + w_idx * 8, dst_row_off + w_idx * 8);
             if s_off + 8 > gop_vram.len() {
@@ -104,13 +106,22 @@ pub(super) fn diff_or_copy_scanlines(
             };
             let cur = transform_gop_u64_to_bgrx(raw, format);
             r_hash = fnv1a64_mix_u64(r_hash, cur);
-            let dst_page = page_ios.get(d_off / PAGE_SIZE).ok_or(KernReturn::Failure)?;
+            let page_idx = d_off / PAGE_SIZE;
+            let page_off = d_off % PAGE_SIZE;
+            let dst_page = if page_idx == cached_page_idx {
+                cached_dst_page.ok_or(KernReturn::Failure)?
+            } else {
+                let p = page_ios.get(page_idx).ok_or(KernReturn::Failure)?;
+                cached_page_idx = page_idx;
+                cached_dst_page = Some(p);
+                p
+            };
             let prev = dst_page
-                .read_u64(d_off % PAGE_SIZE)
+                .read_u64(page_off)
                 .map_err(|_| KernReturn::Failure)?;
             if force_write || cur != prev {
                 dst_page
-                    .write_u64(d_off % PAGE_SIZE, cur)
+                    .write_u64(page_off, cur)
                     .map_err(|_| KernReturn::Failure)?;
                 let px0 = (w_idx * 2).min((u16::MAX - 1) as usize) as u16;
                 let px1 = px0 + 1;

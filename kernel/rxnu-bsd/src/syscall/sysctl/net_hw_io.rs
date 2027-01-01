@@ -20,8 +20,36 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
     match (mib[0], mib[1]) {
         (2, 2) => Ok((super::hw_vm_introspect_p66::encode_vm_loadavg(), false)),
         (2, 5) => Ok((super::hw_vm_introspect_p66::encode_vm_swapusage(), false)),
-        (2, 10) => Ok((65536u32.to_le_bytes().to_vec(), true)),
+        (2, 10) => {
+            let free_pages = (crate::rlimit_ledger::available_physical_memory_bytes()
+                / (rxnu_hal::mm::PAGE_SIZE as u64))
+                .min(u32::MAX as u64) as u32;
+            Ok((free_pages.to_le_bytes().to_vec(), true))
+        }
         (2, 11) => Ok((0u32.to_le_bytes().to_vec(), true)),
+        (2, 12) => {
+            let active = (rxnu_hal::mm::allocated_frame_count() as u64).min(u32::MAX as u64) as u32;
+            Ok((active.to_le_bytes().to_vec(), true))
+        }
+        (2, 13) => {
+            let inactive = ((rxnu_hal::mm::allocated_frame_count() / 4) as u64).min(u32::MAX as u64) as u32;
+            Ok((inactive.to_le_bytes().to_vec(), true))
+        }
+        (2, 14) => Ok((0u32.to_le_bytes().to_vec(), true)),
+        (2, 15) => {
+            let wired = ((rxnu_hal::mm::allocated_frame_count() / 2) as u64).min(u32::MAX as u64) as u32;
+            Ok((wired.to_le_bytes().to_vec(), true))
+        }
+        (2, 16) => Ok((4i32.to_le_bytes().to_vec(), true)),
+        (2, 17) => {
+            let purgeable = proc
+                .vfs
+                .phase25
+                .mach_vm_purgable
+                .live_purgeable_pages()
+                .min(u32::MAX as u64) as u32;
+            Ok((purgeable.to_le_bytes().to_vec(), true))
+        }
         (3, 1) => Ok((proc.vfs.format_df_table(), false)),
         (4, 2) => {
             let proto = mib.get(2).copied().unwrap_or(0);
@@ -179,6 +207,10 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
         }
         (6, 134) => Ok((100_000_000u64.to_le_bytes().to_vec(), true)),
         (6, 135) => Ok(((16u64 * 1024 * 1024).to_le_bytes().to_vec(), true)),
+        (6, 136) => Ok((1i32.to_le_bytes().to_vec(), true)),
+        (6, 137) => Ok((1i32.to_le_bytes().to_vec(), true)),
+        (6, 138) => Ok((262144u64.to_le_bytes().to_vec(), true)),
+        (6, 139) => Ok((b"Performance\0".to_vec(), false)),
         (9, 1) if mib == [9, 1, 1, 8] => Ok((
             i32::from(crate::amfi::is_amfi_allow_any_signature())
                 .to_le_bytes()
@@ -265,7 +297,8 @@ pub(in crate::syscall) fn write_sysctl_output(
             vm.write_user_bytes(oldp, &ext)
                 .map_err(Errno::from_kern_return)?;
             if oldlenp != 0 {
-                vm.write_user_bytes(oldlenp, &4u64.to_le_bytes())
+                let out_len: u64 = if proc.task.is_native_ipc() { 4 } else { 8 };
+                vm.write_user_bytes(oldlenp, &out_len.to_le_bytes())
                     .map_err(Errno::from_kern_return)?;
             }
             return Ok(0);

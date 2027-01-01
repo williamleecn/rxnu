@@ -33,6 +33,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
         None
     };
     let sys_t0 = monotonic_ns();
+    crate::commpage::update_global_commpage_approx_time(sys_t0);
     let act = preempt_syscall_bridge_inner(frame);
     let active_pid = ap_preempt::current_cpu_active_pid();
     if active_pid != 0 { proc_rusage::record_proc_sys_slice(active_pid, monotonic_ns().saturating_sub(sys_t0)); }

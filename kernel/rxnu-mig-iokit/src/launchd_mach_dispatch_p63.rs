@@ -37,7 +37,6 @@ impl IokitMigServer {
             MIG_HOST_KERNEL_VERSION => self.srv_201_host_kernel_version(req_hdr),
             MIG_HOST_PAGE_SIZE => self.srv_202_host_page_size(req_hdr),
             MIG_HOST_GET_CLOCK_SERVICE
-            | MIG_HOST_GET_CLOCK_CONTROL
             | MIG_HOST_GET_IO_MAIN
             | MIG_HOST_PROCESSOR_SET_PRIV
             | MIG_PROCESSOR_SET_DEFAULT => caller

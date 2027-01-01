@@ -56,33 +56,38 @@ fn visit_cached_page_range<F>(
     if span_pages == 0 {
         return;
     }
-    let g = GLOBAL_FILE_PAGE_CACHE.read();
-    if span_pages == 1 {
-        let key = (cid, start_off, (rem_valid as usize).min(PAGE_SIZE) as u16);
-        let slot = if use_hw {
-            g.lookup_hw_slot_ro(&key)
-        } else {
-            g.lookup_sim_slot_ro(&key)
-        };
-        if let Some(s) = slot {
-            on_hit(0, 0, s);
+    if span_pages <= 64 {
+        // Hot path (#PF clusters and small mmap prefaults): lock only 1 shard per page.
+        for idx in 0..span_pages {
+            let rel = (idx as u64) * (PAGE_SIZE as u64);
+            let Some(off) = start_off.checked_add(rel) else {
+                break;
+            };
+            let expected_valid = ((rem_valid - rel) as usize).min(PAGE_SIZE) as u16;
+            let key = (cid, off, expected_valid);
+            let slot = if use_hw {
+                GLOBAL_FILE_PAGE_CACHE.lookup_hw_slot_ro(&key)
+            } else {
+                GLOBAL_FILE_PAGE_CACHE.lookup_sim_slot_ro(&key)
+            };
+            if let Some(s) = slot {
+                on_hit(idx, rel, s);
+            }
         }
         return;
     }
     let Some(end_off) = start_off.checked_add(((span_pages - 1) as u64) * (PAGE_SIZE as u64)) else {
         return;
     };
-    for (&(_, k_off, k_valid), ent) in g
-        .entries
-        .range((cid, start_off, 0)..=(cid, end_off, PAGE_SIZE as u16))
-    {
+    // Large eager mmap spans: visit one shard at a time without locking all 64 shards together.
+    GLOBAL_FILE_PAGE_CACHE.visit_range_per_shard(cid, start_off, end_off, |&(_, k_off, k_valid), ent| {
         let rel = k_off - start_off;
         if (rel & 0xFFF) != 0 || rel >= rem_valid {
-            continue;
+            return;
         }
         let expected_valid = ((rem_valid - rel) as usize).min(PAGE_SIZE) as u16;
         if k_valid != expected_valid {
-            continue;
+            return;
         }
         let idx = (rel / (PAGE_SIZE as u64)) as usize;
         if idx < span_pages {
@@ -90,7 +95,7 @@ fn visit_cached_page_range<F>(
                 on_hit(idx, rel, s);
             }
         }
-    }
+    });
 }
 
 /// Pre-warms up to `max_pages` 4 KiB pages starting at `start_offset` of `source` into
@@ -200,7 +205,7 @@ fn fetch_or_populate_hw_slot_inner(
     let key = (cid, file_page_offset, valid_bytes as u16);
     if cid != 0 {
         if !pin {
-            if let Some(s) = GLOBAL_FILE_PAGE_CACHE.read().lookup_hw_slot_ro(&key) {
+            if let Some(s) = GLOBAL_FILE_PAGE_CACHE.lookup_hw_slot_ro(&key) {
                 return Ok(s);
             }
         } else if let Some(s) = GLOBAL_FILE_PAGE_CACHE.write().lookup_hw_slot(&key, true) {
@@ -234,10 +239,8 @@ pub(crate) fn fetch_or_populate_sim_page_cache(
     let cid = source.cache_id();
     let key = (cid, file_page_offset, valid_bytes as u16);
     if cid != 0 {
-        if let Some(ent) = GLOBAL_FILE_PAGE_CACHE.read().entries.get(&key) {
-            if let Some(ref b) = ent.sim_bytes {
-                return Ok(Arc::clone(b));
-            }
+        if let Some(b) = GLOBAL_FILE_PAGE_CACHE.lookup_sim_bytes(&key) {
+            return Ok(b);
         }
     }
     let mut page_buf = [0u8; PAGE_SIZE];
@@ -257,7 +260,7 @@ fn fetch_or_populate_sim_slot_inner(
     let key = (cid, file_page_offset, valid_bytes as u16);
     if cid != 0 {
         if !pin {
-            if let Some(s) = GLOBAL_FILE_PAGE_CACHE.read().lookup_sim_slot_ro(&key) {
+            if let Some(s) = GLOBAL_FILE_PAGE_CACHE.lookup_sim_slot_ro(&key) {
                 return Ok(s);
             }
         } else if let Some(s) = GLOBAL_FILE_PAGE_CACHE.write().lookup_sim_slot(&key, true) {

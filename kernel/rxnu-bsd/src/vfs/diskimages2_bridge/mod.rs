@@ -287,6 +287,8 @@ pub fn connect_diskimages2_device(
 }
 
 mod probe_eject;
+pub mod udif_dmg;
+pub use udif_dmg::{maybe_unwrap_udif_block_device, UdifDmgBlockDevice, UdifDmgImage};
 pub use probe_eject::{
     close_diskimages2_device, probe_diskimages2_partitions, try_eject_diskimages2_unit,
 };

@@ -43,7 +43,7 @@ userland policy inside `kernel/`.
   (`00:1e.0..00:1e.7` -> `Bus 1..=8`, `bus-pcie` ECAM `Bus 0..=15`).
 - **Zero-Bloat `0-ctl` Slim Kernel**: Produces a self-contained `KERNEL.ELF` with `0` embedded
   `*ctl.macho` helper binaries, demand-paged `FilePageSource` VFS/shared-region execution,
-  `< 400` lines per Rust source file and `scripts/*.py` module workspace-wide,
+  `< 400` lines per Rust source file and `scripts/*.py` module workspace-wide (5-tier `L1..L5` lock hierarchy, 64-shard page cache, per-CPU SLUB/32-frame magazines, APFS `LZFSE`/`AES-XTS`/UDIF `.dmg`),
   and externalized `tests/*.rs` suites (`0` inline `#[test]` blocks).
 
 ### Repository Layout
@@ -107,7 +107,7 @@ RUSTFLAGS="-D warnings" cargo test --workspace --tests \
 - [`docs/MACOS_26_7_3_TAHOE_STANDALONE_GUI_ARCHITECTURE.md`](docs/MACOS_26_7_3_TAHOE_STANDALONE_GUI_ARCHITECTURE.md) — Standalone 56-stage Tahoe Aqua
   desktop pipeline, dual-head scanout parity, and 138-CLI verification architecture.
 - [`docs/ARCHITECTURE_AND_ROADMAP.md`](docs/ARCHITECTURE_AND_ROADMAP.md) — Core Framekernel TCB
-  boundaries, memory model, and subsystem design.
+  boundaries, 5-tier `L1..L5` lock hierarchy, memory model, and Darwin 25 ABI design.
 - [`docs/RXNU_LONG_TERM_ROADMAP.md`](docs/RXNU_LONG_TERM_ROADMAP.md) — Detailed multi-phase
   engineering specifications and subsystem roadmaps.
 - [`docs/CHANGELOG.md`](docs/CHANGELOG.md) — Archived milestone and major-release progression

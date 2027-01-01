@@ -135,6 +135,7 @@ impl XnuSyscallRouter {
                             .connect_v6(sid, sa6)
                             .map_err(map_net_err)?;
                         pump_hw_network_io();
+                        super::net_tcp_conn_info::note_live_net_telemetry(proc, sid, 64, true);
                         return Ok(0);
                     }
                     if addr_len < SockAddrIn::SIZE {
@@ -147,6 +148,7 @@ impl XnuSyscallRouter {
                         .connect(sid, sa)
                         .map_err(map_net_err)?;
                     pump_hw_network_io();
+                    super::net_tcp_conn_info::note_live_net_telemetry(proc, sid, 64, true);
                     let (_, wr_ready) = proc.vfs.net_stack.poll_readiness(sid);
                     if sa.ip[0] != 127 && !wr_ready {
                         if is_nb {
@@ -217,6 +219,9 @@ impl XnuSyscallRouter {
                             .net_stack
                             .sendto_v6(sid, &kbuf, dst6_opt)
                             .map_err(map_net_err)?;
+                        if sent > 0 {
+                            super::net_tcp_conn_info::note_live_net_telemetry(proc, sid, sent, false);
+                        }
                         pump_hw_network_io();
                         return Ok(sent as i64);
                     }
@@ -258,6 +263,9 @@ impl XnuSyscallRouter {
                         .net_stack
                         .sendto(sid, &kbuf, dst_opt)
                         .map_err(map_net_err)?;
+                    if sent > 0 {
+                        super::net_tcp_conn_info::note_live_net_telemetry(proc, sid, sent, false);
+                    }
                     pump_hw_network_io();
                     Ok(sent as i64)
                 }

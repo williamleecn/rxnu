@@ -110,6 +110,7 @@ pub unsafe fn enable_cpu_simd_and_fpu() {
     let (max_leaf, _, _, _) = raw_cpuid(0, 0);
     let (_eax, _ebx, ecx, edx) = raw_cpuid(1, 0);
     let has_pat = (edx & (1 << 16)) != 0;
+    let has_pcid = (ecx & (1 << 17)) != 0;
     let has_xsave = (ecx & (1 << 26)) != 0;
     let has_avx = (ecx & (1 << 28)) != 0;
     let has_smep = max_leaf >= 7 && (raw_cpuid(7, 0).1 & (1 << 7)) != 0;
@@ -131,6 +132,7 @@ pub unsafe fn enable_cpu_simd_and_fpu() {
         const PAT_VALUE: u64 = 0x0007_0401_0007_0406;
         wrmsr(IA32_PAT_MSR, PAT_VALUE);
     }
+    crate::arch::latch_cpu_security_caps(has_pat, has_smep, has_pcid);
 
     if has_xsave {
         let xcr0: u32 = if has_avx { 0x7 } else { 0x3 };

@@ -20,11 +20,18 @@ pub(crate) fn handle_sys_getsockopt(
         let nosig = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
             .get_fd_nosigpipe(proc.pid, fd);
         let payload: Vec<u8> = match (level, optname) {
+            (0xFFFF, 0x1007) => 0i32.to_le_bytes().to_vec(),
             (0xFFFF, 0x1008) => proc.vfs.vsock.socket_type(vid)?.to_le_bytes().to_vec(),
             (0xFFFF, 0x1020) => (rd_avail as i32).to_le_bytes().to_vec(),
             (0xFFFF, 0x1022) => (nosig as i32).to_le_bytes().to_vec(),
             (0xFFFF, 0x1001 | 0x1002) => 65536i32.to_le_bytes().to_vec(),
-            (0xFFFF, 0x1083) => vec![0u8; 8],
+            (0xFFFF, 0x1003 | 0x1004) => 1i32.to_le_bytes().to_vec(),
+            (0xFFFF, 0x0080 | 0x1083) => vec![0u8; 8],
+            (0xFFFF, 0x1005 | 0x1006) => vec![0u8; 16],
+            (0xFFFF, 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0200 | 0x1080..=0x11FF) => {
+                0i32.to_le_bytes().to_vec()
+            }
+            (0, 7..=64) => 0i32.to_le_bytes().to_vec(),
             (0, 1..=6) => {
                 let peer_pid = proc.vfs.vsock.connected_peer_pid(vid)?;
                 let (p_uid, p_gid) = proc

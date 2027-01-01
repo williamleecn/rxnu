@@ -113,6 +113,7 @@ impl XnuSyscallRouter {
                 };
 
                 crate::sandbox::check_posix_spawn_allowed(proc, &exec_path)?;
+                spawn_wait_exec_p65::evaluate_exec_security_islands(proc, &exec_path)?;
                 let child_pid = proc.vfs.alloc_child_pid();
                 let cur_euid = proc.euid.load(Ordering::Acquire);
                 let child = if is_iso_cr3 {
@@ -222,4 +223,4 @@ impl XnuSyscallRouter {
 }
 
 #[path = "spawn_wait_exec_p65.rs"]
-mod spawn_wait_exec_p65;
+pub(super) mod spawn_wait_exec_p65;

@@ -242,11 +242,19 @@ pub fn build_commpage64_bytes(
 
 /// Updates the global `Commpage` preemption epoch (`+0x280`) via direct-mapped physical memory
 /// so every Ring 3 process across all `UserPmap` `CR3`s observes hardware preemption ticks live!
+pub fn update_global_commpage_approx_time(now_ns: u64) {
+    let _ = KERNEL_PMAP.write_u64_checked(
+        COMM_PAGE64_BASE_ADDR + (COMM_PAGE_APPROX_TIME_OFFSET as u64),
+        now_ns,
+    );
+}
+
 pub fn update_global_commpage_preempt_ticks(ticks: u64) {
     let _ = KERNEL_PMAP.write_u64_checked(
         COMM_PAGE64_BASE_ADDR + (COMM_PAGE_PREEMPT_TICKS_OFFSET as u64),
         ticks,
     );
+    update_global_commpage_approx_time(rxnu_hal::time::monotonic_ns());
 }
 
 /// Updates `_COMM_PAGE_ATM_DIAGNOSTIC_CONFIG` (`+0x048`) live across all Ring 3 processes.

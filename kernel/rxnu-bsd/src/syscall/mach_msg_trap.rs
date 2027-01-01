@@ -78,21 +78,11 @@ impl XnuSyscallRouter {
             MACH_TRAP_MACH_MSG | MACH_TRAP_MACH_MSG_OVERWRITE | MACH_TRAP_MACH_MSG2 => {
                 let is_native_ipc = proc.task.is_native_ipc();
                 let (msg_va, options, send_size, rcv_limit, rcv_port) = if num == MACH_TRAP_MACH_MSG2 {
-                    if proc.vfs.syscall_reject.validate_mach_msg2_options(frame.arg1_rsi).is_err() {
-                        return KernReturn::InvalidArgument.code() as i64;
+                    if let Err(e) = proc.vfs.syscall_reject.validate_mach_msg2_options(frame.arg1_rsi) {
+                        return -(e.code() as i64);
                     }
-                    // XNU `mach_msg2_trap` (osfmk/ipc/mach_msg.c):
-                    // rdi=data, rsi=option64, rdx=msgh_bits|send_size<<32, r10=remote|local<<32,
-                    // r8=voucher|id<<32, r9=desc_cnt|rcv_name<<32, [rsp+8]=rcv_size|prio<<32.
-                    const MACH64_MSG_VECTOR: u64 = 0x1_0000_0000;
                     if is_native_ipc {
-                        if (frame.arg1_rsi & MACH64_MSG_VECTOR) != 0 {
-                            return 0x0100_002Fi64; // vector mode falls back to #31/#32
-                        }
-                        let ssz = (frame.arg2_rdx >> 32) as usize;
-                        let rname = PortName((frame.arg5_r9 >> 32) as u32);
-                        let rsz = (proc.task.vm.lock().read_user_u64(frame.user_rsp.wrapping_add(8)).unwrap_or(0) & 0xFFFF_FFFF) as usize;
-                        (frame.arg0_rdi, frame.arg1_rsi, ssz, rsz, rname)
+                        return 0x0100_002Fi64; // triggers libsystem_kernel fallback to #31/#32
                     } else {
                         let packed_hi = (frame.arg3_r10 >> 32) as usize;
                         let (ssz, rsz) = if packed_hi != 0 {

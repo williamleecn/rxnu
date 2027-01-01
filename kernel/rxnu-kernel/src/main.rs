@@ -249,7 +249,16 @@ pub(crate) fn kernel_register_pci_driver(
 
 fn kernel_main(ctx: &HalContext) -> ! {
     let bi = ctx.boot_info();
+    rxnu_hal::boot_proto::latch_boot_handoff_telemetry(bi, None);
     kprintln!("\n[rxnu-kernel] Entered 100% #![forbid(unsafe_code)] High-Half Kernel (v9.1.0 M51)!");
+    kprintln!(
+        "[rxnu-kernel] Handoff: kaslr_slide=0x{:x}, edid_128={}, cpu_caps=(pat_wc={}, smep={}, pcid={})",
+        rxnu_hal::boot_proto::boot_kaslr_slide_bytes(),
+        rxnu_hal::boot_proto::boot_handoff_edid_128().is_some(),
+        rxnu_hal::arch::cpu_has_pat_wc(),
+        rxnu_hal::arch::cpu_has_smep(),
+        rxnu_hal::arch::cpu_has_pcid(),
+    );
     kprintln!(
         "[rxnu-kernel] BootSource={:?}, KernelVirt=0x{:x}, UsableRAM={} MiB, Initrd={} bytes",
         bi.source,

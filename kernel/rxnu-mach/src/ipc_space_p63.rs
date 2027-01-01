@@ -28,8 +28,19 @@ impl IpcSpace {
         self.task_pid
     }
 
+    #[inline]
+    pub(crate) fn remove_kuid_slot_if_matches(&mut self, kuid: u64, idx: usize) {
+        if self.kuid_to_slot.get(&kuid) == Some(&idx) {
+            self.kuid_to_slot.remove(&kuid);
+        }
+    }
+
     pub(crate) fn alloc_slot(&mut self, entry: PortEntry) -> PortName {
-        let index_kuid = if entry.is_port_set { None } else { Some(entry.port.kuid()) };
+        let index_kuid = if entry.is_coalescible_port_slot() {
+            Some(entry.port.kuid())
+        } else {
+            None
+        };
         let (idx, gen) = if let Some(idx) = self.free_slots.pop() {
             let slot = &mut self.slots[idx];
             slot.generation = (slot.generation.wrapping_add(1)) & 0x3F;
@@ -48,7 +59,17 @@ impl IpcSpace {
             (idx, gen)
         };
         if let Some(kuid) = index_kuid {
-            self.kuid_to_slot.insert(kuid, idx);
+            let keep_existing = self.kuid_to_slot.get(&kuid).is_some_and(|&cur_idx| {
+                cur_idx != idx
+                    && self
+                        .slots
+                        .get(cur_idx)
+                        .and_then(|sl| sl.entry.as_ref())
+                        .is_some_and(|e| e.is_coalescible_port_slot() && e.port.kuid() == kuid)
+            });
+            if !keep_existing {
+                self.kuid_to_slot.insert(kuid, idx);
+            }
         }
         PortName::from_slot_and_gen(idx, gen)
     }
@@ -67,7 +88,7 @@ impl IpcSpace {
         if let Some(&idx) = self.kuid_to_slot.get(&kuid) {
             if let Some(slot) = self.slots.get_mut(idx) {
                 if let Some(ref mut e) = slot.entry {
-                    if !e.is_port_set && e.port.kuid() == kuid {
+                    if e.is_coalescible_port_slot() && e.port.kuid() == kuid {
                         if e.send_urefs == 0 {
                             port.inc_senders();
                         }
@@ -82,7 +103,7 @@ impl IpcSpace {
         // Fallback scan for slots inserted directly outside `alloc_slot`; backfill index.
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(ref mut e) = slot.entry {
-                if !e.is_port_set && e.port.kuid() == kuid {
+                if e.is_coalescible_port_slot() && e.port.kuid() == kuid {
                     if e.send_urefs == 0 {
                         port.inc_senders();
                     }
@@ -209,7 +230,7 @@ impl IpcSpace {
             slot.entry = None;
             self.free_slots.push(idx);
             if let Some(kuid) = dead_kuid {
-                self.kuid_to_slot.remove(&kuid);
+                self.remove_kuid_slot_if_matches(kuid, idx);
             }
         }
         res
@@ -316,7 +337,7 @@ impl IpcSpace {
             slot.entry = None;
             self.free_slots.push(idx);
             if let Some(kuid) = dead_kuid {
-                self.kuid_to_slot.remove(&kuid);
+                self.remove_kuid_slot_if_matches(kuid, idx);
             }
             if !self.mk_timer_ports.is_empty() {
                 self.mk_timer_ports.retain(|&p| p != name);
@@ -359,7 +380,7 @@ impl IpcSpace {
             slot.entry = None;
             self.free_slots.push(idx);
             if let Some(kuid) = dead_kuid {
-                self.kuid_to_slot.remove(&kuid);
+                self.remove_kuid_slot_if_matches(kuid, idx);
             }
             if !self.mk_timer_ports.is_empty() {
                 self.mk_timer_ports.retain(|&p| p != name);

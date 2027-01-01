@@ -145,9 +145,10 @@ impl XnuSyscallRouter {
                     return Ok(0);
                 }
                 proc.vfs.shared_region_telemetry.record_check();
-                if proc.shared_region.lock().mapped_start_address.is_some() {
+                let local_sr = proc.shared_region.lock().clone();
+                if local_sr.mapped_start_address.is_some() {
                     let mut vm = proc.task.vm.lock();
-                    proc.shared_region.lock().check_np(&mut vm, frame.arg0_rdi)?;
+                    local_sr.check_np(&mut vm, frame.arg0_rdi)?;
                     return Ok(0);
                 }
                 let use_global_apfs_sr = proc.vfs.mounted_apfs_root().is_some();
@@ -160,91 +161,130 @@ impl XnuSyscallRouter {
                 if global_sr.mapped_start_address.is_none() {
                     return Err(Errno::Einval);
                 }
-                let mut vm = proc.task.vm.lock();
-                if let Some(ref bundle) = global_sr.bundle {
-                    crate::shared_region::attach_lazy_shared_region_bundle(&mut vm, bundle)?;
-                } else if vm.is_isolated_cr3() {
-                    let sr_pages = proc.vfs.shared_region_vm.lock().export_physical_mappings();
-                    vm.mirror_shared_phys_mappings(&sr_pages)
-                        .map_err(Errno::from_kern_return)?;
+                let sr_pages_opt = if global_sr.bundle.is_none() {
+                    Some(proc.vfs.shared_region_vm.lock().export_physical_mappings())
+                } else {
+                    None
+                };
+                {
+                    let mut vm = proc.task.vm.lock();
+                    if let Some(ref bundle) = global_sr.bundle {
+                        crate::shared_region::attach_lazy_shared_region_bundle(&mut vm, bundle)?;
+                    } else if vm.is_isolated_cr3() {
+                        if let Some(ref sr_pages) = sr_pages_opt {
+                            vm.mirror_shared_phys_mappings(sr_pages)
+                                .map_err(Errno::from_kern_return)?;
+                        }
+                    }
+                    global_sr.check_np(&mut vm, frame.arg0_rdi)?;
                 }
-                global_sr.check_np(&mut vm, frame.arg0_rdi)?;
-                global_sr.disallow_map_with_linking =
-                    proc.shared_region.lock().disallow_map_with_linking;
-                *proc.shared_region.lock() = global_sr;
+                let mut dst = proc.shared_region.lock();
+                global_sr.disallow_map_with_linking = dst.disallow_map_with_linking;
+                *dst = global_sr;
                 Ok(0)
             }
 
             SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP => {
-                // Snapshot FdTable and drop proc.fds.lock() immediately to break
-                // fds -> vm -> shared_region_state -> shared_region lock nesting.
+                // Flattened lock hierarchy: never hold shared_region* locks while locking
+                // proc.task.vm.lock() (or vice versa).
                 let fds = proc.fds.lock().clone_for_fork();
-                let mut caller_vm = proc.task.vm.lock();
                 let use_global_apfs_sr = proc.vfs.mounted_apfs_root().is_some();
                 if use_global_apfs_sr {
                     let existing = proc.vfs.shared_region_state.lock().clone();
                     if let Some(ref bundle) = existing.bundle {
-                        crate::shared_region::attach_lazy_shared_region_bundle(
-                            &mut caller_vm,
-                            bundle,
-                        )?;
+                        {
+                            let mut caller_vm = proc.task.vm.lock();
+                            crate::shared_region::attach_lazy_shared_region_bundle(
+                                &mut caller_vm,
+                                bundle,
+                            )?;
+                        }
                         *proc.shared_region.lock() = existing;
                         return Ok(0);
                     }
-                    let bundle = crate::shared_region::SharedRegionState::build_lazy_bundle(
-                        &mut caller_vm,
-                        &fds,
-                        frame.arg0_rdi as u32,
-                        frame.arg1_rsi,
-                        frame.arg2_rdx as u32,
-                        frame.arg3_r10,
-                        Some(&proc.vfs.shared_region_telemetry),
-                    )?;
-                    let installed_sr = {
+                    let bundle = {
+                        let mut caller_vm = proc.task.vm.lock();
+                        crate::shared_region::SharedRegionState::build_lazy_bundle(
+                            &mut caller_vm,
+                            &fds,
+                            frame.arg0_rdi as u32,
+                            frame.arg1_rsi,
+                            frame.arg2_rdx as u32,
+                            frame.arg3_r10,
+                            Some(&proc.vfs.shared_region_telemetry),
+                        )?
+                    };
+                    let (winner_bundle, installed_sr) = {
                         let mut sr_state = proc.vfs.shared_region_state.lock();
                         if let Some(ref winner) = sr_state.bundle {
-                            crate::shared_region::attach_lazy_shared_region_bundle(
-                                &mut caller_vm,
-                                winner,
-                            )?;
+                            (Some(Arc::clone(winner)), sr_state.clone())
                         } else {
-                            sr_state.install_bundle_into(&mut caller_vm, bundle)?;
+                            sr_state.mapped_start_address = Some(bundle.lowest_mapped);
+                            sr_state.slide_bytes = bundle.primary_slide;
+                            sr_state.cache_uuid = bundle.cache_uuid;
+                            sr_state.has_validated_header = bundle.has_header;
+                            sr_state.segment_count = bundle.segments.len() as u32;
+                            sr_state.bundle = Some(Arc::clone(&bundle));
+                            (None, sr_state.clone())
                         }
-                        sr_state.clone()
                     };
+                    let attach_target = winner_bundle.unwrap_or(bundle);
+                    {
+                        let mut caller_vm = proc.task.vm.lock();
+                        crate::shared_region::attach_lazy_shared_region_bundle(
+                            &mut caller_vm,
+                            &attach_target,
+                        )?;
+                    }
                     *proc.shared_region.lock() = installed_sr;
                 } else if is_native || proc.vfs.mounted_hfsplus_root().is_some() {
-                    proc.shared_region.lock().map_and_slide_2_np_direct(
-                        &mut caller_vm,
-                        &fds,
-                        frame.arg0_rdi as u32,
-                        frame.arg1_rsi,
-                        frame.arg2_rdx as u32,
-                        frame.arg3_r10,
-                        Some(&proc.vfs.shared_region_telemetry),
-                    )?;
-                } else {
-                    let bundle = crate::shared_region::SharedRegionState::build_lazy_bundle(
-                        &mut caller_vm,
-                        &fds,
-                        frame.arg0_rdi as u32,
-                        frame.arg1_rsi,
-                        frame.arg2_rdx as u32,
-                        frame.arg3_r10,
-                        Some(&proc.vfs.shared_region_telemetry),
-                    )?;
-                    let mut sr_vm = proc.vfs.shared_region_vm.lock();
-                    let mut sr_state = proc.vfs.shared_region_state.lock();
-                    if sr_state.mapped_start_address.is_none() {
-                        sr_state.install_bundle_into(&mut sr_vm, Arc::clone(&bundle))?;
+                    let mut local_sr = proc.shared_region.lock().clone();
+                    {
+                        let mut caller_vm = proc.task.vm.lock();
+                        local_sr.map_and_slide_2_np_direct(
+                            &mut caller_vm,
+                            &fds,
+                            frame.arg0_rdi as u32,
+                            frame.arg1_rsi,
+                            frame.arg2_rdx as u32,
+                            frame.arg3_r10,
+                            Some(&proc.vfs.shared_region_telemetry),
+                        )?;
                     }
-                    if let Some(ref active_bundle) = sr_state.bundle {
+                    *proc.shared_region.lock() = local_sr;
+                } else {
+                    let bundle = {
+                        let mut caller_vm = proc.task.vm.lock();
+                        crate::shared_region::SharedRegionState::build_lazy_bundle(
+                            &mut caller_vm,
+                            &fds,
+                            frame.arg0_rdi as u32,
+                            frame.arg1_rsi,
+                            frame.arg2_rdx as u32,
+                            frame.arg3_r10,
+                            Some(&proc.vfs.shared_region_telemetry),
+                        )?
+                    };
+                    let need_install = proc.vfs.shared_region_state.lock().mapped_start_address.is_none();
+                    if need_install {
+                        let mut sr_vm = proc.vfs.shared_region_vm.lock();
+                        let mut tmp_sr = crate::shared_region::SharedRegionState::default();
+                        tmp_sr.install_bundle_into(&mut sr_vm, Arc::clone(&bundle))?;
+                        drop(sr_vm);
+                        let mut sr_state = proc.vfs.shared_region_state.lock();
+                        if sr_state.mapped_start_address.is_none() {
+                            *sr_state = tmp_sr;
+                        }
+                    }
+                    let active_sr = proc.vfs.shared_region_state.lock().clone();
+                    if let Some(ref active_bundle) = active_sr.bundle {
+                        let mut caller_vm = proc.task.vm.lock();
                         crate::shared_region::attach_lazy_shared_region_bundle(
                             &mut caller_vm,
                             active_bundle,
                         )?;
                     }
-                    *proc.shared_region.lock() = sr_state.clone();
+                    *proc.shared_region.lock() = active_sr;
                 }
                 Ok(0)
             }
@@ -261,3 +301,52 @@ impl XnuSyscallRouter {
         }
     }
 }
+
+/// Evaluates live `launch_constraints_v31` and `trustcache_execpol` security islands on
+/// `execve` / `posix_spawn`. Records live lookup telemetry on every exec and returns
+/// `Err(Errno::Eperm)` only when an explicit installed LaunchConstraint denies the process
+/// or a signed binary has had `CS_VALID` explicitly cleared.
+pub(crate) fn evaluate_exec_security_islands(
+    proc: &BsdProcess,
+    exec_path: &str,
+) -> BsdResult<()> {
+    let (cdhash, cs_flags) = {
+        let sig = proc.code_sig.lock();
+        (sig.cdhash, sig.status_flags)
+    };
+    let lc = &proc.vfs.phase32.launch_constraints_v31;
+    let req_mask = lc.installed_rule(proc.pid);
+    if req_mask != 0 {
+        let mut actual = 0u32;
+        if proc.ppid == 1 {
+            actual |= crate::launch_constraints_v31_consts::LC_REQ_PARENT_LAUNCHD;
+        }
+        if (cs_flags & crate::codesign_consts::CS_PLATFORM_BINARY) != 0
+            || exec_path.starts_with("/System/")
+            || exec_path.starts_with("/usr/")
+            || exec_path.starts_with("/bin/")
+            || exec_path.starts_with("/sbin/")
+        {
+            actual |= crate::launch_constraints_v31_consts::LC_REQ_SELF_PLATFORM;
+        }
+        if (cs_flags & (crate::codesign_consts::CS_VALID | crate::codesign_consts::CS_SIGNED)) != 0 {
+            actual |= crate::launch_constraints_v31_consts::LC_REQ_RESP_SIGNED;
+        }
+        lc.evaluate_launch_lineage_raw(
+            proc.pid,
+            proc.ppid,
+            proc.ppid.max(1),
+            req_mask,
+            actual,
+        )?;
+    }
+    if cdhash != [0u8; crate::trustcache_execpol_consts::CDHASH_LEN] {
+        let tc = &proc.vfs.phase30.trustcache_execpol;
+        let _ = tc.lookup_cdhash_binary_search_raw(&cdhash);
+        if (cs_flags & crate::trustcache_execpol_consts::CS_VALID_DARWIN) == 0 {
+            return Err(Errno::Eperm);
+        }
+    }
+    Ok(())
+}
+

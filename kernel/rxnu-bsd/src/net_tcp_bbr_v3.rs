@@ -306,6 +306,32 @@ impl NetTcpBbrV3Subsystem {
         }
     }
 
+    /// Records live BSD socket handshake/delivery telemetry into `BBRv3` without failing
+    /// data-path I/O (ignores `Enomem` when the 32-slot flow table is saturated).
+    pub fn record_live_flow_delivery(
+        &self,
+        caller_pid: u32,
+        sid: u32,
+        rtt_us: u32,
+        delivered_bytes: usize,
+        app_limited: bool,
+    ) {
+        let flow_id = if sid == 0 { 1 } else { sid };
+        let eff_rtt = rtt_us.max(200);
+        let bytes = (delivered_bytes as u64).max(64);
+        let delivered_bps = bytes
+            .saturating_mul(8_000_000)
+            .checked_div(u64::from(eff_rtt))
+            .unwrap_or(1_000_000)
+            .max(1_000);
+        let flags = if app_limited {
+            BBR_SAMPLE_FLAG_APP_LIMITED
+        } else {
+            0
+        };
+        let _ = self.ingest_sample(caller_pid, flow_id, eff_rtt, 0, 0, flags, delivered_bps);
+    }
+
     /// Evaluates a `BBR_IOC_QUERY_PACING` (`TcpBbrPacingQueryWire`, `40` bytes) query in-place:
     /// looks up `req.flow_id` (`Err(Errno::Enoent)` if missing) and populates `[4..40]`.
     pub fn query_pacing_wire(&self, req: &mut TcpBbrPacingQueryWire) -> BsdResult<()> {

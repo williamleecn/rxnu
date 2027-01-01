@@ -29,8 +29,6 @@
 6. **同工具链原生 `.rkext` ELF 动态驱动模块（借鉴 Theseus）**
    - 绑定固定 `rustc` 工具链与 `rio-kit` 接口 AST 指纹（`ABI_FINGERPRINT`），支持编译期静态内置与运行期动态加载 `ET_REL` ELF64 `.rkext` 模块，经白名单符号重定位与 `W^X` 页权限收紧后直接传递 Rust `Arc<dyn Trait>`，零 FFI 胶水开销。
 
----
-
 ## 2. 仓库目录拓扑与安全域边界
 
 ```text
@@ -58,8 +56,6 @@ rxnu/
 └── drivers/                    # [M2+] 全部 #![forbid(unsafe_code)] 的内置及动态 .rkext 驱动
 ```
 
----
-
 ## 3. `x86_64` 全局虚拟内存布局规范
 
 | 虚拟地址范围 | 容量 | 映射属性 | 说明 |
@@ -70,8 +66,6 @@ rxnu/
 | `0xffff_8000_0000_0000` .. `0xffff_807f_ffff_ffff` | 512 GiB | Kernel `RW- NX` (`PHYS_DIRECT_MAP_BASE`) | 物理内存高半核线性直映窗口（含 MMIO 受控映射） |
 | `0xffff_ff7f_8000_0000` .. `0xffff_ff7f_ffff_ffff` | 2 GiB | Kernel `R-X` / `R--` (`RKEXT_LOAD_BASE`) | `.rkext` 动态 ELF 模块重定位映射窗口（兼容 32 位 PC 相对偏移） |
 | `0xffff_ff80_0000_0000` .. `0xffff_ffff_ffff_efff` | 512 GiB | Kernel `R-X` / `RW- NX` (`KERNEL_VM_BASE`) | 对齐 XNU `VM_MIN_KERNEL_ADDRESS`，承载 `rxnu` 内核 ELF 段与内核堆 |
-
----
 
 ## 4. 五阶段里程碑路线图（M1 – M5）
 
@@ -94,3 +88,20 @@ rxnu/
 
 ### 阶段 M5：`launchd` 完整用户态生态、原生 Rust APFS 与真机硬件扩展
 - **目标**：完善 `kqueue` / `kevent_qos` / Mach Voucher 支撑 `libdispatch` 与 PID 1 `launchd`，实现纯 Rust APFS 卷驱动、XHCI USB 及图形帧缓冲/加速驱动，适配物理 `x86_64` PC / Intel Mac 硬件。
+## 5. 五层严格锁层级（`L1..L5`）、SMP 可扩展性与 Darwin 25 ABI 对齐
+
+为消除多核 Q35（4–8 核）上的锁序反转与全局缓存行抖动，RXNU 严格执行无环五层锁层级（`L1 -> L5` 单向获取，禁止逆序）：
+
+| 层级 | 锁域 | 核心机制与性能不变量 |
+| :--- | :--- | :--- |
+| **L1** | **进程与子系统协调** | 扁平化 `shared_region` -> `TaskVmSpace` 锁序；单锁 `KqProbeSnapshot` + `KnoteTable` 增量就绪集合；`launch_constraints_v31` 与 `trustcache_execpol` 读多写少策略守卫 |
+| **L2** | **地址空间与文件页缓存** | 进程级 `TaskVmSpace`；**64 分片 `IrqRwLock` `GLOBAL_FILE_PAGE_CACHE`**，支持单分片 `#PF`/`mmap` 并发读查找 |
+| **L3** | **调度器与同步原语** | `GLOBAL_PREEMPT_SCHED` 内置 **`O(log N)` `tid_to_idx` 索引**（带回退校验）；非 AP 抢占等待循环 `200 us` 上限；每 PID 实时 CPU 记账（`user_ns`/`sys_ns`/`nvcsw`/`nivcsw`） |
+| **L4** | **内核 PMAP 与 TLB Shootdown** | 在发起跨核 TLB shootdown 前提前释放 `KERNEL_PMAP_LOCK`；**公平 FIFO ticket `TLB_SHOOTDOWN_SEND_LOCK`**；`VirtIO-GPU`、`AHCI`、`VirtIO-Net`、`NVMe` MMIO 轮询循环内主动响应 shootdown |
+| **L5** | **内存分配与硬件边界** | **每核 12 级 SLUB（`<= 32 KiB`）**与 **32 帧 4 KiB 页弹匣**（无锁页清零）；`IA32_PAT` Write-Combining 帧缓冲与 `CR4.SMEP` 执行隔离 |
+
+### 存储、安全与 Darwin 25（`xnu-12377.121.6`）ABI 能力
+
+- **存储与文件系统**：无锁 Data 卷 APFS `decmpfs`（`Zlib` / `LZVN` / `LZFSE` Types `1..12`）、`AES-128/256-XTS`、原生 Apple UDIF `.dmg`（`koly` + `mish`）虚拟块读取器，以及动态 HFS+ `EROFS` 只读强约束。
+- **安全与代码签名**：加固版 `AMFI` trustcache、`Arc` 共享 `MachOCodeSignature`、实时 `launch_constraints_v31` 与 `trustcache_execpol` 执行策略。
+- **网络、IPC 与 CommPage**：`BBRv3` + `FQ-CoDel`、完整 Darwin 25 `SocketOptsExt` + `ENOPROTOOPT`、实时 `PROC_PID_RUSAGE`、原生 **`mach_msg2_trap (-47)`** 标量直解与 voucher 传播、原子 `SYS_PSYNCH_RW_DOWNGRADE`、CommPage **`+0x02C` / `+0x048` / `+0x088`**，以及 `MIG 408` / `3405` / `3421`。

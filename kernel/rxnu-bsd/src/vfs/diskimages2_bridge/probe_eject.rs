@@ -207,6 +207,19 @@ pub fn probe_diskimages2_partitions(
         };
         (Arc::clone(&u.whole_iomedia), Arc::clone(&u.blk_dev), u.block_size, u.read_only)
     };
+    let (blk_dev, unwrapped_udif) = super::udif_dmg::maybe_unwrap_udif_block_device(blk_dev);
+    let read_only = if unwrapped_udif {
+        let virt_bytes = blk_dev.total_sectors().saturating_mul(SECTOR_SIZE as u64);
+        whole_iomedia.set_property("Size", OsValue::u64(virt_bytes));
+        whole_iomedia.set_property("Writable", OsValue::Bool(false));
+        if let Some(u) = ACTIVE_DI2_UNITS.lock().get_mut(&unit) {
+            u.blk_dev = Arc::clone(&blk_dev);
+            u.read_only = true;
+        }
+        true
+    } else {
+        read_only
+    };
 
     let mut scheme_info: Option<(&'static str, &'static str, Vec<ProbedPart>)> = None;
 

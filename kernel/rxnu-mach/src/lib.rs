@@ -359,6 +359,13 @@ impl PortEntry {
         }
     }
 
+    /// Returns true if this slot represents a coalescible Receive or Send right
+    /// (never a port set or a standalone `SEND_ONCE`-only right per XNU `ipc_right_copyout`).
+    #[inline]
+    pub(crate) const fn is_coalescible_port_slot(&self) -> bool {
+        !self.is_port_set && (self.has_receive || self.send_urefs > 0 || self.send_once_urefs == 0)
+    }
+
     #[inline]
     pub(crate) fn is_vacant(&self) -> bool {
         self.send_urefs == 0

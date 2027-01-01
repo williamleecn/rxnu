@@ -4,10 +4,9 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
-use rxnu_hal::arch::current_cpu_slot;
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::VtdDomain;
-use rxnu_hal::smp_tlb::{any_tlb_shootdown_pending, service_local_tlb_shootdown_if_pending};
+use rxnu_hal::smp_tlb::service_local_tlb_shootdown_poll;
 use rxnu_hal::sync::Revocable;
 use rxnu_mach::KernReturn;
 use rxnu_storage::StorageError;
@@ -100,12 +99,16 @@ impl NvmeIoQueue {
         } else if num_pages == 2 {
             Ok((prp1, self.data_dev_addrs[1], 1))
         } else {
+            let mut prp_buf = [0u8; (NVME_MAX_SG_PAGES - 1) * 8];
             for idx in 1..num_pages {
-                let page_addr = self.data_dev_addrs[idx];
-                self.prp_list_io
-                    .write_u64((idx - 1) * 8, page_addr)
-                    .map_err(|_| StorageError::IoError)?;
+                let off = (idx - 1) * 8;
+                prp_buf[off..off + 8]
+                    .copy_from_slice(&self.data_dev_addrs[idx].to_le_bytes());
             }
+            let prp_bytes = (num_pages - 1) * 8;
+            self.prp_list_io
+                .write_bytes(0, &prp_buf[..prp_bytes])
+                .map_err(|_| StorageError::IoError)?;
             Ok((prp1, self.prp_list_dev_addr, 2))
         }
     }
@@ -175,8 +178,8 @@ impl NvmeIoQueue {
                 }
                 return Ok(());
             }
-            if (poll_iter & 63) == 63 && any_tlb_shootdown_pending() {
-                let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
+            if (poll_iter & 63) == 0 {
+                let _ = service_local_tlb_shootdown_poll();
             }
             if (poll_iter & 1023) == 1023 {
                 let now_ns = rxnu_hal::time::monotonic_ns();
@@ -229,7 +232,7 @@ impl NvmeAdminState {
         }
 
         let cq_off = (self.admin_cq_head as usize) * 16;
-        for _ in 0..2_000_000u32 {
+        for poll_iter in 0..2_000_000u32 {
             let status_cid = self
                 .acq_io
                 .read_u32(cq_off + 12)
@@ -254,6 +257,9 @@ impl NvmeAdminState {
                     return Err(KernReturn::Failure);
                 }
                 return Ok(cqe_dw0);
+            }
+            if (poll_iter & 63) == 0 {
+                let _ = service_local_tlb_shootdown_poll();
             }
             core::hint::spin_loop();
         }

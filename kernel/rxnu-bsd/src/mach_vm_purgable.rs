@@ -52,6 +52,8 @@ pub struct MachVmPurgableSubsystem {
     purgable_calls: AtomicU64,
     purge_all_ops: AtomicU64,
     purged_pages_total: AtomicU64,
+    purgeable_pages_live: AtomicU64,
+    volatile_pages_live: AtomicU64,
     vm_mig_ops: AtomicU64,
 }
 
@@ -69,6 +71,8 @@ impl MachVmPurgableSubsystem {
             purgable_calls: AtomicU64::new(0),
             purge_all_ops: AtomicU64::new(0),
             purged_pages_total: AtomicU64::new(0),
+            purgeable_pages_live: AtomicU64::new(0),
+            volatile_pages_live: AtomicU64::new(0),
             vm_mig_ops: AtomicU64::new(0),
         }
     }
@@ -83,6 +87,44 @@ impl MachVmPurgableSubsystem {
     #[inline]
     pub fn record_vm_mig_op(&self) {
         self.vm_mig_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn live_purgeable_pages(&self) -> u64 {
+        self.purgeable_pages_live.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn live_volatile_pages(&self) -> u64 {
+        self.volatile_pages_live.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn atomic_sat_sub(a: &AtomicU64, delta: u64) {
+        let mut cur = a.load(Ordering::Relaxed);
+        while let Err(actual) = a.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(delta),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = actual;
+        }
+    }
+
+    fn adjust_live_page_gauges(&self, old_entry: Option<PurgableRegionEntry>, new_entry: Option<PurgableRegionEntry>) {
+        if let Some(old) = old_entry {
+            Self::atomic_sat_sub(&self.purgeable_pages_live, old.pages);
+            if old.base_state() == VM_PURGABLE_VOLATILE {
+                Self::atomic_sat_sub(&self.volatile_pages_live, old.pages);
+            }
+        }
+        if let Some(cur) = new_entry {
+            self.purgeable_pages_live.fetch_add(cur.pages, Ordering::Relaxed);
+            if cur.base_state() == VM_PURGABLE_VOLATILE {
+                self.volatile_pages_live.fetch_add(cur.pages, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Queries the stored full `vm_purgable_t` state for `(pid, address)` without incrementing
@@ -173,13 +215,12 @@ impl MachVmPurgableSubsystem {
                     target_base
                 };
 
-                table.insert(
-                    (pid, page_va),
-                    PurgableRegionEntry {
-                        state: new_state,
-                        pages,
-                    },
-                );
+                let next_entry = PurgableRegionEntry {
+                    state: new_state,
+                    pages,
+                };
+                let prev_entry = table.insert((pid, page_va), next_entry);
+                self.adjust_live_page_gauges(prev_entry, Some(next_entry));
                 drop(table);
 
                 self.purgable_calls.fetch_add(1, Ordering::Relaxed);

@@ -293,7 +293,9 @@ impl MachVmPurgableSubsystem {
             .map(|(&k, _)| k)
             .collect();
         for key in keys {
-            table.remove(&key);
+            if let Some(old) = table.remove(&key) {
+                self.adjust_live_page_gauges(Some(old), None);
+            }
         }
     }
 
@@ -305,7 +307,9 @@ impl MachVmPurgableSubsystem {
             .map(|(&k, _)| k)
             .collect();
         for key in keys {
-            table.remove(&key);
+            if let Some(old) = table.remove(&key) {
+                self.adjust_live_page_gauges(Some(old), None);
+            }
         }
     }
 

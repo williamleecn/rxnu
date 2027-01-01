@@ -172,6 +172,7 @@ impl KnoteTable {
                 }
             }
         }
+        out.sort_unstable();
         out
     }
 }

@@ -112,6 +112,7 @@ impl IpcSpace {
         if entry.is_vacant() {
             slot.entry = None;
             self.free_slots.push(idx);
+            self.remove_kuid_slot_if_matches(port.kuid(), idx);
         }
         Ok((port, dest_hold))
     }
@@ -137,6 +138,7 @@ impl IpcSpace {
         if entry.is_vacant() {
             slot.entry = None;
             self.free_slots.push(idx);
+            self.remove_kuid_slot_if_matches(port.kuid(), idx);
         }
         Ok(port)
     }
@@ -176,6 +178,7 @@ impl IpcSpace {
         if entry.send_urefs == 0 && entry.send_once_urefs == 0 && !entry.is_port_set {
             slot.entry = None;
             self.free_slots.push(idx);
+            self.remove_kuid_slot_if_matches(port.kuid(), idx);
         }
         for pslot in &mut self.slots {
             if let Some(ref mut pe) = pslot.entry {
@@ -188,14 +191,30 @@ impl IpcSpace {
     }
 
     pub(crate) fn adopt_inflight_send(&mut self, port: Arc<IpcPort>) -> PortName {
+        let kuid = port.kuid();
+        if let Some(&idx) = self.kuid_to_slot.get(&kuid) {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                if let Some(ref mut e) = slot.entry {
+                    if e.is_coalescible_port_slot() && e.port.kuid() == kuid {
+                        if e.send_urefs > 0 {
+                            port.dec_senders();
+                        }
+                        e.send_urefs = e.send_urefs.saturating_add(1);
+                        return PortName::from_slot_and_gen(idx, slot.generation);
+                    }
+                }
+            }
+            self.kuid_to_slot.remove(&kuid);
+        }
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(ref mut e) = slot.entry {
-                if !e.is_port_set && e.port.kuid() == port.kuid() {
+                if e.is_coalescible_port_slot() && e.port.kuid() == kuid {
                     if e.send_urefs > 0 {
                         // Already counted in `send_right_holders`, balance the in-flight +1!
                         port.dec_senders();
                     }
                     e.send_urefs = e.send_urefs.saturating_add(1);
+                    self.kuid_to_slot.insert(kuid, idx);
                     return PortName::from_slot_and_gen(idx, slot.generation);
                 }
             }
@@ -210,10 +229,12 @@ impl IpcSpace {
 
     pub(crate) fn adopt_inflight_receive(&mut self, port: Arc<IpcPort>) -> PortName {
         port.set_receiver_pid(self.task_pid);
+        let kuid = port.kuid();
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(ref mut e) = slot.entry {
-                if !e.is_port_set && e.port.kuid() == port.kuid() {
+                if e.is_coalescible_port_slot() && e.port.kuid() == kuid {
                     e.has_receive = true;
+                    self.kuid_to_slot.insert(kuid, idx);
                     return PortName::from_slot_and_gen(idx, slot.generation);
                 }
             }

@@ -127,8 +127,23 @@ impl XnuSyscallRouter {
         let vm_snap_cb = |uaddr: u64| -> Option<u64> {
             wl_vals.iter().find(|&&(a, _)| a == uaddr).map(|&(_, v)| v)
         };
-        let probe = super::KqProbeSnapshot::capture(proc, &kq, &changes);
-        let mut ready = probe.eval(&kq, Some(&vm_snap_cb), &changes, nevents, error_events_only, cur_tid);
+        let mut ready = {
+            let fds_guard = proc.fds.lock();
+            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
+            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
+            kq.process_qos_with_vnode_for_tid(
+                &proc.task.ipc.lock(),
+                Some(&poll_cb),
+                Some(&sock_cb),
+                Some(&vnode_cb),
+                Some(&vm_snap_cb),
+                &changes,
+                nevents,
+                error_events_only,
+                cur_tid,
+            )
+        };
         let mut late_proc = false;
         for c in &changes {
             if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0
@@ -142,7 +157,21 @@ impl XnuSyscallRouter {
             }
         }
         if late_proc && ready.len() < nevents && !error_events_only {
-            ready.extend(probe.eval(&kq, Some(&vm_snap_cb), &[], nevents - ready.len(), false, cur_tid));
+            let fds_guard = proc.fds.lock();
+            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
+            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
+            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
+            ready.extend(kq.process_qos_with_vnode_for_tid(
+                &proc.task.ipc.lock(),
+                Some(&poll_cb),
+                Some(&sock_cb),
+                Some(&vnode_cb),
+                Some(&vm_snap_cb),
+                &[],
+                nevents - ready.len(),
+                false,
+                cur_tid,
+            ));
         }
         let mut data_cursor = data_out_va;
         for ev in &mut ready {

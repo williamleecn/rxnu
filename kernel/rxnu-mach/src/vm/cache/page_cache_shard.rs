@@ -12,9 +12,8 @@ use super::{
     effective_global_page_cache_limit, FAULT_READAHEAD_CLUSTER_PAGES,
 };
 use alloc::vec::Vec;
-use core::ops::RangeBounds;
 use rxnu_hal::mm::{PhysFrame, PAGE_SIZE};
-use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard};
+use rxnu_hal::sync::IrqRwLock;
 
 pub(in crate::vm) const NUM_PAGE_CACHE_SHARDS: usize = 64;
 pub(in crate::vm) const MAX_CLOCK_SCAN_PER_SHARD: usize = 16_384;
@@ -32,55 +31,6 @@ pub(in crate::vm) fn shard_index_for_key(key: &PageCacheKey) -> usize {
 #[inline]
 pub(in crate::vm) fn per_shard_page_cache_limit() -> usize {
     (effective_global_page_cache_limit() / NUM_PAGE_CACHE_SHARDS).max(1)
-}
-
-pub(in crate::vm) struct ShardedEntriesView<'a> {
-    guards: Vec<IrqRwReadGuard<'a, SharedFilePageCache>>,
-}
-
-impl<'a> Drop for ShardedEntriesView<'a> {
-    fn drop(&mut self) {
-        // Restore IRQ flags in strict LIFO order (reverse of lock acquisition `0..64`).
-        while let Some(g) = self.guards.pop() {
-            drop(g);
-        }
-    }
-}
-
-impl<'a> ShardedEntriesView<'a> {
-    #[inline]
-    pub(in crate::vm) fn get(&self, key: &PageCacheKey) -> Option<&CachedPageEntry> {
-        let s = shard_index_for_key(key);
-        self.guards[s].entries.get(key)
-    }
-
-    pub(in crate::vm) fn range<'b, R>(
-        &'b self,
-        bounds: R,
-    ) -> impl Iterator<Item = (&'b PageCacheKey, &'b CachedPageEntry)> + 'b
-    where
-        R: RangeBounds<PageCacheKey> + Clone + 'b,
-    {
-        self.guards
-            .iter()
-            .flat_map(move |g| g.entries.range(bounds.clone()))
-    }
-}
-
-pub(in crate::vm) struct ShardedPageCacheReadGuard<'a> {
-    pub(in crate::vm) entries: ShardedEntriesView<'a>,
-}
-
-impl<'a> ShardedPageCacheReadGuard<'a> {
-    #[inline]
-    pub(in crate::vm) fn lookup_hw_slot_ro(&self, key: &PageCacheKey) -> Option<CachedClusterSlot> {
-        self.entries.guards[shard_index_for_key(key)].lookup_hw_slot_ro(key)
-    }
-
-    #[inline]
-    pub(in crate::vm) fn lookup_sim_slot_ro(&self, key: &PageCacheKey) -> Option<CachedClusterSlot> {
-        self.entries.guards[shard_index_for_key(key)].lookup_sim_slot_ro(key)
-    }
 }
 
 pub(in crate::vm) struct ShardedPageCacheWriteGuard<'a> {
@@ -193,13 +143,46 @@ impl ShardedFilePageCache {
         &self.shards
     }
 
-    pub(in crate::vm) fn read(&self) -> ShardedPageCacheReadGuard<'_> {
-        let mut guards = Vec::with_capacity(NUM_PAGE_CACHE_SHARDS);
+    /// Single-shard read-only lookup locking only the shard for `key`.
+    #[inline]
+    pub(in crate::vm) fn lookup_hw_slot_ro(&self, key: &PageCacheKey) -> Option<CachedClusterSlot> {
+        self.shard_for_key(key).read().lookup_hw_slot_ro(key)
+    }
+
+    /// Single-shard read-only lookup locking only the shard for `key`.
+    #[inline]
+    pub(in crate::vm) fn lookup_sim_slot_ro(&self, key: &PageCacheKey) -> Option<CachedClusterSlot> {
+        self.shard_for_key(key).read().lookup_sim_slot_ro(key)
+    }
+
+    /// Single-shard read-only lookup returning a cloned `sim_bytes` buffer if present.
+    #[inline]
+    pub(in crate::vm) fn lookup_sim_bytes(
+        &self,
+        key: &PageCacheKey,
+    ) -> Option<alloc::sync::Arc<[u8; PAGE_SIZE]>> {
+        let g = self.shard_for_key(key).read();
+        let ent = g.entries.get(key)?;
+        ent.sim_bytes.as_ref().map(alloc::sync::Arc::clone)
+    }
+
+    /// Iterates `(key, entry)` in `(cid, start_off, 0)..=(cid, end_off, PAGE_SIZE)` while holding
+    /// at most **one** shard `IrqRwLock::read()` guard at any time.
+    pub(in crate::vm) fn visit_range_per_shard<F>(
+        &self,
+        cid: u64,
+        start_off: u64,
+        end_off: u64,
+        mut on_entry: F,
+    ) where
+        F: FnMut(&PageCacheKey, &CachedPageEntry),
+    {
+        let bounds = (cid, start_off, 0)..=(cid, end_off, PAGE_SIZE as u16);
         for shard in &self.shards {
-            guards.push(shard.read());
-        }
-        ShardedPageCacheReadGuard {
-            entries: ShardedEntriesView { guards },
+            let g = shard.read();
+            for (k, ent) in g.entries.range(bounds.clone()) {
+                on_entry(k, ent);
+            }
         }
     }
 

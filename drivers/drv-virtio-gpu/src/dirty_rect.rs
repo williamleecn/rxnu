@@ -136,6 +136,44 @@ pub fn diff_vram_words_dirty_rects(
     let active_bytes = (height as usize).saturating_mul(stride);
     let len = shadow_words.len().min(current_words.len());
     let mut acc = DirtyBandAccumulator::new();
+    if width == 0 || height == 0 || stride == 0 {
+        return Vec::new();
+    }
+    if (stride & 7) == 0 {
+        let row_words = stride / 8;
+        let max_x = width.saturating_sub(1);
+        for y in 0..height {
+            let row_start = (y as usize).saturating_mul(row_words);
+            if row_start >= len {
+                break;
+            }
+            let row_end = row_start.saturating_add(row_words).min(len);
+            let cur_row = &current_words[row_start..row_end];
+            let shd_row = &mut shadow_words[row_start..row_end];
+            if cur_row == shd_row {
+                continue;
+            }
+            let mut row_min_x = u32::MAX;
+            let mut row_max_x = 0u32;
+            for (w_idx, (&cur, shd)) in cur_row.iter().zip(shd_row.iter_mut()).enumerate() {
+                if cur != *shd {
+                    *shd = cur;
+                    let x = (w_idx as u32).saturating_mul(2);
+                    if x < width {
+                        let x_hi = x.saturating_add(1).min(max_x);
+                        row_min_x = row_min_x.min(x);
+                        row_max_x = row_max_x.max(x_hi);
+                    }
+                }
+            }
+            if row_min_x <= row_max_x {
+                let b_idx = ((y >> DIRTY_BAND_SHIFT) as usize).min(DIRTY_BAND_COUNT - 1);
+                acc.bands[b_idx].include(row_min_x, row_max_x, y);
+                acc.any_dirty = true;
+            }
+        }
+        return acc.into_merged_rects();
+    }
     for idx in 0..len {
         let cur = current_words[idx];
         if cur != shadow_words[idx] {

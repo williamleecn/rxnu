@@ -265,6 +265,22 @@ impl DummynetFqCodelSubsystem {
         }
     }
 
+    /// Records live BSD socket packet/byte accounting through `IFCQ` `FQ-CoDel` (`IFCQ_SC_BE`).
+    /// Never drops, ECN-marks, or delays normal traffic when no explicit `dummynet` rule fires.
+    pub fn record_live_packet(&self, flow_hash: u32, pkt_bytes: usize) {
+        if pkt_bytes == 0 {
+            return;
+        }
+        let capped = pkt_bytes.min(u32::MAX as usize) as u32;
+        let _ = self.evaluate_fqcodel_sojourn_raw(
+            flow_hash,
+            IFCQ_SC_BE,
+            capped,
+            IP_ECN_NOT_ECT,
+            0,
+        );
+    }
+
     /// Process exit hook (`dummynet` shaper pipes and `IFCQ` `FQ-CoDel` state are system-global).
     #[inline]
     pub fn on_process_exit(&self, _pid: u32) {}

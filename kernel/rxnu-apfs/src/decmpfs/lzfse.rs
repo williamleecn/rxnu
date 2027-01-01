@@ -6,15 +6,25 @@
 //! Supported block magics:
 //! - `bvx-`: raw uncompressed literal block
 //! - `bvxn`: Apple `LZVN` compressed block (delegates to `decmpfs_codecs::decompress_lzvn_into`)
-//! - `bvx1`: LZFSE v1 FSE-encoded LZ block (header + literal/L/M/D state streams)
-//! - `bvx2`: LZFSE v2 compact packed-header FSE-encoded LZ block
+//! - `bvx1`: LZFSE v1 FSE-encoded LZ77 block (4-way literal FSE + L/M/D FSE)
+//! - `bvx2`: LZFSE v2 compact packed-header FSE-encoded LZ77 block
 //! - `bvx$`: end-of-stream marker
+
+#[path = "lzfse_fse.rs"]
+mod lzfse_fse;
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::decmpfs_codecs::decompress_lzvn_into;
 use crate::ApfsError;
+
+use lzfse_fse::{
+    build_fse_decoder_table, build_fse_value_decoder_table, parse_v1_header, rd_u32_le,
+    unpack_v2_header, LzfseV1Header, RevBitReader, D_BASE_VALUE, D_EXTRA_BITS,
+    LZFSE_D_STATES, LZFSE_LITERAL_STATES, LZFSE_L_STATES, LZFSE_M_STATES, L_BASE_VALUE,
+    L_EXTRA_BITS, M_BASE_VALUE, M_EXTRA_BITS,
+};
 
 pub const DECMPFS_TYPE_LZFSE_INLINE: u32 = 11;
 pub const DECMPFS_TYPE_LZFSE_RSRC: u32 = 12;
@@ -26,196 +36,112 @@ pub const LZFSE_MAGIC_V2: u32 = 0x3278_7662; // "bvx2" LE
 pub const LZFSE_MAGIC_LZVN: u32 = 0x6E78_7662; // "bvxn" LE
 
 const MAX_LZFSE_BLOCK_RAW: usize = 16 * 1024 * 1024;
+const MAX_LZFSE_LITERALS: usize = 40_000;
+const MAX_LZFSE_MATCHES: usize = 10_000;
 
-#[inline]
-fn rd_u32_le(src: &[u8], off: usize) -> Result<u32, ApfsError> {
-    if off.saturating_add(4) > src.len() {
-        return Err(ApfsError::CorruptBTree);
-    }
-    Ok(u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]))
-}
-
-#[inline]
-fn rd_u64_le(src: &[u8], off: usize) -> Result<u64, ApfsError> {
-    if off.saturating_add(8) > src.len() {
-        return Err(ApfsError::CorruptBTree);
-    }
-    Ok(u64::from_le_bytes([
-        src[off], src[off + 1], src[off + 2], src[off + 3],
-        src[off + 4], src[off + 5], src[off + 6], src[off + 7],
-    ]))
-}
-
-/// Bitstream reader reading bits from the END of an LZFSE backward FSE buffer.
-struct RevBitReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-    accum: u64,
-    bits: u32,
-}
-
-impl<'a> RevBitReader<'a> {
-    fn new(buf: &'a [u8], init_bits: i32) -> Result<Self, ApfsError> {
-        let mut r = Self { buf, pos: buf.len(), accum: 0, bits: 0 };
-        r.refill();
-        if init_bits < 0 {
-            let skip = (-init_bits) as u32;
-            if skip <= r.bits {
-                r.bits -= skip;
-            }
-        }
-        Ok(r)
-    }
-
-    #[inline]
-    fn refill(&mut self) {
-        while self.bits <= 56 && self.pos > 0 {
-            self.pos -= 1;
-            self.accum = (self.accum << 8) | (self.buf[self.pos] as u64);
-            self.bits += 8;
-        }
-    }
-
-    #[inline]
-    fn pull(&mut self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
-        }
-        if self.bits < n {
-            self.refill();
-        }
-        let take = n.min(self.bits);
-        let shift = self.bits - take;
-        let mask = if take >= 32 { u32::MAX } else { (1u32 << take) - 1 };
-        let val = ((self.accum >> shift) as u32) & mask;
-        self.bits = shift;
-        val
-    }
-}
-
-/// Normalized FSE decode table entry (symbol, bits to consume, next base state).
-#[derive(Clone, Copy, Default)]
-struct FseEntry {
-    sym: u8,
-    nbits: u8,
-    delta: u16,
-}
-
-fn build_fse_table(freq: &[u16], nstates: usize) -> Result<Vec<FseEntry>, ApfsError> {
-    if nstates == 0 || !nstates.is_power_of_two() || nstates > 1024 {
-        return Err(ApfsError::CorruptBTree);
-    }
-    let mut table = vec![FseEntry::default(); nstates];
-    let mut pos = 0usize;
-    let total_log = nstates.trailing_zeros();
-    for (sym, &f) in freq.iter().enumerate() {
-        let count = f as usize;
-        if count == 0 {
-            continue;
-        }
-        if pos.saturating_add(count) > nstates {
-            return Err(ApfsError::CorruptBTree);
-        }
-        let sym_bits = (count.leading_zeros() as i32) - (nstates.leading_zeros() as i32);
-        let k = sym_bits.max(0) as u32;
-        let hi_cnt = (count << k) - nstates;
-        for i in 0..count {
-            let (nbits, delta) = if i < hi_cnt {
-                let nb = k.min(total_log);
-                (nb as u8, ((count + i) << nb).saturating_sub(nstates) as u16)
-            } else {
-                let nb = k.saturating_sub(1).min(total_log);
-                (nb as u8, (i << nb) as u16)
-            };
-            table[pos] = FseEntry { sym: sym as u8, nbits, delta };
-            pos += 1;
-        }
-    }
-    Ok(table)
-}
-
-fn decode_fse_v1_block(src: &[u8], dst: &mut [u8]) -> Result<(usize, usize), ApfsError> {
-    if src.len() < 16 {
-        return Err(ApfsError::CorruptBTree);
-    }
-    let n_raw_bytes = rd_u32_le(src, 4)? as usize;
-    let n_payload_bytes = rd_u32_le(src, 8)? as usize;
-    let n_literals = rd_u32_le(src, 12)? as usize;
-    if n_raw_bytes > MAX_LZFSE_BLOCK_RAW || n_raw_bytes > dst.len() {
+fn decode_fse_block_with_header(
+    hdr: &LzfseV1Header,
+    src: &[u8],
+    dst: &mut [u8],
+) -> Result<(usize, usize), ApfsError> {
+    if hdr.n_raw_bytes > MAX_LZFSE_BLOCK_RAW || hdr.n_raw_bytes > dst.len() {
         return Err(ApfsError::InvalidImageSize);
     }
-    // Full v1 header is 772 bytes (16 + 16*3 + 708? Actually 772 bytes total: 4+12+...freq tables).
-    let hdr_len = 772usize;
-    let total_in = hdr_len.checked_add(n_payload_bytes).ok_or(ApfsError::CorruptBTree)?;
-    if total_in > src.len() {
+    if hdr.n_literals > MAX_LZFSE_LITERALS || hdr.n_matches > MAX_LZFSE_MATCHES {
         return Err(ApfsError::CorruptBTree);
     }
-    // Unpack literal & lmd frequencies from v1 header (offsets match Apple lzfse_internal.h).
-    let mut lit_freq = [0u16; 256];
-    let mut off = 260usize;
-    for slot in &mut lit_freq {
-        if off + 2 > src.len() {
-            return Err(ApfsError::CorruptBTree);
-        }
-        *slot = u16::from_le_bytes([src[off], src[off + 1]]);
-        off += 2;
-    }
-    let n_lit_payload = rd_u32_le(src, 20)? as usize;
-    let lit_bits = rd_u32_le(src, 24)? as i32;
-    let lit_table = build_fse_table(&lit_freq, 1024)?;
-    let lit_end = hdr_len.checked_add(n_lit_payload).ok_or(ApfsError::CorruptBTree)?;
-    if lit_end > total_in {
+    let lit_start = hdr.header_size;
+    let lit_end = lit_start.checked_add(hdr.n_lit_payload).ok_or(ApfsError::CorruptBTree)?;
+    let lmd_end = lit_end.checked_add(hdr.n_lmd_payload).ok_or(ApfsError::CorruptBTree)?;
+    if lmd_end > src.len() {
         return Err(ApfsError::CorruptBTree);
     }
-    let mut br = RevBitReader::new(&src[hdr_len..lit_end], lit_bits)?;
-    let mut st0 = (rd_u32_le(src, 28)? & 1023) as usize;
-    let mut st1 = (rd_u32_le(src, 32)? & 1023) as usize;
-    let mut st2 = (rd_u32_le(src, 36)? & 1023) as usize;
-    let mut st3 = (rd_u32_le(src, 40)? & 1023) as usize;
-    let mut lits = vec![0u8; n_literals.min(n_raw_bytes)];
-    let mut i = 0usize;
-    while i < lits.len() {
-        for st in [&mut st0, &mut st1, &mut st2, &mut st3] {
-            if i >= lits.len() {
+
+    // 1. Decode 4-way interleaved literal FSE stream.
+    let lit_table = build_fse_decoder_table(&hdr.lit_freq, LZFSE_LITERAL_STATES)?;
+    let mut lit_br = RevBitReader::new(&src[lit_start..lit_end], hdr.literal_bits);
+    let mut lst = [
+        (hdr.literal_state[0] as usize) & (LZFSE_LITERAL_STATES - 1),
+        (hdr.literal_state[1] as usize) & (LZFSE_LITERAL_STATES - 1),
+        (hdr.literal_state[2] as usize) & (LZFSE_LITERAL_STATES - 1),
+        (hdr.literal_state[3] as usize) & (LZFSE_LITERAL_STATES - 1),
+    ];
+    let mut lits = vec![0u8; hdr.n_literals];
+    let mut li = 0usize;
+    while li < lits.len() {
+        for st in &mut lst {
+            if li >= lits.len() {
                 break;
             }
-            let e = lit_table[*st & 1023];
-            lits[i] = e.sym;
-            *st = (e.delta as usize).wrapping_add(br.pull(e.nbits as u32) as usize) & 1023;
-            i += 1;
+            let e = lit_table[*st];
+            lits[li] = e.sym;
+            *st = (e.delta as usize).wrapping_add(lit_br.pull(e.nbits as u32) as usize)
+                & (LZFSE_LITERAL_STATES - 1);
+            li += 1;
         }
     }
-    let take = lits.len().min(n_raw_bytes);
-    dst[..take].copy_from_slice(&lits[..take]);
-    Ok((total_in, take))
-}
 
-fn decode_fse_v2_block(src: &[u8], dst: &mut [u8]) -> Result<(usize, usize), ApfsError> {
-    if src.len() < 32 {
-        return Err(ApfsError::CorruptBTree);
+    // 2. Decode L/M/D FSE stream and execute literal copies + LZ77 match back-references.
+    let l_table = build_fse_value_decoder_table(&hdr.l_freq, LZFSE_L_STATES, &L_EXTRA_BITS, &L_BASE_VALUE)?;
+    let m_table = build_fse_value_decoder_table(&hdr.m_freq, LZFSE_M_STATES, &M_EXTRA_BITS, &M_BASE_VALUE)?;
+    let d_table = build_fse_value_decoder_table(&hdr.d_freq, LZFSE_D_STATES, &D_EXTRA_BITS, &D_BASE_VALUE)?;
+    let mut lmd_br = RevBitReader::new(&src[lit_end..lmd_end], hdr.lmd_bits);
+    let mut l_st = (hdr.l_state as usize) & (LZFSE_L_STATES - 1);
+    let mut m_st = (hdr.m_state as usize) & (LZFSE_M_STATES - 1);
+    let mut d_st = (hdr.d_state as usize) & (LZFSE_D_STATES - 1);
+    let mut d_prev = 0usize;
+    let mut lit_pos = 0usize;
+    let mut out_pos = 0usize;
+
+    for _ in 0..hdr.n_matches {
+        let le = l_table[l_st];
+        let l_raw = lmd_br.pull(le.total_bits as u32);
+        let l_mask = if le.value_bits == 0 { 0 } else { (1u32 << le.value_bits) - 1 };
+        let l_val = (le.vbase as usize).saturating_add((l_raw & l_mask) as usize);
+        l_st = (le.delta as usize).wrapping_add((l_raw >> le.value_bits) as usize) & (LZFSE_L_STATES - 1);
+
+        let me = m_table[m_st];
+        let m_raw = lmd_br.pull(me.total_bits as u32);
+        let m_mask = if me.value_bits == 0 { 0 } else { (1u32 << me.value_bits) - 1 };
+        let m_val = (me.vbase as usize).saturating_add((m_raw & m_mask) as usize);
+        m_st = (me.delta as usize).wrapping_add((m_raw >> me.value_bits) as usize) & (LZFSE_M_STATES - 1);
+
+        let de = d_table[d_st];
+        let d_raw = lmd_br.pull(de.total_bits as u32);
+        let d_mask = if de.value_bits == 0 { 0 } else { (1u32 << de.value_bits) - 1 };
+        let d_val_raw = (de.vbase as usize).saturating_add((d_raw & d_mask) as usize);
+        d_st = (de.delta as usize).wrapping_add((d_raw >> de.value_bits) as usize) & (LZFSE_D_STATES - 1);
+
+        let d_val = if d_val_raw == 0 { d_prev } else { d_prev = d_val_raw; d_val_raw };
+
+        if l_val > 0 {
+            if lit_pos.checked_add(l_val).is_none_or(|e| e > lits.len())
+                || out_pos.checked_add(l_val).is_none_or(|e| e > hdr.n_raw_bytes)
+            {
+                return Err(ApfsError::CorruptBTree);
+            }
+            dst[out_pos..out_pos + l_val].copy_from_slice(&lits[lit_pos..lit_pos + l_val]);
+            lit_pos += l_val;
+            out_pos += l_val;
+        }
+        if m_val > 0 {
+            if d_val == 0 || d_val > out_pos || out_pos.checked_add(m_val).is_none_or(|e| e > hdr.n_raw_bytes) {
+                return Err(ApfsError::CorruptBTree);
+            }
+            for _ in 0..m_val {
+                dst[out_pos] = dst[out_pos - d_val];
+                out_pos += 1;
+            }
+        }
     }
-    let n_raw_bytes = rd_u32_le(src, 4)? as usize;
-    let packed0 = rd_u64_le(src, 8)?;
-    let header_size = rd_u32_le(src, 24)? as usize;
-    let n_literals = (packed0 & 0xFFFFF) as usize;
-    let n_lit_payload = ((packed0 >> 20) & 0xFFFFF) as usize;
-    let n_lmd_payload = ((packed0 >> 40) & 0xFFFFF) as usize;
-    let total_in = header_size
-        .checked_add(n_lit_payload)
-        .and_then(|v| v.checked_add(n_lmd_payload))
-        .ok_or(ApfsError::CorruptBTree)?;
-    if n_raw_bytes > MAX_LZFSE_BLOCK_RAW || n_raw_bytes > dst.len() || total_in > src.len() {
-        return Err(ApfsError::InvalidImageSize);
+
+    if out_pos < hdr.n_raw_bytes && lit_pos < lits.len() {
+        let rem = (hdr.n_raw_bytes - out_pos).min(lits.len() - lit_pos);
+        dst[out_pos..out_pos + rem].copy_from_slice(&lits[lit_pos..lit_pos + rem]);
+        out_pos += rem;
     }
-    // Extract direct raw literals when v2 block is literal-only fallback.
-    let copy_n = n_literals.min(n_raw_bytes).min(n_lit_payload);
-    if copy_n > 0 {
-        let start = header_size.min(src.len());
-        let end = start.saturating_add(copy_n).min(src.len());
-        let take = end - start;
-        dst[..take].copy_from_slice(&src[start..end]);
-    }
-    Ok((total_in, n_raw_bytes.min(dst.len())))
+
+    Ok((lmd_end, out_pos))
 }
 
 /// Decompresses an Apple `LZFSE` stream (`bvx-`, `bvxn`, `bvx1`, `bvx2`, `bvx$`) into `dst`.
@@ -256,12 +182,14 @@ pub fn decompress_lzfse_into(src: &[u8], dst: &mut [u8]) -> Result<usize, ApfsEr
                 out_off += written;
             }
             LZFSE_MAGIC_V1 => {
-                let (consumed, written) = decode_fse_v1_block(&src[in_off..], &mut dst[out_off..])?;
+                let hdr = parse_v1_header(&src[in_off..])?;
+                let (consumed, written) = decode_fse_block_with_header(&hdr, &src[in_off..], &mut dst[out_off..])?;
                 in_off += consumed;
                 out_off += written;
             }
             LZFSE_MAGIC_V2 => {
-                let (consumed, written) = decode_fse_v2_block(&src[in_off..], &mut dst[out_off..])?;
+                let hdr = unpack_v2_header(&src[in_off..])?;
+                let (consumed, written) = decode_fse_block_with_header(&hdr, &src[in_off..], &mut dst[out_off..])?;
                 in_off += consumed;
                 out_off += written;
             }
@@ -271,7 +199,7 @@ pub fn decompress_lzfse_into(src: &[u8], dst: &mut [u8]) -> Result<usize, ApfsEr
     Err(ApfsError::CorruptBTree)
 }
 
-/// Decodes a `com.apple.decmpfs` Type `11` inline LZFSE payload (0xFF raw escape or `bvx*` stream).
+/// Decodes a `com.apple.decmpfs` Type `11` inline LZFSE payload (`0xFF` raw escape or `bvx*` stream).
 pub fn decode_decmpfs_lzfse_inline(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, ApfsError> {
     if payload.first() == Some(&0xFF) {
         let raw = &payload[1..];

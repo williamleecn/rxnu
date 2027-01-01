@@ -119,10 +119,14 @@ impl Driver<PciBus> for NvmeDriver {
             if (cc0 & 1) != 0 {
                 mmio.write_u32(NVME_REG_CC, cc0 & !1)
                     .map_err(|_| KernReturn::Failure)?;
-                for _ in 0..200_000 {
+                for poll_iter in 0..200_000u32 {
                     if (mmio.read_u32(NVME_REG_CSTS).map_err(|_| KernReturn::Failure)? & 1) == 0 {
                         break;
                     }
+                    if (poll_iter & 63) == 0 {
+                        let _ = rxnu_hal::smp_tlb::service_local_tlb_shootdown_poll();
+                    }
+                    core::hint::spin_loop();
                 }
             }
 
@@ -138,11 +142,15 @@ impl Driver<PciBus> for NvmeDriver {
             mmio.write_u32(NVME_REG_CC, cc_en)
                 .map_err(|_| KernReturn::Failure)?;
             let mut ready = false;
-            for _ in 0..500_000 {
+            for poll_iter in 0..500_000u32 {
                 if (mmio.read_u32(NVME_REG_CSTS).map_err(|_| KernReturn::Failure)? & 1) != 0 {
                     ready = true;
                     break;
                 }
+                if (poll_iter & 63) == 0 {
+                    let _ = rxnu_hal::smp_tlb::service_local_tlb_shootdown_poll();
+                }
+                core::hint::spin_loop();
             }
             if !ready {
                 return Err(KernReturn::Failure);

@@ -36,3 +36,31 @@ fn test_boot_logo_rle_coverage_and_progress_bar() {
     });
     assert!(bar_white > 500 && bar_track > 500);
 }
+
+#[test]
+fn test_kaslr_slide_and_edid_128_handoff_latch() {
+    use rxnu_boot_proto::{
+        boot_handoff_edid_128, boot_kaslr_slide_bytes, compute_kaslr_slide_bytes,
+        latch_boot_handoff_telemetry, BootSource, RustBootInfo, KERNEL_LINK_VADDR,
+    };
+
+    let mut info = RustBootInfo::empty(BootSource::NativeUefi);
+    info.kernel_virt_base = KERNEL_LINK_VADDR + 0x0040_0000;
+    assert_eq!(compute_kaslr_slide_bytes(&info), 0x0040_0000);
+
+    info.kaslr_slide = 0x0120_0000;
+    assert_eq!(compute_kaslr_slide_bytes(&info), 0x0120_0000);
+
+    let mut edid = [0u8; 128];
+    edid[0..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+    edid[127] = 0xAB;
+
+    latch_boot_handoff_telemetry(&info, Some(&edid));
+    assert_eq!(boot_kaslr_slide_bytes(), 0x0120_0000);
+    assert_eq!(boot_handoff_edid_128(), Some(edid));
+
+    info.kaslr_slide = 0;
+    latch_boot_handoff_telemetry(&info, None);
+    assert_eq!(boot_kaslr_slide_bytes(), 0x0040_0000);
+    assert_eq!(boot_handoff_edid_128(), None);
+}

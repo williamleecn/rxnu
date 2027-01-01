@@ -325,6 +325,32 @@ fn is_loopback_tcp(net_stack: &NetStack, sid: u32, snap: &SocketInspectSnapshot)
         || (snap.family == AF_INET as i32 && snap.remote_port != 0 && snap.remote_ip[0] == 127)
 }
 
+/// Lock-minimal live telemetry hook updating per-`RamFs` `IFCQ` `FQ-CoDel` packet/byte counters
+/// and `BBRv3` flow rate/RTT state without dropping, delaying, or holding nested locks.
+#[inline]
+pub(crate) fn note_live_net_telemetry(
+    proc: &crate::proc::BsdProcess,
+    sid: u32,
+    bytes: usize,
+    app_limited: bool,
+) {
+    let rtt_us = proc
+        .vfs
+        .net_stack
+        .socket_tcp_info(sid)
+        .map(|(_, _, srtt_us, _, _)| (srtt_us as u32).max(200))
+        .unwrap_or(1_000);
+    let flow_hash = sid.wrapping_mul(0x9E37_79B9) ^ proc.pid.rotate_left(13);
+    proc.vfs
+        .phase31
+        .dummynet_fqcodel
+        .record_live_packet(flow_hash, bytes);
+    proc.vfs
+        .phase39
+        .net_tcp_bbr_v3
+        .record_live_flow_delivery(proc.pid, sid, rtt_us, bytes, app_limited);
+}
+
 fn ensure_inet_tcp(net_stack: &NetStack, sid: u32) -> BsdResult<SocketInspectSnapshot> {
     let snap = net_stack.inspect_socket(sid).ok_or(Errno::Enotsock)?;
     if snap.sock_type != SOCK_STREAM || (snap.family != AF_INET as i32 && snap.family != AF_INET6 as i32) {

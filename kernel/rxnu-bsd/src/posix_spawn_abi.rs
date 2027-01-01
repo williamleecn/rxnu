@@ -20,7 +20,10 @@ pub const POSIX_SPAWN_SETSIGDEF: u16 = 0x0004;
 pub const POSIX_SPAWN_SETSIGMASK: u16 = 0x0008;
 pub const POSIX_SPAWN_SETEXEC: u16 = 0x0040;
 pub const POSIX_SPAWN_START_SUSPENDED: u16 = 0x0080;
+pub const _POSIX_SPAWN_DISABLE_ASLR: u16 = 0x0100;
+pub const _POSIX_SPAWN_NANO_ALLOCATOR: u16 = 0x0200;
 pub const POSIX_SPAWN_SETSID: u16 = 0x0400;
+pub const _POSIX_SPAWN_ALLOW_DATA_EXEC: u16 = 0x2000;
 pub const POSIX_SPAWN_CLOEXEC_DEFAULT: u16 = 0x4000;
 
 /// Darwin `psfa_t` file action opcodes (`xnu/bsd/sys/spawn_internal.h`).

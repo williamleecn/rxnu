@@ -5,8 +5,39 @@
 //! canonical `SYSRETQ` fallback & mandatory Ring 3 `CS`/`SS`/`RFLAGS` sanitization), recoverable
 //! user-mode CPU exceptions (`#DE`/`#UD`/`#GP`/`#PF`/`#MF`/`#XM`), and BSD `RFLAGS.CF` error ABI.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(feature = "rkext-guest"))]
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::AtomicUsize;
+
+static PAT_WC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SMEP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PCID_SUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if `IA32_PAT` PA4 Write-Combining (`WC`) was programmed on this CPU.
+#[inline]
+pub fn cpu_has_pat_wc() -> bool {
+    PAT_WC_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Returns `true` if CPUID-gated `CR4.SMEP` was enabled on this CPU.
+#[inline]
+pub fn cpu_has_smep() -> bool {
+    SMEP_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Returns `true` if `CPUID.01H:ECX.PCID[bit 17]` is supported (telemetry only; `CR4.PCIDE` kept off).
+#[inline]
+pub fn cpu_has_pcid() -> bool {
+    PCID_SUPPORTED.load(Ordering::Acquire)
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+#[inline]
+pub(super) fn latch_cpu_security_caps(pat_wc: bool, smep: bool, pcid: bool) {
+    PAT_WC_ACTIVE.store(pat_wc, Ordering::Release);
+    SMEP_ACTIVE.store(smep, Ordering::Release);
+    PCID_SUPPORTED.store(pcid, Ordering::Release);
+}
 
 pub mod consts;
 pub mod ring3_exec;

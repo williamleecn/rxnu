@@ -262,3 +262,51 @@ impl RustBootInfo {
 
 /// Entry signature expected by `rxnu-kernel`.
 pub type KernelEntryFn = extern "sysv64" fn(&'static RustBootInfo) -> !;
+
+static BOOT_KASLR_SLIDE_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static BOOT_EDID_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static BOOT_EDID_128: [core::sync::atomic::AtomicU8; 128] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; 128];
+
+/// Computes the effective KASLR slide in bytes from `RustBootInfo` without altering `#[repr(C)]` layout.
+#[inline]
+pub const fn compute_kaslr_slide_bytes(info: &RustBootInfo) -> u64 {
+    if info.kaslr_slide != 0 {
+        info.kaslr_slide
+    } else {
+        info.kernel_virt_base.saturating_sub(KERNEL_LINK_VADDR)
+    }
+}
+
+/// Latches boot-time KASLR slide and optional 128-byte EDID block into lock-free global telemetry.
+pub fn latch_boot_handoff_telemetry(info: &RustBootInfo, edid_128: Option<&[u8; 128]>) {
+    use core::sync::atomic::Ordering;
+    BOOT_KASLR_SLIDE_BYTES.store(compute_kaslr_slide_bytes(info), Ordering::Release);
+    if let Some(edid) = edid_128 {
+        for (slot, &b) in BOOT_EDID_128.iter().zip(edid.iter()) {
+            slot.store(b, Ordering::Relaxed);
+        }
+        BOOT_EDID_PRESENT.store(true, Ordering::Release);
+    } else {
+        BOOT_EDID_PRESENT.store(false, Ordering::Release);
+    }
+}
+
+/// Returns the latched boot-time KASLR slide in bytes.
+#[inline]
+pub fn boot_kaslr_slide_bytes() -> u64 {
+    BOOT_KASLR_SLIDE_BYTES.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Returns the latched 128-byte boot EDID block, if provided during handoff.
+pub fn boot_handoff_edid_128() -> Option<[u8; 128]> {
+    use core::sync::atomic::Ordering;
+    if !BOOT_EDID_PRESENT.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut out = [0u8; 128];
+    for (dst, slot) in out.iter_mut().zip(BOOT_EDID_128.iter()) {
+        *dst = slot.load(Ordering::Relaxed);
+    }
+    Some(out)
+}

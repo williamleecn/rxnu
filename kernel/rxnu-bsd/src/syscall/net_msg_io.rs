@@ -207,6 +207,9 @@ pub(super) fn handle_sys_sendmsg(
                 .map_err(Errno::from_net_error)?
         }
     };
+    if sent > 0 {
+        super::net_tcp_conn_info::note_live_net_telemetry(proc, sid, sent, false);
+    }
     pump_hw_network_io();
     Ok(sent as i64)
 }
@@ -244,6 +247,7 @@ pub(super) fn handle_sys_recvfrom(
             .recvfrom_v6(sid, &mut kbuf)
             .map_err(Errno::from_net_error)?;
         if n > 0 {
+            super::net_tcp_conn_info::note_live_net_telemetry(proc, sid, n, true);
             proc.task
                 .vm
                 .lock()
@@ -265,6 +269,7 @@ pub(super) fn handle_sys_recvfrom(
     let dontwait = (frame.arg3_r10 as i32 & crate::sock_batch_consts::MSG_DONTWAIT_DARWIN) != 0;
     let (n, peer_opt) = recvfrom_blocking_aware(proc, fd, sid, &mut kbuf, is_native, dontwait)?;
     if n > 0 {
+        super::net_tcp_conn_info::note_live_net_telemetry(proc, sid, n, true);
         proc.task
             .vm
             .lock()
